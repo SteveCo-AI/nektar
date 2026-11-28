@@ -165,6 +165,8 @@ func CompactVaultWithBUMP(ctx context.Context, db *store.DB, port *chain.Port, t
 
 // DeployAgentVault funds and broadcasts a fresh two-key consensus-enforced NektarAgentVault UTXO,
 // separating cold operator authority (operatorPubOrPKHHex) from the local hot agent key (port.FundPKH).
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func DeployAgentVault(
 	ctx context.Context,
 	db *store.DB,
@@ -260,6 +262,8 @@ func DeployAgentVault(
 // a DisclosureSale locking script for 1-tx atomic vault->escrow composition OR a P2PKH script!),
 // passing Chronicle Script VM verification and SpendGuard before broadcast, and advances the
 // persisted vault UTXO pointer atomically to Output 0 of the resulting transaction.
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func SpendActiveVault(
 	ctx context.Context,
 	db *store.DB,

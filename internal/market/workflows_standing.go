@@ -246,7 +246,13 @@ func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (Standin
 				stateDirty = true
 				continue
 			}
-			if !standingOrderNMUMatches(st.MinGrade, st.MaxSatsPer1kUnits, st.FreshnessClass, st.RequiredRights, st.PricingMode, off, nowUnix) {
+			if !standingOrderNMUMatches(standingNMUFilter{
+				MinGrade:       st.MinGrade,
+				MaxSatsPer1k:   st.MaxSatsPer1kUnits,
+				FreshnessClass: st.FreshnessClass,
+				RequiredRights: st.RequiredRights,
+				PricingMode:    st.PricingMode,
+			}, off, nowUnix) {
 				st.UpdatedAt = nowUnix
 				stateDirty = true
 				continue

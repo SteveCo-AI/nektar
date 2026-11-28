@@ -19,6 +19,211 @@ import (
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
+func decodeHex32(s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != 32 {
+		return nil
+	}
+	return b
+}
+
+func (s *Service) computeAnchorBatchMetaHash(shard string) []byte {
+	var treeHashBytes, policyHashBytes, ontologyHashBytes []byte
+	if latestCommits, cErr := s.db.ListMemCommits(shard, "", 1); cErr == nil && len(latestCommits) > 0 && latestCommits[0].TreeHash != "" {
+		treeHashBytes = decodeHex32(latestCommits[0].TreeHash)
+	}
+	if pc := s.PolicyCommit(); pc != nil && pc.Hash != "" {
+		policyHashBytes = decodeHex32(pc.Hash)
+	}
+	if oh := s.OntologyHead(); oh != "" {
+		ontologyHashBytes = decodeHex32(oh)
+	}
+	return core.ComputeBatchMetaHash(treeHashBytes, policyHashBytes, ontologyHashBytes)
+}
+
+func (s *Service) checkExistingPendingAnchor(ctx context.Context, shard string, nextN int64, shardID string) (*store.BatchAnchor, error) {
+	existingPending, pErr := s.db.ListPendingAnchors()
+	if pErr != nil {
+		return nil, nil
+	}
+	for _, p := range existingPending {
+		if p.Shard != shard || p.N != nextN {
+			continue
+		}
+		if p.TxID == "" {
+			if dErr := s.db.DeletePendingAnchor(p.Shard, p.N); dErr != nil {
+				return nil, fmt.Errorf("memory: delete empty pending anchor (%s, n=%d): %w", p.Shard, p.N, dErr)
+			}
+			return nil, nil
+		}
+		recBatch, cleaned, wStatus, recErr := s.reconcilePendingAnchorLocked(ctx, p, shardID)
+		if recErr != nil {
+			return nil, recErr
+		}
+		if recBatch != nil {
+			return recBatch, nil
+		}
+		if cleaned {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("memory: pending anchor (%s, n=%d, txid=%s, walletStatus=%q) still awaiting reconciliation", shard, nextN, p.TxID, wStatus)
+	}
+	return nil, nil
+}
+
+func (s *Service) resolvePriorAnchorTx(last store.BatchAnchor) *transaction.Transaction {
+	if len(last.Beef) > 0 {
+		if _, parsed, _, pErr := guard.ParseBEEF(last.Beef, guard.DefaultBound); pErr == nil && parsed != nil {
+			return parsed
+		}
+	}
+	if last.TxID != "" {
+		return s.port.Tx(last.TxID)
+	}
+	return nil
+}
+
+type anchorTxParams struct {
+	shard         string
+	shardID       string
+	genesisPubHex string
+	ownerPKH      []byte
+	nextN         int64
+	leafCount     int
+	root          []byte
+	rp            []byte
+	nextStateQ    []byte
+	batchMetaHash []byte
+	mmrRoot       []byte
+}
+
+type builtAnchorTx struct {
+	tx         *transaction.Transaction
+	beef       []byte
+	fee        uint64
+	spend      uint64
+	nextStateQ []byte
+}
+
+func (s *Service) buildAppendAnchorTx(ctx context.Context, last store.BatchAnchor, p anchorTxParams) (*builtAnchorTx, error) {
+	prevTx := s.resolvePriorAnchorTx(last)
+	if prevTx == nil || len(prevTx.Outputs) == 0 || prevTx.Outputs[0] == nil || prevTx.Outputs[0].LockingScript == nil {
+		return nil, fmt.Errorf("memory: cannot append anchor (%s, n=%d): prior NektarAnchor UTXO %s:0 unavailable", p.shard, p.nextN, last.TxID)
+	}
+	if !contracts.IsSpendableNektarAnchorScript(*prevTx.Outputs[0].LockingScript) {
+		return nil, fmt.Errorf("memory: cannot append anchor (%s, n=%d): prior output %s:0 is not a spendable NektarAnchor UTXO", p.shard, p.nextN, last.TxID)
+	}
+	prevSt, dErr := contracts.DecodeNektarAnchor(*prevTx.Outputs[0].LockingScript)
+	if dErr != nil {
+		return nil, fmt.Errorf("memory: decode prior anchor (%s, n=%d): %w", p.shard, p.nextN, dErr)
+	}
+	if prevSt.Shard != p.shardID || prevSt.N != uint64(last.N) {
+		return nil, fmt.Errorf("memory: prior anchor state mismatch (%s, got shard=%s n=%d want shard=%s n=%d)", p.shard, prevSt.Shard, prevSt.N, p.shardID, last.N)
+	}
+	// Compute nextStateQ directly from the on-chain prevSt.StateHash so script consensus always matches.
+	nextSt, nErr := contracts.NextAnchorState(*prevSt, p.root, uint64(p.leafCount), p.batchMetaHash, p.mmrRoot)
+	if nErr != nil {
+		return nil, nErr
+	}
+	lockScript, eErr := contracts.EncodeAnchorLockingScript(nextSt)
+	if eErr != nil {
+		return nil, eErr
+	}
+	anchorSpec := &nwallet.OutputTagSpec{
+		Basket: nwallet.BasketAnchors,
+		Tags:   []string{"anchor", "shard:" + p.shard, fmt.Sprintf("batch:%d", p.nextN)},
+		CustomInstructions: fmt.Sprintf(`{"v":1,"kind":"anchor","shard":%q,"shardId":%q,"n":%d,"size":%d,"R":%q,"Rp":%q,"Q":%q,"mmr":%q}`,
+			p.shard, p.shardID, p.nextN, p.leafCount, hex.EncodeToString(p.root), hex.EncodeToString(p.rp), hex.EncodeToString(nextSt.StateHash), hex.EncodeToString(p.mmrRoot)),
+	}
+	meta := nwallet.ActionAnchorAppend(p.shard, p.nextN, p.leafCount)
+	cRes, cErr := s.port.BuildCovenantSpendTx(ctx, chain.CovenantSpendRequest{
+		InputTx:               prevTx,
+		InputBEEF:             last.Beef,
+		InputVout:             0,
+		Outputs:               []*transaction.TransactionOutput{chain.AnchorOutput(lockScript)},
+		UnlockingScriptLength: 5600,
+		FuelFromWallet:        true,
+		Description:           meta.Description,
+		Labels:                meta.Labels,
+		OutputSpec:            anchorSpec,
+		BuildUnlock: func(spendTx *transaction.Transaction, changePKH []byte, changeSats uint64) (*script.Script, error) {
+			return contracts.BuildAnchorAppendUnlock(
+				ctx, spendTx, 0, prevTx.Outputs[0], p.root, uint64(p.leafCount),
+				p.batchMetaHash, p.mmrRoot,
+				changePKH, changeSats, s.port.SignCovenantSighash,
+			)
+		},
+	})
+	if cErr != nil {
+		return nil, fmt.Errorf("memory: NektarAnchor.Append (%s, n=%d): %w", p.shard, p.nextN, cErr)
+	}
+	return &builtAnchorTx{
+		tx:         cRes.Tx,
+		beef:       cRes.BEEF,
+		fee:        cRes.FeeSats,
+		spend:      cRes.SpendSats,
+		nextStateQ: nextSt.StateHash,
+	}, nil
+}
+
+func (s *Service) buildGenesisAnchorTx(ctx context.Context, p anchorTxParams) (*builtAnchorTx, error) {
+	state := contracts.AnchorState{
+		Shard:     p.shardID,
+		OwnerPub:  p.genesisPubHex,
+		OwnerPKH:  p.ownerPKH,
+		N:         0,
+		Size:      uint64(p.leafCount),
+		R:         p.root,
+		Rp:        p.rp,
+		StateHash: p.nextStateQ,
+		MmrRoot:   p.mmrRoot,
+		Tag:       core.TagRPrime,
+		Metanet:   true,
+	}
+	lockScript, err := contracts.EncodeAnchorLockingScript(state)
+	if err != nil {
+		return nil, err
+	}
+	anchorSpec := &nwallet.OutputTagSpec{
+		Basket: nwallet.BasketAnchors,
+		Tags:   []string{"anchor", "shard:" + p.shard, "batch:0"},
+		CustomInstructions: fmt.Sprintf(`{"v":1,"kind":"anchor","shard":%q,"shardId":%q,"n":0,"size":%d,"R":%q,"Rp":%q,"Q":%q,"mmr":%q}`,
+			p.shard, p.shardID, p.leafCount, hex.EncodeToString(p.root), hex.EncodeToString(p.rp), hex.EncodeToString(p.nextStateQ), hex.EncodeToString(p.mmrRoot)),
+	}
+	meta := nwallet.ActionAnchorShard(p.shard, 0, p.leafCount)
+	tx, beef, fee, spend, err := s.port.BuildFundedTxWithBasket(ctx, []*transaction.TransactionOutput{chain.AnchorOutput(lockScript)}, meta.Description, meta.Labels, anchorSpec)
+	if err != nil {
+		return nil, err
+	}
+	return &builtAnchorTx{
+		tx:         tx,
+		beef:       beef,
+		fee:        fee,
+		spend:      spend,
+		nextStateQ: p.nextStateQ,
+	}, nil
+}
+
+func (s *Service) finalizeAnchorBEEF(ctx context.Context, txid string, beef []byte, tx *transaction.Transaction) ([]byte, bool, int64, error) {
+	var settled bool
+	var height int64
+	if tx.MerklePath != nil {
+		beef, settled, height = s.embedVerifiedAnchorBUMP(ctx, txid, beef, tx, tx.MerklePath, tx.MerklePath.BlockHeight)
+	} else if s.port.Network() == "memory" {
+		if mp, h, ok := s.port.Proof(ctx, txid); ok && mp != nil {
+			beef, settled, height = s.embedVerifiedAnchorBUMP(ctx, txid, beef, tx, mp, h)
+		}
+	}
+	if len(beef) == 0 {
+		var bErr error
+		beef, bErr = chain.SafeAtomicBEEF(tx)
+		if bErr != nil {
+			return nil, false, 0, fmt.Errorf("memory: encode AtomicBEEF: %w", bErr)
+		}
+	}
+	return beef, settled, height, nil
+}
+
 // AnchorShard commits all unanchored fragments in shard into a real NektarAnchor BSV transaction,
 // enforcing Merkle Automaton StateHash (Q_n) chaining and O(log N) MmrRoot accumulation on-chain,
 // serialized per-shard with durable pre-broadcast pending_anchors persistence, guarded by SpendGuard.
@@ -27,18 +232,15 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 	defer unlock()
 
 	unanchored, err := s.db.ListUnanchored(shard)
-	if err != nil {
+	if err != nil || len(unanchored) == 0 {
 		return nil, err
-	}
-	if len(unanchored) == 0 {
-		return nil, nil
 	}
 	leaves := make([][]byte, len(unanchored))
 	seqs := make([]int64, len(unanchored))
 	for i, f := range unanchored {
-		lb, err := hex.DecodeString(f.Leaf)
-		if err != nil {
-			return nil, fmt.Errorf("memory: decode leaf seq=%d: %w", f.Seq, err)
+		lb, dErr := hex.DecodeString(f.Leaf)
+		if dErr != nil {
+			return nil, fmt.Errorf("memory: decode leaf seq=%d: %w", f.Seq, dErr)
 		}
 		leaves[i] = lb
 		seqs[i] = f.Seq
@@ -57,7 +259,7 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 	var nextN int64
 	mmr, _ := core.NewMMR(nil)
 	for _, a := range anchors {
-		if rb, rErr := hex.DecodeString(a.RootHex); rErr == nil && len(rb) == 32 {
+		if rb := decodeHex32(a.RootHex); rb != nil {
 			_, _ = mmr.Append(rb)
 		}
 	}
@@ -71,32 +273,12 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 		if err != nil {
 			return nil, err
 		}
-		if last.StateHash != "" {
-			if sq, sErr := hex.DecodeString(last.StateHash); sErr == nil && len(sq) == 32 {
-				prevStateQ = sq
-			}
+		if sq := decodeHex32(last.StateHash); sq != nil {
+			prevStateQ = sq
 		}
 	}
 	rp := core.ChainRp(prevRp, root, uint64(len(leaves)))
-
-	// Compute canonical batchMetaHash binding latest treeHash, active Cedar policyCommit, and ontologyHead.
-	var treeHashBytes, policyHashBytes, ontologyHashBytes []byte
-	if latestCommits, cErr := s.db.ListMemCommits(shard, "", 1); cErr == nil && len(latestCommits) > 0 && latestCommits[0].TreeHash != "" {
-		if tb, err := hex.DecodeString(latestCommits[0].TreeHash); err == nil && len(tb) == 32 {
-			treeHashBytes = tb
-		}
-	}
-	if pc := s.PolicyCommit(); pc != nil && pc.Hash != "" {
-		if pb, err := hex.DecodeString(pc.Hash); err == nil && len(pb) == 32 {
-			policyHashBytes = pb
-		}
-	}
-	if oh := s.OntologyHead(); oh != "" {
-		if ob, err := hex.DecodeString(oh); err == nil && len(ob) == 32 {
-			ontologyHashBytes = ob
-		}
-	}
-	batchMetaHash := core.ComputeBatchMetaHash(treeHashBytes, policyHashBytes, ontologyHashBytes)
+	batchMetaHash := s.computeAnchorBatchMetaHash(shard)
 	nextStateQ := core.ChainStateQ(prevStateQ, root, batchMetaHash, mmrRoot)
 
 	genesisPubHex, shardID, err := s.resolveRepoGenesis(ctx, shard, anchors)
@@ -104,31 +286,8 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 		return nil, err
 	}
 
-	// Guard against clobbering an existing in-flight pending anchor for (shard, nextN):
-	// run per-shard reconciliation directly so confirmed-broadcast first-party anchors promote
-	// immediately instead of stalling the shard behind a mined block wait!
-	if existingPending, pErr := s.db.ListPendingAnchors(); pErr == nil {
-		for _, p := range existingPending {
-			if p.Shard == shard && p.N == nextN {
-				if p.TxID == "" {
-					if dErr := s.db.DeletePendingAnchor(p.Shard, p.N); dErr != nil {
-						return nil, fmt.Errorf("memory: delete empty pending anchor (%s, n=%d): %w", p.Shard, p.N, dErr)
-					}
-					break
-				}
-				recBatch, cleaned, wStatus, recErr := s.reconcilePendingAnchorLocked(ctx, p, shardID)
-				if recErr != nil {
-					return nil, recErr
-				}
-				if recBatch != nil {
-					return recBatch, nil
-				}
-				if cleaned {
-					break
-				}
-				return nil, fmt.Errorf("memory: pending anchor (%s, n=%d, txid=%s, walletStatus=%q) still awaiting reconciliation", shard, nextN, p.TxID, wStatus)
-			}
-		}
+	if recBatch, pErr := s.checkExistingPendingAnchor(ctx, shard, nextN, shardID); pErr != nil || recBatch != nil {
+		return recBatch, pErr
 	}
 
 	// Persist pending_anchors intent BEFORE building/broadcasting so a crash after broadcast is recoverable!
@@ -161,122 +320,38 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 		ownerPKH = fpkh
 	}
 
-	var (
-		tx    *transaction.Transaction
-		beef  []byte
-		fee   uint64
-		spend uint64
-	)
-
-	// STRICT UTXO LINEAGE ONLY:
-	// - Genesis (n == 0): mint a spendable META NektarAnchor covenant UTXO under the repo's unique BRC-43 GenesisOwner.
-	// - Successor (n >= 1): MUST spend last.TxID:0 via NektarAnchor.Append() (Input 0 = prior anchor UTXO,
-	//   Input 1+ = wallet fuel, Output 0 = successor anchor UTXO, Output 1 = change), verified by the
-	//   post-Chronicle Bitcoin Script VM before broadcast. No disconnected fallback UTXO is permitted.
-	if len(anchors) > 0 {
-		last := anchors[len(anchors)-1]
-		var prevTx *transaction.Transaction
-		if len(last.Beef) > 0 {
-			if _, parsed, _, pErr := guard.ParseBEEF(last.Beef, guard.DefaultBound); pErr == nil && parsed != nil {
-				prevTx = parsed
-			}
-		}
-		if prevTx == nil && last.TxID != "" {
-			prevTx = s.port.Tx(last.TxID)
-		}
-		if prevTx == nil || len(prevTx.Outputs) == 0 || prevTx.Outputs[0] == nil || prevTx.Outputs[0].LockingScript == nil {
-			return nil, fmt.Errorf("memory: cannot append anchor (%s, n=%d): prior NektarAnchor UTXO %s:0 unavailable", shard, nextN, last.TxID)
-		}
-		if !contracts.IsSpendableNektarAnchorScript(*prevTx.Outputs[0].LockingScript) {
-			return nil, fmt.Errorf("memory: cannot append anchor (%s, n=%d): prior output %s:0 is not a spendable NektarAnchor UTXO", shard, nextN, last.TxID)
-		}
-		prevSt, dErr := contracts.DecodeNektarAnchor(*prevTx.Outputs[0].LockingScript)
-		if dErr != nil {
-			return nil, fmt.Errorf("memory: decode prior anchor (%s, n=%d): %w", shard, nextN, dErr)
-		}
-		if prevSt.Shard != shardID || prevSt.N != uint64(last.N) {
-			return nil, fmt.Errorf("memory: prior anchor state mismatch (%s, got shard=%s n=%d want shard=%s n=%d)", shard, prevSt.Shard, prevSt.N, shardID, last.N)
-		}
-		// Compute nextStateQ directly from the on-chain prevSt.StateHash so script consensus always matches.
-		nextSt, nErr := contracts.NextAnchorState(*prevSt, root, uint64(len(leaves)), batchMetaHash, mmrRoot)
-		if nErr != nil {
-			return nil, nErr
-		}
-		nextStateQ = nextSt.StateHash
-		lockScript, eErr := contracts.EncodeAnchorLockingScript(nextSt)
-		if eErr != nil {
-			return nil, eErr
-		}
-		anchorSpec := &nwallet.OutputTagSpec{
-			Basket: nwallet.BasketAnchors,
-			Tags:   []string{"anchor", "shard:" + shard, fmt.Sprintf("batch:%d", nextN)},
-			CustomInstructions: fmt.Sprintf(`{"v":1,"kind":"anchor","shard":%q,"shardId":%q,"n":%d,"size":%d,"R":%q,"Rp":%q,"Q":%q,"mmr":%q}`,
-				shard, shardID, nextN, len(leaves), hex.EncodeToString(root), hex.EncodeToString(rp), hex.EncodeToString(nextStateQ), hex.EncodeToString(mmrRoot)),
-		}
-		meta := nwallet.ActionAnchorAppend(shard, nextN, len(leaves))
-		cRes, cErr := s.port.BuildCovenantSpendTx(ctx, chain.CovenantSpendRequest{
-			InputTx:               prevTx,
-			InputBEEF:             last.Beef,
-			InputVout:             0,
-			Outputs:               []*transaction.TransactionOutput{chain.AnchorOutput(lockScript)},
-			UnlockingScriptLength: 5600,
-			FuelFromWallet:        true,
-			Description:           meta.Description,
-			Labels:                meta.Labels,
-			OutputSpec:            anchorSpec,
-			BuildUnlock: func(spendTx *transaction.Transaction, changePKH []byte, changeSats uint64) (*script.Script, error) {
-				return contracts.BuildAnchorAppendUnlock(
-					ctx, spendTx, 0, prevTx.Outputs[0], root, uint64(len(leaves)),
-					batchMetaHash, mmrRoot,
-					changePKH, changeSats, s.port.SignCovenantSighash,
-				)
-			},
-		})
-		if cErr != nil {
-			if errors.Is(cErr, nwallet.ErrBroadcastUnknown) {
-				cleanupPending = false
-			}
-			return nil, fmt.Errorf("memory: NektarAnchor.Append (%s, n=%d): %w", shard, nextN, cErr)
-		}
-		tx, beef, fee, spend = cRes.Tx, cRes.BEEF, cRes.FeeSats, cRes.SpendSats
-	} else {
-		state := contracts.AnchorState{
-			Shard:     shardID,
-			OwnerPub:  genesisPubHex,
-			OwnerPKH:  ownerPKH,
-			N:         0,
-			Size:      uint64(len(leaves)),
-			R:         root,
-			Rp:        rp,
-			StateHash: nextStateQ,
-			MmrRoot:   mmrRoot,
-			Tag:       core.TagRPrime,
-			Metanet:   true,
-		}
-		lockScript, err := contracts.EncodeAnchorLockingScript(state)
-		if err != nil {
-			return nil, err
-		}
-		anchorSpec := &nwallet.OutputTagSpec{
-			Basket: nwallet.BasketAnchors,
-			Tags:   []string{"anchor", "shard:" + shard, "batch:0"},
-			CustomInstructions: fmt.Sprintf(`{"v":1,"kind":"anchor","shard":%q,"shardId":%q,"n":0,"size":%d,"R":%q,"Rp":%q,"Q":%q,"mmr":%q}`,
-				shard, shardID, len(leaves), hex.EncodeToString(root), hex.EncodeToString(rp), hex.EncodeToString(nextStateQ), hex.EncodeToString(mmrRoot)),
-		}
-		meta := nwallet.ActionAnchorShard(shard, 0, len(leaves))
-		tx, beef, fee, spend, err = s.port.BuildFundedTxWithBasket(ctx, []*transaction.TransactionOutput{chain.AnchorOutput(lockScript)}, meta.Description, meta.Labels, anchorSpec)
-		if err != nil {
-			if errors.Is(err, nwallet.ErrBroadcastUnknown) {
-				cleanupPending = false
-			}
-			return nil, err
-		}
+	params := anchorTxParams{
+		shard:         shard,
+		shardID:       shardID,
+		genesisPubHex: genesisPubHex,
+		ownerPKH:      ownerPKH,
+		nextN:         nextN,
+		leafCount:     len(leaves),
+		root:          root,
+		rp:            rp,
+		nextStateQ:    nextStateQ,
+		batchMetaHash: batchMetaHash,
+		mmrRoot:       mmrRoot,
 	}
-	if uErr := s.db.UpdatePendingAnchorTx(shard, nextN, tx.TxID().String(), beef); uErr != nil {
+	var built *builtAnchorTx
+	if len(anchors) > 0 {
+		built, err = s.buildAppendAnchorTx(ctx, anchors[len(anchors)-1], params)
+	} else {
+		built, err = s.buildGenesisAnchorTx(ctx, params)
+	}
+	if err != nil {
+		if errors.Is(err, nwallet.ErrBroadcastUnknown) {
+			cleanupPending = false
+		}
+		return nil, err
+	}
+	nextStateQ = built.nextStateQ
+
+	if uErr := s.db.UpdatePendingAnchorTx(shard, nextN, built.tx.TxID().String(), built.beef); uErr != nil {
 		cleanupPending = false
 		return nil, fmt.Errorf("memory: persist pending anchor txid: %w", uErr)
 	}
-	txid, err := s.port.Broadcast(ctx, tx, fee, spend)
+	txid, err := s.port.Broadcast(ctx, built.tx, built.fee, built.spend)
 	if err != nil {
 		if !errors.Is(err, nwallet.ErrSpendRejected) {
 			cleanupPending = false
@@ -286,21 +361,9 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 	// Broadcast succeeded: keep pending_anchors intact until RecordBatchAnchor atomically commits and clears it.
 	cleanupPending = false
 
-	var settled bool
-	var height int64
-	if tx.MerklePath != nil {
-		beef, settled, height = s.embedVerifiedAnchorBUMP(ctx, txid, beef, tx, tx.MerklePath, tx.MerklePath.BlockHeight)
-	} else if s.port.Network() == "memory" {
-		if mp, h, ok := s.port.Proof(ctx, txid); ok && mp != nil {
-			beef, settled, height = s.embedVerifiedAnchorBUMP(ctx, txid, beef, tx, mp, h)
-		}
-	}
-	if len(beef) == 0 {
-		var bErr error
-		beef, bErr = chain.SafeAtomicBEEF(tx)
-		if bErr != nil {
-			return nil, fmt.Errorf("memory: encode AtomicBEEF: %w", bErr)
-		}
+	beef, settled, height, err := s.finalizeAnchorBEEF(ctx, txid, built.beef, built.tx)
+	if err != nil {
+		return nil, err
 	}
 	batch := store.BatchAnchor{
 		Shard:       shard,

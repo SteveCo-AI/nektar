@@ -73,6 +73,71 @@ func (s *Service) embedVerifiedAnchorBUMP(
 	return newBeef, true, int64(height)
 }
 
+func (s *Service) isConfirmedPendingBroadcast(ctx context.Context, txid string, beef []byte, walletStatus string) (bool, error) {
+	if len(beef) == 0 {
+		return false, nil
+	}
+	parsedBeef, parsedTx, _, pErr := guard.ParseBEEF(beef, guard.DefaultBound)
+	if pErr != nil || parsedTx == nil {
+		return false, nil
+	}
+	if s.port.Network() != "memory" {
+		if sErr := chain.VerifyTransactionSPV(ctx, parsedTx, parsedBeef, s.port.Tracker()); sErr != nil {
+			if errors.Is(sErr, chain.ErrTrackerUnavailable) {
+				return false, sErr
+			}
+			return false, nil
+		}
+	}
+	if walletStatus == "completed" || walletStatus == "unproven" || walletStatus == "unmined" {
+		return true, nil
+	}
+	return s.port.Engine() == nil && walletStatus == "" && s.port.Tx(txid) != nil, nil
+}
+
+func (s *Service) promotePendingAnchor(
+	ctx context.Context,
+	p store.PendingAnchor,
+	shardID string,
+	beef []byte,
+	tx *transaction.Transaction,
+	mined bool,
+	mp *transaction.MerklePath,
+	height uint32,
+) (*store.BatchAnchor, error) {
+	var settled bool
+	var blockHeight int64
+	if mined && mp != nil {
+		beef, settled, blockHeight = s.embedVerifiedAnchorBUMP(ctx, p.TxID, beef, tx, mp, height)
+	}
+	batch := store.BatchAnchor{
+		Shard:       p.Shard,
+		ShardID:     shardID,
+		N:           p.N,
+		Size:        len(p.Seqs),
+		RootHex:     p.RootHex,
+		ChainedHex:  p.ChainedHex,
+		StateHash:   p.StateHash,
+		MmrRoot:     p.MmrRoot,
+		TxID:        p.TxID,
+		Beef:        beef,
+		Settled:     settled,
+		BlockHeight: blockHeight,
+		CreatedAt:   p.CreatedAt,
+	}
+	if p.Kind == "rotate" {
+		batch.Size = 0
+		if uErr := s.db.UpdateAnchorHead(p.Shard, p.N, p.TxID, beef, settled, blockHeight); uErr != nil {
+			return nil, uErr
+		}
+		return &batch, nil
+	}
+	if rErr := s.db.RecordBatchAnchor(batch, p.Seqs); rErr != nil {
+		return nil, rErr
+	}
+	return &batch, nil
+}
+
 func (s *Service) reconcilePendingAnchorLocked(ctx context.Context, p store.PendingAnchor, shardID string) (recorded *store.BatchAnchor, cleaned bool, wStatus string, err error) {
 	if p.TxID == "" {
 		if dErr := s.db.DeletePendingAnchor(p.Shard, p.N); dErr != nil {
@@ -113,74 +178,18 @@ func (s *Service) reconcilePendingAnchorLocked(ctx context.Context, p store.Pend
 	// (1) header-verified mined BUMP (mined && mp != nil), OR
 	// (2) carried first-party AtomicBEEF whose input ancestry passes VerifyTransactionSPV (on live networks)
 	//     and is already confirmed in local wallet state ('completed'/'unproven'/'unmined') or recorded in client-mode journal.
-	// Never call RelayExternalTx on first-party anchors or promote 'submission_unknown'/'failed'/'aborted'/'nosend'.
 	confirmedBroadcast := mined && mp != nil
-	if !confirmedBroadcast && len(beef) > 0 {
-		parsedBeef, parsedTx, _, pErr := guard.ParseBEEF(beef, guard.DefaultBound)
-		if pErr == nil && parsedTx != nil {
-			ancestryOK := s.port.Network() == "memory"
-			if !ancestryOK {
-				if sErr := chain.VerifyTransactionSPV(ctx, parsedTx, parsedBeef, s.port.Tracker()); sErr == nil {
-					ancestryOK = true
-				} else if errors.Is(sErr, chain.ErrTrackerUnavailable) {
-					return nil, false, walletStatus, sErr
-				}
-			}
-			if ancestryOK {
-				if walletStatus == "completed" || walletStatus == "unproven" || walletStatus == "unmined" {
-					confirmedBroadcast = true
-				} else if s.port.Engine() == nil && walletStatus == "" && s.port.Tx(p.TxID) != nil {
-					confirmedBroadcast = true
-				}
-			}
+	if !confirmedBroadcast {
+		var spvErr error
+		confirmedBroadcast, spvErr = s.isConfirmedPendingBroadcast(ctx, p.TxID, beef, walletStatus)
+		if spvErr != nil {
+			return nil, false, walletStatus, spvErr
 		}
 	}
 
 	if len(beef) > 0 && confirmedBroadcast {
-		var settled bool
-		var blockHeight int64
-		if mined && mp != nil {
-			beef, settled, blockHeight = s.embedVerifiedAnchorBUMP(ctx, p.TxID, beef, tx, mp, height)
-		}
-		if p.Kind == "rotate" {
-			if uErr := s.db.UpdateAnchorHead(p.Shard, p.N, p.TxID, beef, settled, blockHeight); uErr != nil {
-				return nil, false, walletStatus, uErr
-			}
-			updated := store.BatchAnchor{
-				Shard:       p.Shard,
-				ShardID:     shardID,
-				N:           p.N,
-				RootHex:     p.RootHex,
-				ChainedHex:  p.ChainedHex,
-				StateHash:   p.StateHash,
-				MmrRoot:     p.MmrRoot,
-				TxID:        p.TxID,
-				Beef:        beef,
-				Settled:     settled,
-				BlockHeight: blockHeight,
-				CreatedAt:   p.CreatedAt,
-			}
-			return &updated, false, walletStatus, nil
-		}
-		batch := store.BatchAnchor{
-			Shard:       p.Shard,
-			ShardID:     shardID,
-			N:           p.N,
-			Size:        len(p.Seqs),
-			RootHex:     p.RootHex,
-			ChainedHex:  p.ChainedHex,
-			StateHash:   p.StateHash,
-			MmrRoot:     p.MmrRoot,
-			TxID:        p.TxID,
-			Beef:        beef,
-			Settled:     settled,
-			BlockHeight: blockHeight,
-			CreatedAt:   p.CreatedAt,
-		}
-		if rErr := s.db.RecordBatchAnchor(batch, p.Seqs); rErr != nil {
-			return nil, false, walletStatus, rErr
-		}
-		return &batch, false, walletStatus, nil
+		batch, pErr := s.promotePendingAnchor(ctx, p, shardID, beef, tx, mined, mp, height)
+		return batch, false, walletStatus, pErr
 	}
 	if len(beef) == 0 && !mined && walletStatus == "" {
 		if dErr := s.db.DeletePendingAnchor(p.Shard, p.N); dErr != nil {

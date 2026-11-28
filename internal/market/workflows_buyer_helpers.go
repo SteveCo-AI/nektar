@@ -104,27 +104,35 @@ func buyerLookupMultiHubParallelWF(ctx workflow.Context, hosts []string, dealID 
 	return out
 }
 
-func buyerAwaitApprovalSignal(
-	ctx workflow.Context,
-	dealID, kind string,
-	want bstack.WantAd,
-	chosen *bstack.OfferAd,
-	reason string,
-	maxExtraSats uint64,
-	approvalTimeout time.Duration,
-	st *DealState,
-) (bool, error) {
+type buyerApprovalReq struct {
+	DealID          string          `json:"dealId"`
+	Kind            string          `json:"kind,omitempty"`
+	ApprID          string          `json:"apprId,omitempty"`
+	SigToken        string          `json:"sigToken,omitempty"`
+	Want            bstack.WantAd   `json:"want"`
+	Chosen          *bstack.OfferAd `json:"chosen,omitempty"`
+	Reason          string          `json:"reason"`
+	MaxExtraSats    uint64          `json:"maxExtraSats"`
+	ApprovalTimeout time.Duration   `json:"approvalTimeout,omitempty"`
+	TimeoutSec      int64           `json:"timeoutSec,omitempty"`
+}
+
+func buyerAwaitApprovalSignal(ctx workflow.Context, req buyerApprovalReq, st *DealState) (bool, error) {
 	var acts *workflowActivities
-	apprTimeout := approvalTimeout
+	apprTimeout := req.ApprovalTimeout
 	if apprTimeout <= 0 {
 		apprTimeout = 15 * time.Minute
 	}
-	apprID := fmt.Sprintf("appr-%s-%s", dealID, kind)
+	apprID := fmt.Sprintf("appr-%s-%s", req.DealID, req.Kind)
 	sigName := "approval:" + apprID
-	sigToken := fmt.Sprintf("wf:%s:%s", dealID, sigName)
+	sigToken := fmt.Sprintf("wf:%s:%s", req.DealID, sigName)
 	sigCh := workflow.NewSignalChannel[ApprovalDecision](ctx, sigName)
 
-	pNow, err := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.BuyerPersistApproval, dealID, apprID, sigToken, want, chosen, reason, maxExtraSats, int64(apprTimeout.Seconds())).Get(ctx)
+	persistReq := req
+	persistReq.ApprID = apprID
+	persistReq.SigToken = sigToken
+	persistReq.TimeoutSec = int64(apprTimeout.Seconds())
+	pNow, err := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.BuyerPersistApproval, persistReq).Get(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -132,7 +140,7 @@ func buyerAwaitApprovalSignal(
 	st.Status = "approval_pending"
 	st.ApprovalID = apprID
 	st.AwakeableID = sigToken
-	st.Error = reason + " [approvalId=" + apprID + "]"
+	st.Error = req.Reason + " [approvalId=" + apprID + "]"
 	st.UpdatedAt = pNow
 
 	tCtx, cancelTimer := workflow.WithCancel(ctx)
@@ -241,7 +249,8 @@ func (a *workflowActivities) DisarmEscrowGuardian(ctx context.Context, escrowTxI
 	return wc.MarkEscrowGuardianClaimed(ctx, escrowTxID)
 }
 
-func (a *workflowActivities) BuyerPersistApproval(_ context.Context, dealID, apprID, sigToken string, want bstack.WantAd, chosen *bstack.OfferAd, reason string, maxExtraSats uint64, timeoutSec int64) (int64, error) {
+func (a *workflowActivities) BuyerPersistApproval(_ context.Context, req buyerApprovalReq) (int64, error) {
+	dealID, apprID, sigToken, want, chosen, reason, maxExtraSats, timeoutSec := req.DealID, req.ApprID, req.SigToken, req.Want, req.Chosen, req.Reason, req.MaxExtraSats, req.TimeoutSec
 	now := time.Now().Unix()
 	wantJSON, _ := json.Marshal(want)
 	if a.eng.mem != nil && a.eng.mem.DB() != nil {

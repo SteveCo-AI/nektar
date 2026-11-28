@@ -592,9 +592,8 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 		badSig, _ := bstack.SignArtifact(k2, forgedOffer) // signed by k2!
 		badBody, _ := json.Marshal(bstack.SignedOffer{Offer: forgedOffer, Sig: badSig})
 		badBEEF, _ := discovery.BuildMarketBEEF(bstack.MarketPayload{Kind: bstack.KindOffer, Body: badBody})
-		if err := alpha.disc.SubmitBEEF(ctx, hub1URL, badBEEF, []string{bstack.LaneOf("memory", "ops")}); err != nil {
-			// Good if rejected at HTTP level; if 200 steak with 0 admitted outputs, verify lookup does NOT return it!
-		}
+		// Good if rejected at HTTP level; if 200 steak with 0 admitted outputs, verify lookup does NOT return it.
+		_ = alpha.disc.SubmitBEEF(ctx, hub1URL, badBEEF, []string{bstack.LaneOf("memory", "ops")})
 		qBytes, _ := json.Marshal(map[string]any{"service": bstack.LookupService, "query": bstack.MarketQuery{Kind: bstack.KindOffer, WantID: "w-1"}})
 		lResp, _ := http.Post(hub1URL+"/lookup", "application/json", bytes.NewReader(qBytes))
 		lRaw, _ := io.ReadAll(lResp.Body)

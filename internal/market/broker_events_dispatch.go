@@ -396,7 +396,13 @@ func (b *Broker) dispatchOfferToStandingOrders(off bstack.OfferAd) {
 		if !standingOrderOntologyMatches(context.Background(), b.mem, entry.OntologyID, entry.AllowBridge, off.OntologyID) {
 			continue
 		}
-		if !standingOrderNMUMatches(entry.MinGrade, entry.MaxSatsPer1kUnits, entry.FreshnessClass, entry.RequiredRights, entry.PricingMode, off, now) {
+		if !standingOrderNMUMatches(standingNMUFilter{
+			MinGrade:       entry.MinGrade,
+			MaxSatsPer1k:   entry.MaxSatsPer1kUnits,
+			FreshnessClass: entry.FreshnessClass,
+			RequiredRights: entry.RequiredRights,
+			PricingMode:    entry.PricingMode,
+		}, off, now) {
 			continue
 		}
 		targets = append(targets, entry.OrderID)

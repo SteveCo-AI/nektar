@@ -69,16 +69,40 @@ type RecalledFragment struct {
 	CreatedAt      int64                   `json:"createdAt"`
 }
 
+type openPlaintextOpts struct {
+	principal       policy.Principal
+	callerPub       string
+	clearance       *lattice.Clearance
+	disallowBorg    bool
+	disallowPrivate bool
+}
+
+func (s *Service) openLatticeEnvelope(ctx context.Context, env *lattice.SealedEnvelope, opts openPlaintextOpts) ([]byte, error) {
+	switch {
+	case opts.clearance != nil:
+		var man *lattice.Manifest
+		if s.lattice != nil {
+			man, _ = s.lattice.BuildManifest(ctx, env.Shard, env.Epoch)
+		}
+		return lattice.OpenWithClearance(env, opts.clearance, man)
+	case s.lattice != nil:
+		return s.lattice.OpenFragmentForPrincipal(ctx, env, int(opts.principal.Level))
+	default:
+		return nil, fmt.Errorf("memory: lattice manager unavailable")
+	}
+}
+
+func verifyContentSHA256(data []byte, wantHex string) bool {
+	if wantHex == "" {
+		return true
+	}
+	sum := sha256.Sum256(data)
+	return strings.EqualFold(hex.EncodeToString(sum[:]), wantHex)
+}
+
 // openFragmentPlaintext decrypts a Borg- or CLKA-encrypted fragment (or returns public plaintext)
 // and cryptographically verifies core.VerifyHDP(plaintext, r.Provenance, hdpBytes). Fails closed on any error.
-func (s *Service) openFragmentPlaintext(
-	ctx context.Context,
-	r store.FragmentRecord,
-	principal policy.Principal,
-	callerPub string,
-	clearance *lattice.Clearance,
-	disallowBorg, disallowPrivate bool,
-) ([]byte, bool) {
+func (s *Service) openFragmentPlaintext(ctx context.Context, r store.FragmentRecord, opts openPlaintextOpts) ([]byte, bool) {
 	if r.Forgotten {
 		return nil, false
 	}
@@ -89,14 +113,14 @@ func (s *Service) openFragmentPlaintext(
 	var plaintext []byte
 	switch {
 	case r.BorgGroup != "":
-		if disallowBorg || callerPub == "" || len(r.KeyedMeta) == 0 {
+		if opts.disallowBorg || opts.callerPub == "" || len(r.KeyedMeta) == 0 {
 			return nil, false
 		}
 		var env bstack.SealedEnvelope
 		if err := json.Unmarshal(r.KeyedMeta, &env); err != nil {
 			return nil, false
 		}
-		epochSym, err := s.groups.EpochKey(r.BorgGroup, callerPub, r.BorgEpoch)
+		epochSym, err := s.groups.EpochKey(r.BorgGroup, opts.callerPub, r.BorgEpoch)
 		if err != nil {
 			return nil, false
 		}
@@ -107,26 +131,14 @@ func (s *Service) openFragmentPlaintext(
 		}
 		plaintext = opened
 	case r.LatticeEpoch > 0:
-		if disallowPrivate || len(r.KeyedMeta) == 0 {
+		if opts.disallowPrivate || len(r.KeyedMeta) == 0 {
 			return nil, false
 		}
 		var env lattice.SealedEnvelope
 		if err := json.Unmarshal(r.KeyedMeta, &env); err != nil {
 			return nil, false
 		}
-		var opened []byte
-		var err error
-		if clearance != nil {
-			var man *lattice.Manifest
-			if s.lattice != nil {
-				man, _ = s.lattice.BuildManifest(ctx, env.Shard, env.Epoch)
-			}
-			opened, err = lattice.OpenWithClearance(&env, clearance, man)
-		} else if s.lattice != nil {
-			opened, err = s.lattice.OpenFragmentForPrincipal(ctx, &env, int(principal.Level))
-		} else {
-			return nil, false
-		}
+		opened, err := s.openLatticeEnvelope(ctx, &env, opts)
 		if err != nil {
 			return nil, false
 		}
@@ -147,106 +159,160 @@ func (s *Service) OpenBlobAuthorized(ctx context.Context, b memrepo.BlobObject, 
 	if principal.ID == "" {
 		principal = ownerPrincipal()
 	}
-	return s.openBlobPlaintext(ctx, b, principal, "", nil, disallowBorg, false)
+	return s.openBlobPlaintext(ctx, b, openPlaintextOpts{
+		principal:    principal,
+		disallowBorg: disallowBorg,
+	})
+}
+
+func (s *Service) openUnencryptedBlob(b memrepo.BlobObject) ([]byte, bool) {
+	if len(b.Inline) > 0 {
+		if !verifyContentSHA256(b.Inline, b.ContentSHA256) {
+			return nil, false
+		}
+		return b.Inline, true
+	}
+	if b.ChirpURL == "" || s.objects == nil {
+		return nil, false
+	}
+	resolved, rErr := bstack.ResolveChirp(s.objects, b.ChirpURL)
+	if rErr != nil || !verifyContentSHA256(resolved, b.ContentSHA256) {
+		return nil, false
+	}
+	return resolved, true
+}
+
+func (s *Service) openEncryptedBlob(ctx context.Context, b memrepo.BlobObject, opts openPlaintextOpts) ([]byte, bool) {
+	if len(b.KeyedMeta) == 0 {
+		return nil, false
+	}
+	switch {
+	case b.BorgGroup != "":
+		if opts.disallowBorg || opts.callerPub == "" {
+			return nil, false
+		}
+		var env bstack.SealedEnvelope
+		if jErr := json.Unmarshal(b.KeyedMeta, &env); jErr != nil || env.GroupID != b.BorgGroup || env.Epoch != b.BorgEpoch {
+			return nil, false
+		}
+		epochSym, kErr := s.groups.EpochKey(b.BorgGroup, opts.callerPub, b.BorgEpoch)
+		if kErr != nil {
+			return nil, false
+		}
+		opened, oErr := bstack.OpenWithEpoch(&env, epochSym)
+		core.Zero32Array(&epochSym)
+		return opened, oErr == nil
+	case b.LatticeEpoch > 0:
+		if opts.disallowPrivate {
+			return nil, false
+		}
+		var env lattice.SealedEnvelope
+		if jErr := json.Unmarshal(b.KeyedMeta, &env); jErr != nil || env.Epoch != b.LatticeEpoch {
+			return nil, false
+		}
+		opened, oErr := s.openLatticeEnvelope(ctx, &env, opts)
+		return opened, oErr == nil
+	default:
+		return nil, false
+	}
 }
 
 // openBlobPlaintext decrypts an encrypted BlobObject (BorgGroup or CLKA) ephemerally in memory
 // and verifies ContentSHA256. Never writes plaintext to disk/SQLite/CHIRP.
-func (s *Service) openBlobPlaintext(
-	ctx context.Context,
-	b memrepo.BlobObject,
-	principal policy.Principal,
-	callerPub string,
-	clearance *lattice.Clearance,
-	disallowBorg, disallowPrivate bool,
-) ([]byte, bool) {
+func (s *Service) openBlobPlaintext(ctx context.Context, b memrepo.BlobObject, opts openPlaintextOpts) ([]byte, bool) {
 	if b.Forgotten {
 		return nil, false
 	}
 	if !b.Encrypted {
-		if len(b.Inline) > 0 {
-			if b.ContentSHA256 != "" {
-				sum := sha256.Sum256(b.Inline)
-				if !strings.EqualFold(hex.EncodeToString(sum[:]), b.ContentSHA256) {
-					return nil, false
-				}
-			}
-			return b.Inline, true
-		}
-		if b.ChirpURL != "" && s.objects != nil {
-			if resolved, rErr := bstack.ResolveChirp(s.objects, b.ChirpURL); rErr == nil {
-				if b.ContentSHA256 != "" {
-					sum := sha256.Sum256(resolved)
-					if !strings.EqualFold(hex.EncodeToString(sum[:]), b.ContentSHA256) {
-						return nil, false
-					}
-				}
-				return resolved, true
-			}
-		}
-		return nil, false
+		return s.openUnencryptedBlob(b)
 	}
-	if len(b.KeyedMeta) == 0 {
+	opened, ok := s.openEncryptedBlob(ctx, b, opts)
+	if !ok || !verifyContentSHA256(opened, b.ContentSHA256) {
 		return nil, false
-	}
-	var opened []byte
-	if b.BorgGroup != "" {
-		if disallowBorg || callerPub == "" {
-			return nil, false
-		}
-		var env bstack.SealedEnvelope
-		if jErr := json.Unmarshal(b.KeyedMeta, &env); jErr != nil {
-			return nil, false
-		}
-		if env.GroupID != b.BorgGroup || env.Epoch != b.BorgEpoch {
-			return nil, false
-		}
-		epochSym, kErr := s.groups.EpochKey(b.BorgGroup, callerPub, b.BorgEpoch)
-		if kErr != nil {
-			return nil, false
-		}
-		var oErr error
-		opened, oErr = bstack.OpenWithEpoch(&env, epochSym)
-		core.Zero32Array(&epochSym)
-		if oErr != nil {
-			return nil, false
-		}
-	} else if b.LatticeEpoch > 0 {
-		if disallowPrivate {
-			return nil, false
-		}
-		var env lattice.SealedEnvelope
-		if jErr := json.Unmarshal(b.KeyedMeta, &env); jErr != nil {
-			return nil, false
-		}
-		if env.Epoch != b.LatticeEpoch {
-			return nil, false
-		}
-		var oErr error
-		if clearance != nil {
-			var man *lattice.Manifest
-			if s.lattice != nil {
-				man, _ = s.lattice.BuildManifest(ctx, env.Shard, env.Epoch)
-			}
-			opened, oErr = lattice.OpenWithClearance(&env, clearance, man)
-		} else if s.lattice != nil {
-			opened, oErr = s.lattice.OpenFragmentForPrincipal(ctx, &env, int(principal.Level))
-		} else {
-			return nil, false
-		}
-		if oErr != nil {
-			return nil, false
-		}
-	} else {
-		return nil, false
-	}
-	if b.ContentSHA256 != "" {
-		sum := sha256.Sum256(opened)
-		if !strings.EqualFold(hex.EncodeToString(sum[:]), b.ContentSHA256) {
-			return nil, false
-		}
 	}
 	return opened, true
+}
+
+type recallBatchKey struct {
+	shard string
+	n     int64
+}
+
+func (s *Service) buildRecalledFragment(
+	ctx context.Context,
+	r store.FragmentRecord,
+	text string,
+	nmuMap map[int64]store.FragmentNMURow,
+	anchorSettled map[int64]bool,
+	verifySPV bool,
+	spvMemos map[recallBatchKey]*contracts.AnchorBatchMemo,
+) RecalledFragment {
+	var mod *core.Modality
+	var refines []core.RefinementEdge
+	if len(r.Provenance) > 0 {
+		if prov, pErr := core.ParseProvenance(r.Provenance); pErr == nil {
+			mod = prov.Modality
+			refines = prov.Refines
+		}
+	}
+	item := RecalledFragment{
+		Shard:          r.Shard,
+		Seq:            r.Seq,
+		Path:           r.Path,
+		CommitHash:     r.CommitHash,
+		TransitionHash: r.TransitionHash,
+		Text:           text,
+		HDP:            r.HDP,
+		Leaf:           r.Leaf,
+		Level:          r.Level,
+		Class:          r.Class,
+		Public:         r.Public,
+		LatticeEpoch:   r.LatticeEpoch,
+		BorgGroup:      r.BorgGroup,
+		BorgEpoch:      r.BorgEpoch,
+		Modality:       mod,
+		Refines:        refines,
+		AnchorTxID:     r.AnchorTxID,
+		Tainted:        r.Tainted,
+		Distilled:      r.Distilled,
+		OntologyID:     r.OntologyID,
+		CreatedAt:      r.CreatedAt,
+	}
+	if nm, hasNMU := nmuMap[r.Seq]; hasNMU {
+		item.NMU = &nmu.Spec{
+			Version:        nmu.SpecVersion,
+			Grade:          nmu.Grade(nm.Grade),
+			UnitCount:      nm.UnitCount,
+			FreshnessClass: nmu.FreshnessClass(nm.FreshnessClass),
+			ValidUntilUnix: nm.ValidUntilUnix,
+			SubjectVersion: nm.SubjectVersion,
+			UsageRights:    nmu.EffectiveRights(nmu.UsageRights(nm.UsageRights)),
+			AdvisoryNote:   nmu.AdvisoryNMUNote,
+		}
+		item.GradeMismatch = nm.GradeMismatch
+	}
+	switch {
+	case r.BatchN < 0:
+		item.AnchorState = "unanchored"
+	case anchorSettled[r.BatchN]:
+		item.AnchorState = "mined"
+	default:
+		item.AnchorState = "broadcast"
+	}
+	if verifySPV && r.BatchN >= 0 {
+		bk := recallBatchKey{shard: r.Shard, n: r.BatchN}
+		_, vr, nextMemo, pErr := s.proveWithMemo(ctx, r.Shard, r.Seq, policy.Principal{Type: "Agent", ID: "owner", Level: 100}, spvMemos[bk])
+		if nextMemo != nil {
+			spvMemos[bk] = nextMemo
+		}
+		if pErr == nil && vr != nil {
+			item.SPV = vr
+			if vr.AnchorState != "" {
+				item.AnchorState = vr.AnchorState
+			}
+		}
+	}
+	return item
 }
 
 // Recall returns active, Cedar-authorized, CLKA/Borg-decrypted fragments from shard/repo.
@@ -299,7 +365,6 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 			}
 		}
 	}
-	var out []RecalledFragment
 	anchorSettled := make(map[int64]bool)
 	if shardAnchors, aErr := s.db.ListAnchorSummaries(in.Shard); aErr == nil {
 		for _, a := range shardAnchors {
@@ -307,17 +372,18 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 		}
 	}
 	nmuMap, _ := s.db.ListFragmentNMUMeta(in.Shard)
-	type batchKey struct {
-		shard string
-		n     int64
+	spvMemos := make(map[recallBatchKey]*contracts.AnchorBatchMemo)
+	openOpts := openPlaintextOpts{
+		principal:       principal,
+		callerPub:       callerPub,
+		clearance:       in.Clearance,
+		disallowBorg:    in.DisallowBorg,
+		disallowPrivate: in.DisallowPrivate,
 	}
-	spvMemos := make(map[batchKey]*contracts.AnchorBatchMemo)
 
+	var out []RecalledFragment
 	for _, r := range records {
-		if r.Forgotten {
-			continue
-		}
-		if !in.IncludeSuperseded && superseded[r.Seq] > 0 {
+		if r.Forgotten || (!in.IncludeSuperseded && superseded[r.Seq] > 0) {
 			continue
 		}
 		// Cedar authorization gate (native cedar-go).
@@ -331,13 +397,11 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 		if err != nil || !dec.Allow {
 			continue
 		}
-
 		// Cryptographic opening + framed v2 HDP verification (CLKA, BorgGroup, or public).
-		plaintext, ok := s.openFragmentPlaintext(ctx, r, principal, callerPub, in.Clearance, in.DisallowBorg, in.DisallowPrivate)
+		plaintext, ok := s.openFragmentPlaintext(ctx, r, openOpts)
 		if !ok {
 			continue
 		}
-
 		text := string(plaintext)
 		if qLower != "" {
 			_, ftsHit := ftsRank[r.Seq]
@@ -345,73 +409,7 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 				continue
 			}
 		}
-
-		var mod *core.Modality
-		var refines []core.RefinementEdge
-		if len(r.Provenance) > 0 {
-			if prov, pErr := core.ParseProvenance(r.Provenance); pErr == nil {
-				mod = prov.Modality
-				refines = prov.Refines
-			}
-		}
-
-		item := RecalledFragment{
-			Shard:          r.Shard,
-			Seq:            r.Seq,
-			Path:           r.Path,
-			CommitHash:     r.CommitHash,
-			TransitionHash: r.TransitionHash,
-			Text:           text,
-			HDP:            r.HDP,
-			Leaf:           r.Leaf,
-			Level:          r.Level,
-			Class:          r.Class,
-			Public:         r.Public,
-			LatticeEpoch:   r.LatticeEpoch,
-			BorgGroup:      r.BorgGroup,
-			BorgEpoch:      r.BorgEpoch,
-			Modality:       mod,
-			Refines:        refines,
-			AnchorTxID:     r.AnchorTxID,
-			Tainted:        r.Tainted,
-			Distilled:      r.Distilled,
-			OntologyID:     r.OntologyID,
-			CreatedAt:      r.CreatedAt,
-		}
-		if nm, hasNMU := nmuMap[r.Seq]; hasNMU {
-			item.NMU = &nmu.Spec{
-				Version:        nmu.SpecVersion,
-				Grade:          nmu.Grade(nm.Grade),
-				UnitCount:      nm.UnitCount,
-				FreshnessClass: nmu.FreshnessClass(nm.FreshnessClass),
-				ValidUntilUnix: nm.ValidUntilUnix,
-				SubjectVersion: nm.SubjectVersion,
-				UsageRights:    nmu.EffectiveRights(nmu.UsageRights(nm.UsageRights)),
-				AdvisoryNote:   nmu.AdvisoryNMUNote,
-			}
-			item.GradeMismatch = nm.GradeMismatch
-		}
-		if r.BatchN < 0 {
-			item.AnchorState = "unanchored"
-		} else if anchorSettled[r.BatchN] {
-			item.AnchorState = "mined"
-		} else {
-			item.AnchorState = "broadcast"
-		}
-		if in.VerifySPV && r.BatchN >= 0 {
-			bk := batchKey{shard: r.Shard, n: r.BatchN}
-			_, vr, nextMemo, pErr := s.proveWithMemo(ctx, r.Shard, r.Seq, policy.Principal{Type: "Agent", ID: "owner", Level: 100}, spvMemos[bk])
-			if nextMemo != nil {
-				spvMemos[bk] = nextMemo
-			}
-			if pErr == nil && vr != nil {
-				item.SPV = vr
-				if vr.AnchorState != "" {
-					item.AnchorState = vr.AnchorState
-				}
-			}
-		}
-		out = append(out, item)
+		out = append(out, s.buildRecalledFragment(ctx, r, text, nmuMap, anchorSettled, in.VerifySPV, spvMemos))
 		if in.Limit > 0 && len(out) >= in.Limit {
 			break
 		}

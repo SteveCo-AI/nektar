@@ -710,7 +710,10 @@ func (s *Service) ReviewKnowledgeEdge(ctx context.Context, shard string, seq int
 	if fErr != nil || frag.Forgotten {
 		return nil, fmt.Errorf("memory: source fragment %s#%d unavailable for review gate", shard, seq)
 	}
-	pt, ok := s.openFragmentPlaintext(ctx, frag, ownerPrincipal(), s.port.IdentityPubHex(), nil, false, false)
+	pt, ok := s.openFragmentPlaintext(ctx, frag, openPlaintextOpts{
+		principal: ownerPrincipal(),
+		callerPub: s.port.IdentityPubHex(),
+	})
 	if !ok {
 		return nil, fmt.Errorf("memory: cannot open source fragment %s#%d plaintext for verbatim quote verification", shard, seq)
 	}

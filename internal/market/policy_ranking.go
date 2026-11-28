@@ -118,113 +118,19 @@ func RankOffersWith6DReputationAt(
 		}
 	}
 
+	ctxScore := offerScoreContext{
+		want:             want,
+		pol:              pol,
+		reps:             reps,
+		rep6D:            rep6D,
+		verifiedBondSats: verifiedBondSats,
+		useUnitPricing:   useUnitPricing,
+		rateCeiling:      rateCeiling,
+	}
 	ranked := make([]ScoredOffer, 0, len(cands))
 	for _, c := range cands {
-		o := c.offer
-		var score int64
-		if useUnitPricing && rateCeiling > 0 {
-			r := c.unitRate
-			if r > rateCeiling {
-				r = rateCeiling
-			}
-			savedRate := rateCeiling - r
-			score += int64((savedRate * 6000) / rateCeiling)
-		} else if want.MaxSats > 0 {
-			saved := want.MaxSats - o.PriceSats
-			score += int64((saved * 6000) / want.MaxSats)
-		} else {
-			score += 3000
-		}
-		if o.Direct {
-			score += 1500
-		}
-		if o.KeyCommitHex != "" && o.ChirpURL != "" {
-			score += 1500
-		}
-		// Organic peer slightly preferred over hub fallback on exact tie so the network graduates off the hub!
-		if !o.IsHub {
-			score += 250
-		}
-		// Prefer exact user-topic overlap over cluster-only overlap on tie.
-		if HasExactUserDomainOverlap(want.Domains, o.Domains) {
-			score += 250
-		}
-		if pol != nil && pol.IsPreferredSeller(o.Pub) {
-			score += 1000
-		}
-		if reps != nil {
-			if r, ok := reps[o.Pub]; ok {
-				total := r.SettledDeals + r.FailedDeals
-				if total > 0 {
-					// Deterministic integer bps: up to +1000 bp for 100% settled track record, penalized for failures.
-					repBonus := (r.SettledDeals * 1000) / total
-					if r.FailedDeals > 0 {
-						repBonus -= (r.FailedDeals * 500) / total
-					}
-					score += repBonus
-				}
-			}
-		}
-		var (
-			vec6D         reputation.Vector6D
-			feedPenalized bool
-		)
-		if rep6D != nil {
-			if v, ok := rep6D[strings.ToLower(strings.TrimSpace(o.Pub))]; ok {
-				vec6D = v
-				// Ontology-scoped 6D + Personalized EigenTrust bonus (up to +1200 bp); zero for disconnected Sybils!
-				if v.EigenTrustBP > 0 && v.CompositeBP > 0 {
-					weighted := (v.CompositeBP * v.EigenTrustBP) / reputation.MaxBP
-					score += (weighted * 1200) / reputation.MaxBP
-				}
-				// Sharp penalty for verified low accuracy or dispute history.
-				if v.AttestCount > 0 && (v.AccBP < 4000 || v.DispBP < 4000) {
-					score -= 1500
-				}
-				if v.AttestCount > 0 && (v.DispBP < 5000 || v.CollabBP < 5000) {
-					feedPenalized = true
-				}
-			}
-		}
-		hasActiveBond := false
-		if verifiedBondSats != nil {
-			if bondSats := verifiedBondSats[o.OfferID]; bondSats >= 1000 {
-				hasActiveBond = true
-				bondBonus := int64(bondSats / 100)
-				if bondBonus > 750 {
-					bondBonus = 750
-				}
-				score += bondBonus
-			}
-		} else if o.BondOutpoint != "" {
-			hasActiveBond = true
-		}
-
-		// Deterministic NMU-1 Grade bonus with anti-gaming guards:
-		// - Grade S full +1300 bp requires BOTH an active bond AND non-penalized DispBP/CollabBP >= 5000
-		//   (blocks "dead feed" gaming where a seller spins up a dummy FeedURL without pushing updates).
-		// - Grade A +900 bp requires an active bond (unbonded Grade A claims are capped at Grade B).
-		_ = vec6D
-		switch c.grade {
-		case nmu.GradeS:
-			if hasActiveBond && !feedPenalized && strings.TrimSpace(o.FeedURL) != "" {
-				score += 1300
-			} else if hasActiveBond && !feedPenalized {
-				score += 900
-			} else {
-				score += 400
-			}
-		case nmu.GradeA:
-			if hasActiveBond {
-				score += 900
-			} else {
-				score += 400
-			}
-		case nmu.GradeB:
-			score += 400
-		}
-
-		ranked = append(ranked, ScoredOffer{Offer: o, ScoreBP: score, BaseScoreBP: score, Reason: "eligible"})
+		score := scoreCandidateOffer(c, ctxScore)
+		ranked = append(ranked, ScoredOffer{Offer: c.offer, ScoreBP: score, BaseScoreBP: score, Reason: "eligible"})
 	}
 	sort.SliceStable(ranked, func(i, j int) bool {
 		if ranked[i].ScoreBP != ranked[j].ScoreBP {
@@ -248,4 +154,127 @@ func effectiveOfferUnitRate(o bstack.OfferAd) uint64 {
 		return o.SatsPer1kUnits
 	}
 	return nmu.ComputeSatsPer1kUnits(o.PriceSats, o.UnitCount)
+}
+
+type offerScoreContext struct {
+	want             bstack.WantAd
+	pol              *Policy
+	reps             map[string]store.ReputationRow
+	rep6D            map[string]reputation.Vector6D
+	verifiedBondSats map[string]uint64
+	useUnitPricing   bool
+	rateCeiling      uint64
+}
+
+func scoreCandidateOffer(c offerCand, sc offerScoreContext) int64 {
+	o := c.offer
+	score := scoreOfferPrice(c, sc.want, sc.useUnitPricing, sc.rateCeiling)
+	if o.Direct {
+		score += 1500
+	}
+	if o.KeyCommitHex != "" && o.ChirpURL != "" {
+		score += 1500
+	}
+	if !o.IsHub {
+		score += 250
+	}
+	if HasExactUserDomainOverlap(sc.want.Domains, o.Domains) {
+		score += 250
+	}
+	if sc.pol != nil && sc.pol.IsPreferredSeller(o.Pub) {
+		score += 1000
+	}
+	score += scoreOfferLegacyRep(o.Pub, sc.reps)
+	rep6DBonus, feedPenalized := scoreOffer6DRep(o.Pub, sc.rep6D)
+	score += rep6DBonus
+	bondBonus, hasActiveBond := scoreOfferBond(o, sc.verifiedBondSats)
+	score += bondBonus
+	score += scoreOfferGrade(c.grade, o.FeedURL, hasActiveBond, feedPenalized)
+	return score
+}
+
+func scoreOfferPrice(c offerCand, want bstack.WantAd, useUnitPricing bool, rateCeiling uint64) int64 {
+	switch {
+	case useUnitPricing && rateCeiling > 0:
+		r := min(c.unitRate, rateCeiling)
+		return int64(((rateCeiling - r) * 6000) / rateCeiling)
+	case want.MaxSats > 0:
+		return int64(((want.MaxSats - c.offer.PriceSats) * 6000) / want.MaxSats)
+	default:
+		return 3000
+	}
+}
+
+func scoreOfferLegacyRep(pub string, reps map[string]store.ReputationRow) int64 {
+	if reps == nil {
+		return 0
+	}
+	r, ok := reps[pub]
+	if !ok {
+		return 0
+	}
+	total := r.SettledDeals + r.FailedDeals
+	if total <= 0 {
+		return 0
+	}
+	repBonus := (r.SettledDeals * 1000) / total
+	if r.FailedDeals > 0 {
+		repBonus -= (r.FailedDeals * 500) / total
+	}
+	return repBonus
+}
+
+func scoreOffer6DRep(pub string, rep6D map[string]reputation.Vector6D) (int64, bool) {
+	if rep6D == nil {
+		return 0, false
+	}
+	v, ok := rep6D[strings.ToLower(strings.TrimSpace(pub))]
+	if !ok {
+		return 0, false
+	}
+	var score int64
+	if v.EigenTrustBP > 0 && v.CompositeBP > 0 {
+		weighted := (v.CompositeBP * v.EigenTrustBP) / reputation.MaxBP
+		score += (weighted * 1200) / reputation.MaxBP
+	}
+	if v.AttestCount > 0 && (v.AccBP < 4000 || v.DispBP < 4000) {
+		score -= 1500
+	}
+	feedPenalized := v.AttestCount > 0 && (v.DispBP < 5000 || v.CollabBP < 5000)
+	return score, feedPenalized
+}
+
+func scoreOfferBond(o bstack.OfferAd, verifiedBondSats map[string]uint64) (int64, bool) {
+	if verifiedBondSats != nil {
+		bondSats := verifiedBondSats[o.OfferID]
+		if bondSats < 1000 {
+			return 0, false
+		}
+		bondBonus := min(int64(bondSats/100), 750)
+		return bondBonus, true
+	}
+	return 0, o.BondOutpoint != ""
+}
+
+func scoreOfferGrade(grade nmu.Grade, feedURL string, hasActiveBond, feedPenalized bool) int64 {
+	switch grade {
+	case nmu.GradeS:
+		switch {
+		case hasActiveBond && !feedPenalized && strings.TrimSpace(feedURL) != "":
+			return 1300
+		case hasActiveBond && !feedPenalized:
+			return 900
+		default:
+			return 400
+		}
+	case nmu.GradeA:
+		if hasActiveBond {
+			return 900
+		}
+		return 400
+	case nmu.GradeB:
+		return 400
+	default:
+		return 0
+	}
 }

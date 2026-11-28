@@ -94,41 +94,45 @@ func (r DealReceipt) CanonicalFields() map[string][]byte {
 		m["cedarDecision"] = []byte(r.CedarDecision.Decision)
 	}
 	if r.NMU != nil && !r.NMU.IsEmpty() {
-		if r.NMU.Version != "" {
-			m["nmuVersion"] = []byte(r.NMU.Version)
-		}
-		if r.NMU.Grade != "" {
-			m["nmuGrade"] = []byte(nmu.NormalizeGrade(string(r.NMU.Grade)))
-		}
-		if r.NMU.UnitCount > 0 {
-			m["nmuUnitCount"] = []byte(strconv.FormatUint(uint64(r.NMU.UnitCount), 10))
-		}
-		if r.NMU.SatsPer1kUnits > 0 {
-			m["nmuSatsPer1kUnits"] = []byte(strconv.FormatUint(r.NMU.SatsPer1kUnits, 10))
-		}
-		if r.NMU.FreshnessClass != "" {
-			m["nmuFreshnessClass"] = []byte(nmu.NormalizeFreshness(string(r.NMU.FreshnessClass)))
-		}
-		if r.NMU.ValidUntilUnix > 0 {
-			m["nmuValidUntilUnix"] = []byte(strconv.FormatInt(r.NMU.ValidUntilUnix, 10))
-		}
-		if r.NMU.SubjectVersion != "" {
-			m["nmuSubjectVersion"] = []byte(r.NMU.SubjectVersion)
-		}
-		if r.NMU.UsageRights != "" {
-			m["nmuUsageRights"] = []byte(nmu.EffectiveRights(r.NMU.UsageRights))
-		}
-		if r.NMU.PricingMode != "" {
-			m["nmuPricingMode"] = []byte(nmu.EffectivePricingMode(r.NMU.PricingMode))
-		}
-		if r.NMU.SubscriptionSec > 0 {
-			m["nmuSubscriptionSec"] = []byte(strconv.FormatInt(r.NMU.SubscriptionSec, 10))
-		}
-		if r.NMU.FeedURL != "" {
-			m["nmuFeedUrl"] = []byte(r.NMU.FeedURL)
-		}
+		addNMUFieldsToMap(m, r.NMU)
 	}
 	return m
+}
+
+func addNMUFieldsToMap(m map[string][]byte, spec *nmu.Spec) {
+	if spec.Version != "" {
+		m["nmuVersion"] = []byte(spec.Version)
+	}
+	if spec.Grade != "" {
+		m["nmuGrade"] = []byte(nmu.NormalizeGrade(string(spec.Grade)))
+	}
+	if spec.UnitCount > 0 {
+		m["nmuUnitCount"] = []byte(strconv.FormatUint(uint64(spec.UnitCount), 10))
+	}
+	if spec.SatsPer1kUnits > 0 {
+		m["nmuSatsPer1kUnits"] = []byte(strconv.FormatUint(spec.SatsPer1kUnits, 10))
+	}
+	if spec.FreshnessClass != "" {
+		m["nmuFreshnessClass"] = []byte(nmu.NormalizeFreshness(string(spec.FreshnessClass)))
+	}
+	if spec.ValidUntilUnix > 0 {
+		m["nmuValidUntilUnix"] = []byte(strconv.FormatInt(spec.ValidUntilUnix, 10))
+	}
+	if spec.SubjectVersion != "" {
+		m["nmuSubjectVersion"] = []byte(spec.SubjectVersion)
+	}
+	if spec.UsageRights != "" {
+		m["nmuUsageRights"] = []byte(nmu.EffectiveRights(spec.UsageRights))
+	}
+	if spec.PricingMode != "" {
+		m["nmuPricingMode"] = []byte(nmu.EffectivePricingMode(spec.PricingMode))
+	}
+	if spec.SubscriptionSec > 0 {
+		m["nmuSubscriptionSec"] = []byte(strconv.FormatInt(spec.SubscriptionSec, 10))
+	}
+	if spec.FeedURL != "" {
+		m["nmuFeedUrl"] = []byte(spec.FeedURL)
+	}
 }
 
 // ComputeFieldsMPE builds the Merkle Proof Entity over r's canonical commercial fields.
@@ -358,6 +362,21 @@ func VerifyDealReceipt(r DealReceipt, requireBilateral bool) DealReceiptVerifica
 	}
 	res.OK = true
 	return res
+}
+
+func verifyReceiptPartySig(role, pubHex, sigHex string, digest []byte) string {
+	err := core.FastVerifyStrictHex(pubHex, sigHex, digest)
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, core.ErrNonCanonicalPubKey):
+		return "invalid " + role + "Pub: " + err.Error()
+	case errors.Is(err, core.ErrNonCanonicalDER), errors.Is(err, core.ErrHighSSignature):
+		return "invalid " + role + "Sig: " + err.Error()
+	default:
+		return role + "Sig verification failed"
+	}
 }
 
 func sha256CanonicalHex(v any) string {

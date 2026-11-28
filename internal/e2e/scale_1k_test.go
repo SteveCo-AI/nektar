@@ -347,13 +347,16 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 					})
 					dur := time.Since(t0)
 					if err != nil || deal == nil || deal.Status != "settled" || deal.PaymentTxID == "" {
+						status := "<nil>"
+						if deal != nil {
+							status = deal.Status + ":" + deal.Error
+						}
 						errMu.Lock()
-						errs = append(errs, fmt.Errorf("%s job %d (%s): status=%v err=%v", bn.name, j, dom, func() string {
-							if deal == nil {
-								return "<nil>"
-							}
-							return deal.Status + ":" + deal.Error
-						}(), err))
+						if err != nil {
+							errs = append(errs, fmt.Errorf("%s job %d (%s): status=%s err=%w", bn.name, j, dom, status, err))
+						} else {
+							errs = append(errs, fmt.Errorf("%s job %d (%s): status=%s", bn.name, j, dom, status))
+						}
 						errMu.Unlock()
 						continue
 					}

@@ -22,17 +22,18 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-func (a *workflowActivities) BuyerVerifyAndCommit(
-	ctx context.Context,
-	dealID string,
-	want bstack.WantAd,
-	targetShard string,
-	chosen bstack.OfferAd,
-	paymentTxID string,
-	matchAudit *MatchAudit,
-	sig ClaimSignal,
-) (buyerVerifyResult, error) {
-	return a.eng.buyerVerifyAndCommit(ctx, dealID, want, targetShard, chosen, paymentTxID, matchAudit, sig)
+type buyerVerifyInput struct {
+	DealID      string         `json:"dealId"`
+	Want        bstack.WantAd  `json:"want"`
+	TargetShard string         `json:"targetShard"`
+	Chosen      bstack.OfferAd `json:"chosen"`
+	PaymentTxID string         `json:"paymentTxid"`
+	MatchAudit  *MatchAudit    `json:"matchAudit,omitempty"`
+	Sig         ClaimSignal    `json:"sig"`
+}
+
+func (a *workflowActivities) BuyerVerifyAndCommit(ctx context.Context, in buyerVerifyInput) (buyerVerifyResult, error) {
+	return a.eng.buyerVerifyAndCommit(ctx, in.DealID, in.Want, in.TargetShard, in.Chosen, in.PaymentTxID, in.MatchAudit, in.Sig)
 }
 
 // recoverLateBuyerClaim settles an expired-wait buyer deal whose funds are live on-chain (`PaymentTxID != ""`)

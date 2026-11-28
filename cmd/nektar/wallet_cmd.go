@@ -84,7 +84,7 @@ func callLiveWallet(info *server.DaemonInfo, method, path string, body any) (any
 		}
 		rdr = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, strings.TrimRight(info.URL, "/")+path, rdr)
+	req, err := http.NewRequestWithContext(context.Background(), method, strings.TrimRight(info.URL, "/")+path, rdr)
 	if err != nil {
 		return nil, err
 	}

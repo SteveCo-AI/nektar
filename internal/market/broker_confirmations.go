@@ -350,7 +350,9 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 		bodyRaw, _ := json.Marshal(respPayload)
 		normOffice := bstack.NormalizeBboxOffice(entry.BboxOffice)
 		replyAAD := bstack.BboxAAD(normOffice, b.PubHex(), entry.BuyerPub, entry.WantID, "reveal_key")
-		if sealedReply, encErr := b.sealBboxPayloadUnderLimit(ctx, normOffice, "reveal_key", b.PubHex(), entry.BuyerPub, replyTS, replyAAD, bodyRaw); encErr == nil {
+		if sealedReply, encErr := b.sealBboxPayloadUnderLimit(ctx, bboxSealInput{
+			Office: normOffice, Kind: "reveal_key", FromPub: b.PubHex(), ToPub: entry.BuyerPub, NowTS: replyTS, AAD: replyAAD, BodyRaw: bodyRaw,
+		}); encErr == nil {
 			hosts := b.peerBboxHosts(ctx, "", b.disc.ActiveHosts())
 			for _, ph := range b.peerBboxHosts(ctx, entry.BuyerPub, nil) {
 				found := false
@@ -364,7 +366,9 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 					hosts = append(hosts, ph)
 				}
 			}
-			if err := b.postOfficeBboxMessage(ctx, hosts, normOffice, entry.BuyerPub, entry.WantID, "reveal_key", replyTS, sealedReply); err != nil {
+			if err := b.postOfficeBboxMessage(ctx, bboxPostInput{
+				Hosts: hosts, Office: normOffice, RecipientPub: entry.BuyerPub, DealID: entry.WantID, Kind: "reveal_key", NowTS: replyTS, SealedBody: sealedReply,
+			}); err != nil {
 				log.Printf("market: post confirmed reveal_key bbox for %s: %v", sale.OfferID, err)
 			}
 		}

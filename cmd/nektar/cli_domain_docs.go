@@ -28,20 +28,7 @@ func cmdDomainDocs(args []string) error {
 
 	pubHex := strings.TrimSpace(*pubFlag)
 	if pubHex == "" {
-		rt, err := openRuntime(context.Background(), *netName, *dataDir, DefaultLocalPort)
-		if err == nil && rt != nil {
-			if rt.disc != nil {
-				pubHex = rt.disc.AnnouncePubHex()
-				if *hubURL == "" {
-					if hosts := rt.disc.ActiveHosts(); len(hosts) > 0 {
-						*hubURL = hosts[0]
-					}
-				}
-			} else if rt.mem != nil && rt.mem.Chain() != nil {
-				pubHex = rt.mem.Chain().IdentityPubHex()
-			}
-			rt.closeFn()
-		}
+		pubHex = resolveDomainDocsPubKey(*netName, *dataDir, hubURL)
 	}
 	if pubHex == "" {
 		if ephemeral, eErr := nwallet.NewEphemeralMarketSigner(); eErr == nil {
@@ -62,4 +49,24 @@ func cmdDomainDocs(args []string) error {
 	fmt.Printf("\n--- %s ---\n%s\n", docs.ManifestPath, string(docs.ManifestJSON))
 	fmt.Printf("\n--- %s ---\n%s\n", docs.WellKnownPath, string(docs.WellKnownJSON))
 	return nil
+}
+
+func resolveDomainDocsPubKey(netName, dataDir string, hubURL *string) string {
+	rt, err := openRuntime(context.Background(), netName, dataDir, DefaultLocalPort)
+	if err != nil || rt == nil {
+		return ""
+	}
+	defer rt.closeFn()
+	if rt.disc != nil {
+		if *hubURL == "" {
+			if hosts := rt.disc.ActiveHosts(); len(hosts) > 0 {
+				*hubURL = hosts[0]
+			}
+		}
+		return rt.disc.AnnouncePubHex()
+	}
+	if rt.mem != nil && rt.mem.Chain() != nil {
+		return rt.mem.Chain().IdentityPubHex()
+	}
+	return ""
 }

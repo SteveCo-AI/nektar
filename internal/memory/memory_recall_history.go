@@ -5,8 +5,38 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/kryptokrates/nektar/internal/memrepo"
 	"github.com/kryptokrates/nektar/internal/policy"
 )
+
+func (s *Service) resolveCommitAnchorState(shard, anchorTxID string) string {
+	if anchorTxID == "" {
+		return "unanchored"
+	}
+	if anchors, aErr := s.db.ListAnchorSummaries(shard); aErr == nil {
+		for _, a := range anchors {
+			if a.TxID == anchorTxID && a.Settled {
+				return "mined"
+			}
+		}
+	}
+	return "broadcast"
+}
+
+func resolveEntryLevelAndClass(e memrepo.TreeEntry, b memrepo.BlobObject) (int, string) {
+	lvl := e.Level
+	if b.Level > lvl {
+		lvl = b.Level
+	}
+	cls := e.Class
+	if cls == "" {
+		cls = b.Class
+	}
+	if cls == "" {
+		cls = "repo"
+	}
+	return lvl, cls
+}
 
 // recallAtCommit performs epistemic time-travel recall against the immutable TreeObject & Blobs
 // at in.AtCommit (commit SHA/prefix or tag) or in.Branch, enforcing Cedar authorization and CLKA/Borg decryption.
@@ -16,11 +46,8 @@ func (s *Service) recallAtCommit(ctx context.Context, in RecallInput) ([]Recalle
 		ref = strings.TrimSpace(in.Branch)
 	}
 	c, tr, blobs, err := s.RepoTree(ctx, in.Shard, in.Branch, ref)
-	if err != nil {
+	if err != nil || c == nil || tr == nil {
 		return nil, err
-	}
-	if c == nil || tr == nil {
-		return nil, nil
 	}
 	principal := in.Principal
 	if principal.ID == "" {
@@ -39,17 +66,13 @@ func (s *Service) recallAtCommit(ctx context.Context, in RecallInput) ([]Recalle
 	s.mu.RUnlock()
 
 	qLower := strings.ToLower(strings.TrimSpace(in.Query))
-	anchorState := "unanchored"
-	if c.AnchorTxID != "" {
-		anchorState = "broadcast"
-		if anchors, aErr := s.db.ListAnchorSummaries(in.Shard); aErr == nil {
-			for _, a := range anchors {
-				if a.TxID == c.AnchorTxID && a.Settled {
-					anchorState = "mined"
-					break
-				}
-			}
-		}
+	anchorState := s.resolveCommitAnchorState(in.Shard, c.AnchorTxID)
+	openOpts := openPlaintextOpts{
+		principal:       principal,
+		callerPub:       callerPub,
+		clearance:       in.Clearance,
+		disallowBorg:    in.DisallowBorg,
+		disallowPrivate: in.DisallowPrivate,
 	}
 
 	out := make([]RecalledFragment, 0, len(tr.Entries))
@@ -58,17 +81,7 @@ func (s *Service) recallAtCommit(ctx context.Context, in RecallInput) ([]Recalle
 		if !ok || b.Forgotten {
 			continue
 		}
-		lvl := e.Level
-		if b.Level > lvl {
-			lvl = b.Level
-		}
-		cls := e.Class
-		if cls == "" {
-			cls = b.Class
-		}
-		if cls == "" {
-			cls = "repo"
-		}
+		lvl, cls := resolveEntryLevelAndClass(e, b)
 		dec, aErr := policy.Authorize(polText, principal, action, policy.Resource{
 			Type:  "Fragment",
 			ID:    fmt.Sprintf("%s@%s:%s", in.Shard, c.CommitHash[:min(7, len(c.CommitHash))], e.Path),
@@ -79,13 +92,12 @@ func (s *Service) recallAtCommit(ctx context.Context, in RecallInput) ([]Recalle
 		if aErr != nil || !dec.Allow {
 			continue
 		}
-		plaintext, opened := s.openBlobPlaintext(ctx, b, principal, callerPub, in.Clearance, in.DisallowBorg, in.DisallowPrivate)
+		plaintext, opened := s.openBlobPlaintext(ctx, b, openOpts)
 		if !opened {
-			if !b.Encrypted && b.ChirpURL != "" {
-				plaintext = []byte(fmt.Sprintf("[chirp:%s %d bytes]", b.ChirpURL, b.Size))
-			} else {
+			if b.Encrypted || b.ChirpURL == "" {
 				continue
 			}
+			plaintext = []byte(fmt.Sprintf("[chirp:%s %d bytes]", b.ChirpURL, b.Size))
 		}
 		txt := string(plaintext)
 		if qLower != "" && !strings.Contains(strings.ToLower(txt), qLower) && !strings.Contains(strings.ToLower(e.Path), qLower) {

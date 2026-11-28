@@ -85,6 +85,8 @@ func ClearActiveBond(db *store.DB) error {
 
 // OpenCheckpointBond locks depositSats into a slashable on-chain NektarCheckpointBond UTXO
 // bound to this node's BRC-43 FundPKH with epochLen blocks per checkpoint and releaseBlocks total term.
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func OpenCheckpointBond(
 	ctx context.Context,
 	db *store.DB,

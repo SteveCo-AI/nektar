@@ -12,6 +12,7 @@ func PolicyProfileDefaults(tier string) (PolicyProfile, bool) {
 	return spendpolicy.PolicyProfileDefaults(tier)
 }
 
+//nolint:revive // exported signature preserved for cross-package callers
 func ApprovePolicyCustom(
 	db *store.DB,
 	pol *Policy,

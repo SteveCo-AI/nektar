@@ -323,7 +323,9 @@ func (b *Broker) handleBboxMessage(ctx context.Context, hubURL string, m hub.Bbo
 		replyTS := time.Now().Unix()
 		bodyRaw, _ := json.Marshal(pResp)
 		replyAAD := bstack.BboxAAD(normOffice, b.PubHex(), m.SenderPub, m.DealID, "reveal_key")
-		sealedReply, encErr := b.sealBboxPayloadUnderLimit(ctx, normOffice, "reveal_key", b.PubHex(), m.SenderPub, replyTS, replyAAD, bodyRaw)
+		sealedReply, encErr := b.sealBboxPayloadUnderLimit(ctx, bboxSealInput{
+			Office: normOffice, Kind: "reveal_key", FromPub: b.PubHex(), ToPub: m.SenderPub, NowTS: replyTS, AAD: replyAAD, BodyRaw: bodyRaw,
+		})
 		if encErr != nil {
 			return encErr
 		}
@@ -343,7 +345,9 @@ func (b *Broker) handleBboxMessage(ctx context.Context, hubURL string, m hub.Bbo
 				replyHosts = append(replyHosts, ph)
 			}
 		}
-		if err := b.postOfficeBboxMessage(ctx, replyHosts, normOffice, m.SenderPub, m.DealID, "reveal_key", replyTS, sealedReply); err != nil {
+		if err := b.postOfficeBboxMessage(ctx, bboxPostInput{
+			Hosts: replyHosts, Office: normOffice, RecipientPub: m.SenderPub, DealID: m.DealID, Kind: "reveal_key", NowTS: replyTS, SealedBody: sealedReply,
+		}); err != nil {
 			return err
 		}
 		b.markSeenBboxNonce(m.SenderPub, m.Nonce, now)

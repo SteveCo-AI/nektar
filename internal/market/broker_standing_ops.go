@@ -200,23 +200,31 @@ func (b *Broker) PublishWantForStandingOrderNMU(ctx context.Context, st Standing
 	return err
 }
 
-func standingOrderNMUMatches(minGrade string, maxSatsPer1k uint64, freshness, reqRights, mode string, off bstack.OfferAd, nowUnix int64) bool {
+type standingNMUFilter struct {
+	MinGrade       string
+	MaxSatsPer1k   uint64
+	FreshnessClass string
+	RequiredRights string
+	PricingMode    string
+}
+
+func standingOrderNMUMatches(f standingNMUFilter, off bstack.OfferAd, nowUnix int64) bool {
 	if nmu.IsExpired(nmu.FreshnessClass(off.FreshnessClass), off.ValidUntilUnix, nowUnix) {
 		return false
 	}
-	if mg := nmu.NormalizeGrade(minGrade); mg != "" && !nmu.MeetsMinGrade(nmu.Grade(off.Grade), mg) {
+	if mg := nmu.NormalizeGrade(f.MinGrade); mg != "" && !nmu.MeetsMinGrade(nmu.Grade(off.Grade), mg) {
 		return false
 	}
-	if rr := nmu.NormalizeRights(reqRights); rr != "" && !nmu.MeetsRequiredRights(nmu.UsageRights(off.UsageRights), rr) {
+	if rr := nmu.NormalizeRights(f.RequiredRights); rr != "" && !nmu.MeetsRequiredRights(nmu.UsageRights(off.UsageRights), rr) {
 		return false
 	}
-	if fc := nmu.NormalizeFreshness(freshness); fc != "" && nmu.NormalizeFreshness(off.FreshnessClass) != fc {
+	if fc := nmu.NormalizeFreshness(f.FreshnessClass); fc != "" && nmu.NormalizeFreshness(off.FreshnessClass) != fc {
 		return false
 	}
-	if pm := nmu.NormalizePricingMode(mode); pm != "" && nmu.EffectivePricingMode(nmu.PricingMode(off.PricingMode)) != pm {
+	if pm := nmu.NormalizePricingMode(f.PricingMode); pm != "" && nmu.EffectivePricingMode(nmu.PricingMode(off.PricingMode)) != pm {
 		return false
 	}
-	if maxSatsPer1k > 0 && effectiveOfferUnitRate(off) > maxSatsPer1k {
+	if f.MaxSatsPer1k > 0 && effectiveOfferUnitRate(off) > f.MaxSatsPer1k {
 		return false
 	}
 	return true

@@ -363,15 +363,18 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 	clsKey := fmt.Sprintf("cls:%s:%d:%s:%v:%s", matched.Shard, best.Seq, best.Leaf, hasActiveBond, bestFeedURL)
 	var bestCls nmu.GradeClassification
 	var bestOntID, bestEdgesRoot string
+	clsIn := classifyFragmentInput{
+		Shard: matched.Shard, Seq: best.Seq, Distilled: best.Distilled, FragOnt: best.OntologyID, HasActiveBond: hasActiveBond, LiveFeedURL: bestFeedURL,
+	}
 	if fj != nil {
 		if c, oid, er, ok := fj.GetCachedClassification(clsKey); ok {
 			bestCls, bestOntID, bestEdgesRoot = c, oid, er
 		} else {
-			bestCls, bestOntID, bestEdgesRoot = b.classifyFragmentForMarket(ctx, matched.Shard, best.Seq, best.Distilled, best.OntologyID, hasActiveBond, bestFeedURL)
+			bestCls, bestOntID, bestEdgesRoot = b.classifyFragmentForMarket(ctx, clsIn)
 			fj.PutCachedClassification(clsKey, bestCls, bestOntID, bestEdgesRoot)
 		}
 	} else {
-		bestCls, bestOntID, bestEdgesRoot = b.classifyFragmentForMarket(ctx, matched.Shard, best.Seq, best.Distilled, best.OntologyID, hasActiveBond, bestFeedURL)
+		bestCls, bestOntID, bestEdgesRoot = b.classifyFragmentForMarket(ctx, clsIn)
 	}
 	if len(bestOntID) != 64 {
 		bestOntID = ""
@@ -637,17 +640,19 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 	return &offer, offerPayload, true
 }
 
+type classifyFragmentInput struct {
+	Shard         string
+	Seq           int64
+	Distilled     bool
+	FragOnt       string
+	HasActiveBond bool
+	LiveFeedURL   string
+}
+
 // classifyFragmentForMarket computes the exact provable NMU-1 Grade and ontology-scoped UnitCount
 // for one local fragment using canonical triples, L1 MPE graph metadata, active bond, and live feed availability.
-func (b *Broker) classifyFragmentForMarket(
-	ctx context.Context,
-	shard string,
-	seq int64,
-	distilled bool,
-	fragOnt string,
-	hasActiveBond bool,
-	liveFeedURL string,
-) (nmu.GradeClassification, string, string) {
+func (b *Broker) classifyFragmentForMarket(ctx context.Context, in classifyFragmentInput) (nmu.GradeClassification, string, string) {
+	shard, seq, distilled, fragOnt, hasActiveBond, liveFeedURL := in.Shard, in.Seq, in.Distilled, in.FragOnt, in.HasActiveBond, in.LiveFeedURL
 	if b == nil || b.mem == nil || b.mem.DB() == nil {
 		return nmu.GradeClassification{Grade: nmu.GradeC, UnitCount: 1}, fragOnt, ""
 	}

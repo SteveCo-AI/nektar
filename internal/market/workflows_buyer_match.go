@@ -84,16 +84,17 @@ func (e *Engine) buyerEvalPolicy(dealID string, want bstack.WantAd, approvedOver
 	reason := ""
 	if !bypass {
 		domainErr := e.policy.CanSpendForDomains("", want.Domains, 0)
-		if !buyerOK {
+		switch {
+		case !buyerOK:
 			needsApproval = true
 			reason = "no active buyer policy approved (run `nektar policy approve --preset buyer` or approve in Dashboard)"
-		} else if domainErr != nil {
+		case domainErr != nil:
 			needsApproval = true
 			reason = domainErr.Error()
-		} else if maxDeal == 0 || want.MaxSats > maxDeal {
+		case maxDeal == 0 || want.MaxSats > maxDeal:
 			needsApproval = true
 			reason = fmt.Sprintf("requested maxSats (%d) exceeds buyer policy maxPerDeal (%d)", want.MaxSats, maxDeal)
-		} else if maxDay == 0 || spent+want.MaxSats > maxDay {
+		case maxDay == 0 || spent+want.MaxSats > maxDay:
 			var rem uint64
 			if maxDay > spent {
 				rem = maxDay - spent

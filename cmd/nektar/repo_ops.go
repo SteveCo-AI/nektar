@@ -85,7 +85,7 @@ func cmdRepoCommit(args []string) error {
 
 	dir := resolveRepoDataDir(*dataDir, *netName)
 	ctx := context.Background()
-	mem, _, cleanup, err := openNode(ctx, *netName, dir, false)
+	mem, cleanup, err := openNode(ctx, *netName, dir)
 	if err != nil {
 		return err
 	}
@@ -139,7 +139,7 @@ func cmdRepoBranch(args []string) error {
 
 	dir := resolveRepoDataDir(*dataDir, *netName)
 	ctx := context.Background()
-	mem, _, cleanup, err := openNode(ctx, *netName, dir, false)
+	mem, cleanup, err := openNode(ctx, *netName, dir)
 	if err != nil {
 		return err
 	}
@@ -183,7 +183,7 @@ func cmdRepoMerge(args []string) error {
 
 	dir := resolveRepoDataDir(*dataDir, *netName)
 	ctx := context.Background()
-	mem, _, cleanup, err := openNode(ctx, *netName, dir, false)
+	mem, cleanup, err := openNode(ctx, *netName, dir)
 	if err != nil {
 		return err
 	}
@@ -206,7 +206,7 @@ func downloadLiveCapsule(info *server.DaemonInfo, repo, branch, since string) ([
 	}
 	q.Set("download", "1")
 	ep := strings.TrimRight(info.URL, "/") + "/v1/repos/" + url.PathEscape(repo) + "/capsule?" + q.Encode()
-	req, err := http.NewRequest(http.MethodGet, ep, nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, ep, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -253,31 +253,12 @@ func cmdRepoExport(args []string) error {
 	repo := pos[0]
 
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
-		if strings.TrimSpace(*outFile) != "" {
-			raw, err := downloadLiveCapsule(info, repo, *branch, *since)
-			if err != nil {
-				return err
-			}
-			if err := os.WriteFile(*outFile, raw, 0o640); err != nil {
-				return err
-			}
-			return printJSON(map[string]any{"ok": true, "repo": repo, "branch": *branch, "out": *outFile, "bytes": len(raw)})
-		}
-		out, err := callLiveTool(info, "repo", map[string]any{
-			"action": "export",
-			"repo":   repo,
-			"branch": *branch,
-			"since":  *since,
-		})
-		if err != nil {
-			return err
-		}
-		return printJSON(out)
+		return exportLiveRepoCapsule(info, repo, *branch, *since, *outFile)
 	}
 
 	dir := resolveRepoDataDir(*dataDir, *netName)
 	ctx := context.Background()
-	mem, _, cleanup, err := openNode(ctx, *netName, dir, false)
+	mem, cleanup, err := openNode(ctx, *netName, dir)
 	if err != nil {
 		return err
 	}
@@ -343,7 +324,7 @@ func cmdRepoImport(args []string) error {
 
 	dir := resolveRepoDataDir(*dataDir, *netName)
 	ctx := context.Background()
-	mem, _, cleanup, err := openNode(ctx, *netName, dir, false)
+	mem, cleanup, err := openNode(ctx, *netName, dir)
 	if err != nil {
 		return err
 	}
@@ -381,33 +362,9 @@ func cmdRepoVerify(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	var tracker chaintracker.ChainTracker
-	memoryMode := *offlineStructural || strings.EqualFold(strings.TrimSpace(*netName), "memory")
-	if *offlineStructural {
-		fmt.Fprintln(os.Stderr, "WARNING: --offline-structural skips witnessed PoW header verification; anchors are NOT verified against chain headers")
-	} else if !memoryMode {
-		headerSpec := strings.TrimSpace(os.Getenv("NEKTAR_HEADERS_SOURCE"))
-		if headerSpec == "" {
-			headerSpec = strings.TrimSpace(os.Getenv("NEKTAR_HEADER_SOURCES"))
-		}
-		if headerSpec == "" {
-			headerSpec = chain.DefaultHeaderSources(*netName)
-		}
-		chainSpec := strings.TrimSpace(os.Getenv("NEKTAR_CHAIN_SPEC"))
-		if chainSpec == "" {
-			if strings.EqualFold(strings.TrimSpace(*netName), "main") {
-				chainSpec = "woc:main"
-			} else {
-				chainSpec = "woc:test"
-			}
-		}
-		settleSpec := strings.TrimSpace(os.Getenv("NEKTAR_SETTLE_SPEC"))
-		safeClient := core.SafeHTTPClientForNetwork(*netName, 12*time.Second)
-		wt, wErr := chain.NewWitnessedTrackerFromSpec(*netName, headerSpec, chainSpec, settleSpec, safeClient)
-		if wErr != nil {
-			return fmt.Errorf("init witnessed header tracker for %s: %w (pass --offline-structural for structural-only check)", *netName, wErr)
-		}
-		tracker = wt
+	tracker, memoryMode, err := buildVerifyTracker(*netName, *offlineStructural)
+	if err != nil {
+		return err
 	}
 
 	rep, err := memrepo.VerifyCapsule(ctx, cap, nil, tracker, memoryMode)
@@ -446,40 +403,99 @@ func cmdRepoCheckout(args []string) error {
 	}
 	// Proxy to the live daemon only when using the default managed path; explicit -dir runs locally
 	// (or via live capsule export) so the daemon never writes to arbitrary paths and -dir is never ignored.
-	if customDir == "" {
-		if info, ok := detectDaemon(*dataDir, *netName); ok {
-			out, err := callLiveAPI(info, http.MethodPost, "/v1/repos/"+url.PathEscape(repo)+"/checkout", map[string]any{
-				"branch": *branch,
-			})
-			if err != nil {
-				return err
-			}
-			return printJSON(out)
-		}
-	} else if info, ok := detectDaemon(*dataDir, *netName); ok {
-		raw, err := downloadLiveCapsule(info, repo, *branch, "")
-		if err != nil {
-			return err
-		}
-		capObj, err := memrepo.DecodeCapsule(raw)
-		if err != nil {
-			return err
-		}
-		res, err := memrepo.ExportGitWorkspace(dest, capObj, nil)
-		if err != nil {
-			return err
-		}
-		return printJSON(res)
+	if info, ok := detectDaemon(*dataDir, *netName); ok {
+		return checkoutLiveRepo(info, repo, *branch, customDir, dest)
 	}
 
 	ctx := context.Background()
-	mem, _, cleanup, err := openNode(ctx, *netName, resolvedDataDir, false)
+	mem, cleanup, err := openNode(ctx, *netName, resolvedDataDir)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
 
 	res, err := mem.CheckoutGitWorkspace(ctx, repo, *branch, dest)
+	if err != nil {
+		return err
+	}
+	return printJSON(res)
+}
+
+func exportLiveRepoCapsule(info *server.DaemonInfo, repo, branch, since, outFile string) error {
+	if strings.TrimSpace(outFile) != "" {
+		raw, err := downloadLiveCapsule(info, repo, branch, since)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(outFile, raw, 0o640); err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"ok": true, "repo": repo, "branch": branch, "out": outFile, "bytes": len(raw)})
+	}
+	out, err := callLiveTool(info, "repo", map[string]any{
+		"action": "export",
+		"repo":   repo,
+		"branch": branch,
+		"since":  since,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(out)
+}
+
+func buildVerifyTracker(netName string, offlineStructural bool) (chaintracker.ChainTracker, bool, error) {
+	memoryMode := offlineStructural || strings.EqualFold(strings.TrimSpace(netName), "memory")
+	if offlineStructural {
+		fmt.Fprintln(os.Stderr, "WARNING: --offline-structural skips witnessed PoW header verification; anchors are NOT verified against chain headers")
+		return nil, true, nil
+	}
+	if memoryMode {
+		return nil, true, nil
+	}
+	headerSpec := strings.TrimSpace(os.Getenv("NEKTAR_HEADERS_SOURCE"))
+	if headerSpec == "" {
+		headerSpec = strings.TrimSpace(os.Getenv("NEKTAR_HEADER_SOURCES"))
+	}
+	if headerSpec == "" {
+		headerSpec = chain.DefaultHeaderSources(netName)
+	}
+	chainSpec := strings.TrimSpace(os.Getenv("NEKTAR_CHAIN_SPEC"))
+	if chainSpec == "" {
+		if strings.EqualFold(strings.TrimSpace(netName), "main") {
+			chainSpec = "woc:main"
+		} else {
+			chainSpec = "woc:test"
+		}
+	}
+	settleSpec := strings.TrimSpace(os.Getenv("NEKTAR_SETTLE_SPEC"))
+	safeClient := core.SafeHTTPClientForNetwork(netName, 12*time.Second)
+	wt, wErr := chain.NewWitnessedTrackerFromSpec(netName, headerSpec, chainSpec, settleSpec, safeClient)
+	if wErr != nil {
+		return nil, false, fmt.Errorf("init witnessed header tracker for %s: %w (pass --offline-structural for structural-only check)", netName, wErr)
+	}
+	return wt, false, nil
+}
+
+func checkoutLiveRepo(info *server.DaemonInfo, repo, branch, customDir, dest string) error {
+	if customDir == "" {
+		out, err := callLiveAPI(info, http.MethodPost, "/v1/repos/"+url.PathEscape(repo)+"/checkout", map[string]any{
+			"branch": branch,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(out)
+	}
+	raw, err := downloadLiveCapsule(info, repo, branch, "")
+	if err != nil {
+		return err
+	}
+	capObj, err := memrepo.DecodeCapsule(raw)
+	if err != nil {
+		return err
+	}
+	res, err := memrepo.ExportGitWorkspace(dest, capObj, nil)
 	if err != nil {
 		return err
 	}

@@ -14,7 +14,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-func newHardeningService(t *testing.T) (*Service, *store.DB, *chain.Port) {
+func newHardeningService(t *testing.T) (*Service, *store.DB) {
 	t.Helper()
 	ctx := context.Background()
 	db, err := store.Open(":memory:")
@@ -31,7 +31,7 @@ func newHardeningService(t *testing.T) (*Service, *store.DB, *chain.Port) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return svc, db, port
+	return svc, db
 }
 
 // TestConcurrentAnchorShardSingleTxAndPendingRecovery covers F8:
@@ -39,7 +39,7 @@ func newHardeningService(t *testing.T) (*Service, *store.DB, *chain.Port) {
 // - Pending anchor intent persisted before a crash is recovered on boot by ReconcilePendingAnchors.
 func TestConcurrentAnchorShardSingleTxAndPendingRecovery(t *testing.T) {
 	ctx := context.Background()
-	svc, db, _ := newHardeningService(t)
+	svc, db := newHardeningService(t)
 
 	for i := 0; i < 3; i++ {
 		if _, err := svc.Remember(ctx, RememberInput{
@@ -107,7 +107,7 @@ func TestConcurrentAnchorShardSingleTxAndPendingRecovery(t *testing.T) {
 // TestSupersededCitationsRejectedAndLiveReceiptAnchored covers F22 & F32.
 func TestSupersededCitationsRejectedAndLiveReceiptAnchored(t *testing.T) {
 	ctx := context.Background()
-	svc, _, _ := newHardeningService(t)
+	svc, _ := newHardeningService(t)
 
 	r1, err := svc.Remember(ctx, RememberInput{Shard: "facts", Text: "port is 8080", AutoAnchor: true})
 	if err != nil {
@@ -212,8 +212,8 @@ func TestPolicyRulesAndAORGPersistAcrossRestartAndAddRulesPreservesVertices(t *t
 // TestImportShardPackRefusesLocalAnchorConflict covers F20.
 func TestImportShardPackRefusesLocalAnchorConflict(t *testing.T) {
 	ctx := context.Background()
-	src, _, _ := newHardeningService(t)
-	dst, _, _ := newHardeningService(t)
+	src, _ := newHardeningService(t)
+	dst, _ := newHardeningService(t)
 
 	if _, err := src.Remember(ctx, RememberInput{Shard: "shared", Text: "remote alpha", AutoAnchor: true}); err != nil {
 		t.Fatal(err)
@@ -240,7 +240,7 @@ func TestImportShardPackRefusesLocalAnchorConflict(t *testing.T) {
 // An anchor proof whose computed Merkle root is NOT valid in the header tracker must NEVER be marked settled=1!
 func TestRefreshAnchorProofsRejectsForgedBUMP(t *testing.T) {
 	ctx := context.Background()
-	svc, db, _ := newHardeningService(t)
+	svc, db := newHardeningService(t)
 
 	// Record an unsettled batch anchor with a nonexistent txid -> RefreshAnchorProofs must keep settled=0.
 	fakeTxID := core.ToHex(core.DSHA256([]byte("forged-anchor-tx")))
@@ -271,7 +271,7 @@ func TestRefreshAnchorProofsRejectsForgedBUMP(t *testing.T) {
 
 func TestProtectedKeySerializationFailClosedAndHookDrain(t *testing.T) {
 	ctx := context.Background()
-	svc, db, _ := newHardeningService(t)
+	svc, db := newHardeningService(t)
 
 	// 1. Concurrent LoadOrCreateProtectedKey must yield one identical 32-byte key.
 	const workers = 6

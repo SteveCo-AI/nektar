@@ -87,57 +87,8 @@ func cmdEarn(args []string) error {
 
 	fmt.Printf("Nektar v%s Earn — Hard-Side Knowledge Seller Overview (%s)\n\n", Version, info.Network)
 
-	var bounties []any
-	if pm, ok := peersOut.(map[string]any); ok {
-		bounties, _ = pm["bounties"].([]any)
-	}
-	if pErr != nil {
-		fmt.Printf("Hub Bounties: could not refresh peers (%v)\n", pErr)
-	} else if len(bounties) == 0 {
-		fmt.Println("Open Hub Bounties: none advertised on your active hub(s) yet.")
-		fmt.Println("  Tip: join a live Hub in Dashboard -> Network, or start a local Hub with `nektar up --hub`.")
-	} else {
-		fmt.Printf("Open Hub Bounties (%d active — instant BSV AtomicBEEF payout once anchored):\n", len(bounties))
-		for _, raw := range bounties {
-			bm, ok := raw.(map[string]any)
-			if !ok {
-				continue
-			}
-			id, _ := bm["id"].(string)
-			dom, _ := bm["domain"].(string)
-			q, _ := bm["question"].(string)
-			rew := int64(0)
-			if f, ok := bm["rewardSats"].(float64); ok {
-				rew = int64(f)
-			}
-			filled := int64(0)
-			if f, ok := bm["filled"].(float64); ok {
-				filled = int64(f)
-			}
-			maxF := int64(0)
-			if f, ok := bm["maxFills"].(float64); ok {
-				maxF = int64(f)
-			}
-			fmt.Printf("  %-15s [%s]  +%d sats  (%d/%d filled)  %s\n", id, dom, rew, filled, maxF, q)
-		}
-	}
-
-	var shards []any
-	if rm, ok := recallOut.(map[string]any); ok {
-		shards, _ = rm["shards"].([]any)
-	}
-	fmt.Printf("\nYour Local Shards (%d):\n", len(shards))
-	if len(shards) == 0 {
-		fmt.Println("  (none yet — add one with `nektar remember -shard notes -text \"...\" -anchor`)")
-	} else {
-		var names []string
-		for _, sh := range shards {
-			if s, ok := sh.(string); ok {
-				names = append(names, "#"+s)
-			}
-		}
-		fmt.Printf("  %s\n", strings.Join(names, "  "))
-	}
+	printEarnBounties(peersOut, pErr)
+	printEarnLocalShards(recallOut)
 
 	fmt.Println("\nTwo ways to earn BSV sats right now:")
 	fmt.Println("  1. Sell directly TO a Hub bounty (instant payout for mined SPV-anchored facts):")
@@ -147,4 +98,57 @@ func cmdEarn(args []string) error {
 	fmt.Println("     nektar policy approve --preset seller")
 	fmt.Println("     nektar sell -shard ops-tips -domains ops,agents -price 100")
 	return nil
+}
+
+func printEarnBounties(peersOut any, pErr error) {
+	var bounties []any
+	if pm, ok := peersOut.(map[string]any); ok {
+		bounties, _ = pm["bounties"].([]any)
+	}
+	switch {
+	case pErr != nil:
+		fmt.Printf("Hub Bounties: could not refresh peers (%v)\n", pErr)
+	case len(bounties) == 0:
+		fmt.Println("Open Hub Bounties: none advertised on your active hub(s) yet.")
+		fmt.Println("  Tip: join a live Hub in Dashboard -> Network, or start a local Hub with `nektar up --hub`.")
+	default:
+		fmt.Printf("Open Hub Bounties (%d active — instant BSV AtomicBEEF payout once anchored):\n", len(bounties))
+		for _, raw := range bounties {
+			bm, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			id, _ := bm["id"].(string)
+			dom, _ := bm["domain"].(string)
+			q, _ := bm["question"].(string)
+			fmt.Printf("  %-15s [%s]  +%d sats  (%d/%d filled)  %s\n",
+				id, dom, jsonInt64Field(bm, "rewardSats"), jsonInt64Field(bm, "filled"), jsonInt64Field(bm, "maxFills"), q)
+		}
+	}
+}
+
+func jsonInt64Field(m map[string]any, key string) int64 {
+	if f, ok := m[key].(float64); ok {
+		return int64(f)
+	}
+	return 0
+}
+
+func printEarnLocalShards(recallOut any) {
+	var shards []any
+	if rm, ok := recallOut.(map[string]any); ok {
+		shards, _ = rm["shards"].([]any)
+	}
+	fmt.Printf("\nYour Local Shards (%d):\n", len(shards))
+	if len(shards) == 0 {
+		fmt.Println("  (none yet — add one with `nektar remember -shard notes -text \"...\" -anchor`)")
+		return
+	}
+	var names []string
+	for _, sh := range shards {
+		if s, ok := sh.(string); ok {
+			names = append(names, "#"+s)
+		}
+	}
+	fmt.Printf("  %s\n", strings.Join(names, "  "))
 }

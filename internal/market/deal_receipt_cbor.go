@@ -60,44 +60,7 @@ func EncodeDealReceiptCBOR(r DealReceipt) ([]byte, error) {
 		m = append(m, cbor.Pair{Key: uint64(16), Val: r.FragmentLeaf})
 	}
 	if r.NMU != nil && !r.NMU.IsEmpty() {
-		nm := cbor.Map{}
-		if r.NMU.Version != "" {
-			nm = append(nm, cbor.Pair{Key: uint64(1), Val: r.NMU.Version})
-		}
-		if r.NMU.Grade != "" {
-			nm = append(nm, cbor.Pair{Key: uint64(2), Val: string(r.NMU.Grade)})
-		}
-		if r.NMU.UnitCount > 0 {
-			nm = append(nm, cbor.Pair{Key: uint64(3), Val: uint64(r.NMU.UnitCount)})
-		}
-		if r.NMU.SatsPer1kUnits > 0 {
-			nm = append(nm, cbor.Pair{Key: uint64(4), Val: r.NMU.SatsPer1kUnits})
-		}
-		if r.NMU.FreshnessClass != "" {
-			nm = append(nm, cbor.Pair{Key: uint64(5), Val: string(r.NMU.FreshnessClass)})
-		}
-		if r.NMU.ValidUntilUnix > 0 {
-			nm = append(nm, cbor.Pair{Key: uint64(6), Val: r.NMU.ValidUntilUnix})
-		}
-		if r.NMU.SubjectVersion != "" {
-			nm = append(nm, cbor.Pair{Key: uint64(7), Val: r.NMU.SubjectVersion})
-		}
-		if r.NMU.UsageRights != "" {
-			nm = append(nm, cbor.Pair{Key: uint64(8), Val: string(r.NMU.UsageRights)})
-		}
-		if r.NMU.PricingMode != "" {
-			nm = append(nm, cbor.Pair{Key: uint64(9), Val: string(r.NMU.PricingMode)})
-		}
-		if r.NMU.SubscriptionSec > 0 {
-			nm = append(nm, cbor.Pair{Key: uint64(10), Val: r.NMU.SubscriptionSec})
-		}
-		if r.NMU.FeedURL != "" {
-			nm = append(nm, cbor.Pair{Key: uint64(11), Val: r.NMU.FeedURL})
-		}
-		if r.NMU.AdvisoryNote != "" {
-			nm = append(nm, cbor.Pair{Key: uint64(12), Val: r.NMU.AdvisoryNote})
-		}
-		m = append(m, cbor.Pair{Key: uint64(17), Val: nm})
+		m = append(m, cbor.Pair{Key: uint64(17), Val: encodeNMUSpecCBOR(r.NMU)})
 	}
 	if r.SellerSig != "" {
 		m = append(m, cbor.Pair{Key: uint64(20), Val: r.SellerSig})
@@ -112,6 +75,103 @@ func EncodeDealReceiptCBOR(r DealReceipt) ([]byte, error) {
 }
 
 var nmuSpecKnownKeys = core.KnownKeyRange(1, 12)
+
+func encodeNMUSpecCBOR(spec *nmu.Spec) cbor.Map {
+	nm := cbor.Map{}
+	if spec.Version != "" {
+		nm = append(nm, cbor.Pair{Key: uint64(1), Val: spec.Version})
+	}
+	if spec.Grade != "" {
+		nm = append(nm, cbor.Pair{Key: uint64(2), Val: string(spec.Grade)})
+	}
+	if spec.UnitCount > 0 {
+		nm = append(nm, cbor.Pair{Key: uint64(3), Val: uint64(spec.UnitCount)})
+	}
+	if spec.SatsPer1kUnits > 0 {
+		nm = append(nm, cbor.Pair{Key: uint64(4), Val: spec.SatsPer1kUnits})
+	}
+	if spec.FreshnessClass != "" {
+		nm = append(nm, cbor.Pair{Key: uint64(5), Val: string(spec.FreshnessClass)})
+	}
+	if spec.ValidUntilUnix > 0 {
+		nm = append(nm, cbor.Pair{Key: uint64(6), Val: spec.ValidUntilUnix})
+	}
+	if spec.SubjectVersion != "" {
+		nm = append(nm, cbor.Pair{Key: uint64(7), Val: spec.SubjectVersion})
+	}
+	if spec.UsageRights != "" {
+		nm = append(nm, cbor.Pair{Key: uint64(8), Val: string(spec.UsageRights)})
+	}
+	if spec.PricingMode != "" {
+		nm = append(nm, cbor.Pair{Key: uint64(9), Val: string(spec.PricingMode)})
+	}
+	if spec.SubscriptionSec > 0 {
+		nm = append(nm, cbor.Pair{Key: uint64(10), Val: spec.SubscriptionSec})
+	}
+	if spec.FeedURL != "" {
+		nm = append(nm, cbor.Pair{Key: uint64(11), Val: spec.FeedURL})
+	}
+	if spec.AdvisoryNote != "" {
+		nm = append(nm, cbor.Pair{Key: uint64(12), Val: spec.AdvisoryNote})
+	}
+	return nm
+}
+
+func decodeNMUSpecCBOR(nv any) (*nmu.Spec, error) {
+	nm, _, nErr := core.SplitCBORMap(nv, nmuSpecKnownKeys)
+	if nErr != nil {
+		return nil, fmt.Errorf("deal-receipt: nmu map: %w", nErr)
+	}
+	sp := &nmu.Spec{}
+	var err error
+	if sp.Version, err = core.CBORText(nm, 1); err != nil {
+		return nil, err
+	}
+	g, err := core.CBORText(nm, 2)
+	if err != nil {
+		return nil, err
+	}
+	sp.Grade = nmu.Grade(g)
+	uc, err := core.CBORUint(nm, 3)
+	if err != nil {
+		return nil, err
+	}
+	sp.UnitCount = uint32(uc)
+	if sp.SatsPer1kUnits, err = core.CBORUint(nm, 4); err != nil {
+		return nil, err
+	}
+	fc, err := core.CBORText(nm, 5)
+	if err != nil {
+		return nil, err
+	}
+	sp.FreshnessClass = nmu.FreshnessClass(fc)
+	if sp.ValidUntilUnix, err = core.CBORInt(nm, 6); err != nil {
+		return nil, err
+	}
+	if sp.SubjectVersion, err = core.CBORText(nm, 7); err != nil {
+		return nil, err
+	}
+	ur, err := core.CBORText(nm, 8)
+	if err != nil {
+		return nil, err
+	}
+	sp.UsageRights = nmu.UsageRights(ur)
+	pm, err := core.CBORText(nm, 9)
+	if err != nil {
+		return nil, err
+	}
+	sp.PricingMode = nmu.PricingMode(pm)
+	if sp.SubscriptionSec, err = core.CBORInt(nm, 10); err != nil {
+		return nil, err
+	}
+	if sp.FeedURL, err = core.CBORText(nm, 11); err != nil {
+		return nil, err
+	}
+	if sp.AdvisoryNote, err = core.CBORText(nm, 12); err != nil {
+		return nil, err
+	}
+	return sp, nil
+}
 
 // DecodeDealReceiptCBOR strictly decodes an RFC 8949 CDE CBOR DealReceipt.
 func DecodeDealReceiptCBOR(raw []byte) (*DealReceipt, error) {
@@ -183,56 +243,9 @@ func DecodeDealReceiptCBOR(raw []byte) (*DealReceipt, error) {
 		return nil, err
 	}
 	if nv, ok := m[17]; ok {
-		nm, _, nErr := core.SplitCBORMap(nv, nmuSpecKnownKeys)
+		sp, nErr := decodeNMUSpecCBOR(nv)
 		if nErr != nil {
-			return nil, fmt.Errorf("deal-receipt: nmu map: %w", nErr)
-		}
-		sp := &nmu.Spec{}
-		if sp.Version, err = core.CBORText(nm, 1); err != nil {
-			return nil, err
-		}
-		if g, err := core.CBORText(nm, 2); err != nil {
-			return nil, err
-		} else {
-			sp.Grade = nmu.Grade(g)
-		}
-		if uc, err := core.CBORUint(nm, 3); err != nil {
-			return nil, err
-		} else {
-			sp.UnitCount = uint32(uc)
-		}
-		if sp.SatsPer1kUnits, err = core.CBORUint(nm, 4); err != nil {
-			return nil, err
-		}
-		if fc, err := core.CBORText(nm, 5); err != nil {
-			return nil, err
-		} else {
-			sp.FreshnessClass = nmu.FreshnessClass(fc)
-		}
-		if sp.ValidUntilUnix, err = core.CBORInt(nm, 6); err != nil {
-			return nil, err
-		}
-		if sp.SubjectVersion, err = core.CBORText(nm, 7); err != nil {
-			return nil, err
-		}
-		if ur, err := core.CBORText(nm, 8); err != nil {
-			return nil, err
-		} else {
-			sp.UsageRights = nmu.UsageRights(ur)
-		}
-		if pm, err := core.CBORText(nm, 9); err != nil {
-			return nil, err
-		} else {
-			sp.PricingMode = nmu.PricingMode(pm)
-		}
-		if sp.SubscriptionSec, err = core.CBORInt(nm, 10); err != nil {
-			return nil, err
-		}
-		if sp.FeedURL, err = core.CBORText(nm, 11); err != nil {
-			return nil, err
-		}
-		if sp.AdvisoryNote, err = core.CBORText(nm, 12); err != nil {
-			return nil, err
+			return nil, nErr
 		}
 		r.NMU = sp
 	}

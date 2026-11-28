@@ -112,12 +112,13 @@ func (s *Service) GetRepoSummaryAuthorized(ctx context.Context, repo string, pri
 	}
 
 	var genPub, genID string
-	if mainBranch != nil && mainBranch.GenesisPub != "" && mainBranch.GenesisShardID != "" {
+	switch {
+	case mainBranch != nil && mainBranch.GenesisPub != "" && mainBranch.GenesisShardID != "":
 		genPub, genID = mainBranch.GenesisPub, mainBranch.GenesisShardID
-	} else if len(anchors) > 0 {
+	case len(anchors) > 0:
 		fullAnchors, _ := s.db.ListAnchors(repo)
 		genPub, genID, _ = s.resolveRepoGenesis(ctx, repo, fullAnchors)
-	} else {
+	default:
 		genPub, genID, _ = s.resolveRepoGenesis(ctx, repo, nil)
 	}
 	sum := &RepoSummary{
@@ -180,8 +181,37 @@ func (s *Service) RepoLog(ctx context.Context, repo, branch string, limit int) (
 	return s.RepoLogAuthorized(ctx, repo, branch, limit, ownerPrincipal())
 }
 
+func (s *Service) filterCommitForLog(repo string, c *memrepo.CommitObject, principal policy.Principal, isOp bool) bool {
+	if c.Seq <= 0 {
+		return true
+	}
+	frag, fErr := s.db.GetFragment(repo, c.Seq)
+	if fErr != nil {
+		return true
+	}
+	switch {
+	case frag.Forgotten:
+		c.Message = "[shredded]"
+		return true
+	case !isOp && frag.BorgGroup != "":
+		c.Message = "[redacted]"
+		return true
+	case !isOp:
+		dec, aErr := s.AuthorizeAction(principal, "read", policy.Resource{
+			Type:  "Fragment",
+			ID:    fmt.Sprintf("%s#%d", frag.Shard, frag.Seq),
+			Level: int64(frag.Level),
+			Shard: frag.Shard,
+			Class: frag.Class,
+		})
+		return aErr == nil && dec.Allow
+	default:
+		return true
+	}
+}
+
 // RepoLogAuthorized enforces system-shard denial and Cedar read authorization per commit.
-func (s *Service) RepoLogAuthorized(ctx context.Context, repo, branch string, limit int, principal policy.Principal) ([]memrepo.CommitObject, error) {
+func (s *Service) RepoLogAuthorized(_ context.Context, repo, branch string, limit int, principal policy.Principal) ([]memrepo.CommitObject, error) {
 	isOp := isOperatorPrincipal(principal)
 	if err := ValidateShardName(repo, isOp); err != nil {
 		return nil, err
@@ -204,24 +234,8 @@ func (s *Service) RepoLogAuthorized(ctx context.Context, repo, branch string, li
 	out := make([]memrepo.CommitObject, 0, len(rows))
 	for _, r := range rows {
 		c := commitFromRow(r)
-		if c.Seq > 0 {
-			if frag, fErr := s.db.GetFragment(repo, c.Seq); fErr == nil {
-				if frag.Forgotten {
-					c.Message = "[shredded]"
-				} else if !isOp && frag.BorgGroup != "" {
-					c.Message = "[redacted]"
-				} else if !isOp {
-					if dec, aErr := s.AuthorizeAction(principal, "read", policy.Resource{
-						Type:  "Fragment",
-						ID:    fmt.Sprintf("%s#%d", frag.Shard, frag.Seq),
-						Level: int64(frag.Level),
-						Shard: frag.Shard,
-						Class: frag.Class,
-					}); aErr != nil || !dec.Allow {
-						continue
-					}
-				}
-			}
+		if !s.filterCommitForLog(repo, &c, principal, isOp) {
+			continue
 		}
 		out = append(out, c)
 	}
@@ -233,41 +247,50 @@ func (s *Service) RepoTree(ctx context.Context, repo, branch, commitHash string)
 	return s.RepoTreeAuthorized(ctx, repo, branch, commitHash, ownerPrincipal(), false)
 }
 
+func (s *Service) resolveRepoTreeCommit(ctx context.Context, repo, branch, commitHash string) (*memrepo.CommitObject, error) {
+	if strings.TrimSpace(commitHash) != "" {
+		resolved, err := s.ResolveCommitRef(ctx, repo, commitHash)
+		if err != nil {
+			return nil, err
+		}
+		return &resolved, nil
+	}
+	brName, err := memrepo.NormalizeBranch(branch)
+	if err != nil {
+		return nil, err
+	}
+	br, err := s.db.GetMemBranch(repo, brName)
+	if err != nil {
+		return nil, fmt.Errorf("memory: branch %s/%s not found: %w", repo, brName, err)
+	}
+	if br.HeadCommit == "" {
+		return nil, nil
+	}
+	row, err := s.db.GetMemCommit(br.HeadCommit)
+	if err != nil {
+		return nil, err
+	}
+	c := commitFromRow(row)
+	return &c, nil
+}
+
 // RepoTreeAuthorized returns the TreeObject and BlobObjects filtered by Cedar read policy
 // and optional Borg exclusion (always excluding forgotten blobs).
 func (s *Service) RepoTreeAuthorized(ctx context.Context, repo, branch, commitHash string, principal policy.Principal, disallowBorg bool) (*memrepo.CommitObject, *memrepo.TreeObject, map[string]memrepo.BlobObject, error) {
 	if err := ValidateShardName(repo, isOperatorPrincipal(principal)); err != nil {
 		return nil, nil, nil, err
 	}
-	var c memrepo.CommitObject
-	if strings.TrimSpace(commitHash) != "" {
-		resolved, err := s.ResolveCommitRef(ctx, repo, commitHash)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		c = resolved
-	} else {
-		brName, err := memrepo.NormalizeBranch(branch)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		br, err := s.db.GetMemBranch(repo, brName)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("memory: branch %s/%s not found: %w", repo, brName, err)
-		}
-		if br.HeadCommit == "" {
-			emptyTree, _ := memrepo.BuildTree(nil)
-			return nil, emptyTree, map[string]memrepo.BlobObject{}, nil
-		}
-		row, err := s.db.GetMemCommit(br.HeadCommit)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		c = commitFromRow(row)
+	c, err := s.resolveRepoTreeCommit(ctx, repo, branch, commitHash)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if c == nil {
+		emptyTree, _ := memrepo.BuildTree(nil)
+		return nil, emptyTree, map[string]memrepo.BlobObject{}, nil
 	}
 	tr, err := s.loadTreeObject(c.TreeHash)
 	if err != nil {
-		return &c, nil, nil, err
+		return c, nil, nil, err
 	}
 	rawBlobs := make(map[string]memrepo.BlobObject, len(tr.Entries))
 	for _, e := range tr.Entries {
@@ -276,7 +299,7 @@ func (s *Service) RepoTreeAuthorized(ctx context.Context, repo, branch, commitHa
 		}
 	}
 	filteredTree, filteredBlobs := s.filterTreeForPrincipal(repo, c.CommitHash, tr, rawBlobs, principal, disallowBorg)
-	return &c, filteredTree, filteredBlobs, nil
+	return c, filteredTree, filteredBlobs, nil
 }
 
 // RepoDiff computes a Git-style tree diff between two commits/refs (if fromCommit is empty, diffs against toCommit's primary parent).
@@ -390,7 +413,7 @@ func (s *Service) CheckoutGitWorkspace(ctx context.Context, repo, branch, destDi
 		decBlobs := make(map[string]memrepo.BlobObject, len(cap.Blobs))
 		for bh, b := range cap.Blobs {
 			if b.Encrypted && b.BorgGroup == "" && b.LatticeEpoch > 0 && len(b.KeyedMeta) > 0 {
-				if pt, ok := s.openBlobPlaintext(ctx, b, ownerPrincipal(), "", nil, false, false); ok {
+				if pt, ok := s.openBlobPlaintext(ctx, b, openPlaintextOpts{principal: ownerPrincipal()}); ok {
 					cp := b
 					cp.Encrypted = false
 					cp.Inline = pt
@@ -410,6 +433,26 @@ func (s *Service) CheckoutGitWorkspace(ctx context.Context, repo, branch, destDi
 // ProveSubset builds a US 12,730,827 B2 level-6 proof-sharded subset proof over chosen seqs in batchN.
 func (s *Service) ProveSubset(ctx context.Context, repo string, batchN int64, seqs []int64) (*memrepo.SubsetDisclosureProof, error) {
 	return s.ProveSubsetAuthorized(ctx, repo, batchN, seqs, ownerPrincipal())
+}
+
+func (s *Service) authorizeSubsetFragment(repo string, f store.FragmentRecord, principal policy.Principal, isOp bool) error {
+	if isOp {
+		return nil
+	}
+	if f.Forgotten {
+		return fmt.Errorf("memory: cannot prove forgotten fragment %s#%d", repo, f.Seq)
+	}
+	dec, aErr := s.AuthorizeAction(principal, "read", policy.Resource{
+		Type:  "Fragment",
+		ID:    fmt.Sprintf("%s#%d", f.Shard, f.Seq),
+		Level: int64(f.Level),
+		Shard: f.Shard,
+		Class: f.Class,
+	})
+	if aErr != nil || !dec.Allow {
+		return fmt.Errorf("memory: cedar policy denied prove on %s#%d", f.Shard, f.Seq)
+	}
+	return nil
 }
 
 // ProveSubsetAuthorized enforces system-shard denial and Cedar read authorization on every disclosed fragment.
@@ -437,23 +480,13 @@ func (s *Service) ProveSubsetAuthorized(_ context.Context, repo string, batchN i
 			return nil, err
 		}
 		leaves[i] = lb
-		if wantSeq[f.Seq] {
-			if !isOp {
-				if f.Forgotten {
-					return nil, fmt.Errorf("memory: cannot prove forgotten fragment %s#%d", repo, f.Seq)
-				}
-				if dec, aErr := s.AuthorizeAction(principal, "read", policy.Resource{
-					Type:  "Fragment",
-					ID:    fmt.Sprintf("%s#%d", f.Shard, f.Seq),
-					Level: int64(f.Level),
-					Shard: f.Shard,
-					Class: f.Class,
-				}); aErr != nil || !dec.Allow {
-					return nil, fmt.Errorf("memory: cedar policy denied prove on %s#%d", f.Shard, f.Seq)
-				}
-			}
-			indices = append(indices, i)
+		if !wantSeq[f.Seq] {
+			continue
 		}
+		if err := s.authorizeSubsetFragment(repo, f, principal, isOp); err != nil {
+			return nil, err
+		}
+		indices = append(indices, i)
 	}
 	if len(indices) == 0 {
 		return nil, errors.New("memory: none of the requested seqs exist in target batch")

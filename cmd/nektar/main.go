@@ -29,6 +29,42 @@ const (
 	DefaultLocalPort = "18420"
 )
 
+var cliCommands = map[string]func([]string) error{
+	"up":            cmdUp,
+	"start":         cmdUp,
+	"stop":          cmdStop,
+	"serve":         cmdServe,
+	"mcp":           cmdMCP,
+	"hub":           cmdHub,
+	"earn":          cmdEarn,
+	"remember":      cmdRemember,
+	"repo":          cmdRepo,
+	"ontology":      cmdOntology,
+	"recall":        cmdRecall,
+	"anchor":        cmdAnchor,
+	"verify":        cmdVerify,
+	"status":        cmdStatus,
+	"doctor":        cmdDoctor,
+	"peers":         cmdPeers,
+	"domain-docs":   cmdDomainDocs,
+	"buy":           cmdBuy,
+	"import":        cmdImport,
+	"want":          cmdWant,
+	"sell":          cmdSell,
+	"ticker":        cmdTicker,
+	"distill":       cmdDistill,
+	"policy":        cmdPolicy,
+	"wallet":        cmdWallet,
+	"vault":         cmdVault,
+	"bond":          cmdBond,
+	"dock":          cmdDock,
+	"hook":          cmdHook,
+	"open":          cmdOpen,
+	"backup":        cmdBackup,
+	"service":       cmdService,
+	"check-mainnet": func([]string) error { return cmdCheckMainnet() },
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		printUsage()
@@ -36,80 +72,16 @@ func main() {
 	}
 	cmd := os.Args[1]
 	args := os.Args[2:]
-
-	var err error
-	switch cmd {
-	case "version", "-v", "--version":
+	if cmd == "version" || cmd == "-v" || cmd == "--version" {
 		fmt.Printf("nektar v%s (pure-Go single binary — LightBSV + Rúnar + Cedar + Mangle + go-workflows + MCP)\n", Version)
-	case "up", "start":
-		err = cmdUp(args)
-	case "stop":
-		err = cmdStop(args)
-	case "serve":
-		err = cmdServe(args)
-	case "mcp":
-		err = cmdMCP(args)
-	case "hub":
-		err = cmdHub(args)
-	case "earn":
-		err = cmdEarn(args)
-	case "remember":
-		err = cmdRemember(args)
-	case "repo":
-		err = cmdRepo(args)
-	case "ontology":
-		err = cmdOntology(args)
-	case "recall":
-		err = cmdRecall(args)
-	case "anchor":
-		err = cmdAnchor(args)
-	case "verify":
-		err = cmdVerify(args)
-	case "status":
-		err = cmdStatus(args)
-	case "doctor":
-		err = cmdDoctor(args)
-	case "peers":
-		err = cmdPeers(args)
-	case "domain-docs":
-		err = cmdDomainDocs(args)
-	case "buy":
-		err = cmdBuy(args)
-	case "import":
-		err = cmdImport(args)
-	case "want":
-		err = cmdWant(args)
-	case "sell":
-		err = cmdSell(args)
-	case "ticker":
-		err = cmdTicker(args)
-	case "distill":
-		err = cmdDistill(args)
-	case "policy":
-		err = cmdPolicy(args)
-	case "wallet":
-		err = cmdWallet(args)
-	case "vault":
-		err = cmdVault(args)
-	case "bond":
-		err = cmdBond(args)
-	case "dock":
-		err = cmdDock(args)
-	case "hook":
-		err = cmdHook(args)
-	case "open":
-		err = cmdOpen(args)
-	case "backup":
-		err = cmdBackup(args)
-	case "service":
-		err = cmdService(args)
-	case "check-mainnet":
-		err = cmdCheckMainnet()
-	default:
+		return
+	}
+	fn, ok := cliCommands[cmd]
+	if !ok {
 		printUsage()
 		os.Exit(2)
 	}
-	if err != nil {
+	if err := fn(args); err != nil {
 		fmt.Fprintf(os.Stderr, "nektar %s: %v\n", cmd, err)
 		os.Exit(1)
 	}
@@ -281,7 +253,7 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 	if os.Getenv("NEKTAR_EPHEMERAL") == "1" || (net == "memory" && dataDirOverride == "" && os.Getenv("NEKTAR_DATA_DIR") == "") {
 		dbPath = ":memory:"
 	}
-	db, err := store.Open(dbPath)
+	db, err := store.Open(dbPath) //nolint:contextcheck // store.Open has no context parameter
 	if err != nil {
 		return nil, err
 	}
@@ -318,12 +290,12 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		},
 	})
 	if err != nil {
-		_ = db.Close()
+		_ = db.Close() //nolint:contextcheck // store.DB.Close has no context parameter
 		return nil, err
 	}
 	objStore, err := bstack.NewFileObjectStore(dir)
 	if err != nil {
-		_ = db.Close()
+		_ = db.Close() //nolint:contextcheck // store.DB.Close has no context parameter
 		return nil, err
 	}
 	if listenPort == "" {
@@ -339,7 +311,7 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 	}
 	modelRelease := envOr("NEKTAR_MODEL_RELEASE", envOr("NEKTAR_MODEL_ID", Version))
 	jevClient, _, _ := buildJevClientFromEnv(net)
-	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), objStore, memory.Config{
+	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), objStore, memory.Config{ //nolint:contextcheck // memory.New has no context parameter
 		VerifyBaseURL: verifyBase,
 		ModelID: reasoning.ModelIdentity{
 			Kind:     "api",
@@ -349,32 +321,32 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		JevEvaluator: jevClient,
 	})
 	if err != nil {
-		_ = db.Close()
+		_ = db.Close() //nolint:contextcheck // store.DB.Close has no context parameter
 		return nil, err
 	}
-	mkt := market.NewEngine(mem, market.DefaultPolicy())
+	mkt := market.NewEngine(mem, market.DefaultPolicy()) //nolint:contextcheck // market.NewEngine has no context parameter
 	if pinnedOp := strings.TrimSpace(os.Getenv("NEKTAR_OPERATOR_PUBKEY")); pinnedOp != "" {
 		mkt.Policy().SetPinnedOperatorPub(pinnedOp)
 	}
-	if err := market.SyncPolicyFromDB(db, mkt.Policy()); err != nil {
-		_ = port.Close()
-		_ = db.Close()
+	if err := market.SyncPolicyFromDB(db, mkt.Policy()); err != nil { //nolint:contextcheck // market.SyncPolicyFromDB has no context parameter
+		_ = port.Close() //nolint:contextcheck // chain.Port.Close has no context parameter
+		_ = db.Close()   //nolint:contextcheck // store.DB.Close has no context parameter
 		return nil, fmt.Errorf("sync operator policies from db: %w", err)
 	}
 	if killActive(dir) {
 		if err := mkt.Policy().SetKillSwitchChecked(true); err != nil {
-			_ = port.Close()
-			_ = db.Close()
+			_ = port.Close() //nolint:contextcheck // chain.Port.Close has no context parameter
+			_ = db.Close()   //nolint:contextcheck // store.DB.Close has no context parameter
 			return nil, fmt.Errorf("persist active kill switch: %w", err)
 		}
 	}
-	disc := discovery.New(mem, parseCSVEnv("NEKTAR_MARKET_HOSTS"), nil)
+	disc := discovery.New(mem, parseCSVEnv("NEKTAR_MARKET_HOSTS"), nil) //nolint:contextcheck // discovery.New has no context parameter
 	return &runtimeBundle{
 		mem:     mem,
 		mkt:     mkt,
 		disc:    disc,
 		dataDir: dir,
-		closeFn: func() {
+		closeFn: func() { //nolint:contextcheck // Close methods have no context parameter
 			_ = port.Close()
 			_ = db.Close()
 		},

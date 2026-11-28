@@ -366,19 +366,19 @@ func (b *Broker) flushDirtyCursors() {
 	}
 }
 
-func (b *Broker) resetCursor(hubURL string, seq int64) {
+func (b *Broker) resetCursor(hubURL string) {
 	b.cursorMu.Lock()
 	if b.hubCursors == nil {
 		b.hubCursors = make(map[string]int64)
 	}
-	b.hubCursors[hubURL] = seq
+	b.hubCursors[hubURL] = 0
 	if b.dirtyCursors != nil {
 		delete(b.dirtyCursors, hubURL)
 	}
 	b.cursorMu.Unlock()
 	if b.mem != nil && b.mem.DB() != nil {
-		if err := b.mem.DB().SetJSON("hub_cursor:"+hubURL, seq); err != nil {
-			log.Printf("market: reset hub_cursor %s=%d: %v", hubURL, seq, err)
+		if err := b.mem.DB().SetJSON("hub_cursor:"+hubURL, int64(0)); err != nil {
+			log.Printf("market: reset hub_cursor %s=0: %v", hubURL, err)
 		}
 	}
 }
@@ -512,7 +512,7 @@ func (b *Broker) sseHostLoop(ctx context.Context, hubURL string) {
 		backoff = 250 * time.Millisecond
 		if lsStr := strings.TrimSpace(resp.Header.Get("X-Nektar-Latest-Seq")); lsStr != "" {
 			if latest, pErr := strconv.ParseInt(lsStr, 10, 64); pErr == nil && latest < cursor {
-				b.resetCursor(hubURL, 0)
+				b.resetCursor(hubURL)
 			}
 		}
 		b.sseConnected.Add(1)
@@ -551,7 +551,7 @@ func (b *Broker) sseHostLoop(ctx context.Context, hubURL string) {
 			raw := strings.TrimPrefix(line, "data: ")
 			if pendingEvent == "cursor_reset" {
 				pendingEvent = ""
-				b.resetCursor(hubURL, 0)
+				b.resetCursor(hubURL)
 				continue
 			}
 			if pendingEvent == "gap" {
@@ -664,7 +664,7 @@ func (b *Broker) consumeHubPlaneOnce(ctx context.Context, hubURL string) (int, b
 	defer resp.Body.Close()
 	if lsStr := strings.TrimSpace(resp.Header.Get("X-Nektar-Latest-Seq")); lsStr != "" {
 		if latest, pErr := strconv.ParseInt(lsStr, 10, 64); pErr == nil && latest < cursor {
-			b.resetCursor(hubURL, 0)
+			b.resetCursor(hubURL)
 			cursor = 0
 		}
 	}
@@ -760,7 +760,7 @@ func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) {
 		}
 		if lsStr := strings.TrimSpace(resp.Header.Get("X-Nektar-Latest-Seq")); lsStr != "" {
 			if latest, pErr := strconv.ParseInt(lsStr, 10, 64); pErr == nil && latest < cursor {
-				b.resetCursor(hubURL, 0)
+				b.resetCursor(hubURL)
 				cursor = 0
 			}
 		}
@@ -792,11 +792,10 @@ func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) {
 				maxSeq = it.Seq
 			}
 		}
-		if maxSeq > cursor {
-			b.saveCursor(hubURL, maxSeq)
-		} else {
+		if maxSeq <= cursor {
 			return
 		}
+		b.saveCursor(hubURL, maxSeq)
 		if hitRetryable || len(items) < 200 {
 			return
 		}

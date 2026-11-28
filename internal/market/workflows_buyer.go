@@ -44,7 +44,9 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 
 	// Step 2: Durable SignalChannel Policy Approval Gate.
 	if eval.NeedsApproval {
-		approved, aErr := buyerAwaitApprovalSignal(ctx, dealID, "pol", want, nil, eval.ApprovalReason, want.MaxSats, in.ApprovalTimeout, &st)
+		approved, aErr := buyerAwaitApprovalSignal(ctx, buyerApprovalReq{
+			DealID: dealID, Kind: "pol", Want: want, Reason: eval.ApprovalReason, MaxExtraSats: want.MaxSats, ApprovalTimeout: in.ApprovalTimeout,
+		}, &st)
 		if aErr != nil {
 			return st, aErr
 		}
@@ -137,7 +139,9 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 
 	// Step 3c: Post-match semantic escalation gate (does NOT grant cap bypass!).
 	if rankedRes.NeedsEscalation {
-		approved, eErr := buyerAwaitApprovalSignal(ctx, dealID, "esc", want, &chosen, rankedRes.EscalationReason, chosen.PriceSats, in.ApprovalTimeout, &st)
+		approved, eErr := buyerAwaitApprovalSignal(ctx, buyerApprovalReq{
+			DealID: dealID, Kind: "esc", Want: want, Chosen: &chosen, Reason: rankedRes.EscalationReason, MaxExtraSats: chosen.PriceSats, ApprovalTimeout: in.ApprovalTimeout,
+		}, &st)
 		if eErr != nil {
 			return st, eErr
 		}
@@ -362,7 +366,9 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 		}
 
 		// Step 7: Zero-trust BRC-369 + CHIRP + offline SPV verification & tainted memory commit.
-		verRes, err := workflow.ExecuteActivity[buyerVerifyResult](ctx, dealActivityOpts(), acts.BuyerVerifyAndCommit, dealID, want, in.TargetShard, chosen, st.PaymentTxID, st.MatchAudit, sig).Get(ctx)
+		verRes, err := workflow.ExecuteActivity[buyerVerifyResult](ctx, dealActivityOpts(), acts.BuyerVerifyAndCommit, buyerVerifyInput{
+			DealID: dealID, Want: want, TargetShard: in.TargetShard, Chosen: chosen, PaymentTxID: st.PaymentTxID, MatchAudit: st.MatchAudit, Sig: sig,
+		}).Get(ctx)
 		if err != nil {
 			return st, err
 		}

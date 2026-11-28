@@ -10,6 +10,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/memrepo"
+	"github.com/kryptokrates/nektar/internal/server"
 )
 
 func cmdRepo(args []string) error {
@@ -77,18 +78,7 @@ func parseRepoArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
 			flagArgs = append(flagArgs, a)
-			raw := strings.TrimLeft(a, "-")
-			if raw == "h" || raw == "help" || strings.ContainsRune(raw, '=') {
-				continue
-			}
-			f := fs.Lookup(raw)
-			isBool := false
-			if f != nil {
-				if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
-					isBool = true
-				}
-			}
-			if !isBool && i+1 < len(args) {
+			if takesFlagValue(fs, a) && i+1 < len(args) {
 				i++
 				flagArgs = append(flagArgs, args[i])
 			}
@@ -137,7 +127,7 @@ func cmdRepoList(args []string) error {
 
 	dir := resolveRepoDataDir(*dataDir, *netName)
 	ctx := context.Background()
-	mem, _, cleanup, err := openNode(ctx, *netName, dir, false)
+	mem, cleanup, err := openNode(ctx, *netName, dir)
 	if err != nil {
 		return err
 	}
@@ -205,39 +195,12 @@ func cmdRepoLog(args []string) error {
 	repo := pos[0]
 
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
-		out, err := callLiveTool(info, "repo", map[string]any{
-			"action": "log",
-			"repo":   repo,
-			"branch": *branch,
-			"limit":  *limit,
-		})
-		if err != nil {
-			return err
-		}
-		if *jsonOut {
-			return printJSON(out)
-		}
-		b, _ := json.Marshal(out)
-		var wrapped struct {
-			Commits []memrepo.CommitObject `json:"commits"`
-		}
-		if json.Unmarshal(b, &wrapped) == nil {
-			for _, c := range wrapped.Commits {
-				anchor := "unanchored"
-				if c.AnchorTxID != "" {
-					anchor = fmt.Sprintf("BSV %s:0 (n=%d)", shortRepoStr(c.AnchorTxID, 12), c.AnchorN)
-				}
-				fmt.Printf("commit %s (%s) [%s]\n  MPE: %s  Parents: %d\n  %s\n\n",
-					shortRepoStr(c.CommitHash, 16), c.Branch, anchor, shortRepoStr(c.MPERoot, 16), len(c.Parents), c.Message)
-			}
-			return nil
-		}
-		return printJSON(out)
+		return printLiveRepoLog(info, repo, *branch, *limit, *jsonOut)
 	}
 
 	dir := resolveRepoDataDir(*dataDir, *netName)
 	ctx := context.Background()
-	mem, _, cleanup, err := openNode(ctx, *netName, dir, false)
+	mem, cleanup, err := openNode(ctx, *netName, dir)
 	if err != nil {
 		return err
 	}
@@ -278,38 +241,12 @@ func cmdRepoTree(args []string) error {
 	repo := pos[0]
 
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
-		out, err := callLiveTool(info, "repo", map[string]any{
-			"action": "tree",
-			"repo":   repo,
-			"branch": *branch,
-			"commit": *commit,
-		})
-		if err != nil {
-			return err
-		}
-		if *jsonOut {
-			return printJSON(out)
-		}
-		b, _ := json.Marshal(out)
-		var wrapped struct {
-			Tree *memrepo.TreeObject `json:"tree"`
-		}
-		if json.Unmarshal(b, &wrapped) == nil && wrapped.Tree != nil {
-			for _, e := range wrapped.Tree.Entries {
-				ref := ""
-				if e.ChirpURL != "" {
-					ref = "  " + e.ChirpURL
-				}
-				fmt.Printf("%s %-36s %-22s %7dB%s\n", e.Mode, e.Path, e.MediaType, e.Size, ref)
-			}
-			return nil
-		}
-		return printJSON(out)
+		return printLiveRepoTree(info, repo, *branch, *commit, *jsonOut)
 	}
 
 	dir := resolveRepoDataDir(*dataDir, *netName)
 	ctx := context.Background()
-	mem, _, cleanup, err := openNode(ctx, *netName, dir, false)
+	mem, cleanup, err := openNode(ctx, *netName, dir)
 	if err != nil {
 		return err
 	}
@@ -362,7 +299,7 @@ func cmdRepoDiff(args []string) error {
 
 	dir := resolveRepoDataDir(*dataDir, *netName)
 	ctx := context.Background()
-	mem, _, cleanup, err := openNode(ctx, *netName, dir, false)
+	mem, cleanup, err := openNode(ctx, *netName, dir)
 	if err != nil {
 		return err
 	}
@@ -375,12 +312,88 @@ func cmdRepoDiff(args []string) error {
 	return printJSON(changes)
 }
 
-func openNode(ctx context.Context, netName, dataDir string, _ bool) (*memory.Service, any, func(), error) {
+func openNode(ctx context.Context, netName, dataDir string) (*memory.Service, func(), error) {
 	rt, err := openRuntime(ctx, netName, dataDir, DefaultLocalPort)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	return rt.mem, rt, rt.closeFn, nil
+	return rt.mem, rt.closeFn, nil
+}
+
+func takesFlagValue(fs *flag.FlagSet, arg string) bool {
+	raw := strings.TrimLeft(arg, "-")
+	if raw == "h" || raw == "help" || strings.ContainsRune(raw, '=') {
+		return false
+	}
+	f := fs.Lookup(raw)
+	if f == nil {
+		return true
+	}
+	if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+		return false
+	}
+	return true
+}
+
+func printLiveRepoLog(info *server.DaemonInfo, repo, branch string, limit int, jsonOut bool) error {
+	out, err := callLiveTool(info, "repo", map[string]any{
+		"action": "log",
+		"repo":   repo,
+		"branch": branch,
+		"limit":  limit,
+	})
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return printJSON(out)
+	}
+	b, _ := json.Marshal(out)
+	var wrapped struct {
+		Commits []memrepo.CommitObject `json:"commits"`
+	}
+	if json.Unmarshal(b, &wrapped) != nil {
+		return printJSON(out)
+	}
+	for _, c := range wrapped.Commits {
+		anchor := "unanchored"
+		if c.AnchorTxID != "" {
+			anchor = fmt.Sprintf("BSV %s:0 (n=%d)", shortRepoStr(c.AnchorTxID, 12), c.AnchorN)
+		}
+		fmt.Printf("commit %s (%s) [%s]\n  MPE: %s  Parents: %d\n  %s\n\n",
+			shortRepoStr(c.CommitHash, 16), c.Branch, anchor, shortRepoStr(c.MPERoot, 16), len(c.Parents), c.Message)
+	}
+	return nil
+}
+
+func printLiveRepoTree(info *server.DaemonInfo, repo, branch, commit string, jsonOut bool) error {
+	out, err := callLiveTool(info, "repo", map[string]any{
+		"action": "tree",
+		"repo":   repo,
+		"branch": branch,
+		"commit": commit,
+	})
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return printJSON(out)
+	}
+	b, _ := json.Marshal(out)
+	var wrapped struct {
+		Tree *memrepo.TreeObject `json:"tree"`
+	}
+	if json.Unmarshal(b, &wrapped) != nil || wrapped.Tree == nil {
+		return printJSON(out)
+	}
+	for _, e := range wrapped.Tree.Entries {
+		ref := ""
+		if e.ChirpURL != "" {
+			ref = "  " + e.ChirpURL
+		}
+		fmt.Printf("%s %-36s %-22s %7dB%s\n", e.Mode, e.Path, e.MediaType, e.Size, ref)
+	}
+	return nil
 }
 
 func shortRepoStr(s string, n int) string {

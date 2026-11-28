@@ -143,13 +143,18 @@ type bboxChirpEnvelope struct {
 	EnvelopeChirpURL string `json:"envelopeChirpUrl"`
 }
 
-func (b *Broker) sealBboxPayloadUnderLimit(
-	ctx context.Context,
-	office, kind, fromPub, toPub string,
-	nowTS int64,
-	aad, bodyRaw []byte,
-) (json.RawMessage, error) {
-	toSeal := bodyRaw
+type bboxSealInput struct {
+	Office  string
+	Kind    string
+	FromPub string
+	ToPub   string
+	NowTS   int64
+	AAD     []byte
+	BodyRaw []byte
+}
+
+func (b *Broker) sealBboxPayloadUnderLimit(ctx context.Context, in bboxSealInput) (json.RawMessage, error) {
+	toSeal := in.BodyRaw
 	// Keep plaintext well below Lightweb's 16 KiB `boxrec.MaxContent` ceiling by staging oversized
 	// payloads (e.g. multi-ancestor ProofBundles or large PurchaseRequests) onto Hub CHIRP!
 	if len(toSeal) > 10<<10 && b.mem != nil && b.mem.Objects() != nil && b.disc != nil {
@@ -167,32 +172,36 @@ func (b *Broker) sealBboxPayloadUnderLimit(
 			pw = w
 		}
 	}
-	return bstack.SealBboxMessageBody(ctx, pw, office, kind, fromPub, toPub, nowTS, aad, toSeal)
+	return bstack.SealBboxMessageBody(ctx, pw, in.Office, in.Kind, in.FromPub, in.ToPub, in.NowTS, in.AAD, toSeal)
 }
 
-func (b *Broker) postOfficeBboxMessage(
-	ctx context.Context,
-	hosts []string,
-	office, recipientPub, dealID, kind string,
-	nowTS int64,
-	sealedBody json.RawMessage,
-) error {
-	normOffice := bstack.NormalizeBboxOffice(office)
+type bboxPostInput struct {
+	Hosts        []string
+	Office       string
+	RecipientPub string
+	DealID       string
+	Kind         string
+	NowTS        int64
+	SealedBody   json.RawMessage
+}
+
+func (b *Broker) postOfficeBboxMessage(ctx context.Context, in bboxPostInput) error {
+	normOffice := bstack.NormalizeBboxOffice(in.Office)
 	nonce := randNonceHex()
 	officeAud := "office:" + normOffice
 	var lastErr error
 	delivered := 0
-	for _, h := range hosts {
+	for _, h := range in.Hosts {
 		msg := hub.BboxMessage{
 			Office:       normOffice,
-			RecipientPub: recipientPub,
+			RecipientPub: in.RecipientPub,
 			SenderPub:    b.PubHex(),
-			DealID:       dealID,
-			Kind:         kind,
-			TS:           nowTS,
+			DealID:       in.DealID,
+			Kind:         in.Kind,
+			TS:           in.NowTS,
 			Nonce:        nonce,
 			Aud:          officeAud,
-			Body:         sealedBody,
+			Body:         in.SealedBody,
 		}
 		sig, sErr := bstack.SignArtifactWithSigner(b.engine.signer, msg.Signable())
 		if sErr != nil {
@@ -267,11 +276,15 @@ func (b *Broker) DeliverPurchaseAsync(ctx context.Context, chosen bstack.OfferAd
 		}
 		bodyRaw, _ := json.Marshal(pReq)
 		aad := bstack.BboxAAD(normOffice, b.PubHex(), chosen.Pub, dealID, "purchase_beef")
-		sealedBody, encErr := b.sealBboxPayloadUnderLimit(ctx, normOffice, "purchase_beef", b.PubHex(), chosen.Pub, nowTS, aad, bodyRaw)
+		sealedBody, encErr := b.sealBboxPayloadUnderLimit(ctx, bboxSealInput{
+			Office: normOffice, Kind: "purchase_beef", FromPub: b.PubHex(), ToPub: chosen.Pub, NowTS: nowTS, AAD: aad, BodyRaw: bodyRaw,
+		})
 		if encErr != nil {
 			return nil, encErr
 		}
-		if err := b.postOfficeBboxMessage(ctx, hosts, normOffice, chosen.Pub, dealID, "purchase_beef", nowTS, sealedBody); err == nil {
+		if err := b.postOfficeBboxMessage(ctx, bboxPostInput{
+			Hosts: hosts, Office: normOffice, RecipientPub: chosen.Pub, DealID: dealID, Kind: "purchase_beef", NowTS: nowTS, SealedBody: sealedBody,
+		}); err == nil {
 			b.WakeBbox()
 			return nil, nil
 		}

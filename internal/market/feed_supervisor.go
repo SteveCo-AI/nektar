@@ -342,11 +342,12 @@ func (s *SubscriptionSupervisor) SubscribePeer(ctx context.Context, req Subscrib
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusPaymentRequired {
-		requiredSats, payeePub, derivPrefix, challengeSellerPub, parseErr := parseBRC105Challenge(resp)
+		ch, parseErr := parseBRC105Challenge(resp)
 		_ = resp.Body.Close()
 		if parseErr != nil {
 			return nil, parseErr
 		}
+		requiredSats, payeePub, derivPrefix, challengeSellerPub := ch.AmountSats, ch.PayeePub, ch.DerivPrefix, ch.SellerPub
 		if err := verifyBRC105ChallengeIdentity(req.SellerPub, challengeSellerPub, payeePub); err != nil {
 			return nil, err
 		}
@@ -686,9 +687,16 @@ func (w *gradeSFeedWorker) handleEvent(ctx context.Context, sub store.ShardSubsc
 	return true
 }
 
-func parseBRC105Challenge(resp *http.Response) (amountSats uint64, payeePub, derivPrefix, sellerPub string, err error) {
+type brc105Challenge struct {
+	AmountSats  uint64
+	PayeePub    string
+	DerivPrefix string
+	SellerPub   string
+}
+
+func parseBRC105Challenge(resp *http.Response) (brc105Challenge, error) {
 	if resp == nil {
-		return 0, "", "", "", errors.New("market: nil 402 response")
+		return brc105Challenge{}, errors.New("market: nil 402 response")
 	}
 	var body struct {
 		AmountSats       uint64 `json:"amountSats"`
@@ -699,30 +707,35 @@ func parseBRC105Challenge(resp *http.Response) (amountSats uint64, payeePub, der
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	_ = json.Unmarshal(raw, &body)
 
-	amountSats = body.AmountSats
+	amountSats := body.AmountSats
 	if h := strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Satoshis-Required")); h != "" {
 		if v, pErr := strconv.ParseUint(h, 10, 64); pErr == nil && v > 0 {
 			amountSats = v
 		}
 	}
-	payeePub = strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Identity"))
+	payeePub := strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Identity"))
 	if payeePub == "" {
 		payeePub = strings.TrimSpace(body.IdentityKey)
 	}
-	derivPrefix = strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Derivation-Prefix"))
+	derivPrefix := strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Derivation-Prefix"))
 	if derivPrefix == "" {
 		derivPrefix = strings.TrimSpace(body.DerivationPrefix)
 	}
 	if derivPrefix == "" {
 		var rnd [16]byte
 		if _, rErr := crand.Read(rnd[:]); rErr != nil {
-			return 0, "", "", "", fmt.Errorf("market: generate derivation prefix: %w", rErr)
+			return brc105Challenge{}, fmt.Errorf("market: generate derivation prefix: %w", rErr)
 		}
 		derivPrefix = base64.StdEncoding.EncodeToString(rnd[:])
 	}
-	sellerPub = strings.ToLower(strings.TrimSpace(body.SellerPub))
+	sellerPub := strings.ToLower(strings.TrimSpace(body.SellerPub))
 	if amountSats == 0 || payeePub == "" {
-		return 0, "", "", "", fmt.Errorf("market: incomplete BRC-105 402 challenge (sats=%d payee=%v)", amountSats, payeePub != "")
+		return brc105Challenge{}, fmt.Errorf("market: incomplete BRC-105 402 challenge (sats=%d payee=%v)", amountSats, payeePub != "")
 	}
-	return amountSats, strings.ToLower(payeePub), derivPrefix, sellerPub, nil
+	return brc105Challenge{
+		AmountSats:  amountSats,
+		PayeePub:    strings.ToLower(payeePub),
+		DerivPrefix: derivPrefix,
+		SellerPub:   sellerPub,
+	}, nil
 }

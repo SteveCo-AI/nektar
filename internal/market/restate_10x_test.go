@@ -255,13 +255,13 @@ func TestStandingOrderBrokerDispatchFiltersMatchingOrders(t *testing.T) {
 	_ = mem.DB().SaveDeal(store.DealRecord{DealID: "d1", Role: "buyer", Status: "settled"})
 }
 
-func startLiveRestateForTest(t *testing.T, ctx context.Context, eng *Engine) (rc *WorkflowClient, epURI string, cleanup func()) {
+func startLiveRestateForTest(t *testing.T, ctx context.Context, eng *Engine) (rc *WorkflowClient, cleanup func()) {
 	t.Helper()
 	wc, err := eng.StartWorkflows(ctx, t.TempDir())
 	if err != nil {
 		t.Fatalf("StartWorkflows: %v", err)
 	}
-	return wc, "embedded://workflows.sqlite", func() {
+	return wc, func() {
 		_ = eng.CloseWorkflows()
 	}
 }
@@ -290,7 +290,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rc, _, cleanup := startLiveRestateForTest(t, ctx, buyerEng)
+	rc, cleanup := startLiveRestateForTest(t, ctx, buyerEng)
 	defer cleanup()
 
 	buyerPub := buyerMem.Chain().IdentityPubHex()
@@ -616,13 +616,13 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rc, _, cleanup := startLiveRestateForTest(t, ctx, buyerEng)
+	rc, cleanup := startLiveRestateForTest(t, ctx, buyerEng)
 	defer cleanup()
 
 	buyerPub := buyerMem.Chain().IdentityPubHex()
 
 	// === 1. ESCROW GUARDIAN ISOLATION + REAL DisclosureSale.Refund() BROADCAST ===
-	lockRealEscrow := func(dealID string, refundAfter uint64) (string, EscrowObligationPayload) {
+	lockRealEscrow := func(dealID string, refundAfter uint64) string {
 		t.Helper()
 		depPKH, err := buyerMem.Chain().FundPKH(ctx)
 		if err != nil {
@@ -674,12 +674,12 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 		if err := RecordRevealOwedWithEscrow(buyerMem.DB(), dealID, hex.EncodeToString(sellerKey.PubKey().Compressed()), txid, 1200, int64(refundAfter), &payload); err != nil {
 			t.Fatalf("RecordRevealOwedWithEscrow: %v", err)
 		}
-		return txid, payload
+		return txid
 	}
 
 	now := time.Now().Unix()
-	escrowATxID, _ := lockRealEscrow("deal-esc-A", uint64(now+15)) // refunds in 15s (headroom for Restate startup under load)
-	escrowBTxID, _ := lockRealEscrow("deal-esc-B", uint64(now-60)) // already refundable NOW!
+	escrowATxID := lockRealEscrow("deal-esc-A", uint64(now+15)) // refunds in 15s (headroom for Restate startup under load)
+	escrowBTxID := lockRealEscrow("deal-esc-B", uint64(now-60)) // already refundable NOW!
 
 	// Arm Guardian A BEFORE Escrow B is reconciled!
 	if _, err := rc.StartEscrowGuardianAsync(ctx, escrowATxID, EscrowGuardianInput{

@@ -303,7 +303,9 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 			}
 		}
 
-		verRes, err := acts.BuyerVerifyAndCommit(ctx, dealID, want, in.TargetShard, chosen, st.PaymentTxID, st.MatchAudit, *immediateClaim)
+		verRes, err := acts.BuyerVerifyAndCommit(ctx, buyerVerifyInput{
+			DealID: dealID, Want: want, TargetShard: in.TargetShard, Chosen: chosen, PaymentTxID: st.PaymentTxID, MatchAudit: st.MatchAudit, Sig: *immediateClaim,
+		})
 		if err != nil {
 			return st, true, err
 		}

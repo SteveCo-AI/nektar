@@ -374,13 +374,28 @@ func (s *Service) ProveFragmentFieldsAuthorized(ctx context.Context, shard strin
 	case len(f.Data) > 0:
 		dataHash = hex.EncodeToString(core.SHA256(f.Data))
 	case f.LatticeEpoch > 0 || f.BorgGroup != "":
-		if pt, ok := s.openFragmentPlaintext(ctx, f, principal, s.port.IdentityPubHex(), nil, false, false); ok {
+		if pt, ok := s.openFragmentPlaintext(ctx, f, openPlaintextOpts{
+			principal: principal,
+			callerPub: s.port.IdentityPubHex(),
+		}); ok {
 			dataHash = hex.EncodeToString(core.SHA256(pt))
 		}
 	}
 
 	ontID, edgesRoot, _ := s.db.GetFragmentGraphMeta(f.Shard, f.Seq)
-	mpe, err := buildCommittedFragmentMPEWithGraph(f.Shard, f.HDP, prov, f.Level, f.Class, f.Path, f.MediaType, f.ChirpURL, dataHash, ontID, edgesRoot)
+	mpe, err := buildCommittedFragmentMPE(fragmentMPESpec{
+		shard:       f.Shard,
+		hdpHex:      f.HDP,
+		prov:        prov,
+		level:       f.Level,
+		class:       f.Class,
+		relPath:     f.Path,
+		mediaType:   f.MediaType,
+		chirpURL:    f.ChirpURL,
+		dataHashHex: dataHash,
+		ontologyID:  ontID,
+		edgesRoot:   edgesRoot,
+	})
 	if err != nil {
 		return nil, err
 	}

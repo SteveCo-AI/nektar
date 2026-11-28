@@ -560,35 +560,65 @@ func (s *Service) readBridgeFromRepo(ctx context.Context, repo string) (*jevgrap
 
 // ListBridges returns every committed cross-ontology Bridge Shard Memory Repo on this node.
 func (s *Service) ListBridges(ctx context.Context) ([]BridgeInfo, error) {
-	byID := make(map[string]BridgeInfo)
-	if repos, err := s.db.ListAllMemRepos(); err == nil {
-		for _, r := range repos {
-			if !strings.HasPrefix(r, BridgeRepoPrefix) {
-				continue
-			}
-			if _, info, rErr := s.readBridgeFromRepo(ctx, r); rErr == nil && info != nil {
-				byID[info.BridgeID] = *info
-			}
-		}
-	}
-	for id, info := range s.loadBridgeRegistry() {
-		if _, exists := byID[id]; !exists {
-			if _, live, rErr := s.readBridgeFromRepo(ctx, info.Repo); rErr == nil && live != nil {
-				byID[live.BridgeID] = *live
-			}
-		}
-	}
-	out := make([]BridgeInfo, 0, len(byID))
-	for _, info := range byID {
-		out = append(out, info)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Repo != out[j].Repo {
-			return out[i].Repo < out[j].Repo
-		}
-		return out[i].BridgeID < out[j].BridgeID
-	})
+	out := listRegistryRepos(
+		ctx, s, BridgeRepoPrefix, s.loadBridgeRegistry(),
+		func(ctx context.Context, r string) (*BridgeInfo, error) {
+			_, info, err := s.readBridgeFromRepo(ctx, r)
+			return info, err
+		},
+		func(info BridgeInfo) string { return info.BridgeID },
+		func(info BridgeInfo) string { return info.Repo },
+	)
 	return out, nil
+}
+
+func bridgeHasSymmetricMapping(m *jevgraph.BridgeManifest) bool {
+	for _, mp := range m.Mappings {
+		if mp.Status != jevgraph.EdgeAccepted {
+			continue
+		}
+		p := mp.Triple.Predicate
+		if p == jevgraph.PredEquivalentClass || p == jevgraph.PredEquivalentProperty || p == jevgraph.PredExactMatch {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) matchBridgeBetween(
+	ctx context.Context,
+	bridges []BridgeInfo,
+	src, dst string,
+	requireSymmetric bool,
+) (*jevgraph.BridgeManifest, []reasoning.CommittedRule, bool) {
+	for _, br := range bridges {
+		if !strings.EqualFold(br.SourceOntologyID, src) || !strings.EqualFold(br.TargetOntologyID, dst) {
+			continue
+		}
+		m, info, rErr := s.readBridgeFromRepo(ctx, br.Repo)
+		if rErr != nil || m == nil || info == nil {
+			continue
+		}
+		if requireSymmetric && !bridgeHasSymmetricMapping(m) {
+			continue
+		}
+		_, compiledRules, cErr := jevgraph.CompileBridgeRules(m)
+		if cErr != nil {
+			continue
+		}
+		ref := reasoning.FragmentRef{Shard: info.Repo, Seq: info.Seq}
+		cr := make([]reasoning.CommittedRule, 0, len(compiledRules))
+		for _, rt := range compiledRules {
+			rc := ref
+			cr = append(cr, reasoning.CommittedRule{
+				RuleText: rt,
+				Ref:      &rc,
+				RuleHash: reasoning.ComputeRuleHash(rt),
+			})
+		}
+		return m, cr, true
+	}
+	return nil, nil, false
 }
 
 // LoadBridgeRulesBetween finds a committed Bridge Shard linking srcOntID -> dstOntID (or a bidirectional
@@ -603,53 +633,10 @@ func (s *Service) LoadBridgeRulesBetween(ctx context.Context, srcOntID, dstOntID
 	if err != nil {
 		return nil, nil, err
 	}
-	findMatch := func(a, b string, requireSymmetric bool) (*jevgraph.BridgeManifest, []reasoning.CommittedRule, bool) {
-		for _, br := range bridges {
-			if !strings.EqualFold(br.SourceOntologyID, a) || !strings.EqualFold(br.TargetOntologyID, b) {
-				continue
-			}
-			m, info, rErr := s.readBridgeFromRepo(ctx, br.Repo)
-			if rErr != nil || m == nil || info == nil {
-				continue
-			}
-			if requireSymmetric {
-				hasSym := false
-				for _, mp := range m.Mappings {
-					if mp.Status != jevgraph.EdgeAccepted {
-						continue
-					}
-					p := mp.Triple.Predicate
-					if p == jevgraph.PredEquivalentClass || p == jevgraph.PredEquivalentProperty || p == jevgraph.PredExactMatch {
-						hasSym = true
-						break
-					}
-				}
-				if !hasSym {
-					continue
-				}
-			}
-			_, compiledRules, cErr := jevgraph.CompileBridgeRules(m)
-			if cErr != nil {
-				continue
-			}
-			ref := reasoning.FragmentRef{Shard: info.Repo, Seq: info.Seq}
-			cr := make([]reasoning.CommittedRule, 0, len(compiledRules))
-			for _, rt := range compiledRules {
-				rc := ref
-				cr = append(cr, reasoning.CommittedRule{
-					RuleText: rt,
-					Ref:      &rc,
-					RuleHash: reasoning.ComputeRuleHash(rt),
-				})
-			}
-			return m, cr, true
-		}
-		return nil, nil, false
-	}
-	if m, cr, ok := findMatch(src, dst, false); ok {
+	if m, cr, ok := s.matchBridgeBetween(ctx, bridges, src, dst, false); ok {
 		return m, cr, nil
 	}
-	if m, cr, ok := findMatch(dst, src, true); ok {
+	if m, cr, ok := s.matchBridgeBetween(ctx, bridges, dst, src, true); ok {
 		return m, cr, nil
 	}
 	return nil, nil, fmt.Errorf("memory: no committed bridge found between %s and %s", shortHex8(src), shortHex8(dst))
@@ -863,6 +850,32 @@ func knowledgeEdgeToMangleAtoms(e store.KnowledgeEdgeRow) []string {
 	return atoms
 }
 
+func appendUniqueCommittedRules(
+	out []reasoning.CommittedRule,
+	seenHash map[string]bool,
+	ref reasoning.FragmentRef,
+	rules []string,
+) []reasoning.CommittedRule {
+	for _, rt := range rules {
+		trimmed := strings.TrimSpace(rt)
+		if trimmed == "" {
+			continue
+		}
+		rh := reasoning.ComputeRuleHash(trimmed)
+		if seenHash[rh] {
+			continue
+		}
+		seenHash[rh] = true
+		rc := ref
+		out = append(out, reasoning.CommittedRule{
+			RuleText: trimmed,
+			Ref:      &rc,
+			RuleHash: rh,
+		})
+	}
+	return out
+}
+
 // domainOntologyCommittedRules gathers compiled Mangle rules (with FragmentRefs) for referenced domain
 // ontologies AND any local committed Bridge Shards touching those ontologies.
 func (s *Service) domainOntologyCommittedRules(ctx context.Context, ontIDs map[string]bool) []reasoning.CommittedRule {
@@ -871,25 +884,6 @@ func (s *Service) domainOntologyCommittedRules(ctx context.Context, ontIDs map[s
 	}
 	seenHash := make(map[string]bool)
 	var out []reasoning.CommittedRule
-	addRules := func(ref reasoning.FragmentRef, rules []string) {
-		for _, rt := range rules {
-			trimmed := strings.TrimSpace(rt)
-			if trimmed == "" {
-				continue
-			}
-			rh := reasoning.ComputeRuleHash(trimmed)
-			if seenHash[rh] {
-				continue
-			}
-			seenHash[rh] = true
-			rc := ref
-			out = append(out, reasoning.CommittedRule{
-				RuleText: trimmed,
-				Ref:      &rc,
-				RuleHash: rh,
-			})
-		}
-	}
 
 	expandedIDs := make(map[string]bool, len(ontIDs))
 	for id := range ontIDs {
@@ -911,7 +905,7 @@ func (s *Service) domainOntologyCommittedRules(ctx context.Context, ontIDs map[s
 				continue
 			}
 			if _, rules, cErr := jevgraph.CompileBridgeRules(m); cErr == nil && len(rules) > 0 {
-				addRules(reasoning.FragmentRef{Shard: info.Repo, Seq: info.Seq}, rules)
+				out = appendUniqueCommittedRules(out, seenHash, reasoning.FragmentRef{Shard: info.Repo, Seq: info.Seq}, rules)
 				expandedIDs[sID] = true
 				expandedIDs[tID] = true
 			}
@@ -924,7 +918,7 @@ func (s *Service) domainOntologyCommittedRules(ctx context.Context, ontIDs map[s
 		if err != nil || compiled == nil || info == nil || info.Seq <= 0 {
 			continue
 		}
-		addRules(reasoning.FragmentRef{Shard: info.Repo, Seq: info.Seq}, compiled.MangleRules)
+		out = appendUniqueCommittedRules(out, seenHash, reasoning.FragmentRef{Shard: info.Repo, Seq: info.Seq}, compiled.MangleRules)
 	}
 	return out
 }

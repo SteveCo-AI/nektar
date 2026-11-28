@@ -105,6 +105,44 @@ func (s *Service) ResolveOntologyPredicateSet(ctx context.Context, ontID string)
 	return nil
 }
 
+func lookupManifestOntologyRef(reg map[string]OntologyRepoRef, k string) (OntologyRepoRef, bool) {
+	if r, ok := reg[k]; ok {
+		return r, true
+	}
+	if r, ok := reg[strings.ToLower(k)]; ok {
+		return r, true
+	}
+	dom := reasoning.NormalizeOntologyDomain(k)
+	if r, ok := reg[dom]; ok {
+		return r, true
+	}
+	if r, ok := reg[OntologyRepoPrefix+dom]; ok {
+		return r, true
+	}
+	return OntologyRepoRef{}, false
+}
+
+func (s *Service) readManifestRawFromRepo(ctx context.Context, repo string) (*memrepo.CommitObject, []byte, error) {
+	c, tr, blobs, err := s.RepoTree(ctx, repo, "", "")
+	if err != nil || tr == nil {
+		if err == nil {
+			err = fmt.Errorf("memory: ontology repo %q not found", repo)
+		}
+		return nil, nil, err
+	}
+	for _, e := range tr.Entries {
+		if e.Path != "manifest.yaml" && e.Path != "ontology.yaml" {
+			continue
+		}
+		if b, ok := blobs[e.BlobHash]; ok && !b.Encrypted && !b.Forgotten {
+			if raw := memrepo.ResolveBlobBytes(b, s.objects); len(raw) > 0 {
+				return c, raw, nil
+			}
+		}
+	}
+	return nil, nil, fmt.Errorf("memory: ontology manifest not found in repo %q", repo)
+}
+
 // ResolveOntology resolves a committed reasoning.OntologyManifest by domain, `ont-<domain>` repo name, or canonical OntologyID.
 func (s *Service) ResolveOntology(ctx context.Context, key string) (*LoadedOntology, error) {
 	k := strings.TrimSpace(key)
@@ -115,24 +153,7 @@ func (s *Service) ResolveOntology(ctx context.Context, key string) (*LoadedOntol
 	if s.db != nil {
 		_, _ = s.db.GetJSON(manifestOntologyKVKey, &reg)
 	}
-	var ref OntologyRepoRef
-	found := false
-	if r, ok := reg[k]; ok {
-		ref = r
-		found = true
-	} else if r, ok := reg[strings.ToLower(k)]; ok {
-		ref = r
-		found = true
-	} else {
-		dom := reasoning.NormalizeOntologyDomain(k)
-		if r, ok := reg[dom]; ok {
-			ref = r
-			found = true
-		} else if r, ok := reg[OntologyRepoPrefix+dom]; ok {
-			ref = r
-			found = true
-		}
-	}
+	ref, found := lookupManifestOntologyRef(reg, k)
 	repo := ref.Repo
 	if repo == "" {
 		repo = OntologyRepoPrefix + reasoning.NormalizeOntologyDomain(k)
@@ -147,24 +168,9 @@ func (s *Service) ResolveOntology(ctx context.Context, key string) (*LoadedOntol
 			return &cp, nil
 		}
 	}
-	c, tr, blobs, err := s.RepoTree(ctx, repo, "", "")
-	if err != nil || tr == nil {
-		if err == nil {
-			err = fmt.Errorf("memory: ontology repo %q not found", repo)
-		}
+	c, raw, err := s.readManifestRawFromRepo(ctx, repo)
+	if err != nil {
 		return nil, err
-	}
-	var raw []byte
-	for _, e := range tr.Entries {
-		if e.Path == "manifest.yaml" || e.Path == "ontology.yaml" {
-			if b, ok := blobs[e.BlobHash]; ok && !b.Encrypted && !b.Forgotten {
-				raw = memrepo.ResolveBlobBytes(b, s.objects)
-				break
-			}
-		}
-	}
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("memory: ontology manifest not found in repo %q", repo)
 	}
 	fin, rules, _, err := reasoning.ParseOntologyManifest(raw)
 	if err != nil {

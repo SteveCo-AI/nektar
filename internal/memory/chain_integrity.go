@@ -43,6 +43,203 @@ func (s *Service) VerifyShardChain(shard string) (*ShardChainReport, error) {
 	return s.VerifyShardChainAuthorized(shard, ownerPrincipal())
 }
 
+func verifyFragmentLeafCommitment(f store.FragmentRecord) (string, bool) {
+	hdpBytes, hErr := hex.DecodeString(f.HDP)
+	if hErr != nil || len(hdpBytes) != 32 {
+		return fmt.Sprintf("invalid 32-byte HDP hex at seq %d", f.Seq), false
+	}
+	if f.LatticeEpoch > 0 && len(f.Data) > 0 {
+		return fmt.Sprintf("unexpected plaintext data injected into CLKA-encrypted fragment at seq %d", f.Seq), false
+	}
+	if f.BorgGroup == "" && f.LatticeEpoch == 0 && len(f.Data) > 0 && len(f.Provenance) > 0 {
+		if !core.VerifyHDP(f.Data, f.Provenance, hdpBytes) {
+			return fmt.Sprintf("plaintext/provenance HDP tamper detected at seq %d", f.Seq), false
+		}
+	}
+	mpeBytes, mErr := hex.DecodeString(strings.TrimSpace(f.MPERoot))
+	if mErr != nil || len(mpeBytes) != 32 {
+		return fmt.Sprintf("missing 32-byte L1 MPE root at seq %d", f.Seq), false
+	}
+	var contentBytes, commitBytes, transBytes []byte
+	if f.ContentSHA256 != "" {
+		contentBytes, _ = hex.DecodeString(f.ContentSHA256)
+	}
+	if f.CommitHash != "" {
+		commitBytes, _ = hex.DecodeString(f.CommitHash)
+	}
+	if f.TransitionHash != "" {
+		transBytes, _ = hex.DecodeString(f.TransitionHash)
+	}
+	recomputedLeaf := core.ToHex(core.ComputeLeaf(core.Fragment{
+		Data:           f.Data,
+		HDP:            hdpBytes,
+		Ciphertext:     f.Ciphertext,
+		MPERoot:        mpeBytes,
+		ContentSHA256:  contentBytes,
+		CommitHash:     commitBytes,
+		TransitionHash: transBytes,
+	}))
+	if recomputedLeaf != f.Leaf {
+		return fmt.Sprintf("leaf hash tamper detected at seq %d", f.Seq), false
+	}
+	return "", true
+}
+
+func verifyShardFragments(frags []store.FragmentRecord, rep *ShardChainReport) bool {
+	var prevLeaf, prevChain string
+	var expectedSeq int64 = 1
+	for _, f := range frags {
+		if f.Seq != expectedSeq {
+			rep.OK = false
+			rep.BrokenSeq = expectedSeq
+			rep.Reason = fmt.Sprintf("sequence gap or reorder: expected seq %d, found %d", expectedSeq, f.Seq)
+			return false
+		}
+		if f.ChainHash == "" {
+			rep.OK = false
+			rep.BrokenSeq = f.Seq
+			rep.Reason = fmt.Sprintf("missing chain_hash at seq %d", f.Seq)
+			return false
+		}
+		if f.Seq > 1 && f.PrevLeaf != prevLeaf {
+			rep.OK = false
+			rep.BrokenSeq = f.Seq
+			rep.Reason = fmt.Sprintf("prev_leaf broken at seq %d: got %s want %s", f.Seq, f.PrevLeaf, prevLeaf)
+			return false
+		}
+		wantChain := store.ComputeFragmentChainHash(prevChain, f.Leaf)
+		if f.ChainHash != wantChain {
+			rep.OK = false
+			rep.BrokenSeq = f.Seq
+			rep.Reason = fmt.Sprintf("chain_hash mismatch at seq %d: got %s want %s", f.Seq, f.ChainHash, wantChain)
+			return false
+		}
+		prevChain = f.ChainHash
+
+		// Verify local plaintext/ciphertext unified L1-bound leaf commitment on non-forgotten rows.
+		if !f.Forgotten {
+			if reason, ok := verifyFragmentLeafCommitment(f); !ok {
+				rep.OK = false
+				rep.BrokenSeq = f.Seq
+				rep.Reason = reason
+				return false
+			}
+		}
+
+		prevLeaf = f.Leaf
+		rep.VerifiedCount++
+		expectedSeq++
+	}
+	rep.HeadChainHash = prevChain
+	return true
+}
+
+func verifyShardTransitions(transitions []store.TransitionRecord, rep *ShardChainReport) bool {
+	if len(transitions) == 0 {
+		return true
+	}
+	rep.TransitionCount = len(transitions)
+	expectedPrevQ := core.ToHex(core.Zero32Bytes())
+	for _, tr := range transitions {
+		if !strings.EqualFold(tr.PrevQ, expectedPrevQ) {
+			rep.OK = false
+			rep.BrokenSeq = tr.Seq
+			rep.Reason = fmt.Sprintf("automaton transition prev_q broken at seq %d", tr.Seq)
+			return false
+		}
+		dec, dErr := core.DecodeTransitionCBOR(tr.BodyCBOR)
+		if dErr != nil {
+			rep.OK = false
+			rep.BrokenSeq = tr.Seq
+			rep.Reason = fmt.Sprintf("corrupt transition CBOR at seq %d: %v", tr.Seq, dErr)
+			return false
+		}
+		if !strings.EqualFold(core.ToHex(dec.Hash), tr.Hash) {
+			rep.OK = false
+			rep.BrokenSeq = tr.Seq
+			rep.Reason = fmt.Sprintf("transition hash mismatch at seq %d", tr.Seq)
+			return false
+		}
+		expectedPrevQ = tr.NextQ
+	}
+	rep.HeadStateQ = expectedPrevQ
+	return true
+}
+
+type anchorChainCursor struct {
+	prevRp          []byte
+	mmr             *core.MMR
+	prevAnchorTx    *transaction.Transaction
+	genesisShard    string
+	genesisOwnerPub string
+}
+
+func verifySingleAnchor(i int, a store.AnchorRecord, cur *anchorChainCursor, rep *ShardChainReport) bool {
+	failAnchor := func(reason string) bool {
+		rep.OK = false
+		rep.AnchorsOK = false
+		rep.Reason = reason
+		return false
+	}
+	if a.N != int64(i) {
+		return failAnchor(fmt.Sprintf("anchor batch gap at n=%d (found n=%d)", i, a.N))
+	}
+	rBytes, err1 := hex.DecodeString(a.RootHex)
+	rpBytes, err2 := hex.DecodeString(a.ChainedHex)
+	if err1 != nil || err2 != nil || len(rBytes) != 32 || len(rpBytes) != 32 {
+		return failAnchor(fmt.Sprintf("invalid anchor R/Rp hex at n=%d", a.N))
+	}
+	wantRp := core.ChainRp(cur.prevRp, rBytes, uint64(a.Size))
+	if !core.EqualBytes(rpBytes, wantRp) {
+		return failAnchor(fmt.Sprintf("anchor Rp chain mismatch at n=%d", a.N))
+	}
+	if _, mErr := cur.mmr.Append(rBytes); mErr != nil {
+		return failAnchor(fmt.Sprintf("anchor MMR append error at n=%d: %v", a.N, mErr))
+	}
+	wantMmr := cur.mmr.Root()
+
+	if len(a.Beef) == 0 {
+		return failAnchor(fmt.Sprintf("anchor n=%d missing AtomicBEEF for UTXO lineage check", a.N))
+	}
+	curBeef, curTx, txHash, pErr := guard.ParseBEEF(a.Beef, guard.DefaultBound)
+	if pErr != nil || curTx == nil || txHash == nil || txHash.String() != a.TxID {
+		return failAnchor(fmt.Sprintf("anchor n=%d invalid BEEF or txid mismatch", a.N))
+	}
+	if len(curTx.Outputs) == 0 || curTx.Outputs[0].LockingScript == nil {
+		return failAnchor(fmt.Sprintf("anchor n=%d missing NektarAnchor output 0", a.N))
+	}
+	st, dErr := contracts.DecodeNektarAnchor(*curTx.Outputs[0].LockingScript)
+	if dErr != nil {
+		return failAnchor(fmt.Sprintf("anchor n=%d invalid spendable META NektarAnchor: %v", a.N, dErr))
+	}
+	if st.N != uint64(a.N) || st.Size != uint64(a.Size) ||
+		!core.EqualBytes(st.R, rBytes) || !core.EqualBytes(st.Rp, rpBytes) ||
+		!core.EqualBytes(st.MmrRoot, wantMmr) {
+		return failAnchor(fmt.Sprintf("anchor n=%d locking script state mismatches persisted batch anchor or MMR root", a.N))
+	}
+	if a.StateHash != "" && !strings.EqualFold(core.ToHex(st.StateHash), a.StateHash) {
+		return failAnchor(fmt.Sprintf("anchor n=%d on-chain StateHash Q_n mismatches persisted anchor", a.N))
+	}
+	if cur.genesisShard == "" {
+		cur.genesisShard = st.Shard
+		cur.genesisOwnerPub = st.OwnerPub
+	} else if st.Shard != cur.genesisShard || st.OwnerPub != cur.genesisOwnerPub {
+		return failAnchor(fmt.Sprintf("anchor n=%d mutated immutable genesis shard/ownerPub", a.N))
+	}
+	if cur.prevAnchorTx != nil {
+		if lErr := contracts.VerifyAnchorUTXOLineageWithBEEF(cur.prevAnchorTx, curTx, curBeef); lErr != nil {
+			return failAnchor(fmt.Sprintf("anchor n=%d UTXO spend lineage broken: %v", a.N, lErr))
+		}
+	}
+	cur.prevAnchorTx = curTx
+	cur.prevRp = rpBytes
+	rep.HeadMmrRoot = core.ToHex(wantMmr)
+	if len(st.StateHash) == 32 {
+		rep.HeadStateQ = core.ToHex(st.StateHash)
+	}
+	return true
+}
+
 // VerifyShardChainAuthorized enforces system-shard denial for non-operators before verifying shard integrity.
 func (s *Service) VerifyShardChainAuthorized(shard string, principal policy.Principal) (*ShardChainReport, error) {
 	if s == nil || s.db == nil {
@@ -62,126 +259,15 @@ func (s *Service) VerifyShardChainAuthorized(shard string, principal policy.Prin
 		AnchorsOK:     true,
 	}
 
-	var prevLeaf, prevChain string
-	var expectedSeq int64 = 1
-	for _, f := range frags {
-		if f.Seq != expectedSeq {
-			rep.OK = false
-			rep.BrokenSeq = expectedSeq
-			rep.Reason = fmt.Sprintf("sequence gap or reorder: expected seq %d, found %d", expectedSeq, f.Seq)
-			return rep, nil
-		}
-		if f.ChainHash == "" {
-			rep.OK = false
-			rep.BrokenSeq = f.Seq
-			rep.Reason = fmt.Sprintf("missing chain_hash at seq %d", f.Seq)
-			return rep, nil
-		}
-		if f.Seq > 1 && f.PrevLeaf != prevLeaf {
-			rep.OK = false
-			rep.BrokenSeq = f.Seq
-			rep.Reason = fmt.Sprintf("prev_leaf broken at seq %d: got %s want %s", f.Seq, f.PrevLeaf, prevLeaf)
-			return rep, nil
-		}
-		wantChain := store.ComputeFragmentChainHash(prevChain, f.Leaf)
-		if f.ChainHash != wantChain {
-			rep.OK = false
-			rep.BrokenSeq = f.Seq
-			rep.Reason = fmt.Sprintf("chain_hash mismatch at seq %d: got %s want %s", f.Seq, f.ChainHash, wantChain)
-			return rep, nil
-		}
-		prevChain = f.ChainHash
-
-		// Verify local plaintext/ciphertext unified L1-bound leaf commitment on non-forgotten rows.
-		if !f.Forgotten {
-			hdpBytes, hErr := hex.DecodeString(f.HDP)
-			if hErr != nil || len(hdpBytes) != 32 {
-				rep.OK = false
-				rep.BrokenSeq = f.Seq
-				rep.Reason = fmt.Sprintf("invalid 32-byte HDP hex at seq %d", f.Seq)
-				return rep, nil
-			}
-			if f.LatticeEpoch > 0 && len(f.Data) > 0 {
-				rep.OK = false
-				rep.BrokenSeq = f.Seq
-				rep.Reason = fmt.Sprintf("unexpected plaintext data injected into CLKA-encrypted fragment at seq %d", f.Seq)
-				return rep, nil
-			}
-			if f.BorgGroup == "" && f.LatticeEpoch == 0 && len(f.Data) > 0 && len(f.Provenance) > 0 {
-				if !core.VerifyHDP(f.Data, f.Provenance, hdpBytes) {
-					rep.OK = false
-					rep.BrokenSeq = f.Seq
-					rep.Reason = fmt.Sprintf("plaintext/provenance HDP tamper detected at seq %d", f.Seq)
-					return rep, nil
-				}
-			}
-			mpeBytes, mErr := hex.DecodeString(strings.TrimSpace(f.MPERoot))
-			if mErr != nil || len(mpeBytes) != 32 {
-				rep.OK = false
-				rep.BrokenSeq = f.Seq
-				rep.Reason = fmt.Sprintf("missing 32-byte L1 MPE root at seq %d", f.Seq)
-				return rep, nil
-			}
-			var contentBytes, commitBytes, transBytes []byte
-			if f.ContentSHA256 != "" {
-				contentBytes, _ = hex.DecodeString(f.ContentSHA256)
-			}
-			if f.CommitHash != "" {
-				commitBytes, _ = hex.DecodeString(f.CommitHash)
-			}
-			if f.TransitionHash != "" {
-				transBytes, _ = hex.DecodeString(f.TransitionHash)
-			}
-			recomputedLeaf := core.ToHex(core.ComputeLeaf(core.Fragment{
-				Data:           f.Data,
-				HDP:            hdpBytes,
-				Ciphertext:     f.Ciphertext,
-				MPERoot:        mpeBytes,
-				ContentSHA256:  contentBytes,
-				CommitHash:     commitBytes,
-				TransitionHash: transBytes,
-			}))
-			if recomputedLeaf != f.Leaf {
-				rep.OK = false
-				rep.BrokenSeq = f.Seq
-				rep.Reason = fmt.Sprintf("leaf hash tamper detected at seq %d", f.Seq)
-				return rep, nil
-			}
-		}
-
-		prevLeaf = f.Leaf
-		rep.VerifiedCount++
-		expectedSeq++
+	if !verifyShardFragments(frags, rep) {
+		return rep, nil
 	}
-	rep.HeadChainHash = prevChain
 
 	// Verify Merkle Automaton transitions chain if present.
-	if transitions, tErr := s.db.ListAllTransitions(shard); tErr == nil && len(transitions) > 0 {
-		rep.TransitionCount = len(transitions)
-		expectedPrevQ := core.ToHex(core.Zero32Bytes())
-		for _, tr := range transitions {
-			if !strings.EqualFold(tr.PrevQ, expectedPrevQ) {
-				rep.OK = false
-				rep.BrokenSeq = tr.Seq
-				rep.Reason = fmt.Sprintf("automaton transition prev_q broken at seq %d", tr.Seq)
-				return rep, nil
-			}
-			dec, dErr := core.DecodeTransitionCBOR(tr.BodyCBOR)
-			if dErr != nil {
-				rep.OK = false
-				rep.BrokenSeq = tr.Seq
-				rep.Reason = fmt.Sprintf("corrupt transition CBOR at seq %d: %v", tr.Seq, dErr)
-				return rep, nil
-			}
-			if !strings.EqualFold(core.ToHex(dec.Hash), tr.Hash) {
-				rep.OK = false
-				rep.BrokenSeq = tr.Seq
-				rep.Reason = fmt.Sprintf("transition hash mismatch at seq %d", tr.Seq)
-				return rep, nil
-			}
-			expectedPrevQ = tr.NextQ
+	if transitions, tErr := s.db.ListAllTransitions(shard); tErr == nil {
+		if !verifyShardTransitions(transitions, rep) {
+			return rep, nil
 		}
-		rep.HeadStateQ = expectedPrevQ
 	}
 
 	anchors, err := s.db.ListAnchors(shard)
@@ -189,102 +275,14 @@ func (s *Service) VerifyShardChainAuthorized(shard string, principal policy.Prin
 		return nil, err
 	}
 	rep.AnchorCount = len(anchors)
-	prevRp := core.Zero32Bytes()
 	mmr, _ := core.NewMMR(nil)
-	var prevAnchorTx *transaction.Transaction
-	var genesisShard, genesisOwnerPub string
+	cur := &anchorChainCursor{
+		prevRp: core.Zero32Bytes(),
+		mmr:    mmr,
+	}
 	for i, a := range anchors {
-		if a.N != int64(i) {
-			rep.OK = false
-			rep.AnchorsOK = false
-			rep.Reason = fmt.Sprintf("anchor batch gap at n=%d (found n=%d)", i, a.N)
+		if !verifySingleAnchor(i, a, cur, rep) {
 			return rep, nil
-		}
-		rBytes, err1 := hex.DecodeString(a.RootHex)
-		rpBytes, err2 := hex.DecodeString(a.ChainedHex)
-		if err1 != nil || err2 != nil || len(rBytes) != 32 || len(rpBytes) != 32 {
-			rep.OK = false
-			rep.AnchorsOK = false
-			rep.Reason = fmt.Sprintf("invalid anchor R/Rp hex at n=%d", a.N)
-			return rep, nil
-		}
-		wantRp := core.ChainRp(prevRp, rBytes, uint64(a.Size))
-		if !core.EqualBytes(rpBytes, wantRp) {
-			rep.OK = false
-			rep.AnchorsOK = false
-			rep.Reason = fmt.Sprintf("anchor Rp chain mismatch at n=%d", a.N)
-			return rep, nil
-		}
-		if _, mErr := mmr.Append(rBytes); mErr != nil {
-			rep.OK = false
-			rep.AnchorsOK = false
-			rep.Reason = fmt.Sprintf("anchor MMR append error at n=%d: %v", a.N, mErr)
-			return rep, nil
-		}
-		wantMmr := mmr.Root()
-
-		if len(a.Beef) == 0 {
-			rep.OK = false
-			rep.AnchorsOK = false
-			rep.Reason = fmt.Sprintf("anchor n=%d missing AtomicBEEF for UTXO lineage check", a.N)
-			return rep, nil
-		}
-		curBeef, curTx, txHash, pErr := guard.ParseBEEF(a.Beef, guard.DefaultBound)
-		if pErr != nil || curTx == nil || txHash == nil || txHash.String() != a.TxID {
-			rep.OK = false
-			rep.AnchorsOK = false
-			rep.Reason = fmt.Sprintf("anchor n=%d invalid BEEF or txid mismatch", a.N)
-			return rep, nil
-		}
-		if len(curTx.Outputs) == 0 || curTx.Outputs[0].LockingScript == nil {
-			rep.OK = false
-			rep.AnchorsOK = false
-			rep.Reason = fmt.Sprintf("anchor n=%d missing NektarAnchor output 0", a.N)
-			return rep, nil
-		}
-		st, dErr := contracts.DecodeNektarAnchor(*curTx.Outputs[0].LockingScript)
-		if dErr != nil {
-			rep.OK = false
-			rep.AnchorsOK = false
-			rep.Reason = fmt.Sprintf("anchor n=%d invalid spendable META NektarAnchor: %v", a.N, dErr)
-			return rep, nil
-		}
-		if st.N != uint64(a.N) || st.Size != uint64(a.Size) ||
-			!core.EqualBytes(st.R, rBytes) || !core.EqualBytes(st.Rp, rpBytes) ||
-			!core.EqualBytes(st.MmrRoot, wantMmr) {
-			rep.OK = false
-			rep.AnchorsOK = false
-			rep.Reason = fmt.Sprintf("anchor n=%d locking script state mismatches persisted batch anchor or MMR root", a.N)
-			return rep, nil
-		}
-		if a.StateHash != "" && !strings.EqualFold(core.ToHex(st.StateHash), a.StateHash) {
-			rep.OK = false
-			rep.AnchorsOK = false
-			rep.Reason = fmt.Sprintf("anchor n=%d on-chain StateHash Q_n mismatches persisted anchor", a.N)
-			return rep, nil
-		}
-		if genesisShard == "" {
-			genesisShard = st.Shard
-			genesisOwnerPub = st.OwnerPub
-		} else if st.Shard != genesisShard || st.OwnerPub != genesisOwnerPub {
-			rep.OK = false
-			rep.AnchorsOK = false
-			rep.Reason = fmt.Sprintf("anchor n=%d mutated immutable genesis shard/ownerPub", a.N)
-			return rep, nil
-		}
-		if prevAnchorTx != nil {
-			if lErr := contracts.VerifyAnchorUTXOLineageWithBEEF(prevAnchorTx, curTx, curBeef); lErr != nil {
-				rep.OK = false
-				rep.AnchorsOK = false
-				rep.Reason = fmt.Sprintf("anchor n=%d UTXO spend lineage broken: %v", a.N, lErr)
-				return rep, nil
-			}
-		}
-		prevAnchorTx = curTx
-		prevRp = rpBytes
-		rep.HeadMmrRoot = core.ToHex(wantMmr)
-		if len(st.StateHash) == 32 {
-			rep.HeadStateQ = core.ToHex(st.StateHash)
 		}
 	}
 
@@ -370,11 +368,12 @@ func (s *Service) ProveFragmentFieldsAuthorized(ctx context.Context, shard strin
 		return nil, fmt.Errorf("memory: parse provenance: %w", err)
 	}
 	dataHash := ""
-	if f.ContentSHA256 != "" {
+	switch {
+	case f.ContentSHA256 != "":
 		dataHash = f.ContentSHA256
-	} else if len(f.Data) > 0 {
+	case len(f.Data) > 0:
 		dataHash = hex.EncodeToString(core.SHA256(f.Data))
-	} else if f.LatticeEpoch > 0 || f.BorgGroup != "" {
+	case f.LatticeEpoch > 0 || f.BorgGroup != "":
 		if pt, ok := s.openFragmentPlaintext(ctx, f, principal, s.port.IdentityPubHex(), nil, false, false); ok {
 			dataHash = hex.EncodeToString(core.SHA256(pt))
 		}
@@ -393,8 +392,11 @@ func (s *Service) ProveFragmentFieldsAuthorized(ctx context.Context, shard strin
 		return nil, err
 	}
 	pb, vr, pErr := s.Prove(ctx, shard, seq)
-	if pErr != nil || pb == nil {
-		return nil, fmt.Errorf("memory: anchor UTXO proof unavailable for %s#%d: %v", shard, seq, pErr)
+	if pErr != nil {
+		return nil, fmt.Errorf("memory: anchor UTXO proof unavailable for %s#%d: %w", shard, seq, pErr)
+	}
+	if pb == nil {
+		return nil, fmt.Errorf("memory: anchor UTXO proof unavailable for %s#%d", shard, seq)
 	}
 	if vr != nil && !vr.OK && vr.Reason != "Unsettled" && vr.Reason != "InsufficientDepth" && vr.Reason != "TrackerUnavailable" {
 		return nil, fmt.Errorf("memory: anchor UTXO proof failed (%s: %s)", vr.Reason, vr.Detail)

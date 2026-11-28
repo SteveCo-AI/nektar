@@ -872,31 +872,31 @@ func (r *chunkedGCMReader) Read(p []byte) (int, error) {
 
 // unpackToDir streams decryption + zstd decompression + tar extraction directly onto disk inside outDir
 // in O(1 MiB) constant memory while verifying every manifest SHA-256 checksum (supports both NKTBAK02 and legacy NKTBAK01).
-func unpackToDir(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, outDir string) (*EnvelopeHeader, *Manifest, map[string]string, error) {
+func unpackToDir(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, outDir string) (*Manifest, map[string]string, error) {
 	if wallet == nil {
-		return nil, nil, nil, errors.New("backup: wallet interface required to decrypt archive")
+		return nil, nil, errors.New("backup: wallet interface required to decrypt archive")
 	}
 	hdr, hdrJSON, isV2, err := readArchiveEnvelopeHeader(r)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	gcm, nonce, err := unwrapBackupAEAD(ctx, wallet, hdr)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	plainStream, v2Reader, err := openArchivePlainStream(r, gcm, nonce, hdrJSON, isV2)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	actualSums, extractedPaths, err := extractTarStreamToDir(plainStream, v2Reader, outDir)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	manifest, err := loadAndVerifyArchiveManifest(extractedPaths, actualSums)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	return hdr, manifest, extractedPaths, nil
+	return manifest, extractedPaths, nil
 }
 
 func readArchiveEnvelopeHeader(r io.Reader) (*EnvelopeHeader, []byte, bool, error) {
@@ -1103,7 +1103,7 @@ func VerifyArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.R
 	}
 	defer os.RemoveAll(tmpDir)
 
-	_, manifest, extracted, err := unpackToDir(ctx, wallet, r, tmpDir)
+	manifest, extracted, err := unpackToDir(ctx, wallet, r, tmpDir)
 	if err != nil {
 		return nil, err
 	}
@@ -1136,7 +1136,7 @@ func RestoreArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.
 	}
 	defer os.RemoveAll(tmpDir)
 
-	_, manifest, extracted, err := unpackToDir(ctx, wallet, r, tmpDir)
+	manifest, extracted, err := unpackToDir(ctx, wallet, r, tmpDir)
 	if err != nil {
 		return nil, err
 	}

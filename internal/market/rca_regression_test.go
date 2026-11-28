@@ -17,6 +17,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 )
 
 // TestRCA_S2_DeferredEscrowOnPaymentTxMinedBroadcastsBuyBeforeReveal verifies that when a
@@ -262,8 +263,8 @@ func TestFriction_7_3_ArmSellReadinessFields(t *testing.T) {
 	}
 
 	// Approve seller policy -> quotingReady=true with zero blockedReasons.
-	if _, err :=&Xbroker.mem.DB(), eng.Policy(), "seller", nil, "test"); err != nil {
-		t.Fatalf(&Xseller): %v", err)
+	if _, err := spendpolicy.ApprovePolicyPreset(broker.mem.DB(), eng.Policy(), "seller", nil, "test"); err != nil {
+		t.Fatalf("ApprovePolicyPreset(seller): %v", err)
 	}
 	res2, err := broker.ArmSell(ctx, SellInput{Shard: "research", Domains: []string{"ai"}, PriceSats: 150})
 	if err != nil {

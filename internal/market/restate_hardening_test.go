@@ -11,6 +11,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 )
 
 func TestWorkflowRuntimeAndPolicyReset(t *testing.T) {
@@ -26,7 +27,7 @@ func TestWorkflowRuntimeAndPolicyReset(t *testing.T) {
 	defer func() { _ = eng.CloseWorkflows() }()
 
 	// 2. F23: SyncPolicyFromDB resets caps to 0 when all policies are revoked!
-	polRec, err :=&Xmem.DB(), eng.Policy(), "buyer", []string{"ops"}, "test")
+	polRec, err := spendpolicy.ApprovePolicyPreset(mem.DB(), eng.Policy(), "buyer", []string{"ops"}, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +151,7 @@ func TestLiveGoWorkflowsReplaySignalsCustodyAndCadence(t *testing.T) {
 	//    sleep >2.5s past 2s inactivity timeout (REAL journal suspension + replay -> ZERO RT0016!) ->
 	//    ResolveAwakeable resumes exact wantID -> Custody/global reserve -> ClaimSignal -> BRC-369 verify -> Tainted=true commit!
 	// Restrict buyer policy to domain "other" so domain "ops" triggers REAL Awakeable escalation!
-	if _, err :=&XbuyerMem.DB(), buyerEng.Policy(), "buyer", []string{"other"}, "test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(buyerMem.DB(), buyerEng.Policy(), "buyer", []string{"other"}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	// Seller prepares a real BRC-369 keyed offer for Buyer!
@@ -290,7 +291,7 @@ func TestLiveGoWorkflowsReplaySignalsCustodyAndCadence(t *testing.T) {
 	}
 
 	// 7. R13 LIVE PROOF: Expired BuyerDeal rejects "claim" promise so late DeliverBuyerKey fails honestly!
-	if _, err :=&XbuyerMem.DB(), buyerEng.Policy(), "buyer", []string{"ops"}, "test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(buyerMem.DB(), buyerEng.Policy(), "buyer", []string{"ops"}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	expWantID := "want-live-exp-1"

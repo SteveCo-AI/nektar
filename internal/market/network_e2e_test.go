@@ -15,6 +15,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -113,7 +114,7 @@ func TestLiveThreeNodeA2AHubBountyAndNATBboxMarket(t *testing.T) {
 
 	// 2. Start Organic Seller Agent B (arms its own domain shard for 60 sats AND sells a verified fact TO the Hub!).
 	sellerMem, sellerBroker, _ := newTestNode(t, ctx, []string{hubTS.URL}, false, true)
-	if _, err := market.ApprovePolicyPreset(sellerMem.DB(), sellerBroker.Engine().Policy(), "both", nil, "test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(sellerMem.DB(), sellerBroker.Engine().Policy(), "both", nil, "test"); err != nil {
 		t.Fatalf("seller approve policy: %v", err)
 	}
 	remRes, err := sellerMem.Remember(ctx, memory.RememberInput{
@@ -179,7 +180,7 @@ func TestLiveThreeNodeA2AHubBountyAndNATBboxMarket(t *testing.T) {
 
 	// 3c. Approve buyer policy preset, then execute live A2A purchase!
 	// Seller B (60 sats, organic) beats Hub fallback (90 sats) in bps ranking!
-	if _, err := market.ApprovePolicyPreset(buyerMem.DB(), buyerBroker.Engine().Policy(), "buyer", nil, "operator"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(buyerMem.DB(), buyerBroker.Engine().Policy(), "buyer", nil, "operator"); err != nil {
 		t.Fatalf("buyer approve policy: %v", err)
 	}
 	deal, err := buyerBroker.Want(ctx, market.WantRequest{
@@ -210,7 +211,7 @@ func TestLiveThreeNodeA2AHubBountyAndNATBboxMarket(t *testing.T) {
 
 	// 4. Start NAT-ed Seller Agent C (ZERO inbound HTTP port: PublicURL == "") & trade purely over Hub /bbox!
 	natMem, natBroker, _ := newTestNode(t, ctx, []string{hubTS.URL}, false, false)
-	_, _ = market.ApprovePolicyPreset(natMem.DB(), natBroker.Engine().Policy(), "seller", nil, "test")
+	_, _ = spendpolicy.ApprovePolicyPreset(natMem.DB(), natBroker.Engine().Policy(), "seller", nil, "test")
 	_, err = natMem.Remember(ctx, memory.RememberInput{
 		Shard:      "quantum-notes",
 		Text:       "NAT-relayed secret: Lattice ring dimension n=1024 uses modulus q=12289.",

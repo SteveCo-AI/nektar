@@ -20,6 +20,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -214,8 +215,8 @@ func TestStandingOrderBrokerDispatchFiltersMatchingOrders(t *testing.T) {
 	})
 
 	br := &Broker{
-		mem:     mem,
-		engine:  eng,
+		mem:       mem,
+		engine:    eng,
 		workflows: wc,
 	}
 	br.dispatchOfferToStandingOrders(bstack.OfferAd{
@@ -272,7 +273,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 	buyerEng.SetBroker(buyerBroker)
 
 	// Approve buyer policy for ops/bsv up to 1000 sats/deal.
-	if _, err :=&XbuyerMem.DB(), buyerEng.Policy(), "buyer", []string{"ops", "bsv"}, "e2e-test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(buyerMem.DB(), buyerEng.Policy(), "buyer", []string{"ops", "bsv"}, "e2e-test"); err != nil {
 		t.Fatal(err)
 	}
 

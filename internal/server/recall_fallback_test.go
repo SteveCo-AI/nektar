@@ -91,8 +91,8 @@ func TestPerQuery402BuyerRecallFallbackAndFailClosedSafety(t *testing.T) {
 	// 2. Setup Buyer with empty local memory + Seller discovered in peer directory.
 	buyerApp, buyerBroker, buyerDisc, closeBuyer := openTestApp(t)
 	defer closeBuyer()
-	if _, err := market.ApprovePolicyPreset(buyerApp.mem.DB(), buyerApp.mkt.Policy(), "buyer", []string{"ops"}, "test"); err != nil {
-		t.Fatalf("buyer ApprovePolicyPreset: %v", err)
+	if _, err := market.ApprovePolicyCustom(buyerApp.mem.DB(), buyerApp.mkt.Policy(), "buyer", []string{"ops"}, nil, "test", nil); err != nil {
+		t.Fatalf("buyer ApprovePolicyCustom: %v", err)
 	}
 	buyerDisc.UpsertPeer(discovery.PeerInfo{
 		Pub:         sellerBroker.PubHex(),

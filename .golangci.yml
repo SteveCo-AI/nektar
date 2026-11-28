@@ -1,46 +1,140 @@
-# golangci-lint config — local dead-code / errcheck / dupl detector.
-# Install:  go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
-# Run:      golangci-lint run ./...
-# Dead code funcs:  go run golang.org/x/tools/cmd/deadcode@latest ./cmd/nektar
+# golangci-lint v2 config — bloat, complexity, leak, dead-code, and boundary detector.
+# Install:   go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
+# Run all:   golangci-lint run ./...
+# Ratchet:   golangci-lint run --new-from-rev=origin/master ./...
+# Dead code: go run golang.org/x/tools/cmd/deadcode@latest ./cmd/nektar
 version: "2"
+
+run:
+  timeout: 5m
+  tests: true
 
 linters:
   default: standard
   enable:
-    - unused      # dead vars/consts/types/funcs
-    - errcheck    # unchecked errors (AST-level; what the ci.yml grep gate misses on bare calls)
-    - unparam     # unused function params/constant returns
-    - dupl        # copy-paste clones
-    - staticcheck # SA*/ST* checks
-    - ineffassign # assignments never used
-    - misspell
-    - unconvert
+    # Dead code, redundancy & copy-paste bloat
+    - unused        # dead vars/consts/types/funcs
+    - unparam       # unused function params / constant returns
+    - dupl          # copy-paste clones
+    - unconvert     # unnecessary type conversions
+    - ineffassign   # assignments never used
+    - misspell      # spelling errors in comments/strings
 
-linters-settings:
-  dupl:
-    threshold: 150
-  errcheck:
-    # Provably-safe discards — excluded so remaining reports are signal, not noise.
-    exclude-functions:
-      - (*os.File).Close
-      - os.Setenv
-      - os.WriteFile
-      - fmt.Fprint
-      - fmt.Fprintf
-      - fmt.Fprintln
-      - (hash.Hash).Write
-      - (*crypto/hmac.digest).Write
-      - binary.Write
-      - (net/http.ResponseWriter).Write
-      - (*github.com/cockroachdb/pebble.Batch).Set
-      - (*github.com/cockroachdb/pebble.Batch).Delete
-  unparam:
-    check-exported: false
+    # Complexity & function bloat
+    - gocognit      # cognitive complexity (penalizes deep nesting + branching)
+    - funlen        # oversized functions (lines & statements)
+    - nestif        # deeply nested if ladders
+    - maintidx      # Halstead/cyclomatic/LOC maintainability index
 
-issues:
-  # TODO(audit): dupl reports the verified clone clusters below — dedupe deferred.
-  #   - broker_confirmations.go:236 ~ broker_purchase.go:413 (seller-settle block)
-  #   - hub_submit.go / hub_submit_validate.go (BEEF-parse fallback, 3 sites)
-  #   - hub_http.go:161 ~ plane_brc149.go:81 (error classifier)
-  #   - workflows_buyer_settlement.go:301 ~ :387
-  # errcheck findings remaining after excludes = baseline to burn down.
+    # Error handling, leaks & context hygiene
+    - errcheck      # unchecked errors (AST-level; catches bare calls without `_ =`)
+    - errorlint     # errors.Is / errors.As / %w hygiene
+    - nilerr        # returning nil when err != nil
+    - bodyclose     # unclosed HTTP response bodies
+    - sqlclosecheck # unclosed sql.Rows / sql.Stmt
+    - rowserrcheck  # unchecked sql.Rows.Err()
+    - noctx         # outbound HTTP / exec without context.Context
+    - contextcheck  # broken context propagation across calls
+
+    # Static analysis & structural idioms
+    - staticcheck   # SA*/ST* checks
+    - gocritic      # perf, diagnostic, and style smells (hugeParam, rangeValCopy, etc.)
+    - revive        # structural rules (early-return, argument-limit, etc.)
+
+    # Architectural boundaries (AST-aware complements to CI fitness checks)
+    - depguard      # forbidden imports & package layering
+    - forbidigo     # forbidden symbols (e.g. http.DefaultClient)
+
+  settings:
+    dupl:
+      threshold: 150
+    gocognit:
+      min-complexity: 30
+    funlen:
+      lines: 120
+      statements: 60
+      ignore-comments: true
+    nestif:
+      min-complexity: 5
+    maintidx:
+      under: 20
+    errcheck:
+      # Provably-safe discards — excluded so remaining reports are signal, not noise.
+      exclude-functions:
+        - (*os.File).Close
+        - os.Setenv
+        - os.WriteFile
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        - (hash.Hash).Write
+        - (*crypto/hmac.digest).Write
+        - binary.Write
+        - (net/http.ResponseWriter).Write
+        - (*github.com/cockroachdb/pebble.Batch).Set
+        - (*github.com/cockroachdb/pebble.Batch).Delete
+    unparam:
+      check-exported: false
+    revive:
+      rules:
+        - name: early-return
+        - name: superfluous-else
+        - name: indent-error-flow
+        - name: empty-block
+        - name: unreachable-code
+        - name: context-as-argument
+        - name: error-return
+        - name: unused-parameter
+        - name: argument-limit
+          arguments: [6]
+        - name: function-result-limit
+          arguments: [4]
+    depguard:
+      rules:
+        no-restatedev:
+          list-mode: lax
+          files:
+            - "$all"
+          deny:
+            - pkg: github.com/restatedev/sdk-go
+              desc: "Nektar uses pure-Go embedded cschleiden/go-workflows (RT-9)."
+        core-leaf:
+          list-mode: lax
+          files:
+            - "**/internal/core/*.go"
+            - "!$test"
+          deny:
+            - pkg: github.com/kryptokrates/nektar/internal/
+              desc: "internal/core is a foundational leaf package and must not import other internal/* packages."
+    forbidigo:
+      forbid:
+        - pattern: '^http\.DefaultClient$'
+          msg: "Use core.SafeHTTPClientForNetwork (or a client with explicit timeouts) instead of http.DefaultClient."
+
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - std-error-handling
+      - common-false-positives
+    rules:
+      # Tests legitimately have long table-driven cases, repeated fixtures, and httptest helpers.
+      - path: _test\.go$
+        linters:
+          - dupl
+          - funlen
+          - gocognit
+          - nestif
+          - maintidx
+          - noctx
+          - forbidigo
+          - bodyclose
+          - revive
+
+# Known legacy baseline (burned down incrementally; CI ratchets new/changed code only):
+#   dupl clone clusters:
+#     - broker_confirmations.go:236 ~ broker_purchase.go:413 (seller-settle block)
+#     - hub_submit.go / hub_submit_validate.go (BEEF-parse fallback, 3 sites)
+#     - hub_http.go:161 ~ plane_brc149.go:81 (error classifier)
+#     - workflows_buyer_settlement.go:301 ~ :387
+#   errcheck findings remaining after excludes = baseline to burn down.

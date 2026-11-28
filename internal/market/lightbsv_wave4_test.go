@@ -16,6 +16,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/nmu"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -119,7 +120,7 @@ func TestNativeBboxBoxrecEnvelopeAndZeroPollWake(t *testing.T) {
 
 	office := hubNode.DefaultBboxOffice()
 	sellerMem, sellerEng, sellerBroker := newWave4Agent(t, ctx, shared, []string{ts.URL}, office)
-	if _, err := market.ApprovePolicyPreset(sellerMem.DB(), sellerEng.Policy(), "both", nil, "test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(sellerMem.DB(), sellerEng.Policy(), "both", nil, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := sellerMem.Remember(ctx, memory.RememberInput{
@@ -142,7 +143,7 @@ func TestNativeBboxBoxrecEnvelopeAndZeroPollWake(t *testing.T) {
 
 	buyerMem, buyerEng, buyerBroker := newWave4Agent(t, ctx, shared, []string{ts.URL}, office)
 	t.Cleanup(cancel)
-	if _, err := market.ApprovePolicyPreset(buyerMem.DB(), buyerEng.Policy(), "buyer", nil, "test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(buyerMem.DB(), buyerEng.Policy(), "buyer", nil, "test"); err != nil {
 		t.Fatal(err)
 	}
 	buyerBroker.Start(ctx)

@@ -14,7 +14,6 @@ import (
 	"sync"
 
 	"github.com/lightwebinc/interest-relay/distributor"
-	"github.com/lightwebinc/interest-relay/relay"
 	"github.com/lightwebinc/shard-common/interest"
 	"github.com/lightwebinc/shard-common/objfmt"
 
@@ -513,5 +512,3 @@ func (s *Subscriber) Close() error {
 	return nil
 }
 
-// NewEmbeddedRelay constructs a multi-hop BRC-223 `interest-relay/relay.Relay` so edge gateways can
-// aggregate downstream interest and distribute BRC-149 lanes without external binaries.

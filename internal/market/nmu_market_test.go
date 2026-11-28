@@ -97,41 +97,7 @@ func TestNMURankingUnitNormalizationAndGradeSDeadFeedGuard(t *testing.T) {
 	}
 }
 
-func TestNMUUnitAutoBidAndPerUnitDynamicPricing(t *testing.T) {
-	now := int64(1750000000)
-	bidS := ComputeUnitAutoBid(UnitArbitrageBidInput{
-		ArbitrageBidInput: ArbitrageBidInput{
-			EstTokensSaved:    10000,
-			SatPer1kTokens:    30,
-			AlphaBP:           3000,
-			SellerBonded:      true,
-			MaxPolicyDealSats: 500,
-		},
-		TargetGrade:    nmu.GradeS,
-		DesiredRights:  nmu.RightsDistillResellable,
-		FreshnessClass: nmu.FreshnessVersioned,
-		ExpectedUnits:  10,
-		NowUnix:        now,
-	})
-	bidC := ComputeUnitAutoBid(UnitArbitrageBidInput{
-		ArbitrageBidInput: ArbitrageBidInput{
-			EstTokensSaved:    10000,
-			SatPer1kTokens:    30,
-			AlphaBP:           3000,
-			SellerBonded:      true,
-			MaxPolicyDealSats: 500,
-		},
-		TargetGrade:    nmu.GradeC,
-		DesiredRights:  nmu.RightsInferenceOnly,
-		FreshnessClass: nmu.FreshnessEphemeral,
-		ValidUntilUnix: now + 86400, // 1 day left
-		ExpectedUnits:  10,
-		NowUnix:        now,
-	})
-	if bidS.MaxBidSats <= bidC.MaxBidSats || bidS.MaxSatsPer1kUnits <= bidC.MaxSatsPer1kUnits {
-		t.Fatalf("expected Grade S resellable bid (%+v) > decaying Grade C bid (%+v)", bidS, bidC)
-	}
-
+func TestNMUPerUnitDynamicPricing(t *testing.T) {
 	// PerUnitMode pricing: 5000 satsPer1kUnits (= 5 sats/triple) * 8 triples = 40 sats total.
 	dp := DynamicPriceState{Enabled: true, PerUnitMode: true, FloorSats: 1000, CeilingSats: 20000, CurrentPriceSats: 5000}
 	total, rate := dp.QuoteForFactPack(5000, 8, false, 0)

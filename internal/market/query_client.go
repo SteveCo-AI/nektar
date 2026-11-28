@@ -143,209 +143,11 @@ func (b *Broker) QueryPeer402(ctx context.Context, req PeerQueryRequest) (*PeerQ
 
 	var result *PeerQueryResult
 	runQuery := func() error {
-		doPost := func(payHdr string) (*http.Response, error) {
-			httpReq, rErr := http.NewRequestWithContext(qCtx, http.MethodPost, endpoint, bytes.NewReader(bodyPayload))
-			if rErr != nil {
-				return nil, rErr
-			}
-			httpReq.Header.Set("Content-Type", "application/json")
-			if payHdr != "" {
-				httpReq.Header.Set("X-BSV-Payment", payHdr)
-			}
-			return hc.Do(httpReq)
-		}
-
-		resp, err := doPost("")
+		res, err := b.executePeerQuery402Once(qCtx, hc, endpoint, shard, bodyPayload, req)
 		if err != nil {
 			return err
 		}
-
-		var expectedTxID string
-		var paidSats uint64
-		sellerPub := strings.ToLower(strings.TrimSpace(req.SellerPub))
-
-		if resp.StatusCode == http.StatusPaymentRequired {
-			ch, parseErr := parseBRC105Challenge(resp)
-			_ = resp.Body.Close()
-			if parseErr != nil {
-				return parseErr
-			}
-			requiredSats, payeePub, derivPrefix, challengeSellerPub := ch.AmountSats, ch.PayeePub, ch.DerivPrefix, ch.SellerPub
-			// Fail-closed anti-MITM check: challenge sellerPub (when declared) OR payeePub (when sellerPub is omitted)
-			// MUST match the directory-signed peer identity.
-			if err := verifyBRC105ChallengeIdentity(sellerPub, challengeSellerPub, payeePub); err != nil {
-				return err
-			}
-			if sellerPub == "" && challengeSellerPub != "" {
-				sellerPub = challengeSellerPub
-			}
-			if sellerPub == "" {
-				sellerPub = payeePub
-			}
-			if req.MaxSats > 0 && requiredSats > req.MaxSats {
-				return fmt.Errorf("market: per_query price %d sats exceeds fallback cap %d sats", requiredSats, req.MaxSats)
-			}
-			if pol != nil {
-				if err := pol.CanSpendForDomains(sellerPub, req.Domains, requiredSats); err != nil {
-					return err
-				}
-			}
-			payHdr, txid, payErr := discovery.BuildStandaloneHubPayment(qCtx, b.mem.Chain(), payeePub, derivPrefix, "market_query:"+shard, requiredSats)
-			if payErr != nil {
-				if wd != nil {
-					wd.RecordSpendOutcome(payErr)
-				}
-				return payErr
-			}
-			expectedTxID = txid
-			paidSats = requiredSats
-			resp, err = doPost(payHdr)
-			if err != nil {
-				if wd != nil {
-					wd.RecordSpendOutcome(err)
-				}
-				return err
-			}
-		}
-		defer resp.Body.Close()
-		rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
-		if resp.StatusCode != http.StatusOK {
-			err := fmt.Errorf("market: per_query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
-			if wd != nil && paidSats > 0 {
-				wd.RecordSpendOutcome(err)
-			}
-			return err
-		}
-
-		var wire struct {
-			OK               bool              `json:"ok"`
-			Shard            string            `json:"shard"`
-			PaidSats         uint64            `json:"paidSats"`
-			PaymentTxID      string            `json:"paymentTxid"`
-			Items            []MarketQueryItem `json:"items"`
-			DealReceipt      *DealReceipt      `json:"dealReceipt"`
-			DealReceiptToken string            `json:"dealReceiptToken"`
-		}
-		if err := json.Unmarshal(rawBody, &wire); err != nil {
-			return fmt.Errorf("market: decode per_query response: %w", err)
-		}
-		if !wire.OK {
-			return errors.New("market: per_query seller returned ok=false")
-		}
-		if wire.DealReceipt != nil {
-			if vr := VerifyDealReceipt(*wire.DealReceipt, false); !vr.OK {
-				return fmt.Errorf("market: invalid per_query deal receipt: %s", vr.Error)
-			}
-			if sellerPub != "" && !strings.EqualFold(wire.DealReceipt.SellerPub, sellerPub) {
-				return fmt.Errorf("market: deal receipt seller mismatch (%s != %s)", wire.DealReceipt.SellerPub, sellerPub)
-			}
-			if expectedTxID != "" && wire.DealReceipt.PaymentTxID != "" && !strings.EqualFold(wire.DealReceipt.PaymentTxID, expectedTxID) {
-				return fmt.Errorf("market: deal receipt txid mismatch")
-			}
-			if sellerPub == "" {
-				sellerPub = strings.ToLower(strings.TrimSpace(wire.DealReceipt.SellerPub))
-			}
-		}
-
-		targetShard := strings.TrimSpace(req.TargetShard)
-		if targetShard == "" {
-			dom := "general"
-			if len(req.Domains) > 0 && strings.TrimSpace(req.Domains[0]) != "" {
-				dom = strings.ToLower(strings.TrimSpace(req.Domains[0]))
-			}
-			targetShard = "bought-query-" + dom
-		}
-
-		verifiedItems := make([]MarketQueryItem, 0, len(wire.Items))
-		storedSeqs := make([]int64, 0, len(wire.Items))
-		spvCount := 0
-		tracker := b.mem.Chain().Tracker()
-		for _, item := range wire.Items {
-			if strings.TrimSpace(item.Text) == "" {
-				continue
-			}
-			if sr := distill.Scrub(item.Text); sr.Verdict == distill.ScrubBlocked {
-				continue
-			}
-			if item.ProofBundle != nil {
-				vr := contracts.VerifyFragment(*item.ProofBundle, tracker)
-				switch {
-				case vr.OK:
-					spvCount++
-				case vr.Reason == "Unsettled" || vr.Reason == "InsufficientDepth":
-					// Cryptographic commitments (leaf -> R_n -> NektarAnchor state -> ChainTail UTXO lineage)
-					// already verified in VerifyFragment before returning Unsettled/InsufficientDepth; accept
-					// into tainted cache without counting as mined SPV-settled.
-				default:
-					continue
-				}
-			}
-			rights := string(nmu.RightsInferenceOnly)
-			if item.NMU != nil && item.NMU.UsageRights != "" {
-				rights = string(nmu.EffectiveRights(item.NMU.UsageRights))
-			}
-			memRes, mErr := b.mem.Remember(qCtx, memory.RememberInput{
-				Shard:       targetShard,
-				Text:        item.Text,
-				Source:      "per-query-402:" + sellerPub,
-				Tainted:     true,
-				Ontology:    item.OntologyID,
-				NMU:         item.NMU,
-				UsageRights: rights,
-				Extra: map[string]string{
-					"seller_pub":    sellerPub,
-					"source_shard":  item.Shard,
-					"source_seq":    strconv.FormatInt(item.Seq, 10),
-					"payment_txid":  wire.PaymentTxID,
-					"pricing_mode":  string(nmu.ModePerQuery),
-					"receipt_token": wire.DealReceiptToken,
-				},
-			})
-			if mErr == nil && memRes != nil {
-				storedSeqs = append(storedSeqs, memRes.Seq)
-			}
-			verifiedItems = append(verifiedItems, item)
-		}
-		if len(wire.Items) > 0 && len(verifiedItems) == 0 {
-			return errors.New("market: all per_query items failed SPV or safety verification")
-		}
-
-		effPaid := paidSats
-		if effPaid == 0 {
-			effPaid = wire.PaidSats
-		}
-		if effPaid > 0 {
-			if pol != nil {
-				pol.RecordSpend(effPaid)
-			}
-			if b.mem.DB() != nil {
-				if err := b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
-					Kind:       "deal_buy",
-					SatsDelta:  -int64(effPaid),
-					OntologyID: reputation.NormalizeOntologyID(req.OntologyID),
-					Shard:      targetShard,
-					DealID:     "qry:" + wire.PaymentTxID,
-					CreatedAt:  time.Now().Unix(),
-				}); err != nil {
-					log.Printf("market: record query economics event qry:%s: %v", wire.PaymentTxID, err)
-				}
-			}
-		}
-		if wd != nil {
-			wd.RecordSpendOutcome(nil)
-		}
-
-		result = &PeerQueryResult{
-			SellerPub:        sellerPub,
-			Shard:            shard,
-			TargetShard:      targetShard,
-			PaidSats:         effPaid,
-			PaymentTxID:      wire.PaymentTxID,
-			DealReceiptToken: wire.DealReceiptToken,
-			Items:            verifiedItems,
-			StoredSeqs:       storedSeqs,
-			SPVVerifiedCount: spvCount,
-		}
+		result = res
 		return nil
 	}
 
@@ -353,12 +155,352 @@ func (b *Broker) QueryPeer402(ctx context.Context, req PeerQueryRequest) (*PeerQ
 		if err := wd.ExecutePeerQuery(req.SellerPub, runQuery); err != nil {
 			return nil, err
 		}
-	} else {
-		if err := runQuery(); err != nil {
-			return nil, err
-		}
+	} else if err := runQuery(); err != nil {
+		return nil, err
 	}
 	return result, nil
+}
+
+type peerQueryWireResponse struct {
+	OK               bool              `json:"ok"`
+	Shard            string            `json:"shard"`
+	PaidSats         uint64            `json:"paidSats"`
+	PaymentTxID      string            `json:"paymentTxid"`
+	Items            []MarketQueryItem `json:"items"`
+	DealReceipt      *DealReceipt      `json:"dealReceipt"`
+	DealReceiptToken string            `json:"dealReceiptToken"`
+}
+
+func (b *Broker) executePeerQuery402Once(
+	qCtx context.Context,
+	hc *http.Client,
+	endpoint, shard string,
+	bodyPayload []byte,
+	req PeerQueryRequest,
+) (*PeerQueryResult, error) {
+	wd := b.Watchdog()
+	pol := b.engine.Policy()
+	doPost := func(payHdr string) (*http.Response, error) {
+		httpReq, rErr := http.NewRequestWithContext(qCtx, http.MethodPost, endpoint, bytes.NewReader(bodyPayload))
+		if rErr != nil {
+			return nil, rErr
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if payHdr != "" {
+			httpReq.Header.Set("X-BSV-Payment", payHdr)
+		}
+		return hc.Do(httpReq)
+	}
+
+	resp, err := doPost("")
+	if err != nil {
+		return nil, err
+	}
+	var expectedTxID string
+	var paidSats uint64
+	sellerPub := strings.ToLower(strings.TrimSpace(req.SellerPub))
+
+	if resp.StatusCode == http.StatusPaymentRequired {
+		paid, payErr := b.payPeerQuery402Challenge(qCtx, resp, shard, sellerPub, req, doPost)
+		if payErr != nil {
+			return nil, payErr
+		}
+		resp, sellerPub, expectedTxID, paidSats = paid.resp, paid.sellerPub, paid.expectedTxID, paid.paidSats
+	}
+	defer resp.Body.Close()
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	if resp.StatusCode != http.StatusOK {
+		httpErr := fmt.Errorf("market: per_query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
+		if wd != nil && paidSats > 0 {
+			wd.RecordSpendOutcome(httpErr)
+		}
+		return nil, httpErr
+	}
+
+	wire, sellerPub, err := decodeAndVerifyPeerQueryWire(rawBody, sellerPub, expectedTxID)
+	if err != nil {
+		return nil, err
+	}
+	targetShard := resolvePeerQueryTargetShard(req)
+	verifiedItems, storedSeqs, spvCount, err := b.ingestPeerQueryItems(qCtx, targetShard, sellerPub, wire)
+	if err != nil {
+		return nil, err
+	}
+
+	effPaid := paidSats
+	if effPaid == 0 {
+		effPaid = wire.PaidSats
+	}
+	b.recordPeerQuerySpend(pol, wd, effPaid, req.OntologyID, targetShard, wire.PaymentTxID)
+	return &PeerQueryResult{
+		SellerPub:        sellerPub,
+		Shard:            shard,
+		TargetShard:      targetShard,
+		PaidSats:         effPaid,
+		PaymentTxID:      wire.PaymentTxID,
+		DealReceiptToken: wire.DealReceiptToken,
+		Items:            verifiedItems,
+		StoredSeqs:       storedSeqs,
+		SPVVerifiedCount: spvCount,
+	}, nil
+}
+
+type peerQueryPaidResp struct {
+	resp         *http.Response
+	sellerPub    string
+	expectedTxID string
+	paidSats     uint64
+}
+
+func (b *Broker) payPeerQuery402Challenge(
+	qCtx context.Context,
+	resp *http.Response,
+	shard, sellerPub string,
+	req PeerQueryRequest,
+	doPost func(string) (*http.Response, error),
+) (peerQueryPaidResp, error) {
+	ch, parseErr := parseBRC105Challenge(resp)
+	_ = resp.Body.Close()
+	if parseErr != nil {
+		return peerQueryPaidResp{}, parseErr
+	}
+	if err := verifyBRC105ChallengeIdentity(sellerPub, ch.SellerPub, ch.PayeePub); err != nil {
+		return peerQueryPaidResp{}, err
+	}
+	if sellerPub == "" && ch.SellerPub != "" {
+		sellerPub = ch.SellerPub
+	}
+	if sellerPub == "" {
+		sellerPub = ch.PayeePub
+	}
+	if req.MaxSats > 0 && ch.AmountSats > req.MaxSats {
+		return peerQueryPaidResp{}, fmt.Errorf("market: per_query price %d sats exceeds fallback cap %d sats", ch.AmountSats, req.MaxSats)
+	}
+	if pol := b.engine.Policy(); pol != nil {
+		if err := pol.CanSpendForDomains(sellerPub, req.Domains, ch.AmountSats); err != nil {
+			return peerQueryPaidResp{}, err
+		}
+	}
+	wd := b.Watchdog()
+	payHdr, txid, payErr := discovery.BuildStandaloneHubPayment(qCtx, b.mem.Chain(), ch.PayeePub, ch.DerivPrefix, "market_query:"+shard, ch.AmountSats)
+	if payErr != nil {
+		if wd != nil {
+			wd.RecordSpendOutcome(payErr)
+		}
+		return peerQueryPaidResp{}, payErr
+	}
+	paidResp, err := doPost(payHdr)
+	if err != nil {
+		if wd != nil {
+			wd.RecordSpendOutcome(err)
+		}
+		return peerQueryPaidResp{}, err
+	}
+	return peerQueryPaidResp{
+		resp:         paidResp,
+		sellerPub:    sellerPub,
+		expectedTxID: txid,
+		paidSats:     ch.AmountSats,
+	}, nil
+}
+
+func decodeAndVerifyPeerQueryWire(rawBody []byte, sellerPub, expectedTxID string) (peerQueryWireResponse, string, error) {
+	var wire peerQueryWireResponse
+	if err := json.Unmarshal(rawBody, &wire); err != nil {
+		return peerQueryWireResponse{}, "", fmt.Errorf("market: decode per_query response: %w", err)
+	}
+	if !wire.OK {
+		return peerQueryWireResponse{}, "", errors.New("market: per_query seller returned ok=false")
+	}
+	if wire.DealReceipt != nil {
+		if vr := VerifyDealReceipt(*wire.DealReceipt, false); !vr.OK {
+			return peerQueryWireResponse{}, "", fmt.Errorf("market: invalid per_query deal receipt: %s", vr.Error)
+		}
+		if sellerPub != "" && !strings.EqualFold(wire.DealReceipt.SellerPub, sellerPub) {
+			return peerQueryWireResponse{}, "", fmt.Errorf("market: deal receipt seller mismatch (%s != %s)", wire.DealReceipt.SellerPub, sellerPub)
+		}
+		if expectedTxID != "" && wire.DealReceipt.PaymentTxID != "" && !strings.EqualFold(wire.DealReceipt.PaymentTxID, expectedTxID) {
+			return peerQueryWireResponse{}, "", fmt.Errorf("market: deal receipt txid mismatch")
+		}
+		if sellerPub == "" {
+			sellerPub = strings.ToLower(strings.TrimSpace(wire.DealReceipt.SellerPub))
+		}
+	}
+	return wire, sellerPub, nil
+}
+
+func resolvePeerQueryTargetShard(req PeerQueryRequest) string {
+	if targetShard := strings.TrimSpace(req.TargetShard); targetShard != "" {
+		return targetShard
+	}
+	dom := "general"
+	if len(req.Domains) > 0 && strings.TrimSpace(req.Domains[0]) != "" {
+		dom = strings.ToLower(strings.TrimSpace(req.Domains[0]))
+	}
+	return "bought-query-" + dom
+}
+
+func (b *Broker) ingestPeerQueryItems(qCtx context.Context, targetShard, sellerPub string, wire peerQueryWireResponse) ([]MarketQueryItem, []int64, int, error) {
+	verifiedItems := make([]MarketQueryItem, 0, len(wire.Items))
+	storedSeqs := make([]int64, 0, len(wire.Items))
+	spvCount := 0
+	tracker := b.mem.Chain().Tracker()
+	for _, item := range wire.Items {
+		if strings.TrimSpace(item.Text) == "" || distill.Scrub(item.Text).Verdict == distill.ScrubBlocked {
+			continue
+		}
+		if item.ProofBundle != nil {
+			vr := contracts.VerifyFragment(*item.ProofBundle, tracker)
+			switch {
+			case vr.OK:
+				spvCount++
+			case vr.Reason == "Unsettled" || vr.Reason == "InsufficientDepth":
+			default:
+				continue
+			}
+		}
+		rights := string(nmu.RightsInferenceOnly)
+		if item.NMU != nil && item.NMU.UsageRights != "" {
+			rights = string(nmu.EffectiveRights(item.NMU.UsageRights))
+		}
+		memRes, mErr := b.mem.Remember(qCtx, memory.RememberInput{
+			Shard:       targetShard,
+			Text:        item.Text,
+			Source:      "per-query-402:" + sellerPub,
+			Tainted:     true,
+			Ontology:    item.OntologyID,
+			NMU:         item.NMU,
+			UsageRights: rights,
+			Extra: map[string]string{
+				"seller_pub":    sellerPub,
+				"source_shard":  item.Shard,
+				"source_seq":    strconv.FormatInt(item.Seq, 10),
+				"payment_txid":  wire.PaymentTxID,
+				"pricing_mode":  string(nmu.ModePerQuery),
+				"receipt_token": wire.DealReceiptToken,
+			},
+		})
+		if mErr == nil && memRes != nil {
+			storedSeqs = append(storedSeqs, memRes.Seq)
+		}
+		verifiedItems = append(verifiedItems, item)
+	}
+	if len(wire.Items) > 0 && len(verifiedItems) == 0 {
+		return nil, nil, 0, errors.New("market: all per_query items failed SPV or safety verification")
+	}
+	return verifiedItems, storedSeqs, spvCount, nil
+}
+
+func (b *Broker) recordPeerQuerySpend(pol *Policy, wd *autonomy.Watchdog, effPaid uint64, ontologyID, targetShard, paymentTxID string) {
+	if effPaid > 0 {
+		if pol != nil {
+			pol.RecordSpend(effPaid)
+		}
+		if b.mem.DB() != nil {
+			if err := b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+				Kind:       "deal_buy",
+				SatsDelta:  -int64(effPaid),
+				OntologyID: reputation.NormalizeOntologyID(ontologyID),
+				Shard:      targetShard,
+				DealID:     "qry:" + paymentTxID,
+				CreatedAt:  time.Now().Unix(),
+			}); err != nil {
+				log.Printf("market: record query economics event qry:%s: %v", paymentTxID, err)
+			}
+		}
+	}
+	if wd != nil {
+		wd.RecordSpendOutcome(nil)
+	}
+}
+
+func (b *Broker) collectFallbackQueryCandidates(req FallbackRecallRequest, pol *Policy, wd *autonomy.Watchdog, capSats uint64) []queryCandidate {
+	selfPub := strings.ToLower(b.PubHex())
+	wantOnt := strings.ToLower(strings.TrimSpace(req.OntologyID))
+	wantMinGrade := nmu.NormalizeGrade(req.MinGrade)
+	wantDomSet := buildFallbackDomainSet(req)
+	var cands []queryCandidate
+	for _, p := range b.disc.Peers() {
+		pub := strings.ToLower(strings.TrimSpace(p.Pub))
+		if pub == "" || pub == selfPub || pol.IsBlockedSeller(pub) {
+			continue
+		}
+		if wd != nil && wd.AllowPeerQuery(pub) != nil {
+			continue
+		}
+		preferred := pol.IsPreferredSeller(pub)
+		var repScore float64
+		if b.mem.DB() != nil {
+			if rec, err := b.mem.DB().GetReputation6D(pub, reputation.NormalizeOntologyID(wantOnt)); err == nil {
+				repScore = float64(rec.CompositeBP)
+			}
+		}
+		cands = appendPeerQueryCandidates(cands, p, fallbackPeerFilter{
+			pub: pub, repScore: repScore, preferred: preferred, capSats: capSats,
+			wantOnt: wantOnt, wantMinGrade: wantMinGrade, wantDomSet: wantDomSet,
+		})
+	}
+	return cands
+}
+
+func buildFallbackDomainSet(req FallbackRecallRequest) map[string]bool {
+	wantDomSet := make(map[string]bool)
+	for _, d := range req.Domains {
+		if s := strings.ToLower(strings.TrimSpace(d)); s != "" {
+			wantDomSet[s] = true
+		}
+	}
+	if req.Shard != "" && len(wantDomSet) == 0 {
+		s := strings.ToLower(strings.TrimSpace(req.Shard))
+		s = strings.TrimPrefix(s, "market-")
+		s = strings.TrimPrefix(s, "ont-")
+		if s != "" && s != "default" {
+			wantDomSet[s] = true
+		}
+	}
+	return wantDomSet
+}
+
+type fallbackPeerFilter struct {
+	pub          string
+	repScore     float64
+	preferred    bool
+	capSats      uint64
+	wantOnt      string
+	wantMinGrade nmu.Grade
+	wantDomSet   map[string]bool
+}
+
+func appendPeerQueryCandidates(cands []queryCandidate, p discovery.PeerInfo, f fallbackPeerFilter) []queryCandidate {
+	for _, pk := range p.Packs {
+		if !packSupportsPerQuery(pk) || pk.QueryPriceSats == 0 || pk.QueryPriceSats > f.capSats {
+			continue
+		}
+		ep := strings.TrimSpace(pk.QueryEndpoint)
+		if ep == "" && strings.TrimSpace(p.PublicURL) != "" {
+			ep = strings.TrimRight(strings.TrimSpace(p.PublicURL), "/") + "/v1/market/query"
+		}
+		if ep == "" {
+			continue
+		}
+		if f.wantOnt != "" && pk.OntologyID != "" && !strings.EqualFold(pk.OntologyID, f.wantOnt) {
+			continue
+		}
+		if f.wantMinGrade != "" && pk.Grade != "" && !nmu.MeetsMinGrade(nmu.NormalizeGrade(pk.Grade), f.wantMinGrade) {
+			continue
+		}
+		if len(f.wantDomSet) > 0 && !packMatchesDomains(pk, f.wantDomSet) {
+			continue
+		}
+		cands = append(cands, queryCandidate{
+			sellerPub: f.pub,
+			pack:      pk,
+			endpoint:  ep,
+			repScore:  f.repScore,
+			preferred: f.preferred,
+		})
+	}
+	return cands
 }
 
 // QueryFallbackOnRecallMiss attempts an opt-in metered per_query 402 recall against top-ranked peers
@@ -399,74 +541,7 @@ func (b *Broker) QueryFallbackOnRecallMiss(ctx context.Context, req FallbackReca
 		return nil, nil
 	}
 
-	selfPub := strings.ToLower(b.PubHex())
-	wantOnt := strings.ToLower(strings.TrimSpace(req.OntologyID))
-	wantMinGrade := nmu.NormalizeGrade(req.MinGrade)
-	wantDomSet := make(map[string]bool)
-	for _, d := range req.Domains {
-		if s := strings.ToLower(strings.TrimSpace(d)); s != "" {
-			wantDomSet[s] = true
-		}
-	}
-	if req.Shard != "" && len(wantDomSet) == 0 {
-		s := strings.ToLower(strings.TrimSpace(req.Shard))
-		s = strings.TrimPrefix(s, "market-")
-		s = strings.TrimPrefix(s, "ont-")
-		if s != "" && s != "default" {
-			wantDomSet[s] = true
-		}
-	}
-
-	peers := b.disc.Peers()
-	var cands []queryCandidate
-	for _, p := range peers {
-		pub := strings.ToLower(strings.TrimSpace(p.Pub))
-		if pub == "" || pub == selfPub {
-			continue
-		}
-		if wd != nil && wd.AllowPeerQuery(pub) != nil {
-			continue
-		}
-		blocked := pol.IsBlockedSeller(pub)
-		preferred := pol.IsPreferredSeller(pub)
-		if blocked {
-			continue
-		}
-		var repScore float64
-		if b.mem.DB() != nil {
-			if rec, err := b.mem.DB().GetReputation6D(pub, reputation.NormalizeOntologyID(wantOnt)); err == nil {
-				repScore = float64(rec.CompositeBP)
-			}
-		}
-		for _, pk := range p.Packs {
-			if !packSupportsPerQuery(pk) || pk.QueryPriceSats == 0 || pk.QueryPriceSats > capSats {
-				continue
-			}
-			ep := strings.TrimSpace(pk.QueryEndpoint)
-			if ep == "" && strings.TrimSpace(p.PublicURL) != "" {
-				ep = strings.TrimRight(strings.TrimSpace(p.PublicURL), "/") + "/v1/market/query"
-			}
-			if ep == "" {
-				continue
-			}
-			if wantOnt != "" && pk.OntologyID != "" && !strings.EqualFold(pk.OntologyID, wantOnt) {
-				continue
-			}
-			if wantMinGrade != "" && pk.Grade != "" && !nmu.MeetsMinGrade(nmu.NormalizeGrade(pk.Grade), wantMinGrade) {
-				continue
-			}
-			if len(wantDomSet) > 0 && !packMatchesDomains(pk, wantDomSet) {
-				continue
-			}
-			cands = append(cands, queryCandidate{
-				sellerPub: pub,
-				pack:      pk,
-				endpoint:  ep,
-				repScore:  repScore,
-				preferred: preferred,
-			})
-		}
-	}
+	cands := b.collectFallbackQueryCandidates(req, pol, wd, capSats)
 	if len(cands) == 0 {
 		return nil, nil
 	}

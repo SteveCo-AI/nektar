@@ -51,35 +51,7 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 		return st, true, err
 	}
 	if collectRes.NoOffers && len(in.Offers) == 0 && len(collectRes.ActiveHosts) > 1 {
-		var (
-			mu   sync.Mutex
-			seen = make(map[string]bool)
-			out  []bstack.OfferAd
-			wg   sync.WaitGroup
-		)
-		for _, h := range collectRes.ActiveHosts {
-			wg.Add(1)
-			go func(hostURL string) {
-				defer wg.Done()
-				batch, lErr := acts.LookupOffersSingleHost(ctx, hostURL, dealID, want.Pub)
-				if lErr != nil {
-					return
-				}
-				mu.Lock()
-				for _, off := range batch {
-					if off.OfferID != "" && seen[off.OfferID] {
-						continue
-					}
-					if off.OfferID != "" {
-						seen[off.OfferID] = true
-					}
-					out = append(out, off)
-				}
-				mu.Unlock()
-			}(h)
-		}
-		wg.Wait()
-		if len(out) > 0 {
+		if out := fanoutLookupOffersDirect(ctx, acts, collectRes.ActiveHosts, dealID, want.Pub); len(out) > 0 {
 			collectRes.Offers = out
 			collectRes.NoOffers = false
 			collectRes.Error = ""
@@ -126,221 +98,316 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 	st.MatchAudit = rankedRes.MatchAudit
 
 	for idx, cand := range candidates {
-		attempt := idx + 1
-		hasNext := idx+1 < len(candidates)
-		chosen := cand
-		chosenCopy := cand
-		st.ChosenOffer = &chosenCopy
-		st.ChirpURL = chosen.ChirpURL
-		if e.FastJournal() == nil || strings.TrimSpace(chosen.SellerURL) == "" {
-			wantRaw, _ := json.Marshal(want)
-			if chosenRaw, mErr := json.Marshal(chosenCopy); mErr == nil {
-				if _, pErr := acts.PersistDealState(ctx, store.DealRecord{
-					DealID:          dealID,
-					Role:            "buyer",
-					Status:          "offered",
-					WantJSON:        wantRaw,
-					ChosenOfferJSON: chosenRaw,
-					CounterpartyPub: chosen.Pub,
-					PriceSats:       chosen.PriceSats,
-					ChirpURL:        chosen.ChirpURL,
-				}); pErr != nil {
-					return st, true, pErr
-				}
-			}
-		}
-		if chosen.PriceSats > 0 {
-			res, cErr := acts.CustodyReserve(ctx, CustodyReserveInput{
-				OperationID:     dealID,
-				Attempt:         attempt,
-				SellerPub:       chosen.Pub,
-				Domains:         want.Domains,
-				AmountSats:      chosen.PriceSats,
-				BypassPolicy:    eval.BypassPolicy,
-				ApprovedCapSats: eval.ApprovedCapSats,
-			})
-			if cErr != nil {
-				return st, true, cErr
-			}
-			if !res.Approved {
-				if hasNext && !res.KillSwitch {
-					continue
-				}
-				failNow, pErr := acts.PersistDealState(ctx, store.DealRecord{
-					DealID: dealID,
-					Role:   "buyer",
-					Status: "failed",
-					Error:  "custody reservation denied: " + res.Reason,
-				})
-				if pErr != nil {
-					log.Printf("market: persist custody-denied buyer deal %s: %v", dealID, pErr)
-				}
-				st.Status = "failed"
-				st.Error = "custody reservation denied: " + res.Reason
-				st.UpdatedAt = failNow
-				return st, true, nil
-			}
-		}
-
-		var immediateClaim *ClaimSignal
-		if chosen.PayAddress != "" || chosen.PayIdentityKey != "" {
-			payRes, pErr := acts.BuyerBroadcastPayment(ctx, dealID, chosen)
-			if pErr != nil {
-				return st, true, pErr
-			}
-			if payRes.PreBroadcastErr != "" {
-				if chosen.PriceSats > 0 {
-					if _, rErr := acts.CustodyRelease(ctx, CustodyReleaseInput{OperationID: dealID, Attempt: attempt}); rErr != nil {
-						log.Printf("market: custody release %s attempt %d: %v", dealID, attempt, rErr)
-					}
-				}
-				if hasNext {
-					continue
-				}
-				failNow, pErr := acts.PersistDealState(ctx, store.DealRecord{
-					DealID: dealID,
-					Role:   "buyer",
-					Status: "failed",
-					Error:  "payment failed: " + payRes.PreBroadcastErr,
-				})
-				if pErr != nil {
-					log.Printf("market: persist payment-failed buyer deal %s: %v", dealID, pErr)
-				}
-				st.Status = "failed"
-				st.Error = "payment failed: " + payRes.PreBroadcastErr
-				st.UpdatedAt = failNow
-				return st, true, nil
-			}
-			if payRes.TxID != "" {
-				st.PaymentTxID = payRes.TxID
-				st.Status = "paid_awaiting_reveal"
-				st.UpdatedAt = payRes.NowUnix
-				if payRes.EscrowTxID != "" {
-					st.EscrowTxID = payRes.EscrowTxID
-					if _, aErr := acts.ArmEscrowGuardian(ctx, EscrowGuardianInput{
-						DealID:      dealID,
-						EscrowTxID:  payRes.EscrowTxID,
-						RefundAfter: payRes.EscrowRefundAfter,
-					}); aErr != nil {
-						log.Printf("market: CRITICAL arm escrow guardian %s (%s): %v", dealID, payRes.EscrowTxID, aErr)
-					}
-				}
-			}
-			delivRes, dErr := acts.BuyerDeliverPurchase(ctx, dealID, chosen, payRes)
-			if dErr != nil || delivRes.DeliveryErr != "" {
-				errMsg := delivRes.DeliveryErr
-				if dErr != nil && errMsg == "" {
-					errMsg = dErr.Error()
-				}
-				if st.EscrowTxID == "" {
-					failNow, rErr := acts.BuyerRecordDeliveryFailure(ctx, dealID, chosen.Pub, errMsg)
-					if rErr != nil {
-						log.Printf("market: record delivery failure for buyer deal %s: %v", dealID, rErr)
-					}
-					st.Status = "failed"
-					st.Error = "purchase delivery failed: " + errMsg
-					st.UpdatedAt = failNow
-					return st, true, nil
-				}
-			} else {
-				immediateClaim = delivRes.ImmediateClaim
-			}
-		}
-
-		if immediateClaim == nil {
-			// NAT bbox / over-cap confirmation wait: hand off to DeliverBuyerKey late-claim recovery via EventBus.
-			waitDur := in.WaitTimeout
-			if waitDur <= 0 {
-				waitDur = 30 * time.Second
-			}
-			var sub *eventbus.Subscription
-			var evCh <-chan eventbus.Event
-			if e.mem != nil && e.mem.EventBus() != nil {
-				sub = e.mem.EventBus().Subscribe([]string{"deal:" + dealID}, 8)
-				if sub != nil {
-					evCh = sub.Events()
-					defer sub.Close()
-				}
-			}
-			deadline := time.NewTimer(waitDur)
-			poll := time.NewTicker(25 * time.Millisecond)
-			settled := false
-			for !settled {
-				if fj := e.FastJournal(); fj != nil {
-					if rec, ok := fj.GetDealWAL(dealID); ok && rec.Status == "settled" {
-						ds := dealStateFromRecord(rec)
-						deadline.Stop()
-						poll.Stop()
-						return &ds, true, nil
-					}
-				}
-				if e.mem != nil && e.mem.DB() != nil {
-					if rec, gErr := e.mem.DB().GetDeal(dealID); gErr == nil && rec.Status == "settled" {
-						ds := dealStateFromRecord(rec)
-						deadline.Stop()
-						poll.Stop()
-						return &ds, true, nil
-					}
-				}
-				select {
-				case <-ctx.Done():
-					deadline.Stop()
-					poll.Stop()
-					return st, true, ctx.Err()
-				case <-deadline.C:
-					poll.Stop()
-					expNow, rErr := acts.BuyerRecordClaimExpired(ctx, dealID, chosen.Pub, st.PaymentTxID != "")
-					if rErr != nil {
-						log.Printf("market: record claim expired for buyer deal %s: %v", dealID, rErr)
-					}
-					st.Status = "expired"
-					st.Error = "timed out waiting for seller claim reveal"
-					st.UpdatedAt = expNow
-					return st, true, nil
-				case <-evCh:
-				case <-poll.C:
-				}
-			}
-		}
-
-		verRes, err := acts.BuyerVerifyAndCommit(ctx, buyerVerifyInput{
-			DealID: dealID, Want: want, TargetShard: in.TargetShard, Chosen: chosen, PaymentTxID: st.PaymentTxID, MatchAudit: st.MatchAudit, Sig: *immediateClaim,
+		done, resSt, cErr := e.executeBuyerCandidateDirect(ctx, buyerDirectAttempt{
+			acts: acts, dealID: dealID, want: want, in: in, eval: eval,
+			chosen: cand, attempt: idx + 1, hasNext: idx+1 < len(candidates), st: st,
 		})
-		if err != nil {
-			return st, true, err
+		if done || cErr != nil {
+			return resSt, true, cErr
 		}
-		if verRes.FailedReason != "" {
-			if st.PaymentTxID == "" && hasNext {
-				if chosen.PriceSats > 0 {
-					if _, rErr := acts.CustodyRelease(ctx, CustodyReleaseInput{OperationID: dealID, Attempt: attempt}); rErr != nil {
-						log.Printf("market: custody release %s attempt %d: %v", dealID, attempt, rErr)
-					}
-				}
-				continue
-			}
-			if _, vfErr := acts.BuyerRecordVerifyFailure(ctx, dealID, chosen.Pub, verRes.FailedReason); vfErr != nil {
-				return st, true, vfErr
-			}
-			st.Status = "failed"
-			st.Error = verRes.FailedReason
-			st.UpdatedAt = verRes.NowUnix
-			return st, true, nil
-		}
-		if st.EscrowTxID != "" {
-			if _, dErr := acts.DisarmEscrowGuardian(ctx, st.EscrowTxID); dErr != nil {
-				log.Printf("market: disarm escrow guardian %s: %v", st.EscrowTxID, dErr)
-			}
-		}
-		st.ClaimTxID = immediateClaim.ClaimTxID
-		st.Shard = verRes.TargetShard
-		st.DeliveredTxt = verRes.DeliveredText
-		st.DealReceipt = verRes.DealReceipt
-		st.Status = "settled"
-		st.Error = ""
-		st.UpdatedAt = verRes.NowUnix
-		return st, true, nil
 	}
 	return st, true, nil
+}
+
+func fanoutLookupOffersDirect(ctx context.Context, acts *workflowActivities, hosts []string, dealID, buyerPub string) []bstack.OfferAd {
+	var (
+		mu   sync.Mutex
+		seen = make(map[string]bool)
+		out  []bstack.OfferAd
+		wg   sync.WaitGroup
+	)
+	for _, h := range hosts {
+		wg.Add(1)
+		go func(hostURL string) {
+			defer wg.Done()
+			batch, lErr := acts.LookupOffersSingleHost(ctx, hostURL, dealID, buyerPub)
+			if lErr != nil {
+				return
+			}
+			mu.Lock()
+			for _, off := range batch {
+				if off.OfferID != "" && seen[off.OfferID] {
+					continue
+				}
+				if off.OfferID != "" {
+					seen[off.OfferID] = true
+				}
+				out = append(out, off)
+			}
+			mu.Unlock()
+		}(h)
+	}
+	wg.Wait()
+	return out
+}
+
+type buyerDirectAttempt struct {
+	acts    *workflowActivities
+	dealID  string
+	want    bstack.WantAd
+	in      BuyerDealInput
+	eval    buyerPolicyEval
+	chosen  bstack.OfferAd
+	attempt int
+	hasNext bool
+	st      *DealState
+}
+
+func (e *Engine) executeBuyerCandidateDirect(ctx context.Context, a buyerDirectAttempt) (bool, *DealState, error) {
+	chosenCopy := a.chosen
+	a.st.ChosenOffer = &chosenCopy
+	a.st.ChirpURL = a.chosen.ChirpURL
+	if err := e.persistBuyerDirectOffer(ctx, a.acts, a.dealID, a.want, a.chosen); err != nil {
+		return true, a.st, err
+	}
+	if a.chosen.PriceSats > 0 {
+		done, err := e.reserveBuyerDirectCustody(ctx, a)
+		if done || err != nil {
+			return true, a.st, err
+		}
+		if a.st.Status == "retry_next" {
+			a.st.Status = "open"
+			return false, a.st, nil
+		}
+	}
+
+	immediateClaim, done, err := e.payAndDeliverBuyerDirect(ctx, a)
+	if done || err != nil {
+		return true, a.st, err
+	}
+	if a.st.Status == "retry_next" {
+		a.st.Status = "open"
+		return false, a.st, nil
+	}
+
+	if immediateClaim == nil {
+		ds, wErr := e.awaitBuyerDirectClaim(ctx, a)
+		return true, ds, wErr
+	}
+	return e.verifyAndCommitBuyerDirect(ctx, a, *immediateClaim)
+}
+
+func (e *Engine) persistBuyerDirectOffer(ctx context.Context, acts *workflowActivities, dealID string, want bstack.WantAd, chosen bstack.OfferAd) error {
+	if e.FastJournal() != nil && strings.TrimSpace(chosen.SellerURL) != "" {
+		return nil
+	}
+	wantRaw, _ := json.Marshal(want)
+	chosenRaw, mErr := json.Marshal(chosen)
+	if mErr != nil {
+		return nil
+	}
+	_, pErr := acts.PersistDealState(ctx, store.DealRecord{
+		DealID:          dealID,
+		Role:            "buyer",
+		Status:          "offered",
+		WantJSON:        wantRaw,
+		ChosenOfferJSON: chosenRaw,
+		CounterpartyPub: chosen.Pub,
+		PriceSats:       chosen.PriceSats,
+		ChirpURL:        chosen.ChirpURL,
+	})
+	return pErr
+}
+
+func (e *Engine) reserveBuyerDirectCustody(ctx context.Context, a buyerDirectAttempt) (bool, error) {
+	res, cErr := a.acts.CustodyReserve(ctx, CustodyReserveInput{
+		OperationID:     a.dealID,
+		Attempt:         a.attempt,
+		SellerPub:       a.chosen.Pub,
+		Domains:         a.want.Domains,
+		AmountSats:      a.chosen.PriceSats,
+		BypassPolicy:    a.eval.BypassPolicy,
+		ApprovedCapSats: a.eval.ApprovedCapSats,
+	})
+	if cErr != nil {
+		return true, cErr
+	}
+	if res.Approved {
+		return false, nil
+	}
+	if a.hasNext && !res.KillSwitch {
+		a.st.Status = "retry_next"
+		return false, nil
+	}
+	failNow, pErr := a.acts.PersistDealState(ctx, store.DealRecord{
+		DealID: a.dealID,
+		Role:   "buyer",
+		Status: "failed",
+		Error:  "custody reservation denied: " + res.Reason,
+	})
+	if pErr != nil {
+		log.Printf("market: persist custody-denied buyer deal %s: %v", a.dealID, pErr)
+	}
+	a.st.Status = "failed"
+	a.st.Error = "custody reservation denied: " + res.Reason
+	a.st.UpdatedAt = failNow
+	return true, nil
+}
+
+func (e *Engine) payAndDeliverBuyerDirect(ctx context.Context, a buyerDirectAttempt) (*ClaimSignal, bool, error) {
+	if a.chosen.PayAddress == "" && a.chosen.PayIdentityKey == "" {
+		return nil, false, nil
+	}
+	payRes, pErr := a.acts.BuyerBroadcastPayment(ctx, a.dealID, a.chosen)
+	if pErr != nil {
+		return nil, true, pErr
+	}
+	if payRes.PreBroadcastErr != "" {
+		return nil, e.handleBuyerDirectPreBroadcastErr(ctx, a, payRes.PreBroadcastErr), nil
+	}
+	if payRes.TxID != "" {
+		a.st.PaymentTxID = payRes.TxID
+		a.st.Status = "paid_awaiting_reveal"
+		a.st.UpdatedAt = payRes.NowUnix
+		if payRes.EscrowTxID != "" {
+			a.st.EscrowTxID = payRes.EscrowTxID
+			if _, aErr := a.acts.ArmEscrowGuardian(ctx, EscrowGuardianInput{
+				DealID:      a.dealID,
+				EscrowTxID:  payRes.EscrowTxID,
+				RefundAfter: payRes.EscrowRefundAfter,
+			}); aErr != nil {
+				log.Printf("market: CRITICAL arm escrow guardian %s (%s): %v", a.dealID, payRes.EscrowTxID, aErr)
+			}
+		}
+	}
+	delivRes, dErr := a.acts.BuyerDeliverPurchase(ctx, a.dealID, a.chosen, payRes)
+	if dErr == nil && delivRes.DeliveryErr == "" {
+		return delivRes.ImmediateClaim, false, nil
+	}
+	errMsg := delivRes.DeliveryErr
+	if dErr != nil && errMsg == "" {
+		errMsg = dErr.Error()
+	}
+	if a.st.EscrowTxID == "" {
+		failNow, rErr := a.acts.BuyerRecordDeliveryFailure(ctx, a.dealID, a.chosen.Pub, errMsg)
+		if rErr != nil {
+			log.Printf("market: record delivery failure for buyer deal %s: %v", a.dealID, rErr)
+		}
+		a.st.Status = "failed"
+		a.st.Error = "purchase delivery failed: " + errMsg
+		a.st.UpdatedAt = failNow
+		return nil, true, nil
+	}
+	return nil, false, nil
+}
+
+func (e *Engine) handleBuyerDirectPreBroadcastErr(ctx context.Context, a buyerDirectAttempt, preErr string) bool {
+	if a.chosen.PriceSats > 0 {
+		if _, rErr := a.acts.CustodyRelease(ctx, CustodyReleaseInput{OperationID: a.dealID, Attempt: a.attempt}); rErr != nil {
+			log.Printf("market: custody release %s attempt %d: %v", a.dealID, a.attempt, rErr)
+		}
+	}
+	if a.hasNext {
+		a.st.Status = "retry_next"
+		return false
+	}
+	failNow, pErr := a.acts.PersistDealState(ctx, store.DealRecord{
+		DealID: a.dealID,
+		Role:   "buyer",
+		Status: "failed",
+		Error:  "payment failed: " + preErr,
+	})
+	if pErr != nil {
+		log.Printf("market: persist payment-failed buyer deal %s: %v", a.dealID, pErr)
+	}
+	a.st.Status = "failed"
+	a.st.Error = "payment failed: " + preErr
+	a.st.UpdatedAt = failNow
+	return true
+}
+
+func (e *Engine) awaitBuyerDirectClaim(ctx context.Context, a buyerDirectAttempt) (*DealState, error) {
+	waitDur := a.in.WaitTimeout
+	if waitDur <= 0 {
+		waitDur = 30 * time.Second
+	}
+	var evCh <-chan eventbus.Event
+	if e.mem != nil && e.mem.EventBus() != nil {
+		if sub := e.mem.EventBus().Subscribe([]string{"deal:" + a.dealID}, 8); sub != nil {
+			evCh = sub.Events()
+			defer sub.Close()
+		}
+	}
+	deadline := time.NewTimer(waitDur)
+	defer deadline.Stop()
+	poll := time.NewTicker(25 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		if ds, settled := e.checkBuyerDealSettled(a.dealID); settled {
+			return ds, nil
+		}
+		select {
+		case <-ctx.Done():
+			return a.st, ctx.Err()
+		case <-deadline.C:
+			expNow, rErr := a.acts.BuyerRecordClaimExpired(ctx, a.dealID, a.chosen.Pub, a.st.PaymentTxID != "")
+			if rErr != nil {
+				log.Printf("market: record claim expired for buyer deal %s: %v", a.dealID, rErr)
+			}
+			a.st.Status = "expired"
+			a.st.Error = "timed out waiting for seller claim reveal"
+			a.st.UpdatedAt = expNow
+			return a.st, nil
+		case <-evCh:
+		case <-poll.C:
+		}
+	}
+}
+
+func (e *Engine) checkBuyerDealSettled(dealID string) (*DealState, bool) {
+	if fj := e.FastJournal(); fj != nil {
+		if rec, ok := fj.GetDealWAL(dealID); ok && rec.Status == "settled" {
+			ds := dealStateFromRecord(rec)
+			return &ds, true
+		}
+	}
+	if e.mem != nil && e.mem.DB() != nil {
+		if rec, gErr := e.mem.DB().GetDeal(dealID); gErr == nil && rec.Status == "settled" {
+			ds := dealStateFromRecord(rec)
+			return &ds, true
+		}
+	}
+	return nil, false
+}
+
+func (e *Engine) verifyAndCommitBuyerDirect(ctx context.Context, a buyerDirectAttempt, claim ClaimSignal) (bool, *DealState, error) {
+	verRes, err := a.acts.BuyerVerifyAndCommit(ctx, buyerVerifyInput{
+		DealID: a.dealID, Want: a.want, TargetShard: a.in.TargetShard, Chosen: a.chosen,
+		PaymentTxID: a.st.PaymentTxID, MatchAudit: a.st.MatchAudit, Sig: claim,
+	})
+	if err != nil {
+		return true, a.st, err
+	}
+	if verRes.FailedReason != "" {
+		if a.st.PaymentTxID == "" && a.hasNext {
+			if a.chosen.PriceSats > 0 {
+				if _, rErr := a.acts.CustodyRelease(ctx, CustodyReleaseInput{OperationID: a.dealID, Attempt: a.attempt}); rErr != nil {
+					log.Printf("market: custody release %s attempt %d: %v", a.dealID, a.attempt, rErr)
+				}
+			}
+			return false, a.st, nil
+		}
+		if _, vfErr := a.acts.BuyerRecordVerifyFailure(ctx, a.dealID, a.chosen.Pub, verRes.FailedReason); vfErr != nil {
+			return true, a.st, vfErr
+		}
+		a.st.Status = "failed"
+		a.st.Error = verRes.FailedReason
+		a.st.UpdatedAt = verRes.NowUnix
+		return true, a.st, nil
+	}
+	if a.st.EscrowTxID != "" {
+		if _, dErr := a.acts.DisarmEscrowGuardian(ctx, a.st.EscrowTxID); dErr != nil {
+			log.Printf("market: disarm escrow guardian %s: %v", a.st.EscrowTxID, dErr)
+		}
+	}
+	a.st.ClaimTxID = claim.ClaimTxID
+	a.st.Shard = verRes.TargetShard
+	a.st.DeliveredTxt = verRes.DeliveredText
+	a.st.DealReceipt = verRes.DealReceipt
+	a.st.Status = "settled"
+	a.st.Error = ""
+	a.st.UpdatedAt = verRes.NowUnix
+	return true, a.st, nil
 }
 
 // Want publishes a signed WantAd across active hubs, collects & ranks verified offers,

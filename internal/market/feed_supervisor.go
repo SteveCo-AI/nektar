@@ -342,35 +342,8 @@ func (s *SubscriptionSupervisor) SubscribePeer(ctx context.Context, req Subscrib
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusPaymentRequired {
-		ch, parseErr := parseBRC105Challenge(resp)
-		_ = resp.Body.Close()
-		if parseErr != nil {
-			return nil, parseErr
-		}
-		requiredSats, payeePub, derivPrefix, challengeSellerPub := ch.AmountSats, ch.PayeePub, ch.DerivPrefix, ch.SellerPub
-		if err := verifyBRC105ChallengeIdentity(req.SellerPub, challengeSellerPub, payeePub); err != nil {
-			return nil, err
-		}
-		if req.MaxSats > 0 && requiredSats > req.MaxSats {
-			return nil, fmt.Errorf("market: subscription price %d sats exceeds cap %d sats", requiredSats, req.MaxSats)
-		}
-		if s.engine.Policy() != nil {
-			if err := s.engine.Policy().CanSpendForDomains(payeePub, req.Domains, requiredSats); err != nil {
-				return nil, err
-			}
-		}
-		payHdr, _, payErr := discovery.BuildStandaloneHubPayment(ctx, s.mem.Chain(), payeePub, derivPrefix, "market_subscription:"+shard, requiredSats)
-		if payErr != nil {
-			if w := s.watchdog(); w != nil {
-				w.RecordSpendOutcome(payErr)
-			}
-			return nil, payErr
-		}
-		resp, err = doPost(payHdr)
+		resp, err = s.paySubscribeBRC105(ctx, resp, req, shard, doPost)
 		if err != nil {
-			if w := s.watchdog(); w != nil {
-				w.RecordSpendOutcome(err)
-			}
 			return nil, err
 		}
 	}
@@ -378,41 +351,17 @@ func (s *SubscriptionSupervisor) SubscribePeer(ctx context.Context, req Subscrib
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if resp.StatusCode != http.StatusOK {
 		err := fmt.Errorf("market: subscribe HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
-		if w := s.watchdog(); w != nil {
-			w.RecordSpendOutcome(err)
-		}
+		s.recordWatchdogSpend(err)
 		return nil, err
 	}
 
-	var out struct {
-		OK          bool         `json:"ok"`
-		SubID       string       `json:"subId"`
-		Shard       string       `json:"shard"`
-		FeedURL     string       `json:"feedUrl"`
-		StartedAt   int64        `json:"startedAt"`
-		ExpiresAt   int64        `json:"expiresAt"`
-		UsageRights string       `json:"usageRights"`
-		PaidSats    uint64       `json:"paidSats"`
-		PaymentTxID string       `json:"paymentTxid"`
-		DealReceipt *DealReceipt `json:"dealReceipt"`
+	out, err := decodeSubscribeResponse(bodyBytes)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(bodyBytes, &out); err != nil {
-		return nil, fmt.Errorf("market: decode subscribe response: %w", err)
-	}
-	if !out.OK || out.SubID == "" || out.FeedURL == "" {
-		return nil, errors.New("market: incomplete subscribe response")
-	}
-
-	var receiptJSON []byte
-	sellerPub := strings.ToLower(strings.TrimSpace(req.SellerPub))
-	if out.DealReceipt != nil {
-		if vr := VerifyDealReceipt(*out.DealReceipt, false); !vr.OK {
-			return nil, fmt.Errorf("market: invalid seller subscription deal receipt: %s", vr.Error)
-		}
-		if sellerPub == "" {
-			sellerPub = strings.ToLower(strings.TrimSpace(out.DealReceipt.SellerPub))
-		}
-		receiptJSON, _ = json.Marshal(out.DealReceipt)
+	receiptJSON, sellerPub, err := verifySubscribeReceipt(out.DealReceipt, req.SellerPub)
+	if err != nil {
+		return nil, err
 	}
 
 	targetShard := strings.TrimSpace(req.TargetShard)
@@ -442,17 +391,98 @@ func (s *SubscriptionSupervisor) SubscribePeer(ctx context.Context, req Subscrib
 	if err := s.Ensure(sub); err != nil {
 		return nil, err
 	}
+	s.recordSubscriptionSpend(out.PaidSats)
+	return &sub, nil
+}
+
+type subscribeHTTPResponse struct {
+	OK          bool         `json:"ok"`
+	SubID       string       `json:"subId"`
+	Shard       string       `json:"shard"`
+	FeedURL     string       `json:"feedUrl"`
+	StartedAt   int64        `json:"startedAt"`
+	ExpiresAt   int64        `json:"expiresAt"`
+	UsageRights string       `json:"usageRights"`
+	PaidSats    uint64       `json:"paidSats"`
+	PaymentTxID string       `json:"paymentTxid"`
+	DealReceipt *DealReceipt `json:"dealReceipt"`
+}
+
+func (s *SubscriptionSupervisor) paySubscribeBRC105(
+	ctx context.Context,
+	resp *http.Response,
+	req SubscribePeerRequest,
+	shard string,
+	doPost func(string) (*http.Response, error),
+) (*http.Response, error) {
+	ch, parseErr := parseBRC105Challenge(resp)
+	_ = resp.Body.Close()
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	if err := verifyBRC105ChallengeIdentity(req.SellerPub, ch.SellerPub, ch.PayeePub); err != nil {
+		return nil, err
+	}
+	if req.MaxSats > 0 && ch.AmountSats > req.MaxSats {
+		return nil, fmt.Errorf("market: subscription price %d sats exceeds cap %d sats", ch.AmountSats, req.MaxSats)
+	}
 	if s.engine.Policy() != nil {
-		s.engine.Policy().RecordSpend(out.PaidSats)
-	} else {
-		if _, sErr := s.mem.DB().AddDailySpend("market_daily_spend", out.PaidSats); sErr != nil {
-			log.Printf("market: record subscription spend failed: %v", sErr)
+		if err := s.engine.Policy().CanSpendForDomains(ch.PayeePub, req.Domains, ch.AmountSats); err != nil {
+			return nil, err
 		}
 	}
-	if w := s.watchdog(); w != nil {
-		w.RecordSpendOutcome(nil)
+	payHdr, _, payErr := discovery.BuildStandaloneHubPayment(ctx, s.mem.Chain(), ch.PayeePub, ch.DerivPrefix, "market_subscription:"+shard, ch.AmountSats)
+	if payErr != nil {
+		s.recordWatchdogSpend(payErr)
+		return nil, payErr
 	}
-	return &sub, nil
+	paidResp, err := doPost(payHdr)
+	if err != nil {
+		s.recordWatchdogSpend(err)
+		return nil, err
+	}
+	return paidResp, nil
+}
+
+func decodeSubscribeResponse(bodyBytes []byte) (subscribeHTTPResponse, error) {
+	var out subscribeHTTPResponse
+	if err := json.Unmarshal(bodyBytes, &out); err != nil {
+		return subscribeHTTPResponse{}, fmt.Errorf("market: decode subscribe response: %w", err)
+	}
+	if !out.OK || out.SubID == "" || out.FeedURL == "" {
+		return subscribeHTTPResponse{}, errors.New("market: incomplete subscribe response")
+	}
+	return out, nil
+}
+
+func verifySubscribeReceipt(dr *DealReceipt, reqSellerPub string) ([]byte, string, error) {
+	sellerPub := strings.ToLower(strings.TrimSpace(reqSellerPub))
+	if dr == nil {
+		return nil, sellerPub, nil
+	}
+	if vr := VerifyDealReceipt(*dr, false); !vr.OK {
+		return nil, "", fmt.Errorf("market: invalid seller subscription deal receipt: %s", vr.Error)
+	}
+	if sellerPub == "" {
+		sellerPub = strings.ToLower(strings.TrimSpace(dr.SellerPub))
+	}
+	receiptJSON, _ := json.Marshal(dr)
+	return receiptJSON, sellerPub, nil
+}
+
+func (s *SubscriptionSupervisor) recordWatchdogSpend(err error) {
+	if w := s.watchdog(); w != nil {
+		w.RecordSpendOutcome(err)
+	}
+}
+
+func (s *SubscriptionSupervisor) recordSubscriptionSpend(paidSats uint64) {
+	if s.engine.Policy() != nil {
+		s.engine.Policy().RecordSpend(paidSats)
+	} else if _, sErr := s.mem.DB().AddDailySpend("market_daily_spend", paidSats); sErr != nil {
+		log.Printf("market: record subscription spend failed: %v", sErr)
+	}
+	s.recordWatchdogSpend(nil)
 }
 
 func (s *SubscriptionSupervisor) watchdog() *autonomy.Watchdog {
@@ -472,9 +502,6 @@ func (w *gradeSFeedWorker) String() string {
 }
 
 func (w *gradeSFeedWorker) Serve(ctx context.Context) error {
-	defer func() {
-		// Remove active registration when terminating permanently.
-	}()
 	db := w.parent.mem.DB()
 	// Always reload latest cursor & active status from SQLite before connecting (handles restart/sleep!).
 	latest, err := db.GetShardSubscription(w.sub.SubID)
@@ -482,15 +509,25 @@ func (w *gradeSFeedWorker) Serve(ctx context.Context) error {
 		return err
 	}
 	if latest == nil || !latest.Active || latest.Slashed || (latest.ExpiresAt > 0 && time.Now().Unix() >= latest.ExpiresAt) {
-		if latest != nil && latest.Active && latest.ExpiresAt > 0 && time.Now().Unix() >= latest.ExpiresAt {
-			if rErr := db.RevokeShardSubscription(latest.SubID); rErr != nil {
-				log.Printf("market: revoke expired subscription %s: %v", latest.SubID, rErr)
-			}
-		}
-		w.parent.removeEntry(w.sub.SubID)
+		w.revokeAndDetachIfExpired(db, latest)
 		return suture.ErrDoNotRestart
 	}
 	sub := *latest
+	streamCfg := w.buildStreamConfig(ctx, db, sub)
+	runErr := w.parent.engine.StreamShardSubscription(ctx, streamCfg, nil)
+	return w.handleStreamExit(ctx, db, sub, runErr)
+}
+
+func (w *gradeSFeedWorker) revokeAndDetachIfExpired(db *store.DB, latest *store.ShardSubscription) {
+	if latest != nil && latest.Active && latest.ExpiresAt > 0 && time.Now().Unix() >= latest.ExpiresAt {
+		if rErr := db.RevokeShardSubscription(latest.SubID); rErr != nil {
+			log.Printf("market: revoke expired subscription %s: %v", latest.SubID, rErr)
+		}
+	}
+	w.parent.removeEntry(w.sub.SubID)
+}
+
+func (w *gradeSFeedWorker) buildStreamConfig(ctx context.Context, db *store.DB, sub store.ShardSubscription) SubscriptionStreamConfig {
 	var dr *DealReceipt
 	if len(sub.DealReceiptJSON) > 0 {
 		var parsed DealReceipt
@@ -498,13 +535,11 @@ func (w *gradeSFeedWorker) Serve(ctx context.Context) error {
 			dr = &parsed
 		}
 	}
-
 	targetShard := strings.TrimSpace(sub.TargetShard)
 	if targetShard == "" {
 		targetShard = "sub-" + sub.Shard
 	}
-
-	streamCfg := SubscriptionStreamConfig{
+	return SubscriptionStreamConfig{
 		FeedURL:         sub.FeedURL,
 		Shard:           sub.Shard,
 		SubID:           sub.SubID,
@@ -527,27 +562,29 @@ func (w *gradeSFeedWorker) Serve(ctx context.Context) error {
 			}
 		},
 		CanSlash: func() bool {
-			if wd := w.parent.watchdog(); wd != nil && wd.AllowAutonomousSpend() != nil {
-				return false
-			}
-			return true
+			wd := w.parent.watchdog()
+			return wd == nil || wd.AllowAutonomousSpend() == nil
 		},
 		OnSlash: func(sellerPub, reason string) {
-			w.parent.slashesTotal.Add(1)
-			if sErr := db.MarkSubscriptionSlashed(sub.SubID); sErr != nil {
-				log.Printf("market: mark subscription slashed %s: %v", sub.SubID, sErr)
-			}
-			if wd := w.parent.watchdog(); wd != nil {
-				wd.RecordSlash(sellerPub, reason)
-			}
-			if w.parent.cfg.OnUpdate != nil {
-				w.parent.cfg.OnUpdate("subscription_slashed", sub.SubID)
-			}
+			w.onFeedSlashed(db, sub.SubID, sellerPub, reason)
 		},
 	}
+}
 
-	runErr := w.parent.engine.StreamShardSubscription(ctx, streamCfg, nil)
+func (w *gradeSFeedWorker) onFeedSlashed(db *store.DB, subID, sellerPub, reason string) {
+	w.parent.slashesTotal.Add(1)
+	if sErr := db.MarkSubscriptionSlashed(subID); sErr != nil {
+		log.Printf("market: mark subscription slashed %s: %v", subID, sErr)
+	}
+	if wd := w.parent.watchdog(); wd != nil {
+		wd.RecordSlash(sellerPub, reason)
+	}
+	if w.parent.cfg.OnUpdate != nil {
+		w.parent.cfg.OnUpdate("subscription_slashed", subID)
+	}
+}
 
+func (w *gradeSFeedWorker) handleStreamExit(ctx context.Context, db *store.DB, sub store.ShardSubscription, runErr error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -577,112 +614,118 @@ func (w *gradeSFeedWorker) handleEvent(ctx context.Context, sub store.ShardSubsc
 	db := w.parent.mem.DB()
 	switch evName {
 	case "fragment_distilled":
-		var ev struct {
-			Shard       string    `json:"shard"`
-			Seq         int64     `json:"seq"`
-			Text        string    `json:"text"`
-			HDP         string    `json:"hdp"`
-			Leaf        string    `json:"leaf"`
-			OntologyID  string    `json:"ontologyId"`
-			EdgesRoot   string    `json:"edgesRoot"`
-			NMU         *nmu.Spec `json:"nmu"`
-			UsageRights string    `json:"usageRights"`
-			CreatedAt   int64     `json:"createdAt"`
+		return w.handleDistilledFeedEvent(ctx, db, sub, targetShard, raw)
+	case "fragment_superseded":
+		return w.handleSupersededFeedEvent(ctx, db, sub, targetShard, raw)
+	}
+	return true
+}
+
+func (w *gradeSFeedWorker) handleDistilledFeedEvent(ctx context.Context, db *store.DB, sub store.ShardSubscription, targetShard string, raw []byte) bool {
+	var ev struct {
+		Shard       string    `json:"shard"`
+		Seq         int64     `json:"seq"`
+		Text        string    `json:"text"`
+		HDP         string    `json:"hdp"`
+		Leaf        string    `json:"leaf"`
+		OntologyID  string    `json:"ontologyId"`
+		EdgesRoot   string    `json:"edgesRoot"`
+		NMU         *nmu.Spec `json:"nmu"`
+		UsageRights string    `json:"usageRights"`
+		CreatedAt   int64     `json:"createdAt"`
+	}
+	if json.Unmarshal(raw, &ev) != nil || strings.TrimSpace(ev.Text) == "" || ev.Seq <= 0 {
+		return false
+	}
+	var existingLocalSeq int64
+	if found, _ := db.GetJSON(w.seqMapKey(sub.SubID, ev.Seq), &existingLocalSeq); found && existingLocalSeq > 0 {
+		if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
+			log.Printf("market: update subscription cursor %s dup seq=%d: %v", sub.SubID, ev.Seq, uErr)
 		}
-		if json.Unmarshal(raw, &ev) != nil || strings.TrimSpace(ev.Text) == "" || ev.Seq <= 0 {
+		return true
+	}
+	if sr := distill.Scrub(ev.Text); sr.Verdict == distill.ScrubBlocked {
+		if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
+			log.Printf("market: update subscription cursor %s scrubbed seq=%d: %v", sub.SubID, ev.Seq, uErr)
 			return false
 		}
-		// Deduplicate across reconnect/restart via persisted sourceSeq -> localSeq mapping.
-		var existingLocalSeq int64
-		if found, _ := db.GetJSON(w.seqMapKey(sub.SubID, ev.Seq), &existingLocalSeq); found && existingLocalSeq > 0 {
-			if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
-				log.Printf("market: update subscription cursor %s dup seq=%d: %v", sub.SubID, ev.Seq, uErr)
-			}
-			return true
+		return true
+	}
+	rights := strings.TrimSpace(ev.UsageRights)
+	if rights == "" {
+		rights = sub.UsageRights
+	}
+	if rights == "" {
+		rights = string(nmu.RightsInferenceOnly)
+	}
+	res, err := w.parent.mem.Remember(ctx, memory.RememberInput{
+		Shard:       targetShard,
+		Text:        ev.Text,
+		Source:      "grade-s-feed:" + sub.SubID,
+		Tainted:     true,
+		Ontology:    ev.OntologyID,
+		NMU:         ev.NMU,
+		UsageRights: rights,
+		Extra: map[string]string{
+			"source_sub":   sub.SubID,
+			"seller_pub":   sub.SellerPub,
+			"source_shard": ev.Shard,
+			"source_seq":   strconv.FormatInt(ev.Seq, 10),
+			"source_leaf":  ev.Leaf,
+		},
+	})
+	if err != nil {
+		return false
+	}
+	if sErr := db.SetJSON(w.seqMapKey(sub.SubID, ev.Seq), res.Seq); sErr != nil {
+		log.Printf("market: persist seqMap %s seq=%d: %v", sub.SubID, ev.Seq, sErr)
+	}
+	if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
+		log.Printf("market: update subscription cursor %s seq=%d: %v", sub.SubID, ev.Seq, uErr)
+	}
+	w.parent.eventsTotal.Add(1)
+	if w.parent.cfg.OnUpdate != nil {
+		w.parent.cfg.OnUpdate("subscription_fragment", sub.SubID)
+	}
+	return true
+}
+
+func (w *gradeSFeedWorker) handleSupersededFeedEvent(ctx context.Context, db *store.DB, sub store.ShardSubscription, targetShard string, raw []byte) bool {
+	var ev memory.SupersessionEvent
+	if json.Unmarshal(raw, &ev) != nil || ev.SupersededSeq <= 0 {
+		return false
+	}
+	var targetLocalSeq int64
+	if found, _ := db.GetJSON(w.seqMapKey(sub.SubID, ev.SupersededSeq), &targetLocalSeq); found && targetLocalSeq > 0 {
+		reason := strings.TrimSpace(ev.Reason)
+		if reason == "" {
+			reason = fmt.Sprintf("superseded by seller seq #%d", ev.NewSeq)
 		}
-		if sr := distill.Scrub(ev.Text); sr.Verdict == distill.ScrubBlocked {
-			if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
-				log.Printf("market: update subscription cursor %s scrubbed seq=%d: %v", sub.SubID, ev.Seq, uErr)
-				return false
-			}
-			return true
-		}
-		rights := strings.TrimSpace(ev.UsageRights)
-		if rights == "" {
-			rights = sub.UsageRights
-		}
-		if rights == "" {
-			rights = string(nmu.RightsInferenceOnly)
-		}
-		res, err := w.parent.mem.Remember(ctx, memory.RememberInput{
+		if _, err := w.parent.mem.Remember(ctx, memory.RememberInput{
 			Shard:       targetShard,
-			Text:        ev.Text,
-			Source:      "grade-s-feed:" + sub.SubID,
+			Text:        fmt.Sprintf("[Grade S supersession notice] source %s#%d superseded (%s)", ev.Shard, ev.SupersededSeq, reason),
+			Source:      "grade-s-supersession:" + sub.SubID,
+			Supersedes:  targetLocalSeq,
 			Tainted:     true,
 			Ontology:    ev.OntologyID,
-			NMU:         ev.NMU,
-			UsageRights: rights,
+			UsageRights: sub.UsageRights,
 			Extra: map[string]string{
-				"source_sub":   sub.SubID,
-				"seller_pub":   sub.SellerPub,
-				"source_shard": ev.Shard,
-				"source_seq":   strconv.FormatInt(ev.Seq, 10),
-				"source_leaf":  ev.Leaf,
+				"source_sub":     sub.SubID,
+				"superseded_seq": strconv.FormatInt(ev.SupersededSeq, 10),
+				"new_seq":        strconv.FormatInt(ev.NewSeq, 10),
 			},
-		})
-		if err != nil {
+		}); err != nil {
 			return false
 		}
-		if sErr := db.SetJSON(w.seqMapKey(sub.SubID, ev.Seq), res.Seq); sErr != nil {
-			log.Printf("market: persist seqMap %s seq=%d: %v", sub.SubID, ev.Seq, sErr)
+	}
+	if ev.NewSeq > 0 {
+		if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.NewSeq, time.Now().Unix()); uErr != nil {
+			log.Printf("market: update subscription cursor %s supersession seq=%d: %v", sub.SubID, ev.NewSeq, uErr)
 		}
-		if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
-			log.Printf("market: update subscription cursor %s seq=%d: %v", sub.SubID, ev.Seq, uErr)
-		}
-		w.parent.eventsTotal.Add(1)
-		if w.parent.cfg.OnUpdate != nil {
-			w.parent.cfg.OnUpdate("subscription_fragment", sub.SubID)
-		}
-		return true
-
-	case "fragment_superseded":
-		var ev memory.SupersessionEvent
-		if json.Unmarshal(raw, &ev) != nil || ev.SupersededSeq <= 0 {
-			return false
-		}
-		var targetLocalSeq int64
-		if found, _ := db.GetJSON(w.seqMapKey(sub.SubID, ev.SupersededSeq), &targetLocalSeq); found && targetLocalSeq > 0 {
-			reason := strings.TrimSpace(ev.Reason)
-			if reason == "" {
-				reason = fmt.Sprintf("superseded by seller seq #%d", ev.NewSeq)
-			}
-			if _, err := w.parent.mem.Remember(ctx, memory.RememberInput{
-				Shard:       targetShard,
-				Text:        fmt.Sprintf("[Grade S supersession notice] source %s#%d superseded (%s)", ev.Shard, ev.SupersededSeq, reason),
-				Source:      "grade-s-supersession:" + sub.SubID,
-				Supersedes:  targetLocalSeq,
-				Tainted:     true,
-				Ontology:    ev.OntologyID,
-				UsageRights: sub.UsageRights,
-				Extra: map[string]string{
-					"source_sub":     sub.SubID,
-					"superseded_seq": strconv.FormatInt(ev.SupersededSeq, 10),
-					"new_seq":        strconv.FormatInt(ev.NewSeq, 10),
-				},
-			}); err != nil {
-				return false
-			}
-		}
-		if ev.NewSeq > 0 {
-			if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.NewSeq, time.Now().Unix()); uErr != nil {
-				log.Printf("market: update subscription cursor %s supersession seq=%d: %v", sub.SubID, ev.NewSeq, uErr)
-			}
-		}
-		w.parent.eventsTotal.Add(1)
-		if w.parent.cfg.OnUpdate != nil {
-			w.parent.cfg.OnUpdate("subscription_superseded", sub.SubID)
-		}
-		return true
+	}
+	w.parent.eventsTotal.Add(1)
+	if w.parent.cfg.OnUpdate != nil {
+		w.parent.cfg.OnUpdate("subscription_superseded", sub.SubID)
 	}
 	return true
 }

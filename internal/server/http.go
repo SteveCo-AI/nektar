@@ -132,6 +132,56 @@ type App struct {
 	workflowAliveFn func() bool
 }
 
+func resolveAppHTTPClient(mem *memory.Service, cfg Config) *http.Client {
+	if cfg.HTTPClient != nil {
+		return cfg.HTTPClient
+	}
+	netName := "memory"
+	if mem != nil && mem.Chain() != nil && mem.Chain().Network() != "" {
+		netName = mem.Chain().Network()
+	}
+	return core.SafeHTTPClientForNetwork(netName, 60*time.Second)
+}
+
+func (a *App) attachMemoryEventBridge(mem *memory.Service) {
+	if mem == nil {
+		return
+	}
+	mem.SetOnSupersede(func(ev memory.SupersessionEvent) {
+		a.BroadcastShardFeedEvent(ev.Shard, "fragment_superseded", ev)
+	})
+	bus := mem.EventBus()
+	if bus == nil {
+		return
+	}
+	a.goBackground(func(bCtx context.Context) {
+		sub := bus.Subscribe([]string{"shard:*", "deal:*"}, 64)
+		defer sub.Close()
+		for {
+			select {
+			case <-bCtx.Done():
+				return
+			case ev, ok := <-sub.Events():
+				if !ok {
+					return
+				}
+				kind := ev.Kind
+				if kind == "" {
+					kind = "memory_updated"
+				}
+				a.BroadcastDashboardEvent(kind)
+			case _, ok := <-sub.Wake():
+				if !ok {
+					return
+				}
+				if sub.TakeGap() {
+					a.BroadcastDashboardEvent("memory_updated")
+				}
+			}
+		}
+	})
+}
+
 // NewApp wires MCP Streamable HTTP, Unified Tools API, REST API, A2A Agent Card + JSON-RPC,
 // L0 LLM Proxy, BRC-105/402 payment claims, Svelte 5 Dashboard (/state + /events + /pair), Hub, and Workflows.
 func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
@@ -141,14 +191,7 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 	if cfg.AnthropicUpstream == "" {
 		cfg.AnthropicUpstream = "https://api.anthropic.com"
 	}
-	hc := cfg.HTTPClient
-	if hc == nil {
-		netName := "memory"
-		if mem != nil && mem.Chain() != nil && mem.Chain().Network() != "" {
-			netName = mem.Chain().Network()
-		}
-		hc = core.SafeHTTPClientForNetwork(netName, 60*time.Second)
-	}
+	hc := resolveAppHTTPClient(mem, cfg)
 	disc := cfg.Discovery
 	if disc == nil && cfg.Broker != nil {
 		disc = cfg.Broker.Discovery()
@@ -209,39 +252,7 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 			app.BroadcastDashboardPayload(event, &evCopy)
 		})
 	}
-	if mem != nil {
-		mem.SetOnSupersede(func(ev memory.SupersessionEvent) {
-			app.BroadcastShardFeedEvent(ev.Shard, "fragment_superseded", ev)
-		})
-		if bus := mem.EventBus(); bus != nil {
-			app.goBackground(func(bCtx context.Context) {
-				sub := bus.Subscribe([]string{"shard:*", "deal:*"}, 64)
-				defer sub.Close()
-				for {
-					select {
-					case <-bCtx.Done():
-						return
-					case ev, ok := <-sub.Events():
-						if !ok {
-							return
-						}
-						kind := ev.Kind
-						if kind == "" {
-							kind = "memory_updated"
-						}
-						app.BroadcastDashboardEvent(kind)
-					case _, ok := <-sub.Wake():
-						if !ok {
-							return
-						}
-						if sub.TakeGap() {
-							app.BroadcastDashboardEvent("memory_updated")
-						}
-					}
-				}
-			})
-		}
-	}
+	app.attachMemoryEventBridge(mem)
 	app.handler = app.buildMux()
 	return app, nil
 }
@@ -362,10 +373,10 @@ func (a *App) BroadcastDashboardPayload(kind string, tape *market.MarketTapeEven
 
 // BuildStatus computes the live node status payload shared by MCP, REST, and CLI.
 func BuildStatus(ctx context.Context, mem *memory.Service, mkt *market.Engine) map[string]any {
-	shards, _ := mem.ListUserShards()
+	shards, _ := mem.ListUserShards() //nolint:contextcheck // memory.Service.ListUserShards has no context parameter
 	addr, _ := mem.Chain().FundAddress()
 	h, _ := mem.Chain().Height(ctx)
-	deals, _ := mem.DB().ListDeals(50)
+	deals, _ := mem.DB().ListDeals(50) //nolint:contextcheck // store.DB.ListDeals has no context parameter
 	var engDeals []market.DealState
 	if mkt != nil {
 		engDeals = mkt.ListDeals()
@@ -378,21 +389,35 @@ func BuildStatus(ctx context.Context, mem *memory.Service, mkt *market.Engine) m
 		"height":      h,
 		"identityPub": mem.Chain().IdentityPubHex(),
 		"fundAddress": addr,
-		"balanceSats": mem.Chain().BalanceSats(),
-		"utxos":       mem.Chain().UTXOCount(),
+		"balanceSats": mem.Chain().BalanceSats(), //nolint:contextcheck // chain.Port.BalanceSats has no context parameter
+		"utxos":       mem.Chain().UTXOCount(),   //nolint:contextcheck // chain.Port.UTXOCount has no context parameter
 		"spendGuard": map[string]any{
 			"spentToday": spentToday,
 			"maxPerDay":  maxDay,
 			"maxFee":     maxFee,
 			"txCount":    txCount,
 		},
-		"policyHash": mem.PolicyCommit().Hash,
+		"policyHash": mem.PolicyCommit().Hash, //nolint:contextcheck // memory.Service.PolicyCommit has no context parameter
 		"shards":     shards,
 		"contracts":  contracts.ListArtifacts(),
 		"deals":      deals,
 		"liveDeals":  engDeals,
 		"truthNote":  reasoning.TruthNote,
 	}
+}
+
+func resolveForwardedHost(r *http.Request) string {
+	xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if xfHost == "" {
+		return ""
+	}
+	if first, _, ok := strings.Cut(xfHost, ","); ok {
+		xfHost = strings.TrimSpace(first)
+	}
+	if isValidHostHeader(xfHost) {
+		return xfHost
+	}
+	return ""
 }
 
 func requestBaseURL(r *http.Request) string {
@@ -405,14 +430,8 @@ func requestBaseURL(r *http.Request) string {
 		if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
 			scheme = "https"
 		}
-		if xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfHost != "" {
-			// Take first hop if comma-separated and validate strictly before trusting.
-			if first, _, ok := strings.Cut(xfHost, ","); ok {
-				xfHost = strings.TrimSpace(first)
-			}
-			if isValidHostHeader(xfHost) {
-				host = xfHost
-			}
+		if xfHost := resolveForwardedHost(r); xfHost != "" {
+			host = xfHost
 		}
 	}
 	if !isValidHostHeader(host) {

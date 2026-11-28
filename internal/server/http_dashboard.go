@@ -26,129 +26,42 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 	if a.mem != nil && a.mem.EventBus() != nil {
 		busSeq = a.mem.EventBus().Seq()
 	}
-	hasWF := a.workflowClient() != nil
-	sKey := stateCacheKey{baseURL: baseURL, busSeq: busSeq, hasWF: hasWF}
+	sKey := stateCacheKey{baseURL: baseURL, busSeq: busSeq, hasWF: a.workflowClient() != nil}
 	if cached, ok := a.stateCache.Get(sKey); ok {
 		return cached
 	}
-	addr, _ := a.mem.Chain().FundAddress()
-	balBreakdown, _ := a.mem.Chain().Balance(ctx)
-	bal := balBreakdown.SpendableSats
-	utxos := balBreakdown.SpendableCount
-	feeRate := a.mem.Chain().FeeRateSatPerKB(ctx)
-	shards, _ := a.mem.ListUserShards()
-	totalRecs, anchoredRecs, _ := a.mem.DB().CountFragments()
-	unproven := totalRecs - anchoredRecs
-	coverage := 0.0
-	if totalRecs > 0 {
-		coverage = float64(anchoredRecs) / float64(totalRecs)
-	}
-
-	rcps, _ := a.mem.DB().ListReceipts(50)
-	deals, _ := a.mem.DB().ListDeals(100)
-	listings, _ := a.mem.DB().ListSellListings()
-	policies, _ := a.mem.DB().ListOperatorPolicies()
-	pendingApprs, _ := a.mem.DB().ListPendingApprovals()
 
 	cutoff24h := time.Now().Add(-24 * time.Hour).Unix()
+	shards, _ := a.mem.ListUserShards()                //nolint:contextcheck // memory.Service.ListUserShards has no context parameter
+	totalRecs, anchoredRecs, _ := a.mem.DB().CountFragments() //nolint:contextcheck // store.DB has no context parameter
+	rcps, _ := a.mem.DB().ListReceipts(50)             //nolint:contextcheck // store.DB has no context parameter
+	deals, _ := a.mem.DB().ListDeals(100)              //nolint:contextcheck // store.DB has no context parameter
+	listings, _ := a.mem.DB().ListSellListings()       //nolint:contextcheck // store.DB has no context parameter
+	policies, _ := a.mem.DB().ListOperatorPolicies()   //nolint:contextcheck // store.DB has no context parameter
+	pendingApprs, _ := a.mem.DB().ListPendingApprovals() //nolint:contextcheck // store.DB has no context parameter
+
 	rcpSec := a.buildDashboardReceipts(ctx, rcps, deals, cutoff24h)
-	dailySpent, _ := a.mem.DB().DailySpend("market_daily_spend")
-	spent := rcpSec.spent
-	if dailySpent > spent {
-		spent = dailySpent
-	}
-
 	polSec := a.buildDashboardPolicies(policies)
-	var activeVault map[string]any
-	if vRec, _, vErr := market.LoadActiveVault(a.mem.DB()); vErr == nil && vRec != nil && vRec.Satoshis > 0 {
-		activeVault = map[string]any{
-			"txid":            vRec.TxID,
-			"sats":            vRec.Satoshis,
-			"maxPerSpendSats": vRec.State.PerTxCap,
-			"paused":          vRec.State.Paused,
-		}
-	}
-
 	netSec := a.buildDashboardMarketAndNet(ctx, listings)
 	autoSec := a.buildDashboardAutomation(ctx, deals, listings, pendingApprs)
 	econSec := a.buildDashboardAutonomous(ctx, cutoff24h)
+	treasury, bal := a.buildDashboardTreasury(ctx, rcpSec, polSec)
 
-	steps := []map[string]any{
-		{"name": "memory seeded", "done": totalRecs > 0},
-		{"name": "receipt issued", "done": len(rcps) > 0},
-		{"name": "wallet funded", "done": bal > 0},
-		{"name": "policy approved", "done": polSec.hasActivePolicy},
-		{"name": "network joined", "done": len(netSec.activeHostURLs) > 0},
-	}
-	doneCount := 0
-	nextStep := "trade & earn"
-	for _, st := range steps {
-		if st["done"].(bool) {
-			doneCount++
-		} else if nextStep == "trade & earn" {
-			nextStep = st["name"].(string)
-		}
-	}
-
-	var adminURL any = nil
-	if u := a.workflowAdminURL(); u != "" {
-		adminURL = u
-	}
-	var pushURL any = nil
-	if a.broker != nil && a.broker.PublicURL() != "" {
-		pushURL = a.broker.PublicURL()
-	}
-
-	feedRows := a.buildDashboardFeed()
 	repos, _ := a.mem.ListRepos(ctx)
 	if repos == nil {
 		repos = []memory.RepoSummary{}
 	}
-
-	// Jev open-weight semantic matcher status (if attached).
-	var aiStatus map[string]any
-	if a.broker != nil {
-		mm := a.broker.MatcherMetrics()
-		aiStatus = map[string]any{
-			"enabled":      mm.Enabled,
-			"mode":         mm.DefaultMode,
-			"requests":     mm.Requests,
-			"rejections":   mm.Rejections,
-			"escalations":  mm.Escalations,
-			"fallbacks":    mm.Fallbacks,
-			"errors":       mm.Errors,
-			"avgLatencyMs": mm.AvgLatencyMs,
-		}
-		if mm.ClientHealth != nil {
-			aiStatus["endpoint"] = mm.ClientHealth.Endpoint
-			aiStatus["model"] = mm.ClientHealth.Model
-			aiStatus["circuitOpen"] = mm.ClientHealth.CircuitOpen
-		}
+	var adminURL any
+	if u := a.workflowAdminURL(); u != "" {
+		adminURL = u
 	}
-
-	var hubState map[string]any
-	if a.cfg.Hub != nil && a.cfg.Hub.Store() != nil {
-		fs := a.cfg.Hub.FeeSchedule()
-		earn, _ := a.cfg.Hub.Store().FeeEarningsSummary(cutoff24h)
-		hubState = map[string]any{
-			"role":             fs.Role,
-			"preset":           fs.Preset,
-			"payeeIdentityKey": a.cfg.Hub.PayeeIdentityKey(),
-			"fees":             fs,
-			"earnings":         earn,
-		}
+	var pushURL any
+	if a.broker != nil && a.broker.PublicURL() != "" {
+		pushURL = a.broker.PublicURL()
 	}
-
-	custody := "embedded"
-	if a.mem.Chain().WalletMode() == "client" {
-		custody = "bsv-desktop"
-	}
-	assetBaskets := a.mem.Chain().ListAssetBaskets(ctx)
-	var basketLockedSats uint64
-	var basketItems int
-	for _, b := range assetBaskets {
-		basketLockedSats += b.TotalSats
-		basketItems += b.Count
+	coverage := 0.0
+	if totalRecs > 0 {
+		coverage = float64(anchoredRecs) / float64(totalRecs)
 	}
 
 	out := map[string]any{
@@ -156,39 +69,9 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 		"model":     "nektar/v0.1-go",
 		"pub":       shortStr(a.mem.Chain().IdentityPubHex(), 20),
 		"uptimeSec": int64(time.Since(a.startedAt).Seconds()),
-		"hub":       hubState,
-		"loop": map[string]any{
-			"steps":    steps,
-			"done":     doneCount,
-			"frontier": fmt.Sprintf("%d/%d", doneCount, len(steps)),
-			"next":     nextStep,
-		},
-		"treasury": map[string]any{
-			"address":          addr,
-			"identityPub":      a.mem.Chain().IdentityPubHex(),
-			"sats":             bal,
-			"confirmedSats":    balBreakdown.ConfirmedSats,
-			"unprovenSats":     balBreakdown.UnprovenSats,
-			"reservedSats":     balBreakdown.ReservedSats,
-			"spent":            spent,
-			"spent24h":         rcpSec.spent24h,
-			"dailySpent":       dailySpent,
-			"dailyCapSats":     polSec.dailyCapSats,
-			"perDealCapSats":   polSec.perDealCapSats,
-			"vault":            activeVault,
-			"utxos":            utxos,
-			"fuelUtxos":        balBreakdown.FuelCount,
-			"reserveUtxos":     balBreakdown.ReserveCount,
-			"defaultUtxos":     balBreakdown.DefaultCount,
-			"walletMode":       a.mem.Chain().WalletMode(),
-			"custody":          custody,
-			"baskets":          assetBaskets,
-			"basketItems":      basketItems,
-			"basketLockedSats": basketLockedSats,
-			"feeRateSatPerKB":  feeRate,
-			"funded":           bal > 0 || custody == "bsv-desktop",
-			"payments":         "BRC-100 + BRC-29 + AtomicBEEF",
-		},
+		"hub":       a.buildDashboardHubState(cutoff24h), //nolint:contextcheck // hub.Store has no context parameter
+		"loop":      buildDashboardLoop(totalRecs, len(rcps), bal, polSec.hasActivePolicy, len(netSec.activeHostURLs)),
+		"treasury":  treasury,
 		"receipts": map[string]any{
 			"count":     len(rcps),
 			"earned":    rcpSec.earned,
@@ -201,13 +84,13 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 			"repos":    len(repos),
 			"records":  totalRecs,
 			"anchored": anchoredRecs,
-			"unproven": unproven,
+			"unproven": totalRecs - anchoredRecs,
 			"coverage": coverage,
 			"prover":   "SPV + Rúnar + Mangle",
 		},
 		"repos":       repos,
-		"feed":        feedRows,
-		"ai":          aiStatus,
+		"feed":        a.buildDashboardFeed(), //nolint:contextcheck // store.DB has no context parameter
+		"ai":          a.buildDashboardAIStatus(),
 		"economics":   econSec.economics,
 		"reputation":  econSec.reputation,
 		"distill":     econSec.distill,
@@ -257,6 +140,125 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 	return out
 }
 
+func (a *App) buildDashboardTreasury(ctx context.Context, rcpSec dashboardReceiptsSection, polSec dashboardPoliciesSection) (map[string]any, uint64) {
+	addr, _ := a.mem.Chain().FundAddress()
+	balBreakdown, _ := a.mem.Chain().Balance(ctx)
+	bal := balBreakdown.SpendableSats
+	feeRate := a.mem.Chain().FeeRateSatPerKB(ctx)
+	dailySpent, _ := a.mem.DB().DailySpend("market_daily_spend") //nolint:contextcheck // store.DB.DailySpend has no context parameter
+	spent := max(rcpSec.spent, dailySpent)
+
+	var activeVault map[string]any
+	if vRec, _, vErr := market.LoadActiveVault(a.mem.DB()); vErr == nil && vRec != nil && vRec.Satoshis > 0 { //nolint:contextcheck // market.LoadActiveVault has no context parameter
+		activeVault = map[string]any{
+			"txid":            vRec.TxID,
+			"sats":            vRec.Satoshis,
+			"maxPerSpendSats": vRec.State.PerTxCap,
+			"paused":          vRec.State.Paused,
+		}
+	}
+	custody := "embedded"
+	if a.mem.Chain().WalletMode() == "client" {
+		custody = "bsv-desktop"
+	}
+	assetBaskets := a.mem.Chain().ListAssetBaskets(ctx)
+	var basketLockedSats uint64
+	var basketItems int
+	for _, b := range assetBaskets {
+		basketLockedSats += b.TotalSats
+		basketItems += b.Count
+	}
+	return map[string]any{
+		"address":          addr,
+		"identityPub":      a.mem.Chain().IdentityPubHex(),
+		"sats":             bal,
+		"confirmedSats":    balBreakdown.ConfirmedSats,
+		"unprovenSats":     balBreakdown.UnprovenSats,
+		"reservedSats":     balBreakdown.ReservedSats,
+		"spent":            spent,
+		"spent24h":         rcpSec.spent24h,
+		"dailySpent":       dailySpent,
+		"dailyCapSats":     polSec.dailyCapSats,
+		"perDealCapSats":   polSec.perDealCapSats,
+		"vault":            activeVault,
+		"utxos":            balBreakdown.SpendableCount,
+		"fuelUtxos":        balBreakdown.FuelCount,
+		"reserveUtxos":     balBreakdown.ReserveCount,
+		"defaultUtxos":     balBreakdown.DefaultCount,
+		"walletMode":       a.mem.Chain().WalletMode(),
+		"custody":          custody,
+		"baskets":          assetBaskets,
+		"basketItems":      basketItems,
+		"basketLockedSats": basketLockedSats,
+		"feeRateSatPerKB":  feeRate,
+		"funded":           bal > 0 || custody == "bsv-desktop",
+		"payments":         "BRC-100 + BRC-29 + AtomicBEEF",
+	}, bal
+}
+
+func buildDashboardLoop(totalRecs, rcpCount int, bal uint64, hasActivePolicy bool, activeHostCount int) map[string]any {
+	steps := []map[string]any{
+		{"name": "memory seeded", "done": totalRecs > 0},
+		{"name": "receipt issued", "done": rcpCount > 0},
+		{"name": "wallet funded", "done": bal > 0},
+		{"name": "policy approved", "done": hasActivePolicy},
+		{"name": "network joined", "done": activeHostCount > 0},
+	}
+	doneCount := 0
+	nextStep := "trade & earn"
+	for _, st := range steps {
+		if st["done"].(bool) {
+			doneCount++
+		} else if nextStep == "trade & earn" {
+			nextStep = st["name"].(string)
+		}
+	}
+	return map[string]any{
+		"steps":    steps,
+		"done":     doneCount,
+		"frontier": fmt.Sprintf("%d/%d", doneCount, len(steps)),
+		"next":     nextStep,
+	}
+}
+
+func (a *App) buildDashboardAIStatus() map[string]any {
+	if a.broker == nil {
+		return nil
+	}
+	mm := a.broker.MatcherMetrics()
+	aiStatus := map[string]any{
+		"enabled":      mm.Enabled,
+		"mode":         mm.DefaultMode,
+		"requests":     mm.Requests,
+		"rejections":   mm.Rejections,
+		"escalations":  mm.Escalations,
+		"fallbacks":    mm.Fallbacks,
+		"errors":       mm.Errors,
+		"avgLatencyMs": mm.AvgLatencyMs,
+	}
+	if mm.ClientHealth != nil {
+		aiStatus["endpoint"] = mm.ClientHealth.Endpoint
+		aiStatus["model"] = mm.ClientHealth.Model
+		aiStatus["circuitOpen"] = mm.ClientHealth.CircuitOpen
+	}
+	return aiStatus
+}
+
+func (a *App) buildDashboardHubState(cutoff24h int64) map[string]any {
+	if a.cfg.Hub == nil || a.cfg.Hub.Store() == nil {
+		return nil
+	}
+	fs := a.cfg.Hub.FeeSchedule()
+	earn, _ := a.cfg.Hub.Store().FeeEarningsSummary(cutoff24h)
+	return map[string]any{
+		"role":             fs.Role,
+		"preset":           fs.Preset,
+		"payeeIdentityKey": a.cfg.Hub.PayeeIdentityKey(),
+		"fees":             fs,
+		"earnings":         earn,
+	}
+}
+
 // buildDashboardAutonomy exposes live Watchdog (NTP clock-skew + circuit breaker) and Grade S subscription supervision status.
 func (a *App) buildDashboardAutonomy() map[string]any {
 	out := map[string]any{}
@@ -284,11 +286,12 @@ func (a *App) buildDashboardFeed() []map[string]any {
 	for _, f := range recentFrags {
 		encrypted := f.BorgGroup != "" || f.LatticeEpoch > 0
 		txt := ""
-		if f.BorgGroup != "" {
+		switch {
+		case f.BorgGroup != "":
 			txt = fmt.Sprintf("[encrypted · borg:%s · epoch %d]", f.BorgGroup, f.BorgEpoch)
-		} else if f.LatticeEpoch > 0 {
+		case f.LatticeEpoch > 0:
 			txt = fmt.Sprintf("[encrypted · clka · L%d · epoch %d]", f.Level, f.LatticeEpoch)
-		} else {
+		default:
 			txt = shortStr(string(f.Data), 500)
 		}
 		// Fail closed if unsettled anchor lookup errored or fragment has no recorded anchor txid.

@@ -19,7 +19,7 @@ import (
 // 3. DeleteFile, MergeBranchWithOptions, and RevertCommit preserve untouched Encrypted=true blobs intact.
 func TestRCA1_BorgBlobZeroPlaintextLeakAndEncryptedTreePreservation(t *testing.T) {
 	ctx := context.Background()
-	svc, db, _ := newHardeningService(t)
+	svc, db := newHardeningService(t)
 
 	secretPayload := bytes.Repeat([]byte("ULTRA_SECRET_BORG_BYTES_"), 3000) // >64KiB volumetric blob
 	rSec, err := svc.Remember(ctx, RememberInput{
@@ -159,7 +159,7 @@ func TestRCA1_BorgBlobZeroPlaintextLeakAndEncryptedTreePreservation(t *testing.T
 // MergeBranchWithOptions.Principal, CreateBranchAuthorized, CreateTagAuthorized.
 func TestRCA2_CedarAuthorizationEnforcedAcrossRepoAPIs(t *testing.T) {
 	ctx := context.Background()
-	svc, _, _ := newHardeningService(t)
+	svc, _ := newHardeningService(t)
 
 	if _, err := svc.Remember(ctx, RememberInput{Shard: "acl", Path: "public.md", Text: "open data", Level: 0}); err != nil {
 		t.Fatal(err)
@@ -251,7 +251,7 @@ permit(principal, action == Action::"write", resource) when { principal.level >=
 // 2. Simulated crash after RotateShardOwner broadcast recovers via ReconcilePendingAnchors.
 func TestRCA4_ReceiptChainIntegrityAndRotateCrashRecovery(t *testing.T) {
 	ctx := context.Background()
-	svc, db, _ := newHardeningService(t)
+	svc, db := newHardeningService(t)
 
 	r1, err := svc.Remember(ctx, RememberInput{Shard: "facts", Text: "sky is blue", AutoAnchor: true})
 	if err != nil {
@@ -304,7 +304,7 @@ func TestRCA4_ReceiptChainIntegrityAndRotateCrashRecovery(t *testing.T) {
 // use the shared line-level ThreeWayMergeWithBase engine instead of failing on whole-file mismatch.
 func TestRCA6_RevertAndCherryPickAutoMergeNonOverlappingLines(t *testing.T) {
 	ctx := context.Background()
-	svc, _, _ := newHardeningService(t)
+	svc, _ := newHardeningService(t)
 
 	// Base file with 5 lines.
 	base := "line1\nline2\nline3\nline4\nline5\n"
@@ -352,7 +352,7 @@ func TestRCA6_RevertAndCherryPickAutoMergeNonOverlappingLines(t *testing.T) {
 // TestRCA7_SetPolicyAndAddRulesFailClosedOnDBError verifies SetPolicy/AddRules do not silently
 // diverge RAM from disk when SQLite writes fail.
 func TestRCA7_SetPolicyAndAddRulesFailClosedOnDBError(t *testing.T) {
-	svc, db, _ := newHardeningService(t)
+	svc, db := newHardeningService(t)
 	origHash := svc.PolicyCommit().Hash
 	_ = db.Close()
 

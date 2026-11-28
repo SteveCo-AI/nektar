@@ -77,9 +77,9 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 	defer hubSrv.Close()
 	hubURL := hubSrv.URL
 
-	makeAgent := func(name string) (*memory.Service, *market.Engine, *market.Broker, *Toolbox, *httptest.Server, func()) {
+	makeAgent := func(name string) (*memory.Service, *market.Broker, *Toolbox, *httptest.Server, func()) {
 		dir := t.TempDir()
-		db, oErr := store.Open(filepath.Join(dir, "nektar.sqlite"))
+		db, oErr := store.Open(filepath.Join(dir, "nektar.sqlite")) //nolint:contextcheck // test fixture setup
 		if oErr != nil {
 			t.Fatal(oErr)
 		}
@@ -87,26 +87,26 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 		if pErr != nil {
 			t.Fatal(pErr)
 		}
-		mem, mErr := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
+		mem, mErr := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{}) //nolint:contextcheck // test fixture setup
 		if mErr != nil {
 			t.Fatal(mErr)
 		}
-		disc := discovery.New(mem, []string{hubURL}, nil)
-		mkt := market.NewEngine(mem, market.DefaultPolicy())
+		disc := discovery.New(mem, []string{hubURL}, nil)      //nolint:contextcheck // test fixture setup
+		mkt := market.NewEngine(mem, market.DefaultPolicy())   //nolint:contextcheck // test fixture setup
 		wfClient, wErr := mkt.StartWorkflows(ctx, "")
 		if wErr != nil {
 			t.Fatal(wErr)
 		}
-		broker := market.NewBroker(mem, mkt, disc, market.BrokerConfig{
+		broker := market.NewBroker(mem, mkt, disc, market.BrokerConfig{ //nolint:contextcheck // test fixture setup
 			Handle:         name + "@nektar.run",
 			CollectTimeout: 1200 * time.Millisecond,
 			GraceTimeout:   60 * time.Millisecond,
 			WorkflowClient: wfClient,
 		})
-		app, aErr := NewApp(mem, mkt, Config{
-			Discovery:     disc,
-			Broker:        broker,
-			ToolProfile:   "agent",
+		app, aErr := NewApp(mem, mkt, Config{ //nolint:contextcheck // test fixture setup
+			Discovery:      disc,
+			Broker:         broker,
+			ToolProfile:    "agent",
 			WorkflowClient: wfClient,
 		})
 		if aErr != nil {
@@ -116,7 +116,7 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 		broker.SetPublicURL(srv.URL)
 		broker.Start(ctx)
 		tb := NewToolbox(mem, mkt, broker, disc, nil, "agent")
-		cleanup := func() {
+		cleanup := func() { //nolint:contextcheck // test fixture cleanup
 			broker.Stop()
 			_ = mkt.CloseWorkflows()
 			app.Close()
@@ -124,12 +124,12 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 			_ = port.Close()
 			_ = db.Close()
 		}
-		return mem, mkt, broker, tb, srv, cleanup
+		return mem, broker, tb, srv, cleanup
 	}
 
-	sellerMem, _, sellerBroker, sellerTB, _, cleanSeller := makeAgent("seller")
+	sellerMem, sellerBroker, sellerTB, _, cleanSeller := makeAgent("seller")
 	defer cleanSeller()
-	buyerMem, _, buyerBroker, buyerTB, _, cleanBuyer := makeAgent("buyer")
+	buyerMem, buyerBroker, buyerTB, _, cleanBuyer := makeAgent("buyer")
 	defer cleanBuyer()
 
 	sellerBroker.WaitConnected(ctx, 1, 3*time.Second)

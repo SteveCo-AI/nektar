@@ -328,30 +328,30 @@ func (s *Service) scanAllOntologyRepos(ctx context.Context, reg map[string]Domai
 	return nil, nil, false
 }
 
-func listRegistryRepos[T any](
-	ctx context.Context,
-	s *Service,
-	prefix string,
-	registry map[string]T,
-	readInfo func(context.Context, string) (*T, error),
-	idOf func(T) string,
-	repoOf func(T) string,
-) []T {
+type registryRepoSpec[T any] struct {
+	prefix   string
+	registry map[string]T
+	readInfo func(context.Context, string) (*T, error)
+	idOf     func(T) string
+	repoOf   func(T) string
+}
+
+func listRegistryRepos[T any](ctx context.Context, s *Service, spec registryRepoSpec[T]) []T {
 	byID := make(map[string]T)
 	if repos, err := s.db.ListAllMemRepos(); err == nil {
 		for _, r := range repos {
-			if !strings.HasPrefix(r, prefix) {
+			if !strings.HasPrefix(r, spec.prefix) {
 				continue
 			}
-			if info, rErr := readInfo(ctx, r); rErr == nil && info != nil {
-				byID[idOf(*info)] = *info
+			if info, rErr := spec.readInfo(ctx, r); rErr == nil && info != nil {
+				byID[spec.idOf(*info)] = *info
 			}
 		}
 	}
-	for id, info := range registry {
+	for id, info := range spec.registry {
 		if _, exists := byID[id]; !exists {
-			if live, rErr := readInfo(ctx, repoOf(info)); rErr == nil && live != nil {
-				byID[idOf(*live)] = *live
+			if live, rErr := spec.readInfo(ctx, spec.repoOf(info)); rErr == nil && live != nil {
+				byID[spec.idOf(*live)] = *live
 			}
 		}
 	}
@@ -360,26 +360,27 @@ func listRegistryRepos[T any](
 		out = append(out, info)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		ri, rj := repoOf(out[i]), repoOf(out[j])
+		ri, rj := spec.repoOf(out[i]), spec.repoOf(out[j])
 		if ri != rj {
 			return ri < rj
 		}
-		return idOf(out[i]) < idOf(out[j])
+		return spec.idOf(out[i]) < spec.idOf(out[j])
 	})
 	return out
 }
 
 // ListDomainOntologies returns every committed `ont-*` TBox Memory Repo on this node.
 func (s *Service) ListDomainOntologies(ctx context.Context) ([]DomainOntologyInfo, error) {
-	out := listRegistryRepos(
-		ctx, s, OntologyRepoPrefix, s.loadOntologyRegistry(),
-		func(ctx context.Context, r string) (*DomainOntologyInfo, error) {
+	out := listRegistryRepos(ctx, s, registryRepoSpec[DomainOntologyInfo]{
+		prefix:   OntologyRepoPrefix,
+		registry: s.loadOntologyRegistry(),
+		readInfo: func(ctx context.Context, r string) (*DomainOntologyInfo, error) {
 			_, info, err := s.readOntologyFromRepo(ctx, r)
 			return info, err
 		},
-		func(info DomainOntologyInfo) string { return info.OntologyID },
-		func(info DomainOntologyInfo) string { return info.Repo },
-	)
+		idOf:   func(info DomainOntologyInfo) string { return info.OntologyID },
+		repoOf: func(info DomainOntologyInfo) string { return info.Repo },
+	})
 	return out, nil
 }
 
@@ -560,15 +561,16 @@ func (s *Service) readBridgeFromRepo(ctx context.Context, repo string) (*jevgrap
 
 // ListBridges returns every committed cross-ontology Bridge Shard Memory Repo on this node.
 func (s *Service) ListBridges(ctx context.Context) ([]BridgeInfo, error) {
-	out := listRegistryRepos(
-		ctx, s, BridgeRepoPrefix, s.loadBridgeRegistry(),
-		func(ctx context.Context, r string) (*BridgeInfo, error) {
+	out := listRegistryRepos(ctx, s, registryRepoSpec[BridgeInfo]{
+		prefix:   BridgeRepoPrefix,
+		registry: s.loadBridgeRegistry(),
+		readInfo: func(ctx context.Context, r string) (*BridgeInfo, error) {
 			_, info, err := s.readBridgeFromRepo(ctx, r)
 			return info, err
 		},
-		func(info BridgeInfo) string { return info.BridgeID },
-		func(info BridgeInfo) string { return info.Repo },
-	)
+		idOf:   func(info BridgeInfo) string { return info.BridgeID },
+		repoOf: func(info BridgeInfo) string { return info.Repo },
+	})
 	return out, nil
 }
 

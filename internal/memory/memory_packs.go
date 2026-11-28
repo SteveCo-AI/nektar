@@ -25,14 +25,23 @@ type ShardPackResult struct {
 // (Git/Metanet Commit DAG + volumetric blobs + NektarAnchor UTXO lineage BEEF proofs).
 // Legacy flat JSON ShardPack v1 has been removed; .nkt Capsules are the sole portable format.
 func (s *Service) ExportShardPack(ctx context.Context, shard string) (*ShardPackResult, error) {
-	res, _, err := s.exportCapsuleAuthorized(ctx, shard, policy.Principal{Type: "Agent", ID: "owner", Level: 100}, "read", false, false, false)
+	res, _, err := s.exportCapsuleAuthorized(ctx, shard, capsuleExportFilter{
+		principal: policy.Principal{Type: "Agent", ID: "owner", Level: 100},
+		action:    "read",
+	})
 	return res, err
 }
 
 // ExportPublicShardPack exports only active, Public (unencrypted), Level-0, non-Borg, Cedar-"disclose"
 // fragments as a self-verifying .nkt CHIRP Capsule and registers its DAG object hashes for unauthenticated reads.
 func (s *Service) ExportPublicShardPack(ctx context.Context, shard string) (*ShardPackResult, error) {
-	res, hashes, err := s.exportCapsuleAuthorized(ctx, shard, policy.Principal{Type: "Agent", ID: "public", Level: 0}, "disclose", true, true, true)
+	res, hashes, err := s.exportCapsuleAuthorized(ctx, shard, capsuleExportFilter{
+		principal:         policy.Principal{Type: "Agent", ID: "public", Level: 0},
+		action:            "disclose",
+		disallowBorg:      true,
+		disallowPrivate:   true,
+		excludeSuperseded: true,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +52,12 @@ func (s *Service) ExportPublicShardPack(ctx context.Context, shard string) (*Sha
 // ExportShardPackAuthorized exports only active, Cedar-authorized fragments from shard as a
 // self-verifying .nkt CHIRP Memory Capsule.
 func (s *Service) ExportShardPackAuthorized(ctx context.Context, shard string, principal policy.Principal, action string, disallowBorg bool) (*ShardPackResult, error) {
-	res, _, err := s.exportCapsuleAuthorized(ctx, shard, principal, action, disallowBorg, false, true)
+	res, _, err := s.exportCapsuleAuthorized(ctx, shard, capsuleExportFilter{
+		principal:         principal,
+		action:            action,
+		disallowBorg:      disallowBorg,
+		excludeSuperseded: true,
+	})
 	return res, err
 }
 
@@ -162,28 +176,22 @@ func (s *Service) buildFilteredPackSnapshot(
 	return []memrepo.CommitObject{c}, trees, blobs, chirpHashes
 }
 
-func (s *Service) exportCapsuleAuthorized(ctx context.Context, shard string, principal policy.Principal, action string, disallowBorg, disallowPrivate, excludeSuperseded bool) (*ShardPackResult, [][32]byte, error) {
+func (s *Service) exportCapsuleAuthorized(ctx context.Context, shard string, f capsuleExportFilter) (*ShardPackResult, [][32]byte, error) {
 	if err := ValidateShardName(shard, false); err != nil {
 		return nil, nil, err
 	}
-	if principal.ID == "" {
-		principal = policy.Principal{Type: "Agent", ID: "public", Level: 0}
+	if f.principal.ID == "" {
+		f.principal = policy.Principal{Type: "Agent", ID: "public", Level: 0}
 	}
-	if action == "" {
-		action = "disclose"
+	if f.action == "" {
+		f.action = "disclose"
 	}
 
 	allFrags, err := s.db.ListFragments(shard)
 	if err != nil {
 		return nil, nil, err
 	}
-	frags := s.filterAuthorizedPackFragments(shard, allFrags, capsuleExportFilter{
-		principal:         principal,
-		action:            action,
-		disallowBorg:      disallowBorg,
-		disallowPrivate:   disallowPrivate,
-		excludeSuperseded: excludeSuperseded,
-	})
+	frags := s.filterAuthorizedPackFragments(shard, allFrags, f)
 
 	// Build a policy-filtered .nkt MemoryCapsule preserving all authorized commits, trees, blobs, and UTXO anchors.
 	filtered := len(frags) != len(allFrags)
@@ -198,7 +206,7 @@ func (s *Service) exportCapsuleAuthorized(ctx context.Context, shard string, pri
 
 	if !filtered {
 		commits = s.collectReachableCommitsTopo(headCommitHash, "")
-		trees, blobs, chirpHashes = s.collectCapsuleDAGObjects(shard, commits, principal, disallowBorg, true)
+		trees, blobs, chirpHashes = s.collectCapsuleDAGObjects(shard, commits, f.principal, f.disallowBorg, true)
 	} else {
 		// Policy-filtered export: assemble a clean authorized snapshot tree so restricted fragments never leak via parent trees.
 		commits, trees, blobs, chirpHashes = s.buildFilteredPackSnapshot(ctx, shard, frags)
@@ -232,8 +240,8 @@ func (s *Service) exportCapsuleAuthorized(ctx context.Context, shard string, pri
 	raw, err := memrepo.EncodeCapsuleWithOpts(cap, s.capsuleEncodeOpts(ctx, &CapsuleExportOpts{
 		SelfContained: true,
 		SignExport:    true,
-		Principal:     &principal,
-		DisallowBorg:  disallowBorg,
+		Principal:     &f.principal,
+		DisallowBorg:  f.disallowBorg,
 	}))
 	if err != nil {
 		return nil, nil, err

@@ -161,7 +161,7 @@ func (s *Service) checkAncestorAcyclic(startShard string, startSeq int64) error 
 	return dfs(startShard, startSeq)
 }
 
-func (s *Service) visitRefinementParents(sh string, sq int64, dfs func(string, int64) error) error {
+func (s *Service) loadFragmentRefines(sh string, sq int64) []core.RefinementEdge {
 	rec, err := s.db.GetFragment(sh, sq)
 	if err != nil || len(rec.Provenance) == 0 {
 		return nil
@@ -170,7 +170,11 @@ func (s *Service) visitRefinementParents(sh string, sq int64, dfs func(string, i
 	if pErr != nil {
 		return nil
 	}
-	for _, e := range prov.Refines {
+	return prov.Refines
+}
+
+func (s *Service) visitRefinementParents(sh string, sq int64, dfs func(string, int64) error) error {
+	for _, e := range s.loadFragmentRefines(sh, sq) {
 		if e.TargetSeq <= 0 {
 			continue
 		}

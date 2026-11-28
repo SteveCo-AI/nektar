@@ -238,15 +238,14 @@ type recallBatchKey struct {
 	n     int64
 }
 
-func (s *Service) buildRecalledFragment(
-	ctx context.Context,
-	r store.FragmentRecord,
-	text string,
-	nmuMap map[int64]store.FragmentNMUMeta,
-	anchorSettled map[int64]bool,
-	verifySPV bool,
-	spvMemos map[recallBatchKey]*contracts.AnchorBatchMemo,
-) RecalledFragment {
+type recallBuildState struct {
+	nmuMap        map[int64]store.FragmentNMUMeta
+	anchorSettled map[int64]bool
+	verifySPV     bool
+	spvMemos      map[recallBatchKey]*contracts.AnchorBatchMemo
+}
+
+func (s *Service) buildRecalledFragment(ctx context.Context, r store.FragmentRecord, text string, st *recallBuildState) RecalledFragment {
 	var mod *core.Modality
 	var refines []core.RefinementEdge
 	if len(r.Provenance) > 0 {
@@ -278,7 +277,7 @@ func (s *Service) buildRecalledFragment(
 		OntologyID:     r.OntologyID,
 		CreatedAt:      r.CreatedAt,
 	}
-	if nm, hasNMU := nmuMap[r.Seq]; hasNMU {
+	if nm, hasNMU := st.nmuMap[r.Seq]; hasNMU {
 		item.NMU = &nmu.Spec{
 			Version:        nmu.SpecVersion,
 			Grade:          nmu.Grade(nm.Grade),
@@ -294,16 +293,16 @@ func (s *Service) buildRecalledFragment(
 	switch {
 	case r.BatchN < 0:
 		item.AnchorState = "unanchored"
-	case anchorSettled[r.BatchN]:
+	case st.anchorSettled[r.BatchN]:
 		item.AnchorState = "mined"
 	default:
 		item.AnchorState = "broadcast"
 	}
-	if verifySPV && r.BatchN >= 0 {
+	if st.verifySPV && r.BatchN >= 0 {
 		bk := recallBatchKey{shard: r.Shard, n: r.BatchN}
-		_, vr, nextMemo, pErr := s.proveWithMemo(ctx, r.Shard, r.Seq, policy.Principal{Type: "Agent", ID: "owner", Level: 100}, spvMemos[bk])
+		_, vr, nextMemo, pErr := s.proveWithMemo(ctx, r.Shard, r.Seq, policy.Principal{Type: "Agent", ID: "owner", Level: 100}, st.spvMemos[bk])
 		if nextMemo != nil {
-			spvMemos[bk] = nextMemo
+			st.spvMemos[bk] = nextMemo
 		}
 		if pErr == nil && vr != nil {
 			item.SPV = vr
@@ -313,6 +312,25 @@ func (s *Service) buildRecalledFragment(
 		}
 	}
 	return item
+}
+
+func (s *Service) loadRecallIndex(shard, query string) (ftsRank map[int64]int, anchorSettled map[int64]bool, nmuMap map[int64]store.FragmentNMUMeta) {
+	if strings.TrimSpace(query) != "" {
+		if hits, err := s.db.SearchFTS(shard, query, 200); err == nil && len(hits) > 0 {
+			ftsRank = make(map[int64]int, len(hits))
+			for idx, h := range hits {
+				ftsRank[h.Seq] = idx
+			}
+		}
+	}
+	anchorSettled = make(map[int64]bool)
+	if shardAnchors, aErr := s.db.ListAnchorSummaries(shard); aErr == nil {
+		for _, a := range shardAnchors {
+			anchorSettled[a.N] = a.Settled
+		}
+	}
+	nmuMap, _ = s.db.ListFragmentNMUMeta(shard)
+	return ftsRank, anchorSettled, nmuMap
 }
 
 // Recall returns active, Cedar-authorized, CLKA/Borg-decrypted fragments from shard/repo.
@@ -356,23 +374,13 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 	s.mu.RUnlock()
 
 	qLower := strings.ToLower(strings.TrimSpace(in.Query))
-	var ftsRank map[int64]int
-	if qLower != "" {
-		if hits, err := s.db.SearchFTS(in.Shard, in.Query, 200); err == nil && len(hits) > 0 {
-			ftsRank = make(map[int64]int, len(hits))
-			for idx, h := range hits {
-				ftsRank[h.Seq] = idx
-			}
-		}
+	ftsRank, anchorSettled, nmuMap := s.loadRecallIndex(in.Shard, in.Query)
+	buildState := &recallBuildState{
+		nmuMap:        nmuMap,
+		anchorSettled: anchorSettled,
+		verifySPV:     in.VerifySPV,
+		spvMemos:      make(map[recallBatchKey]*contracts.AnchorBatchMemo),
 	}
-	anchorSettled := make(map[int64]bool)
-	if shardAnchors, aErr := s.db.ListAnchorSummaries(in.Shard); aErr == nil {
-		for _, a := range shardAnchors {
-			anchorSettled[a.N] = a.Settled
-		}
-	}
-	nmuMap, _ := s.db.ListFragmentNMUMeta(in.Shard)
-	spvMemos := make(map[recallBatchKey]*contracts.AnchorBatchMemo)
 	openOpts := openPlaintextOpts{
 		principal:       principal,
 		callerPub:       callerPub,
@@ -404,12 +412,11 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 		}
 		text := string(plaintext)
 		if qLower != "" {
-			_, ftsHit := ftsRank[r.Seq]
-			if !ftsHit && !strings.Contains(strings.ToLower(text), qLower) {
+			if _, ftsHit := ftsRank[r.Seq]; !ftsHit && !strings.Contains(strings.ToLower(text), qLower) {
 				continue
 			}
 		}
-		out = append(out, s.buildRecalledFragment(ctx, r, text, nmuMap, anchorSettled, in.VerifySPV, spvMemos))
+		out = append(out, s.buildRecalledFragment(ctx, r, text, buildState))
 		if in.Limit > 0 && len(out) >= in.Limit {
 			break
 		}

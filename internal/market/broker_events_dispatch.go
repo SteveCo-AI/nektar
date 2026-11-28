@@ -81,211 +81,245 @@ func (b *Broker) dispatchVerifiedMarketEvent(ctx context.Context, payload bstack
 	myNet := b.mem.Chain().Network()
 	switch payload.Kind {
 	case bstack.KindWant:
-		sw, err := bstack.DecodeWantPayload(payload.Body)
-		if err != nil {
-			return
-		}
-		if sw.Want.Net != myNet || sw.Want.Exp <= nowMs || sw.Want.Exp > maxExpMs {
-			return
-		}
-		if sw.Want.Pub == b.PubHex() {
-			return // ignore our own want before paying ECDSA verify cost
-		}
-		// Fast relevance pre-filter BEFORE ECDSA verification: skip WantAds if this node has no
-		// active sell listing matching any requested domain (cuts Buyer & non-matching Seller CPU by ~10x!).
-		if fj := b.engine.FastJournal(); fj != nil {
-			listings, _ := fj.CachedListings(b.mem.DB())
-			if len(listings) == 0 {
-				return
-			}
-			domMatch := false
-			for i := range listings {
-				if !listings[i].Active {
-					continue
-				}
-				for _, ld := range listings[i].Domains {
-					if ld == "*" {
-						domMatch = true
-						break
-					}
-					for _, wd := range sw.Want.Domains {
-						if strings.EqualFold(ld, wd) {
-							domMatch = true
-							break
-						}
-					}
-					if domMatch {
-						break
-					}
-				}
-				if domMatch {
-					break
-				}
-			}
-			if !domMatch {
-				return
-			}
-		}
-		// Fast duplicate check BEFORE ECDSA verification to avoid re-verifying already-seen WantAds.
-		b.mu.RLock()
-		_, dupPre := b.seenWants[sw.Want.WantID]
-		b.mu.RUnlock()
-		if dupPre {
-			return
-		}
-		if err := bstack.VerifyArtifactRaw(sw.Want.Pub, sw.Sig, sw.Want.DomainTag(), sw.RawCBOR); err != nil {
-			return
-		}
-		b.mu.Lock()
-		if _, dup := b.seenWants[sw.Want.WantID]; dup {
-			b.mu.Unlock()
-			return
-		}
-		nowUnix := time.Now().Unix()
-		if len(b.seenWants) >= 4096 {
-			cutoff := nowUnix - 3600
-			for k, ts := range b.seenWants {
-				if ts < cutoff || len(b.seenWants) >= 3072 {
-					delete(b.seenWants, k)
-				}
-			}
-		}
-		b.seenWants[sw.Want.WantID] = nowUnix
-		b.mu.Unlock()
-		if b.engine.FastJournal() == nil {
-			b.RecordMarketTape("market_want", MarketTapeEvent{
-				ID:      sw.Want.WantID,
-				Kind:    "want",
-				Side:    "buy",
-				Domains: append([]string(nil), sw.Want.Domains...),
-				Summary: sw.Want.Query,
-				Sats:    sw.Want.MaxSats,
-				Pub:     shortPub(sw.Want.Pub),
-				Status:  "open",
-				At:      nowMs,
-			})
-		}
-		b.wg.Add(1)
-		go func(w bstack.WantAd) {
-			defer b.wg.Done()
-			if b.quoteSem != nil {
-				select {
-				case b.quoteSem <- struct{}{}:
-					defer func() { <-b.quoteSem }()
-				case <-ctx.Done():
-					return
-				}
-			}
-			b.autoQuoteWant(ctx, w)
-		}(sw.Want)
-
+		b.dispatchVerifiedWant(ctx, payload.Body, myNet, nowMs, maxExpMs)
 	case bstack.KindOffer:
-		so, err := bstack.DecodeOfferPayload(payload.Body)
-		if err != nil {
-			return
+		b.dispatchVerifiedOffer(payload.Body, myNet, nowMs, maxExpMs)
+	case bstack.KindAnnounce:
+		b.dispatchVerifiedAnnounce(payload.Body, myNet, nowMs, maxExpMs)
+	case bstack.KindAttestation:
+		b.dispatchVerifiedAttestation(payload.Body, myNet, nowMs, maxExpMs)
+	}
+}
+
+func (b *Broker) fastJournalListingMatchesWant(wantDomains []string) bool {
+	fj := b.engine.FastJournal()
+	if fj == nil {
+		return true
+	}
+	listings, _ := fj.CachedListings(b.mem.DB())
+	if len(listings) == 0 {
+		return false
+	}
+	for i := range listings {
+		if !listings[i].Active {
+			continue
 		}
-		if so.Offer.Net != myNet || so.Offer.Exp <= nowMs || so.Offer.Exp > maxExpMs {
-			return
+		if listingDomainsMatchWant(listings[i].Domains, wantDomains) {
+			return true
 		}
-		// Fast relevance pre-filter BEFORE ECDSA verification: in fast-journal mode, only verify OfferAds
-		// addressed to this Buyer's active offerInbox OR watching StandingOrders.
-		if fj := b.engine.FastJournal(); fj != nil {
-			if so.Offer.BuyerPub != "" && !strings.EqualFold(so.Offer.BuyerPub, b.PubHex()) {
+	}
+	return false
+}
+
+func listingDomainsMatchWant(listingDomains, wantDomains []string) bool {
+	for _, ld := range listingDomains {
+		if ld == "*" {
+			return true
+		}
+		for _, wd := range wantDomains {
+			if strings.EqualFold(ld, wd) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (b *Broker) markSeenWantID(wantID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, dup := b.seenWants[wantID]; dup {
+		return false
+	}
+	nowUnix := time.Now().Unix()
+	if len(b.seenWants) >= 4096 {
+		cutoff := nowUnix - 3600
+		for k, ts := range b.seenWants {
+			if ts < cutoff || len(b.seenWants) >= 3072 {
+				delete(b.seenWants, k)
+			}
+		}
+	}
+	b.seenWants[wantID] = nowUnix
+	return true
+}
+
+func (b *Broker) dispatchVerifiedWant(ctx context.Context, body []byte, myNet string, nowMs, maxExpMs int64) {
+	sw, err := bstack.DecodeWantPayload(body)
+	if err != nil || sw.Want.Net != myNet || sw.Want.Exp <= nowMs || sw.Want.Exp > maxExpMs {
+		return
+	}
+	if sw.Want.Pub == b.PubHex() || !b.fastJournalListingMatchesWant(sw.Want.Domains) {
+		return
+	}
+	b.mu.RLock()
+	_, dupPre := b.seenWants[sw.Want.WantID]
+	b.mu.RUnlock()
+	if dupPre {
+		return
+	}
+	if bstack.VerifyArtifactRaw(sw.Want.Pub, sw.Sig, sw.Want.DomainTag(), sw.RawCBOR) != nil {
+		return
+	}
+	if !b.markSeenWantID(sw.Want.WantID) {
+		return
+	}
+	if b.engine.FastJournal() == nil {
+		b.RecordMarketTape("market_want", MarketTapeEvent{
+			ID:      sw.Want.WantID,
+			Kind:    "want",
+			Side:    "buy",
+			Domains: append([]string(nil), sw.Want.Domains...),
+			Summary: sw.Want.Query,
+			Sats:    sw.Want.MaxSats,
+			Pub:     shortPub(sw.Want.Pub),
+			Status:  "open",
+			At:      nowMs,
+		})
+	}
+	b.wg.Add(1)
+	go func(w bstack.WantAd) {
+		defer b.wg.Done()
+		if b.quoteSem != nil {
+			select {
+			case b.quoteSem <- struct{}{}:
+				defer func() { <-b.quoteSem }()
+			case <-ctx.Done():
 				return
 			}
-			b.mu.RLock()
-			_, hasInbox := b.offerInbox[so.Offer.WantID]
-			b.mu.RUnlock()
-			if !hasInbox && !fj.HasStandingOrders(b.mem.DB()) {
-				return
-			}
 		}
-		if leafRaw, lErr := hex.DecodeString(strings.TrimSpace(so.Offer.Leaf)); lErr != nil || len(leafRaw) != 32 {
+		b.autoQuoteWant(ctx, w)
+	}(sw.Want)
+}
+
+func (b *Broker) dispatchVerifiedOffer(body []byte, myNet string, nowMs, maxExpMs int64) {
+	so, err := bstack.DecodeOfferPayload(body)
+	if err != nil || so.Offer.Net != myNet || so.Offer.Exp <= nowMs || so.Offer.Exp > maxExpMs {
+		return
+	}
+	if fj := b.engine.FastJournal(); fj != nil {
+		if so.Offer.BuyerPub != "" && !strings.EqualFold(so.Offer.BuyerPub, b.PubHex()) {
 			return
-		}
-		if err := bstack.VerifyArtifactRaw(so.Offer.Pub, so.Sig, so.Offer.DomainTag(), so.RawCBOR); err != nil {
-			return
-		}
-		if so.Offer.BuyerPub != "" && so.Offer.BuyerPub != b.PubHex() {
-			return
-		}
-		if b.engine.FastJournal() == nil {
-			summary := strings.TrimSpace(so.Offer.Description)
-			if summary == "" {
-				summary = so.Offer.Shard
-			}
-			b.RecordMarketTape("market_offer", MarketTapeEvent{
-				ID:      so.Offer.OfferID,
-				Kind:    "offer",
-				Side:    "sell",
-				Domains: append([]string(nil), so.Offer.Domains...),
-				Summary: summary,
-				Sats:    so.Offer.PriceSats,
-				Pub:     shortPub(so.Offer.Pub),
-				Shard:   so.Offer.Shard,
-				Status:  "quoted",
-				At:      nowMs,
-			})
 		}
 		b.mu.RLock()
-		ch := b.offerInbox[so.Offer.WantID]
+		_, hasInbox := b.offerInbox[so.Offer.WantID]
 		b.mu.RUnlock()
-		if ch != nil {
-			select {
-			case ch <- so.Offer:
-			default:
+		if !hasInbox && !fj.HasStandingOrders(b.mem.DB()) {
+			return
+		}
+	}
+	if leafRaw, lErr := hex.DecodeString(strings.TrimSpace(so.Offer.Leaf)); lErr != nil || len(leafRaw) != 32 {
+		return
+	}
+	if bstack.VerifyArtifactRaw(so.Offer.Pub, so.Sig, so.Offer.DomainTag(), so.RawCBOR) != nil {
+		return
+	}
+	if so.Offer.BuyerPub != "" && so.Offer.BuyerPub != b.PubHex() {
+		return
+	}
+	if b.engine.FastJournal() == nil {
+		summary := strings.TrimSpace(so.Offer.Description)
+		if summary == "" {
+			summary = so.Offer.Shard
+		}
+		b.RecordMarketTape("market_offer", MarketTapeEvent{
+			ID:      so.Offer.OfferID,
+			Kind:    "offer",
+			Side:    "sell",
+			Domains: append([]string(nil), so.Offer.Domains...),
+			Summary: summary,
+			Sats:    so.Offer.PriceSats,
+			Pub:     shortPub(so.Offer.Pub),
+			Shard:   so.Offer.Shard,
+			Status:  "quoted",
+			At:      nowMs,
+		})
+	}
+	b.mu.RLock()
+	ch := b.offerInbox[so.Offer.WantID]
+	b.mu.RUnlock()
+	if ch != nil {
+		select {
+		case ch <- so.Offer:
+		default:
+		}
+	}
+	b.dispatchOfferToStandingOrders(so.Offer)
+}
+
+func (b *Broker) dispatchVerifiedAnnounce(body []byte, myNet string, nowMs, maxExpMs int64) {
+	sa, err := bstack.DecodeAnnouncePayload(body)
+	if err != nil || sa.Announce.Net != myNet || sa.Announce.Exp <= nowMs || sa.Announce.Exp > maxExpMs {
+		return
+	}
+	if sa.Announce.Pub == "" || sa.Announce.Pub == b.PubHex() {
+		return
+	}
+	if bstack.VerifyArtifactRaw(sa.Announce.Pub, sa.Sig, sa.Announce.DomainTag(), sa.RawCBOR) != nil {
+		return
+	}
+	b.dispatchAnnounceToStandingOrders(sa.Announce)
+}
+
+func (b *Broker) dispatchVerifiedAttestation(body []byte, myNet string, nowMs, maxExpMs int64) {
+	sat, err := bstack.DecodeAttestationPayload(body)
+	if err != nil {
+		return
+	}
+	ad := sat.Attestation
+	if ad.Net != myNet || ad.Exp <= nowMs || ad.Exp > maxExpMs {
+		return
+	}
+	if bstack.VerifyArtifactRaw(ad.Pub, sat.Sig, ad.DomainTag(), sat.RawCBOR) != nil {
+		return
+	}
+	att, decErr := reputation.DecodeAttestationToken(ad.Token)
+	if decErr != nil {
+		return
+	}
+	if !strings.EqualFold(att.IssuerPub, ad.Pub) || !strings.EqualFold(att.SubjectPub, ad.SubjectPub) {
+		return
+	}
+	if b.mem != nil && b.mem.DB() != nil {
+		if ont, rErr := SaveVerifiedAttestation(b.mem.DB(), att, nil); rErr == nil {
+			b.scheduleReputationRecompute(ont)
+			b.notify("reputation_attestation", map[string]any{
+				"attestHash":  att.AttestHash,
+				"role":        att.Role,
+				"issuerPub":   shortPub(att.IssuerPub),
+				"subjectPub":  shortPub(att.SubjectPub),
+				"ontologyId":  att.OntologyID,
+				"compositeBp": att.Scores.CompositeBP,
+			})
+		}
+	}
+}
+
+func (b *Broker) pruneAnnounceWantSeenLocked(now int64) {
+	if b.announceWantSeen == nil {
+		b.announceWantSeen = make(map[string]int64)
+	}
+	if len(b.announceWantSeen) < 2048 {
+		return
+	}
+	for k, ts := range b.announceWantSeen {
+		if now-ts > 600 {
+			delete(b.announceWantSeen, k)
+		}
+	}
+	for len(b.announceWantSeen) >= 2048 {
+		var oldestKey string
+		var oldestTS int64
+		for k, ts := range b.announceWantSeen {
+			if oldestKey == "" || ts < oldestTS {
+				oldestKey = k
+				oldestTS = ts
 			}
 		}
-		b.dispatchOfferToStandingOrders(so.Offer)
-
-	case bstack.KindAnnounce:
-		sa, err := bstack.DecodeAnnouncePayload(payload.Body)
-		if err != nil {
-			return
+		if oldestKey == "" {
+			break
 		}
-		if sa.Announce.Net != myNet || sa.Announce.Exp <= nowMs || sa.Announce.Exp > maxExpMs {
-			return
-		}
-		if sa.Announce.Pub == "" || sa.Announce.Pub == b.PubHex() {
-			return
-		}
-		if err := bstack.VerifyArtifactRaw(sa.Announce.Pub, sa.Sig, sa.Announce.DomainTag(), sa.RawCBOR); err != nil {
-			return
-		}
-		b.dispatchAnnounceToStandingOrders(sa.Announce)
-
-	case bstack.KindAttestation:
-		sat, err := bstack.DecodeAttestationPayload(payload.Body)
-		if err != nil {
-			return
-		}
-		ad := sat.Attestation
-		if ad.Net != myNet || ad.Exp <= nowMs || ad.Exp > maxExpMs {
-			return
-		}
-		if err := bstack.VerifyArtifactRaw(ad.Pub, sat.Sig, ad.DomainTag(), sat.RawCBOR); err != nil {
-			return
-		}
-		att, decErr := reputation.DecodeAttestationToken(ad.Token)
-		if decErr != nil {
-			return
-		}
-		if !strings.EqualFold(att.IssuerPub, ad.Pub) || !strings.EqualFold(att.SubjectPub, ad.SubjectPub) {
-			return
-		}
-		if b.mem != nil && b.mem.DB() != nil {
-			if ont, rErr := SaveVerifiedAttestation(b.mem.DB(), att, nil); rErr == nil {
-				b.scheduleReputationRecompute(ont)
-				b.notify("reputation_attestation", map[string]any{
-					"attestHash":  att.AttestHash,
-					"role":        att.Role,
-					"issuerPub":   shortPub(att.IssuerPub),
-					"subjectPub":  shortPub(att.SubjectPub),
-					"ontologyId":  att.OntologyID,
-					"compositeBp": att.Scores.CompositeBP,
-				})
-			}
-		}
+		delete(b.announceWantSeen, oldestKey)
 	}
 }
 
@@ -302,30 +336,7 @@ func (b *Broker) dispatchAnnounceToStandingOrders(ann bstack.AnnounceAd) {
 	now := time.Now().Unix()
 	var matched []StandingOrderIndexEntry
 	b.mu.Lock()
-	if b.announceWantSeen == nil {
-		b.announceWantSeen = make(map[string]int64)
-	}
-	if len(b.announceWantSeen) >= 2048 {
-		for k, ts := range b.announceWantSeen {
-			if now-ts > 600 {
-				delete(b.announceWantSeen, k)
-			}
-		}
-		for len(b.announceWantSeen) >= 2048 {
-			var oldestKey string
-			var oldestTS int64
-			for k, ts := range b.announceWantSeen {
-				if oldestKey == "" || ts < oldestTS {
-					oldestKey = k
-					oldestTS = ts
-				}
-			}
-			if oldestKey == "" {
-				break
-			}
-			delete(b.announceWantSeen, oldestKey)
-		}
-	}
+	b.pruneAnnounceWantSeenLocked(now)
 	for _, entry := range entries {
 		if entry.Status != "watching" || entry.OrderID == "" {
 			continue

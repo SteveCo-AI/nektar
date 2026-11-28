@@ -152,11 +152,36 @@ func isValidHostHeader(hostport string) bool {
 	}
 	// DNS hostname characters: letters, digits, hyphen, dot.
 	for _, c := range host {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.') {
+		if !isDNSHostChar(c) {
 			return false
 		}
 	}
 	return true
+}
+
+func isDNSHostChar(c rune) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.'
+}
+
+func extractForwardedIP(r *http.Request) (ip string, isPublic bool) {
+	xf := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
+	if xf == "" {
+		return "", false
+	}
+	parts := strings.Split(xf, ",")
+	// Walk from right to left so spoofed leftmost client-injected headers cannot bypass rate limits.
+	for i := len(parts) - 1; i >= 0; i-- {
+		addr, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+		if err != nil {
+			continue
+		}
+		addr = addr.Unmap()
+		if !addr.IsLoopback() && !addr.IsPrivate() && !addr.IsLinkLocalUnicast() {
+			return addr.String(), true
+		}
+		ip = addr.String()
+	}
+	return ip, false
 }
 
 // extractClientIP safely parses the client IP, reading the rightmost untrusted hop from X-Forwarded-For
@@ -168,19 +193,10 @@ func extractClientIP(r *http.Request) string {
 	}
 	remoteHost = strings.Trim(remoteHost, "[]")
 	if os.Getenv("NEKTAR_TRUST_PROXY") == "1" {
-		if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xf != "" {
-			parts := strings.Split(xf, ",")
-			// Walk from right to left so spoofed leftmost client-injected headers cannot bypass rate limits.
-			for i := len(parts) - 1; i >= 0; i-- {
-				cand := strings.TrimSpace(parts[i])
-				if addr, err := netip.ParseAddr(cand); err == nil {
-					addr = addr.Unmap()
-					if !addr.IsLoopback() && !addr.IsPrivate() && !addr.IsLinkLocalUnicast() {
-						return addr.String()
-					}
-					remoteHost = addr.String()
-				}
-			}
+		if fwdIP, isPublic := extractForwardedIP(r); isPublic {
+			return fwdIP
+		} else if fwdIP != "" {
+			remoteHost = fwdIP
 		}
 	}
 	if addr, err := netip.ParseAddr(remoteHost); err == nil {
@@ -190,6 +206,12 @@ func extractClientIP(r *http.Request) string {
 }
 
 const maxRateLimitKeys = 4096
+
+type ipRateLimit struct {
+	limit     int
+	windowSec int64
+	maxKeys   int
+}
 
 // normalizeRateLimitIP maps IPv6 addresses onto their /64 prefix so a single residential
 // or cloud IPv6 allocation cannot bypass per-IP rate limits or exhaust memory via /128 rotation.
@@ -207,12 +229,13 @@ func normalizeRateLimitIP(ip string) string {
 
 // allowRateLimitedIP enforces a sliding-window per-IP rate limit with IPv6 /64 normalization,
 // amortized expired-key pruning (preventing O(N^2) scans), and a hard map cap (fail-closed 429).
-func allowRateLimitedIP(mu *sync.Mutex, buckets map[string][]int64, lastPrune *int64, rawIP string, limit int, windowSec int64, maxKeys int) bool {
+func allowRateLimitedIP(mu *sync.Mutex, buckets map[string][]int64, lastPrune *int64, rawIP string, lim ipRateLimit) bool {
 	ip := normalizeRateLimitIP(rawIP)
 	now := time.Now().Unix()
 	mu.Lock()
 	defer mu.Unlock()
 
+	maxKeys := lim.maxKeys
 	if maxKeys <= 0 {
 		maxKeys = maxRateLimitKeys
 	}
@@ -220,7 +243,7 @@ func allowRateLimitedIP(mu *sync.Mutex, buckets map[string][]int64, lastPrune *i
 		for k, times := range buckets {
 			active := false
 			for _, ts := range times {
-				if now-ts < windowSec {
+				if now-ts < lim.windowSec {
 					active = true
 					break
 				}
@@ -246,11 +269,11 @@ func allowRateLimitedIP(mu *sync.Mutex, buckets map[string][]int64, lastPrune *i
 
 	kept := prev[:0]
 	for _, ts := range prev {
-		if now-ts < windowSec {
+		if now-ts < lim.windowSec {
 			kept = append(kept, ts)
 		}
 	}
-	if len(kept) >= limit {
+	if len(kept) >= lim.limit {
 		buckets[ip] = kept
 		return false
 	}
@@ -259,7 +282,7 @@ func allowRateLimitedIP(mu *sync.Mutex, buckets map[string][]int64, lastPrune *i
 }
 
 func (a *App) allowOAuthRegisterIP(r *http.Request) bool {
-	return allowRateLimitedIP(&a.oauthRegMu, a.oauthRegIPs, &a.oauthRegLastPrune, extractClientIP(r), 20, 3600, maxRateLimitKeys)
+	return allowRateLimitedIP(&a.oauthRegMu, a.oauthRegIPs, &a.oauthRegLastPrune, extractClientIP(r), ipRateLimit{limit: 20, windowSec: 3600, maxKeys: maxRateLimitKeys})
 }
 
 func (a *App) isAllowedOrigin(origin string, r *http.Request) bool {
@@ -278,6 +301,54 @@ func (a *App) isAllowedOrigin(origin string, r *http.Request) bool {
 	return false
 }
 
+func isJSONMutationPath(p string) bool {
+	if strings.HasPrefix(p, "/v1/wallet/") && !strings.HasPrefix(p, "/v1/wallet/wire/") {
+		return true
+	}
+	for _, pref := range []string{
+		"/v1/onboard/", "/v1/policies", "/v1/hosts", "/v1/automation/",
+		"/v1/tools/", "/v1/auth/", "/v1/market/listings/", "/v1/market/standing",
+		"/v1/repos/", "/v1/dock/", "/v1/hubs/", "/v1/runtime/",
+	} {
+		if strings.HasPrefix(p, pref) {
+			return true
+		}
+	}
+	switch p {
+	case "/v1/remember", "/v1/recall", "/v1/anchor", "/v1/answer", "/a2a":
+		return true
+	}
+	return false
+}
+
+func (a *App) checkBrowserMutationCSRF(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return true
+	}
+	p := r.URL.Path
+	if p == "/v1/market/purchase" || p == "/v1/market/direct-quote" || p == "/v1/faucet" || strings.HasPrefix(p, "/hub/") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request blocked"})
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !a.isAllowedOrigin(origin, r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request blocked"})
+		return false
+	}
+	if isJSONMutationPath(p) && r.ContentLength != 0 {
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		allowOctet := p == "/v1/repos/import" || p == "/v1/repos/inspect-capsule"
+		isOctet := allowOctet && strings.HasPrefix(ct, "application/octet-stream")
+		if ct != "" && !strings.HasPrefix(ct, "application/json") && !isOctet {
+			writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type must be application/json"})
+			return false
+		}
+	}
+	return true
+}
+
 // withBrowserOriginGuard blocks DNS-rebinding Host headers on loopback listeners,
 // rejects cross-site browser CSRF requests on mutation routes, and requires application/json
 // for browser-originated JSON API mutations.
@@ -290,60 +361,15 @@ func (a *App) withBrowserOriginGuard(next http.Handler) http.Handler {
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 1. Block DNS rebinding against loopback listeners (accept loopback hosts, configured PublicURL host,
-		//    or test httptest hostnames like example.com when r.RemoteAddr is empty/test).
 		if loopbackOnly && r.Host != "" && r.RemoteAddr != "" && isLoopbackRequest(r) {
-			hostLower := strings.ToLower(r.Host)
-			if !isLoopbackHost(r.Host) && (publicHost == "" || hostLower != publicHost) {
+			if !isLoopbackHost(r.Host) && (publicHost == "" || strings.ToLower(r.Host) != publicHost) {
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden host header"})
 				return
 			}
 		}
-
-		// 2. For state-changing methods, enforce Origin / Sec-Fetch-Site CSRF protection.
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-			p := r.URL.Path
-			// Public signed peer/hub/faucet endpoints are designed for server-to-server calls.
-			isPublicServerRoute := p == "/v1/market/purchase" || p == "/v1/market/direct-quote" || p == "/v1/faucet" || strings.HasPrefix(p, "/hub/")
-			if !isPublicServerRoute {
-				sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
-				if sfs == "cross-site" {
-					writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request blocked"})
-					return
-				}
-				if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-					if !a.isAllowedOrigin(origin, r) {
-						writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request blocked"})
-						return
-					}
-				}
-				// Require application/json on JSON mutation endpoints whenever browser headers are present
-				// OR when a non-JSON content type like text/plain is sent (blocks CORS-safelisted simple POST CSRF).
-				isJSONMutation := strings.HasPrefix(p, "/v1/wallet/") && !strings.HasPrefix(p, "/v1/wallet/wire/") ||
-					strings.HasPrefix(p, "/v1/onboard/") ||
-					strings.HasPrefix(p, "/v1/policies") ||
-					strings.HasPrefix(p, "/v1/hosts") ||
-					strings.HasPrefix(p, "/v1/automation/") ||
-					strings.HasPrefix(p, "/v1/tools/") ||
-					strings.HasPrefix(p, "/v1/auth/") ||
-					strings.HasPrefix(p, "/v1/market/listings/") ||
-					strings.HasPrefix(p, "/v1/market/standing") ||
-					strings.HasPrefix(p, "/v1/repos/") ||
-					strings.HasPrefix(p, "/v1/dock/") ||
-					strings.HasPrefix(p, "/v1/hubs/") ||
-					strings.HasPrefix(p, "/v1/runtime/") ||
-					p == "/v1/remember" || p == "/v1/recall" || p == "/v1/anchor" || p == "/v1/answer" || p == "/a2a"
-				if isJSONMutation && r.ContentLength != 0 {
-					ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-					allowOctet := p == "/v1/repos/import" || p == "/v1/repos/inspect-capsule"
-					if ct != "" && !strings.HasPrefix(ct, "application/json") && !(allowOctet && strings.HasPrefix(ct, "application/octet-stream")) {
-						writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type must be application/json"})
-						return
-					}
-				}
-			}
+		if !a.checkBrowserMutationCSRF(w, r) {
+			return
 		}
-
 		next.ServeHTTP(w, r)
 	})
 }

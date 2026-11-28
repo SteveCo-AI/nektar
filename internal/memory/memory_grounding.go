@@ -291,6 +291,61 @@ func (s *Service) signAndCommitReceipt(
 	return rcpHash, tok, anchorTxID, nil
 }
 
+type groundingFetcher struct {
+	svc               *Service
+	polText           string
+	principal         policy.Principal
+	openOpts          openPlaintextOpts
+	requireSettledSPV bool
+	spvMemos          map[recallBatchKey]*contracts.AnchorBatchMemo
+	supCache          map[string]map[int64]int64
+}
+
+func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef) (bool, string, string) {
+	r, err := gf.svc.db.GetFragment(ref.Shard, ref.Seq)
+	if err != nil || r.Forgotten {
+		return false, "", ""
+	}
+	m, cached := gf.supCache[ref.Shard]
+	if !cached {
+		m = gf.svc.CollectSupersededSeqs(ref.Shard)
+		gf.supCache[ref.Shard] = m
+	}
+	if m[ref.Seq] > 0 {
+		return false, "", ""
+	}
+	dec, err := policy.Authorize(gf.polText, gf.principal, "read", policy.Resource{
+		Type:  "Fragment",
+		ID:    fmt.Sprintf("%s#%d", r.Shard, r.Seq),
+		Level: int64(r.Level),
+		Shard: r.Shard,
+		Class: r.Class,
+	})
+	if err != nil || !dec.Allow || !verifyStoredFragmentLeaf(r) {
+		return false, "", ""
+	}
+	pt, ok := gf.svc.openFragmentPlaintext(ctx, r, gf.openOpts)
+	if !ok {
+		return false, "", ""
+	}
+	if gf.requireSettledSPV && !gf.verifySettledSPV(ctx, r) {
+		return false, "", ""
+	}
+	return true, gf.svc.appendAcceptedEdgeAtoms(ref.Shard, ref.Seq, string(pt)), r.HDP
+}
+
+func (gf *groundingFetcher) verifySettledSPV(ctx context.Context, r store.FragmentRecord) bool {
+	if r.BatchN < 0 {
+		return false
+	}
+	bk := recallBatchKey{shard: r.Shard, n: r.BatchN}
+	_, vr, nextMemo, pErr := gf.svc.proveWithMemo(ctx, r.Shard, r.Seq, ownerPrincipal(), gf.spvMemos[bk])
+	if nextMemo != nil {
+		gf.spvMemos[bk] = nextMemo
+	}
+	return pErr == nil && vr != nil && vr.OK && vr.Settled
+}
+
 // GroundedAnswer verifies claims against authorized, cryptographically verified fragments,
 // evaluates committed __ontology__ Mangle rules with proof-carrying derivations, strips ungrounded claims,
 // commits the receipt to __receipts__, and returns the nektarr1.* receipt footer.
@@ -322,58 +377,23 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 
 	committedRules = s.mergeCitedDomainRules(ctx, in.Claims, committedRules)
 
-	spvMemos := make(map[recallBatchKey]*contracts.AnchorBatchMemo)
-	supCache := make(map[string]map[int64]int64)
-	openOpts := openPlaintextOpts{
-		principal:       principal,
-		callerPub:       callerPub,
-		clearance:       in.Clearance,
-		disallowBorg:    in.DisallowBorg,
-		disallowPrivate: in.DisallowPrivate,
+	gf := &groundingFetcher{
+		svc:       s,
+		polText:   polText,
+		principal: principal,
+		openOpts: openPlaintextOpts{
+			principal:       principal,
+			callerPub:       callerPub,
+			clearance:       in.Clearance,
+			disallowBorg:    in.DisallowBorg,
+			disallowPrivate: in.DisallowPrivate,
+		},
+		requireSettledSPV: in.RequireSettledSPV,
+		spvMemos:          make(map[recallBatchKey]*contracts.AnchorBatchMemo),
+		supCache:          make(map[string]map[int64]int64),
 	}
-
 	detailedFetch := func(ref reasoning.FragmentRef) (bool, string, string) {
-		r, err := s.db.GetFragment(ref.Shard, ref.Seq)
-		if err != nil || r.Forgotten {
-			return false, "", ""
-		}
-		m, cached := supCache[ref.Shard]
-		if !cached {
-			m = s.CollectSupersededSeqs(ref.Shard)
-			supCache[ref.Shard] = m
-		}
-		if m[ref.Seq] > 0 {
-			return false, "", ""
-		}
-		dec, err := policy.Authorize(polText, principal, "read", policy.Resource{
-			Type:  "Fragment",
-			ID:    fmt.Sprintf("%s#%d", r.Shard, r.Seq),
-			Level: int64(r.Level),
-			Shard: r.Shard,
-			Class: r.Class,
-		})
-		if err != nil || !dec.Allow || !verifyStoredFragmentLeaf(r) {
-			return false, "", ""
-		}
-		pt, ok := s.openFragmentPlaintext(ctx, r, openOpts)
-		if !ok {
-			return false, "", ""
-		}
-		if in.RequireSettledSPV {
-			if r.BatchN < 0 {
-				return false, "", ""
-			}
-			bk := recallBatchKey{shard: r.Shard, n: r.BatchN}
-			_, vr, nextMemo, pErr := s.proveWithMemo(ctx, r.Shard, r.Seq, ownerPrincipal(), spvMemos[bk])
-			if nextMemo != nil {
-				spvMemos[bk] = nextMemo
-			}
-			if pErr != nil || vr == nil || !vr.OK || !vr.Settled {
-				return false, "", ""
-			}
-		}
-		textOut := s.appendAcceptedEdgeAtoms(ref.Shard, ref.Seq, string(pt))
-		return true, textOut, r.HDP
+		return gf.fetch(ctx, ref)
 	}
 
 	report, err := reasoning.GroundWithProofs(in.Claims, detailedFetch, in.Mode, committedRules)
@@ -675,6 +695,49 @@ func (s *Service) verifyReceiptCitations(ctx context.Context, rcp *reasoning.Rec
 	return factPlaintextByRef
 }
 
+func (s *Service) verifyDerivationFactAtom(
+	factPlaintextByRef map[reasoning.FragmentRef]verifiedFactInfo,
+	ref reasoning.FragmentRef,
+	expectedHDP string,
+	atom string,
+) error {
+	info, ok := factPlaintextByRef[ref]
+	if !ok {
+		return fmt.Errorf("cited fact %s#%d not verified", ref.Shard, ref.Seq)
+	}
+	if expectedHDP != "" && !strings.EqualFold(info.hdp, expectedHDP) {
+		return fmt.Errorf("fact %s#%d HDP mismatch", ref.Shard, ref.Seq)
+	}
+	wantAtom, okA := reasoning.ParseGroundFact(atom)
+	if !okA {
+		return fmt.Errorf("invalid ground atom %q", atom)
+	}
+	for _, line := range strings.Split(info.text, "\n") {
+		if parsed, okL := reasoning.ParseGroundFact(line); okL && parsed.String() == wantAtom.String() {
+			return nil
+		}
+	}
+	// Also accept verified JevGraph edges anchored to this fragment whose evidence quote exists verbatim in info.text.
+	edges, eErr := s.db.ListKnowledgeEdges(store.KnowledgeEdgeFilter{
+		Shard:  ref.Shard,
+		Seq:    ref.Seq,
+		Status: "accepted",
+	})
+	if eErr == nil {
+		for _, edge := range edges {
+			if edge.EvidenceQuote != "" && !strings.Contains(info.text, edge.EvidenceQuote) {
+				continue
+			}
+			for _, a := range knowledgeEdgeToMangleAtoms(edge) {
+				if parsed, okE := reasoning.ParseGroundFact(a); okE && parsed.String() == wantAtom.String() {
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("atom %s not found in fragment %s#%d", wantAtom.String(), ref.Shard, ref.Seq)
+}
+
 func (s *Service) verifyReceiptDerivations(
 	rcp *reasoning.Receipt,
 	factPlaintextByRef map[reasoning.FragmentRef]verifiedFactInfo,
@@ -682,40 +745,7 @@ func (s *Service) verifyReceiptDerivations(
 	out *ReceiptVerification,
 ) bool {
 	factVer := func(ref reasoning.FragmentRef, expectedHDP string, atom string) error {
-		info, ok := factPlaintextByRef[ref]
-		if !ok {
-			return fmt.Errorf("cited fact %s#%d not verified", ref.Shard, ref.Seq)
-		}
-		if expectedHDP != "" && !strings.EqualFold(info.hdp, expectedHDP) {
-			return fmt.Errorf("fact %s#%d HDP mismatch", ref.Shard, ref.Seq)
-		}
-		wantAtom, okA := reasoning.ParseGroundFact(atom)
-		if !okA {
-			return fmt.Errorf("invalid ground atom %q", atom)
-		}
-		for _, line := range strings.Split(info.text, "\n") {
-			if parsed, okL := reasoning.ParseGroundFact(line); okL && parsed.String() == wantAtom.String() {
-				return nil
-			}
-		}
-		// Also accept verified JevGraph edges anchored to this fragment whose evidence quote exists verbatim in info.text.
-		if edges, eErr := s.db.ListKnowledgeEdges(store.KnowledgeEdgeFilter{
-			Shard:  ref.Shard,
-			Seq:    ref.Seq,
-			Status: "accepted",
-		}); eErr == nil {
-			for _, edge := range edges {
-				if edge.EvidenceQuote != "" && !strings.Contains(info.text, edge.EvidenceQuote) {
-					continue
-				}
-				for _, a := range knowledgeEdgeToMangleAtoms(edge) {
-					if parsed, okA := reasoning.ParseGroundFact(a); okA && parsed.String() == wantAtom.String() {
-						return nil
-					}
-				}
-			}
-		}
-		return fmt.Errorf("atom %s not found in fragment %s#%d", wantAtom.String(), ref.Shard, ref.Seq)
+		return s.verifyDerivationFactAtom(factPlaintextByRef, ref, expectedHDP, atom)
 	}
 	ruleVer := func(ref *reasoning.FragmentRef, ruleHash string, _ string) error {
 		if ref == nil {

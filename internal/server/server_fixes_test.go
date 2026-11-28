@@ -165,11 +165,11 @@ func TestRateLimiterIPv6Slash64AndHardCap(t *testing.T) {
 	// 5 requests from different hosts in the same IPv6 /64 share one rate-limit bucket.
 	for i := 1; i <= 5; i++ {
 		ip := "2001:db8:abcd:0012::" + strconv.Itoa(i)
-		if !allowRateLimitedIP(&mu, buckets, &lastPrune, ip, 5, 3600, 16) {
+		if !allowRateLimitedIP(&mu, buckets, &lastPrune, ip, ipRateLimit{limit: 5, windowSec: 3600, maxKeys: 16}) {
 			t.Fatalf("expected IPv6 request %d allowed", i)
 		}
 	}
-	if allowRateLimitedIP(&mu, buckets, &lastPrune, "2001:db8:abcd:0012::9999", 5, 3600, 16) {
+	if allowRateLimitedIP(&mu, buckets, &lastPrune, "2001:db8:abcd:0012::9999", ipRateLimit{limit: 5, windowSec: 3600, maxKeys: 16}) {
 		t.Fatal("expected 6th request in same IPv6 /64 prefix to be rate-limited")
 	}
 	if len(buckets) != 1 {
@@ -180,11 +180,11 @@ func TestRateLimiterIPv6Slash64AndHardCap(t *testing.T) {
 	buckets2 := make(map[string][]int64)
 	var lastPrune2 int64
 	for i := 1; i <= 4; i++ {
-		if !allowRateLimitedIP(&mu, buckets2, &lastPrune2, "198.51.100."+strconv.Itoa(i), 5, 3600, 4) {
+		if !allowRateLimitedIP(&mu, buckets2, &lastPrune2, "198.51.100."+strconv.Itoa(i), ipRateLimit{limit: 5, windowSec: 3600, maxKeys: 4}) {
 			t.Fatalf("expected distinct IP %d allowed under cap", i)
 		}
 	}
-	if allowRateLimitedIP(&mu, buckets2, &lastPrune2, "198.51.100.200", 5, 3600, 4) {
+	if allowRateLimitedIP(&mu, buckets2, &lastPrune2, "198.51.100.200", ipRateLimit{limit: 5, windowSec: 3600, maxKeys: 4}) {
 		t.Fatal("expected new IP to fail closed when rate-limiter map is at hard cap")
 	}
 	if len(buckets2) != 4 {

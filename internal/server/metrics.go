@@ -61,20 +61,29 @@ func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(payload)
 }
 
+func writePromGauge(b *strings.Builder, name, help string, val float64) {
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s gauge\n%s %g\n", name, help, name, name, val)
+}
+
+func writePromCounter(b *strings.Builder, name, help string, val float64) {
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s counter\n%s %g\n", name, help, name, name, val)
+}
+
 func (a *App) buildMetricsPayload(ctx context.Context) []byte {
 	var b strings.Builder
-	writeGauge := func(name, help string, val float64) {
-		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n%s %g\n", name, help, name, name, val)
-	}
-	writeCounter := func(name, help string, val float64) {
-		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n%s %g\n", name, help, name, name, val)
-	}
+	writePromGauge(&b, "nektar_uptime_seconds", "Seconds since nektar server started.", time.Since(a.startedAt).Seconds())
+	writePromGauge(&b, "nektar_ttfv_ms", "Milliseconds from boot to first recall or groundedAnswer (0 if none yet).", float64(a.ttfvMs.Load()))
 
-	writeGauge("nektar_uptime_seconds", "Seconds since nektar server started.", time.Since(a.startedAt).Seconds())
-	writeGauge("nektar_ttfv_ms", "Milliseconds from boot to first recall or groundedAnswer (0 if none yet).", float64(a.ttfvMs.Load()))
+	a.writeMemoryMetrics(&b)      //nolint:contextcheck // store.DB count methods have no context parameter
+	a.writeWalletMetrics(ctx, &b) //nolint:contextcheck // store.DB.CountObligations has no context parameter
+	a.writeAutonomyMetrics(&b)
+	a.writeBrokerMetrics(&b) //nolint:contextcheck // market.Broker.LiquidityMetrics has no context parameter
+	a.writeHubMetrics(&b)    //nolint:contextcheck // hub.Store methods have no context parameter
+	return []byte(b.String())
+}
 
-	var totalFrags, anchoredFrags int
-	var unsettledAnchors, pendingAnchors int
+func (a *App) writeMemoryMetrics(b *strings.Builder) {
+	var totalFrags, anchoredFrags, unsettledAnchors, pendingAnchors int
 	var receiptCount, dealCount int64
 	if a.mem != nil && a.mem.DB() != nil {
 		totalFrags, anchoredFrags, _ = a.mem.DB().CountFragments()
@@ -83,19 +92,18 @@ func (a *App) buildMetricsPayload(ctx context.Context) []byte {
 		unsettledAnchors, _ = a.mem.DB().CountUnsettledAnchors()
 		pendingAnchors, _ = a.mem.DB().CountPendingAnchors()
 	}
-	unanchoredFrags := totalFrags - anchoredFrags
-	if unanchoredFrags < 0 {
-		unanchoredFrags = 0
-	}
-	writeGauge("nektar_fragments_total", "Total active memory fragments stored.", float64(totalFrags))
-	writeGauge("nektar_anchored_fragments_total", "Total anchored memory fragments.", float64(anchoredFrags))
-	writeGauge("nektar_unanchored_fragments", "Active memory fragments not yet included in an anchor batch.", float64(unanchoredFrags))
-	writeGauge("nektar_unsettled_anchors", "Broadcast batch anchors awaiting a mined BUMP Merkle proof.", float64(unsettledAnchors))
-	writeGauge("nektar_pending_anchors", "In-flight anchor batches awaiting broadcast completion.", float64(pendingAnchors))
-	writeGauge("nektar_receipts_total", "Total issued nektarr1 receipts.", float64(receiptCount))
-	writeCounter("nektar_verify_views_total", "Total receipt verification views.", float64(a.verifyViews.Load()))
-	writeGauge("nektar_deals_total", "Total market deals recorded.", float64(dealCount))
+	unanchoredFrags := max(0, totalFrags-anchoredFrags)
+	writePromGauge(b, "nektar_fragments_total", "Total active memory fragments stored.", float64(totalFrags))
+	writePromGauge(b, "nektar_anchored_fragments_total", "Total anchored memory fragments.", float64(anchoredFrags))
+	writePromGauge(b, "nektar_unanchored_fragments", "Active memory fragments not yet included in an anchor batch.", float64(unanchoredFrags))
+	writePromGauge(b, "nektar_unsettled_anchors", "Broadcast batch anchors awaiting a mined BUMP Merkle proof.", float64(unsettledAnchors))
+	writePromGauge(b, "nektar_pending_anchors", "In-flight anchor batches awaiting broadcast completion.", float64(pendingAnchors))
+	writePromGauge(b, "nektar_receipts_total", "Total issued nektarr1 receipts.", float64(receiptCount))
+	writePromCounter(b, "nektar_verify_views_total", "Total receipt verification views.", float64(a.verifyViews.Load()))
+	writePromGauge(b, "nektar_deals_total", "Total market deals recorded.", float64(dealCount))
+}
 
+func (a *App) writeWalletMetrics(ctx context.Context, b *strings.Builder) {
 	var feeBalanceSats, confirmedSats, unprovenSats, spentTodaySats, dailyCapSats, zeroConfExposure uint64
 	var utxoCount, provenFuel, unprovenFuel, maxUnprovenDepth, spendTxCount, settleDepth int
 	if a.mem != nil && a.mem.Chain() != nil {
@@ -114,25 +122,28 @@ func (a *App) buildMetricsPayload(ctx context.Context) []byte {
 		zeroConfExposure, _ = a.mem.Chain().ZeroConfWatch().Exposure()
 		settleDepth = a.mem.Chain().SettleDepth()
 	}
-	writeGauge("nektar_fee_balance_sats", "Spendable wallet balance in satoshis.", float64(feeBalanceSats))
-	writeGauge("nektar_wallet_confirmed_sats", "Confirmed BUMP-verified wallet balance in satoshis.", float64(confirmedSats))
-	writeGauge("nektar_wallet_unproven_sats", "Unconfirmed wallet balance in satoshis.", float64(unprovenSats))
-	writeGauge("nektar_wallet_utxos", "Spendable UTXO count in the wallet pool.", float64(utxoCount))
-	writeGauge("nektar_wallet_proven_fuel_utxos", "Confirmed proven fuel UTXO count.", float64(provenFuel))
-	writeGauge("nektar_wallet_unproven_fuel_utxos", "Unconfirmed fuel UTXO count.", float64(unprovenFuel))
-	writeGauge("nektar_wallet_max_unproven_depth", "Maximum unconfirmed ancestor chain depth in wallet.", float64(maxUnprovenDepth))
-	writeGauge("nektar_zeroconf_exposure_sats", "Active unconfirmed counterparty 0-conf exposure in satoshis.", float64(zeroConfExposure))
-	writeGauge("nektar_settle_depth", "Required confirmation depth for value-final settlement.", float64(settleDepth))
-	writeGauge("nektar_spend_guard_spent_sats", "Satoshis spent today under SpendGuard.", float64(spentTodaySats))
-	writeGauge("nektar_spend_guard_daily_cap_sats", "Daily satoshi spend cap enforced by SpendGuard.", float64(dailyCapSats))
-	writeCounter("nektar_spend_guard_tx_total", "Total broadcasts recorded by SpendGuard today.", float64(spendTxCount))
+	writePromGauge(b, "nektar_fee_balance_sats", "Spendable wallet balance in satoshis.", float64(feeBalanceSats))
+	writePromGauge(b, "nektar_wallet_confirmed_sats", "Confirmed BUMP-verified wallet balance in satoshis.", float64(confirmedSats))
+	writePromGauge(b, "nektar_wallet_unproven_sats", "Unconfirmed wallet balance in satoshis.", float64(unprovenSats))
+	writePromGauge(b, "nektar_wallet_utxos", "Spendable UTXO count in the wallet pool.", float64(utxoCount))
+	writePromGauge(b, "nektar_wallet_proven_fuel_utxos", "Confirmed proven fuel UTXO count.", float64(provenFuel))
+	writePromGauge(b, "nektar_wallet_unproven_fuel_utxos", "Unconfirmed fuel UTXO count.", float64(unprovenFuel))
+	writePromGauge(b, "nektar_wallet_max_unproven_depth", "Maximum unconfirmed ancestor chain depth in wallet.", float64(maxUnprovenDepth))
+	writePromGauge(b, "nektar_zeroconf_exposure_sats", "Active unconfirmed counterparty 0-conf exposure in satoshis.", float64(zeroConfExposure))
+	writePromGauge(b, "nektar_settle_depth", "Required confirmation depth for value-final settlement.", float64(settleDepth))
+	writePromGauge(b, "nektar_spend_guard_spent_sats", "Satoshis spent today under SpendGuard.", float64(spentTodaySats))
+	writePromGauge(b, "nektar_spend_guard_daily_cap_sats", "Daily satoshi spend cap enforced by SpendGuard.", float64(dailyCapSats))
+	writePromCounter(b, "nektar_spend_guard_tx_total", "Total broadcasts recorded by SpendGuard today.", float64(spendTxCount))
 
-	if openOb, overdueOb, err := a.mem.DB().CountObligations(); err == nil {
-		writeGauge("nektar_obligations_open", "Open surviving commercial obligations.", float64(openOb))
-		writeGauge("nektar_obligations_overdue", "Overdue surviving commercial obligations requiring attention.", float64(overdueOb))
+	if openOb, overdueOb, err := a.mem.DB().CountObligations(); err == nil { //nolint:contextcheck // store.DB.CountObligations has no context parameter
+		writePromGauge(b, "nektar_obligations_open", "Open surviving commercial obligations.", float64(openOb))
+		writePromGauge(b, "nektar_obligations_overdue", "Overdue surviving commercial obligations requiring attention.", float64(overdueOb))
 	}
+}
+
+func (a *App) writeAutonomyMetrics(b *strings.Builder) {
 	if a.mkt != nil {
-		writeGauge("nektar_policy_tampered_total", "Active operator policy rows rejected for hash or signature tamper.", float64(a.mkt.Policy().TamperedPoliciesCount()))
+		writePromGauge(b, "nektar_policy_tampered_total", "Active operator policy rows rejected for hash or signature tamper.", float64(a.mkt.Policy().TamperedPoliciesCount()))
 	}
 	if a.watchdog != nil {
 		wst := a.watchdog.Status()
@@ -140,146 +151,175 @@ func (a *App) buildMetricsPayload(ctx context.Context) []byte {
 		if wst.SpendPaused {
 			paused = 1.0
 		}
-		writeGauge("nektar_autonomy_clock_offset_ms", "Median SNTP clock offset in milliseconds.", float64(wst.ClockOffsetMs))
-		writeGauge("nektar_autonomy_spend_paused", "1 if Watchdog has paused autonomous spending, 0 otherwise.", paused)
-		writeGauge("nektar_autonomy_slash_events_window", "Dead-feed slashing events recorded in the active breaker window.", float64(wst.SlashEventsWindow))
-		writeGauge("nektar_autonomy_isolated_peers", "Number of per_query peer sellers currently isolated by circuit breaker.", float64(len(wst.IsolatedPeers)))
+		writePromGauge(b, "nektar_autonomy_clock_offset_ms", "Median SNTP clock offset in milliseconds.", float64(wst.ClockOffsetMs))
+		writePromGauge(b, "nektar_autonomy_spend_paused", "1 if Watchdog has paused autonomous spending, 0 otherwise.", paused)
+		writePromGauge(b, "nektar_autonomy_slash_events_window", "Dead-feed slashing events recorded in the active breaker window.", float64(wst.SlashEventsWindow))
+		writePromGauge(b, "nektar_autonomy_isolated_peers", "Number of per_query peer sellers currently isolated by circuit breaker.", float64(len(wst.IsolatedPeers)))
 	}
 	if a.broker != nil && a.broker.Subscriptions() != nil {
 		sst := a.broker.Subscriptions().Status()
-		writeGauge("nektar_subscriptions_active", "Active supervised Grade S buyer subscriptions.", float64(sst.ActiveCount))
-		writeCounter("nektar_subscriptions_events_total", "Total Grade S subscription SSE events applied locally.", float64(sst.EventsTotal))
-		writeCounter("nektar_subscriptions_slashes_total", "Total Grade S dead-feed slashing attestations emitted.", float64(sst.SlashesTotal))
+		writePromGauge(b, "nektar_subscriptions_active", "Active supervised Grade S buyer subscriptions.", float64(sst.ActiveCount))
+		writePromCounter(b, "nektar_subscriptions_events_total", "Total Grade S subscription SSE events applied locally.", float64(sst.EventsTotal))
+		writePromCounter(b, "nektar_subscriptions_slashes_total", "Total Grade S dead-feed slashing attestations emitted.", float64(sst.SlashesTotal))
 	}
 	if a.backupMgr != nil {
 		bst := a.backupMgr.Status()
-		writeGauge("nektar_backup_last_unix", "Unix timestamp of the last successful encrypted state backup.", float64(bst.LastBackupAt))
-		writeGauge("nektar_backup_size_bytes", "Byte size of the last encrypted backup archive.", float64(bst.LastSizeBytes))
-		writeCounter("nektar_backup_total", "Total completed encrypted state backups.", float64(bst.TotalBackups))
+		writePromGauge(b, "nektar_backup_last_unix", "Unix timestamp of the last successful encrypted state backup.", float64(bst.LastBackupAt))
+		writePromGauge(b, "nektar_backup_size_bytes", "Byte size of the last encrypted backup archive.", float64(bst.LastSizeBytes))
+		writePromCounter(b, "nektar_backup_total", "Total completed encrypted state backups.", float64(bst.TotalBackups))
 	}
-
 	workflowsUp := 0.0
 	if a.workflowClient() != nil && a.isWorkflowAlive() {
 		workflowsUp = 1.0
 	}
-	writeGauge("nektar_workflows_attached", "1 if embedded go-workflows durable execution plane is attached, 0 otherwise.", workflowsUp)
+	writePromGauge(b, "nektar_workflows_attached", "1 if embedded go-workflows durable execution plane is attached, 0 otherwise.", workflowsUp)
 
 	a.evMu.Lock()
 	sseClients := len(a.evSubs)
 	a.evMu.Unlock()
-	writeGauge("nektar_sse_clients", "Connected dashboard SSE clients.", float64(sseClients))
+	writePromGauge(b, "nektar_sse_clients", "Connected dashboard SSE clients.", float64(sseClients))
+}
 
-	if a.broker != nil {
-		liq := a.broker.LiquidityMetrics()
-		toF := func(k string) float64 {
-			switch v := liq[k].(type) {
-			case float64:
-				return v
-			case int:
-				return float64(v)
-			case int64:
-				return float64(v)
-			default:
-				return 0
-			}
-		}
-		writeGauge("nektar_liquidity_fill_rate", "Fraction of buyer wants that settled.", toF("fillRate"))
-		writeGauge("nektar_liquidity_zero_rate", "Fraction of buyer wants receiving zero offers.", toF("zeroRate"))
-		writeGauge("nektar_liquidity_hub_supply_share", "Share of settled deals filled by Hub supply.", toF("hubSupplyShare"))
-		writeGauge("nektar_liquidity_active_peers", "Verified peers announced on the directory lane.", toF("activePeers"))
-
-		mm := a.broker.MatcherMetrics()
-		jevEnabled := 0.0
-		if mm.Enabled {
-			jevEnabled = 1.0
-		}
-		writeGauge("nektar_jev_enabled", "1 if Jev System One semantic matcher is enabled, 0 otherwise.", jevEnabled)
-		writeCounter("nektar_jev_requests_total", "Total Jev AI semantic match evaluations executed.", float64(mm.Requests))
-		writeCounter("nektar_jev_rejections_total", "Total wants or offers rejected by Jev semantic/policy post-gates.", float64(mm.Rejections))
-		writeCounter("nektar_jev_escalations_total", "Total buyer deals escalated to operator Awakeable approval by Jev matcher.", float64(mm.Escalations))
-		writeCounter("nektar_jev_fallbacks_total", "Total Jev matcher fallbacks to deterministic ranking.", float64(mm.Fallbacks))
-		writeCounter("nektar_jev_input_tokens_total", "Total Jev AI input tokens consumed.", float64(mm.InputTokens))
-		writeGauge("nektar_jev_avg_latency_ms", "Average Jev AI evaluation latency in milliseconds.", float64(mm.AvgLatencyMs))
-		circuitOpen := 0.0
-		if mm.ClientHealth != nil && mm.ClientHealth.CircuitOpen {
-			circuitOpen = 1.0
-		}
-		writeGauge("nektar_jev_circuit_open", "1 if Jev AI client circuit breaker is currently open.", circuitOpen)
+func (a *App) writeBrokerMetrics(b *strings.Builder) {
+	if a.broker == nil {
+		return
 	}
+	liq := a.broker.LiquidityMetrics()
+	writePromGauge(b, "nektar_liquidity_fill_rate", "Fraction of buyer wants that settled.", metricFloat(liq, "fillRate"))
+	writePromGauge(b, "nektar_liquidity_zero_rate", "Fraction of buyer wants receiving zero offers.", metricFloat(liq, "zeroRate"))
+	writePromGauge(b, "nektar_liquidity_hub_supply_share", "Share of settled deals filled by Hub supply.", metricFloat(liq, "hubSupplyShare"))
+	writePromGauge(b, "nektar_liquidity_active_peers", "Verified peers announced on the directory lane.", metricFloat(liq, "activePeers"))
 
-	if a.cfg.Hub != nil && a.cfg.Hub.Store() != nil {
-		if stats, err := a.cfg.Hub.Store().DomainDensityStats(); err == nil && len(stats) > 0 {
-			// Bound Prometheus label cardinality to top-64 active domains + "_other" aggregate bucket.
-			sort.Slice(stats, func(i, j int) bool {
-				ti := stats[i].Wants + stats[i].Offers
-				tj := stats[j].Wants + stats[j].Offers
-				if ti != tj {
-					return ti > tj
-				}
-				return stats[i].Domain < stats[j].Domain
-			})
-			top := stats
-			var otherWants, otherOffers int64
-			if len(top) > maxMetricDomainsCap {
-				for _, extra := range top[maxMetricDomainsCap:] {
-					otherWants += extra.Wants
-					otherOffers += extra.Offers
-				}
-				top = append(stats[:maxMetricDomainsCap:maxMetricDomainsCap], stats[0])
-				top[maxMetricDomainsCap].Domain = "_other"
-				top[maxMetricDomainsCap].Wants = otherWants
-				top[maxMetricDomainsCap].Offers = otherOffers
-			}
-			sort.Slice(top, func(i, j int) bool { return top[i].Domain < top[j].Domain })
-			fmt.Fprintln(&b, "# HELP nektar_hub_wants_total Hub wants observed per domain.")
-			fmt.Fprintln(&b, "# TYPE nektar_hub_wants_total counter")
-			for _, st := range top {
-				fmt.Fprintf(&b, "nektar_hub_wants_total{domain=%q} %d\n", st.Domain, st.Wants)
-			}
-			fmt.Fprintln(&b, "# HELP nektar_hub_offers_total Hub offers observed per domain.")
-			fmt.Fprintln(&b, "# TYPE nektar_hub_offers_total counter")
-			for _, st := range top {
-				fmt.Fprintf(&b, "nektar_hub_offers_total{domain=%q} %d\n", st.Domain, st.Offers)
-			}
+	mm := a.broker.MatcherMetrics()
+	jevEnabled := 0.0
+	if mm.Enabled {
+		jevEnabled = 1.0
+	}
+	writePromGauge(b, "nektar_jev_enabled", "1 if Jev System One semantic matcher is enabled, 0 otherwise.", jevEnabled)
+	writePromCounter(b, "nektar_jev_requests_total", "Total Jev AI semantic match evaluations executed.", float64(mm.Requests))
+	writePromCounter(b, "nektar_jev_rejections_total", "Total wants or offers rejected by Jev semantic/policy post-gates.", float64(mm.Rejections))
+	writePromCounter(b, "nektar_jev_escalations_total", "Total buyer deals escalated to operator Awakeable approval by Jev matcher.", float64(mm.Escalations))
+	writePromCounter(b, "nektar_jev_fallbacks_total", "Total Jev matcher fallbacks to deterministic ranking.", float64(mm.Fallbacks))
+	writePromCounter(b, "nektar_jev_input_tokens_total", "Total Jev AI input tokens consumed.", float64(mm.InputTokens))
+	writePromGauge(b, "nektar_jev_avg_latency_ms", "Average Jev AI evaluation latency in milliseconds.", float64(mm.AvgLatencyMs))
+	circuitOpen := 0.0
+	if mm.ClientHealth != nil && mm.ClientHealth.CircuitOpen {
+		circuitOpen = 1.0
+	}
+	writePromGauge(b, "nektar_jev_circuit_open", "1 if Jev AI client circuit breaker is currently open.", circuitOpen)
+}
+
+func (a *App) writeHubMetrics(b *strings.Builder) {
+	if a.cfg.Hub == nil || a.cfg.Hub.Store() == nil {
+		return
+	}
+	a.writeHubDomainMetrics(b)
+	a.writeHubBountyMetrics(b)
+	a.writeHubEarningsMetrics(b)
+}
+
+func (a *App) writeHubDomainMetrics(b *strings.Builder) {
+	stats, err := a.cfg.Hub.Store().DomainDensityStats()
+	if err != nil || len(stats) == 0 {
+		return
+	}
+	sort.Slice(stats, func(i, j int) bool {
+		ti := stats[i].Wants + stats[i].Offers
+		tj := stats[j].Wants + stats[j].Offers
+		if ti != tj {
+			return ti > tj
 		}
-		if bounties, err := a.cfg.Hub.Store().ListBounties(false); err == nil && len(bounties) > 0 {
-			byDom := make(map[string]int)
-			for _, bt := range bounties {
-				byDom[bt.Domain] += bt.Filled
-			}
-			doms := make([]string, 0, len(byDom))
-			for d := range byDom {
-				doms = append(doms, d)
-			}
-			sort.Strings(doms)
-			fmt.Fprintln(&b, "# HELP nektar_hub_bounties_filled_total Hub bounties filled per domain.")
-			fmt.Fprintln(&b, "# TYPE nektar_hub_bounties_filled_total counter")
-			for _, d := range doms {
-				fmt.Fprintf(&b, "nektar_hub_bounties_filled_total{domain=%q} %d\n", d, byDom[d])
-			}
+		return stats[i].Domain < stats[j].Domain
+	})
+	top := stats
+	if len(top) > maxMetricDomainsCap {
+		var otherWants, otherOffers int64
+		for _, extra := range top[maxMetricDomainsCap:] {
+			otherWants += extra.Wants
+			otherOffers += extra.Offers
 		}
-		if earn, err := a.cfg.Hub.Store().FeeEarningsSummary(time.Now().Add(-24 * time.Hour).Unix()); err == nil {
-			if len(earn.ByActionSats) > 0 {
-				acts := make([]string, 0, len(earn.ByActionSats))
-				for act := range earn.ByActionSats {
-					acts = append(acts, act)
-				}
-				sort.Strings(acts)
-				fmt.Fprintln(&b, "# HELP nektar_hub_fee_earned_sats_total Total Hub operator BRC-105 fees earned by action in satoshis.")
-				fmt.Fprintln(&b, "# TYPE nektar_hub_fee_earned_sats_total counter")
-				for _, act := range acts {
-					fmt.Fprintf(&b, "nektar_hub_fee_earned_sats_total{action=%q} %d\n", act, earn.ByActionSats[act])
-				}
-			}
-			writeCounter("nektar_hub_fee_earned_total_sats", "Total Hub operator BRC-105 fees earned across all valves in satoshis.", float64(earn.TotalEarnedSats))
-			writeCounter("nektar_hub_egress_events_billed_total", "Total metered market events delivered on Hub egress streams.", float64(earn.TotalEgressDelivered))
-			writeGauge("nektar_hub_egress_active_accounts", "Active prepaid Hub egress credit accounts.", float64(earn.ActiveCreditAccounts))
-			writeGauge("nektar_hub_flagged_payers", "Payers permanently flagged for unsettleable fast payments.", float64(earn.FlaggedPayers))
-			writeGauge("nektar_hub_unmined_fast_sats", "Unmined fast-path Hub fee exposure in satoshis.", float64(earn.UnminedFastSats))
+		capped := make([]struct {
+			Domain string
+			Wants  int64
+			Offers int64
+		}, maxMetricDomainsCap+1)
+		for i := 0; i < maxMetricDomainsCap; i++ {
+			capped[i].Domain = stats[i].Domain
+			capped[i].Wants = stats[i].Wants
+			capped[i].Offers = stats[i].Offers
+		}
+		capped[maxMetricDomainsCap].Domain = "_other"
+		capped[maxMetricDomainsCap].Wants = otherWants
+		capped[maxMetricDomainsCap].Offers = otherOffers
+		sort.Slice(capped, func(i, j int) bool { return capped[i].Domain < capped[j].Domain })
+		fmt.Fprintln(b, "# HELP nektar_hub_wants_total Hub wants observed per domain.")
+		fmt.Fprintln(b, "# TYPE nektar_hub_wants_total counter")
+		for _, st := range capped {
+			fmt.Fprintf(b, "nektar_hub_wants_total{domain=%q} %d\n", st.Domain, st.Wants)
+		}
+		fmt.Fprintln(b, "# HELP nektar_hub_offers_total Hub offers observed per domain.")
+		fmt.Fprintln(b, "# TYPE nektar_hub_offers_total counter")
+		for _, st := range capped {
+			fmt.Fprintf(b, "nektar_hub_offers_total{domain=%q} %d\n", st.Domain, st.Offers)
+		}
+		return
+	}
+	sort.Slice(top, func(i, j int) bool { return top[i].Domain < top[j].Domain })
+	fmt.Fprintln(b, "# HELP nektar_hub_wants_total Hub wants observed per domain.")
+	fmt.Fprintln(b, "# TYPE nektar_hub_wants_total counter")
+	for _, st := range top {
+		fmt.Fprintf(b, "nektar_hub_wants_total{domain=%q} %d\n", st.Domain, st.Wants)
+	}
+	fmt.Fprintln(b, "# HELP nektar_hub_offers_total Hub offers observed per domain.")
+	fmt.Fprintln(b, "# TYPE nektar_hub_offers_total counter")
+	for _, st := range top {
+		fmt.Fprintf(b, "nektar_hub_offers_total{domain=%q} %d\n", st.Domain, st.Offers)
+	}
+}
+
+func (a *App) writeHubBountyMetrics(b *strings.Builder) {
+	bounties, err := a.cfg.Hub.Store().ListBounties(false)
+	if err != nil || len(bounties) == 0 {
+		return
+	}
+	byDom := make(map[string]int)
+	for _, bt := range bounties {
+		byDom[bt.Domain] += bt.Filled
+	}
+	doms := make([]string, 0, len(byDom))
+	for d := range byDom {
+		doms = append(doms, d)
+	}
+	sort.Strings(doms)
+	fmt.Fprintln(b, "# HELP nektar_hub_bounties_filled_total Hub bounties filled per domain.")
+	fmt.Fprintln(b, "# TYPE nektar_hub_bounties_filled_total counter")
+	for _, d := range doms {
+		fmt.Fprintf(b, "nektar_hub_bounties_filled_total{domain=%q} %d\n", d, byDom[d])
+	}
+}
+
+func (a *App) writeHubEarningsMetrics(b *strings.Builder) {
+	earn, err := a.cfg.Hub.Store().FeeEarningsSummary(time.Now().Add(-24 * time.Hour).Unix())
+	if err != nil {
+		return
+	}
+	if len(earn.ByActionSats) > 0 {
+		acts := make([]string, 0, len(earn.ByActionSats))
+		for act := range earn.ByActionSats {
+			acts = append(acts, act)
+		}
+		sort.Strings(acts)
+		fmt.Fprintln(b, "# HELP nektar_hub_fee_earned_sats_total Total Hub operator BRC-105 fees earned by action in satoshis.")
+		fmt.Fprintln(b, "# TYPE nektar_hub_fee_earned_sats_total counter")
+		for _, act := range acts {
+			fmt.Fprintf(b, "nektar_hub_fee_earned_sats_total{action=%q} %d\n", act, earn.ByActionSats[act])
 		}
 	}
-
-	return []byte(b.String())
+	writePromCounter(b, "nektar_hub_fee_earned_total_sats", "Total Hub operator BRC-105 fees earned across all valves in satoshis.", float64(earn.TotalEarnedSats))
+	writePromCounter(b, "nektar_hub_egress_events_billed_total", "Total metered market events delivered on Hub egress streams.", float64(earn.TotalEgressDelivered))
+	writePromGauge(b, "nektar_hub_egress_active_accounts", "Active prepaid Hub egress credit accounts.", float64(earn.ActiveCreditAccounts))
+	writePromGauge(b, "nektar_hub_flagged_payers", "Payers permanently flagged for unsettleable fast payments.", float64(earn.FlaggedPayers))
+	writePromGauge(b, "nektar_hub_unmined_fast_sats", "Unmined fast-path Hub fee exposure in satoshis.", float64(earn.UnminedFastSats))
 }
 
 func (a *App) handleVerifyBadge(w http.ResponseWriter, r *http.Request) {
@@ -297,11 +337,12 @@ func (a *App) handleVerifyBadge(w http.ResponseWriter, r *http.Request) {
 			status = "verified"
 			color = "#16a34a"
 		case "amber":
-			if ver.CitationsUnavailable > 0 {
+			switch {
+			case ver.CitationsUnavailable > 0:
 				status = "tracker unavailable"
-			} else if ver.CitationsSuperseded > 0 {
+			case ver.CitationsSuperseded > 0:
 				status = "superseded"
-			} else {
+			default:
 				status = "anchored pending"
 			}
 			color = "#d97706"

@@ -42,10 +42,7 @@ func (s *Service) computeAnchorBatchMetaHash(shard string) []byte {
 }
 
 func (s *Service) checkExistingPendingAnchor(ctx context.Context, shard string, nextN int64, shardID string) (*store.BatchAnchor, error) {
-	existingPending, pErr := s.db.ListPendingAnchors()
-	if pErr != nil {
-		return nil, nil
-	}
+	existingPending, _ := s.db.ListPendingAnchors()
 	for _, p := range existingPending {
 		if p.Shard != shard || p.N != nextN {
 			continue
@@ -224,6 +221,33 @@ func (s *Service) finalizeAnchorBEEF(ctx context.Context, txid string, beef []by
 	return beef, settled, height, nil
 }
 
+func computeAnchorChainStep(anchors []store.BatchAnchor, root []byte, leafCount int) (nextN int64, rp, prevStateQ, mmrRoot []byte, err error) {
+	prevRp := core.Zero32Bytes()
+	prevStateQ = core.Zero32Bytes()
+	mmr, _ := core.NewMMR(nil)
+	for _, a := range anchors {
+		if rb := decodeHex32(a.RootHex); rb != nil {
+			_, _ = mmr.Append(rb)
+		}
+	}
+	_, _ = mmr.Append(root)
+	mmrRoot = mmr.Root()
+
+	if len(anchors) > 0 {
+		last := anchors[len(anchors)-1]
+		nextN = last.N + 1
+		prevRp, err = hex.DecodeString(last.ChainedHex)
+		if err != nil {
+			return 0, nil, nil, nil, err
+		}
+		if sq := decodeHex32(last.StateHash); sq != nil {
+			prevStateQ = sq
+		}
+	}
+	rp = core.ChainRp(prevRp, root, uint64(leafCount))
+	return nextN, rp, prevStateQ, mmrRoot, nil
+}
+
 // AnchorShard commits all unanchored fragments in shard into a real NektarAnchor BSV transaction,
 // enforcing Merkle Automaton StateHash (Q_n) chaining and O(log N) MmrRoot accumulation on-chain,
 // serialized per-shard with durable pre-broadcast pending_anchors persistence, guarded by SpendGuard.
@@ -254,30 +278,10 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 	if err != nil {
 		return nil, err
 	}
-	prevRp := core.Zero32Bytes()
-	prevStateQ := core.Zero32Bytes()
-	var nextN int64
-	mmr, _ := core.NewMMR(nil)
-	for _, a := range anchors {
-		if rb := decodeHex32(a.RootHex); rb != nil {
-			_, _ = mmr.Append(rb)
-		}
+	nextN, rp, prevStateQ, mmrRoot, err := computeAnchorChainStep(anchors, root, len(leaves))
+	if err != nil {
+		return nil, err
 	}
-	_, _ = mmr.Append(root)
-	mmrRoot := mmr.Root()
-
-	if len(anchors) > 0 {
-		last := anchors[len(anchors)-1]
-		nextN = last.N + 1
-		prevRp, err = hex.DecodeString(last.ChainedHex)
-		if err != nil {
-			return nil, err
-		}
-		if sq := decodeHex32(last.StateHash); sq != nil {
-			prevStateQ = sq
-		}
-	}
-	rp := core.ChainRp(prevRp, root, uint64(len(leaves)))
 	batchMetaHash := s.computeAnchorBatchMetaHash(shard)
 	nextStateQ := core.ChainStateQ(prevStateQ, root, batchMetaHash, mmrRoot)
 

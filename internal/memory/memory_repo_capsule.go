@@ -351,10 +351,7 @@ func (s *Service) findSingleFragmentTransition(shard, transitionHash string) ([]
 	return nil, nil
 }
 
-// ExportFragmentCapsuleStream builds and streams a compact, self-verifying .nkt sub-capsule for a single
-// (shard, seq) — containing its CommitObject, TreeObject, BlobObject, TransitionRecord, and NektarAnchor
-// lineage + SubsetDisclosureProof — for universal delivery across live BSV knowledge deals and P2P transfers.
-func (s *Service) ExportFragmentCapsuleStream(ctx context.Context, w io.Writer, shard string, seq int64, opts *CapsuleExportOpts) (*CapsuleExportResult, error) {
+func (s *Service) buildSingleFragmentCapsule(ctx context.Context, shard string, seq int64, opts *CapsuleExportOpts) (*memrepo.MemoryCapsule, error) {
 	if err := ValidateShardName(shard, false); err != nil {
 		return nil, err
 	}
@@ -369,8 +366,6 @@ func (s *Service) ExportFragmentCapsuleStream(ctx context.Context, w io.Writer, 
 		return nil, fmt.Errorf("memory: cannot export borg-encrypted fragment %s#%d as plaintext market capsule", shard, seq)
 	}
 
-	// Resolve plaintext bytes (opening CLKA ephemerally for authorized owner export if needed) so the
-	// buyer receives a self-contained verifiable fragment inside the BRC-369 sealed .nkt capsule.
 	principal := ownerPrincipal()
 	if opts != nil && opts.Principal != nil && opts.Principal.ID != "" {
 		principal = *opts.Principal
@@ -406,18 +401,7 @@ func (s *Service) ExportFragmentCapsuleStream(ctx context.Context, w io.Writer, 
 	if err != nil {
 		return nil, fmt.Errorf("memory: build fragment capsule blob: %w", err)
 	}
-	tr, err := memrepo.BuildTree([]memrepo.TreeEntry{{
-		Mode:          "100644",
-		Path:          blob.Path,
-		BlobHash:      blob.BlobHash,
-		MediaType:     blob.MediaType,
-		Size:          blob.Size,
-		ContentSHA256: blob.ContentSHA256,
-		ChirpURL:      blob.ChirpURL,
-		Encrypted:     blob.Encrypted,
-		Level:         blob.Level,
-		Class:         blob.Class,
-	}})
+	tr, err := memrepo.BuildTree([]memrepo.TreeEntry{treeEntryFromBlob(blob)})
 	if err != nil {
 		return nil, fmt.Errorf("memory: build fragment capsule tree: %w", err)
 	}
@@ -425,10 +409,7 @@ func (s *Service) ExportFragmentCapsuleStream(ctx context.Context, w io.Writer, 
 	var parents []memrepo.ParentRef
 	if frag.CommitHash != "" {
 		if origRow, rErr := s.db.GetMemCommit(frag.CommitHash); rErr == nil {
-			parents = append(parents, memrepo.ParentRef{
-				CommitHash: origRow.CommitHash,
-				AnchorTxID: origRow.AnchorTxID,
-			})
+			parents = append(parents, memrepo.ParentRef{CommitHash: origRow.CommitHash, AnchorTxID: origRow.AnchorTxID})
 		}
 	}
 	c, err := memrepo.FinalizeCommit(memrepo.CommitObject{
@@ -466,10 +447,9 @@ func (s *Service) ExportFragmentCapsuleStream(ctx context.Context, w io.Writer, 
 	}
 	genPub, genID, _ := s.resolveRepoGenesis(ctx, shard, allAnchors)
 	transitions, baseStateQ := s.findSingleFragmentTransition(shard, frag.TransitionHash)
-
 	frags := []store.FragmentRecord{frag}
 	commits := []memrepo.CommitObject{c}
-	capObj := &memrepo.MemoryCapsule{
+	return &memrepo.MemoryCapsule{
 		Format:         memrepo.CapsuleFormatVersion,
 		Repo:           shard,
 		Branch:         memrepo.DefaultBranch,
@@ -488,6 +468,16 @@ func (s *Service) ExportFragmentCapsuleStream(ctx context.Context, w io.Writer, 
 		Anchors:        anchors,
 		Fragments:      frags,
 		BatchProofs:    s.buildCapsuleBatchProofs(shard, anchors, frags, commits),
+	}, nil
+}
+
+// ExportFragmentCapsuleStream builds and streams a compact, self-verifying .nkt sub-capsule for a single
+// (shard, seq) — containing its CommitObject, TreeObject, BlobObject, TransitionRecord, and NektarAnchor
+// lineage + SubsetDisclosureProof — for universal delivery across live BSV knowledge deals and P2P transfers.
+func (s *Service) ExportFragmentCapsuleStream(ctx context.Context, w io.Writer, shard string, seq int64, opts *CapsuleExportOpts) (*CapsuleExportResult, error) {
+	capObj, err := s.buildSingleFragmentCapsule(ctx, shard, seq, opts)
+	if err != nil {
+		return nil, err
 	}
 	encOpts := s.capsuleEncodeOpts(ctx, opts)
 	cw := &countingWriter{w: w}
@@ -872,6 +862,59 @@ func persistCapsuleTransitionsAndAnchorsTx(
 	return nil
 }
 
+func (s *Service) verifyCapsuleForImport(
+	ctx context.Context,
+	capObj *memrepo.MemoryCapsule,
+	preVer *memrepo.CapsuleVerifyReport,
+	targetRepo, dstBranch string,
+	mergeIntoMain bool,
+) (*memrepo.CapsuleVerifyReport, *CapsuleImportResult, error) {
+	if preVer != nil && preVer.OK {
+		return preVer, nil, nil
+	}
+	localBase := s.resolveLocalBaseAnchor(targetRepo, capObj, mergeIntoMain)
+	ver, err := memrepo.VerifyCapsuleWithOpts(ctx, capObj, memrepo.CapsuleVerifyOpts{
+		Objects:         s.objects,
+		Tracker:         s.port.Tracker(),
+		MemoryMode:      s.port.Network() == "memory",
+		LocalBaseAnchor: localBase,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if !ver.OK {
+		return ver, &CapsuleImportResult{Repo: targetRepo, Branch: dstBranch, Verification: ver}, fmt.Errorf("memory: capsule verification failed: %s", ver.Reason)
+	}
+	return ver, nil, nil
+}
+
+func (s *Service) resolveCapsuleImportShards(targetRepo, dstBranch string, mergeIntoMain bool, capObj *memrepo.MemoryCapsule) (isForeign bool, anchorTargetShard, importBranch string) {
+	isForeign = mergeIntoMain || !strings.EqualFold(capObj.OwnerPub, s.port.IdentityPubHex()) || !strings.EqualFold(targetRepo, capObj.Repo)
+	anchorTargetShard = targetRepo
+	if isForeign {
+		tag := capObj.GenesisShardID
+		if tag == "" {
+			tag = capObj.Repo
+		}
+		if tag == "" {
+			tag = "external"
+		}
+		anchorTargetShard = "import:" + tag
+	}
+	importBranch = dstBranch
+	if mergeIntoMain {
+		tag := capObj.GenesisShardID
+		if len(tag) > 8 {
+			tag = tag[:8]
+		}
+		if tag == "" {
+			tag = "import"
+		}
+		importBranch = "fork/" + tag
+	}
+	return isForeign, anchorTargetShard, importBranch
+}
+
 func (s *Service) importDecodedCapsule(
 	ctx context.Context,
 	cap *memrepo.MemoryCapsule,
@@ -894,65 +937,25 @@ func (s *Service) importDecodedCapsule(
 		return nil, err
 	}
 
-	ver := preVer
-	if ver == nil || !ver.OK {
-		localBase := s.resolveLocalBaseAnchor(targetRepo, cap, mergeIntoMain)
-		ver, err = memrepo.VerifyCapsuleWithOpts(ctx, cap, memrepo.CapsuleVerifyOpts{
-			Objects:         s.objects,
-			Tracker:         s.port.Tracker(),
-			MemoryMode:      s.port.Network() == "memory",
-			LocalBaseAnchor: localBase,
-		})
-		if err != nil {
-			return nil, err
-		}
-		if !ver.OK {
-			return &CapsuleImportResult{Repo: targetRepo, Branch: dstBranch, Verification: ver}, fmt.Errorf("memory: capsule verification failed: %s", ver.Reason)
-		}
+	ver, failRes, err := s.verifyCapsuleForImport(ctx, cap, preVer, targetRepo, dstBranch, mergeIntoMain)
+	if err != nil {
+		return failRes, err
 	}
 
 	unlock := s.lockShard(targetRepo)
 	defer unlock()
 
-	// Isolate foreign Seller anchors under "import:<genesis>" so importing a third-party capsule
-	// into targetRepo NEVER overwrites or bricks the local node's own NektarAnchor UTXO chain!
-	isForeignImport := mergeIntoMain || !strings.EqualFold(cap.OwnerPub, s.port.IdentityPubHex()) || !strings.EqualFold(targetRepo, cap.Repo)
-	anchorTargetShard := targetRepo
-	if isForeignImport {
-		tag := cap.GenesisShardID
-		if tag == "" {
-			tag = cap.Repo
-		}
-		if tag == "" {
-			tag = "external"
-		}
-		anchorTargetShard = "import:" + tag
-	}
-
-	// Fail closed BEFORE mutating local state if any imported anchor conflicts with an existing anchor at batch n.
+	isForeignImport, anchorTargetShard, importBranch := s.resolveCapsuleImportShards(targetRepo, dstBranch, mergeIntoMain, cap)
 	if err := s.checkCapsuleAnchorConflicts(targetRepo, anchorTargetShard, cap); err != nil {
 		return nil, err
 	}
 
 	now := time.Now().Unix()
-	importBranch := dstBranch
-	if mergeIntoMain {
-		tag := cap.GenesisShardID
-		if len(tag) > 8 {
-			tag = tag[:8]
-		}
-		if tag == "" {
-			tag = "import"
-		}
-		importBranch = "fork/" + tag
-	}
-
 	var lastHead memrepo.CommitObject
 	if len(cap.Commits) > 0 {
 		lastHead = cap.Commits[len(cap.Commits)-1]
 	}
 
-	// Pre-prepare the 2-parent merge commit snapshot BEFORE opening the single atomic SQLite tx.
 	var mergePlan *preparedCapsuleMerge
 	if mergeIntoMain && lastHead.CommitHash != "" {
 		mergePlan, err = s.prepareCapsuleMerge(ctx, targetRepo, dstBranch, cap, lastHead)

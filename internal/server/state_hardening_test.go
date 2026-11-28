@@ -17,7 +17,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-func newServerHardeningFixture(t *testing.T) (*App, *store.DB, *market.Engine, *market.Broker) {
+func newServerHardeningFixture(t *testing.T) (*App, *store.DB, *market.Broker) {
 	t.Helper()
 	ctx := context.Background()
 	db, err := store.Open(":memory:")
@@ -52,12 +52,12 @@ func newServerHardeningFixture(t *testing.T) (*App, *store.DB, *market.Engine, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	return app, db, mkt, broker
+	return app, db, broker
 }
 
 // TestRestateNotMountedOnPublicPortAndHonestTelemetry covers R1, R12, and F26.
 func TestRestateNotMountedOnPublicPortAndHonestTelemetry(t *testing.T) {
-	app, _, _, _ := newServerHardeningFixture(t)
+	app, _, _ := newServerHardeningFixture(t)
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 
@@ -98,7 +98,7 @@ func TestRestateNotMountedOnPublicPortAndHonestTelemetry(t *testing.T) {
 // TestCrossInterfacePaymentReplayRejected covers F4:
 // A payment txid / UTXO outpoint claimed via HTTP 402 paywall is atomically rejected on replay or conflicting outpoint!
 func TestCrossInterfacePaymentReplayRejected(t *testing.T) {
-	app, db, _, _ := newServerHardeningFixture(t)
+	app, db, _ := newServerHardeningFixture(t)
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 
@@ -128,7 +128,7 @@ func TestCrossInterfacePaymentReplayRejected(t *testing.T) {
 
 // TestFaucetIgnoresSpoofedXForwardedForByDefault covers F15.
 func TestFaucetIgnoresSpoofedXForwardedForByDefault(t *testing.T) {
-	app, _, _, _ := newServerHardeningFixture(t)
+	app, _, _ := newServerHardeningFixture(t)
 	t.Setenv("NEKTAR_TRUST_PROXY", "")
 
 	// 5 requests from same RemoteAddr with DIFFERENT spoofed X-Forwarded-For headers must hit the 5/hr rate limit on the 6th!

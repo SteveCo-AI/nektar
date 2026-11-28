@@ -107,30 +107,60 @@ func (s *Service) emitShardedOrFallbackTree(rawTr, fallback *memrepo.TreeObject,
 	}
 }
 
-func (s *Service) shouldRedactCapsuleBlob(
-	repo, short string,
-	e memrepo.TreeEntry,
-	b *memrepo.BlobObject,
-	polText string,
-	principal policy.Principal,
-	disallowBorg bool,
-	redactedMap map[string]bool,
-) bool {
-	if b.Forgotten || b.Redacted || redactedMap[b.BlobHash] {
+type capsuleBlobFilter struct {
+	repo         string
+	polText      string
+	principal    policy.Principal
+	disallowBorg bool
+	redactedMap  map[string]bool
+}
+
+func (f capsuleBlobFilter) shouldRedact(short string, e memrepo.TreeEntry, b *memrepo.BlobObject) bool {
+	if b.Forgotten || b.Redacted || f.redactedMap[b.BlobHash] {
 		return true
 	}
-	if disallowBorg && b.BorgGroup != "" {
+	if f.disallowBorg && b.BorgGroup != "" {
 		return true
 	}
 	lvl, cls := resolveEntryLevelAndClass(e, *b)
-	dec, err := policy.Authorize(polText, principal, "read", policy.Resource{
+	dec, err := policy.Authorize(f.polText, f.principal, "read", policy.Resource{
 		Type:  "Fragment",
-		ID:    fmt.Sprintf("%s@%s:%s", repo, short, e.Path),
+		ID:    fmt.Sprintf("%s@%s:%s", f.repo, short, e.Path),
 		Level: int64(lvl),
-		Shard: repo,
+		Shard: f.repo,
 		Class: cls,
 	})
 	return err != nil || !dec.Allow
+}
+
+func (s *Service) collectCapsuleTreeBlobs(
+	tr *memrepo.TreeObject,
+	short string,
+	filter capsuleBlobFilter,
+	collectChirpHashes bool,
+	blobs map[string]memrepo.BlobObject,
+) [][32]byte {
+	var chirpHashes [][32]byte
+	for _, e := range tr.Entries {
+		if _, bSeen := blobs[e.BlobHash]; bSeen {
+			continue
+		}
+		b, bErr := s.loadBlobObject(e.BlobHash)
+		if bErr != nil || b == nil {
+			continue
+		}
+		if filter.shouldRedact(short, e, b) {
+			blobs[b.BlobHash] = b.ToRedactedStub()
+			continue
+		}
+		blobs[b.BlobHash] = *b
+		if collectChirpHashes && b.ChirpURL != "" && !b.Encrypted && !b.Forgotten && !b.Redacted {
+			if hs, cErr := bstack.CollectChirpHashes(s.objects, b.ChirpURL); cErr == nil {
+				chirpHashes = append(chirpHashes, hs...)
+			}
+		}
+	}
+	return chirpHashes
 }
 
 // collectCapsuleDAGObjects loads all trees and blobs referenced by commits while STRICTLY PRESERVING
@@ -151,6 +181,13 @@ func (s *Service) collectCapsuleDAGObjects(
 	polText := s.policyText
 	s.mu.RUnlock()
 	redactedMap, _ := s.db.ListRedactedBlobs()
+	filter := capsuleBlobFilter{
+		repo:         repo,
+		polText:      polText,
+		principal:    principal,
+		disallowBorg: disallowBorg,
+		redactedMap:  redactedMap,
+	}
 
 	trees := make(map[string]memrepo.TreeObject)
 	blobs := make(map[string]memrepo.BlobObject)
@@ -168,35 +205,31 @@ func (s *Service) collectCapsuleDAGObjects(
 		if tErr != nil || tr == nil {
 			continue
 		}
-		// Preserve exact committed tree structure (sharded root + bucket subtrees OR flat tree).
 		if len(rawTr.Subtrees) > 0 {
 			s.emitShardedOrFallbackTree(rawTr, tr, trees)
 		} else {
 			trees[rawTr.TreeHash] = *rawTr
 		}
-
 		short := c.CommitHash[:min(7, len(c.CommitHash))]
-		for _, e := range tr.Entries {
-			if _, bSeen := blobs[e.BlobHash]; bSeen {
-				continue
-			}
-			b, bErr := s.loadBlobObject(e.BlobHash)
-			if bErr != nil || b == nil {
-				continue
-			}
-			if s.shouldRedactCapsuleBlob(repo, short, e, b, polText, principal, disallowBorg, redactedMap) {
-				blobs[b.BlobHash] = b.ToRedactedStub()
-				continue
-			}
-			blobs[b.BlobHash] = *b
-			if collectChirpHashes && b.ChirpURL != "" && !b.Encrypted && !b.Forgotten && !b.Redacted {
-				if hs, cErr := bstack.CollectChirpHashes(s.objects, b.ChirpURL); cErr == nil {
-					chirpHashes = append(chirpHashes, hs...)
-				}
+		chirpHashes = append(chirpHashes, s.collectCapsuleTreeBlobs(tr, short, filter, collectChirpHashes, blobs)...)
+	}
+	return trees, blobs, chirpHashes
+}
+
+func (s *Service) mergeFilteredCommitBlobs(filteredBlobs, blobs map[string]memrepo.BlobObject, collectChirpHashes bool) [][32]byte {
+	var chirpHashes [][32]byte
+	for bh, b := range filteredBlobs {
+		if _, bSeen := blobs[bh]; bSeen {
+			continue
+		}
+		blobs[bh] = b
+		if collectChirpHashes && b.ChirpURL != "" && !b.Encrypted && !b.Forgotten {
+			if hs, cErr := bstack.CollectChirpHashes(s.objects, b.ChirpURL); cErr == nil {
+				chirpHashes = append(chirpHashes, hs...)
 			}
 		}
 	}
-	return trees, blobs, chirpHashes
+	return chirpHashes
 }
 
 // collectCommitDAGObjects loads and Cedar-filters all trees and blobs referenced by commits,
@@ -231,80 +264,49 @@ func (s *Service) collectCommitDAGObjects(
 		}
 		filteredTree, filteredBlobs := s.filterTreeForPrincipal(repo, c.CommitHash, tr, rawBlobs, principal, disallowBorg)
 		if len(rawTr.Subtrees) > 0 && len(filteredTree.Entries) == len(tr.Entries) {
-			// Unredacted sharded root: emit canonical v2 root + deduplicated bucket subtrees so capsules stay 50x smaller!
 			s.emitShardedOrFallbackTree(rawTr, filteredTree, trees)
 		} else {
 			trees[tr.TreeHash] = *filteredTree
 		}
-		for bh, b := range filteredBlobs {
-			if _, bSeen := blobs[bh]; bSeen {
-				continue
-			}
-			blobs[bh] = b
-			if collectChirpHashes && b.ChirpURL != "" && !b.Encrypted && !b.Forgotten {
-				if hs, cErr := bstack.CollectChirpHashes(s.objects, b.ChirpURL); cErr == nil {
-					chirpHashes = append(chirpHashes, hs...)
-				}
-			}
-		}
+		chirpHashes = append(chirpHashes, s.mergeFilteredCommitBlobs(filteredBlobs, blobs, collectChirpHashes)...)
 	}
 	return trees, blobs, chirpHashes
 }
 
-// BuildRepoGoGitProjectionAuthorized projects repo's uncapped commit DAG into go-git/v5 while
-// filtering every commit's tree and blobs through Cedar read authorization and optional Borg exclusion.
-//
-//nolint:revive // exported API signature preserved
-func (s *Service) BuildRepoGoGitProjectionAuthorized(ctx context.Context, repo string, principal policy.Principal, disallowBorg bool) (
-	*memrepo.GoGitProjection,
-	[]memrepo.CommitObject,
-	map[string]memrepo.TreeObject,
-	map[string]memrepo.BlobObject,
-	error,
-) {
-	if err := ValidateShardName(repo, isOperatorPrincipal(principal)); err != nil {
-		return nil, nil, nil, nil, err
-	}
+type projectionCacheKeyInput struct {
+	repo         string
+	principal    policy.Principal
+	disallowBorg bool
+	polHash      string
+	fragCount    int
+	brRows       []store.MemBranchRow
+	tgRows       []store.MemTagRow
+	anchSums     []store.BatchAnchor
+}
 
-	brRows, _ := s.db.ListMemBranches(repo)
-	tgRows, _ := s.db.ListMemTags(repo)
-	anchSums, _ := s.db.ListAnchorSummaries(repo)
-	fragCount, _ := s.db.CountShardFragments(repo)
-
+func buildProjectionCacheKey(in projectionCacheKeyInput) string {
 	var keyBuf strings.Builder
-	fmt.Fprintf(&keyBuf, "%s|%s|%s|%d|%t|%s|%d", repo, principal.Type, principal.ID, principal.Level, disallowBorg, s.PolicyCommit().Hash, fragCount)
-	for _, b := range brRows {
+	fmt.Fprintf(&keyBuf, "%s|%s|%s|%d|%t|%s|%d", in.repo, in.principal.Type, in.principal.ID, in.principal.Level, in.disallowBorg, in.polHash, in.fragCount)
+	for _, b := range in.brRows {
 		fmt.Fprintf(&keyBuf, "|B:%s=%s", b.Branch, b.HeadCommit)
 	}
-	for _, tg := range tgRows {
+	for _, tg := range in.tgRows {
 		fmt.Fprintf(&keyBuf, "|T:%s=%s", tg.Tag, tg.CommitHash)
 	}
-	if len(anchSums) > 0 {
-		last := anchSums[len(anchSums)-1]
-		fmt.Fprintf(&keyBuf, "|A:%d:%d:%s:%t", len(anchSums), last.N, last.TxID, last.Settled)
+	if len(in.anchSums) > 0 {
+		last := in.anchSums[len(in.anchSums)-1]
+		fmt.Fprintf(&keyBuf, "|A:%d:%d:%s:%t", len(in.anchSums), last.N, last.TxID, last.Settled)
 	}
-	cacheKey := keyBuf.String()
+	return keyBuf.String()
+}
 
-	s.projCacheMu.RLock()
-	if cached, ok := s.projCache[cacheKey]; ok {
-		s.projCacheMu.RUnlock()
-		return cached.proj, cached.commits, cached.trees, cached.blobs, nil
-	}
-	s.projCacheMu.RUnlock()
-
-	rows, err := s.db.ListAllMemCommits(repo)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-	commits := make([]memrepo.CommitObject, 0, len(rows))
-	for _, r := range rows {
-		commits = append(commits, commitFromRow(r))
-	}
-	trees, blobs, _ := s.collectCommitDAGObjects(repo, commits, principal, disallowBorg, false)
-
-	// Ephemerally decrypt authorized CLKA blobs in memory for go-git projection (Myers diffs,
-	// git blame, 3-way diff3 merges, revert, cherry-pick) while NEVER writing plaintext to SQLite/CHIRP.
-	// Unauthorized levels fail closed inside OpenFragmentForPrincipal and remain encrypted opaque blobs!
+func (s *Service) prepareProjectionTreesAndBlobs(
+	ctx context.Context,
+	trees map[string]memrepo.TreeObject,
+	blobs map[string]memrepo.BlobObject,
+	principal policy.Principal,
+	disallowBorg bool,
+) (map[string]memrepo.TreeObject, map[string]memrepo.BlobObject, int) {
 	projTrees := make(map[string]memrepo.TreeObject, len(trees))
 	projBlobs := make(map[string]memrepo.BlobObject, len(blobs))
 	decryptedHashes := make(map[string]bool)
@@ -341,6 +343,56 @@ func (s *Service) BuildRepoGoGitProjectionAuthorized(ctx context.Context, repo s
 		}
 		projTrees[th] = cp
 	}
+	return projTrees, projBlobs, len(decryptedHashes)
+}
+
+// BuildRepoGoGitProjectionAuthorized projects repo's uncapped commit DAG into go-git/v5 while
+// filtering every commit's tree and blobs through Cedar read authorization and optional Borg exclusion.
+//
+//nolint:revive // exported API signature preserved
+func (s *Service) BuildRepoGoGitProjectionAuthorized(ctx context.Context, repo string, principal policy.Principal, disallowBorg bool) (
+	*memrepo.GoGitProjection,
+	[]memrepo.CommitObject,
+	map[string]memrepo.TreeObject,
+	map[string]memrepo.BlobObject,
+	error,
+) {
+	if err := ValidateShardName(repo, isOperatorPrincipal(principal)); err != nil {
+		return nil, nil, nil, nil, err
+	}
+
+	brRows, _ := s.db.ListMemBranches(repo)
+	tgRows, _ := s.db.ListMemTags(repo)
+	anchSums, _ := s.db.ListAnchorSummaries(repo)
+	fragCount, _ := s.db.CountShardFragments(repo)
+	cacheKey := buildProjectionCacheKey(projectionCacheKeyInput{
+		repo:         repo,
+		principal:    principal,
+		disallowBorg: disallowBorg,
+		polHash:      s.PolicyCommit().Hash,
+		fragCount:    fragCount,
+		brRows:       brRows,
+		tgRows:       tgRows,
+		anchSums:     anchSums,
+	})
+
+	s.projCacheMu.RLock()
+	if cached, ok := s.projCache[cacheKey]; ok {
+		s.projCacheMu.RUnlock()
+		return cached.proj, cached.commits, cached.trees, cached.blobs, nil
+	}
+	s.projCacheMu.RUnlock()
+
+	rows, err := s.db.ListAllMemCommits(repo)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	commits := make([]memrepo.CommitObject, 0, len(rows))
+	for _, r := range rows {
+		commits = append(commits, commitFromRow(r))
+	}
+	trees, blobs, _ := s.collectCommitDAGObjects(repo, commits, principal, disallowBorg, false)
+	projTrees, projBlobs, decCount := s.prepareProjectionTreesAndBlobs(ctx, trees, blobs, principal, disallowBorg)
 
 	branches := make([]memrepo.BranchRef, 0, len(brRows))
 	for _, b := range brRows {
@@ -353,7 +405,6 @@ func (s *Service) BuildRepoGoGitProjectionAuthorized(ctx context.Context, repo s
 			UpdatedAt:      b.UpdatedAt,
 		})
 	}
-
 	tags := make([]memrepo.TagRef, 0, len(tgRows))
 	for _, tg := range tgRows {
 		tags = append(tags, tagFromRow(tg))
@@ -365,7 +416,7 @@ func (s *Service) BuildRepoGoGitProjectionAuthorized(ctx context.Context, repo s
 	}
 
 	// Never cache projections that hold ephemerally decrypted CLKA plaintext in heap RAM across requests.
-	if len(decryptedHashes) == 0 {
+	if decCount == 0 {
 		s.projCacheMu.Lock()
 		if s.projCache == nil || len(s.projCache) >= 16 {
 			s.projCache = make(map[string]*cachedGoGitProjection, 8)
@@ -378,7 +429,6 @@ func (s *Service) BuildRepoGoGitProjectionAuthorized(ctx context.Context, repo s
 		}
 		s.projCacheMu.Unlock()
 	}
-
 	return proj, commits, projTrees, projBlobs, nil
 }
 

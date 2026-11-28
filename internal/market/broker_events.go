@@ -75,29 +75,9 @@ func (b *Broker) electedPlaneTopics() []string {
 	add("tm_finger")
 	add("tm_bstore_" + bstack.NormalizeBstoreBucket("nektar"))
 
-	if b.mem != nil && b.mem.DB() != nil {
-		var listings []struct{ Domains []string }
-		if fj := b.engine.FastJournal(); fj != nil {
-			if ls, err := fj.CachedListings(b.mem.DB()); err == nil {
-				for _, l := range ls {
-					if l.Active {
-						listings = append(listings, struct{ Domains []string }{Domains: l.Domains})
-					}
-				}
-			}
-		} else if ls, err := b.mem.DB().ListSellListings(); err == nil {
-			for _, l := range ls {
-				if l.Active {
-					listings = append(listings, struct{ Domains []string }{Domains: l.Domains})
-				}
-			}
-		}
-		for _, l := range listings {
-			for _, d := range l.Domains {
-				if dt := bstack.DomainTopic(netName, d); dt != "" {
-					add(dt)
-				}
-			}
+	for _, d := range b.activeListingDomains() {
+		if dt := bstack.DomainTopic(netName, d); dt != "" {
+			add(dt)
 		}
 	}
 	return out
@@ -153,69 +133,88 @@ func (b *Broker) handlePlaneDelivery(ctx context.Context, hubURL string, seq int
 	return false
 }
 
+type hubEgressGetReq struct {
+	client   *http.Client
+	urlStr   string
+	authKind string
+	hubURL   string
+	cursor   int64
+	extra    string
+	setPub   bool
+}
+
+func (b *Broker) doHubEgressGet(ctx context.Context, r hubEgressGetReq) (*http.Response, int, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.urlStr, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		if r.setPub {
+			if pub := b.PubHex(); pub != "" {
+				req.Header.Set("X-Nektar-Pub", pub)
+			}
+		}
+		b.attachHubEgressAuth(req, r.authKind, r.hubURL, r.cursor, r.extra)
+		resp, err := r.client.Do(req)
+		if err != nil {
+			return nil, 0, err
+		}
+		if resp.StatusCode == http.StatusPaymentRequired && attempt == 0 {
+			minTopup, _ := strconv.ParseUint(strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
+			resp.Body.Close()
+			if _, tErr := b.disc.TopUpHubEgressCredits(ctx, r.hubURL, minTopup, b.PubHex()); tErr == nil {
+				continue
+			}
+			return nil, http.StatusPaymentRequired, fmt.Errorf("%s 402 at %s", r.authKind, r.hubURL)
+		}
+		if resp.StatusCode != http.StatusOK {
+			code := resp.StatusCode
+			resp.Body.Close()
+			return nil, code, fmt.Errorf("%s HTTP %d at %s", r.authKind, code, r.hubURL)
+		}
+		return resp, http.StatusOK, nil
+	}
+	return nil, 0, fmt.Errorf("%s empty response at %s", r.authKind, r.hubURL)
+}
+
 func (b *Broker) repairHubPlaneGap(ctx context.Context, hubURL string, fromSeq, toSeq uint64, topicsCSV string, topicByID map[[32]byte]string) error {
 	base := strings.TrimRight(hubURL, "/")
 	for chunkFrom := fromSeq; chunkFrom <= toSeq; {
-		chunkTo := toSeq
-		if chunkTo-chunkFrom >= 500 {
-			chunkTo = chunkFrom + 499
-		}
+		chunkTo := min(toSeq, chunkFrom+499)
 		u := fmt.Sprintf("%s/plane/nack?from=%d&to=%d", base, chunkFrom, chunkTo)
 		if topicsCSV != "" {
 			u += "&topics=" + url.QueryEscape(topicsCSV)
 		}
-		var resp *http.Response
-		for attempt := 0; attempt < 2; attempt++ {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-			if err != nil {
-				return err
-			}
-			b.attachHubEgressAuth(req, "hub_plane_nack", hubURL, int64(chunkFrom), topicsCSV)
-			r, err := b.httpClient.Do(req)
-			if err != nil {
-				return err
-			}
-			if r.StatusCode == http.StatusPaymentRequired && attempt == 0 {
-				minTopup, _ := strconv.ParseUint(strings.TrimSpace(r.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
-				r.Body.Close()
-				if _, tErr := b.disc.TopUpHubEgressCredits(ctx, hubURL, minTopup, b.PubHex()); tErr == nil {
-					continue
-				}
-				return fmt.Errorf("plane nack 402 at %s", hubURL)
-			}
-			if r.StatusCode != http.StatusOK {
-				r.Body.Close()
-				return fmt.Errorf("plane nack HTTP %d at %s", r.StatusCode, hubURL)
-			}
-			resp = r
-			break
-		}
-		if resp == nil {
-			return fmt.Errorf("plane nack empty response at %s", hubURL)
-		}
-		err := func() error {
-			defer resp.Body.Close()
-			for {
-				frame, dErr := hub.DecodePlaneFrame(resp.Body, hub.MaxPlaneObjectLen)
-				if dErr != nil {
-					if errors.Is(dErr, io.EOF) {
-						return nil
-					}
-					return dErr
-				}
-				if topic, ok := topicByID[frame.TopicID]; ok {
-					if b.handlePlaneDelivery(ctx, hubURL, int64(frame.FlowSeq), topic, frame.BEEF) {
-						return errors.New("transient tracker outage during plane nack")
-					}
-				}
-			}
-		}()
+		resp, _, err := b.doHubEgressGet(ctx, hubEgressGetReq{
+			client: b.httpClient, urlStr: u, authKind: "hub_plane_nack", hubURL: hubURL, cursor: int64(chunkFrom), extra: topicsCSV,
+		})
 		if err != nil {
+			return err
+		}
+		if err := b.consumePlaneNackResponse(ctx, hubURL, resp.Body, topicByID); err != nil {
 			return err
 		}
 		chunkFrom = chunkTo + 1
 	}
 	return nil
+}
+
+func (b *Broker) consumePlaneNackResponse(ctx context.Context, hubURL string, body io.ReadCloser, topicByID map[[32]byte]string) error {
+	defer body.Close()
+	for {
+		frame, dErr := hub.DecodePlaneFrame(body, hub.MaxPlaneObjectLen)
+		if dErr != nil {
+			if errors.Is(dErr, io.EOF) {
+				return nil
+			}
+			return dErr
+		}
+		if topic, ok := topicByID[frame.TopicID]; ok {
+			if b.handlePlaneDelivery(ctx, hubURL, int64(frame.FlowSeq), topic, frame.BEEF) {
+				return errors.New("transient tracker outage during plane nack")
+			}
+		}
+	}
 }
 
 // ReconnectStreams cancels and restarts active Hub /plane/stream (or /events fallback) loops
@@ -411,201 +410,217 @@ func (b *Broker) sseHostLoop(ctx context.Context, hubURL string) {
 				return
 			}
 			if status == http.StatusNotFound {
-				// Legacy mock test server without /plane/stream: fall back cleanly to /events SSE.
 				useSSEFallback = true
 				continue
 			}
-			if ok {
-				backoff = 250 * time.Millisecond
-			}
-			jitter := time.Duration(float64(backoff) * (0.5 + rand.Float64()))
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(jitter):
-			}
-			if backoff < 2*time.Second {
-				backoff *= 2
-			}
+			backoff = b.sleepReconnectBackoff(ctx, backoff, ok)
 			continue
 		}
-
-		cursor := b.loadCursor(hubURL)
-		urlStr := fmt.Sprintf("%s/events?cursor=%d&format=slim", strings.TrimRight(hubURL, "/"), cursor)
-		domainsCSV := ""
-		if fj := b.engine.FastJournal(); fj != nil {
-			if listings, lErr := fj.CachedListings(b.mem.DB()); lErr == nil {
-				if len(listings) == 0 {
-					urlStr += "&kinds=offer"
-				} else {
-					hasWild := false
-					domSeen := make(map[string]bool, 8)
-					var listedDoms []string
-					for i := range listings {
-						if !listings[i].Active {
-							continue
-						}
-						for _, d := range listings[i].Domains {
-							dl := strings.ToLower(strings.TrimSpace(d))
-							if dl == "*" {
-								hasWild = true
-								break
-							}
-							if dl != "" && !domSeen[dl] {
-								domSeen[dl] = true
-								listedDoms = append(listedDoms, dl)
-							}
-						}
-						if hasWild {
-							break
-						}
-					}
-					if !hasWild && len(listedDoms) > 0 {
-						domainsCSV = strings.Join(listedDoms, ",")
-						urlStr += "&domains=" + domainsCSV
-					}
-				}
-			}
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-		if err != nil {
+		ok, retryQuick, fatal := b.consumeSSEHostOnce(ctx, hubURL)
+		if fatal || ctx.Err() != nil {
 			return
 		}
-		if cursor > 0 {
-			req.Header.Set("Last-Event-ID", strconv.FormatInt(cursor, 10))
-		}
-		if pub := b.PubHex(); pub != "" {
-			req.Header.Set("X-Nektar-Pub", pub)
-		}
-		b.attachHubEgressAuth(req, "hub_events", hubURL, cursor, domainsCSV)
-		// Streaming SSRF-hardened client with no total timeout (context cancels cleanly on shutdown).
-		resp, err := b.sseClient.Do(req)
-		if err == nil && resp.StatusCode == http.StatusPaymentRequired {
-			minTopup, _ := strconv.ParseUint(strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
-			resp.Body.Close()
-			if _, tErr := b.disc.TopUpHubEgressCredits(ctx, hubURL, minTopup, b.PubHex()); tErr == nil {
-				backoff = 100 * time.Millisecond
-				continue
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(3 * time.Second):
-			}
+		if retryQuick {
+			backoff = 100 * time.Millisecond
 			continue
 		}
-		if err != nil || resp.StatusCode != http.StatusOK {
-			if resp != nil {
-				resp.Body.Close()
-			}
-			jitter := time.Duration(float64(backoff) * (0.5 + rand.Float64()))
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(jitter):
-			}
-			if backoff < 2*time.Second {
-				backoff *= 2
-			}
-			continue
-		}
+		backoff = b.sleepReconnectBackoff(ctx, backoff, ok)
+	}
+}
+
+func (b *Broker) sleepReconnectBackoff(ctx context.Context, backoff time.Duration, reset bool) time.Duration {
+	if reset {
 		backoff = 250 * time.Millisecond
-		if lsStr := strings.TrimSpace(resp.Header.Get("X-Nektar-Latest-Seq")); lsStr != "" {
-			if latest, pErr := strconv.ParseInt(lsStr, 10, 64); pErr == nil && latest < cursor {
-				b.resetCursor(hubURL)
+	}
+	jitter := time.Duration(float64(backoff) * (0.5 + rand.Float64()))
+	select {
+	case <-ctx.Done():
+	case <-time.After(jitter):
+	}
+	if backoff < 2*time.Second {
+		backoff *= 2
+	}
+	return backoff
+}
+
+func (b *Broker) buildSSEEventsURL(hubURL string, cursor int64) (string, string) {
+	urlStr := fmt.Sprintf("%s/events?cursor=%d&format=slim", strings.TrimRight(hubURL, "/"), cursor)
+	fj := b.engine.FastJournal()
+	if fj == nil {
+		return urlStr, ""
+	}
+	listings, lErr := fj.CachedListings(b.mem.DB())
+	if lErr != nil {
+		return urlStr, ""
+	}
+	if len(listings) == 0 {
+		return urlStr + "&kinds=offer", ""
+	}
+	domainsCSV, hasWild := activeListedDomainsCSV(listings)
+	if !hasWild && domainsCSV != "" {
+		return urlStr + "&domains=" + domainsCSV, domainsCSV
+	}
+	return urlStr, ""
+}
+
+func activeListedDomainsCSV(listings []store.SellListing) (string, bool) {
+	domSeen := make(map[string]bool, 8)
+	var listedDoms []string
+	for i := range listings {
+		if !listings[i].Active {
+			continue
+		}
+		for _, d := range listings[i].Domains {
+			dl := strings.ToLower(strings.TrimSpace(d))
+			if dl == "*" {
+				return "", true
+			}
+			if dl != "" && !domSeen[dl] {
+				domSeen[dl] = true
+				listedDoms = append(listedDoms, dl)
 			}
 		}
-		b.sseConnected.Add(1)
-		b.signalSSEConnected()
-		sc := bufio.NewScanner(resp.Body)
-		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		fastDispatch := b.engine.FastJournal() != nil
-		var (
-			dispatchCh chan bstack.MarketEvent
-			dispatchWG sync.WaitGroup
-		)
-		if fastDispatch {
-			dispatchCh = make(chan bstack.MarketEvent, 512)
-			for i := 0; i < 8; i++ {
-				dispatchWG.Add(1)
-				go func() {
-					defer dispatchWG.Done()
-					for ev := range dispatchCh {
-						if !b.handleMarketEvent(ctx, ev) {
-							b.saveCursor(hubURL, ev.Seq)
-						}
+	}
+	return strings.Join(listedDoms, ","), false
+}
+
+func (b *Broker) consumeSSEHostOnce(ctx context.Context, hubURL string) (connected, retryQuick, fatal bool) {
+	cursor := b.loadCursor(hubURL)
+	urlStr, domainsCSV := b.buildSSEEventsURL(hubURL, cursor)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
+	if err != nil {
+		return false, false, true
+	}
+	if cursor > 0 {
+		req.Header.Set("Last-Event-ID", strconv.FormatInt(cursor, 10))
+	}
+	if pub := b.PubHex(); pub != "" {
+		req.Header.Set("X-Nektar-Pub", pub)
+	}
+	b.attachHubEgressAuth(req, "hub_events", hubURL, cursor, domainsCSV)
+	resp, err := b.sseClient.Do(req)
+	if err == nil && resp.StatusCode == http.StatusPaymentRequired {
+		minTopup, _ := strconv.ParseUint(strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
+		resp.Body.Close()
+		if _, tErr := b.disc.TopUpHubEgressCredits(ctx, hubURL, minTopup, b.PubHex()); tErr == nil {
+			return false, true, false
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(3 * time.Second):
+		}
+		return false, false, false
+	}
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return false, false, false
+	}
+	defer resp.Body.Close()
+	if lsStr := strings.TrimSpace(resp.Header.Get("X-Nektar-Latest-Seq")); lsStr != "" {
+		if latest, pErr := strconv.ParseInt(lsStr, 10, 64); pErr == nil && latest < cursor {
+			b.resetCursor(hubURL)
+		}
+	}
+	b.sseConnected.Add(1)
+	b.signalSSEConnected()
+	defer b.sseConnected.Add(-1)
+
+	b.scanSSEEventStream(ctx, hubURL, resp.Body)
+	return true, false, false
+}
+
+func (b *Broker) scanSSEEventStream(ctx context.Context, hubURL string, body io.Reader) {
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	fastDispatch := b.engine.FastJournal() != nil
+	var dispatchCh chan bstack.MarketEvent
+	var dispatchWG sync.WaitGroup
+	if fastDispatch {
+		dispatchCh = make(chan bstack.MarketEvent, 512)
+		for i := 0; i < 8; i++ {
+			dispatchWG.Add(1)
+			go func() {
+				defer dispatchWG.Done()
+				for ev := range dispatchCh {
+					if !b.handleMarketEvent(ctx, ev) {
+						b.saveCursor(hubURL, ev.Seq)
 					}
-				}()
-			}
+				}
+			}()
 		}
-		var pendingEvent string
-		for sc.Scan() {
-			line := sc.Text()
-			if strings.HasPrefix(line, "event: ") {
-				pendingEvent = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
-				continue
-			}
-			if !strings.HasPrefix(line, "data: ") {
-				continue
-			}
-			raw := strings.TrimPrefix(line, "data: ")
-			if pendingEvent == "cursor_reset" {
-				pendingEvent = ""
-				b.resetCursor(hubURL)
-				continue
-			}
-			if pendingEvent == "gap" {
-				// Hub slow-consumer overflow signal (RFC-003): flush and reconnect immediately from persisted cursor.
-				pendingEvent = ""
-				break
-			}
-			if pendingEvent == "bbox_wake" {
-				pendingEvent = ""
-				var bw struct {
-					Pub string `json:"pub"`
-				}
-				if json.Unmarshal([]byte(raw), &bw) == nil && (bw.Pub == "" || strings.EqualFold(bw.Pub, b.PubHex())) {
-					b.WakeBbox()
-				}
-				continue
-			}
-			if pendingEvent == "payment_required" {
-				pendingEvent = ""
-				var pr struct {
-					MinTopupSats uint64 `json:"minTopupSats"`
-				}
-				_ = json.Unmarshal([]byte(raw), &pr)
-				if _, err := b.disc.TopUpHubEgressCredits(ctx, hubURL, pr.MinTopupSats, b.PubHex()); err != nil {
-					log.Printf("market: top up hub egress credits %s: %v", hubURL, err)
-				}
-				break
-			}
-			pendingEvent = ""
-			var ev bstack.MarketEvent
-			if err := json.Unmarshal([]byte(raw), &ev); err != nil {
-				continue
-			}
-			b.sseWakes.Add(1)
-			if fastDispatch {
-				select {
-				case dispatchCh <- ev:
-				case <-ctx.Done():
-				}
-				continue
-			}
-			if prev := b.loadCursor(hubURL); prev > 0 && ev.Seq > prev+1 {
-				b.pollHostOnce(ctx, hubURL)
-			}
-			if !b.handleMarketEvent(ctx, ev) {
-				b.saveCursor(hubURL, ev.Seq)
-			}
-		}
-		if dispatchCh != nil {
+		defer func() {
 			close(dispatchCh)
 			dispatchWG.Wait()
+		}()
+	}
+	var pendingEvent string
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "event: ") {
+			pendingEvent = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
+			continue
 		}
-		b.sseConnected.Add(-1)
-		resp.Body.Close()
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		raw := strings.TrimPrefix(line, "data: ")
+		evType := pendingEvent
+		pendingEvent = ""
+		if b.handleSSEControlEvent(ctx, hubURL, evType, raw) {
+			return
+		}
+		if evType == "cursor_reset" || evType == "bbox_wake" {
+			continue
+		}
+		var ev bstack.MarketEvent
+		if json.Unmarshal([]byte(raw), &ev) != nil {
+			continue
+		}
+		b.sseWakes.Add(1)
+		if fastDispatch {
+			select {
+			case dispatchCh <- ev:
+			case <-ctx.Done():
+			}
+			continue
+		}
+		if prev := b.loadCursor(hubURL); prev > 0 && ev.Seq > prev+1 {
+			b.pollHostOnce(ctx, hubURL)
+		}
+		if !b.handleMarketEvent(ctx, ev) {
+			b.saveCursor(hubURL, ev.Seq)
+		}
+	}
+}
+
+func (b *Broker) handleSSEControlEvent(ctx context.Context, hubURL, evType, raw string) (shouldBreak bool) {
+	switch evType {
+	case "cursor_reset":
+		b.resetCursor(hubURL)
+		return false
+	case "gap":
+		return true
+	case "bbox_wake":
+		var bw struct {
+			Pub string `json:"pub"`
+		}
+		if json.Unmarshal([]byte(raw), &bw) == nil && (bw.Pub == "" || strings.EqualFold(bw.Pub, b.PubHex())) {
+			b.WakeBbox()
+		}
+		return false
+	case "payment_required":
+		var pr struct {
+			MinTopupSats uint64 `json:"minTopupSats"`
+		}
+		_ = json.Unmarshal([]byte(raw), &pr)
+		if _, err := b.disc.TopUpHubEgressCredits(ctx, hubURL, pr.MinTopupSats, b.PubHex()); err != nil {
+			log.Printf("market: top up hub egress credits %s: %v", hubURL, err)
+		}
+		return true
+	default:
+		return false
 	}
 }
 
@@ -616,50 +631,22 @@ func (b *Broker) consumeHubPlaneOnce(ctx context.Context, hubURL string) (int, b
 		topicByID[hub.TopicIDOf(t)] = t
 	}
 	topicsCSV := strings.Join(elected, ",")
-	cursor := b.loadCursor(hubURL)
-	if cursor < 0 {
-		cursor = 0
-	}
+	cursor := max(b.loadCursor(hubURL), 0)
 	u := fmt.Sprintf("%s/plane/stream?from=%d", strings.TrimRight(hubURL, "/"), cursor)
 	if topicsCSV != "" {
 		u += "&topics=" + url.QueryEscape(topicsCSV)
 	}
-	var resp *http.Response
-	for attempt := 0; attempt < 2; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			return 0, false
-		}
-		if pub := b.PubHex(); pub != "" {
-			req.Header.Set("X-Nektar-Pub", pub)
-		}
-		b.attachHubEgressAuth(req, "hub_plane", hubURL, cursor, topicsCSV)
-		r, err := b.sseClient.Do(req)
-		if err != nil {
-			return 0, false
-		}
-		if r.StatusCode == http.StatusPaymentRequired && attempt == 0 {
-			minTopup, _ := strconv.ParseUint(strings.TrimSpace(r.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
-			r.Body.Close()
-			if _, tErr := b.disc.TopUpHubEgressCredits(ctx, hubURL, minTopup, b.PubHex()); tErr == nil {
-				continue
-			}
+	resp, status, err := b.doHubEgressGet(ctx, hubEgressGetReq{
+		client: b.sseClient, urlStr: u, authKind: "hub_plane", hubURL: hubURL, cursor: cursor, extra: topicsCSV, setPub: true,
+	})
+	if err != nil {
+		if status == http.StatusPaymentRequired {
 			select {
 			case <-ctx.Done():
 			case <-time.After(3 * time.Second):
 			}
-			return http.StatusPaymentRequired, false
 		}
-		if r.StatusCode != http.StatusOK {
-			code := r.StatusCode
-			r.Body.Close()
-			return code, false
-		}
-		resp = r
-		break
-	}
-	if resp == nil {
-		return 0, false
+		return status, false
 	}
 	defer resp.Body.Close()
 	if lsStr := strings.TrimSpace(resp.Header.Get("X-Nektar-Latest-Seq")); lsStr != "" {
@@ -676,6 +663,11 @@ func (b *Broker) consumeHubPlaneOnce(ctx context.Context, hubURL string) (int, b
 		b.setPlaneConnected(hubURL, false)
 	}()
 
+	b.streamPlaneFrames(ctx, hubURL, resp.Body, uint64(cursor), topicsCSV, topicByID)
+	return http.StatusOK, true
+}
+
+func (b *Broker) streamPlaneFrames(ctx context.Context, hubURL string, body io.Reader, lastSeq uint64, topicsCSV string, topicByID map[[32]byte]string) {
 	type planeJob struct {
 		seq   int64
 		topic string
@@ -699,15 +691,14 @@ func (b *Broker) consumeHubPlaneOnce(ctx context.Context, hubURL string) (int, b
 		workerWG.Wait()
 	}()
 
-	lastSeq := uint64(cursor)
 	for {
-		frame, err := hub.DecodePlaneFrame(resp.Body, hub.MaxPlaneObjectLen)
+		frame, err := hub.DecodePlaneFrame(body, hub.MaxPlaneObjectLen)
 		if err != nil {
-			return http.StatusOK, true
+			return
 		}
 		if lastSeq > 0 && frame.FlowSeq > lastSeq+1 {
 			if gErr := b.repairHubPlaneGap(ctx, hubURL, lastSeq+1, frame.FlowSeq-1, topicsCSV, topicByID); gErr != nil {
-				return http.StatusOK, true
+				return
 			}
 		}
 		if frame.FlowSeq > lastSeq {
@@ -717,7 +708,7 @@ func (b *Broker) consumeHubPlaneOnce(ctx context.Context, hubURL string) (int, b
 			select {
 			case jobCh <- planeJob{seq: int64(frame.FlowSeq), topic: topic, beef: frame.BEEF}:
 			case <-ctx.Done():
-				return http.StatusOK, true
+				return
 			}
 		} else {
 			b.saveCursor(hubURL, int64(frame.FlowSeq))
@@ -729,33 +720,11 @@ func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) {
 	// Paginate across full /sync backlog (200 events/page) so SSE gaps > 200 never skip events!
 	for page := 0; page < 50; page++ {
 		cursor := b.loadCursor(hubURL)
-		var resp *http.Response
-		for attempt := 0; attempt < 2; attempt++ {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/sync?cursor=%d", strings.TrimRight(hubURL, "/"), cursor), nil)
-			if err != nil {
-				return
-			}
-			b.attachHubEgressAuth(req, "hub_sync", hubURL, cursor, "")
-			r, err := b.httpClient.Do(req)
-			if err != nil {
-				return
-			}
-			if r.StatusCode == http.StatusPaymentRequired && attempt == 0 {
-				minTopup, _ := strconv.ParseUint(strings.TrimSpace(r.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
-				r.Body.Close()
-				if _, tErr := b.disc.TopUpHubEgressCredits(ctx, hubURL, minTopup, b.PubHex()); tErr == nil {
-					continue
-				}
-				return
-			}
-			if r.StatusCode != http.StatusOK {
-				r.Body.Close()
-				return
-			}
-			resp = r
-			break
-		}
-		if resp == nil {
+		resp, _, err := b.doHubEgressGet(ctx, hubEgressGetReq{
+			client: b.httpClient, urlStr: fmt.Sprintf("%s/sync?cursor=%d", strings.TrimRight(hubURL, "/"), cursor),
+			authKind: "hub_sync", hubURL: hubURL, cursor: cursor,
+		})
+		if err != nil {
 			return
 		}
 		if lsStr := strings.TrimSpace(resp.Header.Get("X-Nektar-Latest-Seq")); lsStr != "" {
@@ -771,27 +740,7 @@ func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) {
 			return
 		}
 		b.pollWakes.Add(1)
-		var maxSeq int64
-		hitRetryable := false
-		for _, it := range items {
-			retryable := b.handleMarketEvent(ctx, bstack.MarketEvent{
-				Seq:        it.Seq,
-				Topic:      it.Topic,
-				TxID:       it.TxID,
-				Vout:       it.Vout,
-				AdmittedAt: it.AdmittedAt,
-				Payload:    it.Payload,
-				BEEF:       it.BEEF,
-			})
-			if retryable {
-				// Tracker transport outage: stop advancing cursor so this event is re-verified once headers recover.
-				hitRetryable = true
-				break
-			}
-			if it.Seq > maxSeq {
-				maxSeq = it.Seq
-			}
-		}
+		maxSeq, hitRetryable := b.processPolledEvents(ctx, items)
 		if maxSeq <= cursor {
 			return
 		}
@@ -800,4 +749,26 @@ func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) {
 			return
 		}
 	}
+}
+
+func (b *Broker) processPolledEvents(ctx context.Context, items []hub.StoredEvent) (int64, bool) {
+	var maxSeq int64
+	for _, it := range items {
+		retryable := b.handleMarketEvent(ctx, bstack.MarketEvent{
+			Seq:        it.Seq,
+			Topic:      it.Topic,
+			TxID:       it.TxID,
+			Vout:       it.Vout,
+			AdmittedAt: it.AdmittedAt,
+			Payload:    it.Payload,
+			BEEF:       it.BEEF,
+		})
+		if retryable {
+			return maxSeq, true
+		}
+		if it.Seq > maxSeq {
+			maxSeq = it.Seq
+		}
+	}
+	return maxSeq, false
 }

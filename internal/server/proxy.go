@@ -102,6 +102,105 @@ func (a *App) isNektarCredential(raw string) bool {
 	return a.tokenMatches(s, false)
 }
 
+type proxyTurnMeta struct {
+	provider   string
+	shard      string
+	userPrompt string
+	rawResp    string
+	isStream   bool
+	captureOn  bool
+	memoryHits int
+}
+
+func (a *App) prepareProxyInferenceBody(ctx context.Context, provider, subPath, shard, groundingMode string, skipRecall bool, rawBody []byte) ([]byte, string, int) {
+	if len(rawBody) == 0 {
+		return rawBody, "", 0
+	}
+	var payload map[string]any
+	if json.Unmarshal(rawBody, &payload) != nil {
+		return rawBody, "", 0
+	}
+	userPrompt := extractProxyUserPrompt(provider, subPath, payload)
+	if skipRecall {
+		return rawBody, userPrompt, 0
+	}
+	memCtx, hits := a.buildPromptMemoryContext(ctx, shard, userPrompt)
+	if memCtx == "" {
+		return rawBody, userPrompt, hits
+	}
+	if groundingMode == "strict" || groundingMode == "flag" {
+		memCtx += "\nCite [shard:seq] on every factual assertion so Nektar can verify and attach a nektarr1.* receipt.\n"
+	}
+	injectProxyMemory(provider, subPath, payload, memCtx)
+	if updated, mErr := json.Marshal(payload); mErr == nil {
+		rawBody = updated
+	}
+	return rawBody, userPrompt, hits
+}
+
+func (a *App) applyProxyUpstreamHeaders(upReq, r *http.Request, provider, upstreamKeyOverride string, hasOverride bool) {
+	for _, h := range []string{"Content-Type", "Accept", "anthropic-version", "anthropic-beta", "OpenAI-Beta", "OpenAI-Organization"} {
+		if v := r.Header.Get(h); v != "" {
+			upReq.Header.Set(h, v)
+		}
+	}
+	if provider == "anthropic" {
+		if hasOverride {
+			if upstreamKeyOverride != "" {
+				upReq.Header.Set("x-api-key", upstreamKeyOverride)
+			}
+			return
+		}
+		if v := r.Header.Get("x-api-key"); v != "" && !a.isNektarCredential(v) {
+			upReq.Header.Set("x-api-key", v)
+		}
+		return
+	}
+	if hasOverride {
+		if upstreamKeyOverride != "" {
+			upReq.Header.Set("Authorization", "Bearer "+upstreamKeyOverride)
+		}
+		return
+	}
+	if v := r.Header.Get("Authorization"); v != "" && !a.isNektarCredential(v) {
+		upReq.Header.Set("Authorization", v)
+	}
+}
+
+func streamAndTeeProxyBody(w http.ResponseWriter, body io.Reader, isStream, isInferencePost bool) string {
+	flusher, _ := w.(http.Flusher)
+	var teed bytes.Buffer
+	const maxTee = 64 * 1024
+	buf := make([]byte, 8192)
+	for {
+		n, rErr := body.Read(buf)
+		if n > 0 {
+			if _, wErr := w.Write(buf[:n]); wErr != nil {
+				break
+			}
+			if isStream && flusher != nil {
+				flusher.Flush()
+			}
+			appendCapped(&teed, buf[:n], maxTee, isInferencePost)
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	return teed.String()
+}
+
+func appendCapped(teed *bytes.Buffer, chunk []byte, maxTee int, enabled bool) {
+	if !enabled || teed.Len() >= maxTee {
+		return
+	}
+	rem := maxTee - teed.Len()
+	if len(chunk) < rem {
+		rem = len(chunk)
+	}
+	_, _ = teed.Write(chunk[:rem])
+}
+
 func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, subPath string) {
 	if strings.Contains(subPath, "..") || strings.Contains(strings.ToLower(r.URL.RawPath), "%2e") || strings.Contains(strings.ToLower(r.URL.RawPath), "%2f..") {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid proxy path"})
@@ -123,8 +222,8 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 	}
 
 	var rawBody []byte
-	var err error
 	if r.Body != nil {
+		var err error
 		rawBody, err = io.ReadAll(io.LimitReader(r.Body, 8<<20))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -136,29 +235,12 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 	shard := strings.TrimSpace(r.Header.Get("X-Nektar-Shard"))
 	skipRecall := strings.TrimSpace(r.Header.Get("X-Nektar-Recall")) == "0"
 	captureOn := strings.TrimSpace(r.Header.Get("X-Nektar-Capture")) == "1"
-	groundingMode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Nektar-Grounding"))) // strict | flag | off (default)
+	groundingMode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Nektar-Grounding")))
 	requireSPV := strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Nektar-SPV")), "required")
 	var userPrompt string
-	memoryHits := 0
-
-	if isInferencePost && len(rawBody) > 0 {
-		var payload map[string]any
-		if json.Unmarshal(rawBody, &payload) == nil {
-			userPrompt = extractProxyUserPrompt(provider, subPath, payload)
-			if !skipRecall {
-				memCtx, hits := a.buildPromptMemoryContext(r.Context(), shard, userPrompt)
-				memoryHits = hits
-				if memCtx != "" {
-					if groundingMode == "strict" || groundingMode == "flag" {
-						memCtx += "\nCite [shard:seq] on every factual assertion so Nektar can verify and attach a nektarr1.* receipt.\n"
-					}
-					injectProxyMemory(provider, subPath, payload, memCtx)
-					if updated, mErr := json.Marshal(payload); mErr == nil {
-						rawBody = updated
-					}
-				}
-			}
-		}
+	var memoryHits int
+	if isInferencePost {
+		rawBody, userPrompt, memoryHits = a.prepareProxyInferenceBody(r.Context(), provider, subPath, shard, groundingMode, skipRecall, rawBody)
 	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(rawBody))
@@ -166,34 +248,11 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	for _, h := range []string{"Content-Type", "Accept", "anthropic-version", "anthropic-beta", "OpenAI-Beta", "OpenAI-Organization"} {
-		if v := r.Header.Get(h); v != "" {
-			upReq.Header.Set(h, v)
-		}
-	}
-	if provider == "anthropic" {
-		if hasOverride {
-			if upstreamKeyOverride != "" {
-				upReq.Header.Set("x-api-key", upstreamKeyOverride)
-			}
-		} else if v := r.Header.Get("x-api-key"); v != "" && !a.isNektarCredential(v) {
-			upReq.Header.Set("x-api-key", v)
-		}
-	} else {
-		if hasOverride {
-			if upstreamKeyOverride != "" {
-				upReq.Header.Set("Authorization", "Bearer "+upstreamKeyOverride)
-			}
-		} else if v := r.Header.Get("Authorization"); v != "" && !a.isNektarCredential(v) {
-			upReq.Header.Set("Authorization", v)
-		}
-	}
+	a.applyProxyUpstreamHeaders(upReq, r, provider, upstreamKeyOverride, hasOverride)
 
 	streamClient := &http.Client{
-		Transport: a.proxyTransport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Transport:     a.proxyTransport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	if a.cfg.HTTPClient != nil && a.cfg.HTTPClient.Transport != nil {
 		streamClient.Transport = a.cfg.HTTPClient.Transport
@@ -212,79 +271,62 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 	} else {
 		w.Header().Set("X-Nektar-Shard", "*")
 	}
-	for k, vals := range resp.Header {
-		lk := strings.ToLower(k)
-		if lk == "content-length" || lk == "transfer-encoding" || lk == "connection" {
-			continue
-		}
-		for _, v := range vals {
-			w.Header().Add(k, v)
-		}
-	}
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	isStream := strings.Contains(ct, "text/event-stream")
+	copyUpstreamResponseHeaders(w.Header(), resp.Header)
+	isStream := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	if isStream {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
 
-	// Opt-in Automaton Language Gate L'(A') (Paper §8): when X-Nektar-Grounding is strict|flag
-	// on non-streaming responses, buffer JSON, verify every claim via GroundedAnswer (stripping
-	// hallucinations), attach real nektarr1.* receipt footer + X-Nektar-Receipt header (or honest ungrounded notice).
 	if (groundingMode == "strict" || groundingMode == "flag") && isInferencePost && !isStream && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		bodyBytes, rErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-		if rErr != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": rErr.Error()})
-			return
-		}
-		rewritten, rcpTok, grounded := a.applyProxyGroundingGate(r.Context(), provider, bodyBytes, groundingMode, requireSPV)
-		w.Header().Set("X-Nektar-Grounded", strconv.FormatBool(grounded))
-		if rcpTok != "" {
-			w.Header().Set("X-Nektar-Receipt", rcpTok)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(rewritten)
-		rawResp := string(rewritten)
-		a.goBackground(func(bgCtx context.Context) {
-			a.postProxyTurn(bgCtx, provider, shard, userPrompt, rawResp, false, captureOn, memoryHits)
+		a.handleProxyGroundedResponse(w, r, resp, groundingMode, requireSPV, proxyTurnMeta{
+			provider: provider, shard: shard, userPrompt: userPrompt, captureOn: captureOn, memoryHits: memoryHits,
 		})
 		return
 	}
 
 	w.WriteHeader(resp.StatusCode)
-
-	flusher, _ := w.(http.Flusher)
-	var teed bytes.Buffer
-	const maxTee = 64 * 1024
-	buf := make([]byte, 8192)
-	for {
-		n, rErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, wErr := w.Write(buf[:n]); wErr != nil {
-				break
-			}
-			if isStream && flusher != nil {
-				flusher.Flush()
-			}
-			if isInferencePost && teed.Len() < maxTee {
-				rem := maxTee - teed.Len()
-				if n < rem {
-					rem = n
-				}
-				_, _ = teed.Write(buf[:rem])
-			}
+	rawResp := streamAndTeeProxyBody(w, resp.Body, isStream, isInferencePost)
+	if isInferencePost && resp.StatusCode >= 200 && resp.StatusCode < 300 && rawResp != "" {
+		turn := proxyTurnMeta{
+			provider: provider, shard: shard, userPrompt: userPrompt, rawResp: rawResp,
+			isStream: isStream, captureOn: captureOn, memoryHits: memoryHits,
 		}
-		if rErr != nil {
-			break
-		}
-	}
-
-	if isInferencePost && resp.StatusCode >= 200 && resp.StatusCode < 300 && teed.Len() > 0 {
-		rawResp := teed.String()
 		a.goBackground(func(bgCtx context.Context) {
-			a.postProxyTurn(bgCtx, provider, shard, userPrompt, rawResp, isStream, captureOn, memoryHits)
+			a.postProxyTurn(bgCtx, turn)
 		})
 	}
+}
+
+func copyUpstreamResponseHeaders(dst, src http.Header) {
+	for k, vals := range src {
+		lk := strings.ToLower(k)
+		if lk == "content-length" || lk == "transfer-encoding" || lk == "connection" {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func (a *App) handleProxyGroundedResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, groundingMode string, requireSPV bool, turn proxyTurnMeta) {
+	bodyBytes, rErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if rErr != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": rErr.Error()})
+		return
+	}
+	rewritten, rcpTok, grounded := a.applyProxyGroundingGate(r.Context(), turn.provider, bodyBytes, groundingMode, requireSPV)
+	w.Header().Set("X-Nektar-Grounded", strconv.FormatBool(grounded))
+	if rcpTok != "" {
+		w.Header().Set("X-Nektar-Receipt", rcpTok)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(rewritten)
+	turn.rawResp = string(rewritten)
+	a.goBackground(func(bgCtx context.Context) {
+		a.postProxyTurn(bgCtx, turn)
+	})
 }
 
 func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string) (string, int) {
@@ -327,7 +369,7 @@ func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string
 		if f.Tainted {
 			taintTag = " [external-market]"
 		}
-		sb.WriteString(fmt.Sprintf("- [%s:%d]%s %s\n", f.Shard, f.Seq, taintTag, f.Text))
+		fmt.Fprintf(&sb, "- [%s:%d]%s %s\n", f.Shard, f.Seq, taintTag, f.Text)
 	}
 	return sb.String(), len(frags)
 }
@@ -408,33 +450,29 @@ func injectProxyMemory(provider, subPath string, payload map[string]any, block s
 	}}, msgs...)
 }
 
-func (a *App) postProxyTurn(parentCtx context.Context, provider, shard, userPrompt, rawResp string, isStream, captureOn bool, memoryHits int) {
-	// Parse provider token usage telemetry (OpenAI & Anthropic, streaming & non-streaming)
-	// and record conservative token-savings attribution when memory context hits were injected.
-	inTok, outTok := extractProxyUsage(provider, rawResp, isStream)
-	assistantText := extractAssistantText(provider, rawResp, isStream)
+func (a *App) postProxyTurn(parentCtx context.Context, turn proxyTurnMeta) {
+	inTok, outTok := extractProxyUsage(turn.provider, turn.rawResp, turn.isStream)
+	assistantText := extractAssistantText(turn.provider, turn.rawResp, turn.isStream)
 	if inTok == 0 && outTok == 0 && assistantText != "" {
 		tc := market.DefaultTokenCounter()
-		inTok = int64(tc.CountTokens(userPrompt))
+		inTok = int64(tc.CountTokens(turn.userPrompt))
 		outTok = int64(tc.CountTokens(assistantText))
 	}
-	if a.mem != nil && a.mem.DB() != nil && (inTok > 0 || outTok > 0 || memoryHits > 0) {
+	if a.mem != nil && a.mem.DB() != nil && (inTok > 0 || outTok > 0 || turn.memoryHits > 0) {
 		var saved int64
-		if memoryHits > 0 {
-			// Conservative attribution: each injected verified fragment saves ~350 re-discovery/reasoning tokens,
-			// capped conservatively relative to request size (or baseline 350*hits when usage unavailable).
-			saved = int64(memoryHits) * 350
+		if turn.memoryHits > 0 {
+			saved = int64(turn.memoryHits) * 350
 			if inTok > 0 && saved > inTok*2 {
 				saved = inTok * 2
 			}
 		}
-		if rErr := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+		if rErr := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{ //nolint:contextcheck // store.DB.RecordEconomicsEvent has no context parameter
 			Kind:        "proxy_usage",
 			TokensIn:    inTok,
 			TokensOut:   outTok,
 			TokensSaved: saved,
-			Shard:       shard,
-			Provider:    provider,
+			Shard:       turn.shard,
+			Provider:    turn.provider,
 			CreatedAt:   time.Now().Unix(),
 		}); rErr != nil {
 			log.Printf("server proxy: record economics event: %v", rErr)
@@ -446,27 +484,26 @@ func (a *App) postProxyTurn(parentCtx context.Context, provider, shard, userProm
 	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Second)
 	defer cancel()
 
-	// Async receipt verification telemetry for any nektarr1.* tokens emitted by the model.
 	for _, tok := range proxyReceiptRe.FindAllString(assistantText, 3) {
 		if _, vErr := a.mem.VerifyReceipt(ctx, tok); vErr != nil {
 			log.Printf("server proxy: verify receipt telemetry warning: %v", vErr)
 		}
 	}
 
-	if captureOn {
-		targetShard := shard
+	if turn.captureOn {
+		targetShard := turn.shard
 		if targetShard == "" {
 			targetShard = "proxy-captures"
 		}
 		summary := assistantText
-		if userPrompt != "" {
-			summary = "Q: " + shortStr(userPrompt, 300) + "\nA: " + shortStr(assistantText, 1200)
+		if turn.userPrompt != "" {
+			summary = "Q: " + shortStr(turn.userPrompt, 300) + "\nA: " + shortStr(assistantText, 1200)
 		}
 		proxyPrincipal := policy.Principal{Type: "Agent", ID: "llm-proxy", Level: 0}
 		if _, rErr := a.mem.Remember(ctx, memory.RememberInput{
 			Shard:     targetShard,
 			Text:      summary,
-			Source:    "proxy:" + provider,
+			Source:    "proxy:" + turn.provider,
 			Class:     "capture",
 			Principal: &proxyPrincipal,
 			Tainted:   true,
@@ -493,6 +530,23 @@ func jsonInt64Field(m map[string]any, key string) int64 {
 	}
 }
 
+func forEachSSEJSON(raw string, fn func(ev map[string]any)) {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var ev map[string]any
+		if json.Unmarshal([]byte(data), &ev) == nil {
+			fn(ev)
+		}
+	}
+}
+
 // extractProxyUsage extracts exact (inputTokens, outputTokens) from OpenAI or Anthropic JSON or SSE payloads.
 func extractProxyUsage(_ string, raw string, isStream bool) (int64, int64) {
 	var inTok, outTok int64
@@ -500,33 +554,11 @@ func extractProxyUsage(_ string, raw string, isStream bool) (int64, int64) {
 		if u == nil {
 			return
 		}
-		if v := jsonInt64Field(u, "prompt_tokens"); v > inTok {
-			inTok = v
-		}
-		if v := jsonInt64Field(u, "input_tokens"); v > inTok {
-			inTok = v
-		}
-		if v := jsonInt64Field(u, "completion_tokens"); v > outTok {
-			outTok = v
-		}
-		if v := jsonInt64Field(u, "output_tokens"); v > outTok {
-			outTok = v
-		}
+		inTok = max(inTok, jsonInt64Field(u, "prompt_tokens"), jsonInt64Field(u, "input_tokens"))
+		outTok = max(outTok, jsonInt64Field(u, "completion_tokens"), jsonInt64Field(u, "output_tokens"))
 	}
 	if isStream {
-		for _, line := range strings.Split(raw, "\n") {
-			line = strings.TrimSpace(line)
-			if !strings.HasPrefix(line, "data:") {
-				continue
-			}
-			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if data == "" || data == "[DONE]" {
-				continue
-			}
-			var ev map[string]any
-			if json.Unmarshal([]byte(data), &ev) != nil {
-				continue
-			}
+		forEachSSEJSON(raw, func(ev map[string]any) {
 			if u, ok := ev["usage"].(map[string]any); ok {
 				parseUsageObj(u)
 			}
@@ -535,7 +567,7 @@ func extractProxyUsage(_ string, raw string, isStream bool) (int64, int64) {
 					parseUsageObj(u)
 				}
 			}
-		}
+		})
 		return inTok, outTok
 	}
 	var obj map[string]any
@@ -548,37 +580,30 @@ func extractProxyUsage(_ string, raw string, isStream bool) (int64, int64) {
 	return inTok, outTok
 }
 
-func extractAssistantText(provider, raw string, isStream bool) string {
-	if isStream {
-		var sb strings.Builder
-		for _, line := range strings.Split(raw, "\n") {
-			line = strings.TrimSpace(line)
-			if !strings.HasPrefix(line, "data:") {
-				continue
-			}
-			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-			if data == "" || data == "[DONE]" {
-				continue
-			}
-			var ev map[string]any
-			if json.Unmarshal([]byte(data), &ev) != nil {
-				continue
-			}
-			if choices, ok := ev["choices"].([]any); ok && len(choices) > 0 {
-				if c0, ok := choices[0].(map[string]any); ok {
-					if delta, ok := c0["delta"].(map[string]any); ok {
-						if txt, ok := delta["content"].(string); ok {
-							sb.WriteString(txt)
-						}
-					}
-				}
-			}
-			if delta, ok := ev["delta"].(map[string]any); ok {
-				if txt, ok := delta["text"].(string); ok {
-					sb.WriteString(txt)
+func extractStreamDeltaText(ev map[string]any) string {
+	if choices, ok := ev["choices"].([]any); ok && len(choices) > 0 {
+		if c0, ok := choices[0].(map[string]any); ok {
+			if delta, ok := c0["delta"].(map[string]any); ok {
+				if txt, ok := delta["content"].(string); ok {
+					return txt
 				}
 			}
 		}
+	}
+	if delta, ok := ev["delta"].(map[string]any); ok {
+		if txt, ok := delta["text"].(string); ok {
+			return txt
+		}
+	}
+	return ""
+}
+
+func extractAssistantText(provider, raw string, isStream bool) string {
+	if isStream {
+		var sb strings.Builder
+		forEachSSEJSON(raw, func(ev map[string]any) {
+			sb.WriteString(extractStreamDeltaText(ev))
+		})
 		return sb.String()
 	}
 	var obj map[string]any
@@ -701,23 +726,31 @@ func rewriteProxyAssistantText(provider string, rawBody []byte, newText string) 
 	if json.Unmarshal(rawBody, &obj) != nil {
 		return rawBody
 	}
+	setProxyAssistantText(provider, obj, newText)
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return rawBody
+	}
+	return out
+}
+
+func setProxyAssistantText(provider string, obj map[string]any, newText string) {
 	if provider == "anthropic" {
 		obj["content"] = []map[string]any{{"type": "text", "text": newText}}
-	} else if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
+		return
+	}
+	if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
 		if c0, ok := choices[0].(map[string]any); ok {
 			if msg, ok := c0["message"].(map[string]any); ok {
 				msg["content"] = newText
 				c0["message"] = msg
 				choices[0] = c0
 				obj["choices"] = choices
+				return
 			}
 		}
-	} else if _, ok := obj["output_text"]; ok {
+	}
+	if _, ok := obj["output_text"]; ok {
 		obj["output_text"] = newText
 	}
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return rawBody
-	}
-	return out
 }

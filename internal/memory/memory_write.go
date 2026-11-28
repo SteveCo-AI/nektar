@@ -182,14 +182,46 @@ func (s *Service) prepareRememberPayload(in RememberInput, normPath string, isEn
 	return payloadBytes, contentSHA, chirpURL
 }
 
-func (s *Service) sealRememberFragment(
-	ctx context.Context,
-	in RememberInput,
-	hdp, data []byte,
-	class string,
-	useCLKA bool,
-	rec *store.FragmentRecord,
-) error {
+func (s *Service) sealBorgFragment(in RememberInput, contentID [32]byte, sealTarget []byte, rec *store.FragmentRecord) error {
+	caller := in.CallerPub
+	if caller == "" {
+		caller = s.port.IdentityPubHex()
+	}
+	grp, ok := s.groups.GetGroup(in.BorgGroup)
+	if !ok {
+		var err error
+		grp, err = s.groups.CreateGroup(in.BorgGroup, in.BorgGroup, caller)
+		if err != nil {
+			return err
+		}
+	}
+	epoch := grp.CurrentEpoch
+	epochSym, err := s.groups.EpochKey(in.BorgGroup, caller, epoch)
+	if err != nil {
+		return fmt.Errorf("memory: borg encrypt access: %w", err)
+	}
+	defer core.Zero32Array(&epochSym)
+	env, contentKey, err := bstack.SealForEpoch(in.BorgGroup, epoch, epochSym, contentID, sealTarget)
+	core.Zero32Array(&contentKey)
+	if err != nil {
+		return err
+	}
+	metaBytes, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	rec.Data = nil // never store plaintext alongside BRC-369 ciphertext
+	rec.Ciphertext, err = hex.DecodeString(env.Ciphertext)
+	if err != nil {
+		return fmt.Errorf("memory: decode sealed ciphertext: %w", err)
+	}
+	rec.KeyedMeta = metaBytes
+	rec.BorgGroup = in.BorgGroup
+	rec.BorgEpoch = epoch
+	return nil
+}
+
+func (s *Service) sealRememberFragment(ctx context.Context, in RememberInput, hdp, data []byte, useCLKA bool, rec *store.FragmentRecord) error {
 	sealTarget := data
 	if len(in.Blob) > 0 {
 		sealTarget = in.Blob
@@ -198,48 +230,13 @@ func (s *Service) sealRememberFragment(
 	copy(contentID[:], hdp)
 
 	if in.BorgGroup != "" {
-		caller := in.CallerPub
-		if caller == "" {
-			caller = s.port.IdentityPubHex()
-		}
-		grp, ok := s.groups.GetGroup(in.BorgGroup)
-		if !ok {
-			var err error
-			grp, err = s.groups.CreateGroup(in.BorgGroup, in.BorgGroup, caller)
-			if err != nil {
-				return err
-			}
-		}
-		epoch := grp.CurrentEpoch
-		epochSym, err := s.groups.EpochKey(in.BorgGroup, caller, epoch)
-		if err != nil {
-			return fmt.Errorf("memory: borg encrypt access: %w", err)
-		}
-		defer core.Zero32Array(&epochSym)
-		env, contentKey, err := bstack.SealForEpoch(in.BorgGroup, epoch, epochSym, contentID, sealTarget)
-		core.Zero32Array(&contentKey)
-		if err != nil {
-			return err
-		}
-		metaBytes, err := json.Marshal(env)
-		if err != nil {
-			return err
-		}
-		rec.Data = nil // never store plaintext alongside BRC-369 ciphertext
-		rec.Ciphertext, err = hex.DecodeString(env.Ciphertext)
-		if err != nil {
-			return fmt.Errorf("memory: decode sealed ciphertext: %w", err)
-		}
-		rec.KeyedMeta = metaBytes
-		rec.BorgGroup = in.BorgGroup
-		rec.BorgEpoch = epoch
-		return nil
+		return s.sealBorgFragment(in, contentID, sealTarget, rec)
 	}
 	if !useCLKA {
 		return nil
 	}
 	// Private-by-default Cryptographic Lattice Key Assignment (CLKA): zero plaintext in SQLite/FTS/CHIRP!
-	env, contentKey, err := s.lattice.SealFragment(ctx, in.Shard, in.Level, class, contentID, sealTarget)
+	env, contentKey, err := s.lattice.SealFragment(ctx, in.Shard, in.Level, rec.Class, contentID, sealTarget)
 	core.Zero32Array(&contentKey)
 	if err != nil {
 		return fmt.Errorf("memory: lattice seal fragment: %w", err)
@@ -531,7 +528,7 @@ func (s *Service) resolveRememberNMU(
 func (s *Service) prepareRememberRepoMeta(
 	ctx context.Context,
 	in RememberInput,
-	normPath, mediaType, class string,
+	normPath string,
 	data []byte,
 	rec store.FragmentRecord,
 ) (genPub, genID string, preBuiltBlob *memrepo.BlobObject, err error) {
@@ -551,7 +548,7 @@ func (s *Service) prepareRememberRepoMeta(
 	}
 	b, bErr := s.buildFragmentBlob(fragmentBlobSpec{
 		relPath:       normPath,
-		mediaType:     mediaType,
+		mediaType:     rec.MediaType,
 		data:          data,
 		rawBlob:       in.Blob,
 		chirpURL:      rec.ChirpURL,
@@ -561,7 +558,7 @@ func (s *Service) prepareRememberRepoMeta(
 		latticeEpoch:  rec.LatticeEpoch,
 		keyedMeta:     rec.KeyedMeta,
 		level:         in.Level,
-		class:         class,
+		class:         rec.Class,
 	})
 	if bErr != nil {
 		return "", "", nil, fmt.Errorf("memory: build repo blob: %w", bErr)
@@ -604,8 +601,57 @@ type rememberTxOutcome struct {
 	finalPath      string
 }
 
+func (s *Service) buildRememberCommitBlobs(relPath string, p rememberTxParams) (*memrepo.BlobObject, []*memrepo.BlobObject, string, error) {
+	rec := p.rec
+	blobObj := p.preBuiltBlob
+	if blobObj == nil {
+		var bErr error
+		blobObj, bErr = s.buildFragmentBlob(fragmentBlobSpec{
+			relPath:       relPath,
+			mediaType:     p.mediaType,
+			data:          p.data,
+			rawBlob:       p.in.Blob,
+			chirpURL:      rec.ChirpURL,
+			contentSHAHex: rec.ContentSHA256,
+			borgGroup:     rec.BorgGroup,
+			borgEpoch:     rec.BorgEpoch,
+			latticeEpoch:  rec.LatticeEpoch,
+			keyedMeta:     rec.KeyedMeta,
+			level:         rec.Level,
+			class:         rec.Class,
+		})
+		if bErr != nil {
+			return nil, nil, "", fmt.Errorf("memory: build repo blob: %w", bErr)
+		}
+	}
+	msg := p.commitMsg
+	if msg == "" {
+		switch {
+		case rec.BorgGroup != "":
+			msg = fmt.Sprintf("borg: encrypted commit (%s)", relPath)
+		case rec.LatticeEpoch > 0:
+			msg = fmt.Sprintf("lattice: encrypted commit (%s)", relPath)
+		default:
+			msg = summarizeCommitText(p.in.Text, relPath)
+		}
+	}
+	var extraBlobs []*memrepo.BlobObject
+	if p.graph.extractionRes != nil && !p.isEncrypted {
+		sidecar := jevgraph.BuildSidecar(relPath, p.data, p.graph.extractionRes)
+		sidecarBytes, scErr := core.CanonicalJSON(sidecar)
+		if scErr != nil {
+			return nil, nil, "", fmt.Errorf("memory: marshal graph sidecar: %w", scErr)
+		}
+		sb, _, sbErr := memrepo.BuildBlobWithMeta(s.objects, "graph/"+relPath+".edges.json", "application/json", sidecarBytes, false, rec.Level, rec.Class)
+		if sbErr != nil {
+			return nil, nil, "", fmt.Errorf("memory: build graph sidecar blob: %w", sbErr)
+		}
+		extraBlobs = append(extraBlobs, sb)
+	}
+	return blobObj, extraBlobs, msg, nil
+}
+
 func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p rememberTxParams) (rememberTxOutcome, error) {
-	// 1. Check idempotency / dedup before minting any CommitObject or TransitionRecord.
 	if existing, gErr := rtx.GetFragmentByHDP(p.in.Shard, p.hdpHex); gErr == nil {
 		return rememberTxOutcome{
 			stored:         existing,
@@ -649,57 +695,13 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 		return rememberTxOutcome{stored: stored, dedup: dedup, finalPath: stored.Path}, aErr
 	}
 
-	// 2. Unified Epistemic Write: Blob -> Tree -> Signed CommitObject -> TransitionRecord -> ComputeLeaf -> Persist ALL atomically!
 	relPath := p.normPath
 	if relPath == "" {
 		relPath = fmt.Sprintf("facts/%04d.md", nextSeq)
 	}
-	blobObj := p.preBuiltBlob
-	if blobObj == nil {
-		var bErr error
-		blobObj, bErr = s.buildFragmentBlob(fragmentBlobSpec{
-			relPath:       relPath,
-			mediaType:     p.mediaType,
-			data:          p.data,
-			rawBlob:       p.in.Blob,
-			chirpURL:      rec.ChirpURL,
-			contentSHAHex: rec.ContentSHA256,
-			borgGroup:     rec.BorgGroup,
-			borgEpoch:     rec.BorgEpoch,
-			latticeEpoch:  rec.LatticeEpoch,
-			keyedMeta:     rec.KeyedMeta,
-			level:         rec.Level,
-			class:         rec.Class,
-		})
-		if bErr != nil {
-			return rememberTxOutcome{}, fmt.Errorf("memory: build repo blob: %w", bErr)
-		}
-	}
-
-	msg := p.commitMsg
-	if msg == "" {
-		switch {
-		case rec.BorgGroup != "":
-			msg = fmt.Sprintf("borg: encrypted commit (%s)", relPath)
-		case rec.LatticeEpoch > 0:
-			msg = fmt.Sprintf("lattice: encrypted commit (%s)", relPath)
-		default:
-			msg = summarizeCommitText(p.in.Text, relPath)
-		}
-	}
-
-	var extraBlobs []*memrepo.BlobObject
-	if p.graph.extractionRes != nil && !p.isEncrypted {
-		sidecar := jevgraph.BuildSidecar(relPath, p.data, p.graph.extractionRes)
-		sidecarBytes, scErr := core.CanonicalJSON(sidecar)
-		if scErr != nil {
-			return rememberTxOutcome{}, fmt.Errorf("memory: marshal graph sidecar: %w", scErr)
-		}
-		sb, _, sbErr := memrepo.BuildBlobWithMeta(s.objects, "graph/"+relPath+".edges.json", "application/json", sidecarBytes, false, rec.Level, rec.Class)
-		if sbErr != nil {
-			return rememberTxOutcome{}, fmt.Errorf("memory: build graph sidecar blob: %w", sbErr)
-		}
-		extraBlobs = append(extraBlobs, sb)
+	blobObj, extraBlobs, msg, bErr := s.buildRememberCommitBlobs(relPath, p)
+	if bErr != nil {
+		return rememberTxOutcome{}, bErr
 	}
 
 	rec.BlobHash = blobObj.BlobHash
@@ -724,10 +726,17 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 	if trSeqErr != nil {
 		return rememberTxOutcome{}, trSeqErr
 	}
-	trRow, trHashBytes, trErr := buildStepTransition(
-		p.in.Shard, nextTrSeq, prevQBytes, p.hdp,
-		cObj.CommitHash, cObj.TreeHash, p.policyHashHex, p.ontologyHashHex, p.now,
-	)
+	trRow, trHashBytes, trErr := buildStepTransition(stepTransitionSpec{
+		shard:        p.in.Shard,
+		nextTrSeq:    nextTrSeq,
+		prevQBytes:   prevQBytes,
+		inputDigest:  p.hdp,
+		commitHash:   cObj.CommitHash,
+		treeHash:     cObj.TreeHash,
+		policyHash:   p.policyHashHex,
+		ontologyHash: p.ontologyHashHex,
+		now:          p.now,
+	})
 	if trErr != nil {
 		return rememberTxOutcome{}, trErr
 	}
@@ -826,7 +835,7 @@ func (s *Service) notifyRememberCommitAndSupersessions(
 	in RememberInput,
 	stored store.FragmentRecord,
 	resolvedRefines []core.RefinementEdge,
-	ontologyID, edgesRoot string,
+	edgesRoot string,
 	now int64,
 ) []string {
 	s.mu.RLock()
@@ -853,7 +862,7 @@ func (s *Service) notifyRememberCommitAndSupersessions(
 			NewLeaf:       stored.Leaf,
 			NewHDP:        stored.HDP,
 			SupersededSeq: targetSeq,
-			OntologyID:    ontologyID,
+			OntologyID:    stored.OntologyID,
 			EdgesRoot:     edgesRoot,
 			Reason:        reason,
 			Timestamp:     now,
@@ -895,33 +904,27 @@ func (s *Service) notifyRememberCommitAndSupersessions(
 	return impacted
 }
 
-// Remember commits a provenance-signed fragment (text, semantic triples, or volumetric blob) into a
-// Memory Repo with private-by-default CLKA encryption, cryptographic Knowledge DAG refinement edges,
-// an atomic Git/Metanet CommitObject + Merkle Automaton TransitionRecord + unified core.ComputeLeaf,
-// and optional immediate BSV NektarAnchor.Append().
-func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResult, error) {
-	s.TouchActivity()
+func (s *Service) validateAndAuthorizeRemember(in *RememberInput) (branch, normPath string, err error) {
 	if strings.TrimSpace(in.Shard) == "" {
 		in.Shard = "default"
 	}
 	if err := ValidateShardName(in.Shard, false); err != nil {
-		return nil, err
+		return "", "", err
 	}
-	branch, err := memrepo.NormalizeBranch(in.Branch)
+	branch, err = memrepo.NormalizeBranch(in.Branch)
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
-	if err := appendRememberTriples(&in); err != nil {
-		return nil, err
+	if err := appendRememberTriples(in); err != nil {
+		return "", "", err
 	}
 	if in.Text == "" && len(in.Blob) == 0 && strings.TrimSpace(in.ChirpURL) == "" {
-		return nil, errors.New("memory: text, triples, blob, or chirpUrl is required")
+		return "", "", errors.New("memory: text, triples, blob, or chirpUrl is required")
 	}
-	var normPath string
 	if strings.TrimSpace(in.Path) != "" {
 		normPath, err = memrepo.NormalizePath(in.Path)
 		if err != nil {
-			return nil, err
+			return "", "", err
 		}
 	}
 	writePrincipal := ownerPrincipal()
@@ -936,9 +939,22 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		Class: in.Class,
 	}); aErr != nil || !dec.Allow {
 		if aErr != nil {
-			return nil, fmt.Errorf("memory: cedar write policy error: %w", aErr)
+			return "", "", fmt.Errorf("memory: cedar write policy error: %w", aErr)
 		}
-		return nil, fmt.Errorf("memory: cedar policy denied write to shard %q (level %d > principal level %d)", in.Shard, in.Level, writePrincipal.Level)
+		return "", "", fmt.Errorf("memory: cedar policy denied write to shard %q (level %d > principal level %d)", in.Shard, in.Level, writePrincipal.Level)
+	}
+	return branch, normPath, nil
+}
+
+// Remember commits a provenance-signed fragment (text, semantic triples, or volumetric blob) into a
+// Memory Repo with private-by-default CLKA encryption, cryptographic Knowledge DAG refinement edges,
+// an atomic Git/Metanet CommitObject + Merkle Automaton TransitionRecord + unified core.ComputeLeaf,
+// and optional immediate BSV NektarAnchor.Append().
+func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResult, error) {
+	s.TouchActivity()
+	branch, normPath, err := s.validateAndAuthorizeRemember(&in)
+	if err != nil {
+		return nil, err
 	}
 
 	resolvedRefines, err := s.resolveRememberRefinements(in)
@@ -994,7 +1010,7 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		ChirpURL:      chirpURL,
 		ContentSHA256: hex.EncodeToString(contentSHA),
 	}
-	if err := s.sealRememberFragment(ctx, in, hdp, data, class, useCLKA, &rec); err != nil {
+	if err := s.sealRememberFragment(ctx, in, hdp, data, useCLKA, &rec); err != nil {
 		return nil, err
 	}
 
@@ -1035,7 +1051,7 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 	if err != nil {
 		return nil, err
 	}
-	genPub, genID, preBuiltBlob, err := s.prepareRememberRepoMeta(ctx, in, normPath, mediaType, class, data, rec)
+	genPub, genID, preBuiltBlob, err := s.prepareRememberRepoMeta(ctx, in, normPath, data, rec)
 	if err != nil {
 		return nil, err
 	}
@@ -1083,7 +1099,7 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 
 	var impacted []string
 	if !out.dedup {
-		impacted = s.notifyRememberCommitAndSupersessions(ctx, in, out.stored, resolvedRefines, rec.OntologyID, graph.edgesRoot, now)
+		impacted = s.notifyRememberCommitAndSupersessions(ctx, in, out.stored, resolvedRefines, graph.edgesRoot, now)
 	}
 
 	var anchorTxID string

@@ -60,6 +60,40 @@ type preparedFileSnapshot struct {
 	gitMeta      *memrepo.GitCommitMeta
 }
 
+func (s *Service) buildEncryptedSnapshotEntry(
+	ctx context.Context,
+	repo, normP string,
+	raw []byte,
+	prev memrepo.TreeEntry,
+	opts *commitSnapshotOpts,
+) (*memrepo.BlobObject, memrepo.TreeEntry, error) {
+	sum := sha256.Sum256(raw)
+	sumHex := hex.EncodeToString(sum[:])
+	if opts != nil && len(opts.ExistingByContent) > 0 {
+		if exact, ok := opts.ExistingByContent[normP+"\x00"+sumHex]; ok && exact.BlobHash != "" {
+			return nil, exact, nil
+		}
+	}
+	if prev.ContentSHA256 != "" && strings.EqualFold(prev.ContentSHA256, sumHex) && prev.BlobHash != "" {
+		return nil, prev, nil
+	}
+	cls := prev.Class
+	if cls == "" {
+		cls = "general"
+	}
+	env, ck, sErr := s.lattice.SealFragment(ctx, repo, prev.Level, cls, sum, raw)
+	core.Zero32Array(&ck)
+	if sErr != nil {
+		return nil, memrepo.TreeEntry{}, fmt.Errorf("memory: re-seal merged file %q: %w", normP, sErr)
+	}
+	km, _ := json.Marshal(env)
+	b, err := memrepo.BuildEncryptedBlobWithMeta(normP, "", int64(len(raw)), sumHex, "", "", 0, env.Epoch, km, prev.Level, cls)
+	if err != nil {
+		return nil, memrepo.TreeEntry{}, err
+	}
+	return b, treeEntryFromBlob(b), nil
+}
+
 func (s *Service) buildSnapshotFileEntry(
 	ctx context.Context,
 	repo, normP string,
@@ -69,31 +103,7 @@ func (s *Service) buildSnapshotFileEntry(
 ) (*memrepo.BlobObject, memrepo.TreeEntry, error) {
 	prev, hasPrev := existing[normP]
 	if hasPrev && prev.Encrypted && s.lattice != nil {
-		sum := sha256.Sum256(raw)
-		sumHex := hex.EncodeToString(sum[:])
-		if opts != nil && len(opts.ExistingByContent) > 0 {
-			if exact, ok := opts.ExistingByContent[normP+"\x00"+sumHex]; ok && exact.BlobHash != "" {
-				return nil, exact, nil
-			}
-		}
-		if prev.ContentSHA256 != "" && strings.EqualFold(prev.ContentSHA256, sumHex) && prev.BlobHash != "" {
-			return nil, prev, nil
-		}
-		cls := prev.Class
-		if cls == "" {
-			cls = "general"
-		}
-		env, ck, sErr := s.lattice.SealFragment(ctx, repo, prev.Level, cls, sum, raw)
-		core.Zero32Array(&ck)
-		if sErr != nil {
-			return nil, memrepo.TreeEntry{}, fmt.Errorf("memory: re-seal merged file %q: %w", normP, sErr)
-		}
-		km, _ := json.Marshal(env)
-		b, err := memrepo.BuildEncryptedBlobWithMeta(normP, "", int64(len(raw)), sumHex, "", "", 0, env.Epoch, km, prev.Level, cls)
-		if err != nil {
-			return nil, memrepo.TreeEntry{}, err
-		}
-		return b, treeEntryFromBlob(b), nil
+		return s.buildEncryptedSnapshotEntry(ctx, repo, normP, raw, prev, opts)
 	}
 	lvl := 0
 	cls := ""
@@ -263,38 +273,44 @@ func persistSnapshotObjectsTx(rtx *store.RepoTx, prep *preparedFileSnapshot) err
 	return rtx.PutMemObject(prep.rootTree.TreeHash, "tree", prep.treeRaw, prep.now)
 }
 
-func buildStepTransition(
-	shard string,
-	nextTrSeq int64,
-	prevQBytes, inputDigest []byte,
-	commitHash, treeHash, policyHash, ontologyHash string,
-	now int64,
-) (store.TransitionRow, []byte, error) {
-	commitHashBytes, _ := hex.DecodeString(commitHash)
-	treeHashBytes, _ := hex.DecodeString(treeHash)
+type stepTransitionSpec struct {
+	shard        string
+	nextTrSeq    int64
+	prevQBytes   []byte
+	inputDigest  []byte
+	commitHash   string
+	treeHash     string
+	policyHash   string
+	ontologyHash string
+	now          int64
+}
+
+func buildStepTransition(spec stepTransitionSpec) (store.TransitionRow, []byte, error) {
+	commitHashBytes, _ := hex.DecodeString(spec.commitHash)
+	treeHashBytes, _ := hex.DecodeString(spec.treeHash)
 	var polBytes, ontBytes []byte
-	if policyHash != "" {
-		polBytes, _ = hex.DecodeString(policyHash)
+	if spec.policyHash != "" {
+		polBytes, _ = hex.DecodeString(spec.policyHash)
 	}
-	if ontologyHash != "" {
-		ontBytes, _ = hex.DecodeString(ontologyHash)
+	if spec.ontologyHash != "" {
+		ontBytes, _ = hex.DecodeString(spec.ontologyHash)
 	}
-	nextQBytes, qnErr := core.NextStepStateQ(prevQBytes, inputDigest, commitHashBytes, treeHashBytes, polBytes, ontBytes, now)
+	nextQBytes, qnErr := core.NextStepStateQ(spec.prevQBytes, spec.inputDigest, commitHashBytes, treeHashBytes, polBytes, ontBytes, spec.now)
 	if qnErr != nil {
 		return store.TransitionRow{}, nil, fmt.Errorf("memory: compute commit stateQ: %w", qnErr)
 	}
 	trRec := core.TransitionRecord{
 		Version:      1,
-		Shard:        shard,
-		Seq:          nextTrSeq,
-		PrevStateQ:   prevQBytes,
-		InputDigest:  inputDigest,
+		Shard:        spec.shard,
+		Seq:          spec.nextTrSeq,
+		PrevStateQ:   spec.prevQBytes,
+		InputDigest:  spec.inputDigest,
 		NextStateQ:   nextQBytes,
 		CommitHash:   commitHashBytes,
 		TreeHash:     treeHashBytes,
 		PolicyHash:   polBytes,
 		OntologyHash: ontBytes,
-		Timestamp:    now,
+		Timestamp:    spec.now,
 	}
 	trHashBytes, trErr := core.ComputeTransitionHash(trRec)
 	if trErr != nil {
@@ -306,17 +322,17 @@ func buildStepTransition(
 		return store.TransitionRow{}, nil, fmt.Errorf("memory: encode commit transition CBOR: %w", trErr)
 	}
 	return store.TransitionRow{
-		Shard:        shard,
-		Seq:          nextTrSeq,
+		Shard:        spec.shard,
+		Seq:          spec.nextTrSeq,
 		Hash:         core.ToHex(trHashBytes),
-		PrevQ:        core.ToHex(prevQBytes),
+		PrevQ:        core.ToHex(spec.prevQBytes),
 		NextQ:        core.ToHex(nextQBytes),
-		CommitHash:   commitHash,
-		TreeHash:     treeHash,
-		PolicyHash:   policyHash,
-		OntologyHash: ontologyHash,
+		CommitHash:   spec.commitHash,
+		TreeHash:     spec.treeHash,
+		PolicyHash:   spec.policyHash,
+		OntologyHash: spec.ontologyHash,
 		BodyCBOR:     trCBOR,
-		CreatedAt:    now,
+		CreatedAt:    spec.now,
 	}, trHashBytes, nil
 }
 
@@ -387,10 +403,17 @@ func (s *Service) commitFileSnapshotTx(
 		return memrepo.CommitObject{}, err
 	}
 
-	trRow, trHashBytes, trErr := buildStepTransition(
-		repo, nextTrSeq, prevQBytes, prep.hdp,
-		finalized.CommitHash, prep.rootTree.TreeHash, prep.policyHash, prep.ontologyHash, prep.now,
-	)
+	trRow, trHashBytes, trErr := buildStepTransition(stepTransitionSpec{
+		shard:        repo,
+		nextTrSeq:    nextTrSeq,
+		prevQBytes:   prevQBytes,
+		inputDigest:  prep.hdp,
+		commitHash:   finalized.CommitHash,
+		treeHash:     prep.rootTree.TreeHash,
+		policyHash:   prep.policyHash,
+		ontologyHash: prep.ontologyHash,
+		now:          prep.now,
+	})
 	if trErr != nil {
 		return memrepo.CommitObject{}, trErr
 	}

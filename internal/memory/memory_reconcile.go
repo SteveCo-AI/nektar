@@ -77,8 +77,8 @@ func (s *Service) isConfirmedPendingBroadcast(ctx context.Context, txid string, 
 	if len(beef) == 0 {
 		return false, nil
 	}
-	parsedBeef, parsedTx, _, pErr := guard.ParseBEEF(beef, guard.DefaultBound)
-	if pErr != nil || parsedTx == nil {
+	parsedBeef, parsedTx, _, _ := guard.ParseBEEF(beef, guard.DefaultBound)
+	if parsedTx == nil {
 		return false, nil
 	}
 	if s.port.Network() != "memory" {
@@ -95,47 +95,64 @@ func (s *Service) isConfirmedPendingBroadcast(ctx context.Context, txid string, 
 	return s.port.Engine() == nil && walletStatus == "" && s.port.Tx(txid) != nil, nil
 }
 
-func (s *Service) promotePendingAnchor(
-	ctx context.Context,
-	p store.PendingAnchor,
-	shardID string,
-	beef []byte,
-	tx *transaction.Transaction,
-	mined bool,
-	mp *transaction.MerklePath,
-	height uint32,
-) (*store.BatchAnchor, error) {
+type promotePendingAnchorReq struct {
+	p       store.PendingAnchor
+	shardID string
+	beef    []byte
+	tx      *transaction.Transaction
+	mined   bool
+	mp      *transaction.MerklePath
+	height  uint32
+}
+
+func (s *Service) promotePendingAnchor(ctx context.Context, req promotePendingAnchorReq) (*store.BatchAnchor, error) {
+	beef := req.beef
 	var settled bool
 	var blockHeight int64
-	if mined && mp != nil {
-		beef, settled, blockHeight = s.embedVerifiedAnchorBUMP(ctx, p.TxID, beef, tx, mp, height)
+	if req.mined && req.mp != nil {
+		beef, settled, blockHeight = s.embedVerifiedAnchorBUMP(ctx, req.p.TxID, beef, req.tx, req.mp, req.height)
 	}
 	batch := store.BatchAnchor{
-		Shard:       p.Shard,
-		ShardID:     shardID,
-		N:           p.N,
-		Size:        len(p.Seqs),
-		RootHex:     p.RootHex,
-		ChainedHex:  p.ChainedHex,
-		StateHash:   p.StateHash,
-		MmrRoot:     p.MmrRoot,
-		TxID:        p.TxID,
+		Shard:       req.p.Shard,
+		ShardID:     req.shardID,
+		N:           req.p.N,
+		Size:        len(req.p.Seqs),
+		RootHex:     req.p.RootHex,
+		ChainedHex:  req.p.ChainedHex,
+		StateHash:   req.p.StateHash,
+		MmrRoot:     req.p.MmrRoot,
+		TxID:        req.p.TxID,
 		Beef:        beef,
 		Settled:     settled,
 		BlockHeight: blockHeight,
-		CreatedAt:   p.CreatedAt,
+		CreatedAt:   req.p.CreatedAt,
 	}
-	if p.Kind == "rotate" {
+	if req.p.Kind == "rotate" {
 		batch.Size = 0
-		if uErr := s.db.UpdateAnchorHead(p.Shard, p.N, p.TxID, beef, settled, blockHeight); uErr != nil {
+		if uErr := s.db.UpdateAnchorHead(req.p.Shard, req.p.N, req.p.TxID, beef, settled, blockHeight); uErr != nil {
 			return nil, uErr
 		}
 		return &batch, nil
 	}
-	if rErr := s.db.RecordBatchAnchor(batch, p.Seqs); rErr != nil {
+	if rErr := s.db.RecordBatchAnchor(batch, req.p.Seqs); rErr != nil {
 		return nil, rErr
 	}
 	return &batch, nil
+}
+
+func (s *Service) cleanupTerminalPendingAnchor(ctx context.Context, p store.PendingAnchor, walletStatus string) (bool, error) {
+	if walletStatus != "nosend" && walletStatus != "failed" && walletStatus != "aborted" {
+		return false, nil
+	}
+	if walletStatus == "nosend" && s.port.Engine() != nil {
+		if aErr := s.port.Engine().AbortNoSendByTxID(ctx, p.TxID); aErr != nil {
+			return false, fmt.Errorf("memory: abort stale nosend %s: %w", p.TxID, aErr)
+		}
+	}
+	if dErr := s.db.DeletePendingAnchor(p.Shard, p.N); dErr != nil {
+		return false, dErr
+	}
+	return true, nil
 }
 
 func (s *Service) reconcilePendingAnchorLocked(ctx context.Context, p store.PendingAnchor, shardID string) (recorded *store.BatchAnchor, cleaned bool, wStatus string, err error) {
@@ -146,18 +163,10 @@ func (s *Service) reconcilePendingAnchorLocked(ctx context.Context, p store.Pend
 		return nil, true, "", nil
 	}
 	mined, walletStatus, mp, height, statusErr := s.port.TxBroadcastStatus(ctx, p.TxID)
-	// Local embedded wallet confirms tx is strictly pre-broadcast 'nosend' or terminal 'failed'/'aborted':
-	// clean up cleanly without ever re-broadcasting via RelayExternalTx!
-	if !mined && (walletStatus == "nosend" || walletStatus == "failed" || walletStatus == "aborted") {
-		if walletStatus == "nosend" && s.port.Engine() != nil {
-			if aErr := s.port.Engine().AbortNoSendByTxID(ctx, p.TxID); aErr != nil {
-				return nil, false, walletStatus, fmt.Errorf("memory: abort stale nosend %s: %w", p.TxID, aErr)
-			}
+	if !mined {
+		if done, cErr := s.cleanupTerminalPendingAnchor(ctx, p, walletStatus); done || cErr != nil {
+			return nil, done, walletStatus, cErr
 		}
-		if dErr := s.db.DeletePendingAnchor(p.Shard, p.N); dErr != nil {
-			return nil, false, walletStatus, dErr
-		}
-		return nil, true, walletStatus, nil
 	}
 	// Fail closed on tracker or proof-lookup outages: never delete or promote pending_anchors on outage!
 	if statusErr != nil && !mined {
@@ -174,10 +183,6 @@ func (s *Service) reconcilePendingAnchorLocked(ctx context.Context, p store.Pend
 		}
 	}
 
-	// Promote pending_anchors ONLY via cryptographic evidence:
-	// (1) header-verified mined BUMP (mined && mp != nil), OR
-	// (2) carried first-party AtomicBEEF whose input ancestry passes VerifyTransactionSPV (on live networks)
-	//     and is already confirmed in local wallet state ('completed'/'unproven'/'unmined') or recorded in client-mode journal.
 	confirmedBroadcast := mined && mp != nil
 	if !confirmedBroadcast {
 		var spvErr error
@@ -188,7 +193,15 @@ func (s *Service) reconcilePendingAnchorLocked(ctx context.Context, p store.Pend
 	}
 
 	if len(beef) > 0 && confirmedBroadcast {
-		batch, pErr := s.promotePendingAnchor(ctx, p, shardID, beef, tx, mined, mp, height)
+		batch, pErr := s.promotePendingAnchor(ctx, promotePendingAnchorReq{
+			p:       p,
+			shardID: shardID,
+			beef:    beef,
+			tx:      tx,
+			mined:   mined,
+			mp:      mp,
+			height:  height,
+		})
 		return batch, false, walletStatus, pErr
 	}
 	if len(beef) == 0 && !mined && walletStatus == "" {

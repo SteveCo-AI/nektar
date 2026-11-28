@@ -152,124 +152,119 @@ func ReconcileObligations(_ context.Context, db *store.DB, isTxSettled func(txid
 	var errs []error
 	for _, ob := range openList {
 		rep.Checked++
-		deal, dealErr := db.GetDeal(ob.DealID)
-
-		switch ob.Kind {
-		case ObligationRevealOwed:
-			if dealErr == nil && deal.Status == "settled" {
-				if fErr := db.FulfillObligation(ob.ID); fErr != nil {
-					log.Printf("market: fulfill reveal_owed %s: %v", ob.ID, fErr)
-					errs = append(errs, fErr)
-				} else {
-					rep.Fulfilled++
-				}
-				continue
-			}
-			if ob.DeadlineUnix > 0 && nowUnix >= ob.DeadlineUnix {
-				if uErr := db.UpdateObligationStatus(ob.ID, "overdue", fmt.Sprintf("seller reveal deadline %d elapsed without key delivery", ob.DeadlineUnix), true); uErr != nil {
-					log.Printf("market: mark reveal_owed overdue %s: %v", ob.ID, uErr)
-					errs = append(errs, uErr)
-				} else {
-					rep.MarkedOverdue++
-				}
-				if uErr := db.UpsertObligation(store.ObligationRecord{
-					ID:           ObligationID(ob.DealID, ObligationRefundClaimable),
-					DealID:       ob.DealID,
-					Role:         "buyer",
-					Kind:         ObligationRefundClaimable,
-					Counterparty: ob.Counterparty,
-					AmountSats:   ob.AmountSats,
-					TxID:         ob.TxID,
-					DeadlineUnix: ob.DeadlineUnix,
-					Status:       "open",
-					LastError:    "reveal deadline passed; eligible for escrow refund / dispute evidence",
-					PayloadJSON:  ob.PayloadJSON,
-				}); uErr != nil {
-					log.Printf("market: upsert refund_claimable %s: %v", ob.DealID, uErr)
-					errs = append(errs, uErr)
-				} else {
-					rep.RefundClaimable++
-				}
-				continue
-			}
-			rep.StillOpen++
-
-		case ObligationCountersigOwed:
-			if dealErr == nil && len(deal.DealReceiptJSON) > 0 {
-				var rcp DealReceipt
-				if json.Unmarshal(deal.DealReceiptJSON, &rcp) == nil && VerifyDealReceipt(rcp, true).Bilateral {
-					if fErr := db.FulfillObligation(ob.ID); fErr != nil {
-						log.Printf("market: fulfill countersig_owed %s: %v", ob.ID, fErr)
-						errs = append(errs, fErr)
-					} else {
-						rep.Fulfilled++
-					}
-					continue
-				}
-			}
-			if ob.DeadlineUnix > 0 && nowUnix >= ob.DeadlineUnix {
-				if uErr := db.UpdateObligationStatus(ob.ID, "overdue", "buyer bilateral receipt countersignature deadline elapsed", true); uErr != nil {
-					log.Printf("market: mark countersig_owed overdue %s: %v", ob.ID, uErr)
-					errs = append(errs, uErr)
-				} else {
-					rep.MarkedOverdue++
-				}
-				continue
-			}
-			rep.StillOpen++
-
-		case ObligationProofUpgradeOwed:
-			settled := false
-			if isTxSettled != nil {
-				// Live/wired path: require verified BUMP at SettleDepth via isTxSettled; never trust bare ConfirmHeight.
-				if ob.TxID != "" && isTxSettled(ob.TxID) {
-					settled = true
-				}
-			} else {
-				// Offline/unit-test fallback when no chain verifier callback is supplied.
-				if dealErr == nil && deal.ConfirmHeight > 0 {
-					settled = true
-				}
-				if !settled && ob.TxID != "" {
-					if ok, _ := db.IsAnchorSettled(ob.TxID); ok {
-						settled = true
-					}
-				}
-			}
-			if settled {
-				if fErr := db.FulfillObligation(ob.ID); fErr != nil {
-					log.Printf("market: fulfill proof_upgrade_owed %s: %v", ob.ID, fErr)
-					errs = append(errs, fErr)
-				} else {
-					rep.Fulfilled++
-				}
-				continue
-			}
-			if ob.DeadlineUnix > 0 && nowUnix >= ob.DeadlineUnix {
-				if uErr := db.UpdateObligationStatus(ob.ID, "overdue", "mined BUMP proof upgrade overdue", true); uErr != nil {
-					log.Printf("market: mark proof_upgrade_owed overdue %s: %v", ob.ID, uErr)
-					errs = append(errs, uErr)
-				} else {
-					rep.MarkedOverdue++
-				}
-				continue
-			}
-			rep.StillOpen++
-
-		default:
-			if ob.DeadlineUnix > 0 && nowUnix >= ob.DeadlineUnix && ob.Kind != ObligationRefundClaimable {
-				if uErr := db.UpdateObligationStatus(ob.ID, "overdue", "obligation deadline elapsed", true); uErr != nil {
-					log.Printf("market: mark obligation overdue %s: %v", ob.ID, uErr)
-					errs = append(errs, uErr)
-				} else {
-					rep.MarkedOverdue++
-				}
-			} else {
-				rep.StillOpen++
-			}
+		if obErr := reconcileOneOpenObligation(db, ob, isTxSettled, nowUnix, &rep); obErr != nil {
+			errs = append(errs, obErr)
 		}
 	}
 	return rep, errors.Join(errs...)
+}
+
+func reconcileOneOpenObligation(db *store.DB, ob store.ObligationRecord, isTxSettled func(txid string) bool, nowUnix int64, rep *ObligationReconcileReport) error {
+	deal, dealErr := db.GetDeal(ob.DealID)
+	switch ob.Kind {
+	case ObligationRevealOwed:
+		return reconcileRevealOwedObligation(db, ob, deal, dealErr, nowUnix, rep)
+	case ObligationCountersigOwed:
+		return reconcileCountersigOwedObligation(db, ob, deal, dealErr, nowUnix, rep)
+	case ObligationProofUpgradeOwed:
+		return reconcileProofUpgradeOwedObligation(db, ob, isTxSettled, nowUnix, rep)
+	default:
+		if ob.DeadlineUnix > 0 && nowUnix >= ob.DeadlineUnix && ob.Kind != ObligationRefundClaimable {
+			return markObligationOverdue(db, ob.ID, "obligation deadline elapsed", rep)
+		}
+		rep.StillOpen++
+		return nil
+	}
+}
+
+func fulfillTrackedObligation(db *store.DB, obID, kind string, rep *ObligationReconcileReport) error {
+	if fErr := db.FulfillObligation(obID); fErr != nil {
+		log.Printf("market: fulfill %s %s: %v", kind, obID, fErr)
+		return fErr
+	}
+	rep.Fulfilled++
+	return nil
+}
+
+func markObligationOverdue(db *store.DB, obID, reason string, rep *ObligationReconcileReport) error {
+	if uErr := db.UpdateObligationStatus(obID, "overdue", reason, true); uErr != nil {
+		log.Printf("market: mark obligation overdue %s: %v", obID, uErr)
+		return uErr
+	}
+	rep.MarkedOverdue++
+	return nil
+}
+
+func reconcileRevealOwedObligation(db *store.DB, ob store.ObligationRecord, deal store.DealRecord, dealErr error, nowUnix int64, rep *ObligationReconcileReport) error {
+	if dealErr == nil && deal.Status == "settled" {
+		return fulfillTrackedObligation(db, ob.ID, "reveal_owed", rep)
+	}
+	if ob.DeadlineUnix <= 0 || nowUnix < ob.DeadlineUnix {
+		rep.StillOpen++
+		return nil
+	}
+	var errs []error
+	if err := markObligationOverdue(db, ob.ID, fmt.Sprintf("seller reveal deadline %d elapsed without key delivery", ob.DeadlineUnix), rep); err != nil {
+		errs = append(errs, err)
+	}
+	if uErr := db.UpsertObligation(store.ObligationRecord{
+		ID:           ObligationID(ob.DealID, ObligationRefundClaimable),
+		DealID:       ob.DealID,
+		Role:         "buyer",
+		Kind:         ObligationRefundClaimable,
+		Counterparty: ob.Counterparty,
+		AmountSats:   ob.AmountSats,
+		TxID:         ob.TxID,
+		DeadlineUnix: ob.DeadlineUnix,
+		Status:       "open",
+		LastError:    "reveal deadline passed; eligible for escrow refund / dispute evidence",
+		PayloadJSON:  ob.PayloadJSON,
+	}); uErr != nil {
+		log.Printf("market: upsert refund_claimable %s: %v", ob.DealID, uErr)
+		errs = append(errs, uErr)
+	} else {
+		rep.RefundClaimable++
+	}
+	return errors.Join(errs...)
+}
+
+func reconcileCountersigOwedObligation(db *store.DB, ob store.ObligationRecord, deal store.DealRecord, dealErr error, nowUnix int64, rep *ObligationReconcileReport) error {
+	if dealErr == nil && len(deal.DealReceiptJSON) > 0 {
+		var rcp DealReceipt
+		if json.Unmarshal(deal.DealReceiptJSON, &rcp) == nil && VerifyDealReceipt(rcp, true).Bilateral {
+			return fulfillTrackedObligation(db, ob.ID, "countersig_owed", rep)
+		}
+	}
+	if ob.DeadlineUnix > 0 && nowUnix >= ob.DeadlineUnix {
+		return markObligationOverdue(db, ob.ID, "buyer bilateral receipt countersignature deadline elapsed", rep)
+	}
+	rep.StillOpen++
+	return nil
+}
+
+func reconcileProofUpgradeOwedObligation(db *store.DB, ob store.ObligationRecord, isTxSettled func(txid string) bool, nowUnix int64, rep *ObligationReconcileReport) error {
+	if isProofUpgradeSettled(db, ob, isTxSettled) {
+		return fulfillTrackedObligation(db, ob.ID, "proof_upgrade_owed", rep)
+	}
+	if ob.DeadlineUnix > 0 && nowUnix >= ob.DeadlineUnix {
+		return markObligationOverdue(db, ob.ID, "mined BUMP proof upgrade overdue", rep)
+	}
+	rep.StillOpen++
+	return nil
+}
+
+func isProofUpgradeSettled(db *store.DB, ob store.ObligationRecord, isTxSettled func(txid string) bool) bool {
+	if isTxSettled != nil {
+		return ob.TxID != "" && isTxSettled(ob.TxID)
+	}
+	if deal, dealErr := db.GetDeal(ob.DealID); dealErr == nil && deal.ConfirmHeight > 0 {
+		return true
+	}
+	if ob.TxID == "" {
+		return false
+	}
+	ok, _ := db.IsAnchorSettled(ob.TxID)
+	return ok
 }
 
 // ReconcileSingleEscrowObligation performs autonomous on-chain DisclosureSale recovery strictly for one
@@ -321,162 +316,168 @@ func reconcileOneEscrow(ctx context.Context, db *store.DB, port *chain.Port, ob 
 	// Fail closed on spender-lookup transport errors: never treat an outage as unspent or race a Refund().
 	spendTx, vin, found, fErr := port.FindSpendingTx(ctx, esc.EscrowTxID, esc.EscrowVout)
 	if fErr != nil {
-		if uErr := db.UpdateObligationStatus(ob.ID, "open", "spender lookup unavailable: "+fErr.Error(), true); uErr != nil {
-			log.Printf("market: update obligation %s spender-lookup error: %v", ob.ID, uErr)
-			return uErr
-		}
-		rep.StillOpen++
-		return nil
+		return recordEscrowObligationNote(db, ob.ID, "spender lookup unavailable: "+fErr.Error(), rep)
 	}
 	if found && spendTx != nil {
-		if revealedK, kErr := contracts.ExtractRevealedKeyFromBuyTx(spendTx, vin, esc.HWrapped); kErr == nil {
-			keyHex := hex.EncodeToString(revealedK)
-			if deal, dErr := db.GetDeal(ob.DealID); dErr == nil {
-				deal.ClaimKeyHex = keyHex
-				if deal.Status == "paid_awaiting_reveal" || deal.Status == "expired" || deal.Status == "failed" || deal.Status == "refund_broadcast" {
-					deal.Status = "key_extracted_onchain"
-					deal.Error = ""
-				}
-				if ok, casErr := db.UpdateDealCAS(deal); casErr != nil {
-					log.Printf("market: UpdateDealCAS key_extracted %s: %v", ob.DealID, casErr)
-					return casErr
-				} else if !ok {
-					log.Printf("market: UpdateDealCAS key_extracted %s conflict (will retry)", ob.DealID)
-					rep.StillOpen++
-					return nil
-				}
-			}
-			if err := fulfillDealEscrowObligations(db, ob.ID, ob.DealID); err != nil {
-				log.Printf("market: %v", err)
-				return err
-			}
-			rep.Fulfilled++
-			rep.KeysExtractedOnChain++
-			if rep.ExtractedKeyHex == "" {
-				rep.ExtractedKeyHex = keyHex
-				rep.ExtractedClaimTxID = spendTx.TxID().String()
-			}
-			return nil
+		if handled, err := handleSpentEscrowKeyExtraction(db, ob, esc, spendTx, vin, rep); handled || err != nil {
+			return err
 		}
 	}
 
 	// 1b. If a Refund() tx was already broadcast on a live network, wait until it mines to SettleDepth
 	// before fulfilling the obligation and marking the deal refunded.
 	if esc.RefundTxID != "" {
-		refundSettled := port.Network() == "memory"
-		if !refundSettled {
-			mp, bh, ok, pErr := port.ProofChecked(ctx, esc.RefundTxID)
-			if pErr == nil && ok && mp != nil {
-				depth := port.SettleDepth()
-				if depth <= 0 {
-					depth = 1
-				}
-				if tip, tErr := port.Height(ctx); tErr == nil && tip >= bh && int(tip-bh)+1 >= depth {
-					refundSettled = true
-				}
-			}
-		}
-		if refundSettled {
-			if deal, dErr := db.GetDeal(ob.DealID); dErr == nil && deal.Status != "settled" {
-				deal.Status = "refunded"
-				deal.Error = "refund_txid=" + esc.RefundTxID
-				if _, casErr := db.UpdateDealCAS(deal); casErr != nil {
-					log.Printf("market: UpdateDealCAS refunded %s: %v", ob.DealID, casErr)
-					return casErr
-				}
-			}
-			if err := fulfillDealEscrowObligations(db, ob.ID, ob.DealID); err != nil {
-				log.Printf("market: %v", err)
-				return err
-			}
-			rep.Fulfilled++
-			rep.RefundsSettled++
-			rep.RefundTxIDs = append(rep.RefundTxIDs, esc.RefundTxID)
-			return nil
-		}
-		rep.RefundPendingTxID = esc.RefundTxID
-		rep.StillOpen++
-		return nil
+		return reconcileBroadcastEscrowRefund(ctx, db, port, ob, esc, rep)
 	}
 
 	// 2. Check if RefundAfter has elapsed in its matching F-02 locktime domain.
-	var lockTime uint32
-	readyForRefund := false
-	if esc.RefundAfter < 500_000_000 {
-		if uint64(curHeight) >= esc.RefundAfter {
-			lockTime = curHeight
-			readyForRefund = true
-		}
-	} else {
-		if uint64(nowUnix) >= esc.RefundAfter {
-			lockTime = uint32(nowUnix)
-			readyForRefund = true
-		}
-	}
+	lockTime, readyForRefund := escrowRefundLockTime(esc.RefundAfter, curHeight, nowUnix)
 	if !readyForRefund {
 		rep.StillOpen++
 		return nil
 	}
+	return broadcastEscrowRefundTx(ctx, db, port, escrowRefundTarget{ob: ob, esc: esc, lockTime: lockTime}, rep)
+}
 
-	params, pErr := esc.toParams()
-	if pErr != nil {
-		if uErr := db.UpdateObligationStatus(ob.ID, "open", "invalid escrow params: "+pErr.Error(), true); uErr != nil {
-			log.Printf("market: update obligation %s invalid params: %v", ob.ID, uErr)
-			return uErr
+type escrowRefundTarget struct {
+	ob       store.ObligationRecord
+	esc      EscrowObligationPayload
+	lockTime uint32
+}
+
+func recordEscrowObligationNote(db *store.DB, obID, note string, rep *ObligationReconcileReport) error {
+	if uErr := db.UpdateObligationStatus(obID, "open", note, true); uErr != nil {
+		log.Printf("market: update obligation %s (%s): %v", obID, note, uErr)
+		return uErr
+	}
+	rep.StillOpen++
+	return nil
+}
+
+func handleSpentEscrowKeyExtraction(db *store.DB, ob store.ObligationRecord, esc EscrowObligationPayload, spendTx *transaction.Transaction, vin uint32, rep *ObligationReconcileReport) (bool, error) {
+	revealedK, kErr := contracts.ExtractRevealedKeyFromBuyTx(spendTx, vin, esc.HWrapped)
+	if kErr != nil {
+		return false, nil
+	}
+	keyHex := hex.EncodeToString(revealedK)
+	if deal, dErr := db.GetDeal(ob.DealID); dErr == nil {
+		deal.ClaimKeyHex = keyHex
+		if deal.Status == "paid_awaiting_reveal" || deal.Status == "expired" || deal.Status == "failed" || deal.Status == "refund_broadcast" {
+			deal.Status = "key_extracted_onchain"
+			deal.Error = ""
 		}
+		if ok, casErr := db.UpdateDealCAS(deal); casErr != nil {
+			log.Printf("market: UpdateDealCAS key_extracted %s: %v", ob.DealID, casErr)
+			return true, casErr
+		} else if !ok {
+			log.Printf("market: UpdateDealCAS key_extracted %s conflict (will retry)", ob.DealID)
+			rep.StillOpen++
+			return true, nil
+		}
+	}
+	if err := fulfillDealEscrowObligations(db, ob.ID, ob.DealID); err != nil {
+		log.Printf("market: %v", err)
+		return true, err
+	}
+	rep.Fulfilled++
+	rep.KeysExtractedOnChain++
+	if rep.ExtractedKeyHex == "" {
+		rep.ExtractedKeyHex = keyHex
+		rep.ExtractedClaimTxID = spendTx.TxID().String()
+	}
+	return true, nil
+}
+
+func reconcileBroadcastEscrowRefund(ctx context.Context, db *store.DB, port *chain.Port, ob store.ObligationRecord, esc EscrowObligationPayload, rep *ObligationReconcileReport) error {
+	refundSettled := isEscrowRefundSettled(ctx, port, esc.RefundTxID)
+	if !refundSettled {
+		rep.RefundPendingTxID = esc.RefundTxID
 		rep.StillOpen++
 		return nil
+	}
+	if err := markDealRefundedCAS(db, ob.DealID, esc.RefundTxID); err != nil {
+		return err
+	}
+	if err := fulfillDealEscrowObligations(db, ob.ID, ob.DealID); err != nil {
+		log.Printf("market: %v", err)
+		return err
+	}
+	rep.Fulfilled++
+	rep.RefundsSettled++
+	rep.RefundTxIDs = append(rep.RefundTxIDs, esc.RefundTxID)
+	return nil
+}
+
+func isEscrowRefundSettled(ctx context.Context, port *chain.Port, refundTxID string) bool {
+	if port.Network() == "memory" {
+		return true
+	}
+	mp, bh, ok, pErr := port.ProofChecked(ctx, refundTxID)
+	if pErr != nil || !ok || mp == nil {
+		return false
+	}
+	depth := max(port.SettleDepth(), 1)
+	tip, tErr := port.Height(ctx)
+	return tErr == nil && tip >= bh && int(tip-bh)+1 >= depth
+}
+
+func markDealRefundedCAS(db *store.DB, dealID, refundTxID string) error {
+	deal, dErr := db.GetDeal(dealID)
+	if dErr != nil || deal.Status == "settled" {
+		return nil
+	}
+	deal.Status = "refunded"
+	deal.Error = "refund_txid=" + refundTxID
+	if _, casErr := db.UpdateDealCAS(deal); casErr != nil {
+		log.Printf("market: UpdateDealCAS refunded %s: %v", dealID, casErr)
+		return casErr
+	}
+	return nil
+}
+
+func escrowRefundLockTime(refundAfter uint64, curHeight uint32, nowUnix int64) (uint32, bool) {
+	if refundAfter < 500_000_000 {
+		if uint64(curHeight) >= refundAfter {
+			return curHeight, true
+		}
+		return 0, false
+	}
+	if uint64(nowUnix) >= refundAfter {
+		return uint32(nowUnix), true
+	}
+	return 0, false
+}
+
+func broadcastEscrowRefundTx(ctx context.Context, db *store.DB, port *chain.Port, target escrowRefundTarget, rep *ObligationReconcileReport) error {
+	ob, esc, lockTime := target.ob, target.esc, target.lockTime
+	params, pErr := esc.toParams()
+	if pErr != nil {
+		return recordEscrowObligationNote(db, ob.ID, "invalid escrow params: "+pErr.Error(), rep)
 	}
 	rawBEEF, dErr := hex.DecodeString(esc.EscrowBEEF)
 	if dErr != nil {
-		if uErr := db.UpdateObligationStatus(ob.ID, "open", "corrupt escrow BEEF hex", true); uErr != nil {
-			log.Printf("market: update obligation %s corrupt BEEF hex: %v", ob.ID, uErr)
-			return uErr
-		}
-		rep.StillOpen++
-		return nil
+		return recordEscrowObligationNote(db, ob.ID, "corrupt escrow BEEF hex", rep)
 	}
 	_, escrowTx, _, bErr := guard.ParseBEEF(rawBEEF, guard.DefaultBound)
 	if bErr != nil || escrowTx == nil {
-		if uErr := db.UpdateObligationStatus(ob.ID, "open", "parse escrow BEEF failed", true); uErr != nil {
-			log.Printf("market: update obligation %s parse BEEF failed: %v", ob.ID, uErr)
-			return uErr
-		}
-		rep.StillOpen++
-		return nil
+		return recordEscrowObligationNote(db, ob.ID, "parse escrow BEEF failed", rep)
 	}
-
 	refundTx, rErr := contracts.BuildDisclosureSaleRefundTx(
 		ctx, escrowTx, esc.EscrowVout, params, lockTime, 0, port.SignCovenantSighash,
 	)
 	if rErr != nil {
-		if uErr := db.UpdateObligationStatus(ob.ID, "open", "build Refund tx: "+rErr.Error(), true); uErr != nil {
-			log.Printf("market: update obligation %s build Refund error: %v", ob.ID, uErr)
-			return uErr
-		}
-		rep.StillOpen++
-		return nil
+		return recordEscrowObligationNote(db, ob.ID, "build Refund tx: "+rErr.Error(), rep)
 	}
 	refundTxID, sErr := port.SubmitCovenantTx(ctx, refundTx)
 	if sErr != nil {
-		if uErr := db.UpdateObligationStatus(ob.ID, "open", "broadcast Refund tx: "+sErr.Error(), true); uErr != nil {
-			log.Printf("market: update obligation %s broadcast Refund error: %v", ob.ID, uErr)
-			return uErr
-		}
-		rep.StillOpen++
-		return nil
+		return recordEscrowObligationNote(db, ob.ID, "broadcast Refund tx: "+sErr.Error(), rep)
 	}
 	if _, aErr := port.AdoptReceived(ctx, refundTx); aErr != nil {
 		log.Printf("market: AdoptReceived refund tx %s warning: %v", refundTxID, aErr)
 	}
 	if port.Network() == "memory" {
-		if deal, dErr := db.GetDeal(ob.DealID); dErr == nil && deal.Status != "settled" {
-			deal.Status = "refunded"
-			deal.Error = "refund_txid=" + refundTxID
-			if _, casErr := db.UpdateDealCAS(deal); casErr != nil {
-				log.Printf("market: UpdateDealCAS memory refund %s: %v", ob.DealID, casErr)
-				return casErr
-			}
+		if err := markDealRefundedCAS(db, ob.DealID, refundTxID); err != nil {
+			return err
 		}
 		if err := fulfillDealEscrowObligations(db, ob.ID, ob.DealID); err != nil {
 			log.Printf("market: %v", err)

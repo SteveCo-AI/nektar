@@ -125,7 +125,7 @@ func BenchmarkCedarAuthorizeCompiled(b *testing.B) {
 	req := cedar.Request{Principal: pUID, Action: aUID, Resource: rUID, Context: cedar.NewRecord(nil)}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		dec, _ := ps.IsAuthorized(entities, req)
+		dec, _ := cedar.Authorize(ps, entities, req)
 		if dec != cedar.Allow {
 			b.Fatal("expected allow")
 		}

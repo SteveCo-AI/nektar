@@ -135,117 +135,25 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 		return
 	}
 	// Verify MerklePath against witnessed headers & enforce RequiredDepth before revealing key!
-	tracker := b.mem.Chain().Tracker()
-	if b.mem.Chain().Network() != "memory" {
-		if tracker == nil {
-			return
-		}
-		txH, hErr := chainhash.NewHashFromHex(txid)
-		if hErr != nil || txH == nil {
-			return
-		}
-		root, rErr := mp.ComputeRoot(txH)
-		if rErr != nil || root == nil {
-			return
-		}
-		if valid, vErr := tracker.IsValidRootForHeight(ctx, root, mp.BlockHeight); vErr != nil || !valid {
-			return
-		}
-		tip, tErr := tracker.CurrentHeight(ctx)
-		if tErr != nil || tip < mp.BlockHeight {
-			return
-		}
-		reqDepth := entry.RequiredDepth
-		if reqDepth <= 0 {
-			reqDepth = b.mem.Chain().SettleDepth()
-		}
-		if int(tip-mp.BlockHeight)+1 < reqDepth {
-			// Persist verified BUMP + MinedHeight so OnTipAdvanced automatically settles and delivers
-			// reveal_key as soon as tip reaches MinedHeight + reqDepth - 1 (no lost multi-block wake!).
-			entry.MinedHeight = mp.BlockHeight
-			entry.MerklePathHex = mp.Hex()
-			b.mu.Lock()
-			b.pendingConfirmations[txid] = entry
-			b.mu.Unlock()
-			if b.mem != nil && b.mem.DB() != nil {
-				if err := b.mem.DB().SetJSON("pending_confirm:"+txid, entry); err != nil {
-					log.Printf("market: persist pending_confirm %s: %v", txid, err)
-				}
-			}
-			return
-		}
+	if !b.verifyMinedPaymentDepth(ctx, txid, entry, mp) {
+		return
 	}
 	b.mem.Chain().ZeroConfWatch().MarkSettled(txid)
 
-	// Load pendingSale (RAM or SQLite) to reveal key & fresh ProofBundle.
-	b.mu.RLock()
-	sale := b.pendingSales[entry.OfferID]
-	b.mu.RUnlock()
-	if sale == nil {
-		if rec, dErr := b.mem.DB().GetPendingSale(entry.OfferID); dErr == nil {
-			sale = b.pendingSaleFromRecord(ctx, rec)
-		}
-	}
+	sale := b.loadPendingSaleForConfirm(ctx, entry.OfferID)
 	if sale == nil {
 		return
-	}
-	if sale.Shard != "" && sale.Seq > 0 {
-		if freshPB, vr, pErr := b.mem.Prove(ctx, sale.Shard, sale.Seq); pErr == nil && freshPB != nil && vr.OK {
-			sale.ProofBundle = freshPB
-		}
 	}
 
 	// Atomic on-chain DisclosureSale.Buy(k) claim for deferred-confirmation escrows:
 	// MUST broadcast Buy(k) BEFORE marking settled or revealing ContentKeyHex off-chain so the
 	// buyer cannot learn `k` while keeping the escrow refundable after RefundAfter!
-	var claimTxID string
-	var claimTxBEEFHex string
+	var claimTxID, claimTxBEEFHex string
 	if entry.IsEscrow {
-		rawEscrow, dErr := hex.DecodeString(strings.TrimSpace(entry.EscrowBEEFHex))
-		if dErr != nil || len(rawEscrow) == 0 {
+		var ok bool
+		claimTxID, claimTxBEEFHex, ok = b.claimDeferredEscrowOnConfirm(ctx, txid, entry, sale, mp)
+		if !ok {
 			return
-		}
-		_, escrowTx, _, pErr := guard.ParseBEEF(rawEscrow, guard.DefaultBound)
-		if pErr != nil || escrowTx == nil {
-			return
-		}
-		if escrowTx.MerklePath == nil {
-			escrowTx.MerklePath = mp
-		}
-		sellerPKH, sErr := hex.DecodeString(strings.TrimSpace(entry.EscrowSellerPKH))
-		depPKH, depErr := hex.DecodeString(strings.TrimSpace(entry.DepositorPKH))
-		hWrapped, hwErr := hex.DecodeString(strings.TrimSpace(sale.SaleOffer.Config.HWrapped))
-		if sErr != nil || len(sellerPKH) != 20 || depErr != nil || len(depPKH) != 20 || hwErr != nil || len(hWrapped) != 32 {
-			return
-		}
-		escrowParams := contracts.DisclosureSaleParams{
-			SellerPKH:    sellerPKH,
-			Price:        sale.SaleOffer.Config.Price,
-			HWrapped:     hWrapped,
-			RefundAfter:  entry.EscrowRefundAfter,
-			MaxFee:       entry.EscrowMaxFee,
-			DepositorPKH: depPKH,
-		}
-		buyFee := min(escrowParams.MaxFee, uint64(150))
-		buyTx, bErr := contracts.BuildDisclosureSaleBuyTx(escrowTx, entry.EscrowVout, escrowParams, sale.RevealKey[:], buyFee)
-		if bErr != nil {
-			return // Fail closed: never mark settled or reveal ContentKeyHex without a valid Buy(k) claim
-		}
-		shouldSubmit := b.mem.Chain().Network() != "memory" || b.mem.Chain().Tx(txid) != nil
-		if shouldSubmit {
-			cTxID, sErr := b.mem.Chain().SubmitCovenantTx(ctx, buyTx)
-			if sErr != nil {
-				return // Keep pendingConfirmations[txid] intact for retry; never reveal ContentKeyHex before L1 claim!
-			}
-			claimTxID = cTxID
-			if _, aErr := b.mem.Chain().AdoptReceived(ctx, buyTx); aErr != nil {
-				log.Printf("market: adopt received escrow buy tx %s: %v", claimTxID, aErr)
-			}
-		} else {
-			claimTxID = buyTx.TxID().String()
-		}
-		if buyBEEF, bErr := chain.SafeAtomicBEEF(buyTx); bErr == nil && len(buyBEEF) > 0 {
-			claimTxBEEFHex = hex.EncodeToString(buyBEEF)
 		}
 	}
 
@@ -254,7 +162,6 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 	delete(b.pendingConfirmations, txid)
 	b.mu.Unlock()
 	if b.mem != nil && b.mem.DB() != nil {
-		// Clear persisted pending_confirm KV entry so settled txs are never re-loaded on restart.
 		if err := b.mem.DB().SetJSON("pending_confirm:"+txid, pendingConfirmEntry{}); err != nil {
 			log.Printf("market: clear settled pending_confirm %s: %v", txid, err)
 		}
@@ -264,32 +171,7 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 		log.Printf("market: seal confirmed claim key for offer %s failed: %v", sale.OfferID, sealErr)
 		return
 	}
-	// STATE-4 fix: construct & sign seller's third-entry DealReceipt on confirmed settlement (matching HandlePurchase)!
-	var sellerReceipt *DealReceipt
-	var sellerReceiptJSON []byte
-	if sellerSignPub := b.engine.salePubHex(); sellerSignPub != "" {
-		dr := DealReceipt{
-			Version:         1,
-			DealID:          sale.WantID,
-			OfferID:         sale.OfferID,
-			BuyerPub:        entry.BuyerPub,
-			SellerPub:       sellerSignPub,
-			PriceSats:       sale.SaleOffer.Config.Price,
-			OfferDigestHash: sha256CanonicalHex(sale.SaleOffer),
-			PaymentTxID:     txid,
-			KeyCommitment:   sale.SaleOffer.KeyCommitment,
-			NMU:             sale.OfferNMU,
-			SettledAt:       time.Now().Unix(),
-		}
-		if sale.ProofBundle != nil {
-			dr.FragmentLeaf = sale.ProofBundle.Leaf
-		}
-		if sErr := SignDealReceiptSeller(ctx, sellerSignPub, b.engine.signSaleDigest, &dr); sErr == nil {
-			sellerReceipt = &dr
-			sellerReceiptJSON, _ = json.Marshal(dr)
-		}
-	}
-
+	sellerReceipt, sellerReceiptJSON := b.buildSignedSellerConfirmReceipt(ctx, sale, entry.BuyerPub, txid)
 	if err := b.persistAndNotifySellerSettled(ctx, sellerSettleInput{
 		Sale:              sale,
 		BuyerPub:          entry.BuyerPub,
@@ -303,75 +185,215 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 	}); err != nil {
 		log.Printf("market: persist confirmed seller settlement %s: %v", sale.OfferID, err)
 	}
+	b.notifyWorkflowPaymentConfirmed(sale.OfferID, txid, mp.Hex(), entry.AmountSats, blockHeight)
+	b.deliverConfirmedRevealKeyBbox(ctx, entry, sale, claimTxID, claimTxBEEFHex, sellerReceipt)
+}
 
-	if rc := b.WorkflowClient(); rc != nil {
-		oid, tid, mpHex, sats, bh := sale.OfferID, txid, mp.Hex(), entry.AmountSats, blockHeight
-		b.spawnTracked(10*time.Second, func(sCtx context.Context) {
-			if _, err := rc.ConfirmSellerPaymentAsync(sCtx, oid, PaymentSignal{
-				TxID:          tid,
-				AmountSats:    sats,
-				Confirmed:     true,
-				BlockHeight:   bh,
-				MerklePathHex: mpHex,
-			}); err != nil {
-				log.Printf("market: ConfirmSellerPaymentAsync %s: %v", oid, err)
-			}
-			if _, err := rc.EmitTxEvent(sCtx, tid, TxEventInput{
-				Kind:          "mined",
-				BlockHeight:   bh,
-				MerklePathHex: mpHex,
-				Detail:        "seller-confirm:" + oid,
-			}); err != nil {
-				log.Printf("market: EmitTxEvent mined %s: %v", tid, err)
-			}
-		})
+func (b *Broker) verifyMinedPaymentDepth(ctx context.Context, txid string, entry *pendingConfirmEntry, mp *transaction.MerklePath) bool {
+	if b.mem.Chain().Network() == "memory" {
+		return true
 	}
+	tracker := b.mem.Chain().Tracker()
+	if tracker == nil {
+		return false
+	}
+	txH, hErr := chainhash.NewHashFromHex(txid)
+	if hErr != nil || txH == nil {
+		return false
+	}
+	root, rErr := mp.ComputeRoot(txH)
+	if rErr != nil || root == nil {
+		return false
+	}
+	if valid, vErr := tracker.IsValidRootForHeight(ctx, root, mp.BlockHeight); vErr != nil || !valid {
+		return false
+	}
+	tip, tErr := tracker.CurrentHeight(ctx)
+	if tErr != nil || tip < mp.BlockHeight {
+		return false
+	}
+	reqDepth := entry.RequiredDepth
+	if reqDepth <= 0 {
+		reqDepth = b.mem.Chain().SettleDepth()
+	}
+	if int(tip-mp.BlockHeight)+1 < reqDepth {
+		entry.MinedHeight = mp.BlockHeight
+		entry.MerklePathHex = mp.Hex()
+		b.mu.Lock()
+		b.pendingConfirmations[txid] = entry
+		b.mu.Unlock()
+		if b.mem != nil && b.mem.DB() != nil {
+			if err := b.mem.DB().SetJSON("pending_confirm:"+txid, entry); err != nil {
+				log.Printf("market: persist pending_confirm %s: %v", txid, err)
+			}
+		}
+		return false
+	}
+	return true
+}
 
-	// Push encrypted reveal_key via Hub bbox (office-bound across Leaf-Spine BRC-149 plane) so BuyerDeal wakes immediately upon confirmation!
-	if b.disc != nil && entry.BuyerPub != "" {
-		wireCT := sale.SaleOffer.CiphertextHex
-		if len(wireCT) > bstack.InlineOfferMaxHexLen && sale.ChirpURL != "" {
-			wireCT = ""
+func (b *Broker) loadPendingSaleForConfirm(ctx context.Context, offerID string) *pendingSale {
+	b.mu.RLock()
+	sale := b.pendingSales[offerID]
+	b.mu.RUnlock()
+	if sale == nil {
+		if rec, dErr := b.mem.DB().GetPendingSale(offerID); dErr == nil {
+			sale = b.pendingSaleFromRecord(ctx, rec)
 		}
-		respPayload := &PurchaseResponse{
-			OK:             true,
-			Status:         "settled",
-			OfferID:        sale.OfferID,
-			SellerPub:      b.PubHex(),
-			ContentKeyHex:  hex.EncodeToString(sale.RevealKey[:]),
-			ClaimTxID:      claimTxID,
-			ClaimTxBEEFHex: claimTxBEEFHex,
-			CiphertextHex:  wireCT,
-			ChirpURL:       sale.ChirpURL,
-			ProofBundle:    sale.ProofBundle,
-			DealReceipt:    sellerReceipt,
+	}
+	if sale == nil {
+		return nil
+	}
+	if sale.Shard != "" && sale.Seq > 0 {
+		if freshPB, vr, pErr := b.mem.Prove(ctx, sale.Shard, sale.Seq); pErr == nil && freshPB != nil && vr.OK {
+			sale.ProofBundle = freshPB
 		}
-		replyTS := time.Now().Unix()
-		bodyRaw, _ := json.Marshal(respPayload)
-		normOffice := bstack.NormalizeBboxOffice(entry.BboxOffice)
-		replyAAD := bstack.BboxAAD(normOffice, b.PubHex(), entry.BuyerPub, entry.WantID, "reveal_key")
-		if sealedReply, encErr := b.sealBboxPayloadUnderLimit(ctx, bboxSealInput{
-			Office: normOffice, Kind: "reveal_key", FromPub: b.PubHex(), ToPub: entry.BuyerPub, NowTS: replyTS, AAD: replyAAD, BodyRaw: bodyRaw,
-		}); encErr == nil {
-			hosts := b.peerBboxHosts(ctx, "", b.disc.ActiveHosts())
-			for _, ph := range b.peerBboxHosts(ctx, entry.BuyerPub, nil) {
-				found := false
-				for _, eh := range hosts {
-					if eh == ph {
-						found = true
-						break
-					}
-				}
-				if !found {
-					hosts = append(hosts, ph)
-				}
-			}
-			if err := b.postOfficeBboxMessage(ctx, bboxPostInput{
-				Hosts: hosts, Office: normOffice, RecipientPub: entry.BuyerPub, DealID: entry.WantID, Kind: "reveal_key", NowTS: replyTS, SealedBody: sealedReply,
-			}); err != nil {
-				log.Printf("market: post confirmed reveal_key bbox for %s: %v", sale.OfferID, err)
-			}
+	}
+	return sale
+}
+
+func (b *Broker) claimDeferredEscrowOnConfirm(ctx context.Context, txid string, entry *pendingConfirmEntry, sale *pendingSale, mp *transaction.MerklePath) (string, string, bool) {
+	rawEscrow, dErr := hex.DecodeString(strings.TrimSpace(entry.EscrowBEEFHex))
+	if dErr != nil || len(rawEscrow) == 0 {
+		return "", "", false
+	}
+	_, escrowTx, _, pErr := guard.ParseBEEF(rawEscrow, guard.DefaultBound)
+	if pErr != nil || escrowTx == nil {
+		return "", "", false
+	}
+	if escrowTx.MerklePath == nil {
+		escrowTx.MerklePath = mp
+	}
+	sellerPKH, sErr := hex.DecodeString(strings.TrimSpace(entry.EscrowSellerPKH))
+	depPKH, depErr := hex.DecodeString(strings.TrimSpace(entry.DepositorPKH))
+	hWrapped, hwErr := hex.DecodeString(strings.TrimSpace(sale.SaleOffer.Config.HWrapped))
+	if sErr != nil || len(sellerPKH) != 20 || depErr != nil || len(depPKH) != 20 || hwErr != nil || len(hWrapped) != 32 {
+		return "", "", false
+	}
+	escrowParams := contracts.DisclosureSaleParams{
+		SellerPKH:    sellerPKH,
+		Price:        sale.SaleOffer.Config.Price,
+		HWrapped:     hWrapped,
+		RefundAfter:  entry.EscrowRefundAfter,
+		MaxFee:       entry.EscrowMaxFee,
+		DepositorPKH: depPKH,
+	}
+	buyFee := min(escrowParams.MaxFee, uint64(150))
+	buyTx, bErr := contracts.BuildDisclosureSaleBuyTx(escrowTx, entry.EscrowVout, escrowParams, sale.RevealKey[:], buyFee)
+	if bErr != nil {
+		return "", "", false
+	}
+	var claimTxID string
+	shouldSubmit := b.mem.Chain().Network() != "memory" || b.mem.Chain().Tx(txid) != nil
+	if shouldSubmit {
+		cTxID, subErr := b.mem.Chain().SubmitCovenantTx(ctx, buyTx)
+		if subErr != nil {
+			return "", "", false
 		}
+		claimTxID = cTxID
+		if _, aErr := b.mem.Chain().AdoptReceived(ctx, buyTx); aErr != nil {
+			log.Printf("market: adopt received escrow buy tx %s: %v", claimTxID, aErr)
+		}
+	} else {
+		claimTxID = buyTx.TxID().String()
+	}
+	var claimTxBEEFHex string
+	if buyBEEF, bErr := chain.SafeAtomicBEEF(buyTx); bErr == nil && len(buyBEEF) > 0 {
+		claimTxBEEFHex = hex.EncodeToString(buyBEEF)
+	}
+	return claimTxID, claimTxBEEFHex, true
+}
+
+func (b *Broker) buildSignedSellerConfirmReceipt(ctx context.Context, sale *pendingSale, buyerPub, txid string) (*DealReceipt, []byte) {
+	sellerSignPub := b.engine.salePubHex()
+	if sellerSignPub == "" {
+		return nil, nil
+	}
+	dr := DealReceipt{
+		Version:         1,
+		DealID:          sale.WantID,
+		OfferID:         sale.OfferID,
+		BuyerPub:        buyerPub,
+		SellerPub:       sellerSignPub,
+		PriceSats:       sale.SaleOffer.Config.Price,
+		OfferDigestHash: sha256CanonicalHex(sale.SaleOffer),
+		PaymentTxID:     txid,
+		KeyCommitment:   sale.SaleOffer.KeyCommitment,
+		NMU:             sale.OfferNMU,
+		SettledAt:       time.Now().Unix(),
+	}
+	if sale.ProofBundle != nil {
+		dr.FragmentLeaf = sale.ProofBundle.Leaf
+	}
+	if sErr := SignDealReceiptSeller(ctx, sellerSignPub, b.engine.signSaleDigest, &dr); sErr != nil {
+		return nil, nil
+	}
+	raw, _ := json.Marshal(dr)
+	return &dr, raw
+}
+
+func (b *Broker) notifyWorkflowPaymentConfirmed(offerID, txid, mpHex string, amountSats uint64, blockHeight uint32) {
+	rc := b.WorkflowClient()
+	if rc == nil {
+		return
+	}
+	b.spawnTracked(10*time.Second, func(sCtx context.Context) {
+		if _, err := rc.ConfirmSellerPaymentAsync(sCtx, offerID, PaymentSignal{
+			TxID:          txid,
+			AmountSats:    amountSats,
+			Confirmed:     true,
+			BlockHeight:   blockHeight,
+			MerklePathHex: mpHex,
+		}); err != nil {
+			log.Printf("market: ConfirmSellerPaymentAsync %s: %v", offerID, err)
+		}
+		if _, err := rc.EmitTxEvent(sCtx, txid, TxEventInput{
+			Kind:          "mined",
+			BlockHeight:   blockHeight,
+			MerklePathHex: mpHex,
+			Detail:        "seller-confirm:" + offerID,
+		}); err != nil {
+			log.Printf("market: EmitTxEvent mined %s: %v", txid, err)
+		}
+	})
+}
+
+func (b *Broker) deliverConfirmedRevealKeyBbox(ctx context.Context, entry *pendingConfirmEntry, sale *pendingSale, claimTxID, claimTxBEEFHex string, sellerReceipt *DealReceipt) {
+	if b.disc == nil || entry.BuyerPub == "" {
+		return
+	}
+	wireCT := sale.SaleOffer.CiphertextHex
+	if len(wireCT) > bstack.InlineOfferMaxHexLen && sale.ChirpURL != "" {
+		wireCT = ""
+	}
+	respPayload := &PurchaseResponse{
+		OK:             true,
+		Status:         "settled",
+		OfferID:        sale.OfferID,
+		SellerPub:      b.PubHex(),
+		ContentKeyHex:  hex.EncodeToString(sale.RevealKey[:]),
+		ClaimTxID:      claimTxID,
+		ClaimTxBEEFHex: claimTxBEEFHex,
+		CiphertextHex:  wireCT,
+		ChirpURL:       sale.ChirpURL,
+		ProofBundle:    sale.ProofBundle,
+		DealReceipt:    sellerReceipt,
+	}
+	replyTS := time.Now().Unix()
+	bodyRaw, _ := json.Marshal(respPayload)
+	normOffice := bstack.NormalizeBboxOffice(entry.BboxOffice)
+	replyAAD := bstack.BboxAAD(normOffice, b.PubHex(), entry.BuyerPub, entry.WantID, "reveal_key")
+	sealedReply, encErr := b.sealBboxPayloadUnderLimit(ctx, bboxSealInput{
+		Office: normOffice, Kind: "reveal_key", FromPub: b.PubHex(), ToPub: entry.BuyerPub, NowTS: replyTS, AAD: replyAAD, BodyRaw: bodyRaw,
+	})
+	if encErr != nil {
+		return
+	}
+	hosts := b.collectBboxReplyHosts(ctx, "", entry.BuyerPub)
+	if err := b.postOfficeBboxMessage(ctx, bboxPostInput{
+		Hosts: hosts, Office: normOffice, RecipientPub: entry.BuyerPub, DealID: entry.WantID, Kind: "reveal_key", NowTS: replyTS, SealedBody: sealedReply,
+	}); err != nil {
+		log.Printf("market: post confirmed reveal_key bbox for %s: %v", sale.OfferID, err)
 	}
 }
 
@@ -413,7 +435,18 @@ func (b *Broker) HandleReorg(ctx context.Context, forkHeight uint32) {
 	if b == nil || forkHeight == 0 || b.mem == nil || b.mem.DB() == nil {
 		return
 	}
+	b.clearReorgedPendingState(forkHeight)
+	affected := b.collectDealsAtOrAboveHeight(forkHeight)
+	rolled, err := b.mem.DB().RollbackDealsFromHeight(int64(forkHeight))
+	if err != nil || rolled == 0 {
+		return
+	}
+	b.notifyWorkflowDealsReorged(affected, forkHeight)
+}
+
+func (b *Broker) clearReorgedPendingState(forkHeight uint32) {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	for _, s := range b.pendingSales {
 		if s != nil {
 			s.ProofBundle = nil
@@ -428,33 +461,40 @@ func (b *Broker) HandleReorg(ctx context.Context, forkHeight uint32) {
 			}
 		}
 	}
-	b.mu.Unlock()
+}
+
+func (b *Broker) collectDealsAtOrAboveHeight(forkHeight uint32) []store.DealRecord {
+	deals, err := b.mem.DB().ListDeals(500)
+	if err != nil {
+		return nil
+	}
 	var affected []store.DealRecord
-	if deals, err := b.mem.DB().ListDeals(500); err == nil {
-		for _, d := range deals {
-			if d.ConfirmHeight >= int64(forkHeight) && d.ConfirmHeight > 0 {
-				affected = append(affected, d)
-			}
+	for _, d := range deals {
+		if d.ConfirmHeight >= int64(forkHeight) && d.ConfirmHeight > 0 {
+			affected = append(affected, d)
 		}
 	}
-	rolled, err := b.mem.DB().RollbackDealsFromHeight(int64(forkHeight))
-	if err != nil || rolled == 0 {
+	return affected
+}
+
+func (b *Broker) notifyWorkflowDealsReorged(affected []store.DealRecord, forkHeight uint32) {
+	rc := b.WorkflowClient()
+	if rc == nil {
 		return
 	}
-	if rc := b.WorkflowClient(); rc != nil {
-		for _, d := range affected {
-			if d.PaymentTxID != "" {
-				tid, did := d.PaymentTxID, d.DealID
-				b.spawnTracked(10*time.Second, func(sCtx context.Context) {
-					if _, err := rc.EmitTxEvent(sCtx, tid, TxEventInput{
-						Kind:        "reorged",
-						BlockHeight: forkHeight,
-						Detail:      "deal-reorg:" + did,
-					}); err != nil {
-						log.Printf("market: EmitTxEvent reorged %s: %v", tid, err)
-					}
-				})
-			}
+	for _, d := range affected {
+		if d.PaymentTxID == "" {
+			continue
 		}
+		tid, did := d.PaymentTxID, d.DealID
+		b.spawnTracked(10*time.Second, func(sCtx context.Context) {
+			if _, err := rc.EmitTxEvent(sCtx, tid, TxEventInput{
+				Kind:        "reorged",
+				BlockHeight: forkHeight,
+				Detail:      "deal-reorg:" + did,
+			}); err != nil {
+				log.Printf("market: EmitTxEvent reorged %s: %v", tid, err)
+			}
+		})
 	}
 }

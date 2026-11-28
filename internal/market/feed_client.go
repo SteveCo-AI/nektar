@@ -126,38 +126,10 @@ func (e *Engine) StreamShardSubscription(
 			return ctx.Err()
 		}
 
-		reqURL := cfg.FeedURL
-		if lastSeq > 0 {
-			if u, pErr := url.Parse(reqURL); pErr == nil {
-				q := u.Query()
-				q.Set("sinceSeq", strconv.FormatInt(lastSeq, 10))
-				u.RawQuery = q.Encode()
-				reqURL = u.String()
-			}
-		}
-		nonce, nErr := nmu.NewFeedNonce()
-		if nErr != nil {
-			return nErr
-		}
-		aud := ""
-		if u, pErr := url.Parse(reqURL); pErr == nil && u.Host != "" {
-			aud = strings.ToLower(u.Host)
-		}
-		pubHex, sigHex, err := e.SignFeedAuthHeaders(cfg.Shard, cfg.SubID, now, nonce, aud)
+		req, err := e.buildSignedFeedRequest(ctx, cfg, lastSeq, now)
 		if err != nil {
 			return err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-		if err != nil {
-			return err
-		}
-		req.Header.Set(nmu.HeaderNonce, nonce)
-		req.Header.Set("Accept", "text/event-stream")
-		req.Header.Set(nmu.HeaderSubID, cfg.SubID)
-		req.Header.Set(nmu.HeaderPub, pubHex)
-		req.Header.Set(nmu.HeaderSig, sigHex)
-		req.Header.Set(nmu.HeaderTS, strconv.FormatInt(now, 10))
-
 		resp, err := hc.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -168,10 +140,8 @@ func (e *Engine) StreamShardSubscription(
 				e.slashDeadSubscriptionFeed(ctx, cfg, err.Error())
 				return fmt.Errorf("%w: %w", ErrDeadSubscriptionFeed, err)
 			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(nextWait()):
+			if wErr := waitFeedRetry(ctx, nextWait()); wErr != nil {
+				return wErr
 			}
 			continue
 		}
@@ -183,10 +153,8 @@ func (e *Engine) StreamShardSubscription(
 				e.slashDeadSubscriptionFeed(ctx, cfg, fmt.Sprintf("HTTP %d", resp.StatusCode))
 				return fmt.Errorf("%w: HTTP %d", ErrDeadSubscriptionFeed, resp.StatusCode)
 			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(nextWait()):
+			if wErr := waitFeedRetry(ctx, nextWait()); wErr != nil {
+				return wErr
 			}
 			continue
 		}
@@ -199,71 +167,7 @@ func (e *Engine) StreamShardSubscription(
 		bo.Reset()
 		failures = 0
 
-		// Stream SSE frames cleanly.
-		expiredCleanly := false
-		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
-		var curEvent string
-		var dataLines []string
-		flushFrame := func() {
-			if len(dataLines) == 0 {
-				curEvent = ""
-				return
-			}
-			evName := curEvent
-			if evName == "" {
-				evName = "message"
-			}
-			raw := []byte(strings.Join(dataLines, "\n"))
-			if evName == "subscription_expired" {
-				expiredCleanly = true
-			}
-			var seqPeek struct {
-				Seq    int64 `json:"seq"`
-				NewSeq int64 `json:"newSeq"`
-			}
-			candSeq := lastSeq
-			if json.Unmarshal(raw, &seqPeek) == nil {
-				if seqPeek.Seq > candSeq {
-					candSeq = seqPeek.Seq
-				}
-				if seqPeek.NewSeq > candSeq {
-					candSeq = seqPeek.NewSeq
-				}
-			}
-			committed := true
-			if cfg.OnEventCommit != nil {
-				committed = cfg.OnEventCommit(evName, raw)
-			}
-			if onEvent != nil {
-				onEvent(evName, raw)
-			}
-			if committed && candSeq > lastSeq {
-				lastSeq = candSeq
-				if cfg.OnSeqAdvance != nil {
-					cfg.OnSeqAdvance(lastSeq)
-				}
-			}
-			curEvent = ""
-			dataLines = dataLines[:0]
-		}
-
-		for scanner.Scan() {
-			line := scanner.Text()
-			if line == "" {
-				flushFrame()
-				continue
-			}
-			if strings.HasPrefix(line, ":") {
-				continue
-			}
-			if strings.HasPrefix(line, "event:") {
-				curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			} else if strings.HasPrefix(line, "data:") {
-				dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-			}
-		}
-		flushFrame()
+		expiredCleanly := consumeFeedSSEFrames(resp.Body, &lastSeq, cfg, onEvent)
 		_ = resp.Body.Close()
 
 		if expiredCleanly || ctx.Err() != nil {
@@ -279,12 +183,121 @@ func (e *Engine) StreamShardSubscription(
 			e.slashDeadSubscriptionFeed(ctx, cfg, reason)
 			return fmt.Errorf("%w: %s", ErrDeadSubscriptionFeed, reason)
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(nextWait()):
+		if wErr := waitFeedRetry(ctx, nextWait()); wErr != nil {
+			return wErr
 		}
 	}
+}
+
+func waitFeedRetry(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}
+
+func (e *Engine) buildSignedFeedRequest(ctx context.Context, cfg SubscriptionStreamConfig, lastSeq, now int64) (*http.Request, error) {
+	reqURL := cfg.FeedURL
+	if lastSeq > 0 {
+		if u, pErr := url.Parse(reqURL); pErr == nil {
+			q := u.Query()
+			q.Set("sinceSeq", strconv.FormatInt(lastSeq, 10))
+			u.RawQuery = q.Encode()
+			reqURL = u.String()
+		}
+	}
+	nonce, nErr := nmu.NewFeedNonce()
+	if nErr != nil {
+		return nil, nErr
+	}
+	aud := ""
+	if u, pErr := url.Parse(reqURL); pErr == nil && u.Host != "" {
+		aud = strings.ToLower(u.Host)
+	}
+	pubHex, sigHex, err := e.SignFeedAuthHeaders(cfg.Shard, cfg.SubID, now, nonce, aud)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set(nmu.HeaderNonce, nonce)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set(nmu.HeaderSubID, cfg.SubID)
+	req.Header.Set(nmu.HeaderPub, pubHex)
+	req.Header.Set(nmu.HeaderSig, sigHex)
+	req.Header.Set(nmu.HeaderTS, strconv.FormatInt(now, 10))
+	return req, nil
+}
+
+func consumeFeedSSEFrames(body io.Reader, lastSeq *int64, cfg SubscriptionStreamConfig, onEvent func(eventType string, data []byte)) bool {
+	expiredCleanly := false
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	var curEvent string
+	var dataLines []string
+	flushFrame := func() {
+		if len(dataLines) == 0 {
+			curEvent = ""
+			return
+		}
+		evName := curEvent
+		if evName == "" {
+			evName = "message"
+		}
+		raw := []byte(strings.Join(dataLines, "\n"))
+		if evName == "subscription_expired" {
+			expiredCleanly = true
+		}
+		candSeq := extractFeedFrameSeq(raw, *lastSeq)
+		committed := true
+		if cfg.OnEventCommit != nil {
+			committed = cfg.OnEventCommit(evName, raw)
+		}
+		if onEvent != nil {
+			onEvent(evName, raw)
+		}
+		if committed && candSeq > *lastSeq {
+			*lastSeq = candSeq
+			if cfg.OnSeqAdvance != nil {
+				cfg.OnSeqAdvance(*lastSeq)
+			}
+		}
+		curEvent = ""
+		dataLines = dataLines[:0]
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			flushFrame()
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
+			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+	flushFrame()
+	return expiredCleanly
+}
+
+func extractFeedFrameSeq(raw []byte, curSeq int64) int64 {
+	var seqPeek struct {
+		Seq    int64 `json:"seq"`
+		NewSeq int64 `json:"newSeq"`
+	}
+	if json.Unmarshal(raw, &seqPeek) != nil {
+		return curSeq
+	}
+	return max(curSeq, seqPeek.Seq, seqPeek.NewSeq)
 }
 
 func (e *Engine) slashDeadSubscriptionFeed(ctx context.Context, cfg SubscriptionStreamConfig, reason string) {

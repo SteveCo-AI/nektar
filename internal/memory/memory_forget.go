@@ -168,21 +168,29 @@ type tombstoneParams struct {
 	now             int64
 }
 
-func (s *Service) appendTombstoneCommitTx(ctx context.Context, rtx *store.RepoTx, p tombstoneParams) (string, error) {
-	if IsSystemShard(p.shard) {
-		return "", nil
-	}
-	br, bErr := rtx.GetMemBranch(p.shard, memrepo.DefaultBranch)
+func loadHeadEntriesForTombstone(rtx *store.RepoTx, shard string) (store.MemBranchRow, memrepo.CommitObject, []memrepo.TreeEntry, bool) {
+	br, bErr := rtx.GetMemBranch(shard, memrepo.DefaultBranch)
 	if bErr != nil || br.HeadCommit == "" {
-		return "", nil
+		return store.MemBranchRow{}, memrepo.CommitObject{}, nil, false
 	}
 	headRow, hErr := rtx.GetMemCommit(br.HeadCommit)
 	if hErr != nil {
-		return "", nil
+		return store.MemBranchRow{}, memrepo.CommitObject{}, nil, false
 	}
 	headCommit := commitFromRow(headRow)
 	headEntries, tErr := loadTreeEntriesTx(rtx, headCommit.TreeHash)
 	if tErr != nil {
+		return store.MemBranchRow{}, memrepo.CommitObject{}, nil, false
+	}
+	return br, headCommit, headEntries, true
+}
+
+func (s *Service) appendTombstoneCommitTx(ctx context.Context, rtx *store.RepoTx, p tombstoneParams) (string, error) {
+	if IsSystemShard(p.shard) {
+		return "", nil
+	}
+	br, headCommit, headEntries, ok := loadHeadEntriesForTombstone(rtx, p.shard)
+	if !ok {
 		return "", nil
 	}
 	kept := make([]memrepo.TreeEntry, 0, len(headEntries))

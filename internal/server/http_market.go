@@ -162,7 +162,7 @@ func (a *App) handleOnboardFaucet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) allowFaucetIP(r *http.Request) bool {
-	return allowRateLimitedIP(&a.faucetMu, a.faucetIPs, &a.faucetLastPrune, extractClientIP(r), 5, 3600, maxRateLimitKeys)
+	return allowRateLimitedIP(&a.faucetMu, a.faucetIPs, &a.faucetLastPrune, extractClientIP(r), ipRateLimit{limit: 5, windowSec: 3600, maxKeys: maxRateLimitKeys})
 }
 
 func (a *App) handlePublicFaucet(w http.ResponseWriter, r *http.Request) {

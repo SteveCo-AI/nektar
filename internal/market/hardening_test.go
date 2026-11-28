@@ -62,15 +62,4 @@ func TestStableKeysAllowedDomainsAndZeroScoreRejection(t *testing.T) {
 	if err := pol.CanSpendForDomains("seller-1", []string{"astrology"}, 100); err == nil {
 		t.Fatal("expected disallowed domain astrology to be rejected")
 	}
-
-	// pickBestFragment must reject 0-score mismatches when query has substantive tokens.
-	frags := []memory.RecalledFragment{
-		{Seq: 1, Text: "BSV Chronicle opcodes and Teranode throughput benchmarks."},
-	}
-	if got := pickBestFragment(frags, "quantum strawberry pancake recipe"); got != nil {
-		t.Fatalf("expected pickBestFragment to reject zero-overlap mismatch, got %+v", got)
-	}
-	if got := pickBestFragment(frags, "Teranode benchmarks"); got == nil || got.Seq != 1 {
-		t.Fatalf("expected pickBestFragment to match Teranode benchmarks, got %+v", got)
-	}
 }

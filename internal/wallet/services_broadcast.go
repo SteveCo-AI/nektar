@@ -119,8 +119,11 @@ func (s *bcommonServices) PostFromBEEF(ctx context.Context, beef *transaction.Be
 				}
 				rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				_ = s.cfg.Broadcaster.Broadcast(rCtx, txCopy)
-				_ = txIDCopy
+				if bErr := s.cfg.Broadcaster.Broadcast(rCtx, txCopy); bErr != nil && !IsAlreadyKnownBroadcastError(bErr) {
+					if s.logf != nil {
+						s.logf("wallet: async incoming relay %s warning: %v", txIDCopy, bErr)
+					}
+				}
 			}()
 			posted.TxIDResults = append(posted.TxIDResults, wdk.PostedTxID{
 				TxID:   id,

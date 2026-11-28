@@ -145,7 +145,7 @@ func TestBboxMessageRejectsMismatchedAudience(t *testing.T) {
 func TestClearPendingPaymentAndOfferMatch(t *testing.T) {
 	mem, eng, _ := newTestNodeForEscrow(t, nil)
 	offJSON, _ := json.Marshal(bstack.OfferAd{OfferID: "off-seller-1", Pub: "seller-1"})
-	eng.persistDealRecord(store.DealRecord{
+	if err := eng.persistDealRecordChecked(store.DealRecord{
 		DealID:          "deal-failover-1",
 		Role:            "buyer",
 		Status:          "payment_pending",
@@ -153,7 +153,9 @@ func TestClearPendingPaymentAndOfferMatch(t *testing.T) {
 		CounterpartyPub: "seller-1",
 		PaymentTxID:     "tx-aborted-1",
 		PaymentBEEF:     []byte{0x01, 0x02},
-	})
+	}); err != nil {
+		t.Fatalf("persistDealRecordChecked: %v", err)
+	}
 	rec, err := mem.DB().GetDeal("deal-failover-1")
 	if err != nil {
 		t.Fatalf("GetDeal: %v", err)

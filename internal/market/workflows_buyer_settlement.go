@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -59,6 +60,15 @@ func buildRevealObligationRecord(dealID, sellerPub, txid string, amountSats uint
 		DeadlineUnix: dl,
 		Status:       "open",
 		PayloadJSON:  payloadJSON,
+	}
+}
+
+func (e *Engine) rollbackRejectedPreBroadcastPayment(dealID string, fj *FastMarketJournal) {
+	e.clearPendingPayment(dealID)
+	if fj == nil && e.mem != nil && e.mem.DB() != nil {
+		if err := e.mem.DB().FulfillObligation(ObligationID(dealID, ObligationRevealOwed)); err != nil {
+			log.Printf("market: fulfill reveal_owed on rejected pre-broadcast payment %s: %v", dealID, err)
+		}
 	}
 }
 
@@ -119,7 +129,9 @@ func (e *Engine) buyerBroadcastPayment(rctx context.Context, dealID string, chos
 						return buyerPayResult{}, bErr
 					}
 				case "submission_unknown", "sending", "unproven":
-					_ = e.mem.Chain().RelayExternalTx(rctx, parsedTx)
+					if rErr := e.mem.Chain().RelayExternalTx(rctx, parsedTx); rErr != nil {
+						log.Printf("market: relay external buyer payment tx %s: %v", payTxID, rErr)
+					}
 				}
 			}
 		}
@@ -218,7 +230,7 @@ func (e *Engine) buyerBroadcastPayment(rctx context.Context, dealID string, chos
 							RefundAfter:  refundAfter,
 							MaxFee:       maxFee,
 						}
-						_ = db.SaveDealWithObligations(mergeDealOrNew(db, store.DealRecord{
+						if sErr := db.SaveDealWithObligations(mergeDealOrNew(db, store.DealRecord{
 							DealID:             dealID,
 							Role:               "buyer",
 							Status:             "payment_pending",
@@ -228,7 +240,9 @@ func (e *Engine) buyerBroadcastPayment(rctx context.Context, dealID string, chos
 							PaymentTxID:        payTxID,
 							PaymentBEEF:        payBEEF,
 							PaymentOutputIndex: outIdx,
-						}), buildRevealObligationRecord(dealID, chosen.Pub, payTxID, chosen.PriceSats, now, ep))
+						}), buildRevealObligationRecord(dealID, chosen.Pub, payTxID, chosen.PriceSats, now, ep)); sErr != nil {
+							return buyerPayResult{}, fmt.Errorf("market: vault error (%w) and persist obligation failed: %v", svErr, sErr)
+						}
 						return buyerPayResult{}, svErr
 					}
 					if errors.Is(svErr, nwallet.ErrBroadcastUnknown) {
@@ -297,8 +311,7 @@ func (e *Engine) buyerBroadcastPayment(rctx context.Context, dealID string, chos
 				}
 				if _, brErr := e.mem.Chain().Broadcast(rctx, builtTx, fee, spend); brErr != nil {
 					if errors.Is(brErr, nwallet.ErrSpendRejected) {
-						e.clearPendingPayment(dealID)
-						_ = db.FulfillObligation(ObligationID(dealID, ObligationRevealOwed))
+						e.rollbackRejectedPreBroadcastPayment(dealID, nil)
 						return buyerPayResult{NowUnix: now, PreBroadcastErr: brErr.Error()}, nil
 					}
 					return buyerPayResult{}, brErr
@@ -382,10 +395,7 @@ func (e *Engine) buyerBroadcastPayment(rctx context.Context, dealID string, chos
 				}
 				if _, brErr := e.mem.Chain().Broadcast(bcastCtx, builtTx, fee, spend); brErr != nil {
 					if errors.Is(brErr, nwallet.ErrSpendRejected) {
-						e.clearPendingPayment(dealID)
-						if fj == nil {
-							_ = db.FulfillObligation(ObligationID(dealID, ObligationRevealOwed))
-						}
+						e.rollbackRejectedPreBroadcastPayment(dealID, fj)
 						return buyerPayResult{NowUnix: now, PreBroadcastErr: brErr.Error()}, nil
 					}
 					return buyerPayResult{}, brErr
@@ -418,11 +428,13 @@ func (e *Engine) buyerBroadcastPayment(rctx context.Context, dealID string, chos
 	}
 
 	if payTxID != "" && fj == nil {
-		_, _ = e.EmitTxEventLocal(rctx, payTxID, TxEventInput{
+		if _, err := e.EmitTxEventLocal(rctx, payTxID, TxEventInput{
 			Kind:       "broadcast",
 			Detail:     "buyer-deal:" + dealID,
 			ObservedAt: now,
-		})
+		}); err != nil {
+			log.Printf("market: EmitTxEventLocal broadcast %s: %v", payTxID, err)
+		}
 	}
 	res := buyerPayResult{
 		NowUnix:       now,

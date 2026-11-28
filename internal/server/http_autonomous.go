@@ -28,7 +28,7 @@ func (a *App) handleDistillRun(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in)
 	}
 	in.Force = true
-	if rc := a.restateClient(); rc != nil {
+	if rc := a.workflowClient(); rc != nil {
 		if st, err := rc.TriggerSleepCycle(r.Context(), in); err == nil && st != nil {
 			a.BroadcastDashboardEvent("distill_complete")
 			writeJSON(w, http.StatusOK, st)
@@ -150,7 +150,7 @@ func (a *App) handleMicroEarnerToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	var st market.MicroEarnerState
 	if in.Enabled != nil {
-		if rc := a.restateClient(); rc != nil {
+		if rc := a.workflowClient(); rc != nil {
 			if rSt, err := rc.ToggleMicroEarner(r.Context(), market.MicroEarnerToggleInput{
 				Enabled:         *in.Enabled,
 				TargetFloatSats: in.TargetFloatSats,
@@ -166,7 +166,7 @@ func (a *App) handleMicroEarnerToggle(w http.ResponseWriter, r *http.Request) {
 		st = market.LoadMicroEarnerState(a.mem)
 	}
 	if in.RunNow && st.Enabled {
-		if rc := a.restateClient(); rc != nil {
+		if rc := a.workflowClient(); rc != nil {
 			if rSt, err := rc.RunMicroEarner(r.Context(), market.MicroEarnerInput{
 				TargetFloatSats: st.TargetFloatSats,
 			}); err == nil && rSt != nil {

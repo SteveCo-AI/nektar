@@ -167,13 +167,6 @@ func ActionCovenantSpend() ActionMeta {
 
 // --- Discovery, Directory & Hubs ---
 
-func ActionPublishDirectory() ActionMeta {
-	return ActionMeta{
-		Description: FormatActionDescription("Publish directory record", ""),
-		Labels:      NormalizeActionLabels("directory"),
-	}
-}
-
 func ActionPublishDirectoryWithFee(totalFeeSats uint64) ActionMeta {
 	return ActionMeta{
 		Description: FormatActionDescription("Publish directory record + hub fee", fmt.Sprintf("%d sats", totalFeeSats)),
@@ -185,13 +178,6 @@ func ActionFundCarrierTree(slots int) ActionMeta {
 	return ActionMeta{
 		Description: FormatActionDescription("Fund overlay carrier tree", PluralizeCount(slots, "slot", "slots")),
 		Labels:      NormalizeActionLabels("directory", "carrier"),
-	}
-}
-
-func ActionSweepCarrierSlot() ActionMeta {
-	return ActionMeta{
-		Description: FormatActionDescription("Sweep overlay carrier slot", ""),
-		Labels:      NormalizeActionLabels("directory", "carrier", "sweep"),
 	}
 }
 

@@ -108,7 +108,9 @@ func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (Standin
 			CreatedAt:              initNow,
 			UpdatedAt:              initNow,
 		}
-		_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderRegisterAndAnnounce, st).Get(ctx)
+		if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderRegisterAndAnnounce, st).Get(ctx); err != nil {
+			workflow.Logger(ctx).Warn("market: standing order register/announce failed", "orderId", orderID, "err", err)
+		}
 	}
 
 	stateDirty := false
@@ -131,7 +133,9 @@ func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (Standin
 		ev, got := eventsCh.ReceiveNonBlocking()
 		if !got {
 			if stateDirty {
-				_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx)
+				if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx); err != nil {
+					workflow.Logger(ctx).Warn("market: standing order save state failed", "orderId", orderID, "err", err)
+				}
 				stateDirty = false
 			}
 			if loopIter >= maxRollover {
@@ -174,7 +178,9 @@ func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (Standin
 				if isRefreshWake && nowAfter < st.ExpiresAtUnix && st.Status == "watching" {
 					loopIter++
 					st.UpdatedAt = nowAfter
-					_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderRegisterAndAnnounce, st).Get(ctx)
+					if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderRegisterAndAnnounce, st).Get(ctx); err != nil {
+						workflow.Logger(ctx).Warn("market: standing order refresh announce failed", "orderId", orderID, "err", err)
+					}
 					continue
 				}
 				st.Status = "expired"
@@ -192,7 +198,9 @@ func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (Standin
 			st.Status = "cancelled"
 			st.Error = strings.TrimSpace(ev.Reason)
 			st.UpdatedAt = nowUnix
-			_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, true).Get(ctx)
+			if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, true).Get(ctx); err != nil {
+				return st, err
+			}
 			return st, nil
 
 		case "steer":
@@ -212,7 +220,9 @@ func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (Standin
 				}
 			}
 			st.UpdatedAt = nowUnix
-			_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx)
+			if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx); err != nil {
+				workflow.Logger(ctx).Warn("market: standing order steer save failed", "orderId", orderID, "err", err)
+			}
 
 		case "offer":
 			if ev.Offer == nil || st.Status != "watching" {
@@ -264,7 +274,9 @@ func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (Standin
 			st.LastDealID = dealID
 			st.Error = ""
 			st.UpdatedAt = nowUnix
-			_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx)
+			if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx); err != nil {
+				workflow.Logger(ctx).Warn("market: standing order matching save failed", "orderId", orderID, "err", err)
+			}
 
 			wantAd := bstack.WantAd{
 				WantID:            dealID,
@@ -302,7 +314,9 @@ func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (Standin
 					break
 				}
 				st.Status = "watching"
-				_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx)
+				if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx); err != nil {
+					workflow.Logger(ctx).Warn("market: standing order post-fill save failed", "orderId", orderID, "err", err)
+				}
 				continue
 			}
 			st.Status = "watching"
@@ -311,11 +325,15 @@ func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (Standin
 			} else if dealRes.Error != "" {
 				st.Error = dealRes.Error
 			}
-			_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx)
+			if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx); err != nil {
+				workflow.Logger(ctx).Warn("market: standing order post-attempt save failed", "orderId", orderID, "err", err)
+			}
 		}
 	}
 
-	_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, true).Get(ctx)
+	if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, true).Get(ctx); err != nil {
+		return st, err
+	}
 	return st, nil
 }
 
@@ -365,19 +383,31 @@ func (a *workflowActivities) StandingOrderInit(_ context.Context, in StandingOrd
 }
 
 func (a *workflowActivities) StandingOrderRegisterAndAnnounce(ctx context.Context, st StandingOrderState) (bool, error) {
-	a.eng.saveStandingOrderState(st)
-	a.eng.upsertStandingOrderIndex(st)
+	if err := a.eng.saveStandingOrderState(st); err != nil {
+		return false, err
+	}
+	if err := a.eng.upsertStandingOrderIndex(st); err != nil {
+		return false, err
+	}
 	if br := a.eng.getBroker(); br != nil {
-		_ = br.PublishWantForStandingOrderNMU(ctx, st)
+		if err := br.PublishWantForStandingOrderNMU(ctx, st); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }
 
 func (a *workflowActivities) StandingOrderSaveState(_ context.Context, st StandingOrderState, clearInbox bool) (bool, error) {
-	a.eng.saveStandingOrderState(st)
-	a.eng.upsertStandingOrderIndex(st)
+	if err := a.eng.saveStandingOrderState(st); err != nil {
+		return false, err
+	}
+	if err := a.eng.upsertStandingOrderIndex(st); err != nil {
+		return false, err
+	}
 	if clearInbox {
-		a.eng.clearStandingOrderInbox(st.OrderID)
+		if err := a.eng.clearStandingOrderInbox(st.OrderID); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }

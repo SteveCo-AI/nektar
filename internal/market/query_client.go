@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -317,14 +318,16 @@ func (b *Broker) QueryPeer402(ctx context.Context, req PeerQueryRequest) (*PeerQ
 				pol.RecordSpend(effPaid)
 			}
 			if b.mem.DB() != nil {
-				_ = b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+				if err := b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 					Kind:       "deal_buy",
 					SatsDelta:  -int64(effPaid),
 					OntologyID: reputation.NormalizeOntologyID(req.OntologyID),
 					Shard:      targetShard,
 					DealID:     "qry:" + wire.PaymentTxID,
 					CreatedAt:  time.Now().Unix(),
-				})
+				}); err != nil {
+					log.Printf("market: record query economics event qry:%s: %v", wire.PaymentTxID, err)
+				}
 			}
 		}
 		if wd != nil {

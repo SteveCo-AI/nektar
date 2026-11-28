@@ -454,9 +454,9 @@ func (a *App) handleCancelStandingOrder(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *App) handleResumeInvocation(w http.ResponseWriter, r *http.Request) {
-	rc := a.restateClient()
+	rc := a.workflowClient()
 	if rc == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Restate durable runtime is not connected"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "durable workflow runtime is not connected"})
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -473,9 +473,9 @@ func (a *App) handleResumeInvocation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleRestartInvocation(w http.ResponseWriter, r *http.Request) {
-	rc := a.restateClient()
+	rc := a.workflowClient()
 	if rc == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Restate durable runtime is not connected"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "durable workflow runtime is not connected"})
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -485,10 +485,10 @@ func (a *App) handleRestartInvocation(w http.ResponseWriter, r *http.Request) {
 	}
 	newID, err := rc.RestartInvocationAsNew(r.Context(), id)
 	if err != nil {
-		if strings.Contains(err.Error(), "HTTP 422") || strings.Contains(strings.ToLower(err.Error()), "restarting workflows is not supported") {
+		if errors.Is(err, market.ErrRestartNotSupported) {
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
 				"error": err.Error(),
-				"hint":  "Restate v1.8 supports restart-as-new only for Services and Virtual Objects (NektarRuntime, Custody, Tx, AnchorCadence); use POST /v1/runtime/invocations/{id}/resume for paused Workflows.",
+				"hint":  "One-shot workflow instances cannot be restarted in place; start a new workflow or use POST /v1/runtime/invocations/{id}/resume for paused workflows.",
 			})
 			return
 		}
@@ -500,9 +500,9 @@ func (a *App) handleRestartInvocation(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleKillInvocation(w http.ResponseWriter, r *http.Request) {
-	rc := a.restateClient()
+	rc := a.workflowClient()
 	if rc == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Restate durable runtime is not connected"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "durable workflow runtime is not connected"})
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))

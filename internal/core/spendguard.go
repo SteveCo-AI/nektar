@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -661,11 +662,13 @@ func (g *SpendGuard) CancelReservation(resID string) {
 		} else {
 			g.reservedToday = 0
 		}
-		_ = g.appendEntryLocked(spendLogEntry{
+		if err := g.appendEntryLocked(spendLogEntry{
 			Op:    "cancel",
 			Day:   g.dayKey,
 			ResID: resID,
-		})
+		}); err != nil {
+			log.Printf("spendguard: append cancel WAL for %s: %v", resID, err)
+		}
 	}
 }
 

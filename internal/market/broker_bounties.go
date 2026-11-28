@@ -88,7 +88,9 @@ func (b *Broker) SellToHub(ctx context.Context, hubURL, bountyID, shard string, 
 		return nil, fmt.Errorf("market: fragment %s#%d blocked from Hub bounty by unified sell gate (%s)", shard, target.Seq, eval.Reason)
 	}
 	if target.AnchorTxID == "" && netName == "memory" && b.mem.Chain().BalanceSats() > 1000 {
-		_, _ = b.mem.AnchorShard(ctx, shard)
+		if _, aErr := b.mem.AnchorShard(ctx, shard); aErr != nil {
+			return nil, fmt.Errorf("market: anchor shard %s before bounty submit: %w", shard, aErr)
+		}
 	}
 	pb, vr, pErr := b.mem.Prove(ctx, shard, target.Seq)
 	if netName != "memory" {
@@ -252,7 +254,7 @@ func (b *Broker) SellToHub(ctx context.Context, hubURL, bountyID, shard string, 
 		if netName == "memory" {
 			dealStatus = "settled"
 		}
-		_ = b.mem.DB().SaveDeal(store.DealRecord{
+		if sErr := b.mem.DB().SaveDeal(store.DealRecord{
 			DealID:          "bounty-" + bountyID + "-" + shortPub(out.TxID),
 			Role:            "seller",
 			Status:          dealStatus,
@@ -263,7 +265,9 @@ func (b *Broker) SellToHub(ctx context.Context, hubURL, bountyID, shard string, 
 			PriceSats:       out.RewardSats,
 			IsHubSeller:     true,
 			ConfirmHeight:   confirmHeight,
-		})
+		}); sErr != nil {
+			return &out, fmt.Errorf("market: save bounty deal %s: %w", out.TxID, sErr)
+		}
 	}
 	return &out, nil
 }

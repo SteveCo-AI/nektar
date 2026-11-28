@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strings"
@@ -311,21 +312,41 @@ func (n *Node) handleWorkBountiesSubmit(w http.ResponseWriter, r *http.Request) 
 	res, err := wh(r.Context(), task, sub)
 	if err != nil {
 		if !errors.Is(err, nwallet.ErrBroadcastUnknown) {
-			_ = n.store.CancelWorkClaim(task.TaskID)
+			if cErr := n.store.CancelWorkClaim(task.TaskID); cErr != nil {
+				log.Printf("hub: CancelWorkClaim failed task=%s: %v", task.TaskID, cErr)
+			}
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	if res == nil || !res.Accepted {
-		_ = n.store.CancelWorkClaim(task.TaskID)
+		if cErr := n.store.CancelWorkClaim(task.TaskID); cErr != nil {
+			log.Printf("hub: CancelWorkClaim failed task=%s: %v", task.TaskID, cErr)
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "work bounty payout declined"})
 		return
 	}
 	if n.net == "main" || n.net == "testnet" {
-		_ = n.store.MarkWorkClaimBroadcast(task.TaskID, res.TxID)
+		if mErr := n.store.MarkWorkClaimBroadcast(task.TaskID, res.TxID); mErr != nil {
+			log.Printf("hub: MarkWorkClaimBroadcast failed task=%s txid=%s: %v", task.TaskID, res.TxID, mErr)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error":  "work payout broadcast succeeded but failed to record broadcast state: " + mErr.Error(),
+				"txid":   res.TxID,
+				"status": "pending",
+			})
+			return
+		}
 		res.Status = "broadcast"
 	} else {
-		_ = n.store.FinalizeWorkClaim(task.TaskID, res.TxID)
+		if fErr := n.store.FinalizeWorkClaim(task.TaskID, res.TxID); fErr != nil {
+			log.Printf("hub: FinalizeWorkClaim failed task=%s txid=%s: %v", task.TaskID, res.TxID, fErr)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error":  "work payout succeeded but failed to finalize claim state: " + fErr.Error(),
+				"txid":   res.TxID,
+				"status": "pending",
+			})
+			return
+		}
 		res.Status = "paid"
 	}
 	n.mu.Lock()

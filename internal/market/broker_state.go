@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -32,7 +33,7 @@ type BrokerConfig struct {
 	GraceTimeout   time.Duration // wait after first offer for competing quotes (default 200ms, or 500ms with AI matcher)
 	OnStateChange  func(event string, payload any)
 	HTTPClient     *http.Client
-	RestateClient  *RestateClient     // active Restate durable executor client (BuyerDeal, SellerDeal, Custody, Tx, AnchorCadence)
+	WorkflowClient *WorkflowClient    // active embedded go-workflows durable executor client (BuyerDeal, SellerDeal, Custody, Tx, AnchorCadence)
 	Matcher        Matcher            // optional Jev System One semantic matcher
 	Watchdog       *autonomy.Watchdog // optional clock-skew & spend anomaly safety watchdog
 }
@@ -203,7 +204,9 @@ func (b *Broker) restorePersistedState() {
 		return
 	}
 	now := time.Now().Unix()
-	_, _ = b.mem.DB().PruneExpiredPendingSales(now)
+	if _, err := b.mem.DB().PruneExpiredPendingSales(now); err != nil {
+		log.Printf("market: prune expired pending sales: %v", err)
+	}
 	if sales, err := b.mem.DB().ListPendingSales(now); err == nil {
 		for _, r := range sales {
 			if ps := b.pendingSaleFromRecord(context.Background(), r); ps != nil {

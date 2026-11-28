@@ -86,14 +86,19 @@ func (p *Port) BuildFundedTxWithBasket(ctx context.Context, outputs []*transacti
 		var pErr error
 		_, tx, _, pErr = guard.ParseBEEF(beef, guard.DefaultBound)
 		if pErr != nil {
-			_ = p.engine.AbortNoSendByTxID(ctx, txid)
-			return nil, nil, 0, 0, fmt.Errorf("chain: parse toolbox AtomicBEEF for %s: %w", txid, pErr)
+			outErr := fmt.Errorf("chain: parse toolbox AtomicBEEF for %s: %w", txid, pErr)
+			if aErr := p.engine.AbortNoSendByTxID(ctx, txid); aErr != nil {
+				return nil, nil, 0, 0, errors.Join(outErr, fmt.Errorf("abort nosend: %w", aErr))
+			}
+			return nil, nil, 0, 0, outErr
 		}
 	}
 	if tx == nil {
 		tx, err = p.engine.LoadParsedTx(ctx, txid)
 		if err != nil {
-			_ = p.engine.AbortNoSendByTxID(ctx, txid)
+			if aErr := p.engine.AbortNoSendByTxID(ctx, txid); aErr != nil {
+				return nil, nil, 0, 0, errors.Join(err, fmt.Errorf("abort nosend: %w", aErr))
+			}
 			return nil, nil, 0, 0, err
 		}
 	}
@@ -101,7 +106,9 @@ func (p *Port) BuildFundedTxWithBasket(ctx context.Context, outputs []*transacti
 		var bErr error
 		beef, bErr = SafeAtomicBEEF(tx)
 		if bErr != nil {
-			_ = p.engine.AbortNoSendByTxID(ctx, txid)
+			if aErr := p.engine.AbortNoSendByTxID(ctx, txid); aErr != nil {
+				return nil, nil, 0, 0, errors.Join(bErr, fmt.Errorf("abort nosend: %w", aErr))
+			}
 			return nil, nil, 0, 0, bErr
 		}
 	}
@@ -156,14 +163,19 @@ func (p *Port) BuildBRC29Tx(ctx context.Context, toIdentityKey string, sats uint
 		}
 	}
 	if !matched {
-		_ = p.engine.AbortNoSendByTxID(ctx, tx.TxID().String())
-		return nil, 0, 0, nil, false, errors.New("chain: built BRC-29 tx missing expected destination output")
+		outErr := errors.New("chain: built BRC-29 tx missing expected destination output")
+		if aErr := p.engine.AbortNoSendByTxID(ctx, tx.TxID().String()); aErr != nil {
+			return nil, 0, 0, nil, false, errors.Join(outErr, fmt.Errorf("abort nosend: %w", aErr))
+		}
+		return nil, 0, 0, nil, false, outErr
 	}
 	if len(beef) == 0 {
 		var bErr error
 		beef, bErr = SafeAtomicBEEF(tx)
 		if bErr != nil {
-			_ = p.engine.AbortNoSendByTxID(ctx, tx.TxID().String())
+			if aErr := p.engine.AbortNoSendByTxID(ctx, tx.TxID().String()); aErr != nil {
+				return nil, 0, 0, nil, false, errors.Join(bErr, fmt.Errorf("abort nosend: %w", aErr))
+			}
 			return nil, 0, 0, nil, false, bErr
 		}
 	}
@@ -213,11 +225,14 @@ func (p *Port) Broadcast(ctx context.Context, tx *transaction.Transaction, feeSa
 		}
 	}
 
-	rollback := func() {
+	rollback := func() error {
 		if p.engine == nil || !hadNoSend {
-			return
+			return nil
 		}
-		_ = p.engine.AbortNoSendByTxID(ctx, txid)
+		if aErr := p.engine.AbortNoSendByTxID(ctx, txid); aErr != nil {
+			return fmt.Errorf("abort nosend %s: %w", txid, aErr)
+		}
+		return nil
 	}
 
 	// If tx was created via BuildFundedTx (NoSend=true in go-wallet-toolbox), broadcast it via
@@ -225,19 +240,26 @@ func (p *Port) Broadcast(ctx context.Context, tx *transaction.Transaction, feeSa
 	// and storage status, KnownTx, and UTXO lifecycle stay 100% consistent!
 	if p.engine != nil && hadNoSend {
 		if err := p.engine.SendNoSendTx(ctx, txid); err != nil {
+			outErr := fmt.Errorf("chain: broadcast %s: %w", txid, err)
 			if errors.Is(err, nwallet.ErrBroadcastUnknown) {
 				// Broadcast outcome uncertain: NEVER abort/unlock UTXOs! Mark submission_unknown for Monitor.UnFail.
-				_ = p.engine.MarkSubmissionUnknown(ctx, txid)
-				return "", fmt.Errorf("chain: broadcast %s: %w", txid, err)
+				if mErr := p.engine.MarkSubmissionUnknown(ctx, txid); mErr != nil {
+					return "", errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+				}
+				return "", outErr
 			}
 			// Only release UTXOs locally on genuine pre-broadcast refusal (SpendGuard cap);
 			// post-submit broadcaster error strings leave the tx in submission_unknown until reconciled.
 			if errors.Is(err, nwallet.ErrSpendRejected) {
-				rollback()
+				if rbErr := rollback(); rbErr != nil {
+					return "", errors.Join(outErr, rbErr)
+				}
 			} else {
-				_ = p.engine.MarkSubmissionUnknown(ctx, txid)
+				if mErr := p.engine.MarkSubmissionUnknown(ctx, txid); mErr != nil {
+					return "", errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+				}
 			}
-			return "", fmt.Errorf("chain: broadcast %s: %w", txid, err)
+			return "", outErr
 		}
 		if p.testChain != nil {
 			p.tcMu.Lock()
@@ -251,7 +273,9 @@ func (p *Port) Broadcast(ctx context.Context, tx *transaction.Transaction, feeSa
 	}
 
 	if err := p.guard.CheckAndRecord(txid, feeSats, spendSats); err != nil {
-		rollback()
+		if rbErr := rollback(); rbErr != nil {
+			return "", errors.Join(err, rbErr)
+		}
 		return "", err
 	}
 

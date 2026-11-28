@@ -9,14 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/chirp"
-	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/verify"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -112,7 +111,9 @@ func (s *Service) DiscoverPeers(ctx context.Context, hosts []string) ([]PeerInfo
 				if resp != nil {
 					resp.Body.Close()
 				}
-				_ = s.mem.DB().UpdateHostHealth(hostURL, "down", time.Now().Unix())
+				if hErr := s.mem.DB().UpdateHostHealth(hostURL, "down", time.Now().Unix()); hErr != nil {
+					log.Printf("discovery: update host health down %s: %v", hostURL, hErr)
+				}
 				return
 			}
 			var ans struct {
@@ -120,7 +121,9 @@ func (s *Service) DiscoverPeers(ctx context.Context, hosts []string) ([]PeerInfo
 			}
 			_ = json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&ans)
 			resp.Body.Close()
-			_ = s.mem.DB().UpdateHostHealth(hostURL, "up", time.Now().Unix())
+			if hErr := s.mem.DB().UpdateHostHealth(hostURL, "up", time.Now().Unix()); hErr != nil {
+				log.Printf("discovery: update host health up %s: %v", hostURL, hErr)
+			}
 			fetched[i] = hostFetchResult{host: hostURL, events: ans.Result, ok: true}
 		}(idx, h)
 	}
@@ -204,15 +207,7 @@ func (s *Service) DiscoverPeers(ctx context.Context, hosts []string) ([]PeerInfo
 
 			payload := ev.Payload
 			if len(ev.BEEF) > 0 {
-				var tx *transaction.Transaction
-				_, parsedTx, _, pErr := guard.ParseBEEF(ev.BEEF, guard.DefaultBound)
-				if pErr == nil && parsedTx != nil {
-					tx = parsedTx
-				} else if !isLive && pErr != nil && strings.Contains(pErr.Error(), "no inputs") && len(ev.BEEF) <= 64<<10 {
-					if t0, tErr := transaction.NewTransactionFromBEEF(ev.BEEF); tErr == nil && t0 != nil && len(t0.Inputs) == 0 {
-						tx = t0
-					}
-				}
+				_, tx, _ := bstack.ParseCarrierBEEF(ev.BEEF, !isLive)
 				if tx == nil || (ev.TxID != "" && !strings.EqualFold(tx.TxID().String(), ev.TxID)) || int(ev.Vout) >= len(tx.Outputs) {
 					if hasCacheKey {
 						verifiedCache[cacheKey] = verifiedAnn{}
@@ -611,7 +606,9 @@ func (s *Service) FetchRemoteChirpMulti(ctx context.Context, candidateBases []st
 					lastErr = errors.New("discovery: remote chirp object hash mismatch")
 					continue
 				}
-				_ = s.mem.Objects().PutObject(h, b)
+				if pErr := s.mem.Objects().PutObject(h, b); pErr != nil {
+					log.Printf("discovery: cache remote chirp object %x: %v", h[:8], pErr)
+				}
 				held[h] = b
 				return b, nil
 			}

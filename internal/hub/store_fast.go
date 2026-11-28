@@ -253,7 +253,9 @@ func (f *fastEventStore) MarkCarrierFundingSwept(fundingOutpoint, spendingTxID s
 	if cre.SweptBy == "" {
 		cre.SweptBy = spendingTxID
 		cb, _ := json.Marshal(cre)
-		_ = f.db.Set(ck, cb)
+		if sErr := f.db.Set(ck, cb); sErr != nil {
+			return "", "", false, sErr
+		}
 	}
 	return cre.CarrierOutpoint, cre.Topic, true, nil
 }

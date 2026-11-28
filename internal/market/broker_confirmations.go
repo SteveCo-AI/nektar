@@ -18,6 +18,72 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
+type sellerSettleInput struct {
+	Sale              *pendingSale
+	BuyerPub          string
+	TxID              string
+	PaymentBEEF       []byte
+	SealedClaimKey    string
+	ConfirmHeight     uint32
+	Confirmed         bool
+	ClaimTxID         string
+	SellerReceipt     *DealReceipt
+	SellerReceiptJSON []byte
+}
+
+func (b *Broker) persistAndNotifySellerSettled(ctx context.Context, in sellerSettleInput) error {
+	if err := b.mem.DB().MarkPendingSaleSettled(in.Sale.OfferID); err != nil {
+		return err
+	}
+	dealID := "sell-" + in.Sale.OfferID
+	if err := b.engine.persistDealRecordChecked(store.DealRecord{
+		DealID:          dealID,
+		Role:            "seller",
+		Status:          "settled",
+		Shard:           in.Sale.Shard,
+		DealReceiptJSON: in.SellerReceiptJSON,
+		PaymentTxID:     in.TxID,
+		PaymentBEEF:     in.PaymentBEEF,
+		ClaimKeyHex:     in.SealedClaimKey,
+		ChirpURL:        in.Sale.ChirpURL,
+		CounterpartyPub: in.BuyerPub,
+		PriceSats:       in.Sale.SaleOffer.Config.Price,
+		IsHubSeller:     b.cfg.IsHub,
+		ConfirmHeight:   int64(in.ConfirmHeight),
+	}); err != nil {
+		return err
+	}
+	if len(in.SellerReceiptJSON) > 0 {
+		if err := RecordCountersigOwed(b.mem.DB(), dealID, in.BuyerPub, in.TxID, in.Sale.SaleOffer.Config.Price, in.SellerReceiptJSON); err != nil {
+			log.Printf("market: record countersig_owed %s: %v", dealID, err)
+		}
+		if in.SellerReceipt != nil {
+			if _, _, err := CommitDealAudit(ctx, b.mem, *in.SellerReceipt, false); err != nil {
+				log.Printf("market: commit seller deal audit %s: %v", dealID, err)
+			}
+		}
+	}
+	if !in.Confirmed && in.TxID != "" {
+		if err := RecordProofUpgradeOwed(b.mem.DB(), dealID, "seller", in.BuyerPub, in.TxID, in.Sale.SaleOffer.Config.Price); err != nil {
+			log.Printf("market: record seller proof_upgrade_owed %s: %v", dealID, err)
+		}
+	}
+	ev := map[string]any{
+		"role":    "seller",
+		"offerId": in.Sale.OfferID,
+		"txid":    in.TxID,
+		"sats":    in.Sale.SaleOffer.Config.Price,
+	}
+	if in.ClaimTxID != "" {
+		ev["claimTxid"] = in.ClaimTxID
+	}
+	if in.ConfirmHeight > 0 {
+		ev["confirmHeight"] = in.ConfirmHeight
+	}
+	b.notify("deal_settled", ev)
+	return nil
+}
+
 // PollPendingConfirmations actively checks on-chain mining proofs for seller deals awaiting
 // confirmation (essential for DisclosureSale escrows, which are not tracked in wallet.sqlite).
 func (b *Broker) PollPendingConfirmations(ctx context.Context) {
@@ -102,7 +168,9 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 			b.pendingConfirmations[txid] = entry
 			b.mu.Unlock()
 			if b.mem != nil && b.mem.DB() != nil {
-				_ = b.mem.DB().SetJSON("pending_confirm:"+txid, entry)
+				if err := b.mem.DB().SetJSON("pending_confirm:"+txid, entry); err != nil {
+					log.Printf("market: persist pending_confirm %s: %v", txid, err)
+				}
 			}
 			return
 		}
@@ -170,7 +238,9 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 				return // Keep pendingConfirmations[txid] intact for retry; never reveal ContentKeyHex before L1 claim!
 			}
 			claimTxID = cTxID
-			_, _ = b.mem.Chain().AdoptReceived(ctx, buyTx)
+			if _, aErr := b.mem.Chain().AdoptReceived(ctx, buyTx); aErr != nil {
+				log.Printf("market: adopt received escrow buy tx %s: %v", claimTxID, aErr)
+			}
 		} else {
 			claimTxID = buyTx.TxID().String()
 		}
@@ -185,7 +255,9 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 	b.mu.Unlock()
 	if b.mem != nil && b.mem.DB() != nil {
 		// Clear persisted pending_confirm KV entry so settled txs are never re-loaded on restart.
-		_ = b.mem.DB().SetJSON("pending_confirm:"+txid, pendingConfirmEntry{})
+		if err := b.mem.DB().SetJSON("pending_confirm:"+txid, pendingConfirmEntry{}); err != nil {
+			log.Printf("market: clear settled pending_confirm %s: %v", txid, err)
+		}
 	}
 	sealedClaimKey, sealErr := b.sealKeyAtRest(ctx, hex.EncodeToString(sale.RevealKey[:]))
 	if sealErr != nil {
@@ -218,45 +290,40 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 		}
 	}
 
-	_ = b.mem.DB().MarkPendingSaleSettled(sale.OfferID)
-	b.engine.persistDealRecord(store.DealRecord{
-		DealID:          "sell-" + sale.OfferID,
-		Role:            "seller",
-		Status:          "settled",
-		Shard:           sale.Shard,
-		DealReceiptJSON: sellerReceiptJSON,
-		PaymentTxID:     txid,
-		ClaimKeyHex:     sealedClaimKey,
-		ChirpURL:        sale.ChirpURL,
-		CounterpartyPub: entry.BuyerPub,
-		PriceSats:       sale.SaleOffer.Config.Price,
-		IsHubSeller:     b.cfg.IsHub,
-		ConfirmHeight:   int64(blockHeight),
-	})
-	if len(sellerReceiptJSON) > 0 {
-		_ = RecordCountersigOwed(b.mem.DB(), "sell-"+sale.OfferID, entry.BuyerPub, txid, sale.SaleOffer.Config.Price, sellerReceiptJSON)
-		if sellerReceipt != nil {
-			_, _, _ = CommitDealAudit(ctx, b.mem, *sellerReceipt, false)
-		}
+	if err := b.persistAndNotifySellerSettled(ctx, sellerSettleInput{
+		Sale:              sale,
+		BuyerPub:          entry.BuyerPub,
+		TxID:              txid,
+		SealedClaimKey:    sealedClaimKey,
+		ConfirmHeight:     blockHeight,
+		Confirmed:         true,
+		ClaimTxID:         claimTxID,
+		SellerReceipt:     sellerReceipt,
+		SellerReceiptJSON: sellerReceiptJSON,
+	}); err != nil {
+		log.Printf("market: persist confirmed seller settlement %s: %v", sale.OfferID, err)
 	}
-	b.notify("deal_settled", map[string]any{"role": "seller", "offerId": sale.OfferID, "txid": txid, "claimTxid": claimTxID, "sats": sale.SaleOffer.Config.Price, "confirmHeight": blockHeight})
 
-	if rc := b.RestateClient(); rc != nil {
+	if rc := b.WorkflowClient(); rc != nil {
 		oid, tid, mpHex, sats, bh := sale.OfferID, txid, mp.Hex(), entry.AmountSats, blockHeight
 		b.spawnTracked(10*time.Second, func(sCtx context.Context) {
-			_, _ = rc.ConfirmSellerPaymentAsync(sCtx, oid, PaymentSignal{
+			if _, err := rc.ConfirmSellerPaymentAsync(sCtx, oid, PaymentSignal{
 				TxID:          tid,
 				AmountSats:    sats,
 				Confirmed:     true,
 				BlockHeight:   bh,
 				MerklePathHex: mpHex,
-			})
-			_, _ = rc.EmitTxEvent(sCtx, tid, TxEventInput{
+			}); err != nil {
+				log.Printf("market: ConfirmSellerPaymentAsync %s: %v", oid, err)
+			}
+			if _, err := rc.EmitTxEvent(sCtx, tid, TxEventInput{
 				Kind:          "mined",
 				BlockHeight:   bh,
 				MerklePathHex: mpHex,
 				Detail:        "seller-confirm:" + oid,
-			})
+			}); err != nil {
+				log.Printf("market: EmitTxEvent mined %s: %v", tid, err)
+			}
 		})
 	}
 
@@ -297,7 +364,9 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 					hosts = append(hosts, ph)
 				}
 			}
-			_ = b.postOfficeBboxMessage(ctx, hosts, normOffice, entry.BuyerPub, entry.WantID, "reveal_key", replyTS, sealedReply)
+			if err := b.postOfficeBboxMessage(ctx, hosts, normOffice, entry.BuyerPub, entry.WantID, "reveal_key", replyTS, sealedReply); err != nil {
+				log.Printf("market: post confirmed reveal_key bbox for %s: %v", sale.OfferID, err)
+			}
 		}
 	}
 }
@@ -350,7 +419,9 @@ func (b *Broker) HandleReorg(ctx context.Context, forkHeight uint32) {
 		if entry != nil && entry.MinedHeight >= forkHeight {
 			entry.MinedHeight = 0
 			entry.MerklePathHex = ""
-			_ = b.mem.DB().SetJSON("pending_confirm:"+txid, entry)
+			if err := b.mem.DB().SetJSON("pending_confirm:"+txid, entry); err != nil {
+				log.Printf("market: clear reorged pending_confirm %s: %v", txid, err)
+			}
 		}
 	}
 	b.mu.Unlock()
@@ -366,16 +437,18 @@ func (b *Broker) HandleReorg(ctx context.Context, forkHeight uint32) {
 	if err != nil || rolled == 0 {
 		return
 	}
-	if rc := b.RestateClient(); rc != nil {
+	if rc := b.WorkflowClient(); rc != nil {
 		for _, d := range affected {
 			if d.PaymentTxID != "" {
 				tid, did := d.PaymentTxID, d.DealID
 				b.spawnTracked(10*time.Second, func(sCtx context.Context) {
-					_, _ = rc.EmitTxEvent(sCtx, tid, TxEventInput{
+					if _, err := rc.EmitTxEvent(sCtx, tid, TxEventInput{
 						Kind:        "reorged",
 						BlockHeight: forkHeight,
 						Detail:      "deal-reorg:" + did,
-					})
+					}); err != nil {
+						log.Printf("market: EmitTxEvent reorged %s: %v", tid, err)
+					}
 				})
 			}
 		}

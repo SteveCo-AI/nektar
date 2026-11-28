@@ -2,7 +2,6 @@ package market
 
 import (
 	"encoding/json"
-	"strings"
 	"time"
 
 	"github.com/cschleiden/go-workflows/workflow"
@@ -87,7 +86,9 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 				WaitTimeout:       in.WaitTimeout,
 				ApprovalTimeout:   in.ApprovalTimeout,
 			}
-			_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.BuyerSpawnStandingOrder, orderID, soIn).Get(ctx)
+			if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.BuyerSpawnStandingOrder, orderID, soIn).Get(ctx); err != nil {
+				return st, err
+			}
 			st.Status = "watching"
 			st.StandingOrderID = orderID
 			st.Error = ""
@@ -167,7 +168,7 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 			st.Error = ""
 		}
 		if chosenRaw, mErr := json.Marshal(chosenCopy); mErr == nil {
-			_, _ = workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
+			if _, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
 				DealID:          dealID,
 				Role:            "buyer",
 				Status:          "offered",
@@ -175,7 +176,9 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 				CounterpartyPub: chosen.Pub,
 				PriceSats:       chosen.PriceSats,
 				ChirpURL:        chosen.ChirpURL,
-			}).Get(ctx)
+			}).Get(ctx); pErr != nil {
+				return st, pErr
+			}
 		}
 
 		// Step 4: Atomic SQLite Custody reservation (bounded by approvedCapSats per STATE-7).
@@ -193,15 +196,18 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 				return st, cErr
 			}
 			if !res.Approved {
-				if hasNext && !strings.Contains(strings.ToLower(res.Reason), "kill switch") {
+				if hasNext && !res.KillSwitch {
 					continue
 				}
-				failNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
+				failNow, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
 					DealID: dealID,
 					Role:   "buyer",
 					Status: "failed",
 					Error:  "custody reservation denied: " + res.Reason,
 				}).Get(ctx)
+				if pErr != nil {
+					workflow.Logger(ctx).Warn("market: persist custody-denied buyer deal failed", "dealId", dealID, "err", pErr)
+				}
 				st.Status = "failed"
 				st.Error = "custody reservation denied: " + res.Reason
 				st.UpdatedAt = failNow
@@ -220,20 +226,25 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 			}
 			if payRes.PreBroadcastErr != "" {
 				if chosen.PriceSats > 0 {
-					_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.CustodyRelease, CustodyReleaseInput{
+					if _, rErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.CustodyRelease, CustodyReleaseInput{
 						OperationID: dealID,
 						Attempt:     attempt,
-					}).Get(ctx)
+					}).Get(ctx); rErr != nil {
+						workflow.Logger(ctx).Warn("market: custody release failed", "dealId", dealID, "attempt", attempt, "err", rErr)
+					}
 				}
 				if hasNext {
 					continue
 				}
-				failNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
+				failNow, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
 					DealID: dealID,
 					Role:   "buyer",
 					Status: "failed",
 					Error:  "payment failed: " + payRes.PreBroadcastErr,
 				}).Get(ctx)
+				if pErr != nil {
+					workflow.Logger(ctx).Warn("market: persist payment-failed buyer deal failed", "dealId", dealID, "err", pErr)
+				}
 				st.Status = "failed"
 				st.Error = "payment failed: " + payRes.PreBroadcastErr
 				st.UpdatedAt = failNow
@@ -246,11 +257,13 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 				st.UpdatedAt = payRes.NowUnix
 				if payRes.EscrowTxID != "" {
 					st.EscrowTxID = payRes.EscrowTxID
-					_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.ArmEscrowGuardian, EscrowGuardianInput{
+					if _, aErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.ArmEscrowGuardian, EscrowGuardianInput{
 						DealID:      dealID,
 						EscrowTxID:  payRes.EscrowTxID,
 						RefundAfter: payRes.EscrowRefundAfter,
-					}).Get(ctx)
+					}).Get(ctx); aErr != nil {
+						workflow.Logger(ctx).Error("market: arm escrow guardian failed", "dealId", dealID, "escrowTxid", payRes.EscrowTxID, "err", aErr)
+					}
 				}
 			}
 
@@ -265,7 +278,10 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 				// Even if direct HTTP delivery failed after retries, when an on-chain escrow was funded,
 				// EscrowGuardian is ALREADY armed to refund after RefundAfter — wait for claim or refund!
 				if st.EscrowTxID == "" {
-					failNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.BuyerRecordDeliveryFailure, dealID, chosen.Pub, errMsg).Get(ctx)
+					failNow, rErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.BuyerRecordDeliveryFailure, dealID, chosen.Pub, errMsg).Get(ctx)
+					if rErr != nil {
+						workflow.Logger(ctx).Warn("market: record delivery failure failed", "dealId", dealID, "err", rErr)
+					}
 					st.Status = "failed"
 					st.Error = "purchase delivery failed: " + errMsg
 					st.UpdatedAt = failNow
@@ -286,7 +302,7 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 			if st.PaymentTxID == "" {
 				wantJSON, _ := workflow.ExecuteActivity[[]byte](ctx, singleAttemptActivityOpts(), acts.MarshalJSONValue, want).Get(ctx)
 				chosenJSON, _ := workflow.ExecuteActivity[[]byte](ctx, singleAttemptActivityOpts(), acts.MarshalJSONValue, chosen).Get(ctx)
-				offNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
+				offNow, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
 					DealID:          dealID,
 					Role:            "buyer",
 					Status:          "offered",
@@ -297,6 +313,9 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 					PriceSats:       chosen.PriceSats,
 					Error:           "",
 				}).Get(ctx)
+				if pErr != nil {
+					workflow.Logger(ctx).Warn("market: persist offered buyer deal failed", "dealId", dealID, "err", pErr)
+				}
 				st.Status = "offered"
 				st.UpdatedAt = offNow
 			}
@@ -331,7 +350,10 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 			)
 			cancelTimer()
 			if !gotClaim {
-				expNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.BuyerRecordClaimExpired, dealID, chosen.Pub, st.PaymentTxID != "").Get(ctx)
+				expNow, rErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.BuyerRecordClaimExpired, dealID, chosen.Pub, st.PaymentTxID != "").Get(ctx)
+				if rErr != nil {
+					workflow.Logger(ctx).Warn("market: record claim expired failed", "dealId", dealID, "err", rErr)
+				}
 				st.Status = "expired"
 				st.Error = "timed out waiting for seller claim reveal"
 				st.UpdatedAt = expNow
@@ -347,14 +369,18 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 		if verRes.FailedReason != "" {
 			if st.PaymentTxID == "" && hasNext {
 				if chosen.PriceSats > 0 {
-					_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.CustodyRelease, CustodyReleaseInput{
+					if _, rErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.CustodyRelease, CustodyReleaseInput{
 						OperationID: dealID,
 						Attempt:     attempt,
-					}).Get(ctx)
+					}).Get(ctx); rErr != nil {
+						workflow.Logger(ctx).Warn("market: custody release after verify failure failed", "dealId", dealID, "attempt", attempt, "err", rErr)
+					}
 				}
 				continue
 			}
-			_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.BuyerRecordVerifyFailure, dealID, chosen.Pub, verRes.FailedReason).Get(ctx)
+			if _, vfErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.BuyerRecordVerifyFailure, dealID, chosen.Pub, verRes.FailedReason).Get(ctx); vfErr != nil {
+				return st, vfErr
+			}
 			st.Status = "failed"
 			st.Error = verRes.FailedReason
 			st.UpdatedAt = verRes.NowUnix
@@ -362,7 +388,9 @@ func BuyerDealWorkflow(ctx workflow.Context, in BuyerDealInput) (DealState, erro
 		}
 
 		if st.EscrowTxID != "" {
-			_, _ = workflow.ExecuteActivity[bool](ctx, singleAttemptActivityOpts(), acts.DisarmEscrowGuardian, st.EscrowTxID).Get(ctx)
+			if _, dErr := workflow.ExecuteActivity[bool](ctx, singleAttemptActivityOpts(), acts.DisarmEscrowGuardian, st.EscrowTxID).Get(ctx); dErr != nil {
+				workflow.Logger(ctx).Warn("market: disarm escrow guardian failed", "escrowTxid", st.EscrowTxID, "err", dErr)
+			}
 		}
 
 		st.ClaimTxID = sig.ClaimTxID

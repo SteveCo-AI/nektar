@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -95,19 +96,23 @@ func ArmHubLiquidity(ctx context.Context, node *Node, mem *memory.Service, cfg L
 			existing, _ := mem.DB().ListFragments(st.Shard)
 			if len(existing) == 0 {
 				for _, txt := range st.Facts {
-					_, _ = mem.Remember(ctx, memory.RememberInput{
+					if _, rErr := mem.Remember(ctx, memory.RememberInput{
 						Shard:     st.Shard,
 						Text:      txt,
 						Source:    "hub:curated",
 						Class:     "guide",
 						Public:    true,
 						Distilled: true,
-					})
+					}); rErr != nil {
+						log.Printf("hub liquidity: seed starter %s: %v", st.Shard, rErr)
+					}
 				}
 			}
 			// Anchor starter shard if wallet has spendable balance (>= 250 sats covers a 1-in 2-out anchor tx).
 			if mem.Chain().BalanceSats() >= 250 {
-				_, _ = mem.AnchorShard(ctx, st.Shard)
+				if _, aErr := mem.AnchorShard(ctx, st.Shard); aErr != nil {
+					log.Printf("hub liquidity: anchor %s: %v", st.Shard, aErr)
+				}
 			}
 			isLive := mem.Chain().Network() != "memory"
 			hasMined := !isLive || shardHasMinedAnchor(mem, st.Shard)
@@ -126,13 +131,15 @@ func ArmHubLiquidity(ctx context.Context, node *Node, mem *memory.Service, cfg L
 				}
 			}
 			// Arm starter shard as a low-price Hub fallback SellListing (active only once mined on live networks).
-			_ = mem.DB().SaveSellListing(store.SellListing{
+			if sErr := mem.DB().SaveSellListing(store.SellListing{
 				Shard:       st.Shard,
 				Domains:     st.Domains,
 				PriceSats:   cfg.StarterPriceSats,
 				Description: "Hub curated starter knowledge (" + st.Shard + ")",
 				Active:      hasMined,
-			})
+			}); sErr != nil {
+				return nil, fmt.Errorf("hub liquidity: save sell listing %s: %w", st.Shard, sErr)
+			}
 			if hasMined {
 				for _, d := range st.Domains {
 					if !domSeen[d] {
@@ -157,7 +164,9 @@ func ArmHubLiquidity(ctx context.Context, node *Node, mem *memory.Service, cfg L
 		}
 		for _, b := range defaultBounties {
 			if _, err := node.Store().GetBounty(b.ID); err != nil {
-				_ = node.Store().UpsertBounty(b)
+				if uErr := node.Store().UpsertBounty(b); uErr != nil {
+					return nil, fmt.Errorf("hub liquidity: upsert bounty %s: %w", b.ID, uErr)
+				}
 			}
 		}
 		node.SetBountyHandler(func(bCtx context.Context, b Bounty, sub BountySubmission) (*BountyPayoutResult, error) {
@@ -230,7 +239,9 @@ func RefreshHubLiquidityStock(ctx context.Context, mem *memory.Service) ([]bstac
 		}
 		if !l.Active {
 			l.Active = true
-			_ = mem.DB().SaveSellListing(l)
+			if sErr := mem.DB().SaveSellListing(l); sErr != nil {
+				log.Printf("hub liquidity: activate sell listing %s: %v", l.Shard, sErr)
+			}
 		}
 		if strings.HasPrefix(l.Shard, "ops/") {
 			if res, eErr := mem.ExportPublicShardPack(ctx, l.Shard); eErr == nil && res != nil && res.ChirpURL != "" {
@@ -356,7 +367,9 @@ func handleVerifiedBounty(ctx context.Context, mem *memory.Service, b Bounty, su
 
 	// Anchor curated/<domain> asynchronously/best-effort after payout so standard bounty acquisitions become resellable!
 	if !autoAnchor && mem.Chain().BalanceSats() >= 250 {
-		_, _ = mem.AnchorShard(ctx, curatedShard)
+		if _, aErr := mem.AnchorShard(ctx, curatedShard); aErr != nil {
+			log.Printf("hub liquidity: post-payout anchor %s: %v", curatedShard, aErr)
+		}
 	}
 
 	// Sustainable Hub market-maker pricing: default 120% of bounty reward (or NEKTAR_HUB_RESALE_SATS override).
@@ -368,13 +381,15 @@ func handleVerifiedBounty(ctx context.Context, mem *memory.Service, b Bounty, su
 	}
 	// Activate curated/<domain> listing once an anchor BEEF or mined proof exists.
 	listingActive := mem.Chain().Network() == "memory" || shardHasMinedAnchor(mem, curatedShard) || shardHasAnchorBEEF(mem, curatedShard)
-	_ = mem.DB().SaveSellListing(store.SellListing{
+	if sErr := mem.DB().SaveSellListing(store.SellListing{
 		Shard:       curatedShard,
 		Domains:     []string{b.Domain},
 		PriceSats:   resalePrice,
 		Description: "Hub bounty-acquired verified knowledge (" + b.Domain + ")",
 		Active:      listingActive,
-	})
+	}); sErr != nil {
+		log.Printf("hub liquidity: save curated sell listing %s: %v", curatedShard, sErr)
+	}
 	return &BountyPayoutResult{
 		Accepted:   true,
 		BountyID:   b.ID,
@@ -594,7 +609,9 @@ func DripFaucetBEEF(ctx context.Context, mem *memory.Service, address string, dr
 	})
 	if err != nil {
 		if !errors.Is(err, nwallet.ErrBroadcastUnknown) {
-			_ = mem.DB().RefundFaucetDrip(address, dripSats)
+			if rErr := mem.DB().RefundFaucetDrip(address, dripSats); rErr != nil {
+				return "", "", 0, errors.Join(err, rErr)
+			}
 		}
 		return "", "", 0, err
 	}

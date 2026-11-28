@@ -74,7 +74,9 @@ func (s *Service) CommitOntology(ctx context.Context, man reasoning.OntologyMani
 		reg[fin.Hash] = ref
 		reg[repo] = ref
 		reg[fin.Domain] = ref
-		_ = s.db.SetJSON(manifestOntologyKVKey, reg)
+		if err := s.db.SetJSON(manifestOntologyKVKey, reg); err != nil {
+			return nil, fmt.Errorf("memory: persist manifest ontology registry: %w", err)
+		}
 	}
 	return &LoadedOntology{
 		Ref:      ref,

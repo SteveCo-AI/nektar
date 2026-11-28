@@ -6,16 +6,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/cschleiden/go-workflows/workflow"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/memory"
-	"github.com/kryptokrates/nektar/internal/memrepo"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reputation"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -81,12 +80,15 @@ func SellerDealWorkflow(ctx workflow.Context, in SellerDealInput) (DealState, er
 	cancelTimer()
 
 	if !gotPay {
-		expNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
+		expNow, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
 			DealID: dealID,
 			Role:   "seller",
 			Status: "expired",
 			Error:  "offer expired waiting for buyer payment",
 		}).Get(ctx)
+		if pErr != nil {
+			workflow.Logger(ctx).Warn("market: persist expired seller deal failed", "dealId", dealID, "err", pErr)
+		}
 		st.Status = "expired"
 		st.Error = "offer expired waiting for buyer payment"
 		st.UpdatedAt = expNow
@@ -94,12 +96,15 @@ func SellerDealWorkflow(ctx workflow.Context, in SellerDealInput) (DealState, er
 	}
 
 	if !paySig.Confirmed && (prep.ZeroConfMax == 0 || paySig.AmountSats > prep.ZeroConfMax) {
-		pendNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
+		pendNow, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
 			DealID:      dealID,
 			Role:        "seller",
 			Status:      "payment_pending",
 			PaymentTxID: paySig.TxID,
 		}).Get(ctx)
+		if pErr != nil {
+			workflow.Logger(ctx).Warn("market: persist payment_pending seller deal failed", "dealId", dealID, "err", pErr)
+		}
 		st.Status = "payment_pending"
 		st.PaymentTxID = paySig.TxID
 		st.UpdatedAt = pendNow
@@ -126,13 +131,16 @@ func SellerDealWorkflow(ctx workflow.Context, in SellerDealInput) (DealState, er
 		cancelConf()
 
 		if !gotConf {
-			expNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
+			expNow, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
 				DealID:      dealID,
 				Role:        "seller",
 				Status:      "expired",
 				PaymentTxID: paySig.TxID,
 				Error:       "timed out waiting for payment confirmation",
 			}).Get(ctx)
+			if pErr != nil {
+				workflow.Logger(ctx).Warn("market: persist confirmation-timeout seller deal failed", "dealId", dealID, "err", pErr)
+			}
 			st.Status = "expired"
 			st.Error = "timed out waiting for payment confirmation"
 			st.UpdatedAt = expNow
@@ -174,13 +182,15 @@ func (a *workflowActivities) SellerPrepareSale(ctx context.Context, offerID, dea
 		var pErr error
 		offer, rk, chirpURL, pErr = e.PrepareDirectSale(ctx, in.Shard, in.Seq, in.PriceSats, in.BuyerPub)
 		if pErr != nil {
-			_ = e.persistDealRecordChecked(store.DealRecord{
+			if err := e.persistDealRecordChecked(store.DealRecord{
 				DealID: dealID,
 				Role:   "seller",
 				Status: "failed",
 				Shard:  in.Shard,
 				Error:  pErr.Error(),
-			})
+			}); err != nil {
+				log.Printf("market: persist failed seller prep deal %s: %v", dealID, err)
+			}
 			return sellerPrepResult{}, workflow.NewPermanentError(pErr)
 		}
 		revealKeyHex = hex.EncodeToString(rk[:])
@@ -254,14 +264,16 @@ func (a *workflowActivities) SellerSettle(ctx context.Context, offerID, dealID s
 		if err := e.mem.DB().MarkPendingSaleSettled(offerID); err != nil {
 			return 0, err
 		}
-		_ = e.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+		if err := e.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 			Kind:       "deal_sell",
 			SatsDelta:  int64(in.PriceSats),
 			OntologyID: reputation.NormalizeOntologyID(in.Want.OntologyID),
 			Shard:      in.Shard,
 			DealID:     dealID,
 			CreatedAt:  now,
-		})
+		}); err != nil {
+			log.Printf("market: record seller economics event %s: %v", dealID, err)
+		}
 		if listings, lErr := e.mem.DB().ListSellListings(); lErr == nil {
 			for _, l := range listings {
 				if l.Shard == in.Shard && len(l.DynamicPricingJSON) > 0 {
@@ -272,7 +284,9 @@ func (a *workflowActivities) SellerSettle(ctx context.Context, offerID, dealID s
 					}
 					nextPrice := dp.OnDemandHit(l.PriceSats, sellerComp, now)
 					if rawDyn, mErr := json.Marshal(dp); mErr == nil {
-						_ = e.mem.DB().UpdateSellListingPricing(l.Shard, nextPrice, rawDyn)
+						if err := e.mem.DB().UpdateSellListingPricing(l.Shard, nextPrice, rawDyn); err != nil {
+							log.Printf("market: update sell listing pricing %s: %v", l.Shard, err)
+						}
 					}
 					break
 				}
@@ -287,7 +301,9 @@ func (a *workflowActivities) SellerSettle(ctx context.Context, offerID, dealID s
 					HasPinnedOntology: in.Want.OntologyID != "",
 					CleanFirstPay:     true,
 				})
-				_, _ = e.EmitPostDealAttestation(ctx, reputation.RoleSellerRatesBuyer, dr, in.Want.OntologyID, bScores, in.Want.Domains)
+				if _, err := e.EmitPostDealAttestation(ctx, reputation.RoleSellerRatesBuyer, dr, in.Want.OntologyID, bScores, in.Want.Domains); err != nil {
+					log.Printf("market: emit seller post-deal attestation %s: %v", dealID, err)
+				}
 			}
 		}
 	}
@@ -337,7 +353,11 @@ func (e *Engine) PrepareDirectSale(ctx context.Context, shard string, seq int64,
 	}
 	var listing *store.SellListing
 	if e.mem.DB() != nil {
-		listing, _ = e.mem.DB().GetSellListing(shard)
+		var lErr error
+		listing, lErr = e.mem.DB().GetSellListing(shard)
+		if lErr != nil {
+			return nil, [32]byte{}, "", fmt.Errorf("market: load sell listing for %s: %w", shard, lErr)
+		}
 	}
 	return e.PrepareDirectSaleWithFragment(ctx, *target, listing, priceSats, buyerPub)
 }
@@ -441,108 +461,4 @@ func (e *Engine) PrepareDirectSaleWithFragment(ctx context.Context, target memor
 		br.disc.PushChirpClosureToHosts(ctx, br.disc.ActiveHosts(), e.mem.Objects(), hashes)
 	}
 	return offer, offer.ContentKey(), chirpURL, nil
-}
-
-// ExecuteAtomicKnowledgeTrade runs a complete end-to-end buyer <-> seller BRC-369 paid disclosure trade.
-func ExecuteAtomicKnowledgeTrade(
-	ctx context.Context,
-	buyer *Engine,
-	seller *Engine,
-	sellerShard string,
-	sellerSeq int64,
-	buyerShard string,
-	priceSats uint64,
-) (*DealState, error) {
-	if err := buyer.policy.CanSpend(seller.mem.Chain().IdentityPubHex(), priceSats); err != nil {
-		return nil, err
-	}
-	buyerPub := buyer.mem.Chain().IdentityPubHex()
-
-	recalledSeller, _ := seller.mem.Recall(ctx, memory.RecallInput{Shard: sellerShard})
-	var sellerLeaf string
-	for _, rf := range recalledSeller {
-		if rf.Seq == sellerSeq {
-			sellerLeaf = rf.Leaf
-			break
-		}
-	}
-	saleOffer, revealKey, chirpURL, err := seller.PrepareDirectSale(ctx, sellerShard, sellerSeq, priceSats, buyerPub)
-	if err != nil {
-		return nil, err
-	}
-	if err := contracts.VerifySaleOffer(saleOffer, buyerPub, sellerLeaf); err != nil {
-		return nil, fmt.Errorf("market: buyer rejected invalid offer: %w", err)
-	}
-	sellerPayScript, err := seller.mem.Chain().Signer().FundScript()
-	if err != nil {
-		return nil, err
-	}
-	payTx, fee, spend, err := buyer.mem.Chain().BuildFundedTx(ctx, []*transaction.TransactionOutput{
-		{Satoshis: priceSats, LockingScript: sellerPayScript},
-	})
-	if err != nil {
-		return nil, fmt.Errorf("market: buyer fund payment: %w", err)
-	}
-	payTxID, err := buyer.mem.Chain().Broadcast(ctx, payTx, fee, spend)
-	if err != nil {
-		return nil, fmt.Errorf("market: buyer broadcast payment: %w", err)
-	}
-	ctBytes, err := bstack.ResolveChirp(seller.mem.Objects(), chirpURL)
-	if err != nil {
-		return nil, fmt.Errorf("market: buyer fetch CHIRP ciphertext: %w", err)
-	}
-	saleOffer.CiphertextHex = hex.EncodeToString(ctBytes)
-	plaintext, err := contracts.ClaimKeyedSale(saleOffer, revealKey[:])
-	if err != nil {
-		return nil, fmt.Errorf("market: buyer BRC-369 claim failed: %w", err)
-	}
-	deliveredTxt := string(plaintext)
-	if memrepo.IsCapsuleBytes(plaintext) {
-		decCap, rep, vErr := memrepo.VerifyCapsuleStream(ctx, bytes.NewReader(plaintext), memrepo.CapsuleVerifyOpts{
-			Objects:    buyer.mem.Objects(),
-			Tracker:    buyer.mem.Chain().Tracker(),
-			MemoryMode: buyer.mem.Chain().Network() == "memory",
-		})
-		if vErr != nil || rep == nil || !rep.OK {
-			reason := ""
-			if rep != nil {
-				reason = rep.Reason
-			}
-			return nil, fmt.Errorf("market: buyer .nkt capsule verification failed: %v %s", vErr, reason)
-		}
-		if _, iErr := buyer.mem.ImportCapsuleStream(ctx, bytes.NewReader(plaintext), buyerShard, memrepo.DefaultBranch, true, nil, nil); iErr != nil {
-			return nil, fmt.Errorf("market: buyer import .nkt capsule: %w", iErr)
-		}
-		if len(decCap.Fragments) > 0 {
-			deliveredTxt = string(decCap.Fragments[0].Data)
-		}
-	} else {
-		if _, err := buyer.mem.Remember(ctx, memory.RememberInput{
-			Shard:   buyerShard,
-			Text:    deliveredTxt,
-			Source:  "market:" + shortPub(seller.mem.Chain().IdentityPubHex()),
-			Tainted: true,
-		}); err != nil {
-			return nil, err
-		}
-	}
-	if _, err := buyer.mem.AnchorShard(ctx, buyerShard); err != nil {
-		return nil, err
-	}
-	buyer.policy.RecordSpend(priceSats)
-	dealID := saleOffer.KeyCommitment
-	if len(dealID) > 16 {
-		dealID = dealID[:16]
-	}
-	return &DealState{
-		DealID:       "direct-" + dealID,
-		Role:         "buyer",
-		Status:       "settled",
-		SaleOffer:    saleOffer,
-		ChirpURL:     chirpURL,
-		PaymentTxID:  payTxID,
-		Shard:        buyerShard,
-		DeliveredTxt: deliveredTxt,
-		UpdatedAt:    time.Now().Unix(),
-	}, nil
 }

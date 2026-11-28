@@ -77,7 +77,9 @@ func EscrowGuardianWorkflow(ctx workflow.Context, in EscrowGuardianInput) (Escro
 			Status:      "watching",
 			UpdatedAt:   workflow.Now(ctx).Unix(),
 		}
-		_, _ = workflow.ExecuteActivity[bool](ctx, singleAttemptActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx)
+		if _, err := workflow.ExecuteActivity[bool](ctx, singleAttemptActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx); err != nil {
+			workflow.Logger(ctx).Warn("market: save initial escrow guardian state failed", "escrowTxid", escTxID, "err", err)
+		}
 	}
 
 	// Loop durably without any artificial ceiling (RT-8), compacting workflows.sqlite history via ContinueAsNew (RFC-003).
@@ -87,7 +89,9 @@ func EscrowGuardianWorkflow(ctx workflow.Context, in EscrowGuardianInput) (Escro
 			if v, ok := claimedCh.ReceiveNonBlocking(); ok && v {
 				st.Status = "claimed"
 				st.UpdatedAt = workflow.Now(ctx).Unix()
-				_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx)
+				if _, sErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx); sErr != nil {
+					return st, sErr
+				}
 				return st, nil
 			}
 			stCopy := st
@@ -104,17 +108,23 @@ func EscrowGuardianWorkflow(ctx workflow.Context, in EscrowGuardianInput) (Escro
 		st.Error = chk.Error
 		if chk.Done {
 			if chk.Status == "key_extracted" && chk.ExtractedKeyHex != "" && in.DealID != "" {
-				_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.EscrowGuardianDeliverExtractedKey, in.DealID, ClaimSignal{
+				if _, dErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.EscrowGuardianDeliverExtractedKey, in.DealID, ClaimSignal{
 					ClaimTxID:     chk.ExtractedClaimTxID,
 					ContentKeyHex: chk.ExtractedKeyHex,
-				}).Get(ctx)
+				}).Get(ctx); dErr != nil {
+					return st, dErr
+				}
 			}
 			st.Status = chk.Status
 			st.RefundTxID = chk.RefundTxID
-			_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx)
+			if _, sErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx); sErr != nil {
+				return st, sErr
+			}
 			return st, nil
 		}
-		_, _ = workflow.ExecuteActivity[bool](ctx, singleAttemptActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx)
+		if _, sErr := workflow.ExecuteActivity[bool](ctx, singleAttemptActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx); sErr != nil {
+			workflow.Logger(ctx).Warn("market: save escrow guardian state failed", "escrowTxid", escTxID, "err", sErr)
+		}
 
 		waitDur := time.Duration(chk.NextWaitSec) * time.Second
 		if waitDur <= 0 {
@@ -141,14 +151,18 @@ func EscrowGuardianWorkflow(ctx workflow.Context, in EscrowGuardianInput) (Escro
 		if claimed {
 			st.Status = "claimed"
 			st.UpdatedAt = workflow.Now(ctx).Unix()
-			_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx)
+			if _, sErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx); sErr != nil {
+				return st, sErr
+			}
 			return st, nil
 		}
 	}
 }
 
 func (a *workflowActivities) EscrowGuardianSaveState(_ context.Context, st EscrowGuardianState) (bool, error) {
-	a.eng.saveEscrowGuardianState(st)
+	if err := a.eng.saveEscrowGuardianState(st); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
@@ -232,11 +246,11 @@ func (a *workflowActivities) EscrowGuardianCheck(ctx context.Context, dealID, es
 	return escrowCheckResult{NowUnix: now, Done: false, Status: "watching", NextWaitSec: waitSec}, nil
 }
 
-func (e *Engine) saveEscrowGuardianState(st EscrowGuardianState) {
+func (e *Engine) saveEscrowGuardianState(st EscrowGuardianState) error {
 	if e == nil || e.mem == nil || e.mem.DB() == nil || st.EscrowTxID == "" {
-		return
+		return nil
 	}
-	_ = e.mem.DB().SetJSON(escrowGuardianStatePrefix+st.EscrowTxID, st)
+	return e.mem.DB().SetJSON(escrowGuardianStatePrefix+st.EscrowTxID, st)
 }
 
 func (e *Engine) GetEscrowGuardianState(escrowTxID string) (*EscrowGuardianState, error) {

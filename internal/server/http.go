@@ -30,7 +30,7 @@ import (
 //go:embed all:ui_dist
 var uiDistFS embed.FS
 
-// Config configures the unified v0.1 HTTP / MCP / A2A / L0-Proxy / Dashboard / Hub / Restate server.
+// Config configures the unified v0.1 HTTP / MCP / A2A / L0-Proxy / Dashboard / Hub / Workflows server.
 type Config struct {
 	ListenAddr        string
 	PublicURL         string
@@ -44,10 +44,10 @@ type Config struct {
 	Hub               *hub.Node         // optional embedded Go overlay hub mounted under /hub/
 	Discovery         *discovery.Service
 	Broker            *market.Broker
-	Watchdog          *autonomy.Watchdog  // optional SNTP clock-skew & spend anomaly safety watchdog
-	Backup            *backup.Manager     // optional scheduled encrypted state backup manager
-	RestateClient     *market.RestateClient // active Restate Ingress/Admin client (restate-server)
-	RestateAdminURL   string
+	Watchdog          *autonomy.Watchdog     // optional SNTP clock-skew & spend anomaly safety watchdog
+	Backup            *backup.Manager        // optional scheduled encrypted state backup manager
+	WorkflowClient    *market.WorkflowClient // active embedded go-workflows durable execution client
+	WorkflowAdminURL  string
 	ExposeWalletWire  bool // opt-in loopback-only BRC-100 wire at /v1/wallet/wire/
 	HTTPClient        *http.Client
 }
@@ -60,12 +60,12 @@ type pairTicket struct {
 type cachedReceiptVerdict struct {
 	verdict      string
 	anchoredRecs int
-	expiresAt    int64
 }
 
-type cachedTickerEntry struct {
-	resp      CommodityTickerResponse
-	expiresAt time.Time
+type stateCacheKey struct {
+	baseURL string
+	busSeq  int64
+	hasWF   bool
 }
 
 // App bundles all Nektar v0.1 HTTP interfaces into one net/http Handler.
@@ -92,24 +92,14 @@ type App struct {
 	feedSubCount int
 	feedNonces   nmu.FeedNonceCache
 
-	rcpVerdictMu    sync.RWMutex
-	rcpVerdictCache map[string]cachedReceiptVerdict
+	rcpVerdictCache *ttlCache[string, cachedReceiptVerdict]
+	stateCache      *ttlCache[stateCacheKey, map[string]any]
 
-	stateCacheMu    sync.Mutex
-	stateCacheURL   string
-	stateCacheSeq   int64
-	stateCacheHasWF bool
-	stateCacheExp   time.Time
-	stateCacheVal   map[string]any
+	metricsSF    singleflight.Group
+	metricsCache *ttlCache[string, []byte]
 
-	metricsSF       singleflight.Group
-	metricsCacheMu  sync.RWMutex
-	metricsCacheExp time.Time
-	metricsCacheVal []byte
-
-	tickerSF       singleflight.Group
-	tickerCacheMu  sync.RWMutex
-	tickerCacheMap map[string]cachedTickerEntry
+	tickerSF    singleflight.Group
+	tickerCache *ttlCache[string, CommodityTickerResponse]
 
 	pairMu    sync.Mutex
 	pairCodes map[string]pairTicket
@@ -138,12 +128,12 @@ type App struct {
 	bgWG      sync.WaitGroup
 	closed    bool
 
-	restateMu      sync.RWMutex
-	restateAliveFn func() bool
+	workflowMu      sync.RWMutex
+	workflowAliveFn func() bool
 }
 
 // NewApp wires MCP Streamable HTTP, Unified Tools API, REST API, A2A Agent Card + JSON-RPC,
-// L0 LLM Proxy, BRC-105/402 payment claims, Svelte 5 Dashboard (/state + /events + /pair), Hub, and Restate.
+// L0 LLM Proxy, BRC-105/402 payment claims, Svelte 5 Dashboard (/state + /events + /pair), Hub, and Workflows.
 func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 	if cfg.OpenAIUpstream == "" {
 		cfg.OpenAIUpstream = "https://api.openai.com"
@@ -199,17 +189,19 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		},
 		evSubs:          make(map[chan []byte]struct{}),
 		feedSubs:        make(map[string]map[chan shardFeedFrame]struct{}),
-		rcpVerdictCache: make(map[string]cachedReceiptVerdict),
-		tickerCacheMap:  make(map[string]cachedTickerEntry),
+		rcpVerdictCache: newTTLCache[string, cachedReceiptVerdict](512),
+		stateCache:      newTTLCache[stateCacheKey, map[string]any](8),
+		metricsCache:    newTTLCache[string, []byte](4),
+		tickerCache:     newTTLCache[string, CommodityTickerResponse](256),
 		pairCodes:       make(map[string]pairTicket),
-		faucetIPs:    make(map[string][]int64),
-		oauthRegIPs:  make(map[string][]int64),
-		oauthClients: make(map[string]oauthClient),
-		oauthCodes:   make(map[string]oauthCode),
-		oauthTokens:  make(map[string]oauthAccessToken),
-		stopCh:       make(chan struct{}),
-		bgCtx:        bgCtx,
-		bgCancel:     bgCancel,
+		faucetIPs:       make(map[string][]int64),
+		oauthRegIPs:     make(map[string][]int64),
+		oauthClients:    make(map[string]oauthClient),
+		oauthCodes:      make(map[string]oauthCode),
+		oauthTokens:     make(map[string]oauthAccessToken),
+		stopCh:          make(chan struct{}),
+		bgCtx:           bgCtx,
+		bgCancel:        bgCancel,
 	}
 	if cfg.Broker != nil {
 		cfg.Broker.OnMarketTape(func(event string, ev market.MarketTapeEvent) {
@@ -255,8 +247,6 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 }
 
 func (a *App) Handler() http.Handler { return a.handler }
-func (a *App) MCP() *mcp.Server      { return a.mcpSrv }
-func (a *App) Toolbox() *Toolbox     { return a.toolbox }
 
 // Close wakes and disconnects active Dashboard SSE streams and drains tracked background goroutines.
 func (a *App) Close() {
@@ -292,42 +282,42 @@ func (a *App) goBackground(fn func(ctx context.Context)) {
 	}()
 }
 
-// SetRestateClient attaches the active Restate client and Admin URL after Broker/HTTP initialization.
-func (a *App) SetRestateClient(rc *market.RestateClient, adminURL string) {
-	a.restateMu.Lock()
-	a.cfg.RestateClient = rc
+// SetWorkflowClient attaches the active WorkflowClient and Admin URL after Broker/HTTP initialization.
+func (a *App) SetWorkflowClient(wc *market.WorkflowClient, adminURL string) {
+	a.workflowMu.Lock()
+	a.cfg.WorkflowClient = wc
 	if adminURL != "" {
-		a.cfg.RestateAdminURL = adminURL
+		a.cfg.WorkflowAdminURL = adminURL
 	}
-	a.restateMu.Unlock()
+	a.workflowMu.Unlock()
 }
 
-// SetRestateLiveness registers a liveness probe for an auto-supervised Restate runtime.
-func (a *App) SetRestateLiveness(aliveFn func() bool) {
-	a.restateMu.Lock()
-	a.restateAliveFn = aliveFn
-	a.restateMu.Unlock()
+// SetWorkflowLiveness registers a liveness probe for the embedded go-workflows runtime.
+func (a *App) SetWorkflowLiveness(aliveFn func() bool) {
+	a.workflowMu.Lock()
+	a.workflowAliveFn = aliveFn
+	a.workflowMu.Unlock()
 	if a.toolbox != nil {
-		a.toolbox.SetRestateLiveness(aliveFn)
+		a.toolbox.SetWorkflowLiveness(aliveFn)
 	}
 }
 
-func (a *App) restateClient() *market.RestateClient {
-	a.restateMu.RLock()
-	defer a.restateMu.RUnlock()
-	return a.cfg.RestateClient
+func (a *App) workflowClient() *market.WorkflowClient {
+	a.workflowMu.RLock()
+	defer a.workflowMu.RUnlock()
+	return a.cfg.WorkflowClient
 }
 
-func (a *App) restateAdminURL() string {
-	a.restateMu.RLock()
-	defer a.restateMu.RUnlock()
-	return a.cfg.RestateAdminURL
+func (a *App) workflowAdminURL() string {
+	a.workflowMu.RLock()
+	defer a.workflowMu.RUnlock()
+	return a.cfg.WorkflowAdminURL
 }
 
-func (a *App) isRestateAlive() bool {
-	a.restateMu.RLock()
-	fn := a.restateAliveFn
-	a.restateMu.RUnlock()
+func (a *App) isWorkflowAlive() bool {
+	a.workflowMu.RLock()
+	fn := a.workflowAliveFn
+	a.workflowMu.RUnlock()
 	return fn == nil || fn()
 }
 

@@ -36,12 +36,18 @@ func (e *Engine) SendNoSendTx(ctx context.Context, txid string) error {
 	if err != nil {
 		if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
 			if errors.Is(lastErr, ErrBroadcastUnknown) {
-				_ = e.MarkSubmissionUnknown(ctx, txid)
+				if mErr := e.MarkSubmissionUnknown(ctx, txid); mErr != nil {
+					e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
+					return errors.Join(lastErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+				}
 			}
 			return lastErr
 		}
 		if errors.Is(err, ErrBroadcastUnknown) {
-			_ = e.MarkSubmissionUnknown(ctx, txid)
+			if mErr := e.MarkSubmissionUnknown(ctx, txid); mErr != nil {
+				e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
+				return errors.Join(err, fmt.Errorf("mark submission_unknown: %w", mErr))
+			}
 		}
 		return err
 	}
@@ -54,15 +60,27 @@ func (e *Engine) SendNoSendTx(ctx context.Context, txid string) error {
 		case sdkwallet.ActionResultStatusUnproven:
 			foundAccepted = true
 		case sdkwallet.ActionResultStatusSending:
-			_ = e.MarkSubmissionUnknown(ctx, txid)
-			if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
-				return fmt.Errorf("%w: %w", ErrBroadcastUnknown, lastErr)
+			mErr := e.MarkSubmissionUnknown(ctx, txid)
+			if mErr != nil {
+				e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
 			}
-			return fmt.Errorf("%w: tx %s still in sending state", ErrBroadcastUnknown, txid)
+			var outErr error
+			if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
+				outErr = fmt.Errorf("%w: %w", ErrBroadcastUnknown, lastErr)
+			} else {
+				outErr = fmt.Errorf("%w: tx %s still in sending state", ErrBroadcastUnknown, txid)
+			}
+			if mErr != nil {
+				return errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+			}
+			return outErr
 		case sdkwallet.ActionResultStatusFailed:
 			if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
 				if errors.Is(lastErr, ErrBroadcastUnknown) {
-					_ = e.MarkSubmissionUnknown(ctx, txid)
+					if mErr := e.MarkSubmissionUnknown(ctx, txid); mErr != nil {
+						e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
+						return errors.Join(lastErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+					}
 				}
 				return lastErr
 			}
@@ -70,11 +88,20 @@ func (e *Engine) SendNoSendTx(ctx context.Context, txid string) error {
 		}
 	}
 	if !foundAccepted && !e.cfg.InMemoryStore {
-		_ = e.MarkSubmissionUnknown(ctx, txid)
-		if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
-			return fmt.Errorf("%w: %w", ErrBroadcastUnknown, lastErr)
+		mErr := e.MarkSubmissionUnknown(ctx, txid)
+		if mErr != nil {
+			e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
 		}
-		return fmt.Errorf("%w: SendWith did not confirm acceptance for tx %s", ErrBroadcastUnknown, txid)
+		var outErr error
+		if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
+			outErr = fmt.Errorf("%w: %w", ErrBroadcastUnknown, lastErr)
+		} else {
+			outErr = fmt.Errorf("%w: SendWith did not confirm acceptance for tx %s", ErrBroadcastUnknown, txid)
+		}
+		if mErr != nil {
+			return errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+		}
+		return outErr
 	}
 	e.svc.takeLastErr(txid)
 	e.fuel.Wake()
@@ -144,8 +171,12 @@ func (e *Engine) MarkSubmissionUnknown(ctx context.Context, txid string) error {
 		return err
 	}
 	qUtxo := fmt.Sprintf(`DELETE FROM "%s" WHERE user_id = ? AND output_id IN (SELECT o.id FROM "%s" o INNER JOIN "%s" t ON t.id = o.transaction_id WHERE o.user_id = ? AND t.tx_id = ? AND t.deleted_at IS NULL)`, e.tables.userUTXOs, e.tables.outputs, e.tables.transactions)
-	_, _ = tx.ExecContext(ctx, qUtxo, e.userID, e.userID, txid)
-	_, _ = tx.ExecContext(ctx, fmt.Sprintf(`UPDATE "%s" SET status = 'unmined' WHERE tx_id = ? AND status = 'nosend'`, e.tables.knownTxs), txid)
+	if _, err := tx.ExecContext(ctx, qUtxo, e.userID, e.userID, txid); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`UPDATE "%s" SET status = 'unmined' WHERE tx_id = ? AND status = 'nosend'`, e.tables.knownTxs), txid); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -210,7 +241,9 @@ func (e *Engine) ReconcileOrphanedNoSend(ctx context.Context) (int, error) {
 				raw, rErr := e.cfg.Chain.TxRaw(ctx, c.txid)
 				if rErr == nil && len(raw) > 0 {
 					if parsed, parseErr := transaction.NewTransactionFromBytes(raw); parseErr == nil && parsed.TxID().String() == c.txid {
-						_ = e.promoteTxStatusAtomic(ctx, c.id, c.txid, StatusUnproven, parsed, nil, 0, "", "")
+						if pErr := e.promoteTxStatusAtomic(ctx, c.id, c.txid, StatusUnproven, parsed, nil, 0, "", ""); pErr != nil {
+							e.logf("wallet: promote recovered nosend %s to unproven failed: %v", c.txid, pErr)
+						}
 						continue
 					}
 				}

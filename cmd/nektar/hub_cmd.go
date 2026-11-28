@@ -173,7 +173,11 @@ func cmdHubRun(args []string) error {
 			log.Printf("hub liquidity runtime skipped: %v", rErr)
 		} else {
 			defer rt.closeFn()
-			_, _ = rt.mem.ReconcilePendingAnchors(ctx)
+			if nRec, rErr := rt.mem.ReconcilePendingAnchors(ctx); rErr != nil {
+				log.Printf("hub: ReconcilePendingAnchors warning: %v", rErr)
+			} else if nRec > 0 {
+				log.Printf("hub: reconciled %d pending anchor(s)", nRec)
+			}
 			rt.mem.Chain().StartBackground(ctx)
 			stopRefresher := startAnchorProofRefresher(ctx, rt.mem)
 			defer stopRefresher()
@@ -191,11 +195,13 @@ func cmdHubRun(args []string) error {
 					if prof, ok := market.PolicyProfileDefaults("standard"); ok {
 						ai := prof.AIMatching
 						zc := prof.ZeroConfMax
-						_, _ = market.ApprovePolicyCustom(rt.mem.DB(), rt.mkt.Policy(), "seller", nil, &market.PolicyLimitsOverride{
+						if _, pErr := market.ApprovePolicyCustom(rt.mem.DB(), rt.mkt.Policy(), "seller", nil, &market.PolicyLimitsOverride{
 							MaxPerDeal:  prof.MaxPerDeal,
 							MaxPerDay:   prof.MaxPerDay,
 							ZeroConfMax: &zc,
-						}, "hub-seller", &ai)
+						}, "hub-seller", &ai); pErr != nil {
+							log.Printf("hub default seller policy warning: %v", pErr)
+						}
 					}
 				}
 			}
@@ -271,16 +277,26 @@ func cmdHubRun(args []string) error {
 			mCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			if _, aErr := rt.mem.RefreshAnchorProofByTxID(mCtx, txid, height, mp); aErr == nil {
-				_, _ = hub.RefreshHubLiquidityStock(mCtx, rt.mem)
+				if _, lErr := hub.RefreshHubLiquidityStock(mCtx, rt.mem); lErr != nil {
+					log.Printf("hub: RefreshHubLiquidityStock warning: %v", lErr)
+				}
 			}
-			_ = node.OnBountyPayoutMined(txid)
-			_ = node.OnFeePaymentMined(txid, height)
+			if bErr := node.OnBountyPayoutMined(txid); bErr != nil {
+				log.Printf("hub: OnBountyPayoutMined %s: %v", txid, bErr)
+			}
+			if fErr := node.OnFeePaymentMined(txid, height); fErr != nil {
+				log.Printf("hub: OnFeePaymentMined %s: %v", txid, fErr)
+			}
 		})
 		rt.mem.Chain().OnReorg(func(forkHeight uint32, _ []string) {
 			rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
-			_, _ = rt.mem.HandleReorg(forkHeight)
-			_ = node.HandleReorg(rCtx, forkHeight)
+			if _, rErr := rt.mem.HandleReorg(forkHeight); rErr != nil {
+				log.Printf("hub: mem HandleReorg height=%d: %v", forkHeight, rErr)
+			}
+			if rErr := node.HandleReorg(rCtx, forkHeight); rErr != nil {
+				log.Printf("hub: node HandleReorg height=%d: %v", forkHeight, rErr)
+			}
 		})
 		if *withLiquidity {
 			if _, lErr := hub.ArmHubLiquidity(ctx, node, rt.mem, hub.LiquidityConfig{

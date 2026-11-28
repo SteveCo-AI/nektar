@@ -16,7 +16,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/carrier"
-	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/module"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -62,22 +61,10 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 		}
 	}
 	allMarketTopics := hasMarketTopic && !hasNonMarketKnownTopic
-	var tx *transaction.Transaction
-	_, parsedTx, _, err := guard.ParseBEEF(rawBEEF, guard.DefaultBound)
-	if err == nil && parsedTx != nil {
-		tx = parsedTx
-	} else if (!isLive || os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1") && allMarketTopics && err != nil && strings.Contains(err.Error(), "no inputs") && len(rawBEEF) <= 64<<10 {
-		// Unfunded 0-input OP_FALSE OP_RETURN signed market envelopes (memory/regtest or NEKTAR_OFFCHAIN_ADS=1).
-		t0, tErr := transaction.NewTransactionFromBEEF(rawBEEF)
-		if tErr != nil || t0 == nil || len(t0.Inputs) != 0 || len(t0.Outputs) == 0 || len(t0.Outputs) > 16 {
-			return nil, fmt.Errorf("%w: parse carrier BEEF: %w", ErrHubRefused, err)
-		}
-		tx = t0
-	} else {
-		if err == nil {
-			err = errors.New("empty BEEF transaction")
-		}
-		return nil, fmt.Errorf("%w: parse BEEF: %w", ErrHubRefused, err)
+	allowInputless := (!isLive || os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1") && allMarketTopics
+	beef, tx, parseErr := parseHubSubmitBEEF(rawBEEF, allowInputless)
+	if parseErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrHubRefused, parseErr)
 	}
 	// Run overlay-bridge SPV verification against witnessed headers BEFORE admitting to any topic manager
 	// (including all mounted Lightweb modules which assume host-engine SPV already ran).
@@ -85,9 +72,11 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 		return nil, err
 	}
 	txid := tx.TxID()
-	beef := transaction.NewBeef()
-	if _, err := beef.MergeTransaction(tx); err != nil {
-		return nil, fmt.Errorf("%w: merge tx into BEEF: %w", ErrHubRefused, err)
+	if beef == nil {
+		beef = transaction.NewBeef()
+		if _, err := beef.MergeTransaction(tx); err != nil {
+			return nil, fmt.Errorf("%w: merge tx into BEEF: %w", ErrHubRefused, err)
+		}
 	}
 
 	n.mu.RLock()
@@ -117,7 +106,7 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 							if mode == "" {
 								mode = module.SpendTxid
 							}
-							_ = sl.OutputSpent(subCtx, &module.OutputSpent{
+							if oErr := sl.OutputSpent(subCtx, &module.OutputSpent{
 								Mode:               mode,
 								Outpoint:           parsedOP,
 								Topic:              retractedTopic,
@@ -126,7 +115,9 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 								UnlockingScript:    inp.UnlockingScript,
 								SequenceNumber:     inp.SequenceNumber,
 								SpendingAtomicBEEF: rawBEEF,
-							})
+							}); oErr != nil {
+								log.Printf("hub: kill-switch OutputSpent topic=%s outpoint=%s: %v", retractedTopic, parsedOP.String(), oErr)
+							}
 						}
 					}
 				}
@@ -278,7 +269,7 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 			if isNkt {
 				pub, domains, exp = extractMeta(p)
 				if !isFederation && !n.allowPubRate(pub) {
-					return nil, errors.New("hub: rate limit exceeded for pubkey")
+					return nil, fmt.Errorf("%w for pubkey", ErrRateLimited)
 				}
 			}
 			op := transaction.Outpoint{Txid: *txid, Index: vout}
@@ -298,6 +289,7 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 				}
 				// ARCH-F11 + PERF-5: claim carrier funding outpoint AND append event inside ONE SQLite tx
 				// (or lock-free Pebble WAL group-commit batch when fastStore is enabled)!
+				var err error
 				seq, isNew, err = n.store.AppendEventWithCarrierClaim(StoredEvent{
 					Outpoint:    op.String(),
 					Topic:       topic,
@@ -323,28 +315,37 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 				}
 				admittedNktSeq[vout] = seq
 				if n.oeStore != nil {
-					n.recordModuleOutput(ctx, topic, txid, vout, beef, rawBEEF, inst.AncillaryTxids)
+					if rErr := n.recordModuleOutput(ctx, topic, txid, vout, beef, rawBEEF, inst.AncillaryTxids); rErr != nil {
+						if laneMu != nil {
+							laneMu.Unlock()
+						}
+						return nil, rErr
+					}
 				}
 				if n.marketLS != nil {
-					_ = n.marketLS.OutputAdmittedByTopic(subCtx, &module.OutputAdmittedByTopic{
+					if lErr := n.marketLS.OutputAdmittedByTopic(subCtx, &module.OutputAdmittedByTopic{
 						Mode:          n.marketLS.AdmissionMode(),
 						Outpoint:      op,
 						Topic:         topic,
 						Satoshis:      out.Satoshis,
 						LockingScript: out.LockingScript,
 						AtomicBEEF:    rawBEEF,
-					})
+					}); lErr != nil {
+						log.Printf("hub: marketLS OutputAdmittedByTopic topic=%s outpoint=%s: %v", topic, op.String(), lErr)
+					}
 					n.marketLS.SetSeq(op.String(), seq)
 				} else {
 					for _, ls := range lookupsSnap {
-						_ = ls.OutputAdmittedByTopic(subCtx, &module.OutputAdmittedByTopic{
+						if lErr := ls.OutputAdmittedByTopic(subCtx, &module.OutputAdmittedByTopic{
 							Mode:          ls.AdmissionMode(),
 							Outpoint:      op,
 							Topic:         topic,
 							Satoshis:      out.Satoshis,
 							LockingScript: out.LockingScript,
 							AtomicBEEF:    rawBEEF,
-						})
+						}); lErr != nil {
+							log.Printf("hub: lookup OutputAdmittedByTopic topic=%s outpoint=%s: %v", topic, op.String(), lErr)
+						}
 					}
 				}
 				unseenBytes := n.loopGuard.MarkIfUnseen(rawBEEF, topic)
@@ -386,8 +387,10 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 					laneMu.Unlock()
 				}
 			} else {
-				n.recordModuleOutput(ctx, topic, txid, vout, beef, rawBEEF, inst.AncillaryTxids)
-				modSeq, modNew, _ := n.store.AppendEvent(StoredEvent{
+				if rErr := n.recordModuleOutput(ctx, topic, txid, vout, beef, rawBEEF, inst.AncillaryTxids); rErr != nil {
+					return nil, rErr
+				}
+				modSeq, modNew, modErr := n.store.AppendEvent(StoredEvent{
 					Outpoint:    op.String(),
 					Topic:       topic,
 					TxID:        txid.String(),
@@ -397,15 +400,20 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 					BlockHeight: blockHeight,
 					AdmittedAt:  nowMs,
 				})
+				if modErr != nil {
+					return nil, modErr
+				}
 				for _, ls := range lookupsSnap {
-					_ = ls.OutputAdmittedByTopic(subCtx, &module.OutputAdmittedByTopic{
+					if lErr := ls.OutputAdmittedByTopic(subCtx, &module.OutputAdmittedByTopic{
 						Mode:          ls.AdmissionMode(),
 						Outpoint:      op,
 						Topic:         topic,
 						Satoshis:      out.Satoshis,
 						LockingScript: out.LockingScript,
 						AtomicBEEF:    rawBEEF,
-					})
+					}); lErr != nil {
+						log.Printf("hub: module lookup OutputAdmittedByTopic topic=%s outpoint=%s: %v", topic, op.String(), lErr)
+					}
 				}
 				unseenMod := n.loopGuard.MarkIfUnseen(rawBEEF, topic)
 				if modNew || unseenMod {
@@ -468,36 +476,36 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 					if n.upstreamSem != nil {
 						defer func() { <-n.upstreamSem }()
 					}
-				for _, sp := range spines {
-					for attempt := 0; attempt < 2; attempt++ {
-						upCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-						doneWatch := make(chan struct{})
-						go func() {
-							select {
-							case <-n.stopCh:
-								cancel()
-							case <-doneWatch:
+					for _, sp := range spines {
+						for attempt := 0; attempt < 2; attempt++ {
+							upCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+							doneWatch := make(chan struct{})
+							go func() {
+								select {
+								case <-n.stopCh:
+									cancel()
+								case <-doneWatch:
+								}
+							}()
+							uErr := subFn(upCtx, sp, beefCopy, topicsCopy)
+							close(doneWatch)
+							cancel()
+							if uErr == nil {
+								break
 							}
-						}()
-						uErr := subFn(upCtx, sp, beefCopy, topicsCopy)
-						close(doneWatch)
-						cancel()
-						if uErr == nil {
+							lower := strings.ToLower(uErr.Error())
+							if attempt == 0 && (errors.Is(uErr, context.DeadlineExceeded) || errors.Is(uErr, ErrRateLimited) || errors.Is(uErr, ErrHubTransient) || strings.Contains(lower, "deadline") || strings.Contains(lower, "busy") || strings.Contains(lower, "locked") || strings.Contains(lower, "429")) {
+								select {
+								case <-n.stopCh:
+									return
+								case <-time.After(1 * time.Second):
+								}
+								continue
+							}
+							log.Printf("hub: upstream push to %s (%v) failed: %v", sp, topicsCopy, uErr)
 							break
 						}
-						lower := strings.ToLower(uErr.Error())
-						if attempt == 0 && (strings.Contains(lower, "deadline") || strings.Contains(lower, "busy") || strings.Contains(lower, "locked") || strings.Contains(lower, "429")) {
-							select {
-							case <-n.stopCh:
-								return
-							case <-time.After(1 * time.Second):
-							}
-							continue
-						}
-						log.Printf("hub: upstream push to %s (%v) failed: %v", sp, topicsCopy, uErr)
-						break
 					}
-				}
 				}()
 			}
 		}
@@ -507,10 +515,14 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 	for _, sp := range spentList {
 		notifySpend := false
 		if sp.isMod {
-			n.markModuleOutpointSpent(ctx, sp.outpoint, sp.topic)
+			if mErr := n.markModuleOutpointSpent(ctx, sp.outpoint, sp.topic); mErr != nil {
+				log.Printf("hub: markModuleOutpointSpent outpoint=%s topic=%s: %v", sp.outpoint.String(), sp.topic, mErr)
+			}
 			notifySpend = true
 		} else if _, found, mErr := n.store.MarkOutpointSpent(sp.outpointKey); mErr == nil && found {
 			notifySpend = true
+		} else if mErr != nil {
+			log.Printf("hub: MarkOutpointSpent outpoint=%s: %v", sp.outpointKey, mErr)
 		}
 		if notifySpend {
 			for _, ls := range lookupsSnap {
@@ -519,7 +531,7 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 					if mode == "" || mode == module.SpendNone {
 						continue
 					}
-					_ = sl.OutputSpent(subCtx, &module.OutputSpent{
+					if oErr := sl.OutputSpent(subCtx, &module.OutputSpent{
 						Mode:               mode,
 						Outpoint:           sp.outpoint,
 						Topic:              sp.topic,
@@ -528,7 +540,9 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 						UnlockingScript:    sp.inp.UnlockingScript,
 						SequenceNumber:     sp.inp.SequenceNumber,
 						SpendingAtomicBEEF: rawBEEF,
-					})
+					}); oErr != nil {
+						log.Printf("hub: OutputSpent topic=%s outpoint=%s: %v", sp.topic, sp.outpoint.String(), oErr)
+					}
 				}
 			}
 		}

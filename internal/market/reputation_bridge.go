@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -111,7 +112,9 @@ func RecomputeReputationForOntology(db *store.DB, selfPub, ontologyID string, pi
 			UpdatedAt:    now,
 		})
 	}
-	_ = db.UpsertReputation6DBatch(batch)
+	if err := db.UpsertReputation6DBatch(batch); err != nil {
+		return nil, err
+	}
 	trustCacheEpoch.Add(1)
 	return vecs, nil
 }
@@ -210,7 +213,9 @@ func (b *Broker) flushDirtyReputation() {
 		pinned = b.engine.Policy().PreferredSellersMap()
 	}
 	for _, ont := range onts {
-		_, _ = RecomputeReputationForOntology(b.mem.DB(), b.PubHex(), ont, pinned)
+		if _, err := RecomputeReputationForOntology(b.mem.DB(), b.PubHex(), ont, pinned); err != nil {
+			log.Printf("market: flush dirty reputation %s: %v", ont, err)
+		}
 	}
 }
 
@@ -281,7 +286,9 @@ func RecordAndRecomputeAttestation(
 		return err
 	}
 	if ont != reputation.GlobalOntologyID {
-		_, _ = RecomputeReputationForOntology(db, selfPub, reputation.GlobalOntologyID, pinnedPeers)
+		if _, err := RecomputeReputationForOntology(db, selfPub, reputation.GlobalOntologyID, pinnedPeers); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -328,7 +335,11 @@ func EvaluateTrustForOntology(
 		rows, err := db.ListReputation6D(ont, 500)
 		if err == nil && len(rows) == 0 {
 			// Hydrate on demand from stored attestations if 6D table is not yet populated.
-			vecs, _ = RecomputeReputationForOntology(db, selfPub, ont, pinnedMap)
+			var rErr error
+			vecs, rErr = RecomputeReputationForOntology(db, selfPub, ont, pinnedMap)
+			if rErr != nil {
+				log.Printf("market: hydrate reputation %s: %v", ont, rErr)
+			}
 			curEpoch = trustCacheEpoch.Load()
 		} else if err == nil {
 			for _, r := range rows {
@@ -500,7 +511,9 @@ func (e *Engine) EmitPostDealAttestation(
 	}
 	if br := e.getBroker(); br != nil {
 		br.spawnTracked(10*time.Second, func(pCtx context.Context) {
-			_ = br.PublishAttestation(pCtx, att, domains)
+			if err := br.PublishAttestation(pCtx, att, domains); err != nil {
+				log.Printf("market: publish attestation %s: %v", att.AttestHash, err)
+			}
 		})
 	}
 	return tok, nil
@@ -553,14 +566,16 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 	if subjectPub == "" {
 		return nil, errors.New("market: deal has no seller counterparty pubkey")
 	}
-	_ = e.mem.DB().RecordDealOutcome(store.DealOutcomeRow{
+	if err := e.mem.DB().RecordDealOutcome(store.DealOutcomeRow{
 		DealID:     rec.DealID,
 		SubjectPub: subjectPub,
 		OntologyID: ontID,
 		ExitCode:   exitCode,
 		Note:       strings.TrimSpace(note),
 		RecordedAt: time.Now().Unix(),
-	})
+	}); err != nil {
+		return nil, err
+	}
 
 	prevRow, _ := e.mem.DB().GetReputation6D(subjectPub, ontID)
 	prevVec := reputation.Vector6D{
@@ -580,9 +595,11 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 	}
 	updated := reputation.ApplyTaskOutcome(prevVec, exitCode)
 	if dr.DealID != "" && dr.SellerPub != "" && dr.BuyerPub != "" {
-		_, _ = e.EmitPostDealAttestation(ctx, reputation.RoleBuyerRatesSeller, dr, ontID, updated, dr.Domains)
+		if _, err := e.EmitPostDealAttestation(ctx, reputation.RoleBuyerRatesSeller, dr, ontID, updated, dr.Domains); err != nil {
+			return nil, err
+		}
 	} else {
-		_ = e.mem.DB().UpsertReputation6D(store.Reputation6DRow{
+		if err := e.mem.DB().UpsertReputation6D(store.Reputation6DRow{
 			SubjectPub:   subjectPub,
 			OntologyID:   ontID,
 			AccBP:        updated.AccBP,
@@ -596,7 +613,9 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 			DirectDeals:  prevRow.DirectDeals,
 			AttestCount:  prevRow.AttestCount + 1,
 			UpdatedAt:    time.Now().Unix(),
-		})
+		}); err != nil {
+			return nil, err
+		}
 	}
 	row, err := e.mem.DB().GetReputation6D(subjectPub, ontID)
 	if err != nil {

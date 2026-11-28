@@ -37,11 +37,7 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 	if server.IsContainerEnv() {
 		defaultListen = ":" + envOr("NEKTAR_HTTP_PORT", DefaultLocalPort)
 	}
-	// Always default Restate SDK listener to loopback 127.0.0.1:9080 so single-container deployments
-	// never trip the non-loopback identity guard; multi-container Compose stacks pass `-restate-listen :9080`.
-	defaultRestateListen := "127.0.0.1:9080"
 	addr := fs.String("listen", defaultListen, "HTTP listen address")
-	restateAddr := fs.String("restate-listen", envOr("NEKTAR_RESTATE_LISTEN", defaultRestateListen), "Dedicated Restate HTTP/2 (h2c) endpoint address (default 127.0.0.1:9080)")
 	withHub := fs.Bool("hub", os.Getenv("NEKTAR_EMBED_HUB") == "1", "Mount embedded durable SQLite Go Overlay Hub at /hub/")
 	seedBountiesFlag := fs.Bool("seed-bounties", os.Getenv("NEKTAR_HUB_SEED_BOUNTIES") == "1", "Explicitly fund Hub-sponsored bounties out of Hub wallet (default: false)")
 	hubRoleFlag := fs.String("hub-role", os.Getenv("NEKTAR_HUB_ROLE"), "Embedded Hub topology role (leaf|spine)")
@@ -250,7 +246,6 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 		defer backupMgr.Stop()
 	}
 
-	_ = *restateAddr // deprecated flag retained as no-op for legacy unit-file compatibility
 	rawAPITok := os.Getenv("NEKTAR_API_TOKEN")
 	rawOpTok := os.Getenv("NEKTAR_OPERATOR_TOKEN")
 	requireAuth := server.IsContainerEnv() || server.IsNonLoopbackListen(*addr)
@@ -308,8 +303,8 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 		Broker:            broker,
 		Watchdog:          watchdog,
 		Backup:            backupMgr,
-		RestateClient:     wfClient,
-		RestateAdminURL:   "embedded://workflows.sqlite",
+		WorkflowClient:    wfClient,
+		WorkflowAdminURL:  "embedded://workflows.sqlite",
 		ExposeWalletWire:  os.Getenv("NEKTAR_EXPOSE_WALLET_WIRE") == "1",
 	})
 	if err != nil {
@@ -319,7 +314,7 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 	defer app.Close()
 
 	// Phase-order (ARCH-F2): arm durable go-workflows hooks & chain callbacks BEFORE accepting TCP/SSE traffic!
-	stopWorkflowHooks := attachRestateClient(ctx, rt, broker, app, wfClient, "embedded://workflows.sqlite", wfClient.IsRunning)
+	stopWorkflowHooks := attachWorkflowClient(ctx, rt, broker, app, wfClient, "embedded://workflows.sqlite", wfClient.IsRunning)
 	defer stopWorkflowHooks()
 	wireChainCallbacks(ctx, rt, broker, hubNode, liqState)
 
@@ -363,7 +358,9 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 	}()
 
 	if *withHub {
-		_, _, _ = rt.disc.JoinHost(ctx, actualURL+"/hub")
+		if _, _, jErr := rt.disc.JoinHost(ctx, actualURL+"/hub"); jErr != nil {
+			log.Printf("hub self-join warning: %v", jErr)
+		}
 	}
 	broker.Start(ctx)
 
@@ -378,8 +375,12 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 		AuthToken: apiTok,
 		StartedAt: time.Now().Unix(),
 	}
-	_ = server.WriteDaemonInfo(rt.dataDir, dInfo)
-	_ = server.WriteActiveDaemonPointer("", rt.dataDir, dInfo)
+	if err := server.WriteDaemonInfo(rt.dataDir, dInfo); err != nil {
+		log.Printf("serve: write daemon.json warning: %v", err)
+	}
+	if err := server.WriteActiveDaemonPointer("", rt.dataDir, dInfo); err != nil {
+		log.Printf("serve: write active-daemon.json warning: %v", err)
+	}
 	defer server.RemoveDaemonInfo(rt.dataDir)
 
 	postBootWG.Add(1)

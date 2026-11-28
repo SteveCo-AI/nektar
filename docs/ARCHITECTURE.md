@@ -1,5 +1,8 @@
 # nektar architecture
 
+> [!WARNING]
+> **Historical v0.1-TS documentation**: Parts of this document still reference the pre-Go TypeScript monorepo (`packages/*`, Cedar WASM, STARKs). For the current pure-Go 1.27 single-binary package map and architecture, see [AGENTS.md](../AGENTS.md) and [OPERATIONS.md](OPERATIONS.md).
+
 nektar is a BSV-native implementation of the Merkle Automaton (arXiv:2506.13246). It is encrypted, provenance-bearing agent memory whose history is append-only and anchored. State transitions are enforced by Rúnar UTXO contracts. Everything a verifier needs ends in the BSV header chain (GEN-003).
 
 ## 1. Layers

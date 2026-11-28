@@ -94,34 +94,22 @@ func (a *App) buildDashboardReceipts(
 
 func (a *App) cachedVerifyReceiptVerdict(ctx context.Context, tok string, hasAnchor bool) string {
 	_, anchoredRecs, _ := a.mem.DB().CountFragments()
-	now := time.Now().Unix()
 	cacheKey := fmt.Sprintf("%s:%t", tok, hasAnchor)
-	a.rcpVerdictMu.RLock()
-	entry, ok := a.rcpVerdictCache[cacheKey]
-	a.rcpVerdictMu.RUnlock()
-	if ok && now < entry.expiresAt && entry.anchoredRecs == anchoredRecs {
+	if entry, ok := a.rcpVerdictCache.Get(cacheKey); ok && entry.anchoredRecs == anchoredRecs {
 		return entry.verdict
 	}
 	verdict := "amber"
 	if vr, vErr := a.mem.VerifyReceipt(ctx, tok); vErr == nil && vr != nil && vr.Verdict != "" {
 		verdict = vr.Verdict
 	}
-	ttl := int64(5)
+	ttl := 5 * time.Second
 	if verdict == "green" {
-		ttl = 300
+		ttl = 300 * time.Second
 	}
-	a.rcpVerdictMu.Lock()
-	if len(a.rcpVerdictCache) >= 512 {
-		clear(a.rcpVerdictCache)
-	}
-	if a.rcpVerdictCache != nil {
-		a.rcpVerdictCache[cacheKey] = cachedReceiptVerdict{
-			verdict:      verdict,
-			anchoredRecs: anchoredRecs,
-			expiresAt:    now + ttl,
-		}
-	}
-	a.rcpVerdictMu.Unlock()
+	a.rcpVerdictCache.Set(cacheKey, cachedReceiptVerdict{
+		verdict:      verdict,
+		anchoredRecs: anchoredRecs,
+	}, ttl)
 	return verdict
 }
 
@@ -436,7 +424,7 @@ func (a *App) buildDashboardAutomation(
 	rtPending := make([]map[string]any, 0)
 	rtJournal := make([]map[string]any, 0)
 	var rtNextAt any = nil
-	if rc := a.restateClient(); rc != nil {
+	if rc := a.workflowClient(); rc != nil {
 		if invs, qErr := rc.QueryInvocations(ctx, 25); qErr == nil {
 			rtExecutor = "go-workflows"
 			var earliestNext int64

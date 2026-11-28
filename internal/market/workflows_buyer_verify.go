@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -244,7 +245,7 @@ func (e *Engine) buyerVerifyAndCommit(
 			// Persist NMU-1 post-reveal grade/quarantine metadata on every imported fragment row.
 			if fj == nil && e.mem.DB() != nil && storedNMU != nil {
 				for _, sq := range impRes.ImportedSeqs {
-					_ = e.mem.DB().SaveFragmentNMUMeta(store.FragmentNMUMeta{
+					if err := e.mem.DB().SaveFragmentNMUMeta(store.FragmentNMUMeta{
 						Shard:          targetShard,
 						Seq:            sq,
 						Grade:          string(storedNMU.Grade),
@@ -255,11 +256,15 @@ func (e *Engine) buyerVerifyAndCommit(
 						UsageRights:    string(nmu.EffectiveRights(storedNMU.UsageRights)),
 						GradeMismatch:  gradeVer.GradeMismatch,
 						UpdatedAt:      now,
-					})
+					}); err != nil {
+						return buyerVerifyResult{}, fmt.Errorf("market: save imported fragment NMU meta %s#%d: %w", targetShard, sq, err)
+					}
 				}
 			}
 			if fj == nil && e.mem.Chain().Network() == "memory" && os.Getenv("NEKTAR_FAST_DEALS") != "1" && e.mem.Chain().BalanceSats() >= 250 && impRes.ImportedFrags > 0 {
-				_, _ = e.mem.AnchorShard(rctx, targetShard)
+				if _, aErr := e.mem.AnchorShard(rctx, targetShard); aErr != nil {
+					return buyerVerifyResult{}, aErr
+				}
 			}
 		} else {
 			if _, rErr := e.mem.Remember(rctx, memory.RememberInput{
@@ -284,7 +289,9 @@ func (e *Engine) buyerVerifyAndCommit(
 	}
 
 	if fj == nil && e.mem != nil && e.mem.DB() != nil && chosen.Pub != "" {
-		_ = e.mem.DB().RecordReputation(chosen.Pub, true, chosen.PriceSats)
+		if err := e.mem.DB().RecordReputation(chosen.Pub, true, chosen.PriceSats); err != nil {
+			log.Printf("market: record buyer reputation %s: %v", chosen.Pub, err)
+		}
 	}
 	var dealReceipt *DealReceipt
 	var dealReceiptJSON []byte
@@ -352,7 +359,9 @@ func (e *Engine) buyerVerifyAndCommit(
 			dealReceipt = &dr
 			dealReceiptJSON, _ = json.Marshal(dr)
 			if fj == nil {
-				_, _, _ = CommitDealAudit(rctx, e.mem, dr, false)
+				if _, _, err := CommitDealAudit(rctx, e.mem, dr, false); err != nil {
+					log.Printf("market: commit buyer deal audit %s: %v", dealID, err)
+				}
 			}
 		}
 	}
@@ -403,7 +412,7 @@ func (e *Engine) buyerVerifyAndCommit(
 		if estSaved < 500 {
 			estSaved = 500
 		}
-		_ = db.RecordEconomicsEvent(store.EconomicsEventRow{
+		if err := db.RecordEconomicsEvent(store.EconomicsEventRow{
 			Kind:        "deal_buy",
 			TokensSaved: estSaved,
 			SatsDelta:   -int64(chosen.PriceSats),
@@ -411,7 +420,9 @@ func (e *Engine) buyerVerifyAndCommit(
 			Shard:       targetShard,
 			DealID:      dealID,
 			CreatedAt:   now,
-		})
+		}); err != nil {
+			log.Printf("market: record buyer economics event %s: %v", dealID, err)
+		}
 		if dealReceipt != nil && chosen.Pub != "" {
 			ontID := chosen.OntologyID
 			if ontID == "" {
@@ -432,7 +443,9 @@ func (e *Engine) buyerVerifyAndCommit(
 				SlashDispCapBP:        gradeVer.SlashDispCapBP,
 				SlashProvCapBP:        gradeVer.SlashProvCapBP,
 			})
-			_, _ = e.EmitPostDealAttestation(rctx, reputation.RoleBuyerRatesSeller, *dealReceipt, ontID, scores, want.Domains)
+			if _, err := e.EmitPostDealAttestation(rctx, reputation.RoleBuyerRatesSeller, *dealReceipt, ontID, scores, want.Domains); err != nil {
+				log.Printf("market: emit buyer post-deal attestation %s: %v", dealID, err)
+			}
 		}
 	}
 	if br := e.getBroker(); br != nil {

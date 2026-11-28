@@ -3,6 +3,7 @@ package market
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -60,14 +61,20 @@ func (b *Broker) StartStandingOrder(ctx context.Context, in StandingOrderInput) 
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
-	b.engine.saveStandingOrderState(st)
-	b.engine.upsertStandingOrderIndex(st)
+	if err := b.engine.saveStandingOrderState(st); err != nil {
+		return nil, err
+	}
+	if err := b.engine.upsertStandingOrderIndex(st); err != nil {
+		return nil, err
+	}
 	invID, err := wc.StartStandingOrderAsync(ctx, in.OrderID, in)
 	if err != nil {
 		return nil, err
 	}
 	st.InvocationID = invID
-	b.engine.saveStandingOrderState(st)
+	if err := b.engine.saveStandingOrderState(st); err != nil {
+		log.Printf("market: save standing order invocation id %s: %v", st.OrderID, err)
+	}
 	b.notify("standing_order_created", map[string]any{"orderId": st.OrderID, "domains": st.Domains, "maxSats": st.MaxSats})
 	return &st, nil
 }

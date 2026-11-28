@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -257,7 +258,9 @@ func SeizePeerBond(ctx context.Context, port *chain.Port, bondBEEF []byte, vout 
 	if err != nil {
 		return "", 0, err
 	}
-	_, _ = port.AdoptReceived(ctx, seizeTx)
+	if _, aErr := port.AdoptReceived(ctx, seizeTx); aErr != nil {
+		log.Printf("market: adopt seized bond tx %s: %v", txid, aErr)
+	}
 	return txid, seizeTx.Outputs[0].Satoshis, nil
 }
 
@@ -288,8 +291,12 @@ func CloseActiveBond(ctx context.Context, db *store.DB, port *chain.Port) (strin
 	if err != nil {
 		return "", 0, err
 	}
-	_, _ = port.AdoptReceived(ctx, closeTx)
-	_ = ClearActiveBond(db)
+	if _, aErr := port.AdoptReceived(ctx, closeTx); aErr != nil {
+		log.Printf("market: adopt closed bond tx %s: %v", txid, aErr)
+	}
+	if err := ClearActiveBond(db); err != nil {
+		return txid, closeTx.Outputs[0].Satoshis, err
+	}
 	return txid, closeTx.Outputs[0].Satoshis, nil
 }
 
@@ -325,7 +332,9 @@ func CompactBondWithBUMP(ctx context.Context, db *store.DB, port *chain.Port, tx
 		return
 	}
 	rec.BEEFHex = hex.EncodeToString(compacted)
-	_ = SaveActiveBond(db, *rec)
+	if err := SaveActiveBond(db, *rec); err != nil {
+		log.Printf("market: save compacted bond %s: %v", txid, err)
+	}
 }
 
 // VerifyOfferBondSats SPV-verifies an OfferAd's advertised NektarCheckpointBond (BondOutpoint + BondBEEFHex),

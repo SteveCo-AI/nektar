@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -53,13 +54,15 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 						ruleID = sr.BlockedRules[0]
 					}
 					if b.mem.DB() != nil {
-						_ = b.mem.DB().RecordDistillQuarantine(store.DistillQuarantineRecord{
+						if qErr := b.mem.DB().RecordDistillQuarantine(store.DistillQuarantineRecord{
 							ID:          fmt.Sprintf("sell-%s-%d-%s", shard, f.Seq, ruleID),
 							Shard:       shard,
 							Seq:         f.Seq,
 							RuleID:      ruleID,
 							ContentHash: sr.ContentHashHex,
-						})
+						}); qErr != nil {
+							log.Printf("market: record distill quarantine %s#%d: %v", shard, f.Seq, qErr)
+						}
 					}
 					return ArmSellResult{}, fmt.Errorf("market: cannot arm shard %q for sale — secret/PII blocked by rule %s (run `nektar distill` to sanitize)", shard, ruleID)
 				}
@@ -128,9 +131,13 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 	}
 	b.ReconnectStreams()
 	if b.mem.Chain().BalanceSats() >= 250 {
-		_, _ = b.mem.AnchorShard(ctx, listing.Shard)
+		if _, aErr := b.mem.AnchorShard(ctx, listing.Shard); aErr != nil {
+			log.Printf("market: auto-anchor armed shard %s: %v", listing.Shard, aErr)
+		}
 	}
-	_, _ = b.AnnounceSelf(ctx)
+	if _, annErr := b.AnnounceSelf(ctx); annErr != nil {
+		log.Printf("market: announce self after arming %s: %v", listing.Shard, annErr)
+	}
 
 	var blocked []string
 	if hasAnyFrag && hasUndistilled && !in.AllowRaw {
@@ -138,7 +145,9 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 	}
 	var zcMax uint64
 	if b.engine != nil && b.engine.Policy() != nil {
-		_ = SyncPolicyFromDB(b.mem.DB(), b.engine.Policy())
+		if sErr := SyncPolicyFromDB(b.mem.DB(), b.engine.Policy()); sErr != nil {
+			return ArmSellResult{}, sErr
+		}
 		kill, _, _, _, _, _, sellerOK := b.engine.Policy().Snapshot()
 		zcMax, _, _ = b.engine.Policy().ZeroConfLimits()
 		if kill {

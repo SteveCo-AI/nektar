@@ -76,8 +76,7 @@ func (s *Service) VerifyOrPinHandle(acct, pubHex, messagebox string) error {
 		if messagebox != "" {
 			existing.Messagebox = messagebox
 		}
-		_ = s.mem.DB().SetJSON(kvKey, existing)
-		return nil
+		return s.mem.DB().SetJSON(kvKey, existing)
 	}
 	return s.mem.DB().SetJSON(kvKey, HandlePinRecord{
 		Acct:           acct,

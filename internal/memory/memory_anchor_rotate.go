@@ -130,7 +130,9 @@ func (s *Service) RotateShardOwner(ctx context.Context, shard string, newOwnerPu
 	txid, err := s.port.Broadcast(ctx, cRes.Tx, cRes.FeeSats, cRes.SpendSats)
 	if err != nil {
 		if errors.Is(err, nwallet.ErrSpendRejected) {
-			_ = s.db.DeletePendingAnchor(shard, last.N)
+			if dErr := s.db.DeletePendingAnchor(shard, last.N); dErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("memory: delete pending anchor rotation (%s, n=%d): %w", shard, last.N, dErr))
+			}
 		}
 		return nil, err
 	}

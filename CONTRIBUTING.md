@@ -1,17 +1,24 @@
-# contributing to nektar
+# Contributing to Nektar
 
-bugs, market-flow ideas, overlay-object-plane work, docs — all welcome.
+Bugs, market-flow improvements, LightBSV overlay-hub work, Rúnar covenants, and docs are all welcome.
 
-## ground rules
+## Ground Rules
 
-- `pnpm -r build && pnpm -r test` green before pushing; `pnpm check:deps` + `pnpm check:cruise` + `pnpm check:knip` clean
-- every artifact is a signed, verifiable object — never add a claim that can't be checked
-- honest limits stay honest: proofs establish recorded/unaltered/derivable — never true
-- vendored third-party code lives in `src/vendor/` with license + pin noted
+- **Go 1.27 single-binary core (zero CGO, zero external sidecars):**
+  - `go vet ./...` and `go test -race ./...` must be green before pushing.
+  - `CGO_ENABLED=0 go build -o nektar ./cmd/nektar` must compile cleanly.
+  - If you modify Rúnar covenants in `contracts/src/*.runar.go`, recompile (`cd contracts && CGO_ENABLED=0 go run ./cmd/compile`) and ensure `contracts/artifacts/` matches `internal/contracts/artifacts/` byte-for-byte.
+  - If you modify the embedded Svelte 5 UI in `ui/`, run `cd ui && npm install && npm run build` and sync `ui/dist/` to `internal/server/ui_dist/`.
+- **Architectural fitness invariants (enforced in CI):**
+  - Raw `ec.PrivateKey` custody stays inside `internal/wallet` (and approved signing/protocol packages).
+  - Outbound HTTP in `discovery`, `hub`, `market`, and `backup` must use SSRF-safe `core.SafeHTTPClientForNetwork` (never `http.DefaultClient`).
+  - Never silently discard (`_ =`) errors on durable state, wallet, anchor, or obligation mutations.
+- **Honesty rule:** every proof establishes *recorded + unaltered + derivable* — never that a memory's content is true. Never emit a receipt footer for an ungrounded answer.
 
-## market contributions that matter
+## Areas Where Contributions Matter Most
 
-- `tm_presence`/`ls_presence` artifacts (new kinds, new indexes)
-- escrow/sale ops and the ZKCP rail
-- object-plane transport (BRC-148/149 adapters)
-- smoke coverage on live networks (regtest/testnet)
+- Embedded LightBSV Overlay Hub (`internal/hub`, BRC-223 topics, `ls_nektar`, GASP sync)
+- Atomic BRC-29 + BRC-369 knowledge market & durable `go-workflows` sagas (`internal/market`, `internal/deals`)
+- Rúnar Bitcoin Script covenants & offline SPV verification (`contracts/`, `internal/contracts`)
+- Memory Repo Git/CHIRP `.nkt` capsules & Mangle/Cedar reasoning (`internal/memrepo`, `internal/reasoning`, `internal/policy`)
+- Live network smoke coverage (regtest / testnet)

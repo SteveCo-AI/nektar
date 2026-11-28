@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"strings"
 	"time"
 
@@ -403,7 +404,9 @@ func (s *Store) PruneExpired(nowMs int64) (int64, error) {
 	s.mu.Unlock()
 
 	for _, h := range deleteHashes {
-		_ = blobs.Delete(context.Background(), h)
+		if dErr := blobs.Delete(context.Background(), h); dErr != nil {
+			log.Printf("hub store: delete expired blob %s: %v", h.String(), dErr)
+		}
 	}
 	return n, nil
 }
@@ -481,7 +484,9 @@ func (s *Store) MarkCarrierFundingSwept(fundingOutpoint, sweepTxID string) (carr
 		return "", "", false, err
 	}
 	if carrierOutpoint != "" {
-		_, _ = s.sql.Exec(`UPDATE hub_events SET spent = 1 WHERE outpoint = ?`, carrierOutpoint)
+		if _, err := s.sql.Exec(`UPDATE hub_events SET spent = 1 WHERE outpoint = ?`, carrierOutpoint); err != nil {
+			return "", "", false, err
+		}
 		return carrierOutpoint, topic, true, nil
 	}
 	return "", "", false, nil

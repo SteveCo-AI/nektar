@@ -216,7 +216,7 @@ func TestStandingOrderBrokerDispatchFiltersMatchingOrders(t *testing.T) {
 	br := &Broker{
 		mem:     mem,
 		engine:  eng,
-		restate: wc,
+		workflows: wc,
 	}
 	br.dispatchOfferToStandingOrders(bstack.OfferAd{
 		OfferID:   "off-live-1",

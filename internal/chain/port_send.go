@@ -167,19 +167,30 @@ func (p *Port) clientCreateActionWithSpec(ctx context.Context, outputs []*transa
 	txid := actRes.Txid.String()
 	var parsedTx *transaction.Transaction
 	var parseErr error
+	var remErr error
 	if len(actRes.Tx) > 0 {
 		_, parsedTx, _, parseErr = guard.ParseBEEF(actRes.Tx, guard.DefaultBound)
-		p.rememberClientTxBytes(txid, actRes.Tx, parsedTx)
+		remErr = p.rememberClientTxBytes(txid, actRes.Tx, parsedTx)
 	} else {
-		p.rememberClientTxBytes(txid, nil, nil)
+		remErr = p.rememberClientTxBytes(txid, nil, nil)
 	}
 	// Unconditionally commit real broadcast spend so spentToday never under-counts.
 	actualFee, cErr := p.commitClientSpend(resID, txid, outTotal, estFee, parsedTx, overrideGuard)
 	if cErr != nil {
+		if remErr != nil {
+			return nil, errors.Join(cErr, remErr)
+		}
 		return nil, cErr
 	}
 	if parseErr != nil {
-		return nil, fmt.Errorf("chain: client wallet returned malformed AtomicBEEF for broadcast tx %s: %w", txid, parseErr)
+		outErr := fmt.Errorf("chain: client wallet returned malformed AtomicBEEF for broadcast tx %s: %w", txid, parseErr)
+		if remErr != nil {
+			return nil, errors.Join(outErr, remErr)
+		}
+		return nil, outErr
+	}
+	if remErr != nil {
+		return nil, remErr
 	}
 	return &nwallet.SendResult{
 		TxID:     txid,
@@ -191,29 +202,35 @@ func (p *Port) clientCreateActionWithSpec(ctx context.Context, outputs []*transa
 	}, nil
 }
 
-func (p *Port) rememberClientTxBytes(txid string, rawBEEF []byte, tx *transaction.Transaction) {
+func (p *Port) rememberClientTxBytes(txid string, rawBEEF []byte, tx *transaction.Transaction) error {
 	if txid == "" {
-		return
+		return nil
 	}
 	// Persist durably under dataDir/client-txs so RAM eviction never breaks Broadcast idempotency or Port.Tx.
 	if p.clientTxDir != "" && len(txid) == 64 {
-		if err := os.MkdirAll(p.clientTxDir, 0o700); err == nil {
-			path := filepath.Join(p.clientTxDir, txid+".beef")
-			payload := rawBEEF
-			if len(payload) == 0 && tx != nil {
-				if b, err := tx.AtomicBEEF(false); err == nil && len(b) > 0 {
-					payload = b
-				}
+		if err := os.MkdirAll(p.clientTxDir, 0o700); err != nil {
+			return fmt.Errorf("chain: mkdir client-txs %s: %w", p.clientTxDir, err)
+		}
+		path := filepath.Join(p.clientTxDir, txid+".beef")
+		payload := rawBEEF
+		if len(payload) == 0 && tx != nil {
+			if b, err := tx.AtomicBEEF(false); err == nil && len(b) > 0 {
+				payload = b
 			}
-			if len(payload) > 0 {
-				_ = os.WriteFile(path, payload, 0o600)
-			} else {
-				_ = os.WriteFile(filepath.Join(p.clientTxDir, txid+".sent"), []byte(txid), 0o600)
+		}
+		if len(payload) > 0 {
+			if err := os.WriteFile(path, payload, 0o600); err != nil {
+				return fmt.Errorf("chain: write client tx %s: %w", path, err)
+			}
+		} else {
+			sentPath := filepath.Join(p.clientTxDir, txid+".sent")
+			if err := os.WriteFile(sentPath, []byte(txid), 0o600); err != nil {
+				return fmt.Errorf("chain: write client tx marker %s: %w", sentPath, err)
 			}
 		}
 	}
 	if tx == nil {
-		return
+		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -226,6 +243,7 @@ func (p *Port) rememberClientTxBytes(txid string, rawBEEF []byte, tx *transactio
 		}
 	}
 	p.clientBuilt[txid] = tx
+	return nil
 }
 
 func (p *Port) hasClientTx(txid string) bool {

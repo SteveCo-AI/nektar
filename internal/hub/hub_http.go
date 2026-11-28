@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/chain"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
@@ -155,14 +156,11 @@ func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	steak, err := n.submitInternal(r.Context(), raw, topics, suppressProp)
 	if err != nil {
 		if collectedTxID != "" {
-			_ = n.store.ReleaseFeeClaim(collectedTxID)
+			if rErr := n.store.ReleaseFeeClaim(collectedTxID); rErr != nil {
+				log.Printf("hub: ReleaseFeeClaim failed txid=%s: %v", collectedTxID, rErr)
+			}
 		}
-		code := http.StatusBadRequest
-		if strings.Contains(err.Error(), "rate limit") {
-			code = http.StatusTooManyRequests
-		} else if errors.Is(err, ErrHubTransient) || strings.Contains(err.Error(), "tracker unavailable") {
-			code = http.StatusServiceUnavailable
-		}
+		code := hubSubmitHTTPStatus(err)
 		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}
@@ -245,7 +243,7 @@ func (n *Node) admitRelayedBboxPlaneFrame(raw []byte) error {
 	}
 	planeTopic := BboxPlaneTopic(msg.Office)
 	rawCopy := append([]byte(nil), raw...)
-	modSeq, _, _ := n.store.AppendEvent(StoredEvent{
+	modSeq, _, aErr := n.store.AppendEvent(StoredEvent{
 		Outpoint:   "bbox:" + strings.ToLower(msg.SenderPub) + ":" + msg.Nonce,
 		Topic:      planeTopic,
 		Kind:       bstack.ArtifactKind("module"),
@@ -254,6 +252,9 @@ func (n *Node) admitRelayedBboxPlaneFrame(raw []byte) error {
 		Exp:        (now + 600) * 1000,
 		AdmittedAt: time.Now().UnixMilli(),
 	})
+	if aErr != nil {
+		return aErr
+	}
 	if modSeq > 0 {
 		n.broadcastPlaneFrame(PlaneFrame{
 			FlowSeq: uint64(modSeq),
@@ -323,7 +324,9 @@ func (n *Node) handleBboxSend(w http.ResponseWriter, r *http.Request) {
 	}
 	if !n.claimBboxNonce("send:"+msg.SenderPub, msg.Nonce, now) {
 		if collectedTxID != "" {
-			_ = n.store.ReleaseFeeClaim(collectedTxID)
+			if rErr := n.store.ReleaseFeeClaim(collectedTxID); rErr != nil {
+				log.Printf("hub: ReleaseFeeClaim failed txid=%s: %v", collectedTxID, rErr)
+			}
 		}
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "replayed bbox message nonce"})
 		return
@@ -338,7 +341,7 @@ func (n *Node) handleBboxSend(w http.ResponseWriter, r *http.Request) {
 		if rawMsg, mErr := json.Marshal(msg); mErr == nil {
 			planeTopic := BboxPlaneTopic(msg.Office)
 			n.loopGuard.MarkIfUnseen(rawMsg, planeTopic)
-			modSeq, _, _ := n.store.AppendEvent(StoredEvent{
+			modSeq, _, aErr := n.store.AppendEvent(StoredEvent{
 				Outpoint:   "bbox:" + strings.ToLower(msg.SenderPub) + ":" + msg.Nonce,
 				Topic:      planeTopic,
 				Kind:       bstack.ArtifactKind("module"),
@@ -347,6 +350,9 @@ func (n *Node) handleBboxSend(w http.ResponseWriter, r *http.Request) {
 				Exp:        (now + 600) * 1000,
 				AdmittedAt: time.Now().UnixMilli(),
 			})
+			if aErr != nil {
+				log.Printf("hub: bbox AppendEvent failed planeTopic=%s: %v", planeTopic, aErr)
+			}
 			if modSeq > 0 {
 				n.broadcastPlaneFrame(PlaneFrame{
 					FlowSeq: uint64(modSeq),
@@ -556,7 +562,9 @@ func (n *Node) handleBountiesSubmit(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// Only release reservation if payout definitely did NOT broadcast (never on ErrBroadcastUnknown!).
 		if !errors.Is(err, nwallet.ErrBroadcastUnknown) {
-			_ = n.store.CancelBountyClaim(b.ID, sub.HDP)
+			if cErr := n.store.CancelBountyClaim(b.ID, sub.HDP); cErr != nil {
+				log.Printf("hub: CancelBountyClaim failed bounty=%s hdp=%s: %v", b.ID, sub.HDP, cErr)
+			}
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -591,6 +599,17 @@ func (n *Node) handleBountiesSubmit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func hubSubmitHTTPStatus(err error) int {
+	switch {
+	case errors.Is(err, ErrRateLimited):
+		return http.StatusTooManyRequests
+	case errors.Is(err, ErrHubTransient), errors.Is(err, chain.ErrTrackerUnavailable):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusBadRequest
+	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

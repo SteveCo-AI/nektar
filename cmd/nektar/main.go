@@ -362,7 +362,11 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		return nil, fmt.Errorf("sync operator policies from db: %w", err)
 	}
 	if killActive(dir) {
-		mkt.Policy().SetKillSwitch(true)
+		if err := mkt.Policy().SetKillSwitchChecked(true); err != nil {
+			_ = port.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("persist active kill switch: %w", err)
+		}
 	}
 	disc := discovery.New(mem, parseCSVEnv("NEKTAR_MARKET_HOSTS"), nil)
 	return &runtimeBundle{

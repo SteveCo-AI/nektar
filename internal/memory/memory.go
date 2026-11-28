@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -232,8 +233,11 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 			}
 		}
 		if len(migrateHex) > 0 {
-			_ = db.AllowPublicChirpHashes(migrateHex, time.Now().Unix())
-			_ = db.DeleteKV("public_chirp_hashes_v1")
+			if err := db.AllowPublicChirpHashes(migrateHex, time.Now().Unix()); err != nil {
+				log.Printf("memory: migrate public chirp hashes allowlist: %v", err)
+			} else if dErr := db.DeleteKV("public_chirp_hashes_v1"); dErr != nil {
+				log.Printf("memory: delete legacy public_chirp_hashes_v1: %v", dErr)
+			}
 		}
 	}
 	bus := cfg.EventBus
@@ -406,7 +410,9 @@ func (s *Service) AllowPublicChirpHashes(hashes ...[32]byte) {
 	}
 	s.publicChirpMu.Unlock()
 	if len(newHex) > 0 && s.db != nil {
-		_ = s.db.AllowPublicChirpHashes(newHex, time.Now().Unix())
+		if err := s.db.AllowPublicChirpHashes(newHex, time.Now().Unix()); err != nil {
+			log.Printf("memory: persist public chirp hashes: %v", err)
+		}
 	}
 }
 
@@ -426,7 +432,9 @@ func (s *Service) RevokePublicChirpHashes(hashes ...[32]byte) {
 	}
 	s.publicChirpMu.Unlock()
 	if len(delHex) > 0 && s.db != nil {
-		_ = s.db.RevokePublicChirpHashes(delHex)
+		if err := s.db.RevokePublicChirpHashes(delHex); err != nil {
+			log.Printf("memory: revoke public chirp hashes: %v", err)
+		}
 	}
 }
 

@@ -298,8 +298,11 @@ func Open(cfg Config) (*Engine, error) {
 	svc.isIncomingTx = e.isIncomingTx
 	svc.loadTxFromDB = e.loadTxFromKnownTxs
 	svc.loadBeefFromDB = e.loadBeefFromStorage
+	svc.logf = e.logf
 	svc.onAsyncBroadcastFailure = func(txid string) {
-		_ = e.MarkSubmissionUnknown(context.Background(), txid)
+		if mErr := e.MarkSubmissionUnknown(context.Background(), txid); mErr != nil {
+			e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
+		}
 	}
 
 	// Reclaim any orphaned NoSend transactions left behind by a previous process crash.

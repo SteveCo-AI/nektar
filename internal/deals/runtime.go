@@ -22,8 +22,12 @@ import (
 	"github.com/cschleiden/go-workflows/worker"
 	"github.com/cschleiden/go-workflows/workflow"
 	"github.com/google/uuid"
-	_ "modernc.org/sqlite"
+	sqliteDriver "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
+
+// ErrInstanceAlreadyExists indicates a workflow instance with the same ID already exists.
+var ErrInstanceAlreadyExists = errors.New("deals: workflow instance already exists")
 
 // InvocationInfo summarizes a real workflow instance persisted in workflows.sqlite (`instances` + `history`).
 type InvocationInfo struct {
@@ -172,7 +176,9 @@ func (r *Runtime) Start(parentCtx context.Context) error {
 	// stays bounded under 24/7 high-TPS deal execution.
 	if r.client != nil {
 		go func() {
-			_ = r.client.StartAutoExpiration(wCtx, 30*time.Minute)
+			if err := r.client.StartAutoExpiration(wCtx, 30*time.Minute); err != nil && wCtx.Err() == nil {
+				slog.Warn("deals: workflow auto-expiration exited", "err", err)
+			}
 		}()
 	}
 	r.cancel = cancel
@@ -231,6 +237,14 @@ func (r *Runtime) Close() error {
 	return nil
 }
 
+func isSQLiteConstraintError(err error) bool {
+	var sqlErr *sqliteDriver.Error
+	if !errors.As(err, &sqlErr) {
+		return false
+	}
+	return (sqlErr.Code() & 0xff) == sqlite3.SQLITE_CONSTRAINT
+}
+
 // CreateOrAttach starts a workflow keyed by instanceID, or attaches to the existing instance ONLY
 // when instanceID already exists (propagating real SQLite/storage errors fail-closed).
 func (r *Runtime) CreateOrAttach(ctx context.Context, instanceID string, wf workflow.Workflow, args ...any) (*workflow.Instance, error) {
@@ -242,12 +256,13 @@ func (r *Runtime) CreateOrAttach(ctx context.Context, instanceID string, wf work
 	}, wf, args...)
 	if err != nil {
 		isAlready := errors.Is(err, backend.ErrInstanceAlreadyExists) ||
-			strings.Contains(strings.ToLower(err.Error()), "already exists") ||
-			strings.Contains(strings.ToLower(err.Error()), "unique constraint")
+			errors.Is(err, ErrInstanceAlreadyExists) ||
+			isSQLiteConstraintError(err)
 		if isAlready {
 			if existing, fErr := r.findLatestInstance(ctx, instanceID); fErr == nil && existing != nil {
 				return existing, nil
 			}
+			return nil, fmt.Errorf("%w: %w", ErrInstanceAlreadyExists, err)
 		}
 		return nil, err
 	}

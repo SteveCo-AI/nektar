@@ -160,7 +160,7 @@ func (a *App) handleColdStartHealth(w http.ResponseWriter, _ *http.Request) {
 
 	receiptCount, _ := a.mem.DB().CountReceipts()
 	dealCount, _ := a.mem.DB().CountDeals()
-	restateAttached := (a.restateClient() != nil || (a.broker != nil && a.broker.RestateClient() != nil)) && a.isRestateAlive()
+	workflowsAttached := (a.workflowClient() != nil || (a.broker != nil && a.broker.WorkflowClient() != nil)) && a.isWorkflowAlive()
 
 	overallStatus := "forming"
 	if liveDomains > 0 && fillRate >= bars.FillRateMin && zeroRate < bars.ZeroRateMax && hubSupplyShare < bars.HubSupplyShareMax {
@@ -172,7 +172,7 @@ func (a *App) handleColdStartHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":          overallStatus,
 		"network":         a.mem.Chain().Network(),
-		"restateAttached": restateAttached,
+		"workflowsAttached": workflowsAttached,
 		"ttfvMs":          a.ttfvMs.Load(),
 		"verifyViews":     a.verifyViews.Load(),
 		"receiptCount":    receiptCount,

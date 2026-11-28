@@ -3,7 +3,9 @@ package market
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/cschleiden/go-workflows/workflow"
@@ -185,7 +187,9 @@ func buyerAwaitApprovalSignal(
 		st.UpdatedAt = denyNow
 		return false, nil
 	}
-	_, _ = workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.BuyerConsumeResolvedApproval, dealID, apprID, kind == "esc").Get(ctx)
+	if _, cErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.BuyerConsumeResolvedApproval, dealID, apprID, kind == "esc").Get(ctx); cErr != nil {
+		return false, cErr
+	}
 	return true, nil
 }
 
@@ -282,7 +286,9 @@ func (a *workflowActivities) BuyerPersistApproval(_ context.Context, dealID, app
 
 func (a *workflowActivities) BuyerConsumeResolvedApproval(_ context.Context, dealID, apprID string, markOffered bool) (bool, error) {
 	if a.eng.mem != nil && a.eng.mem.DB() != nil && apprID != "" {
-		_, _ = a.eng.mem.DB().MarkApprovalResolvedAwakeable(apprID, true)
+		if _, err := a.eng.mem.DB().MarkApprovalResolvedAwakeable(apprID, true); err != nil && !errors.Is(err, store.ErrApprovalNotPending) {
+			return false, err
+		}
 	}
 	if markOffered {
 		if err := a.eng.persistDealRecordChecked(store.DealRecord{
@@ -300,7 +306,9 @@ func (a *workflowActivities) BuyerConsumeResolvedApproval(_ context.Context, dea
 func (a *workflowActivities) BuyerRecordDeliveryFailure(_ context.Context, dealID, sellerPub, errMsg string) (int64, error) {
 	now := time.Now().Unix()
 	if a.eng.mem != nil && a.eng.mem.DB() != nil && sellerPub != "" {
-		_ = a.eng.mem.DB().RecordReputation(sellerPub, false, 0)
+		if err := a.eng.mem.DB().RecordReputation(sellerPub, false, 0); err != nil {
+			log.Printf("market: record delivery failure reputation %s: %v", sellerPub, err)
+		}
 	}
 	if err := a.eng.persistDealRecordChecked(store.DealRecord{
 		DealID: dealID,
@@ -316,7 +324,9 @@ func (a *workflowActivities) BuyerRecordDeliveryFailure(_ context.Context, dealI
 func (a *workflowActivities) BuyerRecordClaimExpired(_ context.Context, dealID, sellerPub string, hadPayment bool) (int64, error) {
 	now := time.Now().Unix()
 	if hadPayment && a.eng.mem != nil && a.eng.mem.DB() != nil && sellerPub != "" {
-		_ = a.eng.mem.DB().RecordReputation(sellerPub, false, 0)
+		if err := a.eng.mem.DB().RecordReputation(sellerPub, false, 0); err != nil {
+			log.Printf("market: record claim expiry reputation %s: %v", sellerPub, err)
+		}
 	}
 	if err := a.eng.persistDealRecordChecked(store.DealRecord{
 		DealID: dealID,
@@ -331,7 +341,9 @@ func (a *workflowActivities) BuyerRecordClaimExpired(_ context.Context, dealID, 
 
 func (a *workflowActivities) BuyerRecordVerifyFailure(_ context.Context, dealID, sellerPub, failReason string) (bool, error) {
 	if a.eng.mem != nil && a.eng.mem.DB() != nil && sellerPub != "" {
-		_ = a.eng.mem.DB().RecordReputation(sellerPub, false, 0)
+		if err := a.eng.mem.DB().RecordReputation(sellerPub, false, 0); err != nil {
+			log.Printf("market: record verify failure reputation %s: %v", sellerPub, err)
+		}
 	}
 	if err := a.eng.persistDealRecordChecked(store.DealRecord{
 		DealID: dealID,

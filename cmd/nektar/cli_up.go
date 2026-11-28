@@ -28,7 +28,6 @@ type backgroundDaemonOpts struct {
 	WithHub       bool
 	HubRole       string
 	FeePreset     string
-	NoRestate     bool
 	Quiet         bool
 }
 
@@ -103,9 +102,6 @@ func ensureBackgroundDaemon(ctx context.Context, opts backgroundDaemonOpts) (*se
 	serveArgs := buildServeArgs(opts)
 	cmd := exec.Command(exePath, serveArgs...)
 	cmd.Env = os.Environ()
-	if opts.NoRestate {
-		cmd.Env = append(cmd.Env, "NEKTAR_RESTATE_DISABLE=1")
-	}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.Stdin = nil
@@ -185,7 +181,6 @@ func cmdUp(args []string) error {
 	dockTarget := fs.String("dock", "auto", "Clients to dock (auto or comma-separated IDs: claude,codex,hermes,openclaw,antigravity,openai,cursor,vscode)")
 	noDock := fs.Bool("no-dock", false, "Skip auto-docking AI clients")
 	noOpen := fs.Bool("no-open", false, "Do not auto-open the Dashboard in your browser")
-	noRestate := fs.Bool("no-restate", false, "Deprecated no-op (durable workflows are embedded in pure Go)")
 	installSvc := fs.Bool("install-service", false, "Install per-user login autostart service (launchd / systemd --user / Startup)")
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
 	_ = fs.Parse(args)
@@ -210,7 +205,6 @@ func cmdUp(args []string) error {
 		WithHub:       *withHub,
 		HubRole:       *hubRole,
 		FeePreset:     *feePreset,
-		NoRestate:     *noRestate,
 		Quiet:         *asJSON,
 	}
 	exePath, _ := os.Executable()

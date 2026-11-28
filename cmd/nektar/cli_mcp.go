@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"log"
 	"os"
 	"os/signal"
 	"syscall"
@@ -58,8 +59,14 @@ func cmdMCP(args []string) error {
 		return err
 	}
 	defer rt.closeFn()
-	_, _ = rt.mem.ReconcilePendingAnchors(ctx)
-	_, _ = rt.mem.EnsureWelcome(ctx)
+	if nRec, rErr := rt.mem.ReconcilePendingAnchors(ctx); rErr != nil {
+		log.Printf("mcp: ReconcilePendingAnchors warning: %v", rErr)
+	} else if nRec > 0 {
+		log.Printf("mcp: reconciled %d pending anchor(s)", nRec)
+	}
+	if _, wErr := rt.mem.EnsureWelcome(ctx); wErr != nil {
+		log.Printf("mcp: EnsureWelcome warning: %v", wErr)
+	}
 	rt.mem.Chain().StartBackground(ctx)
 	stopRefresher := startAnchorProofRefresher(ctx, rt.mem)
 	defer stopRefresher()

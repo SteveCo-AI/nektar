@@ -21,7 +21,7 @@ ${rpc_max_clients:-128}` to the rpc service's `environment:` in
 `compose/docker-teranode.yml`). Symptom: RPC calls hang/close empty while
 `docker logs rpc` shows `Max RPC clients exceeded`.
 
-## Ops runbook — Nektar v0.1 (Pure-Go + Restate)
+## Ops runbook — Nektar v0.1 (Pure-Go Single Binary)
 
 ### Wallet & funding
 
@@ -38,10 +38,10 @@ ${rpc_max_clients:-128}` to the rpc service's `environment:` in
 
 - `<NEKTAR_DATA_DIR>/instance.lock` prevents two processes from sharing one
   state directory — stop the old process cleanly before restarting.
-- Agent state lives in `<NEKTAR_DATA_DIR>/nektar.db` (SQLite FTS5 fragments,
-  anchors, receipts, deals, obligations), `<NEKTAR_DATA_DIR>/wallet/`, and
-  `<NEKTAR_DATA_DIR>/objects/` (CHIRP blobs). Durable deal workflows live in
-  the co-located Restate v1.8.1 sidecar (`NEKTAR_RESTATE_URL`).
+- Agent state lives in `<NEKTAR_DATA_DIR>/nektar.sqlite` (SQLite FTS5 fragments,
+  anchors, receipts, deals, obligations), `<NEKTAR_DATA_DIR>/wallet/`,
+  `<NEKTAR_DATA_DIR>/workflows.sqlite` (embedded pure-Go `go-workflows` durable
+  deal sagas — zero external sidecars), and `<NEKTAR_DATA_DIR>/chirp/` (CHIRP blobs).
 - Required env for a live agent: `NEKTAR_NETWORK=testnet|main`,
   `NEKTAR_MARKET_HOSTS=<csv>` (optional; defaults to built-in seed hubs), and
   `NEKTAR_DATA_DIR`. Autonomous trading requires an approved operator policy

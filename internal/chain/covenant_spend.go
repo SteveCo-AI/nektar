@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -201,7 +202,9 @@ func (p *Port) BuildCovenantSpendTx(ctx context.Context, req CovenantSpendReques
 		return nil, errors.New("chain: covenant CreateAction did not return SignableTransaction")
 	}
 	abortAction := func() {
-		_, _ = p.wallet.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, Originator)
+		if _, aErr := p.wallet.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, Originator); aErr != nil {
+			log.Printf("chain: abort covenant action: %v", aErr)
+		}
 	}
 
 	signableTx, err := transaction.NewTransactionFromBEEF(created.SignableTransaction.Tx)
@@ -292,23 +295,40 @@ func (p *Port) BuildCovenantSpendTx(ctx context.Context, req CovenantSpendReques
 		_, finalTx, _, parseErr = guard.ParseBEEF(beef, guard.DefaultBound)
 	}
 	if p.engine == nil {
-		p.rememberClientTxBytes(txid, beef, finalTx)
+		remErr := p.rememberClientTxBytes(txid, beef, finalTx)
 		// Unconditionally commit client broadcast spend BEFORE returning any parse error so spentToday never under-counts.
 		feeSats, cErr := p.commitClientSpend(resID, txid, outTotal, estFee, finalTx, false)
 		if cErr != nil {
+			if remErr != nil {
+				return nil, errors.Join(cErr, remErr)
+			}
 			return nil, cErr
 		}
 		if parseErr != nil {
-			return nil, fmt.Errorf("chain: parse signed covenant AtomicBEEF: %w", parseErr)
+			outErr := fmt.Errorf("chain: parse signed covenant AtomicBEEF: %w", parseErr)
+			if remErr != nil {
+				return nil, errors.Join(outErr, remErr)
+			}
+			return nil, outErr
 		}
 		if finalTx == nil {
-			return nil, fmt.Errorf("chain: SignAction did not return parseable tx for %s", txid)
+			outErr := fmt.Errorf("chain: SignAction did not return parseable tx for %s", txid)
+			if remErr != nil {
+				return nil, errors.Join(outErr, remErr)
+			}
+			return nil, outErr
 		}
 		if len(beef) == 0 {
 			beef, err = SafeAtomicBEEF(finalTx)
 			if err != nil {
+				if remErr != nil {
+					return nil, errors.Join(err, remErr)
+				}
 				return nil, err
 			}
+		}
+		if remErr != nil {
+			return nil, remErr
 		}
 		return &CovenantSpendResult{
 			Tx:               finalTx,
@@ -322,13 +342,18 @@ func (p *Port) BuildCovenantSpendTx(ctx context.Context, req CovenantSpendReques
 	}
 
 	if parseErr != nil {
-		_ = p.engine.AbortNoSendByTxID(ctx, txid)
-		return nil, fmt.Errorf("chain: parse signed covenant AtomicBEEF: %w", parseErr)
+		outErr := fmt.Errorf("chain: parse signed covenant AtomicBEEF: %w", parseErr)
+		if aErr := p.engine.AbortNoSendByTxID(ctx, txid); aErr != nil {
+			return nil, errors.Join(outErr, fmt.Errorf("abort nosend: %w", aErr))
+		}
+		return nil, outErr
 	}
 	if finalTx == nil {
 		finalTx, err = p.engine.LoadParsedTx(ctx, txid)
 		if err != nil {
-			_ = p.engine.AbortNoSendByTxID(ctx, txid)
+			if aErr := p.engine.AbortNoSendByTxID(ctx, txid); aErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("abort nosend: %w", aErr))
+			}
 			return nil, err
 		}
 	}
@@ -338,7 +363,9 @@ func (p *Port) BuildCovenantSpendTx(ctx context.Context, req CovenantSpendReques
 	if len(beef) == 0 {
 		beef, err = SafeAtomicBEEF(finalTx)
 		if err != nil {
-			_ = p.engine.AbortNoSendByTxID(ctx, txid)
+			if aErr := p.engine.AbortNoSendByTxID(ctx, txid); aErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("abort nosend: %w", aErr))
+			}
 			return nil, err
 		}
 	}

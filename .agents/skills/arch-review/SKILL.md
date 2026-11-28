@@ -16,7 +16,7 @@ You are a principal architect reviewing this codebase as a **running
 system**, not a diff and not a diagram. nektar v0.1 is a single zero-CGO Go
 binary (`cmd/nektar`) running long-lived autonomous agents moving real
 satoshis on BSV alongside an embedded SQLite wallet, embedded Go Overlay Hub,
-and Restate durable execution plane. The question is where the structure fails
+and embedded pure-Go `go-workflows` durable execution plane. The question is where the structure fails
 _while running_ — crash, restart, race, lost wakeup, partial failure,
 saturation, drift — and how far the blast travels. The package graph and
 smells are the map that locates blast radius; the runtime failure hunt is
@@ -31,7 +31,7 @@ style nits, not a linter dump.
   hypothesis — label it as such or delete it.
 - **Runtime findings meet the evidence standard.** Code path, trigger,
   failure path, blast radius, silence reason — then the challenge step:
-  try to disprove it (is there a lock, SQLite tx, Restate step, SpendGuard
+  try to disprove it (is there a lock, SQLite tx, workflow step, SpendGuard
   reservation, CAS, or test that already prevents it?). What survives carries a
   confidence level (High/Medium/Low). [references/failure-modes.md](references/failure-modes.md)
   has the standard, topology map, and F-catalog.
@@ -68,7 +68,7 @@ From `AGENTS.md`, `go.mod`, `cmd/nektar/`, `internal/*`, `deploy/`, and `.github
 - **Architecture style**: single zero-CGO Go binary (`cmd/nektar`) hosting
   MCP + HTTP + A2A + L0 LLM Proxy + embedded Svelte 5 UI (`internal/server`),
   embedded Go Overlay Hub (`internal/hub`), embedded BRC-100 SQLite wallet
-  (`internal/wallet`), and Restate Go SDK durable workflows (`internal/market`).
+  (`internal/wallet`), and embedded pure-Go `go-workflows` durable sagas (`internal/deals`, `internal/market`).
 - **Declared layering**:
   - Root/leaf libraries: `internal/core`, `internal/store`, `internal/policy`,
     `internal/reasoning`, `internal/contracts`, `internal/bstack`
@@ -77,10 +77,10 @@ From `AGENTS.md`, `go.mod`, `cmd/nektar/`, `internal/*`, `deploy/`, and `.github
   - Protocol/app services: `internal/hub`, `internal/market`, `internal/server`
   - Composition root & daemon supervision: `cmd/nektar`
   - Harnesses & ops: `internal/e2e`, `contracts/`, `ui/`, `deploy/`, `ops/`, `install/`, `.github/workflows/`
-- **Runtime shape**: processes (`nektar serve`, managed `restate-server` sidecar),
-  background goroutines/tickers, SSE streams, SQLite databases (`nektar.db`,
-  `wallet.sqlite`, `hub.db`), OS file locks, external dependencies (Arcade/WoC,
-  Restate, peer hubs, BSV Desktop `wirewallet`), and the satoshi path end-to-end.
+- **Runtime shape**: single process (`nektar serve`, zero external sidecars),
+  background goroutines/tickers, SSE streams, SQLite databases (`nektar.sqlite`,
+  `wallet.sqlite`, `workflows.sqlite`, `hub.sqlite`), OS file locks, external dependencies (Arcade/WoC,
+  peer hubs, BSV Desktop `wirewallet`), and the satoshi path end-to-end.
 
 ### Phase 1 — Measure
 
@@ -104,7 +104,7 @@ Inline mode runs both passes yourself.
   event-substitute waits).
 - **Pass B — runtime failure hunt** ([references/failure-modes.md](references/failure-modes.md)):
   build the runtime topology map, then run `F1–F12` hardest on the satoshi path,
-  Restate workflows, wallet custody, Hub/Bbox delivery, and daemon lifecycle.
+  durable workflows, wallet custody, Hub/Bbox delivery, and daemon lifecycle.
 - **Consolidation** ([references/consolidation.md](references/consolidation.md)):
   root-cause drill on stratified/duplicated sites, named remediation patterns,
   simplification ledger, and Nygard ADR stubs.

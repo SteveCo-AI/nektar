@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -191,7 +192,9 @@ func (n *Node) verifyAndCollectFee(ctx context.Context, action, kind string, pri
 				}
 			}
 			if errors.Is(vErr, chain.ErrConflictDetected) {
-				_ = n.store.FlagPayer(payerPub, txid, vErr.Error())
+				if fErr := n.store.FlagPayer(payerPub, txid, vErr.Error()); fErr != nil {
+					log.Printf("hub: FlagPayer failed payer=%s txid=%s: %v", payerPub, txid, fErr)
+				}
 				return feeCollectOutcome{
 					HTTPStatus: http.StatusConflict,
 					Code:       "ERR_PAYMENT_CONFLICT",
@@ -210,7 +213,7 @@ func (n *Node) verifyAndCollectFee(ctx context.Context, action, kind string, pri
 			if cErr := n.store.ClaimFeePaymentAtomic(txid, inKeys, action, payerPub, paidSats, "held"); cErr != nil {
 				return mapClaimErr(cErr, txid)
 			}
-			_ = n.store.RecordFeeLedger(FeeLedgerEntry{
+			if lErr := n.store.RecordFeeLedger(FeeLedgerEntry{
 				TxID:     txid,
 				Action:   action,
 				Kind:     kind,
@@ -218,7 +221,15 @@ func (n *Node) verifyAndCollectFee(ctx context.Context, action, kind string, pri
 				Sats:     paidSats,
 				Decision: "hold",
 				Status:   "held",
-			})
+			}); lErr != nil {
+				log.Printf("hub: RecordFeeLedger (held) failed txid=%s: %v", txid, lErr)
+				return feeCollectOutcome{
+					HTTPStatus: http.StatusInternalServerError,
+					Code:       "ERR_FEE_LEDGER_PERSIST",
+					Error:      fmt.Sprintf("record held fee ledger failed: %v", lErr),
+					TxID:       txid,
+				}
+			}
 			reason := holdReason
 			if reason == "" {
 				reason = ver.EscalationReason
@@ -244,7 +255,7 @@ func (n *Node) verifyAndCollectFee(ctx context.Context, action, kind string, pri
 			if cErr := n.store.ClaimFeePaymentAtomic(txid, inKeys, action, payerPub, paidSats, "held"); cErr != nil {
 				return mapClaimErr(cErr, txid)
 			}
-			_ = n.store.RecordFeeLedger(FeeLedgerEntry{
+			if lErr := n.store.RecordFeeLedger(FeeLedgerEntry{
 				TxID:     txid,
 				Action:   action,
 				Kind:     kind,
@@ -252,7 +263,15 @@ func (n *Node) verifyAndCollectFee(ctx context.Context, action, kind string, pri
 				Sats:     paidSats,
 				Decision: "hold",
 				Status:   "held",
-			})
+			}); lErr != nil {
+				log.Printf("hub: RecordFeeLedger (held) failed txid=%s: %v", txid, lErr)
+				return feeCollectOutcome{
+					HTTPStatus: http.StatusInternalServerError,
+					Code:       "ERR_FEE_LEDGER_PERSIST",
+					Error:      fmt.Sprintf("record held fee ledger failed: %v", lErr),
+					TxID:       txid,
+				}
+			}
 			return feeCollectOutcome{
 				HTTPStatus: http.StatusAccepted,
 				Code:       "ERR_PAYMENT_HELD",
@@ -272,7 +291,9 @@ func (n *Node) verifyAndCollectFee(ctx context.Context, action, kind string, pri
 
 	// Internalize directly into the Hub's wallet (exempt from Hub outgoing SpendGuard!).
 	if _, iErr := n.feeCollector.InternalizeBRC29(ctx, rawBeef, pay.OutputIndex, pay.DerivationPrefix, pay.DerivationSuffix, pay.SenderIdentityKey, "hub fee "+action, []string{"nektar", "hub-fee", action}); iErr != nil {
-		_ = n.store.ReleaseFeeClaim(txid)
+		if rErr := n.store.ReleaseFeeClaim(txid); rErr != nil {
+			log.Printf("hub: ReleaseFeeClaim failed txid=%s: %v", txid, rErr)
+		}
 		return feeCollectOutcome{
 			HTTPStatus: http.StatusPaymentRequired,
 			Code:       "ERR_PAYMENT_INTERNALIZE",
@@ -286,7 +307,7 @@ func (n *Node) verifyAndCollectFee(ctx context.Context, action, kind string, pri
 		decision = "mined"
 		status = "mined"
 	}
-	_ = n.store.RecordFeeLedger(FeeLedgerEntry{
+	if lErr := n.store.RecordFeeLedger(FeeLedgerEntry{
 		TxID:        txid,
 		Action:      action,
 		Kind:        kind,
@@ -295,7 +316,9 @@ func (n *Node) verifyAndCollectFee(ctx context.Context, action, kind string, pri
 		Decision:    decision,
 		Status:      status,
 		BlockHeight: blockHeight,
-	})
+	}); lErr != nil {
+		log.Printf("hub: CRITICAL RecordFeeLedger failed after InternalizeBRC29 txid=%s: %v", txid, lErr)
+	}
 	return feeCollectOutcome{
 		HTTPStatus: http.StatusOK,
 		TxID:       txid,

@@ -2,8 +2,10 @@ package hub
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -58,14 +60,16 @@ func (n *Node) restoreFromStore(ctx context.Context) error {
 			}
 			out := tx.Outputs[ev.Vout]
 			op := transaction.Outpoint{Txid: *tx.TxID(), Index: ev.Vout}
-			_ = n.marketLS.OutputAdmittedByTopic(ctx, &module.OutputAdmittedByTopic{
+			if lErr := n.marketLS.OutputAdmittedByTopic(ctx, &module.OutputAdmittedByTopic{
 				Mode:          module.AdmitLockingScript,
 				Outpoint:      op,
 				Topic:         ev.Topic,
 				Satoshis:      out.Satoshis,
 				LockingScript: out.LockingScript,
 				AtomicBEEF:    ev.BEEF,
-			})
+			}); lErr != nil {
+				log.Printf("hub: restore OutputAdmittedByTopic topic=%s outpoint=%s: %v", ev.Topic, op.String(), lErr)
+			}
 			n.marketLS.SetSeq(op.String(), ev.Seq)
 		}
 		if len(events) < 1000 {
@@ -92,7 +96,9 @@ func (n *Node) HandleReorg(ctx context.Context, forkHeight uint32) error {
 		}
 		op := transaction.Outpoint{Txid: *h, Index: ev.Vout}
 		for _, ls := range n.lookups {
-			_ = ls.OutputEvicted(ctx, &op)
+			if eErr := ls.OutputEvicted(ctx, &op); eErr != nil {
+				log.Printf("hub: HandleReorg OutputEvicted outpoint=%s: %v", op.String(), eErr)
+			}
 		}
 	}
 	return nil
@@ -123,6 +129,50 @@ func extractMeta(p bstack.MarketPayload) (pub string, domains []string, exp int6
 // onMarketAdmit is called by ls_nektar on admission; live fanout is triggered by Submit after durable seq assignment.
 func (n *Node) onMarketAdmit(_ bstack.MarketEvent) {}
 
+// parseHubSubmitBEEF parses a standard BEEF via bcommon/guard, optionally permitting
+// bounded (<=64 KiB) inputless OP_FALSE OP_RETURN carrier transactions on non-live/offchain-ads paths.
+func parseHubSubmitBEEF(rawBEEF []byte, allowInputless bool) (*transaction.Beef, *transaction.Transaction, error) {
+	beef, parsedTx, _, err := guard.ParseBEEF(rawBEEF, guard.DefaultBound)
+	if err == nil && parsedTx != nil {
+		return beef, parsedTx, nil
+	}
+	if allowInputless && errors.Is(err, guard.ErrBEEF) && len(rawBEEF) <= 64<<10 {
+		// Unfunded 0-input OP_FALSE OP_RETURN signed market envelopes (memory/regtest or NEKTAR_OFFCHAIN_ADS=1).
+		t0, tErr := transaction.NewTransactionFromBEEF(rawBEEF)
+		if tErr != nil || t0 == nil || len(t0.Inputs) != 0 || len(t0.Outputs) == 0 || len(t0.Outputs) > 16 {
+			return nil, nil, fmt.Errorf("parse carrier BEEF: %w", err)
+		}
+		if !exactInputlessBEEFLength(rawBEEF, t0) {
+			return nil, nil, fmt.Errorf("parse carrier BEEF: %w", err)
+		}
+		b0 := transaction.NewBeef()
+		if _, mErr := b0.MergeTransaction(t0); mErr != nil {
+			return nil, nil, fmt.Errorf("merge carrier BEEF: %w", mErr)
+		}
+		return b0, t0, nil
+	}
+	if err == nil {
+		err = errors.New("empty BEEF transaction")
+	}
+	return nil, nil, fmt.Errorf("parse BEEF: %w", err)
+}
+
+func exactInputlessBEEFLength(rawBEEF []byte, t0 *transaction.Transaction) bool {
+	if len(rawBEEF) < 4 {
+		return false
+	}
+	switch binary.LittleEndian.Uint32(rawBEEF[:4]) {
+	case transaction.ATOMIC_BEEF:
+		reenc, err := t0.AtomicBEEF(false)
+		return err == nil && len(reenc) == len(rawBEEF)
+	case transaction.BEEF_V1:
+		reenc, err := t0.BEEF()
+		return err == nil && len(reenc) == len(rawBEEF)
+	default:
+		return false
+	}
+}
+
 // classifySubmitPayload validates a POST /submit BEEF and market payload BEFORE charging any fee
 // (Lightweb validate-before-charge rule: malformed payloads return 400 with zero sats taken).
 // Returns kind=="" for valid non-market Lightweb module submissions (bfinger, bbox, bstore, etc.).
@@ -141,21 +191,10 @@ func (n *Node) classifySubmitPayload(rawBEEF []byte, topics []string) (bstack.Ar
 			break
 		}
 	}
-	var tx *transaction.Transaction
-	_, parsedTx, _, err := guard.ParseBEEF(rawBEEF, guard.DefaultBound)
-	if err == nil && parsedTx != nil {
-		tx = parsedTx
-	} else if (!isLive || os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1") && allMarketTopics && err != nil && strings.Contains(err.Error(), "no inputs") && len(rawBEEF) <= 64<<10 {
-		t0, tErr := transaction.NewTransactionFromBEEF(rawBEEF)
-		if tErr != nil || t0 == nil || len(t0.Inputs) != 0 || len(t0.Outputs) == 0 || len(t0.Outputs) > 16 {
-			return "", fmt.Errorf("hub: parse carrier BEEF: %w", err)
-		}
-		tx = t0
-	} else {
-		if err == nil {
-			err = errors.New("empty BEEF transaction")
-		}
-		return "", fmt.Errorf("hub: parse BEEF: %w", err)
+	allowInputless := (!isLive || os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1") && allMarketTopics
+	_, tx, parseErr := parseHubSubmitBEEF(rawBEEF, allowInputless)
+	if parseErr != nil {
+		return "", fmt.Errorf("hub: %w", parseErr)
 	}
 	if !allMarketTopics {
 		// Check if any requested topic is a market topic.

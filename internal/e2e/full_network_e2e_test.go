@@ -125,7 +125,7 @@ func spawnAgent(t *testing.T, ctx context.Context, opts agentOpts) *testAgent {
 		BboxOffice:     "default",
 		CollectTimeout: 3500 * time.Millisecond,
 	})
-	t.Cleanup(market.AttachTestRestate(broker))
+	t.Cleanup(market.AttachTestWorkflows(broker))
 	if liq != nil {
 		broker.SetAdvertisedPacks(liq.Packs, liq.BountyDomains)
 	}

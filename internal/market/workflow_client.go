@@ -17,17 +17,11 @@ import (
 // WorkflowInvocation summarizes a live workflow execution persisted in workflows.sqlite.
 type WorkflowInvocation = deals.InvocationInfo
 
-// RestateInvocation aliases WorkflowInvocation for JSON/UI backward compatibility.
-type RestateInvocation = WorkflowInvocation
-
 // WorkflowClient drives Nektar's embedded pure-Go go-workflows durable execution runtime.
 type WorkflowClient struct {
 	eng *Engine
 	rt  *deals.Runtime
 }
-
-// RestateClient aliases WorkflowClient during clean cutover so callers transition with zero churn.
-type RestateClient = WorkflowClient
 
 // NewWorkflowClient constructs a WorkflowClient bound to Engine and an embedded deals.Runtime.
 func NewWorkflowClient(eng *Engine, rt *deals.Runtime) *WorkflowClient {
@@ -51,11 +45,6 @@ func AttachTestWorkflows(broker *Broker) func() {
 	return func() {
 		_ = broker.Engine().CloseWorkflows()
 	}
-}
-
-// AttachTestRestate aliases AttachTestWorkflows for existing integration tests.
-func AttachTestRestate(broker *Broker) func() {
-	return AttachTestWorkflows(broker)
 }
 
 func (c *WorkflowClient) IsRunning() bool {
@@ -445,9 +434,12 @@ func (c *WorkflowClient) ResumeInvocation(ctx context.Context, id string) error 
 	return nil
 }
 
+// ErrRestartNotSupported is returned when RestartInvocationAsNew is invoked on one-shot workflow instances.
+var ErrRestartNotSupported = errors.New("restarting workflows is not supported; start a new workflow instance instead")
+
 // RestartInvocationAsNew returns an explicit unsupported error for one-shot workflow instances.
 func (c *WorkflowClient) RestartInvocationAsNew(_ context.Context, _ string) (string, error) {
-	return "", errors.New("restarting workflows is not supported; start a new workflow instance instead")
+	return "", ErrRestartNotSupported
 }
 
 // --- In-Process Coordinators (replacing external Restate Virtual Objects with zero HTTP overhead) ---

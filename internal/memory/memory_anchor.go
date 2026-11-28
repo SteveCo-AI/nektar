@@ -22,7 +22,7 @@ import (
 // AnchorShard commits all unanchored fragments in shard into a real NektarAnchor BSV transaction,
 // enforcing Merkle Automaton StateHash (Q_n) chaining and O(log N) MmrRoot accumulation on-chain,
 // serialized per-shard with durable pre-broadcast pending_anchors persistence, guarded by SpendGuard.
-func (s *Service) AnchorShard(ctx context.Context, shard string) (*store.BatchAnchor, error) {
+func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *store.BatchAnchor, retErr error) {
 	unlock := s.lockShard(shard)
 	defer unlock()
 
@@ -111,7 +111,9 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (*store.BatchAn
 		for _, p := range existingPending {
 			if p.Shard == shard && p.N == nextN {
 				if p.TxID == "" {
-					_ = s.db.DeletePendingAnchor(p.Shard, p.N)
+					if dErr := s.db.DeletePendingAnchor(p.Shard, p.N); dErr != nil {
+						return nil, fmt.Errorf("memory: delete empty pending anchor (%s, n=%d): %w", p.Shard, p.N, dErr)
+					}
 					break
 				}
 				recBatch, cleaned, wStatus, recErr := s.reconcilePendingAnchorLocked(ctx, p, shardID)
@@ -143,6 +145,15 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (*store.BatchAn
 	}); err != nil {
 		return nil, fmt.Errorf("memory: persist pending anchor: %w", err)
 	}
+	cleanupPending := true
+	defer func() {
+		if !cleanupPending {
+			return
+		}
+		if dErr := s.db.DeletePendingAnchor(shard, nextN); dErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("memory: delete pending anchor (%s, n=%d): %w", shard, nextN, dErr))
+		}
+	}()
 
 	pubBytes := s.port.Signer().IdentityKey().Compressed()
 	ownerPKH := core.Hash160(pubBytes)
@@ -174,32 +185,26 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (*store.BatchAn
 			prevTx = s.port.Tx(last.TxID)
 		}
 		if prevTx == nil || len(prevTx.Outputs) == 0 || prevTx.Outputs[0] == nil || prevTx.Outputs[0].LockingScript == nil {
-			_ = s.db.DeletePendingAnchor(shard, nextN)
 			return nil, fmt.Errorf("memory: cannot append anchor (%s, n=%d): prior NektarAnchor UTXO %s:0 unavailable", shard, nextN, last.TxID)
 		}
 		if !contracts.IsSpendableNektarAnchorScript(*prevTx.Outputs[0].LockingScript) {
-			_ = s.db.DeletePendingAnchor(shard, nextN)
 			return nil, fmt.Errorf("memory: cannot append anchor (%s, n=%d): prior output %s:0 is not a spendable NektarAnchor UTXO", shard, nextN, last.TxID)
 		}
 		prevSt, dErr := contracts.DecodeNektarAnchor(*prevTx.Outputs[0].LockingScript)
 		if dErr != nil {
-			_ = s.db.DeletePendingAnchor(shard, nextN)
 			return nil, fmt.Errorf("memory: decode prior anchor (%s, n=%d): %w", shard, nextN, dErr)
 		}
 		if prevSt.Shard != shardID || prevSt.N != uint64(last.N) {
-			_ = s.db.DeletePendingAnchor(shard, nextN)
 			return nil, fmt.Errorf("memory: prior anchor state mismatch (%s, got shard=%s n=%d want shard=%s n=%d)", shard, prevSt.Shard, prevSt.N, shardID, last.N)
 		}
 		// Compute nextStateQ directly from the on-chain prevSt.StateHash so script consensus always matches.
 		nextSt, nErr := contracts.NextAnchorState(*prevSt, root, uint64(len(leaves)), batchMetaHash, mmrRoot)
 		if nErr != nil {
-			_ = s.db.DeletePendingAnchor(shard, nextN)
 			return nil, nErr
 		}
 		nextStateQ = nextSt.StateHash
 		lockScript, eErr := contracts.EncodeAnchorLockingScript(nextSt)
 		if eErr != nil {
-			_ = s.db.DeletePendingAnchor(shard, nextN)
 			return nil, eErr
 		}
 		anchorSpec := &nwallet.OutputTagSpec{
@@ -228,8 +233,8 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (*store.BatchAn
 			},
 		})
 		if cErr != nil {
-			if !errors.Is(cErr, nwallet.ErrBroadcastUnknown) {
-				_ = s.db.DeletePendingAnchor(shard, nextN)
+			if errors.Is(cErr, nwallet.ErrBroadcastUnknown) {
+				cleanupPending = false
 			}
 			return nil, fmt.Errorf("memory: NektarAnchor.Append (%s, n=%d): %w", shard, nextN, cErr)
 		}
@@ -250,7 +255,6 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (*store.BatchAn
 		}
 		lockScript, err := contracts.EncodeAnchorLockingScript(state)
 		if err != nil {
-			_ = s.db.DeletePendingAnchor(shard, nextN)
 			return nil, err
 		}
 		anchorSpec := &nwallet.OutputTagSpec{
@@ -262,22 +266,25 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (*store.BatchAn
 		meta := nwallet.ActionAnchorShard(shard, 0, len(leaves))
 		tx, beef, fee, spend, err = s.port.BuildFundedTxWithBasket(ctx, []*transaction.TransactionOutput{chain.AnchorOutput(lockScript)}, meta.Description, meta.Labels, anchorSpec)
 		if err != nil {
-			if !errors.Is(err, nwallet.ErrBroadcastUnknown) {
-				_ = s.db.DeletePendingAnchor(shard, nextN)
+			if errors.Is(err, nwallet.ErrBroadcastUnknown) {
+				cleanupPending = false
 			}
 			return nil, err
 		}
 	}
 	if uErr := s.db.UpdatePendingAnchorTx(shard, nextN, tx.TxID().String(), beef); uErr != nil {
+		cleanupPending = false
 		return nil, fmt.Errorf("memory: persist pending anchor txid: %w", uErr)
 	}
 	txid, err := s.port.Broadcast(ctx, tx, fee, spend)
 	if err != nil {
-		if errors.Is(err, nwallet.ErrSpendRejected) {
-			_ = s.db.DeletePendingAnchor(shard, nextN)
+		if !errors.Is(err, nwallet.ErrSpendRejected) {
+			cleanupPending = false
 		}
 		return nil, err
 	}
+	// Broadcast succeeded: keep pending_anchors intact until RecordBatchAnchor atomically commits and clears it.
+	cleanupPending = false
 
 	var settled bool
 	var height int64
@@ -492,12 +499,14 @@ func (s *Service) resolveRepoGenesis(ctx context.Context, shard string, existing
 	pubBytes := pub.Compressed()
 	pubHex := hex.EncodeToString(pubBytes)
 	sid := core.ShardIDFromPubkey(pubBytes)
-	_ = s.db.UpsertMemBranch(store.MemBranchRow{
+	if uErr := s.db.UpsertMemBranch(store.MemBranchRow{
 		Repo:           shard,
 		Branch:         "main",
 		GenesisPub:     pubHex,
 		GenesisShardID: sid,
 		UpdatedAt:      time.Now().Unix(),
-	})
+	}); uErr != nil {
+		return "", "", fmt.Errorf("memory: persist genesis mem branch for %q: %w", shard, uErr)
+	}
 	return pubHex, sid, nil
 }

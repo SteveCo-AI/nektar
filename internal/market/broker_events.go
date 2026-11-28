@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -15,9 +16,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/lightwebinc/bcommon/guard"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/discovery"
@@ -127,16 +125,8 @@ func (b *Broker) handlePlaneDelivery(ctx context.Context, hubURL string, seq int
 	myNet := b.mem.Chain().Network()
 	isLive := myNet == "main" || myNet == "testnet"
 	offchainAds := os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1"
-	var tx *transaction.Transaction
-	_, parsedTx, _, pErr := guard.ParseBEEF(rawBEEF, guard.DefaultBound)
-	if pErr == nil && parsedTx != nil {
-		tx = parsedTx
-	} else if (!isLive || offchainAds) && pErr != nil && strings.Contains(pErr.Error(), "no inputs") && len(rawBEEF) <= 64<<10 {
-		if t0, tErr := transaction.NewTransactionFromBEEF(rawBEEF); tErr == nil && t0 != nil && len(t0.Inputs) == 0 {
-			tx = t0
-		}
-	}
-	if tx == nil {
+	_, tx, pErr := bstack.ParseCarrierBEEF(rawBEEF, !isLive || offchainAds)
+	if pErr != nil || tx == nil {
 		return false
 	}
 	txidStr := tx.TxID().String()
@@ -346,7 +336,9 @@ func (b *Broker) saveCursor(hubURL string, seq int64) {
 	b.cursorMu.Unlock()
 	if len(flushBatch) > 0 && b.mem != nil && b.mem.DB() != nil {
 		for k, v := range flushBatch {
-			_ = b.mem.DB().SetJSON("hub_cursor:"+k, v)
+			if err := b.mem.DB().SetJSON("hub_cursor:"+k, v); err != nil {
+				log.Printf("market: save hub_cursor %s=%d: %v", k, v, err)
+			}
 		}
 	}
 }
@@ -368,7 +360,9 @@ func (b *Broker) flushDirtyCursors() {
 	b.cursorDirtyN = 0
 	b.cursorMu.Unlock()
 	for k, v := range batch {
-		_ = b.mem.DB().SetJSON("hub_cursor:"+k, v)
+		if err := b.mem.DB().SetJSON("hub_cursor:"+k, v); err != nil {
+			log.Printf("market: flush hub_cursor %s=%d: %v", k, v, err)
+		}
 	}
 }
 
@@ -383,7 +377,9 @@ func (b *Broker) resetCursor(hubURL string, seq int64) {
 	}
 	b.cursorMu.Unlock()
 	if b.mem != nil && b.mem.DB() != nil {
-		_ = b.mem.DB().SetJSON("hub_cursor:"+hubURL, seq)
+		if err := b.mem.DB().SetJSON("hub_cursor:"+hubURL, seq); err != nil {
+			log.Printf("market: reset hub_cursor %s=%d: %v", hubURL, seq, err)
+		}
 	}
 }
 
@@ -579,7 +575,9 @@ func (b *Broker) sseHostLoop(ctx context.Context, hubURL string) {
 					MinTopupSats uint64 `json:"minTopupSats"`
 				}
 				_ = json.Unmarshal([]byte(raw), &pr)
-				_, _ = b.disc.TopUpHubEgressCredits(ctx, hubURL, pr.MinTopupSats, b.PubHex())
+				if _, err := b.disc.TopUpHubEgressCredits(ctx, hubURL, pr.MinTopupSats, b.PubHex()); err != nil {
+					log.Printf("market: top up hub egress credits %s: %v", hubURL, err)
+				}
 				break
 			}
 			pendingEvent = ""

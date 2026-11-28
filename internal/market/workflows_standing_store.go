@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"strings"
 	"time"
 
@@ -117,13 +118,13 @@ type StandingOrderIndexEntry struct {
 	UpdatedAt         int64    `json:"updatedAt"`
 }
 
-func (e *Engine) saveStandingOrderState(st StandingOrderState) {
+func (e *Engine) saveStandingOrderState(st StandingOrderState) error {
 	if e == nil || e.mem == nil || e.mem.DB() == nil || st.OrderID == "" {
-		return
+		return nil
 	}
 	e.standingIndexMu.Lock()
 	defer e.standingIndexMu.Unlock()
-	_ = e.mem.DB().SetJSON(standingOrderStatePrefix+st.OrderID, st)
+	return e.mem.DB().SetJSON(standingOrderStatePrefix+st.OrderID, st)
 }
 
 func (e *Engine) GetStandingOrderState(orderID string) (*StandingOrderState, error) {
@@ -151,14 +152,18 @@ func MarkStandingOrderKilled(db *store.DB, orderID string) {
 	if ok, err := db.GetJSON(standingOrderStatePrefix+orderID, &st); err == nil && ok {
 		st.Status = "killed"
 		st.UpdatedAt = now
-		_ = db.SetJSON(standingOrderStatePrefix+orderID, st)
+		if err := db.SetJSON(standingOrderStatePrefix+orderID, st); err != nil {
+			log.Printf("market: mark standing order %s killed in state KV: %v", orderID, err)
+		}
 	}
 	var idx StandingOrderIndexEntry
 	if ok, err := db.GetJSON(standingOrderIdxPrefix+orderID, &idx); err == nil && ok {
 		if idx.Status == "watching" || idx.Status == "paused" || idx.Status == "matching" {
 			idx.Status = "killed"
 			idx.UpdatedAt = now
-			_ = db.SetJSON(standingOrderIdxPrefix+orderID, idx)
+			if err := db.SetJSON(standingOrderIdxPrefix+orderID, idx); err != nil {
+				log.Printf("market: mark standing order %s killed in idx KV: %v", orderID, err)
+			}
 		}
 	}
 	var list []StandingOrderIndexEntry
@@ -172,18 +177,20 @@ func MarkStandingOrderKilled(db *store.DB, orderID string) {
 			}
 		}
 		if changed {
-			_ = db.SetJSON(standingOrdersKVKey, list)
+			if err := db.SetJSON(standingOrdersKVKey, list); err != nil {
+				log.Printf("market: mark standing order %s killed in legacy list KV: %v", orderID, err)
+			}
 		}
 	}
 }
 
-func (e *Engine) clearStandingOrderInbox(orderID string) {
+func (e *Engine) clearStandingOrderInbox(orderID string) error {
 	if e == nil || e.mem == nil || e.mem.DB() == nil || orderID == "" {
-		return
+		return nil
 	}
 	e.standingInboxMu.Lock()
 	defer e.standingInboxMu.Unlock()
-	_ = e.mem.DB().DeleteKV(standingOrderInboxPrefix + orderID)
+	return e.mem.DB().DeleteKV(standingOrderInboxPrefix + orderID)
 }
 
 func standingOrderDomainMatches(wantDomains, offerDomains []string) bool {
@@ -224,9 +231,9 @@ func standingOrderOntologyMatches(ctx context.Context, mem *memory.Service, want
 	return false
 }
 
-func (e *Engine) upsertStandingOrderIndex(st StandingOrderState) {
+func (e *Engine) upsertStandingOrderIndex(st StandingOrderState) error {
 	if e == nil || e.mem == nil || e.mem.DB() == nil || st.OrderID == "" {
-		return
+		return nil
 	}
 	e.standingIndexMu.Lock()
 	defer e.standingIndexMu.Unlock()
@@ -248,7 +255,7 @@ func (e *Engine) upsertStandingOrderIndex(st StandingOrderState) {
 		ExpiresAtUnix:     st.ExpiresAtUnix,
 		UpdatedAt:         st.UpdatedAt,
 	}
-	_ = e.mem.DB().SetJSON(standingOrderIdxPrefix+st.OrderID, entry)
+	return e.mem.DB().SetJSON(standingOrderIdxPrefix+st.OrderID, entry)
 }
 
 // LoadStandingOrderIndex returns all persisted StandingOrder index entries without 128-entry slice truncation.

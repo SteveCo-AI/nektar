@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -478,9 +479,11 @@ func (tb *Toolbox) ExecAuthorize(ctx context.Context, in AuthorizeToolInput) (ma
 	rcp := policy.MakeReceipt(in.Principal, in.Action, in.Resource, pc, dec.Allow)
 	if tb.mem.Chain() != nil {
 		if pub, pErr := tb.mem.Chain().SigningPubKey(ctx); pErr == nil && pub != nil {
-			_ = policy.SignDecisionReceipt(hex.EncodeToString(pub.Compressed()), func(digest []byte) ([]byte, error) {
+			if sErr := policy.SignDecisionReceipt(hex.EncodeToString(pub.Compressed()), func(digest []byte) ([]byte, error) {
 				return tb.mem.Chain().SignDigest(ctx, digest)
-			}, &rcp)
+			}, &rcp); sErr != nil {
+				return nil, fmt.Errorf("authorize: sign decision receipt: %w", sErr)
+			}
 		}
 	}
 	return map[string]any{"decision": dec, "receipt": rcp}, nil
@@ -571,7 +574,9 @@ func (tb *Toolbox) ExecRecall(ctx context.Context, in memory.RecallInput) (map[s
 			}
 		}
 		if len(items) == 0 && len(strings.TrimSpace(in.Query)) >= 8 && tb.mem != nil && tb.mem.DB() != nil {
-			_ = tb.mem.DB().RecordRecallMiss(in.Shard, in.Query, time.Now().Unix())
+			if err := tb.mem.DB().RecordRecallMiss(in.Shard, in.Query, time.Now().Unix()); err != nil {
+				log.Printf("server: record recall miss shard=%q: %v", in.Shard, err)
+			}
 		}
 	}
 	resp := map[string]any{

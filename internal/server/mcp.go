@@ -12,9 +12,6 @@ import (
 )
 
 // NewMCPServer constructs the official modelcontextprotocol/go-sdk MCP server backed by the unified Toolbox.
-func NewMCPServer(mem *memory.Service, mkt *market.Engine) *mcp.Server {
-	return NewMCPServerWithToolbox(NewToolbox(mem, mkt, nil, nil, nil, "operator"))
-}
 
 // NewMCPServerWithToolbox binds every tool in the configured profile (`agent` = focused default; `operator` = all tools),
 // plus Git-native Memory Repo MCP Resource Templates and Prompts.
@@ -159,7 +156,7 @@ func NewMCPServerWithToolbox(tb *Toolbox) *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "watchKnowledge",
-		Description: "Create, list, live-steer, or cancel durable Restate StandingOrders (Limit-Orders for Knowledge) that sleep at 0% CPU until a matching offer arrives.",
+		Description: "Create, list, live-steer, or cancel durable StandingOrders (Limit-Orders for Knowledge) that sleep at 0% CPU until a matching offer arrives.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in WatchKnowledgeInput) (*mcp.CallToolResult, any, error) {
 		res, err := tb.ExecWatchKnowledge(ctx, in)
 		if err != nil {

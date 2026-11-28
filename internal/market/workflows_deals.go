@@ -3,6 +3,7 @@ package market
 import (
 	"encoding/json"
 	"errors"
+	"log"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -25,8 +26,12 @@ func (e *Engine) clearPendingPayment(dealID string) {
 		existing.PaymentDerivPrefix = ""
 		existing.PaymentDerivSuffix = ""
 		existing.PaymentSenderKey = ""
-		if ok, casErr := e.mem.DB().UpdateDealCAS(existing); casErr == nil && ok {
+		ok, casErr := e.mem.DB().UpdateDealCAS(existing)
+		if casErr == nil && ok {
 			return
+		}
+		if attempt == 1 {
+			log.Printf("market: clearPendingPayment %s failed (ok=%v err=%v)", dealID, ok, casErr)
 		}
 	}
 }
@@ -175,10 +180,6 @@ func (e *Engine) persistDealRecordChecked(rec store.DealRecord) error {
 	}
 	e.publishDealEvent(rec.DealID, rec.Status)
 	return nil
-}
-
-func (e *Engine) persistDealRecord(rec store.DealRecord) {
-	_ = e.persistDealRecordChecked(rec)
 }
 
 func (e *Engine) publishDealEvent(dealID, status string) {

@@ -13,6 +13,9 @@ import (
 	"github.com/lightwebinc/bcommon/chirp"
 )
 
+// ErrChirpObjectMissing is returned when a referenced CHIRP object is unavailable in the store.
+var ErrChirpObjectMissing = chirp.ErrMissing
+
 // ObjectStore is a content-addressed CHIRP (BRC-167) store compatible with lightwebinc/bstore.
 type ObjectStore interface {
 	PutObject(hash [32]byte, data []byte) error
@@ -249,8 +252,14 @@ func DeleteChirp(store ObjectStore, url string) ([][32]byte, error) {
 		}
 	}
 	if del, ok := store.(ObjectDeleter); ok {
+		var delErrs []error
 		for _, h := range hashes {
-			_ = del.DeleteObject(h)
+			if dErr := del.DeleteObject(h); dErr != nil {
+				delErrs = append(delErrs, fmt.Errorf("chirp: delete object %x: %w", h[:8], dErr))
+			}
+		}
+		if len(delErrs) > 0 {
+			return hashes, errors.Join(delErrs...)
 		}
 	}
 	return hashes, nil

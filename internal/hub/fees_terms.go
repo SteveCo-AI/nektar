@@ -272,6 +272,8 @@ func (n *Node) OnFeePaymentMined(txid string, height uint32) error {
 // OnFeePaymentLost records an unsettleable fast fee payment and permanently flags its payer
 // (forcing all future payments from that pubkey onto confirmation hold).
 func (n *Node) OnFeePaymentLost(txid, payerPub, reason string) error {
-	_ = n.store.MarkFeeLost(txid)
-	return n.store.FlagPayer(payerPub, txid, reason)
+	return errors.Join(
+		n.store.MarkFeeLost(txid),
+		n.store.FlagPayer(payerPub, txid, reason),
+	)
 }

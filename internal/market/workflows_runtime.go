@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/cschleiden/go-workflows/workflow"
+
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
+	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
 const (
@@ -35,7 +39,7 @@ func (a *workflowActivities) CustodyReserve(ctx context.Context, in CustodyReser
 	}
 	kill, maxDeal, maxDay, _, _, _, _ := e.policy.Snapshot()
 	if kill {
-		return CustodyReserveResult{Approved: false, Reason: "market: operator kill switch is engaged"}, nil
+		return CustodyReserveResult{Approved: false, KillSwitch: true, Reason: "market: operator kill switch is engaged"}, nil
 	}
 	if !in.BypassPolicy {
 		if err := e.policy.CanSpendForDomains(in.SellerPub, in.Domains, 0); err != nil {
@@ -43,7 +47,7 @@ func (a *workflowActivities) CustodyReserve(ctx context.Context, in CustodyReser
 		}
 	} else {
 		// Even on operator override, explicitly blocked sellers stay blocked!
-		if err := e.policy.CanSpend(in.SellerPub, 0); err != nil && strings.Contains(err.Error(), "blocked") {
+		if err := e.policy.CanSpend(in.SellerPub, 0); errors.Is(err, spendpolicy.ErrSellerBlocked) {
 			return CustodyReserveResult{Approved: false, Reason: err.Error()}, nil
 		}
 		// STATE-7 fix: bind override ceiling strictly to ApprovedCapSats (never ^uint64(0) infinite!).
@@ -313,7 +317,7 @@ func (e *Engine) TriggerAnchorCadenceLocal(ctx context.Context, shard string, in
 	a, aErr := e.mem.AnchorShard(ctx, shard)
 	if aErr != nil {
 		msg := aErr.Error()
-		if strings.Contains(msg, "insufficient") || strings.Contains(msg, "spendguard") || strings.Contains(msg, "no spendable") {
+		if errors.Is(aErr, nwallet.ErrInsufficient) || errors.Is(aErr, nwallet.ErrSpendRejected) || strings.Contains(msg, "spendguard") {
 			st.LastRunAt = now
 			st.DeferredReason = msg
 			if intervalSec > 0 {
@@ -341,15 +345,20 @@ func (e *Engine) TriggerAnchorCadenceLocal(ctx context.Context, shard string, in
 			st.NextSlot = 0
 		}
 	}
-	_ = e.mem.DB().SetJSON(anchorCadenceKVPrefix+shard, st)
+	if sErr := e.mem.DB().SetJSON(anchorCadenceKVPrefix+shard, st); sErr != nil {
+		e.cadenceMu.Unlock()
+		return nil, sErr
+	}
 	e.cadenceMu.Unlock()
 
 	if a != nil && a.TxID != "" {
-		_, _ = e.EmitTxEventLocal(ctx, a.TxID, TxEventInput{
+		if _, eErr := e.EmitTxEventLocal(ctx, a.TxID, TxEventInput{
 			Kind:       "broadcast",
 			Shard:      shard,
 			ObservedAt: now,
-		})
+		}); eErr != nil {
+			log.Printf("market: emit anchor broadcast tx event %s: %v", a.TxID, eErr)
+		}
 	}
 	return &st, nil
 }
@@ -359,7 +368,9 @@ func (e *Engine) saveAnchorCadenceState(st AnchorCadenceState) {
 		return
 	}
 	e.cadenceMu.Lock()
-	_ = e.mem.DB().SetJSON(anchorCadenceKVPrefix+st.Shard, st)
+	if sErr := e.mem.DB().SetJSON(anchorCadenceKVPrefix+st.Shard, st); sErr != nil {
+		log.Printf("market: save anchor cadence state %s: %v", st.Shard, sErr)
+	}
 	e.cadenceMu.Unlock()
 }
 

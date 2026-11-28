@@ -307,11 +307,16 @@ func (tb *Toolbox) ExecFund(ctx context.Context, in FundToolInput) (map[string]a
 	}
 
 	var syncedAdded, syncedProved, upgradedAnchors int
+	var refreshAnchorsErr string
 	if in.Sync {
 		if rep, sErr := ch.SyncFull(ctx); sErr == nil {
 			syncedAdded, syncedProved = rep.AddedOutputs, rep.ProvedTxs
 		}
-		upgradedAnchors, _ = tb.mem.RefreshAnchorProofs(ctx)
+		var rErr error
+		upgradedAnchors, rErr = tb.mem.RefreshAnchorProofs(ctx)
+		if rErr != nil {
+			refreshAnchorsErr = rErr.Error()
+		}
 	}
 	bal, _ := ch.Balance(ctx)
 	spentToday, maxDay, maxFee, txCount := ch.SpendGuard().Stats()
@@ -338,6 +343,9 @@ func (tb *Toolbox) ExecFund(ctx context.Context, in FundToolInput) (map[string]a
 			"maxFee":     maxFee,
 			"txCount":    txCount,
 		},
+	}
+	if refreshAnchorsErr != "" {
+		out["refreshAnchorProofsError"] = refreshAnchorsErr
 	}
 	if importRes != nil {
 		out["imported"] = importRes

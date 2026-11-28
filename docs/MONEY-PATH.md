@@ -1,5 +1,8 @@
 # Money path
 
+> [!WARNING]
+> **Historical v0.1-TS documentation**: File paths and gates below reference the pre-Go TypeScript monorepo (`packages/chain`, `tools/check-arch.mjs`). In the current pure-Go v0.1 codebase, the money path lives in `internal/wallet`, `internal/chain`, `internal/market`, and `.github/workflows/ci.yml` — see [AGENTS.md](../AGENTS.md).
+
 How sats move through nektar: one coin-state owner, one transaction-status
 answer, and a small set of lifecycle verbs every funded spend routes through.
 This document is the contract — the gates in `tools/check-arch.mjs` enforce

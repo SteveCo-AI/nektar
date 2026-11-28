@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -427,7 +428,7 @@ func (a *App) postProxyTurn(parentCtx context.Context, provider, shard, userProm
 				saved = inTok * 2
 			}
 		}
-		_ = a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+		if rErr := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 			Kind:        "proxy_usage",
 			TokensIn:    inTok,
 			TokensOut:   outTok,
@@ -435,7 +436,9 @@ func (a *App) postProxyTurn(parentCtx context.Context, provider, shard, userProm
 			Shard:       shard,
 			Provider:    provider,
 			CreatedAt:   time.Now().Unix(),
-		})
+		}); rErr != nil {
+			log.Printf("server proxy: record economics event: %v", rErr)
+		}
 	}
 	if assistantText == "" {
 		return
@@ -445,7 +448,9 @@ func (a *App) postProxyTurn(parentCtx context.Context, provider, shard, userProm
 
 	// Async receipt verification telemetry for any nektarr1.* tokens emitted by the model.
 	for _, tok := range proxyReceiptRe.FindAllString(assistantText, 3) {
-		_, _ = a.mem.VerifyReceipt(ctx, tok)
+		if _, vErr := a.mem.VerifyReceipt(ctx, tok); vErr != nil {
+			log.Printf("server proxy: verify receipt telemetry warning: %v", vErr)
+		}
 	}
 
 	if captureOn {
@@ -458,14 +463,16 @@ func (a *App) postProxyTurn(parentCtx context.Context, provider, shard, userProm
 			summary = "Q: " + shortStr(userPrompt, 300) + "\nA: " + shortStr(assistantText, 1200)
 		}
 		proxyPrincipal := policy.Principal{Type: "Agent", ID: "llm-proxy", Level: 0}
-		_, _ = a.mem.Remember(ctx, memory.RememberInput{
+		if _, rErr := a.mem.Remember(ctx, memory.RememberInput{
 			Shard:     targetShard,
 			Text:      summary,
 			Source:    "proxy:" + provider,
 			Class:     "capture",
 			Principal: &proxyPrincipal,
 			Tainted:   true,
-		})
+		}); rErr != nil {
+			log.Printf("server proxy: capture remember shard=%s: %v", targetShard, rErr)
+		}
 	}
 }
 

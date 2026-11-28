@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"time"
@@ -154,7 +155,9 @@ func (s *Service) CommitDomainOntology(ctx context.Context, repoName string, raw
 
 	reg := s.loadOntologyRegistry()
 	reg[compiled.ID] = *info
-	_ = s.db.SetJSON(ontologyRegistryKVKey, reg)
+	if err := s.db.SetJSON(ontologyRegistryKVKey, reg); err != nil {
+		return nil, nil, fmt.Errorf("memory: persist ontology registry: %w", err)
+	}
 	return info, compiled, nil
 }
 
@@ -279,7 +282,9 @@ func (s *Service) LoadDomainOntology(ctx context.Context, nameOrID string) (*jev
 		}
 		if compiled, info, err := s.readOntologyFromRepo(ctx, cand); err == nil {
 			reg[compiled.ID] = *info
-			_ = s.db.SetJSON(ontologyRegistryKVKey, reg)
+			if sErr := s.db.SetJSON(ontologyRegistryKVKey, reg); sErr != nil {
+				log.Printf("memory: backfill ontology registry KV for %q: %v", compiled.ID, sErr)
+			}
 			return compiled, info, nil
 		}
 	}
@@ -294,7 +299,9 @@ func (s *Service) LoadDomainOntology(ctx context.Context, nameOrID string) (*jev
 			}
 			reg[compiled.ID] = *info
 			if strings.EqualFold(compiled.ID, lower) || strings.EqualFold(compiled.Ontology.Name, key) {
-				_ = s.db.SetJSON(ontologyRegistryKVKey, reg)
+				if sErr := s.db.SetJSON(ontologyRegistryKVKey, reg); sErr != nil {
+					log.Printf("memory: backfill ontology registry KV for %q: %v", compiled.ID, sErr)
+				}
 				return compiled, info, nil
 			}
 		}
@@ -419,7 +426,9 @@ func (s *Service) CommitBridgeManifest(ctx context.Context, bridgeRepo string, m
 	}
 	reg := s.loadBridgeRegistry()
 	reg[cp.BridgeID] = *info
-	_ = s.db.SetJSON(bridgeRegistryKVKey, reg)
+	if err := s.db.SetJSON(bridgeRegistryKVKey, reg); err != nil {
+		return nil, fmt.Errorf("memory: persist bridge registry: %w", err)
+	}
 	return info, nil
 }
 
@@ -677,12 +686,15 @@ func (s *Service) ReviewKnowledgeEdge(ctx context.Context, shard string, seq int
 	if !ok {
 		return nil, fmt.Errorf("memory: cannot open source fragment %s#%d plaintext for verbatim quote verification", shard, seq)
 	}
-	existingRows, _ := s.db.ListKnowledgeEdges(store.KnowledgeEdgeFilter{
+	existingRows, listErr := s.db.ListKnowledgeEdges(store.KnowledgeEdgeFilter{
 		Shard:      shard,
 		OntologyID: compiled.ID,
 		Status:     "accepted",
 		Limit:      2000,
 	})
+	if listErr != nil {
+		return nil, fmt.Errorf("memory: list accepted knowledge edges for review gate: %w", listErr)
+	}
 	var existing []reasoning.Triple
 	for _, er := range existingRows {
 		if er.Shard == shard && er.Seq == seq && strings.EqualFold(er.TripleHash, tripleHash) {

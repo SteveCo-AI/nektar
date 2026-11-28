@@ -128,10 +128,10 @@ func (p *hubInterestPolicy) Identify(src netip.AddrPort) (string, bool) {
 	return "", false
 }
 
-func (p *hubInterestPolicy) Scope(string) *interest.Scope                      { return nil }
-func (p *hubInterestPolicy) Bound(string, interest.TopicID) interest.Bound     { return interest.BoundFree }
-func (p *hubInterestPolicy) Quota(string) int                                  { return -1 }
-func (p *hubInterestPolicy) Note(string, interest.TopicID) interest.Status     { return interest.StatusOK }
+func (p *hubInterestPolicy) Scope(string) *interest.Scope                               { return nil }
+func (p *hubInterestPolicy) Bound(string, interest.TopicID) interest.Bound              { return interest.BoundFree }
+func (p *hubInterestPolicy) Quota(string) int                                           { return -1 }
+func (p *hubInterestPolicy) Note(string, interest.TopicID) interest.Status              { return interest.StatusOK }
 func (p *hubInterestPolicy) Notes(string, func(interest.TopicID, interest.Status) bool) {}
 func (p *hubInterestPolicy) Honor(_ string, src netip.AddrPort, _ interest.TopicID, d interest.Delivery) interest.Status {
 	if d.Kind != interest.DeliverUnicast || d.Encoding != interest.EncodeRecords || d.Port == 0 {
@@ -515,6 +515,3 @@ func (s *Subscriber) Close() error {
 
 // NewEmbeddedRelay constructs a multi-hop BRC-223 `interest-relay/relay.Relay` so edge gateways can
 // aggregate downstream interest and distribute BRC-149 lanes without external binaries.
-func NewEmbeddedRelay(cfg relay.Config) (*relay.Relay, error) {
-	return relay.New(cfg)
-}

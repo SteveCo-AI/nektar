@@ -2,9 +2,9 @@ package hub
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -75,14 +75,11 @@ func (n *Node) handlePlanePublish(w http.ResponseWriter, r *http.Request) {
 	steak, err := n.submitInternal(r.Context(), beef, topics, false)
 	if err != nil {
 		if collectedTxID != "" {
-			_ = n.store.ReleaseFeeClaim(collectedTxID)
+			if rErr := n.store.ReleaseFeeClaim(collectedTxID); rErr != nil {
+				log.Printf("hub: ReleaseFeeClaim failed txid=%s: %v", collectedTxID, rErr)
+			}
 		}
-		code := http.StatusBadRequest
-		if strings.Contains(err.Error(), "rate limit") {
-			code = http.StatusTooManyRequests
-		} else if errors.Is(err, ErrHubTransient) || strings.Contains(err.Error(), "tracker unavailable") {
-			code = http.StatusServiceUnavailable
-		}
+		code := hubSubmitHTTPStatus(err)
 		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}

@@ -336,18 +336,6 @@ const fragmentSelectCols = `shard, seq, hdp, leaf, COALESCE(prev_leaf, ''), COAL
 		       COALESCE(content_sha256, ''), COALESCE(mpe_root, ''), COALESCE(commit_hash, ''), COALESCE(transition_hash, ''), COALESCE(blob_hash, ''),
 		       COALESCE(distilled, 0), COALESCE(ontology_id, ''), triples_json`
 
-func (d *DB) getByHDP(shard, hdp string) (FragmentRecord, error) {
-	rdb, release := d.rdb()
-	defer release()
-	row := rdb.QueryRow(`SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND hdp = ?`, shard, hdp)
-	r, err := scanFragment(row)
-	if err != nil {
-		return r, err
-	}
-	hydrateFragment(rdb, &r)
-	return r, nil
-}
-
 // GetFragment fetches a single fragment by (shard, seq).
 func (d *DB) GetFragment(shard string, seq int64) (FragmentRecord, error) {
 	rdb, release := d.rdb()

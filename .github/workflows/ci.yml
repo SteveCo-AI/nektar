@@ -53,6 +53,13 @@ jobs:
             echo "$bad_http"
             exit 1
           fi
+          # 5. Verify no silent `_ =` error discards on durable state/money mutations in production Go code.
+          bad_discard="$(grep -rnE '(_[[:space:]]*,[[:space:]]*)?_[[:space:]]*:?=[[:space:]]*[^/]*\.(Mark|Record|Fulfill|Settle|Reconcile|Anchor|Commit|Persist|Save|DeletePending|UpdateObligation|UpdateDeal|SetFedCursor|Upsert)[A-Za-z0-9_]*\(' internal/ cmd/ --include='*.go' --exclude='*_test.go' | grep -v 'CommitObject(' || true)"
+          if [ -n "$bad_discard" ]; then
+            echo "ERROR: silent error discard on durable mutation found in production code:"
+            echo "$bad_discard"
+            exit 1
+          fi
       - name: unit & integration tests (race detector)
         run: go test -race -v ./...
       - name: static cross-compile smoke (CGO_ENABLED=0)

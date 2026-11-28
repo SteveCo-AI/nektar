@@ -170,7 +170,9 @@ func (e *Engine) Sweep(ctx context.Context, args SweepArgs) (*SweepResult, error
 		}
 		if sErr != nil {
 			if pendingID > 0 && isDefinitePreBroadcastSweepErr(sErr) {
-				_ = e.DeletePendingBRC29(ctx, pendingID)
+				if dErr := e.DeletePendingBRC29(ctx, pendingID); dErr != nil {
+					e.logf("wallet: sweep delete pending BRC-29 %d: %v", pendingID, dErr)
+				}
 			}
 			return out, sErr
 		}
@@ -229,7 +231,9 @@ func (e *Engine) Sweep(ctx context.Context, args SweepArgs) (*SweepResult, error
 		}, e.cfg.Originator)
 		if cErr != nil {
 			if pendingID > 0 && isDefinitePreBroadcastSweepErr(cErr) {
-				_ = e.DeletePendingBRC29(ctx, pendingID)
+				if dErr := e.DeletePendingBRC29(ctx, pendingID); dErr != nil {
+					e.logf("wallet: sweep delete pending BRC-29 %d: %v", pendingID, dErr)
+				}
 			}
 			return out, fmt.Errorf("wallet: sweep default basket: %w", cErr)
 		}

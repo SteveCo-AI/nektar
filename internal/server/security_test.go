@@ -97,7 +97,7 @@ func TestSecurityBoundariesAuthCSRFPaywallProxyAndLeakage(t *testing.T) {
 		ToolPrices:       map[string]uint64{"remember": 100},
 		OpenAIUpstream:   mockLLM.URL,
 		ExposeWalletWire: true,
-		RestateAdminURL:  "http://127.0.0.1:9070",
+		WorkflowAdminURL: "http://127.0.0.1:9070",
 	})
 	if err != nil {
 		t.Fatal(err)

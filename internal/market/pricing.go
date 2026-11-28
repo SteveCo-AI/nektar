@@ -21,10 +21,10 @@ const (
 	DefaultEstimatedReasoningTokens uint64 = 8000
 
 	// Dynamic pricing bounds and step rates (integer basis points).
-	DefaultPriceRatchetUpBP   int64 = 1000 // +10% on demand hit
-	DefaultPriceDecayDownBP   int64 = 1000 // -10% on idle window without hits
+	DefaultPriceRatchetUpBP    int64 = 1000 // +10% on demand hit
+	DefaultPriceDecayDownBP    int64 = 1000 // -10% on idle window without hits
 	DefaultMaxCollabDiscountBP int64 = 1500 // up to -15% discount for priority buyers (high r_collab)
-	DefaultDecayIntervalSec   int64 = 86400
+	DefaultDecayIntervalSec    int64 = 86400
 )
 
 // TokenCounter estimates or counts LLM tokens for a text string.
@@ -177,47 +177,11 @@ func ComputeAutoBidSats(in ArbitrageBidInput) ArbitrageBidResult {
 }
 
 // GradeWeightBP returns the deterministic integer-bps quality multiplier for an NMU-1 Grade.
-func GradeWeightBP(g nmu.Grade) int64 {
-	switch nmu.NormalizeGrade(string(g)) {
-	case nmu.GradeS:
-		return 10000
-	case nmu.GradeA:
-		return 9000
-	case nmu.GradeB:
-		return 7500
-	default:
-		return 5000
-	}
-}
 
 // RightsMultiplierBP returns the deterministic integer-bps pricing multiplier for NMU-1 UsageRights.
-func RightsMultiplierBP(r nmu.UsageRights) int64 {
-	if nmu.EffectiveRights(r) == nmu.RightsDistillResellable {
-		return 12500
-	}
-	return 10000
-}
 
 // FreshnessDecayBP returns a deterministic integer-bps value factor [0..10000] based on NMU-1 freshness.
 // Expired units return 0; ephemeral units decay smoothly as they approach ValidUntilUnix over a 7-day window.
-func FreshnessDecayBP(fc nmu.FreshnessClass, validUntilUnix, nowUnix int64) int64 {
-	if nmu.IsExpired(fc, validUntilUnix, nowUnix) {
-		return 0
-	}
-	if nmu.NormalizeFreshness(string(fc)) == nmu.FreshnessEphemeral && validUntilUnix > 0 && nowUnix > 0 {
-		remaining := validUntilUnix - nowUnix
-		const fullWindow int64 = 7 * 86400
-		if remaining >= fullWindow {
-			return 10000
-		}
-		bp := (remaining * 10000) / fullWindow
-		if bp < 2000 {
-			return 2000
-		}
-		return bp
-	}
-	return 10000
-}
 
 // UnitArbitrageBidInput extends ArbitrageBidInput with NMU-1 grade, rights, freshness, and expected unit count.
 type UnitArbitrageBidInput struct {

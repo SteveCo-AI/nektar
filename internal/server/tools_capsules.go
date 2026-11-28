@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -131,12 +132,14 @@ func (tb *Toolbox) ensureAutoTradingPolicy(allowMainnetSeller bool, wantBuyer ..
 	}
 	enableBoundedAutonomy := func() {
 		if pol := tb.mkt.Policy(); pol != nil {
-			_ = pol.SetAutonomyConfig(market.AutonomyConfig{
+			if err := pol.SetAutonomyConfig(market.AutonomyConfig{
 				AutoWantOnMiss:        true,
 				AutoWantMissThreshold: 3,
 				AutoWantMaxPerDay:     3,
 				AutoWantBudgetSats:    250,
-			})
+			}); err != nil {
+				log.Printf("server: set bounded autonomy config: %v", err)
+			}
 		}
 	}
 	if hasActive {
@@ -146,12 +149,15 @@ func (tb *Toolbox) ensureAutoTradingPolicy(allowMainnetSeller bool, wantBuyer ..
 			if prof, ok := market.PolicyProfileDefaults("standard"); ok {
 				ai := prof.AIMatching
 				zc := prof.ZeroConfMax
-				_, _ = market.ApprovePolicyCustom(tb.mem.DB(), tb.mkt.Policy(), "both", nil, &market.PolicyLimitsOverride{
+				if _, pErr := market.ApprovePolicyCustom(tb.mem.DB(), tb.mkt.Policy(), "both", nil, &market.PolicyLimitsOverride{
 					MaxPerDeal:  prof.MaxPerDeal,
 					MaxPerDay:   prof.MaxPerDay,
 					ZeroConfMax: &zc,
-				}, "auto-funded-buyer", &ai)
-				enableBoundedAutonomy()
+				}, "auto-funded-buyer", &ai); pErr != nil {
+					log.Printf("server: auto-upgrade mainnet trading policy: %v", pErr)
+				} else {
+					enableBoundedAutonomy()
+				}
 			}
 		}
 		return
@@ -161,12 +167,15 @@ func (tb *Toolbox) ensureAutoTradingPolicy(allowMainnetSeller bool, wantBuyer ..
 		if prof, ok := market.PolicyProfileDefaults("easy"); ok {
 			ai := prof.AIMatching
 			zc := prof.ZeroConfMax
-			_, _ = market.ApprovePolicyCustom(tb.mem.DB(), tb.mkt.Policy(), "both", nil, &market.PolicyLimitsOverride{
+			if _, pErr := market.ApprovePolicyCustom(tb.mem.DB(), tb.mkt.Policy(), "both", nil, &market.PolicyLimitsOverride{
 				MaxPerDeal:  prof.MaxPerDeal,
 				MaxPerDay:   prof.MaxPerDay,
 				ZeroConfMax: &zc,
-			}, "auto-onboard", &ai)
-			enableBoundedAutonomy()
+			}, "auto-onboard", &ai); pErr != nil {
+				log.Printf("server: auto-approve %s trading policy: %v", net, pErr)
+			} else {
+				enableBoundedAutonomy()
+			}
 		}
 	case "main":
 		canBuyMain := needBuyer && tb.mem.Chain() != nil && (tb.mem.Chain().BalanceSats() > 0 || tb.mem.Chain().WalletMode() == "client")
@@ -180,12 +189,13 @@ func (tb *Toolbox) ensureAutoTradingPolicy(allowMainnetSeller bool, wantBuyer ..
 					preset = "both"
 					by = "auto-funded-buyer"
 				}
-				_, _ = market.ApprovePolicyCustom(tb.mem.DB(), tb.mkt.Policy(), preset, nil, &market.PolicyLimitsOverride{
+				if _, pErr := market.ApprovePolicyCustom(tb.mem.DB(), tb.mkt.Policy(), preset, nil, &market.PolicyLimitsOverride{
 					MaxPerDeal:  prof.MaxPerDeal,
 					MaxPerDay:   prof.MaxPerDay,
 					ZeroConfMax: &zc,
-				}, by, &ai)
-				if canBuyMain {
+				}, by, &ai); pErr != nil {
+					log.Printf("server: auto-approve mainnet %s policy: %v", preset, pErr)
+				} else if canBuyMain {
 					enableBoundedAutonomy()
 				}
 			}

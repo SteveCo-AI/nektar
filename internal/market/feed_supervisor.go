@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -160,8 +161,12 @@ func (s *SubscriptionSupervisor) Start(ctx context.Context) error {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				_, _ = s.mem.DB().DeactivateExpiredSubscriptions(time.Now().Unix())
-				_ = s.Reload(runCtx)
+				if _, dErr := s.mem.DB().DeactivateExpiredSubscriptions(time.Now().Unix()); dErr != nil && runCtx.Err() == nil {
+					log.Printf("market: feed supervisor expire subscriptions: %v", dErr)
+				}
+				if rErr := s.Reload(runCtx); rErr != nil && runCtx.Err() == nil {
+					log.Printf("market: feed supervisor reload: %v", rErr)
+				}
 			}
 		}
 	}()
@@ -204,7 +209,9 @@ func (s *SubscriptionSupervisor) Reload(ctx context.Context) error {
 		return nil
 	}
 	now := time.Now().Unix()
-	_, _ = s.mem.DB().DeactivateExpiredSubscriptions(now)
+	if _, dErr := s.mem.DB().DeactivateExpiredSubscriptions(now); dErr != nil {
+		return dErr
+	}
 	subs, err := s.mem.DB().ListActiveBuyerSubscriptions(now)
 	if err != nil {
 		return err
@@ -437,7 +444,9 @@ func (s *SubscriptionSupervisor) SubscribePeer(ctx context.Context, req Subscrib
 	if s.engine.Policy() != nil {
 		s.engine.Policy().RecordSpend(out.PaidSats)
 	} else {
-		_, _ = s.mem.DB().AddDailySpend("market_daily_spend", out.PaidSats)
+		if _, sErr := s.mem.DB().AddDailySpend("market_daily_spend", out.PaidSats); sErr != nil {
+			log.Printf("market: record subscription spend failed: %v", sErr)
+		}
 	}
 	if w := s.watchdog(); w != nil {
 		w.RecordSpendOutcome(nil)
@@ -473,7 +482,9 @@ func (w *gradeSFeedWorker) Serve(ctx context.Context) error {
 	}
 	if latest == nil || !latest.Active || latest.Slashed || (latest.ExpiresAt > 0 && time.Now().Unix() >= latest.ExpiresAt) {
 		if latest != nil && latest.Active && latest.ExpiresAt > 0 && time.Now().Unix() >= latest.ExpiresAt {
-			_ = db.RevokeShardSubscription(latest.SubID)
+			if rErr := db.RevokeShardSubscription(latest.SubID); rErr != nil {
+				log.Printf("market: revoke expired subscription %s: %v", latest.SubID, rErr)
+			}
 		}
 		w.parent.removeEntry(w.sub.SubID)
 		return suture.ErrDoNotRestart
@@ -510,7 +521,9 @@ func (w *gradeSFeedWorker) Serve(ctx context.Context) error {
 			return w.handleEvent(ctx, sub, targetShard, evName, raw)
 		},
 		OnSeqAdvance: func(seq int64) {
-			_ = db.UpdateSubscriptionCursor(sub.SubID, seq, time.Now().Unix())
+			if uErr := db.UpdateSubscriptionCursor(sub.SubID, seq, time.Now().Unix()); uErr != nil {
+				log.Printf("market: update subscription cursor %s seq=%d: %v", sub.SubID, seq, uErr)
+			}
 		},
 		CanSlash: func() bool {
 			if wd := w.parent.watchdog(); wd != nil && wd.AllowAutonomousSpend() != nil {
@@ -520,7 +533,9 @@ func (w *gradeSFeedWorker) Serve(ctx context.Context) error {
 		},
 		OnSlash: func(sellerPub, reason string) {
 			w.parent.slashesTotal.Add(1)
-			_ = db.MarkSubscriptionSlashed(sub.SubID)
+			if sErr := db.MarkSubscriptionSlashed(sub.SubID); sErr != nil {
+				log.Printf("market: mark subscription slashed %s: %v", sub.SubID, sErr)
+			}
 			if wd := w.parent.watchdog(); wd != nil {
 				wd.RecordSlash(sellerPub, reason)
 			}
@@ -536,12 +551,17 @@ func (w *gradeSFeedWorker) Serve(ctx context.Context) error {
 		return ctx.Err()
 	}
 	if errors.Is(runErr, ErrDeadSubscriptionFeed) {
-		_ = db.MarkSubscriptionSlashed(sub.SubID)
+		if sErr := db.MarkSubscriptionSlashed(sub.SubID); sErr != nil {
+			log.Printf("market: mark dead subscription slashed %s: %v", sub.SubID, sErr)
+			return sErr
+		}
 		w.parent.removeEntry(sub.SubID)
 		return suture.ErrDoNotRestart
 	}
 	if runErr == nil || (sub.ExpiresAt > 0 && time.Now().Unix() >= sub.ExpiresAt-5) {
-		_ = db.RevokeShardSubscription(sub.SubID)
+		if rErr := db.RevokeShardSubscription(sub.SubID); rErr != nil {
+			log.Printf("market: revoke completed subscription %s: %v", sub.SubID, rErr)
+		}
 		w.parent.removeEntry(sub.SubID)
 		return suture.ErrDoNotRestart
 	}
@@ -574,11 +594,16 @@ func (w *gradeSFeedWorker) handleEvent(ctx context.Context, sub store.ShardSubsc
 		// Deduplicate across reconnect/restart via persisted sourceSeq -> localSeq mapping.
 		var existingLocalSeq int64
 		if found, _ := db.GetJSON(w.seqMapKey(sub.SubID, ev.Seq), &existingLocalSeq); found && existingLocalSeq > 0 {
-			_ = db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix())
+			if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
+				log.Printf("market: update subscription cursor %s dup seq=%d: %v", sub.SubID, ev.Seq, uErr)
+			}
 			return true
 		}
 		if sr := distill.Scrub(ev.Text); sr.Verdict == distill.ScrubBlocked {
-			_ = db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix())
+			if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
+				log.Printf("market: update subscription cursor %s scrubbed seq=%d: %v", sub.SubID, ev.Seq, uErr)
+				return false
+			}
 			return true
 		}
 		rights := strings.TrimSpace(ev.UsageRights)
@@ -607,8 +632,12 @@ func (w *gradeSFeedWorker) handleEvent(ctx context.Context, sub store.ShardSubsc
 		if err != nil {
 			return false
 		}
-		_ = db.SetJSON(w.seqMapKey(sub.SubID, ev.Seq), res.Seq)
-		_ = db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix())
+		if sErr := db.SetJSON(w.seqMapKey(sub.SubID, ev.Seq), res.Seq); sErr != nil {
+			log.Printf("market: persist seqMap %s seq=%d: %v", sub.SubID, ev.Seq, sErr)
+		}
+		if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
+			log.Printf("market: update subscription cursor %s seq=%d: %v", sub.SubID, ev.Seq, uErr)
+		}
 		w.parent.eventsTotal.Add(1)
 		if w.parent.cfg.OnUpdate != nil {
 			w.parent.cfg.OnUpdate("subscription_fragment", sub.SubID)
@@ -644,7 +673,9 @@ func (w *gradeSFeedWorker) handleEvent(ctx context.Context, sub store.ShardSubsc
 			}
 		}
 		if ev.NewSeq > 0 {
-			_ = db.UpdateSubscriptionCursor(sub.SubID, ev.NewSeq, time.Now().Unix())
+			if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.NewSeq, time.Now().Unix()); uErr != nil {
+				log.Printf("market: update subscription cursor %s supersession seq=%d: %v", sub.SubID, ev.NewSeq, uErr)
+			}
 		}
 		w.parent.eventsTotal.Add(1)
 		if w.parent.cfg.OnUpdate != nil {

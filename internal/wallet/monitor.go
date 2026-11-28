@@ -3,7 +3,6 @@ package wallet
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"sync"
 	"time"
@@ -127,7 +126,9 @@ func (m *Monitor) SyncAll(ctx context.Context) (SyncReport, error) {
 	// Clear go-wallet-toolbox's cached last_block watermark on explicit SyncAll so a prior
 	// transient indexer error cannot poison manual `wallet sync` until the next block mines.
 	if m.engine != nil && m.engine.sqlDB != nil {
-		_, _ = m.engine.sqlDB.ExecContext(ctx, `DELETE FROM bsv_key_values WHERE key = 'synchronize_tx_statuses_last_block'`)
+		if _, kvErr := m.engine.sqlDB.ExecContext(ctx, `DELETE FROM bsv_key_values WHERE key = 'synchronize_tx_statuses_last_block'`); kvErr != nil {
+			m.engine.logf("wallet monitor: clear synchronize_tx_statuses_last_block: %v", kvErr)
+		}
 	}
 	if n, err := m.CheckForProofs(ctx); err != nil && firstErr == nil {
 		firstErr = err
@@ -234,20 +235,10 @@ func (m *Monitor) CheckForProofs(ctx context.Context) (int, error) {
 	// which previously caused an O(N_unproven) status stampede every 30s).
 	if err != nil {
 		if m.engine.sqlDB != nil {
-			_, _ = m.engine.sqlDB.ExecContext(ctx, `DELETE FROM bsv_key_values WHERE key = 'synchronize_tx_statuses_last_block'`)
+			if _, kvErr := m.engine.sqlDB.ExecContext(ctx, `DELETE FROM bsv_key_values WHERE key = 'synchronize_tx_statuses_last_block'`); kvErr != nil {
+				m.engine.logf("wallet monitor: clear synchronize_tx_statuses_last_block: %v", kvErr)
+			}
 		}
 	}
 	return proved, err
-}
-
-func (m *Monitor) hasUnprovenTxs(ctx context.Context) bool {
-	if m.engine == nil || m.engine.readDB == nil || m.engine.tables.transactions == "" {
-		return false
-	}
-	var count int
-	_ = m.engine.readDB.QueryRowContext(ctx,
-		fmt.Sprintf(`SELECT COUNT(1) FROM "%s" WHERE user_id = ? AND status = 'unproven' AND deleted_at IS NULL`, m.engine.tables.transactions),
-		m.engine.userID,
-	).Scan(&count)
-	return count > 0
 }

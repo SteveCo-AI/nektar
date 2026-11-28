@@ -90,11 +90,13 @@ func initEmbeddedHub(
 			if prof, ok := market.PolicyProfileDefaults("standard"); ok {
 				ai := prof.AIMatching
 				zc := prof.ZeroConfMax
-				_, _ = market.ApprovePolicyCustom(rt.mem.DB(), rt.mkt.Policy(), "seller", nil, &market.PolicyLimitsOverride{
+				if _, pErr := market.ApprovePolicyCustom(rt.mem.DB(), rt.mkt.Policy(), "seller", nil, &market.PolicyLimitsOverride{
 					MaxPerDeal:  prof.MaxPerDeal,
 					MaxPerDay:   prof.MaxPerDay,
 					ZeroConfMax: &zc,
-				}, "hub-seller", &ai)
+				}, "hub-seller", &ai); pErr != nil {
+					log.Printf("hub default seller policy warning: %v", pErr)
+				}
 			}
 		}
 	}
@@ -212,43 +214,51 @@ func wireChainCallbacks(ctx context.Context, rt *runtimeBundle, broker *market.B
 		broker.OnPaymentTxMined(mCtx, txid, height, mp)
 		broker.OnTipAdvanced(mCtx, height)
 		if hubNode != nil {
-			_ = hubNode.OnBountyPayoutMined(txid)
-			_ = hubNode.OnFeePaymentMined(txid, height)
+			if bErr := hubNode.OnBountyPayoutMined(txid); bErr != nil {
+				log.Printf("serve: hub OnBountyPayoutMined %s: %v", txid, bErr)
+			}
+			if fErr := hubNode.OnFeePaymentMined(txid, height); fErr != nil {
+				log.Printf("serve: hub OnFeePaymentMined %s: %v", txid, fErr)
+			}
 		}
 	})
 	rt.mem.Chain().OnReorg(func(forkHeight uint32, _ []string) {
 		rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		_, _ = rt.mem.HandleReorg(forkHeight)
+		if _, rErr := rt.mem.HandleReorg(forkHeight); rErr != nil {
+			log.Printf("serve: mem HandleReorg height=%d: %v", forkHeight, rErr)
+		}
 		if rt.disc != nil {
 			rt.disc.CarrierTree(nil).HandleReorg(forkHeight)
 		}
 		broker.HandleReorg(rCtx, forkHeight)
 		if hubNode != nil {
-			_ = hubNode.HandleReorg(rCtx, forkHeight)
+			if rErr := hubNode.HandleReorg(rCtx, forkHeight); rErr != nil {
+				log.Printf("serve: hub HandleReorg height=%d: %v", forkHeight, rErr)
+			}
 		}
 	})
 }
 
-func attachRestateClient(
+func attachWorkflowClient(
 	ctx context.Context,
 	rt *runtimeBundle,
 	broker *market.Broker,
 	app *server.App,
-	restateClient *market.RestateClient,
-	restateAdminDisplay string,
-	restateAliveFn func() bool,
+	wfClient *market.WorkflowClient,
+	wfAdminDisplay string,
+	wfAliveFn func() bool,
 ) func() {
-	if restateClient == nil {
+	if wfClient == nil {
 		return func() {}
 	}
-	broker.SetRestateClient(restateClient)
-	if restateAdminDisplay == "" {
-		restateAdminDisplay = "embedded://workflows.sqlite"
+	broker.SetWorkflowClient(wfClient)
+	if wfAdminDisplay == "" {
+		wfAdminDisplay = "embedded://workflows.sqlite"
 	}
-	app.SetRestateClient(restateClient, restateAdminDisplay)
-	if restateAliveFn != nil {
-		app.SetRestateLiveness(restateAliveFn)
+	app.SetWorkflowClient(wfClient, wfAdminDisplay)
+	if wfAliveFn != nil {
+		app.SetWorkflowLiveness(wfAliveFn)
 	}
 
 	hookCtx, cancelHooks := context.WithCancel(ctx)
@@ -323,8 +333,8 @@ func attachRestateClient(
 					return
 				}
 				pCtx, cancel := context.WithTimeout(hCtx, 15*time.Second)
-				_, err := restateClient.TriggerAnchorCadence(pCtx, sh, anchorCadenceSec)
-				st, _ := restateClient.GetAnchorCadenceStatus(pCtx, sh)
+				_, err := wfClient.TriggerAnchorCadence(pCtx, sh, anchorCadenceSec)
+				st, _ := wfClient.GetAnchorCadenceStatus(pCtx, sh)
 				cancel()
 				if err != nil || (st != nil && st.NextSlot > 0) {
 					dirtyMu.Lock()
@@ -368,17 +378,21 @@ func attachRestateClient(
 				return
 			case <-sleepTicker.C:
 				sCtx, cancel := context.WithTimeout(hCtx, 30*time.Second)
-				_, _ = restateClient.TriggerSleepCycleAsync(sCtx, market.SleepCycleInput{
+				if _, sErr := wfClient.TriggerSleepCycleAsync(sCtx, market.SleepCycleInput{
 					IdleThresholdSeconds: market.DefaultSleepIdleSeconds,
 					AutoAnchor:           true,
-				})
+				}); sErr != nil {
+					log.Printf("autonomy sleep cycle warning: %v", sErr)
+				}
 				cancel()
 			case <-earnTicker.C:
 				if rt.mem.Chain().WalletMode() == "embedded" && rt.mem.Chain().BalanceSats() < targetFloat {
 					eCtx, cancel := context.WithTimeout(hCtx, 30*time.Second)
-					_, _ = restateClient.RunMicroEarner(eCtx, market.MicroEarnerInput{
+					if _, eErr := wfClient.RunMicroEarner(eCtx, market.MicroEarnerInput{
 						TargetFloatSats: targetFloat,
-					})
+					}); eErr != nil {
+						log.Printf("autonomy micro-earner warning: %v", eErr)
+					}
 					cancel()
 				}
 			}
@@ -397,10 +411,14 @@ func runPostBootDiscovery(ctx context.Context, rt *runtimeBundle, broker *market
 	// Pre-warm M=16 carrier funding tree stock on live networks so the first Want/Offer never stalls.
 	if rt.disc != nil && rt.mem != nil && rt.mem.Chain() != nil && rt.mem.Chain().Network() != "memory" && rt.mem.Chain().BalanceSats() > 1000 {
 		wCtx, wCancel := context.WithTimeout(ctx, 20*time.Second)
-		_ = rt.disc.CarrierTree(nil).WarmStock(wCtx)
+		if wErr := rt.disc.CarrierTree(nil).WarmStock(wCtx); wErr != nil {
+			log.Printf("discovery carrier tree warm warning: %v", wErr)
+		}
 		wCancel()
 	}
-	_, _ = broker.AnnounceSelf(ctx)
+	if _, aErr := broker.AnnounceSelf(ctx); aErr != nil {
+		log.Printf("broker announce self warning: %v", aErr)
+	}
 	rawSeed := strings.TrimSpace(os.Getenv("NEKTAR_SEED_DOMAINS"))
 	var seedDoms []string
 	if strings.EqualFold(rawSeed, "off") || strings.EqualFold(rawSeed, "none") || rawSeed == "0" {
@@ -437,7 +455,9 @@ func startAnchorProofRefresher(ctx context.Context, mem *memory.Service) func() 
 			case <-rCtx.Done():
 				return
 			case <-ticker.C:
-				_, _ = mem.RefreshAnchorProofs(rCtx)
+				if _, rErr := mem.RefreshAnchorProofs(rCtx); rErr != nil && rCtx.Err() == nil {
+					log.Printf("serve: RefreshAnchorProofs warning: %v", rErr)
+				}
 			}
 		}
 	}()
@@ -470,15 +490,28 @@ func startPeriodicReconciliationFloor(
 			case <-rCtx.Done():
 				return
 			case <-ticker.C:
-				_, _ = rt.mem.ReconcilePendingAnchors(rCtx)
-				_, _ = market.ReconcileObligations(rCtx, rt.mem.DB(), isTxSettled, time.Now().Unix())
+				if nRec, rErr := rt.mem.ReconcilePendingAnchors(rCtx); rErr != nil && rCtx.Err() == nil {
+					log.Printf("reconcile floor: pending anchors warning: %v", rErr)
+				} else if nRec > 0 {
+					log.Printf("reconcile floor: recovered %d pending anchor(s)", nRec)
+				}
+				if rep, oErr := market.ReconcileObligations(rCtx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr != nil && rCtx.Err() == nil {
+					log.Printf("reconcile floor: obligations warning: %v", oErr)
+				} else if rep.Fulfilled > 0 || rep.MarkedOverdue > 0 || rep.RefundsBroadcast > 0 || rep.RefundsSettled > 0 {
+					log.Printf("reconcile floor: obligations fulfilled=%d overdue=%d refundsBroadcast=%d refundsSettled=%d", rep.Fulfilled, rep.MarkedOverdue, rep.RefundsBroadcast, rep.RefundsSettled)
+				}
 				if tip, err := rt.mem.Chain().Height(rCtx); err == nil {
 					rt.mem.Chain().ZeroConfWatch().SweepSettled(tip, rt.mem.Chain().SettleDepth())
 				}
 				if hubNode != nil && hubNode.Store() != nil {
-					if stale, sErr := hubNode.Store().SweepExpiredFastFees(7200); sErr == nil {
+					stale, sErr := hubNode.Store().SweepExpiredFastFees(7200)
+					if sErr != nil {
+						log.Printf("reconcile floor: SweepExpiredFastFees warning: %v", sErr)
+					} else {
 						for _, e := range stale {
-							_ = hubNode.Store().FlagPayer(e.PayerPub, e.TxID, "fast fee payment failed to mine within 2h")
+							if fErr := hubNode.Store().FlagPayer(e.PayerPub, e.TxID, "fast fee payment failed to mine within 2h"); fErr != nil {
+								log.Printf("reconcile floor: flag payer %s tx=%s: %v", e.PayerPub, e.TxID, fErr)
+							}
 						}
 					}
 				}

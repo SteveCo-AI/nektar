@@ -112,17 +112,17 @@ func TestRestateClientConcurrencyAndLivenessCheck(t *testing.T) {
 		t.Fatalf("StartWorkflows: %v", err)
 	}
 	defer func() { _ = mkt.CloseWorkflows() }()
-	broker.SetRestateClient(rc)
-	app.SetRestateClient(rc, "embedded://workflows.sqlite")
-	app.SetRestateLiveness(alive.Load)
+	broker.SetWorkflowClient(rc)
+	app.SetWorkflowClient(rc, "embedded://workflows.sqlite")
+	app.SetWorkflowLiveness(alive.Load)
 
-	// Concurrent SetRestateClient + BuildDashboardState + metrics must be race-free.
+	// Concurrent SetWorkflowClient + BuildDashboardState + metrics must be race-free.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 10; i++ {
-			app.SetRestateClient(rc, "embedded://workflows.sqlite")
+			app.SetWorkflowClient(rc, "embedded://workflows.sqlite")
 		}
 	}()
 	go func() {
@@ -133,27 +133,27 @@ func TestRestateClientConcurrencyAndLivenessCheck(t *testing.T) {
 	}()
 	wg.Wait()
 
-	// Alive=true => nektar_restate_attached 1 and doctor restateAttached=true.
+	// Alive=true => nektar_workflows_attached 1 and doctor workflowsAttached=true.
 	rec1 := httptest.NewRecorder()
 	app.Handler().ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/v1/metrics", nil))
-	if !strings.Contains(rec1.Body.String(), "nektar_restate_attached 1\n") {
-		t.Fatalf("expected nektar_restate_attached 1 when alive, got:\n%s", rec1.Body.String())
+	if !strings.Contains(rec1.Body.String(), "nektar_workflows_attached 1\n") {
+		t.Fatalf("expected nektar_workflows_attached 1 when alive, got:\n%s", rec1.Body.String())
 	}
 	doc1 := app.Toolbox().ExecDoctor(ctx)
-	if attached, _ := doc1["restateAttached"].(bool); !attached {
-		t.Fatalf("expected doctor restateAttached=true when alive, got %v", doc1["restateAttached"])
+	if attached, _ := doc1["workflowsAttached"].(bool); !attached {
+		t.Fatalf("expected doctor workflowsAttached=true when alive, got %v", doc1["workflowsAttached"])
 	}
 
-	// Alive=false (supervised restate-server exited unexpectedly) => metric 0 and doctor false.
+	// Alive=false => metric 0 and doctor false.
 	alive.Store(false)
 	rec2 := httptest.NewRecorder()
 	app.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/v1/metrics", nil))
-	if !strings.Contains(rec2.Body.String(), "nektar_restate_attached 0\n") {
-		t.Fatalf("expected nektar_restate_attached 0 after exit, got:\n%s", rec2.Body.String())
+	if !strings.Contains(rec2.Body.String(), "nektar_workflows_attached 0\n") {
+		t.Fatalf("expected nektar_workflows_attached 0 after exit, got:\n%s", rec2.Body.String())
 	}
 	doc2 := app.Toolbox().ExecDoctor(ctx)
-	if attached, _ := doc2["restateAttached"].(bool); attached {
-		t.Fatalf("expected doctor restateAttached=false after exit, got %v", doc2["restateAttached"])
+	if attached, _ := doc2["workflowsAttached"].(bool); attached {
+		t.Fatalf("expected doctor workflowsAttached=false after exit, got %v", doc2["workflowsAttached"])
 	}
 }
 

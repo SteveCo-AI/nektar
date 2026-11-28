@@ -185,7 +185,9 @@ func (s *Store) CancelBountyClaim(bountyID, hdp string) error {
 	}
 	n, _ := res.RowsAffected()
 	if n == 1 {
-		_, _ = tx.Exec(`UPDATE hub_bounties SET filled = CASE WHEN filled > 0 THEN filled - 1 ELSE 0 END WHERE id = ?`, bountyID)
+		if _, err := tx.Exec(`UPDATE hub_bounties SET filled = CASE WHEN filled > 0 THEN filled - 1 ELSE 0 END WHERE id = ?`, bountyID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

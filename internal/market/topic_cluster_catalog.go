@@ -140,14 +140,6 @@ func IsClusterDomain(d string) bool {
 }
 
 // ClusterLabel returns the human-friendly label for a cluster slug or "cluster:<slug>" tag.
-func ClusterLabel(d string) string {
-	slug := strings.ToLower(strings.TrimSpace(d))
-	slug = strings.TrimPrefix(slug, ClusterPrefix)
-	if spec, ok := clusterBySlug[slug]; ok {
-		return spec.Label
-	}
-	return slug
-}
 
 func splitTopicParts(s string) []string {
 	f := func(r rune) bool {

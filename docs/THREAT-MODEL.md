@@ -1,5 +1,8 @@
 # Threat model (SEC-001)
 
+> [!WARNING]
+> **Historical v0.1-TS test references**: Some test/package links below reference pre-Go TypeScript paths (`packages/mcp/test/*.test.ts`, `pnpm-workspace.yaml`). See [AGENTS.md](../AGENTS.md) and `.github/workflows/ci.yml` for the current Go v0.1 hardening suites.
+
 Reviewed: **2026-11-11**. Scope: the Nektar packages, MCP/HTTP interfaces, autonomous memory trades, configured delivery hosts, recovery notes, deal journals, object storage, and chain integrations. STRIDE per component; §5/§13 adversaries from the paper remain relevant: malicious writers, provers, verifiers, network intermediaries, and key thieves.
 
 This document describes implementation boundaries and residual risks. Test references identify relevant regression coverage, not an external audit or a claim that every suite was rerun for this documentation update. The [README](../README.md) describes the product; [PROOFS.md](PROOFS.md) describes proof semantics; [AUTOMATION.md](AUTOMATION.md) describes operating conditions.

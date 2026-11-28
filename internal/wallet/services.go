@@ -27,6 +27,7 @@ type bcommonServices struct {
 	loadTxFromDB            func(ctx context.Context, txid string) *transaction.Transaction
 	loadBeefFromDB          func(ctx context.Context, txid string) (*transaction.Beef, error)
 	onAsyncBroadcastFailure func(txid string)
+	logf                    func(format string, args ...any)
 
 	errMu            sync.Mutex
 	lastErr          map[string]error

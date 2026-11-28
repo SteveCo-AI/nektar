@@ -32,39 +32,27 @@ func (a *App) recordTTFV() {
 }
 
 func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
-	restateAlive := a.restateClient() != nil && a.isRestateAlive()
-	wantRestateLine := "nektar_restate_attached 0\n"
-	if restateAlive {
-		wantRestateLine = "nektar_restate_attached 1\n"
+	workflowsAlive := a.workflowClient() != nil && a.isWorkflowAlive()
+	wantWorkflowLine := "nektar_workflows_attached 0\n"
+	if workflowsAlive {
+		wantWorkflowLine = "nektar_workflows_attached 1\n"
 	}
-	a.metricsCacheMu.RLock()
-	if len(a.metricsCacheVal) > 0 && now.Before(a.metricsCacheExp) && strings.Contains(string(a.metricsCacheVal), wantRestateLine) {
-		cached := a.metricsCacheVal
-		a.metricsCacheMu.RUnlock()
+	if cached, ok := a.metricsCache.Get(wantWorkflowLine); ok && len(cached) > 0 {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(cached)
 		return
 	}
-	a.metricsCacheMu.RUnlock()
 
-	val, _, _ := a.metricsSF.Do(wantRestateLine, func() (any, error) {
-		a.metricsCacheMu.RLock()
-		if len(a.metricsCacheVal) > 0 && time.Now().Before(a.metricsCacheExp) && strings.Contains(string(a.metricsCacheVal), wantRestateLine) {
-			cached := a.metricsCacheVal
-			a.metricsCacheMu.RUnlock()
+	val, _, _ := a.metricsSF.Do(wantWorkflowLine, func() (any, error) {
+		if cached, ok := a.metricsCache.Get(wantWorkflowLine); ok && len(cached) > 0 {
 			return cached, nil
 		}
-		a.metricsCacheMu.RUnlock()
 
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 		defer cancel()
 		built := a.buildMetricsPayload(ctx)
-		a.metricsCacheMu.Lock()
-		a.metricsCacheVal = built
-		a.metricsCacheExp = time.Now().Add(metricsCacheTTL)
-		a.metricsCacheMu.Unlock()
+		a.metricsCache.Set(wantWorkflowLine, built, metricsCacheTTL)
 		return built, nil
 	})
 	payload, _ := val.([]byte)
@@ -170,11 +158,11 @@ func (a *App) buildMetricsPayload(ctx context.Context) []byte {
 		writeCounter("nektar_backup_total", "Total completed encrypted state backups.", float64(bst.TotalBackups))
 	}
 
-	restateUp := 0.0
-	if a.restateClient() != nil && a.isRestateAlive() {
-		restateUp = 1.0
+	workflowsUp := 0.0
+	if a.workflowClient() != nil && a.isWorkflowAlive() {
+		workflowsUp = 1.0
 	}
-	writeGauge("nektar_restate_attached", "1 if Restate durable execution plane is attached, 0 otherwise.", restateUp)
+	writeGauge("nektar_workflows_attached", "1 if embedded go-workflows durable execution plane is attached, 0 otherwise.", workflowsUp)
 
 	a.evMu.Lock()
 	sseClients := len(a.evSubs)

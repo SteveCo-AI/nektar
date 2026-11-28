@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -134,7 +135,7 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 		if e.FastJournal() == nil || strings.TrimSpace(chosen.SellerURL) == "" {
 			wantRaw, _ := json.Marshal(want)
 			if chosenRaw, mErr := json.Marshal(chosenCopy); mErr == nil {
-				_, _ = acts.PersistDealState(ctx, store.DealRecord{
+				if _, pErr := acts.PersistDealState(ctx, store.DealRecord{
 					DealID:          dealID,
 					Role:            "buyer",
 					Status:          "offered",
@@ -143,7 +144,9 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 					CounterpartyPub: chosen.Pub,
 					PriceSats:       chosen.PriceSats,
 					ChirpURL:        chosen.ChirpURL,
-				})
+				}); pErr != nil {
+					return st, true, pErr
+				}
 			}
 		}
 		if chosen.PriceSats > 0 {
@@ -160,15 +163,18 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 				return st, true, cErr
 			}
 			if !res.Approved {
-				if hasNext && !strings.Contains(strings.ToLower(res.Reason), "kill switch") {
+				if hasNext && !res.KillSwitch {
 					continue
 				}
-				failNow, _ := acts.PersistDealState(ctx, store.DealRecord{
+				failNow, pErr := acts.PersistDealState(ctx, store.DealRecord{
 					DealID: dealID,
 					Role:   "buyer",
 					Status: "failed",
 					Error:  "custody reservation denied: " + res.Reason,
 				})
+				if pErr != nil {
+					log.Printf("market: persist custody-denied buyer deal %s: %v", dealID, pErr)
+				}
 				st.Status = "failed"
 				st.Error = "custody reservation denied: " + res.Reason
 				st.UpdatedAt = failNow
@@ -184,17 +190,22 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 			}
 			if payRes.PreBroadcastErr != "" {
 				if chosen.PriceSats > 0 {
-					_, _ = acts.CustodyRelease(ctx, CustodyReleaseInput{OperationID: dealID, Attempt: attempt})
+					if _, rErr := acts.CustodyRelease(ctx, CustodyReleaseInput{OperationID: dealID, Attempt: attempt}); rErr != nil {
+						log.Printf("market: custody release %s attempt %d: %v", dealID, attempt, rErr)
+					}
 				}
 				if hasNext {
 					continue
 				}
-				failNow, _ := acts.PersistDealState(ctx, store.DealRecord{
+				failNow, pErr := acts.PersistDealState(ctx, store.DealRecord{
 					DealID: dealID,
 					Role:   "buyer",
 					Status: "failed",
 					Error:  "payment failed: " + payRes.PreBroadcastErr,
 				})
+				if pErr != nil {
+					log.Printf("market: persist payment-failed buyer deal %s: %v", dealID, pErr)
+				}
 				st.Status = "failed"
 				st.Error = "payment failed: " + payRes.PreBroadcastErr
 				st.UpdatedAt = failNow
@@ -206,11 +217,13 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 				st.UpdatedAt = payRes.NowUnix
 				if payRes.EscrowTxID != "" {
 					st.EscrowTxID = payRes.EscrowTxID
-					_, _ = acts.ArmEscrowGuardian(ctx, EscrowGuardianInput{
+					if _, aErr := acts.ArmEscrowGuardian(ctx, EscrowGuardianInput{
 						DealID:      dealID,
 						EscrowTxID:  payRes.EscrowTxID,
 						RefundAfter: payRes.EscrowRefundAfter,
-					})
+					}); aErr != nil {
+						log.Printf("market: CRITICAL arm escrow guardian %s (%s): %v", dealID, payRes.EscrowTxID, aErr)
+					}
 				}
 			}
 			delivRes, dErr := acts.BuyerDeliverPurchase(ctx, dealID, chosen, payRes)
@@ -220,7 +233,10 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 					errMsg = dErr.Error()
 				}
 				if st.EscrowTxID == "" {
-					failNow, _ := acts.BuyerRecordDeliveryFailure(ctx, dealID, chosen.Pub, errMsg)
+					failNow, rErr := acts.BuyerRecordDeliveryFailure(ctx, dealID, chosen.Pub, errMsg)
+					if rErr != nil {
+						log.Printf("market: record delivery failure for buyer deal %s: %v", dealID, rErr)
+					}
 					st.Status = "failed"
 					st.Error = "purchase delivery failed: " + errMsg
 					st.UpdatedAt = failNow
@@ -273,7 +289,10 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 					return st, true, ctx.Err()
 				case <-deadline.C:
 					poll.Stop()
-					expNow, _ := acts.BuyerRecordClaimExpired(ctx, dealID, chosen.Pub, st.PaymentTxID != "")
+					expNow, rErr := acts.BuyerRecordClaimExpired(ctx, dealID, chosen.Pub, st.PaymentTxID != "")
+					if rErr != nil {
+						log.Printf("market: record claim expired for buyer deal %s: %v", dealID, rErr)
+					}
 					st.Status = "expired"
 					st.Error = "timed out waiting for seller claim reveal"
 					st.UpdatedAt = expNow
@@ -291,18 +310,24 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 		if verRes.FailedReason != "" {
 			if st.PaymentTxID == "" && hasNext {
 				if chosen.PriceSats > 0 {
-					_, _ = acts.CustodyRelease(ctx, CustodyReleaseInput{OperationID: dealID, Attempt: attempt})
+					if _, rErr := acts.CustodyRelease(ctx, CustodyReleaseInput{OperationID: dealID, Attempt: attempt}); rErr != nil {
+						log.Printf("market: custody release %s attempt %d: %v", dealID, attempt, rErr)
+					}
 				}
 				continue
 			}
-			_, _ = acts.BuyerRecordVerifyFailure(ctx, dealID, chosen.Pub, verRes.FailedReason)
+			if _, vfErr := acts.BuyerRecordVerifyFailure(ctx, dealID, chosen.Pub, verRes.FailedReason); vfErr != nil {
+				return st, true, vfErr
+			}
 			st.Status = "failed"
 			st.Error = verRes.FailedReason
 			st.UpdatedAt = verRes.NowUnix
 			return st, true, nil
 		}
 		if st.EscrowTxID != "" {
-			_, _ = acts.DisarmEscrowGuardian(ctx, st.EscrowTxID)
+			if _, dErr := acts.DisarmEscrowGuardian(ctx, st.EscrowTxID); dErr != nil {
+				log.Printf("market: disarm escrow guardian %s: %v", st.EscrowTxID, dErr)
+			}
 		}
 		st.ClaimTxID = immediateClaim.ClaimTxID
 		st.Shard = verRes.TargetShard

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -569,7 +570,7 @@ func (j *FastMarketJournal) hydrateSpendWAL() {
 	j.spendToday = 0
 	clear(j.spendReserved)
 	pfx := spendWALPrefix(today)
-	_ = j.db.ScanPrefix(pfx, func(k, v []byte) bool {
+	if err := j.db.ScanPrefix(pfx, func(k, v []byte) bool {
 		if len(v) != 8 {
 			return true
 		}
@@ -578,7 +579,9 @@ func (j *FastMarketJournal) hydrateSpendWAL() {
 		j.spendReserved[opKey] = amt
 		j.spendToday += amt
 		return true
-	})
+	}); err != nil {
+		log.Printf("fastjournal: hydrate spend WAL: %v", err)
+	}
 }
 
 // ReserveSpendAtomic enforces per-deal & daily spend caps atomically in memory + Pebble WAL
@@ -638,7 +641,9 @@ func (j *FastMarketJournal) ReleaseSpendReservation(opID string, attempt int) {
 		}
 		if j.db != nil && day != "" {
 			walKey := append(spendWALPrefix(day), []byte(key)...)
-			_ = j.db.Delete(walKey)
+			if err := j.db.Delete(walKey); err != nil {
+				log.Printf("fastjournal: delete spend WAL key %s: %v", key, err)
+			}
 		}
 	}
 	j.spendMu.Unlock()
@@ -698,11 +703,15 @@ func (j *FastMarketJournal) runAsyncCommitWorker() {
 			}
 		}
 		if len(recs) > 0 {
-			_ = j.mem.DB().ProjectSettledDealsBatch(recs)
+			if err := j.mem.DB().ProjectSettledDealsBatch(recs); err != nil {
+				log.Printf("fastjournal: project settled deals batch (%d): %v", len(recs), err)
+			}
 		}
 		for i := 0; i < n; i++ {
 			if pending[i].sellerPub != "" && pending[i].priceSats > 0 {
-				_ = j.mem.DB().RecordReputation(pending[i].sellerPub, true, pending[i].priceSats)
+				if err := j.mem.DB().RecordReputation(pending[i].sellerPub, true, pending[i].priceSats); err != nil {
+					log.Printf("fastjournal: record reputation %s: %v", pending[i].sellerPub, err)
+				}
 			}
 		}
 		pending = append(pending[:0], pending[n:]...)
@@ -726,18 +735,6 @@ func (j *FastMarketJournal) runAsyncCommitWorker() {
 		case <-ticker.C:
 			flushBatch(256)
 		}
-	}
-}
-
-func (j *FastMarketJournal) applyCommitJob(job asyncBuyerCommitJob) {
-	if j.mem == nil || j.mem.DB() == nil {
-		return
-	}
-	if job.dealRec.DealID != "" {
-		_ = j.mem.DB().SaveDeal(job.dealRec)
-	}
-	if job.sellerPub != "" && job.priceSats > 0 {
-		_ = j.mem.DB().RecordReputation(job.sellerPub, true, job.priceSats)
 	}
 }
 
@@ -810,7 +807,9 @@ func (j *FastMarketJournal) ReleasePaymentClaim(txid string, inputs []string) {
 	for _, in := range inputs {
 		_ = batch.Delete([]byte("mk:inp:"+in), nil)
 	}
-	_ = j.db.CommitBatch(batch)
+	if err := j.db.CommitBatch(batch); err != nil {
+		log.Printf("fastjournal: release payment claim %s: %v", txid, err)
+	}
 }
 
 func encodeDealWALCBOR(rec store.DealRecord) ([]byte, error) {
@@ -1093,7 +1092,9 @@ func (j *FastMarketJournal) CachedPolicySync(db *store.DB, pol *Policy) {
 		return
 	}
 	if j == nil {
-		_ = SyncPolicyFromDB(db, pol)
+		if err := SyncPolicyFromDB(db, pol); err != nil {
+			log.Printf("fastjournal: sync policy from DB: %v", err)
+		}
 		return
 	}
 	j.polMu.Lock()
@@ -1103,7 +1104,9 @@ func (j *FastMarketJournal) CachedPolicySync(db *store.DB, pol *Policy) {
 	}
 	j.polMu.Unlock()
 	if need {
-		_ = SyncPolicyFromDB(db, pol)
+		if err := SyncPolicyFromDB(db, pol); err != nil {
+			log.Printf("fastjournal: cached sync policy from DB: %v", err)
+		}
 	}
 }
 

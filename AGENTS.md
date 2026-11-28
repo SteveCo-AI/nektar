@@ -62,6 +62,14 @@ When answering a factual question that could come from memory:
 - `internal/server` — official `modelcontextprotocol/go-sdk` stdio + Streamable HTTP `/mcp`, REST API, A2A (`/.well-known/agent.json`, `/a2a`), L0 transparent OpenAI/Anthropic LLM memory proxy, BRC-105/402 BRC-29-verified paid-tool gate, authenticated `/v1/metrics`, and zero-poll `//go:embed all:ui_dist` Svelte 5 dashboard
 - `internal/dock` — zero-clobbering L0–L3 docking engine for Claude Code, Hermes Agent, OpenAI Codex CLI, OpenAI SDK/Responses, Antigravity, OpenClaw, Cursor, VS Code, Windsurf, Zed, Cline, Continue, OpenCode, Gemini CLI, Goose, and Claude Desktop
 - `internal/backup` — streamed `O(1 MiB)` 1 MiB chunked AES-256-GCM (`NKTBAK02`) + BRC-42 WAL-safe backups covering `nektar.sqlite`, `wallet/wallet.sqlite`, `workflows.sqlite`, `hub.sqlite`, `spend-guard.json`, `chirp/`, and `client-txs/`
+- `internal/autonomy` — SNTP clock-skew & spend-anomaly safety watchdog and autonomous runtime supervision
+- `internal/distill` — idle PII-scrubbing memory distillation and dynamic synthesis helpers
+- `internal/faststore` — pure-Go Pebble KV wrapper used by high-throughput scale benchmarks and fast-lane UTXO caching
+- `internal/jev` & `internal/jevgraph` — semantic offer/want matching, ontology alignment, and MPE knowledge-graph extraction
+- `internal/lattice` — cryptographic clearance lattice sealing and capability verification
+- `internal/nmu` — NMU-1 standardized unit pricing, grade classification, and authenticated feed framing
+- `internal/reputation` — 6D ontology-scoped reputation attestations and Personalized EigenTrust scoring
+- `internal/e2e` — multi-node end-to-end integration and sustained scale test suites
 - `cmd/nektar` — single static zero-CGO binary CLI (`up`, `stop`, `serve`, `mcp`, `hub`, `wallet`, `repo`, `remember`, `recall`, `anchor`, `verify`, `buy`, `sell`, `import`, `want`, `peers`, `domain-docs`, `backup`, `doctor`, `status`, `check-mainnet`, `dock`, `version`) with OS advisory instance locking and zero external sidecar dependencies
 
 ## Key Custody (`NEKTAR_WALLET`)

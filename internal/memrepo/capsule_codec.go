@@ -766,7 +766,7 @@ func readCapsuleStreamInternal(r io.Reader, opts CapsuleVerifyOpts) (*MemoryCaps
 	}()
 	var magic [8]byte
 	if _, err := io.ReadFull(br, magic[:]); err != nil {
-		return nil, false, errors.New("memrepo: invalid capsule header (expected NKTCAP1 binary .nkt)")
+		return nil, false, fmt.Errorf("memrepo: invalid capsule header (expected NKTCAP1 binary .nkt): %w", err)
 	}
 	if string(magic[:]) != CapsuleMagicHeader {
 		return nil, false, errors.New("memrepo: invalid capsule header (expected NKTCAP1 binary .nkt)")

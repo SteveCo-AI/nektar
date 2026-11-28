@@ -1,0 +1,46 @@
+# golangci-lint config — local dead-code / errcheck / dupl detector.
+# Install:  go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
+# Run:      golangci-lint run ./...
+# Dead code funcs:  go run golang.org/x/tools/cmd/deadcode@latest ./cmd/nektar
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - unused      # dead vars/consts/types/funcs
+    - errcheck    # unchecked errors (AST-level; what the ci.yml grep gate misses on bare calls)
+    - unparam     # unused function params/constant returns
+    - dupl        # copy-paste clones
+    - staticcheck # SA*/ST* checks
+    - ineffassign # assignments never used
+    - misspell
+    - unconvert
+
+linters-settings:
+  dupl:
+    threshold: 150
+  errcheck:
+    # Provably-safe discards — excluded so remaining reports are signal, not noise.
+    exclude-functions:
+      - (*os.File).Close
+      - os.Setenv
+      - os.WriteFile
+      - fmt.Fprint
+      - fmt.Fprintf
+      - fmt.Fprintln
+      - (hash.Hash).Write
+      - (*crypto/hmac.digest).Write
+      - binary.Write
+      - (net/http.ResponseWriter).Write
+      - (*github.com/cockroachdb/pebble.Batch).Set
+      - (*github.com/cockroachdb/pebble.Batch).Delete
+  unparam:
+    check-exported: false
+
+issues:
+  # TODO(audit): dupl reports the verified clone clusters below — dedupe deferred.
+  #   - broker_confirmations.go:236 ~ broker_purchase.go:413 (seller-settle block)
+  #   - hub_submit.go / hub_submit_validate.go (BEEF-parse fallback, 3 sites)
+  #   - hub_http.go:161 ~ plane_brc149.go:81 (error classifier)
+  #   - workflows_buyer_settlement.go:301 ~ :387
+  # errcheck findings remaining after excludes = baseline to burn down.

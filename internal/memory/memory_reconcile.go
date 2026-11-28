@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -74,7 +75,9 @@ func (s *Service) embedVerifiedAnchorBUMP(
 
 func (s *Service) reconcilePendingAnchorLocked(ctx context.Context, p store.PendingAnchor, shardID string) (recorded *store.BatchAnchor, cleaned bool, wStatus string, err error) {
 	if p.TxID == "" {
-		_ = s.db.DeletePendingAnchor(p.Shard, p.N)
+		if dErr := s.db.DeletePendingAnchor(p.Shard, p.N); dErr != nil {
+			return nil, false, "", dErr
+		}
 		return nil, true, "", nil
 	}
 	mined, walletStatus, mp, height, statusErr := s.port.TxBroadcastStatus(ctx, p.TxID)
@@ -83,9 +86,13 @@ func (s *Service) reconcilePendingAnchorLocked(ctx context.Context, p store.Pend
 	// clean up cleanly without ever re-broadcasting via RelayExternalTx!
 	if !mined && (walletStatus == "nosend" || walletStatus == "failed" || walletStatus == "aborted") {
 		if walletStatus == "nosend" && s.port.Engine() != nil {
-			_ = s.port.Engine().AbortNoSendByTxID(ctx, p.TxID)
+			if aErr := s.port.Engine().AbortNoSendByTxID(ctx, p.TxID); aErr != nil {
+				return nil, false, walletStatus, fmt.Errorf("memory: abort stale nosend %s: %w", p.TxID, aErr)
+			}
 		}
-		_ = s.db.DeletePendingAnchor(p.Shard, p.N)
+		if dErr := s.db.DeletePendingAnchor(p.Shard, p.N); dErr != nil {
+			return nil, false, walletStatus, dErr
+		}
 		return nil, true, walletStatus, nil
 	}
 	// Fail closed on tracker or proof-lookup outages: never delete or promote pending_anchors on outage!
@@ -177,7 +184,9 @@ func (s *Service) reconcilePendingAnchorLocked(ctx context.Context, p store.Pend
 		return &batch, false, walletStatus, nil
 	}
 	if len(beef) == 0 && !mined && walletStatus == "" {
-		_ = s.db.DeletePendingAnchor(p.Shard, p.N)
+		if dErr := s.db.DeletePendingAnchor(p.Shard, p.N); dErr != nil {
+			return nil, false, walletStatus, dErr
+		}
 		return nil, true, walletStatus, nil
 	}
 	return nil, false, walletStatus, nil
@@ -192,21 +201,34 @@ func (s *Service) ReconcilePendingAnchors(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	recovered := 0
+	var errs []error
 	for _, p := range pending {
 		unlock := s.lockShard(p.Shard)
-		existingAnchors, _ := s.db.ListAnchors(p.Shard)
-		_, shardID, _ := s.resolveRepoGenesis(ctx, p.Shard, existingAnchors)
+		existingAnchors, aErr := s.db.ListAnchors(p.Shard)
+		if aErr != nil {
+			unlock()
+			errs = append(errs, fmt.Errorf("shard %s n=%d list anchors: %w", p.Shard, p.N, aErr))
+			continue
+		}
+		_, shardID, gErr := s.resolveRepoGenesis(ctx, p.Shard, existingAnchors)
+		if gErr != nil {
+			unlock()
+			errs = append(errs, fmt.Errorf("shard %s n=%d resolve repo genesis: %w", p.Shard, p.N, gErr))
+			continue
+		}
 		if shardID == "" {
 			pubBytes := s.port.Signer().IdentityKey().Compressed()
 			shardID = core.ShardIDFromPubkey(pubBytes)
 		}
 		recBatch, _, _, rErr := s.reconcilePendingAnchorLocked(ctx, p, shardID)
 		unlock()
-		if rErr == nil && recBatch != nil {
+		if rErr != nil {
+			errs = append(errs, fmt.Errorf("shard %s n=%d: %w", p.Shard, p.N, rErr))
+		} else if recBatch != nil {
 			recovered++
 		}
 	}
-	return recovered, nil
+	return recovered, errors.Join(errs...)
 }
 
 // HandleReorg clears settled anchor proofs at or above forkHeight and strips orphaned

@@ -235,7 +235,9 @@ func FundFromWireWallet(ctx context.Context, wireURL string, amountSats uint64, 
 	if err != nil {
 		if !IsUncertainBroadcastError(err) {
 			// Definite pre-broadcast refusal (e.g. user cancelled prompt, insufficient funds): remove pending row.
-			_ = target.DeletePendingBRC29(ctx, pendingID)
+			if dErr := target.DeletePendingBRC29(ctx, pendingID); dErr != nil {
+				target.logf("wallet desktop bridge: delete pending BRC-29 %d: %v", pendingID, dErr)
+			}
 		}
 		return nil, fmt.Errorf("wallet desktop bridge: desktop CreateAction: %w", err)
 	}

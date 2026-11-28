@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -385,7 +386,9 @@ func (p *Port) dispatchReorg(forkHeight uint32, orphanedHashes []string) {
 	}
 	if p.engine != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_ = p.engine.HandleReorg(ctx, forkHeight, orphanedHashes)
+		if err := p.engine.HandleReorg(ctx, forkHeight, orphanedHashes); err != nil {
+			log.Printf("chain: engine HandleReorg height=%d: %v", forkHeight, err)
+		}
 		cancel()
 	}
 	p.reorgMu.RLock()

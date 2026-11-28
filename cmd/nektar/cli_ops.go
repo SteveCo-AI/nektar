@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -792,7 +793,9 @@ func cmdPolicy(args []string) error {
 		if err != nil {
 			return err
 		}
-		_, _, _ = market.CommitPolicyAudit(ctx, rt.mem, rec, false)
+		if _, _, aErr := market.CommitPolicyAudit(ctx, rt.mem, rec, false); aErr != nil {
+			log.Printf("policy approve: commit policy audit warning: %v", aErr)
+		}
 		return printJSON(rec)
 
 	case "list":

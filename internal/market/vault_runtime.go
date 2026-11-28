@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -133,7 +134,9 @@ func CompactVaultWithBUMP(ctx context.Context, db *store.DB, port *chain.Port, t
 		return
 	}
 	rec.BEEFHex = hex.EncodeToString(compacted)
-	_ = SaveActiveVault(db, *rec)
+	if err := SaveActiveVault(db, *rec); err != nil {
+		log.Printf("market: save compacted vault %s: %v", txid, err)
+	}
 }
 
 // DeployAgentVault funds and broadcasts a fresh two-key consensus-enforced NektarAgentVault UTXO,
@@ -279,7 +282,9 @@ func SpendActiveVault(
 	}
 	if _, bErr := port.SubmitCovenantTx(ctx, spendTx); bErr != nil {
 		if sg := port.SpendGuard(); sg != nil && port.Network() == "memory" {
-			_ = sg.Refund(txid)
+			if rErr := sg.Refund(txid); rErr != nil {
+				log.Printf("market: refund spendguard for failed vault spend %s: %v", txid, rErr)
+			}
 		}
 		if errors.Is(bErr, nwallet.ErrBroadcastUnknown) {
 			return spendTx, beef, 1, feeSats, nil, bErr
@@ -382,6 +387,8 @@ func SweepActiveVault(
 		return "", 0, err
 	}
 	sweptSats = sweepTx.Outputs[0].Satoshis
-	_ = ClearActiveVault(db)
+	if err := ClearActiveVault(db); err != nil {
+		return txid, sweptSats, err
+	}
 	return txid, sweptSats, nil
 }

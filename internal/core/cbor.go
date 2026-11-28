@@ -178,13 +178,6 @@ func MaybeAppendGrease(m cbor.Map, enabled bool) cbor.Map {
 }
 
 // KnownKeySet builds a uint64 key lookup set for SplitCBORMap.
-func KnownKeySet(keys ...uint64) map[uint64]struct{} {
-	s := make(map[uint64]struct{}, len(keys))
-	for _, k := range keys {
-		s[k] = struct{}{}
-	}
-	return s
-}
 
 // KnownKeyRange builds a contiguous uint64 key lookup set [minKey..maxKey] inclusive.
 func KnownKeyRange(minKey, maxKey uint64) map[uint64]struct{} {
@@ -349,10 +342,10 @@ func CBORStringMapVal(sm map[string]string) cbor.Map {
 }
 
 // Unexported aliases for internal/core callers.
-func cborText(m map[uint64]cbor.Value, k uint64) (string, error)   { return CBORText(m, k) }
-func cborBytes(m map[uint64]cbor.Value, k uint64) ([]byte, error)  { return CBORBytes(m, k) }
-func cborUint(m map[uint64]cbor.Value, k uint64) (uint64, error)   { return CBORUint(m, k) }
-func cborInt(m map[uint64]cbor.Value, k uint64) (int64, error)     { return CBORInt(m, k) }
+func cborText(m map[uint64]cbor.Value, k uint64) (string, error)  { return CBORText(m, k) }
+func cborBytes(m map[uint64]cbor.Value, k uint64) ([]byte, error) { return CBORBytes(m, k) }
+func cborUint(m map[uint64]cbor.Value, k uint64) (uint64, error)  { return CBORUint(m, k) }
+func cborInt(m map[uint64]cbor.Value, k uint64) (int64, error)    { return CBORInt(m, k) }
 
 // WriteCBORSequenceItem encodes v as a single canonical RFC 8949 CDE CBOR item and writes it
 // directly to w as one self-delimiting element of an RFC 8742 CBOR Sequence.

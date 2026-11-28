@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -114,7 +115,7 @@ func (a *App) handleRepoInspectCapsule(w http.ResponseWriter, r *http.Request) {
 		res, err := a.mem.InspectCapsuleStream(r.Context(), r.Body, targetRepo, cc.Principal, cc.DisallowBorg, nil)
 		if err != nil {
 			var maxErr *http.MaxBytesError
-			if strings.Contains(err.Error(), "http: request body too large") || errorAs(err, &maxErr) {
+			if errors.As(err, &maxErr) {
 				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "capsule payload exceeds maximum allowed size"})
 				return
 			}
@@ -132,7 +133,7 @@ func (a *App) handleRepoInspectCapsule(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		var maxErr *http.MaxBytesError
-		if strings.Contains(err.Error(), "http: request body too large") || errorAs(err, &maxErr) {
+		if errors.As(err, &maxErr) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "capsule payload exceeds maximum allowed size"})
 			return
 		}
@@ -186,7 +187,7 @@ func (a *App) handleRepoImportCapsule(w http.ResponseWriter, r *http.Request) {
 		res, err := a.mem.ImportCapsuleStream(r.Context(), r.Body, targetRepo, targetBranch, merge, principalPtr, nil)
 		if err != nil {
 			var maxErr *http.MaxBytesError
-			if strings.Contains(err.Error(), "http: request body too large") || errorAs(err, &maxErr) {
+			if errors.As(err, &maxErr) {
 				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "capsule payload exceeds maximum allowed size"})
 				return
 			}
@@ -207,7 +208,7 @@ func (a *App) handleRepoImportCapsule(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		var maxErr *http.MaxBytesError
-		if strings.Contains(err.Error(), "http: request body too large") || errorAs(err, &maxErr) {
+		if errors.As(err, &maxErr) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "capsule payload exceeds maximum allowed size"})
 			return
 		}
@@ -234,25 +235,6 @@ func (a *App) handleRepoImportCapsule(w http.ResponseWriter, r *http.Request) {
 	}
 	a.BroadcastDashboardEvent("repo_import")
 	writeJSON(w, http.StatusOK, res)
-}
-
-func errorAs[T any](err error, target *T) bool {
-	if err == nil {
-		return false
-	}
-	type unwrapper interface{ Unwrap() error }
-	for cur := err; cur != nil; {
-		if v, ok := cur.(T); ok {
-			*target = v
-			return true
-		}
-		u, ok := cur.(unwrapper)
-		if !ok {
-			return false
-		}
-		cur = u.Unwrap()
-	}
-	return false
 }
 
 func (a *App) handleRepoCheckout(w http.ResponseWriter, r *http.Request) {

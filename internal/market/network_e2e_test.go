@@ -39,7 +39,7 @@ func newTestNode(t *testing.T, ctx context.Context, envHosts []string, isHub boo
 		IsHub:          isHub,
 		CollectTimeout: 1200 * time.Millisecond,
 	})
-	t.Cleanup(market.AttachTestRestate(broker))
+	t.Cleanup(market.AttachTestWorkflows(broker))
 
 	if !withPublicHTTP {
 		return mem, broker, nil

@@ -26,15 +26,11 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 	if a.mem != nil && a.mem.EventBus() != nil {
 		busSeq = a.mem.EventBus().Seq()
 	}
-	hasWF := a.restateClient() != nil
-	nowTime := time.Now()
-	a.stateCacheMu.Lock()
-	if a.stateCacheVal != nil && a.stateCacheURL == baseURL && a.stateCacheSeq == busSeq && a.stateCacheHasWF == hasWF && nowTime.Before(a.stateCacheExp) {
-		cached := a.stateCacheVal
-		a.stateCacheMu.Unlock()
+	hasWF := a.workflowClient() != nil
+	sKey := stateCacheKey{baseURL: baseURL, busSeq: busSeq, hasWF: hasWF}
+	if cached, ok := a.stateCache.Get(sKey); ok {
 		return cached
 	}
-	a.stateCacheMu.Unlock()
 	addr, _ := a.mem.Chain().FundAddress()
 	balBreakdown, _ := a.mem.Chain().Balance(ctx)
 	bal := balBreakdown.SpendableSats
@@ -95,7 +91,7 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 	}
 
 	var adminURL any = nil
-	if u := a.restateAdminURL(); u != "" {
+	if u := a.workflowAdminURL(); u != "" {
 		adminURL = u
 	}
 	var pushURL any = nil
@@ -257,13 +253,7 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 			},
 		},
 	}
-	a.stateCacheMu.Lock()
-	a.stateCacheURL = baseURL
-	a.stateCacheSeq = busSeq
-	a.stateCacheHasWF = hasWF
-	a.stateCacheExp = time.Now().Add(200 * time.Millisecond)
-	a.stateCacheVal = out
-	a.stateCacheMu.Unlock()
+	a.stateCache.Set(sKey, out, 200*time.Millisecond)
 	return out
 }
 

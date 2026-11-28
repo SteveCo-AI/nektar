@@ -283,10 +283,12 @@ func (e *Engine) PruneUnrecognizedTxs(ctx context.Context, keep func(txid string
 		if o.TxID == nil || *o.TxID == "" || keep(*o.TxID) {
 			continue
 		}
-		_ = e.provider.OutputsEntity().Update(ctx, &entity.OutputUpdateSpecification{
+		if uErr := e.provider.OutputsEntity().Update(ctx, &entity.OutputUpdateSpecification{
 			ID:        o.ID,
 			Spendable: &f,
-		})
+		}); uErr != nil {
+			return fmt.Errorf("wallet: prune unrecognized output %s:%d: %w", *o.TxID, o.Vout, uErr)
+		}
 		e.txCache.Delete(*o.TxID)
 	}
 	return nil

@@ -115,7 +115,9 @@ func (m *CarrierTreeManager) saveStripeLocked(st *carrierTreeStripe) {
 	if m.db == nil || st == nil {
 		return
 	}
-	_ = m.db.SetJSON(st.kvKey, st.state)
+	if err := m.db.SetJSON(st.kvKey, st.state); err != nil {
+		log.Printf("discovery: persist carrier tree %s: %v", st.kvKey, err)
+	}
 }
 
 func retireStripeActiveLocked(st *carrierTreeStripe) {

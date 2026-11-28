@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -433,7 +434,9 @@ func (a *App) verifyBRC105Payment(
 
 	if a.mem.Chain().Network() != "memory" && !settledAtDepth && a.mem.Chain().WalletMode() != "embedded" {
 		if rErr := a.mem.Chain().RelayExternalTx(r.Context(), tx); rErr != nil {
-			_ = a.mem.DB().ReleasePaymentClaim(txid)
+			if relErr := a.mem.DB().ReleasePaymentClaim(txid); relErr != nil {
+				log.Printf("server: release payment claim %s after relay error: %v", txid, relErr)
+			}
 			writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "unconfirmed payment broadcast failed: " + rErr.Error()})
 			return "", 0, "", false
 		}
@@ -449,12 +452,16 @@ func (a *App) verifyBRC105Payment(
 		"BRC-105 payment for "+label, []string{"brc105", label},
 	)
 	if err != nil {
-		_ = a.mem.DB().ReleasePaymentClaim(txid)
+		if relErr := a.mem.DB().ReleasePaymentClaim(txid); relErr != nil {
+			log.Printf("server: release payment claim %s after BRC-29 verify error: %v", txid, relErr)
+		}
 		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "BRC-29 payment verification failed: " + err.Error()})
 		return "", 0, "", false
 	}
 	if paid < price {
-		_ = a.mem.DB().ReleasePaymentClaim(txid)
+		if relErr := a.mem.DB().ReleasePaymentClaim(txid); relErr != nil {
+			log.Printf("server: release payment claim %s after insufficient payment: %v", txid, relErr)
+		}
 		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": fmt.Sprintf("insufficient payment (%d < %d sats)", paid, price)})
 		return "", 0, "", false
 	}

@@ -5,6 +5,7 @@ import (
 	crand "crypto/rand"
 	"encoding/hex"
 	"errors"
+	"log"
 	"math/rand/v2"
 	"net/http"
 	"net/netip"
@@ -54,7 +55,7 @@ type Broker struct {
 	bboxWorkCh chan bboxWorkItem
 
 	mu                   sync.RWMutex
-	restate              *RestateClient
+	workflows            *WorkflowClient
 	matcher              Matcher
 	watchdog             *autonomy.Watchdog
 	subSup               *SubscriptionSupervisor
@@ -65,7 +66,7 @@ type Broker struct {
 	offerInbox           map[string]chan bstack.OfferAd
 	bboxReplies          map[string]chan PurchaseResponse
 	bboxExpected         map[string]string // offerID -> expected sellerPub
-	bboxWantByOffer      map[string]string // offerID -> wantID (for Restate BuyerDeal/deliverKey wakeup)
+	bboxWantByOffer      map[string]string // offerID -> wantID (for BuyerDeal/deliverKey wakeup)
 	bboxExpectedAt       map[string]int64  // offerID -> registered unix timestamp (bounded TTL eviction)
 	activeLoops          map[string]context.CancelFunc
 	seenWants            map[string]int64 // wantID -> seenUnix (bounded)
@@ -132,7 +133,9 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 		hc = core.SafeHTTPClientForNetwork(netName, 15*time.Second)
 	}
 	sseHC := core.SafeHTTPClientForNetwork(netName, 0)
-	_ = SyncPolicyFromDB(mem.DB(), engine.Policy())
+	if err := SyncPolicyFromDB(mem.DB(), engine.Policy()); err != nil {
+		log.Printf("market: initial policy sync from DB: %v", err)
+	}
 	b := &Broker{
 		mem:                  mem,
 		engine:               engine,
@@ -143,7 +146,7 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 		quoteSem:             make(chan struct{}, maxConcurrentQuotes),
 		bgSem:                make(chan struct{}, 256),
 		bboxWorkCh:           make(chan bboxWorkItem, 256),
-		restate:              cfg.RestateClient,
+		workflows:            cfg.WorkflowClient,
 		matcher:              cfg.Matcher,
 		watchdog:             cfg.Watchdog,
 		planeHosts:           make(map[string]bool),
@@ -264,12 +267,12 @@ func (b *Broker) PubHex() string    { return b.engine.salePubHex() }
 func (b *Broker) PublicURL() string { return strings.TrimRight(b.cfg.PublicURL, "/") }
 func (b *Broker) SetWorkflowClient(wc *WorkflowClient) {
 	b.mu.Lock()
-	b.restate = wc
+	b.workflows = wc
 	b.mu.Unlock()
 }
 func (b *Broker) WorkflowClient() *WorkflowClient {
 	b.mu.RLock()
-	wc := b.restate
+	wc := b.workflows
 	b.mu.RUnlock()
 	if wc == nil && b.engine != nil {
 		wc = b.engine.WorkflowClient()
@@ -290,8 +293,6 @@ func (b *Broker) EnsureWorkflowClient() (*WorkflowClient, error) {
 	b.SetWorkflowClient(wc)
 	return wc, nil
 }
-func (b *Broker) SetRestateClient(rc *RestateClient) { b.SetWorkflowClient(rc) }
-func (b *Broker) RestateClient() *RestateClient      { return b.WorkflowClient() }
 func (b *Broker) SetMatcher(m Matcher) {
 	b.mu.Lock()
 	b.matcher = m
@@ -384,7 +385,9 @@ func (b *Broker) Start(ctx context.Context) {
 
 	b.ensureHostLoops(runCtx)
 	if b.subSup != nil {
-		_ = b.subSup.Start(runCtx)
+		if err := b.subSup.Start(runCtx); err != nil {
+			log.Printf("market: start subscription supervisor: %v", err)
+		}
 	}
 	if rawFab := strings.TrimSpace(os.Getenv("NEKTAR_FABRIC_UPSTREAM")); rawFab != "" {
 		var upstreams []netip.AddrPort
@@ -466,7 +469,9 @@ func (b *Broker) Start(ctx context.Context) {
 	go func() {
 		defer b.wg.Done()
 		if hosts := b.disc.ActiveHosts(); len(hosts) > 0 {
-			_, _ = b.disc.DiscoverPeers(runCtx, hosts)
+			if _, err := b.disc.DiscoverPeers(runCtx, hosts); err != nil && runCtx.Err() == nil {
+				log.Printf("market: initial peer crawl: %v", err)
+			}
 		}
 		crawlTicker := time.NewTicker(15 * time.Minute)
 		announceTicker := time.NewTicker(24 * time.Hour)
@@ -478,11 +483,15 @@ func (b *Broker) Start(ctx context.Context) {
 				return
 			case <-crawlTicker.C:
 				if hosts := b.disc.ActiveHosts(); len(hosts) > 0 {
-					_, _ = b.disc.DiscoverPeers(runCtx, hosts)
+					if _, err := b.disc.DiscoverPeers(runCtx, hosts); err != nil && runCtx.Err() == nil {
+						log.Printf("market: periodic peer crawl: %v", err)
+					}
 				}
 			case <-announceTicker.C:
 				if hosts := b.disc.ActiveHosts(); len(hosts) > 0 {
-					_, _ = b.AnnounceSelf(runCtx)
+					if _, err := b.AnnounceSelf(runCtx); err != nil && runCtx.Err() == nil {
+						log.Printf("market: periodic announce keep-alive: %v", err)
+					}
 				}
 			}
 		}
@@ -602,11 +611,4 @@ func randIDHex() string {
 		panic("market: crypto/rand failed: " + err.Error())
 	}
 	return hex.EncodeToString(b[:])
-}
-
-func maxU64(a, b uint64) uint64 {
-	if a > b {
-		return a
-	}
-	return b
 }

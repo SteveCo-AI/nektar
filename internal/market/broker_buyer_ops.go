@@ -135,7 +135,9 @@ func verifySaleDelivery(
 				return nil, "", nil, "seller SPV ProofBundle is not settled in a mined block"
 			}
 			if mem != nil && mem.DB() != nil {
-				_ = RecordProofUpgradeOwed(mem.DB(), dealID, "buyer", chosen.Pub, proofBundle.Anchor.TxID, chosen.PriceSats)
+				if rErr := RecordProofUpgradeOwed(mem.DB(), dealID, "buyer", chosen.Pub, proofBundle.Anchor.TxID, chosen.PriceSats); rErr != nil {
+					return nil, "", nil, "record proof_upgrade_owed obligation failed: " + rErr.Error()
+				}
 			}
 		}
 	}

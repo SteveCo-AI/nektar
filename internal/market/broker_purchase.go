@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -199,7 +200,9 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 		if fj != nil {
 			fj.ReleasePaymentClaim(txid, inputs)
 		} else {
-			_ = b.mem.DB().ReleasePaymentClaim(txid)
+			if err := b.mem.DB().ReleasePaymentClaim(txid); err != nil {
+				log.Printf("market: release payment claim %s: %v", txid, err)
+			}
 		}
 	}
 	if fj != nil {
@@ -257,7 +260,9 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 				return nil, fmt.Errorf("market: broadcast DisclosureSale.Buy tx: %w", sErr)
 			}
 			claimTxID = cTxID
-			_, _ = b.mem.Chain().AdoptReceived(ctx, buyTx)
+			if _, aErr := b.mem.Chain().AdoptReceived(ctx, buyTx); aErr != nil {
+				log.Printf("market: adopt received escrow buy tx %s: %v", claimTxID, aErr)
+			}
 		} else {
 			claimTxID = buyTx.TxID().String()
 		}
@@ -298,12 +303,14 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 		b.mu.Lock()
 		b.pendingConfirmations[txid] = entry
 		b.mu.Unlock()
-		_ = b.mem.DB().SetJSON("pending_confirm:"+txid, entry)
+		if err := b.mem.DB().SetJSON("pending_confirm:"+txid, entry); err != nil {
+			return nil, fmt.Errorf("market: persist pending confirmation %s: %w", txid, err)
+		}
 		sealedPendingKey, sealErr := b.sealKeyAtRest(ctx, hex.EncodeToString(sale.RevealKey[:]))
 		if sealErr != nil {
 			return nil, sealErr
 		}
-		b.engine.persistDealRecord(store.DealRecord{
+		if err := b.engine.persistDealRecordChecked(store.DealRecord{
 			DealID:          "sell-" + sale.OfferID,
 			Role:            "seller",
 			Status:          "payment_pending",
@@ -315,12 +322,18 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 			CounterpartyPub: req.BuyerPub,
 			PriceSats:       sale.SaleOffer.Config.Price,
 			IsHubSeller:     b.cfg.IsHub,
-		})
-		if rc := b.RestateClient(); rc != nil {
+		}); err != nil {
+			return nil, err
+		}
+		if rc := b.WorkflowClient(); rc != nil {
 			oid, tid, sh, sats := sale.OfferID, txid, sale.Shard, paidSats
 			b.spawnTracked(10*time.Second, func(sCtx context.Context) {
-				_, _ = rc.DeliverSellerPaymentAsync(sCtx, oid, PaymentSignal{TxID: tid, AmountSats: sats, Confirmed: false})
-				_, _ = rc.EmitTxEvent(sCtx, tid, TxEventInput{Kind: "broadcast", Shard: sh, Detail: "seller-sale-pending:" + oid})
+				if _, err := rc.DeliverSellerPaymentAsync(sCtx, oid, PaymentSignal{TxID: tid, AmountSats: sats, Confirmed: false}); err != nil {
+					log.Printf("market: DeliverSellerPaymentAsync pending %s: %v", oid, err)
+				}
+				if _, err := rc.EmitTxEvent(sCtx, tid, TxEventInput{Kind: "broadcast", Shard: sh, Detail: "seller-sale-pending:" + oid}); err != nil {
+					log.Printf("market: EmitTxEvent pending %s: %v", tid, err)
+				}
 			})
 		}
 		return &PurchaseResponse{
@@ -386,7 +399,7 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 	}
 
 	if fj != nil {
-		_ = fj.SaveDealWAL(store.DealRecord{
+		if err := fj.SaveDealWAL(store.DealRecord{
 			DealID:          "sell-" + sale.OfferID,
 			Role:            "seller",
 			Status:          "settled",
@@ -399,48 +412,41 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 			IsHubSeller:     b.cfg.IsHub,
 			ConfirmHeight:   int64(confirmHeight),
 			UpdatedAt:       time.Now().Unix(),
-		})
+		}); err != nil {
+			return nil, err
+		}
 	} else {
 		sealedClaimKey, sealErr := b.sealKeyAtRest(ctx, revealKeyHex)
 		if sealErr != nil {
 			return nil, sealErr
 		}
-		_ = b.mem.DB().MarkPendingSaleSettled(sale.OfferID)
-		b.engine.persistDealRecord(store.DealRecord{
-			DealID:          "sell-" + sale.OfferID,
-			Role:            "seller",
-			Status:          "settled",
-			Shard:           sale.Shard,
-			DealReceiptJSON: sellerReceiptJSON,
-			PaymentTxID:     txid,
-			PaymentBEEF:     beefBytes,
-			ClaimKeyHex:     sealedClaimKey,
-			ChirpURL:        sale.ChirpURL,
-			CounterpartyPub: req.BuyerPub,
-			PriceSats:       sale.SaleOffer.Config.Price,
-			IsHubSeller:     b.cfg.IsHub,
-			ConfirmHeight:   int64(confirmHeight),
-		})
-		if len(sellerReceiptJSON) > 0 {
-			_ = RecordCountersigOwed(b.mem.DB(), "sell-"+sale.OfferID, req.BuyerPub, txid, sale.SaleOffer.Config.Price, sellerReceiptJSON)
-			if sellerReceipt != nil {
-				_, _, _ = CommitDealAudit(ctx, b.mem, *sellerReceipt, false)
-			}
+		if err := b.persistAndNotifySellerSettled(ctx, sellerSettleInput{
+			Sale:              sale,
+			BuyerPub:          req.BuyerPub,
+			TxID:              txid,
+			PaymentBEEF:       beefBytes,
+			SealedClaimKey:    sealedClaimKey,
+			ConfirmHeight:     confirmHeight,
+			Confirmed:         confirmed,
+			SellerReceipt:     sellerReceipt,
+			SellerReceiptJSON: sellerReceiptJSON,
+		}); err != nil {
+			return nil, err
 		}
-		if !confirmed && txid != "" {
-			_ = RecordProofUpgradeOwed(b.mem.DB(), "sell-"+sale.OfferID, "seller", req.BuyerPub, txid, sale.SaleOffer.Config.Price)
-		}
-		b.notify("deal_settled", map[string]any{"role": "seller", "offerId": sale.OfferID, "txid": txid, "sats": sale.SaleOffer.Config.Price})
 
 		var mpHex string
 		if tx.MerklePath != nil {
 			mpHex = tx.MerklePath.Hex()
 		}
-		if rc := b.RestateClient(); rc != nil {
+		if rc := b.WorkflowClient(); rc != nil {
 			oid, tid, sh, mp, sats, conf, bh := sale.OfferID, txid, sale.Shard, mpHex, paidSats, confirmed, confirmHeight
 			b.spawnTracked(10*time.Second, func(sCtx context.Context) {
-				_, _ = rc.DeliverSellerPaymentAsync(sCtx, oid, PaymentSignal{TxID: tid, AmountSats: sats, Confirmed: conf, BlockHeight: bh, MerklePathHex: mp})
-				_, _ = rc.EmitTxEvent(sCtx, tid, TxEventInput{Kind: "broadcast", Shard: sh, Detail: "seller-sale:" + oid})
+				if _, err := rc.DeliverSellerPaymentAsync(sCtx, oid, PaymentSignal{TxID: tid, AmountSats: sats, Confirmed: conf, BlockHeight: bh, MerklePathHex: mp}); err != nil {
+					log.Printf("market: DeliverSellerPaymentAsync %s: %v", oid, err)
+				}
+				if _, err := rc.EmitTxEvent(sCtx, tid, TxEventInput{Kind: "broadcast", Shard: sh, Detail: "seller-sale:" + oid}); err != nil {
+					log.Printf("market: EmitTxEvent broadcast %s: %v", tid, err)
+				}
 			})
 		}
 	}

@@ -56,7 +56,7 @@ func verifyCapsuleObjects(cap *MemoryCapsule, opts CapsuleVerifyOpts, rep *Capsu
 				}
 				resolved, err := bstack.ResolveChirp(objects, b.ChirpURL)
 				if err != nil {
-					if opts.AllowMissingExternal && (errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "not available") || strings.Contains(err.Error(), "does not exist")) {
+					if opts.AllowMissingExternal && (errors.Is(err, os.ErrNotExist) || errors.Is(err, bstack.ErrChirpObjectMissing)) {
 						rep.BlobsMissingExternal++
 						continue
 					}

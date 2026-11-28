@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"time"
@@ -109,7 +110,9 @@ func (e *Engine) RunSleepCycle(ctx context.Context, in SleepCycleInput) (*SleepC
 	if autoList && len(sum.MarketShards) > 0 {
 		if br := e.getBroker(); br != nil && br.Discovery() != nil && len(br.Discovery().ActiveHosts()) > 0 {
 			br.spawnTracked(15*time.Second, func(aCtx context.Context) {
-				_, _ = br.AnnounceSelf(aCtx)
+				if _, aErr := br.AnnounceSelf(aCtx); aErr != nil {
+					log.Printf("market: sleep cycle AnnounceSelf: %v", aErr)
+				}
 			})
 		}
 	}
@@ -133,7 +136,9 @@ func (e *Engine) RunSleepCycle(ctx context.Context, in SleepCycleInput) (*SleepC
 	st.AutoWantIDs = autoWantIDs
 	st.LastSummary = sum
 	if e.mem.DB() != nil {
-		_ = e.mem.DB().SetJSON("sleep_cycle_last_state_v1", st)
+		if err := e.mem.DB().SetJSON("sleep_cycle_last_state_v1", st); err != nil {
+			log.Printf("market: save sleep cycle state: %v", err)
+		}
 	}
 	return st, nil
 }
@@ -273,7 +278,7 @@ func (e *Engine) processRecallMissAutoWants(ctx context.Context, nowUnix int64) 
 					wantID = st.OrderID
 				}
 			} else {
-				_ = br.PublishWantForStandingOrderNMU(ctx, StandingOrderState{
+				if pErr := br.PublishWantForStandingOrderNMU(ctx, StandingOrderState{
 					OrderID:       wantID,
 					Domains:       []string{dom},
 					Query:         m.Query,
@@ -281,7 +286,10 @@ func (e *Engine) processRecallMissAutoWants(ctx context.Context, nowUnix int64) 
 					MinGrade:      string(nmu.GradeB),
 					PricingMode:   string(nmu.ModeSpot),
 					ExpiresAtUnix: nowUnix + 86400,
-				})
+				}); pErr != nil {
+					log.Printf("market: auto-want publish %s: %v", wantID, pErr)
+					continue
+				}
 			}
 		}
 		if err := e.mem.DB().MarkRecallMissWanted(m.TopicKey, wantID, nowUnix); err == nil {

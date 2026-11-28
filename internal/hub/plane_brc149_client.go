@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -96,8 +97,11 @@ func (n *Node) planeRelayLoop(ctx context.Context, spine string) {
 		next := n.consumePlaneOnce(connCtx, spine, cursor)
 		connCancel()
 		if next > cursor {
-			cursor = next
-			_ = n.store.SetFedCursor(cursorKey, int64(cursor))
+			if cErr := n.store.SetFedCursor(cursorKey, int64(next)); cErr != nil {
+				log.Printf("hub: plane SetFedCursor key=%s cursor=%d: %v", cursorKey, next, cErr)
+			} else {
+				cursor = next
+			}
 		}
 		select {
 		case <-reconnectedOnInterest:
@@ -254,7 +258,10 @@ func (n *Node) consumePlaneOnce(ctx context.Context, spine string, cursor uint64
 	lastFlush := time.Now()
 	flushCursor := func() {
 		if cursor > persistedCursor {
-			_ = n.store.SetFedCursor(cursorKey, int64(cursor))
+			if cErr := n.store.SetFedCursor(cursorKey, int64(cursor)); cErr != nil {
+				log.Printf("hub: plane flushCursor SetFedCursor key=%s cursor=%d: %v", cursorKey, cursor, cErr)
+				return
+			}
 			persistedCursor = cursor
 			unflushed = 0
 			lastFlush = time.Now()

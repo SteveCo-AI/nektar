@@ -278,14 +278,16 @@ func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
 			drTok, _ = market.EncodeDealReceiptToken(receipt)
 		}
 	}
-	_ = a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+	if err := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 		Kind:       "deal_sell",
 		SatsDelta:  int64(paid),
 		OntologyID: reputation.NormalizeOntologyID(listing.OntologyID),
 		Shard:      shard,
 		DealID:     "qry:" + txid,
 		CreatedAt:  now,
-	})
+	}); err != nil {
+		log.Printf("server: record per-query economics event qry:%s: %v", txid, err)
+	}
 	a.BroadcastDashboardEvent("deal_settled")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
@@ -405,14 +407,16 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 			drTok, _ = market.EncodeDealReceiptToken(receipt)
 		}
 	}
-	_ = a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+	if err := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 		Kind:       "deal_sell",
 		SatsDelta:  int64(paid),
 		OntologyID: reputation.NormalizeOntologyID(listing.OntologyID),
 		Shard:      shard,
 		DealID:     subID,
 		CreatedAt:  now,
-	})
+	}); err != nil {
+		log.Printf("server: record subscription economics event %s: %v", subID, err)
+	}
 	a.BroadcastDashboardEvent("subscription_created")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
@@ -566,7 +570,9 @@ func (a *App) handleMarketFeedSSE(w http.ResponseWriter, r *http.Request) {
 				"createdAt":   f.CreatedAt,
 			})
 			sinceSeq = f.Seq
-			_ = a.mem.DB().UpdateSubscriptionLastSeq(sub.SubID, sinceSeq)
+			if err := a.mem.DB().UpdateSubscriptionLastSeq(sub.SubID, sinceSeq); err != nil {
+				log.Printf("server: update subscription %s lastSeq=%d: %v", sub.SubID, sinceSeq, err)
+			}
 		}
 	}
 	replayNew()
@@ -656,43 +662,20 @@ func (a *App) handleMarketTicker(w http.ResponseWriter, r *http.Request) {
 		Domain:      strings.TrimSpace(q.Get("domain")),
 	}
 	cacheKey := strings.ToLower(filter.OntologyID + "|" + filter.Grade + "|" + filter.PricingMode + "|" + filter.Domain)
-	now := time.Now()
-	a.tickerCacheMu.RLock()
-	if hit, ok := a.tickerCacheMap[cacheKey]; ok && now.Before(hit.expiresAt) {
-		a.tickerCacheMu.RUnlock()
-		writeJSON(w, http.StatusOK, hit.resp)
+	if hit, ok := a.tickerCache.Get(cacheKey); ok {
+		writeJSON(w, http.StatusOK, hit)
 		return
 	}
-	a.tickerCacheMu.RUnlock()
 
 	val, _, _ := a.tickerSF.Do(cacheKey, func() (any, error) {
-		a.tickerCacheMu.RLock()
-		if hit, ok := a.tickerCacheMap[cacheKey]; ok && time.Now().Before(hit.expiresAt) {
-			a.tickerCacheMu.RUnlock()
-			return hit.resp, nil
+		if hit, ok := a.tickerCache.Get(cacheKey); ok {
+			return hit, nil
 		}
-		a.tickerCacheMu.RUnlock()
 
 		tCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 		defer cancel()
 		built := a.BuildCommodityTicker(tCtx, filter)
-		a.tickerCacheMu.Lock()
-		if a.tickerCacheMap == nil {
-			a.tickerCacheMap = make(map[string]cachedTickerEntry, 16)
-		}
-		if len(a.tickerCacheMap) >= 256 {
-			nowPrune := time.Now()
-			for k, v := range a.tickerCacheMap {
-				if nowPrune.After(v.expiresAt) {
-					delete(a.tickerCacheMap, k)
-				}
-			}
-			if len(a.tickerCacheMap) >= 256 {
-				clear(a.tickerCacheMap)
-			}
-		}
-		a.tickerCacheMap[cacheKey] = cachedTickerEntry{resp: built, expiresAt: time.Now().Add(tickerCacheTTL)}
-		a.tickerCacheMu.Unlock()
+		a.tickerCache.Set(cacheKey, built, tickerCacheTTL)
 		return built, nil
 	})
 	resp, _ := val.(CommodityTickerResponse)
@@ -1045,41 +1028,6 @@ func BuildCommodityTickerFrom(
 		UpdatedAt:    time.Now().Unix(),
 		AdvisoryNote: nmu.AdvisoryNMUNote,
 	}
-}
-
-func (a *App) classifyLocalFragment(ctx context.Context, f memory.RecalledFragment, hasActiveBond bool, feedURL string) (nmu.GradeClassification, string, string) {
-	ontID, edgesRoot, _ := a.mem.DB().GetFragmentGraphMeta(f.Shard, f.Seq)
-	if ontID == "" {
-		ontID = strings.ToLower(strings.TrimSpace(f.OntologyID))
-	}
-	var triples []reasoning.Triple
-	if rawRec, err := a.mem.DB().GetFragment(f.Shard, f.Seq); err == nil && len(rawRec.TriplesJSON) > 0 {
-		if uErr := json.Unmarshal(rawRec.TriplesJSON, &triples); uErr != nil {
-			log.Printf("server: corrupt triples_json on %s#%d: %v", f.Shard, f.Seq, uErr)
-		}
-	}
-	if edges, err := a.mem.DB().ListKnowledgeEdges(store.KnowledgeEdgeFilter{Shard: f.Shard, Seq: f.Seq, Status: "accepted", Limit: 512}); err == nil {
-		for _, ke := range edges {
-			triples = append(triples, reasoning.Triple{Subject: ke.Subject, Predicate: ke.Predicate, Object: ke.Object, Hash: ke.TripleHash})
-		}
-	}
-	var allowed map[string]struct{}
-	if ontID != "" {
-		allowed = a.mem.ResolveOntologyPredicateSet(ctx, ontID)
-	}
-	cls := nmu.ClassifyFragmentGrade(nmu.FragmentGradeInput{
-		HasCleanText:           strings.TrimSpace(f.Text) != "",
-		Distilled:              f.Distilled || len(edgesRoot) == 64,
-		OntologyID:             ontID,
-		Triples:                triples,
-		AllowedPredicates:      allowed,
-		MangleConsistent:       true,
-		EdgesRoot:              edgesRoot,
-		MPEHasOntologyAndEdges: len(ontID) == 64 && len(edgesRoot) == 64,
-		ActiveBond:             hasActiveBond,
-		LiveFeedURL:            feedURL,
-	})
-	return cls, ontID, edgesRoot
 }
 
 func (a *App) summarizeLocalListing(ctx context.Context, l store.SellListing, hasActiveBond bool, feedEP string) (bestGrade nmu.Grade, totalUnits uint64, avgUnits uint32, ontID string) {

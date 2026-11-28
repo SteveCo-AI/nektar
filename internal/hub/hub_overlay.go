@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,9 @@ var (
 	// ErrHubTransient classifies transient chain-tracker, deadline, or storage unavailability
 	// (ARCH-F5: federation/plane consumers preserve cursor and retry with backoff).
 	ErrHubTransient = errors.New("hub: transient verification error")
+
+	// ErrRateLimited classifies per-pubkey admission throttling (HTTP 429).
+	ErrRateLimited = errors.New("hub: rate limit exceeded")
 )
 
 const (
@@ -62,14 +66,6 @@ func (noopChainTracker) CurrentHeight(context.Context) (uint32, error) {
 
 // DefaultAlphaSuffix10 derives a deterministic 10-character lowercase ASCII letter suffix ([a-z]{10})
 // satisfying both Lightweb bbox (`boxrec.CheckOffice`) and bstore (`storerec.CheckBucket`) grammars.
-func DefaultAlphaSuffix10(seed []byte, label string) string {
-	h := sha256.Sum256(append(append([]byte("nektar:lightweb-id:"), seed...), []byte(label)...))
-	var out [10]byte
-	for i := range out {
-		out[i] = 'a' + (h[i] % 26)
-	}
-	return string(out[:])
-}
 
 func (n *Node) initOverlayEngine(ctx context.Context, dbPath string) error {
 	spvNet := oespv.NetworkAll
@@ -223,7 +219,7 @@ func (n *Node) restoreOverlayModules(ctx context.Context) error {
 	return nil
 }
 
-func (n *Node) recordModuleOutput(ctx context.Context, topic string, txid *chainhash.Hash, vout uint32, beef *transaction.Beef, rawBEEF []byte, ancillary []*chainhash.Hash) {
+func (n *Node) recordModuleOutput(ctx context.Context, topic string, txid *chainhash.Hash, vout uint32, beef *transaction.Beef, rawBEEF []byte, ancillary []*chainhash.Hash) error {
 	op := transaction.Outpoint{Txid: *txid, Index: vout}
 	key := op.String()
 	n.mu.Lock()
@@ -245,9 +241,14 @@ func (n *Node) recordModuleOutput(ctx context.Context, topic string, txid *chain
 	n.mu.Unlock()
 
 	if n.oeStore != nil {
-		_ = n.oeStore.InsertOutputs(ctx, topic, txid, []uint32{vout}, nil, beef, ancillary)
-		_ = n.oeStore.InsertAppliedTransaction(ctx, &overlay.AppliedTransaction{Txid: txid, Topic: topic})
+		if err := n.oeStore.InsertOutputs(ctx, topic, txid, []uint32{vout}, nil, beef, ancillary); err != nil {
+			return fmt.Errorf("hub: overlay insert outputs: %w", err)
+		}
+		if err := n.oeStore.InsertAppliedTransaction(ctx, &overlay.AppliedTransaction{Txid: txid, Topic: topic}); err != nil {
+			return fmt.Errorf("hub: overlay insert applied tx: %w", err)
+		}
 	}
+	return nil
 }
 
 func (n *Node) findModuleOutpointTopic(ctx context.Context, op transaction.Outpoint) (topic string, spent bool, found bool) {
@@ -266,7 +267,7 @@ func (n *Node) findModuleOutpointTopic(ctx context.Context, op transaction.Outpo
 	return "", false, false
 }
 
-func (n *Node) markModuleOutpointSpent(ctx context.Context, op transaction.Outpoint, topic string) {
+func (n *Node) markModuleOutpointSpent(ctx context.Context, op transaction.Outpoint, topic string) error {
 	key := op.String()
 	n.mu.Lock()
 	if ent, ok := n.modOutputs[key]; ok {
@@ -275,8 +276,11 @@ func (n *Node) markModuleOutpointSpent(ctx context.Context, op transaction.Outpo
 	}
 	n.mu.Unlock()
 	if n.oeStore != nil && topic != "" {
-		_ = n.oeStore.DeleteOutput(ctx, &op, topic)
+		if err := n.oeStore.DeleteOutput(ctx, &op, topic); err != nil {
+			return fmt.Errorf("hub: overlay delete spent output %s: %w", op.String(), err)
+		}
 	}
+	return nil
 }
 
 func (n *Node) hydrateLookupFormulas(ctx context.Context, ans *lookup.LookupAnswer) *lookup.LookupAnswer {
@@ -591,7 +595,9 @@ func (n *Node) handleProvideForeignGASP(w http.ResponseWriter, r *http.Request) 
 					}
 				}
 				if beefBytes, bErr := tx.AtomicBEEF(false); bErr == nil && len(beefBytes) > 0 {
-					_, _ = n.submitInternal(r.Context(), beefBytes, []string{topic}, true)
+					if _, sErr := n.submitInternal(r.Context(), beefBytes, []string{topic}, true); sErr != nil {
+						log.Printf("hub: GASP foreign submit topic=%s: %v", topic, sErr)
+					}
 				}
 			}
 		}

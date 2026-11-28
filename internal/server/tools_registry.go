@@ -37,8 +37,8 @@ type Toolbox struct {
 	backupMgr      *backup.Manager
 	profile        string // "agent" (focused 10-tool default) | "operator" (all 18 tools)
 	httpClient     *http.Client
-	restateMu      sync.RWMutex
-	restateAliveFn func() bool
+	workflowMu      sync.RWMutex
+	workflowAliveFn func() bool
 }
 
 func NewToolbox(mem *memory.Service, mkt *market.Engine, broker *market.Broker, disc *discovery.Service, hubNode *hub.Node, profile string) *Toolbox {
@@ -65,24 +65,24 @@ func NewToolbox(mem *memory.Service, mkt *market.Engine, broker *market.Broker, 
 
 func (tb *Toolbox) Profile() string { return tb.profile }
 
-// SetRestateLiveness registers a liveness probe for an auto-supervised Restate runtime.
-func (tb *Toolbox) SetRestateLiveness(aliveFn func() bool) {
-	tb.restateMu.Lock()
-	tb.restateAliveFn = aliveFn
-	tb.restateMu.Unlock()
+// SetWorkflowLiveness registers a liveness probe for the embedded go-workflows runtime.
+func (tb *Toolbox) SetWorkflowLiveness(aliveFn func() bool) {
+	tb.workflowMu.Lock()
+	tb.workflowAliveFn = aliveFn
+	tb.workflowMu.Unlock()
 }
 
 // SetWatchdog attaches the autonomy clock-skew & spend-breaker Watchdog for doctor diagnostics.
 func (tb *Toolbox) SetWatchdog(w *autonomy.Watchdog) {
-	tb.restateMu.Lock()
+	tb.workflowMu.Lock()
 	tb.watchdog = w
-	tb.restateMu.Unlock()
+	tb.workflowMu.Unlock()
 }
 
 func (tb *Toolbox) currentWatchdog() *autonomy.Watchdog {
-	tb.restateMu.RLock()
+	tb.workflowMu.RLock()
 	w := tb.watchdog
-	tb.restateMu.RUnlock()
+	tb.workflowMu.RUnlock()
 	if w == nil && tb.broker != nil {
 		return tb.broker.Watchdog()
 	}
@@ -91,22 +91,22 @@ func (tb *Toolbox) currentWatchdog() *autonomy.Watchdog {
 
 // SetBackup attaches the encrypted backup manager for doctor diagnostics.
 func (tb *Toolbox) SetBackup(b *backup.Manager) {
-	tb.restateMu.Lock()
+	tb.workflowMu.Lock()
 	tb.backupMgr = b
-	tb.restateMu.Unlock()
+	tb.workflowMu.Unlock()
 }
 
 func (tb *Toolbox) currentBackup() *backup.Manager {
-	tb.restateMu.RLock()
+	tb.workflowMu.RLock()
 	b := tb.backupMgr
-	tb.restateMu.RUnlock()
+	tb.workflowMu.RUnlock()
 	return b
 }
 
-func (tb *Toolbox) isRestateAlive() bool {
-	tb.restateMu.RLock()
-	fn := tb.restateAliveFn
-	tb.restateMu.RUnlock()
+func (tb *Toolbox) isWorkflowAlive() bool {
+	tb.workflowMu.RLock()
+	fn := tb.workflowAliveFn
+	tb.workflowMu.RUnlock()
 	return fn == nil || fn()
 }
 

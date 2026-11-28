@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"context"
+	"log"
 	"net/http"
 	"net/url"
 	"sort"
@@ -267,7 +268,9 @@ func (s *Service) probeSingleHub(ctx context.Context, e *HubCatalogEntry) {
 			e.Network = health.Network
 		}
 		if s.mem != nil && s.mem.DB() != nil && e.Connected {
-			_ = s.mem.DB().UpdateHostHealth(e.URL, "up", time.Now().Unix())
+			if hErr := s.mem.DB().UpdateHostHealth(e.URL, "up", time.Now().Unix()); hErr != nil {
+				log.Printf("discovery: update catalog host health up %s: %v", e.URL, hErr)
+			}
 		}
 	} else {
 		e.Reachable = false
@@ -277,7 +280,9 @@ func (s *Service) probeSingleHub(ctx context.Context, e *HubCatalogEntry) {
 			e.Error = http.StatusText(code)
 		}
 		if s.mem != nil && s.mem.DB() != nil && e.Connected {
-			_ = s.mem.DB().UpdateHostHealth(e.URL, "down", time.Now().Unix())
+			if hErr := s.mem.DB().UpdateHostHealth(e.URL, "down", time.Now().Unix()); hErr != nil {
+				log.Printf("discovery: update catalog host health down %s: %v", e.URL, hErr)
+			}
 		}
 		return
 	}
@@ -365,13 +370,15 @@ func (s *Service) ConnectAllReachable(ctx context.Context) (connected []string, 
 			continue
 		}
 		if s.mem != nil && s.mem.DB() != nil {
-			_ = s.mem.DB().UpsertHost(store.HostRecord{
+			if uErr := s.mem.DB().UpsertHost(store.HostRecord{
 				URL:      e.URL,
 				State:    "up",
 				Source:   "joined",
 				Blocked:  false,
 				LastSeen: time.Now().Unix(),
-			})
+			}); uErr != nil {
+				log.Printf("discovery: upsert connected hub %s: %v", e.URL, uErr)
+			}
 		}
 		e.Connected = true
 		if e.Source == "blocked" {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -29,7 +30,9 @@ func (b *Broker) saveBboxCursor(hubURL string, seq int64) {
 	if seq <= 0 {
 		return
 	}
-	_ = b.mem.DB().SetJSON("bbox_cursor:"+hubURL, seq)
+	if err := b.mem.DB().SetJSON("bbox_cursor:"+hubURL, seq); err != nil {
+		log.Printf("market: save bbox_cursor %s seq=%d: %v", hubURL, seq, err)
+	}
 }
 
 func (b *Broker) runBboxWorker(ctx context.Context) {
@@ -66,7 +69,9 @@ func (b *Broker) enqueueBboxWork(ctx context.Context, hubURL string, msg hub.Bbo
 	default:
 		if !wait {
 			b.spawnTracked(20*time.Second, func(wCtx context.Context) {
-				_ = b.handleBboxMessage(wCtx, hubURL, msg)
+				if err := b.handleBboxMessage(wCtx, hubURL, msg); err != nil {
+					log.Printf("market: overflow handleBboxMessage %s seq=%d: %v", hubURL, msg.Seq, err)
+				}
 			})
 			return nil
 		}
@@ -352,7 +357,7 @@ func (b *Broker) handleBboxMessage(ctx context.Context, hubURL string, m hub.Bbo
 		expSeller := b.bboxExpected[pResp.OfferID]
 		wantID := b.bboxWantByOffer[pResp.OfferID]
 		b.mu.RUnlock()
-		rc := b.RestateClient()
+		rc := b.WorkflowClient()
 		if wantID == "" {
 			wantID = m.DealID
 		}

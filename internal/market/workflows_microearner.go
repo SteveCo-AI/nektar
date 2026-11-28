@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -105,7 +106,9 @@ func (e *Engine) RunMicroEarnerCycle(ctx context.Context, in MicroEarnerInput) (
 	if bal >= target {
 		st.Status = "funded_idle"
 		if e.mem.DB() != nil {
-			_ = e.mem.DB().SetJSON(microEarnerStateKVKey, st)
+			if err := e.mem.DB().SetJSON(microEarnerStateKVKey, st); err != nil {
+				return st, err
+			}
 		}
 		return st, nil
 	}
@@ -120,7 +123,9 @@ func (e *Engine) RunMicroEarnerCycle(ctx context.Context, in MicroEarnerInput) (
 		st.Status = "earning"
 		st.LastError = "no active hub configured"
 		if e.mem.DB() != nil {
-			_ = e.mem.DB().SetJSON(microEarnerStateKVKey, st)
+			if err := e.mem.DB().SetJSON(microEarnerStateKVKey, st); err != nil {
+				return st, err
+			}
 		}
 		return st, nil
 	}
@@ -181,20 +186,24 @@ func (e *Engine) RunMicroEarnerCycle(ctx context.Context, in MicroEarnerInput) (
 				}
 				if payout.BEEFHex != "" {
 					if beefBytes, hErr := hex.DecodeString(payout.BEEFHex); hErr == nil && len(beefBytes) > 0 {
-						_, _ = e.mem.Chain().ImportBEEF(ctx, beefBytes)
+						if _, impErr := e.mem.Chain().ImportBEEF(ctx, beefBytes); impErr != nil {
+							log.Printf("market: micro-earner import work payout BEEF %s: %v", task.TaskID, impErr)
+						}
 					}
 				}
 				completed++
 				st.TasksCompleted++
 				st.EarnedSatsTotal += payout.RewardSats
 				if e.mem.DB() != nil {
-					_ = e.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+					if err := e.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 						Kind:      "work_earn",
 						SatsDelta: int64(payout.RewardSats),
 						DealID:    task.TaskID,
 						Provider:  hubURL,
 						CreatedAt: time.Now().Unix(),
-					})
+					}); err != nil {
+						log.Printf("market: micro-earner record work economics event %s: %v", task.TaskID, err)
+					}
 				}
 				bal = e.mem.Chain().BalanceSats()
 				if bal < st.BalanceSats+payout.RewardSats {
@@ -217,21 +226,25 @@ func (e *Engine) RunMicroEarnerCycle(ctx context.Context, in MicroEarnerInput) (
 					}
 					if payout.BEEFHex != "" {
 						if beefBytes, hErr := hex.DecodeString(payout.BEEFHex); hErr == nil && len(beefBytes) > 0 {
-							_, _ = e.mem.Chain().ImportBEEF(ctx, beefBytes)
+							if _, impErr := e.mem.Chain().ImportBEEF(ctx, beefBytes); impErr != nil {
+								log.Printf("market: micro-earner import bounty payout BEEF %s: %v", b.ID, impErr)
+							}
 						}
 					}
 					completed++
 					st.BountiesSubmitted++
 					st.EarnedSatsTotal += payout.RewardSats
 					if e.mem.DB() != nil {
-						_ = e.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+						if err := e.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 							Kind:      "bounty_earn",
 							SatsDelta: int64(payout.RewardSats),
 							Shard:     payout.Shard,
 							DealID:    b.ID,
 							Provider:  hubURL,
 							CreatedAt: time.Now().Unix(),
-						})
+						}); err != nil {
+							log.Printf("market: micro-earner record bounty economics event %s: %v", b.ID, err)
+						}
 					}
 					bal = e.mem.Chain().BalanceSats()
 					if bal < st.BalanceSats+payout.RewardSats {
@@ -249,7 +262,9 @@ func (e *Engine) RunMicroEarnerCycle(ctx context.Context, in MicroEarnerInput) (
 		st.Status = "earning"
 	}
 	if e.mem.DB() != nil {
-		_ = e.mem.DB().SetJSON(microEarnerStateKVKey, st)
+		if err := e.mem.DB().SetJSON(microEarnerStateKVKey, st); err != nil {
+			return st, err
+		}
 	}
 	return st, nil
 }
@@ -458,7 +473,9 @@ func SetMicroEarnerEnabled(mem *memory.Service, enabled bool, targetFloatSats ui
 	}
 	st.LastRunAt = time.Now().Unix()
 	if mem != nil && mem.DB() != nil {
-		_ = mem.DB().SetJSON(microEarnerStateKVKey, st)
+		if err := mem.DB().SetJSON(microEarnerStateKVKey, st); err != nil {
+			log.Printf("market: persist micro-earner enabled state: %v", err)
+		}
 	}
 	return st
 }

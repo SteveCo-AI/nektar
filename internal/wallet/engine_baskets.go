@@ -89,10 +89,12 @@ func (e *Engine) filterVerifiedUnspentOutputs(ctx context.Context, chunk []*enti
 			continue
 		}
 		if spent, err := e.verifyOutpointSpent(ctx, *o.TxID, o.Vout, uint64(o.Satoshis), o.LockingScript); err == nil && spent {
-			_ = e.provider.OutputsEntity().Update(ctx, &entity.OutputUpdateSpecification{
+			if uErr := e.provider.OutputsEntity().Update(ctx, &entity.OutputUpdateSpecification{
 				ID:        o.ID,
 				Spendable: &f,
-			})
+			}); uErr != nil {
+				e.logf("wallet: mark spent output %s:%d unspendable: %v", *o.TxID, o.Vout, uErr)
+			}
 			pruned++
 			continue
 		}

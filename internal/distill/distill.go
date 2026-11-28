@@ -211,14 +211,16 @@ func (d *Distiller) RunCycle(ctx context.Context, opts RunOpts) (*CycleSummary, 
 				if len(scrub.BlockedRules) > 0 {
 					ruleID = scrub.BlockedRules[0]
 				}
-				_ = d.mem.DB().RecordDistillQuarantine(store.DistillQuarantineRecord{
+				if qErr := d.mem.DB().RecordDistillQuarantine(store.DistillQuarantineRecord{
 					ID:          fmt.Sprintf("q-%s-%d-%s", shard, frag.Seq, ruleID),
 					Shard:       shard,
 					Seq:         frag.Seq,
 					RuleID:      ruleID,
 					ContentHash: scrub.ContentHashHex,
 					CreatedAt:   now,
-				})
+				}); qErr != nil {
+					sum.Errors = append(sum.Errors, fmt.Sprintf("%s#%d: quarantine: %v", shard, frag.Seq, qErr))
+				}
 				continue
 			case ScrubDroppedLowSignal:
 				sum.DroppedLowSignal++
@@ -331,7 +333,9 @@ func (d *Distiller) RunCycle(ctx context.Context, opts RunOpts) (*CycleSummary, 
 		}
 
 		if maxSeenSeq > cursor {
-			_ = d.mem.DB().SetDistillCursor(shard, maxSeenSeq)
+			if cErr := d.mem.DB().SetDistillCursor(shard, maxSeenSeq); cErr != nil {
+				sum.Errors = append(sum.Errors, fmt.Sprintf("%s: set distill cursor %d: %v", shard, maxSeenSeq, cErr))
+			}
 		}
 	}
 
@@ -361,7 +365,7 @@ func (d *Distiller) RunCycle(ctx context.Context, opts RunOpts) (*CycleSummary, 
 					"currentPriceSats": d.cfg.DefaultPriceSats,
 					"decayIntervalSec": 86400,
 				})
-				_ = d.mem.DB().SaveSellListing(store.SellListing{
+				if lErr := d.mem.DB().SaveSellListing(store.SellListing{
 					Shard:              marketShard,
 					Domains:            []string{domain},
 					PriceSats:          d.cfg.DefaultPriceSats,
@@ -370,7 +374,9 @@ func (d *Distiller) RunCycle(ctx context.Context, opts RunOpts) (*CycleSummary, 
 					AllowRaw:           false,
 					DynamicPricingJSON: dynJSON,
 					Active:             true,
-				})
+				}); lErr != nil {
+					sum.Errors = append(sum.Errors, fmt.Sprintf("%s: save sell listing: %v", marketShard, lErr))
+				}
 			}
 		}
 	}

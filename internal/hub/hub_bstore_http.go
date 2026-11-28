@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -130,7 +131,9 @@ func (n *Node) handleChirpGet(w http.ResponseWriter, r *http.Request) {
 			uResp.Body.Close()
 			cancel()
 			if rBodyErr == nil && len(fetched) <= bstack.MaxChirpObjectBytes && sha256.Sum256(fetched) == want {
-				_ = n.objects.PutObject(want, fetched)
+				if pErr := n.objects.PutObject(want, fetched); pErr != nil {
+					log.Printf("hub bstore: cache PutObject %x: %v", want[:8], pErr)
+				}
 				data = fetched
 				err = nil
 				break

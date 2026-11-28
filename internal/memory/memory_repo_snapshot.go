@@ -402,17 +402,6 @@ func (s *Service) commitFileSnapshotTx(
 
 // commitFileSnapshot atomically persists a full tree snapshot, records a signed L1-MPE canonical leaf
 // fragment record for anchoring, signs the CommitObject, updates the branch head, and optionally anchors.
-func (s *Service) commitFileSnapshot(
-	ctx context.Context,
-	repo, branch string,
-	files map[string][]byte,
-	parents []memrepo.ParentRef,
-	message, class string,
-	autoAnchor bool,
-	principal *policy.Principal,
-) (*memrepo.CommitObject, string, error) {
-	return s.commitFileSnapshotWithOpts(ctx, repo, branch, files, parents, message, class, autoAnchor, principal, nil)
-}
 
 func (s *Service) commitFileSnapshotWithOpts(
 	ctx context.Context,

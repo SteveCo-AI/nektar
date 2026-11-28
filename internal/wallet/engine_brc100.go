@@ -193,7 +193,9 @@ func (e *Engine) callTBCreateAction(ctx context.Context, args sdkwallet.CreateAc
 		}, orig, false)
 		if sErr != nil {
 			if preBroadcast && !IsUncertainBroadcastError(sErr) {
-				_, _ = e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, orig)
+				if _, aErr := e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, orig); aErr != nil {
+					e.logf("wallet: abort signable action: %v", aErr)
+				}
 			}
 			return nil, sErr
 		}
@@ -219,17 +221,27 @@ func (e *Engine) callTBCreateAction(ctx context.Context, args sdkwallet.CreateAc
 		e.actionMu.Unlock()
 	}
 	if sinkTxID, sinkErr := errSink.get(); sinkErr != nil {
+		var mErr error
 		if errors.Is(sinkErr, ErrBroadcastUnknown) && sinkTxID != "" {
-			_ = e.MarkSubmissionUnknown(ctx, sinkTxID)
+			if mErr = e.MarkSubmissionUnknown(ctx, sinkTxID); mErr != nil {
+				e.logf("wallet: mark submission_unknown %s failed: %v", sinkTxID, mErr)
+			}
 		}
+		outErr := sinkErr
 		if err != nil {
-			return nil, fmt.Errorf("%w (%v)", sinkErr, err)
+			outErr = fmt.Errorf("%w (%v)", sinkErr, err)
 		}
-		return nil, sinkErr
+		if mErr != nil {
+			return nil, errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+		}
+		return nil, outErr
 	}
 	if err != nil {
 		if errors.Is(err, ErrBroadcastUnknown) && res != nil && !res.Txid.IsEqual(&chainhash.Hash{}) {
-			_ = e.MarkSubmissionUnknown(ctx, res.Txid.String())
+			if mErr := e.MarkSubmissionUnknown(ctx, res.Txid.String()); mErr != nil {
+				e.logf("wallet: mark submission_unknown %s failed: %v", res.Txid.String(), mErr)
+				return nil, errors.Join(err, fmt.Errorf("mark submission_unknown: %w", mErr))
+			}
 		}
 		return nil, err
 	}
@@ -254,18 +266,28 @@ func (e *Engine) signActionGuardedWithOrigin(ctx context.Context, args sdkwallet
 	callCtx, errSink := withPostErrSink(ctx)
 	res, err := e.tb.SignAction(callCtx, args, e.normalizeOrig(originator))
 	if sinkTxID, sinkErr := errSink.get(); sinkErr != nil {
+		var mErr error
 		if errors.Is(sinkErr, ErrBroadcastUnknown) && sinkTxID != "" {
-			_ = e.MarkSubmissionUnknown(ctx, sinkTxID)
+			if mErr = e.MarkSubmissionUnknown(ctx, sinkTxID); mErr != nil {
+				e.logf("wallet: mark submission_unknown %s failed: %v", sinkTxID, mErr)
+			}
 		}
 		preBroadcast := errSink.isPreBroadcast()
+		outErr := sinkErr
 		if err != nil {
-			return nil, preBroadcast, fmt.Errorf("%w (%v)", sinkErr, err)
+			outErr = fmt.Errorf("%w (%v)", sinkErr, err)
 		}
-		return nil, preBroadcast, sinkErr
+		if mErr != nil {
+			return nil, preBroadcast, errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+		}
+		return nil, preBroadcast, outErr
 	}
 	if err != nil {
 		if errors.Is(err, ErrBroadcastUnknown) && res != nil && !res.Txid.IsEqual(&chainhash.Hash{}) {
-			_ = e.MarkSubmissionUnknown(ctx, res.Txid.String())
+			if mErr := e.MarkSubmissionUnknown(ctx, res.Txid.String()); mErr != nil {
+				e.logf("wallet: mark submission_unknown %s failed: %v", res.Txid.String(), mErr)
+				return nil, !IsUncertainBroadcastError(err), errors.Join(err, fmt.Errorf("mark submission_unknown: %w", mErr))
+			}
 		}
 		return nil, !IsUncertainBroadcastError(err), err
 	}
@@ -299,12 +321,16 @@ func (e *Engine) runExplicitSignAction(
 	}
 	tx, err := transaction.NewTransactionFromBEEF(created.SignableTransaction.Tx)
 	if err != nil {
-		_, _ = e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, e.cfg.Originator)
+		if _, aErr := e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, e.cfg.Originator); aErr != nil {
+			e.logf("wallet: abort signable action: %v", aErr)
+		}
 		return nil, err
 	}
 	spends, err := buildSpends(tx)
 	if err != nil {
-		_, _ = e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, e.cfg.Originator)
+		if _, aErr := e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, e.cfg.Originator); aErr != nil {
+			e.logf("wallet: abort signable action: %v", aErr)
+		}
 		return nil, err
 	}
 	res, preBroadcast, err := e.signActionGuardedWithOrigin(signCtx, sdkwallet.SignActionArgs{
@@ -316,7 +342,9 @@ func (e *Engine) runExplicitSignAction(
 	}, e.cfg.Originator, wakeFuel)
 	if err != nil {
 		if preBroadcast && !IsUncertainBroadcastError(err) {
-			_, _ = e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, e.cfg.Originator)
+			if _, aErr := e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, e.cfg.Originator); aErr != nil {
+				e.logf("wallet: abort signable action: %v", aErr)
+			}
 		}
 		return nil, err
 	}

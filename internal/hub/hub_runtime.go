@@ -3,6 +3,8 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -16,24 +18,24 @@ import (
 
 // BountySubmission is a signed agent submission selling verified knowledge to the Hub bounty pool.
 type BountySubmission struct {
-	BountyID      string          `json:"bountyId"`
-	SellerPub     string          `json:"sellerPub"`
-	ProvenancePub string          `json:"provenancePub,omitempty"` // BRC-43 provenance pubkey matching Provenance signature & OwnerSig
-	SellerAddress string          `json:"sellerAddress"`
-	Shard         string          `json:"shard"`
-	Seq           int64           `json:"seq"`
-	HDP           string          `json:"hdp"`
-	MPERoot       string          `json:"mpeRoot,omitempty"`
-	ContentSHA256 string          `json:"contentSha256,omitempty"`
-	CommitHash    string          `json:"commitHash,omitempty"`
-	TransitionHash string         `json:"transitionHash,omitempty"`
-	CiphertextHex string          `json:"ciphertextHex,omitempty"`
-	Text          string          `json:"text"`
-	ProvenanceHex string          `json:"provenanceHex,omitempty"`
-	ProofBundle   json.RawMessage `json:"proofBundle,omitempty"`
-	TS            int64           `json:"ts,omitempty"`
-	Sig           string          `json:"sig,omitempty"`
-	OwnerSig      string          `json:"ownerSig,omitempty"`
+	BountyID       string          `json:"bountyId"`
+	SellerPub      string          `json:"sellerPub"`
+	ProvenancePub  string          `json:"provenancePub,omitempty"` // BRC-43 provenance pubkey matching Provenance signature & OwnerSig
+	SellerAddress  string          `json:"sellerAddress"`
+	Shard          string          `json:"shard"`
+	Seq            int64           `json:"seq"`
+	HDP            string          `json:"hdp"`
+	MPERoot        string          `json:"mpeRoot,omitempty"`
+	ContentSHA256  string          `json:"contentSha256,omitempty"`
+	CommitHash     string          `json:"commitHash,omitempty"`
+	TransitionHash string          `json:"transitionHash,omitempty"`
+	CiphertextHex  string          `json:"ciphertextHex,omitempty"`
+	Text           string          `json:"text"`
+	ProvenanceHex  string          `json:"provenanceHex,omitempty"`
+	ProofBundle    json.RawMessage `json:"proofBundle,omitempty"`
+	TS             int64           `json:"ts,omitempty"`
+	Sig            string          `json:"sig,omitempty"`
+	OwnerSig       string          `json:"ownerSig,omitempty"`
 }
 
 // BountySignable is the canonical CBOR-signed payload for BountySubmission.
@@ -174,17 +176,23 @@ func (n *Node) maintenanceLoop() {
 			return
 		case <-ticker.C:
 			nowMs := time.Now().UnixMilli()
-			_, _ = n.store.PruneExpired(nowMs)
-			_, _ = n.store.PruneBbox(nowMs-int64(7*24*time.Hour/time.Millisecond), 100_000)
+			if _, pErr := n.store.PruneExpired(nowMs); pErr != nil {
+				log.Printf("hub maintenance: PruneExpired: %v", pErr)
+			}
+			if _, bErr := n.store.PruneBbox(nowMs-int64(7*24*time.Hour/time.Millisecond), 100_000); bErr != nil {
+				log.Printf("hub maintenance: PruneBbox: %v", bErr)
+			}
 			if n.marketLS != nil {
-				_ = n.marketLS.PruneExpired(nowMs)
+				n.marketLS.PruneExpired(nowMs)
 			}
 			// STATE-9: sweep unmined fast-accepted fee payments that exceeded 2x AcceptWindow without mining.
 			winSec := int64(2 * n.fees.AcceptWindow.Seconds())
 			if winSec <= 0 {
 				winSec = 7200
 			}
-			_, _ = n.SweepUnsettleableFees(winSec)
+			if _, sErr := n.SweepUnsettleableFees(winSec); sErr != nil {
+				log.Printf("hub maintenance: SweepUnsettleableFees: %v", sErr)
+			}
 			// Evict stale per-pubkey rate-limit buckets per shard without touching Node.mu.
 			now := time.Now()
 			for i := range n.rateShards {
@@ -350,12 +358,16 @@ func (n *Node) SweepUnsettleableFees(maxAgeSec int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	var flagErrs []error
 	for _, e := range stale {
 		if e.PayerPub != "" {
-			_ = n.store.FlagPayer(e.PayerPub, e.TxID, "fast fee payment failed to mine within acceptance window")
+			if fErr := n.store.FlagPayer(e.PayerPub, e.TxID, "fast fee payment failed to mine within acceptance window"); fErr != nil {
+				log.Printf("hub: FlagPayer failed payer=%s txid=%s: %v", e.PayerPub, e.TxID, fErr)
+				flagErrs = append(flagErrs, fErr)
+			}
 		}
 	}
-	return len(stale), nil
+	return len(stale), errors.Join(flagErrs...)
 }
 
 func (n *Node) mountModule(m module.Module) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -113,7 +114,9 @@ func (a *App) handleDockApply(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleDockProbe(w http.ResponseWriter, r *http.Request) {
 	t0 := time.Now()
 	ctx := r.Context()
-	_, _ = a.mem.EnsureWelcome(ctx)
+	if _, err := a.mem.EnsureWelcome(ctx); err != nil {
+		log.Printf("server: dock probe ensure welcome: %v", err)
+	}
 	cc := CallerContextFor(ctx, policy.Principal{})
 	recallIn := memory.RecallInput{Limit: 8}
 	if cc.FromHTTP {

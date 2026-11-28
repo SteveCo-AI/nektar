@@ -1,5 +1,8 @@
 # Developer guide (DOC-002)
 
+> [!WARNING]
+> **Historical v0.1-TS documentation**: Parts of this document still reference the pre-Go TypeScript/pnpm monorepo (`packages/*`, `pnpm`). For the current pure-Go 1.27 single-binary architecture and commands, see [AGENTS.md](../AGENTS.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [OPERATIONS.md](OPERATIONS.md), and [ENVIRONMENT.md](ENVIRONMENT.md).
+
 ## Hard rules
 
 1. **Never hand-write Bitcoin Script.** Custom locking logic is a Rúnar contract in `packages/contracts/src/*.runar.ts`. SDK P2PKH is used only for fee funding.

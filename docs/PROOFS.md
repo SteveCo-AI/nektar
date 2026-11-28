@@ -1,5 +1,8 @@
 # What each proof proves — and what it does not (DOC-003)
 
+> [!WARNING]
+> **Historical v0.1-TS references**: The honesty semantics below remain binding, but some code paths in the table reference pre-Go TypeScript modules (`*.ts`, STARKs). Current Go implementations live in `internal/core`, `internal/contracts`, `internal/reasoning`, and `internal/memrepo` — see [AGENTS.md](../AGENTS.md).
+
 **Ground rule (SEC-007, VER-009).** No proof in nektar establishes that a statement is _true_. Proofs establish **inclusion**, **integrity**, **ordering**, **authorization** and **existence by a time**. A lie written correctly is preserved, proven as recorded, and stays a lie. The offline e2e ("origin falsehood") enforces this as a test.
 
 **Which proof for which job.** The Merkle+BEEF bundle is for citations — the verifier must _see the leaf_ to check a claim. The STARK hides the leaf _by design_ ("some leaf is in the anchored tree") — it's for privacy proofs and dispute objects, never a substitute for "check my quote."

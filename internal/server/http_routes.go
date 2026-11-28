@@ -140,7 +140,10 @@ func (a *App) buildMux() http.Handler {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		_ = market.SyncPolicyFromDB(a.mem.DB(), a.mkt.Policy())
+		if err := market.SyncPolicyFromDB(a.mem.DB(), a.mkt.Policy()); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "sync policy after revoke: " + err.Error()})
+			return
+		}
 		a.BroadcastDashboardEvent("policy_revoked")
 		writeJSON(w, http.StatusOK, map[string]any{"revoked": id})
 	})))
@@ -155,7 +158,10 @@ func (a *App) buildMux() http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		a.mkt.Policy().SetKillSwitch(in.Enabled)
+		if err := a.mkt.Policy().SetKillSwitchChecked(in.Enabled); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "persist kill switch: " + err.Error()})
+			return
+		}
 		a.BroadcastDashboardEvent("kill_switch")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "killSwitch": in.Enabled})
 	})))

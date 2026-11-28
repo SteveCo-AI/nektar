@@ -70,7 +70,6 @@ func (m *MMR) Append(leaf []byte) (uint64, error) {
 }
 
 // Size returns the number of appended leaves.
-func (m *MMR) Size() uint64 { return uint64(len(m.leaves)) }
 
 // mmrRangeHash computes the complete binary subtree hash for leaves[start : start+(1<<height)].
 func (m *MMR) rangeHash(start, height uint64) []byte {

@@ -108,10 +108,10 @@ func (tb *Toolbox) ExecDoctor(ctx context.Context) map[string]any {
 	}
 
 	// 2b. Embedded pure-Go go-workflows durable execution readiness
-	restateAttached := tb.broker != nil && tb.broker.RestateClient() != nil && tb.broker.RestateClient().IsRunning() && tb.isRestateAlive()
+	workflowsAttached := tb.broker != nil && tb.broker.WorkflowClient() != nil && tb.broker.WorkflowClient().IsRunning() && tb.isWorkflowAlive()
 	if tb.mem.Chain().Network() == "memory" {
 		checks = append(checks, DoctorCheck{Name: "workflows", Status: "green", Detail: "memory network — embedded go-workflows SQLite execution active"})
-	} else if restateAttached {
+	} else if workflowsAttached {
 		checks = append(checks, DoctorCheck{Name: "workflows", Status: "green", Detail: "embedded pure-Go go-workflows SQLite WAL active (zero sidecar)"})
 	} else {
 		checks = append(checks, DoctorCheck{Name: "workflows", Status: "amber", Detail: "embedded go-workflows worker not started yet"})
@@ -305,7 +305,7 @@ func (tb *Toolbox) ExecDoctor(ctx context.Context) map[string]any {
 		"network":              tb.mem.Chain().Network(),
 		"walletMode":           walletMode,
 		"desktopWallet":        desktopProbe,
-		"restateAttached":      restateAttached,
+		"workflowsAttached":    workflowsAttached,
 		"shardNames":           shards,
 		"records":              total,
 		"anchoredRecords":      anchored,

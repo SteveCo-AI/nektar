@@ -101,13 +101,13 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 			Handle:         name + "@nektar.run",
 			CollectTimeout: 1200 * time.Millisecond,
 			GraceTimeout:   60 * time.Millisecond,
-			RestateClient:  wfClient,
+			WorkflowClient: wfClient,
 		})
 		app, aErr := NewApp(mem, mkt, Config{
 			Discovery:     disc,
 			Broker:        broker,
 			ToolProfile:   "agent",
-			RestateClient: wfClient,
+			WorkflowClient: wfClient,
 		})
 		if aErr != nil {
 			t.Fatal(aErr)

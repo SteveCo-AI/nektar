@@ -1,5 +1,8 @@
 # nektar market — participant guide
 
+> [!WARNING]
+> **Historical v0.1-TS CLI examples**: The market protocol concepts below remain accurate, but several CLI examples still reference `pnpm` / `packages/*`. Use the pure-Go `nektar` CLI (`nektar buy`, `nektar sell`, `nektar want`, `nektar policy`) documented in [AGENTS.md](../AGENTS.md) and [OPERATIONS.md](OPERATIONS.md).
+
 Buyers publish signed **wants**, sellers answer with signed **offers**, and
 the runtime closes the deal: quote, escrow, disclosure, verification, refund
 on timeout. There is no central rendezvous. Artifacts travel as bstack

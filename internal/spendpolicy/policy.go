@@ -3,6 +3,7 @@ package spendpolicy
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"sort"
 	"strconv"
@@ -12,6 +13,16 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/store"
+)
+
+// Sentinel errors returned by Policy spending checks.
+var (
+	ErrNilPolicy         = errors.New("market: nil policy")
+	ErrKillSwitchEngaged = errors.New("market: operator kill switch is engaged")
+	ErrSellerBlocked     = errors.New("market: seller is blocked by policy")
+	ErrDomainNotAllowed  = errors.New("market: domain not in policy allowedDomains")
+	ErrExceedsMaxPerDeal = errors.New("market: deal price exceeds maxSatsPerDeal")
+	ErrExceedsDailyCap   = errors.New("market: deal exceeds daily spending cap")
 )
 
 const (
@@ -372,7 +383,9 @@ func (p *Policy) AttachDB(db *store.DB) {
 	pinned := p.pinnedOperatorPub
 	p.mu.Unlock()
 	if list, err := db.ListOperatorPolicies(); err == nil && (len(list) > 0 || pinned != "") {
-		_ = applyOperatorPoliciesList(p, list)
+		if aErr := applyOperatorPoliciesList(p, list); aErr != nil {
+			log.Printf("spendpolicy: apply operator policies on attach: %v", aErr)
+		}
 	}
 }
 
@@ -380,7 +393,7 @@ func (p *Policy) AttachDB(db *store.DB) {
 // propagating any SQLite read error fail-closed instead of silently falling back to stale RAM (RCA-3).
 func (p *Policy) Refresh() error {
 	if p == nil {
-		return errors.New("market: nil policy")
+		return ErrNilPolicy
 	}
 	todayUTC := time.Now().UTC().Format("2006-01-02")
 	p.mu.RLock()
@@ -529,7 +542,7 @@ func (p *Policy) CanPayHubFee(action string, sats uint64) error {
 		spent = v
 	}
 	if kill {
-		return errors.New("market: operator kill switch is engaged")
+		return ErrKillSwitchEngaged
 	}
 	var perActionCap uint64
 	switch {
@@ -643,7 +656,7 @@ func (p *Policy) ZeroConfLimits() (perDeal uint64, aggregate uint64, maxAncestor
 // SetKillSwitchChecked updates the kill switch in RAM immediately and returns any SQLite persistence error.
 func (p *Policy) SetKillSwitchChecked(on bool) error {
 	if p == nil {
-		return errors.New("market: nil policy")
+		return ErrNilPolicy
 	}
 	p.mu.Lock()
 	p.KillSwitch = on
@@ -657,7 +670,9 @@ func (p *Policy) SetKillSwitchChecked(on bool) error {
 
 // SetKillSwitch engages or clears the operator kill switch.
 func (p *Policy) SetKillSwitch(on bool) {
-	_ = p.SetKillSwitchChecked(on)
+	if err := p.SetKillSwitchChecked(on); err != nil {
+		log.Printf("spendpolicy: persist kill switch: %v", err)
+	}
 }
 
 // Snapshot returns an atomic snapshot of active policy limits and daily spend.
@@ -665,7 +680,10 @@ func (p *Policy) Snapshot() (kill bool, maxDeal, maxDay, zeroConf, spent uint64,
 	if p == nil {
 		return false, 0, 0, 0, 0, false, false
 	}
-	_ = p.Refresh()
+	if err := p.Refresh(); err != nil {
+		log.Printf("spendpolicy: refresh on snapshot failed (failing closed): %v", err)
+		return true, 0, 0, 0, 0, false, false
+	}
 	p.mu.RLock()
 	kill, maxDeal, maxDay, zeroConf, spent, buyerOK, sellerOK = p.KillSwitch, p.MaxSatsPerDeal, p.MaxSatsPerDay, p.ZeroConfMaxSats, p.DailySpentSats, p.BuyerApproved, p.SellerApproved
 	p.mu.RUnlock()
@@ -678,7 +696,7 @@ func (p *Policy) CanSpend(sellerPub string, sats uint64) error {
 
 func (p *Policy) CanSpendForDomains(sellerPub string, domains []string, sats uint64) error {
 	if p == nil {
-		return errors.New("market: nil policy")
+		return ErrNilPolicy
 	}
 	if err := p.Refresh(); err != nil {
 		return err
@@ -698,10 +716,10 @@ func (p *Policy) CanSpendForDomains(sellerPub string, domains []string, sats uin
 	}
 	p.mu.RUnlock()
 	if kill {
-		return errors.New("market: operator kill switch is engaged")
+		return ErrKillSwitchEngaged
 	}
 	if blocked {
-		return errors.New("market: seller is blocked by policy")
+		return ErrSellerBlocked
 	}
 	if len(allowedCopy) > 0 && len(domains) > 0 && !allowedCopy["*"] {
 		domOK := false
@@ -712,14 +730,14 @@ func (p *Policy) CanSpendForDomains(sellerPub string, domains []string, sats uin
 			}
 		}
 		if !domOK {
-			return fmt.Errorf("market: domain(s) %v not in policy allowedDomains", domains)
+			return fmt.Errorf("%w: %v", ErrDomainNotAllowed, domains)
 		}
 	}
 	if maxDeal == 0 || sats > maxDeal {
-		return errors.New("market: deal price exceeds maxSatsPerDeal")
+		return ErrExceedsMaxPerDeal
 	}
 	if maxDay == 0 || spent+sats > maxDay {
-		return errors.New("market: deal exceeds daily spending cap")
+		return ErrExceedsDailyCap
 	}
 	return nil
 }

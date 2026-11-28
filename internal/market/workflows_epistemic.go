@@ -2,6 +2,7 @@ package market
 
 import (
 	"context"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -110,11 +111,13 @@ func (e *Engine) ExecuteEpistemicTransition(ctx context.Context, shard string, i
 		if b != nil {
 			anchorTxID = b.TxID
 			anchorN = b.N
-			_, _ = e.EmitTxEventLocal(ctx, b.TxID, TxEventInput{
+			if _, eErr := e.EmitTxEventLocal(ctx, b.TxID, TxEventInput{
 				Kind:       "broadcast",
 				Shard:      sh,
 				ObservedAt: time.Now().Unix(),
-			})
+			}); eErr != nil {
+				log.Printf("market: EmitTxEventLocal anchor %s: %v", b.TxID, eErr)
+			}
 		}
 	}
 	st := e.loadEpistemicStateFromDB(sh)
@@ -143,11 +146,13 @@ func (e *Engine) ExecuteEpistemicAnchor(ctx context.Context, shard string) (*Epi
 		return nil, err
 	}
 	if b != nil && b.TxID != "" {
-		_, _ = e.EmitTxEventLocal(ctx, b.TxID, TxEventInput{
+		if _, eErr := e.EmitTxEventLocal(ctx, b.TxID, TxEventInput{
 			Kind:       "broadcast",
 			Shard:      sh,
 			ObservedAt: time.Now().Unix(),
-		})
+		}); eErr != nil {
+			log.Printf("market: EmitTxEventLocal anchor %s: %v", b.TxID, eErr)
+		}
 	}
 	st := e.loadEpistemicStateFromDB(sh)
 	return &st, nil

@@ -3,12 +3,11 @@ package market
 import (
 	"context"
 	"encoding/hex"
+	"log"
 	"os"
 	"strings"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/verify"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -28,16 +27,8 @@ func (b *Broker) verifyMarketEventBEEF(ctx context.Context, ev bstack.MarketEven
 		return ev.Payload, true, false
 	}
 	offchainAds := os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1"
-	var tx *transaction.Transaction
-	_, parsedTx, _, pErr := guard.ParseBEEF(ev.BEEF, guard.DefaultBound)
-	if pErr == nil && parsedTx != nil {
-		tx = parsedTx
-	} else if (!isLive || offchainAds) && pErr != nil && strings.Contains(pErr.Error(), "no inputs") && len(ev.BEEF) <= 64<<10 {
-		if t0, tErr := transaction.NewTransactionFromBEEF(ev.BEEF); tErr == nil && t0 != nil && len(t0.Inputs) == 0 {
-			tx = t0
-		}
-	}
-	if tx == nil || (ev.TxID != "" && !strings.EqualFold(tx.TxID().String(), ev.TxID)) || int(ev.Vout) >= len(tx.Outputs) {
+	_, tx, pErr := bstack.ParseCarrierBEEF(ev.BEEF, !isLive || offchainAds)
+	if pErr != nil || tx == nil || (ev.TxID != "" && !strings.EqualFold(tx.TxID().String(), ev.TxID)) || int(ev.Vout) >= len(tx.Outputs) {
 		return bstack.MarketPayload{}, false, false
 	}
 	if isLive && (len(tx.Inputs) > 0 || !offchainAds) {
@@ -358,7 +349,7 @@ func (b *Broker) dispatchAnnounceToStandingOrders(ann bstack.AnnounceAd) {
 	}
 	b.spawnTracked(15*time.Second, func(ctx context.Context) {
 		for _, entry := range matched {
-			_ = b.PublishWantForStandingOrderNMU(ctx, StandingOrderState{
+			if err := b.PublishWantForStandingOrderNMU(ctx, StandingOrderState{
 				OrderID:           entry.OrderID,
 				Domains:           entry.Domains,
 				Query:             entry.Query,
@@ -369,7 +360,9 @@ func (b *Broker) dispatchAnnounceToStandingOrders(ann bstack.AnnounceAd) {
 				FreshnessClass:    entry.FreshnessClass,
 				RequiredRights:    entry.RequiredRights,
 				PricingMode:       entry.PricingMode,
-			})
+			}); err != nil {
+				log.Printf("market: publish standing order want %s: %v", entry.OrderID, err)
+			}
 		}
 	})
 }
@@ -377,7 +370,7 @@ func (b *Broker) dispatchAnnounceToStandingOrders(ann bstack.AnnounceAd) {
 // dispatchOfferToStandingOrders wakes any active durable Restate StandingOrder workflows whose
 // domain & maxSats match an incoming verified OfferAd from the Hub SSE stream.
 func (b *Broker) dispatchOfferToStandingOrders(off bstack.OfferAd) {
-	rc := b.RestateClient()
+	rc := b.WorkflowClient()
 	if rc == nil || b.mem == nil || b.mem.DB() == nil {
 		return
 	}
@@ -413,7 +406,9 @@ func (b *Broker) dispatchOfferToStandingOrders(off bstack.OfferAd) {
 	}
 	b.spawnTracked(10*time.Second, func(ctx context.Context) {
 		for _, orderID := range targets {
-			_, _ = rc.SignalStandingOrderOfferAsync(ctx, orderID, off)
+			if _, err := rc.SignalStandingOrderOfferAsync(ctx, orderID, off); err != nil {
+				log.Printf("market: signal standing order %s with offer %s: %v", orderID, off.OfferID, err)
+			}
 		}
 	})
 }

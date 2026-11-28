@@ -296,7 +296,9 @@ func (m *Manager) BackupNow(ctx context.Context) (*Result, error) {
 	stCopy := m.status
 	m.mu.Unlock()
 	if m.cfg.DB != nil && err == nil {
-		_ = m.cfg.DB.SetJSON(backupStatusKVKey, stCopy)
+		if sErr := m.cfg.DB.SetJSON(backupStatusKVKey, stCopy); sErr != nil {
+			err = fmt.Errorf("backup: persist status: %w", sErr)
+		}
 	}
 	if m.cfg.OnComplete != nil {
 		m.cfg.OnComplete(stCopy)

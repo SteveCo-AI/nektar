@@ -6,6 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -284,6 +287,21 @@ func TestBlobLevelAndClassCommittedInHash(t *testing.T) {
 	}
 	if hTampered == b1.BlobHash {
 		t.Fatal("downgrading BlobObject.Level did not change BlobHash!")
+	}
+}
+
+func TestReadCapsuleStreamWrapsMaxBytesError(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader([]byte("NKTCAP1\x001234")))
+	w := httptest.NewRecorder()
+	limited := http.MaxBytesReader(w, req.Body, 4)
+	_, err := ReadCapsuleStream(limited, CapsuleVerifyOpts{})
+	var maxErr *http.MaxBytesError
+	if !errors.As(err, &maxErr) {
+		t.Fatalf("expected *http.MaxBytesError wrapped from ReadCapsuleStream header read, got %v", err)
+	}
+	_, eofErr := ReadCapsuleStream(bytes.NewReader([]byte("NKT")), CapsuleVerifyOpts{})
+	if !errors.Is(eofErr, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF wrapped from short header read, got %v", eofErr)
 	}
 }
 

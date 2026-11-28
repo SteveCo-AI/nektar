@@ -143,7 +143,9 @@ func wireHermesConfigYaml(cfgPath string, dry, uninstall bool) (bool, error) {
 	}
 	// Save one-time backup of existing config before mutating.
 	if len(raw) > 0 && !fileExists(cfgPath+".nektar.bak") {
-		_ = os.WriteFile(cfgPath+".nektar.bak", raw, 0o600)
+		if err := os.WriteFile(cfgPath+".nektar.bak", raw, 0o600); err != nil {
+			return false, fmt.Errorf("dock: write backup %s.nektar.bak: %w", cfgPath, err)
+		}
 	}
 	return true, writeFileAtomic(cfgPath, []byte(next), 0o600)
 }

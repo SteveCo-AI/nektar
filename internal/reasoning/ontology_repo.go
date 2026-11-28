@@ -382,7 +382,7 @@ func DefaultOntologyManifest(domain string) OntologyManifest {
 				{ID: "agent:a2a", Type: "Protocol", Aliases: []string{"A2A", "agent.json"}},
 				{ID: "agent:cedar", Type: "PolicyEngine", Aliases: []string{"Cedar", "cedar-go", "PolicySet"}},
 				{ID: "agent:mangle", Type: "Reasoner", Aliases: []string{"Mangle", "mangle-go", "Datalog"}},
-				{ID: "agent:restate", Type: "Runtime", Aliases: []string{"Restate", "restate-server", "StandingOrder", "BuyerDeal", "SellerDeal", "SleepCycle"}},
+				{ID: "agent:workflows", Type: "Runtime", Aliases: []string{"go-workflows", "workflows", "StandingOrder", "BuyerDeal", "SellerDeal", "SleepCycle"}},
 				{ID: "agent:jev", Type: "Matcher", Aliases: []string{"Jev", "System One", "OpenJev", "Decis", "kev-0.8b"}},
 				{ID: "agent:claude_code", Type: "Client", Aliases: []string{"Claude Code", "claude-code"}},
 				{ID: "agent:codex", Type: "Client", Aliases: []string{"Codex", "Codex CLI"}},

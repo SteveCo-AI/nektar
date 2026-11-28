@@ -532,7 +532,9 @@ CREATE INDEX IF NOT EXISTS idx_obligations_status ON obligations(status, deadlin
 				}
 				_ = rows.Close()
 				for _, p := range pairs {
-					_, _ = tx.Exec(`UPDATE deals SET chosen_offer_id = ? WHERE deal_id = ?`, p.off, p.id)
+					if _, err := tx.Exec(`UPDATE deals SET chosen_offer_id = ? WHERE deal_id = ?`, p.off, p.id); err != nil {
+						return err
+					}
 				}
 			}
 			const scaleDDL = `

@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"strings"
 	"time"
 )
@@ -136,8 +137,12 @@ func (s *Store) ReleaseFeeClaim(txid string) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, _ = tx.Exec(`DELETE FROM hub_fee_claim_inputs WHERE txid = ?`, txid)
-	_, _ = tx.Exec(`DELETE FROM hub_fee_claims WHERE txid = ?`, txid)
+	if _, err := tx.Exec(`DELETE FROM hub_fee_claim_inputs WHERE txid = ?`, txid); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM hub_fee_claims WHERE txid = ?`, txid); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -376,12 +381,14 @@ func (s *Store) RefundUnusedEgress(payerPub string, unusedEvents, msatsPerEvent 
 	now := time.Now().Unix()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, _ = s.sql.Exec(`
+	if _, err := s.sql.Exec(`
 		UPDATE hub_egress_credits
 		SET balance_msats = balance_msats + ?,
 		    total_events_delivered = CASE WHEN total_events_delivered >= ? THEN total_events_delivered - ? ELSE 0 END,
 		    updated_at = ?
-		WHERE payer_pub = ?`, refund, unusedEvents, unusedEvents, now, payerPub)
+		WHERE payer_pub = ?`, refund, unusedEvents, unusedEvents, now, payerPub); err != nil {
+		log.Printf("hub store: RefundUnusedEgress payer=%s: %v", payerPub, err)
+	}
 }
 
 // SweepExpiredFastFees transitions unmined fast-accepted fee payments older than maxAgeSec to 'lost'
@@ -409,9 +416,26 @@ func (s *Store) SweepExpiredFastFees(maxAgeSec int64) ([]FeeLedgerEntry, error) 
 		}
 		stale = append(stale, e)
 	}
+	if rErr := rows.Err(); rErr != nil {
+		rows.Close()
+		return nil, rErr
+	}
 	rows.Close()
+	if len(stale) == 0 {
+		return nil, nil
+	}
+	tx, err := s.sql.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	for _, e := range stale {
-		_, _ = s.sql.Exec(`UPDATE hub_fee_ledger SET status = 'lost' WHERE txid = ? AND status = 'unmined'`, e.TxID)
+		if _, err := tx.Exec(`UPDATE hub_fee_ledger SET status = 'lost' WHERE txid = ? AND status = 'unmined'`, e.TxID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return stale, nil
 }

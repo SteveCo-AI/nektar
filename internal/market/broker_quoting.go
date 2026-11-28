@@ -60,13 +60,15 @@ func (b *Broker) autoQuoteWant(ctx context.Context, want bstack.WantAd) {
 	offer, offerPayload, ok := b.buildOfferForWant(ctx, want, false)
 	if !ok || offer == nil {
 		if b.mem != nil && b.mem.DB() != nil && want.WantID != "" && len(want.Domains) > 0 && b.engine != nil && b.engine.FastJournal() == nil {
-			_ = b.mem.DB().RecordUnmatchedWant(store.UnmatchedWantRecord{
+			if err := b.mem.DB().RecordUnmatchedWant(store.UnmatchedWantRecord{
 				WantID:  want.WantID,
 				Domain:  strings.ToLower(strings.TrimSpace(want.Domains[0])),
 				Query:   want.Query,
 				MaxSats: want.MaxSats,
 				SeenAt:  time.Now().Unix(),
-			})
+			}); err != nil {
+				log.Printf("market: record unmatched want %s: %v", want.WantID, err)
+			}
 		}
 		return
 	}
@@ -81,7 +83,10 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 	if fj != nil {
 		fj.CachedPolicySync(b.mem.DB(), b.engine.Policy())
 	} else {
-		_ = SyncPolicyFromDB(b.mem.DB(), b.engine.Policy())
+		if err := SyncPolicyFromDB(b.mem.DB(), b.engine.Policy()); err != nil {
+			log.Printf("market: sync policy before quote: %v", err)
+			return nil, bstack.MarketPayload{}, false
+		}
 	}
 	kill, _, _, _, _, _, sellerOK := b.engine.Policy().Snapshot()
 	if kill {
@@ -321,7 +326,9 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 	}
 	if pb == nil {
 		if best.AnchorTxID == "" && b.mem.Chain().BalanceSats() >= 250 {
-			_, _ = b.mem.AnchorShard(ctx, matched.Shard)
+			if _, aErr := b.mem.AnchorShard(ctx, matched.Shard); aErr != nil {
+				log.Printf("market: auto-anchor shard %s before quote: %v", matched.Shard, aErr)
+			}
 		}
 		var vr *contracts.VerifyResult
 		var pErr error
@@ -593,7 +600,7 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 			log.Printf("market: seal pending sale key for offer %s failed: %v", offerID, sealErr)
 			return nil, bstack.MarketPayload{}, false
 		}
-		_ = b.mem.DB().SavePendingSale(store.PendingSaleRecord{
+		if err := b.mem.DB().SavePendingSale(store.PendingSaleRecord{
 			OfferID:         offerID,
 			WantID:          want.WantID,
 			BuyerPub:        want.Pub,
@@ -604,11 +611,14 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 			ChirpURL:        chirpURL,
 			ProofBundleJSON: pbJSON,
 			ExpiresAt:       int64(saleOffer.ExpiresAt),
-		})
-		if rc := b.RestateClient(); rc != nil {
+		}); err != nil {
+			log.Printf("market: save pending sale %s: %v", offerID, err)
+			return nil, bstack.MarketPayload{}, false
+		}
+		if rc := b.WorkflowClient(); rc != nil {
 			oid, w, sh, sq, price, bpub, so, rk, cu, bundle := offerID, want, matched.Shard, best.Seq, quotePrice, want.Pub, saleOffer, revealKey, chirpURL, pb
 			b.spawnTracked(10*time.Second, func(sCtx context.Context) {
-				_, _ = rc.StartSellerDealAsync(sCtx, oid, SellerDealInput{
+				if _, err := rc.StartSellerDealAsync(sCtx, oid, SellerDealInput{
 					Want:            w,
 					Shard:           sh,
 					Seq:             sq,
@@ -618,48 +628,13 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 					RevealKeyHex:    hex.EncodeToString(rk[:]),
 					ChirpURL:        cu,
 					ProofBundle:     bundle,
-				})
+				}); err != nil {
+					log.Printf("market: StartSellerDealAsync %s: %v", oid, err)
+				}
 			})
 		}
 	}
 	return &offer, offerPayload, true
-}
-
-func pickBestFragment(frags []memory.RecalledFragment, query string) *memory.RecalledFragment {
-	if len(frags) == 0 {
-		return nil
-	}
-	var tokens []string
-	for _, raw := range strings.Fields(strings.ToLower(query)) {
-		tok := strings.Trim(raw, ".,?!:;\"'()[]{}")
-		if len(tok) >= 3 {
-			tokens = append(tokens, tok)
-		}
-	}
-	if len(tokens) == 0 {
-		cp := frags[len(frags)-1]
-		return &cp
-	}
-	bestIdx := -1
-	bestScore := 0
-	for i, f := range frags {
-		lower := strings.ToLower(f.Text)
-		score := 0
-		for _, tok := range tokens {
-			if strings.Contains(lower, tok) {
-				score++
-			}
-		}
-		if score > bestScore {
-			bestScore = score
-			bestIdx = i
-		}
-	}
-	if bestIdx < 0 {
-		return nil
-	}
-	cp := frags[bestIdx]
-	return &cp
 }
 
 // classifyFragmentForMarket computes the exact provable NMU-1 Grade and ontology-scoped UnitCount

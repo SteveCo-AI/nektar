@@ -125,12 +125,6 @@ func attestationBodyPairs(a Attestation) cbor.Map {
 }
 
 // EncodeAttestationBodyCBOR encodes the unsigned canonical RFC 8949 CBOR attestation body.
-func EncodeAttestationBodyCBOR(a Attestation) ([]byte, error) {
-	if err := validateAttestationBody(&a); err != nil {
-		return nil, err
-	}
-	return core.EncodeCBOR(attestationBodyPairs(a))
-}
 
 // AttestationDigest returns DSHA256(TagRepAttestV1 || CanonicalCBOR(body)).
 func AttestationDigest(a Attestation) ([]byte, error) {

@@ -173,17 +173,6 @@ func ParseFastStrictPubKey(pubHex string) (*dsecp.PublicKey, [33]byte, error) {
 }
 
 // FastSignDigest signs a 32-byte digest with canonical low-S DER using constant-time 4x64-bit fp256.
-func FastSignDigest(privBytes32, digest32 []byte) ([]byte, error) {
-	if len(privBytes32) != 32 {
-		return nil, fmt.Errorf("crypto: privBytes32 must be 32 bytes (got %d)", len(privBytes32))
-	}
-	if len(digest32) != 32 {
-		return nil, fmt.Errorf("crypto: digest32 must be 32 bytes (got %d)", len(digest32))
-	}
-	priv := dsecp.PrivKeyFromBytes(privBytes32)
-	defer priv.Zero()
-	return FastSignWithPriv(priv, digest32)
-}
 
 // FastSignWithPriv signs a 32-byte digest using a pre-parsed *dsecp.PrivateKey in constant time
 // (deterministic HMAC-SHA256 nonce + constant-time 4-bit windowed scalarBaseMultCT + Fermat fpInv +
@@ -340,14 +329,6 @@ func FastECDHSharedCompressed(priv *dsecp.PrivateKey, peerPubCompressed33 []byte
 }
 
 // FastECDHSharedCompressedFromBytes computes the 33-byte compressed ECDH shared point from 32-byte raw privKey.
-func FastECDHSharedCompressedFromBytes(privBytes32, peerPubCompressed33 []byte) ([]byte, error) {
-	if len(privBytes32) != 32 {
-		return nil, errors.New("crypto: privBytes32 must be 32 bytes")
-	}
-	priv := dsecp.PrivKeyFromBytes(privBytes32)
-	defer priv.Zero()
-	return FastECDHSharedCompressed(priv, peerPubCompressed33)
-}
 
 const brc29InvoicePrefix = "2-3241645161d8-"
 

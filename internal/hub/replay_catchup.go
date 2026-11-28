@@ -103,9 +103,11 @@ func (n *Node) CatchUpFromPeer(ctx context.Context, peerURL string, maxPages int
 		if maxSeq <= cursor {
 			break
 		}
+		if cErr := n.store.SetFedCursor(cursorKey, maxSeq); cErr != nil {
+			return res, fmt.Errorf("catchup %s persist cursor %d: %w", peer, maxSeq, cErr)
+		}
 		cursor = maxSeq
 		res.LastSeq = cursor
-		_ = n.store.SetFedCursor(cursorKey, cursor)
 		if len(ans.Result) < 200 {
 			break
 		}

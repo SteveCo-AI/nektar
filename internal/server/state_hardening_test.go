@@ -87,7 +87,7 @@ func TestRestateNotMountedOnPublicPortAndHonestTelemetry(t *testing.T) {
 	}
 
 	// With stopped WorkflowClient, /state reports executor="workflows-unavailable"!
-	app.cfg.RestateClient = market.NewWorkflowClient(nil, nil)
+	app.cfg.WorkflowClient = market.NewWorkflowClient(nil, nil)
 	st2 := app.BuildDashboardState(context.Background(), ts.URL)
 	rt2 := st2["automation"].(map[string]any)["rt"].(map[string]any)
 	if rt2["executor"] != "workflows-unavailable" {

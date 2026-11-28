@@ -23,13 +23,6 @@ type ScoredOffer struct {
 	Reason          string         `json:"reason"`
 }
 
-// RankOffersWithRepAndBonds scores and sorts offers deterministically in integer basis points,
-// combining verified local seller reputation (up to +1000 bp) and SPV-verified NektarCheckpointBond
-// stake bonus (up to +750 bp for active un-seized bonds >= 1000 sats) to defeat free Sybil quote spam.
-func RankOffersWithRepAndBonds(want bstack.WantAd, offers []bstack.OfferAd, pol *Policy, reps map[string]store.SellerReputation, verifiedBondSats map[string]uint64) []ScoredOffer {
-	return RankOffersWith6DReputation(want, offers, pol, reps, nil, verifiedBondSats)
-}
-
 // RankOffersWith6DReputation scores and sorts offers using deterministic integer basis points,
 // incorporating NMU-1 unit-price normalization (satsPer1kUnits), machine-verifiable commodity grades
 // (with Grade S dead-feed anti-gaming guard), ontology-scoped 6D reputation, Personalized EigenTrust, and bonds.

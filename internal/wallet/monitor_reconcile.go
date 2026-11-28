@@ -195,18 +195,24 @@ func (m *Monitor) failConflictingSubmissionUnknown(ctx context.Context, dbTxID i
 	if len(conflicted) == 0 {
 		return false
 	}
-	_ = m.engine.AbortNoSendByTxID(ctx, txid)
+	if aErr := m.engine.AbortNoSendByTxID(ctx, txid); aErr != nil {
+		m.engine.logf("wallet monitor: abort double-spent nosend %s: %v", txid, aErr)
+	}
 	if m.engine.sqlDB != nil {
-		_, _ = m.engine.sqlDB.ExecContext(ctx,
+		if _, uErr := m.engine.sqlDB.ExecContext(ctx,
 			fmt.Sprintf(`UPDATE "%s" SET status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ? AND status != 'completed'`, m.engine.tables.transactions),
 			dbTxID, m.engine.userID,
-		)
+		); uErr != nil {
+			m.engine.logf("wallet monitor: mark double-spent tx %s failed: %v", txid, uErr)
+		}
 		for _, ci := range conflicted {
-			_, _ = m.engine.sqlDB.ExecContext(ctx,
+			if _, oErr := m.engine.sqlDB.ExecContext(ctx,
 				fmt.Sprintf(`UPDATE "%s" SET spendable = 0 WHERE user_id = ? AND vout = ? AND transaction_id IN (SELECT id FROM "%s" WHERE user_id = ? AND tx_id = ?)`,
 					m.engine.tables.outputs, m.engine.tables.transactions),
 				m.engine.userID, ci.vout, m.engine.userID, ci.txid,
-			)
+			); oErr != nil {
+				m.engine.logf("wallet monitor: mark conflicted output %s:%d unspendable: %v", ci.txid, ci.vout, oErr)
+			}
 		}
 	}
 	return true

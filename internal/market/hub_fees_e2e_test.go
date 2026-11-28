@@ -53,7 +53,7 @@ func newSharedTestNode(t *testing.T, ctx context.Context, shared *chain.SharedMe
 		IsHub:          isHub,
 		CollectTimeout: 3 * time.Second,
 	})
-	t.Cleanup(market.AttachTestRestate(broker))
+	t.Cleanup(market.AttachTestWorkflows(broker))
 	if !withPublicHTTP {
 		return mem, broker, nil
 	}

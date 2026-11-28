@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"time"
@@ -179,13 +180,15 @@ func (e *Engine) buyerCollectOffers(rctx context.Context, dealID string, want bs
 		}
 		collected, fms, cErr := br.CollectOffersForWant(rctx, want, in.CollectTimeout)
 		if cErr != nil {
-			_ = e.persistDealRecordChecked(store.DealRecord{
+			if pErr := e.persistDealRecordChecked(store.DealRecord{
 				DealID:   dealID,
 				Role:     "buyer",
 				Status:   "failed",
 				WantJSON: wantJSON,
 				Error:    cErr.Error(),
-			})
+			}); pErr != nil {
+				return buyerCollectResult{}, pErr
+			}
 			return buyerCollectResult{NowUnix: now, PolicyRejected: true, Error: cErr.Error()}, nil
 		}
 		offers = collected
@@ -196,12 +199,14 @@ func (e *Engine) buyerCollectOffers(rctx context.Context, dealID string, want bs
 				dom = want.Domains[0]
 			}
 			if e.mem != nil && e.mem.DB() != nil {
-				_ = e.mem.DB().RecordUnmatchedWant(store.UnmatchedWantRecord{
+				if err := e.mem.DB().RecordUnmatchedWant(store.UnmatchedWantRecord{
 					WantID:  dealID,
 					Domain:  dom,
 					Query:   want.Query,
 					MaxSats: want.MaxSats,
-				})
+				}); err != nil {
+					log.Printf("market: record unmatched want %s: %v", dealID, err)
+				}
 			}
 			msg := fmt.Sprintf("no valid offers received for domain %q", dom)
 			if err := e.persistDealRecordChecked(store.DealRecord{

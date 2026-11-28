@@ -105,6 +105,7 @@ type CustodyReleaseInput struct {
 // CustodyReserveResult reports a serialized reservation from Custody.
 type CustodyReserveResult struct {
 	Approved        bool   `json:"approved"`
+	KillSwitch      bool   `json:"killSwitch,omitempty"`
 	AlreadyReserved bool   `json:"alreadyReserved,omitempty"`
 	BalanceSats     uint64 `json:"balanceSats"`
 	Reason          string `json:"reason,omitempty"`

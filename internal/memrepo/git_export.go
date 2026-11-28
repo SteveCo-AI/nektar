@@ -251,85 +251,9 @@ func ExportGitWorkspace(dir string, cap *MemoryCapsule, objects bstack.ObjectSto
 	}
 
 	// Materialize working tree files AND write a real Git v2 .git/index so `git status` is clean!
-	written := 0
-	type indexEntry struct {
-		path    string
-		oid     [20]byte
-		size    uint32
-		mtimeS  uint32
-		mtimeNs uint32
-	}
-	indexEntries := make([]indexEntry, 0, len(headFiles))
-	for rel, content := range headFiles {
-		clean, err := NormalizePath(rel)
-		if err != nil {
-			return nil, fmt.Errorf("memrepo: unsafe path in exported workspace %q: %w", rel, err)
-		}
-		dst := filepath.Join(absDir, filepath.FromSlash(clean))
-		if err := ensurePathContained(absDir, dst); err != nil {
-			return nil, fmt.Errorf("memrepo: checkout path escape for %q: %w", rel, err)
-		}
-		if err := rejectSymlinkComponents(absDir, clean); err != nil {
-			return nil, err
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(dst, content, 0o640); err != nil {
-			return nil, err
-		}
-		hdr := fmt.Sprintf("blob %d\x00", len(content))
-		sum := sha1.Sum(append([]byte(hdr), content...))
-		var mtS, mtNs uint32
-		if fi, sErr := os.Stat(dst); sErr == nil {
-			mt := fi.ModTime()
-			mtS = uint32(mt.Unix())
-			mtNs = uint32(mt.Nanosecond())
-		}
-		indexEntries = append(indexEntries, indexEntry{
-			path:    clean,
-			oid:     sum,
-			size:    uint32(len(content)),
-			mtimeS:  mtS,
-			mtimeNs: mtNs,
-		})
-		written++
-	}
-	if len(indexEntries) > 0 {
-		sort.Slice(indexEntries, func(i, j int) bool { return indexEntries[i].path < indexEntries[j].path })
-		var idxBuf bytes.Buffer
-		idxBuf.WriteString("DIRC")
-		_ = binary.Write(&idxBuf, binary.BigEndian, uint32(2))
-		_ = binary.Write(&idxBuf, binary.BigEndian, uint32(len(indexEntries)))
-		for _, ent := range indexEntries {
-			start := idxBuf.Len()
-			_ = binary.Write(&idxBuf, binary.BigEndian, ent.mtimeS)  // ctime s
-			_ = binary.Write(&idxBuf, binary.BigEndian, ent.mtimeNs) // ctime ns
-			_ = binary.Write(&idxBuf, binary.BigEndian, ent.mtimeS)  // mtime s
-			_ = binary.Write(&idxBuf, binary.BigEndian, ent.mtimeNs) // mtime ns
-			_ = binary.Write(&idxBuf, binary.BigEndian, uint32(0))   // dev
-			_ = binary.Write(&idxBuf, binary.BigEndian, uint32(0))   // ino
-			_ = binary.Write(&idxBuf, binary.BigEndian, uint32(0o100644))
-			_ = binary.Write(&idxBuf, binary.BigEndian, uint32(0)) // uid
-			_ = binary.Write(&idxBuf, binary.BigEndian, uint32(0)) // gid
-			_ = binary.Write(&idxBuf, binary.BigEndian, ent.size)
-			idxBuf.Write(ent.oid[:])
-			nameLen := len(ent.path)
-			if nameLen > 0x0fff {
-				nameLen = 0x0fff
-			}
-			_ = binary.Write(&idxBuf, binary.BigEndian, uint16(nameLen))
-			idxBuf.WriteString(ent.path)
-			idxBuf.WriteByte(0)
-			for (idxBuf.Len()-start)%8 != 0 {
-				idxBuf.WriteByte(0)
-			}
-		}
-		chk := sha1.Sum(idxBuf.Bytes())
-		idxBuf.Write(chk[:])
-		if err := os.WriteFile(filepath.Join(gitDir, "index"), idxBuf.Bytes(), 0o640); err != nil {
-			return nil, err
-		}
+	written, err := materializeGitWorkspaceFiles(absDir, gitDir, headFiles)
+	if err != nil {
+		return nil, err
 	}
 
 	return &GitExportResult{
@@ -340,6 +264,91 @@ func ExportGitWorkspace(dir string, cap *MemoryCapsule, objects bstack.ObjectSto
 		CommitCount: len(cap.Commits),
 		FileCount:   written,
 	}, nil
+}
+
+type gitIndexEntry struct {
+	path    string
+	oid     [20]byte
+	size    uint32
+	mtimeS  uint32
+	mtimeNs uint32
+}
+
+func materializeGitWorkspaceFiles(absDir, gitDir string, headFiles map[string][]byte) (int, error) {
+	indexEntries := make([]gitIndexEntry, 0, len(headFiles))
+	for rel, content := range headFiles {
+		clean, err := NormalizePath(rel)
+		if err != nil {
+			return 0, fmt.Errorf("memrepo: unsafe path in exported workspace %q: %w", rel, err)
+		}
+		dst := filepath.Join(absDir, filepath.FromSlash(clean))
+		if err := ensurePathContained(absDir, dst); err != nil {
+			return 0, fmt.Errorf("memrepo: checkout path escape for %q: %w", rel, err)
+		}
+		if err := rejectSymlinkComponents(absDir, clean); err != nil {
+			return 0, err
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+			return 0, err
+		}
+		if err := os.WriteFile(dst, content, 0o640); err != nil {
+			return 0, err
+		}
+		hdr := fmt.Sprintf("blob %d\x00", len(content))
+		sum := sha1.Sum(append([]byte(hdr), content...))
+		var mtS, mtNs uint32
+		if fi, sErr := os.Stat(dst); sErr == nil {
+			mt := fi.ModTime()
+			mtS = uint32(mt.Unix())
+			mtNs = uint32(mt.Nanosecond())
+		}
+		indexEntries = append(indexEntries, gitIndexEntry{
+			path:    clean,
+			oid:     sum,
+			size:    uint32(len(content)),
+			mtimeS:  mtS,
+			mtimeNs: mtNs,
+		})
+	}
+	if err := writeGitIndexV2(gitDir, indexEntries); err != nil {
+		return 0, err
+	}
+	return len(indexEntries), nil
+}
+
+func writeGitIndexV2(gitDir string, indexEntries []gitIndexEntry) error {
+	if len(indexEntries) == 0 {
+		return nil
+	}
+	sort.Slice(indexEntries, func(i, j int) bool { return indexEntries[i].path < indexEntries[j].path })
+	var idxBuf bytes.Buffer
+	idxBuf.WriteString("DIRC")
+	_ = binary.Write(&idxBuf, binary.BigEndian, uint32(2))
+	_ = binary.Write(&idxBuf, binary.BigEndian, uint32(len(indexEntries)))
+	for _, ent := range indexEntries {
+		start := idxBuf.Len()
+		_ = binary.Write(&idxBuf, binary.BigEndian, ent.mtimeS)  // ctime s
+		_ = binary.Write(&idxBuf, binary.BigEndian, ent.mtimeNs) // ctime ns
+		_ = binary.Write(&idxBuf, binary.BigEndian, ent.mtimeS)  // mtime s
+		_ = binary.Write(&idxBuf, binary.BigEndian, ent.mtimeNs) // mtime ns
+		_ = binary.Write(&idxBuf, binary.BigEndian, uint32(0))   // dev
+		_ = binary.Write(&idxBuf, binary.BigEndian, uint32(0))   // ino
+		_ = binary.Write(&idxBuf, binary.BigEndian, uint32(0o100644))
+		_ = binary.Write(&idxBuf, binary.BigEndian, uint32(0)) // uid
+		_ = binary.Write(&idxBuf, binary.BigEndian, uint32(0)) // gid
+		_ = binary.Write(&idxBuf, binary.BigEndian, ent.size)
+		idxBuf.Write(ent.oid[:])
+		nameLen := min(len(ent.path), 0x0fff)
+		_ = binary.Write(&idxBuf, binary.BigEndian, uint16(nameLen))
+		idxBuf.WriteString(ent.path)
+		idxBuf.WriteByte(0)
+		for (idxBuf.Len()-start)%8 != 0 {
+			idxBuf.WriteByte(0)
+		}
+	}
+	chk := sha1.Sum(idxBuf.Bytes())
+	idxBuf.Write(chk[:])
+	return os.WriteFile(filepath.Join(gitDir, "index"), idxBuf.Bytes(), 0o640)
 }
 
 func formatGitTZ(offsetSec int) string {

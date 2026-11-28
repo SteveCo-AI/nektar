@@ -414,6 +414,37 @@ func (cur *anchorChainCursor) verifyLink(
 	return ""
 }
 
+func verifyAnchorMinedBUMP(
+	ctx context.Context,
+	a store.BatchAnchor,
+	tx *transaction.Transaction,
+	opts CapsuleVerifyOpts,
+	rep *CapsuleVerifyReport,
+) error {
+	root, rErr := tx.MerklePath.ComputeRoot(tx.TxID())
+	if rErr != nil || root == nil {
+		rep.OK = false
+		rep.Reason = fmt.Sprintf("anchor n=%d invalid BUMP", a.N)
+		return nil //nolint:nilerr // verification failure is reported via CapsuleVerifyReport
+	}
+	if !opts.MemoryMode {
+		if opts.Tracker == nil {
+			return fmt.Errorf("memrepo: tracker required verifying capsule anchor %d: %w", a.N, chain.ErrTrackerUnavailable)
+		}
+		valid, vErr := opts.Tracker.IsValidRootForHeight(ctx, root, tx.MerklePath.BlockHeight)
+		if vErr != nil {
+			return fmt.Errorf("memrepo: header tracker error on anchor %d: %w", a.N, vErr)
+		}
+		if !valid {
+			rep.OK = false
+			rep.Reason = fmt.Sprintf("anchor n=%d BUMP root rejected by headers", a.N)
+			return nil
+		}
+	}
+	recordSettledAnchor(rep, a.N, tx.MerklePath.BlockHeight)
+	return nil
+}
+
 func verifyAnchorBUMPOrSPV(
 	ctx context.Context,
 	a store.BatchAnchor,
@@ -423,28 +454,7 @@ func verifyAnchorBUMPOrSPV(
 	rep *CapsuleVerifyReport,
 ) error {
 	if tx.MerklePath != nil {
-		root, rErr := tx.MerklePath.ComputeRoot(tx.TxID())
-		if rErr != nil || root == nil {
-			rep.OK = false
-			rep.Reason = fmt.Sprintf("anchor n=%d invalid BUMP", a.N)
-			return nil //nolint:nilerr // verification failure is reported via CapsuleVerifyReport
-		}
-		if !opts.MemoryMode {
-			if opts.Tracker == nil {
-				return fmt.Errorf("memrepo: tracker required verifying capsule anchor %d: %w", a.N, chain.ErrTrackerUnavailable)
-			}
-			valid, vErr := opts.Tracker.IsValidRootForHeight(ctx, root, tx.MerklePath.BlockHeight)
-			if vErr != nil {
-				return fmt.Errorf("memrepo: header tracker error on anchor %d: %w", a.N, vErr)
-			}
-			if !valid {
-				rep.OK = false
-				rep.Reason = fmt.Sprintf("anchor n=%d BUMP root rejected by headers", a.N)
-				return nil
-			}
-		}
-		recordSettledAnchor(rep, a.N, tx.MerklePath.BlockHeight)
-		return nil
+		return verifyAnchorMinedBUMP(ctx, a, tx, opts, rep)
 	}
 	if opts.MemoryMode {
 		return nil
@@ -733,7 +743,16 @@ func verifyCapsuleFragmentsAndBatches(cap *MemoryCapsule, rep *CapsuleVerifyRepo
 	}
 
 	// 5c. Bind every anchored CommitObject to a verified anchor txid and Merkle-verified batch leaf.
-	for _, c := range cap.Commits {
+	verifyCommitAnchorBindings(cap.Commits, anchorByN, verifiedLeavesByBatch, rep)
+}
+
+func verifyCommitAnchorBindings(
+	commits []CommitObject,
+	anchorByN map[int64]store.BatchAnchor,
+	verifiedLeavesByBatch map[int64]map[string]bool,
+	rep *CapsuleVerifyReport,
+) {
+	for _, c := range commits {
 		if c.AnchorN < 0 && strings.TrimSpace(c.AnchorTxID) == "" {
 			continue
 		}

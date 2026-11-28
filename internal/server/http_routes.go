@@ -170,7 +170,7 @@ func (a *App) handleTopicsCluster(w http.ResponseWriter, r *http.Request) {
 	var peerTopics []string
 	if a.broker != nil {
 		matcher = a.broker.Matcher()
-		peerTopics = a.broker.ActiveNetworkTopics()
+		peerTopics = a.broker.ActiveNetworkTopics() //nolint:contextcheck // ActiveNetworkTopics has no ctx
 	}
 	res := market.ClassifyTopicWithPeers(r.Context(), matcher, topic, hint, peerTopics)
 	writeJSON(w, http.StatusOK, res)

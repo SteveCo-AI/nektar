@@ -222,7 +222,7 @@ func TestResolvePaywallZeroConfLimitsActivePolicyZeroOverridesChain(t *testing.T
 }
 
 func TestMCPPaywallGatesResourcesRead(t *testing.T) {
-	app, _, _, _ := newServerHardeningFixture(t)
+	app, _ := newServerHardeningFixture(t)
 	defer app.Close()
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
@@ -327,7 +327,7 @@ func TestProxyRefusesRedirectSSRFAndDrainsBackgroundOnClose(t *testing.T) {
 }
 
 func TestHubBundleDomainValidationAndJSONMutationRoutes(t *testing.T) {
-	app, _, _, _ := newServerHardeningFixture(t)
+	app, _ := newServerHardeningFixture(t)
 	defer app.Close()
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()

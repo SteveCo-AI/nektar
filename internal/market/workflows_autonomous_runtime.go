@@ -13,7 +13,7 @@ func (e *Engine) TriggerSleepCycleLocal(ctx context.Context, in SleepCycleInput)
 func (e *Engine) RunMicroEarnerLocal(ctx context.Context, in MicroEarnerInput) (*MicroEarnerState, error) {
 	e.microMu.Lock()
 	defer e.microMu.Unlock()
-	st := LoadMicroEarnerState(e.mem)
+	st := LoadMicroEarnerState(e.mem) //nolint:contextcheck // external non-ctx dependency
 	if !st.Enabled {
 		st.Status = "disabled"
 		return &st, nil

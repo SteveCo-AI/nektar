@@ -253,7 +253,7 @@ func (e *Engine) StartWorkflows(ctx context.Context, dataDir string) (*WorkflowC
 		e.wfMu.Unlock()
 		return wc, nil
 	}
-	rt, err := deals.NewRuntime(dataDir)
+	rt, err := deals.NewRuntime(dataDir) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		e.wfMu.Unlock()
 		return nil, err

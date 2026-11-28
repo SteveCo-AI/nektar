@@ -117,6 +117,28 @@ func (f *fastEventStore) lockEventStripes(outpoint, fundingOutpoint string) func
 	}
 }
 
+func decodeFastCarrierRec(raw []byte) (fastHubCarrierRec, bool) {
+	var cre fastHubCarrierRec
+	if json.Unmarshal(raw, &cre) != nil {
+		return fastHubCarrierRec{}, false
+	}
+	return cre, true
+}
+
+func checkExistingCarrierClaim(raw []byte, txid string) error {
+	cre, ok := decodeFastCarrierRec(raw)
+	if !ok {
+		return nil
+	}
+	if cre.SweptBy != "" {
+		return ErrCarrierRetracted
+	}
+	if cre.CarrierTxID != txid {
+		return ErrCarrierFundingReused
+	}
+	return nil
+}
+
 func (f *fastEventStore) claimCarrierInBatch(batch *pebble.Batch, ev StoredEvent, fundingOutpoint string) error {
 	if fundingOutpoint == "" || ev.TxID == "" {
 		return nil
@@ -124,16 +146,7 @@ func (f *fastEventStore) claimCarrierInBatch(batch *pebble.Batch, ev StoredEvent
 	ck := []byte("hb:car:" + fundingOutpoint)
 	raw, err := f.db.Get(ck)
 	if err == nil && len(raw) > 0 {
-		var cre fastHubCarrierRec
-		if json.Unmarshal(raw, &cre) == nil {
-			if cre.SweptBy != "" {
-				return ErrCarrierRetracted
-			}
-			if cre.CarrierTxID != ev.TxID {
-				return ErrCarrierFundingReused
-			}
-		}
-		return nil
+		return checkExistingCarrierClaim(raw, ev.TxID)
 	}
 	if err != nil && !errors.Is(err, faststore.ErrNotFound) {
 		return err
@@ -147,6 +160,14 @@ func (f *fastEventStore) claimCarrierInBatch(batch *pebble.Batch, ev StoredEvent
 	return nil
 }
 
+func decodeFastOutpointRec(raw []byte) (fastHubOutpointRec, bool) {
+	var orec fastHubOutpointRec
+	if json.Unmarshal(raw, &orec) != nil || orec.Seq <= 0 {
+		return fastHubOutpointRec{}, false
+	}
+	return orec, true
+}
+
 func (f *fastEventStore) tryUpgradeExistingOutpoint(batch *pebble.Batch, opKey []byte, ev StoredEvent) (seq int64, found bool, err error) {
 	raw, err := f.db.Get(opKey)
 	if err != nil {
@@ -158,8 +179,8 @@ func (f *fastEventStore) tryUpgradeExistingOutpoint(batch *pebble.Batch, opKey [
 	if len(raw) == 0 {
 		return 0, false, nil
 	}
-	var orec fastHubOutpointRec
-	if json.Unmarshal(raw, &orec) != nil || orec.Seq <= 0 {
+	orec, ok := decodeFastOutpointRec(raw)
+	if !ok {
 		return 0, false, nil
 	}
 	if len(ev.BEEF) > 0 && ev.BlockHeight > orec.BlockHeight {

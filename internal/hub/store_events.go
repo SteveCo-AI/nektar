@@ -130,8 +130,8 @@ func persistEventBEEFBlob(ctx context.Context, blobs BlobStore, txid string, raw
 	if blobs == nil || txid == "" {
 		return rawBEEF, nil
 	}
-	txHash, hErr := chainhash.NewHashFromHex(txid)
-	if hErr != nil || txHash == nil {
+	txHash, _ := chainhash.NewHashFromHex(txid)
+	if txHash == nil {
 		return rawBEEF, nil
 	}
 	if pErr := blobs.Put(ctx, *txHash, rawBEEF); pErr != nil {
@@ -433,16 +433,7 @@ func (s *Store) PruneExpired(nowMs int64) (int64, error) {
 	s.mu.Lock()
 	var expiredTxIDs []string
 	if blobs != nil {
-		if rows, qErr := s.sql.QueryContext(ctx, `SELECT DISTINCT txid FROM hub_events WHERE exp > 0 AND exp < ? AND txid != '' LIMIT 5000`, nowMs); qErr == nil {
-			defer func() { _ = rows.Close() }()
-			for rows.Next() {
-				var tid string
-				if rows.Scan(&tid) == nil && tid != "" {
-					expiredTxIDs = append(expiredTxIDs, tid)
-				}
-			}
-			_ = rows.Close()
-		}
+		expiredTxIDs = s.listExpiredTxIDsLocked(ctx, nowMs)
 	}
 	res, err := s.sql.ExecContext(ctx, `DELETE FROM hub_events WHERE exp > 0 AND exp < ?`, nowMs)
 	if err != nil {
@@ -469,6 +460,25 @@ func (s *Store) PruneExpired(nowMs int64) (int64, error) {
 		}
 	}
 	return n, nil
+}
+
+func (s *Store) listExpiredTxIDsLocked(ctx context.Context, nowMs int64) []string {
+	rows, qErr := s.sql.QueryContext(ctx, `SELECT DISTINCT txid FROM hub_events WHERE exp > 0 AND exp < ? AND txid != '' LIMIT 5000`, nowMs)
+	if qErr != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+	var expiredTxIDs []string
+	for rows.Next() {
+		var tid string
+		if rows.Scan(&tid) == nil && tid != "" {
+			expiredTxIDs = append(expiredTxIDs, tid)
+		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		log.Printf("hub store: iter expired txids: %v", rErr)
+	}
+	return expiredTxIDs
 }
 
 // Carrier journal errors enforcing 1BSV Paper 011 §6 (one funding output admits at most one carrier,

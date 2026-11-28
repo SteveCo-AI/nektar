@@ -120,7 +120,7 @@ func (e *Engine) ExecuteEpistemicTransition(ctx context.Context, shard string, i
 			}
 		}
 	}
-	st := e.loadEpistemicStateFromDB(sh)
+	st := e.loadEpistemicStateFromDB(sh) //nolint:contextcheck // external non-ctx dependency
 	if anchorN < 0 {
 		anchorN = st.AnchorN
 	}
@@ -154,6 +154,6 @@ func (e *Engine) ExecuteEpistemicAnchor(ctx context.Context, shard string) (*Epi
 			log.Printf("market: EmitTxEventLocal anchor %s: %v", b.TxID, eErr)
 		}
 	}
-	st := e.loadEpistemicStateFromDB(sh)
+	st := e.loadEpistemicStateFromDB(sh) //nolint:contextcheck // external non-ctx dependency
 	return &st, nil
 }

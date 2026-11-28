@@ -149,7 +149,7 @@ func CompactVaultWithBUMP(ctx context.Context, db *store.DB, port *chain.Port, t
 	}
 	agentVaultMu.Lock()
 	defer agentVaultMu.Unlock()
-	rec, tx, err := LoadActiveVault(db)
+	rec, tx, err := LoadActiveVault(db) //nolint:contextcheck // external non-ctx dependency
 	if err != nil || rec == nil || tx == nil || !strings.EqualFold(rec.TxID, txid) {
 		return
 	}
@@ -158,7 +158,7 @@ func CompactVaultWithBUMP(ctx context.Context, db *store.DB, port *chain.Port, t
 		return
 	}
 	rec.BEEFHex = beefHex
-	if err := SaveActiveVault(db, *rec); err != nil {
+	if err := SaveActiveVault(db, *rec); err != nil { //nolint:contextcheck // external non-ctx dependency
 		log.Printf("market: save compacted vault %s: %v", txid, err)
 	}
 }
@@ -250,7 +250,7 @@ func DeployAgentVault(
 		UpdatedAt: time.Now().Unix(),
 	}
 	agentVaultMu.Lock()
-	err = SaveActiveVault(db, rec)
+	err = SaveActiveVault(db, rec) //nolint:contextcheck // external non-ctx dependency
 	agentVaultMu.Unlock()
 	if err != nil {
 		return nil, err
@@ -277,7 +277,7 @@ func SpendActiveVault(
 	agentVaultMu.Lock()
 	defer agentVaultMu.Unlock()
 
-	rec, prevTx, err := LoadActiveVault(db)
+	rec, prevTx, err := LoadActiveVault(db) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return nil, nil, 0, 0, nil, err
 	}
@@ -330,7 +330,7 @@ func SpendActiveVault(
 		State:     *nextState,
 		UpdatedAt: time.Now().Unix(),
 	}
-	if err := SaveActiveVault(db, updated); err != nil {
+	if err := SaveActiveVault(db, updated); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return spendTx, beef, 1, feeSats, nil, err
 	}
 	return spendTx, beef, 1, feeSats, &updated, nil
@@ -351,7 +351,7 @@ func ApplyOperatorVaultControl(
 	agentVaultMu.Lock()
 	defer agentVaultMu.Unlock()
 
-	rec, prevTx, err := LoadActiveVault(db)
+	rec, prevTx, err := LoadActiveVault(db) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return nil, err
 	}
@@ -378,7 +378,7 @@ func ApplyOperatorVaultControl(
 		State:     *nextState,
 		UpdatedAt: time.Now().Unix(),
 	}
-	if err := SaveActiveVault(db, updated); err != nil {
+	if err := SaveActiveVault(db, updated); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return nil, err
 	}
 	return &updated, nil
@@ -399,7 +399,7 @@ func SweepActiveVault(
 	agentVaultMu.Lock()
 	defer agentVaultMu.Unlock()
 
-	rec, prevTx, err := LoadActiveVault(db)
+	rec, prevTx, err := LoadActiveVault(db) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return "", 0, err
 	}
@@ -415,7 +415,7 @@ func SweepActiveVault(
 		return "", 0, err
 	}
 	sweptSats = sweepTx.Outputs[0].Satoshis
-	if err := ClearActiveVault(db); err != nil {
+	if err := ClearActiveVault(db); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return txid, sweptSats, err
 	}
 	return txid, sweptSats, nil

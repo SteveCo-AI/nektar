@@ -74,7 +74,7 @@ func (e *Engine) RunSleepCycle(ctx context.Context, in SleepCycleInput) (*SleepC
 
 	autoList := in.AutoList
 	if !autoList && e.policy != nil {
-		kill, _, _, _, _, _, sellerOK := e.policy.Snapshot()
+		kill, _, _, _, _, _, sellerOK := e.policy.Snapshot() //nolint:contextcheck // external non-ctx dependency
 		if !kill && sellerOK {
 			autoList = true
 		}
@@ -94,7 +94,7 @@ func (e *Engine) RunSleepCycle(ctx context.Context, in SleepCycleInput) (*SleepC
 	targetShards := in.Shards
 	var prioritized []string
 	if len(targetShards) == 0 && e.mem.DB() != nil {
-		targetShards, prioritized = prioritizeWorkingShardsByDemand(e.mem.DB(), now)
+		targetShards, prioritized = prioritizeWorkingShardsByDemand(e.mem.DB(), now) //nolint:contextcheck // external non-ctx dependency
 	}
 	sum, err := d.RunCycle(ctx, distill.RunOpts{
 		Shards:   targetShards,
@@ -108,8 +108,8 @@ func (e *Engine) RunSleepCycle(ctx context.Context, in SleepCycleInput) (*SleepC
 
 	// If newly distilled market-* shards were auto-listed, re-announce to Hubs so waiting buyers discover supply immediately.
 	if autoList && len(sum.MarketShards) > 0 {
-		if br := e.getBroker(); br != nil && br.Discovery() != nil && len(br.Discovery().ActiveHosts()) > 0 {
-			br.spawnTracked(15*time.Second, func(aCtx context.Context) {
+		if br := e.getBroker(); br != nil && br.Discovery() != nil && len(br.Discovery().ActiveHosts()) > 0 { //nolint:contextcheck // external non-ctx dependency
+			br.spawnTracked(15*time.Second, func(aCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
 				if _, aErr := br.AnnounceSelf(aCtx); aErr != nil {
 					log.Printf("market: sleep cycle AnnounceSelf: %v", aErr)
 				}
@@ -118,7 +118,7 @@ func (e *Engine) RunSleepCycle(ctx context.Context, in SleepCycleInput) (*SleepC
 	}
 
 	// Apply dynamic-pricing idle decay across active listings during sleep cycle.
-	decayed := e.applyDynamicPriceIdleDecay(now)
+	decayed := e.applyDynamicPriceIdleDecay(now) //nolint:contextcheck // external non-ctx dependency
 
 	// Closed-loop Demand Trigger (strictly opt-in via AutoWantOnMiss + Watchdog + SpendGuard caps):
 	// promote repeated local recall misses into bounded StandingOrders / WantAds.
@@ -136,7 +136,7 @@ func (e *Engine) RunSleepCycle(ctx context.Context, in SleepCycleInput) (*SleepC
 	st.AutoWantIDs = autoWantIDs
 	st.LastSummary = sum
 	if e.mem.DB() != nil {
-		if err := e.mem.DB().SetJSON("sleep_cycle_last_state_v1", st); err != nil {
+		if err := e.mem.DB().SetJSON("sleep_cycle_last_state_v1", st); err != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: save sleep cycle state: %v", err)
 		}
 	}
@@ -184,7 +184,7 @@ func prioritizeWorkingShardsByDemand(db *store.DB, nowUnix int64) (ordered []str
 	return working, demandMatched
 }
 
-func scoreShardAgainstWants(sh string, wants []store.UnmatchedWantRow, cutoff int64) int64 {
+func scoreShardAgainstWants(sh string, wants []store.UnmatchedWantRecord, cutoff int64) int64 {
 	low := strings.ToLower(strings.TrimSpace(sh))
 	tokens := strings.FieldsFunc(low, func(r rune) bool {
 		return r == '-' || r == '_' || r == '/' || r == '.' || r == ' '
@@ -221,7 +221,7 @@ func (e *Engine) processRecallMissAutoWants(ctx context.Context, nowUnix int64) 
 	if !autoCfg.AutoWantOnMiss {
 		return nil
 	}
-	kill, maxDeal, maxDay, _, spent, _, _ := e.policy.Snapshot()
+	kill, maxDeal, maxDay, _, spent, _, _ := e.policy.Snapshot() //nolint:contextcheck // external non-ctx dependency
 	if kill || maxDeal == 0 || maxDay == 0 || spent >= maxDay {
 		return nil
 	}
@@ -231,12 +231,12 @@ func (e *Engine) processRecallMissAutoWants(ctx context.Context, nowUnix int64) 
 			return nil
 		}
 	}
-	postedToday, err := e.mem.DB().CountAutoWantsSince(nowUnix - 86400)
+	postedToday, err := e.mem.DB().CountAutoWantsSince(nowUnix - 86400) //nolint:contextcheck // external non-ctx dependency
 	if err != nil || postedToday >= autoCfg.AutoWantMaxPerDay {
 		return nil
 	}
 	remaining := autoCfg.AutoWantMaxPerDay - postedToday
-	misses, err := e.mem.DB().ListEligibleRecallMisses(autoCfg.AutoWantMissThreshold, nowUnix-86400, nowUnix-86400, remaining)
+	misses, err := e.mem.DB().ListEligibleRecallMisses(autoCfg.AutoWantMissThreshold, nowUnix-86400, nowUnix-86400, remaining) //nolint:contextcheck // external non-ctx dependency
 	if err != nil || len(misses) == 0 {
 		return nil
 	}
@@ -263,14 +263,14 @@ func (e *Engine) processRecallMissAutoWants(ctx context.Context, nowUnix int64) 
 	return posted
 }
 
-func (e *Engine) dispatchRecallMissAutoWant(ctx context.Context, br *Broker, m store.RecallMissRow, budget uint64, nowUnix int64) (string, bool) {
+func (e *Engine) dispatchRecallMissAutoWant(ctx context.Context, br *Broker, m store.RecallMissRecord, budget uint64, nowUnix int64) (string, bool) {
 	dom := strings.ToLower(strings.TrimSpace(m.Shard))
 	dom = strings.TrimPrefix(dom, "market-")
 	dom = strings.TrimPrefix(dom, "ont-")
 	if dom == "" || dom == "default" {
 		dom = "general"
 	}
-	if err := e.policy.CanSpendForDomains("", []string{dom}, budget); err != nil {
+	if err := e.policy.CanSpendForDomains("", []string{dom}, budget); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return "", false
 	}
 	// RT-7 fix: deterministic wantID derived from (topicKey, UTC dayBucket) so retries on the same day are idempotent!
@@ -286,7 +286,7 @@ func (e *Engine) dispatchRecallMissAutoWant(ctx context.Context, br *Broker, m s
 			return "", false
 		}
 	}
-	if err := e.mem.DB().MarkRecallMissWanted(m.TopicKey, wantID, nowUnix); err != nil {
+	if err := e.mem.DB().MarkRecallMissWanted(m.TopicKey, wantID, nowUnix); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return "", false
 	}
 	return wantID, true

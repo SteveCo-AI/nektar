@@ -98,6 +98,31 @@ func buildSellerJevRequest(want bstack.WantAd, cands []SellerCandidate, pol *Pol
 	return byID, req
 }
 
+func (m *JevMatcher) fallbackSellerJevDecision(query string, cands []SellerCandidate, aiPol AIMatchingPolicy, err error, latMs int64) SellerMatchDecision {
+	m.errors.Add(1)
+	m.fallbacks.Add(1)
+	if aiPol.Mode == AIModeStrict {
+		m.rejections.Add(1)
+		return SellerMatchDecision{
+			Approved: false,
+			Audit: MatchAudit{
+				Engine:       "jev",
+				Mode:         aiPol.Mode,
+				Role:         "seller",
+				Verdict:      "reject",
+				Reason:       "strict AI matching mode: Jev unavailable: " + err.Error(),
+				LatencyMs:    latMs,
+				AdvisoryNote: AdvisoryMatchNote,
+			},
+		}
+	}
+	fb := deterministicSellerDecision(query, cands, "jev fallback: "+err.Error())
+	fb.Audit.Mode = aiPol.Mode
+	fb.Audit.Verdict = "fallback"
+	fb.Audit.LatencyMs = latMs
+	return fb
+}
+
 func (m *JevMatcher) MatchWantForSeller(ctx context.Context, want bstack.WantAd, candidates []SellerCandidate, pol *Policy) SellerMatchDecision {
 	if len(candidates) == 0 {
 		return SellerMatchDecision{
@@ -129,28 +154,7 @@ func (m *JevMatcher) MatchWantForSeller(ctx context.Context, want bstack.WantAd,
 	m.requests.Add(1)
 	m.totalLatencyMs.Add(latMs)
 	if err != nil {
-		m.errors.Add(1)
-		m.fallbacks.Add(1)
-		if aiPol.Mode == AIModeStrict {
-			m.rejections.Add(1)
-			return SellerMatchDecision{
-				Approved: false,
-				Audit: MatchAudit{
-					Engine:       "jev",
-					Mode:         aiPol.Mode,
-					Role:         "seller",
-					Verdict:      "reject",
-					Reason:       "strict AI matching mode: Jev unavailable: " + err.Error(),
-					LatencyMs:    latMs,
-					AdvisoryNote: AdvisoryMatchNote,
-				},
-			}
-		}
-		fb := deterministicSellerDecision(want.Query, cands, "jev fallback: "+err.Error())
-		fb.Audit.Mode = aiPol.Mode
-		fb.Audit.Verdict = "fallback"
-		fb.Audit.LatencyMs = latMs
-		return fb
+		return m.fallbackSellerJevDecision(want.Query, cands, aiPol, err, latMs)
 	}
 	m.inputTokens.Add(int64(resp.Usage.InputTokens))
 
@@ -206,73 +210,85 @@ func (m *JevMatcher) MatchWantForSeller(ctx context.Context, want bstack.WantAd,
 		return SellerMatchDecision{Approved: true, Chosen: &cp, Audit: audit}
 	}
 
-	// Gated / Strict mode: deterministic monotonic-tightening thresholds.
 	rejectWith := func(reason string) SellerMatchDecision {
 		m.rejections.Add(1)
 		audit.Verdict = "reject"
 		audit.Reason = reason
 		return SellerMatchDecision{Approved: false, Audit: audit}
 	}
-	if !hasChosen || bestAns.Choice == "none" {
-		return rejectWith("jev selected no matching candidate")
+	if reason := checkSellerJevThresholds(hasChosen, bestAns.Choice, riskFlag, audit, shouldQuoteBP, aiPol); reason != "" {
+		return rejectWith(reason)
 	}
-	if riskFlag != "" && riskFlag != "none" {
-		return rejectWith("jev flagged want risk: " + riskFlag)
-	}
-	if abuseProbBP > aiPol.MaxAbuseProbBP {
-		return rejectWith(fmt.Sprintf("jev abuse risk (%d bp) exceeds policy cap (%d bp)", abuseProbBP, aiPol.MaxAbuseProbBP))
-	}
-	if relBP < aiPol.MinSellerRelevanceBP {
-		return rejectWith(fmt.Sprintf("jev relevance (%d bp) below seller floor (%d bp)", relBP, aiPol.MinSellerRelevanceBP))
-	}
-	if confBP < aiPol.MinConfidenceBP {
-		return rejectWith(fmt.Sprintf("jev confidence (%d bp) below seller floor (%d bp)", confBP, aiPol.MinConfidenceBP))
-	}
-	if shouldQuoteBP < aiPol.MinSellerRelevanceBP {
-		return rejectWith(fmt.Sprintf("jev should_quote (%d bp) below seller floor (%d bp)", shouldQuoteBP, aiPol.MinSellerRelevanceBP))
-	}
-	if policyFitBP < 5000 {
-		return rejectWith(fmt.Sprintf("jev policy_scope_fit (%d bp) below 5000 bp", policyFitBP))
-	}
-
-	// Optional operator-authored Cedar post-match policy (monotonic tightening only).
-	if strings.TrimSpace(aiPol.CedarMarketPolicy) != "" {
-		dom := ""
-		if len(want.Domains) > 0 {
-			dom = want.Domains[0]
-		}
-		mctx := policy.MatchContext{
-			Role:         "seller",
-			RelevanceBP:  relBP,
-			ConfidenceBP: confBP,
-			AbuseProbBP:  abuseProbBP,
-			PolicyFitBP:  policyFitBP,
-			PriceSats:    int64(chosen.Listing.PriceSats),
-			MaxSats:      int64(want.MaxSats),
-			RiskFlag:     riskFlag,
-			Domain:       dom,
-		}
-		res := policy.Resource{
-			Type:  "Fragment",
-			ID:    fmt.Sprintf("%s#%d", chosen.Listing.Shard, chosen.Fragment.Seq),
-			Level: int64(chosen.Fragment.Level),
-			Shard: chosen.Listing.Shard,
-			Class: chosen.Fragment.Class,
-		}
-		dec, cErr := policy.AuthorizeMatch(aiPol.CedarMarketPolicy, policy.JevMatcherPrincipal, "quote", res, mctx)
-		allowed := cErr == nil && dec.Allow
-		audit.CedarAllowed = &allowed
-		if !allowed {
-			if cErr != nil {
-				return rejectWith("cedar post-match error: " + cErr.Error())
-			}
-			return rejectWith("cedar post-match policy denied quote")
-		}
+	if reason := checkSellerCedarPostMatch(aiPol, want, chosen, &audit); reason != "" {
+		return rejectWith(reason)
 	}
 
 	audit.Reason = fmt.Sprintf("matched %s (rel=%dbp conf=%dbp fit=%dbp)", audit.ChosenID, relBP, confBP, policyFitBP)
 	cp := chosen
 	return SellerMatchDecision{Approved: true, Chosen: &cp, Audit: audit}
+}
+
+func checkSellerJevThresholds(hasChosen bool, bestChoice, riskFlag string, audit MatchAudit, shouldQuoteBP int64, aiPol AIMatchingPolicy) string {
+	if !hasChosen || bestChoice == "none" {
+		return "jev selected no matching candidate"
+	}
+	if riskFlag != "" && riskFlag != "none" {
+		return "jev flagged want risk: " + riskFlag
+	}
+	if audit.AbuseProbBP > aiPol.MaxAbuseProbBP {
+		return fmt.Sprintf("jev abuse risk (%d bp) exceeds policy cap (%d bp)", audit.AbuseProbBP, aiPol.MaxAbuseProbBP)
+	}
+	if audit.RelevanceBP < aiPol.MinSellerRelevanceBP {
+		return fmt.Sprintf("jev relevance (%d bp) below seller floor (%d bp)", audit.RelevanceBP, aiPol.MinSellerRelevanceBP)
+	}
+	if audit.ConfidenceBP < aiPol.MinConfidenceBP {
+		return fmt.Sprintf("jev confidence (%d bp) below seller floor (%d bp)", audit.ConfidenceBP, aiPol.MinConfidenceBP)
+	}
+	if shouldQuoteBP < aiPol.MinSellerRelevanceBP {
+		return fmt.Sprintf("jev should_quote (%d bp) below seller floor (%d bp)", shouldQuoteBP, aiPol.MinSellerRelevanceBP)
+	}
+	if audit.PolicyFitBP < 5000 {
+		return fmt.Sprintf("jev policy_scope_fit (%d bp) below 5000 bp", audit.PolicyFitBP)
+	}
+	return ""
+}
+
+func checkSellerCedarPostMatch(aiPol AIMatchingPolicy, want bstack.WantAd, chosen SellerCandidate, audit *MatchAudit) string {
+	if strings.TrimSpace(aiPol.CedarMarketPolicy) == "" {
+		return ""
+	}
+	dom := ""
+	if len(want.Domains) > 0 {
+		dom = want.Domains[0]
+	}
+	mctx := policy.MatchContext{
+		Role:         "seller",
+		RelevanceBP:  audit.RelevanceBP,
+		ConfidenceBP: audit.ConfidenceBP,
+		AbuseProbBP:  audit.AbuseProbBP,
+		PolicyFitBP:  audit.PolicyFitBP,
+		PriceSats:    int64(chosen.Listing.PriceSats),
+		MaxSats:      int64(want.MaxSats),
+		RiskFlag:     audit.RiskFlag,
+		Domain:       dom,
+	}
+	res := policy.Resource{
+		Type:  "Fragment",
+		ID:    fmt.Sprintf("%s#%d", chosen.Listing.Shard, chosen.Fragment.Seq),
+		Level: int64(chosen.Fragment.Level),
+		Shard: chosen.Listing.Shard,
+		Class: chosen.Fragment.Class,
+	}
+	dec, cErr := policy.AuthorizeMatch(aiPol.CedarMarketPolicy, policy.JevMatcherPrincipal, "quote", res, mctx)
+	allowed := cErr == nil && dec.Allow
+	audit.CedarAllowed = &allowed
+	if allowed {
+		return ""
+	}
+	if cErr != nil {
+		return "cedar post-match error: " + cErr.Error()
+	}
+	return "cedar post-match policy denied quote"
 }
 
 func deterministicSellerDecision(query string, cands []SellerCandidate, note string) SellerMatchDecision {

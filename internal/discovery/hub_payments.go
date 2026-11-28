@@ -23,10 +23,9 @@ import (
 )
 
 type builtPiggybackTarget struct {
-	target   HubPiggybackTarget
-	suffix   string
-	lock     []byte
-	outIndex uint32
+	target HubPiggybackTarget
+	suffix string
+	lock   []byte
 }
 
 func buildPiggybackOutputs(ctx context.Context, port *chain.Port, fundLock *transaction.TransactionOutput, targets []HubPiggybackTarget) ([]*transaction.TransactionOutput, []builtPiggybackTarget, uint64, error) {

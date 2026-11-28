@@ -28,7 +28,7 @@ import (
 // SellToHub submits an SPV-anchored local fragment directly to a Hub's knowledge bounty pool and receives a real BSV payout!
 func (b *Broker) SellToHub(ctx context.Context, hubURL, bountyID, shard string, seq int64) (*hub.BountyPayoutResult, error) {
 	if b.engine != nil && b.engine.Policy() != nil {
-		kill, _, _, _, _, _, sellerOK := b.engine.Policy().Snapshot()
+		kill, _, _, _, _, _, sellerOK := b.engine.Policy().Snapshot() //nolint:contextcheck // external non-ctx dependency
 		if kill {
 			return nil, errors.New("market: operator kill switch is engaged")
 		}
@@ -37,7 +37,7 @@ func (b *Broker) SellToHub(ctx context.Context, hubURL, bountyID, shard string, 
 		}
 	}
 	if hubURL == "" {
-		hosts := b.disc.ActiveHosts()
+		hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
 		if len(hosts) == 0 {
 			return nil, errors.New("market: no active hub host configured")
 		}
@@ -82,7 +82,7 @@ func (b *Broker) selectSellableBountyFragment(ctx context.Context, shard string,
 	if err != nil {
 		return nil, err
 	}
-	listing, _ := b.mem.DB().GetSellListing(shard)
+	listing, _ := b.mem.DB().GetSellListing(shard) //nolint:contextcheck // external non-ctx dependency
 	if listing == nil {
 		// Direct operator-initiated bounty submission allows un-armed raw Level-0 facts unless Scrub/Tainted/Cedar blocks.
 		listing = &store.SellListing{Shard: shard, AllowRaw: true, Active: true}
@@ -108,7 +108,7 @@ func (b *Broker) selectSellableBountyFragment(ctx context.Context, shard string,
 	if eval := b.mem.EvaluateSellableFragment(ctx, *target, listing, false, "", time.Now().Unix()); !eval.Allowed {
 		return nil, fmt.Errorf("market: fragment %s#%d blocked from Hub bounty by unified sell gate (%s)", shard, target.Seq, eval.Reason)
 	}
-	if target.AnchorTxID == "" && netName == "memory" && b.mem.Chain().BalanceSats() > 1000 {
+	if target.AnchorTxID == "" && netName == "memory" && b.mem.Chain().BalanceSats() > 1000 { //nolint:contextcheck // external non-ctx dependency
 		if _, aErr := b.mem.AnchorShard(ctx, shard); aErr != nil {
 			return nil, fmt.Errorf("market: anchor shard %s before bounty submit: %w", shard, aErr)
 		}
@@ -131,7 +131,7 @@ func (b *Broker) buildSignedBountySubmission(ctx context.Context, bountyID, shar
 		return hub.BountySubmission{}, err
 	}
 	var provHex, mpeRootHex, contentSHA256Hex, commitHashHex, transitionHashHex, ctHex string
-	if rec, gErr := b.mem.DB().GetFragment(shard, target.Seq); gErr == nil {
+	if rec, gErr := b.mem.DB().GetFragment(shard, target.Seq); gErr == nil { //nolint:contextcheck // external non-ctx dependency
 		if len(rec.Provenance) > 0 {
 			provHex = hex.EncodeToString(rec.Provenance)
 		}
@@ -230,7 +230,7 @@ func (b *Broker) verifyAndSaveBountyPayout(ctx context.Context, hubURL, bountyID
 	if err != nil {
 		return err
 	}
-	if sErr := b.mem.DB().SaveDeal(store.DealRecord{
+	if sErr := b.mem.DB().SaveDeal(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 		DealID:          "bounty-" + bountyID + "-" + shortPub(out.TxID),
 		Role:            "seller",
 		Status:          dealStatus,

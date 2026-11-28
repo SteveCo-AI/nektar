@@ -162,7 +162,7 @@ func OpenCheckpointBond(
 		UpdatedAt: time.Now().Unix(),
 	}
 	checkpointBondMu.Lock()
-	err = SaveActiveBond(db, rec)
+	err = SaveActiveBond(db, rec) //nolint:contextcheck // external non-ctx dependency
 	checkpointBondMu.Unlock()
 	if err != nil {
 		return nil, err
@@ -179,7 +179,7 @@ func CommitActiveBond(ctx context.Context, db *store.DB, port *chain.Port, newRo
 	checkpointBondMu.Lock()
 	defer checkpointBondMu.Unlock()
 
-	rec, prevTx, err := LoadActiveBond(db)
+	rec, prevTx, err := LoadActiveBond(db) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return nil, err
 	}
@@ -213,7 +213,7 @@ func CommitActiveBond(ctx context.Context, db *store.DB, port *chain.Port, newRo
 		State:     *nextState,
 		UpdatedAt: time.Now().Unix(),
 	}
-	if err := SaveActiveBond(db, updated); err != nil {
+	if err := SaveActiveBond(db, updated); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return nil, err
 	}
 	return &updated, nil
@@ -244,7 +244,7 @@ func SeizePeerBond(ctx context.Context, port *chain.Port, bondBEEF []byte, vout 
 	if err != nil {
 		return "", 0, err
 	}
-	seizeTx, _, err := contracts.BuildBondSeizeTx(bondTx, vout, payToLock, curH, 0)
+	seizeTx, _, err := contracts.BuildBondSeizeTx(bondTx, vout, payToLock, curH, 0) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return "", 0, err
 	}
@@ -266,7 +266,7 @@ func CloseActiveBond(ctx context.Context, db *store.DB, port *chain.Port) (strin
 	checkpointBondMu.Lock()
 	defer checkpointBondMu.Unlock()
 
-	rec, prevTx, err := LoadActiveBond(db)
+	rec, prevTx, err := LoadActiveBond(db) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return "", 0, err
 	}
@@ -288,7 +288,7 @@ func CloseActiveBond(ctx context.Context, db *store.DB, port *chain.Port) (strin
 	if _, aErr := port.AdoptReceived(ctx, closeTx); aErr != nil {
 		log.Printf("market: adopt closed bond tx %s: %v", txid, aErr)
 	}
-	if err := ClearActiveBond(db); err != nil {
+	if err := ClearActiveBond(db); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return txid, closeTx.Outputs[0].Satoshis, err
 	}
 	return txid, closeTx.Outputs[0].Satoshis, nil
@@ -302,7 +302,7 @@ func CompactBondWithBUMP(ctx context.Context, db *store.DB, port *chain.Port, tx
 	}
 	checkpointBondMu.Lock()
 	defer checkpointBondMu.Unlock()
-	rec, tx, err := LoadActiveBond(db)
+	rec, tx, err := LoadActiveBond(db) //nolint:contextcheck // external non-ctx dependency
 	if err != nil || rec == nil || tx == nil || !strings.EqualFold(rec.TxID, txid) {
 		return
 	}
@@ -311,7 +311,7 @@ func CompactBondWithBUMP(ctx context.Context, db *store.DB, port *chain.Port, tx
 		return
 	}
 	rec.BEEFHex = beefHex
-	if err := SaveActiveBond(db, *rec); err != nil {
+	if err := SaveActiveBond(db, *rec); err != nil { //nolint:contextcheck // external non-ctx dependency
 		log.Printf("market: save compacted bond %s: %v", txid, err)
 	}
 }

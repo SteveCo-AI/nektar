@@ -47,7 +47,7 @@ func TestPerQuery402BuyerRecallFallbackAndFailClosedSafety(t *testing.T) {
 		disc := discovery.New(mem, nil, nil)                 //nolint:contextcheck // test fixture setup
 		wd := autonomy.NewWatchdog(autonomy.Config{Network: "memory", PeerConsecutiveFailures: 2})
 		broker := market.NewBroker(mem, mkt, disc, market.BrokerConfig{Watchdog: wd}) //nolint:contextcheck // test fixture setup
-		app, err := NewApp(mem, mkt, Config{Discovery: disc, Broker: broker, Watchdog: wd})
+		app, err := NewApp(mem, mkt, Config{Discovery: disc, Broker: broker, Watchdog: wd}) //nolint:contextcheck // test fixture setup
 		if err != nil {
 			broker.Stop()    //nolint:contextcheck // test fixture setup
 			_ = port.Close() //nolint:contextcheck // test fixture setup

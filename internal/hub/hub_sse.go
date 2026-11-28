@@ -198,7 +198,8 @@ func (n *Node) trySubscribeInternal(callerPub string, domains ...string) (*sseSu
 	}, true
 }
 
-func (n *Node) authenticateAndCheckMeteredEgress(w http.ResponseWriter, r *http.Request, action, endpoint string, cursor int64, rawDoms string, msatsPerEvent int64) (callerPub string, isSpinePeer bool, ok bool) {
+func (n *Node) authenticateAndCheckMeteredEgress(w http.ResponseWriter, r *http.Request, action, endpoint string, cursor int64, rawDoms string) (callerPub string, isSpinePeer bool, ok bool) {
+	msatsPerEvent := n.fees.EgressMilliSatsPerEvent()
 	var authErr error
 	callerPub, isSpinePeer, authErr = n.authenticateEgressCaller(r, action, cursor, rawDoms)
 	if authErr != nil {
@@ -277,7 +278,7 @@ func (n *Node) handleSync(w http.ResponseWriter, r *http.Request) {
 	var isSpinePeer bool
 	if metered {
 		var ok bool
-		callerPub, isSpinePeer, ok = n.authenticateAndCheckMeteredEgress(w, r, "hub_sync", "/sync", cursor, rawDoms, msatsPerEvent)
+		callerPub, isSpinePeer, ok = n.authenticateAndCheckMeteredEgress(w, r, "hub_sync", "/sync", cursor, rawDoms)
 		if !ok {
 			return
 		}
@@ -538,7 +539,7 @@ func (n *Node) handleEvents(w http.ResponseWriter, r *http.Request) {
 	var callerPub string
 	var isSpinePeer bool
 	if metered {
-		callerPub, isSpinePeer, ok = n.authenticateAndCheckMeteredEgress(w, r, "hub_events", "/events", cursor, rawDoms, msatsPerEvent)
+		callerPub, isSpinePeer, ok = n.authenticateAndCheckMeteredEgress(w, r, "hub_events", "/events", cursor, rawDoms)
 		if !ok {
 			return
 		}

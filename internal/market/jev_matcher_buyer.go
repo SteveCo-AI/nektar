@@ -143,47 +143,13 @@ func evalBuyerCedarPostMatch(cedarPolicy string, want bstack.WantAd, topOffer bs
 	return true, ""
 }
 
-// MatchOffersForBuyer evaluates policy-eligible, cryptographically verified offers in ONE parallel
-// Jev System One pass, fuses bounded integer-bps semantic scores with deterministic base bps,
-// and applies monotonic post-match rejection or Restate Awakeable escalation rules.
-func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd, baseRanked []ScoredOffer, reps map[string]store.SellerReputation, pol *Policy) BuyerMatchDecision {
-	if len(baseRanked) == 0 {
-		return BuyerMatchDecision{
-			Verdict: "reject",
-			Reason:  "no policy-eligible offers",
-			Audit: MatchAudit{
-				Engine:  "deterministic",
-				Role:    "buyer",
-				Verdict: "reject",
-				Reason:  "no policy-eligible offers",
-			},
-		}
-	}
-	aiPol := m.effectivePolicy(pol)
-	if m == nil || m.eval == nil || aiPol.Mode == AIModeOff {
-		chosen := baseRanked[0].Offer
-		return BuyerMatchDecision{
-			Verdict: "allow",
-			Reason:  "deterministic ranking",
-			Ranked:  baseRanked,
-			Chosen:  &chosen,
-			Audit: MatchAudit{
-				Engine:      "deterministic",
-				Mode:        AIModeOff,
-				Role:        "buyer",
-				Verdict:     "allow",
-				ChosenID:    chosen.OfferID,
-				BaseScoreBP: baseRanked[0].ScoreBP,
-			},
-		}
-	}
-	m.syncAllowedHosts(aiPol)
-
+func buildBuyerJevOfferQuestions(
+	baseRanked []ScoredOffer,
+	reps map[string]store.SellerReputation,
+	pol *Policy,
+	aiPol AIMatchingPolicy,
+) ([]map[string]any, map[string]jev.Question) {
 	evalCount := len(baseRanked)
-	if evalCount > maxBuyerJevOffers {
-		evalCount = maxBuyerJevOffers
-	}
-
 	offerStates := make([]map[string]any, 0, evalCount)
 	bestCriteria := map[string]string{
 		"none": "None of the offers appear relevant or trustworthy for the buyer's want.",
@@ -260,6 +226,84 @@ func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd
 			"ambiguous_mismatch": "Offers are unclear or ambiguous relative to want.query; human check advised.",
 		},
 	}
+	return offerStates, questions
+}
+
+func (m *JevMatcher) fallbackBuyerJevDecision(baseRanked []ScoredOffer, aiPol AIMatchingPolicy, err error, latMs int64) BuyerMatchDecision {
+	m.errors.Add(1)
+	m.fallbacks.Add(1)
+	chosen := baseRanked[0].Offer
+	if aiPol.Mode == AIModeStrict {
+		m.escalations.Add(1)
+		reason := "strict AI matching mode: Jev AI unavailable (" + err.Error() + ")"
+		return BuyerMatchDecision{
+			Verdict: "escalate",
+			Reason:  reason,
+			Ranked:  baseRanked,
+			Chosen:  &chosen,
+			Audit: MatchAudit{
+				Engine:       "jev",
+				Mode:         aiPol.Mode,
+				Role:         "buyer",
+				Verdict:      "escalate",
+				Reason:       reason,
+				ChosenID:     chosen.OfferID,
+				BaseScoreBP:  baseRanked[0].ScoreBP,
+				LatencyMs:    latMs,
+				AdvisoryNote: AdvisoryMatchNote,
+			},
+		}
+	}
+	return BuyerMatchDecision{
+		Verdict: "fallback",
+		Reason:  "jev unavailable, using deterministic ranking: " + err.Error(),
+		Ranked:  baseRanked,
+		Chosen:  &chosen,
+		Audit: MatchAudit{
+			Engine:       "jev",
+			Mode:         aiPol.Mode,
+			Role:         "buyer",
+			Verdict:      "fallback",
+			Reason:       "jev unavailable, using deterministic ranking: " + err.Error(),
+			ChosenID:     chosen.OfferID,
+			BaseScoreBP:  baseRanked[0].ScoreBP,
+			LatencyMs:    latMs,
+			AdvisoryNote: AdvisoryMatchNote,
+		},
+	}
+}
+
+// MatchOffersForBuyer evaluates policy-eligible, cryptographically verified offers in ONE parallel
+// Jev System One pass, fuses bounded integer-bps semantic scores with deterministic base bps,
+// and applies monotonic post-match rejection or Restate Awakeable escalation rules.
+func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd, baseRanked []ScoredOffer, reps map[string]store.SellerReputation, pol *Policy) BuyerMatchDecision {
+	if len(baseRanked) == 0 {
+		return BuyerMatchDecision{
+			Verdict: "reject",
+			Reason:  "no policy-eligible offers",
+			Audit: MatchAudit{
+				Engine:  "deterministic",
+				Role:    "buyer",
+				Verdict: "reject",
+				Reason:  "no policy-eligible offers",
+			},
+		}
+	}
+	aiPol := m.effectivePolicy(pol)
+	if m == nil || m.eval == nil || aiPol.Mode == AIModeOff {
+		chosen := baseRanked[0].Offer
+		return BuyerMatchDecision{
+			Verdict: "allow", Reason: "deterministic ranking", Ranked: baseRanked, Chosen: &chosen,
+			Audit: MatchAudit{
+				Engine: "deterministic", Mode: AIModeOff, Role: "buyer", Verdict: "allow",
+				ChosenID: chosen.OfferID, BaseScoreBP: baseRanked[0].ScoreBP,
+			},
+		}
+	}
+	m.syncAllowedHosts(aiPol)
+
+	evalCount := min(len(baseRanked), maxBuyerJevOffers)
+	offerStates, questions := buildBuyerJevOfferQuestions(baseRanked[:evalCount], reps, pol, aiPol)
 
 	req := jev.Request{
 		State: map[string]any{
@@ -279,47 +323,7 @@ func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd
 	m.requests.Add(1)
 	m.totalLatencyMs.Add(latMs)
 	if err != nil {
-		m.errors.Add(1)
-		m.fallbacks.Add(1)
-		chosen := baseRanked[0].Offer
-		if aiPol.Mode == AIModeStrict {
-			m.escalations.Add(1)
-			reason := "strict AI matching mode: Jev AI unavailable (" + err.Error() + ")"
-			return BuyerMatchDecision{
-				Verdict: "escalate",
-				Reason:  reason,
-				Ranked:  baseRanked,
-				Chosen:  &chosen,
-				Audit: MatchAudit{
-					Engine:       "jev",
-					Mode:         aiPol.Mode,
-					Role:         "buyer",
-					Verdict:      "escalate",
-					Reason:       reason,
-					ChosenID:     chosen.OfferID,
-					BaseScoreBP:  baseRanked[0].ScoreBP,
-					LatencyMs:    latMs,
-					AdvisoryNote: AdvisoryMatchNote,
-				},
-			}
-		}
-		return BuyerMatchDecision{
-			Verdict: "fallback",
-			Reason:  "jev unavailable, using deterministic ranking: " + err.Error(),
-			Ranked:  baseRanked,
-			Chosen:  &chosen,
-			Audit: MatchAudit{
-				Engine:       "jev",
-				Mode:         aiPol.Mode,
-				Role:         "buyer",
-				Verdict:      "fallback",
-				Reason:       "jev unavailable, using deterministic ranking: " + err.Error(),
-				ChosenID:     chosen.OfferID,
-				BaseScoreBP:  baseRanked[0].ScoreBP,
-				LatencyMs:    latMs,
-				AdvisoryNote: AdvisoryMatchNote,
-			},
-		}
+		return m.fallbackBuyerJevDecision(baseRanked, aiPol, err, latMs)
 	}
 	m.inputTokens.Add(int64(resp.Usage.InputTokens))
 
@@ -385,18 +389,7 @@ func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd
 
 	// 3. Human-in-the-loop escalation (Restate Awakeable) for borderline confidence or soft policy warnings.
 	chosen := top.Offer
-	escalateReason := ""
-	switch {
-	case topMeta.suspBP > aiPol.MaxAbuseProbBP:
-		escalateReason = fmt.Sprintf("jev flagged elevated offer suspicion (%d bp > %d bp) on %s", topMeta.suspBP, aiPol.MaxAbuseProbBP, top.Offer.OfferID)
-	case policyFitBP < 5000:
-		escalateReason = fmt.Sprintf("jev flagged low policy scope fit (%d bp) for offer %s", policyFitBP, top.Offer.OfferID)
-	case globalRisk != "" && globalRisk != "none":
-		escalateReason = fmt.Sprintf("jev semantic risk warning (%s) on offer %s", globalRisk, top.Offer.OfferID)
-	case topConf < aiPol.EscalateConfidenceBP && top.Offer.PriceSats > aiPol.AutoApproveMaxSats:
-		escalateReason = fmt.Sprintf("jev match confidence (%d bp < %d bp) on %d-sat offer %s (above %d-sat auto-approve)", topConf, aiPol.EscalateConfidenceBP, top.Offer.PriceSats, top.Offer.OfferID, aiPol.AutoApproveMaxSats)
-	}
-	if escalateReason != "" {
+	if escalateReason := buyerEscalationReason(top.Offer, topMeta, topConf, policyFitBP, globalRisk, aiPol); escalateReason != "" {
 		m.escalations.Add(1)
 		audit.Verdict = "escalate"
 		audit.Reason = escalateReason
@@ -405,4 +398,19 @@ func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd
 
 	audit.Reason = fmt.Sprintf("matched offer %s (base=%dbp sem=%+dbp rel=%dbp conf=%dbp)", top.Offer.OfferID, top.BaseScoreBP, top.SemanticScoreBP, topMeta.relBP, topConf)
 	return BuyerMatchDecision{Verdict: "allow", Reason: audit.Reason, Ranked: fused, Chosen: &chosen, Audit: audit}
+}
+
+func buyerEscalationReason(offer bstack.OfferAd, topMeta buyerOfferEvalMeta, topConf, policyFitBP int64, globalRisk string, aiPol AIMatchingPolicy) string {
+	switch {
+	case topMeta.suspBP > aiPol.MaxAbuseProbBP:
+		return fmt.Sprintf("jev flagged elevated offer suspicion (%d bp > %d bp) on %s", topMeta.suspBP, aiPol.MaxAbuseProbBP, offer.OfferID)
+	case policyFitBP < 5000:
+		return fmt.Sprintf("jev flagged low policy scope fit (%d bp) for offer %s", policyFitBP, offer.OfferID)
+	case globalRisk != "" && globalRisk != "none":
+		return fmt.Sprintf("jev semantic risk warning (%s) on offer %s", globalRisk, offer.OfferID)
+	case topConf < aiPol.EscalateConfidenceBP && offer.PriceSats > aiPol.AutoApproveMaxSats:
+		return fmt.Sprintf("jev match confidence (%d bp < %d bp) on %d-sat offer %s (above %d-sat auto-approve)", topConf, aiPol.EscalateConfidenceBP, offer.PriceSats, offer.OfferID, aiPol.AutoApproveMaxSats)
+	default:
+		return ""
+	}
 }

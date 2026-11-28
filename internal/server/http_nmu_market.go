@@ -141,31 +141,35 @@ type marketQueryInput struct {
 	Limit      int    `json:"limit,omitempty"`
 }
 
+type marketQueryEvalOpts struct {
+	listing *store.SellListing
+	in      marketQueryInput
+	limit   int
+	paid    uint64
+	feedURL string
+	now     int64
+}
+
 func (a *App) collectMarketQueryItems(
 	ctx context.Context,
 	recalled []memory.RecalledFragment,
-	listing *store.SellListing,
-	in marketQueryInput,
-	limit int,
-	paid uint64,
-	feedURL string,
-	now int64,
+	opts marketQueryEvalOpts,
 ) ([]MarketQueryItem, uint32, nmu.Grade) {
 	hasActiveBond := false
 	if bRec, _, bErr := market.LoadActiveBond(a.mem.DB()); bErr == nil && bRec != nil && !bRec.State.Seized { //nolint:contextcheck // LoadActiveBond has no ctx
 		hasActiveBond = true
 	}
-	wantMinGrade := nmu.NormalizeGrade(in.MinGrade)
-	wantOnt := strings.ToLower(strings.TrimSpace(in.OntologyID))
+	wantMinGrade := nmu.NormalizeGrade(opts.in.MinGrade)
+	wantOnt := strings.ToLower(strings.TrimSpace(opts.in.OntologyID))
 
-	items := make([]MarketQueryItem, 0, min(limit, len(recalled)))
+	items := make([]MarketQueryItem, 0, min(opts.limit, len(recalled)))
 	var totalUnits uint32
 	var bestGrade nmu.Grade
 	for _, f := range recalled {
-		if len(items) >= limit {
+		if len(items) >= opts.limit {
 			break
 		}
-		eval := a.mem.EvaluateSellableFragment(ctx, f, listing, hasActiveBond, feedURL, now)
+		eval := a.mem.EvaluateSellableFragment(ctx, f, opts.listing, hasActiveBond, opts.feedURL, opts.now)
 		if !eval.Allowed {
 			continue
 		}
@@ -194,13 +198,13 @@ func (a *App) collectMarketQueryItems(
 				Version:        nmu.SpecVersion,
 				Grade:          cls.Grade,
 				UnitCount:      cls.UnitCount,
-				SatsPer1kUnits: nmu.ComputeSatsPer1kUnits(paid, max(uint32(1), cls.UnitCount)),
+				SatsPer1kUnits: nmu.ComputeSatsPer1kUnits(opts.paid, max(uint32(1), cls.UnitCount)),
 				FreshnessClass: eval.FreshnessClass,
 				ValidUntilUnix: eval.ValidUntilUnix,
 				SubjectVersion: eval.SubjectVersion,
 				UsageRights:    eval.UsageRights,
 				PricingMode:    nmu.ModePerQuery,
-				FeedURL:        feedURL,
+				FeedURL:        opts.feedURL,
 				AdvisoryNote:   nmu.AdvisoryNMUNote,
 			},
 			ProofBundle: pb,
@@ -269,7 +273,14 @@ func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
 	if base := strings.TrimRight(strings.TrimSpace(a.cfg.PublicURL), "/"); base != "" && listing.SupportsMode(string(nmu.ModeSubscription)) {
 		feedURL = base + "/v1/market/feeds/" + shard
 	}
-	items, totalUnits, bestGrade := a.collectMarketQueryItems(r.Context(), recalled, listing, in, limit, paid, feedURL, now)
+	items, totalUnits, bestGrade := a.collectMarketQueryItems(r.Context(), recalled, marketQueryEvalOpts{
+		listing: listing,
+		in:      in,
+		limit:   limit,
+		paid:    paid,
+		feedURL: feedURL,
+		now:     now,
+	})
 
 	buyerPub := strings.ToLower(strings.TrimSpace(in.BuyerPub))
 	if buyerPub == "" {
@@ -539,7 +550,7 @@ func (a *App) replayFeedFragments(
 // enforcing +/-60s replay-protected signatures over `GET|/v1/market/feeds/{shard}|{subId}|{ts}` and
 // streaming both `fragment_distilled` updates and Grade S `fragment_superseded` invalidations.
 func (a *App) handleMarketFeedSSE(w http.ResponseWriter, r *http.Request) {
-	sub, effListing, flusher, ok := a.authenticateFeedRequest(w, r)
+	sub, effListing, flusher, ok := a.authenticateFeedRequest(w, r) //nolint:contextcheck // store.DB has no ctx
 	if !ok {
 		return
 	}
@@ -590,7 +601,7 @@ func (a *App) handleMarketFeedSSE(w http.ResponseWriter, r *http.Request) {
 		"usageRights": sub.UsageRights,
 	})
 
-	replayNew := func() {
+	replayNew := func() { //nolint:contextcheck // uses r.Context() via closure
 		sinceSeq = a.replayFeedFragments(r.Context(), shard, sub, effListing, sinceSeq, writeSSE)
 	}
 	replayNew()
@@ -685,7 +696,7 @@ func (a *App) handleMarketTicker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	val, _, _ := a.tickerSF.Do(cacheKey, func() (any, error) {
+	val, _, _ := a.tickerSF.Do(cacheKey, func() (any, error) { //nolint:contextcheck // singleflight callback uses WithoutCancel(r.Context())
 		if hit, ok := a.tickerCache.Get(cacheKey); ok {
 			return hit, nil
 		}
@@ -812,7 +823,7 @@ func collectPeerTickerSamples(disc *discovery.Service, selfPub string) []tickerS
 	return samples
 }
 
-func peerPackTickerSamples(peerPub string, pk discovery.PackRef) []tickerSample {
+func peerPackTickerSamples(peerPub string, pk bstack.PackRef) []tickerSample {
 	ont := firstNonEmpty(strings.ToLower(strings.TrimSpace(pk.OntologyID)), "unpinned")
 	g := firstNonEmpty(string(nmu.NormalizeGrade(pk.Grade)), string(nmu.GradeC))
 	modes := pk.EnabledModes
@@ -851,7 +862,7 @@ func peerPackTickerSamples(peerPub string, pk discovery.PackRef) []tickerSample 
 	return samples
 }
 
-func peerPackModeQuote(pk discovery.PackRef, pm nmu.PricingMode, units uint64) (uint64, uint64) {
+func peerPackModeQuote(pk bstack.PackRef, pm nmu.PricingMode, units uint64) (uint64, uint64) {
 	switch pm {
 	case nmu.ModeSpot:
 		rate := pk.SatsPer1kUnits
@@ -1076,7 +1087,7 @@ func (a *App) summarizeLocalListing(ctx context.Context, l store.SellListing, ha
 	return summarizeLocalListingFrom(ctx, a.mem, l, hasActiveBond, feedEP)
 }
 
-func classifyListingFragment(ctx context.Context, mem *memory.Service, f store.FragmentRow, hasActiveBond bool, feedEP string) (nmu.Grade, uint32, string) {
+func classifyListingFragment(ctx context.Context, mem *memory.Service, f store.FragmentRecord, hasActiveBond bool, feedEP string) (nmu.Grade, uint32, string) {
 	fOnt, edgesRoot, _ := mem.DB().GetFragmentGraphMeta(f.Shard, f.Seq) //nolint:contextcheck // store.DB has no ctx
 	if fOnt == "" {
 		fOnt = strings.ToLower(strings.TrimSpace(f.OntologyID))

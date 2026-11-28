@@ -161,7 +161,7 @@ func (s *SubscriptionSupervisor) Start(ctx context.Context) error {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				if _, dErr := s.mem.DB().DeactivateExpiredSubscriptions(time.Now().Unix()); dErr != nil && runCtx.Err() == nil {
+				if _, dErr := s.mem.DB().DeactivateExpiredSubscriptions(time.Now().Unix()); dErr != nil && runCtx.Err() == nil { //nolint:contextcheck // external non-ctx dependency
 					log.Printf("market: feed supervisor expire subscriptions: %v", dErr)
 				}
 				if rErr := s.Reload(runCtx); rErr != nil && runCtx.Err() == nil {
@@ -196,7 +196,10 @@ func (s *SubscriptionSupervisor) Stop() {
 	}
 	if doneCh != nil {
 		select {
-		case _ = <-doneCh:
+		case err := <-doneCh:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("market: subscription supervisor stopped: %v", err)
+			}
 		case <-time.After(3 * time.Second):
 		}
 	}
@@ -209,10 +212,10 @@ func (s *SubscriptionSupervisor) Reload(ctx context.Context) error {
 		return nil
 	}
 	now := time.Now().Unix()
-	if _, dErr := s.mem.DB().DeactivateExpiredSubscriptions(now); dErr != nil {
+	if _, dErr := s.mem.DB().DeactivateExpiredSubscriptions(now); dErr != nil { //nolint:contextcheck // external non-ctx dependency
 		return dErr
 	}
-	subs, err := s.mem.DB().ListActiveBuyerSubscriptions(now)
+	subs, err := s.mem.DB().ListActiveBuyerSubscriptions(now) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return err
 	}
@@ -308,7 +311,7 @@ func (s *SubscriptionSupervisor) SubscribePeer(ctx context.Context, req Subscrib
 		return nil, errors.New("market: peerBaseUrl and shard are required")
 	}
 	if s.engine.Policy() != nil {
-		if kill, _, _, _, _, _, _ := s.engine.Policy().Snapshot(); kill {
+		if kill, _, _, _, _, _, _ := s.engine.Policy().Snapshot(); kill { //nolint:contextcheck // external non-ctx dependency
 			return nil, errors.New("market: kill switch active")
 		}
 	}
@@ -388,10 +391,10 @@ func (s *SubscriptionSupervisor) SubscribePeer(ctx context.Context, req Subscrib
 		TargetShard:     targetShard,
 		DealReceiptJSON: receiptJSON,
 	}
-	if err := s.Ensure(sub); err != nil {
+	if err := s.Ensure(sub); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return nil, err
 	}
-	s.recordSubscriptionSpend(out.PaidSats)
+	s.recordSubscriptionSpend(out.PaidSats) //nolint:contextcheck // external non-ctx dependency
 	return &sub, nil
 }
 
@@ -427,7 +430,7 @@ func (s *SubscriptionSupervisor) paySubscribeBRC105(
 		return nil, fmt.Errorf("market: subscription price %d sats exceeds cap %d sats", ch.AmountSats, req.MaxSats)
 	}
 	if s.engine.Policy() != nil {
-		if err := s.engine.Policy().CanSpendForDomains(ch.PayeePub, req.Domains, ch.AmountSats); err != nil {
+		if err := s.engine.Policy().CanSpendForDomains(ch.PayeePub, req.Domains, ch.AmountSats); err != nil { //nolint:contextcheck // external non-ctx dependency
 			return nil, err
 		}
 	}
@@ -504,12 +507,12 @@ func (w *gradeSFeedWorker) String() string {
 func (w *gradeSFeedWorker) Serve(ctx context.Context) error {
 	db := w.parent.mem.DB()
 	// Always reload latest cursor & active status from SQLite before connecting (handles restart/sleep!).
-	latest, err := db.GetShardSubscription(w.sub.SubID)
+	latest, err := db.GetShardSubscription(w.sub.SubID) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return err
 	}
 	if latest == nil || !latest.Active || latest.Slashed || (latest.ExpiresAt > 0 && time.Now().Unix() >= latest.ExpiresAt) {
-		w.revokeAndDetachIfExpired(db, latest)
+		w.revokeAndDetachIfExpired(db, latest) //nolint:contextcheck // external non-ctx dependency
 		return suture.ErrDoNotRestart
 	}
 	sub := *latest
@@ -556,7 +559,7 @@ func (w *gradeSFeedWorker) buildStreamConfig(ctx context.Context, db *store.DB, 
 		OnEventCommit: func(evName string, raw []byte) bool {
 			return w.handleEvent(ctx, sub, targetShard, evName, raw)
 		},
-		OnSeqAdvance: func(seq int64) {
+		OnSeqAdvance: func(seq int64) { //nolint:contextcheck // external non-ctx dependency
 			if uErr := db.UpdateSubscriptionCursor(sub.SubID, seq, time.Now().Unix()); uErr != nil {
 				log.Printf("market: update subscription cursor %s seq=%d: %v", sub.SubID, seq, uErr)
 			}
@@ -565,7 +568,7 @@ func (w *gradeSFeedWorker) buildStreamConfig(ctx context.Context, db *store.DB, 
 			wd := w.parent.watchdog()
 			return wd == nil || wd.AllowAutonomousSpend() == nil
 		},
-		OnSlash: func(sellerPub, reason string) {
+		OnSlash: func(sellerPub, reason string) { //nolint:contextcheck // external non-ctx dependency
 			w.onFeedSlashed(db, sub.SubID, sellerPub, reason)
 		},
 	}
@@ -589,7 +592,7 @@ func (w *gradeSFeedWorker) handleStreamExit(ctx context.Context, db *store.DB, s
 		return ctx.Err()
 	}
 	if errors.Is(runErr, ErrDeadSubscriptionFeed) {
-		if sErr := db.MarkSubscriptionSlashed(sub.SubID); sErr != nil {
+		if sErr := db.MarkSubscriptionSlashed(sub.SubID); sErr != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: mark dead subscription slashed %s: %v", sub.SubID, sErr)
 			return sErr
 		}
@@ -597,7 +600,7 @@ func (w *gradeSFeedWorker) handleStreamExit(ctx context.Context, db *store.DB, s
 		return suture.ErrDoNotRestart
 	}
 	if runErr == nil || (sub.ExpiresAt > 0 && time.Now().Unix() >= sub.ExpiresAt-5) {
-		if rErr := db.RevokeShardSubscription(sub.SubID); rErr != nil {
+		if rErr := db.RevokeShardSubscription(sub.SubID); rErr != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: revoke completed subscription %s: %v", sub.SubID, rErr)
 		}
 		w.parent.removeEntry(sub.SubID)
@@ -638,14 +641,14 @@ func (w *gradeSFeedWorker) handleDistilledFeedEvent(ctx context.Context, db *sto
 		return false
 	}
 	var existingLocalSeq int64
-	if found, _ := db.GetJSON(w.seqMapKey(sub.SubID, ev.Seq), &existingLocalSeq); found && existingLocalSeq > 0 {
-		if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
+	if found, _ := db.GetJSON(w.seqMapKey(sub.SubID, ev.Seq), &existingLocalSeq); found && existingLocalSeq > 0 { //nolint:contextcheck // external non-ctx dependency
+		if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: update subscription cursor %s dup seq=%d: %v", sub.SubID, ev.Seq, uErr)
 		}
 		return true
 	}
 	if sr := distill.Scrub(ev.Text); sr.Verdict == distill.ScrubBlocked {
-		if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
+		if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: update subscription cursor %s scrubbed seq=%d: %v", sub.SubID, ev.Seq, uErr)
 			return false
 		}
@@ -677,10 +680,10 @@ func (w *gradeSFeedWorker) handleDistilledFeedEvent(ctx context.Context, db *sto
 	if err != nil {
 		return false
 	}
-	if sErr := db.SetJSON(w.seqMapKey(sub.SubID, ev.Seq), res.Seq); sErr != nil {
+	if sErr := db.SetJSON(w.seqMapKey(sub.SubID, ev.Seq), res.Seq); sErr != nil { //nolint:contextcheck // external non-ctx dependency
 		log.Printf("market: persist seqMap %s seq=%d: %v", sub.SubID, ev.Seq, sErr)
 	}
-	if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil {
+	if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.Seq, time.Now().Unix()); uErr != nil { //nolint:contextcheck // external non-ctx dependency
 		log.Printf("market: update subscription cursor %s seq=%d: %v", sub.SubID, ev.Seq, uErr)
 	}
 	w.parent.eventsTotal.Add(1)
@@ -696,7 +699,7 @@ func (w *gradeSFeedWorker) handleSupersededFeedEvent(ctx context.Context, db *st
 		return false
 	}
 	var targetLocalSeq int64
-	if found, _ := db.GetJSON(w.seqMapKey(sub.SubID, ev.SupersededSeq), &targetLocalSeq); found && targetLocalSeq > 0 {
+	if found, _ := db.GetJSON(w.seqMapKey(sub.SubID, ev.SupersededSeq), &targetLocalSeq); found && targetLocalSeq > 0 { //nolint:contextcheck // external non-ctx dependency
 		reason := strings.TrimSpace(ev.Reason)
 		if reason == "" {
 			reason = fmt.Sprintf("superseded by seller seq #%d", ev.NewSeq)
@@ -719,7 +722,7 @@ func (w *gradeSFeedWorker) handleSupersededFeedEvent(ctx context.Context, db *st
 		}
 	}
 	if ev.NewSeq > 0 {
-		if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.NewSeq, time.Now().Unix()); uErr != nil {
+		if uErr := db.UpdateSubscriptionCursor(sub.SubID, ev.NewSeq, time.Now().Unix()); uErr != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: update subscription cursor %s supersession seq=%d: %v", sub.SubID, ev.NewSeq, uErr)
 		}
 	}

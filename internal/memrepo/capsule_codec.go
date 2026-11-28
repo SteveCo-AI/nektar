@@ -475,6 +475,13 @@ func (cw *StreamCapsuleWriter) WriteAnchor(a store.BatchAnchor, consistency *cor
 	if consistency != nil {
 		m = append(m, cbor.Pair{Key: uint64(14), Val: mmrConsistencyToCBOR(*consistency)})
 	}
+	// RFC-003 non-critical odd extension keys for BN254 Poseidon2 ZKTree metadata.
+	if a.ZKRoot != "" {
+		m = append(m, cbor.Pair{Key: uint64(101), Val: a.ZKRoot})
+	}
+	if a.BatchMetaJSON != "" {
+		m = append(m, cbor.Pair{Key: uint64(103), Val: a.BatchMetaJSON})
+	}
 	return cw.writeRecord(capRecAnchor, m)
 }
 
@@ -1207,7 +1214,12 @@ var (
 	capBlobMetaKnownKeys         = core.KnownKeyRange(0, 1)
 	capBlobChunkKnownKeys        = core.KnownKeyRange(0, 3)
 	capSinglePayloadRecKnownKeys = core.KnownKeyRange(0, 1)
-	capAnchorKnownKeys           = core.KnownKeyRange(0, 14)
+	capAnchorKnownKeys = func() map[uint64]struct{} {
+		k := core.KnownKeyRange(0, 14)
+		k[101] = struct{}{}
+		k[103] = struct{}{}
+		return k
+	}()
 	capFragmentMetaKnownKeys     = core.KnownKeyRange(0, 34)
 	capBatchProofKnownKeys       = core.KnownKeyRange(0, 2)
 	capTrailerKnownKeys          = core.KnownKeyRange(0, 4)
@@ -1533,6 +1545,12 @@ func decodeAnchorMap(m map[uint64]cbor.Value) (store.BatchAnchor, *core.MMRConsi
 		if cons, err = decodeMMRConsistencyCBOR(cv); err != nil {
 			return a, nil, fmt.Errorf("memrepo: anchor consistency proof: %w", err)
 		}
+	}
+	if a.ZKRoot, err = core.CBORText(m, 101); err != nil {
+		return a, nil, err
+	}
+	if a.BatchMetaJSON, err = core.CBORText(m, 103); err != nil {
+		return a, nil, err
 	}
 	return a, cons, nil
 }

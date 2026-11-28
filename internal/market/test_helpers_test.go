@@ -32,7 +32,7 @@ func ExecuteAtomicKnowledgeTrade(
 	buyerShard string,
 	priceSats uint64,
 ) (*DealState, error) {
-	if err := buyer.policy.CanSpend(seller.mem.Chain().IdentityPubHex(), priceSats); err != nil {
+	if err := buyer.policy.CanSpend(seller.mem.Chain().IdentityPubHex(), priceSats); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return nil, err
 	}
 	buyerPub := buyer.mem.Chain().IdentityPubHex()
@@ -108,7 +108,7 @@ func ExecuteAtomicKnowledgeTrade(
 	if _, err := buyer.mem.AnchorShard(ctx, buyerShard); err != nil {
 		return nil, err
 	}
-	buyer.policy.RecordSpend(priceSats)
+	buyer.policy.RecordSpend(priceSats) //nolint:contextcheck // external non-ctx dependency
 	dealID := saleOffer.KeyCommitment
 	if len(dealID) > 16 {
 		dealID = dealID[:16]

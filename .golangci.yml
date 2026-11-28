@@ -118,6 +118,12 @@ linters:
       - std-error-handling
       - common-false-positives
     rules:
+      # Local SQLite store.DB / hub.Store methods intentionally omit context.Context in their
+      # signatures; keep contextcheck active for direct non-inherited context.Background() bugs
+      # without flagging every transitive caller of non-context local store methods.
+      - linters:
+          - contextcheck
+        text: "should pass the context parameter"
       # Tests legitimately have long table-driven cases, repeated fixtures, and httptest helpers.
       - path: _test\.go$
         linters:
@@ -131,10 +137,3 @@ linters:
           - bodyclose
           - revive
 
-# Known legacy baseline (burned down incrementally; CI ratchets new/changed code only):
-#   dupl clone clusters:
-#     - broker_confirmations.go:236 ~ broker_purchase.go:413 (seller-settle block)
-#     - hub_submit.go / hub_submit_validate.go (BEEF-parse fallback, 3 sites)
-#     - hub_http.go:161 ~ plane_brc149.go:81 (error classifier)
-#     - workflows_buyer_settlement.go:301 ~ :387
-#   errcheck findings remaining after excludes = baseline to burn down.

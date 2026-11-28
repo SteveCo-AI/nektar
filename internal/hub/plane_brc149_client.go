@@ -214,13 +214,21 @@ func (n *Node) tryPlaneTopup(ctx context.Context, spine string, minTopup uint64)
 	return topupFn(tCtx, spine, minTopup) == nil
 }
 
-func (n *Node) openPlaneGETWithTopup(ctx context.Context, client *http.Client, spine, rawURL, action string, cursor int64, topicsCSV string) (*http.Response, error) {
+type planeGETParams struct {
+	spine     string
+	rawURL    string
+	action    string
+	cursor    int64
+	topicsCSV string
+}
+
+func (n *Node) openPlaneGETWithTopup(ctx context.Context, client *http.Client, p planeGETParams) (*http.Response, error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.rawURL, nil)
 		if err != nil {
 			return nil, err
 		}
-		n.signPlaneEgressReq(req, action, spine, cursor, topicsCSV)
+		n.signPlaneEgressReq(req, p.action, p.spine, p.cursor, p.topicsCSV)
 		r, err := client.Do(req)
 		if err != nil {
 			return nil, err
@@ -228,7 +236,7 @@ func (n *Node) openPlaneGETWithTopup(ctx context.Context, client *http.Client, s
 		if r.StatusCode == http.StatusPaymentRequired && attempt == 0 {
 			minTopup, _ := strconv.ParseUint(strings.TrimSpace(r.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
 			r.Body.Close()
-			if n.tryPlaneTopup(ctx, spine, minTopup) {
+			if n.tryPlaneTopup(ctx, p.spine, minTopup) {
 				continue
 			}
 			return nil, fmt.Errorf("payment required (402)")
@@ -280,7 +288,9 @@ func (n *Node) consumePlaneOnce(ctx context.Context, spine string, cursor uint64
 	if topicsCSV != "" {
 		u += "&topics=" + url.QueryEscape(topicsCSV)
 	}
-	resp, err := n.openPlaneGETWithTopup(ctx, n.sseClient, spine, u, "hub_plane", int64(cursor), topicsCSV)
+	resp, err := n.openPlaneGETWithTopup(ctx, n.sseClient, planeGETParams{
+		spine: spine, rawURL: u, action: "hub_plane", cursor: int64(cursor), topicsCSV: topicsCSV,
+	})
 	if err != nil {
 		return cursor
 	}
@@ -290,24 +300,29 @@ func (n *Node) consumePlaneOnce(ctx context.Context, spine string, cursor uint64
 			cursor = 0
 		}
 	}
+	return n.drainPlaneStream(ctx, spine, resp.Body, cursor, elected, topicByID)
+}
+
+func (n *Node) drainPlaneStream(ctx context.Context, spine string, body io.Reader, cursor uint64, elected []string, topicByID map[[32]byte]string) uint64 {
 	cursorKey := "plane:" + spine
 	persistedCursor := cursor
 	unflushed := 0
 	lastFlush := time.Now()
 	flushCursor := func() {
-		if cursor > persistedCursor {
-			if cErr := n.store.SetFedCursorCtx(context.WithoutCancel(ctx), cursorKey, int64(cursor)); cErr != nil {
-				log.Printf("hub: plane flushCursor SetFedCursor key=%s cursor=%d: %v", cursorKey, cursor, cErr)
-				return
-			}
-			persistedCursor = cursor
-			unflushed = 0
-			lastFlush = time.Now()
+		if cursor <= persistedCursor {
+			return
 		}
+		if cErr := n.store.SetFedCursorCtx(context.WithoutCancel(ctx), cursorKey, int64(cursor)); cErr != nil {
+			log.Printf("hub: plane flushCursor SetFedCursor key=%s cursor=%d: %v", cursorKey, cursor, cErr)
+			return
+		}
+		persistedCursor = cursor
+		unflushed = 0
+		lastFlush = time.Now()
 	}
 	defer flushCursor()
 	for {
-		frame, err := DecodePlaneFrame(resp.Body, MaxPlaneObjectLen)
+		frame, err := DecodePlaneFrame(body, MaxPlaneObjectLen)
 		if err != nil {
 			return cursor
 		}
@@ -347,7 +362,9 @@ func (n *Node) repairPlaneGapChunk(ctx context.Context, spine string, chunkFrom,
 	if topicsCSV != "" {
 		u += "&topics=" + url.QueryEscape(topicsCSV)
 	}
-	resp, err := n.openPlaneGETWithTopup(ctx, n.httpClient, spine, u, "hub_plane_nack", int64(chunkFrom), topicsCSV)
+	resp, err := n.openPlaneGETWithTopup(ctx, n.httpClient, planeGETParams{
+		spine: spine, rawURL: u, action: "hub_plane_nack", cursor: int64(chunkFrom), topicsCSV: topicsCSV,
+	})
 	if err != nil {
 		return fmt.Errorf("plane nack %s [%d..%d]: %w", spine, chunkFrom, chunkTo, err)
 	}

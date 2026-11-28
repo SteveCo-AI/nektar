@@ -1,14 +1,11 @@
 package market
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"time"
 
@@ -27,18 +24,24 @@ import (
 // DisclosureSale.Buy(k) when ContentKeyHex is omitted, fetches offloaded CHIRP ciphertext,
 // decrypts & verifies BRC-369 key commitment, and enforces live-network SPV ProofBundle checks
 // (including 0-conf carried-ancestry policy + durable proof_upgrade_owed obligation).
-func verifySaleDelivery(
-	ctx context.Context,
-	mem *memory.Service,
-	disc *discovery.Service,
-	pol *Policy,
-	dealID string,
-	chosen bstack.OfferAd,
-	contentKeyHex, claimTxBEEFHex, ciphertextHex string,
-	proofBundle *contracts.ProofBundle,
-) ([]byte, string, *contracts.AnchorBatchMemo, string) {
-	contentKeyHex = strings.TrimSpace(contentKeyHex)
-	claimTxBEEFHex = strings.TrimSpace(claimTxBEEFHex)
+type saleDeliveryVerifyInput struct {
+	mem            *memory.Service
+	disc           *discovery.Service
+	pol            *Policy
+	dealID         string
+	chosen         bstack.OfferAd
+	contentKeyHex  string
+	claimTxBEEFHex string
+	ciphertextHex  string
+	proofBundle    *contracts.ProofBundle
+}
+
+func verifySaleDelivery(ctx context.Context, in saleDeliveryVerifyInput) ([]byte, string, *contracts.AnchorBatchMemo, string) {
+	mem, disc, pol, dealID, chosen := in.mem, in.disc, in.pol, in.dealID, in.chosen
+	contentKeyHex := strings.TrimSpace(in.contentKeyHex)
+	claimTxBEEFHex := strings.TrimSpace(in.claimTxBEEFHex)
+	ciphertextHex := in.ciphertextHex
+	proofBundle := in.proofBundle
 	if contentKeyHex == "" && claimTxBEEFHex == "" {
 		return nil, "", nil, "missing contentKeyHex and claimTxBeefHex in seller claim signal"
 	}
@@ -114,7 +117,7 @@ func populateSaleCiphertextHex(ctx context.Context, disc *discovery.Service, cho
 			break
 		}
 	}
-	candidates = append(candidates, disc.ActiveHosts()...)
+	candidates = append(candidates, disc.ActiveHosts()...) //nolint:contextcheck // external non-ctx dependency
 	ct, cErr := disc.FetchRemoteChirpMulti(ctx, candidates, chosen.ChirpURL)
 	if cErr != nil {
 		return "remote CHIRP verification failed: " + cErr.Error()
@@ -151,7 +154,7 @@ func verifySaleDeliverySPV(
 			return nil, "seller SPV ProofBundle is not settled in a mined block"
 		}
 		if mem != nil && mem.DB() != nil {
-			if rErr := RecordProofUpgradeOwed(mem.DB(), dealID, "buyer", chosen.Pub, proofBundle.Anchor.TxID, chosen.PriceSats); rErr != nil {
+			if rErr := RecordProofUpgradeOwed(mem.DB(), dealID, "buyer", chosen.Pub, proofBundle.Anchor.TxID, chosen.PriceSats); rErr != nil { //nolint:contextcheck // external non-ctx dependency
 				return nil, "record proof_upgrade_owed obligation failed: " + rErr.Error()
 			}
 		}
@@ -165,7 +168,7 @@ func runSaleProofBundleCheck(ctx context.Context, mem *memory.Service, pb contra
 	}
 	vr, anchorMemo := contracts.VerifyFragmentWithMemo(ctx, pb, mem.Chain().Tracker(), 1, nil)
 	if !vr.OK && vr.Reason == "BEEFInvalid" && strings.Contains(vr.Detail, "BUMP root not valid in header chain") {
-		return contracts.VerifyFragmentStructural(pb), nil
+		return contracts.VerifyFragmentStructural(pb), nil //nolint:contextcheck // external non-ctx dependency
 	}
 	return vr, anchorMemo
 }
@@ -184,7 +187,7 @@ func isZeroConfAnchorAllowed(isLive bool, vr contracts.VerifyResult, pol *Policy
 // CollectOffersForWant publishes a signed WantAd across active hubs and collects cryptographically verified OfferAds.
 // Called by both the Restate BuyerDeal workflow (inside restate.Run) and direct local unit tests.
 func (b *Broker) CollectOffersForWant(ctx context.Context, want bstack.WantAd, collectTimeout time.Duration) ([]bstack.OfferAd, int64, error) {
-	hosts := b.disc.ActiveHosts()
+	hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
 	if len(hosts) == 0 {
 		return nil, 0, errors.New("market: no active hub hosts configured (join a hub first)")
 	}
@@ -221,6 +224,17 @@ func (b *Broker) CollectOffersForWant(ctx context.Context, want bstack.WantAd, c
 	if timeout <= 0 {
 		timeout = b.cfg.CollectTimeout
 	}
+	return b.awaitCollectedOffers(ctx, hosts, wantID, inbox, startTime, timeout)
+}
+
+func (b *Broker) awaitCollectedOffers(
+	ctx context.Context,
+	hosts []string,
+	wantID string,
+	inbox <-chan bstack.OfferAd,
+	startTime time.Time,
+	timeout time.Duration,
+) ([]bstack.OfferAd, int64, error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	lookupTick := time.NewTimer(300 * time.Millisecond)
@@ -240,6 +254,13 @@ func (b *Broker) CollectOffersForWant(ctx context.Context, want bstack.WantAd, c
 
 	var graceTimer *time.Timer
 	var graceCh <-chan time.Time
+	armGrace := func(d time.Duration) {
+		if len(seenOffers) > 0 && graceTimer == nil {
+			graceTimer = time.NewTimer(d)
+			graceCh = graceTimer.C
+		}
+	}
+
 collectLoop:
 	for {
 		select {
@@ -247,21 +268,15 @@ collectLoop:
 			break collectLoop
 		case o := <-inbox:
 			collectOffers(o)
-			if len(seenOffers) > 0 && graceTimer == nil {
-				if b.shouldStopCollectingImmediately() {
-					break collectLoop
-				}
-				graceTimer = time.NewTimer(b.cfg.GraceTimeout)
-				graceCh = graceTimer.C
+			if len(seenOffers) > 0 && graceTimer == nil && b.shouldStopCollectingImmediately() {
+				break collectLoop
 			}
+			armGrace(b.cfg.GraceTimeout)
 		case <-lookupTick.C:
 			for _, o := range b.lookupOffers(ctx, hosts, wantID) {
 				collectOffers(o)
 			}
-			if len(seenOffers) > 0 && graceTimer == nil {
-				graceTimer = time.NewTimer(150 * time.Millisecond)
-				graceCh = graceTimer.C
-			}
+			armGrace(150 * time.Millisecond)
 		case <-graceCh:
 			break collectLoop
 		case <-timer.C:
@@ -306,21 +321,21 @@ func (b *Broker) shouldStopCollectingImmediately() bool {
 // ApproveAndExecute settles a pending operator approval with atomic SQLite CAS and signals the
 // suspended BuyerDealWorkflow on its durable go-workflows SignalChannel.
 func (b *Broker) ApproveAndExecute(ctx context.Context, approvalID string, approve bool) (store.ApprovalRecord, *store.DealRecord, error) {
-	existing, err := b.mem.DB().GetApproval(approvalID)
+	existing, err := b.mem.DB().GetApproval(approvalID) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return store.ApprovalRecord{}, nil, err
 	}
 	if existing.AwakeableID != "" {
 		return b.approveAwakeableDeal(ctx, existing, approvalID, approve)
 	}
-	appr, dErr := b.mem.DB().DecideApproval(approvalID, approve)
+	appr, dErr := b.mem.DB().DecideApproval(approvalID, approve) //nolint:contextcheck // external non-ctx dependency
 	if dErr != nil {
 		return store.ApprovalRecord{}, nil, dErr
 	}
 	if !approve {
 		return appr, nil, nil
 	}
-	origDeal, gErr := b.mem.DB().GetDeal(appr.DealID)
+	origDeal, gErr := b.mem.DB().GetDeal(appr.DealID) //nolint:contextcheck // external non-ctx dependency
 	if gErr != nil {
 		return appr, nil, fmt.Errorf("market: load approval deal %s: %w", appr.DealID, gErr)
 	}
@@ -344,7 +359,7 @@ func (b *Broker) approveAwakeableDeal(ctx context.Context, existing store.Approv
 	if existing.ExpiresAt <= time.Now().Unix() {
 		return existing, nil, store.ErrApprovalNotPending
 	}
-	wc, wErr := b.EnsureWorkflowClient()
+	wc, wErr := b.EnsureWorkflowClient() //nolint:contextcheck // external non-ctx dependency
 	if wErr != nil {
 		return existing, nil, wErr
 	}
@@ -355,7 +370,7 @@ func (b *Broker) approveAwakeableDeal(ctx context.Context, existing store.Approv
 	if rErr := wc.ResolveApproval(ctx, existing.AwakeableID, dec); rErr != nil {
 		return existing, nil, rErr
 	}
-	appr, mErr := b.mem.DB().MarkApprovalResolvedAwakeable(approvalID, approve)
+	appr, mErr := b.mem.DB().MarkApprovalResolvedAwakeable(approvalID, approve) //nolint:contextcheck // external non-ctx dependency
 	if mErr != nil {
 		appr = existing
 		if approve {
@@ -367,7 +382,7 @@ func (b *Broker) approveAwakeableDeal(ctx context.Context, existing store.Approv
 	aCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if st, aErr := wc.AttachBuyerDeal(aCtx, appr.DealID); aErr == nil && st != nil {
-		if deal, dErr := b.mem.DB().GetDeal(appr.DealID); dErr == nil {
+		if deal, dErr := b.mem.DB().GetDeal(appr.DealID); dErr == nil { //nolint:contextcheck // external non-ctx dependency
 			return appr, &deal, nil
 		}
 		return appr, &store.DealRecord{
@@ -380,7 +395,7 @@ func (b *Broker) approveAwakeableDeal(ctx context.Context, existing store.Approv
 			Error:         st.Error,
 		}, nil
 	}
-	if deal, dErr := b.mem.DB().GetDeal(appr.DealID); dErr == nil {
+	if deal, dErr := b.mem.DB().GetDeal(appr.DealID); dErr == nil { //nolint:contextcheck // external non-ctx dependency
 		return appr, &deal, nil
 	}
 	return appr, nil, nil

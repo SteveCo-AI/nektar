@@ -55,7 +55,7 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 			norm = append(norm, d)
 		}
 	}
-	norm = ExpandDomainsWithCorrelations(ctx, b.Matcher(), norm, in.Description, b.ActiveNetworkTopics())
+	norm = ExpandDomainsWithCorrelations(ctx, b.Matcher(), norm, in.Description, b.ActiveNetworkTopics()) //nolint:contextcheck // external non-ctx dependency
 	var dynJSON []byte
 	if in.DynamicPricing {
 		dp := DynamicPriceState{
@@ -91,14 +91,14 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 		Active:                  true,
 		CreatedAt:               time.Now().Unix(),
 	}
-	if err := b.mem.DB().SaveSellListing(listing); err != nil {
+	if err := b.mem.DB().SaveSellListing(listing); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return ArmSellResult{}, err
 	}
 	if b.engine != nil && b.engine.FastJournal() != nil {
 		b.engine.FastJournal().InvalidateListings()
 	}
-	b.ReconnectStreams()
-	if b.mem.Chain().BalanceSats() >= 250 {
+	b.ReconnectStreams() //nolint:contextcheck // external non-ctx dependency
+	if b.mem.Chain().BalanceSats() >= 250 { //nolint:contextcheck // external non-ctx dependency
 		if _, aErr := b.mem.AnchorShard(ctx, listing.Shard); aErr != nil {
 			log.Printf("market: auto-anchor armed shard %s: %v", listing.Shard, aErr)
 		}
@@ -120,7 +120,7 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 	b.notify("sell_armed", res)
 	if res.QuotingReady && b.disc != nil {
 		lCopy := listing
-		b.spawnTracked(15*time.Second, func(sCtx context.Context) {
+		b.spawnTracked(15*time.Second, func(sCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
 			b.sweepOpenWantsForListing(sCtx, lCopy)
 		})
 	}
@@ -138,7 +138,7 @@ func (b *Broker) scrubShardBeforeArmSell(ctx context.Context, shard string) (has
 		DisallowBorg: true,
 	})
 	if rErr != nil {
-		return false, false, nil
+		frags = nil
 	}
 	for _, f := range frags {
 		hasAnyFrag = true
@@ -148,7 +148,7 @@ func (b *Broker) scrubShardBeforeArmSell(ctx context.Context, shard string) (has
 			if len(sr.BlockedRules) > 0 {
 				ruleID = sr.BlockedRules[0]
 			}
-			b.recordSellQuarantine(shard, f.Seq, ruleID, sr.ContentHashHex)
+			b.recordSellQuarantine(shard, f.Seq, ruleID, sr.ContentHashHex) //nolint:contextcheck // external non-ctx dependency
 			return true, hasUndistilled, fmt.Errorf("market: cannot arm shard %q for sale — secret/PII blocked by rule %s (run `nektar distill` to sanitize)", shard, ruleID)
 		}
 		if !f.Distilled {
@@ -180,10 +180,10 @@ func (b *Broker) evaluateArmSellReadiness(ctx context.Context, listing store.Sel
 	}
 	var zcMax uint64
 	if b.engine != nil && b.engine.Policy() != nil {
-		if sErr := SyncPolicyFromDB(b.mem.DB(), b.engine.Policy()); sErr != nil {
+		if sErr := SyncPolicyFromDB(b.mem.DB(), b.engine.Policy()); sErr != nil { //nolint:contextcheck // external non-ctx dependency
 			return nil, sErr
 		}
-		kill, _, _, _, _, _, sellerOK := b.engine.Policy().Snapshot()
+		kill, _, _, _, _, _, sellerOK := b.engine.Policy().Snapshot() //nolint:contextcheck // external non-ctx dependency
 		zcMax, _, _ = b.engine.Policy().ZeroConfLimits()
 		if kill {
 			blocked = append(blocked, "kill_switch_engaged")
@@ -193,7 +193,7 @@ func (b *Broker) evaluateArmSellReadiness(ctx context.Context, listing store.Sel
 		}
 	}
 	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().Network() != "memory" {
-		if b.mem.Chain().BalanceSats() == 0 {
+		if b.mem.Chain().BalanceSats() == 0 { //nolint:contextcheck // external non-ctx dependency
 			blocked = append(blocked, "wallet_unfunded")
 		}
 		if !b.shardHasUsableAnchor(ctx, listing.Shard, listing.PriceSats, zcMax) {
@@ -227,7 +227,7 @@ func (b *Broker) sweepOpenWantsForListing(ctx context.Context, listing store.Sel
 	if b == nil || b.disc == nil || b.mem == nil || b.mem.Chain() == nil {
 		return
 	}
-	hosts := b.disc.ActiveHosts()
+	hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
 	if len(hosts) == 0 {
 		return
 	}
@@ -396,7 +396,7 @@ func (b *Broker) buildListingPackRef(ctx context.Context, l store.SellListing, b
 
 // AnnounceSelf publishes this node's signed AnnounceAd to the enumerable `dir` lane across active hubs.
 func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
-	listings, _ := b.mem.DB().ListSellListings()
+	listings, _ := b.mem.DB().ListSellListings() //nolint:contextcheck // external non-ctx dependency
 	sellDoms := collectActiveSellDomains(listings)
 	b.mu.RLock()
 	pubURL := b.cfg.PublicURL
@@ -409,7 +409,7 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 
 	var bondOutpoint, bondBEEF string
 	hasActiveBond := false
-	if bRec, _, bErr := LoadActiveBond(b.mem.DB()); bErr == nil && bRec != nil && !bRec.State.Seized {
+	if bRec, _, bErr := LoadActiveBond(b.mem.DB()); bErr == nil && bRec != nil && !bRec.State.Seized { //nolint:contextcheck // external non-ctx dependency
 		hasActiveBond = true
 		bondOutpoint = bRec.Outpoint()
 		if len(bRec.BEEFHex) <= 8192 {

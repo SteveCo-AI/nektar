@@ -74,7 +74,7 @@ func ensureBackgroundDaemon(ctx context.Context, opts backgroundDaemonOpts) (*se
 	if dir == "" {
 		dir = defaultDataDirForNetwork(effectiveNet)
 	}
-	if info, ok := server.DetectLiveDaemon(dir); ok {
+	if info, ok := server.DetectLiveDaemon(dir); ok { //nolint:contextcheck // DetectLiveDaemon has no ctx
 		return info, nil
 	}
 	if strings.EqualFold(effectiveNet, "main") || strings.EqualFold(effectiveNet, "mainnet") {
@@ -122,7 +122,7 @@ func ensureBackgroundDaemon(ctx context.Context, opts backgroundDaemonOpts) (*se
 	progressShown := false
 	startWait := time.Now()
 	for time.Now().Before(deadline) {
-		if info, ok := server.DetectLiveDaemon(dir); ok {
+		if info, ok := server.DetectLiveDaemon(dir); ok { //nolint:contextcheck // DetectLiveDaemon has no ctx //nolint:contextcheck // DetectLiveDaemon has no ctx
 			return info, nil
 		}
 		if !opts.Quiet && !progressShown && time.Since(startWait) >= 1500*time.Millisecond {
@@ -159,14 +159,16 @@ func readTailText(path string, maxBytes int) string {
 	return strings.TrimSpace(string(b))
 }
 
-// cmdUp is the flagship 1-command zero-config onboarding path (`nektar up`):
-//  1. Starts (or attaches to) the detached background pure-Go Nektar daemon
-//  2. Auto-funds Testnet faucet (on 0 sats) and auto-arms safe bounded trading policy
-//  3. Auto-docks all detected AI apps (Claude, Codex, Hermes, OpenClaw, Antigravity, Cursor, VS Code…)
-//  4. Runs a live remember/recall/groundedAnswer/verifyReceipt probe (Magic Moment #1)
-//  5. Prints Mainnet funding QR if needed and opens the paired Dashboard
-func cmdUp(args []string) error {
-	t0 := time.Now()
+type upFlags struct {
+	opts       backgroundDaemonOpts
+	dockTarget string
+	noDock     bool
+	noOpen     bool
+	installSvc bool
+	asJSON     bool
+}
+
+func parseUpFlags(args []string) upFlags {
 	fs := flag.NewFlagSet("up", flag.ExitOnError)
 	netName := fs.String("network", "", "Network: testnet (default) | main | memory")
 	mainnetShort := fs.Bool("mainnet", false, "Shorthand for --network main (requires --confirm I_UNDERSTAND)")
@@ -187,30 +189,28 @@ func cmdUp(args []string) error {
 	if *mainnetShort && strings.TrimSpace(*netName) == "" {
 		*netName = "main"
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-
-	// 1. Pure-Go embedded go-workflows SQLite runtime (zero external sidecars needed).
-	runtimeDesc := "pure-Go single binary (SQLite WAL · zero sidecars)"
-
-	// 2. Start or attach to the detached background daemon (or hand off to OS service manager if --install-service).
-	opts := backgroundDaemonOpts{
-		Network:       *netName,
-		Confirm:       *confirmFlag,
-		WalletMode:    *walletMode,
-		WalletWireURL: *walletWireURL,
-		Listen:        *listenAddr,
-		DataDir:       *dataDir,
-		WithHub:       *withHub,
-		HubRole:       *hubRole,
-		FeePreset:     *feePreset,
-		Quiet:         *asJSON,
+	return upFlags{
+		opts: backgroundDaemonOpts{
+			Network:       *netName,
+			Confirm:       *confirmFlag,
+			WalletMode:    *walletMode,
+			WalletWireURL: *walletWireURL,
+			Listen:        *listenAddr,
+			DataDir:       *dataDir,
+			WithHub:       *withHub,
+			HubRole:       *hubRole,
+			FeePreset:     *feePreset,
+			Quiet:         *asJSON,
+		},
+		dockTarget: *dockTarget,
+		noDock:     *noDock,
+		noOpen:     *noOpen,
+		installSvc: *installSvc,
+		asJSON:     *asJSON,
 	}
-	exePath, _ := os.Executable()
-	if exePath == "" {
-		exePath = "nektar"
-	}
+}
+
+func validateUpTargetDir(opts backgroundDaemonOpts) (string, error) {
 	effectiveNet := strings.TrimSpace(opts.Network)
 	if effectiveNet == "" {
 		effectiveNet = envOr("NEKTAR_NETWORK", "testnet")
@@ -225,25 +225,48 @@ func cmdUp(args []string) error {
 			confirm = strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
 		}
 		if confirm != "I_UNDERSTAND" {
-			return errors.New("mainnet requires --confirm I_UNDERSTAND (e.g. `nektar up --network main --confirm I_UNDERSTAND`)")
+			return "", errors.New("mainnet requires --confirm I_UNDERSTAND (e.g. `nektar up --network main --confirm I_UNDERSTAND`)")
 		}
+	}
+	return targetDir, nil
+}
+
+// cmdUp is the flagship 1-command zero-config onboarding path (`nektar up`):
+//  1. Starts (or attaches to) the detached background pure-Go Nektar daemon
+//  2. Auto-funds Testnet faucet (on 0 sats) and auto-arms safe bounded trading policy
+//  3. Auto-docks all detected AI apps (Claude, Codex, Hermes, OpenClaw, Antigravity, Cursor, VS Code…)
+//  4. Runs a live remember/recall/groundedAnswer/verifyReceipt probe (Magic Moment #1)
+//  5. Prints Mainnet funding QR if needed and opens the paired Dashboard
+func cmdUp(args []string) error {
+	t0 := time.Now()
+	cfg := parseUpFlags(args)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	runtimeDesc := "pure-Go single binary (SQLite WAL · zero sidecars)"
+	exePath, _ := os.Executable()
+	if exePath == "" {
+		exePath = "nektar"
+	}
+	targetDir, err := validateUpTargetDir(cfg.opts)
+	if err != nil {
+		return err
 	}
 
 	var svcPath, svcErr string
 	var info *server.DaemonInfo
-	var err error
-	if *installSvc {
-		info, svcPath, svcErr = installUpAutostartService(exePath, targetDir, opts)
+	if cfg.installSvc {
+		info, svcPath, svcErr = installUpAutostartService(exePath, targetDir, cfg.opts)
 	}
 	if info == nil {
-		info, err = ensureBackgroundDaemon(ctx, opts)
+		info, err = ensureBackgroundDaemon(ctx, cfg.opts)
 		if err != nil {
 			return err
 		}
 	}
 
 	home, _ := os.UserHomeDir()
-	dockResults := applyUpDock(home, exePath, info, *dockTarget, *noDock)
+	dockResults := applyUpDock(home, exePath, info, cfg.dockTarget, cfg.noDock)
 
 	var probe map[string]any
 	if out, pErr := callLiveAPI(info, http.MethodPost, "/v1/dock/probe", map[string]any{}); pErr == nil {
@@ -252,16 +275,16 @@ func cmdUp(args []string) error {
 
 	fundAddr, activeWalletMode, balanceSats := fetchLiveWalletSummary(info)
 	faucetDripSats := maybeDripTestnetFaucet(info, activeWalletMode, &balanceSats, &fundAddr, &activeWalletMode)
-	tradingPosture := ensureZeroConfigTradingPolicy(info, activeWalletMode, balanceSats, *confirmFlag)
+	tradingPosture := ensureZeroConfigTradingPolicy(info, activeWalletMode, balanceSats, cfg.opts.Confirm)
 
 	var desktopProbe nwallet.DesktopProbeStatus
 	if info.Network != "memory" {
-		desktopProbe = nwallet.ProbeDesktopWallet(ctx, *walletWireURL)
+		desktopProbe = nwallet.ProbeDesktopWallet(ctx, cfg.opts.WalletWireURL)
 	}
 	dashURL := resolvePairedDashURL(info)
 
 	elapsedMs := time.Since(t0).Milliseconds()
-	if *asJSON {
+	if cfg.asJSON {
 		return printJSON(map[string]any{
 			"ok":             true,
 			"elapsedMs":      elapsedMs,
@@ -294,11 +317,11 @@ func cmdUp(args []string) error {
 		svcPath:          svcPath,
 		svcErr:           svcErr,
 		home:             home,
-		noDock:           *noDock,
+		noDock:           cfg.noDock,
 		dockResults:      dockResults,
 		probe:            probe,
 	})
-	if !*noOpen && os.Getenv("CI") == "" && os.Getenv("NO_BROWSER") == "" && os.Getenv("SSH_CONNECTION") == "" {
+	if !cfg.noOpen && os.Getenv("CI") == "" && os.Getenv("NO_BROWSER") == "" && os.Getenv("SSH_CONNECTION") == "" {
 		_ = openBrowserURL(dashURL)
 	}
 	return nil

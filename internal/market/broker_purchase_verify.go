@@ -34,6 +34,13 @@ func (b *Broker) refreshPendingSaleProof(ctx context.Context, s *pendingSale) *c
 	return s.ProofBundle
 }
 
+type purchaseOutputVerifyResult struct {
+	isEscrow     bool
+	isBRC29      bool
+	paidSats     uint64
+	escrowParams contracts.DisclosureSaleParams
+}
+
 // verifyPurchasePaymentOutput verifies that tx pays >= Offer.Price via DisclosureSale on-chain escrow
 // OR BRC-29 derived key (strictly required on live networks to prevent replay of historical static deposits).
 func (b *Broker) verifyPurchasePaymentOutput(
@@ -42,27 +49,31 @@ func (b *Broker) verifyPurchasePaymentOutput(
 	sale *pendingSale,
 	tx *transaction.Transaction,
 	nowUnix int64,
-) (isEscrow bool, isBRC29 bool, paidSats uint64, escrowParams contracts.DisclosureSaleParams, err error) {
-	isEscrow = req.EscrowMode
-	isBRC29 = !isEscrow && req.DerivationPrefix != "" && req.DerivationSuffix != "" && req.SenderIdentityKey != ""
+) (purchaseOutputVerifyResult, error) {
+	isEscrow := req.EscrowMode
+	isBRC29 := !isEscrow && req.DerivationPrefix != "" && req.DerivationSuffix != "" && req.SenderIdentityKey != ""
 	if !isEscrow && !isBRC29 {
-		return false, false, 0, escrowParams, errors.New("market: DisclosureSale escrow or BRC-29 payment remittance is required")
+		return purchaseOutputVerifyResult{}, errors.New("market: DisclosureSale escrow or BRC-29 payment remittance is required")
 	}
+	var out purchaseOutputVerifyResult
+	out.isEscrow = isEscrow
+	out.isBRC29 = isBRC29
+	var err error
 	if isEscrow {
-		escrowParams, paidSats, err = b.verifyEscrowPurchaseOutput(ctx, req, sale, tx, nowUnix)
+		out.escrowParams, out.paidSats, err = b.verifyEscrowPurchaseOutput(ctx, req, sale, tx, nowUnix)
 		if err != nil {
-			return false, false, 0, escrowParams, err
+			return purchaseOutputVerifyResult{}, err
 		}
 	} else {
-		paidSats, err = b.verifyBRC29PurchaseOutput(ctx, req, sale, tx)
+		out.paidSats, err = b.verifyBRC29PurchaseOutput(ctx, req, sale, tx)
 		if err != nil {
-			return false, false, 0, escrowParams, err
+			return purchaseOutputVerifyResult{}, err
 		}
 	}
-	if paidSats < sale.SaleOffer.Config.Price {
-		return isEscrow, isBRC29, paidSats, escrowParams, fmt.Errorf("market: insufficient payment (%d < %d sats)", paidSats, sale.SaleOffer.Config.Price)
+	if out.paidSats < sale.SaleOffer.Config.Price {
+		return out, fmt.Errorf("market: insufficient payment (%d < %d sats)", out.paidSats, sale.SaleOffer.Config.Price)
 	}
-	return isEscrow, isBRC29, paidSats, escrowParams, nil
+	return out, nil
 }
 
 func (b *Broker) verifyEscrowPurchaseOutput(

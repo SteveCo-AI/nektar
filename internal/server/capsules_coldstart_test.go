@@ -77,7 +77,7 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 	defer hubSrv.Close()
 	hubURL := hubSrv.URL
 
-	makeAgent := func(name string) (*memory.Service, *market.Broker, *Toolbox, *httptest.Server, func()) {
+	makeAgent := func(name string) (*memory.Service, *market.Broker, *Toolbox, func()) {
 		dir := t.TempDir()
 		db, oErr := store.Open(filepath.Join(dir, "nektar.sqlite")) //nolint:contextcheck // test fixture setup
 		if oErr != nil {
@@ -124,12 +124,12 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 			_ = port.Close()
 			_ = db.Close()
 		}
-		return mem, broker, tb, srv, cleanup
+		return mem, broker, tb, cleanup
 	}
 
-	sellerMem, sellerBroker, sellerTB, _, cleanSeller := makeAgent("seller")
+	sellerMem, sellerBroker, sellerTB, cleanSeller := makeAgent("seller")
 	defer cleanSeller()
-	buyerMem, buyerBroker, buyerTB, _, cleanBuyer := makeAgent("buyer")
+	buyerMem, buyerBroker, buyerTB, cleanBuyer := makeAgent("buyer")
 	defer cleanBuyer()
 
 	sellerBroker.WaitConnected(ctx, 1, 3*time.Second)

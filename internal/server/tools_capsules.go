@@ -237,7 +237,7 @@ func (tb *Toolbox) ExecBuyCapsule(ctx context.Context, in BuyCapsuleInput) (any,
 		ttlSec = 86400
 	}
 
-	tb.ensureAutoTradingPolicy(false, true)
+	tb.ensureAutoTradingPolicy(false, true) //nolint:contextcheck // policy helpers call non-ctx store/market methods
 
 	collectTimeout := time.Duration(0)
 	if postBounty && tb.mem != nil && tb.mem.Chain() != nil && (tb.mem.Chain().Network() == "main" || tb.mem.Chain().Network() == "testnet") {
@@ -397,16 +397,19 @@ func (tb *Toolbox) attachSellCapsuleAttributionAndExport(
 		out["announcedHubs"] = activeHubs
 	}
 
-	capRes, _, rawNKT, cErr := tb.mem.ExportCapsuleAuthorized(ctx, repo, "", "", cc.Principal, cc.DisallowBorg)
-	if cErr != nil || capRes == nil {
-		return nil
+	if capRes, _, rawNKT, cErr := tb.mem.ExportCapsuleAuthorized(ctx, repo, "", "", cc.Principal, cc.DisallowBorg); cErr == nil && capRes != nil {
+		out["capsule"] = map[string]any{
+			"chirpUrl":    capRes.ChirpURL,
+			"headCommit":  capRes.HeadCommit,
+			"sizeBytes":   capRes.SizeBytes,
+			"anchorCount": capRes.AnchorCount,
+		}
+		return writeCapsuleExportFile(out, exportPath, rawNKT, allowHostFS)
 	}
-	out["capsule"] = map[string]any{
-		"chirpUrl":    capRes.ChirpURL,
-		"headCommit":  capRes.HeadCommit,
-		"sizeBytes":   capRes.SizeBytes,
-		"anchorCount": capRes.AnchorCount,
-	}
+	return nil
+}
+
+func writeCapsuleExportFile(out map[string]any, exportPath string, rawNKT []byte, allowHostFS bool) error {
 	exportDst := strings.TrimSpace(exportPath)
 	if exportDst == "" {
 		return nil
@@ -478,7 +481,7 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 			Distilled:     true,
 			Ontology:      strings.TrimSpace(in.OntologyID),
 			Principal:     principalPtr,
-			AutoAnchor:    tb.canAutoAnchorCapsule() && allowHostFS,
+			AutoAnchor:    tb.canAutoAnchorCapsule() && allowHostFS, //nolint:contextcheck // BalanceSats has no ctx
 		})
 		if rErr != nil {
 			return nil, rErr
@@ -490,13 +493,13 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 		return nil, errors.New("sellCapsule: provide `text` (inline runbook/facts to package & sell) or an existing `repo`/`shard`")
 	}
 
-	if anchorTxID == "" && allowHostFS && tb.canAutoAnchorCapsule() {
+	if anchorTxID == "" && allowHostFS && tb.canAutoAnchorCapsule() { //nolint:contextcheck // BalanceSats has no ctx
 		if aRes, aErr := tb.mem.AnchorShard(ctx, repo); aErr == nil && aRes != nil {
 			anchorTxID = aRes.TxID
 		}
 	}
 
-	tb.ensureAutoTradingPolicy(allowHostFS)
+	tb.ensureAutoTradingPolicy(allowHostFS) //nolint:contextcheck // policy helpers call non-ctx store/market methods
 
 	if strings.TrimSpace(in.BountyID) != "" {
 		seq := in.Seq

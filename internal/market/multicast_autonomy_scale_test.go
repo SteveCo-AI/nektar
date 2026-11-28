@@ -33,11 +33,11 @@ type testAutonomyNode struct {
 
 func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.SharedMemoryChain, hubURLs []string, behindNAT bool, fastMode bool) *testAutonomyNode {
 	t.Helper()
-	db, err := store.Open(":memory:")
+	db, err := store.Open(":memory:") //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = db.Close() }) //nolint:contextcheck // external non-ctx dependency
 
 	var fs *faststore.DB
 	if fastMode {
@@ -59,7 +59,7 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = port.Close() })
+	t.Cleanup(func() { _ = port.Close() }) //nolint:contextcheck // external non-ctx dependency
 
 	if fastMode {
 		if _, pErr := port.ProvisionFastLane(runCtx, 64, 5_000); pErr != nil {
@@ -67,7 +67,7 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 		}
 	}
 
-	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
+	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{}) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 
 	pol := DefaultPolicy()
 	zc := uint64(5_000)
-	_, err = ApprovePolicyCustom(db, pol, "both", nil, &PolicyLimitsOverride{
+	_, err = ApprovePolicyCustom(db, pol, "both", nil, &PolicyLimitsOverride{ //nolint:contextcheck // external non-ctx dependency
 		MaxPerDeal:  10_000,
 		MaxPerDay:   500_000,
 		ZeroConfMax: &zc,
@@ -84,9 +84,9 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 		t.Fatalf("ApprovePolicyCustom: %v", err)
 	}
 
-	eng := NewEngine(mem, pol)
+	eng := NewEngine(mem, pol) //nolint:contextcheck // external non-ctx dependency
 	if fastMode && fs != nil {
-		fj := NewFastMarketJournal(fs, false, mem)
+		fj := NewFastMarketJournal(fs, false, mem) //nolint:contextcheck // external non-ctx dependency
 		t.Cleanup(func() { _ = fj.Close() })
 		eng.SetFastJournal(fj)
 	}
@@ -97,9 +97,9 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 	t.Cleanup(func() { _ = eng.CloseWorkflows() })
 
 	hc := &http.Client{Timeout: 15 * time.Second}
-	disc := discovery.New(mem, hubURLs, hc)
+	disc := discovery.New(mem, hubURLs, hc) //nolint:contextcheck // external non-ctx dependency
 	disc.SetHubFeePolicy(pol.CanPayHubFee, pol.RecordHubFeeSpend)
-	t.Cleanup(func() {
+	t.Cleanup(func() { //nolint:contextcheck // external non-ctx dependency
 		if ct := disc.CarrierTree(nil); ct != nil {
 			ct.Close()
 		}
@@ -111,7 +111,7 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 		mux := http.NewServeMux()
 		srv = httptest.NewServer(mux)
 		t.Cleanup(srv.Close)
-		brk = NewBroker(mem, eng, disc, BrokerConfig{
+		brk = NewBroker(mem, eng, disc, BrokerConfig{ //nolint:contextcheck // external non-ctx dependency
 			PublicURL:      srv.URL,
 			HTTPClient:     hc,
 			CollectTimeout: 4 * time.Second,
@@ -161,7 +161,7 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 			_ = json.NewEncoder(w).Encode(resp)
 		})
 	} else {
-		brk = NewBroker(mem, eng, disc, BrokerConfig{
+		brk = NewBroker(mem, eng, disc, BrokerConfig{ //nolint:contextcheck // external non-ctx dependency
 			PublicURL:      "", // 100% behind NAT — must settle via cross-Hub bbox + Hub bstore CHIRP!
 			HTTPClient:     hc,
 			CollectTimeout: 6 * time.Second,

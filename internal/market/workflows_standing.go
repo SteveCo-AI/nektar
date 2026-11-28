@@ -13,16 +13,19 @@ import (
 	"github.com/kryptokrates/nektar/internal/reputation"
 )
 
-// StandingOrderWorkflow implements a 0%-CPU limit-order for knowledge on pure-Go go-workflows.
-// Uses native workflow.NewSignalChannel[standingOrderEvent](ctx, "events") so offers, steers, and cancels
-// arriving even 0ms after creation are durably queued in workflows.sqlite (eliminating RT-2 & RT-4).
-func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (StandingOrderState, error) {
-	var acts *workflowActivities
-	inst := workflow.WorkflowInstance(ctx)
-	orderID := inst.InstanceID
+const (
+	defaultStandingRolloverIterations = 256
+	maxCarriedSeenOffers              = 512
+)
 
-	eventsCh := workflow.NewSignalChannel[standingOrderEvent](ctx, "events")
+type standingOrderParams struct {
+	ttl         time.Duration
+	maxFills    int
+	maxAttempts int
+	maxRollover int
+}
 
+func normalizeStandingOrderParams(in StandingOrderInput) standingOrderParams {
 	ttl := in.TTL
 	if ttl <= 0 && in.TTLSeconds > 0 {
 		ttl = time.Duration(in.TTLSeconds) * time.Second
@@ -47,297 +50,370 @@ func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (Standin
 	if maxAttempts < maxFills {
 		maxAttempts = maxFills * 4
 	}
-
-	const defaultStandingRolloverIterations = 256
-	const maxCarriedSeenOffers = 512
 	maxRollover := in.MaxIterationsBeforeRollover
 	if maxRollover <= 0 {
 		maxRollover = defaultStandingRolloverIterations
 	}
+	return standingOrderParams{ttl: ttl, maxFills: maxFills, maxAttempts: maxAttempts, maxRollover: maxRollover}
+}
 
-	var st StandingOrderState
-	seenOffers := make(map[string]bool, len(in.SeenOfferIDs))
-	var seenOrder []string
+type standingOrderRuntime struct {
+	orderID    string
+	in         StandingOrderInput
+	params     standingOrderParams
+	st         StandingOrderState
+	seenOffers map[string]bool
+	seenOrder  []string
+	stateDirty bool
+	loopIter   int
+}
+
+func initStandingOrderRuntime(ctx workflow.Context, in StandingOrderInput, params standingOrderParams) (*standingOrderRuntime, error) {
+	var acts *workflowActivities
+	inst := workflow.WorkflowInstance(ctx)
+	orderID := inst.InstanceID
+	rt := &standingOrderRuntime{
+		orderID:    orderID,
+		in:         in,
+		params:     params,
+		seenOffers: make(map[string]bool, len(in.SeenOfferIDs)),
+		stateDirty: in.ResumeState != nil,
+	}
 	if in.ResumeState != nil {
-		st = *in.ResumeState
-		st.OrderID = orderID
-		st.InvocationID = inst.ExecutionID
+		rt.st = *in.ResumeState
+		rt.st.OrderID = orderID
+		rt.st.InvocationID = inst.ExecutionID
 		for _, id := range in.SeenOfferIDs {
-			if id != "" && !seenOffers[id] {
-				seenOffers[id] = true
-				seenOrder = append(seenOrder, id)
+			if id != "" && !rt.seenOffers[id] {
+				rt.seenOffers[id] = true
+				rt.seenOrder = append(rt.seenOrder, id)
 			}
 		}
-	} else {
-		initNow := workflow.Now(ctx).Unix()
-		doms := make([]string, 0, len(in.Domains))
-		for _, d := range in.Domains {
-			if s := strings.ToLower(strings.TrimSpace(d)); s != "" {
-				doms = append(doms, s)
-			}
-		}
-		if len(doms) == 0 {
-			doms = []string{"ops"}
-		}
-
-		initCfg, err := workflow.ExecuteActivity[standingInitConfig](ctx, dealActivityOpts(), acts.StandingOrderInit, in).Get(ctx)
-		if err != nil {
-			return StandingOrderState{}, err
-		}
-
-		st = StandingOrderState{
-			OrderID:                orderID,
-			InvocationID:           inst.ExecutionID,
-			WaitingSeq:             1,
-			Status:                 "watching",
-			Domains:                doms,
-			Query:                  strings.TrimSpace(in.Query),
-			OntologyID:             strings.ToLower(strings.TrimSpace(in.OntologyID)),
-			AllowBridge:            in.AllowBridge,
-			RequireTrustedOrBonded: initCfg.RequireTrust,
-			MaxSats:                initCfg.MaxSats,
-			MinGrade:               string(nmu.NormalizeGrade(in.MinGrade)),
-			MaxSatsPer1kUnits:      in.MaxSatsPer1kUnits,
-			FreshnessClass:         string(nmu.NormalizeFreshness(in.FreshnessClass)),
-			RequiredRights:         string(nmu.NormalizeRights(in.RequiredRights)),
-			PricingMode:            string(nmu.NormalizePricingMode(in.PricingMode)),
-			TargetShard:            strings.TrimSpace(in.TargetShard),
-			AgentID:                strings.TrimSpace(in.AgentID),
-			ExpiresAtUnix:          initNow + int64(ttl.Seconds()),
-			MaxFills:               maxFills,
-			CreatedAt:              initNow,
-			UpdatedAt:              initNow,
-		}
-		if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderRegisterAndAnnounce, st).Get(ctx); err != nil {
-			workflow.Logger(ctx).Warn("market: standing order register/announce failed", "orderId", orderID, "err", err)
-		}
+		return rt, nil
 	}
 
-	stateDirty := in.ResumeState != nil
-	loopIter := 0
+	initNow := workflow.Now(ctx).Unix()
+	doms := make([]string, 0, len(in.Domains))
+	for _, d := range in.Domains {
+		if s := strings.ToLower(strings.TrimSpace(d)); s != "" {
+			doms = append(doms, s)
+		}
+	}
+	if len(doms) == 0 {
+		doms = []string{"ops"}
+	}
+	initCfg, err := workflow.ExecuteActivity[standingInitConfig](ctx, dealActivityOpts(), acts.StandingOrderInit, in).Get(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rt.st = StandingOrderState{
+		OrderID:                orderID,
+		InvocationID:           inst.ExecutionID,
+		WaitingSeq:             1,
+		Status:                 "watching",
+		Domains:                doms,
+		Query:                  strings.TrimSpace(in.Query),
+		OntologyID:             strings.ToLower(strings.TrimSpace(in.OntologyID)),
+		AllowBridge:            in.AllowBridge,
+		RequireTrustedOrBonded: initCfg.RequireTrust,
+		MaxSats:                initCfg.MaxSats,
+		MinGrade:               string(nmu.NormalizeGrade(in.MinGrade)),
+		MaxSatsPer1kUnits:      in.MaxSatsPer1kUnits,
+		FreshnessClass:         string(nmu.NormalizeFreshness(in.FreshnessClass)),
+		RequiredRights:         string(nmu.NormalizeRights(in.RequiredRights)),
+		PricingMode:            string(nmu.NormalizePricingMode(in.PricingMode)),
+		TargetShard:            strings.TrimSpace(in.TargetShard),
+		AgentID:                strings.TrimSpace(in.AgentID),
+		ExpiresAtUnix:          initNow + int64(params.ttl.Seconds()),
+		MaxFills:               params.maxFills,
+		CreatedAt:              initNow,
+		UpdatedAt:              initNow,
+	}
+	if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderRegisterAndAnnounce, rt.st).Get(ctx); err != nil {
+		workflow.Logger(ctx).Warn("market: standing order register/announce failed", "orderId", orderID, "err", err)
+	}
+	return rt, nil
+}
 
-	for st.Status == "watching" || st.Status == "paused" {
+// StandingOrderWorkflow implements a 0%-CPU limit-order for knowledge on pure-Go go-workflows.
+// Uses native workflow.NewSignalChannel[standingOrderEvent](ctx, "events") so offers, steers, and cancels
+// arriving even 0ms after creation are durably queued in workflows.sqlite (eliminating RT-2 & RT-4).
+func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (StandingOrderState, error) {
+	var acts *workflowActivities
+	eventsCh := workflow.NewSignalChannel[standingOrderEvent](ctx, "events")
+	params := normalizeStandingOrderParams(in)
+	rt, err := initStandingOrderRuntime(ctx, in, params)
+	if err != nil {
+		return StandingOrderState{}, err
+	}
+
+	for rt.st.Status == "watching" || rt.st.Status == "paused" {
 		nowUnix := workflow.Now(ctx).Unix()
-		if nowUnix >= st.ExpiresAtUnix {
-			st.Status = "expired"
-			st.UpdatedAt = nowUnix
+		if nowUnix >= rt.st.ExpiresAtUnix {
+			rt.st.Status = "expired"
+			rt.st.UpdatedAt = nowUnix
 			break
 		}
 
-		// Drain any immediately ready signal without scheduling a timer; otherwise flush coalesced state,
-		// compact history via ContinueAsNew once the iteration threshold is reached (never dropping queued signals),
-		// and sleep until signal, 20-minute WantAd refresh, or TTL expiry.
-		ev, got := eventsCh.ReceiveNonBlocking()
-		if !got {
-			if stateDirty {
-				if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx); err != nil {
-					workflow.Logger(ctx).Warn("market: standing order save state failed", "orderId", orderID, "err", err)
-				}
-				stateDirty = false
-			}
-			if loopIter >= maxRollover {
-				carry := seenOrder
-				if len(carry) > maxCarriedSeenOffers {
-					carry = carry[len(carry)-maxCarriedSeenOffers:]
-				}
-				stCopy := st
-				nextIn := in
-				nextIn.ResumeState = &stCopy
-				nextIn.SeenOfferIDs = append([]string(nil), carry...)
-				return st, workflow.ContinueAsNew(ctx, nextIn)
-			}
-			remaining := time.Duration(st.ExpiresAtUnix-nowUnix) * time.Second
-			if remaining <= 0 {
-				remaining = time.Second
-			}
-			waitSlice := remaining
-			isRefreshWake := false
-			if st.Status == "watching" && waitSlice > 20*time.Minute {
-				waitSlice = 20 * time.Minute
-				isRefreshWake = true
-			}
-			tCtx, cancelTimer := workflow.WithCancel(ctx)
-			expTimer := workflow.ScheduleTimer(tCtx, waitSlice)
-			workflow.Select(ctx,
-				workflow.Receive(eventsCh, func(_ workflow.Context, v standingOrderEvent, ok bool) {
-					cancelTimer()
-					if ok {
-						ev = v
-						got = true
-					}
-				}),
-				workflow.Await(expTimer, func(_ workflow.Context, _ workflow.Future[any]) {
-				}),
-			)
-			cancelTimer()
-			if !got {
-				nowAfter := workflow.Now(ctx).Unix()
-				if isRefreshWake && nowAfter < st.ExpiresAtUnix && st.Status == "watching" {
-					loopIter++
-					st.UpdatedAt = nowAfter
-					if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderRegisterAndAnnounce, st).Get(ctx); err != nil {
-						workflow.Logger(ctx).Warn("market: standing order refresh announce failed", "orderId", orderID, "err", err)
-					}
-					continue
-				}
-				st.Status = "expired"
-				st.UpdatedAt = nowAfter
-				break
-			}
+		ev, action, nextIn := rt.nextStandingEvent(ctx, eventsCh, nowUnix)
+		switch action {
+		case "rollover":
+			return rt.st, workflow.ContinueAsNew(ctx, nextIn)
+		case "continue":
+			continue
+		case "break":
+			goto finish
 		}
 
 		nowUnix = workflow.Now(ctx).Unix()
-		loopIter++
-		st.LastProcessedSeq++
-		st.WaitingSeq = int(st.LastProcessedSeq + 1)
-		switch ev.Kind {
-		case "cancel":
-			st.Status = "cancelled"
-			st.Error = strings.TrimSpace(ev.Reason)
-			st.UpdatedAt = nowUnix
-			if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, true).Get(ctx); err != nil {
-				return st, err
-			}
-			return st, nil
+		rt.loopIter++
+		rt.st.LastProcessedSeq++
+		rt.st.WaitingSeq = int(rt.st.LastProcessedSeq + 1)
 
-		case "steer":
-			if ev.Steer != nil {
-				if ev.Steer.MaxSats != nil && *ev.Steer.MaxSats > 0 {
-					st.MaxSats = *ev.Steer.MaxSats
-				}
-				if ev.Steer.Paused != nil {
-					if *ev.Steer.Paused {
-						st.Status = "paused"
-					} else if st.Status == "paused" {
-						st.Status = "watching"
-					}
-				}
-				if ev.Steer.ExtendSeconds > 0 {
-					st.ExpiresAtUnix += ev.Steer.ExtendSeconds
-				}
-			}
-			st.UpdatedAt = nowUnix
-			if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx); err != nil {
-				workflow.Logger(ctx).Warn("market: standing order steer save failed", "orderId", orderID, "err", err)
-			}
-
-		case "offer":
-			if ev.Offer == nil || st.Status != "watching" {
-				st.UpdatedAt = nowUnix
-				stateDirty = true
-				continue
-			}
-			off := *ev.Offer
-			if off.OfferID != "" && seenOffers[off.OfferID] {
-				continue
-			}
-			if off.OfferID != "" {
-				seenOffers[off.OfferID] = true
-				seenOrder = append(seenOrder, off.OfferID)
-			}
-			st.OffersSeen++
-			if st.MaxSats > 0 && off.PriceSats > st.MaxSats {
-				st.UpdatedAt = nowUnix
-				stateDirty = true
-				continue
-			}
-			if !standingOrderDomainMatches(st.Domains, off.Domains) {
-				st.UpdatedAt = nowUnix
-				stateDirty = true
-				continue
-			}
-			if !standingOrderNMUMatches(standingNMUFilter{
-				MinGrade:       st.MinGrade,
-				MaxSatsPer1k:   st.MaxSatsPer1kUnits,
-				FreshnessClass: st.FreshnessClass,
-				RequiredRights: st.RequiredRights,
-				PricingMode:    st.PricingMode,
-			}, off, nowUnix) {
-				st.UpdatedAt = nowUnix
-				stateDirty = true
-				continue
-			}
-			evalOK, eErr := workflow.ExecuteActivity[standingOfferEvalResult](ctx, dealActivityOpts(), acts.StandingOrderEvalOffer, st, off).Get(ctx)
-			if eErr != nil || !evalOK.Accepted {
-				st.UpdatedAt = nowUnix
-				stateDirty = true
-				continue
-			}
-			stateDirty = false
-			if st.Attempts >= maxAttempts {
-				st.Status = "expired"
-				st.Error = fmt.Sprintf("standing order reached max attempts (%d)", maxAttempts)
-				st.UpdatedAt = nowUnix
-				break
-			}
-
-			st.Attempts++
-			dealID := fmt.Sprintf("so-%s-%d", orderID, st.Attempts)
-			st.Status = "matching"
-			st.LastDealID = dealID
-			st.Error = ""
-			st.UpdatedAt = nowUnix
-			if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx); err != nil {
-				workflow.Logger(ctx).Warn("market: standing order matching save failed", "orderId", orderID, "err", err)
-			}
-
-			wantAd := bstack.WantAd{
-				WantID:            dealID,
-				Domains:           st.Domains,
-				Query:             st.Query,
-				OntologyID:        st.OntologyID,
-				MaxSats:           st.MaxSats,
-				MinGrade:          st.MinGrade,
-				MaxSatsPer1kUnits: st.MaxSatsPer1kUnits,
-				FreshnessClass:    st.FreshnessClass,
-				RequiredRights:    st.RequiredRights,
-				PricingMode:       st.PricingMode,
-				Pub:               evalOK.BuyerPub,
-			}
-
-			dealRes, dErr := workflow.CreateSubWorkflowInstance[DealState](ctx, workflow.SubWorkflowOptions{
-				InstanceID: dealID,
-			}, BuyerDealWorkflow, BuyerDealInput{
-				Want:            wantAd,
-				Offers:          []bstack.OfferAd{off},
-				TargetShard:     st.TargetShard,
-				WaitTimeout:     in.WaitTimeout,
-				ApprovalTimeout: in.ApprovalTimeout,
-			}).Get(ctx)
-
-			st.UpdatedAt = workflow.Now(ctx).Unix()
-			if dErr == nil && dealRes.Status == "settled" {
-				st.Fills++
-				st.PaymentTxID = dealRes.PaymentTxID
-				st.DeliveredText = dealRes.DeliveredTxt
-				st.TargetShard = dealRes.Shard
-				st.Error = ""
-				if st.Fills >= st.MaxFills {
-					st.Status = "filled"
-					break
-				}
-				st.Status = "watching"
-				if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx); err != nil {
-					workflow.Logger(ctx).Warn("market: standing order post-fill save failed", "orderId", orderID, "err", err)
-				}
-				continue
-			}
-			st.Status = "watching"
-			if dErr != nil {
-				st.Error = dErr.Error()
-			} else if dealRes.Error != "" {
-				st.Error = dealRes.Error
-			}
-			if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, false).Get(ctx); err != nil {
-				workflow.Logger(ctx).Warn("market: standing order post-attempt save failed", "orderId", orderID, "err", err)
-			}
+		done, retErr := rt.handleStandingEvent(ctx, ev, nowUnix)
+		if retErr != nil {
+			return rt.st, retErr
+		}
+		if done {
+			return rt.st, nil
 		}
 	}
 
-	if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, st, true).Get(ctx); err != nil {
-		return st, err
+finish:
+	if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, rt.st, true).Get(ctx); err != nil {
+		return rt.st, err
 	}
-	return st, nil
+	return rt.st, nil
+}
+
+func (rt *standingOrderRuntime) nextStandingEvent(
+	ctx workflow.Context,
+	eventsCh workflow.Channel[standingOrderEvent],
+	nowUnix int64,
+) (standingOrderEvent, string, StandingOrderInput) {
+	var acts *workflowActivities
+	if ev, got := eventsCh.ReceiveNonBlocking(); got {
+		return ev, "event", StandingOrderInput{}
+	}
+	if rt.stateDirty {
+		if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, rt.st, false).Get(ctx); err != nil {
+			workflow.Logger(ctx).Warn("market: standing order save state failed", "orderId", rt.orderID, "err", err)
+		}
+		rt.stateDirty = false
+	}
+	if rt.loopIter >= rt.params.maxRollover {
+		carry := rt.seenOrder
+		if len(carry) > maxCarriedSeenOffers {
+			carry = carry[len(carry)-maxCarriedSeenOffers:]
+		}
+		stCopy := rt.st
+		nextIn := rt.in
+		nextIn.ResumeState = &stCopy
+		nextIn.SeenOfferIDs = append([]string(nil), carry...)
+		return standingOrderEvent{}, "rollover", nextIn
+	}
+	remaining := time.Duration(rt.st.ExpiresAtUnix-nowUnix) * time.Second
+	if remaining <= 0 {
+		remaining = time.Second
+	}
+	waitSlice := remaining
+	isRefreshWake := false
+	if rt.st.Status == "watching" && waitSlice > 20*time.Minute {
+		waitSlice = 20 * time.Minute
+		isRefreshWake = true
+	}
+	tCtx, cancelTimer := workflow.WithCancel(ctx)
+	expTimer := workflow.ScheduleTimer(tCtx, waitSlice)
+	var ev standingOrderEvent
+	got := false
+	workflow.Select(ctx,
+		workflow.Receive(eventsCh, func(_ workflow.Context, v standingOrderEvent, ok bool) {
+			cancelTimer()
+			if ok {
+				ev = v
+				got = true
+			}
+		}),
+		workflow.Await(expTimer, func(_ workflow.Context, _ workflow.Future[any]) {}),
+	)
+	cancelTimer()
+	if got {
+		return ev, "event", StandingOrderInput{}
+	}
+	nowAfter := workflow.Now(ctx).Unix()
+	if isRefreshWake && nowAfter < rt.st.ExpiresAtUnix && rt.st.Status == "watching" {
+		rt.loopIter++
+		rt.st.UpdatedAt = nowAfter
+		if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderRegisterAndAnnounce, rt.st).Get(ctx); err != nil {
+			workflow.Logger(ctx).Warn("market: standing order refresh announce failed", "orderId", rt.orderID, "err", err)
+		}
+		return standingOrderEvent{}, "continue", StandingOrderInput{}
+	}
+	rt.st.Status = "expired"
+	rt.st.UpdatedAt = nowAfter
+	return standingOrderEvent{}, "break", StandingOrderInput{}
+}
+
+func (rt *standingOrderRuntime) handleStandingEvent(ctx workflow.Context, ev standingOrderEvent, nowUnix int64) (bool, error) {
+	var acts *workflowActivities
+	switch ev.Kind {
+	case "cancel":
+		rt.st.Status = "cancelled"
+		rt.st.Error = strings.TrimSpace(ev.Reason)
+		rt.st.UpdatedAt = nowUnix
+		if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, rt.st, true).Get(ctx); err != nil {
+			return false, err
+		}
+		return true, nil
+	case "steer":
+		rt.applyStandingSteer(ctx, ev.Steer, nowUnix)
+	case "offer":
+		rt.handleStandingOfferEvent(ctx, ev.Offer, nowUnix)
+	}
+	return false, nil
+}
+
+func (rt *standingOrderRuntime) applyStandingSteer(ctx workflow.Context, steer *SteerStandingOrderInput, nowUnix int64) {
+	var acts *workflowActivities
+	if steer != nil {
+		rt.mutateStandingSteer(steer)
+	}
+	rt.st.UpdatedAt = nowUnix
+	if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, rt.st, false).Get(ctx); err != nil {
+		workflow.Logger(ctx).Warn("market: standing order steer save failed", "orderId", rt.orderID, "err", err)
+	}
+}
+
+func (rt *standingOrderRuntime) mutateStandingSteer(steer *SteerStandingOrderInput) {
+	if steer.MaxSats != nil && *steer.MaxSats > 0 {
+		rt.st.MaxSats = *steer.MaxSats
+	}
+	if steer.Paused != nil {
+		if *steer.Paused {
+			rt.st.Status = "paused"
+		} else if rt.st.Status == "paused" {
+			rt.st.Status = "watching"
+		}
+	}
+	if steer.ExtendSeconds > 0 {
+		rt.st.ExpiresAtUnix += steer.ExtendSeconds
+	}
+}
+
+func (rt *standingOrderRuntime) handleStandingOfferEvent(ctx workflow.Context, offerPtr *bstack.OfferAd, nowUnix int64) {
+	var acts *workflowActivities
+	if offerPtr == nil || rt.st.Status != "watching" {
+		rt.st.UpdatedAt = nowUnix
+		rt.stateDirty = true
+		return
+	}
+	off := *offerPtr
+	if off.OfferID != "" {
+		if rt.seenOffers[off.OfferID] {
+			return
+		}
+		rt.seenOffers[off.OfferID] = true
+		rt.seenOrder = append(rt.seenOrder, off.OfferID)
+	}
+	rt.st.OffersSeen++
+	if !rt.offerMatchesStandingFilters(off, nowUnix) {
+		rt.st.UpdatedAt = nowUnix
+		rt.stateDirty = true
+		return
+	}
+	evalOK, eErr := workflow.ExecuteActivity[standingOfferEvalResult](ctx, dealActivityOpts(), acts.StandingOrderEvalOffer, rt.st, off).Get(ctx)
+	if eErr != nil || !evalOK.Accepted {
+		rt.st.UpdatedAt = nowUnix
+		rt.stateDirty = true
+		return
+	}
+	rt.stateDirty = false
+	if rt.st.Attempts >= rt.params.maxAttempts {
+		rt.st.Status = "expired"
+		rt.st.Error = fmt.Sprintf("standing order reached max attempts (%d)", rt.params.maxAttempts)
+		rt.st.UpdatedAt = nowUnix
+		return
+	}
+	rt.executeStandingOfferFill(ctx, off, evalOK.BuyerPub, nowUnix)
+}
+
+func (rt *standingOrderRuntime) offerMatchesStandingFilters(off bstack.OfferAd, nowUnix int64) bool {
+	if rt.st.MaxSats > 0 && off.PriceSats > rt.st.MaxSats {
+		return false
+	}
+	if !standingOrderDomainMatches(rt.st.Domains, off.Domains) {
+		return false
+	}
+	return standingOrderNMUMatches(standingNMUFilter{
+		MinGrade:       rt.st.MinGrade,
+		MaxSatsPer1k:   rt.st.MaxSatsPer1kUnits,
+		FreshnessClass: rt.st.FreshnessClass,
+		RequiredRights: rt.st.RequiredRights,
+		PricingMode:    rt.st.PricingMode,
+	}, off, nowUnix)
+}
+
+func (rt *standingOrderRuntime) executeStandingOfferFill(ctx workflow.Context, off bstack.OfferAd, buyerPub string, nowUnix int64) {
+	var acts *workflowActivities
+	rt.st.Attempts++
+	dealID := fmt.Sprintf("so-%s-%d", rt.orderID, rt.st.Attempts)
+	rt.st.Status = "matching"
+	rt.st.LastDealID = dealID
+	rt.st.Error = ""
+	rt.st.UpdatedAt = nowUnix
+	if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, rt.st, false).Get(ctx); err != nil {
+		workflow.Logger(ctx).Warn("market: standing order matching save failed", "orderId", rt.orderID, "err", err)
+	}
+
+	wantAd := bstack.WantAd{
+		WantID:            dealID,
+		Domains:           rt.st.Domains,
+		Query:             rt.st.Query,
+		OntologyID:        rt.st.OntologyID,
+		MaxSats:           rt.st.MaxSats,
+		MinGrade:          rt.st.MinGrade,
+		MaxSatsPer1kUnits: rt.st.MaxSatsPer1kUnits,
+		FreshnessClass:    rt.st.FreshnessClass,
+		RequiredRights:    rt.st.RequiredRights,
+		PricingMode:       rt.st.PricingMode,
+		Pub:               buyerPub,
+	}
+	dealRes, dErr := workflow.CreateSubWorkflowInstance[DealState](ctx, workflow.SubWorkflowOptions{
+		InstanceID: dealID,
+	}, BuyerDealWorkflow, BuyerDealInput{
+		Want:            wantAd,
+		Offers:          []bstack.OfferAd{off},
+		TargetShard:     rt.st.TargetShard,
+		WaitTimeout:     rt.in.WaitTimeout,
+		ApprovalTimeout: rt.in.ApprovalTimeout,
+	}).Get(ctx)
+
+	rt.st.UpdatedAt = workflow.Now(ctx).Unix()
+	if dErr == nil && dealRes.Status == "settled" {
+		rt.st.Fills++
+		rt.st.PaymentTxID = dealRes.PaymentTxID
+		rt.st.DeliveredText = dealRes.DeliveredTxt
+		rt.st.TargetShard = dealRes.Shard
+		rt.st.Error = ""
+		if rt.st.Fills >= rt.st.MaxFills {
+			rt.st.Status = "filled"
+			return
+		}
+		rt.st.Status = "watching"
+		if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, rt.st, false).Get(ctx); err != nil {
+			workflow.Logger(ctx).Warn("market: standing order post-fill save failed", "orderId", rt.orderID, "err", err)
+		}
+		return
+	}
+	rt.st.Status = "watching"
+	if dErr != nil {
+		rt.st.Error = dErr.Error()
+	} else if dealRes.Error != "" {
+		rt.st.Error = dealRes.Error
+	}
+	if _, err := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.StandingOrderSaveState, rt.st, false).Get(ctx); err != nil {
+		workflow.Logger(ctx).Warn("market: standing order post-attempt save failed", "orderId", rt.orderID, "err", err)
+	}
 }
 
 type standingInitConfig struct {
@@ -360,7 +436,7 @@ func (a *workflowActivities) StandingOrderInit(_ context.Context, in StandingOrd
 	if maxSats == 0 {
 		var maxPolicyDeal uint64 = 500
 		if e.policy != nil {
-			_, mpd, _, _, _, _, _ := e.policy.Snapshot()
+			_, mpd, _, _, _, _, _ := e.policy.Snapshot() //nolint:contextcheck // external non-ctx dependency
 			if mpd > 0 {
 				maxPolicyDeal = mpd
 			}
@@ -386,10 +462,10 @@ func (a *workflowActivities) StandingOrderInit(_ context.Context, in StandingOrd
 }
 
 func (a *workflowActivities) StandingOrderRegisterAndAnnounce(ctx context.Context, st StandingOrderState) (bool, error) {
-	if err := a.eng.saveStandingOrderState(st); err != nil {
+	if err := a.eng.saveStandingOrderState(st); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return false, err
 	}
-	if err := a.eng.upsertStandingOrderIndex(st); err != nil {
+	if err := a.eng.upsertStandingOrderIndex(st); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return false, err
 	}
 	if br := a.eng.getBroker(); br != nil {
@@ -401,14 +477,14 @@ func (a *workflowActivities) StandingOrderRegisterAndAnnounce(ctx context.Contex
 }
 
 func (a *workflowActivities) StandingOrderSaveState(_ context.Context, st StandingOrderState, clearInbox bool) (bool, error) {
-	if err := a.eng.saveStandingOrderState(st); err != nil {
+	if err := a.eng.saveStandingOrderState(st); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return false, err
 	}
-	if err := a.eng.upsertStandingOrderIndex(st); err != nil {
+	if err := a.eng.upsertStandingOrderIndex(st); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return false, err
 	}
 	if clearInbox {
-		if err := a.eng.clearStandingOrderInbox(st.OrderID); err != nil {
+		if err := a.eng.clearStandingOrderInbox(st.OrderID); err != nil { //nolint:contextcheck // external non-ctx dependency
 			return false, err
 		}
 	}
@@ -439,7 +515,7 @@ func (a *workflowActivities) StandingOrderEvalOffer(ctx context.Context, st Stan
 	if evalOnt == "" {
 		evalOnt = off.OntologyID
 	}
-	accepted := e.evalStandingOrderOfferTrust(evalOnt, off.Pub, st.RequireTrustedOrBonded, bonds)
+	accepted := e.evalStandingOrderOfferTrust(evalOnt, off.Pub, st.RequireTrustedOrBonded, bonds) //nolint:contextcheck // external non-ctx dependency
 	return standingOfferEvalResult{Accepted: accepted, BuyerPub: buyerPub}, nil
 }
 

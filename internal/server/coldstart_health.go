@@ -59,8 +59,8 @@ func (a *App) registerColdStartRoutes(mux *http.ServeMux) {
 
 func (a *App) handleColdStartHealth(w http.ResponseWriter, _ *http.Request) {
 	bars := DefaultColdStartBars()
-	fillRate, zeroRate, hubSupplyShare, activePeers := a.collectColdStartLiquidity()
-	domains, organicSellers, liveDomains, formingDomains := a.collectColdStartDomains(bars)
+	fillRate, zeroRate, hubSupplyShare, activePeers := a.collectColdStartLiquidity()       //nolint:contextcheck // calls external non-ctx store/market helpers
+	domains, organicSellers, liveDomains, formingDomains := a.collectColdStartDomains(bars) //nolint:contextcheck // calls external non-ctx store/hub helpers
 	dockedCohorts := detectDockedCohorts()
 
 	receiptCount, _ := a.mem.DB().CountReceipts() //nolint:contextcheck // store.DB.CountReceipts has no context parameter

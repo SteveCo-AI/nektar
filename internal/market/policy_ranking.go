@@ -38,6 +38,8 @@ func RankOffersWith6DReputation(
 }
 
 // RankOffersWith6DReputationAt is the deterministic clock-injected form of RankOffersWith6DReputation.
+//
+//nolint:revive // exported signature preserved for callers
 func RankOffersWith6DReputationAt(
 	want bstack.WantAd,
 	offers []bstack.OfferAd,
@@ -48,56 +50,32 @@ func RankOffersWith6DReputationAt(
 	nowUnix int64,
 ) []ScoredOffer {
 	type eligible = offerCand
-	wantMinGrade := nmu.NormalizeGrade(want.MinGrade)
-	wantFresh := nmu.NormalizeFreshness(want.FreshnessClass)
-	wantRights := nmu.NormalizeRights(want.RequiredRights)
-	wantMode := nmu.NormalizePricingMode(want.PricingMode)
+	f := offerRankFilter{
+		want:          want,
+		pol:           pol,
+		wantMinGrade:  nmu.NormalizeGrade(want.MinGrade),
+		wantFresh:     nmu.NormalizeFreshness(want.FreshnessClass),
+		wantRights:    nmu.NormalizeRights(want.RequiredRights),
+		wantMode:      nmu.NormalizePricingMode(want.PricingMode),
+		nowUnix:       nowUnix,
+	}
 
 	var cands []eligible
 	useUnitPricing := want.MaxSatsPer1kUnits > 0
 	var maxObservedRate uint64
 
 	for _, o := range offers {
-		if want.Net == "main" || want.Net == "testnet" {
-			leafRaw, lErr := hex.DecodeString(strings.TrimSpace(o.Leaf))
-			if lErr != nil || len(leafRaw) != 32 {
-				continue
-			}
-		}
-		if want.MaxSats > 0 && o.PriceSats > want.MaxSats {
+		cand, hasUnits, ok := f.evalOffer(o)
+		if !ok {
 			continue
 		}
-		if pol != nil && pol.CanSpendForDomains(o.Pub, want.Domains, o.PriceSats) != nil {
-			continue
-		}
-		// Hard NMU-1 commodity pre-filters.
-		if nmu.IsExpired(nmu.FreshnessClass(o.FreshnessClass), o.ValidUntilUnix, nowUnix) {
-			continue
-		}
-		grade := nmu.NormalizeGrade(o.Grade)
-		if wantMinGrade != "" && !nmu.MeetsMinGrade(grade, wantMinGrade) {
-			continue
-		}
-		if wantRights != "" && !nmu.MeetsRequiredRights(nmu.UsageRights(o.UsageRights), wantRights) {
-			continue
-		}
-		if wantFresh != "" && nmu.NormalizeFreshness(o.FreshnessClass) != wantFresh {
-			continue
-		}
-		if wantMode != "" && nmu.EffectivePricingMode(nmu.PricingMode(o.PricingMode)) != wantMode {
-			continue
-		}
-		rate := effectiveOfferUnitRate(o)
-		if want.MaxSatsPer1kUnits > 0 && rate > want.MaxSatsPer1kUnits {
-			continue
-		}
-		if grade != "" || o.UnitCount > 0 || o.SatsPer1kUnits > 0 {
+		if hasUnits {
 			useUnitPricing = true
 		}
-		if rate > maxObservedRate {
-			maxObservedRate = rate
+		if cand.unitRate > maxObservedRate {
+			maxObservedRate = cand.unitRate
 		}
-		cands = append(cands, eligible{offer: o, unitRate: rate, grade: grade})
+		cands = append(cands, cand)
 	}
 	if len(cands) == 0 {
 		return nil
@@ -143,6 +121,53 @@ func RankOffersWith6DReputationAt(
 		return ranked[i].Offer.OfferID < ranked[j].Offer.OfferID
 	})
 	return ranked
+}
+
+type offerRankFilter struct {
+	want         bstack.WantAd
+	pol          *Policy
+	wantMinGrade nmu.Grade
+	wantFresh    nmu.FreshnessClass
+	wantRights   nmu.UsageRights
+	wantMode     nmu.PricingMode
+	nowUnix      int64
+}
+
+func (f offerRankFilter) evalOffer(o bstack.OfferAd) (offerCand, bool, bool) {
+	if f.want.Net == "main" || f.want.Net == "testnet" {
+		leafRaw, lErr := hex.DecodeString(strings.TrimSpace(o.Leaf))
+		if lErr != nil || len(leafRaw) != 32 {
+			return offerCand{}, false, false
+		}
+	}
+	if f.want.MaxSats > 0 && o.PriceSats > f.want.MaxSats {
+		return offerCand{}, false, false
+	}
+	if f.pol != nil && f.pol.CanSpendForDomains(o.Pub, f.want.Domains, o.PriceSats) != nil {
+		return offerCand{}, false, false
+	}
+	if nmu.IsExpired(nmu.FreshnessClass(o.FreshnessClass), o.ValidUntilUnix, f.nowUnix) {
+		return offerCand{}, false, false
+	}
+	grade := nmu.NormalizeGrade(o.Grade)
+	if f.wantMinGrade != "" && !nmu.MeetsMinGrade(grade, f.wantMinGrade) {
+		return offerCand{}, false, false
+	}
+	if f.wantRights != "" && !nmu.MeetsRequiredRights(nmu.UsageRights(o.UsageRights), f.wantRights) {
+		return offerCand{}, false, false
+	}
+	if f.wantFresh != "" && nmu.NormalizeFreshness(o.FreshnessClass) != f.wantFresh {
+		return offerCand{}, false, false
+	}
+	if f.wantMode != "" && nmu.EffectivePricingMode(nmu.PricingMode(o.PricingMode)) != f.wantMode {
+		return offerCand{}, false, false
+	}
+	rate := effectiveOfferUnitRate(o)
+	if f.want.MaxSatsPer1kUnits > 0 && rate > f.want.MaxSatsPer1kUnits {
+		return offerCand{}, false, false
+	}
+	hasUnits := grade != "" || o.UnitCount > 0 || o.SatsPer1kUnits > 0
+	return offerCand{offer: o, unitRate: rate, grade: grade}, hasUnits, true
 }
 
 func effectiveOfferUnitRate(o bstack.OfferAd) uint64 {

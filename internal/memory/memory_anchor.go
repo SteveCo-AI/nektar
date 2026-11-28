@@ -27,18 +27,19 @@ func decodeHex32(s string) []byte {
 	return b
 }
 
-func (s *Service) computeAnchorBatchMetaHash(shard string) []byte {
-	var treeHashBytes, policyHashBytes, ontologyHashBytes []byte
-	if latestCommits, cErr := s.db.ListMemCommits(shard, "", 1); cErr == nil && len(latestCommits) > 0 && latestCommits[0].TreeHash != "" {
-		treeHashBytes = decodeHex32(latestCommits[0].TreeHash)
+func (s *Service) resolveAnchorOwnerPKH(ctx context.Context) []byte {
+	ownerPKH := core.Hash160(s.port.Signer().IdentityKey().Compressed())
+	if fpkh, fErr := s.port.FundPKH(ctx); fErr == nil && len(fpkh) == 20 {
+		ownerPKH = fpkh
 	}
-	if pc := s.PolicyCommit(); pc != nil && pc.Hash != "" {
-		policyHashBytes = decodeHex32(pc.Hash)
+	return ownerPKH
+}
+
+func (s *Service) buildAnchorTx(ctx context.Context, anchors []store.BatchAnchor, params anchorTxParams) (*builtAnchorTx, error) {
+	if len(anchors) > 0 {
+		return s.buildAppendAnchorTx(ctx, anchors[len(anchors)-1], params)
 	}
-	if oh := s.OntologyHead(); oh != "" {
-		ontologyHashBytes = decodeHex32(oh)
-	}
-	return core.ComputeBatchMetaHash(treeHashBytes, policyHashBytes, ontologyHashBytes)
+	return s.buildGenesisAnchorTx(ctx, params)
 }
 
 func (s *Service) checkExistingPendingAnchor(ctx context.Context, shard string, nextN int64, shardID string) (*store.BatchAnchor, error) {
@@ -303,7 +304,11 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 	if err != nil {
 		return nil, err
 	}
-	batchMetaHash := s.computeAnchorBatchMetaHash(shard)
+	zkRoot, zkRootHex, zkLeavesHex, err := s.buildBatchZKTree(ctx, unanchored)
+	if err != nil {
+		return nil, fmt.Errorf("memory: build batch zk tree: %w", err)
+	}
+	batchMetaHash, batchMetaJSON := s.computeAnchorBatchMetaV2(shard, zkRoot, step.prevStateQ, step.mmrRoot)
 	nextStateQ := core.ChainStateQ(step.prevStateQ, root, batchMetaHash, step.mmrRoot)
 
 	genesisPubHex, shardID, err := s.resolveRepoGenesis(ctx, shard, anchors)
@@ -317,14 +322,16 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 	// Persist pending_anchors intent BEFORE building/broadcasting so a crash after broadcast is recoverable!
 	now := time.Now().Unix()
 	if err := s.db.SavePendingAnchor(store.PendingAnchor{
-		Shard:      shard,
-		N:          step.nextN,
-		Seqs:       seqs,
-		RootHex:    core.ToHex(root),
-		ChainedHex: core.ToHex(step.rp),
-		StateHash:  core.ToHex(nextStateQ),
-		MmrRoot:    core.ToHex(step.mmrRoot),
-		CreatedAt:  now,
+		Shard:         shard,
+		N:             step.nextN,
+		Seqs:          seqs,
+		RootHex:       core.ToHex(root),
+		ChainedHex:    core.ToHex(step.rp),
+		StateHash:     core.ToHex(nextStateQ),
+		MmrRoot:       core.ToHex(step.mmrRoot),
+		ZKRoot:        zkRootHex,
+		BatchMetaJSON: batchMetaJSON,
+		CreatedAt:     now,
 	}); err != nil {
 		return nil, fmt.Errorf("memory: persist pending anchor: %w", err)
 	}
@@ -338,30 +345,12 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 		}
 	}()
 
-	ownerPKH := core.Hash160(s.port.Signer().IdentityKey().Compressed())
-	if fpkh, fErr := s.port.FundPKH(ctx); fErr == nil && len(fpkh) == 20 {
-		ownerPKH = fpkh
-	}
-
 	params := anchorTxParams{
-		shard:         shard,
-		shardID:       shardID,
-		genesisPubHex: genesisPubHex,
-		ownerPKH:      ownerPKH,
-		nextN:         step.nextN,
-		leafCount:     len(leaves),
-		root:          root,
-		rp:            step.rp,
-		nextStateQ:    nextStateQ,
-		batchMetaHash: batchMetaHash,
-		mmrRoot:       step.mmrRoot,
+		shard: shard, shardID: shardID, genesisPubHex: genesisPubHex, ownerPKH: s.resolveAnchorOwnerPKH(ctx),
+		nextN: step.nextN, leafCount: len(leaves), root: root, rp: step.rp,
+		nextStateQ: nextStateQ, batchMetaHash: batchMetaHash, mmrRoot: step.mmrRoot,
 	}
-	var built *builtAnchorTx
-	if len(anchors) > 0 {
-		built, err = s.buildAppendAnchorTx(ctx, anchors[len(anchors)-1], params)
-	} else {
-		built, err = s.buildGenesisAnchorTx(ctx, params)
-	}
+	built, err := s.buildAnchorTx(ctx, anchors, params)
 	if err != nil {
 		if errors.Is(err, nwallet.ErrBroadcastUnknown) {
 			cleanupPending = false
@@ -387,22 +376,27 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 		return nil, err
 	}
 	batch := store.BatchAnchor{
-		Shard:       shard,
-		ShardID:     shardID,
-		N:           step.nextN,
-		Size:        len(leaves),
-		RootHex:     core.ToHex(root),
-		ChainedHex:  core.ToHex(step.rp),
-		StateHash:   core.ToHex(built.nextStateQ),
-		MmrRoot:     core.ToHex(step.mmrRoot),
-		TxID:        txid,
-		Beef:        beef,
-		Settled:     settled,
-		BlockHeight: height,
-		CreatedAt:   now,
+		Shard:         shard,
+		ShardID:       shardID,
+		N:             step.nextN,
+		Size:          len(leaves),
+		RootHex:       core.ToHex(root),
+		ChainedHex:    core.ToHex(step.rp),
+		StateHash:     core.ToHex(built.nextStateQ),
+		MmrRoot:       core.ToHex(step.mmrRoot),
+		ZKRoot:        zkRootHex,
+		BatchMetaJSON: batchMetaJSON,
+		TxID:          txid,
+		Beef:          beef,
+		Settled:       settled,
+		BlockHeight:   height,
+		CreatedAt:     now,
 	}
 	if err := s.db.RecordBatchAnchor(batch, seqs); err != nil {
 		return nil, err
+	}
+	if err := s.db.UpdateBatchZKLeaves(shard, step.nextN, zkRootHex, batchMetaJSON, seqs, zkLeavesHex); err != nil {
+		return nil, fmt.Errorf("memory: persist batch zk leaves: %w", err)
 	}
 	return &batch, nil
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/memrepo"
@@ -33,7 +34,7 @@ type buyerVerifyInput struct {
 }
 
 func (a *workflowActivities) BuyerVerifyAndCommit(ctx context.Context, in buyerVerifyInput) (buyerVerifyResult, error) {
-	return a.eng.buyerVerifyAndCommit(ctx, in.DealID, in.Want, in.TargetShard, in.Chosen, in.PaymentTxID, in.MatchAudit, in.Sig)
+	return a.eng.buyerVerifyAndCommit(ctx, in)
 }
 
 // recoverLateBuyerClaim settles an expired-wait buyer deal whose funds are live on-chain (`PaymentTxID != ""`)
@@ -60,7 +61,15 @@ func (e *Engine) recoverLateBuyerClaim(ctx context.Context, existing store.DealR
 			matchAudit = &ma
 		}
 	}
-	res, err := e.buyerVerifyAndCommit(ctx, existing.DealID, want, existing.Shard, chosen, existing.PaymentTxID, matchAudit, sig)
+	res, err := e.buyerVerifyAndCommit(ctx, buyerVerifyInput{
+		DealID:      existing.DealID,
+		Want:        want,
+		TargetShard: existing.Shard,
+		Chosen:      chosen,
+		PaymentTxID: existing.PaymentTxID,
+		MatchAudit:  matchAudit,
+		Sig:         sig,
+	})
 	if err != nil {
 		return false, err
 	}
@@ -70,83 +79,170 @@ func (e *Engine) recoverLateBuyerClaim(ctx context.Context, existing store.DealR
 	return true, nil
 }
 
-func (e *Engine) buyerVerifyAndCommit(
-	rctx context.Context,
-	dealID string,
-	want bstack.WantAd,
-	targetShardIn string,
-	chosen bstack.OfferAd,
-	paymentTxID string,
-	matchAudit *MatchAudit,
-	sig ClaimSignal,
-) (buyerVerifyResult, error) {
+type verifiedBuyerPayload struct {
+	plaintext         []byte
+	deliveredText     string
+	isCapsuleDelivery bool
+	verifiedCap       *memrepo.MemoryCapsule
+	verifiedCapRes    *memrepo.CapsuleVerifyReport
+}
+
+type buyerGradeEval struct {
+	claimedNMU       nmu.Spec
+	gradeVer         nmu.GradeVerification
+	bondVerified     bool
+	mangleConsistent bool
+}
+
+func (e *Engine) buyerVerifyAndCommit(rctx context.Context, in buyerVerifyInput) (buyerVerifyResult, error) {
 	now := time.Now().Unix()
-	var deliveredText string
-	targetShard := strings.TrimSpace(targetShardIn)
-	if targetShard == "" {
-		dom := "ops"
-		if len(want.Domains) > 0 {
-			dom = want.Domains[0]
-		}
-		targetShard = "market/" + dom
-	}
+	targetShard := resolveBuyerTargetShard(in.TargetShard, in.Want)
 
 	var disc *discovery.Service
 	if br := e.getBroker(); br != nil {
 		disc = br.disc
 	}
-	plaintext, resolvedKeyHex, anchorMemo, failReason := verifySaleDelivery(
-		rctx, e.mem, disc, e.policy, dealID, chosen,
-		sig.ContentKeyHex, sig.ClaimTxBEEFHex, sig.CiphertextHex, sig.ProofBundle,
-	)
+	plaintext, resolvedKeyHex, anchorMemo, failReason := verifySaleDelivery(rctx, saleDeliveryVerifyInput{
+		mem:            e.mem,
+		disc:           disc,
+		pol:            e.policy,
+		dealID:         in.DealID,
+		chosen:         in.Chosen,
+		contentKeyHex:  in.Sig.ContentKeyHex,
+		claimTxBEEFHex: in.Sig.ClaimTxBEEFHex,
+		ciphertextHex:  in.Sig.CiphertextHex,
+		proofBundle:    in.Sig.ProofBundle,
+	})
 	if failReason != "" {
 		return buyerVerifyResult{NowUnix: now, FailedReason: failReason}, nil
 	}
-	sig.ContentKeyHex = resolvedKeyHex
-	isCapsuleDelivery := memrepo.IsCapsuleBytes(plaintext) || strings.EqualFold(strings.TrimSpace(chosen.PayloadFormat), "nkt")
-	var verifiedCap *memrepo.MemoryCapsule
-	var verifiedCapRes *memrepo.CapsuleVerifyReport
-	if isCapsuleDelivery {
-		capOpts := memrepo.CapsuleVerifyOpts{
-			Objects:    e.mem.Objects(),
-			Tracker:    e.mem.Chain().Tracker(),
-			MemoryMode: e.mem.Chain().Network() == "memory",
-		}
-		if anchorMemo != nil && anchorMemo.State != nil && sig.ProofBundle != nil && len(sig.ProofBundle.AnchorBEEF) > 0 {
-			capOpts.PreverifiedAnchor = &memrepo.PreverifiedAnchorHint{
-				TxID:        anchorMemo.AnchorTxID,
-				BeefSHA256:  sha256.Sum256(sig.ProofBundle.AnchorBEEF),
-				State:       anchorMemo.State,
-				Settled:     anchorMemo.Result.Settled,
-				BlockHeight: anchorMemo.Result.BlockHeight,
-			}
-		}
-		decCap, capVer, cErr := memrepo.VerifyCapsuleStream(rctx, bytes.NewReader(plaintext), capOpts)
-		if cErr != nil || capVer == nil || !capVer.OK {
-			reason := "invalid .nkt capsule payload"
-			if cErr != nil {
-				reason = cErr.Error()
-			} else if capVer != nil && capVer.Reason != "" {
-				reason = capVer.Reason
-			}
-			return buyerVerifyResult{NowUnix: now, FailedReason: "delivered .nkt capsule verification failed: " + reason}, nil
-		}
-		verifiedCap = decCap
-		verifiedCapRes = capVer
-		if len(decCap.Fragments) > 0 {
-			deliveredText = string(decCap.Fragments[0].Data)
-		} else {
-			for _, b := range decCap.Blobs {
-				if !b.Redacted && !b.Encrypted && len(b.Inline) > 0 {
-					deliveredText = string(b.Inline)
-					break
-				}
-			}
-		}
-	} else {
-		deliveredText = string(plaintext)
+	in.Sig.ContentKeyHex = resolvedKeyHex
+
+	payload, capFail := e.decodeDeliveredPayload(rctx, plaintext, in.Chosen, in.Sig, anchorMemo)
+	if capFail != "" {
+		return buyerVerifyResult{NowUnix: now, FailedReason: capFail}, nil
 	}
 
+	gEval := e.evaluateDeliveredGrade(rctx, in.Want, in.Chosen, in.Sig, payload.deliveredText, now)
+	fj := e.FastJournal()
+	if err := e.commitDeliveredKnowledge(rctx, buyerCommitKnowledgeInput{
+		fj:          fj,
+		want:        in.Want,
+		chosen:      in.Chosen,
+		sig:         in.Sig,
+		targetShard: targetShard,
+		payload:     payload,
+		gEval:       gEval,
+		now:         now,
+	}); err != nil {
+		return buyerVerifyResult{}, err
+	}
+
+	if fj == nil && e.mem != nil && e.mem.DB() != nil && in.Chosen.Pub != "" {
+		if err := e.mem.DB().RecordReputation(in.Chosen.Pub, true, in.Chosen.PriceSats); err != nil { //nolint:contextcheck // external non-ctx dependency
+			log.Printf("market: record buyer reputation %s: %v", in.Chosen.Pub, err)
+		}
+	}
+
+	dealReceipt, dealReceiptJSON, rcptFail := e.buildAndVerifyBuyerReceipt(rctx, fj, in, gEval.claimedNMU, now)
+	if rcptFail != "" {
+		return buyerVerifyResult{NowUnix: now, FailedReason: rcptFail}, nil
+	}
+
+	if err := e.persistSettledBuyerDeal(rctx, buyerSettlePersistInput{
+		fj:              fj,
+		in:              in,
+		targetShard:     targetShard,
+		payload:         payload,
+		gEval:           gEval,
+		dealReceipt:     dealReceipt,
+		dealReceiptJSON: dealReceiptJSON,
+		now:             now,
+	}); err != nil {
+		return buyerVerifyResult{}, err
+	}
+	if br := e.getBroker(); br != nil {
+		br.notify("deal_settled", map[string]any{"role": "buyer", "dealId": in.DealID, "txid": in.PaymentTxID, "sats": in.Chosen.PriceSats, "shard": targetShard})
+	}
+	return buyerVerifyResult{NowUnix: now, DeliveredText: payload.deliveredText, TargetShard: targetShard, DealReceipt: dealReceipt}, nil
+}
+
+func resolveBuyerTargetShard(targetShardIn string, want bstack.WantAd) string {
+	if s := strings.TrimSpace(targetShardIn); s != "" {
+		return s
+	}
+	dom := "ops"
+	if len(want.Domains) > 0 {
+		dom = want.Domains[0]
+	}
+	return "market/" + dom
+}
+
+func (e *Engine) decodeDeliveredPayload(
+	rctx context.Context,
+	plaintext []byte,
+	chosen bstack.OfferAd,
+	sig ClaimSignal,
+	anchorMemo *contracts.AnchorBatchMemo,
+) (verifiedBuyerPayload, string) {
+	isCapsule := memrepo.IsCapsuleBytes(plaintext) || strings.EqualFold(strings.TrimSpace(chosen.PayloadFormat), "nkt")
+	if !isCapsule {
+		return verifiedBuyerPayload{plaintext: plaintext, deliveredText: string(plaintext)}, ""
+	}
+	capOpts := memrepo.CapsuleVerifyOpts{
+		Objects:    e.mem.Objects(),
+		Tracker:    e.mem.Chain().Tracker(),
+		MemoryMode: e.mem.Chain().Network() == "memory",
+	}
+	if anchorMemo != nil && anchorMemo.State != nil && sig.ProofBundle != nil && len(sig.ProofBundle.AnchorBEEF) > 0 {
+		capOpts.PreverifiedAnchor = &memrepo.PreverifiedAnchorHint{
+			TxID:        anchorMemo.AnchorTxID,
+			BeefSHA256:  sha256.Sum256(sig.ProofBundle.AnchorBEEF),
+			State:       anchorMemo.State,
+			Settled:     anchorMemo.Result.Settled,
+			BlockHeight: anchorMemo.Result.BlockHeight,
+		}
+	}
+	decCap, capVer, cErr := memrepo.VerifyCapsuleStream(rctx, bytes.NewReader(plaintext), capOpts)
+	if cErr != nil || capVer == nil || !capVer.OK {
+		reason := "invalid .nkt capsule payload"
+		if cErr != nil {
+			reason = cErr.Error()
+		} else if capVer != nil && capVer.Reason != "" {
+			reason = capVer.Reason
+		}
+		return verifiedBuyerPayload{}, "delivered .nkt capsule verification failed: " + reason
+	}
+	deliveredText := extractCapsulePreviewText(decCap)
+	return verifiedBuyerPayload{
+		plaintext:         plaintext,
+		deliveredText:     deliveredText,
+		isCapsuleDelivery: true,
+		verifiedCap:       decCap,
+		verifiedCapRes:    capVer,
+	}, ""
+}
+
+func extractCapsulePreviewText(decCap *memrepo.MemoryCapsule) string {
+	if len(decCap.Fragments) > 0 {
+		return string(decCap.Fragments[0].Data)
+	}
+	for _, b := range decCap.Blobs {
+		if !b.Redacted && !b.Encrypted && len(b.Inline) > 0 {
+			return string(b.Inline)
+		}
+	}
+	return ""
+}
+
+func (e *Engine) evaluateDeliveredGrade(
+	rctx context.Context,
+	want bstack.WantAd,
+	chosen bstack.OfferAd,
+	sig ClaimSignal,
+	deliveredText string,
+	now int64,
+) buyerGradeEval {
 	claimedNMU := offerNMUSpec(chosen)
 	claimedOntID := strings.ToLower(strings.TrimSpace(chosen.OntologyID))
 	if claimedOntID == "" {
@@ -157,21 +253,7 @@ func (e *Engine) buyerVerifyAndCommit(
 	if claimedOntID != "" && e.mem != nil {
 		allowedPredicates = e.mem.ResolveOntologyPredicateSet(rctx, claimedOntID)
 	}
-	mangleConsistent := true
-	if len(deliveredTriples) > 0 && claimedOntID != "" && e.mem != nil {
-		if loaded, lErr := e.mem.ResolveOntology(rctx, claimedOntID); lErr == nil && loaded != nil && len(loaded.Rules) > 0 {
-			var atoms []string
-			for _, tr := range deliveredTriples {
-				if ta, tErr := tr.ToMangleAtoms(); tErr == nil {
-					atoms = append(atoms, ta...)
-				}
-			}
-			if rep, cErr := reasoning.CheckOntologyConsistency(atoms, loaded.Rules); cErr != nil || (rep != nil && !rep.Consistent) {
-				mangleConsistent = false
-			}
-		}
-	}
-	// ARCH-F12 fix: NEVER assume bondVerified=true when BondBEEFHex is missing!
+	mangleConsistent := e.checkDeliveredTriplesConsistency(rctx, claimedOntID, deliveredTriples)
 	bondVerified := false
 	if chosen.BondOutpoint != "" && chosen.BondBEEFHex != "" && e.mem != nil && e.mem.Chain() != nil {
 		bondVerified = VerifyOfferBondSats(rctx, chosen, e.mem.Chain()) > 0
@@ -191,268 +273,338 @@ func (e *Engine) buyerVerifyAndCommit(
 		ActiveBondVerified:     bondVerified,
 		NowUnix:                now,
 	})
+	return buyerGradeEval{
+		claimedNMU:       claimedNMU,
+		gradeVer:         gradeVer,
+		bondVerified:     bondVerified,
+		mangleConsistent: mangleConsistent,
+	}
+}
 
-	fj := e.FastJournal()
-	{
-		dom := "ops"
-		if len(want.Domains) > 0 {
-			dom = want.Domains[0]
+func (e *Engine) checkDeliveredTriplesConsistency(rctx context.Context, claimedOntID string, triples []reasoning.Triple) bool {
+	if len(triples) == 0 || claimedOntID == "" || e.mem == nil {
+		return true
+	}
+	loaded, lErr := e.mem.ResolveOntology(rctx, claimedOntID)
+	if lErr != nil || loaded == nil || len(loaded.Rules) == 0 {
+		return true
+	}
+	var atoms []string
+	for _, tr := range triples {
+		if ta, tErr := tr.ToMangleAtoms(); tErr == nil {
+			atoms = append(atoms, ta...)
 		}
-		var extraParents []memrepo.ParentRef
-		if sig.ProofBundle != nil {
-			extraParents = append(extraParents, memrepo.ParentRef{
-				CommitHash:  sig.ProofBundle.Leaf,
-				AnchorTxID:  sig.ProofBundle.Anchor.TxID,
-				AnchorVout:  sig.ProofBundle.Anchor.OutputIndex,
-				RepoGenesis: sig.ProofBundle.Shard,
-			})
-		}
-		var targetOntology string
-		if !gradeVer.QuarantineEdges {
-			for _, cand := range []string{strings.TrimSpace(chosen.OntologyID), strings.TrimSpace(want.OntologyID)} {
-				if cand != "" {
-					if _, _, lErr := e.mem.LoadDomainOntology(rctx, cand); lErr == nil {
-						targetOntology = cand
-						break
-					}
-				}
-			}
-		}
-		storedNMU := &nmu.Spec{
-			Version:        nmu.SpecVersion,
-			Grade:          gradeVer.AchievedGrade,
-			UnitCount:      gradeVer.ActualUnits,
-			FreshnessClass: claimedNMU.FreshnessClass,
-			ValidUntilUnix: claimedNMU.ValidUntilUnix,
-			SubjectVersion: claimedNMU.SubjectVersion,
-			UsageRights:    nmu.EffectiveRights(claimedNMU.UsageRights),
-			PricingMode:    nmu.EffectivePricingMode(claimedNMU.PricingMode),
-			FeedURL:        claimedNMU.FeedURL,
-			AdvisoryNote:   nmu.AdvisoryNMUNote,
-		}
-		if isCapsuleDelivery {
-			var (
-				impRes *memory.CapsuleImportResult
-				impErr error
-			)
-			if verifiedCap != nil && verifiedCapRes != nil && verifiedCapRes.OK {
-				impRes, impErr = e.mem.ImportVerifiedCapsule(rctx, verifiedCap, verifiedCapRes, targetShard, memrepo.DefaultBranch, true, nil)
-			} else {
-				impRes, impErr = e.mem.ImportCapsuleStream(rctx, bytes.NewReader(plaintext), targetShard, memrepo.DefaultBranch, true, nil, nil)
-			}
-			if impErr != nil {
-				return buyerVerifyResult{}, fmt.Errorf("market: import delivered .nkt capsule into %s: %w", targetShard, impErr)
-			}
-			// Persist NMU-1 post-reveal grade/quarantine metadata on every imported fragment row.
-			if fj == nil && e.mem.DB() != nil && storedNMU != nil {
-				for _, sq := range impRes.ImportedSeqs {
-					if err := e.mem.DB().SaveFragmentNMUMeta(store.FragmentNMUMeta{
-						Shard:          targetShard,
-						Seq:            sq,
-						Grade:          string(storedNMU.Grade),
-						UnitCount:      storedNMU.UnitCount,
-						FreshnessClass: string(storedNMU.FreshnessClass),
-						ValidUntilUnix: storedNMU.ValidUntilUnix,
-						SubjectVersion: storedNMU.SubjectVersion,
-						UsageRights:    string(nmu.EffectiveRights(storedNMU.UsageRights)),
-						GradeMismatch:  gradeVer.GradeMismatch,
-						UpdatedAt:      now,
-					}); err != nil {
-						return buyerVerifyResult{}, fmt.Errorf("market: save imported fragment NMU meta %s#%d: %w", targetShard, sq, err)
-					}
-				}
-			}
-			if fj == nil && e.mem.Chain().Network() == "memory" && os.Getenv("NEKTAR_FAST_DEALS") != "1" && e.mem.Chain().BalanceSats() >= 250 && impRes.ImportedFrags > 0 {
-				if _, aErr := e.mem.AnchorShard(rctx, targetShard); aErr != nil {
-					return buyerVerifyResult{}, aErr
-				}
-			}
-		} else {
-			if _, rErr := e.mem.Remember(rctx, memory.RememberInput{
-				Shard:           targetShard,
-				Path:            fmt.Sprintf("market/%s-%s-%d.md", dom, shortPub(chosen.Pub), now),
-				MediaType:       "text/markdown",
-				Text:            deliveredText,
-				CommitMessage:   fmt.Sprintf("Market import (%s, %d sats from %s, grade %s)", dom, chosen.PriceSats, shortPub(chosen.Pub), gradeVer.AchievedGrade),
-				ExtraParents:    extraParents,
-				Source:          "market:" + shortPub(chosen.Pub),
-				Class:           "market:" + dom,
-				Ontology:        targetOntology,
-				NMU:             storedNMU,
-				GradeMismatch:   gradeVer.GradeMismatch,
-				QuarantineEdges: gradeVer.QuarantineEdges,
-				Tainted:         true, // F10: purchased external knowledge is ALWAYS marked tainted!
-				AutoAnchor:      fj == nil && e.mem.Chain().Network() == "memory" && os.Getenv("NEKTAR_FAST_DEALS") != "1" && e.mem.Chain().BalanceSats() >= 250,
-			}); rErr != nil {
-				return buyerVerifyResult{}, rErr
+	}
+	rep, cErr := reasoning.CheckOntologyConsistency(atoms, loaded.Rules)
+	return cErr == nil && (rep == nil || rep.Consistent)
+}
+
+type buyerCommitKnowledgeInput struct {
+	fj          *FastMarketJournal
+	want        bstack.WantAd
+	chosen      bstack.OfferAd
+	sig         ClaimSignal
+	targetShard string
+	payload     verifiedBuyerPayload
+	gEval       buyerGradeEval
+	now         int64
+}
+
+func (e *Engine) commitDeliveredKnowledge(rctx context.Context, in buyerCommitKnowledgeInput) error {
+	storedNMU := &nmu.Spec{
+		Version:        nmu.SpecVersion,
+		Grade:          in.gEval.gradeVer.AchievedGrade,
+		UnitCount:      in.gEval.gradeVer.ActualUnits,
+		FreshnessClass: in.gEval.claimedNMU.FreshnessClass,
+		ValidUntilUnix: in.gEval.claimedNMU.ValidUntilUnix,
+		SubjectVersion: in.gEval.claimedNMU.SubjectVersion,
+		UsageRights:    nmu.EffectiveRights(in.gEval.claimedNMU.UsageRights),
+		PricingMode:    nmu.EffectivePricingMode(in.gEval.claimedNMU.PricingMode),
+		FeedURL:        in.gEval.claimedNMU.FeedURL,
+		AdvisoryNote:   nmu.AdvisoryNMUNote,
+	}
+	autoAnchor := in.fj == nil && e.mem.Chain().Network() == "memory" && os.Getenv("NEKTAR_FAST_DEALS") != "1" && e.mem.Chain().BalanceSats() >= 250 //nolint:contextcheck // external non-ctx dependency
+	if in.payload.isCapsuleDelivery {
+		return e.commitDeliveredCapsule(rctx, in, storedNMU, autoAnchor)
+	}
+	dom := "ops"
+	if len(in.want.Domains) > 0 {
+		dom = in.want.Domains[0]
+	}
+	var extraParents []memrepo.ParentRef
+	if in.sig.ProofBundle != nil {
+		extraParents = append(extraParents, memrepo.ParentRef{
+			CommitHash:  in.sig.ProofBundle.Leaf,
+			AnchorTxID:  in.sig.ProofBundle.Anchor.TxID,
+			AnchorVout:  in.sig.ProofBundle.Anchor.OutputIndex,
+			RepoGenesis: in.sig.ProofBundle.Shard,
+		})
+	}
+	targetOntology := e.resolveTargetCommitOntology(rctx, in.gEval.gradeVer.QuarantineEdges, in.chosen.OntologyID, in.want.OntologyID)
+	_, rErr := e.mem.Remember(rctx, memory.RememberInput{
+		Shard:           in.targetShard,
+		Path:            fmt.Sprintf("market/%s-%s-%d.md", dom, shortPub(in.chosen.Pub), in.now),
+		MediaType:       "text/markdown",
+		Text:            in.payload.deliveredText,
+		CommitMessage:   fmt.Sprintf("Market import (%s, %d sats from %s, grade %s)", dom, in.chosen.PriceSats, shortPub(in.chosen.Pub), in.gEval.gradeVer.AchievedGrade),
+		ExtraParents:    extraParents,
+		Source:          "market:" + shortPub(in.chosen.Pub),
+		Class:           "market:" + dom,
+		Ontology:        targetOntology,
+		NMU:             storedNMU,
+		GradeMismatch:   in.gEval.gradeVer.GradeMismatch,
+		QuarantineEdges: in.gEval.gradeVer.QuarantineEdges,
+		Tainted:         true, // F10: purchased external knowledge is ALWAYS marked tainted!
+		AutoAnchor:      autoAnchor,
+	})
+	return rErr
+}
+
+func (e *Engine) commitDeliveredCapsule(rctx context.Context, in buyerCommitKnowledgeInput, storedNMU *nmu.Spec, autoAnchor bool) error {
+	var (
+		impRes *memory.CapsuleImportResult
+		impErr error
+	)
+	if in.payload.verifiedCap != nil && in.payload.verifiedCapRes != nil && in.payload.verifiedCapRes.OK {
+		impRes, impErr = e.mem.ImportVerifiedCapsule(rctx, in.payload.verifiedCap, in.payload.verifiedCapRes, in.targetShard, memrepo.DefaultBranch, true, nil)
+	} else {
+		impRes, impErr = e.mem.ImportCapsuleStream(rctx, bytes.NewReader(in.payload.plaintext), in.targetShard, memrepo.DefaultBranch, true, nil, nil)
+	}
+	if impErr != nil {
+		return fmt.Errorf("market: import delivered .nkt capsule into %s: %w", in.targetShard, impErr)
+	}
+	if in.fj == nil && e.mem.DB() != nil && storedNMU != nil {
+		for _, sq := range impRes.ImportedSeqs {
+			if err := e.mem.DB().SaveFragmentNMUMeta(store.FragmentNMUMeta{ //nolint:contextcheck // external non-ctx dependency
+				Shard:          in.targetShard,
+				Seq:            sq,
+				Grade:          string(storedNMU.Grade),
+				UnitCount:      storedNMU.UnitCount,
+				FreshnessClass: string(storedNMU.FreshnessClass),
+				ValidUntilUnix: storedNMU.ValidUntilUnix,
+				SubjectVersion: storedNMU.SubjectVersion,
+				UsageRights:    string(nmu.EffectiveRights(storedNMU.UsageRights)),
+				GradeMismatch:  in.gEval.gradeVer.GradeMismatch,
+				UpdatedAt:      in.now,
+			}); err != nil {
+				return fmt.Errorf("market: save imported fragment NMU meta %s#%d: %w", in.targetShard, sq, err)
 			}
 		}
 	}
-
-	if fj == nil && e.mem != nil && e.mem.DB() != nil && chosen.Pub != "" {
-		if err := e.mem.DB().RecordReputation(chosen.Pub, true, chosen.PriceSats); err != nil {
-			log.Printf("market: record buyer reputation %s: %v", chosen.Pub, err)
+	if autoAnchor && impRes.ImportedFrags > 0 {
+		if _, aErr := e.mem.AnchorShard(rctx, in.targetShard); aErr != nil {
+			return aErr
 		}
 	}
-	var dealReceipt *DealReceipt
-	var dealReceiptJSON []byte
-	if e.mem != nil && e.mem.Chain() != nil {
-		buyerSignPub := e.salePubHex()
-		expectedPayTxID := paymentTxID
-		if expectedPayTxID == "" {
-			expectedPayTxID = sig.ClaimTxID
+	return nil
+}
+
+func (e *Engine) resolveTargetCommitOntology(rctx context.Context, quarantine bool, chosenOnt, wantOnt string) string {
+	if quarantine {
+		return ""
+	}
+	for _, cand := range []string{strings.TrimSpace(chosenOnt), strings.TrimSpace(wantOnt)} {
+		if cand == "" {
+			continue
 		}
-		var dr DealReceipt
-		hasSellerReceipt := sig.DealReceipt != nil
+		if _, _, lErr := e.mem.LoadDomainOntology(rctx, cand); lErr == nil {
+			return cand
+		}
+	}
+	return ""
+}
+
+func (e *Engine) buildAndVerifyBuyerReceipt(
+	rctx context.Context,
+	fj *FastMarketJournal,
+	in buyerVerifyInput,
+	claimedNMU nmu.Spec,
+	now int64,
+) (*DealReceipt, []byte, string) {
+	if e.mem == nil || e.mem.Chain() == nil {
+		return nil, nil, ""
+	}
+	buyerSignPub := e.salePubHex()
+	expectedPayTxID := in.PaymentTxID
+	if expectedPayTxID == "" {
+		expectedPayTxID = in.Sig.ClaimTxID
+	}
+	hasSellerReceipt := in.Sig.DealReceipt != nil
+	var dr DealReceipt
+	if hasSellerReceipt {
+		dr = *in.Sig.DealReceipt
+		if fail := validateSellerDealReceipt(dr, in.DealID, in.Chosen, expectedPayTxID); fail != "" {
+			return nil, nil, fail
+		}
+	} else {
+		dr = e.newBuyerOnlyDealReceipt(in, buyerSignPub, expectedPayTxID, claimedNMU, now)
+	}
+	if sErr := SignDealReceiptBuyer(rctx, buyerSignPub, e.signSaleDigest, &dr); sErr != nil {
 		if hasSellerReceipt {
-			dr = *sig.DealReceipt
-			if dr.SellerSig == "" {
-				return buyerVerifyResult{NowUnix: now, FailedReason: "seller triple-entry deal receipt missing required sellerSig"}, nil
-			}
-			if vr := VerifyDealReceipt(dr, false); !vr.OK || !vr.SellerVerified {
-				return buyerVerifyResult{NowUnix: now, FailedReason: "seller triple-entry deal receipt signature invalid: " + vr.Error}, nil
-			}
-			if (dr.DealID != dealID && (chosen.WantID == "" || dr.DealID != chosen.WantID)) ||
-				dr.OfferID != chosen.OfferID ||
-				!strings.EqualFold(dr.SellerPub, chosen.Pub) ||
-				dr.PriceSats != chosen.PriceSats ||
-				(expectedPayTxID != "" && !strings.EqualFold(dr.PaymentTxID, expectedPayTxID)) ||
-				(chosen.KeyCommitHex != "" && !strings.EqualFold(dr.KeyCommitment, chosen.KeyCommitHex)) ||
-				(chosen.Leaf != "" && !strings.EqualFold(dr.FragmentLeaf, chosen.Leaf)) {
-				return buyerVerifyResult{NowUnix: now, FailedReason: "seller triple-entry deal receipt commercial fields mismatch agreed deal"}, nil
-			}
-		} else {
-			dr = DealReceipt{
-				Version:       1,
-				DealID:        dealID,
-				OfferID:       chosen.OfferID,
-				BuyerPub:      buyerSignPub,
-				SellerPub:     chosen.Pub,
-				Domains:       want.Domains,
-				PriceSats:     chosen.PriceSats,
-				WantHash:      sha256CanonicalHex(want),
-				PaymentTxID:   expectedPayTxID,
-				KeyCommitment: chosen.KeyCommitHex,
-				FragmentLeaf:  chosen.Leaf,
-				SettledAt:     now,
-			}
-			if !claimedNMU.IsEmpty() {
-				cp := claimedNMU
-				dr.NMU = &cp
-			}
-			if e.policy != nil {
-				dr.BuyerPolicyHash = e.policy.ActivePolicyHash()
-			}
-			if matchAudit != nil {
-				dr.MatchAuditHash = sha256CanonicalHex(matchAudit)
-			}
+			return nil, nil, "countersign bilateral deal receipt failed: " + sErr.Error()
 		}
-		if sErr := SignDealReceiptBuyer(rctx, buyerSignPub, e.signSaleDigest, &dr); sErr != nil {
-			if hasSellerReceipt {
-				return buyerVerifyResult{NowUnix: now, FailedReason: "countersign bilateral deal receipt failed: " + sErr.Error()}, nil
-			}
-		} else {
-			if hasSellerReceipt && fj == nil {
-				if bvr := VerifyDealReceipt(dr, true); !bvr.OK || !bvr.Bilateral {
-					return buyerVerifyResult{NowUnix: now, FailedReason: "bilateral deal receipt verification failed: " + bvr.Error}, nil
-				}
-			}
-			dealReceipt = &dr
-			dealReceiptJSON, _ = json.Marshal(dr)
-			if fj == nil {
-				if _, _, err := CommitDealAudit(rctx, e.mem, dr, false); err != nil {
-					log.Printf("market: commit buyer deal audit %s: %v", dealID, err)
-				}
-			}
+		return nil, nil, ""
+	}
+	if hasSellerReceipt && fj == nil {
+		if bvr := VerifyDealReceipt(dr, true); !bvr.OK || !bvr.Bilateral {
+			return nil, nil, "bilateral deal receipt verification failed: " + bvr.Error
 		}
 	}
+	dealReceiptJSON, _ := json.Marshal(dr)
+	if fj == nil {
+		if _, _, err := CommitDealAudit(rctx, e.mem, dr, false); err != nil {
+			log.Printf("market: commit buyer deal audit %s: %v", in.DealID, err)
+		}
+	}
+	return &dr, dealReceiptJSON, ""
+}
 
+func validateSellerDealReceipt(dr DealReceipt, dealID string, chosen bstack.OfferAd, expectedPayTxID string) string {
+	if dr.SellerSig == "" {
+		return "seller triple-entry deal receipt missing required sellerSig"
+	}
+	if vr := VerifyDealReceipt(dr, false); !vr.OK || !vr.SellerVerified {
+		return "seller triple-entry deal receipt signature invalid: " + vr.Error
+	}
+	if (dr.DealID != dealID && (chosen.WantID == "" || dr.DealID != chosen.WantID)) ||
+		dr.OfferID != chosen.OfferID ||
+		!strings.EqualFold(dr.SellerPub, chosen.Pub) ||
+		dr.PriceSats != chosen.PriceSats ||
+		(expectedPayTxID != "" && !strings.EqualFold(dr.PaymentTxID, expectedPayTxID)) ||
+		(chosen.KeyCommitHex != "" && !strings.EqualFold(dr.KeyCommitment, chosen.KeyCommitHex)) ||
+		(chosen.Leaf != "" && !strings.EqualFold(dr.FragmentLeaf, chosen.Leaf)) {
+		return "seller triple-entry deal receipt commercial fields mismatch agreed deal"
+	}
+	return ""
+}
+
+func (e *Engine) newBuyerOnlyDealReceipt(in buyerVerifyInput, buyerSignPub, expectedPayTxID string, claimedNMU nmu.Spec, now int64) DealReceipt {
+	dr := DealReceipt{
+		Version:       1,
+		DealID:        in.DealID,
+		OfferID:       in.Chosen.OfferID,
+		BuyerPub:      buyerSignPub,
+		SellerPub:     in.Chosen.Pub,
+		Domains:       in.Want.Domains,
+		PriceSats:     in.Chosen.PriceSats,
+		WantHash:      sha256CanonicalHex(in.Want),
+		PaymentTxID:   expectedPayTxID,
+		KeyCommitment: in.Chosen.KeyCommitHex,
+		FragmentLeaf:  in.Chosen.Leaf,
+		SettledAt:     now,
+	}
+	if !claimedNMU.IsEmpty() {
+		cp := claimedNMU
+		dr.NMU = &cp
+	}
+	if e.policy != nil {
+		dr.BuyerPolicyHash = e.policy.ActivePolicyHash()
+	}
+	if in.MatchAudit != nil {
+		dr.MatchAuditHash = sha256CanonicalHex(in.MatchAudit)
+	}
+	return dr
+}
+
+type buyerSettlePersistInput struct {
+	fj              *FastMarketJournal
+	in              buyerVerifyInput
+	targetShard     string
+	payload         verifiedBuyerPayload
+	gEval           buyerGradeEval
+	dealReceipt     *DealReceipt
+	dealReceiptJSON []byte
+	now             int64
+}
+
+func (e *Engine) persistSettledBuyerDeal(rctx context.Context, p buyerSettlePersistInput) error {
 	settledRec := store.DealRecord{
-		DealID:          dealID,
+		DealID:          p.in.DealID,
 		Role:            "buyer",
 		Status:          "settled",
-		Shard:           targetShard,
-		DealReceiptJSON: dealReceiptJSON,
-		PaymentTxID:     paymentTxID,
-		ClaimKeyHex:     sig.ContentKeyHex,
-		DeliveredText:   deliveredText,
-		CounterpartyPub: chosen.Pub,
-		PriceSats:       chosen.PriceSats,
+		Shard:           p.targetShard,
+		DealReceiptJSON: p.dealReceiptJSON,
+		PaymentTxID:     p.in.PaymentTxID,
+		ClaimKeyHex:     p.in.Sig.ContentKeyHex,
+		DeliveredText:   p.payload.deliveredText,
+		CounterpartyPub: p.in.Chosen.Pub,
+		PriceSats:       p.in.Chosen.PriceSats,
 		Error:           "",
-		UpdatedAt:       now,
+		UpdatedAt:       p.now,
 	}
-	if fj != nil {
-		// Synchronous group-committed Pebble WAL commit for verified .nkt capsule + settled deal (<1ms, crash-safe);
-		// go-git / SQLite / reputation projection runs on the async background worker.
-		if err := fj.CommitBuyerSettledWAL(asyncBuyerCommitJob{
-			dealID:      dealID,
-			targetShard: targetShard,
-			verifiedCap: verifiedCap,
-			capReport:   verifiedCapRes,
-			plaintext:   plaintext,
+	if p.fj != nil {
+		if err := p.fj.CommitBuyerSettledWAL(asyncBuyerCommitJob{
+			dealID:      p.in.DealID,
+			targetShard: p.targetShard,
+			verifiedCap: p.payload.verifiedCap,
+			capReport:   p.payload.verifiedCapRes,
+			plaintext:   p.payload.plaintext,
 			dealRec:     settledRec,
-			sellerPub:   chosen.Pub,
-			priceSats:   chosen.PriceSats,
+			sellerPub:   p.in.Chosen.Pub,
+			priceSats:   p.in.Chosen.PriceSats,
 		}); err != nil {
-			return buyerVerifyResult{}, err
+			return err
 		}
-		e.publishDealEvent(dealID, "settled")
-	} else if e.mem != nil && e.mem.DB() != nil {
-		db := e.mem.DB()
-		// RCA-2 fix: atomically commit settled deal + fulfill reveal_owed/refund_claimable obligations and return any DB error!
-		if err := db.SettleDealAndFulfillObligations(
-			mergeDealOrNew(db, settledRec),
-			[]string{ObligationID(dealID, ObligationRevealOwed), ObligationID(dealID, ObligationRefundClaimable)},
-			nil,
-		); err != nil {
-			return buyerVerifyResult{}, err
-		}
-		e.publishDealEvent(dealID, "settled")
+		e.publishDealEvent(p.in.DealID, "settled")
+		return nil
+	}
+	if e.mem == nil || e.mem.DB() == nil {
+		return nil
+	}
+	db := e.mem.DB()
+	if err := db.SettleDealAndFulfillObligations( //nolint:contextcheck // external non-ctx dependency
+		mergeDealOrNew(db, settledRec), //nolint:contextcheck // external non-ctx dependency
+		[]string{ObligationID(p.in.DealID, ObligationRevealOwed), ObligationID(p.in.DealID, ObligationRefundClaimable)},
+		nil,
+	); err != nil {
+		return err
+	}
+	e.publishDealEvent(p.in.DealID, "settled")
+	e.recordBuyerPostSettlementTelemetry(rctx, db, p)
+	return nil
+}
 
-		estSaved := int64(DefaultTokenCounter().CountTokens(deliveredText)) * 8
-		if estSaved < 500 {
-			estSaved = 500
-		}
-		if err := db.RecordEconomicsEvent(store.EconomicsEventRow{
-			Kind:        "deal_buy",
-			TokensSaved: estSaved,
-			SatsDelta:   -int64(chosen.PriceSats),
-			OntologyID:  reputation.NormalizeOntologyID(chosen.OntologyID),
-			Shard:       targetShard,
-			DealID:      dealID,
-			CreatedAt:   now,
-		}); err != nil {
-			log.Printf("market: record buyer economics event %s: %v", dealID, err)
-		}
-		if dealReceipt != nil && chosen.Pub != "" {
-			ontID := chosen.OntologyID
-			if ontID == "" {
-				ontID = want.OntologyID
-			}
-			scores := reputation.EvaluatePurchasedFragment(reputation.BuyerEvalInput{
-				SellerPub:             chosen.Pub,
-				OntologyID:            ontID,
-				SPVVerified:           sig.ProofBundle != nil,
-				MPEVerified:           true,
-				HasEvidenceSpans:      chosen.EdgesRoot != "",
-				HasPinnedOntology:     ontID != "",
-				SellerBonded:          bondVerified,
-				ContradictionDetected: !mangleConsistent,
-				GroundedTriples:       int(gradeVer.ActualUnits),
-				GradeMismatch:         gradeVer.GradeMismatch,
-				SlashAccCapBP:         gradeVer.SlashAccCapBP,
-				SlashDispCapBP:        gradeVer.SlashDispCapBP,
-				SlashProvCapBP:        gradeVer.SlashProvCapBP,
-			})
-			if _, err := e.EmitPostDealAttestation(rctx, reputation.RoleBuyerRatesSeller, *dealReceipt, ontID, scores, want.Domains); err != nil {
-				log.Printf("market: emit buyer post-deal attestation %s: %v", dealID, err)
-			}
-		}
+func (e *Engine) recordBuyerPostSettlementTelemetry(rctx context.Context, db *store.DB, p buyerSettlePersistInput) {
+	estSaved := int64(DefaultTokenCounter().CountTokens(p.payload.deliveredText)) * 8
+	if estSaved < 500 {
+		estSaved = 500
 	}
-	if br := e.getBroker(); br != nil {
-		br.notify("deal_settled", map[string]any{"role": "buyer", "dealId": dealID, "txid": paymentTxID, "sats": chosen.PriceSats, "shard": targetShard})
+	if err := db.RecordEconomicsEvent(store.EconomicsEventRow{ //nolint:contextcheck // external non-ctx dependency
+		Kind:        "deal_buy",
+		TokensSaved: estSaved,
+		SatsDelta:   -int64(p.in.Chosen.PriceSats),
+		OntologyID:  reputation.NormalizeOntologyID(p.in.Chosen.OntologyID),
+		Shard:       p.targetShard,
+		DealID:      p.in.DealID,
+		CreatedAt:   p.now,
+	}); err != nil {
+		log.Printf("market: record buyer economics event %s: %v", p.in.DealID, err)
 	}
-	return buyerVerifyResult{NowUnix: now, DeliveredText: deliveredText, TargetShard: targetShard, DealReceipt: dealReceipt}, nil
+	if p.dealReceipt == nil || p.in.Chosen.Pub == "" {
+		return
+	}
+	ontID := p.in.Chosen.OntologyID
+	if ontID == "" {
+		ontID = p.in.Want.OntologyID
+	}
+	scores := reputation.EvaluatePurchasedFragment(reputation.BuyerEvalInput{
+		SellerPub:             p.in.Chosen.Pub,
+		OntologyID:            ontID,
+		SPVVerified:           p.in.Sig.ProofBundle != nil,
+		MPEVerified:           true,
+		HasEvidenceSpans:      p.in.Chosen.EdgesRoot != "",
+		HasPinnedOntology:     ontID != "",
+		SellerBonded:          p.gEval.bondVerified,
+		ContradictionDetected: !p.gEval.mangleConsistent,
+		GroundedTriples:       int(p.gEval.gradeVer.ActualUnits),
+		GradeMismatch:         p.gEval.gradeVer.GradeMismatch,
+		SlashAccCapBP:         p.gEval.gradeVer.SlashAccCapBP,
+		SlashDispCapBP:        p.gEval.gradeVer.SlashDispCapBP,
+		SlashProvCapBP:        p.gEval.gradeVer.SlashProvCapBP,
+	})
+	if _, err := e.EmitPostDealAttestation(rctx, reputation.RoleBuyerRatesSeller, *p.dealReceipt, ontID, scores, p.in.Want.Domains); err != nil {
+		log.Printf("market: emit buyer post-deal attestation %s: %v", p.in.DealID, err)
+	}
 }
 
 func offerNMUSpec(o bstack.OfferAd) nmu.Spec {

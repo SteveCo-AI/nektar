@@ -249,11 +249,18 @@ func TestNMUDealReceiptBindingAndPostRevealGradeInflationSlashAndQuarantine(t *t
 		OntologyID: ontID,
 		MaxSats:    100,
 	}
-	res, err := buyerEng.buyerVerifyAndCommit(ctx, dr.DealID, want, "market/ops", chosen, payTxID, nil, ClaimSignal{
-		ContentKeyHex: hex.EncodeToString(revealKey[:]),
-		CiphertextHex: saleOffer.CiphertextHex,
-		ProofBundle:   pb,
-		DealReceipt:   &dr,
+	res, err := buyerEng.buyerVerifyAndCommit(ctx, buyerVerifyInput{
+		DealID:      dr.DealID,
+		Want:        want,
+		TargetShard: "market/ops",
+		Chosen:      chosen,
+		PaymentTxID: payTxID,
+		Sig: ClaimSignal{
+			ContentKeyHex: hex.EncodeToString(revealKey[:]),
+			CiphertextHex: saleOffer.CiphertextHex,
+			ProofBundle:   pb,
+			DealReceipt:   &dr,
+		},
 	})
 	if err != nil || res.FailedReason != "" {
 		t.Fatalf("buyerVerifyAndCommit unexpected failure: err=%v reason=%q", err, res.FailedReason)

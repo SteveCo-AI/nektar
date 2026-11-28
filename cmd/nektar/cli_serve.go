@@ -192,7 +192,7 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 	if bSinkErr != nil {
 		log.Printf("encrypted backup sink misconfigured (disabled): %v", bSinkErr)
 	}
-	backupMgr := backup.NewManager(backup.Config{
+	backupMgr := backup.NewManager(backup.Config{ //nolint:contextcheck // backup.NewManager has no ctx
 		DB:       rt.mem.DB(),
 		Port:     rt.mem.Chain(),
 		DataDir:  rt.dataDir,
@@ -221,10 +221,161 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 	}
 }
 
-func cmdServeWithContext(parentCtx context.Context, args []string) error {
-	if parentCtx == nil {
-		parentCtx = context.Background()
+func acquireServeLock(opts serveOptions) (func(), error) {
+	if opts.ephemeral {
+		return func() {}, nil
 	}
+	effectiveNet := opts.netName
+	if effectiveNet == "" {
+		effectiveNet = envOr("NEKTAR_NETWORK", "testnet")
+	}
+	lockDir := opts.dataDir
+	if lockDir == "" {
+		lockDir = defaultDataDirForNetwork(effectiveNet)
+	}
+	return acquireInstanceLock(lockDir, opts.addr)
+}
+
+func registerServeDaemonInfo(rt *runtimeBundle, actualPort int, actualURL, apiTok string) func() {
+	dInfo := server.DaemonInfo{
+		PID:       os.Getpid(),
+		Port:      actualPort,
+		URL:       actualURL,
+		Network:   rt.mem.Chain().Network(),
+		DataDir:   rt.dataDir,
+		AuthToken: apiTok,
+		StartedAt: time.Now().Unix(),
+	}
+	if err := server.WriteDaemonInfo(rt.dataDir, dInfo); err != nil {
+		log.Printf("serve: write daemon.json warning: %v", err)
+	}
+	if err := server.WriteActiveDaemonPointer("", rt.dataDir, dInfo); err != nil {
+		log.Printf("serve: write active-daemon.json warning: %v", err)
+	}
+	return func() { server.RemoveDaemonInfo(rt.dataDir) }
+}
+
+type serveRunState struct {
+	opts           serveOptions
+	rt             *runtimeBundle
+	hubNode        *hub.Node
+	liqState       *hub.LiquidityState
+	upstreamSpines []string
+	watchdog       *autonomy.Watchdog
+	backupMgr      *backup.Manager
+	wfClient       *market.WorkflowClient
+	appRef         *atomic.Pointer[server.App]
+	isTxSettled    func(string) bool
+	localBase      string
+	pubURL         string
+	apiTok         string
+	opTok          string
+	genTokens      bool
+	bootStart      time.Time
+	bgCtx          context.Context
+	postBootWG     *sync.WaitGroup
+	stop           context.CancelFunc
+}
+
+func runServeServer(ctx context.Context, st serveRunState) error {
+	broker := market.NewBroker(st.rt.mem, st.rt.mkt, st.rt.disc, market.BrokerConfig{ //nolint:contextcheck // market.NewBroker has no context parameter
+		PublicURL:  st.pubURL,
+		BboxOffice: envOr("NEKTAR_BBOX_OFFICE", "default"),
+		Handle:     os.Getenv("NEKTAR_HANDLE"),
+		IsHub:      st.opts.withHub,
+		Hub:        st.hubNode,
+		Matcher:    buildJevMatcherFromEnv(st.rt.mem.Chain().Network()),
+		Watchdog:   st.watchdog,
+		OnStateChange: func(ev string, _ any) {
+			if a := st.appRef.Load(); a != nil {
+				a.BroadcastDashboardEvent(ev)
+			}
+		},
+	})
+	defer broker.Stop() //nolint:contextcheck // broker.Stop has no context parameter
+	if st.liqState != nil {
+		broker.SetAdvertisedPacks(st.liqState.Packs, st.liqState.BountyDomains)
+	}
+	if st.hubNode != nil {
+		defer wireEmbeddedHub(ctx, st.rt, st.hubNode, st.upstreamSpines, st.pubURL)()
+	}
+	defer startPeriodicReconciliationFloor(ctx, st.rt, st.hubNode, st.isTxSettled)()
+
+	app, err := server.NewApp(st.rt.mem, st.rt.mkt, server.Config{ //nolint:contextcheck // server.NewApp has no context parameter
+		ListenAddr:        st.opts.addr,
+		PublicURL:         st.pubURL,
+		DataDir:           st.rt.dataDir,
+		APIToken:          st.apiTok,
+		OperatorToken:     st.opTok,
+		ToolProfile:       envOr("NEKTAR_TOOL_PROFILE", "agent"),
+		ToolPrices:        parseToolPricesEnv(os.Getenv("NEKTAR_TOOL_PRICES")),
+		OpenAIUpstream:    os.Getenv("NEKTAR_OPENAI_UPSTREAM"),
+		AnthropicUpstream: os.Getenv("NEKTAR_ANTHROPIC_UPSTREAM"),
+		Hub:               st.hubNode,
+		Discovery:         st.rt.disc,
+		Broker:            broker,
+		Watchdog:          st.watchdog,
+		Backup:            st.backupMgr,
+		WorkflowClient:    st.wfClient,
+		WorkflowAdminURL:  "embedded://workflows.sqlite",
+		ExposeWalletWire:  os.Getenv("NEKTAR_EXPOSE_WALLET_WIRE") == "1",
+	})
+	if err != nil {
+		return err
+	}
+	st.appRef.Store(app)
+	defer app.Close()
+
+	defer attachWorkflowClient(ctx, st.rt, broker, app, st.wfClient, st.wfClient.IsRunning)()
+	wireChainCallbacks(ctx, st.rt, broker, st.hubNode, st.liqState)
+
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", st.opts.addr)
+	if err != nil {
+		return err
+	}
+	actualPort := ln.Addr().(*net.TCPAddr).Port
+	actualURL := fmt.Sprintf("http://127.0.0.1:%d", actualPort)
+	if st.opts.withHub && st.pubURL == st.localBase {
+		broker.SetPublicURL(actualURL)
+	}
+
+	serveErrCh, shutdownDone, cancelDrain := startServeHTTPServer(ctx, ln, app, st.hubNode)
+	defer cancelDrain()
+
+	if st.opts.withHub {
+		if _, _, jErr := st.rt.disc.JoinHost(ctx, actualURL+"/hub"); jErr != nil {
+			log.Printf("hub self-join warning: %v", jErr)
+		}
+	}
+	broker.Start(ctx)
+	defer registerServeDaemonInfo(st.rt, actualPort, actualURL, st.apiTok)()
+
+	st.postBootWG.Add(1)
+	go func() {
+		defer st.postBootWG.Done()
+		runPostBootDiscovery(st.bgCtx, st.rt, broker)
+	}()
+
+	printServeBanner(st.rt, app, bannerArgs{ //nolint:contextcheck // printServeBanner calls non-ctx BalanceSats
+		actualURL: actualURL,
+		pubURL:    st.pubURL,
+		apiTok:    st.apiTok,
+		opTok:     st.opTok,
+		withHub:   st.opts.withHub,
+		genTokens: st.genTokens,
+		bootStart: st.bootStart,
+	})
+	serveErr := <-serveErrCh
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		st.stop()
+		<-shutdownDone
+		return serveErr
+	}
+	<-shutdownDone
+	return nil
+}
+
+func cmdServeWithContext(parentCtx context.Context, args []string) error {
 	bootStart := time.Now()
 	opts, err := parseServeFlags(args)
 	if err != nil {
@@ -234,21 +385,11 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 	ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	effectiveNet := opts.netName
-	if effectiveNet == "" {
-		effectiveNet = envOr("NEKTAR_NETWORK", "testnet")
+	releaseLock, lockErr := acquireServeLock(opts)
+	if lockErr != nil {
+		return lockErr
 	}
-	lockDir := opts.dataDir
-	if lockDir == "" {
-		lockDir = defaultDataDirForNetwork(effectiveNet)
-	}
-	if !opts.ephemeral {
-		releaseLock, lockErr := acquireInstanceLock(lockDir, opts.addr)
-		if lockErr != nil {
-			return lockErr
-		}
-		defer releaseLock()
-	}
+	defer releaseLock()
 
 	portNum, portStr := extractPort(opts.addr)
 	rt, err := openRuntime(ctx, opts.netName, opts.dataDir, portStr)
@@ -274,22 +415,19 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 		postBootWG.Wait()
 	}()
 	schedulePostBootSync(ctx, bgCtx, rt, isTxSettled, &postBootWG)
-	stopRefresher := startAnchorProofRefresher(ctx, rt.mem)
-	defer stopRefresher()
+	defer startAnchorProofRefresher(ctx, rt.mem)()
 
 	var hubNode *hub.Node
 	var liqState *hub.LiquidityState
 	var upstreamSpines []string
 	if opts.withHub {
-		hubNode, liqState, upstreamSpines, err = initEmbeddedHub(ctx, rt, opts.dataDir, opts.hubRole, opts.feePreset, opts.upstreamSpines, opts.seedBounties)
+		hubNode, liqState, upstreamSpines, err = initEmbeddedHub(ctx, rt, opts)
 		if err != nil {
 			return err
 		}
-		defer hubNode.Close()
+		defer hubNode.Close() //nolint:contextcheck // hub.Node.Close has no ctx
 	}
 
-	localBase := fmt.Sprintf("http://127.0.0.1:%d", portNum)
-	pubURL := resolveServePublicURL(opts.publicURL)
 	applyExtraDiscoveryHosts(rt, opts.hosts) //nolint:contextcheck // discovery.New has no context parameter
 
 	var appRef atomic.Pointer[server.App]
@@ -308,120 +446,27 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 	}
 	defer func() { _ = rt.mkt.CloseWorkflows() }()
 
-	broker := market.NewBroker(rt.mem, rt.mkt, rt.disc, market.BrokerConfig{ //nolint:contextcheck // market.NewBroker has no context parameter
-		PublicURL:  pubURL,
-		BboxOffice: envOr("NEKTAR_BBOX_OFFICE", "default"),
-		Handle:     os.Getenv("NEKTAR_HANDLE"),
-		IsHub:      opts.withHub,
-		Hub:        hubNode,
-		Matcher:    buildJevMatcherFromEnv(rt.mem.Chain().Network()),
-		Watchdog:   watchdog,
-		OnStateChange: func(ev string, _ any) {
-			if a := appRef.Load(); a != nil {
-				a.BroadcastDashboardEvent(ev)
-			}
-		},
+	return runServeServer(ctx, serveRunState{
+		opts:           opts,
+		rt:             rt,
+		hubNode:        hubNode,
+		liqState:       liqState,
+		upstreamSpines: upstreamSpines,
+		watchdog:       watchdog,
+		backupMgr:      backupMgr,
+		wfClient:       wfClient,
+		appRef:         &appRef,
+		isTxSettled:    isTxSettled,
+		localBase:      fmt.Sprintf("http://127.0.0.1:%d", portNum),
+		pubURL:         resolveServePublicURL(opts.publicURL),
+		apiTok:         apiTok,
+		opTok:          opTok,
+		genTokens:      genTokens,
+		bootStart:      bootStart,
+		bgCtx:          bgCtx,
+		postBootWG:     &postBootWG,
+		stop:           stop,
 	})
-	defer broker.Stop() //nolint:contextcheck // broker.Stop has no context parameter
-	if liqState != nil {
-		broker.SetAdvertisedPacks(liqState.Packs, liqState.BountyDomains)
-	}
-	if hubNode != nil {
-		stopEngineSrv := wireEmbeddedHub(ctx, rt, hubNode, upstreamSpines, pubURL)
-		defer stopEngineSrv()
-	}
-	stopReconcileFloor := startPeriodicReconciliationFloor(ctx, rt, hubNode, isTxSettled)
-	defer stopReconcileFloor()
-
-	app, err := server.NewApp(rt.mem, rt.mkt, server.Config{ //nolint:contextcheck // server.NewApp has no context parameter
-		ListenAddr:        opts.addr,
-		PublicURL:         pubURL,
-		DataDir:           rt.dataDir,
-		APIToken:          apiTok,
-		OperatorToken:     opTok,
-		ToolProfile:       envOr("NEKTAR_TOOL_PROFILE", "agent"),
-		ToolPrices:        parseToolPricesEnv(os.Getenv("NEKTAR_TOOL_PRICES")),
-		OpenAIUpstream:    os.Getenv("NEKTAR_OPENAI_UPSTREAM"),
-		AnthropicUpstream: os.Getenv("NEKTAR_ANTHROPIC_UPSTREAM"),
-		Hub:               hubNode,
-		Discovery:         rt.disc,
-		Broker:            broker,
-		Watchdog:          watchdog,
-		Backup:            backupMgr,
-		WorkflowClient:    wfClient,
-		WorkflowAdminURL:  "embedded://workflows.sqlite",
-		ExposeWalletWire:  os.Getenv("NEKTAR_EXPOSE_WALLET_WIRE") == "1",
-	})
-	if err != nil {
-		return err
-	}
-	appRef.Store(app)
-	defer app.Close()
-
-	stopWorkflowHooks := attachWorkflowClient(ctx, rt, broker, app, wfClient, "embedded://workflows.sqlite", wfClient.IsRunning)
-	defer stopWorkflowHooks()
-	wireChainCallbacks(ctx, rt, broker, hubNode, liqState)
-
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", opts.addr)
-	if err != nil {
-		return err
-	}
-	actualPort := ln.Addr().(*net.TCPAddr).Port
-	actualURL := fmt.Sprintf("http://127.0.0.1:%d", actualPort)
-	if opts.withHub && pubURL == localBase {
-		broker.SetPublicURL(actualURL)
-	}
-
-	serveErrCh, shutdownDone, cancelDrain := startServeHTTPServer(ctx, ln, app, hubNode)
-	defer cancelDrain()
-
-	if opts.withHub {
-		if _, _, jErr := rt.disc.JoinHost(ctx, actualURL+"/hub"); jErr != nil {
-			log.Printf("hub self-join warning: %v", jErr)
-		}
-	}
-	broker.Start(ctx)
-
-	dInfo := server.DaemonInfo{
-		PID:       os.Getpid(),
-		Port:      actualPort,
-		URL:       actualURL,
-		Network:   rt.mem.Chain().Network(),
-		DataDir:   rt.dataDir,
-		AuthToken: apiTok,
-		StartedAt: time.Now().Unix(),
-	}
-	if err := server.WriteDaemonInfo(rt.dataDir, dInfo); err != nil {
-		log.Printf("serve: write daemon.json warning: %v", err)
-	}
-	if err := server.WriteActiveDaemonPointer("", rt.dataDir, dInfo); err != nil {
-		log.Printf("serve: write active-daemon.json warning: %v", err)
-	}
-	defer server.RemoveDaemonInfo(rt.dataDir)
-
-	postBootWG.Add(1)
-	go func() {
-		defer postBootWG.Done()
-		runPostBootDiscovery(bgCtx, rt, broker)
-	}()
-
-	printServeBanner(rt, app, bannerArgs{
-		actualURL: actualURL,
-		pubURL:    pubURL,
-		apiTok:    apiTok,
-		opTok:     opTok,
-		withHub:   opts.withHub,
-		genTokens: genTokens,
-		bootStart: bootStart,
-	})
-	serveErr := <-serveErrCh
-	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-		stop()
-		<-shutdownDone
-		return serveErr
-	}
-	<-shutdownDone
-	return nil
 }
 
 type bannerArgs struct {

@@ -112,7 +112,15 @@ type proxyTurnMeta struct {
 	memoryHits int
 }
 
-func (a *App) prepareProxyInferenceBody(ctx context.Context, provider, subPath, shard, groundingMode string, skipRecall bool, rawBody []byte) ([]byte, string, int) {
+type proxyInferenceOpts struct {
+	provider      string
+	subPath       string
+	shard         string
+	groundingMode string
+	skipRecall    bool
+}
+
+func (a *App) prepareProxyInferenceBody(ctx context.Context, opts proxyInferenceOpts, rawBody []byte) ([]byte, string, int) {
 	if len(rawBody) == 0 {
 		return rawBody, "", 0
 	}
@@ -120,18 +128,18 @@ func (a *App) prepareProxyInferenceBody(ctx context.Context, provider, subPath, 
 	if json.Unmarshal(rawBody, &payload) != nil {
 		return rawBody, "", 0
 	}
-	userPrompt := extractProxyUserPrompt(provider, subPath, payload)
-	if skipRecall {
+	userPrompt := extractProxyUserPrompt(opts.provider, opts.subPath, payload)
+	if opts.skipRecall {
 		return rawBody, userPrompt, 0
 	}
-	memCtx, hits := a.buildPromptMemoryContext(ctx, shard, userPrompt)
+	memCtx, hits := a.buildPromptMemoryContext(ctx, opts.shard, userPrompt)
 	if memCtx == "" {
 		return rawBody, userPrompt, hits
 	}
-	if groundingMode == "strict" || groundingMode == "flag" {
+	if opts.groundingMode == "strict" || opts.groundingMode == "flag" {
 		memCtx += "\nCite [shard:seq] on every factual assertion so Nektar can verify and attach a nektarr1.* receipt.\n"
 	}
-	injectProxyMemory(provider, subPath, payload, memCtx)
+	injectProxyMemory(opts.provider, opts.subPath, payload, memCtx)
 	if updated, mErr := json.Marshal(payload); mErr == nil {
 		rawBody = updated
 	}
@@ -240,7 +248,13 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 	var userPrompt string
 	var memoryHits int
 	if isInferencePost {
-		rawBody, userPrompt, memoryHits = a.prepareProxyInferenceBody(r.Context(), provider, subPath, shard, groundingMode, skipRecall, rawBody)
+		rawBody, userPrompt, memoryHits = a.prepareProxyInferenceBody(r.Context(), proxyInferenceOpts{
+			provider:      provider,
+			subPath:       subPath,
+			shard:         shard,
+			groundingMode: groundingMode,
+			skipRecall:    skipRecall,
+		}, rawBody)
 	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(rawBody))
@@ -291,7 +305,7 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 			provider: provider, shard: shard, userPrompt: userPrompt, rawResp: rawResp,
 			isStream: isStream, captureOn: captureOn, memoryHits: memoryHits,
 		}
-		a.goBackground(func(bgCtx context.Context) {
+		a.goBackground(func(bgCtx context.Context) { //nolint:contextcheck // intentional detached post-response task bound to app lifecycle
 			a.postProxyTurn(bgCtx, turn)
 		})
 	}
@@ -324,7 +338,7 @@ func (a *App) handleProxyGroundedResponse(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(rewritten)
 	turn.rawResp = string(rewritten)
-	a.goBackground(func(bgCtx context.Context) {
+	a.goBackground(func(bgCtx context.Context) { //nolint:contextcheck // intentional detached post-response task bound to app lifecycle
 		a.postProxyTurn(bgCtx, turn)
 	})
 }
@@ -582,12 +596,8 @@ func extractProxyUsage(_ string, raw string, isStream bool) (int64, int64) {
 
 func extractStreamDeltaText(ev map[string]any) string {
 	if choices, ok := ev["choices"].([]any); ok && len(choices) > 0 {
-		if c0, ok := choices[0].(map[string]any); ok {
-			if delta, ok := c0["delta"].(map[string]any); ok {
-				if txt, ok := delta["content"].(string); ok {
-					return txt
-				}
-			}
+		if txt := extractChoiceDeltaContent(choices[0]); txt != "" {
+			return txt
 		}
 	}
 	if delta, ok := ev["delta"].(map[string]any); ok {
@@ -596,6 +606,19 @@ func extractStreamDeltaText(ev map[string]any) string {
 		}
 	}
 	return ""
+}
+
+func extractChoiceDeltaContent(choice any) string {
+	c0, ok := choice.(map[string]any)
+	if !ok {
+		return ""
+	}
+	delta, ok := c0["delta"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	txt, _ := delta["content"].(string)
+	return txt
 }
 
 func extractAssistantText(provider, raw string, isStream bool) string {

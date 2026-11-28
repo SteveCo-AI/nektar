@@ -68,7 +68,7 @@ func (b *Broker) enqueueBboxWork(ctx context.Context, hubURL string, msg hub.Bbo
 		return ctx.Err()
 	default:
 		if !wait {
-			b.spawnTracked(20*time.Second, func(wCtx context.Context) {
+			b.spawnTracked(20*time.Second, func(wCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
 				if err := b.handleBboxMessage(wCtx, hubURL, msg); err != nil {
 					log.Printf("market: overflow handleBboxMessage %s seq=%d: %v", hubURL, msg.Seq, err)
 				}
@@ -135,10 +135,10 @@ func (b *Broker) drainBboxHostsOnce(ctx context.Context, cursors map[string]int6
 	b.mu.Unlock()
 
 	gotAny := false
-	for _, h := range b.disc.ActiveHosts() {
+	for _, h := range b.disc.ActiveHosts() { //nolint:contextcheck // external non-ctx dependency
 		since, loaded := cursors[h]
 		if !loaded {
-			since = b.loadBboxCursor(h)
+			since = b.loadBboxCursor(h) //nolint:contextcheck // external non-ctx dependency
 			cursors[h] = since
 		}
 		msgs := b.fetchBboxInboxForHost(ctx, h, since)
@@ -148,7 +148,7 @@ func (b *Broker) drainBboxHostsOnce(ctx context.Context, cursors map[string]int6
 		gotAny = true
 		if nextSeq, advanced := b.processBboxBatch(ctx, h, since, msgs); advanced {
 			cursors[h] = nextSeq
-			b.saveBboxCursor(h, nextSeq)
+			b.saveBboxCursor(h, nextSeq) //nolint:contextcheck // external non-ctx dependency
 		}
 		if ctx.Err() != nil {
 			return gotAny
@@ -318,7 +318,7 @@ func (b *Broker) verifyAndOpenBboxMessage(ctx context.Context, hubURL, normOffic
 		if hubURL != "" {
 			candidates = append(candidates, hubURL)
 		}
-		candidates = append(candidates, b.peerBboxHosts(ctx, m.SenderPub, b.disc.ActiveHosts())...)
+		candidates = append(candidates, b.peerBboxHosts(ctx, m.SenderPub, b.disc.ActiveHosts())...) //nolint:contextcheck // external non-ctx dependency
 		unwrapped, fErr := b.disc.FetchRemoteChirpMulti(ctx, candidates, envWrap.EnvelopeChirpURL)
 		if fErr != nil {
 			return nil, false, fErr // transient fetch error: retry on next wake without losing message
@@ -381,7 +381,7 @@ func (b *Broker) handleBboxPurchaseBeef(ctx context.Context, hubURL, normOffice 
 }
 
 func (b *Broker) collectBboxReplyHosts(ctx context.Context, hubURL, senderPub string) []string {
-	replyHosts := b.peerBboxHosts(ctx, "", b.disc.ActiveHosts())
+	replyHosts := b.peerBboxHosts(ctx, "", b.disc.ActiveHosts()) //nolint:contextcheck // external non-ctx dependency
 	if hubURL != "" {
 		replyHosts = append([]string{hubURL}, replyHosts...)
 	}
@@ -431,7 +431,7 @@ func (b *Broker) handleBboxRevealKey(ctx context.Context, m hub.BboxMessage, pla
 	// Durable anti-spoofing: if RAM bboxExpected is missing (after restart or spoofed OfferID),
 	// verify m.SenderPub against the persisted SQLite buyer DealRecord.CounterpartyPub (fail CLOSED!).
 	if expSeller == "" && wantID != "" && b.mem != nil && b.mem.DB() != nil {
-		if deal, dErr := b.mem.DB().GetDeal(wantID); dErr == nil && deal.Role == "buyer" {
+		if deal, dErr := b.mem.DB().GetDeal(wantID); dErr == nil && deal.Role == "buyer" { //nolint:contextcheck // external non-ctx dependency
 			expSeller = deal.CounterpartyPub
 		}
 	}

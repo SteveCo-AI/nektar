@@ -51,39 +51,45 @@ type FragmentRecord struct {
 	Distilled      bool   `json:"distilled,omitempty"`
 	OntologyID     string `json:"ontologyId,omitempty"`
 	TriplesJSON    []byte `json:"triplesJson,omitempty"`
+	ZKLeaf         string `json:"zkLeaf,omitempty"`
+	ZKIndex        int    `json:"zkIndex,omitempty"`
 }
 
 // BatchAnchor tracks one closed & anchored batch for a shard.
 type BatchAnchor struct {
-	Shard       string `json:"shard"`
-	ShardID     string `json:"shardId"`
-	N           int64  `json:"n"`
-	Size        int    `json:"size"`
-	RootHex     string `json:"R"`
-	ChainedHex  string `json:"Rp"`
-	StateHash   string `json:"stateHash,omitempty"`
-	MmrRoot     string `json:"mmrRoot,omitempty"`
-	TxID        string `json:"txid"`
-	Beef        []byte `json:"beef,omitempty"`
-	Settled     bool   `json:"settled"`
-	BlockHeight int64  `json:"blockHeight"`
-	CreatedAt   int64  `json:"createdAt"`
+	Shard         string `json:"shard"`
+	ShardID       string `json:"shardId"`
+	N             int64  `json:"n"`
+	Size          int    `json:"size"`
+	RootHex       string `json:"R"`
+	ChainedHex    string `json:"Rp"`
+	StateHash     string `json:"stateHash,omitempty"`
+	MmrRoot       string `json:"mmrRoot,omitempty"`
+	ZKRoot        string `json:"zkRoot,omitempty"`
+	BatchMetaJSON []byte `json:"batchMetaJson,omitempty"`
+	TxID          string `json:"txid"`
+	Beef          []byte `json:"beef,omitempty"`
+	Settled       bool   `json:"settled"`
+	BlockHeight   int64  `json:"blockHeight"`
+	CreatedAt     int64  `json:"createdAt"`
 }
 
 // PendingAnchor tracks an in-flight shard anchor batch persisted BEFORE broadcast
 // so a crash between broadcast and RecordBatchAnchor is recoverable on restart.
 type PendingAnchor struct {
-	Shard      string  `json:"shard"`
-	N          int64   `json:"n"`
-	Kind       string  `json:"kind,omitempty"` // "append" (default) | "rotate"
-	Seqs       []int64 `json:"seqs"`
-	RootHex    string  `json:"R"`
-	ChainedHex string  `json:"Rp"`
-	StateHash  string  `json:"stateHash,omitempty"`
-	MmrRoot    string  `json:"mmrRoot,omitempty"`
-	TxID       string  `json:"txid,omitempty"`
-	Beef       []byte  `json:"beef,omitempty"`
-	CreatedAt  int64   `json:"createdAt"`
+	Shard         string  `json:"shard"`
+	N             int64   `json:"n"`
+	Kind          string  `json:"kind,omitempty"` // "append" (default) | "rotate"
+	Seqs          []int64 `json:"seqs"`
+	RootHex       string  `json:"R"`
+	ChainedHex    string  `json:"Rp"`
+	StateHash     string  `json:"stateHash,omitempty"`
+	MmrRoot       string  `json:"mmrRoot,omitempty"`
+	ZKRoot        string  `json:"zkRoot,omitempty"`
+	BatchMetaJSON []byte  `json:"batchMetaJson,omitempty"`
+	TxID          string  `json:"txid,omitempty"`
+	Beef          []byte  `json:"beef,omitempty"`
+	CreatedAt     int64   `json:"createdAt"`
 }
 
 // ReceiptRecord indexes one committed nektarr1.* receipt by hash.
@@ -210,8 +216,7 @@ func (d *DB) rdb() (*sql.DB, func()) {
 // Conn returns the underlying *sql.DB handle (for diagnostics and tamper-detection tests).
 func (d *DB) Conn() *sql.DB { return d.sql }
 
-func (d *DB) migrate() error {
-	const schema = `
+const coreDBSchema = `
 CREATE TABLE IF NOT EXISTS fragments (
 	shard          TEXT NOT NULL,
 	seq            INTEGER NOT NULL,
@@ -302,7 +307,9 @@ CREATE TABLE IF NOT EXISTS kv (
 	value BLOB NOT NULL
 );
 `
-	_, err := d.sql.ExecContext(context.Background(), schema)
+
+func (d *DB) migrate() error {
+	_, err := d.sql.ExecContext(context.Background(), coreDBSchema)
 	if err != nil {
 		return err
 	}
@@ -328,6 +335,9 @@ CREATE TABLE IF NOT EXISTS kv (
 		return err
 	}
 	if err := d.migrateMemRepo(); err != nil {
+		return err
+	}
+	if err := d.migrateZK(); err != nil {
 		return err
 	}
 	return d.migrateMarket()

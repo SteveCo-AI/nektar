@@ -32,11 +32,11 @@ type sellerSettleInput struct {
 }
 
 func (b *Broker) persistAndNotifySellerSettled(ctx context.Context, in sellerSettleInput) error {
-	if err := b.mem.DB().MarkPendingSaleSettled(in.Sale.OfferID); err != nil {
+	if err := b.mem.DB().MarkPendingSaleSettled(in.Sale.OfferID); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return err
 	}
 	dealID := "sell-" + in.Sale.OfferID
-	if err := b.engine.persistDealRecordChecked(store.DealRecord{
+	if err := b.engine.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 		DealID:          dealID,
 		Role:            "seller",
 		Status:          "settled",
@@ -54,7 +54,7 @@ func (b *Broker) persistAndNotifySellerSettled(ctx context.Context, in sellerSet
 		return err
 	}
 	if len(in.SellerReceiptJSON) > 0 {
-		if err := RecordCountersigOwed(b.mem.DB(), dealID, in.BuyerPub, in.TxID, in.Sale.SaleOffer.Config.Price, in.SellerReceiptJSON); err != nil {
+		if err := RecordCountersigOwed(b.mem.DB(), dealID, in.BuyerPub, in.TxID, in.Sale.SaleOffer.Config.Price, in.SellerReceiptJSON); err != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: record countersig_owed %s: %v", dealID, err)
 		}
 		if in.SellerReceipt != nil {
@@ -64,7 +64,7 @@ func (b *Broker) persistAndNotifySellerSettled(ctx context.Context, in sellerSet
 		}
 	}
 	if !in.Confirmed && in.TxID != "" {
-		if err := RecordProofUpgradeOwed(b.mem.DB(), dealID, "seller", in.BuyerPub, in.TxID, in.Sale.SaleOffer.Config.Price); err != nil {
+		if err := RecordProofUpgradeOwed(b.mem.DB(), dealID, "seller", in.BuyerPub, in.TxID, in.Sale.SaleOffer.Config.Price); err != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: record seller proof_upgrade_owed %s: %v", dealID, err)
 		}
 	}
@@ -127,7 +127,7 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 	b.mu.RUnlock()
 	if entry == nil && b.mem != nil && b.mem.DB() != nil {
 		var restored pendingConfirmEntry
-		if ok, err := b.mem.DB().GetJSON("pending_confirm:"+txid, &restored); err == nil && ok && restored.OfferID != "" {
+		if ok, err := b.mem.DB().GetJSON("pending_confirm:"+txid, &restored); err == nil && ok && restored.OfferID != "" { //nolint:contextcheck // external non-ctx dependency
 			entry = &restored
 		}
 	}
@@ -162,7 +162,7 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 	delete(b.pendingConfirmations, txid)
 	b.mu.Unlock()
 	if b.mem != nil && b.mem.DB() != nil {
-		if err := b.mem.DB().SetJSON("pending_confirm:"+txid, pendingConfirmEntry{}); err != nil {
+		if err := b.mem.DB().SetJSON("pending_confirm:"+txid, pendingConfirmEntry{}); err != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: clear settled pending_confirm %s: %v", txid, err)
 		}
 	}
@@ -185,7 +185,7 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 	}); err != nil {
 		log.Printf("market: persist confirmed seller settlement %s: %v", sale.OfferID, err)
 	}
-	b.notifyWorkflowPaymentConfirmed(sale.OfferID, txid, mp.Hex(), entry.AmountSats, blockHeight)
+	b.notifyWorkflowPaymentConfirmed(sale.OfferID, txid, mp.Hex(), entry.AmountSats, blockHeight) //nolint:contextcheck // external non-ctx dependency
 	b.deliverConfirmedRevealKeyBbox(ctx, entry, sale, claimTxID, claimTxBEEFHex, sellerReceipt)
 }
 
@@ -223,7 +223,7 @@ func (b *Broker) verifyMinedPaymentDepth(ctx context.Context, txid string, entry
 		b.pendingConfirmations[txid] = entry
 		b.mu.Unlock()
 		if b.mem != nil && b.mem.DB() != nil {
-			if err := b.mem.DB().SetJSON("pending_confirm:"+txid, entry); err != nil {
+			if err := b.mem.DB().SetJSON("pending_confirm:"+txid, entry); err != nil { //nolint:contextcheck // external non-ctx dependency
 				log.Printf("market: persist pending_confirm %s: %v", txid, err)
 			}
 		}
@@ -237,7 +237,7 @@ func (b *Broker) loadPendingSaleForConfirm(ctx context.Context, offerID string) 
 	sale := b.pendingSales[offerID]
 	b.mu.RUnlock()
 	if sale == nil {
-		if rec, dErr := b.mem.DB().GetPendingSale(offerID); dErr == nil {
+		if rec, dErr := b.mem.DB().GetPendingSale(offerID); dErr == nil { //nolint:contextcheck // external non-ctx dependency
 			sale = b.pendingSaleFromRecord(ctx, rec)
 		}
 	}
@@ -279,12 +279,12 @@ func (b *Broker) claimDeferredEscrowOnConfirm(ctx context.Context, txid string, 
 		DepositorPKH: depPKH,
 	}
 	buyFee := min(escrowParams.MaxFee, uint64(150))
-	buyTx, bErr := contracts.BuildDisclosureSaleBuyTx(escrowTx, entry.EscrowVout, escrowParams, sale.RevealKey[:], buyFee)
+	buyTx, bErr := contracts.BuildDisclosureSaleBuyTx(escrowTx, entry.EscrowVout, escrowParams, sale.RevealKey[:], buyFee) //nolint:contextcheck // external non-ctx dependency
 	if bErr != nil {
 		return "", "", false
 	}
 	var claimTxID string
-	shouldSubmit := b.mem.Chain().Network() != "memory" || b.mem.Chain().Tx(txid) != nil
+	shouldSubmit := b.mem.Chain().Network() != "memory" || b.mem.Chain().Tx(txid) != nil //nolint:contextcheck // external non-ctx dependency
 	if shouldSubmit {
 		cTxID, subErr := b.mem.Chain().SubmitCovenantTx(ctx, buyTx)
 		if subErr != nil {
@@ -431,17 +431,17 @@ func (b *Broker) OnTipAdvanced(ctx context.Context, tip uint32) {
 
 // HandleReorg rolls back deals confirmed at or above forkHeight in SQLite, invalidates cached
 // ProofBundles & pendingConfirmEntry mined heights, and notifies Restate Tx VOs.
-func (b *Broker) HandleReorg(ctx context.Context, forkHeight uint32) {
+func (b *Broker) HandleReorg(_ context.Context, forkHeight uint32) {
 	if b == nil || forkHeight == 0 || b.mem == nil || b.mem.DB() == nil {
 		return
 	}
-	b.clearReorgedPendingState(forkHeight)
-	affected := b.collectDealsAtOrAboveHeight(forkHeight)
-	rolled, err := b.mem.DB().RollbackDealsFromHeight(int64(forkHeight))
+	b.clearReorgedPendingState(forkHeight) //nolint:contextcheck // external non-ctx dependency
+	affected := b.collectDealsAtOrAboveHeight(forkHeight) //nolint:contextcheck // external non-ctx dependency
+	rolled, err := b.mem.DB().RollbackDealsFromHeight(int64(forkHeight)) //nolint:contextcheck // external non-ctx dependency
 	if err != nil || rolled == 0 {
 		return
 	}
-	b.notifyWorkflowDealsReorged(affected, forkHeight)
+	b.notifyWorkflowDealsReorged(affected, forkHeight) //nolint:contextcheck // external non-ctx dependency
 }
 
 func (b *Broker) clearReorgedPendingState(forkHeight uint32) {

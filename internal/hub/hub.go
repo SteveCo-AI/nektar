@@ -167,80 +167,20 @@ func NewNode(cfg Config) (*Node, error) {
 	if getenv == nil {
 		getenv = func(string) string { return "" }
 	}
-	st, err := OpenStore(cfg.DBPath)
+	st, err := openHubStore(cfg, getenv)
 	if err != nil {
 		return nil, err
 	}
-	if cfg.FastStore != nil {
-		st.SetFastStore(cfg.FastStore, false)
-	} else if cfg.EnableFastStore || getenv("NEKTAR_FAST_HUB") == "1" {
-		var fsDir string
-		if cfg.DBPath != "" && cfg.DBPath != ":memory:" {
-			fsDir = filepath.Join(filepath.Dir(cfg.DBPath), "hub.pebble")
-		}
-		if fs, fErr := faststore.Open(faststore.Options{
-			Dir:        fsDir,
-			InMemory:   fsDir == "",
-			SyncWrites: fsDir != "",
-		}); fErr == nil {
-			st.SetFastStore(fs, true)
-		}
+	fees, prefixSecret, err := resolveHubFeesAndSecret(cfg, getenv, st)
+	if err != nil {
+		_ = st.Close()
+		return nil, err
 	}
 	maxPerMin := cfg.MaxAdmitsPerMin
 	if maxPerMin <= 0 {
 		maxPerMin = 60_000
 	}
-	fees := cfg.Fees
-	if !fees.HasAnyFees() && fees.Role == "" && fees.Preset == "" && len(fees.SpinePeerPubs) == 0 {
-		fees = LoadFeeSchedule(getenv)
-	}
-	fees.Normalize()
-	if fees.HasAnyFees() && cfg.FeeCollector == nil {
-		_ = st.Close()
-		return nil, errors.New("hub: FeeCollector wallet is required when hub fee schedule has non-zero prices")
-	}
-	prefixSecret := append([]byte(nil), cfg.PrefixSecret...)
-	if len(prefixSecret) < 16 {
-		sec, sErr := st.GetOrCreateKV("hub_prefix_secret", func() ([]byte, error) {
-			b := make([]byte, 32)
-			if _, rErr := crand.Read(b); rErr != nil {
-				return nil, rErr
-			}
-			return b, nil
-		})
-		if sErr != nil {
-			_ = st.Close()
-			return nil, fmt.Errorf("hub: init prefix secret: %w", sErr)
-		}
-		prefixSecret = sec
-	}
-	spinePeers := make(map[string]bool, len(fees.SpinePeerPubs))
-	for _, sp := range fees.SpinePeerPubs {
-		if sp = strings.ToLower(strings.TrimSpace(sp)); sp != "" {
-			spinePeers[sp] = true
-		}
-	}
-	var upSpines []string
-	seenSpine := make(map[string]bool)
-	for _, u := range cfg.UpstreamSpines {
-		if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" && !seenSpine[u] {
-			seenSpine[u] = true
-			upSpines = append(upSpines, u)
-		}
-	}
-	tMode := cfg.TransportMode
-	if tMode == "" {
-		switch strings.ToLower(strings.TrimSpace(getenv("NEKTAR_HUB_TRANSPORT"))) {
-		case "plane":
-			tMode = TransportPlane
-		case "unicast":
-			tMode = TransportUnicast
-		default:
-			tMode = TransportRelay
-		}
-	}
-	propOff := cfg.PropagationOff || strings.EqualFold(strings.TrimSpace(getenv("NEKTAR_HUB_PROPAGATION")), "off") || tMode == TransportPlane || tMode == TransportUnicast
-
+	tMode, propOff := resolveHubTransport(cfg, getenv)
 	demandUp := cfg.DemandDrivenUpstream || strings.EqualFold(strings.TrimSpace(getenv("NEKTAR_HUB_DEMAND_UPSTREAM")), "1")
 
 	n := &Node{
@@ -270,8 +210,8 @@ func NewNode(cfg Config) (*Node, error) {
 		fees:                 fees,
 		feeCollector:         cfg.FeeCollector,
 		prefixSecret:         prefixSecret,
-		spinePeers:           spinePeers,
-		upstreamSpines:       upSpines,
+		spinePeers:           normalizeSpinePeerSet(fees.SpinePeerPubs),
+		upstreamSpines:       dedupeUpstreamSpines(cfg.UpstreamSpines),
 		upstreamSubmitter:    cfg.UpstreamSubmitter,
 		upstreamSem:          make(chan struct{}, 64),
 		egressAuthSigner:     cfg.EgressAuthSigner,
@@ -300,27 +240,11 @@ func NewNode(cfg Config) (*Node, error) {
 	if err := n.initOverlayEngine(context.Background(), cfg.DBPath); err != nil {
 		return cleanupFail(err)
 	}
-
-	isDisk := cfg.DBPath != "" && cfg.DBPath != ":memory:"
-	var stateBaseDir string
-	if isDisk {
-		absDB, aErr := filepath.Abs(cfg.DBPath)
-		if aErr != nil {
-			return cleanupFail(aErr)
-		}
-		stateBaseDir = filepath.Join(filepath.Dir(absDB), strings.TrimSuffix(filepath.Base(absDB), filepath.Ext(absDB))+"_modules")
+	isDisk, stateBaseDir, err := initHubStateDir(cfg.DBPath)
+	if err != nil {
+		return cleanupFail(err)
 	}
-
-	var objStore bstack.ObjectStore
-	if isDisk {
-		if fos, oErr := bstack.NewFileObjectStore(stateBaseDir); oErr == nil {
-			objStore = fos
-		}
-	}
-	if objStore == nil {
-		objStore = bstack.NewMemoryObjectStore()
-	}
-	n.objects = objStore
+	n.objects = openHubObjectStore(isDisk, stateBaseDir)
 
 	if err := n.mountHubModules(cfg, getenv, net, isDisk, stateBaseDir); err != nil {
 		return cleanupFail(err)
@@ -347,6 +271,116 @@ func NewNode(cfg Config) (*Node, error) {
 	}()
 
 	return n, nil
+}
+
+func openHubStore(cfg Config, getenv func(string) string) (*Store, error) {
+	st, err := OpenStore(cfg.DBPath)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.FastStore != nil {
+		st.SetFastStore(cfg.FastStore, false)
+		return st, nil
+	}
+	if cfg.EnableFastStore || getenv("NEKTAR_FAST_HUB") == "1" {
+		var fsDir string
+		if cfg.DBPath != "" && cfg.DBPath != ":memory:" {
+			fsDir = filepath.Join(filepath.Dir(cfg.DBPath), "hub.pebble")
+		}
+		if fs, fErr := faststore.Open(faststore.Options{
+			Dir:        fsDir,
+			InMemory:   fsDir == "",
+			SyncWrites: fsDir != "",
+		}); fErr == nil {
+			st.SetFastStore(fs, true)
+		}
+	}
+	return st, nil
+}
+
+func resolveHubFeesAndSecret(cfg Config, getenv func(string) string, st *Store) (FeeSchedule, []byte, error) {
+	fees := cfg.Fees
+	if !fees.HasAnyFees() && fees.Role == "" && fees.Preset == "" && len(fees.SpinePeerPubs) == 0 {
+		fees = LoadFeeSchedule(getenv)
+	}
+	fees.Normalize()
+	if fees.HasAnyFees() && cfg.FeeCollector == nil {
+		return FeeSchedule{}, nil, errors.New("hub: FeeCollector wallet is required when hub fee schedule has non-zero prices")
+	}
+	prefixSecret := append([]byte(nil), cfg.PrefixSecret...)
+	if len(prefixSecret) < 16 {
+		sec, sErr := st.GetOrCreateKV("hub_prefix_secret", func() ([]byte, error) {
+			b := make([]byte, 32)
+			if _, rErr := crand.Read(b); rErr != nil {
+				return nil, rErr
+			}
+			return b, nil
+		})
+		if sErr != nil {
+			return FeeSchedule{}, nil, fmt.Errorf("hub: init prefix secret: %w", sErr)
+		}
+		prefixSecret = sec
+	}
+	return fees, prefixSecret, nil
+}
+
+func resolveHubTransport(cfg Config, getenv func(string) string) (TransportMode, bool) {
+	tMode := cfg.TransportMode
+	if tMode == "" {
+		switch strings.ToLower(strings.TrimSpace(getenv("NEKTAR_HUB_TRANSPORT"))) {
+		case "plane":
+			tMode = TransportPlane
+		case "unicast":
+			tMode = TransportUnicast
+		default:
+			tMode = TransportRelay
+		}
+	}
+	propOff := cfg.PropagationOff || strings.EqualFold(strings.TrimSpace(getenv("NEKTAR_HUB_PROPAGATION")), "off") || tMode == TransportPlane || tMode == TransportUnicast
+	return tMode, propOff
+}
+
+func normalizeSpinePeerSet(pubs []string) map[string]bool {
+	out := make(map[string]bool, len(pubs))
+	for _, sp := range pubs {
+		if sp = strings.ToLower(strings.TrimSpace(sp)); sp != "" {
+			out[sp] = true
+		}
+	}
+	return out
+}
+
+func dedupeUpstreamSpines(spines []string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, u := range spines {
+		if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" && !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+func initHubStateDir(dbPath string) (bool, string, error) {
+	isDisk := dbPath != "" && dbPath != ":memory:"
+	if !isDisk {
+		return false, "", nil
+	}
+	absDB, err := filepath.Abs(dbPath)
+	if err != nil {
+		return false, "", err
+	}
+	return true, filepath.Join(filepath.Dir(absDB), strings.TrimSuffix(filepath.Base(absDB), filepath.Ext(absDB))+"_modules"), nil
+}
+
+func openHubObjectStore(isDisk bool, stateBaseDir string) bstack.ObjectStore {
+	if isDisk {
+		if fos, oErr := bstack.NewFileObjectStore(stateBaseDir); oErr == nil {
+			return fos
+		}
+	}
+	return bstack.NewMemoryObjectStore()
 }
 
 func (n *Node) mountHubModules(cfg Config, getenv func(string) string, net string, isDisk bool, stateBaseDir string) error {

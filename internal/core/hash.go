@@ -22,6 +22,7 @@ var (
 	TagTombstoneV1        = []byte("nektar:tombstone:v1")
 	TagRPrime             = []byte("nektar:rprime:v1")
 	TagBatchMeta          = []byte("nektar:batch-meta:v1")
+	TagBatchMetaV2        = []byte("nektar:batch-meta:v2")
 	TagStateQ             = []byte("nektar:state-q:v1")
 	TagTransitionV1       = []byte("nektar:transition:v1")
 	TagMMRNode            = []byte("nektar:mmr:node:v1")
@@ -39,6 +40,7 @@ var (
 	TagMarketPurchaseV1   = []byte("nektar:market:purchase:v1")
 	TagFeedAuthV1         = []byte("nektar:feed-auth:v1")
 	TagSaleOfferV2        = []byte("nektar:sale-offer:v2")
+	TagSaleOfferV3        = []byte("nektar:sale-offer:v3")
 	TagDealReceiptV1      = []byte("nektar:deal-receipt:v1")
 	TagCapsuleTrailerV1   = []byte("nektar:capsule:trailer:v1")
 	TagCapsuleAEADV1      = []byte("nektar:capsule:aead:v1")
@@ -139,6 +141,12 @@ func pad32(b []byte) []byte {
 // active Cedar policy commitment, and active ontology shard head at anchor time.
 func ComputeBatchMetaHash(treeHash, policyHash, ontologyHash []byte) []byte {
 	return DSHA256(Concat(TagBatchMeta, pad32(treeHash), pad32(policyHash), pad32(ontologyHash)))
+}
+
+// ComputeBatchMetaHashV2 extends ComputeBatchMetaHash with the 32-byte BN254 Poseidon2 ZKTree root
+// so zkRoot is consensus-enforced inside NektarAnchor.StateHash with zero covenant redeploy.
+func ComputeBatchMetaHashV2(treeHash, policyHash, ontologyHash, zkRoot []byte) []byte {
+	return DSHA256(Concat(TagBatchMetaV2, pad32(treeHash), pad32(policyHash), pad32(ontologyHash), pad32(zkRoot)))
 }
 
 // ChainStateQ computes the consensus-enforced NektarAnchor Merkle Automaton state hash:

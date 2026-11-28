@@ -141,7 +141,7 @@ func (a *App) handleDockProbe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (a *App) attachDockProbeReceipt(ctx context.Context, cc CallerContext, first memory.RecalledItem, out map[string]any) {
+func (a *App) attachDockProbeReceipt(ctx context.Context, cc CallerContext, first memory.RecalledFragment, out map[string]any) {
 	snippet := strings.TrimSpace(first.Text)
 	if len(snippet) > 90 {
 		snippet = snippet[:90]
@@ -300,7 +300,7 @@ func (a *App) handleHubsConnectAll(w http.ResponseWriter, r *http.Request) {
 	}
 	connected, skipped, hubs := a.disc.ConnectAllReachable(r.Context())
 	if len(connected) > 0 {
-		a.goBackground(func(parentCtx context.Context) {
+		a.goBackground(func(parentCtx context.Context) { //nolint:contextcheck // intentional detached background task bound to app lifecycle
 			bgCtx, cancel := context.WithTimeout(parentCtx, 8*time.Second)
 			defer cancel()
 			_, _ = a.disc.DiscoverPeers(bgCtx, connected)

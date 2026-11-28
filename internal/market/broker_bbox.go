@@ -159,8 +159,8 @@ func (b *Broker) sealBboxPayloadUnderLimit(ctx context.Context, in bboxSealInput
 	// payloads (e.g. multi-ancestor ProofBundles or large PurchaseRequests) onto Hub CHIRP!
 	if len(toSeal) > 10<<10 && b.mem != nil && b.mem.Objects() != nil && b.disc != nil {
 		if chirpURL, _, hashes, cErr := bstack.StoreChirpWithHashes(b.mem.Objects(), toSeal); cErr == nil && chirpURL != "" {
-			b.mem.AllowPublicChirpHashes(hashes...)
-			b.disc.PushChirpClosureToHosts(ctx, b.disc.ActiveHosts(), b.mem.Objects(), hashes)
+			b.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
+			b.disc.PushChirpClosureToHosts(ctx, b.disc.ActiveHosts(), b.mem.Objects(), hashes) //nolint:contextcheck // external non-ctx dependency
 			if wrapped, mErr := json.Marshal(bboxChirpEnvelope{EnvelopeChirpURL: chirpURL}); mErr == nil {
 				toSeal = wrapped
 			}

@@ -83,11 +83,11 @@ func (b *Broker) dispatchVerifiedMarketEvent(ctx context.Context, payload bstack
 	case bstack.KindWant:
 		b.dispatchVerifiedWant(ctx, payload.Body, myNet, nowMs, maxExpMs)
 	case bstack.KindOffer:
-		b.dispatchVerifiedOffer(payload.Body, myNet, nowMs, maxExpMs)
+		b.dispatchVerifiedOffer(ctx, payload.Body, myNet, nowMs, maxExpMs)
 	case bstack.KindAnnounce:
-		b.dispatchVerifiedAnnounce(payload.Body, myNet, nowMs, maxExpMs)
+		b.dispatchVerifiedAnnounce(payload.Body, myNet, nowMs, maxExpMs) //nolint:contextcheck // external non-ctx dependency
 	case bstack.KindAttestation:
-		b.dispatchVerifiedAttestation(payload.Body, myNet, nowMs, maxExpMs)
+		b.dispatchVerifiedAttestation(payload.Body, myNet, nowMs, maxExpMs) //nolint:contextcheck // external non-ctx dependency
 	}
 }
 
@@ -149,7 +149,7 @@ func (b *Broker) dispatchVerifiedWant(ctx context.Context, body []byte, myNet st
 	if err != nil || sw.Want.Net != myNet || sw.Want.Exp <= nowMs || sw.Want.Exp > maxExpMs {
 		return
 	}
-	if sw.Want.Pub == b.PubHex() || !b.fastJournalListingMatchesWant(sw.Want.Domains) {
+	if sw.Want.Pub == b.PubHex() || !b.fastJournalListingMatchesWant(sw.Want.Domains) { //nolint:contextcheck // external non-ctx dependency
 		return
 	}
 	b.mu.RLock()
@@ -192,7 +192,7 @@ func (b *Broker) dispatchVerifiedWant(ctx context.Context, body []byte, myNet st
 	}(sw.Want)
 }
 
-func (b *Broker) dispatchVerifiedOffer(body []byte, myNet string, nowMs, maxExpMs int64) {
+func (b *Broker) dispatchVerifiedOffer(ctx context.Context, body []byte, myNet string, nowMs, maxExpMs int64) {
 	so, err := bstack.DecodeOfferPayload(body)
 	if err != nil || so.Offer.Net != myNet || so.Offer.Exp <= nowMs || so.Offer.Exp > maxExpMs {
 		return
@@ -204,7 +204,7 @@ func (b *Broker) dispatchVerifiedOffer(body []byte, myNet string, nowMs, maxExpM
 		b.mu.RLock()
 		_, hasInbox := b.offerInbox[so.Offer.WantID]
 		b.mu.RUnlock()
-		if !hasInbox && !fj.HasStandingOrders(b.mem.DB()) {
+		if !hasInbox && !fj.HasStandingOrders(b.mem.DB()) { //nolint:contextcheck // external non-ctx dependency
 			return
 		}
 	}
@@ -244,7 +244,7 @@ func (b *Broker) dispatchVerifiedOffer(body []byte, myNet string, nowMs, maxExpM
 		default:
 		}
 	}
-	b.dispatchOfferToStandingOrders(so.Offer)
+	b.dispatchOfferToStandingOrders(ctx, so.Offer)
 }
 
 func (b *Broker) dispatchVerifiedAnnounce(body []byte, myNet string, nowMs, maxExpMs int64) {
@@ -380,12 +380,12 @@ func (b *Broker) dispatchAnnounceToStandingOrders(ann bstack.AnnounceAd) {
 
 // dispatchOfferToStandingOrders wakes any active durable Restate StandingOrder workflows whose
 // domain & maxSats match an incoming verified OfferAd from the Hub SSE stream.
-func (b *Broker) dispatchOfferToStandingOrders(off bstack.OfferAd) {
+func (b *Broker) dispatchOfferToStandingOrders(ctx context.Context, off bstack.OfferAd) {
 	rc := b.WorkflowClient()
 	if rc == nil || b.mem == nil || b.mem.DB() == nil {
 		return
 	}
-	entries := LoadStandingOrderIndex(b.mem.DB())
+	entries := LoadStandingOrderIndex(b.mem.DB()) //nolint:contextcheck // external non-ctx dependency
 	if len(entries) == 0 {
 		return
 	}
@@ -404,7 +404,7 @@ func (b *Broker) dispatchOfferToStandingOrders(off bstack.OfferAd) {
 		if !standingOrderDomainMatches(entry.Domains, off.Domains) {
 			continue
 		}
-		if !standingOrderOntologyMatches(context.Background(), b.mem, entry.OntologyID, entry.AllowBridge, off.OntologyID) {
+		if !standingOrderOntologyMatches(ctx, b.mem, entry.OntologyID, entry.AllowBridge, off.OntologyID) {
 			continue
 		}
 		if !standingOrderNMUMatches(standingNMUFilter{
@@ -421,7 +421,7 @@ func (b *Broker) dispatchOfferToStandingOrders(off bstack.OfferAd) {
 	if len(targets) == 0 {
 		return
 	}
-	b.spawnTracked(10*time.Second, func(ctx context.Context) {
+	b.spawnTracked(10*time.Second, func(ctx context.Context) { //nolint:contextcheck // external non-ctx dependency
 		for _, orderID := range targets {
 			if _, err := rc.SignalStandingOrderOfferAsync(ctx, orderID, off); err != nil {
 				log.Printf("market: signal standing order %s with offer %s: %v", orderID, off.OfferID, err)

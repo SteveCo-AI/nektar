@@ -700,19 +700,18 @@ func printLiveTicker(info *server.DaemonInfo, ontologyID, grade, mode, domain st
 	if enc := q.Encode(); enc != "" {
 		path += "?" + enc
 	}
-	out, err := callLiveAPI(info, http.MethodGet, path, nil)
-	if err != nil {
-		return false, nil
-	}
-	if asJSON {
+	if out, callErr := callLiveAPI(info, http.MethodGet, path, nil); callErr == nil {
+		if asJSON {
+			return true, printJSON(out)
+		}
+		var parsed server.CommodityTickerResponse
+		if b, mErr := json.Marshal(out); mErr == nil && json.Unmarshal(b, &parsed) == nil {
+			printTickerHuman(parsed)
+			return true, nil
+		}
 		return true, printJSON(out)
 	}
-	var parsed server.CommodityTickerResponse
-	if b, mErr := json.Marshal(out); mErr == nil && json.Unmarshal(b, &parsed) == nil {
-		printTickerHuman(parsed)
-		return true, nil
-	}
-	return true, printJSON(out)
+	return false, nil
 }
 
 func splitCSV(raw string) []string {
@@ -789,7 +788,7 @@ func cmdPolicyApprove(ctx context.Context, rest []string) error {
 		aiPol = candAI
 	}
 
-	if info, ok := detectDaemon(*dataDir, ""); ok {
+	if info, ok := detectDaemon(*dataDir, ""); ok { //nolint:contextcheck // detectDaemon has no ctx
 		payload := map[string]any{
 			"preset":  *preset,
 			"domains": doms,
@@ -798,7 +797,7 @@ func cmdPolicyApprove(ctx context.Context, rest []string) error {
 		if aiPol != nil {
 			payload["aiMatching"] = aiPol
 		}
-		out, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", payload)
+		out, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", payload) //nolint:contextcheck // callLiveAPI uses bounded internal timeout
 		if err != nil {
 			return err
 		}
@@ -827,8 +826,8 @@ func cmdPolicyList(ctx context.Context, rest []string) error {
 	fs := flag.NewFlagSet("policy list", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	_ = fs.Parse(rest)
-	if info, ok := detectDaemon(*dataDir, ""); ok {
-		if out, err := callLiveAPI(info, http.MethodGet, "/v1/policies", nil); err == nil {
+	if info, ok := detectDaemon(*dataDir, ""); ok { //nolint:contextcheck // detectDaemon has no ctx
+		if out, err := callLiveAPI(info, http.MethodGet, "/v1/policies", nil); err == nil { //nolint:contextcheck // callLiveAPI uses bounded internal timeout
 			return printJSON(out)
 		}
 	}
@@ -852,8 +851,8 @@ func cmdPolicyRevoke(ctx context.Context, rest []string) error {
 	fs := flag.NewFlagSet("policy revoke", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	_ = fs.Parse(rest[1:])
-	if info, ok := detectDaemon(*dataDir, ""); ok {
-		if out, err := callLiveAPI(info, http.MethodDelete, "/v1/policies/"+policyID, nil); err == nil {
+	if info, ok := detectDaemon(*dataDir, ""); ok { //nolint:contextcheck // detectDaemon has no ctx
+		if out, err := callLiveAPI(info, http.MethodDelete, "/v1/policies/"+policyID, nil); err == nil { //nolint:contextcheck // callLiveAPI uses bounded internal timeout
 			return printJSON(out)
 		}
 	}

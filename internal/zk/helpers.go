@@ -1,0 +1,409 @@
+package zk
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+
+	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	"github.com/consensys/gnark/std/math/uints"
+	"github.com/lightwebinc/bcommon/cbor"
+	"github.com/lightwebinc/bcommon/keyed"
+
+	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/zk/aead"
+	"github.com/kryptokrates/nektar/internal/zk/circuits"
+	"github.com/kryptokrates/nektar/internal/zk/poseidon2"
+)
+
+// BlindSaleProveRequest bundles all private & public inputs needed for a seller to generate a Gear 1 BlindCapsuleSale proof.
+type BlindSaleProveRequest struct {
+	ContentKey      [32]byte
+	Salt4           [4]byte
+	OfferNonce16    [16]byte
+	Plaintext       []byte
+	LeafMeta        poseidon2.LeafMeta
+	ZKTreeRoot      fr.Element
+	BatchSize       uint64
+	InclusionProof  *poseidon2.InclusionProof
+	WantID          string
+	BuyerPub        string
+	SellerPub       string
+	PriceSats       uint64
+	WantOntologyHex string
+	RequireOntMatch bool
+	MinUnits        uint32
+	MinGrade        uint8
+	MinCreatedAt    uint64
+}
+
+// BlindSaleProveResult holds the sealed ZK ciphertext + proof envelope ready to attach to OfferAd.
+type BlindSaleProveResult struct {
+	CiphertextMode    string
+	CompactCipher     *aead.CompactCiphertext
+	VolumetricCipher  *aead.VolumetricCiphertext
+	Envelope          *ProofEnvelope
+	CiphertextBytes   []byte
+	CiphertextCommit  string
+	OfferBindHashHex  string
+}
+
+// BlindSaleExpectedPublic specifies the buyer-verified public constraints that a seller's BlindSale proof MUST match.
+type BlindSaleExpectedPublic struct {
+	HWrappedHex      string
+	ZKRootHex        string
+	BatchSize        uint64
+	Salt4            [4]byte
+	OfferNonce16     [16]byte
+	ByteLen          uint32 // compact mode only
+	CiphertextCommit string // compact Commit or volumetric CipherChunkRoot
+	NumChunks        uint32 // volumetric mode only
+	WantOntologyHex  string
+	RequireOntMatch  bool
+	MinUnits         uint32
+	MinGrade         uint8
+	MinCreatedAt     uint64
+	OfferBindHashHex string
+}
+
+// ProveBlindSale seals plaintext under ContentKey (Compact <=4,092 B or Volumetric >4,092 B) and generates a Gear 1 BN254 PLONK proof.
+func (e *Engine) ProveBlindSale(ctx context.Context, req BlindSaleProveRequest) (*BlindSaleProveResult, error) {
+	if req.InclusionProof == nil {
+		return nil, errors.New("zk: ProveBlindSale requires non-nil InclusionProof")
+	}
+	hWrapped := keyed.Commitment(req.ContentKey)
+	hwLo, hwHi, _ := poseidon2.Bytes32ToLimbs(hWrapped[:])
+	shaLo, shaHi, _ := poseidon2.Bytes32ToLimbs(req.LeafMeta.SHALeaf[:])
+	ontLo, ontHi, _ := poseidon2.Bytes32ToLimbs(req.LeafMeta.OntologyID[:])
+	edgLo, edgHi, _ := poseidon2.Bytes32ToLimbs(req.LeafMeta.EdgesRoot[:])
+	wantOntLo, wantOntHi, err := poseidon2.Hex32ToLimbs(req.WantOntologyHex)
+	if err != nil {
+		return nil, fmt.Errorf("zk: want ontology hex: %w", err)
+	}
+	reqOnt := 0
+	if req.RequireOntMatch {
+		reqOnt = 1
+	}
+	distilled := 0
+	if req.LeafMeta.Distilled {
+		distilled = 1
+	}
+	nonceFr := poseidon2.PackNonce20(req.Salt4, req.OfferNonce16)
+	offerBind := poseidon2.HashOfferBind(req.WantID, req.BuyerPub, req.SellerPub, req.OfferNonce16, req.PriceSats)
+
+	if len(req.Plaintext) <= aead.CompactMaxBytes {
+		ct, err := aead.SealCompact(req.ContentKey, req.Salt4, req.OfferNonce16, req.Plaintext)
+		if err != nil {
+			return nil, err
+		}
+		plainElems, err := poseidon2.PackBytes31(req.Plaintext, aead.CompactMaxElems)
+		if err != nil {
+			return nil, err
+		}
+		w := &circuits.BlindCapsuleSaleCompactCircuit{
+			HWrappedLo:       hwLo,
+			HWrappedHi:       hwHi,
+			ZKRoot:           req.ZKTreeRoot,
+			BatchSize:        req.BatchSize,
+			NonceFr:          nonceFr,
+			ByteLen:          len(req.Plaintext),
+			CiphertextCommit: ct.Commit,
+			WantOntLo:        wantOntLo,
+			WantOntHi:        wantOntHi,
+			RequireOntMatch:  reqOnt,
+			MinUnits:         req.MinUnits,
+			MinGrade:         req.MinGrade,
+			MinCreatedAt:     req.MinCreatedAt,
+			OfferBindHash:    offerBind,
+			SHALeafLo:        shaLo,
+			SHALeafHi:        shaHi,
+			OntLo:            ontLo,
+			OntHi:            ontHi,
+			EdgesLo:          edgLo,
+			EdgesHi:          edgHi,
+			UnitCount:        req.LeafMeta.UnitCount,
+			Grade:            req.LeafMeta.Grade,
+			Level:            req.LeafMeta.Level,
+			Distilled:        distilled,
+			CreatedAt:        req.LeafMeta.CreatedAt,
+			Index:            req.InclusionProof.Index,
+		}
+		for i := 0; i < 32; i++ {
+			w.KeyBytes[i] = uints.NewU8(req.ContentKey[i])
+		}
+		for i := 0; i < aead.CompactMaxElems; i++ {
+			w.PlainElems[i] = plainElems[i]
+		}
+		for i := 0; i < poseidon2.TreeDepth; i++ {
+			w.Siblings[i] = req.InclusionProof.Siblings[i]
+		}
+		env, err := e.ProvePLONK(ctx, CircuitBlindSaleCompact, w)
+		if err != nil {
+			return nil, err
+		}
+		return &BlindSaleProveResult{
+			CiphertextMode:   aead.CiphertextModeCompact,
+			CompactCipher:    ct,
+			Envelope:         env,
+			CiphertextBytes:  ct.MarshalBinary(),
+			CiphertextCommit: poseidon2.FrToHex(ct.Commit),
+			OfferBindHashHex: poseidon2.FrToHex(offerBind),
+		}, nil
+	}
+
+	vc, err := aead.SealVolumetric(req.ContentKey, req.Salt4, req.OfferNonce16, req.Plaintext)
+	if err != nil {
+		return nil, err
+	}
+	indices, quotients := circuits.ComputeVolumetricSampleIndices(
+		poseidon2.FrToBigInt(vc.CipherChunkRoot),
+		poseidon2.FrToBigInt(offerBind),
+		uint64(vc.NumChunks),
+	)
+	w := &circuits.BlindCapsuleSaleVolumetricCircuit{
+		HWrappedLo:      hwLo,
+		HWrappedHi:      hwHi,
+		ZKRoot:          req.ZKTreeRoot,
+		BatchSize:       req.BatchSize,
+		NonceFr:         nonceFr,
+		NumChunks:       vc.NumChunks,
+		CipherChunkRoot: vc.CipherChunkRoot,
+		WantOntLo:       wantOntLo,
+		WantOntHi:       wantOntHi,
+		RequireOntMatch: reqOnt,
+		MinUnits:        req.MinUnits,
+		MinGrade:        req.MinGrade,
+		MinCreatedAt:    req.MinCreatedAt,
+		OfferBindHash:   offerBind,
+		PlainChunkRoot:  vc.PlainChunkRoot,
+		SHALeafLo:       shaLo,
+		SHALeafHi:       shaHi,
+		OntLo:           ontLo,
+		OntHi:           ontHi,
+		EdgesLo:         edgLo,
+		EdgesHi:         edgHi,
+		UnitCount:       req.LeafMeta.UnitCount,
+		Grade:           req.LeafMeta.Grade,
+		Level:           req.LeafMeta.Level,
+		Distilled:       distilled,
+		CreatedAt:       req.LeafMeta.CreatedAt,
+		Index:           req.InclusionProof.Index,
+	}
+	for i := 0; i < 32; i++ {
+		w.KeyBytes[i] = uints.NewU8(req.ContentKey[i])
+	}
+	for i := 0; i < poseidon2.TreeDepth; i++ {
+		w.Siblings[i] = req.InclusionProof.Siblings[i]
+	}
+	for s := 0; s < circuits.VolumetricTotalSamples; s++ {
+		cIdx := indices[s]
+		w.SampleIndex[s] = cIdx
+		w.SampleQuotient[s] = quotients[s]
+		start := int(cIdx) * aead.CompactMaxBytes
+		end := start + aead.CompactMaxBytes
+		if end > len(req.Plaintext) {
+			end = len(req.Plaintext)
+		}
+		chunkPlain := req.Plaintext[start:end]
+		w.SamplePlainLen[s] = len(chunkPlain)
+		elems, _ := poseidon2.PackBytes31(chunkPlain, aead.CompactMaxElems)
+		for j := 0; j < aead.CompactMaxElems; j++ {
+			w.SamplePlainElems[s][j] = elems[j]
+		}
+		pPrf, _ := vc.PlainTree.Prove(cIdx)
+		cPrf, _ := vc.CipherTree.Prove(cIdx)
+		for lvl := 0; lvl < poseidon2.TreeDepth; lvl++ {
+			w.SamplePlainSiblings[s][lvl] = pPrf.Siblings[lvl]
+			w.SampleCipherSiblings[s][lvl] = cPrf.Siblings[lvl]
+		}
+	}
+	env, err := e.ProvePLONK(ctx, CircuitBlindSaleVolumetric, w)
+	if err != nil {
+		return nil, err
+	}
+	return &BlindSaleProveResult{
+		CiphertextMode:   aead.CiphertextModeVolumetric,
+		VolumetricCipher: vc,
+		Envelope:         env,
+		CiphertextCommit: poseidon2.FrToHex(vc.CipherChunkRoot),
+		OfferBindHashHex: poseidon2.FrToHex(offerBind),
+	}, nil
+}
+
+// VerifyBlindSale cross-checks that env's public inputs match every buyer-expected parameter AND verifies the BN254 PLONK proof.
+func (e *Engine) VerifyBlindSale(ctx context.Context, env *ProofEnvelope, want BlindSaleExpectedPublic) error {
+	if env == nil {
+		return errors.New("zk: nil blind sale proof envelope")
+	}
+	hwLo, hwHi, err := poseidon2.Hex32ToLimbs(want.HWrappedHex)
+	if err != nil {
+		return fmt.Errorf("zk: invalid expected hWrapped: %w", err)
+	}
+	wantOntLo, wantOntHi, err := poseidon2.Hex32ToLimbs(want.WantOntologyHex)
+	if err != nil {
+		return fmt.Errorf("zk: invalid expected wantOntology: %w", err)
+	}
+	zkRootFr, err := poseidon2.HexToFr(want.ZKRootHex)
+	if err != nil {
+		return fmt.Errorf("zk: invalid expected zkRoot: %w", err)
+	}
+	ctCommitFr, err := poseidon2.HexToFr(want.CiphertextCommit)
+	if err != nil {
+		return fmt.Errorf("zk: invalid expected ciphertextCommit: %w", err)
+	}
+	bindFr, err := poseidon2.HexToFr(want.OfferBindHashHex)
+	if err != nil {
+		return fmt.Errorf("zk: invalid expected offerBindHash: %w", err)
+	}
+	nonceFr := poseidon2.PackNonce20(want.Salt4, want.OfferNonce16)
+
+	var bsFr, reqOntFr, minUFr, minGFr, minCFr fr.Element
+	bsFr.SetUint64(want.BatchSize)
+	if want.RequireOntMatch {
+		reqOntFr.SetUint64(1)
+	}
+	minUFr.SetUint64(uint64(want.MinUnits))
+	minGFr.SetUint64(uint64(want.MinGrade))
+	minCFr.SetUint64(want.MinCreatedAt)
+
+	var expected []fr.Element
+	switch env.CircuitID {
+	case CircuitBlindSaleCompact:
+		var blFr fr.Element
+		blFr.SetUint64(uint64(want.ByteLen))
+		expected = []fr.Element{
+			hwLo, hwHi, zkRootFr, bsFr, nonceFr, blFr, ctCommitFr,
+			wantOntLo, wantOntHi, reqOntFr, minUFr, minGFr, minCFr, bindFr,
+		}
+	case CircuitBlindSaleVolumetric:
+		var ncFr fr.Element
+		ncFr.SetUint64(uint64(want.NumChunks))
+		expected = []fr.Element{
+			hwLo, hwHi, zkRootFr, bsFr, nonceFr, ncFr, ctCommitFr,
+			wantOntLo, wantOntHi, reqOntFr, minUFr, minGFr, minCFr, bindFr,
+		}
+	default:
+		return fmt.Errorf("zk: unexpected circuit %q for blind sale", env.CircuitID)
+	}
+	if len(env.PublicInputsHex) != len(expected) {
+		return fmt.Errorf("zk: blind sale public input count %d != expected %d", len(env.PublicInputsHex), len(expected))
+	}
+	for i, exp := range expected {
+		got, err := poseidon2.HexToFr(env.PublicInputsHex[i])
+		if err != nil || !got.Equal(&exp) {
+			return fmt.Errorf("zk: blind sale public input[%d] mismatch", i)
+		}
+	}
+	return e.VerifyPLONK(ctx, env)
+}
+
+// VerifyAnchorMetaV2 cryptographically verifies that zkRoot inside meta is consensus-committed in anchorStateHash
+// via ChainStateQ(prevStateQ, batchRootR, ComputeBatchMetaHashV2(treeHash, policyHash, ontologyHash, zkRoot), mmrRoot).
+func VerifyAnchorMetaV2(meta store.BatchAnchorZKMeta, batchRootRHex, anchorStateHashHex string) error {
+	if meta.Version != 2 {
+		return fmt.Errorf("zk: unsupported batch anchor meta version %d", meta.Version)
+	}
+	decOpt32 := func(h string) ([]byte, error) {
+		if h == "" {
+			return nil, nil
+		}
+		b, err := hex.DecodeString(h)
+		if err != nil || len(b) != 32 {
+			return nil, fmt.Errorf("invalid 32-byte hex %q", h)
+		}
+		return b, nil
+	}
+	zkRoot, err := decOpt32(meta.ZKRoot)
+	if err != nil || len(zkRoot) != 32 {
+		return errors.New("zk: anchor meta missing 32-byte zkRoot")
+	}
+	treeH, err := decOpt32(meta.TreeHash)
+	if err != nil {
+		return err
+	}
+	polH, err := decOpt32(meta.PolicyHash)
+	if err != nil {
+		return err
+	}
+	ontH, err := decOpt32(meta.OntologyHash)
+	if err != nil {
+		return err
+	}
+	prevQ, err := decOpt32(meta.PrevStateQ)
+	if err != nil {
+		return err
+	}
+	mmrR, err := decOpt32(meta.MmrRoot)
+	if err != nil {
+		return err
+	}
+	rootR, err := decOpt32(batchRootRHex)
+	if err != nil || len(rootR) != 32 {
+		return errors.New("zk: invalid 32-byte batch root R")
+	}
+	wantQ, err := decOpt32(anchorStateHashHex)
+	if err != nil || len(wantQ) != 32 {
+		return errors.New("zk: invalid 32-byte anchor stateHash")
+	}
+	metaHash := core.ComputeBatchMetaHashV2(treeH, polH, ontH, zkRoot)
+	gotQ := core.ChainStateQ(prevQ, rootR, metaHash, mmrR)
+	if !bytes.Equal(gotQ, wantQ) {
+		return errors.New("zk: zkRoot does not match consensus-committed NektarAnchor.StateHash")
+	}
+	return nil
+}
+
+// EncodeProofEnvelopeCBOR encodes ProofEnvelope deterministically in RFC 8949 CDE CBOR for OfferAd extension key 103.
+func EncodeProofEnvelopeCBOR(env *ProofEnvelope) ([]byte, error) {
+	if env == nil {
+		return nil, errors.New("zk: nil envelope")
+	}
+	m := cbor.Map{
+		{Key: uint64(1), Val: env.CircuitID},
+		{Key: uint64(2), Val: env.Scheme},
+		{Key: uint64(3), Val: env.ProofBytes},
+		{Key: uint64(4), Val: core.CBORStringsVal(env.PublicInputsHex)},
+		{Key: uint64(5), Val: env.CommitHex},
+	}
+	if env.SRSProvenance != "" {
+		m = append(m, cbor.Pair{Key: uint64(6), Val: env.SRSProvenance})
+	}
+	return core.EncodeCBOR(m)
+}
+
+var proofEnvKnownKeys = core.KnownKeyRange(1, 6)
+
+// DecodeProofEnvelopeCBOR decodes a canonical CBOR ProofEnvelope fail-closed.
+func DecodeProofEnvelopeCBOR(raw []byte) (*ProofEnvelope, error) {
+	v, err := core.DecodeCBOR(raw)
+	if err != nil {
+		return nil, err
+	}
+	m, _, err := core.SplitCBORMap(v, proofEnvKnownKeys)
+	if err != nil {
+		return nil, err
+	}
+	env := &ProofEnvelope{}
+	if env.CircuitID, err = core.CBORText(m, 1); err != nil {
+		return nil, err
+	}
+	if env.Scheme, err = core.CBORText(m, 2); err != nil {
+		return nil, err
+	}
+	if env.ProofBytes, err = core.CBORBytes(m, 3); err != nil {
+		return nil, err
+	}
+	if env.PublicInputsHex, err = core.CBORStrings(m, 4); err != nil {
+		return nil, err
+	}
+	if env.CommitHex, err = core.CBORText(m, 5); err != nil {
+		return nil, err
+	}
+	if env.SRSProvenance, err = core.CBORText(m, 6); err != nil {
+		return nil, err
+	}
+	return env, nil
+}

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/guard"
 
@@ -362,6 +363,50 @@ func (a *App) releasePaymentClaimLogged(txid, reason string) {
 	}
 }
 
+func (a *App) verifyBRC29PaymentOutput(
+	ctx context.Context,
+	pay BRC105PaymentHeader,
+	rawBeef []byte,
+	price uint64,
+) (tx *transaction.Transaction, txid string, inKeys []string, errMsg string) {
+	_, tx, txHash, err := guard.ParseBEEF(rawBeef, guard.DefaultBound)
+	if err != nil || tx == nil || txHash == nil {
+		return nil, "", nil, "unparseable X-BSV-Payment AtomicBEEF"
+	}
+	txid = txHash.String()
+	inKeys = make([]string, 0, len(tx.Inputs))
+	for _, in := range tx.Inputs {
+		if in.SourceTXID != nil {
+			inKeys = append(inKeys, fmt.Sprintf("%s:%d", in.SourceTXID.String(), in.SourceTxOutIndex))
+		}
+	}
+	if pay.DerivationPrefix == "" || pay.DerivationSuffix == "" || pay.SenderIdentityKey == "" {
+		return nil, "", nil, "BRC-29 payment remittance (derivationPrefix, derivationSuffix, senderIdentityKey) is required"
+	}
+	d := &bwallet.Derivation{
+		SecurityLevel:   int(bwallet.PaymentProtocol.SecurityLevel),
+		Protocol:        bwallet.PaymentProtocol.Protocol,
+		KeyID:           bwallet.PaymentKeyID(pay.DerivationPrefix, pay.DerivationSuffix),
+		CounterpartyHex: pay.SenderIdentityKey,
+		OwnerHex:        a.mem.Chain().IdentityPubHex(),
+	}
+	wantScript, dErr := a.mem.Chain().Signer().DerivedScript(ctx, d)
+	if dErr != nil {
+		return nil, "", nil, "BRC-29 script derivation failed: " + dErr.Error()
+	}
+	if uint64(pay.OutputIndex) >= uint64(len(tx.Outputs)) {
+		return nil, "", nil, "BRC-29 outputIndex out of range"
+	}
+	out := tx.Outputs[pay.OutputIndex]
+	if out.LockingScript == nil || !bytes.Equal(*out.LockingScript, *wantScript) {
+		return nil, "", nil, "BRC-29 payment output does not match derived locking script"
+	}
+	if out.Satoshis < price {
+		return nil, "", nil, fmt.Sprintf("insufficient payment (%d < %d sats)", out.Satoshis, price)
+	}
+	return tx, txid, inKeys, ""
+}
+
 // verifyBRC105Payment enforces HTTP 402 BRC-105 + BRC-29 payment verification with atomic
 // replay protection (`ClaimPaymentAtomic`) and consensus SPV checks on live networks.
 // On failure or missing header, it writes the appropriate HTTP 402/409/503 JSON response and returns ok=false.
@@ -388,52 +433,16 @@ func (a *App) verifyBRC105Payment(
 	}
 
 	if pay.BEEFHex == "" {
-		return a.verifyMemoryBRC105Payment(w, pay, price)
+		return a.verifyMemoryBRC105Payment(w, pay, price) //nolint:contextcheck // ClaimPaymentAtomic has no ctx
 	}
 	rawBeef, err := hex.DecodeString(strings.TrimSpace(pay.BEEFHex))
 	if err != nil {
 		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "invalid X-BSV-Payment beefHex"})
 		return "", 0, "", false
 	}
-	_, tx, txHash, err := guard.ParseBEEF(rawBeef, guard.DefaultBound)
-	if err != nil || tx == nil || txHash == nil {
-		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "unparseable X-BSV-Payment AtomicBEEF"})
-		return "", 0, "", false
-	}
-	txid = txHash.String()
-	inKeys := make([]string, 0, len(tx.Inputs))
-	for _, in := range tx.Inputs {
-		if in.SourceTXID != nil {
-			inKeys = append(inKeys, fmt.Sprintf("%s:%d", in.SourceTXID.String(), in.SourceTxOutIndex))
-		}
-	}
-	if pay.DerivationPrefix == "" || pay.DerivationSuffix == "" || pay.SenderIdentityKey == "" {
-		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "BRC-29 payment remittance (derivationPrefix, derivationSuffix, senderIdentityKey) is required"})
-		return "", 0, "", false
-	}
-	d := &bwallet.Derivation{
-		SecurityLevel:   int(bwallet.PaymentProtocol.SecurityLevel),
-		Protocol:        bwallet.PaymentProtocol.Protocol,
-		KeyID:           bwallet.PaymentKeyID(pay.DerivationPrefix, pay.DerivationSuffix),
-		CounterpartyHex: pay.SenderIdentityKey,
-		OwnerHex:        a.mem.Chain().IdentityPubHex(),
-	}
-	wantScript, dErr := a.mem.Chain().Signer().DerivedScript(r.Context(), d)
-	if dErr != nil {
-		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "BRC-29 script derivation failed: " + dErr.Error()})
-		return "", 0, "", false
-	}
-	if uint64(pay.OutputIndex) >= uint64(len(tx.Outputs)) {
-		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "BRC-29 outputIndex out of range"})
-		return "", 0, "", false
-	}
-	out := tx.Outputs[pay.OutputIndex]
-	if out.LockingScript == nil || !bytes.Equal(*out.LockingScript, *wantScript) {
-		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "BRC-29 payment output does not match derived locking script"})
-		return "", 0, "", false
-	}
-	if out.Satoshis < price {
-		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": fmt.Sprintf("insufficient payment (%d < %d sats)", out.Satoshis, price)})
+	tx, txid, inKeys, errMsg := a.verifyBRC29PaymentOutput(r.Context(), pay, rawBeef, price)
+	if errMsg != "" {
+		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": errMsg})
 		return "", 0, "", false
 	}
 
@@ -447,7 +456,7 @@ func (a *App) verifyBRC105Payment(
 	}
 	if a.mem.Chain().Network() != "memory" && !settledAtDepth && a.mem.Chain().WalletMode() != "embedded" {
 		if rErr := a.mem.Chain().RelayExternalTx(r.Context(), tx); rErr != nil {
-			a.releasePaymentClaimLogged(txid, "relay error")
+			a.releasePaymentClaimLogged(txid, "relay error") //nolint:contextcheck // ReleasePaymentClaim has no ctx
 			writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "unconfirmed payment broadcast failed: " + rErr.Error()})
 			return "", 0, "", false
 		}
@@ -460,12 +469,12 @@ func (a *App) verifyBRC105Payment(
 		"BRC-105 payment for "+label, []string{"brc105", label},
 	)
 	if err != nil {
-		a.releasePaymentClaimLogged(txid, "BRC-29 verify error")
+		a.releasePaymentClaimLogged(txid, "BRC-29 verify error") //nolint:contextcheck // ReleasePaymentClaim has no ctx
 		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "BRC-29 payment verification failed: " + err.Error()})
 		return "", 0, "", false
 	}
 	if paid < price {
-		a.releasePaymentClaimLogged(txid, "insufficient payment")
+		a.releasePaymentClaimLogged(txid, "insufficient payment") //nolint:contextcheck // ReleasePaymentClaim has no ctx
 		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": fmt.Sprintf("insufficient payment (%d < %d sats)", paid, price)})
 		return "", 0, "", false
 	}

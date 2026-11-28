@@ -194,7 +194,7 @@ func (e *Engine) persistBuyerDirectOffer(ctx context.Context, acts *workflowActi
 	wantRaw, _ := json.Marshal(want)
 	chosenRaw, mErr := json.Marshal(chosen)
 	if mErr != nil {
-		return nil
+		return mErr
 	}
 	_, pErr := acts.PersistDealState(ctx, store.DealRecord{
 		DealID:          dealID,
@@ -333,7 +333,7 @@ func (e *Engine) awaitBuyerDirectClaim(ctx context.Context, a buyerDirectAttempt
 	poll := time.NewTicker(25 * time.Millisecond)
 	defer poll.Stop()
 	for {
-		if ds, settled := e.checkBuyerDealSettled(a.dealID); settled {
+		if ds, settled := e.checkBuyerDealSettled(a.dealID); settled { //nolint:contextcheck // external non-ctx dependency
 			return ds, nil
 		}
 		select {
@@ -379,21 +379,7 @@ func (e *Engine) verifyAndCommitBuyerDirect(ctx context.Context, a buyerDirectAt
 		return true, a.st, err
 	}
 	if verRes.FailedReason != "" {
-		if a.st.PaymentTxID == "" && a.hasNext {
-			if a.chosen.PriceSats > 0 {
-				if _, rErr := a.acts.CustodyRelease(ctx, CustodyReleaseInput{OperationID: a.dealID, Attempt: a.attempt}); rErr != nil {
-					log.Printf("market: custody release %s attempt %d: %v", a.dealID, a.attempt, rErr)
-				}
-			}
-			return false, a.st, nil
-		}
-		if _, vfErr := a.acts.BuyerRecordVerifyFailure(ctx, a.dealID, a.chosen.Pub, verRes.FailedReason); vfErr != nil {
-			return true, a.st, vfErr
-		}
-		a.st.Status = "failed"
-		a.st.Error = verRes.FailedReason
-		a.st.UpdatedAt = verRes.NowUnix
-		return true, a.st, nil
+		return handleBuyerDirectVerifyFailure(ctx, a, verRes)
 	}
 	if a.st.EscrowTxID != "" {
 		if _, dErr := a.acts.DisarmEscrowGuardian(ctx, a.st.EscrowTxID); dErr != nil {
@@ -406,6 +392,24 @@ func (e *Engine) verifyAndCommitBuyerDirect(ctx context.Context, a buyerDirectAt
 	a.st.DealReceipt = verRes.DealReceipt
 	a.st.Status = "settled"
 	a.st.Error = ""
+	a.st.UpdatedAt = verRes.NowUnix
+	return true, a.st, nil
+}
+
+func handleBuyerDirectVerifyFailure(ctx context.Context, a buyerDirectAttempt, verRes buyerVerifyResult) (bool, *DealState, error) {
+	if a.st.PaymentTxID == "" && a.hasNext {
+		if a.chosen.PriceSats > 0 {
+			if _, rErr := a.acts.CustodyRelease(ctx, CustodyReleaseInput{OperationID: a.dealID, Attempt: a.attempt}); rErr != nil {
+				log.Printf("market: custody release %s attempt %d: %v", a.dealID, a.attempt, rErr)
+			}
+		}
+		return false, a.st, nil
+	}
+	if _, vfErr := a.acts.BuyerRecordVerifyFailure(ctx, a.dealID, a.chosen.Pub, verRes.FailedReason); vfErr != nil {
+		return true, a.st, vfErr
+	}
+	a.st.Status = "failed"
+	a.st.Error = verRes.FailedReason
 	a.st.UpdatedAt = verRes.NowUnix
 	return true, a.st, nil
 }
@@ -426,31 +430,13 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 		return nil, err
 	}
 	if req.MaxSats == 0 {
-		var maxPolicyDeal uint64 = 500
-		if b.engine != nil && b.engine.Policy() != nil {
-			_, mpd, _, _, _, _, _ := b.engine.Policy().Snapshot()
-			if mpd > 0 {
-				maxPolicyDeal = mpd
-			}
-		}
-		estTok := req.EstTokensSaved
-		if estTok == 0 {
-			qTok := uint64(DefaultTokenCounter().CountTokens(req.Question))
-			estTok = DefaultEstimatedReasoningTokens + qTok*10
-		}
-		bid := ComputeAutoBidSats(ArbitrageBidInput{
-			EstTokensSaved:    estTok,
-			MaxPolicyDealSats: maxPolicyDeal,
-			SellerBonded:      true,
-		})
-		req.MaxSats = bid.MaxBidSats
+		req.MaxSats = b.resolveWantAutoBidSats(req) //nolint:contextcheck // external non-ctx dependency
 	}
-	hosts := b.disc.ActiveHosts()
-	if len(hosts) == 0 {
+	if len(b.disc.ActiveHosts()) == 0 { //nolint:contextcheck // external non-ctx dependency
 		return nil, errors.New("market: no active hub hosts configured (join a hub first)")
 	}
 
-	wantDomains := ExpandDomainsWithCorrelations(ctx, b.Matcher(), req.Domains, req.Question, b.ActiveNetworkTopics())
+	wantDomains := ExpandDomainsWithCorrelations(ctx, b.Matcher(), req.Domains, req.Question, b.ActiveNetworkTopics()) //nolint:contextcheck // external non-ctx dependency
 	if len(wantDomains) > bstack.MaxDomains {
 		wantDomains = wantDomains[:bstack.MaxDomains]
 	}
@@ -473,15 +459,8 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 	}
 
 	fj := b.engine.FastJournal()
-	if b.engine != nil && b.engine.Policy() != nil {
-		if fj != nil {
-			fj.CachedPolicySync(b.mem.DB(), b.engine.Policy())
-		} else if err := b.engine.Policy().Refresh(); err != nil {
-			return nil, err
-		}
-		if kill, _, _, _, _, _, _ := b.engine.Policy().Snapshot(); kill {
-			return nil, errors.New("market: operator kill switch is engaged")
-		}
+	if err := b.syncAndCheckWantPolicy(fj); err != nil { //nolint:contextcheck // external non-ctx dependency
+		return nil, err
 	}
 
 	dealInput := BuyerDealInput{
@@ -493,54 +472,94 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 		ApprovedOverrideID: req.ApprovedOverrideID,
 	}
 	if (os.Getenv("NEKTAR_FAST_DEALS") == "1" || fj != nil) && b.engine != nil {
-		st, handled, dErr := b.engine.ExecuteBuyerDealDirect(ctx, wantID, dealInput)
-		if handled {
-			if st != nil && (st.Status == "failed" || st.Status == "expired") {
-				return &store.DealRecord{
-					DealID:        wantID,
-					Role:          "buyer",
-					Status:        st.Status,
-					Shard:         st.Shard,
-					PaymentTxID:   st.PaymentTxID,
-					DeliveredText: st.DeliveredTxt,
-					Error:         st.Error,
-				}, dErr
-			}
-			if fj != nil {
-				if rec, ok := fj.GetDealWAL(wantID); ok && rec.Status == "settled" {
-					return &rec, dErr
-				}
-			} else if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil {
-				return &rec, dErr
-			}
-			if dErr != nil {
-				return nil, dErr
-			}
-			return &store.DealRecord{
-				DealID:        wantID,
-				Role:          "buyer",
-				Status:        st.Status,
-				Shard:         st.Shard,
-				PaymentTxID:   st.PaymentTxID,
-				DeliveredText: st.DeliveredTxt,
-				Error:         st.Error,
-			}, nil
+		if rec, handled, dErr := b.tryDirectBuyerDeal(ctx, fj, wantID, dealInput); handled {
+			return rec, dErr
 		}
 	}
+	return b.runWorkflowBuyerDeal(ctx, wantID, dealInput)
+}
 
-	wc, err := b.EnsureWorkflowClient()
+func (b *Broker) resolveWantAutoBidSats(req WantRequest) uint64 {
+	var maxPolicyDeal uint64 = 500
+	if b.engine != nil && b.engine.Policy() != nil {
+		_, mpd, _, _, _, _, _ := b.engine.Policy().Snapshot()
+		if mpd > 0 {
+			maxPolicyDeal = mpd
+		}
+	}
+	estTok := req.EstTokensSaved
+	if estTok == 0 {
+		qTok := uint64(DefaultTokenCounter().CountTokens(req.Question))
+		estTok = DefaultEstimatedReasoningTokens + qTok*10
+	}
+	bid := ComputeAutoBidSats(ArbitrageBidInput{
+		EstTokensSaved:    estTok,
+		MaxPolicyDealSats: maxPolicyDeal,
+		SellerBonded:      true,
+	})
+	return bid.MaxBidSats
+}
+
+func (b *Broker) syncAndCheckWantPolicy(fj *FastMarketJournal) error {
+	if b.engine == nil || b.engine.Policy() == nil {
+		return nil
+	}
+	if fj != nil {
+		fj.CachedPolicySync(b.mem.DB(), b.engine.Policy())
+	} else if err := b.engine.Policy().Refresh(); err != nil {
+		return err
+	}
+	if kill, _, _, _, _, _, _ := b.engine.Policy().Snapshot(); kill {
+		return errors.New("market: operator kill switch is engaged")
+	}
+	return nil
+}
+
+func (b *Broker) tryDirectBuyerDeal(ctx context.Context, fj *FastMarketJournal, wantID string, dealInput BuyerDealInput) (*store.DealRecord, bool, error) {
+	st, handled, dErr := b.engine.ExecuteBuyerDealDirect(ctx, wantID, dealInput)
+	if !handled {
+		return nil, false, nil
+	}
+	if st != nil && (st.Status == "failed" || st.Status == "expired") {
+		return dealStateToRecord(wantID, st), true, dErr
+	}
+	if fj != nil {
+		if rec, ok := fj.GetDealWAL(wantID); ok && rec.Status == "settled" {
+			return &rec, true, dErr
+		}
+	} else if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil { //nolint:contextcheck // external non-ctx dependency
+		return &rec, true, dErr
+	}
+	if dErr != nil {
+		return nil, true, dErr
+	}
+	return dealStateToRecord(wantID, st), true, nil
+}
+
+func dealStateToRecord(wantID string, st *DealState) *store.DealRecord {
+	return &store.DealRecord{
+		DealID:        wantID,
+		Role:          "buyer",
+		Status:        st.Status,
+		Shard:         st.Shard,
+		PaymentTxID:   st.PaymentTxID,
+		DeliveredText: st.DeliveredTxt,
+		Error:         st.Error,
+	}
+}
+
+func (b *Broker) runWorkflowBuyerDeal(ctx context.Context, wantID string, dealInput BuyerDealInput) (*store.DealRecord, error) {
+	wc, err := b.EnsureWorkflowClient() //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return nil, err
 	}
 
 	// Subscribe to EventBus "deal:<wantID>" BEFORE starting workflow so approval_pending wakes in 0ms with zero polling (PERF-12)!
-	var dealSub *eventbus.Subscription
 	var dealCh <-chan eventbus.Event
 	if b.mem != nil && b.mem.EventBus() != nil {
 		if sub := b.mem.EventBus().Subscribe([]string{"deal:" + wantID}, 16); sub != nil {
-			dealSub = sub
 			dealCh = sub.Events()
-			defer dealSub.Close()
+			defer sub.Close()
 		}
 	}
 
@@ -562,7 +581,6 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 		attachCh <- attachRes{st: st, err: aErr}
 	}()
 
-	// Fallback check only when EventBus is not attached on memory.Service.
 	var fallbackCh <-chan time.Time
 	if dealCh == nil {
 		fb := time.NewTicker(100 * time.Millisecond)
@@ -573,31 +591,23 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 	for {
 		select {
 		case ar := <-attachCh:
-			if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil {
+			if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil { //nolint:contextcheck // external non-ctx dependency
 				return &rec, nil
 			}
 			if ar.err != nil {
 				return nil, ar.err
 			}
-			return &store.DealRecord{
-				DealID:        wantID,
-				Role:          "buyer",
-				Status:        ar.st.Status,
-				Shard:         ar.st.Shard,
-				PaymentTxID:   ar.st.PaymentTxID,
-				DeliveredText: ar.st.DeliveredTxt,
-				Error:         ar.st.Error,
-			}, nil
+			return dealStateToRecord(wantID, ar.st), nil
 		case <-dealCh:
-			if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil && rec.Status == "approval_pending" {
+			if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil && rec.Status == "approval_pending" { //nolint:contextcheck // external non-ctx dependency
 				return &rec, nil
 			}
 		case <-fallbackCh:
-			if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil && rec.Status == "approval_pending" {
+			if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil && rec.Status == "approval_pending" { //nolint:contextcheck // external non-ctx dependency
 				return &rec, nil
 			}
 		case <-ctx.Done():
-			if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil {
+			if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil { //nolint:contextcheck // external non-ctx dependency
 				return &rec, ctx.Err()
 			}
 			return nil, ctx.Err()

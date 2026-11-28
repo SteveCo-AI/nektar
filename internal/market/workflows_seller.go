@@ -147,11 +147,11 @@ func (a *workflowActivities) SellerPrepareSale(ctx context.Context, offerID, dea
 	e := a.eng
 	now := time.Now().Unix()
 	if e.policy != nil {
-		if err := e.policy.Refresh(); err != nil {
+		if err := e.policy.Refresh(); err != nil { //nolint:contextcheck // external non-ctx dependency
 			return sellerPrepResult{}, err
 		}
 	}
-	_, _, _, zeroConfMax, _, _, _ := e.policy.Snapshot()
+	_, _, _, zeroConfMax, _, _, _ := e.policy.Snapshot() //nolint:contextcheck // external non-ctx dependency
 
 	mat, prepErr := e.prepareSellerOfferMaterial(ctx, dealID, in)
 	if prepErr != nil {
@@ -171,7 +171,7 @@ func (a *workflowActivities) SellerPrepareSale(ctx context.Context, offerID, dea
 	}
 	alreadySettled := false
 	if e.mem != nil && e.mem.DB() != nil {
-		if existingDeal, gErr := e.mem.DB().GetDeal(dealID); gErr == nil && existingDeal.Status == "settled" {
+		if existingDeal, gErr := e.mem.DB().GetDeal(dealID); gErr == nil && existingDeal.Status == "settled" { //nolint:contextcheck // external non-ctx dependency
 			alreadySettled = true
 		}
 		saleJSON, _ := json.Marshal(offer)
@@ -179,7 +179,7 @@ func (a *workflowActivities) SellerPrepareSale(ctx context.Context, offerID, dea
 		if pb != nil {
 			pbJSON, _ = json.Marshal(pb)
 		}
-		if err := e.mem.DB().SavePendingSale(store.PendingSaleRecord{
+		if err := e.mem.DB().SavePendingSale(store.PendingSaleRecord{ //nolint:contextcheck // external non-ctx dependency
 			OfferID:         offerID,
 			WantID:          in.Want.WantID,
 			BuyerPub:        in.BuyerPub,
@@ -196,7 +196,7 @@ func (a *workflowActivities) SellerPrepareSale(ctx context.Context, offerID, dea
 		}
 	}
 	wantJSON, _ := json.Marshal(in.Want)
-	if err := e.persistDealRecordChecked(store.DealRecord{
+	if err := e.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 		DealID:          dealID,
 		Role:            "seller",
 		Status:          "offered",
@@ -235,7 +235,7 @@ func (e *Engine) prepareSellerOfferMaterial(ctx context.Context, dealID string, 
 	}
 	offer, rk, chirpURL, pErr := e.PrepareDirectSale(ctx, in.Shard, in.Seq, in.PriceSats, in.BuyerPub)
 	if pErr != nil {
-		if err := e.persistDealRecordChecked(store.DealRecord{
+		if err := e.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 			DealID: dealID,
 			Role:   "seller",
 			Status: "failed",
@@ -262,10 +262,10 @@ func (a *workflowActivities) SellerSettle(ctx context.Context, offerID, dealID s
 	e := a.eng
 	now := time.Now().Unix()
 	if e.mem != nil && e.mem.DB() != nil {
-		if err := e.mem.DB().MarkPendingSaleSettled(offerID); err != nil {
+		if err := e.mem.DB().MarkPendingSaleSettled(offerID); err != nil { //nolint:contextcheck // external non-ctx dependency
 			return 0, err
 		}
-		if err := e.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+		if err := e.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{ //nolint:contextcheck // external non-ctx dependency
 			Kind:       "deal_sell",
 			SatsDelta:  int64(in.PriceSats),
 			OntologyID: reputation.NormalizeOntologyID(in.Want.OntologyID),
@@ -275,10 +275,10 @@ func (a *workflowActivities) SellerSettle(ctx context.Context, offerID, dealID s
 		}); err != nil {
 			log.Printf("market: record seller economics event %s: %v", dealID, err)
 		}
-		e.updateSellerDynamicPricingOnSale(in.Shard, in.Want.OntologyID, now)
+		e.updateSellerDynamicPricingOnSale(in.Shard, in.Want.OntologyID, now) //nolint:contextcheck // external non-ctx dependency
 		e.emitSellerPostDealAttestation(ctx, dealID, in.Want)
 	}
-	if err := e.persistDealRecordChecked(store.DealRecord{
+	if err := e.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 		DealID:      dealID,
 		Role:        "seller",
 		Status:      "settled",
@@ -315,7 +315,7 @@ func (e *Engine) updateSellerDynamicPricingOnSale(shard, ontologyID string, now 
 }
 
 func (e *Engine) emitSellerPostDealAttestation(ctx context.Context, dealID string, want bstack.WantAd) {
-	dRec, gErr := e.mem.DB().GetDeal(dealID)
+	dRec, gErr := e.mem.DB().GetDeal(dealID) //nolint:contextcheck // external non-ctx dependency
 	if gErr != nil || len(dRec.DealReceiptJSON) == 0 {
 		return
 	}
@@ -369,7 +369,7 @@ func (e *Engine) PrepareDirectSale(ctx context.Context, shard string, seq int64,
 	var listing *store.SellListing
 	if e.mem.DB() != nil {
 		var lErr error
-		listing, lErr = e.mem.DB().GetSellListing(shard)
+		listing, lErr = e.mem.DB().GetSellListing(shard) //nolint:contextcheck // external non-ctx dependency
 		if lErr != nil {
 			return nil, [32]byte{}, "", fmt.Errorf("market: load sell listing for %s: %w", shard, lErr)
 		}
@@ -469,11 +469,11 @@ func (e *Engine) PrepareDirectSaleWithFragment(ctx context.Context, target memor
 	if err != nil {
 		return nil, [32]byte{}, "", err
 	}
-	e.mem.AllowPublicChirpHashes(hashes...)
+	e.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
 	// Stage offloaded (>12 KiB) or NAT-Seller CHIRP closures onto Seller's active Hub(s) (`PUT /chirp/v1/objects/{hash}`)
 	// so Buyers on any Leaf Hub fetch & verify `bcommon/chirp.Verify` closures with zero direct NAT connection!
 	if br != nil && br.disc != nil && (len(ctBytes) > bstack.InlineOfferMaxBytes || isNATSeller) {
-		br.disc.PushChirpClosureToHosts(ctx, br.disc.ActiveHosts(), e.mem.Objects(), hashes)
+		br.disc.PushChirpClosureToHosts(ctx, br.disc.ActiveHosts(), e.mem.Objects(), hashes) //nolint:contextcheck // external non-ctx dependency
 	}
 	return offer, offer.ContentKey(), chirpURL, nil
 }

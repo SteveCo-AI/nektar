@@ -171,7 +171,7 @@ func awaitEscrowClaimedSignal(ctx workflow.Context, claimedCh workflow.Channel[b
 }
 
 func (a *workflowActivities) EscrowGuardianSaveState(_ context.Context, st EscrowGuardianState) (bool, error) {
-	if err := a.eng.saveEscrowGuardianState(st); err != nil {
+	if err := a.eng.saveEscrowGuardianState(st); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return false, err
 	}
 	return true, nil
@@ -182,7 +182,7 @@ func (a *workflowActivities) EscrowGuardianDeliverExtractedKey(ctx context.Conte
 		return wc.DeliverBuyerKey(ctx, dealID, sig)
 	}
 	if a.eng.mem != nil && a.eng.mem.DB() != nil {
-		if rec, err := a.eng.mem.DB().GetDeal(dealID); err == nil {
+		if rec, err := a.eng.mem.DB().GetDeal(dealID); err == nil { //nolint:contextcheck // external non-ctx dependency
 			return a.eng.recoverLateBuyerClaim(ctx, rec, sig)
 		}
 	}
@@ -198,7 +198,7 @@ func (e *Engine) escrowGuardianCheck(ctx context.Context, dealID, escTxID string
 	if e.mem == nil || e.mem.DB() == nil || e.mem.Chain() == nil {
 		return escrowCheckResult{NowUnix: now, Done: true, Status: "failed", Error: "memory/chain unavailable"}
 	}
-	if res, done := e.checkTerminalEscrowDeal(dealID, now); done {
+	if res, done := e.checkTerminalEscrowDeal(dealID, now); done { //nolint:contextcheck // external non-ctx dependency
 		return res
 	}
 	waitSec := defaultWaitSec

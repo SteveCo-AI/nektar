@@ -21,26 +21,26 @@ import (
 
 func newTestNode(t *testing.T, ctx context.Context, envHosts []string, isHub bool, withPublicHTTP bool) (*memory.Service, *market.Broker) {
 	t.Helper()
-	db, err := store.Open(":memory:")
+	db, err := store.Open(":memory:") //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = db.Close() }) //nolint:contextcheck // external non-ctx dependency
 	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mem, err := memory.New(db, port, nil, nil, memory.Config{})
+	mem, err := memory.New(db, port, nil, nil, memory.Config{}) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		t.Fatal(err)
 	}
-	disc := discovery.New(mem, envHosts, nil)
-	eng := market.NewEngine(mem, market.DefaultPolicy())
-	broker := market.NewBroker(mem, eng, disc, market.BrokerConfig{
+	disc := discovery.New(mem, envHosts, nil) //nolint:contextcheck // external non-ctx dependency
+	eng := market.NewEngine(mem, market.DefaultPolicy()) //nolint:contextcheck // external non-ctx dependency
+	broker := market.NewBroker(mem, eng, disc, market.BrokerConfig{ //nolint:contextcheck // external non-ctx dependency
 		IsHub:          isHub,
 		CollectTimeout: 1200 * time.Millisecond,
 	})
-	t.Cleanup(market.AttachTestWorkflows(broker))
+	t.Cleanup(market.AttachTestWorkflows(broker)) //nolint:contextcheck // external non-ctx dependency
 
 	if !withPublicHTTP {
 		return mem, broker

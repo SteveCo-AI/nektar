@@ -44,7 +44,7 @@ func (a *App) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	val, _, _ := a.metricsSF.Do(wantWorkflowLine, func() (any, error) {
+	val, _, _ := a.metricsSF.Do(wantWorkflowLine, func() (any, error) { //nolint:contextcheck // singleflight callback uses WithoutCancel(r.Context())
 		if cached, ok := a.metricsCache.Get(wantWorkflowLine); ok && len(cached) > 0 {
 			return cached, nil
 		}

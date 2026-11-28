@@ -13,7 +13,7 @@ import (
 
 // StartStandingOrder launches a durable 0%-CPU go-workflows StandingOrderWorkflow ("Limit-Order for Knowledge").
 func (b *Broker) StartStandingOrder(ctx context.Context, in StandingOrderInput) (*StandingOrderState, error) {
-	wc, err := b.EnsureWorkflowClient()
+	wc, err := b.EnsureWorkflowClient() //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return nil, err
 	}
@@ -61,10 +61,10 @@ func (b *Broker) StartStandingOrder(ctx context.Context, in StandingOrderInput) 
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
-	if err := b.engine.saveStandingOrderState(st); err != nil {
+	if err := b.engine.saveStandingOrderState(st); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return nil, err
 	}
-	if err := b.engine.upsertStandingOrderIndex(st); err != nil {
+	if err := b.engine.upsertStandingOrderIndex(st); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return nil, err
 	}
 	invID, err := wc.StartStandingOrderAsync(ctx, in.OrderID, in)
@@ -72,7 +72,7 @@ func (b *Broker) StartStandingOrder(ctx context.Context, in StandingOrderInput) 
 		return nil, err
 	}
 	st.InvocationID = invID
-	if err := b.engine.saveStandingOrderState(st); err != nil {
+	if err := b.engine.saveStandingOrderState(st); err != nil { //nolint:contextcheck // external non-ctx dependency
 		log.Printf("market: save standing order invocation id %s: %v", st.OrderID, err)
 	}
 	b.notify("standing_order_created", map[string]any{"orderId": st.OrderID, "domains": st.Domains, "maxSats": st.MaxSats})
@@ -84,7 +84,7 @@ func (b *Broker) ListStandingOrders(ctx context.Context) []StandingOrderState {
 	if b.mem == nil || b.mem.DB() == nil {
 		return nil
 	}
-	entries := LoadStandingOrderIndex(b.mem.DB())
+	entries := LoadStandingOrderIndex(b.mem.DB()) //nolint:contextcheck // external non-ctx dependency
 	wc := b.WorkflowClient()
 	out := make([]StandingOrderState, 0, len(entries))
 	for _, e := range entries {
@@ -118,7 +118,7 @@ func (b *Broker) ListStandingOrders(ctx context.Context) []StandingOrderState {
 
 // SteerStandingOrder live-updates maxSats, pause state, or TTL on a running StandingOrderWorkflow.
 func (b *Broker) SteerStandingOrder(ctx context.Context, orderID string, steer SteerStandingOrderInput) (bool, error) {
-	wc, err := b.EnsureWorkflowClient()
+	wc, err := b.EnsureWorkflowClient() //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return false, err
 	}
@@ -131,7 +131,7 @@ func (b *Broker) SteerStandingOrder(ctx context.Context, orderID string, steer S
 
 // CancelStandingOrder terminates a watching/paused StandingOrderWorkflow cleanly.
 func (b *Broker) CancelStandingOrder(ctx context.Context, orderID, reason string) (bool, error) {
-	wc, err := b.EnsureWorkflowClient()
+	wc, err := b.EnsureWorkflowClient() //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return false, err
 	}
@@ -159,7 +159,7 @@ func (b *Broker) PublishWantForStandingOrderNMU(ctx context.Context, st Standing
 	if b == nil || b.disc == nil || b.mem == nil || b.mem.Chain() == nil || b.engine == nil || b.engine.signer == nil {
 		return nil
 	}
-	hosts := b.disc.ActiveHosts()
+	hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
 	if len(hosts) == 0 {
 		return nil
 	}

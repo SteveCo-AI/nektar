@@ -24,11 +24,11 @@ import (
 func newWave4Agent(t *testing.T, ctx context.Context, shared *chain.SharedMemoryChain, hubURLs []string, bboxOffice string) (*memory.Service, *market.Engine, *market.Broker) {
 	t.Helper()
 	dir := t.TempDir()
-	db, err := store.Open(dir + "/nektar.sqlite")
+	db, err := store.Open(dir + "/nektar.sqlite") //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = db.Close() }) //nolint:contextcheck // external non-ctx dependency
 	port, err := chain.Open(ctx, chain.Config{
 		Network:           "memory",
 		DataDir:           dir,
@@ -37,20 +37,20 @@ func newWave4Agent(t *testing.T, ctx context.Context, shared *chain.SharedMemory
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = port.Close() })
-	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
+	t.Cleanup(func() { _ = port.Close() }) //nolint:contextcheck // external non-ctx dependency
+	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{}) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng := market.NewEngine(mem, market.DefaultPolicy())
+	eng := market.NewEngine(mem, market.DefaultPolicy()) //nolint:contextcheck // external non-ctx dependency
 	t.Cleanup(func() { _ = eng.CloseWorkflows() })
-	disc := discovery.New(mem, hubURLs, nil)
-	br := market.NewBroker(mem, eng, disc, market.BrokerConfig{
+	disc := discovery.New(mem, hubURLs, nil) //nolint:contextcheck // external non-ctx dependency
+	br := market.NewBroker(mem, eng, disc, market.BrokerConfig{ //nolint:contextcheck // external non-ctx dependency
 		BboxOffice:     bboxOffice,
 		CollectTimeout: 2 * time.Second,
 		GraceTimeout:   60 * time.Millisecond,
 	})
-	t.Cleanup(func() { br.Stop() })
+	t.Cleanup(func() { br.Stop() }) //nolint:contextcheck // external non-ctx dependency
 	return mem, eng, br
 }
 

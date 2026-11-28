@@ -1,0 +1,173 @@
+package memory
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+
+	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+
+	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/zk/aead"
+	"github.com/kryptokrates/nektar/internal/zk/poseidon2"
+)
+
+// ComputeFragmentZKLeaf computes the canonical BN254 Poseidon2 ZKLeaf for fragment f.
+// Plaintext is resolved cleanly (without modifying CLKA/Borg at-rest privacy):
+//   - For compact plaintext (<= 4,092 bytes): PayloadHash = Hash(DomZKLeaf, lenFr, PackBytes31(data, 132)...).
+//   - For volumetric plaintext (> 4,092 bytes): PayloadHash = PlainChunkRoot (depth-20 Poseidon2 Merkle root of 4,092B chunks).
+//   - For encrypted / forgotten fragments without available plaintext: PayloadHash = Hash(DomZKLeaf, shaLeafLo, shaLeafHi).
+func (s *Service) ComputeFragmentZKLeaf(f store.FragmentRecord, plaintext []byte) (poseidon2.LeafMeta, fr.Element) {
+	var shaLeaf, ontID, edgesRoot [32]byte
+	if b, err := hex.DecodeString(f.Leaf); err == nil && len(b) == 32 {
+		copy(shaLeaf[:], b)
+	}
+	if b, err := hex.DecodeString(f.OntologyID); err == nil && len(b) == 32 {
+		copy(ontID[:], b)
+	}
+	if f.MPERoot != "" {
+		if eb, err := hex.DecodeString(f.MPERoot); err == nil && len(eb) == 32 {
+			copy(edgesRoot[:], eb)
+		}
+	}
+
+	payloadHash := ComputeZKPayloadHash(plaintext, shaLeaf)
+	unitCount := uint32(1)
+	grade := poseidon2.GradeToUint8("C")
+	if len(f.TriplesJSON) > 0 {
+		var trs []json.RawMessage
+		if json.Unmarshal(f.TriplesJSON, &trs) == nil && len(trs) > 0 {
+			unitCount = uint32(len(trs))
+			grade = poseidon2.GradeToUint8("B")
+		}
+	}
+	if f.Distilled && f.OntologyID != "" && unitCount > 1 {
+		grade = poseidon2.GradeToUint8("A")
+	}
+
+	lvl := uint8(0)
+	if f.Level > 0 && f.Level <= 255 {
+		lvl = uint8(f.Level)
+	}
+	created := uint64(0)
+	if f.CreatedAt > 0 {
+		created = uint64(f.CreatedAt)
+	}
+
+	meta := poseidon2.LeafMeta{
+		PayloadHash: payloadHash,
+		SHALeaf:     shaLeaf,
+		OntologyID:  ontID,
+		EdgesRoot:   edgesRoot,
+		UnitCount:   unitCount,
+		Grade:       grade,
+		Level:       lvl,
+		Distilled:   f.Distilled,
+		CreatedAt:   created,
+	}
+	return meta, poseidon2.ComputeZKLeaf(meta)
+}
+
+// ComputeZKPayloadHash hashes plaintext deterministically into BN254 Fr matching both Compact and Volumetric AEAD circuits.
+func ComputeZKPayloadHash(plaintext []byte, shaLeafFallback [32]byte) fr.Element {
+	if len(plaintext) == 0 {
+		lo, hi, _ := poseidon2.Bytes32ToLimbs(shaLeafFallback[:])
+		return poseidon2.Hash(poseidon2.DomZKLeaf, lo, hi)
+	}
+	if len(plaintext) <= aead.CompactMaxBytes {
+		elems, err := poseidon2.PackBytes31(plaintext, aead.CompactMaxElems)
+		if err == nil {
+			var lenFr fr.Element
+			lenFr.SetUint64(uint64(len(plaintext)))
+			in := make([]fr.Element, 0, aead.CompactMaxElems+1)
+			in = append(in, lenFr)
+			in = append(in, elems...)
+			return poseidon2.Hash(poseidon2.DomZKLeaf, in...)
+		}
+	}
+	// Volumetric (> 4,092 bytes): PlainChunkRoot over 4,092-byte chunks matching aead.SealVolumetric.
+	numChunks := (len(plaintext) + aead.CompactMaxBytes - 1) / aead.CompactMaxBytes
+	chunkLeaves := make([]fr.Element, numChunks)
+	for i := 0; i < numChunks; i++ {
+		start := i * aead.CompactMaxBytes
+		end := start + aead.CompactMaxBytes
+		if end > len(plaintext) {
+			end = len(plaintext)
+		}
+		chunk := plaintext[start:end]
+		elems, _ := poseidon2.PackBytes31(chunk, aead.CompactMaxElems)
+		var lenFr fr.Element
+		lenFr.SetUint64(uint64(len(chunk)))
+		in := make([]fr.Element, 0, aead.CompactMaxElems+1)
+		in = append(in, lenFr)
+		in = append(in, elems...)
+		chunkLeaves[i] = poseidon2.Hash(poseidon2.DomZKChunk, in...)
+	}
+	tr, err := poseidon2.BuildTree(chunkLeaves)
+	if err != nil {
+		lo, hi, _ := poseidon2.Bytes32ToLimbs(shaLeafFallback[:])
+		return poseidon2.Hash(poseidon2.DomZKLeaf, lo, hi)
+	}
+	return tr.Root()
+}
+
+func (s *Service) buildBatchZKTree(ctx context.Context, unanchored []store.FragmentRecord) (zkRoot []byte, zkRootHex string, zkLeavesHex []string, err error) {
+	leaves := make([]fr.Element, len(unanchored))
+	zkLeavesHex = make([]string, len(unanchored))
+	opts := openPlaintextOpts{
+		callerPub: s.port.IdentityPubHex(),
+	}
+	for i, f := range unanchored {
+		plain := f.Data
+		ephemeral := false
+		if len(plain) == 0 && !f.Forgotten {
+			if dec, ok := s.openFragmentPlaintext(ctx, f, opts); ok && len(dec) > 0 {
+				plain = dec
+				ephemeral = true
+			}
+		}
+		_, lf := s.ComputeFragmentZKLeaf(f, plain)
+		if ephemeral {
+			clear(plain)
+		}
+		leaves[i] = lf
+		zkLeavesHex[i] = poseidon2.FrToHex(lf)
+	}
+	tree, err := poseidon2.BuildTree(leaves)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	rootElem := tree.Root()
+	rb := rootElem.Bytes()
+	zkRoot = append([]byte(nil), rb[:]...)
+	return zkRoot, poseidon2.FrToHex(rootElem), zkLeavesHex, nil
+}
+
+func (s *Service) computeAnchorBatchMetaV2(shard string, zkRoot, prevStateQ, mmrRoot []byte) ([]byte, []byte) {
+	var treeHashBytes, policyHashBytes, ontologyHashBytes []byte
+	var treeHex, policyHex, ontologyHex string
+	if latestCommits, cErr := s.db.ListMemCommits(shard, "", 1); cErr == nil && len(latestCommits) > 0 && latestCommits[0].TreeHash != "" {
+		treeHex = latestCommits[0].TreeHash
+		treeHashBytes = decodeHex32(treeHex)
+	}
+	if pc := s.PolicyCommit(); pc != nil && pc.Hash != "" {
+		policyHex = pc.Hash
+		policyHashBytes = decodeHex32(policyHex)
+	}
+	if oh := s.OntologyHead(); oh != "" {
+		ontologyHex = oh
+		ontologyHashBytes = decodeHex32(ontologyHex)
+	}
+	metaHash := core.ComputeBatchMetaHashV2(treeHashBytes, policyHashBytes, ontologyHashBytes, zkRoot)
+	metaJSON, _ := json.Marshal(store.BatchAnchorZKMeta{
+		Version:      2,
+		TreeHash:     treeHex,
+		PolicyHash:   policyHex,
+		OntologyHash: ontologyHex,
+		ZKRoot:       core.ToHex(zkRoot),
+		PrevStateQ:   core.ToHex(prevStateQ),
+		MmrRoot:      core.ToHex(mmrRoot),
+	})
+	return metaHash, metaJSON
+}

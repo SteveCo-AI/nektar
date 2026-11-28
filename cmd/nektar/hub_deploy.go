@@ -369,28 +369,37 @@ func waitHubHealthAndFundAddr(localBase, envText string) (bool, string) {
 	return true, fetchHubFundAddress(hc, localBase, envText)
 }
 
+func fetchWalletFundAddress(hc *http.Client, localBase, authTok string) string {
+	req, rErr := http.NewRequestWithContext(context.Background(), http.MethodGet, localBase+"/v1/wallet", nil)
+	if rErr != nil {
+		return ""
+	}
+	if authTok != "" {
+		req.Header.Set("Authorization", "Bearer "+authTok)
+	}
+	resp, wErr := hc.Do(req)
+	if wErr != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var wm map[string]any
+	if json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&wm) != nil {
+		return ""
+	}
+	fundAddr, _ := wm["fundAddress"].(string)
+	return fundAddr
+}
+
 func fetchHubFundAddress(hc *http.Client, localBase, envText string) string {
 	authTok := extractEnvVal(envText, "NEKTAR_OPERATOR_TOKEN")
 	if authTok == "" {
 		authTok = extractEnvVal(envText, "NEKTAR_HTTP_TOKEN")
 	}
-	if req, rErr := http.NewRequestWithContext(context.Background(), http.MethodGet, localBase+"/v1/wallet", nil); rErr == nil {
-		if authTok != "" {
-			req.Header.Set("Authorization", "Bearer "+authTok)
-		}
-		if resp, wErr := hc.Do(req); wErr == nil {
-			var fundAddr string
-			if resp.StatusCode == http.StatusOK {
-				var wm map[string]any
-				if json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&wm) == nil {
-					fundAddr, _ = wm["fundAddress"].(string)
-				}
-			}
-			_ = resp.Body.Close()
-			if fundAddr != "" {
-				return fundAddr
-			}
-		}
+	if fundAddr := fetchWalletFundAddress(hc, localBase, authTok); fundAddr != "" {
+		return fundAddr
 	}
 	resp, err := httpGetWithContext(hc, localBase+"/.well-known/nektar")
 	if err != nil {

@@ -206,7 +206,7 @@ func (tb *Toolbox) ExecMarketContract(ctx context.Context, in MarketContractInpu
 			Domain:      in.Domain,
 		}), nil
 	case "subscriptions":
-		subs, err := tb.mem.DB().ListActiveSubscriptions(strings.TrimSpace(in.Shard), 0)
+		subs, err := tb.mem.DB().ListActiveSubscriptions(strings.TrimSpace(in.Shard), 0) //nolint:contextcheck // store.DB has no ctx
 		if err != nil {
 			return nil, err
 		}
@@ -244,7 +244,7 @@ func (tb *Toolbox) ExecMarketContract(ctx context.Context, in MarketContractInpu
 		if subID == "" {
 			return nil, errors.New("marketContract revokeSubscription requires subId")
 		}
-		if err := tb.mem.DB().RevokeShardSubscription(subID); err != nil {
+		if err := tb.mem.DB().RevokeShardSubscription(subID); err != nil { //nolint:contextcheck // store.DB has no ctx
 			return nil, err
 		}
 		return map[string]any{"ok": true, "revoked": subID}, nil
@@ -254,14 +254,14 @@ func (tb *Toolbox) ExecMarketContract(ctx context.Context, in MarketContractInpu
 }
 
 func (tb *Toolbox) ExecDeals(_ context.Context) map[string]any {
-	deals, _ := tb.mem.DB().ListDeals(50)
-	pending, _ := tb.mem.DB().ListPendingApprovals()
-	listings, _ := tb.mem.DB().ListSellListings()
-	reps, _ := tb.mem.DB().ListReputations()
+	deals, _ := tb.mem.DB().ListDeals(50)              //nolint:contextcheck // store.DB has no ctx
+	pending, _ := tb.mem.DB().ListPendingApprovals()   //nolint:contextcheck // store.DB has no ctx
+	listings, _ := tb.mem.DB().ListSellListings()      //nolint:contextcheck // store.DB has no ctx
+	reps, _ := tb.mem.DB().ListReputations()           //nolint:contextcheck // store.DB has no ctx
 	var liq map[string]any
 	var matcherMetrics *market.MatcherMetrics
 	if tb.broker != nil {
-		liq = tb.broker.LiquidityMetrics()
+		liq = tb.broker.LiquidityMetrics() //nolint:contextcheck // LiquidityMetrics has no ctx
 		mm := tb.broker.MatcherMetrics()
 		matcherMetrics = &mm
 	}
@@ -357,10 +357,108 @@ func (tb *Toolbox) ExecFund(ctx context.Context, in FundToolInput) (map[string]a
 		} else {
 			out["faucetTxid"] = txid
 			out["faucetSats"] = sats
-			out["balanceSats"] = ch.BalanceSats()
+			out["balanceSats"] = ch.BalanceSats() //nolint:contextcheck // BalanceSats has no ctx
 		}
 	}
 	return out, nil
+}
+
+func (tb *Toolbox) faucetTargets(hubURL string) []string {
+	if hubURL != "" {
+		return []string{strings.TrimRight(hubURL, "/")}
+	}
+	if tb.disc == nil {
+		return nil
+	}
+	var targets []string
+	for _, h := range tb.disc.ActiveHosts() { //nolint:contextcheck // ActiveHosts has no ctx
+		targets = append(targets, strings.TrimSuffix(strings.TrimRight(h, "/"), "/hub"))
+	}
+	return targets
+}
+
+func (tb *Toolbox) verifyFaucetBEEF(ctx context.Context, base, declaredTxID, beefHex string, declaredSats uint64, isLive bool) (uint64, error) {
+	if strings.TrimSpace(beefHex) == "" {
+		if isLive {
+			return 0, fmt.Errorf("faucet %s returned bare txid %s without required AtomicBEEF", base, declaredTxID)
+		}
+		return declaredSats, nil
+	}
+	rawBeef, dErr := hex.DecodeString(strings.TrimSpace(beefHex))
+	if dErr != nil {
+		return 0, fmt.Errorf("faucet %s returned invalid beefHex: %w", base, dErr)
+	}
+	_, tx, txHash, pErr := guard.ParseBEEF(rawBeef, guard.DefaultBound)
+	if pErr != nil {
+		return 0, fmt.Errorf("faucet %s returned unparseable AtomicBEEF: %w", base, pErr)
+	}
+	if tx == nil || txHash == nil {
+		return 0, fmt.Errorf("faucet %s returned empty AtomicBEEF transaction", base)
+	}
+	if !strings.EqualFold(txHash.String(), declaredTxID) {
+		return 0, fmt.Errorf("faucet %s txid %s mismatches AtomicBEEF txid %s", base, declaredTxID, txHash.String())
+	}
+	fundScript, fsErr := tb.mem.Chain().Signer().FundScript()
+	if fsErr != nil {
+		return 0, fsErr
+	}
+	var gotSats uint64
+	for _, o := range tx.Outputs {
+		if o.LockingScript != nil && bytes.Equal(*o.LockingScript, *fundScript) {
+			gotSats += o.Satoshis
+		}
+	}
+	if gotSats == 0 || (declaredSats > 0 && gotSats < declaredSats) {
+		return 0, fmt.Errorf("faucet %s BEEF pays %d sats to our address (< declared %d sats)", base, gotSats, declaredSats)
+	}
+	if !isLive {
+		return gotSats, nil
+	}
+	if _, vErr := chain.VerifyCounterpartyPaymentBEEF(ctx, rawBeef, tb.mem.Chain().Tracker(), chain.PaymentVerifyOpts{
+		ExpectedAmountSats: gotSats,
+		SettleDepth:        tb.mem.Chain().SettleDepth(),
+		AllowZeroConf:      true,
+	}); vErr != nil {
+		return 0, fmt.Errorf("faucet %s SPV verification failed: %w", base, vErr)
+	}
+	if tb.mem.Chain().WalletMode() == "embedded" {
+		if _, impErr := tb.mem.Chain().ImportBEEF(ctx, rawBeef); impErr != nil {
+			return 0, fmt.Errorf("faucet %s import verified BEEF failed: %w", base, impErr)
+		}
+	}
+	return gotSats, nil
+}
+
+func (tb *Toolbox) handleFaucetHTTPResponse(ctx context.Context, base string, resp *http.Response, isLive bool) (txid string, sats uint64, handled bool, err error) {
+	var parsed struct {
+		TxID    string `json:"txid"`
+		BEEFHex string `json:"beefHex"`
+		Sats    uint64 `json:"sats"`
+		Error   string `json:"error"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&parsed)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusOK && parsed.TxID != "" {
+		gotSats, vErr := tb.verifyFaucetBEEF(ctx, base, parsed.TxID, parsed.BEEFHex, parsed.Sats, isLive)
+		if vErr != nil {
+			return "", 0, true, vErr
+		}
+		return parsed.TxID, gotSats, true, nil
+	}
+	if parsed.Error != "" {
+		return "", 0, true, errors.New(parsed.Error)
+	}
+	return "", 0, false, nil
+}
+
+func (tb *Toolbox) requestFaucetFromTarget(ctx context.Context, base string, body []byte, isLive bool) (txid string, sats uint64, handled bool, err error) {
+	if req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/faucet", bytes.NewReader(body)); reqErr == nil {
+		req.Header.Set("Content-Type", "application/json")
+		if resp, doErr := tb.httpClient.Do(req); doErr == nil {
+			return tb.handleFaucetHTTPResponse(ctx, base, resp, isLive)
+		}
+	}
+	return "", 0, false, nil
 }
 
 func (tb *Toolbox) requestFaucet(ctx context.Context, address, hubURL string) (string, uint64, error) {
@@ -373,84 +471,12 @@ func (tb *Toolbox) requestFaucet(ctx context.Context, address, hubURL string) (s
 		return txid, sats, err
 	}
 	// Otherwise call connected Hub /v1/faucet and verify carried AtomicBEEF immediately (Finding #12, #20)!
-	targets := []string{}
-	if hubURL != "" {
-		targets = append(targets, strings.TrimRight(hubURL, "/"))
-	} else if tb.disc != nil {
-		for _, h := range tb.disc.ActiveHosts() {
-			base := strings.TrimSuffix(strings.TrimRight(h, "/"), "/hub")
-			targets = append(targets, base)
-		}
-	}
 	body, _ := json.Marshal(map[string]any{"address": address})
 	isLive := tb.mem.Chain().Network() != "memory"
-	for _, base := range targets {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/faucet", bytes.NewReader(body))
-		if err != nil {
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := tb.httpClient.Do(req)
-		if err != nil {
-			continue
-		}
-		var parsed struct {
-			TxID    string `json:"txid"`
-			BEEFHex string `json:"beefHex"`
-			Sats    uint64 `json:"sats"`
-			Error   string `json:"error"`
-		}
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&parsed)
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK && parsed.TxID != "" {
-			if strings.TrimSpace(parsed.BEEFHex) == "" {
-				if isLive {
-					return "", 0, fmt.Errorf("faucet %s returned bare txid %s without required AtomicBEEF", base, parsed.TxID)
-				}
-				return parsed.TxID, parsed.Sats, nil
-			}
-			rawBeef, dErr := hex.DecodeString(strings.TrimSpace(parsed.BEEFHex))
-			if dErr != nil {
-				return "", 0, fmt.Errorf("faucet %s returned invalid beefHex: %w", base, dErr)
-			}
-			_, tx, txHash, pErr := guard.ParseBEEF(rawBeef, guard.DefaultBound)
-			if pErr != nil || tx == nil || txHash == nil {
-				return "", 0, fmt.Errorf("faucet %s returned unparseable AtomicBEEF: %v", base, pErr)
-			}
-			if !strings.EqualFold(txHash.String(), parsed.TxID) {
-				return "", 0, fmt.Errorf("faucet %s txid %s mismatches AtomicBEEF txid %s", base, parsed.TxID, txHash.String())
-			}
-			fundScript, fsErr := tb.mem.Chain().Signer().FundScript()
-			if fsErr != nil {
-				return "", 0, fsErr
-			}
-			var gotSats uint64
-			for _, o := range tx.Outputs {
-				if o.LockingScript != nil && bytes.Equal(*o.LockingScript, *fundScript) {
-					gotSats += o.Satoshis
-				}
-			}
-			if gotSats == 0 || (parsed.Sats > 0 && gotSats < parsed.Sats) {
-				return "", 0, fmt.Errorf("faucet %s BEEF pays %d sats to our address (< declared %d sats)", base, gotSats, parsed.Sats)
-			}
-			if isLive {
-				if _, vErr := chain.VerifyCounterpartyPaymentBEEF(ctx, rawBeef, tb.mem.Chain().Tracker(), chain.PaymentVerifyOpts{
-					ExpectedAmountSats: gotSats,
-					SettleDepth:        tb.mem.Chain().SettleDepth(),
-					AllowZeroConf:      true,
-				}); vErr != nil {
-					return "", 0, fmt.Errorf("faucet %s SPV verification failed: %w", base, vErr)
-				}
-				if tb.mem.Chain().WalletMode() == "embedded" {
-					if _, impErr := tb.mem.Chain().ImportBEEF(ctx, rawBeef); impErr != nil {
-						return "", 0, fmt.Errorf("faucet %s import verified BEEF failed: %w", base, impErr)
-					}
-				}
-			}
-			return parsed.TxID, gotSats, nil
-		}
-		if parsed.Error != "" {
-			return "", 0, errors.New(parsed.Error)
+	for _, base := range tb.faucetTargets(hubURL) { //nolint:contextcheck // ActiveHosts has no ctx
+		txid, sats, handled, err := tb.requestFaucetFromTarget(ctx, base, body, isLive)
+		if handled {
+			return txid, sats, err
 		}
 	}
 	return "", 0, errors.New("no testnet faucet reachable (join a hub with faucet enabled or send test coins to your fee address)")

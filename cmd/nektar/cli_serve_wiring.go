@@ -73,17 +73,12 @@ func ensureHubDefaultSellerPolicy(rt *runtimeBundle) {
 	}
 }
 
-func initEmbeddedHub(
-	ctx context.Context,
-	rt *runtimeBundle,
-	dataDirFlag, hubRoleFlag, feePresetFlag, upstreamSpinesFlag string,
-	seedBounties bool,
-) (*hub.Node, *hub.LiquidityState, []string, error) {
+func initEmbeddedHub(ctx context.Context, rt *runtimeBundle, opts serveOptions) (*hub.Node, *hub.LiquidityState, []string, error) {
 	hubDBPath := filepath.Join(rt.dataDir, "hub.sqlite")
-	if rt.mem.Chain().Network() == "memory" && dataDirFlag == "" && os.Getenv("NEKTAR_DATA_DIR") == "" {
+	if rt.mem.Chain().Network() == "memory" && opts.dataDir == "" && os.Getenv("NEKTAR_DATA_DIR") == "" {
 		hubDBPath = ":memory:"
 	}
-	feeSched, upstreamSpines := resolveHubFeeAndSpines(rt.mem.Chain().Network(), hubRoleFlag, feePresetFlag, upstreamSpinesFlag)
+	feeSched, upstreamSpines := resolveHubFeeAndSpines(rt.mem.Chain().Network(), opts.hubRole, opts.feePreset, opts.upstreamSpines)
 	isLiveNet := rt.mem.Chain().Network() == "main" || rt.mem.Chain().Network() == "testnet"
 	hubNode, err := hub.NewNode(hub.Config{ //nolint:contextcheck // hub.NewNode has no context parameter
 		Network:              rt.mem.Chain().Network(),
@@ -109,7 +104,7 @@ func initEmbeddedHub(
 	ensureHubDefaultSellerPolicy(rt) //nolint:contextcheck // store/market policy calls have no context parameter
 	liqState, lErr := hub.ArmHubLiquidity(ctx, hubNode, rt.mem, hub.LiquidityConfig{
 		SeedStarterShards: true,
-		ArmBounties:       seedBounties,
+		ArmBounties:       opts.seedBounties,
 		StarterPriceSats:  90,
 		BountyRewardSats:  100,
 	})
@@ -387,17 +382,13 @@ func attachWorkflowClient(
 	broker *market.Broker,
 	app *server.App,
 	wfClient *market.WorkflowClient,
-	wfAdminDisplay string,
 	wfAliveFn func() bool,
 ) func() {
 	if wfClient == nil {
 		return func() {}
 	}
 	broker.SetWorkflowClient(wfClient)
-	if wfAdminDisplay == "" {
-		wfAdminDisplay = "embedded://workflows.sqlite"
-	}
-	app.SetWorkflowClient(wfClient, wfAdminDisplay)
+	app.SetWorkflowClient(wfClient, "embedded://workflows.sqlite")
 	if wfAliveFn != nil {
 		app.SetWorkflowLiveness(wfAliveFn)
 	}

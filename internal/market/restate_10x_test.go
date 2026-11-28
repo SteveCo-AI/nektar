@@ -232,7 +232,7 @@ func TestStandingOrderBrokerDispatchFiltersMatchingOrders(t *testing.T) {
 		engine:    eng,
 		workflows: wc,
 	}
-	br.dispatchOfferToStandingOrders(bstack.OfferAd{
+	br.dispatchOfferToStandingOrders(ctx, bstack.OfferAd{
 		OfferID:   "off-live-1",
 		Domains:   []string{"bsv"},
 		PriceSats: 200,
@@ -670,8 +670,8 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 			RefundAfter:  refundAfter,
 			MaxFee:       500,
 		}
-		_ = buyerMem.DB().SaveDeal(store.DealRecord{DealID: dealID, Role: "buyer", Status: "paid_awaiting_reveal", PaymentTxID: txid})
-		if err := RecordRevealOwedWithEscrow(buyerMem.DB(), dealID, hex.EncodeToString(sellerKey.PubKey().Compressed()), txid, 1200, int64(refundAfter), &payload); err != nil {
+		_ = buyerMem.DB().SaveDeal(store.DealRecord{DealID: dealID, Role: "buyer", Status: "paid_awaiting_reveal", PaymentTxID: txid}) //nolint:contextcheck // external non-ctx dependency
+		if err := RecordRevealOwedWithEscrow(buyerMem.DB(), dealID, hex.EncodeToString(sellerKey.PubKey().Compressed()), txid, 1200, int64(refundAfter), &payload); err != nil { //nolint:contextcheck // external non-ctx dependency
 			t.Fatalf("RecordRevealOwedWithEscrow: %v", err)
 		}
 		return txid

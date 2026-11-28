@@ -246,24 +246,31 @@ func (tb *Toolbox) callRememberTool(ctx context.Context, rawArgs json.RawMessage
 		UsageRights:    wire.UsageRights,
 		Extra:          wire.Extra,
 	}
-	if len(wire.Supersedes) > 0 && string(wire.Supersedes) != "null" {
-		var seq int64
-		if err := json.Unmarshal(wire.Supersedes, &seq); err == nil {
-			in.Supersedes = seq
-		} else {
-			var obj struct {
-				Shard string `json:"shard"`
-				Seq   int64  `json:"seq"`
-			}
-			if err := json.Unmarshal(wire.Supersedes, &obj); err == nil {
-				in.Supersedes = obj.Seq
-				if in.Shard == "" && obj.Shard != "" {
-					in.Shard = obj.Shard
-				}
-			}
+	if seq, sh := parseSupersedesField(wire.Supersedes); seq > 0 || sh != "" {
+		in.Supersedes = seq
+		if in.Shard == "" && sh != "" {
+			in.Shard = sh
 		}
 	}
 	return tb.ExecRemember(ctx, in)
+}
+
+func parseSupersedesField(raw json.RawMessage) (int64, string) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, ""
+	}
+	var seq int64
+	if json.Unmarshal(raw, &seq) == nil {
+		return seq, ""
+	}
+	var obj struct {
+		Shard string `json:"shard"`
+		Seq   int64  `json:"seq"`
+	}
+	if json.Unmarshal(raw, &obj) == nil {
+		return obj.Seq, obj.Shard
+	}
+	return 0, ""
 }
 
 func (tb *Toolbox) callRecallTool(ctx context.Context, rawArgs json.RawMessage) (any, error) {
@@ -448,7 +455,7 @@ func (tb *Toolbox) ExecImportPack(ctx context.Context, in PackToolInput) (map[st
 		if err != nil {
 			return nil, err
 		}
-		n, sh, err := tb.mem.ImportShardPackBytes(raw, in.TargetShard)
+		n, sh, err := tb.mem.ImportShardPackBytes(raw, in.TargetShard) //nolint:contextcheck // ImportShardPackBytes has no ctx
 		if err != nil {
 			return nil, err
 		}
@@ -497,6 +504,76 @@ func (tb *Toolbox) callAuthorizeTool(ctx context.Context, rawArgs json.RawMessag
 	return tb.ExecAuthorize(ctx, in)
 }
 
+func (tb *Toolbox) tryRecallMarketFallback(
+	ctx context.Context,
+	in memory.RecallInput,
+	shards []string,
+	items []memory.RecalledFragment,
+) ([]string, []memory.RecalledFragment, map[string]any) {
+	if tb.broker == nil {
+		return shards, items, nil
+	}
+	fbRes, fbErr := tb.broker.QueryFallbackOnRecallMiss(ctx, market.FallbackRecallRequest{
+		Shard:       in.Shard,
+		Query:       in.Query,
+		MaxSats:     in.MaxFallbackSats,
+		Limit:       in.Limit,
+		ForceEnable: in.AllowMarketFallback,
+	})
+	if fbRes == nil || len(fbRes.Items) == 0 {
+		if fbErr != nil {
+			return shards, items, map[string]any{"used": false, "error": fbErr.Error()}
+		}
+		return shards, items, nil
+	}
+	recalledFB, _ := tb.mem.Recall(ctx, memory.RecallInput{
+		Shard:        fbRes.TargetShard,
+		Query:        in.Query,
+		Principal:    in.Principal,
+		DisallowBorg: in.DisallowBorg,
+		Limit:        max(in.Limit, len(fbRes.Items)),
+	})
+	if len(recalledFB) > 0 {
+		items = recalledFB
+	} else {
+		items = fallbackItemsToRecalled(fbRes)
+	}
+	shards = append(shards, fbRes.TargetShard)
+	marketFallback := map[string]any{
+		"used":             true,
+		"sellerPub":        fbRes.SellerPub,
+		"sourceShard":      fbRes.Shard,
+		"targetShard":      fbRes.TargetShard,
+		"paidSats":         fbRes.PaidSats,
+		"paymentTxid":      fbRes.PaymentTxID,
+		"dealReceiptToken": fbRes.DealReceiptToken,
+		"spvVerifiedCount": fbRes.SPVVerifiedCount,
+	}
+	return shards, items, marketFallback
+}
+
+func fallbackItemsToRecalled(fbRes *market.PeerQueryResult) []memory.RecalledFragment {
+	out := make([]memory.RecalledFragment, 0, len(fbRes.Items))
+	for i, qit := range fbRes.Items {
+		var seq int64
+		if i < len(fbRes.StoredSeqs) {
+			seq = fbRes.StoredSeqs[i]
+		}
+		out = append(out, memory.RecalledFragment{
+			Shard:      fbRes.TargetShard,
+			Seq:        seq,
+			Text:       qit.Text,
+			HDP:        qit.HDP,
+			Leaf:       qit.Leaf,
+			AnchorTxID: qit.AnchorTxID,
+			Tainted:    true,
+			OntologyID: qit.OntologyID,
+			NMU:        qit.NMU,
+		})
+	}
+	return out
+}
+
 // ExecRecall supports omitted shard (returning shards + items + fragments + count for Dashboard & agents).
 func (tb *Toolbox) ExecRecall(ctx context.Context, in memory.RecallInput) (map[string]any, error) {
 	cc := CallerContextFor(ctx, in.Principal)
@@ -517,64 +594,9 @@ func (tb *Toolbox) ExecRecall(ctx context.Context, in memory.RecallInput) (map[s
 	}
 	var marketFallback map[string]any
 	if len(items) == 0 && strings.TrimSpace(in.Query) != "" {
-		if tb.broker != nil {
-			fbRes, fbErr := tb.broker.QueryFallbackOnRecallMiss(ctx, market.FallbackRecallRequest{
-				Shard:       in.Shard,
-				Query:       in.Query,
-				MaxSats:     in.MaxFallbackSats,
-				Limit:       in.Limit,
-				ForceEnable: in.AllowMarketFallback,
-			})
-			if fbRes != nil && len(fbRes.Items) > 0 {
-				recalledFB, _ := tb.mem.Recall(ctx, memory.RecallInput{
-					Shard:        fbRes.TargetShard,
-					Query:        in.Query,
-					Principal:    in.Principal,
-					DisallowBorg: in.DisallowBorg,
-					Limit:        max(in.Limit, len(fbRes.Items)),
-				})
-				if len(recalledFB) > 0 {
-					items = recalledFB
-					shards = append(shards, fbRes.TargetShard)
-				} else {
-					for i, qit := range fbRes.Items {
-						var seq int64
-						if i < len(fbRes.StoredSeqs) {
-							seq = fbRes.StoredSeqs[i]
-						}
-						items = append(items, memory.RecalledFragment{
-							Shard:      fbRes.TargetShard,
-							Seq:        seq,
-							Text:       qit.Text,
-							HDP:        qit.HDP,
-							Leaf:       qit.Leaf,
-							AnchorTxID: qit.AnchorTxID,
-							Tainted:    true,
-							OntologyID: qit.OntologyID,
-							NMU:        qit.NMU,
-						})
-					}
-					shards = append(shards, fbRes.TargetShard)
-				}
-				marketFallback = map[string]any{
-					"used":             true,
-					"sellerPub":        fbRes.SellerPub,
-					"sourceShard":      fbRes.Shard,
-					"targetShard":      fbRes.TargetShard,
-					"paidSats":         fbRes.PaidSats,
-					"paymentTxid":      fbRes.PaymentTxID,
-					"dealReceiptToken": fbRes.DealReceiptToken,
-					"spvVerifiedCount": fbRes.SPVVerifiedCount,
-				}
-			} else if fbErr != nil {
-				marketFallback = map[string]any{
-					"used":  false,
-					"error": fbErr.Error(),
-				}
-			}
-		}
+		shards, items, marketFallback = tb.tryRecallMarketFallback(ctx, in, shards, items)
 		if len(items) == 0 && len(strings.TrimSpace(in.Query)) >= 8 && tb.mem != nil && tb.mem.DB() != nil {
-			if err := tb.mem.DB().RecordRecallMiss(in.Shard, in.Query, time.Now().Unix()); err != nil {
+			if err := tb.mem.DB().RecordRecallMiss(in.Shard, in.Query, time.Now().Unix()); err != nil { //nolint:contextcheck // store.DB has no ctx
 				log.Printf("server: record recall miss shard=%q: %v", in.Shard, err)
 			}
 		}
@@ -749,7 +771,7 @@ func (tb *Toolbox) ExecConsistencyProof(ctx context.Context, in ConsistencyProof
 	if cc.FromHTTP && !cc.IsOperator && memory.IsSystemShard(in.Shard) {
 		return nil, errors.New("operator token required for system shard consistency proof")
 	}
-	cp, err := tb.mem.ConsistencyProof(in.Shard, in.FromN, in.ToN)
+	cp, err := tb.mem.ConsistencyProof(in.Shard, in.FromN, in.ToN) //nolint:contextcheck // ConsistencyProof has no ctx
 	if err != nil {
 		return nil, err
 	}

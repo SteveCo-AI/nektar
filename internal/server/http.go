@@ -379,7 +379,7 @@ func BuildStatus(ctx context.Context, mem *memory.Service, mkt *market.Engine) m
 	deals, _ := mem.DB().ListDeals(50) //nolint:contextcheck // store.DB.ListDeals has no context parameter
 	var engDeals []market.DealState
 	if mkt != nil {
-		engDeals = mkt.ListDeals()
+		engDeals = mkt.ListDeals() //nolint:contextcheck // market.Engine.ListDeals has no ctx
 	}
 	spentToday, maxDay, maxFee, txCount := mem.Chain().SpendGuard().Stats()
 	return map[string]any{

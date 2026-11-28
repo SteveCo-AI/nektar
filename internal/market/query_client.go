@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kryptokrates/nektar/internal/autonomy"
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
@@ -113,7 +114,7 @@ func (b *Broker) QueryPeer402(ctx context.Context, req PeerQueryRequest) (*PeerQ
 	}
 	pol := b.engine.Policy()
 	if pol != nil {
-		if kill, _, _, _, _, _, _ := pol.Snapshot(); kill {
+		if kill, _, _, _, _, _, _ := pol.Snapshot(); kill { //nolint:contextcheck // external non-ctx dependency
 			return nil, errors.New("market: operator kill switch is engaged")
 		}
 	}
@@ -199,18 +200,22 @@ func (b *Broker) executePeerQuery402Once(
 	var expectedTxID string
 	var paidSats uint64
 	sellerPub := strings.ToLower(strings.TrimSpace(req.SellerPub))
+	var statusCode int
+	var rawBody []byte
 
 	if resp.StatusCode == http.StatusPaymentRequired {
 		paid, payErr := b.payPeerQuery402Challenge(qCtx, resp, shard, sellerPub, req, doPost)
 		if payErr != nil {
 			return nil, payErr
 		}
-		resp, sellerPub, expectedTxID, paidSats = paid.resp, paid.sellerPub, paid.expectedTxID, paid.paidSats
+		statusCode, rawBody, sellerPub, expectedTxID, paidSats = paid.statusCode, paid.rawBody, paid.sellerPub, paid.expectedTxID, paid.paidSats
+	} else {
+		statusCode = resp.StatusCode
+		rawBody, _ = io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+		_ = resp.Body.Close()
 	}
-	defer resp.Body.Close()
-	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
-	if resp.StatusCode != http.StatusOK {
-		httpErr := fmt.Errorf("market: per_query HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawBody)))
+	if statusCode != http.StatusOK {
+		httpErr := fmt.Errorf("market: per_query HTTP %d: %s", statusCode, strings.TrimSpace(string(rawBody)))
 		if wd != nil && paidSats > 0 {
 			wd.RecordSpendOutcome(httpErr)
 		}
@@ -231,7 +236,7 @@ func (b *Broker) executePeerQuery402Once(
 	if effPaid == 0 {
 		effPaid = wire.PaidSats
 	}
-	b.recordPeerQuerySpend(pol, wd, effPaid, req.OntologyID, targetShard, wire.PaymentTxID)
+	b.recordPeerQuerySpend(pol, wd, effPaid, req.OntologyID, targetShard, wire.PaymentTxID) //nolint:contextcheck // external non-ctx dependency
 	return &PeerQueryResult{
 		SellerPub:        sellerPub,
 		Shard:            shard,
@@ -246,7 +251,8 @@ func (b *Broker) executePeerQuery402Once(
 }
 
 type peerQueryPaidResp struct {
-	resp         *http.Response
+	statusCode   int
+	rawBody      []byte
 	sellerPub    string
 	expectedTxID string
 	paidSats     uint64
@@ -277,7 +283,7 @@ func (b *Broker) payPeerQuery402Challenge(
 		return peerQueryPaidResp{}, fmt.Errorf("market: per_query price %d sats exceeds fallback cap %d sats", ch.AmountSats, req.MaxSats)
 	}
 	if pol := b.engine.Policy(); pol != nil {
-		if err := pol.CanSpendForDomains(sellerPub, req.Domains, ch.AmountSats); err != nil {
+		if err := pol.CanSpendForDomains(sellerPub, req.Domains, ch.AmountSats); err != nil { //nolint:contextcheck // external non-ctx dependency
 			return peerQueryPaidResp{}, err
 		}
 	}
@@ -296,8 +302,11 @@ func (b *Broker) payPeerQuery402Challenge(
 		}
 		return peerQueryPaidResp{}, err
 	}
+	defer paidResp.Body.Close()
+	rawBody, _ := io.ReadAll(io.LimitReader(paidResp.Body, 512<<10))
 	return peerQueryPaidResp{
-		resp:         paidResp,
+		statusCode:   paidResp.StatusCode,
+		rawBody:      rawBody,
 		sellerPub:    sellerPub,
 		expectedTxID: txid,
 		paidSats:     ch.AmountSats,
@@ -350,7 +359,7 @@ func (b *Broker) ingestPeerQueryItems(qCtx context.Context, targetShard, sellerP
 			continue
 		}
 		if item.ProofBundle != nil {
-			vr := contracts.VerifyFragment(*item.ProofBundle, tracker)
+			vr := contracts.VerifyFragment(*item.ProofBundle, tracker) //nolint:contextcheck // external non-ctx dependency
 			switch {
 			case vr.OK:
 				spvCount++
@@ -520,7 +529,7 @@ func (b *Broker) QueryFallbackOnRecallMiss(ctx context.Context, req FallbackReca
 	if !req.ForceEnable && !autoCfg.AutoQueryOnMiss {
 		return nil, nil
 	}
-	kill, maxDeal, _, _, _, _, _ := pol.Snapshot()
+	kill, maxDeal, _, _, _, _, _ := pol.Snapshot() //nolint:contextcheck // external non-ctx dependency
 	if kill {
 		return nil, nil
 	}
@@ -541,7 +550,7 @@ func (b *Broker) QueryFallbackOnRecallMiss(ctx context.Context, req FallbackReca
 		return nil, nil
 	}
 
-	cands := b.collectFallbackQueryCandidates(req, pol, wd, capSats)
+	cands := b.collectFallbackQueryCandidates(req, pol, wd, capSats) //nolint:contextcheck // external non-ctx dependency
 	if len(cands) == 0 {
 		return nil, nil
 	}

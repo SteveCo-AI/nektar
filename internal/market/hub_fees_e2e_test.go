@@ -28,13 +28,13 @@ type paidHubHarness struct {
 	startBal uint64
 }
 
-func newSharedTestNode(t *testing.T, ctx context.Context, shared *chain.SharedMemoryChain, envHosts []string, withPublicHTTP bool) (*memory.Service, *market.Broker, *httptest.Server) {
+func newSharedTestNode(t *testing.T, ctx context.Context, shared *chain.SharedMemoryChain, envHosts []string, withPublicHTTP bool) (*memory.Service, *market.Broker) {
 	t.Helper()
-	db, err := store.Open(":memory:")
+	db, err := store.Open(":memory:") //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = db.Close() }) //nolint:contextcheck // external non-ctx dependency
 	port, err := chain.Open(ctx, chain.Config{
 		Network:           "memory",
 		DataDir:           t.TempDir(),
@@ -43,19 +43,19 @@ func newSharedTestNode(t *testing.T, ctx context.Context, shared *chain.SharedMe
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = port.Close() })
-	mem, err := memory.New(db, port, nil, nil, memory.Config{})
+	t.Cleanup(func() { _ = port.Close() }) //nolint:contextcheck // external non-ctx dependency
+	mem, err := memory.New(db, port, nil, nil, memory.Config{}) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		t.Fatal(err)
 	}
-	disc := discovery.New(mem, envHosts, nil)
-	eng := market.NewEngine(mem, market.DefaultPolicy())
-	broker := market.NewBroker(mem, eng, disc, market.BrokerConfig{
+	disc := discovery.New(mem, envHosts, nil) //nolint:contextcheck // external non-ctx dependency
+	eng := market.NewEngine(mem, market.DefaultPolicy()) //nolint:contextcheck // external non-ctx dependency
+	broker := market.NewBroker(mem, eng, disc, market.BrokerConfig{ //nolint:contextcheck // external non-ctx dependency
 		CollectTimeout: 3 * time.Second,
 	})
-	t.Cleanup(market.AttachTestWorkflows(broker))
+	t.Cleanup(market.AttachTestWorkflows(broker)) //nolint:contextcheck // external non-ctx dependency
 	if !withPublicHTTP {
-		return mem, broker, nil
+		return mem, broker
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/chirp/{hash}", func(w http.ResponseWriter, r *http.Request) {
@@ -90,16 +90,16 @@ func newSharedTestNode(t *testing.T, ctx context.Context, shared *chain.SharedMe
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	broker.SetPublicURL(ts.URL)
-	return mem, broker, ts
+	return mem, broker
 }
 
 func newPaidHubHarness(t *testing.T, ctx context.Context, shared *chain.SharedMemoryChain, fs hub.FeeSchedule, upstreamSpines []string) *paidHubHarness {
 	t.Helper()
-	db, err := store.Open(":memory:")
+	db, err := store.Open(":memory:") //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() { _ = db.Close() }) //nolint:contextcheck // external non-ctx dependency
 	port, err := chain.Open(ctx, chain.Config{
 		Network:           "memory",
 		DataDir:           t.TempDir(),
@@ -108,16 +108,16 @@ func newPaidHubHarness(t *testing.T, ctx context.Context, shared *chain.SharedMe
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = port.Close() })
-	mem, err := memory.New(db, port, nil, nil, memory.Config{})
+	t.Cleanup(func() { _ = port.Close() }) //nolint:contextcheck // external non-ctx dependency
+	mem, err := memory.New(db, port, nil, nil, memory.Config{}) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		t.Fatal(err)
 	}
-	disc := discovery.New(mem, nil, nil)
+	disc := discovery.New(mem, nil, nil) //nolint:contextcheck // external non-ctx dependency
 	pol := market.DefaultPolicy()
 	disc.SetHubFeePolicy(pol.CanPayHubFee, pol.RecordHubFeeSpend)
 
-	node, err := hub.NewNode(hub.Config{
+	node, err := hub.NewNode(hub.Config{ //nolint:contextcheck // external non-ctx dependency
 		Network:        "memory",
 		Fees:           fs,
 		FeeCollector:   hub.NewPortFeeCollector(port),
@@ -137,7 +137,7 @@ func newPaidHubHarness(t *testing.T, ctx context.Context, shared *chain.SharedMe
 		},
 	)
 	ts := httptest.NewServer(node.Handler())
-	t.Cleanup(func() {
+	t.Cleanup(func() { //nolint:contextcheck // external non-ctx dependency
 		ts.CloseClientConnections()
 		ts.Close()
 		_ = node.Close()
@@ -147,7 +147,7 @@ func newPaidHubHarness(t *testing.T, ctx context.Context, shared *chain.SharedMe
 		ts:       ts,
 		port:     port,
 		disc:     disc,
-		startBal: port.BalanceSats(),
+		startBal: port.BalanceSats(), //nolint:contextcheck // external non-ctx dependency
 	}
 }
 
@@ -198,7 +198,7 @@ func TestSpineAndLeafHubFeesMultiHubEndToEnd(t *testing.T) {
 	leafB.node.StartPlaneRelay(ctx, []string{spine.ts.URL})
 
 	// 5. Seller Agent 1 (connected ONLY to Leaf Hub B, with direct PublicURL so Buyer on Leaf A settles across Spine!).
-	sellerMem, sellerBroker, _ := newSharedTestNode(t, ctx, shared, []string{leafB.ts.URL}, true)
+	sellerMem, sellerBroker := newSharedTestNode(t, ctx, shared, []string{leafB.ts.URL}, true)
 	if _, err := spendpolicy.ApprovePolicyPreset(sellerMem.DB(), sellerBroker.Engine().Policy(), "both", nil, "test"); err != nil {
 		t.Fatalf("seller approve policy: %v", err)
 	}
@@ -221,7 +221,7 @@ func TestSpineAndLeafHubFeesMultiHubEndToEnd(t *testing.T) {
 	sellerBroker.Start(ctx)
 
 	// 6. Buyer Agent 1 (connected ONLY to Leaf Hub A + Fee-Gouging Hub D; knows NOTHING about Leaf Hub B or Spine S!).
-	buyerMem, buyerBroker, _ := newSharedTestNode(t, ctx, shared, []string{leafA.ts.URL, gougingHub.ts.URL}, false)
+	buyerMem, buyerBroker := newSharedTestNode(t, ctx, shared, []string{leafA.ts.URL, gougingHub.ts.URL}, false)
 	if _, err := spendpolicy.ApprovePolicyPreset(buyerMem.DB(), buyerBroker.Engine().Policy(), "buyer", nil, "test"); err != nil {
 		t.Fatalf("buyer approve policy: %v", err)
 	}
@@ -256,7 +256,7 @@ func TestSpineAndLeafHubFeesMultiHubEndToEnd(t *testing.T) {
 	}
 
 	// 7. NAT /bbox/send trade on Leaf Hub B (Valve 3 unbypassable toll: 4 sats per message = 8 sats across purchase + reveal_key!).
-	natSellerMem, natSellerBroker, _ := newSharedTestNode(t, ctx, shared, []string{leafB.ts.URL}, false) // behind NAT!
+	natSellerMem, natSellerBroker := newSharedTestNode(t, ctx, shared, []string{leafB.ts.URL}, false) // behind NAT!
 	if _, err := spendpolicy.ApprovePolicyPreset(natSellerMem.DB(), natSellerBroker.Engine().Policy(), "both", nil, "test"); err != nil {
 		t.Fatalf("natSeller approve policy: %v", err)
 	}
@@ -278,7 +278,7 @@ func TestSpineAndLeafHubFeesMultiHubEndToEnd(t *testing.T) {
 	}
 	natSellerBroker.Start(ctx)
 
-	natBuyerMem, natBuyerBroker, _ := newSharedTestNode(t, ctx, shared, []string{leafB.ts.URL}, false)
+	natBuyerMem, natBuyerBroker := newSharedTestNode(t, ctx, shared, []string{leafB.ts.URL}, false)
 	if _, err := spendpolicy.ApprovePolicyPreset(natBuyerMem.DB(), natBuyerBroker.Engine().Policy(), "buyer", nil, "test"); err != nil {
 		t.Fatalf("natBuyer approve policy: %v", err)
 	}

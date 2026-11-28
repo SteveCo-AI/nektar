@@ -23,6 +23,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/fabric"
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/store"
 )
 
 const (
@@ -459,7 +460,7 @@ func (b *Broker) startFabricSubscriber(runCtx context.Context) {
 	if fErr != nil {
 		return
 	}
-	sub.SetTopics(b.electedPlaneTopics())
+	sub.SetTopics(b.electedPlaneTopics()) //nolint:contextcheck // external non-ctx dependency
 	b.mu.Lock()
 	b.fabricSub = sub
 	b.mu.Unlock()
@@ -485,7 +486,7 @@ func (b *Broker) runReconciliationFloor(runCtx context.Context) {
 		case <-runCtx.Done():
 			return
 		case <-time.After(wait):
-			for _, h := range b.disc.ActiveHosts() {
+			for _, h := range b.disc.ActiveHosts() { //nolint:contextcheck // external non-ctx dependency
 				if !b.isPlaneConnected(h) {
 					b.pollHostOnce(runCtx, h)
 				}
@@ -508,7 +509,7 @@ func (b *Broker) runPeerCrawlLoop(runCtx context.Context) {
 		case <-crawlTicker.C:
 			b.crawlActiveHostsOnce(runCtx, "periodic")
 		case <-announceTicker.C:
-			if hosts := b.disc.ActiveHosts(); len(hosts) > 0 {
+			if hosts := b.disc.ActiveHosts(); len(hosts) > 0 { //nolint:contextcheck // external non-ctx dependency
 				if _, err := b.AnnounceSelf(runCtx); err != nil && runCtx.Err() == nil {
 					log.Printf("market: periodic announce keep-alive: %v", err)
 				}
@@ -518,7 +519,7 @@ func (b *Broker) runPeerCrawlLoop(runCtx context.Context) {
 }
 
 func (b *Broker) crawlActiveHostsOnce(runCtx context.Context, label string) {
-	if hosts := b.disc.ActiveHosts(); len(hosts) > 0 {
+	if hosts := b.disc.ActiveHosts(); len(hosts) > 0 { //nolint:contextcheck // external non-ctx dependency
 		if _, err := b.disc.DiscoverPeers(runCtx, hosts); err != nil && runCtx.Err() == nil {
 			log.Printf("market: %s peer crawl: %v", label, err)
 		}

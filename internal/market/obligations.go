@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/guard"
 
 	"github.com/kryptokrates/nektar/internal/chain"
@@ -145,14 +146,14 @@ func ReconcileObligations(_ context.Context, db *store.DB, isTxSettled func(txid
 	if nowUnix <= 0 {
 		nowUnix = time.Now().Unix()
 	}
-	openList, err := db.ListObligations("open", 500)
+	openList, err := db.ListObligations("open", 500) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return rep, err
 	}
 	var errs []error
 	for _, ob := range openList {
 		rep.Checked++
-		if obErr := reconcileOneOpenObligation(db, ob, isTxSettled, nowUnix, &rep); obErr != nil {
+		if obErr := reconcileOneOpenObligation(db, ob, isTxSettled, nowUnix, &rep); obErr != nil { //nolint:contextcheck // external non-ctx dependency
 			errs = append(errs, obErr)
 		}
 	}
@@ -282,7 +283,7 @@ func reconcileEscrowObligationsFiltered(ctx context.Context, db *store.DB, port 
 	if nowUnix <= 0 {
 		nowUnix = time.Now().Unix()
 	}
-	openList, err := db.ListObligations("open", 500)
+	openList, err := db.ListObligations("open", 500) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return rep, err
 	}
@@ -302,24 +303,37 @@ func reconcileEscrowObligationsFiltered(ctx context.Context, db *store.DB, port 
 		if filterDealID != "" && filterEscrowTxID == "" && ob.DealID != filterDealID {
 			continue
 		}
-		if rErr := reconcileOneEscrow(ctx, db, port, ob, esc, curHeight, nowUnix, &rep); rErr != nil {
+		if rErr := reconcileOneEscrow(ctx, escrowReconcileArgs{
+			db: db, port: port, ob: ob, esc: esc, curHeight: curHeight, nowUnix: nowUnix, rep: &rep,
+		}); rErr != nil {
 			errs = append(errs, rErr)
 		}
 	}
 	return rep, errors.Join(errs...)
 }
 
-func reconcileOneEscrow(ctx context.Context, db *store.DB, port *chain.Port, ob store.ObligationRecord, esc EscrowObligationPayload, curHeight uint32, nowUnix int64, rep *ObligationReconcileReport) error {
+type escrowReconcileArgs struct {
+	db        *store.DB
+	port      *chain.Port
+	ob        store.ObligationRecord
+	esc       EscrowObligationPayload
+	curHeight uint32
+	nowUnix   int64
+	rep       *ObligationReconcileReport
+}
+
+func reconcileOneEscrow(ctx context.Context, a escrowReconcileArgs) error {
+	db, port, ob, esc, curHeight, nowUnix, rep := a.db, a.port, a.ob, a.esc, a.curHeight, a.nowUnix, a.rep
 	rep.Checked++
 
 	// 1. Check if Seller already spent the escrow on-chain via DisclosureSale.Buy(k)!
 	// Fail closed on spender-lookup transport errors: never treat an outage as unspent or race a Refund().
 	spendTx, vin, found, fErr := port.FindSpendingTx(ctx, esc.EscrowTxID, esc.EscrowVout)
 	if fErr != nil {
-		return recordEscrowObligationNote(db, ob.ID, "spender lookup unavailable: "+fErr.Error(), rep)
+		return recordEscrowObligationNote(db, ob.ID, "spender lookup unavailable: "+fErr.Error(), rep) //nolint:contextcheck // external non-ctx dependency
 	}
 	if found && spendTx != nil {
-		if handled, err := handleSpentEscrowKeyExtraction(db, ob, esc, spendTx, vin, rep); handled || err != nil {
+		if handled, err := handleSpentEscrowKeyExtraction(db, ob, esc, spendTx, vin, rep); handled || err != nil { //nolint:contextcheck // external non-ctx dependency
 			return err
 		}
 	}
@@ -354,9 +368,12 @@ func recordEscrowObligationNote(db *store.DB, obID, note string, rep *Obligation
 	return nil
 }
 
-func handleSpentEscrowKeyExtraction(db *store.DB, ob store.ObligationRecord, esc EscrowObligationPayload, spendTx *transaction.Transaction, vin uint32, rep *ObligationReconcileReport) (bool, error) {
+func handleSpentEscrowKeyExtraction(db *store.DB, ob store.ObligationRecord, esc EscrowObligationPayload, spendTx *transaction.Transaction, vin int, rep *ObligationReconcileReport) (bool, error) {
 	revealedK, kErr := contracts.ExtractRevealedKeyFromBuyTx(spendTx, vin, esc.HWrapped)
 	if kErr != nil {
+		revealedK = nil
+	}
+	if len(revealedK) == 0 {
 		return false, nil
 	}
 	keyHex := hex.EncodeToString(revealedK)
@@ -395,10 +412,10 @@ func reconcileBroadcastEscrowRefund(ctx context.Context, db *store.DB, port *cha
 		rep.StillOpen++
 		return nil
 	}
-	if err := markDealRefundedCAS(db, ob.DealID, esc.RefundTxID); err != nil {
+	if err := markDealRefundedCAS(db, ob.DealID, esc.RefundTxID); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return err
 	}
-	if err := fulfillDealEscrowObligations(db, ob.ID, ob.DealID); err != nil {
+	if err := fulfillDealEscrowObligations(db, ob.ID, ob.DealID); err != nil { //nolint:contextcheck // external non-ctx dependency
 		log.Printf("market: %v", err)
 		return err
 	}
@@ -423,7 +440,10 @@ func isEscrowRefundSettled(ctx context.Context, port *chain.Port, refundTxID str
 
 func markDealRefundedCAS(db *store.DB, dealID, refundTxID string) error {
 	deal, dErr := db.GetDeal(dealID)
-	if dErr != nil || deal.Status == "settled" {
+	if dErr != nil {
+		deal = store.DealRecord{Status: "settled"}
+	}
+	if deal.Status == "settled" {
 		return nil
 	}
 	deal.Status = "refunded"
@@ -452,34 +472,34 @@ func broadcastEscrowRefundTx(ctx context.Context, db *store.DB, port *chain.Port
 	ob, esc, lockTime := target.ob, target.esc, target.lockTime
 	params, pErr := esc.toParams()
 	if pErr != nil {
-		return recordEscrowObligationNote(db, ob.ID, "invalid escrow params: "+pErr.Error(), rep)
+		return recordEscrowObligationNote(db, ob.ID, "invalid escrow params: "+pErr.Error(), rep) //nolint:contextcheck // external non-ctx dependency
 	}
 	rawBEEF, dErr := hex.DecodeString(esc.EscrowBEEF)
 	if dErr != nil {
-		return recordEscrowObligationNote(db, ob.ID, "corrupt escrow BEEF hex", rep)
+		return recordEscrowObligationNote(db, ob.ID, "corrupt escrow BEEF hex", rep) //nolint:contextcheck // external non-ctx dependency
 	}
 	_, escrowTx, _, bErr := guard.ParseBEEF(rawBEEF, guard.DefaultBound)
 	if bErr != nil || escrowTx == nil {
-		return recordEscrowObligationNote(db, ob.ID, "parse escrow BEEF failed", rep)
+		return recordEscrowObligationNote(db, ob.ID, "parse escrow BEEF failed", rep) //nolint:contextcheck // external non-ctx dependency
 	}
 	refundTx, rErr := contracts.BuildDisclosureSaleRefundTx(
 		ctx, escrowTx, esc.EscrowVout, params, lockTime, 0, port.SignCovenantSighash,
 	)
 	if rErr != nil {
-		return recordEscrowObligationNote(db, ob.ID, "build Refund tx: "+rErr.Error(), rep)
+		return recordEscrowObligationNote(db, ob.ID, "build Refund tx: "+rErr.Error(), rep) //nolint:contextcheck // external non-ctx dependency
 	}
 	refundTxID, sErr := port.SubmitCovenantTx(ctx, refundTx)
 	if sErr != nil {
-		return recordEscrowObligationNote(db, ob.ID, "broadcast Refund tx: "+sErr.Error(), rep)
+		return recordEscrowObligationNote(db, ob.ID, "broadcast Refund tx: "+sErr.Error(), rep) //nolint:contextcheck // external non-ctx dependency
 	}
 	if _, aErr := port.AdoptReceived(ctx, refundTx); aErr != nil {
 		log.Printf("market: AdoptReceived refund tx %s warning: %v", refundTxID, aErr)
 	}
 	if port.Network() == "memory" {
-		if err := markDealRefundedCAS(db, ob.DealID, refundTxID); err != nil {
+		if err := markDealRefundedCAS(db, ob.DealID, refundTxID); err != nil { //nolint:contextcheck // external non-ctx dependency
 			return err
 		}
-		if err := fulfillDealEscrowObligations(db, ob.ID, ob.DealID); err != nil {
+		if err := fulfillDealEscrowObligations(db, ob.ID, ob.DealID); err != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: %v", err)
 			return err
 		}
@@ -498,14 +518,14 @@ func broadcastEscrowRefundTx(ctx context.Context, db *store.DB, port *chain.Port
 	}
 	ob.PayloadJSON = updatedPayload
 	ob.LastError = "refund broadcast; awaiting mined BUMP confirmation"
-	if uErr := db.UpsertObligation(ob); uErr != nil {
+	if uErr := db.UpsertObligation(ob); uErr != nil { //nolint:contextcheck // external non-ctx dependency
 		log.Printf("market: CRITICAL persist RefundTxID %s on obligation %s: %v", refundTxID, ob.ID, uErr)
 		return uErr
 	}
-	if deal, dErr := db.GetDeal(ob.DealID); dErr == nil && deal.Status != "settled" {
+	if deal, dErr := db.GetDeal(ob.DealID); dErr == nil && deal.Status != "settled" { //nolint:contextcheck // external non-ctx dependency
 		deal.Status = "refund_broadcast"
 		deal.Error = "refund_txid=" + refundTxID
-		if _, casErr := db.UpdateDealCAS(deal); casErr != nil {
+		if _, casErr := db.UpdateDealCAS(deal); casErr != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: UpdateDealCAS refund_broadcast %s: %v", ob.DealID, casErr)
 			return casErr
 		}

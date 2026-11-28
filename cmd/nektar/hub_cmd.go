@@ -118,7 +118,15 @@ func parseHubRunOpts(args []string) hubRunOpts {
 			feeSched.Role = hub.HubRole(r)
 		}
 	}
-	applyHubFeeOverrides(&feeSched, visited, *wantFeeFlag, *offerFeeFlag, *announceFeeFlag, *bboxFeeFlag, *egressFeeFlag, *lookupPricesFlag, *spinePeersFlag)
+	applyHubFeeOverrides(&feeSched, visited, hubFeeOverrides{
+		wantFee:      *wantFeeFlag,
+		offerFee:     *offerFeeFlag,
+		announceFee:  *announceFeeFlag,
+		bboxFee:      *bboxFeeFlag,
+		egressFee:    *egressFeeFlag,
+		lookupPrices: *lookupPricesFlag,
+		spinePeers:   *spinePeersFlag,
+	})
 	feeSched.Normalize()
 
 	return hubRunOpts{
@@ -134,28 +142,38 @@ func parseHubRunOpts(args []string) hubRunOpts {
 	}
 }
 
-func applyHubFeeOverrides(feeSched *hub.FeeSchedule, visited map[string]bool, wantFee, offerFee, announceFee, bboxFee, egressFee uint64, lookupPrices, spinePeers string) {
+type hubFeeOverrides struct {
+	wantFee      uint64
+	offerFee     uint64
+	announceFee  uint64
+	bboxFee      uint64
+	egressFee    uint64
+	lookupPrices string
+	spinePeers   string
+}
+
+func applyHubFeeOverrides(feeSched *hub.FeeSchedule, visited map[string]bool, ov hubFeeOverrides) {
 	if visited["want-fee-sats"] {
-		feeSched.SubmitWantSats = wantFee
+		feeSched.SubmitWantSats = ov.wantFee
 	}
 	if visited["offer-fee-sats"] {
-		feeSched.SubmitOfferSats = offerFee
+		feeSched.SubmitOfferSats = ov.offerFee
 	}
 	if visited["announce-fee-sats"] {
-		feeSched.SubmitAnnounceSats = announceFee
+		feeSched.SubmitAnnounceSats = ov.announceFee
 	}
 	if visited["bbox-fee-sats"] {
-		feeSched.BboxSendSats = bboxFee
+		feeSched.BboxSendSats = ov.bboxFee
 	}
 	if visited["egress-sats-per-100"] {
-		feeSched.EgressSatsPer100Events = egressFee
+		feeSched.EgressSatsPer100Events = ov.egressFee
 	}
 	if visited["lookup-prices"] {
-		feeSched.LookupPrices = hub.ParseLookupPrices(lookupPrices)
+		feeSched.LookupPrices = hub.ParseLookupPrices(ov.lookupPrices)
 	}
 	if visited["spine-peer-pubs"] {
 		feeSched.SpinePeerPubs = nil
-		for _, p := range splitCSV(spinePeers) {
+		for _, p := range splitCSV(ov.spinePeers) {
 			feeSched.SpinePeerPubs = append(feeSched.SpinePeerPubs, strings.ToLower(p))
 		}
 	}

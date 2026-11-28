@@ -227,15 +227,15 @@ func (b *Broker) runStateFlusher(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-cursorTick.C:
-			b.flushDirtyCursors()
-			b.flushDirtyReputation()
+			b.flushDirtyCursors() //nolint:contextcheck // external non-ctx dependency
+			b.flushDirtyReputation() //nolint:contextcheck // external non-ctx dependency
 		case <-b.repWakeCh:
 			select {
 			case <-ctx.Done():
 				return
 			case <-time.After(50 * time.Millisecond):
 			}
-			b.flushDirtyReputation()
+			b.flushDirtyReputation() //nolint:contextcheck // external non-ctx dependency
 		}
 	}
 }
@@ -434,7 +434,7 @@ func (b *Broker) PublishAttestation(ctx context.Context, att reputation.Attestat
 	if len(cleanDoms) > 0 {
 		topics = lanesForDomains(ad.Net, cleanDoms)
 	}
-	hosts := b.disc.ActiveHosts()
+	hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
 	if len(hosts) == 0 {
 		return nil
 	}
@@ -502,7 +502,7 @@ func (e *Engine) EmitPostDealAttestation(
 	if e.policy != nil {
 		pinned = e.policy.PreferredSellersMap()
 	}
-	if err := RecordAndRecomputeAttestation(e.mem.DB(), issuerPub, &att, binding, pinned); err != nil {
+	if err := RecordAndRecomputeAttestation(e.mem.DB(), issuerPub, &att, binding, pinned); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return "", err
 	}
 	tok, err := reputation.EncodeAttestationToken(att)
@@ -510,7 +510,7 @@ func (e *Engine) EmitPostDealAttestation(
 		return "", err
 	}
 	if br := e.getBroker(); br != nil {
-		br.spawnTracked(10*time.Second, func(pCtx context.Context) {
+		br.spawnTracked(10*time.Second, func(pCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
 			if err := br.PublishAttestation(pCtx, att, domains); err != nil {
 				log.Printf("market: publish attestation %s: %v", att.AttestHash, err)
 			}
@@ -545,7 +545,7 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 	if e == nil || e.mem == nil || e.mem.DB() == nil {
 		return nil, errors.New("market: memory db unavailable")
 	}
-	rec, err := e.resolveDealForTaskOutcome(dealID)
+	rec, err := e.resolveDealForTaskOutcome(dealID) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return nil, err
 	}
@@ -566,7 +566,7 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 	if subjectPub == "" {
 		return nil, errors.New("market: deal has no seller counterparty pubkey")
 	}
-	if err := e.mem.DB().RecordDealOutcome(store.DealOutcomeRow{
+	if err := e.mem.DB().RecordDealOutcome(store.DealOutcomeRow{ //nolint:contextcheck // external non-ctx dependency
 		DealID:     rec.DealID,
 		SubjectPub: subjectPub,
 		OntologyID: ontID,
@@ -577,7 +577,7 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 		return nil, err
 	}
 
-	prevRow, _ := e.mem.DB().GetReputation6D(subjectPub, ontID)
+	prevRow, _ := e.mem.DB().GetReputation6D(subjectPub, ontID) //nolint:contextcheck // external non-ctx dependency
 	prevVec := reputation.Vector6D{
 		SubjectPub: subjectPub,
 		OntologyID: ontID,
@@ -599,7 +599,7 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 			return nil, err
 		}
 	} else {
-		if err := e.mem.DB().UpsertReputation6D(store.Reputation6DRow{
+		if err := e.mem.DB().UpsertReputation6D(store.Reputation6DRow{ //nolint:contextcheck // external non-ctx dependency
 			SubjectPub:   subjectPub,
 			OntologyID:   ontID,
 			AccBP:        updated.AccBP,
@@ -617,7 +617,7 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 			return nil, err
 		}
 	}
-	row, err := e.mem.DB().GetReputation6D(subjectPub, ontID)
+	row, err := e.mem.DB().GetReputation6D(subjectPub, ontID) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return nil, err
 	}

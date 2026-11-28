@@ -1039,28 +1039,12 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 		policyHashHex = pc.Hash
 	}
 	return rememberTxParams{
-		in:              in,
-		branch:          branch,
-		normPath:        normPath,
-		mediaType:       mediaType,
-		commitMsg:       strings.TrimSpace(in.CommitMessage),
-		isEncrypted:     isEncrypted,
-		now:             now,
-		data:            data,
-		contentSHA:      contentSHA,
-		prov:            prov,
-		hdp:             hdp,
-		hdpHex:          hdpHex,
-		mpeRootBytes:    mpe.Root,
-		rec:             rec,
-		graph:           graph,
-		computedNMU:     computedNMU,
-		preBuiltBlob:    preBuiltBlob,
-		genPub:          genPub,
-		genID:           genID,
-		authorPubHex:    s.commitAuthorPubHex(ctx),
-		policyHashHex:   policyHashHex,
-		ontologyHashHex: s.OntologyHead(),
+		in: in, branch: branch, normPath: normPath, mediaType: mediaType,
+		commitMsg: strings.TrimSpace(in.CommitMessage), isEncrypted: isEncrypted, now: now,
+		data: data, contentSHA: contentSHA, prov: prov, hdp: hdp, hdpHex: hdpHex,
+		mpeRootBytes: mpe.Root, rec: rec, graph: graph, computedNMU: computedNMU,
+		preBuiltBlob: preBuiltBlob, genPub: genPub, genID: genID,
+		authorPubHex: s.commitAuthorPubHex(ctx), policyHashHex: policyHashHex, ontologyHashHex: s.OntologyHead(),
 	}, nil
 }
 

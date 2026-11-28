@@ -543,6 +543,10 @@ func (s *Store) FeeEarningsSummary(sinceUnix int64) (FeeEarningsSummary, error) 
 		out.ByActionSats[action] = totalSats
 		out.ByActionCount[action] = count
 	}
+	if rErr := rows.Err(); rErr != nil {
+		rows.Close()
+		return out, rErr
+	}
 	rows.Close()
 
 	_ = s.sql.QueryRowContext(ctx, `SELECT COALESCE(SUM(total_events_delivered), 0), COUNT(1) FROM hub_egress_credits`).

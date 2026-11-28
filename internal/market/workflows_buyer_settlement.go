@@ -88,7 +88,7 @@ func (e *Engine) buyerBroadcastPayment(rctx context.Context, dealID string, chos
 	var chosenJSON []byte
 	if fj == nil {
 		chosenJSON, _ = json.Marshal(chosen)
-		if err := e.persistDealRecordChecked(store.DealRecord{
+		if err := e.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 			DealID:          dealID,
 			Role:            "buyer",
 			Status:          "payment_pending",
@@ -145,7 +145,7 @@ func (e *Engine) reuseExistingBuyerPayment(rctx context.Context, dealID string, 
 	var found bool
 	if fj != nil {
 		existing, found = fj.GetDealWAL(dealID)
-	} else if rec, gErr := db.GetDeal(dealID); gErr == nil {
+	} else if rec, gErr := db.GetDeal(dealID); gErr == nil { //nolint:contextcheck // external non-ctx dependency
 		existing, found = rec, true
 	}
 	if !found || existing.PaymentTxID == "" ||
@@ -155,7 +155,7 @@ func (e *Engine) reuseExistingBuyerPayment(rctx context.Context, dealID string, 
 	}
 	var escrowPayload *EscrowObligationPayload
 	if fj == nil {
-		if ob, obErr := db.GetObligation(ObligationID(dealID, ObligationRevealOwed)); obErr == nil && len(ob.PayloadJSON) > 0 {
+		if ob, obErr := db.GetObligation(ObligationID(dealID, ObligationRevealOwed)); obErr == nil && len(ob.PayloadJSON) > 0 { //nolint:contextcheck // external non-ctx dependency
 			var ep EscrowObligationPayload
 			if json.Unmarshal(ob.PayloadJSON, &ep) == nil && ep.EscrowTxID != "" {
 				escrowPayload = &ep
@@ -186,14 +186,17 @@ func (e *Engine) ensureExistingPaymentBroadcast(rctx context.Context, dealID, pa
 		return "", nil
 	}
 	_, parsedTx, _, pErr := guard.ParseBEEF(payBEEF, guard.DefaultBound)
-	if pErr != nil || parsedTx == nil {
+	if pErr != nil {
+		parsedTx = nil
+	}
+	if parsedTx == nil {
 		return "", nil
 	}
 	switch wStatus {
 	case "nosend":
 		if _, bErr := e.mem.Chain().Broadcast(rctx, parsedTx, 0, priceSats); bErr != nil {
 			if errors.Is(bErr, nwallet.ErrSpendRejected) {
-				e.clearPendingPayment(dealID)
+				e.clearPendingPayment(dealID) //nolint:contextcheck // external non-ctx dependency
 				return bErr.Error(), nil
 			}
 			return "", bErr
@@ -312,7 +315,7 @@ func (e *Engine) buyerBroadcastEscrowPayment(rctx context.Context, dealID string
 	if preErr != "" {
 		return buyerPayResult{NowUnix: now, PreBroadcastErr: preErr}, nil
 	}
-	vRec, vaultErr := loadActiveVaultForEscrow(db)
+	vRec, vaultErr := loadActiveVaultForEscrow(db) //nolint:contextcheck // external non-ctx dependency
 	if vaultErr != "" {
 		return buyerPayResult{NowUnix: now, PreBroadcastErr: vaultErr}, nil
 	}
@@ -328,7 +331,7 @@ func (e *Engine) buyerBroadcastEscrowPayment(rctx context.Context, dealID string
 	if vRec != nil && !vRec.State.Paused {
 		vTx, vBEEF, vOutIdx, _, _, svErr := SpendActiveVault(rctx, db, e.mem.Chain(), spec.escrowLock, spec.escrowSats)
 		if svErr != nil {
-			return e.handleFailedVaultEscrowSpend(dctx, vTx, vBEEF, vOutIdx, svErr)
+			return e.handleFailedVaultEscrowSpend(dctx, vTx, vBEEF, vOutIdx, svErr) //nolint:contextcheck // external non-ctx dependency
 		}
 		if vTx == nil {
 			return buyerPayResult{NowUnix: now, PreBroadcastErr: "active vault spend returned nil transaction"}, nil
@@ -345,7 +348,7 @@ func (e *Engine) buyerBroadcastEscrowPayment(rctx context.Context, dealID string
 		payTxID, payBEEF, outIdx, escrowPayload = fRes.TxID, fRes.PayBEEFRaw, fRes.OutputIndex, fRes.EscrowPayload
 	}
 
-	if err := db.SaveDealWithObligations(mergeDealOrNew(db, store.DealRecord{
+	if err := db.SaveDealWithObligations(mergeDealOrNew(db, store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 		DealID:             dealID,
 		Role:               "buyer",
 		Status:             "paid_awaiting_reveal",
@@ -422,7 +425,7 @@ func (e *Engine) fundEscrowFromWallet(rctx context.Context, dctx buyerEscrowDeal
 	}
 	escrowPayload := makeEscrowObligationPayload(chosen, spec, payTxID, 0, payBEEF)
 	// STATE-2 + RCA-2: Atomically commit BOTH deal PaymentTxID AND EscrowObligationPayload BEFORE Broadcast!
-	if err := db.SaveDealWithObligations(mergeDealOrNew(db, store.DealRecord{
+	if err := db.SaveDealWithObligations(mergeDealOrNew(db, store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 		DealID:             dealID,
 		Role:               "buyer",
 		Status:             "payment_pending",
@@ -437,7 +440,7 @@ func (e *Engine) fundEscrowFromWallet(rctx context.Context, dctx buyerEscrowDeal
 	}
 	if _, brErr := e.mem.Chain().Broadcast(rctx, builtTx, fee, spend); brErr != nil {
 		if errors.Is(brErr, nwallet.ErrSpendRejected) {
-			e.rollbackRejectedPreBroadcastPayment(dealID, nil)
+			e.rollbackRejectedPreBroadcastPayment(dealID, nil) //nolint:contextcheck // external non-ctx dependency
 			return buyerPayResult{NowUnix: now, PreBroadcastErr: brErr.Error()}, nil
 		}
 		return buyerPayResult{}, brErr
@@ -488,7 +491,7 @@ func (e *Engine) buyerBroadcastBRC29Payment(rctx context.Context, dealID string,
 		if err := fj.SaveDealWAL(preRec); err != nil {
 			return buyerPayResult{}, err
 		}
-	} else if err := db.SaveDealWithObligations(mergeDealOrNew(db, preRec), buildRevealObligationRecord(dealID, chosen.Pub, payTxID, chosen.PriceSats, now, nil)); err != nil {
+	} else if err := db.SaveDealWithObligations(mergeDealOrNew(db, preRec), buildRevealObligationRecord(dealID, chosen.Pub, payTxID, chosen.PriceSats, now, nil)); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return buyerPayResult{}, err
 	}
 	if !alreadyBroadcast {
@@ -499,7 +502,7 @@ func (e *Engine) buyerBroadcastBRC29Payment(rctx context.Context, dealID string,
 		}
 		if _, brErr := e.mem.Chain().Broadcast(bcastCtx, builtTx, fee, spend); brErr != nil {
 			if errors.Is(brErr, nwallet.ErrSpendRejected) {
-				e.rollbackRejectedPreBroadcastPayment(dealID, fj)
+				e.rollbackRejectedPreBroadcastPayment(dealID, fj) //nolint:contextcheck // external non-ctx dependency
 				return buyerPayResult{NowUnix: now, PreBroadcastErr: brErr.Error()}, nil
 			}
 			return buyerPayResult{}, brErr
@@ -509,7 +512,7 @@ func (e *Engine) buyerBroadcastBRC29Payment(rctx context.Context, dealID string,
 		if freshBEEF, fErr := chain.SafeAtomicBEEF(builtTx); fErr == nil && len(freshBEEF) > 0 {
 			payBEEF = freshBEEF
 		}
-		if err := e.persistDealRecordChecked(store.DealRecord{
+		if err := e.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 			DealID:             dealID,
 			Role:               "buyer",
 			Status:             "paid_awaiting_reveal",

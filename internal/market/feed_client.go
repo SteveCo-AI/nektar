@@ -70,6 +70,16 @@ var ErrDeadSubscriptionFeed = errors.New("market: paid subscription feed dropped
 // with fresh +/-60s replay-protected signatures. If a paid Grade S subscription feed returns 404/410/5xx or
 // drops prematurely before ExpiresAtUnix (while ctx is still active), it automatically emits a DispBP penalty
 // `nektarrep1.*` attestation citing cfg.DealReceipt so dead-feed sellers lose their Grade S ranking bonus.
+type feedStreamState struct {
+	cfg        SubscriptionStreamConfig
+	onEvent    func(eventType string, data []byte)
+	bo         *backoff.ExponentialBackOff
+	nextWait   func() time.Duration
+	lastSeq    int64
+	failures   int
+	maxRetries int
+}
+
 func (e *Engine) StreamShardSubscription(
 	ctx context.Context,
 	cfg SubscriptionStreamConfig,
@@ -78,23 +88,64 @@ func (e *Engine) StreamShardSubscription(
 	if strings.TrimSpace(cfg.FeedURL) == "" || strings.TrimSpace(cfg.Shard) == "" || strings.TrimSpace(cfg.SubID) == "" {
 		return errors.New("market: feedUrl, shard, and subId are required")
 	}
-	hc := cfg.HTTPClient
-	if hc == nil {
-		netName := ""
-		if e != nil && e.mem != nil && e.mem.Chain() != nil {
-			netName = e.mem.Chain().Network()
+	hc := e.resolveFeedHTTPClient(cfg.HTTPClient)
+	bo, nextWait := newFeedRetryBackoff(cfg.RetryBackoff, cfg.MaxRetryBackoff)
+	st := &feedStreamState{
+		cfg:        cfg,
+		onEvent:    onEvent,
+		bo:         bo,
+		nextWait:   nextWait,
+		lastSeq:    cfg.SinceSeq,
+		maxRetries: max(cfg.MaxRetries, 1),
+	}
+
+	for {
+		now := time.Now().Unix()
+		if cfg.ExpiresAtUnix > 0 && now >= cfg.ExpiresAtUnix {
+			return nil
 		}
-		hc = core.SafeHTTPClientForNetwork(netName, 0)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		req, err := e.buildSignedFeedRequest(ctx, cfg, st.lastSeq, now)
+		if err != nil {
+			return err
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			st.failures++
+			if rErr := e.retryOrSlashDeadFeed(ctx, st, err.Error(), err); rErr != nil {
+				return rErr
+			}
+			continue
+		}
+
+		done, hErr := e.handleFeedStreamResponse(ctx, resp, st)
+		if hErr != nil || done {
+			return hErr
+		}
 	}
-	maxRetries := cfg.MaxRetries
-	if maxRetries <= 0 {
-		maxRetries = 1
+}
+
+func (e *Engine) resolveFeedHTTPClient(hc *http.Client) *http.Client {
+	if hc != nil {
+		return hc
 	}
-	initBackoff := cfg.RetryBackoff
+	netName := ""
+	if e != nil && e.mem != nil && e.mem.Chain() != nil {
+		netName = e.mem.Chain().Network()
+	}
+	return core.SafeHTTPClientForNetwork(netName, 0)
+}
+
+func newFeedRetryBackoff(initBackoff, maxBackoff time.Duration) (*backoff.ExponentialBackOff, func() time.Duration) {
 	if initBackoff <= 0 {
 		initBackoff = 100 * time.Millisecond
 	}
-	maxBackoff := cfg.MaxRetryBackoff
 	if maxBackoff <= 0 {
 		maxBackoff = 60 * time.Second
 	}
@@ -106,87 +157,56 @@ func (e *Engine) StreamShardSubscription(
 	bo.MaxInterval = maxBackoff
 	bo.RandomizationFactor = 0.3
 	bo.Reset()
-	nextWait := func() time.Duration {
+	return bo, func() time.Duration {
 		d := bo.NextBackOff()
 		if d == backoff.Stop || d <= 0 {
 			return initBackoff
 		}
 		return d
 	}
+}
 
-	lastSeq := cfg.SinceSeq
-	failures := 0
-
-	for {
-		now := time.Now().Unix()
-		if cfg.ExpiresAtUnix > 0 && now >= cfg.ExpiresAtUnix {
-			return nil
+func (e *Engine) retryOrSlashDeadFeed(ctx context.Context, st *feedStreamState, reason string, cause error) error {
+	if st.failures > st.maxRetries {
+		e.slashDeadSubscriptionFeed(ctx, st.cfg, reason)
+		if cause != nil {
+			return fmt.Errorf("%w: %w", ErrDeadSubscriptionFeed, cause)
 		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		req, err := e.buildSignedFeedRequest(ctx, cfg, lastSeq, now)
-		if err != nil {
-			return err
-		}
-		resp, err := hc.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			failures++
-			if failures > maxRetries {
-				e.slashDeadSubscriptionFeed(ctx, cfg, err.Error())
-				return fmt.Errorf("%w: %w", ErrDeadSubscriptionFeed, err)
-			}
-			if wErr := waitFeedRetry(ctx, nextWait()); wErr != nil {
-				return wErr
-			}
-			continue
-		}
-
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone || resp.StatusCode >= 500 {
-			_ = resp.Body.Close()
-			failures++
-			if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone || failures > maxRetries {
-				e.slashDeadSubscriptionFeed(ctx, cfg, fmt.Sprintf("HTTP %d", resp.StatusCode))
-				return fmt.Errorf("%w: HTTP %d", ErrDeadSubscriptionFeed, resp.StatusCode)
-			}
-			if wErr := waitFeedRetry(ctx, nextWait()); wErr != nil {
-				return wErr
-			}
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			return fmt.Errorf("market: feed HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
-		}
-		// Successful SSE connection resets exponential backoff and transient failure counter.
-		bo.Reset()
-		failures = 0
-
-		expiredCleanly := consumeFeedSSEFrames(resp.Body, &lastSeq, cfg, onEvent)
-		_ = resp.Body.Close()
-
-		if expiredCleanly || ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if cfg.ExpiresAtUnix > 0 && time.Now().Unix() >= cfg.ExpiresAtUnix-5 {
-			return nil
-		}
-		// Stream dropped prematurely before ExpiresAtUnix!
-		failures++
-		if failures > maxRetries {
-			reason := fmt.Sprintf("stream closed prematurely before expiresAt=%d", cfg.ExpiresAtUnix)
-			e.slashDeadSubscriptionFeed(ctx, cfg, reason)
-			return fmt.Errorf("%w: %s", ErrDeadSubscriptionFeed, reason)
-		}
-		if wErr := waitFeedRetry(ctx, nextWait()); wErr != nil {
-			return wErr
-		}
+		return fmt.Errorf("%w: %s", ErrDeadSubscriptionFeed, reason)
 	}
+	return waitFeedRetry(ctx, st.nextWait())
+}
+
+func (e *Engine) handleFeedStreamResponse(ctx context.Context, resp *http.Response, st *feedStreamState) (done bool, err error) {
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone || resp.StatusCode >= 500 {
+		st.failures++
+		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone || st.failures > st.maxRetries {
+			e.slashDeadSubscriptionFeed(ctx, st.cfg, fmt.Sprintf("HTTP %d", resp.StatusCode))
+			return true, fmt.Errorf("%w: HTTP %d", ErrDeadSubscriptionFeed, resp.StatusCode)
+		}
+		return false, waitFeedRetry(ctx, st.nextWait())
+	}
+	if resp.StatusCode != http.StatusOK {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return true, fmt.Errorf("market: feed HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+	}
+	st.bo.Reset()
+	st.failures = 0
+
+	expiredCleanly := consumeFeedSSEFrames(resp.Body, &st.lastSeq, st.cfg, st.onEvent)
+	if expiredCleanly || ctx.Err() != nil {
+		return true, ctx.Err()
+	}
+	if st.cfg.ExpiresAtUnix > 0 && time.Now().Unix() >= st.cfg.ExpiresAtUnix-5 {
+		return true, nil
+	}
+	st.failures++
+	reason := fmt.Sprintf("stream closed prematurely before expiresAt=%d", st.cfg.ExpiresAtUnix)
+	if rErr := e.retryOrSlashDeadFeed(ctx, st, reason, nil); rErr != nil {
+		return true, rErr
+	}
+	return false, nil
 }
 
 func waitFeedRetry(ctx context.Context, d time.Duration) error {

@@ -52,20 +52,20 @@ func (m *CarrierTreeManager) MintCarrier(ctx context.Context, p bstack.MarketPay
 	}
 
 	st := m.pickStripe()
-	vout, beefHex, treeTxID, shouldPreMint, err := m.allocateSlotFromStripe(ctx, st, protoWallet)
+	slot, err := m.allocateSlotFromStripe(ctx, st, protoWallet)
 	if err != nil {
 		return nil, "", "", err
 	}
 
-	if shouldPreMint {
+	if slot.shouldPreMint {
 		m.launchAheadPreMint(context.WithoutCancel(ctx), st)
 	}
 
-	fundTx, err := m.loadOrUpgradeTreeTx(ctx, beefHex)
+	fundTx, err := m.loadOrUpgradeTreeTx(ctx, slot.beefHex)
 	if err != nil {
 		return nil, "", "", err
 	}
-	carrierTx, err := carrier.Mint(ctx, protoWallet, bstack.Originator, bstack.MarketCarrierParams, cborBytes, fundTx, vout)
+	carrierTx, err := carrier.Mint(ctx, protoWallet, bstack.Originator, bstack.MarketCarrierParams, cborBytes, fundTx, slot.vout)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("discovery: mint PushDrop carrier: %w", err)
 	}
@@ -76,22 +76,29 @@ func (m *CarrierTreeManager) MintCarrier(ctx context.Context, p bstack.MarketPay
 	if err != nil {
 		return nil, "", "", fmt.Errorf("discovery: encode carrier AtomicBEEF: %w", err)
 	}
-	return beef, fmt.Sprintf("%s.%d", treeTxID, vout), carrierTx.TxID().String(), nil
+	return beef, fmt.Sprintf("%s.%d", slot.treeTxID, slot.vout), carrierTx.TxID().String(), nil
 }
 
-func (m *CarrierTreeManager) allocateSlotFromStripe(ctx context.Context, st *carrierTreeStripe, protoWallet sdkwallet.Interface) (vout uint32, beefHex, treeTxID string, shouldPreMint bool, err error) {
+type allocatedCarrierSlot struct {
+	vout          uint32
+	beefHex       string
+	treeTxID      string
+	shouldPreMint bool
+}
+
+func (m *CarrierTreeManager) allocateSlotFromStripe(ctx context.Context, st *carrierTreeStripe, protoWallet sdkwallet.Interface) (allocatedCarrierSlot, error) {
 	for attempt := 0; attempt < 4; attempt++ {
-		if ok := m.tryTakeSlotLocked(st, &vout, &beefHex, &treeTxID, &shouldPreMint); ok {
-			return vout, beefHex, treeTxID, shouldPreMint, nil
+		if slot, ok := m.tryTakeSlotLocked(st); ok {
+			return slot, nil
 		}
 		if mErr := m.ensureActiveTree(ctx, st, protoWallet); mErr != nil {
-			return 0, "", "", false, mErr
+			return allocatedCarrierSlot{}, mErr
 		}
 	}
-	return 0, "", "", false, errors.New("discovery: funding tree exhausted")
+	return allocatedCarrierSlot{}, errors.New("discovery: funding tree exhausted")
 }
 
-func (m *CarrierTreeManager) tryTakeSlotLocked(st *carrierTreeStripe, vout *uint32, beefHex, treeTxID *string, shouldPreMint *bool) bool {
+func (m *CarrierTreeManager) tryTakeSlotLocked(st *carrierTreeStripe) (allocatedCarrierSlot, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.state.Active == nil || st.state.Active.NextIndex >= len(st.state.Active.Vouts) {
@@ -103,24 +110,26 @@ func (m *CarrierTreeManager) tryTakeSlotLocked(st *carrierTreeStripe, vout *uint
 		}
 	}
 	if st.state.Active == nil || st.state.Active.NextIndex >= len(st.state.Active.Vouts) {
-		return false
+		return allocatedCarrierSlot{}, false
 	}
 	active := st.state.Active
-	*vout = active.Vouts[active.NextIndex]
+	slot := allocatedCarrierSlot{
+		vout:     active.Vouts[active.NextIndex],
+		beefHex:  active.BEEFHex,
+		treeTxID: active.TxID,
+	}
 	active.NextIndex++
 	remaining := len(active.Vouts) - active.NextIndex
-	*beefHex = active.BEEFHex
-	*treeTxID = active.TxID
 	aheadThresh := max(2, len(active.Vouts)/4)
 	if m.aheadAt > 0 && m.aheadAt < len(active.Vouts) {
 		aheadThresh = m.aheadAt
 	}
-	*shouldPreMint = remaining <= aheadThresh && st.state.Ahead == nil && !st.minting
-	if *shouldPreMint {
+	slot.shouldPreMint = remaining <= aheadThresh && st.state.Ahead == nil && !st.minting
+	if slot.shouldPreMint {
 		st.minting = true
 	}
 	m.saveStripeLocked(st)
-	return true
+	return slot, true
 }
 
 func (m *CarrierTreeManager) launchAheadPreMint(parentCtx context.Context, stripeRef *carrierTreeStripe) {
@@ -297,8 +306,8 @@ func (m *CarrierTreeManager) reconcilePendingTree(ctx context.Context, st *carri
 }
 
 func (m *CarrierTreeManager) reconcileUnminedPendingTree(ctx context.Context, st *carrierTreeStripe, pending *FundingTreeRecord, wStatus string) error {
-	fundTx, err := m.loadOrUpgradeTreeTx(ctx, pending.BEEFHex)
-	if err != nil || fundTx == nil {
+	fundTx, _ := m.loadOrUpgradeTreeTx(ctx, pending.BEEFHex)
+	if fundTx == nil {
 		return nil
 	}
 	switch wStatus {

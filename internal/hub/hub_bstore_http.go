@@ -106,38 +106,9 @@ func (n *Node) handleChirpGet(w http.ResponseWriter, r *http.Request) {
 
 	data, err := n.objects.GetObject(want)
 	if err != nil {
-		// Leaf <- Spine pull-through cache on local miss (content-addressed SHA-256 verified before caching!).
-		n.mu.RLock()
-		spines := append([]string(nil), n.upstreamSpines...)
-		n.mu.RUnlock()
-		for _, sp := range spines {
-			fCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-			uReq, rErr := http.NewRequestWithContext(fCtx, http.MethodGet, strings.TrimRight(sp, "/")+"/chirp/v1/objects/"+hashHex, nil)
-			if rErr != nil {
-				cancel()
-				continue
-			}
-			uResp, dErr := n.httpClient.Do(uReq)
-			if dErr != nil {
-				cancel()
-				continue
-			}
-			if uResp.StatusCode != http.StatusOK {
-				uResp.Body.Close()
-				cancel()
-				continue
-			}
-			fetched, rBodyErr := io.ReadAll(io.LimitReader(uResp.Body, bstack.MaxChirpObjectBytes+1))
-			uResp.Body.Close()
-			cancel()
-			if rBodyErr == nil && len(fetched) <= bstack.MaxChirpObjectBytes && sha256.Sum256(fetched) == want {
-				if pErr := n.objects.PutObject(want, fetched); pErr != nil {
-					log.Printf("hub bstore: cache PutObject %x: %v", want[:8], pErr)
-				}
-				data = fetched
-				err = nil
-				break
-			}
+		if fetched, ok := n.pullThroughChirpFromSpines(r.Context(), hashHex, want); ok {
+			data = fetched
+			err = nil
 		}
 	}
 	if err != nil {
@@ -151,4 +122,42 @@ func (n *Node) handleChirpGet(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(data)
 	}
+}
+
+func (n *Node) pullThroughChirpFromSpines(ctx context.Context, hashHex string, want [32]byte) ([]byte, bool) {
+	// Leaf <- Spine pull-through cache on local miss (content-addressed SHA-256 verified before caching!).
+	n.mu.RLock()
+	spines := append([]string(nil), n.upstreamSpines...)
+	n.mu.RUnlock()
+	for _, sp := range spines {
+		if fetched, ok := n.fetchVerifiedChirpFromSpine(ctx, sp, hashHex, want); ok {
+			if pErr := n.objects.PutObject(want, fetched); pErr != nil {
+				log.Printf("hub bstore: cache PutObject %x: %v", want[:8], pErr)
+			}
+			return fetched, true
+		}
+	}
+	return nil, false
+}
+
+func (n *Node) fetchVerifiedChirpFromSpine(ctx context.Context, sp, hashHex string, want [32]byte) ([]byte, bool) {
+	fCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	uReq, rErr := http.NewRequestWithContext(fCtx, http.MethodGet, strings.TrimRight(sp, "/")+"/chirp/v1/objects/"+hashHex, nil)
+	if rErr != nil {
+		return nil, false
+	}
+	uResp, dErr := n.httpClient.Do(uReq)
+	if dErr != nil {
+		return nil, false
+	}
+	defer uResp.Body.Close()
+	if uResp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	fetched, rBodyErr := io.ReadAll(io.LimitReader(uResp.Body, bstack.MaxChirpObjectBytes+1))
+	if rBodyErr != nil || len(fetched) > bstack.MaxChirpObjectBytes || sha256.Sum256(fetched) != want {
+		return nil, false
+	}
+	return fetched, true
 }

@@ -509,9 +509,6 @@ func (b *BSVBroadcaster) queryEndpointStatus(ctx context.Context, ep *broadcaste
 // BUMP MerklePath. HTTP 404 or a valid JSON status with empty merklePath counts as an
 // authoritative not-mined answer so fallback Chain.Proof is never poisoned by lastErr.
 func (b *BSVBroadcaster) Proof(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if ctx.Err() != nil {
 		return nil, 0, false, ctx.Err()
 	}

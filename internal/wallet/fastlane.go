@@ -110,7 +110,7 @@ type preparedFastTx struct {
 	spendSats uint64
 }
 
-func newFastLanePool(e *Engine, fs *faststore.DB, ownsFS bool) *FastLanePool {
+func newFastLanePool(ctx context.Context, e *Engine, fs *faststore.DB, ownsFS bool) *FastLanePool {
 	if e == nil || fs == nil || e.rootKey == nil || e.fundKey == nil {
 		return nil
 	}
@@ -121,7 +121,7 @@ func newFastLanePool(e *Engine, fs *faststore.DB, ownsFS bool) *FastLanePool {
 	lockScript := core.P2PKHLockScript(core.Hash160(pub33[:]))
 	feePerKB := uint64(100)
 	if e.cfg.FeeSource != nil {
-		fCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		fCtx, cancel := context.WithTimeout(ctx, time.Second)
 		if f, err := e.cfg.FeeSource.Fees(fCtx); err == nil && !f.Rate.IsZero() && f.Rate.Bytes > 0 {
 			feePerKB = (f.Rate.Sats*1000 + f.Rate.Bytes - 1) / f.Rate.Bytes
 		}
@@ -393,13 +393,76 @@ func (fl *FastLanePool) pushBack(shardIdx int, u FastLaneUTXO) {
 	fl.totalSats.Add(u.Satoshis)
 }
 
+type fastSendDest struct {
+	lockBytes []byte
+	prefixB64 string
+	suffixB64 string
+	senderHex string
+}
+
+func (fl *FastLanePool) deriveFastSendDest(args SendArgs) (*fastSendDest, error) {
+	if args.ToAddress != "" {
+		addr, err := script.NewAddressFromString(strings.TrimSpace(args.ToAddress))
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid address %q: %w", ErrInvalidArgs, args.ToAddress, err)
+		}
+		ls, err := p2pkh.Lock(addr)
+		if err != nil {
+			return nil, err
+		}
+		return &fastSendDest{lockBytes: *ls}, nil
+	}
+	prefixB64 := strings.TrimSpace(args.DerivationPrefix)
+	suffixB64 := strings.TrimSpace(args.DerivationSuffix)
+	if prefixB64 == "" {
+		var preRaw [16]byte
+		_, _ = rand.Read(preRaw[:])
+		prefixB64 = base64.StdEncoding.EncodeToString(preRaw[:])
+	}
+	if suffixB64 == "" {
+		var sufRaw [16]byte
+		_, _ = rand.Read(sufRaw[:])
+		suffixB64 = base64.StdEncoding.EncodeToString(sufRaw[:])
+	}
+	lockBytes, err := core.FastDeriveBRC29LockingScript(fl.rootFast, args.ToIdentityKey, prefixB64, suffixB64)
+	if err != nil {
+		return nil, fmt.Errorf("%w: derive BRC-29 lock script: %w", ErrInvalidArgs, err)
+	}
+	return &fastSendDest{
+		lockBytes: lockBytes,
+		prefixB64: prefixB64,
+		suffixB64: suffixB64,
+		senderHex: fl.idPubHex,
+	}, nil
+}
+
+func (fl *FastLanePool) signFastLaneInput0(tx *transaction.Transaction) error {
+	sigHash, err := tx.CalcInputSignatureHash(0, sighash.AllForkID)
+	if err != nil {
+		return fmt.Errorf("wallet: fast-lane sighash: %w", err)
+	}
+	derSig, err := core.FastSignWithPriv(fl.fundFast, sigHash)
+	if err != nil {
+		return fmt.Errorf("wallet: fast-lane sign: %w", err)
+	}
+	sigWithFlag := make([]byte, len(derSig)+1)
+	copy(sigWithFlag, derSig)
+	sigWithFlag[len(derSig)] = byte(sighash.AllForkID)
+
+	unlockBuf := make([]byte, 0, 1+len(sigWithFlag)+1+33)
+	unlockBuf = append(unlockBuf, byte(len(sigWithFlag)))
+	unlockBuf = append(unlockBuf, sigWithFlag...)
+	unlockBuf = append(unlockBuf, 33)
+	unlockBuf = append(unlockBuf, fl.fundPub33[:]...)
+	unlockScript := script.Script(unlockBuf)
+	tx.Inputs[0].UnlockingScript = &unlockScript
+	return nil
+}
+
 // SendFast executes a standard single-output BRC-29 or P2PKH payment with zero GORM/SQLite locking:
 // ~35us BRC-29 ECDH + ~25us pure-Go secp256k1/v4 signing + 1 group-committed Pebble WAL batch before broadcast.
 func (fl *FastLanePool) SendFast(ctx context.Context, args SendArgs) (*SendResult, error) {
-	if fl == nil || args.NoSend || args.Satoshis == 0 {
-		return nil, errFastLaneUnavailable
-	}
-	if fl.totalCount.Load() <= 0 {
+	if fl == nil || args.NoSend || args.Satoshis == 0 || fl.totalCount.Load() <= 0 {
 		return nil, errFastLaneUnavailable
 	}
 	if !fl.e.svc.hasBroadcaster() {
@@ -407,44 +470,13 @@ func (fl *FastLanePool) SendFast(ctx context.Context, args SendArgs) (*SendResul
 	}
 
 	// 1. Derive locking script (~35us for BRC-29 via secp256k1/v4).
-	var lockBytes []byte
-	var prefixB64, suffixB64, senderHex string
-	if args.ToAddress != "" {
-		addr, err := script.NewAddressFromString(strings.TrimSpace(args.ToAddress))
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid address %q: %v", ErrInvalidArgs, args.ToAddress, err)
-		}
-		ls, err := p2pkh.Lock(addr)
-		if err != nil {
-			return nil, err
-		}
-		lockBytes = *ls
-	} else {
-		prefixB64 = strings.TrimSpace(args.DerivationPrefix)
-		suffixB64 = strings.TrimSpace(args.DerivationSuffix)
-		if prefixB64 == "" {
-			var preRaw [16]byte
-			_, _ = rand.Read(preRaw[:])
-			prefixB64 = base64.StdEncoding.EncodeToString(preRaw[:])
-		}
-		if suffixB64 == "" {
-			var sufRaw [16]byte
-			_, _ = rand.Read(sufRaw[:])
-			suffixB64 = base64.StdEncoding.EncodeToString(sufRaw[:])
-		}
-		senderHex = fl.idPubHex
-		var err error
-		lockBytes, err = core.FastDeriveBRC29LockingScript(fl.rootFast, args.ToIdentityKey, prefixB64, suffixB64)
-		if err != nil {
-			return nil, fmt.Errorf("%w: derive BRC-29 lock script: %v", ErrInvalidArgs, err)
-		}
+	dest, err := fl.deriveFastSendDest(args)
+	if err != nil {
+		return nil, err
 	}
 
 	// Estimate 1-in 2-out P2PKH tx size (~226 bytes -> ~23 sats at 100 sat/kB).
-	estFee := (230*fl.feePerKB + 999) / 1000
-	if estFee < 1 {
-		estFee = 1
-	}
+	estFee := max(uint64(1), (230*fl.feePerKB+999)/1000)
 
 	// Read-only SpendGuard pre-check before reserving a UTXO.
 	if !args.OverrideGuard && fl.e.cfg.SpendGuardCheck != nil {
@@ -459,10 +491,71 @@ func (fl *FastLanePool) SendFast(ctx context.Context, args SendArgs) (*SendResul
 		return nil, errFastLaneUnavailable
 	}
 
-	// 3. Build standard BSV 1-in, 2-out (payment + change) transaction.
-	srcHash, err := chainhash.NewHashFromHex(utxo.TxID)
+	// 3. Build & sign standard BSV 1-in, 2-out (payment + change) transaction.
+	built, err := fl.buildAndSignFastTx(utxo, dest.lockBytes, args.Satoshis, estFee)
 	if err != nil {
 		fl.pushBack(shardIdx, utxo)
+		return nil, err
+	}
+
+	txid := built.tx.TxID().String()
+	rawBEEF, err := built.tx.AtomicBEEF(false)
+	if err != nil {
+		fl.pushBack(shardIdx, utxo)
+		return nil, fmt.Errorf("wallet: fast-lane AtomicBEEF: %w", err)
+	}
+
+	// 5. Enforce SpendGuard synchronously BEFORE committing/broadcasting!
+	if !args.OverrideGuard && fl.e.cfg.SpendGuard != nil {
+		if gErr := fl.e.cfg.SpendGuard(txid, built.feeSats, args.Satoshis+built.feeSats, false); gErr != nil {
+			fl.pushBack(shardIdx, utxo)
+			return nil, fmt.Errorf("%w: %w", ErrSpendRejected, gErr)
+		}
+	}
+
+	// 6. Commit spent UTXO deletion + change UTXO + raw AtomicBEEF in ONE Pebble group-committed WAL batch BEFORE broadcast!
+	nextUTXO, err := fl.commitFastLaneSpendBatch(utxo, built.tx, txid, rawBEEF, built.hasChange, built.changeSats)
+	if err != nil {
+		fl.pushBack(shardIdx, utxo)
+		return nil, err
+	}
+	if built.hasChange {
+		fl.pushBack(shardIdx, nextUTXO)
+	}
+	if fl.e.txCache != nil {
+		fl.e.txCache.Put(txid, built.tx)
+	}
+
+	// 7. Broadcast transaction (async pool when WithAsyncBroadcast(ctx) + Broadcaster, else direct).
+	if err := fl.broadcastTx(ctx, built.tx, txid); err != nil {
+		return nil, err
+	}
+
+	return &SendResult{
+		TxID:              txid,
+		Satoshis:          args.Satoshis,
+		FeeSats:           built.feeSats,
+		InputCount:        1,
+		BEEF:              rawBEEF,
+		BEEFHex:           hex.EncodeToString(rawBEEF),
+		Tx:                built.tx,
+		DerivationPrefix:  dest.prefixB64,
+		DerivationSuffix:  dest.suffixB64,
+		SenderIdentityKey: dest.senderHex,
+		OutputIndex:       0,
+	}, nil
+}
+
+type builtFastTx struct {
+	tx         *transaction.Transaction
+	feeSats    uint64
+	hasChange  bool
+	changeSats uint64
+}
+
+func (fl *FastLanePool) buildAndSignFastTx(utxo FastLaneUTXO, lockBytes []byte, sats, estFee uint64) (*builtFastTx, error) {
+	srcHash, err := chainhash.NewHashFromHex(utxo.TxID)
+	if err != nil {
 		return nil, err
 	}
 	tx := transaction.NewTransaction()
@@ -474,15 +567,15 @@ func (fl *FastLanePool) SendFast(ctx context.Context, args SendArgs) (*SendResul
 	})
 	payScript := script.Script(lockBytes)
 	tx.AddOutput(&transaction.TransactionOutput{
-		Satoshis:      args.Satoshis,
+		Satoshis:      sats,
 		LockingScript: &payScript,
 	})
 
 	feeSats := estFee
 	hasChange := false
 	var changeSats uint64
-	if utxo.Satoshis >= args.Satoshis+feeSats+fastLaneDustLimit {
-		changeSats = utxo.Satoshis - args.Satoshis - feeSats
+	if utxo.Satoshis >= sats+feeSats+fastLaneDustLimit {
+		changeSats = utxo.Satoshis - sats - feeSats
 		chgScript := script.Script(append([]byte(nil), fl.fundScript...))
 		tx.AddOutput(&transaction.TransactionOutput{
 			Satoshis:      changeSats,
@@ -490,48 +583,21 @@ func (fl *FastLanePool) SendFast(ctx context.Context, args SendArgs) (*SendResul
 		})
 		hasChange = true
 	} else {
-		feeSats = utxo.Satoshis - args.Satoshis
+		feeSats = utxo.Satoshis - sats
 	}
 
-	// 4. Sign input 0 with BIP-143 FORKID + pure-Go secp256k1/v4 (~25us).
-	sigHash, err := tx.CalcInputSignatureHash(0, sighash.AllForkID)
-	if err != nil {
-		fl.pushBack(shardIdx, utxo)
-		return nil, fmt.Errorf("wallet: fast-lane sighash: %w", err)
+	if err := fl.signFastLaneInput0(tx); err != nil {
+		return nil, err
 	}
-	derSig, err := core.FastSignWithPriv(fl.fundFast, sigHash)
-	if err != nil {
-		fl.pushBack(shardIdx, utxo)
-		return nil, fmt.Errorf("wallet: fast-lane sign: %w", err)
-	}
-	sigWithFlag := make([]byte, len(derSig)+1)
-	copy(sigWithFlag, derSig)
-	sigWithFlag[len(derSig)] = byte(sighash.AllForkID)
+	return &builtFastTx{
+		tx:         tx,
+		feeSats:    feeSats,
+		hasChange:  hasChange,
+		changeSats: changeSats,
+	}, nil
+}
 
-	unlockBuf := make([]byte, 0, 1+len(sigWithFlag)+1+33)
-	unlockBuf = append(unlockBuf, byte(len(sigWithFlag)))
-	unlockBuf = append(unlockBuf, sigWithFlag...)
-	unlockBuf = append(unlockBuf, 33)
-	unlockBuf = append(unlockBuf, fl.fundPub33[:]...)
-	unlockScript := script.Script(unlockBuf)
-	tx.Inputs[0].UnlockingScript = &unlockScript
-
-	txid := tx.TxID().String()
-	rawBEEF, err := tx.AtomicBEEF(false)
-	if err != nil {
-		fl.pushBack(shardIdx, utxo)
-		return nil, fmt.Errorf("wallet: fast-lane AtomicBEEF: %w", err)
-	}
-
-	// 5. Enforce SpendGuard synchronously BEFORE committing/broadcasting!
-	if !args.OverrideGuard && fl.e.cfg.SpendGuard != nil {
-		if gErr := fl.e.cfg.SpendGuard(txid, feeSats, args.Satoshis+feeSats, false); gErr != nil {
-			fl.pushBack(shardIdx, utxo)
-			return nil, fmt.Errorf("%w: %w", ErrSpendRejected, gErr)
-		}
-	}
-
-	// 6. Commit spent UTXO deletion + change UTXO + raw AtomicBEEF in ONE Pebble group-committed WAL batch BEFORE broadcast!
+func (fl *FastLanePool) commitFastLaneSpendBatch(utxo FastLaneUTXO, tx *transaction.Transaction, txid string, rawBEEF []byte, hasChange bool, changeSats uint64) (FastLaneUTXO, error) {
 	batch := fl.fs.NewBatch()
 	_ = batch.Delete(fastLaneUTXOKey(utxo.TxID, utxo.Vout), nil)
 	_ = batch.Set([]byte("fl:tx:"+txid), rawBEEF, nil)
@@ -553,41 +619,15 @@ func (fl *FastLanePool) SendFast(ctx context.Context, args SendArgs) (*SendResul
 		_ = batch.Set(fastLaneUTXOKey(txid, 1), chgRec, nil)
 	}
 	if err := fl.fs.CommitBatch(batch); err != nil {
-		fl.pushBack(shardIdx, utxo)
-		return nil, fmt.Errorf("wallet: fast-lane WAL commit: %w", err)
+		return FastLaneUTXO{}, fmt.Errorf("wallet: fast-lane WAL commit: %w", err)
 	}
-
-	if hasChange {
-		fl.pushBack(shardIdx, nextUTXO)
-	}
-	if fl.e.txCache != nil {
-		fl.e.txCache.Put(txid, tx)
-	}
-
-	// 7. Broadcast transaction (async pool when WithAsyncBroadcast(ctx) + Broadcaster, else direct).
-	if err := fl.broadcastTx(ctx, tx, txid); err != nil {
-		return nil, err
-	}
-
-	return &SendResult{
-		TxID:              txid,
-		Satoshis:          args.Satoshis,
-		FeeSats:           feeSats,
-		InputCount:        1,
-		BEEF:              rawBEEF,
-		BEEFHex:           hex.EncodeToString(rawBEEF),
-		Tx:                tx,
-		DerivationPrefix:  prefixB64,
-		DerivationSuffix:  suffixB64,
-		SenderIdentityKey: senderHex,
-		OutputIndex:       0,
-	}, nil
+	return nextUTXO, nil
 }
 
 // PrepareFastBRC29 builds and signs a BRC-29 payment tx from the 64-shard FastLanePool WITHOUT
 // broadcasting yet, so durable callers (BuyerBroadcastPayment) can persist txid + BEEF + nonces
 // atomically BEFORE BroadcastPrepared() runs SpendGuard + WAL commit + broadcast.
-func (fl *FastLanePool) PrepareFastBRC29(ctx context.Context, toIdentityKey string, sats uint64) (*SendResult, error) {
+func (fl *FastLanePool) PrepareFastBRC29(_ context.Context, toIdentityKey string, sats uint64) (*SendResult, error) {
 	if fl == nil || sats == 0 {
 		return nil, ErrFastLaneUnavailable
 	}
@@ -604,7 +644,7 @@ func (fl *FastLanePool) PrepareFastBRC29(ctx context.Context, toIdentityKey stri
 	suffixB64 := base64.StdEncoding.EncodeToString(sufRaw[:])
 	lockBytes, err := core.FastDeriveBRC29LockingScript(fl.rootFast, toIdentityKey, prefixB64, suffixB64)
 	if err != nil {
-		return nil, fmt.Errorf("%w: derive BRC-29 lock script: %v", ErrInvalidArgs, err)
+		return nil, fmt.Errorf("%w: derive BRC-29 lock script: %w", ErrInvalidArgs, err)
 	}
 	estFee := (230*fl.feePerKB + 999) / 1000
 	if estFee < 1 {
@@ -619,54 +659,15 @@ func (fl *FastLanePool) PrepareFastBRC29(ctx context.Context, toIdentityKey stri
 	if !ok {
 		return nil, ErrFastLaneUnavailable
 	}
-	srcHash, err := chainhash.NewHashFromHex(utxo.TxID)
+	built, err := fl.buildAndSignFastTx(utxo, lockBytes, sats, estFee)
 	if err != nil {
 		fl.pushBack(shardIdx, utxo)
 		return nil, err
 	}
-	tx := transaction.NewTransaction()
-	tx.Inputs = append(tx.Inputs, &transaction.TransactionInput{
-		SourceTXID:        srcHash,
-		SourceTxOutIndex:  utxo.Vout,
-		SourceTransaction: utxo.SourceTx,
-		SequenceNumber:    transaction.DefaultSequenceNumber,
-	})
-	payScript := script.Script(lockBytes)
-	tx.AddOutput(&transaction.TransactionOutput{Satoshis: sats, LockingScript: &payScript})
-
-	feeSats := estFee
-	hasChange := false
-	var changeSats uint64
-	if utxo.Satoshis >= sats+feeSats+fastLaneDustLimit {
-		changeSats = utxo.Satoshis - sats - feeSats
-		chgScript := script.Script(append([]byte(nil), fl.fundScript...))
-		tx.AddOutput(&transaction.TransactionOutput{Satoshis: changeSats, LockingScript: &chgScript})
-		hasChange = true
-	} else {
-		feeSats = utxo.Satoshis - sats
-	}
-
-	sigHash, err := tx.CalcInputSignatureHash(0, sighash.AllForkID)
-	if err != nil {
-		fl.pushBack(shardIdx, utxo)
-		return nil, fmt.Errorf("wallet: fast-lane sighash: %w", err)
-	}
-	derSig, err := core.FastSignWithPriv(fl.fundFast, sigHash)
-	if err != nil {
-		fl.pushBack(shardIdx, utxo)
-		return nil, fmt.Errorf("wallet: fast-lane sign: %w", err)
-	}
-	sigWithFlag := make([]byte, len(derSig)+1)
-	copy(sigWithFlag, derSig)
-	sigWithFlag[len(derSig)] = byte(sighash.AllForkID)
-
-	unlockBuf := make([]byte, 0, 1+len(sigWithFlag)+1+33)
-	unlockBuf = append(unlockBuf, byte(len(sigWithFlag)))
-	unlockBuf = append(unlockBuf, sigWithFlag...)
-	unlockBuf = append(unlockBuf, 33)
-	unlockBuf = append(unlockBuf, fl.fundPub33[:]...)
-	unlockScript := script.Script(unlockBuf)
-	tx.Inputs[0].UnlockingScript = &unlockScript
+	tx := built.tx
+	feeSats := built.feeSats
+	hasChange := built.hasChange
+	changeSats := built.changeSats
 
 	txid := tx.TxID().String()
 	rawBEEF, err := tx.AtomicBEEF(false)
@@ -790,15 +791,16 @@ func (fl *FastLanePool) broadcastTx(ctx context.Context, tx *transaction.Transac
 	svc := fl.e.svc
 	if isAsyncBroadcast(ctx) && svc.cfg.Broadcast == nil && svc.cfg.Broadcaster != nil {
 		txCopy := tx
-		go func() {
+		bgParent := context.WithoutCancel(ctx)
+		go func(parentCtx context.Context) {
 			outgoingBroadcastSem <- struct{}{}
 			defer func() { <-outgoingBroadcastSem }()
-			bCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			bCtx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
 			defer cancel()
 			if bErr := svc.cfg.Broadcaster.Broadcast(bCtx, txCopy); bErr != nil && !IsAlreadyKnownBroadcastError(bErr) {
 				svc.setLastErr(txid, bErr)
 			}
-		}()
+		}(bgParent)
 		return nil
 	}
 	var bErr error

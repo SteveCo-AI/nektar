@@ -250,27 +250,59 @@ func (n *Node) handleWorkBountiesList(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
 }
 
+func validateWorkSubmission(sub *WorkSubmission, now int64) (int, string) {
+	sub.TaskID = strings.TrimSpace(sub.TaskID)
+	sub.WorkerPub = strings.ToLower(strings.TrimSpace(sub.WorkerPub))
+	sub.WorkerAddress = strings.TrimSpace(sub.WorkerAddress)
+	sub.AuditDigest = strings.ToLower(strings.TrimSpace(sub.AuditDigest))
+	if sub.TaskID == "" || sub.WorkerPub == "" || sub.WorkerAddress == "" || sub.AuditDigest == "" {
+		return http.StatusBadRequest, "taskId, workerPub, workerAddress, and auditDigest are required"
+	}
+	if sub.TS < now-bboxSkewSeconds || sub.TS > now+bboxSkewSeconds || sub.Sig == "" {
+		return http.StatusUnauthorized, "fresh signed work submission (ts + sig) required"
+	}
+	if err := bstack.VerifyArtifact(sub.WorkerPub, sub.Sig, sub.Signable()); err != nil {
+		return http.StatusUnauthorized, "invalid work submission signature"
+	}
+	return 0, ""
+}
+
+func (n *Node) finalizeWorkClaimResult(ctx context.Context, w http.ResponseWriter, taskID string, res *WorkPayoutResult) bool {
+	if n.net == "main" || n.net == "testnet" {
+		if mErr := n.store.MarkWorkClaimBroadcastCtx(ctx, taskID, res.TxID); mErr != nil {
+			log.Printf("hub: MarkWorkClaimBroadcast failed task=%s txid=%s: %v", taskID, res.TxID, mErr)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error":  "work payout broadcast succeeded but failed to record broadcast state: " + mErr.Error(),
+				"txid":   res.TxID,
+				"status": "pending",
+			})
+			return false
+		}
+		res.Status = "broadcast"
+		return true
+	}
+	if fErr := n.store.FinalizeWorkClaimCtx(ctx, taskID, res.TxID); fErr != nil {
+		log.Printf("hub: FinalizeWorkClaim failed task=%s txid=%s: %v", taskID, res.TxID, fErr)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"error":  "work payout succeeded but failed to finalize claim state: " + fErr.Error(),
+			"txid":   res.TxID,
+			"status": "pending",
+		})
+		return false
+	}
+	res.Status = "paid"
+	return true
+}
+
 func (n *Node) handleWorkBountiesSubmit(w http.ResponseWriter, r *http.Request) {
 	var sub WorkSubmission
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&sub); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	sub.TaskID = strings.TrimSpace(sub.TaskID)
-	sub.WorkerPub = strings.ToLower(strings.TrimSpace(sub.WorkerPub))
-	sub.WorkerAddress = strings.TrimSpace(sub.WorkerAddress)
-	sub.AuditDigest = strings.ToLower(strings.TrimSpace(sub.AuditDigest))
-	if sub.TaskID == "" || sub.WorkerPub == "" || sub.WorkerAddress == "" || sub.AuditDigest == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "taskId, workerPub, workerAddress, and auditDigest are required"})
-		return
-	}
 	now := time.Now().Unix()
-	if sub.TS < now-bboxSkewSeconds || sub.TS > now+bboxSkewSeconds || sub.Sig == "" {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "fresh signed work submission (ts + sig) required"})
-		return
-	}
-	if err := bstack.VerifyArtifact(sub.WorkerPub, sub.Sig, sub.Signable()); err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid work submission signature"})
+	if code, errMsg := validateWorkSubmission(&sub, now); code != 0 {
+		writeJSON(w, code, map[string]string{"error": errMsg})
 		return
 	}
 	if !n.allowPubRate(sub.WorkerPub) {
@@ -296,23 +328,15 @@ func (n *Node) handleWorkBountiesSubmit(w http.ResponseWriter, r *http.Request) 
 	}
 
 	perPubCap, globalCap := n.workCaps()
-	if err := n.store.ReserveWorkClaim(task.TaskID, task.Kind, sub.WorkerPub, task.RewardSats, perPubCap, globalCap); err != nil {
-		if errors.Is(err, ErrWorkAlreadyClaimed) {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-			return
-		}
-		if errors.Is(err, ErrWorkCapExceeded) {
-			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if err := n.store.ReserveWorkClaimCtx(r.Context(), task.TaskID, task.Kind, sub.WorkerPub, task.RewardSats, perPubCap, globalCap); err != nil {
+		writeReserveWorkError(w, err)
 		return
 	}
 
 	res, err := wh(r.Context(), task, sub)
 	if err != nil {
 		if !errors.Is(err, nwallet.ErrBroadcastUnknown) {
-			if cErr := n.store.CancelWorkClaim(task.TaskID); cErr != nil {
+			if cErr := n.store.CancelWorkClaimCtx(r.Context(), task.TaskID); cErr != nil {
 				log.Printf("hub: CancelWorkClaim failed task=%s: %v", task.TaskID, cErr)
 			}
 		}
@@ -320,34 +344,14 @@ func (n *Node) handleWorkBountiesSubmit(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if res == nil || !res.Accepted {
-		if cErr := n.store.CancelWorkClaim(task.TaskID); cErr != nil {
+		if cErr := n.store.CancelWorkClaimCtx(r.Context(), task.TaskID); cErr != nil {
 			log.Printf("hub: CancelWorkClaim failed task=%s: %v", task.TaskID, cErr)
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "work bounty payout declined"})
 		return
 	}
-	if n.net == "main" || n.net == "testnet" {
-		if mErr := n.store.MarkWorkClaimBroadcast(task.TaskID, res.TxID); mErr != nil {
-			log.Printf("hub: MarkWorkClaimBroadcast failed task=%s txid=%s: %v", task.TaskID, res.TxID, mErr)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{
-				"error":  "work payout broadcast succeeded but failed to record broadcast state: " + mErr.Error(),
-				"txid":   res.TxID,
-				"status": "pending",
-			})
-			return
-		}
-		res.Status = "broadcast"
-	} else {
-		if fErr := n.store.FinalizeWorkClaim(task.TaskID, res.TxID); fErr != nil {
-			log.Printf("hub: FinalizeWorkClaim failed task=%s txid=%s: %v", task.TaskID, res.TxID, fErr)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{
-				"error":  "work payout succeeded but failed to finalize claim state: " + fErr.Error(),
-				"txid":   res.TxID,
-				"status": "pending",
-			})
-			return
-		}
-		res.Status = "paid"
+	if !n.finalizeWorkClaimResult(r.Context(), w, task.TaskID, res) {
+		return
 	}
 	n.mu.Lock()
 	if t, ok := n.workTasks[task.TaskID]; ok {
@@ -358,11 +362,30 @@ func (n *Node) handleWorkBountiesSubmit(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, res)
 }
 
+func writeReserveWorkError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrWorkAlreadyClaimed) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	if errors.Is(err, ErrWorkCapExceeded) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+}
+
 // ReserveWorkClaim atomically enforces task uniqueness, per-pubkey 24h cap, and global 24h cap inside SQLite.
 func (s *Store) ReserveWorkClaim(taskID, kind, workerPub string, rewardSats, perPubDailyCap, globalDailyCap uint64) error {
+	return s.ReserveWorkClaimCtx(context.Background(), taskID, kind, workerPub, rewardSats, perPubDailyCap, globalDailyCap)
+}
+
+// ReserveWorkClaimCtx atomically enforces work claim caps with ctx.
+//
+//nolint:revive // mirrors ReserveWorkClaim arguments with leading ctx
+func (s *Store) ReserveWorkClaimCtx(ctx context.Context, taskID, kind, workerPub string, rewardSats, perPubDailyCap, globalDailyCap uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tx, err := s.sql.Begin()
+	tx, err := s.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -370,20 +393,20 @@ func (s *Store) ReserveWorkClaim(taskID, kind, workerPub string, rewardSats, per
 	cutoff := time.Now().Add(-24 * time.Hour).Unix()
 
 	var pubSpent int64
-	if err := tx.QueryRow(`SELECT COALESCE(SUM(reward_sats), 0) FROM hub_work_claims WHERE worker_pub = ? AND created_at >= ?`, workerPub, cutoff).Scan(&pubSpent); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(reward_sats), 0) FROM hub_work_claims WHERE worker_pub = ? AND created_at >= ?`, workerPub, cutoff).Scan(&pubSpent); err != nil {
 		return err
 	}
 	if perPubDailyCap > 0 && uint64(pubSpent)+rewardSats > perPubDailyCap {
 		return fmt.Errorf("%w: pubkey 24h cap %d sats reached", ErrWorkCapExceeded, perPubDailyCap)
 	}
 	var globalSpent int64
-	if err := tx.QueryRow(`SELECT COALESCE(SUM(reward_sats), 0) FROM hub_work_claims WHERE created_at >= ?`, cutoff).Scan(&globalSpent); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(reward_sats), 0) FROM hub_work_claims WHERE created_at >= ?`, cutoff).Scan(&globalSpent); err != nil {
 		return err
 	}
 	if globalDailyCap > 0 && uint64(globalSpent)+rewardSats > globalDailyCap {
 		return fmt.Errorf("%w: global 24h cap %d sats reached", ErrWorkCapExceeded, globalDailyCap)
 	}
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO hub_work_claims (task_id, kind, worker_pub, txid, reward_sats, status, created_at)
 		VALUES (?, ?, ?, '', ?, 'pending', ?)`,
 		taskID, kind, workerPub, rewardSats, time.Now().Unix()); err != nil {
@@ -398,17 +421,27 @@ func (s *Store) ReserveWorkClaim(taskID, kind, workerPub string, rewardSats, per
 // MarkWorkClaimBroadcast records a broadcast work payout txid while keeping status='broadcast'
 // until confirmed at settleDepth on live networks (STATE-10).
 func (s *Store) MarkWorkClaimBroadcast(taskID, txid string) error {
+	return s.MarkWorkClaimBroadcastCtx(context.Background(), taskID, txid)
+}
+
+// MarkWorkClaimBroadcastCtx records a broadcast work payout txid with ctx.
+func (s *Store) MarkWorkClaimBroadcastCtx(ctx context.Context, taskID, txid string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.sql.Exec(`UPDATE hub_work_claims SET txid = ?, status = 'broadcast' WHERE task_id = ? AND status IN ('pending', 'broadcast')`, txid, taskID)
+	_, err := s.sql.ExecContext(ctx, `UPDATE hub_work_claims SET txid = ?, status = 'broadcast' WHERE task_id = ? AND status IN ('pending', 'broadcast')`, txid, taskID)
 	return err
 }
 
 // FinalizeWorkClaim marks a work claim paid with its broadcast txid.
 func (s *Store) FinalizeWorkClaim(taskID, txid string) error {
+	return s.FinalizeWorkClaimCtx(context.Background(), taskID, txid)
+}
+
+// FinalizeWorkClaimCtx marks a work claim paid with ctx.
+func (s *Store) FinalizeWorkClaimCtx(ctx context.Context, taskID, txid string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.sql.Exec(`UPDATE hub_work_claims SET txid = ?, status = 'paid' WHERE task_id = ?`, txid, taskID)
+	_, err := s.sql.ExecContext(ctx, `UPDATE hub_work_claims SET txid = ?, status = 'paid' WHERE task_id = ?`, txid, taskID)
 	return err
 }
 
@@ -419,21 +452,26 @@ func (s *Store) FinalizeWorkClaimByTxID(txid string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.sql.Exec(`UPDATE hub_work_claims SET status = 'paid' WHERE txid = ? AND status = 'broadcast'`, txid)
+	_, err := s.sql.ExecContext(context.Background(), `UPDATE hub_work_claims SET status = 'paid' WHERE txid = ? AND status = 'broadcast'`, txid)
 	return err
 }
 
 // CancelWorkClaim removes an unbroadcast pending work claim.
 func (s *Store) CancelWorkClaim(taskID string) error {
+	return s.CancelWorkClaimCtx(context.Background(), taskID)
+}
+
+// CancelWorkClaimCtx removes an unbroadcast pending work claim with ctx.
+func (s *Store) CancelWorkClaimCtx(ctx context.Context, taskID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.sql.Exec(`DELETE FROM hub_work_claims WHERE task_id = ? AND status = 'pending'`, taskID)
+	_, err := s.sql.ExecContext(ctx, `DELETE FROM hub_work_claims WHERE task_id = ? AND status = 'pending'`, taskID)
 	return err
 }
 
 func makeDefaultWorkHandler(mem *memory.Service) WorkHandler {
-	return func(_ context.Context, task WorkTask, sub WorkSubmission) (*WorkPayoutResult, error) {
-		payCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	return func(ctx context.Context, task WorkTask, sub WorkSubmission) (*WorkPayoutResult, error) {
+		payCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
 		sendRes, err := mem.Chain().Send(payCtx, nwallet.SendArgs{
 			ToAddress:   sub.WorkerAddress,

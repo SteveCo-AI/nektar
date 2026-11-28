@@ -131,7 +131,7 @@ func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
 	if cfg.Dir != "" && !cfg.InMemoryStore {
 		dbPath = filepath.Join(cfg.Dir, "wallet.sqlite")
 	}
-	sqlDB, readDB, gormDB, err := openPureGoGORM(dbPath, cfg.InMemoryStore || dbPath == "")
+	sqlDB, readDB, gormDB, err := openPureGoGORM(ctx, dbPath, cfg.InMemoryStore || dbPath == "")
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +155,7 @@ func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
 	utxoCfg := buildUTXOManagementConfig(prof, feeSatPerKB)
 	tbLogger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 
-	provider, err := newToolboxProvider(chainNet, svc, gormDB, tbLogger, cfg, feeSatPerKB, utxoCfg)
+	provider, err := newToolboxProvider(svc, gormDB, tbLogger, cfg, feeSatPerKB, utxoCfg)
 	if err != nil {
 		closeDBs()
 		return nil, fmt.Errorf("wallet: init go-wallet-toolbox storage provider: %w", err)
@@ -269,7 +269,6 @@ func deriveEngineFundKeys(deriver *sdkwallet.CachedKeyDeriver, cfg Config) (*ec.
 }
 
 func newToolboxProvider(
-	chainNet defs.BSVNetwork,
 	svc *bcommonServices,
 	gormDB *gorm.DB,
 	tbLogger *slog.Logger,
@@ -277,6 +276,10 @@ func newToolboxProvider(
 	feeSatPerKB uint64,
 	utxoCfg defs.UTXOManagement,
 ) (*storage.Provider, error) {
+	chainNet := defs.NetworkTestnet
+	if cfg.Mainnet {
+		chainNet = defs.NetworkMainnet
+	}
 	minAgeSec := uint64(cfg.ReservationTTL.Seconds())
 	if minAgeSec == 0 {
 		minAgeSec = 1
@@ -328,8 +331,9 @@ func (e *Engine) wireServices(ctx context.Context, cfg Config, prof FuelProfile)
 	e.svc.loadTxFromDB = e.loadTxFromKnownTxs
 	e.svc.loadBeefFromDB = e.loadBeefFromStorage
 	e.svc.logf = e.logf
+	bgCtx := context.WithoutCancel(ctx)
 	e.svc.onAsyncBroadcastFailure = func(txid string) {
-		if mErr := e.MarkSubmissionUnknown(context.Background(), txid); mErr != nil {
+		if mErr := e.MarkSubmissionUnknown(bgCtx, txid); mErr != nil {
 			e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
 		}
 	}
@@ -341,7 +345,7 @@ func (e *Engine) wireServices(ctx context.Context, cfg Config, prof FuelProfile)
 		}
 	}
 
-	e.initFastLane(cfg, prof)
+	e.initFastLane(ctx, cfg, prof)
 
 	// Migrate legacy bcommon/bwallet wallet.json or nektar-pool.json into go-wallet-toolbox once.
 	if cfg.Dir != "" && !cfg.InMemoryStore {
@@ -353,7 +357,7 @@ func (e *Engine) wireServices(ctx context.Context, cfg Config, prof FuelProfile)
 	}
 }
 
-func (e *Engine) initFastLane(cfg Config, prof FuelProfile) {
+func (e *Engine) initFastLane(ctx context.Context, cfg Config, prof FuelProfile) {
 	// Initialize pure-Go Pebble WAL 64-shard FastLanePool when requested or in throughput profile.
 	if cfg.FastStore == nil && !cfg.EnableFastLane && os.Getenv("NEKTAR_FAST_WALLET") != "1" && prof.Name != "throughput" {
 		return
@@ -375,7 +379,7 @@ func (e *Engine) initFastLane(cfg Config, prof FuelProfile) {
 		}
 	}
 	if fs != nil {
-		e.fastLane = newFastLanePool(e, fs, ownsFS)
+		e.fastLane = newFastLanePool(ctx, e, fs, ownsFS)
 	}
 }
 

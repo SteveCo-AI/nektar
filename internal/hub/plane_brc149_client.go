@@ -50,54 +50,24 @@ func (n *Node) planeRelayLoop(ctx context.Context, spine string) {
 		}
 	}()
 	cursorKey := "plane:" + spine
-	cursor := uint64(n.store.GetFedCursor(cursorKey))
+	cursor := uint64(n.store.GetFedCursorCtx(relCtx, cursorKey))
 	for {
 		if relCtx.Err() != nil {
 			return
 		}
-		if n.demandDrivenUpstream {
-			// BRC-223 / 1BSV Union Rule: idle Leaf Hubs with 0 downstream listeners park at 0% CPU and 0 egress sats.
-			if len(n.ActiveDownstreamTopics()) == 0 {
-				select {
-				case <-relCtx.Done():
-					return
-				case <-n.stopCh:
-					return
-				case <-n.downInterestWake:
-					continue
-				}
+		if n.demandDrivenUpstream && len(n.ActiveDownstreamTopics()) == 0 {
+			if !n.waitForDownstreamInterest(relCtx) {
+				return
 			}
+			continue
 		}
 		// Run stream in a child context that cancels immediately when downstream topic union changes!
 		connCtx, connCancel := context.WithCancel(relCtx)
-		initialCSV := strings.Join(n.desiredUpstreamTopics(), ",")
-		reconnectedOnInterest := make(chan struct{})
-		if n.demandDrivenUpstream && n.downInterestWake != nil {
-			go func() {
-				for {
-					select {
-					case <-connCtx.Done():
-						return
-					case <-n.downInterestWake:
-						// Short 50ms debounce coalesces simultaneous agent topic registrations.
-						select {
-						case <-connCtx.Done():
-							return
-						case <-time.After(50 * time.Millisecond):
-						}
-						if nowCSV := strings.Join(n.desiredUpstreamTopics(), ","); nowCSV != initialCSV {
-							close(reconnectedOnInterest)
-							connCancel()
-							return
-						}
-					}
-				}
-			}()
-		}
+		reconnectedOnInterest := n.watchDownstreamTopicChange(connCtx, connCancel)
 		next := n.consumePlaneOnce(connCtx, spine, cursor)
 		connCancel()
 		if next > cursor {
-			if cErr := n.store.SetFedCursor(cursorKey, int64(next)); cErr != nil {
+			if cErr := n.store.SetFedCursorCtx(relCtx, cursorKey, int64(next)); cErr != nil {
 				log.Printf("hub: plane SetFedCursor key=%s cursor=%d: %v", cursorKey, next, cErr)
 			} else {
 				cursor = next
@@ -118,6 +88,47 @@ func (n *Node) planeRelayLoop(ctx context.Context, spine string) {
 		case <-time.After(backoff):
 		}
 	}
+}
+
+func (n *Node) waitForDownstreamInterest(ctx context.Context) bool {
+	// BRC-223 / 1BSV Union Rule: idle Leaf Hubs with 0 downstream listeners park at 0% CPU and 0 egress sats.
+	select {
+	case <-ctx.Done():
+		return false
+	case <-n.stopCh:
+		return false
+	case <-n.downInterestWake:
+		return true
+	}
+}
+
+func (n *Node) watchDownstreamTopicChange(connCtx context.Context, connCancel context.CancelFunc) <-chan struct{} {
+	reconnected := make(chan struct{})
+	if !n.demandDrivenUpstream || n.downInterestWake == nil {
+		return reconnected
+	}
+	initialCSV := strings.Join(n.desiredUpstreamTopics(), ",")
+	go func() {
+		for {
+			select {
+			case <-connCtx.Done():
+				return
+			case <-n.downInterestWake:
+				// Short 50ms debounce coalesces simultaneous agent topic registrations.
+				select {
+				case <-connCtx.Done():
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+				if nowCSV := strings.Join(n.desiredUpstreamTopics(), ","); nowCSV != initialCSV {
+					close(reconnected)
+					connCancel()
+					return
+				}
+			}
+		}
+	}()
+	return reconnected
 }
 
 func (n *Node) desiredUpstreamTopics() []string {
@@ -203,6 +214,58 @@ func (n *Node) tryPlaneTopup(ctx context.Context, spine string, minTopup uint64)
 	return topupFn(tCtx, spine, minTopup) == nil
 }
 
+func (n *Node) openPlaneGETWithTopup(ctx context.Context, client *http.Client, spine, rawURL, action string, cursor int64, topicsCSV string) (*http.Response, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		n.signPlaneEgressReq(req, action, spine, cursor, topicsCSV)
+		r, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if r.StatusCode == http.StatusPaymentRequired && attempt == 0 {
+			minTopup, _ := strconv.ParseUint(strings.TrimSpace(r.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
+			r.Body.Close()
+			if n.tryPlaneTopup(ctx, spine, minTopup) {
+				continue
+			}
+			return nil, fmt.Errorf("payment required (402)")
+		}
+		if r.StatusCode != http.StatusOK {
+			r.Body.Close()
+			return nil, fmt.Errorf("HTTP %d", r.StatusCode)
+		}
+		return r, nil
+	}
+	return nil, errors.New("no response")
+}
+
+func (n *Node) admitPlaneFrame(ctx context.Context, frame PlaneFrame, topicByID map[[32]byte]string) error {
+	topic, ok := topicByID[frame.TopicID]
+	if !ok || n.loopGuard.Seen(frame.BEEF, topic) {
+		return nil
+	}
+	var sErr error
+	if strings.HasPrefix(topic, "tm_nektar_bbox_") {
+		sErr = n.admitRelayedBboxPlaneFrame(ctx, frame.BEEF)
+	} else {
+		_, sErr = n.submitInternal(ctx, frame.BEEF, []string{topic}, true)
+	}
+	if sErr == nil {
+		return nil
+	}
+	// ARCH-F5: permanently refused poison frames are counted & skipped so one bad frame
+	// cannot stall the entire BRC-149 stream; transient errors hold the cursor for retry.
+	if !errors.Is(sErr, ErrHubRefused) {
+		return fmt.Errorf("seq=%d topic=%s: %w", frame.FlowSeq, topic, sErr)
+	}
+	n.poisonSkipped.Add(1)
+	n.loopGuard.MarkIfUnseen(frame.BEEF, topic)
+	return nil
+}
+
 func (n *Node) consumePlaneOnce(ctx context.Context, spine string, cursor uint64) uint64 {
 	elected := n.desiredUpstreamTopics()
 	if len(elected) == 0 && !n.demandDrivenUpstream {
@@ -217,33 +280,8 @@ func (n *Node) consumePlaneOnce(ctx context.Context, spine string, cursor uint64
 	if topicsCSV != "" {
 		u += "&topics=" + url.QueryEscape(topicsCSV)
 	}
-	var resp *http.Response
-	for attempt := 0; attempt < 2; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			return cursor
-		}
-		n.signPlaneEgressReq(req, "hub_plane", spine, int64(cursor), topicsCSV)
-		r, err := n.sseClient.Do(req)
-		if err != nil {
-			return cursor
-		}
-		if r.StatusCode == http.StatusPaymentRequired && attempt == 0 {
-			minTopup, _ := strconv.ParseUint(strings.TrimSpace(r.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
-			r.Body.Close()
-			if n.tryPlaneTopup(ctx, spine, minTopup) {
-				continue
-			}
-			return cursor
-		}
-		if r.StatusCode != http.StatusOK {
-			r.Body.Close()
-			return cursor
-		}
-		resp = r
-		break
-	}
-	if resp == nil {
+	resp, err := n.openPlaneGETWithTopup(ctx, n.sseClient, spine, u, "hub_plane", int64(cursor), topicsCSV)
+	if err != nil {
 		return cursor
 	}
 	defer resp.Body.Close()
@@ -258,7 +296,7 @@ func (n *Node) consumePlaneOnce(ctx context.Context, spine string, cursor uint64
 	lastFlush := time.Now()
 	flushCursor := func() {
 		if cursor > persistedCursor {
-			if cErr := n.store.SetFedCursor(cursorKey, int64(cursor)); cErr != nil {
+			if cErr := n.store.SetFedCursorCtx(context.WithoutCancel(ctx), cursorKey, int64(cursor)); cErr != nil {
 				log.Printf("hub: plane flushCursor SetFedCursor key=%s cursor=%d: %v", cursorKey, cursor, cErr)
 				return
 			}
@@ -279,25 +317,8 @@ func (n *Node) consumePlaneOnce(ctx context.Context, spine string, cursor uint64
 				return cursor
 			}
 		}
-		if topic, ok := topicByID[frame.TopicID]; ok {
-			if !n.loopGuard.Seen(frame.BEEF, topic) {
-				var sErr error
-				if strings.HasPrefix(topic, "tm_nektar_bbox_") {
-					sErr = n.admitRelayedBboxPlaneFrame(frame.BEEF)
-				} else {
-					_, sErr = n.submitInternal(ctx, frame.BEEF, []string{topic}, true)
-				}
-				if sErr != nil {
-					// ARCH-F5: permanently refused poison frames are counted & skipped so one bad frame
-					// cannot stall the entire BRC-149 stream; transient errors hold the cursor for retry.
-					if errors.Is(sErr, ErrHubRefused) {
-						n.poisonSkipped.Add(1)
-						n.loopGuard.MarkIfUnseen(frame.BEEF, topic)
-					} else {
-						return cursor
-					}
-				}
-			}
+		if err := n.admitPlaneFrame(ctx, frame, topicByID); err != nil {
+			return cursor
 		}
 		if frame.FlowSeq > cursor {
 			cursor = frame.FlowSeq
@@ -312,77 +333,35 @@ func (n *Node) consumePlaneOnce(ctx context.Context, spine string, cursor uint64
 func (n *Node) repairPlaneGap(ctx context.Context, spine string, fromSeq, toSeq uint64, elected []string, topicByID map[[32]byte]string) error {
 	topicsCSV := strings.Join(elected, ",")
 	for chunkFrom := fromSeq; chunkFrom <= toSeq; {
-		chunkTo := toSeq
-		if chunkTo-chunkFrom >= 500 {
-			chunkTo = chunkFrom + 499
-		}
-		u := fmt.Sprintf("%s/plane/nack?from=%d&to=%d", spine, chunkFrom, chunkTo)
-		if topicsCSV != "" {
-			u += "&topics=" + url.QueryEscape(topicsCSV)
-		}
-		var resp *http.Response
-		for attempt := 0; attempt < 2; attempt++ {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-			if err != nil {
-				return err
-			}
-			n.signPlaneEgressReq(req, "hub_plane_nack", spine, int64(chunkFrom), topicsCSV)
-			r, err := n.httpClient.Do(req)
-			if err != nil {
-				return err
-			}
-			if r.StatusCode == http.StatusPaymentRequired && attempt == 0 {
-				minTopup, _ := strconv.ParseUint(strings.TrimSpace(r.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
-				r.Body.Close()
-				if n.tryPlaneTopup(ctx, spine, minTopup) {
-					continue
-				}
-				return fmt.Errorf("plane nack %s [%d..%d]: payment required (402)", spine, chunkFrom, chunkTo)
-			}
-			if r.StatusCode != http.StatusOK {
-				r.Body.Close()
-				return fmt.Errorf("plane nack %s [%d..%d]: HTTP %d", spine, chunkFrom, chunkTo, r.StatusCode)
-			}
-			resp = r
-			break
-		}
-		if resp == nil {
-			return fmt.Errorf("plane nack %s [%d..%d]: no response", spine, chunkFrom, chunkTo)
-		}
-		err := func() error {
-			defer resp.Body.Close()
-			for {
-				frame, err := DecodePlaneFrame(resp.Body, MaxPlaneObjectLen)
-				if err != nil {
-					if errors.Is(err, io.EOF) {
-						return nil
-					}
-					return fmt.Errorf("plane nack %s [%d..%d] decode: %w", spine, chunkFrom, chunkTo, err)
-				}
-				if topic, ok := topicByID[frame.TopicID]; ok {
-					if !n.loopGuard.Seen(frame.BEEF, topic) {
-						var sErr error
-						if strings.HasPrefix(topic, "tm_nektar_bbox_") {
-							sErr = n.admitRelayedBboxPlaneFrame(frame.BEEF)
-						} else {
-							_, sErr = n.submitInternal(ctx, frame.BEEF, []string{topic}, true)
-						}
-						if sErr != nil {
-							if errors.Is(sErr, ErrHubRefused) {
-								n.poisonSkipped.Add(1)
-								n.loopGuard.MarkIfUnseen(frame.BEEF, topic)
-							} else {
-								return fmt.Errorf("plane nack admit seq=%d topic=%s: %w", frame.FlowSeq, topic, sErr)
-							}
-						}
-					}
-				}
-			}
-		}()
-		if err != nil {
+		chunkTo := min(toSeq, chunkFrom+499)
+		if err := n.repairPlaneGapChunk(ctx, spine, chunkFrom, chunkTo, topicsCSV, topicByID); err != nil {
 			return err
 		}
 		chunkFrom = chunkTo + 1
 	}
 	return nil
+}
+
+func (n *Node) repairPlaneGapChunk(ctx context.Context, spine string, chunkFrom, chunkTo uint64, topicsCSV string, topicByID map[[32]byte]string) error {
+	u := fmt.Sprintf("%s/plane/nack?from=%d&to=%d", spine, chunkFrom, chunkTo)
+	if topicsCSV != "" {
+		u += "&topics=" + url.QueryEscape(topicsCSV)
+	}
+	resp, err := n.openPlaneGETWithTopup(ctx, n.httpClient, spine, u, "hub_plane_nack", int64(chunkFrom), topicsCSV)
+	if err != nil {
+		return fmt.Errorf("plane nack %s [%d..%d]: %w", spine, chunkFrom, chunkTo, err)
+	}
+	defer resp.Body.Close()
+	for {
+		frame, err := DecodePlaneFrame(resp.Body, MaxPlaneObjectLen)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("plane nack %s [%d..%d] decode: %w", spine, chunkFrom, chunkTo, err)
+		}
+		if aErr := n.admitPlaneFrame(ctx, frame, topicByID); aErr != nil {
+			return fmt.Errorf("plane nack admit %w", aErr)
+		}
+	}
 }

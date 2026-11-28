@@ -57,6 +57,52 @@ func ParsePubKeyOrPKH(hexStr string) ([]byte, error) {
 	}
 }
 
+// parsePersistedCovenantTx decodes and validates a persisted covenant AtomicBEEF and vout.
+func parsePersistedCovenantTx(kind, txid, beefHex string, vout uint32) (*transaction.Transaction, error) {
+	beef, err := hex.DecodeString(beefHex)
+	if err != nil || len(beef) == 0 {
+		return nil, fmt.Errorf("market: corrupt %s beefHex for %s", kind, txid)
+	}
+	_, tx, _, err := guard.ParseBEEF(beef, guard.DefaultBound)
+	if err != nil || tx == nil {
+		return nil, fmt.Errorf("market: parse %s AtomicBEEF: %w", kind, err)
+	}
+	if int(vout) >= len(tx.Outputs) || tx.Outputs[vout] == nil || tx.Outputs[vout].LockingScript == nil {
+		return nil, fmt.Errorf("market: %s tx %s missing output %d", kind, txid, vout)
+	}
+	return tx, nil
+}
+
+// verifyBUMPForTxID validates that mp is non-nil and (outside memory mode) matches the chain tracker root.
+func verifyBUMPForTxID(ctx context.Context, port *chain.Port, txid string, mp *transaction.MerklePath) bool {
+	if txid == "" || mp == nil {
+		return false
+	}
+	if port == nil || port.Network() == "memory" || port.Tracker() == nil {
+		return true
+	}
+	txH, err := chainhash.NewHashFromHex(txid)
+	if err != nil || txH == nil {
+		return false
+	}
+	root, err := mp.ComputeRoot(txH)
+	if err != nil || root == nil {
+		return false
+	}
+	ok, err := port.Tracker().IsValidRootForHeight(ctx, root, mp.BlockHeight)
+	return err == nil && ok
+}
+
+// compactCovenantTxBEEF attaches mp to tx and returns the compacted AtomicBEEF hex.
+func compactCovenantTxBEEF(tx *transaction.Transaction, mp *transaction.MerklePath) (string, bool) {
+	tx.MerklePath = mp
+	compacted, err := chain.SafeAtomicBEEF(tx)
+	if err != nil || len(compacted) == 0 {
+		return "", false
+	}
+	return hex.EncodeToString(compacted), true
+}
+
 // LoadActiveVault loads the persisted live NektarAgentVault record and parses its backing transaction.
 func LoadActiveVault(db *store.DB) (*LiveVaultRecord, *transaction.Transaction, error) {
 	if db == nil {
@@ -67,16 +113,9 @@ func LoadActiveVault(db *store.DB) (*LiveVaultRecord, *transaction.Transaction, 
 	if err != nil || !ok || rec.TxID == "" {
 		return nil, nil, err
 	}
-	beef, err := hex.DecodeString(rec.BEEFHex)
-	if err != nil || len(beef) == 0 {
-		return &rec, nil, fmt.Errorf("market: corrupt vault beefHex for %s", rec.TxID)
-	}
-	_, tx, _, err := guard.ParseBEEF(beef, guard.DefaultBound)
-	if err != nil || tx == nil {
-		return &rec, nil, fmt.Errorf("market: parse vault AtomicBEEF: %w", err)
-	}
-	if int(rec.Vout) >= len(tx.Outputs) || tx.Outputs[rec.Vout] == nil || tx.Outputs[rec.Vout].LockingScript == nil {
-		return &rec, nil, fmt.Errorf("market: vault tx %s missing output %d", rec.TxID, rec.Vout)
+	tx, err := parsePersistedCovenantTx("vault", rec.TxID, rec.BEEFHex, rec.Vout)
+	if err != nil {
+		return &rec, nil, err
 	}
 	if decoded, dErr := contracts.DecodeAgentVault(*tx.Outputs[rec.Vout].LockingScript); dErr == nil && decoded != nil {
 		rec.State = *decoded
@@ -105,22 +144,8 @@ func ClearActiveVault(db *store.DB) error {
 // CompactVaultWithBUMP attaches a verified mined MerklePath to the persisted active vault UTXO
 // and re-encodes its AtomicBEEF so pruned ancestors drop out once the vault tx mines.
 func CompactVaultWithBUMP(ctx context.Context, db *store.DB, port *chain.Port, txid string, mp *transaction.MerklePath) {
-	if db == nil || txid == "" || mp == nil {
+	if db == nil || !verifyBUMPForTxID(ctx, port, txid, mp) {
 		return
-	}
-	if port != nil && port.Network() != "memory" && port.Tracker() != nil {
-		txH, err := chainhash.NewHashFromHex(txid)
-		if err != nil || txH == nil {
-			return
-		}
-		root, err := mp.ComputeRoot(txH)
-		if err != nil || root == nil {
-			return
-		}
-		ok, err := port.Tracker().IsValidRootForHeight(ctx, root, mp.BlockHeight)
-		if err != nil || !ok {
-			return
-		}
 	}
 	agentVaultMu.Lock()
 	defer agentVaultMu.Unlock()
@@ -128,12 +153,11 @@ func CompactVaultWithBUMP(ctx context.Context, db *store.DB, port *chain.Port, t
 	if err != nil || rec == nil || tx == nil || !strings.EqualFold(rec.TxID, txid) {
 		return
 	}
-	tx.MerklePath = mp
-	compacted, err := chain.SafeAtomicBEEF(tx)
-	if err != nil || len(compacted) == 0 {
+	beefHex, ok := compactCovenantTxBEEF(tx, mp)
+	if !ok {
 		return
 	}
-	rec.BEEFHex = hex.EncodeToString(compacted)
+	rec.BEEFHex = beefHex
 	if err := SaveActiveVault(db, *rec); err != nil {
 		log.Printf("market: save compacted vault %s: %v", txid, err)
 	}

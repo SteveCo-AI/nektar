@@ -122,20 +122,29 @@ func (f *FuelKeeper) RunOnce(ctx context.Context) (int, error) {
 		return f.WarmFuel(ctx, prof.FuelTarget, prof.FuelSats)
 	}
 	// Idle dust consolidation: merge fragmented small UTXOs only when fuel stock is healthy.
-	if prof.DustThresholdSats > 0 && prof.DustConsolidateTrigger > 0 {
-		if dustCount := f.engine.countDustUTXOs(ctx, prof.DustThresholdSats); dustCount >= prof.DustConsolidateTrigger {
-			if err := f.waitSpendGuardInterval(ctx); err != nil {
-				return 0, err
-			}
-			if _, cErr := f.engine.Consolidate(ctx, ConsolidateArgs{
-				BelowSats: prof.DustThresholdSats,
-				MaxInputs: 100,
-			}); cErr != nil {
-				f.engine.logf("wallet fuelkeeper: idle dust consolidation warning: %v", cErr)
-			}
-		}
+	if err := f.consolidateIdleDust(ctx, prof); err != nil {
+		return 0, err
 	}
 	return 0, nil
+}
+
+func (f *FuelKeeper) consolidateIdleDust(ctx context.Context, prof FuelProfile) error {
+	if prof.DustThresholdSats == 0 || prof.DustConsolidateTrigger <= 0 {
+		return nil
+	}
+	if dustCount := f.engine.countDustUTXOs(ctx, prof.DustThresholdSats); dustCount < prof.DustConsolidateTrigger {
+		return nil
+	}
+	if err := f.waitSpendGuardInterval(ctx); err != nil {
+		return err
+	}
+	if _, cErr := f.engine.Consolidate(ctx, ConsolidateArgs{
+		BelowSats: prof.DustThresholdSats,
+		MaxInputs: 100,
+	}); cErr != nil {
+		f.engine.logf("wallet fuelkeeper: idle dust consolidation warning: %v", cErr)
+	}
+	return nil
 }
 
 // WarmFuel synchronously mints exact-denomination fuel UTXOs via go-wallet-toolbox's official
@@ -174,6 +183,15 @@ func (f *FuelKeeper) WarmFuel(ctx context.Context, targetCount int, _ uint64) (i
 		maxOut = 64
 	}
 
+	if err := f.fanOutReserveIfNeeded(ctx, bal, need, maxOut, fuelSats); err != nil {
+		return 0, err
+	}
+
+	// Step 2: Mint leaf fuel UTXOs from "reserve" (auto-falling back to "default") via FanOutFuel(BasketFuel)!
+	return f.mintFuelLeaves(ctx, need, maxOut, fuelSats)
+}
+
+func (f *FuelKeeper) fanOutReserveIfNeeded(ctx context.Context, bal BalanceBreakdown, need, maxOut int, fuelSats uint64) error {
 	// Estimate satoshis needed in reserve to mint `need` fuel UTXOs (including leaf fan-out fees).
 	leafTxs := (need + maxOut - 1) / maxOut
 	estLeafFee := f.engine.estimateFeeSats(ctx, 2, min(need, maxOut)+1)
@@ -183,47 +201,68 @@ func (f *FuelKeeper) WarmFuel(ctx context.Context, targetCount int, _ uint64) (i
 	// Only mint reserve chunks when default balance meets that threshold; otherwise leaf FanOutFuel
 	// automatically falls back to funding directly from the default basket!
 	minReserveChunk := f.engine.fanoutMax * fuelSats
-	if bal.ReserveSats < neededReserveSats && bal.DefaultSats > minReserveChunk+2000 {
-		chunkSats := max(f.engine.profile.ReserveSats, minReserveChunk+estLeafFee+500)
-		availForReserve := bal.DefaultSats - (f.engine.estimateFeeSats(ctx, 4, 8) + 1000)
-		if chunkSats > availForReserve {
-			chunkSats = availForReserve
-		}
-		if chunkSats >= minReserveChunk && availForReserve >= chunkSats {
-			chunks := int(min(uint64(max(1, leafTxs)), availForReserve/chunkSats))
-			if chunks > f.engine.profile.ReserveTarget && f.engine.profile.ReserveTarget > 0 {
-				chunks = f.engine.profile.ReserveTarget
-			}
-			if chunks > maxOut {
-				chunks = maxOut
-			}
-			if chunks >= 1 {
-				if err := f.waitSpendGuardInterval(ctx); err != nil {
-					return 0, err
-				}
-				f.engine.actionMu.Lock()
-				_, rErr := f.engine.tb.FanOutFuel(withExternalSpend(ctx, 0), wdk.ShapedChange{
-					Basket:   BasketReserve,
-					Count:    uint64(chunks),
-					Satoshis: primitives.SatoshiValue(chunkSats),
-				}, f.engine.cfg.Originator)
-				f.engine.actionMu.Unlock()
-				if rErr != nil {
-					return 0, fmt.Errorf("wallet fuelkeeper: fan-out reserve: %w", rErr)
-				}
-				// go-wallet-toolbox FanOutFuel queues delayed broadcast ('sending'): flush SendWaiting
-				// immediately so reserve outputs reach 'unproven'/'completed' before leaf fan-out spends them!
-				if _, sErr := f.engine.monitor.SendWaiting(ctx); sErr != nil {
-					return 0, fmt.Errorf("wallet fuelkeeper: broadcast reserve fan-out: %w", sErr)
-				}
-			}
-		}
+	if bal.ReserveSats >= neededReserveSats || bal.DefaultSats <= minReserveChunk+2000 {
+		return nil
 	}
+	chunkSats := max(f.engine.profile.ReserveSats, minReserveChunk+estLeafFee+500)
+	availForReserve := bal.DefaultSats - (f.engine.estimateFeeSats(ctx, 4, 8) + 1000)
+	if chunkSats > availForReserve {
+		chunkSats = availForReserve
+	}
+	if chunkSats < minReserveChunk || availForReserve < chunkSats {
+		return nil
+	}
+	chunks := int(min(uint64(max(1, leafTxs)), availForReserve/chunkSats))
+	if chunks > f.engine.profile.ReserveTarget && f.engine.profile.ReserveTarget > 0 {
+		chunks = f.engine.profile.ReserveTarget
+	}
+	if chunks > maxOut {
+		chunks = maxOut
+	}
+	if chunks < 1 {
+		return nil
+	}
+	if err := f.waitSpendGuardInterval(ctx); err != nil {
+		return err
+	}
+	f.engine.actionMu.Lock()
+	_, rErr := f.engine.tb.FanOutFuel(withExternalSpend(ctx, 0), wdk.ShapedChange{
+		Basket:   BasketReserve,
+		Count:    uint64(chunks),
+		Satoshis: primitives.SatoshiValue(chunkSats),
+	}, f.engine.cfg.Originator)
+	f.engine.actionMu.Unlock()
+	if rErr != nil {
+		return fmt.Errorf("wallet fuelkeeper: fan-out reserve: %w", rErr)
+	}
+	// go-wallet-toolbox FanOutFuel queues delayed broadcast ('sending'): flush SendWaiting
+	// immediately so reserve outputs reach 'unproven'/'completed' before leaf fan-out spends them!
+	if _, sErr := f.engine.monitor.SendWaiting(ctx); sErr != nil {
+		return fmt.Errorf("wallet fuelkeeper: broadcast reserve fan-out: %w", sErr)
+	}
+	return nil
+}
 
-	// Step 2: Mint leaf fuel UTXOs from "reserve" (auto-falling back to "default") via FanOutFuel(BasketFuel)!
+func (f *FuelKeeper) fitFuelBatch(ctx context.Context, avail uint64, batch int, fuelSats uint64) (int, uint64) {
+	batchFee := f.engine.estimateFeeSats(ctx, 2, batch+1) + 200
+	if avail <= batchFee || uint64(batch)*fuelSats+batchFee <= avail {
+		return batch, batchFee
+	}
+	maxFit := int((avail - batchFee) / fuelSats)
+	if maxFit < batch {
+		batch = maxFit
+	}
+	batchFee = f.engine.estimateFeeSats(ctx, 2, max(1, batch)+1) + 200
+	for batch > 1 && uint64(batch)*fuelSats+batchFee > avail {
+		batch--
+		batchFee = f.engine.estimateFeeSats(ctx, 2, batch+1) + 200
+	}
+	return batch, batchFee
+}
+
+func (f *FuelKeeper) mintFuelLeaves(ctx context.Context, need, maxOut int, fuelSats uint64) (int, error) {
 	minted := 0
 	for minted < need {
-		batch := min(need-minted, maxOut)
 		balNow, bErr := f.engine.Balance(ctx)
 		if bErr != nil {
 			return minted, bErr
@@ -233,18 +272,7 @@ func (f *FuelKeeper) WarmFuel(ctx context.Context, targetCount int, _ uint64) (i
 			break
 		}
 		avail := balNow.ReserveSats + balNow.DefaultSats
-		batchFee := f.engine.estimateFeeSats(ctx, 2, batch+1) + 200
-		if avail > batchFee && uint64(batch)*fuelSats+batchFee > avail {
-			maxFit := int((avail - batchFee) / fuelSats)
-			if maxFit < batch {
-				batch = maxFit
-			}
-			batchFee = f.engine.estimateFeeSats(ctx, 2, max(1, batch)+1) + 200
-			for batch > 1 && uint64(batch)*fuelSats+batchFee > avail {
-				batch--
-				batchFee = f.engine.estimateFeeSats(ctx, 2, batch+1) + 200
-			}
-		}
+		batch, batchFee := f.fitFuelBatch(ctx, avail, min(need-minted, maxOut), fuelSats)
 		if batch <= 0 || uint64(batch)*fuelSats+batchFee > avail {
 			if minted == 0 {
 				return 0, fmt.Errorf("%w: available %d sats < minimum fuel slot (%d + %d fee)", ErrInsufficient, avail, fuelSats, batchFee)

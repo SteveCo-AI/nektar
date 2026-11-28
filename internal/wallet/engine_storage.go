@@ -72,6 +72,7 @@ func discoverAndIndexToolboxTables(ctx context.Context, db *sql.DB) toolboxTable
 				t.knownTxs = name
 			}
 		}
+		_ = rows.Err()
 	}
 	// Covering partial indexes for O(unspent) reads and O(1) per-tx fee aggregation.
 	_, _ = db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_outputs_unspent ON "%s"(user_id, spendable, basket_name) WHERE deleted_at IS NULL AND spent_by IS NULL`, t.outputs))

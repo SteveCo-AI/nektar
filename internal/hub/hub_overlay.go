@@ -106,16 +106,16 @@ func (n *Node) initOverlayEngine(ctx context.Context, dbPath string) error {
 		}
 		raw, err := tx.AtomicBEEF(false)
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrHubRefused, err)
+			return fmt.Errorf("%w: %w", ErrHubRefused, err)
 		}
 		vd := n.spvVerifier.Verify(vCtx, raw)
 		switch vd.Result {
 		case oespv.ResultOK:
 			return nil
 		case oespv.ResultError:
-			return fmt.Errorf("%w (%s): %v", ErrHubTransient, vd.Reason, vd.Err)
+			return fmt.Errorf("%w (%s): %w", ErrHubTransient, vd.Reason, vd.Err)
 		default:
-			return fmt.Errorf("%w (%s): %v", ErrHubRefused, vd.Reason, vd.Err)
+			return fmt.Errorf("%w (%s): %w", ErrHubRefused, vd.Reason, vd.Err)
 		}
 	}
 	n.oeEngine = eng
@@ -176,33 +176,9 @@ func (s *oeRestoreSeam) DeleteAppliedTransaction(ctx context.Context, txid *chai
 }
 
 func (n *Node) restoreOverlayModules(ctx context.Context) error {
-	var rows []module.Output
-	if n.oeStore != nil {
-		for topic := range n.topics {
-			if strings.HasPrefix(topic, "tm_nektar_") {
-				continue
-			}
-			var since float64
-			for {
-				outs, err := n.oeStore.FindUTXOsForTopic(ctx, topic, since, 1000, true)
-				if err != nil {
-					return fmt.Errorf("hub: restore topic %s: %w", topic, err)
-				}
-				for _, o := range outs {
-					r, cErr := oemodule.Output(o)
-					if cErr != nil {
-						return cErr
-					}
-					rows = append(rows, *r)
-					if o.Score+1 > since {
-						since = o.Score + 1
-					}
-				}
-				if len(outs) < 1000 {
-					break
-				}
-			}
-		}
+	rows, err := n.loadOverlayModuleRows(ctx)
+	if err != nil {
+		return err
 	}
 	seam := &oeRestoreSeam{st: n.oeStore}
 	for name, ls := range n.lookups {
@@ -218,8 +194,60 @@ func (n *Node) restoreOverlayModules(ctx context.Context) error {
 	return nil
 }
 
-func (n *Node) recordModuleOutput(ctx context.Context, topic string, txid *chainhash.Hash, vout uint32, beef *transaction.Beef, rawBEEF []byte, ancillary []*chainhash.Hash) error {
-	op := transaction.Outpoint{Txid: *txid, Index: vout}
+func (n *Node) loadOverlayModuleRows(ctx context.Context) ([]module.Output, error) {
+	if n.oeStore == nil {
+		return nil, nil
+	}
+	var rows []module.Output
+	for topic := range n.topics {
+		if strings.HasPrefix(topic, "tm_nektar_") {
+			continue
+		}
+		topicRows, err := n.loadOverlayTopicRows(ctx, topic)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, topicRows...)
+	}
+	return rows, nil
+}
+
+func (n *Node) loadOverlayTopicRows(ctx context.Context, topic string) ([]module.Output, error) {
+	var rows []module.Output
+	var since float64
+	for {
+		outs, err := n.oeStore.FindUTXOsForTopic(ctx, topic, since, 1000, true)
+		if err != nil {
+			return nil, fmt.Errorf("hub: restore topic %s: %w", topic, err)
+		}
+		for _, o := range outs {
+			r, cErr := oemodule.Output(o)
+			if cErr != nil {
+				return nil, cErr
+			}
+			rows = append(rows, *r)
+			if o.Score+1 > since {
+				since = o.Score + 1
+			}
+		}
+		if len(outs) < 1000 {
+			break
+		}
+	}
+	return rows, nil
+}
+
+type moduleOutputRecord struct {
+	topic     string
+	txid      *chainhash.Hash
+	vout      uint32
+	beef      *transaction.Beef
+	rawBEEF   []byte
+	ancillary []*chainhash.Hash
+}
+
+func (n *Node) recordModuleOutput(ctx context.Context, rec moduleOutputRecord) error {
+	op := transaction.Outpoint{Txid: *rec.txid, Index: rec.vout}
 	key := op.String()
 	n.mu.Lock()
 	if n.modOutputs == nil {
@@ -234,16 +262,16 @@ func (n *Node) recordModuleOutput(ctx context.Context, topic string, txid *chain
 		n.modOutOrder = append(n.modOutOrder, key)
 	}
 	n.modOutputs[key] = modOutputEntry{
-		topic: topic,
-		beef:  append([]byte(nil), rawBEEF...),
+		topic: rec.topic,
+		beef:  append([]byte(nil), rec.rawBEEF...),
 	}
 	n.mu.Unlock()
 
 	if n.oeStore != nil {
-		if err := n.oeStore.InsertOutputs(ctx, topic, txid, []uint32{vout}, nil, beef, ancillary); err != nil {
+		if err := n.oeStore.InsertOutputs(ctx, rec.topic, rec.txid, []uint32{rec.vout}, nil, rec.beef, rec.ancillary); err != nil {
 			return fmt.Errorf("hub: overlay insert outputs: %w", err)
 		}
-		if err := n.oeStore.InsertAppliedTransaction(ctx, &overlay.AppliedTransaction{Txid: txid, Topic: topic}); err != nil {
+		if err := n.oeStore.InsertAppliedTransaction(ctx, &overlay.AppliedTransaction{Txid: rec.txid, Topic: rec.topic}); err != nil {
 			return fmt.Errorf("hub: overlay insert applied tx: %w", err)
 		}
 	}
@@ -458,9 +486,9 @@ func (n *Node) verifyBEEFWithSPV(ctx context.Context, rawBEEF []byte, tx *transa
 	case oespv.ResultOK:
 		return nil
 	case oespv.ResultError:
-		return fmt.Errorf("%w: tracker unavailable (%s): %v", ErrHubTransient, vd.Reason, vd.Err)
+		return fmt.Errorf("%w: tracker unavailable (%s): %w", ErrHubTransient, vd.Reason, vd.Err)
 	default:
-		return fmt.Errorf("%w: SPV verification refused (%s): %v", ErrHubRefused, vd.Reason, vd.Err)
+		return fmt.Errorf("%w: SPV verification refused (%s): %w", ErrHubRefused, vd.Reason, vd.Err)
 	}
 }
 
@@ -585,22 +613,31 @@ func (n *Node) handleProvideForeignGASP(w http.ResponseWriter, r *http.Request) 
 	topic := strings.TrimSpace(r.Header.Get("X-BSV-Topic"))
 	raw, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	if len(raw) > 0 && topic != "" {
-		var node gasp.Node
-		if json.Unmarshal(raw, &node) == nil && len(node.RawTx) > 0 {
-			if tx, tErr := transaction.NewTransactionFromBytes(node.RawTx); tErr == nil && tx != nil {
-				if len(node.Proof) > 0 {
-					if mp, mErr := transaction.NewMerklePathFromBinary(node.Proof); mErr == nil {
-						tx.MerklePath = mp
-					}
-				}
-				if beefBytes, bErr := tx.AtomicBEEF(false); bErr == nil && len(beefBytes) > 0 {
-					if _, sErr := n.submitInternal(r.Context(), beefBytes, []string{topic}, true); sErr != nil {
-						log.Printf("hub: GASP foreign submit topic=%s: %v", topic, sErr)
-					}
-				}
-			}
-		}
+		n.submitForeignGASPNode(r.Context(), topic, raw)
 	}
 	var ack gasp.InitialResponse
 	writeJSON(w, http.StatusOK, ack)
+}
+
+func (n *Node) submitForeignGASPNode(ctx context.Context, topic string, raw []byte) {
+	var node gasp.Node
+	if json.Unmarshal(raw, &node) != nil || len(node.RawTx) == 0 {
+		return
+	}
+	tx, tErr := transaction.NewTransactionFromBytes(node.RawTx)
+	if tErr != nil || tx == nil {
+		return
+	}
+	if len(node.Proof) > 0 {
+		if mp, mErr := transaction.NewMerklePathFromBinary(node.Proof); mErr == nil {
+			tx.MerklePath = mp
+		}
+	}
+	beefBytes, bErr := tx.AtomicBEEF(false)
+	if bErr != nil || len(beefBytes) == 0 {
+		return
+	}
+	if _, sErr := n.submitInternal(ctx, beefBytes, []string{topic}, true); sErr != nil {
+		log.Printf("hub: GASP foreign submit topic=%s: %v", topic, sErr)
+	}
 }

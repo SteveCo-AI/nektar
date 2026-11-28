@@ -90,7 +90,16 @@ func ComputeOntologyVectors(
 	tVec := powerIterateEigenTrust(preTrust, preSum, cMat, len(peers))
 	eigenBP := normalizeEigenTrustBP(self, peers, idx, tVec)
 
-	return aggregateWeightedVectors(self, targetOnt, rel, pinnedPeers, idx, eigenBP, nowUnix, halfLifeSec)
+	agg := &eigenTrustAggregator{
+		self:        self,
+		targetOnt:   targetOnt,
+		pinnedPeers: pinnedPeers,
+		idx:         idx,
+		eigenBP:     eigenBP,
+		nowUnix:     nowUnix,
+		halfLifeSec: halfLifeSec,
+	}
+	return agg.aggregate(rel)
 }
 
 func collectOntologyPeers(
@@ -297,19 +306,22 @@ type vectorAccum struct {
 	latestTS                                              int64
 }
 
-func aggregateWeightedVectors(
-	self, targetOnt string,
-	rel []Attestation,
-	pinnedPeers map[string]bool,
-	idx map[string]int,
-	eigenBP []int64,
-	nowUnix, halfLifeSec int64,
-) map[string]Vector6D {
+type eigenTrustAggregator struct {
+	self        string
+	targetOnt   string
+	pinnedPeers map[string]bool
+	idx         map[string]int
+	eigenBP     []int64
+	nowUnix     int64
+	halfLifeSec int64
+}
+
+func (e *eigenTrustAggregator) aggregate(rel []Attestation) map[string]Vector6D {
 	// Direct attestations from selfPub carry full weight 10000; third-party attestations carry
 	// weight == issuer's EigenTrustBP (so Sybil clusters with EigenTrustBP == 0 carry ZERO weight).
 	bySubject := make(map[string]*vectorAccum)
 	for _, a := range rel {
-		decay := DecayWeightBP(max(0, nowUnix-a.Timestamp), halfLifeSec)
+		decay := DecayWeightBP(max(0, e.nowUnix-a.Timestamp), e.halfLifeSec)
 		if decay == 0 {
 			continue
 		}
@@ -320,7 +332,7 @@ func aggregateWeightedVectors(
 		}
 		ac.attestCount++
 		ac.latestTS = max(ac.latestTS, a.Timestamp)
-		issuerWeight := resolveIssuerWeight(self, a.IssuerPub, idx, eigenBP, ac)
+		issuerWeight := e.resolveIssuerWeight(a.IssuerPub, ac)
 		w := (issuerWeight * decay) / MaxBP
 		if w <= 0 {
 			continue
@@ -334,32 +346,32 @@ func aggregateWeightedVectors(
 		ac.weightSum += w
 	}
 
-	out := finalizeSubjectVectors(targetOnt, bySubject, idx, eigenBP)
-	addPinnedPeerPlaceholders(out, self, targetOnt, pinnedPeers, idx, eigenBP, nowUnix)
+	out := e.finalizeSubjectVectors(bySubject)
+	e.addPinnedPeerPlaceholders(out)
 	return out
 }
 
-func resolveIssuerWeight(self, issuer string, idx map[string]int, eigenBP []int64, ac *vectorAccum) int64 {
-	if issuer == self {
+func (e *eigenTrustAggregator) resolveIssuerWeight(issuer string, ac *vectorAccum) int64 {
+	if issuer == e.self {
 		ac.directDeals++
 		return MaxBP
 	}
-	if iIdx, ok := idx[issuer]; ok {
-		return eigenBP[iIdx]
+	if iIdx, ok := e.idx[issuer]; ok {
+		return e.eigenBP[iIdx]
 	}
 	return 0
 }
 
-func finalizeSubjectVectors(targetOnt string, bySubject map[string]*vectorAccum, idx map[string]int, eigenBP []int64) map[string]Vector6D {
+func (e *eigenTrustAggregator) finalizeSubjectVectors(bySubject map[string]*vectorAccum) map[string]Vector6D {
 	out := make(map[string]Vector6D, len(bySubject))
 	for sub, ac := range bySubject {
 		var eBP int64
-		if j, ok := idx[sub]; ok {
-			eBP = eigenBP[j]
+		if j, ok := e.idx[sub]; ok {
+			eBP = e.eigenBP[j]
 		}
 		v := Vector6D{
 			SubjectPub:   sub,
-			OntologyID:   targetOnt,
+			OntologyID:   e.targetOnt,
 			EigenTrustBP: eBP,
 			DirectDeals:  ac.directDeals,
 			AttestCount:  ac.attestCount,
@@ -379,28 +391,28 @@ func finalizeSubjectVectors(targetOnt string, bySubject map[string]*vectorAccum,
 	return out
 }
 
-func addPinnedPeerPlaceholders(out map[string]Vector6D, self, targetOnt string, pinnedPeers map[string]bool, idx map[string]int, eigenBP []int64, nowUnix int64) {
+func (e *eigenTrustAggregator) addPinnedPeerPlaceholders(out map[string]Vector6D) {
 	// Also emit entries for operator-pinned peers that have no attestations yet so EigenTrustBP is visible.
-	for p, ok := range pinnedPeers {
+	for p, ok := range e.pinnedPeers {
 		if !ok {
 			continue
 		}
 		lp := strings.ToLower(strings.TrimSpace(p))
-		if lp == "" || lp == self {
+		if lp == "" || lp == e.self {
 			continue
 		}
 		if _, exists := out[lp]; exists {
 			continue
 		}
 		var eBP int64
-		if j, existsIdx := idx[lp]; existsIdx {
-			eBP = eigenBP[j]
+		if j, existsIdx := e.idx[lp]; existsIdx {
+			eBP = e.eigenBP[j]
 		}
 		out[lp] = Vector6D{
 			SubjectPub:   lp,
-			OntologyID:   targetOnt,
+			OntologyID:   e.targetOnt,
 			EigenTrustBP: eBP,
-			UpdatedAt:    nowUnix,
+			UpdatedAt:    e.nowUnix,
 		}
 	}
 }

@@ -138,8 +138,8 @@ func (p *Port) proofFromLocal(ctx context.Context, txid string, txHash *chainhas
 	if p.engine == nil {
 		return nil, 0, false, nil
 	}
-	tx, lErr := p.engine.LoadParsedTx(ctx, txid)
-	if lErr != nil || tx == nil || tx.MerklePath == nil {
+	tx, _ := p.engine.LoadParsedTx(ctx, txid)
+	if tx == nil || tx.MerklePath == nil {
 		return nil, 0, false, nil
 	}
 	valid, vErr := p.verifyMerkleProof(ctx, txHash, tx.MerklePath, tx.MerklePath.BlockHeight)

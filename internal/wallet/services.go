@@ -158,29 +158,9 @@ func (s *bcommonServices) IsValidRootForHeight(ctx context.Context, root *chainh
 
 func (s *bcommonServices) ChainHeaderByHeight(ctx context.Context, height uint32) (*wdk.ChainBlockHeader, error) {
 	if s.cfg.HeaderBytes != nil {
-		raw, err := s.cfg.HeaderBytes(ctx, height)
-		if err != nil {
-			if !s.cfg.InMemoryStore {
-				return nil, fmt.Errorf("wallet services: fetch header %d: %w", height, err)
-			}
-		} else if len(raw) == wdk.BlockHeaderLength {
-			base, pErr := wdk.ChainBaseBlockHeaderFromBytes(raw)
-			if pErr != nil {
-				if !s.cfg.InMemoryStore {
-					return nil, fmt.Errorf("wallet services: parse header %d: %w", height, pErr)
-				}
-			} else {
-				hash, hErr := base.CalculateHash()
-				if hErr == nil {
-					return &wdk.ChainBlockHeader{
-						ChainBaseBlockHeader: *base,
-						Height:               uint(height),
-						Hash:                 hash.String(),
-					}, nil
-				}
-			}
-		} else if !s.cfg.InMemoryStore {
-			return nil, fmt.Errorf("wallet services: header %d invalid length %d", height, len(raw))
+		hdr, err := s.fetchChainHeaderFromBytes(ctx, height)
+		if hdr != nil || err != nil {
+			return hdr, err
 		}
 	}
 	if s.cfg.InMemoryStore {
@@ -188,6 +168,38 @@ func (s *bcommonServices) ChainHeaderByHeight(ctx context.Context, height uint32
 		return syntheticChainBlockHeader(height), nil
 	}
 	return nil, fmt.Errorf("%w: no raw block header source configured for height %d", ErrNoChain, height)
+}
+
+func (s *bcommonServices) fetchChainHeaderFromBytes(ctx context.Context, height uint32) (*wdk.ChainBlockHeader, error) {
+	raw, err := s.cfg.HeaderBytes(ctx, height)
+	switch {
+	case err != nil:
+		if !s.cfg.InMemoryStore {
+			return nil, fmt.Errorf("wallet services: fetch header %d: %w", height, err)
+		}
+		return nil, nil
+	case len(raw) != wdk.BlockHeaderLength:
+		if !s.cfg.InMemoryStore {
+			return nil, fmt.Errorf("wallet services: header %d invalid length %d", height, len(raw))
+		}
+		return nil, nil
+	default:
+		base, pErr := wdk.ChainBaseBlockHeaderFromBytes(raw)
+		if pErr != nil {
+			if !s.cfg.InMemoryStore {
+				return nil, fmt.Errorf("wallet services: parse header %d: %w", height, pErr)
+			}
+			return nil, nil
+		}
+		if hash, hErr := base.CalculateHash(); hErr == nil {
+			return &wdk.ChainBlockHeader{
+				ChainBaseBlockHeader: *base,
+				Height:               uint(height),
+				Hash:                 hash.String(),
+			}, nil
+		}
+		return nil, nil
+	}
 }
 
 func (s *bcommonServices) FindChainTipHeader(ctx context.Context) (*wdk.ChainBlockHeader, error) {
@@ -231,31 +243,35 @@ func (s *bcommonServices) NLockTimeIsFinal(ctx context.Context, txOrLockTime any
 		return true, nil
 	}
 	if lockTime >= locktimeThreshold {
-		// Consensus BIP113/BSV rule: timestamp locktime is final iff lockTime < 11-block Median Time Past.
-		if s.cfg.MedianTimePast != nil {
-			mtp, err := s.cfg.MedianTimePast(ctx)
-			if err != nil {
-				return false, fmt.Errorf("wallet services: median time past: %w", err)
-			}
-			return lockTime < mtp, nil
-		}
-		if mp, ok := s.cfg.Tracker.(spv.MedianTimePastProvider); ok {
-			mtp, err := mp.MedianTimePast(ctx)
-			if err != nil {
-				return false, fmt.Errorf("wallet services: median time past: %w", err)
-			}
-			return lockTime < mtp, nil
-		}
-		if s.cfg.InMemoryStore {
-			return int64(lockTime) < time.Now().Unix(), nil
-		}
-		return false, fmt.Errorf("%w: no MedianTimePast header source configured for timestamp lockTime %d", ErrNoChain, lockTime)
+		return s.isTimestampLockTimeFinal(ctx, lockTime)
 	}
 	h, err := s.CurrentHeight(ctx)
 	if err != nil {
 		return false, err
 	}
 	return lockTime <= h, nil
+}
+
+func (s *bcommonServices) isTimestampLockTimeFinal(ctx context.Context, lockTime uint32) (bool, error) {
+	// Consensus BIP113/BSV rule: timestamp locktime is final iff lockTime < 11-block Median Time Past.
+	if s.cfg.MedianTimePast != nil {
+		mtp, err := s.cfg.MedianTimePast(ctx)
+		if err != nil {
+			return false, fmt.Errorf("wallet services: median time past: %w", err)
+		}
+		return lockTime < mtp, nil
+	}
+	if mp, ok := s.cfg.Tracker.(spv.MedianTimePastProvider); ok {
+		mtp, err := mp.MedianTimePast(ctx)
+		if err != nil {
+			return false, fmt.Errorf("wallet services: median time past: %w", err)
+		}
+		return lockTime < mtp, nil
+	}
+	if s.cfg.InMemoryStore {
+		return int64(lockTime) < time.Now().Unix(), nil
+	}
+	return false, fmt.Errorf("%w: no MedianTimePast header source configured for timestamp lockTime %d", ErrNoChain, lockTime)
 }
 
 func syntheticChainBlockHeader(height uint32) *wdk.ChainBlockHeader {

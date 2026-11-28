@@ -66,31 +66,33 @@ func (e *Engine) resetReorgedDBState(ctx context.Context, forkHeight uint32) err
 	return nil
 }
 
+type promoteTxRequest struct {
+	dbTxRowID  int64
+	txid       string
+	newStatus  string
+	txObj      *transaction.Transaction
+	mp         *transaction.MerklePath
+	height     uint32
+	blockHash  string
+	merkleRoot string
+}
+
 // promoteTxStatusAtomic atomically transitions a transaction row (from submission_unknown, nosend,
 // failed, or aborted) to completed or unproven, restoring outputs.spendable=1, upserting user_utxos,
 // and synchronizing known_txes (including block_hash & merkle_root when mined) so UTXOs are never stranded.
-func (e *Engine) promoteTxStatusAtomic(
-	ctx context.Context,
-	dbTxRowID int64,
-	txid string,
-	newStatus string,
-	txObj *transaction.Transaction,
-	mp *transaction.MerklePath,
-	height uint32,
-	blockHash string,
-	merkleRoot string,
-) error {
-	if e.sqlDB == nil || txid == "" {
+func (e *Engine) promoteTxStatusAtomic(ctx context.Context, req promoteTxRequest) error {
+	if e.sqlDB == nil || req.txid == "" {
 		return errors.New("wallet: sqlDB unavailable")
 	}
+	dbTxRowID := req.dbTxRowID
 	if dbTxRowID == 0 {
 		_ = e.readDB.QueryRowContext(ctx,
 			fmt.Sprintf(`SELECT id FROM "%s" WHERE user_id = ? AND tx_id = ? AND deleted_at IS NULL LIMIT 1`, e.tables.transactions),
-			e.userID, txid,
+			e.userID, req.txid,
 		).Scan(&dbTxRowID)
 	}
 	if dbTxRowID == 0 {
-		return fmt.Errorf("wallet: transaction row not found for %s", txid)
+		return fmt.Errorf("wallet: transaction row not found for %s", req.txid)
 	}
 
 	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
@@ -101,11 +103,11 @@ func (e *Engine) promoteTxStatusAtomic(
 
 	if _, err := dbTx.ExecContext(ctx,
 		fmt.Sprintf(`UPDATE "%s" SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?`, e.tables.transactions),
-		newStatus, dbTxRowID, e.userID,
+		req.newStatus, dbTxRowID, e.userID,
 	); err != nil {
 		return err
 	}
-	if err := e.markPromotedInputsSpentTx(ctx, dbTx, dbTxRowID, txObj); err != nil {
+	if err := e.markPromotedInputsSpentTx(ctx, dbTx, dbTxRowID, req.txObj); err != nil {
 		return err
 	}
 	if _, err := dbTx.ExecContext(ctx,
@@ -115,17 +117,17 @@ func (e *Engine) promoteTxStatusAtomic(
 		return err
 	}
 	utxoStatus := "unproven"
-	if newStatus == StatusCompleted {
+	if req.newStatus == StatusCompleted {
 		utxoStatus = "mined"
 	}
 	if err := e.upsertPromotedUserUTXOsTx(ctx, dbTx, dbTxRowID, utxoStatus); err != nil {
 		return err
 	}
 	var rawTx []byte
-	if txObj != nil {
-		rawTx = txObj.Bytes()
+	if req.txObj != nil {
+		rawTx = req.txObj.Bytes()
 	}
-	if err := e.updatePromotedKnownTx(ctx, dbTx, txid, newStatus, mp, promotedBlockMeta{height: height, blockHash: blockHash, merkleRoot: merkleRoot, rawTx: rawTx}); err != nil {
+	if err := e.updatePromotedKnownTx(ctx, dbTx, req.txid, req.newStatus, req.mp, promotedBlockMeta{height: req.height, blockHash: req.blockHash, merkleRoot: req.merkleRoot, rawTx: rawTx}); err != nil {
 		return err
 	}
 	return dbTx.Commit()

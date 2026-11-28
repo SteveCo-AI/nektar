@@ -255,31 +255,30 @@ func (o OfferAd) EncodeCanonicalCBOR() ([]byte, error) {
 
 // DecodeOfferAdCBOR decodes an OfferAd from its canonical CBOR representation.
 func DecodeOfferAdCBOR(raw []byte) (OfferAd, error) {
-	off, _, err := decodeOfferCBOR(raw)
-	return off, err
+	return decodeOfferCBOR(raw)
 }
 
-func decodeOfferCBOR(raw []byte) (OfferAd, []cbor.Pair, error) {
+func decodeOfferCBOR(raw []byte) (OfferAd, error) {
 	v, err := core.DecodeCBOR(raw)
 	if err != nil {
-		return OfferAd{}, nil, fmt.Errorf("bstack: decode offer cbor: %w", err)
+		return OfferAd{}, fmt.Errorf("bstack: decode offer cbor: %w", err)
 	}
 	m, extra, err := core.SplitCBORMap(v, offerKnownKeys)
 	if err != nil {
-		return OfferAd{}, nil, fmt.Errorf("bstack: offer map: %w", err)
+		return OfferAd{}, fmt.Errorf("bstack: offer map: %w", err)
 	}
 	var o OfferAd
 	o.Extra = extra
 	if err := decodeOfferCoreFields(m, &o); err != nil {
-		return OfferAd{}, nil, err
+		return OfferAd{}, err
 	}
 	if err := decodeOfferNMUFields(m, &o); err != nil {
-		return OfferAd{}, nil, err
+		return OfferAd{}, err
 	}
 	if err := decodeOfferDeliveryFields(m, &o); err != nil {
-		return OfferAd{}, nil, err
+		return OfferAd{}, err
 	}
-	return o, extra, nil
+	return o, nil
 }
 
 func decodeOfferCoreFields(m map[uint64]cbor.Value, o *OfferAd) error {
@@ -667,24 +666,24 @@ func appendAnnounceHubFields(m cbor.Map, a AnnounceAd) cbor.Map {
 	return m
 }
 
-func decodeAnnounceCBOR(raw []byte) (AnnounceAd, []cbor.Pair, error) {
+func decodeAnnounceCBOR(raw []byte) (AnnounceAd, error) {
 	v, err := core.DecodeCBOR(raw)
 	if err != nil {
-		return AnnounceAd{}, nil, fmt.Errorf("bstack: decode announce cbor: %w", err)
+		return AnnounceAd{}, fmt.Errorf("bstack: decode announce cbor: %w", err)
 	}
 	m, extra, err := core.SplitCBORMap(v, announceKnownKeys)
 	if err != nil {
-		return AnnounceAd{}, nil, fmt.Errorf("bstack: announce map: %w", err)
+		return AnnounceAd{}, fmt.Errorf("bstack: announce map: %w", err)
 	}
 	var a AnnounceAd
 	a.Extra = extra
 	if err := decodeAnnounceIdentityFields(m, &a); err != nil {
-		return AnnounceAd{}, nil, err
+		return AnnounceAd{}, err
 	}
 	if err := decodeAnnounceHubFields(m, &a); err != nil {
-		return AnnounceAd{}, nil, err
+		return AnnounceAd{}, err
 	}
-	return a, extra, nil
+	return a, nil
 }
 
 func decodeAnnounceIdentityFields(m map[uint64]cbor.Value, a *AnnounceAd) error {
@@ -977,7 +976,7 @@ func DecodeOfferPayload(body []byte) (SignedOffer, error) {
 	if err != nil {
 		return SignedOffer{}, err
 	}
-	o, _, err := decodeOfferCBOR(rawAd)
+	o, err := decodeOfferCBOR(rawAd)
 	if err != nil {
 		return SignedOffer{}, err
 	}
@@ -1007,7 +1006,7 @@ func DecodeAnnouncePayload(body []byte) (SignedAnnounce, error) {
 	if err != nil {
 		return SignedAnnounce{}, err
 	}
-	a, _, err := decodeAnnounceCBOR(rawAd)
+	a, err := decodeAnnounceCBOR(rawAd)
 	if err != nil {
 		return SignedAnnounce{}, err
 	}

@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/guard"
@@ -56,16 +55,9 @@ func LoadActiveBond(db *store.DB) (*LiveBondRecord, *transaction.Transaction, er
 	if err != nil || !ok || rec.TxID == "" {
 		return nil, nil, err
 	}
-	beef, err := hex.DecodeString(rec.BEEFHex)
-	if err != nil || len(beef) == 0 {
-		return &rec, nil, fmt.Errorf("market: corrupt bond beefHex for %s", rec.TxID)
-	}
-	_, tx, _, err := guard.ParseBEEF(beef, guard.DefaultBound)
-	if err != nil || tx == nil {
-		return &rec, nil, fmt.Errorf("market: parse bond AtomicBEEF: %w", err)
-	}
-	if int(rec.Vout) >= len(tx.Outputs) || tx.Outputs[rec.Vout] == nil || tx.Outputs[rec.Vout].LockingScript == nil {
-		return &rec, nil, fmt.Errorf("market: bond tx %s missing output %d", rec.TxID, rec.Vout)
+	tx, err := parsePersistedCovenantTx("bond", rec.TxID, rec.BEEFHex, rec.Vout)
+	if err != nil {
+		return &rec, nil, err
 	}
 	if decoded, dErr := contracts.DecodeCheckpointBond(*tx.Outputs[rec.Vout].LockingScript); dErr == nil && decoded != nil {
 		rec.State = *decoded
@@ -303,22 +295,8 @@ func CloseActiveBond(ctx context.Context, db *store.DB, port *chain.Port) (strin
 // CompactBondWithBUMP attaches a verified mined MerklePath to the persisted active bond UTXO
 // and re-encodes its AtomicBEEF so pruned ancestors drop out once the bond tx mines.
 func CompactBondWithBUMP(ctx context.Context, db *store.DB, port *chain.Port, txid string, mp *transaction.MerklePath) {
-	if db == nil || txid == "" || mp == nil {
+	if db == nil || !verifyBUMPForTxID(ctx, port, txid, mp) {
 		return
-	}
-	if port != nil && port.Network() != "memory" && port.Tracker() != nil {
-		txH, err := chainhash.NewHashFromHex(txid)
-		if err != nil || txH == nil {
-			return
-		}
-		root, err := mp.ComputeRoot(txH)
-		if err != nil || root == nil {
-			return
-		}
-		ok, err := port.Tracker().IsValidRootForHeight(ctx, root, mp.BlockHeight)
-		if err != nil || !ok {
-			return
-		}
 	}
 	checkpointBondMu.Lock()
 	defer checkpointBondMu.Unlock()
@@ -326,12 +304,11 @@ func CompactBondWithBUMP(ctx context.Context, db *store.DB, port *chain.Port, tx
 	if err != nil || rec == nil || tx == nil || !strings.EqualFold(rec.TxID, txid) {
 		return
 	}
-	tx.MerklePath = mp
-	compacted, err := chain.SafeAtomicBEEF(tx)
-	if err != nil || len(compacted) == 0 {
+	beefHex, ok := compactCovenantTxBEEF(tx, mp)
+	if !ok {
 		return
 	}
-	rec.BEEFHex = hex.EncodeToString(compacted)
+	rec.BEEFHex = beefHex
 	if err := SaveActiveBond(db, *rec); err != nil {
 		log.Printf("market: save compacted bond %s: %v", txid, err)
 	}

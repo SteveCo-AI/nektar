@@ -25,7 +25,7 @@ func (n *Node) restoreFromStore(ctx context.Context) error {
 	isLive := n.net == "main" || n.net == "testnet"
 	var cursor int64
 	for {
-		events, err := n.store.EventsSince(cursor, nil, 1000)
+		events, err := n.store.EventsSinceCtx(ctx, cursor, nil, 1000)
 		if err != nil {
 			return err
 		}
@@ -36,41 +36,7 @@ func (n *Node) restoreFromStore(ctx context.Context) error {
 			if ev.Seq > cursor {
 				cursor = ev.Seq
 			}
-			if len(ev.BEEF) == 0 {
-				continue
-			}
-			var tx *transaction.Transaction
-			if isLive {
-				_, parsed, _, pErr := guard.ParseBEEF(ev.BEEF, guard.DefaultBound)
-				if pErr != nil || parsed == nil || int(ev.Vout) >= len(parsed.Outputs) {
-					continue
-				}
-				if n.tracker != nil {
-					if vErr := n.verifyBEEFWithSPV(ctx, ev.BEEF, parsed); vErr != nil {
-						continue
-					}
-				}
-				tx = parsed
-			} else {
-				parsed, err := transaction.NewTransactionFromBEEF(ev.BEEF)
-				if err != nil || parsed == nil || int(ev.Vout) >= len(parsed.Outputs) {
-					continue
-				}
-				tx = parsed
-			}
-			out := tx.Outputs[ev.Vout]
-			op := transaction.Outpoint{Txid: *tx.TxID(), Index: ev.Vout}
-			if lErr := n.marketLS.OutputAdmittedByTopic(ctx, &module.OutputAdmittedByTopic{
-				Mode:          module.AdmitLockingScript,
-				Outpoint:      op,
-				Topic:         ev.Topic,
-				Satoshis:      out.Satoshis,
-				LockingScript: out.LockingScript,
-				AtomicBEEF:    ev.BEEF,
-			}); lErr != nil {
-				log.Printf("hub: restore OutputAdmittedByTopic topic=%s outpoint=%s: %v", ev.Topic, op.String(), lErr)
-			}
-			n.marketLS.SetSeq(op.String(), ev.Seq)
+			n.restoreSingleStoredEvent(ctx, ev, isLive)
 		}
 		if len(events) < 1000 {
 			break
@@ -79,13 +45,56 @@ func (n *Node) restoreFromStore(ctx context.Context) error {
 	return nil
 }
 
+func (n *Node) restoreSingleStoredEvent(ctx context.Context, ev StoredEvent, isLive bool) {
+	if len(ev.BEEF) == 0 {
+		return
+	}
+	tx := n.parseRestoredEventTx(ctx, ev, isLive)
+	if tx == nil {
+		return
+	}
+	out := tx.Outputs[ev.Vout]
+	op := transaction.Outpoint{Txid: *tx.TxID(), Index: ev.Vout}
+	if lErr := n.marketLS.OutputAdmittedByTopic(ctx, &module.OutputAdmittedByTopic{
+		Mode:          module.AdmitLockingScript,
+		Outpoint:      op,
+		Topic:         ev.Topic,
+		Satoshis:      out.Satoshis,
+		LockingScript: out.LockingScript,
+		AtomicBEEF:    ev.BEEF,
+	}); lErr != nil {
+		log.Printf("hub: restore OutputAdmittedByTopic topic=%s outpoint=%s: %v", ev.Topic, op.String(), lErr)
+	}
+	n.marketLS.SetSeq(op.String(), ev.Seq)
+}
+
+func (n *Node) parseRestoredEventTx(ctx context.Context, ev StoredEvent, isLive bool) *transaction.Transaction {
+	if !isLive {
+		parsed, err := transaction.NewTransactionFromBEEF(ev.BEEF)
+		if err != nil || parsed == nil || int(ev.Vout) >= len(parsed.Outputs) {
+			return nil
+		}
+		return parsed
+	}
+	_, parsed, _, pErr := guard.ParseBEEF(ev.BEEF, guard.DefaultBound)
+	if pErr != nil || parsed == nil || int(ev.Vout) >= len(parsed.Outputs) {
+		return nil
+	}
+	if n.tracker != nil {
+		if vErr := n.verifyBEEFWithSPV(ctx, ev.BEEF, parsed); vErr != nil {
+			return nil
+		}
+	}
+	return parsed
+}
+
 // HandleReorg evicts persisted Hub events anchored at block_height >= forkHeight and notifies
 // every mounted LookupService via OutputEvicted so orphaned block state is rolled back cleanly.
 func (n *Node) HandleReorg(ctx context.Context, forkHeight uint32) error {
 	if forkHeight == 0 {
 		return nil
 	}
-	evicted, err := n.store.EvictEventsFromHeight(forkHeight)
+	evicted, err := n.store.EvictEventsFromHeightCtx(ctx, forkHeight)
 	if err != nil {
 		return err
 	}
@@ -184,30 +193,14 @@ func (n *Node) classifySubmitPayload(rawBEEF []byte, topics []string) (bstack.Ar
 		return "", errors.New("hub: BEEF exceeds 4 MiB limit")
 	}
 	isLive := n.net == "main" || n.net == "testnet"
-	allMarketTopics := len(topics) > 0
-	for _, t := range topics {
-		if !strings.HasPrefix(t, "tm_nektar_") {
-			allMarketTopics = false
-			break
-		}
-	}
-	allowInputless := (!isLive || os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1") && allMarketTopics
+	allMarket, hasMarket := classifyMarketTopics(topics)
+	allowInputless := (!isLive || os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1") && allMarket
 	_, tx, parseErr := parseHubSubmitBEEF(rawBEEF, allowInputless)
 	if parseErr != nil {
 		return "", fmt.Errorf("hub: %w", parseErr)
 	}
-	if !allMarketTopics {
-		// Check if any requested topic is a market topic.
-		hasMarket := false
-		for _, t := range topics {
-			if strings.HasPrefix(t, "tm_nektar_") {
-				hasMarket = true
-				break
-			}
-		}
-		if !hasMarket {
-			return "", nil
-		}
+	if !hasMarket {
+		return "", nil
 	}
 	now := time.Now()
 	// Validate carrier & payload against at least one matching market topic before charging!
@@ -216,35 +209,61 @@ func (n *Node) classifySubmitPayload(rawBEEF []byte, topics []string) (bstack.Ar
 		if !strings.HasPrefix(topic, "tm_nektar_") {
 			continue
 		}
-		if isLive && (len(tx.Inputs) > 0 || os.Getenv("NEKTAR_OFFCHAIN_ADS") != "1") {
-			_, p, vErr := bstack.VerifyMarketCarrier(tx, n.net, topic, now)
-			if vErr == nil {
-				return p.Kind, nil
-			}
-			lastErr = vErr
-			continue
+		kind, vErr := n.classifyTopicMarketPayload(tx, topic, isLive, now)
+		if vErr == nil && kind != "" {
+			return kind, nil
 		}
-		if len(tx.Inputs) > 0 {
-			_, p, vErr := bstack.VerifyMarketCarrier(tx, n.net, topic, now)
-			if vErr == nil {
-				return p.Kind, nil
-			}
+		if vErr != nil {
 			lastErr = vErr
-		}
-		for _, out := range tx.Outputs {
-			p, ok, _ := bstack.ExtractNkt1Payload(out.LockingScript)
-			if !ok {
-				continue
-			}
-			if vErr := bstack.ValidateMarketPayload(p, n.net, topic, now); vErr == nil {
-				return p.Kind, nil
-			} else {
-				lastErr = vErr
-			}
 		}
 	}
 	if lastErr != nil {
 		return "", fmt.Errorf("hub: invalid market submission: %w", lastErr)
 	}
 	return "", nil
+}
+
+func classifyMarketTopics(topics []string) (allMarket, hasMarket bool) {
+	if len(topics) == 0 {
+		return false, false
+	}
+	allMarket = true
+	for _, t := range topics {
+		if strings.HasPrefix(t, "tm_nektar_") {
+			hasMarket = true
+		} else {
+			allMarket = false
+		}
+	}
+	return allMarket, hasMarket
+}
+
+func (n *Node) classifyTopicMarketPayload(tx *transaction.Transaction, topic string, isLive bool, now time.Time) (bstack.ArtifactKind, error) {
+	if isLive && (len(tx.Inputs) > 0 || os.Getenv("NEKTAR_OFFCHAIN_ADS") != "1") {
+		_, p, vErr := bstack.VerifyMarketCarrier(tx, n.net, topic, now)
+		if vErr != nil {
+			return "", vErr
+		}
+		return p.Kind, nil
+	}
+	var lastErr error
+	if len(tx.Inputs) > 0 {
+		_, p, vErr := bstack.VerifyMarketCarrier(tx, n.net, topic, now)
+		if vErr == nil {
+			return p.Kind, nil
+		}
+		lastErr = vErr
+	}
+	for _, out := range tx.Outputs {
+		p, ok, _ := bstack.ExtractNkt1Payload(out.LockingScript)
+		if !ok {
+			continue
+		}
+		vErr := bstack.ValidateMarketPayload(p, n.net, topic, now)
+		if vErr == nil {
+			return p.Kind, nil
+		}
+		lastErr = vErr
+	}
+	return "", lastErr
 }

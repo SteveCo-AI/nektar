@@ -261,7 +261,7 @@ func (ps *proofSearcher) matchPremises(
 	}
 	switch p := premises[idx].(type) {
 	case ast.Atom:
-		return ps.matchAtomPremise(premises, idx, p, env, acc, visiting, depth)
+		return ps.matchAtomPremise(premises, idx, env, acc, visiting, depth)
 	case ast.NegAtom:
 		inst, ok := substituteAtom(p.Atom, env)
 		if !ok || ps.derivedMap[inst.String()] {
@@ -290,12 +290,12 @@ func (ps *proofSearcher) matchPremises(
 func (ps *proofSearcher) matchAtomPremise(
 	premises []ast.Term,
 	idx int,
-	p ast.Atom,
 	env map[string]ast.BaseTerm,
 	acc []DerivationNode,
 	visiting map[string]bool,
 	depth int,
 ) ([]DerivationNode, map[string]ast.BaseTerm, bool) {
+	p := premises[idx].(ast.Atom)
 	for _, cand := range ps.derivedByPred[predKey(p.Predicate)] {
 		nextEnv := cloneEnv(env)
 		if !unifyAtom(p, cand, nextEnv) {

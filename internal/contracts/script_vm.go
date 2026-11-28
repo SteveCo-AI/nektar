@@ -46,35 +46,60 @@ func VerifyInputScriptChronicleCtx(ctx context.Context, tx *transaction.Transact
 // VerifyInputScriptChronicleConsensus executes post-Chronicle BSV mined-block consensus validation
 // (without relay-only CLEANSTACK) for verifying already-mined covenant UTXO spend lineages.
 func VerifyInputScriptChronicleConsensus(tx *transaction.Transaction, inputIdx int, prevOut *transaction.TransactionOutput) error {
-	return verifyInputScriptWithFlags(nil, tx, inputIdx, prevOut, ChronicleConsensusFlags)
+	resolvedPrevOut, err := validateInputScriptArgs(tx, inputIdx, prevOut)
+	if err != nil {
+		return err
+	}
+	if err := interpreter.NewEngine().Execute(
+		interpreter.WithTx(tx, inputIdx, resolvedPrevOut),
+		interpreter.WithFlags(ChronicleConsensusFlags),
+		interpreter.WithAfterChronicle(),
+	); err != nil {
+		return fmt.Errorf("contracts: script VM rejected input %d: %w", inputIdx, err)
+	}
+	return nil
 }
 
-func verifyInputScriptWithFlags(ctx context.Context, tx *transaction.Transaction, inputIdx int, prevOut *transaction.TransactionOutput, flags scriptflag.Flag) error {
+func validateInputScriptArgs(tx *transaction.Transaction, inputIdx int, prevOut *transaction.TransactionOutput) (*transaction.TransactionOutput, error) {
 	if tx == nil {
-		return errors.New("contracts: script VM: nil transaction")
+		return nil, errors.New("contracts: script VM: nil transaction")
 	}
 	if inputIdx < 0 || inputIdx >= len(tx.Inputs) {
-		return fmt.Errorf("contracts: script VM: input index %d out of range (%d inputs)", inputIdx, len(tx.Inputs))
+		return nil, fmt.Errorf("contracts: script VM: input index %d out of range (%d inputs)", inputIdx, len(tx.Inputs))
 	}
 	in := tx.Inputs[inputIdx]
 	if in == nil || in.UnlockingScript == nil {
-		return fmt.Errorf("contracts: script VM: input %d has nil unlocking script", inputIdx)
+		return nil, fmt.Errorf("contracts: script VM: input %d has nil unlocking script", inputIdx)
 	}
 	if prevOut == nil {
 		prevOut = in.SourceTxOutput()
 	}
 	if prevOut == nil || prevOut.LockingScript == nil {
-		return fmt.Errorf("contracts: script VM: input %d missing source locking script", inputIdx)
+		return nil, fmt.Errorf("contracts: script VM: input %d missing source locking script", inputIdx)
 	}
-	opts := []interpreter.ExecutionOption{
-		interpreter.WithTx(tx, inputIdx, prevOut),
-		interpreter.WithFlags(flags),
-		interpreter.WithAfterChronicle(),
+	return prevOut, nil
+}
+
+func verifyInputScriptWithFlags(ctx context.Context, tx *transaction.Transaction, inputIdx int, prevOut *transaction.TransactionOutput, flags scriptflag.Flag) error {
+	resolvedPrevOut, err := validateInputScriptArgs(tx, inputIdx, prevOut)
+	if err != nil {
+		return err
 	}
 	if ctx != nil {
-		opts = append(opts, interpreter.WithContext(ctx))
+		err = interpreter.NewEngine().Execute(
+			interpreter.WithTx(tx, inputIdx, resolvedPrevOut),
+			interpreter.WithFlags(flags),
+			interpreter.WithAfterChronicle(),
+			interpreter.WithContext(ctx),
+		)
+	} else {
+		err = interpreter.NewEngine().Execute(
+			interpreter.WithTx(tx, inputIdx, resolvedPrevOut),
+			interpreter.WithFlags(flags),
+			interpreter.WithAfterChronicle(),
+		)
 	}
-	if err := interpreter.NewEngine().Execute(opts...); err != nil {
+	if err != nil {
 		return fmt.Errorf("contracts: script VM rejected input %d: %w", inputIdx, err)
 	}
 	return nil

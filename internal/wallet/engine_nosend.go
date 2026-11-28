@@ -248,7 +248,16 @@ func (e *Engine) promoteMinedNoSend(ctx context.Context, dbTxID int64, txid stri
 		return
 	}
 	txObj.MerklePath = mp
-	if e.promoteTxStatusAtomic(ctx, dbTxID, txid, StatusCompleted, txObj, mp, h, hdr.Hash, root.String()) == nil {
+	if e.promoteTxStatusAtomic(ctx, promoteTxRequest{
+		dbTxRowID:  dbTxID,
+		txid:       txid,
+		newStatus:  StatusCompleted,
+		txObj:      txObj,
+		mp:         mp,
+		height:     h,
+		blockHash:  hdr.Hash,
+		merkleRoot: root.String(),
+	}) == nil {
 		e.txCache.Put(txid, txObj)
 		if e.cfg.OnTxMined != nil {
 			e.cfg.OnTxMined(txid, h, mp)
@@ -264,7 +273,12 @@ func (e *Engine) canAbortUnminedNoSend(ctx context.Context, dbTxID int64, txid s
 	raw, rErr := e.cfg.Chain.TxRaw(ctx, txid)
 	if rErr == nil && len(raw) > 0 {
 		if parsed, parseErr := transaction.NewTransactionFromBytes(raw); parseErr == nil && parsed.TxID().String() == txid {
-			if pErr := e.promoteTxStatusAtomic(ctx, dbTxID, txid, StatusUnproven, parsed, nil, 0, "", ""); pErr != nil {
+			if pErr := e.promoteTxStatusAtomic(ctx, promoteTxRequest{
+				dbTxRowID: dbTxID,
+				txid:      txid,
+				newStatus: StatusUnproven,
+				txObj:     parsed,
+			}); pErr != nil {
 				e.logf("wallet: promote recovered nosend %s to unproven failed: %v", txid, pErr)
 			}
 			return false

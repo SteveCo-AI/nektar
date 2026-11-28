@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -180,17 +181,17 @@ func deriveDesktopBRC29Target(ctx context.Context, desktop sdkwallet.Interface, 
 	return &out, nil
 }
 
-func locateBRC29Output(ctx context.Context, target *Engine, pendingID int64, txidStr string, beef []byte, lockScript *script.Script, amountSats uint64) (uint32, error) {
+func (e *Engine) locateBRC29Output(ctx context.Context, pendingID int64, txidStr string, beef []byte, lockScript *script.Script, amountSats uint64) (uint32, error) {
 	_, parsedTx, _, pErr := guard.ParseBEEF(beef, guard.DefaultBound)
 	if pErr != nil {
-		if uErr := target.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, 0, beef, amountSats); uErr != nil {
-			target.logf("wallet desktop bridge: persist unparsed BEEF %s (pending %d): %v", txidStr, pendingID, uErr)
+		if uErr := e.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, 0, beef, amountSats); uErr != nil {
+			e.logf("wallet desktop bridge: persist unparsed BEEF %s (pending %d): %v", txidStr, pendingID, uErr)
 		}
 		return 0, fmt.Errorf("wallet desktop bridge: parse desktop AtomicBEEF for %s: %w", txidStr, pErr)
 	}
 	if parsedTx == nil {
-		if uErr := target.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, 0, beef, amountSats); uErr != nil {
-			target.logf("wallet desktop bridge: persist unparsed BEEF %s (pending %d): %v", txidStr, pendingID, uErr)
+		if uErr := e.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, 0, beef, amountSats); uErr != nil {
+			e.logf("wallet desktop bridge: persist unparsed BEEF %s (pending %d): %v", txidStr, pendingID, uErr)
 		}
 		return 0, fmt.Errorf("wallet desktop bridge: parse desktop AtomicBEEF for %s: nil transaction", txidStr)
 	}
@@ -199,8 +200,8 @@ func locateBRC29Output(ctx context.Context, target *Engine, pendingID int64, txi
 			return uint32(idx), nil
 		}
 	}
-	if uErr := target.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, 0, beef, amountSats); uErr != nil {
-		target.logf("wallet desktop bridge: persist unmatched BEEF %s (pending %d): %v", txidStr, pendingID, uErr)
+	if uErr := e.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, 0, beef, amountSats); uErr != nil {
+		e.logf("wallet desktop bridge: persist unmatched BEEF %s (pending %d): %v", txidStr, pendingID, uErr)
 	}
 	return 0, fmt.Errorf("wallet desktop bridge: broadcast tx %s missing expected BRC-29 output script", txidStr)
 }
@@ -293,7 +294,7 @@ func FundFromWireWallet(ctx context.Context, wireURL string, amountSats uint64, 
 	}
 
 	// Locate exact output index matching our derived locking script (fail closed on parse/match failure; never default outIdx=0).
-	outIdx, err := locateBRC29Output(ctx, target, pendingID, txidStr, actRes.Tx, brc29.lockScript, amountSats)
+	outIdx, err := target.locateBRC29Output(ctx, pendingID, txidStr, actRes.Tx, brc29.lockScript, amountSats)
 	if err != nil {
 		return nil, err
 	}

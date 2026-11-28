@@ -63,9 +63,9 @@ func makeWantPayload(t *testing.T, key *ec.PrivateKey, wantID, domain string) bs
 	return p
 }
 
-func makeWantBEEF(t *testing.T, key *ec.PrivateKey, wantID, domain string) []byte {
+func makeWantBEEF(t *testing.T, key *ec.PrivateKey, wantID string) []byte {
 	t.Helper()
-	beef, err := discovery.BuildMarketBEEF(makeWantPayload(t, key, wantID, domain))
+	beef, err := discovery.BuildMarketBEEF(makeWantPayload(t, key, wantID, "ops"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,8 +91,9 @@ func postSubmitHTTP(t *testing.T, hubURL string, beef []byte, topics []string, p
 	return resp
 }
 
-func fetchTermsHTTP(t *testing.T, hubURL, path string) hub.TermsDocument {
+func fetchTermsHTTP(t *testing.T, hubURL string) hub.TermsDocument {
 	t.Helper()
+	const path = "/v1/terms"
 	resp, err := http.Get(hubURL + path)
 	if err != nil {
 		t.Fatalf("GET %s: %v", path, err)
@@ -125,7 +126,7 @@ func TestHubFeesTermsAndPrefixValidation(t *testing.T) {
 	}
 	ts := httptest.NewServer(node.Handler())
 
-	t1 := fetchTermsHTTP(t, ts.URL, "/v1/terms")
+	t1 := fetchTermsHTTP(t, ts.URL)
 
 	if t1.HubRole != hub.RoleSpine {
 		t.Fatalf("expected spine role in terms endpoint, got %q", t1.HubRole)
@@ -215,7 +216,7 @@ func TestHubFeeValve1SubmitValidateBeforeChargeReplayConflictAndPiggyback(t *tes
 	bal0 := hubPort.BalanceSats()
 
 	// 1. Unpaid WantAd -> HTTP 402 with BRC-105 headers; MUST NOT admit to store.
-	w1 := makeWantBEEF(t, key, "want-1", "ops")
+	w1 := makeWantBEEF(t, key, "want-1")
 	r402 := postSubmitHTTP(t, ts.URL, w1, []string{lane}, "")
 	r402.Body.Close()
 	if r402.StatusCode != http.StatusPaymentRequired {
@@ -276,7 +277,7 @@ func TestHubFeeValve1SubmitValidateBeforeChargeReplayConflictAndPiggyback(t *tes
 	}
 
 	// 4. Replay exact same X-BSV-Payment txid -> HTTP 409 ERR_PAYMENT_REPLAYED.
-	w2 := makeWantBEEF(t, key, "want-2", "ops")
+	w2 := makeWantBEEF(t, key, "want-2")
 	rReplay := postSubmitHTTP(t, ts.URL, w2, []string{lane}, payHdr1)
 	replayRaw, _ := io.ReadAll(rReplay.Body)
 	rReplay.Body.Close()
@@ -312,7 +313,7 @@ func TestHubFeeValve1SubmitValidateBeforeChargeReplayConflictAndPiggyback(t *tes
 	}
 
 	// 6. Single-tx fundTx piggybacking (Output 0 = carrier lock, Output 1 = BRC-29 Hub toll, 0 extra miner fee!).
-	terms := fetchTermsHTTP(t, ts.URL, "/v1/terms")
+	terms := fetchTermsHTTP(t, ts.URL)
 	piggyPayload := makeWantPayload(t, key, "want-piggy", "ops")
 	carrierBEEF, perHubHdrs, piggySats, err := discovery.BuildFundedMarketCarrierWithHubFees(
 		ctx, payerPort, nwallet.NewMarketSigner(key), piggyPayload,
@@ -350,7 +351,7 @@ func TestHubFeeValve1SubmitValidateBeforeChargeReplayConflictAndPiggyback(t *tes
 	if err := node.OnFeePaymentLost("deadbeat-tx-000", payerPort.IdentityPubHex(), "simulated double-spend"); err != nil {
 		t.Fatal(err)
 	}
-	terms2 := fetchTermsHTTP(t, ts.URL, "/v1/terms")
+	terms2 := fetchTermsHTTP(t, ts.URL)
 	payHdrHeld, txidHeld, err := discovery.BuildStandaloneHubPayment(ctx, payerPort, hubPort.IdentityPubHex(), terms2.Prefixes[hub.ActionSubmitWant], hub.ActionSubmitWant, 5)
 	if err != nil {
 		t.Fatal(err)
@@ -369,7 +370,7 @@ func TestHubFeeValve1SubmitValidateBeforeChargeReplayConflictAndPiggyback(t *tes
 	unminedHdr.BEEFHex = hex.EncodeToString(unminedBytes)
 	unminedHdrJSON, _ := json.Marshal(unminedHdr)
 
-	wHeld := makeWantBEEF(t, key, "want-held", "ops")
+	wHeld := makeWantBEEF(t, key, "want-held")
 	rHeld := postSubmitHTTP(t, ts.URL, wHeld, []string{lane}, string(unminedHdrJSON))
 	heldBody, _ := io.ReadAll(rHeld.Body)
 	rHeld.Body.Close()
@@ -487,7 +488,7 @@ func TestHubFeeValve2MeteredEgressSSEAndSyncAndSpineGuard(t *testing.T) {
 
 	// Helper to top up subscriber egress credits via POST /v1/credits/topup.
 	topupSub := func(sats uint64) {
-		terms := fetchTermsHTTP(t, spineTS.URL, "/v1/terms")
+		terms := fetchTermsHTTP(t, spineTS.URL)
 		payHdr, _, err := discovery.BuildStandaloneHubPayment(ctx, payerPort, terms.PayeeIdentityKey, terms.Prefixes[hub.ActionEgressTopup], hub.ActionEgressTopup, sats)
 		if err != nil {
 			t.Fatalf("BuildStandaloneHubPayment topup: %v", err)
@@ -511,7 +512,7 @@ func TestHubFeeValve2MeteredEgressSSEAndSyncAndSpineGuard(t *testing.T) {
 	adKey, _ := ec.NewPrivateKey()
 	lane := bstack.LaneOf("memory", "ops")
 	for i := 1; i <= 3; i++ {
-		if _, err := spineNode.Submit(ctx, makeWantBEEF(t, adKey, fmt.Sprintf("egress-w-%d", i), "ops"), []string{lane}); err != nil {
+		if _, err := spineNode.Submit(ctx, makeWantBEEF(t, adKey, fmt.Sprintf("egress-w-%d", i)), []string{lane}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -641,7 +642,7 @@ func TestHubFeeValve3BboxSendAndValve4Lookup(t *testing.T) {
 	recipKey, _ := ec.NewPrivateKey()
 
 	// Seed 1 WantAd so /lookup has data.
-	if _, err := node.Submit(ctx, makeWantBEEF(t, senderKey, "lookup-w-1", "ops"), []string{bstack.LaneOf("memory", "ops")}); err != nil {
+	if _, err := node.Submit(ctx, makeWantBEEF(t, senderKey, "lookup-w-1"), []string{bstack.LaneOf("memory", "ops")}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -796,7 +797,7 @@ func TestHubPlanePublishValve1AndPlaneNACKValve2Enforcement(t *testing.T) {
 	defer ts.Close()
 
 	// 1. POST /plane/publish without payment -> 402 Payment Required (no longer bypasses Valve 1!).
-	w1 := makeWantBEEF(t, adKey, "plane-want-1", "ops")
+	w1 := makeWantBEEF(t, adKey, "plane-want-1")
 	rec1, err := hub.EncodeBRC149Record(lane, w1)
 	if err != nil {
 		t.Fatal(err)
@@ -846,7 +847,7 @@ func TestHubPlanePublishValve1AndPlaneNACKValve2Enforcement(t *testing.T) {
 	spinePeerKey, _ := ec.NewPrivateKey()
 	spinePeerPub := hex.EncodeToString(spinePeerKey.PubKey().Compressed())
 	node.AddSpinePeerPub(spinePeerPub)
-	w2 := makeWantBEEF(t, adKey, "plane-want-2", "ops")
+	w2 := makeWantBEEF(t, adKey, "plane-want-2")
 	rec2, _ := hub.EncodeBRC149Record(lane, w2)
 	rPeer := postPlane(rec2, "", spinePeerKey)
 	peerBody, _ := io.ReadAll(rPeer.Body)

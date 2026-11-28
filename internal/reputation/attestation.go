@@ -191,7 +191,7 @@ const MaxAttestationTokenBytes = 16 << 10
 var attestationTokenKnownKeys = core.KnownKeyRange(1, 18)
 
 type cborMapReader struct {
-	m   map[uint64]any
+	m   map[uint64]cbor.Value
 	err error
 }
 

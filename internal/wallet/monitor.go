@@ -46,45 +46,11 @@ func (m *Monitor) run(ctx context.Context) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		abortTick := time.NewTicker(60 * time.Second)
-		fundTick := time.NewTicker(60 * time.Second)
-		defer abortTick.Stop()
-		defer fundTick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-abortTick.C:
-				if _, err := m.AbortAbandoned(ctx); err != nil && ctx.Err() == nil {
-					m.engine.logf("wallet monitor: AbortAbandoned warning: %v", err)
-				}
-				if _, err := ReconcilePendingBRC29(ctx, m.engine, ""); err != nil && ctx.Err() == nil {
-					m.engine.logf("wallet monitor: ReconcilePendingBRC29 warning: %v", err)
-				}
-				if m.engine.sqlDB != nil {
-					_, _ = m.engine.sqlDB.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
-				}
-			case <-fundTick.C:
-				if _, _, err := m.SyncFundAddress(ctx); err != nil && !errors.Is(err, ErrThrottled) && ctx.Err() == nil {
-					m.engine.logf("wallet monitor: SyncFundAddress warning: %v", err)
-				}
-			}
-		}
+		m.runMaintenanceLoop(ctx)
 	}()
 	go func() {
 		defer wg.Done()
-		sendTick := time.NewTicker(5 * time.Second)
-		defer sendTick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-sendTick.C:
-				if _, err := m.SendWaiting(ctx); err != nil && ctx.Err() == nil {
-					m.engine.logf("wallet monitor: SendWaiting warning: %v", err)
-				}
-			}
-		}
+		m.runSendWaitingLoop(ctx)
 	}()
 	defer wg.Wait()
 
@@ -101,6 +67,48 @@ func (m *Monitor) run(ctx context.Context) {
 			}
 			if _, err := m.UnFail(ctx); err != nil && ctx.Err() == nil {
 				m.engine.logf("wallet monitor: UnFail warning: %v", err)
+			}
+		}
+	}
+}
+
+func (m *Monitor) runMaintenanceLoop(ctx context.Context) {
+	abortTick := time.NewTicker(60 * time.Second)
+	fundTick := time.NewTicker(60 * time.Second)
+	defer abortTick.Stop()
+	defer fundTick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-abortTick.C:
+			if _, err := m.AbortAbandoned(ctx); err != nil && ctx.Err() == nil {
+				m.engine.logf("wallet monitor: AbortAbandoned warning: %v", err)
+			}
+			if _, err := ReconcilePendingBRC29(ctx, m.engine, ""); err != nil && ctx.Err() == nil {
+				m.engine.logf("wallet monitor: ReconcilePendingBRC29 warning: %v", err)
+			}
+			if m.engine.sqlDB != nil {
+				_, _ = m.engine.sqlDB.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+			}
+		case <-fundTick.C:
+			if _, _, err := m.SyncFundAddress(ctx); err != nil && !errors.Is(err, ErrThrottled) && ctx.Err() == nil {
+				m.engine.logf("wallet monitor: SyncFundAddress warning: %v", err)
+			}
+		}
+	}
+}
+
+func (m *Monitor) runSendWaitingLoop(ctx context.Context) {
+	sendTick := time.NewTicker(5 * time.Second)
+	defer sendTick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sendTick.C:
+			if _, err := m.SendWaiting(ctx); err != nil && ctx.Err() == nil {
+				m.engine.logf("wallet monitor: SendWaiting warning: %v", err)
 			}
 		}
 	}

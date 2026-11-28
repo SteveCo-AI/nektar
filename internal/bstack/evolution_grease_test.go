@@ -112,7 +112,7 @@ func TestNkt1EvolutionRoundTripPreservesOddKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := decodeAnnounceCBOR(badRaw); !errors.Is(err, core.ErrUnknownCriticalKey) {
+	if _, err := decodeAnnounceCBOR(badRaw); !errors.Is(err, core.ErrUnknownCriticalKey) {
 		t.Fatalf("expected ErrUnknownCriticalKey for nested PackRef key 100, got %v", err)
 	}
 }

@@ -433,6 +433,15 @@ type candidatePairKey struct {
 	sentMax int
 }
 
+type candidateBlocker struct {
+	text      string
+	sentences []SentenceSpan
+	comp      *CompiledOntology
+	maxPairs  int
+	seen      map[candidatePairKey]bool
+	out       []CandidatePair
+}
+
 // BlockCandidates constructs bounded O(nk) directed (Subject, Object) candidate pairs
 // whose mentions appear within MaxSentenceWindow & MaxCharDistance and satisfy at least
 // one committed TBox relation's (Domain, Range) under subClassOf closure.
@@ -445,8 +454,13 @@ func BlockCandidates(text string, sentences []SentenceSpan, mentions []Mention, 
 	}
 	bc := cfg.normalized()
 
-	seen := make(map[candidatePairKey]bool)
-	var out []CandidatePair
+	b := &candidateBlocker{
+		text:      text,
+		sentences: sentences,
+		comp:      comp,
+		maxPairs:  bc.MaxCandidatePairs,
+		seen:      make(map[candidatePairKey]bool),
+	}
 
 	for i := 0; i < len(mentions); i++ {
 		for j := i + 1; j < len(mentions); j++ {
@@ -458,27 +472,19 @@ func BlockCandidates(text string, sentences []SentenceSpan, mentions []Mention, 
 			if m1.EntityID == m2.EntityID {
 				continue
 			}
-			out = appendCandidateOrientations(out, seen, text, sentences, comp, m1, m2, bc.MaxCandidatePairs)
-			if len(out) >= bc.MaxCandidatePairs {
-				return out
+			b.appendOrientations(m1, m2)
+			if len(b.out) >= b.maxPairs {
+				return b.out
 			}
 		}
 	}
-	return out
+	return b.out
 }
 
-func appendCandidateOrientations(
-	out []CandidatePair,
-	seen map[candidatePairKey]bool,
-	text string,
-	sentences []SentenceSpan,
-	comp *CompiledOntology,
-	m1, m2 Mention,
-	maxPairs int,
-) []CandidatePair {
+func (b *candidateBlocker) appendOrientations(m1, m2 Mention) {
 	for _, pair := range [][2]Mention{{m1, m2}, {m2, m1}} {
 		sub, obj := pair[0], pair[1]
-		rels := comp.AllowedRelations(sub.Type, obj.Type)
+		rels := b.comp.AllowedRelations(sub.Type, obj.Type)
 		if len(rels) == 0 {
 			continue
 		}
@@ -488,21 +494,20 @@ func appendCandidateOrientations(
 			sentMin: min(sub.SentenceIdx, obj.SentenceIdx),
 			sentMax: max(sub.SentenceIdx, obj.SentenceIdx),
 		}
-		if seen[pk] {
+		if b.seen[pk] {
 			continue
 		}
-		seen[pk] = true
-		out = append(out, CandidatePair{
+		b.seen[pk] = true
+		b.out = append(b.out, CandidatePair{
 			Subject:          sub,
 			Object:           obj,
 			AllowedRelations: rels,
-			Evidence:         buildCandidateEvidence(text, sentences, sub, obj),
+			Evidence:         buildCandidateEvidence(b.text, b.sentences, sub, obj),
 		})
-		if len(out) >= maxPairs {
-			return out
+		if len(b.out) >= b.maxPairs {
+			return
 		}
 	}
-	return out
 }
 
 func buildCandidateEvidence(text string, sentences []SentenceSpan, a, b Mention) EvidenceSpan {

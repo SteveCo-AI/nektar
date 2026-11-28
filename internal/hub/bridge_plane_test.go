@@ -210,7 +210,7 @@ func TestCarrierOutpointJournalAndKillSwitchSweep(t *testing.T) {
 		fundTx.MerklePath = mp
 	}
 
-	mintWantCarrier := func(wantID string) ([]byte, string) {
+	mintWantCarrier := func(wantID string) []byte {
 		w := bstack.WantAd{
 			WantID:   wantID,
 			Pub:      pubHex,
@@ -242,17 +242,17 @@ func TestCarrierOutpointJournalAndKillSwitchSweep(t *testing.T) {
 		if bErr != nil {
 			t.Fatalf("AtomicBEEF: %v", bErr)
 		}
-		return beef, cTx.TxID().String()
+		return beef
 	}
 
 	topic := bstack.LaneOf("regtest", "ops")
-	beef1, _ := mintWantCarrier("want-first")
+	beef1 := mintWantCarrier("want-first")
 	if _, err := node.Submit(ctx, beef1, []string{topic}); err != nil {
 		t.Fatalf("first carrier Submit failed: %v", err)
 	}
 
 	// 1. A second distinct carrier spending the SAME funding output F:0 MUST be refused (Paper 011 §6)!
-	beef2, _ := mintWantCarrier("want-second-double-spend-carrier")
+	beef2 := mintWantCarrier("want-second-double-spend-carrier")
 	if _, err := node.Submit(ctx, beef2, []string{topic}); err == nil {
 		t.Fatal("expected second carrier spending same funding outpoint to be refused by outpoint journal")
 	}

@@ -51,22 +51,23 @@ func formatOverlayMeta(name, defaultDesc string, md *overlay.MetaData) map[strin
 		"shortDescription": defaultDesc,
 		"version":          "0.1.0",
 	}
-	if md != nil {
-		if md.Name != "" {
-			meta["name"] = md.Name
-		}
-		if md.Description != "" {
-			meta["shortDescription"] = md.Description
-		}
-		if md.Version != "" {
-			meta["version"] = md.Version
-		}
-		if md.Icon != "" {
-			meta["iconURL"] = md.Icon
-		}
-		if md.InfoUrl != "" {
-			meta["informationURL"] = md.InfoUrl
-		}
+	if md == nil {
+		return meta
+	}
+	if md.Name != "" {
+		meta["name"] = md.Name
+	}
+	if md.Description != "" {
+		meta["shortDescription"] = md.Description
+	}
+	if md.Version != "" {
+		meta["version"] = md.Version
+	}
+	if md.Icon != "" {
+		meta["iconURL"] = md.Icon
+	}
+	if md.InfoUrl != "" {
+		meta["informationURL"] = md.InfoUrl
 	}
 	return meta
 }
@@ -156,7 +157,7 @@ func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	steak, err := n.submitInternal(r.Context(), raw, topics, suppressProp)
 	if err != nil {
 		if collectedTxID != "" {
-			if rErr := n.store.ReleaseFeeClaim(collectedTxID); rErr != nil {
+			if rErr := n.store.ReleaseFeeClaimCtx(r.Context(), collectedTxID); rErr != nil {
 				log.Printf("hub: ReleaseFeeClaim failed txid=%s: %v", collectedTxID, rErr)
 			}
 		}
@@ -216,7 +217,7 @@ func bboxAudMatchesHubOrOffice(aud, hostHeader, office string) bool {
 	return strings.EqualFold(aud, strings.TrimSpace(hostHeader))
 }
 
-func (n *Node) admitRelayedBboxPlaneFrame(raw []byte) error {
+func (n *Node) admitRelayedBboxPlaneFrame(ctx context.Context, raw []byte) error {
 	var msg BboxMessage
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return ErrHubRefused
@@ -237,13 +238,13 @@ func (n *Node) admitRelayedBboxPlaneFrame(raw []byte) error {
 	if !n.claimBboxNonce("send:"+msg.SenderPub, msg.Nonce, now) {
 		return nil // idempotent duplicate
 	}
-	seq, err := n.store.SaveBboxMessage(msg)
+	seq, err := n.store.SaveBboxMessageCtx(ctx, msg)
 	if err != nil {
 		return err
 	}
 	planeTopic := BboxPlaneTopic(msg.Office)
 	rawCopy := append([]byte(nil), raw...)
-	modSeq, _, aErr := n.store.AppendEvent(StoredEvent{
+	modSeq, _, aErr := n.store.AppendEventCtx(ctx, StoredEvent{
 		Outpoint:   "bbox:" + strings.ToLower(msg.SenderPub) + ":" + msg.Nonce,
 		Topic:      planeTopic,
 		Kind:       bstack.ArtifactKind("module"),
@@ -270,35 +271,94 @@ func (n *Node) admitRelayedBboxPlaneFrame(raw []byte) error {
 	return nil
 }
 
+func validateBboxSendMessage(msg BboxMessage, hostHeader string, now int64) (int, string) {
+	if msg.RecipientPub == "" || msg.SenderPub == "" || msg.DealID == "" || msg.Kind == "" {
+		return http.StatusBadRequest, "recipientPub, senderPub, dealId, and kind are required"
+	}
+	if msg.TS < now-bboxSkewSeconds || msg.TS > now+bboxSkewSeconds {
+		return http.StatusUnauthorized, "expired or missing bbox ts"
+	}
+	if strings.TrimSpace(msg.Nonce) == "" {
+		return http.StatusUnauthorized, "bbox nonce required"
+	}
+	if !bboxAudMatchesHubOrOffice(msg.Aud, hostHeader, msg.Office) {
+		return http.StatusUnauthorized, "bbox aud does not match hub host"
+	}
+	if msg.Sig == "" {
+		return http.StatusUnauthorized, "bbox message signature required"
+	}
+	if err := bstack.VerifyArtifact(msg.SenderPub, msg.Sig, msg.Signable()); err != nil {
+		return http.StatusUnauthorized, "invalid bbox sender signature"
+	}
+	return 0, ""
+}
+
+func (n *Node) relayOfficeBboxToPlaneAndSpines(ctx context.Context, msg BboxMessage, now int64, alreadyRelayed bool) {
+	rawMsg, mErr := json.Marshal(msg)
+	if mErr != nil {
+		return
+	}
+	planeTopic := BboxPlaneTopic(msg.Office)
+	n.loopGuard.MarkIfUnseen(rawMsg, planeTopic)
+	modSeq, _, aErr := n.store.AppendEventCtx(ctx, StoredEvent{
+		Outpoint:   "bbox:" + strings.ToLower(msg.SenderPub) + ":" + msg.Nonce,
+		Topic:      planeTopic,
+		Kind:       bstack.ArtifactKind("module"),
+		Pub:        msg.RecipientPub,
+		BEEF:       rawMsg,
+		Exp:        (now + 600) * 1000,
+		AdmittedAt: time.Now().UnixMilli(),
+	})
+	if aErr != nil {
+		log.Printf("hub: bbox AppendEvent failed planeTopic=%s: %v", planeTopic, aErr)
+	}
+	if modSeq > 0 {
+		n.broadcastPlaneFrame(PlaneFrame{
+			FlowSeq: uint64(modSeq),
+			TopicID: TopicIDOf(planeTopic),
+			Topic:   planeTopic,
+			BEEF:    rawMsg,
+		})
+	}
+	// Leaf -> Spine free upstream push for office-bound NAT settlement envelopes.
+	if alreadyRelayed || n.propagationOff || n.fees.Role == RoleSpine {
+		return
+	}
+	n.mu.RLock()
+	spines := append([]string(nil), n.upstreamSpines...)
+	n.mu.RUnlock()
+	if len(spines) == 0 {
+		return
+	}
+	msgCopy := append([]byte(nil), rawMsg...)
+	parentCtx := context.WithoutCancel(ctx)
+	n.wg.Add(1)
+	go func() {
+		defer n.wg.Done()
+		for _, sp := range spines {
+			uCtx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
+			uReq, rErr := http.NewRequestWithContext(uCtx, http.MethodPost, strings.TrimRight(sp, "/")+"/bbox/send", bytes.NewReader(msgCopy))
+			if rErr == nil {
+				uReq.Header.Set("Content-Type", "application/json")
+				uReq.Header.Set("X-Nektar-Bbox-Relayed", "1")
+				if uResp, dErr := n.httpClient.Do(uReq); dErr == nil && uResp != nil {
+					uResp.Body.Close()
+				}
+			}
+			cancel()
+		}
+	}()
+}
+
 func (n *Node) handleBboxSend(w http.ResponseWriter, r *http.Request) {
 	var msg BboxMessage
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&msg); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if msg.RecipientPub == "" || msg.SenderPub == "" || msg.DealID == "" || msg.Kind == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "recipientPub, senderPub, dealId, and kind are required"})
-		return
-	}
 	now := time.Now().Unix()
-	if msg.TS < now-bboxSkewSeconds || msg.TS > now+bboxSkewSeconds {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "expired or missing bbox ts"})
-		return
-	}
-	if strings.TrimSpace(msg.Nonce) == "" {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "bbox nonce required"})
-		return
-	}
-	if !bboxAudMatchesHubOrOffice(msg.Aud, r.Host, msg.Office) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "bbox aud does not match hub host"})
-		return
-	}
-	if msg.Sig == "" {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "bbox message signature required"})
-		return
-	}
-	if err := bstack.VerifyArtifact(msg.SenderPub, msg.Sig, msg.Signable()); err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid bbox sender signature"})
+	if code, errMsg := validateBboxSendMessage(msg, r.Host, now); code != 0 {
+		writeJSON(w, code, map[string]string{"error": errMsg})
 		return
 	}
 	// Rate-limit BEFORE claiming global bboxNonce slot or charging fee so 1 client cannot DoS Hub-wide bbox.
@@ -324,69 +384,20 @@ func (n *Node) handleBboxSend(w http.ResponseWriter, r *http.Request) {
 	}
 	if !n.claimBboxNonce("send:"+msg.SenderPub, msg.Nonce, now) {
 		if collectedTxID != "" {
-			if rErr := n.store.ReleaseFeeClaim(collectedTxID); rErr != nil {
+			if rErr := n.store.ReleaseFeeClaimCtx(r.Context(), collectedTxID); rErr != nil {
 				log.Printf("hub: ReleaseFeeClaim failed txid=%s: %v", collectedTxID, rErr)
 			}
 		}
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "replayed bbox message nonce"})
 		return
 	}
-	seq, err := n.store.SaveBboxMessage(msg)
+	seq, err := n.store.SaveBboxMessageCtx(r.Context(), msg)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	isOfficeBound := strings.EqualFold(strings.TrimSpace(msg.Aud), "office:"+bstack.NormalizeBboxOffice(msg.Office))
-	if isOfficeBound {
-		if rawMsg, mErr := json.Marshal(msg); mErr == nil {
-			planeTopic := BboxPlaneTopic(msg.Office)
-			n.loopGuard.MarkIfUnseen(rawMsg, planeTopic)
-			modSeq, _, aErr := n.store.AppendEvent(StoredEvent{
-				Outpoint:   "bbox:" + strings.ToLower(msg.SenderPub) + ":" + msg.Nonce,
-				Topic:      planeTopic,
-				Kind:       bstack.ArtifactKind("module"),
-				Pub:        msg.RecipientPub,
-				BEEF:       rawMsg,
-				Exp:        (now + 600) * 1000,
-				AdmittedAt: time.Now().UnixMilli(),
-			})
-			if aErr != nil {
-				log.Printf("hub: bbox AppendEvent failed planeTopic=%s: %v", planeTopic, aErr)
-			}
-			if modSeq > 0 {
-				n.broadcastPlaneFrame(PlaneFrame{
-					FlowSeq: uint64(modSeq),
-					TopicID: TopicIDOf(planeTopic),
-					Topic:   planeTopic,
-					BEEF:    rawMsg,
-				})
-			}
-			// Leaf -> Spine free upstream push for office-bound NAT settlement envelopes.
-			if r.Header.Get("X-Nektar-Bbox-Relayed") == "" && !n.propagationOff && n.fees.Role != RoleSpine {
-				n.mu.RLock()
-				spines := append([]string(nil), n.upstreamSpines...)
-				n.mu.RUnlock()
-				if len(spines) > 0 {
-					msgCopy := append([]byte(nil), rawMsg...)
-					n.wg.Add(1)
-					go func() {
-						defer n.wg.Done()
-						for _, sp := range spines {
-							uCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-							uReq, rErr := http.NewRequestWithContext(uCtx, http.MethodPost, strings.TrimRight(sp, "/")+"/bbox/send", bytes.NewReader(msgCopy))
-							if rErr == nil {
-								uReq.Header.Set("Content-Type", "application/json")
-								uReq.Header.Set("X-Nektar-Bbox-Relayed", "1")
-								if uResp, dErr := n.httpClient.Do(uReq); dErr == nil && uResp != nil {
-									uResp.Body.Close()
-								}
-							}
-							cancel()
-						}
-					}()
-				}
-			}
-		}
+	if strings.EqualFold(strings.TrimSpace(msg.Aud), "office:"+bstack.NormalizeBboxOffice(msg.Office)) {
+		n.relayOfficeBboxToPlaneAndSpines(r.Context(), msg, now, r.Header.Get("X-Nektar-Bbox-Relayed") != "")
 	}
 	if bus := n.EventBus(); bus != nil {
 		bus.Publish("hub:bbox:"+strings.ToLower(strings.TrimSpace(msg.RecipientPub)), "bbox", seq)
@@ -436,12 +447,45 @@ func (n *Node) handleBboxInbox(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "replayed bbox inbox nonce"})
 		return
 	}
-	msgs, err := n.store.ListBboxMessages(pub, since, 200)
+	msgs, err := n.store.ListBboxMessagesCtx(r.Context(), pub, since, 200)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+}
+
+func (n *Node) collectStandingBounties(ctx context.Context) []bstack.WantAd {
+	if n.marketLS == nil {
+		return nil
+	}
+	qRaw, _ := json.Marshal(bstack.MarketQuery{Kind: bstack.KindWant, Limit: 100})
+	ans, lErr := n.marketLS.Lookup(ctx, &lookup.LookupQuestion{Service: bstack.LookupService, Query: qRaw})
+	if lErr != nil || ans == nil {
+		return nil
+	}
+	evs, ok := ans.Result.([]bstack.MarketEvent)
+	if !ok {
+		return nil
+	}
+	nowMs := time.Now().UnixMilli()
+	seenWant := make(map[string]bool, len(evs))
+	var out []bstack.WantAd
+	for _, ev := range evs {
+		sw, dErr := bstack.DecodeWantPayload(ev.Payload.Body)
+		if dErr != nil || sw.Want.WantID == "" || sw.Want.MaxSats == 0 {
+			continue
+		}
+		if sw.Want.Exp > 0 && sw.Want.Exp <= nowMs {
+			continue
+		}
+		if seenWant[sw.Want.WantID] {
+			continue
+		}
+		seenWant[sw.Want.WantID] = true
+		out = append(out, sw.Want)
+	}
+	return out
 }
 
 func (n *Node) handleBountiesList(w http.ResponseWriter, r *http.Request) {
@@ -453,34 +497,65 @@ func (n *Node) handleBountiesList(w http.ResponseWriter, r *http.Request) {
 	for i := range bounties {
 		bounties[i].RewardSats = EffectiveBountyReward(bounties[i])
 	}
-	var standingBounties []bstack.WantAd
-	if n.marketLS != nil {
-		qRaw, _ := json.Marshal(bstack.MarketQuery{Kind: bstack.KindWant, Limit: 100})
-		if ans, lErr := n.marketLS.Lookup(r.Context(), &lookup.LookupQuestion{Service: bstack.LookupService, Query: qRaw}); lErr == nil && ans != nil {
-			if evs, ok := ans.Result.([]bstack.MarketEvent); ok {
-				nowMs := time.Now().UnixMilli()
-				seenWant := make(map[string]bool, len(evs))
-				for _, ev := range evs {
-					sw, dErr := bstack.DecodeWantPayload(ev.Payload.Body)
-					if dErr != nil || sw.Want.WantID == "" || sw.Want.MaxSats == 0 {
-						continue
-					}
-					if sw.Want.Exp > 0 && sw.Want.Exp <= nowMs {
-						continue
-					}
-					if seenWant[sw.Want.WantID] {
-						continue
-					}
-					seenWant[sw.Want.WantID] = true
-					standingBounties = append(standingBounties, sw.Want)
-				}
-			}
-		}
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"bounties":         bounties,
-		"standingBounties": standingBounties,
+		"standingBounties": n.collectStandingBounties(r.Context()),
 	})
+}
+
+func validateBountySubmission(sub *BountySubmission) (int, string) {
+	if sub.HDP == "" || sub.Text == "" || sub.SellerPub == "" {
+		return http.StatusBadRequest, "hdp, text, and sellerPub are required"
+	}
+	// Canonicalize HDP to 64 lowercase hex chars BEFORE deduplicating in SQLite!
+	hdpRaw, hErr := hex.DecodeString(strings.TrimSpace(sub.HDP))
+	if hErr != nil || len(hdpRaw) != 32 {
+		return http.StatusBadRequest, "invalid 32-byte hdp hex"
+	}
+	sub.HDP = hex.EncodeToString(hdpRaw)
+
+	// Require fresh signed submission from SellerPub to prevent unauthenticated ProofBundle theft.
+	now := time.Now().Unix()
+	if sub.TS < now-bboxSkewSeconds || sub.TS > now+bboxSkewSeconds || sub.Sig == "" {
+		return http.StatusUnauthorized, "fresh signed bounty submission (ts + sig) required"
+	}
+	if err := bstack.VerifyArtifact(sub.SellerPub, sub.Sig, sub.Signable(sub.HDP)); err != nil {
+		return http.StatusUnauthorized, "invalid bounty submission signature"
+	}
+	return 0, ""
+}
+
+func (n *Node) finalizeBountySubmissionResult(ctx context.Context, w http.ResponseWriter, b Bounty, sub BountySubmission, res *BountyPayoutResult) bool {
+	if res == nil || !res.Accepted {
+		if cErr := n.store.CancelBountyClaimCtx(ctx, b.ID, sub.HDP); cErr != nil {
+			log.Printf("hub: CancelBountyClaim failed bounty=%s hdp=%s: %v", b.ID, sub.HDP, cErr)
+		}
+		return true
+	}
+	if n.net == "main" || n.net == "testnet" {
+		if mErr := n.store.MarkBountyClaimBroadcastCtx(ctx, sub.HDP, res.TxID); mErr != nil {
+			log.Printf("hub: MarkBountyClaimBroadcast failed hdp=%s txid=%s: %v", sub.HDP, res.TxID, mErr)
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error":  "bounty payout broadcast succeeded but failed to record broadcast state: " + mErr.Error(),
+				"txid":   res.TxID,
+				"status": "pending",
+			})
+			return false
+		}
+		res.Status = "broadcast"
+		return true
+	}
+	if fErr := n.store.FinalizeBountyClaimCtx(ctx, sub.HDP, res.TxID); fErr != nil {
+		log.Printf("hub: FinalizeBountyClaim failed hdp=%s txid=%s: %v", sub.HDP, res.TxID, fErr)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"error":  "bounty payout succeeded but failed to finalize claim state: " + fErr.Error(),
+			"txid":   res.TxID,
+			"status": "pending",
+		})
+		return false
+	}
+	res.Status = "paid"
+	return true
 }
 
 func (n *Node) handleBountiesSubmit(w http.ResponseWriter, r *http.Request) {
@@ -489,34 +564,15 @@ func (n *Node) handleBountiesSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if sub.HDP == "" || sub.Text == "" || sub.SellerPub == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "hdp, text, and sellerPub are required"})
+	if code, errMsg := validateBountySubmission(&sub); code != 0 {
+		writeJSON(w, code, map[string]string{"error": errMsg})
 		return
 	}
-	// Canonicalize HDP to 64 lowercase hex chars BEFORE deduplicating in SQLite!
-	hdpRaw, hErr := hex.DecodeString(strings.TrimSpace(sub.HDP))
-	if hErr != nil || len(hdpRaw) != 32 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid 32-byte hdp hex"})
-		return
-	}
-	sub.HDP = hex.EncodeToString(hdpRaw)
-
-	// Require fresh signed submission from SellerPub to prevent unauthenticated ProofBundle theft.
-	now := time.Now().Unix()
-	if sub.TS < now-bboxSkewSeconds || sub.TS > now+bboxSkewSeconds || sub.Sig == "" {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "fresh signed bounty submission (ts + sig) required"})
-		return
-	}
-	if err := bstack.VerifyArtifact(sub.SellerPub, sub.Sig, sub.Signable(sub.HDP)); err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid bounty submission signature"})
-		return
-	}
-
 	if !n.allowPubRate(sub.SellerPub) {
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
 		return
 	}
-	b, err := n.store.GetBounty(sub.BountyID)
+	b, err := n.store.GetBountyCtx(r.Context(), sub.BountyID)
 	if err != nil || !b.Active || b.Filled >= b.MaxFills {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "bounty not found or already filled"})
 		return
@@ -535,70 +591,48 @@ func (n *Node) handleBountiesSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	b.RewardSats = effReward
 	// Atomically reserve bounty slot + unique canonical HDP claim BEFORE executing payout!
-	if err := n.store.ReserveBountyClaim(b.ID, sub.HDP, sub.SellerPub, effReward); err != nil {
-		if errors.Is(err, ErrBountyDuplicate) {
-			if claim, cErr := n.store.GetBountyClaim(sub.HDP); cErr == nil && (claim.Status == "pending" || claim.Status == "broadcast") {
-				writeJSON(w, http.StatusAccepted, BountyPayoutResult{
-					Accepted:   false,
-					BountyID:   claim.BountyID,
-					RewardSats: claim.RewardSats,
-					TxID:       claim.TxID,
-					Status:     claim.Status,
-					Reason:     "bounty payout already " + claim.Status + " (awaiting confirmation)",
-				})
-				return
-			}
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "duplicate fragment HDP already claimed"})
-			return
-		}
-		if errors.Is(err, ErrBountyFilled) {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "bounty not found or already filled"})
-			return
-		}
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if err := n.store.ReserveBountyClaimCtx(r.Context(), b.ID, sub.HDP, sub.SellerPub, effReward); err != nil {
+		n.writeReserveBountyError(r.Context(), w, sub.HDP, err)
 		return
 	}
 	res, err := bh(r.Context(), b, sub)
 	if err != nil {
 		// Only release reservation if payout definitely did NOT broadcast (never on ErrBroadcastUnknown!).
 		if !errors.Is(err, nwallet.ErrBroadcastUnknown) {
-			if cErr := n.store.CancelBountyClaim(b.ID, sub.HDP); cErr != nil {
+			if cErr := n.store.CancelBountyClaimCtx(r.Context(), b.ID, sub.HDP); cErr != nil {
 				log.Printf("hub: CancelBountyClaim failed bounty=%s hdp=%s: %v", b.ID, sub.HDP, cErr)
 			}
 		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if res != nil && res.Accepted {
-		if n.net == "main" || n.net == "testnet" {
-			if mErr := n.store.MarkBountyClaimBroadcast(sub.HDP, res.TxID); mErr != nil {
-				log.Printf("hub: MarkBountyClaimBroadcast failed hdp=%s txid=%s: %v", sub.HDP, res.TxID, mErr)
-				writeJSON(w, http.StatusInternalServerError, map[string]any{
-					"error":  "bounty payout broadcast succeeded but failed to record broadcast state: " + mErr.Error(),
-					"txid":   res.TxID,
-					"status": "pending",
-				})
-				return
-			}
-			res.Status = "broadcast"
-		} else {
-			if fErr := n.store.FinalizeBountyClaim(sub.HDP, res.TxID); fErr != nil {
-				log.Printf("hub: FinalizeBountyClaim failed hdp=%s txid=%s: %v", sub.HDP, res.TxID, fErr)
-				writeJSON(w, http.StatusInternalServerError, map[string]any{
-					"error":  "bounty payout succeeded but failed to finalize claim state: " + fErr.Error(),
-					"txid":   res.TxID,
-					"status": "pending",
-				})
-				return
-			}
-			res.Status = "paid"
-		}
-	} else {
-		if cErr := n.store.CancelBountyClaim(b.ID, sub.HDP); cErr != nil {
-			log.Printf("hub: CancelBountyClaim failed bounty=%s hdp=%s: %v", b.ID, sub.HDP, cErr)
-		}
+	if !n.finalizeBountySubmissionResult(r.Context(), w, b, sub, res) {
+		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (n *Node) writeReserveBountyError(ctx context.Context, w http.ResponseWriter, hdp string, err error) {
+	if errors.Is(err, ErrBountyDuplicate) {
+		if claim, cErr := n.store.GetBountyClaimCtx(ctx, hdp); cErr == nil && (claim.Status == "pending" || claim.Status == "broadcast") {
+			writeJSON(w, http.StatusAccepted, BountyPayoutResult{
+				Accepted:   false,
+				BountyID:   claim.BountyID,
+				RewardSats: claim.RewardSats,
+				TxID:       claim.TxID,
+				Status:     claim.Status,
+				Reason:     "bounty payout already " + claim.Status + " (awaiting confirmation)",
+			})
+			return
+		}
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "duplicate fragment HDP already claimed"})
+		return
+	}
+	if errors.Is(err, ErrBountyFilled) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "bounty not found or already filled"})
+		return
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 }
 
 func hubSubmitHTTPStatus(err error) int {

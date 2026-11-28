@@ -163,22 +163,20 @@ func VerifyAnchorUTXOLineageWithBEEF(prevTx, nextTx *transaction.Transaction, ne
 }
 
 func mergePrevAnchorTransactions(b *transaction.Beef, prevBeef []byte) error {
-	prevB, _, _, pErr := guard.ParseBEEF(prevBeef, guard.DefaultBound)
-	if pErr != nil || prevB == nil {
-		return nil
-	}
-	// Ensure headBeef (newBeef) always takes precedence over prevBeef (existingBeef) on reorg:
-	// only copy ancestor transactions from prevB that are not already present in headBeef.
-	for _, btx := range prevB.Transactions {
-		if btx == nil || btx.Transaction == nil {
-			continue
-		}
-		txidStr := btx.Transaction.TxID().String()
-		if b.FindTransaction(txidStr) != nil {
-			continue
-		}
-		if _, mErr := b.MergeTransaction(btx.Transaction); mErr != nil {
-			return fmt.Errorf("contracts: merge prev anchor lineage tx %s: %w", txidStr, mErr)
+	if prevB, _, _, pErr := guard.ParseBEEF(prevBeef, guard.DefaultBound); pErr == nil && prevB != nil {
+		// Ensure headBeef (newBeef) always takes precedence over prevBeef (existingBeef) on reorg:
+		// only copy ancestor transactions from prevB that are not already present in headBeef.
+		for _, btx := range prevB.Transactions {
+			if btx == nil || btx.Transaction == nil {
+				continue
+			}
+			txidStr := btx.Transaction.TxID().String()
+			if b.FindTransaction(txidStr) != nil {
+				continue
+			}
+			if _, mErr := b.MergeTransaction(btx.Transaction); mErr != nil {
+				return fmt.Errorf("contracts: merge prev anchor lineage tx %s: %w", txidStr, mErr)
+			}
 		}
 	}
 	return nil

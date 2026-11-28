@@ -274,8 +274,14 @@ func (st *alignState) alignClasses(ctx context.Context, eval jev.Evaluator, src,
 			}
 			continue
 		}
-		probeFact := fmt.Sprintf("rdf_type(%q, %q)", "probe:"+sc.ID, sc.ID)
-		st.recordAlignmentCandidate("class", sc.ID, "target_class", PredEquivalentClass, probeFact, "disjoint_bridge_conflict", resp)
+		st.recordAlignmentCandidate(alignCandidateSpec{
+			kind:           "class",
+			srcID:          sc.ID,
+			targetKey:      "target_class",
+			defaultPred:    PredEquivalentClass,
+			probeFact:      fmt.Sprintf("rdf_type(%q, %q)", "probe:"+sc.ID, sc.ID),
+			conflictPrefix: "disjoint_bridge_conflict",
+		}, resp)
 	}
 	return nil
 }
@@ -301,8 +307,14 @@ func (st *alignState) alignRelations(ctx context.Context, eval jev.Evaluator, sr
 			}
 			continue
 		}
-		probeTriple := fmt.Sprintf("triple(%q, %q, %q)", "probe_s:"+sr.ID, sr.ID, "probe_o:"+sr.ID)
-		st.recordAlignmentCandidate("relation", sr.ID, "target_relation", PredEquivalentProperty, probeTriple, "disjoint_relation_conflict", resp)
+		st.recordAlignmentCandidate(alignCandidateSpec{
+			kind:           "relation",
+			srcID:          sr.ID,
+			targetKey:      "target_relation",
+			defaultPred:    PredEquivalentProperty,
+			probeFact:      fmt.Sprintf("triple(%q, %q, %q)", "probe_s:"+sr.ID, sr.ID, "probe_o:"+sr.ID),
+			conflictPrefix: "disjoint_relation_conflict",
+		}, resp)
 	}
 	return nil
 }
@@ -396,8 +408,17 @@ func buildRelationAlignRequest(srcName, dstName string, sr RelationDef, dstRelCr
 	}
 }
 
-func (st *alignState) recordAlignmentCandidate(kind, srcID, targetKey, defaultPred, probeFact, conflictPrefix string, resp *jev.Response) {
-	tgtAns := resp.Answers[targetKey]
+type alignCandidateSpec struct {
+	kind           string
+	srcID          string
+	targetKey      string
+	defaultPred    string
+	probeFact      string
+	conflictPrefix string
+}
+
+func (st *alignState) recordAlignmentCandidate(spec alignCandidateSpec, resp *jev.Response) {
+	tgtAns := resp.Answers[spec.targetKey]
 	if tgtAns.Choice == "" || strings.EqualFold(tgtAns.Choice, "NONE") {
 		return
 	}
@@ -408,10 +429,10 @@ func (st *alignState) recordAlignmentCandidate(kind, srcID, targetKey, defaultPr
 	supBP := quantizeBP(supP)
 	pred := kindAns.Choice
 	if pred == "" {
-		pred = defaultPred
+		pred = spec.defaultPred
 	}
 	tr, err := reasoning.FinalizeTriple(reasoning.Triple{
-		Subject:   srcID,
+		Subject:   spec.srcID,
 		Predicate: pred,
 		Object:    tgtAns.Choice,
 	})
@@ -419,7 +440,7 @@ func (st *alignState) recordAlignmentCandidate(kind, srcID, targetKey, defaultPr
 		return
 	}
 	mapping := BridgeMapping{
-		Kind:   kind,
+		Kind:   spec.kind,
 		Triple: tr,
 		Provenance: ExtractionProvenance{
 			Extractor:    ExtractorVersion,
@@ -431,7 +452,7 @@ func (st *alignState) recordAlignmentCandidate(kind, srcID, targetKey, defaultPr
 		},
 	}
 
-	candManifest := &BridgeManifest{Mappings: []BridgeMapping{{Kind: kind, Triple: tr, Status: EdgeAccepted}}}
+	candManifest := &BridgeManifest{Mappings: []BridgeMapping{{Kind: spec.kind, Triple: tr, Status: EdgeAccepted}}}
 	_, candRules, cErr := CompileBridgeRules(candManifest)
 	if cErr != nil {
 		mapping.Status = EdgeRejected
@@ -440,7 +461,7 @@ func (st *alignState) recordAlignmentCandidate(kind, srcID, targetKey, defaultPr
 		st.manifest.RejectedCount++
 		return
 	}
-	testFacts := append(append([]string(nil), st.syntheticProbeFacts...), probeFact)
+	testFacts := append(append([]string(nil), st.syntheticProbeFacts...), spec.probeFact)
 	testRules := append(append(append([]string(nil), st.unionRules...), st.acceptedBridgeRules...), candRules...)
 	consRep, consErr := reasoning.CheckOntologyConsistency(testFacts, testRules)
 	if consErr != nil || !consRep.Consistent {
@@ -449,7 +470,7 @@ func (st *alignState) recordAlignmentCandidate(kind, srcID, targetKey, defaultPr
 			mapping.Reason = "mangle_error: " + consErr.Error()
 		} else {
 			sort.Strings(consRep.Conflicts)
-			mapping.Reason = conflictPrefix + ": " + strings.Join(consRep.Conflicts, "; ")
+			mapping.Reason = spec.conflictPrefix + ": " + strings.Join(consRep.Conflicts, "; ")
 		}
 		st.manifest.Mappings = append(st.manifest.Mappings, mapping)
 		st.manifest.RejectedCount++
@@ -465,7 +486,7 @@ func (st *alignState) recordAlignmentCandidate(kind, srcID, targetKey, defaultPr
 		mapping.Reason = fmt.Sprintf("accepted (conf=%dbp margin=%dbp support=%dbp)", confBP, marginBP, supBP)
 		st.manifest.AcceptedCount++
 		st.acceptedBridgeRules = append(st.acceptedBridgeRules, candRules...)
-		st.syntheticProbeFacts = append(st.syntheticProbeFacts, probeFact)
+		st.syntheticProbeFacts = append(st.syntheticProbeFacts, spec.probeFact)
 	case confBP >= st.thresh.ReviewMinConfidenceBP && supBP >= rejectSupportFloorBP:
 		mapping.Status = EdgeReview
 		mapping.Reason = fmt.Sprintf("review (pred=%s conf=%dbp margin=%dbp support=%dbp)", pred, confBP, marginBP, supBP)

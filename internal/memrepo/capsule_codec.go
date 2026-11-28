@@ -622,6 +622,73 @@ func (cw *StreamCapsuleWriter) Close() (*CapsuleTrailer, error) {
 	return &tr, nil
 }
 
+func writeCapsuleBlobsAndTrees(cw *StreamCapsuleWriter, cap *MemoryCapsule) (map[string]string, error) {
+	blobKeys := make([]string, 0, len(cap.Blobs))
+	blobByContent := make(map[string]string, len(cap.Blobs))
+	for k, b := range cap.Blobs {
+		blobKeys = append(blobKeys, k)
+		if !b.Redacted && b.ContentSHA256 != "" {
+			blobByContent[strings.ToLower(b.ContentSHA256)] = k
+		}
+	}
+	sort.Strings(blobKeys)
+	for _, k := range blobKeys {
+		if err := cw.WriteBlob(cap.Blobs[k], nil); err != nil {
+			return nil, err
+		}
+	}
+	treeKeys := make([]string, 0, len(cap.Trees))
+	for k := range cap.Trees {
+		treeKeys = append(treeKeys, k)
+	}
+	sort.Strings(treeKeys)
+	for _, k := range treeKeys {
+		if err := cw.WriteTree(cap.Trees[k]); err != nil {
+			return nil, err
+		}
+	}
+	return blobByContent, nil
+}
+
+func isFragmentBlobBacked(f store.FragmentRecord, bh string, blobs map[string]BlobObject) bool {
+	if bh == "" {
+		return false
+	}
+	b, ok := blobs[bh]
+	if !ok || b.Redacted {
+		return false
+	}
+	if !b.Encrypted && len(b.Inline) > 0 && bytes.Equal(b.Inline, f.Data) {
+		return true
+	}
+	return b.Encrypted && len(b.KeyedMeta) > 0 && len(f.Data) == 0 && bytes.Equal(b.KeyedMeta, f.KeyedMeta)
+}
+
+func writeCapsuleFragmentsAndProofs(cw *StreamCapsuleWriter, cap *MemoryCapsule, blobByContent map[string]string) error {
+	for _, f := range cap.Fragments {
+		bh := f.BlobHash
+		if bh == "" && f.ContentSHA256 != "" {
+			bh = blobByContent[strings.ToLower(f.ContentSHA256)]
+		}
+		if err := cw.WriteFragmentMeta(f, bh, isFragmentBlobBacked(f, bh, cap.Blobs)); err != nil {
+			return err
+		}
+	}
+	proofNs := make([]int64, 0, len(cap.BatchProofs))
+	for n := range cap.BatchProofs {
+		proofNs = append(proofNs, n)
+	}
+	sort.Slice(proofNs, func(i, j int) bool { return proofNs[i] < proofNs[j] })
+	for _, n := range proofNs {
+		if sp := cap.BatchProofs[n]; sp != nil {
+			if err := cw.WriteBatchProof(n, *sp); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // WriteCapsuleStream streams cap cleanly to w in deterministic topological order.
 func WriteCapsuleStream(w io.Writer, cap *MemoryCapsule, opts CapsuleEncodeOpts) error {
 	if cap == nil {
@@ -655,30 +722,9 @@ func WriteCapsuleStream(w io.Writer, cap *MemoryCapsule, opts CapsuleEncodeOpts)
 	if err := cw.WriteHeader(hdr); err != nil {
 		return err
 	}
-	// Deterministic sorted order for blobs, trees, and batch proofs.
-	blobKeys := make([]string, 0, len(cap.Blobs))
-	blobByContent := make(map[string]string, len(cap.Blobs))
-	for k, b := range cap.Blobs {
-		blobKeys = append(blobKeys, k)
-		if !b.Redacted && b.ContentSHA256 != "" {
-			blobByContent[strings.ToLower(b.ContentSHA256)] = k
-		}
-	}
-	sort.Strings(blobKeys)
-	for _, k := range blobKeys {
-		if err := cw.WriteBlob(cap.Blobs[k], nil); err != nil {
-			return err
-		}
-	}
-	treeKeys := make([]string, 0, len(cap.Trees))
-	for k := range cap.Trees {
-		treeKeys = append(treeKeys, k)
-	}
-	sort.Strings(treeKeys)
-	for _, k := range treeKeys {
-		if err := cw.WriteTree(cap.Trees[k]); err != nil {
-			return err
-		}
+	blobByContent, err := writeCapsuleBlobsAndTrees(cw, cap)
+	if err != nil {
+		return err
 	}
 	for _, c := range cap.Commits {
 		if err := cw.WriteCommit(c); err != nil {
@@ -699,36 +745,8 @@ func WriteCapsuleStream(w io.Writer, cap *MemoryCapsule, opts CapsuleEncodeOpts)
 			return err
 		}
 	}
-	for _, f := range cap.Fragments {
-		bh := f.BlobHash
-		if bh == "" && f.ContentSHA256 != "" {
-			bh = blobByContent[strings.ToLower(f.ContentSHA256)]
-		}
-		blobBacked := false
-		if bh != "" {
-			if b, ok := cap.Blobs[bh]; ok && !b.Redacted {
-				if !b.Encrypted && len(b.Inline) > 0 && bytes.Equal(b.Inline, f.Data) {
-					blobBacked = true
-				} else if b.Encrypted && len(b.KeyedMeta) > 0 && len(f.Data) == 0 && bytes.Equal(b.KeyedMeta, f.KeyedMeta) {
-					blobBacked = true
-				}
-			}
-		}
-		if err := cw.WriteFragmentMeta(f, bh, blobBacked); err != nil {
-			return err
-		}
-	}
-	proofNs := make([]int64, 0, len(cap.BatchProofs))
-	for n := range cap.BatchProofs {
-		proofNs = append(proofNs, n)
-	}
-	sort.Slice(proofNs, func(i, j int) bool { return proofNs[i] < proofNs[j] })
-	for _, n := range proofNs {
-		if sp := cap.BatchProofs[n]; sp != nil {
-			if err := cw.WriteBatchProof(n, *sp); err != nil {
-				return err
-			}
-		}
+	if err := writeCapsuleFragmentsAndProofs(cw, cap, blobByContent); err != nil {
+		return err
 	}
 	tr, err := cw.Close()
 	if err != nil {
@@ -760,6 +778,306 @@ var (
 	}
 )
 
+func openCapsuleAEADReader(br *bufio.Reader, opts CapsuleVerifyOpts) (io.Reader, []byte, error) {
+	if opts.UnwrapDEK == nil {
+		return nil, nil, errors.New("memrepo: encrypted .nkt capsule requires UnwrapDEK")
+	}
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
+		return nil, nil, fmt.Errorf("memrepo: read envelope header len: %w", err)
+	}
+	hdrLen := binary.BigEndian.Uint32(lenBuf[:])
+	if hdrLen == 0 || hdrLen > maxEnvelopeHeaderBytes {
+		return nil, nil, fmt.Errorf("memrepo: invalid envelope header length %d", hdrLen)
+	}
+	hdrBytes := make([]byte, hdrLen)
+	if _, err := io.ReadFull(br, hdrBytes); err != nil {
+		return nil, nil, fmt.Errorf("memrepo: read envelope header: %w", err)
+	}
+	hdr, err := decodeEnvelopeHeaderCBOR(hdrBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(hdr.Salt) != 4 {
+		return nil, nil, errors.New("memrepo: envelope header salt must be 4 bytes")
+	}
+	dek, err := opts.UnwrapDEK(hdr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("memrepo: unwrap capsule DEK: %w", err)
+	}
+	var salt [4]byte
+	copy(salt[:], hdr.Salt)
+	ar, err := newAEADChunkReader(br, dek, salt, hdrBytes)
+	if err != nil {
+		for i := range dek {
+			dek[i] = 0
+		}
+		return nil, nil, err
+	}
+	return ar, dek, nil
+}
+
+func acquireCapsuleZstdDecoder(zSrc io.Reader) (*zstd.Decoder, error) {
+	zdec, _ := capsuleZstdDecoderPool.Get().(*zstd.Decoder)
+	if zdec != nil {
+		if rErr := zdec.Reset(zSrc); rErr == nil {
+			return zdec, nil
+		}
+		zdec.Close()
+	}
+	zdec, err := zstd.NewReader(zSrc, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
+	if err != nil {
+		return nil, fmt.Errorf("memrepo: open zstd capsule: %w", err)
+	}
+	return zdec, nil
+}
+
+type capsuleStreamDecoder struct {
+	cap         *MemoryCapsule
+	blobChunks  map[string]*bytes.Buffer
+	blobNextIdx map[string]uint64
+	hasher      hash.Hash
+	counts      map[uint64]uint64
+	gotHeader   bool
+	gotTrailer  bool
+}
+
+func (d *capsuleStreamDecoder) applyHeader(m map[uint64]cbor.Value, recExtra []cbor.Pair) error {
+	if d.gotHeader {
+		return errors.New("memrepo: duplicate capsule header")
+	}
+	h, hErr := decodeHeaderMap(m)
+	if hErr != nil {
+		return hErr
+	}
+	if h.Format != CapsuleFormatVersion {
+		return fmt.Errorf("memrepo: unexpected capsule format %q", h.Format)
+	}
+	d.cap.Format = h.Format
+	d.cap.Repo = h.Repo
+	d.cap.Branch = h.Branch
+	d.cap.GenesisPub = h.GenesisPub
+	d.cap.GenesisShardID = h.GenesisShardID
+	d.cap.OwnerPub = h.OwnerPub
+	d.cap.BaseCommit = h.BaseCommit
+	d.cap.HeadCommit = h.HeadCommit
+	d.cap.BaseAnchorN = h.BaseAnchorN
+	d.cap.BaseAnchorTxID = h.BaseAnchorTxID
+	d.cap.BaseStateQ = h.BaseStateQ
+	d.cap.BaseMmrRoot = h.BaseMmrRoot
+	d.cap.ExportedAt = h.ExportedAt
+	d.cap.SelfContained = h.SelfContained
+	d.cap.HeaderExtra = recExtra
+	d.gotHeader = true
+	return nil
+}
+
+func (d *capsuleStreamDecoder) applyBlobChunk(m map[uint64]cbor.Value) error {
+	bh, err := core.CBORText(m, 1)
+	if err != nil || bh == "" {
+		return errors.New("memrepo: blob chunk missing blobHash")
+	}
+	idx, err := core.CBORUint(m, 2)
+	if err != nil {
+		return err
+	}
+	data, err := core.CBORBytes(m, 3)
+	if err != nil {
+		return err
+	}
+	if len(data) > CapsuleBlobChunkSize {
+		return errors.New("memrepo: blob chunk exceeds max chunk size")
+	}
+	if idx != d.blobNextIdx[bh] {
+		return fmt.Errorf("memrepo: out-of-order blob chunk for %s (got %d want %d)", bh, idx, d.blobNextIdx[bh])
+	}
+	d.blobNextIdx[bh] = idx + 1
+	buf := d.blobChunks[bh]
+	if buf == nil {
+		buf = &bytes.Buffer{}
+		d.blobChunks[bh] = buf
+	}
+	buf.Write(data)
+	return nil
+}
+
+func (d *capsuleStreamDecoder) applyTrailer(m map[uint64]cbor.Value, recExtra []cbor.Pair) error {
+	tr, err := decodeTrailerMap(m)
+	if err != nil {
+		return err
+	}
+	tr.Extra = recExtra
+	wantDigest := core.SHA256(d.hasher.Sum(nil))
+	if !core.EqualBytes(wantDigest, tr.StreamDigest) {
+		return errors.New("memrepo: capsule trailer streamDigest mismatch (corrupted or tampered)")
+	}
+	if len(tr.RecordCounts) != len(d.counts) {
+		return errors.New("memrepo: capsule trailer recordCounts mismatch")
+	}
+	for k, wantCnt := range d.counts {
+		if tr.RecordCounts[k] != wantCnt {
+			return fmt.Errorf("memrepo: capsule trailer count mismatch for type %d", k)
+		}
+	}
+	d.cap.Trailer = &tr
+	d.gotTrailer = true
+	return nil
+}
+
+func (d *capsuleStreamDecoder) applyRecord(recType uint64, m map[uint64]cbor.Value, recExtra []cbor.Pair) error {
+	switch recType {
+	case capRecHeader:
+		return d.applyHeader(m, recExtra)
+	case capRecBlobMeta:
+		return d.applyBlobMeta(m)
+	case capRecBlobChunk:
+		return d.applyBlobChunk(m)
+	case capRecTree:
+		return d.applyTree(m)
+	case capRecCommit:
+		return d.applyCommit(m)
+	case capRecTransition:
+		return d.applyTransition(m)
+	case capRecAnchor:
+		anc, cons, err := decodeAnchorMap(m)
+		if err != nil {
+			return err
+		}
+		if cons != nil && d.cap.AnchorConsistency == nil {
+			d.cap.AnchorConsistency = cons
+		}
+		d.cap.Anchors = append(d.cap.Anchors, anc)
+		return nil
+	case capRecFragmentMeta:
+		f, err := decodeFragmentMetaMap(m)
+		if err != nil {
+			return err
+		}
+		d.cap.Fragments = append(d.cap.Fragments, f)
+		return nil
+	case capRecBatchProof:
+		bn, err := core.CBORInt(m, 1)
+		if err != nil {
+			return err
+		}
+		sp, err := decodeSubsetProofCBOR(m[2])
+		if err != nil {
+			return fmt.Errorf("memrepo: decode batch proof: %w", err)
+		}
+		d.cap.BatchProofs[bn] = &sp
+		return nil
+	case capRecTrailer:
+		return d.applyTrailer(m, recExtra)
+	default:
+		if recType%2 == 0 {
+			return fmt.Errorf("memrepo: unknown critical capsule record type %d", recType)
+		}
+		return nil
+	}
+}
+
+func (d *capsuleStreamDecoder) applyBlobMeta(m map[uint64]cbor.Value) error {
+	rawMeta, bErr := core.CBORBytes(m, 1)
+	if bErr != nil || len(rawMeta) == 0 {
+		return errors.New("memrepo: invalid blob meta record")
+	}
+	b, bErr := DecodeBlobObjectCBOR(rawMeta)
+	if bErr != nil {
+		return fmt.Errorf("memrepo: decode blob meta: %w", bErr)
+	}
+	d.cap.Blobs[b.BlobHash] = b
+	return nil
+}
+
+func (d *capsuleStreamDecoder) applyTree(m map[uint64]cbor.Value) error {
+	rawTree, err := core.CBORBytes(m, 1)
+	if err != nil || len(rawTree) == 0 {
+		return errors.New("memrepo: invalid tree record")
+	}
+	tr, err := DecodeTreeObjectCBOR(rawTree)
+	if err != nil {
+		return fmt.Errorf("memrepo: decode tree: %w", err)
+	}
+	d.cap.Trees[tr.TreeHash] = tr
+	return nil
+}
+
+func (d *capsuleStreamDecoder) applyCommit(m map[uint64]cbor.Value) error {
+	rawCommit, err := core.CBORBytes(m, 1)
+	if err != nil || len(rawCommit) == 0 {
+		return errors.New("memrepo: invalid commit record")
+	}
+	c, err := decodeCommitObjectCBOR(rawCommit)
+	if err != nil {
+		return fmt.Errorf("memrepo: decode commit: %w", err)
+	}
+	d.cap.Commits = append(d.cap.Commits, c)
+	return nil
+}
+
+func (d *capsuleStreamDecoder) applyTransition(m map[uint64]cbor.Value) error {
+	rawTr, err := core.CBORBytes(m, 1)
+	if err != nil || len(rawTr) == 0 {
+		return errors.New("memrepo: invalid transition record")
+	}
+	tr, err := core.DecodeTransitionCBOR(rawTr)
+	if err != nil {
+		return fmt.Errorf("memrepo: decode transition: %w", err)
+	}
+	d.cap.Transitions = append(d.cap.Transitions, tr)
+	return nil
+}
+
+func rehydrateCapsulePayloads(cap *MemoryCapsule, blobChunks map[string]*bytes.Buffer) error {
+	for bh, buf := range blobChunks {
+		b, ok := cap.Blobs[bh]
+		if !ok {
+			return fmt.Errorf("memrepo: orphan blob chunks for unknown blob %s", bh)
+		}
+		b.Inline = buf.Bytes()
+		cap.Blobs[bh] = b
+	}
+	blobByContent := make(map[string]BlobObject, len(cap.Blobs))
+	for _, b := range cap.Blobs {
+		if b.ContentSHA256 != "" {
+			blobByContent[strings.ToLower(b.ContentSHA256)] = b
+		}
+	}
+	for i := range cap.Fragments {
+		rehydrateFragmentPayload(&cap.Fragments[i], cap.Blobs, blobByContent)
+	}
+	if len(cap.BatchProofs) == 0 {
+		cap.BatchProofs = nil
+	}
+	return nil
+}
+
+func rehydrateFragmentPayload(f *store.FragmentRecord, blobs, blobByContent map[string]BlobObject) {
+	if f.Forgotten {
+		return
+	}
+	var b BlobObject
+	var hasB bool
+	if f.BlobHash != "" {
+		b, hasB = blobs[f.BlobHash]
+	}
+	if !hasB && f.ContentSHA256 != "" {
+		if matched, ok := blobByContent[strings.ToLower(f.ContentSHA256)]; ok {
+			b, hasB = matched, true
+			f.BlobHash = b.BlobHash
+		}
+	}
+	if !hasB || b.Redacted {
+		return
+	}
+	if !b.Encrypted && len(f.Data) == 0 && len(b.Inline) > 0 {
+		f.Data = b.Inline
+	}
+	if b.Encrypted && len(f.KeyedMeta) == 0 && len(b.KeyedMeta) > 0 {
+		f.KeyedMeta = b.KeyedMeta
+	}
+}
+
 func readCapsuleStreamInternal(r io.Reader, opts CapsuleVerifyOpts) (*MemoryCapsule, bool, error) {
 	br := capsuleBufioReaderPool.Get().(*bufio.Reader)
 	br.Reset(r)
@@ -786,330 +1104,100 @@ func readCapsuleStreamInternal(r io.Reader, opts CapsuleVerifyOpts) (*MemoryCaps
 		// plain zstd stream follows directly
 	case CapsuleModeAEAD:
 		encrypted = true
-		if opts.UnwrapDEK == nil {
-			return nil, true, errors.New("memrepo: encrypted .nkt capsule requires UnwrapDEK")
-		}
-		var lenBuf [4]byte
-		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
-			return nil, true, fmt.Errorf("memrepo: read envelope header len: %w", err)
-		}
-		hdrLen := binary.BigEndian.Uint32(lenBuf[:])
-		if hdrLen == 0 || hdrLen > maxEnvelopeHeaderBytes {
-			return nil, true, fmt.Errorf("memrepo: invalid envelope header length %d", hdrLen)
-		}
-		hdrBytes := make([]byte, hdrLen)
-		if _, err := io.ReadFull(br, hdrBytes); err != nil {
-			return nil, true, fmt.Errorf("memrepo: read envelope header: %w", err)
-		}
-		hdr, err := decodeEnvelopeHeaderCBOR(hdrBytes)
-		if err != nil {
-			return nil, true, err
-		}
-		if len(hdr.Salt) != 4 {
-			return nil, true, errors.New("memrepo: envelope header salt must be 4 bytes")
-		}
-		dek, err := opts.UnwrapDEK(hdr)
-		if err != nil {
-			return nil, true, fmt.Errorf("memrepo: unwrap capsule DEK: %w", err)
+		ar, dek, aErr := openCapsuleAEADReader(br, opts)
+		if aErr != nil {
+			return nil, true, aErr
 		}
 		defer func() {
 			for i := range dek {
 				dek[i] = 0
 			}
 		}()
-		var salt [4]byte
-		copy(salt[:], hdr.Salt)
-		ar, err := newAEADChunkReader(br, dek, salt, hdrBytes)
-		if err != nil {
-			return nil, true, err
-		}
 		zSrc = ar
 	default:
 		return nil, false, fmt.Errorf("memrepo: unsupported capsule mode byte 0x%02x", modeByte)
 	}
 
-	zdec, _ := capsuleZstdDecoderPool.Get().(*zstd.Decoder)
-	if zdec == nil {
-		var zErr error
-		zdec, zErr = zstd.NewReader(zSrc, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
-		if zErr != nil {
-			return nil, encrypted, fmt.Errorf("memrepo: open zstd capsule: %w", zErr)
-		}
-	} else if rErr := zdec.Reset(zSrc); rErr != nil {
-		zdec.Close()
-		var zErr error
-		zdec, zErr = zstd.NewReader(zSrc, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(64<<20))
-		if zErr != nil {
-			return nil, encrypted, fmt.Errorf("memrepo: open zstd capsule: %w", zErr)
-		}
+	zdec, err := acquireCapsuleZstdDecoder(zSrc)
+	if err != nil {
+		return nil, encrypted, err
 	}
 	defer func() {
 		_ = zdec.Reset(nil)
 		capsuleZstdDecoderPool.Put(zdec)
 	}()
 
-	sr := core.NewCBORSeqReader(zdec, MaxCapsuleRecordBytes)
-	hasher := sha256.New()
-	counts := make(map[uint64]uint64)
-
-	cap := &MemoryCapsule{
-		BaseAnchorN: -1,
-		Trees:       make(map[string]TreeObject),
-		Blobs:       make(map[string]BlobObject),
-		BatchProofs: make(map[int64]*SubsetDisclosureProof),
+	dec := &capsuleStreamDecoder{
+		cap: &MemoryCapsule{
+			BaseAnchorN: -1,
+			Trees:       make(map[string]TreeObject),
+			Blobs:       make(map[string]BlobObject),
+			BatchProofs: make(map[int64]*SubsetDisclosureProof),
+		},
+		blobChunks:  make(map[string]*bytes.Buffer),
+		blobNextIdx: make(map[string]uint64),
+		hasher:      sha256.New(),
+		counts:      make(map[uint64]uint64),
 	}
-	blobChunks := make(map[string]*bytes.Buffer)
-	blobNextIdx := make(map[string]uint64)
-	var totalBytes int64
-	gotHeader := false
-	gotTrailer := false
+	if err := dec.readAllRecords(core.NewCBORSeqReader(zdec, MaxCapsuleRecordBytes)); err != nil {
+		return nil, encrypted, err
+	}
+	if err := rehydrateCapsulePayloads(dec.cap, dec.blobChunks); err != nil {
+		return nil, encrypted, err
+	}
+	return dec.cap, encrypted, nil
+}
 
+func (d *capsuleStreamDecoder) readAllRecords(sr *core.CBORSeqReader) error {
+	var totalBytes int64
 	for {
 		rawItem, val, err := sr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, encrypted, fmt.Errorf("memrepo: read capsule record: %w", err)
+			return fmt.Errorf("memrepo: read capsule record: %w", err)
 		}
-		if gotTrailer {
-			return nil, encrypted, errors.New("memrepo: unexpected trailing record after capsule trailer")
+		if d.gotTrailer {
+			return errors.New("memrepo: unexpected trailing record after capsule trailer")
 		}
 		totalBytes += int64(len(rawItem))
 		if totalBytes > MaxCapsuleDecodedBytes*4 {
-			return nil, encrypted, errors.New("memrepo: capsule stream exceeds hard safety cap")
+			return errors.New("memrepo: capsule stream exceeds hard safety cap")
 		}
 		m, err := core.CBORMapToUintMap(val)
 		if err != nil {
-			return nil, encrypted, fmt.Errorf("memrepo: capsule record map: %w", err)
+			return fmt.Errorf("memrepo: capsule record map: %w", err)
 		}
 		recType, err := core.CBORUint(m, 0)
 		if err != nil || recType == 0 {
-			return nil, encrypted, errors.New("memrepo: capsule record missing type")
+			return errors.New("memrepo: capsule record missing type")
 		}
-		if !gotHeader && recType != capRecHeader {
-			return nil, encrypted, errors.New("memrepo: first capsule record must be Header")
+		if !d.gotHeader && recType != capRecHeader {
+			return errors.New("memrepo: first capsule record must be Header")
 		}
 		var recExtra []cbor.Pair
 		if known := capsuleRecordKnownKeys(recType); known != nil {
 			m, recExtra, err = core.SplitCBORMap(val, known)
 			if err != nil {
-				return nil, encrypted, fmt.Errorf("memrepo: capsule record type %d: %w", recType, err)
+				return fmt.Errorf("memrepo: capsule record type %d: %w", recType, err)
 			}
 		}
 		if recType != capRecTrailer {
-			_, _ = hasher.Write(rawItem)
-			counts[recType]++
+			_, _ = d.hasher.Write(rawItem)
+			d.counts[recType]++
 		}
-
-		switch recType {
-		case capRecHeader:
-			if gotHeader {
-				return nil, encrypted, errors.New("memrepo: duplicate capsule header")
-			}
-			h, hErr := decodeHeaderMap(m)
-			if hErr != nil {
-				return nil, encrypted, hErr
-			}
-			h.Extra = recExtra
-			if h.Format != CapsuleFormatVersion {
-				return nil, encrypted, fmt.Errorf("memrepo: unexpected capsule format %q", h.Format)
-			}
-			cap.Format = h.Format
-			cap.Repo = h.Repo
-			cap.Branch = h.Branch
-			cap.GenesisPub = h.GenesisPub
-			cap.GenesisShardID = h.GenesisShardID
-			cap.OwnerPub = h.OwnerPub
-			cap.BaseCommit = h.BaseCommit
-			cap.HeadCommit = h.HeadCommit
-			cap.BaseAnchorN = h.BaseAnchorN
-			cap.BaseAnchorTxID = h.BaseAnchorTxID
-			cap.BaseStateQ = h.BaseStateQ
-			cap.BaseMmrRoot = h.BaseMmrRoot
-			cap.ExportedAt = h.ExportedAt
-			cap.SelfContained = h.SelfContained
-			cap.HeaderExtra = recExtra
-			gotHeader = true
-
-		case capRecBlobMeta:
-			rawMeta, bErr := core.CBORBytes(m, 1)
-			if bErr != nil || len(rawMeta) == 0 {
-				return nil, encrypted, errors.New("memrepo: invalid blob meta record")
-			}
-			b, bErr := DecodeBlobObjectCBOR(rawMeta)
-			if bErr != nil {
-				return nil, encrypted, fmt.Errorf("memrepo: decode blob meta: %w", bErr)
-			}
-			cap.Blobs[b.BlobHash] = b
-
-		case capRecBlobChunk:
-			bh, err := core.CBORText(m, 1)
-			if err != nil || bh == "" {
-				return nil, encrypted, errors.New("memrepo: blob chunk missing blobHash")
-			}
-			idx, err := core.CBORUint(m, 2)
-			if err != nil {
-				return nil, encrypted, err
-			}
-			data, err := core.CBORBytes(m, 3)
-			if err != nil {
-				return nil, encrypted, err
-			}
-			if len(data) > CapsuleBlobChunkSize {
-				return nil, encrypted, errors.New("memrepo: blob chunk exceeds max chunk size")
-			}
-			if idx != blobNextIdx[bh] {
-				return nil, encrypted, fmt.Errorf("memrepo: out-of-order blob chunk for %s (got %d want %d)", bh, idx, blobNextIdx[bh])
-			}
-			blobNextIdx[bh] = idx + 1
-			buf := blobChunks[bh]
-			if buf == nil {
-				buf = &bytes.Buffer{}
-				blobChunks[bh] = buf
-			}
-			buf.Write(data)
-
-		case capRecTree:
-			rawTree, err := core.CBORBytes(m, 1)
-			if err != nil || len(rawTree) == 0 {
-				return nil, encrypted, errors.New("memrepo: invalid tree record")
-			}
-			tr, err := DecodeTreeObjectCBOR(rawTree)
-			if err != nil {
-				return nil, encrypted, fmt.Errorf("memrepo: decode tree: %w", err)
-			}
-			cap.Trees[tr.TreeHash] = tr
-
-		case capRecCommit:
-			rawCommit, err := core.CBORBytes(m, 1)
-			if err != nil || len(rawCommit) == 0 {
-				return nil, encrypted, errors.New("memrepo: invalid commit record")
-			}
-			c, err := decodeCommitObjectCBOR(rawCommit)
-			if err != nil {
-				return nil, encrypted, fmt.Errorf("memrepo: decode commit: %w", err)
-			}
-			cap.Commits = append(cap.Commits, c)
-
-		case capRecTransition:
-			rawTr, err := core.CBORBytes(m, 1)
-			if err != nil || len(rawTr) == 0 {
-				return nil, encrypted, errors.New("memrepo: invalid transition record")
-			}
-			tr, err := core.DecodeTransitionCBOR(rawTr)
-			if err != nil {
-				return nil, encrypted, fmt.Errorf("memrepo: decode transition: %w", err)
-			}
-			cap.Transitions = append(cap.Transitions, tr)
-
-		case capRecAnchor:
-			anc, cons, err := decodeAnchorMap(m)
-			if err != nil {
-				return nil, encrypted, err
-			}
-			if cons != nil && cap.AnchorConsistency == nil {
-				cap.AnchorConsistency = cons
-			}
-			cap.Anchors = append(cap.Anchors, anc)
-
-		case capRecFragmentMeta:
-			f, err := decodeFragmentMetaMap(m)
-			if err != nil {
-				return nil, encrypted, err
-			}
-			cap.Fragments = append(cap.Fragments, f)
-
-		case capRecBatchProof:
-			bn, err := core.CBORInt(m, 1)
-			if err != nil {
-				return nil, encrypted, err
-			}
-			sp, err := decodeSubsetProofCBOR(m[2])
-			if err != nil {
-				return nil, encrypted, fmt.Errorf("memrepo: decode batch proof: %w", err)
-			}
-			cap.BatchProofs[bn] = &sp
-
-		case capRecTrailer:
-			tr, err := decodeTrailerMap(m)
-			if err != nil {
-				return nil, encrypted, err
-			}
-			tr.Extra = recExtra
-			wantDigest := core.SHA256(hasher.Sum(nil))
-			if !core.EqualBytes(wantDigest, tr.StreamDigest) {
-				return nil, encrypted, errors.New("memrepo: capsule trailer streamDigest mismatch (corrupted or tampered)")
-			}
-			if len(tr.RecordCounts) != len(counts) {
-				return nil, encrypted, errors.New("memrepo: capsule trailer recordCounts mismatch")
-			}
-			for k, wantCnt := range counts {
-				if tr.RecordCounts[k] != wantCnt {
-					return nil, encrypted, fmt.Errorf("memrepo: capsule trailer count mismatch for type %d", k)
-				}
-			}
-			cap.Trailer = &tr
-			gotTrailer = true
-
-		default:
-			if recType%2 == 0 {
-				return nil, encrypted, fmt.Errorf("memrepo: unknown critical capsule record type %d", recType)
-			}
+		if err := d.applyRecord(recType, m, recExtra); err != nil {
+			return err
 		}
 	}
-
-	if !gotHeader {
-		return nil, encrypted, errors.New("memrepo: capsule missing Header record")
+	if !d.gotHeader {
+		return errors.New("memrepo: capsule missing Header record")
 	}
-	if !gotTrailer {
-		return nil, encrypted, errors.New("memrepo: capsule truncated (missing Trailer record)")
+	if !d.gotTrailer {
+		return errors.New("memrepo: capsule truncated (missing Trailer record)")
 	}
-
-	// Reattach streamed blob chunks to BlobObjects (and rehydrate deduplicated FragmentRecord payloads).
-	for bh, buf := range blobChunks {
-		b, ok := cap.Blobs[bh]
-		if !ok {
-			return nil, encrypted, fmt.Errorf("memrepo: orphan blob chunks for unknown blob %s", bh)
-		}
-		b.Inline = buf.Bytes()
-		cap.Blobs[bh] = b
-	}
-	blobByContent := make(map[string]BlobObject, len(cap.Blobs))
-	for _, b := range cap.Blobs {
-		if b.ContentSHA256 != "" {
-			blobByContent[strings.ToLower(b.ContentSHA256)] = b
-		}
-	}
-	for i := range cap.Fragments {
-		f := &cap.Fragments[i]
-		if f.Forgotten {
-			continue
-		}
-		var b BlobObject
-		var hasB bool
-		if f.BlobHash != "" {
-			b, hasB = cap.Blobs[f.BlobHash]
-		}
-		if !hasB && f.ContentSHA256 != "" {
-			b, hasB = blobByContent[strings.ToLower(f.ContentSHA256)]
-			if hasB {
-				f.BlobHash = b.BlobHash
-			}
-		}
-		if hasB && !b.Redacted {
-			if !b.Encrypted && len(f.Data) == 0 && len(b.Inline) > 0 {
-				f.Data = b.Inline
-			}
-			if b.Encrypted && len(f.KeyedMeta) == 0 && len(b.KeyedMeta) > 0 {
-				f.KeyedMeta = b.KeyedMeta
-			}
-		}
-	}
-	if len(cap.BatchProofs) == 0 {
-		cap.BatchProofs = nil
-	}
-	return cap, encrypted, nil
+	return nil
 }
 
 // --- Internal CBOR Struct Codecs for Capsule Records ---
@@ -1451,114 +1539,129 @@ func decodeAnchorMap(m map[uint64]cbor.Value) (store.BatchAnchor, *core.MMRConsi
 
 func decodeFragmentMetaMap(m map[uint64]cbor.Value) (store.FragmentRecord, error) {
 	var f store.FragmentRecord
-	var err error
-	if f.Shard, err = core.CBORText(m, 1); err != nil {
+	if err := decodeFragmentCoreFields(m, &f); err != nil {
 		return f, err
 	}
-	if f.Seq, err = core.CBORInt(m, 2); err != nil {
-		return f, err
-	}
-	if f.HDP, err = core.CBORText(m, 3); err != nil {
-		return f, err
-	}
-	if f.Leaf, err = core.CBORText(m, 4); err != nil {
-		return f, err
-	}
-	if f.PrevLeaf, err = core.CBORText(m, 5); err != nil {
-		return f, err
-	}
-	if f.ChainHash, err = core.CBORText(m, 6); err != nil {
-		return f, err
-	}
-	if f.Provenance, err = core.CBORBytes(m, 7); err != nil {
-		return f, err
-	}
-	lvl, err := core.CBORInt(m, 8)
-	if err != nil {
-		return f, err
-	}
-	f.Level = int(lvl)
-	if f.Class, err = core.CBORText(m, 9); err != nil {
-		return f, err
-	}
-	if f.BorgGroup, err = core.CBORText(m, 10); err != nil {
-		return f, err
-	}
-	if f.BorgEpoch, err = core.CBORInt(m, 11); err != nil {
-		return f, err
-	}
-	if f.LatticeEpoch, err = core.CBORUint(m, 12); err != nil {
-		return f, err
-	}
-	if f.Public, err = core.CBORBool(m, 13); err != nil {
-		return f, err
-	}
-	if f.BatchN, err = core.CBORInt(m, 14); err != nil {
-		return f, err
-	}
-	li, err := core.CBORInt(m, 15)
-	if err != nil {
-		return f, err
-	}
-	f.LeafIndex = int(li)
-	if f.AnchorTxID, err = core.CBORText(m, 16); err != nil {
-		return f, err
-	}
-	if f.Supersedes, err = core.CBORInt(m, 17); err != nil {
-		return f, err
-	}
-	if f.Forgotten, err = core.CBORBool(m, 18); err != nil {
-		return f, err
-	}
-	if f.Tainted, err = core.CBORBool(m, 19); err != nil {
-		return f, err
-	}
-	if f.CreatedAt, err = core.CBORInt(m, 20); err != nil {
-		return f, err
-	}
-	if f.Path, err = core.CBORText(m, 21); err != nil {
-		return f, err
-	}
-	if f.MediaType, err = core.CBORText(m, 22); err != nil {
-		return f, err
-	}
-	if f.ChirpURL, err = core.CBORText(m, 23); err != nil {
-		return f, err
-	}
-	if f.ContentSHA256, err = core.CBORText(m, 24); err != nil {
-		return f, err
-	}
-	if f.MPERoot, err = core.CBORText(m, 25); err != nil {
-		return f, err
-	}
-	if f.CommitHash, err = core.CBORText(m, 26); err != nil {
-		return f, err
-	}
-	if f.TransitionHash, err = core.CBORText(m, 27); err != nil {
-		return f, err
-	}
-	if f.Distilled, err = core.CBORBool(m, 28); err != nil {
-		return f, err
-	}
-	if f.OntologyID, err = core.CBORText(m, 29); err != nil {
-		return f, err
-	}
-	if f.TriplesJSON, err = core.CBORBytes(m, 30); err != nil {
-		return f, err
-	}
-	if f.BlobHash, err = core.CBORText(m, 31); err != nil {
-		return f, err
-	}
-	if f.Data, err = core.CBORBytes(m, 32); err != nil {
-		return f, err
-	}
-	if f.Ciphertext, err = core.CBORBytes(m, 33); err != nil {
-		return f, err
-	}
-	if f.KeyedMeta, err = core.CBORBytes(m, 34); err != nil {
+	if err := decodeFragmentExtendedFields(m, &f); err != nil {
 		return f, err
 	}
 	return f, nil
+}
+
+func decodeFragmentCoreFields(m map[uint64]cbor.Value, f *store.FragmentRecord) error {
+	var err error
+	if f.Shard, err = core.CBORText(m, 1); err != nil {
+		return err
+	}
+	if f.Seq, err = core.CBORInt(m, 2); err != nil {
+		return err
+	}
+	if f.HDP, err = core.CBORText(m, 3); err != nil {
+		return err
+	}
+	if f.Leaf, err = core.CBORText(m, 4); err != nil {
+		return err
+	}
+	if f.PrevLeaf, err = core.CBORText(m, 5); err != nil {
+		return err
+	}
+	if f.ChainHash, err = core.CBORText(m, 6); err != nil {
+		return err
+	}
+	if f.Provenance, err = core.CBORBytes(m, 7); err != nil {
+		return err
+	}
+	lvl, err := core.CBORInt(m, 8)
+	if err != nil {
+		return err
+	}
+	f.Level = int(lvl)
+	if f.Class, err = core.CBORText(m, 9); err != nil {
+		return err
+	}
+	if f.BorgGroup, err = core.CBORText(m, 10); err != nil {
+		return err
+	}
+	if f.BorgEpoch, err = core.CBORInt(m, 11); err != nil {
+		return err
+	}
+	if f.LatticeEpoch, err = core.CBORUint(m, 12); err != nil {
+		return err
+	}
+	if f.Public, err = core.CBORBool(m, 13); err != nil {
+		return err
+	}
+	if f.BatchN, err = core.CBORInt(m, 14); err != nil {
+		return err
+	}
+	li, err := core.CBORInt(m, 15)
+	if err != nil {
+		return err
+	}
+	f.LeafIndex = int(li)
+	if f.AnchorTxID, err = core.CBORText(m, 16); err != nil {
+		return err
+	}
+	if f.Supersedes, err = core.CBORInt(m, 17); err != nil {
+		return err
+	}
+	return nil
+}
+
+func decodeFragmentExtendedFields(m map[uint64]cbor.Value, f *store.FragmentRecord) error {
+	var err error
+	if f.Forgotten, err = core.CBORBool(m, 18); err != nil {
+		return err
+	}
+	if f.Tainted, err = core.CBORBool(m, 19); err != nil {
+		return err
+	}
+	if f.CreatedAt, err = core.CBORInt(m, 20); err != nil {
+		return err
+	}
+	if f.Path, err = core.CBORText(m, 21); err != nil {
+		return err
+	}
+	if f.MediaType, err = core.CBORText(m, 22); err != nil {
+		return err
+	}
+	if f.ChirpURL, err = core.CBORText(m, 23); err != nil {
+		return err
+	}
+	if f.ContentSHA256, err = core.CBORText(m, 24); err != nil {
+		return err
+	}
+	if f.MPERoot, err = core.CBORText(m, 25); err != nil {
+		return err
+	}
+	if f.CommitHash, err = core.CBORText(m, 26); err != nil {
+		return err
+	}
+	if f.TransitionHash, err = core.CBORText(m, 27); err != nil {
+		return err
+	}
+	if f.Distilled, err = core.CBORBool(m, 28); err != nil {
+		return err
+	}
+	if f.OntologyID, err = core.CBORText(m, 29); err != nil {
+		return err
+	}
+	if f.TriplesJSON, err = core.CBORBytes(m, 30); err != nil {
+		return err
+	}
+	if f.BlobHash, err = core.CBORText(m, 31); err != nil {
+		return err
+	}
+	if f.Data, err = core.CBORBytes(m, 32); err != nil {
+		return err
+	}
+	if f.Ciphertext, err = core.CBORBytes(m, 33); err != nil {
+		return err
+	}
+	if f.KeyedMeta, err = core.CBORBytes(m, 34); err != nil {
+		return err
+	}
+	return nil
 }
 
 func subsetProofToCBOR(sp SubsetDisclosureProof) cbor.Map {

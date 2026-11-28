@@ -29,6 +29,18 @@ func EvaluateMangleTrust(
 	th := thresholds.Normalized()
 
 	var b strings.Builder
+	writeTrustProgramDecls(&b, ont)
+	writeTrustProgramFacts(&b, vectors, bonds, contradictions, operatorPreferred, operatorBlocked)
+	writeTrustProgramRules(&b, th)
+
+	derived, err := reasoning.EvalDatalog(b.String())
+	if err != nil {
+		return nil, fmt.Errorf("reputation: mangle trust eval: %w", err)
+	}
+	return parseTrustEvaluation(ont, derived), nil
+}
+
+func writeTrustProgramDecls(b *strings.Builder, ont string) {
 	// Explicit declarations so empty relations analyze cleanly under mangle-go.
 	b.WriteString("Decl target_ontology(Ont).\n")
 	b.WriteString("Decl peer_rep(P, Ont, Acc, Cons, Disp, Pred, Collab, Prov, Eigen, Comp).\n")
@@ -41,10 +53,17 @@ func EvaluateMangleTrust(
 	b.WriteString("Decl trusted_seller(P, Ont).\n")
 	b.WriteString("Decl priority_buyer(P, Ont).\n")
 	b.WriteString("Decl sybil_or_untrusted(P, Ont).\n")
+	fmt.Fprintf(b, "target_ontology(%s).\n", strconv.Quote(ont))
+}
 
-	fmt.Fprintf(&b, "target_ontology(%s).\n", strconv.Quote(ont))
-
-	// Sort inputs deterministically.
+func writeTrustProgramFacts(
+	b *strings.Builder,
+	vectors []Vector6D,
+	bonds []PeerBondInfo,
+	contradictions []ContradictionRecord,
+	operatorPreferred []string,
+	operatorBlocked []string,
+) {
 	vecs := append([]Vector6D(nil), vectors...)
 	sort.Slice(vecs, func(i, j int) bool {
 		if vecs[i].SubjectPub != vecs[j].SubjectPub {
@@ -58,7 +77,7 @@ func EvaluateMangleTrust(
 			continue
 		}
 		vOnt := NormalizeOntologyID(v.OntologyID)
-		fmt.Fprintf(&b, "peer_rep(%s, %s, %d, %d, %d, %d, %d, %d, %d, %d).\n",
+		fmt.Fprintf(b, "peer_rep(%s, %s, %d, %d, %d, %d, %d, %d, %d, %d).\n",
 			strconv.Quote(pub), strconv.Quote(vOnt),
 			ClampBP(v.AccBP), ClampBP(v.ConsBP), ClampBP(v.DispBP),
 			ClampBP(v.PredBP), ClampBP(v.CollabBP), ClampBP(v.ProvBP),
@@ -77,7 +96,7 @@ func EvaluateMangleTrust(
 		if st == "" {
 			st = "none"
 		}
-		fmt.Fprintf(&b, "peer_bond(%s, %d, %s).\n", strconv.Quote(pub), pb.BondSats, strconv.Quote(st))
+		fmt.Fprintf(b, "peer_bond(%s, %d, %s).\n", strconv.Quote(pub), pb.BondSats, strconv.Quote(st))
 	}
 
 	for _, c := range contradictions {
@@ -85,23 +104,23 @@ func EvaluateMangleTrust(
 		if pub == "" {
 			continue
 		}
-		fmt.Fprintf(&b, "peer_contradiction(%s, %s, %d).\n",
+		fmt.Fprintf(b, "peer_contradiction(%s, %s, %d).\n",
 			strconv.Quote(pub), strconv.Quote(NormalizeOntologyID(c.OntologyID)), c.Seq,
 		)
 	}
 	for _, p := range operatorPreferred {
-		lp := strings.ToLower(strings.TrimSpace(p))
-		if lp != "" {
-			fmt.Fprintf(&b, "operator_preferred(%s).\n", strconv.Quote(lp))
+		if lp := strings.ToLower(strings.TrimSpace(p)); lp != "" {
+			fmt.Fprintf(b, "operator_preferred(%s).\n", strconv.Quote(lp))
 		}
 	}
 	for _, p := range operatorBlocked {
-		lp := strings.ToLower(strings.TrimSpace(p))
-		if lp != "" {
-			fmt.Fprintf(&b, "operator_blocked(%s).\n", strconv.Quote(lp))
+		if lp := strings.ToLower(strings.TrimSpace(p)); lp != "" {
+			fmt.Fprintf(b, "operator_blocked(%s).\n", strconv.Quote(lp))
 		}
 	}
+}
 
+func writeTrustProgramRules(b *strings.Builder, th TrustThresholds) {
 	// Helper projections for range-restricted stratified negation.
 	b.WriteString("peer_has_contradiction(P, Ont) :- peer_contradiction(P, Ont, _).\n")
 	b.WriteString("peer_has_rep(P, Ont) :- peer_rep(P, Ont, _, _, _, _, _, _, _, _).\n")
@@ -110,23 +129,23 @@ func EvaluateMangleTrust(
 	b.WriteString("trusted_seller(P, Ont) :- operator_preferred(P), target_ontology(Ont), !operator_blocked(P).\n")
 
 	// 2. Reputation-trusted seller via 6D thresholds + personalized EigenTrust (contradiction-free, unblocked).
-	fmt.Fprintf(&b,
+	fmt.Fprintf(b,
 		"trusted_seller(P, Ont) :- peer_rep(P, Ont, Acc, _, Disp, _, _, _, Eigen, Comp), Acc >= %d, Disp >= %d, Eigen >= %d, Comp >= %d, !peer_has_contradiction(P, Ont), !operator_blocked(P).\n",
 		th.MinAccuracyBP, th.MinDisputeBP, th.MinEigenTrustBP, th.MinCompositeBP,
 	)
 
 	// 3. Active NektarCheckpointBond seller with clean dispute history (or cold-start bonded seller with no prior rep).
-	fmt.Fprintf(&b,
+	fmt.Fprintf(b,
 		"trusted_seller(P, Ont) :- peer_bond(P, BondSats, \"active\"), BondSats >= %d, peer_rep(P, Ont, _, _, Disp, _, _, _, _, _), Disp >= %d, !peer_has_contradiction(P, Ont), !operator_blocked(P).\n",
 		th.MinBondSats, th.MinDisputeBP,
 	)
-	fmt.Fprintf(&b,
+	fmt.Fprintf(b,
 		"trusted_seller(P, Ont) :- target_ontology(Ont), peer_bond(P, BondSats, \"active\"), BondSats >= %d, !peer_has_rep(P, Ont), !peer_has_contradiction(P, Ont), !operator_blocked(P).\n",
 		th.MinBondSats,
 	)
 
 	// 4. Priority buyer based on bilateral seller_rates_buyer collaboration score + dispute hygiene.
-	fmt.Fprintf(&b,
+	fmt.Fprintf(b,
 		"priority_buyer(P, Ont) :- peer_rep(P, Ont, _, _, Disp, _, Collab, _, _, _), Collab >= %d, Disp >= %d, !operator_blocked(P).\n",
 		th.PriorityCollabBP, th.MinDisputeBP,
 	)
@@ -134,12 +153,9 @@ func EvaluateMangleTrust(
 	// 5. Sybil or untrusted classification (EigenTrust == 0 and not trusted_seller, OR operator blocked).
 	b.WriteString("sybil_or_untrusted(P, Ont) :- peer_rep(P, Ont, _, _, _, _, _, _, 0, _), !trusted_seller(P, Ont).\n")
 	b.WriteString("sybil_or_untrusted(P, Ont) :- operator_blocked(P), target_ontology(Ont).\n")
+}
 
-	derived, err := reasoning.EvalDatalog(b.String())
-	if err != nil {
-		return nil, fmt.Errorf("reputation: mangle trust eval: %w", err)
-	}
-
+func parseTrustEvaluation(ont string, derived map[string]bool) *TrustEvaluation {
 	eval := &TrustEvaluation{
 		OntologyID:       ont,
 		TrustedSellers:   make(map[string]bool),
@@ -165,5 +181,5 @@ func EvaluateMangleTrust(
 			eval.SybilOrUntrusted[pArg] = true
 		}
 	}
-	return eval, nil
+	return eval
 }

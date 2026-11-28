@@ -212,7 +212,7 @@ func VerifyDeliveredGrade(claimed Spec, obs DeliveryObservation) GradeVerificati
 	return out
 }
 
-func collectGradeViolations(claimedGrade string, claimed ClaimedGradeMetadata, cls Classification, obs ObservedDelivery) []string {
+func collectGradeViolations(claimedGrade Grade, claimed Spec, cls GradeClassification, obs DeliveryObservation) []string {
 	var violations []string
 	if IsExpired(claimed.FreshnessClass, claimed.ValidUntilUnix, obs.NowUnix) {
 		violations = append(violations, "expired_ephemeral_unit")

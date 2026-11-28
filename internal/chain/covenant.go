@@ -81,8 +81,8 @@ func (p *Port) SignCovenantSighash(ctx context.Context, targetPKH []byte, sighas
 }
 
 func (p *Port) trySignCovenantWithFundKey(ctx context.Context, targetPKH, sighash32 []byte) ([]byte, []byte, bool, error) {
-	fundPub, err := p.FundPubKey(ctx)
-	if err != nil || fundPub == nil {
+	fundPub, _ := p.FundPubKey(ctx)
+	if fundPub == nil {
 		return nil, nil, false, nil
 	}
 	comp := fundPub.Compressed()
@@ -124,8 +124,8 @@ func (p *Port) signFundSighash(ctx context.Context, sighash32 []byte) ([]byte, e
 }
 
 func (p *Port) trySignCovenantWithSigningKey(ctx context.Context, targetPKH, sighash32 []byte) ([]byte, []byte, bool, error) {
-	signPub, err := p.SigningPubKey(ctx)
-	if err != nil || signPub == nil {
+	signPub, _ := p.SigningPubKey(ctx)
+	if signPub == nil {
 		return nil, nil, false, nil
 	}
 	comp := signPub.Compressed()
@@ -198,26 +198,30 @@ func (p *Port) submitCovenantTestChain(ctx context.Context, tx *transaction.Tran
 	}
 
 	if !hasLocktime && !spendsMemCov {
-		sendErr := p.testChain.Send(tx)
-		if sendErr == nil {
-			if mp, _, ok := p.testChain.Proof(txid); ok && mp != nil {
-				tx.MerklePath = mp
-			}
-		}
-		p.tcMu.Unlock()
-		if sendErr != nil {
-			return "", fmt.Errorf("chain: testchain covenant submit: %w", sendErr)
-		}
-		if p.engine != nil {
-			p.engine.CacheTx(tx)
-		}
-		return txid, nil
+		return p.finishRegularTestChainCovenant(tx, txid)
 	}
 
 	err = p.submitMemCovenantLocked(ctx, tx, txid, hasLocktime)
 	p.tcMu.Unlock()
 	if err != nil {
 		return "", err
+	}
+	if p.engine != nil {
+		p.engine.CacheTx(tx)
+	}
+	return txid, nil
+}
+
+func (p *Port) finishRegularTestChainCovenant(tx *transaction.Transaction, txid string) (string, error) {
+	sendErr := p.testChain.Send(tx)
+	if sendErr == nil {
+		if mp, _, ok := p.testChain.Proof(txid); ok && mp != nil {
+			tx.MerklePath = mp
+		}
+	}
+	p.tcMu.Unlock()
+	if sendErr != nil {
+		return "", fmt.Errorf("chain: testchain covenant submit: %w", sendErr)
 	}
 	if p.engine != nil {
 		p.engine.CacheTx(tx)

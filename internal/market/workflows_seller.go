@@ -28,6 +28,34 @@ type sellerPrepResult struct {
 	FailedErr   string                   `json:"failedErr,omitempty"`
 }
 
+func awaitPaymentSignal(ctx workflow.Context, ch workflow.Channel[PaymentSignal], timeout time.Duration) (PaymentSignal, bool) {
+	tCtx, cancelTimer := workflow.WithCancel(ctx)
+	timer := workflow.ScheduleTimer(tCtx, timeout)
+	var sig PaymentSignal
+	got := false
+	workflow.Select(ctx,
+		workflow.Receive(ch, func(_ workflow.Context, v PaymentSignal, ok bool) {
+			cancelTimer()
+			if ok {
+				sig = v
+				got = true
+			}
+		}),
+		workflow.Await(timer, func(_ workflow.Context, _ workflow.Future[any]) {
+		}),
+	)
+	cancelTimer()
+	return sig, got
+}
+
+func persistSellerDealState(ctx workflow.Context, acts *workflowActivities, rec store.DealRecord, warnMsg string) int64 {
+	now, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, rec).Get(ctx)
+	if pErr != nil {
+		workflow.Logger(ctx).Warn(warnMsg, "dealId", rec.DealID, "err", pErr)
+	}
+	return now
+}
+
 // SellerDealWorkflow orchestrates a seller knowledge disclosure saga on pure-Go go-workflows:
 //  1. Seal BRC-369 keyed offer + persist pending_sales & deals atomically (RCA-2)
 //  2. Bounded wait on SignalChannel("payment")
@@ -62,88 +90,44 @@ func SellerDealWorkflow(ctx workflow.Context, in SellerDealInput) (DealState, er
 	if ttl <= 0 {
 		ttl = 30 * time.Minute
 	}
-	tCtx, cancelTimer := workflow.WithCancel(ctx)
-	expTimer := workflow.ScheduleTimer(tCtx, ttl)
-	var paySig PaymentSignal
-	gotPay := false
-	workflow.Select(ctx,
-		workflow.Receive(payCh, func(_ workflow.Context, v PaymentSignal, ok bool) {
-			cancelTimer()
-			if ok {
-				paySig = v
-				gotPay = true
-			}
-		}),
-		workflow.Await(expTimer, func(_ workflow.Context, _ workflow.Future[any]) {
-		}),
-	)
-	cancelTimer()
-
+	paySig, gotPay := awaitPaymentSignal(ctx, payCh, ttl)
 	if !gotPay {
-		expNow, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
+		st.UpdatedAt = persistSellerDealState(ctx, acts, store.DealRecord{
 			DealID: dealID,
 			Role:   "seller",
 			Status: "expired",
 			Error:  "offer expired waiting for buyer payment",
-		}).Get(ctx)
-		if pErr != nil {
-			workflow.Logger(ctx).Warn("market: persist expired seller deal failed", "dealId", dealID, "err", pErr)
-		}
+		}, "market: persist expired seller deal failed")
 		st.Status = "expired"
 		st.Error = "offer expired waiting for buyer payment"
-		st.UpdatedAt = expNow
 		return st, nil
 	}
 
 	if !paySig.Confirmed && (prep.ZeroConfMax == 0 || paySig.AmountSats > prep.ZeroConfMax) {
-		pendNow, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
+		st.UpdatedAt = persistSellerDealState(ctx, acts, store.DealRecord{
 			DealID:      dealID,
 			Role:        "seller",
 			Status:      "payment_pending",
 			PaymentTxID: paySig.TxID,
-		}).Get(ctx)
-		if pErr != nil {
-			workflow.Logger(ctx).Warn("market: persist payment_pending seller deal failed", "dealId", dealID, "err", pErr)
-		}
+		}, "market: persist payment_pending seller deal failed")
 		st.Status = "payment_pending"
 		st.PaymentTxID = paySig.TxID
-		st.UpdatedAt = pendNow
 
 		confTimeout := in.ConfirmTimeout
 		if confTimeout <= 0 {
 			confTimeout = 2 * time.Hour
 		}
-		cCtx, cancelConf := workflow.WithCancel(ctx)
-		confTimer := workflow.ScheduleTimer(cCtx, confTimeout)
-		var confSig PaymentSignal
-		gotConf := false
-		workflow.Select(ctx,
-			workflow.Receive(confCh, func(_ workflow.Context, v PaymentSignal, ok bool) {
-				cancelConf()
-				if ok {
-					confSig = v
-					gotConf = true
-				}
-			}),
-			workflow.Await(confTimer, func(_ workflow.Context, _ workflow.Future[any]) {
-			}),
-		)
-		cancelConf()
-
+		confSig, gotConf := awaitPaymentSignal(ctx, confCh, confTimeout)
 		if !gotConf {
-			expNow, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
+			st.UpdatedAt = persistSellerDealState(ctx, acts, store.DealRecord{
 				DealID:      dealID,
 				Role:        "seller",
 				Status:      "expired",
 				PaymentTxID: paySig.TxID,
 				Error:       "timed out waiting for payment confirmation",
-			}).Get(ctx)
-			if pErr != nil {
-				workflow.Logger(ctx).Warn("market: persist confirmation-timeout seller deal failed", "dealId", dealID, "err", pErr)
-			}
+			}, "market: persist confirmation-timeout seller deal failed")
 			st.Status = "expired"
 			st.Error = "timed out waiting for payment confirmation"
-			st.UpdatedAt = expNow
 			return st, nil
 		}
 		paySig = confSig

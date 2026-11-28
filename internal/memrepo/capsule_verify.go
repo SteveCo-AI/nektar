@@ -367,7 +367,7 @@ func matchesPreverifiedSingleAnchor(cap *MemoryCapsule, isIncremental bool, a st
 		sha256.Sum256(a.Beef) == opts.PreverifiedAnchor.BeefSHA256
 }
 
-func verifyPreverifiedSingleAnchor(a store.BatchAnchor, cur *anchorChainCursor, pre *PreverifiedAnchor, rep *CapsuleVerifyReport) bool {
+func verifyPreverifiedSingleAnchor(a store.BatchAnchor, cur *anchorChainCursor, pre *PreverifiedAnchorHint, rep *CapsuleVerifyReport) bool {
 	st := *pre.State
 	if !verifyAnchorStateFields(a, st, "", rep) {
 		return false
@@ -387,30 +387,31 @@ func verifyPreverifiedSingleAnchor(a store.BatchAnchor, cur *anchorChainCursor, 
 	return true
 }
 
-func verifyAnchorChainLink(idx int, cap *MemoryCapsule, cur *anchorChainCursor, a store.BatchAnchor, st contracts.AnchorState, tx *transaction.Transaction, parsedBeef *transaction.Beef, rep *CapsuleVerifyReport) bool { //nolint:revive // internal helper grouping anchor lineage step
+func (cur *anchorChainCursor) verifyLink(
+	idx int,
+	cap *MemoryCapsule,
+	a store.BatchAnchor,
+	st contracts.AnchorState,
+	tx *transaction.Transaction,
+	parsedBeef *transaction.Beef,
+) string {
 	if idx == 0 && cur.isIncremental && cur.prevAnchorTx == nil {
 		// Standalone incremental checkpoint: verify MMR append-only consistency from BaseMmrRoot -> st.MmrRoot.
 		if err := core.VerifyMMRConsistency(cap.BaseMmrRoot, st.MmrRoot, cap.AnchorConsistency); err != nil {
-			rep.OK = false
-			rep.Reason = fmt.Sprintf("anchor n=%d MMR consistency proof invalid: %v", a.N, err)
-			return false
+			return fmt.Sprintf("anchor n=%d MMR consistency proof invalid: %v", a.N, err)
 		}
-		return true
+		return ""
 	}
 	wantRp := core.ChainRpWithTag(st.Tag, cur.prevRp, st.R, st.Size)
 	if !core.EqualBytes(wantRp, st.Rp) {
-		rep.OK = false
-		rep.Reason = fmt.Sprintf("anchor n=%d R' chain link broken", a.N)
-		return false
+		return fmt.Sprintf("anchor n=%d R' chain link broken", a.N)
 	}
 	if cur.prevAnchorTx != nil {
 		if lErr := contracts.VerifyAnchorUTXOLineageWithBEEF(cur.prevAnchorTx, tx, parsedBeef); lErr != nil {
-			rep.OK = false
-			rep.Reason = fmt.Sprintf("anchor n=%d UTXO lineage broken: %v", a.N, lErr)
-			return false
+			return fmt.Sprintf("anchor n=%d UTXO lineage broken: %v", a.N, lErr)
 		}
 	}
-	return true
+	return ""
 }
 
 func verifyAnchorBUMPOrSPV(
@@ -508,7 +509,9 @@ func verifyCapsuleAnchors(
 		if !verifyAnchorStateFields(a, *st, txHash.String(), rep) {
 			return nil
 		}
-		if !verifyAnchorChainLink(idx, cap, &cur, a, *st, tx, parsedBeef, rep) {
+		if reason := cur.verifyLink(idx, cap, a, *st, tx, parsedBeef); reason != "" {
+			rep.OK = false
+			rep.Reason = reason
 			return nil
 		}
 		if err := verifyAnchorBUMPOrSPV(ctx, a, tx, parsedBeef, opts, rep); err != nil || !rep.OK {

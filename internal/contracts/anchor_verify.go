@@ -165,7 +165,7 @@ func reconstructBundleRoot(leafHex string, leafIndex int, batchSize uint64, path
 	return recomputedR, nil
 }
 
-func resolveChainTailLinkTx(i int, chainLen int, link ChainTailLink, anchorTx *transaction.Transaction, parsedBeef *transaction.Beef) (*transaction.Transaction, *transaction.Beef, *VerifyResult) {
+func resolveChainTailLinkTx(i int, chainLen int, link AnchorLink, anchorTx *transaction.Transaction, parsedBeef *transaction.Beef) (*transaction.Transaction, *transaction.Beef, *VerifyResult) {
 	switch {
 	case i == chainLen-1:
 		return anchorTx, parsedBeef, nil
@@ -182,7 +182,7 @@ func resolveChainTailLinkTx(i int, chainLen int, link ChainTailLink, anchorTx *t
 	}
 }
 
-func verifyChainTailLinkState(i int, link ChainTailLink, curLinkTx *transaction.Transaction, state *AnchorState, rBytes, rpBytes []byte) *VerifyResult {
+func verifyChainTailLinkState(i int, link AnchorLink, curLinkTx *transaction.Transaction, state *AnchorState, rBytes, rpBytes []byte) *VerifyResult {
 	if len(curLinkTx.Outputs) == 0 || curLinkTx.Outputs[0] == nil || curLinkTx.Outputs[0].LockingScript == nil {
 		return &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("chainTail tx at n=%d missing output 0", i)}
 	}
@@ -329,9 +329,6 @@ func checkConfirmationDepth(ctx context.Context, tracker chaintracker.ChainTrack
 }
 
 func verifyFragment(ctx context.Context, bundle ProofBundle, tracker chaintracker.ChainTracker, checkHeaders bool, minDepth int, memoOut *AnchorBatchMemo) VerifyResult {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	recomputedR, fail := reconstructBundleRoot(bundle.Leaf, bundle.LeafIndex, bundle.Size, bundle.Path)
 	if fail != nil {
 		return *fail
@@ -446,9 +443,6 @@ func VerifyAnchoredMPEProof(
 // VerifyFragmentCompact verifies any historical fragment against the shard's HEAD NektarAnchor
 // in O(log N) bytes via: Leaf -> BatchR -> MMRInclusionProof -> HeadAnchor.MmrRoot -> BUMP -> BlockHeaders.
 func VerifyFragmentCompact(ctx context.Context, bundle CompactProofBundle, tracker chaintracker.ChainTracker, minDepth int) VerifyResult {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if minDepth <= 0 {
 		minDepth = 1
 	}

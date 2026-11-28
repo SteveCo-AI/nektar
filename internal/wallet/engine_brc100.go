@@ -116,14 +116,11 @@ func (e *Engine) checkUnprovenDepthCap(ctx context.Context, isSignLater, isPureS
 	if e.cfg.InMemoryStore || isSignLater || isPureSendWith || e.cfg.MaxUnprovenDepth <= 0 || e.HasConfirmedSpendableOutput(ctx) {
 		return nil
 	}
-	bal, bErr := e.Balance(ctx)
-	if bErr != nil || bal.ConfirmedSats != 0 || bal.MaxUnprovenDepth < e.cfg.MaxUnprovenDepth {
-		return nil
-	}
-	_, minDepth, dErr := e.computeUnprovenDepthBounds(ctx)
-	if dErr == nil && minDepth >= e.cfg.MaxUnprovenDepth {
-		return fmt.Errorf("%w: active unproven chain depth %d reached policy cap %d (wait for a block confirmation)",
-			ErrDepthExceeded, minDepth, e.cfg.MaxUnprovenDepth)
+	if bal, bErr := e.Balance(ctx); bErr == nil && bal.ConfirmedSats == 0 && bal.MaxUnprovenDepth >= e.cfg.MaxUnprovenDepth {
+		if _, minDepth, dErr := e.computeUnprovenDepthBounds(ctx); dErr == nil && minDepth >= e.cfg.MaxUnprovenDepth {
+			return fmt.Errorf("%w: active unproven chain depth %d reached policy cap %d (wait for a block confirmation)",
+				ErrDepthExceeded, minDepth, e.cfg.MaxUnprovenDepth)
+		}
 	}
 	return nil
 }

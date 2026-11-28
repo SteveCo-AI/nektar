@@ -431,27 +431,32 @@ func (n *Node) allowPubRate(pub string) bool {
 		return true
 	}
 	if !ok && len(sh.rates) >= maxRateBucketsShard {
-		for k, v := range sh.rates {
-			if now.Sub(v.windowStart) >= time.Minute {
-				delete(sh.rates, k)
-			}
-		}
-		if len(sh.rates) >= maxRateBucketsShard {
-			var oldestKey string
-			var oldestStart time.Time
-			for k, v := range sh.rates {
-				if oldestKey == "" || v.windowStart.Before(oldestStart) {
-					oldestKey = k
-					oldestStart = v.windowStart
-				}
-			}
-			if oldestKey != "" {
-				delete(sh.rates, oldestKey)
-			}
-		}
+		evictRateShardLocked(sh, now)
 	}
 	sh.rates[pub] = &rateBucket{windowStart: now, count: 1}
 	return true
+}
+
+func evictRateShardLocked(sh *hubRateNonceShard, now time.Time) {
+	for k, v := range sh.rates {
+		if now.Sub(v.windowStart) >= time.Minute {
+			delete(sh.rates, k)
+		}
+	}
+	if len(sh.rates) < maxRateBucketsShard {
+		return
+	}
+	var oldestKey string
+	var oldestStart time.Time
+	for k, v := range sh.rates {
+		if oldestKey == "" || v.windowStart.Before(oldestStart) {
+			oldestKey = k
+			oldestStart = v.windowStart
+		}
+	}
+	if oldestKey != "" {
+		delete(sh.rates, oldestKey)
+	}
 }
 
 func (n *Node) hasBboxNonce(scope, nonce string) bool {

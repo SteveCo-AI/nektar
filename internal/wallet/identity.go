@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"container/list"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -109,7 +110,7 @@ func loadIdentityFile(idPath string) (*ec.PrivateKey, error) {
 // openPureGoGORM opens a pure-Go modernc.org/sqlite writer connection (MaxOpenConns=1 for
 // contention-free GORM writes) plus a dedicated read-only WAL reader pool (MaxOpenConns=4)
 // for lock-free concurrent Balance / ListUTXOs / ListRecentActions queries under heavy write load.
-func openPureGoGORM(dbPath string, inMemory bool) (*sql.DB, *sql.DB, *gorm.DB, error) {
+func openPureGoGORM(ctx context.Context, dbPath string, inMemory bool) (*sql.DB, *sql.DB, *gorm.DB, error) {
 	var dsn string
 	isMem := inMemory || dbPath == "" || dbPath == ":memory:"
 	if isMem {
@@ -134,7 +135,7 @@ func openPureGoGORM(dbPath string, inMemory bool) (*sql.DB, *sql.DB, *gorm.DB, e
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 
-	if err := sqlDB.Ping(); err != nil {
+	if err := sqlDB.PingContext(ctx); err != nil {
 		_ = sqlDB.Close()
 		return nil, nil, nil, fmt.Errorf("wallet: ping modernc sqlite: %w", err)
 	}
@@ -170,7 +171,7 @@ func openPureGoGORM(dbPath string, inMemory bool) (*sql.DB, *sql.DB, *gorm.DB, e
 		if rdb, rErr := sql.Open("sqlite", roDSN); rErr == nil {
 			rdb.SetMaxOpenConns(16)
 			rdb.SetMaxIdleConns(16)
-			if rdb.Ping() == nil {
+			if rdb.PingContext(ctx) == nil {
 				readDB = rdb
 			} else {
 				_ = rdb.Close()

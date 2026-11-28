@@ -128,6 +128,45 @@ func DecodeAgentVault(scriptBytes []byte) (*AgentVaultState, error) {
 //
 // Enforces F-02 consensus locktime (nSequence=0xfffffffe, nLockTime=blockHeight < 500_000_000).
 //
+func computeNextVaultSpendState(prevState *AgentVaultState, prevSats, payAmount uint64, blockHeight uint32, minerFeeSats uint64) (AgentVaultState, uint64, error) {
+	if prevState.Paused {
+		return AgentVaultState{}, 0, errors.New("contracts: AgentSpend refused: vault is paused by operator")
+	}
+	if payAmount == 0 || payAmount > prevState.PerTxCap {
+		return AgentVaultState{}, 0, fmt.Errorf("contracts: AgentSpend payAmount %d outside [1, perTxCap=%d]", payAmount, prevState.PerTxCap)
+	}
+	if uint64(blockHeight) < prevState.WindowStart {
+		return AgentVaultState{}, 0, fmt.Errorf("contracts: AgentSpend blockHeight %d < windowStart %d", blockHeight, prevState.WindowStart)
+	}
+	if minerFeeSats == 0 {
+		minerFeeSats = min(prevState.MaxFee, uint64(450))
+	}
+	if minerFeeSats > prevState.MaxFee {
+		return AgentVaultState{}, 0, fmt.Errorf("contracts: AgentSpend minerFeeSats %d exceeds maxFee %d", minerFeeSats, prevState.MaxFee)
+	}
+	if prevSats <= payAmount+minerFeeSats {
+		return AgentVaultState{}, 0, fmt.Errorf("contracts: vault balance %d insufficient for payAmount=%d + fee=%d + minCont=1",
+			prevSats, payAmount, minerFeeSats)
+	}
+	contSats := prevSats - payAmount - minerFeeSats
+
+	var newSpent, newStart uint64
+	if uint64(blockHeight) >= prevState.WindowStart+prevState.WindowBlocks {
+		newSpent = payAmount
+		newStart = uint64(blockHeight)
+	} else {
+		newSpent = prevState.SpentInWindow + payAmount
+		newStart = prevState.WindowStart
+	}
+	if newSpent > prevState.WindowCap {
+		return AgentVaultState{}, 0, fmt.Errorf("contracts: AgentSpend rolling window exceeded (%d > windowCap=%d)", newSpent, prevState.WindowCap)
+	}
+	nextState := *prevState
+	nextState.SpentInWindow = newSpent
+	nextState.WindowStart = newStart
+	return nextState, contSats, nil
+}
+
 //nolint:revive // exported API signature
 func BuildAgentVaultSpendTx(
 	ctx context.Context,
@@ -157,42 +196,12 @@ func BuildAgentVaultSpendTx(
 	if err != nil {
 		return nil, nil, err
 	}
-	if prevState.Paused {
-		return nil, nil, errors.New("contracts: AgentSpend refused: vault is paused by operator")
+	nextState, contSats, err := computeNextVaultSpendState(prevState, prevOut.Satoshis, payAmount, blockHeight, minerFeeSats)
+	if err != nil {
+		return nil, nil, err
 	}
-	if payAmount == 0 || payAmount > prevState.PerTxCap {
-		return nil, nil, fmt.Errorf("contracts: AgentSpend payAmount %d outside [1, perTxCap=%d]", payAmount, prevState.PerTxCap)
-	}
-	if uint64(blockHeight) < prevState.WindowStart {
-		return nil, nil, fmt.Errorf("contracts: AgentSpend blockHeight %d < windowStart %d", blockHeight, prevState.WindowStart)
-	}
-	if minerFeeSats == 0 {
-		minerFeeSats = min(prevState.MaxFee, uint64(450))
-	}
-	if minerFeeSats > prevState.MaxFee {
-		return nil, nil, fmt.Errorf("contracts: AgentSpend minerFeeSats %d exceeds maxFee %d", minerFeeSats, prevState.MaxFee)
-	}
-	if prevOut.Satoshis <= payAmount+minerFeeSats {
-		return nil, nil, fmt.Errorf("contracts: vault balance %d insufficient for payAmount=%d + fee=%d + minCont=1",
-			prevOut.Satoshis, payAmount, minerFeeSats)
-	}
-	contSats := prevOut.Satoshis - payAmount - minerFeeSats
-
-	var newSpent, newStart uint64
-	if uint64(blockHeight) >= prevState.WindowStart+prevState.WindowBlocks {
-		newSpent = payAmount
-		newStart = uint64(blockHeight)
-	} else {
-		newSpent = prevState.SpentInWindow + payAmount
-		newStart = prevState.WindowStart
-	}
-	if newSpent > prevState.WindowCap {
-		return nil, nil, fmt.Errorf("contracts: AgentSpend rolling window exceeded (%d > windowCap=%d)", newSpent, prevState.WindowCap)
-	}
-
-	nextState := *prevState
-	nextState.SpentInWindow = newSpent
-	nextState.WindowStart = newStart
+	newSpent := nextState.SpentInWindow
+	newStart := nextState.WindowStart
 	nextLock, err := EncodeAgentVaultLockingScript(nextState)
 	if err != nil {
 		return nil, nil, err

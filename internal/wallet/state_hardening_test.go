@@ -302,7 +302,12 @@ func TestHandleReorgResetsUserUTXOsAndPromotePersistsRawTx(t *testing.T) {
 	if _, err := eng.sqlDB.ExecContext(ctx, `UPDATE "`+eng.tables.knownTxs+`" SET raw_tx = NULL WHERE tx_id = ?`, txid); err != nil {
 		t.Fatalf("clear raw_tx: %v", err)
 	}
-	if err := eng.promoteTxStatusAtomic(ctx, txRowID, txid, StatusUnproven, txObj, nil, 0, "", ""); err != nil {
+	if err := eng.promoteTxStatusAtomic(ctx, promoteTxRequest{
+		dbTxRowID: txRowID,
+		txid:      txid,
+		newStatus: StatusUnproven,
+		txObj:     txObj,
+	}); err != nil {
 		t.Fatalf("promoteTxStatusAtomic: %v", err)
 	}
 	var rawLen int

@@ -104,7 +104,7 @@ func WithAgentAttribution(meta ActionMeta, agentID string) ActionMeta {
 	tag := "[" + slug + "] "
 	rest := strings.TrimPrefix(desc, ActionPrefix)
 	if !strings.HasPrefix(rest, tag) {
-		desc = truncateRunes(ActionPrefix+tag+rest, maxActionDescRunes)
+		desc = truncateActionDesc(ActionPrefix + tag + rest)
 	}
 	return ActionMeta{
 		Description: desc,

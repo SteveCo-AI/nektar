@@ -143,12 +143,12 @@ func ApprovePolicyPresetSigned(
 		}
 	}
 	if db != nil {
-		if err := db.SaveOperatorPolicy(rec); err != nil {
+		if err := db.SaveOperatorPolicy(rec); err != nil { //nolint:contextcheck // store.DB.SaveOperatorPolicy does not accept context.Context
 			return store.OperatorPolicyRecord{}, err
 		}
 	}
 	if pol != nil && db != nil {
-		if err := SyncPolicyFromDB(db, pol); err != nil {
+		if err := SyncPolicyFromDB(db, pol); err != nil { //nolint:contextcheck // store.DB.ListOperatorPolicies does not accept context.Context
 			return store.OperatorPolicyRecord{}, err
 		}
 	} else if pol != nil {
@@ -247,12 +247,12 @@ func ApprovePolicyCustom(
 		return store.OperatorPolicyRecord{}, err
 	}
 	if db != nil {
-		if err := db.SaveOperatorPolicy(rec); err != nil {
+		if err := db.SaveOperatorPolicy(rec); err != nil { //nolint:contextcheck // store.DB.SaveOperatorPolicy does not accept context.Context
 			return store.OperatorPolicyRecord{}, err
 		}
 	}
 	if pol != nil && db != nil {
-		if err := SyncPolicyFromDB(db, pol); err != nil {
+		if err := SyncPolicyFromDB(db, pol); err != nil { //nolint:contextcheck // store.DB.ListOperatorPolicies does not accept context.Context
 			return store.OperatorPolicyRecord{}, err
 		}
 	} else if pol != nil {

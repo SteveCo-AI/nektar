@@ -216,10 +216,6 @@ func ExportGitWorkspace(dir string, cap *MemoryCapsule, objects bstack.ObjectSto
 		return nil, err
 	}
 
-	resolveBlobBytes := func(b BlobObject) []byte {
-		return ResolveBlobBytes(b, objects)
-	}
-
 	// Build standard Git blob/tree/commit objects in chronological order so `git log` mirrors the DAG.
 	gitCommitByNektar := make(map[string]string, len(cap.Commits))
 	var headGitOID string

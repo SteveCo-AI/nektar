@@ -14,6 +14,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 )
 
 // TestCheckpointBondLifecycleCommitSeizeCloseAndRankingBoostE2E proves Wave 2 NektarCheckpointBond
@@ -167,18 +168,18 @@ func TestSystemShardsDealsAndPoliciesSingletonAnchoringE2E(t *testing.T) {
 		}
 		return sig.Serialize(), nil
 	}
-	pol1, err := ApprovePolicyPresetSigned(ctx, mem.DB(), nil, "buyer", []string{"ops"}, "op-cold", nil, opPubHex, opSign)
+	pol1, err := spendpolicy.ApprovePolicyPresetSigned(ctx, mem.DB(), nil, "buyer", []string{"ops"}, "op-cold", nil, opPubHex, opSign)
 	if err != nil {
-		t.Fatalf("ApprovePolicyPresetSigned(1): %v", err)
+		t.Fatalf("spendpolicy.ApprovePolicyPresetSigned(1): %v", err)
 	}
 	fPol1, aPol0, err := CommitPolicyAudit(ctx, mem, pol1, true)
 	if err != nil || fPol1 == nil || aPol0 == nil {
 		t.Fatalf("CommitPolicyAudit(1): f=%v a=%v err=%v", fPol1, aPol0, err)
 	}
 
-	pol2, err := ApprovePolicyPresetSigned(ctx, mem.DB(), nil, "both", []string{"ops", "bsv"}, "op-cold", nil, opPubHex, opSign)
+	pol2, err := spendpolicy.ApprovePolicyPresetSigned(ctx, mem.DB(), nil, "both", []string{"ops", "bsv"}, "op-cold", nil, opPubHex, opSign)
 	if err != nil {
-		t.Fatalf("ApprovePolicyPresetSigned(2): %v", err)
+		t.Fatalf("spendpolicy.ApprovePolicyPresetSigned(2): %v", err)
 	}
 	fPol2, aPol1, err := CommitPolicyAudit(ctx, mem, pol2, true)
 	if err != nil || fPol2 == nil || aPol1 == nil {

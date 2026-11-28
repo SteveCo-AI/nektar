@@ -37,8 +37,8 @@ groups:
         for: 5m
         labels: { severity: warning }
         annotations: { summary: 'SpendGuard daily satoshi budget is >90% consumed' }
-      - alert: NektarRestateDetached
-        expr: nektar_restate_attached == 0
+      - alert: NektarWorkflowsDetached
+        expr: nektar_workflows_attached == 0
         for: 5m
         labels: { severity: critical }
         annotations: { summary: 'Embedded go-workflows durable execution plane is detached — live market trades will refuse to execute' }

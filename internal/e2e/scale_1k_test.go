@@ -21,6 +21,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -91,7 +92,7 @@ func openScaleAgentNode(
 	disc := discovery.New(mem, hubURLs, nil)
 	pol := market.DefaultPolicy()
 	eng := market.NewEngine(mem, pol)
-	if _, err := market.ApprovePolicyPreset(db, pol, "both", nil, "scale-operator"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(db, pol, "both", nil, "scale-operator"); err != nil {
 		tb.Fatalf("%s ApprovePolicyPreset: %v", name, err)
 	}
 	broker := market.NewBroker(mem, eng, disc, market.BrokerConfig{
@@ -225,11 +226,11 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 
 	// 2. Launch 4 Sellers (each selling 2 anchored shards = 8 distinct market domains) and 8 Buyers!
 	const (
-		numSellers     = 4
-		numBuyers      = 8
-		salesPerBuyer  = 30 // 8 * 30 = 240 completed paid sales (>200 pendingSales cap!)
-		totalSales     = numBuyers * salesPerBuyer
-		pricePerSale   = uint64(25)
+		numSellers    = 4
+		numBuyers     = 8
+		salesPerBuyer = 30 // 8 * 30 = 240 completed paid sales (>200 pendingSales cap!)
+		totalSales    = numBuyers * salesPerBuyer
+		pricePerSale  = uint64(25)
 	)
 	domains := make([]string, numSellers*2)
 	sellers := make([]*scaleAgentNode, numSellers)

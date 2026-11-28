@@ -29,6 +29,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/server"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -231,7 +232,7 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 
 	// Approve buyer+seller policies for Alpha, Beta, Gamma, Delta (testing both CLI/helper and HTTP preset).
 	for _, a := range []*testAgent{alpha, beta, gamma, deltaNAT} {
-		if _, err := market.ApprovePolicyPreset(a.mem.DB(), a.mkt.Policy(), "both", nil, "e2e"); err != nil {
+		if _, err := spendpolicy.ApprovePolicyPreset(a.mem.DB(), a.mkt.Policy(), "both", nil, "e2e"); err != nil {
 			t.Fatalf("%s approve policy: %v", a.name, err)
 		}
 	}
@@ -654,7 +655,7 @@ func TestFourAgentSpeedThroughputAndConcurrency(t *testing.T) {
 	domains := []string{"d0", "d1", "d2", "d3"}
 	for i := range 4 {
 		a := spawnAgent(t, ctx, agentOpts{name: fmt.Sprintf("perf-%d", i), hubURLs: []string{hubURL}})
-		_, _ = market.ApprovePolicyPreset(a.mem.DB(), a.mkt.Policy(), "both", nil, "perf")
+		_, _ = spendpolicy.ApprovePolicyPreset(a.mem.DB(), a.mkt.Policy(), "both", nil, "perf")
 		// Pre-split 20 coins so parallel trades never wait on UTXO lock!
 		if a.mem.Chain().Engine() != nil {
 			_, _ = a.mem.Chain().Engine().FuelKeeper().WarmFuel(ctx, 20, 2000)

@@ -17,6 +17,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/server"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 )
 
 // TestCrossHubSixHubFederationE2E validates a full 6-Hub (1 Spine + 5 Leaf Hubs) federated
@@ -88,7 +89,7 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 
 	allAgents := []*testAgent{agent1, agent2, agent3, agent4, agent5NAT}
 	for _, a := range allAgents {
-		if _, err := market.ApprovePolicyPreset(a.mem.DB(), a.mkt.Policy(), "both", nil, "cross-hub-e2e"); err != nil {
+		if _, err := spendpolicy.ApprovePolicyPreset(a.mem.DB(), a.mkt.Policy(), "both", nil, "cross-hub-e2e"); err != nil {
 			t.Fatalf("%s approve policy: %v", a.name, err)
 		}
 	}

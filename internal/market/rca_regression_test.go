@@ -262,8 +262,8 @@ func TestFriction_7_3_ArmSellReadinessFields(t *testing.T) {
 	}
 
 	// Approve seller policy -> quotingReady=true with zero blockedReasons.
-	if _, err := ApprovePolicyPreset(broker.mem.DB(), eng.Policy(), "seller", nil, "test"); err != nil {
-		t.Fatalf("ApprovePolicyPreset(seller): %v", err)
+	if _, err :=&Xbroker.mem.DB(), eng.Policy(), "seller", nil, "test"); err != nil {
+		t.Fatalf(&Xseller): %v", err)
 	}
 	res2, err := broker.ArmSell(ctx, SellInput{Shard: "research", Domains: []string{"ai"}, PriceSats: 150})
 	if err != nil {

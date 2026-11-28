@@ -15,6 +15,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -199,7 +200,7 @@ func TestSpineAndLeafHubFeesMultiHubEndToEnd(t *testing.T) {
 
 	// 5. Seller Agent 1 (connected ONLY to Leaf Hub B, with direct PublicURL so Buyer on Leaf A settles across Spine!).
 	sellerMem, sellerBroker, _ := newSharedTestNode(t, ctx, shared, []string{leafB.ts.URL}, false, true)
-	if _, err := market.ApprovePolicyPreset(sellerMem.DB(), sellerBroker.Engine().Policy(), "both", nil, "test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(sellerMem.DB(), sellerBroker.Engine().Policy(), "both", nil, "test"); err != nil {
 		t.Fatalf("seller approve policy: %v", err)
 	}
 	if _, err := sellerMem.Remember(ctx, memory.RememberInput{
@@ -222,7 +223,7 @@ func TestSpineAndLeafHubFeesMultiHubEndToEnd(t *testing.T) {
 
 	// 6. Buyer Agent 1 (connected ONLY to Leaf Hub A + Fee-Gouging Hub D; knows NOTHING about Leaf Hub B or Spine S!).
 	buyerMem, buyerBroker, _ := newSharedTestNode(t, ctx, shared, []string{leafA.ts.URL, gougingHub.ts.URL}, false, false)
-	if _, err := market.ApprovePolicyPreset(buyerMem.DB(), buyerBroker.Engine().Policy(), "buyer", nil, "test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(buyerMem.DB(), buyerBroker.Engine().Policy(), "buyer", nil, "test"); err != nil {
 		t.Fatalf("buyer approve policy: %v", err)
 	}
 	buyerBroker.Start(ctx)
@@ -257,7 +258,7 @@ func TestSpineAndLeafHubFeesMultiHubEndToEnd(t *testing.T) {
 
 	// 7. NAT /bbox/send trade on Leaf Hub B (Valve 3 unbypassable toll: 4 sats per message = 8 sats across purchase + reveal_key!).
 	natSellerMem, natSellerBroker, _ := newSharedTestNode(t, ctx, shared, []string{leafB.ts.URL}, false, false) // behind NAT!
-	if _, err := market.ApprovePolicyPreset(natSellerMem.DB(), natSellerBroker.Engine().Policy(), "both", nil, "test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(natSellerMem.DB(), natSellerBroker.Engine().Policy(), "both", nil, "test"); err != nil {
 		t.Fatalf("natSeller approve policy: %v", err)
 	}
 	if _, err := natSellerMem.Remember(ctx, memory.RememberInput{
@@ -279,7 +280,7 @@ func TestSpineAndLeafHubFeesMultiHubEndToEnd(t *testing.T) {
 	natSellerBroker.Start(ctx)
 
 	natBuyerMem, natBuyerBroker, _ := newSharedTestNode(t, ctx, shared, []string{leafB.ts.URL}, false, false)
-	if _, err := market.ApprovePolicyPreset(natBuyerMem.DB(), natBuyerBroker.Engine().Policy(), "buyer", nil, "test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(natBuyerMem.DB(), natBuyerBroker.Engine().Policy(), "buyer", nil, "test"); err != nil {
 		t.Fatalf("natBuyer approve policy: %v", err)
 	}
 	natBuyerBroker.Start(ctx)

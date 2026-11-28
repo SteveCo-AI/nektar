@@ -11,6 +11,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -121,7 +122,7 @@ func TestOperatorPolicyKeySeparationFailClosed(t *testing.T) {
 	pol.SetPinnedOperatorPub(opPub)
 
 	// 1. Policy signed by the pinned Operator key activates cleanly.
-	rec, err := ApprovePolicyPresetSigned(ctx, opMem.DB(), pol, "buyer", []string{"ops"}, "cold-op", nil, opPub, opMem.Chain().SignDigest)
+	rec, err := spendpolicy.ApprovePolicyPresetSigned(ctx, opMem.DB(), pol, "buyer", []string{"ops"}, "cold-op", nil, opPub, opMem.Chain().SignDigest)
 	if err != nil {
 		t.Fatalf("ApprovePolicyPresetSigned: %v", err)
 	}
@@ -131,7 +132,7 @@ func TestOperatorPolicyKeySeparationFailClosed(t *testing.T) {
 
 	// 2. Rogue/agent-signed policy under a different key MUST be rejected fail-closed!
 	_ = opMem.DB().RevokeOperatorPolicy(rec.PolicyID)
-	if _, err := ApprovePolicyPresetSigned(ctx, opMem.DB(), pol, "both", []string{"ops"}, "rogue-agent", nil, roguePub, rogueMem.Chain().SignDigest); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPresetSigned(ctx, opMem.DB(), pol, "both", []string{"ops"}, "rogue-agent", nil, roguePub, rogueMem.Chain().SignDigest); err != nil {
 		t.Fatalf("save rogue policy: %v", err)
 	}
 	if err := SyncPolicyFromDB(opMem.DB(), pol); err != nil {
@@ -143,7 +144,7 @@ func TestOperatorPolicyKeySeparationFailClosed(t *testing.T) {
 	}
 
 	// 3. Tampering with MaxPerDeal in SQLite after valid signing MUST also fail closed!
-	validRec, err := ApprovePolicyPresetSigned(ctx, opMem.DB(), pol, "buyer", []string{"ops"}, "cold-op", nil, opPub, opMem.Chain().SignDigest)
+	validRec, err := spendpolicy.ApprovePolicyPresetSigned(ctx, opMem.DB(), pol, "buyer", []string{"ops"}, "cold-op", nil, opPub, opMem.Chain().SignDigest)
 	if err != nil {
 		t.Fatal(err)
 	}

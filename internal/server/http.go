@@ -247,9 +247,8 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 }
 
 func (a *App) Handler() http.Handler { return a.handler }
-
-func (a *App) MCP() *mcp.Server  { return a.mcpSrv }
-func (a *App) Toolbox() *Toolbox { return a.toolbox }
+func (a *App) MCP() *mcp.Server      { return a.mcpSrv }
+func (a *App) Toolbox() *Toolbox     { return a.toolbox }
 
 // Close wakes and disconnects active Dashboard SSE streams and drains tracked background goroutines.
 func (a *App) Close() {
@@ -316,9 +315,6 @@ func (a *App) workflowAdminURL() string {
 	defer a.workflowMu.RUnlock()
 	return a.cfg.WorkflowAdminURL
 }
-
-func (a *App) MCP() *mcp.Server { return a.mcpSrv }
-func (a *App) Toolbox() *Toolbox { return a.toolbox }
 
 func (a *App) isWorkflowAlive() bool {
 	a.workflowMu.RLock()

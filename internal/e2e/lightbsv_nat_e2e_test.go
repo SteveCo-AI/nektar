@@ -15,6 +15,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -133,7 +134,7 @@ func TestLightBSVMultiHubNATHandleDiscoveryAndZeroPollBboxTradeE2E(t *testing.T)
 	spine.SetHandleResolver(aliceDisc.WellKnownHandleHandler("", office))
 	aliceDisc.SetLocalHandle("alice", "", office)
 
-	if _, err := market.ApprovePolicyPreset(aliceMem.DB(), aliceEng.Policy(), "both", nil, "test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(aliceMem.DB(), aliceEng.Policy(), "both", nil, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := aliceEng.StartWorkflows(ctx, ""); err != nil {
@@ -164,7 +165,7 @@ func TestLightBSVMultiHubNATHandleDiscoveryAndZeroPollBboxTradeE2E(t *testing.T)
 	bobMem, bobEng, bobDisc, bobBroker := openNATTestAgent(t, ctx, shared, []string{spineTS.URL}, "bob", office)
 	t.Cleanup(cancel)
 
-	if _, err := market.ApprovePolicyPreset(bobMem.DB(), bobEng.Policy(), "buyer", nil, "test"); err != nil {
+	if _, err := spendpolicy.ApprovePolicyPreset(bobMem.DB(), bobEng.Policy(), "buyer", nil, "test"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bobEng.StartWorkflows(ctx, ""); err != nil {

@@ -154,8 +154,36 @@ func (e *Engine) HasConfirmedSpendableOutput(ctx context.Context) bool {
 }
 
 func (e *Engine) computeUnprovenDepthBounds(ctx context.Context) (maxDepth int, minDepth int, err error) {
+	unproved, err := e.listSpendableUnprovenTxIDs(ctx)
+	if err != nil || len(unproved) == 0 {
+		return 0, 0, err
+	}
+
+	// Build parent-tx status lookup for fast bounded DFS.
+	maxCap := e.cfg.MaxUnprovenDepth + 4
+	if maxCap < 16 {
+		maxCap = 16
+	}
+	memo := make(map[string]int, len(unproved)*2)
+	minDepth = -1
+	for _, id := range unproved {
+		d := e.unprovenTxDepth(ctx, id, maxCap, memo, make(map[string]bool))
+		if d > maxDepth {
+			maxDepth = d
+		}
+		if minDepth < 0 || d < minDepth {
+			minDepth = d
+		}
+	}
+	if minDepth < 0 {
+		minDepth = 0
+	}
+	return maxDepth, minDepth, nil
+}
+
+func (e *Engine) listSpendableUnprovenTxIDs(ctx context.Context) ([]string, error) {
 	if e.readDB == nil {
-		return 0, 0, nil
+		return nil, nil
 	}
 	q := fmt.Sprintf(`
 		SELECT DISTINCT COALESCE(owner.tx_id, '')
@@ -172,7 +200,7 @@ func (e *Engine) computeUnprovenDepthBounds(ctx context.Context) (maxDepth int, 
 	)
 	rows, err := e.readDB.QueryContext(ctx, q, e.userID)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	var unproved []string
@@ -183,67 +211,41 @@ func (e *Engine) computeUnprovenDepthBounds(ctx context.Context) (maxDepth int, 
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return 0, 0, err
+		return nil, err
 	}
-	_ = rows.Close()
-	if len(unproved) == 0 {
-		return 0, 0, nil
-	}
+	return unproved, nil
+}
 
-	// Build parent-tx status lookup for fast bounded DFS.
-	maxCap := e.cfg.MaxUnprovenDepth + 4
-	if maxCap < 16 {
-		maxCap = 16
+func (e *Engine) unprovenTxDepth(ctx context.Context, txid string, maxCap int, memo map[string]int, seen map[string]bool) int {
+	if d, ok := memo[txid]; ok {
+		return d
 	}
-	memo := make(map[string]int, len(unproved)*2)
-	var depthOf func(txid string, seen map[string]bool) int
-	depthOf = func(txid string, seen map[string]bool) int {
-		if d, ok := memo[txid]; ok {
-			return d
-		}
-		if seen[txid] || len(seen) > maxCap {
-			return 0
-		}
-		tx, err := e.LoadParsedTx(ctx, txid)
-		if err != nil || tx == nil {
-			memo[txid] = 1
-			return 1
-		}
-		if tx.MerklePath != nil {
-			memo[txid] = 0
-			return 0
-		}
-		seen[txid] = true
-		best := 1
-		for _, in := range tx.Inputs {
-			if in.SourceTXID == nil {
-				continue
-			}
-			pid := in.SourceTXID.String()
-			pd := depthOf(pid, seen)
-			if pd+1 > best {
-				best = pd + 1
-			}
-		}
-		delete(seen, txid)
-		memo[txid] = best
-		return best
+	if seen[txid] || len(seen) > maxCap {
+		return 0
 	}
-
-	minDepth = -1
-	for _, id := range unproved {
-		d := depthOf(id, make(map[string]bool))
-		if d > maxDepth {
-			maxDepth = d
+	tx, err := e.LoadParsedTx(ctx, txid)
+	if err != nil || tx == nil {
+		memo[txid] = 1
+		return 1
+	}
+	if tx.MerklePath != nil {
+		memo[txid] = 0
+		return 0
+	}
+	seen[txid] = true
+	best := 1
+	for _, in := range tx.Inputs {
+		if in.SourceTXID == nil {
+			continue
 		}
-		if minDepth < 0 || d < minDepth {
-			minDepth = d
+		pd := e.unprovenTxDepth(ctx, in.SourceTXID.String(), maxCap, memo, seen)
+		if pd+1 > best {
+			best = pd + 1
 		}
 	}
-	if minDepth < 0 {
-		minDepth = 0
-	}
-	return maxDepth, minDepth, nil
+	delete(seen, txid)
+	memo[txid] = best
+	return best
 }
 
 // ListUTXOs returns unspent UTXO records filtered by basket ("all", "default", "reserve", "fuel", etc.)

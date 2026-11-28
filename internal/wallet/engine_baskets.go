@@ -157,7 +157,7 @@ func (e *Engine) absorbFundingChunk(ctx context.Context, chunk []*entity.Output)
 			SignAndProcess:         &signAndProc,
 			AcceptDelayedBroadcast: &acceptDelayed,
 		},
-	}, withExternalSpend(ctx, 0), func(tx *transaction.Transaction) (map[uint32]sdkwallet.SignActionSpend, error) {
+	}, true, func(tx *transaction.Transaction) (map[uint32]sdkwallet.SignActionSpend, error) {
 		unlocker, uErr := p2pkh.Unlock(e.fundKey, nil)
 		if uErr != nil {
 			return nil, uErr

@@ -482,6 +482,200 @@ func ComputeOntologyID(ont *Ontology) (string, error) {
 	return hex.EncodeToString(core.DSHA256(core.Concat(core.TagOntologyV1, canon))), nil
 }
 
+func computeClassAncestors(classes []ClassDef, classesByID map[string]ClassDef) map[string]map[string]bool {
+	ancestors := make(map[string]map[string]bool, len(classes))
+	for _, c := range classes {
+		anc := map[string]bool{c.ID: true}
+		cur := c.Parent
+		for cur != "" {
+			anc[cur] = true
+			cur = classesByID[cur].Parent
+		}
+		ancestors[c.ID] = anc
+	}
+	return ancestors
+}
+
+func computeAllowedRelations(
+	classes []ClassDef,
+	rels []RelationDef,
+	ancestors map[string]map[string]bool,
+) map[string]map[string][]RelationDef {
+	allowed := make(map[string]map[string][]RelationDef, len(classes))
+	for _, sc := range classes {
+		allowed[sc.ID] = make(map[string][]RelationDef)
+		for _, oc := range classes {
+			var list []RelationDef
+			for _, r := range rels {
+				if ancestors[sc.ID][r.Domain] && ancestors[oc.ID][r.Range] {
+					list = append(list, r)
+				}
+			}
+			if len(list) > 0 {
+				sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+				allowed[sc.ID][oc.ID] = list
+			}
+		}
+	}
+	return allowed
+}
+
+type tboxAxiomCollector struct {
+	axioms   []reasoning.OntologyAxiom
+	rules    []string
+	seenRule map[string]bool
+}
+
+func (c *tboxAxiomCollector) add(ax reasoning.OntologyAxiom) error {
+	fin, compiled, err := reasoning.FinalizeAxiom(ax)
+	if err != nil {
+		return err
+	}
+	c.axioms = append(c.axioms, fin)
+	for _, r := range compiled {
+		if !c.seenRule[r] {
+			c.seenRule[r] = true
+			c.rules = append(c.rules, r)
+		}
+	}
+	return nil
+}
+
+func compileOntologyTBox(
+	classesByID map[string]ClassDef,
+	relsByID map[string]RelationDef,
+	explicitAxioms []reasoning.OntologyAxiom,
+) ([]reasoning.OntologyAxiom, []string, error) {
+	col := &tboxAxiomCollector{seenRule: make(map[string]bool)}
+	if err := compileClassAxioms(col, classesByID); err != nil {
+		return nil, nil, err
+	}
+	if err := compileRelationAxioms(col, relsByID); err != nil {
+		return nil, nil, err
+	}
+	for _, ax := range explicitAxioms {
+		if err := col.add(ax); err != nil {
+			return nil, nil, err
+		}
+	}
+	return col.axioms, col.rules, nil
+}
+
+func compileClassAxioms(col *tboxAxiomCollector, classesByID map[string]ClassDef) error {
+	sortedClassIDs := make([]string, 0, len(classesByID))
+	for cid := range classesByID {
+		sortedClassIDs = append(sortedClassIDs, cid)
+	}
+	sort.Strings(sortedClassIDs)
+	seenDisj := make(map[string]bool)
+	for _, cid := range sortedClassIDs {
+		c := classesByID[cid]
+		if c.Parent != "" {
+			if err := col.add(reasoning.OntologyAxiom{
+				ID:      "sub:" + c.ID + ":" + c.Parent,
+				Kind:    reasoning.AxiomSubClassOf,
+				Subject: c.ID,
+				Object:  c.Parent,
+			}); err != nil {
+				return err
+			}
+		}
+		disjs := append([]string(nil), c.DisjointWith...)
+		sort.Strings(disjs)
+		for _, d := range disjs {
+			a, b := c.ID, strings.TrimSpace(d)
+			if a > b {
+				a, b = b, a
+			}
+			key := a + "|" + b
+			if seenDisj[key] {
+				continue
+			}
+			seenDisj[key] = true
+			if err := col.add(reasoning.OntologyAxiom{
+				ID:      "disj:" + a + ":" + b,
+				Kind:    reasoning.AxiomDisjointWith,
+				Subject: a,
+				Object:  b,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func compileRelationAxioms(col *tboxAxiomCollector, relsByID map[string]RelationDef) error {
+	sortedRelIDs := make([]string, 0, len(relsByID))
+	for rid := range relsByID {
+		sortedRelIDs = append(sortedRelIDs, rid)
+	}
+	sort.Strings(sortedRelIDs)
+	for _, rid := range sortedRelIDs {
+		for _, ax := range relationAxioms(relsByID[rid]) {
+			if err := col.add(ax); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func relationAxioms(r RelationDef) []reasoning.OntologyAxiom {
+	axs := []reasoning.OntologyAxiom{
+		{ID: "dom:" + r.ID + ":" + r.Domain, Kind: reasoning.AxiomDomain, Subject: r.ID, Object: r.Domain},
+		{ID: "ran:" + r.ID + ":" + r.Range, Kind: reasoning.AxiomRange, Subject: r.ID, Object: r.Range},
+	}
+	if r.Parent != "" {
+		axs = append(axs, reasoning.OntologyAxiom{
+			ID: "subp:" + r.ID + ":" + r.Parent, Kind: reasoning.AxiomSubPropertyOf, Subject: r.ID, Object: r.Parent,
+		})
+	}
+	if r.InverseOf != "" {
+		axs = append(axs, reasoning.OntologyAxiom{
+			ID: "inv:" + r.ID + ":" + r.InverseOf, Kind: reasoning.AxiomInverseOf, Subject: r.ID, Object: r.InverseOf,
+		})
+	}
+	if r.Transitive {
+		axs = append(axs, reasoning.OntologyAxiom{
+			ID: "trans:" + r.ID, Kind: reasoning.AxiomTransitiveProperty, Subject: r.ID,
+		})
+	}
+	if r.Symmetric {
+		qr := strconv.Quote(r.ID)
+		axs = append(axs, reasoning.OntologyAxiom{
+			ID:       "sym:" + r.ID,
+			Kind:     reasoning.AxiomMangleRule,
+			RuleText: fmt.Sprintf("triple(Y, %s, X) :- triple(X, %s, Y).", qr, qr),
+		})
+	}
+	if r.Functional {
+		qr := strconv.Quote(r.ID)
+		qtag := strconv.Quote(r.ID + ":functional")
+		axs = append(axs, reasoning.OntologyAxiom{
+			ID:       "func:" + r.ID,
+			Kind:     reasoning.AxiomMangleRule,
+			RuleText: fmt.Sprintf("ontology_conflict(X, %s, Y) :- triple(X, %s, Y), triple(X, %s, Z), Y != Z.", qtag, qr, qr),
+		})
+	}
+	return axs
+}
+
+func compileEntityPatterns(entities []EntityEntry) (map[string]*regexp.Regexp, error) {
+	compiledPatterns := make(map[string]*regexp.Regexp)
+	for _, e := range entities {
+		if e.Pattern == "" {
+			continue
+		}
+		re, err := regexp.Compile(e.Pattern)
+		if err != nil {
+			return nil, err
+		}
+		compiledPatterns[e.ID] = re
+	}
+	return compiledPatterns, nil
+}
+
 // Compile validates ont, computes its deterministic OntologyID, precomputes type subsumption
 // and directed allowed-relation tables, and compiles all TBox constraints into Mangle rules.
 func Compile(ont *Ontology) (*CompiledOntology, error) {
@@ -506,187 +700,16 @@ func Compile(ont *Ontology) (*CompiledOntology, error) {
 		relsByID[r.ID] = r
 	}
 
-	// Precompute reflexive-transitive superclass closure for every class.
-	ancestors := make(map[string]map[string]bool, len(ont.Classes))
-	for _, c := range ont.Classes {
-		anc := map[string]bool{c.ID: true}
-		cur := c.Parent
-		for cur != "" {
-			anc[cur] = true
-			cur = classesByID[cur].Parent
-		}
-		ancestors[c.ID] = anc
-	}
+	ancestors := computeClassAncestors(ont.Classes, classesByID)
+	allowed := computeAllowedRelations(ont.Classes, ont.Relations, ancestors)
 
-	// Precompute allowedRelations[subClass][objClass] in deterministic sorted order.
-	allowed := make(map[string]map[string][]RelationDef, len(ont.Classes))
-	for _, sc := range ont.Classes {
-		allowed[sc.ID] = make(map[string][]RelationDef)
-		for _, oc := range ont.Classes {
-			var list []RelationDef
-			for _, r := range ont.Relations {
-				if ancestors[sc.ID][r.Domain] && ancestors[oc.ID][r.Range] {
-					list = append(list, r)
-				}
-			}
-			if len(list) > 0 {
-				sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
-				allowed[sc.ID][oc.ID] = list
-			}
-		}
+	axioms, mangleRules, err := compileOntologyTBox(classesByID, relsByID, ont.Axioms)
+	if err != nil {
+		return nil, err
 	}
-
-	// Compile TBox axioms into validated stratified Mangle Datalog clauses.
-	var axioms []reasoning.OntologyAxiom
-	var mangleRules []string
-	seenRule := make(map[string]bool)
-	addAxiom := func(ax reasoning.OntologyAxiom) error {
-		fin, compiled, err := reasoning.FinalizeAxiom(ax)
-		if err != nil {
-			return err
-		}
-		axioms = append(axioms, fin)
-		for _, r := range compiled {
-			if !seenRule[r] {
-				seenRule[r] = true
-				mangleRules = append(mangleRules, r)
-			}
-		}
-		return nil
-	}
-
-	// Deterministic compilation order: sorted classes, sorted relations, explicit axioms.
-	sortedClassIDs := make([]string, 0, len(classesByID))
-	for cid := range classesByID {
-		sortedClassIDs = append(sortedClassIDs, cid)
-	}
-	sort.Strings(sortedClassIDs)
-	seenDisj := make(map[string]bool)
-	for _, cid := range sortedClassIDs {
-		c := classesByID[cid]
-		if c.Parent != "" {
-			if err := addAxiom(reasoning.OntologyAxiom{
-				ID:      "sub:" + c.ID + ":" + c.Parent,
-				Kind:    reasoning.AxiomSubClassOf,
-				Subject: c.ID,
-				Object:  c.Parent,
-			}); err != nil {
-				return nil, err
-			}
-		}
-		disjs := append([]string(nil), c.DisjointWith...)
-		sort.Strings(disjs)
-		for _, d := range disjs {
-			d = strings.TrimSpace(d)
-			a, b := c.ID, d
-			if a > b {
-				a, b = b, a
-			}
-			key := a + "|" + b
-			if seenDisj[key] {
-				continue
-			}
-			seenDisj[key] = true
-			if err := addAxiom(reasoning.OntologyAxiom{
-				ID:      "disj:" + a + ":" + b,
-				Kind:    reasoning.AxiomDisjointWith,
-				Subject: a,
-				Object:  b,
-			}); err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	sortedRelIDs := make([]string, 0, len(relsByID))
-	for rid := range relsByID {
-		sortedRelIDs = append(sortedRelIDs, rid)
-	}
-	sort.Strings(sortedRelIDs)
-	for _, rid := range sortedRelIDs {
-		r := relsByID[rid]
-		if err := addAxiom(reasoning.OntologyAxiom{
-			ID:      "dom:" + r.ID + ":" + r.Domain,
-			Kind:    reasoning.AxiomDomain,
-			Subject: r.ID,
-			Object:  r.Domain,
-		}); err != nil {
-			return nil, err
-		}
-		if err := addAxiom(reasoning.OntologyAxiom{
-			ID:      "ran:" + r.ID + ":" + r.Range,
-			Kind:    reasoning.AxiomRange,
-			Subject: r.ID,
-			Object:  r.Range,
-		}); err != nil {
-			return nil, err
-		}
-		if r.Parent != "" {
-			if err := addAxiom(reasoning.OntologyAxiom{
-				ID:      "subp:" + r.ID + ":" + r.Parent,
-				Kind:    reasoning.AxiomSubPropertyOf,
-				Subject: r.ID,
-				Object:  r.Parent,
-			}); err != nil {
-				return nil, err
-			}
-		}
-		if r.InverseOf != "" {
-			if err := addAxiom(reasoning.OntologyAxiom{
-				ID:      "inv:" + r.ID + ":" + r.InverseOf,
-				Kind:    reasoning.AxiomInverseOf,
-				Subject: r.ID,
-				Object:  r.InverseOf,
-			}); err != nil {
-				return nil, err
-			}
-		}
-		if r.Transitive {
-			if err := addAxiom(reasoning.OntologyAxiom{
-				ID:      "trans:" + r.ID,
-				Kind:    reasoning.AxiomTransitiveProperty,
-				Subject: r.ID,
-			}); err != nil {
-				return nil, err
-			}
-		}
-		if r.Symmetric {
-			qr := strconv.Quote(r.ID)
-			if err := addAxiom(reasoning.OntologyAxiom{
-				ID:       "sym:" + r.ID,
-				Kind:     reasoning.AxiomMangleRule,
-				RuleText: fmt.Sprintf("triple(Y, %s, X) :- triple(X, %s, Y).", qr, qr),
-			}); err != nil {
-				return nil, err
-			}
-		}
-		if r.Functional {
-			qr := strconv.Quote(r.ID)
-			qtag := strconv.Quote(r.ID + ":functional")
-			if err := addAxiom(reasoning.OntologyAxiom{
-				ID:       "func:" + r.ID,
-				Kind:     reasoning.AxiomMangleRule,
-				RuleText: fmt.Sprintf("ontology_conflict(X, %s, Y) :- triple(X, %s, Y), triple(X, %s, Z), Y != Z.", qtag, qr, qr),
-			}); err != nil {
-				return nil, err
-			}
-		}
-	}
-	for _, ax := range ont.Axioms {
-		if err := addAxiom(ax); err != nil {
-			return nil, err
-		}
-	}
-
-	compiledPatterns := make(map[string]*regexp.Regexp)
-	for _, e := range ont.Entities {
-		if e.Pattern != "" {
-			re, err := regexp.Compile(e.Pattern)
-			if err != nil {
-				return nil, err
-			}
-			compiledPatterns[e.ID] = re
-		}
+	compiledPatterns, err := compileEntityPatterns(ont.Entities)
+	if err != nil {
+		return nil, err
 	}
 
 	cpOnt := *ont

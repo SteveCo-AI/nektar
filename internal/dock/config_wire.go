@@ -192,31 +192,7 @@ func wireCodexToml(cfgPath, exePath string, dry, uninstall bool) (bool, string, 
 	cleaned = reCodexMCPBlock.ReplaceAllString(cleaned, "")
 	cleaned = strings.TrimLeft(cleaned, "\n")
 
-	var next string
-	notifyNote := ""
-	if uninstall {
-		next = cleaned
-	} else {
-		quotedExe := strconv.Quote(exePath)
-		mcpBlock := fmt.Sprintf("# BEGIN NEKTAR MCP\n[mcp_servers.nektar]\ncommand = %s\nargs = [\"mcp\"]\n# END NEKTAR MCP\n", quotedExe)
-		notifyPrefix := ""
-		if !reExistingNotify.MatchString(cleaned) {
-			notifyPrefix = fmt.Sprintf("# BEGIN NEKTAR NOTIFY\nnotify = [%s, \"hook\", \"verify-receipt\", \"--codex\"]\n# END NEKTAR NOTIFY\n", quotedExe)
-			notifyNote = "notify hook -> verify-receipt (--codex)"
-		} else {
-			notifyNote = "kept existing custom `notify` setting in config.toml"
-		}
-		trimmed := strings.TrimSpace(cleaned)
-		if trimmed == "" {
-			next = notifyPrefix + mcpBlock
-		} else {
-			if notifyPrefix != "" {
-				next = notifyPrefix + "\n" + strings.TrimRight(cleaned, "\n") + "\n\n" + mcpBlock
-			} else {
-				next = strings.TrimRight(cleaned, "\n") + "\n\n" + mcpBlock
-			}
-		}
-	}
+	next, notifyNote := buildCodexTomlContent(cleaned, exePath, uninstall)
 	if next == content {
 		return false, notifyNote, nil
 	}
@@ -224,6 +200,28 @@ func wireCodexToml(cfgPath, exePath string, dry, uninstall bool) (bool, string, 
 		return true, notifyNote, nil
 	}
 	return true, notifyNote, writeFileAtomic(cfgPath, []byte(next), 0o600)
+}
+
+func buildCodexTomlContent(cleaned, exePath string, uninstall bool) (string, string) {
+	if uninstall {
+		return cleaned, ""
+	}
+	quotedExe := strconv.Quote(exePath)
+	mcpBlock := fmt.Sprintf("# BEGIN NEKTAR MCP\n[mcp_servers.nektar]\ncommand = %s\nargs = [\"mcp\"]\n# END NEKTAR MCP\n", quotedExe)
+	notifyPrefix := ""
+	notifyNote := "kept existing custom `notify` setting in config.toml"
+	if !reExistingNotify.MatchString(cleaned) {
+		notifyPrefix = fmt.Sprintf("# BEGIN NEKTAR NOTIFY\nnotify = [%s, \"hook\", \"verify-receipt\", \"--codex\"]\n# END NEKTAR NOTIFY\n", quotedExe)
+		notifyNote = "notify hook -> verify-receipt (--codex)"
+	}
+	if strings.TrimSpace(cleaned) == "" {
+		return notifyPrefix + mcpBlock, notifyNote
+	}
+	body := strings.TrimRight(cleaned, "\n") + "\n\n" + mcpBlock
+	if notifyPrefix != "" {
+		return notifyPrefix + "\n" + body, notifyNote
+	}
+	return body, notifyNote
 }
 
 var (
@@ -235,33 +233,7 @@ func wireGooseYaml(cfgPath, exePath string, dry, uninstall bool) (bool, error) {
 	raw, _ := os.ReadFile(cfgPath)
 	content := string(raw)
 	cleaned := reGooseMCPBlock.ReplaceAllString(content, "")
-	var next string
-	if uninstall {
-		next = cleaned
-	} else {
-		quotedExe := strconv.Quote(exePath)
-		if loc := reGooseExtensionsKey.FindStringSubmatchIndex(cleaned); loc != nil {
-			// Merge indented nektar sub-block directly under existing top-level `extensions:`
-			// without creating a duplicate `extensions:` key.
-			subBlock := fmt.Sprintf("  # BEGIN NEKTAR MCP\n  nektar:\n    name: nektar\n    type: stdio\n    cmd: %s\n    args: [\"mcp\"]\n    enabled: true\n  # END NEKTAR MCP\n", quotedExe)
-			headerEnd := loc[1]
-			prefix := cleaned[:loc[0]] + "extensions:"
-			rest := cleaned[headerEnd:]
-			if strings.HasPrefix(rest, "\r\n") {
-				rest = rest[2:]
-			} else if strings.HasPrefix(rest, "\n") {
-				rest = rest[1:]
-			}
-			next = prefix + "\n" + subBlock + rest
-		} else {
-			block := fmt.Sprintf("# BEGIN NEKTAR MCP\nextensions:\n  nektar:\n    name: nektar\n    type: stdio\n    cmd: %s\n    args: [\"mcp\"]\n    enabled: true\n# END NEKTAR MCP\n", quotedExe)
-			if strings.TrimSpace(cleaned) == "" {
-				next = block
-			} else {
-				next = strings.TrimRight(cleaned, "\n") + "\n\n" + block
-			}
-		}
-	}
+	next := buildGooseYamlContent(cleaned, exePath, uninstall)
 	if next == content {
 		return false, nil
 	}
@@ -269,6 +241,26 @@ func wireGooseYaml(cfgPath, exePath string, dry, uninstall bool) (bool, error) {
 		return true, nil
 	}
 	return true, writeFileAtomic(cfgPath, []byte(next), 0o600)
+}
+
+func buildGooseYamlContent(cleaned, exePath string, uninstall bool) string {
+	if uninstall {
+		return cleaned
+	}
+	quotedExe := strconv.Quote(exePath)
+	if loc := reGooseExtensionsKey.FindStringSubmatchIndex(cleaned); loc != nil {
+		// Merge indented nektar sub-block directly under existing top-level `extensions:`
+		// without creating a duplicate `extensions:` key.
+		subBlock := fmt.Sprintf("  # BEGIN NEKTAR MCP\n  nektar:\n    name: nektar\n    type: stdio\n    cmd: %s\n    args: [\"mcp\"]\n    enabled: true\n  # END NEKTAR MCP\n", quotedExe)
+		prefix := cleaned[:loc[0]] + "extensions:"
+		rest := strings.TrimPrefix(strings.TrimPrefix(cleaned[loc[1]:], "\r\n"), "\n")
+		return prefix + "\n" + subBlock + rest
+	}
+	block := fmt.Sprintf("# BEGIN NEKTAR MCP\nextensions:\n  nektar:\n    name: nektar\n    type: stdio\n    cmd: %s\n    args: [\"mcp\"]\n    enabled: true\n# END NEKTAR MCP\n", quotedExe)
+	if strings.TrimSpace(cleaned) == "" {
+		return block
+	}
+	return strings.TrimRight(cleaned, "\n") + "\n\n" + block
 }
 
 func installEmbeddedSkill(dst string, dry, uninstall bool) (bool, error) {

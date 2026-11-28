@@ -124,13 +124,7 @@ func DetectAll(home string) []ClientStatus {
 	}
 	var out []ClientStatus
 	for _, t := range jsonTargets(home) {
-		detected := dirExists(filepath.Dir(t.Path))
-		if t.ID == "claude" {
-			// Home directory always exists; detect Claude Code via ~/.claude dir or existing ~/.claude.json
-			detected = dirExists(filepath.Join(home, ".claude")) || fileExists(t.Path)
-		} else if t.ID == "antigravity" {
-			detected = dirExists(filepath.Join(home, ".gemini", "antigravity")) || fileExists(t.Path)
-		}
+		detected := detectJSONTarget(home, t)
 		docked := IsJSONEntryDocked(t.Path, t.RootKey, "nektar")
 		out = append(out, ClientStatus{
 			ID:         t.ID,
@@ -241,13 +235,24 @@ func entryPayload(t jsonTarget, exePath, mcpURL, tok string) any {
 	}
 }
 
-// Apply docks or undocks the requested targets ("auto" or explicit client IDs) cleanly and idempotently.
-func Apply(opts Options, targets []string) []ApplyResult {
-	home := strings.TrimSpace(opts.Home)
+func detectJSONTarget(home string, t jsonTarget) bool {
+	switch t.ID {
+	case "claude":
+		// Home directory always exists; detect Claude Code via ~/.claude dir or existing ~/.claude.json
+		return dirExists(filepath.Join(home, ".claude")) || fileExists(t.Path)
+	case "antigravity":
+		return dirExists(filepath.Join(home, ".gemini", "antigravity")) || fileExists(t.Path)
+	default:
+		return dirExists(filepath.Dir(t.Path))
+	}
+}
+
+func resolveDockContext(opts Options) (home, exePath, liveURL string) {
+	home = strings.TrimSpace(opts.Home)
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
-	exePath := strings.TrimSpace(opts.ExePath)
+	exePath = strings.TrimSpace(opts.ExePath)
 	if exePath == "" {
 		if p, err := os.Executable(); err == nil && p != "" {
 			exePath = p
@@ -255,12 +260,14 @@ func Apply(opts Options, targets []string) []ApplyResult {
 			exePath = "nektar"
 		}
 	}
-	liveURL := strings.TrimRight(strings.TrimSpace(opts.LiveURL), "/")
+	liveURL = strings.TrimRight(strings.TrimSpace(opts.LiveURL), "/")
 	if liveURL == "" {
 		liveURL = "http://127.0.0.1:18420"
 	}
-	mcpURL := liveURL + "/mcp"
+	return home, exePath, liveURL
+}
 
+func parseSelectedTargets(targets []string) (map[string]bool, bool) {
 	selected := make(map[string]bool)
 	explicit := false
 	for _, t := range targets {
@@ -271,86 +278,33 @@ func Apply(opts Options, targets []string) []ApplyResult {
 		explicit = true
 		selected[t] = true
 	}
+	return selected, explicit
+}
+
+// Apply docks or undocks the requested targets ("auto" or explicit client IDs) cleanly and idempotently.
+func Apply(opts Options, targets []string) []ApplyResult {
+	home, exePath, liveURL := resolveDockContext(opts)
+	mcpURL := liveURL + "/mcp"
+	selected, explicit := parseSelectedTargets(targets)
 
 	var results []ApplyResult
 	wantUniversalSkill := false
 
 	for _, t := range jsonTargets(home) {
-		detected := dirExists(filepath.Dir(t.Path))
-		if t.ID == "claude" {
-			detected = dirExists(filepath.Join(home, ".claude")) || fileExists(t.Path)
-		} else if t.ID == "antigravity" {
-			detected = dirExists(filepath.Join(home, ".gemini", "antigravity")) || fileExists(t.Path)
-		}
-		if explicit && !selected[t.ID] {
+		detected := detectJSONTarget(home, t)
+		if (explicit && !selected[t.ID]) || (!explicit && !detected) {
 			continue
 		}
-		if !explicit && !detected {
-			continue
-		}
-		res := ApplyResult{Client: t.ID, Label: t.Label, Level: t.Tier, Files: []string{t.Path}}
-		entry := entryPayload(t, exePath, mcpURL, opts.Token)
-		changed, mErr := MergeOrRemoveJSONEntry(t.Path, t.RootKey, "nektar", entry, opts.Dry, opts.Uninstall)
-		if mErr != nil {
-			res.Error = mErr.Error()
-			res.Notes = append(res.Notes, "error: "+mErr.Error())
-		} else {
-			res.Changed = changed
-			res.Notes = append(res.Notes, t.Path)
-		}
-		if t.ID == "claude" {
-			hPath := filepath.Join(home, ".claude", "settings.json")
-			if hChanged, hErr := wireClaudeHooks(hPath, exePath, opts.Dry, opts.Uninstall); hErr != nil {
-				res.Notes = append(res.Notes, "hooks error: "+hErr.Error())
-			} else if hChanged {
-				res.Changed = true
-				res.Files = append(res.Files, hPath)
-				res.Notes = append(res.Notes, "hooks -> "+hPath)
-			}
-			skillDst := filepath.Join(home, ".claude", "skills", "nektar-memory", "SKILL.md")
-			if sChanged, sErr := installEmbeddedSkill(skillDst, opts.Dry, opts.Uninstall); sErr == nil && sChanged {
-				res.Changed = true
-				res.Files = append(res.Files, skillDst)
-				res.Notes = append(res.Notes, "skill -> "+skillDst)
-			}
-		} else if t.ID == "antigravity" {
-			agySkill := filepath.Join(home, ".gemini", "antigravity", "skills", "nektar-memory", "SKILL.md")
-			if sChanged, sErr := installEmbeddedSkill(agySkill, opts.Dry, opts.Uninstall); sErr == nil && sChanged {
-				res.Changed = true
-				res.Files = append(res.Files, agySkill)
-				res.Notes = append(res.Notes, "skill -> "+agySkill)
-			}
-			wantUniversalSkill = true
-		} else if t.ID == "cursor" || t.ID == "windsurf" || t.ID == "gemini" || t.ID == "opencode" || t.ID == "cline" {
-			wantUniversalSkill = true
-		}
+		res, wantSkill := applyJSONTarget(home, exePath, mcpURL, t, opts)
+		wantUniversalSkill = wantUniversalSkill || wantSkill
 		results = append(results, res)
 	}
 
 	// Codex CLI (~/.codex/config.toml + notify hook + ~/.codex/skills + ~/.agents/skills)
 	codexDir := filepath.Join(home, ".codex")
 	if (explicit && selected["codex"]) || (!explicit && dirExists(codexDir)) {
-		cfg := filepath.Join(codexDir, "config.toml")
-		r := ApplyResult{Client: "codex", Label: "Codex CLI", Level: "L2", Files: []string{cfg}}
-		changed, notifyNote, cErr := wireCodexToml(cfg, exePath, opts.Dry, opts.Uninstall)
-		if cErr != nil {
-			r.Error = cErr.Error()
-			r.Notes = append(r.Notes, "error: "+cErr.Error())
-		} else {
-			r.Changed = changed
-			r.Notes = append(r.Notes, cfg)
-			if notifyNote != "" {
-				r.Notes = append(r.Notes, notifyNote)
-			}
-		}
-		codexSkill := filepath.Join(codexDir, "skills", "nektar-memory", "SKILL.md")
-		if sChanged, sErr := installEmbeddedSkill(codexSkill, opts.Dry, opts.Uninstall); sErr == nil && sChanged {
-			r.Changed = true
-			r.Files = append(r.Files, codexSkill)
-			r.Notes = append(r.Notes, "skill -> "+codexSkill)
-		}
+		results = append(results, applyCodexTarget(codexDir, exePath, opts))
 		wantUniversalSkill = true
-		results = append(results, r)
 	}
 
 	// Hermes Agent (~/.hermes/plugins/hermes-memory-nektar + skill + config.yaml)
@@ -368,16 +322,7 @@ func Apply(opts Options, targets []string) []ApplyResult {
 	// Goose (~/.config/goose/config.yaml)
 	gooseDir := filepath.Join(home, ".config", "goose")
 	if (explicit && selected["goose"]) || (!explicit && dirExists(gooseDir)) {
-		cfg := filepath.Join(gooseDir, "config.yaml")
-		changed, gErr := wireGooseYaml(cfg, exePath, opts.Dry, opts.Uninstall)
-		r := ApplyResult{Client: "goose", Label: "Goose", Level: "L1", Changed: changed, Files: []string{cfg}}
-		if gErr != nil {
-			r.Error = gErr.Error()
-			r.Notes = append(r.Notes, "error: "+gErr.Error())
-		} else {
-			r.Notes = append(r.Notes, cfg)
-		}
-		results = append(results, r)
+		results = append(results, applyGooseTarget(gooseDir, exePath, opts))
 	}
 
 	if wantUniversalSkill {
@@ -399,4 +344,86 @@ func Apply(opts Options, targets []string) []ApplyResult {
 		})
 	}
 	return results
+}
+
+func applyJSONTarget(home, exePath, mcpURL string, t jsonTarget, opts Options) (ApplyResult, bool) {
+	res := ApplyResult{Client: t.ID, Label: t.Label, Level: t.Tier, Files: []string{t.Path}}
+	entry := entryPayload(t, exePath, mcpURL, opts.Token)
+	changed, mErr := MergeOrRemoveJSONEntry(t.Path, t.RootKey, "nektar", entry, opts.Dry, opts.Uninstall)
+	if mErr != nil {
+		res.Error = mErr.Error()
+		res.Notes = append(res.Notes, "error: "+mErr.Error())
+	} else {
+		res.Changed = changed
+		res.Notes = append(res.Notes, t.Path)
+	}
+	wantUniversalSkill := false
+	switch t.ID {
+	case "claude":
+		applyClaudeExtras(home, exePath, opts, &res)
+	case "antigravity":
+		agySkill := filepath.Join(home, ".gemini", "antigravity", "skills", "nektar-memory", "SKILL.md")
+		if sChanged, sErr := installEmbeddedSkill(agySkill, opts.Dry, opts.Uninstall); sErr == nil && sChanged {
+			res.Changed = true
+			res.Files = append(res.Files, agySkill)
+			res.Notes = append(res.Notes, "skill -> "+agySkill)
+		}
+		wantUniversalSkill = true
+	case "cursor", "windsurf", "gemini", "opencode", "cline":
+		wantUniversalSkill = true
+	}
+	return res, wantUniversalSkill
+}
+
+func applyClaudeExtras(home, exePath string, opts Options, res *ApplyResult) {
+	hPath := filepath.Join(home, ".claude", "settings.json")
+	if hChanged, hErr := wireClaudeHooks(hPath, exePath, opts.Dry, opts.Uninstall); hErr != nil {
+		res.Notes = append(res.Notes, "hooks error: "+hErr.Error())
+	} else if hChanged {
+		res.Changed = true
+		res.Files = append(res.Files, hPath)
+		res.Notes = append(res.Notes, "hooks -> "+hPath)
+	}
+	skillDst := filepath.Join(home, ".claude", "skills", "nektar-memory", "SKILL.md")
+	if sChanged, sErr := installEmbeddedSkill(skillDst, opts.Dry, opts.Uninstall); sErr == nil && sChanged {
+		res.Changed = true
+		res.Files = append(res.Files, skillDst)
+		res.Notes = append(res.Notes, "skill -> "+skillDst)
+	}
+}
+
+func applyCodexTarget(codexDir, exePath string, opts Options) ApplyResult {
+	cfg := filepath.Join(codexDir, "config.toml")
+	r := ApplyResult{Client: "codex", Label: "Codex CLI", Level: "L2", Files: []string{cfg}}
+	changed, notifyNote, cErr := wireCodexToml(cfg, exePath, opts.Dry, opts.Uninstall)
+	if cErr != nil {
+		r.Error = cErr.Error()
+		r.Notes = append(r.Notes, "error: "+cErr.Error())
+	} else {
+		r.Changed = changed
+		r.Notes = append(r.Notes, cfg)
+		if notifyNote != "" {
+			r.Notes = append(r.Notes, notifyNote)
+		}
+	}
+	codexSkill := filepath.Join(codexDir, "skills", "nektar-memory", "SKILL.md")
+	if sChanged, sErr := installEmbeddedSkill(codexSkill, opts.Dry, opts.Uninstall); sErr == nil && sChanged {
+		r.Changed = true
+		r.Files = append(r.Files, codexSkill)
+		r.Notes = append(r.Notes, "skill -> "+codexSkill)
+	}
+	return r
+}
+
+func applyGooseTarget(gooseDir, exePath string, opts Options) ApplyResult {
+	cfg := filepath.Join(gooseDir, "config.yaml")
+	changed, gErr := wireGooseYaml(cfg, exePath, opts.Dry, opts.Uninstall)
+	r := ApplyResult{Client: "goose", Label: "Goose", Level: "L1", Changed: changed, Files: []string{cfg}}
+	if gErr != nil {
+		r.Error = gErr.Error()
+		r.Notes = append(r.Notes, "error: "+gErr.Error())
+	} else {
+		r.Notes = append(r.Notes, cfg)
+	}
+	return r
 }

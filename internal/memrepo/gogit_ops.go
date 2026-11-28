@@ -207,6 +207,67 @@ func ComputeCommitBlame(proj *GoGitProjection, nektarCommitHash, relPath string)
 	return out, nil
 }
 
+func markExistingCommitsVisited(repo *git.Repository, oldOID, newOID plumbing.Hash) map[plumbing.Hash]bool {
+	visited := make(map[plumbing.Hash]bool)
+	markReachable := func(start *object.Commit) {
+		if start == nil || visited[start.Hash] {
+			return
+		}
+		_ = object.NewCommitPreorderIter(start, nil, nil).ForEach(func(c *object.Commit) error {
+			visited[c.Hash] = true
+			return nil
+		})
+	}
+	if !oldOID.IsZero() {
+		oldCommit, _ := repo.CommitObject(oldOID)
+		markReachable(oldCommit)
+		return visited
+	}
+	brIter, bErr := repo.Branches()
+	if bErr != nil {
+		return visited
+	}
+	_ = brIter.ForEach(func(ref *plumbing.Reference) error {
+		if ref == nil || ref.Hash() == newOID || ref.Hash().IsZero() {
+			return nil
+		}
+		if c, cErr := repo.CommitObject(ref.Hash()); cErr == nil {
+			markReachable(c)
+		}
+		return nil
+	})
+	return visited
+}
+
+func topoCollectNewCommits(repo *git.Repository, newCommit *object.Commit, visited map[plumbing.Hash]bool) ([]*object.Commit, error) {
+	var ordered []*object.Commit
+	var dfs func(c *object.Commit) error
+	dfs = func(c *object.Commit) error {
+		if c == nil || visited[c.Hash] {
+			return nil
+		}
+		visited[c.Hash] = true
+		for _, pHash := range c.ParentHashes {
+			if visited[pHash] {
+				continue
+			}
+			pc, err := repo.CommitObject(pHash)
+			if err != nil {
+				return fmt.Errorf("memrepo: missing parent commit %s in packfile: %w", pHash.String(), err)
+			}
+			if err := dfs(pc); err != nil {
+				return err
+			}
+		}
+		ordered = append(ordered, c)
+		return nil
+	}
+	if err := dfs(newCommit); err != nil {
+		return nil, err
+	}
+	return ordered, nil
+}
+
 // ExtractPushedCommits walks newly pushed Git commits in store from oldOID..newOID in topological
 // parent-first order. Strictly enforces fast-forward ancestry (rejects history rewrites when
 // !oldOID.IsZero() and oldOID is not an ancestor of newOID).

@@ -117,11 +117,13 @@ func BuildGoGitRepo(
 	// Topologically sort commits parent-first so every parent Git OID is encoded before its children.
 	ordered := topoSortCommits(commits)
 	anchorNotes := make(map[string][]byte)
-	blobOIDCache := make(map[string]plumbing.Hash, len(blobs))
-	treeOIDCache := make(map[string]plumbing.Hash, len(trees))
+	cache := &goGitTreeCache{
+		blobs: make(map[string]plumbing.Hash, len(blobs)),
+		trees: make(map[string]plumbing.Hash, len(trees)),
+	}
 
 	for _, c := range ordered {
-		rootTreeOID, err := projectCommitTreeOID(st, c, trees, blobs, objects, blobOIDCache, treeOIDCache)
+		rootTreeOID, err := projectCommitTreeOID(st, c, trees, blobs, objects, cache)
 		if err != nil {
 			return nil, err
 		}
@@ -172,10 +174,9 @@ func projectCommitTreeOID(
 	trees map[string]TreeObject,
 	blobs map[string]BlobObject,
 	objects bstack.ObjectStore,
-	blobOIDCache map[string]plumbing.Hash,
-	treeOIDCache map[string]plumbing.Hash,
+	cache *goGitTreeCache,
 ) (plumbing.Hash, error) {
-	if rootTreeOID, cachedTree := treeOIDCache[c.TreeHash]; cachedTree {
+	if rootTreeOID, cachedTree := cache.trees[c.TreeHash]; cachedTree {
 		return rootTreeOID, nil
 	}
 	entries, _ := FlattenTreeFromMap(c.TreeHash, trees)
@@ -189,7 +190,7 @@ func projectCommitTreeOID(
 		if !ok {
 			cacheKey = "__missing__"
 		}
-		oid, cachedBlob := blobOIDCache[cacheKey]
+		oid, cachedBlob := cache.blobs[cacheKey]
 		if !cachedBlob {
 			var data []byte
 			if ok {
@@ -200,7 +201,7 @@ func projectCommitTreeOID(
 			if bErr != nil {
 				return plumbing.ZeroHash, fmt.Errorf("memrepo: store go-git blob for %s: %w", c.CommitHash, bErr)
 			}
-			blobOIDCache[cacheKey] = oid
+			cache.blobs[cacheKey] = oid
 		}
 		fileOIDs[e.Path] = oid
 	}
@@ -209,7 +210,7 @@ func projectCommitTreeOID(
 		return plumbing.ZeroHash, fmt.Errorf("memrepo: store go-git tree for %s: %w", c.CommitHash, tErr)
 	}
 	if c.TreeHash != "" {
-		treeOIDCache[c.TreeHash] = rootTreeOID
+		cache.trees[c.TreeHash] = rootTreeOID
 	}
 	return rootTreeOID, nil
 }

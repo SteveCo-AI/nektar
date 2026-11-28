@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cockroachdb/pebble"
+
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/faststore"
 )
@@ -388,31 +390,43 @@ func (f *fastEventStore) EventsInRangeScanned(fromSeq, toSeq int64, topics []str
 		if ev.Seq > nextSeq {
 			nextSeq = ev.Seq
 		}
-		if ev.Exp > 0 && ev.Exp < nowMs {
-			continue
+		if matched, ok := f.filterFastRangeEvent(ev, nowMs, wantTopic); ok {
+			out = append(out, matched)
 		}
-		if opRaw, oErr := f.db.Get([]byte("hb:op:" + ev.Outpoint)); oErr == nil && len(opRaw) > 0 {
-			var orec fastHubOutpointRec
-			if json.Unmarshal(opRaw, &orec) == nil && orec.Spent {
-				continue
-			}
-		}
-		matchedTopic := storedEventMatchesTopicFilter(ev, wantTopic)
-		if len(wantTopic) > 0 && matchedTopic == "" {
-			continue
-		}
-		if matchedTopic != "" {
-			ev.Topic = matchedTopic
-		}
-		if ev.TxID != "" {
-			if raw, gErr := f.db.Get([]byte("hb:beef:" + ev.TxID)); gErr == nil && len(raw) > 0 {
-				ev.BEEF = raw
-			}
-		}
-		out = append(out, ev)
 		if rawCount >= limit || len(out) >= limit {
 			break
 		}
 	}
 	return out, nextSeq, rawCount, iter.Error()
+}
+
+func (f *fastEventStore) filterFastRangeEvent(ev StoredEvent, nowMs int64, wantTopic map[string]bool) (StoredEvent, bool) {
+	if ev.Exp > 0 && ev.Exp < nowMs {
+		return StoredEvent{}, false
+	}
+	if f.isFastOutpointSpent(ev.Outpoint) {
+		return StoredEvent{}, false
+	}
+	matchedTopic := storedEventMatchesTopicFilter(ev, wantTopic)
+	if len(wantTopic) > 0 && matchedTopic == "" {
+		return StoredEvent{}, false
+	}
+	if matchedTopic != "" {
+		ev.Topic = matchedTopic
+	}
+	if ev.TxID != "" {
+		if raw, gErr := f.db.Get([]byte("hb:beef:" + ev.TxID)); gErr == nil && len(raw) > 0 {
+			ev.BEEF = raw
+		}
+	}
+	return ev, true
+}
+
+func (f *fastEventStore) isFastOutpointSpent(outpoint string) bool {
+	opRaw, oErr := f.db.Get([]byte("hb:op:" + outpoint))
+	if oErr != nil || len(opRaw) == 0 {
+		return false
+	}
+	var orec fastHubOutpointRec
+	return json.Unmarshal(opRaw, &orec) == nil && orec.Spent
 }

@@ -220,6 +220,57 @@ type StreamCapsuleWriter struct {
 	hdrDone   bool
 }
 
+func initAEADCapsuleWriter(w io.Writer, opts CapsuleEncodeOpts) (*aeadChunkWriter, error) {
+	if _, err := w.Write([]byte{CapsuleModeAEAD}); err != nil {
+		return nil, err
+	}
+	var dek [32]byte
+	if _, err := crand.Read(dek[:]); err != nil {
+		return nil, err
+	}
+	defer func() {
+		for i := range dek {
+			dek[i] = 0
+		}
+	}()
+	var salt [4]byte
+	if _, err := crand.Read(salt[:]); err != nil {
+		return nil, err
+	}
+	wrappedDEK, recPub, err := opts.WrapDEK(dek[:])
+	if err != nil {
+		return nil, fmt.Errorf("memrepo: wrap capsule DEK: %w", err)
+	}
+	if recPub == "" {
+		recPub = opts.RecipientPub
+	}
+	hdr := CapsuleEnvelopeHeader{
+		Version:      1,
+		KDF:          "BRC-42/ECDH",
+		Cipher:       "AES-256-GCM",
+		Compression:  "zstd",
+		Salt:         salt[:],
+		WrappedDEK:   wrappedDEK,
+		RecipientPub: recPub,
+	}
+	hdrBytes, err := encodeEnvelopeHeaderCBOR(hdr)
+	if err != nil {
+		return nil, err
+	}
+	if len(hdrBytes) > maxEnvelopeHeaderBytes {
+		return nil, errors.New("memrepo: envelope header exceeds max size")
+	}
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(hdrBytes)))
+	if _, err := w.Write(lenBuf[:]); err != nil {
+		return nil, err
+	}
+	if _, err := w.Write(hdrBytes); err != nil {
+		return nil, err
+	}
+	return newAEADChunkWriter(w, dek[:], salt, hdrBytes)
+}
+
 // NewCapsuleWriter opens a streaming .nkt writer on w (mode 0x00 plaintext zstd, or mode 0x01 outer AEAD).
 func NewCapsuleWriter(w io.Writer, opts CapsuleEncodeOpts) (*StreamCapsuleWriter, error) {
 	if w == nil {
@@ -228,65 +279,17 @@ func NewCapsuleWriter(w io.Writer, opts CapsuleEncodeOpts) (*StreamCapsuleWriter
 	if _, err := w.Write([]byte(CapsuleMagicHeader)); err != nil {
 		return nil, err
 	}
-	var zDst io.Writer = w
+	zDst := w
 	var aeadW *aeadChunkWriter
 	if opts.WrapDEK != nil {
-		if _, err := w.Write([]byte{CapsuleModeAEAD}); err != nil {
-			return nil, err
-		}
-		var dek [32]byte
-		if _, err := crand.Read(dek[:]); err != nil {
-			return nil, err
-		}
-		defer func() {
-			for i := range dek {
-				dek[i] = 0
-			}
-		}()
-		var salt [4]byte
-		if _, err := crand.Read(salt[:]); err != nil {
-			return nil, err
-		}
-		wrappedDEK, recPub, err := opts.WrapDEK(dek[:])
-		if err != nil {
-			return nil, fmt.Errorf("memrepo: wrap capsule DEK: %w", err)
-		}
-		if recPub == "" {
-			recPub = opts.RecipientPub
-		}
-		hdr := CapsuleEnvelopeHeader{
-			Version:      1,
-			KDF:          "BRC-42/ECDH",
-			Cipher:       "AES-256-GCM",
-			Compression:  "zstd",
-			Salt:         salt[:],
-			WrappedDEK:   wrappedDEK,
-			RecipientPub: recPub,
-		}
-		hdrBytes, err := encodeEnvelopeHeaderCBOR(hdr)
-		if err != nil {
-			return nil, err
-		}
-		if len(hdrBytes) > maxEnvelopeHeaderBytes {
-			return nil, errors.New("memrepo: envelope header exceeds max size")
-		}
-		var lenBuf [4]byte
-		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(hdrBytes)))
-		if _, err := w.Write(lenBuf[:]); err != nil {
-			return nil, err
-		}
-		if _, err := w.Write(hdrBytes); err != nil {
-			return nil, err
-		}
-		aeadW, err = newAEADChunkWriter(w, dek[:], salt, hdrBytes)
+		var err error
+		aeadW, err = initAEADCapsuleWriter(w, opts)
 		if err != nil {
 			return nil, err
 		}
 		zDst = aeadW
-	} else {
-		if _, err := w.Write([]byte{CapsuleModePlainZstd}); err != nil {
-			return nil, err
-		}
+	} else if _, err := w.Write([]byte{CapsuleModePlainZstd}); err != nil {
+		return nil, err
 	}
 
 	zenc, err := zstd.NewWriter(zDst, zstd.WithEncoderLevel(zstd.SpeedFastest))

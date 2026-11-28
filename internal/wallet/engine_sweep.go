@@ -25,6 +25,23 @@ import (
 // High-Level Transfer Operators: Sweep
 // -----------------------------------------------------------------------------
 
+type sweepChunkOutcome struct {
+	txid       string
+	beef       []byte
+	parsed     *transaction.Transaction
+	sweptSats  uint64
+	feeSats    uint64
+	inputsUsed int
+}
+
+type sweepSession struct {
+	args       SweepArgs
+	recipPub   *ec.PublicKey
+	staticLock *script.Script
+	desc       string
+	maxPerTx   int
+}
+
 // Sweep sweeps 100% of spendable funds across ALL spending baskets (default, reserve, fuel, and
 // nektar funding) to a P2PKH address or BRC-100 identity public key (BRC-29) via go-wallet-toolbox.
 func (e *Engine) Sweep(ctx context.Context, args SweepArgs) (*SweepResult, error) {
@@ -36,12 +53,63 @@ func (e *Engine) Sweep(ctx context.Context, args SweepArgs) (*SweepResult, error
 		maxPerTx = DefaultSweepChunkInputs
 	}
 
-	// Collect all unspent spendable outputs across default, reserve, fuel, and funding baskets.
-	allOuts, err := e.listUnreservedSpendableOutputs(ctx)
+	defaultCount, explicit, totalAvail, err := e.collectSweepCandidates(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if defaultCount == 0 && len(explicit) == 0 {
+		return nil, ErrInsufficient
+	}
+	if e.cfg.SpendGuardCheck != nil && !args.OverrideGuard {
+		estFee := e.estimateFeeSats(ctx, defaultCount+len(explicit), 1)
+		if err := e.cfg.SpendGuardCheck(estFee, totalAvail); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrSpendRejected, err)
+		}
+	}
+	if args.OverrideGuard {
+		ctx = WithOverrideGuard(ctx)
+	} else {
+		ctx = withSweepAllExternalSpend(ctx)
+	}
 
+	recipPub, staticLock, err := e.resolveSweepDestination(args)
+	if err != nil {
+		return nil, err
+	}
+	sess := &sweepSession{
+		args:       args,
+		recipPub:   recipPub,
+		staticLock: staticLock,
+		desc:       ensureDesc(args.Description, "nektar wallet sweep"),
+		maxPerTx:   maxPerTx,
+	}
+	out := &SweepResult{}
+	if recipPub != nil {
+		out.SenderIdentityKey = e.IdentityPubHex()
+	}
+
+	// Step 1: Sweep all explicit non-default outputs (fuel, reserve, nektar funding) in chunks!
+	// On the final chunk, if defaultCount > 0 and chunk + defaultCount <= maxPerTx, we include
+	// SweepMaxSatoshis so go-wallet-toolbox sweeps "default" into the exact same single tx!
+	defaultSwept, err := e.sweepExplicitChunks(ctx, sess, explicit, defaultCount, out)
+	if err != nil {
+		return out, err
+	}
+
+	// Step 2: Sweep remaining "default" basket via go-wallet-toolbox's native SweepMaxSatoshis!
+	if defaultCount > 0 && !defaultSwept {
+		if err := e.sweepDefaultBasket(ctx, sess, out); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+func (e *Engine) collectSweepCandidates(ctx context.Context) (int, []*entity.Output, uint64, error) {
+	allOuts, err := e.listUnreservedSpendableOutputs(ctx)
+	if err != nil {
+		return 0, nil, 0, err
+	}
 	var defaultCount int
 	var explicit []*entity.Output
 	var totalAvail uint64
@@ -60,222 +128,208 @@ func (e *Engine) Sweep(ctx context.Context, args SweepArgs) (*SweepResult, error
 			explicit = append(explicit, o)
 		}
 	}
-	if defaultCount == 0 && len(explicit) == 0 {
-		return nil, ErrInsufficient
-	}
+	return defaultCount, explicit, totalAvail, nil
+}
 
-	if e.cfg.SpendGuardCheck != nil && !args.OverrideGuard {
-		estFee := e.estimateFeeSats(ctx, defaultCount+len(explicit), 1)
-		if err := e.cfg.SpendGuardCheck(estFee, totalAvail); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrSpendRejected, err)
-		}
-	}
-	if args.OverrideGuard {
-		ctx = WithOverrideGuard(ctx)
-	} else {
-		ctx = withSweepAllExternalSpend(ctx)
-	}
-
-	var recipPub *ec.PublicKey
-	var staticLock *script.Script
+func (e *Engine) resolveSweepDestination(args SweepArgs) (*ec.PublicKey, *script.Script, error) {
 	if args.ToAddress != "" {
 		addr, aErr := script.NewAddressFromString(strings.TrimSpace(args.ToAddress))
 		if aErr != nil {
-			return nil, fmt.Errorf("%w: invalid address %q: %v", ErrInvalidArgs, args.ToAddress, aErr)
+			return nil, nil, fmt.Errorf("%w: invalid address %q: %w", ErrInvalidArgs, args.ToAddress, aErr)
 		}
-		staticLock, err = p2pkh.Lock(addr)
+		staticLock, err := p2pkh.Lock(addr)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		return nil, staticLock, nil
+	}
+	recipPub, err := guard.ParsePubKeyHex(strings.TrimSpace(args.ToIdentityKey))
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: invalid toIdentityKey: %w", ErrInvalidArgs, err)
+	}
+	return recipPub, nil, nil
+}
+
+func (e *Engine) makeSweepDestLock(sess *sweepSession) (*script.Script, string, string, error) {
+	if sess.staticLock != nil {
+		return sess.staticLock, "", "", nil
+	}
+	var preRaw, sufRaw [16]byte
+	if _, err := rand.Read(preRaw[:]); err != nil {
+		return nil, "", "", fmt.Errorf("wallet: crypto/rand failed: %w", err)
+	}
+	if _, err := rand.Read(sufRaw[:]); err != nil {
+		return nil, "", "", fmt.Errorf("wallet: crypto/rand failed: %w", err)
+	}
+	preB64 := base64.StdEncoding.EncodeToString(preRaw[:])
+	sufB64 := base64.StdEncoding.EncodeToString(sufRaw[:])
+	keyID := brc29.KeyID{
+		DerivationPrefix: preB64,
+		DerivationSuffix: sufB64,
+	}
+	var (
+		ls  *script.Script
+		err error
+	)
+	if !e.cfg.Mainnet {
+		ls, err = brc29.LockForCounterparty(e.rootKey, keyID, sess.recipPub, brc29.WithTestNet())
 	} else {
-		recipPub, err = guard.ParsePubKeyHex(strings.TrimSpace(args.ToIdentityKey))
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid toIdentityKey: %v", ErrInvalidArgs, err)
+		ls, err = brc29.LockForCounterparty(e.rootKey, keyID, sess.recipPub)
+	}
+	return ls, preB64, sufB64, err
+}
+
+func (e *Engine) journalPendingSweep(ctx context.Context, sess *sweepSession, lockScript *script.Script, preB64, sufB64 string) (int64, error) {
+	if preB64 == "" {
+		return 0, nil
+	}
+	pendingID, err := e.SavePendingBRC29(ctx, PendingBRC29Record{
+		Direction:        "sweep",
+		WireURL:          sess.args.WireURL,
+		CounterpartyPub:  strings.TrimSpace(sess.args.ToIdentityKey),
+		DerivationPrefix: preB64,
+		DerivationSuffix: sufB64,
+		LockingScriptHex: hex.EncodeToString(*lockScript),
+	})
+	if err != nil {
+		return 0, fmt.Errorf("wallet: journal pending BRC-29 sweep: %w", err)
+	}
+	return pendingID, nil
+}
+
+func (e *Engine) cleanupPendingSweepOnErr(ctx context.Context, pendingID int64, err error) {
+	if pendingID > 0 && isDefinitePreBroadcastSweepErr(err) {
+		if dErr := e.DeletePendingBRC29(ctx, pendingID); dErr != nil {
+			e.logf("wallet: sweep delete pending BRC-29 %d: %v", pendingID, dErr)
 		}
 	}
+}
 
-	makeDestLock := func() (*script.Script, string, string, error) {
-		if staticLock != nil {
-			return staticLock, "", "", nil
-		}
-		var preRaw, sufRaw [16]byte
-		if _, err := rand.Read(preRaw[:]); err != nil {
-			return nil, "", "", fmt.Errorf("wallet: crypto/rand failed: %w", err)
-		}
-		if _, err := rand.Read(sufRaw[:]); err != nil {
-			return nil, "", "", fmt.Errorf("wallet: crypto/rand failed: %w", err)
-		}
-		preB64 := base64.StdEncoding.EncodeToString(preRaw[:])
-		sufB64 := base64.StdEncoding.EncodeToString(sufRaw[:])
-		var ls *script.Script
-		if !e.cfg.Mainnet {
-			ls, err = brc29.LockForCounterparty(e.rootKey, brc29.KeyID{
-				DerivationPrefix: preB64,
-				DerivationSuffix: sufB64,
-			}, recipPub, brc29.WithTestNet())
-		} else {
-			ls, err = brc29.LockForCounterparty(e.rootKey, brc29.KeyID{
-				DerivationPrefix: preB64,
-				DerivationSuffix: sufB64,
-			}, recipPub)
-		}
-		return ls, preB64, sufB64, err
-	}
-
-	desc := ensureDesc(args.Description, "nektar wallet sweep")
-	out := &SweepResult{}
-	if recipPub != nil {
-		out.SenderIdentityKey = e.IdentityPubHex()
-	}
-
-	// Step 1: Sweep all explicit non-default outputs (fuel, reserve, nektar funding) in chunks!
-	// On the final chunk, if defaultCount > 0 and chunk + defaultCount <= maxPerTx, we include
-	// SweepMaxSatoshis so go-wallet-toolbox sweeps "default" into the exact same single tx!
+func (e *Engine) sweepExplicitChunks(ctx context.Context, sess *sweepSession, explicit []*entity.Output, defaultCount int, out *SweepResult) (bool, error) {
 	defaultSwept := false
-	for start := 0; start < len(explicit); start += maxPerTx {
-		if start > 0 && !args.OverrideGuard && e.fuel != nil {
+	for start := 0; start < len(explicit); start += sess.maxPerTx {
+		if start > 0 && !sess.args.OverrideGuard && e.fuel != nil {
 			if err := e.fuel.waitSpendGuardInterval(ctx); err != nil {
-				return out, err
+				return defaultSwept, err
 			}
 		}
-		end := min(start+maxPerTx, len(explicit))
+		end := min(start+sess.maxPerTx, len(explicit))
 		chunk := explicit[start:end]
-		isLast := end == len(explicit)
-		includeDefault := isLast && defaultCount > 0 && len(chunk)+defaultCount <= maxPerTx
+		includeDefault := end == len(explicit) && defaultCount > 0 && len(chunk)+defaultCount <= sess.maxPerTx
 
-		lockScript, preB64, sufB64, lErr := makeDestLock()
-		if lErr != nil {
-			return out, lErr
+		lockScript, preB64, sufB64, err := e.makeSweepDestLock(sess)
+		if err != nil {
+			return defaultSwept, err
 		}
-		var pendingID int64
-		if preB64 != "" {
-			var pErr error
-			pendingID, pErr = e.SavePendingBRC29(ctx, PendingBRC29Record{
-				Direction:        "sweep",
-				WireURL:          args.WireURL,
-				CounterpartyPub:  strings.TrimSpace(args.ToIdentityKey),
-				DerivationPrefix: preB64,
-				DerivationSuffix: sufB64,
-				LockingScriptHex: hex.EncodeToString(*lockScript),
-			})
-			if pErr != nil {
-				return out, fmt.Errorf("wallet: journal pending BRC-29 sweep: %w", pErr)
-			}
+		pendingID, err := e.journalPendingSweep(ctx, sess, lockScript, preB64, sufB64)
+		if err != nil {
+			return defaultSwept, err
 		}
-		txid, beef, parsed, sweptSats, feeSats, inputsUsed, sErr := e.sweepExplicitChunk(ctx, chunk, includeDefault, lockScript, desc)
-		if sErr != nil && len(chunk) > 1 {
-			if healthy, pruned := e.filterVerifiedUnspentOutputs(ctx, chunk); pruned > 0 && len(healthy) > 0 {
-				txid, beef, parsed, sweptSats, feeSats, inputsUsed, sErr = e.sweepExplicitChunk(ctx, healthy, includeDefault, lockScript, desc)
-			}
-		}
+		res, sErr := e.sweepExplicitChunkWithRetry(ctx, chunk, includeDefault, lockScript, sess.desc)
 		if sErr != nil {
-			if pendingID > 0 && isDefinitePreBroadcastSweepErr(sErr) {
-				if dErr := e.DeletePendingBRC29(ctx, pendingID); dErr != nil {
-					e.logf("wallet: sweep delete pending BRC-29 %d: %v", pendingID, dErr)
-				}
-			}
-			return out, sErr
+			e.cleanupPendingSweepOnErr(ctx, pendingID, sErr)
+			return defaultSwept, sErr
 		}
 		if includeDefault {
 			defaultSwept = true
 		}
-		e.appendSweepChunkResult(out, txid, beef, parsed, sweptSats, feeSats, inputsUsed, lockScript, preB64, sufB64)
-		if pendingID > 0 {
-			outIdx := out.OutputIndices[len(out.OutputIndices)-1]
-			if uErr := e.UpdatePendingBRC29Tx(ctx, pendingID, txid, outIdx, beef, sweptSats); uErr != nil {
-				e.logf("wallet: sweep update pending BRC-29 %d (%s): %v", pendingID, txid, uErr)
-			}
+		e.appendSweepChunkResult(out, res, lockScript, preB64, sufB64)
+		e.updatePendingSweepTx(ctx, pendingID, out, res)
+	}
+	return defaultSwept, nil
+}
+
+func (e *Engine) sweepExplicitChunkWithRetry(ctx context.Context, chunk []*entity.Output, includeDefault bool, lockScript *script.Script, desc string) (*sweepChunkOutcome, error) {
+	res, err := e.sweepExplicitChunk(ctx, chunk, includeDefault, lockScript, desc)
+	if err == nil || len(chunk) <= 1 {
+		return res, err
+	}
+	if healthy, pruned := e.filterVerifiedUnspentOutputs(ctx, chunk); pruned > 0 && len(healthy) > 0 {
+		return e.sweepExplicitChunk(ctx, healthy, includeDefault, lockScript, desc)
+	}
+	return res, err
+}
+
+func (e *Engine) sweepDefaultBasket(ctx context.Context, sess *sweepSession, out *SweepResult) error {
+	if len(out.TxIDs) > 0 && !sess.args.OverrideGuard && e.fuel != nil {
+		if err := e.fuel.waitSpendGuardInterval(ctx); err != nil {
+			return err
 		}
 	}
-
-	// Step 2: Sweep remaining "default" basket via go-wallet-toolbox's native SweepMaxSatoshis!
-	if defaultCount > 0 && !defaultSwept {
-		if len(out.TxIDs) > 0 && !args.OverrideGuard && e.fuel != nil {
-			if err := e.fuel.waitSpendGuardInterval(ctx); err != nil {
-				return out, err
-			}
-		}
-		lockScript, preB64, sufB64, lErr := makeDestLock()
-		if lErr != nil {
-			return out, lErr
-		}
-		var pendingID int64
-		if preB64 != "" {
-			var pErr error
-			pendingID, pErr = e.SavePendingBRC29(ctx, PendingBRC29Record{
-				Direction:        "sweep",
-				WireURL:          args.WireURL,
-				CounterpartyPub:  strings.TrimSpace(args.ToIdentityKey),
-				DerivationPrefix: preB64,
-				DerivationSuffix: sufB64,
-				LockingScriptHex: hex.EncodeToString(*lockScript),
-			})
-			if pErr != nil {
-				return out, fmt.Errorf("wallet: journal pending BRC-29 sweep: %w", pErr)
-			}
-		}
-		acceptDelayed := false
-		randomize := false
-		caRes, cErr := e.callTBCreateAction(ctx, sdkwallet.CreateActionArgs{
-			Description: desc,
-			Labels:      []string{"nektar", "sweep"},
-			Outputs: []sdkwallet.CreateActionOutput{{
-				LockingScript:     *lockScript,
-				Satoshis:          primitives.SweepMaxSatoshis,
-				OutputDescription: desc,
-			}},
-			Options: &sdkwallet.CreateActionOptions{
-				AcceptDelayedBroadcast: &acceptDelayed,
-				RandomizeOutputs:       &randomize,
-			},
-		}, e.cfg.Originator)
-		if cErr != nil {
-			if pendingID > 0 && isDefinitePreBroadcastSweepErr(cErr) {
-				if dErr := e.DeletePendingBRC29(ctx, pendingID); dErr != nil {
-					e.logf("wallet: sweep delete pending BRC-29 %d: %v", pendingID, dErr)
-				}
-			}
-			return out, fmt.Errorf("wallet: sweep default basket: %w", cErr)
-		}
-		txid := caRes.Txid.String()
-		var parsed *transaction.Transaction
-		if len(caRes.Tx) > 0 {
-			_, parsed, _, _ = guard.ParseBEEF(caRes.Tx, guard.DefaultBound)
-		}
-		if parsed == nil {
-			parsed, _ = e.LoadParsedTx(ctx, txid)
-		}
-		var sweptSats, feeSats uint64
-		var inputsUsed int
-		if parsed != nil {
-			inputsUsed = len(parsed.Inputs)
-			feeSats = ComputeTxFee(parsed)
-			for _, o := range parsed.Outputs {
-				if o.LockingScript != nil && string(*o.LockingScript) == string(*lockScript) {
-					sweptSats += o.Satoshis
-				}
-			}
-			e.txCache.Put(txid, parsed)
-		}
-		e.appendSweepChunkResult(out, txid, caRes.Tx, parsed, sweptSats, feeSats, inputsUsed, lockScript, preB64, sufB64)
-		if pendingID > 0 {
-			outIdx := out.OutputIndices[len(out.OutputIndices)-1]
-			if uErr := e.UpdatePendingBRC29Tx(ctx, pendingID, txid, outIdx, caRes.Tx, sweptSats); uErr != nil {
-				e.logf("wallet: sweep update pending BRC-29 %d (%s): %v", pendingID, txid, uErr)
-			}
-		}
+	lockScript, preB64, sufB64, err := e.makeSweepDestLock(sess)
+	if err != nil {
+		return err
 	}
+	pendingID, err := e.journalPendingSweep(ctx, sess, lockScript, preB64, sufB64)
+	if err != nil {
+		return err
+	}
+	acceptDelayed := false
+	randomize := false
+	caRes, cErr := e.callTBCreateAction(ctx, sdkwallet.CreateActionArgs{
+		Description: sess.desc,
+		Labels:      []string{"nektar", "sweep"},
+		Outputs: []sdkwallet.CreateActionOutput{{
+			LockingScript:     *lockScript,
+			Satoshis:          primitives.SweepMaxSatoshis,
+			OutputDescription: sess.desc,
+		}},
+		Options: &sdkwallet.CreateActionOptions{
+			AcceptDelayedBroadcast: &acceptDelayed,
+			RandomizeOutputs:       &randomize,
+		},
+	}, e.cfg.Originator)
+	if cErr != nil {
+		e.cleanupPendingSweepOnErr(ctx, pendingID, cErr)
+		return fmt.Errorf("wallet: sweep default basket: %w", cErr)
+	}
+	res := e.summarizeSweepOutcome(ctx, caRes.Txid.String(), caRes.Tx, lockScript)
+	e.appendSweepChunkResult(out, res, lockScript, preB64, sufB64)
+	e.updatePendingSweepTx(ctx, pendingID, out, res)
+	return nil
+}
 
-	return out, nil
+func (e *Engine) updatePendingSweepTx(ctx context.Context, pendingID int64, out *SweepResult, res *sweepChunkOutcome) {
+	if pendingID <= 0 {
+		return
+	}
+	outIdx := out.OutputIndices[len(out.OutputIndices)-1]
+	if uErr := e.UpdatePendingBRC29Tx(ctx, pendingID, res.txid, outIdx, res.beef, res.sweptSats); uErr != nil {
+		e.logf("wallet: sweep update pending BRC-29 %d (%s): %v", pendingID, res.txid, uErr)
+	}
+}
+
+func (e *Engine) summarizeSweepOutcome(ctx context.Context, txid string, beef []byte, destLock *script.Script) *sweepChunkOutcome {
+	var parsed *transaction.Transaction
+	if len(beef) > 0 {
+		_, parsed, _, _ = guard.ParseBEEF(beef, guard.DefaultBound)
+	}
+	if parsed == nil {
+		parsed, _ = e.LoadParsedTx(ctx, txid)
+	}
+	out := &sweepChunkOutcome{
+		txid:   txid,
+		beef:   beef,
+		parsed: parsed,
+	}
+	if parsed != nil {
+		out.inputsUsed = len(parsed.Inputs)
+		out.feeSats = ComputeTxFee(parsed)
+		for _, o := range parsed.Outputs {
+			if o.LockingScript != nil && string(*o.LockingScript) == string(*destLock) {
+				out.sweptSats += o.Satoshis
+			}
+		}
+		e.txCache.Put(txid, parsed)
+	}
+	return out
 }
 
 func isDefinitePreBroadcastSweepErr(err error) bool {
 	return errors.Is(err, ErrSpendRejected) || errors.Is(err, ErrInsufficient) || errors.Is(err, ErrInvalidArgs) || errors.Is(err, ErrDepthExceeded)
 }
 
-func (e *Engine) sweepExplicitChunk(ctx context.Context, chunk []*entity.Output, includeDefault bool, destLock *script.Script, desc string) (
-	txid string, beef []byte, parsed *transaction.Transaction, sweptSats, feeSats uint64, inputsUsed int, err error,
-) {
+func (e *Engine) sweepExplicitChunk(ctx context.Context, chunk []*entity.Output, includeDefault bool, destLock *script.Script, desc string) (*sweepChunkOutcome, error) {
 	combinedBeef := transaction.NewBeef()
 	inputs := make([]sdkwallet.CreateActionInput, 0, len(chunk))
 	seenTx := make(map[string]bool)
@@ -285,13 +339,13 @@ func (e *Engine) sweepExplicitChunk(ctx context.Context, chunk []*entity.Output,
 		id := *o.TxID
 		if !seenTx[id] {
 			if mErr := e.mergeTxIntoBeef(ctx, combinedBeef, id); mErr != nil {
-				return "", nil, nil, 0, 0, 0, fmt.Errorf("wallet: sweep load parent %s: %w", id, mErr)
+				return nil, fmt.Errorf("wallet: sweep load parent %s: %w", id, mErr)
 			}
 			seenTx[id] = true
 		}
 		h, hErr := chainhash.NewHashFromHex(id)
 		if hErr != nil {
-			return "", nil, nil, 0, 0, 0, hErr
+			return nil, hErr
 		}
 		chunkSum += uint64(o.Satoshis)
 		seqFinal := uint32(0xffffffff)
@@ -304,7 +358,7 @@ func (e *Engine) sweepExplicitChunk(ctx context.Context, chunk []*entity.Output,
 	}
 	inputBeefBytes, err := combinedBeef.Bytes()
 	if err != nil {
-		return "", nil, nil, 0, 0, 0, err
+		return nil, err
 	}
 
 	outSats := uint64(primitives.SweepMaxSatoshis)
@@ -312,7 +366,7 @@ func (e *Engine) sweepExplicitChunk(ctx context.Context, chunk []*entity.Output,
 		// Compute exact fee for this pure explicit-input chunk so zero funds are drawn from "default".
 		estFee := e.estimateFeeSats(ctx, len(inputs), 1)
 		if chunkSum <= estFee {
-			return "", nil, nil, 0, 0, 0, ErrInsufficient
+			return nil, ErrInsufficient
 		}
 		outSats = chunkSum - estFee
 	}
@@ -335,67 +389,31 @@ func (e *Engine) sweepExplicitChunk(ctx context.Context, chunk []*entity.Output,
 			AcceptDelayedBroadcast: &acceptDelayed,
 			RandomizeOutputs:       &randomize,
 		},
-	}, ctx, func(tx *transaction.Transaction) (map[uint32]sdkwallet.SignActionSpend, error) {
-		spends := make(map[uint32]sdkwallet.SignActionSpend, len(chunk))
-		for idx, o := range chunk {
-			vin := uint32(idx)
-			unlocker, uErr := e.unlockerForEntity(o)
-			if uErr != nil {
-				return nil, fmt.Errorf("wallet: sweep unlocker input %d: %w", vin, uErr)
-			}
-			us, sErr := unlocker.Sign(tx, vin)
-			if sErr != nil {
-				return nil, fmt.Errorf("wallet: sweep sign input %d: %w", vin, sErr)
-			}
-			seqFinal := uint32(0xffffffff)
-			spends[vin] = sdkwallet.SignActionSpend{
-				UnlockingScript: *us,
-				SequenceNumber:  &seqFinal,
-			}
-		}
-		return spends, nil
+	}, false, func(tx *transaction.Transaction) (map[uint32]sdkwallet.SignActionSpend, error) {
+		return e.signEntityOutputs(tx, chunk)
 	}, acceptDelayed, true)
 	if err != nil {
-		return "", nil, nil, 0, 0, 0, fmt.Errorf("wallet: sweep explicit chunk: %w", err)
+		return nil, fmt.Errorf("wallet: sweep explicit chunk: %w", err)
 	}
-
-	txid = signed.Txid.String()
-	beef = signed.Tx
-	if len(beef) > 0 {
-		_, parsed, _, _ = guard.ParseBEEF(beef, guard.DefaultBound)
-	}
-	if parsed == nil {
-		parsed, _ = e.LoadParsedTx(ctx, txid)
-	}
-	if parsed != nil {
-		inputsUsed = len(parsed.Inputs)
-		feeSats = ComputeTxFee(parsed)
-		for _, o := range parsed.Outputs {
-			if o.LockingScript != nil && string(*o.LockingScript) == string(*destLock) {
-				sweptSats += o.Satoshis
-			}
-		}
-		e.txCache.Put(txid, parsed)
-	}
-	return txid, beef, parsed, sweptSats, feeSats, inputsUsed, nil
+	return e.summarizeSweepOutcome(ctx, signed.Txid.String(), signed.Tx, destLock), nil
 }
 
-func (e *Engine) appendSweepChunkResult(out *SweepResult, txid string, beef []byte, parsed *transaction.Transaction, sweptSats, feeSats uint64, inputsUsed int, destLock *script.Script, preB64, sufB64 string) {
+func (e *Engine) appendSweepChunkResult(out *SweepResult, res *sweepChunkOutcome, destLock *script.Script, preB64, sufB64 string) {
 	outIdx := uint32(0)
-	if parsed != nil {
-		for i, o := range parsed.Outputs {
+	if res.parsed != nil {
+		for i, o := range res.parsed.Outputs {
 			if o.LockingScript != nil && string(*o.LockingScript) == string(*destLock) {
 				outIdx = uint32(i)
 				break
 			}
 		}
 	}
-	out.TxIDs = append(out.TxIDs, txid)
-	out.SweptSats += sweptSats
-	out.TotalFeeSats += feeSats
-	out.InputsSwept += inputsUsed
-	out.BEEFs = append(out.BEEFs, beef)
-	out.Txs = append(out.Txs, parsed)
+	out.TxIDs = append(out.TxIDs, res.txid)
+	out.SweptSats += res.sweptSats
+	out.TotalFeeSats += res.feeSats
+	out.InputsSwept += res.inputsUsed
+	out.BEEFs = append(out.BEEFs, res.beef)
+	out.Txs = append(out.Txs, res.parsed)
 	out.OutputIndices = append(out.OutputIndices, outIdx)
 	if preB64 != "" {
 		if out.DerivationPrefix == "" {
@@ -403,7 +421,7 @@ func (e *Engine) appendSweepChunkResult(out *SweepResult, txid string, beef []by
 			out.DerivationSuffix = sufB64
 		}
 		out.Remittances = append(out.Remittances, PaymentRemittance{
-			TxID:              txid,
+			TxID:              res.txid,
 			OutputIndex:       outIdx,
 			DerivationPrefix:  preB64,
 			DerivationSuffix:  sufB64,

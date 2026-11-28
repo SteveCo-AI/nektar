@@ -66,6 +66,7 @@ func (c *PortFeeCollector) VerifyPaymentBEEF(ctx context.Context, rawBeef []byte
 	return chain.VerifyCounterpartyPaymentBEEF(ctx, rawBeef, c.port.Tracker(), opts)
 }
 
+//nolint:revive // implements FeeCollector interface matching chain.Port.InternalizeBRC29
 func (c *PortFeeCollector) InternalizeBRC29(ctx context.Context, rawBeef []byte, outputIndex uint32, prefixB64, suffixB64, senderPub, description string, labels []string) (uint64, error) {
 	return c.port.InternalizeBRC29(ctx, rawBeef, outputIndex, prefixB64, suffixB64, senderPub, description, labels)
 }

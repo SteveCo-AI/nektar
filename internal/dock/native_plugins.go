@@ -252,128 +252,13 @@ func wireOpenClawConfig(cfgPath, pluginDir, liveURL string, dry, uninstall bool)
 		}
 		plugins = make(map[string]any)
 	}
-	slots, _ := plugins["slots"].(map[string]any)
-	entries, _ := plugins["entries"].(map[string]any)
-	loadObj, _ := plugins["load"].(map[string]any)
 
 	if uninstall {
-		if slots != nil && slots["memory"] == "nektar-memory" {
-			delete(slots, "memory")
-			if len(slots) > 0 {
-				plugins["slots"] = slots
-			} else {
-				delete(plugins, "slots")
-			}
-		}
-		if entries != nil {
-			delete(entries, "nektar-memory")
-			if len(entries) > 0 {
-				plugins["entries"] = entries
-			} else {
-				delete(plugins, "entries")
-			}
-		}
-		if allow, ok := plugins["allow"].([]any); ok {
-			var filtered []any
-			for _, v := range allow {
-				if s, _ := v.(string); s != "nektar-memory" {
-					filtered = append(filtered, v)
-				}
-			}
-			if len(filtered) > 0 {
-				plugins["allow"] = filtered
-			} else {
-				delete(plugins, "allow")
-			}
-		}
-		if loadObj != nil {
-			if paths, ok := loadObj["paths"].([]any); ok {
-				var filtered []any
-				for _, v := range paths {
-					if s, _ := v.(string); !strings.EqualFold(filepath.Clean(s), filepath.Clean(pluginDir)) {
-						filtered = append(filtered, v)
-					}
-				}
-				if len(filtered) > 0 {
-					loadObj["paths"] = filtered
-					plugins["load"] = loadObj
-				} else {
-					delete(loadObj, "paths")
-					if len(loadObj) > 0 {
-						plugins["load"] = loadObj
-					} else {
-						delete(plugins, "load")
-					}
-				}
-			}
-		}
-		root["plugins"] = plugins
+		uninstallOpenClawPlugins(plugins, pluginDir)
 	} else {
-		if slots == nil {
-			slots = make(map[string]any)
-		}
-		slots["memory"] = "nektar-memory"
-		plugins["slots"] = slots
-
-		var allow []any
-		if existing, ok := plugins["allow"].([]any); ok {
-			allow = existing
-		}
-		hasAllow := false
-		for _, v := range allow {
-			if s, _ := v.(string); s == "nektar-memory" {
-				hasAllow = true
-				break
-			}
-		}
-		if !hasAllow {
-			allow = append(allow, "nektar-memory")
-		}
-		plugins["allow"] = allow
-
-		if loadObj == nil {
-			loadObj = make(map[string]any)
-		}
-		var paths []any
-		if existing, ok := loadObj["paths"].([]any); ok {
-			paths = existing
-		}
-		hasPath := false
-		for _, v := range paths {
-			if s, _ := v.(string); strings.EqualFold(filepath.Clean(s), filepath.Clean(pluginDir)) {
-				hasPath = true
-				break
-			}
-		}
-		if !hasPath {
-			paths = append(paths, pluginDir)
-		}
-		loadObj["paths"] = paths
-		plugins["load"] = loadObj
-
-		if entries == nil {
-			entries = make(map[string]any)
-		}
-		pluginCfg := map[string]any{
-			"autoRecall":     true,
-			"verifyReceipts": true,
-		}
-		// Omit static loopback URL so OpenClaw dynamically discovers active-daemon.json + authToken
-		// across daemon restarts, port changes, and token rotations. Only pin remote non-loopback URLs.
-		if !isLoopbackURL(liveURL) {
-			pluginCfg["url"] = liveURL
-		}
-		entries["nektar-memory"] = map[string]any{
-			"enabled": true,
-			"config":  pluginCfg,
-			"hooks": map[string]any{
-				"allowPromptInjection":    true,
-				"allowConversationAccess": true,
-			},
-		}
-		plugins["entries"] = entries
-		root["plugins"] = plugins
+		installOpenClawPlugins(plugins, pluginDir, liveURL)
 	}
+	root["plugins"] = plugins
 
 	out, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
@@ -387,6 +272,110 @@ func wireOpenClawConfig(cfgPath, pluginDir, liveURL string, dry, uninstall bool)
 		return true, nil
 	}
 	return true, writeFileAtomic(cfgPath, out, 0o600)
+}
+
+func uninstallOpenClawPlugins(plugins map[string]any, pluginDir string) {
+	if slots, _ := plugins["slots"].(map[string]any); slots != nil && slots["memory"] == "nektar-memory" {
+		delete(slots, "memory")
+		setOrDeleteMapKey(plugins, "slots", slots)
+	}
+	if entries, _ := plugins["entries"].(map[string]any); entries != nil {
+		delete(entries, "nektar-memory")
+		setOrDeleteMapKey(plugins, "entries", entries)
+	}
+	if allow, ok := plugins["allow"].([]any); ok {
+		filtered := filterAnySlice(allow, func(s string) bool { return s != "nektar-memory" })
+		setOrDeleteSliceKey(plugins, "allow", filtered)
+	}
+	if loadObj, _ := plugins["load"].(map[string]any); loadObj != nil {
+		if paths, ok := loadObj["paths"].([]any); ok {
+			filtered := filterAnySlice(paths, func(s string) bool {
+				return !strings.EqualFold(filepath.Clean(s), filepath.Clean(pluginDir))
+			})
+			setOrDeleteSliceKey(loadObj, "paths", filtered)
+			setOrDeleteMapKey(plugins, "load", loadObj)
+		}
+	}
+}
+
+func installOpenClawPlugins(plugins map[string]any, pluginDir, liveURL string) {
+	slots, _ := plugins["slots"].(map[string]any)
+	if slots == nil {
+		slots = make(map[string]any)
+	}
+	slots["memory"] = "nektar-memory"
+	plugins["slots"] = slots
+
+	allow, _ := plugins["allow"].([]any)
+	plugins["allow"] = appendUniqueString(allow, "nektar-memory", func(a, b string) bool { return a == b })
+
+	loadObj, _ := plugins["load"].(map[string]any)
+	if loadObj == nil {
+		loadObj = make(map[string]any)
+	}
+	paths, _ := loadObj["paths"].([]any)
+	loadObj["paths"] = appendUniqueString(paths, pluginDir, func(a, b string) bool {
+		return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	})
+	plugins["load"] = loadObj
+
+	entries, _ := plugins["entries"].(map[string]any)
+	if entries == nil {
+		entries = make(map[string]any)
+	}
+	pluginCfg := map[string]any{
+		"autoRecall":     true,
+		"verifyReceipts": true,
+	}
+	// Omit static loopback URL so OpenClaw dynamically discovers active-daemon.json + authToken
+	// across daemon restarts, port changes, and token rotations. Only pin remote non-loopback URLs.
+	if !isLoopbackURL(liveURL) {
+		pluginCfg["url"] = liveURL
+	}
+	entries["nektar-memory"] = map[string]any{
+		"enabled": true,
+		"config":  pluginCfg,
+		"hooks": map[string]any{
+			"allowPromptInjection":    true,
+			"allowConversationAccess": true,
+		},
+	}
+	plugins["entries"] = entries
+}
+
+func setOrDeleteMapKey(parent map[string]any, key string, m map[string]any) {
+	if len(m) > 0 {
+		parent[key] = m
+	} else {
+		delete(parent, key)
+	}
+}
+
+func setOrDeleteSliceKey(parent map[string]any, key string, s []any) {
+	if len(s) > 0 {
+		parent[key] = s
+	} else {
+		delete(parent, key)
+	}
+}
+
+func filterAnySlice(items []any, keep func(string) bool) []any {
+	var filtered []any
+	for _, v := range items {
+		if s, _ := v.(string); keep(s) {
+			filtered = append(filtered, v)
+		}
+	}
+	return filtered
+}
+
+func appendUniqueString(items []any, target string, eq func(string, string) bool) []any {
+	for _, v := range items {
+		if s, _ := v.(string); eq(s, target) {
+			return items
+		}
+	}
+	return append(items, target)
 }
 
 func dockOpenClaw(ocDir, liveURL string, dry, uninstall bool) ApplyResult {
@@ -434,25 +423,49 @@ func dockOpenAI(home, exePath, liveURL, tok string, dry, uninstall bool) ApplyRe
 		Files:  []string{envPath, mcpCfgPath},
 	}
 	if uninstall {
-		removedAny := false
-		for _, p := range []string{envPath, mcpCfgPath} {
-			if fileExists(p) {
-				removedAny = true
-				if !dry {
-					if err := os.Remove(p); err != nil {
-						res.Error = err.Error()
-						return res
-					}
-				}
-			}
-		}
-		res.Changed = removedAny
-		if removedAny {
-			res.Notes = append(res.Notes, "removed "+envPath)
-		}
-		return res
+		return uninstallOpenAI(&res, []string{envPath, mcpCfgPath}, envPath, dry)
 	}
 
+	envBytes, mcpBytes := buildOpenAIDockFiles(exePath, liveURL, tok)
+	oldEnv, errEnv := os.ReadFile(envPath)
+	oldMCP, errMCP := os.ReadFile(mcpCfgPath)
+	envChanged := errEnv != nil || !bytes.Equal(oldEnv, envBytes)
+	mcpChanged := errMCP != nil || !bytes.Equal(oldMCP, mcpBytes)
+	res.Changed = envChanged || mcpChanged
+	if err := writeChangedFile(envPath, envBytes, envChanged && !dry); err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	if err := writeChangedFile(mcpCfgPath, mcpBytes, mcpChanged && !dry); err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	res.Notes = append(res.Notes, "proxy env -> "+envPath, "MCP/SDK config -> "+mcpCfgPath)
+	return res
+}
+
+func uninstallOpenAI(res *ApplyResult, paths []string, envPath string, dry bool) ApplyResult {
+	removedAny := false
+	for _, p := range paths {
+		if !fileExists(p) {
+			continue
+		}
+		removedAny = true
+		if !dry {
+			if err := os.Remove(p); err != nil {
+				res.Error = err.Error()
+				return *res
+			}
+		}
+	}
+	res.Changed = removedAny
+	if removedAny {
+		res.Notes = append(res.Notes, "removed "+envPath)
+	}
+	return *res
+}
+
+func buildOpenAIDockFiles(exePath, liveURL, tok string) ([]byte, []byte) {
 	proxyURL := strings.TrimRight(liveURL, "/") + "/v1/proxy/openai/v1"
 	mcpURL := strings.TrimRight(liveURL, "/") + "/mcp"
 	envBody := fmt.Sprintf("# Source in bash/zsh (`source ~/.nektar/openai.env`) or load via dotenv in Python/TS OpenAI SDKs\nOPENAI_BASE_URL=%q\nNEKTAR_MCP_URL=%q\n", proxyURL, mcpURL)
@@ -481,26 +494,12 @@ func dockOpenAI(home, exePath, liveURL, tok string, dry, uninstall bool) ApplyRe
 	}
 	mcpBytes, _ := json.MarshalIndent(mcpDoc, "", "  ")
 	mcpBytes = append(mcpBytes, '\n')
+	return []byte(envBody), mcpBytes
+}
 
-	oldEnv, errEnv := os.ReadFile(envPath)
-	oldMCP, errMCP := os.ReadFile(mcpCfgPath)
-	envChanged := errEnv != nil || !bytes.Equal(oldEnv, []byte(envBody))
-	mcpChanged := errMCP != nil || !bytes.Equal(oldMCP, mcpBytes)
-	res.Changed = envChanged || mcpChanged
-	if !dry && res.Changed {
-		if envChanged {
-			if err := writeFileAtomic(envPath, []byte(envBody), 0o600); err != nil {
-				res.Error = err.Error()
-				return res
-			}
-		}
-		if mcpChanged {
-			if err := writeFileAtomic(mcpCfgPath, mcpBytes, 0o600); err != nil {
-				res.Error = err.Error()
-				return res
-			}
-		}
+func writeChangedFile(dst string, data []byte, shouldWrite bool) error {
+	if !shouldWrite {
+		return nil
 	}
-	res.Notes = append(res.Notes, "proxy env -> "+envPath, "MCP/SDK config -> "+mcpCfgPath)
-	return res
+	return writeFileAtomic(dst, data, 0o600)
 }

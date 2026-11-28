@@ -322,140 +322,8 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 	n.objects = objStore
 
-	// 1. Mount Nektar v0.1 market module (tm_nektar_<net>_0..f or configured lane subset + ls_nektar) with durable SSE callback!
-	lanes := append([]string(nil), cfg.Lanes...)
-	if len(lanes) == 0 {
-		if rawLanes := strings.TrimSpace(getenv("NEKTAR_HUB_LANES")); rawLanes != "" {
-			lanes = []string{rawLanes}
-		}
-	}
-	nktMod, err := bstack.NewMarketModuleWithLanes(net, lanes, n.onMarketAdmit)(n.host)
-	if err != nil {
-		return cleanupFail(fmt.Errorf("hub: mount nektar market: %w", err))
-	}
-	n.mountModule(nktMod)
-	if ls, ok := nktMod.Lookups[bstack.LookupService].(*bstack.MarketLookupService); ok {
-		n.marketLS = ls
-	}
-
-	// 2. Mount Lightweb bfinger (tm_finger + ls_finger).
-	if cfg.EnableFinger {
-		fm, err := bfingermod.Mount(n.host, []string{bfingermod.Topic})
-		if err != nil {
-			return cleanupFail(fmt.Errorf("hub: mount bfinger: %w", err))
-		}
-		n.mountModule(fm.Module)
-	}
-
-	// 3. Mount Lightweb bbox (explicit BBOX_OFFICES or deterministic network-wide office `nektar_nektarbbox`).
-	if cfg.EnableBbox {
-		if rawOffices := strings.TrimSpace(getenv("BBOX_OFFICES")); rawOffices != "" {
-			m, err := bboxmod.New(n.host, getenv)
-			if err != nil {
-				return cleanupFail(fmt.Errorf("hub: mount bbox: %w", err))
-			}
-			n.mountModule(m.Module)
-			n.modClosers = append(n.modClosers, m)
-			if offices, pErr := bboxmod.ParseOffices(rawOffices); pErr == nil && len(offices) > 0 {
-				n.defaultBboxOffice = offices[0]
-			}
-		} else {
-			office := bstack.NormalizeBboxOffice("nektar")
-			bCfg := &bboxmod.Config{
-				Offices:       []string{office},
-				RetentionDays: bboxmod.FloorDays,
-				MaxBEEF:       boxrec.DefaultMaxBEEF,
-				JournalSync:   bboxmod.DefaultJournalSyncMs * time.Millisecond,
-			}
-			var jrn bboxmod.Journal
-			if isDisk {
-				bCfg.StateDir = filepath.Join(stateBaseDir, "bbox")
-			} else {
-				jrn = &bboxmod.MemoryJournal{}
-			}
-			m, err := bboxmod.Mount(n.host, bCfg, nil, jrn, n.tracker, nil)
-			if err != nil {
-				return cleanupFail(fmt.Errorf("hub: mount default bbox: %w", err))
-			}
-			n.mountModule(m.Module)
-			n.modClosers = append(n.modClosers, m)
-			n.defaultBboxOffice = office
-		}
-	}
-
-	// 4. Mount Lightweb blogs / borg / bsecret when configured via env.
-	if cfg.EnableBlogs && getenv("BLOGS_STREAMS") != "" {
-		m, err := blogsmod.New(n.host, getenv)
-		if err != nil {
-			return cleanupFail(fmt.Errorf("hub: mount blogs: %w", err))
-		}
-		n.mountModule(m.Module)
-	}
-	if cfg.EnableBorg && getenv("BORG_HALLS") != "" {
-		m, err := borgmod.New(n.host, getenv)
-		if err != nil {
-			return cleanupFail(fmt.Errorf("hub: mount borg: %w", err))
-		}
-		n.mountModule(m.Module)
-	}
-	if cfg.EnableBsecret && getenv("BSECRET_CRYPTS") != "" {
-		m, err := bsecretmod.New(n.host, getenv)
-		if err != nil {
-			return cleanupFail(fmt.Errorf("hub: mount bsecret: %w", err))
-		}
-		n.mountModule(m.Module)
-	}
-
-	// 5. Mount Lightweb bstore (explicit BSTORE_BUCKETS or deterministic network-wide bucket `nektar_nektarstor`).
-	if cfg.EnableBstore {
-		if rawBuckets := strings.TrimSpace(getenv("BSTORE_BUCKETS")); rawBuckets != "" {
-			m, err := bstoremod.New(n.host, getenv)
-			if err != nil {
-				return cleanupFail(fmt.Errorf("hub: mount bstore: %w", err))
-			}
-			n.mountModule(m.Module)
-			n.modClosers = append(n.modClosers, m)
-			if buckets, pErr := bstoremod.ParseBuckets(rawBuckets); pErr == nil && len(buckets) > 0 {
-				n.defaultBstoreBucket = buckets[0]
-			}
-		} else {
-			bucket := bstack.NormalizeBstoreBucket("nektar")
-			bsCfg := &bstoremod.Config{
-				Buckets:        []string{bucket},
-				KeepDays:       bstoremod.FloorKeepDays,
-				PendingDays:    bstoremod.FloorPendingDays,
-				OtherHours:     bstoremod.FloorOtherHours,
-				MaxBEEF:        storerec.DefaultMaxBEEF,
-				MaxSweepInputs: storerec.DefaultMaxSweepInputs,
-				JournalSync:    bstoremod.DefaultJournalSyncMs * time.Millisecond,
-			}
-			var bsJrn bstoremod.Journal
-			if isDisk {
-				bsCfg.StateDir = filepath.Join(stateBaseDir, "bstore")
-			} else {
-				bsJrn = &bstoremod.MemoryJournal{}
-			}
-			hdrs := n.tracker
-			if hdrs == nil {
-				hdrs = noopChainTracker{}
-			}
-			m, err := bstoremod.Mount(n.host, bsCfg, nil, bsJrn, hdrs, nil)
-			if err != nil {
-				return cleanupFail(fmt.Errorf("hub: mount default bstore: %w", err))
-			}
-			n.mountModule(m.Module)
-			n.modClosers = append(n.modClosers, m)
-			n.defaultBstoreBucket = bucket
-		}
-	}
-
-	// 6. Mount Lightweb bdns when configured via BDNS_ZONES.
-	if cfg.EnableBdns && strings.TrimSpace(getenv("BDNS_ZONES")) != "" {
-		m, err := bdnsmod.New(n.host, getenv)
-		if err != nil {
-			return cleanupFail(fmt.Errorf("hub: mount bdns: %w", err))
-		}
-		n.mountModule(m.Module)
+	if err := n.mountHubModules(cfg, getenv, net, isDisk, stateBaseDir); err != nil {
+		return cleanupFail(err)
 	}
 
 	// 7. Restore Lightweb module lookup indexes & unexpired market events from SQLite / overlay store!
@@ -467,39 +335,8 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 
 	// 8. Optionally start embedded BRC-223 topic interest receiver + BRC-149 TCP distributor.
-	udpListen := strings.TrimSpace(cfg.FabricUDPListen)
-	if udpListen == "" {
-		udpListen = strings.TrimSpace(getenv("NEKTAR_HUB_BRC223_UDP"))
-	}
-	if cfg.EnableFabric || udpListen != "" {
-		var fabMu sync.Mutex
-		fabReleases := make(map[[32]byte]func())
-		fSrv, fErr := fabric.StartHubInterestServer(context.Background(), fabric.HubConfig{
-			UDPListen: udpListen,
-			OnTopicInterest: func(topic interest.TopicID, live bool) {
-				tid := [32]byte(topic)
-				tName := n.topicNameForID(tid)
-				if tName == "" {
-					return
-				}
-				fabMu.Lock()
-				if live {
-					if _, exists := fabReleases[tid]; !exists {
-						fabReleases[tid] = n.AcquireDownstreamTopics([]string{tName})
-					}
-				} else if rel, exists := fabReleases[tid]; exists {
-					delete(fabReleases, tid)
-					fabMu.Unlock()
-					rel()
-					return
-				}
-				fabMu.Unlock()
-			},
-		})
-		if fErr != nil {
-			return cleanupFail(fmt.Errorf("hub: start BRC-223 fabric: %w", fErr))
-		}
-		n.fabricSrv = fSrv
+	if err := n.initFabricServer(cfg, getenv); err != nil {
+		return cleanupFail(err)
 	}
 
 	// 9. Always-on background maintenance (expiry GC + fast-fee unsettleable sweep).
@@ -510,6 +347,205 @@ func NewNode(cfg Config) (*Node, error) {
 	}()
 
 	return n, nil
+}
+
+func (n *Node) mountHubModules(cfg Config, getenv func(string) string, net string, isDisk bool, stateBaseDir string) error {
+	// 1. Mount Nektar v0.1 market module (tm_nektar_<net>_0..f or configured lane subset + ls_nektar) with durable SSE callback!
+	lanes := append([]string(nil), cfg.Lanes...)
+	if len(lanes) == 0 {
+		if rawLanes := strings.TrimSpace(getenv("NEKTAR_HUB_LANES")); rawLanes != "" {
+			lanes = []string{rawLanes}
+		}
+	}
+	nktMod, err := bstack.NewMarketModuleWithLanes(net, lanes, n.onMarketAdmit)(n.host)
+	if err != nil {
+		return fmt.Errorf("hub: mount nektar market: %w", err)
+	}
+	n.mountModule(nktMod)
+	if ls, ok := nktMod.Lookups[bstack.LookupService].(*bstack.MarketLookupService); ok {
+		n.marketLS = ls
+	}
+
+	// 2. Mount Lightweb bfinger (tm_finger + ls_finger).
+	if cfg.EnableFinger {
+		fm, err := bfingermod.Mount(n.host, []string{bfingermod.Topic})
+		if err != nil {
+			return fmt.Errorf("hub: mount bfinger: %w", err)
+		}
+		n.mountModule(fm.Module)
+	}
+
+	// 3. Mount Lightweb bbox (explicit BBOX_OFFICES or deterministic network-wide office `nektar_nektarbbox`).
+	if cfg.EnableBbox {
+		if err := n.mountBboxModule(getenv, isDisk, stateBaseDir); err != nil {
+			return err
+		}
+	}
+
+	// 4. Mount Lightweb blogs / borg / bsecret when configured via env.
+	if err := n.mountOptionalEnvModules(cfg, getenv); err != nil {
+		return err
+	}
+
+	// 5. Mount Lightweb bstore (explicit BSTORE_BUCKETS or deterministic network-wide bucket `nektar_nektarstor`).
+	if cfg.EnableBstore {
+		if err := n.mountBstoreModule(getenv, isDisk, stateBaseDir); err != nil {
+			return err
+		}
+	}
+
+	// 6. Mount Lightweb bdns when configured via BDNS_ZONES.
+	if cfg.EnableBdns && strings.TrimSpace(getenv("BDNS_ZONES")) != "" {
+		m, err := bdnsmod.New(n.host, getenv)
+		if err != nil {
+			return fmt.Errorf("hub: mount bdns: %w", err)
+		}
+		n.mountModule(m.Module)
+	}
+	return nil
+}
+
+func (n *Node) mountBboxModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
+	if rawOffices := strings.TrimSpace(getenv("BBOX_OFFICES")); rawOffices != "" {
+		m, err := bboxmod.New(n.host, getenv)
+		if err != nil {
+			return fmt.Errorf("hub: mount bbox: %w", err)
+		}
+		n.mountModule(m.Module)
+		n.modClosers = append(n.modClosers, m)
+		if offices, pErr := bboxmod.ParseOffices(rawOffices); pErr == nil && len(offices) > 0 {
+			n.defaultBboxOffice = offices[0]
+		}
+		return nil
+	}
+	office := bstack.NormalizeBboxOffice("nektar")
+	bCfg := &bboxmod.Config{
+		Offices:       []string{office},
+		RetentionDays: bboxmod.FloorDays,
+		MaxBEEF:       boxrec.DefaultMaxBEEF,
+		JournalSync:   bboxmod.DefaultJournalSyncMs * time.Millisecond,
+	}
+	var jrn bboxmod.Journal
+	if isDisk {
+		bCfg.StateDir = filepath.Join(stateBaseDir, "bbox")
+	} else {
+		jrn = &bboxmod.MemoryJournal{}
+	}
+	m, err := bboxmod.Mount(n.host, bCfg, nil, jrn, n.tracker, nil)
+	if err != nil {
+		return fmt.Errorf("hub: mount default bbox: %w", err)
+	}
+	n.mountModule(m.Module)
+	n.modClosers = append(n.modClosers, m)
+	n.defaultBboxOffice = office
+	return nil
+}
+
+func (n *Node) mountOptionalEnvModules(cfg Config, getenv func(string) string) error {
+	if cfg.EnableBlogs && getenv("BLOGS_STREAMS") != "" {
+		m, err := blogsmod.New(n.host, getenv)
+		if err != nil {
+			return fmt.Errorf("hub: mount blogs: %w", err)
+		}
+		n.mountModule(m.Module)
+	}
+	if cfg.EnableBorg && getenv("BORG_HALLS") != "" {
+		m, err := borgmod.New(n.host, getenv)
+		if err != nil {
+			return fmt.Errorf("hub: mount borg: %w", err)
+		}
+		n.mountModule(m.Module)
+	}
+	if cfg.EnableBsecret && getenv("BSECRET_CRYPTS") != "" {
+		m, err := bsecretmod.New(n.host, getenv)
+		if err != nil {
+			return fmt.Errorf("hub: mount bsecret: %w", err)
+		}
+		n.mountModule(m.Module)
+	}
+	return nil
+}
+
+func (n *Node) mountBstoreModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
+	if rawBuckets := strings.TrimSpace(getenv("BSTORE_BUCKETS")); rawBuckets != "" {
+		m, err := bstoremod.New(n.host, getenv)
+		if err != nil {
+			return fmt.Errorf("hub: mount bstore: %w", err)
+		}
+		n.mountModule(m.Module)
+		n.modClosers = append(n.modClosers, m)
+		if buckets, pErr := bstoremod.ParseBuckets(rawBuckets); pErr == nil && len(buckets) > 0 {
+			n.defaultBstoreBucket = buckets[0]
+		}
+		return nil
+	}
+	bucket := bstack.NormalizeBstoreBucket("nektar")
+	bsCfg := &bstoremod.Config{
+		Buckets:        []string{bucket},
+		KeepDays:       bstoremod.FloorKeepDays,
+		PendingDays:    bstoremod.FloorPendingDays,
+		OtherHours:     bstoremod.FloorOtherHours,
+		MaxBEEF:        storerec.DefaultMaxBEEF,
+		MaxSweepInputs: storerec.DefaultMaxSweepInputs,
+		JournalSync:    bstoremod.DefaultJournalSyncMs * time.Millisecond,
+	}
+	var bsJrn bstoremod.Journal
+	if isDisk {
+		bsCfg.StateDir = filepath.Join(stateBaseDir, "bstore")
+	} else {
+		bsJrn = &bstoremod.MemoryJournal{}
+	}
+	hdrs := n.tracker
+	if hdrs == nil {
+		hdrs = noopChainTracker{}
+	}
+	m, err := bstoremod.Mount(n.host, bsCfg, nil, bsJrn, hdrs, nil)
+	if err != nil {
+		return fmt.Errorf("hub: mount default bstore: %w", err)
+	}
+	n.mountModule(m.Module)
+	n.modClosers = append(n.modClosers, m)
+	n.defaultBstoreBucket = bucket
+	return nil
+}
+
+func (n *Node) initFabricServer(cfg Config, getenv func(string) string) error {
+	udpListen := strings.TrimSpace(cfg.FabricUDPListen)
+	if udpListen == "" {
+		udpListen = strings.TrimSpace(getenv("NEKTAR_HUB_BRC223_UDP"))
+	}
+	if !cfg.EnableFabric && udpListen == "" {
+		return nil
+	}
+	var fabMu sync.Mutex
+	fabReleases := make(map[[32]byte]func())
+	fSrv, fErr := fabric.StartHubInterestServer(context.Background(), fabric.HubConfig{
+		UDPListen: udpListen,
+		OnTopicInterest: func(topic interest.TopicID, live bool) {
+			tid := [32]byte(topic)
+			tName := n.topicNameForID(tid)
+			if tName == "" {
+				return
+			}
+			fabMu.Lock()
+			if live {
+				if _, exists := fabReleases[tid]; !exists {
+					fabReleases[tid] = n.AcquireDownstreamTopics([]string{tName})
+				}
+			} else if rel, exists := fabReleases[tid]; exists {
+				delete(fabReleases, tid)
+				fabMu.Unlock()
+				rel()
+				return
+			}
+			fabMu.Unlock()
+		},
+	})
+	if fErr != nil {
+		return fmt.Errorf("hub: start BRC-223 fabric: %w", fErr)
+	}
+	n.fabricSrv = fSrv
+	return nil
 }
 
 // CloseSSE signals active /events SSE handlers to exit cleanly so http.Server.Shutdown does not stall.

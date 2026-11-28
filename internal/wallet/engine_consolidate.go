@@ -65,7 +65,9 @@ func (e *Engine) reclaimPoolToDefault(ctx context.Context, neededTotal uint64) (
 	// Prefer reclaiming larger reserve chunks first, then fuel UTXOs only for the remaining shortfall.
 	sort.Slice(reserveOuts, func(i, j int) bool { return reserveOuts[i].Satoshis > reserveOuts[j].Satoshis })
 	sort.Slice(fuelOuts, func(i, j int) bool { return fuelOuts[i].Satoshis > fuelOuts[j].Satoshis })
-	candidates := append(reserveOuts, fuelOuts...)
+	candidates := make([]*entity.Output, 0, len(reserveOuts)+len(fuelOuts))
+	candidates = append(candidates, reserveOuts...)
+	candidates = append(candidates, fuelOuts...)
 
 	var picked []*entity.Output
 	var pickedSum uint64
@@ -81,151 +83,68 @@ func (e *Engine) reclaimPoolToDefault(ctx context.Context, neededTotal uint64) (
 		return 0, nil
 	}
 
-	combinedBeef := transaction.NewBeef()
-	inputs := make([]sdkwallet.CreateActionInput, 0, len(picked))
-	seenTx := make(map[string]bool)
-	for _, o := range picked {
-		id := *o.TxID
-		if !seenTx[id] {
-			if mErr := e.mergeTxIntoBeef(ctx, combinedBeef, id); mErr != nil {
-				return 0, mErr
-			}
-			seenTx[id] = true
-		}
-		h, hErr := chainhash.NewHashFromHex(id)
-		if hErr != nil {
-			return 0, fmt.Errorf("wallet: reclaim invalid parent txid %q: %w", id, hErr)
-		}
-		seqFinal := uint32(0xffffffff)
-		inputs = append(inputs, sdkwallet.CreateActionInput{
-			Outpoint:              transaction.Outpoint{Txid: *h, Index: o.Vout},
-			InputDescription:      "reclaim throughput pool UTXO to default",
-			UnlockingScriptLength: 107,
-			SequenceNumber:        &seqFinal,
-		})
-	}
-	inputBeefBytes, err := combinedBeef.Bytes()
+	inputBeefBytes, inputs, _, err := e.buildExplicitOutputsBEEF(ctx, picked, "reclaim throughput pool UTXO to default", "reclaim")
 	if err != nil {
 		return 0, err
 	}
-
-	signAndProc := false
-	acceptDelayed := false
-	// Internal self-move from reserve/fuel into default basket: external spend is 0 (fee-only).
-	if _, err = e.runExplicitSignAction(ctx, sdkwallet.CreateActionArgs{
-		Description: "reclaim throughput pool UTXOs into default basket",
-		Labels:      []string{"nektar", "reclaim"},
-		InputBEEF:   inputBeefBytes,
-		Inputs:      inputs,
-		Outputs:     nil,
-		Options: &sdkwallet.CreateActionOptions{
-			SignAndProcess:         &signAndProc,
-			AcceptDelayedBroadcast: &acceptDelayed,
-		},
-	}, withExternalSpend(ctx, 0), func(tx *transaction.Transaction) (map[uint32]sdkwallet.SignActionSpend, error) {
-		spends := make(map[uint32]sdkwallet.SignActionSpend, len(picked))
-		for idx, o := range picked {
-			vin := uint32(idx)
-			unlocker, uErr := e.unlockerForEntity(o)
-			if uErr != nil {
-				return nil, uErr
-			}
-			us, sErr := unlocker.Sign(tx, vin)
-			if sErr != nil {
-				return nil, sErr
-			}
-			seqFinal := uint32(0xffffffff)
-			spends[vin] = sdkwallet.SignActionSpend{UnlockingScript: *us, SequenceNumber: &seqFinal}
-		}
-		return spends, nil
-	}, acceptDelayed, false); err != nil {
+	if _, err = e.moveOutputsToDefault(ctx, "reclaim throughput pool UTXOs into default basket", []string{"nektar", "reclaim"}, inputBeefBytes, inputs, picked); err != nil {
 		return 0, err
 	}
 	return len(picked), nil
 }
 
-// Consolidate merges fragmented small UTXOs (below args.BelowSats) into one clean output in targetBasket.
-func (e *Engine) Consolidate(ctx context.Context, args ConsolidateArgs) (*ConsolidateResult, error) {
-	_, _ = e.AbsorbFundingBasket(ctx)
-	below := args.BelowSats
-	if below == 0 {
-		below = 10_000
-	}
-	maxIn := args.MaxInputs
-	if maxIn <= 0 {
-		maxIn = 100
-	}
-	targetBasket := args.TargetBasket
-	if targetBasket == "" {
-		targetBasket = BasketReserve
-	}
-
-	outs, err := e.listUnreservedSpendableOutputs(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	var small []*entity.Output
-	for _, o := range outs {
-		bName := ""
-		if o.BasketName != nil {
-			bName = *o.BasketName
-		}
-		if bName != BasketDefault && bName != BasketFuel {
-			continue
-		}
-		if uint64(o.Satoshis) <= below {
-			small = append(small, o)
-		}
-	}
-	if len(small) < 2 {
-		return &ConsolidateResult{TargetBasket: targetBasket}, nil
-	}
-	if len(small) > maxIn {
-		small = small[:maxIn]
-	}
-
-	var totalIn uint64
+func (e *Engine) buildExplicitOutputsBEEF(
+	ctx context.Context,
+	outputs []*entity.Output,
+	inputDesc string,
+	errPrefix string,
+) ([]byte, []sdkwallet.CreateActionInput, uint64, error) {
 	combinedBeef := transaction.NewBeef()
-	inputs := make([]sdkwallet.CreateActionInput, 0, len(small))
+	inputs := make([]sdkwallet.CreateActionInput, 0, len(outputs))
 	seenTx := make(map[string]bool)
-	for _, o := range small {
+	var totalIn uint64
+	for _, o := range outputs {
 		id := *o.TxID
 		if !seenTx[id] {
 			if mErr := e.mergeTxIntoBeef(ctx, combinedBeef, id); mErr != nil {
-				return nil, mErr
+				return nil, nil, 0, mErr
 			}
 			seenTx[id] = true
 		}
 		h, hErr := chainhash.NewHashFromHex(id)
 		if hErr != nil {
-			return nil, fmt.Errorf("wallet: consolidate invalid parent txid %q: %w", id, hErr)
+			return nil, nil, 0, fmt.Errorf("wallet: %s invalid parent txid %q: %w", errPrefix, id, hErr)
 		}
 		totalIn += uint64(o.Satoshis)
 		seqFinal := uint32(0xffffffff)
 		inputs = append(inputs, sdkwallet.CreateActionInput{
 			Outpoint:              transaction.Outpoint{Txid: *h, Index: o.Vout},
-			InputDescription:      "nektar consolidate small UTXO",
+			InputDescription:      inputDesc,
 			UnlockingScriptLength: 107,
 			SequenceNumber:        &seqFinal,
 		})
 	}
-	estFee := e.estimateFeeSats(ctx, len(inputs), 1)
-	if totalIn <= estFee+100 {
-		return &ConsolidateResult{TargetBasket: targetBasket}, nil
-	}
 	inputBeefBytes, err := combinedBeef.Bytes()
 	if err != nil {
-		return nil, err
+		return nil, nil, 0, err
 	}
+	return inputBeefBytes, inputs, totalIn, nil
+}
 
-	// Consolidate cleanly into native BRC-29 "default" change basket (or shaped reserve via FanOutFuel).
+func (e *Engine) moveOutputsToDefault(
+	ctx context.Context,
+	desc string,
+	labels []string,
+	inputBeefBytes []byte,
+	inputs []sdkwallet.CreateActionInput,
+	outputs []*entity.Output,
+) (*sdkwallet.SignActionResult, error) {
 	signAndProc := false
 	acceptDelayed := false
-	// Internal self-move from reserve/fuel into default basket: external spend is 0 (fee-only).
-	signed, err := e.runExplicitSignAction(ctx, sdkwallet.CreateActionArgs{
-		Description: "nektar UTXO consolidation",
-		Labels:      []string{"nektar", "consolidate"},
+	// Internal self-move into default basket: external spend is 0 (fee-only).
+	return e.runExplicitSignAction(ctx, sdkwallet.CreateActionArgs{
+		Description: desc,
+		Labels:      labels,
 		InputBEEF:   inputBeefBytes,
 		Inputs:      inputs,
 		Outputs:     nil,
@@ -233,23 +152,53 @@ func (e *Engine) Consolidate(ctx context.Context, args ConsolidateArgs) (*Consol
 			SignAndProcess:         &signAndProc,
 			AcceptDelayedBroadcast: &acceptDelayed,
 		},
-	}, withExternalSpend(ctx, 0), func(tx *transaction.Transaction) (map[uint32]sdkwallet.SignActionSpend, error) {
-		spends := make(map[uint32]sdkwallet.SignActionSpend, len(small))
-		for idx, o := range small {
-			vin := uint32(idx)
-			unlocker, uErr := e.unlockerForEntity(o)
-			if uErr != nil {
-				return nil, uErr
-			}
-			us, sErr := unlocker.Sign(tx, vin)
-			if sErr != nil {
-				return nil, sErr
-			}
-			seqFinal := uint32(0xffffffff)
-			spends[vin] = sdkwallet.SignActionSpend{UnlockingScript: *us, SequenceNumber: &seqFinal}
-		}
-		return spends, nil
+	}, true, func(tx *transaction.Transaction) (map[uint32]sdkwallet.SignActionSpend, error) {
+		return e.signEntityOutputs(tx, outputs)
 	}, acceptDelayed, false)
+}
+
+func (e *Engine) signEntityOutputs(tx *transaction.Transaction, outputs []*entity.Output) (map[uint32]sdkwallet.SignActionSpend, error) {
+	spends := make(map[uint32]sdkwallet.SignActionSpend, len(outputs))
+	for idx, o := range outputs {
+		vin := uint32(idx)
+		unlocker, uErr := e.unlockerForEntity(o)
+		if uErr != nil {
+			return nil, uErr
+		}
+		us, sErr := unlocker.Sign(tx, vin)
+		if sErr != nil {
+			return nil, sErr
+		}
+		seqFinal := uint32(0xffffffff)
+		spends[vin] = sdkwallet.SignActionSpend{UnlockingScript: *us, SequenceNumber: &seqFinal}
+	}
+	return spends, nil
+}
+
+// Consolidate merges fragmented small UTXOs (below args.BelowSats) into one clean output in targetBasket.
+func (e *Engine) Consolidate(ctx context.Context, args ConsolidateArgs) (*ConsolidateResult, error) {
+	_, _ = e.AbsorbFundingBasket(ctx)
+	below, maxIn, targetBasket := normalizeConsolidateArgs(args)
+
+	small, err := e.selectSmallConsolidationOutputs(ctx, below, maxIn)
+	if err != nil {
+		return nil, err
+	}
+	if len(small) < 2 {
+		return &ConsolidateResult{TargetBasket: targetBasket}, nil
+	}
+
+	inputBeefBytes, inputs, totalIn, err := e.buildExplicitOutputsBEEF(ctx, small, "nektar consolidate small UTXO", "consolidate")
+	if err != nil {
+		return nil, err
+	}
+	estFee := e.estimateFeeSats(ctx, len(inputs), 1)
+	if totalIn <= estFee+100 {
+		return &ConsolidateResult{TargetBasket: targetBasket}, nil
+	}
+
+	// Consolidate cleanly into native BRC-29 "default" change basket (or shaped reserve via FanOutFuel).
+	signed, err := e.moveOutputsToDefault(ctx, "nektar UTXO consolidation", []string{"nektar", "consolidate"}, inputBeefBytes, inputs, small)
 	if err != nil {
 		return nil, fmt.Errorf("wallet: consolidate: %w", err)
 	}
@@ -271,4 +220,44 @@ func (e *Engine) Consolidate(ctx context.Context, args ConsolidateArgs) (*Consol
 		FeeSats:      feeSats,
 		TargetBasket: BasketDefault,
 	}, nil
+}
+
+func normalizeConsolidateArgs(args ConsolidateArgs) (uint64, int, string) {
+	below := args.BelowSats
+	if below == 0 {
+		below = 10_000
+	}
+	maxIn := args.MaxInputs
+	if maxIn <= 0 {
+		maxIn = 100
+	}
+	targetBasket := args.TargetBasket
+	if targetBasket == "" {
+		targetBasket = BasketReserve
+	}
+	return below, maxIn, targetBasket
+}
+
+func (e *Engine) selectSmallConsolidationOutputs(ctx context.Context, below uint64, maxIn int) ([]*entity.Output, error) {
+	outs, err := e.listUnreservedSpendableOutputs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var small []*entity.Output
+	for _, o := range outs {
+		bName := ""
+		if o.BasketName != nil {
+			bName = *o.BasketName
+		}
+		if bName != BasketDefault && bName != BasketFuel {
+			continue
+		}
+		if uint64(o.Satoshis) <= below {
+			small = append(small, o)
+		}
+	}
+	if len(small) > maxIn {
+		small = small[:maxIn]
+	}
+	return small, nil
 }

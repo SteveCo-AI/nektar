@@ -185,7 +185,7 @@ func (s *OverlayStore) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	_, _ = s.db.ExecContext(context.Background(), `PRAGMA wal_checkpoint(TRUNCATE)`)
 	return s.db.Close()
 }
 
@@ -246,6 +246,7 @@ func decodeHashesJSON(raw string) []*chainhash.Hash {
 	return out
 }
 
+//nolint:revive // implements overlay-engine Storage interface
 func (s *OverlayStore) InsertOutputs(ctx context.Context, topic string, txid *chainhash.Hash, outputs []uint32, outpointsConsumed []*transaction.Outpoint, beef *transaction.Beef, ancillaryTxids []*chainhash.Hash) error {
 	if txid == nil || len(outputs) == 0 {
 		return nil
@@ -290,25 +291,40 @@ func (s *OverlayStore) InsertOutputs(ctx context.Context, topic string, txid *ch
 	return tx.Commit()
 }
 
-func (s *OverlayStore) hydrateRow(ctx context.Context, topic, txidHex string, vout uint32, score int64, spentInt int, height uint32, idx uint64, mRootHex string, mState uint8, consJSON, consByJSON, ancJSON string, includeBEEF bool) (*engine.Output, error) {
-	h, err := chainhash.NewHashFromHex(txidHex)
+type overlayOutputRow struct {
+	topic      string
+	txidHex    string
+	vout       uint32
+	score      int64
+	spentInt   int
+	height     uint32
+	idx        uint64
+	mRootHex   string
+	mState     uint8
+	consJSON   string
+	consByJSON string
+	ancJSON    string
+}
+
+func (s *OverlayStore) hydrateRow(ctx context.Context, r overlayOutputRow, includeBEEF bool) (*engine.Output, error) {
+	h, err := chainhash.NewHashFromHex(r.txidHex)
 	if err != nil || h == nil {
 		return nil, err
 	}
 	out := &engine.Output{
-		Outpoint:        transaction.Outpoint{Txid: *h, Index: vout},
-		Topic:           topic,
-		Spent:           spentInt != 0,
-		OutputsConsumed: decodeOutpointsJSON(consJSON),
-		ConsumedBy:      decodeOutpointsJSON(consByJSON),
-		AncillaryTxids:  decodeHashesJSON(ancJSON),
-		BlockHeight:     height,
-		BlockIdx:        idx,
-		Score:           float64(score),
-		MerkleState:     engine.MerkleState(mState),
+		Outpoint:        transaction.Outpoint{Txid: *h, Index: r.vout},
+		Topic:           r.topic,
+		Spent:           r.spentInt != 0,
+		OutputsConsumed: decodeOutpointsJSON(r.consJSON),
+		ConsumedBy:      decodeOutpointsJSON(r.consByJSON),
+		AncillaryTxids:  decodeHashesJSON(r.ancJSON),
+		BlockHeight:     r.height,
+		BlockIdx:        r.idx,
+		Score:           float64(r.score),
+		MerkleState:     engine.MerkleState(r.mState),
 	}
-	if mRootHex != "" {
-		if mr, mErr := chainhash.NewHashFromHex(mRootHex); mErr == nil {
+	if r.mRootHex != "" {
+		if mr, mErr := chainhash.NewHashFromHex(r.mRootHex); mErr == nil {
 			out.MerkleRoot = mr
 		}
 	}
@@ -342,20 +358,15 @@ func (s *OverlayStore) FindOutput(ctx context.Context, outpoint *transaction.Out
 		args = append(args, sp)
 	}
 	q += ` LIMIT 1`
-	var tp, txHex, mrHex, cJSON, cbJSON, aJSON string
-	var vout, height uint32
-	var score int64
-	var spentInt int
-	var idx uint64
-	var ms uint8
-	err := s.db.QueryRowContext(ctx, q, args...).Scan(&tp, &txHex, &vout, &score, &spentInt, &height, &idx, &mrHex, &ms, &cJSON, &cbJSON, &aJSON)
+	var r overlayOutputRow
+	err := s.db.QueryRowContext(ctx, q, args...).Scan(&r.topic, &r.txidHex, &r.vout, &r.score, &r.spentInt, &r.height, &r.idx, &r.mRootHex, &r.mState, &r.consJSON, &r.consByJSON, &r.ancJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return s.hydrateRow(ctx, tp, txHex, vout, score, spentInt, height, idx, mrHex, ms, cJSON, cbJSON, aJSON, includeBEEF)
+	return s.hydrateRow(ctx, r, includeBEEF)
 }
 
 func (s *OverlayStore) FindOutputs(ctx context.Context, outpoints []*transaction.Outpoint, topic string, spent *bool, includeBEEF bool) ([]*engine.Output, error) {
@@ -389,16 +400,11 @@ func (s *OverlayStore) FindOutputsForTransaction(ctx context.Context, txid *chai
 	defer rows.Close()
 	var out []*engine.Output
 	for rows.Next() {
-		var tp, txHex, mrHex, cJSON, cbJSON, aJSON string
-		var vout, height uint32
-		var score int64
-		var spentInt int
-		var idx uint64
-		var ms uint8
-		if err := rows.Scan(&tp, &txHex, &vout, &score, &spentInt, &height, &idx, &mrHex, &ms, &cJSON, &cbJSON, &aJSON); err != nil {
+		var r overlayOutputRow
+		if err := rows.Scan(&r.topic, &r.txidHex, &r.vout, &r.score, &r.spentInt, &r.height, &r.idx, &r.mRootHex, &r.mState, &r.consJSON, &r.consByJSON, &r.ancJSON); err != nil {
 			return nil, err
 		}
-		o, err := s.hydrateRow(ctx, tp, txHex, vout, score, spentInt, height, idx, mrHex, ms, cJSON, cbJSON, aJSON, includeBEEF)
+		o, err := s.hydrateRow(ctx, r, includeBEEF)
 		if err != nil {
 			return nil, err
 		}
@@ -422,16 +428,11 @@ func (s *OverlayStore) FindUTXOsForTopic(ctx context.Context, topic string, sinc
 	defer rows.Close()
 	var out []*engine.Output
 	for rows.Next() {
-		var tp, txHex, mrHex, cJSON, cbJSON, aJSON string
-		var vout, height uint32
-		var score int64
-		var spentInt int
-		var idx uint64
-		var ms uint8
-		if err := rows.Scan(&tp, &txHex, &vout, &score, &spentInt, &height, &idx, &mrHex, &ms, &cJSON, &cbJSON, &aJSON); err != nil {
+		var r overlayOutputRow
+		if err := rows.Scan(&r.topic, &r.txidHex, &r.vout, &r.score, &r.spentInt, &r.height, &r.idx, &r.mRootHex, &r.mState, &r.consJSON, &r.consByJSON, &r.ancJSON); err != nil {
 			return nil, err
 		}
-		o, err := s.hydrateRow(ctx, tp, txHex, vout, score, spentInt, height, idx, mrHex, ms, cJSON, cbJSON, aJSON, includeBEEF)
+		o, err := s.hydrateRow(ctx, r, includeBEEF)
 		if err != nil {
 			return nil, err
 		}

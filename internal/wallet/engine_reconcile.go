@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -24,52 +25,45 @@ func (e *Engine) HandleReorg(ctx context.Context, forkHeight uint32, orphanedHas
 	// Clear any remaining cached proof metadata at or above forkHeight in user_utxos / transactions / known_txes
 	// atomically in a single SQLite transaction in case a header fork wasn't matched by block_hash alone.
 	if e.sqlDB != nil && forkHeight > 0 {
-		dbTx, err := e.sqlDB.BeginTx(ctx, nil)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			return firstErr
-		}
-		defer func() { _ = dbTx.Rollback() }()
-
-		if e.tables.userUTXOs != "" {
-			if _, err := dbTx.ExecContext(ctx,
-				fmt.Sprintf(`UPDATE "%s" SET utxo_status = 'unproven' WHERE user_id = ? AND utxo_status = 'mined' AND output_id IN (SELECT o.id FROM "%s" o INNER JOIN "%s" t ON t.id = o.transaction_id INNER JOIN "%s" k ON k.tx_id = t.tx_id WHERE o.user_id = ? AND k.block_height >= ? AND k.block_height > 0)`,
-					e.tables.userUTXOs, e.tables.outputs, e.tables.transactions, e.tables.knownTxs),
-				e.userID, e.userID, forkHeight,
-			); err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("wallet: reorg reset user_utxos: %w", err)
-				}
-				return firstErr
-			}
-		}
-		if _, err := dbTx.ExecContext(ctx,
-			fmt.Sprintf(`UPDATE "%s" SET status = 'unproven', updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND status = 'completed' AND tx_id IN (SELECT tx_id FROM "%s" WHERE block_height >= ? AND block_height > 0)`, e.tables.transactions, e.tables.knownTxs),
-			e.userID, forkHeight,
-		); err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("wallet: reorg reset transactions: %w", err)
-			}
-			return firstErr
-		}
-		if _, err := dbTx.ExecContext(ctx,
-			fmt.Sprintf(`UPDATE "%s" SET status = 'unmined', block_height = NULL, block_hash = NULL, merkle_root = NULL, merkle_path = NULL WHERE block_height >= ? AND block_height > 0`, e.tables.knownTxs),
-			forkHeight,
-		); err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("wallet: reorg reset known_txes: %w", err)
-			}
-			return firstErr
-		}
-		if err := dbTx.Commit(); err != nil {
-			if firstErr == nil {
-				firstErr = fmt.Errorf("wallet: reorg commit: %w", err)
-			}
+		if err := e.resetReorgedDBState(ctx, forkHeight); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	return firstErr
+}
+
+func (e *Engine) resetReorgedDBState(ctx context.Context, forkHeight uint32) error {
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbTx.Rollback() }()
+
+	if e.tables.userUTXOs != "" {
+		if _, err := dbTx.ExecContext(ctx,
+			fmt.Sprintf(`UPDATE "%s" SET utxo_status = 'unproven' WHERE user_id = ? AND utxo_status = 'mined' AND output_id IN (SELECT o.id FROM "%s" o INNER JOIN "%s" t ON t.id = o.transaction_id INNER JOIN "%s" k ON k.tx_id = t.tx_id WHERE o.user_id = ? AND k.block_height >= ? AND k.block_height > 0)`,
+				e.tables.userUTXOs, e.tables.outputs, e.tables.transactions, e.tables.knownTxs),
+			e.userID, e.userID, forkHeight,
+		); err != nil {
+			return fmt.Errorf("wallet: reorg reset user_utxos: %w", err)
+		}
+	}
+	if _, err := dbTx.ExecContext(ctx,
+		fmt.Sprintf(`UPDATE "%s" SET status = 'unproven', updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND status = 'completed' AND tx_id IN (SELECT tx_id FROM "%s" WHERE block_height >= ? AND block_height > 0)`, e.tables.transactions, e.tables.knownTxs),
+		e.userID, forkHeight,
+	); err != nil {
+		return fmt.Errorf("wallet: reorg reset transactions: %w", err)
+	}
+	if _, err := dbTx.ExecContext(ctx,
+		fmt.Sprintf(`UPDATE "%s" SET status = 'unmined', block_height = NULL, block_hash = NULL, merkle_root = NULL, merkle_path = NULL WHERE block_height >= ? AND block_height > 0`, e.tables.knownTxs),
+		forkHeight,
+	); err != nil {
+		return fmt.Errorf("wallet: reorg reset known_txes: %w", err)
+	}
+	if err := dbTx.Commit(); err != nil {
+		return fmt.Errorf("wallet: reorg commit: %w", err)
+	}
+	return nil
 }
 
 // promoteTxStatusAtomic atomically transitions a transaction row (from submission_unknown, nosend,
@@ -111,27 +105,8 @@ func (e *Engine) promoteTxStatusAtomic(
 	); err != nil {
 		return err
 	}
-	if txObj != nil {
-		for _, in := range txObj.Inputs {
-			if in == nil || in.SourceTXID == nil {
-				continue
-			}
-			srcTx := in.SourceTXID.String()
-			if _, err := dbTx.ExecContext(ctx,
-				fmt.Sprintf(`UPDATE "%s" SET spendable = 0, spent_by = ? WHERE user_id = ? AND vout = ? AND deleted_at IS NULL AND transaction_id IN (SELECT id FROM "%s" WHERE user_id = ? AND tx_id = ? AND deleted_at IS NULL)`,
-					e.tables.outputs, e.tables.transactions),
-				dbTxRowID, e.userID, in.SourceTxOutIndex, e.userID, srcTx,
-			); err != nil {
-				return fmt.Errorf("wallet: mark spent output %s:%d: %w", srcTx, in.SourceTxOutIndex, err)
-			}
-			if _, err := dbTx.ExecContext(ctx,
-				fmt.Sprintf(`DELETE FROM "%s" WHERE user_id = ? AND output_id IN (SELECT o.id FROM "%s" o INNER JOIN "%s" t ON t.id = o.transaction_id WHERE o.user_id = ? AND t.tx_id = ? AND o.vout = ? AND t.deleted_at IS NULL)`,
-					e.tables.userUTXOs, e.tables.outputs, e.tables.transactions),
-				e.userID, e.userID, srcTx, in.SourceTxOutIndex,
-			); err != nil {
-				return fmt.Errorf("wallet: delete spent user_utxo %s:%d: %w", srcTx, in.SourceTxOutIndex, err)
-			}
-		}
+	if err := e.markPromotedInputsSpentTx(ctx, dbTx, dbTxRowID, txObj); err != nil {
+		return err
 	}
 	if _, err := dbTx.ExecContext(ctx,
 		fmt.Sprintf(`UPDATE "%s" SET spendable = 1 WHERE transaction_id = ? AND user_id = ? AND spent_by IS NULL AND deleted_at IS NULL AND basket_name IN ('default','reserve','fuel','nektar funding')`, e.tables.outputs),
@@ -143,7 +118,55 @@ func (e *Engine) promoteTxStatusAtomic(
 	if newStatus == StatusCompleted {
 		utxoStatus = "mined"
 	}
-	if _, err := dbTx.ExecContext(ctx,
+	if err := e.upsertPromotedUserUTXOsTx(ctx, dbTx, dbTxRowID, utxoStatus); err != nil {
+		return err
+	}
+	var rawTx []byte
+	if txObj != nil {
+		rawTx = txObj.Bytes()
+	}
+	if err := e.updatePromotedKnownTx(ctx, dbTx, txid, newStatus, mp, promotedBlockMeta{height: height, blockHash: blockHash, merkleRoot: merkleRoot, rawTx: rawTx}); err != nil {
+		return err
+	}
+	return dbTx.Commit()
+}
+
+type promotedBlockMeta struct {
+	height     uint32
+	blockHash  string
+	merkleRoot string
+	rawTx      []byte
+}
+
+func (e *Engine) markPromotedInputsSpentTx(ctx context.Context, dbTx *sql.Tx, dbTxRowID int64, txObj *transaction.Transaction) error {
+	if txObj == nil {
+		return nil
+	}
+	for _, in := range txObj.Inputs {
+		if in == nil || in.SourceTXID == nil {
+			continue
+		}
+		srcTx := in.SourceTXID.String()
+		if _, err := dbTx.ExecContext(ctx,
+			fmt.Sprintf(`UPDATE "%s" SET spendable = 0, spent_by = ? WHERE user_id = ? AND vout = ? AND deleted_at IS NULL AND transaction_id IN (SELECT id FROM "%s" WHERE user_id = ? AND tx_id = ? AND deleted_at IS NULL)`,
+				e.tables.outputs, e.tables.transactions),
+			dbTxRowID, e.userID, in.SourceTxOutIndex, e.userID, srcTx,
+		); err != nil {
+			return fmt.Errorf("wallet: mark spent output %s:%d: %w", srcTx, in.SourceTxOutIndex, err)
+		}
+		if _, err := dbTx.ExecContext(ctx,
+			fmt.Sprintf(`DELETE FROM "%s" WHERE user_id = ? AND output_id IN (SELECT o.id FROM "%s" o INNER JOIN "%s" t ON t.id = o.transaction_id WHERE o.user_id = ? AND t.tx_id = ? AND o.vout = ? AND t.deleted_at IS NULL)`,
+				e.tables.userUTXOs, e.tables.outputs, e.tables.transactions),
+			e.userID, e.userID, srcTx, in.SourceTxOutIndex,
+		); err != nil {
+			return fmt.Errorf("wallet: delete spent user_utxo %s:%d: %w", srcTx, in.SourceTxOutIndex, err)
+		}
+	}
+	return nil
+}
+
+func (e *Engine) upsertPromotedUserUTXOsTx(ctx context.Context, dbTx *sql.Tx, dbTxRowID int64, utxoStatus string) error {
+	_, err := dbTx.ExecContext(ctx,
 		fmt.Sprintf(`INSERT INTO "%s" (user_id, output_id, basket_name, satoshis, estimated_input_size, created_at, utxo_status)
 			SELECT user_id, id, basket_name, satoshis, 148, CURRENT_TIMESTAMP, ?
 			FROM "%s"
@@ -151,69 +174,62 @@ func (e *Engine) promoteTxStatusAtomic(
 			ON CONFLICT(output_id) DO UPDATE SET utxo_status = excluded.utxo_status`,
 			e.tables.userUTXOs, e.tables.outputs),
 		utxoStatus, dbTxRowID, e.userID,
-	); err != nil {
-		// Fallback if unique index isn't on output_id alone.
-		if _, fErr := dbTx.ExecContext(ctx,
-			fmt.Sprintf(`INSERT OR IGNORE INTO "%s" (user_id, output_id, basket_name, satoshis, estimated_input_size, created_at, utxo_status)
-				SELECT user_id, id, basket_name, satoshis, 148, CURRENT_TIMESTAMP, ?
-				FROM "%s"
-				WHERE transaction_id = ? AND user_id = ? AND spendable = 1 AND spent_by IS NULL AND deleted_at IS NULL AND basket_name IN ('default','reserve','fuel','nektar funding')`,
-				e.tables.userUTXOs, e.tables.outputs),
-			utxoStatus, dbTxRowID, e.userID,
-		); fErr != nil {
-			return fmt.Errorf("wallet: promote fallback insert user_utxos: %w", fErr)
-		}
-		if _, uErr := dbTx.ExecContext(ctx,
-			fmt.Sprintf(`UPDATE "%s" SET utxo_status = ? WHERE user_id = ? AND output_id IN (SELECT id FROM "%s" WHERE transaction_id = ? AND user_id = ?)`,
-				e.tables.userUTXOs, e.tables.outputs),
-			utxoStatus, e.userID, dbTxRowID, e.userID,
-		); uErr != nil {
-			return fmt.Errorf("wallet: promote fallback update user_utxos: %w", uErr)
-		}
+	)
+	if err == nil {
+		return nil
 	}
+	// Fallback if unique index isn't on output_id alone.
+	if _, fErr := dbTx.ExecContext(ctx,
+		fmt.Sprintf(`INSERT OR IGNORE INTO "%s" (user_id, output_id, basket_name, satoshis, estimated_input_size, created_at, utxo_status)
+			SELECT user_id, id, basket_name, satoshis, 148, CURRENT_TIMESTAMP, ?
+			FROM "%s"
+			WHERE transaction_id = ? AND user_id = ? AND spendable = 1 AND spent_by IS NULL AND deleted_at IS NULL AND basket_name IN ('default','reserve','fuel','nektar funding')`,
+			e.tables.userUTXOs, e.tables.outputs),
+		utxoStatus, dbTxRowID, e.userID,
+	); fErr != nil {
+		return fmt.Errorf("wallet: promote fallback insert user_utxos: %w", fErr)
+	}
+	if _, uErr := dbTx.ExecContext(ctx,
+		fmt.Sprintf(`UPDATE "%s" SET utxo_status = ? WHERE user_id = ? AND output_id IN (SELECT id FROM "%s" WHERE transaction_id = ? AND user_id = ?)`,
+			e.tables.userUTXOs, e.tables.outputs),
+		utxoStatus, e.userID, dbTxRowID, e.userID,
+	); uErr != nil {
+		return fmt.Errorf("wallet: promote fallback update user_utxos: %w", uErr)
+	}
+	return nil
+}
 
-	var rawTx []byte
-	if txObj != nil {
-		rawTx = txObj.Bytes()
-	}
+func (e *Engine) updatePromotedKnownTx(ctx context.Context, dbTx *sql.Tx, txid, newStatus string, mp *transaction.MerklePath, meta promotedBlockMeta) error {
 	if newStatus == StatusCompleted && mp != nil {
 		mpBytes := mp.Bytes()
 		if len(mpBytes) == 0 {
 			return errors.New("wallet: empty merkle path bytes on mined promotion")
 		}
-		if len(rawTx) > 0 {
-			if _, err := dbTx.ExecContext(ctx,
+		if len(meta.rawTx) > 0 {
+			_, err := dbTx.ExecContext(ctx,
 				fmt.Sprintf(`UPDATE "%s" SET status = 'completed', block_height = ?, block_hash = ?, merkle_root = ?, merkle_path = ?, raw_tx = CASE WHEN raw_tx IS NULL OR length(raw_tx) = 0 THEN ? ELSE raw_tx END WHERE tx_id = ?`, e.tables.knownTxs),
-				height, blockHash, merkleRoot, mpBytes, rawTx, txid,
-			); err != nil {
-				return err
-			}
-		} else {
-			if _, err := dbTx.ExecContext(ctx,
-				fmt.Sprintf(`UPDATE "%s" SET status = 'completed', block_height = ?, block_hash = ?, merkle_root = ?, merkle_path = ? WHERE tx_id = ?`, e.tables.knownTxs),
-				height, blockHash, merkleRoot, mpBytes, txid,
-			); err != nil {
-				return err
-			}
+				meta.height, meta.blockHash, meta.merkleRoot, mpBytes, meta.rawTx, txid,
+			)
+			return err
 		}
-	} else {
-		if len(rawTx) > 0 {
-			if _, err := dbTx.ExecContext(ctx,
-				fmt.Sprintf(`UPDATE "%s" SET status = 'unmined', raw_tx = CASE WHEN raw_tx IS NULL OR length(raw_tx) = 0 THEN ? ELSE raw_tx END WHERE tx_id = ? AND status != 'completed'`, e.tables.knownTxs),
-				rawTx, txid,
-			); err != nil {
-				return err
-			}
-		} else {
-			if _, err := dbTx.ExecContext(ctx,
-				fmt.Sprintf(`UPDATE "%s" SET status = 'unmined' WHERE tx_id = ? AND status != 'completed'`, e.tables.knownTxs),
-				txid,
-			); err != nil {
-				return err
-			}
-		}
+		_, err := dbTx.ExecContext(ctx,
+			fmt.Sprintf(`UPDATE "%s" SET status = 'completed', block_height = ?, block_hash = ?, merkle_root = ?, merkle_path = ? WHERE tx_id = ?`, e.tables.knownTxs),
+			meta.height, meta.blockHash, meta.merkleRoot, mpBytes, txid,
+		)
+		return err
 	}
-	return dbTx.Commit()
+	if len(meta.rawTx) > 0 {
+		_, err := dbTx.ExecContext(ctx,
+			fmt.Sprintf(`UPDATE "%s" SET status = 'unmined', raw_tx = CASE WHEN raw_tx IS NULL OR length(raw_tx) = 0 THEN ? ELSE raw_tx END WHERE tx_id = ? AND status != 'completed'`, e.tables.knownTxs),
+			meta.rawTx, txid,
+		)
+		return err
+	}
+	_, err := dbTx.ExecContext(ctx,
+		fmt.Sprintf(`UPDATE "%s" SET status = 'unmined' WHERE tx_id = ? AND status != 'completed'`, e.tables.knownTxs),
+		txid,
+	)
+	return err
 }
 
 // verifyOutpointSpent cryptographically verifies that (txid, vout) is spent externally by fetching
@@ -232,8 +248,8 @@ func (e *Engine) verifyOutpointSpent(ctx context.Context, txid string, vout uint
 	if err != nil || len(raw) == 0 {
 		return false, err
 	}
-	spendTx, err := transaction.NewTransactionFromBytes(raw)
-	if err != nil || spendTx.TxID().String() != spenderTxID {
+	spendTx := parseVerifiedSpenderTx(raw, spenderTxID)
+	if spendTx == nil {
 		return false, nil
 	}
 	matchedVin := -1
@@ -262,14 +278,23 @@ func (e *Engine) verifyOutpointSpent(ctx context.Context, txid string, vout uint
 		LockingScript: &ls,
 	}
 	spendTx.Inputs[matchedVin].SetSourceTxOutput(prevOut)
+	return verifySpendScriptChronicle(ctx, spendTx, matchedVin, prevOut), nil
+}
+
+func parseVerifiedSpenderTx(raw []byte, spenderTxID string) *transaction.Transaction {
+	spendTx, err := transaction.NewTransactionFromBytes(raw)
+	if err != nil || spendTx.TxID().String() != spenderTxID {
+		return nil
+	}
+	return spendTx
+}
+
+func verifySpendScriptChronicle(ctx context.Context, spendTx *transaction.Transaction, vin int, prevOut *transaction.TransactionOutput) bool {
 	flags := scriptflag.EnableSighashForkID | scriptflag.UTXOAfterGenesis | scriptflag.Genesis | scriptflag.UTXOAfterChronicle | scriptflag.Chronicle
-	if err := interpreter.NewEngine().Execute(
-		interpreter.WithTx(spendTx, matchedVin, prevOut),
+	return interpreter.NewEngine().Execute(
+		interpreter.WithTx(spendTx, vin, prevOut),
 		interpreter.WithFlags(flags),
 		interpreter.WithAfterChronicle(),
 		interpreter.WithContext(ctx),
-	); err != nil {
-		return false, nil
-	}
-	return true, nil
+	) == nil
 }

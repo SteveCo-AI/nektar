@@ -19,11 +19,12 @@ func isSafeSQLiteIdent(s string) bool {
 		return false
 	}
 	for i, c := range s {
-		if i == 0 {
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
-				return false
-			}
-		} else if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if i > 0 && !isAlpha && !isDigit {
 			return false
 		}
 	}
@@ -35,7 +36,7 @@ func isHex64(s string) bool {
 		return false
 	}
 	for _, c := range s {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}
@@ -45,14 +46,14 @@ func isHex64(s string) bool {
 // discoverAndIndexToolboxTables inspects sqlite_master once after Migrate to locate the exact
 // GORM table names (honoring defs.DefaultTablePrefix) and adds covering partial indexes for
 // O(unspent) Balance, ListUTXOs, and ListRecentActions queries without altering toolbox schema.
-func discoverAndIndexToolboxTables(db *sql.DB) toolboxTables {
+func discoverAndIndexToolboxTables(ctx context.Context, db *sql.DB) toolboxTables {
 	t := toolboxTables{
 		outputs:      defs.DefaultTablePrefix + "outputs",
 		transactions: defs.DefaultTablePrefix + "transactions",
 		userUTXOs:    defs.DefaultTablePrefix + "user_utxos",
 		knownTxs:     defs.DefaultTablePrefix + "known_txes",
 	}
-	rows, err := db.Query(`SELECT name FROM sqlite_master WHERE type='table'`)
+	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table'`)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
@@ -73,13 +74,13 @@ func discoverAndIndexToolboxTables(db *sql.DB) toolboxTables {
 		}
 	}
 	// Covering partial indexes for O(unspent) reads and O(1) per-tx fee aggregation.
-	_, _ = db.Exec(fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_outputs_unspent ON "%s"(user_id, spendable, basket_name) WHERE deleted_at IS NULL AND spent_by IS NULL`, t.outputs))
-	_, _ = db.Exec(fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_outputs_tx_fee ON "%s"(transaction_id, satoshis) WHERE deleted_at IS NULL`, t.outputs))
-	_, _ = db.Exec(fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_outputs_spent_fee ON "%s"(spent_by, satoshis) WHERE deleted_at IS NULL AND spent_by IS NOT NULL`, t.outputs))
-	_, _ = db.Exec(fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_txs_user_id_desc ON "%s"(user_id, id DESC) WHERE deleted_at IS NULL`, t.transactions))
-	_, _ = db.Exec(fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_txs_user_status ON "%s"(user_id, status) WHERE deleted_at IS NULL`, t.transactions))
+	_, _ = db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_outputs_unspent ON "%s"(user_id, spendable, basket_name) WHERE deleted_at IS NULL AND spent_by IS NULL`, t.outputs))
+	_, _ = db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_outputs_tx_fee ON "%s"(transaction_id, satoshis) WHERE deleted_at IS NULL`, t.outputs))
+	_, _ = db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_outputs_spent_fee ON "%s"(spent_by, satoshis) WHERE deleted_at IS NULL AND spent_by IS NOT NULL`, t.outputs))
+	_, _ = db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_txs_user_id_desc ON "%s"(user_id, id DESC) WHERE deleted_at IS NULL`, t.transactions))
+	_, _ = db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_txs_user_status ON "%s"(user_id, status) WHERE deleted_at IS NULL`, t.transactions))
 	// Durable pre-broadcast journal for BRC-29 desktop fund/sweep transfers (prevents orphaned funds on crash).
-	_, _ = db.Exec(`
+	_, _ = db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS nektar_pending_brc29 (
 			id                 INTEGER PRIMARY KEY AUTOINCREMENT,
 			direction          TEXT NOT NULL,
@@ -96,7 +97,7 @@ func discoverAndIndexToolboxTables(db *sql.DB) toolboxTables {
 			created_at         INTEGER NOT NULL,
 			updated_at         INTEGER NOT NULL
 		)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_nektar_pending_brc29_status ON nektar_pending_brc29(status, id)`)
+	_, _ = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_nektar_pending_brc29_status ON nektar_pending_brc29(status, id)`)
 	return t
 }
 
@@ -106,7 +107,7 @@ func (e *Engine) isIncomingTx(txid string) bool {
 	}
 	var isOut int
 	q := fmt.Sprintf(`SELECT is_outgoing FROM "%s" WHERE tx_id = ? AND user_id = ? AND deleted_at IS NULL LIMIT 1`, e.tables.transactions)
-	if err := e.readDB.QueryRow(q, txid, e.userID).Scan(&isOut); err != nil {
+	if err := e.readDB.QueryRowContext(context.Background(), q, txid, e.userID).Scan(&isOut); err != nil {
 		return false
 	}
 	return isOut == 0
@@ -168,7 +169,7 @@ func (e *Engine) ownedOutputSumForTx(txid string) (uint64, bool) {
 		e.tables.outputs, e.tables.transactions,
 	)
 	var tid, sum int64
-	if err := e.readDB.QueryRow(q, txid, e.userID).Scan(&tid, &sum); err != nil {
+	if err := e.readDB.QueryRowContext(context.Background(), q, txid, e.userID).Scan(&tid, &sum); err != nil {
 		return 0, false
 	}
 	if sum < 0 {
@@ -350,29 +351,36 @@ func (e *Engine) LoadParsedTx(ctx context.Context, txid string) (*transaction.Tr
 			return tx, nil
 		}
 	}
-	ktxs, err := e.provider.KnownTxEntity().Read().TxID(txid).Find(ctx)
-	if err == nil && len(ktxs) > 0 {
-		ktx := ktxs[0]
-		if len(ktx.RawTx) > 0 {
-			if tx, pErr := transaction.NewTransactionFromBytes(ktx.RawTx); pErr == nil {
-				if len(ktx.MerklePath) > 0 {
-					if mp, mpErr := transaction.NewMerklePathFromBinary(ktx.MerklePath); mpErr == nil {
-						tx.MerklePath = mp
-					}
-				}
-				if tx.MerklePath == nil {
-					var inBeef *transaction.Beef
-					if len(ktx.InputBEEF) > 0 {
-						inBeef, _, _, _ = guard.ParseBEEF(ktx.InputBEEF, guard.DefaultBound)
-					}
-					hydrateInputs(tx, inBeef, e.txCache, loader, 0, e.cfg.MaxUnprovenDepth)
-				}
-				e.txCache.Put(txid, tx)
-				return tx, nil
-			}
-		}
+	if tx, ok := e.loadParsedTxFromKnownEntity(ctx, txid, loader); ok {
+		return tx, nil
 	}
 	return nil, fmt.Errorf("wallet: tx %s not found", txid)
+}
+
+func (e *Engine) loadParsedTxFromKnownEntity(ctx context.Context, txid string, loader func(string) *transaction.Transaction) (*transaction.Transaction, bool) {
+	ktxs, err := e.provider.KnownTxEntity().Read().TxID(txid).Find(ctx)
+	if err != nil || len(ktxs) == 0 || len(ktxs[0].RawTx) == 0 {
+		return nil, false
+	}
+	ktx := ktxs[0]
+	tx, pErr := transaction.NewTransactionFromBytes(ktx.RawTx)
+	if pErr != nil {
+		return nil, false
+	}
+	if len(ktx.MerklePath) > 0 {
+		if mp, mpErr := transaction.NewMerklePathFromBinary(ktx.MerklePath); mpErr == nil {
+			tx.MerklePath = mp
+		}
+	}
+	if tx.MerklePath == nil {
+		var inBeef *transaction.Beef
+		if len(ktx.InputBEEF) > 0 {
+			inBeef, _, _, _ = guard.ParseBEEF(ktx.InputBEEF, guard.DefaultBound)
+		}
+		hydrateInputs(tx, inBeef, e.txCache, loader, 0, e.cfg.MaxUnprovenDepth)
+	}
+	e.txCache.Put(txid, tx)
+	return tx, true
 }
 
 func (e *Engine) CacheTx(tx *transaction.Transaction) {

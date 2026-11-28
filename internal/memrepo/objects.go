@@ -364,17 +364,15 @@ func TreeBucketKey(normPath string) string {
 	return hex.EncodeToString(sum[:1])
 }
 
+func isLowerHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
 func isValidBucketKey(k string) bool {
 	if len(k) != 2 {
 		return false
 	}
-	for i := 0; i < 2; i++ {
-		c := k[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	return isLowerHexByte(k[0]) && isLowerHexByte(k[1])
 }
 
 // BuildShardedRootTree constructs a v2 radix root TreeObject over up to 256 non-empty bucket TreeHashes.
@@ -383,7 +381,6 @@ func BuildShardedRootTree(subtrees map[string]string) (*TreeObject, error) {
 		return BuildTree(nil)
 	}
 	clean := make(map[string]string, len(subtrees))
-	keys := make([]string, 0, len(subtrees))
 	for k, h := range subtrees {
 		key := strings.ToLower(strings.TrimSpace(k))
 		val := strings.ToLower(strings.TrimSpace(h))
@@ -392,9 +389,6 @@ func BuildShardedRootTree(subtrees map[string]string) (*TreeObject, error) {
 		}
 		if !isValidBucketKey(key) || len(val) != 64 {
 			return nil, fmt.Errorf("memrepo: invalid subtree bucket %q -> %q", k, h)
-		}
-		if _, dup := clean[key]; !dup {
-			keys = append(keys, key)
 		}
 		clean[key] = val
 	}

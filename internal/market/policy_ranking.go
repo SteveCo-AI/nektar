@@ -47,11 +47,7 @@ func RankOffersWith6DReputationAt(
 	verifiedBondSats map[string]uint64,
 	nowUnix int64,
 ) []ScoredOffer {
-	type eligible struct {
-		offer    bstack.OfferAd
-		unitRate uint64
-		grade    nmu.Grade
-	}
+	type eligible = offerCand
 	wantMinGrade := nmu.NormalizeGrade(want.MinGrade)
 	wantFresh := nmu.NormalizeFreshness(want.FreshnessClass)
 	wantRights := nmu.NormalizeRights(want.RequiredRights)
@@ -156,10 +152,16 @@ func effectiveOfferUnitRate(o bstack.OfferAd) uint64 {
 	return nmu.ComputeSatsPer1kUnits(o.PriceSats, o.UnitCount)
 }
 
+type offerCand struct {
+	offer    bstack.OfferAd
+	unitRate uint64
+	grade    nmu.Grade
+}
+
 type offerScoreContext struct {
 	want             bstack.WantAd
 	pol              *Policy
-	reps             map[string]store.ReputationRow
+	reps             map[string]store.SellerReputation
 	rep6D            map[string]reputation.Vector6D
 	verifiedBondSats map[string]uint64
 	useUnitPricing   bool
@@ -205,7 +207,7 @@ func scoreOfferPrice(c offerCand, want bstack.WantAd, useUnitPricing bool, rateC
 	}
 }
 
-func scoreOfferLegacyRep(pub string, reps map[string]store.ReputationRow) int64 {
+func scoreOfferLegacyRep(pub string, reps map[string]store.SellerReputation) int64 {
 	if reps == nil {
 		return 0
 	}

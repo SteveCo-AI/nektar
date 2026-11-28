@@ -13,7 +13,12 @@ import (
 )
 
 func registerMCPResourcesAndPrompts(srv *mcp.Server, tb *Toolbox) {
-	// --- MCP Static & Dynamic Resources ---
+	registerMCPStaticResources(srv, tb)
+	registerMCPRepoResourceTemplates(srv, tb)
+	registerMCPWorkflowPrompts(srv)
+}
+
+func registerMCPStaticResources(srv *mcp.Server, tb *Toolbox) {
 	srv.AddResource(&mcp.Resource{
 		URI:         "nektar://welcome",
 		Name:        "Nektar Welcome Memory",
@@ -24,13 +29,7 @@ func registerMCPResourcesAndPrompts(srv *mcp.Server, tb *Toolbox) {
 		if err != nil {
 			return nil, err
 		}
-		return &mcp.ReadResourceResult{
-			Contents: []*mcp.ResourceContents{{
-				URI:      req.Params.URI,
-				MIMEType: "application/json",
-				Text:     marshalPrettyJSON(res),
-			}},
-		}, nil
+		return jsonResourceResult(req.Params.URI, res), nil
 	})
 
 	srv.AddResource(&mcp.Resource{
@@ -44,15 +43,21 @@ func registerMCPResourcesAndPrompts(srv *mcp.Server, tb *Toolbox) {
 		if err != nil {
 			return nil, err
 		}
-		return &mcp.ReadResourceResult{
-			Contents: []*mcp.ResourceContents{{
-				URI:      req.Params.URI,
-				MIMEType: "application/json",
-				Text:     marshalPrettyJSON(map[string]any{"repos": repos, "count": len(repos)}),
-			}},
-		}, nil
+		return jsonResourceResult(req.Params.URI, map[string]any{"repos": repos, "count": len(repos)}), nil
 	})
+}
 
+func jsonResourceResult(uri string, payload any) *mcp.ReadResourceResult {
+	return &mcp.ReadResourceResult{
+		Contents: []*mcp.ResourceContents{{
+			URI:      uri,
+			MIMEType: "application/json",
+			Text:     marshalPrettyJSON(payload),
+		}},
+	}
+}
+
+func registerMCPRepoResourceTemplates(srv *mcp.Server, tb *Toolbox) {
 	srv.AddResourceTemplate(&mcp.ResourceTemplate{
 		URITemplate: "nektar://repo/{repo}/tree",
 		Name:        "Memory Repo File Tree",
@@ -68,13 +73,7 @@ func registerMCPResourcesAndPrompts(srv *mcp.Server, tb *Toolbox) {
 		if err != nil {
 			return nil, err
 		}
-		return &mcp.ReadResourceResult{
-			Contents: []*mcp.ResourceContents{{
-				URI:      req.Params.URI,
-				MIMEType: "application/json",
-				Text:     marshalPrettyJSON(map[string]any{"repo": repo, "commit": c, "tree": tr}),
-			}},
-		}, nil
+		return jsonResourceResult(req.Params.URI, map[string]any{"repo": repo, "commit": c, "tree": tr}), nil
 	})
 
 	srv.AddResourceTemplate(&mcp.ResourceTemplate{
@@ -92,13 +91,7 @@ func registerMCPResourcesAndPrompts(srv *mcp.Server, tb *Toolbox) {
 		if err != nil {
 			return nil, err
 		}
-		return &mcp.ReadResourceResult{
-			Contents: []*mcp.ResourceContents{{
-				URI:      req.Params.URI,
-				MIMEType: "application/json",
-				Text:     marshalPrettyJSON(map[string]any{"repo": repo, "commits": commits}),
-			}},
-		}, nil
+		return jsonResourceResult(req.Params.URI, map[string]any{"repo": repo, "commits": commits}), nil
 	})
 
 	srv.AddResourceTemplate(&mcp.ResourceTemplate{
@@ -132,8 +125,9 @@ func registerMCPResourcesAndPrompts(srv *mcp.Server, tb *Toolbox) {
 			}},
 		}, nil
 	})
+}
 
-	// --- MCP Workflow Prompts ---
+func registerMCPWorkflowPrompts(srv *mcp.Server) {
 	srv.AddPrompt(&mcp.Prompt{
 		Name:        "grounded_brief",
 		Description: "Recall verified memory and draft a strictly grounded answer with a checkable nektarr1.* receipt footer.",

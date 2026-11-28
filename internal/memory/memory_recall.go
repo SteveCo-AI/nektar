@@ -242,7 +242,7 @@ func (s *Service) buildRecalledFragment(
 	ctx context.Context,
 	r store.FragmentRecord,
 	text string,
-	nmuMap map[int64]store.FragmentNMURow,
+	nmuMap map[int64]store.FragmentNMUMeta,
 	anchorSettled map[int64]bool,
 	verifySPV bool,
 	spvMemos map[recallBatchKey]*contracts.AnchorBatchMemo,

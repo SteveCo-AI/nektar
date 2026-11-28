@@ -83,17 +83,7 @@ func cmdDock(args []string) error {
 
 	var probe map[string]any
 	if !*uninstall && liveInfo != nil {
-		t0 := time.Now()
-		if out, err := callLiveAPI(liveInfo, http.MethodPost, "/v1/dock/probe", map[string]any{}); err == nil {
-			if m, ok := out.(map[string]any); ok {
-				probe = m
-				if _, has := probe["ttfcMs"]; !has {
-					probe["ttfcMs"] = time.Since(t0).Milliseconds()
-				}
-			}
-		} else {
-			probe = map[string]any{"ok": false, "note": err.Error()}
-		}
+		probe = runLiveDockProbe(liveInfo)
 	}
 
 	if *asJSON {
@@ -107,41 +97,11 @@ func cmdDock(args []string) error {
 		})
 	}
 
-	modeTag := ""
-	if *dry {
-		modeTag = " [dry]"
-	}
-	if *uninstall {
-		modeTag += " [uninstall]"
-	}
-	netTag := ""
-	if liveInfo != nil && liveInfo.Network != "" {
-		netTag = " · net: " + liveInfo.Network
-	}
-	fmt.Printf("Nektar v%s dock%s — binary: %s · daemon: %s%s\n", Version, modeTag, exePath, liveURL, netTag)
-	fmt.Println("Docking wires your AI apps into this Nektar node so they share one encrypted, verifiable memory & BSV market.")
-	fmt.Println()
+	printDockSummaryHeader(exePath, liveURL, liveInfo, *dry, *uninstall)
 	printDockResults(results, home, *dry, *uninstall)
 
 	if showProxy || len(results) == 0 {
-		shardHint := *shardFlag
-		if shardHint == "" {
-			shardHint = "welcome"
-		}
-		keyHint := "sk-..."
-		antHint := "sk-ant-..."
-		if tok != "" {
-			keyHint = "nkt:" + tok + ":sk-..."
-			antHint = "nkt:" + tok + ":sk-ant-..."
-		}
-		fmt.Printf(`
-Zero-Code LLM Memory Proxy (works with ANY OpenAI/Anthropic agent):
-  export OPENAI_BASE_URL="%s/v1/proxy/openai/v1"
-  export OPENAI_API_KEY="%s"
-  export ANTHROPIC_BASE_URL="%s/v1/proxy/anthropic"
-  export ANTHROPIC_API_KEY="%s"
-  # Optional headers: X-Nektar-Shard: %s | X-Nektar-Capture: 1 | X-Nektar-Recall: 0
-`, liveURL, keyHint, liveURL, antHint, shardHint)
+		printDockProxyInstructions(liveURL, tok, *shardFlag)
 	}
 
 	if !*uninstall {
@@ -154,6 +114,60 @@ Zero-Code LLM Memory Proxy (works with ANY OpenAI/Anthropic agent):
 		}
 	}
 	return nil
+}
+
+func runLiveDockProbe(liveInfo *server.DaemonInfo) map[string]any {
+	t0 := time.Now()
+	out, err := callLiveAPI(liveInfo, http.MethodPost, "/v1/dock/probe", map[string]any{})
+	if err != nil {
+		return map[string]any{"ok": false, "note": err.Error()}
+	}
+	m, ok := out.(map[string]any)
+	if !ok {
+		return nil
+	}
+	if _, has := m["ttfcMs"]; !has {
+		m["ttfcMs"] = time.Since(t0).Milliseconds()
+	}
+	return m
+}
+
+func printDockSummaryHeader(exePath, liveURL string, liveInfo *server.DaemonInfo, dry, uninstall bool) {
+	modeTag := ""
+	if dry {
+		modeTag = " [dry]"
+	}
+	if uninstall {
+		modeTag += " [uninstall]"
+	}
+	netTag := ""
+	if liveInfo != nil && liveInfo.Network != "" {
+		netTag = " · net: " + liveInfo.Network
+	}
+	fmt.Printf("Nektar v%s dock%s — binary: %s · daemon: %s%s\n", Version, modeTag, exePath, liveURL, netTag)
+	fmt.Println("Docking wires your AI apps into this Nektar node so they share one encrypted, verifiable memory & BSV market.")
+	fmt.Println()
+}
+
+func printDockProxyInstructions(liveURL, tok, shardFlag string) {
+	shardHint := shardFlag
+	if shardHint == "" {
+		shardHint = "welcome"
+	}
+	keyHint := "sk-..."
+	antHint := "sk-ant-..."
+	if tok != "" {
+		keyHint = "nkt:" + tok + ":sk-..."
+		antHint = "nkt:" + tok + ":sk-ant-..."
+	}
+	fmt.Printf(`
+Zero-Code LLM Memory Proxy (works with ANY OpenAI/Anthropic agent):
+  export OPENAI_BASE_URL="%s/v1/proxy/openai/v1"
+  export OPENAI_API_KEY="%s"
+  export ANTHROPIC_BASE_URL="%s/v1/proxy/anthropic"
+  export ANTHROPIC_API_KEY="%s"
+  # Optional headers: X-Nektar-Shard: %s | X-Nektar-Capture: 1 | X-Nektar-Recall: 0
+`, liveURL, keyHint, liveURL, antHint, shardHint)
 }
 
 func tierDisplayName(lvl string) string {
@@ -182,11 +196,12 @@ func printDockResults(results []dock.ApplyResult, home string, dry, uninstall bo
 		if r.Error != "" {
 			state = "error"
 		} else if r.Changed {
-			if dry {
+			switch {
+			case dry:
 				state = "would update"
-			} else if uninstall {
+			case uninstall:
 				state = "removed"
-			} else {
+			default:
 				state = "docked ✓"
 			}
 		}
@@ -198,7 +213,8 @@ func printDockResults(results []dock.ApplyResult, home string, dry, uninstall bo
 }
 
 func printDockProbe(probe map[string]any) {
-	if probe != nil && probe["ok"] == true {
+	switch {
+	case probe != nil && probe["ok"] == true:
 		fmt.Printf("\nLive probe: ✓ PASS — recalled %v fragment(s) in %vms (shards=%v)\n", probe["count"], probe["ttfcMs"], probe["shards"])
 		if tok, _ := probe["receiptToken"].(string); tok != "" {
 			verdict, _ := probe["verdict"].(string)
@@ -208,9 +224,9 @@ func printDockProbe(probe map[string]any) {
 				fmt.Printf("  verify  : %s\n", verifyURL)
 			}
 		}
-	} else if probe != nil {
+	case probe != nil:
 		fmt.Printf("\nLive probe: ! WARN — daemon reachable but probe failed: %v\n", probe["note"])
-	} else {
+	default:
 		fmt.Println("\nLive probe: • daemon not running yet — start with `nektar up` (or `nektar up --network main --confirm I_UNDERSTAND`)")
 	}
 }
@@ -234,202 +250,233 @@ func cmdHook(args []string) error {
 
 	switch sub {
 	case "session-start":
-		if info, ok := detectDaemon(*dataDir, ""); ok {
-			if out, err := callLiveTool(info, "recall", map[string]any{"limit": 8}); err == nil {
-				if txt := formatHookMemoryBullets("nektar session-start memory", out); txt != "" {
-					fmt.Print(txt)
-				}
-				return nil
-			}
-		}
-		dir := strings.TrimSpace(*dataDir)
-		if dir == "" {
-			dir = defaultDataDir()
-		}
-		releaseLock, lockErr := acquireInstanceLock(dir, "hook-session-start")
-		if lockErr != nil {
-			if *verbose {
-				fmt.Fprintf(os.Stderr, "[nektar session-start] skipped offline fallback (daemon lock busy): %v\n", lockErr)
-			}
-			return nil
-		}
-		defer releaseLock()
-		ctx := context.Background()
-		rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
-		if err != nil {
-			if *verbose {
-				fmt.Fprintf(os.Stderr, "[nektar session-start] offline open skipped: %v\n", err)
-			}
-			return nil
-		}
-		defer rt.closeFn()
-		_, _ = rt.mem.EnsureWelcome(ctx)
-		shards, items, _ := rt.mem.RecallAllShards(ctx, memory.RecallInput{Limit: 8})
-		if txt := formatHookMemoryBullets("nektar session-start memory", map[string]any{"shards": shards, "items": items}); txt != "" {
-			fmt.Print(txt)
-		}
-		return nil
-
+		return cmdHookSessionStart(*dataDir, *verbose)
 	case "prefetch":
-		stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 256*1024))
-		var payload struct {
-			Prompt string `json:"prompt"`
-			Query  string `json:"query"`
-		}
-		_ = json.Unmarshal(stdinBytes, &payload)
-		q := strings.TrimSpace(payload.Prompt)
-		if q == "" {
-			q = strings.TrimSpace(payload.Query)
-		}
-		if q == "" {
-			q = strings.TrimSpace(string(stdinBytes))
-		}
-		if info, ok := detectDaemon(*dataDir, ""); ok {
-			if out, err := callLiveTool(info, "recall", map[string]any{"query": q, "limit": 6}); err == nil {
-				if txt := formatHookMemoryBullets("nektar prefetch", out); txt != "" {
-					fmt.Print(txt)
-				}
-				return nil
-			}
-		} else {
-			// Guarded offline fallback only when an existing SQLite DB is present and unlocked.
-			dir := strings.TrimSpace(*dataDir)
-			if dir == "" {
-				dir = defaultDataDir()
-			}
-			if _, sErr := os.Stat(dir + string(os.PathSeparator) + "nektar.sqlite"); sErr == nil {
-				if releaseLock, lockErr := acquireInstanceLock(dir, "hook-prefetch"); lockErr == nil {
-					ctx := context.Background()
-					if rt, rErr := openRuntime(ctx, "", *dataDir, DefaultLocalPort); rErr == nil {
-						shards, items, _ := rt.mem.RecallAllShards(ctx, memory.RecallInput{Query: q, Limit: 6})
-						rt.closeFn()
-						if txt := formatHookMemoryBullets("nektar prefetch", map[string]any{"shards": shards, "items": items}); txt != "" {
-							fmt.Print(txt)
-						}
-					}
-					releaseLock()
-					return nil
-				}
-			}
-			if *verbose {
-				fmt.Fprintln(os.Stderr, "[nektar prefetch] no running daemon — start `nektar up`")
-			}
-		}
-		return nil
-
+		return cmdHookPrefetch(*dataDir, *verbose)
 	case "verify-receipt":
-		stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
-		// Prevent infinite Stop-hook loops when Claude Code retries after a block.
-		var hookEnv struct {
-			StopHookActive bool `json:"stop_hook_active"`
-		}
-		if json.Unmarshal(stdinBytes, &hookEnv) == nil && hookEnv.StopHookActive {
-			return nil
-		}
-		text := string(stdinBytes)
-		if fs.NArg() > 0 {
-			text += " " + strings.Join(fs.Args(), " ")
-		}
-		rawTokens := receiptRe.FindAllString(text, -1)
-		if len(rawTokens) == 0 {
-			return nil
-		}
-		seenTok := make(map[string]bool, len(rawTokens))
-		tokens := make([]string, 0, len(rawTokens))
-		for _, t := range rawTokens {
-			if !seenTok[t] {
-				seenTok[t] = true
-				tokens = append(tokens, t)
-			}
-		}
-		info, live := detectDaemon(*dataDir, "")
-		var failedReasons []string
-		results := make([]any, 0, len(tokens))
-		for _, tok := range tokens {
-			var res any
-			var vErr error
-			if live {
-				res, vErr = callLiveTool(info, "verifyReceipt", map[string]any{"token": tok})
-			} else {
-				ctx := context.Background()
-				rt, rErr := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
-				if rErr != nil {
-					vErr = fmt.Errorf("open runtime: %w", rErr)
-				} else {
-					res, vErr = rt.mem.VerifyReceipt(ctx, tok)
-					rt.closeFn()
-				}
-			}
-			if vErr != nil {
-				failedReasons = append(failedReasons, fmt.Sprintf("%s: verification error (%v)", tok, vErr))
-				continue
-			}
-			if res == nil {
-				failedReasons = append(failedReasons, fmt.Sprintf("%s: empty verification response", tok))
-				continue
-			}
-			results = append(results, res)
-			b, mErr := json.Marshal(res)
-			if mErr != nil {
-				failedReasons = append(failedReasons, fmt.Sprintf("%s: marshal verification response: %v", tok, mErr))
-				continue
-			}
-			var v struct {
-				OK      bool   `json:"ok"`
-				Verdict string `json:"verdict"`
-				Reason  string `json:"reason"`
-			}
-			if uErr := json.Unmarshal(b, &v); uErr != nil {
-				failedReasons = append(failedReasons, fmt.Sprintf("%s: invalid verification payload (%v)", tok, uErr))
-				continue
-			}
-			if !v.OK || v.Verdict == "red" {
-				reason := v.Reason
-				if reason == "" {
-					reason = "verdict=" + v.Verdict
-				}
-				failedReasons = append(failedReasons, fmt.Sprintf("%s: %s", tok, reason))
-			}
-		}
-		if len(failedReasons) > 0 {
-			if !*codexMode {
-				return printJSON(map[string]any{
-					"decision": "block",
-					"reason":   "Nektar receipt verification failed: " + strings.Join(failedReasons, "; ") + " — re-ground via groundedAnswer or state answer is ungrounded.",
-					"verified": results,
-				})
-			}
-			return fmt.Errorf("nektar receipt verification failed: %s", strings.Join(failedReasons, "; "))
-		}
-		return printJSON(map[string]any{"verified": results})
-
+		return cmdHookVerifyReceipt(*dataDir, *codexMode, fs.Args())
 	case "outcome":
-		ofs := flag.NewFlagSet("hook outcome", flag.ExitOnError)
-		exitCode := ofs.Int("exit-code", 0, "Task/test exit code (0 = success, non-zero = failure)")
-		dealID := ofs.String("deal-id", "", "Optional settled deal ID (defaults to latest settled buyer deal)")
-		note := ofs.String("note", "", "Optional short note describing outcome")
-		oDataDir := ofs.String("data-dir", *dataDir, "Data directory override")
-		_ = ofs.Parse(fs.Args())
-		info, live := detectDaemon(*oDataDir, "")
-		if !live || info == nil {
-			return nil
-		}
-		out, err := callLiveAPI(info, http.MethodPost, "/v1/reputation/outcome", map[string]any{
-			"dealId":   strings.TrimSpace(*dealID),
-			"exitCode": *exitCode,
-			"note":     strings.TrimSpace(*note),
-		})
-		if err != nil {
-			if *verbose {
-				fmt.Fprintf(os.Stderr, "[nektar hook outcome] %v\n", err)
-			}
-			return nil
-		}
-		return printJSON(out)
-
+		return cmdHookOutcome(*dataDir, *verbose, fs.Args())
 	default:
 		return fmt.Errorf("unknown hook subcommand %q (use session-start, prefetch, verify-receipt, or outcome)", sub)
 	}
+}
+
+func cmdHookSessionStart(dataDir string, verbose bool) error {
+	if info, ok := detectDaemon(dataDir, ""); ok {
+		if out, err := callLiveTool(info, "recall", map[string]any{"limit": 8}); err == nil {
+			if txt := formatHookMemoryBullets("nektar session-start memory", out); txt != "" {
+				fmt.Print(txt)
+			}
+			return nil
+		}
+	}
+	dir := strings.TrimSpace(dataDir)
+	if dir == "" {
+		dir = defaultDataDir()
+	}
+	releaseLock, lockErr := acquireInstanceLock(dir, "hook-session-start")
+	if lockErr != nil {
+		if verbose {
+			fmt.Fprintf(os.Stderr, "[nektar session-start] skipped offline fallback (daemon lock busy): %v\n", lockErr)
+		}
+		return nil
+	}
+	defer releaseLock()
+	ctx := context.Background()
+	rt, err := openRuntime(ctx, "", dataDir, DefaultLocalPort)
+	if err != nil {
+		if verbose {
+			fmt.Fprintf(os.Stderr, "[nektar session-start] offline open skipped: %v\n", err)
+		}
+		return nil
+	}
+	defer rt.closeFn()
+	_, _ = rt.mem.EnsureWelcome(ctx)
+	shards, items, _ := rt.mem.RecallAllShards(ctx, memory.RecallInput{Limit: 8})
+	if txt := formatHookMemoryBullets("nektar session-start memory", map[string]any{"shards": shards, "items": items}); txt != "" {
+		fmt.Print(txt)
+	}
+	return nil
+}
+
+func cmdHookPrefetch(dataDir string, verbose bool) error {
+	stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 256*1024))
+	var payload struct {
+		Prompt string `json:"prompt"`
+		Query  string `json:"query"`
+	}
+	_ = json.Unmarshal(stdinBytes, &payload)
+	q := strings.TrimSpace(payload.Prompt)
+	if q == "" {
+		q = strings.TrimSpace(payload.Query)
+	}
+	if q == "" {
+		q = strings.TrimSpace(string(stdinBytes))
+	}
+	if info, ok := detectDaemon(dataDir, ""); ok {
+		if out, err := callLiveTool(info, "recall", map[string]any{"query": q, "limit": 6}); err == nil {
+			if txt := formatHookMemoryBullets("nektar prefetch", out); txt != "" {
+				fmt.Print(txt)
+			}
+		}
+		return nil
+	}
+	if !runOfflineHookPrefetch(dataDir, q) && verbose {
+		fmt.Fprintln(os.Stderr, "[nektar prefetch] no running daemon — start `nektar up`")
+	}
+	return nil
+}
+
+func runOfflineHookPrefetch(dataDir, query string) bool {
+	dir := strings.TrimSpace(dataDir)
+	if dir == "" {
+		dir = defaultDataDir()
+	}
+	if _, sErr := os.Stat(dir + string(os.PathSeparator) + "nektar.sqlite"); sErr != nil {
+		return false
+	}
+	releaseLock, lockErr := acquireInstanceLock(dir, "hook-prefetch")
+	if lockErr != nil {
+		return false
+	}
+	defer releaseLock()
+	ctx := context.Background()
+	rt, rErr := openRuntime(ctx, "", dataDir, DefaultLocalPort)
+	if rErr != nil {
+		return true
+	}
+	shards, items, _ := rt.mem.RecallAllShards(ctx, memory.RecallInput{Query: query, Limit: 6})
+	rt.closeFn()
+	if txt := formatHookMemoryBullets("nektar prefetch", map[string]any{"shards": shards, "items": items}); txt != "" {
+		fmt.Print(txt)
+	}
+	return true
+}
+
+func extractUniqueReceipts(text string) []string {
+	rawTokens := receiptRe.FindAllString(text, -1)
+	if len(rawTokens) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(rawTokens))
+	tokens := make([]string, 0, len(rawTokens))
+	for _, t := range rawTokens {
+		if !seen[t] {
+			seen[t] = true
+			tokens = append(tokens, t)
+		}
+	}
+	return tokens
+}
+
+func verifyHookReceiptToken(tok, dataDir string, info *server.DaemonInfo, live bool) (any, string) {
+	var res any
+	var vErr error
+	if live {
+		res, vErr = callLiveTool(info, "verifyReceipt", map[string]any{"token": tok})
+	} else {
+		ctx := context.Background()
+		rt, rErr := openRuntime(ctx, "", dataDir, DefaultLocalPort)
+		if rErr != nil {
+			vErr = fmt.Errorf("open runtime: %w", rErr)
+		} else {
+			res, vErr = rt.mem.VerifyReceipt(ctx, tok)
+			rt.closeFn()
+		}
+	}
+	if vErr != nil {
+		return nil, fmt.Sprintf("%s: verification error (%v)", tok, vErr)
+	}
+	if res == nil {
+		return nil, fmt.Sprintf("%s: empty verification response", tok)
+	}
+	b, mErr := json.Marshal(res)
+	if mErr != nil {
+		return res, fmt.Sprintf("%s: marshal verification response: %v", tok, mErr)
+	}
+	var v struct {
+		OK      bool   `json:"ok"`
+		Verdict string `json:"verdict"`
+		Reason  string `json:"reason"`
+	}
+	if uErr := json.Unmarshal(b, &v); uErr != nil {
+		return res, fmt.Sprintf("%s: invalid verification payload (%v)", tok, uErr)
+	}
+	if !v.OK || v.Verdict == "red" {
+		reason := v.Reason
+		if reason == "" {
+			reason = "verdict=" + v.Verdict
+		}
+		return res, fmt.Sprintf("%s: %s", tok, reason)
+	}
+	return res, ""
+}
+
+func cmdHookVerifyReceipt(dataDir string, codexMode bool, extraArgs []string) error {
+	stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
+	var hookEnv struct {
+		StopHookActive bool `json:"stop_hook_active"`
+	}
+	if json.Unmarshal(stdinBytes, &hookEnv) == nil && hookEnv.StopHookActive {
+		return nil
+	}
+	text := string(stdinBytes)
+	if len(extraArgs) > 0 {
+		text += " " + strings.Join(extraArgs, " ")
+	}
+	tokens := extractUniqueReceipts(text)
+	if len(tokens) == 0 {
+		return nil
+	}
+	info, live := detectDaemon(dataDir, "")
+	var failedReasons []string
+	results := make([]any, 0, len(tokens))
+	for _, tok := range tokens {
+		res, failReason := verifyHookReceiptToken(tok, dataDir, info, live)
+		if res != nil {
+			results = append(results, res)
+		}
+		if failReason != "" {
+			failedReasons = append(failedReasons, failReason)
+		}
+	}
+	if len(failedReasons) > 0 {
+		if !codexMode {
+			return printJSON(map[string]any{
+				"decision": "block",
+				"reason":   "Nektar receipt verification failed: " + strings.Join(failedReasons, "; ") + " — re-ground via groundedAnswer or state answer is ungrounded.",
+				"verified": results,
+			})
+		}
+		return fmt.Errorf("nektar receipt verification failed: %s", strings.Join(failedReasons, "; "))
+	}
+	return printJSON(map[string]any{"verified": results})
+}
+
+func cmdHookOutcome(dataDir string, verbose bool, extraArgs []string) error {
+	ofs := flag.NewFlagSet("hook outcome", flag.ExitOnError)
+	exitCode := ofs.Int("exit-code", 0, "Task/test exit code (0 = success, non-zero = failure)")
+	dealID := ofs.String("deal-id", "", "Optional settled deal ID (defaults to latest settled buyer deal)")
+	note := ofs.String("note", "", "Optional short note describing outcome")
+	oDataDir := ofs.String("data-dir", dataDir, "Data directory override")
+	_ = ofs.Parse(extraArgs)
+	info, live := detectDaemon(*oDataDir, "")
+	if !live || info == nil {
+		return nil
+	}
+	out, err := callLiveAPI(info, http.MethodPost, "/v1/reputation/outcome", map[string]any{
+		"dealId":   strings.TrimSpace(*dealID),
+		"exitCode": *exitCode,
+		"note":     strings.TrimSpace(*note),
+	})
+	if err != nil {
+		if verbose {
+			fmt.Fprintf(os.Stderr, "[nektar hook outcome] %v\n", err)
+		}
+		return nil
+	}
+	return printJSON(out)
 }
 
 // formatHookMemoryBullets renders recalled fragments as compact, model-friendly `[shard:seq]` bullet lines

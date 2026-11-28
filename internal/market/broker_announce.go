@@ -36,41 +36,9 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 	}
 	shard := strings.TrimSpace(in.Shard)
 	// Fail-closed secret/PII scrub BEFORE arming any shard for sale!
-	hasUndistilled := false
-	hasAnyFrag := false
-	if b.mem != nil {
-		if frags, rErr := b.mem.Recall(ctx, memory.RecallInput{
-			Shard:        shard,
-			Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
-			Action:       "disclose",
-			DisallowBorg: true,
-		}); rErr == nil {
-			for _, f := range frags {
-				hasAnyFrag = true
-				sr := distill.Scrub(f.Text)
-				if sr.Verdict == distill.ScrubBlocked {
-					ruleID := "secret-detected"
-					if len(sr.BlockedRules) > 0 {
-						ruleID = sr.BlockedRules[0]
-					}
-					if b.mem.DB() != nil {
-						if qErr := b.mem.DB().RecordDistillQuarantine(store.DistillQuarantineRecord{
-							ID:          fmt.Sprintf("sell-%s-%d-%s", shard, f.Seq, ruleID),
-							Shard:       shard,
-							Seq:         f.Seq,
-							RuleID:      ruleID,
-							ContentHash: sr.ContentHashHex,
-						}); qErr != nil {
-							log.Printf("market: record distill quarantine %s#%d: %v", shard, f.Seq, qErr)
-						}
-					}
-					return ArmSellResult{}, fmt.Errorf("market: cannot arm shard %q for sale — secret/PII blocked by rule %s (run `nektar distill` to sanitize)", shard, ruleID)
-				}
-				if !f.Distilled {
-					hasUndistilled = true
-				}
-			}
-		}
+	hasAnyFrag, hasUndistilled, scrubErr := b.scrubShardBeforeArmSell(ctx, shard)
+	if scrubErr != nil {
+		return ArmSellResult{}, scrubErr
 	}
 	if len(in.Domains) == 0 {
 		in.Domains = []string{"general"}
@@ -139,45 +107,9 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 		log.Printf("market: announce self after arming %s: %v", listing.Shard, annErr)
 	}
 
-	var blocked []string
-	if hasAnyFrag && hasUndistilled && !in.AllowRaw {
-		blocked = append(blocked, "raw_shard_requires_distill_or_allow_raw")
-	}
-	var zcMax uint64
-	if b.engine != nil && b.engine.Policy() != nil {
-		if sErr := SyncPolicyFromDB(b.mem.DB(), b.engine.Policy()); sErr != nil {
-			return ArmSellResult{}, sErr
-		}
-		kill, _, _, _, _, _, sellerOK := b.engine.Policy().Snapshot()
-		zcMax, _, _ = b.engine.Policy().ZeroConfLimits()
-		if kill {
-			blocked = append(blocked, "kill_switch_engaged")
-		}
-		if !b.cfg.IsHub && !sellerOK {
-			blocked = append(blocked, "seller_policy_needed")
-		}
-	}
-	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().Network() != "memory" {
-		if b.mem.Chain().BalanceSats() == 0 {
-			blocked = append(blocked, "wallet_unfunded")
-		}
-		hasUsableAnchor := false
-		if frags, rErr := b.mem.Recall(ctx, memory.RecallInput{
-			Shard:        listing.Shard,
-			Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
-			Action:       "disclose",
-			DisallowBorg: true,
-		}); rErr == nil {
-			for _, f := range frags {
-				if f.AnchorState == "mined" || (f.AnchorTxID != "" && zcMax > 0 && listing.PriceSats <= zcMax) {
-					hasUsableAnchor = true
-					break
-				}
-			}
-		}
-		if !hasUsableAnchor {
-			blocked = append(blocked, "anchor_pending_mine")
-		}
+	blocked, evalErr := b.evaluateArmSellReadiness(ctx, listing, hasAnyFrag, hasUndistilled, in.AllowRaw)
+	if evalErr != nil {
+		return ArmSellResult{}, evalErr
 	}
 
 	res := ArmSellResult{
@@ -193,6 +125,100 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 		})
 	}
 	return res, nil
+}
+
+func (b *Broker) scrubShardBeforeArmSell(ctx context.Context, shard string) (hasAnyFrag, hasUndistilled bool, err error) {
+	if b.mem == nil {
+		return false, false, nil
+	}
+	frags, rErr := b.mem.Recall(ctx, memory.RecallInput{
+		Shard:        shard,
+		Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
+		Action:       "disclose",
+		DisallowBorg: true,
+	})
+	if rErr != nil {
+		return false, false, nil
+	}
+	for _, f := range frags {
+		hasAnyFrag = true
+		sr := distill.Scrub(f.Text)
+		if sr.Verdict == distill.ScrubBlocked {
+			ruleID := "secret-detected"
+			if len(sr.BlockedRules) > 0 {
+				ruleID = sr.BlockedRules[0]
+			}
+			b.recordSellQuarantine(shard, f.Seq, ruleID, sr.ContentHashHex)
+			return true, hasUndistilled, fmt.Errorf("market: cannot arm shard %q for sale — secret/PII blocked by rule %s (run `nektar distill` to sanitize)", shard, ruleID)
+		}
+		if !f.Distilled {
+			hasUndistilled = true
+		}
+	}
+	return hasAnyFrag, hasUndistilled, nil
+}
+
+func (b *Broker) recordSellQuarantine(shard string, seq int64, ruleID, contentHash string) {
+	if b.mem == nil || b.mem.DB() == nil {
+		return
+	}
+	if qErr := b.mem.DB().RecordDistillQuarantine(store.DistillQuarantineRecord{
+		ID:          fmt.Sprintf("sell-%s-%d-%s", shard, seq, ruleID),
+		Shard:       shard,
+		Seq:         seq,
+		RuleID:      ruleID,
+		ContentHash: contentHash,
+	}); qErr != nil {
+		log.Printf("market: record distill quarantine %s#%d: %v", shard, seq, qErr)
+	}
+}
+
+func (b *Broker) evaluateArmSellReadiness(ctx context.Context, listing store.SellListing, hasAnyFrag, hasUndistilled, allowRaw bool) ([]string, error) {
+	var blocked []string
+	if hasAnyFrag && hasUndistilled && !allowRaw {
+		blocked = append(blocked, "raw_shard_requires_distill_or_allow_raw")
+	}
+	var zcMax uint64
+	if b.engine != nil && b.engine.Policy() != nil {
+		if sErr := SyncPolicyFromDB(b.mem.DB(), b.engine.Policy()); sErr != nil {
+			return nil, sErr
+		}
+		kill, _, _, _, _, _, sellerOK := b.engine.Policy().Snapshot()
+		zcMax, _, _ = b.engine.Policy().ZeroConfLimits()
+		if kill {
+			blocked = append(blocked, "kill_switch_engaged")
+		}
+		if !b.cfg.IsHub && !sellerOK {
+			blocked = append(blocked, "seller_policy_needed")
+		}
+	}
+	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().Network() != "memory" {
+		if b.mem.Chain().BalanceSats() == 0 {
+			blocked = append(blocked, "wallet_unfunded")
+		}
+		if !b.shardHasUsableAnchor(ctx, listing.Shard, listing.PriceSats, zcMax) {
+			blocked = append(blocked, "anchor_pending_mine")
+		}
+	}
+	return blocked, nil
+}
+
+func (b *Broker) shardHasUsableAnchor(ctx context.Context, shard string, priceSats, zcMax uint64) bool {
+	frags, rErr := b.mem.Recall(ctx, memory.RecallInput{
+		Shard:        shard,
+		Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
+		Action:       "disclose",
+		DisallowBorg: true,
+	})
+	if rErr != nil {
+		return false
+	}
+	for _, f := range frags {
+		if f.AnchorState == "mined" || (f.AnchorTxID != "" && zcMax > 0 && priceSats <= zcMax) {
+			return true
+		}
+	}
+	return false
 }
 
 // sweepOpenWantsForListing queries active Hubs' ls_nektar index for live WantAds matching listing.Domains
@@ -223,53 +249,58 @@ func (b *Broker) sweepOpenWantsForListing(ctx context.Context, listing store.Sel
 			"query":   q,
 		})
 		for _, h := range hosts {
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(h, "/")+"/lookup", bytes.NewReader(qBytes))
-			if err != nil {
-				continue
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := b.httpClient.Do(req)
-			if err != nil || resp.StatusCode != http.StatusOK {
-				if resp != nil {
-					resp.Body.Close()
-				}
-				continue
-			}
-			var ans struct {
-				Result []bstack.MarketEvent `json:"result"`
-			}
-			_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&ans)
-			resp.Body.Close()
-			for _, ev := range ans.Result {
-				payload, ok, _ := b.verifyMarketEventBEEF(ctx, ev)
-				if !ok || payload.Kind != bstack.KindWant {
-					continue
-				}
-				sw, decErr := bstack.DecodeWantPayload(payload.Body)
-				if decErr != nil || sw.Want.Net != myNet || sw.Want.Exp <= nowMs || sw.Want.Exp > maxExpMs {
-					continue
-				}
-				if sw.Want.Pub == "" || strings.EqualFold(sw.Want.Pub, myPub) {
-					continue
-				}
-				if bstack.VerifyArtifactRaw(sw.Want.Pub, sw.Sig, sw.Want.DomainTag(), sw.RawCBOR) != nil {
-					continue
-				}
-				b.mu.Lock()
-				_, seen := b.seenWants[sw.Want.WantID]
-				if !seen {
-					b.seenWants[sw.Want.WantID] = time.Now().Unix()
-				}
-				b.mu.Unlock()
-				b.autoQuoteWant(ctx, sw.Want)
+			for _, ev := range b.fetchHubLookupEvents(ctx, h, qBytes) {
+				b.quoteSweptWantEvent(ctx, ev, myNet, myPub, nowMs, maxExpMs)
 			}
 		}
 	}
 }
 
-// AnnounceSelf publishes this node's signed AnnounceAd to the enumerable `dir` lane across active hubs.
-func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
-	listings, _ := b.mem.DB().ListSellListings()
+func (b *Broker) fetchHubLookupEvents(ctx context.Context, host string, qBytes []byte) []bstack.MarketEvent {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(host, "/")+"/lookup", bytes.NewReader(qBytes))
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.httpClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return nil
+	}
+	defer resp.Body.Close()
+	var ans struct {
+		Result []bstack.MarketEvent `json:"result"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&ans)
+	return ans.Result
+}
+
+func (b *Broker) quoteSweptWantEvent(ctx context.Context, ev bstack.MarketEvent, myNet, myPub string, nowMs, maxExpMs int64) {
+	payload, ok, _ := b.verifyMarketEventBEEF(ctx, ev)
+	if !ok || payload.Kind != bstack.KindWant {
+		return
+	}
+	sw, decErr := bstack.DecodeWantPayload(payload.Body)
+	if decErr != nil || sw.Want.Net != myNet || sw.Want.Exp <= nowMs || sw.Want.Exp > maxExpMs {
+		return
+	}
+	if sw.Want.Pub == "" || strings.EqualFold(sw.Want.Pub, myPub) {
+		return
+	}
+	if bstack.VerifyArtifactRaw(sw.Want.Pub, sw.Sig, sw.Want.DomainTag(), sw.RawCBOR) != nil {
+		return
+	}
+	b.mu.Lock()
+	if _, seen := b.seenWants[sw.Want.WantID]; !seen {
+		b.seenWants[sw.Want.WantID] = time.Now().Unix()
+	}
+	b.mu.Unlock()
+	b.autoQuoteWant(ctx, sw.Want)
+}
+
+func collectActiveSellDomains(listings []store.SellListing) []string {
 	domSeen := make(map[string]bool)
 	var sellDoms []string
 	for _, l := range listings {
@@ -283,6 +314,90 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 			}
 		}
 	}
+	return sellDoms
+}
+
+func (b *Broker) enrichAnnouncePacks(ctx context.Context, listings []store.SellListing, packs []bstack.PackRef, pubURL string, hasActiveBond bool) []bstack.PackRef {
+	packIdx := make(map[string]int, len(packs))
+	for i, p := range packs {
+		packIdx[p.Shard] = i
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(pubURL), "/")
+	for _, l := range listings {
+		if !l.Active {
+			continue
+		}
+		ref := b.buildListingPackRef(ctx, l, baseURL, hasActiveBond)
+		if idx, exists := packIdx[l.Shard]; exists {
+			if ref.ChirpURL == "" {
+				ref.ChirpURL = packs[idx].ChirpURL
+			}
+			if ref.RootHex == "" {
+				ref.RootHex = packs[idx].RootHex
+			}
+			if ref.OntologyID == "" {
+				ref.OntologyID = packs[idx].OntologyID
+			}
+			ref.TargetOntologyID = packs[idx].TargetOntologyID
+			packs[idx] = ref
+		} else if len(packs) < 16 {
+			packIdx[l.Shard] = len(packs)
+			packs = append(packs, ref)
+		}
+	}
+	return packs
+}
+
+func (b *Broker) buildListingPackRef(ctx context.Context, l store.SellListing, baseURL string, hasActiveBond bool) bstack.PackRef {
+	modeStrs := l.EnabledModes()
+	var queryEP, feedEP string
+	if baseURL != "" {
+		if l.SupportsMode(string(nmu.ModePerQuery)) {
+			queryEP = baseURL + "/v1/market/query"
+		}
+		if l.SupportsMode(string(nmu.ModeSubscription)) {
+			feedEP = baseURL + "/v1/market/feeds/" + l.Shard
+		}
+	}
+	bestGrade, avgUnits, fragCount, fragOnt := b.summarizeListingNMU(ctx, l, hasActiveBond, feedEP)
+	ontID := strings.ToLower(strings.TrimSpace(l.OntologyID))
+	if ontID == "" {
+		ontID = fragOnt
+	}
+	if len(ontID) != 64 {
+		ontID = ""
+	}
+	var spotPrice, unitRate uint64
+	if l.PriceSats > 0 {
+		dp := ParseDynamicPriceState(l.DynamicPricingJSON, l.PriceSats)
+		dp.PerUnitMode = l.PricePerUnit || dp.PerUnitMode
+		spotPrice, unitRate = dp.QuoteForFactPack(l.PriceSats, avgUnits, false, 0)
+	}
+	return bstack.PackRef{
+		Shard:                 l.Shard,
+		Domains:               append([]string(nil), l.Domains...),
+		OntologyID:            ontID,
+		Count:                 fragCount,
+		Grade:                 string(bestGrade),
+		UnitCount:             avgUnits,
+		PricingMode:           modeStrs[0],
+		EnabledModes:          modeStrs,
+		PriceSats:             spotPrice,
+		SatsPer1kUnits:        unitRate,
+		QueryPriceSats:        l.QueryPriceSats,
+		SubscriptionPriceSats: l.SubscriptionPriceSats,
+		SubscriptionSec:       l.EffectiveSubscriptionDurationSec(),
+		FreshnessClass:        l.FreshnessClass,
+		UsageRights:           string(nmu.EffectiveRights(nmu.UsageRights(l.UsageRights))),
+		QueryEndpoint:         queryEP,
+		FeedEndpoint:          feedEP,
+	}
+}
+
+// AnnounceSelf publishes this node's signed AnnounceAd to the enumerable `dir` lane across active hubs.
+func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
+	listings, _ := b.mem.DB().ListSellListings()
+	sellDoms := collectActiveSellDomains(listings)
 	b.mu.RLock()
 	pubURL := b.cfg.PublicURL
 	office := b.cfg.BboxOffice
@@ -302,77 +417,7 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 		}
 	}
 
-	// Enrich AnnounceAd.Packs with multi-mode NMU-1 summaries for active listings so ls_nektar &
-	// GET /v1/market/ticker discover spot, per_query, and subscription markets cleanly.
-	packIdx := make(map[string]int, len(packs))
-	for i, p := range packs {
-		packIdx[p.Shard] = i
-	}
-	baseURL := strings.TrimRight(strings.TrimSpace(pubURL), "/")
-	for _, l := range listings {
-		if !l.Active {
-			continue
-		}
-		modeStrs := l.EnabledModes()
-		var queryEP, feedEP string
-		if baseURL != "" {
-			if l.SupportsMode(string(nmu.ModePerQuery)) {
-				queryEP = baseURL + "/v1/market/query"
-			}
-			if l.SupportsMode(string(nmu.ModeSubscription)) {
-				feedEP = baseURL + "/v1/market/feeds/" + l.Shard
-			}
-		}
-		bestGrade, avgUnits, fragCount, fragOnt := b.summarizeListingNMU(ctx, l, hasActiveBond, feedEP)
-		ontID := strings.ToLower(strings.TrimSpace(l.OntologyID))
-		if ontID == "" {
-			ontID = fragOnt
-		}
-		if len(ontID) != 64 {
-			ontID = ""
-		}
-		var spotPrice, unitRate uint64
-		if l.PriceSats > 0 {
-			dp := ParseDynamicPriceState(l.DynamicPricingJSON, l.PriceSats)
-			dp.PerUnitMode = l.PricePerUnit || dp.PerUnitMode
-			spotPrice, unitRate = dp.QuoteForFactPack(l.PriceSats, avgUnits, false, 0)
-		}
-		ref := bstack.PackRef{
-			Shard:                 l.Shard,
-			Domains:               append([]string(nil), l.Domains...),
-			OntologyID:            ontID,
-			Count:                 fragCount,
-			Grade:                 string(bestGrade),
-			UnitCount:             avgUnits,
-			PricingMode:           modeStrs[0],
-			EnabledModes:          modeStrs,
-			PriceSats:             spotPrice,
-			SatsPer1kUnits:        unitRate,
-			QueryPriceSats:        l.QueryPriceSats,
-			SubscriptionPriceSats: l.SubscriptionPriceSats,
-			SubscriptionSec:       l.EffectiveSubscriptionDurationSec(),
-			FreshnessClass:        l.FreshnessClass,
-			UsageRights:           string(nmu.EffectiveRights(nmu.UsageRights(l.UsageRights))),
-			QueryEndpoint:         queryEP,
-			FeedEndpoint:          feedEP,
-		}
-		if idx, exists := packIdx[l.Shard]; exists {
-			if ref.ChirpURL == "" {
-				ref.ChirpURL = packs[idx].ChirpURL
-			}
-			if ref.RootHex == "" {
-				ref.RootHex = packs[idx].RootHex
-			}
-			if ref.OntologyID == "" {
-				ref.OntologyID = packs[idx].OntologyID
-			}
-			ref.TargetOntologyID = packs[idx].TargetOntologyID
-			packs[idx] = ref
-		} else if len(packs) < 16 {
-			packIdx[l.Shard] = len(packs)
-			packs = append(packs, ref)
-		}
-	}
+	packs = b.enrichAnnouncePacks(ctx, listings, packs, pubURL, hasActiveBond)
 
 	var hubRole, hubPayKey, hubTermsURL string
 	var hubFees *bstack.HubFeeAdvert

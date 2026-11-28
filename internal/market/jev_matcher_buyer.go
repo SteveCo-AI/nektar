@@ -13,6 +13,136 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
+type buyerOfferEvalMeta struct {
+	relBP  int64
+	confBP int64
+	suspBP int64
+}
+
+func fuseBuyerOfferScores(
+	baseRanked []ScoredOffer,
+	evalCount int,
+	resp *jev.Response,
+	bestChoice string,
+	bestConfBP int64,
+	aiPol AIMatchingPolicy,
+) ([]ScoredOffer, map[string]buyerOfferEvalMeta) {
+	metaByOfferID := make(map[string]buyerOfferEvalMeta, evalCount)
+	fused := make([]ScoredOffer, 0, len(baseRanked))
+	for i, so := range baseRanked {
+		item := so
+		if item.BaseScoreBP == 0 {
+			item.BaseScoreBP = item.ScoreBP
+		}
+		if i < evalCount {
+			var meta buyerOfferEvalMeta
+			item, meta = scoreSingleBuyerOfferJev(item, fmt.Sprintf("o%d", i), resp, bestChoice, bestConfBP, aiPol)
+			metaByOfferID[item.Offer.OfferID] = meta
+		}
+		fused = append(fused, item)
+	}
+	sort.SliceStable(fused, func(i, j int) bool {
+		if fused[i].ScoreBP != fused[j].ScoreBP {
+			return fused[i].ScoreBP > fused[j].ScoreBP
+		}
+		if fused[i].Offer.PriceSats != fused[j].Offer.PriceSats {
+			return fused[i].Offer.PriceSats < fused[j].Offer.PriceSats
+		}
+		return fused[i].Offer.OfferID < fused[j].Offer.OfferID
+	})
+	return fused, metaByOfferID
+}
+
+func scoreSingleBuyerOfferJev(
+	item ScoredOffer,
+	oid string,
+	resp *jev.Response,
+	bestChoice string,
+	bestConfBP int64,
+	aiPol AIMatchingPolicy,
+) (ScoredOffer, buyerOfferEvalMeta) {
+	relAns := resp.Answers["rel_"+oid]
+	suspAns := resp.Answers["susp_"+oid]
+	relScore, _ := relAns.ScoreValue()
+	relBP := quantizeBP(relScore / 4.0)
+	confBP := answerConfidenceBP(relAns)
+	suspP, _ := suspAns.NoulProb()
+	suspBP := quantizeBP(suspP)
+
+	semBP := ((relBP * confBP) / 10000) * aiPol.MaxRelevanceWeightBP / 10000
+	if bestChoice == oid && bestConfBP >= aiPol.MinConfidenceBP && suspBP <= aiPol.MaxAbuseProbBP {
+		bonus := min(aiPol.MaxRelevanceWeightBP/5, 500)
+		semBP = min(semBP+bonus, aiPol.MaxRelevanceWeightBP)
+	}
+	if suspBP > aiPol.MaxAbuseProbBP {
+		penalty := (suspBP * aiPol.MaxRelevanceWeightBP) / 10000
+		semBP = max(semBP-penalty, -aiPol.MaxRelevanceWeightBP)
+		item.RiskFlag = "suspicious"
+	}
+	item.SemanticScoreBP = semBP
+	item.ConfidenceBP = confBP
+	item.ScoreBP = item.BaseScoreBP + semBP
+	item.Reason = fmt.Sprintf("base=%d sem=%+d rel=%d conf=%d susp=%d", item.BaseScoreBP, semBP, relBP, confBP, suspBP)
+	return item, buyerOfferEvalMeta{relBP: relBP, confBP: confBP, suspBP: suspBP}
+}
+
+func checkBuyerHardRejections(offerID, bestChoice, globalRisk string, topMeta buyerOfferEvalMeta, aiPol AIMatchingPolicy) string {
+	if topMeta.suspBP >= 8000 || (globalRisk == "prompt_injection" && topMeta.suspBP > aiPol.MaxAbuseProbBP) {
+		return fmt.Sprintf("jev rejected suspicious/injected offer %s (susp=%d bp, risk=%s)", offerID, topMeta.suspBP, globalRisk)
+	}
+	if bestChoice == "none" && topMeta.relBP < aiPol.MinBuyerRelevanceBP {
+		return fmt.Sprintf("jev found no relevant offers (best relevance %d bp < floor %d bp)", topMeta.relBP, aiPol.MinBuyerRelevanceBP)
+	}
+	if topMeta.relBP < aiPol.MinBuyerRelevanceBP {
+		return fmt.Sprintf("top offer %s relevance (%d bp) below buyer floor (%d bp)", offerID, topMeta.relBP, aiPol.MinBuyerRelevanceBP)
+	}
+	return ""
+}
+
+func evalBuyerCedarPostMatch(cedarPolicy string, want bstack.WantAd, topOffer bstack.OfferAd, reps map[string]store.SellerReputation, audit MatchAudit) (bool, string) {
+	dom := ""
+	if len(want.Domains) > 0 {
+		dom = want.Domains[0]
+	}
+	var settled, failed int64
+	if reps != nil {
+		if r, ok := reps[topOffer.Pub]; ok {
+			settled = r.SettledDeals
+			failed = r.FailedDeals
+		}
+	}
+	mctx := policy.MatchContext{
+		Role:         "buyer",
+		RelevanceBP:  audit.RelevanceBP,
+		ConfidenceBP: audit.ConfidenceBP,
+		AbuseProbBP:  audit.AbuseProbBP,
+		PolicyFitBP:  audit.PolicyFitBP,
+		PriceSats:    int64(topOffer.PriceSats),
+		MaxSats:      int64(want.MaxSats),
+		SettledDeals: settled,
+		FailedDeals:  failed,
+		IsHub:        topOffer.IsHub,
+		Direct:       topOffer.Direct,
+		RiskFlag:     audit.RiskFlag,
+		Domain:       dom,
+	}
+	res := policy.Resource{
+		Type:  "Offer",
+		ID:    topOffer.OfferID,
+		Level: 0,
+		Shard: topOffer.Shard,
+		Class: dom,
+	}
+	dec, cErr := policy.AuthorizeMatch(cedarPolicy, policy.JevMatcherPrincipal, "buy", res, mctx)
+	if cErr != nil {
+		return false, "cedar post-match error: " + cErr.Error()
+	}
+	if !dec.Allow {
+		return false, "cedar post-match policy denied offer " + topOffer.OfferID
+	}
+	return true, ""
+}
+
 // MatchOffersForBuyer evaluates policy-eligible, cryptographically verified offers in ONE parallel
 // Jev System One pass, fuses bounded integer-bps semantic scores with deterministic base bps,
 // and applies monotonic post-match rejection or Restate Awakeable escalation rules.
@@ -201,74 +331,11 @@ func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd
 	policyFitBP := quantizeBP(policyFitP)
 	globalRisk := riskAns.Choice
 
-	type offerEvalMeta struct {
-		relBP  int64
-		confBP int64
-		suspBP int64
-	}
-	metaByOfferID := make(map[string]offerEvalMeta, evalCount)
-
-	fused := make([]ScoredOffer, 0, len(baseRanked))
-	for i, so := range baseRanked {
-		item := so
-		if item.BaseScoreBP == 0 {
-			item.BaseScoreBP = item.ScoreBP
-		}
-		if i < evalCount {
-			oid := fmt.Sprintf("o%d", i)
-			relAns := resp.Answers["rel_"+oid]
-			suspAns := resp.Answers["susp_"+oid]
-			relScore, _ := relAns.ScoreValue()
-			relBP := quantizeBP(relScore / 4.0)
-			confBP := answerConfidenceBP(relAns)
-			suspP, _ := suspAns.NoulProb()
-			suspBP := quantizeBP(suspP)
-
-			// Bounded integer-bps semantic score: strictly capped at [-MaxRelevanceWeightBP, +MaxRelevanceWeightBP].
-			semBP := ((relBP * confBP) / 10000) * aiPol.MaxRelevanceWeightBP / 10000
-			if bestAns.Choice == oid && bestConfBP >= aiPol.MinConfidenceBP && suspBP <= aiPol.MaxAbuseProbBP {
-				bonus := aiPol.MaxRelevanceWeightBP / 5
-				if bonus > 500 {
-					bonus = 500
-				}
-				semBP += bonus
-				if semBP > aiPol.MaxRelevanceWeightBP {
-					semBP = aiPol.MaxRelevanceWeightBP
-				}
-			}
-			if suspBP > aiPol.MaxAbuseProbBP {
-				penalty := (suspBP * aiPol.MaxRelevanceWeightBP) / 10000
-				semBP -= penalty
-				if semBP < -aiPol.MaxRelevanceWeightBP {
-					semBP = -aiPol.MaxRelevanceWeightBP
-				}
-				item.RiskFlag = "suspicious"
-			}
-			item.SemanticScoreBP = semBP
-			item.ConfidenceBP = confBP
-			item.ScoreBP = item.BaseScoreBP + semBP
-			item.Reason = fmt.Sprintf("base=%d sem=%+d rel=%d conf=%d susp=%d", item.BaseScoreBP, semBP, relBP, confBP, suspBP)
-			metaByOfferID[item.Offer.OfferID] = offerEvalMeta{relBP: relBP, confBP: confBP, suspBP: suspBP}
-		}
-		fused = append(fused, item)
-	}
-
-	sort.SliceStable(fused, func(i, j int) bool {
-		if fused[i].ScoreBP != fused[j].ScoreBP {
-			return fused[i].ScoreBP > fused[j].ScoreBP
-		}
-		if fused[i].Offer.PriceSats != fused[j].Offer.PriceSats {
-			return fused[i].Offer.PriceSats < fused[j].Offer.PriceSats
-		}
-		return fused[i].Offer.OfferID < fused[j].Offer.OfferID
-	})
+	fused, metaByOfferID := fuseBuyerOfferScores(baseRanked, evalCount, resp, bestAns.Choice, bestConfBP, aiPol)
 
 	top := fused[0]
 	topMeta := metaByOfferID[top.Offer.OfferID]
-	topConf := topMeta.confBP
-	if bestConfBP < topConf {
-		topConf = bestConfBP
-	}
+	topConf := min(topMeta.confBP, bestConfBP)
 
 	audit := MatchAudit{
 		Engine:          "jev",
@@ -297,72 +364,21 @@ func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd
 	}
 
 	// Gated / Strict mode: monotonic post-match enforcement.
-	// 1. Hard semantic rejections (prompt injection or completely irrelevant spam).
-	if topMeta.suspBP >= 8000 || (globalRisk == "prompt_injection" && topMeta.suspBP > aiPol.MaxAbuseProbBP) {
+	if rejReason := checkBuyerHardRejections(top.Offer.OfferID, bestAns.Choice, globalRisk, topMeta, aiPol); rejReason != "" {
 		m.rejections.Add(1)
 		audit.Verdict = "reject"
-		audit.Reason = fmt.Sprintf("jev rejected suspicious/injected offer %s (susp=%d bp, risk=%s)", top.Offer.OfferID, topMeta.suspBP, globalRisk)
-		return BuyerMatchDecision{Verdict: "reject", Reason: audit.Reason, Ranked: fused, Audit: audit}
-	}
-	if bestAns.Choice == "none" && topMeta.relBP < aiPol.MinBuyerRelevanceBP {
-		m.rejections.Add(1)
-		audit.Verdict = "reject"
-		audit.Reason = fmt.Sprintf("jev found no relevant offers (best relevance %d bp < floor %d bp)", topMeta.relBP, aiPol.MinBuyerRelevanceBP)
-		return BuyerMatchDecision{Verdict: "reject", Reason: audit.Reason, Ranked: fused, Audit: audit}
-	}
-	if topMeta.relBP < aiPol.MinBuyerRelevanceBP {
-		m.rejections.Add(1)
-		audit.Verdict = "reject"
-		audit.Reason = fmt.Sprintf("top offer %s relevance (%d bp) below buyer floor (%d bp)", top.Offer.OfferID, topMeta.relBP, aiPol.MinBuyerRelevanceBP)
+		audit.Reason = rejReason
 		return BuyerMatchDecision{Verdict: "reject", Reason: audit.Reason, Ranked: fused, Audit: audit}
 	}
 
 	// 2. Optional operator-authored Cedar post-match policy (monotonic tightening only).
 	if strings.TrimSpace(aiPol.CedarMarketPolicy) != "" {
-		dom := ""
-		if len(want.Domains) > 0 {
-			dom = want.Domains[0]
-		}
-		var settled, failed int64
-		if reps != nil {
-			if r, ok := reps[top.Offer.Pub]; ok {
-				settled = r.SettledDeals
-				failed = r.FailedDeals
-			}
-		}
-		mctx := policy.MatchContext{
-			Role:         "buyer",
-			RelevanceBP:  topMeta.relBP,
-			ConfidenceBP: topConf,
-			AbuseProbBP:  topMeta.suspBP,
-			PolicyFitBP:  policyFitBP,
-			PriceSats:    int64(top.Offer.PriceSats),
-			MaxSats:      int64(want.MaxSats),
-			SettledDeals: settled,
-			FailedDeals:  failed,
-			IsHub:        top.Offer.IsHub,
-			Direct:       top.Offer.Direct,
-			RiskFlag:     globalRisk,
-			Domain:       dom,
-		}
-		res := policy.Resource{
-			Type:  "Offer",
-			ID:    top.Offer.OfferID,
-			Level: 0,
-			Shard: top.Offer.Shard,
-			Class: dom,
-		}
-		dec, cErr := policy.AuthorizeMatch(aiPol.CedarMarketPolicy, policy.JevMatcherPrincipal, "buy", res, mctx)
-		allowed := cErr == nil && dec.Allow
+		allowed, rejReason := evalBuyerCedarPostMatch(aiPol.CedarMarketPolicy, want, top.Offer, reps, audit)
 		audit.CedarAllowed = &allowed
 		if !allowed {
 			m.rejections.Add(1)
 			audit.Verdict = "reject"
-			if cErr != nil {
-				audit.Reason = "cedar post-match error: " + cErr.Error()
-			} else {
-				audit.Reason = "cedar post-match policy denied offer " + top.Offer.OfferID
-			}
+			audit.Reason = rejReason
 			return BuyerMatchDecision{Verdict: "reject", Reason: audit.Reason, Ranked: fused, Audit: audit}
 		}
 	}

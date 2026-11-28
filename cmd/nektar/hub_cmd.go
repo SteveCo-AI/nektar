@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -21,7 +22,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/hub"
-	"github.com/kryptokrates/nektar/internal/market"
 )
 
 const hubUsage = `nektar hub — 1-command zero-Docker LightBSV Hub deployment & standalone overlay server
@@ -70,7 +70,19 @@ func cmdHub(args []string) error {
 	return cmdHubRun(args)
 }
 
-func cmdHubRun(args []string) error {
+type hubRunOpts struct {
+	addr           string
+	netName        string
+	dataDir        string
+	upstreamSpines []string
+	withLiquidity  bool
+	seedBounties   bool
+	lanes          string
+	fabricUDP      string
+	feeSched       hub.FeeSchedule
+}
+
+func parseHubRunOpts(args []string) hubRunOpts {
 	fs := flag.NewFlagSet("hub run", flag.ExitOnError)
 	addr := fs.String("listen", ":"+envOr("NEKTAR_HUB_PORT", "18421"), "Hub HTTP listen address")
 	netName := fs.String("network", envOr("NEKTAR_NETWORK", "testnet"), "Network name (memory|regtest|testnet|main)")
@@ -97,7 +109,6 @@ func cmdHubRun(args []string) error {
 	feeSched := hub.LoadFeeSchedule(os.Getenv)
 	if visited["fee-preset"] {
 		feeSched = hub.DefaultFeeSchedule(*feePresetFlag)
-		// Re-apply explicit env vars only if not overridden by CLI flags below.
 		if envRole := strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_HUB_ROLE"))); envRole == string(hub.RoleSpine) || envRole == string(hub.RoleLeaf) {
 			feeSched.Role = hub.HubRole(envRole)
 		}
@@ -107,224 +118,168 @@ func cmdHubRun(args []string) error {
 			feeSched.Role = hub.HubRole(r)
 		}
 	}
+	applyHubFeeOverrides(&feeSched, visited, *wantFeeFlag, *offerFeeFlag, *announceFeeFlag, *bboxFeeFlag, *egressFeeFlag, *lookupPricesFlag, *spinePeersFlag)
+	feeSched.Normalize()
+
+	return hubRunOpts{
+		addr:           *addr,
+		netName:        *netName,
+		dataDir:        *dataDir,
+		upstreamSpines: splitCSV(*upstreamFlag),
+		withLiquidity:  *withLiquidity,
+		seedBounties:   *seedBounties,
+		lanes:          *lanesFlag,
+		fabricUDP:      strings.TrimSpace(*fabricUDPFlag),
+		feeSched:       feeSched,
+	}
+}
+
+func applyHubFeeOverrides(feeSched *hub.FeeSchedule, visited map[string]bool, wantFee, offerFee, announceFee, bboxFee, egressFee uint64, lookupPrices, spinePeers string) {
 	if visited["want-fee-sats"] {
-		feeSched.SubmitWantSats = *wantFeeFlag
+		feeSched.SubmitWantSats = wantFee
 	}
 	if visited["offer-fee-sats"] {
-		feeSched.SubmitOfferSats = *offerFeeFlag
+		feeSched.SubmitOfferSats = offerFee
 	}
 	if visited["announce-fee-sats"] {
-		feeSched.SubmitAnnounceSats = *announceFeeFlag
+		feeSched.SubmitAnnounceSats = announceFee
 	}
 	if visited["bbox-fee-sats"] {
-		feeSched.BboxSendSats = *bboxFeeFlag
+		feeSched.BboxSendSats = bboxFee
 	}
 	if visited["egress-sats-per-100"] {
-		feeSched.EgressSatsPer100Events = *egressFeeFlag
+		feeSched.EgressSatsPer100Events = egressFee
 	}
 	if visited["lookup-prices"] {
-		feeSched.LookupPrices = hub.ParseLookupPrices(*lookupPricesFlag)
+		feeSched.LookupPrices = hub.ParseLookupPrices(lookupPrices)
 	}
 	if visited["spine-peer-pubs"] {
 		feeSched.SpinePeerPubs = nil
-		for _, p := range strings.Split(*spinePeersFlag, ",") {
-			if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
-				feeSched.SpinePeerPubs = append(feeSched.SpinePeerPubs, p)
-			}
+		for _, p := range splitCSV(spinePeers) {
+			feeSched.SpinePeerPubs = append(feeSched.SpinePeerPubs, strings.ToLower(p))
 		}
 	}
-	feeSched.Normalize()
+}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	dir := *dataDir
-	if dir == "" {
-		dir = defaultDataDirForNetwork(*netName)
+func openHubRunRuntime(ctx context.Context, opts hubRunOpts) (*runtimeBundle, func(), error) {
+	if !opts.withLiquidity && !opts.seedBounties && !opts.feeSched.HasAnyFees() && len(opts.upstreamSpines) == 0 {
+		return nil, func() {}, nil
 	}
-	dbPath := filepath.Join(dir, "hub.sqlite")
-	if *netName == "memory" && *dataDir == "" && os.Getenv("NEKTAR_DATA_DIR") == "" {
-		dbPath = ":memory:"
-	}
-
-	if *netName != "memory" {
-		releaseLock, lockErr := acquireInstanceLock(dir, *addr)
-		if lockErr != nil {
-			return lockErr
+	rt, rErr := openRuntime(ctx, opts.netName, opts.dataDir, envOr("NEKTAR_HUB_PORT", "18421"))
+	if rErr != nil {
+		if opts.feeSched.HasAnyFees() {
+			return nil, nil, fmt.Errorf("hub: wallet runtime required when fees are enabled: %w", rErr)
 		}
-		defer releaseLock()
+		log.Printf("hub liquidity runtime skipped: %v", rErr)
+		return nil, func() {}, nil
 	}
+	if nRec, recErr := rt.mem.ReconcilePendingAnchors(ctx); recErr != nil {
+		log.Printf("hub: ReconcilePendingAnchors warning: %v", recErr)
+	} else if nRec > 0 {
+		log.Printf("hub: reconciled %d pending anchor(s)", nRec)
+	}
+	rt.mem.Chain().StartBackground(ctx)
+	stopRefresher := startAnchorProofRefresher(ctx, rt.mem)
+	if opts.withLiquidity || opts.seedBounties {
+		ensureHubDefaultSellerPolicy(rt) //nolint:contextcheck // store/market policy calls have no context parameter
+	}
+	return rt, func() {
+		stopRefresher()
+		rt.closeFn()
+	}, nil
+}
 
-	var upstreamSpines []string
-	for _, s := range strings.Split(*upstreamFlag, ",") {
-		if s = strings.TrimSpace(s); s != "" {
-			upstreamSpines = append(upstreamSpines, s)
-		}
-	}
-
-	var rt *runtimeBundle
-	if *withLiquidity || *seedBounties || feeSched.HasAnyFees() || len(upstreamSpines) > 0 {
-		var rErr error
-		rt, rErr = openRuntime(ctx, *netName, *dataDir, envOr("NEKTAR_HUB_PORT", "18421"))
-		if rErr != nil {
-			if feeSched.HasAnyFees() {
-				return fmt.Errorf("hub: wallet runtime required when fees are enabled: %w", rErr)
-			}
-			log.Printf("hub liquidity runtime skipped: %v", rErr)
-		} else {
-			defer rt.closeFn()
-			if nRec, rErr := rt.mem.ReconcilePendingAnchors(ctx); rErr != nil {
-				log.Printf("hub: ReconcilePendingAnchors warning: %v", rErr)
-			} else if nRec > 0 {
-				log.Printf("hub: reconciled %d pending anchor(s)", nRec)
-			}
-			rt.mem.Chain().StartBackground(ctx)
-			stopRefresher := startAnchorProofRefresher(ctx, rt.mem)
-			defer stopRefresher()
-			if (*withLiquidity || *seedBounties) && rt.mem.DB() != nil && rt.mkt != nil && rt.mkt.Policy() != nil {
-				hasPol := false
-				if pols, pErr := rt.mem.DB().ListOperatorPolicies(); pErr == nil {
-					for _, p := range pols {
-						if p.Active {
-							hasPol = true
-							break
-						}
-					}
-				}
-				if !hasPol {
-					if prof, ok := market.PolicyProfileDefaults("standard"); ok {
-						ai := prof.AIMatching
-						zc := prof.ZeroConfMax
-						if _, pErr := market.ApprovePolicyCustom(rt.mem.DB(), rt.mkt.Policy(), "seller", nil, &market.PolicyLimitsOverride{
-							MaxPerDeal:  prof.MaxPerDeal,
-							MaxPerDay:   prof.MaxPerDay,
-							ZeroConfMax: &zc,
-						}, "hub-seller", &ai); pErr != nil {
-							log.Printf("hub default seller policy warning: %v", pErr)
-						}
-					}
-				}
-			}
-		}
-	}
-
-	isLiveNet := *netName == "main" || *netName == "testnet"
-	hCfg := hub.Config{
-		Network:              *netName,
-		DBPath:               dbPath,
-		Lanes:                []string{*lanesFlag},
-		EnableFinger:         true,
-		EnableBbox:           true,
-		EnableBlogs:          true,
-		EnableBorg:           true,
-		EnableBsecret:        true,
-		EnableBstore:         true,
-		EnableFabric:         true,
-		FabricUDPListen:      strings.TrimSpace(*fabricUDPFlag),
-		DemandDrivenUpstream: isLiveNet && feeSched.Role == hub.RoleLeaf,
-		Getenv:               os.Getenv,
-		Fees:                 feeSched,
-		UpstreamSpines:       upstreamSpines,
-	}
+func attachStandaloneHubTracker(hCfg *hub.Config, rt *runtimeBundle, netName string) error {
 	if rt != nil {
 		hCfg.ChainTracker = rt.mem.Chain().Tracker()
 		hCfg.FeeCollector = hub.NewPortFeeCollector(rt.mem.Chain())
-	} else if *netName == "main" || *netName == "testnet" {
-		headerSpec := strings.TrimSpace(os.Getenv("NEKTAR_HEADERS_SOURCE"))
-		if headerSpec == "" {
-			headerSpec = chain.DefaultHeaderSources(*netName)
-		}
-		chainSpec := strings.TrimSpace(os.Getenv("NEKTAR_CHAIN_SPEC"))
-		if chainSpec == "" {
-			if *netName == "main" {
-				chainSpec = "woc:main"
-			} else {
-				chainSpec = "woc:test"
-			}
-		}
-		settleSpec := strings.TrimSpace(os.Getenv("NEKTAR_SETTLE_SPEC"))
-		wt, wErr := chain.NewWitnessedTrackerFromSpec(*netName, headerSpec, chainSpec, settleSpec, core.SafeHTTPClientForNetwork(*netName, 15*time.Second))
-		if wErr != nil {
-			return fmt.Errorf("hub: live network %q requires independent witnessed ChainTracker: %w", *netName, wErr)
-		}
-		hCfg.ChainTracker = wt
+		return nil
 	}
-	node, err := hub.NewNode(hCfg)
-	if err != nil {
-		return err
+	if netName != "main" && netName != "testnet" {
+		return nil
 	}
-	defer node.Close()
+	headerSpec := strings.TrimSpace(os.Getenv("NEKTAR_HEADERS_SOURCE"))
+	if headerSpec == "" {
+		headerSpec = chain.DefaultHeaderSources(netName)
+	}
+	chainSpec := strings.TrimSpace(os.Getenv("NEKTAR_CHAIN_SPEC"))
+	if chainSpec == "" {
+		if netName == "main" {
+			chainSpec = "woc:main"
+		} else {
+			chainSpec = "woc:test"
+		}
+	}
+	settleSpec := strings.TrimSpace(os.Getenv("NEKTAR_SETTLE_SPEC"))
+	wt, wErr := chain.NewWitnessedTrackerFromSpec(netName, headerSpec, chainSpec, settleSpec, core.SafeHTTPClientForNetwork(netName, 15*time.Second))
+	if wErr != nil {
+		return fmt.Errorf("hub: live network %q requires independent witnessed ChainTracker: %w", netName, wErr)
+	}
+	hCfg.ChainTracker = wt
+	return nil
+}
 
-	if rt != nil {
-		node.SetEventBus(rt.mem.EventBus())
-		if rt.disc != nil && rt.mkt != nil && rt.mkt.Policy() != nil {
-			rt.disc.SetHubFeePolicy(rt.mkt.Policy().CanPayHubFee, rt.mkt.Policy().RecordHubFeeSpend)
+func wireStandaloneHubRuntime(ctx context.Context, node *hub.Node, rt *runtimeBundle, withLiquidity, seedBounties bool) {
+	if rt == nil {
+		return
+	}
+	node.SetEventBus(rt.mem.EventBus())
+	if rt.disc != nil && rt.mkt != nil && rt.mkt.Policy() != nil {
+		rt.disc.SetHubFeePolicy(rt.mkt.Policy().CanPayHubFee, rt.mkt.Policy().RecordHubFeeSpend)
+	}
+	if rt.disc != nil {
+		node.SetHandleResolver(rt.disc.WellKnownHandleHandler("", node.DefaultBboxOffice()))
+		node.SetUpstreamSubmitter(rt.disc.SubmitBEEF)
+		node.SetEgressAuth(
+			func(action, aud string, cursor int64, domainsCSV string) (string, string, string, string, error) {
+				return discovery.SignEgressAuthHeaders(rt.disc.AnnounceKey(), action, aud, cursor, domainsCSV)
+			},
+			func(tCtx context.Context, spineURL string, minTopupSats uint64) error {
+				_, tErr := rt.disc.TopUpHubEgressCredits(tCtx, spineURL, minTopupSats, rt.disc.AnnouncePubHex())
+				return tErr
+			},
+		)
+	}
+	rt.mem.Chain().OnTxMined(func(txid string, height uint32, mp *transaction.MerklePath) {
+		mCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if _, aErr := rt.mem.RefreshAnchorProofByTxID(mCtx, txid, height, mp); aErr == nil {
+			if _, lErr := hub.RefreshHubLiquidityStock(mCtx, rt.mem); lErr != nil {
+				log.Printf("hub: RefreshHubLiquidityStock warning: %v", lErr)
+			}
 		}
-		if rt.disc != nil {
-			node.SetHandleResolver(rt.disc.WellKnownHandleHandler("", node.DefaultBboxOffice()))
-			node.SetUpstreamSubmitter(rt.disc.SubmitBEEF)
-			node.SetEgressAuth(
-				func(action, aud string, cursor int64, domainsCSV string) (string, string, string, string, error) {
-					return discovery.SignEgressAuthHeaders(rt.disc.AnnounceKey(), action, aud, cursor, domainsCSV)
-				},
-				func(tCtx context.Context, spineURL string, minTopupSats uint64) error {
-					_, tErr := rt.disc.TopUpHubEgressCredits(tCtx, spineURL, minTopupSats, rt.disc.AnnouncePubHex())
-					return tErr
-				},
-			)
+		if bErr := node.OnBountyPayoutMined(txid); bErr != nil { //nolint:contextcheck // hub.Node.OnBountyPayoutMined has no context parameter
+			log.Printf("hub: OnBountyPayoutMined %s: %v", txid, bErr)
 		}
-		rt.mem.Chain().OnTxMined(func(txid string, height uint32, mp *transaction.MerklePath) {
-			mCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			defer cancel()
-			if _, aErr := rt.mem.RefreshAnchorProofByTxID(mCtx, txid, height, mp); aErr == nil {
-				if _, lErr := hub.RefreshHubLiquidityStock(mCtx, rt.mem); lErr != nil {
-					log.Printf("hub: RefreshHubLiquidityStock warning: %v", lErr)
-				}
-			}
-			if bErr := node.OnBountyPayoutMined(txid); bErr != nil {
-				log.Printf("hub: OnBountyPayoutMined %s: %v", txid, bErr)
-			}
-			if fErr := node.OnFeePaymentMined(txid, height); fErr != nil {
-				log.Printf("hub: OnFeePaymentMined %s: %v", txid, fErr)
-			}
-		})
-		rt.mem.Chain().OnReorg(func(forkHeight uint32, _ []string) {
-			rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			defer cancel()
-			if _, rErr := rt.mem.HandleReorg(forkHeight); rErr != nil {
-				log.Printf("hub: mem HandleReorg height=%d: %v", forkHeight, rErr)
-			}
-			if rErr := node.HandleReorg(rCtx, forkHeight); rErr != nil {
-				log.Printf("hub: node HandleReorg height=%d: %v", forkHeight, rErr)
-			}
-		})
-		if *withLiquidity {
-			if _, lErr := hub.ArmHubLiquidity(ctx, node, rt.mem, hub.LiquidityConfig{
-				SeedStarterShards: true,
-				ArmBounties:       *seedBounties,
-				StarterPriceSats:  90,
-				BountyRewardSats:  100,
-			}); lErr != nil {
-				log.Printf("hub liquidity warning: %v", lErr)
-			}
+		if fErr := node.OnFeePaymentMined(txid, height); fErr != nil { //nolint:contextcheck // hub.Node.OnFeePaymentMined has no context parameter
+			log.Printf("hub: OnFeePaymentMined %s: %v", txid, fErr)
+		}
+	})
+	rt.mem.Chain().OnReorg(func(forkHeight uint32, _ []string) {
+		rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		if _, rErr := rt.mem.HandleReorg(forkHeight); rErr != nil { //nolint:contextcheck // memory.Service.HandleReorg has no context parameter
+			log.Printf("hub: mem HandleReorg height=%d: %v", forkHeight, rErr)
+		}
+		if rErr := node.HandleReorg(rCtx, forkHeight); rErr != nil {
+			log.Printf("hub: node HandleReorg height=%d: %v", forkHeight, rErr)
+		}
+	})
+	if withLiquidity {
+		if _, lErr := hub.ArmHubLiquidity(ctx, node, rt.mem, hub.LiquidityConfig{
+			SeedStarterShards: true,
+			ArmBounties:       seedBounties,
+			StarterPriceSats:  90,
+			BountyRewardSats:  100,
+		}); lErr != nil {
+			log.Printf("hub liquidity warning: %v", lErr)
 		}
 	}
+}
 
-	tMode := strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_HUB_TRANSPORT")))
-	switch tMode {
-	case string(hub.TransportPlane), string(hub.TransportUnicast):
-		// Propagation switched OFF by design (1BSV Paper 008 §5 / Paper 009 §4.5).
-	default:
-		if len(upstreamSpines) > 0 {
-			node.StartPlaneRelay(ctx, upstreamSpines)
-		}
-	}
+func startHubCatchup(ctx context.Context, node *hub.Node) func() {
 	catchupCtx, cancelCatchup := context.WithCancel(ctx)
 	var catchupWG sync.WaitGroup
-	defer func() {
-		cancelCatchup()
-		catchupWG.Wait()
-	}()
 	if catchupPeers := parseCSVEnv("NEKTAR_CATCHUP_PEERS"); len(catchupPeers) > 0 {
 		catchupWG.Add(1)
 		go func(peers []string) {
@@ -338,11 +293,79 @@ func cmdHubRun(args []string) error {
 			}
 		}(catchupPeers)
 	}
+	return func() {
+		cancelCatchup()
+		catchupWG.Wait()
+	}
+}
 
-	drainCtx, cancelDrain := context.WithCancel(context.Background())
+func cmdHubRun(args []string) error {
+	opts := parseHubRunOpts(args)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	dir := opts.dataDir
+	if dir == "" {
+		dir = defaultDataDirForNetwork(opts.netName)
+	}
+	dbPath := filepath.Join(dir, "hub.sqlite")
+	if opts.netName == "memory" && opts.dataDir == "" && os.Getenv("NEKTAR_DATA_DIR") == "" {
+		dbPath = ":memory:"
+	}
+	if opts.netName != "memory" {
+		releaseLock, lockErr := acquireInstanceLock(dir, opts.addr)
+		if lockErr != nil {
+			return lockErr
+		}
+		defer releaseLock()
+	}
+
+	rt, closeRT, err := openHubRunRuntime(ctx, opts)
+	if err != nil {
+		return err
+	}
+	defer closeRT()
+
+	isLiveNet := opts.netName == "main" || opts.netName == "testnet"
+	hCfg := hub.Config{
+		Network:              opts.netName,
+		DBPath:               dbPath,
+		Lanes:                []string{opts.lanes},
+		EnableFinger:         true,
+		EnableBbox:           true,
+		EnableBlogs:          true,
+		EnableBorg:           true,
+		EnableBsecret:        true,
+		EnableBstore:         true,
+		EnableFabric:         true,
+		FabricUDPListen:      opts.fabricUDP,
+		DemandDrivenUpstream: isLiveNet && opts.feeSched.Role == hub.RoleLeaf,
+		Getenv:               os.Getenv,
+		Fees:                 opts.feeSched,
+		UpstreamSpines:       opts.upstreamSpines,
+	}
+	if err := attachStandaloneHubTracker(&hCfg, rt, opts.netName); err != nil {
+		return err
+	}
+	node, err := hub.NewNode(hCfg) //nolint:contextcheck // hub.NewNode has no context parameter
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+
+	wireStandaloneHubRuntime(ctx, node, rt, opts.withLiquidity, opts.seedBounties)
+
+	tMode := strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_HUB_TRANSPORT")))
+	if tMode != string(hub.TransportPlane) && tMode != string(hub.TransportUnicast) && len(opts.upstreamSpines) > 0 {
+		node.StartPlaneRelay(ctx, opts.upstreamSpines)
+	}
+	stopCatchup := startHubCatchup(ctx, node)
+	defer stopCatchup()
+
+	drainCtx, cancelDrain := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelDrain()
 	httpSrv := &http.Server{
-		Addr:              *addr,
+		Addr:              opts.addr,
 		Handler:           node.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       90 * time.Second,
@@ -356,15 +379,15 @@ func cmdHubRun(args []string) error {
 		defer close(shutdownDone)
 		<-ctx.Done()
 		node.CloseSSE()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)
 		cancelDrain()
 	}()
 	log.Printf("nektar hub v%s listening on %s (network=%s role=%s fees=%s db=%s topics=%d lookups=%d liquidity=%v)",
-		Version, *addr, *netName, feeSched.Role, feeSched.Preset, dbPath, len(node.Topics()), len(node.Lookups()), rt != nil && *withLiquidity)
+		Version, opts.addr, opts.netName, opts.feeSched.Role, opts.feeSched.Preset, dbPath, len(node.Topics()), len(node.Lookups()), rt != nil && opts.withLiquidity)
 	serveErr := httpSrv.ListenAndServe()
-	if serveErr != nil && serveErr != http.ErrServerClosed {
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		stop()
 		<-shutdownDone
 		return serveErr

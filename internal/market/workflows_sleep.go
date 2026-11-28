@@ -167,28 +167,7 @@ func prioritizeWorkingShardsByDemand(db *store.DB, nowUnix int64) (ordered []str
 	cutoff := nowUnix - 86400
 	scores := make(map[string]int64, len(working))
 	for _, sh := range working {
-		low := strings.ToLower(strings.TrimSpace(sh))
-		tokens := strings.FieldsFunc(low, func(r rune) bool {
-			return r == '-' || r == '_' || r == '/' || r == '.' || r == ' '
-		})
-		for _, w := range wants {
-			if w.SeenAt > 0 && w.SeenAt < cutoff {
-				continue
-			}
-			wDom := strings.ToLower(strings.TrimSpace(w.Domain))
-			wQuery := strings.ToLower(strings.TrimSpace(w.Query))
-			weight := int64(10) + int64(min(w.MaxSats, 5000)/100)
-			if wDom != "" && (wDom == low || strings.Contains(low, wDom) || strings.Contains(wDom, low)) {
-				scores[sh] += weight * 3
-				continue
-			}
-			for _, tok := range tokens {
-				if len(tok) >= 3 && (tok == wDom || strings.Contains(wQuery, tok)) {
-					scores[sh] += weight
-					break
-				}
-			}
-		}
+		scores[sh] = scoreShardAgainstWants(sh, wants, cutoff)
 	}
 	sort.Slice(working, func(i, j int) bool {
 		si, sj := scores[working[i]], scores[working[j]]
@@ -203,6 +182,33 @@ func prioritizeWorkingShardsByDemand(db *store.DB, nowUnix int64) (ordered []str
 		}
 	}
 	return working, demandMatched
+}
+
+func scoreShardAgainstWants(sh string, wants []store.UnmatchedWantRow, cutoff int64) int64 {
+	low := strings.ToLower(strings.TrimSpace(sh))
+	tokens := strings.FieldsFunc(low, func(r rune) bool {
+		return r == '-' || r == '_' || r == '/' || r == '.' || r == ' '
+	})
+	var score int64
+	for _, w := range wants {
+		if w.SeenAt > 0 && w.SeenAt < cutoff {
+			continue
+		}
+		wDom := strings.ToLower(strings.TrimSpace(w.Domain))
+		wQuery := strings.ToLower(strings.TrimSpace(w.Query))
+		weight := int64(10) + int64(min(w.MaxSats, 5000)/100)
+		if wDom != "" && (wDom == low || strings.Contains(low, wDom) || strings.Contains(wDom, low)) {
+			score += weight * 3
+			continue
+		}
+		for _, tok := range tokens {
+			if len(tok) >= 3 && (tok == wDom || strings.Contains(wQuery, tok)) {
+				score += weight
+				break
+			}
+		}
+	}
+	return score
 }
 
 // processRecallMissAutoWants turns repeated local recall misses into bounded StandingOrders / WantAds
@@ -250,53 +256,79 @@ func (e *Engine) processRecallMissAutoWants(ctx context.Context, nowUnix int64) 
 		if ctx.Err() != nil {
 			break
 		}
-		dom := strings.ToLower(strings.TrimSpace(m.Shard))
-		dom = strings.TrimPrefix(dom, "market-")
-		dom = strings.TrimPrefix(dom, "ont-")
-		if dom == "" || dom == "default" {
-			dom = "general"
-		}
-		if err := e.policy.CanSpendForDomains("", []string{dom}, budget); err != nil {
-			continue
-		}
-		// RT-7 fix: deterministic wantID derived from (topicKey, UTC dayBucket) so retries on the same day are idempotent!
-		dayBucket := nowUnix / 86400
-		topicHash := hex.EncodeToString(core.SHA256([]byte(m.TopicKey)))[:12]
-		wantID := fmt.Sprintf("autowant-%s-%d", topicHash, dayBucket)
-		if br != nil {
-			if wc := br.WorkflowClient(); wc != nil && wc.IsRunning() {
-				st, sErr := br.StartStandingOrder(ctx, StandingOrderInput{
-					OrderID:     wantID,
-					Domains:     []string{dom},
-					Query:       m.Query,
-					MaxSats:     budget,
-					MinGrade:    string(nmu.GradeB),
-					PricingMode: string(nmu.ModeSpot),
-					TTLSeconds:  86400,
-				})
-				if sErr == nil && st != nil && st.OrderID != "" {
-					wantID = st.OrderID
-				}
-			} else {
-				if pErr := br.PublishWantForStandingOrderNMU(ctx, StandingOrderState{
-					OrderID:       wantID,
-					Domains:       []string{dom},
-					Query:         m.Query,
-					MaxSats:       budget,
-					MinGrade:      string(nmu.GradeB),
-					PricingMode:   string(nmu.ModeSpot),
-					ExpiresAtUnix: nowUnix + 86400,
-				}); pErr != nil {
-					log.Printf("market: auto-want publish %s: %v", wantID, pErr)
-					continue
-				}
-			}
-		}
-		if err := e.mem.DB().MarkRecallMissWanted(m.TopicKey, wantID, nowUnix); err == nil {
+		if wantID, ok := e.dispatchRecallMissAutoWant(ctx, br, m, budget, nowUnix); ok {
 			posted = append(posted, wantID)
 		}
 	}
 	return posted
+}
+
+func (e *Engine) dispatchRecallMissAutoWant(ctx context.Context, br *Broker, m store.RecallMissRow, budget uint64, nowUnix int64) (string, bool) {
+	dom := strings.ToLower(strings.TrimSpace(m.Shard))
+	dom = strings.TrimPrefix(dom, "market-")
+	dom = strings.TrimPrefix(dom, "ont-")
+	if dom == "" || dom == "default" {
+		dom = "general"
+	}
+	if err := e.policy.CanSpendForDomains("", []string{dom}, budget); err != nil {
+		return "", false
+	}
+	// RT-7 fix: deterministic wantID derived from (topicKey, UTC dayBucket) so retries on the same day are idempotent!
+	dayBucket := nowUnix / 86400
+	topicHash := hex.EncodeToString(core.SHA256([]byte(m.TopicKey)))[:12]
+	wantID := fmt.Sprintf("autowant-%s-%d", topicHash, dayBucket)
+	if br != nil {
+		var ok bool
+		wantID, ok = publishAutoWantViaBroker(ctx, br, autoWantSpec{
+			wantID: wantID, dom: dom, query: m.Query, budget: budget, nowUnix: nowUnix,
+		})
+		if !ok {
+			return "", false
+		}
+	}
+	if err := e.mem.DB().MarkRecallMissWanted(m.TopicKey, wantID, nowUnix); err != nil {
+		return "", false
+	}
+	return wantID, true
+}
+
+type autoWantSpec struct {
+	wantID  string
+	dom     string
+	query   string
+	budget  uint64
+	nowUnix int64
+}
+
+func publishAutoWantViaBroker(ctx context.Context, br *Broker, spec autoWantSpec) (string, bool) {
+	if wc := br.WorkflowClient(); wc != nil && wc.IsRunning() {
+		st, sErr := br.StartStandingOrder(ctx, StandingOrderInput{
+			OrderID:     spec.wantID,
+			Domains:     []string{spec.dom},
+			Query:       spec.query,
+			MaxSats:     spec.budget,
+			MinGrade:    string(nmu.GradeB),
+			PricingMode: string(nmu.ModeSpot),
+			TTLSeconds:  86400,
+		})
+		if sErr == nil && st != nil && st.OrderID != "" {
+			return st.OrderID, true
+		}
+		return spec.wantID, true
+	}
+	if pErr := br.PublishWantForStandingOrderNMU(ctx, StandingOrderState{
+		OrderID:       spec.wantID,
+		Domains:       []string{spec.dom},
+		Query:         spec.query,
+		MaxSats:       spec.budget,
+		MinGrade:      string(nmu.GradeB),
+		PricingMode:   string(nmu.ModeSpot),
+		ExpiresAtUnix: spec.nowUnix + 86400,
+	}); pErr != nil {
+		log.Printf("market: auto-want publish %s: %v", spec.wantID, pErr)
+		return "", false
+	}
+	return spec.wantID, true
 }
 
 func (e *Engine) applyDynamicPriceIdleDecay(nowUnix int64) int {

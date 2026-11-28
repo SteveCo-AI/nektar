@@ -13,30 +13,7 @@ import (
 
 // MatchWantForSeller evaluates an incoming WantAd against bounded Cedar-authorized Level-0 seller
 // candidates in ONE parallel Jev System One forward pass, enforcing monotonic policy tightening.
-func (m *JevMatcher) MatchWantForSeller(ctx context.Context, want bstack.WantAd, candidates []SellerCandidate, pol *Policy) SellerMatchDecision {
-	if len(candidates) == 0 {
-		return SellerMatchDecision{
-			Approved: false,
-			Audit: MatchAudit{
-				Engine:  "deterministic",
-				Role:    "seller",
-				Verdict: "reject",
-				Reason:  "no Cedar-permitted candidates",
-			},
-		}
-	}
-	aiPol := m.effectivePolicy(pol)
-	if m == nil || m.eval == nil || aiPol.Mode == AIModeOff {
-		return deterministicSellerDecision(want.Query, candidates, "ai matching disabled")
-	}
-	m.syncAllowedHosts(aiPol)
-
-	cands := candidates
-	if len(cands) > maxSellerJevCandidates {
-		cands = cands[:maxSellerJevCandidates]
-	}
-
-	// Build structurally isolated JSON state (never raw prompt concatenation!).
+func buildSellerJevRequest(want bstack.WantAd, cands []SellerCandidate, pol *Policy, aiPol AIMatchingPolicy) (map[string]SellerCandidate, jev.Request) {
 	candState := make([]map[string]any, 0, len(cands))
 	choiceCriteria := map[string]string{
 		"none": "None of the candidates genuinely answer the buyer's question.",
@@ -62,19 +39,16 @@ func (m *JevMatcher) MatchWantForSeller(ctx context.Context, want bstack.WantAd,
 		candState = append(candState, entry)
 		choiceCriteria[id] = fmt.Sprintf("Candidate %s from shard %q (%d sats)", id, cands[i].Listing.Shard, cands[i].Listing.PriceSats)
 	}
-
-	state := map[string]any{
-		"want": map[string]any{
-			"domains": want.Domains,
-			"query":   sanitizeUntrusted(want.Query, maxWantQueryChars),
-			"maxSats": want.MaxSats,
-		},
-		"candidates": candState,
-	}
-
 	scopeRubric := buildScopeRubric(pol, aiPol)
 	req := jev.Request{
-		State: state,
+		State: map[string]any{
+			"want": map[string]any{
+				"domains": want.Domains,
+				"query":   sanitizeUntrusted(want.Query, maxWantQueryChars),
+				"maxSats": want.MaxSats,
+			},
+			"candidates": candState,
+		},
 		Questions: map[string]jev.Question{
 			"best_candidate": {
 				Type:         jev.TypeChoice,
@@ -121,6 +95,33 @@ func (m *JevMatcher) MatchWantForSeller(ctx context.Context, want bstack.WantAd,
 			},
 		},
 	}
+	return byID, req
+}
+
+func (m *JevMatcher) MatchWantForSeller(ctx context.Context, want bstack.WantAd, candidates []SellerCandidate, pol *Policy) SellerMatchDecision {
+	if len(candidates) == 0 {
+		return SellerMatchDecision{
+			Approved: false,
+			Audit: MatchAudit{
+				Engine:  "deterministic",
+				Role:    "seller",
+				Verdict: "reject",
+				Reason:  "no Cedar-permitted candidates",
+			},
+		}
+	}
+	aiPol := m.effectivePolicy(pol)
+	if m == nil || m.eval == nil || aiPol.Mode == AIModeOff {
+		return deterministicSellerDecision(want.Query, candidates, "ai matching disabled")
+	}
+	m.syncAllowedHosts(aiPol)
+
+	cands := candidates
+	if len(cands) > maxSellerJevCandidates {
+		cands = cands[:maxSellerJevCandidates]
+	}
+
+	byID, req := buildSellerJevRequest(want, cands, pol, aiPol)
 
 	t0 := time.Now()
 	resp, err := m.eval.Evaluate(ctx, req)

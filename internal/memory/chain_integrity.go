@@ -134,7 +134,7 @@ func verifyShardFragments(frags []store.FragmentRecord, rep *ShardChainReport) b
 	return true
 }
 
-func verifyShardTransitions(transitions []store.TransitionRecord, rep *ShardChainReport) bool {
+func verifyShardTransitions(transitions []store.TransitionRow, rep *ShardChainReport) bool {
 	if len(transitions) == 0 {
 		return true
 	}
@@ -174,7 +174,7 @@ type anchorChainCursor struct {
 	genesisOwnerPub string
 }
 
-func verifySingleAnchor(i int, a store.AnchorRecord, cur *anchorChainCursor, rep *ShardChainReport) bool {
+func verifySingleAnchor(i int, a store.BatchAnchor, cur *anchorChainCursor, rep *ShardChainReport) bool {
 	failAnchor := func(reason string) bool {
 		rep.OK = false
 		rep.AnchorsOK = false

@@ -154,6 +154,36 @@ func splitTopicParts(s string) []string {
 	return out
 }
 
+func accumulateDeterministicTopicWeights(weights map[string]float64, norm string) {
+	if slug, ok := keywordToSlug[norm]; ok {
+		weights[slug] += 3.0
+	}
+	for _, part := range splitTopicParts(norm) {
+		if slug, ok := keywordToSlug[part]; ok {
+			weights[slug] += 2.0
+			continue
+		}
+		if len(part) < 4 {
+			continue
+		}
+		accumulateSubstringClusterWeights(weights, part)
+	}
+}
+
+func accumulateSubstringClusterWeights(weights map[string]float64, part string) {
+	for _, c := range CanonicalClusters {
+		if c.Slug == "general" {
+			continue
+		}
+		for _, kw := range c.Keywords {
+			if len(kw) >= 4 && (strings.Contains(part, kw) || strings.Contains(kw, part)) {
+				weights[c.Slug] += 1.2
+				break
+			}
+		}
+	}
+}
+
 // deterministicSoftClusters scores ALL matching clusters for a topic (+ optional hint)
 // so compound topics like "sports-nutrition" or "crypto-tax" get genuine multi-membership
 // even when Jev is offline.
@@ -172,26 +202,7 @@ func deterministicSoftClusters(topic, hint string) []TopicMembership {
 
 	weights := make(map[string]float64)
 	if norm != "" && norm != "general" && norm != "notes" {
-		if slug, ok := keywordToSlug[norm]; ok {
-			weights[slug] += 3.0
-		}
-		for _, part := range splitTopicParts(norm) {
-			if slug, ok := keywordToSlug[part]; ok {
-				weights[slug] += 2.0
-			} else if len(part) >= 4 {
-				for _, c := range CanonicalClusters {
-					if c.Slug == "general" {
-						continue
-					}
-					for _, kw := range c.Keywords {
-						if len(kw) >= 4 && (strings.Contains(part, kw) || strings.Contains(kw, part)) {
-							weights[c.Slug] += 1.2
-							break
-						}
-					}
-				}
-			}
-		}
+		accumulateDeterministicTopicWeights(weights, norm)
 	}
 	if h := strings.TrimSpace(hint); h != "" {
 		for _, tok := range extractQueryTokens(h) {

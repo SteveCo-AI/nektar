@@ -149,13 +149,22 @@ func (s *Service) MergeBranchWithOptions(ctx context.Context, in MergeBranchInpu
 	parents = append(parents, memrepo.ParentRef{CommitHash: srcCommit.CommitHash, AnchorTxID: srcCommit.AnchorTxID})
 
 	existingByPath, existingByContent := s.collectStoredTreeMeta(trees, dstTreeHash, srcCommit.TreeHash)
-	commit, _, err := s.commitFileSnapshotWithOpts(ctx, in.Repo, dstName, mergeRes.MergedFiles, parents, msg, "merge", false, in.Principal, &commitSnapshotOpts{
-		PreservedEntries:  mergeRes.PreservedEncrypted,
-		ExistingEntries:   existingByPath,
-		ExistingByContent: existingByContent,
-		CallerHoldsLock:   true,
-		ExpectedHead:      dstHash,
-		HasExpectedHead:   true,
+	commit, err := s.commitFileSnapshotWithOpts(ctx, commitSnapshotReq{
+		repo:      in.Repo,
+		branch:    dstName,
+		files:     mergeRes.MergedFiles,
+		parents:   parents,
+		message:   msg,
+		class:     "merge",
+		principal: in.Principal,
+		opts: &commitSnapshotOpts{
+			PreservedEntries:  mergeRes.PreservedEncrypted,
+			ExistingEntries:   existingByPath,
+			ExistingByContent: existingByContent,
+			CallerHoldsLock:   true,
+			ExpectedHead:      dstHash,
+			HasExpectedHead:   true,
+		},
 	})
 	release()
 	if err != nil {
@@ -181,6 +190,8 @@ func (s *Service) MergeBranchWithOptions(ctx context.Context, in MergeBranchInpu
 
 // DeleteFile performs a non-destructive `git rm` removing relPath from the branch's new TreeObject
 // while preserving every historical commit, BSV UTXO, and untouched encrypted blob untouched.
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func (s *Service) DeleteFile(ctx context.Context, repo, branch, relPath, message string, autoAnchor bool, principal *policy.Principal) (*memrepo.CommitObject, error) {
 	if err := ValidateShardName(repo, false); err != nil {
 		return nil, err
@@ -241,12 +252,21 @@ func (s *Service) DeleteFile(ctx context.Context, repo, branch, relPath, message
 		msg = fmt.Sprintf("Remove %s", normPath)
 	}
 	parents := []memrepo.ParentRef{{CommitHash: headC.CommitHash, AnchorTxID: headC.AnchorTxID}}
-	c, _, err := s.commitFileSnapshotWithOpts(ctx, repo, brName, files, parents, msg, "rm", false, principal, &commitSnapshotOpts{
-		PreservedEntries: preservedEncrypted,
-		ExistingEntries:  existingMeta,
-		CallerHoldsLock:  true,
-		ExpectedHead:     headC.CommitHash,
-		HasExpectedHead:  true,
+	c, err := s.commitFileSnapshotWithOpts(ctx, commitSnapshotReq{
+		repo:      repo,
+		branch:    brName,
+		files:     files,
+		parents:   parents,
+		message:   msg,
+		class:     "rm",
+		principal: principal,
+		opts: &commitSnapshotOpts{
+			PreservedEntries: preservedEncrypted,
+			ExistingEntries:  existingMeta,
+			CallerHoldsLock:  true,
+			ExpectedHead:     headC.CommitHash,
+			HasExpectedHead:  true,
+		},
 	})
 	release()
 	if err != nil {
@@ -315,13 +335,22 @@ func (s *Service) RevertCommit(ctx context.Context, repo, branch, commitRef stri
 	msg := fmt.Sprintf("Revert %q (%s)", summarizeCommitText(target.Message, short), short)
 	parents := []memrepo.ParentRef{{CommitHash: headC.CommitHash, AnchorTxID: headC.AnchorTxID}}
 	existingByPath, existingByContent := s.collectStoredTreeMeta(trees, headC.TreeHash, target.TreeHash)
-	c, _, err := s.commitFileSnapshotWithOpts(ctx, repo, brName, res.MergedFiles, parents, msg, "revert", false, principal, &commitSnapshotOpts{
-		PreservedEntries:  res.PreservedEncrypted,
-		ExistingEntries:   existingByPath,
-		ExistingByContent: existingByContent,
-		CallerHoldsLock:   true,
-		ExpectedHead:      headC.CommitHash,
-		HasExpectedHead:   true,
+	c, err := s.commitFileSnapshotWithOpts(ctx, commitSnapshotReq{
+		repo:      repo,
+		branch:    brName,
+		files:     res.MergedFiles,
+		parents:   parents,
+		message:   msg,
+		class:     "revert",
+		principal: principal,
+		opts: &commitSnapshotOpts{
+			PreservedEntries:  res.PreservedEncrypted,
+			ExistingEntries:   existingByPath,
+			ExistingByContent: existingByContent,
+			CallerHoldsLock:   true,
+			ExpectedHead:      headC.CommitHash,
+			HasExpectedHead:   true,
+		},
 	})
 	release()
 	if err != nil {
@@ -398,13 +427,22 @@ func (s *Service) CherryPickCommit(ctx context.Context, repo, targetBranch, comm
 		parents = append(parents, memrepo.ParentRef{CommitHash: headC.CommitHash, AnchorTxID: headC.AnchorTxID})
 	}
 	existingByPath, existingByContent := s.collectStoredTreeMeta(trees, oursTreeHash, target.TreeHash)
-	c, _, err := s.commitFileSnapshotWithOpts(ctx, repo, brName, res.MergedFiles, parents, msg, "cherry-pick", false, principal, &commitSnapshotOpts{
-		PreservedEntries:  res.PreservedEncrypted,
-		ExistingEntries:   existingByPath,
-		ExistingByContent: existingByContent,
-		CallerHoldsLock:   true,
-		ExpectedHead:      oursHash,
-		HasExpectedHead:   true,
+	c, err := s.commitFileSnapshotWithOpts(ctx, commitSnapshotReq{
+		repo:      repo,
+		branch:    brName,
+		files:     res.MergedFiles,
+		parents:   parents,
+		message:   msg,
+		class:     "cherry-pick",
+		principal: principal,
+		opts: &commitSnapshotOpts{
+			PreservedEntries:  res.PreservedEncrypted,
+			ExistingEntries:   existingByPath,
+			ExistingByContent: existingByContent,
+			CallerHoldsLock:   true,
+			ExpectedHead:      oursHash,
+			HasExpectedHead:   true,
+		},
 	})
 	release()
 	if err != nil {

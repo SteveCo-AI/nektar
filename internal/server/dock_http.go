@@ -135,35 +135,40 @@ func (a *App) handleDockProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	// Run a real live groundedAnswer + verifyReceipt check so users immediately experience Magic Moment #1!
 	if len(items) > 0 {
-		first := items[0]
-		snippet := strings.TrimSpace(first.Text)
-		if len(snippet) > 90 {
-			snippet = snippet[:90]
-		}
-		gaIn := memory.GroundedAnswerInput{
-			Claims: []reasoning.Claim{
-				{
-					Text:  snippet,
-					Cites: []reasoning.FragmentRef{{Shard: first.Shard, Seq: first.Seq}},
-				},
-			},
-		}
-		if cc.FromHTTP {
-			gaIn.Principal = cc.Principal
-			gaIn.DisallowBorg = cc.DisallowBorg
-		}
-		if ga, gErr := a.mem.GroundedAnswer(ctx, gaIn); gErr == nil && ga != nil && ga.ReceiptToken != "" {
-			a.recordTTFV()
-			out["receiptToken"] = ga.ReceiptToken
-			out["verifyUrl"] = ga.VerifyURL
-			if ver, vErr := a.mem.VerifyReceipt(ctx, ga.ReceiptToken); vErr == nil && ver != nil {
-				out["verdict"] = ver.Verdict
-				out["verified"] = ver.OK
-			}
-		}
+		a.attachDockProbeReceipt(ctx, cc, items[0], out)
 	}
 	out["ttfcMs"] = time.Since(t0).Milliseconds()
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *App) attachDockProbeReceipt(ctx context.Context, cc CallerContext, first memory.RecalledItem, out map[string]any) {
+	snippet := strings.TrimSpace(first.Text)
+	if len(snippet) > 90 {
+		snippet = snippet[:90]
+	}
+	gaIn := memory.GroundedAnswerInput{
+		Claims: []reasoning.Claim{
+			{
+				Text:  snippet,
+				Cites: []reasoning.FragmentRef{{Shard: first.Shard, Seq: first.Seq}},
+			},
+		},
+	}
+	if cc.FromHTTP {
+		gaIn.Principal = cc.Principal
+		gaIn.DisallowBorg = cc.DisallowBorg
+	}
+	ga, gErr := a.mem.GroundedAnswer(ctx, gaIn)
+	if gErr != nil || ga == nil || ga.ReceiptToken == "" {
+		return
+	}
+	a.recordTTFV()
+	out["receiptToken"] = ga.ReceiptToken
+	out["verifyUrl"] = ga.VerifyURL
+	if ver, vErr := a.mem.VerifyReceipt(ctx, ga.ReceiptToken); vErr == nil && ver != nil {
+		out["verdict"] = ver.Verdict
+		out["verified"] = ver.OK
+	}
 }
 
 func (a *App) handleWalletQR(w http.ResponseWriter, r *http.Request) {
@@ -214,41 +219,52 @@ func (a *App) handleHubInspect(w http.ResponseWriter, r *http.Request) {
 		"url":       hubBase,
 		"reachable": false,
 	}
-	// 1. Probe /.well-known/nektar
-	if resp, err := hc.Get(baseRoot + "/.well-known/nektar"); err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			var wk map[string]any
-			if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&wk) == nil {
-				res["reachable"] = true
-				res["network"] = wk["network"]
-				if pub, ok := wk["identityPub"].(string); ok && pub != "" {
-					res["pub"] = pub
-				} else {
-					res["pub"] = wk["pub"]
-				}
-				res["publicUrl"] = wk["publicUrl"]
-			}
+	if wk, ok := fetchJSONMap(r.Context(), hc, baseRoot+"/.well-known/nektar"); ok {
+		res["reachable"] = true
+		res["network"] = wk["network"]
+		if pub, ok := wk["identityPub"].(string); ok && pub != "" {
+			res["pub"] = pub
+		} else {
+			res["pub"] = wk["pub"]
 		}
+		res["publicUrl"] = wk["publicUrl"]
 	}
-	// 2. Probe /hub/v1/terms (role + fee schedule)
-	if resp, err := hc.Get(hubBase + "/v1/terms"); err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			var terms map[string]any
-			if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&terms) == nil {
-				res["reachable"] = true
-				res["hubRole"] = terms["hubRole"]
-				res["feePreset"] = terms["feePreset"]
-				res["fees"] = terms["fees"]
-				res["egress"] = terms["egress"]
-				res["bountyTaper"] = terms["bountyTaper"]
-			}
-		}
-	} else if res["reachable"] == false {
+	if terms, ok, err := fetchJSONMapErr(r.Context(), hc, hubBase+"/v1/terms"); ok {
+		res["reachable"] = true
+		res["hubRole"] = terms["hubRole"]
+		res["feePreset"] = terms["feePreset"]
+		res["fees"] = terms["fees"]
+		res["egress"] = terms["egress"]
+		res["bountyTaper"] = terms["bountyTaper"]
+	} else if err != nil && res["reachable"] == false {
 		res["error"] = err.Error()
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func fetchJSONMap(ctx context.Context, hc *http.Client, targetURL string) (map[string]any, bool) {
+	m, ok, _ := fetchJSONMapErr(ctx, hc, targetURL)
+	return m, ok
+}
+
+func fetchJSONMapErr(ctx context.Context, hc *http.Client, targetURL string) (map[string]any, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, nil
+	}
+	var out map[string]any
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
+		return nil, false, nil
+	}
+	return out, true, nil
 }
 
 func (a *App) handleHubsDirectory(w http.ResponseWriter, r *http.Request) {

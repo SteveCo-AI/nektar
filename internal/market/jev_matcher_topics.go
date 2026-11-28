@@ -59,6 +59,10 @@ func (m *JevMatcher) ClassifyTopicSoft(ctx context.Context, topic, hint string) 
 		return nil, false
 	}
 
+	return parseSoftClusterMemberships(ans)
+}
+
+func parseSoftClusterMemberships(ans jev.Answer) ([]TopicMembership, bool) {
 	var out []TopicMembership
 	if len(ans.Probabilities) > 0 {
 		for rawSlug, prob := range ans.Probabilities {
@@ -87,28 +91,27 @@ func (m *JevMatcher) ClassifyTopicSoft(ctx context.Context, topic, hint string) 
 			out = out[:softClusterMaxMembers]
 		}
 	}
-
-	if len(out) == 0 {
-		slug := strings.ToLower(strings.TrimSpace(ans.Choice))
-		spec, exists := clusterBySlug[slug]
-		if !exists {
-			return nil, false
-		}
-		conf := 1.0
-		if c, hasConf := ans.ConfidenceValue(); hasConf {
-			conf = c
-		}
-		if conf < softClusterMinConfidence {
-			return nil, false
-		}
-		out = append(out, TopicMembership{
-			Cluster:    spec.Slug,
-			ClusterTag: ClusterPrefix + spec.Slug,
-			Label:      spec.Label,
-			Confidence: math.Round(conf*100) / 100,
-		})
+	if len(out) > 0 {
+		return out, true
 	}
-	return out, true
+	slug := strings.ToLower(strings.TrimSpace(ans.Choice))
+	spec, exists := clusterBySlug[slug]
+	if !exists {
+		return nil, false
+	}
+	conf := 1.0
+	if c, hasConf := ans.ConfidenceValue(); hasConf {
+		conf = c
+	}
+	if conf < softClusterMinConfidence {
+		return nil, false
+	}
+	return []TopicMembership{{
+		Cluster:    spec.Slug,
+		ClusterTag: ClusterPrefix + spec.Slug,
+		Label:      spec.Label,
+		Confidence: math.Round(conf*100) / 100,
+	}}, true
 }
 
 // CorrelatePeerTopics dynamically scores semantic correlation between topic and live

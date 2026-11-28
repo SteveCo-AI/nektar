@@ -48,53 +48,12 @@ func ReconcileBooks(db *store.DB, guard *core.SpendGuard, now time.Time) (*BookR
 		return nil, err
 	}
 
-	buyerDealsBySeller := make(map[string]struct {
-		count int64
-		sats  uint64
-	})
+	buyerDealsBySeller := make(map[string]sellerDealAgg)
 
 	for _, d := range deals {
-		if len(d.DealReceiptJSON) > 0 {
-			var dr DealReceipt
-			if err := json.Unmarshal(d.DealReceiptJSON, &dr); err != nil {
-				rep.InvalidReceipts++
-				rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("deal %s has corrupt dealReceiptJson: %v", d.DealID, err))
-			} else {
-				vr := VerifyDealReceipt(dr, false)
-				if !vr.OK {
-					rep.InvalidReceipts++
-					rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("deal %s receipt verification failed: %s", d.DealID, vr.Error))
-				} else if vr.Bilateral {
-					rep.BilateralReceipts++
-				}
-			}
-		}
-
-		if d.Status != "settled" {
-			continue
-		}
-		switch d.Role {
-		case "buyer":
-			rep.SettledBuyerDeals++
-			rep.SettledBuyerSats += d.PriceSats
-			if d.UpdatedAt >= dayStart && d.UpdatedAt < dayEnd {
-				rep.SettledBuyerTodaySats += d.PriceSats
-			}
-			if d.PriceSats > 0 && d.PaymentTxID == "" {
-				rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("settled buyer deal %s (%d sats) missing paymentTxid", d.DealID, d.PriceSats))
-			}
-			if d.CounterpartyPub != "" {
-				cur := buyerDealsBySeller[d.CounterpartyPub]
-				cur.count++
-				cur.sats += d.PriceSats
-				buyerDealsBySeller[d.CounterpartyPub] = cur
-			}
-		case "seller":
-			rep.SettledSellerDeals++
-			rep.SettledSellerSats += d.PriceSats
-			if d.PriceSats > 0 && d.PaymentTxID == "" {
-				rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("settled seller deal %s (%d sats) missing paymentTxid", d.DealID, d.PriceSats))
-			}
+		auditDealReceiptForBooks(rep, d)
+		if d.Status == "settled" {
+			accumulateSettledDealForBooks(rep, d, dayStart, dayEnd, buyerDealsBySeller)
 		}
 	}
 
@@ -113,20 +72,7 @@ func ReconcileBooks(db *store.DB, guard *core.SpendGuard, now time.Time) (*BookR
 			rep.SettledBuyerTodaySats, rep.MarketDailySpendSats))
 	}
 
-	// Reputation roll-forward invariant: recorded SellerReputation.TotalSats should not be below
-	// observed settled buyer deals for that seller (catches lost reputation accounting).
-	if reps, err := db.ListReputations(); err == nil {
-		repByPub := make(map[string]store.SellerReputation, len(reps))
-		for _, r := range reps {
-			repByPub[r.SellerPub] = r
-		}
-		for pub, agg := range buyerDealsBySeller {
-			if r, ok := repByPub[pub]; ok && r.TotalSats < agg.sats {
-				rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("reputation roll-forward drift for seller %.12s: rep.totalSats=%d < settled buyer deals=%d",
-					pub, r.TotalSats, agg.sats))
-			}
-		}
-	}
+	checkReputationRollForward(db, rep, buyerDealsBySeller)
 
 	if claims, err := db.ListPaymentClaims(2000); err == nil {
 		rep.PaymentClaimCount = len(claims)
@@ -140,4 +86,73 @@ func ReconcileBooks(db *store.DB, guard *core.SpendGuard, now time.Time) (*BookR
 	}
 	rep.OK = len(rep.Anomalies) == 0
 	return rep, nil
+}
+
+type sellerDealAgg struct {
+	count int64
+	sats  uint64
+}
+
+func auditDealReceiptForBooks(rep *BookReconciliationReport, d store.DealRecord) {
+	if len(d.DealReceiptJSON) == 0 {
+		return
+	}
+	var dr DealReceipt
+	if err := json.Unmarshal(d.DealReceiptJSON, &dr); err != nil {
+		rep.InvalidReceipts++
+		rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("deal %s has corrupt dealReceiptJson: %v", d.DealID, err))
+		return
+	}
+	vr := VerifyDealReceipt(dr, false)
+	if !vr.OK {
+		rep.InvalidReceipts++
+		rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("deal %s receipt verification failed: %s", d.DealID, vr.Error))
+	} else if vr.Bilateral {
+		rep.BilateralReceipts++
+	}
+}
+
+func accumulateSettledDealForBooks(rep *BookReconciliationReport, d store.DealRecord, dayStart, dayEnd int64, bySeller map[string]sellerDealAgg) {
+	switch d.Role {
+	case "buyer":
+		rep.SettledBuyerDeals++
+		rep.SettledBuyerSats += d.PriceSats
+		if d.UpdatedAt >= dayStart && d.UpdatedAt < dayEnd {
+			rep.SettledBuyerTodaySats += d.PriceSats
+		}
+		if d.PriceSats > 0 && d.PaymentTxID == "" {
+			rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("settled buyer deal %s (%d sats) missing paymentTxid", d.DealID, d.PriceSats))
+		}
+		if d.CounterpartyPub != "" {
+			cur := bySeller[d.CounterpartyPub]
+			cur.count++
+			cur.sats += d.PriceSats
+			bySeller[d.CounterpartyPub] = cur
+		}
+	case "seller":
+		rep.SettledSellerDeals++
+		rep.SettledSellerSats += d.PriceSats
+		if d.PriceSats > 0 && d.PaymentTxID == "" {
+			rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("settled seller deal %s (%d sats) missing paymentTxid", d.DealID, d.PriceSats))
+		}
+	}
+}
+
+func checkReputationRollForward(db *store.DB, rep *BookReconciliationReport, bySeller map[string]sellerDealAgg) {
+	// Reputation roll-forward invariant: recorded SellerReputation.TotalSats should not be below
+	// observed settled buyer deals for that seller (catches lost reputation accounting).
+	reps, err := db.ListReputations()
+	if err != nil {
+		return
+	}
+	repByPub := make(map[string]store.SellerReputation, len(reps))
+	for _, r := range reps {
+		repByPub[r.SellerPub] = r
+	}
+	for pub, agg := range bySeller {
+		if r, ok := repByPub[pub]; ok && r.TotalSats < agg.sats {
+			rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("reputation roll-forward drift for seller %.12s: rep.totalSats=%d < settled buyer deals=%d",
+				pub, r.TotalSats, agg.sats))
+		}
+	}
 }

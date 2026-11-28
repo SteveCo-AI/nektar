@@ -59,7 +59,7 @@ func (a *App) buildPublicCardSummary() map[string]any {
 }
 
 func (a *App) handlePublicCard(w http.ResponseWriter, r *http.Request) {
-	card := a.buildPublicCardSummary()
+	card := a.buildPublicCardSummary() //nolint:contextcheck // store.DB.ListReceipts/ListDeals have no context parameter
 	if strings.Contains(r.Header.Get("Accept"), "application/json") {
 		writeJSON(w, http.StatusOK, card)
 		return

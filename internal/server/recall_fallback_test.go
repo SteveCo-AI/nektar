@@ -24,7 +24,7 @@ func TestPerQuery402BuyerRecallFallbackAndFailClosedSafety(t *testing.T) {
 
 	openTestApp := func(t *testing.T) (*App, *market.Broker, *discovery.Service, func()) {
 		t.Helper()
-		db, err := store.Open(":memory:")
+		db, err := store.Open(":memory:") //nolint:contextcheck // test fixture setup
 		if err != nil {
 			t.Fatalf("store.Open: %v", err)
 		}
@@ -34,27 +34,27 @@ func TestPerQuery402BuyerRecallFallbackAndFailClosedSafety(t *testing.T) {
 			SharedMemoryChain: sharedChain,
 		})
 		if err != nil {
-			_ = db.Close()
+			_ = db.Close() //nolint:contextcheck // test fixture setup
 			t.Fatalf("chain.Open: %v", err)
 		}
-		mem, err := memory.New(db, port, nil, nil, memory.Config{})
+		mem, err := memory.New(db, port, nil, nil, memory.Config{}) //nolint:contextcheck // test fixture setup
 		if err != nil {
-			_ = port.Close()
-			_ = db.Close()
+			_ = port.Close() //nolint:contextcheck // test fixture setup
+			_ = db.Close()   //nolint:contextcheck // test fixture setup
 			t.Fatalf("memory.New: %v", err)
 		}
-		mkt := market.NewEngine(mem, market.DefaultPolicy())
-		disc := discovery.New(mem, nil, nil)
+		mkt := market.NewEngine(mem, market.DefaultPolicy()) //nolint:contextcheck // test fixture setup
+		disc := discovery.New(mem, nil, nil)                 //nolint:contextcheck // test fixture setup
 		wd := autonomy.NewWatchdog(autonomy.Config{Network: "memory", PeerConsecutiveFailures: 2})
-		broker := market.NewBroker(mem, mkt, disc, market.BrokerConfig{Watchdog: wd})
+		broker := market.NewBroker(mem, mkt, disc, market.BrokerConfig{Watchdog: wd}) //nolint:contextcheck // test fixture setup
 		app, err := NewApp(mem, mkt, Config{Discovery: disc, Broker: broker, Watchdog: wd})
 		if err != nil {
-			broker.Stop()
-			_ = port.Close()
-			_ = db.Close()
+			broker.Stop()    //nolint:contextcheck // test fixture setup
+			_ = port.Close() //nolint:contextcheck // test fixture setup
+			_ = db.Close()   //nolint:contextcheck // test fixture setup
 			t.Fatalf("NewApp: %v", err)
 		}
-		return app, broker, disc, func() {
+		return app, broker, disc, func() { //nolint:contextcheck // test fixture cleanup
 			app.Close()
 			broker.Stop()
 			_ = port.Close()

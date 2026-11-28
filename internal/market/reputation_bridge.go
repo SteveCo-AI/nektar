@@ -519,35 +519,35 @@ func (e *Engine) EmitPostDealAttestation(
 	return tok, nil
 }
 
+func (e *Engine) resolveDealForTaskOutcome(dealID string) (store.DealRecord, error) {
+	if trimmed := strings.TrimSpace(dealID); trimmed != "" {
+		rec, err := e.mem.DB().GetDeal(trimmed)
+		if err != nil {
+			return store.DealRecord{}, fmt.Errorf("market: deal %q not found: %w", dealID, err)
+		}
+		return rec, nil
+	}
+	deals, err := e.mem.DB().ListDeals(50)
+	if err != nil {
+		return store.DealRecord{}, err
+	}
+	for _, d := range deals {
+		if d.Role == "buyer" && d.Status == "settled" {
+			return d, nil
+		}
+	}
+	return store.DealRecord{}, errors.New("market: no settled buyer deal found to attribute task outcome")
+}
+
 // RecordTaskOutcomeAndReRate applies a downstream task pass/fail signal (`nektar hook outcome`) to
 // the latest (or specified) settled buyer deal, updates r_pred, persists the outcome, and emits an updated nektarrep1.* rating.
 func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, exitCode int, note string) (*store.Reputation6DRow, error) {
 	if e == nil || e.mem == nil || e.mem.DB() == nil {
 		return nil, errors.New("market: memory db unavailable")
 	}
-	var rec store.DealRecord
-	var err error
-	if strings.TrimSpace(dealID) != "" {
-		rec, err = e.mem.DB().GetDeal(strings.TrimSpace(dealID))
-		if err != nil {
-			return nil, fmt.Errorf("market: deal %q not found: %w", dealID, err)
-		}
-	} else {
-		deals, lErr := e.mem.DB().ListDeals(50)
-		if lErr != nil {
-			return nil, lErr
-		}
-		found := false
-		for _, d := range deals {
-			if d.Role == "buyer" && d.Status == "settled" {
-				rec = d
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, errors.New("market: no settled buyer deal found to attribute task outcome")
-		}
+	rec, err := e.resolveDealForTaskOutcome(dealID)
+	if err != nil {
+		return nil, err
 	}
 
 	var dr DealReceipt

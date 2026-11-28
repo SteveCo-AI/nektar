@@ -93,6 +93,808 @@ type RememberResult struct {
 	NMU              *nmu.Spec                  `json:"nmu,omitempty"`
 }
 
+func appendRememberTriples(in *RememberInput) error {
+	if len(in.Triples) == 0 {
+		return nil
+	}
+	var atomLines []string
+	for i, tr := range in.Triples {
+		fin, tErr := reasoning.FinalizeTriple(tr)
+		if tErr != nil {
+			return fmt.Errorf("memory: triple %d invalid: %w", i, tErr)
+		}
+		atoms, aErr := fin.ToMangleAtoms()
+		if aErr != nil {
+			return fmt.Errorf("memory: triple %d mangle encoding: %w", i, aErr)
+		}
+		atomLines = append(atomLines, atoms...)
+		if in.Modality == nil && fin.Modality != nil {
+			cp := *fin.Modality
+			in.Modality = &cp
+		}
+	}
+	joined := strings.Join(atomLines, "\n")
+	if strings.TrimSpace(in.Text) == "" {
+		in.Text = joined
+	} else {
+		in.Text = strings.TrimRight(in.Text, "\n") + "\n" + joined
+	}
+	return nil
+}
+
+func (s *Service) resolveRememberRefinements(in RememberInput) ([]core.RefinementEdge, error) {
+	rawRefines := append([]core.RefinementEdge(nil), in.Refines...)
+	if in.Supersedes > 0 && !hasSupersedesEdge(rawRefines, in.Shard, in.Supersedes) {
+		supEdge, sErr := s.ResolveSupersedesEdge(in.Shard, in.Supersedes)
+		if sErr != nil {
+			return nil, sErr
+		}
+		if supEdge != nil {
+			rawRefines = append(rawRefines, *supEdge)
+		}
+	}
+	return s.ResolveAndValidateRefinements(in.Shard, rawRefines)
+}
+
+func hasSupersedesEdge(edges []core.RefinementEdge, shard string, seq int64) bool {
+	for _, e := range edges {
+		if e.Kind == core.RefinementSupersedes && e.TargetSeq == seq && (e.TargetShard == "" || e.TargetShard == shard) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) prepareRememberPayload(in RememberInput, normPath string, isEncrypted bool) ([]byte, []byte, string) {
+	payloadBytes := []byte(in.Text)
+	var contentSHA []byte
+	chirpURL := strings.TrimSpace(in.ChirpURL)
+
+	switch {
+	case len(in.Blob) > 0:
+		sum := sha256.Sum256(in.Blob)
+		contentSHA = sum[:]
+		if !isEncrypted && chirpURL == "" {
+			if u, _, _, cErr := bstack.StoreChirpWithHashes(s.objects, in.Blob); cErr == nil {
+				chirpURL = u
+			}
+		}
+		if isEncrypted {
+			// For encrypted binary blobs (Borg or CLKA), HDP MUST commit to the exact plaintext bytes
+			// sealed inside the envelope so Recall's VerifyHDP(opened, ...) succeeds cleanly.
+			payloadBytes = in.Blob
+		} else if len(payloadBytes) == 0 {
+			label := normPath
+			if label == "" {
+				label = "attachment.bin"
+			}
+			payloadBytes = []byte(fmt.Sprintf("[file:%s sha256:%s bytes:%d]", label, hex.EncodeToString(contentSHA)[:12], len(in.Blob)))
+		}
+	case chirpURL != "":
+		if resolved, rErr := bstack.ResolveChirp(s.objects, chirpURL); rErr == nil {
+			sum := sha256.Sum256(resolved)
+			contentSHA = sum[:]
+		}
+		if len(payloadBytes) == 0 {
+			payloadBytes = []byte(fmt.Sprintf("[chirp:%s]", chirpURL))
+		}
+	}
+	return payloadBytes, contentSHA, chirpURL
+}
+
+func (s *Service) sealRememberFragment(
+	ctx context.Context,
+	in RememberInput,
+	hdp, data []byte,
+	class string,
+	useCLKA bool,
+	rec *store.FragmentRecord,
+) error {
+	sealTarget := data
+	if len(in.Blob) > 0 {
+		sealTarget = in.Blob
+	}
+	var contentID [32]byte
+	copy(contentID[:], hdp)
+
+	if in.BorgGroup != "" {
+		caller := in.CallerPub
+		if caller == "" {
+			caller = s.port.IdentityPubHex()
+		}
+		grp, ok := s.groups.GetGroup(in.BorgGroup)
+		if !ok {
+			var err error
+			grp, err = s.groups.CreateGroup(in.BorgGroup, in.BorgGroup, caller)
+			if err != nil {
+				return err
+			}
+		}
+		epoch := grp.CurrentEpoch
+		epochSym, err := s.groups.EpochKey(in.BorgGroup, caller, epoch)
+		if err != nil {
+			return fmt.Errorf("memory: borg encrypt access: %w", err)
+		}
+		defer core.Zero32Array(&epochSym)
+		env, contentKey, err := bstack.SealForEpoch(in.BorgGroup, epoch, epochSym, contentID, sealTarget)
+		core.Zero32Array(&contentKey)
+		if err != nil {
+			return err
+		}
+		metaBytes, err := json.Marshal(env)
+		if err != nil {
+			return err
+		}
+		rec.Data = nil // never store plaintext alongside BRC-369 ciphertext
+		rec.Ciphertext, err = hex.DecodeString(env.Ciphertext)
+		if err != nil {
+			return fmt.Errorf("memory: decode sealed ciphertext: %w", err)
+		}
+		rec.KeyedMeta = metaBytes
+		rec.BorgGroup = in.BorgGroup
+		rec.BorgEpoch = epoch
+		return nil
+	}
+	if !useCLKA {
+		return nil
+	}
+	// Private-by-default Cryptographic Lattice Key Assignment (CLKA): zero plaintext in SQLite/FTS/CHIRP!
+	env, contentKey, err := s.lattice.SealFragment(ctx, in.Shard, in.Level, class, contentID, sealTarget)
+	core.Zero32Array(&contentKey)
+	if err != nil {
+		return fmt.Errorf("memory: lattice seal fragment: %w", err)
+	}
+	metaBytes, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	rec.Data = nil // zero plaintext at rest
+	rec.Ciphertext, err = hex.DecodeString(env.Ciphertext)
+	if err != nil {
+		return fmt.Errorf("memory: decode lattice ciphertext: %w", err)
+	}
+	if len(in.Blob) > 0 && rec.ChirpURL == "" && s.objects != nil {
+		// Store ONLY encrypted ciphertext bytes in CHIRP for volumetric blobs (never plaintext).
+		if u, _, _, cErr := bstack.StoreChirpWithHashes(s.objects, rec.Ciphertext); cErr == nil {
+			rec.ChirpURL = u
+		}
+	}
+	rec.KeyedMeta = metaBytes
+	rec.LatticeEpoch = env.Epoch
+	return nil
+}
+
+type rememberGraphResult struct {
+	ontologyID        string
+	edgesRoot         string
+	extractionRes     *jevgraph.ExtractionResult
+	allowedPredicates map[string]struct{}
+}
+
+func validatePreExtractedRememberEdges(
+	compiledOnt *jevgraph.CompiledOntology,
+	text string,
+	existingTriples []reasoning.Triple,
+	preEdges []jevgraph.ExtractedEdge,
+) (*jevgraph.ExtractionResult, error) {
+	res := &jevgraph.ExtractionResult{
+		OntologyID:      compiledOnt.ID,
+		OntologyName:    compiledOnt.Ontology.Name,
+		ExtractorStatus: "pre_extracted",
+		AdvisoryNote:    jevgraph.AdvisoryExtractionNote,
+	}
+	running := append([]reasoning.Triple(nil), existingTriples...)
+	var accepted []jevgraph.ExtractedEdge
+	for _, pe := range preEdges {
+		pe.OntologyID = compiledOnt.ID
+		valEdge, vErr := jevgraph.ValidateEdgeAgainstOntology(compiledOnt, text, pe, running, nil)
+		if vErr != nil {
+			pe.Status = jevgraph.EdgeRejected
+			pe.Reason = vErr.Error()
+			res.Edges = append(res.Edges, pe)
+			res.RejectedCount++
+			continue
+		}
+		valEdge.Status = jevgraph.EdgeAccepted
+		valEdge.Reason = "accepted"
+		res.Edges = append(res.Edges, valEdge)
+		accepted = append(accepted, valEdge)
+		res.AcceptedCount++
+		running = append(running, valEdge.Triple)
+	}
+	er, rErr := jevgraph.ComputeEdgesRoot(accepted)
+	if rErr != nil {
+		return nil, fmt.Errorf("memory: compute edges root: %w", rErr)
+	}
+	res.EdgesRoot = er
+	return res, nil
+}
+
+func extractDistilledRememberGraph(in RememberInput) (rememberGraphResult, error) {
+	var out rememberGraphResult
+	if in.Extra != nil && strings.TrimSpace(in.Extra["ontologyId"]) != "" {
+		out.ontologyID = strings.ToLower(strings.TrimSpace(in.Extra["ontologyId"]))
+	}
+	var accepted []jevgraph.ExtractedEdge
+	for _, de := range in.DistilledEdges {
+		if out.ontologyID == "" && de.OntologyID != "" {
+			out.ontologyID = strings.ToLower(strings.TrimSpace(de.OntologyID))
+		}
+		fin, tErr := reasoning.FinalizeTriple(de.Triple)
+		if tErr != nil {
+			continue
+		}
+		de.Triple = fin
+		if de.OntologyID == "" {
+			de.OntologyID = out.ontologyID
+		}
+		if de.Status == "" {
+			de.Status = jevgraph.EdgeAccepted
+		}
+		if de.Status == jevgraph.EdgeAccepted {
+			accepted = append(accepted, de)
+		}
+	}
+	if len(accepted) == 0 {
+		return out, nil
+	}
+	er, rErr := jevgraph.ComputeEdgesRoot(accepted)
+	if rErr != nil {
+		return rememberGraphResult{}, fmt.Errorf("memory: compute distilled edges root: %w", rErr)
+	}
+	out.edgesRoot = er
+	out.extractionRes = &jevgraph.ExtractionResult{
+		OntologyID:      out.ontologyID,
+		ExtractorStatus: "distilled",
+		Edges:           accepted,
+		AcceptedCount:   len(accepted),
+		EdgesRoot:       er,
+		AdvisoryNote:    jevgraph.AdvisoryExtractionNote,
+	}
+	return out, nil
+}
+
+func (s *Service) extractRememberGraph(ctx context.Context, in RememberInput, class string) (rememberGraphResult, error) {
+	if strings.TrimSpace(in.Ontology) == "" {
+		if len(in.DistilledEdges) > 0 {
+			return extractDistilledRememberGraph(in)
+		}
+		return rememberGraphResult{}, nil
+	}
+	compiledOnt, _, oErr := s.LoadDomainOntology(ctx, in.Ontology)
+	if oErr != nil {
+		return rememberGraphResult{}, fmt.Errorf("memory: load domain ontology %q: %w", in.Ontology, oErr)
+	}
+	out := rememberGraphResult{
+		ontologyID:        compiledOnt.ID,
+		allowedPredicates: compiledOnt.PredicateSet(),
+	}
+	existingTriples := s.activeShardTriples(in.Shard, compiledOnt.ID)
+	if len(in.PreExtractedEdges) > 0 {
+		res, err := validatePreExtractedRememberEdges(compiledOnt, in.Text, existingTriples, in.PreExtractedEdges)
+		if err != nil {
+			return rememberGraphResult{}, err
+		}
+		out.extractionRes = res
+		out.edgesRoot = res.EdgesRoot
+		return out, nil
+	}
+	if strings.TrimSpace(in.Text) == "" {
+		return out, nil
+	}
+	eval := s.JevEvaluator()
+	if eval != nil && in.BorgGroup != "" {
+		// Borg-encrypted secrets never leave the node to an external matcher unless explicitly permitted by Cedar.
+		if dec, aErr := s.AuthorizeAction(policy.JevMatcherPrincipal, "disclose", policy.Resource{
+			Type:  "Fragment",
+			ID:    in.Shard + "#extract",
+			Level: int64(in.Level),
+			Shard: in.Shard,
+			Class: class,
+		}); aErr != nil || !dec.Allow {
+			eval = nil
+		}
+	}
+	res, eErr := jevgraph.Extract(ctx, eval, compiledOnt, in.Text, existingTriples, jevgraph.ExtractOptions{
+		Strict:      in.OntologyStrict,
+		EntityHints: in.EntityHints,
+	})
+	if eErr != nil {
+		return rememberGraphResult{}, fmt.Errorf("memory: ontology extraction: %w", eErr)
+	}
+	out.extractionRes = res
+	out.edgesRoot = res.EdgesRoot
+	return out, nil
+}
+
+func populateRememberTriplesJSON(in RememberInput, extractionRes *jevgraph.ExtractionResult, rec *store.FragmentRecord) {
+	if len(in.Triples) > 0 {
+		if rawTriples, tErr := json.Marshal(in.Triples); tErr == nil {
+			rec.TriplesJSON = rawTriples
+		}
+		return
+	}
+	if extractionRes == nil || len(extractionRes.Edges) == 0 || in.QuarantineEdges {
+		return
+	}
+	var acceptedTriples []reasoning.Triple
+	for _, e := range extractionRes.Edges {
+		if e.Status == jevgraph.EdgeAccepted {
+			acceptedTriples = append(acceptedTriples, e.Triple)
+		}
+	}
+	if len(acceptedTriples) > 0 {
+		if rawTriples, tErr := json.Marshal(acceptedTriples); tErr == nil {
+			rec.TriplesJSON = rawTriples
+		}
+	}
+}
+
+func parseAndValidateRememberNMU(in RememberInput) (*nmu.Spec, error) {
+	nmuInput := in.NMU
+	if nmuInput == nil && (strings.TrimSpace(in.FreshnessClass) != "" || in.ValidUntilUnix > 0 || strings.TrimSpace(in.SubjectVersion) != "" || strings.TrimSpace(in.UsageRights) != "" || in.GradeMismatch) {
+		nmuInput = &nmu.Spec{
+			Version:        nmu.SpecVersion,
+			FreshnessClass: nmu.NormalizeFreshness(in.FreshnessClass),
+			ValidUntilUnix: in.ValidUntilUnix,
+			SubjectVersion: strings.TrimSpace(in.SubjectVersion),
+			UsageRights:    nmu.NormalizeRights(in.UsageRights),
+		}
+	}
+	if nmuInput == nil {
+		return nil, nil
+	}
+	specCopy := *nmuInput
+	if specCopy.FreshnessClass == "" && strings.TrimSpace(in.FreshnessClass) != "" {
+		specCopy.FreshnessClass = nmu.NormalizeFreshness(in.FreshnessClass)
+	}
+	if specCopy.ValidUntilUnix == 0 && in.ValidUntilUnix > 0 {
+		specCopy.ValidUntilUnix = in.ValidUntilUnix
+	}
+	if specCopy.SubjectVersion == "" && strings.TrimSpace(in.SubjectVersion) != "" {
+		specCopy.SubjectVersion = strings.TrimSpace(in.SubjectVersion)
+	}
+	if specCopy.UsageRights == "" && strings.TrimSpace(in.UsageRights) != "" {
+		specCopy.UsageRights = nmu.NormalizeRights(in.UsageRights)
+	}
+	if specCopy.FreshnessClass != "" && !nmu.ValidFreshness(nmu.NormalizeFreshness(string(specCopy.FreshnessClass))) {
+		return nil, fmt.Errorf("memory: invalid nmu freshnessClass %q", specCopy.FreshnessClass)
+	}
+	if specCopy.UsageRights != "" && !nmu.ValidRights(nmu.NormalizeRights(string(specCopy.UsageRights))) {
+		return nil, fmt.Errorf("memory: invalid nmu usageRights %q", specCopy.UsageRights)
+	}
+	if len(specCopy.SubjectVersion) > nmu.MaxSubjectVersionLen {
+		return nil, fmt.Errorf("memory: nmu subjectVersion exceeds %d bytes", nmu.MaxSubjectVersionLen)
+	}
+	specCopy.Version = nmu.SpecVersion
+	specCopy.UsageRights = nmu.EffectiveRights(specCopy.UsageRights)
+	specCopy.AdvisoryNote = nmu.AdvisoryNMUNote
+	return &specCopy, nil
+}
+
+func (s *Service) resolveRememberNMU(
+	ctx context.Context,
+	in RememberInput,
+	rec store.FragmentRecord,
+	data []byte,
+	graph rememberGraphResult,
+) (*nmu.Spec, error) {
+	computedNMU, err := parseAndValidateRememberNMU(in)
+	if err != nil {
+		return nil, err
+	}
+	if IsSystemShard(in.Shard) || (computedNMU == nil && !in.Distilled && graph.extractionRes == nil && len(in.Triples) == 0) {
+		return computedNMU, nil
+	}
+	if computedNMU == nil {
+		computedNMU = &nmu.Spec{
+			Version:      nmu.SpecVersion,
+			UsageRights:  nmu.RightsInferenceOnly,
+			AdvisoryNote: nmu.AdvisoryNMUNote,
+		}
+	}
+	if computedNMU.Grade != "" && computedNMU.UnitCount != 0 {
+		return computedNMU, nil
+	}
+	var allTriples []reasoning.Triple
+	allTriples = append(allTriples, in.Triples...)
+	if graph.extractionRes != nil {
+		for _, e := range graph.extractionRes.Edges {
+			if e.Status == jevgraph.EdgeAccepted {
+				allTriples = append(allTriples, e.Triple)
+			}
+		}
+	}
+	allowedPreds := graph.allowedPredicates
+	if allowedPreds == nil && rec.OntologyID != "" {
+		allowedPreds = s.ResolveOntologyPredicateSet(ctx, rec.OntologyID)
+	}
+	cls := nmu.ClassifyFragmentGrade(nmu.FragmentGradeInput{
+		HasCleanText:           strings.TrimSpace(in.Text) != "" || len(data) > 0,
+		Distilled:              in.Distilled || graph.extractionRes != nil,
+		OntologyID:             rec.OntologyID,
+		Triples:                allTriples,
+		AllowedPredicates:      allowedPreds,
+		MangleConsistent:       !in.GradeMismatch,
+		EdgesRoot:              graph.edgesRoot,
+		MPEHasOntologyAndEdges: rec.OntologyID != "" && graph.edgesRoot != "",
+	})
+	if computedNMU.Grade == "" {
+		computedNMU.Grade = cls.Grade
+	}
+	if computedNMU.UnitCount == 0 {
+		computedNMU.UnitCount = cls.UnitCount
+	}
+	return computedNMU, nil
+}
+
+func (s *Service) prepareRememberRepoMeta(
+	ctx context.Context,
+	in RememberInput,
+	normPath, mediaType, class string,
+	data []byte,
+	rec store.FragmentRecord,
+) (genPub, genID string, preBuiltBlob *memrepo.BlobObject, err error) {
+	if IsSystemShard(in.Shard) {
+		return "", "", nil, nil
+	}
+	if br, bErr := s.db.GetMemBranch(in.Shard, "main"); bErr == nil && br.GenesisPub != "" && br.GenesisShardID != "" {
+		genPub, genID = br.GenesisPub, br.GenesisShardID
+	} else {
+		anchors, _ := s.db.ListAnchors(in.Shard)
+		if gp, gid, gErr := s.resolveRepoGenesis(ctx, in.Shard, anchors); gErr == nil {
+			genPub, genID = gp, gid
+		}
+	}
+	if normPath == "" {
+		return genPub, genID, nil, nil
+	}
+	b, bErr := s.buildFragmentBlob(fragmentBlobSpec{
+		relPath:       normPath,
+		mediaType:     mediaType,
+		data:          data,
+		rawBlob:       in.Blob,
+		chirpURL:      rec.ChirpURL,
+		contentSHAHex: rec.ContentSHA256,
+		borgGroup:     rec.BorgGroup,
+		borgEpoch:     rec.BorgEpoch,
+		latticeEpoch:  rec.LatticeEpoch,
+		keyedMeta:     rec.KeyedMeta,
+		level:         in.Level,
+		class:         class,
+	})
+	if bErr != nil {
+		return "", "", nil, fmt.Errorf("memory: build repo blob: %w", bErr)
+	}
+	return genPub, genID, b, nil
+}
+
+type rememberTxParams struct {
+	in              RememberInput
+	branch          string
+	normPath        string
+	mediaType       string
+	commitMsg       string
+	isEncrypted     bool
+	now             int64
+	data            []byte
+	contentSHA      []byte
+	prov            core.Provenance
+	hdp             []byte
+	hdpHex          string
+	mpeRootBytes    []byte
+	rec             store.FragmentRecord
+	graph           rememberGraphResult
+	computedNMU     *nmu.Spec
+	preBuiltBlob    *memrepo.BlobObject
+	genPub          string
+	genID           string
+	authorPubHex    string
+	policyHashHex   string
+	ontologyHashHex string
+}
+
+type rememberTxOutcome struct {
+	stored         store.FragmentRecord
+	dedup          bool
+	commitHash     string
+	treeHash       string
+	transitionHash string
+	stateQHex      string
+	finalPath      string
+}
+
+func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p rememberTxParams) (rememberTxOutcome, error) {
+	// 1. Check idempotency / dedup before minting any CommitObject or TransitionRecord.
+	if existing, gErr := rtx.GetFragmentByHDP(p.in.Shard, p.hdpHex); gErr == nil {
+		return rememberTxOutcome{
+			stored:         existing,
+			dedup:          true,
+			commitHash:     existing.CommitHash,
+			transitionHash: existing.TransitionHash,
+			finalPath:      existing.Path,
+		}, nil
+	} else if !errors.Is(gErr, sql.ErrNoRows) {
+		return rememberTxOutcome{}, gErr
+	}
+
+	nextSeq, sErr := rtx.NextFragmentSeq(p.in.Shard)
+	if sErr != nil {
+		return rememberTxOutcome{}, sErr
+	}
+	prevQHex, qErr := rtx.LatestStateQ(p.in.Shard)
+	if qErr != nil {
+		return rememberTxOutcome{}, qErr
+	}
+	prevQBytes := core.Zero32Bytes()
+	if qb := decodeHex32(prevQHex); qb != nil {
+		prevQBytes = qb
+	}
+
+	rec := p.rec
+	if IsSystemShard(p.in.Shard) {
+		leaf := core.ComputeLeaf(core.Fragment{
+			Data:          p.data,
+			Provenance:    p.prov,
+			HDP:           p.hdp,
+			Ciphertext:    rec.Ciphertext,
+			Path:          p.normPath,
+			MediaType:     p.mediaType,
+			ChirpURL:      rec.ChirpURL,
+			ContentSHA256: p.contentSHA,
+			MPERoot:       p.mpeRootBytes,
+		})
+		rec.Leaf = core.ToHex(leaf)
+		stored, dedup, aErr := rtx.AppendFragment(rec)
+		return rememberTxOutcome{stored: stored, dedup: dedup, finalPath: stored.Path}, aErr
+	}
+
+	// 2. Unified Epistemic Write: Blob -> Tree -> Signed CommitObject -> TransitionRecord -> ComputeLeaf -> Persist ALL atomically!
+	relPath := p.normPath
+	if relPath == "" {
+		relPath = fmt.Sprintf("facts/%04d.md", nextSeq)
+	}
+	blobObj := p.preBuiltBlob
+	if blobObj == nil {
+		var bErr error
+		blobObj, bErr = s.buildFragmentBlob(fragmentBlobSpec{
+			relPath:       relPath,
+			mediaType:     p.mediaType,
+			data:          p.data,
+			rawBlob:       p.in.Blob,
+			chirpURL:      rec.ChirpURL,
+			contentSHAHex: rec.ContentSHA256,
+			borgGroup:     rec.BorgGroup,
+			borgEpoch:     rec.BorgEpoch,
+			latticeEpoch:  rec.LatticeEpoch,
+			keyedMeta:     rec.KeyedMeta,
+			level:         rec.Level,
+			class:         rec.Class,
+		})
+		if bErr != nil {
+			return rememberTxOutcome{}, fmt.Errorf("memory: build repo blob: %w", bErr)
+		}
+	}
+
+	msg := p.commitMsg
+	if msg == "" {
+		switch {
+		case rec.BorgGroup != "":
+			msg = fmt.Sprintf("borg: encrypted commit (%s)", relPath)
+		case rec.LatticeEpoch > 0:
+			msg = fmt.Sprintf("lattice: encrypted commit (%s)", relPath)
+		default:
+			msg = summarizeCommitText(p.in.Text, relPath)
+		}
+	}
+
+	var extraBlobs []*memrepo.BlobObject
+	if p.graph.extractionRes != nil && !p.isEncrypted {
+		sidecar := jevgraph.BuildSidecar(relPath, p.data, p.graph.extractionRes)
+		sidecarBytes, scErr := core.CanonicalJSON(sidecar)
+		if scErr != nil {
+			return rememberTxOutcome{}, fmt.Errorf("memory: marshal graph sidecar: %w", scErr)
+		}
+		sb, _, sbErr := memrepo.BuildBlobWithMeta(s.objects, "graph/"+relPath+".edges.json", "application/json", sidecarBytes, false, rec.Level, rec.Class)
+		if sbErr != nil {
+			return rememberTxOutcome{}, fmt.Errorf("memory: build graph sidecar blob: %w", sbErr)
+		}
+		extraBlobs = append(extraBlobs, sb)
+	}
+
+	rec.BlobHash = blobObj.BlobHash
+	cObj, expectedHead, cErr := s.prepareFragmentCommitWithExtrasTx(ctx, rtx, fragmentCommitReq{
+		shard:          p.in.Shard,
+		seq:            nextSeq,
+		now:            p.now,
+		blob:           blobObj,
+		extraBlobs:     extraBlobs,
+		branch:         p.branch,
+		message:        msg,
+		extraParents:   p.in.ExtraParents,
+		authorPubHex:   p.authorPubHex,
+		policyCommit:   p.policyHashHex,
+		ontologyCommit: p.ontologyHashHex,
+	})
+	if cErr != nil {
+		return rememberTxOutcome{}, cErr
+	}
+
+	nextTrSeq, trSeqErr := rtx.NextTransitionSeq(p.in.Shard)
+	if trSeqErr != nil {
+		return rememberTxOutcome{}, trSeqErr
+	}
+	trRow, trHashBytes, trErr := buildStepTransition(
+		p.in.Shard, nextTrSeq, prevQBytes, p.hdp,
+		cObj.CommitHash, cObj.TreeHash, p.policyHashHex, p.ontologyHashHex, p.now,
+	)
+	if trErr != nil {
+		return rememberTxOutcome{}, trErr
+	}
+	commitHashBytes, _ := hex.DecodeString(cObj.CommitHash)
+	leaf := core.ComputeLeaf(core.Fragment{
+		Data:           p.data,
+		Provenance:     p.prov,
+		HDP:            p.hdp,
+		Ciphertext:     rec.Ciphertext,
+		Path:           p.normPath,
+		MediaType:      p.mediaType,
+		ChirpURL:       rec.ChirpURL,
+		ContentSHA256:  p.contentSHA,
+		MPERoot:        p.mpeRootBytes,
+		CommitHash:     commitHashBytes,
+		TransitionHash: trHashBytes,
+	})
+	rec.Leaf = core.ToHex(leaf)
+	rec.CommitHash = cObj.CommitHash
+	rec.TransitionHash = trRow.Hash
+	cObj.FragmentLeaf = rec.Leaf
+
+	if err := rtx.SaveMemCommit(rowFromCommit(cObj)); err != nil {
+		return rememberTxOutcome{}, err
+	}
+	if err := rtx.CompareAndSwapMemBranch(store.MemBranchRow{
+		Repo:           cObj.Repo,
+		Branch:         cObj.Branch,
+		HeadCommit:     cObj.CommitHash,
+		GenesisPub:     p.genPub,
+		GenesisShardID: p.genID,
+		UpdatedAt:      cObj.Timestamp,
+	}, expectedHead); err != nil {
+		return rememberTxOutcome{}, err
+	}
+	if err := rtx.SaveTransition(trRow); err != nil {
+		return rememberTxOutcome{}, err
+	}
+	stored, dedup, aErr := rtx.AppendFragment(rec)
+	if aErr != nil {
+		return rememberTxOutcome{}, aErr
+	}
+	if !dedup {
+		if err := persistRememberGraphAndNMUTx(rtx, stored, p); err != nil {
+			return rememberTxOutcome{}, err
+		}
+	}
+	return rememberTxOutcome{
+		stored:         stored,
+		dedup:          dedup,
+		commitHash:     cObj.CommitHash,
+		treeHash:       cObj.TreeHash,
+		transitionHash: trRow.Hash,
+		stateQHex:      trRow.NextQ,
+		finalPath:      relPath,
+	}, nil
+}
+
+func persistRememberGraphAndNMUTx(rtx *store.RepoTx, stored store.FragmentRecord, p rememberTxParams) error {
+	if p.graph.ontologyID != "" {
+		if mErr := rtx.SaveFragmentGraphMeta(stored.Shard, stored.Seq, p.graph.ontologyID, p.graph.edgesRoot); mErr != nil {
+			return mErr
+		}
+		// Never persist plaintext extracted triples into SQLite for Borg-group secrets OR quarantined mismatched purchases!
+		if p.graph.extractionRes != nil && p.in.BorgGroup == "" && !p.in.QuarantineEdges && len(p.graph.extractionRes.Edges) > 0 {
+			rows := make([]store.KnowledgeEdgeRow, 0, len(p.graph.extractionRes.Edges))
+			for _, e := range p.graph.extractionRes.Edges {
+				rows = append(rows, edgeToStoreRow(stored.Shard, stored.Seq, p.now, e))
+			}
+			if kErr := rtx.SaveKnowledgeEdges(rows); kErr != nil {
+				return kErr
+			}
+		}
+	}
+	if p.computedNMU != nil {
+		if nErr := rtx.SaveFragmentNMUMeta(store.FragmentNMUMeta{
+			Shard:          stored.Shard,
+			Seq:            stored.Seq,
+			Grade:          string(p.computedNMU.Grade),
+			UnitCount:      p.computedNMU.UnitCount,
+			FreshnessClass: string(p.computedNMU.FreshnessClass),
+			ValidUntilUnix: p.computedNMU.ValidUntilUnix,
+			SubjectVersion: p.computedNMU.SubjectVersion,
+			UsageRights:    string(nmu.EffectiveRights(p.computedNMU.UsageRights)),
+			GradeMismatch:  p.in.GradeMismatch,
+			UpdatedAt:      p.now,
+		}); nErr != nil {
+			return nErr
+		}
+	}
+	return nil
+}
+
+func (s *Service) notifyRememberCommitAndSupersessions(
+	ctx context.Context,
+	in RememberInput,
+	stored store.FragmentRecord,
+	resolvedRefines []core.RefinementEdge,
+	ontologyID, edgesRoot string,
+	now int64,
+) []string {
+	s.mu.RLock()
+	supHook := s.onSupersede
+	bus := s.bus
+	s.mu.RUnlock()
+
+	if bus != nil && !IsSystemShard(in.Shard) {
+		bus.Publish("shard:"+in.Shard, "fragment_committed", map[string]any{
+			"shard":     stored.Shard,
+			"seq":       stored.Seq,
+			"leaf":      stored.Leaf,
+			"hdp":       stored.HDP,
+			"distilled": stored.Distilled,
+		})
+	}
+	fireSup := func(targetShard string, targetSeq int64, reason string) {
+		if IsSystemShard(targetShard) || (supHook == nil && bus == nil) {
+			return
+		}
+		ev := SupersessionEvent{
+			Shard:         targetShard,
+			NewSeq:        stored.Seq,
+			NewLeaf:       stored.Leaf,
+			NewHDP:        stored.HDP,
+			SupersededSeq: targetSeq,
+			OntologyID:    ontologyID,
+			EdgesRoot:     edgesRoot,
+			Reason:        reason,
+			Timestamp:     now,
+		}
+		if bus != nil {
+			bus.Publish("shard:"+targetShard, "fragment_superseded", ev)
+		}
+		if supHook != nil {
+			s.hookWG.Add(1)
+			go func(e SupersessionEvent) {
+				defer s.hookWG.Done()
+				supHook(e)
+			}(ev)
+		}
+	}
+	var impacted []string
+	seenSup := make(map[string]bool)
+	if in.Supersedes > 0 {
+		seenSup[fmt.Sprintf("%s#%d", in.Shard, in.Supersedes)] = true
+		if imp, err := s.OnRevision(ctx, in.Shard, in.Supersedes); err == nil {
+			impacted = append(impacted, imp...)
+		}
+		fireSup(in.Shard, in.Supersedes, "superseded")
+	}
+	for _, e := range resolvedRefines {
+		if e.Kind != core.RefinementSupersedes || e.TargetSeq <= 0 {
+			continue
+		}
+		k := fmt.Sprintf("%s#%d", e.TargetShard, e.TargetSeq)
+		if seenSup[k] {
+			continue
+		}
+		seenSup[k] = true
+		if imp, err := s.OnRevision(ctx, e.TargetShard, e.TargetSeq); err == nil {
+			impacted = append(impacted, imp...)
+		}
+		fireSup(e.TargetShard, e.TargetSeq, e.Reason)
+	}
+	return impacted
+}
+
 // Remember commits a provenance-signed fragment (text, semantic triples, or volumetric blob) into a
 // Memory Repo with private-by-default CLKA encryption, cryptographic Knowledge DAG refinement edges,
 // an atomic Git/Metanet CommitObject + Merkle Automaton TransitionRecord + unified core.ComputeLeaf,
@@ -109,33 +911,9 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 	if err != nil {
 		return nil, err
 	}
-
-	// Canonicalize any structured RDF/semantic triples into verifiable Mangle atoms appended to payload text.
-	if len(in.Triples) > 0 {
-		var atomLines []string
-		for i, tr := range in.Triples {
-			fin, tErr := reasoning.FinalizeTriple(tr)
-			if tErr != nil {
-				return nil, fmt.Errorf("memory: triple %d invalid: %w", i, tErr)
-			}
-			atoms, aErr := fin.ToMangleAtoms()
-			if aErr != nil {
-				return nil, fmt.Errorf("memory: triple %d mangle encoding: %w", i, aErr)
-			}
-			atomLines = append(atomLines, atoms...)
-			if in.Modality == nil && fin.Modality != nil {
-				cp := *fin.Modality
-				in.Modality = &cp
-			}
-		}
-		joined := strings.Join(atomLines, "\n")
-		if strings.TrimSpace(in.Text) == "" {
-			in.Text = joined
-		} else {
-			in.Text = strings.TrimRight(in.Text, "\n") + "\n" + joined
-		}
+	if err := appendRememberTriples(&in); err != nil {
+		return nil, err
 	}
-
 	if in.Text == "" && len(in.Blob) == 0 && strings.TrimSpace(in.ChirpURL) == "" {
 		return nil, errors.New("memory: text, triples, blob, or chirpUrl is required")
 	}
@@ -146,45 +924,24 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 			return nil, err
 		}
 	}
-	// Cedar write-gate enforcement (default owner level 100 when Principal omitted).
-	writePrincipal := policy.Principal{Type: "Agent", ID: "owner", Level: 100}
+	writePrincipal := ownerPrincipal()
 	if in.Principal != nil && in.Principal.ID != "" {
 		writePrincipal = *in.Principal
 	}
-	if dec, err := s.AuthorizeAction(writePrincipal, "write", policy.Resource{
+	if dec, aErr := s.AuthorizeAction(writePrincipal, "write", policy.Resource{
 		Type:  "Fragment",
 		ID:    in.Shard + "#new",
 		Level: int64(in.Level),
 		Shard: in.Shard,
 		Class: in.Class,
-	}); err != nil || !dec.Allow {
-		if err != nil {
-			return nil, fmt.Errorf("memory: cedar write policy error: %w", err)
+	}); aErr != nil || !dec.Allow {
+		if aErr != nil {
+			return nil, fmt.Errorf("memory: cedar write policy error: %w", aErr)
 		}
 		return nil, fmt.Errorf("memory: cedar policy denied write to shard %q (level %d > principal level %d)", in.Shard, in.Level, writePrincipal.Level)
 	}
 
-	// Validate & resolve cryptographic Knowledge DAG refinement edges (auto-promoting Supersedes into a signed edge).
-	rawRefines := append([]core.RefinementEdge(nil), in.Refines...)
-	if in.Supersedes > 0 {
-		hasSup := false
-		for _, e := range rawRefines {
-			if e.Kind == core.RefinementSupersedes && e.TargetSeq == in.Supersedes && (e.TargetShard == "" || e.TargetShard == in.Shard) {
-				hasSup = true
-				break
-			}
-		}
-		if !hasSup {
-			supEdge, sErr := s.ResolveSupersedesEdge(in.Shard, in.Supersedes)
-			if sErr != nil {
-				return nil, sErr
-			}
-			if supEdge != nil {
-				rawRefines = append(rawRefines, *supEdge)
-			}
-		}
-	}
-	resolvedRefines, err := s.ResolveAndValidateRefinements(in.Shard, rawRefines)
+	resolvedRefines, err := s.resolveRememberRefinements(in)
 	if err != nil {
 		return nil, err
 	}
@@ -209,43 +966,9 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		Refines:  resolvedRefines,
 	}
 
-	// Support both text facts and volumetric binary blobs (stored in BRC-167 CHIRP).
-	payloadBytes := []byte(in.Text)
-	var contentSHA []byte
-	chirpURL := strings.TrimSpace(in.ChirpURL)
 	mediaType := strings.TrimSpace(in.MediaType)
+	data, contentSHA, chirpURL := s.prepareRememberPayload(in, normPath, isEncrypted)
 
-	if len(in.Blob) > 0 {
-		sum := sha256.Sum256(in.Blob)
-		contentSHA = sum[:]
-		if !isEncrypted && chirpURL == "" {
-			if u, _, _, cErr := bstack.StoreChirpWithHashes(s.objects, in.Blob); cErr == nil {
-				chirpURL = u
-			}
-		}
-		if isEncrypted {
-			// For encrypted binary blobs (Borg or CLKA), HDP MUST commit to the exact plaintext bytes
-			// sealed inside the envelope so Recall's VerifyHDP(opened, ...) succeeds cleanly.
-			payloadBytes = in.Blob
-		} else if len(payloadBytes) == 0 {
-			label := normPath
-			if label == "" {
-				label = "attachment.bin"
-			}
-			payloadBytes = []byte(fmt.Sprintf("[file:%s sha256:%s bytes:%d]", label, hex.EncodeToString(contentSHA)[:12], len(in.Blob)))
-		}
-	} else if chirpURL != "" {
-		if resolved, rErr := bstack.ResolveChirp(s.objects, chirpURL); rErr == nil {
-			sum := sha256.Sum256(resolved)
-			contentSHA = sum[:]
-		}
-		if len(payloadBytes) == 0 {
-			payloadBytes = []byte(fmt.Sprintf("[chirp:%s]", chirpURL))
-		}
-	}
-	data := payloadBytes
-
-	// Provenance signature via BRC-43 wallet key (zero raw key exposure).
 	sigBytes, err := s.port.SignDigest(ctx, core.ProvenanceDigest(data, prov))
 	if err != nil {
 		return nil, fmt.Errorf("memory: sign provenance: %w", err)
@@ -271,585 +994,87 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		ChirpURL:      chirpURL,
 		ContentSHA256: hex.EncodeToString(contentSHA),
 	}
-
-	if in.BorgGroup != "" {
-		caller := in.CallerPub
-		if caller == "" {
-			caller = s.port.IdentityPubHex()
-		}
-		grp, ok := s.groups.GetGroup(in.BorgGroup)
-		if !ok {
-			grp, err = s.groups.CreateGroup(in.BorgGroup, in.BorgGroup, caller)
-			if err != nil {
-				return nil, err
-			}
-		}
-		epoch := grp.CurrentEpoch
-		epochSym, err := s.groups.EpochKey(in.BorgGroup, caller, epoch)
-		if err != nil {
-			return nil, fmt.Errorf("memory: borg encrypt access: %w", err)
-		}
-		defer core.Zero32Array(&epochSym)
-		var contentID [32]byte
-		copy(contentID[:], hdp)
-		sealTarget := data
-		if len(in.Blob) > 0 {
-			sealTarget = in.Blob
-		}
-		env, contentKey, err := bstack.SealForEpoch(in.BorgGroup, epoch, epochSym, contentID, sealTarget)
-		core.Zero32Array(&contentKey)
-		if err != nil {
-			return nil, err
-		}
-		metaBytes, err := json.Marshal(env)
-		if err != nil {
-			return nil, err
-		}
-		rec.Data = nil // never store plaintext alongside BRC-369 ciphertext
-		rec.Ciphertext, err = hex.DecodeString(env.Ciphertext)
-		if err != nil {
-			return nil, fmt.Errorf("memory: decode sealed ciphertext: %w", err)
-		}
-		rec.KeyedMeta = metaBytes
-		rec.BorgGroup = in.BorgGroup
-		rec.BorgEpoch = epoch
-	} else if useCLKA {
-		// Private-by-default Cryptographic Lattice Key Assignment (CLKA): zero plaintext in SQLite/FTS/CHIRP!
-		var contentID [32]byte
-		copy(contentID[:], hdp)
-		sealTarget := data
-		if len(in.Blob) > 0 {
-			sealTarget = in.Blob
-		}
-		env, contentKey, err := s.lattice.SealFragment(ctx, in.Shard, in.Level, class, contentID, sealTarget)
-		core.Zero32Array(&contentKey)
-		if err != nil {
-			return nil, fmt.Errorf("memory: lattice seal fragment: %w", err)
-		}
-		metaBytes, err := json.Marshal(env)
-		if err != nil {
-			return nil, err
-		}
-		rec.Data = nil // zero plaintext at rest
-		rec.Ciphertext, err = hex.DecodeString(env.Ciphertext)
-		if err != nil {
-			return nil, fmt.Errorf("memory: decode lattice ciphertext: %w", err)
-		}
-		if len(in.Blob) > 0 && chirpURL == "" && s.objects != nil {
-			// Store ONLY encrypted ciphertext bytes in CHIRP for volumetric blobs (never plaintext).
-			if u, _, _, cErr := bstack.StoreChirpWithHashes(s.objects, rec.Ciphertext); cErr == nil {
-				chirpURL = u
-				rec.ChirpURL = u
-			}
-		}
-		rec.KeyedMeta = metaBytes
-		rec.LatticeEpoch = env.Epoch
+	if err := s.sealRememberFragment(ctx, in, hdp, data, class, useCLKA, &rec); err != nil {
+		return nil, err
 	}
 
-	// Build L1 MPE commitment over fragment metadata (including final chirpURL and optional JevGraph commitment).
-	var (
-		ontologyID        string
-		edgesRoot         string
-		extractionRes     *jevgraph.ExtractionResult
-		allowedPredicates map[string]struct{}
-	)
-	if strings.TrimSpace(in.Ontology) != "" {
-		compiledOnt, _, oErr := s.LoadDomainOntology(ctx, in.Ontology)
-		if oErr != nil {
-			return nil, fmt.Errorf("memory: load domain ontology %q: %w", in.Ontology, oErr)
-		}
-		ontologyID = compiledOnt.ID
-		allowedPredicates = compiledOnt.PredicateSet()
-		existingTriples := s.activeShardTriples(in.Shard, ontologyID)
-
-		if len(in.PreExtractedEdges) > 0 {
-			res := &jevgraph.ExtractionResult{
-				OntologyID:      ontologyID,
-				OntologyName:    compiledOnt.Ontology.Name,
-				ExtractorStatus: "pre_extracted",
-				AdvisoryNote:    jevgraph.AdvisoryExtractionNote,
-			}
-			running := append([]reasoning.Triple(nil), existingTriples...)
-			var accepted []jevgraph.ExtractedEdge
-			for _, pe := range in.PreExtractedEdges {
-				pe.OntologyID = ontologyID
-				valEdge, vErr := jevgraph.ValidateEdgeAgainstOntology(compiledOnt, in.Text, pe, running, nil)
-				if vErr != nil {
-					pe.Status = jevgraph.EdgeRejected
-					pe.Reason = vErr.Error()
-					res.Edges = append(res.Edges, pe)
-					res.RejectedCount++
-					continue
-				}
-				valEdge.Status = jevgraph.EdgeAccepted
-				valEdge.Reason = "accepted"
-				res.Edges = append(res.Edges, valEdge)
-				accepted = append(accepted, valEdge)
-				res.AcceptedCount++
-				running = append(running, valEdge.Triple)
-			}
-			er, rErr := jevgraph.ComputeEdgesRoot(accepted)
-			if rErr != nil {
-				return nil, fmt.Errorf("memory: compute edges root: %w", rErr)
-			}
-			res.EdgesRoot = er
-			extractionRes = res
-			edgesRoot = er
-		} else if strings.TrimSpace(in.Text) != "" {
-			eval := s.JevEvaluator()
-			if eval != nil && in.BorgGroup != "" {
-				// Borg-encrypted secrets never leave the node to an external matcher unless explicitly permitted by Cedar.
-				if dec, aErr := s.AuthorizeAction(policy.JevMatcherPrincipal, "disclose", policy.Resource{
-					Type:  "Fragment",
-					ID:    in.Shard + "#extract",
-					Level: int64(in.Level),
-					Shard: in.Shard,
-					Class: class,
-				}); aErr != nil || !dec.Allow {
-					eval = nil
-				}
-			}
-			res, eErr := jevgraph.Extract(ctx, eval, compiledOnt, in.Text, existingTriples, jevgraph.ExtractOptions{
-				Strict:      in.OntologyStrict,
-				EntityHints: in.EntityHints,
-			})
-			if eErr != nil {
-				return nil, fmt.Errorf("memory: ontology extraction: %w", eErr)
-			}
-			extractionRes = res
-			edgesRoot = res.EdgesRoot
-		}
-	} else if len(in.DistilledEdges) > 0 {
-		// Bridge SleepCycle distilled triples + verbatim spans into unified L1 MPE EdgesRoot & knowledge_edges.
-		if in.Extra != nil && strings.TrimSpace(in.Extra["ontologyId"]) != "" {
-			ontologyID = strings.ToLower(strings.TrimSpace(in.Extra["ontologyId"]))
-		}
-		var accepted []jevgraph.ExtractedEdge
-		for _, de := range in.DistilledEdges {
-			if ontologyID == "" && de.OntologyID != "" {
-				ontologyID = strings.ToLower(strings.TrimSpace(de.OntologyID))
-			}
-			fin, tErr := reasoning.FinalizeTriple(de.Triple)
-			if tErr != nil {
-				continue
-			}
-			de.Triple = fin
-			if de.OntologyID == "" {
-				de.OntologyID = ontologyID
-			}
-			if de.Status == "" {
-				de.Status = jevgraph.EdgeAccepted
-			}
-			if de.Status == jevgraph.EdgeAccepted {
-				accepted = append(accepted, de)
-			}
-		}
-		if len(accepted) > 0 {
-			er, rErr := jevgraph.ComputeEdgesRoot(accepted)
-			if rErr != nil {
-				return nil, fmt.Errorf("memory: compute distilled edges root: %w", rErr)
-			}
-			edgesRoot = er
-			extractionRes = &jevgraph.ExtractionResult{
-				OntologyID:      ontologyID,
-				ExtractorStatus: "distilled",
-				Edges:           accepted,
-				AcceptedCount:   len(accepted),
-				EdgesRoot:       er,
-				AdvisoryNote:    jevgraph.AdvisoryExtractionNote,
-			}
-		}
+	graph, err := s.extractRememberGraph(ctx, in, class)
+	if err != nil {
+		return nil, err
 	}
-
 	dataHashHex := hex.EncodeToString(core.SHA256(data))
 	if len(contentSHA) == 32 {
 		dataHashHex = hex.EncodeToString(contentSHA)
 	}
-	mpe, mErr := buildCommittedFragmentMPEWithGraph(in.Shard, hdpHex, prov, in.Level, class, normPath, mediaType, chirpURL, dataHashHex, ontologyID, edgesRoot)
+	mpe, mErr := buildCommittedFragmentMPE(fragmentMPESpec{
+		shard:       in.Shard,
+		hdpHex:      hdpHex,
+		prov:        prov,
+		level:       in.Level,
+		class:       class,
+		relPath:     normPath,
+		mediaType:   mediaType,
+		chirpURL:    rec.ChirpURL,
+		dataHashHex: dataHashHex,
+		ontologyID:  graph.ontologyID,
+		edgesRoot:   graph.edgesRoot,
+	})
 	if mErr != nil || mpe == nil {
 		return nil, fmt.Errorf("memory: build L1 MPE commitment: %w", mErr)
 	}
-	mpeRootBytes := mpe.Root
 	rec.MPERoot = mpe.RootHex
 	rec.Distilled = in.Distilled
-	if ontologyID != "" {
-		rec.OntologyID = ontologyID
+	if graph.ontologyID != "" {
+		rec.OntologyID = graph.ontologyID
 	} else if in.Extra != nil && strings.TrimSpace(in.Extra["ontologyId"]) != "" {
 		rec.OntologyID = strings.ToLower(strings.TrimSpace(in.Extra["ontologyId"]))
 	}
-	if len(in.Triples) > 0 {
-		if rawTriples, tErr := json.Marshal(in.Triples); tErr == nil {
-			rec.TriplesJSON = rawTriples
-		}
-	} else if extractionRes != nil && len(extractionRes.Edges) > 0 && !in.QuarantineEdges {
-		var acceptedTriples []reasoning.Triple
-		for _, e := range extractionRes.Edges {
-			if e.Status == jevgraph.EdgeAccepted {
-				acceptedTriples = append(acceptedTriples, e.Triple)
-			}
-		}
-		if len(acceptedTriples) > 0 {
-			if rawTriples, tErr := json.Marshal(acceptedTriples); tErr == nil {
-				rec.TriplesJSON = rawTriples
-			}
-		}
-	}
+	populateRememberTriplesJSON(in, graph.extractionRes, &rec)
 
-	// Resolve optional NMU-1 commodity metadata (validate enums, compute verified triple count & local grade).
-	var computedNMU *nmu.Spec
-	nmuInput := in.NMU
-	if nmuInput == nil && (strings.TrimSpace(in.FreshnessClass) != "" || in.ValidUntilUnix > 0 || strings.TrimSpace(in.SubjectVersion) != "" || strings.TrimSpace(in.UsageRights) != "" || in.GradeMismatch) {
-		nmuInput = &nmu.Spec{
-			Version:        nmu.SpecVersion,
-			FreshnessClass: nmu.NormalizeFreshness(in.FreshnessClass),
-			ValidUntilUnix: in.ValidUntilUnix,
-			SubjectVersion: strings.TrimSpace(in.SubjectVersion),
-			UsageRights:    nmu.NormalizeRights(in.UsageRights),
-		}
+	computedNMU, err := s.resolveRememberNMU(ctx, in, rec, data, graph)
+	if err != nil {
+		return nil, err
 	}
-	if nmuInput != nil {
-		specCopy := *nmuInput
-		if specCopy.FreshnessClass == "" && strings.TrimSpace(in.FreshnessClass) != "" {
-			specCopy.FreshnessClass = nmu.NormalizeFreshness(in.FreshnessClass)
-		}
-		if specCopy.ValidUntilUnix == 0 && in.ValidUntilUnix > 0 {
-			specCopy.ValidUntilUnix = in.ValidUntilUnix
-		}
-		if specCopy.SubjectVersion == "" && strings.TrimSpace(in.SubjectVersion) != "" {
-			specCopy.SubjectVersion = strings.TrimSpace(in.SubjectVersion)
-		}
-		if specCopy.UsageRights == "" && strings.TrimSpace(in.UsageRights) != "" {
-			specCopy.UsageRights = nmu.NormalizeRights(in.UsageRights)
-		}
-		if specCopy.FreshnessClass != "" && !nmu.ValidFreshness(nmu.NormalizeFreshness(string(specCopy.FreshnessClass))) {
-			return nil, fmt.Errorf("memory: invalid nmu freshnessClass %q", specCopy.FreshnessClass)
-		}
-		if specCopy.UsageRights != "" && !nmu.ValidRights(nmu.NormalizeRights(string(specCopy.UsageRights))) {
-			return nil, fmt.Errorf("memory: invalid nmu usageRights %q", specCopy.UsageRights)
-		}
-		if len(specCopy.SubjectVersion) > nmu.MaxSubjectVersionLen {
-			return nil, fmt.Errorf("memory: nmu subjectVersion exceeds %d bytes", nmu.MaxSubjectVersionLen)
-		}
-		specCopy.Version = nmu.SpecVersion
-		specCopy.UsageRights = nmu.EffectiveRights(specCopy.UsageRights)
-		specCopy.AdvisoryNote = nmu.AdvisoryNMUNote
-		computedNMU = &specCopy
-	}
-	if !IsSystemShard(in.Shard) && (computedNMU != nil || in.Distilled || extractionRes != nil || len(in.Triples) > 0) {
-		if computedNMU == nil {
-			computedNMU = &nmu.Spec{
-				Version:      nmu.SpecVersion,
-				UsageRights:  nmu.RightsInferenceOnly,
-				AdvisoryNote: nmu.AdvisoryNMUNote,
-			}
-		}
-		var allTriples []reasoning.Triple
-		if len(in.Triples) > 0 {
-			allTriples = append(allTriples, in.Triples...)
-		}
-		if extractionRes != nil {
-			for _, e := range extractionRes.Edges {
-				if e.Status == jevgraph.EdgeAccepted {
-					allTriples = append(allTriples, e.Triple)
-				}
-			}
-		}
-		if allowedPredicates == nil && rec.OntologyID != "" {
-			allowedPredicates = s.ResolveOntologyPredicateSet(ctx, rec.OntologyID)
-		}
-		if computedNMU.Grade == "" || computedNMU.UnitCount == 0 {
-			cls := nmu.ClassifyFragmentGrade(nmu.FragmentGradeInput{
-				HasCleanText:           strings.TrimSpace(in.Text) != "" || len(data) > 0,
-				Distilled:              in.Distilled || extractionRes != nil,
-				OntologyID:             rec.OntologyID,
-				Triples:                allTriples,
-				AllowedPredicates:      allowedPredicates,
-				MangleConsistent:       !in.GradeMismatch,
-				EdgesRoot:              edgesRoot,
-				MPEHasOntologyAndEdges: rec.OntologyID != "" && edgesRoot != "",
-			})
-			if computedNMU.Grade == "" {
-				computedNMU.Grade = cls.Grade
-			}
-			if computedNMU.UnitCount == 0 {
-				computedNMU.UnitCount = cls.UnitCount
-			}
-		}
-	}
-
-	// Prepare repo genesis & commit metadata BEFORE the atomic SQLite transaction.
-	var (
-		preBuiltBlob *memrepo.BlobObject
-		commitMsg    string
-		genPub       string
-		genID        string
-	)
-	if !IsSystemShard(in.Shard) {
-		if br, bErr := s.db.GetMemBranch(in.Shard, "main"); bErr == nil && br.GenesisPub != "" && br.GenesisShardID != "" {
-			genPub, genID = br.GenesisPub, br.GenesisShardID
-		} else {
-			anchors, _ := s.db.ListAnchors(in.Shard)
-			if gp, gid, gErr := s.resolveRepoGenesis(ctx, in.Shard, anchors); gErr == nil {
-				genPub, genID = gp, gid
-			}
-		}
-		commitMsg = strings.TrimSpace(in.CommitMessage)
-		if normPath != "" {
-			b, bErr := s.buildFragmentBlob(normPath, mediaType, data, in.Blob, chirpURL, rec.ContentSHA256, rec.BorgGroup, rec.BorgEpoch, rec.LatticeEpoch, rec.KeyedMeta, in.Level, class)
-			if bErr != nil {
-				return nil, fmt.Errorf("memory: build repo blob: %w", bErr)
-			}
-			preBuiltBlob = b
-		}
+	genPub, genID, preBuiltBlob, err := s.prepareRememberRepoMeta(ctx, in, normPath, mediaType, class, data, rec)
+	if err != nil {
+		return nil, err
 	}
 
 	policyHashHex := ""
 	if pc := s.PolicyCommit(); pc != nil {
 		policyHashHex = pc.Hash
 	}
-	ontologyHashHex := s.OntologyHead()
-	authorPubHex := s.commitAuthorPubHex(ctx)
+	txParams := rememberTxParams{
+		in:              in,
+		branch:          branch,
+		normPath:        normPath,
+		mediaType:       mediaType,
+		commitMsg:       strings.TrimSpace(in.CommitMessage),
+		isEncrypted:     isEncrypted,
+		now:             now,
+		data:            data,
+		contentSHA:      contentSHA,
+		prov:            prov,
+		hdp:             hdp,
+		hdpHex:          hdpHex,
+		mpeRootBytes:    mpe.Root,
+		rec:             rec,
+		graph:           graph,
+		computedNMU:     computedNMU,
+		preBuiltBlob:    preBuiltBlob,
+		genPub:          genPub,
+		genID:           genID,
+		authorPubHex:    s.commitAuthorPubHex(ctx),
+		policyHashHex:   policyHashHex,
+		ontologyHashHex: s.OntologyHead(),
+	}
 
-	var (
-		stored         store.FragmentRecord
-		dedup          bool
-		commitHash     string
-		treeHash       string
-		transitionHash string
-		stateQHex      string
-		finalPath      string
-	)
-
+	var out rememberTxOutcome
 	unlockShard := s.lockShard(in.Shard)
 	txErr := s.db.RunRepoTx(func(rtx *store.RepoTx) error {
-		// 1. Check idempotency / dedup before minting any CommitObject or TransitionRecord.
-		if existing, gErr := rtx.GetFragmentByHDP(in.Shard, hdpHex); gErr == nil {
-			stored = existing
-			dedup = true
-			commitHash = existing.CommitHash
-			transitionHash = existing.TransitionHash
-			finalPath = existing.Path
-			return nil
-		} else if !errors.Is(gErr, sql.ErrNoRows) {
-			return gErr
-		}
-
-		nextSeq, sErr := rtx.NextFragmentSeq(in.Shard)
-		if sErr != nil {
-			return sErr
-		}
-		prevQHex, qErr := rtx.LatestStateQ(in.Shard)
-		if qErr != nil {
-			return qErr
-		}
-		prevQBytes := core.Zero32Bytes()
-		if prevQHex != "" {
-			if b, dErr := hex.DecodeString(prevQHex); dErr == nil && len(b) == 32 {
-				prevQBytes = b
-			}
-		}
-
-		if IsSystemShard(in.Shard) {
-			leaf := core.ComputeLeaf(core.Fragment{
-				Data:          data,
-				Provenance:    prov,
-				HDP:           hdp,
-				Ciphertext:    rec.Ciphertext,
-				Path:          normPath,
-				MediaType:     mediaType,
-				ChirpURL:      chirpURL,
-				ContentSHA256: contentSHA,
-				MPERoot:       mpeRootBytes,
-			})
-			rec.Leaf = core.ToHex(leaf)
-			var aErr error
-			stored, dedup, aErr = rtx.AppendFragment(rec)
-			finalPath = stored.Path
-			return aErr
-		}
-
-		// 2. Unified Epistemic Write (collapses split-brain):
-		//    Blob -> Tree -> Signed CommitObject -> TransitionRecord (prevQ -> nextQ) -> unified core.ComputeLeaf -> Persist ALL atomically!
-		relPath := normPath
-		if relPath == "" {
-			relPath = fmt.Sprintf("facts/%04d.md", nextSeq)
-		}
-		finalPath = relPath
-
-		blobObj := preBuiltBlob
-		if blobObj == nil {
-			var bErr error
-			blobObj, bErr = s.buildFragmentBlob(relPath, mediaType, data, in.Blob, chirpURL, rec.ContentSHA256, rec.BorgGroup, rec.BorgEpoch, rec.LatticeEpoch, rec.KeyedMeta, rec.Level, rec.Class)
-			if bErr != nil {
-				return fmt.Errorf("memory: build repo blob: %w", bErr)
-			}
-		}
-
-		msg := commitMsg
-		if msg == "" {
-			switch {
-			case rec.BorgGroup != "":
-				msg = fmt.Sprintf("borg: encrypted commit (%s)", relPath)
-			case rec.LatticeEpoch > 0:
-				msg = fmt.Sprintf("lattice: encrypted commit (%s)", relPath)
-			default:
-				msg = summarizeCommitText(in.Text, relPath)
-			}
-		}
-
-		var extraBlobs []*memrepo.BlobObject
-		// Only write plaintext graph sidecar blobs into the Git tree for explicitly Public fragments;
-		// encrypted (BorgGroup or private-by-default CLKA) fragments NEVER leak plaintext into mem_objects/capsules.
-		if extractionRes != nil && !isEncrypted {
-			sidecar := jevgraph.BuildSidecar(relPath, data, extractionRes)
-			sidecarBytes, scErr := core.CanonicalJSON(sidecar)
-			if scErr != nil {
-				return fmt.Errorf("memory: marshal graph sidecar: %w", scErr)
-			}
-			sidecarPath := "graph/" + relPath + ".edges.json"
-			sb, _, sbErr := memrepo.BuildBlobWithMeta(s.objects, sidecarPath, "application/json", sidecarBytes, false, rec.Level, rec.Class)
-			if sbErr != nil {
-				return fmt.Errorf("memory: build graph sidecar blob: %w", sbErr)
-			}
-			extraBlobs = append(extraBlobs, sb)
-		}
-
-		rec.BlobHash = blobObj.BlobHash
-		cObj, expectedHead, cErr := s.prepareFragmentCommitWithExtrasTx(ctx, rtx, in.Shard, nextSeq, now, blobObj, extraBlobs, branch, msg, in.ExtraParents, authorPubHex, policyHashHex, ontologyHashHex)
-		if cErr != nil {
-			return cErr
-		}
-		commitHash = cObj.CommitHash
-		treeHash = cObj.TreeHash
-
-		// 3. Build deterministic CBOR Merkle Automaton TransitionRecord (q_i -> q_{i+1}).
-		nextTrSeq, trSeqErr := rtx.NextTransitionSeq(in.Shard)
-		if trSeqErr != nil {
-			return trSeqErr
-		}
-		commitHashBytes, _ := hex.DecodeString(commitHash)
-		treeHashBytes, _ := hex.DecodeString(treeHash)
-		var polBytes, ontBytes []byte
-		if policyHashHex != "" {
-			polBytes, _ = hex.DecodeString(policyHashHex)
-		}
-		if ontologyHashHex != "" {
-			ontBytes, _ = hex.DecodeString(ontologyHashHex)
-		}
-		nextQBytes, qnErr := core.NextStepStateQ(prevQBytes, hdp, commitHashBytes, treeHashBytes, polBytes, ontBytes, now)
-		if qnErr != nil {
-			return fmt.Errorf("memory: compute next stateQ: %w", qnErr)
-		}
-		trRec := core.TransitionRecord{
-			Version:      1,
-			Shard:        in.Shard,
-			Seq:          nextTrSeq,
-			PrevStateQ:   prevQBytes,
-			InputDigest:  hdp,
-			NextStateQ:   nextQBytes,
-			CommitHash:   commitHashBytes,
-			TreeHash:     treeHashBytes,
-			PolicyHash:   polBytes,
-			OntologyHash: ontBytes,
-			Timestamp:    now,
-		}
-		trHashBytes, trErr := core.ComputeTransitionHash(trRec)
-		if trErr != nil {
-			return fmt.Errorf("memory: compute transition hash: %w", trErr)
-		}
-		trRec.Hash = trHashBytes
-		trCBOR, trErr := core.EncodeTransitionCBOR(trRec)
-		if trErr != nil {
-			return fmt.Errorf("memory: encode transition CBOR: %w", trErr)
-		}
-		transitionHash = core.ToHex(trHashBytes)
-		stateQHex = core.ToHex(nextQBytes)
-
-		// 4. Compute unified leaf committing (HDP, H(E), MPERoot, ContentSHA256, CommitHash, TransitionHash).
-		leaf := core.ComputeLeaf(core.Fragment{
-			Data:           data,
-			Provenance:     prov,
-			HDP:            hdp,
-			Ciphertext:     rec.Ciphertext,
-			Path:           normPath,
-			MediaType:      mediaType,
-			ChirpURL:       chirpURL,
-			ContentSHA256:  contentSHA,
-			MPERoot:        mpeRootBytes,
-			CommitHash:     commitHashBytes,
-			TransitionHash: trHashBytes,
-		})
-		rec.Leaf = core.ToHex(leaf)
-		rec.CommitHash = commitHash
-		rec.TransitionHash = transitionHash
-		cObj.FragmentLeaf = rec.Leaf
-
-		// 5. Persist CommitObject, Branch CAS, TransitionRow, and FragmentRecord atomically.
-		if err := rtx.SaveMemCommit(rowFromCommit(cObj)); err != nil {
-			return err
-		}
-		if err := rtx.CompareAndSwapMemBranch(store.MemBranchRow{
-			Repo:           cObj.Repo,
-			Branch:         cObj.Branch,
-			HeadCommit:     cObj.CommitHash,
-			GenesisPub:     genPub,
-			GenesisShardID: genID,
-			UpdatedAt:      cObj.Timestamp,
-		}, expectedHead); err != nil {
-			return err
-		}
-		if err := rtx.SaveTransition(store.TransitionRow{
-			Shard:        in.Shard,
-			Seq:          nextTrSeq,
-			Hash:         transitionHash,
-			PrevQ:        core.ToHex(prevQBytes),
-			NextQ:        stateQHex,
-			CommitHash:   commitHash,
-			TreeHash:     treeHash,
-			PolicyHash:   policyHashHex,
-			OntologyHash: ontologyHashHex,
-			BodyCBOR:     trCBOR,
-			CreatedAt:    now,
-		}); err != nil {
-			return err
-		}
-		var aErr error
-		stored, dedup, aErr = rtx.AppendFragment(rec)
-		if aErr != nil {
-			return aErr
-		}
-		if !dedup && ontologyID != "" {
-			if mErr := rtx.SaveFragmentGraphMeta(stored.Shard, stored.Seq, ontologyID, edgesRoot); mErr != nil {
-				return mErr
-			}
-			// Never persist plaintext extracted triples into SQLite for Borg-group secrets OR quarantined mismatched purchases!
-			if extractionRes != nil && in.BorgGroup == "" && !in.QuarantineEdges && len(extractionRes.Edges) > 0 {
-				rows := make([]store.KnowledgeEdgeRow, 0, len(extractionRes.Edges))
-				for _, e := range extractionRes.Edges {
-					rows = append(rows, edgeToStoreRow(stored.Shard, stored.Seq, now, e))
-				}
-				if kErr := rtx.SaveKnowledgeEdges(rows); kErr != nil {
-					return kErr
-				}
-			}
-		}
-		if !dedup && computedNMU != nil {
-			if nErr := rtx.SaveFragmentNMUMeta(store.FragmentNMUMeta{
-				Shard:          stored.Shard,
-				Seq:            stored.Seq,
-				Grade:          string(computedNMU.Grade),
-				UnitCount:      computedNMU.UnitCount,
-				FreshnessClass: string(computedNMU.FreshnessClass),
-				ValidUntilUnix: computedNMU.ValidUntilUnix,
-				SubjectVersion: computedNMU.SubjectVersion,
-				UsageRights:    string(nmu.EffectiveRights(computedNMU.UsageRights)),
-				GradeMismatch:  in.GradeMismatch,
-				UpdatedAt:      now,
-			}); nErr != nil {
-				return nErr
-			}
-		}
-		return nil
+		var pErr error
+		out, pErr = s.persistRememberTx(ctx, rtx, txParams)
+		return pErr
 	})
 	unlockShard()
 	if txErr != nil {
@@ -857,115 +1082,49 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 	}
 
 	var impacted []string
-	if !dedup {
-		// Notify OnRevision, EventBus, AND Grade S live SSE OnSupersede hooks for legacy Supersedes & RefinementSupersedes edges.
-		s.mu.RLock()
-		supHook := s.onSupersede
-		bus := s.bus
-		s.mu.RUnlock()
-		if bus != nil && !IsSystemShard(in.Shard) {
-			bus.Publish("shard:"+in.Shard, "fragment_committed", map[string]any{
-				"shard":     stored.Shard,
-				"seq":       stored.Seq,
-				"leaf":      stored.Leaf,
-				"hdp":       stored.HDP,
-				"distilled": stored.Distilled,
-			})
-		}
-		fireSup := func(targetShard string, targetSeq int64, reason string) {
-			if IsSystemShard(targetShard) || (supHook == nil && bus == nil) {
-				return
-			}
-			ev := SupersessionEvent{
-				Shard:         targetShard,
-				NewSeq:        stored.Seq,
-				NewLeaf:       stored.Leaf,
-				NewHDP:        stored.HDP,
-				SupersededSeq: targetSeq,
-				OntologyID:    rec.OntologyID,
-				EdgesRoot:     edgesRoot,
-				Reason:        reason,
-				Timestamp:     now,
-			}
-			if bus != nil {
-				bus.Publish("shard:"+targetShard, "fragment_superseded", ev)
-			}
-			if supHook != nil {
-				s.hookWG.Add(1)
-				go func(e SupersessionEvent) {
-					defer s.hookWG.Done()
-					supHook(e)
-				}(ev)
-			}
-		}
-		seenSup := make(map[string]bool)
-		if in.Supersedes > 0 {
-			seenSup[fmt.Sprintf("%s#%d", in.Shard, in.Supersedes)] = true
-			if imp, err := s.OnRevision(ctx, in.Shard, in.Supersedes); err == nil {
-				impacted = append(impacted, imp...)
-			}
-			fireSup(in.Shard, in.Supersedes, "superseded")
-		}
-		for _, e := range resolvedRefines {
-			if e.Kind == core.RefinementSupersedes && e.TargetSeq > 0 {
-				k := fmt.Sprintf("%s#%d", e.TargetShard, e.TargetSeq)
-				if !seenSup[k] {
-					seenSup[k] = true
-					if imp, err := s.OnRevision(ctx, e.TargetShard, e.TargetSeq); err == nil {
-						impacted = append(impacted, imp...)
-					}
-					fireSup(e.TargetShard, e.TargetSeq, e.Reason)
-				}
-			}
-		}
+	if !out.dedup {
+		impacted = s.notifyRememberCommitAndSupersessions(ctx, in, out.stored, resolvedRefines, rec.OntologyID, graph.edgesRoot, now)
 	}
 
 	var anchorTxID string
 	if in.AutoAnchor {
-		if a, err := s.AnchorShard(ctx, in.Shard); err == nil && a != nil {
+		a, aErr := s.AnchorShard(ctx, in.Shard)
+		if aErr != nil {
+			return nil, aErr
+		}
+		if a != nil {
 			anchorTxID = a.TxID
-		} else if err != nil {
-			return nil, err
 		}
-	} else if !dedup && !IsSystemShard(in.Shard) {
-		s.mu.RLock()
-		hook := s.onRemember
-		s.mu.RUnlock()
-		if hook != nil {
-			s.hookWG.Add(1)
-			go func(sh string) {
-				defer s.hookWG.Done()
-				hook(sh)
-			}(in.Shard)
-		}
+	} else if !out.dedup && !IsSystemShard(in.Shard) {
+		s.notifyRemember(in.Shard)
 	}
 
 	return &RememberResult{
-		Shard:            stored.Shard,
+		Shard:            out.stored.Shard,
 		Branch:           branch,
-		Path:             finalPath,
-		Seq:              stored.Seq,
-		HDP:              stored.HDP,
-		Leaf:             stored.Leaf,
-		MPERoot:          stored.MPERoot,
-		CommitHash:       commitHash,
-		TreeHash:         treeHash,
-		TransitionHash:   transitionHash,
-		StateQ:           stateQHex,
-		ChirpURL:         stored.ChirpURL,
-		Encrypted:        stored.BorgGroup != "" || stored.LatticeEpoch > 0,
-		Public:           stored.Public,
-		Distilled:        stored.Distilled,
-		LatticeEpoch:     stored.LatticeEpoch,
-		BorgGroup:        stored.BorgGroup,
-		BorgEpoch:        stored.BorgEpoch,
+		Path:             out.finalPath,
+		Seq:              out.stored.Seq,
+		HDP:              out.stored.HDP,
+		Leaf:             out.stored.Leaf,
+		MPERoot:          out.stored.MPERoot,
+		CommitHash:       out.commitHash,
+		TreeHash:         out.treeHash,
+		TransitionHash:   out.transitionHash,
+		StateQ:           out.stateQHex,
+		ChirpURL:         out.stored.ChirpURL,
+		Encrypted:        out.stored.BorgGroup != "" || out.stored.LatticeEpoch > 0,
+		Public:           out.stored.Public,
+		Distilled:        out.stored.Distilled,
+		LatticeEpoch:     out.stored.LatticeEpoch,
+		BorgGroup:        out.stored.BorgGroup,
+		BorgEpoch:        out.stored.BorgEpoch,
 		Refines:          resolvedRefines,
-		Dedup:            dedup,
+		Dedup:            out.dedup,
 		AnchorTxID:       anchorTxID,
 		ImpactedReceipts: impacted,
 		OntologyID:       rec.OntologyID,
-		EdgesRoot:        edgesRoot,
-		Extraction:       extractionRes,
+		EdgesRoot:        graph.edgesRoot,
+		Extraction:       graph.extractionRes,
 		NMU:              computedNMU,
 	}, nil
 }

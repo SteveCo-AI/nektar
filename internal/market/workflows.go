@@ -37,9 +37,10 @@ type Engine struct {
 
 	mem        *memory.Service
 	policy     *Policy
-	signer     *nwallet.MarketSigner // persistent node signer encapsulated in internal/wallet (ARCH-S1)
-	keyInitErr error                 // fail-closed error if protected key decryption failed (RCA-4)
-	broker     *Broker
+	signer          *nwallet.MarketSigner // persistent node signer encapsulated in internal/wallet (ARCH-S1)
+	keyInitErr      error                 // fail-closed error if protected key decryption failed (RCA-4)
+	fallbackSalePub string
+	broker          *Broker
 	matcher    Matcher
 
 	wfMu        sync.RWMutex
@@ -78,23 +79,7 @@ func NewEngine(mem *memory.Service, pol *Policy) *Engine {
 	var signer *nwallet.MarketSigner
 	var keyErr error
 	if mem != nil {
-		hasLegacyKey := false
-		if mem.DB() != nil {
-			hasLegacyKey, _ = mem.DB().HasKV("node_market_key_v1")
-		}
-		if !hasLegacyKey && mem.Chain() != nil && mem.Chain().MarketSigner() != nil {
-			signer = mem.Chain().MarketSigner()
-		} else {
-			raw, err := mem.LoadOrCreateProtectedKey("node_market_key_v1", nwallet.GenerateProtectedKeyBytes)
-			if err != nil {
-				keyErr = fmt.Errorf("market: load protected node_market_key_v1 failed (fail-closed): %w", err)
-			} else {
-				signer, keyErr = nwallet.NewMarketSignerFromBytes(raw)
-				if keyErr != nil {
-					keyErr = fmt.Errorf("market: invalid protected node_market_key_v1: %w", keyErr)
-				}
-			}
-		}
+		signer, keyErr = initEngineMarketSigner(mem)
 	} else {
 		var err error
 		signer, err = nwallet.NewEphemeralMarketSigner()
@@ -105,11 +90,20 @@ func NewEngine(mem *memory.Service, pol *Policy) *Engine {
 	if mem != nil && mem.DB() != nil {
 		pol.AttachDB(mem.DB())
 	}
+	var fallbackPub string
+	if signer == nil && mem != nil && mem.Chain() != nil && keyErr == nil {
+		if pub, err := mem.Chain().SigningPubKey(context.Background()); err == nil && pub != nil {
+			fallbackPub = hex.EncodeToString(pub.Compressed())
+		} else {
+			fallbackPub = mem.Chain().IdentityPubHex()
+		}
+	}
 	return &Engine{
-		mem:        mem,
-		policy:     pol,
-		signer:     signer,
-		keyInitErr: keyErr,
+		mem:             mem,
+		policy:          pol,
+		signer:          signer,
+		keyInitErr:      keyErr,
+		fallbackSalePub: fallbackPub,
 	}
 }
 
@@ -146,14 +140,33 @@ func (e *Engine) getBroker() *Broker {
 	return b
 }
 
+func initEngineMarketSigner(mem *memory.Service) (*nwallet.MarketSigner, error) {
+	hasLegacyKey := false
+	if mem.DB() != nil {
+		hasLegacyKey, _ = mem.DB().HasKV("node_market_key_v1")
+	}
+	if !hasLegacyKey && mem.Chain() != nil && mem.Chain().MarketSigner() != nil {
+		return mem.Chain().MarketSigner(), nil
+	}
+	raw, err := mem.LoadOrCreateProtectedKey("node_market_key_v1", nwallet.GenerateProtectedKeyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("market: load protected node_market_key_v1 failed (fail-closed): %w", err)
+	}
+	signer, err := nwallet.NewMarketSignerFromBytes(raw)
+	if err != nil {
+		return nil, fmt.Errorf("market: invalid protected node_market_key_v1: %w", err)
+	}
+	return signer, nil
+}
+
 func (e *Engine) salePubHex() string {
 	if e != nil && e.signer != nil && e.signer.PubHex() != "" {
 		return e.signer.PubHex()
 	}
+	if e != nil && e.fallbackSalePub != "" {
+		return e.fallbackSalePub
+	}
 	if e != nil && e.mem != nil && e.mem.Chain() != nil && e.keyInitErr == nil {
-		if pub, err := e.mem.Chain().SigningPubKey(context.Background()); err == nil && pub != nil {
-			return hex.EncodeToString(pub.Compressed())
-		}
 		return e.mem.Chain().IdentityPubHex()
 	}
 	return ""

@@ -162,11 +162,11 @@ func buyerAwaitApprovalSignal(ctx workflow.Context, req buyerApprovalReq, st *De
 
 	if !gotSignal {
 		expMsg := "approval timed out"
-		if kind == "esc" {
+		if req.Kind == "esc" {
 			expMsg = "semantic match escalation timed out"
 		}
 		expNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
-			DealID: dealID,
+			DealID: req.DealID,
 			Role:   "buyer",
 			Status: "expired",
 			Error:  expMsg,
@@ -178,14 +178,14 @@ func buyerAwaitApprovalSignal(ctx workflow.Context, req buyerApprovalReq, st *De
 	}
 	if !dec.Approved {
 		denyMsg := "denied by operator"
-		if kind == "esc" {
+		if req.Kind == "esc" {
 			denyMsg = "semantic match denied by operator"
 		}
 		if dec.Reason != "" {
 			denyMsg = dec.Reason
 		}
 		denyNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
-			DealID: dealID,
+			DealID: req.DealID,
 			Role:   "buyer",
 			Status: "failed",
 			Error:  denyMsg,
@@ -195,7 +195,7 @@ func buyerAwaitApprovalSignal(ctx workflow.Context, req buyerApprovalReq, st *De
 		st.UpdatedAt = denyNow
 		return false, nil
 	}
-	if _, cErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.BuyerConsumeResolvedApproval, dealID, apprID, kind == "esc").Get(ctx); cErr != nil {
+	if _, cErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.BuyerConsumeResolvedApproval, req.DealID, apprID, req.Kind == "esc").Get(ctx); cErr != nil {
 		return false, cErr
 	}
 	return true, nil

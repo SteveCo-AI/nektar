@@ -219,7 +219,7 @@ func (b *Broker) postOfficeBboxMessage(ctx context.Context, in bboxPostInput) er
 			delivered++
 			break
 		}
-		lastErr = fmt.Errorf("bbox %s send HTTP %d", kind, resp.StatusCode)
+		lastErr = fmt.Errorf("bbox %s send HTTP %d", in.Kind, resp.StatusCode)
 	}
 	if delivered > 0 {
 		return nil
@@ -227,7 +227,7 @@ func (b *Broker) postOfficeBboxMessage(ctx context.Context, in bboxPostInput) er
 	if lastErr != nil {
 		return lastErr
 	}
-	return fmt.Errorf("bbox %s send failed: no reachable hubs", kind)
+	return fmt.Errorf("bbox %s send failed: no reachable hubs", in.Kind)
 }
 
 // DeliverPurchaseAsync delivers a buyer's AtomicBEEF payment to Seller.
@@ -253,50 +253,42 @@ func (b *Broker) DeliverPurchaseAsync(ctx context.Context, chosen bstack.OfferAd
 		}
 	}
 	if chosen.BboxOffice != "" {
-		normOffice := bstack.NormalizeBboxOffice(chosen.BboxOffice)
-		hosts := b.peerBboxHosts(ctx, "", b.disc.ActiveHosts())
-		for _, ph := range b.peerBboxHosts(ctx, chosen.Pub, nil) {
-			found := false
-			for _, eh := range hosts {
-				if eh == ph {
-					found = true
-					break
-				}
-			}
-			if !found {
-				hosts = append(hosts, ph)
-			}
-		}
-		nowTS := time.Now().Unix()
-		b.mu.Lock()
-		b.registerBboxExpectationLocked(pReq.OfferID, chosen.Pub, dealID, nowTS)
-		b.mu.Unlock()
-		if pReq.PaymentBEEFHex == "" && len(pReq.PaymentBEEFRaw) > 0 {
-			pReq.PaymentBEEFHex = hex.EncodeToString(pReq.PaymentBEEFRaw)
-		}
-		bodyRaw, _ := json.Marshal(pReq)
-		aad := bstack.BboxAAD(normOffice, b.PubHex(), chosen.Pub, dealID, "purchase_beef")
-		sealedBody, encErr := b.sealBboxPayloadUnderLimit(ctx, bboxSealInput{
-			Office: normOffice, Kind: "purchase_beef", FromPub: b.PubHex(), ToPub: chosen.Pub, NowTS: nowTS, AAD: aad, BodyRaw: bodyRaw,
-		})
-		if encErr != nil {
-			return nil, encErr
-		}
-		if err := b.postOfficeBboxMessage(ctx, bboxPostInput{
-			Hosts: hosts, Office: normOffice, RecipientPub: chosen.Pub, DealID: dealID, Kind: "purchase_beef", NowTS: nowTS, SealedBody: sealedBody,
-		}); err == nil {
-			b.WakeBbox()
-			return nil, nil
-		}
-		if directErr != nil {
-			return nil, directErr
-		}
-		return nil, errors.New("failed to deliver purchase via direct HTTP or hub bbox")
+		return b.deliverPurchaseViaBbox(ctx, chosen, dealID, pReq, directErr)
 	}
 	if directErr != nil {
 		return nil, directErr
 	}
 	return nil, errors.New("seller advertised neither SellerURL nor BboxOffice")
+}
+
+func (b *Broker) deliverPurchaseViaBbox(ctx context.Context, chosen bstack.OfferAd, dealID string, pReq PurchaseRequest, directErr error) (*PurchaseResponse, error) {
+	normOffice := bstack.NormalizeBboxOffice(chosen.BboxOffice)
+	hosts := b.collectBboxReplyHosts(ctx, "", chosen.Pub)
+	nowTS := time.Now().Unix()
+	b.mu.Lock()
+	b.registerBboxExpectationLocked(pReq.OfferID, chosen.Pub, dealID, nowTS)
+	b.mu.Unlock()
+	if pReq.PaymentBEEFHex == "" && len(pReq.PaymentBEEFRaw) > 0 {
+		pReq.PaymentBEEFHex = hex.EncodeToString(pReq.PaymentBEEFRaw)
+	}
+	bodyRaw, _ := json.Marshal(pReq)
+	aad := bstack.BboxAAD(normOffice, b.PubHex(), chosen.Pub, dealID, "purchase_beef")
+	sealedBody, encErr := b.sealBboxPayloadUnderLimit(ctx, bboxSealInput{
+		Office: normOffice, Kind: "purchase_beef", FromPub: b.PubHex(), ToPub: chosen.Pub, NowTS: nowTS, AAD: aad, BodyRaw: bodyRaw,
+	})
+	if encErr != nil {
+		return nil, encErr
+	}
+	if err := b.postOfficeBboxMessage(ctx, bboxPostInput{
+		Hosts: hosts, Office: normOffice, RecipientPub: chosen.Pub, DealID: dealID, Kind: "purchase_beef", NowTS: nowTS, SealedBody: sealedBody,
+	}); err == nil {
+		b.WakeBbox()
+		return nil, nil
+	}
+	if directErr != nil {
+		return nil, directErr
+	}
+	return nil, errors.New("failed to deliver purchase via direct HTTP or hub bbox")
 }
 
 func (b *Broker) sendDirectPurchase(ctx context.Context, sellerURL string, req PurchaseRequest) (*PurchaseResponse, error) {

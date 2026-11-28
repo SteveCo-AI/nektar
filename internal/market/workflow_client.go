@@ -116,39 +116,51 @@ func (c *WorkflowClient) DeliverBuyerKey(ctx context.Context, wantID string, sig
 	if !c.IsRunning() {
 		return false, errors.New("workflows: runtime not running")
 	}
-	if c.eng != nil && c.eng.mem != nil && c.eng.mem.DB() != nil {
-		if rec, gErr := c.eng.mem.DB().GetDeal(wantID); gErr == nil {
-			if rec.Status == "settled" {
-				return true, nil
-			}
-			if rec.Status == "expired" || rec.Status == "failed" || rec.Status == "refunded" {
-				if rec.PaymentTxID != "" && rec.Status != "refunded" {
-					return c.eng.recoverLateBuyerClaim(ctx, rec, sig)
-				}
-				return false, fmt.Errorf("workflows: buyer deal %s already %s", wantID, rec.Status)
-			}
-		}
+	if handled, ok, err := c.checkPreSignalBuyerDeal(ctx, wantID, sig); handled {
+		return ok, err
 	}
 	sigErr := c.rt.Signal(ctx, wantID, "claim", sig)
 	if sigErr == nil {
-		if c.eng != nil && c.eng.mem != nil && c.eng.mem.DB() != nil {
-			if rec, gErr := c.eng.mem.DB().GetDeal(wantID); gErr == nil && rec.PaymentTxID != "" && rec.Status == "expired" {
-				return c.eng.recoverLateBuyerClaim(ctx, rec, sig)
-			}
+		if rec, found := c.lookupBuyerDeal(wantID); found && rec.PaymentTxID != "" && rec.Status == "expired" {
+			return c.eng.recoverLateBuyerClaim(ctx, rec, sig)
 		}
 		return true, nil
 	}
-	if c.eng != nil && c.eng.mem != nil && c.eng.mem.DB() != nil {
-		if rec, gErr := c.eng.mem.DB().GetDeal(wantID); gErr == nil {
-			if rec.Status == "settled" {
-				return true, nil
-			}
-			if rec.PaymentTxID != "" {
-				return c.eng.recoverLateBuyerClaim(ctx, rec, sig)
-			}
+	if rec, found := c.lookupBuyerDeal(wantID); found {
+		if rec.Status == "settled" {
+			return true, nil
+		}
+		if rec.PaymentTxID != "" {
+			return c.eng.recoverLateBuyerClaim(ctx, rec, sig)
 		}
 	}
 	return false, sigErr
+}
+
+func (c *WorkflowClient) lookupBuyerDeal(wantID string) (store.DealRecord, bool) {
+	if c.eng == nil || c.eng.mem == nil || c.eng.mem.DB() == nil {
+		return store.DealRecord{}, false
+	}
+	rec, err := c.eng.mem.DB().GetDeal(wantID)
+	return rec, err == nil
+}
+
+func (c *WorkflowClient) checkPreSignalBuyerDeal(ctx context.Context, wantID string, sig ClaimSignal) (bool, bool, error) {
+	rec, found := c.lookupBuyerDeal(wantID)
+	if !found {
+		return false, false, nil
+	}
+	if rec.Status == "settled" {
+		return true, true, nil
+	}
+	if rec.Status != "expired" && rec.Status != "failed" && rec.Status != "refunded" {
+		return false, false, nil
+	}
+	if rec.PaymentTxID != "" && rec.Status != "refunded" {
+		ok, err := c.eng.recoverLateBuyerClaim(ctx, rec, sig)
+		return true, ok, err
+	}
+	return true, false, fmt.Errorf("workflows: buyer deal %s already %s", wantID, rec.Status)
 }
 
 const (

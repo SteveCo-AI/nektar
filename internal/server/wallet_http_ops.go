@@ -42,52 +42,24 @@ func (a *App) handleWalletSync(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type walletImportRequest struct {
+	TxID              string `json:"txid,omitempty"`
+	BEEFHex           string `json:"beefHex,omitempty"`
+	OutputIndex       uint32 `json:"outputIndex,omitempty"`
+	DerivationPrefix  string `json:"derivationPrefix,omitempty"`
+	DerivationSuffix  string `json:"derivationSuffix,omitempty"`
+	SenderIdentityKey string `json:"senderIdentityKey,omitempty"`
+	Description       string `json:"description,omitempty"`
+}
+
 func (a *App) handleWalletImport(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		TxID              string `json:"txid,omitempty"`
-		BEEFHex           string `json:"beefHex,omitempty"`
-		OutputIndex       uint32 `json:"outputIndex,omitempty"`
-		DerivationPrefix  string `json:"derivationPrefix,omitempty"`
-		DerivationSuffix  string `json:"derivationSuffix,omitempty"`
-		SenderIdentityKey string `json:"senderIdentityKey,omitempty"`
-		Description       string `json:"description,omitempty"`
-	}
+	var in walletImportRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	if in.BEEFHex != "" {
-		raw, err := hex.DecodeString(strings.TrimSpace(in.BEEFHex))
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid beefHex: " + err.Error()})
-			return
-		}
-		// BRC-29 wallet payment internalization if remittance fields are present!
-		if in.DerivationPrefix != "" && in.DerivationSuffix != "" && in.SenderIdentityKey != "" {
-			desc := in.Description
-			if desc == "" {
-				desc = "imported BRC-29 payment"
-			}
-			sats, err := a.mem.Chain().InternalizeBRC29(
-				r.Context(), raw, in.OutputIndex,
-				in.DerivationPrefix, in.DerivationSuffix, in.SenderIdentityKey,
-				desc, []string{"import", "brc29"},
-			)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-				return
-			}
-			a.BroadcastDashboardEvent("wallet_import")
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sats": sats, "protocol": "brc29"})
-			return
-		}
-		res, err := a.mem.Chain().ImportBEEF(r.Context(), raw)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		a.BroadcastDashboardEvent("wallet_import")
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "import": res})
+		a.handleWalletImportBEEF(w, r, in)
 		return
 	}
 	if in.TxID != "" {
@@ -101,6 +73,39 @@ func (a *App) handleWalletImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusBadRequest, map[string]string{"error": "provide beefHex or txid"})
+}
+
+func (a *App) handleWalletImportBEEF(w http.ResponseWriter, r *http.Request, in walletImportRequest) {
+	raw, err := hex.DecodeString(strings.TrimSpace(in.BEEFHex))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid beefHex: " + err.Error()})
+		return
+	}
+	if in.DerivationPrefix != "" && in.DerivationSuffix != "" && in.SenderIdentityKey != "" {
+		desc := in.Description
+		if desc == "" {
+			desc = "imported BRC-29 payment"
+		}
+		sats, err := a.mem.Chain().InternalizeBRC29(
+			r.Context(), raw, in.OutputIndex,
+			in.DerivationPrefix, in.DerivationSuffix, in.SenderIdentityKey,
+			desc, []string{"import", "brc29"},
+		)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		a.BroadcastDashboardEvent("wallet_import")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "sats": sats, "protocol": "brc29"})
+		return
+	}
+	res, err := a.mem.Chain().ImportBEEF(r.Context(), raw)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	a.BroadcastDashboardEvent("wallet_import")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "import": res})
 }
 
 func (a *App) handleWalletFundDesktop(w http.ResponseWriter, r *http.Request) {

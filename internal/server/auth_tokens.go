@@ -89,20 +89,8 @@ func ReadOrCreateTokenFile(path string) (string, bool, error) {
 
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		if os.IsExist(err) {
-			// Concurrent creator won the race; read the winning persisted token.
-			raw, rErr := os.ReadFile(path)
-			if rErr != nil {
-				return "", false, fmt.Errorf("re-read token %s: %w", path, rErr)
-			}
-			s := strings.TrimSpace(string(raw))
-			if len(s) < 16 {
-				return "", false, fmt.Errorf("existing token %s is invalid", path)
-			}
-			_ = os.Chmod(path, 0o600)
-			return s, false, nil
-		}
-		return "", false, fmt.Errorf("create token %s: %w", path, err)
+		s, rErr := readExistingTokenOnRace(path, err)
+		return s, false, rErr
 	}
 	_, wErr := f.Write([]byte(tok + "\n"))
 	sErr := f.Sync()
@@ -121,6 +109,22 @@ func ReadOrCreateTokenFile(path string) (string, bool, error) {
 	}
 	_ = os.Chmod(path, 0o600)
 	return tok, true, nil
+}
+
+func readExistingTokenOnRace(path string, openErr error) (string, error) {
+	if !os.IsExist(openErr) {
+		return "", fmt.Errorf("create token %s: %w", path, openErr)
+	}
+	raw, rErr := os.ReadFile(path)
+	if rErr != nil {
+		return "", fmt.Errorf("re-read token %s: %w", path, rErr)
+	}
+	s := strings.TrimSpace(string(raw))
+	if len(s) < 16 {
+		return "", fmt.Errorf("existing token %s is invalid", path)
+	}
+	_ = os.Chmod(path, 0o600)
+	return s, nil
 }
 
 // StartupBannerOpts configures the human-readable Startup Card printed on stderr at boot.
@@ -158,11 +162,12 @@ func FormatStartupBanner(opts StartupBannerOpts) string {
 	fmt.Fprintf(&b, "│ LLM Proxy : %s/v1/proxy/openai/v1  (any OpenAI/Anthropic agent)\n", base)
 	if opts.FeeAddress != "" {
 		hint := ""
-		if opts.WalletMode == "client" {
+		switch {
+		case opts.WalletMode == "client":
 			hint = " — BSV Desktop BRC-100 custody (zero local spending keys)"
-		} else if opts.BalanceSats == 0 && opts.Network == "testnet" {
+		case opts.BalanceSats == 0 && opts.Network == "testnet":
 			hint = " — 1-click faucet in Dashboard or `nektar wallet fund --from-desktop`"
-		} else if opts.BalanceSats == 0 && opts.Network == "main" {
+		case opts.BalanceSats == 0 && opts.Network == "main":
 			hint = " — scan QR, or `nektar wallet fund --from-desktop --sats 25000`"
 		}
 		fmt.Fprintf(&b, "│ Fee Key   : %s (%d sats)%s\n", opts.FeeAddress, opts.BalanceSats, hint)

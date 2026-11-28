@@ -72,6 +72,118 @@ type CapsuleInspectResult struct {
 	DiffVsLocal    []memrepo.TreeDiffEntry       `json:"diffVsLocal,omitempty"`
 }
 
+type deltaAnchorSlice struct {
+	anchors           []store.BatchAnchor
+	baseAnchorN       int64
+	baseAnchorTxID    string
+	baseMmrRoot       []byte
+	anchorConsistency *core.MMRConsistencyProof
+}
+
+func (s *Service) sliceCapsuleDeltaAnchors(sinceCommit string, allAnchors []store.BatchAnchor) deltaAnchorSlice {
+	res := deltaAnchorSlice{
+		anchors:     allAnchors,
+		baseAnchorN: -1,
+	}
+	if sinceCommit == "" || len(allAnchors) == 0 {
+		return res
+	}
+	baseRow, bErr := s.db.GetMemCommit(sinceCommit)
+	if bErr != nil || baseRow.AnchorN < 0 {
+		return res
+	}
+	var baseAnc *store.BatchAnchor
+	deltaAnchors := make([]store.BatchAnchor, 0)
+	allRoots := make([][]byte, 0, len(allAnchors))
+	for i := range allAnchors {
+		rBytes, _ := hex.DecodeString(allAnchors[i].RootHex)
+		allRoots = append(allRoots, rBytes)
+		switch {
+		case allAnchors[i].N == baseRow.AnchorN:
+			cp := allAnchors[i]
+			baseAnc = &cp
+		case allAnchors[i].N > baseRow.AnchorN:
+			deltaAnchors = append(deltaAnchors, allAnchors[i])
+		}
+	}
+	if baseAnc == nil {
+		return res
+	}
+	res.baseAnchorN = baseAnc.N
+	res.baseAnchorTxID = baseAnc.TxID
+	if baseAnc.MmrRoot != "" {
+		res.baseMmrRoot, _ = hex.DecodeString(baseAnc.MmrRoot)
+	}
+	res.anchors = deltaAnchors
+	if len(deltaAnchors) > 0 {
+		if mmr, mErr := core.NewMMR(allRoots); mErr == nil {
+			if cp, pErr := mmr.ProveConsistency(uint64(baseAnc.N+1), uint64(deltaAnchors[0].N+1)); pErr == nil && cp != nil {
+				res.anchorConsistency = cp
+			}
+		}
+	}
+	return res
+}
+
+func (s *Service) filterCapsuleActiveFragments(
+	frags []store.FragmentRecord,
+	sinceCommit string,
+	commitSeqSet map[int64]bool,
+	commitHashSet map[string]bool,
+	principal policy.Principal,
+	disallowBorg bool,
+) []store.FragmentRecord {
+	s.mu.RLock()
+	polText := s.policyText
+	s.mu.RUnlock()
+
+	activeFrags := make([]store.FragmentRecord, 0, len(frags))
+	for _, f := range frags {
+		if f.Forgotten {
+			continue
+		}
+		if sinceCommit != "" && !commitSeqSet[f.Seq] && !commitHashSet[f.CommitHash] {
+			continue
+		}
+		if disallowBorg && f.BorgGroup != "" {
+			continue
+		}
+		dec, aErr := policy.Authorize(polText, principal, "read", policy.Resource{
+			Type:  "Fragment",
+			ID:    fmt.Sprintf("%s#%d", f.Shard, f.Seq),
+			Level: int64(f.Level),
+			Shard: f.Shard,
+			Class: f.Class,
+		})
+		if aErr != nil || !dec.Allow {
+			continue
+		}
+		activeFrags = append(activeFrags, f)
+	}
+	return activeFrags
+}
+
+func (s *Service) collectCapsuleTransitions(repo, sinceCommit string, commitHashSet map[string]bool) ([]core.TransitionRecord, []byte) {
+	trRows, tErr := s.db.ListAllTransitions(repo)
+	if tErr != nil || len(trRows) == 0 {
+		return nil, nil
+	}
+	var transitions []core.TransitionRecord
+	for _, trRow := range trRows {
+		if sinceCommit != "" && !commitHashSet[trRow.CommitHash] {
+			continue
+		}
+		if dec, dErr := core.DecodeTransitionCBOR(trRow.BodyCBOR); dErr == nil {
+			transitions = append(transitions, dec)
+		}
+	}
+	var baseStateQ []byte
+	if sinceCommit != "" && len(transitions) > 0 && len(transitions[0].PrevStateQ) == 32 {
+		baseStateQ = append([]byte(nil), transitions[0].PrevStateQ...)
+	}
+	return transitions, baseStateQ
+}
+
 // buildMemoryCapsule assembles a self-verifying MemoryCapsule (full or incremental sinceCommit..head delta)
 // preserving exact TreeHashes, emitting hash-preserving BlobStubs for redacted/forgotten blobs,
 // embedding CBOR Merkle Automaton TransitionRecords, and constructing MMR consistency proofs for deltas.
@@ -112,9 +224,6 @@ func (s *Service) buildMemoryCapsule(
 	trees, blobs, _ := s.collectCapsuleDAGObjects(repo, chrono, principal, disallowBorg, false)
 	allAnchors, _ := s.db.ListAnchors(repo)
 	frags, _ := s.db.ListFragments(repo)
-	s.mu.RLock()
-	polText := s.policyText
-	s.mu.RUnlock()
 
 	commitSeqSet := make(map[int64]bool, len(chrono))
 	commitHashSet := make(map[string]bool, len(chrono))
@@ -125,85 +234,9 @@ func (s *Service) buildMemoryCapsule(
 		}
 	}
 
-	// Handle incremental delta anchor slicing + MMRConsistencyProof when sinceCommit is specified and anchored.
-	anchors := allAnchors
-	baseAnchorN := int64(-1)
-	var baseAnchorTxID string
-	var baseStateQ, baseMmrRoot []byte
-	var anchorConsistency *core.MMRConsistencyProof
-	if sinceCommit != "" && len(allAnchors) > 0 {
-		if baseRow, bErr := s.db.GetMemCommit(sinceCommit); bErr == nil && baseRow.AnchorN >= 0 {
-			var baseAnc *store.BatchAnchor
-			deltaAnchors := make([]store.BatchAnchor, 0)
-			allRoots := make([][]byte, 0, len(allAnchors))
-			for i := range allAnchors {
-				rBytes, _ := hex.DecodeString(allAnchors[i].RootHex)
-				allRoots = append(allRoots, rBytes)
-				if allAnchors[i].N == baseRow.AnchorN {
-					cp := allAnchors[i]
-					baseAnc = &cp
-				} else if allAnchors[i].N > baseRow.AnchorN {
-					deltaAnchors = append(deltaAnchors, allAnchors[i])
-				}
-			}
-			if baseAnc != nil {
-				baseAnchorN = baseAnc.N
-				baseAnchorTxID = baseAnc.TxID
-				if baseAnc.MmrRoot != "" {
-					baseMmrRoot, _ = hex.DecodeString(baseAnc.MmrRoot)
-				}
-				anchors = deltaAnchors
-				if len(deltaAnchors) > 0 {
-					mmr, mErr := core.NewMMR(allRoots)
-					if mErr == nil {
-						if cp, pErr := mmr.ProveConsistency(uint64(baseAnc.N+1), uint64(deltaAnchors[0].N+1)); pErr == nil && cp != nil {
-							anchorConsistency = cp
-						}
-					}
-				}
-			}
-		}
-	}
-
-	activeFrags := make([]store.FragmentRecord, 0, len(frags))
-	for _, f := range frags {
-		if f.Forgotten {
-			continue
-		}
-		if sinceCommit != "" && !commitSeqSet[f.Seq] && !commitHashSet[f.CommitHash] {
-			continue
-		}
-		if disallowBorg && f.BorgGroup != "" {
-			continue
-		}
-		dec, aErr := policy.Authorize(polText, principal, "read", policy.Resource{
-			Type:  "Fragment",
-			ID:    fmt.Sprintf("%s#%d", f.Shard, f.Seq),
-			Level: int64(f.Level),
-			Shard: f.Shard,
-			Class: f.Class,
-		})
-		if aErr != nil || !dec.Allow {
-			continue
-		}
-		activeFrags = append(activeFrags, f)
-	}
-
-	// Collect CBOR Merkle Automaton TransitionRecords for verifiable q_base -> q_head replay.
-	var transitions []core.TransitionRecord
-	if trRows, tErr := s.db.ListAllTransitions(repo); tErr == nil && len(trRows) > 0 {
-		for _, trRow := range trRows {
-			if sinceCommit != "" && !commitHashSet[trRow.CommitHash] {
-				continue
-			}
-			if dec, dErr := core.DecodeTransitionCBOR(trRow.BodyCBOR); dErr == nil {
-				transitions = append(transitions, dec)
-			}
-		}
-		if sinceCommit != "" && len(baseStateQ) == 0 && len(transitions) > 0 && len(transitions[0].PrevStateQ) == 32 {
-			baseStateQ = append([]byte(nil), transitions[0].PrevStateQ...)
-		}
-	}
+	delta := s.sliceCapsuleDeltaAnchors(sinceCommit, allAnchors)
+	activeFrags := s.filterCapsuleActiveFragments(frags, sinceCommit, commitSeqSet, commitHashSet, principal, disallowBorg)
+	transitions, baseStateQ := s.collectCapsuleTransitions(repo, sinceCommit, commitHashSet)
 
 	genPub, genID, _ := s.resolveRepoGenesis(ctx, repo, allAnchors)
 	headHash := ""
@@ -219,19 +252,19 @@ func (s *Service) buildMemoryCapsule(
 		OwnerPub:          s.port.IdentityPubHex(),
 		BaseCommit:        sinceCommit,
 		HeadCommit:        headHash,
-		BaseAnchorN:       baseAnchorN,
-		BaseAnchorTxID:    baseAnchorTxID,
+		BaseAnchorN:       delta.baseAnchorN,
+		BaseAnchorTxID:    delta.baseAnchorTxID,
 		BaseStateQ:        baseStateQ,
-		BaseMmrRoot:       baseMmrRoot,
+		BaseMmrRoot:       delta.baseMmrRoot,
 		ExportedAt:        time.Now().Unix(),
 		Commits:           chrono,
 		Trees:             trees,
 		Blobs:             blobs,
 		Transitions:       transitions,
-		Anchors:           anchors,
-		AnchorConsistency: anchorConsistency,
+		Anchors:           delta.anchors,
+		AnchorConsistency: delta.anchorConsistency,
 		Fragments:         activeFrags,
-		BatchProofs:       s.buildCapsuleBatchProofs(repo, anchors, activeFrags, chrono),
+		BatchProofs:       s.buildCapsuleBatchProofs(repo, delta.anchors, activeFrags, chrono),
 	}, nil
 }
 
@@ -293,6 +326,31 @@ func (s *Service) ExportCapsuleStream(ctx context.Context, w io.Writer, repo, br
 	}, nil
 }
 
+func (s *Service) findSingleFragmentTransition(shard, transitionHash string) ([]core.TransitionRecord, []byte) {
+	if transitionHash == "" {
+		return nil, nil
+	}
+	trRows, tErr := s.db.ListAllTransitions(shard)
+	if tErr != nil {
+		return nil, nil
+	}
+	for _, trRow := range trRows {
+		if !strings.EqualFold(trRow.Hash, transitionHash) {
+			continue
+		}
+		dec, dErr := core.DecodeTransitionCBOR(trRow.BodyCBOR)
+		if dErr != nil {
+			return nil, nil
+		}
+		var baseStateQ []byte
+		if len(dec.PrevStateQ) == 32 {
+			baseStateQ = append([]byte(nil), dec.PrevStateQ...)
+		}
+		return []core.TransitionRecord{dec}, baseStateQ
+	}
+	return nil, nil
+}
+
 // ExportFragmentCapsuleStream builds and streams a compact, self-verifying .nkt sub-capsule for a single
 // (shard, seq) — containing its CommitObject, TreeObject, BlobObject, TransitionRecord, and NektarAnchor
 // lineage + SubsetDisclosureProof — for universal delivery across live BSV knowledge deals and P2P transfers.
@@ -318,7 +376,11 @@ func (s *Service) ExportFragmentCapsuleStream(ctx context.Context, w io.Writer, 
 		principal = *opts.Principal
 	}
 	if frag.LatticeEpoch > 0 && len(frag.Data) == 0 {
-		pt, ok := s.openFragmentPlaintext(ctx, frag, principal, s.port.IdentityPubHex(), nil, true, false)
+		pt, ok := s.openFragmentPlaintext(ctx, frag, openPlaintextOpts{
+			principal:    principal,
+			callerPub:    s.port.IdentityPubHex(),
+			disallowBorg: true,
+		})
 		if !ok {
 			return nil, fmt.Errorf("memory: failed to open fragment %s#%d for capsule export", shard, seq)
 		}
@@ -332,7 +394,15 @@ func (s *Service) ExportFragmentCapsuleStream(ctx context.Context, w io.Writer, 
 	if relPath == "" {
 		relPath = fmt.Sprintf("facts/%04d.md", frag.Seq)
 	}
-	blob, err := s.buildFragmentBlob(relPath, frag.MediaType, frag.Data, nil, frag.ChirpURL, frag.ContentSHA256, "", 0, 0, nil, frag.Level, frag.Class)
+	blob, err := s.buildFragmentBlob(fragmentBlobSpec{
+		relPath:       relPath,
+		mediaType:     frag.MediaType,
+		data:          frag.Data,
+		chirpURL:      frag.ChirpURL,
+		contentSHAHex: frag.ContentSHA256,
+		level:         frag.Level,
+		class:         frag.Class,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("memory: build fragment capsule blob: %w", err)
 	}
@@ -395,24 +465,7 @@ func (s *Service) ExportFragmentCapsuleStream(ctx context.Context, w io.Writer, 
 		}
 	}
 	genPub, genID, _ := s.resolveRepoGenesis(ctx, shard, allAnchors)
-
-	var transitions []core.TransitionRecord
-	if frag.TransitionHash != "" {
-		if trRows, tErr := s.db.ListAllTransitions(shard); tErr == nil {
-			for _, trRow := range trRows {
-				if strings.EqualFold(trRow.Hash, frag.TransitionHash) {
-					if dec, dErr := core.DecodeTransitionCBOR(trRow.BodyCBOR); dErr == nil {
-						transitions = append(transitions, dec)
-					}
-					break
-				}
-			}
-		}
-	}
-	var baseStateQ []byte
-	if len(transitions) > 0 && len(transitions[0].PrevStateQ) == 32 {
-		baseStateQ = append([]byte(nil), transitions[0].PrevStateQ...)
-	}
+	transitions, baseStateQ := s.findSingleFragmentTransition(shard, frag.TransitionHash)
 
 	frags := []store.FragmentRecord{frag}
 	commits := []memrepo.CommitObject{c}
@@ -507,6 +560,8 @@ func (s *Service) ImportCapsule(ctx context.Context, raw []byte, chirpURL, targe
 }
 
 // ImportCapsuleStream verifies and imports a streaming .nkt Memory Capsule from r into targetRepo.
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func (s *Service) ImportCapsuleStream(ctx context.Context, r io.Reader, targetRepo, targetBranch string, mergeIntoMain bool, principal *policy.Principal, unwrapDEK func(memrepo.CapsuleEnvelopeHeader) ([]byte, error)) (*CapsuleImportResult, error) {
 	capObj, err := memrepo.ReadCapsuleStream(r, memrepo.CapsuleVerifyOpts{
 		Objects:   s.objects,
@@ -521,6 +576,8 @@ func (s *Service) ImportCapsuleStream(ctx context.Context, r io.Reader, targetRe
 // ImportVerifiedCapsule imports an ALREADY-decoded and ALREADY-verified *memrepo.MemoryCapsule into
 // targetRepo, eliminating duplicate decompression, parsing, and Chronicle Bitcoin Script VM verification
 // on the BuyerVerifyAndCommit market settlement hot path.
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func (s *Service) ImportVerifiedCapsule(
 	ctx context.Context,
 	capObj *memrepo.MemoryCapsule,
@@ -538,6 +595,8 @@ func (s *Service) ImportVerifiedCapsule(
 // ImportCapsuleAuthorized enforces Cedar write policy, verifies the capsule, and persists all
 // blobs, trees, commits, transitions, branch ref, anchors, fragments, and optional 2-parent merge
 // commit atomically in ONE single SQLite transaction while holding the shard lock.
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func (s *Service) ImportCapsuleAuthorized(ctx context.Context, raw []byte, chirpURL, targetRepo, targetBranch string, mergeIntoMain bool, principal *policy.Principal) (*CapsuleImportResult, error) {
 	if len(raw) == 0 && strings.TrimSpace(chirpURL) != "" {
 		var err error
@@ -573,6 +632,246 @@ func (s *Service) resolveLocalBaseAnchor(targetRepo string, capObj *memrepo.Memo
 	return nil
 }
 
+func (s *Service) checkCapsuleAnchorConflicts(targetRepo, anchorTargetShard string, capObj *memrepo.MemoryCapsule) error {
+	if len(capObj.Anchors) == 0 {
+		return nil
+	}
+	checkShards := []string{anchorTargetShard}
+	if anchorTargetShard != targetRepo && strings.EqualFold(targetRepo, capObj.Repo) {
+		checkShards = append([]string{targetRepo}, checkShards...)
+	}
+	for _, chkShard := range checkShards {
+		existingAnchors, aErr := s.db.ListAnchors(chkShard)
+		if aErr != nil {
+			return fmt.Errorf("memory: list local anchors for conflict check: %w", aErr)
+		}
+		existingByN := make(map[int64]store.BatchAnchor, len(existingAnchors))
+		for _, ea := range existingAnchors {
+			existingByN[ea.N] = ea
+		}
+		for _, a := range capObj.Anchors {
+			ea, exists := existingByN[a.N]
+			if !exists {
+				continue
+			}
+			if ea.TxID != a.TxID || ea.RootHex != a.RootHex || ea.ChainedHex != a.ChainedHex || ea.Size != a.Size {
+				return fmt.Errorf("memory: capsule anchor conflict on %s batch n=%d (local tx %s vs imported tx %s)", chkShard, a.N, ea.TxID, a.TxID)
+			}
+		}
+	}
+	return nil
+}
+
+type preparedCapsuleMerge struct {
+	prep    *preparedFileSnapshot
+	parents []memrepo.ParentRef
+	genPub  string
+	genID   string
+	expHead string
+}
+
+func (s *Service) prepareCapsuleMerge(
+	ctx context.Context,
+	targetRepo, dstBranch string,
+	capObj *memrepo.MemoryCapsule,
+	lastHead memrepo.CommitObject,
+) (*preparedCapsuleMerge, error) {
+	out := &preparedCapsuleMerge{}
+	mergedEntries := make(map[string]memrepo.TreeEntry)
+	if curBr, bErr := s.db.GetMemBranch(targetRepo, dstBranch); bErr == nil && curBr.HeadCommit != "" {
+		out.expHead = curBr.HeadCommit
+		out.genPub = curBr.GenesisPub
+		out.genID = curBr.GenesisShardID
+		if curRow, rErr := s.db.GetMemCommit(curBr.HeadCommit); rErr == nil {
+			curC := commitFromRow(curRow)
+			if curTree, ctErr := s.loadTreeObject(curC.TreeHash); ctErr == nil && curTree != nil {
+				for _, e := range curTree.Entries {
+					mergedEntries[e.Path] = e
+				}
+			}
+			out.parents = append(out.parents, memrepo.ParentRef{
+				CommitHash: curC.CommitHash,
+				AnchorTxID: curC.AnchorTxID,
+			})
+		}
+	}
+	if out.genPub == "" || out.genID == "" {
+		localAnchors, _ := s.db.ListAnchors(targetRepo)
+		out.genPub, out.genID, _ = s.resolveRepoGenesis(ctx, targetRepo, localAnchors)
+	}
+	if srcEntries, fErr := memrepo.FlattenTreeFromMap(lastHead.TreeHash, capObj.Trees); fErr == nil {
+		for _, e := range srcEntries {
+			mergedEntries[e.Path] = e
+		}
+	} else if tr, ok := capObj.Trees[lastHead.TreeHash]; ok {
+		for _, e := range tr.Entries {
+			mergedEntries[e.Path] = e
+		}
+	}
+	sellerAnchorTx := lastHead.AnchorTxID
+	if sellerAnchorTx == "" && len(capObj.Anchors) > 0 {
+		sellerAnchorTx = capObj.Anchors[len(capObj.Anchors)-1].TxID
+	}
+	out.parents = append(out.parents, memrepo.ParentRef{
+		CommitHash:  lastHead.CommitHash,
+		AnchorTxID:  sellerAnchorTx,
+		RepoGenesis: capObj.GenesisShardID,
+	})
+	prep, pErr := s.prepareFileSnapshot(
+		ctx,
+		targetRepo,
+		nil,
+		fmt.Sprintf("Fork & merge verified capsule %s (%d commits)", capObj.Repo, len(capObj.Commits)),
+		"capsule-merge",
+		&commitSnapshotOpts{PreservedEntries: mergedEntries},
+	)
+	if pErr != nil {
+		return nil, fmt.Errorf("memory: prepare capsule merge: %w", pErr)
+	}
+	out.prep = prep
+	return out, nil
+}
+
+func persistCapsuleObjectsTx(rtx *store.RepoTx, capObj *memrepo.MemoryCapsule, now int64) error {
+	for _, b := range capObj.Blobs {
+		bRaw, mErr := memrepo.EncodeBlobObjectCBOR(b)
+		if mErr != nil {
+			return fmt.Errorf("memory: encode imported blob %s: %w", b.BlobHash, mErr)
+		}
+		if err := rtx.PutMemObject(b.BlobHash, "blob", bRaw, now); err != nil {
+			return fmt.Errorf("memory: save imported blob %s: %w", b.BlobHash, err)
+		}
+		if b.Redacted || b.Forgotten {
+			if err := rtx.MarkBlobRedacted(b.BlobHash, "imported-stub", "", now); err != nil {
+				return err
+			}
+		}
+	}
+	for _, tr := range capObj.Trees {
+		tRaw, mErr := memrepo.EncodeTreeObjectCBOR(tr)
+		if mErr != nil {
+			return fmt.Errorf("memory: encode imported tree %s: %w", tr.TreeHash, mErr)
+		}
+		if err := rtx.PutMemObject(tr.TreeHash, "tree", tRaw, now); err != nil {
+			return fmt.Errorf("memory: save imported tree %s: %w", tr.TreeHash, err)
+		}
+	}
+	return nil
+}
+
+func persistCapsuleFragmentsAndCommitsTx(
+	rtx *store.RepoTx,
+	capObj *memrepo.MemoryCapsule,
+	targetRepo, importBranch string,
+	isForeignImport bool,
+	now int64,
+) (importedFrags, importedCommits int, importedSeqs []int64, err error) {
+	localSeqByCommit := make(map[string]int64, len(capObj.Fragments))
+	localSeqByOriginSeq := make(map[int64]int64, len(capObj.Fragments))
+	for _, f := range capObj.Fragments {
+		origSeq := f.Seq
+		f.Shard = targetRepo
+		f.Tainted = true
+		if isForeignImport {
+			f.BatchN = -1
+			f.LeafIndex = -1
+			f.AnchorTxID = ""
+		}
+		storedF, dedup, aErr := rtx.AppendFragment(f)
+		if aErr != nil {
+			return 0, 0, nil, fmt.Errorf("memory: append imported fragment seq=%d: %w", origSeq, aErr)
+		}
+		if storedF.CommitHash != "" {
+			localSeqByCommit[storedF.CommitHash] = storedF.Seq
+		}
+		if origSeq > 0 {
+			localSeqByOriginSeq[origSeq] = storedF.Seq
+		}
+		if !dedup {
+			importedFrags++
+			importedSeqs = append(importedSeqs, storedF.Seq)
+		}
+	}
+	for _, c := range capObj.Commits {
+		row := rowFromCommit(c)
+		// Preserve original signed (Repo, Branch, Seq) so VerifyCommitObject stays valid on re-export.
+		row.OriginRepo = c.Repo
+		row.OriginBranch = c.Branch
+		row.OriginSeq = c.Seq
+		row.Repo = targetRepo
+		row.Branch = importBranch
+		if ls, ok := localSeqByCommit[c.CommitHash]; ok {
+			row.Seq = ls
+		} else if ls, ok := localSeqByOriginSeq[c.Seq]; ok {
+			row.Seq = ls
+		}
+		if err := rtx.SaveMemCommit(row); err != nil {
+			return 0, 0, nil, fmt.Errorf("memory: save imported commit %s: %w", c.CommitHash, err)
+		}
+		importedCommits++
+	}
+	if len(capObj.Commits) > 0 {
+		lastHead := capObj.Commits[len(capObj.Commits)-1]
+		if lastHead.CommitHash != "" {
+			if err := rtx.UpsertMemBranch(store.MemBranchRow{
+				Repo:           targetRepo,
+				Branch:         importBranch,
+				HeadCommit:     lastHead.CommitHash,
+				GenesisPub:     capObj.GenesisPub,
+				GenesisShardID: capObj.GenesisShardID,
+				UpdatedAt:      now,
+			}); err != nil {
+				return 0, 0, nil, fmt.Errorf("memory: save imported branch %s/%s: %w", targetRepo, importBranch, err)
+			}
+		}
+	}
+	return importedFrags, importedCommits, importedSeqs, nil
+}
+
+func persistCapsuleTransitionsAndAnchorsTx(
+	rtx *store.RepoTx,
+	capObj *memrepo.MemoryCapsule,
+	ver *memrepo.CapsuleVerifyReport,
+	targetRepo, anchorTargetShard string,
+	isForeignImport bool,
+) error {
+	trShard := anchorTargetShard
+	if !isForeignImport {
+		trShard = targetRepo
+	}
+	for _, trRec := range capObj.Transitions {
+		trCBOR, eErr := core.EncodeTransitionCBOR(trRec)
+		if eErr != nil {
+			return fmt.Errorf("memory: encode imported transition seq=%d: %w", trRec.Seq, eErr)
+		}
+		if err := rtx.SaveTransitionIgnore(store.TransitionRow{
+			Shard:        trShard,
+			Seq:          trRec.Seq,
+			Hash:         core.ToHex(trRec.Hash),
+			PrevQ:        core.ToHex(trRec.PrevStateQ),
+			NextQ:        core.ToHex(trRec.NextStateQ),
+			CommitHash:   core.ToHex(trRec.CommitHash),
+			TreeHash:     core.ToHex(trRec.TreeHash),
+			PolicyHash:   core.ToHex(trRec.PolicyHash),
+			OntologyHash: core.ToHex(trRec.OntologyHash),
+			BodyCBOR:     trCBOR,
+			CreatedAt:    trRec.Timestamp,
+		}); err != nil {
+			return fmt.Errorf("memory: save imported transition seq=%d: %w", trRec.Seq, err)
+		}
+	}
+	for _, a := range capObj.Anchors {
+		a.Shard = anchorTargetShard
+		// Never trust untrusted Settled=true or BlockHeight; strictly trust verified BUMP values from VerifyCapsule.
+		a.Settled = ver.SettledByN[a.N]
+		a.BlockHeight = ver.BlockHeightByN[a.N]
+		if err := rtx.SaveBatchAnchorStrict(a); err != nil {
+			return fmt.Errorf("memory: save imported capsule anchor n=%d: %w", a.N, err)
+		}
+	}
+	return nil
+}
+
 func (s *Service) importDecodedCapsule(
 	ctx context.Context,
 	cap *memrepo.MemoryCapsule,
@@ -595,10 +894,8 @@ func (s *Service) importDecodedCapsule(
 		return nil, err
 	}
 
-	var ver *memrepo.CapsuleVerifyReport
-	if preVer != nil && preVer.OK {
-		ver = preVer
-	} else {
+	ver := preVer
+	if ver == nil || !ver.OK {
 		localBase := s.resolveLocalBaseAnchor(targetRepo, cap, mergeIntoMain)
 		ver, err = memrepo.VerifyCapsuleWithOpts(ctx, cap, memrepo.CapsuleVerifyOpts{
 			Objects:         s.objects,
@@ -633,28 +930,8 @@ func (s *Service) importDecodedCapsule(
 	}
 
 	// Fail closed BEFORE mutating local state if any imported anchor conflicts with an existing anchor at batch n.
-	if len(cap.Anchors) > 0 {
-		checkShards := []string{anchorTargetShard}
-		if anchorTargetShard != targetRepo && strings.EqualFold(targetRepo, cap.Repo) {
-			checkShards = append([]string{targetRepo}, checkShards...)
-		}
-		for _, chkShard := range checkShards {
-			existingAnchors, aErr := s.db.ListAnchors(chkShard)
-			if aErr != nil {
-				return nil, fmt.Errorf("memory: list local anchors for conflict check: %w", aErr)
-			}
-			existingByN := make(map[int64]store.BatchAnchor, len(existingAnchors))
-			for _, ea := range existingAnchors {
-				existingByN[ea.N] = ea
-			}
-			for _, a := range cap.Anchors {
-				if ea, exists := existingByN[a.N]; exists {
-					if ea.TxID != a.TxID || ea.RootHex != a.RootHex || ea.ChainedHex != a.ChainedHex || ea.Size != a.Size {
-						return nil, fmt.Errorf("memory: capsule anchor conflict on %s batch n=%d (local tx %s vs imported tx %s)", chkShard, a.N, ea.TxID, a.TxID)
-					}
-				}
-			}
-		}
+	if err := s.checkCapsuleAnchorConflicts(targetRepo, anchorTargetShard, cap); err != nil {
+		return nil, err
 	}
 
 	now := time.Now().Unix()
@@ -675,210 +952,40 @@ func (s *Service) importDecodedCapsule(
 		lastHead = cap.Commits[len(cap.Commits)-1]
 	}
 
-	// Pre-prepare the 2-parent merge commit snapshot BEFORE opening the single atomic SQLite tx
-	// (no nested DB reads inside RunRepoTx; shard lock is held continuously!).
-	var (
-		mergePrep    *preparedFileSnapshot
-		mergeParents []memrepo.ParentRef
-		mergeGenPub  string
-		mergeGenID   string
-		mergeExpHead string
-	)
+	// Pre-prepare the 2-parent merge commit snapshot BEFORE opening the single atomic SQLite tx.
+	var mergePlan *preparedCapsuleMerge
 	if mergeIntoMain && lastHead.CommitHash != "" {
-		mergedEntries := make(map[string]memrepo.TreeEntry)
-		if curBr, bErr := s.db.GetMemBranch(targetRepo, dstBranch); bErr == nil && curBr.HeadCommit != "" {
-			mergeExpHead = curBr.HeadCommit
-			mergeGenPub = curBr.GenesisPub
-			mergeGenID = curBr.GenesisShardID
-			if curRow, rErr := s.db.GetMemCommit(curBr.HeadCommit); rErr == nil {
-				curC := commitFromRow(curRow)
-				if curTree, ctErr := s.loadTreeObject(curC.TreeHash); ctErr == nil && curTree != nil {
-					for _, e := range curTree.Entries {
-						mergedEntries[e.Path] = e
-					}
-				}
-				mergeParents = append(mergeParents, memrepo.ParentRef{
-					CommitHash: curC.CommitHash,
-					AnchorTxID: curC.AnchorTxID,
-				})
-			}
-		}
-		if mergeGenPub == "" || mergeGenID == "" {
-			localAnchors, _ := s.db.ListAnchors(targetRepo)
-			mergeGenPub, mergeGenID, _ = s.resolveRepoGenesis(ctx, targetRepo, localAnchors)
-		}
-		if srcEntries, fErr := memrepo.FlattenTreeFromMap(lastHead.TreeHash, cap.Trees); fErr == nil {
-			for _, e := range srcEntries {
-				mergedEntries[e.Path] = e
-			}
-		} else if tr, ok := cap.Trees[lastHead.TreeHash]; ok {
-			for _, e := range tr.Entries {
-				mergedEntries[e.Path] = e
-			}
-		}
-		sellerAnchorTx := lastHead.AnchorTxID
-		if sellerAnchorTx == "" && len(cap.Anchors) > 0 {
-			sellerAnchorTx = cap.Anchors[len(cap.Anchors)-1].TxID
-		}
-		mergeParents = append(mergeParents, memrepo.ParentRef{
-			CommitHash:  lastHead.CommitHash,
-			AnchorTxID:  sellerAnchorTx,
-			RepoGenesis: cap.GenesisShardID,
-		})
-		var pErr error
-		mergePrep, pErr = s.prepareFileSnapshot(
-			ctx,
-			targetRepo,
-			nil,
-			fmt.Sprintf("Fork & merge verified capsule %s (%d commits)", cap.Repo, len(cap.Commits)),
-			"capsule-merge",
-			&commitSnapshotOpts{PreservedEntries: mergedEntries},
-		)
-		if pErr != nil {
-			return nil, fmt.Errorf("memory: prepare capsule merge: %w", pErr)
+		mergePlan, err = s.prepareCapsuleMerge(ctx, targetRepo, dstBranch, cap, lastHead)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	importedCommits := 0
-	importedFrags := 0
-	var importedSeqs []int64
-	var mergeCommitHash string
+	var (
+		importedCommits int
+		importedFrags   int
+		importedSeqs    []int64
+		mergeCommitHash string
+	)
 
 	if err := s.db.RunRepoTx(func(rtx *store.RepoTx) error {
-		for _, b := range cap.Blobs {
-			bRaw, mErr := memrepo.EncodeBlobObjectCBOR(b)
-			if mErr != nil {
-				return fmt.Errorf("memory: encode imported blob %s: %w", b.BlobHash, mErr)
-			}
-			if err := rtx.PutMemObject(b.BlobHash, "blob", bRaw, now); err != nil {
-				return fmt.Errorf("memory: save imported blob %s: %w", b.BlobHash, err)
-			}
-			if b.Redacted || b.Forgotten {
-				if err := rtx.MarkBlobRedacted(b.BlobHash, "imported-stub", "", now); err != nil {
-					return err
-				}
-			}
+		if err := persistCapsuleObjectsTx(rtx, cap, now); err != nil {
+			return err
 		}
-		for _, tr := range cap.Trees {
-			tRaw, mErr := memrepo.EncodeTreeObjectCBOR(tr)
-			if mErr != nil {
-				return fmt.Errorf("memory: encode imported tree %s: %w", tr.TreeHash, mErr)
-			}
-			if err := rtx.PutMemObject(tr.TreeHash, "tree", tRaw, now); err != nil {
-				return fmt.Errorf("memory: save imported tree %s: %w", tr.TreeHash, err)
-			}
+		var fErr error
+		importedFrags, importedCommits, importedSeqs, fErr = persistCapsuleFragmentsAndCommitsTx(rtx, cap, targetRepo, importBranch, isForeignImport, now)
+		if fErr != nil {
+			return fErr
 		}
-
-		// Append fragments first so we know each fragment's local assigned seq for mem_commits.seq
-		// while preserving the seller's original seq in mem_commits.origin_seq!
-		localSeqByCommit := make(map[string]int64, len(cap.Fragments))
-		localSeqByOriginSeq := make(map[int64]int64, len(cap.Fragments))
-		for _, f := range cap.Fragments {
-			origSeq := f.Seq
-			f.Shard = targetRepo
-			f.Tainted = true
-			if isForeignImport {
-				f.BatchN = -1
-				f.LeafIndex = -1
-				f.AnchorTxID = ""
-			}
-			storedF, dedup, aErr := rtx.AppendFragment(f)
-			if aErr != nil {
-				return fmt.Errorf("memory: append imported fragment seq=%d: %w", origSeq, aErr)
-			}
-			if storedF.CommitHash != "" {
-				localSeqByCommit[storedF.CommitHash] = storedF.Seq
-			}
-			if origSeq > 0 {
-				localSeqByOriginSeq[origSeq] = storedF.Seq
-			}
-			if !dedup {
-				importedFrags++
-				importedSeqs = append(importedSeqs, storedF.Seq)
-			}
+		if err := persistCapsuleTransitionsAndAnchorsTx(rtx, cap, ver, targetRepo, anchorTargetShard, isForeignImport); err != nil {
+			return err
 		}
-
-		for _, c := range cap.Commits {
-			row := rowFromCommit(c)
-			// Preserve original signed (Repo, Branch, Seq) so VerifyCommitObject stays valid on re-export.
-			row.OriginRepo = c.Repo
-			row.OriginBranch = c.Branch
-			row.OriginSeq = c.Seq
-			row.Repo = targetRepo
-			row.Branch = importBranch
-			if ls, ok := localSeqByCommit[c.CommitHash]; ok {
-				row.Seq = ls
-			} else if ls, ok := localSeqByOriginSeq[c.Seq]; ok {
-				row.Seq = ls
-			}
-			if err := rtx.SaveMemCommit(row); err != nil {
-				return fmt.Errorf("memory: save imported commit %s: %w", c.CommitHash, err)
-			}
-			importedCommits++
-		}
-		if lastHead.CommitHash != "" {
-			if err := rtx.UpsertMemBranch(store.MemBranchRow{
-				Repo:           targetRepo,
-				Branch:         importBranch,
-				HeadCommit:     lastHead.CommitHash,
-				GenesisPub:     cap.GenesisPub,
-				GenesisShardID: cap.GenesisShardID,
-				UpdatedAt:      now,
-			}); err != nil {
-				return fmt.Errorf("memory: save imported branch %s/%s: %w", targetRepo, importBranch, err)
-			}
-		}
-
-		// Persist verified Merkle Automaton transitions under anchorTargetShard (or targetRepo for same-owner restore).
-		for _, trRec := range cap.Transitions {
-			trCBOR, eErr := core.EncodeTransitionCBOR(trRec)
-			if eErr != nil {
-				return fmt.Errorf("memory: encode imported transition seq=%d: %w", trRec.Seq, eErr)
-			}
-			trShard := anchorTargetShard
-			if !isForeignImport {
-				trShard = targetRepo
-			}
-			if err := rtx.SaveTransitionIgnore(store.TransitionRow{
-				Shard:        trShard,
-				Seq:          trRec.Seq,
-				Hash:         core.ToHex(trRec.Hash),
-				PrevQ:        core.ToHex(trRec.PrevStateQ),
-				NextQ:        core.ToHex(trRec.NextStateQ),
-				CommitHash:   core.ToHex(trRec.CommitHash),
-				TreeHash:     core.ToHex(trRec.TreeHash),
-				PolicyHash:   core.ToHex(trRec.PolicyHash),
-				OntologyHash: core.ToHex(trRec.OntologyHash),
-				BodyCBOR:     trCBOR,
-				CreatedAt:    trRec.Timestamp,
-			}); err != nil {
-				return fmt.Errorf("memory: save imported transition seq=%d: %w", trRec.Seq, err)
-			}
-		}
-
-		for _, a := range cap.Anchors {
-			a.Shard = anchorTargetShard
-			// Never trust untrusted Settled=true or BlockHeight; strictly trust verified BUMP values from VerifyCapsule.
-			a.Settled = ver.SettledByN[a.N]
-			a.BlockHeight = ver.BlockHeightByN[a.N]
-			if err := rtx.SaveBatchAnchorStrict(a); err != nil {
-				return fmt.Errorf("memory: save imported capsule anchor n=%d: %w", a.N, err)
-			}
-		}
-
-		// Execute the 2-parent merge commit inside the SAME atomic transaction!
-		if mergePrep != nil {
+		if mergePlan != nil {
 			mc, mErr := s.commitFileSnapshotTx(
-				ctx,
-				rtx,
-				targetRepo,
-				dstBranch,
-				mergeParents,
-				mergePrep,
-				mergeGenPub,
-				mergeGenID,
+				ctx, rtx, targetRepo, dstBranch, mergePlan.parents,
+				mergePlan.prep, mergePlan.genPub, mergePlan.genID,
 				&commitSnapshotOpts{
-					ExpectedHead:          mergeExpHead,
+					ExpectedHead:          mergePlan.expHead,
 					HasExpectedHead:       true,
 					SkipSyntheticFragment: importedFrags > 0,
 				},

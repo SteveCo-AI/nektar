@@ -331,24 +331,31 @@ func (b *Broker) ActiveNetworkTopics() []string {
 			raw = append(raw, p.BountyDomains...)
 		}
 	}
-	if b.mem != nil && b.mem.DB() != nil {
-		if fj := b.engine.FastJournal(); fj != nil {
-			if listings, err := fj.CachedListings(b.mem.DB()); err == nil {
-				for _, l := range listings {
-					if l.Active {
-						raw = append(raw, l.Domains...)
-					}
-				}
-			}
-		} else if listings, err := b.mem.DB().ListSellListings(); err == nil {
-			for _, l := range listings {
-				if l.Active {
-					raw = append(raw, l.Domains...)
-				}
-			}
+	raw = append(raw, b.activeListingDomains()...)
+	return normalizePeerTopicList("", raw)
+}
+
+func (b *Broker) activeListingDomains() []string {
+	if b.mem == nil || b.mem.DB() == nil {
+		return nil
+	}
+	var listings []store.SellListing
+	var err error
+	if fj := b.engine.FastJournal(); fj != nil {
+		listings, err = fj.CachedListings(b.mem.DB())
+	} else {
+		listings, err = b.mem.DB().ListSellListings()
+	}
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, l := range listings {
+		if l.Active {
+			out = append(out, l.Domains...)
 		}
 	}
-	return normalizePeerTopicList("", raw)
+	return out
 }
 func (b *Broker) SetPublicURL(u string) {
 	b.mu.Lock()
@@ -389,33 +396,7 @@ func (b *Broker) Start(ctx context.Context) {
 			log.Printf("market: start subscription supervisor: %v", err)
 		}
 	}
-	if rawFab := strings.TrimSpace(os.Getenv("NEKTAR_FABRIC_UPSTREAM")); rawFab != "" {
-		var upstreams []netip.AddrPort
-		for _, part := range strings.Split(rawFab, ",") {
-			if ap, pErr := netip.ParseAddrPort(strings.TrimSpace(part)); pErr == nil {
-				upstreams = append(upstreams, ap)
-			}
-		}
-		if len(upstreams) > 0 {
-			var bus *eventbus.Bus
-			if b.mem != nil {
-				bus = b.mem.EventBus()
-			}
-			if sub, fErr := fabric.StartSubscriber(runCtx, fabric.SubscriberConfig{
-				Label:     "agent-" + shortPub(b.PubHex()),
-				Upstreams: upstreams,
-				Bus:       bus,
-				OnObject: func(oCtx context.Context, ev fabric.DeliveryEvent) {
-					_ = b.handlePlaneDelivery(oCtx, "", 0, ev.Topic, ev.BEEF)
-				},
-			}); fErr == nil {
-				sub.SetTopics(b.electedPlaneTopics())
-				b.mu.Lock()
-				b.fabricSub = sub
-				b.mu.Unlock()
-			}
-		}
-	}
+	b.startFabricSubscriber(runCtx)
 	for i := 0; i < bboxWorkerPoolSize; i++ {
 		b.wg.Add(1)
 		go func() {
@@ -430,72 +411,118 @@ func (b *Broker) Start(ctx context.Context) {
 	}()
 	go func() {
 		defer b.wg.Done()
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-ticker.C:
-				b.ensureHostLoops(runCtx)
-			}
-		}
+		b.runHostLoopWatcher(runCtx)
 	}()
 	// Jittered low-frequency reconciliation floor catching any events on legacy SSE-only mocks + confirmations.
 	go func() {
 		defer b.wg.Done()
-		for {
-			wait := time.Duration(float64(45*time.Second) * (0.7 + 0.6*rand.Float64()))
-			select {
-			case <-runCtx.Done():
-				return
-			case <-time.After(wait):
-				for _, h := range b.disc.ActiveHosts() {
-					if !b.isPlaneConnected(h) {
-						b.pollHostOnce(runCtx, h)
-					}
-				}
-				b.PollPendingConfirmations(runCtx)
-			}
-		}
+		b.runReconciliationFloor(runCtx)
 	}()
 	// NAT-safe bbox inbox loop (delivers purchases to NAT-ed sellers & key reveals to buyers).
 	go func() {
 		defer b.wg.Done()
 		b.bboxLoop(runCtx)
 	}()
-
 	// Immediate boot peer crawl + periodic directory crawl (every 15m) & 24h announce keep-alive.
 	go func() {
 		defer b.wg.Done()
-		if hosts := b.disc.ActiveHosts(); len(hosts) > 0 {
-			if _, err := b.disc.DiscoverPeers(runCtx, hosts); err != nil && runCtx.Err() == nil {
-				log.Printf("market: initial peer crawl: %v", err)
-			}
-		}
-		crawlTicker := time.NewTicker(15 * time.Minute)
-		announceTicker := time.NewTicker(24 * time.Hour)
-		defer crawlTicker.Stop()
-		defer announceTicker.Stop()
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-crawlTicker.C:
-				if hosts := b.disc.ActiveHosts(); len(hosts) > 0 {
-					if _, err := b.disc.DiscoverPeers(runCtx, hosts); err != nil && runCtx.Err() == nil {
-						log.Printf("market: periodic peer crawl: %v", err)
-					}
-				}
-			case <-announceTicker.C:
-				if hosts := b.disc.ActiveHosts(); len(hosts) > 0 {
-					if _, err := b.AnnounceSelf(runCtx); err != nil && runCtx.Err() == nil {
-						log.Printf("market: periodic announce keep-alive: %v", err)
-					}
-				}
-			}
-		}
+		b.runPeerCrawlLoop(runCtx)
 	}()
+}
+
+func (b *Broker) startFabricSubscriber(runCtx context.Context) {
+	rawFab := strings.TrimSpace(os.Getenv("NEKTAR_FABRIC_UPSTREAM"))
+	if rawFab == "" {
+		return
+	}
+	var upstreams []netip.AddrPort
+	for _, part := range strings.Split(rawFab, ",") {
+		if ap, pErr := netip.ParseAddrPort(strings.TrimSpace(part)); pErr == nil {
+			upstreams = append(upstreams, ap)
+		}
+	}
+	if len(upstreams) == 0 {
+		return
+	}
+	var bus *eventbus.Bus
+	if b.mem != nil {
+		bus = b.mem.EventBus()
+	}
+	sub, fErr := fabric.StartSubscriber(runCtx, fabric.SubscriberConfig{
+		Label:     "agent-" + shortPub(b.PubHex()),
+		Upstreams: upstreams,
+		Bus:       bus,
+		OnObject: func(oCtx context.Context, ev fabric.DeliveryEvent) {
+			_ = b.handlePlaneDelivery(oCtx, "", 0, ev.Topic, ev.BEEF)
+		},
+	})
+	if fErr != nil {
+		return
+	}
+	sub.SetTopics(b.electedPlaneTopics())
+	b.mu.Lock()
+	b.fabricSub = sub
+	b.mu.Unlock()
+}
+
+func (b *Broker) runHostLoopWatcher(runCtx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-runCtx.Done():
+			return
+		case <-ticker.C:
+			b.ensureHostLoops(runCtx)
+		}
+	}
+}
+
+func (b *Broker) runReconciliationFloor(runCtx context.Context) {
+	for {
+		wait := time.Duration(float64(45*time.Second) * (0.7 + 0.6*rand.Float64()))
+		select {
+		case <-runCtx.Done():
+			return
+		case <-time.After(wait):
+			for _, h := range b.disc.ActiveHosts() {
+				if !b.isPlaneConnected(h) {
+					b.pollHostOnce(runCtx, h)
+				}
+			}
+			b.PollPendingConfirmations(runCtx)
+		}
+	}
+}
+
+func (b *Broker) runPeerCrawlLoop(runCtx context.Context) {
+	b.crawlActiveHostsOnce(runCtx, "initial")
+	crawlTicker := time.NewTicker(15 * time.Minute)
+	announceTicker := time.NewTicker(24 * time.Hour)
+	defer crawlTicker.Stop()
+	defer announceTicker.Stop()
+	for {
+		select {
+		case <-runCtx.Done():
+			return
+		case <-crawlTicker.C:
+			b.crawlActiveHostsOnce(runCtx, "periodic")
+		case <-announceTicker.C:
+			if hosts := b.disc.ActiveHosts(); len(hosts) > 0 {
+				if _, err := b.AnnounceSelf(runCtx); err != nil && runCtx.Err() == nil {
+					log.Printf("market: periodic announce keep-alive: %v", err)
+				}
+			}
+		}
+	}
+}
+
+func (b *Broker) crawlActiveHostsOnce(runCtx context.Context, label string) {
+	if hosts := b.disc.ActiveHosts(); len(hosts) > 0 {
+		if _, err := b.disc.DiscoverPeers(runCtx, hosts); err != nil && runCtx.Err() == nil {
+			log.Printf("market: %s peer crawl: %v", label, err)
+		}
+	}
 }
 
 // Stop cancels all background Broker plane/SSE, poll, bbox, and crawl loops and waits for them to exit cleanly.

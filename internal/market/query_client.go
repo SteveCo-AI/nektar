@@ -165,11 +165,12 @@ func (b *Broker) QueryPeer402(ctx context.Context, req PeerQueryRequest) (*PeerQ
 		sellerPub := strings.ToLower(strings.TrimSpace(req.SellerPub))
 
 		if resp.StatusCode == http.StatusPaymentRequired {
-			requiredSats, payeePub, derivPrefix, challengeSellerPub, parseErr := parseBRC105Challenge(resp)
+			ch, parseErr := parseBRC105Challenge(resp)
 			_ = resp.Body.Close()
 			if parseErr != nil {
 				return parseErr
 			}
+			requiredSats, payeePub, derivPrefix, challengeSellerPub := ch.AmountSats, ch.PayeePub, ch.DerivPrefix, ch.SellerPub
 			// Fail-closed anti-MITM check: challenge sellerPub (when declared) OR payeePub (when sellerPub is omitted)
 			// MUST match the directory-signed peer identity.
 			if err := verifyBRC105ChallengeIdentity(sellerPub, challengeSellerPub, payeePub); err != nil {

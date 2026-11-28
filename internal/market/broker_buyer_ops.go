@@ -52,41 +52,13 @@ func verifySaleDelivery(
 	// Trustless L1 fallback: if ContentKeyHex was omitted/dropped off HTTP, extract `k` directly
 	// from the on-chain DisclosureSale.Buy(k) transaction's unlocking script!
 	if contentKeyHex == "" && claimTxBEEFHex != "" {
-		if rawClaim, dErr := hex.DecodeString(claimTxBEEFHex); dErr == nil {
-			if _, claimTx, _, pErr := guard.ParseBEEF(rawClaim, guard.DefaultBound); pErr == nil && claimTx != nil {
-				if extracted, eErr := contracts.ExtractRevealedKeyFromBuyTx(claimTx, 0, saleOffer.Config.HWrapped); eErr == nil {
-					contentKeyHex = hex.EncodeToString(extracted)
-				}
-			}
-		}
+		contentKeyHex = extractRevealedKeyFromClaimBEEFHex(claimTxBEEFHex, saleOffer.Config.HWrapped)
 	}
 	if contentKeyHex == "" {
 		return nil, "", nil, "missing contentKeyHex in seller claim signal (and on-chain extraction failed)"
 	}
-	// Prefer inline CiphertextHex from signed SaleOffer or seller ClaimSignal before remote CHIRP HTTP fetch.
-	// When offloaded (>12 KiB), resolve across SellerURL (if public), Seller's advertised Hubs, and Buyer's
-	// own local Leaf Hubs (with Spine pull-through) so NAT Sellers deliver capsules of any size!
-	if saleOffer.CiphertextHex == "" {
-		if ciphertextHex != "" {
-			saleOffer.CiphertextHex = ciphertextHex
-		} else if chosen.ChirpURL != "" && disc != nil {
-			var candidates []string
-			if chosen.SellerURL != "" {
-				candidates = append(candidates, chosen.SellerURL)
-			}
-			for _, p := range disc.Peers() {
-				if strings.EqualFold(p.Pub, chosen.Pub) {
-					candidates = append(candidates, p.Hosts...)
-					break
-				}
-			}
-			candidates = append(candidates, disc.ActiveHosts()...)
-			ct, cErr := disc.FetchRemoteChirpMulti(ctx, candidates, chosen.ChirpURL)
-			if cErr != nil {
-				return nil, "", nil, "remote CHIRP verification failed: " + cErr.Error()
-			}
-			saleOffer.CiphertextHex = hex.EncodeToString(ct)
-		}
+	if errMsg := populateSaleCiphertextHex(ctx, disc, chosen, &saleOffer, ciphertextHex); errMsg != "" {
+		return nil, "", nil, errMsg
 	}
 	keyBytes, kErr := hex.DecodeString(contentKeyHex)
 	if kErr != nil || len(keyBytes) != 32 {
@@ -98,50 +70,115 @@ func verifySaleDelivery(
 	if pErr != nil {
 		return nil, "", nil, "BRC-369 key verification failed: " + pErr.Error()
 	}
-	// Unconditional SPV ProofBundle verification on live networks (zero Leaf=="" bypass — Finding #3!).
-	// Accepts mined BUMP at SettleDepth OR verified 0-conf carried ancestry within buyer zeroconf policy
-	// (recording a durable proof_upgrade_owed obligation until mined BUMP lands).
-	isLive := mem != nil && mem.Chain() != nil && mem.Chain().Network() != "memory"
-	if proofBundle == nil && isLive {
-		return nil, "", nil, "missing SPV ProofBundle from seller"
-	}
-	var anchorMemo *contracts.AnchorBatchMemo
-	if proofBundle != nil {
-		if !strings.EqualFold(proofBundle.Leaf, chosen.Leaf) {
-			return nil, "", nil, "seller SPV ProofBundle leaf mismatches signed offer leaf"
-		}
-		var vr contracts.VerifyResult
-		if isLive {
-			vr, anchorMemo = contracts.VerifyFragmentWithMemo(ctx, *proofBundle, mem.Chain().Tracker(), mem.Chain().SettleDepth(), nil)
-		} else {
-			vr, anchorMemo = contracts.VerifyFragmentWithMemo(ctx, *proofBundle, mem.Chain().Tracker(), 1, nil)
-			if !vr.OK && vr.Reason == "BEEFInvalid" && strings.Contains(vr.Detail, "BUMP root not valid in header chain") {
-				vr = contracts.VerifyFragmentStructural(*proofBundle)
-				anchorMemo = nil
-			}
-		}
-		zeroConfAnchorOK := false
-		if isLive && !vr.OK && vr.AncestryVerified && (vr.Reason == "Unsettled" || vr.Reason == "InsufficientDepth") && pol != nil {
-			zeroConfMax, _, _ := pol.ZeroConfLimits()
-			if zeroConfMax > 0 && chosen.PriceSats <= zeroConfMax {
-				zeroConfAnchorOK = true
-			}
-		}
-		if !vr.OK && !zeroConfAnchorOK {
-			return nil, "", nil, fmt.Sprintf("seller SPV ProofBundle invalid (%s: %s)", vr.Reason, vr.Detail)
-		}
-		if isLive && !vr.Settled {
-			if !zeroConfAnchorOK {
-				return nil, "", nil, "seller SPV ProofBundle is not settled in a mined block"
-			}
-			if mem != nil && mem.DB() != nil {
-				if rErr := RecordProofUpgradeOwed(mem.DB(), dealID, "buyer", chosen.Pub, proofBundle.Anchor.TxID, chosen.PriceSats); rErr != nil {
-					return nil, "", nil, "record proof_upgrade_owed obligation failed: " + rErr.Error()
-				}
-			}
-		}
+	anchorMemo, spvErr := verifySaleDeliverySPV(ctx, mem, pol, dealID, chosen, proofBundle)
+	if spvErr != "" {
+		return nil, "", nil, spvErr
 	}
 	return plaintext, contentKeyHex, anchorMemo, ""
+}
+
+func extractRevealedKeyFromClaimBEEFHex(claimTxBEEFHex, hWrapped string) string {
+	rawClaim, dErr := hex.DecodeString(claimTxBEEFHex)
+	if dErr != nil {
+		return ""
+	}
+	_, claimTx, _, pErr := guard.ParseBEEF(rawClaim, guard.DefaultBound)
+	if pErr != nil || claimTx == nil {
+		return ""
+	}
+	extracted, eErr := contracts.ExtractRevealedKeyFromBuyTx(claimTx, 0, hWrapped)
+	if eErr != nil {
+		return ""
+	}
+	return hex.EncodeToString(extracted)
+}
+
+func populateSaleCiphertextHex(ctx context.Context, disc *discovery.Service, chosen bstack.OfferAd, saleOffer *contracts.KeyedSaleOffer, ciphertextHex string) string {
+	if saleOffer.CiphertextHex != "" {
+		return ""
+	}
+	if ciphertextHex != "" {
+		saleOffer.CiphertextHex = ciphertextHex
+		return ""
+	}
+	if chosen.ChirpURL == "" || disc == nil {
+		return ""
+	}
+	var candidates []string
+	if chosen.SellerURL != "" {
+		candidates = append(candidates, chosen.SellerURL)
+	}
+	for _, p := range disc.Peers() {
+		if strings.EqualFold(p.Pub, chosen.Pub) {
+			candidates = append(candidates, p.Hosts...)
+			break
+		}
+	}
+	candidates = append(candidates, disc.ActiveHosts()...)
+	ct, cErr := disc.FetchRemoteChirpMulti(ctx, candidates, chosen.ChirpURL)
+	if cErr != nil {
+		return "remote CHIRP verification failed: " + cErr.Error()
+	}
+	saleOffer.CiphertextHex = hex.EncodeToString(ct)
+	return ""
+}
+
+func verifySaleDeliverySPV(
+	ctx context.Context,
+	mem *memory.Service,
+	pol *Policy,
+	dealID string,
+	chosen bstack.OfferAd,
+	proofBundle *contracts.ProofBundle,
+) (*contracts.AnchorBatchMemo, string) {
+	isLive := mem != nil && mem.Chain() != nil && mem.Chain().Network() != "memory"
+	if proofBundle == nil {
+		if isLive {
+			return nil, "missing SPV ProofBundle from seller"
+		}
+		return nil, ""
+	}
+	if !strings.EqualFold(proofBundle.Leaf, chosen.Leaf) {
+		return nil, "seller SPV ProofBundle leaf mismatches signed offer leaf"
+	}
+	vr, anchorMemo := runSaleProofBundleCheck(ctx, mem, *proofBundle, isLive)
+	zeroConfAnchorOK := isZeroConfAnchorAllowed(isLive, vr, pol, chosen.PriceSats)
+	if !vr.OK && !zeroConfAnchorOK {
+		return nil, fmt.Sprintf("seller SPV ProofBundle invalid (%s: %s)", vr.Reason, vr.Detail)
+	}
+	if isLive && !vr.Settled {
+		if !zeroConfAnchorOK {
+			return nil, "seller SPV ProofBundle is not settled in a mined block"
+		}
+		if mem != nil && mem.DB() != nil {
+			if rErr := RecordProofUpgradeOwed(mem.DB(), dealID, "buyer", chosen.Pub, proofBundle.Anchor.TxID, chosen.PriceSats); rErr != nil {
+				return nil, "record proof_upgrade_owed obligation failed: " + rErr.Error()
+			}
+		}
+	}
+	return anchorMemo, ""
+}
+
+func runSaleProofBundleCheck(ctx context.Context, mem *memory.Service, pb contracts.ProofBundle, isLive bool) (contracts.VerifyResult, *contracts.AnchorBatchMemo) {
+	if isLive {
+		return contracts.VerifyFragmentWithMemo(ctx, pb, mem.Chain().Tracker(), mem.Chain().SettleDepth(), nil)
+	}
+	vr, anchorMemo := contracts.VerifyFragmentWithMemo(ctx, pb, mem.Chain().Tracker(), 1, nil)
+	if !vr.OK && vr.Reason == "BEEFInvalid" && strings.Contains(vr.Detail, "BUMP root not valid in header chain") {
+		return contracts.VerifyFragmentStructural(pb), nil
+	}
+	return vr, anchorMemo
+}
+
+func isZeroConfAnchorAllowed(isLive bool, vr contracts.VerifyResult, pol *Policy, priceSats uint64) bool {
+	if !isLive || vr.OK || !vr.AncestryVerified || pol == nil {
+		return false
+	}
+	if vr.Reason != "Unsettled" && vr.Reason != "InsufficientDepth" {
+		return false
+	}
+	zeroConfMax, _, _ := pol.ZeroConfLimits()
+	return zeroConfMax > 0 && priceSats <= zeroConfMax
 }
 
 // CollectOffersForWant publishes a signed WantAd across active hubs and collects cryptographically verified OfferAds.
@@ -192,27 +229,11 @@ func (b *Broker) CollectOffersForWant(ctx context.Context, want bstack.WantAd, c
 	seenOffers := make(map[string]bstack.OfferAd)
 	var firstOfferMs int64
 	collectOffers := func(o bstack.OfferAd) {
-		if o.WantID != wantID {
-			return
-		}
-		if _, dup := seenOffers[o.OfferID]; dup {
-			return
-		}
-		var so contracts.KeyedSaleOffer
-		if err := json.Unmarshal(o.SaleOffer, &so); err != nil {
-			return
-		}
-		if err := contracts.VerifySaleOffer(&so, b.PubHex(), o.Leaf); err != nil {
-			return
-		}
-		if !strings.EqualFold(so.SellerPub, o.Pub) || so.Config.Price != o.PriceSats || !strings.EqualFold(so.KeyCommitment, o.KeyCommitHex) {
+		if !b.isValidOfferForWant(o, wantID, seenOffers) {
 			return
 		}
 		if firstOfferMs == 0 {
-			firstOfferMs = time.Since(startTime).Milliseconds()
-			if firstOfferMs == 0 {
-				firstOfferMs = 1
-			}
+			firstOfferMs = max(time.Since(startTime).Milliseconds(), 1)
 		}
 		seenOffers[o.OfferID] = o
 	}
@@ -227,7 +248,7 @@ collectLoop:
 		case o := <-inbox:
 			collectOffers(o)
 			if len(seenOffers) > 0 && graceTimer == nil {
-				if b.cfg.GraceTimeout <= 0 || (b.engine != nil && b.engine.FastJournal() != nil && b.cfg.GraceTimeout <= 5*time.Millisecond) {
+				if b.shouldStopCollectingImmediately() {
 					break collectLoop
 				}
 				graceTimer = time.NewTimer(b.cfg.GraceTimeout)
@@ -261,6 +282,27 @@ collectLoop:
 	return offers, firstOfferMs, nil
 }
 
+func (b *Broker) isValidOfferForWant(o bstack.OfferAd, wantID string, seenOffers map[string]bstack.OfferAd) bool {
+	if o.WantID != wantID {
+		return false
+	}
+	if _, dup := seenOffers[o.OfferID]; dup {
+		return false
+	}
+	var so contracts.KeyedSaleOffer
+	if err := json.Unmarshal(o.SaleOffer, &so); err != nil {
+		return false
+	}
+	if err := contracts.VerifySaleOffer(&so, b.PubHex(), o.Leaf); err != nil {
+		return false
+	}
+	return strings.EqualFold(so.SellerPub, o.Pub) && so.Config.Price == o.PriceSats && strings.EqualFold(so.KeyCommitment, o.KeyCommitHex)
+}
+
+func (b *Broker) shouldStopCollectingImmediately() bool {
+	return b.cfg.GraceTimeout <= 0 || (b.engine != nil && b.engine.FastJournal() != nil && b.cfg.GraceTimeout <= 5*time.Millisecond)
+}
+
 // ApproveAndExecute settles a pending operator approval with atomic SQLite CAS and signals the
 // suspended BuyerDealWorkflow on its durable go-workflows SignalChannel.
 func (b *Broker) ApproveAndExecute(ctx context.Context, approvalID string, approve bool) (store.ApprovalRecord, *store.DealRecord, error) {
@@ -269,52 +311,7 @@ func (b *Broker) ApproveAndExecute(ctx context.Context, approvalID string, appro
 		return store.ApprovalRecord{}, nil, err
 	}
 	if existing.AwakeableID != "" {
-		if existing.Status != "pending" && existing.Status != "approved" {
-			return existing, nil, store.ErrApprovalNotPending
-		}
-		if existing.ExpiresAt <= time.Now().Unix() {
-			return existing, nil, store.ErrApprovalNotPending
-		}
-		wc, wErr := b.EnsureWorkflowClient()
-		if wErr != nil {
-			return existing, nil, wErr
-		}
-		dec := ApprovalDecision{Approved: approve, DecidedBy: "operator"}
-		if !approve {
-			dec.Reason = "denied by operator"
-		}
-		if rErr := wc.ResolveApproval(ctx, existing.AwakeableID, dec); rErr != nil {
-			return existing, nil, rErr
-		}
-		appr, mErr := b.mem.DB().MarkApprovalResolvedAwakeable(approvalID, approve)
-		if mErr != nil {
-			appr = existing
-			if approve {
-				appr.Status = "consumed"
-			} else {
-				appr.Status = "denied"
-			}
-		}
-		aCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		defer cancel()
-		if st, aErr := wc.AttachBuyerDeal(aCtx, appr.DealID); aErr == nil && st != nil {
-			if deal, dErr := b.mem.DB().GetDeal(appr.DealID); dErr == nil {
-				return appr, &deal, nil
-			}
-			return appr, &store.DealRecord{
-				DealID:        appr.DealID,
-				Role:          "buyer",
-				Status:        st.Status,
-				Shard:         st.Shard,
-				PaymentTxID:   st.PaymentTxID,
-				DeliveredText: st.DeliveredTxt,
-				Error:         st.Error,
-			}, nil
-		}
-		if deal, dErr := b.mem.DB().GetDeal(appr.DealID); dErr == nil {
-			return appr, &deal, nil
-		}
-		return appr, nil, nil
+		return b.approveAwakeableDeal(ctx, existing, approvalID, approve)
 	}
 	appr, dErr := b.mem.DB().DecideApproval(approvalID, approve)
 	if dErr != nil {
@@ -340,57 +337,94 @@ func (b *Broker) ApproveAndExecute(ctx context.Context, approvalID string, appro
 	return appr, deal, wErr
 }
 
+func (b *Broker) approveAwakeableDeal(ctx context.Context, existing store.ApprovalRecord, approvalID string, approve bool) (store.ApprovalRecord, *store.DealRecord, error) {
+	if existing.Status != "pending" && existing.Status != "approved" {
+		return existing, nil, store.ErrApprovalNotPending
+	}
+	if existing.ExpiresAt <= time.Now().Unix() {
+		return existing, nil, store.ErrApprovalNotPending
+	}
+	wc, wErr := b.EnsureWorkflowClient()
+	if wErr != nil {
+		return existing, nil, wErr
+	}
+	dec := ApprovalDecision{Approved: approve, DecidedBy: "operator"}
+	if !approve {
+		dec.Reason = "denied by operator"
+	}
+	if rErr := wc.ResolveApproval(ctx, existing.AwakeableID, dec); rErr != nil {
+		return existing, nil, rErr
+	}
+	appr, mErr := b.mem.DB().MarkApprovalResolvedAwakeable(approvalID, approve)
+	if mErr != nil {
+		appr = existing
+		if approve {
+			appr.Status = "consumed"
+		} else {
+			appr.Status = "denied"
+		}
+	}
+	aCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if st, aErr := wc.AttachBuyerDeal(aCtx, appr.DealID); aErr == nil && st != nil {
+		if deal, dErr := b.mem.DB().GetDeal(appr.DealID); dErr == nil {
+			return appr, &deal, nil
+		}
+		return appr, &store.DealRecord{
+			DealID:        appr.DealID,
+			Role:          "buyer",
+			Status:        st.Status,
+			Shard:         st.Shard,
+			PaymentTxID:   st.PaymentTxID,
+			DeliveredText: st.DeliveredTxt,
+			Error:         st.Error,
+		}, nil
+	}
+	if deal, dErr := b.mem.DB().GetDeal(appr.DealID); dErr == nil {
+		return appr, &deal, nil
+	}
+	return appr, nil, nil
+}
+
 func (b *Broker) lookupOffers(ctx context.Context, hosts []string, wantID string) []bstack.OfferAd {
 	qBytes, _ := json.Marshal(map[string]any{
 		"service": bstack.LookupService,
 		"query":   bstack.MarketQuery{Kind: bstack.KindOffer, WantID: wantID, Limit: 50},
 	})
+	myNet := b.mem.Chain().Network()
+	myPub := b.PubHex()
 	var out []bstack.OfferAd
 	for _, h := range hosts {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(h, "/")+"/lookup", bytes.NewReader(qBytes))
-		if err != nil {
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := b.httpClient.Do(req)
-		if err != nil || resp.StatusCode != http.StatusOK {
-			if resp != nil {
-				resp.Body.Close()
-			}
-			continue
-		}
-		var ans struct {
-			Result []bstack.MarketEvent `json:"result"`
-		}
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&ans)
-		resp.Body.Close()
 		nowMs := time.Now().UnixMilli()
 		maxExpMs := nowMs + bstack.MaxLifetime.Milliseconds() + 60_000
-		myNet := b.mem.Chain().Network()
-		for _, ev := range ans.Result {
-			payload, ok, _ := b.verifyMarketEventBEEF(ctx, ev)
-			if !ok || payload.Kind != bstack.KindOffer {
-				continue
-			}
-			so, decErr := bstack.DecodeOfferPayload(payload.Body)
-			if decErr != nil {
-				continue
-			}
-			if so.Offer.Net != myNet || so.Offer.Exp <= nowMs || so.Offer.Exp > maxExpMs {
-				continue
-			}
-			if leafRaw, lErr := hex.DecodeString(strings.TrimSpace(so.Offer.Leaf)); lErr != nil || len(leafRaw) != 32 {
-				continue
-			}
-			if so.Offer.BuyerPub != "" && so.Offer.BuyerPub != b.PubHex() {
-				continue
-			}
-			if bstack.VerifyArtifactRaw(so.Offer.Pub, so.Sig, so.Offer.DomainTag(), so.RawCBOR) == nil {
-				out = append(out, so.Offer)
+		for _, ev := range b.fetchHubLookupEvents(ctx, h, qBytes) {
+			if off, ok := b.decodeVerifiedOfferEvent(ctx, ev, myNet, myPub, nowMs, maxExpMs); ok {
+				out = append(out, off)
 			}
 		}
 	}
 	return out
+}
+
+func (b *Broker) decodeVerifiedOfferEvent(ctx context.Context, ev bstack.MarketEvent, myNet, myPub string, nowMs, maxExpMs int64) (bstack.OfferAd, bool) {
+	payload, ok, _ := b.verifyMarketEventBEEF(ctx, ev)
+	if !ok || payload.Kind != bstack.KindOffer {
+		return bstack.OfferAd{}, false
+	}
+	so, decErr := bstack.DecodeOfferPayload(payload.Body)
+	if decErr != nil || so.Offer.Net != myNet || so.Offer.Exp <= nowMs || so.Offer.Exp > maxExpMs {
+		return bstack.OfferAd{}, false
+	}
+	if leafRaw, lErr := hex.DecodeString(strings.TrimSpace(so.Offer.Leaf)); lErr != nil || len(leafRaw) != 32 {
+		return bstack.OfferAd{}, false
+	}
+	if so.Offer.BuyerPub != "" && so.Offer.BuyerPub != myPub {
+		return bstack.OfferAd{}, false
+	}
+	if bstack.VerifyArtifactRaw(so.Offer.Pub, so.Sig, so.Offer.DomainTag(), so.RawCBOR) != nil {
+		return bstack.OfferAd{}, false
+	}
+	return so.Offer, true
 }
 
 // LookupOffersSingleHost queries a single hub's /lookup endpoint for wantID and cryptographically verifies

@@ -114,45 +114,107 @@ func (s *Service) filterTreeForPrincipal(
 	return filtered, keptBlobs
 }
 
-// prepareFragmentCommitTx writes blob & tree objects inside rtx and finalizes a signed CommitObject
-// WITHOUT saving the commit row or advancing the branch head yet, allowing Remember() to include
-// CommitHash and TransitionHash directly inside core.ComputeLeaf before committing atomically!
-func (s *Service) prepareFragmentCommitTx(
-	ctx context.Context,
-	rtx *store.RepoTx,
-	shard string,
-	seq int64,
-	now int64,
-	blob *memrepo.BlobObject,
-	branch, message string,
-	extraParents []memrepo.ParentRef,
-	authorPubHex, policyCommit, ontologyCommit string,
-) (memrepo.CommitObject, string, error) {
-	return s.prepareFragmentCommitWithExtrasTx(ctx, rtx, shard, seq, now, blob, nil, branch, message, extraParents, authorPubHex, policyCommit, ontologyCommit)
+type fragmentCommitReq struct {
+	shard          string
+	seq            int64
+	now            int64
+	blob           *memrepo.BlobObject
+	extraBlobs     []*memrepo.BlobObject
+	branch         string
+	message        string
+	extraParents   []memrepo.ParentRef
+	authorPubHex   string
+	policyCommit   string
+	ontologyCommit string
 }
 
-func (s *Service) prepareFragmentCommitWithExtrasTx(
-	ctx context.Context,
-	rtx *store.RepoTx,
-	shard string,
-	seq int64,
-	now int64,
-	blob *memrepo.BlobObject,
-	extraBlobs []*memrepo.BlobObject,
-	branch, message string,
-	extraParents []memrepo.ParentRef,
-	authorPubHex, policyCommit, ontologyCommit string,
-) (memrepo.CommitObject, string, error) {
-	brName, err := memrepo.NormalizeBranch(branch)
+func updateIncrementalShardedTreeTx(rtx *store.RepoTx, prevTree *memrepo.TreeObject, allBlobs []*memrepo.BlobObject, now int64) (*memrepo.TreeObject, error) {
+	subtrees := make(map[string]string, len(prevTree.Subtrees)+len(allBlobs))
+	for k, v := range prevTree.Subtrees {
+		subtrees[k] = v
+	}
+	dirtyByBucket := make(map[string][]memrepo.TreeEntry, len(allBlobs))
+	for _, b := range allBlobs {
+		bk := memrepo.TreeBucketKey(b.Path)
+		dirtyByBucket[bk] = append(dirtyByBucket[bk], treeEntryFromBlob(b))
+	}
+	for bk, updates := range dirtyByBucket {
+		bucketEntriesByPath := make(map[string]memrepo.TreeEntry)
+		if oldHash := subtrees[bk]; oldHash != "" {
+			if oldBucket, bErr := loadRawTreeObjectTx(rtx, oldHash); bErr == nil && oldBucket != nil {
+				for _, e := range oldBucket.Entries {
+					bucketEntriesByPath[e.Path] = e
+				}
+			}
+		}
+		for _, u := range updates {
+			bucketEntriesByPath[u.Path] = u
+		}
+		bList := make([]memrepo.TreeEntry, 0, len(bucketEntriesByPath))
+		for _, e := range bucketEntriesByPath {
+			bList = append(bList, e)
+		}
+		bTree, bErr := memrepo.BuildTree(bList)
+		if bErr != nil {
+			return nil, bErr
+		}
+		bRaw, mErr := memrepo.EncodeTreeObjectCBOR(*bTree)
+		if mErr != nil {
+			return nil, mErr
+		}
+		if err := rtx.PutMemObject(bTree.TreeHash, "tree", bRaw, now); err != nil {
+			return nil, err
+		}
+		subtrees[bk] = bTree.TreeHash
+	}
+	return memrepo.BuildShardedRootTree(subtrees)
+}
+
+func buildFullShardedTreeTx(rtx *store.RepoTx, prevTree *memrepo.TreeObject, allBlobs []*memrepo.BlobObject, now int64) (*memrepo.TreeObject, error) {
+	entriesByPath := make(map[string]memrepo.TreeEntry)
+	if prevTree != nil {
+		for _, e := range prevTree.Entries {
+			entriesByPath[e.Path] = e
+		}
+	}
+	for _, b := range allBlobs {
+		entriesByPath[b.Path] = treeEntryFromBlob(b)
+	}
+	entries := make([]memrepo.TreeEntry, 0, len(entriesByPath))
+	for _, e := range entriesByPath {
+		entries = append(entries, e)
+	}
+	tr, buckets, err := memrepo.BuildShardedTree(entries)
+	if err != nil {
+		return nil, err
+	}
+	for _, bt := range buckets {
+		bRaw, mErr := memrepo.EncodeTreeObjectCBOR(bt)
+		if mErr != nil {
+			return nil, mErr
+		}
+		if err := rtx.PutMemObject(bt.TreeHash, "tree", bRaw, now); err != nil {
+			return nil, err
+		}
+	}
+	return tr, nil
+}
+
+// prepareFragmentCommitWithExtrasTx writes blob & tree objects inside rtx and finalizes a signed CommitObject
+// WITHOUT saving the commit row or advancing the branch head yet, allowing Remember() to include
+// CommitHash and TransitionHash directly inside core.ComputeLeaf before committing atomically!
+func (s *Service) prepareFragmentCommitWithExtrasTx(ctx context.Context, rtx *store.RepoTx, req fragmentCommitReq) (memrepo.CommitObject, string, error) {
+	brName, err := memrepo.NormalizeBranch(req.branch)
 	if err != nil {
 		brName = memrepo.DefaultBranch
 	}
+	now := req.now
 	if now == 0 {
 		now = time.Now().Unix()
 	}
-	allBlobs := make([]*memrepo.BlobObject, 0, 1+len(extraBlobs))
-	allBlobs = append(allBlobs, blob)
-	for _, eb := range extraBlobs {
+	allBlobs := make([]*memrepo.BlobObject, 0, 1+len(req.extraBlobs))
+	allBlobs = append(allBlobs, req.blob)
+	for _, eb := range req.extraBlobs {
 		if eb != nil {
 			allBlobs = append(allBlobs, eb)
 		}
@@ -171,7 +233,7 @@ func (s *Service) prepareFragmentCommitWithExtrasTx(
 	var expectedHead string
 	var prevTree *memrepo.TreeObject
 
-	if br, bErr := rtx.GetMemBranch(shard, brName); bErr == nil && br.HeadCommit != "" {
+	if br, bErr := rtx.GetMemBranch(req.shard, brName); bErr == nil && br.HeadCommit != "" {
 		expectedHead = br.HeadCommit
 		if prevRow, rErr := rtx.GetMemCommit(br.HeadCommit); rErr == nil {
 			prevC := commitFromRow(prevRow)
@@ -184,104 +246,16 @@ func (s *Service) prepareFragmentCommitWithExtrasTx(
 			})
 		}
 	}
-	parents = append(parents, extraParents...)
+	parents = append(parents, req.extraParents...)
 
 	var tr *memrepo.TreeObject
 	if prevTree != nil && len(prevTree.Subtrees) > 0 {
-		// Fast O(1) incremental 256-bucket subtree update: only read & rewrite touched bucket(s) + root map!
-		subtrees := make(map[string]string, len(prevTree.Subtrees)+len(allBlobs))
-		for k, v := range prevTree.Subtrees {
-			subtrees[k] = v
-		}
-		dirtyByBucket := make(map[string][]memrepo.TreeEntry, len(allBlobs))
-		for _, b := range allBlobs {
-			bk := memrepo.TreeBucketKey(b.Path)
-			dirtyByBucket[bk] = append(dirtyByBucket[bk], memrepo.TreeEntry{
-				Mode:          "100644",
-				Path:          b.Path,
-				BlobHash:      b.BlobHash,
-				MediaType:     b.MediaType,
-				Size:          b.Size,
-				ContentSHA256: b.ContentSHA256,
-				ChirpURL:      b.ChirpURL,
-				Encrypted:     b.Encrypted,
-				Level:         b.Level,
-				Class:         b.Class,
-			})
-		}
-		for bk, updates := range dirtyByBucket {
-			bucketEntriesByPath := make(map[string]memrepo.TreeEntry)
-			if oldHash := subtrees[bk]; oldHash != "" {
-				if oldBucket, bErr := loadRawTreeObjectTx(rtx, oldHash); bErr == nil && oldBucket != nil {
-					for _, e := range oldBucket.Entries {
-						bucketEntriesByPath[e.Path] = e
-					}
-				}
-			}
-			for _, u := range updates {
-				bucketEntriesByPath[u.Path] = u
-			}
-			bList := make([]memrepo.TreeEntry, 0, len(bucketEntriesByPath))
-			for _, e := range bucketEntriesByPath {
-				bList = append(bList, e)
-			}
-			bTree, bErr := memrepo.BuildTree(bList)
-			if bErr != nil {
-				return memrepo.CommitObject{}, "", bErr
-			}
-			bRaw, mErr := memrepo.EncodeTreeObjectCBOR(*bTree)
-			if mErr != nil {
-				return memrepo.CommitObject{}, "", mErr
-			}
-			if err := rtx.PutMemObject(bTree.TreeHash, "tree", bRaw, now); err != nil {
-				return memrepo.CommitObject{}, "", err
-			}
-			subtrees[bk] = bTree.TreeHash
-		}
-		tr, err = memrepo.BuildShardedRootTree(subtrees)
-		if err != nil {
-			return memrepo.CommitObject{}, "", err
-		}
+		tr, err = updateIncrementalShardedTreeTx(rtx, prevTree, allBlobs, now)
 	} else {
-		// Fresh repo or automatic in-place upgrade of a legacy v1 flat TreeObject into 256-bucket subtrees.
-		entriesByPath := make(map[string]memrepo.TreeEntry)
-		if prevTree != nil {
-			for _, e := range prevTree.Entries {
-				entriesByPath[e.Path] = e
-			}
-		}
-		for _, b := range allBlobs {
-			entriesByPath[b.Path] = memrepo.TreeEntry{
-				Mode:          "100644",
-				Path:          b.Path,
-				BlobHash:      b.BlobHash,
-				MediaType:     b.MediaType,
-				Size:          b.Size,
-				ContentSHA256: b.ContentSHA256,
-				ChirpURL:      b.ChirpURL,
-				Encrypted:     b.Encrypted,
-				Level:         b.Level,
-				Class:         b.Class,
-			}
-		}
-		entries := make([]memrepo.TreeEntry, 0, len(entriesByPath))
-		for _, e := range entriesByPath {
-			entries = append(entries, e)
-		}
-		var buckets map[string]memrepo.TreeObject
-		tr, buckets, err = memrepo.BuildShardedTree(entries)
-		if err != nil {
-			return memrepo.CommitObject{}, "", err
-		}
-		for _, bt := range buckets {
-			bRaw, mErr := memrepo.EncodeTreeObjectCBOR(bt)
-			if mErr != nil {
-				return memrepo.CommitObject{}, "", mErr
-			}
-			if err := rtx.PutMemObject(bt.TreeHash, "tree", bRaw, now); err != nil {
-				return memrepo.CommitObject{}, "", err
-			}
-		}
+		tr, err = buildFullShardedTreeTx(rtx, prevTree, allBlobs, now)
+	}
+	if err != nil {
+		return memrepo.CommitObject{}, "", err
 	}
 	treeRaw, err := memrepo.EncodeTreeObjectCBOR(*tr)
 	if err != nil {
@@ -291,21 +265,21 @@ func (s *Service) prepareFragmentCommitWithExtrasTx(
 		return memrepo.CommitObject{}, "", err
 	}
 
-	msg := strings.TrimSpace(message)
+	msg := strings.TrimSpace(req.message)
 	if msg == "" {
-		msg = fmt.Sprintf("Commit %s (#%d)", blob.Path, seq)
+		msg = fmt.Sprintf("Commit %s (#%d)", req.blob.Path, req.seq)
 	}
 	c, err := memrepo.FinalizeCommit(memrepo.CommitObject{
 		Version:        1,
-		Repo:           shard,
+		Repo:           req.shard,
 		Branch:         brName,
-		Seq:            seq,
+		Seq:            req.seq,
 		Parents:        parents,
 		TreeHash:       tr.TreeHash,
-		AuthorPub:      authorPubHex,
+		AuthorPub:      req.authorPubHex,
 		ModelID:        s.modelID.Provider + "/" + s.modelID.Release,
-		PolicyCommit:   policyCommit,
-		OntologyCommit: ontologyCommit,
+		PolicyCommit:   req.policyCommit,
+		OntologyCommit: req.ontologyCommit,
 		Message:        msg,
 		Timestamp:      now,
 		AnchorN:        -1,
@@ -318,28 +292,35 @@ func (s *Service) prepareFragmentCommitWithExtrasTx(
 	return c, expectedHead, nil
 }
 
+type recordFragmentCommitReq struct {
+	stored  store.FragmentRecord
+	blob    *memrepo.BlobObject
+	branch  string
+	message string
+	genPub  string
+	genID   string
+}
+
 // recordFragmentCommitTx appends a signed Git/Metanet CommitObject inside an active RepoTx
 // (used by backfillLegacyRepos for pre-existing fragments).
-func (s *Service) recordFragmentCommitTx(
-	ctx context.Context,
-	rtx *store.RepoTx,
-	stored store.FragmentRecord,
-	blob *memrepo.BlobObject,
-	branch, message string,
-	extraParents []memrepo.ParentRef,
-	genPub, genID string,
-) (memrepo.CommitObject, error) {
-	c, expectedHead, err := s.prepareFragmentCommitTx(
-		ctx, rtx, stored.Shard, stored.Seq, stored.CreatedAt,
-		blob, branch, message, extraParents,
-		s.commitAuthorPubHex(ctx), s.PolicyCommit().Hash, s.OntologyHead(),
-	)
+func (s *Service) recordFragmentCommitTx(ctx context.Context, rtx *store.RepoTx, req recordFragmentCommitReq) (memrepo.CommitObject, error) {
+	c, expectedHead, err := s.prepareFragmentCommitWithExtrasTx(ctx, rtx, fragmentCommitReq{
+		shard:          req.stored.Shard,
+		seq:            req.stored.Seq,
+		now:            req.stored.CreatedAt,
+		blob:           req.blob,
+		branch:         req.branch,
+		message:        req.message,
+		authorPubHex:   s.commitAuthorPubHex(ctx),
+		policyCommit:   s.PolicyCommit().Hash,
+		ontologyCommit: s.OntologyHead(),
+	})
 	if err != nil {
 		return memrepo.CommitObject{}, err
 	}
-	c.AnchorTxID = stored.AnchorTxID
-	c.AnchorN = stored.BatchN
-	c.FragmentLeaf = stored.Leaf
+	c.AnchorTxID = req.stored.AnchorTxID
+	c.AnchorN = req.stored.BatchN
+	c.FragmentLeaf = req.stored.Leaf
 	if err := rtx.SaveMemCommit(rowFromCommit(c)); err != nil {
 		return memrepo.CommitObject{}, err
 	}
@@ -347,16 +328,71 @@ func (s *Service) recordFragmentCommitTx(
 		Repo:           c.Repo,
 		Branch:         c.Branch,
 		HeadCommit:     c.CommitHash,
-		GenesisPub:     genPub,
-		GenesisShardID: genID,
+		GenesisPub:     req.genPub,
+		GenesisShardID: req.genID,
 		UpdatedAt:      c.Timestamp,
 	}, expectedHead); err != nil {
 		return memrepo.CommitObject{}, err
 	}
-	if err := rtx.UpdateFragmentCommitHash(stored.Shard, stored.Seq, c.CommitHash); err != nil {
+	if err := rtx.UpdateFragmentCommitHash(req.stored.Shard, req.stored.Seq, c.CommitHash); err != nil {
 		return memrepo.CommitObject{}, err
 	}
 	return c, nil
+}
+
+func (s *Service) backfillSingleLegacyRepo(ctx context.Context, repo string) error {
+	cnt, cErr := s.db.CountMemCommits(repo)
+	if cErr != nil || cnt > 0 {
+		return cErr
+	}
+	frags, fErr := s.db.ListFragments(repo)
+	if fErr != nil || len(frags) == 0 {
+		return fErr
+	}
+	anchors, _ := s.db.ListAnchors(repo)
+	genPub, genID, _ := s.resolveRepoGenesis(ctx, repo, anchors)
+	return s.db.RunRepoTx(func(rtx *store.RepoTx) error {
+		for _, f := range frags {
+			if f.Forgotten {
+				continue
+			}
+			relPath := f.Path
+			if relPath == "" {
+				relPath = fmt.Sprintf("facts/%04d.md", f.Seq)
+			}
+			blob, bErr := s.buildFragmentBlob(fragmentBlobSpec{
+				relPath:       relPath,
+				mediaType:     f.MediaType,
+				data:          f.Data,
+				chirpURL:      f.ChirpURL,
+				contentSHAHex: f.ContentSHA256,
+				borgGroup:     f.BorgGroup,
+				borgEpoch:     f.BorgEpoch,
+				latticeEpoch:  f.LatticeEpoch,
+				keyedMeta:     f.KeyedMeta,
+				level:         f.Level,
+				class:         f.Class,
+			})
+			if bErr != nil {
+				return bErr
+			}
+			msg := summarizeCommitText(string(f.Data), relPath)
+			if f.BorgGroup != "" || f.LatticeEpoch > 0 {
+				msg = fmt.Sprintf("encrypted commit (%s)", relPath)
+			}
+			if _, err := s.recordFragmentCommitTx(ctx, rtx, recordFragmentCommitReq{
+				stored:  f,
+				blob:    blob,
+				branch:  memrepo.DefaultBranch,
+				message: msg,
+				genPub:  genPub,
+				genID:   genID,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // backfillLegacyRepos performs a one-time startup migration synthesizing mem_commits for any
@@ -371,45 +407,7 @@ func (s *Service) backfillLegacyRepos(ctx context.Context) error {
 		if IsSystemShard(repo) {
 			continue
 		}
-		cnt, cErr := s.db.CountMemCommits(repo)
-		if cErr != nil {
-			return cErr
-		}
-		if cnt > 0 {
-			continue
-		}
-		frags, fErr := s.db.ListFragments(repo)
-		if fErr != nil || len(frags) == 0 {
-			if fErr != nil {
-				return fErr
-			}
-			continue
-		}
-		anchors, _ := s.db.ListAnchors(repo)
-		genPub, genID, _ := s.resolveRepoGenesis(ctx, repo, anchors)
-		if err := s.db.RunRepoTx(func(rtx *store.RepoTx) error {
-			for _, f := range frags {
-				if f.Forgotten {
-					continue
-				}
-				relPath := f.Path
-				if relPath == "" {
-					relPath = fmt.Sprintf("facts/%04d.md", f.Seq)
-				}
-				blob, bErr := s.buildFragmentBlob(relPath, f.MediaType, f.Data, nil, f.ChirpURL, f.ContentSHA256, f.BorgGroup, f.BorgEpoch, f.LatticeEpoch, f.KeyedMeta, f.Level, f.Class)
-				if bErr != nil {
-					return bErr
-				}
-				msg := summarizeCommitText(string(f.Data), relPath)
-				if f.BorgGroup != "" || f.LatticeEpoch > 0 {
-					msg = fmt.Sprintf("encrypted commit (%s)", relPath)
-				}
-				if _, err := s.recordFragmentCommitTx(ctx, rtx, f, blob, memrepo.DefaultBranch, msg, nil, genPub, genID); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
+		if err := s.backfillSingleLegacyRepo(ctx, repo); err != nil {
 			return err
 		}
 	}

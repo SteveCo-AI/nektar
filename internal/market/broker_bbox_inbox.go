@@ -105,96 +105,8 @@ func (b *Broker) bboxLoop(ctx context.Context) {
 		}
 	}
 
-	drainOnce := func() bool {
-		now := time.Now().Unix()
-		b.mu.Lock()
-		b.pruneBboxExpectedLocked(now)
-		b.mu.Unlock()
-
-		gotAny := false
-		for _, h := range b.disc.ActiveHosts() {
-			since, loaded := cursors[h]
-			if !loaded {
-				since = b.loadBboxCursor(h)
-				cursors[h] = since
-			}
-			u := fmt.Sprintf("%s/bbox/inbox?pub=%s&since=%d", strings.TrimRight(h, "/"), b.PubHex(), since)
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-			if err != nil {
-				continue
-			}
-			tsNow := time.Now().Unix()
-			nonce := randNonceHex()
-			aud := hubAudience(h)
-			authPayload := bstack.BboxInboxAuth{
-				Pub:   b.PubHex(),
-				TS:    tsNow,
-				Nonce: nonce,
-				Aud:   aud,
-				Since: since,
-			}
-			if inSig, sErr := bstack.SignArtifactWithSigner(b.engine.signer, authPayload); sErr == nil {
-				req.Header.Set("X-Nektar-Pub", b.PubHex())
-				req.Header.Set("X-Nektar-Ts", strconv.FormatInt(tsNow, 10))
-				req.Header.Set("X-Nektar-Nonce", nonce)
-				req.Header.Set("X-Nektar-Sig", inSig)
-			}
-			resp, err := b.httpClient.Do(req)
-			if err != nil || resp.StatusCode != http.StatusOK {
-				if resp != nil {
-					resp.Body.Close()
-				}
-				continue
-			}
-			var parsed struct {
-				Messages []hub.BboxMessage `json:"messages"`
-			}
-			_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&parsed)
-			resp.Body.Close()
-			if len(parsed.Messages) == 0 {
-				continue
-			}
-			gotAny = true
-			errs := make([]chan error, len(parsed.Messages))
-			for i, m := range parsed.Messages {
-				b.bboxWakes.Add(1)
-				done := make(chan error, 1)
-				errs[i] = done
-				select {
-				case b.bboxWorkCh <- bboxWorkItem{hubURL: h, msg: m, done: done}:
-				default:
-					go func(msg hub.BboxMessage, d chan error) {
-						wCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-						d <- b.handleBboxMessage(wCtx, h, msg)
-						cancel()
-					}(m, done)
-				}
-			}
-			advanced := false
-			for i, m := range parsed.Messages {
-				var hErr error
-				select {
-				case hErr = <-errs[i]:
-				case <-ctx.Done():
-					return gotAny
-				}
-				if hErr != nil {
-					break
-				}
-				if m.Seq > cursors[h] {
-					cursors[h] = m.Seq
-					advanced = true
-				}
-			}
-			if advanced {
-				b.saveBboxCursor(h, cursors[h])
-			}
-		}
-		return gotAny
-	}
-
 	// Initial catch-up drain on boot, then strictly event-driven wakes (EventBus + SSE bbox_wake + 30s safety net).
-	_ = drainOnce()
+	_ = b.drainBboxHostsOnce(ctx, cursors)
 	reconcileTicker := time.NewTicker(30 * time.Second)
 	defer reconcileTicker.Stop()
 
@@ -203,17 +115,117 @@ func (b *Broker) bboxLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-b.bboxWakeCh:
-			if drainOnce() {
+			if b.drainBboxHostsOnce(ctx, cursors) {
 				b.WakeBbox()
 			}
 		case <-busCh:
-			if drainOnce() {
+			if b.drainBboxHostsOnce(ctx, cursors) {
 				b.WakeBbox()
 			}
 		case <-reconcileTicker.C:
-			_ = drainOnce()
+			_ = b.drainBboxHostsOnce(ctx, cursors)
 		}
 	}
+}
+
+func (b *Broker) drainBboxHostsOnce(ctx context.Context, cursors map[string]int64) bool {
+	now := time.Now().Unix()
+	b.mu.Lock()
+	b.pruneBboxExpectedLocked(now)
+	b.mu.Unlock()
+
+	gotAny := false
+	for _, h := range b.disc.ActiveHosts() {
+		since, loaded := cursors[h]
+		if !loaded {
+			since = b.loadBboxCursor(h)
+			cursors[h] = since
+		}
+		msgs := b.fetchBboxInboxForHost(ctx, h, since)
+		if len(msgs) == 0 {
+			continue
+		}
+		gotAny = true
+		if nextSeq, advanced := b.processBboxBatch(ctx, h, since, msgs); advanced {
+			cursors[h] = nextSeq
+			b.saveBboxCursor(h, nextSeq)
+		}
+		if ctx.Err() != nil {
+			return gotAny
+		}
+	}
+	return gotAny
+}
+
+func (b *Broker) fetchBboxInboxForHost(ctx context.Context, h string, since int64) []hub.BboxMessage {
+	u := fmt.Sprintf("%s/bbox/inbox?pub=%s&since=%d", strings.TrimRight(h, "/"), b.PubHex(), since)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil
+	}
+	tsNow := time.Now().Unix()
+	nonce := randNonceHex()
+	authPayload := bstack.BboxInboxAuth{
+		Pub:   b.PubHex(),
+		TS:    tsNow,
+		Nonce: nonce,
+		Aud:   hubAudience(h),
+		Since: since,
+	}
+	if inSig, sErr := bstack.SignArtifactWithSigner(b.engine.signer, authPayload); sErr == nil {
+		req.Header.Set("X-Nektar-Pub", b.PubHex())
+		req.Header.Set("X-Nektar-Ts", strconv.FormatInt(tsNow, 10))
+		req.Header.Set("X-Nektar-Nonce", nonce)
+		req.Header.Set("X-Nektar-Sig", inSig)
+	}
+	resp, err := b.httpClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return nil
+	}
+	defer resp.Body.Close()
+	var parsed struct {
+		Messages []hub.BboxMessage `json:"messages"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&parsed)
+	return parsed.Messages
+}
+
+func (b *Broker) processBboxBatch(ctx context.Context, h string, curSeq int64, msgs []hub.BboxMessage) (int64, bool) {
+	errs := make([]chan error, len(msgs))
+	for i, m := range msgs {
+		b.bboxWakes.Add(1)
+		done := make(chan error, 1)
+		errs[i] = done
+		select {
+		case b.bboxWorkCh <- bboxWorkItem{hubURL: h, msg: m, done: done}:
+		default:
+			go func(msg hub.BboxMessage, d chan error) {
+				wCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				d <- b.handleBboxMessage(wCtx, h, msg)
+				cancel()
+			}(m, done)
+		}
+	}
+	advanced := false
+	for i, m := range msgs {
+		var hErr error
+		select {
+		case hErr = <-errs[i]:
+		case <-ctx.Done():
+			return curSeq, advanced
+		}
+		if hErr != nil {
+			break
+		}
+		if m.Seq > curSeq {
+			curSeq = m.Seq
+			advanced = true
+		}
+	}
+	return curSeq, advanced
 }
 
 func (b *Broker) hasSeenBboxNonce(sender, nonce string) bool {

@@ -207,30 +207,45 @@ func (b *Broker) restorePersistedState() {
 	if _, err := b.mem.DB().PruneExpiredPendingSales(now); err != nil {
 		log.Printf("market: prune expired pending sales: %v", err)
 	}
-	if sales, err := b.mem.DB().ListPendingSales(now); err == nil {
-		for _, r := range sales {
-			if ps := b.pendingSaleFromRecord(context.Background(), r); ps != nil {
-				b.pendingSales[r.OfferID] = ps
-				// Re-allowlist CHIRP DAG hashes so buyers never hit HTTP 401 on /v1/chirp/{hash} after seller restart!
-				if ps.ChirpURL != "" && b.mem.Objects() != nil {
-					if hashes, hErr := bstack.CollectChirpHashes(b.mem.Objects(), ps.ChirpURL); hErr == nil && len(hashes) > 0 {
-						b.mem.AllowPublicChirpHashes(hashes...)
-					}
-				}
-			}
+	b.restorePendingSales(now)
+	b.restorePendingConfirmations()
+}
+
+func (b *Broker) restorePendingSales(now int64) {
+	sales, err := b.mem.DB().ListPendingSales(now)
+	if err != nil {
+		return
+	}
+	for _, r := range sales {
+		ps := b.pendingSaleFromRecord(context.Background(), r)
+		if ps == nil {
+			continue
+		}
+		b.pendingSales[r.OfferID] = ps
+		// Re-allowlist CHIRP DAG hashes so buyers never hit HTTP 401 on /v1/chirp/{hash} after seller restart!
+		if ps.ChirpURL == "" || b.mem.Objects() == nil {
+			continue
+		}
+		if hashes, hErr := bstack.CollectChirpHashes(b.mem.Objects(), ps.ChirpURL); hErr == nil && len(hashes) > 0 {
+			b.mem.AllowPublicChirpHashes(hashes...)
 		}
 	}
+}
+
+func (b *Broker) restorePendingConfirmations() {
 	// Restore seller deals awaiting block confirmation so PollPendingConfirmations resumes after restart.
-	if deals, err := b.mem.DB().ListDeals(500); err == nil {
-		for _, d := range deals {
-			if d.Role != "seller" || d.Status != "payment_pending" || d.PaymentTxID == "" {
-				continue
-			}
-			var entry pendingConfirmEntry
-			if ok, gErr := b.mem.DB().GetJSON("pending_confirm:"+d.PaymentTxID, &entry); gErr == nil && ok && entry.OfferID != "" {
-				cp := entry
-				b.pendingConfirmations[d.PaymentTxID] = &cp
-			}
+	deals, err := b.mem.DB().ListDeals(500)
+	if err != nil {
+		return
+	}
+	for _, d := range deals {
+		if d.Role != "seller" || d.Status != "payment_pending" || d.PaymentTxID == "" {
+			continue
+		}
+		var entry pendingConfirmEntry
+		if ok, gErr := b.mem.DB().GetJSON("pending_confirm:"+d.PaymentTxID, &entry); gErr == nil && ok && entry.OfferID != "" {
+			cp := entry
+			b.pendingConfirmations[d.PaymentTxID] = &cp
 		}
 	}
 }

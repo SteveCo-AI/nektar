@@ -108,41 +108,41 @@ func (a *App) pruneOAuthLocked(now time.Time) {
 			activeClients[t.ClientID] = true
 		}
 	}
-	if len(a.oauthClients) >= maxOAuthClients {
-		// Evict oldest clients without active tokens first so unauthenticated registration floods
-		// cannot evict legitimate active MCP clients.
-		for len(a.oauthClients) >= maxOAuthClients {
-			var oldestID string
-			var oldestTime time.Time
-			for id, c := range a.oauthClients {
-				if activeClients[id] {
-					continue
-				}
-				if oldestID == "" || c.CreatedAt.Before(oldestTime) {
-					oldestID = id
-					oldestTime = c.CreatedAt
-				}
+	a.evictOldestInactiveOAuthClientsLocked(activeClients)
+	capOAuthMap(a.oauthCodes, maxOAuthCodes)
+	capOAuthMap(a.oauthTokens, maxOAuthTokens)
+}
+
+func (a *App) evictOldestInactiveOAuthClientsLocked(activeClients map[string]bool) {
+	// Evict oldest clients without active tokens first so unauthenticated registration floods
+	// cannot evict legitimate active MCP clients.
+	for len(a.oauthClients) >= maxOAuthClients {
+		var oldestID string
+		var oldestTime time.Time
+		for id, c := range a.oauthClients {
+			if activeClients[id] {
+				continue
 			}
-			if oldestID == "" {
-				break
-			}
-			delete(a.oauthClients, oldestID)
-		}
-	}
-	if len(a.oauthCodes) >= maxOAuthCodes {
-		for k := range a.oauthCodes {
-			delete(a.oauthCodes, k)
-			if len(a.oauthCodes) < maxOAuthCodes/2 {
-				break
+			if oldestID == "" || c.CreatedAt.Before(oldestTime) {
+				oldestID = id
+				oldestTime = c.CreatedAt
 			}
 		}
+		if oldestID == "" {
+			return
+		}
+		delete(a.oauthClients, oldestID)
 	}
-	if len(a.oauthTokens) >= maxOAuthTokens {
-		for k := range a.oauthTokens {
-			delete(a.oauthTokens, k)
-			if len(a.oauthTokens) < maxOAuthTokens/2 {
-				break
-			}
+}
+
+func capOAuthMap[V any](m map[string]V, maxSize int) {
+	if len(m) < maxSize {
+		return
+	}
+	for k := range m {
+		delete(m, k)
+		if len(m) < maxSize/2 {
+			return
 		}
 	}
 }
@@ -239,64 +239,70 @@ func oauthSecretKey(raw string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-func (a *App) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
-	params := readOAuthParams(r)
+type oauthAuthorizeReq struct {
+	client      oauthClient
+	clientID    string
+	redirectURI string
+	state       string
+	challenge   string
+	sessAuthed  bool
+}
+
+func (a *App) lookupOAuthAuthorizeClient(params map[string]string) (oauthAuthorizeReq, bool) {
 	clientID := params["client_id"]
 	redirectURI := params["redirect_uri"]
-	state := params["state"]
 	challenge := params["code_challenge"]
 	method := params["code_challenge_method"]
 	if method == "" {
 		method = "S256"
 	}
-
 	a.oauthMu.Lock()
 	client, ok := a.oauthClients[clientID]
 	a.oauthMu.Unlock()
-	uriAllowed := false
-	if ok {
-		for _, u := range client.RedirectURIs {
-			if u == redirectURI {
-				uriAllowed = true
-				break
-			}
+	if !ok || challenge == "" || method != "S256" {
+		return oauthAuthorizeReq{}, false
+	}
+	for _, u := range client.RedirectURIs {
+		if u == redirectURI {
+			return oauthAuthorizeReq{
+				client:      client,
+				clientID:    clientID,
+				redirectURI: redirectURI,
+				state:       params["state"],
+				challenge:   challenge,
+			}, true
 		}
 	}
-	if !ok || !uriAllowed || challenge == "" || method != "S256" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "unknown client_id, redirect_uri, or missing PKCE S256"})
+	return oauthAuthorizeReq{}, false
+}
+
+func (a *App) renderOAuthAuthorizeForm(w http.ResponseWriter, r *http.Request, ar oauthAuthorizeReq, status int, errMsg string) {
+	var csrfRaw [16]byte
+	if _, err := rand.Read(csrfRaw[:]); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
 	}
-
-	authRequired := a.cfg.APIToken != "" || a.cfg.OperatorToken != ""
-	sessAuthed := !authRequired || a.tokenMatches(a.extractToken(r), false)
-
-	renderForm := func(status int, errMsg string) {
-		var csrfRaw [16]byte
-		if _, err := rand.Read(csrfRaw[:]); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
-			return
-		}
-		csrfTok := base64.RawURLEncoding.EncodeToString(csrfRaw[:])
-		http.SetCookie(w, &http.Cookie{
-			Name:     "nektar_oauth_csrf",
-			Value:    csrfTok,
-			Path:     "/oauth/authorize",
-			HttpOnly: true,
-			Secure:   isHTTPSRequest(r, a.cfg.PublicURL),
-			SameSite: http.SameSiteLaxMode,
-			MaxAge:   600,
-		})
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(status)
-		errBanner := ""
-		if errMsg != "" {
-			errBanner = fmt.Sprintf(`<div class="err">%s</div>`, html.EscapeString(errMsg))
-		}
-		tokenField := `<p style="color:#4cc26b">✓ Authenticated via active Nektar session</p>`
-		if !sessAuthed {
-			tokenField = `<label style="font-size:12.5px;color:#a89a8e">Nektar access token (NEKTAR_HTTP_TOKEN)</label><input type="password" name="token" required placeholder="paste token from startup banner">`
-		}
-		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize %s — nektar</title>
+	csrfTok := base64.RawURLEncoding.EncodeToString(csrfRaw[:])
+	http.SetCookie(w, &http.Cookie{
+		Name:     "nektar_oauth_csrf",
+		Value:    csrfTok,
+		Path:     "/oauth/authorize",
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r, a.cfg.PublicURL),
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   600,
+	})
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	errBanner := ""
+	if errMsg != "" {
+		errBanner = fmt.Sprintf(`<div class="err">%s</div>`, html.EscapeString(errMsg))
+	}
+	tokenField := `<p style="color:#4cc26b">✓ Authenticated via active Nektar session</p>`
+	if !ar.sessAuthed {
+		tokenField = `<label style="font-size:12.5px;color:#a89a8e">Nektar access token (NEKTAR_HTTP_TOKEN)</label><input type="password" name="token" required placeholder="paste token from startup banner">`
+	}
+	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize %s — nektar</title>
 <style>body{background:#120e0c;color:#ece7e4;font:15px/1.5 system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:16px}
 .box{background:#211b17;border:1px solid #3a2f28;border-radius:14px;padding:24px;max-width:420px;width:100%%}
 h1{font-size:18px;margin:0 0 8px;color:#f7991b}p{color:#a89a8e;font-size:13.5px}
@@ -315,19 +321,28 @@ button{width:100%%;padding:11px;border:0;border-radius:8px;background:#f7991b;co
 <input type="hidden" name="code_challenge_method" value="S256">
 %s
 <button type="submit">Approve Connection</button></form></body></html>`,
-			html.EscapeString(client.ClientName), html.EscapeString(client.ClientName), html.EscapeString(redirectURI),
-			errBanner,
-			html.EscapeString(csrfTok),
-			html.EscapeString(clientID), html.EscapeString(redirectURI), html.EscapeString(state), html.EscapeString(challenge),
-			tokenField)
+		html.EscapeString(ar.client.ClientName), html.EscapeString(ar.client.ClientName), html.EscapeString(ar.redirectURI),
+		errBanner,
+		html.EscapeString(csrfTok),
+		html.EscapeString(ar.clientID), html.EscapeString(ar.redirectURI), html.EscapeString(ar.state), html.EscapeString(ar.challenge),
+		tokenField)
+}
+
+func (a *App) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
+	params := readOAuthParams(r)
+	ar, ok := a.lookupOAuthAuthorizeClient(params)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "unknown client_id, redirect_uri, or missing PKCE S256"})
+		return
 	}
+	authRequired := a.cfg.APIToken != "" || a.cfg.OperatorToken != ""
+	ar.sessAuthed = !authRequired || a.tokenMatches(a.extractToken(r), false)
 
 	if r.Method == http.MethodGet {
-		renderForm(http.StatusOK, "")
+		a.renderOAuthAuthorizeForm(w, r, ar, http.StatusOK, "")
 		return
 	}
 
-	// Verify per-request CSRF cookie + form nonce on POST /oauth/authorize to block same-site form auto-approval.
 	csrfCookie, cErr := r.Cookie("nektar_oauth_csrf")
 	csrfForm := strings.TrimSpace(params["csrf_token"])
 	if cErr != nil || csrfCookie.Value == "" || csrfForm == "" || subtle.ConstantTimeCompare([]byte(csrfCookie.Value), []byte(csrfForm)) != 1 {
@@ -344,23 +359,30 @@ button{width:100%%;padding:11px;border:0;border-radius:8px;background:#f7991b;co
 		MaxAge:   -1,
 	})
 
-	presented := strings.TrimSpace(params["token"])
-	if !sessAuthed {
-		if presented == "" || !a.tokenMatches(presented, false) {
-			if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json") &&
-				!strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/html") {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{
-					"error":             "access_denied",
-					"error_description": "invalid nektar token",
-					"hint":              "Paste the token from ~/.nektar/http-token or startup banner, or run 'nektar open' first.",
-				})
-				return
-			}
-			renderForm(http.StatusUnauthorized, "Invalid Nektar access token. Check ~/.nektar/http-token (or startup banner) and try again.")
-			return
-		}
+	if !ar.sessAuthed && !a.verifyOAuthPresentedToken(w, r, ar, strings.TrimSpace(params["token"])) {
+		return
 	}
+	a.issueOAuthCodeRedirect(w, r, ar)
+}
 
+func (a *App) verifyOAuthPresentedToken(w http.ResponseWriter, r *http.Request, ar oauthAuthorizeReq, presented string) bool {
+	if presented != "" && a.tokenMatches(presented, false) {
+		return true
+	}
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	if strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html") {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{
+			"error":             "access_denied",
+			"error_description": "invalid nektar token",
+			"hint":              "Paste the token from ~/.nektar/http-token or startup banner, or run 'nektar open' first.",
+		})
+		return false
+	}
+	a.renderOAuthAuthorizeForm(w, r, ar, http.StatusUnauthorized, "Invalid Nektar access token. Check ~/.nektar/http-token (or startup banner) and try again.")
+	return false
+}
+
+func (a *App) issueOAuthCodeRedirect(w http.ResponseWriter, r *http.Request, ar oauthAuthorizeReq) {
 	var b [24]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "server_error"})
@@ -372,18 +394,18 @@ button{width:100%%;padding:11px;border:0;border-radius:8px;background:#f7991b;co
 	now := time.Now()
 	a.pruneOAuthLocked(now)
 	a.oauthCodes[codeKey] = oauthCode{
-		ClientID:      clientID,
-		RedirectURI:   redirectURI,
-		CodeChallenge: challenge,
+		ClientID:      ar.clientID,
+		RedirectURI:   ar.redirectURI,
+		CodeChallenge: ar.challenge,
 		ExpiresAt:     now.Add(5 * time.Minute),
 	}
 	a.oauthMu.Unlock()
 
-	dest, _ := url.Parse(redirectURI)
+	dest, _ := url.Parse(ar.redirectURI)
 	q := dest.Query()
 	q.Set("code", code)
-	if state != "" {
-		q.Set("state", state)
+	if ar.state != "" {
+		q.Set("state", ar.state)
 	}
 	dest.RawQuery = q.Encode()
 	http.Redirect(w, r, dest.String(), http.StatusFound)

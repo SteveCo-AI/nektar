@@ -82,14 +82,8 @@ func WriteActiveDaemonPointer(home, dataDir string, info DaemonInfo) error {
 	if os.Getenv("NEKTAR_ISOLATED_DAEMON") == "1" {
 		return nil
 	}
-	if home == "" {
-		if absDir, err := filepath.Abs(dataDir); err == nil {
-			if absTmp, tErr := filepath.Abs(os.TempDir()); tErr == nil {
-				if strings.HasPrefix(strings.ToLower(absDir), strings.ToLower(absTmp)) {
-					return nil
-				}
-			}
-		}
+	if home == "" && isUnderTempDir(dataDir) {
+		return nil
 	}
 	p := ActiveDaemonPointerPath(home)
 	if p == "" {
@@ -134,7 +128,11 @@ func detectLiveDaemonAtFile(path string) (*DaemonInfo, bool) {
 		info.Token = info.AuthToken
 	}
 	hc := &http.Client{Timeout: 500 * time.Millisecond}
-	resp, err := hc.Get(strings.TrimRight(info.URL, "/") + "/v1/health")
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(info.URL, "/")+"/v1/health", nil)
+	if err != nil {
+		return nil, false
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, false
 	}
@@ -266,6 +264,63 @@ func summarizeBridgeHTTPError(status int, body []byte) string {
 	return fmt.Sprintf("HTTP %d: %s", status, msg)
 }
 
+func isUnderTempDir(dataDir string) bool {
+	absDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return false
+	}
+	absTmp, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(absDir), strings.ToLower(absTmp))
+}
+
+func postBridgeLine(ctx context.Context, hc *http.Client, endpoint, bearerToken, line string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte(line)))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+	return hc.Do(req)
+}
+
+func writeBridgeHTTPResponse(out io.Writer, reqID json.RawMessage, hasID bool, status int, ct string, body []byte) {
+	// Notifications (202 Accepted or empty 2xx body) produce no stdout frame.
+	if status == http.StatusAccepted || (status >= 200 && status < 300 && len(bytes.TrimSpace(body)) == 0) {
+		return
+	}
+	if status < 200 || status >= 300 {
+		if hasID {
+			writeJSONRPCBridgeError(out, reqID, -32000, summarizeBridgeHTTPError(status, body))
+		}
+		return
+	}
+	if strings.Contains(ct, "text/event-stream") {
+		for _, ln := range strings.Split(string(body), "\n") {
+			if strings.HasPrefix(ln, "data: ") {
+				payload := strings.TrimSpace(strings.TrimPrefix(ln, "data: "))
+				if payload != "" && isValidJSONRPCFrame([]byte(payload)) {
+					_, _ = fmt.Fprintln(out, payload)
+				}
+			}
+		}
+		return
+	}
+	trimmed := bytes.TrimSpace(body)
+	if !isValidJSONRPCFrame(trimmed) {
+		if hasID {
+			writeJSONRPCBridgeError(out, reqID, -32000, "non-JSON-RPC response from nektar daemon: "+summarizeBridgeHTTPError(status, trimmed))
+		}
+		return
+	}
+	_, _ = fmt.Fprintln(out, string(trimmed))
+}
+
 // RunStdioBridge proxies newline-delimited JSON-RPC stdio (stdin -> stdout) to a live daemon's
 // Streamable HTTP `/mcp` endpoint so Claude Code, Cursor, Codex, and Hermes share one daemon seamlessly.
 func RunStdioBridge(ctx context.Context, daemonURL, bearerToken string, in io.Reader, out io.Writer) error {
@@ -274,22 +329,11 @@ func RunStdioBridge(ctx context.Context, daemonURL, bearerToken string, in io.Re
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 
-	doPost := func(line string) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte(line)))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		if bearerToken != "" {
-			req.Header.Set("Authorization", "Bearer "+bearerToken)
-		}
-		return hc.Do(req)
-	}
-
 	for sc.Scan() {
-		if ctx.Err() != nil {
+		select {
+		case <-ctx.Done():
 			return nil
+		default:
 		}
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -297,7 +341,7 @@ func RunStdioBridge(ctx context.Context, daemonURL, bearerToken string, in io.Re
 		}
 		reqID, hasID := extractJSONRPCID([]byte(line))
 
-		resp, err := doPost(line)
+		resp, err := postBridgeLine(ctx, hc, endpoint, bearerToken, line)
 		if err != nil {
 			// On connection refused / daemon restart, re-discover the live daemon once and retry.
 			if info, ok := detectLiveDaemonFn(""); ok && info != nil && strings.TrimSpace(info.URL) != "" {
@@ -307,7 +351,7 @@ func RunStdioBridge(ctx context.Context, daemonURL, bearerToken string, in io.Re
 				} else if info.Token != "" {
 					bearerToken = info.Token
 				}
-				resp, err = doPost(line)
+				resp, err = postBridgeLine(ctx, hc, endpoint, bearerToken, line)
 			}
 		}
 		if err != nil {
@@ -320,36 +364,7 @@ func RunStdioBridge(ctx context.Context, daemonURL, bearerToken string, in io.Re
 		ct := resp.Header.Get("Content-Type")
 		status := resp.StatusCode
 		resp.Body.Close()
-
-		// Notifications (202 Accepted or empty 2xx body) produce no stdout frame.
-		if status == http.StatusAccepted || (status >= 200 && status < 300 && len(bytes.TrimSpace(body)) == 0) {
-			continue
-		}
-		if status < 200 || status >= 300 {
-			if hasID {
-				writeJSONRPCBridgeError(out, reqID, -32000, summarizeBridgeHTTPError(status, body))
-			}
-			continue
-		}
-		if strings.Contains(ct, "text/event-stream") {
-			for _, ln := range strings.Split(string(body), "\n") {
-				if strings.HasPrefix(ln, "data: ") {
-					payload := strings.TrimSpace(strings.TrimPrefix(ln, "data: "))
-					if payload != "" && isValidJSONRPCFrame([]byte(payload)) {
-						_, _ = fmt.Fprintln(out, payload)
-					}
-				}
-			}
-			continue
-		}
-		trimmed := bytes.TrimSpace(body)
-		if !isValidJSONRPCFrame(trimmed) {
-			if hasID {
-				writeJSONRPCBridgeError(out, reqID, -32000, "non-JSON-RPC response from nektar daemon: "+summarizeBridgeHTTPError(status, trimmed))
-			}
-			continue
-		}
-		_, _ = fmt.Fprintln(out, string(trimmed))
+		writeBridgeHTTPResponse(out, reqID, hasID, status, ct, body)
 	}
 	return sc.Err()
 }

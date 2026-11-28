@@ -28,7 +28,7 @@ func callLiveAPI(info *server.DaemonInfo, method, path string, body any) (any, e
 		b, _ := json.Marshal(body)
 		rdr = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, strings.TrimRight(info.URL, "/")+path, rdr)
+	req, err := http.NewRequestWithContext(context.Background(), method, strings.TrimRight(info.URL, "/")+path, rdr)
 	if err != nil {
 		return nil, err
 	}
@@ -176,61 +176,7 @@ func printDoctorHuman(daemon *server.DaemonInfo, raw any) {
 
 func cmdPeers(args []string) error {
 	if len(args) > 0 && (args[0] == "join" || args[0] == "leave") {
-		sub := args[0]
-		fs := flag.NewFlagSet("peers "+sub, flag.ExitOnError)
-		dataDir := fs.String("data-dir", "", "Data directory override")
-		asJSON := fs.Bool("json", false, "Machine-readable JSON output")
-		_ = fs.Parse(args[1:])
-		if fs.NArg() == 0 {
-			return fmt.Errorf("usage: nektar peers %s <domain-or-hub-url>", sub)
-		}
-		target := strings.TrimSpace(fs.Arg(0))
-		payload := map[string]any{"refresh": true}
-		if sub == "join" {
-			payload["joinHub"] = target
-		} else {
-			payload["leaveHub"] = target
-		}
-		if info, ok := detectDaemon(*dataDir, ""); ok {
-			out, err := callLiveTool(info, "peers", payload)
-			if err != nil {
-				return err
-			}
-			if *asJSON {
-				return printJSON(out)
-			}
-			if sub == "join" {
-				if m, ok := out.(map[string]any); ok {
-					fmt.Printf("✓ Joined LightBSV Hub: %v\n", m["joinedHub"])
-				}
-			} else {
-				fmt.Printf("✓ Disconnected Hub: %s\n", target)
-			}
-			return nil
-		}
-		ctx := context.Background()
-		rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
-		if err != nil {
-			return err
-		}
-		defer rt.closeFn()
-		tb := server.NewToolbox(rt.mem, rt.mkt, nil, rt.disc, nil, "operator")
-		var in server.PeersToolInput
-		in.Refresh = true
-		if sub == "join" {
-			in.JoinHub = target
-		} else {
-			in.LeaveHub = target
-		}
-		out, err := tb.ExecPeersWithInput(ctx, in)
-		if err != nil {
-			return err
-		}
-		if *asJSON {
-			return printJSON(out)
-		}
-		fmt.Printf("✓ Updated Hub list (%s %s)\n", sub, target)
-		return nil
+		return cmdPeersJoinLeave(args[0], args[1:])
 	}
 
 	fs := flag.NewFlagSet("peers", flag.ExitOnError)
@@ -239,8 +185,7 @@ func cmdPeers(args []string) error {
 	_ = fs.Parse(args)
 	var raw any
 	if info, ok := detectDaemon(*dataDir, ""); ok {
-		out, err := callLiveTool(info, "peers", map[string]any{"refresh": true})
-		if err == nil {
+		if out, err := callLiveTool(info, "peers", map[string]any{"refresh": true}); err == nil {
 			raw = out
 		}
 	}
@@ -261,6 +206,105 @@ func cmdPeers(args []string) error {
 	return nil
 }
 
+func cmdPeersJoinLeave(sub string, args []string) error {
+	fs := flag.NewFlagSet("peers "+sub, flag.ExitOnError)
+	dataDir := fs.String("data-dir", "", "Data directory override")
+	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
+	_ = fs.Parse(args)
+	if fs.NArg() == 0 {
+		return fmt.Errorf("usage: nektar peers %s <domain-or-hub-url>", sub)
+	}
+	target := strings.TrimSpace(fs.Arg(0))
+	if info, ok := detectDaemon(*dataDir, ""); ok {
+		return execLivePeersJoinLeave(info, sub, target, *asJSON)
+	}
+	ctx := context.Background()
+	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
+	if err != nil {
+		return err
+	}
+	defer rt.closeFn()
+	tb := server.NewToolbox(rt.mem, rt.mkt, nil, rt.disc, nil, "operator")
+	in := server.PeersToolInput{Refresh: true}
+	if sub == "join" {
+		in.JoinHub = target
+	} else {
+		in.LeaveHub = target
+	}
+	out, err := tb.ExecPeersWithInput(ctx, in)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(out)
+	}
+	fmt.Printf("✓ Updated Hub list (%s %s)\n", sub, target)
+	return nil
+}
+
+func execLivePeersJoinLeave(info *server.DaemonInfo, sub, target string, asJSON bool) error {
+	payload := map[string]any{"refresh": true}
+	if sub == "join" {
+		payload["joinHub"] = target
+	} else {
+		payload["leaveHub"] = target
+	}
+	out, err := callLiveTool(info, "peers", payload)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(out)
+	}
+	if sub == "join" {
+		if m, ok := out.(map[string]any); ok {
+			fmt.Printf("✓ Joined LightBSV Hub: %v\n", m["joinedHub"])
+		}
+		return nil
+	}
+	fmt.Printf("✓ Disconnected Hub: %s\n", target)
+	return nil
+}
+
+type peerHubView struct {
+	URL       string   `json:"url"`
+	Name      string   `json:"name"`
+	Source    string   `json:"source"`
+	Connected bool     `json:"connected"`
+	Reachable bool     `json:"reachable"`
+	LatencyMs int64    `json:"latencyMs"`
+	Role      string   `json:"role"`
+	FeePreset string   `json:"feePreset"`
+	Topics    []string `json:"topics"`
+}
+
+func writePeersHubsSection(out *strings.Builder, hubs []peerHubView, hosts []string) {
+	out.WriteString("LIGHTBSV HUBS & DIRECTORY (opt-in via `nektar peers join <domain-or-url>`)\n")
+	if len(hubs) == 0 && len(hosts) == 0 {
+		out.WriteString("  (no Hubs configured — run `nektar hub up` or `nektar peers join https://nektar.run/hub`)\n")
+		return
+	}
+	for _, h := range hubs {
+		state := "discovered"
+		switch {
+		case h.Connected:
+			state = "CONNECTED"
+		case !h.Reachable:
+			state = "offline"
+		}
+		role := h.Role
+		if role == "" {
+			role = "leaf"
+		}
+		fee := h.FeePreset
+		if fee == "" {
+			fee = "free"
+		}
+		fmt.Fprintf(out, "  [%-10s] %-26s role=%-5s fees=%-7s rtt=%dms  (%s)\n",
+			state, h.Name, role, fee, h.LatencyMs, h.URL)
+	}
+}
+
 func printPeersHuman(raw any) {
 	b, err := json.Marshal(raw)
 	if err != nil {
@@ -268,18 +312,8 @@ func printPeersHuman(raw any) {
 		return
 	}
 	var doc struct {
-		Hosts []string `json:"hosts"`
-		Hubs  []struct {
-			URL       string   `json:"url"`
-			Name      string   `json:"name"`
-			Source    string   `json:"source"`
-			Connected bool     `json:"connected"`
-			Reachable bool     `json:"reachable"`
-			LatencyMs int64    `json:"latencyMs"`
-			Role      string   `json:"role"`
-			FeePreset string   `json:"feePreset"`
-			Topics    []string `json:"topics"`
-		} `json:"hubs"`
+		Hosts []string      `json:"hosts"`
+		Hubs  []peerHubView `json:"hubs"`
 		Peers []struct {
 			Pub         string   `json:"pub"`
 			Handle      string   `json:"handle"`
@@ -298,29 +332,7 @@ func printPeersHuman(raw any) {
 		return
 	}
 	var out strings.Builder
-	out.WriteString("LIGHTBSV HUBS & DIRECTORY (opt-in via `nektar peers join <domain-or-url>`)\n")
-	if len(doc.Hubs) == 0 && len(doc.Hosts) == 0 {
-		out.WriteString("  (no Hubs configured — run `nektar hub up` or `nektar peers join https://nektar.run/hub`)\n")
-	} else {
-		for _, h := range doc.Hubs {
-			state := "discovered"
-			if h.Connected {
-				state = "CONNECTED"
-			} else if !h.Reachable {
-				state = "offline"
-			}
-			role := h.Role
-			if role == "" {
-				role = "leaf"
-			}
-			fee := h.FeePreset
-			if fee == "" {
-				fee = "free"
-			}
-			fmt.Fprintf(&out, "  [%-10s] %-26s role=%-5s fees=%-7s rtt=%dms  (%s)\n",
-				state, h.Name, role, fee, h.LatencyMs, h.URL)
-		}
-	}
+	writePeersHubsSection(&out, doc.Hubs, doc.Hosts)
 	out.WriteString("\nVERIFIED PEERS & HANDLES\n")
 	if len(doc.Peers) == 0 {
 		out.WriteString("  (0 peers cached yet — publish a capsule with `nektar sell` to announce your handle)\n")
@@ -591,34 +603,8 @@ func cmdTicker(args []string) error {
 	_ = fs.Parse(args)
 
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
-		q := url.Values{}
-		if v := strings.TrimSpace(*ontologyID); v != "" {
-			q.Set("ontologyId", v)
-		}
-		if v := strings.TrimSpace(*grade); v != "" {
-			q.Set("grade", v)
-		}
-		if v := strings.TrimSpace(*mode); v != "" {
-			q.Set("pricingMode", v)
-		}
-		if v := strings.TrimSpace(*domain); v != "" {
-			q.Set("domain", v)
-		}
-		path := "/v1/market/ticker"
-		if enc := q.Encode(); enc != "" {
-			path += "?" + enc
-		}
-		out, err := callLiveAPI(info, http.MethodGet, path, nil)
-		if err == nil {
-			if *asJSON {
-				return printJSON(out)
-			}
-			var parsed server.CommodityTickerResponse
-			if b, mErr := json.Marshal(out); mErr == nil && json.Unmarshal(b, &parsed) == nil {
-				printTickerHuman(parsed)
-				return nil
-			}
-			return printJSON(out)
+		if handled, err := printLiveTicker(info, *ontologyID, *grade, *mode, *domain, *asJSON); handled {
+			return err
 		}
 	}
 
@@ -696,6 +682,49 @@ func cmdDistill(args []string) error {
 	return errors.New("no live nektar daemon found — start one with `nektar up` first")
 }
 
+func printLiveTicker(info *server.DaemonInfo, ontologyID, grade, mode, domain string, asJSON bool) (bool, error) {
+	q := url.Values{}
+	if v := strings.TrimSpace(ontologyID); v != "" {
+		q.Set("ontologyId", v)
+	}
+	if v := strings.TrimSpace(grade); v != "" {
+		q.Set("grade", v)
+	}
+	if v := strings.TrimSpace(mode); v != "" {
+		q.Set("pricingMode", v)
+	}
+	if v := strings.TrimSpace(domain); v != "" {
+		q.Set("domain", v)
+	}
+	path := "/v1/market/ticker"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	out, err := callLiveAPI(info, http.MethodGet, path, nil)
+	if err != nil {
+		return false, nil
+	}
+	if asJSON {
+		return true, printJSON(out)
+	}
+	var parsed server.CommodityTickerResponse
+	if b, mErr := json.Marshal(out); mErr == nil && json.Unmarshal(b, &parsed) == nil {
+		printTickerHuman(parsed)
+		return true, nil
+	}
+	return true, printJSON(out)
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func cmdPolicy(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: nektar policy [approve --preset buyer|seller|both | list | revoke <policyId>]")
@@ -706,144 +735,137 @@ func cmdPolicy(args []string) error {
 
 	switch sub {
 	case "approve":
-		fs := flag.NewFlagSet("policy approve", flag.ExitOnError)
-		preset := fs.String("preset", "both", "Policy preset: buyer | seller | both")
-		domains := fs.String("domains", "", "Optional comma-separated allowed domains")
-		confirm := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND on mainnet")
-		aiMode := fs.String("ai-mode", "", "Optional Jev AI matching mode: off | advisory | gated | strict")
-		aiPrivacy := fs.String("ai-privacy", "", "Optional seller privacy scope: metadata_only | disclosable_preview")
-		aiHosts := fs.String("ai-hosts", "", "Optional comma-separated allowed AI egress hostnames")
-		aiIntent := fs.String("ai-intent", "", "Optional semantic scope description for Jev policy-fit rubric")
-		aiProhibit := fs.String("ai-prohibit", "", "Optional comma-separated prohibited topics for Jev matching")
-		aiMinRel := fs.Int64("ai-min-relevance", 0, "Optional minimum relevance floor in basis points (0..10000)")
-		aiEscConf := fs.Int64("ai-escalate-confidence", 0, "Optional confidence floor in bps below which deals escalate for approval")
-		aiCedarFile := fs.String("ai-cedar-file", "", "Optional path to Cedar post-match market policy file")
-		dataDir := fs.String("data-dir", "", "Data directory override")
-		_ = fs.Parse(rest)
-
-		var doms []string
-		for _, d := range strings.Split(*domains, ",") {
-			if d = strings.TrimSpace(d); d != "" {
-				doms = append(doms, d)
-			}
-		}
-		var aiPol *market.AIMatchingPolicy
-		var hosts, prohib []string
-		for _, h := range strings.Split(*aiHosts, ",") {
-			if h = strings.TrimSpace(h); h != "" {
-				hosts = append(hosts, h)
-			}
-		}
-		for _, p := range strings.Split(*aiProhibit, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				prohib = append(prohib, p)
-			}
-		}
-		var cedarText string
-		if strings.TrimSpace(*aiCedarFile) != "" {
-			b, rErr := os.ReadFile(strings.TrimSpace(*aiCedarFile))
-			if rErr != nil {
-				return fmt.Errorf("read --ai-cedar-file: %w", rErr)
-			}
-			cedarText = string(b)
-		}
-		candAI := &market.AIMatchingPolicy{
-			Mode:                 strings.TrimSpace(*aiMode),
-			AllowedHosts:         hosts,
-			SellerPrivacyScope:   strings.TrimSpace(*aiPrivacy),
-			MinSellerRelevanceBP: *aiMinRel,
-			MinBuyerRelevanceBP:  *aiMinRel,
-			EscalateConfidenceBP: *aiEscConf,
-			SemanticIntent:       strings.TrimSpace(*aiIntent),
-			ProhibitedTopics:     prohib,
-			CedarMarketPolicy:    cedarText,
-		}
-		if !candAI.IsEmpty() {
-			if err := candAI.Validate(); err != nil {
-				return err
-			}
-			aiPol = candAI
-		}
-
-		if info, ok := detectDaemon(*dataDir, ""); ok {
-			payload := map[string]any{
-				"preset":  *preset,
-				"domains": doms,
-				"confirm": *confirm,
-			}
-			if aiPol != nil {
-				payload["aiMatching"] = aiPol
-			}
-			out, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", payload)
-			if err != nil {
-				return err
-			}
-			return printJSON(out)
-		}
-
-		rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
-		if err != nil {
-			return err
-		}
-		defer rt.closeFn()
-		if rt.mem.Chain().Mainnet() && *confirm != "I_UNDERSTAND" {
-			return errors.New("mainnet policy approval requires --confirm I_UNDERSTAND")
-		}
-		rec, err := market.ApprovePolicyPresetWithAI(rt.mem.DB(), rt.mkt.Policy(), *preset, doms, "cli", aiPol)
-		if err != nil {
-			return err
-		}
-		if _, _, aErr := market.CommitPolicyAudit(ctx, rt.mem, rec, false); aErr != nil {
-			log.Printf("policy approve: commit policy audit warning: %v", aErr)
-		}
-		return printJSON(rec)
-
+		return cmdPolicyApprove(ctx, rest)
 	case "list":
-		fs := flag.NewFlagSet("policy list", flag.ExitOnError)
-		dataDir := fs.String("data-dir", "", "Data directory override")
-		_ = fs.Parse(rest)
-		if info, ok := detectDaemon(*dataDir, ""); ok {
-			if out, err := callLiveAPI(info, http.MethodGet, "/v1/policies", nil); err == nil {
-				return printJSON(out)
-			}
-		}
-		rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
-		if err != nil {
-			return err
-		}
-		defer rt.closeFn()
-		list, err := rt.mem.DB().ListOperatorPolicies()
-		if err != nil {
-			return err
-		}
-		return printJSON(list)
-
+		return cmdPolicyList(ctx, rest)
 	case "revoke":
-		if len(rest) == 0 {
-			return errors.New("usage: nektar policy revoke <policyId>")
-		}
-		policyID := rest[0]
-		fs := flag.NewFlagSet("policy revoke", flag.ExitOnError)
-		dataDir := fs.String("data-dir", "", "Data directory override")
-		_ = fs.Parse(rest[1:])
-		if info, ok := detectDaemon(*dataDir, ""); ok {
-			if out, err := callLiveAPI(info, http.MethodDelete, "/v1/policies/"+policyID, nil); err == nil {
-				return printJSON(out)
-			}
-		}
-		rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
-		if err != nil {
-			return err
-		}
-		defer rt.closeFn()
-		if err := rt.mem.DB().RevokeOperatorPolicy(policyID); err != nil {
-			return err
-		}
-		return printJSON(map[string]any{"revoked": policyID})
-
+		return cmdPolicyRevoke(ctx, rest)
 	default:
 		return fmt.Errorf("unknown policy subcommand %q (use approve, list, or revoke)", sub)
 	}
+}
+
+func cmdPolicyApprove(ctx context.Context, rest []string) error {
+	fs := flag.NewFlagSet("policy approve", flag.ExitOnError)
+	preset := fs.String("preset", "both", "Policy preset: buyer | seller | both")
+	domains := fs.String("domains", "", "Optional comma-separated allowed domains")
+	confirm := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND on mainnet")
+	aiMode := fs.String("ai-mode", "", "Optional Jev AI matching mode: off | advisory | gated | strict")
+	aiPrivacy := fs.String("ai-privacy", "", "Optional seller privacy scope: metadata_only | disclosable_preview")
+	aiHosts := fs.String("ai-hosts", "", "Optional comma-separated allowed AI egress hostnames")
+	aiIntent := fs.String("ai-intent", "", "Optional semantic scope description for Jev policy-fit rubric")
+	aiProhibit := fs.String("ai-prohibit", "", "Optional comma-separated prohibited topics for Jev matching")
+	aiMinRel := fs.Int64("ai-min-relevance", 0, "Optional minimum relevance floor in basis points (0..10000)")
+	aiEscConf := fs.Int64("ai-escalate-confidence", 0, "Optional confidence floor in bps below which deals escalate for approval")
+	aiCedarFile := fs.String("ai-cedar-file", "", "Optional path to Cedar post-match market policy file")
+	dataDir := fs.String("data-dir", "", "Data directory override")
+	_ = fs.Parse(rest)
+
+	doms := splitCSV(*domains)
+	var cedarText string
+	if strings.TrimSpace(*aiCedarFile) != "" {
+		b, rErr := os.ReadFile(strings.TrimSpace(*aiCedarFile))
+		if rErr != nil {
+			return fmt.Errorf("read --ai-cedar-file: %w", rErr)
+		}
+		cedarText = string(b)
+	}
+	var aiPol *market.AIMatchingPolicy
+	candAI := &market.AIMatchingPolicy{
+		Mode:                 strings.TrimSpace(*aiMode),
+		AllowedHosts:         splitCSV(*aiHosts),
+		SellerPrivacyScope:   strings.TrimSpace(*aiPrivacy),
+		MinSellerRelevanceBP: *aiMinRel,
+		MinBuyerRelevanceBP:  *aiMinRel,
+		EscalateConfidenceBP: *aiEscConf,
+		SemanticIntent:       strings.TrimSpace(*aiIntent),
+		ProhibitedTopics:     splitCSV(*aiProhibit),
+		CedarMarketPolicy:    cedarText,
+	}
+	if !candAI.IsEmpty() {
+		if err := candAI.Validate(); err != nil {
+			return err
+		}
+		aiPol = candAI
+	}
+
+	if info, ok := detectDaemon(*dataDir, ""); ok {
+		payload := map[string]any{
+			"preset":  *preset,
+			"domains": doms,
+			"confirm": *confirm,
+		}
+		if aiPol != nil {
+			payload["aiMatching"] = aiPol
+		}
+		out, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", payload)
+		if err != nil {
+			return err
+		}
+		return printJSON(out)
+	}
+
+	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
+	if err != nil {
+		return err
+	}
+	defer rt.closeFn()
+	if rt.mem.Chain().Mainnet() && *confirm != "I_UNDERSTAND" {
+		return errors.New("mainnet policy approval requires --confirm I_UNDERSTAND")
+	}
+	rec, err := market.ApprovePolicyPresetWithAI(rt.mem.DB(), rt.mkt.Policy(), *preset, doms, "cli", aiPol) //nolint:contextcheck // market.ApprovePolicyPresetWithAI has no context parameter
+	if err != nil {
+		return err
+	}
+	if _, _, aErr := market.CommitPolicyAudit(ctx, rt.mem, rec, false); aErr != nil {
+		log.Printf("policy approve: commit policy audit warning: %v", aErr)
+	}
+	return printJSON(rec)
+}
+
+func cmdPolicyList(ctx context.Context, rest []string) error {
+	fs := flag.NewFlagSet("policy list", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "", "Data directory override")
+	_ = fs.Parse(rest)
+	if info, ok := detectDaemon(*dataDir, ""); ok {
+		if out, err := callLiveAPI(info, http.MethodGet, "/v1/policies", nil); err == nil {
+			return printJSON(out)
+		}
+	}
+	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
+	if err != nil {
+		return err
+	}
+	defer rt.closeFn()
+	list, err := rt.mem.DB().ListOperatorPolicies() //nolint:contextcheck // store.DB.ListOperatorPolicies has no context parameter
+	if err != nil {
+		return err
+	}
+	return printJSON(list)
+}
+
+func cmdPolicyRevoke(ctx context.Context, rest []string) error {
+	if len(rest) == 0 {
+		return errors.New("usage: nektar policy revoke <policyId>")
+	}
+	policyID := rest[0]
+	fs := flag.NewFlagSet("policy revoke", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "", "Data directory override")
+	_ = fs.Parse(rest[1:])
+	if info, ok := detectDaemon(*dataDir, ""); ok {
+		if out, err := callLiveAPI(info, http.MethodDelete, "/v1/policies/"+policyID, nil); err == nil {
+			return printJSON(out)
+		}
+	}
+	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
+	if err != nil {
+		return err
+	}
+	defer rt.closeFn()
+	if err := rt.mem.DB().RevokeOperatorPolicy(policyID); err != nil { //nolint:contextcheck // store.DB.RevokeOperatorPolicy has no context parameter
+		return err
+	}
+	return printJSON(map[string]any{"revoked": policyID})
 }
 
 func cmdOpen(args []string) error {
@@ -882,14 +904,15 @@ func cmdOpen(args []string) error {
 }
 
 func openBrowserURL(u string) error {
+	ctx := context.Background()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", "", u)
+		cmd = exec.CommandContext(ctx, "cmd", "/c", "start", "", u)
 	case "darwin":
-		cmd = exec.Command("open", u)
+		cmd = exec.CommandContext(ctx, "open", u)
 	default:
-		cmd = exec.Command("xdg-open", u)
+		cmd = exec.CommandContext(ctx, "xdg-open", u)
 	}
 	return cmd.Start()
 }

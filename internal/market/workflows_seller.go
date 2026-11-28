@@ -153,35 +153,11 @@ func (a *workflowActivities) SellerPrepareSale(ctx context.Context, offerID, dea
 	}
 	_, _, _, zeroConfMax, _, _, _ := e.policy.Snapshot()
 
-	var offer *contracts.KeyedSaleOffer
-	var revealKeyHex, chirpURL string
-	var pb *contracts.ProofBundle
-	if in.PreCreatedOffer != nil && in.RevealKeyHex != "" {
-		offer = in.PreCreatedOffer
-		revealKeyHex = in.RevealKeyHex
-		chirpURL = in.ChirpURL
-		pb = in.ProofBundle
-	} else {
-		var rk [32]byte
-		var pErr error
-		offer, rk, chirpURL, pErr = e.PrepareDirectSale(ctx, in.Shard, in.Seq, in.PriceSats, in.BuyerPub)
-		if pErr != nil {
-			if err := e.persistDealRecordChecked(store.DealRecord{
-				DealID: dealID,
-				Role:   "seller",
-				Status: "failed",
-				Shard:  in.Shard,
-				Error:  pErr.Error(),
-			}); err != nil {
-				log.Printf("market: persist failed seller prep deal %s: %v", dealID, err)
-			}
-			return sellerPrepResult{}, workflow.NewPermanentError(pErr)
-		}
-		revealKeyHex = hex.EncodeToString(rk[:])
-		if pBundle, _, _ := e.mem.Prove(ctx, in.Shard, in.Seq); pBundle != nil {
-			pb = pBundle
-		}
+	mat, prepErr := e.prepareSellerOfferMaterial(ctx, dealID, in)
+	if prepErr != nil {
+		return sellerPrepResult{}, prepErr
 	}
+	offer, revealKeyHex, chirpURL, pb := mat.offer, mat.revealKeyHex, mat.chirpURL, mat.pb
 
 	sealSellerKey := func() (string, error) {
 		if br := e.getBroker(); br != nil {
@@ -241,6 +217,47 @@ func (a *workflowActivities) SellerPrepareSale(ctx context.Context, offerID, dea
 	}, nil
 }
 
+type sellerOfferMaterial struct {
+	offer        *contracts.KeyedSaleOffer
+	revealKeyHex string
+	chirpURL     string
+	pb           *contracts.ProofBundle
+}
+
+func (e *Engine) prepareSellerOfferMaterial(ctx context.Context, dealID string, in SellerDealInput) (sellerOfferMaterial, error) {
+	if in.PreCreatedOffer != nil && in.RevealKeyHex != "" {
+		return sellerOfferMaterial{
+			offer:        in.PreCreatedOffer,
+			revealKeyHex: in.RevealKeyHex,
+			chirpURL:     in.ChirpURL,
+			pb:           in.ProofBundle,
+		}, nil
+	}
+	offer, rk, chirpURL, pErr := e.PrepareDirectSale(ctx, in.Shard, in.Seq, in.PriceSats, in.BuyerPub)
+	if pErr != nil {
+		if err := e.persistDealRecordChecked(store.DealRecord{
+			DealID: dealID,
+			Role:   "seller",
+			Status: "failed",
+			Shard:  in.Shard,
+			Error:  pErr.Error(),
+		}); err != nil {
+			log.Printf("market: persist failed seller prep deal %s: %v", dealID, err)
+		}
+		return sellerOfferMaterial{}, workflow.NewPermanentError(pErr)
+	}
+	var pb *contracts.ProofBundle
+	if pBundle, _, _ := e.mem.Prove(ctx, in.Shard, in.Seq); pBundle != nil {
+		pb = pBundle
+	}
+	return sellerOfferMaterial{
+		offer:        offer,
+		revealKeyHex: hex.EncodeToString(rk[:]),
+		chirpURL:     chirpURL,
+		pb:           pb,
+	}, nil
+}
+
 func (a *workflowActivities) SellerSettle(ctx context.Context, offerID, dealID string, in SellerDealInput, paySig PaymentSignal) (int64, error) {
 	e := a.eng
 	now := time.Now().Unix()
@@ -258,38 +275,8 @@ func (a *workflowActivities) SellerSettle(ctx context.Context, offerID, dealID s
 		}); err != nil {
 			log.Printf("market: record seller economics event %s: %v", dealID, err)
 		}
-		if listings, lErr := e.mem.DB().ListSellListings(); lErr == nil {
-			for _, l := range listings {
-				if l.Shard == in.Shard && len(l.DynamicPricingJSON) > 0 {
-					dp := ParseDynamicPriceState(l.DynamicPricingJSON, l.PriceSats)
-					var sellerComp int64 = 7500
-					if r6, rErr := e.mem.DB().GetReputation6D(e.salePubHex(), reputation.NormalizeOntologyID(in.Want.OntologyID)); rErr == nil && r6.CompositeBP > 0 {
-						sellerComp = r6.CompositeBP
-					}
-					nextPrice := dp.OnDemandHit(l.PriceSats, sellerComp, now)
-					if rawDyn, mErr := json.Marshal(dp); mErr == nil {
-						if err := e.mem.DB().UpdateSellListingPricing(l.Shard, nextPrice, rawDyn); err != nil {
-							log.Printf("market: update sell listing pricing %s: %v", l.Shard, err)
-						}
-					}
-					break
-				}
-			}
-		}
-		if dRec, gErr := e.mem.DB().GetDeal(dealID); gErr == nil && len(dRec.DealReceiptJSON) > 0 {
-			var dr DealReceipt
-			if json.Unmarshal(dRec.DealReceiptJSON, &dr) == nil && dr.DealID != "" && dr.BuyerPub != "" {
-				bScores := reputation.EvaluateBuyerCollaboration(reputation.SellerEvalInput{
-					BuyerPub:          dr.BuyerPub,
-					OntologyID:        in.Want.OntologyID,
-					HasPinnedOntology: in.Want.OntologyID != "",
-					CleanFirstPay:     true,
-				})
-				if _, err := e.EmitPostDealAttestation(ctx, reputation.RoleSellerRatesBuyer, dr, in.Want.OntologyID, bScores, in.Want.Domains); err != nil {
-					log.Printf("market: emit seller post-deal attestation %s: %v", dealID, err)
-				}
-			}
-		}
+		e.updateSellerDynamicPricingOnSale(in.Shard, in.Want.OntologyID, now)
+		e.emitSellerPostDealAttestation(ctx, dealID, in.Want)
 	}
 	if err := e.persistDealRecordChecked(store.DealRecord{
 		DealID:      dealID,
@@ -301,6 +288,50 @@ func (a *workflowActivities) SellerSettle(ctx context.Context, offerID, dealID s
 		return 0, err
 	}
 	return now, nil
+}
+
+func (e *Engine) updateSellerDynamicPricingOnSale(shard, ontologyID string, now int64) {
+	listings, lErr := e.mem.DB().ListSellListings()
+	if lErr != nil {
+		return
+	}
+	for _, l := range listings {
+		if l.Shard != shard || len(l.DynamicPricingJSON) == 0 {
+			continue
+		}
+		dp := ParseDynamicPriceState(l.DynamicPricingJSON, l.PriceSats)
+		var sellerComp int64 = 7500
+		if r6, rErr := e.mem.DB().GetReputation6D(e.salePubHex(), reputation.NormalizeOntologyID(ontologyID)); rErr == nil && r6.CompositeBP > 0 {
+			sellerComp = r6.CompositeBP
+		}
+		nextPrice := dp.OnDemandHit(l.PriceSats, sellerComp, now)
+		if rawDyn, mErr := json.Marshal(dp); mErr == nil {
+			if err := e.mem.DB().UpdateSellListingPricing(l.Shard, nextPrice, rawDyn); err != nil {
+				log.Printf("market: update sell listing pricing %s: %v", l.Shard, err)
+			}
+		}
+		return
+	}
+}
+
+func (e *Engine) emitSellerPostDealAttestation(ctx context.Context, dealID string, want bstack.WantAd) {
+	dRec, gErr := e.mem.DB().GetDeal(dealID)
+	if gErr != nil || len(dRec.DealReceiptJSON) == 0 {
+		return
+	}
+	var dr DealReceipt
+	if json.Unmarshal(dRec.DealReceiptJSON, &dr) != nil || dr.DealID == "" || dr.BuyerPub == "" {
+		return
+	}
+	bScores := reputation.EvaluateBuyerCollaboration(reputation.SellerEvalInput{
+		BuyerPub:          dr.BuyerPub,
+		OntologyID:        want.OntologyID,
+		HasPinnedOntology: want.OntologyID != "",
+		CleanFirstPay:     true,
+	})
+	if _, err := e.EmitPostDealAttestation(ctx, reputation.RoleSellerRatesBuyer, dr, want.OntologyID, bScores, want.Domains); err != nil {
+		log.Printf("market: emit seller post-deal attestation %s: %v", dealID, err)
+	}
 }
 
 // PrepareDirectSale creates a signed BRC-369 keyed DisclosureSale offer for (shard, seq),

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -305,7 +306,6 @@ func (a *App) handleRepoMerge(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleRepoRevert(w http.ResponseWriter, r *http.Request) {
-	repo := strings.TrimSpace(r.PathValue("repo"))
 	var in struct {
 		Branch     string `json:"branch,omitempty"`
 		Commit     string `json:"commit"`
@@ -315,31 +315,10 @@ func (a *App) handleRepoRevert(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	cc := CallerContextFor(r.Context(), policy.Principal{})
-	var principalPtr *policy.Principal
-	if cc.FromHTTP {
-		p := cc.Principal
-		principalPtr = &p
-		if !cc.IsOperator && in.AutoAnchor {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "operator token required for autoAnchor"})
-			return
-		}
-	}
-	res, err := a.mem.RevertCommit(r.Context(), repo, in.Branch, in.Commit, in.AutoAnchor, principalPtr)
-	if err != nil {
-		if errors.Is(err, memory.ErrMergeConflict) && res != nil {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "conflicts": res.Conflicts})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	a.BroadcastDashboardEvent("remember")
-	writeJSON(w, http.StatusOK, res)
+	a.execRepoCommitTransform(w, r, in.Branch, in.Commit, in.AutoAnchor, a.mem.RevertCommit)
 }
 
 func (a *App) handleRepoCherryPick(w http.ResponseWriter, r *http.Request) {
-	repo := strings.TrimSpace(r.PathValue("repo"))
 	var in struct {
 		TargetBranch string `json:"targetBranch,omitempty"`
 		Commit       string `json:"commit"`
@@ -349,17 +328,28 @@ func (a *App) handleRepoCherryPick(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	a.execRepoCommitTransform(w, r, in.TargetBranch, in.Commit, in.AutoAnchor, a.mem.CherryPickCommit)
+}
+
+func (a *App) execRepoCommitTransform(
+	w http.ResponseWriter,
+	r *http.Request,
+	branch, commit string,
+	autoAnchor bool,
+	fn func(context.Context, string, string, string, bool, *policy.Principal) (*memory.MergeBranchResult, error),
+) {
+	repo := strings.TrimSpace(r.PathValue("repo"))
 	cc := CallerContextFor(r.Context(), policy.Principal{})
 	var principalPtr *policy.Principal
 	if cc.FromHTTP {
 		p := cc.Principal
 		principalPtr = &p
-		if !cc.IsOperator && in.AutoAnchor {
+		if !cc.IsOperator && autoAnchor {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "operator token required for autoAnchor"})
 			return
 		}
 	}
-	res, err := a.mem.CherryPickCommit(r.Context(), repo, in.TargetBranch, in.Commit, in.AutoAnchor, principalPtr)
+	res, err := fn(r.Context(), repo, branch, commit, autoAnchor, principalPtr)
 	if err != nil {
 		if errors.Is(err, memory.ErrMergeConflict) && res != nil {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "conflicts": res.Conflicts})
@@ -405,7 +395,7 @@ func (a *App) handleRepoFork(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleRepoListTags(w http.ResponseWriter, r *http.Request) {
 	repo := strings.TrimSpace(r.PathValue("repo"))
 	cc := CallerContextFor(r.Context(), policy.Principal{})
-	tags, err := a.mem.ListTagsAuthorized(repo, cc.Principal)
+	tags, err := a.mem.ListTagsAuthorized(repo, cc.Principal) //nolint:contextcheck // memory.Service.ListTagsAuthorized has no context parameter
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return

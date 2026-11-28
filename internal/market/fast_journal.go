@@ -379,38 +379,52 @@ func DecodePurchaseResponseCBOR(raw []byte) (*PurchaseResponse, error) {
 	if pbRaw, bErr := core.CBORBytes(m, 12); bErr != nil {
 		return nil, bErr
 	} else if len(pbRaw) > 0 {
-		if pbRaw[0] == '{' {
-			var pb contracts.ProofBundle
-			if uErr := json.Unmarshal(pbRaw, &pb); uErr != nil {
-				return nil, fmt.Errorf("market: decode purchase response json proofBundle: %w", uErr)
-			}
-			resp.ProofBundle = &pb
-		} else {
-			pb, pErr := decodeProofBundleCBOR(pbRaw)
-			if pErr != nil {
-				return nil, fmt.Errorf("market: decode purchase response cbor proofBundle: %w", pErr)
-			}
-			resp.ProofBundle = pb
+		pb, pErr := decodePurchaseProofBundleRaw(pbRaw)
+		if pErr != nil {
+			return nil, pErr
 		}
+		resp.ProofBundle = pb
 	}
 	if drRaw, bErr := core.CBORBytes(m, 13); bErr != nil {
 		return nil, bErr
 	} else if len(drRaw) > 0 {
-		if drRaw[0] == '{' {
-			var dr DealReceipt
-			if uErr := json.Unmarshal(drRaw, &dr); uErr != nil {
-				return nil, fmt.Errorf("market: decode purchase response json dealReceipt: %w", uErr)
-			}
-			resp.DealReceipt = &dr
-		} else {
-			dr, dErr := DecodeDealReceiptCBOR(drRaw)
-			if dErr != nil {
-				return nil, fmt.Errorf("market: decode purchase response cbor dealReceipt: %w", dErr)
-			}
-			resp.DealReceipt = dr
+		dr, dErr := decodePurchaseDealReceiptRaw(drRaw)
+		if dErr != nil {
+			return nil, dErr
 		}
+		resp.DealReceipt = dr
 	}
 	return resp, nil
+}
+
+func decodePurchaseProofBundleRaw(pbRaw []byte) (*contracts.ProofBundle, error) {
+	if pbRaw[0] == '{' {
+		var pb contracts.ProofBundle
+		if uErr := json.Unmarshal(pbRaw, &pb); uErr != nil {
+			return nil, fmt.Errorf("market: decode purchase response json proofBundle: %w", uErr)
+		}
+		return &pb, nil
+	}
+	pb, pErr := decodeProofBundleCBOR(pbRaw)
+	if pErr != nil {
+		return nil, fmt.Errorf("market: decode purchase response cbor proofBundle: %w", pErr)
+	}
+	return pb, nil
+}
+
+func decodePurchaseDealReceiptRaw(drRaw []byte) (*DealReceipt, error) {
+	if drRaw[0] == '{' {
+		var dr DealReceipt
+		if uErr := json.Unmarshal(drRaw, &dr); uErr != nil {
+			return nil, fmt.Errorf("market: decode purchase response json dealReceipt: %w", uErr)
+		}
+		return &dr, nil
+	}
+	dr, dErr := DecodeDealReceiptCBOR(drRaw)
+	if dErr != nil {
+		return nil, fmt.Errorf("market: decode purchase response cbor dealReceipt: %w", dErr)
+	}
+	return dr, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -631,22 +645,24 @@ func (j *FastMarketJournal) ReleaseSpendReservation(opID string, attempt int) {
 	}
 	key := fmt.Sprintf("%s:%d", opID, attempt)
 	j.spendMu.Lock()
+	defer j.spendMu.Unlock()
 	day := j.spendDay
-	if amt, ok := j.spendReserved[key]; ok {
-		delete(j.spendReserved, key)
-		if j.spendToday >= amt {
-			j.spendToday -= amt
-		} else {
-			j.spendToday = 0
-		}
-		if j.db != nil && day != "" {
-			walKey := append(spendWALPrefix(day), []byte(key)...)
-			if err := j.db.Delete(walKey); err != nil {
-				log.Printf("fastjournal: delete spend WAL key %s: %v", key, err)
-			}
+	amt, ok := j.spendReserved[key]
+	if !ok {
+		return
+	}
+	delete(j.spendReserved, key)
+	if j.spendToday >= amt {
+		j.spendToday -= amt
+	} else {
+		j.spendToday = 0
+	}
+	if j.db != nil && day != "" {
+		walKey := append(spendWALPrefix(day), []byte(key)...)
+		if err := j.db.Delete(walKey); err != nil {
+			log.Printf("fastjournal: delete spend WAL key %s: %v", key, err)
 		}
 	}
-	j.spendMu.Unlock()
 }
 
 // Close stops the async commit worker (draining queued jobs cleanly) and closes Pebble if owned.
@@ -687,55 +703,60 @@ func (j *FastMarketJournal) runAsyncCommitWorker() {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	var pending []asyncBuyerCommitJob
-	flushBatch := func(limit int) {
-		if len(pending) == 0 || j.mem == nil || j.mem.DB() == nil {
-			pending = pending[:0]
-			return
-		}
-		n := len(pending)
-		if limit > 0 && n > limit {
-			n = limit
-		}
-		recs := make([]store.DealRecord, 0, n)
-		for i := 0; i < n; i++ {
-			if pending[i].dealRec.DealID != "" {
-				recs = append(recs, pending[i].dealRec)
-			}
-		}
-		if len(recs) > 0 {
-			if err := j.mem.DB().ProjectSettledDealsBatch(recs); err != nil {
-				log.Printf("fastjournal: project settled deals batch (%d): %v", len(recs), err)
-			}
-		}
-		for i := 0; i < n; i++ {
-			if pending[i].sellerPub != "" && pending[i].priceSats > 0 {
-				if err := j.mem.DB().RecordReputation(pending[i].sellerPub, true, pending[i].priceSats); err != nil {
-					log.Printf("fastjournal: record reputation %s: %v", pending[i].sellerPub, err)
-				}
-			}
-		}
-		pending = append(pending[:0], pending[n:]...)
-	}
 	for {
 		select {
 		case <-j.stopCh:
-			for {
-				select {
-				case job := <-j.commitCh:
-					pending = append(pending, job)
-				default:
-					flushBatch(256)
-					return
-				}
-			}
+			pending = j.drainCommitQueue(pending)
+			j.flushAsyncCommitBatch(pending, 256)
+			return
 		case job := <-j.commitCh:
 			if len(pending) < 4096 {
 				pending = append(pending, job)
 			}
 		case <-ticker.C:
-			flushBatch(256)
+			pending = j.flushAsyncCommitBatch(pending, 256)
 		}
 	}
+}
+
+func (j *FastMarketJournal) drainCommitQueue(pending []asyncBuyerCommitJob) []asyncBuyerCommitJob {
+	for {
+		select {
+		case job := <-j.commitCh:
+			pending = append(pending, job)
+		default:
+			return pending
+		}
+	}
+}
+
+func (j *FastMarketJournal) flushAsyncCommitBatch(pending []asyncBuyerCommitJob, limit int) []asyncBuyerCommitJob {
+	if len(pending) == 0 || j.mem == nil || j.mem.DB() == nil {
+		return pending[:0]
+	}
+	n := len(pending)
+	if limit > 0 && n > limit {
+		n = limit
+	}
+	recs := make([]store.DealRecord, 0, n)
+	for i := 0; i < n; i++ {
+		if pending[i].dealRec.DealID != "" {
+			recs = append(recs, pending[i].dealRec)
+		}
+	}
+	if len(recs) > 0 {
+		if err := j.mem.DB().ProjectSettledDealsBatch(recs); err != nil {
+			log.Printf("fastjournal: project settled deals batch (%d): %v", len(recs), err)
+		}
+	}
+	for i := 0; i < n; i++ {
+		if pending[i].sellerPub != "" && pending[i].priceSats > 0 {
+			if err := j.mem.DB().RecordReputation(pending[i].sellerPub, true, pending[i].priceSats); err != nil {
+				log.Printf("fastjournal: record reputation %s: %v", pending[i].sellerPub, err)
+			}
+		}
+	}
+	return append(pending[:0], pending[n:]...)
 }
 
 func journalStripeIdx(key string) int {

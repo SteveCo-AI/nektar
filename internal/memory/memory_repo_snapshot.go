@@ -60,6 +60,69 @@ type preparedFileSnapshot struct {
 	gitMeta      *memrepo.GitCommitMeta
 }
 
+func (s *Service) buildSnapshotFileEntry(
+	ctx context.Context,
+	repo, normP string,
+	raw []byte,
+	existing map[string]memrepo.TreeEntry,
+	opts *commitSnapshotOpts,
+) (*memrepo.BlobObject, memrepo.TreeEntry, error) {
+	prev, hasPrev := existing[normP]
+	if hasPrev && prev.Encrypted && s.lattice != nil {
+		sum := sha256.Sum256(raw)
+		sumHex := hex.EncodeToString(sum[:])
+		if opts != nil && len(opts.ExistingByContent) > 0 {
+			if exact, ok := opts.ExistingByContent[normP+"\x00"+sumHex]; ok && exact.BlobHash != "" {
+				return nil, exact, nil
+			}
+		}
+		if prev.ContentSHA256 != "" && strings.EqualFold(prev.ContentSHA256, sumHex) && prev.BlobHash != "" {
+			return nil, prev, nil
+		}
+		cls := prev.Class
+		if cls == "" {
+			cls = "general"
+		}
+		env, ck, sErr := s.lattice.SealFragment(ctx, repo, prev.Level, cls, sum, raw)
+		core.Zero32Array(&ck)
+		if sErr != nil {
+			return nil, memrepo.TreeEntry{}, fmt.Errorf("memory: re-seal merged file %q: %w", normP, sErr)
+		}
+		km, _ := json.Marshal(env)
+		b, err := memrepo.BuildEncryptedBlobWithMeta(normP, "", int64(len(raw)), sumHex, "", "", 0, env.Epoch, km, prev.Level, cls)
+		if err != nil {
+			return nil, memrepo.TreeEntry{}, err
+		}
+		return b, treeEntryFromBlob(b), nil
+	}
+	lvl := 0
+	cls := ""
+	if hasPrev {
+		lvl = prev.Level
+		cls = prev.Class
+	}
+	b, _, err := memrepo.BuildBlobWithMeta(s.objects, normP, "", raw, len(raw) > memrepo.InlineBlobMaxBytes, lvl, cls)
+	if err != nil {
+		return nil, memrepo.TreeEntry{}, err
+	}
+	return b, treeEntryFromBlob(b), nil
+}
+
+func treeEntryFromBlob(b *memrepo.BlobObject) memrepo.TreeEntry {
+	return memrepo.TreeEntry{
+		Mode:          "100644",
+		Path:          b.Path,
+		BlobHash:      b.BlobHash,
+		MediaType:     b.MediaType,
+		Size:          b.Size,
+		ContentSHA256: b.ContentSHA256,
+		ChirpURL:      b.ChirpURL,
+		Encrypted:     b.Encrypted,
+		Level:         b.Level,
+		Class:         b.Class,
+	}
+}
+
 func (s *Service) prepareFileSnapshot(
 	ctx context.Context,
 	repo string,
@@ -97,60 +160,14 @@ func (s *Service) prepareFileSnapshot(
 		if _, isPreserved := entriesByPath[normP]; isPreserved {
 			continue
 		}
-		prev, hasPrev := existing[normP]
-		var b *memrepo.BlobObject
-		if hasPrev && prev.Encrypted && s.lattice != nil {
-			sum := sha256.Sum256(raw)
-			sumHex := hex.EncodeToString(sum[:])
-			if opts != nil && len(opts.ExistingByContent) > 0 {
-				if exact, ok := opts.ExistingByContent[normP+"\x00"+sumHex]; ok && exact.BlobHash != "" {
-					entriesByPath[normP] = exact
-					continue
-				}
-			}
-			if prev.ContentSHA256 != "" && strings.EqualFold(prev.ContentSHA256, sumHex) && prev.BlobHash != "" {
-				entriesByPath[normP] = prev
-				continue
-			}
-			cls := prev.Class
-			if cls == "" {
-				cls = "general"
-			}
-			env, ck, sErr := s.lattice.SealFragment(ctx, repo, prev.Level, cls, sum, raw)
-			core.Zero32Array(&ck)
-			if sErr != nil {
-				return nil, fmt.Errorf("memory: re-seal merged file %q: %w", normP, sErr)
-			}
-			km, _ := json.Marshal(env)
-			b, err = memrepo.BuildEncryptedBlobWithMeta(normP, "", int64(len(raw)), hex.EncodeToString(sum[:]), "", "", 0, env.Epoch, km, prev.Level, cls)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			lvl := 0
-			cls := ""
-			if hasPrev {
-				lvl = prev.Level
-				cls = prev.Class
-			}
-			b, _, err = memrepo.BuildBlobWithMeta(s.objects, normP, "", raw, len(raw) > memrepo.InlineBlobMaxBytes, lvl, cls)
-			if err != nil {
-				return nil, err
-			}
+		b, entry, bErr := s.buildSnapshotFileEntry(ctx, repo, normP, raw, existing, opts)
+		if bErr != nil {
+			return nil, bErr
 		}
-		blobsToSave = append(blobsToSave, b)
-		entriesByPath[normP] = memrepo.TreeEntry{
-			Mode:          "100644",
-			Path:          b.Path,
-			BlobHash:      b.BlobHash,
-			MediaType:     b.MediaType,
-			Size:          b.Size,
-			ContentSHA256: b.ContentSHA256,
-			ChirpURL:      b.ChirpURL,
-			Encrypted:     b.Encrypted,
-			Level:         b.Level,
-			Class:         b.Class,
+		if b != nil {
+			blobsToSave = append(blobsToSave, b)
 		}
+		entriesByPath[normP] = entry
 	}
 
 	entries := make([]memrepo.TreeEntry, 0, len(entriesByPath))
@@ -186,7 +203,15 @@ func (s *Service) prepareFileSnapshot(
 	hdp := core.ComputeHDPV2(payload, prov)
 	hdpHex := core.ToHex(hdp)
 	sum := sha256.Sum256(payload)
-	mpe, mErr := buildCommittedFragmentMPE(repo, hdpHex, prov, 0, class, "", "text/plain", "", hex.EncodeToString(sum[:]))
+	mpe, mErr := buildCommittedFragmentMPE(fragmentMPESpec{
+		shard:       repo,
+		hdpHex:      hdpHex,
+		prov:        prov,
+		level:       0,
+		class:       class,
+		mediaType:   "text/plain",
+		dataHashHex: hex.EncodeToString(sum[:]),
+	})
 	if mErr != nil || mpe == nil {
 		return nil, fmt.Errorf("memory: build commit fragment MPE: %w", mErr)
 	}
@@ -216,8 +241,89 @@ func (s *Service) prepareFileSnapshot(
 	}, nil
 }
 
+func persistSnapshotObjectsTx(rtx *store.RepoTx, prep *preparedFileSnapshot) error {
+	for _, b := range prep.blobsToSave {
+		bRaw, mErr := memrepo.EncodeBlobObjectCBOR(*b)
+		if mErr != nil {
+			return mErr
+		}
+		if err := rtx.PutMemObject(b.BlobHash, "blob", bRaw, prep.now); err != nil {
+			return err
+		}
+	}
+	for _, bt := range prep.bucketTrees {
+		btRaw, mErr := memrepo.EncodeTreeObjectCBOR(bt)
+		if mErr != nil {
+			return mErr
+		}
+		if err := rtx.PutMemObject(bt.TreeHash, "tree", btRaw, prep.now); err != nil {
+			return err
+		}
+	}
+	return rtx.PutMemObject(prep.rootTree.TreeHash, "tree", prep.treeRaw, prep.now)
+}
+
+func buildStepTransition(
+	shard string,
+	nextTrSeq int64,
+	prevQBytes, inputDigest []byte,
+	commitHash, treeHash, policyHash, ontologyHash string,
+	now int64,
+) (store.TransitionRow, []byte, error) {
+	commitHashBytes, _ := hex.DecodeString(commitHash)
+	treeHashBytes, _ := hex.DecodeString(treeHash)
+	var polBytes, ontBytes []byte
+	if policyHash != "" {
+		polBytes, _ = hex.DecodeString(policyHash)
+	}
+	if ontologyHash != "" {
+		ontBytes, _ = hex.DecodeString(ontologyHash)
+	}
+	nextQBytes, qnErr := core.NextStepStateQ(prevQBytes, inputDigest, commitHashBytes, treeHashBytes, polBytes, ontBytes, now)
+	if qnErr != nil {
+		return store.TransitionRow{}, nil, fmt.Errorf("memory: compute commit stateQ: %w", qnErr)
+	}
+	trRec := core.TransitionRecord{
+		Version:      1,
+		Shard:        shard,
+		Seq:          nextTrSeq,
+		PrevStateQ:   prevQBytes,
+		InputDigest:  inputDigest,
+		NextStateQ:   nextQBytes,
+		CommitHash:   commitHashBytes,
+		TreeHash:     treeHashBytes,
+		PolicyHash:   polBytes,
+		OntologyHash: ontBytes,
+		Timestamp:    now,
+	}
+	trHashBytes, trErr := core.ComputeTransitionHash(trRec)
+	if trErr != nil {
+		return store.TransitionRow{}, nil, fmt.Errorf("memory: compute commit transition hash: %w", trErr)
+	}
+	trRec.Hash = trHashBytes
+	trCBOR, trErr := core.EncodeTransitionCBOR(trRec)
+	if trErr != nil {
+		return store.TransitionRow{}, nil, fmt.Errorf("memory: encode commit transition CBOR: %w", trErr)
+	}
+	return store.TransitionRow{
+		Shard:        shard,
+		Seq:          nextTrSeq,
+		Hash:         core.ToHex(trHashBytes),
+		PrevQ:        core.ToHex(prevQBytes),
+		NextQ:        core.ToHex(nextQBytes),
+		CommitHash:   commitHash,
+		TreeHash:     treeHash,
+		PolicyHash:   policyHash,
+		OntologyHash: ontologyHash,
+		BodyCBOR:     trCBOR,
+		CreatedAt:    now,
+	}, trHashBytes, nil
+}
+
 // commitFileSnapshotTx persists a prepared tree snapshot, CommitObject, Branch CAS, TransitionRecord,
 // and L1-MPE FragmentRecord inside an already-open RepoTx (enabling atomic multi-step import+merge).
+//
+//nolint:revive // internal transactional helper with tightly coupled repo snapshot fields
 func (s *Service) commitFileSnapshotTx(
 	ctx context.Context,
 	rtx *store.RepoTx,
@@ -227,25 +333,7 @@ func (s *Service) commitFileSnapshotTx(
 	genPub, genID string,
 	opts *commitSnapshotOpts,
 ) (memrepo.CommitObject, error) {
-	for _, b := range prep.blobsToSave {
-		bRaw, mErr := memrepo.EncodeBlobObjectCBOR(*b)
-		if mErr != nil {
-			return memrepo.CommitObject{}, mErr
-		}
-		if err := rtx.PutMemObject(b.BlobHash, "blob", bRaw, prep.now); err != nil {
-			return memrepo.CommitObject{}, err
-		}
-	}
-	for _, bt := range prep.bucketTrees {
-		btRaw, mErr := memrepo.EncodeTreeObjectCBOR(bt)
-		if mErr != nil {
-			return memrepo.CommitObject{}, mErr
-		}
-		if err := rtx.PutMemObject(bt.TreeHash, "tree", btRaw, prep.now); err != nil {
-			return memrepo.CommitObject{}, err
-		}
-	}
-	if err := rtx.PutMemObject(prep.rootTree.TreeHash, "tree", prep.treeRaw, prep.now); err != nil {
+	if err := persistSnapshotObjectsTx(rtx, prep); err != nil {
 		return memrepo.CommitObject{}, err
 	}
 
@@ -273,10 +361,8 @@ func (s *Service) commitFileSnapshotTx(
 		return memrepo.CommitObject{}, qErr
 	}
 	prevQBytes := core.Zero32Bytes()
-	if prevQHex != "" {
-		if b, dErr := hex.DecodeString(prevQHex); dErr == nil && len(b) == 32 {
-			prevQBytes = b
-		}
+	if qb := decodeHex32(prevQHex); qb != nil {
+		prevQBytes = qb
 	}
 
 	finalized, err := memrepo.FinalizeCommit(memrepo.CommitObject{
@@ -301,43 +387,14 @@ func (s *Service) commitFileSnapshotTx(
 		return memrepo.CommitObject{}, err
 	}
 
+	trRow, trHashBytes, trErr := buildStepTransition(
+		repo, nextTrSeq, prevQBytes, prep.hdp,
+		finalized.CommitHash, prep.rootTree.TreeHash, prep.policyHash, prep.ontologyHash, prep.now,
+	)
+	if trErr != nil {
+		return memrepo.CommitObject{}, trErr
+	}
 	commitHashBytes, _ := hex.DecodeString(finalized.CommitHash)
-	treeHashBytes, _ := hex.DecodeString(prep.rootTree.TreeHash)
-	var polBytes, ontBytes []byte
-	if prep.policyHash != "" {
-		polBytes, _ = hex.DecodeString(prep.policyHash)
-	}
-	if prep.ontologyHash != "" {
-		ontBytes, _ = hex.DecodeString(prep.ontologyHash)
-	}
-	nextQBytes, qnErr := core.NextStepStateQ(prevQBytes, prep.hdp, commitHashBytes, treeHashBytes, polBytes, ontBytes, prep.now)
-	if qnErr != nil {
-		return memrepo.CommitObject{}, fmt.Errorf("memory: compute commit stateQ: %w", qnErr)
-	}
-	trRec := core.TransitionRecord{
-		Version:      1,
-		Shard:        repo,
-		Seq:          nextTrSeq,
-		PrevStateQ:   prevQBytes,
-		InputDigest:  prep.hdp,
-		NextStateQ:   nextQBytes,
-		CommitHash:   commitHashBytes,
-		TreeHash:     treeHashBytes,
-		PolicyHash:   polBytes,
-		OntologyHash: ontBytes,
-		Timestamp:    prep.now,
-	}
-	trHashBytes, trErr := core.ComputeTransitionHash(trRec)
-	if trErr != nil {
-		return memrepo.CommitObject{}, fmt.Errorf("memory: compute commit transition hash: %w", trErr)
-	}
-	trRec.Hash = trHashBytes
-	trCBOR, trErr := core.EncodeTransitionCBOR(trRec)
-	if trErr != nil {
-		return memrepo.CommitObject{}, fmt.Errorf("memory: encode commit transition CBOR: %w", trErr)
-	}
-	transitionHashHex := core.ToHex(trHashBytes)
-
 	leaf := core.ComputeLeaf(core.Fragment{
 		Data:           prep.payload,
 		Provenance:     prep.prov,
@@ -362,19 +419,7 @@ func (s *Service) commitFileSnapshotTx(
 	}, expectedHead); err != nil {
 		return memrepo.CommitObject{}, err
 	}
-	if err := rtx.SaveTransition(store.TransitionRow{
-		Shard:        repo,
-		Seq:          nextTrSeq,
-		Hash:         transitionHashHex,
-		PrevQ:        core.ToHex(prevQBytes),
-		NextQ:        core.ToHex(nextQBytes),
-		CommitHash:   finalized.CommitHash,
-		TreeHash:     prep.rootTree.TreeHash,
-		PolicyHash:   prep.policyHash,
-		OntologyHash: prep.ontologyHash,
-		BodyCBOR:     trCBOR,
-		CreatedAt:    prep.now,
-	}); err != nil {
+	if err := rtx.SaveTransition(trRow); err != nil {
 		return memrepo.CommitObject{}, err
 	}
 	if !skipSynthetic {
@@ -384,7 +429,7 @@ func (s *Service) commitFileSnapshotTx(
 			Leaf:           leafHex,
 			MPERoot:        prep.mpe.RootHex,
 			CommitHash:     finalized.CommitHash,
-			TransitionHash: transitionHashHex,
+			TransitionHash: trRow.Hash,
 			Data:           prep.payload,
 			Provenance:     prep.provBytes,
 			Level:          0,
@@ -400,68 +445,71 @@ func (s *Service) commitFileSnapshotTx(
 	return finalized, nil
 }
 
-// commitFileSnapshot atomically persists a full tree snapshot, records a signed L1-MPE canonical leaf
-// fragment record for anchoring, signs the CommitObject, updates the branch head, and optionally anchors.
+type commitSnapshotReq struct {
+	repo       string
+	branch     string
+	files      map[string][]byte
+	parents    []memrepo.ParentRef
+	message    string
+	class      string
+	autoAnchor bool
+	principal  *policy.Principal
+	opts       *commitSnapshotOpts
+}
 
-func (s *Service) commitFileSnapshotWithOpts(
-	ctx context.Context,
-	repo, branch string,
-	files map[string][]byte,
-	parents []memrepo.ParentRef,
-	message, class string,
-	autoAnchor bool,
-	principal *policy.Principal,
-	opts *commitSnapshotOpts,
-) (*memrepo.CommitObject, string, error) {
-	if err := s.authorizeRepoWrite(repo, repo+"#commit", class, principal); err != nil {
-		return nil, "", err
+// commitFileSnapshotWithOpts atomically persists a full tree snapshot, records a signed L1-MPE canonical leaf
+// fragment record for anchoring, signs the CommitObject, updates the branch head, and optionally anchors.
+func (s *Service) commitFileSnapshotWithOpts(ctx context.Context, req commitSnapshotReq) (*memrepo.CommitObject, error) {
+	if err := s.authorizeRepoWrite(req.repo, req.repo+"#commit", req.class, req.principal); err != nil {
+		return nil, err
 	}
-	prep, err := s.prepareFileSnapshot(ctx, repo, files, message, class, opts)
+	prep, err := s.prepareFileSnapshot(ctx, req.repo, req.files, req.message, req.class, req.opts)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	var genPub, genID string
-	if opts != nil && opts.GenesisPub != "" && opts.GenesisShardID != "" {
-		genPub, genID = opts.GenesisPub, opts.GenesisShardID
-	} else if br, bErr := s.db.GetMemBranch(repo, "main"); bErr == nil && br.GenesisPub != "" && br.GenesisShardID != "" {
-		genPub, genID = br.GenesisPub, br.GenesisShardID
-	} else {
-		anchors, _ := s.db.ListAnchors(repo)
-		genPub, genID, _ = s.resolveRepoGenesis(ctx, repo, anchors)
+	switch {
+	case req.opts != nil && req.opts.GenesisPub != "" && req.opts.GenesisShardID != "":
+		genPub, genID = req.opts.GenesisPub, req.opts.GenesisShardID
+	default:
+		if br, bErr := s.db.GetMemBranch(req.repo, "main"); bErr == nil && br.GenesisPub != "" && br.GenesisShardID != "" {
+			genPub, genID = br.GenesisPub, br.GenesisShardID
+		} else {
+			anchors, _ := s.db.ListAnchors(req.repo)
+			genPub, genID, _ = s.resolveRepoGenesis(ctx, req.repo, anchors)
+		}
 	}
 
-	callerHoldsLock := opts != nil && opts.CallerHoldsLock
+	callerHoldsLock := req.opts != nil && req.opts.CallerHoldsLock
 	var unlockShard func()
 	if !callerHoldsLock {
-		unlockShard = s.lockShard(repo)
+		unlockShard = s.lockShard(req.repo)
 	}
 	var c memrepo.CommitObject
 	txErr := s.db.RunRepoTx(func(rtx *store.RepoTx) error {
 		var cErr error
-		c, cErr = s.commitFileSnapshotTx(ctx, rtx, repo, branch, parents, prep, genPub, genID, opts)
+		c, cErr = s.commitFileSnapshotTx(ctx, rtx, req.repo, req.branch, req.parents, prep, genPub, genID, req.opts)
 		return cErr
 	})
 	if unlockShard != nil {
 		unlockShard()
 	}
 	if txErr != nil {
-		return nil, "", txErr
+		return nil, txErr
 	}
 
-	var anchorTxID string
-	if autoAnchor {
-		batch, aErr := s.AnchorShard(ctx, repo)
+	if req.autoAnchor {
+		batch, aErr := s.AnchorShard(ctx, req.repo)
 		if aErr != nil {
-			return &c, "", aErr
+			return &c, aErr
 		}
 		if batch != nil {
-			anchorTxID = batch.TxID
 			c.AnchorTxID = batch.TxID
 			c.AnchorN = batch.N
 		}
 	} else {
-		s.notifyRemember(repo)
+		s.notifyRemember(req.repo)
 	}
-	return &c, anchorTxID, nil
+	return &c, nil
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -80,113 +81,157 @@ func cmdHubLifecycle(sub string, args []string) error {
 		return fmt.Errorf("no hub found in %s — start one with `nektar hub up`", dir)
 	}
 	isNative := composeErr != nil && nativeErr == nil
-	hubDataDir := filepath.Join(dir, "data")
-	hubLogPath := filepath.Join(dir, "hub.log")
 	if isNative {
-		switch sub {
-		case "down":
-			stopped := false
-			if info, ok := server.DetectLiveDaemon(hubDataDir); ok && info != nil && info.PID > 0 {
-				terminatePIDGracefully(info.PID)
-				stopped = true
-			}
-			for _, pidFile := range []string{"hub.pid", "tunnel.pid"} {
-				pPath := filepath.Join(dir, pidFile)
-				if raw, rErr := os.ReadFile(pPath); rErr == nil {
-					if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid > 0 {
-						terminatePIDGracefully(pid)
-						stopped = true
-					}
-					_ = os.Remove(pPath)
-				}
-			}
-			if _, sErr := exec.LookPath("systemctl"); sErr == nil {
-				_ = exec.Command("systemctl", "stop", "nektar-hub").Run()
-			}
-			if stopped {
-				fmt.Printf("Stopped native nektar hub in %s\n", dir)
-			} else {
-				fmt.Printf("No running native hub process found in %s\n", dir)
-			}
-			return nil
-		case "logs":
-			if raw, rErr := os.ReadFile(hubLogPath); rErr == nil && len(raw) > 0 {
-				if len(raw) > 16384 {
-					raw = raw[len(raw)-16384:]
-				}
-				fmt.Print(string(raw))
-				return nil
-			}
-			if _, sErr := exec.LookPath("journalctl"); sErr == nil {
-				cmd := exec.Command("journalctl", "-u", "nektar-hub", "-f")
-				cmd.Stdout = os.Stdout
-				cmd.Stderr = os.Stderr
-				return cmd.Run()
-			}
-			return fmt.Errorf("no hub log found at %s", hubLogPath)
-		case "status":
-			if info, ok := server.DetectLiveDaemon(hubDataDir); ok && info != nil {
-				fmt.Printf("native hub : UP (pid=%d · %s · url=%s)\n", info.PID, info.Network, info.URL)
-			} else {
-				fmt.Printf("native hub : STOPPED (start with `nektar hub up --dir %q`)\n", dir)
-			}
+		done, err := runNativeHubLifecycle(sub, dir)
+		if err != nil || done {
+			return err
 		}
 	} else {
-		var cmd *exec.Cmd
-		switch sub {
-		case "down":
-			cmd = exec.Command("docker", "compose", "-f", compose, "down")
-		case "logs":
-			cmd = exec.Command("docker", "compose", "-f", compose, "logs", "-f", "hub")
-		case "status":
-			cmd = exec.Command("docker", "compose", "-f", compose, "ps")
-		}
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		cmd.Stdin = os.Stdin
-		if err := cmd.Run(); err != nil {
+		if err := runDockerHubLifecycle(sub, compose); err != nil {
 			return err
 		}
 	}
 	if sub == "status" {
-		fmt.Printf("\nhub dir : %s", dir)
-		if isNative {
-			fmt.Print(" (native systemd)")
+		printHubEarningsStatus(dir, isNative)
+	}
+	return nil
+}
+
+func runNativeHubLifecycle(sub, dir string) (bool, error) {
+	hubDataDir := filepath.Join(dir, "data")
+	hubLogPath := filepath.Join(dir, "hub.log")
+	ctx := context.Background()
+	switch sub {
+	case "down":
+		stopped := stopNativeHubProcesses(dir, hubDataDir)
+		if _, sErr := exec.LookPath("systemctl"); sErr == nil {
+			_ = exec.CommandContext(ctx, "systemctl", "stop", "nektar-hub").Run()
 		}
-		fmt.Println()
-		port := DefaultLocalPort
-		if raw, err := os.ReadFile(filepath.Join(dir, ".env")); err == nil {
-			for _, ln := range strings.Split(string(raw), "\n") {
-				if k, v, ok := strings.Cut(strings.TrimSpace(ln), "="); ok && k == "NEKTAR_HTTP_PORT" && strings.TrimSpace(v) != "" {
-					if _, pErr := strconv.Atoi(strings.TrimSpace(v)); pErr == nil {
-						port = strings.TrimSpace(v)
-					}
-				}
+		if stopped {
+			fmt.Printf("Stopped native nektar hub in %s\n", dir)
+		} else {
+			fmt.Printf("No running native hub process found in %s\n", dir)
+		}
+		return true, nil
+	case "logs":
+		if raw, rErr := os.ReadFile(hubLogPath); rErr == nil && len(raw) > 0 {
+			if len(raw) > 16384 {
+				raw = raw[len(raw)-16384:]
 			}
+			fmt.Print(string(raw))
+			return true, nil
 		}
-		hc := &http.Client{Timeout: 3 * time.Second}
-		for _, path := range []string{"/hub/v1/hub/earnings", "/v1/hub/earnings"} {
-			if resp, err := hc.Get("http://127.0.0.1:" + port + path); err == nil {
-				if resp.StatusCode == http.StatusOK {
-					var res struct {
-						Role     string                 `json:"role"`
-						Earnings hub.FeeEarningsSummary `json:"earnings"`
-					}
-					if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&res) == nil {
-						fmt.Printf("role    : %s\n", res.Role)
-						fmt.Printf("earned  : %d sats total (%d sats 24h, %d mined, %d unmined fast)\n",
-							res.Earnings.TotalEarnedSats, res.Earnings.Earned24hSats, res.Earnings.MinedEarnedSats, res.Earnings.UnminedFastSats)
-						fmt.Printf("egress  : %d events billed across %d account(s) (flagged payers: %d)\n",
-							res.Earnings.TotalEgressDelivered, res.Earnings.ActiveCreditAccounts, res.Earnings.FlaggedPayers)
-					}
-					resp.Body.Close()
-					break
-				}
-				resp.Body.Close()
+		if _, sErr := exec.LookPath("journalctl"); sErr == nil {
+			cmd := exec.CommandContext(ctx, "journalctl", "-u", "nektar-hub", "-f")
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			return true, cmd.Run()
+		}
+		return true, fmt.Errorf("no hub log found at %s", hubLogPath)
+	case "status":
+		if info, ok := server.DetectLiveDaemon(hubDataDir); ok && info != nil {
+			fmt.Printf("native hub : UP (pid=%d · %s · url=%s)\n", info.PID, info.Network, info.URL)
+		} else {
+			fmt.Printf("native hub : STOPPED (start with `nektar hub up --dir %q`)\n", dir)
+		}
+		return false, nil
+	default:
+		return false, nil
+	}
+}
+
+func stopNativeHubProcesses(dir, hubDataDir string) bool {
+	stopped := false
+	if info, ok := server.DetectLiveDaemon(hubDataDir); ok && info != nil && info.PID > 0 {
+		terminatePIDGracefully(info.PID)
+		stopped = true
+	}
+	for _, pidFile := range []string{"hub.pid", "tunnel.pid"} {
+		pPath := filepath.Join(dir, pidFile)
+		raw, rErr := os.ReadFile(pPath)
+		if rErr != nil {
+			continue
+		}
+		if pid, pErr := strconv.Atoi(strings.TrimSpace(string(raw))); pErr == nil && pid > 0 {
+			terminatePIDGracefully(pid)
+			stopped = true
+		}
+		_ = os.Remove(pPath)
+	}
+	return stopped
+}
+
+func runDockerHubLifecycle(sub, compose string) error {
+	ctx := context.Background()
+	var cmd *exec.Cmd
+	switch sub {
+	case "down":
+		cmd = exec.CommandContext(ctx, "docker", "compose", "-f", compose, "down")
+	case "logs":
+		cmd = exec.CommandContext(ctx, "docker", "compose", "-f", compose, "logs", "-f", "hub")
+	case "status":
+		cmd = exec.CommandContext(ctx, "docker", "compose", "-f", compose, "ps")
+	default:
+		return nil
+	}
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.Stdin = os.Stdin
+	return cmd.Run()
+}
+
+func readHubEnvPort(dir string) string {
+	raw, err := os.ReadFile(filepath.Join(dir, ".env"))
+	if err != nil {
+		return DefaultLocalPort
+	}
+	for _, ln := range strings.Split(string(raw), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(ln), "=")
+		v = strings.TrimSpace(v)
+		if ok && k == "NEKTAR_HTTP_PORT" && v != "" {
+			if _, pErr := strconv.Atoi(v); pErr == nil {
+				return v
 			}
 		}
 	}
-	return nil
+	return DefaultLocalPort
+}
+
+func printHubEarningsStatus(dir string, isNative bool) {
+	fmt.Printf("\nhub dir : %s", dir)
+	if isNative {
+		fmt.Print(" (native systemd)")
+	}
+	fmt.Println()
+	port := readHubEnvPort(dir)
+	hc := &http.Client{Timeout: 3 * time.Second}
+	for _, path := range []string{"/hub/v1/hub/earnings", "/v1/hub/earnings"} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1:"+port+path, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			continue
+		}
+		var res struct {
+			Role     string                 `json:"role"`
+			Earnings hub.FeeEarningsSummary `json:"earnings"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&res) == nil {
+			fmt.Printf("role    : %s\n", res.Role)
+			fmt.Printf("earned  : %d sats total (%d sats 24h, %d mined, %d unmined fast)\n",
+				res.Earnings.TotalEarnedSats, res.Earnings.Earned24hSats, res.Earnings.MinedEarnedSats, res.Earnings.UnminedFastSats)
+			fmt.Printf("egress  : %d events billed across %d account(s) (flagged payers: %d)\n",
+				res.Earnings.TotalEgressDelivered, res.Earnings.ActiveCreditAccounts, res.Earnings.FlaggedPayers)
+		}
+		resp.Body.Close()
+		break
+	}
 }
 
 func cmdHubTemplate(args []string) error {
@@ -214,7 +259,11 @@ func cmdHubTemplate(args []string) error {
 			return nil
 		}
 	}
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(hubRawBase + "/templates/" + filepath.ToSlash(rel))
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, hubRawBase+"/templates/"+filepath.ToSlash(rel), nil)
+	if err != nil {
+		return err
+	}
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
 	if err != nil {
 		return err
 	}

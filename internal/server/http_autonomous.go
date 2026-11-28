@@ -46,7 +46,7 @@ func (a *App) handleDistillRun(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleReputationGet(w http.ResponseWriter, r *http.Request) {
 	ontID := strings.TrimSpace(r.URL.Query().Get("ontologyId"))
-	writeJSON(w, http.StatusOK, a.buildReputationPayload(ontID))
+	writeJSON(w, http.StatusOK, a.buildReputationPayload(ontID)) //nolint:contextcheck // reputation store/broker calls have no context parameter
 }
 
 func (a *App) handleReputationRate(w http.ResponseWriter, r *http.Request) {
@@ -70,7 +70,7 @@ func (a *App) handleReputationRate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "dealId is required"})
 		return
 	}
-	dRec, err := a.mem.DB().GetDeal(strings.TrimSpace(in.DealID))
+	dRec, err := a.mem.DB().GetDeal(strings.TrimSpace(in.DealID)) //nolint:contextcheck // store.DB.GetDeal has no context parameter
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "deal not found: " + err.Error()})
 		return
@@ -148,46 +148,52 @@ func (a *App) handleMicroEarnerToggle(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		_ = json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&in)
 	}
-	var st market.MicroEarnerState
-	if in.Enabled != nil {
-		if rc := a.workflowClient(); rc != nil {
-			if rSt, err := rc.ToggleMicroEarner(r.Context(), market.MicroEarnerToggleInput{
-				Enabled:         *in.Enabled,
-				TargetFloatSats: in.TargetFloatSats,
-			}); err == nil && rSt != nil {
-				st = *rSt
-			} else {
-				st = market.SetMicroEarnerEnabled(a.mem, *in.Enabled, in.TargetFloatSats)
-			}
-		} else {
-			st = market.SetMicroEarnerEnabled(a.mem, *in.Enabled, in.TargetFloatSats)
-		}
-	} else {
-		st = market.LoadMicroEarnerState(a.mem)
-	}
+	st := a.applyMicroEarnerToggle(r.Context(), in.Enabled, in.TargetFloatSats)
 	if in.RunNow && st.Enabled {
-		if rc := a.workflowClient(); rc != nil {
-			if rSt, err := rc.RunMicroEarner(r.Context(), market.MicroEarnerInput{
-				TargetFloatSats: st.TargetFloatSats,
-			}); err == nil && rSt != nil {
-				st = *rSt
-			}
-		} else if a.mkt != nil {
-			if lSt, err := a.mkt.RunMicroEarnerCycle(r.Context(), market.MicroEarnerInput{
-				TargetFloatSats: st.TargetFloatSats,
-			}); err == nil && lSt != nil {
-				st = *lSt
-			}
-		}
+		st = a.runMicroEarnerNow(r.Context(), st)
 	}
 	a.BroadcastDashboardEvent("microearner_updated")
 	writeJSON(w, http.StatusOK, st)
 }
 
+func (a *App) applyMicroEarnerToggle(ctx context.Context, enabled *bool, targetFloatSats uint64) market.MicroEarnerState {
+	if enabled == nil {
+		return market.LoadMicroEarnerState(a.mem) //nolint:contextcheck // market.LoadMicroEarnerState has no context parameter
+	}
+	if rc := a.workflowClient(); rc != nil {
+		if rSt, err := rc.ToggleMicroEarner(ctx, market.MicroEarnerToggleInput{
+			Enabled:         *enabled,
+			TargetFloatSats: targetFloatSats,
+		}); err == nil && rSt != nil {
+			return *rSt
+		}
+	}
+	return market.SetMicroEarnerEnabled(a.mem, *enabled, targetFloatSats) //nolint:contextcheck // market.SetMicroEarnerEnabled has no context parameter
+}
+
+func (a *App) runMicroEarnerNow(ctx context.Context, st market.MicroEarnerState) market.MicroEarnerState {
+	if rc := a.workflowClient(); rc != nil {
+		if rSt, err := rc.RunMicroEarner(ctx, market.MicroEarnerInput{
+			TargetFloatSats: st.TargetFloatSats,
+		}); err == nil && rSt != nil {
+			return *rSt
+		}
+		return st
+	}
+	if a.mkt != nil {
+		if lSt, err := a.mkt.RunMicroEarnerCycle(ctx, market.MicroEarnerInput{
+			TargetFloatSats: st.TargetFloatSats,
+		}); err == nil && lSt != nil {
+			return *lSt
+		}
+	}
+	return st
+}
+
 func (a *App) handleEconomicsGet(w http.ResponseWriter, _ *http.Request) {
 	cutoff24h := time.Now().Add(-24 * time.Hour).Unix()
-	today, _ := a.mem.DB().SummarizeEconomics(cutoff24h)
-	allTime, _ := a.mem.DB().SummarizeEconomics(0)
+	today, _ := a.mem.DB().SummarizeEconomics(cutoff24h) //nolint:contextcheck // store.DB.SummarizeEconomics has no context parameter
+	allTime, _ := a.mem.DB().SummarizeEconomics(0)       //nolint:contextcheck // store.DB.SummarizeEconomics has no context parameter
 	writeJSON(w, http.StatusOK, map[string]any{
 		"today":   today,
 		"allTime": allTime,
@@ -265,20 +271,20 @@ type dashboardAutonomousSections struct {
 }
 
 func (a *App) buildDashboardAutonomous(_ context.Context, cutoff24h int64) dashboardAutonomousSections {
-	todayEcon, _ := a.mem.DB().SummarizeEconomics(cutoff24h)
-	allEcon, _ := a.mem.DB().SummarizeEconomics(0)
+	todayEcon, _ := a.mem.DB().SummarizeEconomics(cutoff24h) //nolint:contextcheck // store.DB has no context parameter
+	allEcon, _ := a.mem.DB().SummarizeEconomics(0)           //nolint:contextcheck // store.DB has no context parameter
 
-	quarantinedCount, _ := a.mem.DB().CountDistillQuarantine()
-	quarantinedList, _ := a.mem.DB().ListDistillQuarantine(10)
+	quarantinedCount, _ := a.mem.DB().CountDistillQuarantine() //nolint:contextcheck // store.DB has no context parameter
+	quarantinedList, _ := a.mem.DB().ListDistillQuarantine(10) //nolint:contextcheck // store.DB has no context parameter
 	if quarantinedList == nil {
 		quarantinedList = []store.DistillQuarantineRecord{}
 	}
-	distilledCount, _ := a.mem.DB().CountDistilledFragments()
+	distilledCount, _ := a.mem.DB().CountDistilledFragments() //nolint:contextcheck // store.DB has no context parameter
 	var lastSleep market.SleepCycleState
-	_, _ = a.mem.DB().GetJSON("sleep_cycle_last_state_v1", &lastSleep)
+	_, _ = a.mem.DB().GetJSON("sleep_cycle_last_state_v1", &lastSleep) //nolint:contextcheck // store.DB has no context parameter
 
 	var marketShards []string
-	if allShards, err := a.mem.DB().ListShards(); err == nil {
+	if allShards, err := a.mem.DB().ListShards(); err == nil { //nolint:contextcheck // store.DB has no context parameter
 		for _, sh := range allShards {
 			if strings.HasPrefix(sh, "market-") {
 				marketShards = append(marketShards, sh)
@@ -294,7 +300,7 @@ func (a *App) buildDashboardAutonomous(_ context.Context, cutoff24h int64) dashb
 			"today":   todayEcon,
 			"allTime": allEcon,
 		},
-		reputation: a.buildReputationPayload(""),
+		reputation: a.buildReputationPayload(""), //nolint:contextcheck // reputation store/broker calls have no context parameter
 		distill: map[string]any{
 			"distilledCount":   distilledCount,
 			"quarantinedCount": quarantinedCount,
@@ -303,6 +309,6 @@ func (a *App) buildDashboardAutonomous(_ context.Context, cutoff24h int64) dashb
 			"idleSeconds":      a.mem.IdleSeconds(),
 			"lastCycle":        lastSleep,
 		},
-		microEarner: market.LoadMicroEarnerState(a.mem),
+		microEarner: market.LoadMicroEarnerState(a.mem), //nolint:contextcheck // market.LoadMicroEarnerState has no context parameter
 	}
 }

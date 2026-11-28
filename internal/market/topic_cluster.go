@@ -169,7 +169,13 @@ func ClassifyTopicWithPeers(ctx context.Context, matcher Matcher, topic, hint st
 		Related:    related,
 	}
 
+	putTopicCache(cacheKey, res, now)
+	return res
+}
+
+func putTopicCache(cacheKey string, res TopicClusterResult, now time.Time) {
 	topicCacheMu.Lock()
+	defer topicCacheMu.Unlock()
 	if len(topicCache) >= topicCacheCap {
 		for k, v := range topicCache {
 			if now.After(v.expiresAt) || len(topicCache) >= topicCacheCap {
@@ -181,9 +187,6 @@ func ClassifyTopicWithPeers(ctx context.Context, matcher Matcher, topic, hint st
 		}
 	}
 	topicCache[cacheKey] = topicCacheEntry{res: res, expiresAt: now.Add(topicCacheTTL)}
-	topicCacheMu.Unlock()
-
-	return res
 }
 
 func normalizePeerTopicList(exclude string, peerTopics []string) []string {
@@ -234,36 +237,41 @@ func ExpandDomainsWithCorrelations(ctx context.Context, matcher Matcher, domains
 			continue
 		}
 		res := ClassifyTopicWithPeers(ctx, matcher, d, hint, peerTopics)
-		addedClusters := 0
-		for _, m := range res.Clusters {
-			if addedClusters >= expandMaxClusterTags {
-				break
-			}
-			if m.Cluster == "general" && d != "general" {
-				continue
-			}
-			if m.ClusterTag != "" && !seen[m.ClusterTag] {
-				seen[m.ClusterTag] = true
-				extraTags = append(extraTags, m.ClusterTag)
-				addedClusters++
-			}
-		}
-		addedRel := 0
-		for _, rel := range res.Related {
-			if addedRel >= expandMaxCorrelatedTopics {
-				break
-			}
-			if rel.Confidence < peerTopicMinConfidence {
-				continue
-			}
-			if rel.Topic != "" && !seen[rel.Topic] {
-				seen[rel.Topic] = true
-				extraTags = append(extraTags, rel.Topic)
-				addedRel++
-			}
-		}
+		extraTags = appendExpandedDomainTags(extraTags, seen, d, res)
 	}
 	return append(out, extraTags...)
+}
+
+func appendExpandedDomainTags(extraTags []string, seen map[string]bool, d string, res TopicClusterResult) []string {
+	addedClusters := 0
+	for _, m := range res.Clusters {
+		if addedClusters >= expandMaxClusterTags {
+			break
+		}
+		if m.Cluster == "general" && d != "general" {
+			continue
+		}
+		if m.ClusterTag != "" && !seen[m.ClusterTag] {
+			seen[m.ClusterTag] = true
+			extraTags = append(extraTags, m.ClusterTag)
+			addedClusters++
+		}
+	}
+	addedRel := 0
+	for _, rel := range res.Related {
+		if addedRel >= expandMaxCorrelatedTopics {
+			break
+		}
+		if rel.Confidence < peerTopicMinConfidence {
+			continue
+		}
+		if rel.Topic != "" && !seen[rel.Topic] {
+			seen[rel.Topic] = true
+			extraTags = append(extraTags, rel.Topic)
+			addedRel++
+		}
+	}
+	return extraTags
 }
 
 // HasExactUserDomainOverlap reports whether wantDomains and listingDomains share

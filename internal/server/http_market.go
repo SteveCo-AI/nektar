@@ -138,7 +138,7 @@ func (a *App) handleJoinHost(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleLeaveHost(w http.ResponseWriter, r *http.Request) {
 	u := strings.TrimSpace(r.URL.Query().Get("url"))
-	if err := a.disc.LeaveHost(u); err != nil {
+	if err := a.disc.LeaveHost(u); err != nil { //nolint:contextcheck // discovery.LeaveHost has no context parameter
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -246,7 +246,7 @@ func (a *App) handlePolicyPreset(w http.ResponseWriter, r *http.Request) {
 			ZeroConfMax: &zc,
 		}
 	}
-	rec, err := market.ApprovePolicyCustom(a.mem.DB(), a.mkt.Policy(), preset, in.Domains, limits, "dashboard", aiPol)
+	rec, err := market.ApprovePolicyCustom(a.mem.DB(), a.mkt.Policy(), preset, in.Domains, limits, "dashboard", aiPol) //nolint:contextcheck // market.ApprovePolicyCustom has no context parameter
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -299,11 +299,12 @@ func (a *App) handleHubBundle(w http.ResponseWriter, r *http.Request) {
 	cliCmd := fmt.Sprintf("nektar hub up --auto-ip --network %s%s%s", net, confirmFlag, roleFlags)
 	nativeCmd := fmt.Sprintf("nektar hub up --native --auto-ip --network %s%s%s", net, confirmFlag, roleFlags)
 	vpsCmd := fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | NEKTAR_NETWORK=%s%s%s NEKTAR_AUTO_IP=1 bash", net, confirmEnv, roleEnv)
-	if mode == "domain" {
+	switch mode {
+	case "domain":
 		cliCmd = fmt.Sprintf("nektar hub up --domain %s --network %s%s%s", domain, net, confirmFlag, roleFlags)
 		nativeCmd = fmt.Sprintf("nektar hub up --native --domain %s --network %s%s%s", domain, net, confirmFlag, roleFlags)
 		vpsCmd = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | NEKTAR_NETWORK=%s%s%s NEKTAR_DOMAIN=%s bash", net, confirmEnv, roleEnv, domain)
-	} else if mode == "tunnel" {
+	case "tunnel":
 		cliCmd = fmt.Sprintf("nektar hub up --tunnel --network %s%s%s", net, confirmFlag, roleFlags)
 		nativeCmd = fmt.Sprintf("nektar serve --hub --network %s%s%s", net, confirmFlag, roleFlags)
 		vpsCmd = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | NEKTAR_NETWORK=%s%s%s NEKTAR_TUNNEL=1 bash", net, confirmEnv, roleEnv)
@@ -314,9 +315,10 @@ func (a *App) handleHubBundle(w http.ResponseWriter, r *http.Request) {
 		ciConfirm = "\n    export NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND"
 	}
 	ciMode := "export NEKTAR_AUTO_IP=1"
-	if mode == "domain" {
+	switch mode {
+	case "domain":
 		ciMode = "export NEKTAR_DOMAIN=" + domain
-	} else if mode == "tunnel" {
+	case "tunnel":
 		ciMode = "export NEKTAR_TUNNEL=1"
 	}
 	cloudInit := fmt.Sprintf(`#cloud-config
@@ -354,7 +356,7 @@ func (a *App) handleApprovalDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.broker == nil {
-		appr, err := a.mem.DB().DecideApproval(id, in.Approve)
+		appr, err := a.mem.DB().DecideApproval(id, in.Approve) //nolint:contextcheck // store.DB.DecideApproval has no context parameter
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -527,7 +529,7 @@ func (a *App) handleKillInvocation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if killedStandingOrderID != "" && a.mem != nil && a.mem.DB() != nil {
-		market.MarkStandingOrderKilled(a.mem.DB(), killedStandingOrderID)
+		market.MarkStandingOrderKilled(a.mem.DB(), killedStandingOrderID) //nolint:contextcheck // market.MarkStandingOrderKilled has no context parameter
 	}
 	a.BroadcastDashboardEvent("invocation_killed")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "invocationId": id, "action": "killed"})

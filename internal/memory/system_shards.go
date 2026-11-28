@@ -48,7 +48,14 @@ func (s *Service) CommitSystemAuditRecord(
 	provBytes := core.SerializeProvenance(prov)
 	hdp := core.ComputeHDPV2(data, prov)
 	hdpHex := core.ToHex(hdp)
-	mpe, mErr := buildCommittedFragmentMPE(shard, hdpHex, prov, 0, class, "", "", "", core.ToHex(core.SHA256(data)))
+	mpe, mErr := buildCommittedFragmentMPE(fragmentMPESpec{
+		shard:       shard,
+		hdpHex:      hdpHex,
+		prov:        prov,
+		level:       0,
+		class:       class,
+		dataHashHex: core.ToHex(core.SHA256(data)),
+	})
 	if mErr != nil || mpe == nil {
 		return nil, nil, fmt.Errorf("memory: build %s audit MPE: %w", shard, mErr)
 	}

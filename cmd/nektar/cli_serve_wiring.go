@@ -21,16 +21,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/server"
 )
 
-func initEmbeddedHub(
-	ctx context.Context,
-	rt *runtimeBundle,
-	dataDirFlag, hubRoleFlag, feePresetFlag, upstreamSpinesFlag string,
-	seedBounties bool,
-) (*hub.Node, *hub.LiquidityState, []string, error) {
-	hubDBPath := filepath.Join(rt.dataDir, "hub.sqlite")
-	if rt.mem.Chain().Network() == "memory" && dataDirFlag == "" && os.Getenv("NEKTAR_DATA_DIR") == "" {
-		hubDBPath = ":memory:"
-	}
+func resolveHubFeeAndSpines(network, hubRoleFlag, feePresetFlag, upstreamSpinesFlag string) (hub.FeeSchedule, []string) {
 	feeSched := hub.LoadFeeSchedule(os.Getenv)
 	if fp := strings.TrimSpace(feePresetFlag); fp != "" && fp != strings.TrimSpace(os.Getenv("NEKTAR_HUB_FEE_PRESET")) {
 		feeSched = hub.DefaultFeeSchedule(fp)
@@ -46,15 +37,55 @@ func initEmbeddedHub(
 		}
 	}
 	if len(upstreamSpines) == 0 && feeSched.Role == hub.RoleLeaf && os.Getenv("NEKTAR_UPSTREAM_SPINES") == "" {
-		switch rt.mem.Chain().Network() {
+		switch network {
 		case "main":
 			upstreamSpines = []string{"https://nektar.run/hub"}
 		case "testnet":
 			upstreamSpines = []string{"https://testnet.nektar.run/hub"}
 		}
 	}
+	return feeSched, upstreamSpines
+}
+
+func ensureHubDefaultSellerPolicy(rt *runtimeBundle) {
+	if rt.mem.DB() == nil || rt.mkt == nil || rt.mkt.Policy() == nil {
+		return
+	}
+	if pols, pErr := rt.mem.DB().ListOperatorPolicies(); pErr == nil {
+		for _, p := range pols {
+			if p.Active {
+				return
+			}
+		}
+	}
+	prof, ok := market.PolicyProfileDefaults("standard")
+	if !ok {
+		return
+	}
+	ai := prof.AIMatching
+	zc := prof.ZeroConfMax
+	if _, pErr := market.ApprovePolicyCustom(rt.mem.DB(), rt.mkt.Policy(), "seller", nil, &market.PolicyLimitsOverride{
+		MaxPerDeal:  prof.MaxPerDeal,
+		MaxPerDay:   prof.MaxPerDay,
+		ZeroConfMax: &zc,
+	}, "hub-seller", &ai); pErr != nil {
+		log.Printf("hub default seller policy warning: %v", pErr)
+	}
+}
+
+func initEmbeddedHub(
+	ctx context.Context,
+	rt *runtimeBundle,
+	dataDirFlag, hubRoleFlag, feePresetFlag, upstreamSpinesFlag string,
+	seedBounties bool,
+) (*hub.Node, *hub.LiquidityState, []string, error) {
+	hubDBPath := filepath.Join(rt.dataDir, "hub.sqlite")
+	if rt.mem.Chain().Network() == "memory" && dataDirFlag == "" && os.Getenv("NEKTAR_DATA_DIR") == "" {
+		hubDBPath = ":memory:"
+	}
+	feeSched, upstreamSpines := resolveHubFeeAndSpines(rt.mem.Chain().Network(), hubRoleFlag, feePresetFlag, upstreamSpinesFlag)
 	isLiveNet := rt.mem.Chain().Network() == "main" || rt.mem.Chain().Network() == "testnet"
-	hubNode, err := hub.NewNode(hub.Config{
+	hubNode, err := hub.NewNode(hub.Config{ //nolint:contextcheck // hub.NewNode has no context parameter
 		Network:              rt.mem.Chain().Network(),
 		DBPath:               hubDBPath,
 		EnableFinger:         true,
@@ -75,31 +106,7 @@ func initEmbeddedHub(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	// Ensure Hub has an active zero-risk "seller" policy so curated/starter shards can be quoted and resold!
-	if rt.mem.DB() != nil && rt.mkt != nil && rt.mkt.Policy() != nil {
-		hasActivePol := false
-		if pols, pErr := rt.mem.DB().ListOperatorPolicies(); pErr == nil {
-			for _, p := range pols {
-				if p.Active {
-					hasActivePol = true
-					break
-				}
-			}
-		}
-		if !hasActivePol {
-			if prof, ok := market.PolicyProfileDefaults("standard"); ok {
-				ai := prof.AIMatching
-				zc := prof.ZeroConfMax
-				if _, pErr := market.ApprovePolicyCustom(rt.mem.DB(), rt.mkt.Policy(), "seller", nil, &market.PolicyLimitsOverride{
-					MaxPerDeal:  prof.MaxPerDeal,
-					MaxPerDay:   prof.MaxPerDay,
-					ZeroConfMax: &zc,
-				}, "hub-seller", &ai); pErr != nil {
-					log.Printf("hub default seller policy warning: %v", pErr)
-				}
-			}
-		}
-	}
+	ensureHubDefaultSellerPolicy(rt) //nolint:contextcheck // store/market policy calls have no context parameter
 	liqState, lErr := hub.ArmHubLiquidity(ctx, hubNode, rt.mem, hub.LiquidityConfig{
 		SeedStarterShards: true,
 		ArmBounties:       seedBounties,
@@ -122,7 +129,7 @@ func wireEmbeddedHub(ctx context.Context, rt *runtimeBundle, hubNode *hub.Node, 
 		hubNode.SetHandleResolver(rt.disc.WellKnownHandleHandler("", hubNode.DefaultBboxOffice()))
 	}
 	if rt.mkt != nil {
-		hubNode.AddSpinePeerPub(rt.mkt.SalePubHex())
+		hubNode.AddSpinePeerPub(rt.mkt.SalePubHex()) //nolint:contextcheck // market.Engine.SalePubHex has no context parameter
 	}
 	if rt.disc != nil && rt.mkt != nil && rt.mkt.Policy() != nil {
 		rt.disc.SetHubFeePolicy(rt.mkt.Policy().CanPayHubFee, rt.mkt.Policy().RecordHubFeeSpend)
@@ -184,7 +191,7 @@ func wireEmbeddedHub(ctx context.Context, rt *runtimeBundle, hubNode *hub.Node, 
 		cancelCatchup()
 		catchupWG.Wait()
 		if engSrv != nil {
-			sCtx, sCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer sCancel()
 			_ = engSrv.Shutdown(sCtx)
 		}
@@ -207,17 +214,17 @@ func wireChainCallbacks(ctx context.Context, rt *runtimeBundle, broker *market.B
 			}
 		}
 		if rt.disc != nil {
-			rt.disc.CarrierTree(nil).OnTxMined(txid, height, mp)
+			rt.disc.CarrierTree(nil).OnTxMined(txid, height, mp) //nolint:contextcheck // CarrierTree has no context parameter
 		}
 		market.CompactBondWithBUMP(mCtx, rt.mem.DB(), rt.mem.Chain(), txid, mp)
 		market.CompactVaultWithBUMP(mCtx, rt.mem.DB(), rt.mem.Chain(), txid, mp)
 		broker.OnPaymentTxMined(mCtx, txid, height, mp)
 		broker.OnTipAdvanced(mCtx, height)
 		if hubNode != nil {
-			if bErr := hubNode.OnBountyPayoutMined(txid); bErr != nil {
+			if bErr := hubNode.OnBountyPayoutMined(txid); bErr != nil { //nolint:contextcheck // hub.Node.OnBountyPayoutMined has no context parameter
 				log.Printf("serve: hub OnBountyPayoutMined %s: %v", txid, bErr)
 			}
-			if fErr := hubNode.OnFeePaymentMined(txid, height); fErr != nil {
+			if fErr := hubNode.OnFeePaymentMined(txid, height); fErr != nil { //nolint:contextcheck // hub.Node.OnFeePaymentMined has no context parameter
 				log.Printf("serve: hub OnFeePaymentMined %s: %v", txid, fErr)
 			}
 		}
@@ -225,11 +232,11 @@ func wireChainCallbacks(ctx context.Context, rt *runtimeBundle, broker *market.B
 	rt.mem.Chain().OnReorg(func(forkHeight uint32, _ []string) {
 		rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
-		if _, rErr := rt.mem.HandleReorg(forkHeight); rErr != nil {
+		if _, rErr := rt.mem.HandleReorg(forkHeight); rErr != nil { //nolint:contextcheck // memory.Service.HandleReorg has no context parameter
 			log.Printf("serve: mem HandleReorg height=%d: %v", forkHeight, rErr)
 		}
 		if rt.disc != nil {
-			rt.disc.CarrierTree(nil).HandleReorg(forkHeight)
+			rt.disc.CarrierTree(nil).HandleReorg(forkHeight) //nolint:contextcheck // CarrierTree has no context parameter
 		}
 		broker.HandleReorg(rCtx, forkHeight)
 		if hubNode != nil {
@@ -238,6 +245,140 @@ func wireChainCallbacks(ctx context.Context, rt *runtimeBundle, broker *market.B
 			}
 		}
 	})
+}
+
+type dirtyShardQueue struct {
+	mu     sync.Mutex
+	shards map[string]struct{}
+	wake   chan struct{}
+}
+
+func newDirtyShardQueue() *dirtyShardQueue {
+	return &dirtyShardQueue{
+		shards: make(map[string]struct{}, 16),
+		wake:   make(chan struct{}, 1),
+	}
+}
+
+func (q *dirtyShardQueue) mark(shard string) {
+	shard = strings.TrimSpace(shard)
+	if shard == "" {
+		return
+	}
+	q.mu.Lock()
+	q.shards[shard] = struct{}{}
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (q *dirtyShardQueue) drain() []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.shards) == 0 {
+		return nil
+	}
+	batch := make([]string, 0, len(q.shards))
+	for sh := range q.shards {
+		batch = append(batch, sh)
+	}
+	clear(q.shards)
+	return batch
+}
+
+func (q *dirtyShardQueue) requeue(shard string) {
+	q.mu.Lock()
+	q.shards[shard] = struct{}{}
+	q.mu.Unlock()
+}
+
+func runDirtyAnchorFlusher(hCtx context.Context, rt *runtimeBundle, wfClient *market.WorkflowClient, q *dirtyShardQueue, anchorCadenceSec int64) {
+	seedDirtyUnanchoredShards(hCtx, rt, q)
+	tickDur := 5 * time.Second
+	if anchorCadenceSec > 0 && anchorCadenceSec < 5 {
+		tickDur = time.Duration(anchorCadenceSec) * time.Second
+	}
+	cadenceTick := time.NewTicker(tickDur)
+	defer cadenceTick.Stop()
+	for {
+		select {
+		case <-hCtx.Done():
+			return
+		case <-q.wake:
+			select {
+			case <-hCtx.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
+			flushDirtyAnchorBatch(hCtx, wfClient, q, anchorCadenceSec)
+		case <-cadenceTick.C:
+			flushDirtyAnchorBatch(hCtx, wfClient, q, anchorCadenceSec)
+		}
+	}
+}
+
+func seedDirtyUnanchoredShards(hCtx context.Context, rt *runtimeBundle, q *dirtyShardQueue) {
+	shards, err := rt.mem.DB().ListShards() //nolint:contextcheck // store.DB.ListShards has no context parameter
+	if err != nil {
+		return
+	}
+	for _, sh := range shards {
+		if hCtx.Err() != nil {
+			return
+		}
+		if un, uErr := rt.mem.DB().ListUnanchored(sh); uErr == nil && len(un) > 0 { //nolint:contextcheck // store.DB.ListUnanchored has no context parameter
+			q.mark(sh)
+		}
+	}
+}
+
+func flushDirtyAnchorBatch(hCtx context.Context, wfClient *market.WorkflowClient, q *dirtyShardQueue, anchorCadenceSec int64) {
+	for _, sh := range q.drain() {
+		if hCtx.Err() != nil {
+			return
+		}
+		pCtx, cancel := context.WithTimeout(hCtx, 15*time.Second)
+		_, err := wfClient.TriggerAnchorCadence(pCtx, sh, anchorCadenceSec)
+		st, _ := wfClient.GetAnchorCadenceStatus(pCtx, sh)
+		cancel()
+		if err != nil || (st != nil && st.NextSlot > 0) {
+			q.requeue(sh)
+		}
+	}
+}
+
+func runAutonomyLoops(hCtx context.Context, rt *runtimeBundle, wfClient *market.WorkflowClient, sleepSec int64, targetFloat uint64) {
+	sleepTicker := time.NewTicker(time.Duration(sleepSec) * time.Second)
+	earnTicker := time.NewTicker(5 * time.Minute)
+	defer sleepTicker.Stop()
+	defer earnTicker.Stop()
+	for {
+		select {
+		case <-hCtx.Done():
+			return
+		case <-sleepTicker.C:
+			sCtx, cancel := context.WithTimeout(hCtx, 30*time.Second)
+			if _, sErr := wfClient.TriggerSleepCycleAsync(sCtx, market.SleepCycleInput{
+				IdleThresholdSeconds: market.DefaultSleepIdleSeconds,
+				AutoAnchor:           true,
+			}); sErr != nil {
+				log.Printf("autonomy sleep cycle warning: %v", sErr)
+			}
+			cancel()
+		case <-earnTicker.C:
+			if rt.mem.Chain().WalletMode() == "embedded" && rt.mem.Chain().BalanceSats() < targetFloat { //nolint:contextcheck // chain.Port.BalanceSats has no context parameter
+				eCtx, cancel := context.WithTimeout(hCtx, 30*time.Second)
+				if _, eErr := wfClient.RunMicroEarner(eCtx, market.MicroEarnerInput{
+					TargetFloatSats: targetFloat,
+				}); eErr != nil {
+					log.Printf("autonomy micro-earner warning: %v", eErr)
+				}
+				cancel()
+			}
+		}
+	}
 }
 
 func attachWorkflowClient(
@@ -280,123 +421,19 @@ func attachWorkflowClient(
 	}
 
 	anchorCadenceSec := envInt64("NEKTAR_ANCHOR_CADENCE_SEC", 300)
-	// Coalesce Remember notifications into an O(1) dirty-shard set drained on a bounded background ticker
-	// (eliminating unbounded goroutine storms + per-purchase AnchorShard lock contention at 100+ TPS!).
-	var dirtyMu sync.Mutex
-	dirtyShards := make(map[string]struct{}, 16)
-	dirtyWake := make(chan struct{}, 1)
-	markShardDirty := func(shard string) {
-		shard = strings.TrimSpace(shard)
-		if shard == "" {
-			return
-		}
-		dirtyMu.Lock()
-		dirtyShards[shard] = struct{}{}
-		dirtyMu.Unlock()
-		select {
-		case dirtyWake <- struct{}{}:
-		default:
-		}
-	}
-	rt.mem.SetOnRemember(markShardDirty)
+	dirtyQ := newDirtyShardQueue()
+	rt.mem.SetOnRemember(dirtyQ.mark)
 	spawnHook(func(hCtx context.Context) {
-		if shards, err := rt.mem.DB().ListShards(); err == nil {
-			for _, sh := range shards {
-				if hCtx.Err() != nil {
-					return
-				}
-				if un, uErr := rt.mem.DB().ListUnanchored(sh); uErr == nil && len(un) > 0 {
-					markShardDirty(sh)
-				}
-			}
-		}
-		tickDur := 5 * time.Second
-		if anchorCadenceSec > 0 && anchorCadenceSec < 5 {
-			tickDur = time.Duration(anchorCadenceSec) * time.Second
-		}
-		cadenceTick := time.NewTicker(tickDur)
-		defer cadenceTick.Stop()
-		flushDirty := func() {
-			dirtyMu.Lock()
-			if len(dirtyShards) == 0 {
-				dirtyMu.Unlock()
-				return
-			}
-			batch := make([]string, 0, len(dirtyShards))
-			for sh := range dirtyShards {
-				batch = append(batch, sh)
-			}
-			clear(dirtyShards)
-			dirtyMu.Unlock()
-			for _, sh := range batch {
-				if hCtx.Err() != nil {
-					return
-				}
-				pCtx, cancel := context.WithTimeout(hCtx, 15*time.Second)
-				_, err := wfClient.TriggerAnchorCadence(pCtx, sh, anchorCadenceSec)
-				st, _ := wfClient.GetAnchorCadenceStatus(pCtx, sh)
-				cancel()
-				if err != nil || (st != nil && st.NextSlot > 0) {
-					dirtyMu.Lock()
-					dirtyShards[sh] = struct{}{}
-					dirtyMu.Unlock()
-				}
-			}
-		}
-		for {
-			select {
-			case <-hCtx.Done():
-				return
-			case <-dirtyWake:
-				select {
-				case <-hCtx.Done():
-					return
-				case <-time.After(250 * time.Millisecond):
-				}
-				flushDirty()
-			case <-cadenceTick.C:
-				flushDirty()
-			}
-		}
+		runDirtyAnchorFlusher(hCtx, rt, wfClient, dirtyQ, anchorCadenceSec)
 	})
 
-	// Background Restate SleepCycle (idle PII-scrubbing distillation & dynamic price decay)
-	// and zero-sat MicroEarner (auto-parks at 0% CPU once wallet float >= target).
 	sleepSec := envInt64("NEKTAR_SLEEP_INTERVAL_SEC", market.DefaultSleepIntervalSec)
 	if sleepSec < 30 {
 		sleepSec = 30
 	}
 	targetFloat := uint64(envInt64("NEKTAR_MICROEARNER_TARGET_SATS", int64(market.DefaultMicroEarnerFloatSats)))
 	spawnHook(func(hCtx context.Context) {
-		sleepTicker := time.NewTicker(time.Duration(sleepSec) * time.Second)
-		earnTicker := time.NewTicker(5 * time.Minute)
-		defer sleepTicker.Stop()
-		defer earnTicker.Stop()
-		for {
-			select {
-			case <-hCtx.Done():
-				return
-			case <-sleepTicker.C:
-				sCtx, cancel := context.WithTimeout(hCtx, 30*time.Second)
-				if _, sErr := wfClient.TriggerSleepCycleAsync(sCtx, market.SleepCycleInput{
-					IdleThresholdSeconds: market.DefaultSleepIdleSeconds,
-					AutoAnchor:           true,
-				}); sErr != nil {
-					log.Printf("autonomy sleep cycle warning: %v", sErr)
-				}
-				cancel()
-			case <-earnTicker.C:
-				if rt.mem.Chain().WalletMode() == "embedded" && rt.mem.Chain().BalanceSats() < targetFloat {
-					eCtx, cancel := context.WithTimeout(hCtx, 30*time.Second)
-					if _, eErr := wfClient.RunMicroEarner(eCtx, market.MicroEarnerInput{
-						TargetFloatSats: targetFloat,
-					}); eErr != nil {
-						log.Printf("autonomy micro-earner warning: %v", eErr)
-					}
-					cancel()
-				}
-			}
-		}
+		runAutonomyLoops(hCtx, rt, wfClient, sleepSec, targetFloat)
 	})
 	return func() {
 		hookMu.Lock()
@@ -409,9 +446,9 @@ func attachWorkflowClient(
 
 func runPostBootDiscovery(ctx context.Context, rt *runtimeBundle, broker *market.Broker) {
 	// Pre-warm M=16 carrier funding tree stock on live networks so the first Want/Offer never stalls.
-	if rt.disc != nil && rt.mem != nil && rt.mem.Chain() != nil && rt.mem.Chain().Network() != "memory" && rt.mem.Chain().BalanceSats() > 1000 {
+	if rt.disc != nil && rt.mem != nil && rt.mem.Chain() != nil && rt.mem.Chain().Network() != "memory" && rt.mem.Chain().BalanceSats() > 1000 { //nolint:contextcheck // chain.Port.BalanceSats has no context parameter
 		wCtx, wCancel := context.WithTimeout(ctx, 20*time.Second)
-		if wErr := rt.disc.CarrierTree(nil).WarmStock(wCtx); wErr != nil {
+		if wErr := rt.disc.CarrierTree(nil).WarmStock(wCtx); wErr != nil { //nolint:contextcheck // CarrierTree has no context parameter
 			log.Printf("discovery carrier tree warm warning: %v", wErr)
 		}
 		wCancel()
@@ -421,15 +458,16 @@ func runPostBootDiscovery(ctx context.Context, rt *runtimeBundle, broker *market
 	}
 	rawSeed := strings.TrimSpace(os.Getenv("NEKTAR_SEED_DOMAINS"))
 	var seedDoms []string
-	if strings.EqualFold(rawSeed, "off") || strings.EqualFold(rawSeed, "none") || rawSeed == "0" {
+	switch {
+	case strings.EqualFold(rawSeed, "off"), strings.EqualFold(rawSeed, "none"), rawSeed == "0":
 		seedDoms = nil
-	} else if rawSeed != "" {
+	case rawSeed != "":
 		seedDoms = parseCSVEnv("NEKTAR_SEED_DOMAINS")
-	} else if rt.mem.Chain().Network() == "testnet" || rt.mem.Chain().Network() == "main" {
+	case rt.mem.Chain().Network() == "testnet", rt.mem.Chain().Network() == "main":
 		// Layer-2 cold-start auto-seeding: discover & verify curated CHIRP packs automatically on live networks.
 		seedDoms = []string{"ops", "bsv", "agents"}
 	}
-	if len(seedDoms) > 0 && rt.disc != nil && len(rt.disc.ActiveHosts()) > 0 {
+	if len(seedDoms) > 0 && rt.disc != nil && len(rt.disc.ActiveHosts()) > 0 { //nolint:contextcheck // discovery.ActiveHosts has no context parameter
 		seedCtx, seedCancel := context.WithTimeout(ctx, 15*time.Second)
 		defer seedCancel()
 		if n, sErr := rt.disc.SeedFromNetwork(seedCtx, seedDoms); sErr == nil && n > 0 {
@@ -490,37 +528,42 @@ func startPeriodicReconciliationFloor(
 			case <-rCtx.Done():
 				return
 			case <-ticker.C:
-				if nRec, rErr := rt.mem.ReconcilePendingAnchors(rCtx); rErr != nil && rCtx.Err() == nil {
-					log.Printf("reconcile floor: pending anchors warning: %v", rErr)
-				} else if nRec > 0 {
-					log.Printf("reconcile floor: recovered %d pending anchor(s)", nRec)
-				}
-				if rep, oErr := market.ReconcileObligations(rCtx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr != nil && rCtx.Err() == nil {
-					log.Printf("reconcile floor: obligations warning: %v", oErr)
-				} else if rep.Fulfilled > 0 || rep.MarkedOverdue > 0 || rep.RefundsBroadcast > 0 || rep.RefundsSettled > 0 {
-					log.Printf("reconcile floor: obligations fulfilled=%d overdue=%d refundsBroadcast=%d refundsSettled=%d", rep.Fulfilled, rep.MarkedOverdue, rep.RefundsBroadcast, rep.RefundsSettled)
-				}
-				if tip, err := rt.mem.Chain().Height(rCtx); err == nil {
-					rt.mem.Chain().ZeroConfWatch().SweepSettled(tip, rt.mem.Chain().SettleDepth())
-				}
-				if hubNode != nil && hubNode.Store() != nil {
-					stale, sErr := hubNode.Store().SweepExpiredFastFees(7200)
-					if sErr != nil {
-						log.Printf("reconcile floor: SweepExpiredFastFees warning: %v", sErr)
-					} else {
-						for _, e := range stale {
-							if fErr := hubNode.Store().FlagPayer(e.PayerPub, e.TxID, "fast fee payment failed to mine within 2h"); fErr != nil {
-								log.Printf("reconcile floor: flag payer %s tx=%s: %v", e.PayerPub, e.TxID, fErr)
-							}
-						}
-					}
-				}
+				runReconciliationFloorTick(rCtx, rt, hubNode, isTxSettled)
 			}
 		}
 	}()
 	return func() {
 		cancel()
 		wg.Wait()
+	}
+}
+
+func runReconciliationFloorTick(rCtx context.Context, rt *runtimeBundle, hubNode *hub.Node, isTxSettled func(string) bool) {
+	if nRec, rErr := rt.mem.ReconcilePendingAnchors(rCtx); rErr != nil && rCtx.Err() == nil {
+		log.Printf("reconcile floor: pending anchors warning: %v", rErr)
+	} else if nRec > 0 {
+		log.Printf("reconcile floor: recovered %d pending anchor(s)", nRec)
+	}
+	if rep, oErr := market.ReconcileObligations(rCtx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr != nil && rCtx.Err() == nil {
+		log.Printf("reconcile floor: obligations warning: %v", oErr)
+	} else if rep.Fulfilled > 0 || rep.MarkedOverdue > 0 || rep.RefundsBroadcast > 0 || rep.RefundsSettled > 0 {
+		log.Printf("reconcile floor: obligations fulfilled=%d overdue=%d refundsBroadcast=%d refundsSettled=%d", rep.Fulfilled, rep.MarkedOverdue, rep.RefundsBroadcast, rep.RefundsSettled)
+	}
+	if tip, err := rt.mem.Chain().Height(rCtx); err == nil {
+		rt.mem.Chain().ZeroConfWatch().SweepSettled(tip, rt.mem.Chain().SettleDepth())
+	}
+	if hubNode == nil || hubNode.Store() == nil {
+		return
+	}
+	stale, sErr := hubNode.Store().SweepExpiredFastFees(7200) //nolint:contextcheck // hub.Store has no context parameter
+	if sErr != nil {
+		log.Printf("reconcile floor: SweepExpiredFastFees warning: %v", sErr)
+		return
+	}
+	for _, e := range stale {
+		if fErr := hubNode.Store().FlagPayer(e.PayerPub, e.TxID, "fast fee payment failed to mine within 2h"); fErr != nil { //nolint:contextcheck // hub.Store has no context parameter
+			log.Printf("reconcile floor: flag payer %s tx=%s: %v", e.PayerPub, e.TxID, fErr)
+		}
 	}
 }
 

@@ -100,7 +100,7 @@ func ensureBackgroundDaemon(ctx context.Context, opts backgroundDaemonOpts) (*se
 	}
 
 	serveArgs := buildServeArgs(opts)
-	cmd := exec.Command(exePath, serveArgs...)
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), exePath, serveArgs...)
 	cmd.Env = os.Environ()
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -135,9 +135,9 @@ func ensureBackgroundDaemon(ctx context.Context, opts backgroundDaemonOpts) (*se
 		case wErr := <-exited:
 			tail := readTailText(logPath, 600)
 			if tail != "" {
-				return nil, fmt.Errorf("daemon exited early (%v):\n%s", wErr, tail)
+				return nil, fmt.Errorf("daemon exited early (%w):\n%s", wErr, tail)
 			}
-			return nil, fmt.Errorf("daemon exited early: %v (see %s)", wErr, logPath)
+			return nil, fmt.Errorf("daemon exited early: %w (see %s)", wErr, logPath)
 		case <-time.After(80 * time.Millisecond):
 		}
 	}
@@ -229,37 +229,11 @@ func cmdUp(args []string) error {
 		}
 	}
 
-	svcPath := ""
-	svcErr := ""
+	var svcPath, svcErr string
 	var info *server.DaemonInfo
 	var err error
 	if *installSvc {
-		_ = os.MkdirAll(targetDir, 0o750)
-		// If a detached daemon is already running and the OS service manager will own the lifecycle,
-		// stop the detached process first so launchd/systemd does not collide on instance.lock.
-		if existing, ok := server.DetectLiveDaemon(targetDir); ok && existing != nil && existing.PID > 0 {
-			terminatePIDGracefully(existing.PID)
-			stopDeadline := time.Now().Add(3 * time.Second)
-			for time.Now().Before(stopDeadline) && isPIDAlive(existing.PID) {
-				time.Sleep(100 * time.Millisecond)
-			}
-		}
-		p, startedBySvc, iErr := installUserAutostart(exePath, buildServeArgs(opts), targetDir)
-		if iErr != nil {
-			svcErr = iErr.Error()
-		} else {
-			svcPath = p
-			if startedBySvc {
-				waitUntil := time.Now().Add(10 * time.Second)
-				for time.Now().Before(waitUntil) {
-					if dInfo, ok := server.DetectLiveDaemon(targetDir); ok {
-						info = dInfo
-						break
-					}
-					time.Sleep(100 * time.Millisecond)
-				}
-			}
-		}
+		info, svcPath, svcErr = installUpAutostartService(exePath, targetDir, opts)
 	}
 	if info == nil {
 		info, err = ensureBackgroundDaemon(ctx, opts)
@@ -268,76 +242,23 @@ func cmdUp(args []string) error {
 		}
 	}
 
-	// 3. Auto-dock detected AI clients via the unified embedded internal/dock engine.
 	home, _ := os.UserHomeDir()
-	var dockResults []dock.ApplyResult
-	if !*noDock {
-		var targets []string
-		for _, part := range strings.Split(*dockTarget, ",") {
-			if p := strings.TrimSpace(part); p != "" {
-				targets = append(targets, p)
-			}
-		}
-		dockResults = dock.Apply(dock.Options{
-			Home:    home,
-			ExePath: exePath,
-			LiveURL: info.URL,
-			Token:   info.AuthToken,
-		}, targets)
-	}
+	dockResults := applyUpDock(home, exePath, info, *dockTarget, *noDock)
 
-	// 4. Live Magic Moment #1 probe (recall + groundedAnswer + verifyReceipt).
 	var probe map[string]any
 	if out, pErr := callLiveAPI(info, http.MethodPost, "/v1/dock/probe", map[string]any{}); pErr == nil {
 		probe, _ = out.(map[string]any)
 	}
 
-	// Fetch wallet summary & live BSV Desktop presence for custody/funding guidance.
-	var fundAddr, activeWalletMode string
-	var balanceSats uint64
-	refreshWallet := func() {
-		if wOut, wErr := callLiveWallet(info, http.MethodGet, "/v1/wallet", nil); wErr == nil {
-			if wm, ok := wOut.(map[string]any); ok {
-				fundAddr, _ = wm["fundAddress"].(string)
-				activeWalletMode, _ = wm["walletMode"].(string)
-				if b, ok := wm["balanceSats"].(float64); ok {
-					balanceSats = uint64(b)
-				}
-			}
-		}
-	}
-	refreshWallet()
-
-	// Zero-config trade readiness:
-	//  - Testnet: auto-drip faucet when balance == 0 + auto-arm bounded `both` (buyer+seller) policy
-	//  - Mainnet: auto-arm `seller` policy (0 treasury spend risk) or `both` when funded / BSV Desktop client mode
-	var faucetDripSats uint64
-	if info.Network == "testnet" && balanceSats == 0 && activeWalletMode != "client" {
-		if fOut, fErr := callLiveAPI(info, http.MethodPost, "/v1/onboard/faucet", map[string]any{}); fErr == nil {
-			if fm, ok := fOut.(map[string]any); ok {
-				if s, ok := fm["sats"].(float64); ok && s > 0 {
-					faucetDripSats = uint64(s)
-				}
-			}
-			refreshWallet()
-		}
-	}
+	fundAddr, activeWalletMode, balanceSats := fetchLiveWalletSummary(info)
+	faucetDripSats := maybeDripTestnetFaucet(info, activeWalletMode, &balanceSats, &fundAddr, &activeWalletMode)
 	tradingPosture := ensureZeroConfigTradingPolicy(info, activeWalletMode, balanceSats, *confirmFlag)
 
 	var desktopProbe nwallet.DesktopProbeStatus
 	if info.Network != "memory" {
 		desktopProbe = nwallet.ProbeDesktopWallet(ctx, *walletWireURL)
 	}
-
-	// Generate 1-click paired dashboard URL if auth is enabled.
-	dashURL := strings.TrimRight(info.URL, "/")
-	if out, pErr := callLiveAPI(info, http.MethodPost, "/v1/auth/pair-code", map[string]any{}); pErr == nil {
-		if m, ok := out.(map[string]any); ok {
-			if code, _ := m["code"].(string); code != "" {
-				dashURL = dashURL + "/pair?code=" + code
-			}
-		}
-	}
+	dashURL := resolvePairedDashURL(info)
 
 	elapsedMs := time.Since(t0).Milliseconds()
 	if *asJSON {
@@ -360,38 +281,173 @@ func cmdUp(args []string) error {
 		})
 	}
 
+	printUpSummaryCard(upSummaryView{
+		info:             info,
+		elapsedMs:        elapsedMs,
+		dashURL:          dashURL,
+		runtimeDesc:      runtimeDesc,
+		tradingPosture:   tradingPosture,
+		fundAddr:         fundAddr,
+		activeWalletMode: activeWalletMode,
+		balanceSats:      balanceSats,
+		desktopProbe:     desktopProbe,
+		svcPath:          svcPath,
+		svcErr:           svcErr,
+		home:             home,
+		noDock:           *noDock,
+		dockResults:      dockResults,
+		probe:            probe,
+	})
+	if !*noOpen && os.Getenv("CI") == "" && os.Getenv("NO_BROWSER") == "" && os.Getenv("SSH_CONNECTION") == "" {
+		_ = openBrowserURL(dashURL)
+	}
+	return nil
+}
+
+type upSummaryView struct {
+	info             *server.DaemonInfo
+	elapsedMs        int64
+	dashURL          string
+	runtimeDesc      string
+	tradingPosture   string
+	fundAddr         string
+	activeWalletMode string
+	balanceSats      uint64
+	desktopProbe     nwallet.DesktopProbeStatus
+	svcPath          string
+	svcErr           string
+	home             string
+	noDock           bool
+	dockResults      []dock.ApplyResult
+	probe            map[string]any
+}
+
+func installUpAutostartService(exePath, targetDir string, opts backgroundDaemonOpts) (*server.DaemonInfo, string, string) {
+	_ = os.MkdirAll(targetDir, 0o750)
+	if existing, ok := server.DetectLiveDaemon(targetDir); ok && existing != nil && existing.PID > 0 {
+		terminatePIDGracefully(existing.PID)
+		stopDeadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(stopDeadline) && isPIDAlive(existing.PID) {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	p, startedBySvc, iErr := installUserAutostart(exePath, buildServeArgs(opts), targetDir)
+	if iErr != nil {
+		return nil, "", iErr.Error()
+	}
+	if !startedBySvc {
+		return nil, p, ""
+	}
+	waitUntil := time.Now().Add(10 * time.Second)
+	for time.Now().Before(waitUntil) {
+		if dInfo, ok := server.DetectLiveDaemon(targetDir); ok {
+			return dInfo, p, ""
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return nil, p, ""
+}
+
+func applyUpDock(home, exePath string, info *server.DaemonInfo, dockTarget string, noDock bool) []dock.ApplyResult {
+	if noDock {
+		return nil
+	}
+	var targets []string
+	for _, part := range strings.Split(dockTarget, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			targets = append(targets, p)
+		}
+	}
+	return dock.Apply(dock.Options{
+		Home:    home,
+		ExePath: exePath,
+		LiveURL: info.URL,
+		Token:   info.AuthToken,
+	}, targets)
+}
+
+func fetchLiveWalletSummary(info *server.DaemonInfo) (fundAddr, walletMode string, balanceSats uint64) {
+	wOut, wErr := callLiveWallet(info, http.MethodGet, "/v1/wallet", nil)
+	if wErr != nil {
+		return "", "", 0
+	}
+	wm, ok := wOut.(map[string]any)
+	if !ok {
+		return "", "", 0
+	}
+	fundAddr, _ = wm["fundAddress"].(string)
+	walletMode, _ = wm["walletMode"].(string)
+	if b, ok := wm["balanceSats"].(float64); ok {
+		balanceSats = uint64(b)
+	}
+	return fundAddr, walletMode, balanceSats
+}
+
+func maybeDripTestnetFaucet(info *server.DaemonInfo, walletMode string, balanceSats *uint64, fundAddr, activeWalletMode *string) uint64 {
+	if info.Network != "testnet" || *balanceSats != 0 || walletMode == "client" {
+		return 0
+	}
+	fOut, fErr := callLiveAPI(info, http.MethodPost, "/v1/onboard/faucet", map[string]any{})
+	if fErr != nil {
+		return 0
+	}
+	var drip uint64
+	if fm, ok := fOut.(map[string]any); ok {
+		if s, ok := fm["sats"].(float64); ok && s > 0 {
+			drip = uint64(s)
+		}
+	}
+	*fundAddr, *activeWalletMode, *balanceSats = fetchLiveWalletSummary(info)
+	return drip
+}
+
+func resolvePairedDashURL(info *server.DaemonInfo) string {
+	dashURL := strings.TrimRight(info.URL, "/")
+	out, pErr := callLiveAPI(info, http.MethodPost, "/v1/auth/pair-code", map[string]any{})
+	if pErr != nil {
+		return dashURL
+	}
+	if m, ok := out.(map[string]any); ok {
+		if code, _ := m["code"].(string); code != "" {
+			return dashURL + "/pair?code=" + code
+		}
+	}
+	return dashURL
+}
+
+func printUpSummaryCard(v upSummaryView) {
 	var card strings.Builder
-	fmt.Fprintf(&card, "\n╭─ nektar v%s UP (%s · pid %d · ready in %dms)\n", Version, info.Network, info.PID, elapsedMs)
-	fmt.Fprintf(&card, "│ Dashboard : %s\n", dashURL)
-	fmt.Fprintf(&card, "│ Daemon    : %s  (background · logs: %s)\n", info.URL, filepath.Join(info.DataDir, "daemon.log"))
-	fmt.Fprintf(&card, "│ Runtime   : %s\n", runtimeDesc)
-	fmt.Fprintf(&card, "│ Trading   : %s\n", tradingPosture)
-	if fundAddr != "" {
+	fmt.Fprintf(&card, "\n╭─ nektar v%s UP (%s · pid %d · ready in %dms)\n", Version, v.info.Network, v.info.PID, v.elapsedMs)
+	fmt.Fprintf(&card, "│ Dashboard : %s\n", v.dashURL)
+	fmt.Fprintf(&card, "│ Daemon    : %s  (background · logs: %s)\n", v.info.URL, filepath.Join(v.info.DataDir, "daemon.log"))
+	fmt.Fprintf(&card, "│ Runtime   : %s\n", v.runtimeDesc)
+	fmt.Fprintf(&card, "│ Trading   : %s\n", v.tradingPosture)
+	if v.fundAddr != "" {
 		custodyTag := "embedded BRC-100"
-		if activeWalletMode == "client" {
+		if v.activeWalletMode == "client" {
 			custodyTag = "BSV Desktop BRC-100 (zero local spending keys)"
 		}
-		fmt.Fprintf(&card, "│ Wallet    : %s (%d sats · %s)\n", fundAddr, balanceSats, custodyTag)
+		fmt.Fprintf(&card, "│ Wallet    : %s (%d sats · %s)\n", v.fundAddr, v.balanceSats, custodyTag)
 	}
-	if activeWalletMode != "client" && desktopProbe.Available {
-		fmt.Fprintf(&card, "│ Desktop   : BSV Desktop detected on %s (%s) — 1-click fund: `nektar wallet fund --from-desktop --sats 25000`\n", desktopProbe.WireURL, desktopProbe.Network)
+	if v.activeWalletMode != "client" && v.desktopProbe.Available {
+		fmt.Fprintf(&card, "│ Desktop   : BSV Desktop detected on %s (%s) — 1-click fund: `nektar wallet fund --from-desktop --sats 25000`\n", v.desktopProbe.WireURL, v.desktopProbe.Network)
 	}
-	if svcPath != "" {
-		fmt.Fprintf(&card, "│ Autostart : installed -> %s  (remove with `nektar stop --uninstall-service`)\n", svcPath)
-	} else if svcErr != "" {
-		fmt.Fprintf(&card, "│ Autostart : warning (%s)\n", svcErr)
+	if v.svcPath != "" {
+		fmt.Fprintf(&card, "│ Autostart : installed -> %s  (remove with `nektar stop --uninstall-service`)\n", v.svcPath)
+	} else if v.svcErr != "" {
+		fmt.Fprintf(&card, "│ Autostart : warning (%s)\n", v.svcErr)
 	}
 	card.WriteString("╰─\n")
 	fmt.Print(formatConsoleText(card.String()))
 
-	if !*noDock {
+	if !v.noDock {
 		fmt.Println("\nDocked AI Apps:")
-		printDockResults(dockResults, home, false, false)
+		printDockResults(v.dockResults, v.home, false, false)
 	}
-	printDockProbe(probe)
+	printDockProbe(v.probe)
 
-	if info.Network == "main" && activeWalletMode != "client" && balanceSats == 0 && fundAddr != "" {
-		if qr, qErr := core.RenderTerminalQR("bitcoin:" + fundAddr); qErr == nil {
+	if v.info.Network == "main" && v.activeWalletMode != "client" && v.balanceSats == 0 && v.fundAddr != "" {
+		if qr, qErr := core.RenderTerminalQR("bitcoin:" + v.fundAddr); qErr == nil {
 			fmt.Println("\nScan to fund your BSV Mainnet agent wallet (recommended starter: 5,000–10,000 sats):")
 			fmt.Print(qr)
 		}
@@ -401,88 +457,72 @@ func cmdUp(args []string) error {
 	fmt.Println("  1. Restart your docked AI app (Claude Code / Codex / Hermes / Antigravity / OpenClaw / Cursor).")
 	fmt.Println(`  2. Ask it: "Sell what we just debugged as an #ops capsule for 50 sats" or "Buy a verified #ops capsule."`)
 	fmt.Println(formatConsoleText("  3. Discover Hubs with `nektar peers` · Deploy your own Hub with `nektar hub up` · Stop with `nektar stop`"))
+}
 
-	if !*noOpen && os.Getenv("CI") == "" && os.Getenv("NO_BROWSER") == "" && os.Getenv("SSH_CONNECTION") == "" {
-		_ = openBrowserURL(dashURL)
+func inspectActivePolicies(info *server.DaemonInfo) (hasActive, hasBuyer, hasSeller bool) {
+	out, err := callLiveAPI(info, http.MethodGet, "/v1/policies", nil)
+	if err != nil {
+		return false, false, false
 	}
-	return nil
+	list, ok := out.([]any)
+	if !ok {
+		return false, false, false
+	}
+	for _, item := range list {
+		pm, _ := item.(map[string]any)
+		active, _ := pm["active"].(bool)
+		if !active {
+			continue
+		}
+		hasActive = true
+		role := strings.ToLower(fmt.Sprint(pm["role"]))
+		if role == "both" || role == "buyer" {
+			hasBuyer = true
+		}
+		if role == "both" || role == "seller" {
+			hasSeller = true
+		}
+	}
+	return hasActive, hasBuyer, hasSeller
+}
+
+func resolveMainnetConfirm(confirmFlag string) string {
+	if c := strings.TrimSpace(confirmFlag); c != "" {
+		return c
+	}
+	return strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
+}
+
+func describeActivePolicy(info *server.DaemonInfo, hasBuyer, hasSeller bool, walletMode string, balanceSats uint64, confirmFlag string) string {
+	if info.Network == "main" && hasSeller && !hasBuyer && (walletMode == "client" || balanceSats > 0) {
+		if confirm := resolveMainnetConfirm(confirmFlag); confirm == "I_UNDERSTAND" {
+			if _, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", map[string]any{
+				"profile": "standard",
+				"preset":  "both",
+				"confirm": confirm,
+			}); err == nil {
+				return "ready (Mainnet bounded buyer + seller policy armed)"
+			}
+		}
+	}
+	if hasBuyer && hasSeller {
+		return "ready (buyer + seller policy active)"
+	}
+	if hasSeller {
+		return "seller ready (0-risk earning active · fund wallet to unlock buying)"
+	}
+	return "buyer policy active"
 }
 
 func ensureZeroConfigTradingPolicy(info *server.DaemonInfo, walletMode string, balanceSats uint64, confirmFlag string) string {
 	if info == nil {
 		return "uninitialized"
 	}
-	hasActive := false
-	hasBuyer := false
-	hasSeller := false
-	if out, err := callLiveAPI(info, http.MethodGet, "/v1/policies", nil); err == nil {
-		if list, ok := out.([]any); ok {
-			for _, item := range list {
-				pm, _ := item.(map[string]any)
-				if active, _ := pm["active"].(bool); active {
-					hasActive = true
-					role := strings.ToLower(fmt.Sprint(pm["role"]))
-					if role == "both" || role == "buyer" {
-						hasBuyer = true
-					}
-					if role == "both" || role == "seller" {
-						hasSeller = true
-					}
-				}
-			}
-		}
-	}
-	if hasActive {
-		// Upgrade Mainnet seller-only policy to bounded `both` automatically once funded or paired with BSV Desktop.
-		if info.Network == "main" && hasSeller && !hasBuyer && (walletMode == "client" || balanceSats > 0) {
-			confirm := strings.TrimSpace(confirmFlag)
-			if confirm == "" {
-				confirm = strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
-			}
-			if confirm == "I_UNDERSTAND" {
-				if _, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", map[string]any{
-					"profile": "standard",
-					"preset":  "both",
-					"confirm": confirm,
-				}); err == nil {
-					return "ready (Mainnet bounded buyer + seller policy armed)"
-				}
-			}
-		}
-		if hasBuyer && hasSeller {
-			return "ready (buyer + seller policy active)"
-		}
-		if hasSeller {
-			return "seller ready (0-risk earning active · fund wallet to unlock buying)"
-		}
-		return "buyer policy active"
+	if hasActive, hasBuyer, hasSeller := inspectActivePolicies(info); hasActive {
+		return describeActivePolicy(info, hasBuyer, hasSeller, walletMode, balanceSats, confirmFlag)
 	}
 
-	switch info.Network {
-	case "main":
-		confirm := strings.TrimSpace(confirmFlag)
-		if confirm == "" {
-			confirm = strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
-		}
-		if confirm != "I_UNDERSTAND" {
-			return "unarmed (pass --confirm I_UNDERSTAND on Mainnet)"
-		}
-		preset := "seller"
-		if walletMode == "client" || balanceSats > 0 {
-			preset = "both"
-		}
-		if _, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", map[string]any{
-			"profile": "standard",
-			"preset":  preset,
-			"confirm": confirm,
-		}); err == nil {
-			if preset == "both" {
-				return "ready (Mainnet bounded buyer + seller policy auto-armed)"
-			}
-			return "seller ready (Mainnet seller auto-armed · fund QR below to unlock buying)"
-		}
-		return "manual approval (`nektar policy approve --preset seller --confirm I_UNDERSTAND`)"
-	default:
+	if info.Network != "main" {
 		if _, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", map[string]any{
 			"profile": "easy",
 			"preset":  "both",
@@ -491,6 +531,25 @@ func ensureZeroConfigTradingPolicy(info *server.DaemonInfo, walletMode string, b
 		}
 		return "manual approval (`nektar policy approve --preset both`)"
 	}
+	confirm := resolveMainnetConfirm(confirmFlag)
+	if confirm != "I_UNDERSTAND" {
+		return "unarmed (pass --confirm I_UNDERSTAND on Mainnet)"
+	}
+	preset := "seller"
+	if walletMode == "client" || balanceSats > 0 {
+		preset = "both"
+	}
+	if _, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", map[string]any{
+		"profile": "standard",
+		"preset":  preset,
+		"confirm": confirm,
+	}); err == nil {
+		if preset == "both" {
+			return "ready (Mainnet bounded buyer + seller policy auto-armed)"
+		}
+		return "seller ready (Mainnet seller auto-armed · fund QR below to unlock buying)"
+	}
+	return "manual approval (`nektar policy approve --preset seller --confirm I_UNDERSTAND`)"
 }
 
 // cmdStop gracefully terminates the running background Nektar daemon and optionally removes login autostart.

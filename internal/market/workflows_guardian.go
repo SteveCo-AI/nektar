@@ -179,22 +179,16 @@ func (a *workflowActivities) EscrowGuardianDeliverExtractedKey(ctx context.Conte
 }
 
 func (a *workflowActivities) EscrowGuardianCheck(ctx context.Context, dealID, escTxID string, refundAfter uint64, defaultWaitSec int64) (escrowCheckResult, error) {
-	e := a.eng
+	return a.eng.escrowGuardianCheck(ctx, dealID, escTxID, refundAfter, defaultWaitSec), nil
+}
+
+func (e *Engine) escrowGuardianCheck(ctx context.Context, dealID, escTxID string, refundAfter uint64, defaultWaitSec int64) escrowCheckResult {
 	now := time.Now().Unix()
 	if e.mem == nil || e.mem.DB() == nil || e.mem.Chain() == nil {
-		return escrowCheckResult{NowUnix: now, Done: true, Status: "failed", Error: "memory/chain unavailable"}, nil
+		return escrowCheckResult{NowUnix: now, Done: true, Status: "failed", Error: "memory/chain unavailable"}
 	}
-	if dealID != "" {
-		if d, dErr := e.mem.DB().GetDeal(dealID); dErr == nil {
-			switch d.Status {
-			case "settled":
-				return escrowCheckResult{NowUnix: now, Done: true, Status: "claimed"}, nil
-			case "refunded":
-				return escrowCheckResult{NowUnix: now, Done: true, Status: "refunded"}, nil
-			case "key_extracted_onchain":
-				return escrowCheckResult{NowUnix: now, Done: true, Status: "key_extracted", ExtractedKeyHex: d.ClaimKeyHex}, nil
-			}
-		}
+	if res, done := e.checkTerminalEscrowDeal(dealID, now); done {
+		return res
 	}
 	waitSec := defaultWaitSec
 	if waitSec <= 0 {
@@ -202,8 +196,36 @@ func (a *workflowActivities) EscrowGuardianCheck(ctx context.Context, dealID, es
 	}
 	rep, rErr := ReconcileSingleEscrowObligation(ctx, e.mem.DB(), e.mem.Chain(), dealID, escTxID, now)
 	if rErr != nil {
-		return escrowCheckResult{NowUnix: now, NextWaitSec: waitSec, Error: rErr.Error()}, nil
+		return escrowCheckResult{NowUnix: now, NextWaitSec: waitSec, Error: rErr.Error()}
 	}
+	if res, handled := classifyEscrowReconcileReport(rep, now, waitSec); handled {
+		return res
+	}
+	waitSec = e.nextEscrowGuardianWait(ctx, refundAfter, now, waitSec)
+	return escrowCheckResult{NowUnix: now, Done: false, Status: "watching", NextWaitSec: waitSec}
+}
+
+func (e *Engine) checkTerminalEscrowDeal(dealID string, now int64) (escrowCheckResult, bool) {
+	if dealID == "" {
+		return escrowCheckResult{}, false
+	}
+	d, dErr := e.mem.DB().GetDeal(dealID)
+	if dErr != nil {
+		return escrowCheckResult{}, false
+	}
+	switch d.Status {
+	case "settled":
+		return escrowCheckResult{NowUnix: now, Done: true, Status: "claimed"}, true
+	case "refunded":
+		return escrowCheckResult{NowUnix: now, Done: true, Status: "refunded"}, true
+	case "key_extracted_onchain":
+		return escrowCheckResult{NowUnix: now, Done: true, Status: "key_extracted", ExtractedKeyHex: d.ClaimKeyHex}, true
+	default:
+		return escrowCheckResult{}, false
+	}
+}
+
+func classifyEscrowReconcileReport(rep ReconcileReport, now, waitSec int64) (escrowCheckResult, bool) {
 	if rep.KeysExtractedOnChain > 0 {
 		return escrowCheckResult{
 			NowUnix:            now,
@@ -211,39 +233,44 @@ func (a *workflowActivities) EscrowGuardianCheck(ctx context.Context, dealID, es
 			Status:             "key_extracted",
 			ExtractedKeyHex:    rep.ExtractedKeyHex,
 			ExtractedClaimTxID: rep.ExtractedClaimTxID,
-		}, nil
+		}, true
 	}
 	if rep.RefundsSettled > 0 {
 		refTx := ""
 		if len(rep.RefundTxIDs) > 0 {
 			refTx = rep.RefundTxIDs[0]
 		}
-		return escrowCheckResult{NowUnix: now, Done: true, Status: "refunded", RefundTxID: refTx}, nil
+		return escrowCheckResult{NowUnix: now, Done: true, Status: "refunded", RefundTxID: refTx}, true
 	}
 	if rep.RefundsBroadcast > 0 || rep.RefundPendingTxID != "" {
 		refTx := rep.RefundPendingTxID
 		if refTx == "" && len(rep.RefundTxIDs) > 0 {
 			refTx = rep.RefundTxIDs[0]
 		}
-		return escrowCheckResult{NowUnix: now, Done: false, Status: "refund_broadcast", RefundTxID: refTx, NextWaitSec: waitSec}, nil
+		return escrowCheckResult{NowUnix: now, Done: false, Status: "refund_broadcast", RefundTxID: refTx, NextWaitSec: waitSec}, true
 	}
+	return escrowCheckResult{}, false
+}
+
+func (e *Engine) nextEscrowGuardianWait(ctx context.Context, refundAfter uint64, now, waitSec int64) int64 {
 	if refundAfter >= 500_000_000 && int64(refundAfter) > now {
-		rem := int64(refundAfter) - now
-		if rem > waitSec {
-			waitSec = rem
+		if rem := int64(refundAfter) - now; rem > waitSec {
+			return rem
 		}
-	} else if refundAfter > 0 && refundAfter < 500_000_000 {
-		if curHeight, hErr := e.mem.Chain().Height(ctx); hErr == nil && uint64(curHeight) < refundAfter {
-			est := int64(refundAfter-uint64(curHeight)) * 60
-			if est > 600 {
-				est = 600
-			}
-			if est > waitSec {
-				waitSec = est
-			}
-		}
+		return waitSec
 	}
-	return escrowCheckResult{NowUnix: now, Done: false, Status: "watching", NextWaitSec: waitSec}, nil
+	if refundAfter == 0 || refundAfter >= 500_000_000 {
+		return waitSec
+	}
+	curHeight, hErr := e.mem.Chain().Height(ctx)
+	if hErr != nil || uint64(curHeight) >= refundAfter {
+		return waitSec
+	}
+	est := min(int64(refundAfter-uint64(curHeight))*60, 600)
+	if est > waitSec {
+		return est
+	}
+	return waitSec
 }
 
 func (e *Engine) saveEscrowGuardianState(st EscrowGuardianState) error {

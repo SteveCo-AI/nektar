@@ -102,6 +102,195 @@ func collectDerivationRuleRefs(step *reasoning.DerivationStep, seen map[reasonin
 	}
 }
 
+func (s *Service) mergeCitedDomainRules(ctx context.Context, claims []reasoning.Claim, committedRules []reasoning.CommittedRule) []reasoning.CommittedRule {
+	citedOntIDs := make(map[string]bool)
+	for _, c := range claims {
+		for _, ref := range c.Cites {
+			if oid, err := s.db.FragmentOntologyID(ref.Shard, ref.Seq); err == nil && oid != "" {
+				citedOntIDs[strings.ToLower(oid)] = true
+			}
+		}
+	}
+	if len(citedOntIDs) == 0 {
+		return committedRules
+	}
+	seenRH := make(map[string]bool, len(committedRules))
+	for _, cr := range committedRules {
+		seenRH[cr.RuleHash] = true
+	}
+	for _, dr := range s.domainOntologyCommittedRules(ctx, citedOntIDs) {
+		if !seenRH[dr.RuleHash] {
+			seenRH[dr.RuleHash] = true
+			committedRules = append(committedRules, dr)
+		}
+	}
+	return committedRules
+}
+
+func (s *Service) appendAcceptedEdgeAtoms(shard string, seq int64, textOut string) string {
+	edges, eErr := s.db.ListKnowledgeEdges(store.KnowledgeEdgeFilter{
+		Shard:  shard,
+		Seq:    seq,
+		Status: "accepted",
+	})
+	if eErr != nil || len(edges) == 0 {
+		return textOut
+	}
+	var extraLines []string
+	for _, edge := range edges {
+		if edge.EvidenceQuote != "" && !strings.Contains(textOut, edge.EvidenceQuote) {
+			continue
+		}
+		extraLines = append(extraLines, knowledgeEdgeToMangleAtoms(edge)...)
+	}
+	if len(extraLines) == 0 {
+		return textOut
+	}
+	return strings.TrimRight(textOut, "\n") + "\n" + strings.Join(extraLines, "\n")
+}
+
+func collectGroundedClaimOutputs(report *reasoning.GroundingReport) ([]string, []reasoning.FragmentRef, []reasoning.FragmentRef) {
+	var parts []string
+	seenRefs := make(map[reasoning.FragmentRef]bool)
+	var refs []reasoning.FragmentRef
+	seenRuleRefs := make(map[reasoning.FragmentRef]bool)
+	var ruleRefs []reasoning.FragmentRef
+	for _, gc := range report.Claims {
+		if !gc.Grounded {
+			continue
+		}
+		parts = append(parts, gc.Text)
+		for _, r := range gc.Cites {
+			if !seenRefs[r] {
+				seenRefs[r] = true
+				refs = append(refs, r)
+			}
+		}
+		for _, q := range gc.Quotes {
+			r := reasoning.FragmentRef{Shard: q.Shard, Seq: q.Seq}
+			if !seenRefs[r] {
+				seenRefs[r] = true
+				refs = append(refs, r)
+			}
+		}
+		if gc.Derivation != nil {
+			collectDerivationRuleRefs(gc.Derivation, seenRuleRefs, &ruleRefs)
+		}
+	}
+	return parts, refs, ruleRefs
+}
+
+func (s *Service) signAndCommitReceipt(
+	ctx context.Context,
+	rcp *reasoning.Receipt,
+	refs []reasoning.FragmentRef,
+	autoAnchor bool,
+) (rcpHash, tok, anchorTxID string, err error) {
+	if err := reasoning.VerifyDelegations(*rcp); err != nil {
+		return "", "", "", err
+	}
+	// F-32: strictly sign every receipt under core.TagReceiptSig using the node's BRC-43 signing key (fail closed).
+	signPub, pErr := s.port.SigningPubKey(ctx)
+	if pErr != nil || signPub == nil {
+		if pErr == nil {
+			pErr = errors.New("nil signing public key")
+		}
+		return "", "", "", fmt.Errorf("memory: load receipt signing key: %w", pErr)
+	}
+	rcp.IssuerPub = hex.EncodeToString(signPub.Compressed())
+	signDigest, dErr := reasoning.ReceiptSignDigest(*rcp)
+	if dErr != nil {
+		return "", "", "", fmt.Errorf("memory: compute receipt sign digest: %w", dErr)
+	}
+	issuerSig, sErr := s.port.SignDigest(ctx, signDigest)
+	if sErr != nil || len(issuerSig) == 0 {
+		if sErr == nil {
+			sErr = errors.New("empty signature")
+		}
+		return "", "", "", fmt.Errorf("memory: sign receipt: %w", sErr)
+	}
+	rcp.IssuerSig = hex.EncodeToString(issuerSig)
+	rcpHash, err = reasoning.ReceiptHash(*rcp)
+	if err != nil {
+		return "", "", "", err
+	}
+	tok, err = reasoning.ReceiptToken(rcpHash)
+	if err != nil {
+		return "", "", "", err
+	}
+	bodyJSON, err := core.CanonicalJSON(*rcp)
+	if err != nil {
+		return "", "", "", err
+	}
+
+	// Atomically commit receipt fragment (__receipts__), receipts index, and citation edges in ONE SQLite tx!
+	now := rcp.Timestamp
+	prov := core.Provenance{
+		Source:  "receipt",
+		Time:    now,
+		ModelID: s.modelID.Provider + "/" + s.modelID.Release,
+	}
+	sigBytes, err := s.port.SignDigest(ctx, core.ProvenanceDigest(bodyJSON, prov))
+	if err != nil {
+		return "", "", "", fmt.Errorf("memory: sign receipt provenance: %w", err)
+	}
+	prov.Signature = sigBytes
+	provBytes := core.SerializeProvenance(prov)
+	hdp := core.ComputeHDPV2(bodyJSON, prov)
+	hdpHex := core.ToHex(hdp)
+	mpe, mErr := buildCommittedFragmentMPE(fragmentMPESpec{
+		shard:       ReceiptsShard,
+		hdpHex:      hdpHex,
+		prov:        prov,
+		level:       0,
+		class:       "receipt",
+		dataHashHex: core.ToHex(core.SHA256(bodyJSON)),
+	})
+	if mErr != nil || mpe == nil {
+		return "", "", "", fmt.Errorf("memory: build receipt L1 MPE: %w", mErr)
+	}
+	leaf := core.ComputeLeaf(core.Fragment{
+		Data:       bodyJSON,
+		Provenance: prov,
+		HDP:        hdp,
+		MPERoot:    mpe.Root,
+	})
+	fragRec := store.FragmentRecord{
+		Shard:      ReceiptsShard,
+		HDP:        hdpHex,
+		Leaf:       core.ToHex(leaf),
+		MPERoot:    mpe.RootHex,
+		Data:       bodyJSON,
+		Provenance: provBytes,
+		Class:      "receipt",
+		Public:     true,
+		BatchN:     -1,
+		LeafIndex:  -1,
+		CreatedAt:  now,
+	}
+	cites := make([]store.CitationEdge, 0, len(refs))
+	for _, r := range refs {
+		cites = append(cites, store.CitationEdge{Shard: r.Shard, Seq: r.Seq, ReceiptHash: rcpHash})
+	}
+	if _, err := s.db.CommitReceiptAtomic(fragRec, store.ReceiptRecord{
+		ReceiptHash: rcpHash,
+		BodyJSON:    bodyJSON,
+		CreatedAt:   now,
+	}, cites); err != nil {
+		return "", "", "", err
+	}
+	if autoAnchor {
+		a, aErr := s.AnchorShard(ctx, ReceiptsShard)
+		if aErr != nil {
+			return "", "", "", aErr
+		}
+		if a != nil {
+			anchorTxID = a.TxID
+		}
+	}
+	return rcpHash, tok, anchorTxID, nil
+}
+
 // GroundedAnswer verifies claims against authorized, cryptographically verified fragments,
 // evaluates committed __ontology__ Mangle rules with proof-carrying derivations, strips ungrounded claims,
 // commits the receipt to __receipts__, and returns the nektarr1.* receipt footer.
@@ -131,41 +320,16 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 	copy(committedRules, s.committedRules)
 	s.mu.RUnlock()
 
-	// Collect any committed domain ontologies & Bridge Shards referenced by cited fragments' accepted JevGraph edges.
-	citedOntIDs := make(map[string]bool)
-	for _, c := range in.Claims {
-		for _, ref := range c.Cites {
-			if oid, err := s.db.FragmentOntologyID(ref.Shard, ref.Seq); err == nil && oid != "" {
-				citedOntIDs[strings.ToLower(oid)] = true
-			}
-		}
-	}
-	if len(citedOntIDs) > 0 {
-		seenRH := make(map[string]bool, len(committedRules))
-		for _, cr := range committedRules {
-			seenRH[cr.RuleHash] = true
-		}
-		for _, dr := range s.domainOntologyCommittedRules(ctx, citedOntIDs) {
-			if !seenRH[dr.RuleHash] {
-				seenRH[dr.RuleHash] = true
-				committedRules = append(committedRules, dr)
-			}
-		}
-	}
+	committedRules = s.mergeCitedDomainRules(ctx, in.Claims, committedRules)
 
-	type batchKey struct {
-		shard string
-		n     int64
-	}
-	spvMemos := make(map[batchKey]*contracts.AnchorBatchMemo)
+	spvMemos := make(map[recallBatchKey]*contracts.AnchorBatchMemo)
 	supCache := make(map[string]map[int64]int64)
-	isSuperseded := func(shard string, seq int64) bool {
-		m, ok := supCache[shard]
-		if !ok {
-			m = s.CollectSupersededSeqs(shard)
-			supCache[shard] = m
-		}
-		return m[seq] > 0
+	openOpts := openPlaintextOpts{
+		principal:       principal,
+		callerPub:       callerPub,
+		clearance:       in.Clearance,
+		disallowBorg:    in.DisallowBorg,
+		disallowPrivate: in.DisallowPrivate,
 	}
 
 	detailedFetch := func(ref reasoning.FragmentRef) (bool, string, string) {
@@ -173,8 +337,12 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 		if err != nil || r.Forgotten {
 			return false, "", ""
 		}
-		// Never ground new answers on cryptographically superseded facts!
-		if isSuperseded(ref.Shard, ref.Seq) {
+		m, cached := supCache[ref.Shard]
+		if !cached {
+			m = s.CollectSupersededSeqs(ref.Shard)
+			supCache[ref.Shard] = m
+		}
+		if m[ref.Seq] > 0 {
 			return false, "", ""
 		}
 		dec, err := policy.Authorize(polText, principal, "read", policy.Resource{
@@ -184,23 +352,18 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 			Shard: r.Shard,
 			Class: r.Class,
 		})
-		if err != nil || !dec.Allow {
+		if err != nil || !dec.Allow || !verifyStoredFragmentLeaf(r) {
 			return false, "", ""
 		}
-		// Local cryptographic integrity gate: verify unified leaf commitment AND framed v2 HDP!
-		if !verifyStoredFragmentLeaf(r) {
-			return false, "", ""
-		}
-		pt, ok := s.openFragmentPlaintext(ctx, r, principal, callerPub, in.Clearance, in.DisallowBorg, in.DisallowPrivate)
+		pt, ok := s.openFragmentPlaintext(ctx, r, openOpts)
 		if !ok {
 			return false, "", ""
 		}
-		// Optional strict SPV mode: reject fragments not yet mined & SPV-verified against PoW headers.
 		if in.RequireSettledSPV {
 			if r.BatchN < 0 {
 				return false, "", ""
 			}
-			bk := batchKey{shard: r.Shard, n: r.BatchN}
+			bk := recallBatchKey{shard: r.Shard, n: r.BatchN}
 			_, vr, nextMemo, pErr := s.proveWithMemo(ctx, r.Shard, r.Seq, ownerPrincipal(), spvMemos[bk])
 			if nextMemo != nil {
 				spvMemos[bk] = nextMemo
@@ -209,25 +372,7 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 				return false, "", ""
 			}
 		}
-		textOut := string(pt)
-		// Append strictly sanitized ground Mangle atoms from accepted JevGraph edges whose evidence
-		// quote is verbatim-verified inside this fragment's plaintext.
-		if edges, eErr := s.db.ListKnowledgeEdges(store.KnowledgeEdgeFilter{
-			Shard:  ref.Shard,
-			Seq:    ref.Seq,
-			Status: "accepted",
-		}); eErr == nil && len(edges) > 0 {
-			var extraLines []string
-			for _, edge := range edges {
-				if edge.EvidenceQuote != "" && !strings.Contains(textOut, edge.EvidenceQuote) {
-					continue
-				}
-				extraLines = append(extraLines, knowledgeEdgeToMangleAtoms(edge)...)
-			}
-			if len(extraLines) > 0 {
-				textOut = strings.TrimRight(textOut, "\n") + "\n" + strings.Join(extraLines, "\n")
-			}
-		}
+		textOut := s.appendAcceptedEdgeAtoms(ref.Shard, ref.Seq, string(pt))
 		return true, textOut, r.HDP
 	}
 
@@ -236,35 +381,7 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 		return nil, err
 	}
 
-	// Build grounded answer strictly from kept grounded claims.
-	var parts []string
-	seenRefs := make(map[reasoning.FragmentRef]bool)
-	var refs []reasoning.FragmentRef
-	seenRuleRefs := make(map[reasoning.FragmentRef]bool)
-	var ruleRefs []reasoning.FragmentRef
-	for _, gc := range report.Claims {
-		if !gc.Grounded {
-			continue
-		}
-		parts = append(parts, gc.Text)
-		for _, r := range gc.Cites {
-			if !seenRefs[r] {
-				seenRefs[r] = true
-				refs = append(refs, r)
-			}
-		}
-		for _, q := range gc.Quotes {
-			r := reasoning.FragmentRef{Shard: q.Shard, Seq: q.Seq}
-			if !seenRefs[r] {
-				seenRefs[r] = true
-				refs = append(refs, r)
-			}
-		}
-		if gc.Derivation != nil {
-			collectDerivationRuleRefs(gc.Derivation, seenRuleRefs, &ruleRefs)
-		}
-	}
-
+	parts, refs, ruleRefs := collectGroundedClaimOutputs(report)
 	// Honesty rule: if nothing grounded, never emit a receipt footer!
 	if len(parts) == 0 {
 		return &GroundedAnswerResult{
@@ -296,99 +413,9 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 		Delegations:         in.Delegations,
 		Payment:             in.Payment,
 	}
-	if err := reasoning.VerifyDelegations(rcp); err != nil {
-		return nil, err
-	}
-	// F-32: strictly sign every receipt under core.TagReceiptSig using the node's BRC-43 signing key (fail closed).
-	signPub, pErr := s.port.SigningPubKey(ctx)
-	if pErr != nil || signPub == nil {
-		if pErr == nil {
-			pErr = errors.New("nil signing public key")
-		}
-		return nil, fmt.Errorf("memory: load receipt signing key: %w", pErr)
-	}
-	rcp.IssuerPub = hex.EncodeToString(signPub.Compressed())
-	signDigest, dErr := reasoning.ReceiptSignDigest(rcp)
-	if dErr != nil {
-		return nil, fmt.Errorf("memory: compute receipt sign digest: %w", dErr)
-	}
-	issuerSig, sErr := s.port.SignDigest(ctx, signDigest)
-	if sErr != nil || len(issuerSig) == 0 {
-		if sErr == nil {
-			sErr = errors.New("empty signature")
-		}
-		return nil, fmt.Errorf("memory: sign receipt: %w", sErr)
-	}
-	rcp.IssuerSig = hex.EncodeToString(issuerSig)
-	rcpHash, err := reasoning.ReceiptHash(rcp)
+	rcpHash, tok, anchorTxID, err := s.signAndCommitReceipt(ctx, &rcp, refs, in.AutoAnchor)
 	if err != nil {
 		return nil, err
-	}
-	tok, err := reasoning.ReceiptToken(rcpHash)
-	if err != nil {
-		return nil, err
-	}
-	bodyJSON, err := core.CanonicalJSON(rcp)
-	if err != nil {
-		return nil, err
-	}
-
-	// Atomically commit receipt fragment (__receipts__), receipts index, and citation edges in ONE SQLite tx!
-	now := rcp.Timestamp
-	prov := core.Provenance{
-		Source:  "receipt",
-		Time:    now,
-		ModelID: s.modelID.Provider + "/" + s.modelID.Release,
-	}
-	sigBytes, err := s.port.SignDigest(ctx, core.ProvenanceDigest(bodyJSON, prov))
-	if err != nil {
-		return nil, fmt.Errorf("memory: sign receipt provenance: %w", err)
-	}
-	prov.Signature = sigBytes
-	provBytes := core.SerializeProvenance(prov)
-	hdp := core.ComputeHDPV2(bodyJSON, prov)
-	hdpHex := core.ToHex(hdp)
-	mpe, mErr := buildCommittedFragmentMPE(ReceiptsShard, hdpHex, prov, 0, "receipt", "", "", "", core.ToHex(core.SHA256(bodyJSON)))
-	if mErr != nil || mpe == nil {
-		return nil, fmt.Errorf("memory: build receipt L1 MPE: %w", mErr)
-	}
-	leaf := core.ComputeLeaf(core.Fragment{
-		Data:       bodyJSON,
-		Provenance: prov,
-		HDP:        hdp,
-		MPERoot:    mpe.Root,
-	})
-	fragRec := store.FragmentRecord{
-		Shard:      ReceiptsShard,
-		HDP:        hdpHex,
-		Leaf:       core.ToHex(leaf),
-		MPERoot:    mpe.RootHex,
-		Data:       bodyJSON,
-		Provenance: provBytes,
-		Class:      "receipt",
-		Public:     true,
-		BatchN:     -1,
-		LeafIndex:  -1,
-		CreatedAt:  now,
-	}
-	cites := make([]store.CitationEdge, 0, len(refs))
-	for _, r := range refs {
-		cites = append(cites, store.CitationEdge{Shard: r.Shard, Seq: r.Seq, ReceiptHash: rcpHash})
-	}
-	if _, err := s.db.CommitReceiptAtomic(fragRec, store.ReceiptRecord{
-		ReceiptHash: rcpHash,
-		BodyJSON:    bodyJSON,
-		CreatedAt:   now,
-	}, cites); err != nil {
-		return nil, err
-	}
-	var anchorTxID string
-	if in.AutoAnchor {
-		if a, aErr := s.AnchorShard(ctx, ReceiptsShard); aErr != nil {
-			return nil, aErr
-		} else if a != nil {
-			anchorTxID = a.TxID
-		}
 	}
 
 	verifyURL := s.verifyBaseURL + "/" + tok
@@ -429,189 +456,175 @@ type ReceiptVerification struct {
 	TruthNote            string             `json:"truthNote"`
 }
 
-// VerifyReceipt validates a nektarr1.* token or 64-hex hash, its §16 delegations, its issuer signature,
-// its committed __policies__ / __ontology__ proof-carrying derivations, and its cited SPV proofs.
-func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*ReceiptVerification, error) {
+type verifiedFactInfo struct {
+	text string
+	hdp  string
+}
+
+func (s *Service) loadAndCheckReceiptEnvelope(tokenOrHash string) (*store.ReceiptRecord, *reasoning.Receipt, *ReceiptVerification) {
 	h, err := reasoning.ParseReceiptToken(tokenOrHash)
 	if err != nil {
-		return &ReceiptVerification{Verdict: "red", Reason: err.Error(), TruthNote: reasoning.TruthNote}, nil
+		return nil, nil, &ReceiptVerification{Verdict: "red", Reason: err.Error(), TruthNote: reasoning.TruthNote}
 	}
 	tok, _ := reasoning.ReceiptToken(h)
 	rec, err := s.db.GetReceipt(h)
 	if err != nil {
-		return &ReceiptVerification{
+		return nil, nil, &ReceiptVerification{
 			Verdict:      "red",
 			Reason:       "receipt not found",
 			ReceiptHash:  h,
 			ReceiptToken: tok,
 			TruthNote:    reasoning.TruthNote,
-		}, nil
+		}
 	}
 	var rcp reasoning.Receipt
 	if err := json.Unmarshal(rec.BodyJSON, &rcp); err != nil {
-		return &ReceiptVerification{Verdict: "red", Reason: "corrupt receipt JSON", ReceiptHash: h, ReceiptToken: tok, TruthNote: reasoning.TruthNote}, nil
+		return nil, nil, &ReceiptVerification{Verdict: "red", Reason: "corrupt receipt JSON", ReceiptHash: h, ReceiptToken: tok, TruthNote: reasoning.TruthNote}
 	}
 	recomputed, err := reasoning.ReceiptHash(rcp)
 	if err != nil || recomputed != h {
-		return &ReceiptVerification{Verdict: "red", Reason: "receipt hash mismatch", ReceiptHash: h, ReceiptToken: tok, TruthNote: reasoning.TruthNote}, nil
+		return nil, nil, &ReceiptVerification{Verdict: "red", Reason: "receipt hash mismatch", ReceiptHash: h, ReceiptToken: tok, TruthNote: reasoning.TruthNote}
 	}
 	if err := reasoning.VerifyDelegations(rcp); err != nil {
-		return &ReceiptVerification{Verdict: "red", Reason: err.Error(), ReceiptHash: h, ReceiptToken: tok, Receipt: &rcp, TruthNote: reasoning.TruthNote}, nil
+		return nil, nil, &ReceiptVerification{Verdict: "red", Reason: err.Error(), ReceiptHash: h, ReceiptToken: tok, Receipt: &rcp, TruthNote: reasoning.TruthNote}
 	}
 	if err := reasoning.VerifyReceiptSignature(rcp); err != nil {
-		return &ReceiptVerification{Verdict: "red", Reason: err.Error(), ReceiptHash: h, ReceiptToken: tok, Receipt: &rcp, TruthNote: reasoning.TruthNote}, nil
+		return nil, nil, &ReceiptVerification{Verdict: "red", Reason: err.Error(), ReceiptHash: h, ReceiptToken: tok, Receipt: &rcp, TruthNote: reasoning.TruthNote}
 	}
+	return &rec, &rcp, &ReceiptVerification{
+		ReceiptHash:  h,
+		ReceiptToken: tok,
+		Receipt:      &rcp,
+		TruthNote:    reasoning.TruthNote,
+	}
+}
 
-	receiptAnchored := false
-	if rec.ShardSeq > 0 {
-		if _, rvr, _, rpErr := s.proveWithMemo(ctx, ReceiptsShard, rec.ShardSeq, ownerPrincipal(), nil); rpErr == nil && rvr != nil && rvr.OK && rvr.Settled {
-			receiptAnchored = true
+func (s *Service) verifyReceiptPolicyCommitment(ctx context.Context, rcp *reasoning.Receipt, out *ReceiptVerification) bool {
+	if rcp.PolicyRef == nil || rcp.PolicyRef.Shard == "" || rcp.PolicyRef.Seq <= 0 {
+		return true
+	}
+	pf, pErr := s.db.GetFragment(rcp.PolicyRef.Shard, rcp.PolicyRef.Seq)
+	if pErr != nil || pf.Forgotten || !verifyStoredFragmentLeaf(pf) {
+		out.Verdict = "red"
+		out.OK = false
+		out.Reason = fmt.Sprintf("committed policy fragment %s#%d missing or tampered", rcp.PolicyRef.Shard, rcp.PolicyRef.Seq)
+		return false
+	}
+	if rcp.PolicyCommitHash != "" {
+		var pObj struct {
+			Hash string `json:"hash"`
 		}
-	}
-	out := &ReceiptVerification{
-		ReceiptHash:     h,
-		ReceiptToken:    tok,
-		Receipt:         &rcp,
-		ReceiptAnchored: receiptAnchored,
-		TruthNote:       reasoning.TruthNote,
-	}
-
-	// Verify __policies__ commitment if referenced by the receipt.
-	if rcp.PolicyRef != nil && rcp.PolicyRef.Shard != "" && rcp.PolicyRef.Seq > 0 {
-		pf, pErr := s.db.GetFragment(rcp.PolicyRef.Shard, rcp.PolicyRef.Seq)
-		if pErr != nil || pf.Forgotten || !verifyStoredFragmentLeaf(pf) {
+		if json.Unmarshal(pf.Data, &pObj) != nil || !strings.EqualFold(pObj.Hash, rcp.PolicyCommitHash) {
 			out.Verdict = "red"
 			out.OK = false
-			out.Reason = fmt.Sprintf("committed policy fragment %s#%d missing or tampered", rcp.PolicyRef.Shard, rcp.PolicyRef.Seq)
-			return out, nil
+			out.Reason = "receipt policyCommitHash mismatches committed __policies__ fragment"
+			return false
 		}
-		if rcp.PolicyCommitHash != "" {
-			var pObj struct {
-				Hash string `json:"hash"`
-			}
-			if json.Unmarshal(pf.Data, &pObj) != nil || !strings.EqualFold(pObj.Hash, rcp.PolicyCommitHash) {
-				out.Verdict = "red"
-				out.OK = false
-				out.Reason = "receipt policyCommitHash mismatches committed __policies__ fragment"
-				return out, nil
-			}
+	}
+	if pf.BatchN >= 0 {
+		if _, pvr, _, err := s.proveWithMemo(ctx, pf.Shard, pf.Seq, ownerPrincipal(), nil); err == nil && pvr != nil && pvr.OK && pvr.Settled {
+			out.PolicyAnchored = true
 		}
-		if pf.BatchN >= 0 {
-			if _, pvr, _, err := s.proveWithMemo(ctx, pf.Shard, pf.Seq, ownerPrincipal(), nil); err == nil && pvr != nil && pvr.OK && pvr.Settled {
-				out.PolicyAnchored = true
+	}
+	return true
+}
+
+func extractRuleHashesFromFragment(rr reasoning.FragmentRef, rf store.FragmentRecord) (map[string]bool, string) {
+	hset := make(map[string]bool)
+	addAll := func(rules []string) {
+		for _, rt := range rules {
+			if strings.TrimSpace(rt) != "" {
+				hset[reasoning.ComputeRuleHash(rt)] = true
 			}
 		}
 	}
+	switch rf.Class {
+	case "ontology:tbox":
+		ont, oErr := jevgraph.ParseOntologyAuto(rf.Data)
+		if oErr != nil {
+			return nil, fmt.Sprintf("corrupt domain ontology fragment %s#%d: %v", rr.Shard, rr.Seq, oErr)
+		}
+		comp, cErr := jevgraph.Compile(ont)
+		if cErr != nil {
+			return nil, fmt.Sprintf("invalid domain ontology fragment %s#%d: %v", rr.Shard, rr.Seq, cErr)
+		}
+		addAll(comp.MangleRules)
+	case "ontology:bridge":
+		var bm jevgraph.BridgeManifest
+		if bErr := json.Unmarshal(rf.Data, &bm); bErr != nil {
+			return nil, fmt.Sprintf("corrupt ontology bridge fragment %s#%d", rr.Shard, rr.Seq)
+		}
+		_, rules, cErr := jevgraph.CompileBridgeRules(&bm)
+		if cErr != nil {
+			return nil, fmt.Sprintf("invalid ontology bridge fragment %s#%d: %v", rr.Shard, rr.Seq, cErr)
+		}
+		addAll(rules)
+	default:
+		var ax struct {
+			CompiledRule  string   `json:"compiledRule"`
+			CompiledRules []string `json:"compiledRules"`
+			RuleText      string   `json:"ruleText"`
+		}
+		if json.Unmarshal(rf.Data, &ax) != nil {
+			return nil, fmt.Sprintf("corrupt ontology rule fragment %s#%d", rr.Shard, rr.Seq)
+		}
+		addAll(ax.CompiledRules)
+		addAll([]string{ax.CompiledRule, ax.RuleText})
+	}
+	return hset, ""
+}
 
-	// Verify __ontology__ rules & check anchored status.
+func (s *Service) verifyReceiptOntologyRules(ctx context.Context, rcp *reasoning.Receipt, out *ReceiptVerification) (map[reasoning.FragmentRef]map[string]bool, bool) {
 	ruleHashesByRef := make(map[reasoning.FragmentRef]map[string]bool)
-	if len(rcp.RuleRefs) > 0 || len(rcp.Derivations) > 0 {
-		seenRR := make(map[reasoning.FragmentRef]bool)
-		var allRuleRefs []reasoning.FragmentRef
-		for _, rr := range rcp.RuleRefs {
-			if !seenRR[rr] {
-				seenRR[rr] = true
-				allRuleRefs = append(allRuleRefs, rr)
-			}
-		}
-		for i := range rcp.Derivations {
-			collectDerivationRuleRefs(&rcp.Derivations[i], seenRR, &allRuleRefs)
-		}
-		allRulesMined := len(allRuleRefs) > 0
-		for _, rr := range allRuleRefs {
-			rf, rErr := s.db.GetFragment(rr.Shard, rr.Seq)
-			if rErr != nil || rf.Forgotten || !verifyStoredFragmentLeaf(rf) {
-				out.Verdict = "red"
-				out.OK = false
-				out.Reason = fmt.Sprintf("committed ontology rule %s#%d missing or tampered", rr.Shard, rr.Seq)
-				return out, nil
-			}
-			hset := make(map[string]bool)
-			switch rf.Class {
-			case "ontology:tbox":
-				ont, oErr := jevgraph.ParseOntologyAuto(rf.Data)
-				if oErr != nil {
-					out.Verdict = "red"
-					out.OK = false
-					out.Reason = fmt.Sprintf("corrupt domain ontology fragment %s#%d: %v", rr.Shard, rr.Seq, oErr)
-					return out, nil
-				}
-				comp, cErr := jevgraph.Compile(ont)
-				if cErr != nil {
-					out.Verdict = "red"
-					out.OK = false
-					out.Reason = fmt.Sprintf("invalid domain ontology fragment %s#%d: %v", rr.Shard, rr.Seq, cErr)
-					return out, nil
-				}
-				for _, rt := range comp.MangleRules {
-					if strings.TrimSpace(rt) != "" {
-						hset[reasoning.ComputeRuleHash(rt)] = true
-					}
-				}
-			case "ontology:bridge":
-				var bm jevgraph.BridgeManifest
-				if bErr := json.Unmarshal(rf.Data, &bm); bErr != nil {
-					out.Verdict = "red"
-					out.OK = false
-					out.Reason = fmt.Sprintf("corrupt ontology bridge fragment %s#%d", rr.Shard, rr.Seq)
-					return out, nil
-				}
-				_, rules, cErr := jevgraph.CompileBridgeRules(&bm)
-				if cErr != nil {
-					out.Verdict = "red"
-					out.OK = false
-					out.Reason = fmt.Sprintf("invalid ontology bridge fragment %s#%d: %v", rr.Shard, rr.Seq, cErr)
-					return out, nil
-				}
-				for _, rt := range rules {
-					if strings.TrimSpace(rt) != "" {
-						hset[reasoning.ComputeRuleHash(rt)] = true
-					}
-				}
-			default:
-				var ax struct {
-					CompiledRule  string   `json:"compiledRule"`
-					CompiledRules []string `json:"compiledRules"`
-					RuleText      string   `json:"ruleText"`
-				}
-				if json.Unmarshal(rf.Data, &ax) != nil {
-					out.Verdict = "red"
-					out.OK = false
-					out.Reason = fmt.Sprintf("corrupt ontology rule fragment %s#%d", rr.Shard, rr.Seq)
-					return out, nil
-				}
-				for _, rt := range ax.CompiledRules {
-					if strings.TrimSpace(rt) != "" {
-						hset[reasoning.ComputeRuleHash(rt)] = true
-					}
-				}
-				if strings.TrimSpace(ax.CompiledRule) != "" {
-					hset[reasoning.ComputeRuleHash(ax.CompiledRule)] = true
-				}
-				if strings.TrimSpace(ax.RuleText) != "" {
-					hset[reasoning.ComputeRuleHash(ax.RuleText)] = true
-				}
-			}
-			ruleHashesByRef[rr] = hset
-			if rf.BatchN < 0 {
-				allRulesMined = false
-			} else if _, rvr, _, err := s.proveWithMemo(ctx, rf.Shard, rf.Seq, ownerPrincipal(), nil); err != nil || rvr == nil || !rvr.OK || !rvr.Settled {
-				allRulesMined = false
-			}
-		}
-		out.OntologyAnchored = allRulesMined
+	if len(rcp.RuleRefs) == 0 && len(rcp.Derivations) == 0 {
+		return ruleHashesByRef, true
 	}
+	seenRR := make(map[reasoning.FragmentRef]bool)
+	var allRuleRefs []reasoning.FragmentRef
+	for _, rr := range rcp.RuleRefs {
+		if !seenRR[rr] {
+			seenRR[rr] = true
+			allRuleRefs = append(allRuleRefs, rr)
+		}
+	}
+	for i := range rcp.Derivations {
+		collectDerivationRuleRefs(&rcp.Derivations[i], seenRR, &allRuleRefs)
+	}
+	allRulesMined := len(allRuleRefs) > 0
+	for _, rr := range allRuleRefs {
+		rf, rErr := s.db.GetFragment(rr.Shard, rr.Seq)
+		if rErr != nil || rf.Forgotten || !verifyStoredFragmentLeaf(rf) {
+			out.Verdict = "red"
+			out.OK = false
+			out.Reason = fmt.Sprintf("committed ontology rule %s#%d missing or tampered", rr.Shard, rr.Seq)
+			return nil, false
+		}
+		hset, failReason := extractRuleHashesFromFragment(rr, rf)
+		if failReason != "" {
+			out.Verdict = "red"
+			out.OK = false
+			out.Reason = failReason
+			return nil, false
+		}
+		ruleHashesByRef[rr] = hset
+		if rf.BatchN < 0 {
+			allRulesMined = false
+		} else if _, rvr, _, err := s.proveWithMemo(ctx, rf.Shard, rf.Seq, ownerPrincipal(), nil); err != nil || rvr == nil || !rvr.OK || !rvr.Settled {
+			allRulesMined = false
+		}
+	}
+	out.OntologyAnchored = allRulesMined
+	return ruleHashesByRef, true
+}
 
-	type batchKey struct {
-		shard string
-		n     int64
-	}
-	spvMemos := make(map[batchKey]*contracts.AnchorBatchMemo)
+func (s *Service) verifyReceiptCitations(ctx context.Context, rcp *reasoning.Receipt, out *ReceiptVerification) map[reasoning.FragmentRef]verifiedFactInfo {
+	spvMemos := make(map[recallBatchKey]*contracts.AnchorBatchMemo)
 	supCache := make(map[string]map[int64]int64)
-	factPlaintextByRef := make(map[reasoning.FragmentRef]struct {
-		text string
-		hdp  string
-	})
+	factPlaintextByRef := make(map[reasoning.FragmentRef]verifiedFactInfo)
+	openOpts := openPlaintextOpts{
+		principal: ownerPrincipal(),
+		callerPub: s.port.IdentityPubHex(),
+	}
 
 	for _, ref := range rcp.FragmentRefs {
 		out.CitationsChecked++
@@ -624,11 +637,8 @@ func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*Recei
 			out.CitationsInvalid++
 			continue
 		}
-		if pt, ok := s.openFragmentPlaintext(ctx, f, ownerPrincipal(), s.port.IdentityPubHex(), nil, false, false); ok {
-			factPlaintextByRef[ref] = struct {
-				text string
-				hdp  string
-			}{text: string(pt), hdp: f.HDP}
+		if pt, ok := s.openFragmentPlaintext(ctx, f, openOpts); ok {
+			factPlaintextByRef[ref] = verifiedFactInfo{text: string(pt), hdp: f.HDP}
 		}
 		m, cached := supCache[ref.Shard]
 		if !cached {
@@ -639,29 +649,38 @@ func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*Recei
 			out.CitationsSuperseded++
 			out.SupersededRefs = append(out.SupersededRefs, fmt.Sprintf("%s#%d->#%d", ref.Shard, ref.Seq, newerSeq))
 		}
-		if f.BatchN >= 0 {
-			bk := batchKey{shard: ref.Shard, n: f.BatchN}
-			_, vr, nextMemo, pErr := s.proveWithMemo(ctx, ref.Shard, ref.Seq, ownerPrincipal(), spvMemos[bk])
-			if nextMemo != nil {
-				spvMemos[bk] = nextMemo
-			}
-			if pErr != nil || vr == nil {
+		if f.BatchN < 0 {
+			continue
+		}
+		bk := recallBatchKey{shard: ref.Shard, n: f.BatchN}
+		_, vr, nextMemo, pErr := s.proveWithMemo(ctx, ref.Shard, ref.Seq, ownerPrincipal(), spvMemos[bk])
+		if nextMemo != nil {
+			spvMemos[bk] = nextMemo
+		}
+		switch {
+		case pErr != nil || vr == nil:
+			out.CitationsInvalid++
+		case vr.OK && vr.Settled:
+			out.CitationsMined++
+		case !vr.OK:
+			switch vr.Reason {
+			case "Unsettled", "InsufficientDepth":
+			case "TrackerUnavailable":
+				out.CitationsUnavailable++
+			default:
 				out.CitationsInvalid++
-			} else if vr.OK && vr.Settled {
-				out.CitationsMined++
-			} else if !vr.OK {
-				switch vr.Reason {
-				case "Unsettled", "InsufficientDepth":
-				case "TrackerUnavailable":
-					out.CitationsUnavailable++
-				default:
-					out.CitationsInvalid++
-				}
 			}
 		}
 	}
+	return factPlaintextByRef
+}
 
-	// Re-verify every proof-carrying derivation step against committed facts & committed rules.
+func (s *Service) verifyReceiptDerivations(
+	rcp *reasoning.Receipt,
+	factPlaintextByRef map[reasoning.FragmentRef]verifiedFactInfo,
+	ruleHashesByRef map[reasoning.FragmentRef]map[string]bool,
+	out *ReceiptVerification,
+) bool {
 	factVer := func(ref reasoning.FragmentRef, expectedHDP string, atom string) error {
 		info, ok := factPlaintextByRef[ref]
 		if !ok {
@@ -713,9 +732,35 @@ func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*Recei
 			out.Verdict = "red"
 			out.OK = false
 			out.Reason = fmt.Sprintf("derivation proof %d invalid: %v", i, dErr)
-			return out, nil
+			return false
 		}
 		out.DerivationsVerified++
+	}
+	return true
+}
+
+// VerifyReceipt validates a nektarr1.* token or 64-hex hash, its §16 delegations, its issuer signature,
+// its committed __policies__ / __ontology__ proof-carrying derivations, and its cited SPV proofs.
+func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*ReceiptVerification, error) {
+	rec, rcp, out := s.loadAndCheckReceiptEnvelope(tokenOrHash)
+	if rec == nil || rcp == nil {
+		return out, nil
+	}
+	if rec.ShardSeq > 0 {
+		if _, rvr, _, rpErr := s.proveWithMemo(ctx, ReceiptsShard, rec.ShardSeq, ownerPrincipal(), nil); rpErr == nil && rvr != nil && rvr.OK && rvr.Settled {
+			out.ReceiptAnchored = true
+		}
+	}
+	if !s.verifyReceiptPolicyCommitment(ctx, rcp, out) {
+		return out, nil
+	}
+	ruleHashesByRef, ok := s.verifyReceiptOntologyRules(ctx, rcp, out)
+	if !ok {
+		return out, nil
+	}
+	factPlaintextByRef := s.verifyReceiptCitations(ctx, rcp, out)
+	if !s.verifyReceiptDerivations(rcp, factPlaintextByRef, ruleHashesByRef, out) {
+		return out, nil
 	}
 
 	switch {

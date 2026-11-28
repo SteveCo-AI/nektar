@@ -127,6 +127,45 @@ func (s *Service) inspectDecodedCapsule(
 	return res, nil
 }
 
+func (s *Service) buildSingleBatchSubsetProof(
+	repo string,
+	anc store.BatchAnchor,
+	wantFragIdx map[int]bool,
+	wantCommitLeaves map[string]bool,
+) *memrepo.SubsetDisclosureProof {
+	if len(wantFragIdx) == 0 && len(wantCommitLeaves) == 0 {
+		return nil
+	}
+	// Full batch already present in disclosedFrags with no missing commit leaves: no subset proof needed.
+	if len(wantFragIdx) == anc.Size && len(wantCommitLeaves) == 0 {
+		return nil
+	}
+	leafHashes, err := s.db.ListBatchLeafHashes(repo, anc.N)
+	if err != nil || len(leafHashes) != anc.Size || len(leafHashes) == 0 {
+		return nil
+	}
+	leaves := make([][]byte, len(leafHashes))
+	indices := make([]int, 0, len(wantFragIdx)+len(wantCommitLeaves))
+	for i, leafHex := range leafHashes {
+		lb, dErr := hex.DecodeString(strings.TrimSpace(leafHex))
+		if dErr != nil || len(lb) != 32 {
+			return nil
+		}
+		leaves[i] = lb
+		if wantFragIdx[i] || wantCommitLeaves[strings.ToLower(strings.TrimSpace(leafHex))] {
+			indices = append(indices, i)
+		}
+	}
+	if len(indices) == 0 || (len(wantFragIdx) == anc.Size && len(indices) == anc.Size) {
+		return nil
+	}
+	sp, spErr := memrepo.BuildSubsetProof(leaves, indices)
+	if spErr != nil {
+		return nil
+	}
+	return sp
+}
+
 // buildCapsuleBatchProofs builds compact SubsetDisclosureProofs for any anchored batch where
 // fewer than all batch leaves are exported (e.g. due to Cedar filtering, forgotten fragments,
 // or incremental delta exports) so offline VerifyCapsule cryptographically proves inclusion
@@ -163,42 +202,8 @@ func (s *Service) buildCapsuleBatchProofs(
 
 	var out map[int64]*memrepo.SubsetDisclosureProof
 	for _, anc := range anchors {
-		wantFragIdx := fragIdxByBatch[anc.N]
-		wantCommitLeaves := commitLeafByBatch[anc.N]
-		if len(wantFragIdx) == 0 && len(wantCommitLeaves) == 0 {
-			continue
-		}
-		// Full batch already present in disclosedFrags with no missing commit leaves: no subset proof needed.
-		if len(wantFragIdx) == anc.Size && len(wantCommitLeaves) == 0 {
-			continue
-		}
-		leafHashes, err := s.db.ListBatchLeafHashes(repo, anc.N)
-		if err != nil || len(leafHashes) != anc.Size || len(leafHashes) == 0 {
-			continue
-		}
-		leaves := make([][]byte, len(leafHashes))
-		indices := make([]int, 0, len(wantFragIdx)+len(wantCommitLeaves))
-		valid := true
-		for i, leafHex := range leafHashes {
-			lb, dErr := hex.DecodeString(strings.TrimSpace(leafHex))
-			if dErr != nil || len(lb) != 32 {
-				valid = false
-				break
-			}
-			leaves[i] = lb
-			if wantFragIdx[i] || wantCommitLeaves[strings.ToLower(strings.TrimSpace(leafHex))] {
-				indices = append(indices, i)
-			}
-		}
-		if !valid || len(indices) == 0 {
-			continue
-		}
-		// If every leaf is already carried directly by disclosedFrags, omit redundant subset proof.
-		if len(wantFragIdx) == anc.Size && len(indices) == anc.Size {
-			continue
-		}
-		sp, spErr := memrepo.BuildSubsetProof(leaves, indices)
-		if spErr != nil || sp == nil {
+		sp := s.buildSingleBatchSubsetProof(repo, anc, fragIdxByBatch[anc.N], commitLeafByBatch[anc.N])
+		if sp == nil {
 			continue
 		}
 		if out == nil {

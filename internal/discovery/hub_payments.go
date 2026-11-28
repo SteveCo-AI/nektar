@@ -22,6 +22,78 @@ import (
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
+type builtPiggybackTarget struct {
+	target   HubPiggybackTarget
+	suffix   string
+	lock     []byte
+	outIndex uint32
+}
+
+func buildPiggybackOutputs(ctx context.Context, port *chain.Port, fundLock *transaction.TransactionOutput, targets []HubPiggybackTarget) ([]*transaction.TransactionOutput, []builtPiggybackTarget, uint64, error) {
+	outputs := []*transaction.TransactionOutput{fundLock}
+	var paidTargets []builtPiggybackTarget
+	var totalFeeSats uint64
+	for _, t := range targets {
+		if t.AmountSats == 0 || strings.TrimSpace(t.PayeeIdentityKey) == "" || strings.TrimSpace(t.DerivationPrefix) == "" {
+			continue
+		}
+		sufB64, rErr := randomBase64Nonce16()
+		if rErr != nil {
+			return nil, nil, 0, rErr
+		}
+		lockScript, dErr := port.Signer().PaymentDestination(ctx, strings.TrimSpace(t.PayeeIdentityKey), strings.TrimSpace(t.DerivationPrefix), sufB64)
+		if dErr != nil || lockScript == nil {
+			return nil, nil, 0, fmt.Errorf("discovery: derive hub BRC-29 output for %s: %w", t.HubURL, dErr)
+		}
+		outputs = append(outputs, &transaction.TransactionOutput{
+			Satoshis:      t.AmountSats,
+			LockingScript: lockScript,
+		})
+		paidTargets = append(paidTargets, builtPiggybackTarget{
+			target: t,
+			suffix: sufB64,
+			lock:   append([]byte(nil), (*lockScript)...),
+		})
+		totalFeeSats += t.AmountSats
+	}
+	return outputs, paidTargets, totalFeeSats, nil
+}
+
+func buildPerHubPaymentHeaders(fundTx *transaction.Transaction, fundBEEF []byte, senderHex string, paidTargets []builtPiggybackTarget) map[string]string {
+	if len(paidTargets) == 0 {
+		return nil
+	}
+	perHubHeaders := make(map[string]string, len(paidTargets))
+	fundTxID := fundTx.TxID().String()
+	fundBEEFHex := hex.EncodeToString(fundBEEF)
+	for _, pt := range paidTargets {
+		outIdx, matched := matchPiggybackOutput(fundTx, pt.target.AmountSats, pt.lock)
+		if !matched {
+			continue
+		}
+		hdrBytes, _ := json.Marshal(HubPaymentHeader{
+			TxID:              fundTxID,
+			AmountSats:        pt.target.AmountSats,
+			BEEFHex:           fundBEEFHex,
+			OutputIndex:       outIdx,
+			DerivationPrefix:  pt.target.DerivationPrefix,
+			DerivationSuffix:  pt.suffix,
+			SenderIdentityKey: senderHex,
+		})
+		perHubHeaders[normalizeHostURL(pt.target.HubURL)] = string(hdrBytes)
+	}
+	return perHubHeaders
+}
+
+func matchPiggybackOutput(fundTx *transaction.Transaction, amountSats uint64, lock []byte) (uint32, bool) {
+	for i, o := range fundTx.Outputs {
+		if o != nil && o.LockingScript != nil && o.Satoshis == amountSats && bytes.Equal(*o.LockingScript, lock) {
+			return uint32(i), true
+		}
+	}
+	return 0, false
+}
+
 // BuildFundedMarketCarrierWithHubFees mints ONE single mined fundTx paying Output 0 (1-sat carrier
 // funding lock) PLUS Outputs 1..k (BRC-29 P2PKH tolls for each paid Hub), broadcasts fundTx ONCE,
 // mints the unmineable PushDrop carrier spending fundTx:0, and returns per-hub X-BSV-Payment headers.
@@ -51,36 +123,9 @@ func BuildFundedMarketCarrierWithHubFees(
 		return nil, nil, 0, fmt.Errorf("discovery: derive carrier funding lock: %w", err)
 	}
 
-	outputs := []*transaction.TransactionOutput{{Satoshis: 1, LockingScript: fundLock}}
-	type builtTarget struct {
-		target   HubPiggybackTarget
-		suffix   string
-		lock     []byte
-		outIndex uint32
-	}
-	var paidTargets []builtTarget
-	for _, t := range targets {
-		if t.AmountSats == 0 || strings.TrimSpace(t.PayeeIdentityKey) == "" || strings.TrimSpace(t.DerivationPrefix) == "" {
-			continue
-		}
-		sufB64, rErr := randomBase64Nonce16()
-		if rErr != nil {
-			return nil, nil, 0, rErr
-		}
-		lockScript, dErr := port.Signer().PaymentDestination(ctx, strings.TrimSpace(t.PayeeIdentityKey), strings.TrimSpace(t.DerivationPrefix), sufB64)
-		if dErr != nil || lockScript == nil {
-			return nil, nil, 0, fmt.Errorf("discovery: derive hub BRC-29 output for %s: %w", t.HubURL, dErr)
-		}
-		outputs = append(outputs, &transaction.TransactionOutput{
-			Satoshis:      t.AmountSats,
-			LockingScript: lockScript,
-		})
-		paidTargets = append(paidTargets, builtTarget{
-			target: t,
-			suffix: sufB64,
-			lock:   append([]byte(nil), (*lockScript)...),
-		})
-		totalFeeSats += t.AmountSats
+	outputs, paidTargets, totalFeeSats, err := buildPiggybackOutputs(ctx, port, &transaction.TransactionOutput{Satoshis: 1, LockingScript: fundLock}, targets)
+	if err != nil {
+		return nil, nil, 0, err
 	}
 
 	feeMeta := nwallet.ActionPublishDirectoryWithFee(totalFeeSats)
@@ -94,15 +139,7 @@ func BuildFundedMarketCarrierWithHubFees(
 	if len(fundBEEF) == 0 {
 		fundBEEF, _ = fundTx.AtomicBEEF(false)
 	}
-	var fundVout uint32
-	foundFund := false
-	for i, o := range fundTx.Outputs {
-		if o != nil && o.LockingScript != nil && bytes.Equal(*o.LockingScript, *fundLock) {
-			fundVout = uint32(i)
-			foundFund = true
-			break
-		}
-	}
+	fundVout, foundFund := matchPiggybackOutput(fundTx, 1, *fundLock)
 	if !foundFund {
 		return nil, nil, 0, errors.New("discovery: carrier funding output not found in built transaction")
 	}
@@ -119,35 +156,7 @@ func BuildFundedMarketCarrierWithHubFees(
 		return nil, nil, 0, fmt.Errorf("discovery: encode carrier AtomicBEEF: %w", err)
 	}
 
-	if len(paidTargets) > 0 {
-		perHubHeaders = make(map[string]string, len(paidTargets))
-		fundTxID := fundTx.TxID().String()
-		fundBEEFHex := hex.EncodeToString(fundBEEF)
-		senderHex := port.IdentityPubHex()
-		for _, pt := range paidTargets {
-			matched := false
-			for i, o := range fundTx.Outputs {
-				if o != nil && o.LockingScript != nil && o.Satoshis == pt.target.AmountSats && bytes.Equal(*o.LockingScript, pt.lock) {
-					pt.outIndex = uint32(i)
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-			hdrBytes, _ := json.Marshal(HubPaymentHeader{
-				TxID:              fundTxID,
-				AmountSats:        pt.target.AmountSats,
-				BEEFHex:           fundBEEFHex,
-				OutputIndex:       pt.outIndex,
-				DerivationPrefix:  pt.target.DerivationPrefix,
-				DerivationSuffix:  pt.suffix,
-				SenderIdentityKey: senderHex,
-			})
-			perHubHeaders[normalizeHostURL(pt.target.HubURL)] = string(hdrBytes)
-		}
-	}
+	perHubHeaders = buildPerHubPaymentHeaders(fundTx, fundBEEF, port.IdentityPubHex(), paidTargets)
 	return carrierBEEF, perHubHeaders, totalFeeSats, nil
 }
 

@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS recall_misses (
 );
 CREATE INDEX IF NOT EXISTS idx_recall_misses_seen ON recall_misses(last_seen DESC);
 `
-	if _, err := tx.Exec(ddl); err != nil {
+	if _, err := tx.ExecContext(context.Background(), ddl); err != nil {
 		return fmt.Errorf("store: migrate autonomy tables: %w", err)
 	}
 	return nil
@@ -109,7 +109,7 @@ func (d *DB) UpsertBuyerSubscription(sub ShardSubscription) error {
 	if len(domRaw) == 0 || string(domRaw) == "null" {
 		domRaw = []byte("[]")
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT INTO shard_subscriptions (
 			sub_id, role, shard, buyer_pub, seller_pub, pricing_mode, price_sats, payment_txid,
 			usage_rights, started_at, expires_at, last_seq, active, feed_url, ontology_id,
@@ -142,7 +142,7 @@ func (d *DB) ListActiveBuyerSubscriptions(nowUnix int64) ([]ShardSubscription, e
 	if nowUnix <= 0 {
 		nowUnix = time.Now().Unix()
 	}
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT `+shardSubSelectCols+`
 		FROM shard_subscriptions
 		WHERE role = 'buyer' AND active = 1 AND slashed = 0 AND expires_at > ?
@@ -169,7 +169,7 @@ func (d *DB) UpdateSubscriptionCursor(subID string, lastSeq, lastEventAt int64) 
 	if lastEventAt <= 0 {
 		lastEventAt = time.Now().Unix()
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		UPDATE shard_subscriptions
 		SET last_seq = MAX(last_seq, ?), last_event_at = MAX(last_event_at, ?)
 		WHERE sub_id = ?`, lastSeq, lastEventAt, subID)
@@ -180,7 +180,7 @@ func (d *DB) UpdateSubscriptionCursor(subID string, lastSeq, lastEventAt int64) 
 func (d *DB) MarkSubscriptionSlashed(subID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE shard_subscriptions SET slashed = 1, active = 0 WHERE sub_id = ?`, subID)
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE shard_subscriptions SET slashed = 1, active = 0 WHERE sub_id = ?`, subID)
 	return err
 }
 
@@ -191,7 +191,7 @@ func (d *DB) DeactivateExpiredSubscriptions(nowUnix int64) (int64, error) {
 	if nowUnix <= 0 {
 		nowUnix = time.Now().Unix()
 	}
-	res, err := d.sql.Exec(`UPDATE shard_subscriptions SET active = 0 WHERE active = 1 AND expires_at <= ?`, nowUnix)
+	res, err := d.sql.ExecContext(context.Background(), `UPDATE shard_subscriptions SET active = 0 WHERE active = 1 AND expires_at <= ?`, nowUnix)
 	if err != nil {
 		return 0, err
 	}
@@ -220,7 +220,7 @@ func (d *DB) RecordRecallMiss(shard, query string, nowUnix int64) error {
 	key := NormalizeRecallMissKey(shard, q)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT INTO recall_misses (topic_key, shard, query, miss_count, first_seen, last_seen, last_want_at, want_id)
 		VALUES (?, ?, ?, 1, ?, ?, 0, '')
 		ON CONFLICT(topic_key) DO UPDATE SET
@@ -232,7 +232,7 @@ func (d *DB) RecordRecallMiss(shard, query string, nowUnix int64) error {
 	if err != nil {
 		return err
 	}
-	_, _ = d.sql.Exec(`
+	_, _ = d.sql.ExecContext(context.Background(), `
 		DELETE FROM recall_misses
 		WHERE topic_key IN (
 			SELECT topic_key FROM recall_misses ORDER BY last_seen DESC LIMIT -1 OFFSET ?
@@ -251,7 +251,7 @@ func (d *DB) ListEligibleRecallMisses(minCount int, lookbackCutoff, cooldownCuto
 	}
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT topic_key, shard, query, miss_count, first_seen, last_seen, last_want_at, want_id
 		FROM recall_misses
 		WHERE miss_count >= ? AND last_seen >= ? AND (last_want_at = 0 OR last_want_at <= ?)
@@ -279,7 +279,7 @@ func (d *DB) MarkRecallMissWanted(topicKey, wantID string, nowUnix int64) error 
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		UPDATE recall_misses
 		SET last_want_at = ?, want_id = ?, miss_count = 0
 		WHERE topic_key = ?`, nowUnix, wantID, topicKey)
@@ -291,7 +291,7 @@ func (d *DB) CountAutoWantsSince(sinceUnix int64) (int, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var n int
-	err := rdb.QueryRow(`SELECT COUNT(*) FROM recall_misses WHERE last_want_at >= ? AND want_id != ''`, sinceUnix).Scan(&n)
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM recall_misses WHERE last_want_at >= ? AND want_id != ''`, sinceUnix).Scan(&n)
 	return n, err
 }
 
@@ -303,7 +303,7 @@ func (d *DB) UserVersion() (int, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var ver int
-	err := rdb.QueryRow(`PRAGMA user_version`).Scan(&ver)
+	err := rdb.QueryRowContext(context.Background(), `PRAGMA user_version`).Scan(&ver)
 	return ver, err
 }
 

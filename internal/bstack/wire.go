@@ -443,8 +443,7 @@ func IsValidDynamicMarketTopic(net, topic string) bool {
 			return false
 		}
 		for i := 0; i < len(slug); i++ {
-			c := slug[i]
-			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			if !isTopicSlugByte(slug[i]) {
 				return false
 			}
 		}
@@ -457,14 +456,21 @@ func IsValidDynamicMarketTopic(net, topic string) bool {
 			return false
 		}
 		for i := 0; i < len(id16); i++ {
-			c := id16[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			if !isLowerHexByte(id16[i]) {
 				return false
 			}
 		}
 		return true
 	}
 	return false
+}
+
+func isTopicSlugByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+func isLowerHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
 }
 
 // DigestSigner signs 32-byte digests without exposing raw *ec.PrivateKey across package boundaries (ARCH-S1).

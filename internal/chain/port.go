@@ -306,7 +306,7 @@ func Open(ctx context.Context, cfg Config) (*Port, error) {
 			return nil, err
 		}
 	} else {
-		if err := p.openEmbeddedWallet(cfg, dir, walletDir); err != nil {
+		if err := p.openEmbeddedWallet(ctx, cfg, dir, walletDir); err != nil {
 			return nil, err
 		}
 	}
@@ -314,7 +314,7 @@ func Open(ctx context.Context, cfg Config) (*Port, error) {
 	// 3. Seed mature test coins when running in memory mode.
 	if p.testChain != nil && p.engine != nil {
 		if err := p.seedTestChainCoins(ctx); err != nil {
-			_ = p.engine.Close()
+			_ = p.engine.CloseContext(ctx)
 			return nil, fmt.Errorf("chain: seed testchain: %w", err)
 		}
 	}
@@ -402,25 +402,31 @@ func (p *Port) dispatchReorg(forkHeight uint32, orphanedHashes []string) {
 func (p *Port) dispatchTxMined(txid string, height uint32, mp *transaction.MerklePath) {
 	if mp != nil {
 		p.putProofCache(txid, mp)
-	}
-	if p.zeroConfWatch != nil && mp != nil {
-		if p.settleDepth <= 1 {
-			p.zeroConfWatch.MarkSettled(txid)
-		} else {
-			p.zeroConfWatch.MarkMined(txid, height)
-			if p.tracker != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				if tip, err := p.tracker.CurrentHeight(ctx); err == nil {
-					p.zeroConfWatch.SweepSettled(tip, p.settleDepth)
-				}
-				cancel()
-			}
-		}
+		p.recordZeroConfMined(txid, height)
 	}
 	p.txMinedMu.RLock()
 	hooks := append([]nwallet.TxMinedHook(nil), p.txMinedHooks...)
 	p.txMinedMu.RUnlock()
 	for _, fn := range hooks {
 		fn(txid, height, mp)
+	}
+}
+
+func (p *Port) recordZeroConfMined(txid string, height uint32) {
+	if p.zeroConfWatch == nil {
+		return
+	}
+	if p.settleDepth <= 1 {
+		p.zeroConfWatch.MarkSettled(txid)
+		return
+	}
+	p.zeroConfWatch.MarkMined(txid, height)
+	if p.tracker == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if tip, err := p.tracker.CurrentHeight(ctx); err == nil {
+		p.zeroConfWatch.SweepSettled(tip, p.settleDepth)
 	}
 }

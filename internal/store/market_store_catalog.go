@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -15,7 +16,7 @@ func (d *DB) ListReceipts(limit int) ([]ReceiptRecord, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := rdb.Query(`SELECT receipt_hash, shard_seq, body_json, anchor_txid, created_at FROM receipts ORDER BY created_at DESC, shard_seq DESC LIMIT ?`, limit)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT receipt_hash, shard_seq, body_json, anchor_txid, created_at FROM receipts ORDER BY created_at DESC, shard_seq DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -36,7 +37,7 @@ func (d *DB) CountReceipts() (int64, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var n int64
-	err := rdb.QueryRow(`SELECT COUNT(1) FROM receipts`).Scan(&n)
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM receipts`).Scan(&n)
 	return n, err
 }
 
@@ -44,7 +45,7 @@ func (d *DB) CountReceipts() (int64, error) {
 func (d *DB) CountFragments() (total int, anchored int, err error) {
 	rdb, release := d.rdb()
 	defer release()
-	err = rdb.QueryRow(`
+	err = rdb.QueryRowContext(context.Background(), `
 		SELECT
 			COUNT(*),
 			COALESCE(SUM(CASE WHEN EXISTS (
@@ -70,7 +71,7 @@ func (d *DB) UpsertHost(h HostRecord) error {
 	if h.LastSeen == 0 {
 		h.LastSeen = time.Now().Unix()
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT INTO hosts (url, state, source, blocked, last_seen) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(url) DO UPDATE SET state=excluded.state, source=excluded.source, blocked=excluded.blocked, last_seen=excluded.last_seen`,
 		h.URL, h.State, h.Source, boolToInt(h.Blocked), h.LastSeen)
@@ -84,7 +85,7 @@ func (d *DB) UpdateHostHealth(url, state string, lastSeen int64) error {
 	if lastSeen == 0 {
 		lastSeen = time.Now().Unix()
 	}
-	_, err := d.sql.Exec(`UPDATE hosts SET state = ?, last_seen = ? WHERE url = ? AND blocked = 0`, state, lastSeen, url)
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE hosts SET state = ?, last_seen = ? WHERE url = ? AND blocked = 0`, state, lastSeen, url)
 	return err
 }
 
@@ -97,7 +98,7 @@ func (d *DB) BlockHost(url string) error {
 func (d *DB) ListHosts() ([]HostRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT url, state, source, blocked, last_seen FROM hosts ORDER BY url ASC`)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT url, state, source, blocked, last_seen FROM hosts ORDER BY url ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +128,7 @@ func (d *DB) SaveSellListing(l SellListing) error {
 		usageRights = "inference_only"
 	}
 	doms, _ := json.Marshal(l.Domains)
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO sell_listings (
 			shard, domains_json, price_sats, price_per_unit, query_price_sats, subscription_price_sats,
 			subscription_duration_sec, freshness_class, usage_rights, min_advertised_grade,
@@ -167,7 +168,7 @@ const sellListingSelectCols = `shard, domains_json, price_sats, COALESCE(price_p
 func (d *DB) GetSellListing(shard string) (*SellListing, error) {
 	rdb, release := d.rdb()
 	defer release()
-	l, err := scanSellListing(rdb.QueryRow(`SELECT `+sellListingSelectCols+` FROM sell_listings WHERE shard = ?`, shard))
+	l, err := scanSellListing(rdb.QueryRowContext(context.Background(), `SELECT `+sellListingSelectCols+` FROM sell_listings WHERE shard = ?`, shard))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -181,7 +182,7 @@ func (d *DB) GetSellListing(shard string) (*SellListing, error) {
 func (d *DB) ListSellListings() ([]SellListing, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT ` + sellListingSelectCols + ` FROM sell_listings ORDER BY created_at DESC`)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT `+sellListingSelectCols+` FROM sell_listings ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -201,7 +202,7 @@ func (d *DB) ListSellListings() ([]SellListing, error) {
 func (d *DB) UpdateSellListingPricing(shard string, priceSats uint64, dynJSON []byte) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE sell_listings SET price_sats = ?, dynamic_pricing_json = ? WHERE shard = ?`, priceSats, dynJSON, shard)
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE sell_listings SET price_sats = ?, dynamic_pricing_json = ? WHERE shard = ?`, priceSats, dynJSON, shard)
 	return err
 }
 
@@ -209,7 +210,7 @@ func (d *DB) UpdateSellListingPricing(shard string, priceSats uint64, dynJSON []
 func (d *DB) DeleteSellListing(shard string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`DELETE FROM sell_listings WHERE shard = ?`, shard)
+	_, err := d.sql.ExecContext(context.Background(), `DELETE FROM sell_listings WHERE shard = ?`, shard)
 	return err
 }
 
@@ -217,7 +218,7 @@ func (d *DB) DeleteSellListing(shard string) error {
 func (d *DB) SetSellListingActive(shard string, active bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE sell_listings SET active = ? WHERE shard = ?`, boolToInt(active), shard)
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE sell_listings SET active = ? WHERE shard = ?`, boolToInt(active), shard)
 	return err
 }
 
@@ -226,7 +227,7 @@ func (d *DB) SellerShardStats(shard string) (works int64, earned uint64, err err
 	rdb, release := d.rdb()
 	defer release()
 	var total int64
-	err = rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(price_sats), 0) FROM deals WHERE role = 'seller' AND status = 'settled' AND shard = ?`, shard).
+	err = rdb.QueryRowContext(context.Background(), `SELECT COUNT(*), COALESCE(SUM(price_sats), 0) FROM deals WHERE role = 'seller' AND status = 'settled' AND shard = ?`, shard).
 		Scan(&works, &total)
 	if total > 0 {
 		earned = uint64(total)
@@ -243,7 +244,7 @@ func (d *DB) SaveOperatorPolicy(p OperatorPolicyRecord) error {
 	}
 	roles, _ := json.Marshal(p.Roles)
 	doms, _ := json.Marshal(p.Domains)
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO operator_policies
 		(policy_id, policy_hash, roles_json, domains_json, max_per_deal, max_per_day, zero_conf_max, ai_policy_json, operator_pub, operator_sig, active, approved_by, approved_at, revoked_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -259,7 +260,7 @@ func (d *DB) SaveOperatorPolicy(p OperatorPolicyRecord) error {
 func (d *DB) RevokeOperatorPolicy(policyID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE operator_policies SET active = 0, revoked_at = ? WHERE policy_id = ?`, time.Now().Unix(), policyID)
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE operator_policies SET active = 0, revoked_at = ? WHERE policy_id = ?`, time.Now().Unix(), policyID)
 	if err == nil {
 		d.policyEpoch.Add(1)
 	}
@@ -270,7 +271,7 @@ func (d *DB) RevokeOperatorPolicy(policyID string) error {
 func (d *DB) ListOperatorPolicies() ([]OperatorPolicyRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT policy_id, policy_hash, roles_json, domains_json, max_per_deal, max_per_day, zero_conf_max, COALESCE(ai_policy_json, ''), COALESCE(operator_pub, ''), COALESCE(operator_sig, ''), active, approved_by, approved_at, revoked_at
 		FROM operator_policies ORDER BY approved_at DESC, rowid DESC`)
 	if err != nil {
@@ -300,7 +301,7 @@ func (d *DB) SaveBorgGroup(g BorgGroupRecord) error {
 	if g.UpdatedAt == 0 {
 		g.UpdatedAt = time.Now().Unix()
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO borg_groups
 		(group_id, name, current_epoch, members_json, revoked_json, epochs_json, epoch_members_json, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -312,7 +313,7 @@ func (d *DB) SaveBorgGroup(g BorgGroupRecord) error {
 func (d *DB) ListBorgGroups() ([]BorgGroupRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT group_id, name, current_epoch, members_json, revoked_json, epochs_json, epoch_members_json, updated_at
 		FROM borg_groups ORDER BY group_id ASC`)
 	if err != nil {
@@ -337,7 +338,7 @@ func (d *DB) RecordUnmatchedWant(rec UnmatchedWantRecord) error {
 	if rec.SeenAt == 0 {
 		rec.SeenAt = time.Now().Unix()
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO unmatched_wants (want_id, domain, query, max_sats, seen_at)
 		VALUES (?, ?, ?, ?, ?)`, rec.WantID, rec.Domain, rec.Query, rec.MaxSats, rec.SeenAt)
 	return err
@@ -350,7 +351,7 @@ func (d *DB) ListUnmatchedWants(limit int) ([]UnmatchedWantRecord, error) {
 	if limit <= 0 {
 		limit = 25
 	}
-	rows, err := rdb.Query(`SELECT want_id, domain, query, max_sats, seen_at FROM unmatched_wants ORDER BY seen_at DESC LIMIT ?`, limit)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT want_id, domain, query, max_sats, seen_at FROM unmatched_wants ORDER BY seen_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}

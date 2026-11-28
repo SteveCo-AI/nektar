@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"time"
@@ -63,7 +64,7 @@ func (d *DB) SaveDeal(rec DealRecord) error {
 	if rec.ChosenOfferID == "" && len(rec.ChosenOfferJSON) > 0 {
 		rec.ChosenOfferID = extractOfferIDJSON(rec.ChosenOfferJSON)
 	}
-	res, err := d.sql.Exec(upsertDealFencedSQL,
+	res, err := d.sql.ExecContext(context.Background(), upsertDealFencedSQL,
 		rec.DealID, rec.Role, rec.Status, rec.Shard, rec.ChosenOfferID, rec.WantJSON, rec.ChosenOfferJSON, rec.MatchAuditJSON, rec.DealReceiptJSON, rec.PaymentTxID, rec.PaymentBEEF,
 		rec.PaymentOutputIndex, rec.PaymentDerivPrefix, rec.PaymentDerivSuffix, rec.PaymentSenderKey,
 		rec.ClaimKeyHex, rec.ChirpURL, rec.DeliveredText, rec.CounterpartyPub, rec.PriceSats,
@@ -86,7 +87,7 @@ func (d *DB) UpdateDealCAS(rec DealRecord) (bool, error) {
 	if rec.ChosenOfferID == "" && len(rec.ChosenOfferJSON) > 0 {
 		rec.ChosenOfferID = extractOfferIDJSON(rec.ChosenOfferJSON)
 	}
-	res, err := d.sql.Exec(`
+	res, err := d.sql.ExecContext(context.Background(), `
 		UPDATE deals SET
 			role = ?, status = ?, shard = ?, chosen_offer_id = ?, want_json = ?, chosen_offer_json = ?, match_audit_json = ?, deal_receipt_json = ?,
 			payment_txid = ?, payment_beef = ?,
@@ -114,7 +115,7 @@ func (d *DB) UpdateDealCAS(rec DealRecord) (bool, error) {
 func (d *DB) SaveDealWithObligations(rec DealRecord, obs ...ObligationRecord) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -133,7 +134,7 @@ func (d *DB) SaveDealWithObligations(rec DealRecord, obs ...ObligationRecord) er
 	if rec.ChosenOfferID == "" && len(rec.ChosenOfferJSON) > 0 {
 		rec.ChosenOfferID = extractOfferIDJSON(rec.ChosenOfferJSON)
 	}
-	res, err := tx.Exec(upsertDealFencedSQL,
+	res, err := tx.ExecContext(context.Background(), upsertDealFencedSQL,
 		rec.DealID, rec.Role, rec.Status, rec.Shard, rec.ChosenOfferID, rec.WantJSON, rec.ChosenOfferJSON, rec.MatchAuditJSON, rec.DealReceiptJSON, rec.PaymentTxID, rec.PaymentBEEF,
 		rec.PaymentOutputIndex, rec.PaymentDerivPrefix, rec.PaymentDerivSuffix, rec.PaymentSenderKey,
 		rec.ClaimKeyHex, rec.ChirpURL, rec.DeliveredText, rec.CounterpartyPub, rec.PriceSats,
@@ -157,7 +158,7 @@ func (d *DB) SaveDealWithObligations(rec DealRecord, obs ...ObligationRecord) er
 func (d *DB) SettleDealAndFulfillObligations(rec DealRecord, fulfillIDs []string, upsertObs []ObligationRecord) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -176,7 +177,7 @@ func (d *DB) SettleDealAndFulfillObligations(rec DealRecord, fulfillIDs []string
 	if rec.ChosenOfferID == "" && len(rec.ChosenOfferJSON) > 0 {
 		rec.ChosenOfferID = extractOfferIDJSON(rec.ChosenOfferJSON)
 	}
-	res, err := tx.Exec(upsertDealFencedSQL,
+	res, err := tx.ExecContext(context.Background(), upsertDealFencedSQL,
 		rec.DealID, rec.Role, rec.Status, rec.Shard, rec.ChosenOfferID, rec.WantJSON, rec.ChosenOfferJSON, rec.MatchAuditJSON, rec.DealReceiptJSON, rec.PaymentTxID, rec.PaymentBEEF,
 		rec.PaymentOutputIndex, rec.PaymentDerivPrefix, rec.PaymentDerivSuffix, rec.PaymentSenderKey,
 		rec.ClaimKeyHex, rec.ChirpURL, rec.DeliveredText, rec.CounterpartyPub, rec.PriceSats,
@@ -191,7 +192,7 @@ func (d *DB) SettleDealAndFulfillObligations(rec DealRecord, fulfillIDs []string
 		if id == "" {
 			continue
 		}
-		if _, err := tx.Exec(`UPDATE obligations SET status = 'fulfilled', last_error = '', updated_at = ? WHERE id = ? AND status != 'cancelled'`, now, id); err != nil {
+		if _, err := tx.ExecContext(context.Background(), `UPDATE obligations SET status = 'fulfilled', last_error = '', updated_at = ? WHERE id = ? AND status != 'cancelled'`, now, id); err != nil {
 			return err
 		}
 	}
@@ -211,7 +212,7 @@ func (d *DB) RollbackDealsFromHeight(forkHeight int64) (int64, error) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	res, err := d.sql.Exec(`
+	res, err := d.sql.ExecContext(context.Background(), `
 		UPDATE deals
 		SET status = 'payment_pending', confirm_height = 0, revision = revision + 1, updated_at = ?
 		WHERE status = 'settled' AND confirm_height >= ?`,
@@ -226,7 +227,7 @@ func (d *DB) RollbackDealsFromHeight(forkHeight int64) (int64, error) {
 func (d *DB) GetDeal(dealID string) (DealRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	row := rdb.QueryRow(`
+	row := rdb.QueryRowContext(context.Background(), `
 		SELECT deal_id, role, status, shard, COALESCE(chosen_offer_id, ''), want_json, chosen_offer_json, match_audit_json, deal_receipt_json, payment_txid, payment_beef,
 		       COALESCE(payment_output_index, 0), COALESCE(payment_deriv_prefix, ''), COALESCE(payment_deriv_suffix, ''), COALESCE(payment_sender_key, ''),
 		       claim_key_hex, chirp_url, delivered_text, counterparty_pub, price_sats, is_hub_seller, first_offer_ms, COALESCE(confirm_height, 0), error, revision, created_at, updated_at
@@ -248,7 +249,7 @@ func (d *DB) ListDeals(limit int) ([]DealRecord, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT deal_id, role, status, shard, COALESCE(chosen_offer_id, ''), want_json, chosen_offer_json, match_audit_json, deal_receipt_json, payment_txid, payment_beef,
 		       COALESCE(payment_output_index, 0), COALESCE(payment_deriv_prefix, ''), COALESCE(payment_deriv_suffix, ''), COALESCE(payment_sender_key, ''),
 		       claim_key_hex, chirp_url, delivered_text, counterparty_pub, price_sats, is_hub_seller, first_offer_ms, COALESCE(confirm_height, 0), error, revision, created_at, updated_at
@@ -278,7 +279,7 @@ func (d *DB) CountDeals() (int64, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var n int64
-	err := rdb.QueryRow(`SELECT COUNT(1) FROM deals`).Scan(&n)
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM deals`).Scan(&n)
 	return n, err
 }
 
@@ -287,7 +288,7 @@ func (d *DB) SumSettledSellerSats() (uint64, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var total int64
-	if err := rdb.QueryRow(`SELECT COALESCE(SUM(price_sats), 0) FROM deals WHERE role = 'seller' AND status = 'settled'`).Scan(&total); err != nil {
+	if err := rdb.QueryRowContext(context.Background(), `SELECT COALESCE(SUM(price_sats), 0) FROM deals WHERE role = 'seller' AND status = 'settled'`).Scan(&total); err != nil {
 		return 0, err
 	}
 	if total < 0 {
@@ -303,7 +304,7 @@ func (d *DB) SaveApproval(a ApprovalRecord) error {
 	if a.CreatedAt == 0 {
 		a.CreatedAt = time.Now().Unix()
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO approvals (id, deal_id, reason, max_extra_sats, status, awakeable_id, expires_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.ID, a.DealID, a.Reason, a.MaxExtraSats, a.Status, a.AwakeableID, a.ExpiresAt, a.CreatedAt)
@@ -315,7 +316,7 @@ func (d *DB) GetApproval(id string) (ApprovalRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var a ApprovalRecord
-	err := rdb.QueryRow(`SELECT id, deal_id, reason, max_extra_sats, status, COALESCE(awakeable_id,''), expires_at, created_at FROM approvals WHERE id = ?`, id).
+	err := rdb.QueryRowContext(context.Background(), `SELECT id, deal_id, reason, max_extra_sats, status, COALESCE(awakeable_id,''), expires_at, created_at FROM approvals WHERE id = ?`, id).
 		Scan(&a.ID, &a.DealID, &a.Reason, &a.MaxExtraSats, &a.Status, &a.AwakeableID, &a.ExpiresAt, &a.CreatedAt)
 	return a, err
 }
@@ -324,7 +325,7 @@ func (d *DB) GetApproval(id string) (ApprovalRecord, error) {
 func (d *DB) ListPendingApprovals() ([]ApprovalRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT id, deal_id, reason, max_extra_sats, status, COALESCE(awakeable_id,''), expires_at, created_at
 		FROM approvals WHERE status = 'pending' AND expires_at > ? ORDER BY created_at ASC`, time.Now().Unix())
 	if err != nil {
@@ -342,16 +343,11 @@ func (d *DB) ListPendingApprovals() ([]ApprovalRecord, error) {
 	return out, rows.Err()
 }
 
-// DecideApproval atomically transitions a pending unexpired approval to approved or denied (strict CAS).
-func (d *DB) DecideApproval(id string, approve bool) (ApprovalRecord, error) {
+func (d *DB) transitionApprovalStatus(id, targetStatus, updateSQL string) (ApprovalRecord, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	status := "denied"
-	if approve {
-		status = "approved"
-	}
 	now := time.Now().Unix()
-	res, err := d.sql.Exec(`UPDATE approvals SET status = ? WHERE id = ? AND status = 'pending' AND expires_at > ?`, status, id, now)
+	res, err := d.sql.ExecContext(context.Background(), updateSQL, targetStatus, id, now)
 	if err != nil {
 		return ApprovalRecord{}, err
 	}
@@ -360,9 +356,18 @@ func (d *DB) DecideApproval(id string, approve bool) (ApprovalRecord, error) {
 		return ApprovalRecord{}, ErrApprovalNotPending
 	}
 	var a ApprovalRecord
-	err = d.sql.QueryRow(`SELECT id, deal_id, reason, max_extra_sats, status, COALESCE(awakeable_id,''), expires_at, created_at FROM approvals WHERE id = ?`, id).
+	err = d.sql.QueryRowContext(context.Background(), `SELECT id, deal_id, reason, max_extra_sats, status, COALESCE(awakeable_id,''), expires_at, created_at FROM approvals WHERE id = ?`, id).
 		Scan(&a.ID, &a.DealID, &a.Reason, &a.MaxExtraSats, &a.Status, &a.AwakeableID, &a.ExpiresAt, &a.CreatedAt)
 	return a, err
+}
+
+// DecideApproval atomically transitions a pending unexpired approval to approved or denied (strict CAS).
+func (d *DB) DecideApproval(id string, approve bool) (ApprovalRecord, error) {
+	status := "denied"
+	if approve {
+		status = "approved"
+	}
+	return d.transitionApprovalStatus(id, status, `UPDATE approvals SET status = ? WHERE id = ? AND status = 'pending' AND expires_at > ?`)
 }
 
 // ConsumeApprovalOverride atomically consumes a single-use approved override ID so it cannot be replayed.
@@ -375,7 +380,7 @@ func (d *DB) ConsumeApprovalOverride(id string) error {
 func (d *DB) ConsumeApprovalOverrideBounded(id, dealID string, spendSats, baseCapSats uint64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -384,7 +389,7 @@ func (d *DB) ConsumeApprovalOverrideBounded(id, dealID string, spendSats, baseCa
 	var recDealID, status string
 	var maxExtra uint64
 	var expiresAt int64
-	if err := tx.QueryRow(`SELECT deal_id, max_extra_sats, status, expires_at FROM approvals WHERE id = ?`, id).
+	if err := tx.QueryRowContext(context.Background(), `SELECT deal_id, max_extra_sats, status, expires_at FROM approvals WHERE id = ?`, id).
 		Scan(&recDealID, &maxExtra, &status, &expiresAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrApprovalNotPending
@@ -405,7 +410,7 @@ func (d *DB) ConsumeApprovalOverrideBounded(id, dealID string, spendSats, baseCa
 			return ErrSpendCapExceeded
 		}
 	}
-	res, err := tx.Exec(`UPDATE approvals SET status = 'consumed' WHERE id = ? AND status = 'approved' AND expires_at > ?`, id, now)
+	res, err := tx.ExecContext(context.Background(), `UPDATE approvals SET status = 'consumed' WHERE id = ? AND status = 'approved' AND expires_at > ?`, id, now)
 	if err != nil {
 		return err
 	}
@@ -418,32 +423,18 @@ func (d *DB) ConsumeApprovalOverrideBounded(id, dealID string, spendSats, baseCa
 // MarkApprovalResolvedAwakeable atomically transitions a pending/approved awakeable approval directly
 // to 'consumed' (if approved) or 'denied' (if denied) so it can never be replayed via ApprovedOverrideID.
 func (d *DB) MarkApprovalResolvedAwakeable(id string, approve bool) (ApprovalRecord, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	status := "denied"
 	if approve {
 		status = "consumed"
 	}
-	now := time.Now().Unix()
-	res, err := d.sql.Exec(`UPDATE approvals SET status = ? WHERE id = ? AND status IN ('pending','approved') AND expires_at > ?`, status, id, now)
-	if err != nil {
-		return ApprovalRecord{}, err
-	}
-	n, _ := res.RowsAffected()
-	if n != 1 {
-		return ApprovalRecord{}, ErrApprovalNotPending
-	}
-	var a ApprovalRecord
-	err = d.sql.QueryRow(`SELECT id, deal_id, reason, max_extra_sats, status, COALESCE(awakeable_id,''), expires_at, created_at FROM approvals WHERE id = ?`, id).
-		Scan(&a.ID, &a.DealID, &a.Reason, &a.MaxExtraSats, &a.Status, &a.AwakeableID, &a.ExpiresAt, &a.CreatedAt)
-	return a, err
+	return d.transitionApprovalStatus(id, status, `UPDATE approvals SET status = ? WHERE id = ? AND status IN ('pending','approved') AND expires_at > ?`)
 }
 
 // SavePendingSale persists an active BRC-369 offer across seller restarts.
 func (d *DB) SavePendingSale(rec PendingSaleRecord) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO pending_sales
 		(offer_id, want_id, buyer_pub, shard, seq, sale_offer_json, reveal_key_hex, chirp_url, proof_bundle_json, expires_at, settled)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -458,7 +449,7 @@ func (d *DB) GetPendingSale(offerID string) (PendingSaleRecord, error) {
 	defer release()
 	var r PendingSaleRecord
 	var settled int
-	err := rdb.QueryRow(`
+	err := rdb.QueryRowContext(context.Background(), `
 		SELECT offer_id, want_id, buyer_pub, shard, seq, sale_offer_json, reveal_key_hex, chirp_url, proof_bundle_json, expires_at, settled
 		FROM pending_sales WHERE offer_id = ?`, offerID).
 		Scan(&r.OfferID, &r.WantID, &r.BuyerPub, &r.Shard, &r.Seq, &r.SaleOfferJSON, &r.RevealKeyHex, &r.ChirpURL, &r.ProofBundleJSON, &r.ExpiresAt, &settled)
@@ -470,7 +461,7 @@ func (d *DB) GetPendingSale(offerID string) (PendingSaleRecord, error) {
 func (d *DB) MarkPendingSaleSettled(offerID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE pending_sales SET settled = 1 WHERE offer_id = ?`, offerID)
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE pending_sales SET settled = 1 WHERE offer_id = ?`, offerID)
 	return err
 }
 
@@ -478,7 +469,7 @@ func (d *DB) MarkPendingSaleSettled(offerID string) error {
 func (d *DB) ListPendingSales(nowUnix int64) ([]PendingSaleRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT offer_id, want_id, buyer_pub, shard, seq, sale_offer_json, reveal_key_hex, chirp_url, proof_bundle_json, expires_at, settled
 		FROM pending_sales
 		WHERE expires_at = 0 OR expires_at > ?
@@ -509,7 +500,7 @@ func (d *DB) ListPendingSales(nowUnix int64) ([]PendingSaleRecord, error) {
 func (d *DB) PruneExpiredPendingSales(nowUnix int64) (int64, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	res, err := d.sql.Exec(`
+	res, err := d.sql.ExecContext(context.Background(), `
 		DELETE FROM pending_sales
 		WHERE expires_at > 0 AND expires_at < ?
 		  AND settled = 0
@@ -529,7 +520,7 @@ func (d *DB) GetReputation(sellerPub string) (SellerReputation, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var r SellerReputation
-	err := rdb.QueryRow(`SELECT seller_pub, settled_deals, failed_deals, total_sats, last_settled_at FROM reputation WHERE seller_pub = ?`, sellerPub).
+	err := rdb.QueryRowContext(context.Background(), `SELECT seller_pub, settled_deals, failed_deals, total_sats, last_settled_at FROM reputation WHERE seller_pub = ?`, sellerPub).
 		Scan(&r.SellerPub, &r.SettledDeals, &r.FailedDeals, &r.TotalSats, &r.LastSettledAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SellerReputation{SellerPub: sellerPub}, nil
@@ -541,7 +532,7 @@ func (d *DB) GetReputation(sellerPub string) (SellerReputation, error) {
 func (d *DB) ListReputations() ([]SellerReputation, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT seller_pub, settled_deals, failed_deals, total_sats, last_settled_at FROM reputation ORDER BY settled_deals DESC, total_sats DESC`)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT seller_pub, settled_deals, failed_deals, total_sats, last_settled_at FROM reputation ORDER BY settled_deals DESC, total_sats DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -571,7 +562,7 @@ func (d *DB) RecordReputation(sellerPub string, settled bool, sats uint64) error
 	} else {
 		fInc = 1
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT INTO reputation (seller_pub, settled_deals, failed_deals, total_sats, last_settled_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(seller_pub) DO UPDATE SET
@@ -583,6 +574,51 @@ func (d *DB) RecordReputation(sellerPub string, settled bool, sats uint64) error
 	return err
 }
 
+type repBatchAgg struct {
+	count int64
+	sats  uint64
+}
+
+func normalizeBatchDealRecord(rec *DealRecord, now int64) int {
+	if rec.CreatedAt == 0 {
+		rec.CreatedAt = now
+	}
+	rec.UpdatedAt = now
+	fenced := 0
+	if rec.Revision > 0 {
+		fenced = 1
+	} else {
+		rec.Revision = 1
+	}
+	if rec.ChosenOfferID == "" && len(rec.ChosenOfferJSON) > 0 {
+		rec.ChosenOfferID = extractOfferIDJSON(rec.ChosenOfferJSON)
+	}
+	return fenced
+}
+
+func upsertBatchReputationTx(tx *sql.Tx, reps map[string]repBatchAgg, now int64) error {
+	if len(reps) == 0 {
+		return nil
+	}
+	repStmt, err := tx.PrepareContext(context.Background(), `
+		INSERT INTO reputation (seller_pub, settled_deals, failed_deals, total_sats, last_settled_at)
+		VALUES (?, ?, 0, ?, ?)
+		ON CONFLICT(seller_pub) DO UPDATE SET
+			settled_deals = settled_deals + excluded.settled_deals,
+			total_sats    = total_sats    + excluded.total_sats,
+			last_settled_at = excluded.last_settled_at`)
+	if err != nil {
+		return err
+	}
+	defer repStmt.Close()
+	for pub, a := range reps {
+		if _, err := repStmt.ExecContext(context.Background(), pub, a.count, a.sats, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ProjectSettledDealsBatch persists a batch of settled deals and their aggregated seller reputation
 // counters inside ONE single SQLite transaction (eliminating per-deal autocommit NTFS WAL stalls).
 func (d *DB) ProjectSettledDealsBatch(recs []DealRecord) error {
@@ -591,7 +627,7 @@ func (d *DB) ProjectSettledDealsBatch(recs []DealRecord) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -600,44 +636,27 @@ func (d *DB) ProjectSettledDealsBatch(recs []DealRecord) error {
 			_ = tx.Rollback()
 		}
 	}()
-	dealStmt, err := tx.Prepare(upsertDealFencedSQL)
+	dealStmt, err := tx.PrepareContext(context.Background(), upsertDealFencedSQL)
 	if err != nil {
 		return err
 	}
 	defer dealStmt.Close()
-	checkSettledStmt, err := tx.Prepare(`SELECT status FROM deals WHERE deal_id = ?`)
+	checkSettledStmt, err := tx.PrepareContext(context.Background(), `SELECT status FROM deals WHERE deal_id = ?`)
 	if err != nil {
 		return err
 	}
 	defer checkSettledStmt.Close()
 
 	now := time.Now().Unix()
-	type repAgg struct {
-		count int64
-		sats  uint64
-	}
-	reps := make(map[string]repAgg, 8)
+	reps := make(map[string]repBatchAgg, 8)
 	for _, rec := range recs {
 		if rec.DealID == "" {
 			continue
 		}
 		var prevStatus string
-		alreadySettled := checkSettledStmt.QueryRow(rec.DealID).Scan(&prevStatus) == nil && prevStatus == "settled"
-		if rec.CreatedAt == 0 {
-			rec.CreatedAt = now
-		}
-		rec.UpdatedAt = now
-		fenced := 0
-		if rec.Revision > 0 {
-			fenced = 1
-		} else {
-			rec.Revision = 1
-		}
-		if rec.ChosenOfferID == "" && len(rec.ChosenOfferJSON) > 0 {
-			rec.ChosenOfferID = extractOfferIDJSON(rec.ChosenOfferJSON)
-		}
-		res, err := dealStmt.Exec(
-			rec.DealID, rec.Role, rec.Status, rec.Shard, rec.ChosenOfferID, rec.WantJSON, rec.ChosenOfferJSON, rec.MatchAuditJSON, rec.DealReceiptJSON, rec.PaymentTxID, rec.PaymentBEEF,
+		alreadySettled := checkSettledStmt.QueryRowContext(context.Background(), rec.DealID).Scan(&prevStatus) == nil && prevStatus == "settled"
+		fenced := normalizeBatchDealRecord(&rec, now)
+		res, err := dealStmt.ExecContext(context.Background(), rec.DealID, rec.Role, rec.Status, rec.Shard, rec.ChosenOfferID, rec.WantJSON, rec.ChosenOfferJSON, rec.MatchAuditJSON, rec.DealReceiptJSON, rec.PaymentTxID, rec.PaymentBEEF,
 			rec.PaymentOutputIndex, rec.PaymentDerivPrefix, rec.PaymentDerivSuffix, rec.PaymentSenderKey,
 			rec.ClaimKeyHex, rec.ChirpURL, rec.DeliveredText, rec.CounterpartyPub, rec.PriceSats,
 			boolToInt(rec.IsHubSeller), rec.FirstOfferMs, rec.ConfirmHeight, rec.Error, rec.Revision, rec.CreatedAt, rec.UpdatedAt, fenced)
@@ -651,23 +670,8 @@ func (d *DB) ProjectSettledDealsBatch(recs []DealRecord) error {
 			reps[rec.CounterpartyPub] = a
 		}
 	}
-	if len(reps) > 0 {
-		repStmt, err := tx.Prepare(`
-			INSERT INTO reputation (seller_pub, settled_deals, failed_deals, total_sats, last_settled_at)
-			VALUES (?, ?, 0, ?, ?)
-			ON CONFLICT(seller_pub) DO UPDATE SET
-				settled_deals = settled_deals + excluded.settled_deals,
-				total_sats    = total_sats    + excluded.total_sats,
-				last_settled_at = excluded.last_settled_at`)
-		if err != nil {
-			return err
-		}
-		defer repStmt.Close()
-		for pub, a := range reps {
-			if _, err := repStmt.Exec(pub, a.count, a.sats, now); err != nil {
-				return err
-			}
-		}
+	if err := upsertBatchReputationTx(tx, reps, now); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err

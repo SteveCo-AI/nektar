@@ -127,6 +127,8 @@ func ComputeTransitionHash(tr TransitionRecord) ([]byte, error) {
 }
 
 // NextStepStateQ computes the deterministic per-transition automaton state q_j from q_i and inputs.
+//
+//nolint:revive // exported API signature
 func NextStepStateQ(prevQ, inputDigest, commitHash, treeHash, policyHash, ontologyHash []byte, timestamp int64) ([]byte, error) {
 	return HashCBOR(TagStateQ, cbor.Map{
 		{Key: uint64(0), Val: pad32(prevQ)},
@@ -152,8 +154,8 @@ func EncodeTransitionCBOR(tr TransitionRecord) ([]byte, error) {
 			return nil, err
 		}
 	}
-	m := append(body, cbor.Pair{Key: uint64(11), Val: h})
-	return EncodeCBOR(m)
+	body = append(body, cbor.Pair{Key: uint64(11), Val: h})
+	return EncodeCBOR(body)
 }
 
 var transitionKnownKeys = KnownKeyRange(0, 11)

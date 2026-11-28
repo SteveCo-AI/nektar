@@ -193,7 +193,7 @@ func (g *SpendGuard) load() {
 	if g.journal != nil {
 		lines, err := g.journal.Load()
 		if err != nil {
-			g.corruptErr = fmt.Errorf("%w: load journal: %v", ErrSpendStateCorrupt, err)
+			g.corruptErr = fmt.Errorf("%w: load journal: %w", ErrSpendStateCorrupt, err)
 			return
 		}
 		if len(lines) == 0 {
@@ -211,7 +211,7 @@ func (g *SpendGuard) load() {
 			return
 		}
 		// Fail closed: an existing unreadable spend-guard.json must block all spends until repaired.
-		g.corruptErr = fmt.Errorf("%w: read %s: %v", ErrSpendStateCorrupt, g.statePath, err)
+		g.corruptErr = fmt.Errorf("%w: read %s: %w", ErrSpendStateCorrupt, g.statePath, err)
 		return
 	}
 	trimmed := bytes.TrimSpace(b)
@@ -219,8 +219,14 @@ func (g *SpendGuard) load() {
 		g.corruptErr = fmt.Errorf("%w: %s is empty", ErrSpendStateCorrupt, g.statePath)
 		return
 	}
+	if isNDJSONSpendLog(trimmed) {
+		g.loadNDJSON(trimmed)
+		return
+	}
+	g.loadLegacySnapshot(trimmed)
+}
 
-	// Probe whether this is a legacy multi-line indented spendState JSON object vs NDJSON journal.
+func isNDJSONSpendLog(trimmed []byte) bool {
 	var probe struct {
 		Op     string  `json:"op"`
 		DayKey *string `json:"dayKey"`
@@ -229,14 +235,17 @@ func (g *SpendGuard) load() {
 	if nl := bytes.IndexByte(trimmed, '\n'); nl >= 0 {
 		firstLine = bytes.TrimSpace(trimmed[:nl])
 	}
-	if json.Unmarshal(firstLine, &probe) == nil && probe.Op != "" {
-		g.loadNDJSON(trimmed)
+	return json.Unmarshal(firstLine, &probe) == nil && probe.Op != ""
+}
+
+func (g *SpendGuard) loadLegacySnapshot(trimmed []byte) {
+	var st spendState
+	if err := json.Unmarshal(trimmed, &st); err != nil {
+		g.corruptErr = fmt.Errorf("%w: parse %s: %w", ErrSpendStateCorrupt, g.statePath, err)
 		return
 	}
-
-	var st spendState
-	if err := json.Unmarshal(trimmed, &st); err != nil || st.DayKey == "" {
-		g.corruptErr = fmt.Errorf("%w: parse %s: %v", ErrSpendStateCorrupt, g.statePath, err)
+	if st.DayKey == "" {
+		g.corruptErr = fmt.Errorf("%w: parse %s: empty dayKey", ErrSpendStateCorrupt, g.statePath)
 		return
 	}
 	if st.ResSeq > g.resSeq {
@@ -270,15 +279,18 @@ func (g *SpendGuard) load() {
 }
 
 func (g *SpendGuard) loadNDJSON(trimmed []byte) {
-	lines := bytes.Split(trimmed, []byte{'\n'})
-	for _, raw := range lines {
+	for _, raw := range bytes.Split(trimmed, []byte{'\n'}) {
 		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
 			continue
 		}
 		var e spendLogEntry
-		if err := json.Unmarshal(line, &e); err != nil || e.Op == "" {
-			g.corruptErr = fmt.Errorf("%w: parse journal line in %s: %v", ErrSpendStateCorrupt, g.statePath, err)
+		if err := json.Unmarshal(line, &e); err != nil {
+			g.corruptErr = fmt.Errorf("%w: parse journal line in %s: %w", ErrSpendStateCorrupt, g.statePath, err)
+			return
+		}
+		if e.Op == "" {
+			g.corruptErr = fmt.Errorf("%w: parse journal line in %s: empty op", ErrSpendStateCorrupt, g.statePath)
 			return
 		}
 		if e.ResSeq > g.resSeq {
@@ -288,100 +300,129 @@ func (g *SpendGuard) loadNDJSON(trimmed []byte) {
 			g.needsCompact = true
 			continue
 		}
-		switch e.Op {
-		case "roll":
-			// Explicit fresh day header.
-		case "res":
-			if e.ResID != "" && e.SpendSats > 0 {
-				g.reservations[e.ResID] = spendReservation{
-					amount:    e.SpendSats,
-					dayKey:    e.Day,
-					createdAt: time.Unix(e.TS, 0),
-				}
-				g.reservedToday = addSaturatingUint64(g.reservedToday, e.SpendSats)
-			}
-		case "cancel":
-			if res, ok := g.reservations[e.ResID]; ok {
-				delete(g.reservations, e.ResID)
-				if g.reservedToday >= res.amount {
-					g.reservedToday -= res.amount
-				} else {
-					g.reservedToday = 0
-				}
-			}
-		case "commit":
-			if res, ok := g.reservations[e.ResID]; ok {
-				delete(g.reservations, e.ResID)
-				if g.reservedToday >= res.amount {
-					g.reservedToday -= res.amount
-				} else {
-					g.reservedToday = 0
-				}
-			}
-			if e.TxID != "" {
-				if _, dup := g.txSpend[e.TxID]; dup {
-					continue
-				}
-				g.txSpend[e.TxID] = e.SpendSats
-			}
-			g.spentToday = addSaturatingUint64(g.spentToday, e.SpendSats)
-			g.txCount++
-			if e.TS > 0 {
-				g.lastBroadcast = time.Unix(e.TS, 0)
-			}
-		case "rec":
-			isNamed := e.TxID != "" && e.TxID != "pending" && e.TxID != "client-pending" && e.TxID != "sweep-pending"
-			if isNamed {
-				if _, dup := g.txSpend[e.TxID]; dup {
-					continue
-				}
-				g.txSpend[e.TxID] = e.SpendSats
-			} else if e.TxID != "" {
-				g.txSpend[e.TxID] = e.SpendSats
-			}
-			g.spentToday = addSaturatingUint64(g.spentToday, e.SpendSats)
-			g.txCount++
-			if e.TS > 0 {
-				g.lastBroadcast = time.Unix(e.TS, 0)
-			}
-		case "refund":
-			if e.TxID != "" {
-				if amt, ok := g.txSpend[e.TxID]; ok {
-					delete(g.txSpend, e.TxID)
-					if g.spentToday >= amt {
-						g.spentToday -= amt
-					} else {
-						g.spentToday = 0
-					}
-					if g.txCount > 0 {
-						g.txCount--
-					}
-				}
-			}
-		default:
-			g.corruptErr = fmt.Errorf("%w: unknown journal op %q in %s", ErrSpendStateCorrupt, e.Op, g.statePath)
+		if !g.applyJournalEntry(e) {
 			return
 		}
 	}
 }
 
+func (g *SpendGuard) releaseReservation(resID string) {
+	res, ok := g.reservations[resID]
+	if !ok {
+		return
+	}
+	delete(g.reservations, resID)
+	if g.reservedToday >= res.amount {
+		g.reservedToday -= res.amount
+	} else {
+		g.reservedToday = 0
+	}
+}
+
+func (g *SpendGuard) applyJournalEntry(e spendLogEntry) bool {
+	switch e.Op {
+	case "roll":
+		return true
+	case "res":
+		if e.ResID != "" && e.SpendSats > 0 {
+			g.reservations[e.ResID] = spendReservation{
+				amount:    e.SpendSats,
+				dayKey:    e.Day,
+				createdAt: time.Unix(e.TS, 0),
+			}
+			g.reservedToday = addSaturatingUint64(g.reservedToday, e.SpendSats)
+		}
+		return true
+	case "cancel":
+		g.releaseReservation(e.ResID)
+		return true
+	case "commit":
+		g.applyCommitEntry(e)
+		return true
+	case "rec":
+		g.applyRecEntry(e)
+		return true
+	case "refund":
+		g.applyRefundEntry(e)
+		return true
+	default:
+		g.corruptErr = fmt.Errorf("%w: unknown journal op %q in %s", ErrSpendStateCorrupt, e.Op, g.statePath)
+		return false
+	}
+}
+
+func (g *SpendGuard) applyCommitEntry(e spendLogEntry) {
+	g.releaseReservation(e.ResID)
+	if e.TxID != "" {
+		if _, dup := g.txSpend[e.TxID]; dup {
+			return
+		}
+		g.txSpend[e.TxID] = e.SpendSats
+	}
+	g.spentToday = addSaturatingUint64(g.spentToday, e.SpendSats)
+	g.txCount++
+	if e.TS > 0 {
+		g.lastBroadcast = time.Unix(e.TS, 0)
+	}
+}
+
+func (g *SpendGuard) applyRecEntry(e spendLogEntry) {
+	isNamed := e.TxID != "" && e.TxID != "pending" && e.TxID != "client-pending" && e.TxID != "sweep-pending"
+	if isNamed {
+		if _, dup := g.txSpend[e.TxID]; dup {
+			return
+		}
+		g.txSpend[e.TxID] = e.SpendSats
+	} else if e.TxID != "" {
+		g.txSpend[e.TxID] = e.SpendSats
+	}
+	g.spentToday = addSaturatingUint64(g.spentToday, e.SpendSats)
+	g.txCount++
+	if e.TS > 0 {
+		g.lastBroadcast = time.Unix(e.TS, 0)
+	}
+}
+
+func (g *SpendGuard) applyRefundEntry(e spendLogEntry) {
+	if e.TxID == "" {
+		return
+	}
+	amt, ok := g.txSpend[e.TxID]
+	if !ok {
+		return
+	}
+	delete(g.txSpend, e.TxID)
+	if g.spentToday >= amt {
+		g.spentToday -= amt
+	} else {
+		g.spentToday = 0
+	}
+	if g.txCount > 0 {
+		g.txCount--
+	}
+}
+
+func (g *SpendGuard) appendJournalEntryLocked(entry spendLogEntry) error {
+	if g.needsCompact {
+		if err := g.compactLocked(entry); err != nil {
+			return err
+		}
+		g.needsCompact = false
+		return nil
+	}
+	line, err := json.Marshal(entry)
+	if err != nil {
+		return fmt.Errorf("spendguard: marshal journal entry: %w", err)
+	}
+	if err := g.journal.Append(line); err != nil {
+		return fmt.Errorf("spendguard: append journal: %w", err)
+	}
+	return nil
+}
+
 func (g *SpendGuard) appendEntryLocked(entry spendLogEntry) error {
 	if g.journal != nil {
-		if g.needsCompact {
-			if err := g.compactLocked(entry); err != nil {
-				return err
-			}
-			g.needsCompact = false
-			return nil
-		}
-		line, err := json.Marshal(entry)
-		if err != nil {
-			return fmt.Errorf("spendguard: marshal journal entry: %w", err)
-		}
-		if err := g.journal.Append(line); err != nil {
-			return fmt.Errorf("spendguard: append journal: %w", err)
-		}
-		return nil
+		return g.appendJournalEntryLocked(entry)
 	}
 	if g.statePath == "" {
 		return nil

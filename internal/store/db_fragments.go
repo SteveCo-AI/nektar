@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -14,7 +15,7 @@ import (
 )
 
 type rowQuerier interface {
-	QueryRow(query string, args ...any) *sql.Row
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 type blobPayloadLite struct {
@@ -81,12 +82,26 @@ func decodeBlobPayloadLite(raw []byte) (blobPayloadLite, bool) {
 	return out, true
 }
 
+func extractCiphertextFromKeyedMeta(keyedMeta []byte) []byte {
+	var env struct {
+		Ciphertext string `json:"ciphertext"`
+	}
+	if json.Unmarshal(keyedMeta, &env) != nil || env.Ciphertext == "" {
+		return nil
+	}
+	ct, err := hex.DecodeString(env.Ciphertext)
+	if err != nil {
+		return nil
+	}
+	return ct
+}
+
 func hydrateFragment(q rowQuerier, r *FragmentRecord) {
 	if r == nil || r.Forgotten || r.BlobHash == "" || len(r.Data) > 0 || len(r.KeyedMeta) > 0 {
 		return
 	}
 	var raw []byte
-	if err := q.QueryRow(`SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'blob'`, r.BlobHash).Scan(&raw); err != nil {
+	if err := q.QueryRowContext(context.Background(), `SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'blob'`, r.BlobHash).Scan(&raw); err != nil {
 		return
 	}
 	bp, ok := decodeBlobPayloadLite(raw)
@@ -96,17 +111,13 @@ func hydrateFragment(q rowQuerier, r *FragmentRecord) {
 	if r.BorgGroup == "" && r.LatticeEpoch == 0 && len(bp.Inline) > 0 {
 		r.Data = bp.Inline
 	}
-	if len(bp.KeyedMeta) > 0 {
-		r.KeyedMeta = bp.KeyedMeta
-		if len(r.Ciphertext) == 0 {
-			var env struct {
-				Ciphertext string `json:"ciphertext"`
-			}
-			if json.Unmarshal(bp.KeyedMeta, &env) == nil && env.Ciphertext != "" {
-				if ct, err := hex.DecodeString(env.Ciphertext); err == nil {
-					r.Ciphertext = ct
-				}
-			}
+	if len(bp.KeyedMeta) == 0 {
+		return
+	}
+	r.KeyedMeta = bp.KeyedMeta
+	if len(r.Ciphertext) == 0 {
+		if ct := extractCiphertextFromKeyedMeta(bp.KeyedMeta); ct != nil {
+			r.Ciphertext = ct
 		}
 	}
 }
@@ -130,10 +141,40 @@ func ComputeFragmentChainHash(prevChainHex, leafHex string) string {
 	return hex.EncodeToString(h2[:])
 }
 
+// dedupBlobPayloadTx avoids duplicating inline plaintext / keyedMeta / ciphertext in fragments
+// when mem_objects already holds the identical content-addressed BlobObject.
+func dedupBlobPayloadTx(tx *sql.Tx, rec FragmentRecord) (data, ciphertext, keyedMeta []byte) {
+	data = rec.Data
+	ciphertext = rec.Ciphertext
+	keyedMeta = rec.KeyedMeta
+	if rec.BlobHash == "" {
+		return data, ciphertext, keyedMeta
+	}
+	var blobRaw []byte
+	if err := tx.QueryRowContext(context.Background(), `SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'blob'`, rec.BlobHash).Scan(&blobRaw); err != nil {
+		return data, ciphertext, keyedMeta
+	}
+	bp, ok := decodeBlobPayloadLite(blobRaw)
+	if !ok || bp.Forgotten || bp.Redacted {
+		return data, ciphertext, keyedMeta
+	}
+	if rec.BorgGroup == "" && rec.LatticeEpoch == 0 && len(data) > 0 && bytes.Equal(bp.Inline, data) {
+		data = nil
+	}
+	if len(keyedMeta) > 0 && bytes.Equal(bp.KeyedMeta, keyedMeta) {
+		keyedMeta = nil
+		// Ciphertext is deterministically recoverable from KeyedMeta JSON "ciphertext" hex.
+		if ct := extractCiphertextFromKeyedMeta(bp.KeyedMeta); ct != nil && bytes.Equal(ct, ciphertext) {
+			ciphertext = nil
+		}
+	}
+	return data, ciphertext, keyedMeta
+}
+
 // appendFragmentTx inserts a deduplicated append-only fragment inside an existing SQLite tx,
 // always computing prev_leaf and chain_hash so shard integrity holds for every shard (including __receipts__).
 func appendFragmentTx(tx *sql.Tx, rec FragmentRecord) (FragmentRecord, bool, error) {
-	existing, err := scanFragment(tx.QueryRow(`SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND hdp = ?`, rec.Shard, rec.HDP))
+	existing, err := scanFragment(tx.QueryRowContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND hdp = ?`, rec.Shard, rec.HDP))
 	if err == nil {
 		return existing, true, nil
 	}
@@ -142,13 +183,13 @@ func appendFragmentTx(tx *sql.Tx, rec FragmentRecord) (FragmentRecord, bool, err
 	}
 
 	var nextSeq int64
-	if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) + 1 FROM fragments WHERE shard = ?`, rec.Shard).Scan(&nextSeq); err != nil {
+	if err := tx.QueryRowContext(context.Background(), `SELECT COALESCE(MAX(seq), 0) + 1 FROM fragments WHERE shard = ?`, rec.Shard).Scan(&nextSeq); err != nil {
 		return FragmentRecord{}, false, err
 	}
 	rec.Seq = nextSeq
 	var prevLeaf, prevChain string
 	if nextSeq > 1 {
-		if err := tx.QueryRow(`SELECT leaf, COALESCE(chain_hash, '') FROM fragments WHERE shard = ? AND seq = ?`, rec.Shard, nextSeq-1).Scan(&prevLeaf, &prevChain); err != nil {
+		if err := tx.QueryRowContext(context.Background(), `SELECT leaf, COALESCE(chain_hash, '') FROM fragments WHERE shard = ? AND seq = ?`, rec.Shard, nextSeq-1).Scan(&prevLeaf, &prevChain); err != nil {
 			return FragmentRecord{}, false, fmt.Errorf("store: read predecessor %s#%d: %w", rec.Shard, nextSeq-1, err)
 		}
 	}
@@ -161,34 +202,8 @@ func appendFragmentTx(tx *sql.Tx, rec FragmentRecord) (FragmentRecord, bool, err
 	if rec.Class == "" {
 		rec.Class = "general"
 	}
-	// Single-source payload storage: avoid duplicating inline plaintext / keyedMeta / ciphertext
-	// in fragments when mem_objects already holds the identical content-addressed BlobObject.
-	storeData := rec.Data
-	storeCiphertext := rec.Ciphertext
-	storeKeyedMeta := rec.KeyedMeta
-	if rec.BlobHash != "" {
-		var blobRaw []byte
-		if qErr := tx.QueryRow(`SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'blob'`, rec.BlobHash).Scan(&blobRaw); qErr == nil {
-			if bp, ok := decodeBlobPayloadLite(blobRaw); ok && !bp.Forgotten && !bp.Redacted {
-				if rec.BorgGroup == "" && rec.LatticeEpoch == 0 && len(storeData) > 0 && bytes.Equal(bp.Inline, storeData) {
-					storeData = nil
-				}
-				if len(storeKeyedMeta) > 0 && bytes.Equal(bp.KeyedMeta, storeKeyedMeta) {
-					storeKeyedMeta = nil
-					// Ciphertext is deterministically recoverable from KeyedMeta JSON "ciphertext" hex.
-					var env struct {
-						Ciphertext string `json:"ciphertext"`
-					}
-					if json.Unmarshal(bp.KeyedMeta, &env) == nil && env.Ciphertext != "" {
-						if ct, cErr := hex.DecodeString(env.Ciphertext); cErr == nil && bytes.Equal(ct, storeCiphertext) {
-							storeCiphertext = nil
-						}
-					}
-				}
-			}
-		}
-	}
-	_, err = tx.Exec(`
+	storeData, storeCiphertext, storeKeyedMeta := dedupBlobPayloadTx(tx, rec)
+	_, err = tx.ExecContext(context.Background(), `
 		INSERT INTO fragments (
 			shard, seq, hdp, leaf, prev_leaf, chain_hash, data, ciphertext, keyed_meta, provenance,
 			level, class, borg_group, borg_epoch, lattice_epoch, public_flag, batch_n, leaf_index,
@@ -206,7 +221,7 @@ func appendFragmentTx(tx *sql.Tx, rec FragmentRecord) (FragmentRecord, bool, err
 		return FragmentRecord{}, false, err
 	}
 	if !rec.Forgotten && rec.BorgGroup == "" && rec.LatticeEpoch == 0 && len(rec.Data) > 0 {
-		if _, err := tx.Exec(`INSERT INTO fragments_fts (shard, seq, text) VALUES (?, ?, ?)`, rec.Shard, rec.Seq, string(rec.Data)); err != nil {
+		if _, err := tx.ExecContext(context.Background(), `INSERT INTO fragments_fts (shard, seq, text) VALUES (?, ?, ?)`, rec.Shard, rec.Seq, string(rec.Data)); err != nil {
 			return FragmentRecord{}, false, fmt.Errorf("store: index fragment fts: %w", err)
 		}
 	}
@@ -219,7 +234,7 @@ func (d *DB) AppendFragment(rec FragmentRecord) (FragmentRecord, bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return FragmentRecord{}, false, err
 	}
@@ -256,12 +271,12 @@ func (d *DB) SearchFTS(shard, query string, limit int) ([]struct {
 	var rows *sql.Rows
 	var err error
 	if shard != "" {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT shard, seq FROM fragments_fts
 			WHERE shard = ? AND fragments_fts MATCH ?
 			ORDER BY bm25(fragments_fts) ASC LIMIT ?`, shard, ftsQ, limit)
 	} else {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT shard, seq FROM fragments_fts
 			WHERE shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__') AND fragments_fts MATCH ?
 			ORDER BY bm25(fragments_fts) ASC LIMIT ?`, ftsQ, limit)
@@ -322,7 +337,7 @@ func (d *DB) SupersededBy(shard string, seq int64) (int64, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var newer int64
-	err := rdb.QueryRow(`SELECT seq FROM fragments WHERE shard = ? AND supersedes = ? AND forgotten = 0 ORDER BY seq DESC LIMIT 1`, shard, seq).Scan(&newer)
+	err := rdb.QueryRowContext(context.Background(), `SELECT seq FROM fragments WHERE shard = ? AND supersedes = ? AND forgotten = 0 ORDER BY seq DESC LIMIT 1`, shard, seq).Scan(&newer)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -340,7 +355,7 @@ const fragmentSelectCols = `shard, seq, hdp, leaf, COALESCE(prev_leaf, ''), COAL
 func (d *DB) GetFragment(shard string, seq int64) (FragmentRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	row := rdb.QueryRow(`SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND seq = ?`, shard, seq)
+	row := rdb.QueryRowContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND seq = ?`, shard, seq)
 	r, err := scanFragment(row)
 	if err != nil {
 		return r, err
@@ -353,7 +368,7 @@ func (d *DB) GetFragment(shard string, seq int64) (FragmentRecord, error) {
 func (d *DB) ListFragments(shard string) ([]FragmentRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? ORDER BY seq ASC`, shard)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? ORDER BY seq ASC`, shard)
 	if err != nil {
 		return nil, err
 	}
@@ -382,7 +397,7 @@ func (d *DB) ListFragmentsSince(shard string, afterSeq int64, limit int) ([]Frag
 	if limit <= 0 {
 		limit = 256
 	}
-	rows, err := rdb.Query(`SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND seq > ? AND forgotten = 0 ORDER BY seq ASC LIMIT ?`, shard, afterSeq, limit)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND seq > ? AND forgotten = 0 ORDER BY seq ASC LIMIT ?`, shard, afterSeq, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -411,7 +426,7 @@ func (d *DB) ListRecentFragments(limit int) ([]FragmentRecord, error) {
 	}
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT `+fragmentSelectCols+` FROM fragments
+	rows, err := rdb.QueryContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments
 		WHERE shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__') AND forgotten = 0
 		ORDER BY created_at DESC, seq DESC
 		LIMIT ?`, limit)
@@ -440,7 +455,7 @@ func (d *DB) ListRecentFragments(limit int) ([]FragmentRecord, error) {
 func (d *DB) ListUnanchored(shard string) ([]FragmentRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND batch_n < 0 ORDER BY seq ASC`, shard)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND batch_n < 0 ORDER BY seq ASC`, shard)
 	if err != nil {
 		return nil, err
 	}
@@ -466,7 +481,7 @@ func (d *DB) ListUnanchored(shard string) ([]FragmentRecord, error) {
 func (d *DB) ListBatchFragments(shard string, batchN int64) ([]FragmentRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND batch_n = ? ORDER BY leaf_index ASC`, shard, batchN)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND batch_n = ? ORDER BY leaf_index ASC`, shard, batchN)
 	if err != nil {
 		return nil, err
 	}
@@ -493,7 +508,7 @@ func (d *DB) ListBatchFragments(shard string, batchN int64) ([]FragmentRecord, e
 func (d *DB) ListBatchLeafHashes(shard string, batchN int64) ([]string, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT leaf FROM fragments WHERE shard = ? AND batch_n = ? ORDER BY leaf_index ASC`, shard, batchN)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT leaf FROM fragments WHERE shard = ? AND batch_n = ? ORDER BY leaf_index ASC`, shard, batchN)
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +528,7 @@ func (d *DB) ListBatchLeafHashes(shard string, batchN int64) ([]string, error) {
 func (d *DB) UpdateFragmentCommitHash(shard string, seq int64, commitHash string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE fragments SET commit_hash = ? WHERE shard = ? AND seq = ?`, commitHash, shard, seq)
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE fragments SET commit_hash = ? WHERE shard = ? AND seq = ?`, commitHash, shard, seq)
 	return err
 }
 
@@ -521,7 +536,7 @@ func (d *DB) UpdateFragmentCommitHash(shard string, seq int64, commitHash string
 func (d *DB) ListShards() ([]string, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT DISTINCT shard FROM fragments ORDER BY shard ASC`)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT DISTINCT shard FROM fragments ORDER BY shard ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -543,37 +558,37 @@ func (d *DB) ListShards() ([]string, error) {
 func (d *DB) ForgetFragment(shard string, seq int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var commitHash, path, contentSHA, blobHash string
-	qErr := tx.QueryRow(`SELECT COALESCE(commit_hash, ''), COALESCE(path, ''), COALESCE(content_sha256, ''), COALESCE(blob_hash, '') FROM fragments WHERE shard = ? AND seq = ?`, shard, seq).
-		Scan(&commitHash, &path, &contentSHA, &blobHash)
+	var commitHash, path, blobHash string
+	qErr := tx.QueryRowContext(context.Background(), `SELECT COALESCE(commit_hash, ''), COALESCE(path, ''), COALESCE(blob_hash, '') FROM fragments WHERE shard = ? AND seq = ?`, shard, seq).
+		Scan(&commitHash, &path, &blobHash)
 	if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 		return qErr
 	}
 
-	if _, err := tx.Exec(`UPDATE fragments SET data = NULL, ciphertext = NULL, keyed_meta = NULL, chirp_url = '', forgotten = 1 WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `UPDATE fragments SET data = NULL, ciphertext = NULL, keyed_meta = NULL, chirp_url = '', forgotten = 1 WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM fragments_fts WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `DELETE FROM fragments_fts WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return fmt.Errorf("store: shred fts: %w", err)
 	}
-	if _, err := tx.Exec(`DELETE FROM knowledge_edges WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `DELETE FROM knowledge_edges WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return fmt.Errorf("store: shred knowledge_edges: %w", err)
 	}
-	if _, err := tx.Exec(`DELETE FROM fragment_graph_meta WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `DELETE FROM fragment_graph_meta WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return fmt.Errorf("store: shred fragment_graph_meta: %w", err)
 	}
-	if _, err := tx.Exec(`DELETE FROM fragment_nmu_meta WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `DELETE FROM fragment_nmu_meta WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return fmt.Errorf("store: shred fragment_nmu_meta: %w", err)
 	}
 	// Strictly append-only: NEVER mutate committed mem_commits.message (which would break CommitHash
 	// and author ECDSA signatures). Shred only blob payloads into hash-preserving BlobStubs.
-	if err := shredMemObjectsForFragmentTx(tx, shard, seq, commitHash, path, contentSHA, blobHash); err != nil {
+	if err := shredMemObjectsForFragmentTx(tx, shard, seq, commitHash, path, blobHash); err != nil {
 		return fmt.Errorf("store: shred mem_objects: %w", err)
 	}
 	return tx.Commit()
@@ -584,123 +599,125 @@ func (d *DB) CountShardFragments(shard string) (int, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var n int
-	err := rdb.QueryRow(`SELECT COUNT(*) FROM fragments WHERE shard = ?`, shard).Scan(&n)
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM fragments WHERE shard = ?`, shard).Scan(&n)
 	return n, err
+}
+
+type treeEntryLite struct {
+	Path     string `json:"path"`
+	BlobHash string `json:"blobHash"`
+}
+
+type treeLite struct {
+	Entries  []treeEntryLite   `json:"entries"`
+	Subtrees map[string]string `json:"subtrees"`
+}
+
+func shredBlobHashesTx(tx *sql.Tx, blobHashes map[string]bool, now int64) error {
+	for bh := range blobHashes {
+		var raw []byte
+		if err := tx.QueryRowContext(context.Background(), `SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'blob'`, bh).Scan(&raw); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		shredded, err := redactBlobRawPreserveHash(raw)
+		if err != nil {
+			continue
+		}
+		if _, err := tx.ExecContext(context.Background(), `UPDATE mem_objects SET body_json = ? WHERE hash = ?`, shredded, bh); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(context.Background(), `INSERT OR REPLACE INTO redacted_blobs (blob_hash, reason, tombstone_commit, redacted_at) VALUES (?, 'forgotten', '', ?)`, bh, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func loadCommitTreeEntriesTx(tx *sql.Tx, treeHash string) []treeEntryLite {
+	var treeRaw []byte
+	if err := tx.QueryRowContext(context.Background(), `SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'tree'`, treeHash).Scan(&treeRaw); err != nil {
+		return nil
+	}
+	var tree treeLite
+	if json.Unmarshal(treeRaw, &tree) != nil {
+		return nil
+	}
+	allEntries := append([]treeEntryLite(nil), tree.Entries...)
+	for _, subHash := range tree.Subtrees {
+		if subHash == "" {
+			continue
+		}
+		var subRaw []byte
+		if tx.QueryRowContext(context.Background(), `SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'tree'`, subHash).Scan(&subRaw) != nil {
+			continue
+		}
+		var subTree treeLite
+		if json.Unmarshal(subRaw, &subTree) == nil {
+			allEntries = append(allEntries, subTree.Entries...)
+		}
+	}
+	return allEntries
+}
+
+func matchFragmentTreeBlobs(allEntries []treeEntryLite, seq int64, fragPath string) map[string]bool {
+	blobHashes := make(map[string]bool)
+	if len(allEntries) == 0 {
+		return blobHashes
+	}
+	defaultPathMD := fmt.Sprintf("facts/%04d.md", seq)
+	defaultPathTxt := fmt.Sprintf("facts/%d.txt", seq)
+	targets := map[string]bool{
+		defaultPathMD:                             true,
+		defaultPathTxt:                            true,
+		"graph/" + defaultPathMD + ".edges.json":  true,
+		"graph/" + defaultPathTxt + ".edges.json": true,
+	}
+	if fragPath != "" {
+		targets[fragPath] = true
+		targets["graph/"+fragPath+".edges.json"] = true
+	}
+	for _, e := range allEntries {
+		if e.BlobHash != "" && targets[e.Path] {
+			blobHashes[e.BlobHash] = true
+		}
+	}
+	return blobHashes
 }
 
 // shredMemObjectsForFragmentTx strips inline/keyedMeta/chirpUrl payloads from any mem_objects
 // blob row referenced by the forgotten fragment's commit tree (both legacy flat trees and 256-bucket
 // radix subtrees, or matching its contentSha256), replacing it with a forgotten tombstone so
 // RepoTree/Git/ExportCapsule cannot leak forgotten data.
-func shredMemObjectsForFragmentTx(tx *sql.Tx, shard string, seq int64, commitHash, fragPath, contentSHA, directBlobHash string) error {
-	blobHashes := make(map[string]bool)
-	if directBlobHash != "" {
-		blobHashes[directBlobHash] = true
-	}
+func shredMemObjectsForFragmentTx(tx *sql.Tx, shard string, seq int64, commitHash, fragPath, directBlobHash string) error {
 	now := time.Now().Unix()
-	for bh := range blobHashes {
-		var raw []byte
-		if err := tx.QueryRow(`SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'blob'`, bh).Scan(&raw); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			return err
-		}
-		shredded, err := redactBlobRawPreserveHash(raw)
-		if err != nil {
-			continue
-		}
-		if _, err := tx.Exec(`UPDATE mem_objects SET body_json = ? WHERE hash = ?`, shredded, bh); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO redacted_blobs (blob_hash, reason, tombstone_commit, redacted_at) VALUES (?, 'forgotten', '', ?)`, bh, now); err != nil {
-			return err
-		}
-	}
-	if len(blobHashes) > 0 {
-		return nil
+	if directBlobHash != "" {
+		return shredBlobHashesTx(tx, map[string]bool{directBlobHash: true}, now)
 	}
 	if commitHash == "" {
 		var ch string
-		if err := tx.QueryRow(`SELECT commit_hash FROM mem_commits WHERE repo = ? AND seq = ? LIMIT 1`, shard, seq).Scan(&ch); err == nil {
+		if err := tx.QueryRowContext(context.Background(), `SELECT commit_hash FROM mem_commits WHERE repo = ? AND seq = ? LIMIT 1`, shard, seq).Scan(&ch); err == nil {
 			commitHash = ch
 		}
 	}
-	if commitHash != "" {
-		var treeHash string
-		if err := tx.QueryRow(`SELECT tree_hash FROM mem_commits WHERE commit_hash = ?`, commitHash).Scan(&treeHash); err == nil && treeHash != "" {
-			type treeEntryLite struct {
-				Path     string `json:"path"`
-				BlobHash string `json:"blobHash"`
-			}
-			type treeLite struct {
-				Entries  []treeEntryLite   `json:"entries"`
-				Subtrees map[string]string `json:"subtrees"`
-			}
-			var allEntries []treeEntryLite
-			var treeRaw []byte
-			if err := tx.QueryRow(`SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'tree'`, treeHash).Scan(&treeRaw); err == nil {
-				var tree treeLite
-				if json.Unmarshal(treeRaw, &tree) == nil {
-					allEntries = append(allEntries, tree.Entries...)
-					for _, subHash := range tree.Subtrees {
-						if subHash == "" {
-							continue
-						}
-						var subRaw []byte
-						if tx.QueryRow(`SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'tree'`, subHash).Scan(&subRaw) == nil {
-							var subTree treeLite
-							if json.Unmarshal(subRaw, &subTree) == nil {
-								allEntries = append(allEntries, subTree.Entries...)
-							}
-						}
-					}
-				}
-			}
-			if len(allEntries) > 0 {
-				defaultPathMD := fmt.Sprintf("facts/%04d.md", seq)
-				defaultPathTxt := fmt.Sprintf("facts/%d.txt", seq)
-				sidecarFor := func(p string) string {
-					if p == "" {
-						return ""
-					}
-					return "graph/" + p + ".edges.json"
-				}
-				sidecarFrag := sidecarFor(fragPath)
-				sidecarMD := sidecarFor(defaultPathMD)
-				sidecarTxt := sidecarFor(defaultPathTxt)
-				for _, e := range allEntries {
-					if e.BlobHash == "" {
-						continue
-					}
-					if (fragPath != "" && e.Path == fragPath) || e.Path == defaultPathMD || e.Path == defaultPathTxt ||
-						(sidecarFrag != "" && e.Path == sidecarFrag) || e.Path == sidecarMD || e.Path == sidecarTxt {
-						blobHashes[e.BlobHash] = true
-					}
-				}
-			}
-		}
+	if commitHash == "" {
+		return nil
 	}
-	for bh := range blobHashes {
-		var raw []byte
-		if err := tx.QueryRow(`SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'blob'`, bh).Scan(&raw); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			return err
+	var treeHash string
+	if err := tx.QueryRowContext(context.Background(), `SELECT tree_hash FROM mem_commits WHERE commit_hash = ?`, commitHash).Scan(&treeHash); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
 		}
-		shredded, err := redactBlobRawPreserveHash(raw)
-		if err != nil {
-			continue
-		}
-		if _, err := tx.Exec(`UPDATE mem_objects SET body_json = ? WHERE hash = ?`, shredded, bh); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO redacted_blobs (blob_hash, reason, tombstone_commit, redacted_at) VALUES (?, 'forgotten', '', ?)`, bh, now); err != nil {
-			return err
-		}
+		return err
 	}
-	return nil
+	if treeHash == "" {
+		return nil
+	}
+	allEntries := loadCommitTreeEntriesTx(tx, treeHash)
+	blobHashes := matchFragmentTreeBlobs(allEntries, seq, fragPath)
+	return shredBlobHashesTx(tx, blobHashes, now)
 }
 
 // redactBlobRawPreserveHash strips Inline and KeyedMeta payloads from a stored CBOR or JSON BlobObject

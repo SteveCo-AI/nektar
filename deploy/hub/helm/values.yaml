@@ -2,7 +2,7 @@
 images:
   agent:
     repository: ghcr.io/kryptokrates/nektar
-  tag: v0.1.0
+  tag: v0.1.1
   digest: ''
   pullPolicy: IfNotPresent
 

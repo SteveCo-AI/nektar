@@ -42,7 +42,7 @@ export type RepoTag = {
   createdAt: number
 }
 
-export type UnifiedDiffLine = {
+type UnifiedDiffLine = {
   op: ' ' | '+' | '-' | string
   text: string
 }
@@ -75,7 +75,7 @@ export type MergeConflict = {
   binary?: boolean
 }
 
-export type CapsuleVerifyReport = {
+type CapsuleVerifyReport = {
   ok: boolean
   repo: string
   branch: string
@@ -133,7 +133,7 @@ export type RepoSummary = {
   anchors?: RepoAnchorSummary[]
 }
 
-export type RepoParentRef = {
+type RepoParentRef = {
   commitHash: string
   anchorTxid?: string
   anchorVout?: number
@@ -197,7 +197,7 @@ export type Receipt = {
   verdict?: 'green' | 'amber' | 'red'
 }
 
-export type Host = {
+type Host = {
   url: string
   state: string
   saved?: boolean
@@ -212,7 +212,7 @@ export type PendingApproval = {
   expiresAt: string
 }
 
-export type AutomationOp = {
+type AutomationOp = {
   role: string
   kind: string
   state: string
@@ -260,7 +260,7 @@ export type PulseSignal = {
   tape?: MarketTapeEvent
 }
 
-export type WaitRow = {
+type WaitRow = {
   actionId?: string
   operationId: string
   kind: string
@@ -271,7 +271,7 @@ export type WaitRow = {
   nextAt: number
 }
 
-export type RestateRuntime = {
+type RestateRuntime = {
   executor: string
   adminUrl: string | null
   pending: WaitRow[]
@@ -348,7 +348,7 @@ export type UnmatchedWant = {
   seenAt: number
 }
 
-export type PolicyRow = {
+type PolicyRow = {
   policyHash: string
   policyId: string
   approvedAt: number
@@ -364,7 +364,7 @@ export type PolicyRow = {
   } | null
 }
 
-export type AIStatus = {
+type AIStatus = {
   enabled: boolean
   mode: string
   requests?: number
@@ -378,7 +378,7 @@ export type AIStatus = {
   circuitOpen?: boolean
 }
 
-export type AssetBasketItem = {
+type AssetBasketItem = {
   outpoint: string
   txid: string
   vout: number
@@ -399,7 +399,7 @@ export type AssetBasketSummary = {
   error?: string
 }
 
-export type EconomicsSummary = {
+type EconomicsSummary = {
   tokensIn: number
   tokensOut: number
   tokensSaved: number
@@ -412,7 +412,7 @@ export type EconomicsSummary = {
   estSavedUsdCents: number
 }
 
-export type EconomicsState = {
+type EconomicsState = {
   today: EconomicsSummary
   allTime: EconomicsSummary
 }
@@ -433,7 +433,7 @@ export type ReputationVector6D = {
   updatedAt: number
 }
 
-export type ReputationAttestation = {
+type ReputationAttestation = {
   attestHash: string
   role: 'buyer_rates_seller' | 'seller_rates_buyer' | string
   issuerPub: string
@@ -453,7 +453,7 @@ export type ReputationAttestation = {
   createdAt: number
 }
 
-export type DealOutcome = {
+type DealOutcome = {
   dealId: string
   subjectPub: string
   ontologyId: string
@@ -474,7 +474,7 @@ export type ReputationState = {
   advisoryNote: string
 }
 
-export type DistillQuarantine = {
+type DistillQuarantine = {
   id: string
   shard: string
   seq: number
@@ -483,7 +483,7 @@ export type DistillQuarantine = {
   createdAt: number
 }
 
-export type SleepCycleState = {
+type SleepCycleState = {
   status?: string
   lastRunAt?: number
   totalRuns?: number
@@ -495,7 +495,7 @@ export type SleepCycleState = {
   lastError?: string
 }
 
-export type DistillState = {
+type DistillState = {
   distilledCount: number
   quarantinedCount: number
   quarantined: DistillQuarantine[]
@@ -504,7 +504,7 @@ export type DistillState = {
   lastCycle?: SleepCycleState
 }
 
-export type MicroEarnerState = {
+type MicroEarnerState = {
   enabled: boolean
   status: 'funded_idle' | 'earning' | 'disabled' | 'error' | string
   targetFloatSats: number
@@ -612,7 +612,7 @@ export type DockClient = {
   note?: string
 }
 
-export type HubFeeSummary = {
+type HubFeeSummary = {
   wantSats: number
   offerSats: number
   bboxSats: number

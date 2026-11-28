@@ -65,14 +65,12 @@ func ExtractNkt1Payload(s *script.Script) (MarketPayload, bool, error) {
 		}
 	}
 	// 2. Also inspect raw data pushes (OP_RETURN / script pushes carrying nkt1 CBOR).
-	ops, err := s.ParseOps()
-	if err != nil {
-		return MarketPayload{}, false, nil
-	}
-	for _, op := range ops {
-		if len(op.Data) >= 6 {
-			if p, decErr := DecodePayload(op.Data); decErr == nil {
-				return p, true, nil
+	if ops, err := s.ParseOps(); err == nil {
+		for _, op := range ops {
+			if len(op.Data) >= 6 {
+				if p, decErr := DecodePayload(op.Data); decErr == nil {
+					return p, true, nil
+				}
 			}
 		}
 	}
@@ -138,213 +136,249 @@ func ValidateMarketPayload(p MarketPayload, expectedNet, expectedTopic string, n
 	maxExp := now.Add(MaxLifetime + 5*time.Minute).UnixMilli()
 	switch p.Kind {
 	case KindWant:
-		sw, err := DecodeWantPayload(p.Body)
-		if err != nil {
-			return fmt.Errorf("invalid want CBOR: %w", err)
-		}
-		if sw.Want.WantID == "" || sw.Want.Pub == "" {
-			return errors.New("want missing wantId or pub")
-		}
-		if expectedNet != "" && sw.Want.Net != expectedNet {
-			return fmt.Errorf("want net %q != %q", sw.Want.Net, expectedNet)
-		}
-		if len(sw.Want.Domains) == 0 || len(sw.Want.Domains) > MaxDomains {
-			return errors.New("want domains out of range")
-		}
-		if len(sw.Want.Query) > 1024 {
-			return errors.New("want query exceeds 1024 bytes")
-		}
-		if err := validateOptionalHash32("want ontologyId", sw.Want.OntologyID); err != nil {
-			return err
-		}
-		if err := nmu.ValidateWantFilters(sw.Want.MinGrade, sw.Want.FreshnessClass, sw.Want.RequiredRights, sw.Want.PricingMode); err != nil {
-			return fmt.Errorf("want %w", err)
-		}
-		if sw.Want.Exp <= 0 || sw.Want.Exp < nowMs || sw.Want.Exp > maxExp {
-			return errors.New("want missing exp, expired, or lifetime too long")
-		}
-		if err := VerifyArtifactRaw(sw.Want.Pub, sw.Sig, sw.Want.DomainTag(), sw.RawCBOR); err != nil {
-			return err
-		}
-		if expectedTopic != "" && !topicMatchesAd(expectedNet, expectedTopic, sw.Want.Domains, sw.Want.OntologyID) {
-			return errors.New("want domain or ontology does not match topic lane")
-		}
-		return nil
-
+		return validateWantPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	case KindOffer:
-		so, err := DecodeOfferPayload(p.Body)
-		if err != nil {
-			return fmt.Errorf("invalid offer CBOR: %w", err)
-		}
-		if so.Offer.OfferID == "" || so.Offer.WantID == "" || so.Offer.Pub == "" {
-			return errors.New("offer missing required ids or pub")
-		}
-		leafRaw, lErr := hex.DecodeString(strings.TrimSpace(so.Offer.Leaf))
-		if lErr != nil || len(leafRaw) != 32 {
-			return errors.New("offer missing or invalid 32-byte hex leaf")
-		}
-		if err := validateOptionalHash32("offer ontologyId", so.Offer.OntologyID); err != nil {
-			return err
-		}
-		if err := validateOptionalHash32("offer edgesRoot", so.Offer.EdgesRoot); err != nil {
-			return err
-		}
-		if err := nmu.ValidateOfferSpec(nmu.Spec{
-			Grade:           nmu.Grade(so.Offer.Grade),
-			UnitCount:       so.Offer.UnitCount,
-			SatsPer1kUnits:  so.Offer.SatsPer1kUnits,
-			FreshnessClass:  nmu.FreshnessClass(so.Offer.FreshnessClass),
-			ValidUntilUnix:  so.Offer.ValidUntilUnix,
-			SubjectVersion:  so.Offer.SubjectVersion,
-			UsageRights:     nmu.UsageRights(so.Offer.UsageRights),
-			PricingMode:     nmu.PricingMode(so.Offer.PricingMode),
-			SubscriptionSec: so.Offer.SubscriptionSec,
-			FeedURL:         so.Offer.FeedURL,
-		}, so.Offer.PriceSats); err != nil {
-			return fmt.Errorf("offer %w", err)
-		}
-		if expectedNet != "" && so.Offer.Net != expectedNet {
-			return fmt.Errorf("offer net %q != %q", so.Offer.Net, expectedNet)
-		}
-		if len(so.Offer.Domains) == 0 || len(so.Offer.Domains) > MaxDomains {
-			return errors.New("offer domains out of range")
-		}
-		if len(so.Offer.Description) > 280 {
-			return errors.New("offer description exceeds 280 bytes")
-		}
-		if len(so.Offer.Tags) > 8 {
-			return errors.New("offer tags exceed max 8")
-		}
-		for _, tag := range so.Offer.Tags {
-			if len(tag) > 32 {
-				return errors.New("offer tag exceeds 32 bytes")
-			}
-		}
-		if so.Offer.Exp <= 0 || so.Offer.Exp < nowMs || so.Offer.Exp > maxExp {
-			return errors.New("offer missing exp, expired, or lifetime too long")
-		}
-		if err := VerifyArtifactRaw(so.Offer.Pub, so.Sig, so.Offer.DomainTag(), so.RawCBOR); err != nil {
-			return err
-		}
-		if expectedTopic != "" && !topicMatchesAd(expectedNet, expectedTopic, so.Offer.Domains, so.Offer.OntologyID) {
-			return errors.New("offer domain or ontology does not match topic lane")
-		}
-		return nil
-
+		return validateOfferPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	case KindAnnounce:
-		sa, err := DecodeAnnouncePayload(p.Body)
-		if err != nil {
-			return fmt.Errorf("invalid announce CBOR: %w", err)
-		}
-		if sa.Announce.Pub == "" || len(sa.Announce.Hosts) == 0 {
-			return errors.New("announce missing pub or hosts")
-		}
-		if expectedNet != "" && sa.Announce.Net != expectedNet {
-			return fmt.Errorf("announce net %q != %q", sa.Announce.Net, expectedNet)
-		}
-		if sa.Announce.Exp <= 0 || sa.Announce.Exp < nowMs || sa.Announce.Exp > maxExp {
-			return errors.New("announce missing exp, expired, or lifetime too long")
-		}
-		var packOnts []string
-		for _, pk := range sa.Announce.Packs {
-			if err := validateOptionalHash32("pack ontologyId", pk.OntologyID); err != nil {
-				return err
-			}
-			if err := validateOptionalHash32("pack targetOntologyId", pk.TargetOntologyID); err != nil {
-				return err
-			}
-			if err := validatePackRefNMU(pk); err != nil {
-				return err
-			}
-			if pk.OntologyID != "" {
-				packOnts = append(packOnts, pk.OntologyID)
-			}
-		}
-		if err := VerifyArtifactRaw(sa.Announce.Pub, sa.Sig, sa.Announce.DomainTag(), sa.RawCBOR); err != nil {
-			return err
-		}
-		if expectedTopic != "" {
-			allowed := expectedTopic == LaneOf(expectedNet, DirDomain) ||
-				expectedTopic == DomainTopic(expectedNet, DirDomain) ||
-				topicMatchesAd(expectedNet, expectedTopic, sa.Announce.Domains, "") ||
-				topicMatchesAd(expectedNet, expectedTopic, sa.Announce.SellDomains, "")
-			if !allowed {
-				for _, oid := range packOnts {
-					if OntologyTopic(expectedNet, oid) == expectedTopic {
-						allowed = true
-						break
-					}
-				}
-			}
-			if !allowed {
-				return errors.New("announce only allowed on dir or matching semantic/ontology lane")
-			}
-		}
-		return nil
-
+		return validateAnnouncePayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	case KindAttestation:
-		sat, err := DecodeAttestationPayload(p.Body)
-		if err != nil {
-			return fmt.Errorf("invalid attestation CBOR: %w", err)
-		}
-		att := sat.Attestation
-		if att.AttestHash == "" || att.Pub == "" || att.SubjectPub == "" || att.DealID == "" || att.DealReceiptHash == "" {
-			return errors.New("attestation missing required fields")
-		}
-		if strings.EqualFold(att.Pub, att.SubjectPub) {
-			return errors.New("attestation self-rating is forbidden")
-		}
-		if att.Role != "buyer_rates_seller" && att.Role != "seller_rates_buyer" {
-			return fmt.Errorf("attestation invalid role %q", att.Role)
-		}
-		if !strings.HasPrefix(strings.TrimSpace(att.Token), "nektarrep1.") {
-			return errors.New("attestation token must start with nektarrep1.")
-		}
-		if len(att.Token) > 12288 {
-			return errors.New("attestation token exceeds size cap")
-		}
-		if err := validateOptionalHash32("attestation attestHash", att.AttestHash); err != nil {
-			return err
-		}
-		if err := validateOptionalHash32("attestation dealReceiptHash", att.DealReceiptHash); err != nil {
-			return err
-		}
-		if att.OntologyID != "" && !strings.EqualFold(att.OntologyID, "global") {
-			if err := validateOptionalHash32("attestation ontologyId", att.OntologyID); err != nil {
-				return err
-			}
-		}
-		if att.CompositeBP < 0 || att.CompositeBP > 10000 {
-			return errors.New("attestation compositeBp out of range [0, 10000]")
-		}
-		if expectedNet != "" && att.Net != expectedNet {
-			return fmt.Errorf("attestation net %q != %q", att.Net, expectedNet)
-		}
-		if len(att.Domains) > MaxDomains {
-			return errors.New("attestation domains out of range")
-		}
-		if att.Exp <= 0 || att.Exp < nowMs || att.Exp > maxExp {
-			return errors.New("attestation missing exp, expired, or lifetime too long")
-		}
-		if err := VerifyArtifactRaw(att.Pub, sat.Sig, att.DomainTag(), sat.RawCBOR); err != nil {
-			return err
-		}
-		if expectedTopic != "" {
-			doms := att.Domains
-			if len(doms) == 0 {
-				doms = []string{DirDomain}
-			}
-			if !topicMatchesAd(expectedNet, expectedTopic, doms, att.OntologyID) &&
-				expectedTopic != LaneOf(expectedNet, DirDomain) &&
-				expectedTopic != DomainTopic(expectedNet, DirDomain) {
-				return errors.New("attestation domain does not match topic lane")
-			}
-		}
-		return nil
-
+		return validateAttestationPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	default:
 		return fmt.Errorf("unsupported market kind %q", p.Kind)
 	}
+}
+
+func validateWantPayload(body []byte, expectedNet, expectedTopic string, nowMs, maxExp int64) error {
+	sw, err := DecodeWantPayload(body)
+	if err != nil {
+		return fmt.Errorf("invalid want CBOR: %w", err)
+	}
+	if sw.Want.WantID == "" || sw.Want.Pub == "" {
+		return errors.New("want missing wantId or pub")
+	}
+	if expectedNet != "" && sw.Want.Net != expectedNet {
+		return fmt.Errorf("want net %q != %q", sw.Want.Net, expectedNet)
+	}
+	if len(sw.Want.Domains) == 0 || len(sw.Want.Domains) > MaxDomains {
+		return errors.New("want domains out of range")
+	}
+	if len(sw.Want.Query) > 1024 {
+		return errors.New("want query exceeds 1024 bytes")
+	}
+	if err := validateOptionalHash32("want ontologyId", sw.Want.OntologyID); err != nil {
+		return err
+	}
+	if err := nmu.ValidateWantFilters(sw.Want.MinGrade, sw.Want.FreshnessClass, sw.Want.RequiredRights, sw.Want.PricingMode); err != nil {
+		return fmt.Errorf("want %w", err)
+	}
+	if sw.Want.Exp <= 0 || sw.Want.Exp < nowMs || sw.Want.Exp > maxExp {
+		return errors.New("want missing exp, expired, or lifetime too long")
+	}
+	if err := VerifyArtifactRaw(sw.Want.Pub, sw.Sig, sw.Want.DomainTag(), sw.RawCBOR); err != nil {
+		return err
+	}
+	if expectedTopic != "" && !topicMatchesAd(expectedNet, expectedTopic, sw.Want.Domains, sw.Want.OntologyID) {
+		return errors.New("want domain or ontology does not match topic lane")
+	}
+	return nil
+}
+
+func validateOfferPayload(body []byte, expectedNet, expectedTopic string, nowMs, maxExp int64) error {
+	so, err := DecodeOfferPayload(body)
+	if err != nil {
+		return fmt.Errorf("invalid offer CBOR: %w", err)
+	}
+	if err := validateOfferFields(so.Offer, expectedNet, nowMs, maxExp); err != nil {
+		return err
+	}
+	if err := VerifyArtifactRaw(so.Offer.Pub, so.Sig, so.Offer.DomainTag(), so.RawCBOR); err != nil {
+		return err
+	}
+	if expectedTopic != "" && !topicMatchesAd(expectedNet, expectedTopic, so.Offer.Domains, so.Offer.OntologyID) {
+		return errors.New("offer domain or ontology does not match topic lane")
+	}
+	return nil
+}
+
+func validateOfferFields(off OfferAd, expectedNet string, nowMs, maxExp int64) error {
+	if off.OfferID == "" || off.WantID == "" || off.Pub == "" {
+		return errors.New("offer missing required ids or pub")
+	}
+	leafRaw, lErr := hex.DecodeString(strings.TrimSpace(off.Leaf))
+	if lErr != nil || len(leafRaw) != 32 {
+		return errors.New("offer missing or invalid 32-byte hex leaf")
+	}
+	if err := validateOptionalHash32("offer ontologyId", off.OntologyID); err != nil {
+		return err
+	}
+	if err := validateOptionalHash32("offer edgesRoot", off.EdgesRoot); err != nil {
+		return err
+	}
+	if err := nmu.ValidateOfferSpec(nmu.Spec{
+		Grade:           nmu.Grade(off.Grade),
+		UnitCount:       off.UnitCount,
+		SatsPer1kUnits:  off.SatsPer1kUnits,
+		FreshnessClass:  nmu.FreshnessClass(off.FreshnessClass),
+		ValidUntilUnix:  off.ValidUntilUnix,
+		SubjectVersion:  off.SubjectVersion,
+		UsageRights:     nmu.UsageRights(off.UsageRights),
+		PricingMode:     nmu.PricingMode(off.PricingMode),
+		SubscriptionSec: off.SubscriptionSec,
+		FeedURL:         off.FeedURL,
+	}, off.PriceSats); err != nil {
+		return fmt.Errorf("offer %w", err)
+	}
+	if expectedNet != "" && off.Net != expectedNet {
+		return fmt.Errorf("offer net %q != %q", off.Net, expectedNet)
+	}
+	if len(off.Domains) == 0 || len(off.Domains) > MaxDomains {
+		return errors.New("offer domains out of range")
+	}
+	if len(off.Description) > 280 {
+		return errors.New("offer description exceeds 280 bytes")
+	}
+	if len(off.Tags) > 8 {
+		return errors.New("offer tags exceed max 8")
+	}
+	for _, tag := range off.Tags {
+		if len(tag) > 32 {
+			return errors.New("offer tag exceeds 32 bytes")
+		}
+	}
+	if off.Exp <= 0 || off.Exp < nowMs || off.Exp > maxExp {
+		return errors.New("offer missing exp, expired, or lifetime too long")
+	}
+	return nil
+}
+
+func validateAnnouncePayload(body []byte, expectedNet, expectedTopic string, nowMs, maxExp int64) error {
+	sa, err := DecodeAnnouncePayload(body)
+	if err != nil {
+		return fmt.Errorf("invalid announce CBOR: %w", err)
+	}
+	if sa.Announce.Pub == "" || len(sa.Announce.Hosts) == 0 {
+		return errors.New("announce missing pub or hosts")
+	}
+	if expectedNet != "" && sa.Announce.Net != expectedNet {
+		return fmt.Errorf("announce net %q != %q", sa.Announce.Net, expectedNet)
+	}
+	if sa.Announce.Exp <= 0 || sa.Announce.Exp < nowMs || sa.Announce.Exp > maxExp {
+		return errors.New("announce missing exp, expired, or lifetime too long")
+	}
+	packOnts, err := validateAnnouncePacks(sa.Announce.Packs)
+	if err != nil {
+		return err
+	}
+	if err := VerifyArtifactRaw(sa.Announce.Pub, sa.Sig, sa.Announce.DomainTag(), sa.RawCBOR); err != nil {
+		return err
+	}
+	if expectedTopic != "" && !announceMatchesTopic(expectedNet, expectedTopic, sa.Announce, packOnts) {
+		return errors.New("announce only allowed on dir or matching semantic/ontology lane")
+	}
+	return nil
+}
+
+func validateAnnouncePacks(packs []PackRef) ([]string, error) {
+	var packOnts []string
+	for _, pk := range packs {
+		if err := validateOptionalHash32("pack ontologyId", pk.OntologyID); err != nil {
+			return nil, err
+		}
+		if err := validateOptionalHash32("pack targetOntologyId", pk.TargetOntologyID); err != nil {
+			return nil, err
+		}
+		if err := validatePackRefNMU(pk); err != nil {
+			return nil, err
+		}
+		if pk.OntologyID != "" {
+			packOnts = append(packOnts, pk.OntologyID)
+		}
+	}
+	return packOnts, nil
+}
+
+func announceMatchesTopic(expectedNet, expectedTopic string, ann AnnounceAd, packOnts []string) bool {
+	if expectedTopic == LaneOf(expectedNet, DirDomain) ||
+		expectedTopic == DomainTopic(expectedNet, DirDomain) ||
+		topicMatchesAd(expectedNet, expectedTopic, ann.Domains, "") ||
+		topicMatchesAd(expectedNet, expectedTopic, ann.SellDomains, "") {
+		return true
+	}
+	for _, oid := range packOnts {
+		if OntologyTopic(expectedNet, oid) == expectedTopic {
+			return true
+		}
+	}
+	return false
+}
+
+func validateAttestationPayload(body []byte, expectedNet, expectedTopic string, nowMs, maxExp int64) error {
+	sat, err := DecodeAttestationPayload(body)
+	if err != nil {
+		return fmt.Errorf("invalid attestation CBOR: %w", err)
+	}
+	att := sat.Attestation
+	if err := validateAttestationFields(att, expectedNet, nowMs, maxExp); err != nil {
+		return err
+	}
+	if err := VerifyArtifactRaw(att.Pub, sat.Sig, att.DomainTag(), sat.RawCBOR); err != nil {
+		return err
+	}
+	if expectedTopic == "" {
+		return nil
+	}
+	doms := att.Domains
+	if len(doms) == 0 {
+		doms = []string{DirDomain}
+	}
+	if !topicMatchesAd(expectedNet, expectedTopic, doms, att.OntologyID) &&
+		expectedTopic != LaneOf(expectedNet, DirDomain) &&
+		expectedTopic != DomainTopic(expectedNet, DirDomain) {
+		return errors.New("attestation domain does not match topic lane")
+	}
+	return nil
+}
+
+func validateAttestationFields(att AttestationAd, expectedNet string, nowMs, maxExp int64) error {
+	if att.AttestHash == "" || att.Pub == "" || att.SubjectPub == "" || att.DealID == "" || att.DealReceiptHash == "" {
+		return errors.New("attestation missing required fields")
+	}
+	if strings.EqualFold(att.Pub, att.SubjectPub) {
+		return errors.New("attestation self-rating is forbidden")
+	}
+	if att.Role != "buyer_rates_seller" && att.Role != "seller_rates_buyer" {
+		return fmt.Errorf("attestation invalid role %q", att.Role)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(att.Token), "nektarrep1.") {
+		return errors.New(`attestation token must have prefix "nektarrep1."`)
+	}
+	if len(att.Token) > 12288 {
+		return errors.New("attestation token exceeds size cap")
+	}
+	if err := validateOptionalHash32("attestation attestHash", att.AttestHash); err != nil {
+		return err
+	}
+	if err := validateOptionalHash32("attestation dealReceiptHash", att.DealReceiptHash); err != nil {
+		return err
+	}
+	if att.OntologyID != "" && !strings.EqualFold(att.OntologyID, "global") {
+		if err := validateOptionalHash32("attestation ontologyId", att.OntologyID); err != nil {
+			return err
+		}
+	}
+	if att.CompositeBP < 0 || att.CompositeBP > 10000 {
+		return errors.New("attestation compositeBp out of range [0, 10000]")
+	}
+	if expectedNet != "" && att.Net != expectedNet {
+		return fmt.Errorf("attestation net %q != %q", att.Net, expectedNet)
+	}
+	if len(att.Domains) > MaxDomains {
+		return errors.New("attestation domains out of range")
+	}
+	if att.Exp <= 0 || att.Exp < nowMs || att.Exp > maxExp {
+		return errors.New("attestation missing exp, expired, or lifetime too long")
+	}
+	return nil
 }
 
 func validateOptionalHash32(label, val string) error {

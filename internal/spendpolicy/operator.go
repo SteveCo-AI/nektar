@@ -120,6 +120,8 @@ func VerifyOperatorPolicy(rec store.OperatorPolicyRecord, pinnedOperatorPub stri
 }
 
 // ApprovePolicyPresetSigned creates, cryptographically signs with operatorPub, persists, and activates a policy preset.
+//
+//nolint:revive // exported signature used by internal/market
 func ApprovePolicyPresetSigned(
 	ctx context.Context,
 	db *store.DB,
@@ -226,6 +228,8 @@ type PolicyLimitsOverride struct {
 }
 
 // ApprovePolicyCustom creates, validates, hashes, persists, and activates an operator policy.
+//
+//nolint:revive // exported signature used by internal/market
 func ApprovePolicyCustom(
 	db *store.DB,
 	pol *Policy,
@@ -239,24 +243,8 @@ func ApprovePolicyCustom(
 	if err != nil {
 		return store.OperatorPolicyRecord{}, err
 	}
-	if limits != nil {
-		if limits.MaxPerDeal > 0 {
-			rec.MaxPerDeal = limits.MaxPerDeal
-		}
-		if limits.MaxPerDay > 0 {
-			rec.MaxPerDay = limits.MaxPerDay
-		}
-		if limits.ZeroConfMax != nil {
-			rec.ZeroConfMax = *limits.ZeroConfMax
-		}
-		if rec.MaxPerDeal > rec.MaxPerDay {
-			return store.OperatorPolicyRecord{}, errors.New("market: maxPerDeal cannot exceed maxPerDay")
-		}
-		h, cErr := ComputePolicyHash(rec.Roles, rec.Domains, rec.MaxPerDeal, rec.MaxPerDay, rec.ZeroConfMax, aiPol)
-		if cErr != nil {
-			return store.OperatorPolicyRecord{}, cErr
-		}
-		rec.PolicyHash = h
+	if err := applyPolicyLimitsOverride(&rec, limits, aiPol); err != nil {
+		return store.OperatorPolicyRecord{}, err
 	}
 	if db != nil {
 		if err := db.SaveOperatorPolicy(rec); err != nil {
@@ -271,6 +259,30 @@ func ApprovePolicyCustom(
 		applyPolicyRecord(pol, rec)
 	}
 	return rec, nil
+}
+
+func applyPolicyLimitsOverride(rec *store.OperatorPolicyRecord, limits *PolicyLimitsOverride, aiPol *AIMatchingPolicy) error {
+	if limits == nil {
+		return nil
+	}
+	if limits.MaxPerDeal > 0 {
+		rec.MaxPerDeal = limits.MaxPerDeal
+	}
+	if limits.MaxPerDay > 0 {
+		rec.MaxPerDay = limits.MaxPerDay
+	}
+	if limits.ZeroConfMax != nil {
+		rec.ZeroConfMax = *limits.ZeroConfMax
+	}
+	if rec.MaxPerDeal > rec.MaxPerDay {
+		return errors.New("market: maxPerDeal cannot exceed maxPerDay")
+	}
+	h, err := ComputePolicyHash(rec.Roles, rec.Domains, rec.MaxPerDeal, rec.MaxPerDay, rec.ZeroConfMax, aiPol)
+	if err != nil {
+		return err
+	}
+	rec.PolicyHash = h
+	return nil
 }
 
 // ApprovePolicyPresetWithAI creates, validates, hashes, persists, and activates an operator policy preset.
@@ -389,56 +401,16 @@ func applyOperatorPoliciesList(pol *Policy, list []store.OperatorPolicyRecord) e
 	pinnedOp := pol.pinnedOperatorPub
 	pol.activePolicyHash = ""
 	pol.tamperedPolicies = 0
-	var maxDeal, maxDay, zeroConf uint64
-	activeCount := 0
-	doms := make(map[string]bool)
-	var latestAI *AIMatchingPolicy
-	for _, rec := range list {
-		if !rec.Active {
-			continue
-		}
-		if err := VerifyOperatorPolicy(rec, pinnedOp); err != nil {
-			pol.tamperedPolicies++
-			continue
-		}
-		activeCount++
-		if pol.activePolicyHash == "" {
-			pol.activePolicyHash = rec.PolicyHash
-		}
-		for _, r := range rec.Roles {
-			if r == "buyer" {
-				pol.BuyerApproved = true
-			}
-			if r == "seller" {
-				pol.SellerApproved = true
-			}
-		}
-		if rec.MaxPerDeal > maxDeal {
-			maxDeal = rec.MaxPerDeal
-		}
-		if rec.MaxPerDay > maxDay {
-			maxDay = rec.MaxPerDay
-		}
-		if rec.ZeroConfMax > zeroConf {
-			zeroConf = rec.ZeroConfMax
-		}
-		for _, d := range rec.Domains {
-			doms[strings.ToLower(strings.TrimSpace(d))] = true
-		}
-		if latestAI == nil && strings.TrimSpace(rec.AIPolicyJSON) != "" {
-			var ai AIMatchingPolicy
-			if json.Unmarshal([]byte(rec.AIPolicyJSON), &ai) == nil {
-				latestAI = &ai
-			}
-		}
-	}
-	if activeCount > 0 {
-		pol.MaxSatsPerDeal = maxDeal
-		pol.MaxSatsPerDay = maxDay
-		pol.ZeroConfMaxSats = zeroConf
-		pol.AllowedDomains = doms
-		pol.AIMatching = latestAI
-	} else if len(list) > 0 || pinnedOp != "" || pol.tamperedPolicies > 0 {
+
+	agg := aggregateActivePoliciesLocked(pol, list, pinnedOp)
+	switch {
+	case agg.activeCount > 0:
+		pol.MaxSatsPerDeal = agg.maxDeal
+		pol.MaxSatsPerDay = agg.maxDay
+		pol.ZeroConfMaxSats = agg.zeroConf
+		pol.AllowedDomains = agg.doms
+		pol.AIMatching = agg.latestAI
+	case len(list) > 0 || pinnedOp != "" || pol.tamperedPolicies > 0:
 		// Fail closed: when operator policies exist in SQLite (all revoked or tampered) or an
 		// operator key is pinned with zero valid signed policies, spending caps drop to 0.
 		pol.MaxSatsPerDeal = 0
@@ -446,7 +418,7 @@ func applyOperatorPoliciesList(pol *Policy, list []store.OperatorPolicyRecord) e
 		pol.ZeroConfMaxSats = 0
 		pol.AllowedDomains = nil
 		pol.AIMatching = nil
-	} else {
+	default:
 		def := DefaultPolicy()
 		pol.MaxSatsPerDeal = def.MaxSatsPerDeal
 		pol.MaxSatsPerDay = def.MaxSatsPerDay
@@ -455,4 +427,55 @@ func applyOperatorPoliciesList(pol *Policy, list []store.OperatorPolicyRecord) e
 		pol.AIMatching = nil
 	}
 	return nil
+}
+
+type aggregatedPolicyLimits struct {
+	activeCount int
+	maxDeal     uint64
+	maxDay      uint64
+	zeroConf    uint64
+	doms        map[string]bool
+	latestAI    *AIMatchingPolicy
+}
+
+func aggregateActivePoliciesLocked(pol *Policy, list []store.OperatorPolicyRecord, pinnedOp string) aggregatedPolicyLimits {
+	agg := aggregatedPolicyLimits{doms: make(map[string]bool)}
+	for _, rec := range list {
+		if !rec.Active {
+			continue
+		}
+		if err := VerifyOperatorPolicy(rec, pinnedOp); err != nil {
+			pol.tamperedPolicies++
+			continue
+		}
+		agg.activeCount++
+		if pol.activePolicyHash == "" {
+			pol.activePolicyHash = rec.PolicyHash
+		}
+		mergePolicyRolesLocked(pol, rec.Roles)
+		agg.maxDeal = max(agg.maxDeal, rec.MaxPerDeal)
+		agg.maxDay = max(agg.maxDay, rec.MaxPerDay)
+		agg.zeroConf = max(agg.zeroConf, rec.ZeroConfMax)
+		for _, d := range rec.Domains {
+			agg.doms[strings.ToLower(strings.TrimSpace(d))] = true
+		}
+		if agg.latestAI == nil && strings.TrimSpace(rec.AIPolicyJSON) != "" {
+			var ai AIMatchingPolicy
+			if json.Unmarshal([]byte(rec.AIPolicyJSON), &ai) == nil {
+				agg.latestAI = &ai
+			}
+		}
+	}
+	return agg
+}
+
+func mergePolicyRolesLocked(pol *Policy, roles []string) {
+	for _, r := range roles {
+		if r == "buyer" {
+			pol.BuyerApproved = true
+		}
+		if r == "seller" {
+			pol.SellerApproved = true
+		}
+	}
 }

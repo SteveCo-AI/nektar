@@ -84,6 +84,8 @@ func SignFeedAuth(priv *ec.PrivateKey, shard, subID string, tsUnix int64, nonce,
 
 // SignFeedAuthWithSigner signs canonical CBOR feed auth using an abstract digest signer so callers
 // outside internal/wallet never touch raw *ec.PrivateKey.
+//
+//nolint:revive // exported signature used by internal/market
 func SignFeedAuthWithSigner(pubHex string, signDigest func([]byte) ([]byte, error), shard, subID string, tsUnix int64, nonce, aud string) (string, string, error) {
 	if strings.TrimSpace(pubHex) == "" || signDigest == nil {
 		return "", "", errors.New("nmu: signing key required")
@@ -104,6 +106,8 @@ func SignFeedAuthWithSigner(pubHex string, signDigest func([]byte) ([]byte, erro
 
 // VerifyFeedAuth validates the +/-60s replay window and verifies the subscriber's strict compressed
 // pubkey and low-S DER ECDSA signature over canonical CBOR (shard, subID, tsUnix, nonce, aud).
+//
+//nolint:revive // exported signature used by internal/server and internal/market
 func VerifyFeedAuth(pubHex, sigHex, shard, subID string, tsUnix, nowUnix int64, nonce, aud string) error {
 	if strings.TrimSpace(shard) == "" || strings.TrimSpace(subID) == "" || tsUnix <= 0 || strings.TrimSpace(nonce) == "" {
 		return ErrFeedAuthInvalid
@@ -114,15 +118,15 @@ func VerifyFeedAuth(pubHex, sigHex, shard, subID string, tsUnix, nowUnix int64, 
 	}
 	pub, _, err := core.ParseStrictCompressedPubKey(pubHex)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrFeedAuthInvalid, err)
+		return fmt.Errorf("%w: %w", ErrFeedAuthInvalid, err)
 	}
 	sig, err := core.ParseStrictLowSDER(sigHex)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrFeedAuthInvalid, err)
+		return fmt.Errorf("%w: %w", ErrFeedAuthInvalid, err)
 	}
 	digest, err := feedAuthDigest(shard, subID, tsUnix, nonce, aud)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrFeedAuthInvalid, err)
+		return fmt.Errorf("%w: %w", ErrFeedAuthInvalid, err)
 	}
 	if !sig.Verify(digest, pub) {
 		return ErrFeedAuthInvalid

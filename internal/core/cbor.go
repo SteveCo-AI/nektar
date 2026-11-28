@@ -406,6 +406,35 @@ func (sr *CBORSeqReader) Next() ([]byte, cbor.Value, error) {
 	return buf, val, nil
 }
 
+func (sr *CBORSeqReader) readArg(buf []byte, ai byte) ([]byte, uint64, error) {
+	switch {
+	case ai < 24:
+		return buf, uint64(ai), nil
+	case ai == 24:
+		return sr.readUintArg(buf, 1)
+	case ai == 25:
+		return sr.readUintArg(buf, 2)
+	case ai == 26:
+		return sr.readUintArg(buf, 4)
+	case ai == 27:
+		return sr.readUintArg(buf, 8)
+	default:
+		// ai == 28..30 reserved, ai == 31 indefinite length (disallowed by RFC 8949 CDE)
+		return nil, 0, fmt.Errorf("cbor-seq: unsupported additional info %d", ai)
+	}
+}
+
+func (sr *CBORSeqReader) readNestedItems(buf []byte, count uint64, depth int) ([]byte, error) {
+	var err error
+	for i := uint64(0); i < count; i++ {
+		buf, err = sr.readItemBytes(buf, depth)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return buf, nil
+}
+
 func (sr *CBORSeqReader) readItemBytes(buf []byte, depth int) ([]byte, error) {
 	if depth > MaxCBORSeqDepth {
 		return nil, errors.New("cbor-seq: nesting depth exceeds maximum")
@@ -428,22 +457,7 @@ func (sr *CBORSeqReader) readItemBytes(buf []byte, depth int) ([]byte, error) {
 		return nil, errors.New("cbor-seq: CBOR tags (major type 6) are unsupported")
 	}
 
-	var arg uint64
-	switch {
-	case ai < 24:
-		arg = uint64(ai)
-	case ai == 24:
-		buf, arg, err = sr.readUintArg(buf, 1)
-	case ai == 25:
-		buf, arg, err = sr.readUintArg(buf, 2)
-	case ai == 26:
-		buf, arg, err = sr.readUintArg(buf, 4)
-	case ai == 27:
-		buf, arg, err = sr.readUintArg(buf, 8)
-	default:
-		// ai == 28..30 reserved, ai == 31 indefinite length (disallowed by RFC 8949 CDE)
-		return nil, fmt.Errorf("cbor-seq: unsupported additional info %d", ai)
-	}
+	buf, arg, err := sr.readArg(buf, ai)
 	if err != nil {
 		return nil, err
 	}
@@ -456,41 +470,22 @@ func (sr *CBORSeqReader) readItemBytes(buf []byte, depth int) ([]byte, error) {
 		if arg > rem {
 			return nil, ErrCBORSeqItemTooLarge
 		}
-		n := int(arg)
 		start := len(buf)
-		buf = append(buf, make([]byte, n)...)
+		buf = append(buf, make([]byte, int(arg))...)
 		if _, err := io.ReadFull(sr.br, buf[start:]); err != nil {
 			return nil, err
 		}
 		return buf, nil
 	case 4:
-		rem := uint64(sr.maxItemBytes - len(buf))
-		if arg > rem {
+		if arg > uint64(sr.maxItemBytes-len(buf)) {
 			return nil, ErrCBORSeqItemTooLarge
 		}
-		for i := uint64(0); i < arg; i++ {
-			buf, err = sr.readItemBytes(buf, depth+1)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return buf, nil
+		return sr.readNestedItems(buf, arg, depth+1)
 	case 5:
-		rem := uint64(sr.maxItemBytes - len(buf))
-		if arg > rem/2 {
+		if arg > uint64(sr.maxItemBytes-len(buf))/2 {
 			return nil, ErrCBORSeqItemTooLarge
 		}
-		for i := uint64(0); i < arg; i++ {
-			buf, err = sr.readItemBytes(buf, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			buf, err = sr.readItemBytes(buf, depth+1)
-			if err != nil {
-				return nil, err
-			}
-		}
-		return buf, nil
+		return sr.readNestedItems(buf, arg*2, depth+1)
 	case 7:
 		if ai != 20 && ai != 21 && ai != 22 {
 			return nil, fmt.Errorf("cbor-seq: unsupported simple/float value ai=%d", ai)

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -133,11 +134,11 @@ CREATE TABLE IF NOT EXISTS mem_tags (
 	PRIMARY KEY (repo, tag)
 );
 `
-	_, err := d.sql.Exec(schema)
+	_, err := d.sql.ExecContext(context.Background(), schema)
 	if err != nil {
 		return err
 	}
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -177,7 +178,7 @@ const memCommitSelectCols = `commit_hash, repo, branch, origin_repo, origin_bran
 func (d *DB) PutMemObject(hash, kind string, body []byte, createdAt int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`INSERT OR IGNORE INTO mem_objects (hash, kind, body_json, created_at) VALUES (?, ?, ?, ?)`, hash, kind, body, createdAt)
+	_, err := d.sql.ExecContext(context.Background(), `INSERT OR IGNORE INTO mem_objects (hash, kind, body_json, created_at) VALUES (?, ?, ?, ?)`, hash, kind, body, createdAt)
 	return err
 }
 
@@ -187,7 +188,7 @@ func (d *DB) GetMemObject(hash string) (string, []byte, error) {
 	defer release()
 	var kind string
 	var body []byte
-	err := rdb.QueryRow(`SELECT kind, body_json FROM mem_objects WHERE hash = ?`, hash).Scan(&kind, &body)
+	err := rdb.QueryRowContext(context.Background(), `SELECT kind, body_json FROM mem_objects WHERE hash = ?`, hash).Scan(&kind, &body)
 	return kind, body, err
 }
 
@@ -198,7 +199,7 @@ func (d *DB) MarkBlobRedacted(blobHash, reason, tombstoneCommit string, redacted
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO redacted_blobs (blob_hash, reason, tombstone_commit, redacted_at)
 		VALUES (?, ?, ?, ?)`, blobHash, reason, tombstoneCommit, redactedAt)
 	return err
@@ -212,7 +213,7 @@ func (d *DB) IsBlobRedacted(blobHash string) (bool, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var one int
-	err := rdb.QueryRow(`SELECT 1 FROM redacted_blobs WHERE blob_hash = ?`, blobHash).Scan(&one)
+	err := rdb.QueryRowContext(context.Background(), `SELECT 1 FROM redacted_blobs WHERE blob_hash = ?`, blobHash).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -223,7 +224,7 @@ func (d *DB) IsBlobRedacted(blobHash string) (bool, error) {
 func (d *DB) ListRedactedBlobs() (map[string]bool, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT blob_hash FROM redacted_blobs`)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT blob_hash FROM redacted_blobs`)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +250,7 @@ func (d *DB) SaveMemCommit(r MemCommitRow) error {
 	if len(r.ParentsJSON) == 0 {
 		r.ParentsJSON = []byte("[]")
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT OR IGNORE INTO mem_commits (
 			commit_hash, repo, branch, origin_repo, origin_branch, origin_seq, seq, commit_kind, tree_hash, mpe_root, parents_json,
 			author_pub, model_id, policy_commit, ontology_commit, message, timestamp, signature,
@@ -266,7 +267,7 @@ func (d *DB) SaveMemCommit(r MemCommitRow) error {
 func (d *DB) GetMemCommit(commitHash string) (MemCommitRow, error) {
 	rdb, release := d.rdb()
 	defer release()
-	row := rdb.QueryRow(`SELECT `+memCommitSelectCols+` FROM mem_commits WHERE commit_hash = ?`, commitHash)
+	row := rdb.QueryRowContext(context.Background(), `SELECT `+memCommitSelectCols+` FROM mem_commits WHERE commit_hash = ?`, commitHash)
 	return scanMemCommit(row)
 }
 
@@ -280,12 +281,12 @@ func (d *DB) ListMemCommits(repo, branch string, limit int) ([]MemCommitRow, err
 	var rows *sql.Rows
 	var err error
 	if branch != "" {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT `+memCommitSelectCols+`
 			FROM mem_commits WHERE repo = ? AND branch = ?
 			ORDER BY timestamp DESC, rowid DESC LIMIT ?`, repo, branch, limit)
 	} else {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT `+memCommitSelectCols+`
 			FROM mem_commits WHERE repo = ?
 			ORDER BY timestamp DESC, rowid DESC LIMIT ?`, repo, limit)
@@ -309,7 +310,7 @@ func (d *DB) ListMemCommits(repo, branch string, limit int) ([]MemCommitRow, err
 func (d *DB) ListAllMemCommits(repo string) ([]MemCommitRow, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT `+memCommitSelectCols+`
 		FROM mem_commits WHERE repo = ?
 		ORDER BY timestamp ASC, rowid ASC`, repo)
@@ -333,7 +334,7 @@ func (d *DB) CountMemCommits(repo string) (int, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var n int
-	err := rdb.QueryRow(`SELECT COUNT(*) FROM mem_commits WHERE repo = ?`, repo).Scan(&n)
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM mem_commits WHERE repo = ?`, repo).Scan(&n)
 	return n, err
 }
 
@@ -344,13 +345,13 @@ func (d *DB) BindMemCommitsAnchor(repo string, seqs []int64, anchorN int64, txid
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, seq := range seqs {
-		if _, err := tx.Exec(`UPDATE mem_commits SET anchor_txid = ?, anchor_n = ? WHERE repo = ? AND seq = ?`, txid, anchorN, repo, seq); err != nil {
+		if _, err := tx.ExecContext(context.Background(), `UPDATE mem_commits SET anchor_txid = ?, anchor_n = ? WHERE repo = ? AND seq = ?`, txid, anchorN, repo, seq); err != nil {
 			return err
 		}
 	}
@@ -368,7 +369,7 @@ func (d *DB) GetMemCommitByPrefix(repo, prefix string) (MemCommitRow, error) {
 	}
 	for i := 0; i < len(p); i++ {
 		c := p[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return MemCommitRow{}, sql.ErrNoRows
 		}
 	}
@@ -376,11 +377,11 @@ func (d *DB) GetMemCommitByPrefix(repo, prefix string) (MemCommitRow, error) {
 	var rows *sql.Rows
 	var err error
 	if repo != "" {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT `+memCommitSelectCols+`
 			FROM mem_commits WHERE commit_hash >= ? AND commit_hash < ? AND repo = ? LIMIT 2`, p, upper, repo)
 	} else {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT `+memCommitSelectCols+`
 			FROM mem_commits WHERE commit_hash >= ? AND commit_hash < ? LIMIT 2`, p, upper)
 	}
@@ -395,6 +396,9 @@ func (d *DB) GetMemCommitByPrefix(repo, prefix string) (MemCommitRow, error) {
 			return MemCommitRow{}, sErr
 		}
 		matches = append(matches, r)
+	}
+	if err := rows.Err(); err != nil {
+		return MemCommitRow{}, err
 	}
 	if len(matches) == 0 {
 		return MemCommitRow{}, sql.ErrNoRows

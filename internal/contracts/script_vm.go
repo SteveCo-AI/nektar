@@ -46,7 +46,7 @@ func VerifyInputScriptChronicleCtx(ctx context.Context, tx *transaction.Transact
 // VerifyInputScriptChronicleConsensus executes post-Chronicle BSV mined-block consensus validation
 // (without relay-only CLEANSTACK) for verifying already-mined covenant UTXO spend lineages.
 func VerifyInputScriptChronicleConsensus(tx *transaction.Transaction, inputIdx int, prevOut *transaction.TransactionOutput) error {
-	return verifyInputScriptWithFlags(context.Background(), tx, inputIdx, prevOut, ChronicleConsensusFlags)
+	return verifyInputScriptWithFlags(nil, tx, inputIdx, prevOut, ChronicleConsensusFlags)
 }
 
 func verifyInputScriptWithFlags(ctx context.Context, tx *transaction.Transaction, inputIdx int, prevOut *transaction.TransactionOutput, flags scriptflag.Flag) error {
@@ -66,16 +66,15 @@ func verifyInputScriptWithFlags(ctx context.Context, tx *transaction.Transaction
 	if prevOut == nil || prevOut.LockingScript == nil {
 		return fmt.Errorf("contracts: script VM: input %d missing source locking script", inputIdx)
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	err := interpreter.NewEngine().Execute(
+	opts := []interpreter.ExecutionOption{
 		interpreter.WithTx(tx, inputIdx, prevOut),
 		interpreter.WithFlags(flags),
 		interpreter.WithAfterChronicle(),
-		interpreter.WithContext(ctx),
-	)
-	if err != nil {
+	}
+	if ctx != nil {
+		opts = append(opts, interpreter.WithContext(ctx))
+	}
+	if err := interpreter.NewEngine().Execute(opts...); err != nil {
 		return fmt.Errorf("contracts: script VM rejected input %d: %w", inputIdx, err)
 	}
 	return nil

@@ -153,6 +153,46 @@ func (e *Engine) findFundTxOnDesktopByScript(ctx context.Context, wireURL, lockS
 	return "", 0
 }
 
+type brc29ReconcileState struct {
+	e               *Engine
+	now             time.Time
+	defaultWireURL  string
+	unreachableWire map[string]error
+	firstErr        error
+	reconciled      int
+}
+
+func (s *brc29ReconcileState) recordErr(err error) {
+	if err != nil && s.firstErr == nil {
+		s.firstErr = err
+	}
+}
+
+func (s *brc29ReconcileState) resolveWireURL(recWireURL string) string {
+	if recWireURL != "" {
+		return recWireURL
+	}
+	if s.defaultWireURL != "" {
+		return s.defaultWireURL
+	}
+	return DefaultDesktopWireURL
+}
+
+func (s *brc29ReconcileState) fail(recID int64, err error) {
+	s.e.recordBRC29Backoff(recID, s.now)
+	s.recordErr(err)
+}
+
+func (s *brc29ReconcileState) markDone(ctx context.Context, recID int64, kind string) {
+	if mErr := s.e.MarkPendingBRC29Done(ctx, recID); mErr != nil {
+		s.e.logf("wallet: mark pending BRC-29 %s %d done: %v", kind, recID, mErr)
+		s.fail(recID, mErr)
+		return
+	}
+	s.e.clearBRC29Backoff(recID)
+	s.reconciled++
+}
+
 // ReconcilePendingBRC29 replays any persisted pending BRC-29 desktop fund/sweep transfers
 // that were interrupted by a crash or transient network failure between broadcast and internalization.
 func ReconcilePendingBRC29(ctx context.Context, e *Engine, defaultWireURL string) (int, error) {
@@ -163,273 +203,256 @@ func ReconcilePendingBRC29(ctx context.Context, e *Engine, defaultWireURL string
 	if err != nil || len(pending) == 0 {
 		return 0, err
 	}
-	reconciled := 0
+	st := &brc29ReconcileState{
+		e:               e,
+		now:             time.Now(),
+		defaultWireURL:  defaultWireURL,
+		unreachableWire: make(map[string]error),
+	}
 	attempted := 0
-	now := time.Now()
-	unreachableWire := make(map[string]error)
-	var firstErr error
-	recordErr := func(err error) {
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	resolveWireURL := func(recWireURL string) string {
-		wURL := recWireURL
-		if wURL == "" {
-			wURL = defaultWireURL
-		}
-		if wURL == "" {
-			wURL = DefaultDesktopWireURL
-		}
-		return wURL
-	}
 	for _, rec := range pending {
 		if ctx.Err() != nil {
-			recordErr(ctx.Err())
+			st.recordErr(ctx.Err())
 			break
 		}
 		if attempted >= maxPendingBRC29PerPass {
 			break
 		}
-		if !e.shouldAttemptBRC29(rec.ID, now) {
+		if !e.shouldAttemptBRC29(rec.ID, st.now) {
 			continue
 		}
 		attempted++
 		preRaw, err1 := base64.StdEncoding.DecodeString(rec.DerivationPrefix)
 		sufRaw, err2 := base64.StdEncoding.DecodeString(rec.DerivationSuffix)
 		if err1 != nil || err2 != nil {
-			err := fmt.Errorf("wallet: pending BRC-29 %d has invalid derivation encoding", rec.ID)
-			e.logf("%v", err)
-			e.recordBRC29Backoff(rec.ID, now)
-			recordErr(err)
+			dErr := fmt.Errorf("wallet: pending BRC-29 %d has invalid derivation encoding", rec.ID)
+			e.logf("%v", dErr)
+			st.fail(rec.ID, dErr)
 			continue
 		}
 		switch rec.Direction {
 		case "fund":
-			beef := rec.AtomicBEEF
-			outIdx := rec.OutputIndex
-			txID := rec.TxID
-			var beefErr error
-			// Recover pre-UpdatePendingBRC29Tx crash by scanning local outputs, WoC scriptHash, or Desktop ListActions.
-			if len(beef) == 0 && txID == "" && rec.LockingScriptHex != "" {
-				if foundTxID, foundVout, foundBeef := e.findTxByLockingScript(ctx, rec.LockingScriptHex); foundTxID != "" {
-					txID = foundTxID
-					outIdx = foundVout
-					beef = foundBeef
-				}
-				if txID == "" {
-					if foundTxID, foundVout := e.findFundTxOnWoCByScript(ctx, rec.LockingScriptHex); foundTxID != "" {
-						txID = foundTxID
-						outIdx = foundVout
-					}
-				}
-				if txID == "" {
-					wURL := resolveWireURL(rec.WireURL)
-					if _, offline := unreachableWire[wURL]; !offline {
-						if foundTxID, foundVout := e.findFundTxOnDesktopByScript(ctx, wURL, rec.LockingScriptHex); foundTxID != "" {
-							txID = foundTxID
-							outIdx = foundVout
-						}
-					}
-				}
-				if txID != "" {
-					if uErr := e.UpdatePendingBRC29Tx(ctx, rec.ID, txID, outIdx, beef, rec.Satoshis); uErr != nil {
-						e.logf("wallet: update pending BRC-29 fund %d (%s): %v", rec.ID, txID, uErr)
-						recordErr(uErr)
-					}
-				}
-			}
-			if len(beef) == 0 && txID != "" {
-				if tx, tErr := e.LoadParsedTx(ctx, txID); tErr == nil && tx != nil {
-					if encoded, sErr := SafeAtomicBEEF(tx); sErr == nil {
-						beef = encoded
-					} else {
-						beefErr = fmt.Errorf("wallet: encode local AtomicBEEF for pending fund %s: %w", txID, sErr)
-					}
-				} else if tErr != nil {
-					beefErr = tErr
-				}
-				if len(beef) == 0 {
-					if bObj, bErr := e.svc.GetBEEF(ctx, txID, nil); bErr == nil && bObj != nil {
-						if tx := bObj.FindTransaction(txID); tx != nil {
-							encoded, sErr := SafeAtomicBEEF(tx)
-							if sErr != nil {
-								beefErr = fmt.Errorf("wallet: encode chain AtomicBEEF for pending fund %s: %w", txID, sErr)
-							} else {
-								beef = encoded
-								if rec.LockingScriptHex != "" {
-									if wantLS, hErr := hex.DecodeString(rec.LockingScriptHex); hErr == nil {
-										for idx, o := range tx.Outputs {
-											if o.LockingScript != nil && string(*o.LockingScript) == string(wantLS) {
-												outIdx = uint32(idx)
-												break
-											}
-										}
-									}
-								}
-								if uErr := e.UpdatePendingBRC29Tx(ctx, rec.ID, txID, outIdx, beef, rec.Satoshis); uErr != nil {
-									e.logf("wallet: update pending BRC-29 fund %d (%s): %v", rec.ID, txID, uErr)
-									recordErr(uErr)
-								}
-							}
-						}
-					} else if bErr != nil && beefErr == nil {
-						beefErr = bErr
-					}
-				}
-			}
-			if len(beef) == 0 {
-				e.recordBRC29Backoff(rec.ID, now)
-				if beefErr != nil {
-					e.logf("wallet: pending BRC-29 fund %d (%s) missing AtomicBEEF: %v", rec.ID, txID, beefErr)
-					recordErr(beefErr)
-				} else if txID != "" {
-					err := fmt.Errorf("wallet: pending BRC-29 fund %d (%s) AtomicBEEF unavailable", rec.ID, txID)
-					e.logf("%v", err)
-					recordErr(err)
-				}
-				continue
-			}
-			// Skip cleanly if output is already internalized in wallet storage.
-			if txID != "" {
-				if existing, cErr := e.provider.OutputsEntity().Read().UserID().Equals(e.userID).TxID().Equals(txID).Vout().Equals(outIdx).Count(ctx); cErr == nil && existing > 0 {
-					if mErr := e.MarkPendingBRC29Done(ctx, rec.ID); mErr != nil {
-						e.logf("wallet: mark pending BRC-29 fund %d done: %v", rec.ID, mErr)
-						e.recordBRC29Backoff(rec.ID, now)
-						recordErr(mErr)
-						continue
-					}
-					e.clearBRC29Backoff(rec.ID)
-					reconciled++
-					continue
-				}
-			}
-			senderPub, pErr := guard.ParsePubKeyHex(rec.CounterpartyPub)
-			if pErr != nil {
-				e.recordBRC29Backoff(rec.ID, now)
-				recordErr(pErr)
-				continue
-			}
-			intRes, iErr := e.InternalizeAction(ctx, sdkwallet.InternalizeActionArgs{
-				Tx:          beef,
-				Description: "Recovered BRC-29 funding payment from BSV Desktop",
-				Labels:      []string{"desktop-fund", "brc29", "recovered"},
-				Outputs: []sdkwallet.InternalizeOutput{{
-					OutputIndex: outIdx,
-					Protocol:    sdkwallet.InternalizeProtocolWalletPayment,
-					PaymentRemittance: &sdkwallet.Payment{
-						DerivationPrefix:  preRaw,
-						DerivationSuffix:  sufRaw,
-						SenderIdentityKey: senderPub,
-					},
-				}},
-			}, e.cfg.Originator)
-			if iErr != nil || intRes == nil || !intRes.Accepted {
-				if iErr == nil {
-					iErr = errors.New("wallet: InternalizeAction declined BRC-29 fund recovery")
-				}
-				e.recordBRC29Backoff(rec.ID, now)
-				recordErr(iErr)
-				continue
-			}
-			if mErr := e.MarkPendingBRC29Done(ctx, rec.ID); mErr != nil {
-				e.logf("wallet: mark pending BRC-29 fund %d done: %v", rec.ID, mErr)
-				e.recordBRC29Backoff(rec.ID, now)
-				recordErr(mErr)
-				continue
-			}
-			e.clearBRC29Backoff(rec.ID)
-			reconciled++
-
+			st.reconcileFund(ctx, rec, preRaw, sufRaw)
 		case "sweep":
-			beef := rec.AtomicBEEF
-			outIdx := rec.OutputIndex
-			txID := rec.TxID
-			var beefErr error
-			// Recover pre-UpdatePendingBRC29Tx crash by scanning wallet.sqlite outputs matching LockingScriptHex.
-			if len(beef) == 0 && txID == "" && rec.LockingScriptHex != "" {
-				if foundTxID, foundVout, foundBeef := e.findTxByLockingScript(ctx, rec.LockingScriptHex); foundTxID != "" {
-					txID = foundTxID
-					outIdx = foundVout
-					beef = foundBeef
-					if uErr := e.UpdatePendingBRC29Tx(ctx, rec.ID, txID, outIdx, beef, rec.Satoshis); uErr != nil {
-						e.logf("wallet: update pending BRC-29 sweep %d (%s): %v", rec.ID, txID, uErr)
-						recordErr(uErr)
-					}
-				}
-			}
-			if len(beef) == 0 && txID != "" {
-				if tx, tErr := e.LoadParsedTx(ctx, txID); tErr == nil && tx != nil {
-					if encoded, sErr := SafeAtomicBEEF(tx); sErr == nil {
-						beef = encoded
-					} else {
-						beefErr = fmt.Errorf("wallet: encode AtomicBEEF for pending sweep %s: %w", txID, sErr)
-					}
-				} else if tErr != nil {
-					beefErr = tErr
-				}
-			}
-			if len(beef) == 0 {
-				e.recordBRC29Backoff(rec.ID, now)
-				if beefErr != nil {
-					e.logf("wallet: pending BRC-29 sweep %d (%s) missing AtomicBEEF: %v", rec.ID, txID, beefErr)
-					recordErr(beefErr)
-				} else if txID != "" {
-					err := fmt.Errorf("wallet: pending BRC-29 sweep %d (%s) AtomicBEEF unavailable", rec.ID, txID)
-					e.logf("%v", err)
-					recordErr(err)
-				}
-				continue
-			}
-			wURL := resolveWireURL(rec.WireURL)
-			if cErr := wirewallet.CheckURL(wURL); cErr != nil {
-				e.recordBRC29Backoff(rec.ID, now)
-				recordErr(cErr)
-				continue
-			}
-			if cachedErr, offline := unreachableWire[wURL]; offline {
-				e.recordBRC29Backoff(rec.ID, now)
-				recordErr(cachedErr)
-				continue
-			}
-			desktop, dErr := dialWireWallet(e.cfg.Originator, wURL, 15*time.Second)
-			if dErr != nil {
-				unreachableWire[wURL] = dErr
-				e.recordBRC29Backoff(rec.ID, now)
-				recordErr(dErr)
-				continue
-			}
-			intRes, iErr := desktop.InternalizeAction(ctx, sdkwallet.InternalizeActionArgs{
-				Tx:          beef,
-				Description: "Recovered swept funds from Nektar agent wallet",
-				Labels:      []string{"nektar", "sweep", "recovered"},
-				Outputs: []sdkwallet.InternalizeOutput{{
-					OutputIndex: outIdx,
-					Protocol:    sdkwallet.InternalizeProtocolWalletPayment,
-					PaymentRemittance: &sdkwallet.Payment{
-						DerivationPrefix:  preRaw,
-						DerivationSuffix:  sufRaw,
-						SenderIdentityKey: e.IdentityKey(),
-					},
-				}},
-			}, e.cfg.Originator)
-			if iErr != nil || intRes == nil || !intRes.Accepted {
-				if iErr == nil {
-					iErr = errors.New("wallet: remote desktop declined BRC-29 sweep internalization")
-				}
-				e.recordBRC29Backoff(rec.ID, now)
-				recordErr(iErr)
-				continue
-			}
-			if mErr := e.MarkPendingBRC29Done(ctx, rec.ID); mErr != nil {
-				e.logf("wallet: mark pending BRC-29 sweep %d done: %v", rec.ID, mErr)
-				e.recordBRC29Backoff(rec.ID, now)
-				recordErr(mErr)
-				continue
-			}
-			e.clearBRC29Backoff(rec.ID)
-			reconciled++
+			st.reconcileSweep(ctx, rec, preRaw, sufRaw)
 		}
 	}
-	return reconciled, firstErr
+	return st.reconciled, st.firstErr
+}
+
+func (s *brc29ReconcileState) reconcileFund(ctx context.Context, rec PendingBRC29Record, preRaw, sufRaw []byte) {
+	txID, outIdx, beef := s.recoverFundTxID(ctx, rec)
+	var beefErr error
+	if len(beef) == 0 && txID != "" {
+		beef, outIdx, beefErr = s.loadOrFetchFundBEEF(ctx, rec, txID, outIdx)
+	}
+	if len(beef) == 0 {
+		s.reportMissingBEEF(rec.ID, "fund", txID, beefErr)
+		return
+	}
+	// Skip cleanly if output is already internalized in wallet storage.
+	if txID != "" {
+		if existing, cErr := s.e.provider.OutputsEntity().Read().UserID().Equals(s.e.userID).TxID().Equals(txID).Vout().Equals(outIdx).Count(ctx); cErr == nil && existing > 0 {
+			s.markDone(ctx, rec.ID, "fund")
+			return
+		}
+	}
+	senderPub, pErr := guard.ParsePubKeyHex(rec.CounterpartyPub)
+	if pErr != nil {
+		s.fail(rec.ID, pErr)
+		return
+	}
+	intRes, iErr := s.e.InternalizeAction(ctx, sdkwallet.InternalizeActionArgs{
+		Tx:          beef,
+		Description: "Recovered BRC-29 funding payment from BSV Desktop",
+		Labels:      []string{"desktop-fund", "brc29", "recovered"},
+		Outputs: []sdkwallet.InternalizeOutput{{
+			OutputIndex: outIdx,
+			Protocol:    sdkwallet.InternalizeProtocolWalletPayment,
+			PaymentRemittance: &sdkwallet.Payment{
+				DerivationPrefix:  preRaw,
+				DerivationSuffix:  sufRaw,
+				SenderIdentityKey: senderPub,
+			},
+		}},
+	}, s.e.cfg.Originator)
+	if iErr != nil || intRes == nil || !intRes.Accepted {
+		if iErr == nil {
+			iErr = errors.New("wallet: InternalizeAction declined BRC-29 fund recovery")
+		}
+		s.fail(rec.ID, iErr)
+		return
+	}
+	s.markDone(ctx, rec.ID, "fund")
+}
+
+func (s *brc29ReconcileState) recoverFundTxID(ctx context.Context, rec PendingBRC29Record) (string, uint32, []byte) {
+	txID := rec.TxID
+	outIdx := rec.OutputIndex
+	beef := rec.AtomicBEEF
+	if len(beef) > 0 || txID != "" || rec.LockingScriptHex == "" {
+		return txID, outIdx, beef
+	}
+	// Recover pre-UpdatePendingBRC29Tx crash by scanning local outputs, WoC scriptHash, or Desktop ListActions.
+	if foundTxID, foundVout, foundBeef := s.e.findTxByLockingScript(ctx, rec.LockingScriptHex); foundTxID != "" {
+		txID, outIdx, beef = foundTxID, foundVout, foundBeef
+	}
+	if txID == "" {
+		if foundTxID, foundVout := s.e.findFundTxOnWoCByScript(ctx, rec.LockingScriptHex); foundTxID != "" {
+			txID, outIdx = foundTxID, foundVout
+		}
+	}
+	if txID == "" {
+		wURL := s.resolveWireURL(rec.WireURL)
+		if _, offline := s.unreachableWire[wURL]; !offline {
+			if foundTxID, foundVout := s.e.findFundTxOnDesktopByScript(ctx, wURL, rec.LockingScriptHex); foundTxID != "" {
+				txID, outIdx = foundTxID, foundVout
+			}
+		}
+	}
+	if txID != "" {
+		if uErr := s.e.UpdatePendingBRC29Tx(ctx, rec.ID, txID, outIdx, beef, rec.Satoshis); uErr != nil {
+			s.e.logf("wallet: update pending BRC-29 fund %d (%s): %v", rec.ID, txID, uErr)
+			s.recordErr(uErr)
+		}
+	}
+	return txID, outIdx, beef
+}
+
+func (s *brc29ReconcileState) loadOrFetchFundBEEF(ctx context.Context, rec PendingBRC29Record, txID string, outIdx uint32) ([]byte, uint32, error) {
+	var beefErr error
+	if tx, tErr := s.e.LoadParsedTx(ctx, txID); tErr == nil && tx != nil {
+		encoded, sErr := SafeAtomicBEEF(tx)
+		if sErr == nil {
+			return encoded, outIdx, nil
+		}
+		beefErr = fmt.Errorf("wallet: encode local AtomicBEEF for pending fund %s: %w", txID, sErr)
+	} else if tErr != nil {
+		beefErr = tErr
+	}
+
+	bObj, bErr := s.e.svc.GetBEEF(ctx, txID, nil)
+	if bErr != nil || bObj == nil {
+		if bErr != nil && beefErr == nil {
+			beefErr = bErr
+		}
+		return nil, outIdx, beefErr
+	}
+	tx := bObj.FindTransaction(txID)
+	if tx == nil {
+		return nil, outIdx, beefErr
+	}
+	encoded, sErr := SafeAtomicBEEF(tx)
+	if sErr != nil {
+		return nil, outIdx, fmt.Errorf("wallet: encode chain AtomicBEEF for pending fund %s: %w", txID, sErr)
+	}
+	outIdx = matchOutputIndexByLockHex(tx, rec.LockingScriptHex, outIdx)
+	if uErr := s.e.UpdatePendingBRC29Tx(ctx, rec.ID, txID, outIdx, encoded, rec.Satoshis); uErr != nil {
+		s.e.logf("wallet: update pending BRC-29 fund %d (%s): %v", rec.ID, txID, uErr)
+		s.recordErr(uErr)
+	}
+	return encoded, outIdx, nil
+}
+
+func matchOutputIndexByLockHex(tx *transaction.Transaction, lockHex string, fallback uint32) uint32 {
+	if lockHex == "" || tx == nil {
+		return fallback
+	}
+	wantLS, err := hex.DecodeString(lockHex)
+	if err != nil {
+		return fallback
+	}
+	for idx, o := range tx.Outputs {
+		if o.LockingScript != nil && string(*o.LockingScript) == string(wantLS) {
+			return uint32(idx)
+		}
+	}
+	return fallback
+}
+
+func (s *brc29ReconcileState) reportMissingBEEF(recID int64, kind, txID string, beefErr error) {
+	s.e.recordBRC29Backoff(recID, s.now)
+	if beefErr != nil {
+		s.e.logf("wallet: pending BRC-29 %s %d (%s) missing AtomicBEEF: %v", kind, recID, txID, beefErr)
+		s.recordErr(beefErr)
+		return
+	}
+	if txID != "" {
+		err := fmt.Errorf("wallet: pending BRC-29 %s %d (%s) AtomicBEEF unavailable", kind, recID, txID)
+		s.e.logf("%v", err)
+		s.recordErr(err)
+	}
+}
+
+func (s *brc29ReconcileState) reconcileSweep(ctx context.Context, rec PendingBRC29Record, preRaw, sufRaw []byte) {
+	txID, outIdx, beef, beefErr := s.loadSweepBEEF(ctx, rec)
+	if len(beef) == 0 {
+		s.reportMissingBEEF(rec.ID, "sweep", txID, beefErr)
+		return
+	}
+	wURL := s.resolveWireURL(rec.WireURL)
+	if cErr := wirewallet.CheckURL(wURL); cErr != nil {
+		s.fail(rec.ID, cErr)
+		return
+	}
+	if cachedErr, offline := s.unreachableWire[wURL]; offline {
+		s.fail(rec.ID, cachedErr)
+		return
+	}
+	desktop, dErr := dialWireWallet(s.e.cfg.Originator, wURL, 15*time.Second)
+	if dErr != nil {
+		s.unreachableWire[wURL] = dErr
+		s.fail(rec.ID, dErr)
+		return
+	}
+	intRes, iErr := desktop.InternalizeAction(ctx, sdkwallet.InternalizeActionArgs{
+		Tx:          beef,
+		Description: "Recovered swept funds from Nektar agent wallet",
+		Labels:      []string{"nektar", "sweep", "recovered"},
+		Outputs: []sdkwallet.InternalizeOutput{{
+			OutputIndex: outIdx,
+			Protocol:    sdkwallet.InternalizeProtocolWalletPayment,
+			PaymentRemittance: &sdkwallet.Payment{
+				DerivationPrefix:  preRaw,
+				DerivationSuffix:  sufRaw,
+				SenderIdentityKey: s.e.IdentityKey(),
+			},
+		}},
+	}, s.e.cfg.Originator)
+	if iErr != nil || intRes == nil || !intRes.Accepted {
+		if iErr == nil {
+			iErr = errors.New("wallet: remote desktop declined BRC-29 sweep internalization")
+		}
+		s.fail(rec.ID, iErr)
+		return
+	}
+	s.markDone(ctx, rec.ID, "sweep")
+}
+
+func (s *brc29ReconcileState) loadSweepBEEF(ctx context.Context, rec PendingBRC29Record) (string, uint32, []byte, error) {
+	beef := rec.AtomicBEEF
+	outIdx := rec.OutputIndex
+	txID := rec.TxID
+	// Recover pre-UpdatePendingBRC29Tx crash by scanning wallet.sqlite outputs matching LockingScriptHex.
+	if len(beef) == 0 && txID == "" && rec.LockingScriptHex != "" {
+		if foundTxID, foundVout, foundBeef := s.e.findTxByLockingScript(ctx, rec.LockingScriptHex); foundTxID != "" {
+			txID, outIdx, beef = foundTxID, foundVout, foundBeef
+			if uErr := s.e.UpdatePendingBRC29Tx(ctx, rec.ID, txID, outIdx, beef, rec.Satoshis); uErr != nil {
+				s.e.logf("wallet: update pending BRC-29 sweep %d (%s): %v", rec.ID, txID, uErr)
+				s.recordErr(uErr)
+			}
+		}
+	}
+	if len(beef) > 0 || txID == "" {
+		return txID, outIdx, beef, nil
+	}
+	tx, tErr := s.e.LoadParsedTx(ctx, txID)
+	if tErr != nil || tx == nil {
+		return txID, outIdx, nil, tErr
+	}
+	encoded, sErr := SafeAtomicBEEF(tx)
+	if sErr != nil {
+		return txID, outIdx, nil, fmt.Errorf("wallet: encode AtomicBEEF for pending sweep %s: %w", txID, sErr)
+	}
+	return txID, outIdx, encoded, nil
 }

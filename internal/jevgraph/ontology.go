@@ -209,6 +209,24 @@ func isValidSchemaIdent(s string) bool {
 
 // ValidateOntology enforces structural integrity, boundedness, reference validity, and acyclicity.
 func ValidateOntology(ont *Ontology) error {
+	if err := validateOntologyHeader(ont); err != nil {
+		return err
+	}
+	classSet, err := validateOntologyClasses(ont.Classes)
+	if err != nil {
+		return err
+	}
+	if err := validateOntologyRelations(ont.Relations, classSet); err != nil {
+		return err
+	}
+	if err := validateOntologyEntities(ont.Entities, classSet); err != nil {
+		return err
+	}
+	_, err = ont.Thresholds.Normalized()
+	return err
+}
+
+func validateOntologyHeader(ont *Ontology) error {
 	if ont == nil {
 		return fmt.Errorf("%w: nil ontology", ErrOntologyInvalid)
 	}
@@ -239,16 +257,19 @@ func ValidateOntology(ont *Ontology) error {
 	if len(ont.Entities) > MaxOntologyEntities {
 		return fmt.Errorf("%w: entities %d exceeds %d", ErrOntologyTooLarge, len(ont.Entities), MaxOntologyEntities)
 	}
+	return nil
+}
 
-	classSet := make(map[string]ClassDef, len(ont.Classes))
-	for i := range ont.Classes {
-		c := &ont.Classes[i]
+func validateOntologyClasses(classes []ClassDef) (map[string]ClassDef, error) {
+	classSet := make(map[string]ClassDef, len(classes))
+	for i := range classes {
+		c := &classes[i]
 		c.ID = strings.TrimSpace(c.ID)
 		c.Label = strings.TrimSpace(c.Label)
 		c.Definition = strings.TrimSpace(c.Definition)
 		c.Parent = strings.TrimSpace(c.Parent)
 		if !isValidSchemaIdent(c.ID) {
-			return fmt.Errorf("%w: invalid class id %q", ErrOntologyInvalid, c.ID)
+			return nil, fmt.Errorf("%w: invalid class id %q", ErrOntologyInvalid, c.ID)
 		}
 		if c.Label == "" {
 			c.Label = c.ID
@@ -257,38 +278,38 @@ func ValidateOntology(ont *Ontology) error {
 			c.Definition = c.Label
 		}
 		if _, dup := classSet[c.ID]; dup {
-			return fmt.Errorf("%w: duplicate class %q", ErrOntologyInvalid, c.ID)
+			return nil, fmt.Errorf("%w: duplicate class %q", ErrOntologyInvalid, c.ID)
 		}
 		classSet[c.ID] = *c
 	}
-	for _, c := range ont.Classes {
+	for _, c := range classes {
 		if c.Parent != "" {
 			if _, ok := classSet[c.Parent]; !ok {
-				return fmt.Errorf("%w: class %q references unknown parent %q", ErrOntologyInvalid, c.ID, c.Parent)
+				return nil, fmt.Errorf("%w: class %q references unknown parent %q", ErrOntologyInvalid, c.ID, c.Parent)
 			}
 		}
 		for _, d := range c.DisjointWith {
 			d = strings.TrimSpace(d)
 			if d == c.ID {
-				return fmt.Errorf("%w: class %q cannot be disjoint with itself", ErrOntologyInvalid, c.ID)
+				return nil, fmt.Errorf("%w: class %q cannot be disjoint with itself", ErrOntologyInvalid, c.ID)
 			}
 			if _, ok := classSet[d]; !ok {
-				return fmt.Errorf("%w: class %q disjointWith unknown class %q", ErrOntologyInvalid, c.ID, d)
+				return nil, fmt.Errorf("%w: class %q disjointWith unknown class %q", ErrOntologyInvalid, c.ID, d)
 			}
 		}
 	}
-	// Check class hierarchy acyclicity.
-	if err := checkParentAcyclic(len(classSet), func(yield func(id, parent string)) {
-		for _, c := range ont.Classes {
+	err := checkParentAcyclic(len(classSet), func(yield func(id, parent string)) {
+		for _, c := range classes {
 			yield(c.ID, c.Parent)
 		}
-	}); err != nil {
-		return err
-	}
+	})
+	return classSet, err
+}
 
-	relSet := make(map[string]RelationDef, len(ont.Relations))
-	for i := range ont.Relations {
-		r := &ont.Relations[i]
+func validateOntologyRelations(rels []RelationDef, classSet map[string]ClassDef) error {
+	relSet := make(map[string]RelationDef, len(rels))
+	for i := range rels {
+		r := &rels[i]
 		r.ID = strings.TrimSpace(r.ID)
 		r.Label = strings.TrimSpace(r.Label)
 		r.Domain = strings.TrimSpace(r.Domain)
@@ -316,7 +337,7 @@ func ValidateOntology(ont *Ontology) error {
 		}
 		relSet[r.ID] = *r
 	}
-	for _, r := range ont.Relations {
+	for _, r := range rels {
 		if r.Parent != "" {
 			if _, ok := relSet[r.Parent]; !ok {
 				return fmt.Errorf("%w: relation %q references unknown parent %q", ErrOntologyInvalid, r.ID, r.Parent)
@@ -328,17 +349,17 @@ func ValidateOntology(ont *Ontology) error {
 			}
 		}
 	}
-	if err := checkParentAcyclic(len(relSet), func(yield func(id, parent string)) {
-		for _, r := range ont.Relations {
+	return checkParentAcyclic(len(relSet), func(yield func(id, parent string)) {
+		for _, r := range rels {
 			yield(r.ID, r.Parent)
 		}
-	}); err != nil {
-		return err
-	}
+	})
+}
 
-	seenEnt := make(map[string]bool, len(ont.Entities))
-	for i := range ont.Entities {
-		e := &ont.Entities[i]
+func validateOntologyEntities(entities []EntityEntry, classSet map[string]ClassDef) error {
+	seenEnt := make(map[string]bool, len(entities))
+	for i := range entities {
+		e := &entities[i]
 		e.ID = strings.TrimSpace(e.ID)
 		e.Type = strings.TrimSpace(e.Type)
 		e.Pattern = strings.TrimSpace(e.Pattern)
@@ -360,9 +381,6 @@ func ValidateOntology(ont *Ontology) error {
 				return fmt.Errorf("%w: entity %q invalid RE2 pattern: %w", ErrOntologyInvalid, e.ID, err)
 			}
 		}
-	}
-	if _, err := ont.Thresholds.Normalized(); err != nil {
-		return err
 	}
 	return nil
 }

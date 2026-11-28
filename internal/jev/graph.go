@@ -303,24 +303,7 @@ func ExtractGraph(ctx context.Context, eval Evaluator, in ExtractGraphInput) (*E
 		Consistent:   true,
 	}
 
-	var candidates []ExtractedTriple
-	// Always honor explicit canonical N-Triples embedded in the text first.
-	for _, line := range strings.Split(in.Text, "\n") {
-		if tr, ok := reasoning.ParseNTripleLine(line); ok {
-			idx := strings.Index(in.Text, strings.TrimSpace(line))
-			start, end := 0, len(in.Text)
-			if idx >= 0 {
-				start = idx
-				end = idx + len(strings.TrimSpace(line))
-			}
-			candidates = append(candidates, ExtractedTriple{
-				Triple:       tr,
-				ConfidenceBP: 10000,
-				Evidence:     EvidenceSpan{StartByte: start, EndByte: end, Quote: strings.TrimSpace(line)},
-				Extractor:    "deterministic",
-			})
-		}
-	}
+	candidates := extractEmbeddedNTriples(in.Text)
 
 	usedJev := false
 	if eval != nil && len(pairs) > 0 && len(finMan.Predicates) > 0 {
@@ -336,21 +319,70 @@ func ExtractGraph(ctx context.Context, eval Evaluator, in ExtractGraphInput) (*E
 		candidates = append(candidates, extractPairsDeterministic(in.Text, *finMan, pairs)...)
 	}
 
+	baseAtoms := buildMentionTypeAtoms(mentions, len(candidates)*2)
+	accepted, rawTriples := filterConsistentTriples(candidates, compiledRules, &baseAtoms, res)
+	verifyWholeGraphConsistency(baseAtoms, compiledRules, res)
+
+	res.Triples = accepted
+	if len(rawTriples) > 0 {
+		if setHash, hErr := reasoning.ComputeTripleSetHash(rawTriples); hErr == nil {
+			res.TripleSetHash = setHash
+		}
+	}
+	return res, nil
+}
+
+func extractEmbeddedNTriples(text string) []ExtractedTriple {
+	var candidates []ExtractedTriple
+	// Always honor explicit canonical N-Triples embedded in the text first.
+	for _, line := range strings.Split(text, "\n") {
+		tr, ok := reasoning.ParseNTripleLine(line)
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		idx := strings.Index(text, trimmed)
+		start, end := 0, len(text)
+		if idx >= 0 {
+			start = idx
+			end = idx + len(trimmed)
+		}
+		candidates = append(candidates, ExtractedTriple{
+			Triple:       tr,
+			ConfidenceBP: 10000,
+			Evidence:     EvidenceSpan{StartByte: start, EndByte: end, Quote: trimmed},
+			Extractor:    "deterministic",
+		})
+	}
+	return candidates
+}
+
+func buildMentionTypeAtoms(mentions []EntityMention, extraCap int) []string {
 	// Add entity rdf:type facts for Mangle domain/range & disjointness checking.
-	baseAtoms := make([]string, 0, len(mentions)+len(candidates)*2)
+	baseAtoms := make([]string, 0, len(mentions)+extraCap)
 	seenEntType := make(map[string]bool)
 	for _, m := range mentions {
 		if m.Type == "" || seenEntType[m.EntityID+"|"+m.Type] {
 			continue
 		}
 		seenEntType[m.EntityID+"|"+m.Type] = true
-		if t, tErr := reasoning.FinalizeTriple(reasoning.Triple{Subject: m.EntityID, Predicate: "rdf:type", Object: m.Type}); tErr == nil {
-			if atoms, aErr := t.ToMangleAtoms(); aErr == nil {
-				baseAtoms = append(baseAtoms, atoms...)
-			}
+		t, tErr := reasoning.FinalizeTriple(reasoning.Triple{Subject: m.EntityID, Predicate: "rdf:type", Object: m.Type})
+		if tErr != nil {
+			continue
+		}
+		if atoms, aErr := t.ToMangleAtoms(); aErr == nil {
+			baseAtoms = append(baseAtoms, atoms...)
 		}
 	}
+	return baseAtoms
+}
 
+func filterConsistentTriples(
+	candidates []ExtractedTriple,
+	compiledRules []string,
+	baseAtoms *[]string,
+	res *ExtractGraphResult,
+) ([]ExtractedTriple, []reasoning.Triple) {
 	// Validate each candidate triple canonically + check Mangle TBox consistency.
 	dedupTriple := make(map[string]bool)
 	var accepted []ExtractedTriple
@@ -369,44 +401,50 @@ func ExtractGraph(ctx context.Context, eval Evaluator, in ExtractGraphInput) (*E
 			res.RejectedTriples++
 			continue
 		}
-		if len(compiledRules) > 0 {
-			checkFacts := append(append([]string(nil), baseAtoms...), atoms...)
-			rep, cErr := reasoning.CheckOntologyConsistency(checkFacts, compiledRules)
-			if cErr != nil || (rep != nil && !rep.Consistent) {
-				res.RejectedTriples++
-				if rep != nil {
-					res.ConflictReasons = append(res.ConflictReasons, rep.Conflicts...)
-					res.ConflictReasons = append(res.ConflictReasons, rep.DeonticViolations...)
-				}
-				continue
-			}
+		if !tripleConsistentWithTBox(*baseAtoms, atoms, compiledRules, res) {
+			res.RejectedTriples++
+			continue
 		}
 		dedupTriple[fin.Hash] = true
 		cand.Triple = fin
 		accepted = append(accepted, cand)
 		rawTriples = append(rawTriples, fin)
-		baseAtoms = append(baseAtoms, atoms...)
+		*baseAtoms = append(*baseAtoms, atoms...)
 	}
+	return accepted, rawTriples
+}
 
-	// Final whole-graph consistency check across all accepted triples combined.
-	if len(compiledRules) > 0 && len(baseAtoms) > 0 {
-		if rep, cErr := reasoning.CheckOntologyConsistency(baseAtoms, compiledRules); cErr != nil {
-			res.Consistent = false
-			res.ConflictReasons = append(res.ConflictReasons, cErr.Error())
-		} else if rep != nil && !rep.Consistent {
-			res.Consistent = false
+func tripleConsistentWithTBox(baseAtoms, atoms, compiledRules []string, res *ExtractGraphResult) bool {
+	if len(compiledRules) == 0 {
+		return true
+	}
+	checkFacts := append(append([]string(nil), baseAtoms...), atoms...)
+	rep, cErr := reasoning.CheckOntologyConsistency(checkFacts, compiledRules)
+	if cErr != nil || (rep != nil && !rep.Consistent) {
+		if rep != nil {
 			res.ConflictReasons = append(res.ConflictReasons, rep.Conflicts...)
 			res.ConflictReasons = append(res.ConflictReasons, rep.DeonticViolations...)
 		}
+		return false
 	}
+	return true
+}
 
-	res.Triples = accepted
-	if len(rawTriples) > 0 {
-		if setHash, hErr := reasoning.ComputeTripleSetHash(rawTriples); hErr == nil {
-			res.TripleSetHash = setHash
-		}
+func verifyWholeGraphConsistency(baseAtoms, compiledRules []string, res *ExtractGraphResult) {
+	if len(compiledRules) == 0 || len(baseAtoms) == 0 {
+		return
 	}
-	return res, nil
+	rep, cErr := reasoning.CheckOntologyConsistency(baseAtoms, compiledRules)
+	if cErr != nil {
+		res.Consistent = false
+		res.ConflictReasons = append(res.ConflictReasons, cErr.Error())
+		return
+	}
+	if rep != nil && !rep.Consistent {
+		res.Consistent = false
+		res.ConflictReasons = append(res.ConflictReasons, rep.Conflicts...)
+		res.ConflictReasons = append(res.ConflictReasons, rep.DeonticViolations...)
+	}
 }
 
 func extractPairsWithJev(

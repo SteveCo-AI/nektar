@@ -31,6 +31,10 @@ type TagRef struct {
 	CreatedAt  int64  `json:"createdAt"`
 }
 
+func isGitRefRune(c rune) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '/' || c == '.'
+}
+
 // NormalizeTagName validates a Git-compatible immutable checkpoint tag name (e.g. "v1.0-audit").
 func NormalizeTagName(tag string) (string, error) {
 	t := strings.TrimSpace(tag)
@@ -38,7 +42,7 @@ func NormalizeTagName(tag string) (string, error) {
 		return "", fmt.Errorf("memrepo: invalid tag name %q", tag)
 	}
 	for _, c := range t {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '/' || c == '.') {
+		if !isGitRefRune(c) {
 			return "", fmt.Errorf("memrepo: invalid character in tag %q", tag)
 		}
 	}
@@ -117,107 +121,17 @@ func BuildGoGitRepo(
 	treeOIDCache := make(map[string]plumbing.Hash, len(trees))
 
 	for _, c := range ordered {
-		rootTreeOID, cachedTree := treeOIDCache[c.TreeHash]
-		if !cachedTree {
-			entries, _ := FlattenTreeFromMap(c.TreeHash, trees)
-			fileOIDs := make(map[string]plumbing.Hash, len(entries))
-			for _, e := range entries {
-				b, ok := blobs[e.BlobHash]
-				if ok && b.Forgotten {
-					continue
-				}
-				cacheKey := e.BlobHash
-				if !ok {
-					cacheKey = "__missing__"
-				}
-				oid, cachedBlob := blobOIDCache[cacheKey]
-				if !cachedBlob {
-					var data []byte
-					if ok {
-						data = ResolveBlobBytes(b, objects)
-					}
-					var bErr error
-					oid, bErr = storeGoGitBlob(st, data)
-					if bErr != nil {
-						return nil, fmt.Errorf("memrepo: store go-git blob for %s: %w", c.CommitHash, bErr)
-					}
-					blobOIDCache[cacheKey] = oid
-				}
-				fileOIDs[e.Path] = oid
-			}
-			var tErr error
-			rootTreeOID, tErr = storeGoGitTreeOIDs(st, fileOIDs)
-			if tErr != nil {
-				return nil, fmt.Errorf("memrepo: store go-git tree for %s: %w", c.CommitHash, tErr)
-			}
-			if c.TreeHash != "" {
-				treeOIDCache[c.TreeHash] = rootTreeOID
-			}
+		rootTreeOID, err := projectCommitTreeOID(st, c, trees, blobs, objects, blobOIDCache, treeOIDCache)
+		if err != nil {
+			return nil, err
 		}
-
 		var parentHashes []plumbing.Hash
 		for _, p := range c.Parents {
 			if pOID, ok := proj.GitByNektar[p.CommitHash]; ok {
 				parentHashes = append(parentHashes, pOID)
 			}
 		}
-
-		var authorSig, committerSig object.Signature
-		var commitMsg string
-		if c.GitMeta != nil && c.GitMeta.AuthorName != "" {
-			authorSig = object.Signature{
-				Name:  c.GitMeta.AuthorName,
-				Email: c.GitMeta.AuthorEmail,
-				When:  time.Unix(c.GitMeta.AuthorWhen, 0).In(time.FixedZone("", c.GitMeta.AuthorOffsetSec)),
-			}
-			cName := c.GitMeta.CommitterName
-			cEmail := c.GitMeta.CommitterEmail
-			cWhen := c.GitMeta.CommitterWhen
-			cOff := c.GitMeta.CommitterOffsetSec
-			if cName == "" {
-				cName = c.GitMeta.AuthorName
-				cEmail = c.GitMeta.AuthorEmail
-				cWhen = c.GitMeta.AuthorWhen
-				cOff = c.GitMeta.AuthorOffsetSec
-			}
-			committerSig = object.Signature{
-				Name:  cName,
-				Email: cEmail,
-				When:  time.Unix(cWhen, 0).In(time.FixedZone("", cOff)),
-			}
-			commitMsg = c.GitMeta.RawMessage
-		} else {
-			authorName := "nektar-agent"
-			if len(c.AuthorPub) >= 12 {
-				authorName = "nektar-" + c.AuthorPub[:12]
-			}
-			when := time.Unix(c.Timestamp, 0).UTC()
-			if c.Timestamp <= 0 {
-				when = time.Unix(1, 0).UTC()
-			}
-			authorSig = object.Signature{
-				Name:  authorName,
-				Email: authorName + "@nektar.local",
-				When:  when,
-			}
-			committerSig = authorSig
-			msg := strings.TrimSpace(c.Message)
-			if msg == "" {
-				msg = fmt.Sprintf("Commit %s", c.CommitHash[:min(12, len(c.CommitHash))])
-			}
-			var sb strings.Builder
-			sb.WriteString(msg)
-			sb.WriteString("\n\n")
-			fmt.Fprintf(&sb, "Nektar-Commit: %s\n", c.CommitHash)
-			if c.MPERoot != "" {
-				fmt.Fprintf(&sb, "Nektar-MPE-Root: %s\n", c.MPERoot)
-			}
-			if c.ModelID != "" {
-				fmt.Fprintf(&sb, "Model-Identity: %s\n", c.ModelID)
-			}
-			commitMsg = sb.String()
-		}
-
+		authorSig, committerSig, commitMsg := buildGoGitCommitMeta(c)
 		gc := &object.Commit{
 			Author:       authorSig,
 			Committer:    committerSig,
@@ -238,41 +152,163 @@ func BuildGoGitRepo(
 		proj.HeadGitHash = gitOID
 
 		if c.AnchorTxID != "" {
-			var nb strings.Builder
-			fmt.Fprintf(&nb, "BSV-Anchor-UTXO: %s:0\n", c.AnchorTxID)
-			if c.AnchorN >= 0 {
-				fmt.Fprintf(&nb, "Anchor-Batch: %d\n", c.AnchorN)
-			}
-			fmt.Fprintf(&nb, "Nektar-Commit: %s\n", c.CommitHash)
-			anchorNotes[gitOID.String()] = []byte(nb.String())
+			anchorNotes[gitOID.String()] = formatAnchorNote(c)
 		}
 	}
 
-	// Emit BSV anchor metadata as standard Git notes under refs/notes/nektar so anchoring
-	// never mutates already-cloned Git commit SHA-1s.
-	if len(anchorNotes) > 0 {
-		if notesTreeOID, nErr := storeGoGitTree(st, anchorNotes); nErr == nil {
-			notesSig := object.Signature{
-				Name:  "nektar-anchor",
-				Email: "nektar-anchor@nektar.local",
-				When:  time.Unix(1, 0).UTC(),
-			}
-			notesCommit := &object.Commit{
-				Author:    notesSig,
-				Committer: notesSig,
-				Message:   "Nektar BSV anchor notes\n",
-				TreeHash:  notesTreeOID,
-			}
-			encNotes := st.NewEncodedObject()
-			if err := notesCommit.Encode(encNotes); err == nil {
-				if notesOID, err := st.SetEncodedObject(encNotes); err == nil {
-					_ = st.SetReference(plumbing.NewHashReference(plumbing.ReferenceName("refs/notes/nektar"), notesOID))
-				}
-			}
-		}
-	}
+	writeGoGitAnchorNotes(st, anchorNotes)
+	populateGoGitRefs(st, proj, branches, tags)
+	return proj, nil
+}
 
-	// Populate branch refs (refs/heads/<branch>) and symbolic HEAD -> refs/heads/main.
+type goGitTreeCache struct {
+	blobs map[string]plumbing.Hash
+	trees map[string]plumbing.Hash
+}
+
+func projectCommitTreeOID(
+	st *memory.Storage,
+	c CommitObject,
+	trees map[string]TreeObject,
+	blobs map[string]BlobObject,
+	objects bstack.ObjectStore,
+	blobOIDCache map[string]plumbing.Hash,
+	treeOIDCache map[string]plumbing.Hash,
+) (plumbing.Hash, error) {
+	if rootTreeOID, cachedTree := treeOIDCache[c.TreeHash]; cachedTree {
+		return rootTreeOID, nil
+	}
+	entries, _ := FlattenTreeFromMap(c.TreeHash, trees)
+	fileOIDs := make(map[string]plumbing.Hash, len(entries))
+	for _, e := range entries {
+		b, ok := blobs[e.BlobHash]
+		if ok && b.Forgotten {
+			continue
+		}
+		cacheKey := e.BlobHash
+		if !ok {
+			cacheKey = "__missing__"
+		}
+		oid, cachedBlob := blobOIDCache[cacheKey]
+		if !cachedBlob {
+			var data []byte
+			if ok {
+				data = ResolveBlobBytes(b, objects)
+			}
+			var bErr error
+			oid, bErr = storeGoGitBlob(st, data)
+			if bErr != nil {
+				return plumbing.ZeroHash, fmt.Errorf("memrepo: store go-git blob for %s: %w", c.CommitHash, bErr)
+			}
+			blobOIDCache[cacheKey] = oid
+		}
+		fileOIDs[e.Path] = oid
+	}
+	rootTreeOID, tErr := storeGoGitTreeOIDs(st, fileOIDs)
+	if tErr != nil {
+		return plumbing.ZeroHash, fmt.Errorf("memrepo: store go-git tree for %s: %w", c.CommitHash, tErr)
+	}
+	if c.TreeHash != "" {
+		treeOIDCache[c.TreeHash] = rootTreeOID
+	}
+	return rootTreeOID, nil
+}
+
+func buildGoGitCommitMeta(c CommitObject) (object.Signature, object.Signature, string) {
+	if c.GitMeta != nil && c.GitMeta.AuthorName != "" {
+		authorSig := object.Signature{
+			Name:  c.GitMeta.AuthorName,
+			Email: c.GitMeta.AuthorEmail,
+			When:  time.Unix(c.GitMeta.AuthorWhen, 0).In(time.FixedZone("", c.GitMeta.AuthorOffsetSec)),
+		}
+		cName := c.GitMeta.CommitterName
+		cEmail := c.GitMeta.CommitterEmail
+		cWhen := c.GitMeta.CommitterWhen
+		cOff := c.GitMeta.CommitterOffsetSec
+		if cName == "" {
+			cName = c.GitMeta.AuthorName
+			cEmail = c.GitMeta.AuthorEmail
+			cWhen = c.GitMeta.AuthorWhen
+			cOff = c.GitMeta.AuthorOffsetSec
+		}
+		committerSig := object.Signature{
+			Name:  cName,
+			Email: cEmail,
+			When:  time.Unix(cWhen, 0).In(time.FixedZone("", cOff)),
+		}
+		return authorSig, committerSig, c.GitMeta.RawMessage
+	}
+	authorName := "nektar-agent"
+	if len(c.AuthorPub) >= 12 {
+		authorName = "nektar-" + c.AuthorPub[:12]
+	}
+	when := time.Unix(c.Timestamp, 0).UTC()
+	if c.Timestamp <= 0 {
+		when = time.Unix(1, 0).UTC()
+	}
+	authorSig := object.Signature{
+		Name:  authorName,
+		Email: authorName + "@nektar.local",
+		When:  when,
+	}
+	msg := strings.TrimSpace(c.Message)
+	if msg == "" {
+		msg = fmt.Sprintf("Commit %s", c.CommitHash[:min(12, len(c.CommitHash))])
+	}
+	var sb strings.Builder
+	sb.WriteString(msg)
+	sb.WriteString("\n\n")
+	fmt.Fprintf(&sb, "Nektar-Commit: %s\n", c.CommitHash)
+	if c.MPERoot != "" {
+		fmt.Fprintf(&sb, "Nektar-MPE-Root: %s\n", c.MPERoot)
+	}
+	if c.ModelID != "" {
+		fmt.Fprintf(&sb, "Model-Identity: %s\n", c.ModelID)
+	}
+	return authorSig, authorSig, sb.String()
+}
+
+func formatAnchorNote(c CommitObject) []byte {
+	var nb strings.Builder
+	fmt.Fprintf(&nb, "BSV-Anchor-UTXO: %s:0\n", c.AnchorTxID)
+	if c.AnchorN >= 0 {
+		fmt.Fprintf(&nb, "Anchor-Batch: %d\n", c.AnchorN)
+	}
+	fmt.Fprintf(&nb, "Nektar-Commit: %s\n", c.CommitHash)
+	return []byte(nb.String())
+}
+
+// writeGoGitAnchorNotes emits BSV anchor metadata as standard Git notes under refs/notes/nektar
+// so anchoring never mutates already-cloned Git commit SHA-1s.
+func writeGoGitAnchorNotes(st *memory.Storage, anchorNotes map[string][]byte) {
+	if len(anchorNotes) == 0 {
+		return
+	}
+	notesTreeOID, nErr := storeGoGitTree(st, anchorNotes)
+	if nErr != nil {
+		return
+	}
+	notesSig := object.Signature{
+		Name:  "nektar-anchor",
+		Email: "nektar-anchor@nektar.local",
+		When:  time.Unix(1, 0).UTC(),
+	}
+	notesCommit := &object.Commit{
+		Author:    notesSig,
+		Committer: notesSig,
+		Message:   "Nektar BSV anchor notes\n",
+		TreeHash:  notesTreeOID,
+	}
+	encNotes := st.NewEncodedObject()
+	if err := notesCommit.Encode(encNotes); err != nil {
+		return
+	}
+	if notesOID, err := st.SetEncodedObject(encNotes); err == nil {
+		_ = st.SetReference(plumbing.NewHashReference(plumbing.ReferenceName("refs/notes/nektar"), notesOID))
+	}
+}
+
+func populateGoGitRefs(st *memory.Storage, proj *GoGitProjection, branches []BranchRef, tags []TagRef) {
 	defaultHeadSet := false
 	for _, br := range branches {
 		if br.Branch == "" || br.HeadCommit == "" {
@@ -293,8 +329,6 @@ func BuildGoGitRepo(
 		_ = st.SetReference(ref)
 		_ = st.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.NewBranchReferenceName(DefaultBranch)))
 	}
-
-	// Populate immutable tag refs (refs/tags/<tag>).
 	for _, tg := range tags {
 		if tg.Tag == "" || tg.CommitHash == "" {
 			continue
@@ -303,8 +337,6 @@ func BuildGoGitRepo(
 			_ = st.SetReference(plumbing.NewHashReference(plumbing.NewTagReferenceName(tg.Tag), oid))
 		}
 	}
-
-	return proj, nil
 }
 
 func topoSortCommits(commits []CommitObject) []CommitObject {

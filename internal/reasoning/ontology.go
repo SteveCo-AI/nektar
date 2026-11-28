@@ -65,6 +65,66 @@ func ComputeRuleHash(ruleText string) string {
 	return hex.EncodeToString(core.DSHA256(core.Concat(core.TagOntologyV1, []byte(norm))))
 }
 
+func compileAxiomRules(ax OntologyAxiom, sub, obj, id string) ([]string, error) {
+	switch ax.Kind {
+	case AxiomSubClassOf:
+		return compileBinaryAxiom(sub, obj, "ontology: subClassOf requires subject and object",
+			fmt.Sprintf("rdf_type(X, %s) :- rdf_type(X, %s).", strconv.Quote(obj), strconv.Quote(sub)))
+	case AxiomSubPropertyOf:
+		return compileBinaryAxiom(sub, obj, "ontology: subPropertyOf requires subject and object",
+			fmt.Sprintf("triple(X, %s, Y) :- triple(X, %s, Y).", strconv.Quote(obj), strconv.Quote(sub)))
+	case AxiomDomain:
+		return compileBinaryAxiom(sub, obj, "ontology: domain requires subject (property) and object (class)",
+			fmt.Sprintf("rdf_type(X, %s) :- triple(X, %s, Y).", strconv.Quote(obj), strconv.Quote(sub)))
+	case AxiomRange:
+		return compileBinaryAxiom(sub, obj, "ontology: range requires subject (property) and object (class)",
+			fmt.Sprintf("rdf_type(Y, %s) :- triple(X, %s, Y).", strconv.Quote(obj), strconv.Quote(sub)))
+	case AxiomInverseOf:
+		return compileBinaryAxiom(sub, obj, "ontology: inverseOf requires subject and object properties",
+			fmt.Sprintf("triple(Y, %s, X) :- triple(X, %s, Y).", strconv.Quote(obj), strconv.Quote(sub)),
+			fmt.Sprintf("triple(Y, %s, X) :- triple(X, %s, Y).", strconv.Quote(sub), strconv.Quote(obj)))
+	case AxiomTransitiveProperty:
+		if sub == "" {
+			return nil, errors.New("ontology: transitiveProperty requires subject property")
+		}
+		qs := strconv.Quote(sub)
+		return []string{fmt.Sprintf("triple(X, %s, Z) :- triple(X, %s, Y), triple(Y, %s, Z).", qs, qs, qs)}, nil
+	case AxiomDisjointWith:
+		return compileBinaryAxiom(sub, obj, "ontology: disjointWith requires subject and object classes",
+			fmt.Sprintf("ontology_conflict(X, %s, %s) :- rdf_type(X, %s), rdf_type(X, %s).",
+				strconv.Quote(sub), strconv.Quote(obj), strconv.Quote(sub), strconv.Quote(obj)))
+	case AxiomDeonticProhibition:
+		return compileBinaryAxiom(sub, obj, "ontology: prohibition requires subject (role/class) and object (action)",
+			fmt.Sprintf("prohibited(X, %s, %s) :- rdf_type(X, %s).", strconv.Quote(obj), strconv.Quote(id), strconv.Quote(sub)),
+			fmt.Sprintf("deontic_violation(X, %s, %s) :- triple(X, \"performed\", %s), prohibited(X, %s, %s).",
+				strconv.Quote(obj), strconv.Quote(id), strconv.Quote(obj), strconv.Quote(obj), strconv.Quote(id)))
+	case AxiomDeonticObligation:
+		return compileBinaryAxiom(sub, obj, "ontology: obligation requires subject (role/class) and object (action)",
+			fmt.Sprintf("obligated(X, %s, %s) :- rdf_type(X, %s).", strconv.Quote(obj), strconv.Quote(id), strconv.Quote(sub)))
+	case AxiomDeonticPermission:
+		return compileBinaryAxiom(sub, obj, "ontology: permission requires subject (role/class) and object (action)",
+			fmt.Sprintf("permitted(X, %s, %s) :- rdf_type(X, %s).", strconv.Quote(obj), strconv.Quote(id), strconv.Quote(sub)))
+	case AxiomMangleRule:
+		r := strings.TrimSpace(ax.RuleText)
+		if r == "" {
+			return nil, errors.New("ontology: mangleRule requires ruleText")
+		}
+		if !strings.HasSuffix(r, ".") {
+			r += "."
+		}
+		return []string{r}, nil
+	default:
+		return nil, fmt.Errorf("ontology: unsupported axiom kind %q", ax.Kind)
+	}
+}
+
+func compileBinaryAxiom(sub, obj, errMsg string, rules ...string) ([]string, error) {
+	if sub == "" || obj == "" {
+		return nil, errors.New(errMsg)
+	}
+	return rules, nil
+}
+
 // CompileAxiom compiles one DL-Lite / OWL 2 RL / deontic OntologyAxiom into deterministic,
 // validated stratified Mangle Datalog clauses (zero external JVM/reasoner dependency).
 func CompileAxiom(ax OntologyAxiom) ([]string, error) {
@@ -79,94 +139,9 @@ func CompileAxiom(ax OntologyAxiom) ([]string, error) {
 		id = h[:16]
 	}
 
-	var rules []string
-	switch ax.Kind {
-	case AxiomSubClassOf:
-		if sub == "" || obj == "" {
-			return nil, errors.New("ontology: subClassOf requires subject and object")
-		}
-		rules = []string{
-			fmt.Sprintf("rdf_type(X, %s) :- rdf_type(X, %s).", strconv.Quote(obj), strconv.Quote(sub)),
-		}
-	case AxiomSubPropertyOf:
-		if sub == "" || obj == "" {
-			return nil, errors.New("ontology: subPropertyOf requires subject and object")
-		}
-		rules = []string{
-			fmt.Sprintf("triple(X, %s, Y) :- triple(X, %s, Y).", strconv.Quote(obj), strconv.Quote(sub)),
-		}
-	case AxiomDomain:
-		if sub == "" || obj == "" {
-			return nil, errors.New("ontology: domain requires subject (property) and object (class)")
-		}
-		rules = []string{
-			fmt.Sprintf("rdf_type(X, %s) :- triple(X, %s, Y).", strconv.Quote(obj), strconv.Quote(sub)),
-		}
-	case AxiomRange:
-		if sub == "" || obj == "" {
-			return nil, errors.New("ontology: range requires subject (property) and object (class)")
-		}
-		rules = []string{
-			fmt.Sprintf("rdf_type(Y, %s) :- triple(X, %s, Y).", strconv.Quote(obj), strconv.Quote(sub)),
-		}
-	case AxiomInverseOf:
-		if sub == "" || obj == "" {
-			return nil, errors.New("ontology: inverseOf requires subject and object properties")
-		}
-		rules = []string{
-			fmt.Sprintf("triple(Y, %s, X) :- triple(X, %s, Y).", strconv.Quote(obj), strconv.Quote(sub)),
-			fmt.Sprintf("triple(Y, %s, X) :- triple(X, %s, Y).", strconv.Quote(sub), strconv.Quote(obj)),
-		}
-	case AxiomTransitiveProperty:
-		if sub == "" {
-			return nil, errors.New("ontology: transitiveProperty requires subject property")
-		}
-		qs := strconv.Quote(sub)
-		rules = []string{
-			fmt.Sprintf("triple(X, %s, Z) :- triple(X, %s, Y), triple(Y, %s, Z).", qs, qs, qs),
-		}
-	case AxiomDisjointWith:
-		if sub == "" || obj == "" {
-			return nil, errors.New("ontology: disjointWith requires subject and object classes")
-		}
-		rules = []string{
-			fmt.Sprintf("ontology_conflict(X, %s, %s) :- rdf_type(X, %s), rdf_type(X, %s).",
-				strconv.Quote(sub), strconv.Quote(obj), strconv.Quote(sub), strconv.Quote(obj)),
-		}
-	case AxiomDeonticProhibition:
-		if sub == "" || obj == "" {
-			return nil, errors.New("ontology: prohibition requires subject (role/class) and object (action)")
-		}
-		rules = []string{
-			fmt.Sprintf("prohibited(X, %s, %s) :- rdf_type(X, %s).", strconv.Quote(obj), strconv.Quote(id), strconv.Quote(sub)),
-			fmt.Sprintf("deontic_violation(X, %s, %s) :- triple(X, \"performed\", %s), prohibited(X, %s, %s).",
-				strconv.Quote(obj), strconv.Quote(id), strconv.Quote(obj), strconv.Quote(obj), strconv.Quote(id)),
-		}
-	case AxiomDeonticObligation:
-		if sub == "" || obj == "" {
-			return nil, errors.New("ontology: obligation requires subject (role/class) and object (action)")
-		}
-		rules = []string{
-			fmt.Sprintf("obligated(X, %s, %s) :- rdf_type(X, %s).", strconv.Quote(obj), strconv.Quote(id), strconv.Quote(sub)),
-		}
-	case AxiomDeonticPermission:
-		if sub == "" || obj == "" {
-			return nil, errors.New("ontology: permission requires subject (role/class) and object (action)")
-		}
-		rules = []string{
-			fmt.Sprintf("permitted(X, %s, %s) :- rdf_type(X, %s).", strconv.Quote(obj), strconv.Quote(id), strconv.Quote(sub)),
-		}
-	case AxiomMangleRule:
-		r := strings.TrimSpace(ax.RuleText)
-		if r == "" {
-			return nil, errors.New("ontology: mangleRule requires ruleText")
-		}
-		if !strings.HasSuffix(r, ".") {
-			r += "."
-		}
-		rules = []string{r}
-	default:
-		return nil, fmt.Errorf("ontology: unsupported axiom kind %q", ax.Kind)
+	rules, err := compileAxiomRules(ax, sub, obj, id)
+	if err != nil {
+		return nil, err
 	}
 
 	// Validate every compiled clause parses cleanly and passes Mangle stratification/safety analysis.

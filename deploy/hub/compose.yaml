@@ -9,7 +9,7 @@
 name: nektar-hub
 services:
   hub:
-    image: ghcr.io/kryptokrates/nektar:${NEKTAR_IMAGE_TAG:-v0.1.0}${NEKTAR_IMAGE_DIGEST:+@${NEKTAR_IMAGE_DIGEST}}
+    image: ghcr.io/kryptokrates/nektar:${NEKTAR_IMAGE_TAG:-v0.1.1}${NEKTAR_IMAGE_DIGEST:+@${NEKTAR_IMAGE_DIGEST}}
     restart: unless-stopped
     command: ['serve', '-listen', ':18420', '-hub']
     ports:

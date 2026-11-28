@@ -25,12 +25,16 @@ func (p *Port) BuildFundedTx(ctx context.Context, outputs []*transaction.Transac
 
 // BuildFundedTxWithMeta builds and signs a funded transaction with a human-readable BRC-100
 // description and structured labels (shown in BSV Desktop's Activity feed in client mode).
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func (p *Port) BuildFundedTxWithMeta(ctx context.Context, outputs []*transaction.TransactionOutput, desc string, labels []string) (*transaction.Transaction, []byte, uint64, uint64, error) {
 	return p.BuildFundedTxWithBasket(ctx, outputs, desc, labels, nil)
 }
 
 // BuildFundedTxWithBasket builds and signs a funded transaction while tagging its stateful
 // covenant or carrier output(s) into a canonical BRC-100 asset basket (e.g. nektar-anchors).
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func (p *Port) BuildFundedTxWithBasket(ctx context.Context, outputs []*transaction.TransactionOutput, desc string, labels []string, spec *nwallet.OutputTagSpec) (*transaction.Transaction, []byte, uint64, uint64, error) {
 	if len(outputs) == 0 {
 		return nil, nil, 0, 0, errors.New("chain: BuildFundedTx requires at least one output")
@@ -122,6 +126,8 @@ func (p *Port) BuildFundedTxWithBasket(ctx context.Context, outputs []*transacti
 // atomically prior to Broadcast (eliminating double-pay and stranded remittance on crash/retry).
 // In client mode, where the remote wallet signs and broadcasts atomically, it executes Send directly
 // and sets alreadyBroadcast=true.
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func (p *Port) BuildBRC29Tx(ctx context.Context, toIdentityKey string, sats uint64, desc string) (tx *transaction.Transaction, fee, spend uint64, res *nwallet.SendResult, alreadyBroadcast bool, err error) {
 	if p.engine == nil {
 		sr, sErr := p.Send(ctx, nwallet.SendArgs{
@@ -218,89 +224,85 @@ func (p *Port) Broadcast(ctx context.Context, tx *transaction.Transaction, feeSa
 
 	// Consult durable wallet.sqlite status (sole source of truth; no RAM shadow) so restarts/retries
 	// between BuildFundedTx and Broadcast NEVER bypass SendNoSendTx into raw settler.Submit (RCA-8).
-	var hadNoSend bool
 	if p.engine != nil {
 		if st, ok := p.engine.TxStatus(ctx, txid); ok && st == "nosend" {
-			hadNoSend = true
+			return p.broadcastNoSendTx(ctx, tx, txid)
 		}
-	}
-
-	rollback := func() error {
-		if p.engine == nil || !hadNoSend {
-			return nil
-		}
-		if aErr := p.engine.AbortNoSendByTxID(ctx, txid); aErr != nil {
-			return fmt.Errorf("abort nosend %s: %w", txid, aErr)
-		}
-		return nil
-	}
-
-	// If tx was created via BuildFundedTx (NoSend=true in go-wallet-toolbox), broadcast it via
-	// go-wallet-toolbox SendWith so PostFromBEEF runs the single exact SpendGuard chokepoint
-	// and storage status, KnownTx, and UTXO lifecycle stay 100% consistent!
-	if p.engine != nil && hadNoSend {
-		if err := p.engine.SendNoSendTx(ctx, txid); err != nil {
-			outErr := fmt.Errorf("chain: broadcast %s: %w", txid, err)
-			if errors.Is(err, nwallet.ErrBroadcastUnknown) {
-				// Broadcast outcome uncertain: NEVER abort/unlock UTXOs! Mark submission_unknown for Monitor.UnFail.
-				if mErr := p.engine.MarkSubmissionUnknown(ctx, txid); mErr != nil {
-					return "", errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
-				}
-				return "", outErr
-			}
-			// Only release UTXOs locally on genuine pre-broadcast refusal (SpendGuard cap);
-			// post-submit broadcaster error strings leave the tx in submission_unknown until reconciled.
-			if errors.Is(err, nwallet.ErrSpendRejected) {
-				if rbErr := rollback(); rbErr != nil {
-					return "", errors.Join(outErr, rbErr)
-				}
-			} else {
-				if mErr := p.engine.MarkSubmissionUnknown(ctx, txid); mErr != nil {
-					return "", errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
-				}
-			}
-			return "", outErr
-		}
-		if p.testChain != nil {
-			p.tcMu.Lock()
-			if mp, _, ok := p.testChain.Proof(txid); ok && mp != nil {
-				tx.MerklePath = mp
-			}
-			p.tcMu.Unlock()
-		}
-		p.engine.CacheTx(tx)
-		return txid, nil
 	}
 
 	if err := p.guard.CheckAndRecord(txid, feeSats, spendSats); err != nil {
-		if rbErr := rollback(); rbErr != nil {
-			return "", errors.Join(err, rbErr)
-		}
 		return "", err
 	}
+	if p.testChain != nil {
+		return p.broadcastTestChainTx(tx, txid)
+	}
+	return p.broadcastLiveTx(ctx, tx, txid)
+}
 
+func (p *Port) broadcastNoSendTx(ctx context.Context, tx *transaction.Transaction, txid string) (string, error) {
+	// If tx was created via BuildFundedTx (NoSend=true in go-wallet-toolbox), broadcast it via
+	// go-wallet-toolbox SendWith so PostFromBEEF runs the single exact SpendGuard chokepoint
+	// and storage status, KnownTx, and UTXO lifecycle stay 100% consistent!
+	if err := p.engine.SendNoSendTx(ctx, txid); err != nil {
+		return "", p.handleNoSendBroadcastError(ctx, txid, err)
+	}
 	if p.testChain != nil {
 		p.tcMu.Lock()
-		err := p.testChain.Send(tx)
-		if err == nil {
-			if pmp, _, ok := p.testChain.Proof(txid); ok {
-				tx.MerklePath = pmp
-			}
+		if mp, _, ok := p.testChain.Proof(txid); ok && mp != nil {
+			tx.MerklePath = mp
 		}
 		p.tcMu.Unlock()
-		if err != nil {
-			if rErr := p.guard.Refund(txid); rErr != nil {
-				return "", fmt.Errorf("chain: testchain broadcast: %w (spendguard refund failed: %v)", err, rErr)
-			}
-			return "", fmt.Errorf("chain: testchain broadcast: %w", err)
-		}
-		if p.engine != nil {
-			p.engine.CacheTx(tx)
-			p.engine.FuelKeeper().Wake()
-		}
-		return txid, nil
 	}
+	p.engine.CacheTx(tx)
+	return txid, nil
+}
 
+func (p *Port) handleNoSendBroadcastError(ctx context.Context, txid string, err error) error {
+	outErr := fmt.Errorf("chain: broadcast %s: %w", txid, err)
+	if errors.Is(err, nwallet.ErrBroadcastUnknown) {
+		// Broadcast outcome uncertain: NEVER abort/unlock UTXOs! Mark submission_unknown for Monitor.UnFail.
+		if mErr := p.engine.MarkSubmissionUnknown(ctx, txid); mErr != nil {
+			return errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+		}
+		return outErr
+	}
+	// Only release UTXOs locally on genuine pre-broadcast refusal (SpendGuard cap);
+	// post-submit broadcaster error strings leave the tx in submission_unknown until reconciled.
+	if errors.Is(err, nwallet.ErrSpendRejected) {
+		if aErr := p.engine.AbortNoSendByTxID(ctx, txid); aErr != nil {
+			return errors.Join(outErr, fmt.Errorf("abort nosend %s: %w", txid, aErr))
+		}
+		return outErr
+	}
+	if mErr := p.engine.MarkSubmissionUnknown(ctx, txid); mErr != nil {
+		return errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+	}
+	return outErr
+}
+
+func (p *Port) broadcastTestChainTx(tx *transaction.Transaction, txid string) (string, error) {
+	p.tcMu.Lock()
+	err := p.testChain.Send(tx)
+	if err == nil {
+		if pmp, _, ok := p.testChain.Proof(txid); ok {
+			tx.MerklePath = pmp
+		}
+	}
+	p.tcMu.Unlock()
+	if err != nil {
+		if rErr := p.guard.Refund(txid); rErr != nil {
+			return "", fmt.Errorf("chain: testchain broadcast: %w (spendguard refund failed: %w)", err, rErr)
+		}
+		return "", fmt.Errorf("chain: testchain broadcast: %w", err)
+	}
+	if p.engine != nil {
+		p.engine.CacheTx(tx)
+		p.engine.FuelKeeper().Wake()
+	}
+	return txid, nil
+}
+
+func (p *Port) broadcastLiveTx(ctx context.Context, tx *transaction.Transaction, txid string) (string, error) {
 	if p.broadcaster == nil {
 		if rErr := p.guard.Refund(txid); rErr != nil {
 			return "", fmt.Errorf("chain: no live broadcaster configured (spendguard refund failed: %w)", rErr)

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -81,11 +82,11 @@ CREATE TABLE IF NOT EXISTS shard_subscriptions (
 CREATE INDEX IF NOT EXISTS idx_shard_subs_active ON shard_subscriptions(shard, active, expires_at);
 CREATE INDEX IF NOT EXISTS idx_shard_subs_buyer ON shard_subscriptions(buyer_pub, active);
 `
-	if _, err := tx.Exec(ddl); err != nil {
+	if _, err := tx.ExecContext(context.Background(), ddl); err != nil {
 		return fmt.Errorf("store: migrate nmu tables: %w", err)
 	}
 	// Clean up any orphaned NMU rows for forgotten fragments.
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(context.Background(), `
 		DELETE FROM fragment_nmu_meta
 		WHERE EXISTS (
 			SELECT 1 FROM fragments f
@@ -120,7 +121,7 @@ func saveFragmentNMUMetaTx(tx *sql.Tx, m FragmentNMUMeta) error {
 	if strings.TrimSpace(m.UsageRights) == "" {
 		m.UsageRights = "inference_only"
 	}
-	_, err := tx.Exec(`
+	_, err := tx.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO fragment_nmu_meta (
 			shard, seq, grade, unit_count, freshness_class, valid_until, subject_version, usage_rights, grade_mismatch, updated_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -141,7 +142,7 @@ func (rt *RepoTx) SaveFragmentNMUMeta(m FragmentNMUMeta) error {
 func (d *DB) SaveFragmentNMUMeta(m FragmentNMUMeta) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -158,7 +159,7 @@ func (d *DB) GetFragmentNMUMeta(shard string, seq int64) (*FragmentNMUMeta, erro
 	defer release()
 	var m FragmentNMUMeta
 	var mismatch int
-	err := rdb.QueryRow(`
+	err := rdb.QueryRowContext(context.Background(), `
 		SELECT shard, seq, grade, unit_count, freshness_class, valid_until, subject_version, usage_rights, grade_mismatch, updated_at
 		FROM fragment_nmu_meta WHERE shard = ? AND seq = ?`, shard, seq).Scan(
 		&m.Shard, &m.Seq, &m.Grade, &m.UnitCount, &m.FreshnessClass, &m.ValidUntilUnix,
@@ -178,7 +179,7 @@ func (d *DB) GetFragmentNMUMeta(shard string, seq int64) (*FragmentNMUMeta, erro
 func (d *DB) ListFragmentNMUMeta(shard string) (map[int64]FragmentNMUMeta, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT shard, seq, grade, unit_count, freshness_class, valid_until, subject_version, usage_rights, grade_mismatch, updated_at
 		FROM fragment_nmu_meta WHERE shard = ?`, shard)
 	if err != nil {
@@ -220,7 +221,7 @@ func (d *DB) CreateShardSubscription(sub ShardSubscription) error {
 	if sub.UsageRights == "" {
 		sub.UsageRights = "inference_only"
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT INTO shard_subscriptions (
 			sub_id, shard, buyer_pub, seller_pub, pricing_mode, price_sats, payment_txid, usage_rights, started_at, expires_at, last_seq, active
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -236,7 +237,7 @@ func (d *DB) CreateShardSubscription(sub ShardSubscription) error {
 func (d *DB) GetShardSubscription(subID string) (*ShardSubscription, error) {
 	rdb, release := d.rdb()
 	defer release()
-	sub, err := scanShardSubscriptionFull(rdb.QueryRow(`
+	sub, err := scanShardSubscriptionFull(rdb.QueryRowContext(context.Background(), `
 		SELECT `+shardSubSelectCols+`
 		FROM shard_subscriptions WHERE sub_id = ?`, subID))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -252,7 +253,7 @@ func (d *DB) GetShardSubscription(subID string) (*ShardSubscription, error) {
 func (d *DB) GetShardSubscriptionByPaymentTx(txid string) (*ShardSubscription, error) {
 	rdb, release := d.rdb()
 	defer release()
-	sub, err := scanShardSubscriptionFull(rdb.QueryRow(`
+	sub, err := scanShardSubscriptionFull(rdb.QueryRowContext(context.Background(), `
 		SELECT `+shardSubSelectCols+`
 		FROM shard_subscriptions WHERE payment_txid = ?`, strings.ToLower(strings.TrimSpace(txid))))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -274,11 +275,11 @@ func (d *DB) ListActiveSubscriptions(shard string, nowUnix int64) ([]ShardSubscr
 	var rows *sql.Rows
 	var err error
 	if strings.TrimSpace(shard) != "" {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT `+shardSubSelectCols+`
 			FROM shard_subscriptions WHERE shard = ? AND active = 1 AND expires_at > ? ORDER BY started_at DESC`, shard, nowUnix)
 	} else {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT `+shardSubSelectCols+`
 			FROM shard_subscriptions WHERE active = 1 AND expires_at > ? ORDER BY started_at DESC`, nowUnix)
 	}
@@ -301,7 +302,7 @@ func (d *DB) ListActiveSubscriptions(shard string, nowUnix int64) ([]ShardSubscr
 func (d *DB) UpdateSubscriptionLastSeq(subID string, lastSeq int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE shard_subscriptions SET last_seq = MAX(last_seq, ?) WHERE sub_id = ?`, lastSeq, subID)
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE shard_subscriptions SET last_seq = MAX(last_seq, ?) WHERE sub_id = ?`, lastSeq, subID)
 	return err
 }
 
@@ -309,6 +310,6 @@ func (d *DB) UpdateSubscriptionLastSeq(subID string, lastSeq int64) error {
 func (d *DB) RevokeShardSubscription(subID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE shard_subscriptions SET active = 0 WHERE sub_id = ?`, subID)
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE shard_subscriptions SET active = 0 WHERE sub_id = ?`, subID)
 	return err
 }

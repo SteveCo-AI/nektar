@@ -178,31 +178,8 @@ func ParseHeaderClient(network, singleSpec string, httpClient *http.Client) (*he
 	if err != nil {
 		return nil, "", fmt.Errorf("chain: header source %q: %w", singleSpec, err)
 	}
-	if hc.Kind == headers.Native || isExplicitNative {
-		if netNorm == "main" || netNorm == "testnet" {
-			return nil, "", fmt.Errorf("%w: zero-PoW Native header source %q is forbidden on live network %q", ErrCircularHeaderAnchor, singleSpec, netNorm)
-		}
-		hc.Kind = headers.Native
-		hc.Network = headers.Regtest
-		hc.MinDifficulty = 0
-	} else {
-		// Enforce network consistency for woc: specs and propagate target network onto chaintracks/bhs/arcade.
-		if hc.Kind == headers.WhatsOnChain {
-			if (netNorm == "main" && hc.Network != headers.Mainnet) || (netNorm == "testnet" && hc.Network != headers.Testnet) {
-				return nil, "", fmt.Errorf("chain: header source %q does not match network %q", singleSpec, netNorm)
-			}
-		}
-		switch netNorm {
-		case "main":
-			hc.Network = headers.Mainnet
-			hc.MinDifficulty = headers.MainnetMinDifficulty
-		case "testnet":
-			hc.Network = headers.Testnet
-			hc.MinDifficulty = TestnetMinDifficulty
-		default:
-			hc.Network = headers.Regtest
-			hc.MinDifficulty = 0
-		}
+	if err := configureHeaderClientNetwork(hc, netNorm, singleSpec, isExplicitNative); err != nil {
+		return nil, "", err
 	}
 	if httpClient != nil {
 		hc.HTTP = httpClient
@@ -212,6 +189,36 @@ func ParseHeaderClient(network, singleSpec string, httpClient *http.Client) (*he
 		return nil, "", err
 	}
 	return hc, origin, nil
+}
+
+func configureHeaderClientNetwork(hc *headers.Client, netNorm, singleSpec string, isExplicitNative bool) error {
+	if hc.Kind == headers.Native || isExplicitNative {
+		if netNorm == "main" || netNorm == "testnet" {
+			return fmt.Errorf("%w: zero-PoW Native header source %q is forbidden on live network %q", ErrCircularHeaderAnchor, singleSpec, netNorm)
+		}
+		hc.Kind = headers.Native
+		hc.Network = headers.Regtest
+		hc.MinDifficulty = 0
+		return nil
+	}
+	// Enforce network consistency for woc: specs and propagate target network onto chaintracks/bhs/arcade.
+	if hc.Kind == headers.WhatsOnChain {
+		if (netNorm == "main" && hc.Network != headers.Mainnet) || (netNorm == "testnet" && hc.Network != headers.Testnet) {
+			return fmt.Errorf("chain: header source %q does not match network %q", singleSpec, netNorm)
+		}
+	}
+	switch netNorm {
+	case "main":
+		hc.Network = headers.Mainnet
+		hc.MinDifficulty = headers.MainnetMinDifficulty
+	case "testnet":
+		hc.Network = headers.Testnet
+		hc.MinDifficulty = TestnetMinDifficulty
+	default:
+		hc.Network = headers.Regtest
+		hc.MinDifficulty = 0
+	}
+	return nil
 }
 
 // ValidateHeaderIndependence enforces non-circular, multi-witness PoW header independence on live networks.
@@ -227,79 +234,97 @@ func ValidateHeaderIndependence(network, headerSpec, chainSpec, settleSpec strin
 		return fmt.Errorf("%w: no header sources configured for %s", ErrCircularHeaderAnchor, netNorm)
 	}
 	if netNorm == "regtest" {
-		for _, p := range parts {
-			if strings.HasPrefix(p, "anchor:") {
-				if _, err := NormalizeSpecOrigin(p); err != nil {
-					return fmt.Errorf("chain: header source %q: %w", p, err)
-				}
-				continue
-			}
-			if _, _, err := ParseHeaderClient(netNorm, p, nil); err != nil {
-				return err
-			}
-		}
-		return nil
+		return validateRegtestHeaderSpecs(netNorm, parts)
 	}
 
 	// Live network (main / testnet): require distinct-origin PoW sources, zero Native sources.
-	headerOrigins := make(map[string]bool, len(parts))
+	headerOrigins, err := collectLiveHeaderOrigins(netNorm, headerSpec, parts)
+	if err != nil {
+		return err
+	}
+	if netNorm != "main" && netNorm != "testnet" {
+		return nil
+	}
+	if len(headerOrigins) < 2 {
+		return fmt.Errorf("%w: live network %q requires >=2 independent distinct-origin PoW header witnesses (got %d from %q)",
+			ErrCircularHeaderAnchor, netNorm, len(headerOrigins), headerSpec)
+	}
+	// Verify every proof/settler origin has at least one strictly disjoint header witness on live networks.
+	if err := checkDisjointWitnesses(headerOrigins, headerSpec, "chainSpec", chainSpec); err != nil {
+		return err
+	}
+	return checkDisjointWitnesses(headerOrigins, headerSpec, "settleSpec", settleSpec)
+}
+
+func validateRegtestHeaderSpecs(netNorm string, parts []string) error {
 	for _, p := range parts {
-		var origin string
 		if strings.HasPrefix(p, "anchor:") {
-			var err error
-			origin, err = NormalizeSpecOrigin(p)
-			if err != nil {
+			if _, err := NormalizeSpecOrigin(p); err != nil {
 				return fmt.Errorf("chain: header source %q: %w", p, err)
 			}
-		} else {
-			hc, orig, err := ParseHeaderClient(netNorm, p, nil)
-			if err != nil {
-				return err
-			}
-			if hc.Kind == headers.Native {
-				return fmt.Errorf("%w: Native header source %q forbidden on %s", ErrCircularHeaderAnchor, p, netNorm)
-			}
-			origin = orig
+			continue
 		}
-		if headerOrigins[origin] {
-			return fmt.Errorf("%w: duplicate header witness origin %q in %q", ErrCircularHeaderAnchor, origin, headerSpec)
-		}
-		headerOrigins[origin] = true
-	}
-	if netNorm == "main" || netNorm == "testnet" {
-		if len(headerOrigins) < 2 {
-			return fmt.Errorf("%w: live network %q requires >=2 independent distinct-origin PoW header witnesses (got %d from %q)",
-				ErrCircularHeaderAnchor, netNorm, len(headerOrigins), headerSpec)
-		}
-
-		// Verify every proof/settler origin has at least one strictly disjoint header witness on live networks.
-		checkDisjoint := func(label, spec string) error {
-			for _, item := range splitSpecs(spec) {
-				orig, err := NormalizeSpecOrigin(item)
-				if err != nil {
-					continue
-				}
-				disjoint := 0
-				for hOrig := range headerOrigins {
-					if hOrig != orig {
-						disjoint++
-					}
-				}
-				if disjoint == 0 {
-					return fmt.Errorf("%w: %s origin %q has zero disjoint header witnesses in %q",
-						ErrCircularHeaderAnchor, label, orig, headerSpec)
-				}
-			}
-			return nil
-		}
-		if err := checkDisjoint("chainSpec", chainSpec); err != nil {
-			return err
-		}
-		if err := checkDisjoint("settleSpec", settleSpec); err != nil {
+		if _, _, err := ParseHeaderClient(netNorm, p, nil); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func collectLiveHeaderOrigins(netNorm, headerSpec string, parts []string) (map[string]bool, error) {
+	headerOrigins := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		origin, err := resolveLiveHeaderOrigin(netNorm, p)
+		if err != nil {
+			return nil, err
+		}
+		if headerOrigins[origin] {
+			return nil, fmt.Errorf("%w: duplicate header witness origin %q in %q", ErrCircularHeaderAnchor, origin, headerSpec)
+		}
+		headerOrigins[origin] = true
+	}
+	return headerOrigins, nil
+}
+
+func resolveLiveHeaderOrigin(netNorm, spec string) (string, error) {
+	if strings.HasPrefix(spec, "anchor:") {
+		origin, err := NormalizeSpecOrigin(spec)
+		if err != nil {
+			return "", fmt.Errorf("chain: header source %q: %w", spec, err)
+		}
+		return origin, nil
+	}
+	hc, origin, err := ParseHeaderClient(netNorm, spec, nil)
+	if err != nil {
+		return "", err
+	}
+	if hc.Kind == headers.Native {
+		return "", fmt.Errorf("%w: Native header source %q forbidden on %s", ErrCircularHeaderAnchor, spec, netNorm)
+	}
+	return origin, nil
+}
+
+func checkDisjointWitnesses(headerOrigins map[string]bool, headerSpec, label, spec string) error {
+	for _, item := range splitSpecs(spec) {
+		orig, err := NormalizeSpecOrigin(item)
+		if err != nil {
+			continue
+		}
+		if !hasDisjointOrigin(headerOrigins, orig) {
+			return fmt.Errorf("%w: %s origin %q has zero disjoint header witnesses in %q",
+				ErrCircularHeaderAnchor, label, orig, headerSpec)
+		}
+	}
+	return nil
+}
+
+func hasDisjointOrigin(headerOrigins map[string]bool, orig string) bool {
+	for hOrig := range headerOrigins {
+		if hOrig != orig {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeNetworkName(network string) string {

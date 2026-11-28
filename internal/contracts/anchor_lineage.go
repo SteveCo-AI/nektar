@@ -75,6 +75,53 @@ func recordAnchorHopVerified(prevID, nextID *chainhash.Hash) {
 // NektarAnchor.Rotate() spends occurred at batch n (e.g. tx_{n-1} -> tx_n -> rot1 -> ... -> rot_k),
 // nextBeef carries the intermediate same-batch anchor transactions; every intermediate hop is
 // independently verified through VerifyAnchorUTXOLineage + the post-Chronicle Bitcoin Script VM.
+func resolveAnchorParentTx(in0 *transaction.TransactionInput, prevID *chainhash.Hash, prevTx *transaction.Transaction, nextBeef *transaction.Beef) *transaction.Transaction {
+	switch {
+	case in0.SourceTXID.IsEqual(prevID):
+		return prevTx
+	case in0.SourceTransaction != nil && in0.SourceTransaction.TxID().IsEqual(in0.SourceTXID):
+		return in0.SourceTransaction
+	case nextBeef != nil:
+		return nextBeef.FindTransaction(in0.SourceTXID.String())
+	default:
+		return nil
+	}
+}
+
+func walkAnchorRotateLineage(prevTx, nextTx *transaction.Transaction, prevID, nextID *chainhash.Hash, nextBeef *transaction.Beef) error {
+	cur := nextTx
+	visited := make(map[string]bool, maxAnchorRotateHops)
+	for hop := 0; hop < maxAnchorRotateHops; hop++ {
+		curID := cur.TxID().String()
+		if visited[curID] {
+			return errors.New("contracts: cycle detected in anchor UTXO lineage")
+		}
+		visited[curID] = true
+
+		if len(cur.Inputs) == 0 || cur.Inputs[0] == nil || cur.Inputs[0].SourceTXID == nil {
+			return fmt.Errorf("contracts: anchor tx %s missing input 0", curID)
+		}
+		in0 := cur.Inputs[0]
+		if in0.SourceTxOutIndex != 0 {
+			return fmt.Errorf("contracts: anchor lineage broken: tx %s input 0 spends vout %d (must spend singleton vout 0)", curID, in0.SourceTxOutIndex)
+		}
+		parentTx := resolveAnchorParentTx(in0, prevID, prevTx, nextBeef)
+		if parentTx == nil {
+			return fmt.Errorf("contracts: anchor lineage broken: tx %s input 0 spends %s:0, expected %s:0 (missing ancestor in BEEF)",
+				curID, in0.SourceTXID.String(), prevID.String())
+		}
+		if err := VerifyAnchorUTXOLineage(parentTx, cur); err != nil {
+			return err
+		}
+		if parentTx.TxID().IsEqual(prevID) {
+			recordAnchorHopVerified(prevID, nextID)
+			return nil
+		}
+		cur = parentTx
+	}
+	return fmt.Errorf("contracts: anchor lineage broken: exceeded max %d rotate hops without reaching %s", maxAnchorRotateHops, prevID.String())
+}
+
 func VerifyAnchorUTXOLineageWithBEEF(prevTx, nextTx *transaction.Transaction, nextBeef *transaction.Beef) error {
 	if prevTx == nil || nextTx == nil {
 		return errors.New("contracts: VerifyAnchorUTXOLineageWithBEEF requires non-nil prevTx and nextTx")
@@ -111,46 +158,30 @@ func VerifyAnchorUTXOLineageWithBEEF(prevTx, nextTx *transaction.Transaction, ne
 		recordAnchorHopVerified(prevID, nextID)
 		return nil
 	}
-
 	// Walk backward across intermediate NektarAnchor.Rotate() hops carried inside nextBeef.
-	cur := nextTx
-	visited := make(map[string]bool, maxAnchorRotateHops)
-	for hop := 0; hop < maxAnchorRotateHops; hop++ {
-		curID := cur.TxID().String()
-		if visited[curID] {
-			return errors.New("contracts: cycle detected in anchor UTXO lineage")
-		}
-		visited[curID] = true
+	return walkAnchorRotateLineage(prevTx, nextTx, prevID, nextID, nextBeef)
+}
 
-		if len(cur.Inputs) == 0 || cur.Inputs[0] == nil || cur.Inputs[0].SourceTXID == nil {
-			return fmt.Errorf("contracts: anchor tx %s missing input 0", curID)
-		}
-		in0 := cur.Inputs[0]
-		if in0.SourceTxOutIndex != 0 {
-			return fmt.Errorf("contracts: anchor lineage broken: tx %s input 0 spends vout %d (must spend singleton vout 0)", curID, in0.SourceTxOutIndex)
-		}
-		var parentTx *transaction.Transaction
-		if in0.SourceTXID.IsEqual(prevID) {
-			parentTx = prevTx
-		} else if in0.SourceTransaction != nil && in0.SourceTransaction.TxID().IsEqual(in0.SourceTXID) {
-			parentTx = in0.SourceTransaction
-		} else if nextBeef != nil {
-			parentTx = nextBeef.FindTransaction(in0.SourceTXID.String())
-		}
-		if parentTx == nil {
-			return fmt.Errorf("contracts: anchor lineage broken: tx %s input 0 spends %s:0, expected %s:0 (missing ancestor in BEEF)",
-				curID, in0.SourceTXID.String(), prevID.String())
-		}
-		if err := VerifyAnchorUTXOLineage(parentTx, cur); err != nil {
-			return err
-		}
-		if parentTx.TxID().IsEqual(prevID) {
-			recordAnchorHopVerified(prevID, nextID)
-			return nil
-		}
-		cur = parentTx
+func mergePrevAnchorTransactions(b *transaction.Beef, prevBeef []byte) error {
+	prevB, _, _, pErr := guard.ParseBEEF(prevBeef, guard.DefaultBound)
+	if pErr != nil || prevB == nil {
+		return nil
 	}
-	return fmt.Errorf("contracts: anchor lineage broken: exceeded max %d rotate hops without reaching %s", maxAnchorRotateHops, prevID.String())
+	// Ensure headBeef (newBeef) always takes precedence over prevBeef (existingBeef) on reorg:
+	// only copy ancestor transactions from prevB that are not already present in headBeef.
+	for _, btx := range prevB.Transactions {
+		if btx == nil || btx.Transaction == nil {
+			continue
+		}
+		txidStr := btx.Transaction.TxID().String()
+		if b.FindTransaction(txidStr) != nil {
+			continue
+		}
+		if _, mErr := b.MergeTransaction(btx.Transaction); mErr != nil {
+			return fmt.Errorf("contracts: merge prev anchor lineage tx %s: %w", txidStr, mErr)
+		}
+	}
+	return nil
 }
 
 // MergeAnchorLineageBEEF embeds the transactions and BUMPs from prevBeef into headBeef as a valid
@@ -166,21 +197,8 @@ func MergeAnchorLineageBEEF(headBeef, prevBeef []byte, headTxID *chainhash.Hash)
 		return headBeef, fmt.Errorf("contracts: parse headBeef: %w", err)
 	}
 	if len(prevBeef) > 0 {
-		if prevB, _, _, pErr := guard.ParseBEEF(prevBeef, guard.DefaultBound); pErr == nil && prevB != nil {
-			// Ensure headBeef (newBeef) always takes precedence over prevBeef (existingBeef) on reorg:
-			// only copy ancestor transactions from prevB that are not already present in headBeef.
-			for _, btx := range prevB.Transactions {
-				if btx == nil || btx.Transaction == nil {
-					continue
-				}
-				txidStr := btx.Transaction.TxID().String()
-				if b.FindTransaction(txidStr) != nil {
-					continue
-				}
-				if _, mErr := b.MergeTransaction(btx.Transaction); mErr != nil {
-					return headBeef, fmt.Errorf("contracts: merge prev anchor lineage tx %s: %w", txidStr, mErr)
-				}
-			}
+		if err := mergePrevAnchorTransactions(b, prevBeef); err != nil {
+			return headBeef, err
 		}
 	}
 	if b.FindTransaction(headTxID.String()) == nil {

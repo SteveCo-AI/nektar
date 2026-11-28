@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 	"time"
@@ -106,7 +107,7 @@ CREATE TABLE IF NOT EXISTS deal_outcomes (
 	recorded_at INTEGER NOT NULL
 );
 `
-	_, err := tx.Exec(ddl)
+	_, err := tx.ExecContext(context.Background(), ddl)
 	return err
 }
 
@@ -117,7 +118,7 @@ func (d *DB) SaveReputationAttestation(r ReputationAttestationRow) error {
 	if r.CreatedAt == 0 {
 		r.CreatedAt = time.Now().Unix()
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT INTO reputation_attestations (
 			attest_hash, role, issuer_pub, subject_pub, ontology_id, deal_id, deal_receipt_hash,
 			token, evidence_hash, acc_bp, cons_bp, disp_bp, pred_bp, collab_bp, prov_bp, composite_bp, created_at
@@ -159,12 +160,12 @@ func (d *DB) ListReputationAttestations(ontologyID string, limit int) ([]Reputat
 	var err error
 	ont := strings.ToLower(strings.TrimSpace(ontologyID))
 	if ont != "" && ont != "global" {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT attest_hash, role, issuer_pub, subject_pub, ontology_id, deal_id, deal_receipt_hash,
 				token, evidence_hash, acc_bp, cons_bp, disp_bp, pred_bp, collab_bp, prov_bp, composite_bp, created_at
 			FROM reputation_attestations WHERE ontology_id = ? ORDER BY created_at DESC LIMIT ?`, ont, limit)
 	} else {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT attest_hash, role, issuer_pub, subject_pub, ontology_id, deal_id, deal_receipt_hash,
 				token, evidence_hash, acc_bp, cons_bp, disp_bp, pred_bp, collab_bp, prov_bp, composite_bp, created_at
 			FROM reputation_attestations ORDER BY created_at DESC LIMIT ?`, limit)
@@ -199,12 +200,12 @@ func (d *DB) UpsertReputation6DBatch(rows []Reputation6DRow) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(`
+	stmt, err := tx.PrepareContext(context.Background(), `
 		INSERT OR REPLACE INTO reputation_6d (
 			subject_pub, ontology_id, acc_bp, cons_bp, disp_bp, pred_bp, collab_bp, prov_bp,
 			eigentrust_bp, composite_bp, direct_deals, attest_count, updated_at
@@ -223,8 +224,7 @@ func (d *DB) UpsertReputation6DBatch(rows []Reputation6DRow) error {
 		if ont == "" {
 			ont = "global"
 		}
-		if _, err := stmt.Exec(
-			strings.ToLower(strings.TrimSpace(r.SubjectPub)), ont,
+		if _, err := stmt.ExecContext(context.Background(), strings.ToLower(strings.TrimSpace(r.SubjectPub)), ont,
 			r.AccBP, r.ConsBP, r.DispBP, r.PredBP, r.CollabBP, r.ProvBP,
 			r.EigenTrustBP, r.CompositeBP, r.DirectDeals, r.AttestCount, upd,
 		); err != nil {
@@ -243,7 +243,7 @@ func (d *DB) GetReputation6D(subjectPub, ontologyID string) (Reputation6DRow, er
 		ont = "global"
 	}
 	var r Reputation6DRow
-	err := rdb.QueryRow(`
+	err := rdb.QueryRowContext(context.Background(), `
 		SELECT subject_pub, ontology_id, acc_bp, cons_bp, disp_bp, pred_bp, collab_bp, prov_bp,
 			eigentrust_bp, composite_bp, direct_deals, attest_count, updated_at
 		FROM reputation_6d WHERE subject_pub = ? AND ontology_id = ?`,
@@ -265,12 +265,12 @@ func (d *DB) ListReputation6D(ontologyID string, limit int) ([]Reputation6DRow, 
 	var err error
 	ont := strings.ToLower(strings.TrimSpace(ontologyID))
 	if ont != "" {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT subject_pub, ontology_id, acc_bp, cons_bp, disp_bp, pred_bp, collab_bp, prov_bp,
 				eigentrust_bp, composite_bp, direct_deals, attest_count, updated_at
 			FROM reputation_6d WHERE ontology_id = ? ORDER BY composite_bp DESC, eigentrust_bp DESC LIMIT ?`, ont, limit)
 	} else {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT subject_pub, ontology_id, acc_bp, cons_bp, disp_bp, pred_bp, collab_bp, prov_bp,
 				eigentrust_bp, composite_bp, direct_deals, attest_count, updated_at
 			FROM reputation_6d ORDER BY composite_bp DESC, eigentrust_bp DESC LIMIT ?`, limit)
@@ -300,7 +300,7 @@ func (d *DB) RecordDealOutcome(row DealOutcomeRow) error {
 	if row.RecordedAt == 0 {
 		row.RecordedAt = time.Now().Unix()
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO deal_outcomes (deal_id, subject_pub, ontology_id, exit_code, note, recorded_at)
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		row.DealID, strings.ToLower(strings.TrimSpace(row.SubjectPub)),
@@ -316,7 +316,7 @@ func (d *DB) ListDealOutcomes(limit int) ([]DealOutcomeRow, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT deal_id, subject_pub, ontology_id, exit_code, note, recorded_at
 		FROM deal_outcomes ORDER BY recorded_at DESC LIMIT ?`, limit)
 	if err != nil {

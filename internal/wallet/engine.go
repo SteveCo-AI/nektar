@@ -47,9 +47,6 @@ func (chronicleScriptsVerifier) VerifyScripts(ctx context.Context, tx *transacti
 	if tx == nil {
 		return false, errors.New("nil transaction")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	for vin, input := range tx.Inputs {
 		sourceOutput := input.SourceTxOutput()
 		if sourceOutput == nil {
@@ -111,6 +108,115 @@ var _ sdkwallet.Interface = (*Engine)(nil)
 // Open initializes identity.json, pure-Go modernc.org/sqlite + GORM, go-wallet-toolbox StorageProvider
 // (with StrategyThroughput enabled), and *toolboxwallet.Wallet.
 func Open(cfg Config) (*Engine, error) {
+	return OpenContext(context.Background(), cfg)
+}
+
+// OpenContext is like Open but propagates ctx into initialization and fee probing.
+func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
+	cfg, prof := normalizeEngineConfig(cfg)
+
+	rootKey, err := LoadOrCreateIdentity(cfg.Dir)
+	if err != nil {
+		return nil, err
+	}
+	deriver := sdkwallet.NewCachedKeyDeriver(rootKey, 256)
+
+	// Derive Nektar's canonical BRC-43 static P2PKH funding key (identical to bcommon/bwallet).
+	fundKey, fundAddr, fundScript, err := deriveEngineFundKeys(deriver, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	var dbPath string
+	if cfg.Dir != "" && !cfg.InMemoryStore {
+		dbPath = filepath.Join(cfg.Dir, "wallet.sqlite")
+	}
+	sqlDB, readDB, gormDB, err := openPureGoGORM(dbPath, cfg.InMemoryStore || dbPath == "")
+	if err != nil {
+		return nil, err
+	}
+	closeDBs := func() {
+		if readDB != nil && readDB != sqlDB {
+			_ = readDB.Close()
+		}
+		if sqlDB != nil {
+			_ = sqlDB.Close()
+		}
+	}
+
+	txCache := newTxLRU(cfg.TxCacheSize)
+	svc := newBcommonServices(cfg, txCache)
+
+	chainNet := defs.NetworkTestnet
+	if cfg.Mainnet {
+		chainNet = defs.NetworkMainnet
+	}
+	feeSatPerKB := initialFeeRateSatPerKB(ctx, cfg.FeeSource)
+	utxoCfg := buildUTXOManagementConfig(prof, feeSatPerKB)
+	tbLogger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	provider, err := newToolboxProvider(chainNet, svc, gormDB, tbLogger, cfg, feeSatPerKB, utxoCfg)
+	if err != nil {
+		closeDBs()
+		return nil, fmt.Errorf("wallet: init go-wallet-toolbox storage provider: %w", err)
+	}
+
+	storageIDKey := hex.EncodeToString(rootKey.PubKey().Compressed())
+	if _, err := provider.Migrate(ctx, "nektar-sqlite", storageIDKey); err != nil {
+		provider.Stop(ctx)
+		closeDBs()
+		return nil, fmt.Errorf("wallet: migrate go-wallet-toolbox storage: %w", err)
+	}
+	tables := discoverAndIndexToolboxTables(ctx, sqlDB)
+
+	// Ensure user + baskets exist in storage right away so Balance/ListUTXOs work immediately on fresh DBs.
+	userResp, err := provider.FindOrInsertUser(ctx, storageIDKey)
+	if err != nil {
+		provider.Stop(ctx)
+		closeDBs()
+		return nil, fmt.Errorf("wallet: init toolbox user: %w", err)
+	}
+
+	tbWallet, err := toolboxwallet.New(
+		chainNet,
+		rootKey,
+		provider,
+		toolboxwallet.WithServices(svc),
+		toolboxwallet.WithLogger(tbLogger),
+		toolboxwallet.WithAutoKnownTxids(false), // always return complete self-contained AtomicBEEFs to counterparties
+	)
+	if err != nil {
+		provider.Stop(ctx)
+		closeDBs()
+		return nil, fmt.Errorf("wallet: init go-wallet-toolbox wallet: %w", err)
+	}
+
+	e := &Engine{
+		cfg:          cfg,
+		profile:      prof,
+		fuelDenom:    utxoCfg.Throughput.DenominationSatoshis,
+		fanoutMax:    utxoCfg.Throughput.FanoutOutputsPerTx,
+		rootKey:      rootKey,
+		keyDeriver:   deriver,
+		fundKey:      fundKey,
+		fundAddr:     fundAddr,
+		fundScript:   fundScript,
+		sqlDB:        sqlDB,
+		readDB:       readDB,
+		gormDB:       gormDB,
+		tables:       tables,
+		txCache:      txCache,
+		svc:          svc,
+		provider:     provider,
+		tb:           tbWallet,
+		userID:       userResp.User.UserID,
+		brc29Backoff: core.NewKeyBackoff[int64](16384, 30*time.Second, 15*time.Minute),
+	}
+	e.wireServices(ctx, cfg, prof)
+	return e, nil
+}
+
+func normalizeEngineConfig(cfg Config) (Config, FuelProfile) {
 	if cfg.Originator == "" {
 		cfg.Originator = "nektar"
 	}
@@ -139,63 +245,42 @@ func Open(cfg Config) (*Engine, error) {
 	if cfg.FuelProfile != nil {
 		prof = *cfg.FuelProfile
 	}
+	return cfg, prof
+}
 
-	rootKey, err := LoadOrCreateIdentity(cfg.Dir)
-	if err != nil {
-		return nil, err
-	}
-	deriver := sdkwallet.NewCachedKeyDeriver(rootKey, 256)
-
-	// Derive Nektar's canonical BRC-43 static P2PKH funding key (identical to bcommon/bwallet).
+func deriveEngineFundKeys(deriver *sdkwallet.CachedKeyDeriver, cfg Config) (*ec.PrivateKey, string, *script.Script, error) {
 	fundKey, err := deriver.DerivePrivateKey(
 		cfg.Profile.FundProtocol,
 		cfg.Profile.FundKeyID,
 		sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf},
 	)
 	if err != nil {
-		return nil, fmt.Errorf("wallet: derive BRC-43 fund key: %w", err)
+		return nil, "", nil, fmt.Errorf("wallet: derive BRC-43 fund key: %w", err)
 	}
 	fundAddrObj, err := script.NewAddressFromPublicKey(fundKey.PubKey(), cfg.Mainnet)
 	if err != nil {
-		return nil, fmt.Errorf("wallet: derive fund address: %w", err)
+		return nil, "", nil, fmt.Errorf("wallet: derive fund address: %w", err)
 	}
 	fundScript, err := p2pkh.Lock(fundAddrObj)
 	if err != nil {
-		return nil, fmt.Errorf("wallet: derive fund locking script: %w", err)
+		return nil, "", nil, fmt.Errorf("wallet: derive fund locking script: %w", err)
 	}
+	return fundKey, fundAddrObj.AddressString, fundScript, nil
+}
 
-	var dbPath string
-	if cfg.Dir != "" && !cfg.InMemoryStore {
-		dbPath = filepath.Join(cfg.Dir, "wallet.sqlite")
-	}
-	sqlDB, readDB, gormDB, err := openPureGoGORM(dbPath, cfg.InMemoryStore || dbPath == "")
-	if err != nil {
-		return nil, err
-	}
-	closeDBs := func() {
-		if readDB != nil && readDB != sqlDB {
-			_ = readDB.Close()
-		}
-		if sqlDB != nil {
-			_ = sqlDB.Close()
-		}
-	}
-
-	txCache := newTxLRU(cfg.TxCacheSize)
-	svc := newBcommonServices(cfg, txCache)
-
-	chainNet := defs.NetworkTestnet
-	if cfg.Mainnet {
-		chainNet = defs.NetworkMainnet
-	}
-
-	feeSatPerKB := initialFeeRateSatPerKB(cfg.FeeSource)
-	utxoCfg := buildUTXOManagementConfig(prof, feeSatPerKB)
+func newToolboxProvider(
+	chainNet defs.BSVNetwork,
+	svc *bcommonServices,
+	gormDB *gorm.DB,
+	tbLogger *slog.Logger,
+	cfg Config,
+	feeSatPerKB uint64,
+	utxoCfg defs.UTXOManagement,
+) (*storage.Provider, error) {
 	minAgeSec := uint64(cfg.ReservationTTL.Seconds())
 	if minAgeSec == 0 {
 		minAgeSec = 1
 	}
-
 	// Attach first-party BUMPs immediately on the first mined block (D6) so fuel stock, anchor proofs,
 	// and change UTXOs never stall for extra blocks; value-final SettleDepth is enforced separately at
 	// counterparty settlement seams (VerifyCounterpartyPaymentBEEF, ZeroConfWatch, Broker, Hub bounties).
@@ -203,9 +288,7 @@ func Open(cfg Config) (*Engine, error) {
 	if !cfg.InMemoryStore {
 		blocksDelay = 1
 	}
-
-	tbLogger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
-	provider, err := storage.NewGORMProvider(
+	return storage.NewGORMProvider(
 		chainNet,
 		svc,
 		storage.WithGORM(gormDB),
@@ -228,78 +311,24 @@ func Open(cfg Config) (*Engine, error) {
 			CheckNoSendPeriodHours: 24,
 		}),
 	)
-	if err != nil {
-		closeDBs()
-		return nil, fmt.Errorf("wallet: init go-wallet-toolbox storage provider: %w", err)
-	}
+}
 
-	initCtx := context.Background()
-	storageIDKey := hex.EncodeToString(rootKey.PubKey().Compressed())
-	if _, err := provider.Migrate(initCtx, "nektar-sqlite", storageIDKey); err != nil {
-		provider.Stop(initCtx)
-		closeDBs()
-		return nil, fmt.Errorf("wallet: migrate go-wallet-toolbox storage: %w", err)
-	}
-	tables := discoverAndIndexToolboxTables(sqlDB)
-
-	// Ensure user + baskets exist in storage right away so Balance/ListUTXOs work immediately on fresh DBs.
-	userResp, err := provider.FindOrInsertUser(initCtx, storageIDKey)
-	if err != nil {
-		provider.Stop(initCtx)
-		closeDBs()
-		return nil, fmt.Errorf("wallet: init toolbox user: %w", err)
-	}
-
-	tbWallet, err := toolboxwallet.New(
-		chainNet,
-		rootKey,
-		provider,
-		toolboxwallet.WithServices(svc),
-		toolboxwallet.WithLogger(tbLogger),
-		toolboxwallet.WithAutoKnownTxids(false), // always return complete self-contained AtomicBEEFs to counterparties
-	)
-	if err != nil {
-		provider.Stop(initCtx)
-		closeDBs()
-		return nil, fmt.Errorf("wallet: init go-wallet-toolbox wallet: %w", err)
-	}
-
-	e := &Engine{
-		cfg:          cfg,
-		profile:      prof,
-		fuelDenom:    utxoCfg.Throughput.DenominationSatoshis,
-		fanoutMax:    utxoCfg.Throughput.FanoutOutputsPerTx,
-		rootKey:      rootKey,
-		keyDeriver:   deriver,
-		fundKey:      fundKey,
-		fundAddr:     fundAddrObj.AddressString,
-		fundScript:   fundScript,
-		sqlDB:        sqlDB,
-		readDB:       readDB,
-		gormDB:       gormDB,
-		tables:       tables,
-		txCache:      txCache,
-		svc:          svc,
-		provider:     provider,
-		tb:           tbWallet,
-		userID:       userResp.User.UserID,
-		brc29Backoff: core.NewKeyBackoff[int64](16384, 30*time.Second, 15*time.Minute),
-	}
+func (e *Engine) wireServices(ctx context.Context, cfg Config, prof FuelProfile) {
 	e.signer = &bwallet.Signer{
 		Interface:  e,
-		Identity:   rootKey.PubKey(),
+		Identity:   e.rootKey.PubKey(),
 		Originator: cfg.Originator,
 		Mainnet:    cfg.Mainnet,
 		Profile:    cfg.Profile,
 	}
 	e.fuel = newFuelKeeper(e)
 	e.monitor = newMonitor(e)
-	svc.ownedOutputSum = e.ownedOutputSumForTx
-	svc.isIncomingTx = e.isIncomingTx
-	svc.loadTxFromDB = e.loadTxFromKnownTxs
-	svc.loadBeefFromDB = e.loadBeefFromStorage
-	svc.logf = e.logf
-	svc.onAsyncBroadcastFailure = func(txid string) {
+	e.svc.ownedOutputSum = e.ownedOutputSumForTx
+	e.svc.isIncomingTx = e.isIncomingTx
+	e.svc.loadTxFromDB = e.loadTxFromKnownTxs
+	e.svc.loadBeefFromDB = e.loadBeefFromStorage
+	e.svc.logf = e.logf
+	e.svc.onAsyncBroadcastFailure = func(txid string) {
 		if mErr := e.MarkSubmissionUnknown(context.Background(), txid); mErr != nil {
 			e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
 		}
@@ -307,44 +336,47 @@ func Open(cfg Config) (*Engine, error) {
 
 	// Reclaim any orphaned NoSend transactions left behind by a previous process crash.
 	if !cfg.InMemoryStore {
-		if n, rErr := e.ReconcileOrphanedNoSend(initCtx); rErr == nil && n > 0 {
+		if n, rErr := e.ReconcileOrphanedNoSend(ctx); rErr == nil && n > 0 {
 			e.logf("wallet: reclaimed %d orphaned NoSend transaction(s) on boot", n)
 		}
 	}
 
-	// Initialize pure-Go Pebble WAL 64-shard FastLanePool when requested or in throughput profile.
-	if cfg.FastStore != nil || cfg.EnableFastLane || os.Getenv("NEKTAR_FAST_WALLET") == "1" || prof.Name == "throughput" {
-		fs := cfg.FastStore
-		ownsFS := false
-		if fs == nil {
-			var fsDir string
-			if cfg.Dir != "" && !cfg.InMemoryStore {
-				fsDir = filepath.Join(cfg.Dir, "fastlane.pebble")
-			}
-			if opened, fErr := faststore.Open(faststore.Options{
-				Dir:        fsDir,
-				InMemory:   cfg.InMemoryStore || fsDir == "",
-				SyncWrites: !cfg.InMemoryStore,
-			}); fErr == nil {
-				fs = opened
-				ownsFS = true
-			}
-		}
-		if fs != nil {
-			e.fastLane = newFastLanePool(e, fs, ownsFS)
-		}
-	}
+	e.initFastLane(cfg, prof)
 
 	// Migrate legacy bcommon/bwallet wallet.json or nektar-pool.json into go-wallet-toolbox once.
 	if cfg.Dir != "" && !cfg.InMemoryStore {
-		if n, mErr := e.migrateLegacyPool(initCtx, cfg.Dir, cfg.Profile.LegacyPoolFile); mErr != nil {
+		if n, mErr := e.migrateLegacyPool(ctx, cfg.Dir, cfg.Profile.LegacyPoolFile); mErr != nil {
 			e.logf("wallet: legacy pool migration warning: %v", mErr)
 		} else if n > 0 {
 			e.logf("wallet: migrated %d UTXOs from legacy pool into go-wallet-toolbox", n)
 		}
 	}
+}
 
-	return e, nil
+func (e *Engine) initFastLane(cfg Config, prof FuelProfile) {
+	// Initialize pure-Go Pebble WAL 64-shard FastLanePool when requested or in throughput profile.
+	if cfg.FastStore == nil && !cfg.EnableFastLane && os.Getenv("NEKTAR_FAST_WALLET") != "1" && prof.Name != "throughput" {
+		return
+	}
+	fs := cfg.FastStore
+	ownsFS := false
+	if fs == nil {
+		var fsDir string
+		if cfg.Dir != "" && !cfg.InMemoryStore {
+			fsDir = filepath.Join(cfg.Dir, "fastlane.pebble")
+		}
+		if opened, fErr := faststore.Open(faststore.Options{
+			Dir:        fsDir,
+			InMemory:   cfg.InMemoryStore || fsDir == "",
+			SyncWrites: !cfg.InMemoryStore,
+		}); fErr == nil {
+			fs = opened
+			ownsFS = true
+		}
+	}
+	if fs != nil {
+		e.fastLane = newFastLanePool(e, fs, ownsFS)
+	}
 }
 
 // MarketSigner returns a MarketSigner backed by this Engine's BRC-100 root identity key
@@ -357,13 +389,13 @@ func (e *Engine) MarketSigner() *MarketSigner {
 	return NewMarketSigner(e.rootKey)
 }
 
-func initialFeeRateSatPerKB(src feepolicy.Source) uint64 {
+func initialFeeRateSatPerKB(ctx context.Context, src feepolicy.Source) uint64 {
 	if src == nil {
 		return 100
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	fCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	f, err := src.Fees(ctx)
+	f, err := src.Fees(fCtx)
 	if err == nil && !f.Rate.IsZero() && f.Rate.Bytes > 0 {
 		rate := (f.Rate.Sats*1000 + f.Rate.Bytes - 1) / f.Rate.Bytes
 		if rate >= 1 {
@@ -438,6 +470,11 @@ func (e *Engine) StartBackground(ctx context.Context) {
 
 // Close stops background workers, drains go-wallet-toolbox's storage provider, and closes SQLite.
 func (e *Engine) Close() error {
+	return e.CloseContext(context.Background())
+}
+
+// CloseContext is like Close but propagates ctx into shutdown cleanup.
+func (e *Engine) CloseContext(ctx context.Context) error {
 	e.closeMu.Lock()
 	if e.closed {
 		e.closeMu.Unlock()
@@ -452,7 +489,7 @@ func (e *Engine) Close() error {
 	}
 	e.bgWG.Wait()
 
-	stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	stopCtx, stopCancel := context.WithTimeout(ctx, 3*time.Second)
 	defer stopCancel()
 	if e.tb != nil {
 		e.tb.Close()
@@ -468,7 +505,7 @@ func (e *Engine) Close() error {
 	}
 	if e.sqlDB != nil {
 		// Reclaim WAL pages cleanly on shutdown so wallet.sqlite-wal never lingers bloated on disk.
-		_, _ = e.sqlDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		_, _ = e.sqlDB.ExecContext(stopCtx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 		err := e.sqlDB.Close()
 		zeroECKey(e.rootKey)
 		zeroECKey(e.fundKey)

@@ -55,9 +55,6 @@ func isLoopbackTCPReachable(ctx context.Context, wireURL string, timeout time.Du
 	if timeout <= 0 {
 		timeout = 250 * time.Millisecond
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	dialer := &net.Dialer{Timeout: timeout}
 	conn, dErr := dialer.DialContext(ctx, "tcp", hostPort)
 	if dErr != nil {
@@ -134,6 +131,80 @@ type DesktopSweepResult struct {
 	Internalized    int      `json:"internalized"`
 }
 
+type desktopBRC29Target struct {
+	prefixRaw  [16]byte
+	suffixRaw  [16]byte
+	prefixB64  string
+	suffixB64  string
+	lockScript *script.Script
+}
+
+func deriveDesktopBRC29Target(ctx context.Context, desktop sdkwallet.Interface, target *Engine) (*desktopBRC29Target, error) {
+	var out desktopBRC29Target
+	if _, err := rand.Read(out.prefixRaw[:]); err != nil {
+		return nil, fmt.Errorf("wallet desktop bridge: crypto/rand failed: %w", err)
+	}
+	if _, err := rand.Read(out.suffixRaw[:]); err != nil {
+		return nil, fmt.Errorf("wallet desktop bridge: crypto/rand failed: %w", err)
+	}
+	out.prefixB64 = base64.StdEncoding.EncodeToString(out.prefixRaw[:])
+	out.suffixB64 = base64.StdEncoding.EncodeToString(out.suffixRaw[:])
+
+	forSelf := false
+	pubRes, err := desktop.GetPublicKey(ctx, sdkwallet.GetPublicKeyArgs{
+		EncryptionArgs: sdkwallet.EncryptionArgs{
+			ProtocolID: bwallet.PaymentProtocol,
+			KeyID:      bwallet.PaymentKeyID(out.prefixB64, out.suffixB64),
+			Counterparty: sdkwallet.Counterparty{
+				Type:         sdkwallet.CounterpartyTypeOther,
+				Counterparty: target.IdentityKey(),
+			},
+		},
+		ForSelf: &forSelf,
+	}, target.cfg.Originator)
+	if err != nil {
+		return nil, fmt.Errorf("wallet desktop bridge: derive BRC-29 payment key: %w", err)
+	}
+	if pubRes == nil || pubRes.PublicKey == nil {
+		return nil, errors.New("wallet desktop bridge: derive BRC-29 payment key: empty public key")
+	}
+	addr, err := script.NewAddressFromPublicKey(pubRes.PublicKey, target.cfg.Mainnet)
+	if err != nil {
+		return nil, err
+	}
+	lockScript, err := p2pkh.Lock(addr)
+	if err != nil {
+		return nil, err
+	}
+	out.lockScript = lockScript
+	return &out, nil
+}
+
+func locateBRC29Output(ctx context.Context, target *Engine, pendingID int64, txidStr string, beef []byte, lockScript *script.Script, amountSats uint64) (uint32, error) {
+	_, parsedTx, _, pErr := guard.ParseBEEF(beef, guard.DefaultBound)
+	if pErr != nil {
+		if uErr := target.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, 0, beef, amountSats); uErr != nil {
+			target.logf("wallet desktop bridge: persist unparsed BEEF %s (pending %d): %v", txidStr, pendingID, uErr)
+		}
+		return 0, fmt.Errorf("wallet desktop bridge: parse desktop AtomicBEEF for %s: %w", txidStr, pErr)
+	}
+	if parsedTx == nil {
+		if uErr := target.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, 0, beef, amountSats); uErr != nil {
+			target.logf("wallet desktop bridge: persist unparsed BEEF %s (pending %d): %v", txidStr, pendingID, uErr)
+		}
+		return 0, fmt.Errorf("wallet desktop bridge: parse desktop AtomicBEEF for %s: nil transaction", txidStr)
+	}
+	for idx, o := range parsedTx.Outputs {
+		if o.LockingScript != nil && string(*o.LockingScript) == string(*lockScript) && o.Satoshis == amountSats {
+			return uint32(idx), nil
+		}
+	}
+	if uErr := target.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, 0, beef, amountSats); uErr != nil {
+		target.logf("wallet desktop bridge: persist unmatched BEEF %s (pending %d): %v", txidStr, pendingID, uErr)
+	}
+	return 0, fmt.Errorf("wallet desktop bridge: broadcast tx %s missing expected BRC-29 output script", txidStr)
+}
+
 // FundFromWireWallet dials a local BRC-100 wallet (BSV Desktop / Metanet Desktop / external go-wallet-toolbox)
 // over loopback binary wire, requests one BRC-29 payment output to target's identity key, and immediately
 // internalizes the resulting AtomicBEEF into target so the balance is verified and spendable on arrival.
@@ -166,36 +237,7 @@ func FundFromWireWallet(ctx context.Context, wireURL string, amountSats uint64, 
 	desktopHex := hex.EncodeToString(desktopID.Compressed())
 
 	// Generate fresh BRC-29 derivation nonce pair and ask desktop wallet to derive recipient's payment pubkey.
-	var prefixRaw, suffixRaw [16]byte
-	if _, err := rand.Read(prefixRaw[:]); err != nil {
-		return nil, fmt.Errorf("wallet desktop bridge: crypto/rand failed: %w", err)
-	}
-	if _, err := rand.Read(suffixRaw[:]); err != nil {
-		return nil, fmt.Errorf("wallet desktop bridge: crypto/rand failed: %w", err)
-	}
-	prefixB64 := base64.StdEncoding.EncodeToString(prefixRaw[:])
-	suffixB64 := base64.StdEncoding.EncodeToString(suffixRaw[:])
-
-	forSelf := false
-	pubRes, err := desktop.GetPublicKey(ctx, sdkwallet.GetPublicKeyArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID: bwallet.PaymentProtocol,
-			KeyID:      bwallet.PaymentKeyID(prefixB64, suffixB64),
-			Counterparty: sdkwallet.Counterparty{
-				Type:         sdkwallet.CounterpartyTypeOther,
-				Counterparty: target.IdentityKey(),
-			},
-		},
-		ForSelf: &forSelf,
-	}, target.cfg.Originator)
-	if err != nil || pubRes == nil || pubRes.PublicKey == nil {
-		return nil, fmt.Errorf("wallet desktop bridge: derive BRC-29 payment key: %w", err)
-	}
-	addr, err := script.NewAddressFromPublicKey(pubRes.PublicKey, target.cfg.Mainnet)
-	if err != nil {
-		return nil, err
-	}
-	lockScript, err := p2pkh.Lock(addr)
+	brc29, err := deriveDesktopBRC29Target(ctx, desktop, target)
 	if err != nil {
 		return nil, err
 	}
@@ -206,9 +248,9 @@ func FundFromWireWallet(ctx context.Context, wireURL string, amountSats uint64, 
 		Direction:        "fund",
 		WireURL:          wireURL,
 		CounterpartyPub:  desktopHex,
-		DerivationPrefix: prefixB64,
-		DerivationSuffix: suffixB64,
-		LockingScriptHex: hex.EncodeToString(*lockScript),
+		DerivationPrefix: brc29.prefixB64,
+		DerivationSuffix: brc29.suffixB64,
+		LockingScriptHex: hex.EncodeToString(*brc29.lockScript),
 		Satoshis:         amountSats,
 	})
 	if err != nil {
@@ -223,7 +265,7 @@ func FundFromWireWallet(ctx context.Context, wireURL string, amountSats uint64, 
 		Description: fundMeta.Description,
 		Labels:      fundMeta.Labels,
 		Outputs: []sdkwallet.CreateActionOutput{{
-			LockingScript:     *lockScript,
+			LockingScript:     *brc29.lockScript,
 			Satoshis:          amountSats,
 			OutputDescription: ActionFundAgentWalletOutput(amountSats).Description,
 		}},
@@ -251,27 +293,9 @@ func FundFromWireWallet(ctx context.Context, wireURL string, amountSats uint64, 
 	}
 
 	// Locate exact output index matching our derived locking script (fail closed on parse/match failure; never default outIdx=0).
-	_, parsedTx, _, pErr := guard.ParseBEEF(actRes.Tx, guard.DefaultBound)
-	if pErr != nil || parsedTx == nil {
-		if uErr := target.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, 0, actRes.Tx, amountSats); uErr != nil {
-			target.logf("wallet desktop bridge: persist unparsed BEEF %s (pending %d): %v", txidStr, pendingID, uErr)
-		}
-		return nil, fmt.Errorf("wallet desktop bridge: parse desktop AtomicBEEF for %s: %v", txidStr, pErr)
-	}
-	var outIdx uint32
-	matched := false
-	for idx, o := range parsedTx.Outputs {
-		if o.LockingScript != nil && string(*o.LockingScript) == string(*lockScript) && o.Satoshis == amountSats {
-			outIdx = uint32(idx)
-			matched = true
-			break
-		}
-	}
-	if !matched {
-		if uErr := target.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, 0, actRes.Tx, amountSats); uErr != nil {
-			target.logf("wallet desktop bridge: persist unmatched BEEF %s (pending %d): %v", txidStr, pendingID, uErr)
-		}
-		return nil, fmt.Errorf("wallet desktop bridge: broadcast tx %s missing expected BRC-29 output script", txidStr)
+	outIdx, err := locateBRC29Output(ctx, target, pendingID, txidStr, actRes.Tx, brc29.lockScript, amountSats)
+	if err != nil {
+		return nil, err
 	}
 	if uErr := target.UpdatePendingBRC29Tx(ctx, pendingID, txidStr, outIdx, actRes.Tx, amountSats); uErr != nil {
 		target.logf("wallet desktop bridge: update pending BRC-29 %d (%s): %v", pendingID, txidStr, uErr)
@@ -286,8 +310,8 @@ func FundFromWireWallet(ctx context.Context, wireURL string, amountSats uint64, 
 			OutputIndex: outIdx,
 			Protocol:    sdkwallet.InternalizeProtocolWalletPayment,
 			PaymentRemittance: &sdkwallet.Payment{
-				DerivationPrefix:  prefixRaw[:],
-				DerivationSuffix:  suffixRaw[:],
+				DerivationPrefix:  brc29.prefixRaw[:],
+				DerivationSuffix:  brc29.suffixRaw[:],
 				SenderIdentityKey: desktopID,
 			},
 		}},
@@ -308,8 +332,8 @@ func FundFromWireWallet(ctx context.Context, wireURL string, amountSats uint64, 
 		Satoshis:         amountSats,
 		DesktopIdentity:  desktopHex,
 		NektarIdentity:   target.IdentityPubHex(),
-		DerivationPrefix: prefixB64,
-		DerivationSuffix: suffixB64,
+		DerivationPrefix: brc29.prefixB64,
+		DerivationSuffix: brc29.suffixB64,
 		Internalized:     true,
 	}, nil
 }

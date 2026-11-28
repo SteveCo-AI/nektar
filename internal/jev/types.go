@@ -152,34 +152,38 @@ func (r *Response) Clone() *Response {
 	if r.Answers != nil {
 		cp.Answers = make(map[string]Answer, len(r.Answers))
 		for k, a := range r.Answers {
-			ac := a
-			if a.Noul != nil {
-				v := *a.Noul
-				ac.Noul = &v
-			}
-			if a.Probability != nil {
-				v := *a.Probability
-				ac.Probability = &v
-			}
-			if a.Score != nil {
-				v := *a.Score
-				ac.Score = &v
-			}
-			if a.Confidence != nil {
-				v := *a.Confidence
-				ac.Confidence = &v
-			}
-			if a.Probabilities != nil {
-				pm := make(ProbabilityMap, len(a.Probabilities))
-				for pk, pv := range a.Probabilities {
-					pm[pk] = pv
-				}
-				ac.Probabilities = pm
-			}
-			cp.Answers[k] = ac
+			cp.Answers[k] = cloneAnswer(a)
 		}
 	}
 	return &cp
+}
+
+func cloneAnswer(a Answer) Answer {
+	ac := a
+	if a.Noul != nil {
+		v := *a.Noul
+		ac.Noul = &v
+	}
+	if a.Probability != nil {
+		v := *a.Probability
+		ac.Probability = &v
+	}
+	if a.Score != nil {
+		v := *a.Score
+		ac.Score = &v
+	}
+	if a.Confidence != nil {
+		v := *a.Confidence
+		ac.Confidence = &v
+	}
+	if a.Probabilities != nil {
+		pm := make(ProbabilityMap, len(a.Probabilities))
+		for pk, pv := range a.Probabilities {
+			pm[pk] = pv
+		}
+		ac.Probabilities = pm
+	}
+	return ac
 }
 
 // Evaluator evaluates a System One request against Jev AI (or a test double).
@@ -214,46 +218,63 @@ func ValidateResponse(req Request, resp *Response) error {
 		if !ok {
 			return fmt.Errorf("jev: missing answer for question %q", qk)
 		}
-		if ans.Type != "" && ans.Type != q.Type {
-			return fmt.Errorf("jev: question %q type mismatch: want %q got %q", qk, q.Type, ans.Type)
+		if err := validateAnswer(qk, q, ans); err != nil {
+			return err
 		}
-		switch q.Type {
-		case TypeNoul:
-			if _, ok := ans.NoulProb(); !ok {
-				return fmt.Errorf("jev: question %q invalid or missing noul probability", qk)
-			}
-		case TypeChoice:
-			if ans.Choice == "" {
-				return fmt.Errorf("jev: question %q empty choice", qk)
-			}
-			if opts, ok := q.Criteria.(map[string]string); ok && len(opts) > 0 {
-				if _, valid := opts[ans.Choice]; !valid {
-					return fmt.Errorf("jev: question %q out-of-set choice %q", qk, ans.Choice)
-				}
-			}
-			if ans.Confidence != nil {
-				if _, ok := ans.ConfidenceValue(); !ok {
-					return fmt.Errorf("jev: question %q invalid confidence", qk)
-				}
-			}
-		case TypeScore:
-			sc, ok := ans.ScoreValue()
-			if !ok {
-				return fmt.Errorf("jev: question %q invalid or missing score", qk)
-			}
-			if levels, ok := q.Criteria.([]string); ok && len(levels) >= 2 {
-				maxLevel := float64(len(levels) - 1)
-				if sc < -1e-6 || sc > maxLevel+1e-6 {
-					return fmt.Errorf("jev: question %q score %v outside [0, %v]", qk, sc, maxLevel)
-				}
-			}
-			if ans.Confidence != nil {
-				if _, ok := ans.ConfidenceValue(); !ok {
-					return fmt.Errorf("jev: question %q invalid confidence", qk)
-				}
-			}
-		default:
-			return fmt.Errorf("jev: unsupported question type %q", q.Type)
+	}
+	return nil
+}
+
+func validateAnswer(qk string, q Question, ans Answer) error {
+	if ans.Type != "" && ans.Type != q.Type {
+		return fmt.Errorf("jev: question %q type mismatch: want %q got %q", qk, q.Type, ans.Type)
+	}
+	switch q.Type {
+	case TypeNoul:
+		if _, ok := ans.NoulProb(); !ok {
+			return fmt.Errorf("jev: question %q invalid or missing noul probability", qk)
+		}
+		return nil
+	case TypeChoice:
+		return validateChoiceAnswer(qk, q, ans)
+	case TypeScore:
+		return validateScoreAnswer(qk, q, ans)
+	default:
+		return fmt.Errorf("jev: unsupported question type %q", q.Type)
+	}
+}
+
+func validateChoiceAnswer(qk string, q Question, ans Answer) error {
+	if ans.Choice == "" {
+		return fmt.Errorf("jev: question %q empty choice", qk)
+	}
+	if opts, ok := q.Criteria.(map[string]string); ok && len(opts) > 0 {
+		if _, valid := opts[ans.Choice]; !valid {
+			return fmt.Errorf("jev: question %q out-of-set choice %q", qk, ans.Choice)
+		}
+	}
+	if ans.Confidence != nil {
+		if _, ok := ans.ConfidenceValue(); !ok {
+			return fmt.Errorf("jev: question %q invalid confidence", qk)
+		}
+	}
+	return nil
+}
+
+func validateScoreAnswer(qk string, q Question, ans Answer) error {
+	sc, ok := ans.ScoreValue()
+	if !ok {
+		return fmt.Errorf("jev: question %q invalid or missing score", qk)
+	}
+	if levels, ok := q.Criteria.([]string); ok && len(levels) >= 2 {
+		maxLevel := float64(len(levels) - 1)
+		if sc < -1e-6 || sc > maxLevel+1e-6 {
+			return fmt.Errorf("jev: question %q score %v outside [0, %v]", qk, sc, maxLevel)
+		}
+	}
+	if ans.Confidence != nil {
+		if _, ok := ans.ConfidenceValue(); !ok {
+			return fmt.Errorf("jev: question %q invalid confidence", qk)
 		}
 	}
 	return nil

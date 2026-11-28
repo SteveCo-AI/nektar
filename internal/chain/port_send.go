@@ -35,7 +35,8 @@ func (p *Port) Send(ctx context.Context, args nwallet.SendArgs) (*nwallet.SendRe
 	}
 	var lockScript *script.Script
 	var err error
-	if args.ToAddress != "" {
+	switch {
+	case args.ToAddress != "":
 		addr, aErr := script.NewAddressFromString(strings.TrimSpace(args.ToAddress))
 		if aErr != nil {
 			return nil, fmt.Errorf("chain: invalid address %q: %w", args.ToAddress, aErr)
@@ -44,7 +45,7 @@ func (p *Port) Send(ctx context.Context, args nwallet.SendArgs) (*nwallet.SendRe
 		if err != nil {
 			return nil, err
 		}
-	} else if args.ToIdentityKey != "" {
+	case args.ToIdentityKey != "":
 		preB64, sufB64 := randomBRC29Nonce()
 		if s := strings.TrimSpace(args.DerivationPrefix); s != "" {
 			preB64 = s
@@ -78,7 +79,7 @@ func (p *Port) Send(ctx context.Context, args nwallet.SendArgs) (*nwallet.SendRe
 		res.DerivationSuffix = sufB64
 		res.SenderIdentityKey = p.IdentityPubHex()
 		return res, nil
-	} else {
+	default:
 		return nil, errors.New("chain: toAddress or toIdentityKey required")
 	}
 	return p.clientCreateActionWithLabels(ctx, []*transaction.TransactionOutput{{Satoshis: args.Satoshis, LockingScript: lockScript}}, args.Description, args.Labels, args.OverrideGuard)
@@ -207,27 +208,8 @@ func (p *Port) rememberClientTxBytes(txid string, rawBEEF []byte, tx *transactio
 		return nil
 	}
 	// Persist durably under dataDir/client-txs so RAM eviction never breaks Broadcast idempotency or Port.Tx.
-	if p.clientTxDir != "" && len(txid) == 64 {
-		if err := os.MkdirAll(p.clientTxDir, 0o700); err != nil {
-			return fmt.Errorf("chain: mkdir client-txs %s: %w", p.clientTxDir, err)
-		}
-		path := filepath.Join(p.clientTxDir, txid+".beef")
-		payload := rawBEEF
-		if len(payload) == 0 && tx != nil {
-			if b, err := tx.AtomicBEEF(false); err == nil && len(b) > 0 {
-				payload = b
-			}
-		}
-		if len(payload) > 0 {
-			if err := os.WriteFile(path, payload, 0o600); err != nil {
-				return fmt.Errorf("chain: write client tx %s: %w", path, err)
-			}
-		} else {
-			sentPath := filepath.Join(p.clientTxDir, txid+".sent")
-			if err := os.WriteFile(sentPath, []byte(txid), 0o600); err != nil {
-				return fmt.Errorf("chain: write client tx marker %s: %w", sentPath, err)
-			}
-		}
+	if err := p.persistClientTxFile(txid, rawBEEF, tx); err != nil {
+		return err
 	}
 	if tx == nil {
 		return nil
@@ -243,6 +225,33 @@ func (p *Port) rememberClientTxBytes(txid string, rawBEEF []byte, tx *transactio
 		}
 	}
 	p.clientBuilt[txid] = tx
+	return nil
+}
+
+func (p *Port) persistClientTxFile(txid string, rawBEEF []byte, tx *transaction.Transaction) error {
+	if p.clientTxDir == "" || len(txid) != 64 {
+		return nil
+	}
+	if err := os.MkdirAll(p.clientTxDir, 0o700); err != nil {
+		return fmt.Errorf("chain: mkdir client-txs %s: %w", p.clientTxDir, err)
+	}
+	payload := rawBEEF
+	if len(payload) == 0 && tx != nil {
+		if b, err := tx.AtomicBEEF(false); err == nil && len(b) > 0 {
+			payload = b
+		}
+	}
+	if len(payload) > 0 {
+		path := filepath.Join(p.clientTxDir, txid+".beef")
+		if err := os.WriteFile(path, payload, 0o600); err != nil {
+			return fmt.Errorf("chain: write client tx %s: %w", path, err)
+		}
+		return nil
+	}
+	sentPath := filepath.Join(p.clientTxDir, txid+".sent")
+	if err := os.WriteFile(sentPath, []byte(txid), 0o600); err != nil {
+		return fmt.Errorf("chain: write client tx marker %s: %w", sentPath, err)
+	}
 	return nil
 }
 

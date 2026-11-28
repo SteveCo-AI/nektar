@@ -186,50 +186,59 @@ func (m *CarrierTreeManager) OnTxMined(txid string, height uint32, mp *transacti
 	if m == nil || txid == "" || mp == nil {
 		return
 	}
-	if m.port != nil && m.port.Tracker() != nil {
-		txHash, err := chainhash.NewHashFromHex(txid)
-		if err != nil {
-			return
-		}
-		root, err := mp.ComputeRoot(txHash)
-		if err != nil || root == nil {
-			return
-		}
-		ok, err := m.port.Tracker().IsValidRootForHeight(context.Background(), root, height)
-		if err != nil || !ok {
-			return
-		}
+	if !m.verifyMinedMerklePath(txid, height, mp) {
+		return
 	}
 	for i := 0; i < carrierTreeStripeCount; i++ {
 		st := &m.stripes[i]
 		st.mu.Lock()
-		changed := false
-		for _, rec := range allStripeTreesLocked(st) {
-			if rec == nil || rec.TxID != txid {
-				continue
-			}
-			raw, err := hex.DecodeString(rec.BEEFHex)
-			if err != nil {
-				continue
-			}
-			_, tx, _, err := guard.ParseBEEF(raw, guard.DefaultBound)
-			if err != nil || tx == nil {
-				continue
-			}
-			tx.MerklePath = mp
-			upgraded, err := tx.AtomicBEEF(false)
-			if err != nil {
-				continue
-			}
-			rec.BEEFHex = hex.EncodeToString(upgraded)
-			rec.Mined = true
-			changed = true
-		}
-		if changed {
+		if attachBUMPToStripeLocked(st, txid, mp) {
 			m.saveStripeLocked(st)
 		}
 		st.mu.Unlock()
 	}
+}
+
+func (m *CarrierTreeManager) verifyMinedMerklePath(txid string, height uint32, mp *transaction.MerklePath) bool {
+	if m.port == nil || m.port.Tracker() == nil {
+		return true
+	}
+	txHash, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return false
+	}
+	root, err := mp.ComputeRoot(txHash)
+	if err != nil || root == nil {
+		return false
+	}
+	ok, err := m.port.Tracker().IsValidRootForHeight(context.Background(), root, height)
+	return err == nil && ok
+}
+
+func attachBUMPToStripeLocked(st *carrierTreeStripe, txid string, mp *transaction.MerklePath) bool {
+	changed := false
+	for _, rec := range allStripeTreesLocked(st) {
+		if rec == nil || rec.TxID != txid {
+			continue
+		}
+		raw, err := hex.DecodeString(rec.BEEFHex)
+		if err != nil {
+			continue
+		}
+		_, tx, _, err := guard.ParseBEEF(raw, guard.DefaultBound)
+		if err != nil || tx == nil {
+			continue
+		}
+		tx.MerklePath = mp
+		upgraded, err := tx.AtomicBEEF(false)
+		if err != nil {
+			continue
+		}
+		rec.BEEFHex = hex.EncodeToString(upgraded)
+		rec.Mined = true
+		changed = true
+	}
+	return changed
 }
 
 // HandleReorg strips any cached BUMP at block height >= forkHeight from Active, Ahead, and Retired

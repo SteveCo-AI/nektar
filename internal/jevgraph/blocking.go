@@ -183,11 +183,12 @@ func sentenceIndexForOffset(sentences []SentenceSpan, offset int) int {
 	for lo <= hi {
 		mid := (lo + hi) / 2
 		s := sentences[mid]
-		if offset < s.Start {
+		switch {
+		case offset < s.Start:
 			hi = mid - 1
-		} else if offset >= s.End {
+		case offset >= s.End:
 			lo = mid + 1
-		} else {
+		default:
 			return s.Index
 		}
 	}
@@ -207,6 +208,13 @@ type aliasRule struct {
 	byteLen  int
 }
 
+type rawMentionHit struct {
+	entityID string
+	typ      string
+	start    int
+	end      int
+}
+
 // ExtractMentions scans text deterministically using the compiled ontology's entity gazetteer
 // plus optional caller-provided extraHints. Uses longest-match-first non-overlapping resolution
 // with Unicode word-boundary enforcement and exact UTF-8 byte offsets.
@@ -218,7 +226,23 @@ func ExtractMentions(text string, sentences []SentenceSpan, comp *CompiledOntolo
 		sentences = SegmentSentences(text)
 	}
 
-	// Merge ontology catalog + extraHints (validating extraHints against compiled TBox classes).
+	allEntities := mergeValidEntities(comp, extraHints)
+	if len(allEntities) == 0 {
+		return nil
+	}
+
+	aliases := buildSortedAliasRules(allEntities)
+	lowerText, lowerToOrig := buildCaseFoldMap(text)
+
+	hits := findAliasHits(text, lowerText, lowerToOrig, aliases)
+	hits = append(hits, findPatternHits(text, comp, allEntities)...)
+	if len(hits) == 0 {
+		return nil
+	}
+	return resolveNonOverlappingMentions(text, sentences, hits)
+}
+
+func mergeValidEntities(comp *CompiledOntology, extraHints []EntityEntry) []EntityEntry {
 	allEntities := make([]EntityEntry, 0, len(comp.Ontology.Entities)+len(extraHints))
 	allEntities = append(allEntities, comp.Ontology.Entities...)
 	for _, h := range extraHints {
@@ -232,17 +256,14 @@ func ExtractMentions(text string, sentences []SentenceSpan, comp *CompiledOntolo
 		}
 		allEntities = append(allEntities, h)
 	}
-	if len(allEntities) == 0 {
-		return nil
-	}
+	return allEntities
+}
 
-	// Build case-folded alias table sorted longest-first for greedy non-overlapping matching.
+func buildSortedAliasRules(allEntities []EntityEntry) []aliasRule {
 	var aliases []aliasRule
 	for _, ent := range allEntities {
 		seenAlias := make(map[string]bool)
 		rawAliases := ent.Aliases
-		// When an entity uses a plain canonical label (no URI/CURIE colon) or has no explicit aliases/pattern,
-		// also include its canonical ID as a matchable surface form.
 		if (len(rawAliases) == 0 && ent.Pattern == "") || !strings.Contains(ent.ID, ":") {
 			rawAliases = append([]string{ent.ID}, rawAliases...)
 		}
@@ -273,10 +294,10 @@ func ExtractMentions(text string, sentences []SentenceSpan, comp *CompiledOntolo
 		}
 		return aliases[i].lower < aliases[j].lower
 	})
+	return aliases
+}
 
-	// Build lowercase mapping preserving original byte offsets for ASCII-dominant & UTF-8 text.
-	// Using rune-aligned offset table guarantees text[origStart:origEnd] stays exact even when
-	// Unicode case folding changes UTF-8 byte lengths.
+func buildCaseFoldMap(text string) (string, []int) {
 	var lowerBuf strings.Builder
 	lowerBuf.Grow(len(text))
 	lowerToOrig := make([]int, 0, len(text)+1)
@@ -290,17 +311,11 @@ func ExtractMentions(text string, sentences []SentenceSpan, comp *CompiledOntolo
 		}
 	}
 	lowerToOrig = append(lowerToOrig, len(text))
-	lowerText := lowerBuf.String()
+	return lowerBuf.String(), lowerToOrig
+}
 
-	type rawHit struct {
-		entityID string
-		typ      string
-		start    int
-		end      int
-	}
-	var hits []rawHit
-
-	// 1. Gazetteer alias matches.
+func findAliasHits(text, lowerText string, lowerToOrig []int, aliases []aliasRule) []rawMentionHit {
+	var hits []rawMentionHit
 	for _, ar := range aliases {
 		pos := 0
 		for pos < len(lowerText) {
@@ -313,7 +328,7 @@ func ExtractMentions(text string, sentences []SentenceSpan, comp *CompiledOntolo
 			origStart := lowerToOrig[lStart]
 			origEnd := lowerToOrig[lEnd]
 			if origStart < origEnd && origEnd <= len(text) && hasWordBoundaries(text, origStart, origEnd) {
-				hits = append(hits, rawHit{
+				hits = append(hits, rawMentionHit{
 					entityID: ar.entityID,
 					typ:      ar.typ,
 					start:    origStart,
@@ -323,8 +338,11 @@ func ExtractMentions(text string, sentences []SentenceSpan, comp *CompiledOntolo
 			pos = lStart + 1
 		}
 	}
+	return hits
+}
 
-	// 2. Bounded RE2 pattern matches (for IDs like CVEs, TXIDs, handles, versions).
+func findPatternHits(text string, comp *CompiledOntology, allEntities []EntityEntry) []rawMentionHit {
+	var hits []rawMentionHit
 	for _, ent := range allEntities {
 		if ent.Pattern == "" {
 			continue
@@ -337,30 +355,27 @@ func ExtractMentions(text string, sentences []SentenceSpan, comp *CompiledOntolo
 			}
 			re = compiled
 		}
-		locs := re.FindAllStringIndex(text, 32)
-		for _, loc := range locs {
-			if loc[0] < loc[1] && hasWordBoundaries(text, loc[0], loc[1]) {
-				surface := text[loc[0]:loc[1]]
-				// Pattern entities use "<entityID>:<surface>" when ID ends with ":" (template prefix),
-				// or exact entityID otherwise.
-				eid := ent.ID
-				if strings.HasSuffix(eid, ":") {
-					eid = eid + surface
-				}
-				hits = append(hits, rawHit{
-					entityID: eid,
-					typ:      ent.Type,
-					start:    loc[0],
-					end:      loc[1],
-				})
+		for _, loc := range re.FindAllStringIndex(text, 32) {
+			if loc[0] >= loc[1] || !hasWordBoundaries(text, loc[0], loc[1]) {
+				continue
 			}
+			surface := text[loc[0]:loc[1]]
+			eid := ent.ID
+			if strings.HasSuffix(eid, ":") {
+				eid += surface
+			}
+			hits = append(hits, rawMentionHit{
+				entityID: eid,
+				typ:      ent.Type,
+				start:    loc[0],
+				end:      loc[1],
+			})
 		}
 	}
+	return hits
+}
 
-	if len(hits) == 0 {
-		return nil
-	}
-
+func resolveNonOverlappingMentions(text string, sentences []SentenceSpan, hits []rawMentionHit) []Mention {
 	// Resolve overlapping spans deterministically: longest span first, earliest start, lexical entityID.
 	sort.Slice(hits, func(i, j int) bool {
 		li := hits[i].end - hits[i].start
@@ -377,14 +392,7 @@ func ExtractMentions(text string, sentences []SentenceSpan, comp *CompiledOntolo
 	occupied := make([]bool, len(text))
 	var mentions []Mention
 	for _, h := range hits {
-		overlap := false
-		for p := h.start; p < h.end; p++ {
-			if occupied[p] {
-				overlap = true
-				break
-			}
-		}
-		if overlap {
+		if spanOccupied(occupied, h.start, h.end) {
 			continue
 		}
 		for p := h.start; p < h.end; p++ {
@@ -409,6 +417,22 @@ func ExtractMentions(text string, sentences []SentenceSpan, comp *CompiledOntolo
 	return mentions
 }
 
+func spanOccupied(occupied []bool, start, end int) bool {
+	for p := start; p < end; p++ {
+		if occupied[p] {
+			return true
+		}
+	}
+	return false
+}
+
+type candidatePairKey struct {
+	subID   string
+	objID   string
+	sentMin int
+	sentMax int
+}
+
 // BlockCandidates constructs bounded O(nk) directed (Subject, Object) candidate pairs
 // whose mentions appear within MaxSentenceWindow & MaxCharDistance and satisfy at least
 // one committed TBox relation's (Domain, Range) under subClassOf closure.
@@ -421,80 +445,80 @@ func BlockCandidates(text string, sentences []SentenceSpan, mentions []Mention, 
 	}
 	bc := cfg.normalized()
 
-	type pairKey struct {
-		subID   string
-		objID   string
-		sentMin int
-		sentMax int
-	}
-	seen := make(map[pairKey]bool)
+	seen := make(map[candidatePairKey]bool)
 	var out []CandidatePair
-
-	buildEvidence := func(a, b Mention) EvidenceSpan {
-		sMin, sMax := a.SentenceIdx, b.SentenceIdx
-		if sMin > sMax {
-			sMin, sMax = sMax, sMin
-		}
-		if sMin >= 0 && sMax < len(sentences) {
-			start := sentences[sMin].Start
-			end := sentences[sMax].End
-			if start >= 0 && end <= len(text) && start < end {
-				return EvidenceSpan{
-					Quote:       text[start:end],
-					StartOffset: start,
-					EndOffset:   end,
-				}
-			}
-		}
-		start := min(a.StartOffset, b.StartOffset)
-		end := max(a.EndOffset, b.EndOffset)
-		return EvidenceSpan{Quote: text[start:end], StartOffset: start, EndOffset: end}
-	}
 
 	for i := 0; i < len(mentions); i++ {
 		for j := i + 1; j < len(mentions); j++ {
 			m1, m2 := mentions[i], mentions[j]
-			if m2.SentenceIdx-m1.SentenceIdx > bc.MaxSentenceWindow {
+			if m2.SentenceIdx-m1.SentenceIdx > bc.MaxSentenceWindow || m2.StartOffset-m1.EndOffset > bc.MaxCharDistance {
 				// Mentions are ordered by offset/sentence; break inner loop for O(nk) behavior.
-				break
-			}
-			charGap := m2.StartOffset - m1.EndOffset
-			if charGap > bc.MaxCharDistance {
 				break
 			}
 			if m1.EntityID == m2.EntityID {
 				continue
 			}
-
-			// Evaluate both directed orientations (m1 -> m2 and m2 -> m1) against TBox domain/range.
-			orientations := [][2]Mention{{m1, m2}, {m2, m1}}
-			for _, pair := range orientations {
-				sub, obj := pair[0], pair[1]
-				rels := comp.AllowedRelations(sub.Type, obj.Type)
-				if len(rels) == 0 {
-					continue
-				}
-				pk := pairKey{
-					subID:   sub.EntityID,
-					objID:   obj.EntityID,
-					sentMin: min(sub.SentenceIdx, obj.SentenceIdx),
-					sentMax: max(sub.SentenceIdx, obj.SentenceIdx),
-				}
-				if seen[pk] {
-					continue
-				}
-				seen[pk] = true
-				out = append(out, CandidatePair{
-					Subject:          sub,
-					Object:           obj,
-					AllowedRelations: rels,
-					Evidence:         buildEvidence(sub, obj),
-				})
-				if len(out) >= bc.MaxCandidatePairs {
-					return out
-				}
+			out = appendCandidateOrientations(out, seen, text, sentences, comp, m1, m2, bc.MaxCandidatePairs)
+			if len(out) >= bc.MaxCandidatePairs {
+				return out
 			}
 		}
 	}
 	return out
+}
+
+func appendCandidateOrientations(
+	out []CandidatePair,
+	seen map[candidatePairKey]bool,
+	text string,
+	sentences []SentenceSpan,
+	comp *CompiledOntology,
+	m1, m2 Mention,
+	maxPairs int,
+) []CandidatePair {
+	for _, pair := range [][2]Mention{{m1, m2}, {m2, m1}} {
+		sub, obj := pair[0], pair[1]
+		rels := comp.AllowedRelations(sub.Type, obj.Type)
+		if len(rels) == 0 {
+			continue
+		}
+		pk := candidatePairKey{
+			subID:   sub.EntityID,
+			objID:   obj.EntityID,
+			sentMin: min(sub.SentenceIdx, obj.SentenceIdx),
+			sentMax: max(sub.SentenceIdx, obj.SentenceIdx),
+		}
+		if seen[pk] {
+			continue
+		}
+		seen[pk] = true
+		out = append(out, CandidatePair{
+			Subject:          sub,
+			Object:           obj,
+			AllowedRelations: rels,
+			Evidence:         buildCandidateEvidence(text, sentences, sub, obj),
+		})
+		if len(out) >= maxPairs {
+			return out
+		}
+	}
+	return out
+}
+
+func buildCandidateEvidence(text string, sentences []SentenceSpan, a, b Mention) EvidenceSpan {
+	sMin, sMax := min(a.SentenceIdx, b.SentenceIdx), max(a.SentenceIdx, b.SentenceIdx)
+	if sMin >= 0 && sMax < len(sentences) {
+		start := sentences[sMin].Start
+		end := sentences[sMax].End
+		if start >= 0 && end <= len(text) && start < end {
+			return EvidenceSpan{
+				Quote:       text[start:end],
+				StartOffset: start,
+				EndOffset:   end,
+			}
+		}
+	}
+	start := min(a.StartOffset, b.StartOffset)
+	end := max(a.EndOffset, b.EndOffset)
+	return EvidenceSpan{Quote: text[start:end], StartOffset: start, EndOffset: end}
 }

@@ -109,32 +109,12 @@ func (s *Service) ResetHandlePin(acct string) error {
 }
 
 // ParseAgentURI parses Tier-3 direct zero-DNS URIs (`nektar://pub/<66-hex>@<host>[?office=...]` or `<66-hex>@<host>`).
+//
+//nolint:revive // exported signature preserved for API compatibility
 func ParseAgentURI(raw string) (pubHex, hostBaseURL, bboxOffice string, isURI bool, err error) {
 	trimmed := strings.TrimSpace(raw)
 	if strings.HasPrefix(strings.ToLower(trimmed), "nektar://pub/") {
-		rest := trimmed[len("nektar://pub/"):]
-		var queryPart string
-		if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
-			queryPart = rest[qIdx+1:]
-			rest = rest[:qIdx]
-		}
-		pubPart, hostPart, ok := strings.Cut(rest, "@")
-		if !ok || strings.TrimSpace(hostPart) == "" {
-			return "", "", "", true, errors.New("discovery: nektar://pub URI requires <66-hex-pubkey>@<host>")
-		}
-		if _, _, pErr := core.ParseStrictCompressedPubKey(strings.TrimSpace(pubPart)); pErr != nil {
-			return "", "", "", true, fmt.Errorf("discovery: invalid pubkey in nektar://pub URI: %w", pErr)
-		}
-		hostURL := normalizeDirectHost(hostPart)
-		if hostURL == "" {
-			return "", "", "", true, fmt.Errorf("discovery: invalid host %q in nektar://pub URI", hostPart)
-		}
-		if queryPart != "" {
-			if vals, qErr := url.ParseQuery(queryPart); qErr == nil {
-				bboxOffice = strings.TrimSpace(vals.Get("office"))
-			}
-		}
-		return strings.ToLower(strings.TrimSpace(pubPart)), hostURL, bboxOffice, true, nil
+		return parseNektarPubURI(trimmed[len("nektar://pub/"):])
 	}
 	// Bare `<66-hex>@<host>` shorthand.
 	pubPart, hostPart, ok := strings.Cut(trimmed, "@")
@@ -148,6 +128,32 @@ func ParseAgentURI(raw string) (pubHex, hostBaseURL, bboxOffice string, isURI bo
 		}
 	}
 	return "", "", "", false, nil
+}
+
+//nolint:revive // helper mirrors ParseAgentURI return tuple
+func parseNektarPubURI(rest string) (pubHex, hostBaseURL, bboxOffice string, isURI bool, err error) {
+	var queryPart string
+	if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
+		queryPart = rest[qIdx+1:]
+		rest = rest[:qIdx]
+	}
+	pubPart, hostPart, ok := strings.Cut(rest, "@")
+	if !ok || strings.TrimSpace(hostPart) == "" {
+		return "", "", "", true, errors.New("discovery: nektar://pub URI requires <66-hex-pubkey>@<host>")
+	}
+	if _, _, pErr := core.ParseStrictCompressedPubKey(strings.TrimSpace(pubPart)); pErr != nil {
+		return "", "", "", true, fmt.Errorf("discovery: invalid pubkey in nektar://pub URI: %w", pErr)
+	}
+	hostURL := normalizeDirectHost(hostPart)
+	if hostURL == "" {
+		return "", "", "", true, fmt.Errorf("discovery: invalid host %q in nektar://pub URI", hostPart)
+	}
+	if queryPart != "" {
+		if vals, qErr := url.ParseQuery(queryPart); qErr == nil {
+			bboxOffice = strings.TrimSpace(vals.Get("office"))
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(pubPart)), hostURL, bboxOffice, true, nil
 }
 
 func normalizeDirectHost(rawHost string) string {
@@ -183,50 +189,14 @@ func (s *Service) ResolveAgentCtx(ctx context.Context, target string) (PeerInfo,
 		if uErr != nil {
 			return PeerInfo{}, uErr
 		}
-		if _, vErr := core.ValidateOutboundURL(hostURL, core.SafeHTTPOpts{
-			AllowPrivate: core.AllowPrivateOutboundForNetwork(s.network),
-			RequireHTTPS: s.network == "main",
-		}); vErr != nil {
-			return PeerInfo{}, fmt.Errorf("discovery: blocked Tier-3 host: %w", vErr)
-		}
-		hosts := []string{hostURL}
-		if mf, mErr := s.fetchManifestFromBaseURL(ctx, hostURL); mErr == nil && mf != nil {
-			if office == "" && mf.Handles != nil && mf.Handles.Messagebox != "" {
-				office = mf.Handles.Messagebox
-			}
-			if lsURL, ok := mf.Overlay(bstack.LookupService); ok {
-				if norm := normalizeHostURL(lsURL); norm != "" {
-					hosts = appendUnique([]string{norm}, hostURL)
-				}
-			}
-		}
-		if office == "" {
-			office = bstack.NormalizeBboxOffice("default")
-		}
-		p := PeerInfo{
-			Pub:        pubHex,
-			PublicURL:  hostURL,
-			BboxOffice: office,
-			Hosts:      hosts,
-			Exp:        time.Now().Add(24 * time.Hour).UnixMilli(),
-		}
-		s.UpsertPeer(p)
-		return p, nil
+		return s.resolveTier3URI(ctx, pubHex, hostURL, office)
 	}
 
 	// 2. Tier 1 & Tier 2: `<handle>@<domain>` (HTTPS domain via bcommon/resolve, or HTTP loopback on memory/regtest).
-	acctStr, handlePart, domainOrHost, baseOrigin, err := s.parseHandleTarget(q)
-	if err == nil && handlePart != "" {
-		if peer, rErr := s.resolveHandleViaWellKnown(ctx, acctStr, handlePart, domainOrHost, baseOrigin); rErr == nil {
-			return peer, nil
-		} else if errors.Is(rErr, ErrHandleKeyChanged) || errors.Is(rErr, resolve.ErrRevoked) {
+	if target, err := s.parseHandleTarget(q); err == nil && target.handle != "" {
+		if peer, ok, rErr := s.resolveTier12Handle(ctx, target); rErr != nil {
 			return PeerInfo{}, rErr
-		}
-		// Fallback to overlay `ls_finger` (`bfinger`) + verified `dir` peers, still enforcing TOFU handle pinning!
-		if peer, ok := s.lookupFingerOrCachedPeer(ctx, acctStr); ok {
-			if pinErr := s.VerifyOrPinHandle(acctStr, peer.Pub, peer.BboxOffice); pinErr != nil {
-				return PeerInfo{}, pinErr
-			}
+		} else if ok {
 			return peer, nil
 		}
 	}
@@ -243,13 +213,70 @@ func (s *Service) ResolveAgentCtx(ctx context.Context, target string) (PeerInfo,
 	return PeerInfo{}, fmt.Errorf("discovery: agent %q not found", target)
 }
 
-func (s *Service) parseHandleTarget(raw string) (acctStr, handle, domain, httpOrigin string, err error) {
+func (s *Service) resolveTier3URI(ctx context.Context, pubHex, hostURL, office string) (PeerInfo, error) {
+	if _, vErr := core.ValidateOutboundURL(hostURL, core.SafeHTTPOpts{
+		AllowPrivate: core.AllowPrivateOutboundForNetwork(s.network),
+		RequireHTTPS: s.network == "main",
+	}); vErr != nil {
+		return PeerInfo{}, fmt.Errorf("discovery: blocked Tier-3 host: %w", vErr)
+	}
+	hosts := []string{hostURL}
+	if mf, mErr := s.fetchManifestFromBaseURL(ctx, hostURL); mErr == nil && mf != nil {
+		if office == "" && mf.Handles != nil && mf.Handles.Messagebox != "" {
+			office = mf.Handles.Messagebox
+		}
+		if lsURL, ok := mf.Overlay(bstack.LookupService); ok {
+			if norm := normalizeHostURL(lsURL); norm != "" {
+				hosts = appendUnique([]string{norm}, hostURL)
+			}
+		}
+	}
+	if office == "" {
+		office = bstack.NormalizeBboxOffice("default")
+	}
+	p := PeerInfo{
+		Pub:        pubHex,
+		PublicURL:  hostURL,
+		BboxOffice: office,
+		Hosts:      hosts,
+		Exp:        time.Now().Add(24 * time.Hour).UnixMilli(),
+	}
+	s.UpsertPeer(p)
+	return p, nil
+}
+
+func (s *Service) resolveTier12Handle(ctx context.Context, target parsedHandleTarget) (PeerInfo, bool, error) {
+	peer, rErr := s.resolveHandleViaWellKnown(ctx, target)
+	if rErr == nil {
+		return peer, true, nil
+	}
+	if errors.Is(rErr, ErrHandleKeyChanged) || errors.Is(rErr, resolve.ErrRevoked) {
+		return PeerInfo{}, false, rErr
+	}
+	// Fallback to overlay `ls_finger` (`bfinger`) + verified `dir` peers, still enforcing TOFU handle pinning!
+	if peer, ok := s.lookupFingerOrCachedPeer(ctx, target.acctStr); ok {
+		if pinErr := s.VerifyOrPinHandle(target.acctStr, peer.Pub, peer.BboxOffice); pinErr != nil {
+			return PeerInfo{}, false, pinErr
+		}
+		return peer, true, nil
+	}
+	return PeerInfo{}, false, nil
+}
+
+type parsedHandleTarget struct {
+	acctStr    string
+	handle     string
+	domain     string
+	httpOrigin string
+}
+
+func (s *Service) parseHandleTarget(raw string) (parsedHandleTarget, error) {
 	clean := strings.TrimSpace(raw)
 	clean = strings.TrimPrefix(clean, "acct:")
 	clean = strings.TrimPrefix(clean, "@")
 	h, rhs, ok := strings.Cut(clean, "@")
 	if !ok || strings.TrimSpace(h) == "" || strings.TrimSpace(rhs) == "" {
-		return "", "", "", "", errors.New("not a handle@domain")
+		return parsedHandleTarget{}, errors.New("not a handle@domain")
 	}
 	h = strings.ToLower(strings.TrimSpace(h))
 	if idx := strings.IndexByte(h, '+'); idx > 0 {
@@ -260,157 +287,183 @@ func (s *Service) parseHandleTarget(raw string) (acctStr, handle, domain, httpOr
 	if strings.HasPrefix(rhs, "http://") || strings.HasPrefix(rhs, "https://") || strings.Contains(rhs, ":") {
 		orig := normalizeDirectHost(rhs)
 		if orig == "" {
-			return "", "", "", "", errors.New("invalid handle origin")
+			return parsedHandleTarget{}, errors.New("invalid handle origin")
 		}
 		u, uErr := url.Parse(orig)
 		if uErr != nil || u.Host == "" {
-			return "", "", "", "", errors.New("invalid handle origin")
+			return parsedHandleTarget{}, errors.New("invalid handle origin")
 		}
 		dom := strings.ToLower(u.Host)
-		return h + "@" + dom, h, dom, orig, nil
+		return parsedHandleTarget{acctStr: h + "@" + dom, handle: h, domain: dom, httpOrigin: orig}, nil
 	}
 	acct, pErr := resolve.ParseAcct(h + "@" + rhs)
 	if pErr != nil {
-		return "", "", "", "", pErr
+		return parsedHandleTarget{}, pErr
 	}
-	return acct.String(), acct.Handle, acct.Domain, "https://" + acct.Domain, nil
+	return parsedHandleTarget{acctStr: acct.String(), handle: acct.Handle, domain: acct.Domain, httpOrigin: "https://" + acct.Domain}, nil
 }
 
-func (s *Service) resolveHandleViaWellKnown(ctx context.Context, acctStr, handle, domain, baseOrigin string) (PeerInfo, error) {
-	if _, vErr := core.ValidateOutboundURL(baseOrigin, core.SafeHTTPOpts{
+type resolvedHandleDoc struct {
+	mf         *resolve.Manifest
+	pubHex     string
+	messagebox string
+	ttlSec     int
+}
+
+func (s *Service) resolveHandleViaWellKnown(ctx context.Context, target parsedHandleTarget) (PeerInfo, error) {
+	if _, vErr := core.ValidateOutboundURL(target.httpOrigin, core.SafeHTTPOpts{
 		AllowPrivate: core.AllowPrivateOutboundForNetwork(s.network),
 		RequireHTTPS: s.network == "main",
 	}); vErr != nil {
 		return PeerInfo{}, vErr
 	}
-	u, err := url.Parse(baseOrigin)
+	u, err := url.Parse(target.httpOrigin)
 	if err != nil {
 		return PeerInfo{}, err
 	}
 
-	var mf *resolve.Manifest
-	var pubHex, messagebox string
-	var ttlSec int
-
-	if strings.EqualFold(u.Scheme, "https") && !strings.Contains(domain, ":") {
-		acct, aErr := resolve.ParseAcct(handle + "@" + domain)
-		if aErr != nil {
-			return PeerInfo{}, aErr
-		}
-		mf, _ = resolve.FetchManifest(ctx, s.httpClient, acct.Domain)
-		if mf == nil {
-			mf = &resolve.Manifest{Handles: &resolve.Handles{Version: "1.0"}}
-		} else if mf.Handles == nil {
-			mf.Handles = &resolve.Handles{Version: "1.0"}
-		}
-		res, rErr := resolve.ResolveHandle(ctx, s.httpClient, mf, acct)
-		if rErr != nil {
-			return PeerInfo{}, rErr
-		}
-		pubHex = hex.EncodeToString(res.IdentityKey[:])
-		messagebox = res.Messagebox
-		ttlSec = res.TTL
+	var doc resolvedHandleDoc
+	if strings.EqualFold(u.Scheme, "https") && !strings.Contains(target.domain, ":") {
+		doc, err = s.resolveHandleHTTPS(ctx, target.handle, target.domain)
 	} else {
-		// HTTP loopback / port-qualified regtest resolution enforcing identical BRC-169 echo & key rules.
-		mf, _ = s.fetchManifestFromBaseURL(ctx, baseOrigin)
-		resolveEndpoint := strings.TrimRight(baseOrigin, "/") + "/.well-known/metanet-handles/resolve"
-		if mf != nil && mf.Handles != nil && mf.Handles.Resolve != "" {
-			resolveEndpoint = mf.Handles.Resolve
-		}
-		ru, pErr := url.Parse(resolveEndpoint)
-		if pErr != nil {
-			return PeerInfo{}, pErr
-		}
-		q := ru.Query()
-		q.Set("handle", handle)
-		ru.RawQuery = q.Encode()
-
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, ru.String(), nil)
-		if reqErr != nil {
-			return PeerInfo{}, reqErr
-		}
-		resp, doErr := s.httpClient.Do(req)
-		if doErr != nil {
-			return PeerInfo{}, doErr
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-		resp.Body.Close()
-
-		var doc struct {
-			MetanetHandles string `json:"metanetHandles"`
-			Handle         string `json:"handle"`
-			Domain         string `json:"domain"`
-			IdentityKey    string `json:"identityKey"`
-			Messagebox     string `json:"messagebox"`
-			TTL            int    `json:"ttl"`
-			Revoked        bool   `json:"revoked"`
-		}
-		if resp.StatusCode == http.StatusGone {
-			return PeerInfo{}, resolve.ErrRevoked
-		}
-		if resp.StatusCode != http.StatusOK {
-			return PeerInfo{}, fmt.Errorf("resolve HTTP %d", resp.StatusCode)
-		}
-		if uErr := json.Unmarshal(body, &doc); uErr != nil {
-			return PeerInfo{}, uErr
-		}
-		major, _, _ := strings.Cut(doc.MetanetHandles, ".")
-		if major != "1" {
-			return PeerInfo{}, fmt.Errorf("unsupported metanetHandles version %q", doc.MetanetHandles)
-		}
-		if !strings.EqualFold(doc.Handle, handle) || !strings.EqualFold(doc.Domain, domain) {
-			return PeerInfo{}, fmt.Errorf("BRC-169 echo mismatch: got %s@%s, want %s@%s", doc.Handle, doc.Domain, handle, domain)
-		}
-		if doc.Revoked {
-			return PeerInfo{}, resolve.ErrRevoked
-		}
-		if _, _, kErr := core.ParseStrictCompressedPubKey(doc.IdentityKey); kErr != nil {
-			return PeerInfo{}, kErr
-		}
-		pubHex = strings.ToLower(doc.IdentityKey)
-		messagebox = doc.Messagebox
-		ttlSec = doc.TTL
+		doc, err = s.resolveHandleHTTP(ctx, target.handle, target.domain, target.httpOrigin)
+	}
+	if err != nil {
+		return PeerInfo{}, err
 	}
 
-	if messagebox == "" && mf != nil && mf.Handles != nil && mf.Handles.Messagebox != "" {
-		messagebox = mf.Handles.Messagebox
+	messagebox := doc.messagebox
+	if messagebox == "" && doc.mf != nil && doc.mf.Handles != nil && doc.mf.Handles.Messagebox != "" {
+		messagebox = doc.mf.Handles.Messagebox
 	}
 	if messagebox == "" {
 		messagebox = bstack.NormalizeBboxOffice("default")
 	}
-	if err := s.VerifyOrPinHandle(acctStr, pubHex, messagebox); err != nil {
+	if err := s.VerifyOrPinHandle(target.acctStr, doc.pubHex, messagebox); err != nil {
 		return PeerInfo{}, err
 	}
 
-	var hosts []string
-	if mf != nil {
-		if lsURL, ok := mf.Overlay(bstack.LookupService); ok {
-			if norm := normalizeHostURL(lsURL); norm != "" {
-				hosts = appendUnique(hosts, norm)
-			}
-		}
-		if bboxURL, ok := mf.Overlay("ls_bbox"); ok {
-			if norm := normalizeHostURL(bboxURL); norm != "" {
-				hosts = appendUnique(hosts, norm)
-			}
-		}
-	}
+	hosts := extractManifestOverlayHosts(doc.mf)
 	if len(hosts) == 0 {
-		hosts = appendUnique(s.ActiveHosts(), strings.TrimRight(baseOrigin, "/"))
+		hosts = appendUnique(s.ActiveHosts(), strings.TrimRight(target.httpOrigin, "/"))
 	}
+	ttlSec := doc.ttlSec
 	if ttlSec <= 0 {
 		ttlSec = 300
 	}
 	p := PeerInfo{
-		Pub:        pubHex,
-		Handle:     acctStr,
-		PublicURL:  strings.TrimRight(baseOrigin, "/"),
+		Pub:        doc.pubHex,
+		Handle:     target.acctStr,
+		PublicURL:  strings.TrimRight(target.httpOrigin, "/"),
 		BboxOffice: messagebox,
 		Hosts:      hosts,
 		Exp:        time.Now().Add(time.Duration(ttlSec) * time.Second).UnixMilli(),
 	}
 	s.UpsertPeer(p)
 	return p, nil
+}
+
+func (s *Service) resolveHandleHTTPS(ctx context.Context, handle, domain string) (resolvedHandleDoc, error) {
+	acct, aErr := resolve.ParseAcct(handle + "@" + domain)
+	if aErr != nil {
+		return resolvedHandleDoc{}, aErr
+	}
+	mf, _ := resolve.FetchManifest(ctx, s.httpClient, acct.Domain)
+	if mf == nil {
+		mf = &resolve.Manifest{Handles: &resolve.Handles{Version: "1.0"}}
+	} else if mf.Handles == nil {
+		mf.Handles = &resolve.Handles{Version: "1.0"}
+	}
+	res, rErr := resolve.ResolveHandle(ctx, s.httpClient, mf, acct)
+	if rErr != nil {
+		return resolvedHandleDoc{}, rErr
+	}
+	return resolvedHandleDoc{
+		mf:         mf,
+		pubHex:     hex.EncodeToString(res.IdentityKey[:]),
+		messagebox: res.Messagebox,
+		ttlSec:     res.TTL,
+	}, nil
+}
+
+func (s *Service) resolveHandleHTTP(ctx context.Context, handle, domain, baseOrigin string) (resolvedHandleDoc, error) {
+	// HTTP loopback / port-qualified regtest resolution enforcing identical BRC-169 echo & key rules.
+	mf, _ := s.fetchManifestFromBaseURL(ctx, baseOrigin)
+	resolveEndpoint := strings.TrimRight(baseOrigin, "/") + "/.well-known/metanet-handles/resolve"
+	if mf != nil && mf.Handles != nil && mf.Handles.Resolve != "" {
+		resolveEndpoint = mf.Handles.Resolve
+	}
+	ru, pErr := url.Parse(resolveEndpoint)
+	if pErr != nil {
+		return resolvedHandleDoc{}, pErr
+	}
+	q := ru.Query()
+	q.Set("handle", handle)
+	ru.RawQuery = q.Encode()
+
+	req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, ru.String(), nil)
+	if reqErr != nil {
+		return resolvedHandleDoc{}, reqErr
+	}
+	resp, doErr := s.httpClient.Do(req)
+	if doErr != nil {
+		return resolvedHandleDoc{}, doErr
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	resp.Body.Close()
+
+	var doc struct {
+		MetanetHandles string `json:"metanetHandles"`
+		Handle         string `json:"handle"`
+		Domain         string `json:"domain"`
+		IdentityKey    string `json:"identityKey"`
+		Messagebox     string `json:"messagebox"`
+		TTL            int    `json:"ttl"`
+		Revoked        bool   `json:"revoked"`
+	}
+	if resp.StatusCode == http.StatusGone {
+		return resolvedHandleDoc{}, resolve.ErrRevoked
+	}
+	if resp.StatusCode != http.StatusOK {
+		return resolvedHandleDoc{}, fmt.Errorf("resolve HTTP %d", resp.StatusCode)
+	}
+	if uErr := json.Unmarshal(body, &doc); uErr != nil {
+		return resolvedHandleDoc{}, uErr
+	}
+	major, _, _ := strings.Cut(doc.MetanetHandles, ".")
+	if major != "1" {
+		return resolvedHandleDoc{}, fmt.Errorf("unsupported metanetHandles version %q", doc.MetanetHandles)
+	}
+	if !strings.EqualFold(doc.Handle, handle) || !strings.EqualFold(doc.Domain, domain) {
+		return resolvedHandleDoc{}, fmt.Errorf("BRC-169 echo mismatch: got %s@%s, want %s@%s", doc.Handle, doc.Domain, handle, domain)
+	}
+	if doc.Revoked {
+		return resolvedHandleDoc{}, resolve.ErrRevoked
+	}
+	if _, _, kErr := core.ParseStrictCompressedPubKey(doc.IdentityKey); kErr != nil {
+		return resolvedHandleDoc{}, kErr
+	}
+	return resolvedHandleDoc{
+		mf:         mf,
+		pubHex:     strings.ToLower(doc.IdentityKey),
+		messagebox: doc.Messagebox,
+		ttlSec:     doc.TTL,
+	}, nil
+}
+
+func extractManifestOverlayHosts(mf *resolve.Manifest) []string {
+	if mf == nil {
+		return nil
+	}
+	var hosts []string
+	for _, svc := range []string{bstack.LookupService, "ls_bbox"} {
+		if ovURL, ok := mf.Overlay(svc); ok {
+			if norm := normalizeHostURL(ovURL); norm != "" {
+				hosts = appendUnique(hosts, norm)
+			}
+		}
+	}
+	return hosts
 }
 
 func (s *Service) lookupFingerOrCachedPeer(ctx context.Context, acctStr string) (PeerInfo, bool) {
@@ -507,32 +560,7 @@ func (s *Service) WellKnownHandleHandler(defaultDomain, defaultBboxOffice string
 		}
 		fullAcct := handle + "@" + domain
 
-		var identityKey, messagebox string
-		if s != nil {
-			s.mu.RLock()
-			lh := s.localHandle
-			loff := s.localBboxOffice
-			s.mu.RUnlock()
-			localBare, _, _ := strings.Cut(lh, "@")
-			if lh != "" && (strings.EqualFold(lh, handle) || strings.EqualFold(lh, fullAcct) || strings.EqualFold(localBare, handle)) {
-				identityKey = s.AnnouncePubHex()
-				messagebox = loff
-			}
-			if identityKey == "" {
-				for _, p := range s.Peers() {
-					pHandle := strings.ToLower(strings.TrimSpace(p.Handle))
-					if pHandle == "" {
-						continue
-					}
-					pBare, _, _ := strings.Cut(pHandle, "@")
-					if pHandle == fullAcct || pHandle == handle || pBare == handle {
-						identityKey = p.Pub
-						messagebox = p.BboxOffice
-						break
-					}
-				}
-			}
-		}
+		identityKey, messagebox := s.lookupWellKnownHandle(handle, fullAcct)
 		if identityKey == "" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusNotFound)
@@ -559,6 +587,31 @@ func (s *Service) WellKnownHandleHandler(defaultDomain, defaultBboxOffice string
 			"revoked":        false,
 		})
 	}
+}
+
+func (s *Service) lookupWellKnownHandle(handle, fullAcct string) (identityKey, messagebox string) {
+	if s == nil {
+		return "", ""
+	}
+	s.mu.RLock()
+	lh := s.localHandle
+	loff := s.localBboxOffice
+	s.mu.RUnlock()
+	localBare, _, _ := strings.Cut(lh, "@")
+	if lh != "" && (strings.EqualFold(lh, handle) || strings.EqualFold(lh, fullAcct) || strings.EqualFold(localBare, handle)) {
+		return s.AnnouncePubHex(), loff
+	}
+	for _, p := range s.Peers() {
+		pHandle := strings.ToLower(strings.TrimSpace(p.Handle))
+		if pHandle == "" {
+			continue
+		}
+		pBare, _, _ := strings.Cut(pHandle, "@")
+		if pHandle == fullAcct || pHandle == handle || pBare == handle {
+			return p.Pub, p.BboxOffice
+		}
+	}
+	return "", ""
 }
 
 // GenerateDomainDocs builds ready-to-serve Tier-2 sovereign domain artifacts (`/manifest.json` +

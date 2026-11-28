@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -22,7 +23,7 @@ func isConstraintErr(err error) bool {
 // Missing rows return (0, nil); any DB error or malformed JSON fails closed.
 func readKVUint64Tx(tx *sql.Tx, key string) (uint64, error) {
 	var raw []byte
-	err := tx.QueryRow(`SELECT value FROM kv WHERE key = ?`, key).Scan(&raw)
+	err := tx.QueryRowContext(context.Background(), `SELECT value FROM kv WHERE key = ?`, key).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -45,7 +46,7 @@ func (d *DB) ClaimPaymentAtomic(txid string, inputs []string) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -55,7 +56,7 @@ func (d *DB) ClaimPaymentAtomic(txid string, inputs []string) error {
 	if err != nil {
 		return fmt.Errorf("store: marshal payment inputs: %w", err)
 	}
-	if _, err := tx.Exec(`INSERT INTO payment_claims (txid, inputs_json, claimed_at) VALUES (?, ?, ?)`, txid, b, now); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `INSERT INTO payment_claims (txid, inputs_json, claimed_at) VALUES (?, ?, ?)`, txid, b, now); err != nil {
 		if isConstraintErr(err) {
 			return ErrPaymentClaimReplay
 		}
@@ -65,7 +66,7 @@ func (d *DB) ClaimPaymentAtomic(txid string, inputs []string) error {
 		if op == "" {
 			continue
 		}
-		if _, err := tx.Exec(`INSERT INTO payment_claim_inputs (outpoint, txid, claimed_at) VALUES (?, ?, ?)`, op, txid, now); err != nil {
+		if _, err := tx.ExecContext(context.Background(), `INSERT INTO payment_claim_inputs (outpoint, txid, claimed_at) VALUES (?, ?, ?)`, op, txid, now); err != nil {
 			if isConstraintErr(err) {
 				return ErrPaymentClaimConflict
 			}
@@ -83,15 +84,15 @@ func (d *DB) ReleasePaymentClaim(txid string) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM payment_claim_inputs WHERE txid = ?`, txid); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `DELETE FROM payment_claim_inputs WHERE txid = ?`, txid); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM payment_claims WHERE txid = ?`, txid); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `DELETE FROM payment_claims WHERE txid = ?`, txid); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -107,9 +108,9 @@ func (d *DB) ListPaymentClaims(limits ...int) ([]PaymentClaimRecord, error) {
 		err  error
 	)
 	if len(limits) > 0 && limits[0] > 0 {
-		rows, err = rdb.Query(`SELECT txid, inputs_json, claimed_at FROM payment_claims ORDER BY claimed_at DESC LIMIT ?`, limits[0])
+		rows, err = rdb.QueryContext(context.Background(), `SELECT txid, inputs_json, claimed_at FROM payment_claims ORDER BY claimed_at DESC LIMIT ?`, limits[0])
 	} else {
-		rows, err = rdb.Query(`SELECT txid, inputs_json, claimed_at FROM payment_claims ORDER BY claimed_at ASC`)
+		rows, err = rdb.QueryContext(context.Background(), `SELECT txid, inputs_json, claimed_at FROM payment_claims ORDER BY claimed_at ASC`)
 	}
 	if err != nil {
 		return nil, err
@@ -137,7 +138,7 @@ func (d *DB) ListPaymentClaims(limits ...int) ([]PaymentClaimRecord, error) {
 func (d *DB) ReserveFaucetDrip(address string, dripSats, perAddressCap, globalCap uint64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -155,7 +156,7 @@ func (d *DB) ReserveFaucetDrip(address string, dripSats, perAddressCap, globalCa
 
 	var prevSats uint64
 	var lastAt int64
-	qErr := tx.QueryRow(`SELECT total_sats, last_claim_at FROM faucet_claims WHERE address = ?`, address).Scan(&prevSats, &lastAt)
+	qErr := tx.QueryRowContext(context.Background(), `SELECT total_sats, last_claim_at FROM faucet_claims WHERE address = ?`, address).Scan(&prevSats, &lastAt)
 	if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 		return fmt.Errorf("store: read faucet claim for %s: %w", address, qErr)
 	}
@@ -173,10 +174,10 @@ func (d *DB) ReserveFaucetDrip(address string, dripSats, perAddressCap, globalCa
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, dayKey, gb); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, dayKey, gb); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO faucet_claims (address, total_sats, last_claim_at) VALUES (?, ?, ?)`, address, prevSats+dripSats, now); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `INSERT OR REPLACE INTO faucet_claims (address, total_sats, last_claim_at) VALUES (?, ?, ?)`, address, prevSats+dripSats, now); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -186,7 +187,7 @@ func (d *DB) ReserveFaucetDrip(address string, dripSats, perAddressCap, globalCa
 func (d *DB) RefundFaucetDrip(address string, dripSats uint64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -206,13 +207,13 @@ func (d *DB) RefundFaucetDrip(address string, dripSats uint64) error {
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, dayKey, gb); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, dayKey, gb); err != nil {
 		return err
 	}
 
 	var prevSats uint64
 	var lastAt int64
-	qErr := tx.QueryRow(`SELECT total_sats, last_claim_at FROM faucet_claims WHERE address = ?`, address).Scan(&prevSats, &lastAt)
+	qErr := tx.QueryRowContext(context.Background(), `SELECT total_sats, last_claim_at FROM faucet_claims WHERE address = ?`, address).Scan(&prevSats, &lastAt)
 	if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 		return fmt.Errorf("store: read faucet claim for refund %s: %w", address, qErr)
 	}
@@ -222,7 +223,7 @@ func (d *DB) RefundFaucetDrip(address string, dripSats uint64) error {
 		} else {
 			prevSats = 0
 		}
-		if _, err := tx.Exec(`UPDATE faucet_claims SET total_sats = ? WHERE address = ?`, prevSats, address); err != nil {
+		if _, err := tx.ExecContext(context.Background(), `UPDATE faucet_claims SET total_sats = ? WHERE address = ?`, prevSats, address); err != nil {
 			return err
 		}
 	}
@@ -240,14 +241,14 @@ func (d *DB) ReserveSpendAtomic(opID string, attempt int, amountSats, maxPerDeal
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	var existingStatus string
-	qErr := tx.QueryRow(`SELECT status FROM spend_reservations WHERE op_id = ? AND attempt = ?`, opID, attempt).Scan(&existingStatus)
+	qErr := tx.QueryRowContext(context.Background(), `SELECT status FROM spend_reservations WHERE op_id = ? AND attempt = ?`, opID, attempt).Scan(&existingStatus)
 	if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
 		return false, fmt.Errorf("store: check spend reservation %s#%d: %w", opID, attempt, qErr)
 	}
@@ -268,10 +269,10 @@ func (d *DB) ReserveSpendAtomic(opID string, attempt int, amountSats, maxPerDeal
 	if err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, dayKey, nb); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, dayKey, nb); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO spend_reservations (op_id, attempt, amount_sats, status, created_at)
 		VALUES (?, ?, ?, 'reserved', ?)`, opID, attempt, amountSats, time.Now().Unix()); err != nil {
 		return false, err
@@ -290,7 +291,7 @@ func (d *DB) ReleaseSpendReservation(opID string, attempt int) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -299,7 +300,7 @@ func (d *DB) ReleaseSpendReservation(opID string, attempt int) error {
 	var amount uint64
 	var status string
 	var createdAt int64
-	if qErr := tx.QueryRow(`SELECT amount_sats, status, created_at FROM spend_reservations WHERE op_id = ? AND attempt = ?`, opID, attempt).Scan(&amount, &status, &createdAt); qErr != nil {
+	if qErr := tx.QueryRowContext(context.Background(), `SELECT amount_sats, status, created_at FROM spend_reservations WHERE op_id = ? AND attempt = ?`, opID, attempt).Scan(&amount, &status, &createdAt); qErr != nil {
 		if errors.Is(qErr, sql.ErrNoRows) {
 			return nil
 		}
@@ -308,7 +309,7 @@ func (d *DB) ReleaseSpendReservation(opID string, attempt int) error {
 	if status != "reserved" {
 		return nil
 	}
-	if _, err := tx.Exec(`UPDATE spend_reservations SET status = 'released' WHERE op_id = ? AND attempt = ?`, opID, attempt); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `UPDATE spend_reservations SET status = 'released' WHERE op_id = ? AND attempt = ?`, opID, attempt); err != nil {
 		return err
 	}
 	refTime := time.Unix(createdAt, 0).UTC()
@@ -329,7 +330,7 @@ func (d *DB) ReleaseSpendReservation(opID string, attempt int) error {
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, dayKey, nb); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, dayKey, nb); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -354,7 +355,7 @@ func (d *DB) DailySpend(prefix string) (uint64, error) {
 func (d *DB) AddDailySpend(prefix string, delta uint64) (uint64, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return 0, err
 	}
@@ -369,7 +370,7 @@ func (d *DB) AddDailySpend(prefix string, delta uint64) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, key, nb); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, key, nb); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -390,14 +391,14 @@ func (d *DB) LoadOrCreateStableKey(keyName string, gen func() ([]byte, error)) (
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("store: begin stable key %s: %w", keyName, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	var rawJSON []byte
-	qErr := tx.QueryRow(`SELECT value FROM kv WHERE key = ?`, keyName).Scan(&rawJSON)
+	qErr := tx.QueryRowContext(context.Background(), `SELECT value FROM kv WHERE key = ?`, keyName).Scan(&rawJSON)
 	if qErr == nil {
 		var hexKey string
 		if uErr := json.Unmarshal(rawJSON, &hexKey); uErr != nil {
@@ -427,7 +428,7 @@ func (d *DB) LoadOrCreateStableKey(keyName string, gen func() ([]byte, error)) (
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(`INSERT INTO kv (key, value) VALUES (?, ?)`, keyName, encoded); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `INSERT INTO kv (key, value) VALUES (?, ?)`, keyName, encoded); err != nil {
 		return nil, fmt.Errorf("store: persist stable key %s: %w", keyName, err)
 	}
 	if err := tx.Commit(); err != nil {

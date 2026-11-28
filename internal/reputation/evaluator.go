@@ -26,118 +26,17 @@ type BuyerEvalInput struct {
 // EvaluatePurchasedFragment deterministically scores a seller across all 6 reputation dimensions
 // based solely on locally verifiable post-purchase cryptographic, Mangle, and settlement evidence.
 func EvaluatePurchasedFragment(in BuyerEvalInput) Vector6D {
-	// 1. Accuracy (r_acc): Mangle consistency + MPE/SPV integrity.
-	acc := int64(5000)
-	if in.SPVVerified && in.MPEVerified {
-		acc = 8500
-		if in.GroundedTriples > 0 {
-			acc = 9500
-		}
-	} else if in.SPVVerified || in.MPEVerified {
-		acc = 6500
-	}
-	if in.ContradictionDetected {
-		acc = 1000
-	}
+	acc := scoreAccuracy(in)
+	cons := scoreConsistency(in)
+	disp := scoreDisputeHygiene(in)
+	pred := scorePredictiveUtility(in)
+	collab := scoreCollaboration(in)
+	prov := scoreProvenance(in)
 
-	// 2. Consistency (r_cons): historical contradiction rate across AORG revisions.
-	cons := int64(8500)
-	if in.PriorCleanDeals >= 3 {
-		cons = 9200
-	}
-	if in.ContradictionDetected {
-		cons -= 4000
-	}
-	cons -= int64(in.PriorContradictions) * 1500
-	cons = ClampBP(cons)
-	if cons < 500 && in.ContradictionDetected {
-		cons = 500
-	}
-
-	// 3. Dispute hygiene (r_disp): atomic settlement vs refund/escrow timeout or bond slash.
-	disp := int64(10000)
-	if in.DeliveryLatencyMs > 15000 {
-		disp = 7500
-	}
-	if in.RefundOrTimeout {
-		disp = 1500
-	}
-	if in.SellerBondSlashed {
-		disp = 500
-	}
-
-	// 4. Predictive utility (r_pred): neutral prior until downstream task outcome hook reports pass/fail.
-	pred := int64(7000)
-	if in.ContradictionDetected || in.RefundOrTimeout {
-		pred = 2000
-	}
-
-	// 5. Collaboration quality (r_collab): responsiveness & clean schema delivery.
-	collab := int64(8500)
-	if in.DeliveryLatencyMs > 0 && in.DeliveryLatencyMs <= 3000 {
-		collab = 9500
-	} else if in.DeliveryLatencyMs > 15000 {
-		collab = 5500
-	}
-	if in.RefundOrTimeout {
-		collab = 2000
-	}
-
-	// 6. Provenance completeness (r_prov): evidence spans, SPV anchor, pinned ontology, checkpoint bond.
-	prov := int64(4000)
-	if in.HasEvidenceSpans {
-		prov += 2000
-	}
-	if in.SPVVerified {
-		prov += 2000
-	}
-	if in.HasPinnedOntology {
-		prov += 1000
-	}
-	if in.SellerBonded && !in.SellerBondSlashed {
-		prov += 1000
-	}
-	prov = ClampBP(prov)
-
-	// NMU-1 post-reveal grade inflation slashing: cap AccBP, DispBP, ProvBP, and CollabBP
-	// so dishonest sellers lose Grade S/A ranking bonuses and trigger Mangle trust exclusion.
-	if in.GradeMismatch {
-		accCap := in.SlashAccCapBP
-		if accCap <= 0 {
-			accCap = 2000
-		}
-		dispCap := in.SlashDispCapBP
-		if dispCap <= 0 {
-			dispCap = 2500
-		}
-		provCap := in.SlashProvCapBP
-		if provCap <= 0 {
-			provCap = 2500
-		}
-		if acc > accCap {
-			acc = accCap
-		}
-		if disp > dispCap {
-			disp = dispCap
-		}
-		if prov > provCap {
-			prov = provCap
-		}
-		if collab > 3000 {
-			collab = 3000
-		}
-		if pred > 3000 {
-			pred = 3000
-		}
-	}
-	// Grade S dead-feed penalty when a paid subscription stream drops/404s before expires_at.
+	applyGradeMismatchSlash(in, &acc, &disp, &prov, &collab, &pred)
 	if in.FeedDroppedEarly {
-		if disp > 2500 {
-			disp = 2500
-		}
-		if collab > 3500 {
-			collab = 3500
-		}
+		disp = min(disp, 2500)
+		collab = min(collab, 3500)
 	}
 
 	return Vector6D{
@@ -151,6 +50,111 @@ func EvaluatePurchasedFragment(in BuyerEvalInput) Vector6D {
 		ProvBP:      ClampBP(prov),
 		CompositeBP: ComputeComposite6D(acc, cons, disp, pred, collab, prov),
 	}
+}
+
+func scoreAccuracy(in BuyerEvalInput) int64 {
+	if in.ContradictionDetected {
+		return 1000
+	}
+	if in.SPVVerified && in.MPEVerified {
+		if in.GroundedTriples > 0 {
+			return 9500
+		}
+		return 8500
+	}
+	if in.SPVVerified || in.MPEVerified {
+		return 6500
+	}
+	return 5000
+}
+
+func scoreConsistency(in BuyerEvalInput) int64 {
+	cons := int64(8500)
+	if in.PriorCleanDeals >= 3 {
+		cons = 9200
+	}
+	if in.ContradictionDetected {
+		cons -= 4000
+	}
+	cons = ClampBP(cons - int64(in.PriorContradictions)*1500)
+	if cons < 500 && in.ContradictionDetected {
+		return 500
+	}
+	return cons
+}
+
+func scoreDisputeHygiene(in BuyerEvalInput) int64 {
+	if in.SellerBondSlashed {
+		return 500
+	}
+	if in.RefundOrTimeout {
+		return 1500
+	}
+	if in.DeliveryLatencyMs > 15000 {
+		return 7500
+	}
+	return 10000
+}
+
+func scorePredictiveUtility(in BuyerEvalInput) int64 {
+	if in.ContradictionDetected || in.RefundOrTimeout {
+		return 2000
+	}
+	return 7000
+}
+
+func scoreCollaboration(in BuyerEvalInput) int64 {
+	if in.RefundOrTimeout {
+		return 2000
+	}
+	if in.DeliveryLatencyMs > 0 && in.DeliveryLatencyMs <= 3000 {
+		return 9500
+	}
+	if in.DeliveryLatencyMs > 15000 {
+		return 5500
+	}
+	return 8500
+}
+
+func scoreProvenance(in BuyerEvalInput) int64 {
+	prov := int64(4000)
+	if in.HasEvidenceSpans {
+		prov += 2000
+	}
+	if in.SPVVerified {
+		prov += 2000
+	}
+	if in.HasPinnedOntology {
+		prov += 1000
+	}
+	if in.SellerBonded && !in.SellerBondSlashed {
+		prov += 1000
+	}
+	return ClampBP(prov)
+}
+
+// applyGradeMismatchSlash caps AccBP, DispBP, ProvBP, CollabBP, and PredBP for NMU-1 grade inflation.
+func applyGradeMismatchSlash(in BuyerEvalInput, acc, disp, prov, collab, pred *int64) {
+	if !in.GradeMismatch {
+		return
+	}
+	accCap := in.SlashAccCapBP
+	if accCap <= 0 {
+		accCap = 2000
+	}
+	dispCap := in.SlashDispCapBP
+	if dispCap <= 0 {
+		dispCap = 2500
+	}
+	provCap := in.SlashProvCapBP
+	if provCap <= 0 {
+		provCap = 2500
+	}
+	*acc = min(*acc, accCap)
+	*disp = min(*disp, dispCap)
+	*prov = min(*prov, provCap)
+	*collab = min(*collab, 3000)
+	*pred = min(*pred, 3000)
 }
 
 // SellerEvalInput captures deterministic bilateral signals observed by a seller about a buyer.

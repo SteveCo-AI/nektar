@@ -59,8 +59,11 @@ func VerifyCounterpartyPaymentBEEF(
 		return nil, fmt.Errorf("%w: nil chain tracker", ErrTrackerUnavailable)
 	}
 	beef, tx, _, err := guard.ParseBEEF(beefBytes, guard.DefaultBound)
-	if err != nil || tx == nil {
-		return nil, fmt.Errorf("chain: parse payment BEEF: %v", err)
+	if err != nil {
+		return nil, fmt.Errorf("chain: parse payment BEEF: %w", err)
+	}
+	if tx == nil {
+		return nil, errors.New("chain: parse payment BEEF: nil transaction")
 	}
 	return VerifyCounterpartyPaymentParsed(ctx, beef, tx, tracker, opts)
 }
@@ -97,33 +100,13 @@ func VerifyCounterpartyPaymentParsed(
 	// Step 1: If the payment tx itself claims a mined BUMP, verify it strictly against witnessed headers
 	// BEFORE anything else. Never swallow a bad BUMP or tracker error into a 0-conf fallback!
 	if tx.MerklePath != nil {
-		root, rErr := tx.MerklePath.ComputeRoot(tx.TxID())
-		if rErr != nil || root == nil {
-			return nil, fmt.Errorf("%w: compute root for %s: %v", ErrRefusedBUMP, txid, rErr)
-		}
-		valid, vErr := tracker.IsValidRootForHeight(ctx, root, tx.MerklePath.BlockHeight)
-		if vErr != nil {
-			return nil, fmt.Errorf("%w: verify root for %s at height %d: %w", ErrTrackerUnavailable, txid, tx.MerklePath.BlockHeight, vErr)
-		}
-		if !valid {
-			return nil, fmt.Errorf("%w: merkle root %s invalid at height %d", ErrRefusedBUMP, root.String(), tx.MerklePath.BlockHeight)
-		}
-		tip, tErr := tracker.CurrentHeight(ctx)
-		if tErr != nil {
-			return nil, fmt.Errorf("%w: current height: %w", ErrTrackerUnavailable, tErr)
-		}
-		res.Mined = true
-		res.BlockHeight = tx.MerklePath.BlockHeight
-		if tip >= res.BlockHeight {
-			res.Depth = int(tip-res.BlockHeight) + 1
-		}
-		res.SettledAtDepth = res.Depth >= opts.SettleDepth
-	} else {
-		// Ensure all unmined inputs have their SourceTransaction hydrated from the carried BEEF
-		// (fail closed on thin/partial ancestry).
-		if err := hydrateStrictFromBeef(tx, beef, make(map[string]bool)); err != nil {
+		if err := verifyMinedPaymentHeader(ctx, tx, tracker, opts.SettleDepth, res); err != nil {
 			return nil, err
 		}
+	} else if err := hydrateStrictFromBeef(tx, beef, make(map[string]bool)); err != nil {
+		// Ensure all unmined inputs have their SourceTransaction hydrated from the carried BEEF
+		// (fail closed on thin/partial ancestry).
+		return nil, err
 	}
 
 	// Step 2: Run full go-sdk/spv.Verify against the witnessed ChainTracker.
@@ -155,12 +138,54 @@ func VerifyCounterpartyPaymentParsed(
 	}
 
 	// Step 3: Evaluate bounded 0-conf policy (ancestor depth, conflict watch, per-tx & aggregate caps).
-	res.UnconfirmedAncestors = nwallet.CountUnminedAncestors(tx, opts.MaxUnconfirmedAncestors+2)
-	inputs := collectInputOutpoints(tx)
-	if opts.ConflictWatch != nil && opts.ConflictWatch.HasConflict(txid) {
-		return nil, fmt.Errorf("%w: tx %s", ErrConflictDetected, txid)
-	}
+	return evaluateZeroConfPolicy(ctx, tx, tracker, opts, res)
+}
 
+func verifyMinedPaymentHeader(
+	ctx context.Context,
+	tx *transaction.Transaction,
+	tracker chaintracker.ChainTracker,
+	settleDepth int,
+	res *PaymentVerifyResult,
+) error {
+	root, rErr := tx.MerklePath.ComputeRoot(tx.TxID())
+	if rErr != nil {
+		return fmt.Errorf("%w: compute root for %s: %w", ErrRefusedBUMP, res.TxID, rErr)
+	}
+	if root == nil {
+		return fmt.Errorf("%w: compute root for %s: nil root", ErrRefusedBUMP, res.TxID)
+	}
+	valid, vErr := tracker.IsValidRootForHeight(ctx, root, tx.MerklePath.BlockHeight)
+	if vErr != nil {
+		return fmt.Errorf("%w: verify root for %s at height %d: %w", ErrTrackerUnavailable, res.TxID, tx.MerklePath.BlockHeight, vErr)
+	}
+	if !valid {
+		return fmt.Errorf("%w: merkle root %s invalid at height %d", ErrRefusedBUMP, root.String(), tx.MerklePath.BlockHeight)
+	}
+	tip, tErr := tracker.CurrentHeight(ctx)
+	if tErr != nil {
+		return fmt.Errorf("%w: current height: %w", ErrTrackerUnavailable, tErr)
+	}
+	res.Mined = true
+	res.BlockHeight = tx.MerklePath.BlockHeight
+	if tip >= res.BlockHeight {
+		res.Depth = int(tip-res.BlockHeight) + 1
+	}
+	res.SettledAtDepth = res.Depth >= settleDepth
+	return nil
+}
+
+func evaluateZeroConfPolicy(
+	ctx context.Context,
+	tx *transaction.Transaction,
+	tracker chaintracker.ChainTracker,
+	opts PaymentVerifyOpts,
+	res *PaymentVerifyResult,
+) (*PaymentVerifyResult, error) {
+	res.UnconfirmedAncestors = nwallet.CountUnminedAncestors(tx, opts.MaxUnconfirmedAncestors+2)
+	if opts.ConflictWatch != nil && opts.ConflictWatch.HasConflict(res.TxID) {
+		return nil, fmt.Errorf("%w: tx %s", ErrConflictDetected, res.TxID)
+	}
 	if !opts.AllowZeroConf || opts.ZeroConfMaxSats == 0 {
 		res.NeedsConfirmation = true
 		res.EscalationReason = "zero-conf disabled by policy (settleDepth confirmation required)"
@@ -181,32 +206,50 @@ func VerifyCounterpartyPaymentParsed(
 		maxAgg = max(opts.ZeroConfMaxSats*1024, 10_000_000)
 	}
 	if opts.ConflictWatch != nil {
-		if opts.SettleDepth > 1 && tracker != nil {
-			if tip, tErr := tracker.CurrentHeight(ctx); tErr == nil && tip > 0 {
-				opts.ConflictWatch.SweepSettled(tip, opts.SettleDepth)
-			}
+		escalated, err := checkZeroConfConflictWatch(ctx, tx, tracker, opts, maxAgg, res)
+		if err != nil {
+			return nil, err
 		}
-		if opts.TrackOnZeroConf {
-			if cErr := opts.ConflictWatch.CheckAndTrack(txid, opts.ExpectedAmountSats, inputs, maxAgg); cErr != nil {
-				if errors.Is(cErr, ErrConflictDetected) {
-					return nil, cErr
-				}
-				res.NeedsConfirmation = true
-				res.EscalationReason = cErr.Error()
-				return res, nil
-			}
-		} else {
-			curExp, _ := opts.ConflictWatch.Exposure()
-			if curExp+opts.ExpectedAmountSats > maxAgg {
-				res.NeedsConfirmation = true
-				res.EscalationReason = fmt.Sprintf("aggregate unconfirmed exposure %d + %d exceeds cap %d sats", curExp, opts.ExpectedAmountSats, maxAgg)
-				return res, nil
-			}
+		if escalated {
+			return res, nil
 		}
 	}
-
 	res.ZeroConfEligible = true
 	return res, nil
+}
+
+func checkZeroConfConflictWatch(
+	ctx context.Context,
+	tx *transaction.Transaction,
+	tracker chaintracker.ChainTracker,
+	opts PaymentVerifyOpts,
+	maxAgg uint64,
+	res *PaymentVerifyResult,
+) (bool, error) {
+	if opts.SettleDepth > 1 && tracker != nil {
+		if tip, tErr := tracker.CurrentHeight(ctx); tErr == nil && tip > 0 {
+			opts.ConflictWatch.SweepSettled(tip, opts.SettleDepth)
+		}
+	}
+	if opts.TrackOnZeroConf {
+		inputs := collectInputOutpoints(tx)
+		if cErr := opts.ConflictWatch.CheckAndTrack(res.TxID, opts.ExpectedAmountSats, inputs, maxAgg); cErr != nil {
+			if errors.Is(cErr, ErrConflictDetected) {
+				return false, cErr
+			}
+			res.NeedsConfirmation = true
+			res.EscalationReason = cErr.Error()
+			return true, nil
+		}
+		return false, nil
+	}
+	curExp, _ := opts.ConflictWatch.Exposure()
+	if curExp+opts.ExpectedAmountSats > maxAgg {
+		res.NeedsConfirmation = true
+		res.EscalationReason = fmt.Sprintf("aggregate unconfirmed exposure %d + %d exceeds cap %d sats", curExp, opts.ExpectedAmountSats, maxAgg)
+		return true, nil
+	}
+	return false, nil
 }
 
 // VerifyTransactionSPV runs full go-sdk/spv.Verify on a parsed transaction (used for Hub admission,

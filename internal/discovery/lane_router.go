@@ -132,7 +132,9 @@ func (r *hubLaneRouter) fetchHostTopics(ctx context.Context, client *http.Client
 		if decErr != nil {
 			continue
 		}
-		all := append(payload.Topics, payload.MountedTopics...)
+		all := make([]string, 0, len(payload.Topics)+len(payload.MountedTopics))
+		all = append(all, payload.Topics...)
+		all = append(all, payload.MountedTopics...)
 		if len(all) == 0 {
 			continue
 		}

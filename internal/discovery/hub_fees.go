@@ -112,27 +112,32 @@ func (c *HubTermsCache) Put(hubURL string, t HubTerms) {
 	nowUnix := now.Unix()
 	c.mu.Lock()
 	if _, exists := c.items[u]; !exists && len(c.items) >= maxHubTermsCache {
-		for k, v := range c.items {
-			if now.Sub(v.fetchedAt) > 4*time.Minute || (v.terms.PrefixExpiresAt > 0 && nowUnix >= v.terms.PrefixExpiresAt-30) {
-				delete(c.items, k)
-			}
-		}
-		if len(c.items) >= maxHubTermsCache {
-			var oldestKey string
-			var oldestAt time.Time
-			for k, v := range c.items {
-				if oldestKey == "" || v.fetchedAt.Before(oldestAt) {
-					oldestKey = k
-					oldestAt = v.fetchedAt
-				}
-			}
-			if oldestKey != "" {
-				delete(c.items, oldestKey)
-			}
-		}
+		c.evictLocked(now, nowUnix)
 	}
 	c.items[u] = cachedHubTerms{terms: t, fetchedAt: now}
 	c.mu.Unlock()
+}
+
+func (c *HubTermsCache) evictLocked(now time.Time, nowUnix int64) {
+	for k, v := range c.items {
+		if now.Sub(v.fetchedAt) > 4*time.Minute || (v.terms.PrefixExpiresAt > 0 && nowUnix >= v.terms.PrefixExpiresAt-30) {
+			delete(c.items, k)
+		}
+	}
+	if len(c.items) < maxHubTermsCache {
+		return
+	}
+	var oldestKey string
+	var oldestAt time.Time
+	for k, v := range c.items {
+		if oldestKey == "" || v.fetchedAt.Before(oldestAt) {
+			oldestKey = k
+			oldestAt = v.fetchedAt
+		}
+	}
+	if oldestKey != "" {
+		delete(c.items, oldestKey)
+	}
 }
 
 func (c *HubTermsCache) Invalidate(hubURL string) {
@@ -291,6 +296,8 @@ func (s *Service) PostJSONWithHub402(ctx context.Context, targetURL, action stri
 
 // SignEgressAuthHeaders produces signed X-Nektar-Pub / X-Nektar-Ts / X-Nektar-Nonce / X-Nektar-Sig
 // headers matching hub.Node.authenticateEgressCaller for metered GET /events and GET /sync streams.
+//
+//nolint:revive // exported signature used across cmd/nektar and internal/market
 func SignEgressAuthHeaders(signer *nwallet.MarketSigner, action, hubURL string, cursor int64, domainsCSV string) (pub, tsStr, nonce, sig string, err error) {
 	if signer == nil || signer.PubHex() == "" {
 		return "", "", "", "", errors.New("discovery: signing key required for hub egress auth")

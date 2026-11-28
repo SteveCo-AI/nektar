@@ -70,6 +70,8 @@ func ComputeBstoreBucketID(ownerPub []byte, bucket string) [32]byte {
 
 // BuildBstoreEntryForData stores `data` into a content-addressed BRC-167 CHIRP store and constructs
 // a spec-validated Lightweb `storerec.Entry` (`ste\x01` canonical CBOR record) describing the object.
+//
+//nolint:revive // exported API signature
 func BuildBstoreEntryForData(
 	store ObjectStore,
 	bucket string,

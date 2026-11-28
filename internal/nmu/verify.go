@@ -199,33 +199,7 @@ func VerifyDeliveredGrade(claimed Spec, obs DeliveryObservation) GradeVerificati
 		TripleCount:   cls.TripleCount,
 	}
 
-	// Legacy ungraded offer: no claimed grade/unit assertions to violate (still check explicit expiry).
-	if claimedGrade == "" && claimed.UnitCount == 0 {
-		if IsExpired(claimed.FreshnessClass, claimed.ValidUntilUnix, obs.NowUnix) {
-			out.Violations = append(out.Violations, "expired_ephemeral_unit")
-		}
-	} else {
-		if claimedGrade != "" && GradeRank(cls.Grade) < GradeRank(claimedGrade) {
-			out.Violations = append(out.Violations,
-				fmt.Sprintf("grade_downgrade: claimed %s achieved %s", claimedGrade, cls.Grade))
-		}
-		if GradeRank(claimedGrade) >= GradeRank(GradeB) && claimed.UnitCount > 0 && cls.UnitCount < claimed.UnitCount {
-			out.Violations = append(out.Violations,
-				fmt.Sprintf("unit_count_shortfall: claimed %d verified %d", claimed.UnitCount, cls.UnitCount))
-		}
-		if GradeRank(claimedGrade) >= GradeRank(GradeB) && obs.OntologyIDMismatch {
-			out.Violations = append(out.Violations, "ontology_id_mismatch")
-		}
-		if GradeRank(claimedGrade) >= GradeRank(GradeA) && !obs.SPVVerified {
-			out.Violations = append(out.Violations, "missing_spv_proof_for_grade_a_or_s")
-		}
-		if claimedGrade == GradeS && strings.TrimSpace(claimed.FeedURL) == "" {
-			out.Violations = append(out.Violations, "missing_feed_url_for_grade_s")
-		}
-		if IsExpired(claimed.FreshnessClass, claimed.ValidUntilUnix, obs.NowUnix) {
-			out.Violations = append(out.Violations, "expired_ephemeral_unit")
-		}
-	}
+	out.Violations = collectGradeViolations(claimedGrade, claimed, cls, obs)
 
 	if len(out.Violations) > 0 {
 		out.OK = false
@@ -236,6 +210,35 @@ func VerifyDeliveredGrade(claimed Spec, obs DeliveryObservation) GradeVerificati
 		out.SlashProvCapBP = 2500
 	}
 	return out
+}
+
+func collectGradeViolations(claimedGrade string, claimed ClaimedGradeMetadata, cls Classification, obs ObservedDelivery) []string {
+	var violations []string
+	if IsExpired(claimed.FreshnessClass, claimed.ValidUntilUnix, obs.NowUnix) {
+		violations = append(violations, "expired_ephemeral_unit")
+	}
+	// Legacy ungraded offer: no claimed grade/unit assertions to violate.
+	if claimedGrade == "" && claimed.UnitCount == 0 {
+		return violations
+	}
+	if claimedGrade != "" && GradeRank(cls.Grade) < GradeRank(claimedGrade) {
+		violations = append(violations,
+			fmt.Sprintf("grade_downgrade: claimed %s achieved %s", claimedGrade, cls.Grade))
+	}
+	if GradeRank(claimedGrade) >= GradeRank(GradeB) && claimed.UnitCount > 0 && cls.UnitCount < claimed.UnitCount {
+		violations = append(violations,
+			fmt.Sprintf("unit_count_shortfall: claimed %d verified %d", claimed.UnitCount, cls.UnitCount))
+	}
+	if GradeRank(claimedGrade) >= GradeRank(GradeB) && obs.OntologyIDMismatch {
+		violations = append(violations, "ontology_id_mismatch")
+	}
+	if GradeRank(claimedGrade) >= GradeRank(GradeA) && !obs.SPVVerified {
+		violations = append(violations, "missing_spv_proof_for_grade_a_or_s")
+	}
+	if claimedGrade == GradeS && strings.TrimSpace(claimed.FeedURL) == "" {
+		violations = append(violations, "missing_feed_url_for_grade_s")
+	}
+	return violations
 }
 
 func isHash32Hex(s string) bool {

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -205,8 +206,7 @@ type UnmatchedWantRecord struct {
 	SeenAt  int64  `json:"seenAt"`
 }
 
-func (d *DB) migrateMarket() error {
-	const schema = `
+const marketBaseSchema = `
 CREATE TABLE IF NOT EXISTS hosts (
 	url       TEXT PRIMARY KEY,
 	state     TEXT NOT NULL DEFAULT 'unknown',
@@ -369,16 +369,18 @@ CREATE TABLE IF NOT EXISTS obligations (
 );
 CREATE INDEX IF NOT EXISTS idx_obligations_status ON obligations(status, deadline_unix);
 `
-	_, err := d.sql.Exec(schema)
+
+func (d *DB) migrateMarket() error {
+	_, err := d.sql.ExecContext(context.Background(), marketBaseSchema)
 	if err != nil {
 		return err
 	}
 	var userVer int
-	if err := d.sql.QueryRow(`PRAGMA user_version`).Scan(&userVer); err != nil {
+	if err := d.sql.QueryRowContext(context.Background(), `PRAGMA user_version`).Scan(&userVer); err != nil {
 		return fmt.Errorf("store: read user_version: %w", err)
 	}
 	runVersionStep := func(target int, fn func(tx *sql.Tx) error) error {
-		tx, err := d.sql.Begin()
+		tx, err := d.sql.BeginTx(context.Background(), nil)
 		if err != nil {
 			return fmt.Errorf("store: begin market migration v%d: %w", target, err)
 		}
@@ -386,160 +388,161 @@ CREATE INDEX IF NOT EXISTS idx_obligations_status ON obligations(status, deadlin
 		if err := fn(tx); err != nil {
 			return fmt.Errorf("store: market migration v%d: %w", target, err)
 		}
-		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, target)); err != nil {
+		if _, err := tx.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA user_version = %d`, target)); err != nil {
 			return fmt.Errorf("store: set user_version=%d: %w", target, err)
 		}
 		return tx.Commit()
 	}
-	if userVer < 2 {
-		if err := runVersionStep(2, func(tx *sql.Tx) error {
-			cols := []struct{ table, col, def string }{
-				{"deals", "shard", "TEXT NOT NULL DEFAULT ''"},
-				{"deals", "payment_output_index", "INTEGER NOT NULL DEFAULT 0"},
-				{"deals", "payment_deriv_prefix", "TEXT NOT NULL DEFAULT ''"},
-				{"deals", "payment_deriv_suffix", "TEXT NOT NULL DEFAULT ''"},
-				{"deals", "payment_sender_key", "TEXT NOT NULL DEFAULT ''"},
-				{"approvals", "awakeable_id", "TEXT NOT NULL DEFAULT ''"},
-			}
-			for _, c := range cols {
-				if err := ensureColumnTx(tx, c.table, c.col, c.def); err != nil {
-					return err
-				}
-			}
-			if userVer < 1 {
-				rows, err := tx.Query(`SELECT txid, inputs_json, claimed_at FROM payment_claims`)
-				if err != nil {
-					return err
-				}
-				defer func() { _ = rows.Close() }()
-				type legacyClaim struct {
-					txid      string
-					inputs    []string
-					claimedAt int64
-				}
-				var legacy []legacyClaim
-				for rows.Next() {
-					var txid string
-					var raw []byte
-					var at int64
-					if err := rows.Scan(&txid, &raw, &at); err != nil {
-						_ = rows.Close()
-						return err
-					}
-					var ins []string
-					if len(raw) > 0 {
-						if err := json.Unmarshal(raw, &ins); err != nil {
-							_ = rows.Close()
-							return fmt.Errorf("parse payment_claims inputs for %s: %w", txid, err)
-						}
-					}
-					legacy = append(legacy, legacyClaim{txid: txid, inputs: ins, claimedAt: at})
-				}
-				if err := rows.Err(); err != nil {
-					_ = rows.Close()
-					return err
-				}
-				if err := rows.Close(); err != nil {
-					return err
-				}
-				for _, c := range legacy {
-					for _, op := range c.inputs {
-						if op != "" {
-							if _, err := tx.Exec(`INSERT OR IGNORE INTO payment_claim_inputs (outpoint, txid, claimed_at) VALUES (?, ?, ?)`, op, c.txid, c.claimedAt); err != nil {
-								return err
-							}
-						}
-					}
-				}
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-	}
-	if userVer < 3 {
-		if err := runVersionStep(3, func(tx *sql.Tx) error {
-			if err := ensureColumnTx(tx, "operator_policies", "ai_policy_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
-				return err
-			}
-			return ensureColumnTx(tx, "deals", "match_audit_json", "BLOB")
-		}); err != nil {
-			return err
-		}
-	}
-	if userVer < 4 {
-		if err := runVersionStep(4, func(tx *sql.Tx) error {
+	steps := []struct {
+		target int
+		fn     func(tx *sql.Tx) error
+	}{
+		{2, func(tx *sql.Tx) error { return migrateMarketV2Tx(tx, userVer) }},
+		{3, migrateMarketV3Tx},
+		{4, func(tx *sql.Tx) error {
 			return ensureColumnTx(tx, "deals", "confirm_height", "INTEGER NOT NULL DEFAULT 0")
-		}); err != nil {
-			return err
-		}
+		}},
+		{5, migrateMarketV5Tx},
+		{6, migrateDistillTx},
+		{7, migrateReputationTx},
+		{8, migrateEconomicsTx},
+		{9, migrateNMUTx},
+		{10, migrateAutonomyTx},
+		{11, migrateMarketV11Tx},
 	}
-	if userVer < 5 {
-		if err := runVersionStep(5, func(tx *sql.Tx) error {
-			if err := ensureColumnTx(tx, "operator_policies", "operator_pub", "TEXT NOT NULL DEFAULT ''"); err != nil {
+	for _, step := range steps {
+		if userVer < step.target {
+			if err := runVersionStep(step.target, step.fn); err != nil {
 				return err
 			}
-			if err := ensureColumnTx(tx, "operator_policies", "operator_sig", "TEXT NOT NULL DEFAULT ''"); err != nil {
-				return err
-			}
-			return ensureColumnTx(tx, "deals", "deal_receipt_json", "BLOB")
-		}); err != nil {
+		}
+	}
+	return nil
+}
+
+func migrateMarketV2Tx(tx *sql.Tx, userVer int) error {
+	cols := []struct{ table, col, def string }{
+		{"deals", "shard", "TEXT NOT NULL DEFAULT ''"},
+		{"deals", "payment_output_index", "INTEGER NOT NULL DEFAULT 0"},
+		{"deals", "payment_deriv_prefix", "TEXT NOT NULL DEFAULT ''"},
+		{"deals", "payment_deriv_suffix", "TEXT NOT NULL DEFAULT ''"},
+		{"deals", "payment_sender_key", "TEXT NOT NULL DEFAULT ''"},
+		{"approvals", "awakeable_id", "TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, c := range cols {
+		if err := ensureColumnTx(tx, c.table, c.col, c.def); err != nil {
 			return err
 		}
 	}
-	if userVer < 6 {
-		if err := runVersionStep(6, migrateDistillTx); err != nil {
+	if userVer < 1 {
+		return backfillPaymentClaimInputsTx(tx)
+	}
+	return nil
+}
+
+func backfillPaymentClaimInputsTx(tx *sql.Tx) error {
+	rows, err := tx.QueryContext(context.Background(), `SELECT txid, inputs_json, claimed_at FROM payment_claims`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	type legacyClaim struct {
+		txid      string
+		inputs    []string
+		claimedAt int64
+	}
+	var legacy []legacyClaim
+	for rows.Next() {
+		var txid string
+		var raw []byte
+		var at int64
+		if err := rows.Scan(&txid, &raw, &at); err != nil {
+			_ = rows.Close()
 			return err
 		}
-	}
-	if userVer < 7 {
-		if err := runVersionStep(7, migrateReputationTx); err != nil {
-			return err
-		}
-	}
-	if userVer < 8 {
-		if err := runVersionStep(8, migrateEconomicsTx); err != nil {
-			return err
-		}
-	}
-	if userVer < 9 {
-		if err := runVersionStep(9, migrateNMUTx); err != nil {
-			return err
-		}
-	}
-	if userVer < 10 {
-		if err := runVersionStep(10, migrateAutonomyTx); err != nil {
-			return err
-		}
-	}
-	if userVer < 11 {
-		if err := runVersionStep(11, func(tx *sql.Tx) error {
-			if err := ensureColumnTx(tx, "deals", "chosen_offer_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
-				return err
-			}
-			// Backfill chosen_offer_id from existing chosen_offer_json rows once on upgrade.
-			rows, qErr := tx.Query(`SELECT deal_id, chosen_offer_json FROM deals WHERE chosen_offer_id = '' AND chosen_offer_json IS NOT NULL AND length(chosen_offer_json) > 2`)
-			if qErr == nil {
-				defer func() { _ = rows.Close() }()
-				type pair struct{ id, off string }
-				var pairs []pair
-				for rows.Next() {
-					var did string
-					var raw []byte
-					if rows.Scan(&did, &raw) == nil && len(raw) > 0 {
-						if oid := extractOfferIDJSON(raw); oid != "" {
-							pairs = append(pairs, pair{id: did, off: oid})
-						}
-					}
-				}
+		var ins []string
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &ins); err != nil {
 				_ = rows.Close()
-				for _, p := range pairs {
-					if _, err := tx.Exec(`UPDATE deals SET chosen_offer_id = ? WHERE deal_id = ?`, p.off, p.id); err != nil {
-						return err
-					}
+				return fmt.Errorf("parse payment_claims inputs for %s: %w", txid, err)
+			}
+		}
+		legacy = append(legacy, legacyClaim{txid: txid, inputs: ins, claimedAt: at})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, c := range legacy {
+		for _, op := range c.inputs {
+			if op != "" {
+				if _, err := tx.ExecContext(context.Background(), `INSERT OR IGNORE INTO payment_claim_inputs (outpoint, txid, claimed_at) VALUES (?, ?, ?)`, op, c.txid, c.claimedAt); err != nil {
+					return err
 				}
 			}
-			const scaleDDL = `
+		}
+	}
+	return nil
+}
+
+func migrateMarketV3Tx(tx *sql.Tx) error {
+	if err := ensureColumnTx(tx, "operator_policies", "ai_policy_json", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	return ensureColumnTx(tx, "deals", "match_audit_json", "BLOB")
+}
+
+func migrateMarketV5Tx(tx *sql.Tx) error {
+	if err := ensureColumnTx(tx, "operator_policies", "operator_pub", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureColumnTx(tx, "operator_policies", "operator_sig", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	return ensureColumnTx(tx, "deals", "deal_receipt_json", "BLOB")
+}
+
+func backfillChosenOfferIDTx(tx *sql.Tx) error {
+	rows, qErr := tx.QueryContext(context.Background(), `SELECT deal_id, chosen_offer_json FROM deals WHERE chosen_offer_id = '' AND chosen_offer_json IS NOT NULL AND length(chosen_offer_json) > 2`)
+	if qErr != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+	type pair struct{ id, off string }
+	var pairs []pair
+	for rows.Next() {
+		var did string
+		var raw []byte
+		if rows.Scan(&did, &raw) == nil && len(raw) > 0 {
+			if oid := extractOfferIDJSON(raw); oid != "" {
+				pairs = append(pairs, pair{id: did, off: oid})
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_ = rows.Close()
+	for _, p := range pairs {
+		if _, err := tx.ExecContext(context.Background(), `UPDATE deals SET chosen_offer_id = ? WHERE deal_id = ?`, p.off, p.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func migrateMarketV11Tx(tx *sql.Tx) error {
+	if err := ensureColumnTx(tx, "deals", "chosen_offer_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	// Backfill chosen_offer_id from existing chosen_offer_json rows once on upgrade.
+	if err := backfillChosenOfferIDTx(tx); err != nil {
+		return err
+	}
+	const scaleDDL = `
 CREATE TABLE IF NOT EXISTS public_chirp_hashes (
 	hash       TEXT PRIMARY KEY,
 	created_at INTEGER NOT NULL
@@ -558,13 +561,8 @@ CREATE INDEX IF NOT EXISTS idx_anchors_settled ON anchors(settled, block_height)
 CREATE INDEX IF NOT EXISTS idx_receipts_seq ON receipts(shard_seq);
 CREATE INDEX IF NOT EXISTS idx_receipts_created ON receipts(created_at DESC);
 `
-			_, err := tx.Exec(scaleDDL)
-			return err
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := tx.ExecContext(context.Background(), scaleDDL)
+	return err
 }
 
 func extractOfferIDJSON(raw []byte) string {
@@ -587,19 +585,19 @@ func (d *DB) AllowPublicChirpHashes(hexHashes []string, nowUnix int64) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(`INSERT OR IGNORE INTO public_chirp_hashes (hash, created_at) VALUES (?, ?)`)
+	stmt, err := tx.PrepareContext(context.Background(), `INSERT OR IGNORE INTO public_chirp_hashes (hash, created_at) VALUES (?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, h := range hexHashes {
 		if h = strings.ToLower(strings.TrimSpace(h)); len(h) == 64 {
-			if _, eErr := stmt.Exec(h, nowUnix); eErr != nil {
+			if _, eErr := stmt.ExecContext(context.Background(), h, nowUnix); eErr != nil {
 				return eErr
 			}
 		}
@@ -614,19 +612,19 @@ func (d *DB) RevokePublicChirpHashes(hexHashes []string) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.Prepare(`DELETE FROM public_chirp_hashes WHERE hash = ?`)
+	stmt, err := tx.PrepareContext(context.Background(), `DELETE FROM public_chirp_hashes WHERE hash = ?`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, h := range hexHashes {
 		if h = strings.ToLower(strings.TrimSpace(h)); len(h) == 64 {
-			if _, eErr := stmt.Exec(h); eErr != nil {
+			if _, eErr := stmt.ExecContext(context.Background(), h); eErr != nil {
 				return eErr
 			}
 		}
@@ -638,7 +636,7 @@ func (d *DB) RevokePublicChirpHashes(hexHashes []string) error {
 func (d *DB) ListPublicChirpHashes() ([]string, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT hash FROM public_chirp_hashes`)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT hash FROM public_chirp_hashes`)
 	if err != nil {
 		return nil, err
 	}

@@ -41,30 +41,30 @@ type DomainDensity struct {
 
 // AppendEvent durably stores an admitted output and returns its monotonic seq and whether it was new.
 func (s *Store) AppendEvent(ev StoredEvent) (int64, bool, error) {
-	return s.AppendEventWithCarrierClaim(ev, "")
+	return s.AppendEventWithCarrierClaimCtx(context.Background(), ev, "")
+}
+
+// AppendEventCtx durably stores an admitted output with ctx.
+func (s *Store) AppendEventCtx(ctx context.Context, ev StoredEvent) (int64, bool, error) {
+	return s.AppendEventWithCarrierClaimCtx(ctx, ev, "")
 }
 
 // AppendEventWithCarrierClaim atomically claims fundingOutpoint (when non-empty) AND appends/upgrades
 // the admitted event inside ONE transaction (or Pebble WAL group-commit batch when fastStore is enabled).
 func (s *Store) AppendEventWithCarrierClaim(ev StoredEvent, fundingOutpoint string) (int64, bool, error) {
+	return s.AppendEventWithCarrierClaimCtx(context.Background(), ev, fundingOutpoint)
+}
+
+// AppendEventWithCarrierClaimCtx atomically claims fundingOutpoint and appends/upgrades the event with ctx.
+func (s *Store) AppendEventWithCarrierClaimCtx(ctx context.Context, ev StoredEvent, fundingOutpoint string) (int64, bool, error) {
 	if fs := s.fastStore(); fs != nil {
 		return fs.AppendEventWithCarrierClaim(ev, fundingOutpoint)
 	}
 	// Write content-addressed BEEF blob OUTSIDE s.mu so disk temp+rename never blocks SQLite readers/writers!
 	blobs := s.BlobStore()
-	var inlineBEEF []byte
-	if len(ev.BEEF) > 0 {
-		if blobs != nil && ev.TxID != "" {
-			if txHash, hErr := chainhash.NewHashFromHex(ev.TxID); hErr == nil && txHash != nil {
-				if pErr := blobs.Put(context.Background(), *txHash, ev.BEEF); pErr != nil {
-					return 0, false, pErr
-				}
-			} else {
-				inlineBEEF = ev.BEEF
-			}
-		} else {
-			inlineBEEF = ev.BEEF
-		}
+	inlineBEEF, err := persistEventBEEFBlob(ctx, blobs, ev.TxID, ev.BEEF)
+	if err != nil {
+		return 0, false, err
 	}
 	doms, _ := json.Marshal(ev.Domains)
 	pJSON, err := json.Marshal(ev.Payload)
@@ -78,44 +78,23 @@ func (s *Store) AppendEventWithCarrierClaim(ev StoredEvent, fundingOutpoint stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	tx, err := s.sql.Begin()
+	tx, err := s.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if fundingOutpoint != "" && ev.TxID != "" {
-		var existingCarrierTx, sweptBy string
-		cErr := tx.QueryRow(
-			`SELECT carrier_txid, swept_by_txid FROM hub_carrier_outpoints WHERE funding_outpoint = ?`,
-			fundingOutpoint,
-		).Scan(&existingCarrierTx, &sweptBy)
-		if cErr == nil {
-			if sweptBy != "" {
-				return 0, false, ErrCarrierRetracted
-			}
-			if existingCarrierTx != ev.TxID {
-				return 0, false, ErrCarrierFundingReused
-			}
-		} else if errors.Is(cErr, sql.ErrNoRows) {
-			if _, iErr := tx.Exec(`
-				INSERT INTO hub_carrier_outpoints (funding_outpoint, carrier_txid, carrier_outpoint, topic, swept_by_txid, admitted_at)
-				VALUES (?, ?, ?, ?, '', ?)`,
-				fundingOutpoint, ev.TxID, ev.Outpoint, ev.Topic, time.Now().UnixMilli()); iErr != nil {
-				return 0, false, iErr
-			}
-		} else {
-			return 0, false, cErr
-		}
+	if err := claimCarrierOutpointTx(ctx, tx, ev, fundingOutpoint); err != nil {
+		return 0, false, err
 	}
 
 	var existingSeq int64
 	var existingHeight int64
 	var existingBEEF []byte
-	err = tx.QueryRow(`SELECT seq, COALESCE(block_height, 0), beef FROM hub_events WHERE outpoint = ?`, ev.Outpoint).Scan(&existingSeq, &existingHeight, &existingBEEF)
+	err = tx.QueryRowContext(ctx, `SELECT seq, COALESCE(block_height, 0), beef FROM hub_events WHERE outpoint = ?`, ev.Outpoint).Scan(&existingSeq, &existingHeight, &existingBEEF)
 	if err == nil {
 		if len(ev.BEEF) > 0 && (ev.BlockHeight > existingHeight || (ev.BlockHeight > 0 && len(inlineBEEF) > 0 && !bytes.Equal(existingBEEF, inlineBEEF)) || (ev.BlockHeight > 0 && blobs != nil)) {
-			if _, uErr := tx.Exec(`UPDATE hub_events SET beef = ?, block_height = ? WHERE outpoint = ?`, inlineBEEF, ev.BlockHeight, ev.Outpoint); uErr != nil {
+			if _, uErr := tx.ExecContext(ctx, `UPDATE hub_events SET beef = ?, block_height = ? WHERE outpoint = ?`, inlineBEEF, ev.BlockHeight, ev.Outpoint); uErr != nil {
 				return existingSeq, false, uErr
 			}
 		}
@@ -127,7 +106,7 @@ func (s *Store) AppendEventWithCarrierClaim(ev StoredEvent, fundingOutpoint stri
 	if !errors.Is(err, sql.ErrNoRows) {
 		return 0, false, err
 	}
-	res, err := tx.Exec(`
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO hub_events (outpoint, topic, txid, vout, kind, pub, domains_json, payload_json, beef, exp, admitted_at, spent, block_height)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
 		ev.Outpoint, ev.Topic, ev.TxID, ev.Vout, string(ev.Kind), ev.Pub, string(doms), pJSON, inlineBEEF, ev.Exp, ev.AdmittedAt, ev.BlockHeight)
@@ -144,30 +123,82 @@ func (s *Store) AppendEventWithCarrierClaim(ev StoredEvent, fundingOutpoint stri
 	return seq, true, nil
 }
 
-func hydrateEventBEEF(blobs BlobStore, e *StoredEvent) {
+func persistEventBEEFBlob(ctx context.Context, blobs BlobStore, txid string, rawBEEF []byte) ([]byte, error) {
+	if len(rawBEEF) == 0 {
+		return nil, nil
+	}
+	if blobs == nil || txid == "" {
+		return rawBEEF, nil
+	}
+	txHash, hErr := chainhash.NewHashFromHex(txid)
+	if hErr != nil || txHash == nil {
+		return rawBEEF, nil
+	}
+	if pErr := blobs.Put(ctx, *txHash, rawBEEF); pErr != nil {
+		return nil, pErr
+	}
+	return nil, nil
+}
+
+func claimCarrierOutpointTx(ctx context.Context, tx *sql.Tx, ev StoredEvent, fundingOutpoint string) error {
+	if fundingOutpoint == "" || ev.TxID == "" {
+		return nil
+	}
+	var existingCarrierTx, sweptBy string
+	cErr := tx.QueryRowContext(
+		ctx,
+		`SELECT carrier_txid, swept_by_txid FROM hub_carrier_outpoints WHERE funding_outpoint = ?`,
+		fundingOutpoint,
+	).Scan(&existingCarrierTx, &sweptBy)
+	switch {
+	case cErr == nil:
+		if sweptBy != "" {
+			return ErrCarrierRetracted
+		}
+		if existingCarrierTx != ev.TxID {
+			return ErrCarrierFundingReused
+		}
+		return nil
+	case errors.Is(cErr, sql.ErrNoRows):
+		_, iErr := tx.ExecContext(ctx, `
+			INSERT INTO hub_carrier_outpoints (funding_outpoint, carrier_txid, carrier_outpoint, topic, swept_by_txid, admitted_at)
+			VALUES (?, ?, ?, ?, '', ?)`,
+			fundingOutpoint, ev.TxID, ev.Outpoint, ev.Topic, time.Now().UnixMilli())
+		return iErr
+	default:
+		return cErr
+	}
+}
+
+func hydrateEventBEEF(ctx context.Context, blobs BlobStore, e *StoredEvent) {
 	if len(e.BEEF) > 0 || blobs == nil || e.TxID == "" {
 		return
 	}
 	if txHash, err := chainhash.NewHashFromHex(e.TxID); err == nil && txHash != nil {
-		if raw, gErr := blobs.Get(context.Background(), *txHash); gErr == nil && len(raw) > 0 {
+		if raw, gErr := blobs.Get(ctx, *txHash); gErr == nil && len(raw) > 0 {
 			e.BEEF = raw
 		}
 	}
 }
 
-func (s *Store) hydrateEventBEEFLocked(e *StoredEvent) {
-	hydrateEventBEEF(s.blobs, e)
+func (s *Store) hydrateEventBEEFLocked(ctx context.Context, e *StoredEvent) {
+	hydrateEventBEEF(ctx, s.blobs, e)
 }
 
 // FindEventTopicByOutpoint reports whether an outpoint was previously admitted and whether it is spent.
 func (s *Store) FindEventTopicByOutpoint(outpoint string) (topic string, spent bool, found bool, err error) {
+	return s.FindEventTopicByOutpointCtx(context.Background(), outpoint)
+}
+
+// FindEventTopicByOutpointCtx reports whether an outpoint was previously admitted with ctx.
+func (s *Store) FindEventTopicByOutpointCtx(ctx context.Context, outpoint string) (topic string, spent bool, found bool, err error) {
 	if fs := s.fastStore(); fs != nil {
 		return fs.FindEventTopicByOutpoint(outpoint)
 	}
 	rdb, release := s.rdb()
 	defer release()
 	var sp int
-	err = rdb.QueryRow(`SELECT topic, spent FROM hub_events WHERE outpoint = ?`, outpoint).Scan(&topic, &sp)
+	err = rdb.QueryRowContext(ctx, `SELECT topic, spent FROM hub_events WHERE outpoint = ?`, outpoint).Scan(&topic, &sp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, false, nil
 	}
@@ -179,6 +210,11 @@ func (s *Store) FindEventTopicByOutpoint(outpoint string) (topic string, spent b
 
 // MarkOutpointSpent marks a previously admitted Hub event outpoint as spent so it is excluded from active scans.
 func (s *Store) MarkOutpointSpent(outpoint string) (string, bool, error) {
+	return s.MarkOutpointSpentCtx(context.Background(), outpoint)
+}
+
+// MarkOutpointSpentCtx marks a previously admitted Hub event outpoint as spent with ctx.
+func (s *Store) MarkOutpointSpentCtx(ctx context.Context, outpoint string) (string, bool, error) {
 	if fs := s.fastStore(); fs != nil {
 		return fs.MarkOutpointSpent(outpoint)
 	}
@@ -186,7 +222,7 @@ func (s *Store) MarkOutpointSpent(outpoint string) (string, bool, error) {
 	defer s.mu.Unlock()
 	var topic string
 	var sp int
-	err := s.sql.QueryRow(`SELECT topic, spent FROM hub_events WHERE outpoint = ?`, outpoint).Scan(&topic, &sp)
+	err := s.sql.QueryRowContext(ctx, `SELECT topic, spent FROM hub_events WHERE outpoint = ?`, outpoint).Scan(&topic, &sp)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -194,7 +230,7 @@ func (s *Store) MarkOutpointSpent(outpoint string) (string, bool, error) {
 		return "", false, err
 	}
 	if sp == 0 {
-		if _, err := s.sql.Exec(`UPDATE hub_events SET spent = 1 WHERE outpoint = ?`, outpoint); err != nil {
+		if _, err := s.sql.ExecContext(ctx, `UPDATE hub_events SET spent = 1 WHERE outpoint = ?`, outpoint); err != nil {
 			return "", false, err
 		}
 	}
@@ -204,9 +240,14 @@ func (s *Store) MarkOutpointSpent(outpoint string) (string, bool, error) {
 // EvictEventsFromHeight removes all persisted Hub events anchored at block_height >= forkHeight
 // (triggered on verified chain reorgs) and returns the evicted events so lookup services can evict them too.
 func (s *Store) EvictEventsFromHeight(forkHeight uint32) ([]StoredEvent, error) {
+	return s.EvictEventsFromHeightCtx(context.Background(), forkHeight)
+}
+
+// EvictEventsFromHeightCtx removes persisted Hub events at block_height >= forkHeight with ctx.
+func (s *Store) EvictEventsFromHeightCtx(ctx context.Context, forkHeight uint32) ([]StoredEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rows, err := s.sql.Query(`
+	rows, err := s.sql.QueryContext(ctx, `
 		SELECT seq, outpoint, topic, txid, vout, kind, pub, domains_json, payload_json, beef, block_height, exp, admitted_at
 		FROM hub_events WHERE block_height >= ? AND block_height > 0`, forkHeight)
 	if err != nil {
@@ -225,7 +266,7 @@ func (s *Store) EvictEventsFromHeight(forkHeight uint32) ([]StoredEvent, error) 
 		e.Kind = bstack.ArtifactKind(kindStr)
 		_ = json.Unmarshal([]byte(domJSON), &e.Domains)
 		_ = json.Unmarshal(pJSON, &e.Payload)
-		s.hydrateEventBEEFLocked(&e)
+		s.hydrateEventBEEFLocked(ctx, &e)
 		evicted = append(evicted, e)
 	}
 	if err := rows.Err(); err != nil {
@@ -234,7 +275,7 @@ func (s *Store) EvictEventsFromHeight(forkHeight uint32) ([]StoredEvent, error) 
 	}
 	rows.Close()
 	if len(evicted) > 0 {
-		if _, err := s.sql.Exec(`DELETE FROM hub_events WHERE block_height >= ? AND block_height > 0`, forkHeight); err != nil {
+		if _, err := s.sql.ExecContext(ctx, `DELETE FROM hub_events WHERE block_height >= ? AND block_height > 0`, forkHeight); err != nil {
 			return nil, err
 		}
 	}
@@ -243,19 +284,30 @@ func (s *Store) EvictEventsFromHeight(forkHeight uint32) ([]StoredEvent, error) 
 
 // LatestSeq returns the highest monotonic sequence number persisted in hub_events (0 if empty).
 func (s *Store) LatestSeq() int64 {
+	return s.LatestSeqCtx(context.Background())
+}
+
+// LatestSeqCtx returns the highest monotonic sequence number persisted in hub_events with ctx.
+func (s *Store) LatestSeqCtx(ctx context.Context) int64 {
 	if fs := s.fastStore(); fs != nil {
 		return fs.LatestSeq()
 	}
 	rdb, release := s.rdb()
 	defer release()
 	var latest int64
-	_ = rdb.QueryRow(`SELECT COALESCE(MAX(seq), 0) FROM hub_events`).Scan(&latest)
+	_ = rdb.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM hub_events`).Scan(&latest)
 	return latest
 }
 
 // EventsSince loads unexpired events with seq > cursor ordered ascending (for SSE resume & poll floor).
 func (s *Store) EventsSince(cursor int64, domainFilter []string, limit int) ([]StoredEvent, error) {
-	ev, _, _, err := s.EventsSinceScanned(cursor, domainFilter, limit)
+	ev, _, _, err := s.EventsSinceScannedCtx(context.Background(), cursor, domainFilter, limit)
+	return ev, err
+}
+
+// EventsSinceCtx loads unexpired events with seq > cursor with ctx.
+func (s *Store) EventsSinceCtx(ctx context.Context, cursor int64, domainFilter []string, limit int) ([]StoredEvent, error) {
+	ev, _, _, err := s.EventsSinceScannedCtx(ctx, cursor, domainFilter, limit)
 	return ev, err
 }
 
@@ -263,6 +315,11 @@ func (s *Store) EventsSince(cursor int64, domainFilter []string, limit int) ([]S
 // and returns the matched events PLUS the highest raw SQLite seq scanned and raw row count so
 // callers can paginate past non-matching domain windows without truncating backlog replay.
 func (s *Store) EventsSinceScanned(cursor int64, domainFilter []string, limit int) (events []StoredEvent, nextCursor int64, rawCount int, err error) {
+	return s.EventsSinceScannedCtx(context.Background(), cursor, domainFilter, limit)
+}
+
+// EventsSinceScannedCtx loads up to `limit` raw rows with seq > cursor with ctx.
+func (s *Store) EventsSinceScannedCtx(ctx context.Context, cursor int64, domainFilter []string, limit int) (events []StoredEvent, nextCursor int64, rawCount int, err error) {
 	if fs := s.fastStore(); fs != nil {
 		evs, fErr := fs.ListEventsSince(cursor, domainFilter, limit)
 		if fErr != nil {
@@ -294,7 +351,7 @@ func (s *Store) EventsSinceScanned(cursor int64, domainFilter []string, limit in
 		limit = 200
 	}
 	nowMs := time.Now().UnixMilli()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(ctx, `
 		SELECT seq, outpoint, topic, txid, vout, kind, pub, domains_json, payload_json, beef, COALESCE(block_height, 0), exp, admitted_at
 		FROM hub_events
 		WHERE seq > ? AND spent = 0 AND (exp = 0 OR exp > ?)
@@ -331,7 +388,7 @@ func (s *Store) EventsSinceScanned(cursor int64, domainFilter []string, limit in
 		if len(wantDom) > 0 && !matchesAnyDomain(e.Domains, wantDom) {
 			continue
 		}
-		hydrateEventBEEF(blobs, &e)
+		hydrateEventBEEF(ctx, blobs, &e)
 		out = append(out, e)
 	}
 	return out, nextCursor, rawCount, rows.Err()
@@ -371,11 +428,12 @@ func matchesAnyDomain(doms []string, want map[string]bool) bool {
 
 // PruneExpired deletes expired ads from hub_events and garbage-collects unreferenced fileblobs.
 func (s *Store) PruneExpired(nowMs int64) (int64, error) {
+	ctx := context.Background()
 	blobs := s.BlobStore()
 	s.mu.Lock()
 	var expiredTxIDs []string
 	if blobs != nil {
-		if rows, qErr := s.sql.Query(`SELECT DISTINCT txid FROM hub_events WHERE exp > 0 AND exp < ? AND txid != '' LIMIT 5000`, nowMs); qErr == nil {
+		if rows, qErr := s.sql.QueryContext(ctx, `SELECT DISTINCT txid FROM hub_events WHERE exp > 0 AND exp < ? AND txid != '' LIMIT 5000`, nowMs); qErr == nil {
 			defer func() { _ = rows.Close() }()
 			for rows.Next() {
 				var tid string
@@ -386,7 +444,7 @@ func (s *Store) PruneExpired(nowMs int64) (int64, error) {
 			_ = rows.Close()
 		}
 	}
-	res, err := s.sql.Exec(`DELETE FROM hub_events WHERE exp > 0 AND exp < ?`, nowMs)
+	res, err := s.sql.ExecContext(ctx, `DELETE FROM hub_events WHERE exp > 0 AND exp < ?`, nowMs)
 	if err != nil {
 		s.mu.Unlock()
 		return 0, err
@@ -396,7 +454,7 @@ func (s *Store) PruneExpired(nowMs int64) (int64, error) {
 	if blobs != nil && len(expiredTxIDs) > 0 {
 		for _, tid := range expiredTxIDs {
 			var rem int
-			if s.sql.QueryRow(`SELECT 1 FROM hub_events WHERE txid = ? LIMIT 1`, tid).Scan(&rem) == sql.ErrNoRows {
+			if s.sql.QueryRowContext(ctx, `SELECT 1 FROM hub_events WHERE txid = ? LIMIT 1`, tid).Scan(&rem) == sql.ErrNoRows {
 				if h, hErr := chainhash.NewHashFromHex(tid); hErr == nil && h != nil {
 					deleteHashes = append(deleteHashes, *h)
 				}
@@ -406,7 +464,7 @@ func (s *Store) PruneExpired(nowMs int64) (int64, error) {
 	s.mu.Unlock()
 
 	for _, h := range deleteHashes {
-		if dErr := blobs.Delete(context.Background(), h); dErr != nil {
+		if dErr := blobs.Delete(ctx, h); dErr != nil {
 			log.Printf("hub store: delete expired blob %s: %v", h.String(), dErr)
 		}
 	}
@@ -425,13 +483,15 @@ var (
 // Returns ErrCarrierRetracted if a kill-switch sweep already spent fundingOutpoint, or
 // ErrCarrierFundingReused if a different carrierTxID previously claimed fundingOutpoint.
 func (s *Store) ClaimCarrierFundingOutpoint(fundingOutpoint, carrierTxID, carrierOutpoint, topic string) error {
+	ctx := context.Background()
 	if fundingOutpoint == "" || carrierTxID == "" {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var existingTx, sweptBy string
-	err := s.sql.QueryRow(
+	err := s.sql.QueryRowContext(
+		ctx,
 		`SELECT carrier_txid, swept_by_txid FROM hub_carrier_outpoints WHERE funding_outpoint = ?`,
 		fundingOutpoint,
 	).Scan(&existingTx, &sweptBy)
@@ -447,7 +507,7 @@ func (s *Store) ClaimCarrierFundingOutpoint(fundingOutpoint, carrierTxID, carrie
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	_, err = s.sql.Exec(`
+	_, err = s.sql.ExecContext(ctx, `
 		INSERT INTO hub_carrier_outpoints (funding_outpoint, carrier_txid, carrier_outpoint, topic, swept_by_txid, admitted_at)
 		VALUES (?, ?, ?, ?, '', ?)`,
 		fundingOutpoint, carrierTxID, carrierOutpoint, topic, time.Now().UnixMilli())
@@ -459,18 +519,24 @@ func (s *Store) ClaimCarrierFundingOutpoint(fundingOutpoint, carrierTxID, carrie
 // lookups/sync, and returns the retracted carrier outpoint & topic if one was present.
 // Even if no carrier was seen yet, a tombstone row is persisted so a late carrier is refused.
 func (s *Store) MarkCarrierFundingSwept(fundingOutpoint, sweepTxID string) (carrierOutpoint, topic string, hadCarrier bool, err error) {
+	return s.MarkCarrierFundingSweptCtx(context.Background(), fundingOutpoint, sweepTxID)
+}
+
+// MarkCarrierFundingSweptCtx records a verified mineable kill-switch sweep with ctx.
+func (s *Store) MarkCarrierFundingSweptCtx(ctx context.Context, fundingOutpoint, sweepTxID string) (carrierOutpoint, topic string, hadCarrier bool, err error) {
 	if fundingOutpoint == "" || sweepTxID == "" {
 		return "", "", false, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var existingTx string
-	err = s.sql.QueryRow(
+	err = s.sql.QueryRowContext(
+		ctx,
 		`SELECT carrier_txid, carrier_outpoint, topic FROM hub_carrier_outpoints WHERE funding_outpoint = ?`,
 		fundingOutpoint,
 	).Scan(&existingTx, &carrierOutpoint, &topic)
 	if errors.Is(err, sql.ErrNoRows) {
-		_, err = s.sql.Exec(`
+		_, err = s.sql.ExecContext(ctx, `
 			INSERT INTO hub_carrier_outpoints (funding_outpoint, carrier_txid, carrier_outpoint, topic, swept_by_txid, admitted_at)
 			VALUES (?, '', '', '', ?, ?)`,
 			fundingOutpoint, sweepTxID, time.Now().UnixMilli())
@@ -479,14 +545,15 @@ func (s *Store) MarkCarrierFundingSwept(fundingOutpoint, sweepTxID string) (carr
 	if err != nil {
 		return "", "", false, err
 	}
-	if _, err := s.sql.Exec(
+	if _, err := s.sql.ExecContext(
+		ctx,
 		`UPDATE hub_carrier_outpoints SET swept_by_txid = ? WHERE funding_outpoint = ?`,
 		sweepTxID, fundingOutpoint,
 	); err != nil {
 		return "", "", false, err
 	}
 	if carrierOutpoint != "" {
-		if _, err := s.sql.Exec(`UPDATE hub_events SET spent = 1 WHERE outpoint = ?`, carrierOutpoint); err != nil {
+		if _, err := s.sql.ExecContext(ctx, `UPDATE hub_events SET spent = 1 WHERE outpoint = ?`, carrierOutpoint); err != nil {
 			return "", "", false, err
 		}
 		return carrierOutpoint, topic, true, nil
@@ -497,7 +564,13 @@ func (s *Store) MarkCarrierFundingSwept(fundingOutpoint, sweepTxID string) (carr
 // EventsInRange loads unexpired active events with seq >= fromSeq AND seq <= toSeq (ordered ascending)
 // for BRC-149 Application-Layer Object Plane NACK repair.
 func (s *Store) EventsInRange(fromSeq, toSeq int64, topics []string, limit int) ([]StoredEvent, error) {
-	ev, _, _, err := s.EventsInRangeScanned(fromSeq, toSeq, topics, limit)
+	ev, _, _, err := s.EventsInRangeScannedCtx(context.Background(), fromSeq, toSeq, topics, limit)
+	return ev, err
+}
+
+// EventsInRangeCtx loads unexpired active events in [fromSeq, toSeq] with ctx.
+func (s *Store) EventsInRangeCtx(ctx context.Context, fromSeq, toSeq int64, topics []string, limit int) ([]StoredEvent, error) {
+	ev, _, _, err := s.EventsInRangeScannedCtx(ctx, fromSeq, toSeq, topics, limit)
 	return ev, err
 }
 
@@ -505,6 +578,11 @@ func (s *Store) EventsInRange(fromSeq, toSeq int64, topics []string, limit int) 
 // topic filtering, and returns the matched events PLUS the highest raw SQLite seq scanned and raw row count
 // so BRC-149 plane backfill can paginate past 500 frames and non-matching topics without truncation.
 func (s *Store) EventsInRangeScanned(fromSeq, toSeq int64, topics []string, limit int) (events []StoredEvent, nextSeq int64, rawCount int, err error) {
+	return s.EventsInRangeScannedCtx(context.Background(), fromSeq, toSeq, topics, limit)
+}
+
+// EventsInRangeScannedCtx loads up to `limit` raw rows with seq in [fromSeq, toSeq] with ctx.
+func (s *Store) EventsInRangeScannedCtx(ctx context.Context, fromSeq, toSeq int64, topics []string, limit int) (events []StoredEvent, nextSeq int64, rawCount int, err error) {
 	if fs := s.fastStore(); fs != nil {
 		return fs.EventsInRangeScanned(fromSeq, toSeq, topics, limit)
 	}
@@ -521,7 +599,7 @@ func (s *Store) EventsInRangeScanned(fromSeq, toSeq int64, topics []string, limi
 		limit = 200
 	}
 	nowMs := time.Now().UnixMilli()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(ctx, `
 		SELECT seq, outpoint, topic, txid, vout, kind, pub, domains_json, payload_json, beef, COALESCE(block_height, 0), exp, admitted_at
 		FROM hub_events
 		WHERE seq >= ? AND seq <= ? AND spent = 0 AND (exp = 0 OR exp > ?)
@@ -559,7 +637,7 @@ func (s *Store) EventsInRangeScanned(fromSeq, toSeq int64, topics []string, limi
 		if matchedTopic != "" {
 			e.Topic = matchedTopic
 		}
-		hydrateEventBEEF(blobs, &e)
+		hydrateEventBEEF(ctx, blobs, &e)
 		out = append(out, e)
 	}
 	return out, nextSeq, rawCount, rows.Err()
@@ -570,7 +648,7 @@ func (s *Store) DomainDensityStats() ([]DomainDensity, error) {
 	rdb, release := s.rdb()
 	defer release()
 	nowMs := time.Now().UnixMilli()
-	rows, err := rdb.Query(`SELECT kind, domains_json FROM hub_events WHERE spent = 0 AND (exp = 0 OR exp > ?) AND kind IN ('want', 'offer')`, nowMs)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT kind, domains_json FROM hub_events WHERE spent = 0 AND (exp = 0 OR exp > ?) AND kind IN ('want', 'offer')`, nowMs)
 	if err != nil {
 		return nil, err
 	}
@@ -593,9 +671,10 @@ func (s *Store) DomainDensityStats() ([]DomainDensity, error) {
 				c = &DomainDensity{Domain: d}
 				counts[d] = c
 			}
-			if kind == "want" {
+			switch kind {
+			case "want":
 				c.Wants++
-			} else if kind == "offer" {
+			case "offer":
 				c.Offers++
 			}
 		}

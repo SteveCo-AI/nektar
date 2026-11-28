@@ -270,124 +270,148 @@ func decodeOfferCBOR(raw []byte) (OfferAd, []cbor.Pair, error) {
 	}
 	var o OfferAd
 	o.Extra = extra
-	if o.OfferID, err = core.CBORText(m, 1); err != nil {
+	if err := decodeOfferCoreFields(m, &o); err != nil {
 		return OfferAd{}, nil, err
+	}
+	if err := decodeOfferNMUFields(m, &o); err != nil {
+		return OfferAd{}, nil, err
+	}
+	if err := decodeOfferDeliveryFields(m, &o); err != nil {
+		return OfferAd{}, nil, err
+	}
+	return o, extra, nil
+}
+
+func decodeOfferCoreFields(m map[uint64]cbor.Value, o *OfferAd) error {
+	var err error
+	if o.OfferID, err = core.CBORText(m, 1); err != nil {
+		return err
 	}
 	if o.WantID, err = core.CBORText(m, 2); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.Pub, err = core.CBORText(m, 3); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.BuyerPub, err = core.CBORText(m, 4); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.Net, err = core.CBORText(m, 5); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.Domains, err = core.CBORStrings(m, 6); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.PriceSats, err = core.CBORUint(m, 7); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
+	return nil
+}
+
+func decodeOfferNMUFields(m map[uint64]cbor.Value, o *OfferAd) error {
+	var err error
 	if o.Grade, err = core.CBORText(m, 8); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	uc, err := core.CBORUint(m, 9)
 	if err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	o.UnitCount = uint32(uc)
 	if o.SatsPer1kUnits, err = core.CBORUint(m, 10); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.FreshnessClass, err = core.CBORText(m, 11); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.ValidUntilUnix, err = core.CBORInt(m, 12); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.SubjectVersion, err = core.CBORText(m, 13); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.UsageRights, err = core.CBORText(m, 14); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.PricingMode, err = core.CBORText(m, 15); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.SubscriptionSec, err = core.CBORInt(m, 16); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.FeedURL, err = core.CBORText(m, 17); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.Shard, err = core.CBORText(m, 18); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.Leaf, err = core.CBORText(m, 19); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.OntologyID, err = core.CBORText(m, 20); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.EdgesRoot, err = core.CBORText(m, 21); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
+	return nil
+}
+
+func decodeOfferDeliveryFields(m map[uint64]cbor.Value, o *OfferAd) error {
+	var err error
 	if o.ChirpURL, err = core.CBORText(m, 22); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.KeyCommitHex, err = core.CBORText(m, 23); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.PayAddress, err = core.CBORText(m, 24); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.PayIdentityKey, err = core.CBORText(m, 25); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.SellerURL, err = core.CBORText(m, 26); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.BboxOffice, err = core.CBORText(m, 27); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if soBytes, err := core.CBORBytes(m, 28); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	} else if len(soBytes) > 0 {
 		o.SaleOffer = soBytes
 	}
 	if o.Description, err = core.CBORText(m, 29); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.Tags, err = core.CBORStrings(m, 30); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.BondOutpoint, err = core.CBORText(m, 31); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.BondBEEFHex, err = core.CBORText(m, 32); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.IsHub, err = core.CBORBool(m, 33); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.Direct, err = core.CBORBool(m, 34); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	rev, err := core.CBORInt(m, 35)
 	if err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	o.Revision = int(rev)
 	if o.Exp, err = core.CBORInt(m, 36); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
 	if o.PayloadFormat, err = core.CBORText(m, 37); err != nil {
-		return OfferAd{}, nil, err
+		return err
 	}
-	return o, extra, nil
+	return nil
 }
 
 // --- AnnounceAd CBOR ---
@@ -541,6 +565,32 @@ func decodePackRefCBOR(v cbor.Value) (PackRef, error) {
 
 func (a AnnounceAd) DomainTag() []byte { return announceDomainTag }
 
+func encodeHubFeesCBOR(hf *HubFeeAdvert) (cbor.Map, error) {
+	fm := cbor.Map{}
+	if hf.SubmitWantSats > 0 {
+		fm = append(fm, cbor.Pair{Key: uint64(1), Val: hf.SubmitWantSats})
+	}
+	if hf.SubmitOfferSats > 0 {
+		fm = append(fm, cbor.Pair{Key: uint64(2), Val: hf.SubmitOfferSats})
+	}
+	if hf.SubmitAnnounceSats > 0 {
+		fm = append(fm, cbor.Pair{Key: uint64(3), Val: hf.SubmitAnnounceSats})
+	}
+	if hf.BboxSendSats > 0 {
+		fm = append(fm, cbor.Pair{Key: uint64(4), Val: hf.BboxSendSats})
+	}
+	if hf.EgressSatsPer100Events > 0 {
+		fm = append(fm, cbor.Pair{Key: uint64(5), Val: hf.EgressSatsPer100Events})
+	}
+	if hf.EgressMinTopupSats > 0 {
+		fm = append(fm, cbor.Pair{Key: uint64(6), Val: hf.EgressMinTopupSats})
+	}
+	if len(hf.Extra) > 0 {
+		return core.AppendExtraPairs(fm, hubFeesKnownKeys, hf.Extra)
+	}
+	return fm, nil
+}
+
 func (a AnnounceAd) EncodeCanonicalCBOR() ([]byte, error) {
 	m := cbor.Map{
 		{Key: uint64(1), Val: a.Pub},
@@ -548,6 +598,25 @@ func (a AnnounceAd) EncodeCanonicalCBOR() ([]byte, error) {
 		{Key: uint64(6), Val: core.CBORStringsVal(a.Hosts)},
 		{Key: uint64(18), Val: a.Exp},
 	}
+	m = appendAnnounceIdentityFields(m, a)
+	m = appendAnnounceHubFields(m, a)
+	if a.HubFees != nil {
+		fm, err := encodeHubFeesCBOR(a.HubFees)
+		if err != nil {
+			return nil, err
+		}
+		m = append(m, cbor.Pair{Key: uint64(17), Val: fm})
+	}
+	var err error
+	m, err = core.AppendExtraPairs(m, announceKnownKeys, a.Extra)
+	if err != nil {
+		return nil, err
+	}
+	m = core.MaybeAppendGrease(m, core.WireGreaseEnabled())
+	return core.EncodeCBOR(m)
+}
+
+func appendAnnounceIdentityFields(m cbor.Map, a AnnounceAd) cbor.Map {
 	if a.Handle != "" {
 		m = append(m, cbor.Pair{Key: uint64(3), Val: a.Handle})
 	}
@@ -573,6 +642,10 @@ func (a AnnounceAd) EncodeCanonicalCBOR() ([]byte, error) {
 		}
 		m = append(m, cbor.Pair{Key: uint64(10), Val: pks})
 	}
+	return m
+}
+
+func appendAnnounceHubFields(m cbor.Map, a AnnounceAd) cbor.Map {
 	if a.BondOutpoint != "" {
 		m = append(m, cbor.Pair{Key: uint64(11), Val: a.BondOutpoint})
 	}
@@ -591,42 +664,7 @@ func (a AnnounceAd) EncodeCanonicalCBOR() ([]byte, error) {
 	if a.HubTermsURL != "" {
 		m = append(m, cbor.Pair{Key: uint64(16), Val: a.HubTermsURL})
 	}
-	if a.HubFees != nil {
-		fm := cbor.Map{}
-		if a.HubFees.SubmitWantSats > 0 {
-			fm = append(fm, cbor.Pair{Key: uint64(1), Val: a.HubFees.SubmitWantSats})
-		}
-		if a.HubFees.SubmitOfferSats > 0 {
-			fm = append(fm, cbor.Pair{Key: uint64(2), Val: a.HubFees.SubmitOfferSats})
-		}
-		if a.HubFees.SubmitAnnounceSats > 0 {
-			fm = append(fm, cbor.Pair{Key: uint64(3), Val: a.HubFees.SubmitAnnounceSats})
-		}
-		if a.HubFees.BboxSendSats > 0 {
-			fm = append(fm, cbor.Pair{Key: uint64(4), Val: a.HubFees.BboxSendSats})
-		}
-		if a.HubFees.EgressSatsPer100Events > 0 {
-			fm = append(fm, cbor.Pair{Key: uint64(5), Val: a.HubFees.EgressSatsPer100Events})
-		}
-		if a.HubFees.EgressMinTopupSats > 0 {
-			fm = append(fm, cbor.Pair{Key: uint64(6), Val: a.HubFees.EgressMinTopupSats})
-		}
-		if len(a.HubFees.Extra) > 0 {
-			var fErr error
-			fm, fErr = core.AppendExtraPairs(fm, hubFeesKnownKeys, a.HubFees.Extra)
-			if fErr != nil {
-				return nil, fErr
-			}
-		}
-		m = append(m, cbor.Pair{Key: uint64(17), Val: fm})
-	}
-	var err error
-	m, err = core.AppendExtraPairs(m, announceKnownKeys, a.Extra)
-	if err != nil {
-		return nil, err
-	}
-	m = core.MaybeAppendGrease(m, core.WireGreaseEnabled())
-	return core.EncodeCBOR(m)
+	return m
 }
 
 func decodeAnnounceCBOR(raw []byte) (AnnounceAd, []cbor.Pair, error) {
@@ -640,93 +678,123 @@ func decodeAnnounceCBOR(raw []byte) (AnnounceAd, []cbor.Pair, error) {
 	}
 	var a AnnounceAd
 	a.Extra = extra
-	if a.Pub, err = core.CBORText(m, 1); err != nil {
+	if err := decodeAnnounceIdentityFields(m, &a); err != nil {
 		return AnnounceAd{}, nil, err
 	}
-	if a.Net, err = core.CBORText(m, 2); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.Handle, err = core.CBORText(m, 3); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.PublicURL, err = core.CBORText(m, 4); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.BboxOffice, err = core.CBORText(m, 5); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.Hosts, err = core.CBORStrings(m, 6); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.Domains, err = core.CBORStrings(m, 7); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.SellDomains, err = core.CBORStrings(m, 8); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.BountyDomains, err = core.CBORStrings(m, 9); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if rawPacks, err := core.CBORArray(m, 10); err != nil {
-		return AnnounceAd{}, nil, err
-	} else if len(rawPacks) > 0 {
-		a.Packs = make([]PackRef, len(rawPacks))
-		for i, item := range rawPacks {
-			pk, pErr := decodePackRefCBOR(item)
-			if pErr != nil {
-				return AnnounceAd{}, nil, fmt.Errorf("bstack: pack[%d]: %w", i, pErr)
-			}
-			a.Packs[i] = pk
-		}
-	}
-	if a.BondOutpoint, err = core.CBORText(m, 11); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.BondBEEFHex, err = core.CBORText(m, 12); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.IsHub, err = core.CBORBool(m, 13); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.HubRole, err = core.CBORText(m, 14); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.HubPayIdentityKey, err = core.CBORText(m, 15); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if a.HubTermsURL, err = core.CBORText(m, 16); err != nil {
-		return AnnounceAd{}, nil, err
-	}
-	if fv, ok := m[17]; ok {
-		fm, fExtra, fErr := core.SplitCBORMap(fv, hubFeesKnownKeys)
-		if fErr != nil {
-			return AnnounceAd{}, nil, fmt.Errorf("bstack: hubFees: %w", fErr)
-		}
-		hf := &HubFeeAdvert{Extra: fExtra}
-		if hf.SubmitWantSats, err = core.CBORUint(fm, 1); err != nil {
-			return AnnounceAd{}, nil, err
-		}
-		if hf.SubmitOfferSats, err = core.CBORUint(fm, 2); err != nil {
-			return AnnounceAd{}, nil, err
-		}
-		if hf.SubmitAnnounceSats, err = core.CBORUint(fm, 3); err != nil {
-			return AnnounceAd{}, nil, err
-		}
-		if hf.BboxSendSats, err = core.CBORUint(fm, 4); err != nil {
-			return AnnounceAd{}, nil, err
-		}
-		if hf.EgressSatsPer100Events, err = core.CBORUint(fm, 5); err != nil {
-			return AnnounceAd{}, nil, err
-		}
-		if hf.EgressMinTopupSats, err = core.CBORUint(fm, 6); err != nil {
-			return AnnounceAd{}, nil, err
-		}
-		a.HubFees = hf
-	}
-	if a.Exp, err = core.CBORInt(m, 18); err != nil {
+	if err := decodeAnnounceHubFields(m, &a); err != nil {
 		return AnnounceAd{}, nil, err
 	}
 	return a, extra, nil
+}
+
+func decodeAnnounceIdentityFields(m map[uint64]cbor.Value, a *AnnounceAd) error {
+	var err error
+	if a.Pub, err = core.CBORText(m, 1); err != nil {
+		return err
+	}
+	if a.Net, err = core.CBORText(m, 2); err != nil {
+		return err
+	}
+	if a.Handle, err = core.CBORText(m, 3); err != nil {
+		return err
+	}
+	if a.PublicURL, err = core.CBORText(m, 4); err != nil {
+		return err
+	}
+	if a.BboxOffice, err = core.CBORText(m, 5); err != nil {
+		return err
+	}
+	if a.Hosts, err = core.CBORStrings(m, 6); err != nil {
+		return err
+	}
+	if a.Domains, err = core.CBORStrings(m, 7); err != nil {
+		return err
+	}
+	if a.SellDomains, err = core.CBORStrings(m, 8); err != nil {
+		return err
+	}
+	if a.BountyDomains, err = core.CBORStrings(m, 9); err != nil {
+		return err
+	}
+	if a.Packs, err = decodeAnnouncePacks(m); err != nil {
+		return err
+	}
+	return nil
+}
+
+func decodeAnnouncePacks(m map[uint64]cbor.Value) ([]PackRef, error) {
+	rawPacks, err := core.CBORArray(m, 10)
+	if err != nil || len(rawPacks) == 0 {
+		return nil, err
+	}
+	packs := make([]PackRef, len(rawPacks))
+	for i, item := range rawPacks {
+		pk, pErr := decodePackRefCBOR(item)
+		if pErr != nil {
+			return nil, fmt.Errorf("bstack: pack[%d]: %w", i, pErr)
+		}
+		packs[i] = pk
+	}
+	return packs, nil
+}
+
+func decodeAnnounceHubFields(m map[uint64]cbor.Value, a *AnnounceAd) error {
+	var err error
+	if a.BondOutpoint, err = core.CBORText(m, 11); err != nil {
+		return err
+	}
+	if a.BondBEEFHex, err = core.CBORText(m, 12); err != nil {
+		return err
+	}
+	if a.IsHub, err = core.CBORBool(m, 13); err != nil {
+		return err
+	}
+	if a.HubRole, err = core.CBORText(m, 14); err != nil {
+		return err
+	}
+	if a.HubPayIdentityKey, err = core.CBORText(m, 15); err != nil {
+		return err
+	}
+	if a.HubTermsURL, err = core.CBORText(m, 16); err != nil {
+		return err
+	}
+	if fv, ok := m[17]; ok {
+		if a.HubFees, err = decodeHubFeesCBOR(fv); err != nil {
+			return err
+		}
+	}
+	if a.Exp, err = core.CBORInt(m, 18); err != nil {
+		return err
+	}
+	return nil
+}
+
+func decodeHubFeesCBOR(fv cbor.Value) (*HubFeeAdvert, error) {
+	fm, fExtra, fErr := core.SplitCBORMap(fv, hubFeesKnownKeys)
+	if fErr != nil {
+		return nil, fmt.Errorf("bstack: hubFees: %w", fErr)
+	}
+	hf := &HubFeeAdvert{Extra: fExtra}
+	var err error
+	if hf.SubmitWantSats, err = core.CBORUint(fm, 1); err != nil {
+		return nil, err
+	}
+	if hf.SubmitOfferSats, err = core.CBORUint(fm, 2); err != nil {
+		return nil, err
+	}
+	if hf.SubmitAnnounceSats, err = core.CBORUint(fm, 3); err != nil {
+		return nil, err
+	}
+	if hf.BboxSendSats, err = core.CBORUint(fm, 4); err != nil {
+		return nil, err
+	}
+	if hf.EgressSatsPer100Events, err = core.CBORUint(fm, 5); err != nil {
+		return nil, err
+	}
+	if hf.EgressMinTopupSats, err = core.CBORUint(fm, 6); err != nil {
+		return nil, err
+	}
+	return hf, nil
 }
 
 // --- AttestationAd CBOR ---

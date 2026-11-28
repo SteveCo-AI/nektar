@@ -2,6 +2,7 @@ import type { RepoTreeEntry } from '../lib/types'
 
 export interface DiffChange {
   kind: 'added' | 'modified' | 'deleted' | string
+  status?: 'added' | 'modified' | 'deleted' | string
   path: string
   oldBlobHash?: string
   newBlobHash?: string

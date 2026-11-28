@@ -158,40 +158,9 @@ func VerifyCheckpointBondBEEF(
 		return VerifiedBondSummary{OK: false, TxID: txHash.String(), Vout: vout, BondSats: out.Satoshis, State: st, Reason: "bond operatorPkh mismatch"}
 	}
 
-	settled := false
-	var bh uint32
-	if tx.MerklePath != nil {
-		if len(tx.MerklePath.Path) > core.MaxMerkleProofDepth {
-			return VerifiedBondSummary{OK: false, TxID: txHash.String(), Vout: vout, Reason: "BUMP depth exceeds cap"}
-		}
-		root, rErr := tx.MerklePath.ComputeRoot(txHash)
-		if rErr != nil || root == nil {
-			return VerifiedBondSummary{OK: false, TxID: txHash.String(), Vout: vout, Reason: "BUMP root computation failed"}
-		}
-		bh = tx.MerklePath.BlockHeight
-		if checkHeaders {
-			if tracker == nil {
-				return VerifiedBondSummary{OK: false, TxID: txHash.String(), Vout: vout, Reason: "no chain tracker configured"}
-			}
-			valid, vErr := tracker.IsValidRootForHeight(ctx, root, bh)
-			if vErr != nil {
-				return VerifiedBondSummary{OK: false, TxID: txHash.String(), Vout: vout, Reason: "TrackerUnavailable"}
-			}
-			if !valid {
-				return VerifiedBondSummary{OK: false, TxID: txHash.String(), Vout: vout, Reason: "BUMP root invalid in header chain"}
-			}
-			// Check that bond is not already past its slashable deadline at current tip (fail closed on tracker error).
-			tip, tErr := tracker.CurrentHeight(ctx)
-			if tErr != nil {
-				return VerifiedBondSummary{OK: false, TxID: txHash.String(), Vout: vout, Reason: "TrackerUnavailable"}
-			}
-			if uint64(tip) >= st.Deadline {
-				return VerifiedBondSummary{OK: false, TxID: txHash.String(), Vout: vout, BondSats: out.Satoshis, BlockHeight: bh, State: st, Reason: "bond deadline expired (slashable)"}
-			}
-		}
-		settled = true
-	} else if checkHeaders {
-		return VerifiedBondSummary{OK: false, Settled: false, TxID: txHash.String(), Vout: vout, BondSats: out.Satoshis, State: st, Reason: "unmined bond tx (no BUMP)"}
+	settled, bh, reason := verifyBondSettlement(ctx, tx, txHash, st, tracker, checkHeaders)
+	if reason != "" {
+		return VerifiedBondSummary{OK: false, Settled: false, TxID: txHash.String(), Vout: vout, BondSats: out.Satoshis, BlockHeight: bh, State: st, Reason: reason}
 	}
 
 	return VerifiedBondSummary{
@@ -203,4 +172,50 @@ func VerifyCheckpointBondBEEF(
 		BlockHeight: bh,
 		State:       st,
 	}
+}
+
+func verifyBondSettlement(
+	ctx context.Context,
+	tx *transaction.Transaction,
+	txHash *chainhash.Hash,
+	st *CheckpointBondState,
+	tracker chaintracker.ChainTracker,
+	checkHeaders bool,
+) (bool, uint32, string) {
+	if tx.MerklePath == nil {
+		if checkHeaders {
+			return false, 0, "unmined bond tx (no BUMP)"
+		}
+		return false, 0, ""
+	}
+	if len(tx.MerklePath.Path) > core.MaxMerkleProofDepth {
+		return false, 0, "BUMP depth exceeds cap"
+	}
+	root, rErr := tx.MerklePath.ComputeRoot(txHash)
+	if rErr != nil || root == nil {
+		return false, 0, "BUMP root computation failed"
+	}
+	bh := tx.MerklePath.BlockHeight
+	if !checkHeaders {
+		return true, bh, ""
+	}
+	if tracker == nil {
+		return false, 0, "no chain tracker configured"
+	}
+	valid, vErr := tracker.IsValidRootForHeight(ctx, root, bh)
+	if vErr != nil {
+		return false, 0, "TrackerUnavailable"
+	}
+	if !valid {
+		return false, 0, "BUMP root invalid in header chain"
+	}
+	// Check that bond is not already past its slashable deadline at current tip (fail closed on tracker error).
+	tip, tErr := tracker.CurrentHeight(ctx)
+	if tErr != nil {
+		return false, 0, "TrackerUnavailable"
+	}
+	if uint64(tip) >= st.Deadline {
+		return false, bh, "bond deadline expired (slashable)"
+	}
+	return true, bh, ""
 }

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -20,7 +21,7 @@ type RepoTx struct {
 func (d *DB) RunRepoTx(fn func(tx *RepoTx) error) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -36,18 +37,18 @@ func (rt *RepoTx) AppendFragment(rec FragmentRecord) (FragmentRecord, bool, erro
 }
 
 func (rt *RepoTx) UpdateFragmentCommitHash(shard string, seq int64, commitHash string) error {
-	_, err := rt.tx.Exec(`UPDATE fragments SET commit_hash = ? WHERE shard = ? AND seq = ?`, commitHash, shard, seq)
+	_, err := rt.tx.ExecContext(context.Background(), `UPDATE fragments SET commit_hash = ? WHERE shard = ? AND seq = ?`, commitHash, shard, seq)
 	return err
 }
 
 func (rt *RepoTx) PutMemObject(hash, kind string, body []byte, createdAt int64) error {
-	_, err := rt.tx.Exec(`INSERT OR IGNORE INTO mem_objects (hash, kind, body_json, created_at) VALUES (?, ?, ?, ?)`, hash, kind, body, createdAt)
+	_, err := rt.tx.ExecContext(context.Background(), `INSERT OR IGNORE INTO mem_objects (hash, kind, body_json, created_at) VALUES (?, ?, ?, ?)`, hash, kind, body, createdAt)
 	return err
 }
 
 // ReplaceMemObjectBody replaces a blob's stored payload with its hash-preserving BlobStub during Forget().
 func (rt *RepoTx) ReplaceMemObjectBody(hash string, body []byte) error {
-	_, err := rt.tx.Exec(`UPDATE mem_objects SET body_json = ? WHERE hash = ? AND kind = 'blob'`, body, hash)
+	_, err := rt.tx.ExecContext(context.Background(), `UPDATE mem_objects SET body_json = ? WHERE hash = ? AND kind = 'blob'`, body, hash)
 	return err
 }
 
@@ -56,7 +57,7 @@ func (rt *RepoTx) MarkBlobRedacted(blobHash, reason, tombstoneCommit string, red
 	if blobHash == "" {
 		return nil
 	}
-	_, err := rt.tx.Exec(`
+	_, err := rt.tx.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO redacted_blobs (blob_hash, reason, tombstone_commit, redacted_at)
 		VALUES (?, ?, ?, ?)`, blobHash, reason, tombstoneCommit, redactedAt)
 	return err
@@ -65,19 +66,19 @@ func (rt *RepoTx) MarkBlobRedacted(blobHash, reason, tombstoneCommit string, red
 // ForgetFragmentRow shreds local plaintext/ciphertext/keyed_meta/FTS5/graph/NMU metadata for (shard, seq)
 // WITHOUT mutating any committed mem_commits row (append-only cryptographic erasure).
 func (rt *RepoTx) ForgetFragmentRow(shard string, seq int64) error {
-	if _, err := rt.tx.Exec(`UPDATE fragments SET data = NULL, ciphertext = NULL, keyed_meta = NULL, chirp_url = '', forgotten = 1 WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	if _, err := rt.tx.ExecContext(context.Background(), `UPDATE fragments SET data = NULL, ciphertext = NULL, keyed_meta = NULL, chirp_url = '', forgotten = 1 WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return err
 	}
-	if _, err := rt.tx.Exec(`DELETE FROM fragments_fts WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	if _, err := rt.tx.ExecContext(context.Background(), `DELETE FROM fragments_fts WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return fmt.Errorf("store: shred fts: %w", err)
 	}
-	if _, err := rt.tx.Exec(`DELETE FROM knowledge_edges WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	if _, err := rt.tx.ExecContext(context.Background(), `DELETE FROM knowledge_edges WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return fmt.Errorf("store: shred knowledge_edges: %w", err)
 	}
-	if _, err := rt.tx.Exec(`DELETE FROM fragment_graph_meta WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	if _, err := rt.tx.ExecContext(context.Background(), `DELETE FROM fragment_graph_meta WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return fmt.Errorf("store: shred fragment_graph_meta: %w", err)
 	}
-	if _, err := rt.tx.Exec(`DELETE FROM fragment_nmu_meta WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	if _, err := rt.tx.ExecContext(context.Background(), `DELETE FROM fragment_nmu_meta WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return fmt.Errorf("store: shred fragment_nmu_meta: %w", err)
 	}
 	return nil
@@ -86,7 +87,7 @@ func (rt *RepoTx) ForgetFragmentRow(shard string, seq int64) error {
 func (rt *RepoTx) GetMemObject(hash string) (string, []byte, error) {
 	var kind string
 	var body []byte
-	err := rt.tx.QueryRow(`SELECT kind, body_json FROM mem_objects WHERE hash = ?`, hash).Scan(&kind, &body)
+	err := rt.tx.QueryRowContext(context.Background(), `SELECT kind, body_json FROM mem_objects WHERE hash = ?`, hash).Scan(&kind, &body)
 	return kind, body, err
 }
 
@@ -97,7 +98,7 @@ func (rt *RepoTx) SaveMemCommit(r MemCommitRow) error {
 	if len(r.ParentsJSON) == 0 {
 		r.ParentsJSON = []byte("[]")
 	}
-	_, err := rt.tx.Exec(`
+	_, err := rt.tx.ExecContext(context.Background(), `
 		INSERT OR IGNORE INTO mem_commits (
 			commit_hash, repo, branch, origin_repo, origin_branch, origin_seq, seq, commit_kind, tree_hash, mpe_root, parents_json,
 			author_pub, model_id, policy_commit, ontology_commit, message, timestamp, signature,
@@ -111,12 +112,12 @@ func (rt *RepoTx) SaveMemCommit(r MemCommitRow) error {
 }
 
 func (rt *RepoTx) GetMemCommit(commitHash string) (MemCommitRow, error) {
-	return scanMemCommit(rt.tx.QueryRow(`SELECT `+memCommitSelectCols+` FROM mem_commits WHERE commit_hash = ?`, commitHash))
+	return scanMemCommit(rt.tx.QueryRowContext(context.Background(), `SELECT `+memCommitSelectCols+` FROM mem_commits WHERE commit_hash = ?`, commitHash))
 }
 
 func (rt *RepoTx) GetMemBranch(repo, branch string) (MemBranchRow, error) {
 	var r MemBranchRow
-	err := rt.tx.QueryRow(`
+	err := rt.tx.QueryRowContext(context.Background(), `
 		SELECT repo, branch, head_commit, genesis_pub, genesis_shard_id, updated_at
 		FROM mem_branches WHERE repo = ? AND branch = ?`, repo, branch).
 		Scan(&r.Repo, &r.Branch, &r.HeadCommit, &r.GenesisPub, &r.GenesisShardID, &r.UpdatedAt)
@@ -125,7 +126,7 @@ func (rt *RepoTx) GetMemBranch(repo, branch string) (MemBranchRow, error) {
 
 func (rt *RepoTx) UpsertMemBranch(r MemBranchRow) error {
 	var exPub, exID, exHead string
-	err := rt.tx.QueryRow(`SELECT head_commit, genesis_pub, genesis_shard_id FROM mem_branches WHERE repo = ? AND branch = ?`, r.Repo, r.Branch).
+	err := rt.tx.QueryRowContext(context.Background(), `SELECT head_commit, genesis_pub, genesis_shard_id FROM mem_branches WHERE repo = ? AND branch = ?`, r.Repo, r.Branch).
 		Scan(&exHead, &exPub, &exID)
 	if err == nil {
 		if r.HeadCommit == "" {
@@ -137,7 +138,7 @@ func (rt *RepoTx) UpsertMemBranch(r MemBranchRow) error {
 		if r.GenesisShardID == "" {
 			r.GenesisShardID = exID
 		}
-		_, err = rt.tx.Exec(`
+		_, err = rt.tx.ExecContext(context.Background(), `
 			UPDATE mem_branches SET head_commit = ?, genesis_pub = ?, genesis_shard_id = ?, updated_at = ?
 			WHERE repo = ? AND branch = ?`,
 			r.HeadCommit, r.GenesisPub, r.GenesisShardID, r.UpdatedAt, r.Repo, r.Branch,
@@ -147,7 +148,7 @@ func (rt *RepoTx) UpsertMemBranch(r MemBranchRow) error {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	_, err = rt.tx.Exec(`
+	_, err = rt.tx.ExecContext(context.Background(), `
 		INSERT INTO mem_branches (repo, branch, head_commit, genesis_pub, genesis_shard_id, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		r.Repo, r.Branch, r.HeadCommit, r.GenesisPub, r.GenesisShardID, r.UpdatedAt,
@@ -158,60 +159,59 @@ func (rt *RepoTx) UpsertMemBranch(r MemBranchRow) error {
 // CompareAndSwapMemBranch atomically advances (repo, branch) only if its current head equals expectedHead.
 func (rt *RepoTx) CompareAndSwapMemBranch(r MemBranchRow, expectedHead string) error {
 	var exPub, exID, exHead string
-	err := rt.tx.QueryRow(`SELECT head_commit, genesis_pub, genesis_shard_id FROM mem_branches WHERE repo = ? AND branch = ?`, r.Repo, r.Branch).
+	err := rt.tx.QueryRowContext(context.Background(), `SELECT head_commit, genesis_pub, genesis_shard_id FROM mem_branches WHERE repo = ? AND branch = ?`, r.Repo, r.Branch).
 		Scan(&exHead, &exPub, &exID)
-	if err == nil {
-		if exHead != expectedHead {
-			return fmt.Errorf("%w: %s/%s expected head %q got %q", ErrBranchConflict, r.Repo, r.Branch, expectedHead, exHead)
+	if errors.Is(err, sql.ErrNoRows) {
+		if expectedHead != "" {
+			return fmt.Errorf("%w: %s/%s missing expected head %q", ErrBranchConflict, r.Repo, r.Branch, expectedHead)
 		}
-		if r.HeadCommit == "" {
-			r.HeadCommit = exHead
-		}
-		if r.GenesisPub == "" {
-			r.GenesisPub = exPub
-		}
-		if r.GenesisShardID == "" {
-			r.GenesisShardID = exID
-		}
-		res, uErr := rt.tx.Exec(`
-			UPDATE mem_branches SET head_commit = ?, genesis_pub = ?, genesis_shard_id = ?, updated_at = ?
-			WHERE repo = ? AND branch = ? AND head_commit = ?`,
-			r.HeadCommit, r.GenesisPub, r.GenesisShardID, r.UpdatedAt, r.Repo, r.Branch, expectedHead,
+		_, err = rt.tx.ExecContext(context.Background(), `
+			INSERT INTO mem_branches (repo, branch, head_commit, genesis_pub, genesis_shard_id, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?)`,
+			r.Repo, r.Branch, r.HeadCommit, r.GenesisPub, r.GenesisShardID, r.UpdatedAt,
 		)
-		if uErr != nil {
-			return uErr
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return fmt.Errorf("%w: %s/%s head changed concurrently", ErrBranchConflict, r.Repo, r.Branch)
-		}
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if expectedHead != "" {
-		return fmt.Errorf("%w: %s/%s missing expected head %q", ErrBranchConflict, r.Repo, r.Branch, expectedHead)
+	if err != nil {
+		return err
 	}
-	_, err = rt.tx.Exec(`
-		INSERT INTO mem_branches (repo, branch, head_commit, genesis_pub, genesis_shard_id, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)`,
-		r.Repo, r.Branch, r.HeadCommit, r.GenesisPub, r.GenesisShardID, r.UpdatedAt,
+	if exHead != expectedHead {
+		return fmt.Errorf("%w: %s/%s expected head %q got %q", ErrBranchConflict, r.Repo, r.Branch, expectedHead, exHead)
+	}
+	if r.HeadCommit == "" {
+		r.HeadCommit = exHead
+	}
+	if r.GenesisPub == "" {
+		r.GenesisPub = exPub
+	}
+	if r.GenesisShardID == "" {
+		r.GenesisShardID = exID
+	}
+	res, uErr := rt.tx.ExecContext(context.Background(), `
+		UPDATE mem_branches SET head_commit = ?, genesis_pub = ?, genesis_shard_id = ?, updated_at = ?
+		WHERE repo = ? AND branch = ? AND head_commit = ?`,
+		r.HeadCommit, r.GenesisPub, r.GenesisShardID, r.UpdatedAt, r.Repo, r.Branch, expectedHead,
 	)
-	return err
+	if uErr != nil {
+		return uErr
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("%w: %s/%s head changed concurrently", ErrBranchConflict, r.Repo, r.Branch)
+	}
+	return nil
 }
 
 func (rt *RepoTx) SaveBatchAnchorStrict(anchor BatchAnchor) error {
 	var existingID, existingRoot, existingTx string
 	var existingSettled, existingBeefLen int
-	err := rt.tx.QueryRow(`SELECT shard_id, root_hex, txid, settled, length(beef) FROM anchors WHERE shard = ? AND n = ?`, anchor.Shard, anchor.N).
+	err := rt.tx.QueryRowContext(context.Background(), `SELECT shard_id, root_hex, txid, settled, length(beef) FROM anchors WHERE shard = ? AND n = ?`, anchor.Shard, anchor.N).
 		Scan(&existingID, &existingRoot, &existingTx, &existingSettled, &existingBeefLen)
 	if err == nil {
 		if existingID != anchor.ShardID || existingRoot != anchor.RootHex || existingTx != anchor.TxID {
 			return fmt.Errorf("store: conflicting local anchor already exists for %s#%d", anchor.Shard, anchor.N)
 		}
 		if len(anchor.Beef) > 0 && ((existingSettled == 0 && anchor.Settled) || existingBeefLen == 0) {
-			_, uErr := rt.tx.Exec(
-				`UPDATE anchors SET beef = ?, settled = ?, block_height = ? WHERE shard = ? AND n = ?`,
+			_, uErr := rt.tx.ExecContext(context.Background(), `UPDATE anchors SET beef = ?, settled = ?, block_height = ? WHERE shard = ? AND n = ?`,
 				anchor.Beef, boolToInt(anchor.Settled || existingSettled != 0), anchor.BlockHeight, anchor.Shard, anchor.N,
 			)
 			return uErr
@@ -221,7 +221,7 @@ func (rt *RepoTx) SaveBatchAnchorStrict(anchor BatchAnchor) error {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	_, err = rt.tx.Exec(`
+	_, err = rt.tx.ExecContext(context.Background(), `
 		INSERT INTO anchors (shard, shard_id, n, size, root_hex, chained_hex, state_hash, mmr_root, txid, beef, settled, block_height, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		anchor.Shard, anchor.ShardID, anchor.N, anchor.Size, anchor.RootHex, anchor.ChainedHex,
@@ -235,7 +235,7 @@ func (d *DB) UpsertMemBranch(r MemBranchRow) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var exPub, exID, exHead string
-	err := d.sql.QueryRow(`SELECT head_commit, genesis_pub, genesis_shard_id FROM mem_branches WHERE repo = ? AND branch = ?`, r.Repo, r.Branch).
+	err := d.sql.QueryRowContext(context.Background(), `SELECT head_commit, genesis_pub, genesis_shard_id FROM mem_branches WHERE repo = ? AND branch = ?`, r.Repo, r.Branch).
 		Scan(&exHead, &exPub, &exID)
 	if err == nil {
 		if r.HeadCommit == "" {
@@ -247,7 +247,7 @@ func (d *DB) UpsertMemBranch(r MemBranchRow) error {
 		if r.GenesisShardID == "" {
 			r.GenesisShardID = exID
 		}
-		_, err = d.sql.Exec(`
+		_, err = d.sql.ExecContext(context.Background(), `
 			UPDATE mem_branches SET head_commit = ?, genesis_pub = ?, genesis_shard_id = ?, updated_at = ?
 			WHERE repo = ? AND branch = ?`,
 			r.HeadCommit, r.GenesisPub, r.GenesisShardID, r.UpdatedAt, r.Repo, r.Branch,
@@ -257,7 +257,7 @@ func (d *DB) UpsertMemBranch(r MemBranchRow) error {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	_, err = d.sql.Exec(`
+	_, err = d.sql.ExecContext(context.Background(), `
 		INSERT INTO mem_branches (repo, branch, head_commit, genesis_pub, genesis_shard_id, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		r.Repo, r.Branch, r.HeadCommit, r.GenesisPub, r.GenesisShardID, r.UpdatedAt,
@@ -270,12 +270,12 @@ func (d *DB) CreateMemBranchStrict(r MemBranchRow) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var exists int
-	if err := d.sql.QueryRow(`SELECT 1 FROM mem_branches WHERE repo = ? AND branch = ?`, r.Repo, r.Branch).Scan(&exists); err == nil {
+	if err := d.sql.QueryRowContext(context.Background(), `SELECT 1 FROM mem_branches WHERE repo = ? AND branch = ?`, r.Repo, r.Branch).Scan(&exists); err == nil {
 		return fmt.Errorf("%w: branch %s/%s already exists", ErrBranchConflict, r.Repo, r.Branch)
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT INTO mem_branches (repo, branch, head_commit, genesis_pub, genesis_shard_id, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		r.Repo, r.Branch, r.HeadCommit, r.GenesisPub, r.GenesisShardID, r.UpdatedAt,
@@ -288,7 +288,7 @@ func (d *DB) GetMemBranch(repo, branch string) (MemBranchRow, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var r MemBranchRow
-	err := rdb.QueryRow(`
+	err := rdb.QueryRowContext(context.Background(), `
 		SELECT repo, branch, head_commit, genesis_pub, genesis_shard_id, updated_at
 		FROM mem_branches WHERE repo = ? AND branch = ?`, repo, branch).
 		Scan(&r.Repo, &r.Branch, &r.HeadCommit, &r.GenesisPub, &r.GenesisShardID, &r.UpdatedAt)
@@ -299,7 +299,7 @@ func (d *DB) GetMemBranch(repo, branch string) (MemBranchRow, error) {
 func (d *DB) ListMemBranches(repo string) ([]MemBranchRow, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT repo, branch, head_commit, genesis_pub, genesis_shard_id, updated_at
 		FROM mem_branches WHERE repo = ?
 		ORDER BY CASE WHEN branch = 'main' THEN 0 ELSE 1 END, branch ASC`, repo)
@@ -322,7 +322,7 @@ func (d *DB) ListMemBranches(repo string) ([]MemBranchRow, error) {
 func (d *DB) ListAllMemRepos() ([]string, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT DISTINCT name FROM (
 			SELECT shard AS name FROM fragments
 			UNION
@@ -350,7 +350,7 @@ func (d *DB) SaveMemTag(t MemTagRow) error {
 	if t.AnchorN == 0 && t.AnchorTxID == "" {
 		t.AnchorN = -1
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT INTO mem_tags (repo, tag, commit_hash, anchor_txid, anchor_n, message, author_pub, signature, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		t.Repo, t.Tag, t.CommitHash, t.AnchorTxID, t.AnchorN, t.Message, t.AuthorPub, t.Signature, t.CreatedAt,
@@ -363,7 +363,7 @@ func (d *DB) GetMemTag(repo, tag string) (MemTagRow, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var r MemTagRow
-	err := rdb.QueryRow(`
+	err := rdb.QueryRowContext(context.Background(), `
 		SELECT repo, tag, commit_hash, anchor_txid, anchor_n, message, author_pub, signature, created_at
 		FROM mem_tags WHERE repo = ? AND tag = ?`, repo, tag).
 		Scan(&r.Repo, &r.Tag, &r.CommitHash, &r.AnchorTxID, &r.AnchorN, &r.Message, &r.AuthorPub, &r.Signature, &r.CreatedAt)
@@ -374,7 +374,7 @@ func (d *DB) GetMemTag(repo, tag string) (MemTagRow, error) {
 func (d *DB) ListMemTags(repo string) ([]MemTagRow, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT repo, tag, commit_hash, anchor_txid, anchor_n, message, author_pub, signature, created_at
 		FROM mem_tags WHERE repo = ? ORDER BY created_at DESC, tag ASC`, repo)
 	if err != nil {

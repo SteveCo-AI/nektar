@@ -137,8 +137,11 @@ func parseFastStrictPubEntry(pubHex string) (*pubCacheEntry, error) {
 		return nil, ErrNonCanonicalPubKey
 	}
 	pub, err := dsecp.ParsePubKey(pubBytes)
-	if err != nil || pub == nil {
-		return nil, fmt.Errorf("%w: %v", ErrNonCanonicalPubKey, err)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrNonCanonicalPubKey, err)
+	}
+	if pub == nil {
+		return nil, ErrNonCanonicalPubKey
 	}
 	var arr [33]byte
 	copy(arr[:], pubBytes)
@@ -215,47 +218,51 @@ func FastSignWithPriv(priv *dsecp.PrivateKey, digest32 []byte) ([]byte, error) {
 		if overflow != 0 || k.IsZero() {
 			continue
 		}
-		R := scalarBaseMultComb(&k)
-		if R.Z.isZero() {
-			k.Zero()
-			continue
+		if sigDER, ok := fastSignWithNonce(priv, &z, &k, &blind); ok {
+			return sigDER, nil
 		}
-		zInv := fpInvFast(&R.Z)
-		zInv2 := fpSqr(&zInv)
-		rx := fpMul(&R.X, &zInv2)
-		var rBytes [32]byte
-		rx.putBytes32(&rBytes)
-
-		var r dsecp.ModNScalar
-		r.SetBytes(&rBytes)
-		if r.IsZero() {
-			k.Zero()
-			continue
-		}
-
-		// Blinded modular inversion mod n: kb = k * blind; kbInv = modNInvFast(kb); kInv = kbInv * blind.
-		var kb, kbInv, kInv dsecp.ModNScalar
-		kb.Mul2(&k, &blind)
-		modNInvFast(&kb, &kbInv)
-		kInv.Mul2(&kbInv, &blind)
-		k.Zero()
-		kb.Zero()
-		kbInv.Zero()
-
-		var s dsecp.ModNScalar
-		s.Mul2(&r, &priv.Key)
-		s.Add(&z)
-		s.Mul(&kInv)
-		kInv.Zero()
-		if s.IsZero() {
-			continue
-		}
-		if s.IsOverHalfOrder() {
-			s.Negate()
-		}
-		return decdsa.NewSignature(&r, &s).Serialize(), nil
 	}
 	return decdsa.Sign(priv, digest32).Serialize(), nil
+}
+
+func fastSignWithNonce(priv *dsecp.PrivateKey, z, k, blind *dsecp.ModNScalar) ([]byte, bool) {
+	defer k.Zero()
+	R := scalarBaseMultComb(k)
+	if R.Z.isZero() {
+		return nil, false
+	}
+	zInv := fpInvFast(&R.Z)
+	zInv2 := fpSqr(&zInv)
+	rx := fpMul(&R.X, &zInv2)
+	var rBytes [32]byte
+	rx.putBytes32(&rBytes)
+
+	var r dsecp.ModNScalar
+	r.SetBytes(&rBytes)
+	if r.IsZero() {
+		return nil, false
+	}
+
+	// Blinded modular inversion mod n: kb = k * blind; kbInv = modNInvFast(kb); kInv = kbInv * blind.
+	var kb, kbInv, kInv dsecp.ModNScalar
+	kb.Mul2(k, blind)
+	modNInvFast(&kb, &kbInv)
+	kInv.Mul2(&kbInv, blind)
+	kb.Zero()
+	kbInv.Zero()
+
+	var s dsecp.ModNScalar
+	s.Mul2(&r, &priv.Key)
+	s.Add(z)
+	s.Mul(&kInv)
+	kInv.Zero()
+	if s.IsZero() {
+		return nil, false
+	}
+	if s.IsOverHalfOrder() {
+		s.Negate()
+	}
+	return decdsa.NewSignature(&r, &s).Serialize(), true
 }
 
 // FastVerifyStrictHex validates canonical 33-byte lowercase compressed pubHex, strict minimal low-S DER sigHex,
@@ -274,8 +281,11 @@ func FastVerifyStrictHex(pubHex, sigHex string, digest32 []byte) error {
 		return ErrNonCanonicalDER
 	}
 	sig, err := decdsa.ParseDERSignature(sigBytes)
-	if err != nil || sig == nil {
-		return fmt.Errorf("%w: %v", ErrNonCanonicalDER, err)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrNonCanonicalDER, err)
+	}
+	if sig == nil {
+		return ErrNonCanonicalDER
 	}
 	// Reject trailing bytes and non-minimal DER encodings via exact round-trip serialization.
 	if !EqualBytes(sigBytes, sig.Serialize()) {

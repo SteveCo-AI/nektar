@@ -226,7 +226,7 @@ func authorizeWithContext(policyText string, principal Principal, action string,
 		},
 	}
 
-	dec, diag := ps.IsAuthorized(entities, cedar.Request{
+	dec, diag := cedar.Authorize(ps, entities, cedar.Request{
 		Principal: pUID,
 		Action:    aUID,
 		Resource:  rUID,
@@ -366,7 +366,7 @@ func ProveLevelIsolation(policyText string, minLevel, fragmentLevel int64) (ok b
 		}
 		for _, act := range []string{"read", "disclose"} {
 			aUID := cedar.NewEntityUID(cedar.EntityType("Action"), cedar.String(act))
-			dec, diag := ps.IsAuthorized(entities, cedar.Request{
+			dec, diag := cedar.Authorize(ps, entities, cedar.Request{
 				Principal: pUID,
 				Action:    aUID,
 				Resource:  rUID,

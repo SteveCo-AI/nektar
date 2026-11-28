@@ -451,60 +451,8 @@ func CreateEncryptedArchiveToFile(
 	}
 
 	// 3. Optional workflows.sqlite, hub.sqlite, spend-guard.json, chirp/*, and client-txs/* in dataDir.
-	if strings.TrimSpace(dataDir) != "" {
-		for _, auxDB := range []string{"workflows.sqlite", "hub.sqlite"} {
-			srcDB := filepath.Join(dataDir, auxDB)
-			if fi, sErr := os.Stat(srcDB); sErr == nil && !fi.IsDir() && fi.Size() > 0 {
-				snapPath := filepath.Join(tmpDir, auxDB)
-				if vErr := vacuumSQLiteFileInto(ctx, srcDB, snapPath); vErr != nil {
-					return nil, 0, "", fmt.Errorf("backup: snapshot %s: %w", auxDB, vErr)
-				}
-				if err := addStaged(auxDB, snapPath); err != nil {
-					return nil, 0, "", err
-				}
-			}
-		}
-
-		sgPath := filepath.Join(dataDir, "spend-guard.json")
-		if fi, sErr := os.Stat(sgPath); sErr == nil && !fi.IsDir() && fi.Size() > 0 {
-			sgCopy := filepath.Join(tmpDir, "spend-guard.json")
-			if err := copyFileStream(sgPath, sgCopy); err == nil {
-				if err := addStaged("spend-guard.json", sgCopy); err != nil {
-					return nil, 0, "", err
-				}
-			}
-		}
-
-		for _, dirPrefix := range []string{"chirp", "client-txs"} {
-			subRoot := filepath.Join(dataDir, dirPrefix)
-			if info, statErr := os.Stat(subRoot); statErr == nil && info.IsDir() {
-				var relPaths []string
-				if wErr := filepath.WalkDir(subRoot, func(p string, d os.DirEntry, err error) error {
-					if err != nil || d.IsDir() {
-						return err
-					}
-					rel, rErr := filepath.Rel(dataDir, p)
-					if rErr != nil {
-						return rErr
-					}
-					relSlash := filepath.ToSlash(rel)
-					if !strings.HasPrefix(relSlash, dirPrefix+"/") || strings.Contains(relSlash, "..") {
-						return nil
-					}
-					relPaths = append(relPaths, relSlash)
-					return nil
-				}); wErr != nil {
-					return nil, 0, "", fmt.Errorf("backup: walk %s dir: %w", dirPrefix, wErr)
-				}
-				sort.Strings(relPaths)
-				for _, relSlash := range relPaths {
-					srcFile := filepath.Join(dataDir, filepath.FromSlash(relSlash))
-					if err := addStaged(relSlash, srcFile); err != nil {
-						return nil, 0, "", err
-					}
-				}
-			}
-		}
+	if err := stageOptionalDataDirFiles(ctx, dataDir, tmpDir, addStaged); err != nil {
+		return nil, 0, "", err
 	}
 
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
@@ -517,19 +465,127 @@ func CreateEncryptedArchiveToFile(
 	}
 	members = append(members, stagedMember{name: "manifest.json", path: manifestPath, size: int64(len(manifestBytes))})
 
+	outSize, outHash, err := writeEncryptedArchiveFile(ctx, port.WalletInterface(), manifest, members, now, dstPath)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	return manifest, outSize, outHash, nil
+}
+
+func stageOptionalDataDirFiles(
+	ctx context.Context,
+	dataDir, tmpDir string,
+	addStaged func(arcName, diskPath string) error,
+) error {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil
+	}
+	if err := stageAuxSQLiteDBs(ctx, dataDir, tmpDir, addStaged); err != nil {
+		return err
+	}
+	if err := stageSpendGuardFile(dataDir, tmpDir, addStaged); err != nil {
+		return err
+	}
+	return stageSubdirFiles(dataDir, []string{"chirp", "client-txs"}, addStaged)
+}
+
+func stageAuxSQLiteDBs(ctx context.Context, dataDir, tmpDir string, addStaged func(arcName, diskPath string) error) error {
+	for _, auxDB := range []string{"workflows.sqlite", "hub.sqlite"} {
+		srcDB := filepath.Join(dataDir, auxDB)
+		fi, sErr := os.Stat(srcDB)
+		if sErr != nil || fi.IsDir() || fi.Size() == 0 {
+			continue
+		}
+		snapPath := filepath.Join(tmpDir, auxDB)
+		if vErr := vacuumSQLiteFileInto(ctx, srcDB, snapPath); vErr != nil {
+			return fmt.Errorf("backup: snapshot %s: %w", auxDB, vErr)
+		}
+		if err := addStaged(auxDB, snapPath); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func stageSpendGuardFile(dataDir, tmpDir string, addStaged func(arcName, diskPath string) error) error {
+	sgPath := filepath.Join(dataDir, "spend-guard.json")
+	fi, sErr := os.Stat(sgPath)
+	if sErr != nil || fi.IsDir() || fi.Size() == 0 {
+		return nil
+	}
+	sgCopy := filepath.Join(tmpDir, "spend-guard.json")
+	if err := copyFileStream(sgPath, sgCopy); err != nil {
+		return nil
+	}
+	return addStaged("spend-guard.json", sgCopy)
+}
+
+func stageSubdirFiles(dataDir string, prefixes []string, addStaged func(arcName, diskPath string) error) error {
+	for _, dirPrefix := range prefixes {
+		subRoot := filepath.Join(dataDir, dirPrefix)
+		info, statErr := os.Stat(subRoot)
+		if statErr != nil || !info.IsDir() {
+			continue
+		}
+		relPaths, wErr := collectSubdirRelPaths(dataDir, subRoot, dirPrefix)
+		if wErr != nil {
+			return fmt.Errorf("backup: walk %s dir: %w", dirPrefix, wErr)
+		}
+		for _, relSlash := range relPaths {
+			srcFile := filepath.Join(dataDir, filepath.FromSlash(relSlash))
+			if err := addStaged(relSlash, srcFile); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func collectSubdirRelPaths(dataDir, subRoot, dirPrefix string) ([]string, error) {
+	var relPaths []string
+	err := filepath.WalkDir(subRoot, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, rErr := filepath.Rel(dataDir, p)
+		if rErr != nil {
+			return rErr
+		}
+		relSlash := filepath.ToSlash(rel)
+		if !strings.HasPrefix(relSlash, dirPrefix+"/") || strings.Contains(relSlash, "..") {
+			return nil
+		}
+		relPaths = append(relPaths, relSlash)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(relPaths)
+	return relPaths, nil
+}
+
+func writeEncryptedArchiveFile(
+	ctx context.Context,
+	wallet sdkwallet.Interface,
+	manifest *Manifest,
+	members []stagedMember,
+	now int64,
+	dstPath string,
+) (int64, string, error) {
 	// Envelope encryption: random 32-byte AES-256-GCM DEK wrapped with BRC-42 wallet.Encrypt (self).
 	dek := make([]byte, 32)
 	if _, err := crand.Read(dek); err != nil {
-		return nil, 0, "", fmt.Errorf("backup: generate DEK: %w", err)
+		return 0, "", fmt.Errorf("backup: generate DEK: %w", err)
 	}
 	defer clear(dek)
 
 	baseNonce := make([]byte, 12)
 	if _, err := crand.Read(baseNonce); err != nil {
-		return nil, 0, "", fmt.Errorf("backup: generate nonce: %w", err)
+		return 0, "", fmt.Errorf("backup: generate nonce: %w", err)
 	}
 
-	wrapRes, err := port.WalletInterface().Encrypt(ctx, sdkwallet.EncryptArgs{
+	wrapRes, err := wallet.Encrypt(ctx, sdkwallet.EncryptArgs{
 		EncryptionArgs: sdkwallet.EncryptionArgs{
 			ProtocolID:   backupProtocol,
 			KeyID:        backupKeyID,
@@ -538,7 +594,7 @@ func CreateEncryptedArchiveToFile(
 		Plaintext: dek,
 	}, chain.Originator)
 	if err != nil || wrapRes == nil || len(wrapRes.Ciphertext) == 0 {
-		return nil, 0, "", fmt.Errorf("backup: wallet BRC-42 wrap DEK: %w", err)
+		return 0, "", fmt.Errorf("backup: wallet BRC-42 wrap DEK: %w", err)
 	}
 
 	envHdr := EnvelopeHeader{
@@ -556,99 +612,105 @@ func CreateEncryptedArchiveToFile(
 	}
 	hdrJSON, err := json.Marshal(envHdr)
 	if err != nil {
-		return nil, 0, "", err
+		return 0, "", err
 	}
 
 	blk, err := aes.NewCipher(dek)
 	if err != nil {
-		return nil, 0, "", err
+		return 0, "", err
 	}
 	gcm, err := cipher.NewGCM(blk)
 	if err != nil {
-		return nil, 0, "", err
+		return 0, "", err
 	}
 
 	outFile, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
-		return nil, 0, "", err
+		return 0, "", err
 	}
 	outHasher := sha256.New()
 	var outSize int64
 	outWriter := io.MultiWriter(outFile, outHasher, &byteCounter{n: &outSize})
 
-	if _, err := outWriter.Write([]byte(archiveMagic)); err != nil {
+	if err := writeArchivePreamble(outWriter, hdrJSON); err != nil {
 		_ = outFile.Close()
-		return nil, 0, "", err
+		return 0, "", err
+	}
+	if err := streamTarMembersEncrypted(outWriter, gcm, baseNonce, hdrJSON, members, now); err != nil {
+		_ = outFile.Close()
+		return 0, "", err
+	}
+	if err := outFile.Sync(); err != nil {
+		_ = outFile.Close()
+		return 0, "", err
+	}
+	if err := outFile.Close(); err != nil {
+		return 0, "", err
+	}
+	return outSize, hex.EncodeToString(outHasher.Sum(nil)), nil
+}
+
+func writeArchivePreamble(outWriter io.Writer, hdrJSON []byte) error {
+	if _, err := outWriter.Write([]byte(archiveMagic)); err != nil {
+		return err
 	}
 	var lenBuf [4]byte
 	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(hdrJSON)))
 	if _, err := outWriter.Write(lenBuf[:]); err != nil {
-		_ = outFile.Close()
-		return nil, 0, "", err
+		return err
 	}
-	if _, err := outWriter.Write(hdrJSON); err != nil {
-		_ = outFile.Close()
-		return nil, 0, "", err
-	}
+	_, err := outWriter.Write(hdrJSON)
+	return err
+}
 
+func streamTarMembersEncrypted(
+	outWriter io.Writer,
+	gcm cipher.AEAD,
+	baseNonce, hdrJSON []byte,
+	members []stagedMember,
+	now int64,
+) error {
 	encWriter := newChunkedGCMWriter(outWriter, gcm, baseNonce, hdrJSON)
 	zw, err := zstd.NewWriter(encWriter, zstd.WithEncoderLevel(zstd.SpeedDefault))
 	if err != nil {
-		_ = outFile.Close()
-		return nil, 0, "", fmt.Errorf("backup: zstd writer: %w", err)
+		return fmt.Errorf("backup: zstd writer: %w", err)
 	}
 	tw := tar.NewWriter(zw)
 	copyBuf := make([]byte, 64<<10)
 	for _, m := range members {
-		hdr := &tar.Header{
-			Name:    m.name,
-			Mode:    0o600,
-			Size:    m.size,
-			ModTime: time.Unix(now, 0).UTC(),
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
+		if err := writeTarMember(tw, m, now, copyBuf); err != nil {
 			_ = tw.Close()
 			_ = zw.Close()
-			_ = outFile.Close()
-			return nil, 0, "", err
-		}
-		f, oErr := os.Open(m.path)
-		if oErr != nil {
-			_ = tw.Close()
-			_ = zw.Close()
-			_ = outFile.Close()
-			return nil, 0, "", oErr
-		}
-		_, cErr := io.CopyBuffer(tw, io.LimitReader(f, m.size), copyBuf)
-		_ = f.Close()
-		if cErr != nil {
-			_ = tw.Close()
-			_ = zw.Close()
-			_ = outFile.Close()
-			return nil, 0, "", cErr
+			return err
 		}
 	}
 	if err := tw.Close(); err != nil {
 		_ = zw.Close()
-		_ = outFile.Close()
-		return nil, 0, "", err
+		return err
 	}
 	if err := zw.Close(); err != nil {
-		_ = outFile.Close()
-		return nil, 0, "", err
+		return err
 	}
-	if err := encWriter.Close(); err != nil {
-		_ = outFile.Close()
-		return nil, 0, "", err
+	return encWriter.Close()
+}
+
+func writeTarMember(tw *tar.Writer, m stagedMember, now int64, copyBuf []byte) error {
+	hdr := &tar.Header{
+		Name:    m.name,
+		Mode:    0o600,
+		Size:    m.size,
+		ModTime: time.Unix(now, 0).UTC(),
 	}
-	if err := outFile.Sync(); err != nil {
-		_ = outFile.Close()
-		return nil, 0, "", err
+	if err := tw.WriteHeader(hdr); err != nil {
+		return err
 	}
-	if err := outFile.Close(); err != nil {
-		return nil, 0, "", err
+	f, err := os.Open(m.path)
+	if err != nil {
+		return err
 	}
-	return manifest, outSize, hex.EncodeToString(outHasher.Sum(nil)), nil
+	defer f.Close()
+	_, err = io.CopyBuffer(tw, io.LimitReader(f, m.size), copyBuf)
+	return err
 }
 
 type byteCounter struct {
@@ -816,49 +878,75 @@ func unpackToDir(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, o
 	if wallet == nil {
 		return nil, nil, nil, errors.New("backup: wallet interface required to decrypt archive")
 	}
+	hdr, hdrJSON, isV2, err := readArchiveEnvelopeHeader(r)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	gcm, nonce, err := unwrapBackupAEAD(ctx, wallet, hdr)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	plainStream, v2Reader, err := openArchivePlainStream(r, gcm, nonce, hdrJSON, isV2)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	actualSums, extractedPaths, err := extractTarStreamToDir(plainStream, v2Reader, outDir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	manifest, err := loadAndVerifyArchiveManifest(extractedPaths, actualSums)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return hdr, manifest, extractedPaths, nil
+}
+
+func readArchiveEnvelopeHeader(r io.Reader) (*EnvelopeHeader, []byte, bool, error) {
 	var magicBuf [8]byte
 	if _, err := io.ReadFull(r, magicBuf[:]); err != nil {
-		return nil, nil, nil, errors.New("backup: invalid archive magic header")
+		return nil, nil, false, errors.New("backup: invalid archive magic header")
 	}
 	magic := string(magicBuf[:])
 	if magic != archiveMagic && magic != archiveMagicV1 {
-		return nil, nil, nil, errors.New("backup: invalid archive magic header")
+		return nil, nil, false, errors.New("backup: invalid archive magic header")
 	}
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
-		return nil, nil, nil, errors.New("backup: malformed envelope header length")
+		return nil, nil, false, errors.New("backup: malformed envelope header length")
 	}
 	hdrLen := binary.BigEndian.Uint32(lenBuf[:])
 	if hdrLen == 0 || hdrLen > 1<<20 {
-		return nil, nil, nil, errors.New("backup: malformed envelope header length")
+		return nil, nil, false, errors.New("backup: malformed envelope header length")
 	}
 	hdrJSON := make([]byte, hdrLen)
 	if _, err := io.ReadFull(r, hdrJSON); err != nil {
-		return nil, nil, nil, errors.New("backup: truncated envelope header")
+		return nil, nil, false, errors.New("backup: truncated envelope header")
 	}
 
 	var hdr EnvelopeHeader
 	if err := json.Unmarshal(hdrJSON, &hdr); err != nil {
-		return nil, nil, nil, fmt.Errorf("backup: parse envelope header: %w", err)
+		return nil, nil, false, fmt.Errorf("backup: parse envelope header: %w", err)
 	}
 	if hdr.Compression != "zstd" {
-		return nil, nil, nil, fmt.Errorf("backup: unsupported compression %q", hdr.Compression)
+		return nil, nil, false, fmt.Errorf("backup: unsupported compression %q", hdr.Compression)
 	}
 	isV2 := magic == archiveMagic && hdr.Version == archiveVersion && hdr.Cipher == cipherChunkedGCM1M
 	isV1 := magic == archiveMagicV1 && hdr.Version == archiveVersionV1 && hdr.Cipher == cipherMonolithicGCM
 	if !isV2 && !isV1 {
-		return nil, nil, nil, fmt.Errorf("backup: unsupported archive format v%d (%s/%s)", hdr.Version, hdr.Cipher, hdr.Compression)
+		return nil, nil, false, fmt.Errorf("backup: unsupported archive format v%d (%s/%s)", hdr.Version, hdr.Cipher, hdr.Compression)
 	}
+	return &hdr, hdrJSON, isV2, nil
+}
 
+func unwrapBackupAEAD(ctx context.Context, wallet sdkwallet.Interface, hdr *EnvelopeHeader) (cipher.AEAD, []byte, error) {
 	wrappedDEK, err := base64.StdEncoding.DecodeString(hdr.WrappedDEKB64)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("backup: decode wrapped DEK: %w", err)
+		return nil, nil, fmt.Errorf("backup: decode wrapped DEK: %w", err)
 	}
 	nonce, err := base64.StdEncoding.DecodeString(hdr.NonceB64)
 	if err != nil || len(nonce) != 12 {
-		return nil, nil, nil, errors.New("backup: invalid AES-GCM nonce")
+		return nil, nil, errors.New("backup: invalid AES-GCM nonce")
 	}
-
 	unwrapRes, err := wallet.Decrypt(ctx, sdkwallet.DecryptArgs{
 		EncryptionArgs: sdkwallet.EncryptionArgs{
 			ProtocolID:   backupProtocol,
@@ -868,40 +956,46 @@ func unpackToDir(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, o
 		Ciphertext: wrappedDEK,
 	}, chain.Originator)
 	if err != nil || unwrapRes == nil || len(unwrapRes.Plaintext) != 32 {
-		return nil, nil, nil, fmt.Errorf("backup: wallet BRC-42 unwrap DEK failed (wrong wallet identity?): %w", err)
+		return nil, nil, fmt.Errorf("backup: wallet BRC-42 unwrap DEK failed (wrong wallet identity?): %w", err)
 	}
 	dek := append([]byte(nil), unwrapRes.Plaintext...)
 	defer clear(dek)
 
 	blk, err := aes.NewCipher(dek)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	gcm, err := cipher.NewGCM(blk)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
+	return gcm, nonce, nil
+}
 
-	var plainStream io.Reader
-	var v2Reader *chunkedGCMReader
+func openArchivePlainStream(r io.Reader, gcm cipher.AEAD, nonce, hdrJSON []byte, isV2 bool) (io.Reader, *chunkedGCMReader, error) {
 	if isV2 {
-		v2Reader = newChunkedGCMReader(r, gcm, nonce, hdrJSON)
-		plainStream = v2Reader
-	} else {
-		ct, rErr := io.ReadAll(r)
-		if rErr != nil {
-			return nil, nil, nil, rErr
-		}
-		compressed, oErr := gcm.Open(nil, nonce, ct, hdrJSON)
-		if oErr != nil {
-			return nil, nil, nil, fmt.Errorf("backup: AES-256-GCM authentication failed (tampered or wrong key): %w", oErr)
-		}
-		plainStream = bytes.NewReader(compressed)
+		v2Reader := newChunkedGCMReader(r, gcm, nonce, hdrJSON)
+		return v2Reader, v2Reader, nil
 	}
+	ct, err := io.ReadAll(r)
+	if err != nil {
+		return nil, nil, err
+	}
+	compressed, err := gcm.Open(nil, nonce, ct, hdrJSON)
+	if err != nil {
+		return nil, nil, fmt.Errorf("backup: AES-256-GCM authentication failed (tampered or wrong key): %w", err)
+	}
+	return bytes.NewReader(compressed), nil, nil
+}
 
+func extractTarStreamToDir(
+	plainStream io.Reader,
+	v2Reader *chunkedGCMReader,
+	outDir string,
+) (map[string]FileChecksum, map[string]string, error) {
 	zr, err := zstd.NewReader(plainStream)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("backup: zstd reader: %w", err)
+		return nil, nil, fmt.Errorf("backup: zstd reader: %w", err)
 	}
 	defer zr.Close()
 
@@ -916,67 +1010,78 @@ func unpackToDir(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, o
 			break
 		}
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("backup: read tar entry: %w", err)
+			return nil, nil, fmt.Errorf("backup: read tar entry: %w", err)
 		}
-		cleanName := filepath.ToSlash(filepath.Clean(th.Name))
-		if cleanName == "" || cleanName == "." || strings.HasPrefix(cleanName, "..") || strings.HasPrefix(cleanName, "/") || strings.Contains(cleanName, "../") {
-			return nil, nil, nil, fmt.Errorf("backup: illegal archive entry path %q", th.Name)
+		cleanName, dst, cs, err := extractTarEntry(tr, th.Name, outDir, copyBuf)
+		if err != nil {
+			return nil, nil, err
 		}
-		dst := filepath.Join(outDir, filepath.FromSlash(cleanName))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return nil, nil, nil, err
-		}
-		f, cErr := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-		if cErr != nil {
-			return nil, nil, nil, cErr
-		}
-		h := sha256.New()
-		n, wErr := io.CopyBuffer(io.MultiWriter(f, h), tr, copyBuf)
-		closeErr := f.Close()
-		if wErr != nil {
-			return nil, nil, nil, wErr
-		}
-		if closeErr != nil {
-			return nil, nil, nil, closeErr
-		}
-		actualSums[cleanName] = FileChecksum{
-			Size:   n,
-			SHA256: hex.EncodeToString(h.Sum(nil)),
-		}
+		actualSums[cleanName] = cs
 		extractedPaths[cleanName] = dst
 	}
 	// Drain v2Reader to EOF so final-chunk authentication & trailing-byte rejection always execute!
 	if v2Reader != nil {
 		if _, err := io.CopyBuffer(io.Discard, v2Reader, copyBuf); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 	}
+	return actualSums, extractedPaths, nil
+}
 
+func extractTarEntry(tr *tar.Reader, rawName, outDir string, copyBuf []byte) (string, string, FileChecksum, error) {
+	cleanName := filepath.ToSlash(filepath.Clean(rawName))
+	if cleanName == "" || cleanName == "." || strings.HasPrefix(cleanName, "..") || strings.HasPrefix(cleanName, "/") || strings.Contains(cleanName, "../") {
+		return "", "", FileChecksum{}, fmt.Errorf("backup: illegal archive entry path %q", rawName)
+	}
+	dst := filepath.Join(outDir, filepath.FromSlash(cleanName))
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return "", "", FileChecksum{}, err
+	}
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", "", FileChecksum{}, err
+	}
+	h := sha256.New()
+	n, wErr := io.CopyBuffer(io.MultiWriter(f, h), tr, copyBuf)
+	closeErr := f.Close()
+	if wErr != nil {
+		return "", "", FileChecksum{}, wErr
+	}
+	if closeErr != nil {
+		return "", "", FileChecksum{}, closeErr
+	}
+	return cleanName, dst, FileChecksum{
+		Size:   n,
+		SHA256: hex.EncodeToString(h.Sum(nil)),
+	}, nil
+}
+
+func loadAndVerifyArchiveManifest(extractedPaths map[string]string, actualSums map[string]FileChecksum) (*Manifest, error) {
 	manifestPath, ok := extractedPaths["manifest.json"]
 	if !ok {
-		return nil, nil, nil, errors.New("backup: archive missing manifest.json")
+		return nil, errors.New("backup: archive missing manifest.json")
 	}
 	manifestRaw, err := os.ReadFile(manifestPath)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, err
 	}
 	var manifest Manifest
 	if err := json.Unmarshal(manifestRaw, &manifest); err != nil {
-		return nil, nil, nil, fmt.Errorf("backup: parse manifest.json: %w", err)
+		return nil, fmt.Errorf("backup: parse manifest.json: %w", err)
 	}
 	for name, expected := range manifest.Files {
 		got, exists := actualSums[name]
 		if !exists {
-			return nil, nil, nil, fmt.Errorf("backup: archive missing expected file %q", name)
+			return nil, fmt.Errorf("backup: archive missing expected file %q", name)
 		}
 		if got.Size != expected.Size {
-			return nil, nil, nil, fmt.Errorf("backup: size mismatch for %q (%d != %d)", name, got.Size, expected.Size)
+			return nil, fmt.Errorf("backup: size mismatch for %q (%d != %d)", name, got.Size, expected.Size)
 		}
 		if got.SHA256 != expected.SHA256 {
-			return nil, nil, nil, fmt.Errorf("backup: SHA-256 checksum mismatch for %q", name)
+			return nil, fmt.Errorf("backup: SHA-256 checksum mismatch for %q", name)
 		}
 	}
-	return &hdr, &manifest, extractedPaths, nil
+	return &manifest, nil
 }
 
 var archivedSQLiteDBNames = []string{

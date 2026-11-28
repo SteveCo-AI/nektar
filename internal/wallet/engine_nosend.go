@@ -34,25 +34,56 @@ func (e *Engine) SendNoSendTx(ctx context.Context, txid string) error {
 		},
 	}, e.cfg.Originator)
 	if err != nil {
-		if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
-			if errors.Is(lastErr, ErrBroadcastUnknown) {
-				if mErr := e.MarkSubmissionUnknown(ctx, txid); mErr != nil {
-					e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
-					return errors.Join(lastErr, fmt.Errorf("mark submission_unknown: %w", mErr))
-				}
-			}
-			return lastErr
-		}
-		if errors.Is(err, ErrBroadcastUnknown) {
-			if mErr := e.MarkSubmissionUnknown(ctx, txid); mErr != nil {
-				e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
-				return errors.Join(err, fmt.Errorf("mark submission_unknown: %w", mErr))
-			}
-		}
+		return e.handleSendNoSendFailure(ctx, txid, err)
+	}
+	foundAccepted, err := e.checkSendWithResults(ctx, txid, res.SendWithResults)
+	if err != nil {
 		return err
 	}
+	if !foundAccepted && !e.cfg.InMemoryStore {
+		return e.markUnknownWithLastErr(ctx, txid, fmt.Errorf("%w: SendWith did not confirm acceptance for tx %s", ErrBroadcastUnknown, txid))
+	}
+	_ = e.svc.takeLastErr(txid)
+	e.fuel.Wake()
+	return nil
+}
+
+func (e *Engine) markUnknownIfNeeded(ctx context.Context, txid string, primary error) error {
+	if !errors.Is(primary, ErrBroadcastUnknown) {
+		return primary
+	}
+	if mErr := e.MarkSubmissionUnknown(ctx, txid); mErr != nil {
+		e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
+		return errors.Join(primary, fmt.Errorf("mark submission_unknown: %w", mErr))
+	}
+	return primary
+}
+
+func (e *Engine) markUnknownWithLastErr(ctx context.Context, txid string, fallback error) error {
+	mErr := e.MarkSubmissionUnknown(ctx, txid)
+	if mErr != nil {
+		e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
+	}
+	outErr := fallback
+	if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
+		outErr = fmt.Errorf("%w: %w", ErrBroadcastUnknown, lastErr)
+	}
+	if mErr != nil {
+		return errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+	}
+	return outErr
+}
+
+func (e *Engine) handleSendNoSendFailure(ctx context.Context, txid string, err error) error {
+	if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
+		return e.markUnknownIfNeeded(ctx, txid, lastErr)
+	}
+	return e.markUnknownIfNeeded(ctx, txid, err)
+}
+
+func (e *Engine) checkSendWithResults(ctx context.Context, txid string, results []sdkwallet.SendWithResult) (bool, error) {
 	foundAccepted := false
-	for _, sw := range res.SendWithResults {
+	for _, sw := range results {
 		if sw.Txid.String() != txid {
 			continue
 		}
@@ -60,52 +91,15 @@ func (e *Engine) SendNoSendTx(ctx context.Context, txid string) error {
 		case sdkwallet.ActionResultStatusUnproven:
 			foundAccepted = true
 		case sdkwallet.ActionResultStatusSending:
-			mErr := e.MarkSubmissionUnknown(ctx, txid)
-			if mErr != nil {
-				e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
-			}
-			var outErr error
-			if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
-				outErr = fmt.Errorf("%w: %w", ErrBroadcastUnknown, lastErr)
-			} else {
-				outErr = fmt.Errorf("%w: tx %s still in sending state", ErrBroadcastUnknown, txid)
-			}
-			if mErr != nil {
-				return errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
-			}
-			return outErr
+			return false, e.markUnknownWithLastErr(ctx, txid, fmt.Errorf("%w: tx %s still in sending state", ErrBroadcastUnknown, txid))
 		case sdkwallet.ActionResultStatusFailed:
 			if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
-				if errors.Is(lastErr, ErrBroadcastUnknown) {
-					if mErr := e.MarkSubmissionUnknown(ctx, txid); mErr != nil {
-						e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
-						return errors.Join(lastErr, fmt.Errorf("mark submission_unknown: %w", mErr))
-					}
-				}
-				return lastErr
+				return false, e.markUnknownIfNeeded(ctx, txid, lastErr)
 			}
-			return fmt.Errorf("wallet: broadcast failed for tx %s", txid)
+			return false, fmt.Errorf("wallet: broadcast failed for tx %s", txid)
 		}
 	}
-	if !foundAccepted && !e.cfg.InMemoryStore {
-		mErr := e.MarkSubmissionUnknown(ctx, txid)
-		if mErr != nil {
-			e.logf("wallet: mark submission_unknown %s failed: %v", txid, mErr)
-		}
-		var outErr error
-		if lastErr := e.svc.takeLastErr(txid); lastErr != nil {
-			outErr = fmt.Errorf("%w: %w", ErrBroadcastUnknown, lastErr)
-		} else {
-			outErr = fmt.Errorf("%w: SendWith did not confirm acceptance for tx %s", ErrBroadcastUnknown, txid)
-		}
-		if mErr != nil {
-			return errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
-		}
-		return outErr
-	}
-	_ = e.svc.takeLastErr(txid)
-	e.fuel.Wake()
-	return nil
+	return foundAccepted, nil
 }
 
 // AbortNoSendByTxID looks up the true go-wallet-toolbox action reference for txid and aborts it,
@@ -213,67 +207,80 @@ func (e *Engine) ReconcileOrphanedNoSend(ctx context.Context) (int, error) {
 	_ = rows.Close()
 	aborted := 0
 	for _, c := range cands {
-		if e.svc != nil {
-			// Single verified proof lookup (validates ComputeRoot + IsValidRootForHeight).
-			mp, h, ok, pErr := e.svc.lookupProof(ctx, c.txid)
-			if pErr != nil {
-				// Fail closed on tracker/upstream error.
-				continue
-			}
-			if ok && mp != nil {
-				if h == 0 {
-					h = mp.BlockHeight
-				}
-				txHash, _ := chainhash.NewHashFromHex(c.txid)
-				root, rErr := mp.ComputeRoot(txHash)
-				hdr, hdrErr := e.svc.ChainHeaderByHeight(ctx, h)
-				txObj, _ := e.LoadParsedTx(ctx, c.txid)
-				if rErr == nil && root != nil && hdrErr == nil && hdr != nil && txObj != nil {
-					if e.cfg.InMemoryStore || strings.EqualFold(hdr.MerkleRoot, root.String()) {
-						txObj.MerklePath = mp
-						if e.promoteTxStatusAtomic(ctx, c.id, c.txid, StatusCompleted, txObj, mp, h, hdr.Hash, root.String()) == nil {
-							e.txCache.Put(c.txid, txObj)
-							if e.cfg.OnTxMined != nil {
-								e.cfg.OnTxMined(c.txid, h, mp)
-							}
-						}
-					}
-				}
-				continue
-			}
-			if e.cfg.Chain != nil {
-				raw, rErr := e.cfg.Chain.TxRaw(ctx, c.txid)
-				if rErr == nil && len(raw) > 0 {
-					if parsed, parseErr := transaction.NewTransactionFromBytes(raw); parseErr == nil && parsed.TxID().String() == c.txid {
-						if pErr := e.promoteTxStatusAtomic(ctx, c.id, c.txid, StatusUnproven, parsed, nil, 0, "", ""); pErr != nil {
-							e.logf("wallet: promote recovered nosend %s to unproven failed: %v", c.txid, pErr)
-						}
-						continue
-					}
-				}
-				if rErr == nil && len(raw) == 0 {
-					// Empty response without explicit not-found error: fail closed (never abort on silence).
-					continue
-				}
-				if rErr != nil {
-					low := strings.ToLower(rErr.Error())
-					if !strings.Contains(low, "404") && !strings.Contains(low, "not found") && !strings.Contains(low, "no such") {
-						// Upstream unreachable: fail closed (never abort on network error).
-						continue
-					}
-				}
-				// Never abort from a single-host 404 until the explicit abandon horizon (2*ReservationTTL) passes.
-				if !e.cfg.InMemoryStore && time.Since(c.updatedAt) < 2*e.cfg.ReservationTTL {
-					continue
-				}
-			} else if !e.cfg.InMemoryStore {
-				// No external chain source to rule out broadcast: fail closed on live networks.
-				continue
-			}
-		}
-		if err := e.AbortNoSendByTxID(ctx, c.txid); err == nil {
+		if e.reconcileOneOrphanedNoSend(ctx, c.id, c.txid, c.updatedAt) {
 			aborted++
 		}
 	}
 	return aborted, nil
+}
+
+func (e *Engine) reconcileOneOrphanedNoSend(ctx context.Context, dbTxID int64, txid string, updatedAt time.Time) bool {
+	if e.svc != nil {
+		// Single verified proof lookup (validates ComputeRoot + IsValidRootForHeight).
+		mp, h, ok, pErr := e.svc.lookupProof(ctx, txid)
+		if pErr != nil {
+			// Fail closed on tracker/upstream error.
+			return false
+		}
+		if ok && mp != nil {
+			e.promoteMinedNoSend(ctx, dbTxID, txid, mp, h)
+			return false
+		}
+		if !e.canAbortUnminedNoSend(ctx, dbTxID, txid, updatedAt) {
+			return false
+		}
+	}
+	return e.AbortNoSendByTxID(ctx, txid) == nil
+}
+
+func (e *Engine) promoteMinedNoSend(ctx context.Context, dbTxID int64, txid string, mp *transaction.MerklePath, h uint32) {
+	if h == 0 {
+		h = mp.BlockHeight
+	}
+	txHash, _ := chainhash.NewHashFromHex(txid)
+	root, rErr := mp.ComputeRoot(txHash)
+	hdr, hdrErr := e.svc.ChainHeaderByHeight(ctx, h)
+	txObj, _ := e.LoadParsedTx(ctx, txid)
+	if rErr != nil || root == nil || hdrErr != nil || hdr == nil || txObj == nil {
+		return
+	}
+	if !e.cfg.InMemoryStore && !strings.EqualFold(hdr.MerkleRoot, root.String()) {
+		return
+	}
+	txObj.MerklePath = mp
+	if e.promoteTxStatusAtomic(ctx, dbTxID, txid, StatusCompleted, txObj, mp, h, hdr.Hash, root.String()) == nil {
+		e.txCache.Put(txid, txObj)
+		if e.cfg.OnTxMined != nil {
+			e.cfg.OnTxMined(txid, h, mp)
+		}
+	}
+}
+
+func (e *Engine) canAbortUnminedNoSend(ctx context.Context, dbTxID int64, txid string, updatedAt time.Time) bool {
+	if e.cfg.Chain == nil {
+		// No external chain source to rule out broadcast: fail closed on live networks.
+		return e.cfg.InMemoryStore
+	}
+	raw, rErr := e.cfg.Chain.TxRaw(ctx, txid)
+	if rErr == nil && len(raw) > 0 {
+		if parsed, parseErr := transaction.NewTransactionFromBytes(raw); parseErr == nil && parsed.TxID().String() == txid {
+			if pErr := e.promoteTxStatusAtomic(ctx, dbTxID, txid, StatusUnproven, parsed, nil, 0, "", ""); pErr != nil {
+				e.logf("wallet: promote recovered nosend %s to unproven failed: %v", txid, pErr)
+			}
+			return false
+		}
+	}
+	if rErr == nil && len(raw) == 0 {
+		// Empty response without explicit not-found error: fail closed (never abort on silence).
+		return false
+	}
+	if rErr != nil {
+		low := strings.ToLower(rErr.Error())
+		if !strings.Contains(low, "404") && !strings.Contains(low, "not found") && !strings.Contains(low, "no such") {
+			// Upstream unreachable: fail closed (never abort on network error).
+			return false
+		}
+	}
+	// Never abort from a single-host 404 until the explicit abandon horizon (2*ReservationTTL) passes.
+	return e.cfg.InMemoryStore || time.Since(updatedAt) >= 2*e.cfg.ReservationTTL
 }

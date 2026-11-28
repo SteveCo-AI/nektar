@@ -60,64 +60,77 @@ func (e *Engine) migrateLegacyPool(ctx context.Context, walletDir, legacyFile st
 	beefDir := filepath.Join(walletDir, "txbeef")
 	imported := 0
 	for _, o := range outs {
-		if o.TxID == "" || o.Satoshis == 0 {
-			continue
+		if e.migrateLegacyOutput(ctx, beefDir, o) {
+			imported++
 		}
-		var tx *transaction.Transaction
-		var atomicBeef []byte
-
-		if isHex64(o.TxID) {
-			if rawBeef, rErr := os.ReadFile(filepath.Join(beefDir, o.TxID+".beef")); rErr == nil && len(rawBeef) > 0 {
-				if _, parsed, _, pErr := guard.ParseBEEF(rawBeef, guard.DefaultBound); pErr == nil && parsed != nil {
-					tx = parsed
-					atomicBeef = rawBeef
-				}
-			}
-		}
-		if tx == nil && o.Raw != "" {
-			if parsed, pErr := transaction.NewTransactionFromHex(strings.TrimSpace(o.Raw)); pErr == nil {
-				tx = parsed
-			}
-		}
-		if tx == nil {
-			continue
-		}
-		if o.Bump != "" && tx.MerklePath == nil {
-			if bumpBytes, bErr := hex.DecodeString(strings.TrimSpace(o.Bump)); bErr == nil {
-				if mp, mpErr := transaction.NewMerklePathFromBinary(bumpBytes); mpErr == nil {
-					tx.MerklePath = mp
-				}
-			}
-		}
-		if len(atomicBeef) == 0 {
-			var aErr error
-			atomicBeef, aErr = SafeAtomicBEEF(tx)
-			if aErr != nil {
-				continue
-			}
-		}
-		_, iErr := e.InternalizeAction(WithIncomingInternalize(ctx), sdkwallet.InternalizeActionArgs{
-			Tx:          atomicBeef,
-			Description: "migrated from legacy wallet.json",
-			Labels:      []string{"migrated"},
-			Outputs: []sdkwallet.InternalizeOutput{{
-				OutputIndex: o.Vout,
-				Protocol:    sdkwallet.InternalizeProtocolBasketInsertion,
-				InsertionRemittance: &sdkwallet.BasketInsertion{
-					Basket: BasketFunding,
-					Tags:   []string{"migrated", "fund"},
-				},
-			}},
-		}, e.cfg.Originator)
-		if iErr != nil {
-			e.logf("wallet: migrate output %s:%d skipped: %v", o.TxID, o.Vout, iErr)
-			continue
-		}
-		e.txCache.Put(o.TxID, tx)
-		imported++
 	}
 	_ = os.Rename(poolPath, poolPath+".migrated")
 	return imported, nil
+}
+
+func (e *Engine) migrateLegacyOutput(ctx context.Context, beefDir string, o bwallet.Output) bool {
+	if o.TxID == "" || o.Satoshis == 0 {
+		return false
+	}
+	tx, atomicBeef := loadLegacyOutputTx(beefDir, o)
+	if tx == nil {
+		return false
+	}
+	if len(atomicBeef) == 0 {
+		var aErr error
+		atomicBeef, aErr = SafeAtomicBEEF(tx)
+		if aErr != nil {
+			return false
+		}
+	}
+	_, iErr := e.InternalizeAction(WithIncomingInternalize(ctx), sdkwallet.InternalizeActionArgs{
+		Tx:          atomicBeef,
+		Description: "migrated from legacy wallet.json",
+		Labels:      []string{"migrated"},
+		Outputs: []sdkwallet.InternalizeOutput{{
+			OutputIndex: o.Vout,
+			Protocol:    sdkwallet.InternalizeProtocolBasketInsertion,
+			InsertionRemittance: &sdkwallet.BasketInsertion{
+				Basket: BasketFunding,
+				Tags:   []string{"migrated", "fund"},
+			},
+		}},
+	}, e.cfg.Originator)
+	if iErr != nil {
+		e.logf("wallet: migrate output %s:%d skipped: %v", o.TxID, o.Vout, iErr)
+		return false
+	}
+	e.txCache.Put(o.TxID, tx)
+	return true
+}
+
+func loadLegacyOutputTx(beefDir string, o bwallet.Output) (*transaction.Transaction, []byte) {
+	var tx *transaction.Transaction
+	var atomicBeef []byte
+	if isHex64(o.TxID) {
+		if rawBeef, rErr := os.ReadFile(filepath.Join(beefDir, o.TxID+".beef")); rErr == nil && len(rawBeef) > 0 {
+			if _, parsed, _, pErr := guard.ParseBEEF(rawBeef, guard.DefaultBound); pErr == nil && parsed != nil {
+				tx = parsed
+				atomicBeef = rawBeef
+			}
+		}
+	}
+	if tx == nil && o.Raw != "" {
+		if parsed, pErr := transaction.NewTransactionFromHex(strings.TrimSpace(o.Raw)); pErr == nil {
+			tx = parsed
+		}
+	}
+	if tx == nil {
+		return nil, nil
+	}
+	if o.Bump != "" && tx.MerklePath == nil {
+		if bumpBytes, bErr := hex.DecodeString(strings.TrimSpace(o.Bump)); bErr == nil {
+			if mp, mpErr := transaction.NewMerklePathFromBinary(bumpBytes); mpErr == nil {
+				tx.MerklePath = mp
+			}
+		}
+	}
+	return tx, atomicBeef
 }
 
 // ImportBEEF verifies a BEEF/AtomicBEEF payload and internalizes any outputs paying FundAddress().
@@ -126,8 +139,11 @@ func (e *Engine) ImportBEEF(ctx context.Context, beefBytes []byte) (*ImportResul
 		return nil, fmt.Errorf("%w: empty BEEF bytes", ErrInvalidArgs)
 	}
 	_, tx, _, err := guard.ParseBEEF(beefBytes, guard.DefaultBound)
-	if err != nil || tx == nil {
-		return nil, fmt.Errorf("wallet: parse BEEF: %v", err)
+	if err != nil {
+		return nil, fmt.Errorf("wallet: parse BEEF: %w", err)
+	}
+	if tx == nil {
+		return nil, errors.New("wallet: parse BEEF: nil transaction")
 	}
 	return e.importTxToFundingBasket(ctx, tx, beefBytes, "imported BEEF payment")
 }
@@ -172,7 +188,12 @@ func (e *Engine) AdoptReceivedTx(ctx context.Context, tx *transaction.Transactio
 }
 
 // SeedCoinbaseOutput records a mature coinbase output (paying FundAddress) into go-wallet-toolbox storage.
-func (e *Engine) SeedCoinbaseOutput(tx *transaction.Transaction, vout uint32, mp *transaction.MerklePath, height uint32) error {
+func (e *Engine) SeedCoinbaseOutput(tx *transaction.Transaction, vout uint32, mp *transaction.MerklePath, _ uint32) error {
+	return e.SeedCoinbaseOutputCtx(context.Background(), tx, vout, mp)
+}
+
+// SeedCoinbaseOutputCtx is like SeedCoinbaseOutput but propagates ctx into storage operations.
+func (e *Engine) SeedCoinbaseOutputCtx(ctx context.Context, tx *transaction.Transaction, vout uint32, mp *transaction.MerklePath) error {
 	if tx == nil || int(vout) >= len(tx.Outputs) {
 		return fmt.Errorf("%w: invalid coinbase output", ErrInvalidArgs)
 	}
@@ -187,11 +208,11 @@ func (e *Engine) SeedCoinbaseOutput(tx *transaction.Transaction, vout uint32, mp
 	e.txCache.Put(txid, tx)
 
 	// Avoid duplicate internalization if already stored.
-	if existing, fErr := e.provider.OutputsEntity().Read().UserID().Equals(e.userID).TxID().Equals(txid).Vout().Equals(vout).Count(context.Background()); fErr == nil && existing > 0 {
+	if existing, fErr := e.provider.OutputsEntity().Read().UserID().Equals(e.userID).TxID().Equals(txid).Vout().Equals(vout).Count(ctx); fErr == nil && existing > 0 {
 		return nil
 	}
 
-	_, err = e.tb.InternalizeAction(context.Background(), sdkwallet.InternalizeActionArgs{
+	_, err = e.tb.InternalizeAction(ctx, sdkwallet.InternalizeActionArgs{
 		Tx:          atomicBeef,
 		Description: "seeded mature coinbase output",
 		Labels:      []string{"coinbase", "seed"},

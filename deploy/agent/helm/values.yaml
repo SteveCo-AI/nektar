@@ -2,7 +2,7 @@ image:
   repository: ghcr.io/kryptokrates/nektar
   # Pin an explicit release tag or sha256 digest (avoid floating :latest
   # on any node holding real keys).
-  tag: v0.1.0
+  tag: v0.1.1
   # sha256:<hex> — when set, pulls repository@digest and ignores tag.
   # Recommended on any box holding real keys.
   digest: ''

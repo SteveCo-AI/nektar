@@ -41,8 +41,11 @@ func ParseStrictLowSDER(sigHex string) (*ec.Signature, error) {
 		return nil, ErrNonCanonicalDER
 	}
 	sig, err := ec.ParseDERSignature(sigBytes)
-	if err != nil || sig == nil || sig.R == nil || sig.S == nil {
-		return nil, fmt.Errorf("%w: %v", ErrNonCanonicalDER, err)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrNonCanonicalDER, err)
+	}
+	if sig == nil || sig.R == nil || sig.S == nil {
+		return nil, ErrNonCanonicalDER
 	}
 	// Reject trailing bytes and non-minimal DER encodings by checking round-trip serialization.
 	canon := sig.Serialize()

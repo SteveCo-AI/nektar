@@ -55,86 +55,13 @@ func wireHermesConfigYaml(cfgPath string, dry, uninstall bool) (bool, error) {
 	}
 	content := string(raw)
 	if uninstall {
-		if strings.TrimSpace(content) == "" {
-			return false, nil
-		}
-		// 1. Remove any managed block (top-level or indented), restoring prior provider if recorded.
-		next := reHermesManagedBlock.ReplaceAllStringFunc(content, func(match string) string {
-			sub := reHermesManagedBlock.FindStringSubmatch(match)
-			if len(sub) >= 3 {
-				indent := sub[1]
-				body := sub[2]
-				if prev := reHermesPrevProvider.FindStringSubmatch(body); len(prev) >= 2 && strings.TrimSpace(prev[1]) != "" {
-					return indent + "provider: " + strings.TrimSpace(prev[1]) + "\n"
-				}
-			}
-			return ""
-		})
-		// 2. Fallback for legacy unmarked inline `provider: nektar` inside `memory:`.
-		next = stripInlineHermesNektarProvider(next)
-		if next == content {
-			return false, nil
-		}
-		if dry {
-			return true, nil
-		}
-		return true, writeFileAtomic(cfgPath, []byte(next), 0o600)
+		return uninstallHermesConfigYaml(cfgPath, content, dry)
 	}
 	// If already configured for nektar, idempotent no-op.
 	if strings.Contains(content, "provider: nektar") || strings.Contains(content, `provider: "nektar"`) {
 		return false, nil
 	}
-	var next string
-	if reHermesMemoryKey.MatchString(content) {
-		// Insert or replace `provider: nektar` inside existing `memory:` section with reversible markers.
-		lines := strings.Split(content, "\n")
-		out := make([]string, 0, len(lines)+4)
-		inMemory := false
-		replaced := false
-		emitManaged := func(indent, prevVal string) {
-			out = append(out, indent+"# BEGIN NEKTAR MEMORY")
-			if prevVal != "" {
-				out = append(out, indent+"# nektar-prev-provider: "+prevVal)
-			}
-			out = append(out, indent+"provider: nektar")
-			out = append(out, indent+"# END NEKTAR MEMORY")
-		}
-		for i, ln := range lines {
-			trimmed := strings.TrimSpace(ln)
-			if inMemory && len(ln) > 0 && ln[0] != ' ' && ln[0] != '\t' && !strings.HasPrefix(trimmed, "#") {
-				if !replaced {
-					emitManaged("  ", "")
-					replaced = true
-				}
-				inMemory = false
-			}
-			if !inMemory && (trimmed == "memory:" || strings.HasPrefix(trimmed, "memory: #")) {
-				inMemory = true
-				out = append(out, ln)
-				continue
-			}
-			if inMemory && strings.HasPrefix(trimmed, "provider:") {
-				indent := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
-				prevVal := strings.TrimSpace(strings.TrimPrefix(trimmed, "provider:"))
-				emitManaged(indent, prevVal)
-				replaced = true
-				continue
-			}
-			out = append(out, ln)
-			if i == len(lines)-1 && inMemory && !replaced {
-				emitManaged("  ", "")
-				replaced = true
-			}
-		}
-		next = strings.Join(out, "\n")
-	} else {
-		block := "# BEGIN NEKTAR MEMORY\nmemory:\n  provider: nektar\n# END NEKTAR MEMORY\n"
-		if strings.TrimSpace(content) == "" {
-			next = block
-		} else {
-			next = strings.TrimRight(content, "\n") + "\n\n" + block
-		}
-	}
+	next := buildHermesConfigContent(content)
 	if next == content {
 		return false, nil
 	}
@@ -148,6 +75,86 @@ func wireHermesConfigYaml(cfgPath string, dry, uninstall bool) (bool, error) {
 		}
 	}
 	return true, writeFileAtomic(cfgPath, []byte(next), 0o600)
+}
+
+func uninstallHermesConfigYaml(cfgPath, content string, dry bool) (bool, error) {
+	if strings.TrimSpace(content) == "" {
+		return false, nil
+	}
+	// 1. Remove any managed block (top-level or indented), restoring prior provider if recorded.
+	next := reHermesManagedBlock.ReplaceAllStringFunc(content, func(match string) string {
+		sub := reHermesManagedBlock.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return ""
+		}
+		if prev := reHermesPrevProvider.FindStringSubmatch(sub[2]); len(prev) >= 2 && strings.TrimSpace(prev[1]) != "" {
+			return sub[1] + "provider: " + strings.TrimSpace(prev[1]) + "\n"
+		}
+		return ""
+	})
+	// 2. Fallback for legacy unmarked inline `provider: nektar` inside `memory:`.
+	next = stripInlineHermesNektarProvider(next)
+	if next == content {
+		return false, nil
+	}
+	if dry {
+		return true, nil
+	}
+	return true, writeFileAtomic(cfgPath, []byte(next), 0o600)
+}
+
+func buildHermesConfigContent(content string) string {
+	if !reHermesMemoryKey.MatchString(content) {
+		block := "# BEGIN NEKTAR MEMORY\nmemory:\n  provider: nektar\n# END NEKTAR MEMORY\n"
+		if strings.TrimSpace(content) == "" {
+			return block
+		}
+		return strings.TrimRight(content, "\n") + "\n\n" + block
+	}
+	// Insert or replace `provider: nektar` inside existing `memory:` section with reversible markers.
+	lines := strings.Split(content, "\n")
+	out := make([]string, 0, len(lines)+4)
+	inMemory := false
+	replaced := false
+	emitManaged := func(indent, prevVal string) {
+		out = append(out, indent+"# BEGIN NEKTAR MEMORY")
+		if prevVal != "" {
+			out = append(out, indent+"# nektar-prev-provider: "+prevVal)
+		}
+		out = append(out, indent+"provider: nektar", indent+"# END NEKTAR MEMORY")
+	}
+	for i, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if inMemory && isTopLevelYAMLKey(ln, trimmed) {
+			if !replaced {
+				emitManaged("  ", "")
+				replaced = true
+			}
+			inMemory = false
+		}
+		if !inMemory && (trimmed == "memory:" || strings.HasPrefix(trimmed, "memory: #")) {
+			inMemory = true
+			out = append(out, ln)
+			continue
+		}
+		if inMemory && strings.HasPrefix(trimmed, "provider:") {
+			indent := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
+			prevVal := strings.TrimSpace(strings.TrimPrefix(trimmed, "provider:"))
+			emitManaged(indent, prevVal)
+			replaced = true
+			continue
+		}
+		out = append(out, ln)
+		if i == len(lines)-1 && inMemory && !replaced {
+			emitManaged("  ", "")
+			replaced = true
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func isTopLevelYAMLKey(ln, trimmed string) bool {
+	return len(ln) > 0 && ln[0] != ' ' && ln[0] != '\t' && !strings.HasPrefix(trimmed, "#")
 }
 
 func dockHermes(hermesDir string, dry, uninstall bool) ApplyResult {

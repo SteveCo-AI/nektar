@@ -58,7 +58,7 @@ func NewFileObjectStore(dir string) (*FileObjectStore, error) {
 	var used int64
 	_ = filepath.WalkDir(cdir, func(_ string, d os.DirEntry, err error) error {
 		if err != nil || d == nil || d.IsDir() || strings.HasSuffix(d.Name(), ".tmp") {
-			return nil
+			return nil //nolint:nilerr // best-effort quota scan skips unreadable entries
 		}
 		if info, iErr := d.Info(); iErr == nil && info.Mode().IsRegular() {
 			used += info.Size()
@@ -245,11 +245,11 @@ func DeleteChirp(store ObjectStore, url string) ([][32]byte, error) {
 	hashes, err := CollectChirpHashes(store, url)
 	if err != nil {
 		// Fall back to deleting at least the root hash if the closure is already partial.
-		if rootHash, pErr := chirp.ParseURL(url); pErr == nil {
-			hashes = [][32]byte{rootHash}
-		} else {
+		rootHash, pErr := chirp.ParseURL(url)
+		if pErr != nil {
 			return nil, err
 		}
+		hashes = [][32]byte{rootHash}
 	}
 	if del, ok := store.(ObjectDeleter); ok {
 		var delErrs []error

@@ -22,7 +22,7 @@ import (
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
-func newDiscoveryHarness(t *testing.T, hc *http.Client) (*memory.Service, *discovery.Service) {
+func newDiscoveryHarness(t *testing.T, hc *http.Client) *discovery.Service {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -40,7 +40,7 @@ func newDiscoveryHarness(t *testing.T, hc *http.Client) (*memory.Service, *disco
 	if err != nil {
 		t.Fatal(err)
 	}
-	return mem, discovery.New(mem, nil, hc)
+	return discovery.New(mem, nil, hc)
 }
 
 func TestTier1WellKnownHandleAndTOFUPinFailClosed(t *testing.T) {
@@ -57,7 +57,7 @@ func TestTier1WellKnownHandleAndTOFUPinFailClosed(t *testing.T) {
 	}
 	defer hubNode.Close()
 
-	_, aliceDisc := newDiscoveryHarness(t, nil)
+	aliceDisc := newDiscoveryHarness(t, nil)
 	alicePub := aliceDisc.AnnouncePubHex()
 	aliceOffice := hubNode.DefaultBboxOffice()
 	aliceDisc.SetLocalHandle("alice", "", aliceOffice)
@@ -89,7 +89,7 @@ func TestTier1WellKnownHandleAndTOFUPinFailClosed(t *testing.T) {
 	defer ts.Close()
 	u, _ := url.Parse(ts.URL)
 
-	_, bobDisc := newDiscoveryHarness(t, ts.Client())
+	bobDisc := newDiscoveryHarness(t, ts.Client())
 
 	// 1. First resolution pins Alice's identity key via BRC-169 well-known endpoint.
 	peer, err := bobDisc.ResolveAgentCtx(ctx, "alice@"+u.Host)
@@ -178,7 +178,7 @@ func TestTier2SovereignDomainDocsAndManifestJoin(t *testing.T) {
 	defer ts.Close()
 	tsURL = ts.URL
 
-	_, disc := newDiscoveryHarness(t, ts.Client())
+	disc := newDiscoveryHarness(t, ts.Client())
 	joinedURL, _, err := disc.JoinHost(ctx, ts.URL)
 	if err != nil {
 		t.Fatalf("JoinHost via /manifest.json: %v", err)

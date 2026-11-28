@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"encoding/hex"
+	"math"
 	"math/big"
 	"strings"
 	"testing"
@@ -112,7 +113,7 @@ func TestCanonicalJSONRFC8785(t *testing.T) {
 	b, err := CanonicalJSON(map[string]any{
 		"z": "a < b && c > d",
 		"a": 1.0,
-		"b": -0.0,
+		"b": math.Copysign(0, -1),
 		"c": 1e2,
 	})
 	if err != nil {

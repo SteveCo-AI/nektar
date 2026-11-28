@@ -52,78 +52,16 @@ func (m *CarrierTreeManager) MintCarrier(ctx context.Context, p bstack.MarketPay
 	}
 
 	st := m.pickStripe()
-	var (
-		vout          uint32
-		beefHex       string
-		treeTxID      string
-		shouldPreMint bool
-	)
-	for attempt := 0; attempt < 4; attempt++ {
-		st.mu.Lock()
-		if st.state.Active == nil || st.state.Active.NextIndex >= len(st.state.Active.Vouts) {
-			if st.state.Ahead != nil && st.state.Ahead.NextIndex < len(st.state.Ahead.Vouts) {
-				retireStripeActiveLocked(st)
-				st.state.Active = st.state.Ahead
-				st.state.Ahead = nil
-				m.saveStripeLocked(st)
-			}
-		}
-		if st.state.Active != nil && st.state.Active.NextIndex < len(st.state.Active.Vouts) {
-			active := st.state.Active
-			vout = active.Vouts[active.NextIndex]
-			active.NextIndex++
-			remaining := len(active.Vouts) - active.NextIndex
-			beefHex = active.BEEFHex
-			treeTxID = active.TxID
-			aheadThresh := max(2, len(active.Vouts)/4)
-			if m.aheadAt > 0 && m.aheadAt < len(active.Vouts) {
-				aheadThresh = m.aheadAt
-			}
-			shouldPreMint = remaining <= aheadThresh && st.state.Ahead == nil && !st.minting
-			if shouldPreMint {
-				st.minting = true
-			}
-			m.saveStripeLocked(st)
-			st.mu.Unlock()
-			break
-		}
-		st.mu.Unlock()
-
-		if mErr := m.ensureActiveTree(ctx, st, protoWallet); mErr != nil {
-			return nil, "", "", mErr
-		}
-	}
-	if treeTxID == "" {
-		return nil, "", "", errors.New("discovery: funding tree exhausted")
+	vout, beefHex, treeTxID, shouldPreMint, err := m.allocateSlotFromStripe(ctx, st, protoWallet)
+	if err != nil {
+		return nil, "", "", err
 	}
 
 	if shouldPreMint {
-		stripeRef := st
-		m.wg.Add(1)
-		go func() {
-			defer m.wg.Done()
-			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			go func() {
-				select {
-				case <-m.stopCh:
-					cancel()
-				case <-bgCtx.Done():
-				}
-			}()
-			pw, pErr := m.signer.ProtoWallet()
-			if pErr != nil {
-				log.Printf("discovery: carrier tree ahead wallet init failed: %v", pErr)
-			} else if mErr := m.ensureAheadTree(bgCtx, stripeRef, pw); mErr != nil {
-				log.Printf("discovery: carrier tree ahead pre-mint failed: %v", mErr)
-			}
-			stripeRef.mu.Lock()
-			stripeRef.minting = false
-			stripeRef.mu.Unlock()
-		}()
+		m.launchAheadPreMint(context.WithoutCancel(ctx), st)
 	}
 
-	fundTx, err := m.loadOrUpgradeTreeTx(ctx, treeTxID, beefHex)
+	fundTx, err := m.loadOrUpgradeTreeTx(ctx, beefHex)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -139,6 +77,75 @@ func (m *CarrierTreeManager) MintCarrier(ctx context.Context, p bstack.MarketPay
 		return nil, "", "", fmt.Errorf("discovery: encode carrier AtomicBEEF: %w", err)
 	}
 	return beef, fmt.Sprintf("%s.%d", treeTxID, vout), carrierTx.TxID().String(), nil
+}
+
+func (m *CarrierTreeManager) allocateSlotFromStripe(ctx context.Context, st *carrierTreeStripe, protoWallet sdkwallet.Interface) (vout uint32, beefHex, treeTxID string, shouldPreMint bool, err error) {
+	for attempt := 0; attempt < 4; attempt++ {
+		if ok := m.tryTakeSlotLocked(st, &vout, &beefHex, &treeTxID, &shouldPreMint); ok {
+			return vout, beefHex, treeTxID, shouldPreMint, nil
+		}
+		if mErr := m.ensureActiveTree(ctx, st, protoWallet); mErr != nil {
+			return 0, "", "", false, mErr
+		}
+	}
+	return 0, "", "", false, errors.New("discovery: funding tree exhausted")
+}
+
+func (m *CarrierTreeManager) tryTakeSlotLocked(st *carrierTreeStripe, vout *uint32, beefHex, treeTxID *string, shouldPreMint *bool) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.state.Active == nil || st.state.Active.NextIndex >= len(st.state.Active.Vouts) {
+		if st.state.Ahead != nil && st.state.Ahead.NextIndex < len(st.state.Ahead.Vouts) {
+			retireStripeActiveLocked(st)
+			st.state.Active = st.state.Ahead
+			st.state.Ahead = nil
+			m.saveStripeLocked(st)
+		}
+	}
+	if st.state.Active == nil || st.state.Active.NextIndex >= len(st.state.Active.Vouts) {
+		return false
+	}
+	active := st.state.Active
+	*vout = active.Vouts[active.NextIndex]
+	active.NextIndex++
+	remaining := len(active.Vouts) - active.NextIndex
+	*beefHex = active.BEEFHex
+	*treeTxID = active.TxID
+	aheadThresh := max(2, len(active.Vouts)/4)
+	if m.aheadAt > 0 && m.aheadAt < len(active.Vouts) {
+		aheadThresh = m.aheadAt
+	}
+	*shouldPreMint = remaining <= aheadThresh && st.state.Ahead == nil && !st.minting
+	if *shouldPreMint {
+		st.minting = true
+	}
+	m.saveStripeLocked(st)
+	return true
+}
+
+func (m *CarrierTreeManager) launchAheadPreMint(parentCtx context.Context, stripeRef *carrierTreeStripe) {
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		bgCtx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
+		defer cancel()
+		go func() {
+			select {
+			case <-m.stopCh:
+				cancel()
+			case <-bgCtx.Done():
+			}
+		}()
+		pw, pErr := m.signer.ProtoWallet()
+		if pErr != nil {
+			log.Printf("discovery: carrier tree ahead wallet init failed: %v", pErr)
+		} else if mErr := m.ensureAheadTree(bgCtx, stripeRef, pw); mErr != nil {
+			log.Printf("discovery: carrier tree ahead pre-mint failed: %v", mErr)
+		}
+		stripeRef.mu.Lock()
+		stripeRef.minting = false
+		stripeRef.mu.Unlock()
+	}()
 }
 
 // RetractCarrier executes the 1BSV Paper 011 §3.2 kill switch across any stripe holding treeTxID.
@@ -165,7 +172,7 @@ func (m *CarrierTreeManager) RetractCarrier(ctx context.Context, treeTxID string
 	if beefHex == "" {
 		return "", nil, fmt.Errorf("discovery: funding tree %s not held locally", treeTxID)
 	}
-	fundTx, err := m.loadOrUpgradeTreeTx(ctx, treeTxID, beefHex)
+	fundTx, err := m.loadOrUpgradeTreeTx(ctx, beefHex)
 	if err != nil {
 		return "", nil, err
 	}
@@ -269,27 +276,10 @@ func (m *CarrierTreeManager) reconcilePendingTree(ctx context.Context, st *carri
 	if statusErr != nil && !mined && wStatus != "nosend" {
 		return statusErr
 	}
-	if !mined {
-		if fundTx, err := m.loadOrUpgradeTreeTx(ctx, pending.TxID, pending.BEEFHex); err == nil && fundTx != nil {
-			switch wStatus {
-			case "nosend":
-				if _, bErr := m.port.Broadcast(ctx, fundTx, 0, uint64(len(pending.Vouts))); bErr != nil {
-					if !errors.Is(bErr, nwallet.ErrBroadcastUnknown) {
-						st.mu.Lock()
-						if st.state.Pending != nil && st.state.Pending.TxID == pending.TxID {
-							st.state.Pending = nil
-							m.saveStripeLocked(st)
-						}
-						st.mu.Unlock()
-					}
-					return bErr
-				}
-			case "submission_unknown", "sending", "unproven":
-				_ = m.port.RelayExternalTx(ctx, fundTx)
-			}
-		}
-	} else {
+	if mined {
 		pending.Mined = true
+	} else if err := m.reconcileUnminedPendingTree(ctx, st, pending, wStatus); err != nil {
+		return err
 	}
 	st.mu.Lock()
 	if forAhead {
@@ -306,18 +296,40 @@ func (m *CarrierTreeManager) reconcilePendingTree(ctx context.Context, st *carri
 	return nil
 }
 
+func (m *CarrierTreeManager) reconcileUnminedPendingTree(ctx context.Context, st *carrierTreeStripe, pending *FundingTreeRecord, wStatus string) error {
+	fundTx, err := m.loadOrUpgradeTreeTx(ctx, pending.BEEFHex)
+	if err != nil || fundTx == nil {
+		return nil
+	}
+	switch wStatus {
+	case "nosend":
+		if _, bErr := m.port.Broadcast(ctx, fundTx, 0, uint64(len(pending.Vouts))); bErr != nil {
+			if !errors.Is(bErr, nwallet.ErrBroadcastUnknown) {
+				m.clearPendingTree(st, pending.TxID)
+			}
+			return bErr
+		}
+	case "submission_unknown", "sending", "unproven":
+		_ = m.port.RelayExternalTx(ctx, fundTx)
+	}
+	return nil
+}
+
+func (m *CarrierTreeManager) clearPendingTree(st *carrierTreeStripe, txid string) {
+	st.mu.Lock()
+	if st.state.Pending != nil && st.state.Pending.TxID == txid {
+		st.state.Pending = nil
+		m.saveStripeLocked(st)
+	}
+	st.mu.Unlock()
+}
+
 func (m *CarrierTreeManager) mintNewTree(ctx context.Context, st *carrierTreeStripe, protoWallet sdkwallet.Interface) (*FundingTreeRecord, error) {
 	fundLock, err := carrier.FundingLock(ctx, protoWallet, bstack.Originator, bstack.MarketCarrierParams)
 	if err != nil {
 		return nil, fmt.Errorf("discovery: derive carrier funding lock: %w", err)
 	}
-	effWidth := m.width
-	if effWidth <= 0 {
-		effWidth = DefaultFundingTreeWidth
-	}
-	if bal := m.port.BalanceSats(); bal > 0 && bal < 500 && effWidth > 16 {
-		effWidth = 16
-	}
+	effWidth := m.effectiveTreeWidth(ctx)
 	outputs := make([]*transaction.TransactionOutput, effWidth)
 	for i := range outputs {
 		outputs[i] = &transaction.TransactionOutput{Satoshis: 1, LockingScript: fundLock}
@@ -339,12 +351,7 @@ func (m *CarrierTreeManager) mintNewTree(ctx context.Context, st *carrierTreeStr
 			return nil, fmt.Errorf("discovery: encode funding tree BEEF: %w", err)
 		}
 	}
-	var vouts []uint32
-	for i, o := range fundTx.Outputs {
-		if o != nil && o.LockingScript != nil && bytes.Equal(*o.LockingScript, *fundLock) {
-			vouts = append(vouts, uint32(i))
-		}
-	}
+	vouts := matchingFundingVouts(fundTx, *fundLock)
 	if len(vouts) == 0 {
 		return nil, errors.New("discovery: funding tree contains zero funding outputs")
 	}
@@ -363,37 +370,60 @@ func (m *CarrierTreeManager) mintNewTree(ctx context.Context, st *carrierTreeStr
 
 	if _, bErr := m.port.Broadcast(ctx, fundTx, feeSats, spendSats); bErr != nil {
 		if !errors.Is(bErr, nwallet.ErrBroadcastUnknown) {
-			st.mu.Lock()
-			if st.state.Pending != nil && st.state.Pending.TxID == rec.TxID {
-				st.state.Pending = nil
-				m.saveStripeLocked(st)
-			}
-			st.mu.Unlock()
+			m.clearPendingTree(st, rec.TxID)
 		}
 		return nil, fmt.Errorf("discovery: broadcast M=%d funding tree: %w", effWidth, bErr)
 	}
 	if freshBEEF, fErr := fundTx.AtomicBEEF(false); fErr == nil && len(freshBEEF) > 0 {
 		rec.BEEFHex = hex.EncodeToString(freshBEEF)
 	}
-	if fundTx.MerklePath != nil {
-		if m.port.Tracker() == nil {
-			fundTx.MerklePath = nil
-		} else {
-			if root, rErr := fundTx.MerklePath.ComputeRoot(fundTx.TxID()); rErr == nil && root != nil {
-				if ok, vErr := m.port.Tracker().IsValidRootForHeight(ctx, root, fundTx.MerklePath.BlockHeight); vErr == nil && ok {
-					rec.Mined = true
-				} else {
-					fundTx.MerklePath = nil
-				}
-			} else {
-				fundTx.MerklePath = nil
-			}
-		}
-	}
+	m.verifyMintedTreeMerklePath(ctx, fundTx, rec)
 	return rec, nil
 }
 
-func (m *CarrierTreeManager) loadOrUpgradeTreeTx(ctx context.Context, txid, beefHex string) (*transaction.Transaction, error) {
+func (m *CarrierTreeManager) effectiveTreeWidth(ctx context.Context) int {
+	effWidth := m.width
+	if effWidth <= 0 {
+		effWidth = DefaultFundingTreeWidth
+	}
+	if bal, err := m.port.BalanceChecked(ctx); err == nil && bal > 0 && bal < 500 && effWidth > 16 {
+		effWidth = 16
+	}
+	return effWidth
+}
+
+func matchingFundingVouts(fundTx *transaction.Transaction, fundLock []byte) []uint32 {
+	var vouts []uint32
+	for i, o := range fundTx.Outputs {
+		if o != nil && o.LockingScript != nil && bytes.Equal(*o.LockingScript, fundLock) {
+			vouts = append(vouts, uint32(i))
+		}
+	}
+	return vouts
+}
+
+func (m *CarrierTreeManager) verifyMintedTreeMerklePath(ctx context.Context, fundTx *transaction.Transaction, rec *FundingTreeRecord) {
+	if fundTx.MerklePath == nil {
+		return
+	}
+	if m.port.Tracker() == nil {
+		fundTx.MerklePath = nil
+		return
+	}
+	root, rErr := fundTx.MerklePath.ComputeRoot(fundTx.TxID())
+	if rErr != nil || root == nil {
+		fundTx.MerklePath = nil
+		return
+	}
+	ok, vErr := m.port.Tracker().IsValidRootForHeight(ctx, root, fundTx.MerklePath.BlockHeight)
+	if vErr == nil && ok {
+		rec.Mined = true
+		return
+	}
+	fundTx.MerklePath = nil
+}
+
+func (m *CarrierTreeManager) loadOrUpgradeTreeTx(ctx context.Context, beefHex string) (*transaction.Transaction, error) {
 	raw, err := hex.DecodeString(beefHex)
 	if err != nil {
 		return nil, fmt.Errorf("discovery: decode stored funding tree BEEF: %w", err)

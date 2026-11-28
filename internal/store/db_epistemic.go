@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -59,10 +60,10 @@ CREATE TABLE IF NOT EXISTS lattice_states (
 	edges_json BLOB NOT NULL
 );
 `
-	if _, err := d.sql.Exec(ddl); err != nil {
+	if _, err := d.sql.ExecContext(context.Background(), ddl); err != nil {
 		return fmt.Errorf("store: migrate epistemic tables: %w", err)
 	}
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -86,7 +87,7 @@ CREATE TABLE IF NOT EXISTS lattice_states (
 
 // GetFragmentByHDP looks up a fragment by (shard, hdp) inside an active RepoTx.
 func (rt *RepoTx) GetFragmentByHDP(shard, hdp string) (FragmentRecord, error) {
-	r, err := scanFragment(rt.tx.QueryRow(`SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND hdp = ?`, shard, hdp))
+	r, err := scanFragment(rt.tx.QueryRowContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND hdp = ?`, shard, hdp))
 	if err != nil {
 		return r, err
 	}
@@ -97,21 +98,21 @@ func (rt *RepoTx) GetFragmentByHDP(shard, hdp string) (FragmentRecord, error) {
 // NextFragmentSeq returns the next sequential fragment number for shard inside an active RepoTx.
 func (rt *RepoTx) NextFragmentSeq(shard string) (int64, error) {
 	var nextSeq int64
-	err := rt.tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) + 1 FROM fragments WHERE shard = ?`, shard).Scan(&nextSeq)
+	err := rt.tx.QueryRowContext(context.Background(), `SELECT COALESCE(MAX(seq), 0) + 1 FROM fragments WHERE shard = ?`, shard).Scan(&nextSeq)
 	return nextSeq, err
 }
 
 // NextTransitionSeq returns the next monotonic transition sequence number for shard inside an active RepoTx.
 func (rt *RepoTx) NextTransitionSeq(shard string) (int64, error) {
 	var nextSeq int64
-	err := rt.tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) + 1 FROM transitions WHERE shard = ?`, shard).Scan(&nextSeq)
+	err := rt.tx.QueryRowContext(context.Background(), `SELECT COALESCE(MAX(seq), 0) + 1 FROM transitions WHERE shard = ?`, shard).Scan(&nextSeq)
 	return nextSeq, err
 }
 
 // LatestStateQ returns the latest automaton state hash (hex) for shard inside an active RepoTx, or "" at genesis.
 func (rt *RepoTx) LatestStateQ(shard string) (string, error) {
 	var q string
-	err := rt.tx.QueryRow(`SELECT next_q FROM transitions WHERE shard = ? ORDER BY seq DESC LIMIT 1`, shard).Scan(&q)
+	err := rt.tx.QueryRowContext(context.Background(), `SELECT next_q FROM transitions WHERE shard = ? ORDER BY seq DESC LIMIT 1`, shard).Scan(&q)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -120,7 +121,7 @@ func (rt *RepoTx) LatestStateQ(shard string) (string, error) {
 
 // SaveTransition inserts an immutable automaton transition row inside an active RepoTx.
 func (rt *RepoTx) SaveTransition(r TransitionRow) error {
-	_, err := rt.tx.Exec(`
+	_, err := rt.tx.ExecContext(context.Background(), `
 		INSERT INTO transitions (shard, seq, hash, prev_q, next_q, commit_hash, tree_hash, policy_hash, ontology_hash, body_cbor, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.Shard, r.Seq, r.Hash, r.PrevQ, r.NextQ, r.CommitHash, r.TreeHash, r.PolicyHash, r.OntologyHash, r.BodyCBOR, r.CreatedAt,
@@ -130,7 +131,7 @@ func (rt *RepoTx) SaveTransition(r TransitionRow) error {
 
 // SaveTransitionIgnore inserts an immutable automaton transition row idempotently (ignoring duplicate (shard, seq)).
 func (rt *RepoTx) SaveTransitionIgnore(r TransitionRow) error {
-	_, err := rt.tx.Exec(`
+	_, err := rt.tx.ExecContext(context.Background(), `
 		INSERT OR IGNORE INTO transitions (shard, seq, hash, prev_q, next_q, commit_hash, tree_hash, policy_hash, ontology_hash, body_cbor, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.Shard, r.Seq, r.Hash, r.PrevQ, r.NextQ, r.CommitHash, r.TreeHash, r.PolicyHash, r.OntologyHash, r.BodyCBOR, r.CreatedAt,
@@ -143,7 +144,7 @@ func (d *DB) GetLatestTransition(shard string) (TransitionRow, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var r TransitionRow
-	err := rdb.QueryRow(`
+	err := rdb.QueryRowContext(context.Background(), `
 		SELECT shard, seq, hash, prev_q, next_q, commit_hash, tree_hash, policy_hash, ontology_hash, body_cbor, created_at
 		FROM transitions WHERE shard = ? ORDER BY seq DESC LIMIT 1`, shard).
 		Scan(&r.Shard, &r.Seq, &r.Hash, &r.PrevQ, &r.NextQ, &r.CommitHash, &r.TreeHash, &r.PolicyHash, &r.OntologyHash, &r.BodyCBOR, &r.CreatedAt)
@@ -157,7 +158,7 @@ func (d *DB) ListTransitions(shard string, limit int) ([]TransitionRow, error) {
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT shard, seq, hash, prev_q, next_q, commit_hash, tree_hash, policy_hash, ontology_hash, body_cbor, created_at
 		FROM transitions WHERE shard = ? ORDER BY seq ASC LIMIT ?`, shard, limit)
 	if err != nil {
@@ -179,7 +180,7 @@ func (d *DB) ListTransitions(shard string, limit int) ([]TransitionRow, error) {
 func (d *DB) ListAllTransitions(shard string) ([]TransitionRow, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT shard, seq, hash, prev_q, next_q, commit_hash, tree_hash, policy_hash, ontology_hash, body_cbor, created_at
 		FROM transitions WHERE shard = ? ORDER BY seq ASC`, shard)
 	if err != nil {
@@ -201,7 +202,7 @@ func (d *DB) ListAllTransitions(shard string) ([]TransitionRow, error) {
 func (d *DB) GetFragmentByHDP(shard, hdp string) (FragmentRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	r, err := scanFragment(rdb.QueryRow(`SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND hdp = ?`, shard, hdp))
+	r, err := scanFragment(rdb.QueryRowContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND hdp = ?`, shard, hdp))
 	if err != nil {
 		return r, err
 	}
@@ -213,7 +214,7 @@ func (d *DB) GetFragmentByHDP(shard, hdp string) (FragmentRecord, error) {
 func (d *DB) GetFragmentByLeaf(shard, leaf string) (FragmentRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
-	r, err := scanFragment(rdb.QueryRow(`SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND leaf = ?`, shard, leaf))
+	r, err := scanFragment(rdb.QueryRowContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments WHERE shard = ? AND leaf = ?`, shard, leaf))
 	if err != nil {
 		return r, err
 	}
@@ -225,7 +226,7 @@ func (d *DB) GetFragmentByLeaf(shard, leaf string) (FragmentRecord, error) {
 func (d *DB) LoadLatticeStates() ([]LatticeShardState, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT shard, epoch, edges_json FROM lattice_states ORDER BY shard ASC`)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT shard, epoch, edges_json FROM lattice_states ORDER BY shard ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -253,6 +254,6 @@ func (d *DB) SaveLatticeState(st LatticeShardState) error {
 	if err != nil {
 		return err
 	}
-	_, err = d.sql.Exec(`INSERT OR REPLACE INTO lattice_states (shard, epoch, edges_json) VALUES (?, ?, ?)`, st.Shard, st.Epoch, raw)
+	_, err = d.sql.ExecContext(context.Background(), `INSERT OR REPLACE INTO lattice_states (shard, epoch, edges_json) VALUES (?, ?, ?)`, st.Shard, st.Epoch, raw)
 	return err
 }

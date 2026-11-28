@@ -149,6 +149,75 @@ func SafeHTTPClient(opts SafeHTTPOpts) *http.Client {
 	return SafeHTTPClientWithWrapper(opts, nil)
 }
 
+func safeDialContext(dialer *net.Dialer, opts SafeHTTPOpts) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("safehttp: invalid dial address %q: %w", addr, err)
+		}
+		if opts.AllowPrivate {
+			return dialer.DialContext(ctx, network, addr)
+		}
+		low := strings.ToLower(strings.Trim(host, "[]"))
+		if low == "localhost" || strings.HasSuffix(low, ".localhost") {
+			return nil, fmt.Errorf("safehttp: loopback host %q blocked", host)
+		}
+		ips, err := resolveSafeHostIPs(ctx, host, low)
+		if err != nil {
+			return nil, err
+		}
+		// Dial validated IPs directly (trying each on failure for dual-stack resilience)
+		// while eliminating DNS rebinding TOCTOU.
+		var lastErr error
+		for _, ip := range ips {
+			conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+			if dErr == nil {
+				return conn, nil
+			}
+			lastErr = dErr
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		return nil, lastErr
+	}
+}
+
+func resolveSafeHostIPs(ctx context.Context, host, low string) ([]netip.Addr, error) {
+	if parsedIP, pErr := netip.ParseAddr(low); pErr == nil {
+		if IsBlockedOutboundIP(parsedIP) {
+			return nil, fmt.Errorf("safehttp: resolved blocked IP %s for host %q", parsedIP.String(), host)
+		}
+		return []netip.Addr{parsedIP}, nil
+	}
+	return lookupSafeHostIPs(ctx, low)
+}
+
+func safeCheckRedirect(opts SafeHTTPOpts, maxRedir int) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if opts.MaxRedirects < 0 {
+			return errors.New("safehttp: redirects disabled")
+		}
+		if len(via) >= maxRedir {
+			return errors.New("safehttp: too many redirects")
+		}
+		if _, err := ValidateOutboundURL(req.URL.String(), opts); err != nil {
+			return err
+		}
+		isCrossOrigin := len(via) > 0 && !strings.EqualFold(via[0].URL.Host, req.URL.Host)
+		if isCrossOrigin {
+			if opts.MaxRedirects == 0 {
+				return errors.New("safehttp: cross-origin redirect blocked")
+			}
+			// Strip Authorization / custom Nektar auth headers on cross-origin redirects.
+			req.Header.Del("Authorization")
+			req.Header.Del("X-Nektar-Sig")
+			req.Header.Del("X-Nektar-Token")
+		}
+		return nil
+	}
+}
+
 // SafeHTTPClientWithWrapper returns an SSRF-hardened *http.Client and optionally wraps the validated
 // RoundTripper (e.g. with rate-limit pacing) without bypassing DNS-rebinding or URL validation.
 func SafeHTTPClientWithWrapper(opts SafeHTTPOpts, wrap func(http.RoundTripper) http.RoundTripper) *http.Client {
@@ -164,45 +233,7 @@ func SafeHTTPClientWithWrapper(opts SafeHTTPOpts, wrap func(http.RoundTripper) h
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, fmt.Errorf("safehttp: invalid dial address %q: %w", addr, err)
-			}
-			if opts.AllowPrivate {
-				return dialer.DialContext(ctx, network, addr)
-			}
-			low := strings.ToLower(strings.Trim(host, "[]"))
-			if low == "localhost" || strings.HasSuffix(low, ".localhost") {
-				return nil, fmt.Errorf("safehttp: loopback host %q blocked", host)
-			}
-			var ips []netip.Addr
-			if parsedIP, pErr := netip.ParseAddr(low); pErr == nil {
-				if IsBlockedOutboundIP(parsedIP) {
-					return nil, fmt.Errorf("safehttp: resolved blocked IP %s for host %q", parsedIP.String(), host)
-				}
-				ips = []netip.Addr{parsedIP}
-			} else {
-				ips, err = lookupSafeHostIPs(ctx, low)
-				if err != nil {
-					return nil, err
-				}
-			}
-			// Dial validated IPs directly (trying each on failure for dual-stack resilience)
-			// while eliminating DNS rebinding TOCTOU.
-			var lastErr error
-			for _, ip := range ips {
-				conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-				if dErr == nil {
-					return conn, nil
-				}
-				lastErr = dErr
-				if ctx.Err() != nil {
-					break
-				}
-			}
-			return nil, lastErr
-		},
+		DialContext:           safeDialContext(dialer, opts),
 	}
 	maxRedir := opts.MaxRedirects
 	if maxRedir == 0 {
@@ -213,30 +244,9 @@ func SafeHTTPClientWithWrapper(opts SafeHTTPOpts, wrap func(http.RoundTripper) h
 		rt = wrap(rt)
 	}
 	return &http.Client{
-		Timeout:   opts.Timeout,
-		Transport: rt,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if opts.MaxRedirects < 0 {
-				return errors.New("safehttp: redirects disabled")
-			}
-			if len(via) >= maxRedir {
-				return errors.New("safehttp: too many redirects")
-			}
-			if _, err := ValidateOutboundURL(req.URL.String(), opts); err != nil {
-				return err
-			}
-			isCrossOrigin := len(via) > 0 && !strings.EqualFold(via[0].URL.Host, req.URL.Host)
-			if isCrossOrigin {
-				if opts.MaxRedirects == 0 {
-					return errors.New("safehttp: cross-origin redirect blocked")
-				}
-				// Strip Authorization / custom Nektar auth headers on cross-origin redirects.
-				req.Header.Del("Authorization")
-				req.Header.Del("X-Nektar-Sig")
-				req.Header.Del("X-Nektar-Token")
-			}
-			return nil
-		},
+		Timeout:       opts.Timeout,
+		Transport:     rt,
+		CheckRedirect: safeCheckRedirect(opts, maxRedir),
 	}
 }
 

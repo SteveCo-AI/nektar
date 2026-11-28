@@ -47,28 +47,7 @@ func (p *Port) Balance(ctx context.Context) (nwallet.BalanceBreakdown, error) {
 	if p.wallet == nil {
 		return nwallet.BalanceBreakdown{}, errors.New("chain: client wallet not initialized")
 	}
-	limit := uint32(1000)
-	var res *sdkwallet.ListOutputsResult
-	var err error
-	for _, basket := range []string{nwallet.BasketDefault, NektarWalletProfile.FundBasket} {
-		res, err = p.wallet.ListOutputs(ctx, sdkwallet.ListOutputsArgs{
-			Basket:  basket,
-			Include: sdkwallet.OutputIncludeEntireTransactions,
-			Limit:   &limit,
-		}, Originator)
-		if err == nil {
-			break
-		}
-		// Some remote wallets refuse entire transactions on large baskets; retry metadata-only and
-		// report all spendable outputs honestly as UnprovenSats (never ConfirmedSats).
-		res, err = p.wallet.ListOutputs(ctx, sdkwallet.ListOutputsArgs{
-			Basket: basket,
-			Limit:  &limit,
-		}, Originator)
-		if err == nil {
-			break
-		}
-	}
+	res, err := p.listClientOutputs(ctx)
 	if err != nil {
 		return nwallet.BalanceBreakdown{}, err
 	}
@@ -79,63 +58,85 @@ func (p *Port) Balance(ctx context.Context) (nwallet.BalanceBreakdown, error) {
 		}
 	}
 	verifiedMined := make(map[string]bool)
-	isTxConfirmed := func(txid string) bool {
-		if txid == "" || beef == nil || p.tracker == nil {
-			return false
-		}
-		if v, ok := verifiedMined[txid]; ok {
-			return v
-		}
-		tx := beef.FindTransaction(txid)
-		if tx == nil || tx.MerklePath == nil {
-			verifiedMined[txid] = false
-			return false
-		}
-		txHash, hErr := chainhash.NewHashFromHex(txid)
-		if hErr != nil {
-			verifiedMined[txid] = false
-			return false
-		}
-		root, rErr := tx.MerklePath.ComputeRoot(txHash)
-		if rErr != nil || root == nil {
-			verifiedMined[txid] = false
-			return false
-		}
-		valid, vErr := p.tracker.IsValidRootForHeight(ctx, root, tx.MerklePath.BlockHeight)
-		ok := vErr == nil && valid
-		verifiedMined[txid] = ok
-		return ok
-	}
 
 	var b nwallet.BalanceBreakdown
 	for _, o := range res.Outputs {
 		b.UTXOCount++
 		b.TotalSats += o.Satoshis
-		if o.Spendable {
-			b.SpendableCount++
-			b.SpendableSats += o.Satoshis
-			if isTxConfirmed(o.Outpoint.Txid.String()) {
-				b.ConfirmedSats += o.Satoshis
-			} else {
-				b.UnprovenSats += o.Satoshis
-			}
-			b.DefaultCount++
-			b.DefaultSats += o.Satoshis
-		} else {
+		if !o.Spendable {
 			b.ReservedSats += o.Satoshis
+			continue
 		}
+		b.SpendableCount++
+		b.SpendableSats += o.Satoshis
+		if p.isClientTxConfirmed(ctx, beef, verifiedMined, o.Outpoint.Txid.String()) {
+			b.ConfirmedSats += o.Satoshis
+		} else {
+			b.UnprovenSats += o.Satoshis
+		}
+		b.DefaultCount++
+		b.DefaultSats += o.Satoshis
 	}
 	return b, nil
+}
+
+func (p *Port) listClientOutputs(ctx context.Context) (*sdkwallet.ListOutputsResult, error) {
+	limit := uint32(1000)
+	var res *sdkwallet.ListOutputsResult
+	var err error
+	for _, basket := range []string{nwallet.BasketDefault, NektarWalletProfile.FundBasket} {
+		res, err = p.wallet.ListOutputs(ctx, sdkwallet.ListOutputsArgs{
+			Basket:  basket,
+			Include: sdkwallet.OutputIncludeEntireTransactions,
+			Limit:   &limit,
+		}, Originator)
+		if err == nil {
+			return res, nil
+		}
+		// Some remote wallets refuse entire transactions on large baskets; retry metadata-only and
+		// report all spendable outputs honestly as UnprovenSats (never ConfirmedSats).
+		res, err = p.wallet.ListOutputs(ctx, sdkwallet.ListOutputsArgs{
+			Basket: basket,
+			Limit:  &limit,
+		}, Originator)
+		if err == nil {
+			return res, nil
+		}
+	}
+	return nil, err
+}
+
+func (p *Port) isClientTxConfirmed(ctx context.Context, beef *transaction.Beef, verifiedMined map[string]bool, txid string) bool {
+	if txid == "" || beef == nil || p.tracker == nil {
+		return false
+	}
+	if v, ok := verifiedMined[txid]; ok {
+		return v
+	}
+	tx := beef.FindTransaction(txid)
+	if tx == nil || tx.MerklePath == nil {
+		verifiedMined[txid] = false
+		return false
+	}
+	txHash, hErr := chainhash.NewHashFromHex(txid)
+	if hErr != nil {
+		verifiedMined[txid] = false
+		return false
+	}
+	root, rErr := tx.MerklePath.ComputeRoot(txHash)
+	if rErr != nil || root == nil {
+		verifiedMined[txid] = false
+		return false
+	}
+	valid, vErr := p.tracker.IsValidRootForHeight(ctx, root, tx.MerklePath.BlockHeight)
+	ok := vErr == nil && valid
+	verifiedMined[txid] = ok
+	return ok
 }
 
 // BalanceChecked returns total spendable satoshis and propagates any DB/RPC/timeout error
 // distinctly from a true zero balance.
 func (p *Port) BalanceChecked(ctx context.Context) (uint64, error) {
-	if ctx == nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-	}
 	bal, err := p.Balance(ctx)
 	if err != nil {
 		return 0, err

@@ -69,7 +69,7 @@ func (p *nektarServiceProgram) Stop(_ service.Service) error {
 	}
 	if done != nil {
 		select {
-		case _ = <-done:
+		case <-done:
 		case <-time.After(15 * time.Second):
 			return errors.New("service stop timed out waiting for nektar serve shutdown")
 		}

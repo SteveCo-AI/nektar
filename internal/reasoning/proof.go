@@ -47,6 +47,11 @@ type DerivationStep struct {
 	Premises    []DerivationNode  `json:"premises"`
 }
 
+type parsedCommittedRule struct {
+	meta   CommittedRule
+	clause ast.Clause
+}
+
 // EntailsWithProof evaluates facts + rules under Mangle stratified Datalog and, if goalLiteral is
 // entailed, reconstructs a minimal, cycle-free, offline-verifiable DerivationStep proof tree.
 func EntailsWithProof(facts []CommittedFact, rules []CommittedRule, goalLiteral string) (*DerivationStep, bool, error) {
@@ -58,67 +63,13 @@ func EntailsWithProof(facts []CommittedFact, rules []CommittedRule, goalLiteral 
 		return nil, false, fmt.Errorf("mangle: invalid goal %q: %w", goalLiteral, err)
 	}
 
-	baseByAtom := make(map[string]CommittedFact, len(facts))
-	factStrings := make([]string, 0, len(facts))
-	for _, cf := range facts {
-		atom, ok := ParseGroundFact(cf.Atom)
-		if !ok {
-			continue
-		}
-		key := atom.String()
-		if _, exists := baseByAtom[key]; !exists {
-			cp := cf
-			cp.Atom = key
-			baseByAtom[key] = cp
-			factStrings = append(factStrings, key)
-		}
+	baseByAtom, factStrings := collectBaseFacts(facts)
+	parsedRules, ruleStrings, err := parseCommittedRules(rules)
+	if err != nil {
+		return nil, false, err
 	}
 
-	type parsedRule struct {
-		meta   CommittedRule
-		clause ast.Clause
-	}
-	var parsedRules []parsedRule
-	ruleStrings := make([]string, 0, len(rules))
-	for _, cr := range rules {
-		rt := strings.TrimSpace(cr.RuleText)
-		if rt == "" {
-			continue
-		}
-		if !strings.HasSuffix(rt, ".") {
-			rt += "."
-		}
-		u, pErr := parse.Unit(strings.NewReader(rt + "\n"))
-		if pErr != nil {
-			return nil, false, fmt.Errorf("mangle: parse rule %q: %w", rt, pErr)
-		}
-		rh := cr.RuleHash
-		if rh == "" {
-			rh = ComputeRuleHash(rt)
-		}
-		for _, cl := range u.Clauses {
-			if len(cl.Premises) == 0 {
-				continue
-			}
-			meta := cr
-			meta.RuleText = rt
-			meta.RuleHash = rh
-			parsedRules = append(parsedRules, parsedRule{meta: meta, clause: cl})
-		}
-		ruleStrings = append(ruleStrings, rt)
-	}
-
-	// Build and evaluate the full stratified program via mangle-go.
-	var src strings.Builder
-	for _, f := range factStrings {
-		src.WriteString(f)
-		src.WriteString(".\n")
-	}
-	for _, r := range ruleStrings {
-		src.WriteString(r)
-		src.WriteByte('\n')
-	}
-	derivedMap, err := EvalDatalog(src.String())
+	derivedMap, err := evalFactsAndRules(factStrings, ruleStrings)
 	if err != nil {
 		return nil, false, err
 	}
@@ -141,7 +92,88 @@ func EntailsWithProof(facts []CommittedFact, rules []CommittedRule, goalLiteral 
 		}, true, nil
 	}
 
-	// Index derived atoms by predicate signature for fast deterministic unification.
+	prover := &proofSearcher{
+		baseByAtom:    baseByAtom,
+		parsedRules:   parsedRules,
+		derivedMap:    derivedMap,
+		derivedByPred: indexDerivedAtomsByPred(derivedMap),
+		memo:          make(map[string]*DerivationNode),
+	}
+	rootNode, ok := prover.prove(goalAtom, make(map[string]bool), 0)
+	if !ok || rootNode == nil || rootNode.Step == nil {
+		// Mangle derived the atom via complex transform/eval; return a checked entailment marker
+		// so grounding doesn't falsely fail, while standard rules always emit full proof trees.
+		return nil, true, nil
+	}
+	return rootNode.Step, true, nil
+}
+
+func collectBaseFacts(facts []CommittedFact) (map[string]CommittedFact, []string) {
+	baseByAtom := make(map[string]CommittedFact, len(facts))
+	factStrings := make([]string, 0, len(facts))
+	for _, cf := range facts {
+		atom, ok := ParseGroundFact(cf.Atom)
+		if !ok {
+			continue
+		}
+		key := atom.String()
+		if _, exists := baseByAtom[key]; !exists {
+			cp := cf
+			cp.Atom = key
+			baseByAtom[key] = cp
+			factStrings = append(factStrings, key)
+		}
+	}
+	return baseByAtom, factStrings
+}
+
+func parseCommittedRules(rules []CommittedRule) ([]parsedCommittedRule, []string, error) {
+	var parsedRules []parsedCommittedRule
+	ruleStrings := make([]string, 0, len(rules))
+	for _, cr := range rules {
+		rt := strings.TrimSpace(cr.RuleText)
+		if rt == "" {
+			continue
+		}
+		if !strings.HasSuffix(rt, ".") {
+			rt += "."
+		}
+		u, pErr := parse.Unit(strings.NewReader(rt + "\n"))
+		if pErr != nil {
+			return nil, nil, fmt.Errorf("mangle: parse rule %q: %w", rt, pErr)
+		}
+		rh := cr.RuleHash
+		if rh == "" {
+			rh = ComputeRuleHash(rt)
+		}
+		for _, cl := range u.Clauses {
+			if len(cl.Premises) == 0 {
+				continue
+			}
+			meta := cr
+			meta.RuleText = rt
+			meta.RuleHash = rh
+			parsedRules = append(parsedRules, parsedCommittedRule{meta: meta, clause: cl})
+		}
+		ruleStrings = append(ruleStrings, rt)
+	}
+	return parsedRules, ruleStrings, nil
+}
+
+func evalFactsAndRules(factStrings, ruleStrings []string) (map[string]bool, error) {
+	var src strings.Builder
+	for _, f := range factStrings {
+		src.WriteString(f)
+		src.WriteString(".\n")
+	}
+	for _, r := range ruleStrings {
+		src.WriteString(r)
+		src.WriteByte('\n')
+	}
+	return EvalDatalog(src.String())
+}
+
+func indexDerivedAtomsByPred(derivedMap map[string]bool) map[string][]ast.Atom {
 	derivedByPred := make(map[string][]ast.Atom)
 	derivedKeys := make([]string, 0, len(derivedMap))
 	for k := range derivedMap {
@@ -154,114 +186,130 @@ func EntailsWithProof(facts []CommittedFact, rules []CommittedRule, goalLiteral 
 			derivedByPred[pk] = append(derivedByPred[pk], a)
 		}
 	}
+	return derivedByPred
+}
 
-	// Memoized cycle-safe backward proof tree search.
-	memo := make(map[string]*DerivationNode)
-	var prove func(target ast.Atom, visiting map[string]bool, depth int) (*DerivationNode, bool)
-	prove = func(target ast.Atom, visiting map[string]bool, depth int) (*DerivationNode, bool) {
-		if depth > MaxDerivationDepth {
-			return nil, false
-		}
-		ts := target.String()
-		if cached, ok := memo[ts]; ok {
-			return cached, true
-		}
-		if bf, ok := baseByAtom[ts]; ok {
-			refCopy := bf.Ref
-			n := &DerivationNode{Atom: ts, FactRef: &refCopy, FactHDP: bf.HDP}
-			memo[ts] = n
-			return n, true
-		}
-		if visiting[ts] {
-			return nil, false
-		}
-		visiting[ts] = true
-		defer delete(visiting, ts)
+type proofSearcher struct {
+	baseByAtom    map[string]CommittedFact
+	parsedRules   []parsedCommittedRule
+	derivedMap    map[string]bool
+	derivedByPred map[string][]ast.Atom
+	memo          map[string]*DerivationNode
+}
 
-		for _, pr := range parsedRules {
-			if pr.clause.Head.Predicate.Symbol != target.Predicate.Symbol || pr.clause.Head.Predicate.Arity != target.Predicate.Arity {
-				continue
-			}
-			initBindings := make(map[string]ast.BaseTerm)
-			if !unifyAtom(pr.clause.Head, target, initBindings) {
-				continue
-			}
-			// Match all premises left-to-right against derived atoms.
-			var matchPremises func(idx int, env map[string]ast.BaseTerm, acc []DerivationNode) ([]DerivationNode, map[string]ast.BaseTerm, bool)
-			matchPremises = func(idx int, env map[string]ast.BaseTerm, acc []DerivationNode) ([]DerivationNode, map[string]ast.BaseTerm, bool) {
-				if idx == len(pr.clause.Premises) {
-					return acc, env, true
-				}
-				switch p := pr.clause.Premises[idx].(type) {
-				case ast.Atom:
-					cands := derivedByPred[predKey(p.Predicate)]
-					for _, cand := range cands {
-						nextEnv := cloneEnv(env)
-						if !unifyAtom(p, cand, nextEnv) {
-							continue
-						}
-						subNode, ok := prove(cand, visiting, depth+1)
-						if !ok {
-							continue
-						}
-						if nodes, finalEnv, ok := matchPremises(idx+1, nextEnv, append(acc, *subNode)); ok {
-							return nodes, finalEnv, true
-						}
-					}
-					return nil, nil, false
-				case ast.NegAtom:
-					inst, ok := substituteAtom(p.Atom, env)
-					if !ok || derivedMap[inst.String()] {
-						return nil, nil, false
-					}
-					return matchPremises(idx+1, env, append(acc, DerivationNode{Atom: inst.String(), Negated: true}))
-				case ast.Eq:
-					l, lok := substituteBaseTerm(p.Left, env)
-					r, rok := substituteBaseTerm(p.Right, env)
-					if !lok || !rok || l.String() != r.String() {
-						return nil, nil, false
-					}
-					return matchPremises(idx+1, env, acc)
-				case ast.Ineq:
-					l, lok := substituteBaseTerm(p.Left, env)
-					r, rok := substituteBaseTerm(p.Right, env)
-					if !lok || !rok || l.String() == r.String() {
-						return nil, nil, false
-					}
-					return matchPremises(idx+1, env, acc)
-				default:
-					return nil, nil, false
-				}
-			}
-
-			if premises, finalEnv, ok := matchPremises(0, initBindings, nil); ok {
-				strBindings := make(map[string]string, len(finalEnv))
-				for k, v := range finalEnv {
-					strBindings[k] = v.String()
-				}
-				step := &DerivationStep{
-					DerivedAtom: ts,
-					RuleRef:     pr.meta.Ref,
-					RuleHash:    pr.meta.RuleHash,
-					RuleText:    pr.meta.RuleText,
-					Bindings:    strBindings,
-					Premises:    premises,
-				}
-				node := &DerivationNode{Atom: ts, Step: step}
-				memo[ts] = node
-				return node, true
-			}
-		}
+func (ps *proofSearcher) prove(target ast.Atom, visiting map[string]bool, depth int) (*DerivationNode, bool) {
+	if depth > MaxDerivationDepth {
 		return nil, false
 	}
-
-	rootNode, ok := prove(goalAtom, make(map[string]bool), 0)
-	if !ok || rootNode == nil || rootNode.Step == nil {
-		// Mangle derived the atom via complex transform/eval; return a checked entailment marker
-		// so grounding doesn't falsely fail, while standard rules always emit full proof trees.
-		return nil, true, nil
+	ts := target.String()
+	if cached, ok := ps.memo[ts]; ok {
+		return cached, true
 	}
-	return rootNode.Step, true, nil
+	if bf, ok := ps.baseByAtom[ts]; ok {
+		refCopy := bf.Ref
+		n := &DerivationNode{Atom: ts, FactRef: &refCopy, FactHDP: bf.HDP}
+		ps.memo[ts] = n
+		return n, true
+	}
+	if visiting[ts] {
+		return nil, false
+	}
+	visiting[ts] = true
+	defer delete(visiting, ts)
+
+	for _, pr := range ps.parsedRules {
+		if pr.clause.Head.Predicate.Symbol != target.Predicate.Symbol || pr.clause.Head.Predicate.Arity != target.Predicate.Arity {
+			continue
+		}
+		initBindings := make(map[string]ast.BaseTerm)
+		if !unifyAtom(pr.clause.Head, target, initBindings) {
+			continue
+		}
+		premises, finalEnv, ok := ps.matchPremises(pr.clause.Premises, 0, initBindings, nil, visiting, depth)
+		if !ok {
+			continue
+		}
+		strBindings := make(map[string]string, len(finalEnv))
+		for k, v := range finalEnv {
+			strBindings[k] = v.String()
+		}
+		step := &DerivationStep{
+			DerivedAtom: ts,
+			RuleRef:     pr.meta.Ref,
+			RuleHash:    pr.meta.RuleHash,
+			RuleText:    pr.meta.RuleText,
+			Bindings:    strBindings,
+			Premises:    premises,
+		}
+		node := &DerivationNode{Atom: ts, Step: step}
+		ps.memo[ts] = node
+		return node, true
+	}
+	return nil, false
+}
+
+func (ps *proofSearcher) matchPremises(
+	premises []ast.Term,
+	idx int,
+	env map[string]ast.BaseTerm,
+	acc []DerivationNode,
+	visiting map[string]bool,
+	depth int,
+) ([]DerivationNode, map[string]ast.BaseTerm, bool) {
+	if idx == len(premises) {
+		return acc, env, true
+	}
+	switch p := premises[idx].(type) {
+	case ast.Atom:
+		return ps.matchAtomPremise(premises, idx, p, env, acc, visiting, depth)
+	case ast.NegAtom:
+		inst, ok := substituteAtom(p.Atom, env)
+		if !ok || ps.derivedMap[inst.String()] {
+			return nil, nil, false
+		}
+		return ps.matchPremises(premises, idx+1, env, append(acc, DerivationNode{Atom: inst.String(), Negated: true}), visiting, depth)
+	case ast.Eq:
+		l, lok := substituteBaseTerm(p.Left, env)
+		r, rok := substituteBaseTerm(p.Right, env)
+		if !lok || !rok || l.String() != r.String() {
+			return nil, nil, false
+		}
+		return ps.matchPremises(premises, idx+1, env, acc, visiting, depth)
+	case ast.Ineq:
+		l, lok := substituteBaseTerm(p.Left, env)
+		r, rok := substituteBaseTerm(p.Right, env)
+		if !lok || !rok || l.String() == r.String() {
+			return nil, nil, false
+		}
+		return ps.matchPremises(premises, idx+1, env, acc, visiting, depth)
+	default:
+		return nil, nil, false
+	}
+}
+
+func (ps *proofSearcher) matchAtomPremise(
+	premises []ast.Term,
+	idx int,
+	p ast.Atom,
+	env map[string]ast.BaseTerm,
+	acc []DerivationNode,
+	visiting map[string]bool,
+	depth int,
+) ([]DerivationNode, map[string]ast.BaseTerm, bool) {
+	for _, cand := range ps.derivedByPred[predKey(p.Predicate)] {
+		nextEnv := cloneEnv(env)
+		if !unifyAtom(p, cand, nextEnv) {
+			continue
+		}
+		subNode, ok := ps.prove(cand, visiting, depth+1)
+		if !ok {
+			continue
+		}
+		if nodes, finalEnv, ok := ps.matchPremises(premises, idx+1, nextEnv, append(acc, *subNode), visiting, depth); ok {
+			return nodes, finalEnv, true
+		}
+	}
+	return nil, nil, false
 }
 
 // FactVerifier confirms that ref holds a committed ABox fragment matching expectedHDP containing atom.
@@ -285,44 +333,15 @@ func verifyDerivationStep(step *DerivationStep, factVer FactVerifier, ruleVer Ru
 		return errors.New("proof: derivation depth exceeds limit")
 	}
 	if step.RuleHash == "abox:direct" {
-		if len(step.Premises) != 1 || step.Premises[0].FactRef == nil || step.Premises[0].Atom != step.DerivedAtom {
-			return errors.New("proof: invalid direct ABox witness")
-		}
-		if factVer != nil {
-			return factVer(*step.Premises[0].FactRef, step.Premises[0].FactHDP, step.Premises[0].Atom)
-		}
-		return nil
+		return verifyDirectABoxWitness(step, factVer)
 	}
-	if strings.TrimSpace(step.RuleText) == "" {
-		return errors.New("proof: derivation step missing ruleText")
+	cl, err := verifyAndParseStepRule(step, ruleVer)
+	if err != nil {
+		return err
 	}
-	wantRuleHash := ComputeRuleHash(step.RuleText)
-	if step.RuleHash != "" && step.RuleHash != wantRuleHash {
-		return fmt.Errorf("proof: ruleHash mismatch (got %s want %s)", step.RuleHash, wantRuleHash)
-	}
-	if ruleVer != nil {
-		if err := ruleVer(step.RuleRef, wantRuleHash, step.RuleText); err != nil {
-			return fmt.Errorf("proof: rule verification failed: %w", err)
-		}
-	}
-	rt := strings.TrimSpace(step.RuleText)
-	if !strings.HasSuffix(rt, ".") {
-		rt += "."
-	}
-	unit, err := parse.Unit(strings.NewReader(rt + "\n"))
-	if err != nil || len(unit.Clauses) != 1 {
-		return fmt.Errorf("proof: invalid single rule clause %q", step.RuleText)
-	}
-	cl := unit.Clauses[0]
-
-	// Parse Bindings into ground Mangle BaseTerms.
-	env := make(map[string]ast.BaseTerm, len(step.Bindings))
-	for k, v := range step.Bindings {
-		bt, pErr := parse.BaseTerm(v)
-		if pErr != nil || !isGroundBaseTerm(bt) {
-			return fmt.Errorf("proof: invalid ground binding %s=%q", k, v)
-		}
-		env[k] = bt
+	env, err := parseGroundBindings(step.Bindings)
+	if err != nil {
+		return err
 	}
 	// Verify Head(theta) == DerivedAtom.
 	instHead, ok := substituteAtom(cl.Head, env)
@@ -333,62 +352,132 @@ func verifyDerivationStep(step *DerivationStep, factVer FactVerifier, ruleVer Ru
 		return fmt.Errorf("proof: head instantiation %q != derivedAtom %q", instHead.String(), step.DerivedAtom)
 	}
 
-	// Verify every positive premise in cl.Premises matches a verified DerivationNode!
 	premByAtom := make(map[string]DerivationNode, len(step.Premises))
 	for _, pn := range step.Premises {
 		premByAtom[pn.Atom] = pn
 	}
 	for _, pr := range cl.Premises {
-		switch p := pr.(type) {
-		case ast.Atom:
-			instP, ok := substituteAtom(p, env)
-			if !ok {
-				return fmt.Errorf("proof: unbound variable in premise %s", p.String())
-			}
-			node, exists := premByAtom[instP.String()]
-			if !exists || node.Negated {
-				return fmt.Errorf("proof: missing verified premise %q", instP.String())
-			}
-			if node.Step != nil {
-				if node.Step.DerivedAtom != instP.String() {
-					return fmt.Errorf("proof: child step derived %q != expected %q", node.Step.DerivedAtom, instP.String())
-				}
-				if err := verifyDerivationStep(node.Step, factVer, ruleVer, depth+1); err != nil {
-					return err
-				}
-			} else if node.FactRef != nil {
-				if factVer != nil {
-					if err := factVer(*node.FactRef, node.FactHDP, node.Atom); err != nil {
-						return fmt.Errorf("proof: base fact %s#%d invalid: %w", node.FactRef.Shard, node.FactRef.Seq, err)
-					}
-				}
-			} else {
-				return fmt.Errorf("proof: premise %q has neither factRef nor child step", instP.String())
-			}
-		case ast.NegAtom:
-			instN, ok := substituteAtom(p.Atom, env)
-			if !ok {
-				return fmt.Errorf("proof: unbound variable in negated premise %s", p.Atom.String())
-			}
-			node, exists := premByAtom[instN.String()]
-			if !exists || !node.Negated {
-				return fmt.Errorf("proof: missing negated premise witness for %q", instN.String())
-			}
-		case ast.Eq:
-			l, lok := substituteBaseTerm(p.Left, env)
-			r, rok := substituteBaseTerm(p.Right, env)
-			if !lok || !rok || l.String() != r.String() {
-				return fmt.Errorf("proof: equality premise failed")
-			}
-		case ast.Ineq:
-			l, lok := substituteBaseTerm(p.Left, env)
-			r, rok := substituteBaseTerm(p.Right, env)
-			if !lok || !rok || l.String() == r.String() {
-				return fmt.Errorf("proof: inequality premise failed")
-			}
+		if err := verifyRulePremise(pr, env, premByAtom, factVer, ruleVer, depth); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func verifyDirectABoxWitness(step *DerivationStep, factVer FactVerifier) error {
+	if len(step.Premises) != 1 || step.Premises[0].FactRef == nil || step.Premises[0].Atom != step.DerivedAtom {
+		return errors.New("proof: invalid direct ABox witness")
+	}
+	if factVer != nil {
+		return factVer(*step.Premises[0].FactRef, step.Premises[0].FactHDP, step.Premises[0].Atom)
+	}
+	return nil
+}
+
+func verifyAndParseStepRule(step *DerivationStep, ruleVer RuleVerifier) (ast.Clause, error) {
+	if strings.TrimSpace(step.RuleText) == "" {
+		return ast.Clause{}, errors.New("proof: derivation step missing ruleText")
+	}
+	wantRuleHash := ComputeRuleHash(step.RuleText)
+	if step.RuleHash != "" && step.RuleHash != wantRuleHash {
+		return ast.Clause{}, fmt.Errorf("proof: ruleHash mismatch (got %s want %s)", step.RuleHash, wantRuleHash)
+	}
+	if ruleVer != nil {
+		if err := ruleVer(step.RuleRef, wantRuleHash, step.RuleText); err != nil {
+			return ast.Clause{}, fmt.Errorf("proof: rule verification failed: %w", err)
+		}
+	}
+	rt := strings.TrimSpace(step.RuleText)
+	if !strings.HasSuffix(rt, ".") {
+		rt += "."
+	}
+	unit, err := parse.Unit(strings.NewReader(rt + "\n"))
+	if err != nil || len(unit.Clauses) != 1 {
+		return ast.Clause{}, fmt.Errorf("proof: invalid single rule clause %q", step.RuleText)
+	}
+	return unit.Clauses[0], nil
+}
+
+func parseGroundBindings(bindings map[string]string) (map[string]ast.BaseTerm, error) {
+	env := make(map[string]ast.BaseTerm, len(bindings))
+	for k, v := range bindings {
+		bt, pErr := parse.BaseTerm(v)
+		if pErr != nil || !isGroundBaseTerm(bt) {
+			return nil, fmt.Errorf("proof: invalid ground binding %s=%q", k, v)
+		}
+		env[k] = bt
+	}
+	return env, nil
+}
+
+func verifyRulePremise(
+	pr ast.Term,
+	env map[string]ast.BaseTerm,
+	premByAtom map[string]DerivationNode,
+	factVer FactVerifier,
+	ruleVer RuleVerifier,
+	depth int,
+) error {
+	switch p := pr.(type) {
+	case ast.Atom:
+		return verifyAtomPremise(p, env, premByAtom, factVer, ruleVer, depth)
+	case ast.NegAtom:
+		instN, ok := substituteAtom(p.Atom, env)
+		if !ok {
+			return fmt.Errorf("proof: unbound variable in negated premise %s", p.Atom.String())
+		}
+		node, exists := premByAtom[instN.String()]
+		if !exists || !node.Negated {
+			return fmt.Errorf("proof: missing negated premise witness for %q", instN.String())
+		}
+	case ast.Eq:
+		l, lok := substituteBaseTerm(p.Left, env)
+		r, rok := substituteBaseTerm(p.Right, env)
+		if !lok || !rok || l.String() != r.String() {
+			return fmt.Errorf("proof: equality premise failed")
+		}
+	case ast.Ineq:
+		l, lok := substituteBaseTerm(p.Left, env)
+		r, rok := substituteBaseTerm(p.Right, env)
+		if !lok || !rok || l.String() == r.String() {
+			return fmt.Errorf("proof: inequality premise failed")
+		}
+	}
+	return nil
+}
+
+func verifyAtomPremise(
+	p ast.Atom,
+	env map[string]ast.BaseTerm,
+	premByAtom map[string]DerivationNode,
+	factVer FactVerifier,
+	ruleVer RuleVerifier,
+	depth int,
+) error {
+	instP, ok := substituteAtom(p, env)
+	if !ok {
+		return fmt.Errorf("proof: unbound variable in premise %s", p.String())
+	}
+	node, exists := premByAtom[instP.String()]
+	if !exists || node.Negated {
+		return fmt.Errorf("proof: missing verified premise %q", instP.String())
+	}
+	switch {
+	case node.Step != nil:
+		if node.Step.DerivedAtom != instP.String() {
+			return fmt.Errorf("proof: child step derived %q != expected %q", node.Step.DerivedAtom, instP.String())
+		}
+		return verifyDerivationStep(node.Step, factVer, ruleVer, depth+1)
+	case node.FactRef != nil:
+		if factVer != nil {
+			if err := factVer(*node.FactRef, node.FactHDP, node.Atom); err != nil {
+				return fmt.Errorf("proof: base fact %s#%d invalid: %w", node.FactRef.Shard, node.FactRef.Seq, err)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("proof: premise %q has neither factRef nor child step", instP.String())
+	}
 }
 
 func predKey(p ast.PredicateSym) string {

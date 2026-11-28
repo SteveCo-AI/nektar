@@ -253,14 +253,15 @@ func FormatActionDescription(action, detail string) string {
 		return ActionPrefix + "Transaction"
 	}
 	var out string
-	if act == "" {
+	switch {
+	case act == "":
 		out = ActionPrefix + det
-	} else if det == "" {
+	case det == "":
 		out = ActionPrefix + act
-	} else {
+	default:
 		out = ActionPrefix + act + ": " + det
 	}
-	return truncateRunes(out, maxActionDescRunes)
+	return truncateActionDesc(out)
 }
 
 // NormalizeActionDescription ensures any non-empty or empty BRC-100 description carries
@@ -271,7 +272,7 @@ func NormalizeActionDescription(desc string) string {
 		return ActionPrefix + "Transaction"
 	}
 	if strings.HasPrefix(s, ActionPrefix) {
-		return truncateRunes(s, maxActionDescRunes)
+		return truncateActionDesc(s)
 	}
 	lower := strings.ToLower(s)
 	// Strip legacy lowercase "nektar " / "nektar: " prefixes so we don't emit "Nektar · nektar ...".
@@ -287,7 +288,7 @@ func NormalizeActionDescription(desc string) string {
 	if strings.EqualFold(s, "funded tx") || strings.EqualFold(s, "funded output") {
 		s = "Transaction"
 	}
-	return truncateRunes(ActionPrefix+upperFirst(s), maxActionDescRunes)
+	return truncateActionDesc(ActionPrefix + upperFirst(s))
 }
 
 // NormalizeActionLabels returns deduplicated BRC-100 labels always prefixed with "nektar".
@@ -335,13 +336,10 @@ func upperFirst(s string) string {
 	return s
 }
 
-func truncateRunes(s string, max int) string {
-	if utf8.RuneCountInString(s) <= max {
+func truncateActionDesc(s string) string {
+	if utf8.RuneCountInString(s) <= maxActionDescRunes {
 		return s
 	}
 	runes := []rune(s)
-	if max <= 1 {
-		return string(runes[:max])
-	}
-	return string(runes[:max-1]) + "…"
+	return string(runes[:maxActionDescRunes-1]) + "…"
 }

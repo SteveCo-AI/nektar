@@ -69,6 +69,185 @@ func (s *Service) PublishAnnounce(ctx context.Context, ad bstack.AnnounceAd) (in
 	return 0, err
 }
 
+type hostFetchResult struct {
+	host   string
+	events []bstack.MarketEvent
+	ok     bool
+}
+
+type verifiedAnn struct {
+	ann       bstack.AnnounceAd
+	transport bool
+	valid     bool
+}
+
+func mergeAnnouncedPeer(byPub map[string]*PeerInfo, ann bstack.AnnounceAd, host string) {
+	existing, ok := byPub[ann.Pub]
+	if ok && ann.Exp <= existing.Exp {
+		existing.SeenOnHosts = appendUnique(existing.SeenOnHosts, host)
+		return
+	}
+	seenHosts := []string{host}
+	if ok {
+		seenHosts = appendUnique(existing.SeenOnHosts, host)
+	}
+	byPub[ann.Pub] = &PeerInfo{
+		Pub:               ann.Pub,
+		Handle:            ann.Handle,
+		PublicURL:         ann.PublicURL,
+		BboxOffice:        ann.BboxOffice,
+		Hosts:             ann.Hosts,
+		Domains:           ann.Domains,
+		SellDomains:       ann.SellDomains,
+		BountyDomains:     ann.BountyDomains,
+		Packs:             ann.Packs,
+		IsHub:             ann.IsHub,
+		HubRole:           ann.HubRole,
+		HubPayIdentityKey: ann.HubPayIdentityKey,
+		HubTermsURL:       ann.HubTermsURL,
+		HubFees:           ann.HubFees,
+		Exp:               ann.Exp,
+		SeenOnHosts:       seenHosts,
+	}
+}
+
+func (s *Service) fetchDirFromHosts(ctx context.Context, hosts []string, qBytes []byte) []hostFetchResult {
+	fetched := make([]hostFetchResult, len(hosts))
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for idx, h := range hosts {
+		wg.Add(1)
+		go func(i int, hostURL string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			fetched[i] = s.fetchDirFromSingleHost(ctx, hostURL, qBytes)
+		}(idx, h)
+	}
+	wg.Wait()
+	return fetched
+}
+
+func (s *Service) fetchDirFromSingleHost(ctx context.Context, hostURL string, qBytes []byte) hostFetchResult {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hostURL+"/lookup", bytes.NewReader(qBytes))
+	if err != nil {
+		return hostFetchResult{}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.httpClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if hErr := s.mem.DB().UpdateHostHealth(hostURL, "down", time.Now().Unix()); hErr != nil {
+			log.Printf("discovery: update host health down %s: %v", hostURL, hErr)
+		}
+		return hostFetchResult{}
+	}
+	var ans struct {
+		Result []bstack.MarketEvent `json:"result"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&ans)
+	resp.Body.Close()
+	if hErr := s.mem.DB().UpdateHostHealth(hostURL, "up", time.Now().Unix()); hErr != nil {
+		log.Printf("discovery: update host health up %s: %v", hostURL, hErr)
+	}
+	return hostFetchResult{host: hostURL, events: ans.Result, ok: true}
+}
+
+func dirEventCacheKey(ev bstack.MarketEvent) [32]byte {
+	hSum := sha256.New()
+	_, _ = hSum.Write(ev.BEEF)
+	_, _ = hSum.Write([]byte{':'})
+	_, _ = hSum.Write([]byte(ev.Topic))
+	_, _ = fmt.Fprintf(hSum, ":%d", ev.Vout)
+	var key [32]byte
+	copy(key[:], hSum.Sum(nil))
+	return key
+}
+
+func (s *Service) verifyDirEventBEEF(ctx context.Context, ev bstack.MarketEvent, isLive bool, nowTime time.Time) (payload bstack.MarketPayload, transport bool, ok bool) {
+	_, tx, _ := bstack.ParseCarrierBEEF(ev.BEEF, !isLive)
+	if tx == nil || (ev.TxID != "" && !strings.EqualFold(tx.TxID().String(), ev.TxID)) || int(ev.Vout) >= len(tx.Outputs) {
+		return bstack.MarketPayload{}, false, false
+	}
+	if !isLive {
+		extracted, extractedOK, _ := bstack.ExtractNkt1Payload(tx.Outputs[ev.Vout].LockingScript)
+		return extracted, false, extractedOK
+	}
+	vout, verifiedPayload, cErr := bstack.VerifyMarketCarrier(tx, s.network, ev.Topic, nowTime)
+	if cErr != nil || vout != ev.Vout {
+		return bstack.MarketPayload{}, false, false
+	}
+	if s.mem == nil || s.mem.Chain() == nil || s.mem.Chain().Tracker() == nil {
+		return bstack.MarketPayload{}, true, false
+	}
+	verdict, vErr := verify.Check(ctx, tx, s.mem.Chain().Tracker())
+	if verdict == verify.Transport {
+		// Tracker outage is an unknown verification state, never peer absence or forgery.
+		return bstack.MarketPayload{}, true, false
+	}
+	if verdict != verify.Passed || vErr != nil {
+		return bstack.MarketPayload{}, false, false
+	}
+	return verifiedPayload, false, true
+}
+
+type dirVerifyWindow struct {
+	isLive     bool
+	nowTime    time.Time
+	nowMsCheck int64
+	maxExpMs   int64
+}
+
+func (s *Service) verifyDirAnnounceEvent(ctx context.Context, ev bstack.MarketEvent, win dirVerifyWindow) verifiedAnn {
+	payload := ev.Payload
+	if len(ev.BEEF) > 0 {
+		var transport, ok bool
+		payload, transport, ok = s.verifyDirEventBEEF(ctx, ev, win.isLive, win.nowTime)
+		if transport {
+			return verifiedAnn{transport: true}
+		}
+		if !ok {
+			return verifiedAnn{}
+		}
+	}
+	if payload.Kind != bstack.KindAnnounce {
+		return verifiedAnn{}
+	}
+	sa, err := bstack.DecodeAnnouncePayload(payload.Body)
+	if err != nil {
+		return verifiedAnn{}
+	}
+	// Reject cross-network replay, missing/expired Exp, or unbounded Exp.
+	if sa.Announce.Net != s.network || sa.Announce.Exp <= win.nowMsCheck || sa.Announce.Exp > win.maxExpMs {
+		return verifiedAnn{}
+	}
+	if err := bstack.VerifyArtifactRaw(sa.Announce.Pub, sa.Sig, sa.Announce.DomainTag(), sa.RawCBOR); err != nil {
+		return verifiedAnn{} // reject spoofed/invalid announce!
+	}
+	return verifiedAnn{ann: sa.Announce, valid: true}
+}
+
+func collectWithholdingWarnings(byPub map[string]*PeerInfo, perHostSeen map[string]map[string]bool) []WithholdingWarning {
+	if len(perHostSeen) < 2 {
+		return nil
+	}
+	var warnings []WithholdingWarning
+	for pub := range byPub {
+		for h, seen := range perHostSeen {
+			if !seen[pub] {
+				warnings = append(warnings, WithholdingWarning{Host: h, MissingPub: pub})
+			}
+		}
+	}
+	return warnings
+}
+
 // DiscoverPeers quorum-reads the signed `dir` lane across hosts in parallel, deduplicates BEEF/SPV
 // verification across sibling hosts, verifies every signature, detects host withholding, and caches discovered peers locally.
 func (s *Service) DiscoverPeers(ctx context.Context, hosts []string) ([]PeerInfo, error) {
@@ -83,254 +262,33 @@ func (s *Service) DiscoverPeers(ctx context.Context, hosts []string) ([]PeerInfo
 		"query":   bstack.MarketQuery{Kind: bstack.KindAnnounce, Domain: bstack.DirDomain, Limit: 1000},
 	})
 
-	type hostFetchResult struct {
-		host   string
-		events []bstack.MarketEvent
-		ok     bool
-	}
-	fetched := make([]hostFetchResult, len(hosts))
-	sem := make(chan struct{}, 8)
-	var wg sync.WaitGroup
-	for idx, h := range hosts {
-		wg.Add(1)
-		go func(i int, hostURL string) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, hostURL+"/lookup", bytes.NewReader(qBytes))
-			if err != nil {
-				return
-			}
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := s.httpClient.Do(req)
-			if err != nil || resp.StatusCode != http.StatusOK {
-				if resp != nil {
-					resp.Body.Close()
-				}
-				if hErr := s.mem.DB().UpdateHostHealth(hostURL, "down", time.Now().Unix()); hErr != nil {
-					log.Printf("discovery: update host health down %s: %v", hostURL, hErr)
-				}
-				return
-			}
-			var ans struct {
-				Result []bstack.MarketEvent `json:"result"`
-			}
-			_ = json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&ans)
-			resp.Body.Close()
-			if hErr := s.mem.DB().UpdateHostHealth(hostURL, "up", time.Now().Unix()); hErr != nil {
-				log.Printf("discovery: update host health up %s: %v", hostURL, hErr)
-			}
-			fetched[i] = hostFetchResult{host: hostURL, events: ans.Result, ok: true}
-		}(idx, h)
-	}
-	wg.Wait()
-
+	fetched := s.fetchDirFromHosts(ctx, hosts, qBytes)
 	byPub := make(map[string]*PeerInfo)
 	perHostSeen := make(map[string]map[string]bool)
-
-	type verifiedAnn struct {
-		ann       bstack.AnnounceAd
-		transport bool
-		valid     bool
-	}
 	verifiedCache := make(map[[32]byte]verifiedAnn)
 
 	nowTime := time.Now()
 	nowMsCheck := nowTime.UnixMilli()
-	maxExpMs := nowMsCheck + bstack.MaxLifetime.Milliseconds() + 60_000
-	isLive := s.network == "main" || s.network == "testnet"
+	win := dirVerifyWindow{
+		isLive:     s.network == "main" || s.network == "testnet",
+		nowTime:    nowTime,
+		nowMsCheck: nowMsCheck,
+		maxExpMs:   nowMsCheck + bstack.MaxLifetime.Milliseconds() + 60_000,
+	}
 
 	for _, fr := range fetched {
 		if !fr.ok {
 			continue
 		}
-		h := fr.host
-		hostSeen := make(map[string]bool)
-		hostIncomplete := false
-		for _, ev := range fr.events {
-			if isLive && len(ev.BEEF) == 0 {
-				continue // live networks require carried BEEF on directory lookups
-			}
-			var cacheKey [32]byte
-			hasCacheKey := false
-			if len(ev.BEEF) > 0 {
-				hSum := sha256.New()
-				_, _ = hSum.Write(ev.BEEF)
-				_, _ = hSum.Write([]byte{':'})
-				_, _ = hSum.Write([]byte(ev.Topic))
-				_, _ = fmt.Fprintf(hSum, ":%d", ev.Vout)
-				copy(cacheKey[:], hSum.Sum(nil))
-				hasCacheKey = true
-				if cached, ok := verifiedCache[cacheKey]; ok {
-					if cached.transport {
-						hostIncomplete = true
-						continue
-					}
-					if !cached.valid {
-						continue
-					}
-					hostSeen[cached.ann.Pub] = true
-					existing, eok := byPub[cached.ann.Pub]
-					if !eok || cached.ann.Exp > existing.Exp {
-						seenHosts := []string{h}
-						if eok {
-							seenHosts = appendUnique(existing.SeenOnHosts, h)
-						}
-						byPub[cached.ann.Pub] = &PeerInfo{
-							Pub:               cached.ann.Pub,
-							Handle:            cached.ann.Handle,
-							PublicURL:         cached.ann.PublicURL,
-							BboxOffice:        cached.ann.BboxOffice,
-							Hosts:             cached.ann.Hosts,
-							Domains:           cached.ann.Domains,
-							SellDomains:       cached.ann.SellDomains,
-							BountyDomains:     cached.ann.BountyDomains,
-							Packs:             cached.ann.Packs,
-							IsHub:             cached.ann.IsHub,
-							HubRole:           cached.ann.HubRole,
-							HubPayIdentityKey: cached.ann.HubPayIdentityKey,
-							HubTermsURL:       cached.ann.HubTermsURL,
-							HubFees:           cached.ann.HubFees,
-							Exp:               cached.ann.Exp,
-							SeenOnHosts:       seenHosts,
-						}
-					} else {
-						existing.SeenOnHosts = appendUnique(existing.SeenOnHosts, h)
-					}
-					continue
-				}
-			}
-
-			payload := ev.Payload
-			if len(ev.BEEF) > 0 {
-				_, tx, _ := bstack.ParseCarrierBEEF(ev.BEEF, !isLive)
-				if tx == nil || (ev.TxID != "" && !strings.EqualFold(tx.TxID().String(), ev.TxID)) || int(ev.Vout) >= len(tx.Outputs) {
-					if hasCacheKey {
-						verifiedCache[cacheKey] = verifiedAnn{}
-					}
-					continue
-				}
-				if isLive {
-					vout, verifiedPayload, cErr := bstack.VerifyMarketCarrier(tx, s.network, ev.Topic, nowTime)
-					if cErr != nil || vout != ev.Vout {
-						if hasCacheKey {
-							verifiedCache[cacheKey] = verifiedAnn{}
-						}
-						continue
-					}
-					if s.mem == nil || s.mem.Chain() == nil || s.mem.Chain().Tracker() == nil {
-						hostIncomplete = true
-						if hasCacheKey {
-							verifiedCache[cacheKey] = verifiedAnn{transport: true}
-						}
-						continue
-					}
-					verdict, vErr := verify.Check(ctx, tx, s.mem.Chain().Tracker())
-					if verdict == verify.Transport {
-						// Tracker outage is an unknown verification state, never peer absence or forgery.
-						hostIncomplete = true
-						if hasCacheKey {
-							verifiedCache[cacheKey] = verifiedAnn{transport: true}
-						}
-						continue
-					}
-					if verdict != verify.Passed || vErr != nil {
-						if hasCacheKey {
-							verifiedCache[cacheKey] = verifiedAnn{}
-						}
-						continue
-					}
-					payload = verifiedPayload
-				} else {
-					extracted, ok, _ := bstack.ExtractNkt1Payload(tx.Outputs[ev.Vout].LockingScript)
-					if !ok {
-						if hasCacheKey {
-							verifiedCache[cacheKey] = verifiedAnn{}
-						}
-						continue
-					}
-					payload = extracted
-				}
-			}
-			if payload.Kind != bstack.KindAnnounce {
-				if hasCacheKey {
-					verifiedCache[cacheKey] = verifiedAnn{}
-				}
-				continue
-			}
-			sa, err := bstack.DecodeAnnouncePayload(payload.Body)
-			if err != nil {
-				if hasCacheKey {
-					verifiedCache[cacheKey] = verifiedAnn{}
-				}
-				continue
-			}
-			// Reject cross-network replay, missing/expired Exp, or unbounded Exp.
-			if sa.Announce.Net != s.network || sa.Announce.Exp <= nowMsCheck || sa.Announce.Exp > maxExpMs {
-				if hasCacheKey {
-					verifiedCache[cacheKey] = verifiedAnn{}
-				}
-				continue
-			}
-			if err := bstack.VerifyArtifactRaw(sa.Announce.Pub, sa.Sig, sa.Announce.DomainTag(), sa.RawCBOR); err != nil {
-				if hasCacheKey {
-					verifiedCache[cacheKey] = verifiedAnn{}
-				}
-				continue // reject spoofed/invalid announce!
-			}
-			if hasCacheKey {
-				verifiedCache[cacheKey] = verifiedAnn{ann: sa.Announce, valid: true}
-			}
-			hostSeen[sa.Announce.Pub] = true
-			existing, ok := byPub[sa.Announce.Pub]
-			if !ok || sa.Announce.Exp > existing.Exp {
-				seenHosts := []string{h}
-				if ok {
-					seenHosts = appendUnique(existing.SeenOnHosts, h)
-				}
-				byPub[sa.Announce.Pub] = &PeerInfo{
-					Pub:               sa.Announce.Pub,
-					Handle:            sa.Announce.Handle,
-					PublicURL:         sa.Announce.PublicURL,
-					BboxOffice:        sa.Announce.BboxOffice,
-					Hosts:             sa.Announce.Hosts,
-					Domains:           sa.Announce.Domains,
-					SellDomains:       sa.Announce.SellDomains,
-					BountyDomains:     sa.Announce.BountyDomains,
-					Packs:             sa.Announce.Packs,
-					IsHub:             sa.Announce.IsHub,
-					HubRole:           sa.Announce.HubRole,
-					HubPayIdentityKey: sa.Announce.HubPayIdentityKey,
-					HubTermsURL:       sa.Announce.HubTermsURL,
-					HubFees:           sa.Announce.HubFees,
-					Exp:               sa.Announce.Exp,
-					SeenOnHosts:       seenHosts,
-				}
-			} else {
-				existing.SeenOnHosts = appendUnique(existing.SeenOnHosts, h)
-			}
-		}
+		hostSeen, hostIncomplete := s.processHostDirEvents(ctx, fr, win, verifiedCache, byPub)
 		if !hostIncomplete {
-			perHostSeen[h] = hostSeen
+			perHostSeen[fr.host] = hostSeen
 		}
 	}
 
 	// Record telemetry warnings when a peer appears on a subset of queried Hubs without quarantining
 	// legitimate community Sellers peered with a single Leaf Hub.
-	var warnings []WithholdingWarning
-	if len(perHostSeen) >= 2 {
-		for pub := range byPub {
-			for h, seen := range perHostSeen {
-				if !seen[pub] {
-					warnings = append(warnings, WithholdingWarning{Host: h, MissingPub: pub})
-				}
-			}
-		}
-	}
+	warnings := collectWithholdingWarnings(byPub, perHostSeen)
 
 	nowMs := time.Now().UnixMilli()
 	out := make([]PeerInfo, 0, len(byPub))
@@ -351,6 +309,44 @@ func (s *Service) DiscoverPeers(ctx context.Context, hosts []string) ([]PeerInfo
 	s.withholdings = warnings
 	s.mu.Unlock()
 	return out, nil
+}
+
+func (s *Service) processHostDirEvents(
+	ctx context.Context,
+	fr hostFetchResult,
+	win dirVerifyWindow,
+	verifiedCache map[[32]byte]verifiedAnn,
+	byPub map[string]*PeerInfo,
+) (map[string]bool, bool) {
+	hostSeen := make(map[string]bool)
+	hostIncomplete := false
+	for _, ev := range fr.events {
+		if win.isLive && len(ev.BEEF) == 0 {
+			continue // live networks require carried BEEF on directory lookups
+		}
+		var res verifiedAnn
+		if len(ev.BEEF) > 0 {
+			cacheKey := dirEventCacheKey(ev)
+			if cached, ok := verifiedCache[cacheKey]; ok {
+				res = cached
+			} else {
+				res = s.verifyDirAnnounceEvent(ctx, ev, win)
+				verifiedCache[cacheKey] = res
+			}
+		} else {
+			res = s.verifyDirAnnounceEvent(ctx, ev, win)
+		}
+		if res.transport {
+			hostIncomplete = true
+			continue
+		}
+		if !res.valid {
+			continue
+		}
+		hostSeen[res.ann.Pub] = true
+		mergeAnnouncedPeer(byPub, res.ann, fr.host)
+	}
+	return hostSeen, hostIncomplete
 }
 
 // Peers returns all currently known unexpired verified peers.
@@ -424,56 +420,68 @@ func (s *Service) SeedFromNetwork(ctx context.Context, seedDomains []string) (in
 		if peer.PublicURL == "" || len(peer.Packs) == 0 {
 			continue
 		}
-		for _, pk := range peer.Packs {
-			if !wantAll && !packMatches(pk.Domains, wantDom) {
-				continue
-			}
-			raw, err := s.FetchRemoteChirp(ctx, peer.PublicURL, pk.ChirpURL)
-			if err != nil {
-				continue
-			}
-			// Chase any external CHIRP blobs referenced by thin network capsules concurrently BEFORE fail-closed VerifyCapsule.
-			if memrepo.IsCapsuleBytes(raw) {
-				if capPeek, pErr := memrepo.DecodeCapsule(raw); pErr == nil && capPeek != nil {
-					var missingURLs []string
-					seenURL := make(map[string]bool)
-					for _, b := range capPeek.Blobs {
-						if b.Redacted || b.Encrypted || len(b.Inline) > 0 || b.ChirpURL == "" || seenURL[b.ChirpURL] {
-							continue
-						}
-						if _, rErr := bstack.ResolveChirp(s.mem.Objects(), b.ChirpURL); rErr != nil {
-							seenURL[b.ChirpURL] = true
-							missingURLs = append(missingURLs, b.ChirpURL)
-						}
-					}
-					if len(missingURLs) > 0 {
-						sem := make(chan struct{}, 16)
-						var bwg sync.WaitGroup
-						pURL := peer.PublicURL
-						for _, cu := range missingURLs {
-							bwg.Add(1)
-							go func(u string) {
-								defer bwg.Done()
-								select {
-								case sem <- struct{}{}:
-									defer func() { <-sem }()
-								case <-ctx.Done():
-									return
-								}
-								_, _ = s.FetchRemoteChirp(ctx, pURL, u)
-							}(cu)
-						}
-						bwg.Wait()
-					}
-				}
-			}
-			n, _, err := s.mem.ImportShardPackBytesCtx(ctx, raw, pk.Shard)
-			if err == nil {
-				totalImported += n
-			}
-		}
+		totalImported += s.importPeerPacks(ctx, peer, wantAll, wantDom)
 	}
 	return totalImported, nil
+}
+
+func (s *Service) importPeerPacks(ctx context.Context, peer PeerInfo, wantAll bool, wantDom map[string]bool) int {
+	imported := 0
+	for _, pk := range peer.Packs {
+		if !wantAll && !packMatches(pk.Domains, wantDom) {
+			continue
+		}
+		raw, err := s.FetchRemoteChirp(ctx, peer.PublicURL, pk.ChirpURL)
+		if err != nil {
+			continue
+		}
+		// Chase any external CHIRP blobs referenced by thin network capsules concurrently BEFORE fail-closed VerifyCapsule.
+		if memrepo.IsCapsuleBytes(raw) {
+			s.chaseMissingCapsuleBlobs(ctx, peer.PublicURL, raw)
+		}
+		n, _, err := s.mem.ImportShardPackBytesCtx(ctx, raw, pk.Shard)
+		if err == nil {
+			imported += n
+		}
+	}
+	return imported
+}
+
+func (s *Service) chaseMissingCapsuleBlobs(ctx context.Context, peerURL string, raw []byte) {
+	capPeek, pErr := memrepo.DecodeCapsule(raw)
+	if pErr != nil || capPeek == nil {
+		return
+	}
+	var missingURLs []string
+	seenURL := make(map[string]bool)
+	for _, b := range capPeek.Blobs {
+		if b.Redacted || b.Encrypted || len(b.Inline) > 0 || b.ChirpURL == "" || seenURL[b.ChirpURL] {
+			continue
+		}
+		if _, rErr := bstack.ResolveChirp(s.mem.Objects(), b.ChirpURL); rErr != nil {
+			seenURL[b.ChirpURL] = true
+			missingURLs = append(missingURLs, b.ChirpURL)
+		}
+	}
+	if len(missingURLs) == 0 {
+		return
+	}
+	sem := make(chan struct{}, 16)
+	var bwg sync.WaitGroup
+	for _, cu := range missingURLs {
+		bwg.Add(1)
+		go func(u string) {
+			defer bwg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			_, _ = s.FetchRemoteChirp(ctx, peerURL, u)
+		}(cu)
+	}
+	bwg.Wait()
 }
 
 // PushChirpClosureToHosts stages content-addressed BRC-167 CHIRP objects (`hashes`) from `store`
@@ -544,22 +552,7 @@ func (s *Service) PushChirpClosureToHosts(ctx context.Context, hosts []string, s
 // Seller's advertised Hubs, and Buyer's own local Leaf Hubs with Spine pull-through), verifying every
 // object & DAG closure cryptographically via `lightwebinc/bcommon/chirp.Verify`.
 func (s *Service) FetchRemoteChirpMulti(ctx context.Context, candidateBases []string, chirpURL string) ([]byte, error) {
-	var validBases []string
-	seen := make(map[string]bool, len(candidateBases)+2)
-	for _, raw := range candidateBases {
-		base := normalizeHostURL(raw)
-		if base == "" || seen[base] {
-			continue
-		}
-		if _, err := core.ValidateOutboundURL(base, core.SafeHTTPOpts{
-			AllowPrivate: core.AllowPrivateOutboundForNetwork(s.network),
-			RequireHTTPS: s.network == "main",
-		}); err != nil {
-			continue
-		}
-		seen[base] = true
-		validBases = append(validBases, base)
-	}
+	validBases := s.filterValidChirpBases(candidateBases)
 	if len(validBases) == 0 {
 		return nil, errors.New("discovery: no valid candidate CHIRP hosts")
 	}
@@ -569,54 +562,7 @@ func (s *Service) FetchRemoteChirpMulti(ctx context.Context, candidateBases []st
 	}
 	held := make(map[[32]byte][]byte)
 	closure, err := chirp.Verify(rootHash, func(h [32]byte) ([]byte, error) {
-		if b, gErr := s.mem.Objects().GetObject(h); gErr == nil {
-			held[h] = b
-			return b, nil
-		}
-		hx := hex.EncodeToString(h[:])
-		var lastErr error
-		for _, base := range validBases {
-			for _, route := range []string{"/v1/chirp/", "/chirp/v1/objects/"} {
-				req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, base+route+hx, nil)
-				if rErr != nil {
-					lastErr = rErr
-					continue
-				}
-				resp, dErr := s.httpClient.Do(req)
-				if dErr != nil {
-					lastErr = dErr
-					continue
-				}
-				if resp.StatusCode != http.StatusOK {
-					resp.Body.Close()
-					lastErr = fmt.Errorf("discovery: remote chirp HTTP %d at %s", resp.StatusCode, base)
-					continue
-				}
-				b, ioErr := io.ReadAll(io.LimitReader(resp.Body, bstack.MaxChirpObjectBytes+1))
-				resp.Body.Close()
-				if ioErr != nil {
-					lastErr = ioErr
-					continue
-				}
-				if len(b) > bstack.MaxChirpObjectBytes {
-					lastErr = fmt.Errorf("discovery: remote chirp object exceeds max %d bytes", bstack.MaxChirpObjectBytes)
-					continue
-				}
-				if sha256.Sum256(b) != h {
-					lastErr = errors.New("discovery: remote chirp object hash mismatch")
-					continue
-				}
-				if pErr := s.mem.Objects().PutObject(h, b); pErr != nil {
-					log.Printf("discovery: cache remote chirp object %x: %v", h[:8], pErr)
-				}
-				held[h] = b
-				return b, nil
-			}
-		}
-		if lastErr != nil {
-			return nil, lastErr
-		}
-		return nil, errors.New("discovery: chirp object not found on any candidate host")
+		return s.fetchOrLoadChirpObject(ctx, validBases, h, held)
 	}, bstack.DefaultChirpLimits())
 	if err != nil {
 		return nil, fmt.Errorf("discovery: verify remote chirp closure: %w", err)
@@ -633,6 +579,79 @@ func (s *Service) FetchRemoteChirpMulti(ctx context.Context, candidateBases []st
 		out = append(out, b...)
 	}
 	return out, nil
+}
+
+func (s *Service) filterValidChirpBases(candidateBases []string) []string {
+	var validBases []string
+	seen := make(map[string]bool, len(candidateBases)+2)
+	for _, raw := range candidateBases {
+		base := normalizeHostURL(raw)
+		if base == "" || seen[base] {
+			continue
+		}
+		if _, err := core.ValidateOutboundURL(base, core.SafeHTTPOpts{
+			AllowPrivate: core.AllowPrivateOutboundForNetwork(s.network),
+			RequireHTTPS: s.network == "main",
+		}); err != nil {
+			continue
+		}
+		seen[base] = true
+		validBases = append(validBases, base)
+	}
+	return validBases
+}
+
+func (s *Service) fetchOrLoadChirpObject(ctx context.Context, validBases []string, h [32]byte, held map[[32]byte][]byte) ([]byte, error) {
+	if b, gErr := s.mem.Objects().GetObject(h); gErr == nil {
+		held[h] = b
+		return b, nil
+	}
+	hx := hex.EncodeToString(h[:])
+	var lastErr error
+	for _, base := range validBases {
+		for _, route := range []string{"/v1/chirp/", "/chirp/v1/objects/"} {
+			b, err := s.fetchRemoteChirpObjectOnce(ctx, base, route+hx, h)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if pErr := s.mem.Objects().PutObject(h, b); pErr != nil {
+				log.Printf("discovery: cache remote chirp object %x: %v", h[:8], pErr)
+			}
+			held[h] = b
+			return b, nil
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errors.New("discovery: chirp object not found on any candidate host")
+}
+
+func (s *Service) fetchRemoteChirpObjectOnce(ctx context.Context, base, path string, expectedHash [32]byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("discovery: remote chirp HTTP %d at %s", resp.StatusCode, base)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, bstack.MaxChirpObjectBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > bstack.MaxChirpObjectBytes {
+		return nil, fmt.Errorf("discovery: remote chirp object exceeds max %d bytes", bstack.MaxChirpObjectBytes)
+	}
+	if sha256.Sum256(b) != expectedHash {
+		return nil, errors.New("discovery: remote chirp object hash mismatch")
+	}
+	return b, nil
 }
 
 // FetchRemoteChirp resolves a chirp:// URL from a remote Nektar node's GET /v1/chirp/{hash},

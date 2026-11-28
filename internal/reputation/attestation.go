@@ -190,6 +190,43 @@ const MaxAttestationTokenBytes = 16 << 10
 
 var attestationTokenKnownKeys = core.KnownKeyRange(1, 18)
 
+type cborMapReader struct {
+	m   map[uint64]any
+	err error
+}
+
+func (r *cborMapReader) str(k uint64) string {
+	if r.err != nil {
+		return ""
+	}
+	v, ok := r.m[k]
+	if !ok {
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		r.err = fmt.Errorf("reputation: key %d expected text", k)
+		return ""
+	}
+	return s
+}
+
+func (r *cborMapReader) u64(k uint64) uint64 {
+	if r.err != nil {
+		return 0
+	}
+	v, ok := r.m[k]
+	if !ok {
+		return 0
+	}
+	u, ok := v.(uint64)
+	if !ok {
+		r.err = fmt.Errorf("reputation: key %d expected uint64", k)
+		return 0
+	}
+	return u
+}
+
 // DecodeAttestationToken strictly decodes a `nektarrep1.<base64url>` canonical CBOR token,
 // enforcing an upfront size cap and Nektar's critical (even) / non-critical (odd) unknown-key rule.
 func DecodeAttestationToken(token string) (*Attestation, error) {
@@ -212,93 +249,29 @@ func DecodeAttestationToken(token string) (*Attestation, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reputation: attestation map: %w", err)
 	}
-	getStr := func(k uint64) (string, error) {
-		v, ok := um[k]
-		if !ok {
-			return "", nil
-		}
-		s, ok := v.(string)
-		if !ok {
-			return "", fmt.Errorf("reputation: key %d expected text", k)
-		}
-		return s, nil
-	}
-	getUint := func(k uint64) (uint64, error) {
-		v, ok := um[k]
-		if !ok {
-			return 0, nil
-		}
-		u, ok := v.(uint64)
-		if !ok {
-			return 0, fmt.Errorf("reputation: key %d expected uint64", k)
-		}
-		return u, nil
+
+	rd := &cborMapReader{m: um}
+	ver := rd.u64(1)
+	role := rd.str(2)
+	issuer := rd.str(3)
+	subject := rd.str(4)
+	ontID := rd.str(5)
+	dealID := rd.str(6)
+	drHash := rd.str(7)
+	acc := rd.u64(8)
+	cons := rd.u64(9)
+	disp := rd.u64(10)
+	pred := rd.u64(11)
+	collab := rd.u64(12)
+	prov := rd.u64(13)
+	evHash := rd.str(14)
+	note := rd.str(15)
+	ts := rd.u64(16)
+	drTok := rd.str(18)
+	if rd.err != nil {
+		return nil, rd.err
 	}
 
-	ver, err := getUint(1)
-	if err != nil {
-		return nil, err
-	}
-	role, err := getStr(2)
-	if err != nil {
-		return nil, err
-	}
-	issuer, err := getStr(3)
-	if err != nil {
-		return nil, err
-	}
-	subject, err := getStr(4)
-	if err != nil {
-		return nil, err
-	}
-	ontID, err := getStr(5)
-	if err != nil {
-		return nil, err
-	}
-	dealID, err := getStr(6)
-	if err != nil {
-		return nil, err
-	}
-	drHash, err := getStr(7)
-	if err != nil {
-		return nil, err
-	}
-	acc, err := getUint(8)
-	if err != nil {
-		return nil, err
-	}
-	cons, err := getUint(9)
-	if err != nil {
-		return nil, err
-	}
-	disp, err := getUint(10)
-	if err != nil {
-		return nil, err
-	}
-	pred, err := getUint(11)
-	if err != nil {
-		return nil, err
-	}
-	collab, err := getUint(12)
-	if err != nil {
-		return nil, err
-	}
-	prov, err := getUint(13)
-	if err != nil {
-		return nil, err
-	}
-	evHash, err := getStr(14)
-	if err != nil {
-		return nil, err
-	}
-	note, err := getStr(15)
-	if err != nil {
-		return nil, err
-	}
-	ts, err := getUint(16)
-	if err != nil {
-		return nil, err
-	}
 	sigVal, ok := um[17]
 	if !ok {
 		return nil, errors.New("reputation: missing signature field")
@@ -306,10 +279,6 @@ func DecodeAttestationToken(token string) (*Attestation, error) {
 	sigBytes, ok := sigVal.([]byte)
 	if !ok || len(sigBytes) == 0 {
 		return nil, errors.New("reputation: key 17 expected non-empty signature bytes")
-	}
-	drTok, err := getStr(18)
-	if err != nil {
-		return nil, err
 	}
 
 	a := &Attestation{
@@ -377,16 +346,17 @@ func VerifyAttestation(a *Attestation, verifyDeal DealReceiptVerifier, knownBind
 	a.AttestHash = hex.EncodeToString(digest)
 
 	var binding *DealReceiptBinding
-	if knownBinding != nil {
+	switch {
+	case knownBinding != nil:
 		cp := *knownBinding
 		binding = &cp
-	} else if verifyDeal != nil && strings.TrimSpace(a.DealReceiptToken) != "" {
+	case verifyDeal != nil && strings.TrimSpace(a.DealReceiptToken) != "":
 		b, bErr := verifyDeal(a.DealReceiptToken)
 		if bErr != nil {
 			return nil, fmt.Errorf("reputation: bilateral deal receipt invalid: %w", bErr)
 		}
 		binding = b
-	} else {
+	default:
 		return nil, errors.New("reputation: attestation rejected — no verified bilateral deal receipt (nektardr1.*) binding")
 	}
 

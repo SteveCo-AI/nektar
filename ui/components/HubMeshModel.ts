@@ -104,7 +104,7 @@ export function hubMatchesTopic(h: HubCatalogEntry | undefined, activeTopic: str
   return (h.topics ?? []).some((t) => t.replace(/^cluster:/, '').toLowerCase() === want)
 }
 
-export function curvePath(x1: number, y1: number, x2: number, y2: number, bend: number): string {
+function curvePath(x1: number, y1: number, x2: number, y2: number, bend: number): string {
   const mx = (x1 + x2) / 2
   const my = (y1 + y2) / 2
   const dx = x2 - x1
@@ -115,7 +115,7 @@ export function curvePath(x1: number, y1: number, x2: number, y2: number, bend: 
   return `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${(mx + nx).toFixed(1)} ${(my + ny).toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`
 }
 
-export function clampSimNode(n: SimNode): void {
+function clampSimNode(n: SimNode): void {
   if (n.kind === 'self') {
     n.x = MESH_CX
     n.y = MESH_CY

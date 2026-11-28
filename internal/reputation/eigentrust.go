@@ -79,18 +79,37 @@ func ComputeOntologyVectors(
 		halfLifeSec = DefaultHalfLifeSeconds
 	}
 
-	// 1. Filter valid attestations for targetOnt and collect unique peers in deterministic order.
+	rel, peers, idx := collectOntologyPeers(self, targetOnt, attestations, pinnedPeers)
+	if len(peers) == 0 {
+		return map[string]Vector6D{}
+	}
+
+	rawPos := buildPositiveTrustMatrix(rel, idx, len(peers), nowUnix, halfLifeSec)
+	preTrust, preSum := buildPersonalizedPreTrust(self, pinnedPeers, idx, rawPos, len(peers))
+	cMat := rowNormalizeTrustMatrix(rawPos, len(peers))
+	tVec := powerIterateEigenTrust(preTrust, preSum, cMat, len(peers))
+	eigenBP := normalizeEigenTrustBP(self, peers, idx, tVec)
+
+	return aggregateWeightedVectors(self, targetOnt, rel, pinnedPeers, idx, eigenBP, nowUnix, halfLifeSec)
+}
+
+func collectOntologyPeers(
+	self, targetOnt string,
+	attestations []Attestation,
+	pinnedPeers map[string]bool,
+) ([]Attestation, []string, map[string]int) {
 	var rel []Attestation
 	peerSet := make(map[string]bool)
 	if self != "" {
 		peerSet[self] = true
 	}
 	for p, ok := range pinnedPeers {
-		if ok {
-			lp := strings.ToLower(strings.TrimSpace(p))
-			if lp != "" && lp != self {
-				peerSet[lp] = true
-			}
+		if !ok {
+			continue
+		}
+		lp := strings.ToLower(strings.TrimSpace(p))
+		if lp != "" && lp != self {
+			peerSet[lp] = true
 		}
 	}
 	for _, a := range attestations {
@@ -119,29 +138,20 @@ func ComputeOntologyVectors(
 		peers = append(peers, p)
 	}
 	sort.Strings(peers)
-	if len(peers) == 0 {
-		return map[string]Vector6D{}
-	}
 	idx := make(map[string]int, len(peers))
 	for i, p := range peers {
 		idx[p] = i
 	}
-	n := len(peers)
+	return rel, peers, idx
+}
 
-	// 2. Build time-decayed directed positive trust mass s[i][j] from issuer i -> subject j.
+func buildPositiveTrustMatrix(rel []Attestation, idx map[string]int, n int, nowUnix, halfLifeSec int64) []map[int]int64 {
 	// Only positive ratings above neutral floor (CompositeBP > 4000 and DispBP >= 4000) carry trust flow.
 	rawPos := make([]map[int]int64, n)
 	for _, a := range rel {
-		age := nowUnix - a.Timestamp
-		if age < 0 {
-			age = 0
-		}
-		decay := DecayWeightBP(age, halfLifeSec)
-		if decay == 0 {
-			continue
-		}
+		decay := DecayWeightBP(max(0, nowUnix-a.Timestamp), halfLifeSec)
 		pos := a.Scores.CompositeBP - 4000
-		if pos <= 0 || a.Scores.DispBP < 4000 {
+		if decay == 0 || pos <= 0 || a.Scores.DispBP < 4000 {
 			continue
 		}
 		w := (pos * decay) / MaxBP
@@ -155,8 +165,10 @@ func ComputeOntologyVectors(
 		}
 		rawPos[i][j] += w
 	}
+	return rawPos
+}
 
-	// 3. Build personalized pre-trust vector p (fixed-point sum == eigenScale) rooted strictly in selfPub + pinnedPeers.
+func buildPersonalizedPreTrust(self string, pinnedPeers map[string]bool, idx map[string]int, rawPos []map[int]int64, n int) ([]int64, int64) {
 	preRaw := make([]int64, n)
 	var preSum int64
 	if selfIdx, ok := idx[self]; ok {
@@ -179,7 +191,6 @@ func ComputeOntologyVectors(
 			preSum += pinnedSeed
 		}
 	}
-
 	preTrust := make([]int64, n)
 	if preSum > 0 {
 		for i := 0; i < n; i++ {
@@ -188,8 +199,10 @@ func ComputeOntologyVectors(
 			}
 		}
 	}
+	return preTrust, preSum
+}
 
-	// 4. Row-normalize C[i][j] in fixed-point eigenScale.
+func rowNormalizeTrustMatrix(rawPos []map[int]int64, n int) []map[int]int64 {
 	// Rows with zero outgoing positive edges stay empty (their mass returns to p, never to strangers).
 	cMat := make([]map[int]int64, n)
 	for i := 0; i < n; i++ {
@@ -208,107 +221,106 @@ func ComputeOntologyVectors(
 			cMat[i][j] = (w * eigenScale) / rowSum
 		}
 	}
+	return cMat
+}
 
-	// 5. Power-iterate Personalized EigenTrust t^(k+1) = alpha * (t^(k) * C) + (1 - alpha) * p
-	//    (with dangling-node mass returning strictly to p!).
+func powerIterateEigenTrust(preTrust []int64, preSum int64, cMat []map[int]int64, n int) []int64 {
 	tVec := make([]int64, n)
 	copy(tVec, preTrust)
-	if preSum > 0 {
-		for iter := 0; iter < eigenIterations; iter++ {
-			next := make([]int64, n)
-			var transferred int64
-			for i := 0; i < n; i++ {
-				ti := tVec[i]
-				if ti <= 0 || len(cMat[i]) == 0 {
-					continue
-				}
-				for j, cij := range cMat[i] {
-					flow := (ti * cij) / eigenScale
-					if flow > 0 {
-						next[j] += flow
-						transferred += flow
-					}
-				}
-			}
-			// Combine damped graph walk with personalized restart vector p (including dangling mass).
-			dangling := eigenScale - transferred
-			if dangling < 0 {
-				dangling = 0
-			}
-			for j := 0; j < n; j++ {
-				walk := (eigenAlphaBP * next[j]) / MaxBP
-				restart := ((MaxBP - eigenAlphaBP) * preTrust[j]) / MaxBP
-				danglingReturn := (eigenAlphaBP * ((dangling * preTrust[j]) / eigenScale)) / MaxBP
-				tVec[j] = walk + restart + danglingReturn
+	if preSum <= 0 {
+		return tVec
+	}
+	for iter := 0; iter < eigenIterations; iter++ {
+		next, transferred := eigenTrustStep(tVec, cMat, n)
+		// Combine damped graph walk with personalized restart vector p (including dangling mass).
+		dangling := max(0, eigenScale-transferred)
+		for j := 0; j < n; j++ {
+			walk := (eigenAlphaBP * next[j]) / MaxBP
+			restart := ((MaxBP - eigenAlphaBP) * preTrust[j]) / MaxBP
+			danglingReturn := (eigenAlphaBP * ((dangling * preTrust[j]) / eigenScale)) / MaxBP
+			tVec[j] = walk + restart + danglingReturn
+		}
+	}
+	return tVec
+}
+
+func eigenTrustStep(tVec []int64, cMat []map[int]int64, n int) ([]int64, int64) {
+	next := make([]int64, n)
+	var transferred int64
+	for i := 0; i < n; i++ {
+		ti := tVec[i]
+		if ti <= 0 || len(cMat[i]) == 0 {
+			continue
+		}
+		for j, cij := range cMat[i] {
+			flow := (ti * cij) / eigenScale
+			if flow > 0 {
+				next[j] += flow
+				transferred += flow
 			}
 		}
 	}
+	return next, transferred
+}
 
-	// 6. Normalize EigenTrustBP into [0, 10000] relative to max trusted peer (strictly 0 when tVec[j] == 0).
+func normalizeEigenTrustBP(self string, peers []string, idx map[string]int, tVec []int64) []int64 {
 	var maxT int64
-	for i := 0; i < n; i++ {
-		if peers[i] == self {
-			continue
-		}
-		if tVec[i] > maxT {
+	for i := range peers {
+		if peers[i] != self && tVec[i] > maxT {
 			maxT = tVec[i]
 		}
 	}
-	eigenBP := make([]int64, n)
-	if maxT > 0 {
-		for i := 0; i < n; i++ {
-			if peers[i] == self {
-				eigenBP[i] = MaxBP
-				continue
-			}
-			if tVec[i] > 0 {
-				v := (tVec[i] * MaxBP) / maxT
-				if v == 0 {
-					v = 1
-				}
-				eigenBP[i] = ClampBP(v)
-			}
+	eigenBP := make([]int64, len(peers))
+	if maxT <= 0 {
+		if selfIdx, ok := idx[self]; ok {
+			eigenBP[selfIdx] = MaxBP
 		}
-	} else if selfIdx, ok := idx[self]; ok {
-		eigenBP[selfIdx] = MaxBP
+		return eigenBP
 	}
+	for i := range peers {
+		if peers[i] == self {
+			eigenBP[i] = MaxBP
+			continue
+		}
+		if tVec[i] > 0 {
+			eigenBP[i] = ClampBP(max(1, (tVec[i]*MaxBP)/maxT))
+		}
+	}
+	return eigenBP
+}
 
-	// 7. Compute trust-weighted, time-decayed 6D vectors per subject.
+type vectorAccum struct {
+	accNum, consNum, dispNum, predNum, collabNum, provNum int64
+	weightSum                                             int64
+	directDeals                                           int64
+	attestCount                                           int64
+	latestTS                                              int64
+}
+
+func aggregateWeightedVectors(
+	self, targetOnt string,
+	rel []Attestation,
+	pinnedPeers map[string]bool,
+	idx map[string]int,
+	eigenBP []int64,
+	nowUnix, halfLifeSec int64,
+) map[string]Vector6D {
 	// Direct attestations from selfPub carry full weight 10000; third-party attestations carry
 	// weight == issuer's EigenTrustBP (so Sybil clusters with EigenTrustBP == 0 carry ZERO weight).
-	type accum struct {
-		accNum, consNum, dispNum, predNum, collabNum, provNum int64
-		weightSum                                             int64
-		directDeals                                           int64
-		attestCount                                           int64
-		latestTS                                              int64
-	}
-	bySubject := make(map[string]*accum)
+	bySubject := make(map[string]*vectorAccum)
 	for _, a := range rel {
-		age := nowUnix - a.Timestamp
-		if age < 0 {
-			age = 0
-		}
-		decay := DecayWeightBP(age, halfLifeSec)
+		decay := DecayWeightBP(max(0, nowUnix-a.Timestamp), halfLifeSec)
 		if decay == 0 {
 			continue
 		}
 		ac := bySubject[a.SubjectPub]
 		if ac == nil {
-			ac = &accum{}
+			ac = &vectorAccum{}
 			bySubject[a.SubjectPub] = ac
 		}
 		ac.attestCount++
-		if a.Timestamp > ac.latestTS {
-			ac.latestTS = a.Timestamp
-		}
-		var issuerWeight int64
-		if a.IssuerPub == self {
-			issuerWeight = MaxBP
-			ac.directDeals++
-		} else if iIdx, ok := idx[a.IssuerPub]; ok {
-			issuerWeight = eigenBP[iIdx]
-		}
+		ac.latestTS = max(ac.latestTS, a.Timestamp)
+		issuerWeight := resolveIssuerWeight(self, a.IssuerPub, idx, eigenBP, ac)
 		w := (issuerWeight * decay) / MaxBP
 		if w <= 0 {
 			continue
@@ -322,9 +334,26 @@ func ComputeOntologyVectors(
 		ac.weightSum += w
 	}
 
+	out := finalizeSubjectVectors(targetOnt, bySubject, idx, eigenBP)
+	addPinnedPeerPlaceholders(out, self, targetOnt, pinnedPeers, idx, eigenBP, nowUnix)
+	return out
+}
+
+func resolveIssuerWeight(self, issuer string, idx map[string]int, eigenBP []int64, ac *vectorAccum) int64 {
+	if issuer == self {
+		ac.directDeals++
+		return MaxBP
+	}
+	if iIdx, ok := idx[issuer]; ok {
+		return eigenBP[iIdx]
+	}
+	return 0
+}
+
+func finalizeSubjectVectors(targetOnt string, bySubject map[string]*vectorAccum, idx map[string]int, eigenBP []int64) map[string]Vector6D {
 	out := make(map[string]Vector6D, len(bySubject))
 	for sub, ac := range bySubject {
-		eBP := int64(0)
+		var eBP int64
 		if j, ok := idx[sub]; ok {
 			eBP = eigenBP[j]
 		}
@@ -347,6 +376,10 @@ func ComputeOntologyVectors(
 		}
 		out[sub] = v
 	}
+	return out
+}
+
+func addPinnedPeerPlaceholders(out map[string]Vector6D, self, targetOnt string, pinnedPeers map[string]bool, idx map[string]int, eigenBP []int64, nowUnix int64) {
 	// Also emit entries for operator-pinned peers that have no attestations yet so EigenTrustBP is visible.
 	for p, ok := range pinnedPeers {
 		if !ok {
@@ -356,18 +389,18 @@ func ComputeOntologyVectors(
 		if lp == "" || lp == self {
 			continue
 		}
-		if _, exists := out[lp]; !exists {
-			eBP := int64(0)
-			if j, existsIdx := idx[lp]; existsIdx {
-				eBP = eigenBP[j]
-			}
-			out[lp] = Vector6D{
-				SubjectPub:   lp,
-				OntologyID:   targetOnt,
-				EigenTrustBP: eBP,
-				UpdatedAt:    nowUnix,
-			}
+		if _, exists := out[lp]; exists {
+			continue
+		}
+		var eBP int64
+		if j, existsIdx := idx[lp]; existsIdx {
+			eBP = eigenBP[j]
+		}
+		out[lp] = Vector6D{
+			SubjectPub:   lp,
+			OntologyID:   targetOnt,
+			EigenTrustBP: eBP,
+			UpdatedAt:    nowUnix,
 		}
 	}
-	return out
 }

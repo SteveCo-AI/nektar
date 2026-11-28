@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -159,7 +160,7 @@ func Open(path string) (*DB, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	_, _ = db.Exec(`PRAGMA busy_timeout = 5000`)
+	_, _ = db.ExecContext(context.Background(), `PRAGMA busy_timeout = 5000`)
 	d := &DB{sql: db, path: path}
 	if err := d.migrate(); err != nil {
 		_ = db.Close()
@@ -176,7 +177,7 @@ func Open(path string) (*DB, error) {
 		if rdb, rErr := sql.Open("sqlite", roDSN); rErr == nil {
 			rdb.SetMaxOpenConns(16)
 			rdb.SetMaxIdleConns(16)
-			if rdb.Ping() == nil {
+			if rdb.PingContext(context.Background()) == nil {
 				d.readSQL = rdb
 			} else {
 				_ = rdb.Close()
@@ -192,7 +193,7 @@ func (d *DB) Close() error {
 		_ = d.readSQL.Close()
 	}
 	if d.path != ":memory:" && d.sql != nil {
-		_, _ = d.sql.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		_, _ = d.sql.ExecContext(context.Background(), `PRAGMA wal_checkpoint(TRUNCATE)`)
 	}
 	return d.sql.Close()
 }
@@ -301,18 +302,18 @@ CREATE TABLE IF NOT EXISTS kv (
 	value BLOB NOT NULL
 );
 `
-	_, err := d.sql.Exec(schema)
+	_, err := d.sql.ExecContext(context.Background(), schema)
 	if err != nil {
 		return err
 	}
 	if err := d.ensureCoreColumns(); err != nil {
 		return err
 	}
-	if _, err := d.sql.Exec(`CREATE INDEX IF NOT EXISTS idx_fragments_blob_hash ON fragments(blob_hash)`); err != nil {
+	if _, err := d.sql.ExecContext(context.Background(), `CREATE INDEX IF NOT EXISTS idx_fragments_blob_hash ON fragments(blob_hash)`); err != nil {
 		return fmt.Errorf("store: ensure idx_fragments_blob_hash: %w", err)
 	}
 	// Clean up any orphaned FTS5 rows belonging to forgotten fragments (crash recovery for shredded records).
-	if _, err := d.sql.Exec(`
+	if _, err := d.sql.ExecContext(context.Background(), `
 		DELETE FROM fragments_fts
 		WHERE EXISTS (
 			SELECT 1 FROM fragments f
@@ -335,7 +336,7 @@ CREATE TABLE IF NOT EXISTS kv (
 // ensureCoreColumns idempotently backfills every evolved column on the core tables
 // (fragments, anchors, pending_anchors, receipts) when upgrading an existing SQLite DB.
 func (d *DB) ensureCoreColumns() error {
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -377,7 +378,7 @@ func (d *DB) ensureCoreColumns() error {
 // ensureColumnTx inspects PRAGMA table_info(table) inside tx and adds column only if absent,
 // failing closed on any real SQLite error instead of swallowing ALTER TABLE failures.
 func ensureColumnTx(tx *sql.Tx, table, column, colDef string) error {
-	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
+	rows, err := tx.QueryContext(context.Background(), `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return err
 	}
@@ -407,7 +408,7 @@ func ensureColumnTx(tx *sql.Tx, table, column, colDef string) error {
 	if found {
 		return nil
 	}
-	_, err = tx.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + colDef)
+	_, err = tx.ExecContext(context.Background(), `ALTER TABLE `+table+` ADD COLUMN `+column+` `+colDef)
 	return err
 }
 
@@ -419,7 +420,7 @@ func (d *DB) SetJSON(key string, v any) error {
 	if err != nil {
 		return err
 	}
-	_, err = d.sql.Exec(`INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, key, b)
+	_, err = d.sql.ExecContext(context.Background(), `INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, key, b)
 	if err == nil && (key == "market_kill_switch" || strings.HasPrefix(key, "market_daily_spend:") || strings.HasPrefix(key, "hub_fee_daily_spend:")) {
 		d.policyEpoch.Add(1)
 	}
@@ -431,7 +432,7 @@ func (d *DB) GetJSON(key string, out any) (bool, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var raw []byte
-	err := rdb.QueryRow(`SELECT value FROM kv WHERE key = ?`, key).Scan(&raw)
+	err := rdb.QueryRowContext(context.Background(), `SELECT value FROM kv WHERE key = ?`, key).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -445,7 +446,7 @@ func (d *DB) GetJSON(key string, out any) (bool, error) {
 func (d *DB) DeleteKV(key string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`DELETE FROM kv WHERE key = ?`, key)
+	_, err := d.sql.ExecContext(context.Background(), `DELETE FROM kv WHERE key = ?`, key)
 	if err == nil && (key == "market_kill_switch" || strings.HasPrefix(key, "market_daily_spend:") || strings.HasPrefix(key, "hub_fee_daily_spend:")) {
 		d.policyEpoch.Add(1)
 	}
@@ -457,7 +458,7 @@ func (d *DB) HasKV(key string) (bool, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var one int
-	err := rdb.QueryRow(`SELECT 1 FROM kv WHERE key = ? LIMIT 1`, key).Scan(&one)
+	err := rdb.QueryRowContext(context.Background(), `SELECT 1 FROM kv WHERE key = ? LIMIT 1`, key).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -477,9 +478,9 @@ func (d *DB) ListKVPrefixRaw(prefix string, limit int) ([][]byte, error) {
 		err  error
 	)
 	if limit > 0 {
-		rows, err = rdb.Query(`SELECT value FROM kv WHERE key >= ? AND key < ? ORDER BY key ASC LIMIT ?`, prefix, hi, limit)
+		rows, err = rdb.QueryContext(context.Background(), `SELECT value FROM kv WHERE key >= ? AND key < ? ORDER BY key ASC LIMIT ?`, prefix, hi, limit)
 	} else {
-		rows, err = rdb.Query(`SELECT value FROM kv WHERE key >= ? AND key < ? ORDER BY key ASC`, prefix, hi)
+		rows, err = rdb.QueryContext(context.Background(), `SELECT value FROM kv WHERE key >= ? AND key < ? ORDER BY key ASC`, prefix, hi)
 	}
 	if err != nil {
 		return nil, err

@@ -87,146 +87,146 @@ func (t *WitnessedTracker) fetchAndLinkHeader(ctx context.Context, height uint32
 	cumWork := new(big.Int)
 
 	for h := start; h <= height; h++ {
-		var entry cachedHeader
-		var found bool
-		if useCache && h < height {
-			entry, found = t.getCachedHeader(h)
+		entry, fetched, err := t.resolveWindowHeader(ctx, h, useCache && h < height)
+		if err != nil {
+			return cachedHeader{}, false, err
 		}
-		if !found {
-			var err error
-			entry, err = t.fetchConsensusHeader(ctx, h)
-			if err != nil {
-				return cachedHeader{}, false, err
-			}
+		if fetched {
 			toStore = append(toStore, entry)
 		}
-		if len(window) > 0 {
-			prev := window[len(window)-1]
-			if entry.hdr.Prev != prev.hdr.Hash {
-				// If prev came from cache, re-fetch the entire window uncached so multi-block
-				// reorgs are verified end-to-end and reported at the earliest forkHeight.
-				if useCache {
-					return t.fetchAndLinkHeader(ctx, height, false)
-				}
-				return cachedHeader{}, false, fmt.Errorf("%w: broken Prev hash link at height %d (prev=%s, header[%d]=%s)",
-					headers.ErrProofOfWork, h, entry.hdr.Prev, h-1, prev.hdr.Hash)
+		if len(window) > 0 && entry.hdr.Prev != window[len(window)-1].hdr.Hash {
+			// If prev came from cache, re-fetch the entire window uncached so multi-block
+			// reorgs are verified end-to-end and reported at the earliest forkHeight.
+			if useCache {
+				return t.fetchAndLinkHeader(ctx, height, false)
 			}
+			prev := window[len(window)-1]
+			return cachedHeader{}, false, fmt.Errorf("%w: broken Prev hash link at height %d (prev=%s, header[%d]=%s)",
+				headers.ErrProofOfWork, h, entry.hdr.Prev, h-1, prev.hdr.Hash)
 		}
 		cumWork.Add(cumWork, entry.work)
 		window = append(window, entry)
 	}
 
-	// Enforce cumulative work floor across the verified linked window.
-	if t.minDifficulty > 0 && len(window) > 0 {
-		minOne := workForTarget(floorTargetForDiff(t.minDifficulty))
-		minTotal := new(big.Int).Mul(minOne, big.NewInt(int64(len(window))))
-		if cumWork.Cmp(minTotal) < 0 {
-			return cachedHeader{}, false, fmt.Errorf("%w: linked window [%d..%d] cumulative work below network floor",
-				headers.ErrProofOfWork, start, height)
-		}
+	if err := t.checkWindowWorkFloor(start, height, len(window), cumWork); err != nil {
+		return cachedHeader{}, false, err
 	}
 
 	// Detect any divergence between freshly fetched headers and existing cache BEFORE overwriting
 	// t.cache, so handleReorg walks backward cleanly from the lowest diverged height and collects
 	// every orphaned block hash.
 	targetEntry := window[len(window)-1]
-	reorgHandled := false
-	for _, e := range toStore {
-		if old, ok := t.getCachedHeaderAnyAge(e.hdr.Height); ok && old.hdr.Hash != e.hdr.Hash {
-			t.handleReorg(ctx, e.hdr.Height, e)
-			reorgHandled = true
-			break
-		}
-	}
-	if !reorgHandled {
-		if nextEntry, ok := t.getCachedHeaderAnyAge(height + 1); ok && nextEntry.hdr.Prev != targetEntry.hdr.Hash {
-			t.handleReorg(ctx, height, targetEntry)
-			reorgHandled = true
-		}
-	}
+	reorgHandled := t.detectWindowReorg(ctx, height, toStore, targetEntry)
 	t.putCachedHeaders(toStore)
 	return targetEntry, reorgHandled, nil
 }
 
+func (t *WitnessedTracker) resolveWindowHeader(ctx context.Context, h uint32, allowCache bool) (cachedHeader, bool, error) {
+	if allowCache {
+		if entry, ok := t.getCachedHeader(h); ok {
+			return entry, false, nil
+		}
+	}
+	entry, err := t.fetchConsensusHeader(ctx, h)
+	if err != nil {
+		return cachedHeader{}, false, err
+	}
+	return entry, true, nil
+}
+
+func (t *WitnessedTracker) checkWindowWorkFloor(start, height uint32, count int, cumWork *big.Int) error {
+	if t.minDifficulty <= 0 || count == 0 {
+		return nil
+	}
+	minOne := workForTarget(floorTargetForDiff(t.minDifficulty))
+	minTotal := new(big.Int).Mul(minOne, big.NewInt(int64(count)))
+	if cumWork.Cmp(minTotal) < 0 {
+		return fmt.Errorf("%w: linked window [%d..%d] cumulative work below network floor",
+			headers.ErrProofOfWork, start, height)
+	}
+	return nil
+}
+
+func (t *WitnessedTracker) detectWindowReorg(ctx context.Context, height uint32, toStore []cachedHeader, targetEntry cachedHeader) bool {
+	for _, e := range toStore {
+		if old, ok := t.getCachedHeaderAnyAge(e.hdr.Height); ok && old.hdr.Hash != e.hdr.Hash {
+			t.handleReorg(ctx, e.hdr.Height, e)
+			return true
+		}
+	}
+	if nextEntry, ok := t.getCachedHeaderAnyAge(height + 1); ok && nextEntry.hdr.Prev != targetEntry.hdr.Hash {
+		t.handleReorg(ctx, height, targetEntry)
+		return true
+	}
+	return false
+}
+
+type witnessHeaderRes struct {
+	entry cachedHeader
+	err   error
+}
+
+type headerVoteBucket struct {
+	entry cachedHeader
+	count int
+}
+
+func (t *WitnessedTracker) queryWitnessHeader(ctx context.Context, witness NamedWitness, height uint32) witnessHeaderRes {
+	hdr, err := witness.Source.HeaderAt(ctx, height)
+	if err != nil {
+		return witnessHeaderRes{err: fmt.Errorf("%s: %w", witness.Name, err)}
+	}
+	if hdr == nil {
+		return witnessHeaderRes{err: fmt.Errorf("%s: %w", witness.Name, headers.ErrUnknownHeight)}
+	}
+	raw, work, pErr := verifyHeaderLocalPoW(hdr, height, t.minDifficulty)
+	if pErr != nil {
+		return witnessHeaderRes{err: fmt.Errorf("%s: %w", witness.Name, pErr)}
+	}
+	return witnessHeaderRes{
+		entry: cachedHeader{
+			hdr:       *hdr,
+			raw:       raw,
+			work:      work,
+			fetchedAt: time.Now(),
+		},
+	}
+}
+
 func (t *WitnessedTracker) fetchConsensusHeader(ctx context.Context, height uint32) (cachedHeader, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	type wRes struct {
-		entry cachedHeader
-		err   error
-	}
 	qCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	resCh := make(chan wRes, len(t.witnesses))
+	resCh := make(chan witnessHeaderRes, len(t.witnesses))
 	for _, w := range t.witnesses {
 		go func(witness NamedWitness) {
-			hdr, err := witness.Source.HeaderAt(qCtx, height)
-			if err != nil {
-				resCh <- wRes{err: fmt.Errorf("%s: %w", witness.Name, err)}
-				return
-			}
-			if hdr == nil {
-				resCh <- wRes{err: fmt.Errorf("%s: %w", witness.Name, headers.ErrUnknownHeight)}
-				return
-			}
-			raw, work, pErr := verifyHeaderLocalPoW(hdr, height, t.minDifficulty)
-			if pErr != nil {
-				resCh <- wRes{err: fmt.Errorf("%s: %w", witness.Name, pErr)}
-				return
-			}
-			resCh <- wRes{
-				entry: cachedHeader{
-					hdr:       *hdr,
-					raw:       raw,
-					work:      work,
-					fetchedAt: time.Now(),
-				},
-			}
+			resCh <- t.queryWitnessHeader(qCtx, witness, height)
 		}(w)
 	}
 
-	type bucket struct {
-		entry cachedHeader
-		count int
-	}
-	byRaw := make(map[[80]byte]*bucket, len(t.witnesses))
-	var best *bucket
+	byRaw := make(map[[80]byte]*headerVoteBucket, len(t.witnesses))
+	var best *headerVoteBucket
 	unknownCount := 0
 	var errs []error
 	for received := 0; received < len(t.witnesses); received++ {
 		r := <-resCh
 		if r.err != nil {
+			errs = append(errs, r.err)
 			if errors.Is(r.err, headers.ErrUnknownHeight) {
 				unknownCount++
-				if unknownCount >= t.quorum {
-					cancel()
-					return cachedHeader{}, fmt.Errorf("%w: height %d", headers.ErrUnknownHeight, height)
-				}
 			}
-			errs = append(errs, r.err)
+			if unknownCount >= t.quorum {
+				cancel()
+				return cachedHeader{}, fmt.Errorf("%w: height %d", headers.ErrUnknownHeight, height)
+			}
 		} else {
-			b := byRaw[r.entry.raw]
-			if b == nil {
-				b = &bucket{entry: r.entry}
-				byRaw[r.entry.raw] = b
-			}
-			b.count++
-			if best == nil || b.count > best.count {
-				best = b
-			}
+			best = recordHeaderVote(byRaw, best, r.entry)
 			if best.count >= t.quorum {
 				cancel()
 				return best.entry, nil
 			}
 		}
-		remaining := len(t.witnesses) - received - 1
-		bestCount := 0
-		if best != nil {
-			bestCount = best.count
-		}
-		if bestCount+remaining < t.quorum && unknownCount+remaining < t.quorum {
+		if consensusImpossible(best, unknownCount, len(t.witnesses)-received-1, t.quorum) {
 			cancel()
 			break
 		}
@@ -244,7 +244,28 @@ func (t *WitnessedTracker) fetchConsensusHeader(ctx context.Context, height uint
 	return cachedHeader{}, fmt.Errorf("%w: height %d (%w)", ErrHeaderQuorumUnavailable, height, errors.Join(errs...))
 }
 
-func (t *WitnessedTracker) handleReorg(ctx context.Context, observedHeight uint32, fresh cachedHeader) uint32 {
+func recordHeaderVote(byRaw map[[80]byte]*headerVoteBucket, best *headerVoteBucket, entry cachedHeader) *headerVoteBucket {
+	b := byRaw[entry.raw]
+	if b == nil {
+		b = &headerVoteBucket{entry: entry}
+		byRaw[entry.raw] = b
+	}
+	b.count++
+	if best == nil || b.count > best.count {
+		return b
+	}
+	return best
+}
+
+func consensusImpossible(best *headerVoteBucket, unknownCount, remaining, quorum int) bool {
+	bestCount := 0
+	if best != nil {
+		bestCount = best.count
+	}
+	return bestCount+remaining < quorum && unknownCount+remaining < quorum
+}
+
+func (t *WitnessedTracker) handleReorg(ctx context.Context, observedHeight uint32, fresh cachedHeader) {
 	forkHeight := observedHeight
 	// Walk backward across cached headers to find the earliest height where cached hash diverges.
 	for h := observedHeight; h > 0 && observedHeight-h < t.reorgWindow; h-- {
@@ -285,7 +306,6 @@ func (t *WitnessedTracker) handleReorg(ctx context.Context, observedHeight uint3
 	for _, fn := range hooks {
 		fn(forkHeight, orphaned)
 	}
-	return forkHeight
 }
 
 // verifyHeaderLocalPoW independently re-verifies 80-byte double-SHA-256, target bounds,

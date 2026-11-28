@@ -420,45 +420,53 @@ func DeserializeStateFields(fields []ArtifactStateField, stateBytes []byte) (map
 			res[f.Name] = append([]byte(nil), stateBytes[off:off+w]...)
 			off += w
 		default:
-			if off >= len(stateBytes) {
-				return nil, fmt.Errorf("contracts: truncated ByteString state field %q", f.Name)
+			val, nextOff, err := decodeStateByteString(stateBytes, off, f.Name)
+			if err != nil {
+				return nil, err
 			}
-			op := stateBytes[off]
-			off++
-			var n int
-			switch {
-			case op <= 75:
-				n = int(op)
-			case op == 0x4c:
-				if off+1 > len(stateBytes) {
-					return nil, fmt.Errorf("contracts: truncated PUSHDATA1 len for %q", f.Name)
-				}
-				n = int(stateBytes[off])
-				off++
-			case op == 0x4d:
-				if off+2 > len(stateBytes) {
-					return nil, fmt.Errorf("contracts: truncated PUSHDATA2 len for %q", f.Name)
-				}
-				n = int(binary.LittleEndian.Uint16(stateBytes[off : off+2]))
-				off += 2
-			case op == 0x4e:
-				if off+4 > len(stateBytes) {
-					return nil, fmt.Errorf("contracts: truncated PUSHDATA4 len for %q", f.Name)
-				}
-				n = int(binary.LittleEndian.Uint32(stateBytes[off : off+4]))
-				off += 4
-			default:
-				return nil, fmt.Errorf("contracts: unexpected state push opcode 0x%02x for %q", op, f.Name)
-			}
-			if off+n > len(stateBytes) {
-				return nil, fmt.Errorf("contracts: truncated ByteString payload for %q (need %d, have %d)", f.Name, n, len(stateBytes)-off)
-			}
-			res[f.Name] = append([]byte(nil), stateBytes[off:off+n]...)
-			off += n
+			res[f.Name] = val
+			off = nextOff
 		}
 	}
 	if off != len(stateBytes) {
 		return nil, fmt.Errorf("contracts: %d trailing byte(s) in state suffix", len(stateBytes)-off)
 	}
 	return res, nil
+}
+
+func decodeStateByteString(stateBytes []byte, off int, name string) ([]byte, int, error) {
+	if off >= len(stateBytes) {
+		return nil, 0, fmt.Errorf("contracts: truncated ByteString state field %q", name)
+	}
+	op := stateBytes[off]
+	off++
+	var n int
+	switch {
+	case op <= 75:
+		n = int(op)
+	case op == 0x4c:
+		if off+1 > len(stateBytes) {
+			return nil, 0, fmt.Errorf("contracts: truncated PUSHDATA1 len for %q", name)
+		}
+		n = int(stateBytes[off])
+		off++
+	case op == 0x4d:
+		if off+2 > len(stateBytes) {
+			return nil, 0, fmt.Errorf("contracts: truncated PUSHDATA2 len for %q", name)
+		}
+		n = int(binary.LittleEndian.Uint16(stateBytes[off : off+2]))
+		off += 2
+	case op == 0x4e:
+		if off+4 > len(stateBytes) {
+			return nil, 0, fmt.Errorf("contracts: truncated PUSHDATA4 len for %q", name)
+		}
+		n = int(binary.LittleEndian.Uint32(stateBytes[off : off+4]))
+		off += 4
+	default:
+		return nil, 0, fmt.Errorf("contracts: unexpected state push opcode 0x%02x for %q", op, name)
+	}
+	if off+n > len(stateBytes) {
+		return nil, 0, fmt.Errorf("contracts: truncated ByteString payload for %q (need %d, have %d)", name, n, len(stateBytes)-off)
+	}
+	return append([]byte(nil), stateBytes[off:off+n]...), off + n, nil
 }

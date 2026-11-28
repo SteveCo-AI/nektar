@@ -186,21 +186,21 @@ func TestWorkflowContinueAsNewRollover(t *testing.T) {
 	}
 
 	// Wait until ContinueAsNew rollover has created a fresh ExecutionID while preserving OffersSeen=2.
-	rolledOver := false
+	var rolloverExecID string
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if st, err := wc.StandingOrderStatus(context.Background(), orderID); err == nil && st.OffersSeen == 2 && st.InvocationID != "" && st.InvocationID != initExecID {
-			rolledOver = true
+			rolloverExecID = st.InvocationID
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !rolledOver {
+	if rolloverExecID == "" {
 		st, _ := wc.StandingOrderStatus(context.Background(), orderID)
 		t.Fatalf("standing order did not roll over via ContinueAsNew (initExec=%q, state=%+v)", initExecID, st)
 	}
 
-	// Post-rollover: send 3rd unique offer + duplicate off-high-1 (must be deduped via carried SeenOfferIDs) + cancel.
+	// Post-rollover: send 3rd unique offer + duplicate off-high-1 (must be deduped via carried SeenOfferIDs).
 	if _, err := wc.SignalStandingOrderOffer(context.Background(), orderID, bstack.OfferAd{
 		OfferID:   "off-high-3",
 		Domains:   []string{"ops"},
@@ -214,6 +214,14 @@ func TestWorkflowContinueAsNewRollover(t *testing.T) {
 		PriceSats: 9999,
 	}); err != nil {
 		t.Fatalf("signal duplicate offer 1: %v", err)
+	}
+	// Wait for the 2nd rollover (triggered by the 2 post-rollover signals) to settle before sending cancel.
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, err := wc.StandingOrderStatus(context.Background(), orderID); err == nil && st.OffersSeen == 3 && st.InvocationID != "" && st.InvocationID != rolloverExecID {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	if _, err := wc.CancelStandingOrder(context.Background(), orderID, "done-rollover"); err != nil {
 		t.Fatalf("CancelStandingOrder: %v", err)

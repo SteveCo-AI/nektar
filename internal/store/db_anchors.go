@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,7 @@ func (d *DB) SaveBatchAnchorStrict(anchor BatchAnchor) error {
 	defer d.mu.Unlock()
 	var existingID, existingRoot, existingTx string
 	var existingSettled, existingBeefLen int
-	err := d.sql.QueryRow(`SELECT shard_id, root_hex, txid, settled, length(beef) FROM anchors WHERE shard = ? AND n = ?`, anchor.Shard, anchor.N).
+	err := d.sql.QueryRowContext(context.Background(), `SELECT shard_id, root_hex, txid, settled, length(beef) FROM anchors WHERE shard = ? AND n = ?`, anchor.Shard, anchor.N).
 		Scan(&existingID, &existingRoot, &existingTx, &existingSettled, &existingBeefLen)
 	if err == nil {
 		if existingID != anchor.ShardID || existingRoot != anchor.RootHex || existingTx != anchor.TxID {
@@ -21,8 +22,7 @@ func (d *DB) SaveBatchAnchorStrict(anchor BatchAnchor) error {
 		}
 		// Upgrade unsettled or proofless local anchor when incoming anchor carries verified mined BUMP/BEEF (D3/D6).
 		if len(anchor.Beef) > 0 && ((existingSettled == 0 && anchor.Settled) || existingBeefLen == 0) {
-			_, uErr := d.sql.Exec(
-				`UPDATE anchors SET beef = ?, settled = ?, block_height = ? WHERE shard = ? AND n = ?`,
+			_, uErr := d.sql.ExecContext(context.Background(), `UPDATE anchors SET beef = ?, settled = ?, block_height = ? WHERE shard = ? AND n = ?`,
 				anchor.Beef, boolToInt(anchor.Settled || existingSettled != 0), anchor.BlockHeight, anchor.Shard, anchor.N,
 			)
 			return uErr
@@ -32,7 +32,7 @@ func (d *DB) SaveBatchAnchorStrict(anchor BatchAnchor) error {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	_, err = d.sql.Exec(`
+	_, err = d.sql.ExecContext(context.Background(), `
 		INSERT INTO anchors (shard, shard_id, n, size, root_hex, chained_hex, state_hash, mmr_root, txid, beef, settled, block_height, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		anchor.Shard, anchor.ShardID, anchor.N, anchor.Size, anchor.RootHex, anchor.ChainedHex,
@@ -53,7 +53,7 @@ func (d *DB) SavePendingAnchor(p PendingAnchor) error {
 	if err != nil {
 		return err
 	}
-	_, err = d.sql.Exec(`
+	_, err = d.sql.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO pending_anchors (shard, n, kind, seqs_json, root_hex, chained_hex, state_hash, mmr_root, txid, beef, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.Shard, p.N, kind, seqsJSON, p.RootHex, p.ChainedHex, p.StateHash, p.MmrRoot, p.TxID, p.Beef, p.CreatedAt)
@@ -64,7 +64,7 @@ func (d *DB) SavePendingAnchor(p PendingAnchor) error {
 func (d *DB) UpdatePendingAnchorTx(shard string, n int64, txid string, beef []byte) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE pending_anchors SET txid = ?, beef = ? WHERE shard = ? AND n = ?`, txid, beef, shard, n)
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE pending_anchors SET txid = ?, beef = ? WHERE shard = ? AND n = ?`, txid, beef, shard, n)
 	return err
 }
 
@@ -72,7 +72,7 @@ func (d *DB) UpdatePendingAnchorTx(shard string, n int64, txid string, beef []by
 func (d *DB) DeletePendingAnchor(shard string, n int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`DELETE FROM pending_anchors WHERE shard = ? AND n = ?`, shard, n)
+	_, err := d.sql.ExecContext(context.Background(), `DELETE FROM pending_anchors WHERE shard = ? AND n = ?`, shard, n)
 	return err
 }
 
@@ -80,7 +80,7 @@ func (d *DB) DeletePendingAnchor(shard string, n int64) error {
 func (d *DB) ListPendingAnchors() ([]PendingAnchor, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT shard, n, COALESCE(kind, 'append'), seqs_json, root_hex, chained_hex, COALESCE(state_hash, ''), COALESCE(mmr_root, ''), txid, beef, created_at FROM pending_anchors ORDER BY created_at ASC`)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT shard, n, COALESCE(kind, 'append'), seqs_json, root_hex, chained_hex, COALESCE(state_hash, ''), COALESCE(mmr_root, ''), txid, beef, created_at FROM pending_anchors ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +110,7 @@ func (d *DB) CountUnsettledAnchors() (int, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var n int
-	err := rdb.QueryRow(`SELECT COUNT(*) FROM anchors WHERE settled = 0`).Scan(&n)
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM anchors WHERE settled = 0`).Scan(&n)
 	return n, err
 }
 
@@ -119,7 +119,7 @@ func (d *DB) CountPendingAnchors() (int, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var n int
-	err := rdb.QueryRow(`SELECT COUNT(*) FROM pending_anchors`).Scan(&n)
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM pending_anchors`).Scan(&n)
 	return n, err
 }
 
@@ -129,13 +129,13 @@ func (d *DB) CountPendingAnchors() (int, error) {
 func (d *DB) RecordBatchAnchor(anchor BatchAnchor, seqs []int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, err = tx.Exec(`
+	_, err = tx.ExecContext(context.Background(), `
 		INSERT INTO anchors (shard, shard_id, n, size, root_hex, chained_hex, state_hash, mmr_root, txid, beef, settled, block_height, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		anchor.Shard, anchor.ShardID, anchor.N, anchor.Size, anchor.RootHex, anchor.ChainedHex,
@@ -145,28 +145,25 @@ func (d *DB) RecordBatchAnchor(anchor BatchAnchor, seqs []int64) error {
 		return err
 	}
 	for idx, seq := range seqs {
-		if _, err := tx.Exec(
-			`UPDATE fragments SET batch_n = ?, leaf_index = ?, anchor_txid = ? WHERE shard = ? AND seq = ?`,
+		if _, err := tx.ExecContext(context.Background(), `UPDATE fragments SET batch_n = ?, leaf_index = ?, anchor_txid = ? WHERE shard = ? AND seq = ?`,
 			anchor.N, idx, anchor.TxID, anchor.Shard, seq,
 		); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(
-			`UPDATE mem_commits SET anchor_txid = ?, anchor_n = ? WHERE repo = ? AND seq = ?`,
+		if _, err := tx.ExecContext(context.Background(), `UPDATE mem_commits SET anchor_txid = ?, anchor_n = ? WHERE repo = ? AND seq = ?`,
 			anchor.TxID, anchor.N, anchor.Shard, seq,
 		); err != nil {
 			return err
 		}
 		if anchor.Shard == "__receipts__" {
-			if _, err := tx.Exec(
-				`UPDATE receipts SET anchor_txid = ? WHERE shard_seq = ?`,
+			if _, err := tx.ExecContext(context.Background(), `UPDATE receipts SET anchor_txid = ? WHERE shard_seq = ?`,
 				anchor.TxID, seq,
 			); err != nil {
 				return err
 			}
 		}
 	}
-	if _, err := tx.Exec(`DELETE FROM pending_anchors WHERE shard = ? AND n = ?`, anchor.Shard, anchor.N); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `DELETE FROM pending_anchors WHERE shard = ? AND n = ?`, anchor.Shard, anchor.N); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -177,13 +174,13 @@ func (d *DB) RecordBatchAnchor(anchor BatchAnchor, seqs []int64) error {
 func (d *DB) UpdateAnchorHead(shard string, n int64, newTxID string, newBeef []byte, settled bool, blockHeight int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.Exec(`
+	res, err := tx.ExecContext(context.Background(), `
 		UPDATE anchors SET txid = ?, beef = ?, settled = ?, block_height = ?
 		WHERE shard = ? AND n = ?`,
 		newTxID, newBeef, boolToInt(settled), blockHeight, shard, n,
@@ -194,16 +191,16 @@ func (d *DB) UpdateAnchorHead(shard string, n int64, newTxID string, newBeef []b
 	if rows, _ := res.RowsAffected(); rows == 0 {
 		return fmt.Errorf("store: anchor (%s, n=%d) not found for head update", shard, n)
 	}
-	if _, err := tx.Exec(`UPDATE fragments SET anchor_txid = ? WHERE shard = ? AND batch_n = ?`, newTxID, shard, n); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `UPDATE fragments SET anchor_txid = ? WHERE shard = ? AND batch_n = ?`, newTxID, shard, n); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE mem_commits SET anchor_txid = ? WHERE repo = ? AND anchor_n = ?`, newTxID, shard, n); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `UPDATE mem_commits SET anchor_txid = ? WHERE repo = ? AND anchor_n = ?`, newTxID, shard, n); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE mem_tags SET anchor_txid = ? WHERE repo = ? AND anchor_n = ?`, newTxID, shard, n); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `UPDATE mem_tags SET anchor_txid = ? WHERE repo = ? AND anchor_n = ?`, newTxID, shard, n); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM pending_anchors WHERE shard = ? AND n = ?`, shard, n); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `DELETE FROM pending_anchors WHERE shard = ? AND n = ?`, shard, n); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -213,7 +210,7 @@ func (d *DB) UpdateAnchorHead(shard string, n int64, newTxID string, newBeef []b
 func (d *DB) ListAnchors(shard string) ([]BatchAnchor, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT shard, shard_id, n, size, root_hex, chained_hex, COALESCE(state_hash, ''), COALESCE(mmr_root, ''), txid, beef, settled, block_height, created_at
 		FROM anchors WHERE shard = ? ORDER BY n ASC`, shard)
 	if err != nil {
@@ -237,7 +234,7 @@ func (d *DB) ListAnchors(shard string) ([]BatchAnchor, error) {
 func (d *DB) ListAnchorSummaries(shard string) ([]BatchAnchor, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT shard, shard_id, n, size, root_hex, chained_hex, COALESCE(state_hash, ''), COALESCE(mmr_root, ''), txid, settled, block_height, created_at
 		FROM anchors WHERE shard = ? ORDER BY n ASC`, shard)
 	if err != nil {
@@ -261,7 +258,7 @@ func (d *DB) ListAnchorSummaries(shard string) ([]BatchAnchor, error) {
 func (d *DB) ListUnsettledAnchors() ([]BatchAnchor, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT shard, shard_id, n, size, root_hex, chained_hex, COALESCE(state_hash, ''), COALESCE(mmr_root, ''), txid, beef, settled, block_height, created_at
 		FROM anchors WHERE settled = 0 ORDER BY created_at ASC`)
 	if err != nil {
@@ -285,7 +282,7 @@ func (d *DB) ListUnsettledAnchors() ([]BatchAnchor, error) {
 func (d *DB) UpdateAnchorProof(shard string, n int64, beef []byte, blockHeight int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE anchors SET beef = ?, settled = 1, block_height = ? WHERE shard = ? AND n = ?`,
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE anchors SET beef = ?, settled = 1, block_height = ? WHERE shard = ? AND n = ?`,
 		beef, blockHeight, shard, n)
 	return err
 }
@@ -306,19 +303,19 @@ func (d *DB) ClearAnchorProofsFromWithStrip(forkHeight int64, stripBeef func([]b
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if stripBeef == nil {
-		res, err := d.sql.Exec(`UPDATE anchors SET settled = 0, block_height = 0 WHERE settled = 1 AND block_height >= ?`, forkHeight)
+		res, err := d.sql.ExecContext(context.Background(), `UPDATE anchors SET settled = 0, block_height = 0 WHERE settled = 1 AND block_height >= ?`, forkHeight)
 		if err != nil {
 			return 0, err
 		}
 		return res.RowsAffected()
 	}
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.Query(`SELECT shard, n, beef FROM anchors WHERE settled = 1 AND block_height >= ?`, forkHeight)
+	rows, err := tx.QueryContext(context.Background(), `SELECT shard, n, beef FROM anchors WHERE settled = 1 AND block_height >= ?`, forkHeight)
 	if err != nil {
 		return 0, err
 	}
@@ -346,8 +343,7 @@ func (d *DB) ClearAnchorProofsFromWithStrip(forkHeight int64, stripBeef func([]b
 	}
 	for _, r := range affected {
 		cleaned := stripBeef(r.beef)
-		if _, err := tx.Exec(
-			`UPDATE anchors SET settled = 0, block_height = 0, beef = ? WHERE shard = ? AND n = ?`,
+		if _, err := tx.ExecContext(context.Background(), `UPDATE anchors SET settled = 0, block_height = 0, beef = ? WHERE shard = ? AND n = ?`,
 			cleaned, r.shard, r.n,
 		); err != nil {
 			return 0, err
@@ -367,7 +363,7 @@ func (d *DB) IsAnchorSettled(txid string) (bool, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var n int
-	err := rdb.QueryRow(`SELECT COUNT(1) FROM anchors WHERE txid = ? AND settled = 1 AND length(beef) > 0`, txid).Scan(&n)
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM anchors WHERE txid = ? AND settled = 1 AND length(beef) > 0`, txid).Scan(&n)
 	return n > 0, err
 }
 
@@ -377,7 +373,7 @@ func (d *DB) GetAnchor(shard string, n int64) (BatchAnchor, error) {
 	defer release()
 	var a BatchAnchor
 	var settled int
-	err := rdb.QueryRow(`
+	err := rdb.QueryRowContext(context.Background(), `
 		SELECT shard, shard_id, n, size, root_hex, chained_hex, COALESCE(state_hash, ''), COALESCE(mmr_root, ''), txid, beef, settled, block_height, created_at
 		FROM anchors WHERE shard = ? AND n = ?`, shard, n).
 		Scan(&a.Shard, &a.ShardID, &a.N, &a.Size, &a.RootHex, &a.ChainedHex, &a.StateHash, &a.MmrRoot, &a.TxID, &a.Beef, &settled, &a.BlockHeight, &a.CreatedAt)
@@ -394,7 +390,7 @@ func (d *DB) GetAnchorByTxID(txid string) (BatchAnchor, bool, error) {
 	defer release()
 	var a BatchAnchor
 	var settled int
-	err := rdb.QueryRow(`
+	err := rdb.QueryRowContext(context.Background(), `
 		SELECT shard, shard_id, n, size, root_hex, chained_hex, COALESCE(state_hash, ''), COALESCE(mmr_root, ''), txid, beef, settled, block_height, created_at
 		FROM anchors WHERE txid = ? LIMIT 1`, txid).
 		Scan(&a.Shard, &a.ShardID, &a.N, &a.Size, &a.RootHex, &a.ChainedHex, &a.StateHash, &a.MmrRoot, &a.TxID, &a.Beef, &settled, &a.BlockHeight, &a.CreatedAt)
@@ -413,7 +409,7 @@ func (d *DB) GetAnchorByTxID(txid string) (BatchAnchor, bool, error) {
 func (d *DB) CommitReceiptAtomic(frag FragmentRecord, rec ReceiptRecord, cites []CitationEdge) (FragmentRecord, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return FragmentRecord{}, err
 	}
@@ -429,7 +425,7 @@ func (d *DB) CommitReceiptAtomic(frag FragmentRecord, rec ReceiptRecord, cites [
 	frag = appended
 
 	rec.ShardSeq = frag.Seq
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO receipts (receipt_hash, shard_seq, body_json, anchor_txid, created_at)
 		VALUES (?, ?, ?, ?, ?)`,
 		rec.ReceiptHash, rec.ShardSeq, rec.BodyJSON, rec.AnchorTxID, rec.CreatedAt,
@@ -437,7 +433,7 @@ func (d *DB) CommitReceiptAtomic(frag FragmentRecord, rec ReceiptRecord, cites [
 		return FragmentRecord{}, err
 	}
 	for _, c := range cites {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO citations (shard, seq, receipt_hash) VALUES (?, ?, ?)`,
+		if _, err := tx.ExecContext(context.Background(), `INSERT OR IGNORE INTO citations (shard, seq, receipt_hash) VALUES (?, ?, ?)`,
 			c.Shard, c.Seq, c.ReceiptHash); err != nil {
 			return FragmentRecord{}, err
 		}
@@ -452,7 +448,7 @@ func (d *DB) CommitReceiptAtomic(frag FragmentRecord, rec ReceiptRecord, cites [
 func (d *DB) UpdateReceiptAnchor(shardSeq int64, anchorTxID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE receipts SET anchor_txid = ? WHERE shard_seq = ?`, anchorTxID, shardSeq)
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE receipts SET anchor_txid = ? WHERE shard_seq = ?`, anchorTxID, shardSeq)
 	return err
 }
 
@@ -461,7 +457,7 @@ func (d *DB) GetReceipt(hash string) (ReceiptRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var r ReceiptRecord
-	err := rdb.QueryRow(`SELECT receipt_hash, shard_seq, body_json, anchor_txid, created_at FROM receipts WHERE receipt_hash = ?`, hash).
+	err := rdb.QueryRowContext(context.Background(), `SELECT receipt_hash, shard_seq, body_json, anchor_txid, created_at FROM receipts WHERE receipt_hash = ?`, hash).
 		Scan(&r.ReceiptHash, &r.ShardSeq, &r.BodyJSON, &r.AnchorTxID, &r.CreatedAt)
 	return r, err
 }
@@ -470,7 +466,7 @@ func (d *DB) GetReceipt(hash string) (ReceiptRecord, error) {
 func (d *DB) CitingReceipts(shard string, seq int64) ([]string, error) {
 	rdb, release := d.rdb()
 	defer release()
-	rows, err := rdb.Query(`SELECT receipt_hash FROM citations WHERE shard = ? AND seq = ?`, shard, seq)
+	rows, err := rdb.QueryContext(context.Background(), `SELECT receipt_hash FROM citations WHERE shard = ? AND seq = ?`, shard, seq)
 	if err != nil {
 		return nil, err
 	}

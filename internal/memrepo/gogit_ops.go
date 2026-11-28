@@ -99,58 +99,67 @@ func ComputeUnifiedDiff(proj *GoGitProjection, fromNektarHash, toNektarHash stri
 	fps := patch.FilePatches()
 	out := make([]UnifiedFileDiff, 0, len(fps))
 	for _, fp := range fps {
-		fromFile, toFile := fp.Files()
-		var status, p string
-		switch {
-		case fromFile == nil && toFile != nil:
-			status = "added"
-			p = toFile.Path()
-		case fromFile != nil && toFile == nil:
-			status = "deleted"
-			p = fromFile.Path()
-		case fromFile != nil && toFile != nil:
-			status = "modified"
-			p = toFile.Path()
-		default:
-			continue
+		if fd, ok := buildUnifiedFileDiff(fp); ok {
+			out = append(out, fd)
 		}
-		fd := UnifiedFileDiff{
-			Status: status,
-			Path:   p,
-			Binary: fp.IsBinary(),
-		}
-		if !fp.IsBinary() {
-			for _, ch := range fp.Chunks() {
-				var op string
-				switch ch.Type() {
-				case diff.Add:
-					op = "+"
-				case diff.Delete:
-					op = "-"
-				default:
-					op = " "
-				}
-				content := ch.Content()
-				// Split preserving lines without duplicating trailing empty line after final \n.
-				trimmed := strings.TrimSuffix(content, "\n")
-				var split []string
-				if content != "" {
-					split = strings.Split(trimmed, "\n")
-				}
-				for _, ln := range split {
-					fd.Lines = append(fd.Lines, UnifiedDiffLine{Op: op, Text: ln})
-					if op == "+" {
-						fd.Additions++
-					} else if op == "-" {
-						fd.Deletions++
-					}
-				}
-			}
-		}
-		out = append(out, fd)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
+}
+
+func buildUnifiedFileDiff(fp diff.FilePatch) (UnifiedFileDiff, bool) {
+	fromFile, toFile := fp.Files()
+	var status, p string
+	switch {
+	case fromFile == nil && toFile != nil:
+		status = "added"
+		p = toFile.Path()
+	case fromFile != nil && toFile == nil:
+		status = "deleted"
+		p = fromFile.Path()
+	case fromFile != nil && toFile != nil:
+		status = "modified"
+		p = toFile.Path()
+	default:
+		return UnifiedFileDiff{}, false
+	}
+	fd := UnifiedFileDiff{
+		Status: status,
+		Path:   p,
+		Binary: fp.IsBinary(),
+	}
+	if !fp.IsBinary() {
+		appendFilePatchChunks(&fd, fp.Chunks())
+	}
+	return fd, true
+}
+
+func appendFilePatchChunks(fd *UnifiedFileDiff, chunks []diff.Chunk) {
+	for _, ch := range chunks {
+		var op string
+		switch ch.Type() {
+		case diff.Add:
+			op = "+"
+		case diff.Delete:
+			op = "-"
+		default:
+			op = " "
+		}
+		content := ch.Content()
+		if content == "" {
+			continue
+		}
+		// Split preserving lines without duplicating trailing empty line after final \n.
+		for _, ln := range strings.Split(strings.TrimSuffix(content, "\n"), "\n") {
+			fd.Lines = append(fd.Lines, UnifiedDiffLine{Op: op, Text: ln})
+			switch op {
+			case "+":
+				fd.Additions++
+			case "-":
+				fd.Deletions++
+			}
+		}
+	}
 }
 
 // ComputeCommitBlame runs go-git's native git.Blame over relPath at nektarCommitHash and enriches
@@ -228,56 +237,9 @@ func ExtractPushedCommits(st *memory.Storage, oldOID, newOID plumbing.Hash) ([]P
 
 	// Collect all commits reachable from newOID stopping at oldOID (or existing branch heads on new-branch push)
 	// so pushing a new branch NEVER re-imports the entire already-persisted repository history!
-	visited := make(map[plumbing.Hash]bool)
-	markReachable := func(start *object.Commit) {
-		if start == nil || visited[start.Hash] {
-			return
-		}
-		_ = object.NewCommitPreorderIter(start, nil, nil).ForEach(func(c *object.Commit) error {
-			visited[c.Hash] = true
-			return nil
-		})
-	}
-	if !oldOID.IsZero() {
-		oldCommit, _ := repo.CommitObject(oldOID)
-		markReachable(oldCommit)
-	} else {
-		if brIter, bErr := repo.Branches(); bErr == nil {
-			_ = brIter.ForEach(func(ref *plumbing.Reference) error {
-				if ref == nil || ref.Hash() == newOID || ref.Hash().IsZero() {
-					return nil
-				}
-				if c, cErr := repo.CommitObject(ref.Hash()); cErr == nil {
-					markReachable(c)
-				}
-				return nil
-			})
-		}
-	}
-
-	var ordered []*object.Commit
-	var dfs func(c *object.Commit) error
-	dfs = func(c *object.Commit) error {
-		if c == nil || visited[c.Hash] {
-			return nil
-		}
-		visited[c.Hash] = true
-		for _, pHash := range c.ParentHashes {
-			if visited[pHash] {
-				continue
-			}
-			pc, err := repo.CommitObject(pHash)
-			if err != nil {
-				return fmt.Errorf("memrepo: missing parent commit %s in packfile: %w", pHash.String(), err)
-			}
-			if err := dfs(pc); err != nil {
-				return err
-			}
-		}
-		ordered = append(ordered, c)
-		return nil
-	}
-	if err := dfs(newCommit); err != nil {
+	visited := markExistingCommitsVisited(repo, oldOID, newOID)
+	ordered, err := topoCollectNewCommits(repo, newCommit, visited)
+	if err != nil {
 		return nil, err
 	}
 

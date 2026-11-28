@@ -4,7 +4,7 @@ services:
     name: nektar-hub
     runtime: image
     image:
-      url: ghcr.io/kryptokrates/nektar:v0.1.0
+      url: ghcr.io/kryptokrates/nektar:v0.1.1
     dockerCommand: serve -listen :18420 -hub
     healthCheckPath: /v1/health
     disk:

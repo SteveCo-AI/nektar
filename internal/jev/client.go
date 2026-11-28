@@ -250,41 +250,19 @@ func (c *Client) Evaluate(ctx context.Context, req Request) (*Response, error) {
 	}
 
 	// Enforce operator-pinned host allowlist (fail closed on policy drift).
-	c.mu.Lock()
-	if len(c.allowedHosts) > 0 && !c.allowedHosts["*"] && !c.allowedHosts[c.endpointHost] {
-		c.mu.Unlock()
-		return nil, fmt.Errorf("%w: %q", ErrHostNotAllowed, c.endpointHost)
+	if err := c.checkHostAllowed(); err != nil {
+		return nil, err
 	}
-	c.mu.Unlock()
 
 	cacheKey, err := requestCacheKey(req)
 	if err != nil {
 		return nil, err
 	}
-	now := c.nowFn()
-
-	// Fast-path content-addressed TTL cache lookup.
-	c.mu.Lock()
-	c.rollDayLocked(now)
-	if ent, ok := c.cache[cacheKey]; ok {
-		if now.Before(ent.expiresAt) {
-			ent.lastUsed = now
-			c.cache[cacheKey] = ent
-			c.mu.Unlock()
-			c.cacheHits.Add(1)
-			return ent.resp.Clone(), nil
-		}
-		delete(c.cache, cacheKey)
+	if cached, err := c.checkCacheAndBudget(cacheKey); err != nil {
+		return nil, err
+	} else if cached != nil {
+		return cached, nil
 	}
-	if !c.circuitUntil.IsZero() && now.Before(c.circuitUntil) {
-		c.mu.Unlock()
-		return nil, ErrCircuitOpen
-	}
-	if c.dailyTokenCap > 0 && c.dailyTokens >= c.dailyTokenCap {
-		c.mu.Unlock()
-		return nil, ErrTokenBudgetExceeded
-	}
-	c.mu.Unlock()
 
 	// Acquire bounded concurrency slot + rate limiter token.
 	select {
@@ -297,6 +275,57 @@ func (c *Client) Evaluate(ctx context.Context, req Request) (*Response, error) {
 		return nil, fmt.Errorf("jev: rate limit wait: %w", err)
 	}
 
+	body, err := c.doEvaluateHTTP(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	var parsed Response
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		c.recordFailure()
+		return nil, fmt.Errorf("jev: decode response: %w", err)
+	}
+	if err := ValidateResponse(req, &parsed); err != nil {
+		return nil, err
+	}
+
+	c.recordSuccess(cacheKey, &parsed)
+	return parsed.Clone(), nil
+}
+
+func (c *Client) checkHostAllowed() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.allowedHosts) > 0 && !c.allowedHosts["*"] && !c.allowedHosts[c.endpointHost] {
+		return fmt.Errorf("%w: %q", ErrHostNotAllowed, c.endpointHost)
+	}
+	return nil
+}
+
+func (c *Client) checkCacheAndBudget(cacheKey string) (*Response, error) {
+	now := c.nowFn()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rollDayLocked(now)
+	if ent, ok := c.cache[cacheKey]; ok {
+		if now.Before(ent.expiresAt) {
+			ent.lastUsed = now
+			c.cache[cacheKey] = ent
+			c.cacheHits.Add(1)
+			return ent.resp.Clone(), nil
+		}
+		delete(c.cache, cacheKey)
+	}
+	if !c.circuitUntil.IsZero() && now.Before(c.circuitUntil) {
+		return nil, ErrCircuitOpen
+	}
+	if c.dailyTokenCap > 0 && c.dailyTokens >= c.dailyTokenCap {
+		return nil, ErrTokenBudgetExceeded
+	}
+	return nil, nil
+}
+
+func (c *Client) doEvaluateHTTP(ctx context.Context, req Request) ([]byte, error) {
 	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("jev: marshal request: %w", err)
@@ -334,18 +363,7 @@ func (c *Client) Evaluate(ctx context.Context, req Request) (*Response, error) {
 		}
 		return nil, fmt.Errorf("jev: upstream HTTP %d: %s", resp.StatusCode, snippet)
 	}
-
-	var parsed Response
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		c.recordFailure()
-		return nil, fmt.Errorf("jev: decode response: %w", err)
-	}
-	if err := ValidateResponse(req, &parsed); err != nil {
-		return nil, err
-	}
-
-	c.recordSuccess(cacheKey, &parsed)
-	return parsed.Clone(), nil
+	return body, nil
 }
 
 func (c *Client) recordFailure() {
@@ -361,39 +379,46 @@ func (c *Client) recordFailure() {
 func (c *Client) recordSuccess(cacheKey string, resp *Response) {
 	now := c.nowFn()
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.consecFails = 0
 	c.circuitUntil = time.Time{}
 	c.rollDayLocked(now)
 	if resp.Usage.InputTokens > 0 {
 		c.dailyTokens += int64(resp.Usage.InputTokens)
 	}
-	if c.cacheTTL > 0 && c.cacheSize > 0 {
-		if len(c.cache) >= c.cacheSize {
-			// Evict expired entries first, then oldest-used entry.
-			for k, ent := range c.cache {
-				if !now.Before(ent.expiresAt) {
-					delete(c.cache, k)
-				}
-			}
-			if len(c.cache) >= c.cacheSize {
-				var victim string
-				var oldest time.Time
-				for k, ent := range c.cache {
-					if victim == "" || ent.lastUsed.Before(oldest) {
-						victim = k
-						oldest = ent.lastUsed
-					}
-				}
-				if victim != "" {
-					delete(c.cache, victim)
-				}
-			}
-		}
-		c.cache[cacheKey] = cacheEntry{
-			resp:      resp.Clone(),
-			expiresAt: now.Add(c.cacheTTL),
-			lastUsed:  now,
+	if c.cacheTTL <= 0 || c.cacheSize <= 0 {
+		return
+	}
+	c.evictCacheLocked(now)
+	c.cache[cacheKey] = cacheEntry{
+		resp:      resp.Clone(),
+		expiresAt: now.Add(c.cacheTTL),
+		lastUsed:  now,
+	}
+}
+
+func (c *Client) evictCacheLocked(now time.Time) {
+	if len(c.cache) < c.cacheSize {
+		return
+	}
+	// Evict expired entries first, then oldest-used entry.
+	for k, ent := range c.cache {
+		if !now.Before(ent.expiresAt) {
+			delete(c.cache, k)
 		}
 	}
-	c.mu.Unlock()
+	if len(c.cache) < c.cacheSize {
+		return
+	}
+	var victim string
+	var oldest time.Time
+	for k, ent := range c.cache {
+		if victim == "" || ent.lastUsed.Before(oldest) {
+			victim = k
+			oldest = ent.lastUsed
+		}
+	}
+	if victim != "" {
+		delete(c.cache, victim)
+	}
 }

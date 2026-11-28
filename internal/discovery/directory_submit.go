@@ -58,70 +58,14 @@ func (s *Service) BuildAndSubmitMarketAd(
 	s.mu.RUnlock()
 
 	isLive := s.network == "main" || s.network == "testnet"
-	var eligibleHosts []string
-	var piggyTargets []HubPiggybackTarget
-	var plannedFeeSats uint64
-	for _, h := range hosts {
-		hu := normalizeHostURL(h)
-		if hu == "" {
-			continue
-		}
-		if terms, tErr := s.FetchHubTerms(ctx, hu, false); tErr == nil {
-			fee := terms.Fees[action]
-			if fee > 0 {
-				// Check both per-hub fee AND cumulative planned spend across all target hubs!
-				if approver == nil || approver(action, fee) != nil || approver(action, plannedFeeSats+fee) != nil {
-					continue // skip gouging/over-policy hub fail-closed before spending a single sat!
-				}
-				plannedFeeSats += fee
-				if isLive && terms.PayeeIdentityKey != "" && terms.Prefixes[action] != "" {
-					piggyTargets = append(piggyTargets, HubPiggybackTarget{
-						HubURL:           hu,
-						PayeeIdentityKey: terms.PayeeIdentityKey,
-						DerivationPrefix: terms.Prefixes[action],
-						Action:           action,
-						AmountSats:       fee,
-					})
-				}
-			}
-		}
-		eligibleHosts = append(eligibleHosts, hu)
-	}
+	eligibleHosts, piggyTargets := s.selectEligibleHubsAndFees(ctx, hosts, action, isLive, approver)
 	if len(eligibleHosts) == 0 {
 		return 0, fmt.Errorf("discovery: all %d hub(s) exceeded operator fee policy for %s", len(hosts), action)
 	}
 
-	var beef []byte
-	var perHubPay map[string]string
-	var err error
-	offchainAds := os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1"
-	if isLive && (!offchainAds || len(piggyTargets) > 0) {
-		if s.mem == nil || s.mem.Chain() == nil {
-			return 0, errors.New("discovery: chain port required to mint funded PushDrop carrier on live network")
-		}
-		if len(piggyTargets) == 0 {
-			// Paper 011 §3.2 / bcommon/producer.Trees: reuse persistent mined funding tree
-			// (16-256x lower miner fees, instant mined-parent BUMP, kill-switch retractable).
-			tree := s.CarrierTree(signer)
-			beef, _, _, err = tree.MintCarrier(ctx, p)
-			if err != nil {
-				return 0, err
-			}
-		} else {
-			var piggySats uint64
-			beef, perHubPay, piggySats, err = BuildFundedMarketCarrierWithHubFees(ctx, s.mem.Chain(), signer, p, piggyTargets)
-			if err != nil {
-				return 0, err
-			}
-			if piggySats > 0 && recorder != nil {
-				recorder(piggySats)
-			}
-		}
-	} else {
-		beef, err = BuildMarketBEEF(p)
-		if err != nil {
-			return 0, err
-		}
+	beef, perHubPay, err := s.buildMarketAdCarrier(ctx, signer, p, isLive, piggyTargets, recorder)
+	if err != nil {
+		return 0, err
 	}
 
 	if len(eligibleHosts) == 1 {
@@ -131,7 +75,104 @@ func (s *Service) BuildAndSubmitMarketAd(
 		}
 		return 1, nil
 	}
+	return s.submitMarketAdParallel(ctx, eligibleHosts, beef, topics, perHubPay)
+}
 
+func (s *Service) selectEligibleHubsAndFees(
+	ctx context.Context,
+	hosts []string,
+	action string,
+	isLive bool,
+	approver HubFeeApprover,
+) ([]string, []HubPiggybackTarget) {
+	var eligibleHosts []string
+	var piggyTargets []HubPiggybackTarget
+	var plannedFeeSats uint64
+	for _, h := range hosts {
+		hu := normalizeHostURL(h)
+		if hu == "" {
+			continue
+		}
+		target, allowed := s.evaluateHubFeeTarget(ctx, hu, action, isLive, approver, plannedFeeSats)
+		if !allowed {
+			continue
+		}
+		if target != nil {
+			plannedFeeSats += target.AmountSats
+			if target.PayeeIdentityKey != "" {
+				piggyTargets = append(piggyTargets, *target)
+			}
+		}
+		eligibleHosts = append(eligibleHosts, hu)
+	}
+	return eligibleHosts, piggyTargets
+}
+
+func (s *Service) evaluateHubFeeTarget(
+	ctx context.Context,
+	hu, action string,
+	isLive bool,
+	approver HubFeeApprover,
+	plannedFeeSats uint64,
+) (*HubPiggybackTarget, bool) {
+	terms, tErr := s.FetchHubTerms(ctx, hu, false)
+	if tErr != nil {
+		return nil, true
+	}
+	fee := terms.Fees[action]
+	if fee == 0 {
+		return nil, true
+	}
+	// Check both per-hub fee AND cumulative planned spend across all target hubs!
+	if approver == nil || approver(action, fee) != nil || approver(action, plannedFeeSats+fee) != nil {
+		return nil, false // skip gouging/over-policy hub fail-closed before spending a single sat!
+	}
+	t := &HubPiggybackTarget{
+		HubURL:     hu,
+		Action:     action,
+		AmountSats: fee,
+	}
+	if isLive && terms.PayeeIdentityKey != "" && terms.Prefixes[action] != "" {
+		t.PayeeIdentityKey = terms.PayeeIdentityKey
+		t.DerivationPrefix = terms.Prefixes[action]
+	}
+	return t, true
+}
+
+func (s *Service) buildMarketAdCarrier(
+	ctx context.Context,
+	signer *nwallet.MarketSigner,
+	p bstack.MarketPayload,
+	isLive bool,
+	piggyTargets []HubPiggybackTarget,
+	recorder HubFeeRecorder,
+) ([]byte, map[string]string, error) {
+	offchainAds := os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1"
+	if !isLive || (offchainAds && len(piggyTargets) == 0) {
+		beef, err := BuildMarketBEEF(p)
+		return beef, nil, err
+	}
+	if s.mem == nil || s.mem.Chain() == nil {
+		return nil, nil, errors.New("discovery: chain port required to mint funded PushDrop carrier on live network")
+	}
+	if len(piggyTargets) == 0 {
+		// Paper 011 §3.2 / bcommon/producer.Trees: reuse persistent mined funding tree
+		// (16-256x lower miner fees, instant mined-parent BUMP, kill-switch retractable).
+		tree := s.CarrierTree(signer)
+		beef, _, _, err := tree.MintCarrier(ctx, p)
+		return beef, nil, err
+	}
+	beef, perHubPay, piggySats, err := BuildFundedMarketCarrierWithHubFees(ctx, s.mem.Chain(), signer, p, piggyTargets)
+	if err != nil {
+		return nil, nil, err
+	}
+	if piggySats > 0 && recorder != nil {
+		recorder(piggySats)
+	}
+	return beef, perHubPay, nil
+}
+
+func (s *Service) submitMarketAdParallel(ctx context.Context, eligibleHosts []string, beef []byte, topics []string, perHubPay map[string]string) (int, error) {
 	var submitted atomic.Int32
 	var errMu sync.Mutex
 	var lastErr error

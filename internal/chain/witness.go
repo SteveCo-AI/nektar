@@ -228,9 +228,6 @@ func (t *WitnessedTracker) ActivationHeights() scriptflag.ActivationHeights {
 }
 
 func (t *WitnessedTracker) fetchAndLinkHeaderShared(ctx context.Context, height uint32) (cachedHeader, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if err := ctx.Err(); err != nil {
 		return cachedHeader{}, err
 	}
@@ -300,25 +297,7 @@ func (t *WitnessedTracker) IsValidRootForHeight(ctx context.Context, root *chain
 	}
 
 	if hit, ok := t.getCachedHeader(height); ok {
-		if hit.hdr.MerkleRoot == *root {
-			return true, nil
-		}
-		// Never trust a cached mismatch across a possible reorg: re-fetch directly from witnesses
-		// if the cached entry is older than 2s or within reorgWindow of tip.
-		if time.Since(hit.fetchedAt) >= 2*time.Second || t.isNearTip(height) {
-			fresh, reorgHandled, err := t.fetchAndLinkHeader(ctx, height, false)
-			if err != nil {
-				if errors.Is(err, headers.ErrUnknownHeight) {
-					return false, nil
-				}
-				return false, err
-			}
-			if !reorgHandled && fresh.hdr.Hash != hit.hdr.Hash {
-				t.handleReorg(ctx, height, fresh)
-			}
-			return fresh.hdr.MerkleRoot == *root, nil
-		}
-		return false, nil
+		return t.verifyRootAgainstCached(ctx, hit, root, height)
 	}
 
 	entry, err := t.fetchAndLinkHeaderShared(ctx, height)
@@ -329,6 +308,28 @@ func (t *WitnessedTracker) IsValidRootForHeight(ctx context.Context, root *chain
 		return false, err
 	}
 	return entry.hdr.MerkleRoot == *root, nil
+}
+
+func (t *WitnessedTracker) verifyRootAgainstCached(ctx context.Context, hit cachedHeader, root *chainhash.Hash, height uint32) (bool, error) {
+	if hit.hdr.MerkleRoot == *root {
+		return true, nil
+	}
+	// Never trust a cached mismatch across a possible reorg: re-fetch directly from witnesses
+	// if the cached entry is older than 2s or within reorgWindow of tip.
+	if time.Since(hit.fetchedAt) < 2*time.Second && !t.isNearTip(height) {
+		return false, nil
+	}
+	fresh, reorgHandled, err := t.fetchAndLinkHeader(ctx, height, false)
+	if err != nil {
+		if errors.Is(err, headers.ErrUnknownHeight) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !reorgHandled && fresh.hdr.Hash != hit.hdr.Hash {
+		t.handleReorg(ctx, height, fresh)
+	}
+	return fresh.hdr.MerkleRoot == *root, nil
 }
 
 func findQuorumTipCluster(heights []uint32, quorum int, maxSkew uint32) (uint32, bool) {
@@ -352,9 +353,6 @@ func findQuorumTipCluster(heights []uint32, quorum int, maxSkew uint32) (uint32,
 // conservative tip's 80-byte PoW header (never trusting bare JSON heights), and triggers reorg
 // detection when the tip regresses or changes hash.
 func (t *WitnessedTracker) CurrentHeight(ctx context.Context) (uint32, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if t.isNativeOnly() {
 		h, err := t.witnesses[0].Source.CurrentHeight(ctx)
 		if err != nil {
@@ -403,6 +401,32 @@ func (t *WitnessedTracker) fetchCurrentHeightUncached(ctx context.Context) (uint
 	prevTip := t.cachedTip
 	t.mu.RUnlock()
 
+	tip, err := t.collectQuorumTipHeight(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	// Verify the tip header's PoW and Prev-linkage rather than trusting a bare JSON integer.
+	// useCache=true fetches tip itself fresh while reusing already-verified cached ancestors,
+	// automatically falling back to uncached linkWindow refetch if Prev-hash linkage diverges.
+	entry, reorgHandled, err := t.fetchAndLinkHeader(ctx, tip, true)
+	if err != nil {
+		return 0, fmt.Errorf("chain: verify tip header %d: %w", tip, err)
+	}
+
+	// Detect reorg if previous cached tip height now has a different hash (when outside linkWindow).
+	if !reorgHandled {
+		t.checkTipReorg(ctx, prevTip, tip, entry)
+	}
+
+	t.mu.Lock()
+	t.cachedTip = tip
+	t.cachedTipAt = time.Now()
+	t.mu.Unlock()
+	return tip, nil
+}
+
+func (t *WitnessedTracker) collectQuorumTipHeight(ctx context.Context) (uint32, error) {
 	type res struct {
 		h   uint32
 		err error
@@ -420,21 +444,18 @@ func (t *WitnessedTracker) fetchCurrentHeightUncached(ctx context.Context) (uint
 
 	var heights []uint32
 	var errs []error
-	var tip uint32
-	foundCluster := false
 	for received := 0; received < len(t.witnesses); received++ {
 		r := <-resCh
-		if r.err != nil {
+		switch {
+		case r.err != nil:
 			errs = append(errs, r.err)
-		} else if r.h == 0 {
+		case r.h == 0:
 			errs = append(errs, errors.New("witness reported height 0"))
-		} else {
+		default:
 			heights = append(heights, r.h)
 			if qTip, ok := findQuorumTipCluster(heights, t.quorum, defaultMaxTipSkew); ok {
-				tip = qTip
-				foundCluster = true
 				cancel()
-				break
+				return qTip, nil
 			}
 		}
 		remaining := len(t.witnesses) - received - 1
@@ -446,49 +467,37 @@ func (t *WitnessedTracker) fetchCurrentHeightUncached(ctx context.Context) (uint
 	if len(heights) < t.quorum {
 		return 0, fmt.Errorf("%w: got %d/%d tip heights (%w)", ErrHeaderQuorumUnavailable, len(heights), t.quorum, errors.Join(errs...))
 	}
-	if !foundCluster {
-		var ok bool
-		tip, ok = findQuorumTipCluster(heights, t.quorum, defaultMaxTipSkew)
-		if !ok {
-			sort.Slice(heights, func(i, j int) bool { return heights[i] < heights[j] })
-			return 0, fmt.Errorf("%w: witness tip heights diverge excessively: %v", ErrHeaderDisagreement, heights)
-		}
+	tip, ok := findQuorumTipCluster(heights, t.quorum, defaultMaxTipSkew)
+	if !ok {
+		sort.Slice(heights, func(i, j int) bool { return heights[i] < heights[j] })
+		return 0, fmt.Errorf("%w: witness tip heights diverge excessively: %v", ErrHeaderDisagreement, heights)
 	}
-
-	// Verify the tip header's PoW and Prev-linkage rather than trusting a bare JSON integer.
-	// useCache=true fetches tip itself fresh while reusing already-verified cached ancestors,
-	// automatically falling back to uncached linkWindow refetch if Prev-hash linkage diverges.
-	entry, reorgHandled, err := t.fetchAndLinkHeader(ctx, tip, true)
-	if err != nil {
-		return 0, fmt.Errorf("chain: verify tip header %d: %w", tip, err)
-	}
-
-	// Detect reorg if previous cached tip height now has a different hash (when outside linkWindow).
-	if !reorgHandled {
-		checkH := prevTip
-		if checkH > tip {
-			checkH = tip
-		}
-		if checkH > 0 {
-			if prevEntry, ok := t.getCachedHeaderAnyAge(checkH); ok {
-				if checkH == tip {
-					if prevEntry.hdr.Hash != entry.hdr.Hash {
-						t.handleReorg(ctx, tip, entry)
-					}
-				} else if tip-checkH <= t.reorgWindow {
-					if freshPrev, fErr := t.fetchConsensusHeader(ctx, checkH); fErr == nil && freshPrev.hdr.Hash != prevEntry.hdr.Hash {
-						t.handleReorg(ctx, checkH, freshPrev)
-					}
-				}
-			}
-		}
-	}
-
-	t.mu.Lock()
-	t.cachedTip = tip
-	t.cachedTipAt = time.Now()
-	t.mu.Unlock()
 	return tip, nil
+}
+
+func (t *WitnessedTracker) checkTipReorg(ctx context.Context, prevTip, tip uint32, entry cachedHeader) {
+	checkH := prevTip
+	if checkH > tip {
+		checkH = tip
+	}
+	if checkH == 0 {
+		return
+	}
+	prevEntry, ok := t.getCachedHeaderAnyAge(checkH)
+	if !ok {
+		return
+	}
+	if checkH == tip {
+		if prevEntry.hdr.Hash != entry.hdr.Hash {
+			t.handleReorg(ctx, tip, entry)
+		}
+		return
+	}
+	if tip-checkH <= t.reorgWindow {
+		if freshPrev, fErr := t.fetchConsensusHeader(ctx, checkH); fErr == nil && freshPrev.hdr.Hash != prevEntry.hdr.Hash {
+			t.handleReorg(ctx, checkH, freshPrev)
+		}
+	}
 }
 
 // MedianTimePast implements spv.MedianTimePastProvider by computing Bitcoin's consensus

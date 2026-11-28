@@ -6,13 +6,18 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build"
+    "build": "vite build",
+    "check": "svelte-check",
+    "knip": "knip"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "7.3.1",
     "@types/d3-force": "^3.0.10",
     "d3-force": "^3.0.1",
+    "knip": "^6.49.0",
     "svelte": "5.57.3",
+    "svelte-check": "^4.7.8",
+    "typescript": "^6.0.3",
     "vite": "8.3.6"
   }
 }

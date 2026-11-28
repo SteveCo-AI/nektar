@@ -66,27 +66,67 @@ func (p *Port) ProofChecked(ctx context.Context, txid string) (*transaction.Merk
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("chain: invalid txid %q: %w", txid, err)
 	}
-	verifyProof := func(mp *transaction.MerklePath, h uint32) (bool, error) {
-		if mp == nil {
-			return false, nil
-		}
-		if h == 0 {
-			h = mp.BlockHeight
-		}
-		root, rErr := mp.ComputeRoot(txHash)
-		if rErr != nil || root == nil {
-			return false, nil
-		}
-		valid, vErr := p.tracker.IsValidRootForHeight(ctx, root, h)
-		if vErr != nil {
-			return false, fmt.Errorf("%w: %w", ErrTrackerUnavailable, vErr)
-		}
-		return valid, nil
-	}
 
 	// 1. Check locally held verified proof FIRST (reorg-evicting proofCache + embedded engine).
+	if mp, h, ok, lErr := p.proofFromLocal(ctx, txid, txHash); ok || lErr != nil {
+		return mp, h, ok, lErr
+	}
+
+	// 2. Ask BSV Broadcaster, then nodeChain (every proof verified against independent witnessed headers).
+	var lastErr error
+	if p.broadcaster != nil {
+		mp, h, ok, bErr := p.proofFromBroadcaster(ctx, txid, txHash)
+		if ok || errors.Is(bErr, ErrTrackerUnavailable) {
+			return mp, h, ok, bErr
+		}
+		if bErr != nil {
+			lastErr = bErr
+		}
+	}
+	if p.nodeChain != nil {
+		mp, h, ok, nErr, authoritative := p.proofFromNodeChain(ctx, txid, txHash)
+		if ok || errors.Is(nErr, ErrTrackerUnavailable) {
+			return mp, h, ok, nErr
+		}
+		if authoritative {
+			// Authoritative not-mined answer from fallback Chain.Proof clears any earlier broadcaster outage error.
+			lastErr = nil
+		} else if nErr != nil {
+			lastErr = nErr
+		}
+	}
+	return nil, 0, false, lastErr
+}
+
+func computeProofRoot(mp *transaction.MerklePath, txHash *chainhash.Hash) *chainhash.Hash {
+	root, err := mp.ComputeRoot(txHash)
+	if err != nil {
+		return nil
+	}
+	return root
+}
+
+func (p *Port) verifyMerkleProof(ctx context.Context, txHash *chainhash.Hash, mp *transaction.MerklePath, h uint32) (bool, error) {
+	if mp == nil {
+		return false, nil
+	}
+	if h == 0 {
+		h = mp.BlockHeight
+	}
+	root := computeProofRoot(mp, txHash)
+	if root == nil {
+		return false, nil
+	}
+	valid, vErr := p.tracker.IsValidRootForHeight(ctx, root, h)
+	if vErr != nil {
+		return false, fmt.Errorf("%w: %w", ErrTrackerUnavailable, vErr)
+	}
+	return valid, nil
+}
+
+func (p *Port) proofFromLocal(ctx context.Context, txid string, txHash *chainhash.Hash) (*transaction.MerklePath, uint32, bool, error) {
 	if cached := p.getProofCache(txid); cached != nil {
-		valid, vErr := verifyProof(cached, cached.BlockHeight)
+		valid, vErr := p.verifyMerkleProof(ctx, txHash, cached, cached.BlockHeight)
 		if vErr != nil {
 			return nil, 0, false, vErr
 		}
@@ -95,61 +135,71 @@ func (p *Port) ProofChecked(ctx context.Context, txid string) (*transaction.Merk
 		}
 		p.deleteProofCache(txid)
 	}
-	if p.engine != nil {
-		if tx, lErr := p.engine.LoadParsedTx(ctx, txid); lErr == nil && tx != nil && tx.MerklePath != nil {
-			valid, vErr := verifyProof(tx.MerklePath, tx.MerklePath.BlockHeight)
-			if vErr != nil {
-				return nil, 0, false, vErr
-			}
-			if valid {
-				p.putProofCache(txid, tx.MerklePath)
-				return tx.MerklePath, tx.MerklePath.BlockHeight, true, nil
-			}
-		}
+	if p.engine == nil {
+		return nil, 0, false, nil
 	}
+	tx, lErr := p.engine.LoadParsedTx(ctx, txid)
+	if lErr != nil || tx == nil || tx.MerklePath == nil {
+		return nil, 0, false, nil
+	}
+	valid, vErr := p.verifyMerkleProof(ctx, txHash, tx.MerklePath, tx.MerklePath.BlockHeight)
+	if vErr != nil {
+		return nil, 0, false, vErr
+	}
+	if valid {
+		p.putProofCache(txid, tx.MerklePath)
+		return tx.MerklePath, tx.MerklePath.BlockHeight, true, nil
+	}
+	return nil, 0, false, nil
+}
 
-	var lastErr error
-	// 2. Ask BSV Broadcaster, then nodeChain (every proof verified against independent witnessed headers).
-	if p.broadcaster != nil {
-		mp, h, found, aErr := p.broadcaster.Proof(ctx, txid)
-		if aErr == nil && found && mp != nil {
-			valid, vErr := verifyProof(mp, h)
-			if vErr != nil {
-				return nil, 0, false, vErr
-			}
-			if valid {
-				if h == 0 {
-					h = mp.BlockHeight
-				}
-				p.putProofCache(txid, mp)
-				return mp, h, true, nil
-			}
-		} else if aErr != nil && !errors.Is(aErr, nodeapi.ErrNotMined) {
-			lastErr = aErr
+func (p *Port) proofFromBroadcaster(ctx context.Context, txid string, txHash *chainhash.Hash) (*transaction.MerklePath, uint32, bool, error) {
+	mp, h, found, aErr := p.broadcaster.Proof(ctx, txid)
+	if aErr != nil {
+		if errors.Is(aErr, nodeapi.ErrNotMined) {
+			return nil, 0, false, nil
 		}
+		return nil, 0, false, aErr
 	}
-	if p.nodeChain != nil {
-		mp, h, cErr := p.nodeChain.Proof(ctx, txid)
-		if cErr == nil && mp != nil {
-			valid, vErr := verifyProof(mp, h)
-			if vErr != nil {
-				return nil, 0, false, vErr
-			}
-			if valid {
-				if h == 0 {
-					h = mp.BlockHeight
-				}
-				p.putProofCache(txid, mp)
-				return mp, h, true, nil
-			}
-		} else if cErr == nil || errors.Is(cErr, nodeapi.ErrNotMined) {
-			// Authoritative not-mined answer from fallback Chain.Proof clears any earlier broadcaster outage error.
-			lastErr = nil
-		} else {
-			lastErr = cErr
+	if !found || mp == nil {
+		return nil, 0, false, nil
+	}
+	valid, vErr := p.verifyMerkleProof(ctx, txHash, mp, h)
+	if vErr != nil {
+		return nil, 0, false, vErr
+	}
+	if !valid {
+		return nil, 0, false, nil
+	}
+	if h == 0 {
+		h = mp.BlockHeight
+	}
+	p.putProofCache(txid, mp)
+	return mp, h, true, nil
+}
+
+//nolint:revive // internal helper distinguishing authoritative not-mined from transport outage
+func (p *Port) proofFromNodeChain(ctx context.Context, txid string, txHash *chainhash.Hash) (*transaction.MerklePath, uint32, bool, error, bool) {
+	mp, h, cErr := p.nodeChain.Proof(ctx, txid)
+	switch {
+	case cErr == nil && mp != nil:
+		valid, vErr := p.verifyMerkleProof(ctx, txHash, mp, h)
+		if vErr != nil {
+			return nil, 0, false, vErr, false
 		}
+		if valid {
+			if h == 0 {
+				h = mp.BlockHeight
+			}
+			p.putProofCache(txid, mp)
+			return mp, h, true, nil, true
+		}
+		return nil, 0, false, nil, false
+	case cErr == nil || errors.Is(cErr, nodeapi.ErrNotMined):
+		return nil, 0, false, nil, true
+	default:
+		return nil, 0, false, cErr, false
 	}
-	return nil, 0, false, lastErr
 }
 
 func (p *Port) getProofCache(txid string) *transaction.MerklePath {
@@ -212,15 +262,18 @@ func (p *Port) Proof(ctx context.Context, txid string) (*transaction.MerklePath,
 
 // TxBroadcastStatus returns verified mining proof, durable local wallet status, and any header/proof
 // lookup error for txid, ensuring tracker outages are never collapsed to not-mined.
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func (p *Port) TxBroadcastStatus(ctx context.Context, txid string) (mined bool, walletStatus string, mp *transaction.MerklePath, height uint32, err error) {
 	mp, height, mined, err = p.ProofChecked(ctx, txid)
-	if p.engine != nil {
+	switch {
+	case p.engine != nil:
 		if st, ok := p.engine.TxStatus(ctx, txid); ok {
 			walletStatus = st
 		}
-	} else if mined {
+	case mined:
 		walletStatus = "completed"
-	} else if p.Tx(txid) != nil {
+	case p.txWithContext(ctx, txid) != nil:
 		walletStatus = "unproven"
 	}
 	return mined, walletStatus, mp, height, err
@@ -228,6 +281,10 @@ func (p *Port) TxBroadcastStatus(ctx context.Context, txid string) (mined bool, 
 
 // Tx returns a known transaction by txid (from testchain, bounded SQLite LRU cache, or durable client cache).
 func (p *Port) Tx(txid string) *transaction.Transaction {
+	return p.txWithContext(context.Background(), txid)
+}
+
+func (p *Port) txWithContext(ctx context.Context, txid string) *transaction.Transaction {
 	if p.testChain != nil {
 		p.tcMu.Lock()
 		tx := p.testChain.Tx(txid)
@@ -240,7 +297,7 @@ func (p *Port) Tx(txid string) *transaction.Transaction {
 		}
 	}
 	if p.engine != nil {
-		if tx, err := p.engine.LoadParsedTx(context.Background(), txid); err == nil && tx != nil {
+		if tx, err := p.engine.LoadParsedTx(ctx, txid); err == nil && tx != nil {
 			return tx
 		}
 	}

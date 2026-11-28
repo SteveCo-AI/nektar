@@ -38,21 +38,30 @@ func EncodeQRMatrix(text string, border int) ([][]bool, error) {
 	if border < 0 {
 		border = 0
 	}
-	var spec qrVersionSpec
-	found := false
-	for _, s := range qrSpecsM {
-		// Byte mode overhead: 4-bit mode (0100) + 8-bit length + 4-bit terminator = 2 bytes.
-		if len(raw)+2 <= s.dataBytes {
-			spec = s
-			found = true
-			break
-		}
-	}
-	if !found {
+	spec, ok := selectQRSpec(len(raw))
+	if !ok {
 		return nil, fmt.Errorf("qr: payload length %d exceeds max 106 bytes", len(raw))
 	}
 
-	// 1. Build data bitstream: mode=0100, count=8-bit len, data bytes, terminator + pad bytes.
+	dataCW := qrEncodeDataCodewords(raw, spec)
+	finalCW := qrInterleaveECC(dataCW, spec)
+	mod, fn := qrInitBaseGrid(spec)
+	qrPlaceDataBits(mod, fn, finalCW)
+	bestGrid := qrPickBestMask(mod, fn)
+	return qrAddBorder(bestGrid, border), nil
+}
+
+func selectQRSpec(rawLen int) (qrVersionSpec, bool) {
+	for _, s := range qrSpecsM {
+		// Byte mode overhead: 4-bit mode (0100) + 8-bit length + 4-bit terminator = 2 bytes.
+		if rawLen+2 <= s.dataBytes {
+			return s, true
+		}
+	}
+	return qrVersionSpec{}, false
+}
+
+func qrEncodeDataCodewords(raw []byte, spec qrVersionSpec) []byte {
 	dataCW := make([]byte, 0, spec.dataBytes)
 	var bitBuf uint32
 	bitLen := 0
@@ -71,10 +80,7 @@ func EncodeQRMatrix(text string, border int) ([][]bool, error) {
 	}
 	// Terminator (up to 4 zero bits) + zero-pad to byte boundary.
 	remBits := spec.dataBytes*8 - (len(dataCW)*8 + bitLen)
-	term := 4
-	if remBits < term {
-		term = remBits
-	}
+	term := min(4, remBits)
 	if term > 0 {
 		pushBits(0, term)
 	}
@@ -85,8 +91,10 @@ func EncodeQRMatrix(text string, border int) ([][]bool, error) {
 	for i := 0; len(dataCW) < spec.dataBytes; i++ {
 		dataCW = append(dataCW, padSeq[i&1])
 	}
+	return dataCW
+}
 
-	// 2. Reed-Solomon ECC per block + interleave.
+func qrInterleaveECC(dataCW []byte, spec qrVersionSpec) []byte {
 	blockDataLen := spec.dataBytes / spec.blocks
 	dataBlocks := make([][]byte, spec.blocks)
 	ecBlocks := make([][]byte, spec.blocks)
@@ -107,8 +115,10 @@ func EncodeQRMatrix(text string, border int) ([][]bool, error) {
 			finalCW = append(finalCW, ecBlocks[b][i])
 		}
 	}
+	return finalCW
+}
 
-	// 3. Place function patterns on base grid.
+func qrInitBaseGrid(spec qrVersionSpec) ([][]bool, [][]bool) {
 	n := spec.size
 	mod := make([][]bool, n)
 	fn := make([][]bool, n)
@@ -125,13 +135,8 @@ func EncodeQRMatrix(text string, border int) ([][]bool, error) {
 	drawFinder := func(cx, cy int) {
 		for dy := -4; dy <= 4; dy++ {
 			for dx := -4; dx <= 4; dx++ {
-				x, y := cx+dx, cy+dy
-				if x < 0 || x >= n || y < 0 || y >= n {
-					continue
-				}
 				dist := max(absInt(dx), absInt(dy))
-				dark := dist != 2 && dist != 4
-				setFn(x, y, dark)
+				setFn(cx+dx, cy+dy, dist != 2 && dist != 4)
 			}
 		}
 	}
@@ -147,19 +152,7 @@ func EncodeQRMatrix(text string, border int) ([][]bool, error) {
 	}
 
 	// Alignment patterns.
-	for _, ay := range spec.align {
-		for _, ax := range spec.align {
-			if fn[ay][ax] {
-				continue
-			}
-			for dy := -2; dy <= 2; dy++ {
-				for dx := -2; dx <= 2; dx++ {
-					dist := max(absInt(dx), absInt(dy))
-					setFn(ax+dx, ay+dy, dist != 1)
-				}
-			}
-		}
-	}
+	qrPlaceAlignments(spec.align, fn, setFn)
 
 	// Reserve format info strips + dark module.
 	for i := 0; i <= 8; i++ {
@@ -175,8 +168,27 @@ func EncodeQRMatrix(text string, border int) ([][]bool, error) {
 		setFn(8, n-1-i, false)
 	}
 	setFn(8, n-8, true)
+	return mod, fn
+}
 
-	// 4. Zig-zag place codewords into non-function modules.
+func qrPlaceAlignments(align []int, fn [][]bool, setFn func(x, y int, dark bool)) {
+	for _, ay := range align {
+		for _, ax := range align {
+			if fn[ay][ax] {
+				continue
+			}
+			for dy := -2; dy <= 2; dy++ {
+				for dx := -2; dx <= 2; dx++ {
+					dist := max(absInt(dx), absInt(dy))
+					setFn(ax+dx, ay+dy, dist != 1)
+				}
+			}
+		}
+	}
+}
+
+func qrPlaceDataBits(mod, fn [][]bool, finalCW []byte) {
+	n := len(mod)
 	bitIdx := 0
 	totalBits := len(finalCW) * 8
 	up := true
@@ -204,29 +216,32 @@ func EncodeQRMatrix(text string, border int) ([][]bool, error) {
 		}
 		up = !up
 	}
+}
 
-	// 5. Evaluate all 8 standard masks and pick the lowest penalty.
+func qrPickBestMask(mod, fn [][]bool) [][]bool {
 	bestPenalty := int(^uint(0) >> 1)
 	var bestGrid [][]bool
 	for mask := 0; mask < 8; mask++ {
 		cand := applyQRMaskAndFormat(mod, fn, mask)
-		pen := qrPenalty(cand)
-		if pen < bestPenalty {
+		if pen := qrPenalty(cand); pen < bestPenalty {
 			bestPenalty = pen
 			bestGrid = cand
 		}
 	}
+	return bestGrid
+}
 
-	// 6. Add quiet-zone border.
+func qrAddBorder(grid [][]bool, border int) [][]bool {
+	n := len(grid)
 	outSize := n + 2*border
 	out := make([][]bool, outSize)
 	for y := 0; y < outSize; y++ {
 		out[y] = make([]bool, outSize)
 	}
 	for y := 0; y < n; y++ {
-		copy(out[y+border][border:border+n], bestGrid[y])
+		copy(out[y+border][border:border+n], grid[y])
 	}
-	return out, nil
+	return out
 }
 
 // RenderTerminalQR renders text as a compact scannable Unicode half-block QR code for terminals.
@@ -349,40 +364,44 @@ func qrMaskBit(mask, x, y int) bool {
 }
 
 func qrPenalty(g [][]bool) int {
+	return qrPenaltyRule1(g) + qrPenaltyRule2(g) + qrPenaltyRule3(g) + qrPenaltyRule4(g)
+}
+
+func qrLineRunPenalty(n int, get func(int) bool) int {
+	pen := 0
+	run := 1
+	for i := 1; i < n; i++ {
+		if get(i) == get(i-1) {
+			run++
+			if run == 5 {
+				pen += 3
+			} else if run > 5 {
+				pen++
+			}
+		} else {
+			run = 1
+		}
+	}
+	return pen
+}
+
+func qrPenaltyRule1(g [][]bool) int {
 	n := len(g)
 	pen := 0
-	// Rule 1: adjacent modules in row/col with same color.
 	for y := 0; y < n; y++ {
-		run := 1
-		for x := 1; x < n; x++ {
-			if g[y][x] == g[y][x-1] {
-				run++
-				if run == 5 {
-					pen += 3
-				} else if run > 5 {
-					pen++
-				}
-			} else {
-				run = 1
-			}
-		}
+		row := g[y]
+		pen += qrLineRunPenalty(n, func(i int) bool { return row[i] })
 	}
 	for x := 0; x < n; x++ {
-		run := 1
-		for y := 1; y < n; y++ {
-			if g[y][x] == g[y-1][x] {
-				run++
-				if run == 5 {
-					pen += 3
-				} else if run > 5 {
-					pen++
-				}
-			} else {
-				run = 1
-			}
-		}
+		col := x
+		pen += qrLineRunPenalty(n, func(i int) bool { return g[i][col] })
 	}
-	// Rule 2: 2x2 blocks of same color.
+	return pen
+}
+
+func qrPenaltyRule2(g [][]bool) int {
+	n := len(g)
+	pen := 0
 	for y := 0; y < n-1; y++ {
 		for x := 0; x < n-1; x++ {
 			c := g[y][x]
@@ -391,29 +410,39 @@ func qrPenalty(g [][]bool) int {
 			}
 		}
 	}
-	// Rule 3: finder-like 1:1:3:1:1 patterns.
-	hasPattern := func(get func(int) bool) int {
-		hits := 0
-		for i := 0; i <= n-11; i++ {
-			// 10111010000 or 00001011101
-			if get(i) && !get(i+1) && get(i+2) && get(i+3) && get(i+4) && !get(i+5) && get(i+6) && !get(i+7) && !get(i+8) && !get(i+9) && !get(i+10) {
-				hits += 40
-			}
-			if !get(i) && !get(i+1) && !get(i+2) && !get(i+3) && get(i+4) && !get(i+5) && get(i+6) && get(i+7) && get(i+8) && !get(i+9) && get(i+10) {
-				hits += 40
-			}
+	return pen
+}
+
+func qrFinderPatternHits(n int, get func(int) bool) int {
+	hits := 0
+	for i := 0; i <= n-11; i++ {
+		// 10111010000 or 00001011101
+		if get(i) && !get(i+1) && get(i+2) && get(i+3) && get(i+4) && !get(i+5) && get(i+6) && !get(i+7) && !get(i+8) && !get(i+9) && !get(i+10) {
+			hits += 40
 		}
-		return hits
+		if !get(i) && !get(i+1) && !get(i+2) && !get(i+3) && get(i+4) && !get(i+5) && get(i+6) && get(i+7) && get(i+8) && !get(i+9) && get(i+10) {
+			hits += 40
+		}
 	}
+	return hits
+}
+
+func qrPenaltyRule3(g [][]bool) int {
+	n := len(g)
+	pen := 0
 	for y := 0; y < n; y++ {
 		row := g[y]
-		pen += hasPattern(func(i int) bool { return row[i] })
+		pen += qrFinderPatternHits(n, func(i int) bool { return row[i] })
 	}
 	for x := 0; x < n; x++ {
 		col := x
-		pen += hasPattern(func(i int) bool { return g[i][col] })
+		pen += qrFinderPatternHits(n, func(i int) bool { return g[i][col] })
 	}
-	// Rule 4: balance of dark modules.
+	return pen
+}
+
+func qrPenaltyRule4(g [][]bool) int {
+	n := len(g)
 	dark := 0
 	for y := 0; y < n; y++ {
 		for x := 0; x < n; x++ {
@@ -423,9 +452,7 @@ func qrPenalty(g [][]bool) int {
 		}
 	}
 	total := n * n
-	k := absInt(dark*20-total*10) / total
-	pen += k * 10
-	return pen
+	return (absInt(dark*20-total*10) / total) * 10
 }
 
 func gfMul(x, y byte) byte {

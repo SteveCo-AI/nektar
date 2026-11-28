@@ -57,23 +57,33 @@ func (e *Engine) AbsorbFundingBasket(ctx context.Context) (int, error) {
 	for start := 0; start < len(eligible); start += chunkSize {
 		end := min(start+chunkSize, len(eligible))
 		chunk := eligible[start:end]
-		if err := e.absorbFundingChunk(ctx, chunk); err != nil {
-			// On multi-input failure, isolate any output with verified spend evidence (never absence!)
-			// and retry with the remaining unspent inputs so one dead UTXO cannot stall a 100-input chunk.
-			if len(chunk) > 1 {
-				healthy, pruned := e.filterVerifiedUnspentOutputs(ctx, chunk)
-				if pruned > 0 && len(healthy) > 0 {
-					if rErr := e.absorbFundingChunk(ctx, healthy); rErr == nil {
-						absorbed += len(healthy)
-						continue
-					}
-				}
-			}
+		n, err := e.absorbFundingChunkWithRetry(ctx, chunk)
+		if err != nil {
 			return absorbed, err
 		}
-		absorbed += len(chunk)
+		absorbed += n
 	}
 	return absorbed, nil
+}
+
+func (e *Engine) absorbFundingChunkWithRetry(ctx context.Context, chunk []*entity.Output) (int, error) {
+	err := e.absorbFundingChunk(ctx, chunk)
+	if err == nil {
+		return len(chunk), nil
+	}
+	// On multi-input failure, isolate any output with verified spend evidence (never absence!)
+	// and retry with the remaining unspent inputs so one dead UTXO cannot stall a 100-input chunk.
+	if len(chunk) <= 1 {
+		return 0, err
+	}
+	healthy, pruned := e.filterVerifiedUnspentOutputs(ctx, chunk)
+	if pruned == 0 || len(healthy) == 0 {
+		return 0, err
+	}
+	if rErr := e.absorbFundingChunk(ctx, healthy); rErr == nil {
+		return len(healthy), nil
+	}
+	return 0, err
 }
 
 // filterVerifiedUnspentOutputs marks outputs Spendable=false ONLY when local spent_by or

@@ -198,39 +198,12 @@ func ParseNTripleLine(line string) (Triple, bool) {
 		if len(s) == 0 {
 			break
 		}
-		switch s[0] {
-		case '<':
-			end := strings.IndexByte(s, '>')
-			if end <= 1 {
-				return Triple{}, false
-			}
-			toks = append(toks, s[1:end])
-			s = s[end+1:]
-		case '"':
-			// Parse quoted literal with simple escape handling.
-			i := 1
-			for i < len(s) {
-				if s[i] == '\\' && i+1 < len(s) {
-					i += 2
-					continue
-				}
-				if s[i] == '"' {
-					break
-				}
-				i++
-			}
-			if i >= len(s) {
-				return Triple{}, false
-			}
-			unq, err := strconv.Unquote(s[:i+1])
-			if err != nil {
-				return Triple{}, false
-			}
-			toks = append(toks, unq)
-			s = s[i+1:]
-		default:
+		tok, rest, ok := parseNTripleToken(s)
+		if !ok {
 			return Triple{}, false
 		}
+		toks = append(toks, tok)
+		s = rest
 	}
 	if len(toks) != 3 || strings.TrimSpace(s) != "" {
 		return Triple{}, false
@@ -240,4 +213,41 @@ func ParseNTripleLine(line string) (Triple, bool) {
 		return Triple{}, false
 	}
 	return tr, true
+}
+
+func parseNTripleToken(s string) (string, string, bool) {
+	switch s[0] {
+	case '<':
+		end := strings.IndexByte(s, '>')
+		if end <= 1 {
+			return "", "", false
+		}
+		return s[1:end], s[end+1:], true
+	case '"':
+		return parseNTripleQuotedLiteral(s)
+	default:
+		return "", "", false
+	}
+}
+
+func parseNTripleQuotedLiteral(s string) (string, string, bool) {
+	i := 1
+	for i < len(s) {
+		if s[i] == '\\' && i+1 < len(s) {
+			i += 2
+			continue
+		}
+		if s[i] == '"' {
+			break
+		}
+		i++
+	}
+	if i >= len(s) {
+		return "", "", false
+	}
+	unq, err := strconv.Unquote(s[:i+1])
+	if err != nil {
+		return "", "", false
+	}
+	return unq, s[i+1:], true
 }

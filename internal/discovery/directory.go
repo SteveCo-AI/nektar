@@ -127,26 +127,7 @@ func New(mem *memory.Service, envHosts []string, hc *http.Client) *Service {
 	if hc == nil {
 		hc = core.SafeHTTPClientForNetwork(netName, 30*time.Second)
 	}
-	var signer *nwallet.MarketSigner
-	var keyErr error
-	if mem != nil {
-		hasLegacyKey := false
-		if mem.DB() != nil {
-			hasLegacyKey, _ = mem.DB().HasKV("node_market_key_v1")
-		}
-		if !hasLegacyKey && mem.Chain() != nil && mem.Chain().MarketSigner() != nil {
-			signer = mem.Chain().MarketSigner()
-		} else {
-			raw, err := mem.LoadOrCreateProtectedKey("node_market_key_v1", nwallet.GenerateProtectedKeyBytes)
-			if err != nil {
-				keyErr = err
-			} else {
-				signer, keyErr = nwallet.NewMarketSignerFromBytes(raw)
-			}
-		}
-	} else {
-		signer, keyErr = nwallet.NewEphemeralMarketSigner()
-	}
+	signer, keyErr := initMarketSigner(mem)
 	cleanEnv := normalizeHosts(envHosts)
 	return &Service{
 		mem:        mem,
@@ -160,6 +141,24 @@ func New(mem *memory.Service, envHosts []string, hc *http.Client) *Service {
 		topupLocks: make(map[string]*sync.Mutex),
 		peers:      make(map[string]PeerInfo),
 	}
+}
+
+func initMarketSigner(mem *memory.Service) (*nwallet.MarketSigner, error) {
+	if mem == nil {
+		return nwallet.NewEphemeralMarketSigner()
+	}
+	hasLegacyKey := false
+	if mem.DB() != nil {
+		hasLegacyKey, _ = mem.DB().HasKV("node_market_key_v1")
+	}
+	if !hasLegacyKey && mem.Chain() != nil && mem.Chain().MarketSigner() != nil {
+		return mem.Chain().MarketSigner(), nil
+	}
+	raw, err := mem.LoadOrCreateProtectedKey("node_market_key_v1", nwallet.GenerateProtectedKeyBytes)
+	if err != nil {
+		return nil, err
+	}
+	return nwallet.NewMarketSignerFromBytes(raw)
 }
 
 // SetHubTopics pre-populates the lane router's mounted-topic map for hostURL (avoids initial /health probe).
@@ -293,7 +292,34 @@ func (s *Service) JoinHost(ctx context.Context, rawURL string) (hubURL string, d
 	if base == "" {
 		return "", nil, errors.New("discovery: invalid host URL")
 	}
+	probeURL, discovered := s.resolveJoinProbeURL(ctx, base)
+
+	var health struct {
+		OK bool `json:"ok"`
+	}
+	code, hErr := s.getJSON(ctx, probeURL+"/v1/health", &health)
+	if hErr != nil || code != http.StatusOK || !health.OK {
+		return "", nil, fmt.Errorf("discovery: host %s health check failed (status=%d err=%w)", probeURL, code, hErr)
+	}
+	if err := s.mem.DB().UpsertHost(store.HostRecord{
+		URL:      probeURL,
+		State:    "up",
+		Source:   "joined",
+		Blocked:  false,
+		LastSeen: time.Now().Unix(),
+	}); err != nil {
+		return "", nil, err
+	}
+	s.invalidateActiveHostsCache()
+
+	// Crawl dir lane on the newly joined hub to discover additional peer hosts!
+	discovered = s.crawlDiscoveredPeerHosts(ctx, probeURL, discovered)
+	return probeURL, discovered, nil
+}
+
+func (s *Service) resolveJoinProbeURL(ctx context.Context, base string) (string, []string) {
 	probeURL := base
+	var discovered []string
 	// Try probing BRC-180 /manifest.json first so pasting any LightBSV sovereign domain or Hub origin works seamlessly!
 	if mf, mErr := s.fetchManifestFromBaseURL(ctx, base); mErr == nil && mf != nil {
 		if lsURL, ok := mf.Overlay(bstack.LookupService); ok {
@@ -309,65 +335,65 @@ func (s *Service) JoinHost(ctx context.Context, rawURL string) (hubURL string, d
 	}
 	// Also probe as direct Hub (/v1/health) OR as Nektar node (/.well-known/nektar -> /hub) on both base and probeURL.
 	for _, wkOrigin := range appendUnique([]string{base}, probeURL) {
-		var wellKnown struct {
-			Hosts []string `json:"hosts"`
-			Hub   string   `json:"hub"`
+		wkProbe, wkHosts, ok := s.probeWellKnownOrigin(ctx, wkOrigin)
+		if !ok {
+			continue
 		}
-		if resp, rErr := s.getJSON(ctx, wkOrigin+"/.well-known/nektar", &wellKnown); rErr == nil && resp == http.StatusOK {
-			if wellKnown.Hub != "" {
-				if strings.HasPrefix(wellKnown.Hub, "/") {
-					probeURL = wkOrigin + strings.TrimRight(wellKnown.Hub, "/")
-				} else if candidate := normalizeHostURL(wellKnown.Hub); candidate != "" && sameOriginURL(wkOrigin, candidate) {
-					probeURL = candidate
-				}
-			} else {
-				var hCheck map[string]any
-				if code, _ := s.getJSON(ctx, wkOrigin+"/hub/v1/health", &hCheck); code == http.StatusOK {
-					probeURL = wkOrigin + "/hub"
-				}
-			}
-			for _, h := range normalizeHosts(wellKnown.Hosts) {
-				discovered = appendUnique(discovered, h)
-			}
-			break
+		if wkProbe != "" {
+			probeURL = wkProbe
 		}
+		for _, h := range wkHosts {
+			discovered = appendUnique(discovered, h)
+		}
+		break
 	}
+	return probeURL, discovered
+}
 
-	var health struct {
-		OK bool `json:"ok"`
+func (s *Service) probeWellKnownOrigin(ctx context.Context, wkOrigin string) (string, []string, bool) {
+	var wellKnown struct {
+		Hosts []string `json:"hosts"`
+		Hub   string   `json:"hub"`
 	}
-	code, hErr := s.getJSON(ctx, probeURL+"/v1/health", &health)
-	if hErr != nil || code != http.StatusOK || !health.OK {
-		return "", nil, fmt.Errorf("discovery: host %s health check failed (status=%d err=%v)", probeURL, code, hErr)
+	resp, rErr := s.getJSON(ctx, wkOrigin+"/.well-known/nektar", &wellKnown)
+	if rErr != nil || resp != http.StatusOK {
+		return "", nil, false
 	}
-	if err := s.mem.DB().UpsertHost(store.HostRecord{
-		URL:      probeURL,
-		State:    "up",
-		Source:   "joined",
-		Blocked:  false,
-		LastSeen: time.Now().Unix(),
-	}); err != nil {
-		return "", nil, err
-	}
-	s.invalidateActiveHostsCache()
-
-	// Crawl dir lane on the newly joined hub to discover additional peer hosts!
-	if peers, _ := s.DiscoverPeers(ctx, []string{probeURL}); len(peers) > 0 {
-		seen := map[string]bool{probeURL: true}
-		for _, d := range discovered {
-			seen[d] = true
+	var resolved string
+	if wellKnown.Hub != "" {
+		if strings.HasPrefix(wellKnown.Hub, "/") {
+			resolved = wkOrigin + strings.TrimRight(wellKnown.Hub, "/")
+		} else if candidate := normalizeHostURL(wellKnown.Hub); candidate != "" && sameOriginURL(wkOrigin, candidate) {
+			resolved = candidate
 		}
-		for _, p := range peers {
-			for _, h := range p.Hosts {
-				h = normalizeHostURL(h)
-				if h != "" && !seen[h] {
-					seen[h] = true
-					discovered = append(discovered, h)
-				}
+	} else {
+		var hCheck map[string]any
+		if code, _ := s.getJSON(ctx, wkOrigin+"/hub/v1/health", &hCheck); code == http.StatusOK {
+			resolved = wkOrigin + "/hub"
+		}
+	}
+	return resolved, normalizeHosts(wellKnown.Hosts), true
+}
+
+func (s *Service) crawlDiscoveredPeerHosts(ctx context.Context, probeURL string, discovered []string) []string {
+	peers, _ := s.DiscoverPeers(ctx, []string{probeURL})
+	if len(peers) == 0 {
+		return discovered
+	}
+	seen := map[string]bool{probeURL: true}
+	for _, d := range discovered {
+		seen[d] = true
+	}
+	for _, p := range peers {
+		for _, h := range p.Hosts {
+			h = normalizeHostURL(h)
+			if h != "" && !seen[h] {
+				seen[h] = true
+				discovered = append(discovered, h)
 			}
 		}
 	}
-	return probeURL, discovered, nil
+	return discovered
 }
 
 // LeaveHost removes a joined host or blocks an env/seed host so disconnect persists across restarts.

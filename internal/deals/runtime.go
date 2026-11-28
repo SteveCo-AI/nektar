@@ -86,7 +86,7 @@ func NewRuntime(dataDir string) (*Runtime, error) {
 			return nil, fmt.Errorf("deals: pin in-memory workflows conn: %w", err)
 		}
 	} else {
-		if _, err := sqlDB.Exec(`
+		if _, err := sqlDB.ExecContext(context.Background(), `
 			PRAGMA journal_mode=WAL;
 			PRAGMA synchronous=NORMAL;
 			PRAGMA cache_size=-64000;
@@ -101,7 +101,7 @@ func NewRuntime(dataDir string) (*Runtime, error) {
 		sqlDB.SetMaxOpenConns(1)
 		sqlDB.SetMaxIdleConns(1)
 	}
-	if _, err := sqlDB.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+	if _, err := sqlDB.ExecContext(context.Background(), "PRAGMA busy_timeout = 5000;"); err != nil {
 		if memConn != nil {
 			_ = memConn.Close()
 		}
@@ -163,9 +163,6 @@ func (r *Runtime) Start(parentCtx context.Context) error {
 	}
 	if r.started {
 		return nil
-	}
-	if parentCtx == nil {
-		parentCtx = context.Background()
 	}
 	wCtx, cancel := context.WithCancel(parentCtx)
 	if err := r.worker.Start(wCtx); err != nil {

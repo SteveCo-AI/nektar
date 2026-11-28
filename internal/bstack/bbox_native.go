@@ -91,6 +91,8 @@ func NormalizeBboxBox(box string) string {
 // SealNativeBboxEnvelope seals plaintext into a canonical Lightweb BRC-169 + BRC-78 `boxrec.Envelope`
 // (signed under `[1, "bbox message"]` key `"signature"`, encrypted under `[2, "message encryption"]`,
 // and validated via `boxrec.CheckContent` + `env.Encode()`).
+//
+//nolint:revive // exported API signature
 func SealNativeBboxEnvelope(
 	ctx context.Context,
 	w boxrec.Sealer,
@@ -159,6 +161,8 @@ func SealNativeBboxEnvelope(
 // OpenNativeBboxContent verifies a Lightweb BRC-169 + BRC-78 `boxrec` content JSON payload via
 // `boxrec.CheckContent`, decrypts it via `boxrec.Open`, validates canonical `boxrec.ParsePlaintext`,
 // and verifies the exact length-framed AAD binding.
+//
+//nolint:revive // exported API signature
 func OpenNativeBboxContent(
 	ctx context.Context,
 	w boxrec.Decrypter,
@@ -236,6 +240,8 @@ func IsNativeBboxContent(raw json.RawMessage) bool {
 // SealBboxMessageBody seals a counterparty message using Lightweb's native BRC-169 + BRC-78 `boxrec.SealEnvelope`
 // whenever `w != nil` and the sealed BRC-169 content fits within `boxrec.MaxContent` (16 KiB),
 // falling back to v2 `SealBboxBody` only when oversized (e.g. large multi-ancestor ProofBundle).
+//
+//nolint:revive // exported API signature
 func SealBboxMessageBody(
 	ctx context.Context,
 	w boxrec.Sealer,
@@ -254,6 +260,8 @@ func SealBboxMessageBody(
 
 // OpenBboxMessageBody verifies and opens either a native Lightweb BRC-169 + BRC-78 `boxrec` envelope
 // or a backward-compatible v2 `BboxSealedBody` envelope.
+//
+//nolint:revive // exported API signature
 func OpenBboxMessageBody(
 	ctx context.Context,
 	w boxrec.Decrypter,
@@ -268,6 +276,8 @@ func OpenBboxMessageBody(
 
 // OpenBboxMessageBodyWithExpiry verifies and opens a native BRC-169 or v2 BboxSealedBody envelope
 // preserving explicit sender-chosen expiresUnix (0 = no expiry override).
+//
+//nolint:revive // exported API signature
 func OpenBboxMessageBodyWithExpiry(
 	ctx context.Context,
 	w boxrec.Decrypter,

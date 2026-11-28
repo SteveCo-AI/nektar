@@ -461,22 +461,7 @@ func (w *Watchdog) applyClockSample(offset time.Duration, source string, degrade
 			onTrip = w.cfg.OnTrip
 		}
 	case w.clockTripped:
-		if absOff < w.cfg.RecoverSkew {
-			w.healthyConsecutive++
-			if w.healthyConsecutive >= w.cfg.RecoverConsecutive {
-				w.clockTripped = false
-				if degradedHTTP {
-					w.clockStatus = "degraded-http-date"
-				} else {
-					w.clockStatus = "ok"
-				}
-			} else {
-				w.clockStatus = "tripped"
-			}
-		} else {
-			w.healthyConsecutive = 0
-			w.clockStatus = "tripped"
-		}
+		w.updateTrippedClockLocked(absOff, degradedHTTP)
 	case absOff >= w.cfg.WarnSkew:
 		w.clockStatus = "warn"
 	default:
@@ -491,6 +476,25 @@ func (w *Watchdog) applyClockSample(offset time.Duration, source string, degrade
 	if onTrip != nil && tripReason != "" {
 		onTrip(tripReason)
 	}
+}
+
+func (w *Watchdog) updateTrippedClockLocked(absOff time.Duration, degradedHTTP bool) {
+	if absOff >= w.cfg.RecoverSkew {
+		w.healthyConsecutive = 0
+		w.clockStatus = "tripped"
+		return
+	}
+	w.healthyConsecutive++
+	if w.healthyConsecutive < w.cfg.RecoverConsecutive {
+		w.clockStatus = "tripped"
+		return
+	}
+	w.clockTripped = false
+	if degradedHTTP {
+		w.clockStatus = "degraded-http-date"
+		return
+	}
+	w.clockStatus = "ok"
 }
 
 func (w *Watchdog) pruneSlashesLocked(now time.Time) {
@@ -558,7 +562,7 @@ func (w *Watchdog) ExecuteAutonomousSpend(fn func() error) error {
 		return struct{}{}, e
 	})
 	if errors.Is(err, gobreaker.ErrOpenState) || errors.Is(err, gobreaker.ErrTooManyRequests) {
-		return fmt.Errorf("%w: %v", ErrSpendBreakerOpen, err)
+		return fmt.Errorf("%w: %w", ErrSpendBreakerOpen, err)
 	}
 	return err
 }
@@ -666,7 +670,7 @@ func (w *Watchdog) ExecutePeerQuery(sellerPub string, fn func() error) error {
 		return struct{}{}, fn()
 	})
 	if errors.Is(err, gobreaker.ErrOpenState) || errors.Is(err, gobreaker.ErrTooManyRequests) {
-		return fmt.Errorf("%w (%s): %v", ErrPeerBreakerOpen, sellerPub, err)
+		return fmt.Errorf("%w (%s): %w", ErrPeerBreakerOpen, sellerPub, err)
 	}
 	return err
 }
@@ -718,13 +722,14 @@ func (w *Watchdog) Status() Status {
 	} else {
 		st.SpendBreakerState = "closed"
 	}
-	if w.clockTripped {
+	switch {
+	case w.clockTripped:
 		st.SpendPaused = true
 		st.PausedReason = fmt.Sprintf("clock skew %dms exceeds %s limit", st.ClockOffsetMs, w.cfg.TripSkew)
-	} else if now.Before(w.slashPausedUntil) {
+	case now.Before(w.slashPausedUntil):
 		st.SpendPaused = true
 		st.PausedReason = fmt.Sprintf("slashing burst cooldown (%d events)", len(w.slashTimestamps))
-	} else if w.spendBreaker != nil && w.spendBreaker.State() == gobreaker.StateOpen {
+	case w.spendBreaker != nil && w.spendBreaker.State() == gobreaker.StateOpen:
 		st.SpendPaused = true
 		st.PausedReason = "spend anomaly circuit breaker open"
 	}

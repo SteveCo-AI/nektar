@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"time"
 )
@@ -53,7 +54,7 @@ CREATE TABLE IF NOT EXISTS economics_events (
 CREATE INDEX IF NOT EXISTS idx_economics_events_created ON economics_events(created_at);
 CREATE INDEX IF NOT EXISTS idx_economics_events_kind ON economics_events(kind, created_at);
 `
-	_, err := tx.Exec(ddl)
+	_, err := tx.ExecContext(context.Background(), ddl)
 	return err
 }
 
@@ -64,7 +65,7 @@ func (d *DB) RecordEconomicsEvent(ev EconomicsEventRow) error {
 	if ev.CreatedAt == 0 {
 		ev.CreatedAt = time.Now().Unix()
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT INTO economics_events (
 			kind, tokens_in, tokens_out, tokens_saved, sats_delta, ontology_id, shard, deal_id, provider, created_at
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -80,7 +81,7 @@ func (d *DB) SummarizeEconomics(sinceUnix int64) (EconomicsSummary, error) {
 	defer unlock()
 	var s EconomicsSummary
 	var earned, spent int64
-	err := rdb.QueryRow(`
+	err := rdb.QueryRowContext(context.Background(), `
 		SELECT
 			COALESCE(SUM(tokens_in), 0),
 			COALESCE(SUM(tokens_out), 0),

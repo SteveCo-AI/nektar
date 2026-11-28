@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -78,11 +79,11 @@ CREATE TABLE IF NOT EXISTS fragment_graph_meta (
 );
 CREATE INDEX IF NOT EXISTS idx_fragment_graph_meta_ont ON fragment_graph_meta(ontology_id);
 `
-	if _, err := d.sql.Exec(ddl); err != nil {
+	if _, err := d.sql.ExecContext(context.Background(), ddl); err != nil {
 		return fmt.Errorf("store: migrate knowledge_edges: %w", err)
 	}
 	// Crash-recovery hygiene: delete any orphaned graph edges belonging to forgotten fragments.
-	if _, err := d.sql.Exec(`
+	if _, err := d.sql.ExecContext(context.Background(), `
 		DELETE FROM knowledge_edges
 		WHERE EXISTS (
 			SELECT 1 FROM fragments f
@@ -98,8 +99,7 @@ func (rt *RepoTx) SaveFragmentGraphMeta(shard string, seq int64, ontologyID, edg
 	if strings.TrimSpace(ontologyID) == "" && strings.TrimSpace(edgesRoot) == "" {
 		return nil
 	}
-	_, err := rt.tx.Exec(
-		`INSERT OR REPLACE INTO fragment_graph_meta (shard, seq, ontology_id, edges_root) VALUES (?, ?, ?, ?)`,
+	_, err := rt.tx.ExecContext(context.Background(), `INSERT OR REPLACE INTO fragment_graph_meta (shard, seq, ontology_id, edges_root) VALUES (?, ?, ?, ?)`,
 		shard, seq, strings.ToLower(strings.TrimSpace(ontologyID)), strings.ToLower(strings.TrimSpace(edgesRoot)),
 	)
 	return err
@@ -110,8 +110,7 @@ func (d *DB) GetFragmentGraphMeta(shard string, seq int64) (string, string, erro
 	rdb, unlock := d.rdb()
 	defer unlock()
 	var ontID, edgesRoot string
-	err := rdb.QueryRow(
-		`SELECT ontology_id, edges_root FROM fragment_graph_meta WHERE shard = ? AND seq = ?`,
+	err := rdb.QueryRowContext(context.Background(), `SELECT ontology_id, edges_root FROM fragment_graph_meta WHERE shard = ? AND seq = ?`,
 		shard, seq,
 	).Scan(&ontID, &edgesRoot)
 	if err == sql.ErrNoRows {
@@ -122,7 +121,7 @@ func (d *DB) GetFragmentGraphMeta(shard string, seq int64) (string, string, erro
 
 func saveKnowledgeEdgesTx(tx *sql.Tx, edges []KnowledgeEdgeRow) error {
 	for _, e := range edges {
-		if _, err := tx.Exec(`
+		if _, err := tx.ExecContext(context.Background(), `
 			INSERT OR REPLACE INTO knowledge_edges (
 				shard, seq, triple_hash, ontology_id, subject, predicate, object,
 				subject_type, object_type, status, evidence_quote, start_offset, end_offset,
@@ -150,7 +149,7 @@ func (d *DB) SaveKnowledgeEdges(edges []KnowledgeEdgeRow) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -217,7 +216,7 @@ func (d *DB) ListKnowledgeEdges(f KnowledgeEdgeFilter) ([]KnowledgeEdgeRow, erro
 
 	rdb, unlock := d.rdb()
 	defer unlock()
-	rows, err := rdb.Query(q, args...)
+	rows, err := rdb.QueryContext(context.Background(), q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +242,7 @@ func (d *DB) GetKnowledgeEdge(shard string, seq int64, tripleHash string) (Knowl
 	rdb, unlock := d.rdb()
 	defer unlock()
 	var r KnowledgeEdgeRow
-	err := rdb.QueryRow(`
+	err := rdb.QueryRowContext(context.Background(), `
 		SELECT shard, seq, triple_hash, ontology_id, subject, predicate, object,
 			subject_type, object_type, status, evidence_quote, start_offset, end_offset,
 			confidence_bp, margin_bp, support_bp, model_id, reason, created_at
@@ -260,8 +259,7 @@ func (d *DB) GetKnowledgeEdge(shard string, seq int64, tripleHash string) (Knowl
 func (d *DB) UpdateKnowledgeEdgeStatus(shard string, seq int64, tripleHash, status, reason string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	res, err := d.sql.Exec(
-		`UPDATE knowledge_edges SET status = ?, reason = ? WHERE shard = ? AND seq = ? AND triple_hash = ?`,
+	res, err := d.sql.ExecContext(context.Background(), `UPDATE knowledge_edges SET status = ?, reason = ? WHERE shard = ? AND seq = ? AND triple_hash = ?`,
 		status, reason, shard, seq, tripleHash,
 	)
 	if err != nil {
@@ -278,8 +276,7 @@ func (d *DB) FragmentOntologyID(shard string, seq int64) (string, error) {
 	rdb, unlock := d.rdb()
 	defer unlock()
 	var ontID string
-	err := rdb.QueryRow(
-		`SELECT ontology_id FROM fragment_graph_meta WHERE shard = ? AND seq = ? AND ontology_id != '' LIMIT 1`,
+	err := rdb.QueryRowContext(context.Background(), `SELECT ontology_id FROM fragment_graph_meta WHERE shard = ? AND seq = ? AND ontology_id != '' LIMIT 1`,
 		shard, seq,
 	).Scan(&ontID)
 	if err == nil && ontID != "" {
@@ -288,8 +285,7 @@ func (d *DB) FragmentOntologyID(shard string, seq int64) (string, error) {
 	if err != nil && err != sql.ErrNoRows {
 		return "", err
 	}
-	err = rdb.QueryRow(
-		`SELECT ontology_id FROM knowledge_edges WHERE shard = ? AND seq = ? AND status = 'accepted' LIMIT 1`,
+	err = rdb.QueryRowContext(context.Background(), `SELECT ontology_id FROM knowledge_edges WHERE shard = ? AND seq = ? AND status = 'accepted' LIMIT 1`,
 		shard, seq,
 	).Scan(&ontID)
 	if err == sql.ErrNoRows {

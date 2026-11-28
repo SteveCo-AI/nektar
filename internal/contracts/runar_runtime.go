@@ -149,6 +149,106 @@ type codeSlotSub struct {
 	encoded    []byte
 }
 
+func encodeCtorSlotSubs(art *FullArtifact, ctorArgs []any) (map[int][]byte, []codeSlotSub, error) {
+	encodedCtor := make(map[int][]byte, len(ctorArgs))
+	for _, slot := range art.ConstructorSlots {
+		if _, ok := encodedCtor[slot.ParamIndex]; ok {
+			continue
+		}
+		if slot.ParamIndex < 0 || slot.ParamIndex >= len(ctorArgs) {
+			return nil, nil, fmt.Errorf("contracts: %s constructorSlot paramIndex %d out of range (%d args)",
+				art.ContractName, slot.ParamIndex, len(ctorArgs))
+		}
+		enc, err := EncodeArg(ctorArgs[slot.ParamIndex])
+		if err != nil {
+			return nil, nil, fmt.Errorf("contracts: %s constructor arg %d: %w", art.ContractName, slot.ParamIndex, err)
+		}
+		encodedCtor[slot.ParamIndex] = enc
+	}
+	subs := make([]codeSlotSub, 0, len(art.ConstructorSlots))
+	for _, slot := range art.ConstructorSlots {
+		subs = append(subs, codeSlotSub{
+			byteOffset: slot.ByteOffset,
+			encoded:    encodedCtor[slot.ParamIndex],
+		})
+	}
+	return encodedCtor, subs, nil
+}
+
+func resolveCodeSepSlotSubs(art *FullArtifact, encodedCtor map[int][]byte) []codeSlotSub {
+	if len(art.CodeSepIndexSlots) == 0 {
+		return nil
+	}
+	sorted := append([]CodeSepIndexSlot(nil), art.CodeSepIndexSlots...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ByteOffset < sorted[j].ByteOffset })
+	type resolvedSep struct {
+		templateOff int
+		enc         []byte
+	}
+	var resolved []resolvedSep
+	subs := make([]codeSlotSub, 0, len(sorted))
+	for _, slot := range sorted {
+		shift := 0
+		for _, cs := range art.ConstructorSlots {
+			if cs.ByteOffset < slot.CodeSepIndex {
+				shift += len(encodedCtor[cs.ParamIndex]) - 1
+			}
+		}
+		for _, prev := range resolved {
+			if prev.templateOff < slot.CodeSepIndex {
+				shift += len(prev.enc) - 1
+			}
+		}
+		enc := EncodeScriptInt(int64(slot.CodeSepIndex + shift))
+		resolved = append(resolved, resolvedSep{templateOff: slot.ByteOffset, enc: enc})
+		subs = append(subs, codeSlotSub{byteOffset: slot.ByteOffset, encoded: enc})
+	}
+	return subs
+}
+
+func applyCodeSlotSubs(template []byte, subs []codeSlotSub, contractName string) ([]byte, error) {
+	sort.Slice(subs, func(i, j int) bool { return subs[i].byteOffset > subs[j].byteOffset })
+	out := append([]byte(nil), template...)
+	for _, sub := range subs {
+		if sub.byteOffset < 0 || sub.byteOffset >= len(out) {
+			return nil, fmt.Errorf("contracts: %s slot byteOffset %d out of range (len=%d)", contractName, sub.byteOffset, len(out))
+		}
+		next := make([]byte, 0, len(out)-1+len(sub.encoded))
+		next = append(next, out[:sub.byteOffset]...)
+		next = append(next, sub.encoded...)
+		next = append(next, out[sub.byteOffset+1:]...)
+		out = next
+	}
+	return out, nil
+}
+
+func patchCodePartLenSlots(art *FullArtifact, template, out []byte, subs []codeSlotSub) error {
+	if len(art.CodePartLenSlots) == 0 {
+		return nil
+	}
+	var le [4]byte
+	binary.LittleEndian.PutUint32(le[:], uint32(len(out)))
+	for _, slot := range art.CodePartLenSlots {
+		off := slot.ByteOffset
+		if off < 1 || off+7 > len(template) ||
+			template[off-1] != 0x04 || template[off+4] != 0x81 || template[off+5] != 0x9c || template[off+6] != 0x69 {
+			return fmt.Errorf("contracts: %s invalid codePartLenSlot at %d", art.ContractName, off)
+		}
+		shift := 0
+		for _, sub := range subs {
+			if sub.byteOffset < off {
+				shift += len(sub.encoded) - 1
+			}
+		}
+		at := off + shift
+		if at < 0 || at+4 > len(out) {
+			return fmt.Errorf("contracts: %s patched codePartLenSlot %d out of bounds", art.ContractName, at)
+		}
+		copy(out[at:at+4], le[:])
+	}
+	return nil
+}
+
 // BuildCodePart builds the deployable code portion of a Rúnar artifact by splicing
 // ConstructorSlots, CodeSepIndexSlots, and CodePartLenSlots identically to runar-go's buildCodeScript.
 func BuildCodePart(art *FullArtifact, ctorArgs []any) ([]byte, error) {
@@ -163,97 +263,18 @@ func BuildCodePart(art *FullArtifact, ctorArgs []any) ([]byte, error) {
 		return template, nil
 	}
 
-	encodedCtor := make(map[int][]byte, len(ctorArgs))
-	for _, slot := range art.ConstructorSlots {
-		if _, ok := encodedCtor[slot.ParamIndex]; ok {
-			continue
-		}
-		if slot.ParamIndex < 0 || slot.ParamIndex >= len(ctorArgs) {
-			return nil, fmt.Errorf("contracts: %s constructorSlot paramIndex %d out of range (%d args)",
-				art.ContractName, slot.ParamIndex, len(ctorArgs))
-		}
-		enc, err := EncodeArg(ctorArgs[slot.ParamIndex])
-		if err != nil {
-			return nil, fmt.Errorf("contracts: %s constructor arg %d: %w", art.ContractName, slot.ParamIndex, err)
-		}
-		encodedCtor[slot.ParamIndex] = enc
+	encodedCtor, subs, err := encodeCtorSlotSubs(art, ctorArgs)
+	if err != nil {
+		return nil, err
 	}
-
-	var subs []codeSlotSub
-	for _, slot := range art.ConstructorSlots {
-		subs = append(subs, codeSlotSub{
-			byteOffset: slot.ByteOffset,
-			encoded:    encodedCtor[slot.ParamIndex],
-		})
+	subs = append(subs, resolveCodeSepSlotSubs(art, encodedCtor)...)
+	out, err := applyCodeSlotSubs(template, subs, art.ContractName)
+	if err != nil {
+		return nil, err
 	}
-
-	// Resolve CodeSepIndexSlots left-to-right (ascending template byte offset), accounting for
-	// constructor arg expansion AND earlier codeSepIndex slot expansions.
-	if len(art.CodeSepIndexSlots) > 0 {
-		sorted := append([]CodeSepIndexSlot(nil), art.CodeSepIndexSlots...)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i].ByteOffset < sorted[j].ByteOffset })
-		type resolvedSep struct {
-			templateOff int
-			enc         []byte
-		}
-		var resolved []resolvedSep
-		for _, slot := range sorted {
-			shift := 0
-			for _, cs := range art.ConstructorSlots {
-				if cs.ByteOffset < slot.CodeSepIndex {
-					shift += len(encodedCtor[cs.ParamIndex]) - 1
-				}
-			}
-			for _, prev := range resolved {
-				if prev.templateOff < slot.CodeSepIndex {
-					shift += len(prev.enc) - 1
-				}
-			}
-			enc := EncodeScriptInt(int64(slot.CodeSepIndex + shift))
-			resolved = append(resolved, resolvedSep{templateOff: slot.ByteOffset, enc: enc})
-			subs = append(subs, codeSlotSub{byteOffset: slot.ByteOffset, encoded: enc})
-		}
+	if err := patchCodePartLenSlots(art, template, out, subs); err != nil {
+		return nil, err
 	}
-
-	// Apply substitutions in descending template byte-offset order.
-	sort.Slice(subs, func(i, j int) bool { return subs[i].byteOffset > subs[j].byteOffset })
-	out := append([]byte(nil), template...)
-	for _, sub := range subs {
-		if sub.byteOffset < 0 || sub.byteOffset >= len(out) {
-			return nil, fmt.Errorf("contracts: %s slot byteOffset %d out of range (len=%d)", art.ContractName, sub.byteOffset, len(out))
-		}
-		next := make([]byte, 0, len(out)-1+len(sub.encoded))
-		next = append(next, out[:sub.byteOffset]...)
-		next = append(next, sub.encoded...)
-		next = append(next, out[sub.byteOffset+1:]...)
-		out = next
-	}
-
-	// Patch 4-byte LE codePartLenSlots (if any).
-	if len(art.CodePartLenSlots) > 0 {
-		codeLen := uint32(len(out))
-		var le [4]byte
-		binary.LittleEndian.PutUint32(le[:], codeLen)
-		for _, slot := range art.CodePartLenSlots {
-			off := slot.ByteOffset
-			if off < 1 || off+7 > len(template) ||
-				template[off-1] != 0x04 || template[off+4] != 0x81 || template[off+5] != 0x9c || template[off+6] != 0x69 {
-				return nil, fmt.Errorf("contracts: %s invalid codePartLenSlot at %d", art.ContractName, off)
-			}
-			shift := 0
-			for _, sub := range subs {
-				if sub.byteOffset < off {
-					shift += len(sub.encoded) - 1
-				}
-			}
-			at := off + shift
-			if at < 0 || at+4 > len(out) {
-				return nil, fmt.Errorf("contracts: %s patched codePartLenSlot %d out of bounds", art.ContractName, at)
-			}
-			copy(out[at:at+4], le[:])
-		}
-	}
-
 	return out, nil
 }
 

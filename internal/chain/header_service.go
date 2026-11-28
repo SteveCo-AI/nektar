@@ -247,16 +247,15 @@ func (c *HeaderAnchorClient) HeaderAt(ctx context.Context, height uint32) (*head
 		}
 	}
 	// Always compute and verify local 80-byte PoW before accepting any remote header JSON.
-	if out.Bits != 0 || out.RawHex != "" || c.MinDifficulty > 0 {
-		raw80, _, pErr := verifyHeaderLocalPoW(&hdr, height, c.MinDifficulty)
-		if pErr != nil {
-			return nil, fmt.Errorf("header anchor %s/v1/root/%d failed local PoW check: %w", c.BaseURL, height, pErr)
-		}
-		if out.RawHex != "" && !strings.EqualFold(strings.TrimSpace(out.RawHex), hex.EncodeToString(raw80[:])) {
-			return nil, fmt.Errorf("header anchor %s/v1/root/%d rawHex mismatch", c.BaseURL, height)
-		}
-	} else {
+	if out.Bits == 0 && out.RawHex == "" && c.MinDifficulty <= 0 {
 		return nil, fmt.Errorf("header anchor %s/v1/root/%d missing PoW header fields (bits/rawHex)", c.BaseURL, height)
+	}
+	raw80, _, pErr := verifyHeaderLocalPoW(&hdr, height, c.MinDifficulty)
+	if pErr != nil {
+		return nil, fmt.Errorf("header anchor %s/v1/root/%d failed local PoW check: %w", c.BaseURL, height, pErr)
+	}
+	if out.RawHex != "" && !strings.EqualFold(strings.TrimSpace(out.RawHex), hex.EncodeToString(raw80[:])) {
+		return nil, fmt.Errorf("header anchor %s/v1/root/%d rawHex mismatch", c.BaseURL, height)
 	}
 	cp := hdr
 	return &cp, nil

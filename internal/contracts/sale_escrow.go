@@ -181,6 +181,8 @@ func BuildDisclosureSaleBuyTx(
 // BuildDisclosureSaleRefundTx constructs, signs, unlocks, and Chronicle-VM-verifies the self-funded
 // Refund(sig, pubKey, changeSats, txPreimage) transaction reclaiming an unrevealed escrow after RefundAfter.
 // Enforces F-02 consensus locktime (nSequence=0xfffffffe, nLockTime=lockTime in matching domain >= RefundAfter).
+//
+//nolint:revive // exported API signature
 func BuildDisclosureSaleRefundTx(
 	ctx context.Context,
 	escrowTx *transaction.Transaction,

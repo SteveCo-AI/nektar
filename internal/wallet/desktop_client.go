@@ -66,9 +66,6 @@ func DialDesktopWallet(ctx context.Context, originator, baseURL string, timeout 
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if !isLoopbackTCPReachable(ctx, baseURL, 250*time.Millisecond) {
 		return nil, fmt.Errorf("desktop wallet %s unreachable (TCP connect failed)", baseURL)
 	}
@@ -141,9 +138,6 @@ func NewDesktopJSONClient(originator, baseURL string, httpClient *http.Client) *
 }
 
 func (c *DesktopJSONClient) call(ctx context.Context, method string, payload any, originator string) ([]byte, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	var reqBody []byte
 	var err error
 	if payload == nil {

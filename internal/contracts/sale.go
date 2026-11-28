@@ -48,6 +48,8 @@ func (o *KeyedSaleOffer) ClearContentKey() { core.Zero32Array(&o.contentKey) }
 
 // OfferDigestV2 computes the domain-separated, length-prefixed SHA-256 digest (v2)
 // binding every MITM-sensitive offer field unambiguously (F-13).
+//
+//nolint:revive // exported API signature
 func OfferDigestV2(cfg SaleConfig, buyerPub, leafHex string, expiresAt uint64, keyCommit, salt, ctHash []byte) ([]byte, error) {
 	sellerPKH, err := hex.DecodeString(cfg.SellerPKH)
 	if err != nil {
@@ -89,6 +91,8 @@ func OfferDigestV2(cfg SaleConfig, buyerPub, leafHex string, expiresAt uint64, k
 
 // CreateKeyedSaleOffer seals plaintext under a fresh BRC-369 content key (lightwebinc/bcommon/keyed),
 // commits keyed.Commitment(k) into DisclosureSale's hWrapped, and signs the offer with sellerKey (v2 framed digest).
+//
+//nolint:revive // exported API signature
 func CreateKeyedSaleOffer(
 	sellerKey *ec.PrivateKey,
 	plaintext []byte,
@@ -115,6 +119,8 @@ func CreateKeyedSaleOffer(
 
 // CreateKeyedSaleOfferWithSigner seals plaintext under a fresh BRC-369 content key and signs the
 // DisclosureSale offer via an abstract digest signer so callers outside internal/wallet never hold *ec.PrivateKey.
+//
+//nolint:revive // exported API signature
 func CreateKeyedSaleOfferWithSigner(
 	sellerPubHex string,
 	signDigest func([]byte) ([]byte, error),
@@ -184,76 +190,93 @@ func CreateKeyedSaleOfferWithSigner(
 	}, nil
 }
 
+func resolveOfferCiphertextHash(offer *KeyedSaleOffer) ([]byte, error) {
+	switch {
+	case offer.CiphertextHex != "":
+		ctBytes, err := hex.DecodeString(offer.CiphertextHex)
+		if err != nil {
+			return nil, errors.New("sale: invalid ciphertextHex")
+		}
+		ctHash := core.SHA256(ctBytes)
+		if offer.CiphertextSHA256 != "" && offer.CiphertextSHA256 != hex.EncodeToString(ctHash) {
+			return nil, errors.New("sale: ciphertextHex does not match ciphertextSha256")
+		}
+		return ctHash, nil
+	case offer.CiphertextSHA256 != "":
+		// Offloaded >4KB CHIRP ciphertext: verify signature over committed ciphertextSha256.
+		ctHash, err := hex.DecodeString(offer.CiphertextSHA256)
+		if err != nil || len(ctHash) != 32 {
+			return nil, errors.New("sale: invalid ciphertextSha256")
+		}
+		return ctHash, nil
+	default:
+		return nil, errors.New("sale: offer must include ciphertextHex or ciphertextSha256")
+	}
+}
+
+func verifySaleOfferFields(offer *KeyedSaleOffer, buyerPub, leafHex string) (commitBytes, saltBytes, ctHash []byte, err error) {
+	if offer.ExpiresAt == 0 || int64(offer.ExpiresAt) < time.Now().Unix() {
+		return nil, nil, nil, errors.New("sale: offer missing expiry or expired")
+	}
+	art, err := LoadArtifact("DisclosureSale")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if offer.Artifact.ScriptHash != art.ID().ScriptHash {
+		return nil, nil, nil, errors.New("sale: DisclosureSale covenant artifact hash mismatch")
+	}
+	_, pubBytes, err := core.ParseFastStrictPubKey(offer.SellerPub)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("sale: invalid sellerPub: %w", err)
+	}
+	if len(offer.Config.SellerPKH) != 40 || hex.EncodeToString(core.Hash160(pubBytes[:])) != offer.Config.SellerPKH {
+		return nil, nil, nil, errors.New("sale: sellerPkh does not match sellerPub")
+	}
+	if hwBytes, hwErr := hex.DecodeString(offer.Config.HWrapped); hwErr != nil || len(hwBytes) != 32 {
+		return nil, nil, nil, errors.New("sale: hWrapped must be 32-byte hex")
+	}
+	// F-05 native BRC-369 fair exchange: on-chain DisclosureSale checks keyed.Commitment(wrapped) === hWrapped,
+	// so hWrapped MUST equal KeyCommitment before any buyer funds the escrow.
+	if offer.Config.HWrapped != offer.KeyCommitment {
+		return nil, nil, nil, errors.New("sale: hWrapped does not match BRC-369 keyCommitment")
+	}
+	if buyerPub != "" {
+		if _, _, bErr := core.ParseFastStrictPubKey(buyerPub); bErr != nil {
+			return nil, nil, nil, fmt.Errorf("sale: invalid buyerPub: %w", bErr)
+		}
+	}
+	// Require a non-empty 32-byte hex Leaf on every sale offer so an empty Leaf can NEVER
+	// bypass mandatory buyer SPV ProofBundle verification.
+	if lb, lErr := hex.DecodeString(leafHex); lErr != nil || len(lb) != 32 {
+		return nil, nil, nil, errors.New("sale: leafHex must be non-empty 32-byte hex")
+	}
+	commitBytes, err = hex.DecodeString(offer.KeyCommitment)
+	if err != nil || len(commitBytes) != 32 {
+		return nil, nil, nil, errors.New("sale: keyCommitment must be 32-byte hex")
+	}
+	saltBytes, err = hex.DecodeString(offer.SaltHex)
+	if err != nil || len(saltBytes) != keyed.SaltLen {
+		return nil, nil, nil, errors.New("sale: saltHex must be 4-byte BRC-369 salt hex")
+	}
+	ctHash, err = resolveOfferCiphertextHash(offer)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if offer.Version < 2 {
+		return nil, nil, nil, fmt.Errorf("sale: unsupported legacy offer version %d (v2 required)", offer.Version)
+	}
+	return commitBytes, saltBytes, ctHash, nil
+}
+
 // VerifySaleOffer validates expiry, exact cryptographic field lengths, canonical compressed pubkey,
 // low-S DER signature (binding keyCommitment, salt, and ciphertext hash), and the DisclosureSale artifact ID.
 func VerifySaleOffer(offer *KeyedSaleOffer, buyerPub, leafHex string) error {
 	if offer == nil {
 		return errors.New("sale: nil offer")
 	}
-	if offer.ExpiresAt == 0 || int64(offer.ExpiresAt) < time.Now().Unix() {
-		return errors.New("sale: offer missing expiry or expired")
-	}
-	art, err := LoadArtifact("DisclosureSale")
+	commitBytes, saltBytes, ctHash, err := verifySaleOfferFields(offer, buyerPub, leafHex)
 	if err != nil {
 		return err
-	}
-	if offer.Artifact.ScriptHash != art.ID().ScriptHash {
-		return errors.New("sale: DisclosureSale covenant artifact hash mismatch")
-	}
-	_, pubBytes, err := core.ParseFastStrictPubKey(offer.SellerPub)
-	if err != nil {
-		return fmt.Errorf("sale: invalid sellerPub: %w", err)
-	}
-	if len(offer.Config.SellerPKH) != 40 || hex.EncodeToString(core.Hash160(pubBytes[:])) != offer.Config.SellerPKH {
-		return errors.New("sale: sellerPkh does not match sellerPub")
-	}
-	if hwBytes, hwErr := hex.DecodeString(offer.Config.HWrapped); hwErr != nil || len(hwBytes) != 32 {
-		return errors.New("sale: hWrapped must be 32-byte hex")
-	}
-	// F-05 native BRC-369 fair exchange: on-chain DisclosureSale checks keyed.Commitment(wrapped) === hWrapped,
-	// so hWrapped MUST equal KeyCommitment before any buyer funds the escrow.
-	if offer.Config.HWrapped != offer.KeyCommitment {
-		return errors.New("sale: hWrapped does not match BRC-369 keyCommitment")
-	}
-	if buyerPub != "" {
-		if _, _, bErr := core.ParseFastStrictPubKey(buyerPub); bErr != nil {
-			return fmt.Errorf("sale: invalid buyerPub: %w", bErr)
-		}
-	}
-	// Require a non-empty 32-byte hex Leaf on every sale offer so an empty Leaf can NEVER
-	// bypass mandatory buyer SPV ProofBundle verification.
-	if lb, lErr := hex.DecodeString(leafHex); lErr != nil || len(lb) != 32 {
-		return errors.New("sale: leafHex must be non-empty 32-byte hex")
-	}
-	commitBytes, err := hex.DecodeString(offer.KeyCommitment)
-	if err != nil || len(commitBytes) != 32 {
-		return errors.New("sale: keyCommitment must be 32-byte hex")
-	}
-	saltBytes, err := hex.DecodeString(offer.SaltHex)
-	if err != nil || len(saltBytes) != keyed.SaltLen {
-		return errors.New("sale: saltHex must be 4-byte BRC-369 salt hex")
-	}
-	var ctHash []byte
-	if offer.CiphertextHex != "" {
-		ctBytes, err := hex.DecodeString(offer.CiphertextHex)
-		if err != nil {
-			return errors.New("sale: invalid ciphertextHex")
-		}
-		ctHash = core.SHA256(ctBytes)
-		if offer.CiphertextSHA256 != "" && offer.CiphertextSHA256 != hex.EncodeToString(ctHash) {
-			return errors.New("sale: ciphertextHex does not match ciphertextSha256")
-		}
-	} else if offer.CiphertextSHA256 != "" {
-		// Offloaded >4KB CHIRP ciphertext: verify signature over committed ciphertextSha256.
-		ctHash, err = hex.DecodeString(offer.CiphertextSHA256)
-		if err != nil || len(ctHash) != 32 {
-			return errors.New("sale: invalid ciphertextSha256")
-		}
-	} else {
-		return errors.New("sale: offer must include ciphertextHex or ciphertextSha256")
-	}
-	if offer.Version < 2 {
-		return fmt.Errorf("sale: unsupported legacy offer version %d (v2 required)", offer.Version)
 	}
 	digest, err := OfferDigestV2(offer.Config, buyerPub, leafHex, offer.ExpiresAt, commitBytes, saltBytes, ctHash)
 	if err != nil {

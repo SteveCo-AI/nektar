@@ -239,7 +239,7 @@ func VerifyCapsuleWithOpts(
 		if err := verifyTrailerSignature(cap.Trailer, opts.RequireSignedTrailer); err != nil {
 			rep.OK = false
 			rep.Reason = err.Error()
-			return rep, nil
+			return rep, nil //nolint:nilerr // verification failure is reported via CapsuleVerifyReport
 		}
 		rep.TrailerVerified = len(cap.Trailer.StreamDigest) == 32
 		rep.TrailerSignerPub = cap.Trailer.SignerPub

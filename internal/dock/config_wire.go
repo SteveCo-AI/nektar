@@ -34,12 +34,15 @@ func BundleFiles(name string) []BundleFile {
 	root := path.Join("integrations", name)
 	var out []BundleFile
 	_ = fs.WalkDir(nektar.EmbeddedAdaptersFS, root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
 			return nil
 		}
 		raw, rErr := fs.ReadFile(nektar.EmbeddedAdaptersFS, p)
 		if rErr != nil {
-			return nil
+			return rErr
 		}
 		rel := strings.TrimPrefix(p, root+"/")
 		out = append(out, BundleFile{Path: rel, Content: string(raw)})

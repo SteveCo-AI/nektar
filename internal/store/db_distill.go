@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -56,7 +57,7 @@ CREATE TABLE IF NOT EXISTS distill_quarantine (
 );
 CREATE INDEX IF NOT EXISTS idx_distill_quarantine_created ON distill_quarantine(created_at);
 `
-	_, err := tx.Exec(ddl)
+	_, err := tx.ExecContext(context.Background(), ddl)
 	return err
 }
 
@@ -65,7 +66,7 @@ func (d *DB) GetDistillCursor(shard string) (int64, error) {
 	rdb, unlock := d.rdb()
 	defer unlock()
 	var seq int64
-	err := rdb.QueryRow(`SELECT last_seq FROM distill_cursors WHERE shard = ?`, shard).Scan(&seq)
+	err := rdb.QueryRowContext(context.Background(), `SELECT last_seq FROM distill_cursors WHERE shard = ?`, shard).Scan(&seq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -76,7 +77,7 @@ func (d *DB) GetDistillCursor(shard string) (int64, error) {
 func (d *DB) SetDistillCursor(shard string, lastSeq int64) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT INTO distill_cursors (shard, last_seq, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(shard) DO UPDATE SET last_seq = MAX(distill_cursors.last_seq, excluded.last_seq), updated_at = excluded.updated_at`,
 		shard, lastSeq, time.Now().Unix())
@@ -93,7 +94,7 @@ func (d *DB) RecordDistillQuarantine(rec DistillQuarantineRecord) error {
 	if rec.ID == "" {
 		rec.ID = fmt.Sprintf("q-%s-%d-%s", rec.Shard, rec.Seq, rec.RuleID)
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		INSERT OR REPLACE INTO distill_quarantine (id, shard, seq, rule_id, content_hash, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)`,
 		rec.ID, rec.Shard, rec.Seq, rec.RuleID, rec.ContentHash, rec.CreatedAt)
@@ -107,7 +108,7 @@ func (d *DB) ListDistillQuarantine(limit int) ([]DistillQuarantineRecord, error)
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT id, shard, seq, rule_id, content_hash, created_at
 		FROM distill_quarantine ORDER BY created_at DESC LIMIT ?`, limit)
 	if err != nil {
@@ -130,7 +131,7 @@ func (d *DB) CountDistillQuarantine() (int64, error) {
 	rdb, unlock := d.rdb()
 	defer unlock()
 	var n int64
-	err := rdb.QueryRow(`SELECT COUNT(1) FROM distill_quarantine`).Scan(&n)
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM distill_quarantine`).Scan(&n)
 	return n, err
 }
 
@@ -139,6 +140,6 @@ func (d *DB) CountDistilledFragments() (int64, error) {
 	rdb, unlock := d.rdb()
 	defer unlock()
 	var n int64
-	err := rdb.QueryRow(`SELECT COUNT(1) FROM fragments WHERE distilled = 1 AND forgotten = 0`).Scan(&n)
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(1) FROM fragments WHERE distilled = 1 AND forgotten = 0`).Scan(&n)
 	return n, err
 }

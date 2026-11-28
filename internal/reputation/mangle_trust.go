@@ -14,6 +14,8 @@ import (
 // EvaluateMangleTrust compiles peer 6D reputation vectors, active NektarCheckpointBond facts,
 // Mangle contradiction records, and operator pin/block overrides into a deterministic stratified
 // Google Mangle Datalog program and derives trusted_seller/2, priority_buyer/2, and sybil_or_untrusted/2.
+//
+//nolint:revive // exported signature used by internal/market
 func EvaluateMangleTrust(
 	ontologyID string,
 	vectors []Vector6D,

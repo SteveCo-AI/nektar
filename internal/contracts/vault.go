@@ -127,6 +127,8 @@ func DecodeAgentVault(scriptBytes []byte) (*AgentVaultState, error) {
 //   - Output 1: payAmount sats locked to destScript (e.g. a DisclosureSale escrow OR P2PKH!)
 //
 // Enforces F-02 consensus locktime (nSequence=0xfffffffe, nLockTime=blockHeight < 500_000_000).
+//
+//nolint:revive // exported API signature
 func BuildAgentVaultSpendTx(
 	ctx context.Context,
 	vaultTx *transaction.Transaction,
@@ -264,27 +266,7 @@ type OperatorControlUpdate struct {
 	MinerFeeSats    uint64 // 0 => default 400
 }
 
-// BuildAgentVaultOperatorControlTx builds, signs (with the COLD operator key), and Chronicle-VM-verifies
-// a NektarAgentVault.OperatorControl() tx to pause/resume, rotate AgentPKH, or adjust caps.
-func BuildAgentVaultOperatorControlTx(
-	ctx context.Context,
-	vaultTx *transaction.Transaction,
-	vaultVout uint32,
-	upd OperatorControlUpdate,
-	operatorSigner CovenantSighashSigner,
-) (*transaction.Transaction, *AgentVaultState, error) {
-	if vaultTx == nil || int(vaultVout) >= len(vaultTx.Outputs) || vaultTx.Outputs[vaultVout] == nil || vaultTx.Outputs[vaultVout].LockingScript == nil {
-		return nil, nil, errors.New("contracts: invalid vaultTx or vaultVout")
-	}
-	if operatorSigner == nil {
-		return nil, nil, errors.New("contracts: OperatorControl requires operatorSigner")
-	}
-	prevOut := vaultTx.Outputs[vaultVout]
-	prevScript := []byte(*prevOut.LockingScript)
-	prevState, err := DecodeAgentVault(prevScript)
-	if err != nil {
-		return nil, nil, err
-	}
+func applyOperatorControlUpdate(prevState *AgentVaultState, upd OperatorControlUpdate) (AgentVaultState, error) {
 	nextState := *prevState
 	nextState.OperatorPKH = append([]byte(nil), prevState.OperatorPKH...)
 	nextState.AgentPKH = append([]byte(nil), prevState.AgentPKH...)
@@ -306,7 +288,32 @@ func BuildAgentVaultOperatorControlTx(
 	if upd.NewPaused != nil {
 		nextState.Paused = *upd.NewPaused
 	}
-	if err := nextState.Validate(); err != nil {
+	return nextState, nextState.Validate()
+}
+
+// BuildAgentVaultOperatorControlTx builds, signs (with the COLD operator key), and Chronicle-VM-verifies
+// a NektarAgentVault.OperatorControl() tx to pause/resume, rotate AgentPKH, or adjust caps.
+func BuildAgentVaultOperatorControlTx(
+	ctx context.Context,
+	vaultTx *transaction.Transaction,
+	vaultVout uint32,
+	upd OperatorControlUpdate,
+	operatorSigner CovenantSighashSigner,
+) (*transaction.Transaction, *AgentVaultState, error) {
+	if vaultTx == nil || int(vaultVout) >= len(vaultTx.Outputs) || vaultTx.Outputs[vaultVout] == nil || vaultTx.Outputs[vaultVout].LockingScript == nil {
+		return nil, nil, errors.New("contracts: invalid vaultTx or vaultVout")
+	}
+	if operatorSigner == nil {
+		return nil, nil, errors.New("contracts: OperatorControl requires operatorSigner")
+	}
+	prevOut := vaultTx.Outputs[vaultVout]
+	prevScript := []byte(*prevOut.LockingScript)
+	prevState, err := DecodeAgentVault(prevScript)
+	if err != nil {
+		return nil, nil, err
+	}
+	nextState, err := applyOperatorControlUpdate(prevState, upd)
+	if err != nil {
 		return nil, nil, err
 	}
 	fee := upd.MinerFeeSats

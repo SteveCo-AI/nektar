@@ -164,130 +164,12 @@ func (s *MarketLookupService) indexOutput(op transaction.Outpoint, topic string,
 		beef:       append([]byte(nil), beef...),
 		admittedAt: time.Now().UnixMilli(),
 	}
-	switch p.Kind {
-	case KindWant:
-		sw, err := DecodeWantPayload(p.Body)
-		if err != nil {
-			return err
-		}
-		rec.wantID = sw.Want.WantID
-		rec.pub = sw.Want.Pub
-		rec.domains = sw.Want.Domains
-		if oid := strings.ToLower(strings.TrimSpace(sw.Want.OntologyID)); oid != "" {
-			rec.ontologyIDs = []string{oid}
-		}
-		if g := nmu.NormalizeGrade(sw.Want.MinGrade); g != "" {
-			rec.grades = []nmu.Grade{g}
-		}
-		rec.pricingModes = []nmu.PricingMode{nmu.EffectivePricingMode(nmu.PricingMode(sw.Want.PricingMode))}
-		rec.usageRights = []nmu.UsageRights{nmu.EffectiveRights(nmu.UsageRights(sw.Want.RequiredRights))}
-		if fc := nmu.NormalizeFreshness(sw.Want.FreshnessClass); fc != "" {
-			rec.freshnessClasses = []nmu.FreshnessClass{fc}
-		}
-		rec.minSatsPer1kUnits = sw.Want.MaxSatsPer1kUnits
-		rec.exp = sw.Want.Exp
-	case KindOffer:
-		so, err := DecodeOfferPayload(p.Body)
-		if err != nil {
-			return err
-		}
-		rec.offerID = so.Offer.OfferID
-		rec.wantID = so.Offer.WantID
-		rec.pub = so.Offer.Pub
-		rec.buyerPub = so.Offer.BuyerPub
-		rec.domains = so.Offer.Domains
-		if oid := strings.ToLower(strings.TrimSpace(so.Offer.OntologyID)); oid != "" {
-			rec.ontologyIDs = []string{oid}
-		}
-		if g := nmu.NormalizeGrade(so.Offer.Grade); g != "" {
-			rec.grades = []nmu.Grade{g}
-		}
-		rec.pricingModes = []nmu.PricingMode{nmu.EffectivePricingMode(nmu.PricingMode(so.Offer.PricingMode))}
-		rec.usageRights = []nmu.UsageRights{nmu.EffectiveRights(nmu.UsageRights(so.Offer.UsageRights))}
-		if fc := nmu.NormalizeFreshness(so.Offer.FreshnessClass); fc != "" {
-			rec.freshnessClasses = []nmu.FreshnessClass{fc}
-		}
-		if so.Offer.SatsPer1kUnits > 0 {
-			rec.minSatsPer1kUnits = so.Offer.SatsPer1kUnits
-		} else if so.Offer.PriceSats > 0 {
-			rec.minSatsPer1kUnits = nmu.ComputeSatsPer1kUnits(so.Offer.PriceSats, so.Offer.UnitCount)
-		}
-		rec.exp = so.Offer.Exp
-	case KindAnnounce:
-		sa, err := DecodeAnnouncePayload(p.Body)
-		if err != nil {
-			return err
-		}
-		rec.pub = sa.Announce.Pub
-		rec.domains = append([]string{DirDomain}, sa.Announce.Domains...)
-		for _, pk := range sa.Announce.Packs {
-			if oid := strings.ToLower(strings.TrimSpace(pk.OntologyID)); oid != "" {
-				rec.ontologyIDs = append(rec.ontologyIDs, oid)
-			}
-			if tid := strings.ToLower(strings.TrimSpace(pk.TargetOntologyID)); tid != "" {
-				rec.targetOntologyIDs = append(rec.targetOntologyIDs, tid)
-			}
-			if g := nmu.NormalizeGrade(pk.Grade); g != "" {
-				rec.grades = append(rec.grades, g)
-			}
-			if len(pk.EnabledModes) > 0 {
-				for _, m := range pk.EnabledModes {
-					if pm := nmu.NormalizePricingMode(m); nmu.ValidPricingMode(pm) {
-						rec.pricingModes = append(rec.pricingModes, pm)
-					}
-				}
-			} else if pk.PricingMode != "" {
-				rec.pricingModes = append(rec.pricingModes, nmu.EffectivePricingMode(nmu.PricingMode(pk.PricingMode)))
-			} else {
-				rec.pricingModes = append(rec.pricingModes, nmu.ModeSpot)
-			}
-			rec.usageRights = append(rec.usageRights, nmu.EffectiveRights(nmu.UsageRights(pk.UsageRights)))
-			if fc := nmu.NormalizeFreshness(pk.FreshnessClass); fc != "" {
-				rec.freshnessClasses = append(rec.freshnessClasses, fc)
-			}
-			rate := pk.SatsPer1kUnits
-			if rate == 0 && pk.PriceSats > 0 {
-				rate = nmu.ComputeSatsPer1kUnits(pk.PriceSats, pk.UnitCount)
-			}
-			if rate > 0 && (rec.minSatsPer1kUnits == 0 || rate < rec.minSatsPer1kUnits) {
-				rec.minSatsPer1kUnits = rate
-			}
-		}
-		rec.exp = sa.Announce.Exp
-	case KindAttestation:
-		sat, err := DecodeAttestationPayload(p.Body)
-		if err != nil {
-			return err
-		}
-		rec.pub = sat.Attestation.Pub
-		rec.subjectPub = sat.Attestation.SubjectPub
-		rec.domains = append([]string{DirDomain}, sat.Attestation.Domains...)
-		if oid := strings.ToLower(strings.TrimSpace(sat.Attestation.OntologyID)); oid != "" {
-			rec.ontologyIDs = []string{oid}
-		}
-		rec.exp = sat.Attestation.Exp
+	if err := populateIndexedRecord(&rec, p); err != nil {
+		return err
 	}
 	key := op.String()
 	s.mu.Lock()
-	if existing, ok := s.records[key]; ok {
-		rec.seq = existing.seq
-		s.removeRecordLocked(key)
-	} else {
-		for len(s.records) >= maxIndexedMarketRecords && s.orderHead < len(s.order) {
-			oldKey := s.order[s.orderHead]
-			s.order[s.orderHead] = ""
-			s.orderHead++
-			s.removeRecordLocked(oldKey)
-		}
-		if s.orderHead > 0 && s.orderHead*2 >= len(s.order) {
-			rem := copy(s.order, s.order[s.orderHead:])
-			s.order = s.order[:rem]
-			s.orderHead = 0
-		}
-		s.order = append(s.order, key)
-	}
-	s.records[key] = rec
-	s.addSecondaryLocked(key, &rec)
+	s.upsertRecordLocked(key, &rec)
 	cb := s.onAdmit
 	s.mu.Unlock()
 
@@ -305,6 +187,161 @@ func (s *MarketLookupService) indexOutput(op transaction.Outpoint, topic string,
 			BEEF:       append([]byte(nil), rec.beef...),
 		})
 	}
+	return nil
+}
+
+func (s *MarketLookupService) upsertRecordLocked(key string, rec *indexedRecord) {
+	if existing, ok := s.records[key]; ok {
+		rec.seq = existing.seq
+		s.removeRecordLocked(key)
+	} else {
+		for len(s.records) >= maxIndexedMarketRecords && s.orderHead < len(s.order) {
+			oldKey := s.order[s.orderHead]
+			s.order[s.orderHead] = ""
+			s.orderHead++
+			s.removeRecordLocked(oldKey)
+		}
+		if s.orderHead > 0 && s.orderHead*2 >= len(s.order) {
+			rem := copy(s.order, s.order[s.orderHead:])
+			s.order = s.order[:rem]
+			s.orderHead = 0
+		}
+		s.order = append(s.order, key)
+	}
+	s.records[key] = *rec
+	s.addSecondaryLocked(key, rec)
+}
+
+func populateIndexedRecord(rec *indexedRecord, p MarketPayload) error {
+	switch p.Kind {
+	case KindWant:
+		return populateWantRecord(rec, p.Body)
+	case KindOffer:
+		return populateOfferRecord(rec, p.Body)
+	case KindAnnounce:
+		return populateAnnounceRecord(rec, p.Body)
+	case KindAttestation:
+		return populateAttestationRecord(rec, p.Body)
+	default:
+		return nil
+	}
+}
+
+func populateWantRecord(rec *indexedRecord, body []byte) error {
+	sw, err := DecodeWantPayload(body)
+	if err != nil {
+		return err
+	}
+	rec.wantID = sw.Want.WantID
+	rec.pub = sw.Want.Pub
+	rec.domains = sw.Want.Domains
+	if oid := strings.ToLower(strings.TrimSpace(sw.Want.OntologyID)); oid != "" {
+		rec.ontologyIDs = []string{oid}
+	}
+	if g := nmu.NormalizeGrade(sw.Want.MinGrade); g != "" {
+		rec.grades = []nmu.Grade{g}
+	}
+	rec.pricingModes = []nmu.PricingMode{nmu.EffectivePricingMode(nmu.PricingMode(sw.Want.PricingMode))}
+	rec.usageRights = []nmu.UsageRights{nmu.EffectiveRights(nmu.UsageRights(sw.Want.RequiredRights))}
+	if fc := nmu.NormalizeFreshness(sw.Want.FreshnessClass); fc != "" {
+		rec.freshnessClasses = []nmu.FreshnessClass{fc}
+	}
+	rec.minSatsPer1kUnits = sw.Want.MaxSatsPer1kUnits
+	rec.exp = sw.Want.Exp
+	return nil
+}
+
+func populateOfferRecord(rec *indexedRecord, body []byte) error {
+	so, err := DecodeOfferPayload(body)
+	if err != nil {
+		return err
+	}
+	rec.offerID = so.Offer.OfferID
+	rec.wantID = so.Offer.WantID
+	rec.pub = so.Offer.Pub
+	rec.buyerPub = so.Offer.BuyerPub
+	rec.domains = so.Offer.Domains
+	if oid := strings.ToLower(strings.TrimSpace(so.Offer.OntologyID)); oid != "" {
+		rec.ontologyIDs = []string{oid}
+	}
+	if g := nmu.NormalizeGrade(so.Offer.Grade); g != "" {
+		rec.grades = []nmu.Grade{g}
+	}
+	rec.pricingModes = []nmu.PricingMode{nmu.EffectivePricingMode(nmu.PricingMode(so.Offer.PricingMode))}
+	rec.usageRights = []nmu.UsageRights{nmu.EffectiveRights(nmu.UsageRights(so.Offer.UsageRights))}
+	if fc := nmu.NormalizeFreshness(so.Offer.FreshnessClass); fc != "" {
+		rec.freshnessClasses = []nmu.FreshnessClass{fc}
+	}
+	if so.Offer.SatsPer1kUnits > 0 {
+		rec.minSatsPer1kUnits = so.Offer.SatsPer1kUnits
+	} else if so.Offer.PriceSats > 0 {
+		rec.minSatsPer1kUnits = nmu.ComputeSatsPer1kUnits(so.Offer.PriceSats, so.Offer.UnitCount)
+	}
+	rec.exp = so.Offer.Exp
+	return nil
+}
+
+func populateAnnounceRecord(rec *indexedRecord, body []byte) error {
+	sa, err := DecodeAnnouncePayload(body)
+	if err != nil {
+		return err
+	}
+	rec.pub = sa.Announce.Pub
+	rec.domains = append([]string{DirDomain}, sa.Announce.Domains...)
+	for _, pk := range sa.Announce.Packs {
+		indexAnnouncePack(rec, pk)
+	}
+	rec.exp = sa.Announce.Exp
+	return nil
+}
+
+func indexAnnouncePack(rec *indexedRecord, pk PackRef) {
+	if oid := strings.ToLower(strings.TrimSpace(pk.OntologyID)); oid != "" {
+		rec.ontologyIDs = append(rec.ontologyIDs, oid)
+	}
+	if tid := strings.ToLower(strings.TrimSpace(pk.TargetOntologyID)); tid != "" {
+		rec.targetOntologyIDs = append(rec.targetOntologyIDs, tid)
+	}
+	if g := nmu.NormalizeGrade(pk.Grade); g != "" {
+		rec.grades = append(rec.grades, g)
+	}
+	switch {
+	case len(pk.EnabledModes) > 0:
+		for _, m := range pk.EnabledModes {
+			if pm := nmu.NormalizePricingMode(m); nmu.ValidPricingMode(pm) {
+				rec.pricingModes = append(rec.pricingModes, pm)
+			}
+		}
+	case pk.PricingMode != "":
+		rec.pricingModes = append(rec.pricingModes, nmu.EffectivePricingMode(nmu.PricingMode(pk.PricingMode)))
+	default:
+		rec.pricingModes = append(rec.pricingModes, nmu.ModeSpot)
+	}
+	rec.usageRights = append(rec.usageRights, nmu.EffectiveRights(nmu.UsageRights(pk.UsageRights)))
+	if fc := nmu.NormalizeFreshness(pk.FreshnessClass); fc != "" {
+		rec.freshnessClasses = append(rec.freshnessClasses, fc)
+	}
+	rate := pk.SatsPer1kUnits
+	if rate == 0 && pk.PriceSats > 0 {
+		rate = nmu.ComputeSatsPer1kUnits(pk.PriceSats, pk.UnitCount)
+	}
+	if rate > 0 && (rec.minSatsPer1kUnits == 0 || rate < rec.minSatsPer1kUnits) {
+		rec.minSatsPer1kUnits = rate
+	}
+}
+
+func populateAttestationRecord(rec *indexedRecord, body []byte) error {
+	sat, err := DecodeAttestationPayload(body)
+	if err != nil {
+		return err
+	}
+	rec.pub = sat.Attestation.Pub
+	rec.subjectPub = sat.Attestation.SubjectPub
+	rec.domains = append([]string{DirDomain}, sat.Attestation.Domains...)
+	if oid := strings.ToLower(strings.TrimSpace(sat.Attestation.OntologyID)); oid != "" {
+		rec.ontologyIDs = []string{oid}
+	}
+	rec.exp = sat.Attestation.Exp
 	return nil
 }
 
@@ -393,31 +430,100 @@ type MarketQuery struct {
 	Limit             int          `json:"limit,omitempty"`
 }
 
-func (s *MarketLookupService) Lookup(_ context.Context, question *lookup.LookupQuestion) (*lookup.LookupAnswer, error) {
-	var q MarketQuery
-	if question != nil && len(question.Query) > 0 {
-		if err := json.Unmarshal(question.Query, &q); err != nil {
-			return nil, fmt.Errorf("ls_nektar: invalid query: %w", err)
-		}
-	}
-	if q.Limit <= 0 {
-		q.Limit = 100
-	} else if q.Limit > 2000 {
-		q.Limit = 2000
-	}
-	nowMs := time.Now().UnixMilli()
-	domLower := strings.ToLower(strings.TrimSpace(q.Domain))
-	ontLower := strings.ToLower(strings.TrimSpace(q.OntologyID))
-	tgtOntLower := strings.ToLower(strings.TrimSpace(q.TargetOntologyID))
-	minGrade := nmu.NormalizeGrade(q.MinGrade)
-	wantMode := nmu.NormalizePricingMode(q.PricingMode)
-	wantRights := nmu.NormalizeRights(q.UsageRights)
-	wantFresh := nmu.NormalizeFreshness(q.FreshnessClass)
+type compiledMarketFilter struct {
+	q           MarketQuery
+	nowMs       int64
+	domLower    string
+	ontLower    string
+	tgtOntLower string
+	minGrade    nmu.Grade
+	wantMode    nmu.PricingMode
+	wantRights  nmu.UsageRights
+	wantFresh   nmu.FreshnessClass
+}
 
-	needSort := q.SinceSeq > 0 || q.Kind == KindAnnounce
+func compileMarketFilter(q MarketQuery, nowMs int64) compiledMarketFilter {
+	return compiledMarketFilter{
+		q:           q,
+		nowMs:       nowMs,
+		domLower:    strings.ToLower(strings.TrimSpace(q.Domain)),
+		ontLower:    strings.ToLower(strings.TrimSpace(q.OntologyID)),
+		tgtOntLower: strings.ToLower(strings.TrimSpace(q.TargetOntologyID)),
+		minGrade:    nmu.NormalizeGrade(q.MinGrade),
+		wantMode:    nmu.NormalizePricingMode(q.PricingMode),
+		wantRights:  nmu.NormalizeRights(q.UsageRights),
+		wantFresh:   nmu.NormalizeFreshness(q.FreshnessClass),
+	}
+}
 
-	s.mu.RLock()
-	// Pick the smallest selective secondary index set when available (O(matches) vs O(N_records)!).
+func (f *compiledMarketFilter) matches(rec indexedRecord) bool {
+	if !f.matchesIdentity(rec) {
+		return false
+	}
+	return f.matchesClassification(rec)
+}
+
+func (f *compiledMarketFilter) matchesIdentity(rec indexedRecord) bool {
+	q := &f.q
+	if rec.exp > 0 && rec.exp < f.nowMs {
+		return false
+	}
+	if q.Kind != "" && rec.payload.Kind != q.Kind {
+		return false
+	}
+	if q.WantID != "" && rec.wantID != q.WantID {
+		return false
+	}
+	if q.OfferID != "" && rec.offerID != q.OfferID {
+		return false
+	}
+	if q.Pub != "" && rec.pub != q.Pub {
+		return false
+	}
+	if q.BuyerPub != "" && rec.buyerPub != q.BuyerPub {
+		return false
+	}
+	if q.SubjectPub != "" && !strings.EqualFold(rec.subjectPub, q.SubjectPub) {
+		return false
+	}
+	if q.SinceMs > 0 && rec.admittedAt < q.SinceMs {
+		return false
+	}
+	if q.SinceSeq > 0 && rec.seq <= q.SinceSeq {
+		return false
+	}
+	return true
+}
+
+func (f *compiledMarketFilter) matchesClassification(rec indexedRecord) bool {
+	if f.domLower != "" && !hasDomain(rec.domains, f.domLower) {
+		return false
+	}
+	if f.ontLower != "" && !hasDomain(rec.ontologyIDs, f.ontLower) {
+		return false
+	}
+	if f.tgtOntLower != "" && !hasDomain(rec.targetOntologyIDs, f.tgtOntLower) {
+		return false
+	}
+	if f.minGrade != "" && !matchesMinGrade(rec.grades, f.minGrade) {
+		return false
+	}
+	if f.wantMode != "" && !matchesPricingMode(rec.pricingModes, f.wantMode) {
+		return false
+	}
+	if f.wantRights != "" && !matchesUsageRights(rec.usageRights, f.wantRights) {
+		return false
+	}
+	if f.wantFresh != "" && !matchesFreshness(rec.freshnessClasses, f.wantFresh) {
+		return false
+	}
+	if f.q.MaxSatsPer1kUnits > 0 && (rec.minSatsPer1kUnits == 0 || rec.minSatsPer1kUnits > f.q.MaxSatsPer1kUnits) {
+		return false
+	}
+	return true
+}
+
+func (s *MarketLookupService) selectCandidateSetLocked(f *compiledMarketFilter) (map[string]struct{}, bool) {
 	var candidateSet map[string]struct{}
 	hasCandidateFilter := false
 	considerSet := func(m map[string]struct{}) {
@@ -426,110 +532,66 @@ func (s *MarketLookupService) Lookup(_ context.Context, question *lookup.LookupQ
 			hasCandidateFilter = true
 		}
 	}
-	if q.OfferID != "" {
-		considerSet(s.byOfferID[q.OfferID])
+	if f.q.OfferID != "" {
+		considerSet(s.byOfferID[f.q.OfferID])
 	}
-	if q.WantID != "" {
-		considerSet(s.byWantID[q.WantID])
+	if f.q.WantID != "" {
+		considerSet(s.byWantID[f.q.WantID])
 	}
-	if q.Pub != "" {
-		considerSet(s.byPub[q.Pub])
+	if f.q.Pub != "" {
+		considerSet(s.byPub[f.q.Pub])
 	}
-	if domLower != "" {
-		considerSet(s.byDomain[domLower])
+	if f.domLower != "" {
+		considerSet(s.byDomain[f.domLower])
 	}
-	if q.Kind != "" {
-		considerSet(s.byKind[q.Kind])
+	if f.q.Kind != "" {
+		considerSet(s.byKind[f.q.Kind])
 	}
+	return candidateSet, hasCandidateFilter
+}
 
-	matchRec := func(rec indexedRecord) bool {
-		if rec.exp > 0 && rec.exp < nowMs {
-			return false
-		}
-		if q.Kind != "" && rec.payload.Kind != q.Kind {
-			return false
-		}
-		if q.WantID != "" && rec.wantID != q.WantID {
-			return false
-		}
-		if q.OfferID != "" && rec.offerID != q.OfferID {
-			return false
-		}
-		if q.Pub != "" && rec.pub != q.Pub {
-			return false
-		}
-		if q.BuyerPub != "" && rec.buyerPub != q.BuyerPub {
-			return false
-		}
-		if q.SubjectPub != "" && !strings.EqualFold(rec.subjectPub, q.SubjectPub) {
-			return false
-		}
-		if q.SinceMs > 0 && rec.admittedAt < q.SinceMs {
-			return false
-		}
-		if q.SinceSeq > 0 && rec.seq <= q.SinceSeq {
-			return false
-		}
-		if domLower != "" && !hasDomain(rec.domains, domLower) {
-			return false
-		}
-		if ontLower != "" && !hasDomain(rec.ontologyIDs, ontLower) {
-			return false
-		}
-		if tgtOntLower != "" && !hasDomain(rec.targetOntologyIDs, tgtOntLower) {
-			return false
-		}
-		if minGrade != "" && !matchesMinGrade(rec.grades, minGrade) {
-			return false
-		}
-		if wantMode != "" && !matchesPricingMode(rec.pricingModes, wantMode) {
-			return false
-		}
-		if wantRights != "" && !matchesUsageRights(rec.usageRights, wantRights) {
-			return false
-		}
-		if wantFresh != "" && !matchesFreshness(rec.freshnessClasses, wantFresh) {
-			return false
-		}
-		if q.MaxSatsPer1kUnits > 0 && (rec.minSatsPer1kUnits == 0 || rec.minSatsPer1kUnits > q.MaxSatsPer1kUnits) {
-			return false
-		}
-		return true
-	}
-
+func (s *MarketLookupService) collectMatchedLocked(f *compiledMarketFilter, needSort bool, limit int) []indexedRecord {
+	candidateSet, hasCandidateFilter := s.selectCandidateSetLocked(f)
 	var matched []indexedRecord
 	if hasCandidateFilter {
 		for k := range candidateSet {
 			rec, ok := s.records[k]
-			if !ok || !matchRec(rec) {
+			if !ok || !f.matches(rec) {
 				continue
 			}
 			matched = append(matched, rec)
-			if !needSort && len(matched) >= q.Limit {
+			if !needSort && len(matched) >= limit {
 				break
 			}
 		}
-	} else {
-		for _, rec := range s.records {
-			if !matchRec(rec) {
-				continue
-			}
-			matched = append(matched, rec)
-			if !needSort && len(matched) >= q.Limit {
-				break
-			}
+		return matched
+	}
+	for _, rec := range s.records {
+		if !f.matches(rec) {
+			continue
+		}
+		matched = append(matched, rec)
+		if !needSort && len(matched) >= limit {
+			break
 		}
 	}
-	s.mu.RUnlock()
+	return matched
+}
 
-	if q.SinceSeq > 0 && len(matched) > 1 {
+func sortMatchedRecords(matched []indexedRecord, q MarketQuery) {
+	if len(matched) <= 1 {
+		return
+	}
+	if q.SinceSeq > 0 {
 		sort.Slice(matched, func(i, j int) bool {
 			if matched[i].seq != matched[j].seq {
 				return matched[i].seq < matched[j].seq
 			}
 			return matched[i].outpoint.String() < matched[j].outpoint.String()
 		})
-	} else if q.Kind == KindAnnounce && len(matched) > 1 {
+		return
+	}
+	if q.Kind == KindAnnounce {
 		// Deterministic ordering across sibling Hubs prevents non-deterministic map-iteration truncation
 		// from causing false multi-host WithholdingWarning quarantines when >Limit peers exist.
 		sort.Slice(matched, func(i, j int) bool {
@@ -542,6 +604,28 @@ func (s *MarketLookupService) Lookup(_ context.Context, question *lookup.LookupQ
 			return matched[i].outpoint.String() < matched[j].outpoint.String()
 		})
 	}
+}
+
+func (s *MarketLookupService) Lookup(_ context.Context, question *lookup.LookupQuestion) (*lookup.LookupAnswer, error) {
+	var q MarketQuery
+	if question != nil && len(question.Query) > 0 {
+		if err := json.Unmarshal(question.Query, &q); err != nil {
+			return nil, fmt.Errorf("ls_nektar: invalid query: %w", err)
+		}
+	}
+	if q.Limit <= 0 {
+		q.Limit = 100
+	} else if q.Limit > 2000 {
+		q.Limit = 2000
+	}
+	filter := compileMarketFilter(q, time.Now().UnixMilli())
+	needSort := q.SinceSeq > 0 || q.Kind == KindAnnounce
+
+	s.mu.RLock()
+	matched := s.collectMatchedLocked(&filter, needSort, q.Limit)
+	s.mu.RUnlock()
+
+	sortMatchedRecords(matched, q)
 	if len(matched) > q.Limit {
 		matched = matched[:q.Limit]
 	}

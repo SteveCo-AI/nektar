@@ -4,7 +4,7 @@ app = 'nektar-hub'
 primary_region = 'fra'
 
 [build]
-  image = 'ghcr.io/kryptokrates/nektar:v0.1.0'
+  image = 'ghcr.io/kryptokrates/nektar:v0.1.1'
 
 [processes]
   app = 'serve -listen :18420 -hub'

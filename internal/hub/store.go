@@ -102,7 +102,7 @@ func OpenStore(path string) (*Store, error) {
 		if rdb, rErr := sql.Open("sqlite", roDSN); rErr == nil {
 			rdb.SetMaxOpenConns(16)
 			rdb.SetMaxIdleConns(16)
-			if rdb.Ping() == nil {
+			if rdb.PingContext(context.Background()) == nil {
 				s.readSQL = rdb
 			} else {
 				_ = rdb.Close()
@@ -122,8 +122,7 @@ func (s *Store) Close() error {
 	return s.sql.Close()
 }
 
-func (s *Store) migrate() error {
-	const schema = `
+const baseHubSchema = `
 CREATE TABLE IF NOT EXISTS hub_events (
 	seq          INTEGER PRIMARY KEY AUTOINCREMENT,
 	outpoint     TEXT NOT NULL UNIQUE,
@@ -258,12 +257,15 @@ CREATE TABLE IF NOT EXISTS hub_work_claims (
 CREATE INDEX IF NOT EXISTS idx_hub_work_claims_pub_time ON hub_work_claims(worker_pub, created_at);
 CREATE INDEX IF NOT EXISTS idx_hub_work_claims_time ON hub_work_claims(created_at);
 `
-	tx, err := s.sql.Begin()
+
+func (s *Store) migrate() error {
+	ctx := context.Background()
+	tx, err := s.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("hub store: begin migrate: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(schema); err != nil {
+	if _, err := tx.ExecContext(ctx, baseHubSchema); err != nil {
 		return fmt.Errorf("hub store: base schema: %w", err)
 	}
 	migrations := []struct {
@@ -289,11 +291,11 @@ CREATE INDEX IF NOT EXISTS idx_hub_work_claims_time ON hub_work_claims(created_a
 		}},
 	}
 	for _, m := range migrations {
-		if err := ensureColumnsTx(tx, m.table, m.cols); err != nil {
+		if err := ensureColumnsTx(ctx, tx, m.table, m.cols); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 		CREATE INDEX IF NOT EXISTS idx_hub_events_height ON hub_events(block_height);
 		CREATE INDEX IF NOT EXISTS idx_hub_events_active_kind ON hub_events(spent, kind, exp);
 		CREATE INDEX IF NOT EXISTS idx_hub_fee_ledger_exposure ON hub_fee_ledger(decision, status, created_at);
@@ -308,8 +310,8 @@ type columnSpec struct {
 	def  string
 }
 
-func ensureColumnsTx(tx *sql.Tx, table string, cols []columnSpec) error {
-	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
+func ensureColumnsTx(ctx context.Context, tx *sql.Tx, table string, cols []columnSpec) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return fmt.Errorf("hub store: table_info(%s): %w", table, err)
 	}
@@ -337,7 +339,7 @@ func ensureColumnsTx(tx *sql.Tx, table string, cols []columnSpec) error {
 		if existing[strings.ToLower(col.name)] {
 			continue
 		}
-		if _, aErr := tx.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col.name + ` ` + col.def); aErr != nil {
+		if _, aErr := tx.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+col.name+` `+col.def); aErr != nil {
 			return fmt.Errorf("hub store: add column %s.%s: %w", table, col.name, aErr)
 		}
 	}
@@ -354,21 +356,31 @@ func isSQLiteConstraintErr(err error) bool {
 
 // GetFedCursor loads the persisted federation cursor for peer.
 func (s *Store) GetFedCursor(peer string) int64 {
+	return s.GetFedCursorCtx(context.Background(), peer)
+}
+
+// GetFedCursorCtx loads the persisted federation cursor for peer with ctx.
+func (s *Store) GetFedCursorCtx(ctx context.Context, peer string) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var c int64
-	_ = s.sql.QueryRow(`SELECT cursor FROM hub_fed_cursors WHERE peer = ?`, peer).Scan(&c)
+	_ = s.sql.QueryRowContext(ctx, `SELECT cursor FROM hub_fed_cursors WHERE peer = ?`, peer).Scan(&c)
 	return c
 }
 
 // SetFedCursor atomically advances the persisted federation cursor for peer (monotonic max).
 func (s *Store) SetFedCursor(peer string, cursor int64) error {
+	return s.SetFedCursorCtx(context.Background(), peer, cursor)
+}
+
+// SetFedCursorCtx atomically advances the persisted federation cursor for peer with ctx.
+func (s *Store) SetFedCursorCtx(ctx context.Context, peer string, cursor int64) error {
 	if peer == "" || cursor <= 0 {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.sql.Exec(`
+	_, err := s.sql.ExecContext(ctx, `
 		INSERT INTO hub_fed_cursors (peer, cursor, updated_at) VALUES (?, ?, ?)
 		ON CONFLICT(peer) DO UPDATE SET
 			cursor = CASE WHEN excluded.cursor > hub_fed_cursors.cursor THEN excluded.cursor ELSE hub_fed_cursors.cursor END,
@@ -379,10 +391,11 @@ func (s *Store) SetFedCursor(peer string, cursor int64) error {
 
 // GetOrCreateKV loads key from hub_kv or atomically generates and persists it via createFn.
 func (s *Store) GetOrCreateKV(key string, createFn func() ([]byte, error)) ([]byte, error) {
+	ctx := context.Background()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var val []byte
-	err := s.sql.QueryRow(`SELECT value FROM hub_kv WHERE key = ?`, key).Scan(&val)
+	err := s.sql.QueryRowContext(ctx, `SELECT value FROM hub_kv WHERE key = ?`, key).Scan(&val)
 	if err == nil && len(val) > 0 {
 		return val, nil
 	}
@@ -393,7 +406,7 @@ func (s *Store) GetOrCreateKV(key string, createFn func() ([]byte, error)) ([]by
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.sql.Exec(`INSERT OR REPLACE INTO hub_kv (key, value) VALUES (?, ?)`, key, fresh); err != nil {
+	if _, err := s.sql.ExecContext(ctx, `INSERT OR REPLACE INTO hub_kv (key, value) VALUES (?, ?)`, key, fresh); err != nil {
 		return nil, err
 	}
 	return fresh, nil

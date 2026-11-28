@@ -676,6 +676,8 @@ func (p *Policy) SetKillSwitch(on bool) {
 }
 
 // Snapshot returns an atomic snapshot of active policy limits and daily spend.
+//
+//nolint:revive // exported signature used by internal/market and internal/server
 func (p *Policy) Snapshot() (kill bool, maxDeal, maxDay, zeroConf, spent uint64, buyerOK, sellerOK bool) {
 	if p == nil {
 		return false, 0, 0, 0, 0, false, false

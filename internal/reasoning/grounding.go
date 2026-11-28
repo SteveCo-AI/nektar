@@ -151,6 +151,12 @@ func Ground(claims []Claim, fetch FragmentFetcher, mode string, rules []string) 
 	}, mode, crules)
 }
 
+type fetchedFrag struct {
+	ref  FragmentRef
+	text string
+	hdp  string
+}
+
 // GroundWithProofs verifies every claim and attaches minimal, offline-verifiable DerivationStep
 // proof trees whenever Mangle/ontology entailment justifies a claim (Paper §8).
 func GroundWithProofs(claims []Claim, fetch DetailedFragmentFetcher, _ string, rules []CommittedRule) (*GroundingReport, error) {
@@ -160,110 +166,16 @@ func GroundWithProofs(claims []Claim, fetch DetailedFragmentFetcher, _ string, r
 	var derivations []DerivationStep
 
 	for _, c := range claims {
-		if len(c.Cites) == 0 && len(c.Quotes) == 0 {
-			gc := GroundedClaim{Claim: c, Grounded: false, Reason: "uncited"}
-			out = append(out, gc)
-			flagged = append(flagged, gc)
-			continue
-		}
-		type fetchedFrag struct {
-			ref  FragmentRef
-			text string
-			hdp  string
-		}
-		var verifiedFrags []fetchedFrag
-		for _, ref := range c.Cites {
-			ok, txt, hdp := fetch(ref)
-			if ok && txt != "" {
-				verifiedFrags = append(verifiedFrags, fetchedFrag{ref: ref, text: txt, hdp: hdp})
-			}
-		}
-		// 1. Exact substring quote.
-		nt := normText(c.Text)
-		quoted := false
-		for _, vf := range verifiedFrags {
-			if nt != "" && strings.Contains(normText(vf.text), nt) {
-				quoted = true
-				break
-			}
-		}
-		if quoted {
-			gc := GroundedClaim{Claim: c, Grounded: true, Reason: "grounded:quote"}
-			out = append(out, gc)
-			kept = append(kept, c)
-			continue
-		}
-		// 2. Proof-carrying Mangle Datalog + Triple entailment (strictly parsed ground atoms; never allows rule injection).
-		if len(verifiedFrags) > 0 && c.Literal != "" {
-			var facts []CommittedFact
-			for _, vf := range verifiedFrags {
-				for _, line := range strings.Split(vf.text, "\n") {
-					if atom, ok := ParseGroundFact(line); ok {
-						facts = append(facts, CommittedFact{Atom: atom.String(), Ref: vf.ref, HDP: vf.hdp})
-					} else if tr, ok := ParseNTripleLine(line); ok {
-						if atoms, aErr := tr.ToMangleAtoms(); aErr == nil {
-							for _, a := range atoms {
-								facts = append(facts, CommittedFact{Atom: a, Ref: vf.ref, HDP: vf.hdp})
-							}
-						}
-					}
-				}
-			}
-			if len(facts) > 0 {
-				step, entailed, err := EntailsWithProof(facts, rules, c.Literal)
-				if err == nil && entailed {
-					gc := GroundedClaim{Claim: c, Grounded: true, Reason: "grounded:entailed", Derivation: step}
-					out = append(out, gc)
-					kept = append(kept, c)
-					if step != nil {
-						derivations = append(derivations, *step)
-					}
-					continue
-				}
-			}
-		}
-		// 3. Quote-backed synthesis (meaningful quote + lexical overlap with Claim.Text).
-		if len(c.Quotes) > 0 {
-			allVer := true
-			allMatch := true
-			verifiedQuotes := make([]string, 0, len(c.Quotes))
-			for _, q := range c.Quotes {
-				ok, txt, _ := fetch(FragmentRef{Shard: q.Shard, Seq: q.Seq})
-				if !ok || txt == "" {
-					allVer = false
-					break
-				}
-				nq := normText(q.Quote)
-				if !isMeaningfulQuote(nq) || !strings.Contains(normText(txt), nq) {
-					allMatch = false
-					continue
-				}
-				verifiedQuotes = append(verifiedQuotes, nq)
-			}
-			if !allVer {
-				gc := GroundedClaim{Claim: c, Grounded: false, Reason: "citation-unverifiable"}
-				out = append(out, gc)
-				flagged = append(flagged, gc)
-				continue
-			}
-			if allMatch && claimSupportedByQuotes(c.Text, verifiedQuotes) {
-				gc := GroundedClaim{Claim: c, Grounded: true, Reason: "grounded:quote-backed"}
-				out = append(out, gc)
-				kept = append(kept, c)
-				continue
-			}
-			gc := GroundedClaim{Claim: c, Grounded: false, Reason: "quote-mismatch"}
-			out = append(out, gc)
-			flagged = append(flagged, gc)
-			continue
-		}
-		reason := "not-entailed"
-		if len(verifiedFrags) == 0 {
-			reason = "citation-unverifiable"
-		}
-		gc := GroundedClaim{Claim: c, Grounded: false, Reason: reason}
+		gc := groundSingleClaim(c, fetch, rules)
 		out = append(out, gc)
-		flagged = append(flagged, gc)
+		if gc.Grounded {
+			kept = append(kept, c)
+			if gc.Derivation != nil {
+				derivations = append(derivations, *gc.Derivation)
+			}
+		} else {
+			flagged = append(flagged, gc)
+		}
 	}
 
 	reportHash, err := core.HashOf(map[string]any{"mode": "remove", "claims": out})
@@ -278,6 +190,113 @@ func GroundWithProofs(claims []Claim, fetch DetailedFragmentFetcher, _ string, r
 		Mode:        "remove",
 		ReportHash:  reportHash,
 	}, nil
+}
+
+func groundSingleClaim(c Claim, fetch DetailedFragmentFetcher, rules []CommittedRule) GroundedClaim {
+	if len(c.Cites) == 0 && len(c.Quotes) == 0 {
+		return GroundedClaim{Claim: c, Grounded: false, Reason: "uncited"}
+	}
+	verifiedFrags := fetchCitedFragments(c.Cites, fetch)
+	// 1. Exact substring quote.
+	if hasExactQuoteMatch(c.Text, verifiedFrags) {
+		return GroundedClaim{Claim: c, Grounded: true, Reason: "grounded:quote"}
+	}
+	// 2. Proof-carrying Mangle Datalog + Triple entailment (strictly parsed ground atoms; never allows rule injection).
+	if step, ok := tryEntailClaim(c.Literal, verifiedFrags, rules); ok {
+		return GroundedClaim{Claim: c, Grounded: true, Reason: "grounded:entailed", Derivation: step}
+	}
+	// 3. Quote-backed synthesis (meaningful quote + lexical overlap with Claim.Text).
+	if len(c.Quotes) > 0 {
+		return groundByQuotes(c, fetch)
+	}
+	if len(verifiedFrags) == 0 {
+		return GroundedClaim{Claim: c, Grounded: false, Reason: "citation-unverifiable"}
+	}
+	return GroundedClaim{Claim: c, Grounded: false, Reason: "not-entailed"}
+}
+
+func fetchCitedFragments(cites []FragmentRef, fetch DetailedFragmentFetcher) []fetchedFrag {
+	var verifiedFrags []fetchedFrag
+	for _, ref := range cites {
+		ok, txt, hdp := fetch(ref)
+		if ok && txt != "" {
+			verifiedFrags = append(verifiedFrags, fetchedFrag{ref: ref, text: txt, hdp: hdp})
+		}
+	}
+	return verifiedFrags
+}
+
+func hasExactQuoteMatch(claimText string, frags []fetchedFrag) bool {
+	nt := normText(claimText)
+	if nt == "" {
+		return false
+	}
+	for _, vf := range frags {
+		if strings.Contains(normText(vf.text), nt) {
+			return true
+		}
+	}
+	return false
+}
+
+func tryEntailClaim(literal string, verifiedFrags []fetchedFrag, rules []CommittedRule) (*DerivationStep, bool) {
+	if len(verifiedFrags) == 0 || literal == "" {
+		return nil, false
+	}
+	facts := extractCommittedFacts(verifiedFrags)
+	if len(facts) == 0 {
+		return nil, false
+	}
+	step, entailed, err := EntailsWithProof(facts, rules, literal)
+	if err != nil || !entailed {
+		return nil, false
+	}
+	return step, true
+}
+
+func extractCommittedFacts(frags []fetchedFrag) []CommittedFact {
+	var facts []CommittedFact
+	for _, vf := range frags {
+		for _, line := range strings.Split(vf.text, "\n") {
+			if atom, ok := ParseGroundFact(line); ok {
+				facts = append(facts, CommittedFact{Atom: atom.String(), Ref: vf.ref, HDP: vf.hdp})
+				continue
+			}
+			tr, ok := ParseNTripleLine(line)
+			if !ok {
+				continue
+			}
+			atoms, aErr := tr.ToMangleAtoms()
+			if aErr != nil {
+				continue
+			}
+			for _, a := range atoms {
+				facts = append(facts, CommittedFact{Atom: a, Ref: vf.ref, HDP: vf.hdp})
+			}
+		}
+	}
+	return facts
+}
+
+func groundByQuotes(c Claim, fetch DetailedFragmentFetcher) GroundedClaim {
+	allMatch := true
+	verifiedQuotes := make([]string, 0, len(c.Quotes))
+	for _, q := range c.Quotes {
+		ok, txt, _ := fetch(FragmentRef{Shard: q.Shard, Seq: q.Seq})
+		if !ok || txt == "" {
+			return GroundedClaim{Claim: c, Grounded: false, Reason: "citation-unverifiable"}
+		}
+		nq := normText(q.Quote)
+		if !isMeaningfulQuote(nq) || !strings.Contains(normText(txt), nq) {
+			allMatch = false
+			continue
+		}
+		verifiedQuotes = append(verifiedQuotes, nq)
+	}
+	if allMatch && claimSupportedByQuotes(c.Text, verifiedQuotes) {
+		return GroundedClaim{Claim: c, Grounded: true, Reason: "grounded:quote-backed"}
+	}
+	return GroundedClaim{Claim: c, Grounded: false, Reason: "quote-mismatch"}
 }
 
 // ModelIdentity declares (not zkML-proves) the model that produced an answer.

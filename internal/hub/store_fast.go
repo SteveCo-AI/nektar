@@ -86,12 +86,8 @@ func (f *fastEventStore) LatestSeq() int64 {
 	return f.nextSeq.Load()
 }
 
-func (f *fastEventStore) AppendEventWithCarrierClaim(ev StoredEvent, fundingOutpoint string) (int64, bool, error) {
-	if ev.AdmittedAt == 0 {
-		ev.AdmittedAt = time.Now().UnixMilli()
-	}
-	// Lock ONLY the relevant stripe(s) so all 16 lanes & distinct outpoints commit in full parallel!
-	s1 := fastStripeIdx(ev.Outpoint)
+func (f *fastEventStore) lockEventStripes(outpoint, fundingOutpoint string) func() {
+	s1 := fastStripeIdx(outpoint)
 	s2 := -1
 	if fundingOutpoint != "" {
 		s2 = fastStripeIdx(fundingOutpoint)
@@ -99,73 +95,107 @@ func (f *fastEventStore) AppendEventWithCarrierClaim(ev StoredEvent, fundingOutp
 			s2 = -1
 		}
 	}
-	if s2 >= 0 {
-		if s1 < s2 {
-			f.stripes[s1].Lock()
-			f.stripes[s2].Lock()
-			defer f.stripes[s2].Unlock()
-			defer f.stripes[s1].Unlock()
-		} else {
-			f.stripes[s2].Lock()
-			f.stripes[s1].Lock()
-			defer f.stripes[s1].Unlock()
-			defer f.stripes[s2].Unlock()
-		}
-	} else {
+	if s2 < 0 {
 		f.stripes[s1].Lock()
-		defer f.stripes[s1].Unlock()
+		return f.stripes[s1].Unlock
 	}
+	if s1 < s2 {
+		f.stripes[s1].Lock()
+		f.stripes[s2].Lock()
+		return func() {
+			f.stripes[s2].Unlock()
+			f.stripes[s1].Unlock()
+		}
+	}
+	f.stripes[s2].Lock()
+	f.stripes[s1].Lock()
+	return func() {
+		f.stripes[s1].Unlock()
+		f.stripes[s2].Unlock()
+	}
+}
+
+func (f *fastEventStore) claimCarrierInBatch(batch *pebble.Batch, ev StoredEvent, fundingOutpoint string) error {
+	if fundingOutpoint == "" || ev.TxID == "" {
+		return nil
+	}
+	ck := []byte("hb:car:" + fundingOutpoint)
+	raw, err := f.db.Get(ck)
+	if err == nil && len(raw) > 0 {
+		var cre fastHubCarrierRec
+		if json.Unmarshal(raw, &cre) == nil {
+			if cre.SweptBy != "" {
+				return ErrCarrierRetracted
+			}
+			if cre.CarrierTxID != ev.TxID {
+				return ErrCarrierFundingReused
+			}
+		}
+		return nil
+	}
+	if err != nil && !errors.Is(err, faststore.ErrNotFound) {
+		return err
+	}
+	cb, _ := json.Marshal(fastHubCarrierRec{
+		CarrierTxID:     ev.TxID,
+		CarrierOutpoint: ev.Outpoint,
+		Topic:           ev.Topic,
+	})
+	_ = batch.Set(ck, cb, nil)
+	return nil
+}
+
+func (f *fastEventStore) tryUpgradeExistingOutpoint(batch *pebble.Batch, opKey []byte, ev StoredEvent) (seq int64, found bool, err error) {
+	raw, err := f.db.Get(opKey)
+	if err != nil {
+		if errors.Is(err, faststore.ErrNotFound) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	if len(raw) == 0 {
+		return 0, false, nil
+	}
+	var orec fastHubOutpointRec
+	if json.Unmarshal(raw, &orec) != nil || orec.Seq <= 0 {
+		return 0, false, nil
+	}
+	if len(ev.BEEF) > 0 && ev.BlockHeight > orec.BlockHeight {
+		orec.BlockHeight = ev.BlockHeight
+		ob, _ := json.Marshal(orec)
+		_ = batch.Set(opKey, ob, nil)
+		if ev.TxID != "" {
+			_ = batch.Set([]byte("hb:beef:"+ev.TxID), ev.BEEF, nil)
+		}
+		if cErr := f.db.CommitBatch(batch); cErr != nil {
+			return orec.Seq, true, cErr
+		}
+		return orec.Seq, true, nil
+	}
+	batch.Close()
+	return orec.Seq, true, nil
+}
+
+func (f *fastEventStore) AppendEventWithCarrierClaim(ev StoredEvent, fundingOutpoint string) (int64, bool, error) {
+	if ev.AdmittedAt == 0 {
+		ev.AdmittedAt = time.Now().UnixMilli()
+	}
+	// Lock ONLY the relevant stripe(s) so all 16 lanes & distinct outpoints commit in full parallel!
+	unlock := f.lockEventStripes(ev.Outpoint, fundingOutpoint)
+	defer unlock()
 
 	batch := f.db.NewBatch()
-	if fundingOutpoint != "" && ev.TxID != "" {
-		ck := []byte("hb:car:" + fundingOutpoint)
-		if raw, err := f.db.Get(ck); err == nil && len(raw) > 0 {
-			var cre fastHubCarrierRec
-			if json.Unmarshal(raw, &cre) == nil {
-				if cre.SweptBy != "" {
-					batch.Close()
-					return 0, false, ErrCarrierRetracted
-				}
-				if cre.CarrierTxID != ev.TxID {
-					batch.Close()
-					return 0, false, ErrCarrierFundingReused
-				}
-			}
-		} else if err != nil && !errors.Is(err, faststore.ErrNotFound) {
-			batch.Close()
-			return 0, false, err
-		} else {
-			cb, _ := json.Marshal(fastHubCarrierRec{
-				CarrierTxID:     ev.TxID,
-				CarrierOutpoint: ev.Outpoint,
-				Topic:           ev.Topic,
-			})
-			_ = batch.Set(ck, cb, nil)
-		}
+	if err := f.claimCarrierInBatch(batch, ev, fundingOutpoint); err != nil {
+		batch.Close()
+		return 0, false, err
 	}
 
 	opKey := []byte("hb:op:" + ev.Outpoint)
-	if raw, err := f.db.Get(opKey); err == nil && len(raw) > 0 {
-		var orec fastHubOutpointRec
-		if json.Unmarshal(raw, &orec) == nil && orec.Seq > 0 {
-			if len(ev.BEEF) > 0 && ev.BlockHeight > orec.BlockHeight {
-				orec.BlockHeight = ev.BlockHeight
-				ob, _ := json.Marshal(orec)
-				_ = batch.Set(opKey, ob, nil)
-				if ev.TxID != "" {
-					_ = batch.Set([]byte("hb:beef:"+ev.TxID), ev.BEEF, nil)
-				}
-				if cErr := f.db.CommitBatch(batch); cErr != nil {
-					return orec.Seq, false, cErr
-				}
-				return orec.Seq, false, nil
-			}
+	if existingSeq, found, err := f.tryUpgradeExistingOutpoint(batch, opKey, ev); found || err != nil {
+		if !found {
 			batch.Close()
-			return orec.Seq, false, nil
 		}
-	} else if err != nil && !errors.Is(err, faststore.ErrNotFound) {
-		batch.Close()
-		return 0, false, err
+		return existingSeq, false, err
 	}
 
 	seq := f.nextSeq.Add(1)

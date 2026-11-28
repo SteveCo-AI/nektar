@@ -207,7 +207,7 @@ func NormalizeBranch(branch string) (string, error) {
 		return "", fmt.Errorf("memrepo: invalid branch name %q", branch)
 	}
 	for _, c := range b {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '/' || c == '.') {
+		if !isGitRefRune(c) {
 			return "", fmt.Errorf("memrepo: invalid character in branch %q", branch)
 		}
 	}
@@ -221,6 +221,8 @@ func BuildBlob(objects bstack.ObjectStore, relPath, mediaType string, raw []byte
 
 // BuildBlobWithMeta constructs a canonical content-addressed BlobObject with Level and Class committed
 // directly into BlobHash (preventing post-hash policy metadata tampering).
+//
+//nolint:revive // exported API signature
 func BuildBlobWithMeta(objects bstack.ObjectStore, relPath, mediaType string, raw []byte, forceChirp bool, level int, class string) (*BlobObject, [][32]byte, error) {
 	normPath, err := NormalizePath(relPath)
 	if err != nil {
@@ -261,17 +263,23 @@ func BuildBlobWithMeta(objects bstack.ObjectStore, relPath, mediaType string, ra
 
 // BuildEncryptedBlob constructs a canonical content-addressed BlobObject for a Borg- or CLKA-encrypted
 // fragment WITHOUT ever storing plaintext inline or writing plaintext bytes to CHIRP.
+//
+//nolint:revive // exported API signature
 func BuildEncryptedBlob(relPath, mediaType string, size int64, contentSHA256Hex, borgGroup string, borgEpoch int64, keyedMeta []byte) (*BlobObject, error) {
 	return BuildEncryptedBlobWithMeta(relPath, mediaType, size, contentSHA256Hex, "", borgGroup, borgEpoch, 0, keyedMeta, 0, "")
 }
 
 // BuildEncryptedBlobWithLattice constructs a canonical content-addressed BlobObject for an encrypted
 // fragment (BorgGroup or CLKA lattice epoch), optionally referencing encrypted volumetric ciphertext via chirpURL.
+//
+//nolint:revive // exported API signature
 func BuildEncryptedBlobWithLattice(relPath, mediaType string, size int64, contentSHA256Hex, chirpURL, borgGroup string, borgEpoch int64, latticeEpoch uint64, keyedMeta []byte) (*BlobObject, error) {
 	return BuildEncryptedBlobWithMeta(relPath, mediaType, size, contentSHA256Hex, chirpURL, borgGroup, borgEpoch, latticeEpoch, keyedMeta, 0, "")
 }
 
 // BuildEncryptedBlobWithMeta constructs an encrypted BlobObject with Level and Class bound into BlobHash.
+//
+//nolint:revive // exported API signature
 func BuildEncryptedBlobWithMeta(relPath, mediaType string, size int64, contentSHA256Hex, chirpURL, borgGroup string, borgEpoch int64, latticeEpoch uint64, keyedMeta []byte, level int, class string) (*BlobObject, error) {
 	normPath, err := NormalizePath(relPath)
 	if err != nil {

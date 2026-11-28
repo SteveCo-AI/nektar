@@ -33,6 +33,8 @@ func (p *Port) AdoptReceived(ctx context.Context, tx *transaction.Transaction) (
 // InternalizeBRC29 runs full local consensus SPV verification (go-sdk/spv.Verify against this Port's
 // witnessed ChainTracker) BEFORE internalizing an incoming AtomicBEEF payment with BRC-29 remittance
 // in BOTH embedded and client (BSV Desktop / BRC-100 wire) modes.
+//
+//nolint:revive // exported signature preserved for cross-package callers
 func (p *Port) InternalizeBRC29(ctx context.Context, beef []byte, outputIndex uint32, prefixB64, suffixB64, senderPubHex, description string, labels []string) (uint64, error) {
 	if p.wallet == nil {
 		return 0, errors.New("chain: wallet not initialized")

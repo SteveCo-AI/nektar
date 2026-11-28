@@ -314,7 +314,8 @@ func StartSubscriber(parentCtx context.Context, cfg SubscriberConfig) (*Subscrib
 	if dlListen == "" {
 		dlListen = "127.0.0.1:0"
 	}
-	tcpLn, err := net.Listen("tcp", dlListen)
+	var lc net.ListenConfig
+	tcpLn, err := lc.Listen(parentCtx, "tcp", dlListen)
 	if err != nil {
 		return nil, fmt.Errorf("fabric: listen delivery TCP %s: %w", dlListen, err)
 	}

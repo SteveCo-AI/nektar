@@ -73,19 +73,20 @@ func (m BboxMessage) Signable() BboxSignablePayload {
 
 // PruneBbox deletes old bbox relay envelopes and enforces a hard row cap to bound storage.
 func (s *Store) PruneBbox(cutoffMs int64, maxRows int) (int64, error) {
+	ctx := context.Background()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var total int64
 	if cutoffMs > 0 {
-		if res, err := s.sql.Exec(`DELETE FROM hub_bbox WHERE created_at > 0 AND created_at < ?`, cutoffMs); err == nil {
+		if res, err := s.sql.ExecContext(ctx, `DELETE FROM hub_bbox WHERE created_at > 0 AND created_at < ?`, cutoffMs); err == nil {
 			n, _ := res.RowsAffected()
 			total += n
 		}
 	}
 	if maxRows > 0 {
 		var boundarySeq int64
-		if err := s.sql.QueryRow(`SELECT seq FROM hub_bbox ORDER BY seq DESC LIMIT 1 OFFSET ?`, maxRows).Scan(&boundarySeq); err == nil && boundarySeq > 0 {
-			if res, dErr := s.sql.Exec(`DELETE FROM hub_bbox WHERE seq <= ?`, boundarySeq); dErr == nil {
+		if err := s.sql.QueryRowContext(ctx, `SELECT seq FROM hub_bbox ORDER BY seq DESC LIMIT 1 OFFSET ?`, maxRows).Scan(&boundarySeq); err == nil && boundarySeq > 0 {
+			if res, dErr := s.sql.ExecContext(ctx, `DELETE FROM hub_bbox WHERE seq <= ?`, boundarySeq); dErr == nil {
 				n, _ := res.RowsAffected()
 				total += n
 			}
@@ -96,6 +97,11 @@ func (s *Store) PruneBbox(cutoffMs int64, maxRows int) (int64, error) {
 
 // SaveBboxMessage stores a NAT-safe relay envelope for recipientPub.
 func (s *Store) SaveBboxMessage(msg BboxMessage) (int64, error) {
+	return s.SaveBboxMessageCtx(context.Background(), msg)
+}
+
+// SaveBboxMessageCtx stores a NAT-safe relay envelope for recipientPub with ctx.
+func (s *Store) SaveBboxMessageCtx(ctx context.Context, msg BboxMessage) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if msg.Office == "" {
@@ -104,7 +110,7 @@ func (s *Store) SaveBboxMessage(msg BboxMessage) (int64, error) {
 	if msg.CreatedAt == 0 {
 		msg.CreatedAt = time.Now().UnixMilli()
 	}
-	res, err := s.sql.Exec(`
+	res, err := s.sql.ExecContext(ctx, `
 		INSERT INTO hub_bbox (office, recipient_pub, sender_pub, deal_id, kind, body_json, sig, ts, nonce, aud, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.Office, msg.RecipientPub, msg.SenderPub, msg.DealID, msg.Kind, []byte(msg.Body), msg.Sig, msg.TS, msg.Nonce, msg.Aud, msg.CreatedAt)
@@ -116,12 +122,17 @@ func (s *Store) SaveBboxMessage(msg BboxMessage) (int64, error) {
 
 // ListBboxMessages fetches messages addressed to recipientPub with seq > sinceSeq.
 func (s *Store) ListBboxMessages(recipientPub string, sinceSeq int64, limit int) ([]BboxMessage, error) {
+	return s.ListBboxMessagesCtx(context.Background(), recipientPub, sinceSeq, limit)
+}
+
+// ListBboxMessagesCtx fetches messages addressed to recipientPub with seq > sinceSeq with ctx.
+func (s *Store) ListBboxMessagesCtx(ctx context.Context, recipientPub string, sinceSeq int64, limit int) ([]BboxMessage, error) {
 	rdb, release := s.rdb()
 	defer release()
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
-	rows, err := rdb.Query(`
+	rows, err := rdb.QueryContext(ctx, `
 		SELECT seq, office, recipient_pub, sender_pub, deal_id, kind, body_json, COALESCE(sig, ''), COALESCE(ts, 0), COALESCE(nonce, ''), COALESCE(aud, ''), created_at
 		FROM hub_bbox WHERE recipient_pub = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
 		recipientPub, sinceSeq, limit)

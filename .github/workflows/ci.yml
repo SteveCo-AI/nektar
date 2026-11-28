@@ -138,13 +138,13 @@ jobs:
           go test -v ./internal/memory -run 'TestHardeningEncryptedLeaf|TestShardPackRejects'
       - name: Fuzz smoke (3s each)
         run: |
-          go test ./internal/core -fuzz=FuzzParseProvenance -fuzztime=3s
-          go test ./internal/bstack -fuzz=FuzzOpenBboxBody -fuzztime=3s
-          go test ./internal/bstack -fuzz=FuzzDecodeNkt1Payload -fuzztime=3s
-          go test ./internal/contracts -fuzz=FuzzVerifyFragment -fuzztime=3s
-          go test ./internal/memrepo -fuzz=FuzzVerifyCapsuleStream -fuzztime=3s
-          go test ./internal/market -fuzz=FuzzDecodeDealReceiptToken -fuzztime=3s
-          go test ./internal/reputation -fuzz=FuzzDecodeAttestationToken -fuzztime=3s
+          go test ./internal/core -run=^$ -fuzz=FuzzParseProvenance -fuzztime=3s
+          go test ./internal/bstack -run=^$ -fuzz=FuzzOpenBboxBody -fuzztime=3s
+          go test ./internal/bstack -run=^$ -fuzz=FuzzDecodeNkt1Payload -fuzztime=3s
+          go test ./internal/contracts -run=^$ -fuzz=FuzzVerifyFragment -fuzztime=3s
+          go test ./internal/memrepo -run=^$ -fuzz=FuzzVerifyCapsuleStream -fuzztime=3s
+          go test ./internal/market -run=^$ -fuzz=FuzzDecodeDealReceiptToken -fuzztime=3s
+          go test ./internal/reputation -run=^$ -fuzz=FuzzDecodeAttestationToken -fuzztime=3s
       - name: Static crypto pre-scanner & unit tests
         run: |
           node --test .devin/skills/crypto-audit/scripts/crypto-scan.test.mjs

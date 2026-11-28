@@ -69,6 +69,8 @@ func RotatedAnchorState(prev AnchorState, newOwnerPKH []byte) (AnchorState, erro
 // BuildAnchorAppendUnlock constructs the OP_PUSH_TX + ECDSA unlocking script for NektarAnchor.Append()
 // on tx.Inputs[inputIdx], spending prevOut (whose LockingScript must be a spendable NektarAnchor).
 // changePKH must be 20 bytes (zeroed when changeAmount == 0).
+//
+//nolint:revive // exported API signature
 func BuildAnchorAppendUnlock(
 	ctx context.Context,
 	tx *transaction.Transaction,
@@ -141,6 +143,8 @@ func BuildAnchorAppendUnlock(
 
 // BuildAnchorRotateUnlock constructs the OP_PUSH_TX + ECDSA unlocking script for NektarAnchor.Rotate()
 // on tx.Inputs[inputIdx], transferring shard anchor ownership from prevState.OwnerPKH to newOwnerPKH.
+//
+//nolint:revive // exported API signature
 func BuildAnchorRotateUnlock(
 	ctx context.Context,
 	tx *transaction.Transaction,
@@ -237,7 +241,8 @@ func VerifyAnchorUTXOLineage(prevTx, nextTx *transaction.Transaction) error {
 	if prevSt.Shard != nextSt.Shard || prevSt.OwnerPub != nextSt.OwnerPub {
 		return errors.New("contracts: anchor lineage mutated immutable genesis shard/ownerPub")
 	}
-	if nextSt.N == prevSt.N+1 {
+	switch nextSt.N {
+	case prevSt.N + 1:
 		wantRp := core.ChainRpWithTag(prevSt.Tag, prevSt.Rp, nextSt.R, nextSt.Size)
 		if !bytes.Equal(nextSt.Rp, wantRp) {
 			return errors.New("contracts: anchor Append lineage R' mismatch")
@@ -245,13 +250,13 @@ func VerifyAnchorUTXOLineage(prevTx, nextTx *transaction.Transaction) error {
 		if !bytes.Equal(prevSt.OwnerPKH, nextSt.OwnerPKH) {
 			return errors.New("contracts: anchor Append mutated ownerPkh")
 		}
-	} else if nextSt.N == prevSt.N {
+	case prevSt.N:
 		if !bytes.Equal(prevSt.R, nextSt.R) || !bytes.Equal(prevSt.Rp, nextSt.Rp) ||
 			!bytes.Equal(prevSt.StateHash, nextSt.StateHash) || !bytes.Equal(prevSt.MmrRoot, nextSt.MmrRoot) ||
 			prevSt.Size != nextSt.Size {
 			return errors.New("contracts: anchor Rotate mutated R/Rp/StateHash/MmrRoot/size")
 		}
-	} else {
+	default:
 		return fmt.Errorf("contracts: anchor lineage non-monotonic n: prev=%d next=%d", prevSt.N, nextSt.N)
 	}
 	return VerifyInputScriptChronicleConsensus(nextTx, 0, prevTx.Outputs[0])

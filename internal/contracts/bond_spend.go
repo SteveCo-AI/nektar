@@ -15,6 +15,8 @@ import (
 
 // BuildBondCommitTx constructs, signs, and Chronicle-VM-verifies a NektarCheckpointBond.Commit()
 // transaction rolling the SLA deadline forward by EpochLen before Deadline expires.
+//
+//nolint:revive // exported API signature
 func BuildBondCommitTx(
 	ctx context.Context,
 	bondTx *transaction.Transaction,

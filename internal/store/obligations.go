@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"time"
@@ -37,7 +38,7 @@ func upsertObligationTx(tx *sql.Tx, ob ObligationRecord, now int64) error {
 		ob.CreatedAt = now
 	}
 	ob.UpdatedAt = now
-	_, err := tx.Exec(`
+	_, err := tx.ExecContext(context.Background(), `
 		INSERT INTO obligations (
 			id, deal_id, role, kind, counterparty, amount_sats, txid,
 			deadline_unix, deadline_height, status, payload_json, attempts, last_error, created_at, updated_at
@@ -65,7 +66,7 @@ func (d *DB) UpsertObligation(ob ObligationRecord) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	tx, err := d.sql.Begin()
+	tx, err := d.sql.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
 	}
@@ -83,7 +84,7 @@ func (d *DB) FulfillObligation(id string) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	_, err := d.sql.Exec(`UPDATE obligations SET status = 'fulfilled', last_error = '', updated_at = ? WHERE id = ? AND status != 'cancelled'`,
+	_, err := d.sql.ExecContext(context.Background(), `UPDATE obligations SET status = 'fulfilled', last_error = '', updated_at = ? WHERE id = ? AND status != 'cancelled'`,
 		time.Now().Unix(), id)
 	return err
 }
@@ -99,7 +100,7 @@ func (d *DB) UpdateObligationStatus(id, status, lastErr string, incAttempt bool)
 	if incAttempt {
 		inc = 1
 	}
-	_, err := d.sql.Exec(`
+	_, err := d.sql.ExecContext(context.Background(), `
 		UPDATE obligations
 		SET status = ?, attempts = attempts + ?, last_error = ?, updated_at = ?
 		WHERE id = ? AND status NOT IN ('fulfilled', 'cancelled')`,
@@ -112,7 +113,7 @@ func (d *DB) GetObligation(id string) (ObligationRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
 	var ob ObligationRecord
-	err := rdb.QueryRow(`
+	err := rdb.QueryRowContext(context.Background(), `
 		SELECT id, deal_id, role, kind, counterparty, amount_sats, txid,
 		       deadline_unix, deadline_height, status, payload_json, attempts, last_error, created_at, updated_at
 		FROM obligations WHERE id = ?`, id).
@@ -131,12 +132,12 @@ func (d *DB) ListObligations(status string, limit int) ([]ObligationRecord, erro
 	var rows *sql.Rows
 	var err error
 	if status != "" {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT id, deal_id, role, kind, counterparty, amount_sats, txid,
 			       deadline_unix, deadline_height, status, payload_json, attempts, last_error, created_at, updated_at
 			FROM obligations WHERE status = ? ORDER BY deadline_unix ASC, created_at ASC LIMIT ?`, status, limit)
 	} else {
-		rows, err = rdb.Query(`
+		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT id, deal_id, role, kind, counterparty, amount_sats, txid,
 			       deadline_unix, deadline_height, status, payload_json, attempts, last_error, created_at, updated_at
 			FROM obligations ORDER BY updated_at DESC LIMIT ?`, limit)
@@ -161,7 +162,7 @@ func (d *DB) ListObligations(status string, limit int) ([]ObligationRecord, erro
 func (d *DB) CountObligations() (open int, overdue int, err error) {
 	rdb, release := d.rdb()
 	defer release()
-	err = rdb.QueryRow(`
+	err = rdb.QueryRowContext(context.Background(), `
 		SELECT
 			COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'overdue' THEN 1 ELSE 0 END), 0)

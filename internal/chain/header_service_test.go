@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"testing"
 
@@ -86,7 +87,7 @@ func TestSovereignHeaderStoreAndAnchorClient(t *testing.T) {
 	if err != nil || ok {
 		t.Fatalf("IsValidRootForHeight(wrong): got (%v, %v), want (false, nil)", ok, err)
 	}
-	if _, err := anchor.HeaderAt(ctx, 999); err != headers.ErrUnknownHeight {
+	if _, err := anchor.HeaderAt(ctx, 999); !errors.Is(err, headers.ErrUnknownHeight) {
 		t.Fatalf("HeaderAt(999): got %v, want ErrUnknownHeight", err)
 	}
 }

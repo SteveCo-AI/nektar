@@ -115,6 +115,7 @@ func fpDouble(a *fp256) fp256 {
 	return fpAdd(a, a)
 }
 
+//nolint:funlen // constant-time unrolled field arithmetic
 func fpMul(a, b *fp256) fp256 {
 	a0, a1, a2, a3 := a[0], a[1], a[2], a[3]
 	b0, b1, b2, b3 := b[0], b[1], b[2], b[3]
@@ -240,6 +241,7 @@ func fpMul(a, b *fp256) fp256 {
 	}
 }
 
+//nolint:funlen // constant-time unrolled field arithmetic
 func fpSqr(a *fp256) fp256 {
 	a0, a1, a2, a3 := a[0], a[1], a[2], a[3]
 
@@ -272,7 +274,7 @@ func fpSqr(a *fp256) fp256 {
 	t4 = (t4 << 1) | (t3 >> 63)
 	t3 = (t3 << 1) | (t2 >> 63)
 	t2 = (t2 << 1) | (t1 >> 63)
-	t1 = t1 << 1
+	t1 <<= 1
 
 	// Add 4 diagonal squares a[i]*a[i].
 	d0h, t0 := bits.Mul64(a0, a0)

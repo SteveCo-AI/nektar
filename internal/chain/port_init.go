@@ -20,102 +20,115 @@ import (
 )
 
 func (p *Port) initNetwork(cfg Config) error {
+	if p.network == "memory" {
+		p.initMemoryNetwork(cfg)
+		return nil
+	}
+	return p.initLiveNetwork(cfg)
+}
+
+func (p *Port) initMemoryNetwork(cfg Config) {
+	if cfg.SharedMemoryChain != nil {
+		p.tcMu = &cfg.SharedMemoryChain.mu
+		p.testChain = cfg.SharedMemoryChain.chain
+		p.tracker = cfg.SharedMemoryChain
+	} else {
+		tc := testchain.New(1)
+		p.testChain = tc
+		p.tracker = tc
+	}
+	if cfg.TestTracker != nil {
+		p.tracker = cfg.TestTracker
+	}
+}
+
+func (p *Port) initLiveNetwork(cfg Config) error {
 	netName := p.network
+	spec := strings.TrimSpace(cfg.HeaderSource)
+	if spec == "" {
+		spec = DefaultHeaderSources(netName)
+	}
+	chainSpec := strings.TrimSpace(cfg.ChainSpec)
+	if chainSpec == "" {
+		switch netName {
+		case "main":
+			chainSpec = "woc:main"
+		case "testnet":
+			chainSpec = "woc:test"
+		}
+	}
+	settleSpec := NormalizeSettleSpec(cfg.SettleSpec)
+	if settleSpec == "" {
+		settleSpec = DefaultSettleSpec(netName)
+	}
+
+	if cfg.TestTracker != nil {
+		p.tracker = cfg.TestTracker
+	} else {
+		wt, err := NewWitnessedTrackerFromSpec(netName, spec, chainSpec, settleSpec, p.httpClient)
+		if err != nil {
+			return fmt.Errorf("chain: witnessed header tracker: %w", err)
+		}
+		p.witnessed = wt
+		p.tracker = wt
+		wt.OnReorg(p.dispatchReorg)
+	}
+
+	p.initWoCClient(netName, cfg.WoCKey)
+	if chainSpec != "" {
+		src, err := nodeapi.ParseChain(chainSpec, nodeapi.ChainOptions{
+			WoCKey:  cfg.WoCKey,
+			Client:  p.httpClient,
+			Headers: p.tracker,
+		})
+		if err != nil {
+			return fmt.Errorf("chain: chain spec %q: %w", chainSpec, err)
+		}
+		p.nodeChain = src
+	}
+	if settleSpec != "" {
+		bcast, bcastURLs, err := ParseBroadcaster(settleSpec, BroadcasterOptions{
+			APIKey:  cfg.ArcadeKey,
+			RPCUser: cfg.RPCUser,
+			RPCPass: cfg.RPCPass,
+			Client:  p.httpClient,
+		})
+		if err != nil {
+			return fmt.Errorf("chain: settle spec %q: %w", settleSpec, err)
+		}
+		p.broadcaster = bcast
+		p.broadcasterURLs = bcastURLs
+	}
+	return nil
+}
+
+func (p *Port) initWoCClient(netName, wocKey string) {
+	var wocNet string
 	switch netName {
-	case "memory":
-		if cfg.SharedMemoryChain != nil {
-			p.tcMu = &cfg.SharedMemoryChain.mu
-			p.testChain = cfg.SharedMemoryChain.chain
-			p.tracker = cfg.SharedMemoryChain
-		} else {
-			tc := testchain.New(1)
-			p.testChain = tc
-			p.tracker = tc
-		}
-		if cfg.TestTracker != nil {
-			p.tracker = cfg.TestTracker
-		}
-		return nil
+	case "testnet":
+		wocNet = "test"
+	case "main":
+		wocNet = "main"
 	default:
-		spec := strings.TrimSpace(cfg.HeaderSource)
-		if spec == "" {
-			spec = DefaultHeaderSources(netName)
-		}
-		chainSpec := strings.TrimSpace(cfg.ChainSpec)
-		if chainSpec == "" {
-			switch netName {
-			case "main":
-				chainSpec = "woc:main"
-			case "testnet":
-				chainSpec = "woc:test"
-			}
-		}
-		settleSpec := NormalizeSettleSpec(cfg.SettleSpec)
-		if settleSpec == "" {
-			settleSpec = DefaultSettleSpec(netName)
-		}
-
-		if cfg.TestTracker != nil {
-			p.tracker = cfg.TestTracker
-		} else {
-			wt, err := NewWitnessedTrackerFromSpec(netName, spec, chainSpec, settleSpec, p.httpClient)
-			if err != nil {
-				return fmt.Errorf("chain: witnessed header tracker: %w", err)
-			}
-			p.witnessed = wt
-			p.tracker = wt
-			wt.OnReorg(p.dispatchReorg)
-		}
-
-		if netName == "testnet" {
-			if w, wErr := nodeapi.NewWoC("test", cfg.WoCKey); wErr == nil {
-				w.Client = p.httpClient
-				p.woc = w
-			}
-		} else if netName == "main" {
-			if w, wErr := nodeapi.NewWoC("main", cfg.WoCKey); wErr == nil {
-				w.Client = p.httpClient
-				p.woc = w
-			}
-		}
-		if chainSpec != "" {
-			src, err := nodeapi.ParseChain(chainSpec, nodeapi.ChainOptions{
-				WoCKey:  cfg.WoCKey,
-				Client:  p.httpClient,
-				Headers: p.tracker,
-			})
-			if err != nil {
-				return fmt.Errorf("chain: chain spec %q: %w", chainSpec, err)
-			}
-			p.nodeChain = src
-		}
-		if settleSpec != "" {
-			bcast, bcastURLs, err := ParseBroadcaster(settleSpec, BroadcasterOptions{
-				APIKey:  cfg.ArcadeKey,
-				RPCUser: cfg.RPCUser,
-				RPCPass: cfg.RPCPass,
-				Client:  p.httpClient,
-			})
-			if err != nil {
-				return fmt.Errorf("chain: settle spec %q: %w", settleSpec, err)
-			}
-			p.broadcaster = bcast
-			p.broadcasterURLs = bcastURLs
-		}
-		return nil
+		return
+	}
+	if w, wErr := nodeapi.NewWoC(wocNet, wocKey); wErr == nil {
+		w.Client = p.httpClient
+		p.woc = w
 	}
 }
 
 func (p *Port) initFeeSource(cfg Config) {
 	// Build fee policy: live BSV Broadcaster /policy (cached 5m, clamped [100, 500] sat/kB) or static fallback/override.
 	baseFees := nwallet.DefaultNetworkFees
-	if cfg.FeeRateSatPerKB > 0 {
+	switch {
+	case cfg.FeeRateSatPerKB > 0:
 		baseFees.Rate = mint.Rate{Sats: cfg.FeeRateSatPerKB, Bytes: 1000}
 		if baseFees.Rate.Cmp(baseFees.MaxRate) > 0 {
 			baseFees.MaxRate = baseFees.Rate
 		}
 		p.feeSource = feepolicy.Static(baseFees)
-	} else if len(p.broadcasterURLs) > 0 {
+	case len(p.broadcasterURLs) > 0:
 		p.feeSource = &feepolicy.ARC{
 			URLs: p.broadcasterURLs,
 			Key:  cfg.ArcadeKey,
@@ -123,7 +136,7 @@ func (p *Port) initFeeSource(cfg Config) {
 			Min:  mint.Rate{Sats: 100, Bytes: 1000},
 			Max:  mint.Rate{Sats: 500, Bytes: 1000},
 		}
-	} else {
+	default:
 		p.feeSource = feepolicy.Static(baseFees)
 	}
 }
@@ -178,7 +191,7 @@ func (p *Port) openClientWallet(ctx context.Context, cfg Config, dir string, sti
 	return nil
 }
 
-func (p *Port) openEmbeddedWallet(cfg Config, dir, walletDir string) error {
+func (p *Port) openEmbeddedWallet(ctx context.Context, cfg Config, dir, walletDir string) error {
 	prof := nwallet.FuelProfileByName(cfg.WalletProfile)
 	wCfg := nwallet.Config{
 		Dir:           walletDir,
@@ -234,7 +247,7 @@ func (p *Port) openEmbeddedWallet(cfg Config, dir, walletDir string) error {
 			return mp, h, ok, nil
 		}
 	}
-	eng, err := nwallet.Open(wCfg)
+	eng, err := nwallet.OpenContext(ctx, wCfg)
 	if err != nil {
 		return fmt.Errorf("chain: open embedded wallet engine: %w", err)
 	}
@@ -247,7 +260,7 @@ func (p *Port) openEmbeddedWallet(cfg Config, dir, walletDir string) error {
 
 // seedTestChainCoins mines mature coinbases to the embedded wallet's funding address
 // and reconciles wallet.sqlite against the fresh ephemeral testchain.
-func (p *Port) seedTestChainCoins(_ context.Context) error {
+func (p *Port) seedTestChainCoins(ctx context.Context) error {
 	if p.testChain == nil || p.engine == nil {
 		return nil
 	}
@@ -287,22 +300,26 @@ func (p *Port) seedTestChainCoins(_ context.Context) error {
 	p.tcMu.Unlock()
 
 	// Prune outputs from previous ephemeral testchain sessions on the same DataDir (unlocked so tracker re-entry never deadlocks).
-	if err := p.engine.PruneUnrecognizedTxs(context.Background(), func(txid string) bool {
+	if err := p.engine.PruneUnrecognizedTxs(ctx, func(txid string) bool {
 		return known[txid]
 	}); err != nil {
 		return err
 	}
 	for _, cb := range toSeed {
-		if err := p.engine.SeedCoinbaseOutput(cb.tx, 0, cb.mp, cb.h); err != nil {
+		if err := p.engine.SeedCoinbaseOutputCtx(ctx, cb.tx, 0, cb.mp); err != nil {
 			return err
 		}
 	}
 
 	// Absorb seeded static coinbases into go-wallet-toolbox's native BRC-29 default basket in 1 tx.
-	if _, err := p.engine.AbsorbFundingBasket(context.Background()); err != nil {
+	if _, err := p.engine.AbsorbFundingBasket(ctx); err != nil {
 		return err
 	}
-	if p.BalanceSats() == 0 {
+	bal, err := p.BalanceChecked(ctx)
+	if err != nil {
+		return err
+	}
+	if bal == 0 {
 		return errors.New("testchain seeded zero mature coinbase outputs")
 	}
 	return nil

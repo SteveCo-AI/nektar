@@ -34,6 +34,51 @@ type SubsetDisclosureProof struct {
 	UpperSiblings map[string]string  `json:"upperSiblings,omitempty"` // "level:pos" -> 32B hex sibling
 }
 
+func dedupeSortedIndices(indices []int, leafCount int) ([]int, error) {
+	seen := make(map[int]bool, len(indices))
+	uniq := make([]int, 0, len(indices))
+	for _, idx := range indices {
+		if idx < 0 || idx >= leafCount {
+			return nil, fmt.Errorf("%w: %d", core.ErrIndexOutRange, idx)
+		}
+		if !seen[idx] {
+			seen[idx] = true
+			uniq = append(uniq, idx)
+		}
+	}
+	sort.Ints(uniq)
+	return uniq, nil
+}
+
+func merkleSiblingPos(pos, levelLen int) int {
+	if pos%2 != 0 {
+		return pos - 1
+	}
+	if pos+1 < levelLen {
+		return pos + 1
+	}
+	return pos
+}
+
+func buildUpperMultiproof(tree *core.MerkleTree, activeShardIdx map[int]bool, shardLevel, totalHeight int) map[string]string {
+	upperSiblings := make(map[string]string)
+	curPresent := activeShardIdx
+	for lvl := shardLevel; lvl < totalHeight; lvl++ {
+		nodes := tree.Levels[lvl]
+		nextPresent := make(map[int]bool)
+		for pos := range curPresent {
+			sibPos := merkleSiblingPos(pos, len(nodes))
+			// Only emit sibling if it is not already derivable from another disclosed shard!
+			if !curPresent[sibPos] && sibPos != pos {
+				upperSiblings[fmt.Sprintf("%d:%d", lvl, sibPos)] = hex.EncodeToString(nodes[sibPos])
+			}
+			nextPresent[pos/2] = true
+		}
+		curPresent = nextPresent
+	}
+	return upperSiblings
+}
+
 // BuildSubsetProof constructs a proof-sharded subset disclosure proof for indices in a batch tree.
 func BuildSubsetProof(leaves [][]byte, indices []int) (*SubsetDisclosureProof, error) {
 	if len(leaves) == 0 {
@@ -47,23 +92,12 @@ func BuildSubsetProof(leaves [][]byte, indices []int) (*SubsetDisclosureProof, e
 		return nil, err
 	}
 	totalHeight := len(tree.Levels) - 1
-	shardLevel := ProofShardLevel
-	if totalHeight < shardLevel {
-		shardLevel = totalHeight
-	}
+	shardLevel := min(ProofShardLevel, totalHeight)
 
-	seen := make(map[int]bool, len(indices))
-	uniq := make([]int, 0, len(indices))
-	for _, idx := range indices {
-		if idx < 0 || idx >= len(leaves) {
-			return nil, fmt.Errorf("%w: %d", core.ErrIndexOutRange, idx)
-		}
-		if !seen[idx] {
-			seen[idx] = true
-			uniq = append(uniq, idx)
-		}
+	uniq, err := dedupeSortedIndices(indices, len(leaves))
+	if err != nil {
+		return nil, err
 	}
-	sort.Ints(uniq)
 
 	disclosed := make([]ShardedLeafProof, 0, len(uniq))
 	activeShardIdx := make(map[int]bool)
@@ -72,17 +106,8 @@ func BuildSubsetProof(leaves [][]byte, indices []int) (*SubsetDisclosureProof, e
 		pos := idx
 		for lvl := 0; lvl < shardLevel; lvl++ {
 			nodes := tree.Levels[lvl]
-			var sib []byte
-			if pos%2 == 0 {
-				if pos+1 < len(nodes) {
-					sib = nodes[pos+1]
-				} else {
-					sib = nodes[pos]
-				}
-			} else {
-				sib = nodes[pos-1]
-			}
-			sub = append(sub, hex.EncodeToString(sib))
+			sibPos := merkleSiblingPos(pos, len(nodes))
+			sub = append(sub, hex.EncodeToString(nodes[sibPos]))
 			pos /= 2
 		}
 		activeShardIdx[pos] = true
@@ -95,30 +120,7 @@ func BuildSubsetProof(leaves [][]byte, indices []int) (*SubsetDisclosureProof, e
 	}
 
 	// Build ONE deduplicated upper multiproof from shardLevel -> totalHeight.
-	upperSiblings := make(map[string]string)
-	curPresent := activeShardIdx
-	for lvl := shardLevel; lvl < totalHeight; lvl++ {
-		nodes := tree.Levels[lvl]
-		nextPresent := make(map[int]bool)
-		for pos := range curPresent {
-			var sibPos int
-			if pos%2 == 0 {
-				if pos+1 < len(nodes) {
-					sibPos = pos + 1
-				} else {
-					sibPos = pos
-				}
-			} else {
-				sibPos = pos - 1
-			}
-			// Only emit sibling if it is not already derivable from another disclosed shard!
-			if !curPresent[sibPos] && sibPos != pos {
-				upperSiblings[fmt.Sprintf("%d:%d", lvl, sibPos)] = hex.EncodeToString(nodes[sibPos])
-			}
-			nextPresent[pos/2] = true
-		}
-		curPresent = nextPresent
-	}
+	upperSiblings := buildUpperMultiproof(tree, activeShardIdx, shardLevel, totalHeight)
 
 	return &SubsetDisclosureProof{
 		Version:       2,
@@ -128,6 +130,99 @@ func BuildSubsetProof(leaves [][]byte, indices []int) (*SubsetDisclosureProof, e
 		Leaves:        disclosed,
 		UpperSiblings: upperSiblings,
 	}, nil
+}
+
+func foldLeafToShardRoot(lp ShardedLeafProof, expectedBatchSize, wantShardLevel int) ([]byte, int, error) {
+	if len(lp.SubPath) != wantShardLevel {
+		return nil, 0, fmt.Errorf("memrepo: leaf %d subPath len %d != %d", lp.Index, len(lp.SubPath), wantShardLevel)
+	}
+	cur, err := hex.DecodeString(lp.Leaf)
+	if err != nil || len(cur) != 32 {
+		return nil, 0, fmt.Errorf("memrepo: invalid leaf hex at index %d", lp.Index)
+	}
+	pos := lp.Index
+	lvlWidth := expectedBatchSize
+	for _, sh := range lp.SubPath {
+		sib, sErr := hex.DecodeString(sh)
+		if sErr != nil || len(sib) != 32 {
+			return nil, 0, fmt.Errorf("memrepo: invalid subpath sibling at index %d", lp.Index)
+		}
+		if pos&1 == 0 {
+			if pos+1 >= lvlWidth && !core.EqualBytes(sib, cur) {
+				return nil, 0, fmt.Errorf("memrepo: odd boundary self-pairing violation at index %d", lp.Index)
+			}
+			cur = core.HashNode(cur, sib)
+		} else {
+			cur = core.HashNode(sib, cur)
+		}
+		pos >>= 1
+		lvlWidth = (lvlWidth + 1) / 2
+	}
+	if pos != lp.ShardIdx {
+		return nil, 0, fmt.Errorf("memrepo: leaf %d shardIdx %d != computed %d", lp.Index, lp.ShardIdx, pos)
+	}
+	return cur, pos, nil
+}
+
+func verifySubsetShardRoots(leaves []ShardedLeafProof, expectedBatchSize, wantShardLevel int) (map[int][]byte, error) {
+	shardRoots := make(map[int][]byte)
+	prevIdx := -1
+	for _, lp := range leaves {
+		if lp.Index <= prevIdx || lp.Index >= expectedBatchSize {
+			return nil, errors.New("memrepo: subset leaves must be strictly increasing within [0, batchSize)")
+		}
+		prevIdx = lp.Index
+		cur, pos, err := foldLeafToShardRoot(lp, expectedBatchSize, wantShardLevel)
+		if err != nil {
+			return nil, err
+		}
+		if existing, ok := shardRoots[pos]; ok {
+			if !core.EqualBytes(existing, cur) {
+				return nil, fmt.Errorf("memrepo: inconsistent shard root for shard %d", pos)
+			}
+		} else {
+			shardRoots[pos] = cur
+		}
+	}
+	return shardRoots, nil
+}
+
+func foldUpperMultiproof(curNodes map[int][]byte, upperSiblings map[string]string, expectedBatchSize, wantShardLevel, totalHeight int) (map[int][]byte, error) {
+	levelWidth := (expectedBatchSize + (1 << wantShardLevel) - 1) >> wantShardLevel
+	for lvl := wantShardLevel; lvl < totalHeight; lvl++ {
+		nextNodes := make(map[int][]byte)
+		positions := make([]int, 0, len(curNodes))
+		for p := range curNodes {
+			positions = append(positions, p)
+		}
+		sort.Ints(positions)
+		for _, pos := range positions {
+			parentPos := pos >> 1
+			if _, done := nextNodes[parentPos]; done {
+				continue
+			}
+			leftPos := parentPos << 1
+			rightPos := leftPos + 1
+			if rightPos >= levelWidth {
+				rightPos = leftPos // Bitcoin odd-self-pairing at right boundary
+			}
+			leftHash, err := resolveUpperNode(curNodes, upperSiblings, lvl, leftPos)
+			if err != nil {
+				return nil, err
+			}
+			rightHash := leftHash
+			if rightPos != leftPos {
+				rightHash, err = resolveUpperNode(curNodes, upperSiblings, lvl, rightPos)
+				if err != nil {
+					return nil, err
+				}
+			}
+			nextNodes[parentPos] = core.HashNode(leftHash, rightHash)
+		}
+		curNodes = nextNodes
+		levelWidth = (levelWidth + 1) / 2
+	}
+	return curNodes, nil
 }
 
 // VerifySubsetProof verifies a proof-sharded SubsetDisclosureProof offline against expectedRootHex
@@ -154,98 +249,22 @@ func VerifySubsetProof(expectedRootHex string, expectedBatchSize int, proof *Sub
 	if totalHeight > core.MaxMerkleProofDepth {
 		return core.ErrProofDepthExceed
 	}
-	wantShardLevel := ProofShardLevel
-	if totalHeight < wantShardLevel {
-		wantShardLevel = totalHeight
-	}
+	wantShardLevel := min(ProofShardLevel, totalHeight)
 	if proof.ShardLevel != wantShardLevel {
 		return fmt.Errorf("memrepo: shardLevel %d != expected %d", proof.ShardLevel, wantShardLevel)
 	}
 
 	// 1. Fold each disclosed leaf up to its level-6 shard root, enforcing Bitcoin odd-self-pairing
 	//    at right boundaries (CVE-2012-2459) and shard-root consistency.
-	shardRoots := make(map[int][]byte)
-	prevIdx := -1
-	for _, lp := range proof.Leaves {
-		if lp.Index <= prevIdx || lp.Index >= expectedBatchSize {
-			return errors.New("memrepo: subset leaves must be strictly increasing within [0, batchSize)")
-		}
-		prevIdx = lp.Index
-		if len(lp.SubPath) != wantShardLevel {
-			return fmt.Errorf("memrepo: leaf %d subPath len %d != %d", lp.Index, len(lp.SubPath), wantShardLevel)
-		}
-		cur, err := hex.DecodeString(lp.Leaf)
-		if err != nil || len(cur) != 32 {
-			return fmt.Errorf("memrepo: invalid leaf hex at index %d", lp.Index)
-		}
-		pos := lp.Index
-		lvlWidth := expectedBatchSize
-		for _, sh := range lp.SubPath {
-			sib, err := hex.DecodeString(sh)
-			if err != nil || len(sib) != 32 {
-				return fmt.Errorf("memrepo: invalid subpath sibling at index %d", lp.Index)
-			}
-			if pos&1 == 0 {
-				if pos+1 >= lvlWidth && !core.EqualBytes(sib, cur) {
-					return fmt.Errorf("memrepo: odd boundary self-pairing violation at index %d", lp.Index)
-				}
-				cur = core.HashNode(cur, sib)
-			} else {
-				cur = core.HashNode(sib, cur)
-			}
-			pos >>= 1
-			lvlWidth = (lvlWidth + 1) / 2
-		}
-		if pos != lp.ShardIdx {
-			return fmt.Errorf("memrepo: leaf %d shardIdx %d != computed %d", lp.Index, lp.ShardIdx, pos)
-		}
-		if existing, ok := shardRoots[pos]; ok {
-			if !core.EqualBytes(existing, cur) {
-				return fmt.Errorf("memrepo: inconsistent shard root for shard %d", pos)
-			}
-		} else {
-			shardRoots[pos] = cur
-		}
+	shardRoots, err := verifySubsetShardRoots(proof.Leaves, expectedBatchSize, wantShardLevel)
+	if err != nil {
+		return err
 	}
 
 	// 2. Fold deduplicated shard roots up to totalHeight using UpperSiblings (handling Bitcoin odd-self-pairing!).
-	curNodes := shardRoots
-	levelWidth := (expectedBatchSize + (1 << wantShardLevel) - 1) >> wantShardLevel
-	for lvl := wantShardLevel; lvl < totalHeight; lvl++ {
-		nextNodes := make(map[int][]byte)
-		// Process positions in deterministic order.
-		positions := make([]int, 0, len(curNodes))
-		for p := range curNodes {
-			positions = append(positions, p)
-		}
-		sort.Ints(positions)
-		for _, pos := range positions {
-			parentPos := pos >> 1
-			if _, done := nextNodes[parentPos]; done {
-				continue
-			}
-			leftPos := parentPos << 1
-			rightPos := leftPos + 1
-			if rightPos >= levelWidth {
-				rightPos = leftPos // Bitcoin odd-self-pairing at right boundary
-			}
-			leftHash, err := resolveUpperNode(curNodes, proof.UpperSiblings, lvl, leftPos)
-			if err != nil {
-				return err
-			}
-			var rightHash []byte
-			if rightPos == leftPos {
-				rightHash = leftHash
-			} else {
-				rightHash, err = resolveUpperNode(curNodes, proof.UpperSiblings, lvl, rightPos)
-				if err != nil {
-					return err
-				}
-			}
-			nextNodes[parentPos] = core.HashNode(leftHash, rightHash)
-		}
-		curNodes = nextNodes
-		levelWidth = (levelWidth + 1) / 2
+	curNodes, err := foldUpperMultiproof(shardRoots, proof.UpperSiblings, expectedBatchSize, wantShardLevel, totalHeight)
+	if err != nil {
+		return err
 	}
 
 	gotRoot, ok := curNodes[0]

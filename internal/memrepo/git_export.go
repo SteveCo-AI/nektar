@@ -104,6 +104,80 @@ type GitExportResult struct {
 	FileCount   int    `json:"fileCount"`
 }
 
+func buildGitCommitFiles(cap *MemoryCapsule, branch string, c CommitObject, objects bstack.ObjectStore) map[string][]byte {
+	entries, _ := FlattenTreeFromMap(c.TreeHash, cap.Trees)
+	files := make(map[string][]byte, len(entries)+2)
+	var indexLines []string
+	indexLines = append(indexLines, fmt.Sprintf("# %s (%s)\n", cap.Repo, branch))
+	indexLines = append(indexLines, fmt.Sprintf("- **Nektar Commit:** `%s`\n", c.CommitHash))
+	if cap.GenesisShardID != "" {
+		indexLines = append(indexLines, fmt.Sprintf("- **On-Chain Repo Genesis ID:** `%s`\n", cap.GenesisShardID))
+	}
+	if c.AnchorTxID != "" {
+		indexLines = append(indexLines, fmt.Sprintf("- **BSV NektarAnchor UTXO:** `%s:0` (batch `n=%d`)\n", c.AnchorTxID, c.AnchorN))
+	}
+	indexLines = append(indexLines, "\n## Files & Memory Facts\n")
+
+	for _, e := range entries {
+		b, ok := cap.Blobs[e.BlobHash]
+		if ok && b.Forgotten {
+			continue
+		}
+		var data []byte
+		if ok {
+			data = ResolveBlobBytes(b, objects)
+		}
+		files[e.Path] = data
+		indexLines = append(indexLines, fmt.Sprintf("- `%s` (%s, %d bytes)\n", e.Path, e.MediaType, e.Size))
+	}
+	// Auto-generate Letta-style progressive-disclosure MEMORY.md index unless user committed one.
+	if _, hasMem := files["MEMORY.md"]; !hasMem {
+		files["MEMORY.md"] = []byte(strings.Join(indexLines, ""))
+	}
+	// Write cryptographic BSV lineage metadata inside .nektar/lineage.json.
+	lineageRaw, _ := json.MarshalIndent(buildLineageSummary(cap, c), "", "  ")
+	files[".nektar/lineage.json"] = lineageRaw
+	return files
+}
+
+func formatGitCommitBody(rootTreeOID string, c CommitObject, gitCommitByNektar map[string]string) []byte {
+	var commitBody bytes.Buffer
+	fmt.Fprintf(&commitBody, "tree %s\n", rootTreeOID)
+	for _, p := range c.Parents {
+		if pOID, ok := gitCommitByNektar[p.CommitHash]; ok {
+			fmt.Fprintf(&commitBody, "parent %s\n", pOID)
+		}
+	}
+	if c.GitMeta != nil && (c.GitMeta.AuthorName != "" || c.GitMeta.RawMessage != "") {
+		fmt.Fprintf(&commitBody, "author %s <%s> %d %s\n", c.GitMeta.AuthorName, c.GitMeta.AuthorEmail, c.GitMeta.AuthorWhen, formatGitTZ(c.GitMeta.AuthorOffsetSec))
+		fmt.Fprintf(&commitBody, "committer %s <%s> %d %s\n\n", c.GitMeta.CommitterName, c.GitMeta.CommitterEmail, c.GitMeta.CommitterWhen, formatGitTZ(c.GitMeta.CommitterOffsetSec))
+		commitBody.WriteString(c.GitMeta.RawMessage)
+		return commitBody.Bytes()
+	}
+	authorName := "nektar-agent"
+	if len(c.AuthorPub) >= 12 {
+		authorName = "nektar-" + c.AuthorPub[:12]
+	}
+	ts := c.Timestamp
+	if ts <= 0 {
+		ts = 1
+	}
+	fmt.Fprintf(&commitBody, "author %s <%s@nektar.local> %d +0000\n", authorName, authorName, ts)
+	fmt.Fprintf(&commitBody, "committer %s <%s@nektar.local> %d +0000\n\n", authorName, authorName, ts)
+	msg := strings.TrimSpace(c.Message)
+	if msg == "" {
+		msg = fmt.Sprintf("Commit %s", c.CommitHash[:min(12, len(c.CommitHash))])
+	}
+	commitBody.WriteString(msg)
+	commitBody.WriteString("\n\n")
+	fmt.Fprintf(&commitBody, "Nektar-Commit: %s\n", c.CommitHash)
+	fmt.Fprintf(&commitBody, "Nektar-MPE-Root: %s\n", c.MPERoot)
+	if c.ModelID != "" {
+		fmt.Fprintf(&commitBody, "Model-Identity: %s\n", c.ModelID)
+	}
+	return commitBody.Bytes()
+}
+
 // ExportGitWorkspace materializes a MemoryCapsule into a real, standard `.git` repository +
 // working tree on disk (pure Go, zero external `git` CLI required!).
 // Humans and AI coding agents (Claude Code, Codex, Cursor) can run `git log`, `git show`,
@@ -152,79 +226,13 @@ func ExportGitWorkspace(dir string, cap *MemoryCapsule, objects bstack.ObjectSto
 	var headFiles map[string][]byte
 
 	for _, c := range cap.Commits {
-		entries, _ := FlattenTreeFromMap(c.TreeHash, cap.Trees)
-		files := make(map[string][]byte, len(entries)+2)
-		var indexLines []string
-		indexLines = append(indexLines, fmt.Sprintf("# %s (%s)\n", cap.Repo, branch))
-		indexLines = append(indexLines, fmt.Sprintf("- **Nektar Commit:** `%s`\n", c.CommitHash))
-		if cap.GenesisShardID != "" {
-			indexLines = append(indexLines, fmt.Sprintf("- **On-Chain Repo Genesis ID:** `%s`\n", cap.GenesisShardID))
-		}
-		if c.AnchorTxID != "" {
-			indexLines = append(indexLines, fmt.Sprintf("- **BSV NektarAnchor UTXO:** `%s:0` (batch `n=%d`)\n", c.AnchorTxID, c.AnchorN))
-		}
-		indexLines = append(indexLines, "\n## Files & Memory Facts\n")
-
-		for _, e := range entries {
-			b, ok := cap.Blobs[e.BlobHash]
-			if ok && b.Forgotten {
-				continue
-			}
-			var data []byte
-			if ok {
-				data = resolveBlobBytes(b)
-			}
-			files[e.Path] = data
-			indexLines = append(indexLines, fmt.Sprintf("- `%s` (%s, %d bytes)\n", e.Path, e.MediaType, e.Size))
-		}
-		// Auto-generate Letta-style progressive-disclosure MEMORY.md index unless user committed one.
-		if _, hasMem := files["MEMORY.md"]; !hasMem {
-			files["MEMORY.md"] = []byte(strings.Join(indexLines, ""))
-		}
-		// Write cryptographic BSV lineage metadata inside .nektar/lineage.json.
-		lineageRaw, _ := json.MarshalIndent(buildLineageSummary(cap, c), "", "  ")
-		files[".nektar/lineage.json"] = lineageRaw
-
+		files := buildGitCommitFiles(cap, branch, c, objects)
 		rootTreeOID, err := writeGitTreeRecursive(gitDir, files)
 		if err != nil {
 			return nil, err
 		}
-		var commitBody bytes.Buffer
-		fmt.Fprintf(&commitBody, "tree %s\n", rootTreeOID)
-		for _, p := range c.Parents {
-			if pOID, ok := gitCommitByNektar[p.CommitHash]; ok {
-				fmt.Fprintf(&commitBody, "parent %s\n", pOID)
-			}
-		}
-		if c.GitMeta != nil && (c.GitMeta.AuthorName != "" || c.GitMeta.RawMessage != "") {
-			fmt.Fprintf(&commitBody, "author %s <%s> %d %s\n", c.GitMeta.AuthorName, c.GitMeta.AuthorEmail, c.GitMeta.AuthorWhen, formatGitTZ(c.GitMeta.AuthorOffsetSec))
-			fmt.Fprintf(&commitBody, "committer %s <%s> %d %s\n\n", c.GitMeta.CommitterName, c.GitMeta.CommitterEmail, c.GitMeta.CommitterWhen, formatGitTZ(c.GitMeta.CommitterOffsetSec))
-			commitBody.WriteString(c.GitMeta.RawMessage)
-		} else {
-			authorName := "nektar-agent"
-			if len(c.AuthorPub) >= 12 {
-				authorName = "nektar-" + c.AuthorPub[:12]
-			}
-			ts := c.Timestamp
-			if ts <= 0 {
-				ts = 1
-			}
-			fmt.Fprintf(&commitBody, "author %s <%s@nektar.local> %d +0000\n", authorName, authorName, ts)
-			fmt.Fprintf(&commitBody, "committer %s <%s@nektar.local> %d +0000\n\n", authorName, authorName, ts)
-			msg := strings.TrimSpace(c.Message)
-			if msg == "" {
-				msg = fmt.Sprintf("Commit %s", c.CommitHash[:min(12, len(c.CommitHash))])
-			}
-			commitBody.WriteString(msg)
-			commitBody.WriteString("\n\n")
-			fmt.Fprintf(&commitBody, "Nektar-Commit: %s\n", c.CommitHash)
-			fmt.Fprintf(&commitBody, "Nektar-MPE-Root: %s\n", c.MPERoot)
-			if c.ModelID != "" {
-				fmt.Fprintf(&commitBody, "Model-Identity: %s\n", c.ModelID)
-			}
-		}
-
-		gitOID, err := writeGitLooseObject(gitDir, "commit", commitBody.Bytes())
+		commitBody := formatGitCommitBody(rootTreeOID, c, gitCommitByNektar)
+		gitOID, err := writeGitLooseObject(gitDir, "commit", commitBody)
 		if err != nil {
 			return nil, err
 		}

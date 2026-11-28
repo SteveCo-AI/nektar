@@ -560,7 +560,13 @@ func (s *Service) ImportCapsuleStream(ctx context.Context, r io.Reader, targetRe
 	if err != nil {
 		return nil, err
 	}
-	return s.importDecodedCapsule(ctx, capObj, nil, targetRepo, targetBranch, mergeIntoMain, principal)
+	return s.importDecodedCapsule(ctx, importCapsuleReq{
+		capObj:        capObj,
+		targetRepo:    targetRepo,
+		targetBranch:  targetBranch,
+		mergeIntoMain: mergeIntoMain,
+		principal:     principal,
+	})
 }
 
 // ImportVerifiedCapsule imports an ALREADY-decoded and ALREADY-verified *memrepo.MemoryCapsule into
@@ -579,7 +585,14 @@ func (s *Service) ImportVerifiedCapsule(
 	if capObj == nil {
 		return nil, errors.New("memory: nil decoded capsule")
 	}
-	return s.importDecodedCapsule(ctx, capObj, preVer, targetRepo, targetBranch, mergeIntoMain, principal)
+	return s.importDecodedCapsule(ctx, importCapsuleReq{
+		capObj:        capObj,
+		preVer:        preVer,
+		targetRepo:    targetRepo,
+		targetBranch:  targetBranch,
+		mergeIntoMain: mergeIntoMain,
+		principal:     principal,
+	})
 }
 
 // ImportCapsuleAuthorized enforces Cedar write policy, verifies the capsule, and persists all
@@ -915,29 +928,33 @@ func (s *Service) resolveCapsuleImportShards(targetRepo, dstBranch string, merge
 	return isForeign, anchorTargetShard, importBranch
 }
 
-func (s *Service) importDecodedCapsule(
-	ctx context.Context,
-	cap *memrepo.MemoryCapsule,
-	preVer *memrepo.CapsuleVerifyReport,
-	targetRepo, targetBranch string,
-	mergeIntoMain bool,
-	principal *policy.Principal,
-) (*CapsuleImportResult, error) {
+type importCapsuleReq struct {
+	capObj        *memrepo.MemoryCapsule
+	preVer        *memrepo.CapsuleVerifyReport
+	targetRepo    string
+	targetBranch  string
+	mergeIntoMain bool
+	principal     *policy.Principal
+}
+
+func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq) (*CapsuleImportResult, error) {
+	cap := req.capObj
+	targetRepo := req.targetRepo
 	if strings.TrimSpace(targetRepo) == "" {
 		targetRepo = cap.Repo
 	}
 	if err := ValidateShardName(targetRepo, false); err != nil {
 		return nil, err
 	}
-	dstBranch, err := memrepo.NormalizeBranch(targetBranch)
+	dstBranch, err := memrepo.NormalizeBranch(req.targetBranch)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.authorizeRepoWrite(targetRepo, targetRepo+"#import", "capsule-import", principal); err != nil {
+	if err := s.authorizeRepoWrite(targetRepo, targetRepo+"#import", "capsule-import", req.principal); err != nil {
 		return nil, err
 	}
 
-	ver, failRes, err := s.verifyCapsuleForImport(ctx, cap, preVer, targetRepo, dstBranch, mergeIntoMain)
+	ver, failRes, err := s.verifyCapsuleForImport(ctx, cap, req.preVer, targetRepo, dstBranch, req.mergeIntoMain)
 	if err != nil {
 		return failRes, err
 	}
@@ -945,7 +962,7 @@ func (s *Service) importDecodedCapsule(
 	unlock := s.lockShard(targetRepo)
 	defer unlock()
 
-	isForeignImport, anchorTargetShard, importBranch := s.resolveCapsuleImportShards(targetRepo, dstBranch, mergeIntoMain, cap)
+	isForeignImport, anchorTargetShard, importBranch := s.resolveCapsuleImportShards(targetRepo, dstBranch, req.mergeIntoMain, cap)
 	if err := s.checkCapsuleAnchorConflicts(targetRepo, anchorTargetShard, cap); err != nil {
 		return nil, err
 	}
@@ -957,7 +974,7 @@ func (s *Service) importDecodedCapsule(
 	}
 
 	var mergePlan *preparedCapsuleMerge
-	if mergeIntoMain && lastHead.CommitHash != "" {
+	if req.mergeIntoMain && lastHead.CommitHash != "" {
 		mergePlan, err = s.prepareCapsuleMerge(ctx, targetRepo, dstBranch, cap, lastHead)
 		if err != nil {
 			return nil, err

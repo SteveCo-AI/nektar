@@ -651,6 +651,24 @@ func (s *Service) buildRememberCommitBlobs(relPath string, p rememberTxParams) (
 	return blobObj, extraBlobs, msg, nil
 }
 
+func persistRememberSystemShardTx(rtx *store.RepoTx, p rememberTxParams) (rememberTxOutcome, error) {
+	rec := p.rec
+	leaf := core.ComputeLeaf(core.Fragment{
+		Data:          p.data,
+		Provenance:    p.prov,
+		HDP:           p.hdp,
+		Ciphertext:    rec.Ciphertext,
+		Path:          p.normPath,
+		MediaType:     p.mediaType,
+		ChirpURL:      rec.ChirpURL,
+		ContentSHA256: p.contentSHA,
+		MPERoot:       p.mpeRootBytes,
+	})
+	rec.Leaf = core.ToHex(leaf)
+	stored, dedup, aErr := rtx.AppendFragment(rec)
+	return rememberTxOutcome{stored: stored, dedup: dedup, finalPath: stored.Path}, aErr
+}
+
 func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p rememberTxParams) (rememberTxOutcome, error) {
 	if existing, gErr := rtx.GetFragmentByHDP(p.in.Shard, p.hdpHex); gErr == nil {
 		return rememberTxOutcome{
@@ -662,6 +680,9 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 		}, nil
 	} else if !errors.Is(gErr, sql.ErrNoRows) {
 		return rememberTxOutcome{}, gErr
+	}
+	if IsSystemShard(p.in.Shard) {
+		return persistRememberSystemShardTx(rtx, p)
 	}
 
 	nextSeq, sErr := rtx.NextFragmentSeq(p.in.Shard)
@@ -677,24 +698,6 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 		prevQBytes = qb
 	}
 
-	rec := p.rec
-	if IsSystemShard(p.in.Shard) {
-		leaf := core.ComputeLeaf(core.Fragment{
-			Data:          p.data,
-			Provenance:    p.prov,
-			HDP:           p.hdp,
-			Ciphertext:    rec.Ciphertext,
-			Path:          p.normPath,
-			MediaType:     p.mediaType,
-			ChirpURL:      rec.ChirpURL,
-			ContentSHA256: p.contentSHA,
-			MPERoot:       p.mpeRootBytes,
-		})
-		rec.Leaf = core.ToHex(leaf)
-		stored, dedup, aErr := rtx.AppendFragment(rec)
-		return rememberTxOutcome{stored: stored, dedup: dedup, finalPath: stored.Path}, aErr
-	}
-
 	relPath := p.normPath
 	if relPath == "" {
 		relPath = fmt.Sprintf("facts/%04d.md", nextSeq)
@@ -704,6 +707,7 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 		return rememberTxOutcome{}, bErr
 	}
 
+	rec := p.rec
 	rec.BlobHash = blobObj.BlobHash
 	cObj, expectedHead, cErr := s.prepareFragmentCommitWithExtrasTx(ctx, rtx, fragmentCommitReq{
 		shard:          p.in.Shard,
@@ -741,7 +745,7 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 		return rememberTxOutcome{}, trErr
 	}
 	commitHashBytes, _ := hex.DecodeString(cObj.CommitHash)
-	leaf := core.ComputeLeaf(core.Fragment{
+	rec.Leaf = core.ToHex(core.ComputeLeaf(core.Fragment{
 		Data:           p.data,
 		Provenance:     p.prov,
 		HDP:            p.hdp,
@@ -753,8 +757,7 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 		MPERoot:        p.mpeRootBytes,
 		CommitHash:     commitHashBytes,
 		TransitionHash: trHashBytes,
-	})
-	rec.Leaf = core.ToHex(leaf)
+	}))
 	rec.CommitHash = cObj.CommitHash
 	rec.TransitionHash = trRow.Hash
 	cObj.FragmentLeaf = rec.Leaf
@@ -763,12 +766,8 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 		return rememberTxOutcome{}, err
 	}
 	if err := rtx.CompareAndSwapMemBranch(store.MemBranchRow{
-		Repo:           cObj.Repo,
-		Branch:         cObj.Branch,
-		HeadCommit:     cObj.CommitHash,
-		GenesisPub:     p.genPub,
-		GenesisShardID: p.genID,
-		UpdatedAt:      cObj.Timestamp,
+		Repo: cObj.Repo, Branch: cObj.Branch, HeadCommit: cObj.CommitHash,
+		GenesisPub: p.genPub, GenesisShardID: p.genID, UpdatedAt: cObj.Timestamp,
 	}, expectedHead); err != nil {
 		return rememberTxOutcome{}, err
 	}
@@ -785,13 +784,8 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 		}
 	}
 	return rememberTxOutcome{
-		stored:         stored,
-		dedup:          dedup,
-		commitHash:     cObj.CommitHash,
-		treeHash:       cObj.TreeHash,
-		transitionHash: trRow.Hash,
-		stateQHex:      trRow.NextQ,
-		finalPath:      relPath,
+		stored: stored, dedup: dedup, commitHash: cObj.CommitHash,
+		treeHash: cObj.TreeHash, transitionHash: trRow.Hash, stateQHex: trRow.NextQ, finalPath: relPath,
 	}, nil
 }
 
@@ -946,22 +940,7 @@ func (s *Service) validateAndAuthorizeRemember(in *RememberInput) (branch, normP
 	return branch, normPath, nil
 }
 
-// Remember commits a provenance-signed fragment (text, semantic triples, or volumetric blob) into a
-// Memory Repo with private-by-default CLKA encryption, cryptographic Knowledge DAG refinement edges,
-// an atomic Git/Metanet CommitObject + Merkle Automaton TransitionRecord + unified core.ComputeLeaf,
-// and optional immediate BSV NektarAnchor.Append().
-func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResult, error) {
-	s.TouchActivity()
-	branch, normPath, err := s.validateAndAuthorizeRemember(&in)
-	if err != nil {
-		return nil, err
-	}
-
-	resolvedRefines, err := s.resolveRememberRefinements(in)
-	if err != nil {
-		return nil, err
-	}
-
+func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, branch, normPath string, resolvedRefines []core.RefinementEdge) (rememberTxParams, error) {
 	src := in.Source
 	if src == "" {
 		src = "agent"
@@ -987,10 +966,9 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 
 	sigBytes, err := s.port.SignDigest(ctx, core.ProvenanceDigest(data, prov))
 	if err != nil {
-		return nil, fmt.Errorf("memory: sign provenance: %w", err)
+		return rememberTxParams{}, fmt.Errorf("memory: sign provenance: %w", err)
 	}
 	prov.Signature = sigBytes
-	provBytes := core.SerializeProvenance(prov)
 	hdp := core.ComputeHDPV2(data, prov)
 	hdpHex := core.ToHex(hdp)
 
@@ -998,7 +976,7 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		Shard:         in.Shard,
 		HDP:           hdpHex,
 		Data:          data,
-		Provenance:    provBytes,
+		Provenance:    core.SerializeProvenance(prov),
 		Level:         in.Level,
 		Class:         class,
 		Public:        !isEncrypted,
@@ -1011,12 +989,12 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		ContentSHA256: hex.EncodeToString(contentSHA),
 	}
 	if err := s.sealRememberFragment(ctx, in, hdp, data, useCLKA, &rec); err != nil {
-		return nil, err
+		return rememberTxParams{}, err
 	}
 
 	graph, err := s.extractRememberGraph(ctx, in, class)
 	if err != nil {
-		return nil, err
+		return rememberTxParams{}, err
 	}
 	dataHashHex := hex.EncodeToString(core.SHA256(data))
 	if len(contentSHA) == 32 {
@@ -1036,7 +1014,7 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		edgesRoot:   graph.edgesRoot,
 	})
 	if mErr != nil || mpe == nil {
-		return nil, fmt.Errorf("memory: build L1 MPE commitment: %w", mErr)
+		return rememberTxParams{}, fmt.Errorf("memory: build L1 MPE commitment: %w", mErr)
 	}
 	rec.MPERoot = mpe.RootHex
 	rec.Distilled = in.Distilled
@@ -1049,18 +1027,18 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 
 	computedNMU, err := s.resolveRememberNMU(ctx, in, rec, data, graph)
 	if err != nil {
-		return nil, err
+		return rememberTxParams{}, err
 	}
 	genPub, genID, preBuiltBlob, err := s.prepareRememberRepoMeta(ctx, in, normPath, data, rec)
 	if err != nil {
-		return nil, err
+		return rememberTxParams{}, err
 	}
 
 	policyHashHex := ""
 	if pc := s.PolicyCommit(); pc != nil {
 		policyHashHex = pc.Hash
 	}
-	txParams := rememberTxParams{
+	return rememberTxParams{
 		in:              in,
 		branch:          branch,
 		normPath:        normPath,
@@ -1083,6 +1061,26 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		authorPubHex:    s.commitAuthorPubHex(ctx),
 		policyHashHex:   policyHashHex,
 		ontologyHashHex: s.OntologyHead(),
+	}, nil
+}
+
+// Remember commits a provenance-signed fragment (text, semantic triples, or volumetric blob) into a
+// Memory Repo with private-by-default CLKA encryption, cryptographic Knowledge DAG refinement edges,
+// an atomic Git/Metanet CommitObject + Merkle Automaton TransitionRecord + unified core.ComputeLeaf,
+// and optional immediate BSV NektarAnchor.Append().
+func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResult, error) {
+	s.TouchActivity()
+	branch, normPath, err := s.validateAndAuthorizeRemember(&in)
+	if err != nil {
+		return nil, err
+	}
+	resolvedRefines, err := s.resolveRememberRefinements(in)
+	if err != nil {
+		return nil, err
+	}
+	txParams, err := s.buildRememberTxParams(ctx, in, branch, normPath, resolvedRefines)
+	if err != nil {
+		return nil, err
 	}
 
 	var out rememberTxOutcome
@@ -1099,7 +1097,7 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 
 	var impacted []string
 	if !out.dedup {
-		impacted = s.notifyRememberCommitAndSupersessions(ctx, in, out.stored, resolvedRefines, graph.edgesRoot, now)
+		impacted = s.notifyRememberCommitAndSupersessions(ctx, in, out.stored, resolvedRefines, txParams.graph.edgesRoot, txParams.now)
 	}
 
 	var anchorTxID string
@@ -1138,9 +1136,9 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		Dedup:            out.dedup,
 		AnchorTxID:       anchorTxID,
 		ImpactedReceipts: impacted,
-		OntologyID:       rec.OntologyID,
-		EdgesRoot:        graph.edgesRoot,
-		Extraction:       graph.extractionRes,
-		NMU:              computedNMU,
+		OntologyID:       txParams.rec.OntologyID,
+		EdgesRoot:        txParams.graph.edgesRoot,
+		Extraction:       txParams.graph.extractionRes,
+		NMU:              txParams.computedNMU,
 	}, nil
 }

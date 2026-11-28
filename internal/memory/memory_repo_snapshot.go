@@ -336,6 +336,42 @@ func buildStepTransition(spec stepTransitionSpec) (store.TransitionRow, []byte, 
 	}, trHashBytes, nil
 }
 
+type snapshotTxState struct {
+	expectedHead string
+	commitSeq    int64
+	nextTrSeq    int64
+	prevQBytes   []byte
+}
+
+func resolveSnapshotTxState(rtx *store.RepoTx, repo, branch string, opts *commitSnapshotOpts) (snapshotTxState, error) {
+	var st snapshotTxState
+	if opts != nil && opts.HasExpectedHead {
+		st.expectedHead = opts.ExpectedHead
+	} else if curBr, bErr := rtx.GetMemBranch(repo, branch); bErr == nil {
+		st.expectedHead = curBr.HeadCommit
+	}
+	var err error
+	if opts == nil || !opts.SkipSyntheticFragment {
+		st.commitSeq, err = rtx.NextFragmentSeq(repo)
+		if err != nil {
+			return snapshotTxState{}, err
+		}
+	}
+	st.nextTrSeq, err = rtx.NextTransitionSeq(repo)
+	if err != nil {
+		return snapshotTxState{}, err
+	}
+	prevQHex, qErr := rtx.LatestStateQ(repo)
+	if qErr != nil {
+		return snapshotTxState{}, qErr
+	}
+	st.prevQBytes = core.Zero32Bytes()
+	if qb := decodeHex32(prevQHex); qb != nil {
+		st.prevQBytes = qb
+	}
+	return st, nil
+}
+
 // commitFileSnapshotTx persists a prepared tree snapshot, CommitObject, Branch CAS, TransitionRecord,
 // and L1-MPE FragmentRecord inside an already-open RepoTx (enabling atomic multi-step import+merge).
 //
@@ -352,40 +388,17 @@ func (s *Service) commitFileSnapshotTx(
 	if err := persistSnapshotObjectsTx(rtx, prep); err != nil {
 		return memrepo.CommitObject{}, err
 	}
-
-	var expectedHead string
-	if opts != nil && opts.HasExpectedHead {
-		expectedHead = opts.ExpectedHead
-	} else if curBr, bErr := rtx.GetMemBranch(repo, branch); bErr == nil {
-		expectedHead = curBr.HeadCommit
+	txState, err := resolveSnapshotTxState(rtx, repo, branch, opts)
+	if err != nil {
+		return memrepo.CommitObject{}, err
 	}
 	skipSynthetic := opts != nil && opts.SkipSyntheticFragment
-	var commitSeq int64
-	if !skipSynthetic {
-		var sErr error
-		commitSeq, sErr = rtx.NextFragmentSeq(repo)
-		if sErr != nil {
-			return memrepo.CommitObject{}, sErr
-		}
-	}
-	nextTrSeq, trSeqErr := rtx.NextTransitionSeq(repo)
-	if trSeqErr != nil {
-		return memrepo.CommitObject{}, trSeqErr
-	}
-	prevQHex, qErr := rtx.LatestStateQ(repo)
-	if qErr != nil {
-		return memrepo.CommitObject{}, qErr
-	}
-	prevQBytes := core.Zero32Bytes()
-	if qb := decodeHex32(prevQHex); qb != nil {
-		prevQBytes = qb
-	}
 
 	finalized, err := memrepo.FinalizeCommit(memrepo.CommitObject{
 		Version:        1,
 		Repo:           repo,
 		Branch:         branch,
-		Seq:            commitSeq,
+		Seq:            txState.commitSeq,
 		Parents:        parents,
 		TreeHash:       prep.rootTree.TreeHash,
 		AuthorPub:      prep.authorPubHex,
@@ -405,8 +418,8 @@ func (s *Service) commitFileSnapshotTx(
 
 	trRow, trHashBytes, trErr := buildStepTransition(stepTransitionSpec{
 		shard:        repo,
-		nextTrSeq:    nextTrSeq,
-		prevQBytes:   prevQBytes,
+		nextTrSeq:    txState.nextTrSeq,
+		prevQBytes:   txState.prevQBytes,
 		inputDigest:  prep.hdp,
 		commitHash:   finalized.CommitHash,
 		treeHash:     prep.rootTree.TreeHash,
@@ -439,7 +452,7 @@ func (s *Service) commitFileSnapshotTx(
 		GenesisPub:     genPub,
 		GenesisShardID: genID,
 		UpdatedAt:      finalized.Timestamp,
-	}, expectedHead); err != nil {
+	}, txState.expectedHead); err != nil {
 		return memrepo.CommitObject{}, err
 	}
 	if err := rtx.SaveTransition(trRow); err != nil {

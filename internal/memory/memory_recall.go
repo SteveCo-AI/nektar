@@ -333,22 +333,12 @@ func (s *Service) loadRecallIndex(shard, query string) (ftsRank map[int64]int, a
 	return ftsRank, anchorSettled, nmuMap
 }
 
-// Recall returns active, Cedar-authorized, CLKA/Borg-decrypted fragments from shard/repo.
-// When AtCommit (or a non-main Branch) is specified, performs epistemic time-travel recall
-// against the exact immutable TreeObject at that commit/branch.
-func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragment, error) {
-	s.TouchActivity()
+func (s *Service) normalizeRecallDefaults(in *RecallInput) (policy.Principal, string, string) {
 	if in.Shard == "" && strings.TrimSpace(in.Repo) != "" {
 		in.Shard = strings.TrimSpace(in.Repo)
 	}
 	if in.Shard == "" {
 		in.Shard = "default"
-	}
-	if err := ValidateShardName(in.Shard, false); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(in.AtCommit) != "" || (strings.TrimSpace(in.Branch) != "" && strings.TrimSpace(in.Branch) != "main") {
-		return s.recallAtCommit(ctx, in)
 	}
 	principal := in.Principal
 	if principal.ID == "" {
@@ -361,6 +351,21 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 	callerPub := in.CallerPub
 	if callerPub == "" && !in.DisallowBorg {
 		callerPub = s.port.IdentityPubHex()
+	}
+	return principal, action, callerPub
+}
+
+// Recall returns active, Cedar-authorized, CLKA/Borg-decrypted fragments from shard/repo.
+// When AtCommit (or a non-main Branch) is specified, performs epistemic time-travel recall
+// against the exact immutable TreeObject at that commit/branch.
+func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragment, error) {
+	s.TouchActivity()
+	principal, action, callerPub := s.normalizeRecallDefaults(&in)
+	if err := ValidateShardName(in.Shard, false); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(in.AtCommit) != "" || (strings.TrimSpace(in.Branch) != "" && strings.TrimSpace(in.Branch) != "main") {
+		return s.recallAtCommit(ctx, in)
 	}
 
 	records, err := s.db.ListFragments(in.Shard)

@@ -169,6 +169,52 @@ func (tb *Toolbox) IsAllowedTool(name string) bool {
 	return false
 }
 
+func callTypedTool[In any, Out any](ctx context.Context, rawArgs json.RawMessage, fn func(context.Context, In) (Out, error)) (any, error) {
+	var in In
+	if err := json.Unmarshal(rawArgs, &in); err != nil {
+		return nil, err
+	}
+	return fn(ctx, in)
+}
+
+func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessage) (any, error) {
+	return map[string]func(context.Context, json.RawMessage) (any, error){
+		"remember":       tb.callRememberTool,
+		"recall":         tb.callRecallTool,
+		"forget":         tb.callForgetTool,
+		"groundedAnswer": tb.callGroundedAnswerTool,
+		"verifyReceipt":  tb.callVerifyReceiptTool,
+		"buyCapsule":     func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecBuyCapsule) },
+		"sellCapsule":    func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecSellCapsule) },
+		"importCapsule":  func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecImportCapsule) },
+		"want":           tb.callWantTool,
+		"watchKnowledge": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecWatchKnowledge) },
+		"sell":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecSell) },
+		"marketContract": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecMarketContract) },
+		"deals":          func(ctx context.Context, _ json.RawMessage) (any, error) { return tb.ExecDeals(ctx), nil },
+		"fund":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecFund) },
+		"doctor":         func(ctx context.Context, _ json.RawMessage) (any, error) { return tb.ExecDoctor(ctx), nil },
+		"peers":          func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecPeersWithInput) },
+		"anchor":         tb.callAnchorTool,
+		"prove":          tb.callProveTool,
+		"borgGroup":      func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecBorgGroupCtx) },
+		"exportPack":     tb.callExportPackTool,
+		"importPack":     tb.callImportPackTool,
+		"authorize":      tb.callAuthorizeTool,
+		"status":         func(ctx context.Context, _ json.RawMessage) (any, error) { return BuildStatus(ctx, tb.mem, tb.mkt), nil },
+		"repo":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecRepo) },
+		"ontology":       func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecOntology) },
+		"lineage":        func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecLineage) },
+		"commitOntology": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecCommitOntology) },
+		"provisionClearance": func(ctx context.Context, raw json.RawMessage) (any, error) {
+			return callTypedTool(ctx, raw, tb.ExecProvisionClearance)
+		},
+		"rotateLattice":    func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecRotateLattice) },
+		"compactProve":     func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecCompactProve) },
+		"consistencyProof": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecConsistencyProof) },
+	}
+}
+
 // Call executes any tool by name from raw JSON args (used identically by HTTP /v1/tools/{name}, A2A, and CLI).
 func (tb *Toolbox) Call(ctx context.Context, name string, rawArgs json.RawMessage) (any, error) {
 	cc := CallerContextFor(ctx, policy.Principal{})
@@ -178,138 +224,9 @@ func (tb *Toolbox) Call(ctx context.Context, name string, rawArgs json.RawMessag
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage(`{}`)
 	}
-	switch name {
-	case "remember":
-		return tb.callRememberTool(ctx, rawArgs)
-	case "recall":
-		return tb.callRecallTool(ctx, rawArgs)
-	case "forget":
-		return tb.callForgetTool(ctx, rawArgs)
-	case "groundedAnswer":
-		return tb.callGroundedAnswerTool(ctx, rawArgs)
-	case "verifyReceipt":
-		return tb.callVerifyReceiptTool(ctx, rawArgs)
-	case "buyCapsule":
-		var in BuyCapsuleInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecBuyCapsule(ctx, in)
-	case "sellCapsule":
-		var in SellCapsuleInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecSellCapsule(ctx, in)
-	case "importCapsule":
-		var in ImportCapsuleInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecImportCapsule(ctx, in)
-	case "want":
-		return tb.callWantTool(ctx, rawArgs)
-	case "watchKnowledge":
-		var in WatchKnowledgeInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecWatchKnowledge(ctx, in)
-	case "sell":
-		var in SellToolInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecSell(ctx, in)
-	case "marketContract":
-		var in MarketContractInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecMarketContract(ctx, in)
-	case "deals":
-		return tb.ExecDeals(ctx), nil
-	case "fund":
-		var in FundToolInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecFund(ctx, in)
-	case "doctor":
-		return tb.ExecDoctor(ctx), nil
-	case "peers":
-		var in PeersToolInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecPeersWithInput(ctx, in)
-	case "anchor":
-		return tb.callAnchorTool(ctx, rawArgs)
-	case "prove":
-		return tb.callProveTool(ctx, rawArgs)
-	case "borgGroup":
-		var in BorgGroupInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecBorgGroupCtx(ctx, in)
-	case "exportPack":
-		return tb.callExportPackTool(ctx, rawArgs)
-	case "importPack":
-		return tb.callImportPackTool(ctx, rawArgs)
-	case "authorize":
-		return tb.callAuthorizeTool(ctx, rawArgs)
-	case "status":
-		return BuildStatus(ctx, tb.mem, tb.mkt), nil
-	case "repo":
-		var in RepoToolInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecRepo(ctx, in)
-	case "ontology":
-		var in OntologyToolInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecOntology(ctx, in)
-	case "lineage":
-		var in LineageToolInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecLineage(ctx, in)
-	case "commitOntology":
-		var in CommitOntologyInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecCommitOntology(ctx, in)
-	case "provisionClearance":
-		var in ProvisionClearanceInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecProvisionClearance(ctx, in)
-	case "rotateLattice":
-		var in RotateLatticeInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecRotateLattice(ctx, in)
-	case "compactProve":
-		var in CompactProveInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecCompactProve(ctx, in)
-	case "consistencyProof":
-		var in ConsistencyProofInput
-		if err := json.Unmarshal(rawArgs, &in); err != nil {
-			return nil, err
-		}
-		return tb.ExecConsistencyProof(ctx, in)
-	default:
+	fn, ok := tb.toolHandlers()[name]
+	if !ok {
 		return nil, fmt.Errorf("unknown tool %q", name)
 	}
+	return fn(ctx, rawArgs)
 }

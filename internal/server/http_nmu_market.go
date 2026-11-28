@@ -113,16 +113,106 @@ type MarketQueryItem struct {
 	CreatedAt   int64                  `json:"createdAt"`
 }
 
+func (a *App) sellerMarketPub() string {
+	sellerPub := a.mem.Chain().IdentityPubHex()
+	if a.mkt != nil && a.mkt.SalePubHex() != "" { //nolint:contextcheck // SalePubHex has no ctx
+		sellerPub = a.mkt.SalePubHex() //nolint:contextcheck // SalePubHex has no ctx
+	}
+	return sellerPub
+}
+
+func (a *App) signMarketDealReceipt(ctx context.Context, receipt market.DealReceipt) (*market.DealReceipt, string) {
+	if a.mkt == nil {
+		return nil, ""
+	}
+	if err := a.mkt.SignSellerDealReceipt(ctx, &receipt); err != nil {
+		return nil, ""
+	}
+	tok, _ := market.EncodeDealReceiptToken(receipt)
+	return &receipt, tok
+}
+
+type marketQueryInput struct {
+	Shard      string `json:"shard"`
+	Query      string `json:"query,omitempty"`
+	OntologyID string `json:"ontologyId,omitempty"`
+	MinGrade   string `json:"minGrade,omitempty"`
+	BuyerPub   string `json:"buyerPub,omitempty"`
+	Limit      int    `json:"limit,omitempty"`
+}
+
+func (a *App) collectMarketQueryItems(
+	ctx context.Context,
+	recalled []memory.RecalledFragment,
+	listing *store.SellListing,
+	in marketQueryInput,
+	limit int,
+	paid uint64,
+	feedURL string,
+	now int64,
+) ([]MarketQueryItem, uint32, nmu.Grade) {
+	hasActiveBond := false
+	if bRec, _, bErr := market.LoadActiveBond(a.mem.DB()); bErr == nil && bRec != nil && !bRec.State.Seized { //nolint:contextcheck // LoadActiveBond has no ctx
+		hasActiveBond = true
+	}
+	wantMinGrade := nmu.NormalizeGrade(in.MinGrade)
+	wantOnt := strings.ToLower(strings.TrimSpace(in.OntologyID))
+
+	items := make([]MarketQueryItem, 0, min(limit, len(recalled)))
+	var totalUnits uint32
+	var bestGrade nmu.Grade
+	for _, f := range recalled {
+		if len(items) >= limit {
+			break
+		}
+		eval := a.mem.EvaluateSellableFragment(ctx, f, listing, hasActiveBond, feedURL, now)
+		if !eval.Allowed {
+			continue
+		}
+		cls, fOnt, fEdges := eval.Classification, eval.OntologyID, eval.EdgesRoot
+		if wantOnt != "" && !strings.EqualFold(fOnt, wantOnt) {
+			continue
+		}
+		if wantMinGrade != "" && !nmu.MeetsMinGrade(cls.Grade, wantMinGrade) {
+			continue
+		}
+		if nmu.GradeRank(cls.Grade) > nmu.GradeRank(bestGrade) {
+			bestGrade = cls.Grade
+		}
+		totalUnits += cls.UnitCount
+		pb, _, _ := a.mem.Prove(ctx, f.Shard, f.Seq)
+		items = append(items, MarketQueryItem{
+			Shard:      f.Shard,
+			Seq:        f.Seq,
+			Text:       f.Text,
+			HDP:        f.HDP,
+			Leaf:       f.Leaf,
+			OntologyID: fOnt,
+			EdgesRoot:  fEdges,
+			AnchorTxID: f.AnchorTxID,
+			NMU: &nmu.Spec{
+				Version:        nmu.SpecVersion,
+				Grade:          cls.Grade,
+				UnitCount:      cls.UnitCount,
+				SatsPer1kUnits: nmu.ComputeSatsPer1kUnits(paid, max(uint32(1), cls.UnitCount)),
+				FreshnessClass: eval.FreshnessClass,
+				ValidUntilUnix: eval.ValidUntilUnix,
+				SubjectVersion: eval.SubjectVersion,
+				UsageRights:    eval.UsageRights,
+				PricingMode:    nmu.ModePerQuery,
+				FeedURL:        feedURL,
+				AdvisoryNote:   nmu.AdvisoryNMUNote,
+			},
+			ProofBundle: pb,
+			CreatedAt:   f.CreatedAt,
+		})
+	}
+	return items, totalUnits, bestGrade
+}
+
 // handleMarketQuery serves standardized NMU-1 `per_query` metered recall over BRC-105 HTTP 402.
 func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Shard      string `json:"shard"`
-		Query      string `json:"query,omitempty"`
-		OntologyID string `json:"ontologyId,omitempty"`
-		MinGrade   string `json:"minGrade,omitempty"`
-		BuyerPub   string `json:"buyerPub,omitempty"`
-		Limit      int    `json:"limit,omitempty"`
-	}
+	var in marketQueryInput
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -136,7 +226,7 @@ func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	listing, err := a.mem.DB().GetSellListing(shard)
+	listing, err := a.mem.DB().GetSellListing(shard) //nolint:contextcheck // store.DB has no ctx
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -146,15 +236,11 @@ func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sellerMarketPub := a.mem.Chain().IdentityPubHex()
-	if a.mkt != nil && a.mkt.SalePubHex() != "" {
-		sellerMarketPub = a.mkt.SalePubHex()
-	}
 	txid, paid, senderPub, ok := a.verifyBRC105Payment(w, r, "market_query:"+shard, listing.QueryPriceSats, map[string]any{
 		"shard":       shard,
 		"pricingMode": string(nmu.ModePerQuery),
 		"usageRights": string(nmu.EffectiveRights(nmu.UsageRights(listing.UsageRights))),
-		"sellerPub":   sellerMarketPub,
+		"sellerPub":   a.sellerMarketPub(),
 	})
 	if !ok {
 		return
@@ -179,106 +265,39 @@ func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hasActiveBond := false
-	if bRec, _, bErr := market.LoadActiveBond(a.mem.DB()); bErr == nil && bRec != nil && !bRec.State.Seized {
-		hasActiveBond = true
-	}
 	feedURL := ""
 	if base := strings.TrimRight(strings.TrimSpace(a.cfg.PublicURL), "/"); base != "" && listing.SupportsMode(string(nmu.ModeSubscription)) {
 		feedURL = base + "/v1/market/feeds/" + shard
 	}
-	wantMinGrade := nmu.NormalizeGrade(in.MinGrade)
-	wantOnt := strings.ToLower(strings.TrimSpace(in.OntologyID))
-
-	items := make([]MarketQueryItem, 0, min(limit, len(recalled)))
-	var totalUnits uint32
-	var bestGrade nmu.Grade
-	for _, f := range recalled {
-		if len(items) >= limit {
-			break
-		}
-		eval := a.mem.EvaluateSellableFragment(r.Context(), f, listing, hasActiveBond, feedURL, now)
-		if !eval.Allowed {
-			continue
-		}
-		cls, fOnt, fEdges := eval.Classification, eval.OntologyID, eval.EdgesRoot
-		if wantOnt != "" && !strings.EqualFold(fOnt, wantOnt) {
-			continue
-		}
-		if wantMinGrade != "" && !nmu.MeetsMinGrade(cls.Grade, wantMinGrade) {
-			continue
-		}
-		if nmu.GradeRank(cls.Grade) > nmu.GradeRank(bestGrade) {
-			bestGrade = cls.Grade
-		}
-		totalUnits += cls.UnitCount
-		effRights := eval.UsageRights
-		effFresh := eval.FreshnessClass
-		validUntil := eval.ValidUntilUnix
-		subjVer := eval.SubjectVersion
-		pb, _, _ := a.mem.Prove(r.Context(), f.Shard, f.Seq)
-		items = append(items, MarketQueryItem{
-			Shard:      f.Shard,
-			Seq:        f.Seq,
-			Text:       f.Text,
-			HDP:        f.HDP,
-			Leaf:       f.Leaf,
-			OntologyID: fOnt,
-			EdgesRoot:  fEdges,
-			AnchorTxID: f.AnchorTxID,
-			NMU: &nmu.Spec{
-				Version:        nmu.SpecVersion,
-				Grade:          cls.Grade,
-				UnitCount:      cls.UnitCount,
-				SatsPer1kUnits: nmu.ComputeSatsPer1kUnits(paid, maxU32(1, cls.UnitCount)),
-				FreshnessClass: effFresh,
-				ValidUntilUnix: validUntil,
-				SubjectVersion: subjVer,
-				UsageRights:    effRights,
-				PricingMode:    nmu.ModePerQuery,
-				FeedURL:        feedURL,
-				AdvisoryNote:   nmu.AdvisoryNMUNote,
-			},
-			ProofBundle: pb,
-			CreatedAt:   f.CreatedAt,
-		})
-	}
+	items, totalUnits, bestGrade := a.collectMarketQueryItems(r.Context(), recalled, listing, in, limit, paid, feedURL, now)
 
 	buyerPub := strings.ToLower(strings.TrimSpace(in.BuyerPub))
 	if buyerPub == "" {
 		buyerPub = senderPub
 	}
-	var dr *market.DealReceipt
-	var drTok string
-	if a.mkt != nil {
-		receipt := market.DealReceipt{
-			Version:       1,
-			DealID:        "qry-" + shortRandHex(6),
-			OfferID:       "per-query:" + shard,
-			BuyerPub:      buyerPub,
-			SellerPub:     a.mkt.SalePubHex(),
-			Domains:       listing.Domains,
-			PriceSats:     paid,
-			PaymentTxID:   txid,
-			KeyCommitment: "per_query:" + txid,
-			NMU: &nmu.Spec{
-				Version:        nmu.SpecVersion,
-				Grade:          bestGrade,
-				UnitCount:      totalUnits,
-				SatsPer1kUnits: nmu.ComputeSatsPer1kUnits(paid, maxU32(1, totalUnits)),
-				UsageRights:    nmu.EffectiveRights(nmu.UsageRights(listing.UsageRights)),
-				PricingMode:    nmu.ModePerQuery,
-				FeedURL:        feedURL,
-				AdvisoryNote:   nmu.AdvisoryNMUNote,
-			},
-			SettledAt: now,
-		}
-		if sErr := a.mkt.SignSellerDealReceipt(r.Context(), &receipt); sErr == nil {
-			dr = &receipt
-			drTok, _ = market.EncodeDealReceiptToken(receipt)
-		}
-	}
-	if err := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+	dr, drTok := a.signMarketDealReceipt(r.Context(), market.DealReceipt{
+		Version:       1,
+		DealID:        "qry-" + shortRandHex(6),
+		OfferID:       "per-query:" + shard,
+		BuyerPub:      buyerPub,
+		SellerPub:     a.sellerMarketPub(),
+		Domains:       listing.Domains,
+		PriceSats:     paid,
+		PaymentTxID:   txid,
+		KeyCommitment: "per_query:" + txid,
+		NMU: &nmu.Spec{
+			Version:        nmu.SpecVersion,
+			Grade:          bestGrade,
+			UnitCount:      totalUnits,
+			SatsPer1kUnits: nmu.ComputeSatsPer1kUnits(paid, max(uint32(1), totalUnits)),
+			UsageRights:    nmu.EffectiveRights(nmu.UsageRights(listing.UsageRights)),
+			PricingMode:    nmu.ModePerQuery,
+			FeedURL:        feedURL,
+			AdvisoryNote:   nmu.AdvisoryNMUNote,
+		},
+		SettledAt: now,
+	})
+	if err := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{ //nolint:contextcheck // store.DB has no ctx
 		Kind:       "deal_sell",
 		SatsDelta:  int64(paid),
 		OntologyID: reputation.NormalizeOntologyID(listing.OntologyID),
@@ -325,7 +344,7 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid 33-byte compressed hex buyerPub is required"})
 		return
 	}
-	listing, err := a.mem.DB().GetSellListing(shard)
+	listing, err := a.mem.DB().GetSellListing(shard) //nolint:contextcheck // store.DB has no ctx
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -335,17 +354,14 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sellerSubPub := a.mem.Chain().IdentityPubHex()
-	if a.mkt != nil && a.mkt.SalePubHex() != "" {
-		sellerSubPub = a.mkt.SalePubHex()
-	}
+	sellerPub := a.sellerMarketPub()
 	durSec := listing.EffectiveSubscriptionDurationSec()
 	txid, paid, _, ok := a.verifyBRC105Payment(w, r, "market_subscription:"+shard, listing.SubscriptionPriceSats, map[string]any{
 		"shard":           shard,
 		"pricingMode":     string(nmu.ModeSubscription),
 		"subscriptionSec": durSec,
 		"usageRights":     string(nmu.EffectiveRights(nmu.UsageRights(listing.UsageRights))),
-		"sellerPub":       sellerSubPub,
+		"sellerPub":       sellerPub,
 	})
 	if !ok {
 		return
@@ -353,10 +369,6 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().Unix()
 	subID := "sub-" + shortRandHex(8)
-	sellerPub := a.mem.Chain().IdentityPubHex()
-	if a.mkt != nil && a.mkt.SalePubHex() != "" {
-		sellerPub = a.mkt.SalePubHex()
-	}
 	sub := store.ShardSubscription{
 		SubID:       subID,
 		Shard:       shard,
@@ -371,43 +383,35 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 		LastSeq:     0,
 		Active:      true,
 	}
-	if err := a.mem.DB().CreateShardSubscription(sub); err != nil {
+	if err := a.mem.DB().CreateShardSubscription(sub); err != nil { //nolint:contextcheck // store.DB has no ctx
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "create subscription: " + err.Error()})
 		return
 	}
 
 	feedURL := strings.TrimRight(requestBaseURL(r), "/") + "/v1/market/feeds/" + shard
-	var dr *market.DealReceipt
-	var drTok string
-	if a.mkt != nil {
-		receipt := market.DealReceipt{
-			Version:       1,
-			DealID:        subID,
-			OfferID:       "subscription:" + shard,
-			BuyerPub:      buyerPub,
-			SellerPub:     sellerPub,
-			Domains:       listing.Domains,
-			PriceSats:     paid,
-			PaymentTxID:   txid,
-			KeyCommitment: "subscription:" + subID,
-			NMU: &nmu.Spec{
-				Version:         nmu.SpecVersion,
-				Grade:           nmu.GradeS,
-				FreshnessClass:  nmu.NormalizeFreshness(listing.FreshnessClass),
-				UsageRights:     nmu.EffectiveRights(nmu.UsageRights(listing.UsageRights)),
-				PricingMode:     nmu.ModeSubscription,
-				SubscriptionSec: durSec,
-				FeedURL:         feedURL,
-				AdvisoryNote:    nmu.AdvisoryNMUNote,
-			},
-			SettledAt: now,
-		}
-		if sErr := a.mkt.SignSellerDealReceipt(r.Context(), &receipt); sErr == nil {
-			dr = &receipt
-			drTok, _ = market.EncodeDealReceiptToken(receipt)
-		}
-	}
-	if err := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+	dr, drTok := a.signMarketDealReceipt(r.Context(), market.DealReceipt{
+		Version:       1,
+		DealID:        subID,
+		OfferID:       "subscription:" + shard,
+		BuyerPub:      buyerPub,
+		SellerPub:     sellerPub,
+		Domains:       listing.Domains,
+		PriceSats:     paid,
+		PaymentTxID:   txid,
+		KeyCommitment: "subscription:" + subID,
+		NMU: &nmu.Spec{
+			Version:         nmu.SpecVersion,
+			Grade:           nmu.GradeS,
+			FreshnessClass:  nmu.NormalizeFreshness(listing.FreshnessClass),
+			UsageRights:     nmu.EffectiveRights(nmu.UsageRights(listing.UsageRights)),
+			PricingMode:     nmu.ModeSubscription,
+			SubscriptionSec: durSec,
+			FeedURL:         feedURL,
+			AdvisoryNote:    nmu.AdvisoryNMUNote,
+		},
+		SettledAt: now,
+	})
+	if err := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{ //nolint:contextcheck // store.DB has no ctx
 		Kind:       "deal_sell",
 		SatsDelta:  int64(paid),
 		OntologyID: reputation.NormalizeOntologyID(listing.OntologyID),
@@ -434,10 +438,7 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleMarketFeedSSE serves authenticated live SSE Shard Feeds (`GET /v1/market/feeds/{shard}`),
-// enforcing +/-60s replay-protected signatures over `GET|/v1/market/feeds/{shard}|{subId}|{ts}` and
-// streaming both `fragment_distilled` updates and Grade S `fragment_superseded` invalidations.
-func (a *App) handleMarketFeedSSE(w http.ResponseWriter, r *http.Request) {
+func (a *App) authenticateFeedRequest(w http.ResponseWriter, r *http.Request) (*store.ShardSubscription, *store.SellListing, http.Flusher, bool) {
 	shard := strings.TrimSpace(r.PathValue("shard"))
 	subID := strings.TrimSpace(r.Header.Get(nmu.HeaderSubID))
 	pubHex := strings.ToLower(strings.TrimSpace(r.Header.Get(nmu.HeaderPub)))
@@ -450,39 +451,99 @@ func (a *App) handleMarketFeedSSE(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{
 			"error": "missing subscriber auth headers (X-Nektar-Sub-ID, X-Nektar-Pub, X-Nektar-Sig, X-Nektar-Ts, X-Nektar-Nonce)",
 		})
-		return
+		return nil, nil, nil, false
 	}
 	aud := strings.ToLower(strings.TrimSpace(r.Host))
 	if err := nmu.VerifyFeedAuth(pubHex, sigHex, shard, subID, tsUnix, now, nonce, aud); err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
-		return
+		return nil, nil, nil, false
 	}
 	if !a.feedNonces.Claim(pubHex, nonce, now) {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": nmu.ErrFeedAuthReplay.Error()})
-		return
+		return nil, nil, nil, false
 	}
 
-	sub, err := a.mem.DB().GetShardSubscription(subID)
+	sub, err := a.mem.DB().GetShardSubscription(subID) //nolint:contextcheck // store.DB has no ctx
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
+		return nil, nil, nil, false
 	}
 	if sub == nil || !sub.Active || sub.Shard != shard || !strings.EqualFold(sub.BuyerPub, pubHex) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "subscription not found or unauthorized"})
-		return
+		return nil, nil, nil, false
 	}
 	if now >= sub.ExpiresAt {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "subscription expired"})
-		return
+		return nil, nil, nil, false
 	}
-	listing, _ := a.mem.DB().GetSellListing(shard)
-	allowRaw := listing != nil && listing.AllowRaw
-
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return nil, nil, nil, false
+	}
+	listing, _ := a.mem.DB().GetSellListing(shard) //nolint:contextcheck // store.DB has no ctx
+	if listing == nil {
+		listing = &store.SellListing{Shard: shard, AllowRaw: false, Active: true}
+	}
+	return sub, listing, flusher, true
+}
+
+func (a *App) replayFeedFragments(
+	ctx context.Context,
+	shard string,
+	sub *store.ShardSubscription,
+	effListing *store.SellListing,
+	sinceSeq int64,
+	writeSSE func(string, any),
+) int64 {
+	frags, rErr := a.mem.Recall(ctx, memory.RecallInput{
+		Shard:        shard,
+		Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
+		Action:       "disclose",
+		DisallowBorg: true,
+		VerifySPV:    false,
+	})
+	if rErr != nil {
+		return sinceSeq
+	}
+	evalNow := time.Now().Unix()
+	for _, f := range frags {
+		if f.Seq <= sinceSeq {
+			continue
+		}
+		eval := a.mem.EvaluateSellableFragment(ctx, f, effListing, false, "", evalNow)
+		if !eval.Allowed {
+			continue
+		}
+		writeSSE("fragment_distilled", map[string]any{
+			"shard":       f.Shard,
+			"seq":         f.Seq,
+			"text":        f.Text,
+			"hdp":         f.HDP,
+			"leaf":        f.Leaf,
+			"ontologyId":  eval.OntologyID,
+			"edgesRoot":   eval.EdgesRoot,
+			"nmu":         f.NMU,
+			"usageRights": sub.UsageRights,
+			"createdAt":   f.CreatedAt,
+		})
+		sinceSeq = f.Seq
+		if err := a.mem.DB().UpdateSubscriptionLastSeq(sub.SubID, sinceSeq); err != nil { //nolint:contextcheck // store.DB has no ctx
+			log.Printf("server: update subscription %s lastSeq=%d: %v", sub.SubID, sinceSeq, err)
+		}
+	}
+	return sinceSeq
+}
+
+// handleMarketFeedSSE serves authenticated live SSE Shard Feeds (`GET /v1/market/feeds/{shard}`),
+// enforcing +/-60s replay-protected signatures over `GET|/v1/market/feeds/{shard}|{subId}|{ts}` and
+// streaming both `fragment_distilled` updates and Grade S `fragment_superseded` invalidations.
+func (a *App) handleMarketFeedSSE(w http.ResponseWriter, r *http.Request) {
+	sub, effListing, flusher, ok := a.authenticateFeedRequest(w, r)
+	if !ok {
 		return
 	}
+	shard := sub.Shard
 
 	sinceSeq := sub.LastSeq
 	if qSeq := strings.TrimSpace(r.URL.Query().Get("sinceSeq")); qSeq != "" {
@@ -529,51 +590,8 @@ func (a *App) handleMarketFeedSSE(w http.ResponseWriter, r *http.Request) {
 		"usageRights": sub.UsageRights,
 	})
 
-	effListing := listing
-	if effListing == nil {
-		effListing = &store.SellListing{Shard: shard, AllowRaw: allowRaw, Active: true}
-	}
-
-	// Helper to replay active distilled/sellable fragments with seq > sinceSeq (zero polling — driven by EventBus!).
 	replayNew := func() {
-		frags, rErr := a.mem.Recall(r.Context(), memory.RecallInput{
-			Shard:        shard,
-			Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
-			Action:       "disclose",
-			DisallowBorg: true,
-			VerifySPV:    false,
-		})
-		if rErr != nil {
-			return
-		}
-		evalNow := time.Now().Unix()
-		for _, f := range frags {
-			if f.Seq <= sinceSeq {
-				continue
-			}
-			eval := a.mem.EvaluateSellableFragment(r.Context(), f, effListing, false, "", evalNow)
-			if !eval.Allowed {
-				continue
-			}
-			ontID := eval.OntologyID
-			edgesRoot := eval.EdgesRoot
-			writeSSE("fragment_distilled", map[string]any{
-				"shard":       f.Shard,
-				"seq":         f.Seq,
-				"text":        f.Text,
-				"hdp":         f.HDP,
-				"leaf":        f.Leaf,
-				"ontologyId":  ontID,
-				"edgesRoot":   edgesRoot,
-				"nmu":         f.NMU,
-				"usageRights": sub.UsageRights,
-				"createdAt":   f.CreatedAt,
-			})
-			sinceSeq = f.Seq
-			if err := a.mem.DB().UpdateSubscriptionLastSeq(sub.SubID, sinceSeq); err != nil {
-				log.Printf("server: update subscription %s lastSeq=%d: %v", sub.SubID, sinceSeq, err)
-			}
-		}
+		sinceSeq = a.replayFeedFragments(r.Context(), shard, sub, effListing, sinceSeq, writeSSE)
 	}
 	replayNew()
 
@@ -688,253 +706,251 @@ func (a *App) BuildCommodityTicker(ctx context.Context, filter TickerFilter) Com
 	return BuildCommodityTickerFrom(ctx, a.mem, a.disc, a.cfg.Hub, a.cfg.PublicURL, filter)
 }
 
-// BuildCommodityTickerFrom builds a standardized NMU-1 Commodity Ticker snapshot from any runtime bundle
-// (shared by HTTP GET /v1/market/ticker, Dashboard /state, MCP marketContract, and offline `nektar ticker`).
-func BuildCommodityTickerFrom(
-	ctx context.Context,
-	mem *memory.Service,
-	disc *discovery.Service,
-	hubNode *hub.Node,
-	publicURL string,
-	filter TickerFilter,
-) CommodityTickerResponse {
-	type tickerSample struct {
-		ontologyID  string
-		grade       string
-		pricingMode string
-		ratePer1k   uint64
-		askSats     uint64
-		units       uint64
-		sellerPub   string
-		bonded      bool
-		hasLiveFeed bool
-		domains     []string
-		shard       string
-	}
-	var samples []tickerSample
+type tickerSample struct {
+	ontologyID  string
+	grade       string
+	pricingMode string
+	ratePer1k   uint64
+	askSats     uint64
+	units       uint64
+	sellerPub   string
+	bonded      bool
+	hasLiveFeed bool
+	domains     []string
+	shard       string
+}
 
-	selfPub := ""
-	if mem != nil && mem.Chain() != nil {
-		selfPub = strings.ToLower(strings.TrimSpace(mem.Chain().IdentityPubHex()))
+type tickerBucket struct {
+	ontologyID string
+	grade      string
+	mode       string
+	rates      []uint64
+	minAsk     uint64
+	offers     int
+	bondedSet  map[string]bool
+	liveFeeds  int
+	units      uint64
+	domSet     map[string]bool
+	shardSet   map[string]bool
+}
+
+func collectLocalTickerSamples(ctx context.Context, mem *memory.Service, publicURL, selfPub string) []tickerSample {
+	if mem == nil || mem.DB() == nil {
+		return nil
 	}
 	selfBonded := false
-	if mem != nil && mem.DB() != nil {
-		if bRec, _, bErr := market.LoadActiveBond(mem.DB()); bErr == nil && bRec != nil && !bRec.State.Seized {
-			selfBonded = true
+	if bRec, _, bErr := market.LoadActiveBond(mem.DB()); bErr == nil && bRec != nil && !bRec.State.Seized { //nolint:contextcheck // LoadActiveBond has no ctx
+		selfBonded = true
+	}
+	listings, err := mem.DB().ListSellListings() //nolint:contextcheck // store.DB has no ctx
+	if err != nil {
+		return nil
+	}
+	baseURL := strings.TrimRight(strings.TrimSpace(publicURL), "/")
+	var samples []tickerSample
+	for _, l := range listings {
+		if !l.Active {
+			continue
 		}
-		if listings, err := mem.DB().ListSellListings(); err == nil {
-			baseURL := strings.TrimRight(strings.TrimSpace(publicURL), "/")
-			for _, l := range listings {
-				if !l.Active {
-					continue
-				}
-				feedEP := ""
-				if baseURL != "" && l.SupportsMode(string(nmu.ModeSubscription)) {
-					feedEP = baseURL + "/v1/market/feeds/" + l.Shard
-				}
-				bestGrade, totalUnits, avgUnits, fragOnt := summarizeLocalListingFrom(ctx, mem, l, selfBonded, feedEP)
-				ontID := strings.ToLower(strings.TrimSpace(l.OntologyID))
-				if ontID == "" {
-					ontID = fragOnt
-				}
-				if ontID == "" {
-					ontID = "unpinned"
-				}
-				gradeStr := string(bestGrade)
-				if gradeStr == "" {
-					gradeStr = string(nmu.GradeC)
-				}
-				for _, mode := range l.EnabledModes() {
-					var ask, rate uint64
-					switch nmu.PricingMode(mode) {
-					case nmu.ModeSpot:
-						dp := market.ParseDynamicPriceState(l.DynamicPricingJSON, l.PriceSats)
-						dp.PerUnitMode = l.PricePerUnit || dp.PerUnitMode
-						ask, rate = dp.QuoteForFactPack(l.PriceSats, avgUnits, false, 0)
-					case nmu.ModePerQuery:
-						ask = l.QueryPriceSats
-						rate = nmu.ComputeSatsPer1kUnits(ask, avgUnits)
-					case nmu.ModeSubscription:
-						ask = l.SubscriptionPriceSats
-						rate = nmu.ComputeSatsPer1kUnits(ask, maxU32(1, uint32(minU64(totalUnits, uint64(nmu.MaxUnitCount)))))
-					}
-					samples = append(samples, tickerSample{
-						ontologyID:  ontID,
-						grade:       gradeStr,
-						pricingMode: mode,
-						ratePer1k:   rate,
-						askSats:     ask,
-						units:       maxU64(1, totalUnits),
-						sellerPub:   selfPub,
-						bonded:      selfBonded,
-						hasLiveFeed: feedEP != "" || l.SupportsMode(string(nmu.ModeSubscription)),
-						domains:     l.Domains,
-						shard:       l.Shard,
-					})
-				}
-			}
+		feedEP := ""
+		if baseURL != "" && l.SupportsMode(string(nmu.ModeSubscription)) {
+			feedEP = baseURL + "/v1/market/feeds/" + l.Shard
+		}
+		bestGrade, totalUnits, avgUnits, fragOnt := summarizeLocalListingFrom(ctx, mem, l, selfBonded, feedEP)
+		ontID := firstNonEmpty(strings.ToLower(strings.TrimSpace(l.OntologyID)), fragOnt, "unpinned")
+		gradeStr := firstNonEmpty(string(bestGrade), string(nmu.GradeC))
+		for _, mode := range l.EnabledModes() {
+			ask, rate := localListingModeQuote(l, mode, avgUnits, totalUnits)
+			samples = append(samples, tickerSample{
+				ontologyID:  ontID,
+				grade:       gradeStr,
+				pricingMode: mode,
+				ratePer1k:   rate,
+				askSats:     ask,
+				units:       maxU64(1, totalUnits),
+				sellerPub:   selfPub,
+				bonded:      selfBonded,
+				hasLiveFeed: feedEP != "" || l.SupportsMode(string(nmu.ModeSubscription)),
+				domains:     l.Domains,
+				shard:       l.Shard,
+			})
 		}
 	}
+	return samples
+}
 
-	// Discovered peers' PackRefs.
-	if disc != nil {
-		for _, peer := range disc.Peers() {
-			if strings.EqualFold(peer.Pub, selfPub) {
-				continue
-			}
-			for _, pk := range peer.Packs {
-				ont := strings.ToLower(strings.TrimSpace(pk.OntologyID))
-				if ont == "" {
-					ont = "unpinned"
-				}
-				g := string(nmu.NormalizeGrade(pk.Grade))
-				if g == "" {
-					g = string(nmu.GradeC)
-				}
-				modes := pk.EnabledModes
-				if len(modes) == 0 {
-					if pk.PricingMode != "" {
-						modes = []string{pk.PricingMode}
-					} else {
-						modes = []string{string(nmu.ModeSpot)}
-					}
-				}
-				units := uint64(pk.UnitCount)
-				if units == 0 {
-					units = uint64(maxInt(1, pk.Count))
-				}
-				for _, m := range modes {
-					pm := nmu.EffectivePricingMode(nmu.PricingMode(m))
-					var ask, rate uint64
-					switch pm {
-					case nmu.ModeSpot:
-						ask = pk.PriceSats
-						rate = pk.SatsPer1kUnits
-						if rate == 0 && ask > 0 {
-							rate = nmu.ComputeSatsPer1kUnits(ask, pk.UnitCount)
-						}
-					case nmu.ModePerQuery:
-						ask = pk.QueryPriceSats
-						rate = nmu.ComputeSatsPer1kUnits(ask, pk.UnitCount)
-					case nmu.ModeSubscription:
-						ask = pk.SubscriptionPriceSats
-						rate = nmu.ComputeSatsPer1kUnits(ask, maxU32(1, uint32(minU64(units, uint64(nmu.MaxUnitCount)))))
-					}
-					if ask == 0 && rate == 0 {
-						continue
-					}
-					samples = append(samples, tickerSample{
-						ontologyID:  ont,
-						grade:       g,
-						pricingMode: string(pm),
-						ratePer1k:   rate,
-						askSats:     ask,
-						units:       units,
-						sellerPub:   strings.ToLower(strings.TrimSpace(peer.Pub)),
-						bonded:      g == string(nmu.GradeA) || g == string(nmu.GradeS),
-						hasLiveFeed: pk.FeedEndpoint != "",
-						domains:     pk.Domains,
-						shard:       pk.Shard,
-					})
-				}
-			}
+func localListingModeQuote(l store.SellListing, mode string, avgUnits uint32, totalUnits uint64) (uint64, uint64) {
+	switch nmu.PricingMode(mode) {
+	case nmu.ModeSpot:
+		dp := market.ParseDynamicPriceState(l.DynamicPricingJSON, l.PriceSats)
+		dp.PerUnitMode = l.PricePerUnit || dp.PerUnitMode
+		return dp.QuoteForFactPack(l.PriceSats, avgUnits, false, 0)
+	case nmu.ModePerQuery:
+		return l.QueryPriceSats, nmu.ComputeSatsPer1kUnits(l.QueryPriceSats, avgUnits)
+	case nmu.ModeSubscription:
+		capped := max(uint32(1), uint32(minU64(totalUnits, uint64(nmu.MaxUnitCount))))
+		return l.SubscriptionPriceSats, nmu.ComputeSatsPer1kUnits(l.SubscriptionPriceSats, capped)
+	default:
+		return 0, 0
+	}
+}
+
+func collectPeerTickerSamples(disc *discovery.Service, selfPub string) []tickerSample {
+	if disc == nil {
+		return nil
+	}
+	var samples []tickerSample
+	for _, peer := range disc.Peers() {
+		if strings.EqualFold(peer.Pub, selfPub) {
+			continue
+		}
+		peerPub := strings.ToLower(strings.TrimSpace(peer.Pub))
+		for _, pk := range peer.Packs {
+			samples = append(samples, peerPackTickerSamples(peerPub, pk)...)
 		}
 	}
+	return samples
+}
 
-	// Embedded Hub ls_nektar live KindOffer records.
-	if hubNode != nil {
-		if ls := hubNode.MarketLookup(); ls != nil {
-			qBytes, _ := json.Marshal(bstack.MarketQuery{Kind: bstack.KindOffer, Limit: 250})
-			if ans, lErr := ls.Lookup(ctx, &lookup.LookupQuestion{Service: bstack.LookupService, Query: qBytes}); lErr == nil && ans != nil {
-				if evs, ok := ans.Result.([]bstack.MarketEvent); ok {
-					for _, ev := range evs {
-						so, decErr := bstack.DecodeOfferPayload(ev.Payload.Body)
-						if decErr != nil {
-							continue
-						}
-						off := so.Offer
-						ont := strings.ToLower(strings.TrimSpace(off.OntologyID))
-						if ont == "" {
-							ont = "unpinned"
-						}
-						g := string(nmu.NormalizeGrade(off.Grade))
-						if g == "" {
-							g = string(nmu.GradeC)
-						}
-						pm := string(nmu.EffectivePricingMode(nmu.PricingMode(off.PricingMode)))
-						rate := off.SatsPer1kUnits
-						if rate == 0 && off.PriceSats > 0 {
-							rate = nmu.ComputeSatsPer1kUnits(off.PriceSats, off.UnitCount)
-						}
-						u := uint64(off.UnitCount)
-						if u == 0 {
-							u = 1
-						}
-						samples = append(samples, tickerSample{
-							ontologyID:  ont,
-							grade:       g,
-							pricingMode: pm,
-							ratePer1k:   rate,
-							askSats:     off.PriceSats,
-							units:       u,
-							sellerPub:   strings.ToLower(strings.TrimSpace(off.Pub)),
-							bonded:      off.BondOutpoint != "",
-							hasLiveFeed: off.FeedURL != "",
-							domains:     off.Domains,
-							shard:       off.Shard,
-						})
-					}
-				}
-			}
+func peerPackTickerSamples(peerPub string, pk discovery.PackRef) []tickerSample {
+	ont := firstNonEmpty(strings.ToLower(strings.TrimSpace(pk.OntologyID)), "unpinned")
+	g := firstNonEmpty(string(nmu.NormalizeGrade(pk.Grade)), string(nmu.GradeC))
+	modes := pk.EnabledModes
+	if len(modes) == 0 {
+		if pk.PricingMode != "" {
+			modes = []string{pk.PricingMode}
+		} else {
+			modes = []string{string(nmu.ModeSpot)}
 		}
 	}
+	units := uint64(pk.UnitCount)
+	if units == 0 {
+		units = uint64(maxInt(1, pk.Count))
+	}
+	var samples []tickerSample
+	for _, m := range modes {
+		pm := nmu.EffectivePricingMode(nmu.PricingMode(m))
+		ask, rate := peerPackModeQuote(pk, pm, units)
+		if ask == 0 && rate == 0 {
+			continue
+		}
+		samples = append(samples, tickerSample{
+			ontologyID:  ont,
+			grade:       g,
+			pricingMode: string(pm),
+			ratePer1k:   rate,
+			askSats:     ask,
+			units:       units,
+			sellerPub:   peerPub,
+			bonded:      g == string(nmu.GradeA) || g == string(nmu.GradeS),
+			hasLiveFeed: pk.FeedEndpoint != "",
+			domains:     pk.Domains,
+			shard:       pk.Shard,
+		})
+	}
+	return samples
+}
 
+func peerPackModeQuote(pk discovery.PackRef, pm nmu.PricingMode, units uint64) (uint64, uint64) {
+	switch pm {
+	case nmu.ModeSpot:
+		rate := pk.SatsPer1kUnits
+		if rate == 0 && pk.PriceSats > 0 {
+			rate = nmu.ComputeSatsPer1kUnits(pk.PriceSats, pk.UnitCount)
+		}
+		return pk.PriceSats, rate
+	case nmu.ModePerQuery:
+		return pk.QueryPriceSats, nmu.ComputeSatsPer1kUnits(pk.QueryPriceSats, pk.UnitCount)
+	case nmu.ModeSubscription:
+		capped := max(uint32(1), uint32(minU64(units, uint64(nmu.MaxUnitCount))))
+		return pk.SubscriptionPriceSats, nmu.ComputeSatsPer1kUnits(pk.SubscriptionPriceSats, capped)
+	default:
+		return 0, 0
+	}
+}
+
+func collectHubTickerSamples(ctx context.Context, hubNode *hub.Node) []tickerSample {
+	if hubNode == nil {
+		return nil
+	}
+	ls := hubNode.MarketLookup()
+	if ls == nil {
+		return nil
+	}
+	qBytes, _ := json.Marshal(bstack.MarketQuery{Kind: bstack.KindOffer, Limit: 250})
+	ans, lErr := ls.Lookup(ctx, &lookup.LookupQuestion{Service: bstack.LookupService, Query: qBytes})
+	if lErr != nil || ans == nil {
+		return nil
+	}
+	evs, ok := ans.Result.([]bstack.MarketEvent)
+	if !ok {
+		return nil
+	}
+	var samples []tickerSample
+	for _, ev := range evs {
+		so, decErr := bstack.DecodeOfferPayload(ev.Payload.Body)
+		if decErr != nil {
+			continue
+		}
+		off := so.Offer
+		rate := off.SatsPer1kUnits
+		if rate == 0 && off.PriceSats > 0 {
+			rate = nmu.ComputeSatsPer1kUnits(off.PriceSats, off.UnitCount)
+		}
+		u := maxU64(1, uint64(off.UnitCount))
+		samples = append(samples, tickerSample{
+			ontologyID:  firstNonEmpty(strings.ToLower(strings.TrimSpace(off.OntologyID)), "unpinned"),
+			grade:       firstNonEmpty(string(nmu.NormalizeGrade(off.Grade)), string(nmu.GradeC)),
+			pricingMode: string(nmu.EffectivePricingMode(nmu.PricingMode(off.PricingMode))),
+			ratePer1k:   rate,
+			askSats:     off.PriceSats,
+			units:       u,
+			sellerPub:   strings.ToLower(strings.TrimSpace(off.Pub)),
+			bonded:      off.BondOutpoint != "",
+			hasLiveFeed: off.FeedURL != "",
+			domains:     off.Domains,
+			shard:       off.Shard,
+		})
+	}
+	return samples
+}
+
+func sampleMatchesTickerFilter(s tickerSample, wantOnt, wantGrade, wantMode, wantDom string) bool {
+	if wantOnt != "" && s.ontologyID != wantOnt {
+		return false
+	}
+	if wantGrade != "" && s.grade != wantGrade {
+		return false
+	}
+	if wantMode != "" && s.pricingMode != wantMode {
+		return false
+	}
+	if wantDom == "" {
+		return true
+	}
+	for _, d := range s.domains {
+		if strings.EqualFold(strings.TrimSpace(d), wantDom) {
+			return true
+		}
+	}
+	return false
+}
+
+func aggregateTickerBuckets(samples []tickerSample, filter TickerFilter) map[string]*tickerBucket {
 	wantOnt := strings.ToLower(strings.TrimSpace(filter.OntologyID))
 	wantGrade := string(nmu.NormalizeGrade(filter.Grade))
 	wantMode := string(nmu.NormalizePricingMode(filter.PricingMode))
 	wantDom := strings.ToLower(strings.TrimSpace(filter.Domain))
 
-	type bucket struct {
-		ontologyID string
-		grade      string
-		mode       string
-		rates      []uint64
-		minAsk     uint64
-		offers     int
-		bondedSet  map[string]bool
-		liveFeeds  int
-		units      uint64
-		domSet     map[string]bool
-		shardSet   map[string]bool
-	}
-	buckets := make(map[string]*bucket)
-
+	buckets := make(map[string]*tickerBucket)
 	for _, s := range samples {
-		if wantOnt != "" && s.ontologyID != wantOnt {
+		if !sampleMatchesTickerFilter(s, wantOnt, wantGrade, wantMode, wantDom) {
 			continue
-		}
-		if wantGrade != "" && s.grade != wantGrade {
-			continue
-		}
-		if wantMode != "" && s.pricingMode != wantMode {
-			continue
-		}
-		if wantDom != "" {
-			domMatch := false
-			for _, d := range s.domains {
-				if strings.EqualFold(strings.TrimSpace(d), wantDom) {
-					domMatch = true
-					break
-				}
-			}
-			if !domMatch {
-				continue
-			}
 		}
 		key := s.ontologyID + "|" + s.grade + "|" + s.pricingMode
 		b := buckets[key]
 		if b == nil {
-			b = &bucket{
+			b = &tickerBucket{
 				ontologyID: s.ontologyID,
 				grade:      s.grade,
 				mode:       s.pricingMode,
@@ -967,7 +983,10 @@ func BuildCommodityTickerFrom(
 			b.shardSet[s.shard] = true
 		}
 	}
+	return buckets
+}
 
+func buildTickerRows(buckets map[string]*tickerBucket) []CommodityTickerRow {
 	rows := make([]CommodityTickerRow, 0, len(buckets))
 	for _, b := range buckets {
 		sort.Slice(b.rates, func(i, j int) bool { return b.rates[i] < b.rates[j] })
@@ -981,16 +1000,8 @@ func BuildCommodityTickerFrom(
 				medRate = (b.rates[mid-1] + b.rates[mid]) / 2
 			}
 		}
-		doms := make([]string, 0, len(b.domSet))
-		for d := range b.domSet {
-			doms = append(doms, d)
-		}
-		sort.Strings(doms)
-		shards := make([]string, 0, len(b.shardSet))
-		for sh := range b.shardSet {
-			shards = append(shards, sh)
-		}
-		sort.Strings(shards)
+		doms := sortedMapKeys(b.domSet)
+		shards := sortedMapKeys(b.shardSet)
 		if len(shards) > 5 {
 			shards = shards[:5]
 		}
@@ -1022,9 +1033,40 @@ func BuildCommodityTickerFrom(
 		}
 		return rows[i].PricingMode < rows[j].PricingMode
 	})
+	return rows
+}
 
+func sortedMapKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// BuildCommodityTickerFrom builds a standardized NMU-1 Commodity Ticker snapshot from any runtime bundle
+// (shared by HTTP GET /v1/market/ticker, Dashboard /state, MCP marketContract, and offline `nektar ticker`).
+func BuildCommodityTickerFrom(
+	ctx context.Context,
+	mem *memory.Service,
+	disc *discovery.Service,
+	hubNode *hub.Node,
+	publicURL string,
+	filter TickerFilter,
+) CommodityTickerResponse {
+	selfPub := ""
+	if mem != nil && mem.Chain() != nil {
+		selfPub = strings.ToLower(strings.TrimSpace(mem.Chain().IdentityPubHex()))
+	}
+	var samples []tickerSample
+	samples = append(samples, collectLocalTickerSamples(ctx, mem, publicURL, selfPub)...)
+	samples = append(samples, collectPeerTickerSamples(disc, selfPub)...)
+	samples = append(samples, collectHubTickerSamples(ctx, hubNode)...)
+
+	buckets := aggregateTickerBuckets(samples, filter)
 	return CommodityTickerResponse{
-		Rows:         rows,
+		Rows:         buildTickerRows(buckets),
 		UpdatedAt:    time.Now().Unix(),
 		AdvisoryNote: nmu.AdvisoryNMUNote,
 	}
@@ -1034,11 +1076,46 @@ func (a *App) summarizeLocalListing(ctx context.Context, l store.SellListing, ha
 	return summarizeLocalListingFrom(ctx, a.mem, l, hasActiveBond, feedEP)
 }
 
+func classifyListingFragment(ctx context.Context, mem *memory.Service, f store.FragmentRow, hasActiveBond bool, feedEP string) (nmu.Grade, uint32, string) {
+	fOnt, edgesRoot, _ := mem.DB().GetFragmentGraphMeta(f.Shard, f.Seq) //nolint:contextcheck // store.DB has no ctx
+	if fOnt == "" {
+		fOnt = strings.ToLower(strings.TrimSpace(f.OntologyID))
+	}
+	var triples []reasoning.Triple
+	if len(f.TriplesJSON) > 0 {
+		if uErr := json.Unmarshal(f.TriplesJSON, &triples); uErr != nil {
+			log.Printf("server: corrupt triples_json on %s#%d: %v", f.Shard, f.Seq, uErr)
+		}
+	}
+	if edges, eErr := mem.DB().ListKnowledgeEdges(store.KnowledgeEdgeFilter{Shard: f.Shard, Seq: f.Seq, Status: "accepted", Limit: 512}); eErr == nil { //nolint:contextcheck // store.DB has no ctx
+		for _, ke := range edges {
+			triples = append(triples, reasoning.Triple{Subject: ke.Subject, Predicate: ke.Predicate, Object: ke.Object, Hash: ke.TripleHash})
+		}
+	}
+	var allowed map[string]struct{}
+	if fOnt != "" {
+		allowed = mem.ResolveOntologyPredicateSet(ctx, fOnt)
+	}
+	cls := nmu.ClassifyFragmentGrade(nmu.FragmentGradeInput{
+		HasCleanText:           true,
+		Distilled:              f.Distilled || len(edgesRoot) == 64,
+		OntologyID:             fOnt,
+		Triples:                triples,
+		AllowedPredicates:      allowed,
+		MangleConsistent:       true,
+		EdgesRoot:              edgesRoot,
+		MPEHasOntologyAndEdges: len(fOnt) == 64 && len(edgesRoot) == 64,
+		ActiveBond:             hasActiveBond,
+		LiveFeedURL:            feedEP,
+	})
+	return cls.Grade, max(uint32(1), cls.UnitCount), fOnt
+}
+
 func summarizeLocalListingFrom(ctx context.Context, mem *memory.Service, l store.SellListing, hasActiveBond bool, feedEP string) (bestGrade nmu.Grade, totalUnits uint64, avgUnits uint32, ontID string) {
 	if mem == nil || mem.DB() == nil {
 		return nmu.GradeC, 0, 1, ""
 	}
-	frags, err := mem.DB().ListFragments(l.Shard)
+	frags, err := mem.DB().ListFragments(l.Shard) //nolint:contextcheck // store.DB has no ctx
 	if err != nil {
 		return nmu.GradeC, 0, 1, ""
 	}
@@ -1048,59 +1125,19 @@ func summarizeLocalListingFrom(ctx context.Context, mem *memory.Service, l store
 			continue
 		}
 		count++
-		fOnt, edgesRoot, _ := mem.DB().GetFragmentGraphMeta(f.Shard, f.Seq)
-		if fOnt == "" {
-			fOnt = strings.ToLower(strings.TrimSpace(f.OntologyID))
-		}
+		grade, units, fOnt := classifyListingFragment(ctx, mem, f, hasActiveBond, feedEP)
 		if ontID == "" && len(fOnt) == 64 {
 			ontID = fOnt
 		}
-		var triples []reasoning.Triple
-		if len(f.TriplesJSON) > 0 {
-			if uErr := json.Unmarshal(f.TriplesJSON, &triples); uErr != nil {
-				log.Printf("server: corrupt triples_json on %s#%d: %v", f.Shard, f.Seq, uErr)
-			}
+		if nmu.GradeRank(grade) > nmu.GradeRank(bestGrade) {
+			bestGrade = grade
 		}
-		if edges, eErr := mem.DB().ListKnowledgeEdges(store.KnowledgeEdgeFilter{Shard: f.Shard, Seq: f.Seq, Status: "accepted", Limit: 512}); eErr == nil {
-			for _, ke := range edges {
-				triples = append(triples, reasoning.Triple{Subject: ke.Subject, Predicate: ke.Predicate, Object: ke.Object, Hash: ke.TripleHash})
-			}
-		}
-		var allowed map[string]struct{}
-		if fOnt != "" {
-			allowed = mem.ResolveOntologyPredicateSet(ctx, fOnt)
-		}
-		cls := nmu.ClassifyFragmentGrade(nmu.FragmentGradeInput{
-			HasCleanText:           true,
-			Distilled:              f.Distilled || len(edgesRoot) == 64,
-			OntologyID:             fOnt,
-			Triples:                triples,
-			AllowedPredicates:      allowed,
-			MangleConsistent:       true,
-			EdgesRoot:              edgesRoot,
-			MPEHasOntologyAndEdges: len(fOnt) == 64 && len(edgesRoot) == 64,
-			ActiveBond:             hasActiveBond,
-			LiveFeedURL:            feedEP,
-		})
-		if nmu.GradeRank(cls.Grade) > nmu.GradeRank(bestGrade) {
-			bestGrade = cls.Grade
-		}
-		u := cls.UnitCount
-		if u == 0 {
-			u = 1
-		}
-		totalUnits += uint64(u)
+		totalUnits += uint64(units)
 	}
 	if count == 0 {
 		return nmu.GradeC, 0, 1, ontID
 	}
-	avg := totalUnits / uint64(count)
-	if avg == 0 {
-		avg = 1
-	}
-	if avg > uint64(nmu.MaxUnitCount) {
-		avg = uint64(nmu.MaxUnitCount)
-	}
+	avg := minU64(maxU64(1, totalUnits/uint64(count)), uint64(nmu.MaxUnitCount))
 	return bestGrade, totalUnits, uint32(avg), ontID
 }
 
@@ -1108,13 +1145,6 @@ func shortRandHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
-}
-
-func maxU32(a, b uint32) uint32 {
-	if a > b {
-		return a
-	}
-	return b
 }
 
 func maxU64(a, b uint64) uint64 {

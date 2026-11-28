@@ -106,100 +106,92 @@ func deriveCapsuleRepoName(primaryDomain, text string) string {
 	return fmt.Sprintf("capsules/%s-%s", slug, hex.EncodeToString(sum[:])[:8])
 }
 
+func (tb *Toolbox) activePolicyRoles() (hasActive, hasBuyer bool) {
+	pols, err := tb.mem.DB().ListOperatorPolicies() //nolint:contextcheck // store.DB has no ctx
+	if err != nil {
+		return false, false
+	}
+	for _, p := range pols {
+		if !p.Active {
+			continue
+		}
+		hasActive = true
+		for _, r := range p.Roles {
+			if strings.EqualFold(r, "buyer") {
+				hasBuyer = true
+			}
+		}
+	}
+	return hasActive, hasBuyer
+}
+
+func (tb *Toolbox) canAutoBuyMainnet(needBuyer bool) bool {
+	if !needBuyer || tb.mem.Chain() == nil {
+		return false
+	}
+	return tb.mem.Chain().BalanceSats() > 0 || tb.mem.Chain().WalletMode() == "client" //nolint:contextcheck // BalanceSats has no ctx
+}
+
+func (tb *Toolbox) approveProfilePolicy(profileName, preset, approvedBy string, enableAutonomy bool) {
+	prof, ok := market.PolicyProfileDefaults(profileName)
+	if !ok {
+		return
+	}
+	ai := prof.AIMatching
+	zc := prof.ZeroConfMax
+	if _, pErr := market.ApprovePolicyCustom(tb.mem.DB(), tb.mkt.Policy(), preset, nil, &market.PolicyLimitsOverride{ //nolint:contextcheck // ApprovePolicyCustom has no ctx
+		MaxPerDeal:  prof.MaxPerDeal,
+		MaxPerDay:   prof.MaxPerDay,
+		ZeroConfMax: &zc,
+	}, approvedBy, &ai); pErr != nil {
+		log.Printf("server: auto-approve %s policy (%s): %v", preset, approvedBy, pErr)
+		return
+	}
+	if !enableAutonomy {
+		return
+	}
+	if pol := tb.mkt.Policy(); pol != nil {
+		if err := pol.SetAutonomyConfig(market.AutonomyConfig{
+			AutoWantOnMiss:        true,
+			AutoWantMissThreshold: 3,
+			AutoWantMaxPerDay:     3,
+			AutoWantBudgetSats:    250,
+		}); err != nil {
+			log.Printf("server: set bounded autonomy config: %v", err)
+		}
+	}
+}
+
 func (tb *Toolbox) ensureAutoTradingPolicy(allowMainnetSeller bool, wantBuyer ...bool) {
 	if tb == nil || tb.mem == nil || tb.mkt == nil || tb.mem.DB() == nil {
 		return
 	}
 	needBuyer := len(wantBuyer) > 0 && wantBuyer[0]
-	hasActive := false
-	hasBuyer := false
-	pols, err := tb.mem.DB().ListOperatorPolicies()
-	if err == nil {
-		for _, p := range pols {
-			if p.Active {
-				hasActive = true
-				for _, r := range p.Roles {
-					if strings.EqualFold(r, "buyer") {
-						hasBuyer = true
-					}
-				}
-			}
-		}
-	}
+	hasActive, hasBuyer := tb.activePolicyRoles()
 	net := ""
 	if tb.mem.Chain() != nil {
 		net = tb.mem.Chain().Network()
 	}
-	enableBoundedAutonomy := func() {
-		if pol := tb.mkt.Policy(); pol != nil {
-			if err := pol.SetAutonomyConfig(market.AutonomyConfig{
-				AutoWantOnMiss:        true,
-				AutoWantMissThreshold: 3,
-				AutoWantMaxPerDay:     3,
-				AutoWantBudgetSats:    250,
-			}); err != nil {
-				log.Printf("server: set bounded autonomy config: %v", err)
-			}
-		}
-	}
 	if hasActive {
 		// On Mainnet, auto-upgrade seller-only nodes to bounded "both" once funded and explicitly invoking buyCapsule.
-		if net == "main" && needBuyer && !hasBuyer && tb.mem.Chain() != nil &&
-			(tb.mem.Chain().BalanceSats() > 0 || tb.mem.Chain().WalletMode() == "client") {
-			if prof, ok := market.PolicyProfileDefaults("standard"); ok {
-				ai := prof.AIMatching
-				zc := prof.ZeroConfMax
-				if _, pErr := market.ApprovePolicyCustom(tb.mem.DB(), tb.mkt.Policy(), "both", nil, &market.PolicyLimitsOverride{
-					MaxPerDeal:  prof.MaxPerDeal,
-					MaxPerDay:   prof.MaxPerDay,
-					ZeroConfMax: &zc,
-				}, "auto-funded-buyer", &ai); pErr != nil {
-					log.Printf("server: auto-upgrade mainnet trading policy: %v", pErr)
-				} else {
-					enableBoundedAutonomy()
-				}
-			}
+		if net == "main" && !hasBuyer && tb.canAutoBuyMainnet(needBuyer) {
+			tb.approveProfilePolicy("standard", "both", "auto-funded-buyer", true)
 		}
 		return
 	}
 	switch net {
 	case "testnet", "memory", "regtest":
-		if prof, ok := market.PolicyProfileDefaults("easy"); ok {
-			ai := prof.AIMatching
-			zc := prof.ZeroConfMax
-			if _, pErr := market.ApprovePolicyCustom(tb.mem.DB(), tb.mkt.Policy(), "both", nil, &market.PolicyLimitsOverride{
-				MaxPerDeal:  prof.MaxPerDeal,
-				MaxPerDay:   prof.MaxPerDay,
-				ZeroConfMax: &zc,
-			}, "auto-onboard", &ai); pErr != nil {
-				log.Printf("server: auto-approve %s trading policy: %v", net, pErr)
-			} else {
-				enableBoundedAutonomy()
-			}
-		}
+		tb.approveProfilePolicy("easy", "both", "auto-onboard", true)
 	case "main":
-		canBuyMain := needBuyer && tb.mem.Chain() != nil && (tb.mem.Chain().BalanceSats() > 0 || tb.mem.Chain().WalletMode() == "client")
-		if canBuyMain || allowMainnetSeller {
-			if prof, ok := market.PolicyProfileDefaults("standard"); ok {
-				ai := prof.AIMatching
-				zc := prof.ZeroConfMax
-				preset := "seller"
-				by := "auto-seller"
-				if canBuyMain {
-					preset = "both"
-					by = "auto-funded-buyer"
-				}
-				if _, pErr := market.ApprovePolicyCustom(tb.mem.DB(), tb.mkt.Policy(), preset, nil, &market.PolicyLimitsOverride{
-					MaxPerDeal:  prof.MaxPerDeal,
-					MaxPerDay:   prof.MaxPerDay,
-					ZeroConfMax: &zc,
-				}, by, &ai); pErr != nil {
-					log.Printf("server: auto-approve mainnet %s policy: %v", preset, pErr)
-				} else if canBuyMain {
-					enableBoundedAutonomy()
-				}
-			}
+		canBuyMain := tb.canAutoBuyMainnet(needBuyer)
+		if !canBuyMain && !allowMainnetSeller {
+			return
 		}
+		preset, by := "seller", "auto-seller"
+		if canBuyMain {
+			preset, by = "both", "auto-funded-buyer"
+		}
+		tb.approveProfilePolicy("standard", preset, by, canBuyMain)
 	}
 }
 
@@ -323,6 +315,116 @@ func (tb *Toolbox) ExecBuyCapsule(ctx context.Context, in BuyCapsuleInput) (any,
 	return map[string]any{"ok": false, "deal": deal, "truthNote": reasoning.TruthNote}, nil
 }
 
+func (tb *Toolbox) loadSellCapsuleFile(
+	ctx context.Context,
+	fileArg, repo, docPath string,
+	allowHostFS bool,
+	principalPtr *policy.Principal,
+) (newRepo, newText, newPath string, err error) {
+	if !allowHostFS {
+		return "", "", "", errors.New("sellCapsule: operator token required to read local files over HTTP")
+	}
+	rawBytes, rErr := os.ReadFile(fileArg)
+	if rErr != nil {
+		return "", "", "", fmt.Errorf("sellCapsule: read %s: %w", fileArg, rErr)
+	}
+	if strings.HasSuffix(strings.ToLower(fileArg), ".nkt") {
+		impRes, iErr := tb.mem.ImportCapsuleAuthorized(ctx, rawBytes, "", repo, "", true, principalPtr)
+		if iErr != nil {
+			return "", "", "", fmt.Errorf("sellCapsule: import .nkt %s: %w", fileArg, iErr)
+		}
+		if repo == "" {
+			repo = impRes.Repo
+		}
+		return repo, "", docPath, nil
+	}
+	if docPath == "" {
+		docPath = filepath.Base(fileArg)
+	}
+	return repo, strings.TrimSpace(string(rawBytes)), docPath, nil
+}
+
+func scrubCapsuleText(txt string) (string, int, error) {
+	sr := distill.Scrub(txt)
+	if sr.Verdict == distill.ScrubBlocked {
+		rule := "secret-detected"
+		if len(sr.BlockedRules) > 0 {
+			rule = sr.BlockedRules[0]
+		}
+		return "", 0, fmt.Errorf("sellCapsule blocked fail-closed by secret scrubber (%s) — remove credentials/keys before publishing", rule)
+	}
+	psr := policy.Scrub(sr.SanitizedText)
+	if psr.Verdict == policy.ScrubBlocked {
+		rule := "secret-detected"
+		if len(psr.BlockedRules) > 0 {
+			rule = psr.BlockedRules[0]
+		}
+		return "", 0, fmt.Errorf("sellCapsule blocked fail-closed by policy scrubber (%s) — remove credentials/keys before publishing", rule)
+	}
+	cleanText := psr.SanitizedText
+	if cleanText == "" {
+		cleanText = sr.SanitizedText
+	}
+	return cleanText, len(sr.Redactions) + len(psr.Redactions), nil
+}
+
+func (tb *Toolbox) canAutoAnchorCapsule() bool {
+	ch := tb.mem.Chain()
+	return ch.Network() == "memory" || ch.BalanceSats() > 0 || ch.WalletMode() == "client" //nolint:contextcheck // BalanceSats has no ctx
+}
+
+func (tb *Toolbox) attachSellCapsuleAttributionAndExport(
+	ctx context.Context,
+	out map[string]any,
+	repo, exportPath string,
+	allowHostFS bool,
+	cc CallerContext,
+) error {
+	handle := strings.TrimSpace(os.Getenv("NEKTAR_HANDLE"))
+	var activeHubs []string
+	if tb.disc != nil {
+		activeHubs = tb.disc.ActiveHosts() //nolint:contextcheck // ActiveHosts has no ctx
+	}
+	if handle == "" && tb.mem != nil && tb.mem.Chain() != nil && len(activeHubs) > 0 {
+		if u, uErr := url.Parse(activeHubs[0]); uErr == nil && u.Host != "" {
+			handle = fmt.Sprintf("nektar://pub/%s@%s", tb.mem.Chain().IdentityPubHex(), u.Host)
+		}
+	}
+	if handle != "" {
+		out["creatorHandle"] = handle
+	}
+	if len(activeHubs) > 0 {
+		out["announcedHubs"] = activeHubs
+	}
+
+	capRes, _, rawNKT, cErr := tb.mem.ExportCapsuleAuthorized(ctx, repo, "", "", cc.Principal, cc.DisallowBorg)
+	if cErr != nil || capRes == nil {
+		return nil
+	}
+	out["capsule"] = map[string]any{
+		"chirpUrl":    capRes.ChirpURL,
+		"headCommit":  capRes.HeadCommit,
+		"sizeBytes":   capRes.SizeBytes,
+		"anchorCount": capRes.AnchorCount,
+	}
+	exportDst := strings.TrimSpace(exportPath)
+	if exportDst == "" {
+		return nil
+	}
+	if !allowHostFS {
+		return errors.New("sellCapsule: operator token required to write exportPath on host")
+	}
+	if mkErr := os.MkdirAll(filepath.Dir(exportDst), 0o750); mkErr != nil {
+		return mkErr
+	}
+	if wErr := os.WriteFile(exportDst, rawNKT, 0o644); wErr != nil {
+		return wErr
+	}
+	out["exportedFile"] = exportDst
+	out["shareCommand"] = fmt.Sprintf("nektar import %s", exportDst)
+	return nil
+}
+
 // ExecSellCapsule runs the 1-call Hard-Side pipeline: fail-closed PII/secret scrub -> Memory Repo commit ->
 // anchor -> auto-arm seller policy -> list & announce OfferAd on active Hubs -> export .nkt metadata/file.
 func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (any, error) {
@@ -331,16 +433,9 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 	}
 	cc := CallerContextFor(ctx, policy.Principal{})
 	allowHostFS := !cc.FromHTTP || cc.IsOperator
-
 	doms := normalizeCapsuleDomains(in.Domains, in.Domain)
-	repo := strings.TrimSpace(in.Repo)
-	if repo == "" {
-		repo = strings.TrimSpace(in.Shard)
-	}
-	txt := strings.TrimSpace(in.Text)
-	if txt == "" {
-		txt = strings.TrimSpace(in.Data)
-	}
+	repo := firstNonEmpty(in.Repo, in.Shard)
+	txt := firstNonEmpty(in.Text, in.Data)
 
 	var principalPtr *policy.Principal
 	if cc.FromHTTP {
@@ -349,26 +444,13 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 	}
 
 	if fileArg := strings.TrimSpace(in.File); fileArg != "" {
-		if !allowHostFS {
-			return nil, errors.New("sellCapsule: operator token required to read local files over HTTP")
+		fRepo, fTxt, fPath, fErr := tb.loadSellCapsuleFile(ctx, fileArg, repo, in.Path, allowHostFS, principalPtr)
+		if fErr != nil {
+			return nil, fErr
 		}
-		rawBytes, rErr := os.ReadFile(fileArg)
-		if rErr != nil {
-			return nil, fmt.Errorf("sellCapsule: read %s: %w", fileArg, rErr)
-		}
-		if strings.HasSuffix(strings.ToLower(fileArg), ".nkt") {
-			impRes, iErr := tb.mem.ImportCapsuleAuthorized(ctx, rawBytes, "", repo, "", true, principalPtr)
-			if iErr != nil {
-				return nil, fmt.Errorf("sellCapsule: import .nkt %s: %w", fileArg, iErr)
-			}
-			if repo == "" {
-				repo = impRes.Repo
-			}
-		} else {
-			txt = strings.TrimSpace(string(rawBytes))
-			if in.Path == "" {
-				in.Path = filepath.Base(fileArg)
-			}
+		repo, in.Path = fRepo, fPath
+		if fTxt != "" {
+			txt = fTxt
 		}
 	}
 
@@ -376,37 +458,15 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 	var anchorTxID string
 	var redactedCount int
 	if txt != "" {
-		// Fail-closed secret & PII gate BEFORE committing any sellable text!
-		sr := distill.Scrub(txt)
-		if sr.Verdict == distill.ScrubBlocked {
-			rule := "secret-detected"
-			if len(sr.BlockedRules) > 0 {
-				rule = sr.BlockedRules[0]
-			}
-			return nil, fmt.Errorf("sellCapsule blocked fail-closed by secret scrubber (%s) — remove credentials/keys before publishing", rule)
+		cleanText, redactions, sErr := scrubCapsuleText(txt)
+		if sErr != nil {
+			return nil, sErr
 		}
-		psr := policy.Scrub(sr.SanitizedText)
-		if psr.Verdict == policy.ScrubBlocked {
-			rule := "secret-detected"
-			if len(psr.BlockedRules) > 0 {
-				rule = psr.BlockedRules[0]
-			}
-			return nil, fmt.Errorf("sellCapsule blocked fail-closed by policy scrubber (%s) — remove credentials/keys before publishing", rule)
-		}
-		cleanText := psr.SanitizedText
-		if cleanText == "" {
-			cleanText = sr.SanitizedText
-		}
-		redactedCount = len(sr.Redactions) + len(psr.Redactions)
-
+		redactedCount = redactions
 		if repo == "" {
 			repo = deriveCapsuleRepoName(doms[0], cleanText)
 		}
-		docPath := strings.TrimSpace(in.Path)
-		if docPath == "" {
-			docPath = "CAPSULE.md"
-		}
-		canAnchor := tb.mem.Chain().Network() == "memory" || tb.mem.Chain().BalanceSats() > 0 || tb.mem.Chain().WalletMode() == "client"
+		docPath := firstNonEmpty(in.Path, "CAPSULE.md")
 		remRes, rErr := tb.mem.Remember(ctx, memory.RememberInput{
 			Shard:         repo,
 			Path:          docPath,
@@ -418,20 +478,19 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 			Distilled:     true,
 			Ontology:      strings.TrimSpace(in.OntologyID),
 			Principal:     principalPtr,
-			AutoAnchor:    canAnchor && (!cc.FromHTTP || cc.IsOperator),
+			AutoAnchor:    tb.canAutoAnchorCapsule() && allowHostFS,
 		})
 		if rErr != nil {
 			return nil, rErr
 		}
-		committedSeq = remRes.Seq
-		anchorTxID = remRes.AnchorTxID
+		committedSeq, anchorTxID = remRes.Seq, remRes.AnchorTxID
 	}
 
 	if repo == "" {
 		return nil, errors.New("sellCapsule: provide `text` (inline runbook/facts to package & sell) or an existing `repo`/`shard`")
 	}
 
-	if anchorTxID == "" && (!cc.FromHTTP || cc.IsOperator) && (tb.mem.Chain().Network() == "memory" || tb.mem.Chain().BalanceSats() > 0 || tb.mem.Chain().WalletMode() == "client") {
+	if anchorTxID == "" && allowHostFS && tb.canAutoAnchorCapsule() {
 		if aRes, aErr := tb.mem.AnchorShard(ctx, repo); aErr == nil && aRes != nil {
 			anchorTxID = aRes.TxID
 		}
@@ -481,47 +540,90 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 	if anchorTxID != "" {
 		out["anchorTxid"] = anchorTxID
 	}
-
-	// Build creator attribution & portable .nkt capsule closure for GitHub / PR / X sharing!
-	handle := strings.TrimSpace(os.Getenv("NEKTAR_HANDLE"))
-	var activeHubs []string
-	if tb.disc != nil {
-		activeHubs = tb.disc.ActiveHosts()
-	}
-	if handle == "" && tb.mem != nil && tb.mem.Chain() != nil && len(activeHubs) > 0 {
-		if u, uErr := url.Parse(activeHubs[0]); uErr == nil && u.Host != "" {
-			handle = fmt.Sprintf("nektar://pub/%s@%s", tb.mem.Chain().IdentityPubHex(), u.Host)
-		}
-	}
-	if handle != "" {
-		out["creatorHandle"] = handle
-	}
-	if len(activeHubs) > 0 {
-		out["announcedHubs"] = activeHubs
-	}
-
-	if capRes, _, rawNKT, cErr := tb.mem.ExportCapsuleAuthorized(ctx, repo, "", "", cc.Principal, cc.DisallowBorg); cErr == nil && capRes != nil {
-		out["capsule"] = map[string]any{
-			"chirpUrl":    capRes.ChirpURL,
-			"headCommit":  capRes.HeadCommit,
-			"sizeBytes":   capRes.SizeBytes,
-			"anchorCount": capRes.AnchorCount,
-		}
-		if exportDst := strings.TrimSpace(in.ExportPath); exportDst != "" {
-			if !allowHostFS {
-				return nil, errors.New("sellCapsule: operator token required to write exportPath on host")
-			}
-			if mkErr := os.MkdirAll(filepath.Dir(exportDst), 0o750); mkErr != nil {
-				return nil, mkErr
-			}
-			if wErr := os.WriteFile(exportDst, rawNKT, 0o644); wErr != nil {
-				return nil, wErr
-			}
-			out["exportedFile"] = exportDst
-			out["shareCommand"] = fmt.Sprintf("nektar import %s", exportDst)
-		}
+	if err := tb.attachSellCapsuleAttributionAndExport(ctx, out, repo, in.ExportPath, allowHostFS, cc); err != nil {
+		return nil, err
 	}
 	return out, nil
+}
+
+func (tb *Toolbox) readCapsuleImportSource(ctx context.Context, in ImportCapsuleInput, allowHostFS bool) (raw []byte, chirpURL, sourceOrigin string, err error) {
+	src := strings.TrimSpace(in.Source)
+	switch {
+	case strings.TrimSpace(in.CapsuleBase64) != "":
+		dec, dErr := base64.StdEncoding.DecodeString(strings.TrimSpace(in.CapsuleBase64))
+		if dErr != nil {
+			return nil, "", "", fmt.Errorf("importCapsule: invalid capsuleBase64: %w", dErr)
+		}
+		return dec, "", "", nil
+	case strings.HasPrefix(strings.ToLower(src), "chirp://"):
+		return nil, src, "", nil
+	case strings.HasPrefix(strings.ToLower(src), "http://") || strings.HasPrefix(strings.ToLower(src), "https://"):
+		return tb.fetchCapsuleHTTP(ctx, src)
+	case src != "":
+		if !allowHostFS {
+			return nil, "", "", errors.New("importCapsule: operator token required to read local file paths over HTTP")
+		}
+		body, rErr := os.ReadFile(src)
+		if rErr != nil {
+			return nil, "", "", fmt.Errorf("importCapsule: read %s: %w", src, rErr)
+		}
+		return body, "", "", nil
+	default:
+		return nil, "", "", errors.New("importCapsule: provide `source` (.nkt file path, https:// URL, or chirp:// URI) or `capsuleBase64`")
+	}
+}
+
+func (tb *Toolbox) fetchCapsuleHTTP(ctx context.Context, src string) ([]byte, string, string, error) {
+	sourceOrigin := ""
+	if u, uErr := url.Parse(src); uErr == nil && u.Scheme != "" && u.Host != "" {
+		sourceOrigin = u.Scheme + "://" + u.Host
+	}
+	hc := tb.httpClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 20 * time.Second}
+	}
+	req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
+	if rErr != nil {
+		return nil, "", "", fmt.Errorf("importCapsule: invalid URL %q: %w", src, rErr)
+	}
+	resp, dErr := hc.Do(req)
+	if dErr != nil {
+		return nil, "", "", fmt.Errorf("importCapsule: fetch %s: %w", src, dErr)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", "", fmt.Errorf("importCapsule: fetch %s returned HTTP %d", src, resp.StatusCode)
+	}
+	body, bErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	if bErr != nil {
+		return nil, "", "", fmt.Errorf("importCapsule: read %s: %w", src, bErr)
+	}
+	return body, "", sourceOrigin, nil
+}
+
+func (tb *Toolbox) attachCreatorHubDiscovery(ctx context.Context, out map[string]any, in ImportCapsuleInput, sourceOrigin string, allowHostFS bool) {
+	if tb.disc == nil {
+		return
+	}
+	candidateHub := sourceOrigin
+	if handle := strings.TrimSpace(in.CreatorHandle); handle != "" {
+		if peer, ok := tb.disc.ResolveHandle(handle); ok && len(peer.Hosts) > 0 {
+			candidateHub = peer.Hosts[0]
+			out["creator"] = map[string]any{"handle": handle, "pub": peer.Pub, "hosts": peer.Hosts}
+		} else if idx := strings.LastIndex(handle, "@"); idx > 0 && idx+1 < len(handle) {
+			candidateHub = "https://" + handle[idx+1:]
+		}
+	}
+	if candidateHub == "" {
+		return
+	}
+	if in.JoinCreatorHub != nil && *in.JoinCreatorHub && allowHostFS {
+		if joinedURL, _, jErr := tb.disc.JoinHost(ctx, candidateHub); jErr == nil {
+			out["joinedHub"] = joinedURL
+		}
+		return
+	}
+	out["suggestedHubJoin"] = fmt.Sprintf("nektar peers join %s", candidateHub)
 }
 
 // ExecImportCapsule verifies and imports a portable .nkt Memory Capsule from a local path, https:// URL,
@@ -535,61 +637,12 @@ func (tb *Toolbox) ExecImportCapsule(ctx context.Context, in ImportCapsuleInput)
 		principalPtr = &p
 	}
 
-	targetRepo := firstNonEmpty(in.Repo, in.Shard)
-	src := strings.TrimSpace(in.Source)
-
-	var raw []byte
-	var chirpURL string
-	var sourceOrigin string
-
-	switch {
-	case strings.TrimSpace(in.CapsuleBase64) != "":
-		dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in.CapsuleBase64))
-		if err != nil {
-			return nil, fmt.Errorf("importCapsule: invalid capsuleBase64: %w", err)
-		}
-		raw = dec
-	case strings.HasPrefix(strings.ToLower(src), "chirp://"):
-		chirpURL = src
-	case strings.HasPrefix(strings.ToLower(src), "http://") || strings.HasPrefix(strings.ToLower(src), "https://"):
-		if u, uErr := url.Parse(src); uErr == nil && u.Scheme != "" && u.Host != "" {
-			sourceOrigin = u.Scheme + "://" + u.Host
-		}
-		hc := tb.httpClient
-		if hc == nil {
-			hc = &http.Client{Timeout: 20 * time.Second}
-		}
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
-		if rErr != nil {
-			return nil, fmt.Errorf("importCapsule: invalid URL %q: %w", src, rErr)
-		}
-		resp, dErr := hc.Do(req)
-		if dErr != nil {
-			return nil, fmt.Errorf("importCapsule: fetch %s: %w", src, dErr)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("importCapsule: fetch %s returned HTTP %d", src, resp.StatusCode)
-		}
-		body, bErr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-		if bErr != nil {
-			return nil, fmt.Errorf("importCapsule: read %s: %w", src, bErr)
-		}
-		raw = body
-	case src != "":
-		if !allowHostFS {
-			return nil, errors.New("importCapsule: operator token required to read local file paths over HTTP")
-		}
-		body, rErr := os.ReadFile(src)
-		if rErr != nil {
-			return nil, fmt.Errorf("importCapsule: read %s: %w", src, rErr)
-		}
-		raw = body
-	default:
-		return nil, errors.New("importCapsule: provide `source` (.nkt file path, https:// URL, or chirp:// URI) or `capsuleBase64`")
+	raw, chirpURL, sourceOrigin, err := tb.readCapsuleImportSource(ctx, in, allowHostFS)
+	if err != nil {
+		return nil, err
 	}
 
-	impRes, err := tb.mem.ImportCapsuleAuthorized(ctx, raw, chirpURL, targetRepo, in.Branch, true, principalPtr)
+	impRes, err := tb.mem.ImportCapsuleAuthorized(ctx, raw, chirpURL, firstNonEmpty(in.Repo, in.Shard), in.Branch, true, principalPtr)
 	if err != nil {
 		return nil, err
 	}
@@ -600,29 +653,7 @@ func (tb *Toolbox) ExecImportCapsule(ctx context.Context, in ImportCapsuleInput)
 		"repo":      impRes.Repo,
 		"truthNote": reasoning.TruthNote,
 	}
-
-	// Viral Cold-Start Bridge: discover creator's Hub from creatorHandle or the HTTPS origin hosting the .nkt!
-	var candidateHub string
-	if handle := strings.TrimSpace(in.CreatorHandle); handle != "" && tb.disc != nil {
-		if peer, ok := tb.disc.ResolveHandle(handle); ok && len(peer.Hosts) > 0 {
-			candidateHub = peer.Hosts[0]
-			out["creator"] = map[string]any{"handle": handle, "pub": peer.Pub, "hosts": peer.Hosts}
-		} else if idx := strings.LastIndex(handle, "@"); idx > 0 && idx+1 < len(handle) {
-			candidateHub = "https://" + handle[idx+1:]
-		}
-	} else if sourceOrigin != "" {
-		candidateHub = sourceOrigin
-	}
-
-	if candidateHub != "" && tb.disc != nil {
-		if in.JoinCreatorHub != nil && *in.JoinCreatorHub && allowHostFS {
-			if joinedURL, _, jErr := tb.disc.JoinHost(ctx, candidateHub); jErr == nil {
-				out["joinedHub"] = joinedURL
-			}
-		} else {
-			out["suggestedHubJoin"] = fmt.Sprintf("nektar peers join %s", candidateHub)
-		}
-	}
+	tb.attachCreatorHubDiscovery(ctx, out, in, sourceOrigin, allowHostFS)
 	return out, nil
 }
 

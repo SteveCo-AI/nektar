@@ -87,7 +87,7 @@ func ExecuteAtomicKnowledgeTrade(
 			if rep != nil {
 				reason = rep.Reason
 			}
-			return nil, fmt.Errorf("market: buyer .nkt capsule verification failed: %v %s", vErr, reason)
+			return nil, fmt.Errorf("market: buyer .nkt capsule verification failed: %w %s", vErr, reason)
 		}
 		if _, iErr := buyer.mem.ImportCapsuleStream(ctx, bytes.NewReader(plaintext), buyerShard, memrepo.DefaultBranch, true, nil, nil); iErr != nil {
 			return nil, fmt.Errorf("market: buyer import .nkt capsule: %w", iErr)

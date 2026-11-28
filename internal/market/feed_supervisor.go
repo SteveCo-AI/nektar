@@ -196,7 +196,7 @@ func (s *SubscriptionSupervisor) Stop() {
 	}
 	if doneCh != nil {
 		select {
-		case <-doneCh:
+		case _ = <-doneCh:
 		case <-time.After(3 * time.Second):
 		}
 	}

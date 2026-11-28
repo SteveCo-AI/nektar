@@ -69,7 +69,8 @@ func (p *nektarServiceProgram) Stop(_ service.Service) error {
 	}
 	if done != nil {
 		select {
-		case <-done:
+		case err := <-done:
+			_ = err
 		case <-time.After(15 * time.Second):
 			return errors.New("service stop timed out waiting for nektar serve shutdown")
 		}
@@ -203,108 +204,25 @@ func cmdService(args []string) error {
 	subArgs := args[1:]
 
 	if action == "run" {
-		if envFile := strings.TrimSpace(os.Getenv("NEKTAR_SERVICE_ENV_FILE")); envFile != "" {
-			if err := loadServiceEnvFile(envFile); err != nil {
-				return fmt.Errorf("load service env file %s: %w", envFile, err)
-			}
-		}
-		prog := &nektarServiceProgram{serveArgs: subArgs}
-		svc, err := service.New(prog, &service.Config{
-			Name:        "nektar",
-			DisplayName: "Nektar Verifiable AI Memory Daemon",
-		})
-		if err != nil {
-			return err
-		}
-		return svc.Run()
+		return cmdServiceRun(subArgs)
 	}
 
-	fs := flag.NewFlagSet("service "+action, flag.ContinueOnError)
-	nameFlag := fs.String("name", "nektar", "OS service name")
-	netFlag := fs.String("network", "", "Network (testnet|main)")
-	confirmFlag := fs.String("confirm", "", "Mainnet confirmation (I_UNDERSTAND)")
-	dataDirFlag := fs.String("data-dir", "", "Data directory override")
-	listenFlag := fs.String("listen", "", "HTTP listen address (default 127.0.0.1:18420)")
-	walletFlag := fs.String("wallet", os.Getenv("NEKTAR_WALLET"), "Wallet custody mode (auto|embedded|client)")
-	publicURLFlag := fs.String("public-url", os.Getenv("NEKTAR_PUBLIC_URL"), "Publicly reachable HTTP base URL")
-	hostsFlag := fs.String("hosts", os.Getenv("NEKTAR_MARKET_HOSTS"), "Comma-separated market hub URLs")
-	withHub := fs.Bool("hub", os.Getenv("NEKTAR_EMBED_HUB") == "1", "Mount embedded overlay hub")
-	systemWide := fs.Bool("system", false, "Install as a system-wide service instead of user-level service")
-	if err := fs.Parse(subArgs); err != nil {
+	opts, err := parseServiceFlags(action, subArgs)
+	if err != nil {
 		return err
 	}
-
-	opts := serviceInstallOpts{
-		Name:       *nameFlag,
-		Network:    *netFlag,
-		Confirm:    *confirmFlag,
-		DataDir:    *dataDirFlag,
-		ListenAddr: *listenFlag,
-		WalletMode: *walletFlag,
-		PublicURL:  *publicURLFlag,
-		Hosts:      *hostsFlag,
-		WithHub:    *withHub,
-		SystemWide: *systemWide,
+	cfg, err := resolveServiceConfig(action, opts)
+	if err != nil {
+		return err
 	}
-
-	var cfg *service.Config
-	var err error
-	if action == "install" {
-		cfg, err = buildServiceConfig(opts)
-		if err != nil {
-			return err
-		}
-	} else {
-		svcOpts := service.KeyValue{}
-		if !opts.SystemWide && runtime.GOOS != "windows" {
-			svcOpts["UserService"] = true
-		}
-		cfg = &service.Config{
-			Name:        strings.TrimSpace(opts.Name),
-			DisplayName: "Nektar Verifiable AI Memory Daemon",
-			Option:      svcOpts,
-		}
-	}
-
-	prog := &nektarServiceProgram{}
-	svc, err := service.New(prog, cfg)
+	svc, err := service.New(&nektarServiceProgram{}, cfg)
 	if err != nil {
 		return err
 	}
 
 	switch action {
 	case "install":
-		var secretsEnvFile string
-		if envPath := strings.TrimSpace(cfg.EnvVars["NEKTAR_SERVICE_ENV_FILE"]); envPath != "" {
-			if err := writeServiceSecretsEnvFile(envPath); err != nil {
-				return fmt.Errorf("write service secrets env file: %w", err)
-			}
-			secretsEnvFile = envPath
-		}
-		if err := svc.Install(); err != nil {
-			return err
-		}
-		resp := map[string]any{
-			"ok":         true,
-			"action":     "install",
-			"platform":   svc.Platform(),
-			"name":       cfg.Name,
-			"executable": cfg.Executable,
-			"arguments":  cfg.Arguments,
-			"nextStep":   fmt.Sprintf("Run `nektar service start --name %s` to launch the supervised daemon.", cfg.Name),
-		}
-		if secretsEnvFile != "" {
-			resp["secretsEnvFile"] = secretsEnvFile
-			resp["securityNote"] = fmt.Sprintf(
-				"NEKTAR_BACKUP_S3_SECRET_KEY was written to %s (mode 0600) instead of the OS service unit file. Keep %s restricted to the service user (chmod 600 on Linux/macOS).",
-				secretsEnvFile, secretsEnvFile,
-			)
-		} else if runtime.GOOS == "linux" {
-			resp["securityNote"] = "systemd unit files are often 0644 (world-readable); store backup S3 secrets in a 0600 EnvironmentFile rather than the unit file."
-		}
-		out, _ := json.MarshalIndent(resp, "", "  ")
-		fmt.Println(string(out))
-		return nil
+		return cmdServiceInstall(svc, cfg)
 	case "uninstall":
 		if err := svc.Uninstall(); err != nil {
 			return err
@@ -318,30 +236,129 @@ func cmdService(args []string) error {
 		fmt.Printf("service %q %s ok (%s)\n", cfg.Name, action, svc.Platform())
 		return nil
 	case "status":
-		st, err := svc.Status()
-		statusText := "unknown"
-		switch st {
-		case service.StatusRunning:
-			statusText = "running"
-		case service.StatusStopped:
-			statusText = "stopped"
-		}
-		if errors.Is(err, service.ErrNotInstalled) {
-			statusText = "not_installed"
-			err = nil
-		}
-		out, _ := json.MarshalIndent(map[string]any{
-			"ok":       err == nil,
-			"name":     cfg.Name,
-			"platform": svc.Platform(),
-			"status":   statusText,
-		}, "", "  ")
-		fmt.Println(string(out))
-		return err
+		return cmdServiceStatus(svc, cfg)
 	default:
 		printServiceUsage()
 		return fmt.Errorf("unknown service action %q", action)
 	}
+}
+
+func cmdServiceRun(subArgs []string) error {
+	if envFile := strings.TrimSpace(os.Getenv("NEKTAR_SERVICE_ENV_FILE")); envFile != "" {
+		if err := loadServiceEnvFile(envFile); err != nil {
+			return fmt.Errorf("load service env file %s: %w", envFile, err)
+		}
+	}
+	prog := &nektarServiceProgram{serveArgs: subArgs}
+	svc, err := service.New(prog, &service.Config{
+		Name:        "nektar",
+		DisplayName: "Nektar Verifiable AI Memory Daemon",
+	})
+	if err != nil {
+		return err
+	}
+	return svc.Run()
+}
+
+func parseServiceFlags(action string, subArgs []string) (serviceInstallOpts, error) {
+	fs := flag.NewFlagSet("service "+action, flag.ContinueOnError)
+	nameFlag := fs.String("name", "nektar", "OS service name")
+	netFlag := fs.String("network", "", "Network (testnet|main)")
+	confirmFlag := fs.String("confirm", "", "Mainnet confirmation (I_UNDERSTAND)")
+	dataDirFlag := fs.String("data-dir", "", "Data directory override")
+	listenFlag := fs.String("listen", "", "HTTP listen address (default 127.0.0.1:18420)")
+	walletFlag := fs.String("wallet", os.Getenv("NEKTAR_WALLET"), "Wallet custody mode (auto|embedded|client)")
+	publicURLFlag := fs.String("public-url", os.Getenv("NEKTAR_PUBLIC_URL"), "Publicly reachable HTTP base URL")
+	hostsFlag := fs.String("hosts", os.Getenv("NEKTAR_MARKET_HOSTS"), "Comma-separated market hub URLs")
+	withHub := fs.Bool("hub", os.Getenv("NEKTAR_EMBED_HUB") == "1", "Mount embedded overlay hub")
+	systemWide := fs.Bool("system", false, "Install as a system-wide service instead of user-level service")
+	if err := fs.Parse(subArgs); err != nil {
+		return serviceInstallOpts{}, err
+	}
+	return serviceInstallOpts{
+		Name:       *nameFlag,
+		Network:    *netFlag,
+		Confirm:    *confirmFlag,
+		DataDir:    *dataDirFlag,
+		ListenAddr: *listenFlag,
+		WalletMode: *walletFlag,
+		PublicURL:  *publicURLFlag,
+		Hosts:      *hostsFlag,
+		WithHub:    *withHub,
+		SystemWide: *systemWide,
+	}, nil
+}
+
+func resolveServiceConfig(action string, opts serviceInstallOpts) (*service.Config, error) {
+	if action == "install" {
+		return buildServiceConfig(opts)
+	}
+	svcOpts := service.KeyValue{}
+	if !opts.SystemWide && runtime.GOOS != "windows" {
+		svcOpts["UserService"] = true
+	}
+	return &service.Config{
+		Name:        strings.TrimSpace(opts.Name),
+		DisplayName: "Nektar Verifiable AI Memory Daemon",
+		Option:      svcOpts,
+	}, nil
+}
+
+func cmdServiceInstall(svc service.Service, cfg *service.Config) error {
+	var secretsEnvFile string
+	if envPath := strings.TrimSpace(cfg.EnvVars["NEKTAR_SERVICE_ENV_FILE"]); envPath != "" {
+		if err := writeServiceSecretsEnvFile(envPath); err != nil {
+			return fmt.Errorf("write service secrets env file: %w", err)
+		}
+		secretsEnvFile = envPath
+	}
+	if err := svc.Install(); err != nil {
+		return err
+	}
+	resp := map[string]any{
+		"ok":         true,
+		"action":     "install",
+		"platform":   svc.Platform(),
+		"name":       cfg.Name,
+		"executable": cfg.Executable,
+		"arguments":  cfg.Arguments,
+		"nextStep":   fmt.Sprintf("Run `nektar service start --name %s` to launch the supervised daemon.", cfg.Name),
+	}
+	if secretsEnvFile != "" {
+		resp["secretsEnvFile"] = secretsEnvFile
+		resp["securityNote"] = fmt.Sprintf(
+			"NEKTAR_BACKUP_S3_SECRET_KEY was written to %s (mode 0600) instead of the OS service unit file. Keep %s restricted to the service user (chmod 600 on Linux/macOS).",
+			secretsEnvFile, secretsEnvFile,
+		)
+	} else if runtime.GOOS == "linux" {
+		resp["securityNote"] = "systemd unit files are often 0644 (world-readable); store backup S3 secrets in a 0600 EnvironmentFile rather than the unit file."
+	}
+	out, _ := json.MarshalIndent(resp, "", "  ")
+	fmt.Println(string(out))
+	return nil
+}
+
+func cmdServiceStatus(svc service.Service, cfg *service.Config) error {
+	st, err := svc.Status()
+	statusText := "unknown"
+	switch st {
+	case service.StatusRunning:
+		statusText = "running"
+	case service.StatusStopped:
+		statusText = "stopped"
+	}
+	if errors.Is(err, service.ErrNotInstalled) {
+		statusText = "not_installed"
+		err = nil
+	}
+	out, _ := json.MarshalIndent(map[string]any{
+		"ok":       err == nil,
+		"name":     cfg.Name,
+		"platform": svc.Platform(),
+		"status":   statusText,
+	}, "", "  ")
+	fmt.Println(string(out))
+	return err
 }
 
 func printServiceUsage() {

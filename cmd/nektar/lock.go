@@ -32,25 +32,8 @@ func acquireInstanceLock(dataDir, listenAddr string) (func(), error) {
 		return nil, fmt.Errorf("nektar: open %s: %w", lockPath, err)
 	}
 	if err := lockFileExclusive(f); err != nil {
-		var prev lockFileRecord
-		if raw, rErr := os.ReadFile(lockPath); rErr == nil {
-			_ = json.Unmarshal(raw, &prev)
-		}
 		_ = f.Close()
-		if prev.PID <= 0 {
-			if raw, dErr := os.ReadFile(server.DaemonInfoPath(dataDir)); dErr == nil {
-				var dInfo server.DaemonInfo
-				if json.Unmarshal(raw, &dInfo) == nil && dInfo.PID > 0 {
-					prev.PID = dInfo.PID
-					prev.Listen = dInfo.URL
-				}
-			}
-		}
-		if prev.PID > 0 {
-			return nil, fmt.Errorf("nektar: another daemon (pid=%d, listen=%s) is already running for %s — connect with `nektar mcp` or `nektar open`, or stop it with `nektar stop` (pid %d)",
-				prev.PID, prev.Listen, dataDir, prev.PID)
-		}
-		return nil, fmt.Errorf("nektar: another instance already holds %s — connect with `nektar mcp` or `nektar open`, or stop it with `nektar stop` (%w)", lockPath, err)
+		return nil, describeLockConflict(lockPath, dataDir, err)
 	}
 
 	rec := lockFileRecord{
@@ -68,4 +51,31 @@ func acquireInstanceLock(dataDir, listenAddr string) (func(), error) {
 		_ = unlockFileExclusive(f)
 		_ = f.Close()
 	}, nil
+}
+
+func describeLockConflict(lockPath, dataDir string, lockErr error) error {
+	var prev lockFileRecord
+	if raw, rErr := os.ReadFile(lockPath); rErr == nil {
+		_ = json.Unmarshal(raw, &prev)
+	}
+	if prev.PID <= 0 {
+		prev = readDaemonLockFallback(dataDir)
+	}
+	if prev.PID > 0 {
+		return fmt.Errorf("nektar: another daemon (pid=%d, listen=%s) is already running for %s — connect with `nektar mcp` or `nektar open`, or stop it with `nektar stop` (pid %d)",
+			prev.PID, prev.Listen, dataDir, prev.PID)
+	}
+	return fmt.Errorf("nektar: another instance already holds %s — connect with `nektar mcp` or `nektar open`, or stop it with `nektar stop` (%w)", lockPath, lockErr)
+}
+
+func readDaemonLockFallback(dataDir string) lockFileRecord {
+	raw, err := os.ReadFile(server.DaemonInfoPath(dataDir))
+	if err != nil {
+		return lockFileRecord{}
+	}
+	var dInfo server.DaemonInfo
+	if json.Unmarshal(raw, &dInfo) != nil || dInfo.PID <= 0 {
+		return lockFileRecord{}
+	}
+	return lockFileRecord{PID: dInfo.PID, Listen: dInfo.URL}
 }

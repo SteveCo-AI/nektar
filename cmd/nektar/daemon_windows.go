@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -51,31 +52,32 @@ func installUserAutostart(exePath string, serveArgs []string, _ string) (string,
 		}
 	}
 	tr := strings.Join(quoted, " ")
-	cmd := exec.Command("schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", windowsAutostartTaskName, "/TR", tr)
-	if out, err := cmd.CombinedOutput(); err == nil {
+	ctx := context.Background()
+	cmd := exec.CommandContext(ctx, "schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", windowsAutostartTaskName, "/TR", tr)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
 		return "TaskScheduler:" + windowsAutostartTaskName, false, nil
-	} else {
-		// Fallback: create a standard Windows Startup .lnk shortcut via PowerShell WScript.Shell (no .vbs on disk).
-		startupDir, sErr := windowsStartupDir()
-		if sErr != nil {
-			return "", false, fmt.Errorf("schtasks failed (%v: %s) and Startup dir unavailable: %w", err, strings.TrimSpace(string(out)), sErr)
-		}
-		if mkErr := os.MkdirAll(startupDir, 0o755); mkErr != nil {
-			return "", false, mkErr
-		}
-		lnkPath := filepath.Join(startupDir, "Nektar.lnk")
-		psEscape := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
-		psScript := fmt.Sprintf(
-			"$ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut('%s'); $sc.TargetPath = '%s'; $sc.Arguments = '%s'; $sc.WindowStyle = 7; $sc.Save()",
-			psEscape(lnkPath),
-			psEscape(exePath),
-			psEscape(strings.Join(serveArgs, " ")),
-		)
-		if pOut, pErr := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", psScript).CombinedOutput(); pErr != nil {
-			return "", false, fmt.Errorf("autostart install failed: schtasks (%v) and shortcut (%v: %s)", err, pErr, strings.TrimSpace(string(pOut)))
-		}
-		return lnkPath, false, nil
 	}
+	// Fallback: create a standard Windows Startup .lnk shortcut via PowerShell WScript.Shell (no .vbs on disk).
+	startupDir, sErr := windowsStartupDir()
+	if sErr != nil {
+		return "", false, fmt.Errorf("schtasks failed (%w: %s) and Startup dir unavailable: %w", err, strings.TrimSpace(string(out)), sErr)
+	}
+	if mkErr := os.MkdirAll(startupDir, 0o755); mkErr != nil {
+		return "", false, mkErr
+	}
+	lnkPath := filepath.Join(startupDir, "Nektar.lnk")
+	psEscape := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
+	psScript := fmt.Sprintf(
+		"$ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut('%s'); $sc.TargetPath = '%s'; $sc.Arguments = '%s'; $sc.WindowStyle = 7; $sc.Save()",
+		psEscape(lnkPath),
+		psEscape(exePath),
+		psEscape(strings.Join(serveArgs, " ")),
+	)
+	if pOut, pErr := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", psScript).CombinedOutput(); pErr != nil {
+		return "", false, fmt.Errorf("autostart install failed: schtasks (%w) and shortcut (%w: %s)", err, pErr, strings.TrimSpace(string(pOut)))
+	}
+	return lnkPath, false, nil
 }
 
 func stopUserAutostart() {
@@ -85,7 +87,7 @@ func stopUserAutostart() {
 // uninstallUserAutostart removes the NektarDaemon scheduled task, Startup .lnk, and any legacy .vbs.
 func uninstallUserAutostart() (string, error) {
 	var removed []string
-	if exec.Command("schtasks", "/Delete", "/F", "/TN", windowsAutostartTaskName).Run() == nil {
+	if exec.CommandContext(context.Background(), "schtasks", "/Delete", "/F", "/TN", windowsAutostartTaskName).Run() == nil {
 		removed = append(removed, "TaskScheduler:"+windowsAutostartTaskName)
 	}
 	if startupDir, err := windowsStartupDir(); err == nil {

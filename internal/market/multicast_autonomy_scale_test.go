@@ -551,7 +551,7 @@ func TestConcurrentMicroTradeBurstZeroDeadlock(t *testing.T) {
 			}
 			frags, rErr := buyer.mem.Recall(ctx, memory.RecallInput{Shard: targetRepo})
 			if rErr != nil || len(frags) == 0 {
-				errCh <- fmt.Errorf("deal %d Recall immediately after FastJournal settle returned %d frags (err=%v)", idx, len(frags), rErr)
+				errCh <- fmt.Errorf("deal %d Recall immediately after FastJournal settle returned %d frags (err=%w)", idx, len(frags), rErr)
 				return
 			}
 			settledCount.Add(1)

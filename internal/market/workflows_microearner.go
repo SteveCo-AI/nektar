@@ -446,11 +446,12 @@ func LoadMicroEarnerState(mem *memory.Service) MicroEarnerState {
 	}
 	if mem.Chain() != nil {
 		st.BalanceSats = mem.Chain().BalanceSats()
-		if !st.Enabled {
+		switch {
+		case !st.Enabled:
 			st.Status = "disabled"
-		} else if st.BalanceSats >= st.TargetFloatSats {
+		case st.BalanceSats >= st.TargetFloatSats:
 			st.Status = "funded_idle"
-		} else if st.Status == "" {
+		case st.Status == "":
 			st.Status = "earning"
 		}
 	}
@@ -464,11 +465,12 @@ func SetMicroEarnerEnabled(mem *memory.Service, enabled bool, targetFloatSats ui
 	if targetFloatSats > 0 {
 		st.TargetFloatSats = targetFloatSats
 	}
-	if !enabled {
+	switch {
+	case !enabled:
 		st.Status = "disabled"
-	} else if st.BalanceSats >= st.TargetFloatSats {
+	case st.BalanceSats >= st.TargetFloatSats:
 		st.Status = "funded_idle"
-	} else {
+	default:
 		st.Status = "earning"
 	}
 	st.LastRunAt = time.Now().Unix()

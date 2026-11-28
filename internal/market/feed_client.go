@@ -166,7 +166,7 @@ func (e *Engine) StreamShardSubscription(
 			failures++
 			if failures > maxRetries {
 				e.slashDeadSubscriptionFeed(ctx, cfg, err.Error())
-				return fmt.Errorf("%w: %v", ErrDeadSubscriptionFeed, err)
+				return fmt.Errorf("%w: %w", ErrDeadSubscriptionFeed, err)
 			}
 			select {
 			case <-ctx.Done():

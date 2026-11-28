@@ -113,10 +113,7 @@ func StandingOrderWorkflow(ctx workflow.Context, in StandingOrderInput) (Standin
 		}
 	}
 
-	stateDirty := false
-	if in.ResumeState != nil {
-		stateDirty = true
-	}
+	stateDirty := in.ResumeState != nil
 	loopIter := 0
 
 	for st.Status == "watching" || st.Status == "paused" {
@@ -436,16 +433,21 @@ func (a *workflowActivities) StandingOrderEvalOffer(ctx context.Context, st Stan
 	if evalOnt == "" {
 		evalOnt = off.OntologyID
 	}
+	accepted := e.evalStandingOrderOfferTrust(evalOnt, off.Pub, st.RequireTrustedOrBonded, bonds)
+	return standingOfferEvalResult{Accepted: accepted, BuyerPub: buyerPub}, nil
+}
+
+func (e *Engine) evalStandingOrderOfferTrust(evalOnt, sellerPub string, requireTrustedOrBonded bool, bonds []reputation.PeerBondInfo) bool {
 	tEval, _, err := EvaluateTrustForOntology(e.mem.DB(), e.salePubHex(), evalOnt, e.policy, bonds, nil)
 	if err != nil || tEval == nil {
-		return standingOfferEvalResult{Accepted: !st.RequireTrustedOrBonded, BuyerPub: buyerPub}, nil
+		return !requireTrustedOrBonded
 	}
-	pubLower := strings.ToLower(strings.TrimSpace(off.Pub))
+	pubLower := strings.ToLower(strings.TrimSpace(sellerPub))
 	if tEval.SybilOrUntrusted[pubLower] {
-		return standingOfferEvalResult{Accepted: false, BuyerPub: buyerPub}, nil
+		return false
 	}
-	if st.RequireTrustedOrBonded && !tEval.TrustedSellers[pubLower] {
-		return standingOfferEvalResult{Accepted: false, BuyerPub: buyerPub}, nil
+	if requireTrustedOrBonded && !tEval.TrustedSellers[pubLower] {
+		return false
 	}
-	return standingOfferEvalResult{Accepted: true, BuyerPub: buyerPub}, nil
+	return true
 }

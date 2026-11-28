@@ -124,15 +124,10 @@ func ComputeAutoBidSats(in ArbitrageBidInput) ArbitrageBidResult {
 	// - Unrated bonded seller gets 6500 bp cold-start multiplier.
 	// - Unrated unbonded seller gets conservative 3500 bp multiplier.
 	var repWeightBP int64
-	if in.SellerCompositeBP > 0 || in.SellerEigenTrustBP > 0 {
-		comp := in.SellerCompositeBP
-		if comp > 10000 {
-			comp = 10000
-		}
-		eigen := in.SellerEigenTrustBP
-		if eigen > 10000 {
-			eigen = 10000
-		}
+	switch {
+	case in.SellerCompositeBP > 0 || in.SellerEigenTrustBP > 0:
+		comp := min(in.SellerCompositeBP, 10000)
+		eigen := min(in.SellerEigenTrustBP, 10000)
 		// 70% 6D composite + 30% personalized EigenTrust, floored at 2500 bp.
 		repWeightBP = (comp*70 + eigen*30) / 100
 		if in.SellerBonded && repWeightBP < 6500 {
@@ -141,9 +136,9 @@ func ComputeAutoBidSats(in ArbitrageBidInput) ArbitrageBidResult {
 		if repWeightBP < 2500 {
 			repWeightBP = 2500
 		}
-	} else if in.SellerBonded {
+	case in.SellerBonded:
 		repWeightBP = 6500
-	} else {
+	default:
 		repWeightBP = 3500
 	}
 

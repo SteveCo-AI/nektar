@@ -41,24 +41,8 @@ func (a *workflowActivities) CustodyReserve(ctx context.Context, in CustodyReser
 	if kill {
 		return CustodyReserveResult{Approved: false, KillSwitch: true, Reason: "market: operator kill switch is engaged"}, nil
 	}
-	if !in.BypassPolicy {
-		if err := e.policy.CanSpendForDomains(in.SellerPub, in.Domains, 0); err != nil {
-			return CustodyReserveResult{Approved: false, Reason: err.Error()}, nil
-		}
-	} else {
-		// Even on operator override, explicitly blocked sellers stay blocked!
-		if err := e.policy.CanSpend(in.SellerPub, 0); errors.Is(err, spendpolicy.ErrSellerBlocked) {
-			return CustodyReserveResult{Approved: false, Reason: err.Error()}, nil
-		}
-		// STATE-7 fix: bind override ceiling strictly to ApprovedCapSats (never ^uint64(0) infinite!).
-		capBound := in.ApprovedCapSats
-		if capBound == 0 {
-			capBound = in.AmountSats
-		}
-		if capBound > maxDeal {
-			maxDeal = capBound
-		}
-		maxDay += capBound
+	if reason := e.checkCustodyPolicy(in, &maxDeal, &maxDay); reason != "" {
+		return CustodyReserveResult{Approved: false, Reason: reason}, nil
 	}
 	var bal uint64
 	if fl := e.mem.Chain().FastLane(); fl != nil && fl.AvailableSats() >= in.AmountSats {
@@ -73,26 +57,48 @@ func (a *workflowActivities) CustodyReserve(ctx context.Context, in CustodyReser
 			return CustodyReserveResult{Approved: false, BalanceSats: bal, Reason: "insufficient balance"}, nil
 		}
 	}
-	if fj != nil {
-		already, rErr := fj.ReserveSpendAtomic(in.OperationID, attempt, in.AmountSats, maxDeal, maxDay)
-		if rErr != nil {
-			return CustodyReserveResult{Approved: false, BalanceSats: bal, Reason: rErr.Error()}, nil
+	return e.reserveCustodySpend(fj, in.OperationID, attempt, in.AmountSats, maxDeal, maxDay, bal), nil
+}
+
+func (e *Engine) checkCustodyPolicy(in CustodyReserveInput, maxDeal, maxDay *uint64) string {
+	if !in.BypassPolicy {
+		if err := e.policy.CanSpendForDomains(in.SellerPub, in.Domains, 0); err != nil {
+			return err.Error()
 		}
-		return CustodyReserveResult{
-			Approved:        true,
-			AlreadyReserved: already,
-			BalanceSats:     bal - in.AmountSats,
-		}, nil
+		return ""
 	}
-	already, rErr := e.mem.DB().ReserveSpendAtomic(in.OperationID, attempt, in.AmountSats, maxDeal, maxDay)
+	// Even on operator override, explicitly blocked sellers stay blocked!
+	if err := e.policy.CanSpend(in.SellerPub, 0); errors.Is(err, spendpolicy.ErrSellerBlocked) {
+		return err.Error()
+	}
+	// STATE-7 fix: bind override ceiling strictly to ApprovedCapSats (never ^uint64(0) infinite!).
+	capBound := in.ApprovedCapSats
+	if capBound == 0 {
+		capBound = in.AmountSats
+	}
+	if capBound > *maxDeal {
+		*maxDeal = capBound
+	}
+	*maxDay += capBound
+	return ""
+}
+
+func (e *Engine) reserveCustodySpend(fj *FastMarketJournal, opID string, attempt int, amountSats, maxDeal, maxDay, bal uint64) CustodyReserveResult {
+	var already bool
+	var rErr error
+	if fj != nil {
+		already, rErr = fj.ReserveSpendAtomic(opID, attempt, amountSats, maxDeal, maxDay)
+	} else {
+		already, rErr = e.mem.DB().ReserveSpendAtomic(opID, attempt, amountSats, maxDeal, maxDay)
+	}
 	if rErr != nil {
-		return CustodyReserveResult{Approved: false, BalanceSats: bal, Reason: rErr.Error()}, nil
+		return CustodyReserveResult{Approved: false, BalanceSats: bal, Reason: rErr.Error()}
 	}
 	return CustodyReserveResult{
 		Approved:        true,
 		AlreadyReserved: already,
-		BalanceSats:     bal - in.AmountSats,
-	}, nil
+		BalanceSats:     bal - amountSats,
+	}
 }
 
 func (a *workflowActivities) CustodyRelease(_ context.Context, in CustodyReleaseInput) (bool, error) {
@@ -122,15 +128,15 @@ func (e *Engine) verifyMerklePathProof(ctx context.Context, txid, mpHex string, 
 	}
 	mp, err := transaction.NewMerklePathFromHex(strings.TrimSpace(mpHex))
 	if err != nil || mp == nil {
-		return 0, workflow.NewPermanentError(fmt.Errorf("nektar: invalid merklePathHex for tx %s: %v", txid, err))
+		return 0, workflow.NewPermanentError(fmt.Errorf("nektar: invalid merklePathHex for tx %s: %w", txid, err))
 	}
 	txHash, err := chainhash.NewHashFromHex(strings.TrimSpace(txid))
 	if err != nil || txHash == nil {
-		return 0, workflow.NewPermanentError(fmt.Errorf("nektar: invalid txid %q: %v", txid, err))
+		return 0, workflow.NewPermanentError(fmt.Errorf("nektar: invalid txid %q: %w", txid, err))
 	}
 	root, err := mp.ComputeRoot(txHash)
 	if err != nil || root == nil {
-		return 0, workflow.NewPermanentError(fmt.Errorf("nektar: BUMP ComputeRoot failed for %s: %v", txid, err))
+		return 0, workflow.NewPermanentError(fmt.Errorf("nektar: BUMP ComputeRoot failed for %s: %w", txid, err))
 	}
 	tracker := e.mem.Chain().Tracker()
 	if tracker == nil {

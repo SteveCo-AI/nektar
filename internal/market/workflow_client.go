@@ -426,7 +426,7 @@ func (c *WorkflowClient) KillInvocation(ctx context.Context, id string) error {
 }
 
 // ResumeInvocation is a no-op compatibility helper (go-workflows SQLite sagas resume automatically).
-func (c *WorkflowClient) ResumeInvocation(ctx context.Context, id string) error {
+func (c *WorkflowClient) ResumeInvocation(_ context.Context, _ string) error {
 	if !c.IsRunning() {
 		return errors.New("workflows: runtime not running")
 	}

@@ -60,6 +60,11 @@ func IsSystemShard(shard string) bool {
 	return s == ReceiptsShard || s == DealsShard || s == PoliciesShard || s == OntologyShard
 }
 
+func isValidShardRune(c rune) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		c == '.' || c == '_' || c == '/' || c == '-'
+}
+
 // ValidateShardName enforces safe, bounded shard names and blocks external access to reserved system shards.
 func ValidateShardName(shard string, allowSystem bool) error {
 	s := strings.TrimSpace(shard)
@@ -79,7 +84,7 @@ func ValidateShardName(shard string, allowSystem bool) error {
 		return fmt.Errorf("memory: invalid shard name %q", shard)
 	}
 	for _, c := range s {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '/' || c == '-') {
+		if !isValidShardRune(c) {
 			return fmt.Errorf("memory: invalid character in shard name %q", shard)
 		}
 	}
@@ -158,6 +163,68 @@ type Service struct {
 	lastActivityUnix atomic.Int64
 }
 
+func resolveInitialPolicy(db *store.DB, cfgPolicy string) (string, string) {
+	polName := "default"
+	pol := cfgPolicy
+	if strings.TrimSpace(pol) != "" {
+		return polName, pol
+	}
+	var saved struct {
+		Name string `json:"name"`
+		Text string `json:"text"`
+	}
+	if ok, _ := db.GetJSON("cedar_policy_v1", &saved); ok && strings.TrimSpace(saved.Text) != "" {
+		if saved.Name != "" {
+			polName = saved.Name
+		}
+		return polName, saved.Text
+	}
+	return polName, policy.DefaultPolicySet
+}
+
+func loadPublicChirpAllowlist(db *store.DB) map[[32]byte]struct{} {
+	pubChirps := make(map[[32]byte]struct{})
+	if dbHashes, hErr := db.ListPublicChirpHashes(); hErr == nil {
+		for _, hx := range dbHashes {
+			if b, err := hex.DecodeString(strings.TrimSpace(hx)); err == nil && len(b) == 32 {
+				var arr [32]byte
+				copy(arr[:], b)
+				pubChirps[arr] = struct{}{}
+			}
+		}
+	}
+	migrateLegacyPublicChirpHashes(db, pubChirps)
+	return pubChirps
+}
+
+func migrateLegacyPublicChirpHashes(db *store.DB, pubChirps map[[32]byte]struct{}) {
+	var savedPub []string
+	if ok, _ := db.GetJSON("public_chirp_hashes_v1", &savedPub); !ok {
+		return
+	}
+	var migrateHex []string
+	for _, hx := range savedPub {
+		b, err := hex.DecodeString(strings.TrimSpace(hx))
+		if err != nil || len(b) != 32 {
+			continue
+		}
+		var arr [32]byte
+		copy(arr[:], b)
+		pubChirps[arr] = struct{}{}
+		migrateHex = append(migrateHex, hex.EncodeToString(b))
+	}
+	if len(migrateHex) == 0 {
+		return
+	}
+	if err := db.AllowPublicChirpHashes(migrateHex, time.Now().Unix()); err != nil {
+		log.Printf("memory: migrate public chirp hashes allowlist: %v", err)
+		return
+	}
+	if dErr := db.DeleteKV("public_chirp_hashes_v1"); dErr != nil {
+		log.Printf("memory: delete legacy public_chirp_hashes_v1: %v", dErr)
+	}
+}
+
 // New constructs a NektarMemory Service.
 func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects bstack.ObjectStore, cfg Config) (*Service, error) {
 	if db == nil || port == nil {
@@ -169,22 +236,7 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 	if objects == nil {
 		objects = bstack.NewMemoryObjectStore()
 	}
-	polName := "default"
-	pol := cfg.PolicyText
-	if strings.TrimSpace(pol) == "" {
-		var saved struct {
-			Name string `json:"name"`
-			Text string `json:"text"`
-		}
-		if ok, _ := db.GetJSON("cedar_policy_v1", &saved); ok && strings.TrimSpace(saved.Text) != "" {
-			pol = saved.Text
-			if saved.Name != "" {
-				polName = saved.Name
-			}
-		} else {
-			pol = policy.DefaultPolicySet
-		}
-	}
+	polName, pol := resolveInitialPolicy(db, cfg.PolicyText)
 	pc, err := policy.Canonicalize(polName, pol)
 	if err != nil {
 		return nil, err
@@ -211,35 +263,7 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 	if err := latMgr.SetPersistence(&dbLatticeStore{db: db}); err != nil {
 		return nil, fmt.Errorf("memory: load lattice states: %w", err)
 	}
-	pubChirps := make(map[[32]byte]struct{})
-	if dbHashes, hErr := db.ListPublicChirpHashes(); hErr == nil {
-		for _, hx := range dbHashes {
-			if b, err := hex.DecodeString(strings.TrimSpace(hx)); err == nil && len(b) == 32 {
-				var arr [32]byte
-				copy(arr[:], b)
-				pubChirps[arr] = struct{}{}
-			}
-		}
-	}
-	var savedPub []string
-	if ok, _ := db.GetJSON("public_chirp_hashes_v1", &savedPub); ok {
-		var migrateHex []string
-		for _, hx := range savedPub {
-			if b, err := hex.DecodeString(strings.TrimSpace(hx)); err == nil && len(b) == 32 {
-				var arr [32]byte
-				copy(arr[:], b)
-				pubChirps[arr] = struct{}{}
-				migrateHex = append(migrateHex, hex.EncodeToString(b))
-			}
-		}
-		if len(migrateHex) > 0 {
-			if err := db.AllowPublicChirpHashes(migrateHex, time.Now().Unix()); err != nil {
-				log.Printf("memory: migrate public chirp hashes allowlist: %v", err)
-			} else if dErr := db.DeleteKV("public_chirp_hashes_v1"); dErr != nil {
-				log.Printf("memory: delete legacy public_chirp_hashes_v1: %v", dErr)
-			}
-		}
-	}
+	pubChirps := loadPublicChirpAllowlist(db)
 	bus := cfg.EventBus
 	if bus == nil {
 		bus = eventbus.New()
@@ -262,7 +286,7 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 		bridgeCache:   make(map[string]*cachedBridgeEntry),
 		manifestCache: make(map[string]*cachedManifestEntry),
 	}
-	if err := svc.hydrateLawShards(context.Background(), polName, pol, pc, rules); err != nil {
+	if err := svc.hydrateLawShards(context.Background(), polName, pc, rules); err != nil {
 		return nil, fmt.Errorf("memory: hydrate law shards: %w", err)
 	}
 	if err := svc.backfillLegacyRepos(context.Background()); err != nil {
@@ -271,10 +295,7 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 	return svc, nil
 }
 
-// hydrateLawShards loads previously committed __policies__ and __ontology__ fragments on startup
-// and ensures the active Cedar policy and any configured Mangle rules are committed as immutable memory.
-func (s *Service) hydrateLawShards(ctx context.Context, polName, polText string, pc *policy.PolicyCommitment, initRules []string) error {
-	// 1. Hydrate __policies__ ref matching pc.Hash (or commit initial policy if absent).
+func (s *Service) hydratePolicyShard(ctx context.Context, polName string, pc *policy.PolicyCommitment) error {
 	if polFrags, err := s.db.ListFragments(PoliciesShard); err == nil {
 		for i := len(polFrags) - 1; i >= 0; i-- {
 			f := polFrags[i]
@@ -286,65 +307,59 @@ func (s *Service) hydrateLawShards(ctx context.Context, polName, polText string,
 			}
 			if json.Unmarshal(f.Data, &rec) == nil && strings.EqualFold(rec.Hash, pc.Hash) {
 				s.policyRef = &reasoning.FragmentRef{Shard: PoliciesShard, Seq: f.Seq}
-				break
+				return nil
 			}
 		}
 	}
-	if s.policyRef == nil {
-		stored, _, err := s.CommitSystemAuditRecord(ctx, PoliciesShard, "cedar-policy", map[string]any{
-			"name":      polName,
-			"hash":      pc.Hash,
-			"canonical": pc.Text,
-		}, false)
-		if err != nil {
-			return fmt.Errorf("commit initial policy to %s: %w", PoliciesShard, err)
-		}
-		if stored != nil {
-			s.policyRef = &reasoning.FragmentRef{Shard: PoliciesShard, Seq: stored.Seq}
-		}
+	stored, _, err := s.CommitSystemAuditRecord(ctx, PoliciesShard, "cedar-policy", map[string]any{
+		"name":      polName,
+		"hash":      pc.Hash,
+		"canonical": pc.Text,
+	}, false)
+	if err != nil {
+		return fmt.Errorf("commit initial policy to %s: %w", PoliciesShard, err)
 	}
+	if stored != nil {
+		s.policyRef = &reasoning.FragmentRef{Shard: PoliciesShard, Seq: stored.Seq}
+	}
+	return nil
+}
 
-	// 2. Hydrate __ontology__ committed rules.
+func extractStoredAxiomRules(data []byte) []string {
+	var ax struct {
+		CompiledRule  string   `json:"compiledRule"`
+		CompiledRules []string `json:"compiledRules"`
+		RuleText      string   `json:"ruleText"`
+		RuleHash      string   `json:"ruleHash"`
+	}
+	if json.Unmarshal(data, &ax) != nil {
+		return nil
+	}
+	switch {
+	case len(ax.CompiledRules) > 0:
+		return ax.CompiledRules
+	case strings.TrimSpace(ax.CompiledRule) != "":
+		return []string{strings.TrimSpace(ax.CompiledRule)}
+	case strings.TrimSpace(ax.RuleText) != "":
+		return []string{strings.TrimSpace(ax.RuleText)}
+	default:
+		return nil
+	}
+}
+
+func (s *Service) hydrateOntologyShard(ctx context.Context, initRules []string) error {
 	seenRuleHash := make(map[string]bool)
 	if ontFrags, err := s.db.ListFragments(OntologyShard); err == nil {
 		for _, f := range ontFrags {
 			if f.Forgotten || len(f.Data) == 0 {
 				continue
 			}
-			var ax struct {
-				CompiledRule  string   `json:"compiledRule"`
-				CompiledRules []string `json:"compiledRules"`
-				RuleText      string   `json:"ruleText"`
-				RuleHash      string   `json:"ruleHash"`
-			}
-			if json.Unmarshal(f.Data, &ax) != nil {
-				continue
-			}
-			var list []string
-			if len(ax.CompiledRules) > 0 {
-				list = ax.CompiledRules
-			} else if strings.TrimSpace(ax.CompiledRule) != "" {
-				list = []string{strings.TrimSpace(ax.CompiledRule)}
-			} else if strings.TrimSpace(ax.RuleText) != "" {
-				list = []string{strings.TrimSpace(ax.RuleText)}
-			}
-			for _, rText := range list {
-				rText = strings.TrimSpace(rText)
-				if rText == "" {
-					continue
-				}
-				rh := reasoning.ComputeRuleHash(rText)
-				if seenRuleHash[rh] {
-					continue
-				}
-				seenRuleHash[rh] = true
-				ref := reasoning.FragmentRef{Shard: OntologyShard, Seq: f.Seq}
-				s.committedRules = append(s.committedRules, reasoning.CommittedRule{
-					RuleText: rText,
-					Ref:      &ref,
-					RuleHash: rh,
-				})
-			}
+			s.committedRules = appendUniqueCommittedRules(
+				s.committedRules,
+				seenRuleHash,
+				reasoning.FragmentRef{Shard: OntologyShard, Seq: f.Seq},
+				extractStoredAxiomRules(f.Data),
+			)
 		}
 	}
 	// Ensure any initial rules from Config or kv are committed into __ontology__.
@@ -373,6 +388,18 @@ func (s *Service) hydrateLawShards(ctx context.Context, polName, polText string,
 			Ref:      &ref,
 			RuleHash: rh,
 		})
+	}
+	return nil
+}
+
+// hydrateLawShards loads previously committed __policies__ and __ontology__ fragments on startup
+// and ensures the active Cedar policy and any configured Mangle rules are committed as immutable memory.
+func (s *Service) hydrateLawShards(ctx context.Context, polName string, pc *policy.PolicyCommitment, initRules []string) error {
+	if err := s.hydratePolicyShard(ctx, polName, pc); err != nil {
+		return err
+	}
+	if err := s.hydrateOntologyShard(ctx, initRules); err != nil {
+		return err
 	}
 	s.syncRulesFromCommittedLocked()
 	return nil

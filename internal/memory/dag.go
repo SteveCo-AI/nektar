@@ -73,13 +73,14 @@ func (s *Service) ResolveAndValidateRefinements(defaultShard string, edges []cor
 		}
 		var target store.FragmentRecord
 		var err error
-		if e.TargetSeq > 0 {
+		switch {
+		case e.TargetSeq > 0:
 			target, err = s.db.GetFragment(e.TargetShard, e.TargetSeq)
-		} else if strings.TrimSpace(e.TargetHDP) != "" {
+		case strings.TrimSpace(e.TargetHDP) != "":
 			target, err = s.db.GetFragmentByHDP(e.TargetShard, strings.ToLower(strings.TrimSpace(e.TargetHDP)))
-		} else if strings.TrimSpace(e.TargetLeaf) != "" {
+		case strings.TrimSpace(e.TargetLeaf) != "":
 			target, err = s.db.GetFragmentByLeaf(e.TargetShard, strings.ToLower(strings.TrimSpace(e.TargetLeaf)))
-		} else {
+		default:
 			return nil, fmt.Errorf("memory: refinement edge %d requires targetSeq, targetHdp, or targetLeaf", i)
 		}
 		if err != nil {
@@ -151,26 +152,66 @@ func (s *Service) checkAncestorAcyclic(startShard string, startSeq int64) error 
 			return nil
 		}
 		color[key] = visiting
-		rec, err := s.db.GetFragment(sh, sq)
-		if err == nil && len(rec.Provenance) > 0 {
-			if prov, pErr := core.ParseProvenance(rec.Provenance); pErr == nil {
-				for _, e := range prov.Refines {
-					tShard := e.TargetShard
-					if tShard == "" {
-						tShard = sh
-					}
-					if e.TargetSeq > 0 {
-						if err := dfs(tShard, e.TargetSeq); err != nil {
-							return err
-						}
-					}
-				}
-			}
+		if err := s.visitRefinementParents(sh, sq, dfs); err != nil {
+			return err
 		}
 		color[key] = visited
 		return nil
 	}
 	return dfs(startShard, startSeq)
+}
+
+func (s *Service) visitRefinementParents(sh string, sq int64, dfs func(string, int64) error) error {
+	rec, err := s.db.GetFragment(sh, sq)
+	if err != nil || len(rec.Provenance) == 0 {
+		return nil
+	}
+	prov, pErr := core.ParseProvenance(rec.Provenance)
+	if pErr != nil {
+		return nil
+	}
+	for _, e := range prov.Refines {
+		if e.TargetSeq <= 0 {
+			continue
+		}
+		tShard := e.TargetShard
+		if tShard == "" {
+			tShard = sh
+		}
+		if err := dfs(tShard, e.TargetSeq); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func collectProvenanceSupersedes(shard string, r store.FragmentRecord, hdpToSeq map[string]int64, out map[int64]int64) {
+	if len(r.Provenance) == 0 {
+		return
+	}
+	prov, pErr := core.ParseProvenance(r.Provenance)
+	if pErr != nil {
+		return
+	}
+	for _, e := range prov.Refines {
+		if e.Kind != core.RefinementSupersedes {
+			continue
+		}
+		tShard := e.TargetShard
+		if tShard == "" {
+			tShard = r.Shard
+		}
+		if tShard != shard {
+			continue
+		}
+		tSeq := e.TargetSeq
+		if tSeq <= 0 && e.TargetHDP != "" {
+			tSeq = hdpToSeq[strings.ToLower(e.TargetHDP)]
+		}
+		if tSeq > 0 && r.Seq > out[tSeq] {
+			out[tSeq] = r.Seq
+		}
+	}
 }
 
 // CollectSupersededSeqs returns a map targetSeq -> newest superseding seq across both legacy
@@ -192,29 +233,7 @@ func (s *Service) CollectSupersededSeqs(shard string) map[int64]int64 {
 		if r.Supersedes > 0 && r.Seq > out[r.Supersedes] {
 			out[r.Supersedes] = r.Seq
 		}
-		if len(r.Provenance) > 0 {
-			if prov, pErr := core.ParseProvenance(r.Provenance); pErr == nil {
-				for _, e := range prov.Refines {
-					if e.Kind != core.RefinementSupersedes {
-						continue
-					}
-					tShard := e.TargetShard
-					if tShard == "" {
-						tShard = r.Shard
-					}
-					if tShard != shard {
-						continue
-					}
-					tSeq := e.TargetSeq
-					if tSeq <= 0 && e.TargetHDP != "" {
-						tSeq = hdpToSeq[strings.ToLower(e.TargetHDP)]
-					}
-					if tSeq > 0 && r.Seq > out[tSeq] {
-						out[tSeq] = r.Seq
-					}
-				}
-			}
-		}
+		collectProvenanceSupersedes(shard, r, hdpToSeq, out)
 	}
 	return out
 }
@@ -234,6 +253,163 @@ func (s *Service) Lineage(ctx context.Context, shard string, seq int64) (*Lineag
 	return s.LineageAuthorized(ctx, shard, seq, ownerPrincipal())
 }
 
+type lineageWalker struct {
+	svc        *Service
+	principal  policy.Principal
+	isOp       bool
+	supByShard map[string]map[int64]int64
+	visitedAnc map[string]bool
+	rep        *LineageReport
+}
+
+func (w *lineageWalker) getSup(sh string, sq int64) int64 {
+	m, ok := w.supByShard[sh]
+	if !ok {
+		m = w.svc.CollectSupersededSeqs(sh)
+		w.supByShard[sh] = m
+	}
+	return m[sq]
+}
+
+func (w *lineageWalker) canRead(r store.FragmentRecord) bool {
+	if w.isOp {
+		return true
+	}
+	dec, aErr := w.svc.AuthorizeAction(w.principal, "read", policy.Resource{
+		Type:  "Fragment",
+		ID:    fmt.Sprintf("%s#%d", r.Shard, r.Seq),
+		Level: int64(r.Level),
+		Shard: r.Shard,
+		Class: r.Class,
+	})
+	return aErr == nil && dec.Allow
+}
+
+func (w *lineageWalker) toNode(r store.FragmentRecord) LineageNode {
+	node := LineageNode{
+		Shard:          r.Shard,
+		Seq:            r.Seq,
+		HDP:            r.HDP,
+		Leaf:           r.Leaf,
+		CommitHash:     r.CommitHash,
+		TransitionHash: r.TransitionHash,
+		Class:          r.Class,
+		Level:          r.Level,
+		CreatedAt:      r.CreatedAt,
+		Forgotten:      r.Forgotten,
+		SupersededBy:   w.getSup(r.Shard, r.Seq),
+	}
+	if len(r.Provenance) > 0 {
+		if prov, pErr := core.ParseProvenance(r.Provenance); pErr == nil {
+			node.Modality = prov.Modality
+			node.Refines = prov.Refines
+		}
+	}
+	return node
+}
+
+func (w *lineageWalker) walkAncestors(cur LineageNode) {
+	for _, e := range cur.Refines {
+		tShard := e.TargetShard
+		if tShard == "" {
+			tShard = cur.Shard
+		}
+		var target store.FragmentRecord
+		var gErr error
+		switch {
+		case e.TargetSeq > 0:
+			target, gErr = w.svc.db.GetFragment(tShard, e.TargetSeq)
+		case e.TargetHDP != "":
+			target, gErr = w.svc.db.GetFragmentByHDP(tShard, strings.ToLower(e.TargetHDP))
+		default:
+			continue
+		}
+		verified := gErr == nil &&
+			(e.TargetHDP == "" || strings.EqualFold(e.TargetHDP, target.HDP)) &&
+			(e.TargetLeaf == "" || strings.EqualFold(e.TargetLeaf, target.Leaf))
+		w.rep.Edges = append(w.rep.Edges, LineageGraphEdge{
+			FromShard:  cur.Shard,
+			FromSeq:    cur.Seq,
+			ToShard:    tShard,
+			ToSeq:      target.Seq,
+			Kind:       e.Kind,
+			Reason:     e.Reason,
+			TargetHDP:  e.TargetHDP,
+			TargetLeaf: e.TargetLeaf,
+			Verified:   verified,
+		})
+		if gErr != nil || !w.canRead(target) {
+			continue
+		}
+		key := fmt.Sprintf("%s#%d", target.Shard, target.Seq)
+		if w.visitedAnc[key] {
+			continue
+		}
+		w.visitedAnc[key] = true
+		tNode := w.toNode(target)
+		w.rep.Ancestors = append(w.rep.Ancestors, tNode)
+		w.walkAncestors(tNode)
+	}
+}
+
+func (w *lineageWalker) collectDescendants(shard string, rootRec store.FragmentRecord) {
+	allFrags, err := w.svc.db.ListFragments(shard)
+	if err != nil {
+		return
+	}
+	descSet := map[string]bool{fmt.Sprintf("%s#%d", rootRec.Shard, rootRec.Seq): true}
+	changed := true
+	for changed {
+		changed = false
+		for _, f := range allFrags {
+			if w.tryMatchDescendant(f, rootRec.HDP, descSet) {
+				changed = true
+			}
+		}
+	}
+}
+
+func (w *lineageWalker) tryMatchDescendant(f store.FragmentRecord, rootHDP string, descSet map[string]bool) bool {
+	fkey := fmt.Sprintf("%s#%d", f.Shard, f.Seq)
+	if descSet[fkey] || !w.canRead(f) {
+		return false
+	}
+	node := w.toNode(f)
+	matched := false
+	for _, e := range node.Refines {
+		tShard := e.TargetShard
+		if tShard == "" {
+			tShard = f.Shard
+		}
+		tKey := fmt.Sprintf("%s#%d", tShard, e.TargetSeq)
+		if !descSet[tKey] && (!strings.EqualFold(e.TargetHDP, rootHDP) || e.TargetHDP == "") {
+			continue
+		}
+		matched = true
+		tRec, tErr := w.svc.db.GetFragment(tShard, e.TargetSeq)
+		verified := tErr == nil &&
+			(e.TargetHDP == "" || strings.EqualFold(e.TargetHDP, tRec.HDP)) &&
+			(e.TargetLeaf == "" || strings.EqualFold(e.TargetLeaf, tRec.Leaf))
+		w.rep.Edges = append(w.rep.Edges, LineageGraphEdge{
+			FromShard:  f.Shard,
+			FromSeq:    f.Seq,
+			ToShard:    tShard,
+			ToSeq:      e.TargetSeq,
+			Kind:       e.Kind,
+			Reason:     e.Reason,
+			TargetHDP:  e.TargetHDP,
+			TargetLeaf: e.TargetLeaf,
+			Verified:   verified,
+		})
+	}
+	if !matched {
+		return false
+	}
+	descSet[fkey] = true
+	w.rep.Descendants = append(w.rep.Descendants, node)
+	return true
+}
+
 // LineageAuthorized enforces Cedar read authorization and returns the verified cryptographic
 // Knowledge DAG rooted at (shard, seq).
 func (s *Service) LineageAuthorized(_ context.Context, shard string, seq int64, principal policy.Principal) (*LineageReport, error) {
@@ -248,178 +424,20 @@ func (s *Service) LineageAuthorized(_ context.Context, shard string, seq int64, 
 	if err != nil {
 		return nil, err
 	}
-	if !isOp {
-		dec, aErr := s.AuthorizeAction(principal, "read", policy.Resource{
-			Type:  "Fragment",
-			ID:    fmt.Sprintf("%s#%d", rootRec.Shard, rootRec.Seq),
-			Level: int64(rootRec.Level),
-			Shard: rootRec.Shard,
-			Class: rootRec.Class,
-		})
-		if aErr != nil || !dec.Allow {
-			return nil, fmt.Errorf("memory: cedar policy denied lineage read on %s#%d", rootRec.Shard, rootRec.Seq)
-		}
+	w := &lineageWalker{
+		svc:        s,
+		principal:  principal,
+		isOp:       isOp,
+		supByShard: map[string]map[int64]int64{shard: s.CollectSupersededSeqs(shard)},
+		visitedAnc: map[string]bool{fmt.Sprintf("%s#%d", rootRec.Shard, rootRec.Seq): true},
+		rep:        &LineageReport{},
 	}
-
-	supByShard := map[string]map[int64]int64{
-		shard: s.CollectSupersededSeqs(shard),
+	if !w.canRead(rootRec) {
+		return nil, fmt.Errorf("memory: cedar policy denied lineage read on %s#%d", rootRec.Shard, rootRec.Seq)
 	}
-	getSup := func(sh string, sq int64) int64 {
-		m, ok := supByShard[sh]
-		if !ok {
-			m = s.CollectSupersededSeqs(sh)
-			supByShard[sh] = m
-		}
-		return m[sq]
-	}
-
-	toNode := func(r store.FragmentRecord) LineageNode {
-		node := LineageNode{
-			Shard:          r.Shard,
-			Seq:            r.Seq,
-			HDP:            r.HDP,
-			Leaf:           r.Leaf,
-			CommitHash:     r.CommitHash,
-			TransitionHash: r.TransitionHash,
-			Class:          r.Class,
-			Level:          r.Level,
-			CreatedAt:      r.CreatedAt,
-			Forgotten:      r.Forgotten,
-			SupersededBy:   getSup(r.Shard, r.Seq),
-		}
-		if len(r.Provenance) > 0 {
-			if prov, pErr := core.ParseProvenance(r.Provenance); pErr == nil {
-				node.Modality = prov.Modality
-				node.Refines = prov.Refines
-			}
-		}
-		return node
-	}
-
-	rootNode := toNode(rootRec)
-	rep := &LineageReport{Root: rootNode}
-
-	// 1. Walk ancestors via signed Provenance.Refines edges.
-	visitedAnc := map[string]bool{fmt.Sprintf("%s#%d", rootRec.Shard, rootRec.Seq): true}
-	var walkAnc func(cur LineageNode)
-	walkAnc = func(cur LineageNode) {
-		for _, e := range cur.Refines {
-			tShard := e.TargetShard
-			if tShard == "" {
-				tShard = cur.Shard
-			}
-			var target store.FragmentRecord
-			var gErr error
-			if e.TargetSeq > 0 {
-				target, gErr = s.db.GetFragment(tShard, e.TargetSeq)
-			} else if e.TargetHDP != "" {
-				target, gErr = s.db.GetFragmentByHDP(tShard, strings.ToLower(e.TargetHDP))
-			} else {
-				continue
-			}
-			verified := false
-			if gErr == nil {
-				hdpOK := e.TargetHDP == "" || strings.EqualFold(e.TargetHDP, target.HDP)
-				leafOK := e.TargetLeaf == "" || strings.EqualFold(e.TargetLeaf, target.Leaf)
-				verified = hdpOK && leafOK
-			}
-			rep.Edges = append(rep.Edges, LineageGraphEdge{
-				FromShard:  cur.Shard,
-				FromSeq:    cur.Seq,
-				ToShard:    tShard,
-				ToSeq:      target.Seq,
-				Kind:       e.Kind,
-				Reason:     e.Reason,
-				TargetHDP:  e.TargetHDP,
-				TargetLeaf: e.TargetLeaf,
-				Verified:   verified,
-			})
-			if gErr != nil {
-				continue
-			}
-			if !isOp {
-				dec, aErr := s.AuthorizeAction(principal, "read", policy.Resource{
-					Type:  "Fragment",
-					ID:    fmt.Sprintf("%s#%d", target.Shard, target.Seq),
-					Level: int64(target.Level),
-					Shard: target.Shard,
-					Class: target.Class,
-				})
-				if aErr != nil || !dec.Allow {
-					continue
-				}
-			}
-			key := fmt.Sprintf("%s#%d", target.Shard, target.Seq)
-			if visitedAnc[key] {
-				continue
-			}
-			visitedAnc[key] = true
-			tNode := toNode(target)
-			rep.Ancestors = append(rep.Ancestors, tNode)
-			walkAnc(tNode)
-		}
-	}
-	walkAnc(rootNode)
-
-	// 2. Find descendants in the shard referencing (shard, seq) or rootRec.HDP.
-	allFrags, err := s.db.ListFragments(shard)
-	if err == nil {
-		descSet := map[string]bool{fmt.Sprintf("%s#%d", rootRec.Shard, rootRec.Seq): true}
-		// Fixed-point scan to collect transitive descendants within shard.
-		changed := true
-		for changed {
-			changed = false
-			for _, f := range allFrags {
-				fkey := fmt.Sprintf("%s#%d", f.Shard, f.Seq)
-				if descSet[fkey] {
-					continue
-				}
-				if !isOp {
-					dec, aErr := s.AuthorizeAction(principal, "read", policy.Resource{
-						Type:  "Fragment",
-						ID:    fkey,
-						Level: int64(f.Level),
-						Shard: f.Shard,
-						Class: f.Class,
-					})
-					if aErr != nil || !dec.Allow {
-						continue
-					}
-				}
-				node := toNode(f)
-				matched := false
-				for _, e := range node.Refines {
-					tShard := e.TargetShard
-					if tShard == "" {
-						tShard = f.Shard
-					}
-					tKey := fmt.Sprintf("%s#%d", tShard, e.TargetSeq)
-					if descSet[tKey] || (strings.EqualFold(e.TargetHDP, rootRec.HDP) && e.TargetHDP != "") {
-						matched = true
-						tRec, tErr := s.db.GetFragment(tShard, e.TargetSeq)
-						verified := tErr == nil && (e.TargetHDP == "" || strings.EqualFold(e.TargetHDP, tRec.HDP)) &&
-							(e.TargetLeaf == "" || strings.EqualFold(e.TargetLeaf, tRec.Leaf))
-						rep.Edges = append(rep.Edges, LineageGraphEdge{
-							FromShard:  f.Shard,
-							FromSeq:    f.Seq,
-							ToShard:    tShard,
-							ToSeq:      e.TargetSeq,
-							Kind:       e.Kind,
-							Reason:     e.Reason,
-							TargetHDP:  e.TargetHDP,
-							TargetLeaf: e.TargetLeaf,
-							Verified:   verified,
-						})
-					}
-				}
-				if matched {
-					descSet[fkey] = true
-					rep.Descendants = append(rep.Descendants, node)
-					changed = true
-				}
-			}
-		}
-	}
-
-	return rep, nil
+	rootNode := w.toNode(rootRec)
+	w.rep.Root = rootNode
+	w.walkAncestors(rootNode)
+	w.collectDescendants(shard, rootRec)
+	return w.rep, nil
 }

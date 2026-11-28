@@ -207,7 +207,7 @@ func (b *Broker) SellToHub(ctx context.Context, hubURL, bountyID, shard string, 
 			}
 			_, payTx, payHash, pErr := guard.ParseBEEF(rawBeef, guard.DefaultBound)
 			if pErr != nil || payTx == nil || payHash == nil {
-				return nil, fmt.Errorf("market: parse hub bounty payout BEEF: %v", pErr)
+				return nil, fmt.Errorf("market: parse hub bounty payout BEEF: %w", pErr)
 			}
 			if out.TxID != "" && !strings.EqualFold(payHash.String(), out.TxID) {
 				return nil, fmt.Errorf("market: hub bounty payout txid %s mismatches BEEF txid %s", out.TxID, payHash.String())

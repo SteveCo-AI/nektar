@@ -284,7 +284,7 @@ func DecodeDealReceiptToken(token string) (*DealReceipt, error) {
 		return nil, fmt.Errorf("deal-receipt: token exceeds max %d bytes", MaxDealReceiptTokenBytes)
 	}
 	if !strings.HasPrefix(tok, DealReceiptTokenPrefix) {
-		return nil, errors.New("deal-receipt: token must start with nektardr1.")
+		return nil, errors.New("deal-receipt: token must start with nektardr1 prefix")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(tok, DealReceiptTokenPrefix))
 	if err != nil {
@@ -333,27 +333,15 @@ func VerifyDealReceipt(r DealReceipt, requireBilateral bool) DealReceiptVerifica
 	}
 
 	if r.SellerSig != "" {
-		if err := core.FastVerifyStrictHex(r.SellerPub, r.SellerSig, digest); err != nil {
-			if errors.Is(err, core.ErrNonCanonicalPubKey) {
-				res.Error = "invalid sellerPub: " + err.Error()
-			} else if errors.Is(err, core.ErrNonCanonicalDER) || errors.Is(err, core.ErrHighSSignature) {
-				res.Error = "invalid sellerSig: " + err.Error()
-			} else {
-				res.Error = "sellerSig verification failed"
-			}
+		if errMsg := verifyReceiptPartySig("seller", r.SellerPub, r.SellerSig, digest); errMsg != "" {
+			res.Error = errMsg
 			return res
 		}
 		res.SellerVerified = true
 	}
 	if r.BuyerSig != "" {
-		if err := core.FastVerifyStrictHex(r.BuyerPub, r.BuyerSig, digest); err != nil {
-			if errors.Is(err, core.ErrNonCanonicalPubKey) {
-				res.Error = "invalid buyerPub: " + err.Error()
-			} else if errors.Is(err, core.ErrNonCanonicalDER) || errors.Is(err, core.ErrHighSSignature) {
-				res.Error = "invalid buyerSig: " + err.Error()
-			} else {
-				res.Error = "buyerSig verification failed"
-			}
+		if errMsg := verifyReceiptPartySig("buyer", r.BuyerPub, r.BuyerSig, digest); errMsg != "" {
+			res.Error = errMsg
 			return res
 		}
 		res.BuyerVerified = true

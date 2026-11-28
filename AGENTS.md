@@ -38,6 +38,9 @@ When answering a factual question that could come from memory:
 
 - **Build single binary:** `go build -o nektar ./cmd/nektar` (static cross-compile: `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/nektar`)
 - **Vet & test all packages:** `go vet ./... && go test -race -v ./...`
+- **Lint (local):** `golangci-lint run ./...` — config in `.golangci.yml` (errcheck, unused, dupl, gocognit, funlen, depguard, …). Keep new code clean; legacy debt is baselined.
+- **Whole-program dead code:** `go run golang.org/x/tools/cmd/deadcode@latest -test ./cmd/nektar` — traces reachability from `main`. Note: it does NOT see other packages' `_test.go` callers, so verify test usage before deleting flagged exported funcs.
+- **Stale deps:** `go mod tidy -diff` before committing go.mod/go.sum changes.
 - **Rebuild embedded Svelte 5 UI:** `cd ui && npm install && npm run build` then sync `ui/dist/` -> `internal/server/ui_dist/`
 - **Rúnar covenant sources & artifacts:** `contracts/src/*.runar.go`, precompiled JSON in `contracts/artifacts/` and embedded into the binary via `internal/contracts/artifacts/*.json`
 

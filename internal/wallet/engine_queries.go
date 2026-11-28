@@ -174,12 +174,16 @@ func (e *Engine) computeUnprovenDepthBounds(ctx context.Context) (maxDepth int, 
 	if err != nil {
 		return 0, 0, err
 	}
+	defer func() { _ = rows.Close() }()
 	var unproved []string
 	for rows.Next() {
 		var txid string
 		if rows.Scan(&txid) == nil && txid != "" {
 			unproved = append(unproved, txid)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, err
 	}
 	_ = rows.Close()
 	if len(unproved) == 0 {

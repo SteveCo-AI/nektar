@@ -16,6 +16,11 @@ primary_region = 'fra'
   NEKTAR_EMBED_HUB = '1'
   NEKTAR_TRUST_PROXY = '1'
   NEKTAR_SEED_DOMAINS = '*'
+  NEKTAR_MAX_FEE_PER_TX = '2000'
+  NEKTAR_MAX_SPEND_PER_DAY = '10000'
+  NEKTAR_BACKUP_DIR = '/data/backups'
+  NEKTAR_BACKUP_INTERVAL = '6h'
+  NEKTAR_BACKUP_KEEP = '14'
 
 [http_service]
   internal_port = 18420

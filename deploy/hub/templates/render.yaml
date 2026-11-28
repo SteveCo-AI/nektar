@@ -22,6 +22,16 @@ services:
         value: '1'
       - key: NEKTAR_TRUST_PROXY
         value: '1'
+      - key: NEKTAR_MAX_FEE_PER_TX
+        value: '2000'
+      - key: NEKTAR_MAX_SPEND_PER_DAY
+        value: '10000'
+      - key: NEKTAR_BACKUP_DIR
+        value: /data/backups
+      - key: NEKTAR_BACKUP_INTERVAL
+        value: 6h
+      - key: NEKTAR_BACKUP_KEEP
+        value: '14'
       - key: NEKTAR_API_TOKEN
         generateValue: true
       - key: NEKTAR_OPERATOR_TOKEN

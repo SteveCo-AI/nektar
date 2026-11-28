@@ -313,6 +313,7 @@ func ensureColumnsTx(tx *sql.Tx, table string, cols []columnSpec) error {
 	if err != nil {
 		return fmt.Errorf("hub store: table_info(%s): %w", table, err)
 	}
+	defer func() { _ = rows.Close() }()
 	existing := make(map[string]bool)
 	for rows.Next() {
 		var cid int

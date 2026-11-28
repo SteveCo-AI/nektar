@@ -113,7 +113,7 @@ func initEmbeddedHub(
 }
 
 func wireEmbeddedHub(ctx context.Context, rt *runtimeBundle, hubNode *hub.Node, upstreamSpines []string, pubURL string) func() {
-	cleanup := func() {}
+	var cleanup func()
 	hubNode.SetEventBus(rt.mem.EventBus())
 	// Exempt this node's own local discovery & market keys from paying BRC-105 fees to its own embedded Hub.
 	if rt.disc != nil {

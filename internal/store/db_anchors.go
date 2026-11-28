@@ -322,6 +322,7 @@ func (d *DB) ClearAnchorProofsFromWithStrip(forkHeight int64, stripBeef func([]b
 	if err != nil {
 		return 0, err
 	}
+	defer func() { _ = rows.Close() }()
 	type anchorRow struct {
 		shard string
 		n     int64

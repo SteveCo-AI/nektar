@@ -144,7 +144,7 @@ func TestWorkflowContinueAsNewRollover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer eng.CloseWorkflows()
+	defer func() { _ = eng.CloseWorkflows() }()
 
 	// StandingOrderWorkflow with MaxIterationsBeforeRollover=2 exercises ContinueAsNew cleanly across 4 signals!
 	orderID := "so-rollover-1"

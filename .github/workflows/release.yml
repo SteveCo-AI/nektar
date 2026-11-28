@@ -67,6 +67,7 @@ jobs:
           tags: |
             type=raw,value=edge,enable=${{ github.ref_type == 'branch' }}
             type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
             type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
           labels: |
             org.opencontainers.image.title=nektar

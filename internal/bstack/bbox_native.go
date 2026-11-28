@@ -10,11 +10,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
-	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bbox/boxrec"
-	boxreader "github.com/lightwebinc/bbox/reader"
 	"github.com/lightwebinc/bcommon/carrier"
 
 	"github.com/kryptokrates/nektar/internal/core"
@@ -292,44 +288,4 @@ func OpenBboxMessageBodyWithExpiry(
 		return OpenNativeBboxContent(ctx, w, office, kind, fromPubHex, toPubHex, uint64(createdUnix), expires, aad, raw)
 	}
 	return OpenBboxBodyWithSigner(opener, aad, raw)
-}
-
-// MintBboxCarrier mints an unmineable `tm_bbox_<office>` PushDrop carrier spending fundTx:fundVout.
-func MintBboxCarrier(
-	ctx context.Context,
-	w sdkwallet.Interface,
-	env *boxrec.Envelope,
-	fundTx *transaction.Transaction,
-	fundVout uint32,
-) ([]byte, string, error) {
-	if w == nil || env == nil || fundTx == nil {
-		return nil, "", errors.New("bbox native: wallet, envelope, and funding tx required")
-	}
-	envCBOR, err := env.Encode()
-	if err != nil {
-		return nil, "", err
-	}
-	carrierTx, err := carrier.Mint(ctx, w, Originator, BboxCarrierParams, envCBOR, fundTx, fundVout)
-	if err != nil {
-		return nil, "", err
-	}
-	if len(carrierTx.Inputs) > 0 && carrierTx.Inputs[0].SourceTransaction == nil {
-		carrierTx.Inputs[0].SourceTransaction = fundTx
-	}
-	beef, err := carrierTx.AtomicBEEF(false)
-	if err != nil {
-		return nil, "", err
-	}
-	return beef, carrierTx.TxID().String(), nil
-}
-
-// VerifyBboxCarrier verifies an answered `ls_bbox` carrier AtomicBEEF against witnessed headers via `bbox/reader.Verify`.
-func VerifyBboxCarrier(
-	ctx context.Context,
-	beef []byte,
-	office string,
-	toPub []byte,
-	tracker chaintracker.ChainTracker,
-) (*boxreader.Item, error) {
-	return boxreader.Verify(ctx, beef, NormalizeBboxOffice(office), boxrec.TxEnvelope, toPub, tracker)
 }

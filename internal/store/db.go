@@ -381,6 +381,7 @@ func ensureColumnTx(tx *sql.Tx, table, column, colDef string) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = rows.Close() }()
 	found := false
 	for rows.Next() {
 		var cid int

@@ -275,7 +275,7 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 			op := transaction.Outpoint{Txid: *txid, Index: vout}
 			admitted = append(admitted, vout)
 			var seq int64
-			isNew := true
+			var isNew bool
 			nowMs := time.Now().UnixMilli()
 			if isNkt {
 				admittedNktVouts[vout] = true

@@ -212,6 +212,7 @@ func (s *Store) EvictEventsFromHeight(forkHeight uint32) ([]StoredEvent, error) 
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = rows.Close() }()
 	var evicted []StoredEvent
 	for rows.Next() {
 		var e StoredEvent
@@ -375,6 +376,7 @@ func (s *Store) PruneExpired(nowMs int64) (int64, error) {
 	var expiredTxIDs []string
 	if blobs != nil {
 		if rows, qErr := s.sql.Query(`SELECT DISTINCT txid FROM hub_events WHERE exp > 0 AND exp < ? AND txid != '' LIMIT 5000`, nowMs); qErr == nil {
+			defer func() { _ = rows.Close() }()
 			for rows.Next() {
 				var tid string
 				if rows.Scan(&tid) == nil && tid != "" {

@@ -111,7 +111,7 @@ func (b *Broker) handlePlaneDelivery(ctx context.Context, hubURL string, seq int
 		var msg hub.BboxMessage
 		if json.Unmarshal(rawBEEF, &msg) == nil && strings.EqualFold(msg.RecipientPub, b.PubHex()) {
 			b.bboxWakes.Add(1)
-			b.enqueueBboxWork(ctx, hubURL, msg, false)
+			_ = b.enqueueBboxWork(ctx, hubURL, msg, false)
 		}
 		return false
 	}

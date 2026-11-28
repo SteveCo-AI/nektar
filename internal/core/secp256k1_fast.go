@@ -311,7 +311,7 @@ func FastVerifyStrictHex(pubHex, sigHex string, digest32 []byte) error {
 }
 
 // FastECDHSharedCompressed computes the 33-byte compressed ECDH shared point (0x02/0x03 || X),
-// byte-for-byte identical to go-sdk primitives/ec.PrivateKey.DeriveSharedSecret(peerPub).Compressed().
+// byte-for-byte identical to go-sdk PrivateKey.DeriveSharedSecret(peerPub).Compressed().
 func FastECDHSharedCompressed(priv *dsecp.PrivateKey, peerPubCompressed33 []byte) ([]byte, error) {
 	if priv == nil || len(peerPubCompressed33) != 33 {
 		return nil, errors.New("crypto: invalid ECDH inputs")

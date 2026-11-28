@@ -153,10 +153,7 @@ func Ground(claims []Claim, fetch FragmentFetcher, mode string, rules []string) 
 
 // GroundWithProofs verifies every claim and attaches minimal, offline-verifiable DerivationStep
 // proof trees whenever Mangle/ontology entailment justifies a claim (Paper §8).
-func GroundWithProofs(claims []Claim, fetch DetailedFragmentFetcher, mode string, rules []CommittedRule) (*GroundingReport, error) {
-	if mode == "" {
-		mode = "remove"
-	}
+func GroundWithProofs(claims []Claim, fetch DetailedFragmentFetcher, _ string, rules []CommittedRule) (*GroundingReport, error) {
 	out := make([]GroundedClaim, 0, len(claims))
 	var kept []Claim
 	var flagged []GroundedClaim

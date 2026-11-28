@@ -407,6 +407,7 @@ func (s *Store) SweepExpiredFastFees(maxAgeSec int64) ([]FeeLedgerEntry, error) 
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = rows.Close() }()
 	var stale []FeeLedgerEntry
 	for rows.Next() {
 		var e FeeLedgerEntry
@@ -465,6 +466,7 @@ func (s *Store) FeeEarningsSummary(sinceUnix int64) (FeeEarningsSummary, error) 
 	if err != nil {
 		return out, err
 	}
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var action string
 		var totalSats, earned24h, minedSats, fastUnmined uint64

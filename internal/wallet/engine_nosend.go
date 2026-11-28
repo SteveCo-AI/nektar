@@ -103,7 +103,7 @@ func (e *Engine) SendNoSendTx(ctx context.Context, txid string) error {
 		}
 		return outErr
 	}
-	e.svc.takeLastErr(txid)
+	_ = e.svc.takeLastErr(txid)
 	e.fuel.Wake()
 	return nil
 }
@@ -194,6 +194,7 @@ func (e *Engine) ReconcileOrphanedNoSend(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer func() { _ = rows.Close() }()
 	type nsRow struct {
 		id        int64
 		txid      string
@@ -205,6 +206,9 @@ func (e *Engine) ReconcileOrphanedNoSend(ctx context.Context) (int, error) {
 		if rows.Scan(&r.id, &r.txid, &r.updatedAt) == nil && r.txid != "" {
 			cands = append(cands, r)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
 	}
 	_ = rows.Close()
 	aborted := 0

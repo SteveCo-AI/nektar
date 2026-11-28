@@ -33,9 +33,13 @@ services:
       NEKTAR_ANTHROPIC_UPSTREAM: ${NEKTAR_ANTHROPIC_UPSTREAM:-https://api.anthropic.com}
       NEKTAR_MAX_FEE_PER_TX: ${NEKTAR_MAX_FEE_PER_TX:-10000}
       NEKTAR_MAX_SPEND_PER_DAY: ${NEKTAR_MAX_SPEND_PER_DAY:-100000}
+      NEKTAR_BACKUP_DIR: ${NEKTAR_BACKUP_DIR:-/backups}
+      NEKTAR_BACKUP_INTERVAL: ${NEKTAR_BACKUP_INTERVAL:-6h}
+      NEKTAR_BACKUP_KEEP: ${NEKTAR_BACKUP_KEEP:-14}
       NEKTAR_MAINNET_CONFIRM: ${NEKTAR_MAINNET_CONFIRM:-}
     volumes:
       - agent-data:/data
+      - agent-backups:/backups
 
   caddy:
     profiles: [tls]
@@ -66,5 +70,6 @@ configs:
 
 volumes:
   agent-data:
+  agent-backups:
   caddy-data:
   caddy-config:

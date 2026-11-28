@@ -40,7 +40,10 @@ type BSVBroadcaster struct {
 	nextIdx   atomic.Uint64
 }
 
-var _ nwallet.Broadcaster = (*BSVBroadcaster)(nil)
+var (
+	_                            nwallet.Broadcaster = (*BSVBroadcaster)(nil)
+	defaultBroadcasterHTTPClient                     = &http.Client{Timeout: 30 * time.Second}
+)
 
 // rpcBroadcaster adapts a local bitcoind/Teranode RPC endpoint for regtest under the same Broadcaster interface.
 type rpcBroadcaster struct {
@@ -342,7 +345,7 @@ func (b *BSVBroadcaster) BroadcastBatch(ctx context.Context, txs []*transaction.
 			}
 			cli := ep.Client
 			if cli == nil {
-				cli = http.DefaultClient
+				cli = defaultBroadcasterHTTPClient
 			}
 			resp, dErr := cli.Do(req)
 			if dErr != nil {
@@ -427,7 +430,7 @@ func (b *BSVBroadcaster) queryEndpointStatus(ctx context.Context, ep *broadcaste
 	}
 	cli := ep.Client
 	if cli == nil {
-		cli = http.DefaultClient
+		cli = defaultBroadcasterHTTPClient
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
@@ -483,7 +486,7 @@ func (b *BSVBroadcaster) Proof(ctx context.Context, txid string) (*transaction.M
 		}
 		cli := ep.Client
 		if cli == nil {
-			cli = http.DefaultClient
+			cli = defaultBroadcasterHTTPClient
 		}
 		resp, err := cli.Do(req)
 		if err != nil {

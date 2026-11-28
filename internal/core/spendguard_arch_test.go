@@ -95,6 +95,8 @@ func TestSpendGuardMinIntervalIncludesRetryAfterAndRefundRollsBackOnPersistError
 	}
 
 	// Verify Refund rolls back in-memory state if persistence fails (e.g. target path replaced by directory).
+	// Close the cached append-only handle first so Linux does not keep writing to the unlinked inode.
+	_ = sg.Close()
 	if err := os.Remove(statePath); err != nil {
 		t.Fatal(err)
 	}

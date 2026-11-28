@@ -81,7 +81,6 @@ func (s *Service) reconcilePendingAnchorLocked(ctx context.Context, p store.Pend
 		return nil, true, "", nil
 	}
 	mined, walletStatus, mp, height, statusErr := s.port.TxBroadcastStatus(ctx, p.TxID)
-	wStatus = walletStatus
 	// Local embedded wallet confirms tx is strictly pre-broadcast 'nosend' or terminal 'failed'/'aborted':
 	// clean up cleanly without ever re-broadcasting via RelayExternalTx!
 	if !mined && (walletStatus == "nosend" || walletStatus == "failed" || walletStatus == "aborted") {

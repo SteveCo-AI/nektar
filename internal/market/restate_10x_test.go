@@ -55,7 +55,7 @@ func TestStandingOrderIndexAndDomainMatching(t *testing.T) {
 	}
 
 	now := time.Now().Unix()
-	eng.upsertStandingOrderIndex(StandingOrderState{
+	if err := eng.upsertStandingOrderIndex(StandingOrderState{
 		OrderID:       "so-test-1",
 		Status:        "watching",
 		Domains:       []string{"bsv", "ops"},
@@ -63,29 +63,36 @@ func TestStandingOrderIndexAndDomainMatching(t *testing.T) {
 		MaxSats:       250,
 		ExpiresAtUnix: now + 3600,
 		UpdatedAt:     now,
-	})
-	eng.upsertStandingOrderIndex(StandingOrderState{
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.upsertStandingOrderIndex(StandingOrderState{
 		OrderID:       "so-test-2",
 		Status:        "paused",
 		Domains:       []string{"legal"},
 		MaxSats:       100,
 		ExpiresAtUnix: now + 3600,
 		UpdatedAt:     now,
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	entries := LoadStandingOrderIndex(mem.DB())
 	if len(entries) != 2 {
 		t.Fatalf("expected 2 standing order index entries, got %d", len(entries))
 	}
 	// Upsert updates existing entry in place.
-	eng.upsertStandingOrderIndex(StandingOrderState{
+	if err := eng.upsertStandingOrderIndex(StandingOrderState{
 		OrderID:       "so-test-1",
 		Status:        "filled",
 		Domains:       []string{"bsv", "ops"},
+		Query:         "latest SPV fee rate",
 		MaxSats:       250,
 		ExpiresAtUnix: now + 3600,
 		UpdatedAt:     now + 10,
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	entries = LoadStandingOrderIndex(mem.DB())
 	if len(entries) != 2 {
 		t.Fatalf("expected 2 entries after upsert, got %d", len(entries))
@@ -189,30 +196,36 @@ func TestStandingOrderBrokerDispatchFiltersMatchingOrders(t *testing.T) {
 	}
 
 	now := time.Now().Unix()
-	eng.upsertStandingOrderIndex(StandingOrderState{
+	if err := eng.upsertStandingOrderIndex(StandingOrderState{
 		OrderID:       "so-too-expensive",
 		Status:        "watching",
 		Domains:       []string{"bsv"},
 		MaxSats:       50,
 		ExpiresAtUnix: now + 3600,
 		UpdatedAt:     now,
-	})
-	eng.upsertStandingOrderIndex(StandingOrderState{
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.upsertStandingOrderIndex(StandingOrderState{
 		OrderID:       "so-wrong-domain",
 		Status:        "watching",
 		Domains:       []string{"legal"},
 		MaxSats:       500,
 		ExpiresAtUnix: now + 3600,
 		UpdatedAt:     now,
-	})
-	eng.upsertStandingOrderIndex(StandingOrderState{
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.upsertStandingOrderIndex(StandingOrderState{
 		OrderID:       "so-paused",
 		Status:        "paused",
 		Domains:       []string{"bsv"},
 		MaxSats:       500,
 		ExpiresAtUnix: now + 3600,
 		UpdatedAt:     now,
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	br := &Broker{
 		mem:       mem,
@@ -934,7 +947,7 @@ func TestStandingOrderKindAnnounceTriggersWantAd(t *testing.T) {
 	br := NewBroker(mem, eng, disc, BrokerConfig{HTTPClient: hubSrv.Client()})
 
 	now := time.Now().Unix()
-	eng.upsertStandingOrderIndex(StandingOrderState{
+	if err := eng.upsertStandingOrderIndex(StandingOrderState{
 		OrderID:       "so-announce-1",
 		Status:        "watching",
 		Domains:       []string{"bsv"},
@@ -942,7 +955,9 @@ func TestStandingOrderKindAnnounceTriggersWantAd(t *testing.T) {
 		MaxSats:       250,
 		ExpiresAtUnix: now + 3600,
 		UpdatedAt:     now,
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	sellerKey, _ := ec.NewPrivateKey()
 	ann := bstack.AnnounceAd{

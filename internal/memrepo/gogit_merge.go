@@ -137,7 +137,7 @@ func ThreeWayMergeWithBase(
 	}
 	sort.Strings(sortedPaths)
 
-	strat := strings.ToLower(strings.TrimSpace(strategy))
+	normStrategy := strings.ToLower(strings.TrimSpace(strategy))
 	for _, p := range sortedPaths {
 		if resolved, hasRes := resolutions[p]; hasRes {
 			res.MergedFiles[p] = []byte(resolved)
@@ -171,11 +171,11 @@ func ThreeWayMergeWithBase(
 				keep(hasO, oEntry, oursFiles[p])
 				continue
 			}
-			if strat == "ours" {
+			if normStrategy == "ours" {
 				keep(hasO, oEntry, oursFiles[p])
 				continue
 			}
-			if strat == "theirs" {
+			if normStrategy == "theirs" {
 				keep(hasT, tEntry, theirsFiles[p])
 				continue
 			}
@@ -213,13 +213,13 @@ func ThreeWayMergeWithBase(
 		}
 
 		// Both sides diverged relative to base!
-		if strat == "ours" {
+		if normStrategy == "ours" {
 			if hasO {
 				res.MergedFiles[p] = oVal
 			}
 			continue
 		}
-		if strat == "theirs" {
+		if normStrategy == "theirs" {
 			if hasT {
 				res.MergedFiles[p] = tVal
 			}

@@ -43,6 +43,7 @@ func (m *Monitor) UnFail(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer func() { _ = rows.Close() }()
 	type cand struct {
 		id     int64
 		txid   string
@@ -54,6 +55,9 @@ func (m *Monitor) UnFail(ctx context.Context) (int, error) {
 		if rows.Scan(&c.id, &c.txid, &c.status) == nil {
 			cands = append(cands, c)
 		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
 	}
 	_ = rows.Close()
 	if len(cands) == 0 {

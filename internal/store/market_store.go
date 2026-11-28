@@ -411,6 +411,7 @@ CREATE INDEX IF NOT EXISTS idx_obligations_status ON obligations(status, deadlin
 				if err != nil {
 					return err
 				}
+				defer func() { _ = rows.Close() }()
 				type legacyClaim struct {
 					txid      string
 					inputs    []string
@@ -519,6 +520,7 @@ CREATE INDEX IF NOT EXISTS idx_obligations_status ON obligations(status, deadlin
 			// Backfill chosen_offer_id from existing chosen_offer_json rows once on upgrade.
 			rows, qErr := tx.Query(`SELECT deal_id, chosen_offer_json FROM deals WHERE chosen_offer_id = '' AND chosen_offer_json IS NOT NULL AND length(chosen_offer_json) > 2`)
 			if qErr == nil {
+				defer func() { _ = rows.Close() }()
 				type pair struct{ id, off string }
 				var pairs []pair
 				for rows.Next() {

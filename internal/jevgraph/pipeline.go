@@ -860,7 +860,6 @@ func extractChoiceMetricsBP(ans jev.Answer) (confBP int64, marginBP int64) {
 		}
 		if !hasConf {
 			conf = top1
-			hasConf = true
 		}
 		margin := top1 - top2
 		if margin < 0 {

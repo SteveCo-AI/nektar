@@ -102,6 +102,23 @@ func IsWorkingShard(shard string) bool {
 	return true
 }
 
+type cycleState struct {
+	distillPrincipal policy.Principal
+	eval             jev.Evaluator
+	maxBatch         int
+	now              int64
+	sum              *CycleSummary
+	touchedMarkets   map[string]string
+}
+
+type shardDistillState struct {
+	shard       string
+	domain      string
+	marketShard string
+	ontID       string
+	manifest    reasoning.OntologyManifest
+}
+
 // RunCycle scans unprocessed fragments across working shards, enforces the fail-closed PII/secret gate,
 // extracts ontology-pinned triples, supersedes stale facts in `market-<domain>`, and optionally anchors/lists.
 func (d *Distiller) RunCycle(ctx context.Context, opts RunOpts) (*CycleSummary, error) {
@@ -109,19 +126,25 @@ func (d *Distiller) RunCycle(ctx context.Context, opts RunOpts) (*CycleSummary, 
 	sum := &CycleSummary{RanAtUnix: now}
 
 	maxBatch, autoAnchor, autoList := d.resolveCycleOptions(opts)
-	shards, err := d.resolveWorkingShards(opts.Shards)
+	shards, err := d.resolveWorkingShards(opts.Shards) //nolint:contextcheck // store.DB.ListShards does not accept context.Context
 	if err != nil {
 		return nil, err
 	}
 
-	touchedMarkets := make(map[string]string) // marketShard -> ontologyID
 	eval := d.cfg.JevEval
 	if eval == nil {
 		eval = d.mem.JevEvaluator()
 	}
 
 	// Owner-level-0 principal: reads local Level-0 CLKA working shards while strictly blocking Level > 0 & Borg secrets!
-	distillPrincipal := policy.Principal{Type: "Agent", ID: "sleep-distiller", Level: 0}
+	st := &cycleState{
+		distillPrincipal: policy.Principal{Type: "Agent", ID: "sleep-distiller", Level: 0},
+		eval:             eval,
+		maxBatch:         maxBatch,
+		now:              now,
+		sum:              sum,
+		touchedMarkets:   make(map[string]string),
+	}
 
 	for _, shard := range shards {
 		if sum.Scanned >= maxBatch {
@@ -130,10 +153,10 @@ func (d *Distiller) RunCycle(ctx context.Context, opts RunOpts) (*CycleSummary, 
 		if !IsWorkingShard(shard) {
 			continue
 		}
-		d.distillShard(ctx, shard, distillPrincipal, eval, maxBatch, now, sum, touchedMarkets)
+		d.distillShard(ctx, shard, st)
 	}
 
-	d.finalizeTouchedMarkets(ctx, touchedMarkets, autoAnchor, autoList, sum)
+	d.finalizeTouchedMarkets(ctx, st.touchedMarkets, autoAnchor, autoList, sum)
 	sort.Strings(sum.MarketShards)
 	return sum, nil
 }
@@ -172,115 +195,104 @@ func (d *Distiller) resolveWorkingShards(explicit []string) ([]string, error) {
 	return shards, nil
 }
 
-func (d *Distiller) distillShard(
-	ctx context.Context,
-	shard string,
-	distillPrincipal policy.Principal,
-	eval jev.Evaluator,
-	maxBatch int,
-	now int64,
-	sum *CycleSummary,
-	touchedMarkets map[string]string,
-) {
-	cursor, cErr := d.mem.DB().GetDistillCursor(shard)
+func (d *Distiller) distillShard(ctx context.Context, shard string, st *cycleState) {
+	cursor, cErr := d.mem.DB().GetDistillCursor(shard) //nolint:contextcheck // store.DB.GetDistillCursor does not accept context.Context
 	if cErr != nil {
-		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: cursor: %v", shard, cErr))
+		st.sum.Errors = append(st.sum.Errors, fmt.Sprintf("%s: cursor: %v", shard, cErr))
 		return
 	}
 	recalled, rErr := d.mem.Recall(ctx, memory.RecallInput{
 		Shard:        shard,
-		Principal:    distillPrincipal,
+		Principal:    st.distillPrincipal,
 		Action:       "read",
 		DisallowBorg: true,
 	})
 	if rErr != nil {
-		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: recall: %v", shard, rErr))
+		st.sum.Errors = append(st.sum.Errors, fmt.Sprintf("%s: recall: %v", shard, rErr))
 		return
 	}
 
 	domain := inferDomainFromShard(shard, d.cfg.DefaultDomain)
 	manifest, ontID := d.resolveOrEnsureOntology(ctx, domain)
-	marketShard := MarketShardPrefix + domain
+	sh := shardDistillState{
+		shard:       shard,
+		domain:      domain,
+		marketShard: MarketShardPrefix + domain,
+		ontID:       ontID,
+		manifest:    manifest,
+	}
 
 	maxSeenSeq := cursor
 	for _, frag := range recalled {
 		if frag.Seq <= cursor {
 			continue
 		}
-		if sum.Scanned >= maxBatch {
+		if st.sum.Scanned >= st.maxBatch {
 			break
 		}
-		sum.Scanned++
+		st.sum.Scanned++
 		if frag.Seq > maxSeenSeq {
 			maxSeenSeq = frag.Seq
 		}
-		if d.distillFragment(ctx, shard, domain, marketShard, ontID, manifest, eval, frag, now, sum) {
-			touchedMarkets[marketShard] = ontID
+		if d.distillFragment(ctx, sh, frag, st) {
+			st.touchedMarkets[sh.marketShard] = sh.ontID
 		}
 	}
 
 	if maxSeenSeq > cursor {
-		if cErr := d.mem.DB().SetDistillCursor(shard, maxSeenSeq); cErr != nil {
-			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: set distill cursor %d: %v", shard, maxSeenSeq, cErr))
+		if cErr := d.mem.DB().SetDistillCursor(shard, maxSeenSeq); cErr != nil { //nolint:contextcheck // store.DB.SetDistillCursor does not accept context.Context
+			st.sum.Errors = append(st.sum.Errors, fmt.Sprintf("%s: set distill cursor %d: %v", shard, maxSeenSeq, cErr))
 		}
 	}
 }
 
-func (d *Distiller) distillFragment(
-	ctx context.Context,
-	shard, domain, marketShard, ontID string,
-	manifest reasoning.OntologyManifest,
-	eval jev.Evaluator,
-	frag memory.RecalledFragment,
-	now int64,
-	sum *CycleSummary,
-) bool {
+func (d *Distiller) distillFragment(ctx context.Context, sh shardDistillState, frag memory.RecalledFragment, st *cycleState) bool {
 	// Never promote high-clearance or Borg-group fragments onto the market.
 	if frag.Level > 0 || frag.BorgGroup != "" {
 		return false
 	}
-	licensedSourceRef, ok := checkTaintedSourceRights(shard, frag)
+	licensedSourceRef, ok := checkTaintedSourceRights(sh.shard, frag)
 	if !ok {
 		return false
 	}
 
 	// Stage 1: Fail-Closed Secret & PII Gate (gitleaks + explicit rules + PII/path redaction).
-	cleanText, passed := d.scrubAndGateFragment(shard, frag, now, sum)
+	cleanText, passed := d.scrubAndGateFragment(sh.shard, frag, st.now, st.sum) //nolint:contextcheck // store.DB.RecordDistillQuarantine does not accept context.Context
 	if !passed {
 		return false
 	}
 
 	// Stage 2: O(n) Aho-Corasick Blocking + JevGraph Extraction + Mangle Consistency Gate.
-	graphRes, gErr := jev.ExtractGraph(ctx, eval, jev.ExtractGraphInput{
+	graphRes, gErr := jev.ExtractGraph(ctx, st.eval, jev.ExtractGraphInput{
 		Text:     cleanText,
-		Manifest: manifest,
+		Manifest: sh.manifest,
 	})
 	if gErr != nil {
-		sum.Errors = append(sum.Errors, fmt.Sprintf("%s#%d: extract: %v", shard, frag.Seq, gErr))
+		st.sum.Errors = append(st.sum.Errors, fmt.Sprintf("%s#%d: extract: %v", sh.shard, frag.Seq, gErr))
 		return false
 	}
 	if !graphRes.Consistent {
-		sum.RejectedConflict++
+		st.sum.RejectedConflict++
 		return false
 	}
 
-	triples, distilledEdges := buildDistilledTriplesAndEdges(cleanText, ontID, graphRes.Triples)
-	freshClass, subjVer, validUntil := resolveDistilledFreshness(cleanText, frag.NMU, now)
+	triples, distilledEdges := buildDistilledTriplesAndEdges(cleanText, sh.ontID, graphRes.Triples)
+	freshClass, subjVer, validUntil := resolveDistilledFreshness(cleanText, frag.NMU, st.now)
 	rights := nmu.EffectiveRights(d.cfg.DefaultUsageRights)
 
 	// Stage 3: Bi-temporal AORG supersession check against active facts in market-<domain>.
-	supSeq := d.findSupersededMarketSeq(marketShard, triples)
-	refines := buildDistilledRefinements(licensedSourceRef, marketShard, supSeq)
+	supSeq := d.findSupersededMarketSeq(sh.marketShard, triples) //nolint:contextcheck // store.DB.ListFragments does not accept context.Context
+	refines := buildDistilledRefinements(licensedSourceRef, sh.marketShard, supSeq)
 
 	// Stage 4: Commit distilled, PII-clean, ontology-pinned fragment to market-<domain>.
 	rem, mErr := d.mem.Remember(ctx, memory.RememberInput{
-		Shard:          marketShard,
+		Shard:          sh.marketShard,
 		Text:           cleanText,
 		Triples:        triples,
 		DistilledEdges: distilledEdges,
-		CommitMessage:  fmt.Sprintf("distill: %s#%d -> %s (%d triples)", shard, frag.Seq, marketShard, len(triples)),
-		Source:         "sleep-cycle:" + shard,
-		Class:          "distilled:" + domain,
+		CommitMessage:  fmt.Sprintf("distill: %s#%d -> %s (%d triples)", sh.shard, frag.Seq, sh.marketShard, len(triples)),
+		Source:         "sleep-cycle:" + sh.shard,
+		Class:          "distilled:" + sh.domain,
 		Level:          0,
 		Public:         true,
 		Distilled:      true,
@@ -293,18 +305,18 @@ func (d *Distiller) distillFragment(
 			SubjectVersion: subjVer,
 			UsageRights:    rights,
 		},
-		Extra: map[string]string{"ontologyId": ontID},
+		Extra: map[string]string{"ontologyId": sh.ontID},
 	})
 	if mErr != nil {
-		sum.Errors = append(sum.Errors, fmt.Sprintf("%s#%d: commit market: %v", shard, frag.Seq, mErr))
+		st.sum.Errors = append(st.sum.Errors, fmt.Sprintf("%s#%d: commit market: %v", sh.shard, frag.Seq, mErr))
 		return false
 	}
 	if rem.Dedup {
 		return false
 	}
-	sum.Distilled++
+	st.sum.Distilled++
 	if supSeq > 0 {
-		sum.Superseded++
+		st.sum.Superseded++
 	}
 	return true
 }
@@ -424,7 +436,7 @@ func (d *Distiller) finalizeTouchedMarkets(ctx context.Context, touchedMarkets m
 			}
 		}
 		if autoList {
-			d.ensureAutoListing(marketShard, ontID, sum)
+			d.ensureAutoListing(marketShard, ontID, sum) //nolint:contextcheck // store.DB.ListSellListings/SaveSellListing do not accept context.Context
 		}
 	}
 }

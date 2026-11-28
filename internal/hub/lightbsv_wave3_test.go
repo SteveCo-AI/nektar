@@ -248,7 +248,7 @@ func TestLightBSVWave3BatchedEgressRefundPoisonSkipAndFastFeeSweep(t *testing.T)
 	// Top up 25 sats (= 25,000 msats = 25 events; batch reserves 20 upfront).
 	subKey, _ := ec.NewPrivateKey()
 	subPub := hex.EncodeToString(subKey.PubKey().Compressed())
-	terms := fetchTermsHTTP(t, spineTS.URL, "/v1/terms")
+	terms := fetchTermsHTTP(t, spineTS.URL)
 	payHdr, _, err := discovery.BuildStandaloneHubPayment(ctx, payerPort, terms.PayeeIdentityKey, terms.Prefixes[hub.ActionEgressTopup], hub.ActionEgressTopup, 25)
 	if err != nil {
 		t.Fatal(err)

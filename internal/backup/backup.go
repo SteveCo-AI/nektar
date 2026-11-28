@@ -296,7 +296,7 @@ func (m *Manager) BackupNow(ctx context.Context) (*Result, error) {
 	stCopy := m.status
 	m.mu.Unlock()
 	if m.cfg.DB != nil && err == nil {
-		if sErr := m.cfg.DB.SetJSON(backupStatusKVKey, stCopy); sErr != nil {
+		if sErr := m.cfg.DB.SetJSON(backupStatusKVKey, stCopy); sErr != nil { //nolint:contextcheck // store.DB.SetJSON does not accept context.Context
 			err = fmt.Errorf("backup: persist status: %w", sErr)
 		}
 	}
@@ -408,7 +408,7 @@ func CreateEncryptedArchiveToFile(
 	defer os.RemoveAll(tmpDir)
 
 	now := time.Now().UTC().Unix()
-	schemaVer, _ := db.UserVersion()
+	schemaVer, _ := db.UserVersion() //nolint:contextcheck // store.DB.UserVersion does not accept context.Context
 	manifest := &Manifest{
 		Version:       archiveVersion,
 		Network:       port.Network(),
@@ -509,15 +509,13 @@ func stageAuxSQLiteDBs(ctx context.Context, dataDir, tmpDir string, addStaged fu
 
 func stageSpendGuardFile(dataDir, tmpDir string, addStaged func(arcName, diskPath string) error) error {
 	sgPath := filepath.Join(dataDir, "spend-guard.json")
-	fi, sErr := os.Stat(sgPath)
-	if sErr != nil || fi.IsDir() || fi.Size() == 0 {
-		return nil
+	if fi, sErr := os.Stat(sgPath); sErr == nil && !fi.IsDir() && fi.Size() > 0 {
+		sgCopy := filepath.Join(tmpDir, "spend-guard.json")
+		if copyFileStream(sgPath, sgCopy) == nil {
+			return addStaged("spend-guard.json", sgCopy)
+		}
 	}
-	sgCopy := filepath.Join(tmpDir, "spend-guard.json")
-	if err := copyFileStream(sgPath, sgCopy); err != nil {
-		return nil
-	}
-	return addStaged("spend-guard.json", sgCopy)
+	return nil
 }
 
 func stageSubdirFiles(dataDir string, prefixes []string, addStaged func(arcName, diskPath string) error) error {

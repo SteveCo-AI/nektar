@@ -255,23 +255,40 @@ func (s *Service) LoadDomainOntology(ctx context.Context, nameOrID string) (*jev
 	reg := s.loadOntologyRegistry()
 
 	// 1. Direct match in KV registry by OntologyID, repo name, or bare name.
-	var matchedRepo string
-	if info, ok := reg[lower]; ok && info.Repo != "" {
-		matchedRepo = info.Repo
-	} else {
-		prefixed := OntologyRepoPrefix + sanitizeSlug(lower)
-		for _, info := range reg {
-			if strings.EqualFold(info.Repo, key) || strings.EqualFold(info.Repo, prefixed) || strings.EqualFold(info.Name, key) {
-				matchedRepo = info.Repo
-				break
-			}
-		}
-	}
-	if matchedRepo != "" {
+	if matchedRepo := matchOntologyInRegistry(reg, key, lower); matchedRepo != "" {
 		return s.readOntologyFromRepo(ctx, matchedRepo)
 	}
 
 	// 2. Fallback scan of local repos (supports capsule-imported ont-* repos not yet in KV).
+	if compiled, info, ok := s.scanOntologyCandidates(ctx, reg, key); ok {
+		return compiled, info, nil
+	}
+	if compiled, info, ok := s.scanAllOntologyRepos(ctx, reg, key, lower); ok {
+		return compiled, info, nil
+	}
+	return nil, nil, fmt.Errorf("memory: ontology %q not found", nameOrID)
+}
+
+func matchOntologyInRegistry(reg map[string]DomainOntologyInfo, key, lower string) string {
+	if info, ok := reg[lower]; ok && info.Repo != "" {
+		return info.Repo
+	}
+	prefixed := OntologyRepoPrefix + sanitizeSlug(lower)
+	for _, info := range reg {
+		if strings.EqualFold(info.Repo, key) || strings.EqualFold(info.Repo, prefixed) || strings.EqualFold(info.Name, key) {
+			return info.Repo
+		}
+	}
+	return ""
+}
+
+func (s *Service) backfillOntologyRegistry(reg map[string]DomainOntologyInfo, id string) {
+	if sErr := s.db.SetJSON(ontologyRegistryKVKey, reg); sErr != nil {
+		log.Printf("memory: backfill ontology registry KV for %q: %v", id, sErr)
+	}
+}
+
+func (s *Service) scanOntologyCandidates(ctx context.Context, reg map[string]DomainOntologyInfo, key string) (*jevgraph.CompiledOntology, *DomainOntologyInfo, bool) {
 	candidates := []string{key}
 	if !strings.HasPrefix(key, OntologyRepoPrefix) {
 		candidates = append(candidates, OntologyRepoPrefix+sanitizeSlug(key))
@@ -282,63 +299,87 @@ func (s *Service) LoadDomainOntology(ctx context.Context, nameOrID string) (*jev
 		}
 		if compiled, info, err := s.readOntologyFromRepo(ctx, cand); err == nil {
 			reg[compiled.ID] = *info
-			if sErr := s.db.SetJSON(ontologyRegistryKVKey, reg); sErr != nil {
-				log.Printf("memory: backfill ontology registry KV for %q: %v", compiled.ID, sErr)
-			}
-			return compiled, info, nil
+			s.backfillOntologyRegistry(reg, compiled.ID)
+			return compiled, info, true
 		}
 	}
-	if allRepos, err := s.db.ListAllMemRepos(); err == nil {
-		for _, r := range allRepos {
-			if !strings.HasPrefix(r, OntologyRepoPrefix) {
-				continue
-			}
-			compiled, info, rErr := s.readOntologyFromRepo(ctx, r)
-			if rErr != nil {
-				continue
-			}
-			reg[compiled.ID] = *info
-			if strings.EqualFold(compiled.ID, lower) || strings.EqualFold(compiled.Ontology.Name, key) {
-				if sErr := s.db.SetJSON(ontologyRegistryKVKey, reg); sErr != nil {
-					log.Printf("memory: backfill ontology registry KV for %q: %v", compiled.ID, sErr)
-				}
-				return compiled, info, nil
-			}
-		}
-	}
-	return nil, nil, fmt.Errorf("memory: ontology %q not found", nameOrID)
+	return nil, nil, false
 }
 
-// ListDomainOntologies returns every committed `ont-*` TBox Memory Repo on this node.
-func (s *Service) ListDomainOntologies(ctx context.Context) ([]DomainOntologyInfo, error) {
-	byID := make(map[string]DomainOntologyInfo)
+func (s *Service) scanAllOntologyRepos(ctx context.Context, reg map[string]DomainOntologyInfo, key, lower string) (*jevgraph.CompiledOntology, *DomainOntologyInfo, bool) {
+	allRepos, err := s.db.ListAllMemRepos()
+	if err != nil {
+		return nil, nil, false
+	}
+	for _, r := range allRepos {
+		if !strings.HasPrefix(r, OntologyRepoPrefix) {
+			continue
+		}
+		compiled, info, rErr := s.readOntologyFromRepo(ctx, r)
+		if rErr != nil {
+			continue
+		}
+		reg[compiled.ID] = *info
+		if strings.EqualFold(compiled.ID, lower) || strings.EqualFold(compiled.Ontology.Name, key) {
+			s.backfillOntologyRegistry(reg, compiled.ID)
+			return compiled, info, true
+		}
+	}
+	return nil, nil, false
+}
+
+func listRegistryRepos[T any](
+	ctx context.Context,
+	s *Service,
+	prefix string,
+	registry map[string]T,
+	readInfo func(context.Context, string) (*T, error),
+	idOf func(T) string,
+	repoOf func(T) string,
+) []T {
+	byID := make(map[string]T)
 	if repos, err := s.db.ListAllMemRepos(); err == nil {
 		for _, r := range repos {
-			if !strings.HasPrefix(r, OntologyRepoPrefix) {
+			if !strings.HasPrefix(r, prefix) {
 				continue
 			}
-			if _, info, rErr := s.readOntologyFromRepo(ctx, r); rErr == nil && info != nil {
-				byID[info.OntologyID] = *info
+			if info, rErr := readInfo(ctx, r); rErr == nil && info != nil {
+				byID[idOf(*info)] = *info
 			}
 		}
 	}
-	for id, info := range s.loadOntologyRegistry() {
+	for id, info := range registry {
 		if _, exists := byID[id]; !exists {
-			if _, live, rErr := s.readOntologyFromRepo(ctx, info.Repo); rErr == nil && live != nil {
-				byID[live.OntologyID] = *live
+			if live, rErr := readInfo(ctx, repoOf(info)); rErr == nil && live != nil {
+				byID[idOf(*live)] = *live
 			}
 		}
 	}
-	out := make([]DomainOntologyInfo, 0, len(byID))
+	out := make([]T, 0, len(byID))
 	for _, info := range byID {
 		out = append(out, info)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].Repo != out[j].Repo {
-			return out[i].Repo < out[j].Repo
+		ri, rj := repoOf(out[i]), repoOf(out[j])
+		if ri != rj {
+			return ri < rj
 		}
-		return out[i].OntologyID < out[j].OntologyID
+		return idOf(out[i]) < idOf(out[j])
 	})
+	return out
+}
+
+// ListDomainOntologies returns every committed `ont-*` TBox Memory Repo on this node.
+func (s *Service) ListDomainOntologies(ctx context.Context) ([]DomainOntologyInfo, error) {
+	out := listRegistryRepos(
+		ctx, s, OntologyRepoPrefix, s.loadOntologyRegistry(),
+		func(ctx context.Context, r string) (*DomainOntologyInfo, error) {
+			_, info, err := s.readOntologyFromRepo(ctx, r)
+			return info, err
+		},
+		func(info DomainOntologyInfo) string { return info.OntologyID },
+		func(info DomainOntologyInfo) string { return info.Repo },
+	)
 	return out, nil
 }
 

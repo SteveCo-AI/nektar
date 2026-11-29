@@ -281,7 +281,7 @@ func (e *Engine) PrepareBlindSaleWithFragment(
 	var verdictBEEF []byte
 	var verdictTx *transaction.Transaction
 	if e.shouldUseGear2OnChain(want, priceSats) {
-		vTx, vOp, vBeef, gErr := e.settleGear2VerdictForSale(ctx, want, target, tree, incProof, batch.zkLeaf, k)
+		vTx, vOp, vBeef, gErr := e.settleGear2VerdictForSale(ctx, want, target, tree, incProof, batch.leafMeta, k)
 		if gErr != nil {
 			return nil, fmt.Errorf("market: Gear 2 L1 Groth16 verdict settlement failed: %w", gErr)
 		}
@@ -618,7 +618,7 @@ func verifyGear2OfferVerdict(
 	copy(zkRoot32[:], zkRootBytes)
 	expectedQueryID := sha256.Sum256([]byte("nektar:gear2:want:" + want.WantID))
 
-	_, err = contracts.VerifyNektarGrothClaimVerdictTx(
+	vState, err := contracts.VerifyNektarGrothClaimVerdictTx(
 		ctx,
 		settleTx,
 		uint32(voutU64),
@@ -628,7 +628,15 @@ func verifyGear2OfferVerdict(
 		expectedQueryID[:],
 		sellerPKH,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if offLeafBytes, lErr := hex.DecodeString(strings.TrimSpace(off.Leaf)); lErr == nil && len(offLeafBytes) == 32 {
+		if !bytes.Equal(vState.ReceiptHash, offLeafBytes) {
+			return errors.New("ClaimVerdict receiptHash does not match OfferAd fragment leaf")
+		}
+	}
+	return nil
 }
 
 // filterAndVerifyCandidateOffersZK verifies attached BlindCapsuleSale ZK proofs on every candidate offer
@@ -724,10 +732,10 @@ func (e *Engine) shouldUseGear2OnChain(want bstack.WantAd, priceSats uint64) boo
 func (e *Engine) settleGear2VerdictForSale(
 	ctx context.Context,
 	want bstack.WantAd,
-	target memory.RecalledFragment,
+	_ memory.RecalledFragment,
 	tree *poseidon2.Tree,
 	incProof *poseidon2.InclusionProof,
-	zkLeaf fr.Element,
+	leafMeta poseidon2.LeafMeta,
 	contentKey [32]byte,
 ) (*transaction.Transaction, string, []byte, error) {
 	if e.mem == nil || e.mem.Chain() == nil {
@@ -739,7 +747,7 @@ func (e *Engine) settleGear2VerdictForSale(
 		depositorPKH = sellerPKH
 	}
 	hWrapped := keyed.Commitment(contentKey)
-	rcptHash := sha256.Sum256([]byte(fmt.Sprintf("nektar:gear2:rcpt:%s:%d:%s", target.Shard, target.Seq, target.Leaf)))
+	rcptHash := leafMeta.SHALeaf
 	qID := sha256.Sum256([]byte("nektar:gear2:want:" + want.WantID))
 
 	stmtHash, err := circuits.ComputeVerdictStatementHash(rcptHash, hWrapped, qID, sellerPKH)
@@ -750,6 +758,12 @@ func (e *Engine) settleGear2VerdictForSale(
 	rLo, rHi, _ := poseidon2.Bytes32ToLimbs(rcptHash[:])
 	qLo, qHi, _ := poseidon2.Bytes32ToLimbs(qID[:])
 	pkhFr, _ := poseidon2.Bytes20ToFr(sellerPKH)
+	ontLo, ontHi, _ := poseidon2.Bytes32ToLimbs(leafMeta.OntologyID[:])
+	edgLo, edgHi, _ := poseidon2.Bytes32ToLimbs(leafMeta.EdgesRoot[:])
+	distilled := 0
+	if leafMeta.Distilled {
+		distilled = 1
+	}
 
 	w := &circuits.OnChainVerdictCircuit{
 		StatementHash: stmtHash,
@@ -762,7 +776,16 @@ func (e *Engine) settleGear2VerdictForSale(
 		QueryIdLo:     qLo,
 		QueryIdHi:     qHi,
 		SellerPkhFr:   pkhFr,
-		ZKLeaf:        zkLeaf,
+		PayloadHash:   leafMeta.PayloadHash,
+		OntLo:         ontLo,
+		OntHi:         ontHi,
+		EdgesLo:       edgLo,
+		EdgesHi:       edgHi,
+		UnitCount:     leafMeta.UnitCount,
+		Grade:         leafMeta.Grade,
+		Level:         leafMeta.Level,
+		Distilled:     distilled,
+		CreatedAt:     leafMeta.CreatedAt,
 		Index:         incProof.Index,
 	}
 	for i := range 32 {

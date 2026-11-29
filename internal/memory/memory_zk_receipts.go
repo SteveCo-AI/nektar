@@ -115,6 +115,19 @@ func (s *Service) ProveMembershipClearance(
 	if f.ZKIndex < 0 || f.ZKIndex >= len(leaves) {
 		return nil, "", fmt.Errorf("memory: invalid fragment ZKIndex %d", f.ZKIndex)
 	}
+	plain := f.Data
+	if len(plain) == 0 && (f.LatticeEpoch > 0 || f.BorgGroup != "") {
+		if opened, ok := s.openFragmentPlaintext(ctx, f, openPlaintextOpts{
+			principal: ownerPrincipal(),
+			callerPub: s.port.IdentityPubHex(),
+		}); ok {
+			plain = opened
+		}
+	}
+	leafMeta, recomputedLeaf := s.ComputeFragmentZKLeaf(f, plain)
+	if !strings.EqualFold(poseidon2.FrToHex(recomputedLeaf), f.ZKLeaf) {
+		return nil, "", errors.New("memory: fragment plaintext/meta does not match anchored ZKLeaf")
+	}
 	incProof, err := tree.Prove(uint64(f.ZKIndex))
 	if err != nil {
 		return nil, "", err
@@ -124,6 +137,7 @@ func (s *Service) ProveMembershipClearance(
 		ZKRoot:         tree.Root(),
 		BatchSize:      tree.Size(),
 		ZKLeaf:         leaves[f.ZKIndex],
+		LeafMeta:       leafMeta,
 		InclusionProof: incProof,
 		HolderSecret:   holderSecret,
 		Credential:     cred,

@@ -82,6 +82,13 @@ func (e *Engine) ProveMembershipClearance(ctx context.Context, req MembershipCle
 	_ = authPub
 	_ = sigObj
 
+	shaLo, shaHi, _ := poseidon2.Bytes32ToLimbs(req.LeafMeta.SHALeaf[:])
+	ontLo, ontHi, _ := poseidon2.Bytes32ToLimbs(req.LeafMeta.OntologyID[:])
+	edgLo, edgHi, _ := poseidon2.Bytes32ToLimbs(req.LeafMeta.EdgesRoot[:])
+	distilled := 0
+	if req.LeafMeta.Distilled {
+		distilled = 1
+	}
 	w := &circuits.AnchoredMembershipAndClearanceCircuit{
 		ZKRoot:         req.ZKRoot,
 		BatchSize:      req.BatchSize,
@@ -92,7 +99,18 @@ func (e *Engine) ProveMembershipClearance(ctx context.Context, req MembershipCle
 		QueryIdLo:      qLo,
 		QueryIdHi:      qHi,
 		Nullifier:      nullifier,
-		ZKLeaf:         req.ZKLeaf,
+		PayloadHash:    req.LeafMeta.PayloadHash,
+		SHALeafLo:      shaLo,
+		SHALeafHi:      shaHi,
+		OntLo:          ontLo,
+		OntHi:          ontHi,
+		EdgesLo:        edgLo,
+		EdgesHi:        edgHi,
+		UnitCount:      req.LeafMeta.UnitCount,
+		Grade:          req.LeafMeta.Grade,
+		FragLevel:      req.LeafMeta.Level,
+		Distilled:      distilled,
+		CreatedAt:      req.LeafMeta.CreatedAt,
 		Index:          req.InclusionProof.Index,
 		HolderSecret:   req.HolderSecret,
 		IssuedLevel:    req.Credential.Level,

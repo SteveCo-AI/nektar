@@ -300,8 +300,8 @@ func (e *Engine) tryLoadPLONKCache(circuitID, srsHash string) (plonk.ProvingKey,
 	if len(short) > 16 {
 		short = short[:16]
 	}
-	pkPath := filepath.Join(dir, fmt.Sprintf("%s_%s.pk", circuitID, short))
-	vkPath := filepath.Join(dir, fmt.Sprintf("%s_%s.vk", circuitID, short))
+	pkPath := filepath.Join(dir, fmt.Sprintf("%s_v2_%s.pk", circuitID, short))
+	vkPath := filepath.Join(dir, fmt.Sprintf("%s_v2_%s.vk", circuitID, short))
 	pkRaw, err1 := os.ReadFile(pkPath)
 	vkRaw, err2 := os.ReadFile(vkPath)
 	if err1 != nil || err2 != nil {
@@ -332,15 +332,15 @@ func (e *Engine) savePLONKCache(circuitID, srsHash string, pk plonk.ProvingKey, 
 	}
 	var pkBuf, vkBuf bytes.Buffer
 	if _, err := pk.WriteTo(&pkBuf); err == nil {
-		tmp := filepath.Join(dir, fmt.Sprintf("%s_%s.pk.tmp", circuitID, short))
-		dst := filepath.Join(dir, fmt.Sprintf("%s_%s.pk", circuitID, short))
+		tmp := filepath.Join(dir, fmt.Sprintf("%s_v2_%s.pk.tmp", circuitID, short))
+		dst := filepath.Join(dir, fmt.Sprintf("%s_v2_%s.pk", circuitID, short))
 		if os.WriteFile(tmp, pkBuf.Bytes(), 0o600) == nil {
 			_ = os.Rename(tmp, dst)
 		}
 	}
 	if _, err := vk.WriteTo(&vkBuf); err == nil {
-		tmp := filepath.Join(dir, fmt.Sprintf("%s_%s.vk.tmp", circuitID, short))
-		dst := filepath.Join(dir, fmt.Sprintf("%s_%s.vk", circuitID, short))
+		tmp := filepath.Join(dir, fmt.Sprintf("%s_v2_%s.vk.tmp", circuitID, short))
+		dst := filepath.Join(dir, fmt.Sprintf("%s_v2_%s.vk", circuitID, short))
 		if os.WriteFile(tmp, vkBuf.Bytes(), 0o600) == nil {
 			_ = os.Rename(tmp, dst)
 		}

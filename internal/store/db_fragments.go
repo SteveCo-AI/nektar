@@ -349,7 +349,7 @@ const fragmentSelectCols = `shard, seq, hdp, leaf, COALESCE(prev_leaf, ''), COAL
 		       anchor_txid, supersedes, forgotten, tainted, created_at,
 		       COALESCE(path, ''), COALESCE(media_type, ''), COALESCE(chirp_url, ''),
 		       COALESCE(content_sha256, ''), COALESCE(mpe_root, ''), COALESCE(commit_hash, ''), COALESCE(transition_hash, ''), COALESCE(blob_hash, ''),
-		       COALESCE(distilled, 0), COALESCE(ontology_id, ''), triples_json`
+		       COALESCE(distilled, 0), COALESCE(ontology_id, ''), triples_json, COALESCE(zk_leaf, ''), COALESCE(zk_index, -1)`
 
 // GetFragment fetches a single fragment by (shard, seq).
 func (d *DB) GetFragment(shard string, seq int64) (FragmentRecord, error) {
@@ -577,6 +577,9 @@ func (d *DB) ForgetFragment(shard string, seq int64) error {
 	if _, err := tx.ExecContext(context.Background(), `DELETE FROM fragments_fts WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return fmt.Errorf("store: shred fts: %w", err)
 	}
+	if _, err := tx.ExecContext(context.Background(), `DELETE FROM fragment_vectors WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+		return fmt.Errorf("store: shred fragment_vectors: %w", err)
+	}
 	if _, err := tx.ExecContext(context.Background(), `DELETE FROM knowledge_edges WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return fmt.Errorf("store: shred knowledge_edges: %w", err)
 	}
@@ -794,7 +797,7 @@ func scanFragment(s scanner) (FragmentRecord, error) {
 		&r.Level, &r.Class, &r.BorgGroup, &r.BorgEpoch, &r.LatticeEpoch, &pubFlag, &r.BatchN, &r.LeafIndex,
 		&r.AnchorTxID, &r.Supersedes, &forgotten, &tainted, &r.CreatedAt,
 		&r.Path, &r.MediaType, &r.ChirpURL, &r.ContentSHA256, &r.MPERoot, &r.CommitHash, &r.TransitionHash, &r.BlobHash,
-		&distilled, &r.OntologyID, &r.TriplesJSON,
+		&distilled, &r.OntologyID, &r.TriplesJSON, &r.ZKLeaf, &r.ZKIndex,
 	)
 	r.Public = pubFlag != 0
 	r.Forgotten = forgotten != 0

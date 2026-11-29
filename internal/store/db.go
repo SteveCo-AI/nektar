@@ -340,6 +340,9 @@ func (d *DB) migrate() error {
 	if err := d.migrateZK(); err != nil {
 		return err
 	}
+	if err := d.migrateVectors(); err != nil {
+		return err
+	}
 	return d.migrateMarket()
 }
 

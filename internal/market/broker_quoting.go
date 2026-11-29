@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
@@ -19,6 +21,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/reputation"
+	"github.com/kryptokrates/nektar/internal/semantic"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -121,13 +124,48 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 		return nil, bstack.MarketPayload{}, false
 	}
 
-	saleOffer, revealKey, chirpURL, err := b.engine.PrepareDirectSaleWithFragment(ctx, *best, matched, pricing.quotePrice, want.Pub)
-	if err != nil {
-		log.Printf("market: PrepareDirectSale want=%s shard=%s#%d failed: %v", want.WantID, matched.Shard, best.Seq, err)
-		return nil, bstack.MarketPayload{}, false
+	var saleOffer *contracts.KeyedSaleOffer
+	var revealKey [32]byte
+	var chirpURL string
+	var zkArt *BlindSaleOfferArtifacts
+	if b.engine.shouldUseZKForQuote(want, qctx.fj) {
+		var zErr error
+		zkArt, zErr = b.engine.PrepareBlindSaleWithFragment(ctx, want, *best, matched, pricing.quotePrice)
+		if zErr == nil && zkArt != nil {
+			saleOffer = zkArt.SaleOffer
+			revealKey = zkArt.RevealKey
+			chirpURL = zkArt.ChirpURL
+		} else {
+			if want.RequireZK || want.ZKOnChain || (b.engine.Policy() != nil && b.engine.Policy().AutonomyConfig().RequireZK) {
+				log.Printf("market: BlindCapsuleSale required but unavailable want=%s shard=%s#%d: %v", want.WantID, matched.Shard, best.Seq, zErr)
+				return nil, bstack.MarketPayload{}, false
+			}
+			log.Printf("market: BlindCapsuleSale fallback to legacy BRC-369 want=%s shard=%s#%d: %v", want.WantID, matched.Shard, best.Seq, zErr)
+		}
+	}
+	if saleOffer == nil {
+		var err error
+		saleOffer, revealKey, chirpURL, err = b.engine.PrepareDirectSaleWithFragment(ctx, *best, matched, pricing.quotePrice, want.Pub)
+		if err != nil {
+			log.Printf("market: PrepareDirectSale want=%s shard=%s#%d failed: %v", want.WantID, matched.Shard, best.Seq, err)
+			return nil, bstack.MarketPayload{}, false
+		}
 	}
 
 	offer, wireSale := b.assembleOfferAd(qctx, matched, best, pricing, saleOffer, chirpURL)
+	if zkArt != nil {
+		offer.ZKScheme = zkArt.ZKScheme
+		offer.ZKProofCBOR = zkArt.ZKProofCBOR
+		offer.CiphertextMode = zkArt.CiphertextMode
+		offer.ZKAnchorMetaJSON = zkArt.ZKAnchorMetaJSON
+		offer.ZKNonce = zkArt.ZKNonce
+		offer.VerdictOutpoint = zkArt.VerdictOutpoint
+		offer.VerdictBEEF = zkArt.VerdictBEEF
+		offer.Tags = append(offer.Tags, "zk:blind-verified")
+		if zkArt.VerdictOutpoint != "" {
+			offer.Tags = append(offer.Tags, "zk:l1-groth16")
+		}
+	}
 	var offerPayload bstack.MarketPayload
 	if !directOnly {
 		var signed bool
@@ -137,18 +175,26 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 		}
 	}
 
+	var vTx *transaction.Transaction
+	var vVout uint32
+	if zkArt != nil {
+		vTx = zkArt.VerdictTx
+		vVout = zkArt.VerdictVout
+	}
 	if !b.storeAndTrackPendingSale(ctx, pendingSaleStoreInput{
-		fj:         qctx.fj,
-		want:       want,
-		matched:    matched,
-		best:       best,
-		offerID:    offer.OfferID,
-		quotePrice: pricing.quotePrice,
-		saleOffer:  saleOffer,
-		offerNMU:   pricing.offerNMU,
-		revealKey:  revealKey,
-		chirpURL:   chirpURL,
-		pb:         pb,
+		fj:          qctx.fj,
+		want:        want,
+		matched:     matched,
+		best:        best,
+		offerID:     offer.OfferID,
+		quotePrice:  pricing.quotePrice,
+		saleOffer:   saleOffer,
+		offerNMU:    pricing.offerNMU,
+		revealKey:   revealKey,
+		chirpURL:    chirpURL,
+		pb:          pb,
+		verdictTx:   vTx,
+		verdictVout: vVout,
 	}) {
 		return nil, bstack.MarketPayload{}, false
 	}
@@ -290,6 +336,12 @@ func (b *Broker) resolveSellerMatcher() (Matcher, bool) {
 
 func (b *Broker) collectSellerCandidates(ctx context.Context, qctx quoteSellerContext, eligible []store.SellListing, useAI bool) []SellerCandidate {
 	tokens := extractQueryTokens(qctx.want.Query)
+	shards := make([]string, 0, len(eligible))
+	for _, l := range eligible {
+		shards = append(shards, l.Shard)
+	}
+	semScores := b.mem.SemanticScoreBP(ctx, shards, 0, qctx.want.Query)
+
 	var sellerCands []SellerCandidate
 	for _, listing := range eligible {
 		frags, rErr := b.recallListingFragments(ctx, qctx.fj, listing.Shard)
@@ -300,7 +352,7 @@ func (b *Broker) collectSellerCandidates(ctx context.Context, qctx quoteSellerCo
 		if strings.TrimSpace(qctx.pubURL) != "" && listing.SupportsMode(string(nmu.ModeSubscription)) {
 			candFeedURL = strings.TrimRight(strings.TrimSpace(qctx.pubURL), "/") + "/v1/market/feeds/" + listing.Shard
 		}
-		evalCfg := sellerCandEvalConfig{qctx: qctx, listing: listing, candFeedURL: candFeedURL, tokens: tokens, useAI: useAI}
+		evalCfg := sellerCandEvalConfig{qctx: qctx, listing: listing, candFeedURL: candFeedURL, tokens: tokens, useAI: useAI, semScores: semScores}
 		for _, f := range frags {
 			if cand, ok := b.evalSellerCandidateFragment(ctx, evalCfg, f); ok {
 				sellerCands = append(sellerCands, cand)
@@ -329,6 +381,7 @@ type sellerCandEvalConfig struct {
 	candFeedURL string
 	tokens      []string
 	useAI       bool
+	semScores   map[semantic.VectorKey]int
 }
 
 func (b *Broker) evalSellerCandidateFragment(ctx context.Context, cfg sellerCandEvalConfig, f memory.RecalledFragment) (SellerCandidate, bool) {
@@ -364,10 +417,11 @@ func (b *Broker) evalSellerCandidateFragment(ctx context.Context, cfg sellerCand
 		}
 	}
 	lexScore := lexicalFragmentScore(f.Text, cfg.tokens)
-	if !cfg.useAI && len(cfg.tokens) > 0 && lexScore == 0 && !HasExactUserDomainOverlap(qctx.want.Domains, listing.Domains) {
+	semBP := cfg.semScores[semantic.VectorKey{Shard: f.Shard, Seq: f.Seq}]
+	if !cfg.useAI && len(cfg.tokens) > 0 && lexScore == 0 && semBP == 0 && !HasExactUserDomainOverlap(qctx.want.Domains, listing.Domains) {
 		return SellerCandidate{}, false
 	}
-	return SellerCandidate{Listing: listing, Fragment: f, LexicalScore: lexScore}, true
+	return SellerCandidate{Listing: listing, Fragment: f, LexicalScore: lexScore, SemanticBP: semBP}, true
 }
 
 func (b *Broker) selectWinningSellerCandidate(
@@ -380,8 +434,10 @@ func (b *Broker) selectWinningSellerCandidate(
 	var dec SellerMatchDecision
 	if useAI {
 		sort.SliceStable(sellerCands, func(i, j int) bool {
-			if sellerCands[i].LexicalScore != sellerCands[j].LexicalScore {
-				return sellerCands[i].LexicalScore > sellerCands[j].LexicalScore
+			si := sellerCands[i].LexicalScore*1000 + sellerCands[i].SemanticBP
+			sj := sellerCands[j].LexicalScore*1000 + sellerCands[j].SemanticBP
+			if si != sj {
+				return si > sj
 			}
 			return sellerCands[i].Fragment.Seq > sellerCands[j].Fragment.Seq
 		})
@@ -688,17 +744,19 @@ func (b *Broker) signAndFitOfferPayload(offer bstack.OfferAd, wireSale contracts
 }
 
 type pendingSaleStoreInput struct {
-	fj         *FastMarketJournal
-	want       bstack.WantAd
-	matched    *store.SellListing
-	best       *memory.RecalledFragment
-	offerID    string
-	quotePrice uint64
-	saleOffer  *contracts.KeyedSaleOffer
-	offerNMU   *nmu.Spec
-	revealKey  [32]byte
-	chirpURL   string
-	pb         *contracts.ProofBundle
+	fj          *FastMarketJournal
+	want        bstack.WantAd
+	matched     *store.SellListing
+	best        *memory.RecalledFragment
+	offerID     string
+	quotePrice  uint64
+	saleOffer   *contracts.KeyedSaleOffer
+	offerNMU    *nmu.Spec
+	revealKey   [32]byte
+	chirpURL    string
+	pb          *contracts.ProofBundle
+	verdictTx   *transaction.Transaction
+	verdictVout uint32
 }
 
 func (b *Broker) storeAndTrackPendingSale(ctx context.Context, in pendingSaleStoreInput) bool {
@@ -713,6 +771,8 @@ func (b *Broker) storeAndTrackPendingSale(ctx context.Context, in pendingSaleSto
 		RevealKey:   in.revealKey,
 		ChirpURL:    in.chirpURL,
 		ProofBundle: in.pb,
+		VerdictTx:   in.verdictTx,
+		VerdictVout: in.verdictVout,
 		ExpiresAt:   int64(in.saleOffer.ExpiresAt),
 	}
 	b.mu.Lock()

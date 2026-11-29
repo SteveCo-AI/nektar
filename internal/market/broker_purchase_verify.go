@@ -121,6 +121,9 @@ func (b *Broker) verifyEscrowPurchaseOutput(
 		MaxFee:       maxFee,
 		DepositorPKH: depPKH,
 	}
+	if sale.VerdictTx != nil {
+		escrowParams.VerdictOutpoint = contracts.EncodeOutpointBytes(sale.VerdictTx.TxID(), sale.VerdictVout)
+	}
 	expectedEscrowLock, eErr := contracts.EncodeDisclosureSaleLockingScript(escrowParams)
 	if eErr != nil {
 		return escrowParams, 0, fmt.Errorf("market: encode DisclosureSale escrow: %w", eErr)

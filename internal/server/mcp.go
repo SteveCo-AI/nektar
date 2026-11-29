@@ -58,15 +58,19 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		func(ctx context.Context, in forgetArgs) (any, error) { return tb.ExecForget(ctx, in.Shard, in.Seq) })
 
 	addMCPTool(srv, "groundedAnswer",
-		"Verify claims against cited memory fragments (quote + Google Mangle Datalog), strip hallucinations, commit a receipt, and return the nektarr1.* verification footer.",
+		"Verify claims against cited memory fragments (quote + Google Mangle Datalog), strip hallucinations, commit a receipt (supports privateMode: true for redacted BN254 PLONK ZK receipts), and return the nektarr1.* verification footer.",
 		func(ctx context.Context, in memory.GroundedAnswerInput) (any, error) { return tb.ExecGroundedAnswer(ctx, in) })
 
 	type verifyArgs struct {
 		Token string `json:"token"`
 	}
 	addMCPTool(srv, "verifyReceipt",
-		"Verify a nektarr1.* receipt token, its §16 delegations, and the SPV settlement status of every cited fragment.",
+		"Verify a nektarr1.* receipt token, its §16 delegations, any BN254 PLONK ZKAttestation (zkVerified/zkCircuitId/zkTier), and the SPV settlement status of every cited fragment.",
 		func(ctx context.Context, in verifyArgs) (any, error) { return tb.ExecVerifyReceipt(ctx, in.Token) })
+
+	addMCPTool(srv, "proveZK",
+		"Generate a BN254 PLONK zero-knowledge membership + clearance proof against an anchored batch ZKRoot (mode: membership_clearance | status). Proves recorded inclusion + clearance without revealing leaf plaintext — never objective truth.",
+		func(ctx context.Context, in ProveZKInput) (any, error) { return tb.ExecProveZK(ctx, in) })
 
 	addMCPTool(srv, "buyCapsule",
 		"1-call capsule purchase across active Hubs: SPV-verifies and imports into your local Memory Repo, or automatically posts a bounded 0%-CPU StandingOrder satoshi bounty if 0 offers match immediately.",

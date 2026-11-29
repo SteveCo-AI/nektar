@@ -2,16 +2,21 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/server"
+	"github.com/kryptokrates/nektar/internal/zk"
+	"github.com/kryptokrates/nektar/internal/zk/ceremony"
 )
 
 func cmdRemember(args []string) error {
@@ -303,6 +308,60 @@ func cmdCheckMainnet() error {
 	if err := chain.ValidateHeaderIndependence("main", headerSpec, chainSpec, settleSpec); err != nil {
 		return fmt.Errorf("mainnet header independence gate failed: %w", err)
 	}
-	fmt.Println("mainnet gates OK: confirmation, >=2 independent PoW header witnesses (non-circular), settlement spec, and SpendGuard configured")
+	zkSummary, err := validateMainnetZKGates()
+	if err != nil {
+		return fmt.Errorf("mainnet ZK gate failed: %w", err)
+	}
+	fmt.Printf("mainnet gates OK: confirmation, >=2 independent PoW header witnesses (non-circular), settlement spec, SpendGuard, and ZK (%s) configured\n", zkSummary)
 	return nil
+}
+
+func validateMainnetZKGates() (string, error) {
+	srsPath := strings.TrimSpace(os.Getenv("NEKTAR_ZK_SRS_PATH"))
+	if srsPath == "" {
+		cand := filepath.Join(defaultDataDirForNetwork("main"), "zk", zk.DefaultUniversalSRSFile)
+		if _, err := os.Stat(cand); err == nil {
+			srsPath = cand
+		}
+	}
+	srsURL := strings.TrimSpace(os.Getenv("NEKTAR_ZK_SRS_URL"))
+	srsSHA := strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_ZK_SRS_SHA256")))
+	reqZK := strings.EqualFold(strings.TrimSpace(os.Getenv("NEKTAR_REQUIRE_ZK")), "1") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("NEKTAR_REQUIRE_ZK")), "true")
+
+	srsStatus := "lazy (set NEKTAR_ZK_SRS_PATH or run `nektar zk init` before ZK trades)"
+	switch {
+	case srsPath != "":
+		raw, err := os.ReadFile(srsPath)
+		if err != nil {
+			return "", fmt.Errorf("read NEKTAR_ZK_SRS_PATH (%s): %w", srsPath, err)
+		}
+		sum := sha256.Sum256(raw)
+		gotHex := hex.EncodeToString(sum[:])
+		if srsSHA != "" && !strings.EqualFold(gotHex, srsSHA) {
+			return "", fmt.Errorf("%w: %s has sha256=%s, want %s", zk.ErrSRSChecksumMismatch, srsPath, gotHex, srsSHA)
+		}
+		srsStatus = "universal-srs:" + gotHex[:12]
+	case srsURL != "":
+		if srsSHA == "" {
+			return "", errors.New("NEKTAR_ZK_SRS_URL requires pinned NEKTAR_ZK_SRS_SHA256 on mainnet")
+		}
+		srsStatus = "remote-pinned:" + srsSHA[:min(12, len(srsSHA))]
+	case reqZK:
+		return "", zk.ErrMainnetDevSRSDisallowed
+	}
+
+	gStatus := "gear2:pending-ceremony"
+	if cDir := strings.TrimSpace(os.Getenv("NEKTAR_ZK_GROTH16_CEREMONY_DIR")); cDir != "" {
+		m, err := ceremony.LoadManifest(cDir)
+		if err != nil {
+			return "", fmt.Errorf("load NEKTAR_ZK_GROTH16_CEREMONY_DIR (%s): %w", cDir, err)
+		}
+		if !m.IsMainnetReady() {
+			return "", fmt.Errorf("gear 2 Groth16 ceremony in %s is not mainnet-ready (finalized=%v, contributors=%d, need >=%d)",
+				cDir, m.Finalized, max(0, len(m.Contributions)-1), ceremony.MinMainnetContributors)
+		}
+		gStatus = fmt.Sprintf("gear2:ceremony-ready(%d-contributors)", len(m.Contributions)-1)
+	}
+	return srsStatus + ", " + gStatus, nil
 }

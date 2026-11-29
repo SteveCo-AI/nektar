@@ -61,7 +61,9 @@ var cliCommands = map[string]func([]string) error{
 	"hook":          cmdHook,
 	"open":          cmdOpen,
 	"backup":        cmdBackup,
+	"models":        cmdModels,
 	"service":       cmdService,
+	"zk":            cmdZK,
 	"check-mainnet": func([]string) error { return cmdCheckMainnet() },
 }
 
@@ -107,7 +109,8 @@ Memory & Knowledge Market:
   nektar recall         Recall Cedar-authorized, Borg-decrypted fragments (-shard, -query, -spv)
   nektar anchor         Anchor unanchored fragments via NektarAnchor covenant (or anchor rotate)
   nektar verify         Verify a nektarr1.* receipt token offline (-token)
-  nektar want           Buy verified knowledge live from peers or Hubs (-domains, -question, -max, -min-grade, -max-sats-per-1k)
+  nektar zk             Pure-Go gnark BN254 ZK tools (status | init | prove | verify | export-vk | ceremony)
+  nektar want           Buy verified knowledge live from peers or Hubs (-domains, -question, -max, -zk, -zk-onchain)
   nektar sell           Arm a shard for multi-mode NMU-1 selling (-shard, -price, -per-unit, -query-price, -sub-price) or Hub (-bounty)
   nektar ticker         Show standardized NMU-1 Commodity Ticker (sats/triple by ontology, grade S/A/B/C, and pricing mode)
   nektar earn           Guided seller fast-path: inspect open Hub bounties & earn sats from anchored shards
@@ -124,6 +127,7 @@ Hub & Operations:
   nektar status         Print node identity, wallet balance, shards, policy hash & SpendGuard state
   nektar vault / bond   Manage on-chain NektarAgentVault & NektarCheckpointBond covenants
   nektar backup         BRC-42 encrypted WAL-safe SQLite backups (now | verify | restore | status)
+  nektar models         Manage local pure-Go Model2Vec semantic models (status | list | pull [model])
   nektar service        Cross-platform OS daemon supervision (install | start | stop | restart | status | uninstall)
   nektar version        Print build version`)
 }
@@ -324,21 +328,12 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		_ = db.Close() //nolint:contextcheck // store.DB.Close has no context parameter
 		return nil, err
 	}
+	configureRuntimeSemantic(ctx, mem, net, dir, dbPath)
 	mkt := market.NewEngine(mem, market.DefaultPolicy()) //nolint:contextcheck // market.NewEngine has no context parameter
-	if pinnedOp := strings.TrimSpace(os.Getenv("NEKTAR_OPERATOR_PUBKEY")); pinnedOp != "" {
-		mkt.Policy().SetPinnedOperatorPub(pinnedOp)
-	}
-	if err := market.SyncPolicyFromDB(db, mkt.Policy()); err != nil { //nolint:contextcheck // market.SyncPolicyFromDB has no context parameter
+	if err := wireRuntimeMarketAndZK(db, mem, mkt, dir, net); err != nil { //nolint:contextcheck // helper calls non-ctx store/market/zk init
 		_ = port.Close() //nolint:contextcheck // chain.Port.Close has no context parameter
 		_ = db.Close()   //nolint:contextcheck // store.DB.Close has no context parameter
-		return nil, fmt.Errorf("sync operator policies from db: %w", err)
-	}
-	if killActive(dir) {
-		if err := mkt.Policy().SetKillSwitchChecked(true); err != nil {
-			_ = port.Close() //nolint:contextcheck // chain.Port.Close has no context parameter
-			_ = db.Close()   //nolint:contextcheck // store.DB.Close has no context parameter
-			return nil, fmt.Errorf("persist active kill switch: %w", err)
-		}
+		return nil, err
 	}
 	disc := discovery.New(mem, parseCSVEnv("NEKTAR_MARKET_HOSTS"), nil) //nolint:contextcheck // discovery.New has no context parameter
 	return &runtimeBundle{
@@ -347,10 +342,32 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		disc:    disc,
 		dataDir: dir,
 		closeFn: func() { //nolint:contextcheck // Close methods have no context parameter
+			_ = mem.Close()
 			_ = port.Close()
 			_ = db.Close()
 		},
 	}, nil
+}
+
+func wireRuntimeMarketAndZK(db *store.DB, mem *memory.Service, mkt *market.Engine, dir, net string) error {
+	zkEng, zkErr := buildZKEngineFromEnv(dir, net)
+	if zkErr != nil {
+		return fmt.Errorf("init ZK engine: %w", zkErr)
+	}
+	mem.SetZKEngine(zkEng)
+	mkt.SetZKEngine(zkEng)
+	if pinnedOp := strings.TrimSpace(os.Getenv("NEKTAR_OPERATOR_PUBKEY")); pinnedOp != "" {
+		mkt.Policy().SetPinnedOperatorPub(pinnedOp)
+	}
+	if err := market.SyncPolicyFromDB(db, mkt.Policy()); err != nil {
+		return fmt.Errorf("sync operator policies from db: %w", err)
+	}
+	if killActive(dir) {
+		if err := mkt.Policy().SetKillSwitchChecked(true); err != nil {
+			return fmt.Errorf("persist active kill switch: %w", err)
+		}
+	}
+	return nil
 }
 
 func killActive(dataDir string) bool {

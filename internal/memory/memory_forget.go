@@ -416,5 +416,9 @@ func (s *Service) ForgetAuthorized(ctx context.Context, shard string, seq int64,
 	s.projCacheMu.Lock()
 	s.projCache = nil
 	s.projCacheMu.Unlock()
+	s.evictSemanticVector(shard, seq)
+	if bus := s.EventBus(); bus != nil {
+		bus.Publish("shard:"+shard, "fragment_forgotten", map[string]any{"shard": shard, "seq": seq})
+	}
 	return nil
 }

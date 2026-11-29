@@ -39,6 +39,9 @@ type BuyCapsuleInput struct {
 	Repo             string   `json:"repo,omitempty"`
 	PostBounty       *bool    `json:"postBounty,omitempty"`
 	BountyTTLSeconds int64    `json:"bountyTtlSeconds,omitempty"`
+	RequireZK        bool     `json:"requireZk,omitempty"`
+	ZKOnChain        bool     `json:"zkOnChain,omitempty"`
+	ZKMinUnits       uint32   `json:"zkMinUnits,omitempty"`
 }
 
 // SellCapsuleInput drives the 1-call `sellCapsule` verb across MCP, REST, A2A, and CLI (`nektar sell`).
@@ -254,6 +257,9 @@ func (tb *Toolbox) ExecBuyCapsule(ctx context.Context, in BuyCapsuleInput) (any,
 		MinGrade:       strings.TrimSpace(in.MinGrade),
 		TargetShard:    targetShard,
 		CollectTimeout: collectTimeout,
+		RequireZK:      in.RequireZK,
+		ZKOnChain:      in.ZKOnChain,
+		ZKMinUnits:     in.ZKMinUnits,
 	})
 	if err == nil && deal != nil && (deal.Status == "settled" || deal.Status == "awaiting_confirmation" || deal.Status == "paid_awaiting_reveal") {
 		return map[string]any{
@@ -284,6 +290,9 @@ func (tb *Toolbox) ExecBuyCapsule(ctx context.Context, in BuyCapsuleInput) (any,
 			TargetShard: targetShard,
 			TTLSeconds:  ttlSec,
 			MaxFills:    1,
+			RequireZK:   in.RequireZK,
+			ZKOnChain:   in.ZKOnChain,
+			ZKMinUnits:  in.ZKMinUnits,
 		})
 		if bErr == nil {
 			return map[string]any{

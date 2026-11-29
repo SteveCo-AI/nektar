@@ -111,12 +111,11 @@ func (m *srsManager) ResolveForCS(ctx context.Context, ccs constraint.Constraint
 	}
 	if len(m.baseSRS.Pk.G1) < sizeCanon {
 		// Re-expand synthetic SRS on non-mainnet if a larger circuit is compiled after a smaller one.
-		if m.synth && !isMainnet(m.cfg.Network) {
-			if err := m.generateSyntheticLocked(uint64(sizeCanon)); err != nil {
-				return nil, err
-			}
-		} else {
+		if !m.synth || isMainnet(m.cfg.Network) {
 			return nil, fmt.Errorf("zk: loaded universal SRS size %d < required %d", len(m.baseSRS.Pk.G1), sizeCanon)
+		}
+		if err := m.generateSyntheticLocked(uint64(sizeCanon)); err != nil {
+			return nil, err
 		}
 	}
 
@@ -264,6 +263,19 @@ func (m *srsManager) generateSyntheticLocked(minSize uint64) error {
 	for sz < minSize {
 		sz <<= 1
 	}
+	// Check local dev-only temp cache so repeated non-mainnet runs skip regenerating the identical deterministic SRS.
+	devCacheDir := filepath.Join(os.TempDir(), "nektar-zk-dev-cache")
+	devFile := filepath.Join(devCacheDir, fmt.Sprintf("dev_srs_%d_v1.bin", sz))
+	if raw, err := os.ReadFile(devFile); err == nil && len(raw) > 0 {
+		var s kzg.SRS
+		if _, rErr := s.ReadFrom(bytes.NewReader(raw)); rErr == nil && uint64(len(s.Pk.G1)) >= sz {
+			sum := sha256.Sum256(raw)
+			m.baseSRS = &s
+			m.baseHash = "dev-" + hex.EncodeToString(sum[:16])
+			m.synth = true
+			return nil
+		}
+	}
 	// Deterministic non-mainnet seed (never accepted on mainnet).
 	seedHash := sha256.Sum256([]byte("nektar:zk:dev-srs:bn254:v1"))
 	alpha := new(big.Int).SetBytes(seedHash[:31])
@@ -275,7 +287,14 @@ func (m *srsManager) generateSyntheticLocked(minSize uint64) error {
 	if _, err := s.WriteTo(&buf); err != nil {
 		return fmt.Errorf("zk: encode dev SRS: %w", err)
 	}
-	sum := sha256.Sum256(buf.Bytes())
+	raw := buf.Bytes()
+	if os.MkdirAll(devCacheDir, 0o700) == nil {
+		tmp := devFile + ".tmp"
+		if os.WriteFile(tmp, raw, 0o600) == nil {
+			_ = os.Rename(tmp, devFile)
+		}
+	}
+	sum := sha256.Sum256(raw)
 	m.baseSRS = s
 	m.baseHash = "dev-" + hex.EncodeToString(sum[:16])
 	m.synth = true

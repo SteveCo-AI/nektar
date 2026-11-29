@@ -41,6 +41,10 @@ type BatchAnchorZKMeta struct {
 	ZKRoot       string `json:"zkRoot"`
 	PrevStateQ   string `json:"prevStateQ,omitempty"`
 	MmrRoot      string `json:"mmrRoot,omitempty"`
+	RootHex      string `json:"rootHex,omitempty"`
+	StateHash    string `json:"stateHash,omitempty"`
+	AnchorTxID   string `json:"anchorTxid,omitempty"`
+	BatchSize    int    `json:"batchSize,omitempty"`
 }
 
 func (d *DB) migrateZK() error {

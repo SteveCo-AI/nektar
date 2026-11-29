@@ -415,7 +415,7 @@ func OpenVolumetric(key32 [32]byte, vc *VolumetricCiphertext, expectedPlainRoot 
 		return nil, nil, err
 	}
 	gotRoot := pTree.Root()
-	if !gotRoot.Equal(&expectedPlainRoot) {
+	if !expectedPlainRoot.IsZero() && !gotRoot.Equal(&expectedPlainRoot) {
 		fraud := &ChunkMismatchFraud{
 			RevealedKeyHex:    hex.EncodeToString(key32[:]),
 			Salt4Hex:          hex.EncodeToString(vc.Salt4[:]),
@@ -429,6 +429,95 @@ func OpenVolumetric(key32 [32]byte, vc *VolumetricCiphertext, expectedPlainRoot 
 		return nil, fraud, errors.New("zk/aead: volumetric plainChunkRoot mismatch")
 	}
 	return out, nil, nil
+}
+
+const volumetricMagic = "NV01"
+
+// MarshalBinary encodes VolumetricCiphertext into a canonical deterministic byte slice:
+// ["NV01"][4B salt4][16B offerNonce16][8B totalByteLen LE][4B numChunks LE] + numChunks * ([4B plainLen LE][32B tag][132*32B blocks]).
+func (vc *VolumetricCiphertext) MarshalBinary() []byte {
+	const chunkSize = 4 + 32 + CompactMaxElems*32
+	out := make([]byte, 0, 36+len(vc.Chunks)*chunkSize)
+	out = append(out, volumetricMagic...)
+	out = append(out, vc.Salt4[:]...)
+	out = append(out, vc.OfferNonce16[:]...)
+	var u64 [8]byte
+	binary.LittleEndian.PutUint64(u64[:], vc.TotalByteLen)
+	out = append(out, u64[:]...)
+	var u32 [4]byte
+	binary.LittleEndian.PutUint32(u32[:], vc.NumChunks)
+	out = append(out, u32[:]...)
+	for i := range vc.Chunks {
+		ch := &vc.Chunks[i]
+		binary.LittleEndian.PutUint32(u32[:], ch.PlainLen)
+		out = append(out, u32[:]...)
+		tb := ch.Tag.Bytes()
+		out = append(out, tb[:]...)
+		for j := 0; j < CompactMaxElems; j++ {
+			bb := ch.Blocks[j].Bytes()
+			out = append(out, bb[:]...)
+		}
+	}
+	return out
+}
+
+// UnmarshalVolumetricCiphertext decodes a binary VolumetricCiphertext and recomputes CipherTree & CipherChunkRoot canonically.
+func UnmarshalVolumetricCiphertext(raw []byte) (*VolumetricCiphertext, error) {
+	const hdrLen = 36
+	const chunkSize = 4 + 32 + CompactMaxElems*32
+	if len(raw) < hdrLen || string(raw[:4]) != volumetricMagic {
+		return nil, fmt.Errorf("%w: invalid volumetric header", ErrInvalidCiphertext)
+	}
+	vc := &VolumetricCiphertext{}
+	copy(vc.Salt4[:], raw[4:8])
+	copy(vc.OfferNonce16[:], raw[8:24])
+	vc.TotalByteLen = binary.LittleEndian.Uint64(raw[24:32])
+	vc.NumChunks = binary.LittleEndian.Uint32(raw[32:36])
+	if vc.NumChunks == 0 || int(vc.NumChunks) > (1<<poseidon2.TreeDepth) {
+		return nil, fmt.Errorf("%w: invalid chunk count %d", ErrInvalidCiphertext, vc.NumChunks)
+	}
+	wantLen := hdrLen + int(vc.NumChunks)*chunkSize
+	if len(raw) != wantLen {
+		return nil, fmt.Errorf("%w: expected %d bytes for %d chunks, got %d", ErrInvalidCiphertext, wantLen, vc.NumChunks, len(raw))
+	}
+	vc.Chunks = make([]VolumetricChunk, vc.NumChunks)
+	cipherLeaves := make([]fr.Element, vc.NumChunks)
+	off := hdrLen
+	for i := uint32(0); i < vc.NumChunks; i++ {
+		pLen := binary.LittleEndian.Uint32(raw[off : off+4])
+		if pLen > CompactMaxBytes {
+			return nil, fmt.Errorf("%w: chunk %d plainLen %d > %d", ErrInvalidCiphertext, i, pLen, CompactMaxBytes)
+		}
+		off += 4
+		var tag fr.Element
+		if err := tag.SetBytesCanonical(raw[off : off+32]); err != nil {
+			return nil, fmt.Errorf("%w: chunk %d tag: %w", ErrInvalidCiphertext, i, err)
+		}
+		off += 32
+		var blocks [CompactMaxElems]fr.Element
+		for j := 0; j < CompactMaxElems; j++ {
+			if err := blocks[j].SetBytesCanonical(raw[off : off+32]); err != nil {
+				return nil, fmt.Errorf("%w: chunk %d block %d: %w", ErrInvalidCiphertext, i, j, err)
+			}
+			off += 32
+		}
+		cHash := ComputeCompactCiphertextCommit(blocks, tag)
+		vc.Chunks[i] = VolumetricChunk{
+			Index:      i,
+			PlainLen:   pLen,
+			Blocks:     blocks,
+			Tag:        tag,
+			CipherHash: cHash,
+		}
+		cipherLeaves[i] = cHash
+	}
+	cTree, err := poseidon2.BuildTree(cipherLeaves)
+	if err != nil {
+		return nil, err
+	}
+	vc.CipherTree = cTree
+	vc.CipherChunkRoot = cTree.Root()
+	return vc, nil
 }
 
 func buildChunkFraud(key32 [32]byte, vc *VolumetricCiphertext, idx uint32, ch VolumetricChunk, reason string) *ChunkMismatchFraud {

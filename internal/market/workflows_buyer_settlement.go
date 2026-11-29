@@ -100,7 +100,7 @@ func (e *Engine) buyerBroadcastPayment(rctx context.Context, dealID string, chos
 		}
 	}
 
-	useEscrow := e.policy != nil && e.policy.ShouldUseEscrow(chosen.PriceSats) && len(chosen.SaleOffer) > 0 &&
+	useEscrow := (chosen.VerdictOutpoint != "" || (e.policy != nil && e.policy.ShouldUseEscrow(chosen.PriceSats))) && len(chosen.SaleOffer) > 0 &&
 		e.mem != nil && e.mem.Chain() != nil && e.mem.Chain().WalletMode() == "embedded"
 	var res buyerPayResult
 	var err error
@@ -252,13 +252,25 @@ func (e *Engine) buildBuyerEscrowSpec(rctx context.Context, chosen bstack.OfferA
 	if refundAfter == 0 || (refundAfter >= 500_000_000 && int64(refundAfter) <= now+120) {
 		refundAfter = uint64(now + 3600)
 	}
+	var verdictOutpointBytes []byte
+	if chosen.VerdictOutpoint != "" {
+		if so.VerdictOutpoint != "" && !strings.EqualFold(so.VerdictOutpoint, chosen.VerdictOutpoint) {
+			return buyerEscrowBuildSpec{}, "offer verdictOutpoint mismatches signed V3 saleOffer verdictOutpoint"
+		}
+		vop, vErr := parseVerdictOutpoint(chosen.VerdictOutpoint, chosen.VerdictBEEF, sellerPKH)
+		if vErr != nil {
+			return buyerEscrowBuildSpec{}, "invalid Gear 2 ClaimVerdict outpoint: " + vErr.Error()
+		}
+		verdictOutpointBytes = vop
+	}
 	escrowParams := contracts.DisclosureSaleParams{
-		SellerPKH:    sellerPKH,
-		Price:        chosen.PriceSats,
-		HWrapped:     hWrapped,
-		RefundAfter:  refundAfter,
-		MaxFee:       maxFee,
-		DepositorPKH: depPKH,
+		SellerPKH:       sellerPKH,
+		Price:           chosen.PriceSats,
+		HWrapped:        hWrapped,
+		RefundAfter:     refundAfter,
+		MaxFee:          maxFee,
+		DepositorPKH:    depPKH,
+		VerdictOutpoint: verdictOutpointBytes,
 	}
 	escrowLock, lErr := contracts.EncodeDisclosureSaleLockingScript(escrowParams)
 	if lErr != nil {

@@ -1,78 +1,50 @@
-# The precise version — sealing, receipts, ZK, claim layer
+# The precise version — sealing, receipts, Pure-Go ZK, and L1 settlement
 
-Moved from the README; everything stated exactly.
+Everything stated strictly as implemented in the Pure-Go `nektar` v0.1 single binary (`CGO_ENABLED=0`, zero sidecars).
 
-## Sealing (writes)
+## Sealing (writes & ZK-Fingerprint)
 
-- Records are appended to a local encrypted log (`BatchLog`); a batch's
-  SHA-256 Merkle root `R` is committed in one spend of the **`NektarAnchor`
-  Rúnar covenant**. The anchor UTXO must spend its own previous head —
-  a single non-forking UTXO chain per shard. One anchor tx per batch,
-  independent of batch size.
-- Anchors carry `n` (sequence) and `size`; the head is pinned by covenant
-  introspection (`OP_PUSH_TX` + `hashPrevouts`/`hashOutputs`), not by the
-  backend being honest.
+- Records are appended to local WAL-mode SQLite (`nektar.sqlite`); each batch commits BOTH its SHA-256 Merkle root `R` (for offline SPV citations) AND a Poseidon2 algebraic `ZKRoot` (`Poseidon2` over BN254 `Fr`, fixed depth 20 = 1,048,576 leaves/batch) inside `NektarAnchor.StateHash` via `ComputeBatchMetaHashV2(R, ZKRoot, batchSize, prevHash)` — zero `NektarAnchor` contract redeploy.
+- Anchors carry `n` (sequence) and `size`; the head is pinned by Rúnar covenant introspection (`OP_PUSH_TX` + `hashPrevouts`/`hashOutputs`), not by trusting the node backend.
 
-## Receipts (reads)
+## Receipts (reads & private ZK receipts)
 
-A recall returns the payload plus: Merkle path leaf→`R`, the anchor UTXO
-chain, and an SPV check against real block headers. Access is gated by
-_all_ of: identity, ZK clearance (Bulletproof: level ≥ threshold without
-revealing the level), Cedar policy, policy-DAG (Datalog) authorization.
-Derived content inherits the max clearance of its premises.
+- Standard `recall` + `groundedAnswer` returns claims grounded by verbatim quote or stratified Google Mangle Datalog derivation, signed and committed into a `nektarr1.*` receipt.
+- **Private ZK Receipts (`privateMode: true`):** Redacts raw `FragmentRefs` from the public receipt while attaching a BN254 PLONK `ZKAttestation` (`AnchoredMembershipAndClearanceCircuit` or `PrivateDerivationCircuit`) bound into canonical CBOR (key `19`) and the receipt signature. Proof bytes (<= 64 KiB, hash-verified on read) are served at `GET /v1/zkproof/{commit}`. Anti-replay is enforced via SQLite `zk_nullifiers` (`Poseidon2(DomZKNullifier, holderSecret, queryId)`).
+- **Honesty Rule:** Proofs establish **recorded + unaltered + derivable + encrypted-to-key** — never that a memory's content is objectively true, and model identity is _declared_, not zkML-proven. `TruthNote` is never omitted.
 
-## Zero knowledge
+## Pure-Go Zero Knowledge (`internal/zk` — `consensys/gnark` BN254 + Poseidon2)
 
-`@nektar/zk` wraps a RISC Zero STARK (BabyBear field, Poseidon2 sponge) that
-proves _leaf ∈ R_ plus a committed `queryId` — verifying a ~224 KB receipt
-takes milliseconds, off-chain, via a wasm-bindgen Rust verifier
-(`verifyZkm2`). The guest program is pinned by `image-id.json` and built
-reproducibly inside the Docker image (build fails on mismatch).
+All legacy RISC Zero STARK, Bulletproof, nChain BLS12-381 `zkscript`, and Docker watcher sidecars are replaced by a single pure-Go `consensys/gnark` engine (`CGO_ENABLED=0`, Apache-2.0) with two verification gears:
 
-## The claim layer (optimistic on-chain verification)
+| Circuit / Mode | Proving System | What It Proves | Typical Artifacts |
+| --- | --- | --- | --- |
+| `BlindCapsuleSaleCompact` (`blind_sale_compact_v1`) | Gear 1: BN254 PLONK (Universal KZG SRS) | Fragment leaf is in BSV-anchored `ZKRoot`, satisfies `index < batchSize`, encrypts under Poseidon2-Duplex AEAD key `k`, and binds `SHA256(k) == HWrapped` (pure-bit 2-block SHA-256, zero BSB22 commitments) + buyer `zkNonce` + `minUnits` | `~520 B` raw PLONK proof (`~1.6 KiB` CBOR envelope); verified in milliseconds before buyer funds 1 sat |
+| `BlindCapsuleSaleVolumetric` (`blind_sale_volumetric_v1`) | Gear 1: BN254 PLONK | Same anchored inclusion + BRC-369 `SHA256(k) == HWrapped` binding for > 4,092 B capsules via `ChunkRoot` + spot-checked chunk (chunk fraud independently verifiable via `aead.VerifyChunkFraud`) | `~520 B` PLONK proof + chunked Poseidon2-AEAD payload |
+| `AnchoredMembershipAndClearance` (`membership_clearance_v1`) | Gear 1: BN254 PLONK | Leaf is in anchored `ZKRoot`, holder holds authority-signed BabyJubjub EdDSA credential with `level >= requiredLevel` and `nowUnix <= expiryUnix`, and binds single-use `Nullifier` | `~520 B` PLONK proof; served at `/v1/zkproof/{commit}` |
+| `PrivateDerivation` (`private_derivation_v1`) | Gear 1: BN254 PLONK | Private premise leaf ∈ anchored `ZKRoot` + rule leaf ∈ anchored `PolicyRoot` produce the public `ConclusionHash` without revealing premise or rule | `~520 B` PLONK proof |
+| `OnChainVerdict` (`onchain_verdict_v1`) | Gear 2: Frozen BN254 Groth16 (5 public inputs) | Proves `StatementHash`, `HWrappedLo`, `HWrappedHi`, `ZKRoot`, `BatchSize` with exact 5-input MSM compatibility for BSV miner consensus verification (`len(IC) == 6`, zero BSB22 commitments) | `~164 B` Groth16 proof, `~33.9 KiB` push-only witness unlock |
 
-| Contract                     | Role                                                                                                                                                                                                                                                                                                                               |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `NektarZkClaim`              | 18-field state covenant: `status, receiptHash, journalRoot, journalSize, queryId, bondSats, deadline, responseDeadline, challengerPkh, bisectLo/Hi, midCommit, proverPkh, maxFee, window, stages, verdictCode, anchorOutpoint`. Methods: `challenge → reveal → bisect → proveStage → settle/claimTimeout/slashTimeout` (8 public). |
-| `Poseidon2Stage`             | the on-chain judge: ONE risc0-zkp 3.0.5 poseidon2 round (24-cell state, x⁷ sbox, M_ext/M_int) executed as a stateful covenant step — a dispute resolves to a single verified round.                                                                                                                                                |
-| `ClaimVerdict`               | minted by `settle`; `authorize` enforces payment to `payeePkh` in the same tx.                                                                                                                                                                                                                                                     |
-| `DisclosureSale`             | `buyGated` pins `hash256(prevouts)` to the exact [sale, verdict] pair — the buy is consensus-impossible without spending the verdict atomically.                                                                                                                                                                                   |
-| `NektarAnchor.witnessSettle` | co-spent input of `settleAnchored`; re-emits its own continuation (anchor survives) + the identical 4-output list the claim enumerates → `journalRoot == anchor.R` is consensus-enforced.                                                                                                                                          |
+## Gear 2: Watcher-Free L1 Consensus Settlement (Rúnar Covenants)
 
-The bisection game: `stages` committed stage-hashes; `reveal`/`bisect` halve
-the disputed range each round; the terminal step replays one Poseidon2 round
-on-chain. Challenger bond + prover bond; loser forfeits.
+For high-value trades (`>= 50,000 sats` default via `ZKOnChainThresholdSats`, or explicit `--zk-onchain` / `zkOnChain: true`), Nektar replaces the legacy 18-field optimistic bisection game and watcher daemon with direct BSV miner verification:
 
-## The watcher
+| Contract (`contracts/src/*.runar.go`) | Role |
+| --- | --- |
+| `NektarGrothClaim` | Stateful Rúnar covenant compiled with `AssertGroth16WitnessAssistedWithMSM()` against the frozen BN254 Groth16 VK (`numPubInputs: 5`). `SettleValid` verifies the Groth16 proof directly in Bitcoin Script (miners enforce validity — zero watcher needed) and mints a `ClaimVerdict` output; `Refund` enforces depositor signature + `nLocktime >= refundAfter`. |
+| `ClaimVerdict` | Stateless Rúnar covenant minted only by `NektarGrothClaim.SettleValid`. Pins `StatementHash` and `PayeePKH`; `Authorize` enforces atomic co-spend with `DisclosureSale.BuyGated`. |
+| `DisclosureSale` | `BuyGated` pins `hashPrevouts` to the exact `[sale, verdict]` outpoint pair so the escrowed sats cannot be claimed via `Buy()` (F-06 bypass rejected) and settlement is consensus-impossible without spending the miner-verified `ClaimVerdict` atomically. |
+| `NektarAnchor.WitnessSettle` | Co-spend witness method allowing an anchor continuation to authenticate `ZKRoot` on-chain without breaking UTXO lineage. |
 
-`packages/watcher` — a daemon (also `docker compose up -d watcher`) that
-polls a file-backed claims registry shared with the MCP server via a
-volume. Per open claim it: pulls the proof bundle, re-verifies the STARK in
-an **isolated worker process** (a wasm panic can't kill the daemon; a crash
-is logged as _inconclusive_, never auto-challenged — inconclusive is not
-fraud), cross-checks `journalRoot/journalSize/queryId` against the claim's
-committed fields, self-funds its challenger bond, broadcasts `challenge`,
-and marks outpoints `spent` so it never re-broadcasts a dead claim.
+## Trusted Setup & Mainnet Fail-Closed Gates
+
+- **Gear 1 (PLONK):** Uses a single **Universal Powers-of-Tau BN254 KZG SRS** (`~/.nektar/zk/bn254_kzg_universal.srs`), SHA-256 verified on load/download (`NEKTAR_ZK_SRS_PATH`, `NEKTAR_ZK_SRS_URL` + `NEKTAR_ZK_SRS_SHA256`). Synthetic dev SRS is allowed on `memory`/`regtest`/`testnet` only and is **refused fail-closed** on `main` (`ErrMainnetDevSRSDisallowed`).
+- **Gear 2 (Groth16):** Uses a circuit-specific BN254 Phase-2 MPC ceremony managed natively via `nektar zk ceremony init|contribute|verify|finalize` (`internal/zk/ceremony`). Mainnet **refuses** any dev or under-contributed Groth16 VK fail-closed (`ErrMainnetDevGroth16VK`; requires finalized transcript with `>= 3` independent contributors + public random beacon).
 
 ## What's verified vs. honest gaps
 
-- ✅ Live on Teranode regtest, real transactions: anchor chain, STARK
-  membership + replay/tamper rejection, clearance gates, restart
-  persistence, claim deploy/status/settle, verdict mint, gated sale,
-  watcher fraud-detection → challenge accepted, anchored settle
-  (`journalRoot == anchor.R`), continuing anchor. `pnpm e2e` covers the
-  offline equivalents.
-- ✅ Interpreter-level: full claim lifecycle incl. bisection + stage proof
-  (16/16 evals).
-- ⚠️ Watcher tracks known registry outpoints only — following covenant
-  continuations past the first spend needs a tx-index (documented).
-- ⚠️ Stage 2 (full-receipt on-chain validity, ~$40–150/use) deliberately
-  skipped — the optimistic system is complete without it.
-- ⚠️ No security audit. Regtest economics measured; mainnet pilot pending.
-
-## Design rules
-
-- Contracts are **Rúnar only** — no hand-written Bitcoin Script anywhere
-  (shared libs go through `runar-sdk` `buildUnlockingScript`/`buildP2PKHScript`).
-- Secrets live in gitignored `.env` / `.state/`. Regtest keys only.
-- Measured numbers only in docs — see [BENCHMARKS.md](../BENCHMARKS.md).
+- Verified in pure Go (`CGO_ENABLED=0`, `go test -race`): Poseidon2 algebraic spine + fixed-depth 20 `ZKTree`, Compact + Volumetric Poseidon2-Duplex AEAD, all 5 `gnark` circuits (including adversarial constraint-mutation negative tests), Gear 1 CBOR wire (`OfferAd` keys `101..113` / `WantAd` keys `101..107`) + `OfferDigestV3` downgrade protection, Private ZK Receipts + SQLite anti-replay nullifiers, Phase-2 MPC ceremony round-trip, and Gear 2 `NektarGrothClaim.SettleValid` → `ClaimVerdict.Authorize` + `DisclosureSale.BuyGated` inside the real BSV Chronicle Script VM.
+- Honest gaps:
+  - The embedded `contracts/vk/onchain_verdict_dev.vk.json` and `NektarGrothClaim.json` artifact use a deterministic dev keypair for testnet/regtest; mainnet Gear 2 deployment requires running the public `>= 3`-contributor `nektar zk ceremony` and recompiling `NektarGrothClaim.json` against the finalized ceremony `vk.json`.
+  - No external cryptographic audit has been commissioned yet.
+  - ZK proves cryptographic consistency with committed leaves/keys/rules, never objective truth of fragment text or zkML model weights.

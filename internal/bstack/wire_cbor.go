@@ -74,7 +74,14 @@ func (a BboxInboxAuth) EncodeCanonicalCBOR() ([]byte, error) {
 
 // --- WantAd CBOR ---
 
-var wantKnownKeys = core.KnownKeyRange(1, 14)
+var wantKnownKeys = func() map[uint64]struct{} {
+	k := core.KnownKeyRange(1, 14)
+	k[101] = struct{}{}
+	k[103] = struct{}{}
+	k[105] = struct{}{}
+	k[107] = struct{}{}
+	return k
+}()
 
 func (w WantAd) DomainTag() []byte { return wantDomainTag }
 
@@ -106,6 +113,18 @@ func (w WantAd) EncodeCanonicalCBOR() ([]byte, error) {
 	}
 	if w.PricingMode != "" {
 		m = append(m, cbor.Pair{Key: uint64(12), Val: w.PricingMode})
+	}
+	if w.RequireZK {
+		m = append(m, cbor.Pair{Key: uint64(101), Val: true})
+	}
+	if w.ZKOnChain {
+		m = append(m, cbor.Pair{Key: uint64(103), Val: true})
+	}
+	if w.ZKMinUnits > 0 {
+		m = append(m, cbor.Pair{Key: uint64(105), Val: uint64(w.ZKMinUnits)})
+	}
+	if w.ZKNonce != "" {
+		m = append(m, cbor.Pair{Key: uint64(107), Val: w.ZKNonce})
 	}
 	var err error
 	m, err = core.AppendExtraPairs(m, wantKnownKeys, w.Extra)
@@ -171,12 +190,36 @@ func decodeWantCBOR(raw []byte) (WantAd, []cbor.Pair, error) {
 	if w.Exp, err = core.CBORInt(m, 14); err != nil {
 		return WantAd{}, nil, err
 	}
+	if w.RequireZK, err = core.CBORBool(m, 101); err != nil {
+		return WantAd{}, nil, err
+	}
+	if w.ZKOnChain, err = core.CBORBool(m, 103); err != nil {
+		return WantAd{}, nil, err
+	}
+	zkMinU, err := core.CBORUint(m, 105)
+	if err != nil {
+		return WantAd{}, nil, err
+	}
+	w.ZKMinUnits = uint32(zkMinU)
+	if w.ZKNonce, err = core.CBORText(m, 107); err != nil {
+		return WantAd{}, nil, err
+	}
 	return w, extra, nil
 }
 
 // --- OfferAd CBOR ---
 
-var offerKnownKeys = core.KnownKeyRange(1, 37)
+var offerKnownKeys = func() map[uint64]struct{} {
+	k := core.KnownKeyRange(1, 37)
+	k[101] = struct{}{}
+	k[103] = struct{}{}
+	k[105] = struct{}{}
+	k[107] = struct{}{}
+	k[109] = struct{}{}
+	k[111] = struct{}{}
+	k[113] = struct{}{}
+	return k
+}()
 
 func (o OfferAd) DomainTag() []byte { return offerDomainTag }
 
@@ -244,6 +287,17 @@ func (o OfferAd) EncodeCanonicalCBOR() ([]byte, error) {
 	addBool(33, o.IsHub)
 	addBool(34, o.Direct)
 	addStr(37, o.PayloadFormat)
+	addStr(101, o.ZKScheme)
+	if len(o.ZKProofCBOR) > 0 {
+		m = append(m, cbor.Pair{Key: uint64(103), Val: o.ZKProofCBOR})
+	}
+	addStr(105, o.CiphertextMode)
+	addStr(107, o.VerdictOutpoint)
+	if len(o.VerdictBEEF) > 0 {
+		m = append(m, cbor.Pair{Key: uint64(109), Val: o.VerdictBEEF})
+	}
+	addStr(111, o.ZKAnchorMetaJSON)
+	addStr(113, o.ZKNonce)
 	var err error
 	m, err = core.AppendExtraPairs(m, offerKnownKeys, o.Extra)
 	if err != nil {
@@ -408,6 +462,27 @@ func decodeOfferDeliveryFields(m map[uint64]cbor.Value, o *OfferAd) error {
 		return err
 	}
 	if o.PayloadFormat, err = core.CBORText(m, 37); err != nil {
+		return err
+	}
+	if o.ZKScheme, err = core.CBORText(m, 101); err != nil {
+		return err
+	}
+	if o.ZKProofCBOR, err = core.CBORBytes(m, 103); err != nil {
+		return err
+	}
+	if o.CiphertextMode, err = core.CBORText(m, 105); err != nil {
+		return err
+	}
+	if o.VerdictOutpoint, err = core.CBORText(m, 107); err != nil {
+		return err
+	}
+	if o.VerdictBEEF, err = core.CBORBytes(m, 109); err != nil {
+		return err
+	}
+	if o.ZKAnchorMetaJSON, err = core.CBORText(m, 111); err != nil {
+		return err
+	}
+	if o.ZKNonce, err = core.CBORText(m, 113); err != nil {
 		return err
 	}
 	return nil

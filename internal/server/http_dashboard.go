@@ -86,8 +86,9 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 			"anchored": anchoredRecs,
 			"unproven": totalRecs - anchoredRecs,
 			"coverage": coverage,
-			"prover":   "SPV + Rúnar + Mangle",
+			"prover":   "SPV + Rúnar + Mangle + gnark BN254",
 		},
+		"zk":          a.mem.ZKEngine().Status(),
 		"repos":       repos,
 		"feed":        a.buildDashboardFeed(), //nolint:contextcheck // store.DB has no context parameter
 		"ai":          a.buildDashboardAIStatus(),

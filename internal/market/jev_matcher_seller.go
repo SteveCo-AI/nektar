@@ -299,12 +299,13 @@ func deterministicSellerDecision(query string, cands []SellerCandidate, note str
 	bestIdx := -1
 	bestScore := 0
 	for i, c := range cands {
-		sc := c.LexicalScore
-		if sc == 0 && len(tokens) > 0 {
-			sc = lexicalFragmentScore(c.Fragment.Text, tokens)
+		lex := c.LexicalScore
+		if lex == 0 && len(tokens) > 0 {
+			lex = lexicalFragmentScore(c.Fragment.Text, tokens)
 		}
-		if sc > bestScore {
-			bestScore = sc
+		combined := lex*1000 + c.SemanticBP
+		if combined > bestScore {
+			bestScore = combined
 			bestIdx = i
 		}
 	}
@@ -318,7 +319,7 @@ func deterministicSellerDecision(query string, cands []SellerCandidate, note str
 				Engine:  "deterministic",
 				Role:    "seller",
 				Verdict: "reject",
-				Reason:  note + " (0 lexical token overlap)",
+				Reason:  note + " (0 lexical/semantic match)",
 			},
 		}
 	}
@@ -327,11 +328,12 @@ func deterministicSellerDecision(query string, cands []SellerCandidate, note str
 		Approved: true,
 		Chosen:   &cp,
 		Audit: MatchAudit{
-			Engine:   "deterministic",
-			Role:     "seller",
-			Verdict:  "allow",
-			ChosenID: fmt.Sprintf("%s#%d", cp.Listing.Shard, cp.Fragment.Seq),
-			Reason:   note,
+			Engine:          "deterministic",
+			Role:            "seller",
+			Verdict:         "allow",
+			ChosenID:        fmt.Sprintf("%s#%d", cp.Listing.Shard, cp.Fragment.Seq),
+			SemanticScoreBP: int64(cp.SemanticBP),
+			Reason:          note,
 		},
 	}
 }

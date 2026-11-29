@@ -15,6 +15,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/deals"
 	"github.com/kryptokrates/nektar/internal/memory"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
+	"github.com/kryptokrates/nektar/internal/zk"
 )
 
 // WorkflowRegistrar is satisfied by both *deals.Runtime and go-workflows *registry.Registry (including tester.WorkflowTester.Registry()).
@@ -47,6 +48,9 @@ type Engine struct {
 	wfRuntime   *deals.Runtime
 	wfClient    *WorkflowClient
 	fastJournal *FastMarketJournal
+
+	zkMu  sync.Mutex
+	zkEng *zk.Engine
 }
 
 // SetFastJournal attaches a Pebble WAL FastMarketJournal for 1,000+ TPS Buyer/Seller deals.

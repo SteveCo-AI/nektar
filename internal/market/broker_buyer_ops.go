@@ -63,6 +63,9 @@ func verifySaleDelivery(ctx context.Context, in saleDeliveryVerifyInput) ([]byte
 	if errMsg := populateSaleCiphertextHex(ctx, disc, chosen, &saleOffer, ciphertextHex); errMsg != "" {
 		return nil, "", nil, errMsg
 	}
+	if zkErr := verifyDeliveryZKBindings(chosen, &saleOffer, proofBundle); zkErr != "" {
+		return nil, "", nil, zkErr
+	}
 	keyBytes, kErr := hex.DecodeString(contentKeyHex)
 	if kErr != nil || len(keyBytes) != 32 {
 		core.ZeroBytes(keyBytes)

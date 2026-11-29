@@ -122,6 +122,7 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/prove/consistency/{shard}", a.withAuth(http.HandlerFunc(a.handleConsistencyProof)))
 	mux.HandleFunc("GET /v1/verify", a.handleVerifyReceipt)
 	mux.HandleFunc("GET /v1/verify/{token}", a.handleVerifyReceipt)
+	mux.HandleFunc("GET /v1/zkproof/{commit}", a.handleGetZKProof)
 	mux.Handle("GET /v1/pack/{shard}", a.withOperatorAuth(http.HandlerFunc(a.handleShardPack)))
 	mux.HandleFunc("GET /v1/chirp/{hash}", a.handleChirpObject)
 }

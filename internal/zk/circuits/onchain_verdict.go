@@ -8,23 +8,26 @@ import (
 	"github.com/kryptokrates/nektar/internal/zk/poseidon2"
 )
 
-// OnChainVerdictCircuit is Gear 2's frozen, minimal BN254 Groth16 circuit compiled into NektarGrothClaim.runar.go
-// via Rúnar's witness-assisted Groth16 verifier with on-chain MSM public-input binding.
+// OnChainVerdictCircuit is Gear 2's frozen BN254 Groth16 circuit compiled into NektarGrothClaim.runar.go
+// via Rúnar's witness-assisted Groth16 verifier with on-chain 5-input MSM public-input binding.
 //
-// Only 3 public inputs keep on-chain G1 MSM & locking script minimal and permanent:
+// Exactly 5 public inputs match Rúnar's groth16MSMArity=5 (mapped 1:1 to runar.Groth16PublicInput(0..4))
+// with ZERO BSB22 Pedersen commitments (pure standard BN254 Groth16):
 //  - Public 0: StatementHash = Poseidon2(DomZKVerdict, receiptHashLo, receiptHashHi, hWrappedLo, hWrappedHi, queryIdLo, queryIdHi, sellerPkhFr)
-//  - Public 1: ZKRoot (BSV-anchored batch Poseidon2 Merkle root)
-//  - Public 2: BatchSize (anchored leaf count; enforces Index < BatchSize)
+//  - Public 1: HWrappedLo (upper 128 bits of DisclosureSale.HWrapped)
+//  - Public 2: HWrappedHi (lower 128 bits of DisclosureSale.HWrapped)
+//  - Public 3: ZKRoot (BSV-anchored batch Poseidon2 Merkle root)
+//  - Public 4: BatchSize (anchored leaf count; enforces 0 <= Index < BatchSize)
 type OnChainVerdictCircuit struct {
-	// --- 3 Frozen Public Inputs (mapped 1:1 to runar.Groth16PublicInput(0..2)) ---
+	// --- 5 Frozen Public Inputs (mapped 1:1 to runar.Groth16PublicInput(0..4)) ---
 	StatementHash frontend.Variable `gnark:",public"`
+	HWrappedLo    frontend.Variable `gnark:",public"`
+	HWrappedHi    frontend.Variable `gnark:",public"`
 	ZKRoot        frontend.Variable `gnark:",public"`
 	BatchSize     frontend.Variable `gnark:",public"`
 
 	// --- Private Witnesses ---
 	KeyBytes      [32]uints.U8
-	HWrappedLo    frontend.Variable
-	HWrappedHi    frontend.Variable
 	ReceiptHashLo frontend.Variable
 	ReceiptHashHi frontend.Variable
 	QueryIdLo     frontend.Variable

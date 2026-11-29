@@ -142,5 +142,21 @@ func EncodeReceiptCBOR(r Receipt) ([]byte, error) {
 	if r.IssuerSig != "" {
 		m = append(m, cbor.Pair{Key: uint64(17), Val: r.IssuerSig})
 	}
+	if r.ZKAttestation != nil {
+		zm := cbor.Map{
+			{Key: uint64(1), Val: r.ZKAttestation.CircuitID},
+			{Key: uint64(2), Val: r.ZKAttestation.Scheme},
+			{Key: uint64(3), Val: r.ZKAttestation.ProofCommit},
+			{Key: uint64(4), Val: r.ZKAttestation.PublicInputsHash},
+			{Key: uint64(7), Val: r.ZKAttestation.VerificationTier},
+		}
+		if r.ZKAttestation.AnchorCommitTxID != "" {
+			zm = append(zm, cbor.Pair{Key: uint64(5), Val: r.ZKAttestation.AnchorCommitTxID})
+		}
+		if r.ZKAttestation.VerdictTxID != "" {
+			zm = append(zm, cbor.Pair{Key: uint64(6), Val: r.ZKAttestation.VerdictTxID})
+		}
+		m = append(m, cbor.Pair{Key: uint64(19), Val: zm})
+	}
 	return core.EncodeCBOR(m)
 }

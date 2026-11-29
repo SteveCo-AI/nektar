@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 
@@ -32,7 +33,16 @@ func (s *Service) ComputeFragmentZKLeaf(f store.FragmentRecord, plaintext []byte
 		}
 	}
 
-	payloadHash := ComputeZKPayloadHash(plaintext, shaLeaf)
+	var payloadHash fr.Element
+	if strings.EqualFold(strings.TrimSpace(f.Class), "zk_atom") {
+		if pred, subj, obj, ok := ParseZKAtomText(string(plaintext)); ok {
+			payloadHash = ComputeZKAtomFr(pred, subj, obj)
+		} else {
+			payloadHash = ComputeZKPayloadHash(plaintext, shaLeaf)
+		}
+	} else {
+		payloadHash = ComputeZKPayloadHash(plaintext, shaLeaf)
+	}
 	unitCount := uint32(1)
 	grade := poseidon2.GradeToUint8("C")
 	if len(f.TriplesJSON) > 0 {

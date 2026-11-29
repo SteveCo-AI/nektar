@@ -43,6 +43,11 @@
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
         <article class="tape-row" onclick={() => onInspectDeal(d)}>
           <span class="side-pill" class:sell={isSell} class:buy={!isSell}>{isSell ? 'SELL' : 'BUY'}</span>
+          {#if d.zkTier === 'gear2_groth16'}
+            <span class="zk-pill l1" title="Gear 2 L1 Consensus Groth16 — verified by BSV miners via NektarGrothClaim + BuyGated">L1 ZK</span>
+          {:else if d.zkScheme}
+            <span class="zk-pill" title="Gear 1 ZK Blind-Verified (BN254 PLONK) before payment">ZK</span>
+          {/if}
           <span class="tape-topic">{d.shard ? `#${d.shard}` : d.op.slice(0, 14)}</span>
           <span class="tape-desc">{d.deliveredText || d.cause}</span>
           <span class="tape-status" class:ok={d.to === 'settled'} class:bad={d.to === 'failed'}>
@@ -59,6 +64,9 @@
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
         <article class="tape-row" onclick={() => onInspectReceipt(r)}>
           <span class="side-pill sell">SELL</span>
+          {#if r.zkAttested}
+            <span class="zk-pill" title="ZK Private Receipt (BN254 PLONK) — proves anchored inclusion without disclosing raw fragment">ZK Private</span>
+          {/if}
           <span class="tape-topic">{r.shards.length ? `#${r.shards[0]}` : 'verified'}</span>
           <span class="tape-desc">{r.answer || 'Verified answer'}</span>
           <span class="tape-status ok">✓</span>
@@ -163,6 +171,14 @@
   }
   .side-pill.buy { background: rgb(76 194 107 / 14%); color: var(--ok); }
   .side-pill.sell { background: rgb(247 153 27 / 14%); color: var(--amber); }
+  .zk-pill {
+    font-family: ui-monospace, monospace; font-size: 0.62rem; font-weight: 800;
+    padding: 0.1rem 0.44rem; border-radius: 999px; flex-shrink: 0;
+    background: rgb(99 179 237 / 14%); color: #7cc4ff; border: 1px solid rgb(99 179 237 / 32%);
+  }
+  .zk-pill.l1 {
+    background: rgb(167 139 250 / 16%); color: #c4b5fd; border: 1px solid rgb(167 139 250 / 38%);
+  }
   .tape-topic { font-weight: 700; color: var(--ink); white-space: nowrap; }
   .tape-desc { flex: 1; min-width: 0; color: var(--mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tape-status { font-family: ui-monospace, monospace; font-size: 0.76rem; color: var(--mut); }

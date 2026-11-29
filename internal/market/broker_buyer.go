@@ -2,6 +2,8 @@ package market
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -441,6 +443,18 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 		wantDomains = wantDomains[:bstack.MaxDomains]
 	}
 	wantID := fmt.Sprintf("want-%s-%s", shortPub(b.PubHex()), randIDHex())
+	reqZK := req.RequireZK || req.ZKOnChain
+	if !reqZK && b.engine != nil && b.engine.Policy() != nil && b.engine.Policy().AutonomyConfig().RequireZK {
+		reqZK = true
+	}
+	var zkNonceHex string
+	if reqZK || req.ZKOnChain || req.ZKMinUnits > 0 {
+		var nb [16]byte
+		if _, rErr := rand.Read(nb[:]); rErr != nil {
+			return nil, fmt.Errorf("market: sample zkNonce: %w", rErr)
+		}
+		zkNonceHex = hex.EncodeToString(nb[:])
+	}
 	want := bstack.WantAd{
 		WantID:            wantID,
 		Pub:               b.PubHex(),
@@ -456,6 +470,10 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 		PricingMode:       string(nmu.NormalizePricingMode(req.PricingMode)),
 		Revision:          1,
 		Exp:               time.Now().Add(30 * time.Minute).UnixMilli(),
+		RequireZK:         reqZK,
+		ZKOnChain:         req.ZKOnChain,
+		ZKMinUnits:        req.ZKMinUnits,
+		ZKNonce:           zkNonceHex,
 	}
 
 	fj := b.engine.FastJournal()

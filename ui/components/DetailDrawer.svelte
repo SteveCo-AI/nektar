@@ -101,6 +101,17 @@
               <b>Verdict: {verdict.toUpperCase()}</b>
               <p>{String(detail.reason ?? '')}</p>
             </div>
+            {#if detail.zkVerified || r.zkAttested}
+              <div class="verdict" class:ok={Boolean(detail.zkVerified)} class:warn={!detail.zkVerified}>
+                <b>{detail.zkVerified ? 'ZK Private Receipt ✓' : 'ZK Attestation Pending'}</b>
+                <p>
+                  Circuit: {String(detail.zkCircuitId ?? r.zkCircuitId ?? 'membership_clearance_v1')} · Tier: {String(detail.zkTier ?? r.zkTier ?? 'gear1_plonk')}
+                  {#if r.zkProofCommit}
+                    · <a href={`/v1/zkproof/${r.zkProofCommit}`} target="_blank" rel="noopener">Proof JSON ↗</a>
+                  {/if}
+                </p>
+              </div>
+            {/if}
             <div class="kv">
               <span>Citations</span><span>{String(detail.citationsChecked ?? 0)} checked · {String(detail.citationsMined ?? 0)} mined</span>
               <span>Token</span><span class="mono">{shortHash(String(detail.receiptToken ?? ''), 16, 8)}</span>
@@ -121,8 +132,21 @@
             {#if d.priceSats}<span>Amount</span><span>{fmtSats(d.priceSats)} sats</span>{/if}
             <span>Status</span><span>{d.to}</span>
             {#if d.paymentTxid}<span>TxID</span><span class="mono">{shortHash(d.paymentTxid, 14, 10)}</span>{/if}
+            {#if d.verdictOutpoint}<span>L1 Verdict</span><span class="mono">{shortHash(d.verdictOutpoint, 16, 10)}</span>{/if}
+            {#if d.ciphertextMode}<span>AEAD Mode</span><span>{d.ciphertextMode}</span>{/if}
             <span>Detail</span><span>{d.cause}</span>
           </div>
+          {#if d.zkScheme}
+            <div class="verdict ok">
+              <b>{d.zkTier === 'gear2_groth16' ? 'L1 Consensus Groth16 ✓' : 'ZK Blind-Verified ✓'}</b>
+              <p>
+                {d.zkTier === 'gear2_groth16'
+                  ? 'BN254 Groth16 verified directly by BSV miners (NektarGrothClaim → ClaimVerdict → DisclosureSale.BuyGated).'
+                  : 'Seller proved anchored inclusion + Poseidon2-AEAD key binding (BN254 PLONK) before 1 sat was funded.'}
+                ({d.zkScheme})
+              </p>
+            </div>
+          {/if}
           {#if d.matchAudit}
             <div class="verdict ok">
               <b>Jev Semantic Match Audit</b>

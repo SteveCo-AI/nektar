@@ -202,6 +202,10 @@ func scoreCandidateOffer(c offerCand, sc offerScoreContext) int64 {
 	if o.KeyCommitHex != "" && o.ChirpURL != "" {
 		score += 1500
 	}
+	// BlindCapsuleSale ZK proof bonus (forged/invalid proofs are already rejected pre-ranking).
+	if o.ZKScheme != "" && len(o.ZKProofCBOR) > 0 {
+		score += 1500
+	}
 	if !o.IsHub {
 		score += 250
 	}

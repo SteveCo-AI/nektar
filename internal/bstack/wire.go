@@ -94,7 +94,12 @@ type WantAd struct {
 	PricingMode       string      `json:"pricingMode,omitempty"`       // NMU-1: spot | per_query | subscription
 	Revision          int         `json:"revision"`
 	Exp               int64       `json:"exp"` // unix ms
-	Extra             []cbor.Pair `json:"-"`   // preserved non-critical odd CBOR extension keys
+	// RFC-003 non-critical odd extension keys (101..107): Zero-Knowledge Blind-Purchase preferences.
+	RequireZK         bool        `json:"requireZk,omitempty"`
+	ZKOnChain         bool        `json:"zkOnChain,omitempty"`
+	ZKMinUnits        uint32      `json:"zkMinUnits,omitempty"`
+	ZKNonce           string      `json:"zkNonce,omitempty"` // 16-byte hex anti-replay challenge
+	Extra             []cbor.Pair `json:"-"`                 // preserved non-critical odd CBOR extension keys
 }
 
 // SignedOffer advertises a seller's signed quote answering a WantAd.
@@ -143,7 +148,15 @@ type OfferAd struct {
 	Revision        int             `json:"revision"`
 	Exp             int64           `json:"exp"`
 	PayloadFormat   string          `json:"payloadFormat,omitempty"` // "nkt" for self-verifying .nkt capsule delivery
-	Extra           []cbor.Pair     `json:"-"`                       // preserved non-critical odd CBOR extension keys
+	// RFC-003 non-critical odd extension keys (101..113): Gear 1 & Gear 2 Zero-Knowledge Blind-Purchase proofs.
+	ZKScheme         string          `json:"zkScheme,omitempty"`         // "plonk-bn254-v1" | "groth16-bn254-v1"
+	ZKProofCBOR      []byte          `json:"zkProofCbor,omitempty"`      // canonical CBOR zk.ProofEnvelope (<= 2 KiB)
+	CiphertextMode   string          `json:"ciphertextMode,omitempty"`   // "brc369" | "poseidon2-aead-v1" | "poseidon2-chunk-v1"
+	VerdictOutpoint  string          `json:"verdictOutpoint,omitempty"`  // Gear 2 ClaimVerdict "<txid>:<vout>"
+	VerdictBEEF      []byte          `json:"verdictBeef,omitempty"`      // Gear 2 ClaimVerdict BEEF bytes
+	ZKAnchorMetaJSON string          `json:"zkAnchorMetaJson,omitempty"` // JSON store.BatchAnchorZKMeta for pre-pay VerifyAnchorMetaV2
+	ZKNonce          string          `json:"zkNonce,omitempty"`          // 16-byte hex anti-replay offer nonce bound into OfferBindHash
+	Extra            []cbor.Pair     `json:"-"`                          // preserved non-critical odd CBOR extension keys
 }
 
 // PackRef advertises a content-addressed CHIRP shard pack (or ontology/bridge repo) in a signed AnnounceAd.

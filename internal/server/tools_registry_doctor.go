@@ -236,6 +236,57 @@ func (tb *Toolbox) doctorIntegrityAndBooksChecks() []DoctorCheck {
 	return checks
 }
 
+func (tb *Toolbox) doctorSemanticCheck(ctx context.Context) (DoctorCheck, string) {
+	st := tb.mem.SemanticStatus(ctx)
+	if !st.Enabled {
+		return DoctorCheck{
+			Name:   "semantic_search",
+			Status: "green",
+			Detail: fmt.Sprintf("disabled (NEKTAR_EMBED_PROVIDER=off); keyword recall active; rerank=%s", st.RerankMode),
+		}, ""
+	}
+	status := "green"
+	next := ""
+	detail := fmt.Sprintf("provider=%s model=%s ready=%v dim=%d indexed=%d/%d ram=%d allowsPrivate=%v rerank=%s(healthy=%v)",
+		st.Provider, st.ModelName, st.Ready, st.Dim, st.IndexedVectors, st.EligibleTotal, st.InMemoryVectors, st.AllowsPrivate, st.RerankMode, st.RerankHealthy)
+	if st.Downloading {
+		status = "amber"
+		detail += " downloading=true"
+	} else if !st.Ready {
+		status = "amber"
+		if st.LastError != "" {
+			detail += " lastError=" + st.LastError
+		}
+		next = "Run `nektar models pull` (or set NEKTAR_EMBED_MODEL_DIR) to enable pure-Go Model2Vec semantic recall"
+	}
+	return DoctorCheck{Name: "semantic_search", Status: status, Detail: detail}, next
+}
+
+type doctorMemorySummary struct {
+	shards   []string
+	total    int
+	anchored int
+}
+
+func (tb *Toolbox) doctorMemoryAndSemanticChecks(ctx context.Context) (doctorMemorySummary, []DoctorCheck, []string) {
+	shards, _ := tb.mem.ListUserShards()                //nolint:contextcheck // ListUserShards has no ctx
+	total, anchored, _ := tb.mem.DB().CountFragments()  //nolint:contextcheck // store.DB has no ctx
+	var checks []DoctorCheck
+	var steps []string
+	if total > 0 {
+		checks = append(checks, DoctorCheck{Name: "memory", Status: "green", Detail: fmt.Sprintf("%d fragment(s) across %d shard(s), %d anchored", total, len(shards), anchored)})
+	} else {
+		checks = append(checks, DoctorCheck{Name: "memory", Status: "amber", Detail: "no user fragments yet"})
+		steps = append(steps, "Run `nektar remember -shard notes -text \"...\"`")
+	}
+	semChk, semStep := tb.doctorSemanticCheck(ctx)
+	checks = append(checks, semChk)
+	if semStep != "" {
+		steps = append(steps, semStep)
+	}
+	return doctorMemorySummary{shards: shards, total: total, anchored: anchored}, checks, steps
+}
+
 func (tb *Toolbox) doctorRuntimeAndBackupChecks() ([]DoctorCheck, []string) {
 	var checks []DoctorCheck
 	var nextSteps []string
@@ -297,6 +348,31 @@ func (tb *Toolbox) doctorRuntimeAndBackupChecks() ([]DoctorCheck, []string) {
 	return checks, nextSteps
 }
 
+func (tb *Toolbox) doctorZKCheck() (DoctorCheck, string, bool) {
+	zkEng := tb.mem.ZKEngine()
+	if zkEng == nil {
+		return DoctorCheck{}, "", false
+	}
+	zst := zkEng.Status()
+	st := "green"
+	detail := fmt.Sprintf("network=%s compiled=%d groth16Prod=%v", zst.Network, len(zst.CompiledCircuits), zst.Groth16Production)
+	if zst.SRSProvenance != "" {
+		prov := zst.SRSProvenance
+		if len(prov) > 12 {
+			prov = prov[:12]
+		}
+		detail += fmt.Sprintf(" srs=%s synthetic=%v", prov, zst.SRSSynthetic)
+	} else {
+		detail += " srs=lazy-on-demand"
+	}
+	var step string
+	if tb.mem.Chain().Network() == "main" && zst.SRSSynthetic {
+		st = "red"
+		step = "Configure a verified universal BN254 KZG SRS via NEKTAR_ZK_SRS_PATH or `nektar zk init` before mainnet ZK proving."
+	}
+	return DoctorCheck{Name: "zk_prover", Status: st, Detail: detail}, step, true
+}
+
 func (tb *Toolbox) ExecDoctor(ctx context.Context) map[string]any {
 	checks := []DoctorCheck{}
 	nextSteps := []string{}
@@ -306,14 +382,10 @@ func (tb *Toolbox) ExecDoctor(ctx context.Context) map[string]any {
 		}
 	}
 
-	shards, _ := tb.mem.ListUserShards()                //nolint:contextcheck // ListUserShards has no ctx
-	total, anchored, _ := tb.mem.DB().CountFragments()  //nolint:contextcheck // store.DB has no ctx
-	if total > 0 {
-		checks = append(checks, DoctorCheck{Name: "memory", Status: "green", Detail: fmt.Sprintf("%d fragment(s) across %d shard(s), %d anchored", total, len(shards), anchored)})
-	} else {
-		checks = append(checks, DoctorCheck{Name: "memory", Status: "amber", Detail: "no user fragments yet"})
-		addStep("Run `nektar remember -shard notes -text \"...\"`")
-	}
+	memSum, memChecks, memSteps := tb.doctorMemoryAndSemanticChecks(ctx)
+	shards, total, anchored := memSum.shards, memSum.total, memSum.anchored
+	checks = append(checks, memChecks...)
+	nextSteps = append(nextSteps, memSteps...)
 
 	bal, balErr := tb.mem.Chain().Balance(ctx)
 	addr, _ := tb.mem.Chain().FundAddress()
@@ -365,6 +437,11 @@ func (tb *Toolbox) ExecDoctor(ctx context.Context) map[string]any {
 	rtChecks, rtSteps := tb.doctorRuntimeAndBackupChecks()
 	checks = append(checks, rtChecks...)
 	nextSteps = append(nextSteps, rtSteps...)
+
+	if zkChk, zkStep, ok := tb.doctorZKCheck(); ok {
+		checks = append(checks, zkChk)
+		addStep(zkStep)
+	}
 
 	overall := "green"
 	for _, c := range checks {

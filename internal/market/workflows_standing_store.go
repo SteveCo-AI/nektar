@@ -35,6 +35,9 @@ type StandingOrderInput struct {
 	PricingMode            string        `json:"pricingMode,omitempty"`
 	RequireTrustedOrBonded bool          `json:"requireTrustedOrBonded,omitempty"`
 	AllowUntrusted         bool          `json:"allowUntrusted,omitempty"`
+	RequireZK              bool          `json:"requireZk,omitempty"`
+	ZKOnChain              bool          `json:"zkOnChain,omitempty"`
+	ZKMinUnits             uint32        `json:"zkMinUnits,omitempty"`
 	TargetShard            string        `json:"targetShard,omitempty"`
 	AgentID                string        `json:"agentId,omitempty"`
 	TTL                    time.Duration `json:"ttl,omitempty"`

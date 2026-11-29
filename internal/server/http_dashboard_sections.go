@@ -73,7 +73,7 @@ func (a *App) buildDashboardReceiptRow(
 	if idx < 20 && tok != "" {
 		verdict = a.cachedVerifyReceiptVerdict(ctx, tok, r.AnchorTxID != "")
 	}
-	return map[string]any{
+	row := map[string]any{
 		"seq":      r.ShardSeq,
 		"tool":     "groundedAnswer",
 		"sats":     satsVal,
@@ -85,6 +85,13 @@ func (a *App) buildDashboardReceiptRow(
 		"anchored": r.AnchorTxID != "",
 		"verdict":  verdict,
 	}
+	if parsed.ZKAttestation != nil {
+		row["zkAttested"] = true
+		row["zkCircuitId"] = parsed.ZKAttestation.CircuitID
+		row["zkTier"] = parsed.ZKAttestation.VerificationTier
+		row["zkProofCommit"] = parsed.ZKAttestation.ProofCommit
+	}
+	return row
 }
 
 func accumulateSettledDealTotals(deals []store.DealRecord, cutoff24h int64, sec *dashboardReceiptsSection) {
@@ -404,9 +411,34 @@ func buildDashboardDealFeed(deals []store.DealRecord) []map[string]any {
 				entry["matchAudit"] = ma
 			}
 		}
+		attachDealFeedZKMeta(entry, d.ChosenOfferJSON)
 		dealFeed = append(dealFeed, entry)
 	}
 	return dealFeed
+}
+
+func attachDealFeedZKMeta(entry map[string]any, chosenOfferJSON []byte) {
+	if len(chosenOfferJSON) == 0 {
+		return
+	}
+	var offZK struct {
+		ZKScheme        string `json:"zkScheme"`
+		VerdictOutpoint string `json:"verdictOutpoint"`
+		CiphertextMode  string `json:"ciphertextMode"`
+	}
+	if json.Unmarshal(chosenOfferJSON, &offZK) != nil || offZK.ZKScheme == "" {
+		return
+	}
+	entry["zkScheme"] = offZK.ZKScheme
+	if offZK.VerdictOutpoint != "" {
+		entry["zkTier"] = "gear2_groth16"
+		entry["verdictOutpoint"] = offZK.VerdictOutpoint
+	} else {
+		entry["zkTier"] = "gear1_plonk"
+	}
+	if offZK.CiphertextMode != "" {
+		entry["ciphertextMode"] = offZK.CiphertextMode
+	}
 }
 
 func (a *App) buildDashboardMarketTape(deals []store.DealRecord) []market.MarketTapeEvent {

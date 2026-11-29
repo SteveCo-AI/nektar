@@ -479,7 +479,7 @@ func (cw *StreamCapsuleWriter) WriteAnchor(a store.BatchAnchor, consistency *cor
 	if a.ZKRoot != "" {
 		m = append(m, cbor.Pair{Key: uint64(101), Val: a.ZKRoot})
 	}
-	if a.BatchMetaJSON != "" {
+	if len(a.BatchMetaJSON) > 0 {
 		m = append(m, cbor.Pair{Key: uint64(103), Val: a.BatchMetaJSON})
 	}
 	return cw.writeRecord(capRecAnchor, m)
@@ -1549,7 +1549,7 @@ func decodeAnchorMap(m map[uint64]cbor.Value) (store.BatchAnchor, *core.MMRConsi
 	if a.ZKRoot, err = core.CBORText(m, 101); err != nil {
 		return a, nil, err
 	}
-	if a.BatchMetaJSON, err = core.CBORText(m, 103); err != nil {
+	if a.BatchMetaJSON, err = core.CBORBytes(m, 103); err != nil {
 		return a, nil, err
 	}
 	return a, cons, nil

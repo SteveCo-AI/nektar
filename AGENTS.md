@@ -50,7 +50,8 @@ When answering a factual question that could come from memory:
 - `internal/core` — canonical hashing (`DSHA256`, `Hash160`), double-SHA-256 Merkle trees, fragment/provenance binary framing, canonical JSON, SSRF-safe HTTP clients, and `SpendGuard` fail-closed broadcast caps
 - `internal/store` — pure-Go SQLite (`modernc.org/sqlite`, zero CGO, split single-writer / multi-reader WAL pools) for fragments + FTS5, batch anchors, `nektarr1.*` receipts, citation edges, deals, approvals, payment claims, and KV state
 - `internal/wallet` — embedded BRC-100 SQLite wallet engine (`Engine`, `Monitor`, `Services`, `DesktopBridge`, `MarketSigner`), BRC-43/BRC-29 key derivation, UTXO basket/pool management, and broadcast reconciliation (sole raw private-key custody boundary)
-- `internal/contracts` — `//go:embed` Rúnar covenant artifacts (`NektarAnchor`, `DisclosureSale`, etc.), locking script codec, full offline SPV `VerifyFragment`, and BRC-369 `keyed` paid disclosure
+- `internal/contracts` — `//go:embed` Rúnar covenant artifacts (`NektarAnchor`, `DisclosureSale`, `NektarGrothClaim`, `ClaimVerdict`, etc.), locking script codec, full offline SPV `VerifyFragment`, BRC-369 `keyed` paid disclosure, and Gear 2 `BuyGated` atomic settlement
+- `internal/zk` — pure-Go `consensys/gnark` BN254 + Poseidon2 Zero-Knowledge engine (`poseidon2` algebraic spine + fixed-depth 20 `ZKTree`, Compact/Volumetric Poseidon2-Duplex `aead`, BabyJubjub EdDSA `clearance`, Gear 1 PLONK circuits `BlindCapsuleSaleCompact/Volumetric`, `AnchoredMembershipAndClearance`, `PrivateDerivation`, Gear 2 5-input `OnChainVerdict` Groth16 + Rúnar SP1 VK exporter, Universal KZG SRS manager, and Phase-2 MPC `ceremony`)
 - `internal/chain` — single `Port` over `internal/wallet` (embedded) or `lightwebinc/bcommon/wirewallet` (client) + `headers`/`publish`/`testchain` with `SpendGuard` atomic reservation enforcement and mainnet `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND` gate
 - `internal/bstack` — canonical CBOR `nkt1` market wire (`bcommon/{cbor,record,carrier}`), native LightBSV `bbox/boxrec` BRC-169/BRC-78 envelopes, two-tier `bstore/storerec` + BRC-167 `chirp` delivery, `BorgGroup` + BRC-369 epoch key sealing (`bcommon/keyed`), and dynamic BRC-223 topic helpers
 - `internal/fabric` — native LightBSV BRC-223 UDP multicast topic interest receiver, `interest-relay`, and `distributor` wired to `EventBus`
@@ -73,7 +74,7 @@ When answering a factual question that could come from memory:
 - `internal/nmu` — NMU-1 standardized unit pricing, grade classification, and authenticated feed framing
 - `internal/reputation` — 6D ontology-scoped reputation attestations and Personalized EigenTrust scoring
 - `internal/e2e` — multi-node end-to-end integration and sustained scale test suites
-- `cmd/nektar` — single static zero-CGO binary CLI (`up`, `stop`, `serve`, `mcp`, `hub`, `wallet`, `repo`, `remember`, `recall`, `anchor`, `verify`, `buy`, `sell`, `import`, `want`, `peers`, `domain-docs`, `backup`, `doctor`, `status`, `check-mainnet`, `dock`, `version`) with OS advisory instance locking and zero external sidecar dependencies
+- `cmd/nektar` — single static zero-CGO binary CLI (`up`, `stop`, `serve`, `mcp`, `hub`, `wallet`, `repo`, `remember`, `recall`, `anchor`, `verify`, `zk`, `buy`, `sell`, `import`, `want`, `peers`, `domain-docs`, `backup`, `doctor`, `status`, `check-mainnet`, `dock`, `version`) with OS advisory instance locking and zero external sidecar dependencies
 
 ## Key Custody (`NEKTAR_WALLET`)
 

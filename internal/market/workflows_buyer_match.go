@@ -266,6 +266,10 @@ func (e *Engine) buyerRankAndMatch(rctx context.Context, dealID string, want bst
 		rankPol = e.policy
 	}
 	eligibleOffers := filterOffersByApprovedCap(collectRes.Offers, bypassPolicy, approvedCapSats)
+	eligibleOffers, _ = e.filterAndVerifyCandidateOffersZK(rctx, want, eligibleOffers)
+	if len(eligibleOffers) == 0 {
+		return e.persistPolicyRejectedRank(fj, dealID, wantJSON, now) //nolint:contextcheck // external non-ctx dependency
+	}
 	verifiedBonds := e.verifyCandidateOfferBonds(rctx, eligibleOffers)
 	var rep6D map[string]reputation.Vector6D
 	if fj == nil && e.mem != nil && e.mem.DB() != nil {

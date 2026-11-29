@@ -24,6 +24,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/zk"
 )
 
 type cachedOntologyEntry struct {
@@ -161,6 +162,10 @@ type Service struct {
 	bridgeCache      map[string]*cachedBridgeEntry
 	manifestCache    map[string]*cachedManifestEntry
 	lastActivityUnix atomic.Int64
+	zkMu             sync.Mutex
+	zkEng            *zk.Engine
+	semMu            sync.RWMutex
+	sem              *semanticRuntime
 }
 
 func resolveInitialPolicy(db *store.DB, cfgPolicy string) (string, string) {
@@ -532,11 +537,12 @@ func (s *Service) notifyRemember(shard string) {
 	}
 }
 
-// Close waits for all in-flight asynchronous onRemember hooks to finish draining.
+// Close waits for all in-flight asynchronous hooks and background semantic indexing to finish draining.
 func (s *Service) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.closeSemantic()
 	s.hookWG.Wait()
 	return nil
 }
@@ -547,11 +553,12 @@ func (s *Service) Groups() *bstack.GroupRegistry { return s.groups }
 func (s *Service) Lattice() *lattice.Manager     { return s.lattice }
 func (s *Service) Objects() bstack.ObjectStore   { return s.objects }
 
-// SetJevEvaluator attaches or replaces the self-hosted System One evaluator used by JevGraph extraction & alignment.
+// SetJevEvaluator attaches or replaces the self-hosted System One evaluator used by JevGraph extraction, alignment & recall reranking.
 func (s *Service) SetJevEvaluator(eval jev.Evaluator) {
 	s.mu.Lock()
 	s.jevEval = eval
 	s.mu.Unlock()
+	s.updateSemanticJevEvaluator(eval)
 }
 
 // JevEvaluator returns the configured System One evaluator, or nil when running offline/deterministic.

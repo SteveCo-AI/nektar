@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"math/big"
 	"strings"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
+	"github.com/kryptokrates/nektar/internal/zk/clearance"
 )
 
 // RememberToolInput is the canonical input schema shared by MCP, REST /v1/tools/remember, and A2A.
@@ -105,6 +108,20 @@ type WantToolInput struct {
 	PricingMode        string   `json:"pricingMode,omitempty"`
 	TargetShard        string   `json:"targetShard,omitempty"`
 	StandingTTLSeconds int64    `json:"standingTtlSeconds,omitempty"`
+	RequireZK          bool     `json:"requireZk,omitempty"`
+	ZKOnChain          bool     `json:"zkOnChain,omitempty"`
+	ZKMinUnits         uint32   `json:"zkMinUnits,omitempty"`
+}
+
+// ProveZKInput drives the `proveZK` MCP / REST / CLI tool for BN254 PLONK membership+clearance proofs and ZK engine status.
+type ProveZKInput struct {
+	Mode            string                `json:"mode,omitempty"` // membership_clearance (default) | status
+	Shard           string                `json:"shard,omitempty"`
+	Seq             int64                 `json:"seq,omitempty"`
+	RequiredLevel   uint8                 `json:"requiredLevel,omitempty"`
+	QueryID         string                `json:"queryId,omitempty"`
+	HolderSecretHex string                `json:"holderSecretHex,omitempty"`
+	Credential      *clearance.Credential `json:"credential,omitempty"`
 }
 
 // PackToolInput is the canonical input schema for exportPack and importPack.
@@ -361,6 +378,9 @@ func (tb *Toolbox) ExecWantTool(ctx context.Context, in WantToolInput) (any, err
 		PricingMode:        in.PricingMode,
 		TargetShard:        in.TargetShard,
 		StandingTTLSeconds: in.StandingTTLSeconds,
+		RequireZK:          in.RequireZK,
+		ZKOnChain:          in.ZKOnChain,
+		ZKMinUnits:         in.ZKMinUnits,
 	})
 }
 
@@ -776,4 +796,110 @@ func (tb *Toolbox) ExecConsistencyProof(ctx context.Context, in ConsistencyProof
 		return nil, err
 	}
 	return map[string]any{"shard": in.Shard, "proof": cp}, nil
+}
+
+func (tb *Toolbox) authorizeProveZKCaller(ctx context.Context, shard string, seq int64) error {
+	cc := CallerContextFor(ctx, policy.Principal{})
+	if !cc.FromHTTP {
+		return nil
+	}
+	frag, fErr := tb.mem.DB().GetFragment(shard, seq) //nolint:contextcheck // store.DB has no ctx
+	if fErr != nil {
+		return fmt.Errorf("proveZK: fragment %s#%d not found: %w", shard, seq, fErr)
+	}
+	res := policy.Resource{Type: "Fragment", ID: fmt.Sprintf("%s#%d", shard, seq), Shard: shard, Level: int64(frag.Level)}
+	if dec, aErr := tb.mem.AuthorizeAction(cc.Principal, "read", res); aErr != nil || !dec.Allow {
+		return fmt.Errorf("proveZK: cedar policy denied read on %s#%d", shard, seq)
+	}
+	return nil
+}
+
+func (tb *Toolbox) resolveProveZKClearance(in ProveZKInput, shard string, reqLevel uint8) (*big.Int, *clearance.Credential, bool, error) {
+	if in.Credential != nil && strings.TrimSpace(in.HolderSecretHex) != "" {
+		hsBytes, dErr := hex.DecodeString(strings.TrimSpace(in.HolderSecretHex))
+		if dErr != nil || len(hsBytes) == 0 {
+			return nil, nil, false, errors.New("proveZK: invalid holderSecretHex")
+		}
+		return new(big.Int).SetBytes(hsBytes), in.Credential, false, nil
+	}
+	if tb.mem.Chain() != nil && tb.mem.Chain().Mainnet() {
+		return nil, nil, false, errors.New("proveZK: explicit authority-signed credential and holderSecretHex are required on mainnet")
+	}
+	authKP, err := clearance.GenerateKeyPair()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	hs, err := clearance.SampleHolderSecret()
+	if err != nil {
+		return nil, nil, false, err
+	}
+	pt, err := clearance.HolderKeyFromSecret(hs)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	issued, err := clearance.Issue(authKP, pt, shard, reqLevel, uint64(time.Now().Add(time.Hour).Unix()))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return hs, issued, true, nil
+}
+
+// ExecProveZK generates a BN254 PLONK AnchoredMembershipAndClearance proof against an anchored batch ZKRoot,
+// or reports live ZK engine readiness when mode == "status".
+func (tb *Toolbox) ExecProveZK(ctx context.Context, in ProveZKInput) (map[string]any, error) {
+	if strings.EqualFold(strings.TrimSpace(in.Mode), "status") {
+		return map[string]any{
+			"ok":        true,
+			"mode":      "status",
+			"zk":        tb.mem.ZKEngine().Status(),
+			"truthNote": reasoning.TruthNote,
+		}, nil
+	}
+	shard := strings.TrimSpace(in.Shard)
+	if shard == "" {
+		shard = "default"
+	}
+	if in.Seq <= 0 {
+		return nil, errors.New("proveZK: seq (> 0) is required for membership_clearance proof")
+	}
+	if err := tb.authorizeProveZKCaller(ctx, shard, in.Seq); err != nil {
+		return nil, err
+	}
+	reqLevel := in.RequiredLevel
+	if reqLevel == 0 {
+		reqLevel = 1
+	}
+	queryID := strings.TrimSpace(in.QueryID)
+	if queryID == "" {
+		var qb [12]byte
+		if _, rErr := rand.Read(qb[:]); rErr != nil {
+			return nil, fmt.Errorf("proveZK: sample queryId: %w", rErr)
+		}
+		queryID = "zkq-" + hex.EncodeToString(qb[:])
+	}
+	holderSecret, cred, demoCred, err := tb.resolveProveZKClearance(in, shard, reqLevel)
+	if err != nil {
+		return nil, err
+	}
+	env, nullifierHex, err := tb.mem.ProveMembershipClearance(ctx, shard, in.Seq, holderSecret, cred, reqLevel, queryID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"ok":              true,
+		"mode":            "membership_clearance",
+		"shard":           shard,
+		"seq":             in.Seq,
+		"queryId":         queryID,
+		"commitHex":       env.CommitHex,
+		"circuitId":       env.CircuitID,
+		"scheme":          env.Scheme,
+		"nullifierHex":    nullifierHex,
+		"proofUrl":        "/v1/zkproof/" + env.CommitHex,
+		"proofBytes":      len(env.ProofBytes),
+		"publicInputsHex": env.PublicInputsHex,
+		"proveDurationMs": env.ProveDurationMs,
+		"demoCredential":  demoCred,
+		"truthNote":       reasoning.TruthNote,
+	}, nil
 }

@@ -279,7 +279,14 @@ func (b *Broker) claimDeferredEscrowOnConfirm(ctx context.Context, txid string, 
 		DepositorPKH: depPKH,
 	}
 	buyFee := min(escrowParams.MaxFee, uint64(150))
-	buyTx, bErr := contracts.BuildDisclosureSaleBuyTx(escrowTx, entry.EscrowVout, escrowParams, sale.RevealKey[:], buyFee) //nolint:contextcheck // external non-ctx dependency
+	var buyTx *transaction.Transaction
+	var bErr error
+	if sale.VerdictTx != nil {
+		escrowParams.VerdictOutpoint = contracts.EncodeOutpointBytes(sale.VerdictTx.TxID(), sale.VerdictVout)
+		buyTx, bErr = contracts.BuildDisclosureSaleBuyGatedTx(escrowTx, entry.EscrowVout, escrowParams, sale.VerdictTx, sale.VerdictVout, sale.RevealKey[:], buyFee) //nolint:contextcheck // external non-ctx dependency
+	} else {
+		buyTx, bErr = contracts.BuildDisclosureSaleBuyTx(escrowTx, entry.EscrowVout, escrowParams, sale.RevealKey[:], buyFee) //nolint:contextcheck // external non-ctx dependency
+	}
 	if bErr != nil {
 		return "", "", false
 	}

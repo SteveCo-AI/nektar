@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/contracts"
@@ -15,6 +16,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/memrepo"
 	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/semantic"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -33,11 +35,13 @@ type RecallInput struct {
 	Action            string             `json:"-"` // internal Cedar action ("read" default, or "disclose")
 	DisallowBorg      bool               `json:"-"` // internal: when true, Borg-encrypted fragments are skipped
 	DisallowPrivate   bool               `json:"-"` // internal: when true, CLKA-encrypted fragments are skipped
-	IncludeSuperseded   bool   `json:"includeSuperseded,omitempty"`
-	VerifySPV           bool   `json:"verifySpv,omitempty"`
-	Limit               int    `json:"limit,omitempty"`
-	AllowMarketFallback bool   `json:"allowMarketFallback,omitempty"` // opt-in per_query 402 fallback on local recall miss
-	MaxFallbackSats     uint64 `json:"maxFallbackSats,omitempty"`     // optional satoshi cap for per_query fallback
+	IncludeSuperseded   bool          `json:"includeSuperseded,omitempty"`
+	VerifySPV           bool          `json:"verifySpv,omitempty"`
+	Limit               int           `json:"limit,omitempty"`
+	Rerank              *bool         `json:"rerank,omitempty"` // nil = node default (auto), true/false = explicit override
+	RerankTimeout       time.Duration `json:"-"`                // internal Stage-2 kev-0.8b latency cap (e.g. 250ms on L0 proxy)
+	AllowMarketFallback bool          `json:"allowMarketFallback,omitempty"` // opt-in per_query 402 fallback on local recall miss
+	MaxFallbackSats     uint64        `json:"maxFallbackSats,omitempty"`     // optional satoshi cap for per_query fallback
 }
 
 // RecalledFragment is one authorized, decrypted, optionally SPV-verified fragment.
@@ -65,6 +69,8 @@ type RecalledFragment struct {
 	OntologyID     string                  `json:"ontologyId,omitempty"`
 	NMU            *nmu.Spec               `json:"nmu,omitempty"`
 	GradeMismatch  bool                    `json:"gradeMismatch,omitempty"`
+	Score          float64                 `json:"score,omitempty"`
+	MatchMode      string                  `json:"matchMode,omitempty"`
 	SPV            *contracts.VerifyResult `json:"spv,omitempty"`
 	CreatedAt      int64                   `json:"createdAt"`
 }
@@ -394,39 +400,228 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 		disallowPrivate: in.DisallowPrivate,
 	}
 
+	if qLower != "" {
+		return s.recallHybridQuery(ctx, in, recallQueryCtx{
+			principal:  principal,
+			action:     action,
+			polText:    polText,
+			qLower:     qLower,
+			records:    records,
+			superseded: superseded,
+			ftsRank:    ftsRank,
+			buildState: buildState,
+			openOpts:   openOpts,
+		}), nil
+	}
+
 	var out []RecalledFragment
 	for _, r := range records {
 		if r.Forgotten || (!in.IncludeSuperseded && superseded[r.Seq] > 0) {
 			continue
 		}
-		// Cedar authorization gate (native cedar-go).
-		dec, err := policy.Authorize(polText, principal, action, policy.Resource{
-			Type:  "Fragment",
-			ID:    fmt.Sprintf("%s#%d", r.Shard, r.Seq),
-			Level: int64(r.Level),
-			Shard: r.Shard,
-			Class: r.Class,
-		})
-		if err != nil || !dec.Allow {
+		if !s.authorizeRecallRecord(polText, principal, action, r) {
 			continue
 		}
-		// Cryptographic opening + framed v2 HDP verification (CLKA, BorgGroup, or public).
 		plaintext, ok := s.openFragmentPlaintext(ctx, r, openOpts)
 		if !ok {
 			continue
 		}
-		text := string(plaintext)
-		if qLower != "" {
-			if _, ftsHit := ftsRank[r.Seq]; !ftsHit && !strings.Contains(strings.ToLower(text), qLower) {
-				continue
-			}
-		}
-		out = append(out, s.buildRecalledFragment(ctx, r, text, buildState))
+		out = append(out, s.buildRecalledFragment(ctx, r, string(plaintext), buildState))
 		if in.Limit > 0 && len(out) >= in.Limit {
 			break
 		}
 	}
 	return out, nil
+}
+
+type recallQueryCtx struct {
+	principal  policy.Principal
+	action     string
+	polText    string
+	qLower     string
+	records    []store.FragmentRecord
+	superseded map[int64]int64
+	ftsRank    map[int64]int
+	buildState *recallBuildState
+	openOpts   openPlaintextOpts
+}
+
+type authorizedRecallRecord struct {
+	rec  store.FragmentRecord
+	text string
+}
+
+func (s *Service) authorizeRecallRecord(polText string, principal policy.Principal, action string, r store.FragmentRecord) bool {
+	dec, err := policy.Authorize(polText, principal, action, policy.Resource{
+		Type:  "Fragment",
+		ID:    fmt.Sprintf("%s#%d", r.Shard, r.Seq),
+		Level: int64(r.Level),
+		Shard: r.Shard,
+		Class: r.Class,
+	})
+	return err == nil && dec.Allow
+}
+
+type hybridCandidateSet struct {
+	authorized   map[semantic.VectorKey]authorizedRecallRecord
+	keywordRanks map[semantic.VectorKey]int
+	authVecRank  map[semantic.VectorKey]int
+}
+
+func (s *Service) collectAuthorizedRecallCandidates(
+	ctx context.Context,
+	in RecallInput,
+	qctx recallQueryCtx,
+	rawVecRank map[semantic.VectorKey]int,
+) hybridCandidateSet {
+	cs := hybridCandidateSet{
+		authorized:   make(map[semantic.VectorKey]authorizedRecallRecord),
+		keywordRanks: make(map[semantic.VectorKey]int),
+		authVecRank:  make(map[semantic.VectorKey]int),
+	}
+	var privateDocs []semantic.TextDoc
+	var substringHits []semantic.VectorKey
+
+	for _, r := range qctx.records {
+		if r.Forgotten || (!in.IncludeSuperseded && qctx.superseded[r.Seq] > 0) {
+			continue
+		}
+		if !s.authorizeRecallRecord(qctx.polText, qctx.principal, qctx.action, r) {
+			continue
+		}
+		plaintext, ok := s.openFragmentPlaintext(ctx, r, qctx.openOpts)
+		if !ok {
+			continue
+		}
+		text := string(plaintext)
+		vk := semantic.VectorKey{Shard: r.Shard, Seq: r.Seq}
+		cs.authorized[vk] = authorizedRecallRecord{rec: r, text: text}
+
+		if rank, hit := qctx.ftsRank[r.Seq]; hit {
+			cs.keywordRanks[vk] = rank
+		}
+		if r.LatticeEpoch > 0 || r.BorgGroup != "" {
+			privateDocs = append(privateDocs, semantic.TextDoc{Key: vk, Text: text})
+		}
+		if strings.Contains(strings.ToLower(text), qctx.qLower) {
+			substringHits = append(substringHits, vk)
+		}
+		if rank, hit := rawVecRank[vk]; hit {
+			cs.authVecRank[vk] = rank
+		}
+	}
+	mergePrivateAndSubstringRanks(in.Query, privateDocs, substringHits, cs.keywordRanks)
+	return cs
+}
+
+func mergePrivateAndSubstringRanks(query string, privateDocs []semantic.TextDoc, substringHits []semantic.VectorKey, keywordRanks map[semantic.VectorKey]int) {
+	if len(privateDocs) > 0 {
+		for vk, rank := range semantic.ScoreInMemoryBM25(query, privateDocs) {
+			if prev, exists := keywordRanks[vk]; !exists || rank < prev {
+				keywordRanks[vk] = rank
+			}
+		}
+	}
+	subRank := len(keywordRanks)
+	for _, vk := range substringHits {
+		if _, exists := keywordRanks[vk]; !exists {
+			keywordRanks[vk] = subRank
+			subRank++
+		}
+	}
+}
+
+func (s *Service) recallHybridQuery(ctx context.Context, in RecallInput, qctx recallQueryCtx) []RecalledFragment {
+	maxLevel := int(qctx.principal.Level)
+	if in.Clearance != nil && in.Clearance.MaxLevel < maxLevel {
+		maxLevel = in.Clearance.MaxLevel
+	}
+	var rawVecRank map[semantic.VectorKey]int
+	if qVec, ok := s.embedRecallQuery(ctx, in.Query); ok {
+		rawVecRank = s.searchShardVectors(in.Shard, maxLevel, qVec, max(100, in.Limit*4))
+	}
+
+	cs := s.collectAuthorizedRecallCandidates(ctx, in, qctx, rawVecRank)
+	fused := semantic.FuseRRF(cs.keywordRanks, cs.authVecRank, semantic.DefaultRRFK)
+	if len(fused) == 0 {
+		return nil
+	}
+
+	items := s.buildHybridRecalledItems(ctx, in, fused, cs.authorized, qctx.buildState)
+	items = s.rerankRecallItems(ctx, in, items)
+	if in.Limit > 0 && len(items) > in.Limit {
+		items = items[:in.Limit]
+	}
+	if in.VerifySPV {
+		s.attachRecallSPV(ctx, items, cs.authorized, qctx.buildState)
+	}
+	return items
+}
+
+func (s *Service) buildHybridRecalledItems(
+	ctx context.Context,
+	in RecallInput,
+	fused []semantic.ScoredKey,
+	authorized map[semantic.VectorKey]authorizedRecallRecord,
+	buildState *recallBuildState,
+) []RecalledFragment {
+	// Defer SPV verification until after Stage-2 reranking and Limit truncation.
+	noSPVState := *buildState
+	noSPVState.verifySPV = false
+	candCap := len(fused)
+	if in.Limit > 0 {
+		candCap = min(len(fused), max(12, in.Limit*3))
+	}
+	items := make([]RecalledFragment, 0, candCap)
+	for i := 0; i < candCap; i++ {
+		sk := fused[i]
+		ar, ok := authorized[sk.Key]
+		if !ok {
+			continue
+		}
+		it := s.buildRecalledFragment(ctx, ar.rec, ar.text, &noSPVState)
+		it.Score = sk.Score
+		it.MatchMode = matchModeForScoredKey(sk)
+		items = append(items, it)
+	}
+	return items
+}
+
+func matchModeForScoredKey(sk semantic.ScoredKey) string {
+	switch {
+	case sk.HasKeyword && sk.HasVector:
+		return "hybrid"
+	case sk.HasVector:
+		return "semantic"
+	default:
+		return "keyword"
+	}
+}
+
+func (s *Service) attachRecallSPV(
+	ctx context.Context,
+	items []RecalledFragment,
+	authorized map[semantic.VectorKey]authorizedRecallRecord,
+	st *recallBuildState,
+) {
+	for i := range items {
+		vk := semantic.VectorKey{Shard: items[i].Shard, Seq: items[i].Seq}
+		ar, ok := authorized[vk]
+		if !ok || ar.rec.BatchN < 0 {
+			continue
+		}
+		bk := recallBatchKey{shard: ar.rec.Shard, n: ar.rec.BatchN}
+		_, vr, nextMemo, pErr := s.proveWithMemo(ctx, ar.rec.Shard, ar.rec.Seq, policy.Principal{Type: "Agent", ID: "owner", Level: 100}, st.spvMemos[bk])
+		if nextMemo != nil {
+			st.spvMemos[bk] = nextMemo
+		}
+		if pErr == nil && vr != nil {
+			items[i].SPV = vr
+			if vr.AnchorState != "" {
+				items[i].AnchorState = vr.AnchorState
+			}
+		}
+	}
 }
 
 // Prove constructs a self-contained ProofBundle for (shard, seq) and runs full offline SPV verification.

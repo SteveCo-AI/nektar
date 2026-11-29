@@ -195,6 +195,10 @@ export type Receipt = {
   answer?: string
   anchored?: boolean
   verdict?: 'green' | 'amber' | 'red'
+  zkAttested?: boolean
+  zkCircuitId?: string
+  zkTier?: string
+  zkProofCommit?: string
 }
 
 type Host = {
@@ -229,6 +233,10 @@ export type DealFeedEntry = {
   shard?: string
   paymentTxid?: string
   deliveredText?: string
+  zkScheme?: string
+  zkTier?: 'gear1_plonk' | 'gear2_groth16' | string
+  verdictOutpoint?: string
+  ciphertextMode?: string
   matchAudit?: {
     mode?: string
     action?: string
@@ -555,6 +563,14 @@ export type State = {
   }
   receipts: { count: number; earned: number; earned24h: number; amounts: number[]; list: Receipt[] }
   memory: { shards: number; repos?: number; records: number; anchored: number; unproven: number; coverage: number; prover: string }
+  zk?: {
+    network: string
+    srsProvenance?: string
+    srsSynthetic: boolean
+    groth16Production: boolean
+    compiledCircuits?: string[]
+    cacheDir?: string
+  }
   repos?: RepoSummary[]
   feed?: FeedFragment[]
   ai?: AIStatus | null

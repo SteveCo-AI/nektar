@@ -69,7 +69,7 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 	var claimTxID, claimTxBEEFHex string
 	if payOut.isEscrow && !spv.needsConfirm {
 		var cErr error
-		claimTxID, claimTxBEEFHex, cErr = b.claimImmediateEscrowPurchase(ctx, parsed.tx, parsed.txid, req.OutputIndex, payOut.escrowParams, sale.RevealKey[:])
+		claimTxID, claimTxBEEFHex, cErr = b.claimImmediateEscrowPurchase(ctx, parsed.tx, parsed.txid, req.OutputIndex, payOut.escrowParams, sale.RevealKey[:], sale.VerdictTx, sale.VerdictVout)
 		if cErr != nil {
 			releaseClaim()
 			return nil, cErr
@@ -318,9 +318,25 @@ func (b *Broker) creditLivePurchasePayment(ctx context.Context, in purchaseCredi
 	return nil
 }
 
-func (b *Broker) claimImmediateEscrowPurchase(ctx context.Context, tx *transaction.Transaction, txid string, vout uint32, escrowParams contracts.DisclosureSaleParams, revealKey []byte) (string, string, error) {
+//nolint:revive // internal escrow settlement helper with explicit UTXO params
+func (b *Broker) claimImmediateEscrowPurchase(
+	ctx context.Context,
+	tx *transaction.Transaction,
+	txid string,
+	vout uint32,
+	escrowParams contracts.DisclosureSaleParams,
+	revealKey []byte,
+	verdictTx *transaction.Transaction,
+	verdictVout uint32,
+) (string, string, error) {
 	buyFee := min(escrowParams.MaxFee, uint64(150))
-	buyTx, bErr := contracts.BuildDisclosureSaleBuyTx(tx, vout, escrowParams, revealKey, buyFee) //nolint:contextcheck // external non-ctx dependency
+	var buyTx *transaction.Transaction
+	var bErr error
+	if len(escrowParams.VerdictOutpoint) == 36 && verdictTx != nil {
+		buyTx, bErr = contracts.BuildDisclosureSaleBuyGatedTx(tx, vout, escrowParams, verdictTx, verdictVout, revealKey, buyFee) //nolint:contextcheck // external non-ctx dependency
+	} else {
+		buyTx, bErr = contracts.BuildDisclosureSaleBuyTx(tx, vout, escrowParams, revealKey, buyFee) //nolint:contextcheck // external non-ctx dependency
+	}
 	if bErr != nil {
 		return "", "", fmt.Errorf("market: build DisclosureSale.Buy tx: %w", bErr)
 	}

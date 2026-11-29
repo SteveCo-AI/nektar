@@ -365,6 +365,9 @@ func cmdBuy(args []string) error {
 	targetShard := fs.String("shard", "", "Target local repo/shard to import into")
 	noBounty := fs.Bool("no-bounty", false, "Do not auto-post a StandingOrder bounty if 0 immediate offers match")
 	bountyTTL := fs.Int64("bounty-ttl", 86400, "StandingOrder bounty TTL in seconds when 0 offers match")
+	requireZK := fs.Bool("zk", false, "Require seller BN254 PLONK BlindSale ZK proof before funding 1 sat")
+	zkOnChain := fs.Bool("zk-onchain", false, "Require Gear 2 L1 BSV miner-verified BN254 Groth16 + BuyGated settlement")
+	zkMinUnits := fs.Uint("zk-min-units", 0, "Optional minimum ZK-proven unit count")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	_ = fs.Parse(args)
 
@@ -388,6 +391,9 @@ func cmdBuy(args []string) error {
 		"targetShard":      strings.TrimSpace(*targetShard),
 		"postBounty":       postBounty,
 		"bountyTtlSeconds": *bountyTTL,
+		"requireZk":        *requireZK || *zkOnChain,
+		"zkOnChain":        *zkOnChain,
+		"zkMinUnits":       uint32(*zkMinUnits),
 	})
 	if err != nil {
 		return err
@@ -457,6 +463,9 @@ func cmdWant(args []string) error {
 	rights := fs.String("rights", "", "Required usage rights (inference_only|distill_resellable)")
 	mode := fs.String("mode", "", "Preferred pricing contract mode (spot|per_query|subscription)")
 	targetShard := fs.String("shard", "", "Target shard to store purchased knowledge")
+	requireZK := fs.Bool("zk", false, "Require seller BN254 PLONK BlindSale ZK proof before funding 1 sat")
+	zkOnChain := fs.Bool("zk-onchain", false, "Require Gear 2 L1 BSV miner-verified BN254 Groth16 + BuyGated settlement")
+	zkMinUnits := fs.Uint("zk-min-units", 0, "Optional minimum ZK-proven unit count")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	_ = fs.Parse(args)
 
@@ -481,6 +490,9 @@ func cmdWant(args []string) error {
 			"requiredRights":    strings.TrimSpace(*rights),
 			"pricingMode":       strings.TrimSpace(*mode),
 			"targetShard":       *targetShard,
+			"requireZk":         *requireZK || *zkOnChain,
+			"zkOnChain":         *zkOnChain,
+			"zkMinUnits":        uint32(*zkMinUnits),
 		})
 		if err != nil {
 			return err

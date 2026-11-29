@@ -12,6 +12,7 @@
 
   const capabilityPills = [
     'Pure-Go Single Binary',
+    'gnark BN254 ZK',
     'AWS Cedar',
     'Google Mangle',
     'BRC-100 / BRC-369',
@@ -151,6 +152,14 @@
       </span>
     </div>
     <div class="grow"><b>Memories</b><span class="val">{s.memory.anchored} / {s.memory.records} anchored</span></div>
+    {#if s.zk}
+      <div class="grow">
+        <b>ZK Prover</b>
+        <span class="val" class:ok={s.network !== 'main' || !s.zk.srsSynthetic} class:warn={s.network === 'main' && s.zk.srsSynthetic}>
+          gnark BN254 · {s.zk.groth16Production ? 'Gear 1 + L1 Ceremony ✓' : 'Gear 1 Auto-ZK (L1 dev)'}
+        </span>
+      </div>
+    {/if}
     <div class="grow"><b>Identity</b><span class="val mono">{s.pub}…</span></div>
   </div>
 

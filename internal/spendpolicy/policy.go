@@ -155,14 +155,20 @@ func (a AIMatchingPolicy) Normalized(defaultMode string) AIMatchingPolicy {
 	return out
 }
 
+const (
+	DefaultZKOnChainThresholdSats = uint64(50_000)
+)
+
 // AutonomyConfig controls opt-in unattended market loops (fail-closed false by default).
 type AutonomyConfig struct {
-	AutoQueryOnMiss       bool   `json:"autoQueryOnMiss"`
-	MaxAutoQuerySats      uint64 `json:"maxAutoQuerySats"`      // default 50 sats/query
-	AutoWantOnMiss        bool   `json:"autoWantOnMiss"`
-	AutoWantMissThreshold int    `json:"autoWantMissThreshold"` // default 3 misses in 24h
-	AutoWantMaxPerDay     int    `json:"autoWantMaxPerDay"`     // default 3 auto-wants/24h
-	AutoWantBudgetSats    uint64 `json:"autoWantBudgetSats"`    // default 500 sats max per auto-want
+	AutoQueryOnMiss        bool   `json:"autoQueryOnMiss"`
+	MaxAutoQuerySats       uint64 `json:"maxAutoQuerySats"`       // default 50 sats/query
+	AutoWantOnMiss         bool   `json:"autoWantOnMiss"`
+	AutoWantMissThreshold  int    `json:"autoWantMissThreshold"`  // default 3 misses in 24h
+	AutoWantMaxPerDay      int    `json:"autoWantMaxPerDay"`      // default 3 auto-wants/24h
+	AutoWantBudgetSats     uint64 `json:"autoWantBudgetSats"`     // default 500 sats max per auto-want
+	RequireZK              bool   `json:"requireZk,omitempty"`    // require verified BlindCapsuleSale ZK proof before funding
+	ZKOnChainThresholdSats uint64 `json:"zkOnChainThresholdSats"` // default 50,000 sats: auto-escalate to Gear 2 L1 Groth16
 }
 
 // Policy constrains automated agent market spending and selling.
@@ -456,10 +462,13 @@ func normalizeAutonomyConfig(c AutonomyConfig) AutonomyConfig {
 	if c.AutoWantBudgetSats == 0 {
 		c.AutoWantBudgetSats = 500
 	}
+	if c.ZKOnChainThresholdSats == 0 {
+		c.ZKOnChainThresholdSats = DefaultZKOnChainThresholdSats
+	}
 	return c
 }
 
-// AutonomyConfig returns effective opt-in settings for unattended per_query fallback and SleepCycle auto-wants.
+// AutonomyConfig returns effective opt-in settings for unattended per_query fallback, SleepCycle auto-wants, and ZK thresholds.
 func (p *Policy) AutonomyConfig() AutonomyConfig {
 	var c AutonomyConfig
 	if p != nil {
@@ -468,6 +477,14 @@ func (p *Policy) AutonomyConfig() AutonomyConfig {
 		p.mu.RUnlock()
 	}
 	c = normalizeAutonomyConfig(c)
+	if !c.RequireZK && os.Getenv("NEKTAR_REQUIRE_ZK") == "1" {
+		c.RequireZK = true
+	}
+	if raw := strings.TrimSpace(os.Getenv("NEKTAR_ZK_ONCHAIN_THRESHOLD_SATS")); raw != "" {
+		if v, err := strconv.ParseUint(raw, 10, 64); err == nil && v > 0 {
+			c.ZKOnChainThresholdSats = v
+		}
+	}
 	if !c.AutoQueryOnMiss && os.Getenv("NEKTAR_AUTO_QUERY_ON_MISS") == "1" {
 		c.AutoQueryOnMiss = true
 	}

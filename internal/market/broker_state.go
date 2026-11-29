@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/cbor"
 
 	"github.com/kryptokrates/nektar/internal/autonomy"
@@ -54,6 +55,9 @@ type WantRequest struct {
 	CollectTimeout     time.Duration `json:"collectTimeout,omitempty"`
 	StandingTTLSeconds int64         `json:"standingTtlSeconds,omitempty"`
 	ApprovedOverrideID string        `json:"approvedOverrideId,omitempty"`
+	RequireZK          bool          `json:"requireZk,omitempty"`
+	ZKOnChain          bool          `json:"zkOnChain,omitempty"`
+	ZKMinUnits         uint32        `json:"zkMinUnits,omitempty"`
 }
 
 // SellInput arms a local memory shard for autonomous quoting & selling on the market.
@@ -179,6 +183,8 @@ type pendingSale struct {
 	RevealKey   [32]byte
 	ChirpURL    string
 	ProofBundle *contracts.ProofBundle
+	VerdictTx   *transaction.Transaction
+	VerdictVout uint32
 	ExpiresAt   int64
 	Settled     bool
 }

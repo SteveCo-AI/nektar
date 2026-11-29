@@ -325,9 +325,21 @@ type PaymentSummary struct {
 	BEEFHex    string `json:"beefHex,omitempty"`
 }
 
+// ZKAttestation commits a zero-knowledge proof artifact inside a signed nektarr1.* receipt.
+// Always paired with TruthNote: establishes recorded + unaltered + derivable + policy-compliant, never objective truth.
+type ZKAttestation struct {
+	CircuitID        string `json:"circuitId"`
+	Scheme           string `json:"scheme"`           // plonk-bn254-v1 | groth16-bn254-v1
+	ProofCommit      string `json:"proofCommit"`      // 32-byte hex SHA-256 commit for GET /v1/zkproof/{commit}
+	PublicInputsHash string `json:"publicInputsHash"` // 32-byte hex SHA-256 over canonical public inputs
+	AnchorCommitTxID string `json:"anchorCommitTxid,omitempty"`
+	VerdictTxID      string `json:"verdictTxid,omitempty"`
+	VerificationTier string `json:"verificationTier"` // gear1-plonk | gear2-l1-groth16
+}
+
 // Receipt is the committed, auditable answer artifact hashed into nektarr1.<token>,
 // binding cited ABox fragments, committed Cedar policy, committed __ontology__ TBox rules,
-// and offline-verifiable DerivationStep proof witnesses.
+// and offline-verifiable DerivationStep / ZKAttestation proof witnesses.
 type Receipt struct {
 	Answer              string           `json:"answer"`
 	FragmentRefs        []FragmentRef    `json:"fragmentRefs"`
@@ -344,6 +356,7 @@ type Receipt struct {
 	TruthNote           string           `json:"truthNote"`
 	Delegations         []Delegation     `json:"delegations,omitempty"`
 	Payment             *PaymentSummary  `json:"payment,omitempty"`
+	ZKAttestation       *ZKAttestation   `json:"zkAttestation,omitempty"`
 	IssuerPub           string           `json:"issuerPub,omitempty"`
 	IssuerSig           string           `json:"issuerSig,omitempty"`
 }

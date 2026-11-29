@@ -31,6 +31,8 @@ type GroundedAnswerInput struct {
 	Delegations       []reasoning.Delegation    `json:"delegations,omitempty"`
 	Payment           *reasoning.PaymentSummary `json:"payment,omitempty"`
 	AutoAnchor        bool                      `json:"autoAnchor,omitempty"`
+	PrivateMode       bool                      `json:"privateMode,omitempty"` // redact cited fragments & attach BN254 PLONK ZKAttestation
+	ZKClearance       *ZKClearanceInput         `json:"zkClearance,omitempty"`
 }
 
 // GroundedAnswerResult carries the grounded answer text and auditable receipt footer.
@@ -433,6 +435,12 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 		Delegations:         in.Delegations,
 		Payment:             in.Payment,
 	}
+	if in.PrivateMode {
+		if err := s.attachPrivateZKAttestation(ctx, in, &rcp, refs); err != nil {
+			return nil, err
+		}
+		refs = nil // do not emit public citation edges for redacted private citations
+	}
 	rcpHash, tok, anchorTxID, err := s.signAndCommitReceipt(ctx, &rcp, refs, in.AutoAnchor)
 	if err != nil {
 		return nil, err
@@ -473,6 +481,9 @@ type ReceiptVerification struct {
 	CitationsUnavailable int                `json:"citationsUnavailable,omitempty"`
 	CitationsSuperseded  int                `json:"citationsSuperseded,omitempty"`
 	SupersededRefs       []string           `json:"supersededRefs,omitempty"`
+	ZKVerified           bool               `json:"zkVerified,omitempty"`
+	ZKCircuitID          string             `json:"zkCircuitId,omitempty"`
+	ZKTier               string             `json:"zkTier,omitempty"`
 	TruthNote            string             `json:"truthNote"`
 }
 
@@ -788,6 +799,9 @@ func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*Recei
 	if !ok {
 		return out, nil
 	}
+	if !s.verifyReceiptZKAttestation(ctx, rcp, out) {
+		return out, nil
+	}
 	factPlaintextByRef := s.verifyReceiptCitations(ctx, rcp, out)
 	if !s.verifyReceiptDerivations(rcp, factPlaintextByRef, ruleHashesByRef, out) {
 		return out, nil
@@ -810,6 +824,10 @@ func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*Recei
 		out.Verdict = "amber"
 		out.OK = true
 		out.Reason = fmt.Sprintf("%d cited fragment(s) were superseded by a newer revision; re-grounding recommended", out.CitationsSuperseded)
+	case out.ZKVerified && out.CitationsChecked == 0:
+		out.Verdict = "green"
+		out.OK = true
+		out.Reason = fmt.Sprintf("ZK private receipt verified (%s, %s)", out.ZKCircuitID, out.ZKTier)
 	case out.CitationsChecked > 0 && out.CitationsMined == out.CitationsChecked:
 		out.Verdict = "green"
 		out.OK = true

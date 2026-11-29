@@ -69,11 +69,20 @@ type BlindSaleExpectedPublic struct {
 	OfferBindHashHex string
 }
 
-// ProveBlindSale seals plaintext under ContentKey (Compact <=4,092 B or Volumetric >4,092 B) and generates a Gear 1 BN254 PLONK proof.
-func (e *Engine) ProveBlindSale(ctx context.Context, req BlindSaleProveRequest) (*BlindSaleProveResult, error) {
-	if req.InclusionProof == nil {
-		return nil, errors.New("zk: ProveBlindSale requires non-nil InclusionProof")
-	}
+type blindSaleCommonInputs struct {
+	hwLo, hwHi       fr.Element
+	shaLo, shaHi     fr.Element
+	ontLo, ontHi     fr.Element
+	edgLo, edgHi     fr.Element
+	wantOntLo        fr.Element
+	wantOntHi        fr.Element
+	reqOnt           int
+	distilled        int
+	nonceFr          fr.Element
+	offerBind        fr.Element
+}
+
+func buildBlindSaleCommonInputs(req BlindSaleProveRequest) (blindSaleCommonInputs, error) {
 	hWrapped := keyed.Commitment(req.ContentKey)
 	hwLo, hwHi, _ := poseidon2.Bytes32ToLimbs(hWrapped[:])
 	shaLo, shaHi, _ := poseidon2.Bytes32ToLimbs(req.LeafMeta.SHALeaf[:])
@@ -81,114 +90,135 @@ func (e *Engine) ProveBlindSale(ctx context.Context, req BlindSaleProveRequest) 
 	edgLo, edgHi, _ := poseidon2.Bytes32ToLimbs(req.LeafMeta.EdgesRoot[:])
 	wantOntLo, wantOntHi, err := poseidon2.Hex32ToLimbs(req.WantOntologyHex)
 	if err != nil {
-		return nil, fmt.Errorf("zk: want ontology hex: %w", err)
+		return blindSaleCommonInputs{}, fmt.Errorf("zk: want ontology hex: %w", err)
 	}
-	reqOnt := 0
+	reqOnt, distilled := 0, 0
 	if req.RequireOntMatch {
 		reqOnt = 1
 	}
-	distilled := 0
 	if req.LeafMeta.Distilled {
 		distilled = 1
 	}
-	nonceFr := poseidon2.PackNonce20(req.Salt4, req.OfferNonce16)
-	offerBind := poseidon2.HashOfferBind(req.WantID, req.BuyerPub, req.SellerPub, req.OfferNonce16, req.PriceSats)
+	return blindSaleCommonInputs{
+		hwLo: hwLo, hwHi: hwHi, shaLo: shaLo, shaHi: shaHi,
+		ontLo: ontLo, ontHi: ontHi, edgLo: edgLo, edgHi: edgHi,
+		wantOntLo: wantOntLo, wantOntHi: wantOntHi, reqOnt: reqOnt, distilled: distilled,
+		nonceFr:   poseidon2.PackNonce20(req.Salt4, req.OfferNonce16),
+		offerBind: poseidon2.HashOfferBind(req.WantID, req.BuyerPub, req.SellerPub, req.OfferNonce16, req.PriceSats),
+	}, nil
+}
 
-	if len(req.Plaintext) <= aead.CompactMaxBytes {
-		ct, err := aead.SealCompact(req.ContentKey, req.Salt4, req.OfferNonce16, req.Plaintext)
-		if err != nil {
-			return nil, err
-		}
-		plainElems, err := poseidon2.PackBytes31(req.Plaintext, aead.CompactMaxElems)
-		if err != nil {
-			return nil, err
-		}
-		w := &circuits.BlindCapsuleSaleCompactCircuit{
-			HWrappedLo:       hwLo,
-			HWrappedHi:       hwHi,
-			ZKRoot:           req.ZKTreeRoot,
-			BatchSize:        req.BatchSize,
-			NonceFr:          nonceFr,
-			ByteLen:          len(req.Plaintext),
-			CiphertextCommit: ct.Commit,
-			WantOntLo:        wantOntLo,
-			WantOntHi:        wantOntHi,
-			RequireOntMatch:  reqOnt,
-			MinUnits:         req.MinUnits,
-			MinGrade:         req.MinGrade,
-			MinCreatedAt:     req.MinCreatedAt,
-			OfferBindHash:    offerBind,
-			SHALeafLo:        shaLo,
-			SHALeafHi:        shaHi,
-			OntLo:            ontLo,
-			OntHi:            ontHi,
-			EdgesLo:          edgLo,
-			EdgesHi:          edgHi,
-			UnitCount:        req.LeafMeta.UnitCount,
-			Grade:            req.LeafMeta.Grade,
-			Level:            req.LeafMeta.Level,
-			Distilled:        distilled,
-			CreatedAt:        req.LeafMeta.CreatedAt,
-			Index:            req.InclusionProof.Index,
-		}
-		for i := 0; i < 32; i++ {
-			w.KeyBytes[i] = uints.NewU8(req.ContentKey[i])
-		}
-		for i := 0; i < aead.CompactMaxElems; i++ {
-			w.PlainElems[i] = plainElems[i]
-		}
-		for i := 0; i < poseidon2.TreeDepth; i++ {
-			w.Siblings[i] = req.InclusionProof.Siblings[i]
-		}
-		env, err := e.ProvePLONK(ctx, CircuitBlindSaleCompact, w)
-		if err != nil {
-			return nil, err
-		}
-		return &BlindSaleProveResult{
-			CiphertextMode:   aead.CiphertextModeCompact,
-			CompactCipher:    ct,
-			Envelope:         env,
-			CiphertextBytes:  ct.MarshalBinary(),
-			CiphertextCommit: poseidon2.FrToHex(ct.Commit),
-			OfferBindHashHex: poseidon2.FrToHex(offerBind),
-		}, nil
+// ProveBlindSale seals plaintext under ContentKey (Compact <=4,092 B or Volumetric >4,092 B) and generates a Gear 1 BN254 PLONK proof.
+func (e *Engine) ProveBlindSale(ctx context.Context, req BlindSaleProveRequest) (*BlindSaleProveResult, error) {
+	if req.InclusionProof == nil {
+		return nil, errors.New("zk: ProveBlindSale requires non-nil InclusionProof")
 	}
+	ci, err := buildBlindSaleCommonInputs(req)
+	if err != nil {
+		return nil, err
+	}
+	if len(req.Plaintext) <= aead.CompactMaxBytes {
+		return e.proveBlindSaleCompact(ctx, req, ci)
+	}
+	return e.proveBlindSaleVolumetric(ctx, req, ci)
+}
 
+func (e *Engine) proveBlindSaleCompact(ctx context.Context, req BlindSaleProveRequest, ci blindSaleCommonInputs) (*BlindSaleProveResult, error) {
+	ct, err := aead.SealCompact(req.ContentKey, req.Salt4, req.OfferNonce16, req.Plaintext)
+	if err != nil {
+		return nil, err
+	}
+	plainElems, err := poseidon2.PackBytes31(req.Plaintext, aead.CompactMaxElems)
+	if err != nil {
+		return nil, err
+	}
+	w := &circuits.BlindCapsuleSaleCompactCircuit{
+		HWrappedLo:       ci.hwLo,
+		HWrappedHi:       ci.hwHi,
+		ZKRoot:           req.ZKTreeRoot,
+		BatchSize:        req.BatchSize,
+		NonceFr:          ci.nonceFr,
+		ByteLen:          len(req.Plaintext),
+		CiphertextCommit: ct.Commit,
+		WantOntLo:        ci.wantOntLo,
+		WantOntHi:        ci.wantOntHi,
+		RequireOntMatch:  ci.reqOnt,
+		MinUnits:         req.MinUnits,
+		MinGrade:         req.MinGrade,
+		MinCreatedAt:     req.MinCreatedAt,
+		OfferBindHash:    ci.offerBind,
+		SHALeafLo:        ci.shaLo,
+		SHALeafHi:        ci.shaHi,
+		OntLo:            ci.ontLo,
+		OntHi:            ci.ontHi,
+		EdgesLo:          ci.edgLo,
+		EdgesHi:          ci.edgHi,
+		UnitCount:        req.LeafMeta.UnitCount,
+		Grade:            req.LeafMeta.Grade,
+		Level:            req.LeafMeta.Level,
+		Distilled:        ci.distilled,
+		CreatedAt:        req.LeafMeta.CreatedAt,
+		Index:            req.InclusionProof.Index,
+	}
+	for i := 0; i < 32; i++ {
+		w.KeyBytes[i] = uints.NewU8(req.ContentKey[i])
+	}
+	for i := 0; i < aead.CompactMaxElems; i++ {
+		w.PlainElems[i] = plainElems[i]
+	}
+	for i := 0; i < poseidon2.TreeDepth; i++ {
+		w.Siblings[i] = req.InclusionProof.Siblings[i]
+	}
+	env, err := e.ProvePLONK(ctx, CircuitBlindSaleCompact, w)
+	if err != nil {
+		return nil, err
+	}
+	return &BlindSaleProveResult{
+		CiphertextMode:   aead.CiphertextModeCompact,
+		CompactCipher:    ct,
+		Envelope:         env,
+		CiphertextBytes:  ct.MarshalBinary(),
+		CiphertextCommit: poseidon2.FrToHex(ct.Commit),
+		OfferBindHashHex: poseidon2.FrToHex(ci.offerBind),
+	}, nil
+}
+
+func (e *Engine) proveBlindSaleVolumetric(ctx context.Context, req BlindSaleProveRequest, ci blindSaleCommonInputs) (*BlindSaleProveResult, error) {
 	vc, err := aead.SealVolumetric(req.ContentKey, req.Salt4, req.OfferNonce16, req.Plaintext)
 	if err != nil {
 		return nil, err
 	}
 	indices, quotients := circuits.ComputeVolumetricSampleIndices(
 		poseidon2.FrToBigInt(vc.CipherChunkRoot),
-		poseidon2.FrToBigInt(offerBind),
+		poseidon2.FrToBigInt(ci.offerBind),
 		uint64(vc.NumChunks),
 	)
 	w := &circuits.BlindCapsuleSaleVolumetricCircuit{
-		HWrappedLo:      hwLo,
-		HWrappedHi:      hwHi,
+		HWrappedLo:      ci.hwLo,
+		HWrappedHi:      ci.hwHi,
 		ZKRoot:          req.ZKTreeRoot,
 		BatchSize:       req.BatchSize,
-		NonceFr:         nonceFr,
+		NonceFr:         ci.nonceFr,
 		NumChunks:       vc.NumChunks,
 		CipherChunkRoot: vc.CipherChunkRoot,
-		WantOntLo:       wantOntLo,
-		WantOntHi:       wantOntHi,
-		RequireOntMatch: reqOnt,
+		WantOntLo:       ci.wantOntLo,
+		WantOntHi:       ci.wantOntHi,
+		RequireOntMatch: ci.reqOnt,
 		MinUnits:        req.MinUnits,
 		MinGrade:        req.MinGrade,
 		MinCreatedAt:    req.MinCreatedAt,
-		OfferBindHash:   offerBind,
+		OfferBindHash:   ci.offerBind,
 		PlainChunkRoot:  vc.PlainChunkRoot,
-		SHALeafLo:       shaLo,
-		SHALeafHi:       shaHi,
-		OntLo:           ontLo,
-		OntHi:           ontHi,
-		EdgesLo:         edgLo,
-		EdgesHi:         edgHi,
+		SHALeafLo:       ci.shaLo,
+		SHALeafHi:       ci.shaHi,
+		OntLo:           ci.ontLo,
+		OntHi:           ci.ontHi,
+		EdgesLo:         ci.edgLo,
+		EdgesHi:         ci.edgHi,
 		UnitCount:       req.LeafMeta.UnitCount,
 		Grade:           req.LeafMeta.Grade,
 		Level:           req.LeafMeta.Level,
-		Distilled:       distilled,
+		Distilled:       ci.distilled,
 		CreatedAt:       req.LeafMeta.CreatedAt,
 		Index:           req.InclusionProof.Index,
 	}
@@ -203,10 +233,7 @@ func (e *Engine) ProveBlindSale(ctx context.Context, req BlindSaleProveRequest) 
 		w.SampleIndex[s] = cIdx
 		w.SampleQuotient[s] = quotients[s]
 		start := int(cIdx) * aead.CompactMaxBytes
-		end := start + aead.CompactMaxBytes
-		if end > len(req.Plaintext) {
-			end = len(req.Plaintext)
-		}
+		end := min(start+aead.CompactMaxBytes, len(req.Plaintext))
 		chunkPlain := req.Plaintext[start:end]
 		w.SamplePlainLen[s] = len(chunkPlain)
 		elems, _ := poseidon2.PackBytes31(chunkPlain, aead.CompactMaxElems)
@@ -228,8 +255,9 @@ func (e *Engine) ProveBlindSale(ctx context.Context, req BlindSaleProveRequest) 
 		CiphertextMode:   aead.CiphertextModeVolumetric,
 		VolumetricCipher: vc,
 		Envelope:         env,
+		CiphertextBytes:  vc.MarshalBinary(),
 		CiphertextCommit: poseidon2.FrToHex(vc.CipherChunkRoot),
-		OfferBindHashHex: poseidon2.FrToHex(offerBind),
+		OfferBindHashHex: poseidon2.FrToHex(ci.offerBind),
 	}, nil
 }
 

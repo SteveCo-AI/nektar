@@ -377,6 +377,9 @@ func (rt *standingOrderRuntime) executeStandingOfferFill(ctx workflow.Context, o
 		RequiredRights:    rt.st.RequiredRights,
 		PricingMode:       rt.st.PricingMode,
 		Pub:               buyerPub,
+		RequireZK:         rt.in.RequireZK || rt.in.ZKOnChain,
+		ZKOnChain:         rt.in.ZKOnChain,
+		ZKMinUnits:        rt.in.ZKMinUnits,
 	}
 	dealRes, dErr := workflow.CreateSubWorkflowInstance[DealState](ctx, workflow.SubWorkflowOptions{
 		InstanceID: dealID,

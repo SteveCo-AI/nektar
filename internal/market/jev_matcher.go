@@ -67,6 +67,7 @@ type SellerCandidate struct {
 	Listing      store.SellListing
 	Fragment     memory.RecalledFragment
 	LexicalScore int
+	SemanticBP   int
 }
 
 // SellerMatchDecision is the policy-bounded output of seller-side want matching.

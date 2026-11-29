@@ -219,7 +219,7 @@ func TestDialDesktopWalletHTTPJSONRoundTrip(t *testing.T) {
 }
 
 func TestUniformNektarActionNaming(t *testing.T) {
-	if got := FormatActionDescription("Anchor shard", `"desktop-demo" (batch #0, 1 fragment)`); got != `Nektar · Anchor shard: "desktop-demo" (batch #0, 1 fragment)` {
+	if got := FormatActionDescription("Anchor memory", `"desktop-demo" (batch #0, 1 fragment)`); got != `Nektar · Anchor memory: "desktop-demo" (batch #0, 1 fragment)` {
 		t.Fatalf("FormatActionDescription = %q", got)
 	}
 	cases := map[string]string{
@@ -227,7 +227,8 @@ func TestUniformNektarActionNaming(t *testing.T) {
 		"nektar funded tx":         "Nektar · Transaction",
 		"nektar hub fee advertise": "Nektar · Hub fee advertise",
 		"market purchase off_123":  "Nektar · Market purchase off_123",
-		"Nektar · Anchor shard":    "Nektar · Anchor shard",
+		"Nektar · Anchor shard":    "Nektar · Anchor memory",
+		"Nektar · Anchor memory":   "Nektar · Anchor memory",
 	}
 	for in, want := range cases {
 		if got := NormalizeActionDescription(in); got != want {
@@ -252,7 +253,7 @@ func TestUniformNektarActionNaming(t *testing.T) {
 		t.Errorf("SanitizeAgentID(custom) = %q, want my-custom-bot", got)
 	}
 	attr := WithAgentAttribution(ActionAnchorShard("ops", 2, 3), "Claude Code")
-	if attr.Description != `Nektar · [claude] Anchor shard: "ops" (batch #2, 3 fragments)` {
+	if attr.Description != `Nektar · [claude] Anchor memory: "ops" (batch #2, 3 fragments)` {
 		t.Errorf("WithAgentAttribution desc = %q", attr.Description)
 	}
 	foundAgent := false
@@ -293,7 +294,7 @@ func TestDesktopJSONListActionsAndBasketOutputWire(t *testing.T) {
 					"satoshis":    -1087,
 					"status":      "completed",
 					"isOutgoing":  true,
-					"description": `Nektar · Anchor shard: "ops" (batch #0, 1 fragment)`,
+					"description": `Nektar · Anchor memory: "ops" (batch #0, 1 fragment)`,
 					"labels":      []string{"nektar", "anchor", "agent:claude"},
 					"version":     1,
 					"lockTime":    0,

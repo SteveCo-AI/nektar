@@ -13,7 +13,10 @@
 
 {#if baskets.length > 0}
   <section class="baskets-sec">
-    <div class="section-lbl">BRC-100 Asset Baskets</div>
+    <div class="baskets-head">
+      <div class="section-lbl">Locked Covenant Baskets</div>
+      <div class="baskets-sub">BRC-100 contract outputs kept separate from spendable cash (1 sat / memory anchor)</div>
+    </div>
     <div class="basket-list">
       {#each baskets as b}
         <button
@@ -60,8 +63,11 @@
 
 <style>
   .section-lbl {
-    padding: 0.95rem 1.25rem 0.45rem; font-size: 0.7rem; font-weight: 700;
+    padding: 0.95rem 1.25rem 0.2rem; font-size: 0.7rem; font-weight: 700;
     letter-spacing: 0.1em; text-transform: uppercase; color: var(--mut2);
+  }
+  .baskets-sub {
+    padding: 0 1.25rem 0.65rem; font-size: 0.72rem; color: var(--mut); line-height: 1.35;
   }
   .mut { color: var(--mut); font-size: 0.76rem; }
   .baskets-sec { border-bottom: 1px solid var(--line); padding-bottom: 0.85rem; }

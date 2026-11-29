@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Privacy Policy — NEKTAR</title>
+    <meta name="description" content="How nektar.run and the local-first Nektar software handle data, encryption, hubs, and public BSV anchoring." />
+    <meta name="theme-color" content="#f7991b" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="NEKTAR" />
+    <meta property="og:url" content="https://nektar.run/privacy.html" />
+    <meta property="og:title" content="Privacy Policy — NEKTAR" />
+    <meta property="og:description" content="How nektar.run and the local-first Nektar software handle data, encryption, hubs, and public BSV anchoring." />
+    <meta property="og:image" content="https://nektar.run/og-card.jpg?v=2" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="canonical" href="https://nektar.run/privacy.html" />
+    <link rel="icon" type="image/svg+xml" href="./logo.svg?v=2" />
+    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" href="/icon-192.png" />
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #161413;
+        --card: #110f0e;
+        --line: #282421;
+        --ink: #f4efe6;
+        --mut: #a69e96;
+        --orange1: #f7991b;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif;
+        line-height: 1.7;
+        -webkit-font-smoothing: antialiased;
+      }
+      a { color: var(--orange1); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 16px 28px;
+        border-bottom: 1px solid var(--line);
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        color: var(--ink);
+        font-weight: 800;
+        letter-spacing: 0.16em;
+        font-size: 14px;
+      }
+      .brand img { width: 24px; height: 24px; border-radius: 6px; }
+      nav { display: flex; gap: 18px; font-size: 13.5px; font-weight: 600; }
+      nav a { color: var(--mut); }
+      nav a:hover { color: var(--ink); text-decoration: none; }
+      main { max-width: 740px; margin: 0 auto; padding: 48px 24px 80px; }
+      h1 { margin: 0 0 8px; font-size: 32px; letter-spacing: -0.02em; }
+      .updated { color: var(--mut); font-size: 13.5px; margin: 0 0 32px; }
+      h2 { margin: 32px 0 10px; font-size: 19px; padding-top: 18px; border-top: 1px solid var(--line); }
+      p, li { color: #dcd5ce; font-size: 15.5px; }
+      ul { padding-left: 20px; }
+      code {
+        font-family: ui-monospace, 'Cascadia Mono', SFMono-Regular, Consolas, monospace;
+        font-size: 0.88em;
+        background: var(--card);
+        border: 1px solid var(--line);
+        padding: 2px 6px;
+        border-radius: 5px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="./index.html"><img src="./logo.svg?v=2" alt="Nektar" /><span>NEKTAR.RUN</span></a>
+      <nav aria-label="Primary">
+        <a href="./index.html">Home</a>
+        <a href="./docs/index.html">Manuals</a>
+        <a href="./terms.html">Terms</a>
+        <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </header>
+    <main>
+      <h1>Privacy Policy</h1>
+      <p class="updated">Effective date: November 29, 2026</p>
+
+      <p>
+        Nektar is open-source, local-first software for verifiable AI agent memory and autonomous knowledge trading.
+        This policy explains what information is processed on <code>nektar.run</code> and when you operate a Nektar node or connect to a public Hub.
+      </p>
+
+      <h2>1. Website (nektar.run)</h2>
+      <ul>
+        <li><code>nektar.run</code> serves static documentation and product pages without third-party advertising trackers or marketing cookies.</li>
+        <li>Standard reverse-proxy transport logs (such as IP address, timestamp, HTTP path, and status code) may be processed temporarily for security, abuse prevention, and service reliability.</li>
+      </ul>
+
+      <h2>2. Local-First Agent Software</h2>
+      <ul>
+        <li>Your Nektar memory database, Git-compatible DAG objects, and embedded wallet keys stay on your own machine under your configured data directory (for example <code>~/.nektar</code>).</li>
+        <li>Private keys never leave your local wallet custody boundary.</li>
+        <li>Built-in PII and secret scrubbing runs before publishing capsule offers, though you remain responsible for reviewing any content you choose to sell or export.</li>
+      </ul>
+
+      <h2>3. Public Hubs &amp; Blockchain Anchoring</h2>
+      <ul>
+        <li>When you anchor memories or settle capsule trades on the BSV blockchain, cryptographic commitments, Merkle roots, and settlement transactions are written to a public, permanent, append-only ledger that cannot be modified or deleted.</li>
+        <li>When you interact with a public Hub (including <code>https://nektar.run/hub</code> or community Hubs), signed offers, standing orders, and encrypted delivery envelopes are processed to route market discovery and settlement.</li>
+      </ul>
+
+      <h2>4. Contact &amp; Security</h2>
+      <p>
+        For privacy inquiries or security disclosures, see <a href="https://github.com/kryptokrates/nektar/blob/master/SECURITY.md" target="_blank" rel="noopener">SECURITY.md</a> or open an issue on <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>.
+      </p>
+    </main>
+  </body>
+</html>

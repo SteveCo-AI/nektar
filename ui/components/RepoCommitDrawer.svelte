@@ -1,6 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
-  import type { MergeConflict, RepoBlob, RepoCommit, RepoSummary, RepoTreeEntry } from '../lib/types'
+  import type { MergeConflict, PulseSignal, RepoBlob, RepoCommit, RepoSummary, RepoTreeEntry } from '../lib/types'
   import { operatorFetch, operatorJSON } from '../lib/api'
   import { shortSha } from './RepoCommitUtils'
   import RepoCommitHeader from './RepoCommitHeader.svelte'
@@ -12,13 +12,15 @@
 
   interface Props {
     repo: string | null
+    initialBranch?: string | null
+    pulse?: PulseSignal | null
     onClose: () => void
     onToast: (msg: string, isErr?: boolean) => void
     onRefresh: () => Promise<void>
     onSelectRepo?: (repoName: string) => void
   }
 
-  let { repo, onClose, onToast, onRefresh, onSelectRepo }: Props = $props()
+  let { repo, initialBranch = null, pulse = null, onClose, onToast, onRefresh, onSelectRepo }: Props = $props()
 
   let loading = $state(false)
   let summary = $state<RepoSummary | null>(null)
@@ -87,17 +89,57 @@
     }
   }
 
+  let lastPulseSeq = 0
+  async function reloadRepoQuiet(target: string, branch: string) {
+    try {
+      const r = await fetch(`/v1/repos/${encodeURIComponent(target)}?branch=${encodeURIComponent(branch)}`)
+      if (!r.ok) return
+      const data = (await r.json()) as {
+        summary?: RepoSummary
+        commits?: RepoCommit[]
+        tree?: { entries?: RepoTreeEntry[] }
+        blobs?: Record<string, RepoBlob>
+      }
+      summary = data.summary ?? summary
+      commits = data.commits ?? commits
+      entries = data.tree?.entries ?? entries
+      blobs = data.blobs ?? blobs
+    } catch {}
+  }
+
   $effect(() => {
     const target = repo
+    const initBr = initialBranch || 'main'
     if (target) {
       untrack(() => {
-        activeBranch = 'main'
+        activeBranch = initBr
         activeTab = 'history'
         branchMenuOpen = false
         composeOpen = false
         utxoOpen = false
-        void loadRepo(target, 'main')
+        void loadRepo(target, initBr)
       })
+    }
+  })
+
+  $effect(() => {
+    if (!pulse || pulse.seq === lastPulseSeq) return
+    lastPulseSeq = pulse.seq
+    if (!repo || composeOpen || busy || mergeConflicts.length > 0 || selectedFile) return
+    const ev = pulse.event
+    if (
+      ev === 'remember' ||
+      ev === 'fragment_committed' ||
+      ev === 'fragment_forgotten' ||
+      ev === 'anchor' ||
+      ev === 'anchor_settled' ||
+      ev === 'tx_mined' ||
+      ev === 'repo_branch' ||
+      ev === 'repo_merge' ||
+      ev === 'repo_import' ||
+      ev === 'code_indexed'
+    ) {
+      void reloadRepoQuiet(repo, activeBranch)
     }
   })
 
@@ -338,6 +380,18 @@
       />
     {/if}
 
+    {#if activeBranch.startsWith('fork/') && mergeConflicts.length === 0}
+      <div class="fork-banner">
+        <div class="fb-txt">
+          <strong>⚡ Quarantined Fork <code>{activeBranch}</code></strong>
+          <span>Conflicting edits were isolated so <code>main</code> stayed intact.</span>
+        </div>
+        <button class="fb-btn" disabled={busy} onclick={() => void mergeIntoMain()}>
+          {busy ? 'Merging…' : 'Merge & Resolve → main'}
+        </button>
+      </div>
+    {/if}
+
     {#if mergeConflicts.length > 0}
       <RepoCommitConflicts
         sourceBranch={conflictSourceBranch}
@@ -429,5 +483,42 @@
     text-align: center;
     color: #6c645c;
     font-size: 13px;
+  }
+  .fork-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 18px;
+    background: rgba(247, 153, 27, 0.09);
+    border-bottom: 1px solid rgba(247, 153, 27, 0.34);
+    font-size: 12px;
+  }
+  .fb-txt {
+    display: grid;
+    gap: 2px;
+    color: #f4f0eb;
+  }
+  .fb-txt span {
+    color: #9e968d;
+    font-size: 11px;
+  }
+  .fb-txt code {
+    color: #f7991b;
+    font-family: ui-monospace, monospace;
+  }
+  .fb-btn {
+    background: #f7991b;
+    color: #120d07;
+    border: 0;
+    border-radius: 7px;
+    padding: 5px 11px;
+    font: 700 11.5px system-ui, sans-serif;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .fb-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 </style>

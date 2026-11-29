@@ -1,0 +1,25 @@
+projectName: nektar-site
+stack: static
+# Uncomment after deploying Caddyfile.mainnet + DNS www/SPF records to include live network checks:
+# urls:
+#   production: "https://nektar.run"
+checks:
+  envParity:
+    enabled: false
+  seoMeta:
+    enabled: true
+    mainLayout: index.html
+  security:
+    enabled: true
+  secrets:
+    enabled: true
+  emailAuth:
+    enabled: false
+  license:
+    enabled: false
+  adsTxt:
+    enabled: false
+  indexNow:
+    enabled: false
+  humansTxt:
+    enabled: false

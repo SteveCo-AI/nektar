@@ -330,14 +330,15 @@ func (a *App) buildDashboardMarketAndNet(ctx context.Context, listings []store.S
 }
 
 type dashboardAutomationSection struct {
-	pendingRows []map[string]any
-	dealFeed    []map[string]any
-	marketTape  []market.MarketTapeEvent
-	ops         []map[string]any
-	rtExecutor  string
-	rtPending   []map[string]any
-	rtJournal   []map[string]any
-	rtNextAt    any
+	pendingRows    []map[string]any
+	standingOrders []market.StandingOrderState
+	dealFeed       []map[string]any
+	marketTape     []market.MarketTapeEvent
+	ops            []map[string]any
+	rtExecutor     string
+	rtPending      []map[string]any
+	rtJournal      []map[string]any
+	rtNextAt       any
 }
 
 func (a *App) buildDashboardAutomation(
@@ -357,6 +358,15 @@ func (a *App) buildDashboardAutomation(
 			"expiresAt":    time.Unix(p.ExpiresAt, 0).UTC().Format(time.RFC3339),
 		})
 	}
+	standingOrders := make([]market.StandingOrderState, 0)
+	if a.broker != nil {
+		for _, so := range a.broker.ListStandingOrders(ctx) {
+			switch strings.ToLower(so.Status) {
+			case "watching", "matching", "paused":
+				standingOrders = append(standingOrders, so)
+			}
+		}
+	}
 	dealFeed := buildDashboardDealFeed(deals)
 	marketTape := a.buildDashboardMarketTape(deals)
 	rtExecutor, rtPending, rtJournal, rtNextAt := a.queryDashboardWorkflowTelemetry(ctx)
@@ -373,14 +383,15 @@ func (a *App) buildDashboardAutomation(
 	}
 
 	return dashboardAutomationSection{
-		pendingRows: pendingRows,
-		dealFeed:    dealFeed,
-		marketTape:  marketTape,
-		ops:         ops,
-		rtExecutor:  rtExecutor,
-		rtPending:   rtPending,
-		rtJournal:   rtJournal,
-		rtNextAt:    rtNextAt,
+		pendingRows:    pendingRows,
+		standingOrders: standingOrders,
+		dealFeed:       dealFeed,
+		marketTape:     marketTape,
+		ops:            ops,
+		rtExecutor:     rtExecutor,
+		rtPending:      rtPending,
+		rtJournal:      rtJournal,
+		rtNextAt:       rtNextAt,
 	}
 }
 

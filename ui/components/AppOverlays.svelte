@@ -1,19 +1,26 @@
 <script lang="ts">
-  import type { DrawerTarget, ReputationState } from '../lib/types'
+  import type { DrawerTarget, PulseSignal, RepoSummary, ReputationState, WatchedRepoInfo } from '../lib/types'
   import type { AppCommandItem } from '../lib/appActions'
   import DetailDrawer from './DetailDrawer.svelte'
   import CommandPalette from './CommandPalette.svelte'
   import CapsuleInspectorModal from './CapsuleInspectorModal.svelte'
+  import IngestModal from './IngestModal.svelte'
   import DockModal from './DockModal.svelte'
   import OperatorModal from './OperatorModal.svelte'
 
   interface Props {
     dragDepth: number
     drawer: DrawerTarget
+    pulse?: PulseSignal | null
     reputation?: ReputationState
     paletteOpen: boolean
     commands: AppCommandItem[]
+    repos?: RepoSummary[]
+    watchedRepos?: WatchedRepoInfo[]
+    treasuryFunded?: boolean
     capsuleFile: File | null
+    ingestOpen: boolean
+    ingestFiles: File[]
     dockOpen: boolean
     modalMode: 'none' | 'token' | 'confirm'
     modalTitle: string
@@ -23,6 +30,7 @@
     onCloseDrawer: () => void
     onClosePalette: () => void
     onCloseCapsule: () => void
+    onCloseIngest: () => void
     onCloseDock: () => void
     onResolveToken: (v: string | null) => void
     onResolveConfirm: (ok: boolean) => void
@@ -34,10 +42,16 @@
   let {
     dragDepth,
     drawer,
+    pulse = null,
     reputation,
     paletteOpen,
     commands,
+    repos = [],
+    watchedRepos = [],
+    treasuryFunded = false,
     capsuleFile,
+    ingestOpen,
+    ingestFiles,
     dockOpen,
     modalMode,
     modalTitle,
@@ -47,6 +61,7 @@
     onCloseDrawer,
     onClosePalette,
     onCloseCapsule,
+    onCloseIngest,
     onCloseDock,
     onResolveToken,
     onResolveConfirm,
@@ -78,19 +93,29 @@
 {#if dragDepth > 0}
   <div class="drop-overlay" aria-hidden="true">
     <div class="drop-card">
-      <span>Drop <code>.nkt</code> Memory Capsule to verify offline</span>
+      <span>Drop <code>.nkt</code> Capsule to verify offline · or <code>.md / .json / code</code> files to ingest</span>
     </div>
   </div>
 {/if}
 
-<DetailDrawer target={drawer} {reputation} onClose={onCloseDrawer} />
-<CommandPalette open={paletteOpen} {commands} onClose={onClosePalette} />
+<DetailDrawer target={drawer} {pulse} {reputation} {onToast} onClose={onCloseDrawer} />
+<CommandPalette open={paletteOpen} {commands} {repos} onClose={onClosePalette} onOpenRepo={onImportedRepo} {onToast} />
 <CapsuleInspectorModal
   file={capsuleFile}
   onClose={onCloseCapsule}
   {onToast}
   {onRefresh}
   onImported={onImportedRepo}
+/>
+<IngestModal
+  open={ingestOpen}
+  initialFiles={ingestFiles}
+  {watchedRepos}
+  {treasuryFunded}
+  onClose={onCloseIngest}
+  {onToast}
+  {onRefresh}
+  onOpenRepo={onImportedRepo}
 />
 <DockModal open={dockOpen} onClose={onCloseDock} />
 <OperatorModal

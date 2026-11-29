@@ -1,0 +1,35 @@
+projectName: nektar-ui
+stack: vite
+checks:
+  envParity:
+    enabled: false
+  seoMeta:
+    enabled: true
+    mainLayout: index.html
+  security:
+    enabled: false
+  secrets:
+    enabled: true
+  adsTxt:
+    enabled: false
+  license:
+    enabled: false
+  indexNow:
+    enabled: false
+  emailAuth:
+    enabled: false
+  humansTxt:
+    enabled: false
+ignore:
+  # Embedded local loopback dashboard (127.0.0.1:18420); public SEO checks live in site/preflight.yml,
+  # and /manifest.json + /favicon.ico + /icon-192.png are served at runtime by internal/server/manifest_http.go.
+  - seo_meta
+  - canonical
+  - og_twitter
+  - structured_data
+  - error_pages
+  - legal_pages
+  - favicon
+  - robots_txt
+  - sitemap
+  - llms_txt

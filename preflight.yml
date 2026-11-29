@@ -1,0 +1,34 @@
+projectName: nektar
+stack: go
+checks:
+  envParity:
+    enabled: true
+    envFile: .env
+    exampleFile: .env.example
+  secrets:
+    enabled: true
+  license:
+    enabled: true
+  security:
+    enabled: false
+  adsTxt:
+    enabled: false
+  indexNow:
+    enabled: false
+  emailAuth:
+    enabled: false
+  humansTxt:
+    enabled: false
+ignore:
+  # Gitignored local scratch state, rendered media, and third-party infra clones
+  - ".state/**"
+  - "infra/**"
+  - "videos/**"
+  # Public website checks are enforced by site/preflight.yml instead of the Go CLI root
+  - structured_data
+  - error_pages
+  - legal_pages
+  - favicon
+  - robots_txt
+  - sitemap
+  - llms_txt

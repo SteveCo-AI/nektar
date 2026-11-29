@@ -13,6 +13,8 @@
     hoverURL: string | null
     activeTopic: string
     reducedMotion: boolean
+    burstSeq?: number
+    burstColor?: string
     onStartDrag: (e: PointerEvent, id: string) => void
     onHoverChange: (url: string | null) => void
     onSelectHub: (url: string) => void
@@ -27,6 +29,8 @@
     hoverURL,
     activeTopic,
     reducedMotion,
+    burstSeq = 0,
+    burstColor = '#4cc26b',
     onStartDrag,
     onHoverChange,
     onSelectHub
@@ -67,6 +71,14 @@
     <circle r={focused ? 3.2 : 2.3} fill="#4cc26b" opacity={focused ? 0.95 : 0.8} filter={`url(#${uid}-neon)`}>
       <animateMotion dur={`${durSec.toFixed(2)}s`} repeatCount="indefinite" path={l.d} />
     </circle>
+    {#if burstSeq > 0}
+      {#key burstSeq}
+        <circle r="4.6" fill={burstColor} opacity="0.98" filter={`url(#${uid}-neon)`}>
+          <animateMotion dur="0.65s" repeatCount="1" fill="freeze" path={l.d} />
+          <animate attributeName="opacity" values="1;0.9;0" dur="0.68s" repeatCount="1" fill="freeze" />
+        </circle>
+      {/key}
+    {/if}
   {/if}
 {/each}
 
@@ -91,6 +103,14 @@
     <!-- Selection / Spine Ambient Halo -->
     {#if isSel || isHov}
       <circle r="33" fill={isSel ? '#f7991b' : '#4cc26b'} opacity="0.14" />
+    {/if}
+    {#if burstSeq > 0 && h.connected && !reducedMotion}
+      {#key burstSeq}
+        <circle r="24" fill="none" stroke={burstColor} stroke-width="2">
+          <animate attributeName="r" from="24" to="44" dur="0.72s" repeatCount="1" fill="freeze" />
+          <animate attributeName="opacity" from="0.65" to="0" dur="0.72s" repeatCount="1" fill="freeze" />
+        </circle>
+      {/key}
     {/if}
 
     <!-- Outer Status Ring -->

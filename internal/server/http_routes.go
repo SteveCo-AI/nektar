@@ -53,7 +53,7 @@ func (a *App) buildMux() http.Handler {
 	}
 	a.registerDashboardUIRoutes(mux)
 
-	return a.withBrowserOriginGuard(mux)
+	return a.withSecurityHeaders(a.withBrowserOriginGuard(mux))
 }
 
 func (a *App) registerDiscoveryAndToolRoutes(mux *http.ServeMux) {
@@ -134,6 +134,7 @@ func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/market/subscriptions", a.handleMarketSubscribe)
 	mux.HandleFunc("GET /v1/market/feeds/{shard}", a.handleMarketFeedSSE)
 	mux.HandleFunc("GET /v1/market/ticker", a.handleMarketTicker)
+	mux.Handle("POST /v1/market/claim-preview", a.withOperatorAuth(http.HandlerFunc(a.handleClaimPreview)))
 	mux.Handle("GET /v1/topics/cluster", a.withAuth(http.HandlerFunc(a.handleTopicsCluster)))
 	mux.Handle("POST /v1/hosts", a.withOperatorAuth(http.HandlerFunc(a.handleJoinHost)))
 	mux.Handle("DELETE /v1/hosts", a.withOperatorAuth(http.HandlerFunc(a.handleLeaveHost)))

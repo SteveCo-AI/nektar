@@ -105,6 +105,7 @@ func (a *App) extractToken(r *http.Request) string {
 }
 
 func attachAgentContext(ctx context.Context, r *http.Request) context.Context {
+	ctx = WithCallerLabel(ctx, inferCallerLabel(r))
 	if agent := strings.TrimSpace(r.Header.Get("X-Nektar-Agent")); agent != "" {
 		return chain.WithAgentID(ctx, agent)
 	}

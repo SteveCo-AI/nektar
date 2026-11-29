@@ -1,6 +1,7 @@
 <script lang="ts">
-  import type { RepoSummary } from '../lib/types'
+  import type { RepoSummary, ShardHandoff, WatchedRepoInfo, XRayEvent } from '../lib/types'
   import { postJSON } from '../lib/api'
+  import { agoMs } from '../lib/format'
   import { fileToBase64, prettyTopic, type HiveTopic, type VaultRow } from './AgentsModel'
 
   interface Props {
@@ -9,11 +10,17 @@
     activeTopicMeta: HiveTopic | null
     activeRepoSummary: RepoSummary | null
     firstRepoName: string | null
+    repos?: RepoSummary[]
+    xray?: XRayEvent[]
+    handoffs?: Record<string, ShardHandoff>
+    watchedRepos?: WatchedRepoInfo[]
     treasuryFunded: boolean
     onClearTopic: () => void
+    onSelectTopic: (shard: string) => void
     onToggleListing: (shard: string, active: boolean) => void
-    onInspectRepo: (repo: string) => void
+    onInspectRepo: (repo: string, branch?: string) => void
     onInspectCapsuleFile: (file: File) => void
+    onOpenIngest: () => void
     onOpenRow: (row: VaultRow) => void
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
@@ -25,15 +32,30 @@
     activeTopicMeta,
     activeRepoSummary,
     firstRepoName,
+    repos = [],
+    xray = [],
+    handoffs = {},
+    watchedRepos = [],
     treasuryFunded,
     onClearTopic,
+    onSelectTopic,
     onToggleListing,
     onInspectRepo,
     onInspectCapsuleFile,
+    onOpenIngest,
     onOpenRow,
     onRefresh,
     onToast
   }: Props = $props()
+
+  const forkAlerts = $derived.by(() => {
+    const out: Array<{ repo: string; branch: string }> = []
+    for (const r of repos) {
+      const fb = (r.branches ?? []).find((b) => b.startsWith('fork/'))
+      if (fb) out.push({ repo: r.repo, branch: fb })
+    }
+    return out
+  })
 
   let addOpen = $state(false)
   let noteText = $state('')
@@ -118,7 +140,7 @@
       <span class="vh-title">Memories</span>
       <span class="vh-cnt">{rows.length}</span>
       {#if activeTopicMeta}
-        <button class="filter-chip" onclick={onClearTopic} title="Clear repo filter">
+        <button class="filter-chip" onclick={onClearTopic} title="Clear memory filter">
           {activeTopicMeta.label} <span>×</span>
         </button>
         {#if activeTopicMeta.listed}
@@ -147,6 +169,13 @@
       />
       <button
         class="add-btn"
+        onclick={onOpenIngest}
+        title="Ingest files, URLs, Obsidian vaults, or watch a Git codebase"
+      >
+        + Ingest
+      </button>
+      <button
+        class="add-btn"
         onclick={() => capsuleInputEl?.click()}
         title="Inspect & verify a portable .nkt Memory Capsule offline"
       >
@@ -170,19 +199,90 @@
     </div>
   </div>
 
+  {#if forkAlerts.length > 0 || watchedRepos.length > 0 || xray.length > 0}
+    <div class="xray-bar">
+      {#each forkAlerts as fa}
+        <button
+          type="button"
+          class="fork-pill"
+          onclick={() => onInspectRepo(fa.repo, fa.branch)}
+          title="Open 3-way diff3 conflict resolver for quarantined fork branch"
+        >
+          ⚡ Resolve #{fa.repo} ({fa.branch})
+        </button>
+      {/each}
+      {#each watchedRepos.slice(0, 3) as wr}
+        <button
+          type="button"
+          class="watch-pill"
+          onclick={() => onInspectRepo(wr.shard)}
+          title={`Live Tree-sitter AST watched workspace: ${wr.rootPath}`}
+        >
+          👁 #{wr.shard}
+        </button>
+      {/each}
+      {#each xray.slice(0, 3) as ev (ev.id)}
+        <button
+          type="button"
+          class="xr-pill"
+          onclick={() => ev.shard && onSelectTopic(ev.shard)}
+          title={ev.summary || `${ev.agent} · ${ev.action}`}
+        >
+          <b>{ev.agent}</b>
+          <span>{ev.action}</span>
+          {#if ev.shard}<code>#{ev.shard}</code>{/if}
+          {#if ev.tokensSaved > 0}<em class="xr-tok">-{ev.tokensSaved}t</em>{/if}
+          <small>{agoMs(ev.at)}</small>
+        </button>
+      {/each}
+    </div>
+  {/if}
+
   {#if activeRepoSummary}
+    {@const extraBranches = Math.max(0, (activeRepoSummary.branches?.length ?? 1) - 1)}
+    {@const forkBr = (activeRepoSummary.branches ?? []).find((b) => b.startsWith('fork/'))}
+    {@const hasFork = Boolean(forkBr)}
+    {@const latestTag = activeRepoSummary.tags?.[0]?.tag}
+    {@const repoHandoff = handoffs[activeRepoSummary.repo]}
     <div class="repo-lineage">
       <div class="rl-left">
         <span class="rl-br">{activeRepoSummary.branch || 'main'}</span>
+        {#if extraBranches > 0}
+          <span class="rl-stat" class:rl-fork={hasFork}>
+            +{extraBranches} {extraBranches === 1 ? 'branch' : 'branches'}{hasFork ? ' (fork)' : ''}
+          </span>
+        {/if}
         <span class="rl-stat">{activeRepoSummary.commitCount} {activeRepoSummary.commitCount === 1 ? 'commit' : 'commits'}</span>
         <span class="rl-stat">{activeRepoSummary.fileCount} {activeRepoSummary.fileCount === 1 ? 'file' : 'files'}</span>
-        {#if activeRepoSummary.headAnchorTxid}
+        {#if latestTag}
+          <span class="rl-tag">🏷 {latestTag}</span>
+        {/if}
+        {#if repoHandoff?.writtenBy && repoHandoff.recalledBy?.length}
+          {@const otherRecaller = repoHandoff.recalledBy.find((a) => a.toLowerCase() !== repoHandoff.writtenBy?.toLowerCase())}
+          <span class="handoff-pill" title={`Written by ${repoHandoff.writtenBy} · Recalled ${repoHandoff.recallCount}× by ${repoHandoff.recalledBy.join(', ')}`}>
+            {otherRecaller
+              ? `⇄ ${repoHandoff.writtenBy} → ${otherRecaller}`
+              : `↺ ${repoHandoff.writtenBy} (${repoHandoff.recallCount}×)`}
+          </span>
+        {/if}
+        {#if activeRepoSummary.anchorCount > 0}
+          <span class="rl-utxo">
+            {activeRepoSummary.settledAnchors >= activeRepoSummary.anchorCount
+              ? `SPV ${activeRepoSummary.settledAnchors}/${activeRepoSummary.anchorCount} ✓`
+              : `Anchored ${activeRepoSummary.settledAnchors}/${activeRepoSummary.anchorCount}`}
+          </span>
+        {:else if activeRepoSummary.headAnchorTxid}
           <span class="rl-utxo">Anchored</span>
         {:else}
           <span class="rl-pending">Local</span>
         {/if}
       </div>
       <div class="rl-acts">
+        {#if forkBr}
+          <button class="fork-pill" onclick={() => onInspectRepo(activeRepoSummary.repo, forkBr)}>
+            ⚡ Resolve {forkBr}
+          </button>
+        {/if}
         <button class="rl-link" onclick={() => onInspectRepo(activeRepoSummary.repo)}>Open memory →</button>
       </div>
     </div>
@@ -232,15 +332,30 @@
   {:else}
     <div class="list">
       {#each rows as row (row.id)}
+        {@const ho = row.shardName ? handoffs[row.shardName] : undefined}
         <button class="row" onclick={() => onOpenRow(row)}>
           <span class="rdot" class:ok={row.dot === 'ok'} class:warn={row.dot === 'warn'} class:bad={row.dot === 'bad'}></span>
           <span class="rtxt">{row.text}</span>
           <span class="rmeta">
+            {#if row.kind === 'memory' && ho?.writtenBy && ho.recalledBy?.length}
+              {@const otherRecaller = ho.recalledBy.find((a) => a.toLowerCase() !== ho.writtenBy?.toLowerCase())}
+              <span class="handoff-pill" title={`Written by ${ho.writtenBy} · Recalled ${ho.recallCount}× by ${ho.recalledBy.join(', ')}`}>
+                {otherRecaller ? `⇄ ${ho.writtenBy} → ${otherRecaller}` : `↺ ${ho.writtenBy} (${ho.recallCount}×)`}
+              </span>
+            {/if}
             {#if row.sats}
               <b class="rsats" class:ok={row.satsTone === 'ok'} class:amber={row.satsTone === 'amber'}>{row.sats}</b>
             {/if}
+            {#if row.kind === 'deal' && row.raw.zkTier === 'gear2_groth16'}
+              <span class="zk-pill l1" title="Gear 2 L1 Consensus Groth16">L1 ZK</span>
+            {:else if (row.kind === 'deal' && row.raw.zkScheme) || (row.kind === 'receipt' && row.raw.zkAttested)}
+              <span class="zk-pill" title="BN254 Zero-Knowledge Verified">ZK</span>
+            {/if}
             {#if row.kind === 'memory' && row.raw.chirpUrl}
               <span class="rchirp">CHIRP</span>
+            {/if}
+            {#if row.kind === 'memory' && row.raw.settled}
+              <span class="rchirp">SPV ✓</span>
             {/if}
             <span class="rtopic">{row.topic}</span>
             <span class="rtime">{row.time}</span>
@@ -303,6 +418,37 @@
   }
   .add-btn:hover, .add-btn.open { border-color: var(--line2); color: var(--ink); }
 
+  .xray-bar {
+    display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap;
+    padding: 0.45rem 1.25rem; background: #0b0a08; border-bottom: 1px solid var(--line);
+  }
+  .xr-pill {
+    display: inline-flex; align-items: center; gap: 0.32rem;
+    background: #141210; border: 1px solid var(--line); border-radius: 999px;
+    padding: 0.14rem 0.55rem; font: inherit; font-size: 0.7rem; color: var(--mut); cursor: pointer;
+  }
+  .xr-pill:hover { border-color: var(--line2); color: var(--ink); }
+  .xr-pill b { color: var(--ink); font-weight: 700; }
+  .xr-pill code { color: var(--amber); font-family: ui-monospace, monospace; font-size: 0.69rem; }
+  .xr-pill small { color: var(--mut2); font-size: 0.66rem; }
+  .xr-tok { font-style: normal; color: var(--ok); font-family: ui-monospace, monospace; font-weight: 700; }
+  .watch-pill {
+    background: rgb(76 194 107 / 9%); border: 1px solid rgb(76 194 107 / 28%);
+    color: var(--ok); border-radius: 999px; padding: 0.14rem 0.55rem;
+    font: 700 0.7rem ui-monospace, monospace; cursor: pointer;
+  }
+  .fork-pill {
+    background: rgb(247 153 27 / 14%); border: 1px solid rgb(247 153 27 / 42%);
+    color: var(--amber); border-radius: 999px; padding: 0.14rem 0.58rem;
+    font: 700 0.71rem system-ui, sans-serif; cursor: pointer;
+  }
+  .fork-pill:hover { background: rgb(247 153 27 / 22%); }
+  .handoff-pill {
+    font-size: 0.66rem; font-weight: 700; color: #9ecbff;
+    background: rgb(56 139 253 / 12%); border: 1px solid rgb(56 139 253 / 28%);
+    border-radius: 999px; padding: 0.06rem 0.46rem; white-space: nowrap;
+  }
+
   .repo-lineage {
     display: flex; align-items: center; justify-content: space-between;
     gap: 0.75rem; flex-wrap: wrap;
@@ -318,6 +464,20 @@
     border-radius: 999px; padding: 0.08rem 0.52rem;
   }
   .rl-stat { color: var(--mut); font-weight: 600; }
+  .rl-stat.rl-fork { color: var(--amber); font-weight: 700; }
+  .rl-tag {
+    font-family: ui-monospace, monospace; font-size: 0.7rem; font-weight: 700;
+    color: #d6ccc3; background: var(--surf); border: 1px solid var(--line2);
+    border-radius: 999px; padding: 0.06rem 0.5rem;
+  }
+  .zk-pill {
+    font-family: ui-monospace, monospace; font-size: 0.62rem; font-weight: 800;
+    padding: 0.08rem 0.42rem; border-radius: 999px; flex-shrink: 0;
+    background: rgb(99 179 237 / 14%); color: #7cc4ff; border: 1px solid rgb(99 179 237 / 32%);
+  }
+  .zk-pill.l1 {
+    background: rgb(167 139 250 / 16%); color: #c4b5fd; border: 1px solid rgb(167 139 250 / 38%);
+  }
   .rl-utxo {
     font-family: ui-monospace, monospace; font-size: 0.71rem; font-weight: 700;
     color: var(--ok); background: rgb(76 194 107 / 10%); border: 1px solid rgb(76 194 107 / 24%);

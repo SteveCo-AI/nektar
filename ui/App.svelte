@@ -38,6 +38,8 @@
   let paletteOpen = $state(false)
   let dockOpen = $state(false)
   let capsuleFile = $state<File | null>(null)
+  let ingestOpen = $state(false)
+  let ingestFiles = $state<File[]>([])
   let overlaysRef = $state<{ openCapsulePicker: () => void } | null>(null)
   let dragDepth = $state(0)
   let openRepoRequest = $state<{ repo: string; seq: number } | null>(null)
@@ -184,11 +186,15 @@
 
   function handleDrop(e: DragEvent) {
     dragDepth = 0
-    const file = e.dataTransfer?.files?.[0]
-    if (!file) return
-    if (file.name.toLowerCase().endsWith('.nkt')) {
-      e.preventDefault()
-      capsuleFile = file
+    const list = Array.from(e.dataTransfer?.files ?? [])
+    if (list.length === 0) return
+    e.preventDefault()
+    const nkt = list.find((f) => f.name.toLowerCase().endsWith('.nkt'))
+    if (nkt) {
+      capsuleFile = nkt
+    } else {
+      ingestFiles = list
+      ingestOpen = true
     }
   }
 
@@ -200,6 +206,10 @@
       setTab: (t) => (tab = t),
       openAbout,
       openDock: () => (dockOpen = true),
+      openIngest: () => {
+        ingestFiles = []
+        ingestOpen = true
+      },
       openCapsulePicker: () => overlaysRef?.openCapsulePicker(),
       openMemoryRepo,
       runQuickRecall: () => void runQuickRecallAction(actionDeps),
@@ -215,9 +225,36 @@
     es = createAppEventSource({
       onLiveChange: (v) => (live = v),
       onPulse: emitPulse,
-      onScheduleLoad: scheduleLoad
+      onScheduleLoad: scheduleLoad,
+      onDockEvent: () => void loadDock()
     })
   }
+
+  const liveDrawer = $derived.by<DrawerTarget>(() => {
+    const cur = drawer
+    if (!cur || !s) return cur
+    if (cur.kind === 'memory') {
+      const target = cur.item
+      const fresh = (s.feed ?? []).find((f) => f.shard === target.shard && f.seq === target.seq)
+      return fresh ? { kind: 'memory', item: fresh } : cur
+    }
+    if (cur.kind === 'receipt') {
+      const target = cur.item
+      const fresh = (s.receipts?.list ?? []).find((r) => r.url === target.url || (r.seq === target.seq && r.at === target.at))
+      return fresh ? { kind: 'receipt', item: fresh } : cur
+    }
+    if (cur.kind === 'deal') {
+      const target = cur.item
+      const fresh = (s.automation?.deals ?? []).find((d) => d.op === target.op)
+      return fresh ? { kind: 'deal', item: fresh } : cur
+    }
+    if (cur.kind === 'peer') {
+      const target = cur.item
+      const fresh = (s.net?.peers ?? []).find((p) => p.pub === target.pub)
+      return fresh ? { kind: 'peer', item: fresh } : cur
+    }
+    return cur
+  })
 
   function onGlobalKey(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -228,6 +265,13 @@
 
   onMount(() => {
     registerOperatorPrompter(promptOperator)
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && !needsAuth) {
+        scheduleLoad()
+        void loadDock()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
     void (async () => {
       await load()
       if (!needsAuth) {
@@ -236,6 +280,7 @@
       }
     })()
     return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
       es?.close()
       if (loadDebounce) clearTimeout(loadDebounce)
     }
@@ -321,12 +366,16 @@
           onDecideApproval={(id, ok) => void decideApprovalAction(id, ok, actionDeps)}
           onShareUrl={(u) => void shareUrlAction(u, showToast)}
           onInspectCapsuleFile={(f) => (capsuleFile = f)}
+          onOpenIngest={() => {
+            ingestFiles = []
+            ingestOpen = true
+          }}
           {openRepoRequest}
         />
       {:else if tab === 'hubs'}
-        <HubsView {s} onRefresh={load} onToast={showToast} />
+        <HubsView {s} {pulse} onRefresh={load} onToast={showToast} />
       {:else if tab === 'wallet'}
-        <WalletView {s} onRefresh={load} onToast={showToast} onConfirm={askConfirm} />
+        <WalletView {s} {pulse} onRefresh={load} onToast={showToast} onConfirm={askConfirm} />
       {:else}
         <NodeView {s} {live} bind:sub={settingsSub} onRefresh={load} onToast={showToast} onConfirm={askConfirm} onOpenDock={() => (dockOpen = true)} />
       {/if}
@@ -336,11 +385,17 @@
   <AppOverlays
     bind:this={overlaysRef}
     {dragDepth}
-    {drawer}
+    drawer={liveDrawer}
+    {pulse}
     reputation={s.reputation}
     {paletteOpen}
     {commands}
+    repos={s.repos ?? []}
+    watchedRepos={s.watchedRepos ?? []}
+    treasuryFunded={s.treasury.funded}
     {capsuleFile}
+    {ingestOpen}
+    {ingestFiles}
     {dockOpen}
     {modalMode}
     {modalTitle}
@@ -350,6 +405,10 @@
     onCloseDrawer={() => (drawer = null)}
     onClosePalette={() => (paletteOpen = false)}
     onCloseCapsule={() => (capsuleFile = null)}
+    onCloseIngest={() => {
+      ingestOpen = false
+      ingestFiles = []
+    }}
     onCloseDock={() => {
       dockOpen = false
       void loadDock()

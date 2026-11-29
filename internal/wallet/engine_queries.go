@@ -432,6 +432,11 @@ func (e *Engine) ListRecentActions(ctx context.Context, limit, offset int) ([]Tx
 		if isOutInt != 0 {
 			if inSats > outSats {
 				feeSats = uint64(inSats - outSats)
+				// Internal self-move (e.g. absorb funding deposits into default basket where 100% net value
+				// returns to our own wallet): go-wallet-toolbox stores +outSats on t.satoshis; report only the net fee.
+				if outSats > 0 && (sats == outSats || sats == -outSats) {
+					sats = -int64(feeSats)
+				}
 			} else if txid != "" {
 				// Fallback to in-memory LRU only (0 SQL!) if tx spent external non-wallet inputs.
 				if cached, ok := e.txCache.Get(txid); ok && cached != nil {

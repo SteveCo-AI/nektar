@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { DrawerTarget, ReputationState } from '../lib/types'
+  import type { DrawerTarget, PulseSignal, ReputationState } from '../lib/types'
   import { postJSON } from '../lib/api'
   import { fmtBpPct, fmtSats, shortHash } from '../lib/format'
   import { findPeerRepVector } from '../lib/reputationHex'
@@ -7,41 +7,92 @@
 
   interface Props {
     target: DrawerTarget
+    pulse?: PulseSignal | null
     reputation?: ReputationState
+    onToast?: (msg: string, isErr?: boolean) => void
     onClose: () => void
   }
 
-  let { target, reputation, onClose }: Props = $props()
+  let { target, pulse = null, reputation, onToast, onClose }: Props = $props()
+
+  function copyShareText(label: string, text: string) {
+    void navigator.clipboard?.writeText(text)
+    onToast?.(`Copied ${label} ✓`)
+  }
 
   let loading = $state(false)
   let detail = $state<Record<string, unknown> | null>(null)
   let err = $state('')
+  let lastTargetKey = ''
+  let lastPulseSeq = 0
 
-  $effect(() => {
-    detail = null
-    err = ''
-    if (!target) return
-    if (target.kind === 'memory') {
-      const m = target.item
-      loading = true
+  function computeTargetKey(t: DrawerTarget): string {
+    if (!t) return ''
+    if (t.kind === 'memory') return `memory:${t.item.shard}:${t.item.seq}`
+    if (t.kind === 'receipt') return `receipt:${t.item.url}`
+    if (t.kind === 'deal') return `deal:${t.item.op}`
+    return `peer:${t.item.pub}`
+  }
+
+  function fetchTargetProof(t: DrawerTarget, silent: boolean) {
+    if (!t) return
+    if (t.kind === 'memory') {
+      const m = t.item
+      if (!silent) loading = true
       void postJSON('/v1/tools/prove', { shard: m.shard, seq: m.seq })
         .then((res) => {
-          if (res.ok) detail = res.data
-          else err = res.data.error ?? `Prove returned ${res.status}`
+          if (res.ok) {
+            detail = res.data
+            err = ''
+          } else if (!silent) {
+            err = res.data.error ?? `Prove returned ${res.status}`
+          }
         })
-        .catch((e) => (err = String(e)))
-        .finally(() => (loading = false))
-    } else if (target.kind === 'receipt') {
-      const url = target.item.url
-      loading = true
+        .catch((e) => {
+          if (!silent) err = String(e)
+        })
+        .finally(() => {
+          if (!silent) loading = false
+        })
+    } else if (t.kind === 'receipt') {
+      const url = t.item.url
+      if (!silent) loading = true
       void fetch(url, { headers: { accept: 'application/json' } })
         .then(async (r) => {
           const j = (await r.json().catch(() => ({}))) as Record<string, unknown>
-          if (r.ok) detail = j
-          else err = String(j.error ?? `Verify returned ${r.status}`)
+          if (r.ok) {
+            detail = j
+            err = ''
+          } else if (!silent) {
+            err = String(j.error ?? `Verify returned ${r.status}`)
+          }
         })
-        .catch((e) => (err = String(e)))
-        .finally(() => (loading = false))
+        .catch((e) => {
+          if (!silent) err = String(e)
+        })
+        .finally(() => {
+          if (!silent) loading = false
+        })
+    }
+  }
+
+  $effect(() => {
+    const key = computeTargetKey(target)
+    if (key === lastTargetKey) return
+    lastTargetKey = key
+    detail = null
+    err = ''
+    if (!target) return
+    fetchTargetProof(target, false)
+  })
+
+  $effect(() => {
+    if (!pulse || pulse.seq === lastPulseSeq) return
+    lastPulseSeq = pulse.seq
+    if (!target) return
+    const ev = pulse.event
+    if (ev === 'anchor' || ev === 'anchor_settled' || ev === 'tx_mined' || ev === 'deal_settled' || ev === 'receipt' || ev === 'reconciled') {
+      fetchTargetProof(target, true)
     }
   })
 
@@ -77,6 +128,19 @@
             <span>Clearance</span><span>Level {m.level}</span>
             <span>Anchor</span><span>{m.batchN >= 0 ? `Batch #${m.batchN}` : 'Unanchored (local)'}</span>
             {#if m.anchorTxid}<span>TxID</span><span class="mono">{shortHash(m.anchorTxid, 14, 10)}</span>{/if}
+          </div>
+          <div class="share-row">
+            <button
+              type="button"
+              class="share-pill"
+              onclick={() =>
+                copyShareText(
+                  'citation proof',
+                  `[#${m.shard}:${m.seq}] HDP:${m.hdp}${m.anchorTxid ? ` BSV:${m.anchorTxid}` : ''}`
+                )}
+            >
+              Copy Citation Proof
+            </button>
           </div>
           {#if loading}
             <p class="mut">Verifying SPV Merkle proof…</p>
@@ -117,6 +181,31 @@
               <span>Token</span><span class="mono">{shortHash(String(detail.receiptToken ?? ''), 16, 8)}</span>
               <span>Link</span><a href={r.url} target="_blank" rel="noopener">Open verifier page ↗</a>
             </div>
+            {#if detail.receiptToken}
+              {@const tok = String(detail.receiptToken)}
+              {@const citesChecked = String(detail.citationsChecked ?? 0)}
+              {@const fullUrl = r.url.startsWith('http') ? r.url : `${window.location.origin}${r.url}`}
+              <div class="share-row">
+                <button
+                  type="button"
+                  class="share-pill pri"
+                  onclick={() =>
+                    copyShareText(
+                      'PR Markdown proof',
+                      `> **Nektar Grounded Receipt (${verdict.toUpperCase()})** — ${citesChecked} verified citation(s)\n> \`${tok.slice(0, 32)}…\` · [Verify SPV Proof ↗](${fullUrl})\n> _Recorded + unaltered + derivable (not objective truth)_`
+                    )}
+                >
+                  Copy PR Markdown Proof
+                </button>
+                <button
+                  type="button"
+                  class="share-pill"
+                  onclick={() => copyShareText('receipt footer', `receipt: ${tok}\nverify: ${fullUrl}`)}
+                >
+                  Copy Receipt Footer
+                </button>
+              </div>
+            {/if}
             {#if detail.truthNote}<p class="note">{String(detail.truthNote)}</p>{/if}
             <details class="rawbox"><summary>Receipt JSON</summary><pre>{JSON.stringify(detail, null, 2)}</pre></details>
           {:else if err}
@@ -128,7 +217,7 @@
           <div class="kv">
             <span>Deal ID</span><span class="mono">{d.op}</span>
             {#if d.role}<span>Side</span><span>{d.role === 'seller' ? 'Sell' : 'Buy'}</span>{/if}
-            {#if d.shard}<span>Shard</span><span>#{d.shard}</span>{/if}
+            {#if d.shard}<span>Memory</span><span>#{d.shard}</span>{/if}
             {#if d.priceSats}<span>Amount</span><span>{fmtSats(d.priceSats)} sats</span>{/if}
             <span>Status</span><span>{d.to}</span>
             {#if d.paymentTxid}<span>TxID</span><span class="mono">{shortHash(d.paymentTxid, 14, 10)}</span>{/if}
@@ -206,6 +295,15 @@
   .kv { display: grid; grid-template-columns: 95px minmax(0, 1fr); gap: 0.45rem 0.75rem; font-size: 0.82rem; }
   .kv > span:nth-child(odd) { color: var(--mut); }
   .kv a { color: var(--amber); text-decoration: none; }
+  .share-row { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+  .share-pill {
+    background: #191613; border: 1px solid var(--line2); color: var(--ink);
+    border-radius: 8px; padding: 0.34rem 0.7rem; font: inherit; font-size: 0.75rem; font-weight: 700; cursor: pointer;
+  }
+  .share-pill:hover { border-color: var(--amber); color: var(--amber); }
+  .share-pill.pri {
+    background: rgb(247 153 27 / 13%); border-color: rgb(247 153 27 / 38%); color: var(--amber);
+  }
   .verdict {
     padding: 0.8rem 0.95rem; border-radius: 10px; border: 1px solid var(--line); background: var(--surf); font-size: 0.82rem;
   }

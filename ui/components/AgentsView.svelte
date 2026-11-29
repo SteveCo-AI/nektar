@@ -6,6 +6,7 @@
   import HoneycombStage from './HoneycombStage.svelte'
   import RepoCommitDrawer from './RepoCommitDrawer.svelte'
   import AgentsApprovalsBanner from './AgentsApprovalsBanner.svelte'
+  import AgentsSleepStrip from './AgentsSleepStrip.svelte'
   import AgentsVaultSection from './AgentsVaultSection.svelte'
   import {
     buildAgentStageBars,
@@ -39,6 +40,7 @@
     onDecideApproval: (id: string, approve: boolean) => void
     onShareUrl: (url: string) => void
     onInspectCapsuleFile: (file: File) => void
+    onOpenIngest: () => void
     openRepoRequest?: { repo: string; seq: number } | null
   }
 
@@ -54,8 +56,10 @@
     onInspectMemory,
     onInspectReceipt,
     onInspectDeal,
+    onForgetMemory,
     onDecideApproval,
     onInspectCapsuleFile,
+    onOpenIngest,
     openRepoRequest
   }: Props = $props()
 
@@ -68,12 +72,18 @@
   let selectedAgentId = $state<string>('node')
   let selectedTopic = $state<string>('__all__')
   let inspectRepo = $state<string | null>(null)
+  let inspectBranch = $state<string | null>(null)
   let lastOpenRepoSeq = 0
+
+  function openRepoDrawer(repoName: string, branch: string | null = null) {
+    inspectBranch = branch
+    inspectRepo = repoName
+  }
 
   $effect(() => {
     if (openRepoRequest && openRepoRequest.seq !== lastOpenRepoSeq) {
       lastOpenRepoSeq = openRepoRequest.seq
-      inspectRepo = openRepoRequest.repo
+      openRepoDrawer(openRepoRequest.repo, null)
     }
   })
 
@@ -109,9 +119,30 @@
       selectedTopic = selectedTopic === shard ? '__all__' : shard
     })
   )
-  const stageFooterStats = $derived(buildStageFooterStats(financials))
+  const stageFooterStats = $derived(
+    buildStageFooterStats(financials, s.economics?.allTime?.tokensSaved ?? 0)
+  )
   const coreRep = $derived(selectCoreRepVector(s.reputation, s.pub))
   const rows = $derived(deriveVaultRows(s, selectedTopic, searchQuery))
+
+  let lastXRayId = ''
+  $effect(() => {
+    const top = s.xray?.[0]
+    if (!top || top.id === lastXRayId) return
+    const isInitialBoot = lastXRayId === ''
+    lastXRayId = top.id
+    if (isInitialBoot) return
+    const agLower = top.agent.toLowerCase()
+    const aIdx = myAgents.slice(0, 5).findIndex((a) => a.name.toLowerCase().includes(agLower) || agLower.includes(a.name.toLowerCase()))
+    const tIdx = topics.slice(0, 5).findIndex((t) => t.shard === top.shard)
+    const leftIdx = aIdx >= 0 ? aIdx : 0
+    const rightIdx = tIdx >= 0 ? tIdx : 0
+    const label = `${top.agent} · ${top.action}${top.shard ? ` #${top.shard}` : ''}${top.tokensSaved > 0 ? ` · -${top.tokensSaved} tok` : ''}`
+    stageRef?.launchComet('left', leftIdx, () => {
+      stageRef?.triggerShockwave(label)
+      stageRef?.launchComet('right', rightIdx)
+    })
+  })
 
   let lastPulseSeq = 0
   $effect(() => {
@@ -124,7 +155,17 @@
         stageRef?.triggerShockwave(sats > 0 ? `+${fmtCompactSats(sats)} sats` : 'Verified ✓')
         stageRef?.launchComet('right', 0)
       })
-    } else if (ev === 'remember' || ev === 'anchor' || ev === 'tool:sell') {
+    } else if (
+      ev === 'remember' ||
+      ev === 'fragment_committed' ||
+      ev === 'code_indexed' ||
+      ev === 'repo_import' ||
+      ev === 'repo_merge' ||
+      ev === 'anchor' ||
+      ev === 'anchor_settled' ||
+      ev === 'tx_mined' ||
+      ev === 'tool:sell'
+    ) {
       stageRef?.launchComet('left', 0, () => stageRef?.launchComet('right', 0))
     } else if (ev === 'market_want' || ev === 'tool:want') {
       stageRef?.launchComet('left', 0)
@@ -173,10 +214,10 @@
     bind:this={stageRef}
     ariaLabel="Your AI Agents Economy"
     leftTitle={`YOUR AGENTS · ${myAgents.length}`}
-    rightTitle="MEMORY REPOS"
+    rightTitle="MEMORIES"
     leftBars={agentStageBars}
     rightBars={topicStageBars}
-    rightEmptyText="No memory repos yet"
+    rightEmptyText="No memories yet"
     flowMode="through"
     coreValue={fmtCompactSats(financials.balanceSats)}
     coreLabel="SATS BALANCE"
@@ -193,6 +234,16 @@
   <!-- Urgent Pending Approvals (only rendered if an action genuinely waits on you) -->
   <AgentsApprovalsBanner approvals={pendingApprovals} {onDecideApproval} />
 
+  <!-- Autonomous SleepCycle & Secret Quarantine Briefing -->
+  <AgentsSleepStrip
+    distill={s.distill}
+    totalRecords={s.memory.records}
+    {onForgetMemory}
+    onInspectRepo={(r) => openRepoDrawer(r, null)}
+    {onRefresh}
+    {onToast}
+  />
+
   <!-- ZONE 2: ULTRA-CLEAN MEMORY REPOS & COMMITS LIST -->
   <AgentsVaultSection
     {rows}
@@ -200,11 +251,17 @@
     {activeTopicMeta}
     {activeRepoSummary}
     {firstRepoName}
+    repos={s.repos ?? []}
+    xray={s.xray ?? []}
+    handoffs={s.handoffs ?? {}}
+    watchedRepos={s.watchedRepos ?? []}
     treasuryFunded={s.treasury.funded}
     onClearTopic={() => (selectedTopic = '__all__')}
+    onSelectTopic={(sh) => (selectedTopic = sh)}
     onToggleListing={toggleListing}
-    onInspectRepo={(repo) => (inspectRepo = repo)}
+    onInspectRepo={(repo, branch) => openRepoDrawer(repo, branch ?? null)}
     {onInspectCapsuleFile}
+    {onOpenIngest}
     onOpenRow={openRow}
     {onRefresh}
     {onToast}
@@ -212,8 +269,13 @@
 
   <RepoCommitDrawer
     repo={inspectRepo}
-    onClose={() => (inspectRepo = null)}
-    onSelectRepo={(r) => (inspectRepo = r)}
+    initialBranch={inspectBranch}
+    {pulse}
+    onClose={() => {
+      inspectRepo = null
+      inspectBranch = null
+    }}
+    onSelectRepo={(r) => openRepoDrawer(r, null)}
     {onToast}
     {onRefresh}
   />

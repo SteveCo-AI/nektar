@@ -86,7 +86,7 @@
 
   {#if allRows.length === 0}
     <div class="t-empty">
-      No standardized NMU-1 quotes live yet — list a shard (<code>spot</code>, <code>per_query</code>, or <code>subscription</code>) or join a Hub to populate apples-to-apples <code>sats/triple</code> price discovery.
+      No standardized NMU-1 quotes live yet — list a memory (<code>spot</code>, <code>per_query</code>, or <code>subscription</code>) or join a Hub to populate apples-to-apples <code>sats/triple</code> price discovery.
     </div>
   {:else if filteredRows.length === 0}
     <div class="t-empty">No quotes match the active grade/mode filter.</div>

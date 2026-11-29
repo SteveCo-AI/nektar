@@ -252,7 +252,7 @@ func Open(ctx context.Context, cfg Config) (*Port, error) {
 	if cfg.FastStore != nil && guardOpts.Journal == nil {
 		guardOpts.Journal = newPebbleSpendJournal(cfg.FastStore)
 	}
-	if guardOpts.StatePath == "" && cfg.DataDir != "" && guardOpts.Journal == nil {
+	if guardOpts.StatePath == "" && cfg.DataDir != "" && guardOpts.Journal == nil && netName != "memory" {
 		guardOpts.StatePath = filepath.Join(cfg.DataDir, "spend-guard.json")
 	}
 	guardInst := core.NewSpendGuard(guardOpts)

@@ -19,6 +19,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
+	"github.com/kryptokrates/nektar/internal/store"
 	"github.com/kryptokrates/nektar/internal/zk/clearance"
 )
 
@@ -195,7 +196,19 @@ func (tb *Toolbox) ExecRemember(ctx context.Context, raw RememberToolInput) (*me
 			return nil, errors.New("operator token required for autoAnchor")
 		}
 	}
-	return tb.mem.Remember(ctx, in)
+	t0 := time.Now()
+	res, err := tb.mem.Remember(ctx, in)
+	if err == nil && res != nil && tb.xray != nil {
+		tb.xray.Record(tb.mem.EventBus(), XRayEvent{
+			Agent:     CallerLabelFromContext(ctx),
+			Action:    "remember",
+			Shard:     res.Shard,
+			Count:     1,
+			LatencyMs: time.Since(t0).Milliseconds(),
+			Summary:   shortStr(strings.TrimSpace(txt), 110),
+		})
+	}
+	return res, err
 }
 
 func (tb *Toolbox) callRememberTool(ctx context.Context, rawArgs json.RawMessage) (any, error) {
@@ -330,7 +343,23 @@ func (tb *Toolbox) ExecGroundedAnswer(ctx context.Context, in memory.GroundedAns
 		in.CallerPub = ""
 		in.DisallowBorg = cc.DisallowBorg
 	}
-	return tb.mem.GroundedAnswer(ctx, in)
+	t0 := time.Now()
+	res, err := tb.mem.GroundedAnswer(ctx, in)
+	if err == nil && res != nil && tb.xray != nil {
+		sh := ""
+		if len(in.Claims) > 0 && len(in.Claims[0].Cites) > 0 {
+			sh = in.Claims[0].Cites[0].Shard
+		}
+		tb.xray.Record(tb.mem.EventBus(), XRayEvent{
+			Agent:     CallerLabelFromContext(ctx),
+			Action:    "ground",
+			Shard:     sh,
+			Count:     len(in.Claims),
+			LatencyMs: time.Since(t0).Milliseconds(),
+			Summary:   shortStr(strings.TrimSpace(res.Answer), 110),
+		})
+	}
+	return res, err
 }
 
 func (tb *Toolbox) callGroundedAnswerTool(ctx context.Context, rawArgs json.RawMessage) (any, error) {
@@ -596,6 +625,7 @@ func fallbackItemsToRecalled(fbRes *market.PeerQueryResult) []memory.RecalledFra
 
 // ExecRecall supports omitted shard (returning shards + items + fragments + count for Dashboard & agents).
 func (tb *Toolbox) ExecRecall(ctx context.Context, in memory.RecallInput) (map[string]any, error) {
+	t0 := time.Now()
 	cc := CallerContextFor(ctx, in.Principal)
 	if cc.FromHTTP {
 		in.Principal = cc.Principal
@@ -621,6 +651,7 @@ func (tb *Toolbox) ExecRecall(ctx context.Context, in memory.RecallInput) (map[s
 			}
 		}
 	}
+	tb.recordRecallXRay(ctx, in, shards, items, time.Since(t0).Milliseconds())
 	resp := map[string]any{
 		"shards":    shards,
 		"items":     items,
@@ -631,6 +662,47 @@ func (tb *Toolbox) ExecRecall(ctx context.Context, in memory.RecallInput) (map[s
 		resp["marketFallback"] = marketFallback
 	}
 	return resp, nil
+}
+
+func (tb *Toolbox) recordRecallXRay(
+	ctx context.Context,
+	in memory.RecallInput,
+	shards []string,
+	items []memory.RecalledFragment,
+	latMs int64,
+) {
+	if tb.xray == nil || len(items) == 0 {
+		return
+	}
+	agent := CallerLabelFromContext(ctx)
+	sh := strings.TrimSpace(in.Shard)
+	if sh == "" && len(shards) > 0 {
+		sh = shards[0]
+	}
+	if sh == "" {
+		sh = items[0].Shard
+	}
+	saved := int64(len(items)) * 350
+	if agent != "Dashboard" && tb.mem != nil && tb.mem.DB() != nil {
+		if rErr := tb.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{ //nolint:contextcheck // store.DB has no ctx
+			Kind:        "mcp_recall",
+			TokensSaved: saved,
+			Shard:       sh,
+			Provider:    agent,
+			CreatedAt:   time.Now().Unix(),
+		}); rErr != nil {
+			log.Printf("server: record recall economics: %v", rErr)
+		}
+	}
+	tb.xray.Record(tb.mem.EventBus(), XRayEvent{
+		Agent:       agent,
+		Action:      "recall",
+		Shard:       sh,
+		Count:       len(items),
+		TokensSaved: saved,
+		LatencyMs:   latMs,
+		Summary:     shortStr(strings.TrimSpace(in.Query), 90),
+	})
 }
 
 type BorgGroupInput struct {
@@ -945,6 +1017,16 @@ func (tb *Toolbox) ExecWatchWorkspace(ctx context.Context, in WatchWorkspaceInpu
 	stats, err := tb.mem.WatchWorkspace(ctx, dir)
 	if err != nil {
 		return nil, err
+	}
+	if stats != nil && tb.xray != nil {
+		tb.xray.Record(tb.mem.EventBus(), XRayEvent{
+			Agent:     CallerLabelFromContext(ctx),
+			Action:    "watch",
+			Shard:     stats.Shard,
+			Count:     stats.SymbolsIndexed,
+			LatencyMs: stats.ElapsedMs,
+			Summary:   fmt.Sprintf("%d files · %d AST symbols", stats.FilesIndexed, stats.SymbolsIndexed),
+		})
 	}
 	return map[string]any{"ok": true, "stats": stats}, nil
 }

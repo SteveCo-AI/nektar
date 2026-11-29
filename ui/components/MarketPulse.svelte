@@ -45,6 +45,13 @@
   const buyBars = $derived.by<WingBar[]>(() => {
     const out: WingBar[] = []
     const seen = new Set<string>()
+    for (const so of s.automation?.standingOrders ?? []) {
+      const nt = cleanTopic(so.domains?.[0] || 'general')
+      const key = `standing:${so.orderId}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({ id: key, topic: `#${nt}`, normTopic: nt.toLowerCase(), sats: so.maxSats || 0, kind: 'Standing', isSelf: true, note: so.query || '' })
+    }
     for (const b of s.net.bounties ?? []) {
       const nt = cleanTopic(b.domain)
       const key = `bounty:${b.id}`
@@ -78,7 +85,7 @@
       const nt = cleanTopic(m.domains?.[0] || m.shard)
       const key = `self:${m.shard}`
       seen.add(key)
-      out.push({ id: key, topic: `#${nt}`, normTopic: nt.toLowerCase(), sats: parseSats(m.offers), kind: 'Your shard', isSelf: true, note: `${m.records} facts · ${m.works} sold` })
+      out.push({ id: key, topic: `#${nt}`, normTopic: nt.toLowerCase(), sats: parseSats(m.offers), kind: 'Your memory', isSelf: true, note: `${m.records} facts · ${m.works} sold` })
     }
     for (const ev of s.marketTape ?? []) {
       if (ev.side !== 'sell') continue
@@ -189,10 +196,21 @@
       }
       stageRef?.launchComet('left', undefined, onHit)
       stageRef?.launchComet('right', undefined, onHit)
-    } else if (ev === 'market_want' || ev === 'tool:want' || tape?.side === 'buy') {
+    } else if (ev === 'market_want' || ev === 'tool:want' || ev === 'standing_order_created' || tape?.side === 'buy') {
       stageRef?.launchComet('left', 0)
       pushLiveBeat('buy', tape?.sats || 100)
-    } else if (ev === 'market_offer' || ev === 'tool:sell' || ev === 'listing_updated' || ev === 'remember' || ev === 'anchor' || tape?.side === 'sell') {
+    } else if (
+      ev === 'market_offer' ||
+      ev === 'tool:sell' ||
+      ev === 'listing_updated' ||
+      ev === 'remember' ||
+      ev === 'fragment_committed' ||
+      ev === 'anchor' ||
+      ev === 'anchor_settled' ||
+      ev === 'tx_mined' ||
+      ev === 'admit' ||
+      tape?.side === 'sell'
+    ) {
       stageRef?.launchComet('right', 0)
       pushLiveBeat('sell', tape?.sats || 100)
     }

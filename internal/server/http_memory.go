@@ -126,6 +126,15 @@ func (a *App) handleRemember(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if a.toolbox != nil && a.toolbox.xray != nil {
+		a.toolbox.xray.Record(a.mem.EventBus(), XRayEvent{
+			Agent:   CallerLabelFromContext(r.Context()),
+			Action:  "remember",
+			Shard:   res.Shard,
+			Count:   1,
+			Summary: shortStr(strings.TrimSpace(in.Text), 64),
+		})
+	}
 	a.BroadcastDashboardEvent("remember")
 	writeJSON(w, http.StatusOK, res)
 }

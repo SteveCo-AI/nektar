@@ -6,21 +6,36 @@ export function createAppEventSource(handlers: {
   onLiveChange: (live: boolean) => void
   onPulse: (event: string, tape?: MarketTapeEvent) => void
   onScheduleLoad: () => void
+  onDockEvent?: () => void
 }): EventSource {
+  let hadDisconnect = false
   const es = new EventSource('/events')
-  es.onopen = () => handlers.onLiveChange(true)
+  es.onopen = () => {
+    handlers.onLiveChange(true)
+    if (hadDisconnect) {
+      hadDisconnect = false
+      handlers.onScheduleLoad()
+      handlers.onDockEvent?.()
+    }
+  }
   es.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data) as { event?: string; tape?: MarketTapeEvent }
       if (msg.event && msg.event !== 'connected') {
         handlers.onPulse(msg.event, msg.tape)
         handlers.onScheduleLoad()
+        if (msg.event === 'dock_updated') {
+          handlers.onDockEvent?.()
+        }
       }
     } catch {
       handlers.onScheduleLoad()
     }
   }
-  es.onerror = () => handlers.onLiveChange(false)
+  es.onerror = () => {
+    hadDisconnect = true
+    handlers.onLiveChange(false)
+  }
   return es
 }
 
@@ -124,6 +139,7 @@ export function buildAppCommands(ctx: {
   setTab: (t: NavTab) => void
   openAbout: () => void
   openDock: () => void
+  openIngest: () => void
   openCapsulePicker: () => void
   openMemoryRepo: (repo: string) => void
   runQuickRecall: () => void
@@ -142,6 +158,7 @@ export function buildAppCommands(ctx: {
     { id: 'settings', label: 'Go to Settings', hint: 'Policies · Hubs · System', run: () => ctx.setTab('settings') },
     { id: 'about', label: 'About Nektar', hint: 'Settings · System', run: ctx.openAbout },
     { id: 'dock', label: 'Dock AI agent (Claude / Cursor / Proxy / MCP)', hint: 'Agents', run: ctx.openDock },
+    { id: 'ingest', label: 'Ingest files, URL, folder, or watch Git repo…', hint: 'Universal Ingest + AST', run: ctx.openIngest },
     { id: 'inspect-nkt', label: 'Open / verify .nkt capsule…', hint: 'Offline Script VM', run: ctx.openCapsulePicker },
     ...(s?.repos ?? []).map((r) => ({
       id: `repo:${r.repo}`,

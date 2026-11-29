@@ -279,12 +279,26 @@ type WaitRow = {
   nextAt: number
 }
 
-type RestateRuntime = {
+type WorkflowRuntime = {
   executor: string
   adminUrl: string | null
   pending: WaitRow[]
   nextAt: number | null
   journal: Array<{ op: string; at: number; to: string; cause: string }>
+}
+
+export type StandingOrderSummary = {
+  orderId: string
+  invocationId?: string
+  status: string
+  domains: string[]
+  query?: string
+  ontologyId?: string
+  maxSats: number
+  minGrade?: string
+  pricingMode?: string
+  targetShard?: string
+  agentId?: string
 }
 
 export type ListedShard = {
@@ -503,7 +517,7 @@ type SleepCycleState = {
   lastError?: string
 }
 
-type DistillState = {
+export type DistillState = {
   distilledCount: number
   quarantinedCount: number
   quarantined: DistillQuarantine[]
@@ -524,11 +538,116 @@ type MicroEarnerState = {
   lastError?: string
 }
 
+type WatchdogStatus = {
+  ok: boolean
+  spendPaused: boolean
+  pausedReason?: string
+  clockStatus: string
+  clockOffsetMs: number
+  clockCheckedAt?: number
+  clockServer?: string
+  clockError?: string
+  spendBreakerState: string
+  slashEventsWindow: number
+  consecutiveSpendErrors: number
+  isolatedPeers?: string[]
+  lastTrippedAt?: number
+  lastTripReason?: string
+}
+
+type BackupStatus = {
+  configured: boolean
+  target?: string
+  intervalSec?: number
+  keep?: number
+  lastBackupAt?: number
+  lastArchive?: string
+  lastLocation?: string
+  lastSizeBytes?: number
+  lastSha256?: string
+  lastError?: string
+  totalBackups: number
+  walletMode?: string
+  identityBackupHint?: string
+}
+
+type EmbeddedHubState = {
+  role: 'spine' | 'leaf' | string
+  preset?: string
+  payeeIdentityKey?: string
+  fees?: {
+    submitWantSats?: number
+    submitOfferSats?: number
+    bboxSendSats?: number
+    egressSatsPer100Events?: number
+    egressMinTopupSats?: number
+  }
+  earnings?: {
+    totalEarnedSats: number
+    earned24hSats: number
+    minedEarnedSats: number
+    unminedFastSats: number
+    totalPayments: number
+    totalEgressDelivered: number
+    activeCreditAccounts: number
+  }
+}
+
+type WithholdingWarning = {
+  host: string
+  missingPub: string
+}
+
+export type XRayEvent = {
+  id: string
+  at: number
+  agent: string
+  action: 'recall' | 'remember' | 'ground' | 'proxy' | 'ingest' | 'watch' | string
+  shard: string
+  count: number
+  tokensSaved: number
+  latencyMs: number
+  summary?: string
+}
+
+export type ShardHandoff = {
+  shard: string
+  writtenBy?: string
+  recalledBy?: string[]
+  recallCount: number
+  tokensSaved: number
+}
+
+export type ClaimableMatch = {
+  id: string
+  kind: 'bounty' | 'want' | string
+  bountyId?: string
+  domain: string
+  question: string
+  rewardSats: number
+  matchShard: string
+  matchSeq: number
+  rawPreview: string
+  scrubbedPreview: string
+  redactions: number
+  verdict: 'clean' | 'redacted' | string
+}
+
+export type WatchedRepoInfo = {
+  repoId: string
+  rootPath: string
+  shard: string
+  headCommit: string
+  lastIndexedAt: number
+  autoWatch: boolean
+}
+
 export type State = {
   network: string
   model: string
   pub: string
   uptimeSec: number
+  hub?: EmbeddedHubState | null
   loop: { steps: { name: string; done: boolean }[]; done: number; frontier: string; next: string }
   treasury: {
     address?: string | null
@@ -542,6 +661,12 @@ export type State = {
     dailySpent?: number
     dailyCapSats?: number
     perDealCapSats?: number
+    spendGuard?: {
+      spentToday: number
+      maxPerDay: number
+      maxFee: number
+      txCount: number
+    } | null
     vault?: {
       txid: string
       sats: number
@@ -572,6 +697,10 @@ export type State = {
     cacheDir?: string
   }
   repos?: RepoSummary[]
+  watchedRepos?: WatchedRepoInfo[]
+  xray?: XRayEvent[]
+  handoffs?: Record<string, ShardHandoff>
+  claimable?: ClaimableMatch[]
   feed?: FeedFragment[]
   ai?: AIStatus | null
   market: ListedShard[]
@@ -581,6 +710,16 @@ export type State = {
   reputation?: ReputationState
   distill?: DistillState
   microEarner?: MicroEarnerState
+  autonomy?: {
+    killSwitch?: boolean
+    watchdog?: WatchdogStatus
+    backup?: BackupStatus
+    subscriptions?: {
+      activeCount?: number
+      totalRenewed?: number
+      totalSlashed?: number
+    }
+  }
   net: {
     hosts: Host[]
     seeds: string[]
@@ -601,12 +740,14 @@ export type State = {
       bboxWakes: number
     } | null
     unmatchedWants?: UnmatchedWant[]
+    withholdings?: WithholdingWarning[]
   }
   automation: {
     pending: PendingApproval[]
+    standingOrders?: StandingOrderSummary[]
     ops: AutomationOp[]
     deals?: DealFeedEntry[]
-    rt: RestateRuntime
+    rt: WorkflowRuntime
   } | null
   share: { enabled: boolean; url: string }
   settings: {

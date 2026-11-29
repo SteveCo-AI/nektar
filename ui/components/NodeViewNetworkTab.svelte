@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { State } from '../lib/types'
   import { operatorFetch } from '../lib/api'
-  import { shortHost } from '../lib/format'
+  import { fmtSats, shortHash, shortHost } from '../lib/format'
   import HubTab from './HubTab.svelte'
 
   interface Props {
@@ -38,6 +38,37 @@
 </script>
 
 <div class="pad">
+  {#if s.hub}
+    <div class="glbl">Embedded Hub (This Node)</div>
+    <div class="group">
+      <div class="grow">
+        <span class="dot ok"></span>
+        <div class="gcol">
+          <b>{s.hub.role === 'spine' ? 'Spine Hub' : 'Leaf Hub'} · {s.hub.preset || 'free'}</b>
+          <small>
+            +{fmtSats(s.hub.earnings?.earned24hSats ?? 0)} sats (24h) · +{fmtSats(s.hub.earnings?.totalEarnedSats ?? 0)} sats total · {s.hub.earnings?.totalPayments ?? 0} metered payments
+          </small>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if (s.net.withholdings?.length ?? 0) > 0}
+    <div class="glbl">Quorum Withholding Warnings</div>
+    <div class="group">
+      {#each s.net.withholdings ?? [] as w}
+        <div class="grow">
+          <span class="dot bad"></span>
+          <div class="gcol">
+            <b>{shortHost(w.host)}</b>
+            <small>Omitted peer {shortHash(w.missingPub, 10, 6)} observed on sibling hub</small>
+          </div>
+          <button class="rev" onclick={() => leaveHost(w.host)}>Disconnect</button>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
   <div class="glbl">Connected Hubs</div>
   <div class="group">
     {#each s.net.hosts as h}

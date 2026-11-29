@@ -292,14 +292,23 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		net = envOr("NEKTAR_NETWORK", "testnet")
 	}
 	dir := dataDirOverride
+	isEphemeral := os.Getenv("NEKTAR_EPHEMERAL") == "1"
 	if dir == "" {
-		dir = defaultDataDirForNetwork(net)
+		if isEphemeral {
+			tmpDir, tmpErr := os.MkdirTemp("", "nektar-ephemeral-*")
+			if tmpErr != nil {
+				return nil, tmpErr
+			}
+			dir = tmpDir
+		} else {
+			dir = defaultDataDirForNetwork(net)
+		}
 	}
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, err
 	}
 	dbPath := filepath.Join(dir, "nektar.sqlite")
-	if os.Getenv("NEKTAR_EPHEMERAL") == "1" || (net == "memory" && dataDirOverride == "" && os.Getenv("NEKTAR_DATA_DIR") == "") {
+	if isEphemeral || (net == "memory" && dataDirOverride == "" && os.Getenv("NEKTAR_DATA_DIR") == "") {
 		dbPath = ":memory:"
 	}
 	releaseLock := func() {}

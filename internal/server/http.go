@@ -65,6 +65,7 @@ type cachedReceiptVerdict struct {
 type stateCacheKey struct {
 	baseURL string
 	busSeq  int64
+	dashGen int64
 	hasWF   bool
 }
 
@@ -119,6 +120,7 @@ type App struct {
 
 	ttfvMs      atomic.Int64
 	verifyViews atomic.Int64
+	dashGen     atomic.Int64
 
 	stopCh    chan struct{}
 	closeOnce sync.Once
@@ -155,7 +157,16 @@ func (a *App) attachMemoryEventBridge(mem *memory.Service) {
 		return
 	}
 	a.goBackground(func(bCtx context.Context) {
-		sub := bus.Subscribe([]string{"shard:*", "deal:*"}, 64)
+		sub := bus.Subscribe([]string{
+			"shard:*",
+			"deal:*",
+			"hub:*",
+			"fabric:*",
+			"chain:*",
+			"anchor:*",
+			"wallet:*",
+			"system:*",
+		}, 64)
 		defer sub.Close()
 		for {
 			select {
@@ -348,6 +359,7 @@ func (a *App) BroadcastDashboardEvent(kind string) {
 
 // BroadcastDashboardPayload pushes a typed live SSE frame (with optional market tape event) to dashboard subscribers.
 func (a *App) BroadcastDashboardPayload(kind string, tape *market.MarketTapeEvent) {
+	a.dashGen.Add(1)
 	a.evMu.Lock()
 	if len(a.evSubs) == 0 {
 		a.evMu.Unlock()

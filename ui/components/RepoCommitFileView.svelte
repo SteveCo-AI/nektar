@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { BlameLine, RepoBlob, RepoTreeEntry } from '../lib/types'
-  import { postJSON } from '../lib/api'
+  import { operatorJSON, postJSON } from '../lib/api'
   import { decodeInline, fmtBytes, prettyText, shortSha } from './RepoCommitUtils'
 
   interface Props {
@@ -134,6 +134,39 @@
       blameLoading = false
     }
   }
+
+  function modelAccentColor(modelId?: string): string {
+    if (!modelId) return '#5c554e'
+    const m = modelId.toLowerCase()
+    if (m.includes('claude') || m.includes('anthropic')) return '#f7991b'
+    if (m.includes('gpt') || m.includes('o1') || m.includes('o3') || m.includes('codex') || m.includes('openai')) return '#4cc26b'
+    if (m.includes('gemini') || m.includes('antigravity')) return '#63b3ed'
+    if (m.includes('cursor') || m.includes('deepseek') || m.includes('llama')) return '#b794f4'
+    return '#a89f96'
+  }
+
+  async function revertBlameCommit(commitHash: string) {
+    if (!repo || pinnedRef || busy) return
+    busy = true
+    try {
+      const r = await operatorJSON(
+        'POST',
+        `/v1/repos/${encodeURIComponent(repo)}/revert`,
+        { branch: activeBranch, commit: commitHash, autoAnchor: true },
+        `Revert commit ${shortSha(commitHash, 7)}`
+      )
+      if (!r) return
+      if (!r.ok) {
+        onToast(r.data.error ?? `Revert failed (${r.status})`, true)
+        return
+      }
+      onToast(`Reverted ${shortSha(commitHash, 7)} ✓`)
+      blameOpen = false
+      await onFileSaved(selectedFile.path)
+    } finally {
+      busy = false
+    }
+  }
 </script>
 
 <div class="file-view">
@@ -199,22 +232,35 @@
     {:else}
       <div class="blame-table">
         {#each blameLines as bl (bl.lineNo)}
+          {@const accent = modelAccentColor(bl.modelId)}
           <div class="bl-row">
             <button
               class="bl-gutter"
+              style={`border-left: 2.5px solid ${accent}`}
               onclick={() => onCopy('line provenance', `${bl.commitHash}${bl.anchorTxid ? ` · ${bl.anchorTxid}:0` : ''}`)}
-              title={`Commit ${bl.commitHash}${bl.modelId ? ` · ${bl.modelId}` : ''}${bl.anchorTxid ? ` · UTXO ${bl.anchorTxid}:0` : ''}`}
+              title={`Commit ${bl.commitHash}${bl.modelId ? ` · Declared model: ${bl.modelId} (not zkML-proven)` : ''}${bl.anchorTxid ? ` · UTXO ${bl.anchorTxid}:0` : ''}`}
             >
               <span class="bl-sha">{shortSha(bl.commitHash, 7)}</span>
               {#if bl.anchorTxid}
                 <span class="bl-utxo">●</span>
               {/if}
               {#if bl.modelId}
-                <span class="bl-mod">{bl.modelId.slice(0, 10)}</span>
+                <span class="bl-mod" style={`color: ${accent}`}>{bl.modelId.slice(0, 10)}</span>
               {/if}
             </button>
             <span class="bl-no">{bl.lineNo}</span>
             <span class="bl-txt">{bl.text}</span>
+            {#if !pinnedRef}
+              <button
+                type="button"
+                class="bl-rev"
+                disabled={busy}
+                onclick={() => void revertBlameCommit(bl.commitHash)}
+                title={`Revert commit ${shortSha(bl.commitHash, 7)}`}
+              >
+                ↺
+              </button>
+            {/if}
           </div>
         {/each}
       </div>
@@ -422,6 +468,22 @@
     color: #ded8d0;
     white-space: pre-wrap;
     word-break: break-word;
+  }
+  .bl-rev {
+    opacity: 0;
+    background: transparent;
+    border: 0;
+    color: #9e968d;
+    padding: 0 7px;
+    font-size: 11px;
+    cursor: pointer;
+    transition: opacity 0.12s, color 0.12s;
+  }
+  .bl-row:hover .bl-rev {
+    opacity: 1;
+  }
+  .bl-rev:hover {
+    color: #f7991b;
   }
 
   .muted {

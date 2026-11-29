@@ -350,6 +350,26 @@ func (a *App) checkBrowserMutationCSRF(w http.ResponseWriter, r *http.Request) b
 	return true
 }
 
+// withSecurityHeaders attaches baseline HTTP security headers to every response.
+// HSTS is emitted when the request arrives over HTTPS (direct TLS, trusted X-Forwarded-Proto,
+// or configured https:// PublicURL), and CSP is skipped on transparent LLM proxy passthrough routes.
+func (a *App) withSecurityHeaders(next http.Handler) http.Handler {
+	const defaultCSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		h.Set("X-Frame-Options", "SAMEORIGIN")
+		if !strings.HasPrefix(r.URL.Path, "/v1/proxy/") {
+			h.Set("Content-Security-Policy", defaultCSP)
+		}
+		if isHTTPSRequest(r, a.cfg.PublicURL) {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // withBrowserOriginGuard blocks DNS-rebinding Host headers on loopback listeners,
 // rejects cross-site browser CSRF requests on mutation routes, and requires application/json
 // for browser-originated JSON API mutations.

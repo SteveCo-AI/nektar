@@ -123,6 +123,9 @@ func schedulePostBootSync(ctx, bgCtx context.Context, rt *runtimeBundle, isTxSet
 			if obRep, oErr := market.ReconcileObligations(bgCtx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr == nil && obRep.Checked > 0 {
 				log.Printf("reconciled %d surviving commercial obligation(s): fulfilled=%d overdue=%d refundClaimable=%d open=%d",
 					obRep.Checked, obRep.Fulfilled, obRep.MarkedOverdue, obRep.RefundClaimable, obRep.StillOpen)
+				if bus := rt.mem.EventBus(); bus != nil {
+					bus.Publish("system:reconcile", "reconciled", obRep.Checked)
+				}
 			}
 		})
 	}
@@ -132,6 +135,9 @@ func schedulePostBootSync(ctx, bgCtx context.Context, rt *runtimeBundle, isTxSet
 			defer syncCancel()
 			if rep, sErr := rt.mem.Chain().SyncFull(syncCtx); sErr == nil && (rep.AddedOutputs > 0 || rep.ProvedTxs > 0) {
 				log.Printf("synced %s wallet: +%d UTXO(s), %d proved (balance=%d sats)", rt.mem.Chain().Network(), rep.AddedOutputs, rep.ProvedTxs, rt.mem.Chain().BalanceSats()) //nolint:contextcheck // chain.Port.BalanceSats has no context parameter
+				if bus := rt.mem.EventBus(); bus != nil {
+					bus.Publish("wallet:sync", "wallet_sync", rep.AddedOutputs)
+				}
 			}
 		})
 	}
@@ -223,6 +229,9 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 				if stats, wErr := rt.mem.WatchWorkspace(iCtx, dir); wErr == nil && stats != nil && stats.SymbolsIndexed > 0 {
 					log.Printf("auto-indexed workspace %s -> shard %s (%d files, %d symbols, %dms)",
 						stats.RootPath, stats.Shard, stats.FilesIndexed, stats.SymbolsIndexed, stats.ElapsedMs)
+					if a := appRef.Load(); a != nil {
+						a.BroadcastDashboardEvent("code_indexed")
+					}
 				}
 			}(cwd)
 		}

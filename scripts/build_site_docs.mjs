@@ -252,6 +252,7 @@ function renderSidebar(active) {
 }
 
 function renderPage(m) {
+  const canonical = m.slug === 'index' ? 'https://nektar.run/docs/' : `https://nektar.run/docs/${m.slug}.html`
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -259,7 +260,18 @@ function renderPage(m) {
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>${m.title} — NEKTAR Manuals</title>
   <meta name="description" content="${m.desc}" />
+  <meta name="theme-color" content="#f7991b" />
+  <meta property="og:type" content="article" />
+  <meta property="og:site_name" content="NEKTAR" />
+  <meta property="og:url" content="${canonical}" />
+  <meta property="og:title" content="${m.title} — NEKTAR Manuals" />
+  <meta property="og:description" content="${m.desc}" />
+  <meta property="og:image" content="https://nektar.run/og-card.jpg?v=2" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="canonical" href="${canonical}" />
   <link rel="icon" type="image/svg+xml" href="../logo.svg" />
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
   <style>${CSS}</style>
 </head>
 <body>
@@ -302,4 +314,4 @@ fs.mkdirSync(DOCS_OUT, { recursive: true })
 for (const m of MANUALS) {
   fs.writeFileSync(path.join(DOCS_OUT, `${m.slug}.html`), renderPage(m), 'utf8')
 }
-console.log(`Built ${MANUALS.length} lean instruction manuals into ${path.relative(ROOT, DOCS_OUT)}`)
+process.stdout.write(`Built ${MANUALS.length} lean instruction manuals into ${path.relative(ROOT, DOCS_OUT)}\n`)

@@ -124,6 +124,7 @@ jobs:
               if [ -n "$WEBROOT" ] && [ "$WEBROOT" != "/opt/nektar/site" ]; then
                 mkdir -p "$WEBROOT"
                 cp -r /opt/nektar/site/. "$WEBROOT/"
+                rm -f "$WEBROOT/preflight.yml"
                 echo "Synced site/ -> $WEBROOT"
               else
                 echo "site/ ready at /opt/nektar/site (webroot=${WEBROOT:-same})"

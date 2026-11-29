@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { DealFeedEntry, DockClient, MarketTapeEvent, NavTab, PeerInfo, PulseSignal, Receipt, State } from '../lib/types'
+  import { operatorFetch } from '../lib/api'
   import MarketPulse from './MarketPulse.svelte'
   import CommodityTicker from './CommodityTicker.svelte'
   import MarketHomeTopBar from './MarketHomeTopBar.svelte'
@@ -93,13 +94,36 @@
 
   const q = $derived(searchQuery.trim().toLowerCase())
   const pendingApprovals = $derived(s.automation?.pending ?? [])
+  const killSwitchOn = $derived(Boolean(s.autonomy?.killSwitch))
+  const watchdogPaused = $derived(Boolean(s.autonomy?.watchdog?.spendPaused))
   const sellerPolicyReady = $derived(
     (s.settings?.policies ?? []).some((p) => p.active && !p.revokedAt && (p.policy?.roles ?? []).includes('seller'))
   )
 
+  const standingOrders = $derived(
+    (s.automation?.standingOrders ?? []).filter(
+      (so) => !q || `${(so.domains ?? []).join(' ')} ${so.query ?? ''}`.toLowerCase().includes(q)
+    )
+  )
   const bounties = $derived(
     (s.net.bounties ?? []).filter((b) => !q || `${b.domain} ${b.question}`.toLowerCase().includes(q))
   )
+
+  async function resumeSpendGuard() {
+    if (killSwitchOn) {
+      const r = await operatorFetch('POST', '/v1/automation/kill', { enabled: false }, 'Disengage autonomous kill switch')
+      if (r && r.ok) {
+        onToast('Autonomous trading resumed ✓')
+        await onRefresh()
+      }
+    } else if (watchdogPaused) {
+      const r = await operatorFetch('POST', '/v1/autonomy/reset', {}, 'Reset autonomy safety watchdog')
+      if (r && r.ok) {
+        onToast('Safety watchdog reset ✓')
+        await onRefresh()
+      }
+    }
+  }
   const demand = $derived(
     (s.net.unmatchedWants ?? []).filter((u) => !q || `${u.domain} ${u.query}`.toLowerCase().includes(q))
   )
@@ -140,6 +164,18 @@
     {onDecideApproval}
   />
 
+  {#if killSwitchOn || watchdogPaused}
+    <div class="guard-banner" role="alert">
+      <span>
+        <b>{killSwitchOn ? 'Kill switch engaged' : 'Safety watchdog paused spend'}:</b>
+        {killSwitchOn ? 'Autonomous buying & selling are paused.' : (s.autonomy?.watchdog?.pausedReason || 'Clock drift or spend breaker tripped.')}
+      </span>
+      <button class="guard-btn" onclick={() => void resumeSpendGuard()}>
+        {killSwitchOn ? 'Resume trading' : 'Reset watchdog'}
+      </button>
+    </div>
+  {/if}
+
   <QuickstartStrip
     {s}
     {dockedApps}
@@ -165,6 +201,7 @@
       bind:buyDomain
       bind:buyMaxSats
       bind:buyInputEl
+      {standingOrders}
       {bounties}
       {demand}
       {liveWants}
@@ -177,7 +214,7 @@
     <MarketHomeSellCol
       funded={s.treasury.funded}
       {sellerPolicyReady}
-      reputation={s.reputation}
+      claimable={s.claimable ?? []}
       bind:sellText
       bind:sellDomain
       bind:sellPrice
@@ -215,6 +252,32 @@
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     flex: 1;
   }
+
+  .guard-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    padding: 0.52rem 1.25rem;
+    background: rgb(229 83 75 / 11%);
+    border-bottom: 1px solid rgb(229 83 75 / 34%);
+    font-size: 0.78rem;
+    color: #ffd5d2;
+  }
+  .guard-banner b { color: #ff8e88; }
+  .guard-btn {
+    background: var(--surf);
+    color: var(--ink);
+    border: 1px solid rgb(229 83 75 / 45%);
+    border-radius: 999px;
+    padding: 0.22rem 0.72rem;
+    font: inherit;
+    font-size: 0.72rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .guard-btn:hover { border-color: var(--amber); color: var(--amber); }
 
   @media (max-width: 820px) {
     .dual-deck { grid-template-columns: 1fr; }

@@ -46,6 +46,13 @@
     if (network === 'testnet') return `https://test.whatsonchain.com/tx/${txid}`
     return ''
   }
+
+  function formatDescription(desc?: string, isOutgoing?: boolean): string {
+    if (!desc) return isOutgoing ? 'Sent BSV' : 'Received BSV'
+    const normalized = desc.replace(/\bAnchor shard\b/i, 'Anchor memory')
+    if (normalized === 'fuel fan-out') return 'Nektar · Fuel pool split (internal)'
+    return normalized
+  }
 </script>
 
 <div class="wallet-right">
@@ -68,7 +75,7 @@
     <div class="txrow">
       <div class="txico" class:out={a.isOutgoing}>{a.isOutgoing ? '↑' : '↓'}</div>
       <div class="txl">
-        <b>{a.description || (a.isOutgoing ? 'Sent BSV' : 'Received BSV')}</b>
+        <b>{formatDescription(a.description, a.isOutgoing)}</b>
         <span class="mut">
           {a.status || 'settled'}
           {#if tx}
@@ -85,7 +92,7 @@
       <p>No Nektar transactions yet</p>
       <small>
         {#if isDesktopCustody}
-          Anchor a memory shard or trade knowledge — transactions signed by BSV Desktop appear here live.
+          Anchor a memory or trade knowledge — transactions signed by BSV Desktop appear here live.
         {:else}
           Tap <b>Faucet</b> or <b>Receive</b> to fund automatic anchoring &amp; trades.
         {/if}

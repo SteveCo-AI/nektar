@@ -1,24 +1,26 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import type { State } from '../lib/types'
-  import { fmtSats, sparklinePath } from '../lib/format'
+  import type { PulseSignal, State } from '../lib/types'
+  import { fmtCompactSats, fmtSats, sparklinePath } from '../lib/format'
   import WalletViewBaskets from './WalletViewBaskets.svelte'
   import WalletViewSheets from './WalletViewSheets.svelte'
   import WalletViewActivity, { type WalletAction } from './WalletViewActivity.svelte'
 
   interface Props {
     s: State
+    pulse?: PulseSignal | null
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
     onConfirm: (title: string, detail: string) => Promise<boolean>
   }
 
-  let { s, onRefresh, onToast, onConfirm }: Props = $props()
+  let { s, pulse = null, onRefresh, onToast, onConfirm }: Props = $props()
 
   type Sheet = 'none' | 'receive' | 'send' | 'desktop'
   let sheet = $state<Sheet>('none')
   let busy = $state(false)
   let actions = $state<WalletAction[]>([])
+  let lastPulseSeq = 0
 
   const spark = $derived(sparklinePath(s.receipts.amounts, 320, 44))
   const isDesktopCustody = $derived((s.treasury.walletMode ?? 'embedded') === 'client')
@@ -43,6 +45,32 @@
 
   onMount(() => {
     void loadActions()
+  })
+
+  $effect(() => {
+    if (!pulse || pulse.seq === lastPulseSeq) return
+    lastPulseSeq = pulse.seq
+    const ev = pulse.event
+    if (
+      ev.startsWith('wallet_') ||
+      ev.startsWith('tool:') ||
+      ev === 'faucet' ||
+      ev === 'deal_settled' ||
+      ev === 'payment_pending' ||
+      ev === 'remember' ||
+      ev === 'fragment_committed' ||
+      ev === 'code_indexed' ||
+      ev === 'repo_import' ||
+      ev === 'repo_merge' ||
+      ev === 'receipt' ||
+      ev === 'anchor' ||
+      ev === 'anchor_settled' ||
+      ev === 'tx_mined' ||
+      ev === 'chain_reorg' ||
+      ev === 'reconciled'
+    ) {
+      void loadActions()
+    }
   })
 
   async function syncWallet() {
@@ -99,8 +127,19 @@
             Nektar only reads its own labeled actions &amp; covenant baskets over BRC-100.
           </div>
         {:else}
+          {#if s.network === 'memory'}
+            <div class="net-pill sim">
+              <span class="dot"></span>
+              <span>Simulated RAM Chain (memory · play sats)</span>
+            </div>
+          {:else if s.network === 'testnet'}
+            <div class="net-pill test">
+              <span class="dot"></span>
+              <span>BSV Testnet · test sats</span>
+            </div>
+          {/if}
           <div class="bal">{fmtSats(s.treasury.sats)}</div>
-          <div class="unit">satoshis {#if s.receipts.earned > 0}· <span class="ok">+{fmtSats(s.receipts.earned)} earned</span>{/if}</div>
+          <div class="unit">spendable satoshis {#if s.receipts.earned > 0}· <span class="ok">+{fmtSats(s.receipts.earned)} earned</span>{/if}</div>
         {/if}
 
         {#if spark.line}
@@ -136,6 +175,29 @@
             <span>{busy ? '…' : 'Sync'}</span>
           </button>
         </div>
+
+        {#if !isDesktopCustody}
+          <div class="pool-strip">
+            <span><b>{s.treasury.utxos}</b> UTXOs{#if (s.treasury.fuelUtxos ?? 0) > 0}{` (${s.treasury.fuelUtxos} fuel)`}{/if}{#if totalBasketItems > 0}{` + ${totalBasketItems} locked`}{/if}</span>
+            {#if (s.treasury.unprovenSats ?? 0) > 0}
+              <span>· <b>{fmtCompactSats(s.treasury.unprovenSats ?? 0)}s</b> pending SPV</span>
+            {:else if (s.treasury.confirmedSats ?? 0) > 0}
+              {#if (s.treasury.confirmedSats ?? 0) >= s.treasury.sats && s.treasury.sats > 0}
+                <span>· <b class="ok">100%</b> SPV confirmed</span>
+              {:else}
+                <span>· <b class="ok">{fmtCompactSats(s.treasury.confirmedSats ?? 0)}s</b> SPV confirmed</span>
+              {/if}
+            {/if}
+            {#if s.treasury.spendGuard && s.treasury.spendGuard.maxPerDay > 0}
+              <span>
+                · SpendGuard <b>{fmtCompactSats(s.treasury.spendGuard.spentToday)}/{fmtCompactSats(s.treasury.spendGuard.maxPerDay)}s</b>
+              </span>
+            {/if}
+            {#if s.treasury.feeRateSatPerKB}
+              <span>· {s.treasury.feeRateSatPerKB} sat/KB</span>
+            {/if}
+          </div>
+        {/if}
       </section>
 
       <WalletViewBaskets {baskets} />
@@ -217,8 +279,35 @@
     background: rgb(76 194 107 / 12%); border: 1px solid rgb(76 194 107 / 32%);
   }
   .custody-pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+  .net-pill {
+    display: inline-flex; align-items: center; gap: 0.45rem;
+    padding: 0.24rem 0.72rem; margin-bottom: 0.85rem; border-radius: 999px;
+    font-size: 0.71rem; font-weight: 700;
+  }
+  .net-pill .dot { width: 6.5px; height: 6.5px; border-radius: 50%; }
+  .net-pill.sim {
+    color: var(--amber); background: rgb(247 153 27 / 12%); border: 1px solid rgb(247 153 27 / 32%);
+  }
+  .net-pill.sim .dot { background: var(--amber); }
+  .net-pill.test {
+    color: #9ecbff; background: rgb(56 139 253 / 12%); border: 1px solid rgb(56 139 253 / 30%);
+  }
+  .net-pill.test .dot { background: #9ecbff; }
   .custody-note {
     margin: 0.75rem auto 0; max-width: 320px; font-size: 0.76rem; line-height: 1.45; color: var(--mut);
   }
   .custody-note b { color: var(--ink); }
+  .pool-strip {
+    margin-top: 1.15rem;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 0.38rem;
+    flex-wrap: wrap;
+    font-size: 0.73rem;
+    color: var(--mut2);
+    font-variant-numeric: tabular-nums;
+  }
+  .pool-strip b { color: var(--mut); font-weight: 700; }
+  .pool-strip b.ok { color: var(--ok); }
 </style>

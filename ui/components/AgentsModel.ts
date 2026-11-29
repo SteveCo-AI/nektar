@@ -24,9 +24,9 @@ export interface HiveTopic {
 }
 
 export type VaultRow =
-  | { id: string; kind: 'memory'; sortAt: number; dot: 'ok' | 'muted'; text: string; topic: string; sats?: string; satsTone?: 'ok' | 'amber'; time: string; raw: FeedFragment }
-  | { id: string; kind: 'receipt'; sortAt: number; dot: 'ok' | 'warn' | 'bad'; text: string; topic: string; sats?: string; satsTone?: 'ok' | 'amber'; time: string; raw: Receipt }
-  | { id: string; kind: 'deal'; sortAt: number; dot: 'ok' | 'warn' | 'bad'; text: string; topic: string; sats?: string; satsTone?: 'ok' | 'amber'; time: string; raw: DealFeedEntry }
+  | { id: string; kind: 'memory'; shardName: string; sortAt: number; dot: 'ok' | 'warn' | 'muted'; text: string; topic: string; sats?: string; satsTone?: 'ok' | 'amber'; time: string; raw: FeedFragment }
+  | { id: string; kind: 'receipt'; shardName: string; sortAt: number; dot: 'ok' | 'warn' | 'bad'; text: string; topic: string; sats?: string; satsTone?: 'ok' | 'amber'; time: string; raw: Receipt }
+  | { id: string; kind: 'deal'; shardName: string; sortAt: number; dot: 'ok' | 'warn' | 'bad'; text: string; topic: string; sats?: string; satsTone?: 'ok' | 'amber'; time: string; raw: DealFeedEntry }
 
 export interface AgentsFinancials {
   balanceSats: number
@@ -76,6 +76,23 @@ export function deriveHiveTopics(s: State): HiveTopic[] {
       earned: m.earned
     })
   }
+  for (const r of s.repos ?? []) {
+    const repoCount = Math.max(r.fragmentCount || 0, r.commitCount || 0, r.fileCount || 0, 1)
+    const existing = map.get(r.repo)
+    if (existing) {
+      existing.count = Math.max(existing.count, repoCount)
+    } else {
+      map.set(r.repo, {
+        shard: r.repo,
+        label: prettyTopic(r.repo),
+        count: repoCount,
+        listed: false,
+        active: false,
+        price: '',
+        earned: 0
+      })
+    }
+  }
   const counts = new Map<string, number>()
   for (const f of s.feed ?? []) {
     counts.set(f.shard, (counts.get(f.shard) ?? 0) + 1)
@@ -93,7 +110,7 @@ export function deriveHiveTopics(s: State): HiveTopic[] {
   }
   for (const [sh, cnt] of counts) {
     const g = map.get(sh)
-    if (g && !g.listed) g.count = cnt
+    if (g && !g.listed) g.count = Math.max(g.count, cnt)
   }
   return Array.from(map.values()).sort((a, b) => {
     if (a.listed !== b.listed) return a.listed ? -1 : 1
@@ -192,8 +209,8 @@ export function buildTopicStageBars(
   })
 }
 
-export function buildStageFooterStats(fin: AgentsFinancials): StageStatItem[] {
-  return [
+export function buildStageFooterStats(fin: AgentsFinancials, tokensSaved = 0): StageStatItem[] {
+  const items: StageStatItem[] = [
     { label: 'EARNED', value: `+${fmtCompactSats(fin.totalEarned)}s`, color: '#4cc26b' },
     { label: 'SPENT', value: `-${fmtCompactSats(fin.totalSpent)}s`, color: '#f7991b' },
     {
@@ -202,6 +219,11 @@ export function buildStageFooterStats(fin: AgentsFinancials): StageStatItem[] {
       color: fin.netSats > 0 ? '#4cc26b' : fin.netSats < 0 ? '#e5534b' : '#f1ede9'
     }
   ]
+  if (tokensSaved > 0) {
+    const tokStr = tokensSaved >= 1000 ? `${(tokensSaved / 1000).toFixed(1)}k` : `${tokensSaved}`
+    items.push({ label: 'SAVED', value: `${tokStr}t`, color: '#4cc26b' })
+  }
+  return items
 }
 
 export function deriveVaultRows(s: State, selectedTopic: string, searchQuery: string): VaultRow[] {
@@ -211,8 +233,9 @@ export function deriveVaultRows(s: State, selectedTopic: string, searchQuery: st
     out.push({
       id: `m:${m.shard}:${m.seq}`,
       kind: 'memory',
+      shardName: m.shard,
       sortAt: (m.createdAt || 0) * 1000,
-      dot: m.batchN >= 0 ? 'ok' : 'muted',
+      dot: m.settled ? 'ok' : m.batchN >= 0 ? 'warn' : 'muted',
       text: m.text,
       topic: prettyTopic(m.shard),
       time: agoUnix(m.createdAt),
@@ -225,6 +248,7 @@ export function deriveVaultRows(s: State, selectedTopic: string, searchQuery: st
     out.push({
       id: `r:${r.seq}:${r.at ?? 0}`,
       kind: 'receipt',
+      shardName: r.shards[0] ?? '',
       sortAt: r.at ?? 0,
       dot: verdict === 'green' ? 'ok' : verdict === 'red' ? 'bad' : 'warn',
       text: r.answer || 'Verified answer',
@@ -241,6 +265,7 @@ export function deriveVaultRows(s: State, selectedTopic: string, searchQuery: st
     out.push({
       id: `d:${d.op}:${d.at}`,
       kind: 'deal',
+      shardName: d.shard ?? '',
       sortAt: d.at ?? 0,
       dot: d.to === 'settled' ? 'ok' : d.to === 'failed' ? 'bad' : 'warn',
       text: d.deliveredText || d.cause,

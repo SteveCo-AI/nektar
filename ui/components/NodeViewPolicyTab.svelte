@@ -76,8 +76,33 @@
   let showRules = $state(false)
   let busy = $state(false)
   let distillBusy = $state(false)
+  let killBusy = $state(false)
 
   const activePolicies = $derived(s.settings.policies.filter((p) => !p.revokedAt))
+  const killSwitchOn = $derived(Boolean(s.autonomy?.killSwitch))
+
+  async function toggleKillSwitch() {
+    const next = !killSwitchOn
+    if (next) {
+      const ok = await onConfirm('Engage Kill Switch', 'Immediately halt all autonomous buying and selling on this node?')
+      if (!ok) return
+    }
+    killBusy = true
+    try {
+      const r = await operatorFetch(
+        'POST',
+        '/v1/automation/kill',
+        { enabled: next },
+        next ? 'Engage emergency kill switch' : 'Disengage kill switch'
+      )
+      if (r && r.ok) {
+        onToast(next ? 'Kill switch engaged — autonomous spend paused' : 'Kill switch cleared — trading resumed ✓')
+        await onRefresh()
+      }
+    } finally {
+      killBusy = false
+    }
+  }
 
   function applyTier(t: Tier) {
     selectedTier = t
@@ -277,6 +302,16 @@
         {/each}
       {/if}
     {/if}
+
+    <div class="grow">
+      <div class="gcol">
+        <b>Emergency kill switch</b>
+        <small>{killSwitchOn ? 'Autonomous buying & selling are halted' : 'Halts all autonomous deals immediately'}</small>
+      </div>
+      <button class="rp" class:kill-on={killSwitchOn} onclick={toggleKillSwitch} disabled={killBusy}>
+        {killBusy ? '…' : killSwitchOn ? 'Resume trading' : 'Pause all'}
+      </button>
+    </div>
   </div>
 </div>
 
@@ -319,6 +354,7 @@
     border-radius: 999px; padding: 0.26rem 0.7rem; font: inherit; font-size: 0.76rem; font-weight: 700; cursor: pointer;
   }
   .rp.on { border-color: var(--amber); color: var(--amber); background: rgb(247 153 27 / 10%); }
+  .rp.kill-on { border-color: rgb(229 83 75 / 55%); color: #ff8e88; background: rgb(229 83 75 / 12%); }
   .num-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.6rem; }
   @media (max-width: 560px) {
     .num-grid { grid-template-columns: 1fr; }

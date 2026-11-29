@@ -69,7 +69,7 @@ type AssetBasketSummary struct {
 }
 
 var basketDisplayInfo = map[string][2]string{
-	nwallet.BasketAnchors:  {"Memory Anchors", "Live Rúnar NektarAnchor shard singletons"},
+	nwallet.BasketAnchors:  {"Memory Anchors", "Live Rúnar NektarAnchor memory singletons"},
 	nwallet.BasketVaults:   {"Vaults & Bonds", "On-chain NektarAgentVault & CheckpointBond covenants"},
 	nwallet.BasketEscrows:  {"Active Escrows", "In-flight DisclosureSale market escrows"},
 	nwallet.BasketCarriers: {"Carrier Slots", "PushDrop overlay announcement slots"},

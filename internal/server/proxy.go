@@ -519,6 +519,20 @@ func (a *App) postProxyTurn(parentCtx context.Context, turn proxyTurnMeta) {
 		}); rErr != nil {
 			log.Printf("server proxy: record economics event: %v", rErr)
 		}
+		if turn.memoryHits > 0 && a.toolbox != nil && a.toolbox.xray != nil {
+			ag := "OpenAI Proxy"
+			if turn.provider == "anthropic" {
+				ag = "Anthropic Proxy"
+			}
+			a.toolbox.xray.Record(a.mem.EventBus(), XRayEvent{
+				Agent:       ag,
+				Action:      "proxy",
+				Shard:       firstNonEmpty(turn.shard, "welcome"),
+				Count:       turn.memoryHits,
+				TokensSaved: saved,
+				Summary:     shortStr(strings.TrimSpace(turn.userPrompt), 64),
+			})
+		}
 	}
 	if assistantText == "" {
 		return

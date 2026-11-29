@@ -130,7 +130,7 @@
 
   {#if bundle}
     <div class="hblock">
-      <div class="hhead"><b>Option 1 — Docker 1-command via CLI (auto-TLS + Restate + live health &amp; QR)</b><button onclick={() => copy('cli', bundle!.cliCommand)}>{copied === 'cli' ? '✓ copied' : 'copy'}</button></div>
+      <div class="hhead"><b>Option 1 — Docker 1-command via CLI (auto-TLS + embedded SQLite workflows + live health &amp; QR)</b><button onclick={() => copy('cli', bundle!.cliCommand)}>{copied === 'cli' ? '✓ copied' : 'copy'}</button></div>
       <pre>{bundle.cliCommand}</pre>
     </div>
 

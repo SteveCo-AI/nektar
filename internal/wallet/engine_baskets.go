@@ -148,8 +148,8 @@ func (e *Engine) absorbFundingChunk(ctx context.Context, chunk []*entity.Output)
 	acceptDelayed := false
 	// Internal self-move from static FundAddress into default basket: external spend is 0 (fee-only).
 	_, err = e.runExplicitSignAction(ctx, sdkwallet.CreateActionArgs{
-		Description: "absorb funding deposits into default basket",
-		Labels:      []string{"nektar", "absorb"},
+		Description: FormatActionDescription("Absorb funding deposits", "into default basket"),
+		Labels:      NormalizeActionLabels("absorb"),
 		InputBEEF:   inputBeefBytes,
 		Inputs:      inputs,
 		Outputs:     nil, // 100% net value returns to go-wallet-toolbox's native BRC-29 "default" change basket!

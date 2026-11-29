@@ -211,3 +211,27 @@ jobs:
           cache-to: type=gha,mode=max
       - name: smoke — binary executes cleanly
         run: docker run --rm nektar:ci version
+
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: install pinned Preflight CLI (v1.1.1) and govulncheck
+        run: |
+          go install github.com/preflightsh/preflight@v1.1.1
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+      - name: Preflight scan — static website (site/)
+        run: preflight scan site --ci --format human --verbose
+      - name: Preflight scan — embedded dashboard (ui/)
+        run: preflight scan ui --ci --format human --verbose
+      - name: Preflight scan — Go repository root
+        run: preflight scan . --ci --format human --verbose --skip vulnerability

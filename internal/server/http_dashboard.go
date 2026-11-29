@@ -26,7 +26,12 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 	if a.mem != nil && a.mem.EventBus() != nil {
 		busSeq = a.mem.EventBus().Seq()
 	}
-	sKey := stateCacheKey{baseURL: baseURL, busSeq: busSeq, hasWF: a.workflowClient() != nil}
+	sKey := stateCacheKey{
+		baseURL: baseURL,
+		busSeq:  busSeq,
+		dashGen: a.dashGen.Load(),
+		hasWF:   a.workflowClient() != nil,
+	}
 	if cached, ok := a.stateCache.Get(sKey); ok {
 		return cached
 	}
@@ -101,42 +106,22 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 		"ticker":      a.BuildCommodityTicker(ctx, TickerFilter{}),
 		"marketTape":  autoSec.marketTape,
 		"net": map[string]any{
-			"hosts":          netSec.hostRows,
-			"seeds":          discovery.DefaultSeedHosts(a.mem.Chain().Network()),
-			"slots":          map[string]int{"peers": len(netSec.peers), "bounties": len(netSec.bounties), "listings": len(listings)},
-			"boot":           "dir-v1",
-			"push":           pushURL,
-			"peers":          netSec.peers,
-			"bounties":       netSec.bounties,
-			"liquidity":      netSec.liquidity,
-			"unmatchedWants": netSec.unmatchedWants,
-			"withholdings":   netSec.withholdings,
+			"hosts": netSec.hostRows, "seeds": discovery.DefaultSeedHosts(a.mem.Chain().Network()),
+			"slots": map[string]int{"peers": len(netSec.peers), "bounties": len(netSec.bounties), "listings": len(listings)},
+			"boot": "dir-v1", "push": pushURL, "peers": netSec.peers, "bounties": netSec.bounties,
+			"liquidity": netSec.liquidity, "unmatchedWants": netSec.unmatchedWants, "withholdings": netSec.withholdings,
 		},
 		"automation": map[string]any{
-			"pending": autoSec.pendingRows,
-			"ops":     autoSec.ops,
-			"deals":   autoSec.dealFeed,
-			"rt": map[string]any{
-				"executor": autoSec.rtExecutor,
-				"adminUrl": adminURL,
-				"pending":  autoSec.rtPending,
-				"nextAt":   autoSec.rtNextAt,
-				"journal":  autoSec.rtJournal,
-			},
+			"pending": autoSec.pendingRows, "standingOrders": autoSec.standingOrders, "ops": autoSec.ops, "deals": autoSec.dealFeed,
+			"rt": map[string]any{"executor": autoSec.rtExecutor, "adminUrl": adminURL, "pending": autoSec.rtPending, "nextAt": autoSec.rtNextAt, "journal": autoSec.rtJournal},
 		},
-		"share": map[string]any{
-			"enabled": true,
-			"url":     baseURL + "/card",
-		},
+		"share": map[string]any{"enabled": true, "url": baseURL + "/card"},
 		"settings": map[string]any{
 			"policies": polSec.policyRows,
-			"hosts": map[string]any{
-				"env":     netSec.envHosts,
-				"added":   netSec.addedHosts,
-				"blocked": netSec.blockedHosts,
-			},
+			"hosts":    map[string]any{"env": netSec.envHosts, "added": netSec.addedHosts, "blocked": netSec.blockedHosts},
 		},
 	}
+	a.attachRetentionHooks(ctx, out, netSec.bounties, netSec.unmatchedWants, listings)
 	a.stateCache.Set(sKey, out, 200*time.Millisecond)
 	return out
 }
@@ -169,6 +154,16 @@ func (a *App) buildDashboardTreasury(ctx context.Context, rcpSec dashboardReceip
 		basketLockedSats += b.TotalSats
 		basketItems += b.Count
 	}
+	var spendGuard map[string]any
+	if sg := a.mem.Chain().SpendGuard(); sg != nil {
+		spentToday, maxDay, maxFee, txCount := sg.Stats()
+		spendGuard = map[string]any{
+			"spentToday": spentToday,
+			"maxPerDay":  maxDay,
+			"maxFee":     maxFee,
+			"txCount":    txCount,
+		}
+	}
 	return map[string]any{
 		"address":          addr,
 		"identityPub":      a.mem.Chain().IdentityPubHex(),
@@ -181,6 +176,7 @@ func (a *App) buildDashboardTreasury(ctx context.Context, rcpSec dashboardReceip
 		"dailySpent":       dailySpent,
 		"dailyCapSats":     polSec.dailyCapSats,
 		"perDealCapSats":   polSec.perDealCapSats,
+		"spendGuard":       spendGuard,
 		"vault":            activeVault,
 		"utxos":            balBreakdown.SpendableCount,
 		"fuelUtxos":        balBreakdown.FuelCount,
@@ -260,9 +256,14 @@ func (a *App) buildDashboardHubState(cutoff24h int64) map[string]any {
 	}
 }
 
-// buildDashboardAutonomy exposes live Watchdog (NTP clock-skew + circuit breaker) and Grade S subscription supervision status.
+// buildDashboardAutonomy exposes live Watchdog (consensus BSV PoW MTP clock-skew + circuit breaker),
+// operator kill switch, BRC-42 encrypted backups, and Grade S subscription supervision status.
 func (a *App) buildDashboardAutonomy() map[string]any {
 	out := map[string]any{}
+	if a.mkt != nil && a.mkt.Policy() != nil {
+		kill, _, _, _, _, _, _ := a.mkt.Policy().Snapshot() //nolint:contextcheck // spendpolicy.Policy.Snapshot has no context parameter
+		out["killSwitch"] = kill
+	}
 	if a.watchdog != nil {
 		out["watchdog"] = a.watchdog.Status()
 	}

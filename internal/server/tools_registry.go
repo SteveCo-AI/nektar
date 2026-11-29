@@ -35,6 +35,7 @@ type Toolbox struct {
 	hubNode        *hub.Node
 	watchdog       *autonomy.Watchdog
 	backupMgr      *backup.Manager
+	xray           *XRayTracker
 	profile        string // "agent" (focused 10-tool default) | "operator" (all 18 tools)
 	httpClient     *http.Client
 	workflowMu      sync.RWMutex
@@ -58,6 +59,7 @@ func NewToolbox(mem *memory.Service, mkt *market.Engine, broker *market.Broker, 
 		broker:     broker,
 		disc:       disc,
 		hubNode:    hubNode,
+		xray:       newXRayTracker(),
 		profile:    strings.ToLower(strings.TrimSpace(profile)),
 		httpClient: core.SafeHTTPClientForNetwork(netName, 15*time.Second),
 	}

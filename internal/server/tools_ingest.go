@@ -102,6 +102,15 @@ func (tb *Toolbox) ExecIngest(ctx context.Context, in IngestToolInput) (any, err
 	if err != nil {
 		return nil, err
 	}
+	if !in.DryRun && res != nil && tb.xray != nil {
+		tb.xray.Record(tb.mem.EventBus(), XRayEvent{
+			Agent:   CallerLabelFromContext(ctx),
+			Action:  "ingest",
+			Shard:   res.Repo,
+			Count:   res.CreatedFragments,
+			Summary: fmt.Sprintf("%d files → %d chunks", res.CommittedFiles, res.CreatedFragments),
+		})
+	}
 	if in.DryRun || (!in.Sell && strings.TrimSpace(in.ExportPath) == "") {
 		return res, nil
 	}

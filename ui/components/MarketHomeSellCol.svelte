@@ -1,15 +1,14 @@
 <script lang="ts">
-  import type { ListedShard, MarketTapeEvent, PeerInfo, ReputationState } from '../lib/types'
+  import type { ClaimableMatch, ListedShard, MarketTapeEvent, PeerInfo } from '../lib/types'
   import { operatorFetch, postJSON } from '../lib/api'
   import { fmtSats } from '../lib/format'
-  import { findPeerRepVector } from '../lib/reputationHex'
-  import MiniHexRep from './MiniHexRep.svelte'
+  import MarketClaimSheet from './MarketClaimSheet.svelte'
   import { fetchTopicPills, type TopicPill } from './MarketHomeHelpers'
 
   interface Props {
     funded: boolean
     sellerPolicyReady?: boolean
-    reputation?: ReputationState
+    claimable?: ClaimableMatch[]
     sellText?: string
     sellDomain?: string
     sellPrice?: string
@@ -26,7 +25,7 @@
   let {
     funded,
     sellerPolicyReady = true,
-    reputation,
+    claimable = [],
     sellText = $bindable(''),
     sellDomain = $bindable(''),
     sellPrice = $bindable('50'),
@@ -44,6 +43,7 @@
   let sellStage = $state('')
   let sellPills = $state<TopicPill[]>([])
   let openMenu = $state('')
+  let activeClaim = $state<ClaimableMatch | null>(null)
 
   $effect(() => {
     const h = sellText.trim()
@@ -185,9 +185,6 @@
           <span>#</span>
           <input bind:value={sellDomain} placeholder="topic" aria-label="Topic" />
         </label>
-        {#each sellPills as p}
-          <span class="auto-pill sell">{p.text}</span>
-        {/each}
       </div>
       <button class="act-btn sell" onclick={submitSell} disabled={sellBusy || !sellText.trim()}>
         {sellBusy ? sellStage || '…' : 'Sell'}
@@ -195,23 +192,28 @@
     </div>
   </div>
 
-  {#if listings.length || peers.length}
+  {#if claimable.length || listings.length || peers.length}
     <div class="book-list">
+      {#each claimable.slice(0, 3) as c (c.id)}
+        <button type="button" class="book-row claim-row" onclick={() => (activeClaim = c)}>
+          <div class="row-top">
+            <span class="tag sell">#{c.domain || c.matchShard}</span>
+            <span class="claim-q">{c.question}</span>
+            <span class="price ok">+{fmtSats(c.rewardSats || 50)}s</span>
+            <span class="claim-cta">Claim →</span>
+          </div>
+        </button>
+      {/each}
+
       {#each listings as m}
-        {@const statusLabel =
-          m.active === false ? 'Paused' : !sellerPolicyReady ? 'Pending seller policy' : !funded ? 'Unfunded' : 'Live'}
-        {@const statusWarn = m.active !== false && (!sellerPolicyReady || !funded)}
+        {@const warnLabel = m.active === false ? 'Paused' : !sellerPolicyReady ? 'No policy' : !funded ? 'Unfunded' : ''}
         <article class="book-row self-row">
           <div class="row-top">
-            {#if m.grade}
-              <span class="nmu-grade g-{m.grade.toLowerCase()}" title="NMU-1 Grade {m.grade}">{m.grade}</span>
-            {/if}
             <span class="tag sell">#{m.shard}</span>
-            <span class="stat-inline" class:warn={statusWarn}>{statusLabel} · {m.works} sold</span>
-            {#if m.modes && m.modes.length > 0}
-              {#each m.modes as mode}
-                <span class="mode-chip">{mode === 'subscription' ? 'sub' : mode}</span>
-              {/each}
+            {#if warnLabel}
+              <span class="stat-warn">{warnLabel}</span>
+            {:else if m.works > 0}
+              <span class="stat-mut">{m.works} sold</span>
             {/if}
             <span class="price sell">{m.offers}</span>
             <div class="mwrap">
@@ -231,14 +233,12 @@
 
       {#each peers as p}
         {@const firstDom = p.sellDomains?.[0] ?? ''}
-        {@const peerRep = findPeerRepVector(reputation, p.pub)}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
         <article class="book-row peer-row" onclick={() => onInspectPeer(p)}>
           <div class="row-top">
-            <MiniHexRep size={20} vector={peerRep.vector} trusted={peerRep.trusted} untrusted={peerRep.untrusted} />
             <b class="pname">{p.handle || `${p.pub.slice(0, 10)}…`}</b>
             {#if firstDom}
-              <span class="stat-inline">#{firstDom.replace(/^cluster:/, '')}</span>
+              <span class="stat-mut">#{firstDom.replace(/^cluster:/, '')}</span>
               <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
               <button
                 class="cross-btn to-buy"
@@ -255,6 +255,14 @@
       {/each}
     </div>
   {/if}
+
+  <MarketClaimSheet
+    match={activeClaim}
+    onClose={() => (activeClaim = null)}
+    {onRefresh}
+    {onToast}
+    {onLocalPulse}
+  />
 </div>
 
 <style>
@@ -262,7 +270,7 @@
     padding: 1.15rem 1.25rem 1.4rem;
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
+    gap: 0.7rem;
     min-width: 0;
   }
   .col-head { display: flex; align-items: center; gap: 0.5rem; }
@@ -270,7 +278,6 @@
   .side-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
   .side-dot.sell { background: var(--amber); }
 
-  /* Clean Dark Order Boxes */
   .order-box {
     background: var(--surf);
     border: 1px solid var(--line);
@@ -314,10 +321,6 @@
     margin: 0;
   }
   .chip-in.topic-in input { width: 72px; }
-  .auto-pill {
-    font-size: 0.7rem; font-weight: 700; border-radius: 999px; padding: 0.14rem 0.5rem; white-space: nowrap;
-  }
-  .auto-pill.sell { color: var(--amber); background: rgb(247 153 27 / 10%); }
   .act-btn {
     border: 0; border-radius: 999px; padding: 0.42rem 1.05rem;
     font: inherit; font-size: 0.82rem; font-weight: 800; cursor: pointer;
@@ -327,44 +330,38 @@
   .act-btn:hover:not(:disabled) { filter: brightness(1.08); }
   .act-btn:disabled { opacity: 0.35; cursor: default; }
 
-  /* Compact Order Lists */
-  .book-list { display: flex; flex-direction: column; gap: 0.45rem; }
+  .book-list { display: flex; flex-direction: column; gap: 0.4rem; }
   .book-row {
     background: var(--surf); border: 1px solid var(--line); border-radius: 10px;
-    padding: 0.65rem 0.85rem; display: flex; flex-direction: column; gap: 0.32rem;
-    transition: background 0.12s, border-color 0.12s;
+    padding: 0.58rem 0.8rem; display: flex; flex-direction: column; gap: 0.26rem;
+    transition: background 0.12s, border-color 0.12s; text-align: left; color: inherit; font: inherit;
   }
   .book-row:hover { background: var(--hover); border-color: var(--line2); }
+  .claim-row { border-color: rgb(247 153 27 / 34%); cursor: pointer; }
+  .claim-row:hover { border-color: var(--amber); }
+  .claim-q {
+    flex: 1; min-width: 0; font-size: 0.8rem; color: var(--mut);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .claim-cta { font-size: 0.72rem; font-weight: 700; color: var(--amber); flex-shrink: 0; }
   .self-row { border-color: rgb(247 153 27 / 22%); }
   .peer-row { cursor: pointer; }
-  .row-top { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
-  .tag { font-size: 0.84rem; font-weight: 800; }
+  .row-top { display: flex; align-items: center; gap: 0.5rem; }
+  .tag { font-size: 0.82rem; font-weight: 800; flex-shrink: 0; }
   .tag.sell { color: var(--amber); }
-  .nmu-grade {
-    display: inline-flex; align-items: center; justify-content: center;
-    min-width: 18px; height: 18px; border-radius: 4px; padding: 0 0.25rem;
-    font-family: ui-monospace, monospace; font-size: 0.68rem; font-weight: 900;
-  }
-  .nmu-grade.g-s { background: rgb(247 153 27 / 22%); color: var(--amber); border: 1px solid rgb(247 153 27 / 55%); }
-  .nmu-grade.g-a { background: rgb(76 194 107 / 18%); color: var(--ok); border: 1px solid rgb(76 194 107 / 45%); }
-  .nmu-grade.g-b { background: rgb(120 170 255 / 16%); color: #8ec0ff; border: 1px solid rgb(120 170 255 / 38%); }
-  .nmu-grade.g-c { background: rgb(255 255 255 / 6%); color: var(--mut); border: 1px solid var(--line); }
-  .mode-chip {
-    font-family: ui-monospace, monospace; font-size: 0.64rem; font-weight: 700;
-    color: var(--mut); border: 1px solid var(--line); border-radius: 999px; padding: 0.05rem 0.38rem;
-  }
-  .stat-inline { font-size: 0.74rem; color: var(--mut); }
-  .stat-inline.warn { color: var(--amber); font-weight: 600; }
+  .stat-mut { font-size: 0.74rem; color: var(--mut); }
+  .stat-warn { font-size: 0.72rem; color: var(--amber); font-weight: 600; }
   .price {
     margin-left: auto; font-family: ui-monospace, monospace;
-    font-size: 0.82rem; font-weight: 800; font-variant-numeric: tabular-nums;
+    font-size: 0.8rem; font-weight: 800; font-variant-numeric: tabular-nums; flex-shrink: 0;
   }
   .price.sell { color: var(--amber); }
-  .pname { font-size: 0.84rem; }
+  .price.ok { color: var(--ok); }
+  .pname { font-size: 0.82rem; }
   .cross-btn {
-    margin-left: auto; border-radius: 999px; padding: 0.18rem 0.62rem;
-    font: inherit; font-size: 0.72rem; font-weight: 700; cursor: pointer;
-    background: transparent;
+    margin-left: auto; border-radius: 999px; padding: 0.14rem 0.56rem;
+    font: inherit; font-size: 0.7rem; font-weight: 700; cursor: pointer;
+    background: transparent; flex-shrink: 0;
   }
   .cross-btn.to-buy { color: var(--ok); border: 1px solid rgb(76 194 107 / 35%); }
   .cross-btn.to-buy:hover { background: var(--ok); color: #08120a; }

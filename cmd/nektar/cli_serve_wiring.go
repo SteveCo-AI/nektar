@@ -227,6 +227,9 @@ func wireChainCallbacks(ctx context.Context, rt *runtimeBundle, broker *market.B
 				log.Printf("serve: hub OnFeePaymentMined %s: %v", txid, fErr)
 			}
 		}
+		if bus := rt.mem.EventBus(); bus != nil {
+			bus.Publish("chain:tx_mined", "tx_mined", txid)
+		}
 	})
 	rt.mem.Chain().OnReorg(func(forkHeight uint32, _ []string) {
 		rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -242,6 +245,9 @@ func wireChainCallbacks(ctx context.Context, rt *runtimeBundle, broker *market.B
 			if rErr := hubNode.HandleReorg(rCtx, forkHeight); rErr != nil {
 				log.Printf("serve: hub HandleReorg height=%d: %v", forkHeight, rErr)
 			}
+		}
+		if bus := rt.mem.EventBus(); bus != nil {
+			bus.Publish("chain:reorg", "chain_reorg", forkHeight)
 		}
 	})
 }
@@ -459,12 +465,15 @@ func runPostBootDiscovery(ctx context.Context, rt *runtimeBundle, broker *market
 		// Layer-2 cold-start auto-seeding: discover & verify curated CHIRP packs automatically on live networks.
 		seedDoms = []string{"ops", "bsv", "agents"}
 	}
-	if len(seedDoms) > 0 && rt.disc != nil && len(rt.disc.ActiveHosts()) > 0 { //nolint:contextcheck // discovery.ActiveHosts has no context parameter
+		if len(seedDoms) > 0 && rt.disc != nil && len(rt.disc.ActiveHosts()) > 0 { //nolint:contextcheck // discovery.ActiveHosts has no context parameter
 		seedCtx, seedCancel := context.WithTimeout(ctx, 15*time.Second)
 		defer seedCancel()
 		if n, sErr := rt.disc.SeedFromNetwork(seedCtx, seedDoms); sErr == nil && n > 0 {
 			log.Printf("seeded %d verified fragment(s) from network CHIRP packs (%s)", n, strings.Join(seedDoms, ","))
 		}
+	}
+	if bus := rt.mem.EventBus(); bus != nil {
+		bus.Publish("system:discovery", "hosts_updated", nil)
 	}
 }
 
@@ -483,8 +492,12 @@ func startAnchorProofRefresher(ctx context.Context, mem *memory.Service) func() 
 			case <-rCtx.Done():
 				return
 			case <-ticker.C:
-				if _, rErr := mem.RefreshAnchorProofs(rCtx); rErr != nil && rCtx.Err() == nil {
+				if n, rErr := mem.RefreshAnchorProofs(rCtx); rErr != nil && rCtx.Err() == nil {
 					log.Printf("serve: RefreshAnchorProofs warning: %v", rErr)
+				} else if n > 0 {
+					if bus := mem.EventBus(); bus != nil {
+						bus.Publish("anchor:settled", "anchor_settled", n)
+					}
 				}
 			}
 		}
@@ -527,15 +540,23 @@ func startPeriodicReconciliationFloor(
 }
 
 func runReconciliationFloorTick(rCtx context.Context, rt *runtimeBundle, hubNode *hub.Node, isTxSettled func(string) bool) {
+	changed := false
 	if nRec, rErr := rt.mem.ReconcilePendingAnchors(rCtx); rErr != nil && rCtx.Err() == nil {
 		log.Printf("reconcile floor: pending anchors warning: %v", rErr)
 	} else if nRec > 0 {
 		log.Printf("reconcile floor: recovered %d pending anchor(s)", nRec)
+		changed = true
 	}
 	if rep, oErr := market.ReconcileObligations(rCtx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr != nil && rCtx.Err() == nil {
 		log.Printf("reconcile floor: obligations warning: %v", oErr)
 	} else if rep.Fulfilled > 0 || rep.MarkedOverdue > 0 || rep.RefundsBroadcast > 0 || rep.RefundsSettled > 0 {
 		log.Printf("reconcile floor: obligations fulfilled=%d overdue=%d refundsBroadcast=%d refundsSettled=%d", rep.Fulfilled, rep.MarkedOverdue, rep.RefundsBroadcast, rep.RefundsSettled)
+		changed = true
+	}
+	if changed {
+		if bus := rt.mem.EventBus(); bus != nil {
+			bus.Publish("system:reconcile", "reconciled", nil)
+		}
 	}
 	if tip, err := rt.mem.Chain().Height(rCtx); err == nil {
 		rt.mem.Chain().ZeroConfWatch().SweepSettled(tip, rt.mem.Chain().SettleDepth())

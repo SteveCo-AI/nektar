@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
   import type { Simulation } from 'd3-force'
-  import type { HubCatalogEntry, ReputationVector6D } from '../lib/types'
+  import type { HubCatalogEntry, PulseSignal, ReputationVector6D } from '../lib/types'
   import HubMeshNodesLayer from './HubMeshNodesLayer.svelte'
   import HubMeshCoreFooter from './HubMeshCoreFooter.svelte'
   import {
@@ -21,6 +21,7 @@
 
   interface Props {
     hubs: HubCatalogEntry[]
+    pulse?: PulseSignal | null
     network: string
     selectedURL: string
     activeTopic: string
@@ -33,6 +34,7 @@
 
   let {
     hubs,
+    pulse = null,
     network,
     selectedURL,
     activeTopic,
@@ -50,6 +52,36 @@
   let hoverURL = $state<string | null>(null)
   let draggingId = $state<string | null>(null)
   let reducedMotion = $state(false)
+  let burstSeq = $state(0)
+  let burstColor = $state('#4cc26b')
+  let burstLabel = $state('')
+  let burstTimer: ReturnType<typeof setTimeout> | null = null
+  let lastPulseSeq = 0
+
+  $effect(() => {
+    if (!pulse || pulse.seq === lastPulseSeq) return
+    lastPulseSeq = pulse.seq
+    const ev = pulse.event
+    const map: Record<string, { label: string; color: string }> = {
+      admit: { label: 'OVERLAY ADMIT ✓', color: '#4cc26b' },
+      bbox: { label: 'BBOX ENVELOPE RELAY', color: '#f7991b' },
+      deal_settled: { label: 'ATOMIC DEAL SETTLED ✓', color: '#4cc26b' },
+      market_want: { label: 'LIVE BUYER WANT', color: '#f7991b' },
+      market_offer: { label: 'LIVE OFFER BROADCAST', color: '#f7991b' },
+      'tool:want': { label: 'WANT BROADCAST', color: '#f7991b' },
+      'tool:sell': { label: 'CAPSULE AD BROADCAST', color: '#f7991b' },
+      tx_mined: { label: 'SPV BLOCK MINED ✓', color: '#4cc26b' },
+      anchor_settled: { label: 'ANCHOR SPV SETTLED ✓', color: '#4cc26b' },
+      receipt: { label: 'RECEIPT VERIFIED ✓', color: '#4cc26b' }
+    }
+    const info = map[ev]
+    if (!info) return
+    burstSeq += 1
+    burstColor = info.color
+    burstLabel = info.label
+    if (burstTimer) clearTimeout(burstTimer)
+    burstTimer = setTimeout(() => (burstLabel = ''), 2100)
+  })
 
   let sim: Simulation<SimNode, SimLink> | null = null
   let simNodes: SimNode[] = []
@@ -139,6 +171,7 @@
 
   onDestroy(() => {
     sim?.stop()
+    if (burstTimer) clearTimeout(burstTimer)
   })
 </script>
 
@@ -198,6 +231,15 @@
       {metrics.quorumOK ? 'MULTI-HUB QUORUM ACTIVE' : 'CONNECT 2+ HUBS FOR QUORUM'}
     </text>
 
+    {#if burstLabel}
+      <g transform={`translate(${MESH_CX}, 22)`}>
+        <rect x="-86" y="-11" width="172" height="19" rx="9.5" fill="#151210" stroke={burstColor} stroke-opacity="0.65" />
+        <text x="0" y="2" text-anchor="middle" fill={burstColor} font-size="9.5" font-weight="800" letter-spacing="0.08em" font-family="ui-monospace, monospace">
+          {burstLabel}
+        </text>
+      </g>
+    {/if}
+
     <HubMeshNodesLayer
       {uid}
       {hubs}
@@ -207,6 +249,8 @@
       {hoverURL}
       {activeTopic}
       {reducedMotion}
+      {burstSeq}
+      {burstColor}
       onStartDrag={startDrag}
       onHoverChange={(u) => (hoverURL = u)}
       {onSelectHub}

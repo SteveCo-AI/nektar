@@ -71,6 +71,29 @@
       busy = false
     }
   }
+
+  async function anchorNow() {
+    if (!repo || busy) return
+    busy = true
+    try {
+      const r = await operatorJSON<{ anchorTxid?: string }>(
+        'POST',
+        `/v1/repos/${encodeURIComponent(repo)}/anchor`,
+        {},
+        `Anchor ${repo} onto BSV`
+      )
+      if (!r) return
+      if (!r.ok) {
+        onToast(r.data.error ?? `Anchor failed (${r.status})`, true)
+        return
+      }
+      onToast(r.data.anchorTxid ? `Anchored ${repo} (${shortSha(r.data.anchorTxid, 8)}) ✓` : `Anchored ${repo} ✓`)
+      await onReloadRepo()
+      await onRefresh()
+    } finally {
+      busy = false
+    }
+  }
 </script>
 
 <!-- 2. Hairline GitHub-Style Tab Strip + Whisper-Quiet UTXO Lineage Toggle -->
@@ -136,6 +159,9 @@
     {/if}
 
     <div class="us-foot">
+      <button class="txt-btn anchor-act" onclick={() => void anchorNow()} disabled={busy}>
+        {busy ? 'Anchoring…' : 'Anchor now'}
+      </button>
       <button class="txt-btn" onclick={() => (rotateOpen = !rotateOpen)}>
         {rotateOpen ? 'Cancel rotation' : 'Rotate Owner Key…'}
       </button>
@@ -329,6 +355,13 @@
   .us-foot {
     display: flex;
     justify-content: flex-end;
+    gap: 10px;
+  }
+  .us-foot .anchor-act {
+    color: #e4a149;
+  }
+  .us-foot .anchor-act:hover:not(:disabled) {
+    color: #ffb44d;
   }
   .rot-form {
     display: flex;

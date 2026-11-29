@@ -37,7 +37,7 @@
   {:else if sub === 'network'}
     <NodeViewNetworkTab {s} {onRefresh} {onToast} />
   {:else}
-    <NodeViewSystemTab {s} {live} {onToast} />
+    <NodeViewSystemTab {s} {live} {onRefresh} {onToast} />
   {/if}
 </div>
 

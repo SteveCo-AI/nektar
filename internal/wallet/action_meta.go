@@ -116,14 +116,14 @@ func WithAgentAttribution(meta ActionMeta, agentID string) ActionMeta {
 
 func ActionAnchorShard(shard string, batchN int64, fragmentCount int) ActionMeta {
 	return ActionMeta{
-		Description: FormatActionDescription("Anchor shard", fmt.Sprintf("%q (batch #%d, %s)", shard, batchN, PluralizeCount(fragmentCount, "fragment", "fragments"))),
+		Description: FormatActionDescription("Anchor memory", fmt.Sprintf("%q (batch #%d, %s)", shard, batchN, PluralizeCount(fragmentCount, "fragment", "fragments"))),
 		Labels:      NormalizeActionLabels("anchor"),
 	}
 }
 
 func ActionAnchorAppend(shard string, batchN int64, fragmentCount int) ActionMeta {
 	return ActionMeta{
-		Description: FormatActionDescription("Anchor append", fmt.Sprintf("%q (batch #%d, %s)", shard, batchN, PluralizeCount(fragmentCount, "fragment", "fragments"))),
+		Description: FormatActionDescription("Anchor memory append", fmt.Sprintf("%q (batch #%d, %s)", shard, batchN, PluralizeCount(fragmentCount, "fragment", "fragments"))),
 		Labels:      NormalizeActionLabels("anchor", "append"),
 	}
 }
@@ -272,6 +272,7 @@ func NormalizeActionDescription(desc string) string {
 		return ActionPrefix + "Transaction"
 	}
 	if strings.HasPrefix(s, ActionPrefix) {
+		s = strings.Replace(s, "Anchor shard", "Anchor memory", 1)
 		return truncateActionDesc(s)
 	}
 	lower := strings.ToLower(s)

@@ -1,7 +1,7 @@
 <script lang="ts">
-  import type { BountyInfo, MarketTapeEvent, UnmatchedWant } from '../lib/types'
-  import { postJSON } from '../lib/api'
-  import { agoMs, fmtSats } from '../lib/format'
+  import type { BountyInfo, MarketTapeEvent, StandingOrderSummary, UnmatchedWant } from '../lib/types'
+  import { operatorFetch, postJSON } from '../lib/api'
+  import { fmtSats } from '../lib/format'
   import { fetchTopicPills, type TopicPill } from './MarketHomeHelpers'
 
   interface Props {
@@ -9,6 +9,7 @@
     buyDomain?: string
     buyMaxSats?: string
     buyInputEl?: HTMLTextAreaElement | null
+    standingOrders?: StandingOrderSummary[]
     bounties: BountyInfo[]
     demand: UnmatchedWant[]
     liveWants: MarketTapeEvent[]
@@ -23,6 +24,7 @@
     buyDomain = $bindable(''),
     buyMaxSats = $bindable('100'),
     buyInputEl = $bindable(null),
+    standingOrders = [],
     bounties,
     demand,
     liveWants,
@@ -33,7 +35,26 @@
   }: Props = $props()
 
   let buyBusy = $state(false)
+  let cancellingOrder = $state('')
   let buyPills = $state<TopicPill[]>([])
+
+  async function cancelStandingOrder(orderId: string) {
+    cancellingOrder = orderId
+    try {
+      const r = await operatorFetch(
+        'DELETE',
+        `/v1/market/standing/${encodeURIComponent(orderId)}`,
+        undefined,
+        'Cancel standing buy order'
+      )
+      if (r && r.ok) {
+        onToast('Standing order cancelled')
+        await onRefresh()
+      }
+    } finally {
+      cancellingOrder = ''
+    }
+  }
 
   $effect(() => {
     const h = buyText.trim()
@@ -76,7 +97,7 @@
         at: Date.now()
       })
 
-      const res = await postJSON<{ status?: string; priceSats?: number; standingOrderId?: string }>('/v1/tools/want', {
+      const res = await postJSON<{ status?: string; priceSats?: number }>('/v1/tools/want', {
         domains,
         question: body,
         maxSats: cap
@@ -104,15 +125,15 @@
       } else if (st === 'approval_pending') {
         buyText = ''
         buyDomain = ''
-        onToast(res.data.error ?? 'Waiting for operator approval — review in the Approve bar above or Settings → Policy')
+        onToast(res.data.error ?? 'Waiting for operator approval')
       } else if (st === 'watching') {
         buyText = ''
         buyDomain = ''
-        onToast('Standing Order active — watching market for verified offers ✓')
+        onToast('Standing Order active ✓')
       } else if (st === 'expired') {
-        onToast(res.data.error ?? 'No matching offers received yet — widen topic or max sats and retry', true)
+        onToast(res.data.error ?? 'No matching offers yet — widen topic or max sats', true)
       } else if (st === 'failed') {
-        onToast(res.data.error ?? 'Buy request failed — check policy, funding, or hub connectivity', true)
+        onToast(res.data.error ?? 'Buy request failed', true)
       } else {
         buyText = ''
         buyDomain = ''
@@ -159,9 +180,6 @@
           <span>#</span>
           <input bind:value={buyDomain} placeholder="topic" aria-label="Topic" />
         </label>
-        {#each buyPills as p}
-          <span class="auto-pill buy">{p.text}</span>
-        {/each}
       </div>
       <button class="act-btn buy" onclick={submitBuy} disabled={buyBusy || !buyText.trim()}>
         {buyBusy ? '…' : 'Buy'}
@@ -169,18 +187,39 @@
     </div>
   </div>
 
-  {#if bounties.length || demand.length || liveWants.length}
+  {#if standingOrders.length || bounties.length || demand.length || liveWants.length}
     <div class="book-list">
+      {#each standingOrders as so (so.orderId)}
+        {@const dom = (so.domains?.[0] || 'general').replace(/^#/, '')}
+        <article class="book-row standing-row">
+          <div class="row-top">
+            <span class="watch-dot" title="Watching market"></span>
+            <span class="tag buy">#{dom}</span>
+            <span class="price buy">≤{fmtSats(so.maxSats)}s</span>
+            <button
+              class="x-btn"
+              disabled={cancellingOrder === so.orderId}
+              onclick={() => void cancelStandingOrder(so.orderId)}
+              title="Cancel standing order"
+              aria-label="Cancel standing order"
+            >
+              {cancellingOrder === so.orderId ? '…' : '×'}
+            </button>
+          </div>
+          {#if so.query}
+            <p class="row-txt">{so.query}</p>
+          {/if}
+        </article>
+      {/each}
+
       {#each bounties as b}
         <article class="book-row">
           <div class="row-top">
             <span class="tag buy">#{b.domain}</span>
             <span class="price buy">+{fmtSats(b.rewardSats)}s</span>
-          </div>
-          <p class="row-txt">{b.question}</p>
-          <div class="row-foot">
             <button class="cross-btn to-sell" onclick={() => onPickSell(b.domain, b.rewardSats)}>Sell →</button>
           </div>
+          <p class="row-txt">{b.question}</p>
         </article>
       {/each}
 
@@ -189,12 +228,9 @@
           <div class="row-top">
             <span class="tag buy">#{uw.domain}</span>
             <span class="price buy">{fmtSats(uw.maxSats)}s</span>
-          </div>
-          <p class="row-txt">{uw.query || 'Verified facts requested'}</p>
-          <div class="row-foot">
-            <span class="time">{agoMs(uw.seenAt * 1000)}</span>
             <button class="cross-btn to-sell" onclick={() => onPickSell(uw.domain, uw.maxSats)}>Sell →</button>
           </div>
+          <p class="row-txt">{uw.query || 'Verified facts requested'}</p>
         </article>
       {/each}
 
@@ -204,12 +240,9 @@
           <div class="row-top">
             <span class="tag buy">#{dom}</span>
             <span class="price buy">{fmtSats(w.sats)}s</span>
-          </div>
-          <p class="row-txt">{w.summary || 'Live buy request'}</p>
-          <div class="row-foot">
-            <span class="time">{agoMs(w.at)}</span>
             <button class="cross-btn to-sell" onclick={() => onPickSell(dom, w.sats)}>Sell →</button>
           </div>
+          <p class="row-txt">{w.summary || 'Live buy request'}</p>
         </article>
       {/each}
     </div>
@@ -221,7 +254,7 @@
     padding: 1.15rem 1.25rem 1.4rem;
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
+    gap: 0.7rem;
     min-width: 0;
   }
   .col-buy { border-right: 1px solid var(--line); }
@@ -230,7 +263,6 @@
   .side-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
   .side-dot.buy { background: var(--ok); }
 
-  /* Clean Dark Order Boxes */
   .order-box {
     background: var(--surf);
     border: 1px solid var(--line);
@@ -274,10 +306,6 @@
     margin: 0;
   }
   .chip-in.topic-in input { width: 72px; }
-  .auto-pill {
-    font-size: 0.7rem; font-weight: 700; border-radius: 999px; padding: 0.14rem 0.5rem; white-space: nowrap;
-  }
-  .auto-pill.buy { color: var(--ok); background: rgb(76 194 107 / 10%); }
   .act-btn {
     border: 0; border-radius: 999px; padding: 0.42rem 1.05rem;
     font: inherit; font-size: 0.82rem; font-weight: 800; cursor: pointer;
@@ -287,32 +315,42 @@
   .act-btn:hover:not(:disabled) { filter: brightness(1.08); }
   .act-btn:disabled { opacity: 0.35; cursor: default; }
 
-  /* Compact Order Lists */
-  .book-list { display: flex; flex-direction: column; gap: 0.45rem; }
+  .book-list { display: flex; flex-direction: column; gap: 0.4rem; }
   .book-row {
     background: var(--surf); border: 1px solid var(--line); border-radius: 10px;
-    padding: 0.65rem 0.85rem; display: flex; flex-direction: column; gap: 0.32rem;
+    padding: 0.58rem 0.8rem; display: flex; flex-direction: column; gap: 0.26rem;
     transition: background 0.12s, border-color 0.12s;
   }
   .book-row:hover { background: var(--hover); border-color: var(--line2); }
-  .row-top { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
-  .tag { font-size: 0.84rem; font-weight: 800; }
+  .row-top { display: flex; align-items: center; gap: 0.5rem; }
+  .tag { font-size: 0.82rem; font-weight: 800; }
   .tag.buy { color: var(--ok); }
+  .standing-row { border-color: rgb(76 194 107 / 28%); }
+  .watch-dot {
+    width: 6.5px; height: 6.5px; border-radius: 50%; flex-shrink: 0;
+    background: var(--ok);
+  }
   .price {
     margin-left: auto; font-family: ui-monospace, monospace;
-    font-size: 0.82rem; font-weight: 800; font-variant-numeric: tabular-nums;
+    font-size: 0.8rem; font-weight: 800; font-variant-numeric: tabular-nums;
   }
   .price.buy { color: var(--ok); }
-  .row-txt { margin: 0; font-size: 0.84rem; line-height: 1.4; color: var(--ink); }
-  .row-foot { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+  .row-txt {
+    margin: 0; font-size: 0.82rem; line-height: 1.38; color: var(--mut);
+    display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
   .cross-btn {
-    margin-left: auto; border-radius: 999px; padding: 0.18rem 0.62rem;
-    font: inherit; font-size: 0.72rem; font-weight: 700; cursor: pointer;
-    background: transparent;
+    border-radius: 999px; padding: 0.14rem 0.56rem;
+    font: inherit; font-size: 0.7rem; font-weight: 700; cursor: pointer;
+    background: transparent; flex-shrink: 0;
   }
   .cross-btn.to-sell { color: var(--amber); border: 1px solid rgb(247 153 27 / 35%); }
   .cross-btn.to-sell:hover { background: var(--amber); color: #120e0c; }
-  .time { color: var(--mut2); font-family: ui-monospace, monospace; font-size: 0.72rem; white-space: nowrap; }
+  .x-btn {
+    background: none; border: 0; color: var(--mut); font-size: 0.95rem;
+    line-height: 1; padding: 0 0.2rem; cursor: pointer;
+  }
+  .x-btn:hover { color: var(--ink); }
 
   @media (max-width: 820px) {
     .col-buy { border-right: 0; border-bottom: 1px solid var(--line); }

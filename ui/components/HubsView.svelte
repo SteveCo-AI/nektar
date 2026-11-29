@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
-  import type { HubCatalogEntry, State } from '../lib/types'
+  import { onDestroy, onMount } from 'svelte'
+  import type { HubCatalogEntry, PulseSignal, State } from '../lib/types'
   import { operatorFetch } from '../lib/api'
-  import { shortHost } from '../lib/format'
+  import { fmtSats, shortHash, shortHost } from '../lib/format'
   import { selectCoreRepVector } from '../lib/reputationHex'
   import HubMeshGraph from './HubMeshGraph.svelte'
   import HubTab from './HubTab.svelte'
@@ -11,11 +11,12 @@
 
   interface Props {
     s: State
+    pulse?: PulseSignal | null
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
   }
 
-  let { s, onRefresh, onToast }: Props = $props()
+  let { s, pulse = null, onRefresh, onToast }: Props = $props()
 
   let graphRef = $state<{ shareSnapshot: (filename?: string) => Promise<void> } | null>(null)
   let hubs = $state<HubCatalogEntry[]>([])
@@ -127,8 +128,35 @@
     activeTopic = activeTopic === slug ? '__all__' : slug
   }
 
+  let lastPulseSeq = 0
+  let dirDebounce: ReturnType<typeof setTimeout> | null = null
+
   onMount(() => {
     void loadDirectory(false)
+  })
+
+  onDestroy(() => {
+    if (dirDebounce) clearTimeout(dirDebounce)
+  })
+
+  $effect(() => {
+    if (!pulse || pulse.seq === lastPulseSeq) return
+    lastPulseSeq = pulse.seq
+    const ev = pulse.event
+    if (
+      ev === 'host_joined' ||
+      ev === 'host_left' ||
+      ev === 'hosts_updated' ||
+      ev === 'repo_import' ||
+      ev === 'admit' ||
+      ev === 'bbox'
+    ) {
+      if (dirDebounce) clearTimeout(dirDebounce)
+      dirDebounce = setTimeout(() => {
+        dirDebounce = null
+        void loadDirectory(false)
+      }, 350)
+    }
   })
 </script>
 
@@ -179,6 +207,26 @@
     </div>
   {/if}
 
+  {#if s.hub}
+    <div class="local-hub-strip">
+      <span class="lh-dot"></span>
+      <b>Embedded {s.hub.role === 'spine' ? 'Spine' : 'Leaf'} Hub</b>
+      <span class="lh-meta">preset: {s.hub.preset || 'free'}</span>
+      {#if s.hub.earnings}
+        <span class="lh-earn">+{fmtSats(s.hub.earnings.earned24hSats)}s (24h) · +{fmtSats(s.hub.earnings.totalEarnedSats)}s total</span>
+      {/if}
+    </div>
+  {/if}
+
+  {#if (s.net.withholdings?.length ?? 0) > 0}
+    <div class="withhold-strip" role="alert">
+      <b>Quorum withholding detected:</b>
+      {#each (s.net.withholdings ?? []).slice(0, 2) as w}
+        <span>{shortHost(w.host)} omitted peer {shortHash(w.missingPub, 8, 4)}</span>
+      {/each}
+    </div>
+  {/if}
+
   <!-- 1. INTERACTIVE D3-FORCE LIGHTBSV MESH CONSTELLATION -->
   {#if loading && hubs.length === 0}
     <div class="loading-stage">Probing LightBSV overlay mesh…</div>
@@ -186,6 +234,7 @@
     <HubMeshGraph
       bind:this={graphRef}
       {hubs}
+      {pulse}
       network={s.network}
       {selectedURL}
       {activeTopic}
@@ -300,6 +349,17 @@
     font: inherit; font-size: 0.88rem; outline: none;
   }
   .add-row input::placeholder { color: var(--mut2); }
+
+  .local-hub-strip, .withhold-strip {
+    display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;
+    padding: 0.52rem 1.25rem; font-size: 0.76rem; border-bottom: 1px solid var(--line);
+  }
+  .local-hub-strip { background: rgb(76 194 107 / 5%); color: var(--ink); }
+  .lh-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 7px rgb(76 194 107 / 55%); }
+  .lh-meta { color: var(--mut); font-family: ui-monospace, monospace; font-size: 0.72rem; }
+  .lh-earn { margin-left: auto; color: var(--ok); font-family: ui-monospace, monospace; font-weight: 800; font-size: 0.74rem; }
+  .withhold-strip { background: rgb(229 83 75 / 10%); color: #ffd5d2; }
+  .withhold-strip b { color: #ff8e88; }
 
   .loading-stage {
     height: 360px; display: grid; place-items: center;

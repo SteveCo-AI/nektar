@@ -138,7 +138,7 @@ func sanitizeRepoSlug(name string) string {
 func LoadGitIgnoreMatcher(rootPath string) gitignore.Matcher {
 	var patterns []gitignore.Pattern
 	if b, err := os.ReadFile(filepath.Join(rootPath, ".gitignore")); err == nil {
-		for _, line := range strings.Split(string(b), "\n") {
+		for line := range strings.SplitSeq(string(b), "\n") {
 			line = strings.TrimRight(line, "\r")
 			if strings.TrimSpace(line) == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
 				continue

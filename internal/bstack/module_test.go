@@ -17,12 +17,12 @@ import (
 func TestMarketOverlayModuleAdmitAndLookup(t *testing.T) {
 	ctx := context.Background()
 	var events []MarketEvent
-	factory := NewMarketModule("regtest", func(ev MarketEvent) {
+	factory := NewMarketModuleWithLanes("regtest", nil, func(ev MarketEvent) {
 		events = append(events, ev)
 	})
 	mod, err := factory(nil)
 	if err != nil {
-		t.Fatalf("NewMarketModule: %v", err)
+		t.Fatalf("NewMarketModuleWithLanes: %v", err)
 	}
 	if len(mod.Topics) != 16 {
 		t.Fatalf("expected 16 nibble topics, got %d", len(mod.Topics))

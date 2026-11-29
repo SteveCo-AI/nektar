@@ -70,10 +70,7 @@ func DialDesktopWallet(ctx context.Context, originator, baseURL string, timeout 
 		return nil, fmt.Errorf("desktop wallet %s unreachable (TCP connect failed)", baseURL)
 	}
 
-	probeTimeout := 2 * time.Second
-	if timeout < probeTimeout {
-		probeTimeout = timeout
-	}
+	probeTimeout := min(timeout, 2*time.Second)
 	pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 

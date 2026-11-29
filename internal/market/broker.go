@@ -398,12 +398,10 @@ func (b *Broker) Start(ctx context.Context) {
 		}
 	}
 	b.startFabricSubscriber(runCtx)
-	for i := 0; i < bboxWorkerPoolSize; i++ {
-		b.wg.Add(1)
-		go func() {
-			defer b.wg.Done()
+	for range bboxWorkerPoolSize {
+		b.wg.Go(func() {
 			b.runBboxWorker(runCtx)
-		}()
+		})
 	}
 	b.wg.Add(5)
 	go func() {
@@ -437,7 +435,7 @@ func (b *Broker) startFabricSubscriber(runCtx context.Context) {
 		return
 	}
 	var upstreams []netip.AddrPort
-	for _, part := range strings.Split(rawFab, ",") {
+	for part := range strings.SplitSeq(rawFab, ",") {
 		if ap, pErr := netip.ParseAddrPort(strings.TrimSpace(part)); pErr == nil {
 			upstreams = append(upstreams, ap)
 		}
@@ -572,9 +570,7 @@ func (b *Broker) spawnTracked(timeout time.Duration, fn func(context.Context)) {
 	}
 	base := b.backgroundCtx()
 	sem := b.bgSem
-	b.wg.Add(1)
-	go func() {
-		defer b.wg.Done()
+	b.wg.Go(func() {
 		if sem != nil {
 			select {
 			case sem <- struct{}{}:
@@ -586,7 +582,7 @@ func (b *Broker) spawnTracked(timeout time.Duration, fn func(context.Context)) {
 		ctx, cancel := context.WithTimeout(base, timeout)
 		defer cancel()
 		fn(ctx)
-	}()
+	})
 }
 
 func lanesForDomains(net string, domains []string) []string {

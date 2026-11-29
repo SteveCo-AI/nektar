@@ -63,7 +63,7 @@ func TestEncryptedBackupRoundTripTamperAndRetention(t *testing.T) {
 	doneWrite := make(chan struct{})
 	go func() {
 		defer close(doneWrite)
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			_, _ = mem.Remember(ctx, memory.RememberInput{
 				Shard: "ops",
 				Text:  fmt.Sprintf("Concurrent live note #%d during WAL-safe backup", i),

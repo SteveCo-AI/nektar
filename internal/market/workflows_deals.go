@@ -15,7 +15,7 @@ func (e *Engine) clearPendingPayment(dealID string) {
 	if e == nil || e.mem == nil || e.mem.DB() == nil || dealID == "" {
 		return
 	}
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		existing, err := e.mem.DB().GetDeal(dealID)
 		if err != nil || existing.Status == "settled" {
 			return

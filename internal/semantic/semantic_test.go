@@ -316,7 +316,7 @@ func TestHNSWIndex_DeleteAllNodesAndUpperLayerSafety(t *testing.T) {
 		t.Fatalf("expected empty index after deleting all nodes, got %d", idx.Len())
 	}
 	// Re-insert + delete churn exercises slot recycling and bidirectional edge symmetry.
-	for round := 0; round < 3; round++ {
+	for round := range 3 {
 		for i := int64(1); i <= 60; i++ {
 			v := make([]float32, 8)
 			v[int(i+int64(round))%8] = 1.0

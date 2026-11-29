@@ -362,7 +362,8 @@ func cmdBuy(args []string) error {
 	question := fs.String("question", "", "Capsule or runbook question to buy")
 	maxSats := fs.Uint64("max", 100, "Max satoshis to pay")
 	minGrade := fs.String("min-grade", "", "Minimum NMU-1 grade (S|A|B|C)")
-	targetShard := fs.String("shard", "", "Target local repo/shard to import into")
+	memFlag := fs.String("memory", "", "Target local memory to import into")
+	targetShard := fs.String("shard", "", "Alias for -memory")
 	noBounty := fs.Bool("no-bounty", false, "Do not auto-post a StandingOrder bounty if 0 immediate offers match")
 	bountyTTL := fs.Int64("bounty-ttl", 86400, "StandingOrder bounty TTL in seconds when 0 offers match")
 	requireZK := fs.Bool("zk", false, "Require seller BN254 PLONK BlindSale ZK proof before funding 1 sat")
@@ -388,7 +389,7 @@ func cmdBuy(args []string) error {
 		"question":         q,
 		"maxSats":          *maxSats,
 		"minGrade":         strings.TrimSpace(*minGrade),
-		"targetShard":      strings.TrimSpace(*targetShard),
+		"targetShard":      firstNonEmptyCLI(*memFlag, *targetShard),
 		"postBounty":       postBounty,
 		"bountyTtlSeconds": *bountyTTL,
 		"requireZk":        *requireZK || *zkOnChain,
@@ -404,35 +405,45 @@ func cmdBuy(args []string) error {
 func cmdImport(args []string) error {
 	fs := flag.NewFlagSet("import", flag.ExitOnError)
 	source := fs.String("source", "", "Path to .nkt file, https:// URL, or chirp:// URI")
-	repo := fs.String("repo", "", "Optional target local Memory Repo name")
+	memFlag := fs.String("memory", "", "Optional target local Memory name")
+	repo := fs.String("repo", "", "Alias for -memory")
 	branch := fs.String("branch", "", "Optional target branch (default: main)")
+	strategy := fs.String("strategy", "", "3-way merge strategy on conflict: auto (quarantine on conflict) | ours | theirs | quarantine")
 	creator := fs.String("from", "", "Optional creator LightBSV handle (<handle>@domain)")
 	joinHub := fs.Bool("join-hub", false, "Automatically join the creator's Hub if reachable")
+	netName := fs.String("network", "", "Network override (testnet|main|memory)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
-	_ = fs.Parse(args)
+	pos, err := parseMemoryArgs(fs, args)
+	if err != nil {
+		return err
+	}
 
 	src := strings.TrimSpace(*source)
-	if src == "" && fs.NArg() > 0 {
-		src = strings.TrimSpace(fs.Arg(0))
+	if src == "" && len(pos) > 0 {
+		src = strings.TrimSpace(pos[0])
 	}
 	if src == "" {
-		return errors.New("usage: nektar import <path-or-https-url.nkt> [--repo <name>] [--join-hub]")
+		return errors.New("usage: nektar import <path-or-https-url.nkt> [-memory <name>] [-strategy auto|ours|theirs|quarantine] [-join-hub]")
 	}
-	if info, ok := detectDaemon(*dataDir, ""); ok {
-		out, err := callLiveTool(info, "importCapsule", map[string]any{
+	targetMem := firstNonEmptyCLI(*memFlag, *repo)
+	if info, ok := detectDaemon(*dataDir, *netName); ok {
+		out, cErr := callLiveTool(info, "importCapsule", map[string]any{
 			"source":         src,
-			"repo":           strings.TrimSpace(*repo),
+			"memory":         targetMem,
+			"repo":           targetMem,
 			"branch":         strings.TrimSpace(*branch),
+			"strategy":       strings.TrimSpace(*strategy),
 			"creatorHandle":  strings.TrimSpace(*creator),
 			"joinCreatorHub": *joinHub,
 		})
-		if err != nil {
-			return err
+		if cErr != nil {
+			return cErr
 		}
 		return printJSON(out)
 	}
+	dir := resolveMemoryDataDir(*dataDir, *netName)
 	ctx := context.Background()
-	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
+	rt, err := openRuntime(ctx, *netName, dir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}
@@ -440,8 +451,9 @@ func cmdImport(args []string) error {
 	tb := server.NewToolbox(rt.mem, rt.mkt, nil, rt.disc, nil, "operator")
 	out, err := tb.ExecImportCapsule(ctx, server.ImportCapsuleInput{
 		Source:         src,
-		Repo:           strings.TrimSpace(*repo),
+		Memory:         targetMem,
 		Branch:         strings.TrimSpace(*branch),
+		Strategy:       strings.TrimSpace(*strategy),
 		CreatorHandle:  strings.TrimSpace(*creator),
 		JoinCreatorHub: joinHub,
 	})
@@ -462,7 +474,8 @@ func cmdWant(args []string) error {
 	freshness := fs.String("freshness", "", "Required freshness class (ephemeral|versioned|evergreen)")
 	rights := fs.String("rights", "", "Required usage rights (inference_only|distill_resellable)")
 	mode := fs.String("mode", "", "Preferred pricing contract mode (spot|per_query|subscription)")
-	targetShard := fs.String("shard", "", "Target shard to store purchased knowledge")
+	memFlag := fs.String("memory", "", "Target memory to store purchased knowledge")
+	targetShard := fs.String("shard", "", "Alias for -memory")
 	requireZK := fs.Bool("zk", false, "Require seller BN254 PLONK BlindSale ZK proof before funding 1 sat")
 	zkOnChain := fs.Bool("zk-onchain", false, "Require Gear 2 L1 BSV miner-verified BN254 Groth16 + BuyGated settlement")
 	zkMinUnits := fs.Uint("zk-min-units", 0, "Optional minimum ZK-proven unit count")
@@ -473,7 +486,7 @@ func cmdWant(args []string) error {
 		return errors.New("provide -question \"...\"")
 	}
 	domList := []string{}
-	for _, d := range strings.Split(*domains, ",") {
+	for d := range strings.SplitSeq(*domains, ",") {
 		if d = strings.TrimSpace(d); d != "" {
 			domList = append(domList, d)
 		}
@@ -489,7 +502,7 @@ func cmdWant(args []string) error {
 			"freshnessClass":    strings.TrimSpace(*freshness),
 			"requiredRights":    strings.TrimSpace(*rights),
 			"pricingMode":       strings.TrimSpace(*mode),
-			"targetShard":       *targetShard,
+			"targetShard":       firstNonEmptyCLI(*memFlag, *targetShard),
 			"requireZk":         *requireZK || *zkOnChain,
 			"zkOnChain":         *zkOnChain,
 			"zkMinUnits":        uint32(*zkMinUnits),
@@ -507,7 +520,8 @@ func cmdSell(args []string) error {
 	textFlag := fs.String("text", "", "Inline capsule text to PII-scrub, commit, anchor, and list in 1 step")
 	fileFlag := fs.String("file", "", "Optional .md/.txt/.nkt file to scrub, commit/import, anchor, and list in 1 step")
 	exportFlag := fs.String("export", "", "Optional output path to write a shareable .nkt capsule file")
-	shard := fs.String("shard", "default", "Local shard/repo to sell")
+	memFlag := fs.String("memory", "", "Local memory to sell (defaults to active HEAD memory)")
+	shard := fs.String("shard", "", "Alias for -memory")
 	domains := fs.String("domains", "ops", "Comma-separated market domains")
 	price := fs.Uint64("price", 50, "Spot price in satoshis (0 disables spot when -query-price or -sub-price is set)")
 	perUnit := fs.Bool("per-unit", false, "Interpret -price as sats per verified triple (unit pricing)")
@@ -529,15 +543,16 @@ func cmdSell(args []string) error {
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	_ = fs.Parse(args)
 
-	visitedShard := false
+	visitedMem := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "shard" {
-			visitedShard = true
+		if f.Name == "shard" || f.Name == "memory" {
+			visitedMem = true
 		}
 	})
+	explicitSellMem := firstNonEmptyCLI(*memFlag, *shard)
 
 	domList := []string{}
-	for _, d := range strings.Split(*domains, ",") {
+	for d := range strings.SplitSeq(*domains, ",") {
 		if d = strings.TrimSpace(d); d != "" {
 			domList = append(domList, d)
 		}
@@ -547,8 +562,8 @@ func cmdSell(args []string) error {
 		if !ok {
 			return errors.New("no live nektar daemon found — start one with `nektar up` first")
 		}
-		targetShard := *shard
-		if !visitedShard {
+		targetShard := explicitSellMem
+		if !visitedMem {
 			targetShard = ""
 		}
 		out, err := callLiveTool(info, "sellCapsule", map[string]any{
@@ -573,9 +588,10 @@ func cmdSell(args []string) error {
 	if *subPrice > 0 && *subDays > 0 {
 		subDurSec = *subDays * 86400
 	}
+	sellMem := resolveActiveMemory(resolveMemoryDataDir(*dataDir, ""), explicitSellMem)
 	if info, ok := detectDaemon(*dataDir, ""); ok {
 		out, err := callLiveTool(info, "sell", map[string]any{
-			"shard":                   *shard,
+			"shard":                   sellMem,
 			"domains":                 domList,
 			"priceSats":               *price,
 			"pricePerUnit":            *perUnit,
@@ -673,7 +689,7 @@ func cmdDistill(args []string) error {
 	_ = fs.Parse(args)
 
 	var shardList []string
-	for _, s := range strings.Split(*shards, ",") {
+	for s := range strings.SplitSeq(*shards, ",") {
 		if s = strings.TrimSpace(s); s != "" {
 			shardList = append(shardList, s)
 		}
@@ -728,7 +744,7 @@ func printLiveTicker(info *server.DaemonInfo, ontologyID, grade, mode, domain st
 
 func splitCSV(raw string) []string {
 	var out []string
-	for _, p := range strings.Split(raw, ",") {
+	for p := range strings.SplitSeq(raw, ",") {
 		if p = strings.TrimSpace(p); p != "" {
 			out = append(out, p)
 		}

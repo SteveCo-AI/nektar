@@ -204,7 +204,7 @@ func TestImportMergeAtomicSingleTx(t *testing.T) {
 	}
 
 	// Buyer already has local commits in target repo so local seq != seller seq.
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if _, err := buyer.Remember(ctx, RememberInput{
 			Shard:  "buyer-kb",
 			Path:   "local.md",

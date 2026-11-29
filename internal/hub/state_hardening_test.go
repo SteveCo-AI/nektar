@@ -142,7 +142,7 @@ func TestBountyAtomicMaxFillsAndRejectsForgedProof(t *testing.T) {
 	var wins atomic.Int32
 	var wg sync.WaitGroup
 	wg.Add(10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		i := i
 		go func() {
 			defer wg.Done()
@@ -187,7 +187,7 @@ func TestSSEBacklogDrainExceeding200Events(t *testing.T) {
 	lane := bstack.LaneOf("regtest", "ops")
 	exp := time.Now().Add(time.Hour).UnixMilli()
 	const total = 235
-	for i := 0; i < total; i++ {
+	for i := range total {
 		beef := buildSignedWantBEEF(t, priv, fmt.Sprintf("w-backlog-%03d", i), exp)
 		if _, err := node.Submit(ctx, beef, []string{lane}); err != nil {
 			t.Fatalf("Submit %d: %v", i, err)
@@ -244,7 +244,7 @@ func TestRestoreOver1000EventsAndPruneExpired(t *testing.T) {
 	lane := bstack.LaneOf("regtest", "ops")
 	exp := time.Now().Add(time.Hour).UnixMilli()
 	const total = 1050
-	for i := 0; i < total; i++ {
+	for i := range total {
 		beef := buildSignedWantBEEF(t, priv, fmt.Sprintf("w-restore-%04d", i), exp)
 		if _, err := node1.Submit(ctx, beef, []string{lane}); err != nil {
 			t.Fatalf("Submit %d: %v", i, err)

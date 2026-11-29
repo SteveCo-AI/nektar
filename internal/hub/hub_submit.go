@@ -554,20 +554,18 @@ func (n *Node) forwardToUpstreamSpinesAsync(parentCtx context.Context, rawBEEF [
 	}
 	beefCopy := append([]byte(nil), rawBEEF...)
 	topicsCopy := append([]string(nil), forwardTopics...)
-	n.wg.Add(1)
-	go func() {
-		defer n.wg.Done()
+	n.wg.Go(func() {
 		if n.upstreamSem != nil {
 			defer func() { <-n.upstreamSem }()
 		}
 		for _, sp := range spines {
 			n.pushToSingleUpstreamSpine(parentCtx, subFn, sp, beefCopy, topicsCopy)
 		}
-	}()
+	})
 }
 
 func (n *Node) pushToSingleUpstreamSpine(parentCtx context.Context, subFn func(ctx context.Context, spineURL string, beef []byte, topics []string) error, sp string, beefCopy []byte, topicsCopy []string) {
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		upCtx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 		doneWatch := make(chan struct{})
 		go func() {

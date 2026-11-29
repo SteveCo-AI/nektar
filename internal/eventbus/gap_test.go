@@ -39,7 +39,7 @@ func TestEventBusWaitForReturnsGapOnOverflow(t *testing.T) {
 	<-predBlocked
 
 	// Overflow WaitFor's 64-slot buffer while its goroutine is busy in the predicate.
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		bus.Publish("deal:test", "noise", i)
 	}
 	close(releasePred)

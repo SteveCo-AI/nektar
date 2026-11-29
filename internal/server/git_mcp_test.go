@@ -129,15 +129,15 @@ func TestMCPToolsMatchToolboxParityResourcesAndPrompts(t *testing.T) {
 		t.Fatalf("MCP/Toolbox drift detected!\nMCP:     %v\nToolbox: %v", mcpNames, tbNames)
 	}
 
-	// 2. Exercise unified MCP `repo` tool (commit, read, blame, tag, verify)!
-	callRepo := func(args map[string]any) string {
+	// 2. Exercise unified MCP `memory` tool (commit, read, blame, tag, verify)!
+	callMemory := func(args map[string]any) string {
 		t.Helper()
-		res, err := cliSess.CallTool(ctx, &mcp.CallToolParams{Name: "repo", Arguments: args})
+		res, err := cliSess.CallTool(ctx, &mcp.CallToolParams{Name: "memory", Arguments: args})
 		if err != nil {
-			t.Fatalf("MCP repo(%v) error: %v", args["action"], err)
+			t.Fatalf("MCP memory(%v) error: %v", args["action"], err)
 		}
 		if res.IsError {
-			t.Fatalf("MCP repo(%v) returned tool error: %+v", args["action"], res.Content)
+			t.Fatalf("MCP memory(%v) returned tool error: %+v", args["action"], res.Content)
 		}
 		if len(res.Content) == 0 {
 			return ""
@@ -148,29 +148,29 @@ func TestMCPToolsMatchToolboxParityResourcesAndPrompts(t *testing.T) {
 		return ""
 	}
 
-	readOut := callRepo(map[string]any{"action": "read", "repo": "alpha", "path": "notes.md"})
+	readOut := callMemory(map[string]any{"action": "read", "memory": "alpha", "path": "notes.md"})
 	if !strings.Contains(readOut, "SingularGrit unifies Git DAGs") {
-		t.Fatalf("MCP repo read unexpected output: %s", readOut)
+		t.Fatalf("MCP memory read unexpected output: %s", readOut)
 	}
-	blameOut := callRepo(map[string]any{"action": "blame", "repo": "alpha", "path": "notes.md"})
+	blameOut := callMemory(map[string]any{"action": "blame", "memory": "alpha", "path": "notes.md"})
 	if !strings.Contains(blameOut, `"anchorTxid"`) {
-		t.Fatalf("MCP repo blame missing anchorTxid: %s", blameOut)
+		t.Fatalf("MCP memory blame missing anchorTxid: %s", blameOut)
 	}
-	tagOut := callRepo(map[string]any{"action": "tag", "repo": "alpha", "tag": "v1-mcp", "message": "MCP signed checkpoint"})
+	tagOut := callMemory(map[string]any{"action": "tag", "memory": "alpha", "tag": "v1-mcp", "message": "MCP signed checkpoint"})
 	if !strings.Contains(tagOut, `"v1-mcp"`) {
-		t.Fatalf("MCP repo tag failed: %s", tagOut)
+		t.Fatalf("MCP memory tag failed: %s", tagOut)
 	}
-	verOut := callRepo(map[string]any{"action": "verify", "repo": "alpha"})
+	verOut := callMemory(map[string]any{"action": "verify", "memory": "alpha"})
 	if !strings.Contains(verOut, `"ok": true`) {
-		t.Fatalf("MCP repo verify failed: %s", verOut)
+		t.Fatalf("MCP memory verify failed: %s", verOut)
 	}
 
 	// 3. Exercise MCP Resources & Resource Templates!
 	for _, uri := range []string{
-		"nektar://repos",
-		"nektar://repo/alpha/tree",
-		"nektar://repo/alpha/log",
-		"nektar://repo/alpha/file/notes.md",
+		"nektar://memories",
+		"nektar://memory/alpha/tree",
+		"nektar://memory/alpha/log",
+		"nektar://memory/alpha/file/notes.md",
 	} {
 		rr, err := cliSess.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
 		if err != nil {
@@ -179,7 +179,7 @@ func TestMCPToolsMatchToolboxParityResourcesAndPrompts(t *testing.T) {
 		if len(rr.Contents) == 0 || strings.TrimSpace(rr.Contents[0].Text) == "" {
 			t.Fatalf("MCP ReadResource(%s) returned empty content", uri)
 		}
-		if uri == "nektar://repo/alpha/file/notes.md" && !strings.Contains(rr.Contents[0].Text, "SingularGrit") {
+		if uri == "nektar://memory/alpha/file/notes.md" && !strings.Contains(rr.Contents[0].Text, "SingularGrit") {
 			t.Fatalf("unexpected file resource text: %s", rr.Contents[0].Text)
 		}
 	}
@@ -195,7 +195,7 @@ func TestMCPToolsMatchToolboxParityResourcesAndPrompts(t *testing.T) {
 	for _, name := range []string{"grounded_brief", "fork_and_investigate", "audit_provenance"} {
 		gp, err := cliSess.GetPrompt(ctx, &mcp.GetPromptParams{
 			Name:      name,
-			Arguments: map[string]string{"repo": "alpha", "question": "What is SingularGrit?", "branch": "exp", "path": "notes.md"},
+			Arguments: map[string]string{"memory": "alpha", "question": "What is SingularGrit?", "branch": "exp", "path": "notes.md"},
 		})
 		if err != nil {
 			t.Fatalf("MCP GetPrompt(%s): %v", name, err)

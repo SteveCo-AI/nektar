@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -130,9 +131,7 @@ type fragmentCommitReq struct {
 
 func updateIncrementalShardedTreeTx(rtx *store.RepoTx, prevTree *memrepo.TreeObject, allBlobs []*memrepo.BlobObject, now int64) (*memrepo.TreeObject, error) {
 	subtrees := make(map[string]string, len(prevTree.Subtrees)+len(allBlobs))
-	for k, v := range prevTree.Subtrees {
-		subtrees[k] = v
-	}
+	maps.Copy(subtrees, prevTree.Subtrees)
 	dirtyByBucket := make(map[string][]memrepo.TreeEntry, len(allBlobs))
 	for _, b := range allBlobs {
 		bk := memrepo.TreeBucketKey(b.Path)
@@ -262,7 +261,7 @@ func (s *Service) prepareFragmentCommitWithExtrasTx(ctx context.Context, rtx *st
 	if err != nil {
 		return memrepo.CommitObject{}, "", err
 	}
-	if !(len(allBlobs) == 0 && prevTree != nil) {
+	if len(allBlobs) != 0 || prevTree == nil {
 		treeRaw, encErr := memrepo.EncodeTreeObjectCBOR(*tr)
 		if encErr != nil {
 			return memrepo.CommitObject{}, "", encErr

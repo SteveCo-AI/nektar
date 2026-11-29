@@ -10,7 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"runtime/debug"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -170,7 +170,7 @@ func (m *fastMockBroadcaster) SeedBuyerFastLane(tb testing.TB, buyer *chain.Port
 	if m.validRoots[height] == nil {
 		m.validRoots[height] = make(map[string]bool, numUTXOs)
 	}
-	for i := 0; i < numUTXOs; i++ {
+	for i := range numUTXOs {
 		tx := transaction.NewTransaction()
 		cbHash, _ := chainhash.NewHash(core.DSHA256([]byte(fmt.Sprintf("%s:%d", buyer.IdentityPubHex(), i))))
 		cbScript := script.Script([]byte{0x04, byte(i), byte(i >> 8), 0x00, 0x00})
@@ -477,7 +477,7 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 	for g, lanes := range laneGroups {
 		for _, wantNib := range lanes {
 			found := ""
-			for k := 0; k < 2000; k++ {
+			for k := range 2000 {
 				cand := fmt.Sprintf("benchlane-%d-%s-%d", g, wantNib, k)
 				if bstack.LaneOf("memory", cand) == "tm_nektar_memory_"+wantNib {
 					found = cand
@@ -493,7 +493,7 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 
 	sellers := make([]*fastScaleNode, numSellers)
 	mockARC.autoMine.Store(true) // mine Seller setup anchor txs with real verified BUMPs
-	for i := 0; i < numSellers; i++ {
+	for i := range numSellers {
 		// Partition the 16 domains cleanly across Sellers (4 domains each for 4 Sellers) so every WantAd hits 1 Seller!
 		var myDoms []string
 		for di, d := range domains {
@@ -528,7 +528,7 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 	mockARC.autoMine.Store(false) // zero fake-block mining during live 10s sustained burst!
 
 	buyers := make([]*fastScaleNode, numBuyers)
-	for i := 0; i < numBuyers; i++ {
+	for i := range numBuyers {
 		b := openFastScaleNode(t, ctx, fmt.Sprintf("buyer-%d", i), mockARC, hubURLs, hubTopicMap, false, utxosPerBuyer)
 		b.broker.Start(ctx)
 		t.Cleanup(b.broker.Stop)
@@ -562,7 +562,7 @@ func computePercentiles(durs []time.Duration) (p50, p95, p99 time.Duration) {
 		return 0, 0, 0
 	}
 	cp := append([]time.Duration(nil), durs...)
-	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	slices.Sort(cp)
 	p50 = cp[(len(cp)-1)*50/100]
 	p95 = cp[(len(cp)-1)*95/100]
 	p99 = cp[(len(cp)-1)*99/100]
@@ -623,7 +623,7 @@ func TestMeasured1kTPS_ColdDiscovery_Sustained10s(t *testing.T) {
 	deadline := start.Add(runDuration)
 	var wg sync.WaitGroup
 	for bi, buyer := range cluster.buyers {
-		for w := 0; w < workersPerBuy; w++ {
+		for w := range workersPerBuy {
 			wg.Add(1)
 			go func(bIdx, wIdx int, b *fastScaleNode) {
 				defer wg.Done()
@@ -732,7 +732,7 @@ func TestMeasured2kTPS_DirectBuy_Sustained10s(t *testing.T) {
 	deadline := start.Add(runDuration)
 	var wg sync.WaitGroup
 	for bi, buyer := range cluster.buyers {
-		for w := 0; w < workersPerBuy; w++ {
+		for w := range workersPerBuy {
 			wg.Add(1)
 			go func(bIdx, wIdx int, b *fastScaleNode) {
 				defer wg.Done()

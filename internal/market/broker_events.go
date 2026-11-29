@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
@@ -145,7 +146,7 @@ type hubEgressGetReq struct {
 }
 
 func (b *Broker) doHubEgressGet(ctx context.Context, r hubEgressGetReq) (*http.Response, int, error) {
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.urlStr, nil)
 		if err != nil {
 			return nil, 0, err
@@ -280,11 +281,9 @@ func (b *Broker) startHostLoopIfMissing(ctx context.Context, h string) {
 	hCtx, cancel := context.WithCancel(ctx)
 	b.activeLoops[h] = cancel
 	b.mu.Unlock()
-	b.wg.Add(1)
-	go func() {
-		defer b.wg.Done()
+	b.wg.Go(func() {
 		b.sseHostLoop(hCtx, h)
-	}()
+	})
 }
 
 func (b *Broker) loadCursor(hubURL string) int64 {
@@ -330,9 +329,7 @@ func (b *Broker) saveCursor(hubURL string, seq int64) {
 		b.cursorDirtyN++
 		if b.cursorDirtyN >= 250 {
 			flushBatch = make(map[string]int64, len(b.dirtyCursors))
-			for k, v := range b.dirtyCursors {
-				flushBatch[k] = v
-			}
+			maps.Copy(flushBatch, b.dirtyCursors)
 			clear(b.dirtyCursors)
 			b.cursorDirtyN = 0
 		}
@@ -357,9 +354,7 @@ func (b *Broker) flushDirtyCursors() {
 		return
 	}
 	batch := make(map[string]int64, len(b.dirtyCursors))
-	for k, v := range b.dirtyCursors {
-		batch[k] = v
-	}
+	maps.Copy(batch, b.dirtyCursors)
 	clear(b.dirtyCursors)
 	b.cursorDirtyN = 0
 	b.cursorMu.Unlock()
@@ -490,7 +485,7 @@ func activeListedDomainsCSV(listings []store.SellListing) (string, bool) {
 }
 
 func (b *Broker) consumeSSEHostOnce(ctx context.Context, hubURL string) (connected, retryQuick, fatal bool) {
-	cursor := b.loadCursor(hubURL) //nolint:contextcheck // external non-ctx dependency
+	cursor := b.loadCursor(hubURL)                            //nolint:contextcheck // external non-ctx dependency
 	urlStr, domainsCSV := b.buildSSEEventsURL(hubURL, cursor) //nolint:contextcheck // external non-ctx dependency
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
@@ -545,8 +540,8 @@ func (b *Broker) scanSSEEventStream(ctx context.Context, hubURL string, body io.
 	var pendingEvent string
 	for sc.Scan() {
 		line := sc.Text()
-		if strings.HasPrefix(line, "event: ") {
-			pendingEvent = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
+		if after, ok := strings.CutPrefix(line, "event: "); ok {
+			pendingEvent = strings.TrimSpace(after)
 			continue
 		}
 		if !strings.HasPrefix(line, "data: ") {
@@ -566,16 +561,14 @@ func (b *Broker) startFastSSEWorkers(ctx context.Context, hubURL string) (chan b
 	}
 	dispatchCh := make(chan bstack.MarketEvent, 512)
 	var dispatchWG sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		dispatchWG.Add(1)
-		go func() {
-			defer dispatchWG.Done()
+	for range 8 {
+		dispatchWG.Go(func() {
 			for ev := range dispatchCh {
 				if !b.handleMarketEvent(ctx, ev) {
 					b.saveCursor(hubURL, ev.Seq) //nolint:contextcheck // external non-ctx dependency
 				}
 			}
-		}()
+		})
 	}
 	return dispatchCh, func() {
 		close(dispatchCh)
@@ -691,16 +684,14 @@ func (b *Broker) streamPlaneFrames(ctx context.Context, hubURL string, body io.R
 	}
 	jobCh := make(chan planeJob, 512)
 	var workerWG sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		workerWG.Add(1)
-		go func() {
-			defer workerWG.Done()
+	for range 8 {
+		workerWG.Go(func() {
 			for j := range jobCh {
 				if !b.handlePlaneDelivery(ctx, hubURL, j.seq, j.topic, j.beef) {
 					b.saveCursor(hubURL, j.seq) //nolint:contextcheck // external non-ctx dependency
 				}
 			}
-		}()
+		})
 	}
 	defer func() {
 		close(jobCh)
@@ -734,7 +725,7 @@ func (b *Broker) streamPlaneFrames(ctx context.Context, hubURL string, body io.R
 
 func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) {
 	// Paginate across full /sync backlog (200 events/page) so SSE gaps > 200 never skip events!
-	for page := 0; page < 50; page++ {
+	for range 50 {
 		cursor := b.loadCursor(hubURL) //nolint:contextcheck // external non-ctx dependency
 		resp, _, err := b.doHubEgressGet(ctx, hubEgressGetReq{
 			client: b.httpClient, urlStr: fmt.Sprintf("%s/sync?cursor=%d", strings.TrimRight(hubURL, "/"), cursor),

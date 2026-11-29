@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -110,10 +112,7 @@ func (w *aeadChunkWriter) Write(p []byte) (int, error) {
 	written := 0
 	for len(p) > 0 {
 		space := aeadStreamChunkSize - len(w.buf)
-		take := len(p)
-		if take > space {
-			take = space
-		}
+		take := min(len(p), space)
 		w.buf = append(w.buf, p[:take]...)
 		p = p[take:]
 		written += take
@@ -211,13 +210,13 @@ func (r *aeadChunkReader) Read(p []byte) (int, error) {
 // StreamCapsuleWriter streams a .nkt Memory Capsule record-by-record in O(1) memory,
 // computing a running DSHA-256 stream digest committed into the final CapsuleTrailer.
 type StreamCapsuleWriter struct {
-	zenc      *zstd.Encoder
-	aeadW     *aeadChunkWriter
-	hasher    hash.Hash
-	counts    map[uint64]uint64
-	closed    bool
-	opts      CapsuleEncodeOpts
-	hdrDone   bool
+	zenc    *zstd.Encoder
+	aeadW   *aeadChunkWriter
+	hasher  hash.Hash
+	counts  map[uint64]uint64
+	closed  bool
+	opts    CapsuleEncodeOpts
+	hdrDone bool
 }
 
 func initAEADCapsuleWriter(w io.Writer, opts CapsuleEncodeOpts) (*aeadChunkWriter, error) {
@@ -599,9 +598,7 @@ func (cw *StreamCapsuleWriter) Close() (*CapsuleTrailer, error) {
 		StreamDigest: streamDigest,
 		RecordCounts: make(map[uint64]uint64, len(cw.counts)),
 	}
-	for k, v := range cw.counts {
-		tr.RecordCounts[k] = v
-	}
+	maps.Copy(tr.RecordCounts, cw.counts)
 	if cw.opts.SignDigest != nil && cw.opts.SignerPub != "" {
 		tr.SignerPub = cw.opts.SignerPub
 		dig, err := trailerSignDigest(tr)
@@ -685,7 +682,7 @@ func writeCapsuleFragmentsAndProofs(cw *StreamCapsuleWriter, cap *MemoryCapsule,
 	for n := range cap.BatchProofs {
 		proofNs = append(proofNs, n)
 	}
-	sort.Slice(proofNs, func(i, j int) bool { return proofNs[i] < proofNs[j] })
+	slices.Sort(proofNs)
 	for _, n := range proofNs {
 		if sp := cap.BatchProofs[n]; sp != nil {
 			if err := cw.WriteBatchProof(n, *sp); err != nil {
@@ -1214,15 +1211,15 @@ var (
 	capBlobMetaKnownKeys         = core.KnownKeyRange(0, 1)
 	capBlobChunkKnownKeys        = core.KnownKeyRange(0, 3)
 	capSinglePayloadRecKnownKeys = core.KnownKeyRange(0, 1)
-	capAnchorKnownKeys = func() map[uint64]struct{} {
+	capAnchorKnownKeys           = func() map[uint64]struct{} {
 		k := core.KnownKeyRange(0, 14)
 		k[101] = struct{}{}
 		k[103] = struct{}{}
 		return k
 	}()
-	capFragmentMetaKnownKeys     = core.KnownKeyRange(0, 34)
-	capBatchProofKnownKeys       = core.KnownKeyRange(0, 2)
-	capTrailerKnownKeys          = core.KnownKeyRange(0, 4)
+	capFragmentMetaKnownKeys = core.KnownKeyRange(0, 34)
+	capBatchProofKnownKeys   = core.KnownKeyRange(0, 2)
+	capTrailerKnownKeys      = core.KnownKeyRange(0, 4)
 )
 
 func capsuleRecordKnownKeys(recType uint64) map[uint64]struct{} {

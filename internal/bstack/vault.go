@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -183,15 +185,9 @@ func cloneBorgGroup(g *BorgGroup) *BorgGroup {
 		Epochs:       make(map[int64][32]byte, len(g.Epochs)),
 		EpochMembers: make(map[int64][]string, len(g.EpochMembers)),
 	}
-	for k, v := range g.Members {
-		cp.Members[k] = v
-	}
-	for k, v := range g.Revoked {
-		cp.Revoked[k] = v
-	}
-	for ep, sym := range g.Epochs {
-		cp.Epochs[ep] = sym
-	}
+	maps.Copy(cp.Members, g.Members)
+	maps.Copy(cp.Revoked, g.Revoked)
+	maps.Copy(cp.Epochs, g.Epochs)
 	for ep, ms := range g.EpochMembers {
 		cp.EpochMembers[ep] = append([]string(nil), ms...)
 	}
@@ -213,13 +209,7 @@ func (r *GroupRegistry) AddMember(groupID, pubHex, role string) error {
 	next := cloneBorgGroup(g)
 	next.Members[pubHex] = role
 	delete(next.Revoked, pubHex)
-	exists := false
-	for _, m := range next.EpochMembers[next.CurrentEpoch] {
-		if m == pubHex {
-			exists = true
-			break
-		}
-	}
+	exists := slices.Contains(next.EpochMembers[next.CurrentEpoch], pubHex)
 	if !exists {
 		next.EpochMembers[next.CurrentEpoch] = append(next.EpochMembers[next.CurrentEpoch], pubHex)
 	}
@@ -287,13 +277,7 @@ func (r *GroupRegistry) EpochKey(groupID, pubHex string, epoch int64) ([32]byte,
 		epoch = g.CurrentEpoch
 	}
 	// Check membership at the requested epoch.
-	allowed := false
-	for _, m := range g.EpochMembers[epoch] {
-		if m == pubHex {
-			allowed = true
-			break
-		}
-	}
+	allowed := slices.Contains(g.EpochMembers[epoch], pubHex)
 	if !allowed {
 		return [32]byte{}, fmt.Errorf("borg: %s is not authorized for group %q epoch %d", pubHex, groupID, epoch)
 	}
@@ -320,12 +304,8 @@ func (r *GroupRegistry) GetGroup(groupID string) (*BorgGroup, bool) {
 		Revoked:      make(map[string]int64, len(g.Revoked)),
 		EpochMembers: make(map[int64][]string, len(g.EpochMembers)),
 	}
-	for k, v := range g.Members {
-		cp.Members[k] = v
-	}
-	for k, v := range g.Revoked {
-		cp.Revoked[k] = v
-	}
+	maps.Copy(cp.Members, g.Members)
+	maps.Copy(cp.Revoked, g.Revoked)
 	for ep, ms := range g.EpochMembers {
 		cp.EpochMembers[ep] = append([]string(nil), ms...)
 	}

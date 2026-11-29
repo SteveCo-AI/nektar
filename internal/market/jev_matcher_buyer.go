@@ -156,7 +156,7 @@ func buildBuyerJevOfferQuestions(
 	}
 	questions := make(map[string]jev.Question, evalCount*2+3)
 
-	for i := 0; i < evalCount; i++ {
+	for i := range evalCount {
 		so := baseRanked[i]
 		o := so.Offer
 		oid := fmt.Sprintf("o%d", i)

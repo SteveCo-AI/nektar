@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -303,8 +304,8 @@ func (e *Engine) submitSponsoredDistilledBounty(
 		if fErr != nil {
 			continue
 		}
-		for i := len(frags) - 1; i >= 0; i-- {
-			sub, ok := e.buildSignedSponsoredBountySub(ctx, frags[i], b.ID, sellerPub, provPubHex, sellerAddr)
+		for _, frag := range slices.Backward(frags) {
+			sub, ok := e.buildSignedSponsoredBountySub(ctx, frag, b.ID, sellerPub, provPubHex, sellerAddr)
 			if !ok {
 				continue
 			}
@@ -514,4 +515,3 @@ func SetMicroEarnerEnabled(mem *memory.Service, enabled bool, targetFloatSats ui
 	}
 	return st
 }
-

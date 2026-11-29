@@ -74,23 +74,9 @@ jobs:
       - name: architectural fitness checks
         run: |
           set -euo pipefail
-          # 1. Verify Rúnar compiled contract artifacts match embedded binary copies byte-for-byte.
-          for f in internal/contracts/artifacts/*.json; do
-            base="$(basename "$f")"
-            if [ -f "contracts/artifacts/$base" ]; then
-              diff -u "contracts/artifacts/$base" "$f"
-            fi
-          done
-          # 2. Verify no raw ec.PrivateKey references leak outside internal/wallet, contracts, bstack, lattice, nmu, reasoning (ARCH-S1: discovery & market forbidden!).
-          bad="$(grep -rn 'ec\.PrivateKey' internal/ cmd/ --include='*.go' --exclude='*_test.go' \
-            | grep -vE '^internal/(wallet|bstack|contracts|lattice|nmu)/' \
-            | grep -v '^internal/reasoning/grounding\.go:' || true)"
-          if [ -n "$bad" ]; then
-            echo "ERROR: raw ec.PrivateKey found outside allowed signing/custody packages:"
-            echo "$bad"
-            exit 1
-          fi
-          # 3. Verify zero external Restate sidecar SDK imports remain anywhere in Go sources or go.mod (RT-9).
+          # 1. Run Go AST architectural & key-custody fitness suite (arch_test.go).
+          go test -v .
+          # 2. Verify zero external Restate sidecar SDK imports remain anywhere in Go sources or go.mod (RT-9).
           if grep -rn 'restatedev/sdk-go' go.mod cmd/ internal/ --include='*.go' --include='go.mod'; then
             echo "ERROR: restatedev/sdk-go reference found — Nektar uses pure-Go embedded cschleiden/go-workflows"
             exit 1
@@ -146,7 +132,7 @@ jobs:
           CGO_ENABLED=0 go test -v ./...
           CGO_ENABLED=0 go run ./cmd/compile
       - name: Verify compiled artifacts match committed copies
-        run: git diff -I '"buildTimestamp":' --exit-code contracts/artifacts/ internal/contracts/artifacts/
+        run: git diff --exit-code internal/contracts/artifacts/
       - name: Crypto hardening & ASM invariant tests
         run: |
           go test -v ./internal/core -run 'TestWycheproof|TestHDPV2|TestCanonicalJSON|TestMerkleHardening'
@@ -166,8 +152,8 @@ jobs:
           go test ./internal/reputation -run=^$ -fuzz=FuzzDecodeAttestationToken -fuzztime=3s
       - name: Static crypto pre-scanner & unit tests
         run: |
-          node --test .devin/skills/crypto-audit/scripts/crypto-scan.test.mjs
-          node .devin/skills/crypto-audit/scripts/crypto-scan.mjs contracts/src --no-probe
+          node --test .agents/skills/crypto-audit/scripts/crypto-scan.test.mjs
+          node .agents/skills/crypto-audit/scripts/crypto-scan.mjs contracts/src --no-probe
       - name: govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest

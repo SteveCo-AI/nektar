@@ -66,8 +66,7 @@ func (deterministicZeroReader) Read(p []byte) (int, error) {
 // Engine executes verified Active .nkt WASM skills inside pure-Go wazero sandboxes with
 // hard memory/timeout caps and live Cedar capability enforcement.
 type Engine struct {
-	mu       sync.Mutex
-	httpCli  *http.Client
+	httpCli   *http.Client
 	compCache map[string][]byte // reserved for future pre-validated hash cache
 }
 

@@ -31,7 +31,8 @@ func (s *stubEvaluator) Evaluate(ctx context.Context, req jev.Request) (*jev.Res
 	return s.fn(ctx, req)
 }
 
-func f64p(v float64) *float64 { return &v }
+//go:fix inline
+func f64p(v float64) *float64 { return new(v) }
 
 func TestJevMatcherSellerMultiListingAndMonotonicPrivacyGates(t *testing.T) {
 	ctx := context.Background()
@@ -120,10 +121,10 @@ forbid (
 		return &jev.Response{
 			Model: "jev-1.14.0",
 			Answers: map[string]jev.Answer{
-				"best_candidate":   {Type: jev.TypeChoice, Choice: pick, Confidence: f64p(0.94)},
-				"relevance":        {Type: jev.TypeScore, Score: f64p(3.7), Confidence: f64p(0.92)},
-				"should_quote":     {Type: jev.TypeNoul, Noul: f64p(0.95)},
-				"policy_scope_fit": {Type: jev.TypeNoul, Noul: f64p(0.96)},
+				"best_candidate":   {Type: jev.TypeChoice, Choice: pick, Confidence: new(0.94)},
+				"relevance":        {Type: jev.TypeScore, Score: new(3.7), Confidence: new(0.92)},
+				"should_quote":     {Type: jev.TypeNoul, Noul: new(0.95)},
+				"policy_scope_fit": {Type: jev.TypeNoul, Noul: new(0.96)},
 				"want_risk_flag":   {Type: jev.TypeChoice, Choice: "none", Probabilities: jev.ProbabilityMap{"none": 0.99}},
 			},
 			Usage: jev.Usage{InputTokens: 210},
@@ -232,12 +233,12 @@ func TestJevMatcherBuyerRankingBoundsInjectionEscalationAndCedar(t *testing.T) {
 		return &jev.Response{
 			Model: "jev-1.14.0",
 			Answers: map[string]jev.Answer{
-				"rel_o0":           {Type: jev.TypeScore, Score: f64p(0.6), Confidence: f64p(0.90)},
-				"susp_o0":          {Type: jev.TypeNoul, Noul: f64p(0.05)},
-				"rel_o1":           {Type: jev.TypeScore, Score: f64p(3.9), Confidence: f64p(0.95)},
-				"susp_o1":          {Type: jev.TypeNoul, Noul: f64p(0.02)},
-				"best_offer":       {Type: jev.TypeChoice, Choice: "o1", Confidence: f64p(0.95)},
-				"policy_scope_fit": {Type: jev.TypeNoul, Noul: f64p(0.98)},
+				"rel_o0":           {Type: jev.TypeScore, Score: new(0.6), Confidence: new(0.90)},
+				"susp_o0":          {Type: jev.TypeNoul, Noul: new(0.05)},
+				"rel_o1":           {Type: jev.TypeScore, Score: new(3.9), Confidence: new(0.95)},
+				"susp_o1":          {Type: jev.TypeNoul, Noul: new(0.02)},
+				"best_offer":       {Type: jev.TypeChoice, Choice: "o1", Confidence: new(0.95)},
+				"policy_scope_fit": {Type: jev.TypeNoul, Noul: new(0.98)},
 				"risk_flag":        {Type: jev.TypeChoice, Choice: "none"},
 			},
 			Usage: jev.Usage{InputTokens: 320},
@@ -260,12 +261,12 @@ func TestJevMatcherBuyerRankingBoundsInjectionEscalationAndCedar(t *testing.T) {
 		return &jev.Response{
 			Model: "jev-1.14.0",
 			Answers: map[string]jev.Answer{
-				"rel_o0":           {Type: jev.TypeScore, Score: f64p(3.8), Confidence: f64p(0.9)},
-				"susp_o0":          {Type: jev.TypeNoul, Noul: f64p(0.92)},
-				"rel_o1":           {Type: jev.TypeScore, Score: f64p(0.2), Confidence: f64p(0.9)},
-				"susp_o1":          {Type: jev.TypeNoul, Noul: f64p(0.85)},
-				"best_offer":       {Type: jev.TypeChoice, Choice: "o0", Confidence: f64p(0.8)},
-				"policy_scope_fit": {Type: jev.TypeNoul, Noul: f64p(0.9)},
+				"rel_o0":           {Type: jev.TypeScore, Score: new(3.8), Confidence: new(0.9)},
+				"susp_o0":          {Type: jev.TypeNoul, Noul: new(0.92)},
+				"rel_o1":           {Type: jev.TypeScore, Score: new(0.2), Confidence: new(0.9)},
+				"susp_o1":          {Type: jev.TypeNoul, Noul: new(0.85)},
+				"best_offer":       {Type: jev.TypeChoice, Choice: "o0", Confidence: new(0.8)},
+				"policy_scope_fit": {Type: jev.TypeNoul, Noul: new(0.9)},
 				"risk_flag":        {Type: jev.TypeChoice, Choice: "prompt_injection"},
 			},
 		}, nil
@@ -283,10 +284,10 @@ func TestJevMatcherBuyerRankingBoundsInjectionEscalationAndCedar(t *testing.T) {
 		return &jev.Response{
 			Model: "jev-1.14.0",
 			Answers: map[string]jev.Answer{
-				"rel_o0":           {Type: jev.TypeScore, Score: f64p(2.6), Confidence: f64p(0.58)},
-				"susp_o0":          {Type: jev.TypeNoul, Noul: f64p(0.1)},
-				"best_offer":       {Type: jev.TypeChoice, Choice: "o0", Confidence: f64p(0.60)},
-				"policy_scope_fit": {Type: jev.TypeNoul, Noul: f64p(0.85)},
+				"rel_o0":           {Type: jev.TypeScore, Score: new(2.6), Confidence: new(0.58)},
+				"susp_o0":          {Type: jev.TypeNoul, Noul: new(0.1)},
+				"best_offer":       {Type: jev.TypeChoice, Choice: "o0", Confidence: new(0.60)},
+				"policy_scope_fit": {Type: jev.TypeNoul, Noul: new(0.85)},
 				"risk_flag":        {Type: jev.TypeChoice, Choice: "none"},
 			},
 		}, nil
@@ -307,10 +308,10 @@ when { context.relevanceBp >= 6000 && context.settledDeals >= 1 };
 		return &jev.Response{
 			Model: "jev-1.14.0",
 			Answers: map[string]jev.Answer{
-				"rel_o0":           {Type: jev.TypeScore, Score: f64p(3.8), Confidence: f64p(0.95)},
-				"susp_o0":          {Type: jev.TypeNoul, Noul: f64p(0.01)},
-				"best_offer":       {Type: jev.TypeChoice, Choice: "o0", Confidence: f64p(0.95)},
-				"policy_scope_fit": {Type: jev.TypeNoul, Noul: f64p(0.99)},
+				"rel_o0":           {Type: jev.TypeScore, Score: new(3.8), Confidence: new(0.95)},
+				"susp_o0":          {Type: jev.TypeNoul, Noul: new(0.01)},
+				"best_offer":       {Type: jev.TypeChoice, Choice: "o0", Confidence: new(0.95)},
+				"policy_scope_fit": {Type: jev.TypeNoul, Noul: new(0.99)},
 				"risk_flag":        {Type: jev.TypeChoice, Choice: "none"},
 			},
 		}, nil
@@ -523,10 +524,10 @@ func TestLiveWorkflowsJevPostMatchEscalationReplay(t *testing.T) {
 		return &jev.Response{
 			Model: "jev-1.14.0-drill",
 			Answers: map[string]jev.Answer{
-				"rel_o0":           {Type: jev.TypeScore, Score: f64p(3.0), Confidence: f64p(0.58)},
-				"susp_o0":          {Type: jev.TypeNoul, Noul: f64p(0.05)},
-				"best_offer":       {Type: jev.TypeChoice, Choice: "o0", Confidence: f64p(0.58)},
-				"policy_scope_fit": {Type: jev.TypeNoul, Noul: f64p(0.92)},
+				"rel_o0":           {Type: jev.TypeScore, Score: new(3.0), Confidence: new(0.58)},
+				"susp_o0":          {Type: jev.TypeNoul, Noul: new(0.05)},
+				"best_offer":       {Type: jev.TypeChoice, Choice: "o0", Confidence: new(0.58)},
+				"policy_scope_fit": {Type: jev.TypeNoul, Noul: new(0.92)},
 				"risk_flag":        {Type: jev.TypeChoice, Choice: "none"},
 			},
 			Usage: jev.Usage{InputTokens: 175},
@@ -581,7 +582,7 @@ func TestLiveWorkflowsJevPostMatchEscalationReplay(t *testing.T) {
 	}
 
 	var awakeableID string
-	for i := 0; i < 60; i++ {
+	for range 60 {
 		if apprs, _ := buyerMem.DB().ListPendingApprovals(); len(apprs) > 0 && apprs[0].DealID == wantID && apprs[0].AwakeableID != "" {
 			awakeableID = apprs[0].AwakeableID
 			break
@@ -594,10 +595,10 @@ func TestLiveWorkflowsJevPostMatchEscalationReplay(t *testing.T) {
 
 	time.Sleep(150 * time.Millisecond)
 
-	if err := rc.ResolveAwakeable(ctx, awakeableID, ApprovalDecision{Approved: true, DecidedBy: "operator"}); err != nil {
-		t.Fatalf("ResolveAwakeable: %v", err)
+	if err := rc.ResolveApproval(ctx, awakeableID, ApprovalDecision{Approved: true, DecidedBy: "operator"}); err != nil {
+		t.Fatalf("ResolveApproval: %v", err)
 	}
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if st, sErr := rc.BuyerDealStatus(ctx, wantID); sErr == nil && (st.Status == "offered" || st.Status == "paid_awaiting_reveal") {
 			break
 		}

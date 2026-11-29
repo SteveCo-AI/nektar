@@ -68,6 +68,7 @@ type SellCapsuleInput struct {
 type ImportCapsuleInput struct {
 	Source         string            `json:"source,omitempty"`
 	CapsuleBase64  string            `json:"capsuleBase64,omitempty"`
+	Memory         string            `json:"memory,omitempty"`
 	Repo           string            `json:"repo,omitempty"`
 	Shard          string            `json:"shard,omitempty"`
 	Branch         string            `json:"branch,omitempty"`
@@ -81,7 +82,7 @@ func normalizeCapsuleDomains(domains []string, single string) []string {
 	var out []string
 	seen := make(map[string]bool)
 	add := func(raw string) {
-		for _, part := range strings.Split(raw, ",") {
+		for part := range strings.SplitSeq(raw, ",") {
 			d := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(part), "#"))
 			if d != "" && !seen[d] {
 				seen[d] = true
@@ -656,7 +657,7 @@ func (tb *Toolbox) ExecImportCapsule(ctx context.Context, in ImportCapsuleInput)
 		return nil, err
 	}
 
-	impRes, err := tb.mem.ImportCapsuleWithOpts(ctx, raw, chirpURL, firstNonEmpty(in.Repo, in.Shard), in.Branch, true, &memory.CapsuleImportOpts{
+	impRes, err := tb.mem.ImportCapsuleWithOpts(ctx, raw, chirpURL, firstNonEmpty(in.Memory, in.Repo, in.Shard), in.Branch, true, &memory.CapsuleImportOpts{
 		Principal:     principalPtr,
 		MergeStrategy: in.Strategy,
 		Resolutions:   in.Resolutions,

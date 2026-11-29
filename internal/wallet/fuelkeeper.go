@@ -103,10 +103,7 @@ func (f *FuelKeeper) RunOnce(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	prof := f.engine.profile
-	lowWater := prof.FuelTarget * prof.LowWaterPct / 100
-	if lowWater < 1 {
-		lowWater = 1
-	}
+	lowWater := max(prof.FuelTarget*prof.LowWaterPct/100, 1)
 	// On live wallets with zero confirmed balance, never cannibalize unconfirmed change chains
 	// past 1/3 of MaxUnprovenDepth so real user/hub transactions keep ample depth headroom.
 	if !f.engine.cfg.InMemoryStore && bal.ConfirmedSats == 0 && f.engine.cfg.MaxUnprovenDepth > 0 {

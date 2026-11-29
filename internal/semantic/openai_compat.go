@@ -110,11 +110,11 @@ func NewOpenAICompatEmbedder(cfg OpenAICompatConfig) (*OpenAICompatEmbedder, err
 	}, nil
 }
 
-func (e *OpenAICompatEmbedder) ModelID() string   { return ProviderOpenAICompat + ":" + e.model }
-func (e *OpenAICompatEmbedder) Dim() int          { return int(e.dim.Load()) }
-func (e *OpenAICompatEmbedder) IsLocal() bool     { return e.isLoopback }
+func (e *OpenAICompatEmbedder) ModelID() string     { return ProviderOpenAICompat + ":" + e.model }
+func (e *OpenAICompatEmbedder) Dim() int            { return int(e.dim.Load()) }
+func (e *OpenAICompatEmbedder) IsLocal() bool       { return e.isLoopback }
 func (e *OpenAICompatEmbedder) AllowsPrivate() bool { return e.isLoopback || e.allowCloudPrivate }
-func (e *OpenAICompatEmbedder) Endpoint() string  { return e.endpointURL }
+func (e *OpenAICompatEmbedder) Endpoint() string    { return e.endpointURL }
 
 // Embed computes a single L2-normalized embedding via POST /v1/embeddings.
 func (e *OpenAICompatEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
@@ -135,10 +135,7 @@ func (e *OpenAICompatEmbedder) EmbedBatch(ctx context.Context, texts []string) (
 	}
 	out := make([][]float32, 0, len(texts))
 	for start := 0; start < len(texts); start += maxEmbedBatchSize {
-		end := start + maxEmbedBatchSize
-		if end > len(texts) {
-			end = len(texts)
-		}
+		end := min(start+maxEmbedBatchSize, len(texts))
 		chunk, err := e.embedChunk(ctx, texts[start:end])
 		if err != nil {
 			return nil, err

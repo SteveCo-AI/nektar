@@ -64,8 +64,8 @@ func walletImport(args []string) error {
 	_ = fs.Parse(args)
 
 	beefHex := strings.TrimSpace(*beefFlag)
-	if strings.HasPrefix(beefHex, "@") {
-		raw, err := os.ReadFile(strings.TrimPrefix(beefHex, "@"))
+	if after, ok := strings.CutPrefix(beefHex, "@"); ok {
+		raw, err := os.ReadFile(after)
 		if err != nil {
 			return err
 		}

@@ -136,7 +136,7 @@ func TestAllowPubRateHardCapAndPrefixRejectsPipe(t *testing.T) {
 	}
 	defer node.Close()
 
-	for i := 0; i < maxRateBuckets+200; i++ {
+	for i := range maxRateBuckets + 200 {
 		node.allowPubRate(fmt.Sprintf("pub-%d", i))
 	}
 	node.mu.RLock()

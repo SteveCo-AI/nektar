@@ -75,7 +75,7 @@ func TestDynamicPriceController_RatchetDecayAndPriorityDiscount(t *testing.T) {
 	if p1 <= 100 {
 		t.Fatalf("expected ratchet up above 100, got %d", p1)
 	}
-	for i := 0; i < 30; i++ {
+	for i := range 30 {
 		st.OnDemandHit(100, 9500, now+int64(i))
 	}
 	if st.CurrentPriceSats != 200 {

@@ -490,11 +490,11 @@ type FastMarketJournal struct {
 	spendReserved map[string]uint64
 	nowFn         func() time.Time
 
-	commitCh   chan asyncBuyerCommitJob
-	stopCh     chan struct{}
-	wg         sync.WaitGroup
-	mem        *memory.Service
-	closeOnce  sync.Once
+	commitCh  chan asyncBuyerCommitJob
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
+	mem       *memory.Service
+	closeOnce sync.Once
 }
 
 type cachedFragEntry struct {
@@ -780,7 +780,7 @@ func (j *FastMarketJournal) ClaimPaymentAtomic(txid string, inputs []string) err
 	for _, in := range inputs {
 		mask |= 1 << uint(journalStripeIdx(in))
 	}
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		if (mask & (1 << uint(i))) != 0 {
 			j.claimStripes[i].Lock()
 			defer j.claimStripes[i].Unlock()
@@ -817,7 +817,7 @@ func (j *FastMarketJournal) ReleasePaymentClaim(txid string, inputs []string) {
 	for _, in := range inputs {
 		mask |= 1 << uint(journalStripeIdx(in))
 	}
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		if (mask & (1 << uint(i))) != 0 {
 			j.claimStripes[i].Lock()
 			defer j.claimStripes[i].Unlock()

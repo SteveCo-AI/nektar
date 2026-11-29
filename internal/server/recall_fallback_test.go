@@ -46,7 +46,7 @@ func TestPerQuery402BuyerRecallFallbackAndFailClosedSafety(t *testing.T) {
 		mkt := market.NewEngine(mem, market.DefaultPolicy()) //nolint:contextcheck // test fixture setup
 		disc := discovery.New(mem, nil, nil)                 //nolint:contextcheck // test fixture setup
 		wd := autonomy.NewWatchdog(autonomy.Config{Network: "memory", PeerConsecutiveFailures: 2})
-		broker := market.NewBroker(mem, mkt, disc, market.BrokerConfig{Watchdog: wd}) //nolint:contextcheck // test fixture setup
+		broker := market.NewBroker(mem, mkt, disc, market.BrokerConfig{Watchdog: wd})       //nolint:contextcheck // test fixture setup
 		app, err := NewApp(mem, mkt, Config{Discovery: disc, Broker: broker, Watchdog: wd}) //nolint:contextcheck // test fixture setup
 		if err != nil {
 			broker.Stop()    //nolint:contextcheck // test fixture setup
@@ -168,7 +168,7 @@ func TestPerQuery402BuyerRecallFallbackAndFailClosedSafety(t *testing.T) {
 	defer spoofSrv.Close()
 
 	expectedPub := "021111111111111111111111111111111111111111111111111111111111111111"
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if _, err := buyerBroker.QueryPeer402(ctx, market.PeerQueryRequest{
 			QueryEndpoint: spoofSrv.URL,
 			SellerPub:     expectedPub,

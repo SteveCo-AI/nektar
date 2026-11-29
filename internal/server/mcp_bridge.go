@@ -301,9 +301,9 @@ func writeBridgeHTTPResponse(out io.Writer, reqID json.RawMessage, hasID bool, s
 		return
 	}
 	if strings.Contains(ct, "text/event-stream") {
-		for _, ln := range strings.Split(string(body), "\n") {
-			if strings.HasPrefix(ln, "data: ") {
-				payload := strings.TrimSpace(strings.TrimPrefix(ln, "data: "))
+		for ln := range strings.SplitSeq(string(body), "\n") {
+			if after, ok := strings.CutPrefix(ln, "data: "); ok {
+				payload := strings.TrimSpace(after)
 				if payload != "" && isValidJSONRPCFrame([]byte(payload)) {
 					_, _ = fmt.Fprintln(out, payload)
 				}

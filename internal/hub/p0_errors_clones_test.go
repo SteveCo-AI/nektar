@@ -132,7 +132,7 @@ func TestParseHubSubmitBEEFBoundaries(t *testing.T) {
 
 	// 4. Inputless BEEF with >16 outputs MUST be rejected.
 	manyOutTx := transaction.NewTransaction()
-	for i := 0; i < 17; i++ {
+	for range 17 {
 		ls := &script.Script{}
 		_ = ls.AppendOpcodes(script.OpFALSE, script.OpRETURN)
 		manyOutTx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: ls})

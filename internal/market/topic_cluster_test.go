@@ -59,8 +59,8 @@ func TestTopicClusterJevAndDeterministicFallback(t *testing.T) {
 	}
 
 	// 3. Expanded domains converge onto the exact same overlay lane.
-	sellDoms := ExpandDomainsWithClusters(context.Background(), jm, []string{"calisthenics"}, "")
-	wantDoms := ExpandDomainsWithClusters(context.Background(), jm, []string{"sports"}, "")
+	sellDoms := ExpandDomainsWithCorrelations(context.Background(), jm, []string{"calisthenics"}, "", nil)
+	wantDoms := ExpandDomainsWithCorrelations(context.Background(), jm, []string{"sports"}, "", nil)
 	sellLanes := lanesForDomains("memory", sellDoms)
 	wantLanes := lanesForDomains("memory", wantDoms)
 	sharedLane := bstack.LaneOf("memory", "cluster:sports-fitness")

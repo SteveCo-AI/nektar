@@ -73,7 +73,7 @@ func BenchmarkAnchorAppend(b *testing.B) {
 func BenchmarkVerifyFragment16Leaf(b *testing.B) {
 	ctx := context.Background()
 	svc := newBenchService(b)
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		if _, err := svc.Remember(ctx, RememberInput{
 			Shard: "spv",
 			Text:  fmt.Sprintf("leaf %d", i),
@@ -137,8 +137,8 @@ func BenchmarkMangleDatalog601Facts(b *testing.B) {
 	// matching v0.3 BENCHMARKS.md "2 rules, 601 EDB facts").
 	var sb strings.Builder
 	count := 0
-	for c := 0; c < 25; c++ {
-		for n := 0; n < 24; n++ {
+	for c := range 25 {
+		for n := range 24 {
 			fmt.Fprintf(&sb, "edge(\"c%d_n%d\", \"c%d_n%d\").\n", c, n, c, n+1)
 			count++
 		}

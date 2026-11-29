@@ -106,7 +106,7 @@ func buildTrivialCovenantFixture(t *testing.T, outSats uint64) (*transaction.Tra
 		Path: [][]*transaction.PathElement{{{
 			Offset: 0,
 			Hash:   parent.TxID(),
-			Txid:   boolPtr(true),
+			Txid:   new(true),
 		}}},
 	}
 
@@ -125,7 +125,8 @@ func buildTrivialCovenantFixture(t *testing.T, outSats uint64) (*transaction.Tra
 	return parent, spend, &opTrue
 }
 
-func boolPtr(b bool) *bool { return &b }
+//go:fix inline
+func boolPtr(b bool) *bool { return new(b) }
 
 // TestRCA_S1_ClientModeCovenantSpendGuardAndUnknown verifies Mode B (client mode) in BuildCovenantSpendTx:
 //  1. SpendGuard cap rejects BEFORE p.wallet.CreateAction is ever called.

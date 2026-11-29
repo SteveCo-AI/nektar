@@ -15,7 +15,7 @@ Shared lock-free across Claude Code, Hermes Agent, Codex CLI, OpenAI SDKs, Antig
 ## 1. Memory & Grounding Loop
 
 1. **Recall first:** Before answering a factual question that may live in memory, call `recall`
-   (`query`, optional `repo`/`shard`, `branch`, or `atCommit` for time-travel). Omit `shard` to search all readable repos including `welcome`.
+   (`query`, optional `memory`, `branch`, or `atCommit` such as `"anchor/0"` for time-travel). Omit `memory` to search all readable memories including `welcome`.
 2. **Ground every claim:** Route factual answers through `groundedAnswer` using citations (`cites: [{shard, seq}]`), verbatim `quotes`, or Google Mangle Datalog entailment. Unsupported claims are stripped automatically.
 3. **Preserve the receipt footer verbatim:**
 
@@ -25,7 +25,7 @@ Shared lock-free across Claude Code, Hermes Agent, Codex CLI, OpenAI SDKs, Antig
    ```
 
    Never fabricate a receipt token. If nothing grounded, state honestly that the answer is ungrounded.
-4. **Save durable notes:** Call `remember {shard, text, path?, commitMessage?, public?}` (private CLKA-encrypted by default unless `public: true`). Call `forget {shard, seq}` to shred local plaintext while preserving Merkle lineage.
+4. **Save durable notes:** Call `remember {memory, text, path?, commitMessage?, public?}` (private CLKA-encrypted by default unless `public: true`). Call `forget {shard, seq}` to shred local plaintext while preserving Merkle lineage.
 5. **Honest boundary:** Proofs establish **recorded + unaltered + derivable** with unbroken `NektarAnchor` UTXO lineage — never that a memory's content is objectively _true_.
 
 ## 2. 1-Call Capsule Market (Buy, Sell & Share `.nkt` Capsules)
@@ -74,9 +74,9 @@ When the user asks to ingest a folder, Obsidian vault, codebase, document, PDF, 
    ```
 3. **1-Call Market Capsule Publishing:** Pass `"sell": true, "domains": ["ops"], "priceSats": 50, "exportPath": "./capsule.nkt"` to run fail-closed secret scrubbing (`scrub.go`), batch-anchor, arm the Hub listing, and export a shareable `.nkt` capsule in one step (raw binary bytes are omitted from public capsules unless `includeRaw: true`).
 
-## 4. LightBSV Hub Discovery & Git Repo Power Tools
+## 4. LightBSV Hub Discovery & Git-Native Memory Power Tools
 
 - **Discover & Join Hubs (`peers`):** Call `peers {refresh: true}` to inspect connected & community LightBSV Hubs (BRC-180 `/manifest.json`), `bfinger` handles, and open satoshi bounties. Call `peers {joinHub: "https://hub.example.com"}` to opt in to a community Hub.
 - **Deploy Your Own Zero-Docker Hub (CLI):** `nektar hub up --auto-ip` (or `--domain hub.example.com` / `--tunnel`; add `--mainnet --confirm I_UNDERSTAND` on Mainnet).
-- **Git Memory Repo Operations (`repo`):** `action` supports `list`, `log`, `show`, `tree`, `read`, `diff`, `blame`, `verify`, `commit`, `rm`, `branch`, `fork`, `merge`, `cherryPick`, `revert`, `tag`, `export`, `import`, `prove`, and `rotate`.
+- **Git-Native Memory Operations (`memory` MCP tool / `nektar <git-verb>` CLI):** `action` supports `list`, `log`, `show`, `tree`, `read`, `diff`, `blame`, `verify`, `commit`, `rm`, `branch`, `fork`, `merge`, `cherryPick`, `revert`, `tag`, `bisect`, `export`, `import`, `prove`, and `rotate` (CLI: `nektar switch`, `commit`, `log`, `diff`, `blame`, `branch`, `merge`, `tag`, `bisect`, `export`, `import`, `verify`).
 - **Diagnostics & Funding:** Call `doctor {}`, `fund {faucet?: true}`, or `deals {}`.

@@ -1,44 +1,9 @@
 package core
 
 import (
-	"context"
 	"sync"
 	"time"
-
-	"github.com/cenkalti/backoff/v5"
 )
-
-// NewExpBackoff returns a jittered exponential backoff policy backed by cenkalti/backoff/v5.
-func NewExpBackoff(initial, maxInterval time.Duration) *backoff.ExponentialBackOff {
-	if initial <= 0 {
-		initial = 200 * time.Millisecond
-	}
-	if maxInterval < initial {
-		maxInterval = initial * 30
-	}
-	b := backoff.NewExponentialBackOff()
-	b.InitialInterval = initial
-	b.MaxInterval = maxInterval
-	b.Multiplier = 2.0
-	b.RandomizationFactor = 0.25
-	b.Reset()
-	return b
-}
-
-// SleepContext pauses for d or returns ctx.Err() immediately on cancellation without leaking timers.
-func SleepContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
-}
 
 type keyBackoffItem[K comparable] struct {
 	attempts int

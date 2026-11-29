@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -234,10 +234,10 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 	)
 	domains := make([]string, numSellers*2)
 	sellers := make([]*scaleAgentNode, numSellers)
-	for s := 0; s < numSellers; s++ {
+	for s := range numSellers {
 		sn := openScaleAgentNode(t, ctx, fmt.Sprintf("seller-%d", s), shared, hubURLs, true, 16)
 		sellers[s] = sn
-		for d := 0; d < 2; d++ {
+		for d := range 2 {
 			domIdx := s*2 + d
 			dom := fmt.Sprintf("scale-dom-%d", domIdx)
 			shard := fmt.Sprintf("shard-%d", domIdx)
@@ -264,7 +264,7 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 	}
 
 	buyers := make([]*scaleAgentNode, numBuyers)
-	for b := 0; b < numBuyers; b++ {
+	for b := range numBuyers {
 		bn := openScaleAgentNode(t, ctx, fmt.Sprintf("buyer-%d", b), shared, hubURLs, false, salesPerBuyer+16)
 		buyers[b] = bn
 		bn.broker.Start(ctx)
@@ -287,7 +287,7 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 	// 2b. Verify sub-500ms p99 end-to-end P2P latency SLA across 10 uncontended sales over the sharded Hubs!
 	const slaProbes = 10
 	probeLats := make([]time.Duration, 0, slaProbes)
-	for p := 0; p < slaProbes; p++ {
+	for p := range slaProbes {
 		domIdx := p % len(domains)
 		t0 := time.Now()
 		deal, pErr := buyers[p%len(buyers)].broker.Want(ctx, market.WantRequest{
@@ -302,7 +302,7 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 		}
 		probeLats = append(probeLats, time.Since(t0))
 	}
-	sort.Slice(probeLats, func(i, j int) bool { return probeLats[i] < probeLats[j] })
+	slices.Sort(probeLats)
 	probeP50 := probeLats[len(probeLats)/2]
 	probeP99 := probeLats[len(probeLats)-1]
 	if probeP99 >= 500*time.Millisecond {
@@ -321,16 +321,16 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 		errs       []error
 	)
 	burstStart := time.Now()
-	for b := 0; b < numBuyers; b++ {
+	for b := range numBuyers {
 		buyer := buyers[b]
 		// 4 concurrent purchase workers per buyer = 32 simultaneous cluster deal streams!
 		const workersPerBuyer = 4
 		jobs := make(chan int, salesPerBuyer)
-		for j := 0; j < salesPerBuyer; j++ {
+		for j := range salesPerBuyer {
 			jobs <- j
 		}
 		close(jobs)
-		for w := 0; w < workersPerBuyer; w++ {
+		for range workersPerBuyer {
 			wg.Add(1)
 			go func(bn *scaleAgentNode, bIdx int) {
 				defer wg.Done()
@@ -445,7 +445,7 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 	}
 
 	// Compute latency percentiles & cluster TPS!
-	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	slices.Sort(latencies)
 	p50 := latencies[len(latencies)*50/100]
 	p95 := latencies[len(latencies)*95/100]
 	p99 := latencies[len(latencies)*99/100]

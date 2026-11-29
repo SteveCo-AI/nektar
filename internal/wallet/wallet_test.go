@@ -149,32 +149,32 @@ func TestBRC100ConformanceRoundTrip(t *testing.T) {
 	proto := sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar test"}
 	cpSelf := sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf}
 	encRes, err := alice.Encrypt(ctx, sdkwallet.EncryptArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{ProtocolID: proto, KeyID: "k1", Counterparty: cpSelf},
-		Plaintext:      []byte("hello verifiable memory"),
+		ProtocolID: proto, KeyID: "k1", Counterparty: cpSelf,
+		Plaintext: []byte("hello verifiable memory"),
 	}, "test")
 	if err != nil {
 		t.Fatalf("Encrypt: %v", err)
 	}
 	decRes, err := alice.Decrypt(ctx, sdkwallet.DecryptArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{ProtocolID: proto, KeyID: "k1", Counterparty: cpSelf},
-		Ciphertext:     encRes.Ciphertext,
+		ProtocolID: proto, KeyID: "k1", Counterparty: cpSelf,
+		Ciphertext: encRes.Ciphertext,
 	}, "test")
 	if err != nil || !bytes.Equal(decRes.Plaintext, []byte("hello verifiable memory")) {
 		t.Fatalf("Decrypt mismatch: %q, err=%v", decRes.Plaintext, err)
 	}
 	sigRes, err := alice.CreateSignature(ctx, sdkwallet.CreateSignatureArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{ProtocolID: proto, KeyID: "k1", Counterparty: cpSelf},
-		Data:           []byte("sign me"),
+		ProtocolID: proto, KeyID: "k1", Counterparty: cpSelf,
+		Data: []byte("sign me"),
 	}, "test")
 	if err != nil {
 		t.Fatalf("CreateSignature: %v", err)
 	}
 	forSelf := true
 	verRes, err := alice.VerifySignature(ctx, sdkwallet.VerifySignatureArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{ProtocolID: proto, KeyID: "k1", Counterparty: cpSelf},
-		ForSelf:        &forSelf,
-		Data:           []byte("sign me"),
-		Signature:      sigRes.Signature,
+		ProtocolID: proto, KeyID: "k1", Counterparty: cpSelf,
+		ForSelf:   &forSelf,
+		Data:      []byte("sign me"),
+		Signature: sigRes.Signature,
 	}, "test")
 	if err != nil || !verRes.Valid {
 		t.Fatalf("VerifySignature: %+v, err=%v", verRes, err)
@@ -359,13 +359,11 @@ func TestWalletConcurrentLoad(t *testing.T) {
 		errs      []error
 	)
 	start := time.Now()
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < txsPerWorker; i++ {
+	for range workers {
+		wg.Go(func() {
+			for range txsPerWorker {
 				var lastErr error
-				for retry := 0; retry < 4; retry++ {
+				for range 4 {
 					res, err := eng.Send(ctx, SendArgs{
 						ToAddress:   destAddr,
 						Satoshis:    sendEach,
@@ -386,7 +384,7 @@ func TestWalletConcurrentLoad(t *testing.T) {
 					errMu.Unlock()
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	elapsed := time.Since(start)

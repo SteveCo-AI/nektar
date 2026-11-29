@@ -255,8 +255,8 @@ func resolveIngestRepoName(explicitRepo, src string, extracted []ExtractedDoc) s
 	switch {
 	case strings.HasPrefix(strings.ToLower(src), "http://") || strings.HasPrefix(strings.ToLower(src), "https://"):
 		raw = "web-ingest"
-		if idx := strings.Index(src, "://"); idx >= 0 {
-			hostPath := strings.Trim(src[idx+3:], "/")
+		if _, after, ok := strings.Cut(src, "://"); ok {
+			hostPath := strings.Trim(after, "/")
 			if slash := strings.IndexByte(hostPath, '/'); slash > 0 {
 				hostPath = hostPath[:slash]
 			}

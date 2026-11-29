@@ -33,10 +33,7 @@ func NewLoopGuard(capacity int) *LoopGuard {
 	if capacity <= 0 {
 		capacity = DefaultLoopGuardCap
 	}
-	shardCap := (capacity + numLoopGuardShards - 1) / numLoopGuardShards
-	if shardCap < 1 {
-		shardCap = 1
-	}
+	shardCap := max((capacity+numLoopGuardShards-1)/numLoopGuardShards, 1)
 	g := &LoopGuard{}
 	for i := range g.shards {
 		g.shards[i] = loopGuardShard{

@@ -41,12 +41,12 @@ type PackSkillResult struct {
 
 // RunSkillInput invokes a verified Active .nkt WASM skill inside wazero with live Cedar enforcement.
 type RunSkillInput struct {
-	Shard       string           `json:"shard,omitempty"`
-	SkillName   string           `json:"skillName,omitempty"`
-	CapsuleRaw  []byte           `json:"-"`
-	Input       []byte           `json:"input,omitempty"`
-	Principal   policy.Principal `json:"principal,omitempty"`
-	RepoRoot    string           `json:"repoRoot,omitempty"`
+	Shard      string           `json:"shard,omitempty"`
+	SkillName  string           `json:"skillName,omitempty"`
+	CapsuleRaw []byte           `json:"-"`
+	Input      []byte           `json:"input,omitempty"`
+	Principal  policy.Principal `json:"principal"`
+	RepoRoot   string           `json:"repoRoot,omitempty"`
 }
 
 // PackSkill signs a SkillManifest with the node's identity key and commits both the .wasm module
@@ -235,7 +235,10 @@ func (s *Service) RunSkill(ctx context.Context, in RunSkillInput) (*sandbox.Exec
 			MemoryMode: s.port.Network() == "memory",
 		})
 		if err != nil || !rep.OK {
-			return nil, fmt.Errorf("memory: capsule verification failed: %s (%v)", rep.Reason, err)
+			if err != nil {
+				return nil, fmt.Errorf("memory: capsule verification failed: %s (%w)", rep.Reason, err)
+			}
+			return nil, fmt.Errorf("memory: capsule verification failed: %s", rep.Reason)
 		}
 		byPath := make(map[string]memrepo.BlobObject, len(capObj.Blobs))
 		for _, b := range capObj.Blobs {

@@ -259,7 +259,7 @@ func TestDockGooseMergesExistingExtensionsWithoutDuplicateKey(t *testing.T) {
 	if strings.Count(afterStr, "\nextensions:")+strings.Count("\n"+afterStr, "\nextensions:") != 1 {
 		// Count top-level extensions: occurrences cleanly
 		count := 0
-		for _, ln := range strings.Split(afterStr, "\n") {
+		for ln := range strings.SplitSeq(afterStr, "\n") {
 			if strings.HasPrefix(ln, "extensions:") {
 				count++
 			}

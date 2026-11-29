@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"sort"
 	"strconv"
@@ -162,7 +163,7 @@ const (
 // AutonomyConfig controls opt-in unattended market loops (fail-closed false by default).
 type AutonomyConfig struct {
 	AutoQueryOnMiss        bool   `json:"autoQueryOnMiss"`
-	MaxAutoQuerySats       uint64 `json:"maxAutoQuerySats"`       // default 50 sats/query
+	MaxAutoQuerySats       uint64 `json:"maxAutoQuerySats"` // default 50 sats/query
 	AutoWantOnMiss         bool   `json:"autoWantOnMiss"`
 	AutoWantMissThreshold  int    `json:"autoWantMissThreshold"`  // default 3 misses in 24h
 	AutoWantMaxPerDay      int    `json:"autoWantMaxPerDay"`      // default 3 auto-wants/24h
@@ -176,25 +177,25 @@ type AutonomyConfig struct {
 type Policy struct {
 	mu                       sync.RWMutex
 	db                       *store.DB
-	KillSwitch               bool            `json:"killSwitch"`
-	MaxSatsPerDeal           uint64          `json:"maxSatsPerDeal"`
-	MaxSatsPerDay            uint64          `json:"maxSatsPerDay"`
-	ZeroConfMaxSats          uint64          `json:"zeroConfMaxSats"`
-	ZeroConfMaxAggregateSats uint64          `json:"zeroConfMaxAggregateSats,omitempty"`
-	MaxUnconfirmedAncestors  int             `json:"maxUnconfirmedAncestors,omitempty"`
-	AllowedDomains           map[string]bool `json:"allowedDomains,omitempty"`
-	BlockedSellers           map[string]bool `json:"blockedSellers,omitempty"`
-	PreferredSellers         map[string]bool `json:"preferredSellers,omitempty"`
-	DailySpentSats           uint64          `json:"dailySpentSats"`
-	MaxHubSubmitFeeSats      uint64          `json:"maxHubSubmitFeeSats,omitempty"`
-	MaxHubBboxFeeSats        uint64          `json:"maxHubBboxFeeSats,omitempty"`
-	MaxHubEgressTopupSats    uint64          `json:"maxHubEgressTopupSats,omitempty"`
-	MaxHubFeeSatsPerDay      uint64          `json:"maxHubFeeSatsPerDay,omitempty"`
-	DailyHubFeesSpentSats    uint64          `json:"dailyHubFeesSpentSats,omitempty"`
-	BuyerApproved            bool            `json:"buyerApproved"`
-	SellerApproved           bool            `json:"sellerApproved"`
-	EscrowMode               string          `json:"escrowMode,omitempty"`    // auto (default) | always | off
-	EscrowMinSats            uint64          `json:"escrowMinSats,omitempty"` // default 500 sats in auto mode
+	KillSwitch               bool              `json:"killSwitch"`
+	MaxSatsPerDeal           uint64            `json:"maxSatsPerDeal"`
+	MaxSatsPerDay            uint64            `json:"maxSatsPerDay"`
+	ZeroConfMaxSats          uint64            `json:"zeroConfMaxSats"`
+	ZeroConfMaxAggregateSats uint64            `json:"zeroConfMaxAggregateSats,omitempty"`
+	MaxUnconfirmedAncestors  int               `json:"maxUnconfirmedAncestors,omitempty"`
+	AllowedDomains           map[string]bool   `json:"allowedDomains,omitempty"`
+	BlockedSellers           map[string]bool   `json:"blockedSellers,omitempty"`
+	PreferredSellers         map[string]bool   `json:"preferredSellers,omitempty"`
+	DailySpentSats           uint64            `json:"dailySpentSats"`
+	MaxHubSubmitFeeSats      uint64            `json:"maxHubSubmitFeeSats,omitempty"`
+	MaxHubBboxFeeSats        uint64            `json:"maxHubBboxFeeSats,omitempty"`
+	MaxHubEgressTopupSats    uint64            `json:"maxHubEgressTopupSats,omitempty"`
+	MaxHubFeeSatsPerDay      uint64            `json:"maxHubFeeSatsPerDay,omitempty"`
+	DailyHubFeesSpentSats    uint64            `json:"dailyHubFeesSpentSats,omitempty"`
+	BuyerApproved            bool              `json:"buyerApproved"`
+	SellerApproved           bool              `json:"sellerApproved"`
+	EscrowMode               string            `json:"escrowMode,omitempty"`    // auto (default) | always | off
+	EscrowMinSats            uint64            `json:"escrowMinSats,omitempty"` // default 500 sats in auto mode
 	AIMatching               *AIMatchingPolicy `json:"aiMatching,omitempty"`
 	Autonomy                 AutonomyConfig    `json:"autonomy"`
 	pinnedOperatorPub        string
@@ -729,9 +730,7 @@ func (p *Policy) CanSpendForDomains(sellerPub string, domains []string, sats uin
 	var allowedCopy map[string]bool
 	if len(p.AllowedDomains) > 0 {
 		allowedCopy = make(map[string]bool, len(p.AllowedDomains))
-		for k, v := range p.AllowedDomains {
-			allowedCopy[k] = v
-		}
+		maps.Copy(allowedCopy, p.AllowedDomains)
 	}
 	p.mu.RUnlock()
 	if kill {

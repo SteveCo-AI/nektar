@@ -202,8 +202,7 @@ func TestHubSQLiteRestartFederationBboxAndBounties(t *testing.T) {
 		t.Fatalf("NewNode 2: %v", err)
 	}
 	defer node2.Close()
-	fedCtx, fedCancel := context.WithCancel(context.Background())
-	defer fedCancel()
+	fedCtx := t.Context()
 	node2.StartPlaneRelay(fedCtx, []string{ts1.URL})
 
 	deadline := time.Now().Add(4 * time.Second)
@@ -354,8 +353,7 @@ func TestHubCloseDrainsActiveSSEImmediately(t *testing.T) {
 	}
 	ts := httptest.NewServer(node.Handler())
 
-	sseCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	sseCtx := t.Context()
 	req, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/events", nil)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {

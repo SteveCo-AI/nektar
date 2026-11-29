@@ -307,12 +307,10 @@ func (p *Port) txWithContext(ctx context.Context, txid string) *transaction.Tran
 // SignDigest signs a 32-byte digest under Nektar's BRC-43 identity key using wallet.Interface.
 func (p *Port) SignDigest(ctx context.Context, digest []byte) ([]byte, error) {
 	res, err := p.signer.CreateSignature(ctx, sdkwallet.CreateSignatureArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar provenance"},
-			KeyID:      "default",
-			Counterparty: sdkwallet.Counterparty{
-				Type: sdkwallet.CounterpartyTypeSelf,
-			},
+		ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar provenance"},
+		KeyID:      "default",
+		Counterparty: sdkwallet.Counterparty{
+			Type: sdkwallet.CounterpartyTypeSelf,
 		},
 		HashToDirectlySign: digest,
 	}, Originator)
@@ -325,12 +323,10 @@ func (p *Port) SignDigest(ctx context.Context, digest []byte) ([]byte, error) {
 // SigningPubKey returns the public key corresponding to SignDigest.
 func (p *Port) SigningPubKey(ctx context.Context) (*ec.PublicKey, error) {
 	res, err := p.signer.GetPublicKey(ctx, sdkwallet.GetPublicKeyArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar provenance"},
-			KeyID:      "default",
-			Counterparty: sdkwallet.Counterparty{
-				Type: sdkwallet.CounterpartyTypeSelf,
-			},
+		ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar provenance"},
+		KeyID:      "default",
+		Counterparty: sdkwallet.Counterparty{
+			Type: sdkwallet.CounterpartyTypeSelf,
 		},
 	}, Originator)
 	if err != nil {
@@ -354,12 +350,10 @@ func (p *Port) DeriveRepoGenesisPubKey(ctx context.Context, repo, branch string)
 		branch = "main"
 	}
 	res, err := p.signer.GetPublicKey(ctx, sdkwallet.GetPublicKeyArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar repo"},
-			KeyID:      repo + ":" + branch,
-			Counterparty: sdkwallet.Counterparty{
-				Type: sdkwallet.CounterpartyTypeSelf,
-			},
+		ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar repo"},
+		KeyID:      repo + ":" + branch,
+		Counterparty: sdkwallet.Counterparty{
+			Type: sdkwallet.CounterpartyTypeSelf,
 		},
 	}, Originator)
 	if err != nil {
@@ -375,12 +369,10 @@ func (p *Port) EncryptAtRest(ctx context.Context, keyID string, plaintext []byte
 		return nil, errors.New("chain: wallet unavailable for EncryptAtRest")
 	}
 	res, err := p.wallet.Encrypt(ctx, sdkwallet.EncryptArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar storage"},
-			KeyID:      keyID,
-			Counterparty: sdkwallet.Counterparty{
-				Type: sdkwallet.CounterpartyTypeSelf,
-			},
+		ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar storage"},
+		KeyID:      keyID,
+		Counterparty: sdkwallet.Counterparty{
+			Type: sdkwallet.CounterpartyTypeSelf,
 		},
 		Plaintext: plaintext,
 	}, Originator)
@@ -396,12 +388,10 @@ func (p *Port) DecryptAtRest(ctx context.Context, keyID string, ciphertext []byt
 		return nil, errors.New("chain: wallet unavailable for DecryptAtRest")
 	}
 	res, err := p.wallet.Decrypt(ctx, sdkwallet.DecryptArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar storage"},
-			KeyID:      keyID,
-			Counterparty: sdkwallet.Counterparty{
-				Type: sdkwallet.CounterpartyTypeSelf,
-			},
+		ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar storage"},
+		KeyID:      keyID,
+		Counterparty: sdkwallet.Counterparty{
+			Type: sdkwallet.CounterpartyTypeSelf,
 		},
 		Ciphertext: ciphertext,
 	}, Originator)
@@ -427,12 +417,10 @@ func (p *Port) DeriveLatticeRoot(ctx context.Context, shard string, epoch uint64
 	}
 	data := core.Concat([]byte("nektar:lattice:root:v1"), core.Field([]byte(shard)), core.U64LE(epoch))
 	res, err := p.wallet.CreateHMAC(ctx, sdkwallet.CreateHMACArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar lattice"},
-			KeyID:      fmt.Sprintf("%s:%d", shard, epoch),
-			Counterparty: sdkwallet.Counterparty{
-				Type: sdkwallet.CounterpartyTypeSelf,
-			},
+		ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar lattice"},
+		KeyID:      fmt.Sprintf("%s:%d", shard, epoch),
+		Counterparty: sdkwallet.Counterparty{
+			Type: sdkwallet.CounterpartyTypeSelf,
 		},
 		Data: data,
 	}, Originator)

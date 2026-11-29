@@ -89,10 +89,10 @@ func TestGear2NektarGrothClaimAndBuyGatedChronicleVM(t *testing.T) {
 		ZKLeaf:        leaf0,
 		Index:         0,
 	}
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		w.KeyBytes[i] = uints.NewU8(k[i])
 	}
-	for i := 0; i < poseidon2.TreeDepth; i++ {
+	for i := range poseidon2.TreeDepth {
 		w.Siblings[i] = incProof.Siblings[i]
 	}
 

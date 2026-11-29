@@ -28,12 +28,10 @@ func (p *Port) FundPubKey(ctx context.Context) (*ec.PublicKey, error) {
 		return nil, errors.New("chain: wallet not initialized")
 	}
 	res, err := p.wallet.GetPublicKey(ctx, sdkwallet.GetPublicKeyArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID: NektarWalletProfile.FundProtocol,
-			KeyID:      NektarWalletProfile.FundKeyID,
-			Counterparty: sdkwallet.Counterparty{
-				Type: sdkwallet.CounterpartyTypeSelf,
-			},
+		ProtocolID: NektarWalletProfile.FundProtocol,
+		KeyID:      NektarWalletProfile.FundKeyID,
+		Counterparty: sdkwallet.Counterparty{
+			Type: sdkwallet.CounterpartyTypeSelf,
 		},
 	}, Originator)
 	if err != nil {
@@ -105,12 +103,10 @@ func (p *Port) signFundSighash(ctx context.Context, sighash32 []byte) ([]byte, e
 		return p.engine.SignFundHash(sighash32)
 	}
 	sigRes, err := p.wallet.CreateSignature(ctx, sdkwallet.CreateSignatureArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID: NektarWalletProfile.FundProtocol,
-			KeyID:      NektarWalletProfile.FundKeyID,
-			Counterparty: sdkwallet.Counterparty{
-				Type: sdkwallet.CounterpartyTypeSelf,
-			},
+		ProtocolID: NektarWalletProfile.FundProtocol,
+		KeyID:      NektarWalletProfile.FundKeyID,
+		Counterparty: sdkwallet.Counterparty{
+			Type: sdkwallet.CounterpartyTypeSelf,
 		},
 		HashToDirectlySign: sighash32,
 	}, Originator)

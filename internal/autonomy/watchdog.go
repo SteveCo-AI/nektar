@@ -101,21 +101,21 @@ type Watchdog struct {
 	cfg Config
 	now func() time.Time
 
-	mu                    sync.Mutex
-	clockStatus           string
-	clockOffset           time.Duration
-	clockCheckedAt        time.Time
-	clockServer           string
-	clockErr              string
-	clockTripped          bool
-	healthyConsecutive    int
-	spendBreaker          *gobreaker.CircuitBreaker[struct{}]
-	consecutiveSpendErrs  int
-	slashTimestamps       []time.Time
-	slashPausedUntil      time.Time
-	lastTrippedAt         time.Time
-	lastTripReason        string
-	peerBreakers          map[string]*peerBreakerEntry
+	mu                   sync.Mutex
+	clockStatus          string
+	clockOffset          time.Duration
+	clockCheckedAt       time.Time
+	clockServer          string
+	clockErr             string
+	clockTripped         bool
+	healthyConsecutive   int
+	spendBreaker         *gobreaker.CircuitBreaker[struct{}]
+	consecutiveSpendErrs int
+	slashTimestamps      []time.Time
+	slashPausedUntil     time.Time
+	lastTrippedAt        time.Time
+	lastTripReason       string
+	peerBreakers         map[string]*peerBreakerEntry
 
 	startMu sync.Mutex
 	started bool
@@ -126,7 +126,7 @@ type Watchdog struct {
 // ParseNTPServersEnv splits a comma-separated NEKTAR_NTP_SERVERS string into clean hostnames.
 func ParseNTPServersEnv(raw string) []string {
 	var out []string
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		s := strings.TrimSpace(part)
 		if s != "" {
 			out = append(out, s)
@@ -287,9 +287,7 @@ func (w *Watchdog) Start(ctx context.Context) {
 	w.cancel = cancel
 	w.startMu.Unlock()
 
-	w.wg.Add(1)
-	go func() {
-		defer w.wg.Done()
+	w.wg.Go(func() {
 		// Immediate boot check so clock drift is caught before the first autonomous cycle.
 		bootCtx, bootCancel := context.WithTimeout(runCtx, 6*time.Second)
 		_, _ = w.CheckClockNow(bootCtx)
@@ -307,7 +305,7 @@ func (w *Watchdog) Start(ctx context.Context) {
 				checkCancel()
 			}
 		}
-	}()
+	})
 }
 
 // Stop stops the background SNTP polling loop cleanly.
@@ -347,7 +345,7 @@ func (w *Watchdog) CheckClockNow(ctx context.Context) (time.Duration, error) {
 	}
 	var good []sample
 	var lastErr error
-	for i := 0; i < len(servers); i++ {
+	for range servers {
 		s := <-results
 		if s.err == nil {
 			good = append(good, s)
@@ -526,10 +524,7 @@ func (w *Watchdog) AllowAutonomousSpend() error {
 		return fmt.Errorf("%w (offset=%s, limit=%s)", ErrClockSkewTripped, clockOff.Round(time.Millisecond), w.cfg.TripSkew)
 	}
 	if slashPaused {
-		rem := time.Until(slashUntil).Round(time.Second)
-		if rem < 0 {
-			rem = 0
-		}
+		rem := max(time.Until(slashUntil).Round(time.Second), 0)
 		return fmt.Errorf("%w: slashing anomaly cooldown (%s remaining)", ErrSpendBreakerOpen, rem)
 	}
 	if cb != nil && cb.State() == gobreaker.StateOpen {

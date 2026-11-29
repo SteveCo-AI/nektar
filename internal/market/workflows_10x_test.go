@@ -153,7 +153,7 @@ func TestWorkflowClientInvocationControls(t *testing.T) {
 	if err != nil || execID == "" {
 		t.Fatalf("StartStandingOrderAsync: execID=%q err=%v", execID, err)
 	}
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, gErr := rc.StandingOrderStatus(ctx, "so-ctrl-1"); gErr == nil && st.Status == "watching" {
 			break
 		}
@@ -188,7 +188,7 @@ func TestStandingOrderBrokerDispatchFiltersMatchingOrders(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("StartStandingOrderAsync: %v", err)
 	}
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, gErr := wc.StandingOrderStatus(ctx, "so-match"); gErr == nil && st.Status == "watching" {
 			break
 		}
@@ -239,7 +239,7 @@ func TestStandingOrderBrokerDispatchFiltersMatchingOrders(t *testing.T) {
 	})
 
 	var matched *StandingOrderState
-	for i := 0; i < 60; i++ {
+	for range 60 {
 		if st, gErr := wc.StandingOrderStatus(ctx, "so-match"); gErr == nil && st.OffersSeen == 1 {
 			matched = st
 			break
@@ -255,7 +255,7 @@ func TestStandingOrderBrokerDispatchFiltersMatchingOrders(t *testing.T) {
 	_ = mem.DB().SaveDeal(store.DealRecord{DealID: "d1", Role: "buyer", Status: "settled"})
 }
 
-func startLiveRestateForTest(t *testing.T, ctx context.Context, eng *Engine) (rc *WorkflowClient, cleanup func()) {
+func startLiveWorkflowsForTest(t *testing.T, ctx context.Context, eng *Engine) (rc *WorkflowClient, cleanup func()) {
 	t.Helper()
 	wc, err := eng.StartWorkflows(ctx, t.TempDir())
 	if err != nil {
@@ -266,13 +266,13 @@ func startLiveRestateForTest(t *testing.T, ctx context.Context, eng *Engine) (rc
 	}
 }
 
-// TestLiveRestate10xFeaturesE2E runs ALL new Restate v1.8.1 features end-to-end against a REAL
-// restate-server v1.8.1 process (NO MOCKS):
+// TestLiveWorkflows10xFeaturesE2E runs durable go-workflows features end-to-end against a real
+// embedded SQLite WAL workflow runtime (NO MOCKS):
 //  1. StandingOrder: create -> live-steer pause -> ignore offer while paused -> unpause -> auto-buy & fill via BuyerDeal!
 //  2. BuyerDeal Top-K Multi-Seller Failover: Seller #1 fails pre-broadcast -> Custody released -> Seller #2 settles!
 //  3. EscrowGuardian: watching -> markClaimed disarm + already-settled auto-claim detection!
-//  4. Restate v1.8.1 Admin Invocation Controls: KillInvocation + Resume/Restart real HTTP API check!
-func TestLiveRestate10xFeaturesE2E(t *testing.T) {
+//  4. Durable Invocation Controls: KillInvocation + Resume/Restart check!
+func TestLiveWorkflows10xFeaturesE2E(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -290,12 +290,12 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rc, cleanup := startLiveRestateForTest(t, ctx, buyerEng)
+	rc, cleanup := startLiveWorkflowsForTest(t, ctx, buyerEng)
 	defer cleanup()
 
 	buyerPub := buyerMem.Chain().IdentityPubHex()
 
-	// === 1. LIVE STANDING ORDER E2E (restate.Signal steer + pause + auto-buy -> filled) ===
+	// === 1. LIVE STANDING ORDER E2E (signal steer + pause + auto-buy -> filled) ===
 	remSO, err := sellerMem.Remember(ctx, memory.RememberInput{
 		Shard:      "intel-so",
 		Text:       "StandingOrder auto-bought knowledge verified on real Restate v1.8.1!",
@@ -324,7 +324,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 
 	// Wait for StandingOrder to reach watching (waitingSeq=1).
 	var soSt *StandingOrderState
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, gErr := rc.StandingOrderStatus(ctx, orderID); gErr == nil && st.Status == "watching" && st.WaitingSeq == 1 {
 			soSt = st
 			break
@@ -341,7 +341,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 	if ok, err := rc.SteerStandingOrder(ctx, orderID, SteerStandingOrderInput{MaxSats: &newMax, Paused: &pausedTrue}); err != nil || !ok {
 		t.Fatalf("SteerStandingOrder pause: ok=%v err=%v", ok, err)
 	}
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, gErr := rc.StandingOrderStatus(ctx, orderID); gErr == nil && st.Status == "paused" && st.MaxSats == 250 && st.WaitingSeq >= 2 {
 			soSt = st
 			break
@@ -358,7 +358,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 	}); err != nil || !ok {
 		t.Fatalf("SignalStandingOrderOffer while paused: ok=%v err=%v", ok, err)
 	}
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, gErr := rc.StandingOrderStatus(ctx, orderID); gErr == nil && st.LastProcessedSeq >= 2 {
 			soSt = st
 			break
@@ -374,7 +374,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 	if ok, err := rc.SteerStandingOrder(ctx, orderID, SteerStandingOrderInput{Paused: &pausedFalse}); err != nil || !ok {
 		t.Fatalf("SteerStandingOrder unpause: ok=%v err=%v", ok, err)
 	}
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, gErr := rc.StandingOrderStatus(ctx, orderID); gErr == nil && st.Status == "watching" && st.LastProcessedSeq >= 3 {
 			soSt = st
 			break
@@ -406,7 +406,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 
 	// Wait for StandingOrder to launch BuyerDeal (dealID = "so-<orderID>-1"), then deliver key to BuyerDeal!
 	expectedDealID := "so-" + orderID + "-1"
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if dst, gErr := rc.BuyerDealStatus(ctx, expectedDealID); gErr == nil && dst.Status == "offered" {
 			break
 		}
@@ -421,7 +421,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 	}
 
 	// Verify StandingOrder transitions to "filled" with decrypted text!
-	for i := 0; i < 60; i++ {
+	for range 60 {
 		if st, gErr := rc.StandingOrderStatus(ctx, orderID); gErr == nil && st.Status == "filled" {
 			soSt = st
 			break
@@ -495,7 +495,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 
 	// Wait until BuyerDeal fails over from off-fail-1 to off-fail-2!
 	var foSt *DealState
-	for i := 0; i < 60; i++ {
+	for range 60 {
 		if st, gErr := rc.BuyerDealStatus(ctx, failoverWantID); gErr == nil && st.ChosenOffer != nil && st.ChosenOffer.OfferID == "off-fail-2" {
 			foSt = st
 			break
@@ -531,7 +531,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("StartEscrowGuardianAsync: %v", err)
 	}
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, gErr := rc.EscrowGuardianStatus(ctx, escID); gErr == nil && st.Status == "watching" {
 			break
 		}
@@ -541,7 +541,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 		t.Fatalf("MarkEscrowGuardianClaimed: ok=%v err=%v", ok, err)
 	}
 	var egSt *EscrowGuardianState
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, gErr := rc.EscrowGuardianStatus(ctx, escID); gErr == nil && st.Status == "claimed" {
 			egSt = st
 			break
@@ -564,7 +564,7 @@ func TestLiveRestate10xFeaturesE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartStandingOrderAsync for kill test: %v", err)
 	}
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		if st, gErr := rc.StandingOrderStatus(ctx, killOrderID); gErr == nil && st.Status == "watching" {
 			break
 		}
@@ -616,7 +616,7 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rc, cleanup := startLiveRestateForTest(t, ctx, buyerEng)
+	rc, cleanup := startLiveWorkflowsForTest(t, ctx, buyerEng)
 	defer cleanup()
 
 	buyerPub := buyerMem.Chain().IdentityPubHex()
@@ -670,7 +670,7 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 			RefundAfter:  refundAfter,
 			MaxFee:       500,
 		}
-		_ = buyerMem.DB().SaveDeal(store.DealRecord{DealID: dealID, Role: "buyer", Status: "paid_awaiting_reveal", PaymentTxID: txid}) //nolint:contextcheck // external non-ctx dependency
+		_ = buyerMem.DB().SaveDeal(store.DealRecord{DealID: dealID, Role: "buyer", Status: "paid_awaiting_reveal", PaymentTxID: txid})                                           //nolint:contextcheck // external non-ctx dependency
 		if err := RecordRevealOwedWithEscrow(buyerMem.DB(), dealID, hex.EncodeToString(sellerKey.PubKey().Compressed()), txid, 1200, int64(refundAfter), &payload); err != nil { //nolint:contextcheck // external non-ctx dependency
 			t.Fatalf("RecordRevealOwedWithEscrow: %v", err)
 		}
@@ -692,7 +692,7 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 	}
 	// Verify Guardian A enters watching and stays watching across multiple check ticks without stealing Escrow B's refund!
 	var stA1 *EscrowGuardianState
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if st, gErr := rc.EscrowGuardianStatus(ctx, escrowATxID); gErr == nil && st.Status != "" {
 			stA1 = st
 			break
@@ -724,7 +724,7 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 
 	// Wait for Escrow A's RefundAfter (+15s) to elapse and prove Guardian A broadcasts Escrow A's OWN real Refund tx!
 	var stAFinal *EscrowGuardianState
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		if st, gErr := rc.EscrowGuardianStatus(ctx, escrowATxID); gErr == nil && st.Status == "refunded" {
 			stAFinal = st
 			break
@@ -765,7 +765,7 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("StartStandingOrderAsync burst: %v", err)
 	}
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, gErr := rc.StandingOrderStatus(ctx, burstOrderID); gErr == nil && st.Status == "watching" {
 			break
 		}
@@ -800,7 +800,7 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 	wg.Wait()
 
 	burstDealID := "so-" + burstOrderID + "-1"
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if dst, gErr := rc.BuyerDealStatus(ctx, burstDealID); gErr == nil && dst.Status == "offered" {
 			break
 		}
@@ -814,7 +814,7 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 		t.Fatalf("DeliverBuyerKey burst: ok=%v err=%v", ok, err)
 	}
 	var burstFinal *StandingOrderState
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if st, gErr := rc.StandingOrderStatus(ctx, burstOrderID); gErr == nil && st.Status == "filled" {
 			burstFinal = st
 			break
@@ -853,7 +853,7 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Boost Seller #1 reputation so deterministic ranking puts Seller #1 (250 sats) at index 0 above Seller #2 (100 sats)!
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		_ = buyerMem.DB().RecordReputation(cOffer1.SellerPub, true, 50)
 	}
 	cJSON1, _ := json.Marshal(cOffer1)
@@ -899,7 +899,7 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 		t.Fatalf("StartBuyerDealAsync cap failover: %v", err)
 	}
 	var capSt *DealState
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if dst, gErr := rc.BuyerDealStatus(ctx, capWantID); gErr == nil && dst.ChosenOffer != nil && dst.ChosenOffer.OfferID == "off-cap-2-fits" {
 			capSt = dst
 			break

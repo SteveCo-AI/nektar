@@ -87,8 +87,6 @@ func (s stubEval) Evaluate(ctx context.Context, req jev.Request) (*jev.Response,
 	return s.fn(ctx, req)
 }
 
-func fptr(v float64) *float64 { return &v }
-
 func TestOntologyParseCompileAndIDInvariance(t *testing.T) {
 	ont1, err := ParseOntologyYAML([]byte(sampleBSVOpsYAML))
 	if err != nil {
@@ -172,39 +170,39 @@ func TestBlockingAndFourStagePipelineWithMangleGate(t *testing.T) {
 				answers["rel_"+pid] = jev.Answer{
 					Type:          jev.TypeChoice,
 					Choice:        "mitigates",
-					Confidence:    fptr(0.93),
+					Confidence:    new(0.93),
 					Probabilities: jev.ProbabilityMap{"mitigates": 0.93, "NONE": 0.07},
 				}
-				answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: fptr(0.95)}
+				answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: new(0.95)}
 
 			case sub == "inc:utxo-stall" && obj == "cov:nektar-anchor" && strings.Contains(quote, "NOT"):
 				// Modality trap: Choice picks "affects", but Noul catches negation!
 				answers["rel_"+pid] = jev.Answer{
 					Type:          jev.TypeChoice,
 					Choice:        "affects",
-					Confidence:    fptr(0.85),
+					Confidence:    new(0.85),
 					Probabilities: jev.ProbabilityMap{"affects": 0.85, "NONE": 0.15},
 				}
-				answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: fptr(0.12)}
+				answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: new(0.12)}
 
 			case sub == "svc:teranode" && obj == "cov:nektar-anchor":
 				// Low margin (0.56 vs 0.44 = 1200 bp < 1500 bp) -> review + gap signal!
 				answers["rel_"+pid] = jev.Answer{
 					Type:          jev.TypeChoice,
 					Choice:        "depends_on",
-					Confidence:    fptr(0.56),
+					Confidence:    new(0.56),
 					Probabilities: jev.ProbabilityMap{"depends_on": 0.56, "NONE": 0.44},
 				}
-				answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: fptr(0.74)}
+				answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: new(0.74)}
 
 			default:
 				answers["rel_"+pid] = jev.Answer{
 					Type:          jev.TypeChoice,
 					Choice:        "NONE",
-					Confidence:    fptr(0.92),
+					Confidence:    new(0.92),
 					Probabilities: jev.ProbabilityMap{"NONE": 0.92},
 				}
-				answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: fptr(0.05)}
+				answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: new(0.05)}
 			}
 		}
 		return &jev.Response{
@@ -280,10 +278,10 @@ func TestMangleFunctionalCardinalityConflictAndOfflineDegradation(t *testing.T) 
 			answers["rel_"+pid] = jev.Answer{
 				Type:          jev.TypeChoice,
 				Choice:        "hosted_in",
-				Confidence:    fptr(0.95),
+				Confidence:    new(0.95),
 				Probabilities: jev.ProbabilityMap{"hosted_in": 0.95, "NONE": 0.05},
 			}
-			answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: fptr(0.95)}
+			answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: new(0.95)}
 		}
 		return &jev.Response{Model: "kev-0.8b", Answers: answers}, nil
 	}}
@@ -353,18 +351,18 @@ relations:
 				return &jev.Response{
 					Model: "kev-0.8b",
 					Answers: map[string]jev.Answer{
-						"target_class": {Type: jev.TypeChoice, Choice: "Incident", Confidence: fptr(0.94), Probabilities: jev.ProbabilityMap{"Incident": 0.94, "NONE": 0.06}},
-						"match_kind":   {Type: jev.TypeChoice, Choice: PredEquivalentClass, Confidence: fptr(0.92)},
-						"is_valid":     {Type: jev.TypeNoul, Noul: fptr(0.96)},
+						"target_class": {Type: jev.TypeChoice, Choice: "Incident", Confidence: new(0.94), Probabilities: jev.ProbabilityMap{"Incident": 0.94, "NONE": 0.06}},
+						"match_kind":   {Type: jev.TypeChoice, Choice: PredEquivalentClass, Confidence: new(0.92)},
+						"is_valid":     {Type: jev.TypeNoul, Noul: new(0.96)},
 					},
 				}, nil
 			case "Daemon":
 				return &jev.Response{
 					Model: "kev-0.8b",
 					Answers: map[string]jev.Answer{
-						"target_class": {Type: jev.TypeChoice, Choice: "Service", Confidence: fptr(0.91), Probabilities: jev.ProbabilityMap{"Service": 0.91, "NONE": 0.09}},
-						"match_kind":   {Type: jev.TypeChoice, Choice: PredSubClassOf, Confidence: fptr(0.89)},
-						"is_valid":     {Type: jev.TypeNoul, Noul: fptr(0.94)},
+						"target_class": {Type: jev.TypeChoice, Choice: "Service", Confidence: new(0.91), Probabilities: jev.ProbabilityMap{"Service": 0.91, "NONE": 0.09}},
+						"match_kind":   {Type: jev.TypeChoice, Choice: PredSubClassOf, Confidence: new(0.89)},
+						"is_valid":     {Type: jev.TypeNoul, Noul: new(0.94)},
 					},
 				}, nil
 			}
@@ -373,9 +371,9 @@ relations:
 			return &jev.Response{
 				Model: "kev-0.8b",
 				Answers: map[string]jev.Answer{
-					"target_relation": {Type: jev.TypeChoice, Choice: "affects", Confidence: fptr(0.93), Probabilities: jev.ProbabilityMap{"affects": 0.93, "NONE": 0.07}},
-					"match_kind":      {Type: jev.TypeChoice, Choice: PredEquivalentProperty, Confidence: fptr(0.91)},
-					"is_valid":        {Type: jev.TypeNoul, Noul: fptr(0.95)},
+					"target_relation": {Type: jev.TypeChoice, Choice: "affects", Confidence: new(0.93), Probabilities: jev.ProbabilityMap{"affects": 0.93, "NONE": 0.07}},
+					"match_kind":      {Type: jev.TypeChoice, Choice: PredEquivalentProperty, Confidence: new(0.91)},
+					"is_valid":        {Type: jev.TypeNoul, Noul: new(0.95)},
 				},
 			}, nil
 		}
@@ -418,18 +416,18 @@ relations:
 			return &jev.Response{
 				Model: "kev-0.8b",
 				Answers: map[string]jev.Answer{
-					"target_class": {Type: jev.TypeChoice, Choice: "Service", Confidence: fptr(0.95), Probabilities: jev.ProbabilityMap{"Service": 0.95, "NONE": 0.05}},
-					"match_kind":   {Type: jev.TypeChoice, Choice: PredEquivalentClass, Confidence: fptr(0.95)},
-					"is_valid":     {Type: jev.TypeNoul, Noul: fptr(0.95)},
+					"target_class": {Type: jev.TypeChoice, Choice: "Service", Confidence: new(0.95), Probabilities: jev.ProbabilityMap{"Service": 0.95, "NONE": 0.05}},
+					"match_kind":   {Type: jev.TypeChoice, Choice: PredEquivalentClass, Confidence: new(0.95)},
+					"is_valid":     {Type: jev.TypeNoul, Noul: new(0.95)},
 				},
 			}, nil
 		}
 		return &jev.Response{
 			Model: "kev-0.8b",
 			Answers: map[string]jev.Answer{
-				"target_relation": {Type: jev.TypeChoice, Choice: "NONE", Confidence: fptr(0.99)},
-				"match_kind":      {Type: jev.TypeChoice, Choice: PredCloseMatch, Confidence: fptr(0.99)},
-				"is_valid":        {Type: jev.TypeNoul, Noul: fptr(0.01)},
+				"target_relation": {Type: jev.TypeChoice, Choice: "NONE", Confidence: new(0.99)},
+				"match_kind":      {Type: jev.TypeChoice, Choice: PredCloseMatch, Confidence: new(0.99)},
+				"is_valid":        {Type: jev.TypeNoul, Noul: new(0.01)},
 			},
 		}, nil
 	}}

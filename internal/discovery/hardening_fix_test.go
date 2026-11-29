@@ -21,7 +21,7 @@ import (
 
 func TestHubTermsCacheEnforcesHardCap(t *testing.T) {
 	c := NewHubTermsCache()
-	for i := 0; i < maxHubTermsCache+50; i++ {
+	for i := range maxHubTermsCache + 50 {
 		c.Put(fmt.Sprintf("https://hub-%d.example", i), HubTerms{
 			Network:         "regtest",
 			PrefixExpiresAt: time.Now().Add(10 * time.Minute).Unix(),

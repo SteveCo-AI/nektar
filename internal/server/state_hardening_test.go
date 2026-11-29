@@ -132,7 +132,7 @@ func TestFaucetIgnoresSpoofedXForwardedForByDefault(t *testing.T) {
 	t.Setenv("NEKTAR_TRUST_PROXY", "")
 
 	// 5 requests from same RemoteAddr with DIFFERENT spoofed X-Forwarded-For headers must hit the 5/hr rate limit on the 6th!
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		req := httptest.NewRequest(http.MethodPost, "/v1/faucet", nil)
 		req.RemoteAddr = "198.51.100.10:5555"
 		req.Header.Set("X-Forwarded-For", "203.0.113."+string(rune('1'+i)))

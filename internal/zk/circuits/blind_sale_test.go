@@ -101,13 +101,13 @@ func TestBlindCapsuleSaleCompactSoundness(t *testing.T) {
 		CreatedAt:        1760000000,
 		Index:            1,
 	}
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		w.KeyBytes[i] = uints.NewU8(k[i])
 	}
-	for i := 0; i < aead.CompactMaxElems; i++ {
+	for i := range aead.CompactMaxElems {
 		w.PlainElems[i] = plainElems[i]
 	}
-	for i := 0; i < poseidon2.TreeDepth; i++ {
+	for i := range poseidon2.TreeDepth {
 		w.Siblings[i] = prf.Siblings[i]
 	}
 
@@ -217,30 +217,27 @@ func TestBlindCapsuleSaleVolumetricSoundness(t *testing.T) {
 		CreatedAt:       1760000100,
 		Index:           0,
 	}
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		w.KeyBytes[i] = uints.NewU8(k[i])
 	}
-	for i := 0; i < poseidon2.TreeDepth; i++ {
+	for i := range poseidon2.TreeDepth {
 		w.Siblings[i] = prf.Siblings[i]
 	}
-	for s := 0; s < VolumetricTotalSamples; s++ {
+	for s := range VolumetricTotalSamples {
 		cIdx := indices[s]
 		w.SampleIndex[s] = cIdx
 		w.SampleQuotient[s] = quotients[s]
 		start := int(cIdx) * aead.CompactMaxBytes
-		end := start + aead.CompactMaxBytes
-		if end > len(bigPlain) {
-			end = len(bigPlain)
-		}
+		end := min(start+aead.CompactMaxBytes, len(bigPlain))
 		chunkPlain := bigPlain[start:end]
 		w.SamplePlainLen[s] = len(chunkPlain)
 		elems, _ := poseidon2.PackBytes31(chunkPlain, aead.CompactMaxElems)
-		for j := 0; j < aead.CompactMaxElems; j++ {
+		for j := range aead.CompactMaxElems {
 			w.SamplePlainElems[s][j] = elems[j]
 		}
 		pPrf, _ := vc.PlainTree.Prove(cIdx)
 		cPrf, _ := vc.CipherTree.Prove(cIdx)
-		for lvl := 0; lvl < poseidon2.TreeDepth; lvl++ {
+		for lvl := range poseidon2.TreeDepth {
 			w.SamplePlainSiblings[s][lvl] = pPrf.Siblings[lvl]
 			w.SampleCipherSiblings[s][lvl] = cPrf.Siblings[lvl]
 		}

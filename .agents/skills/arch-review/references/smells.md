@@ -50,5 +50,13 @@ Seven canonical architectural smells (Lippert/Rook, arc42) + nektar-specific
   layers, or short unary HTTP client timeouts reused on streaming/attach RPCs.
 - **S9. Single point of failure**: single SQLite writer without OS lock, single
   unvalidated external indexer, or fail-open config/state file corruption.
-- **S10. Event-substitute wait**: `time.Sleep` spin-polling where Restate `Attach`,
-  SSE, or channel notification already exists.
+- **S10. Event-substitute wait**: `time.Sleep` spin-polling where `EventBus`,
+  SSE, `go-workflows` signals, or channel notification already exists.
+- **S11. Migration residue (ghost artifacts & dual-path shims)**: leftover code,
+  env vars, SQLite tables, KV keys, comments, or docs from retired eras
+  (TypeScript monorepo `packages/`, Restate/`Awakeable`, RISC Zero/circom/Bulletproofs,
+  `FlatIndex`, legacy external sidecars) that survived 3–4 migrations and confuse
+  operators or bloat the attack surface.
+- **S12. Test-only exported fossils**: exported functions, types, or flags in
+  `internal/*` unreachable from `cmd/nektar` (0 production callers) that survive
+  solely because legacy `*_test.go` files still reference them.

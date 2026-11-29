@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1000,7 +1001,7 @@ func aggregateTickerBuckets(samples []tickerSample, filter TickerFilter) map[str
 func buildTickerRows(buckets map[string]*tickerBucket) []CommodityTickerRow {
 	rows := make([]CommodityTickerRow, 0, len(buckets))
 	for _, b := range buckets {
-		sort.Slice(b.rates, func(i, j int) bool { return b.rates[i] < b.rates[j] })
+		slices.Sort(b.rates)
 		var minRate, medRate uint64
 		if len(b.rates) > 0 {
 			minRate = b.rates[0]

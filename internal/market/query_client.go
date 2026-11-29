@@ -571,7 +571,7 @@ func (b *Broker) QueryFallbackOnRecallMiss(ctx context.Context, req FallbackReca
 
 	maxAttempts := min(2, len(cands))
 	var lastErr error
-	for i := 0; i < maxAttempts; i++ {
+	for i := range maxAttempts {
 		c := cands[i]
 		res, err := b.QueryPeer402(ctx, PeerQueryRequest{
 			QueryEndpoint: c.endpoint,

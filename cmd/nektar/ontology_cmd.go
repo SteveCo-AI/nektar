@@ -66,7 +66,7 @@ func cmdOntologyInit(args []string) error {
 	anchor := fs.Bool("anchor", false, "Anchor immediately on BSV via NektarAnchor")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
-	pos, err := parseRepoArgs(fs, args)
+	pos, err := parseMemoryArgs(fs, args)
 	if err != nil {
 		return err
 	}
@@ -143,7 +143,7 @@ func cmdOntologyShow(args []string) error {
 	fs := flag.NewFlagSet("ontology show", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
-	pos, err := parseRepoArgs(fs, args)
+	pos, err := parseMemoryArgs(fs, args)
 	if err != nil {
 		return err
 	}
@@ -176,7 +176,7 @@ func cmdOntologyShow(args []string) error {
 func cmdOntologyValidate(args []string) error {
 	fs := flag.NewFlagSet("ontology validate", flag.ExitOnError)
 	filePath := fs.String("file", "", "Path to YAML/JSON ontology TBox definition")
-	pos, err := parseRepoArgs(fs, args)
+	pos, err := parseMemoryArgs(fs, args)
 	if err != nil {
 		return err
 	}
@@ -218,7 +218,7 @@ func cmdOntologyExtract(args []string) error {
 	strict := fs.Bool("strict", false, "Fail closed if self-hosted Jev System One evaluator is offline")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
-	pos, err := parseRepoArgs(fs, args)
+	pos, err := parseMemoryArgs(fs, args)
 	if err != nil {
 		return err
 	}
@@ -322,7 +322,7 @@ func cmdOntologyReview(args []string) error {
 	reason := fs.String("reason", "", "Optional review note")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
-	pos, err := parseRepoArgs(fs, args)
+	pos, err := parseMemoryArgs(fs, args)
 	if err != nil {
 		return err
 	}
@@ -371,7 +371,7 @@ func cmdOntologyAlign(args []string) error {
 	anchor := fs.Bool("anchor", false, "Anchor bridge shard immediately on BSV")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
-	pos, err := parseRepoArgs(fs, args)
+	pos, err := parseMemoryArgs(fs, args)
 	if err != nil {
 		return err
 	}

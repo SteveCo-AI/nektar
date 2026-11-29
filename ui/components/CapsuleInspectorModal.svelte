@@ -75,7 +75,7 @@
     if (!result || !result.verification?.ok || !rawBase64 || busy) return
     const cleanTarget = targetRepo.trim()
     if (!cleanTarget) {
-      onToast('Target repo name is required', true)
+      onToast('Target memory name is required', true)
       return
     }
     busy = true

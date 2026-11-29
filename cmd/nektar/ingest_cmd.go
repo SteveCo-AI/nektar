@@ -14,7 +14,7 @@ import (
 )
 
 var ingestValueFlags = map[string]bool{
-	"source": true, "repo": true, "shard": true, "branch": true, "class": true,
+	"source": true, "memory": true, "repo": true, "shard": true, "branch": true, "class": true,
 	"level": true, "domains": true, "price": true, "desc": true, "export": true,
 	"ontology": true, "group": true, "max-files": true, "max-mb": true, "data-dir": true,
 }
@@ -23,9 +23,10 @@ func cmdIngest(args []string) error {
 	flagArgs, posArgs := splitFlagsAndPositional(args, ingestValueFlags)
 	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
 	srcFlag := fs.String("source", "", "File path, folder path, or https:// URL to ingest")
-	repoFlag := fs.String("repo", "", "Target Memory Repo name (auto-derived from source if omitted)")
-	shardFlag := fs.String("shard", "", "Alias for -repo")
-	branch := fs.String("branch", "main", "Target Memory Repo branch")
+	memFlag := fs.String("memory", "", "Target Memory name (auto-derived from source if omitted)")
+	repoFlag := fs.String("repo", "", "Alias for -memory")
+	shardFlag := fs.String("shard", "", "Alias for -memory")
+	branch := fs.String("branch", "main", "Target Memory branch")
 	class := fs.String("class", "", "Optional fragment classification tag")
 	level := fs.Int("level", 0, "CLKA clearance level (default 0)")
 	publicFlag := fs.Bool("public", false, "Opt out of private-by-default CLKA encryption")
@@ -53,12 +54,9 @@ func cmdIngest(args []string) error {
 		source = strings.TrimSpace(posArgs[0])
 	}
 	if source == "" {
-		return errors.New("usage: nektar ingest <file|folder|https://url> [--dry-run] [-repo <name>] [--sell -domains ops -price 50 -export ./out.nkt]")
+		return errors.New("usage: nektar ingest <file|folder|https://url> [--dry-run] [-memory <name>] [--sell -domains ops -price 50 -export ./out.nkt]")
 	}
-	repo := strings.TrimSpace(*repoFlag)
-	if repo == "" {
-		repo = strings.TrimSpace(*shardFlag)
-	}
+	repo := firstNonEmptyCLI(*memFlag, *repoFlag, *shardFlag)
 	domList := parseCSVList(*domainsFlag)
 	maxBytes := *maxMB << 20
 
@@ -242,7 +240,7 @@ func formatIngestBytes(b int64) string {
 
 func parseCSVList(s string) []string {
 	var out []string
-	for _, item := range strings.Split(s, ",") {
+	for item := range strings.SplitSeq(s, ",") {
 		if trimmed := strings.TrimSpace(item); trimmed != "" {
 			out = append(out, trimmed)
 		}

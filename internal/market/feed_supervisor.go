@@ -151,9 +151,7 @@ func (s *SubscriptionSupervisor) Start(ctx context.Context) error {
 		return err
 	}
 
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		ticker := time.NewTicker(s.cfg.ExpirySweep)
 		defer ticker.Stop()
 		for {
@@ -169,7 +167,7 @@ func (s *SubscriptionSupervisor) Start(ctx context.Context) error {
 				}
 			}
 		}
-	}()
+	})
 	return nil
 }
 

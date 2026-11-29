@@ -150,7 +150,7 @@ func appendFilePatchChunks(fd *UnifiedFileDiff, chunks []diff.Chunk) {
 			continue
 		}
 		// Split preserving lines without duplicating trailing empty line after final \n.
-		for _, ln := range strings.Split(strings.TrimSuffix(content, "\n"), "\n") {
+		for ln := range strings.SplitSeq(strings.TrimSuffix(content, "\n"), "\n") {
 			fd.Lines = append(fd.Lines, UnifiedDiffLine{Op: op, Text: ln})
 			switch op {
 			case "+":

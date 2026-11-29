@@ -31,7 +31,7 @@ func resolveHubFeeAndSpines(network, hubRoleFlag, feePresetFlag, upstreamSpinesF
 	}
 	feeSched.Normalize()
 	var upstreamSpines []string
-	for _, s := range strings.Split(upstreamSpinesFlag, ",") {
+	for s := range strings.SplitSeq(upstreamSpinesFlag, ",") {
 		if s = strings.TrimSpace(s); s != "" {
 			upstreamSpines = append(upstreamSpines, s)
 		}
@@ -418,10 +418,7 @@ func attachWorkflowClient(
 		runDirtyAnchorFlusher(hCtx, rt, wfClient, dirtyQ, anchorCadenceSec)
 	})
 
-	sleepSec := envInt64("NEKTAR_SLEEP_INTERVAL_SEC", market.DefaultSleepIntervalSec)
-	if sleepSec < 30 {
-		sleepSec = 30
-	}
+	sleepSec := max(envInt64("NEKTAR_SLEEP_INTERVAL_SEC", market.DefaultSleepIntervalSec), 30)
 	targetFloat := uint64(envInt64("NEKTAR_MICROEARNER_TARGET_SATS", int64(market.DefaultMicroEarnerFloatSats)))
 	spawnHook(func(hCtx context.Context) {
 		runAutonomyLoops(hCtx, rt, wfClient, sleepSec, targetFloat)
@@ -474,9 +471,7 @@ func startAnchorProofRefresher(ctx context.Context, mem *memory.Service) func() 
 	}
 	rCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		ticker := time.NewTicker(45 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -489,7 +484,7 @@ func startAnchorProofRefresher(ctx context.Context, mem *memory.Service) func() 
 				}
 			}
 		}
-	}()
+	})
 	return func() {
 		cancel()
 		wg.Wait()
@@ -509,9 +504,7 @@ func startPeriodicReconciliationFloor(
 	}
 	rCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		ticker := time.NewTicker(2 * time.Minute)
 		defer ticker.Stop()
 		for {
@@ -522,7 +515,7 @@ func startPeriodicReconciliationFloor(
 				runReconciliationFloorTick(rCtx, rt, hubNode, isTxSettled)
 			}
 		}
-	}()
+	})
 	return func() {
 		cancel()
 		wg.Wait()

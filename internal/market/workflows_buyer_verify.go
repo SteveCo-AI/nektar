@@ -565,10 +565,7 @@ func (e *Engine) persistSettledBuyerDeal(rctx context.Context, p buyerSettlePers
 }
 
 func (e *Engine) recordBuyerPostSettlementTelemetry(rctx context.Context, db *store.DB, p buyerSettlePersistInput) {
-	estSaved := int64(DefaultTokenCounter().CountTokens(p.payload.deliveredText)) * 8
-	if estSaved < 500 {
-		estSaved = 500
-	}
+	estSaved := max(int64(DefaultTokenCounter().CountTokens(p.payload.deliveredText))*8, 500)
 	if err := db.RecordEconomicsEvent(store.EconomicsEventRow{ //nolint:contextcheck // external non-ctx dependency
 		Kind:        "deal_buy",
 		TokensSaved: estSaved,
@@ -625,7 +622,7 @@ func offerNMUSpec(o bstack.OfferAd) nmu.Spec {
 
 func extractTriplesFromDeliveredText(text string) []reasoning.Triple {
 	var out []reasoning.Triple
-	for _, rawLine := range strings.Split(text, "\n") {
+	for rawLine := range strings.SplitSeq(text, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue

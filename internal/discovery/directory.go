@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -94,23 +95,23 @@ type WithholdingWarning struct {
 // Service manages Layer 0 (seeds/hosts), Layer 1 (dir lane AnnounceAd + bfinger handles),
 // and Layer 2 (market-discovered CHIRP pack auto-seeding).
 type Service struct {
-	mu              sync.RWMutex
-	mem             *memory.Service
-	network         string
-	envHosts        []string
-	signer          *nwallet.MarketSigner
-	keyInitErr      error
-	httpClient      *http.Client
-	termsCache      *HubTermsCache
-	laneRouter      *hubLaneRouter
-	catalogCache    hubCatalogCache
-	topupMu         sync.Mutex
-	topupLocks      map[string]*sync.Mutex
-	feeApprover     HubFeeApprover
-	feeRecorder     HubFeeRecorder
-	carrierTree     *CarrierTreeManager
-	peers           map[string]PeerInfo
-	withholdings    []WithholdingWarning
+	mu                 sync.RWMutex
+	mem                *memory.Service
+	network            string
+	envHosts           []string
+	signer             *nwallet.MarketSigner
+	keyInitErr         error
+	httpClient         *http.Client
+	termsCache         *HubTermsCache
+	laneRouter         *hubLaneRouter
+	catalogCache       hubCatalogCache
+	topupMu            sync.Mutex
+	topupLocks         map[string]*sync.Mutex
+	feeApprover        HubFeeApprover
+	feeRecorder        HubFeeRecorder
+	carrierTree        *CarrierTreeManager
+	peers              map[string]PeerInfo
+	withholdings       []WithholdingWarning
 	localHandle        string
 	localPublicURL     string
 	localBboxOffice    string
@@ -486,10 +487,8 @@ func normalizeHosts(in []string) []string {
 }
 
 func appendUnique(list []string, item string) []string {
-	for _, v := range list {
-		if v == item {
-			return list
-		}
+	if slices.Contains(list, item) {
+		return list
 	}
 	return append(list, item)
 }

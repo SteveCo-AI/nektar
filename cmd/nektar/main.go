@@ -37,9 +37,27 @@ var cliCommands = map[string]func([]string) error{
 	"mcp":           cmdMCP,
 	"hub":           cmdHub,
 	"earn":          cmdEarn,
+	"memories":      cmdMemories,
+	"ls":            cmdMemories,
+	"switch":        cmdSwitch,
+	"commit":        cmdCommit,
 	"remember":      cmdRemember,
+	"log":           cmdLog,
+	"show":          cmdShow,
+	"diff":          cmdDiff,
+	"blame":         cmdBlame,
+	"tree":          cmdTree,
+	"rm":            cmdRm,
+	"forget":        cmdForget,
+	"branch":        cmdBranch,
+	"merge":         cmdMerge,
+	"tag":           cmdTag,
+	"revert":        cmdRevert,
+	"cherry-pick":   cmdCherryPick,
+	"bisect":        cmdBisect,
+	"checkout":      cmdCheckout,
+	"export":        cmdExport,
 	"ingest":        cmdIngest,
-	"repo":          cmdRepo,
 	"watch":         cmdWatch,
 	"unwatch":       cmdUnwatch,
 	"skill":         cmdSkill,
@@ -95,7 +113,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`nektar v0.1 — Verifiable, encrypted AI agent memory & autonomous knowledge market on BSV
+	fmt.Println(`nektar v0.1 — Verifiable, Git-native AI agent memory & autonomous capsule market on BSV
 
 Get Started (25 seconds, zero Docker):
   nektar up             Start background daemon + auto-dock Claude/Codex/Hermes/OpenClaw/Cursor + live receipt check
@@ -107,30 +125,53 @@ Get Started (25 seconds, zero Docker):
   nektar dock           Auto-detect & wire AI apps (Claude, Cursor, Codex, VS Code, Hermes, OpenClaw…)
   nektar wallet         Manage BRC-100 wallet (status | address [--qr] | sync | fund | send | sweep | fuel)
 
-Memory & Knowledge Market:
-  nektar ingest         Ingest a vault, folder, file, or https:// URL (--dry-run, -repo, --sell, -export)
-  nektar remember       Commit a fragment to a Memory Repo (-shard, -text, -ontology, -anchor, -group)
-  nektar repo           Git-compatible BSV Memory Repos (list | log | tree | diff | commit | branch | merge | export | import | verify | checkout)
-  nektar ontology       Manage domain TBox ontologies, Bridge Shards & JevGraph extraction (init | list | show | validate | extract | edges | review | align)
-  nektar recall         Recall Cedar-authorized, Borg-decrypted fragments (-shard, -query, -spv)
-  nektar anchor         Anchor unanchored fragments via NektarAnchor covenant (or anchor rotate)
-  nektar verify         Verify a nektarr1.* receipt token offline (-token)
-  nektar zk             Pure-Go gnark BN254 ZK tools (status | init | prove | verify | export-vk | ceremony)
-  nektar want           Buy verified knowledge live from peers or Hubs (-domains, -question, -max, -zk, -zk-onchain)
-  nektar sell           Arm a shard for multi-mode NMU-1 selling (-shard, -price, -per-unit, -query-price, -sub-price) or Hub (-bounty)
-  nektar ticker         Show standardized NMU-1 Commodity Ticker (sats/triple by ontology, grade S/A/B/C, and pricing mode)
-  nektar earn           Guided seller fast-path: inspect open Hub bounties & earn sats from anchored shards
-  nektar policy         Manage operator trading policies (approve --preset buyer|seller|both | list | revoke)
-  nektar peers          Discover verified peers, bfinger handles, CHIRP packs & Hub bounties
-  nektar domain-docs    Print LightBSV custom-domain bdns TXT + BRC-169 handle resolver setup instructions
+Git-Style Memory Lifecycle (operates on Memories; defaults to active HEAD memory):
+  nektar memories       List all Memories with branches, commit counts, and BSV anchor/<N> UTXOs (alias: ls)
+  nektar switch         Switch active HEAD memory/branch (` + "`nektar switch ops [working/s1] [-c]`" + `)
+  nektar commit         Commit a text fact or file to a Memory (-m, -text, -file, -path, -branch, -anchor)
+  nektar log            Show signed commit DAG & BSV NektarAnchor UTXOs ([memory] [-branch B] [-n 25])
+  nektar show           Show commit metadata, BSV anchor note, and Myers unified diff ([memory] [ref])
+  nektar diff           Show Myers unified diff between refs/anchors (` + "`nektar diff anchor/0..HEAD`" + `)
+  nektar blame          Line-by-line blame with AuthorPub, ModelID, and BSV anchor/<N> ([memory] <path>)
+  nektar tree           List encrypted/public entries and CHIRP refs in Memory tree ([memory] [-at ref])
+  nektar branch         List or create Memory branches ([memory] [new-branch] [-from ref])
+  nektar merge          LCA 3-way merge preserving encrypted blobs & parent UTXOs ([memory] <src-branch>)
+  nektar tag            List or create signed immutable checkpoint tags ([memory] [tag] [-at ref])
+  nektar revert         Append a non-destructive inverse commit ([memory] <ref>)
+  nektar cherry-pick    Apply a commit across Memory branches via 3-way merge ([memory] <ref>)
+  nektar bisect         O(log N) epistemic bisect to pinpoint when a claim entered history (-query "...")
+  nektar rm             Non-destructively remove a path from HEAD tree ([memory] <path>)
+  nektar forget         Crypto-shred a fragment's historical keys + write tombstone ([memory] <seq>)
+  nektar checkout       Materialize a Memory as a standard .git workspace on disk ([memory] [-dir ./out])
+  nektar anchor         Anchor unanchored commits onto BSV via NektarAnchor (auto-tags anchor/<N>)
+  nektar export         Export a self-verifying .nkt Memory Capsule ([memory] [-since anchor/0] [-out f.nkt])
+  nektar import         SPV-verify and 3-way merge a .nkt Capsule (<path-or-url.nkt> [-memory name])
+  nektar verify         Verify a nektarr1.* receipt token, .nkt Capsule file, or local Memory chain
 
-Hub & Operations:
+Recall, Ingestion & Capsule Market:
+  nektar recall         Recall Cedar-authorized, decrypted fragments (-memory, -at anchor/0, -query, -spv)
+  nektar ingest         Ingest a folder, vault, file, or https:// URL (--dry-run, -memory, --sell, -export)
+  nektar watch          Index & watch a local codebase into a private code-* Memory for AST drift
+  nektar ontology       Manage domain TBox ontologies, Bridge Shards & JevGraph extraction
+  nektar buy            Buy a verified .nkt Capsule from active Hubs (auto-posts bounty on 0 immediate hits)
+  nektar sell           Publish & sell a scrubbed Capsule (-memory, -text, -file, -price, -export)
+  nektar want           Low-level market buy query (-domains, -question, -max, -zk, -zk-onchain)
+  nektar ticker         Show standardized NMU-1 Commodity Ticker (sats/triple by ontology and grade)
+  nektar earn           Inspect open Hub bounties & earn sats from anchored Memories
+  nektar skill          Inspect & execute sandboxed Active .nkt WebAssembly skills (list | run)
+  nektar attest-url     Commit zkTLS origin-witnessed HTTPS excerpts with BN254 PLONK proofs
+  nektar zk             Pure-Go gnark BN254 ZK tools (status | init | prove | verify | export-vk | ceremony)
+
+Hub & Node Operations:
   nektar hub            Deploy/manage a public Hub (up [--auto-ip|--domain|--tunnel|--native] | status | logs | down | run)
+  nektar peers          Discover verified peers, bfinger handles, CHIRP capsules & Hub bounties
+  nektar domain-docs    Print LightBSV custom-domain bdns TXT + BRC-169 handle resolver setup instructions
+  nektar policy         Manage operator trading policies (approve --preset buyer|seller|both | list | revoke)
   nektar mcp            Stdio MCP bridge (auto-connects & auto-starts shared daemon; zero lock contention)
   nektar hook           Native zero-Node Claude Code / Codex hooks (session-start | prefetch | verify-receipt)
   nektar doctor         Run full node health diagnosis (wallet, durable workflows, peers, cohort density & next steps)
   nektar check-mainnet  Verify Mainnet confirmation, dual-witness PoW headers, broadcaster & SpendGuard
-  nektar status         Print node identity, wallet balance, shards, policy hash & SpendGuard state
+  nektar status         Print node identity, wallet balance, memories, policy hash & SpendGuard state
   nektar vault / bond   Manage on-chain NektarAgentVault & NektarCheckpointBond covenants
   nektar backup         BRC-42 encrypted WAL-safe SQLite backups (now | verify | restore | status)
   nektar models         Manage local pure-Go Model2Vec semantic models (status | list | pull [model])
@@ -160,7 +201,7 @@ func parseCSVEnv(key string) []string {
 		return nil
 	}
 	var out []string
-	for _, p := range strings.Split(raw, ",") {
+	for p := range strings.SplitSeq(raw, ",") {
 		if p = strings.TrimSpace(p); p != "" {
 			out = append(out, p)
 		}
@@ -335,7 +376,7 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		return nil, err
 	}
 	configureRuntimeSemantic(ctx, mem, net, dir, dbPath)
-	mkt := market.NewEngine(mem, market.DefaultPolicy()) //nolint:contextcheck // market.NewEngine has no context parameter
+	mkt := market.NewEngine(mem, market.DefaultPolicy())                   //nolint:contextcheck // market.NewEngine has no context parameter
 	if err := wireRuntimeMarketAndZK(db, mem, mkt, dir, net); err != nil { //nolint:contextcheck // helper calls non-ctx store/market/zk init
 		_ = port.Close() //nolint:contextcheck // chain.Port.Close has no context parameter
 		_ = db.Close()   //nolint:contextcheck // store.DB.Close has no context parameter
@@ -402,7 +443,7 @@ func parseToolPricesEnv(raw string) map[string]uint64 {
 		return nil
 	}
 	out := make(map[string]uint64)
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if !ok {
 			continue

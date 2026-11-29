@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -67,12 +68,7 @@ func (l SellListing) SupportsMode(mode string) bool {
 	if target == "" {
 		target = "spot"
 	}
-	for _, m := range l.EnabledModes() {
-		if m == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(l.EnabledModes(), target)
 }
 
 // EffectiveSubscriptionDurationSec returns SubscriptionDurationSec or the 7-day default.

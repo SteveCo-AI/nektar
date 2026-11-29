@@ -543,10 +543,10 @@ func TestHubFeeValve2MeteredEgressSSEAndSyncAndSpineGuard(t *testing.T) {
 	var curEvent string
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.HasPrefix(line, "event: ") {
-			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
-		} else if strings.HasPrefix(line, "data: ") {
-			data := strings.TrimPrefix(line, "data: ")
+		if after, ok := strings.CutPrefix(line, "event: "); ok {
+			curEvent = strings.TrimSpace(after)
+		} else if after, ok := strings.CutPrefix(line, "data: "); ok {
+			data := after
 			switch curEvent {
 			case "market":
 				var ev bstack.MarketEvent

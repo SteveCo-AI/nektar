@@ -22,7 +22,7 @@ import (
 type GroundedAnswerInput struct {
 	Claims            []reasoning.Claim         `json:"claims"`
 	Mode              string                    `json:"mode,omitempty"` // remove (default) | flag
-	Principal         policy.Principal          `json:"principal,omitempty"`
+	Principal         policy.Principal          `json:"principal"`
 	Clearance         *lattice.Clearance        `json:"clearance,omitempty"`
 	CallerPub         string                    `json:"callerPub,omitempty"`
 	DisallowBorg      bool                      `json:"-"`
@@ -723,7 +723,7 @@ func (s *Service) verifyDerivationFactAtom(
 	if !okA {
 		return fmt.Errorf("invalid ground atom %q", atom)
 	}
-	for _, line := range strings.Split(info.text, "\n") {
+	for line := range strings.SplitSeq(info.text, "\n") {
 		if parsed, okL := reasoning.ParseGroundFact(line); okL && parsed.String() == wantAtom.String() {
 			return nil
 		}

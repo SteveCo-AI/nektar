@@ -99,12 +99,9 @@ func ComputeZKPayloadHash(plaintext []byte, shaLeafFallback [32]byte) fr.Element
 	// Volumetric (> 4,092 bytes): PlainChunkRoot over 4,092-byte chunks matching aead.SealVolumetric.
 	numChunks := (len(plaintext) + aead.CompactMaxBytes - 1) / aead.CompactMaxBytes
 	chunkLeaves := make([]fr.Element, numChunks)
-	for i := 0; i < numChunks; i++ {
+	for i := range numChunks {
 		start := i * aead.CompactMaxBytes
-		end := start + aead.CompactMaxBytes
-		if end > len(plaintext) {
-			end = len(plaintext)
-		}
+		end := min(start+aead.CompactMaxBytes, len(plaintext))
 		chunk := plaintext[start:end]
 		elems, _ := poseidon2.PackBytes31(chunk, aead.CompactMaxElems)
 		var lenFr fr.Element

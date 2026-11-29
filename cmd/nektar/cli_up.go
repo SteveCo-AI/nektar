@@ -376,7 +376,7 @@ func applyUpDock(home, exePath string, info *server.DaemonInfo, dockTarget strin
 		return nil
 	}
 	var targets []string
-	for _, part := range strings.Split(dockTarget, ",") {
+	for part := range strings.SplitSeq(dockTarget, ",") {
 		if p := strings.TrimSpace(part); p != "" {
 			targets = append(targets, p)
 		}

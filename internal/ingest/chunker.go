@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
 	"strings"
@@ -24,13 +25,13 @@ var (
 
 // Chunk is one structure-aware searchable section derived from a source file or URL.
 type Chunk struct {
-	Index      int               `json:"index"`
-	Total      int               `json:"total"`
-	Section    string            `json:"section,omitempty"`
-	StartLine  int               `json:"startLine,omitempty"`
-	EndLine    int               `json:"endLine,omitempty"`
-	Text       string            `json:"text"`
-	ExtraMeta  map[string]string `json:"extraMeta,omitempty"`
+	Index     int               `json:"index"`
+	Total     int               `json:"total"`
+	Section   string            `json:"section,omitempty"`
+	StartLine int               `json:"startLine,omitempty"`
+	EndLine   int               `json:"endLine,omitempty"`
+	Text      string            `json:"text"`
+	ExtraMeta map[string]string `json:"extraMeta,omitempty"`
 }
 
 // ChunkDocument splits UTF-8 / Markdown / HTML-extracted / code / CSV / JSON text into
@@ -175,7 +176,7 @@ func splitFenceSafeBlocks(text string) []string {
 	var blocks []string
 	var buf []string
 	inFence := false
-	for _, ln := range strings.Split(text, "\n") {
+	for ln := range strings.SplitSeq(text, "\n") {
 		trimmed := strings.TrimSpace(ln)
 		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
 			inFence = !inFence
@@ -379,8 +380,6 @@ func cloneStringMap(m map[string]string) map[string]string {
 		return nil
 	}
 	cp := make(map[string]string, len(m))
-	for k, v := range m {
-		cp[k] = v
-	}
+	maps.Copy(cp, m)
 	return cp
 }

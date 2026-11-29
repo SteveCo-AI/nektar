@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/lightwebinc/bcommon/cbor"
@@ -325,11 +326,12 @@ func buildFTSQuery(raw string) string {
 	if len(parts) > 8 {
 		parts = parts[:8]
 	}
-	out := parts[0]
+	var out strings.Builder
+	out.WriteString(parts[0])
 	for _, p := range parts[1:] {
-		out += " OR " + p
+		out.WriteString(" OR " + p)
 	}
-	return out
+	return out.String()
 }
 
 // SupersededBy returns the newer seq that superseded (shard, seq), or 0 if still current.

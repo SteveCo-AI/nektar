@@ -437,8 +437,8 @@ var piiScrubRules = []piiRule{
 	{id: "email", re: regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`), replacement: "<redacted-email>"},
 	{id: "ssn", re: regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`), replacement: "<redacted-ssn>"},
 	{id: "iban", re: regexp.MustCompile(`\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b`), replacement: "<redacted-iban>"},
-	{id: "win-user-path", re: regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\\s"'`+"`"+`]+(?:\\[^\s"'`+"`"+`]+)*`), replacement: "<local-path>"},
-	{id: "unix-home-path", re: regexp.MustCompile(`(?:/Users/|/home/)[^\s"'`+"`"+`]+`), replacement: "<local-path>"},
+	{id: "win-user-path", re: regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\\s"'` + "`" + `]+(?:\\[^\s"'` + "`" + `]+)*`), replacement: "<local-path>"},
+	{id: "unix-home-path", re: regexp.MustCompile(`(?:/Users/|/home/)[^\s"'` + "`" + `]+`), replacement: "<local-path>"},
 	{id: "rfc1918-ip", re: regexp.MustCompile(`\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b`), replacement: "<private-ip>"},
 	{id: "internal-host", re: regexp.MustCompile(`\b[a-zA-Z0-9][a-zA-Z0-9.-]*\.(?:internal|corp|local|lan|home\.arpa)\b`), replacement: "<internal-host>"},
 	{id: "git-ssh-remote", re: regexp.MustCompile(`\bgit@[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+(?:\.git)?\b`), replacement: "<git-remote>"},
@@ -546,10 +546,7 @@ func maskSafePublicHex(text string) string {
 	last := 0
 	for _, loc := range locs {
 		start, end := loc[0], loc[1]
-		prefixStart := start - 32
-		if prefixStart < 0 {
-			prefixStart = 0
-		}
+		prefixStart := max(start-32, 0)
 		prefix := s[prefixStart:start]
 		if secretContextWordRe.MatchString(prefix) {
 			continue
@@ -564,7 +561,7 @@ func maskSafePublicHex(text string) string {
 
 func hasBIP39SeedRun(text string) bool {
 	run := 0
-	for _, raw := range strings.Fields(text) {
+	for raw := range strings.FieldsSeq(text) {
 		w := strings.Trim(raw, `"'`)
 		if len(w) >= 3 && len(w) <= 8 && bip39HintWords[w] {
 			run++
@@ -607,7 +604,7 @@ func isPlaceholder(v string) bool {
 
 func countMeaningfulWords(s string) int {
 	n := 0
-	for _, f := range strings.Fields(s) {
+	for f := range strings.FieldsSeq(s) {
 		if strings.HasPrefix(f, "<") && strings.HasSuffix(f, ">") {
 			continue
 		}

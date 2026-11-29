@@ -24,10 +24,7 @@ func (s *Service) resolveCommitAnchorState(shard, anchorTxID string) string {
 }
 
 func resolveEntryLevelAndClass(e memrepo.TreeEntry, b memrepo.BlobObject) (int, string) {
-	lvl := e.Level
-	if b.Level > lvl {
-		lvl = b.Level
-	}
+	lvl := max(b.Level, e.Level)
 	cls := e.Class
 	if cls == "" {
 		cls = b.Class

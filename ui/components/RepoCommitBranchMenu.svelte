@@ -239,7 +239,7 @@
             void forkCurrentRepo()
           }}
         >
-          <input bind:value={forkRepoName} placeholder="new-repo-name" maxlength="64" aria-label="Fork repo name" />
+          <input bind:value={forkRepoName} placeholder="new-memory-name" maxlength="64" aria-label="Fork memory name" />
           <button type="submit" disabled={!forkRepoName.trim() || busy}>Fork</button>
         </form>
       {/if}

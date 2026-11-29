@@ -52,13 +52,13 @@ var (
 
 // ProofEnvelope is the canonical self-describing ZK artifact carried in OfferAd, /v1/zkproof/{commit}, and receipts.
 type ProofEnvelope struct {
-	CircuitID        string   `json:"circuitId"`
-	Scheme           string   `json:"scheme"` // plonk-bn254-v1 | groth16-bn254-v1
-	ProofBytes       []byte   `json:"proofBytes"`
-	PublicInputsHex  []string `json:"publicInputsHex"` // canonical 64-char BN254 Fr hex elements in exact circuit order
-	CommitHex        string   `json:"commitHex"`       // 32B SHA-256 commitment over canonical envelope
-	SRSProvenance    string   `json:"srsProvenance,omitempty"`
-	ProveDurationMs  int64    `json:"proveDurationMs,omitempty"`
+	CircuitID       string   `json:"circuitId"`
+	Scheme          string   `json:"scheme"` // plonk-bn254-v1 | groth16-bn254-v1
+	ProofBytes      []byte   `json:"proofBytes"`
+	PublicInputsHex []string `json:"publicInputsHex"` // canonical 64-char BN254 Fr hex elements in exact circuit order
+	CommitHex       string   `json:"commitHex"`       // 32B SHA-256 commitment over canonical envelope
+	SRSProvenance   string   `json:"srsProvenance,omitempty"`
+	ProveDurationMs int64    `json:"proveDurationMs,omitempty"`
 }
 
 // ComputeProofCommit computes the canonical 32-byte SHA-256 commit hex of a ProofEnvelope (binding circuitID, scheme, proof, and public inputs).
@@ -137,12 +137,12 @@ type EngineConfig struct {
 
 // Status summarizes live ZK engine readiness for `nektar zk status`, `nektar doctor`, and `nektar check-mainnet`.
 type Status struct {
-	Network              string   `json:"network"`
-	SRSProvenance        string   `json:"srsProvenance,omitempty"`
-	SRSSynthetic         bool     `json:"srsSynthetic"`
-	Groth16Production    bool     `json:"groth16Production"`
-	CompiledCircuits     []string `json:"compiledCircuits"`
-	CacheDir             string   `json:"cacheDir,omitempty"`
+	Network           string   `json:"network"`
+	SRSProvenance     string   `json:"srsProvenance,omitempty"`
+	SRSSynthetic      bool     `json:"srsSynthetic"`
+	Groth16Production bool     `json:"groth16Production"`
+	CompiledCircuits  []string `json:"compiledCircuits"`
+	CacheDir          string   `json:"cacheDir,omitempty"`
 }
 
 type compiledPLONK struct {
@@ -695,7 +695,7 @@ func (e *Engine) loadOrBuildDevGroth16(ccs constraint.ConstraintSystem) (groth16
 	}
 	alphaTau := make([]fr.Element, dom)
 	betaTau := make([]fr.Element, dom)
-	for i := uint64(0); i < dom; i++ {
+	for i := range dom {
 		alphaTau[i].Mul(&alpha, &tauPow[i])
 		betaTau[i].Mul(&beta, &tauPow[i])
 	}

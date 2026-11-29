@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -10,36 +11,81 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 
 	"github.com/kryptokrates/nektar/internal/chain"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/memrepo"
 	"github.com/kryptokrates/nektar/internal/server"
 	"github.com/kryptokrates/nektar/internal/zk"
 	"github.com/kryptokrates/nektar/internal/zk/ceremony"
 )
 
 func cmdRemember(args []string) error {
-	fs := flag.NewFlagSet("remember", flag.ExitOnError)
-	shard := fs.String("shard", "default", "Target shard name")
-	branch := fs.String("branch", "", "Optional target branch (defaults to main; e.g. working/session-1)")
+	return cmdCommit(args)
+}
+
+func cmdCommit(args []string) error {
+	fs := flag.NewFlagSet("commit", flag.ExitOnError)
+	memFlag := fs.String("memory", "", "Target memory name (defaults to active HEAD memory)")
+	shardAlias := fs.String("shard", "", "Alias for -memory")
+	repoAlias := fs.String("repo", "", "Alias for -memory")
+	branch := fs.String("branch", "", "Optional target branch (defaults to active HEAD branch)")
+	msg := fs.String("m", "", "Commit message")
 	text := fs.String("text", "", "Memory fragment text")
+	filePath := fs.String("file", "", "Optional local file path to commit as a blob")
+	treePath := fs.String("path", "", "Optional path inside memory tree (e.g. notes/spec.md)")
 	group := fs.String("group", "", "Optional Borg group ID for BRC-369 encryption")
 	publicFlag := fs.Bool("public", false, "Opt out of private-by-default CLKA encryption")
-	ontology := fs.String("ontology", "", "Optional committed domain ontology repo (ont-<domain>) or 64-hex OntologyID for JevGraph extraction")
+	ontology := fs.String("ontology", "", "Optional committed domain ontology (ont-<domain>) or 64-hex OntologyID")
 	ontologyStrict := fs.Bool("ontology-strict", false, "Fail closed on -ontology writes if Jev System One evaluator is offline")
 	freshness := fs.String("freshness", "", "Optional NMU-1 freshness class: ephemeral | versioned | evergreen")
 	validUntil := fs.Int64("valid-until", 0, "Optional Unix timestamp expiry for ephemeral/versioned facts")
 	subjectVersion := fs.String("subject-version", "", "Optional subject version tag (e.g. go-1.27, sdk-v1.7.8)")
 	rights := fs.String("rights", "", "Optional NMU-1 usage rights: inference_only | distill_resellable")
 	anchor := fs.Bool("anchor", false, "Anchor immediately on BSV")
+	netName := fs.String("network", "", "Network override (testnet|main|memory)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
-	_ = fs.Parse(args)
+	pos, err := parseMemoryArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	dir := resolveMemoryDataDir(*dataDir, *netName)
+	explicitMem := firstNonEmptyCLI(*memFlag, *shardAlias, *repoAlias)
+	if explicitMem == "" && len(pos) > 0 {
+		explicitMem = pos[0]
+	}
+	targetMem := resolveActiveMemory(dir, explicitMem)
+	targetBr := resolveActiveBranch(dir, *branch)
 
-	if info, ok := detectDaemon(*dataDir, ""); ok {
+	var blob []byte
+	targetPath := strings.TrimSpace(*treePath)
+	if strings.TrimSpace(*filePath) != "" {
+		raw, rErr := os.ReadFile(*filePath)
+		if rErr != nil {
+			return rErr
+		}
+		blob = raw
+		if targetPath == "" {
+			targetPath = "files/" + filepath.Base(*filePath)
+		}
+	}
+	if strings.TrimSpace(*text) == "" && len(blob) == 0 {
+		return errors.New("usage: nektar commit [memory] [-m msg] -text \"...\" | -file <path> [-path notes/file.md] [-branch main] [-anchor]")
+	}
+
+	if info, ok := detectDaemon(*dataDir, *netName); ok {
 		payload := map[string]any{
-			"shard":          *shard,
+			"memory":         targetMem,
+			"shard":          targetMem,
+			"branch":         targetBr,
+			"path":           targetPath,
 			"text":           *text,
+			"commitMessage":  strings.TrimSpace(*msg),
 			"borgGroup":      *group,
 			"public":         *publicFlag,
 			"ontology":       *ontology,
@@ -50,27 +96,30 @@ func cmdRemember(args []string) error {
 			"usageRights":    strings.TrimSpace(*rights),
 			"autoAnchor":     *anchor,
 		}
-		if strings.TrimSpace(*branch) != "" {
-			payload["branch"] = strings.TrimSpace(*branch)
+		if len(blob) > 0 {
+			payload["blobBase64"] = base64.StdEncoding.EncodeToString(blob)
 		}
-		out, err := callLiveTool(info, "remember", payload)
-		if err != nil {
-			return err
+		out, cErr := callLiveTool(info, "remember", payload)
+		if cErr != nil {
+			return cErr
 		}
 		return printJSON(out)
 	}
 
 	ctx := context.Background()
-	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
+	rt, err := openRuntime(ctx, *netName, dir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}
 	defer rt.closeFn()
 
 	res, err := rt.mem.Remember(ctx, memory.RememberInput{
-		Shard:          *shard,
-		Branch:         strings.TrimSpace(*branch),
+		Shard:          targetMem,
+		Branch:         targetBr,
+		Path:           targetPath,
 		Text:           *text,
+		Blob:           blob,
+		CommitMessage:  strings.TrimSpace(*msg),
 		BorgGroup:      *group,
 		Public:         *publicFlag,
 		Ontology:       *ontology,
@@ -87,20 +136,40 @@ func cmdRemember(args []string) error {
 	return printJSON(res)
 }
 
+func firstNonEmptyCLI(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 func cmdRecall(args []string) error {
 	fs := flag.NewFlagSet("recall", flag.ExitOnError)
-	shard := fs.String("shard", "", "Optional shard name (omit to recall across all shards)")
+	memFlag := fs.String("memory", "", "Optional memory name (omit to search across all memories)")
+	shard := fs.String("shard", "", "Alias for -memory")
 	branch := fs.String("branch", "", "Optional branch name (defaults to main)")
 	atRef := fs.String("at", "", "Optional commit hash/prefix or tag (e.g. anchor/0) for deterministic time-travel recall")
 	query := fs.String("query", "", "Filter query")
 	spv := fs.Bool("spv", false, "Verify SPV proofs offline")
+	netName := fs.String("network", "", "Network override (testnet|main|memory)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
-	_ = fs.Parse(args)
+	pos, err := parseMemoryArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	targetMem := firstNonEmptyCLI(*memFlag, *shard)
+	q := strings.TrimSpace(*query)
+	if q == "" && len(pos) > 0 {
+		q = strings.TrimSpace(strings.Join(pos, " "))
+	}
 
-	if info, ok := detectDaemon(*dataDir, ""); ok {
+	if info, ok := detectDaemon(*dataDir, *netName); ok {
 		payload := map[string]any{
-			"shard":     *shard,
-			"query":     *query,
+			"memory":    targetMem,
+			"shard":     targetMem,
+			"query":     q,
 			"verifySpv": *spv,
 		}
 		if strings.TrimSpace(*branch) != "" {
@@ -109,15 +178,16 @@ func cmdRecall(args []string) error {
 		if strings.TrimSpace(*atRef) != "" {
 			payload["atCommit"] = strings.TrimSpace(*atRef)
 		}
-		out, err := callLiveTool(info, "recall", payload)
-		if err != nil {
-			return err
+		out, cErr := callLiveTool(info, "recall", payload)
+		if cErr != nil {
+			return cErr
 		}
 		return printJSON(out)
 	}
 
+	dir := resolveMemoryDataDir(*dataDir, *netName)
 	ctx := context.Background()
-	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
+	rt, err := openRuntime(ctx, *netName, dir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}
@@ -125,10 +195,11 @@ func cmdRecall(args []string) error {
 
 	_, _ = rt.mem.EnsureWelcome(ctx)
 	shards, items, err := rt.mem.RecallAllShards(ctx, memory.RecallInput{
-		Shard:     *shard,
+		Memory:    targetMem,
+		Shard:     targetMem,
 		Branch:    strings.TrimSpace(*branch),
 		AtCommit:  strings.TrimSpace(*atRef),
-		Query:     *query,
+		Query:     q,
 		VerifySPV: *spv,
 	})
 	if err != nil {
@@ -140,26 +211,30 @@ func cmdRecall(args []string) error {
 	if items == nil {
 		items = []memory.RecalledFragment{}
 	}
-	return printJSON(map[string]any{"shards": shards, "items": items, "count": len(items)})
+	return printJSON(map[string]any{"memories": shards, "shards": shards, "items": items, "count": len(items)})
 }
 
 func cmdAnchor(args []string) error {
 	if len(args) > 0 && args[0] == "rotate" {
 		fs := flag.NewFlagSet("anchor rotate", flag.ExitOnError)
-		shard := fs.String("shard", "default", "Target shard name")
+		memFlag := fs.String("memory", "", "Target memory name (defaults to active HEAD memory)")
+		shard := fs.String("shard", "", "Alias for -memory")
 		newOwner := fs.String("new-owner", "", "New owner compressed 33-byte pubkey hex or 20-byte PKH hex")
+		netName := fs.String("network", "", "Network override (testnet|main|memory)")
 		dataDir := fs.String("data-dir", "", "Data directory override")
 		_ = fs.Parse(args[1:])
 		if strings.TrimSpace(*newOwner) == "" {
 			return errors.New("anchor rotate: -new-owner <pubHex|pkhHex> is required")
 		}
+		dir := resolveMemoryDataDir(*dataDir, *netName)
+		targetMem := resolveActiveMemory(dir, firstNonEmptyCLI(*memFlag, *shard))
 		ctx := context.Background()
-		rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
+		rt, err := openRuntime(ctx, *netName, dir, DefaultLocalPort)
 		if err != nil {
 			return err
 		}
 		defer rt.closeFn()
-		res, err := rt.mem.RotateShardOwner(ctx, *shard, strings.TrimSpace(*newOwner))
+		res, err := rt.mem.RotateShardOwner(ctx, targetMem, strings.TrimSpace(*newOwner))
 		if err != nil {
 			return err
 		}
@@ -167,26 +242,37 @@ func cmdAnchor(args []string) error {
 	}
 
 	fs := flag.NewFlagSet("anchor", flag.ExitOnError)
-	shard := fs.String("shard", "default", "Target shard name")
+	memFlag := fs.String("memory", "", "Target memory name (defaults to active HEAD memory)")
+	shard := fs.String("shard", "", "Alias for -memory")
+	netName := fs.String("network", "", "Network override (testnet|main|memory)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
-	_ = fs.Parse(args)
+	pos, err := parseMemoryArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	dir := resolveMemoryDataDir(*dataDir, *netName)
+	explicit := firstNonEmptyCLI(*memFlag, *shard)
+	if explicit == "" && len(pos) > 0 {
+		explicit = pos[0]
+	}
+	targetMem := resolveActiveMemory(dir, explicit)
 
-	if info, ok := detectDaemon(*dataDir, ""); ok {
-		out, err := callLiveTool(info, "anchor", map[string]any{"shard": *shard})
-		if err != nil {
-			return err
+	if info, ok := detectDaemon(*dataDir, *netName); ok {
+		out, cErr := callLiveTool(info, "anchor", map[string]any{"shard": targetMem})
+		if cErr != nil {
+			return cErr
 		}
 		return printJSON(out)
 	}
 
 	ctx := context.Background()
-	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
+	rt, err := openRuntime(ctx, *netName, dir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}
 	defer rt.closeFn()
 
-	res, err := rt.mem.AnchorShard(ctx, *shard)
+	res, err := rt.mem.AnchorShard(ctx, targetMem)
 	if err != nil {
 		return err
 	}
@@ -195,39 +281,200 @@ func cmdAnchor(args []string) error {
 
 func cmdVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ExitOnError)
-	token := fs.String("token", "", "Receipt token (nektarr1.... or nektardr1....) or 64-hex hash")
+	token := fs.String("token", "", "Receipt token (nektarr1.... or nektardr1....)")
+	netName := fs.String("network", "", "Network for SPV verification (testnet|main|memory)")
+	offlineStructural := fs.Bool("offline-structural", false, "Skip witnessed PoW header verification on .nkt capsules")
 	dataDir := fs.String("data-dir", "", "Data directory override")
-	_ = fs.Parse(args)
+	pos, err := parseMemoryArgs(fs, args)
+	if err != nil {
+		return err
+	}
 
-	if strings.HasPrefix(strings.TrimSpace(*token), market.DealReceiptTokenPrefix) {
-		rcp, err := market.DecodeDealReceiptToken(*token)
-		if err != nil {
-			return err
+	target := strings.TrimSpace(*token)
+	if target == "" && len(pos) > 0 {
+		target = strings.TrimSpace(pos[0])
+	}
+
+	// 1. Deal receipt token (nektardr1.*)
+	if strings.HasPrefix(target, market.DealReceiptTokenPrefix) {
+		rcp, dErr := market.DecodeDealReceiptToken(target)
+		if dErr != nil {
+			return dErr
 		}
 		vr := market.VerifyDealReceipt(*rcp, false)
 		return printJSON(map[string]any{"verification": vr, "receipt": rcp})
 	}
+	// 2. Grounding receipt token (nektarr1.* or explicit -token)
+	if strings.TrimSpace(*token) != "" || strings.HasPrefix(target, "nektarr1.") {
+		return verifyReceiptCLI(target, *dataDir)
+	}
+	// 3. Portable .nkt Memory Capsule file
+	if strings.HasSuffix(strings.ToLower(target), ".nkt") || isCapsuleFileOnDisk(target) {
+		return verifyCapsuleFileCLI(target, *netName, *offlineStructural)
+	}
+	// 4. Local Memory chain & Merkle Automaton verification (defaults to active HEAD memory)
+	dir := resolveMemoryDataDir(*dataDir, *netName)
+	memName := resolveActiveMemory(dir, target)
+	if info, ok := detectDaemon(*dataDir, *netName); ok {
+		out, cErr := callLiveTool(info, "memory", map[string]any{"action": "verify", "memory": memName})
+		if cErr != nil {
+			return cErr
+		}
+		return printJSON(out)
+	}
+	ctx := context.Background()
+	mem, cleanup, err := openMemoryNode(ctx, *netName, dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	rep, err := mem.VerifyShardChain(memName)
+	if err != nil {
+		return err
+	}
+	return printJSON(rep)
+}
 
-	if info, ok := detectDaemon(*dataDir, ""); ok {
-		out, err := callLiveTool(info, "verifyReceipt", map[string]any{"token": *token})
+func isCapsuleFileOnDisk(p string) bool {
+	if p == "" {
+		return false
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var magic [8]byte
+	n, _ := f.Read(magic[:])
+	return n == len(memrepo.CapsuleMagicHeader) && string(magic[:]) == memrepo.CapsuleMagicHeader
+}
+
+func verifyReceiptCLI(tok, dataDir string) error {
+	if info, ok := detectDaemon(dataDir, ""); ok {
+		out, err := callLiveTool(info, "verifyReceipt", map[string]any{"token": tok})
 		if err != nil {
 			return err
 		}
 		return printJSON(out)
 	}
-
 	ctx := context.Background()
-	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
+	rt, err := openRuntime(ctx, "", dataDir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}
 	defer rt.closeFn()
-
-	res, err := rt.mem.VerifyReceipt(ctx, *token)
+	res, err := rt.mem.VerifyReceipt(ctx, tok)
 	if err != nil {
 		return err
 	}
 	return printJSON(res)
+}
+
+func verifyCapsuleFileCLI(filePath, netFlag string, offlineStructural bool) error {
+	netName := strings.TrimSpace(netFlag)
+	if netName == "" {
+		netName = envOr("NEKTAR_NETWORK", "testnet")
+	}
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return err
+	}
+	capObj, err := memrepo.DecodeCapsule(raw)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tracker, memoryMode, err := buildVerifyTracker(netName, offlineStructural)
+	if err != nil {
+		return err
+	}
+	rep, err := memrepo.VerifyCapsule(ctx, capObj, nil, tracker, memoryMode)
+	if err != nil {
+		return err
+	}
+	if err := printJSON(rep); err != nil {
+		return err
+	}
+	if !rep.OK {
+		return fmt.Errorf("capsule verification failed: %s", rep.Reason)
+	}
+	return nil
+}
+
+func buildVerifyTracker(netName string, offlineStructural bool) (chaintracker.ChainTracker, bool, error) {
+	memoryMode := offlineStructural || strings.EqualFold(strings.TrimSpace(netName), "memory")
+	if offlineStructural {
+		fmt.Fprintln(os.Stderr, "WARNING: --offline-structural skips witnessed PoW header verification; anchors are NOT verified against chain headers")
+		return nil, true, nil
+	}
+	if memoryMode {
+		return nil, true, nil
+	}
+	headerSpec := firstNonEmptyCLI(os.Getenv("NEKTAR_HEADERS_SOURCE"), os.Getenv("NEKTAR_HEADER_SOURCES"), chain.DefaultHeaderSources(netName))
+	chainSpec := strings.TrimSpace(os.Getenv("NEKTAR_CHAIN_SPEC"))
+	if chainSpec == "" {
+		if strings.EqualFold(strings.TrimSpace(netName), "main") {
+			chainSpec = "woc:main"
+		} else {
+			chainSpec = "woc:test"
+		}
+	}
+	settleSpec := strings.TrimSpace(os.Getenv("NEKTAR_SETTLE_SPEC"))
+	safeClient := core.SafeHTTPClientForNetwork(netName, 12*time.Second)
+	wt, wErr := chain.NewWitnessedTrackerFromSpec(netName, headerSpec, chainSpec, settleSpec, safeClient)
+	if wErr != nil {
+		return nil, false, fmt.Errorf("init witnessed header tracker for %s: %w (pass --offline-structural for structural-only check)", netName, wErr)
+	}
+	return wt, false, nil
+}
+
+func cmdForget(args []string) error {
+	fs := flag.NewFlagSet("forget", flag.ExitOnError)
+	memFlag := fs.String("memory", "", "Target memory name (defaults to active HEAD memory)")
+	shard := fs.String("shard", "", "Alias for -memory")
+	seqFlag := fs.Int64("seq", 0, "Fragment sequence number to crypto-shred")
+	netName := fs.String("network", "", "Network override (testnet|main|memory)")
+	dataDir := fs.String("data-dir", "", "Data directory override")
+	pos, err := parseMemoryArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	dir := resolveMemoryDataDir(*dataDir, *netName)
+	targetMem := firstNonEmptyCLI(*memFlag, *shard)
+	seq := *seqFlag
+	if seq <= 0 && len(pos) > 0 {
+		last := pos[len(pos)-1]
+		var parsed int64
+		if _, sErr := fmt.Sscanf(last, "%d", &parsed); sErr == nil && parsed > 0 {
+			seq = parsed
+			if targetMem == "" && len(pos) > 1 {
+				targetMem = pos[0]
+			}
+		}
+	}
+	if seq <= 0 {
+		return errors.New("usage: nektar forget [memory] <seq> (or -memory <name> -seq <n>)")
+	}
+	targetMem = resolveActiveMemory(dir, targetMem)
+
+	if info, ok := detectDaemon(*dataDir, *netName); ok {
+		out, cErr := callLiveTool(info, "forget", map[string]any{"shard": targetMem, "seq": seq})
+		if cErr != nil {
+			return cErr
+		}
+		return printJSON(out)
+	}
+	ctx := context.Background()
+	mem, cleanup, err := openMemoryNode(ctx, *netName, dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if err := mem.Forget(ctx, targetMem, seq); err != nil {
+		return err
+	}
+	return printJSON(map[string]any{"ok": true, "memory": targetMem, "seq": seq, "shredded": true})
 }
 
 func cmdStatus(args []string) error {

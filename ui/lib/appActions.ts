@@ -145,7 +145,7 @@ export function buildAppCommands(ctx: {
     { id: 'inspect-nkt', label: 'Open / verify .nkt capsule…', hint: 'Offline Script VM', run: ctx.openCapsulePicker },
     ...(s?.repos ?? []).map((r) => ({
       id: `repo:${r.repo}`,
-      label: `Jump to Memory Repo: ${r.repo}`,
+      label: `Jump to Memory: ${r.repo}`,
       hint: `${r.commitCount} commits · ${r.branch || 'main'}`,
       run: () => ctx.openMemoryRepo(r.repo)
     })),

@@ -34,10 +34,7 @@ func DecayWeightBP(ageSeconds, halfLifeSec int64) int64 {
 	}
 	rem := ageSeconds % halfLifeSec
 	// Bucket index in [0, 15] plus linear interpolation to next bucket for <1 bp precision.
-	pos16 := (rem * 16) / halfLifeSec
-	if pos16 > 15 {
-		pos16 = 15
-	}
+	pos16 := min((rem*16)/halfLifeSec, 15)
 	bucketStart := (pos16 * halfLifeSec) / 16
 	bucketLen := halfLifeSec / 16
 	if bucketLen <= 0 {
@@ -202,7 +199,7 @@ func buildPersonalizedPreTrust(self string, pinnedPeers map[string]bool, idx map
 	}
 	preTrust := make([]int64, n)
 	if preSum > 0 {
-		for i := 0; i < n; i++ {
+		for i := range n {
 			if preRaw[i] > 0 {
 				preTrust[i] = (preRaw[i] * eigenScale) / preSum
 			}
@@ -214,7 +211,7 @@ func buildPersonalizedPreTrust(self string, pinnedPeers map[string]bool, idx map
 func rowNormalizeTrustMatrix(rawPos []map[int]int64, n int) []map[int]int64 {
 	// Rows with zero outgoing positive edges stay empty (their mass returns to p, never to strangers).
 	cMat := make([]map[int]int64, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if len(rawPos[i]) == 0 {
 			continue
 		}
@@ -239,11 +236,11 @@ func powerIterateEigenTrust(preTrust []int64, preSum int64, cMat []map[int]int64
 	if preSum <= 0 {
 		return tVec
 	}
-	for iter := 0; iter < eigenIterations; iter++ {
+	for range eigenIterations {
 		next, transferred := eigenTrustStep(tVec, cMat, n)
 		// Combine damped graph walk with personalized restart vector p (including dangling mass).
 		dangling := max(0, eigenScale-transferred)
-		for j := 0; j < n; j++ {
+		for j := range n {
 			walk := (eigenAlphaBP * next[j]) / MaxBP
 			restart := ((MaxBP - eigenAlphaBP) * preTrust[j]) / MaxBP
 			danglingReturn := (eigenAlphaBP * ((dangling * preTrust[j]) / eigenScale)) / MaxBP
@@ -256,7 +253,7 @@ func powerIterateEigenTrust(preTrust []int64, preSum int64, cMat []map[int]int64
 func eigenTrustStep(tVec []int64, cMat []map[int]int64, n int) ([]int64, int64) {
 	next := make([]int64, n)
 	var transferred int64
-	for i := 0; i < n; i++ {
+	for i := range n {
 		ti := tVec[i]
 		if ti <= 0 || len(cMat[i]) == 0 {
 			continue

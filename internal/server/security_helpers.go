@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -170,8 +171,8 @@ func extractForwardedIP(r *http.Request) (ip string, isPublic bool) {
 	}
 	parts := strings.Split(xf, ",")
 	// Walk from right to left so spoofed leftmost client-injected headers cannot bypass rate limits.
-	for i := len(parts) - 1; i >= 0; i-- {
-		addr, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
+	for _, part := range slices.Backward(parts) {
+		addr, err := netip.ParseAddr(strings.TrimSpace(part))
 		if err != nil {
 			continue
 		}

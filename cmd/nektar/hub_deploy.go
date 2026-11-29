@@ -310,7 +310,7 @@ func spawnNativeHubChild(cfg hubUpConfig, exePath, listenHost, hubDataDir, envTe
 	}
 	child := exec.CommandContext(context.Background(), exePath, serveArgs...)
 	childEnv := os.Environ()
-	for _, ln := range strings.Split(envText, "\n") {
+	for ln := range strings.SplitSeq(envText, "\n") {
 		if ln = strings.TrimSpace(ln); ln != "" && !strings.HasPrefix(ln, "#") {
 			childEnv = append(childEnv, ln)
 		}
@@ -528,10 +528,10 @@ func hasEnvKey(content, key string) bool {
 
 func extractEnvVal(content, key string) string {
 	prefix := key + "="
-	for _, ln := range strings.Split(content, "\n") {
+	for ln := range strings.SplitSeq(content, "\n") {
 		ln = strings.TrimSpace(ln)
-		if strings.HasPrefix(ln, prefix) {
-			return strings.TrimSpace(strings.TrimPrefix(ln, prefix))
+		if after, ok := strings.CutPrefix(ln, prefix); ok {
+			return strings.TrimSpace(after)
 		}
 	}
 	return ""

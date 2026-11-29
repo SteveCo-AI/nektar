@@ -35,13 +35,13 @@ var (
 	ErrPayloadTooLarge = errors.New("zk/poseidon2: payload exceeds maximum element capacity")
 
 	// Domain separation constants (248-bit SHA-256 digests, guaranteed canonical < r).
-	DomZKLeaf    = HashTagToFr("nektar:zk:leaf:v1")
-	DomZKNode    = HashTagToFr("nektar:zk:node:v1")
-	DomZKAead    = HashTagToFr("nektar:zk:aead:v1")
-	DomZKChunk   = HashTagToFr("nektar:zk:chunk:v1")
-	DomZKCred    = HashTagToFr("nektar:zk:cred:v1")
-	DomZKRule    = HashTagToFr("nektar:zk:rule:v1")
-	DomZKDeriv   = HashTagToFr("nektar:zk:deriv:v1")
+	DomZKLeaf      = HashTagToFr("nektar:zk:leaf:v1")
+	DomZKNode      = HashTagToFr("nektar:zk:node:v1")
+	DomZKAead      = HashTagToFr("nektar:zk:aead:v1")
+	DomZKChunk     = HashTagToFr("nektar:zk:chunk:v1")
+	DomZKCred      = HashTagToFr("nektar:zk:cred:v1")
+	DomZKRule      = HashTagToFr("nektar:zk:rule:v1")
+	DomZKDeriv     = HashTagToFr("nektar:zk:deriv:v1")
 	DomZKQuery     = HashTagToFr("nektar:zk:query:v1")
 	DomZKVerdict   = HashTagToFr("nektar:zk:verdict:v1")
 	DomZKTLSOrigin = HashTagToFr("nektar:zk:zktls-origin:v1")
@@ -86,14 +86,6 @@ func Bytes32ToLimbs(b []byte) (lo, hi fr.Element, err error) {
 	return lo, hi, nil
 }
 
-// Bytes32ToLimbsZeroPadded accepts nil/empty (returning 0, 0) or exactly 32 bytes.
-func Bytes32ToLimbsZeroPadded(b []byte) (lo, hi fr.Element, err error) {
-	if len(b) == 0 {
-		return lo, hi, nil
-	}
-	return Bytes32ToLimbs(b)
-}
-
 // Hex32ToLimbs decodes a 64-char hex digest (or empty -> 0, 0) into lossless (lo, hi) 128-bit limbs.
 func Hex32ToLimbs(hexStr string) (lo, hi fr.Element, err error) {
 	if hexStr == "" {
@@ -111,7 +103,7 @@ func LimbsToBytes32(lo, hi fr.Element) ([32]byte, error) {
 	var out [32]byte
 	lb := lo.Bytes()
 	hb := hi.Bytes()
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		if lb[i] != 0 || hb[i] != 0 {
 			return out, errors.New("zk/poseidon2: limb exceeds 128 bits")
 		}
@@ -166,15 +158,12 @@ func PackBytes31(data []byte, maxElems int) ([]fr.Element, error) {
 		return nil, fmt.Errorf("%w: %d > %d bytes", ErrPayloadTooLarge, len(data), maxElems*BytesPerElement)
 	}
 	out := make([]fr.Element, maxElems)
-	for i := 0; i < maxElems; i++ {
+	for i := range maxElems {
 		start := i * BytesPerElement
 		if start >= len(data) {
 			break
 		}
-		end := start + BytesPerElement
-		if end > len(data) {
-			end = len(data)
-		}
+		end := min(start+BytesPerElement, len(data))
 		var chunk [32]byte
 		copy(chunk[1:1+(end-start)], data[start:end])
 		if err := out[i].SetBytesCanonical(chunk[:]); err != nil {
@@ -199,10 +188,7 @@ func UnpackBytes31(elems []fr.Element, byteLen int) ([]byte, error) {
 		if rem == 0 {
 			continue
 		}
-		take := BytesPerElement
-		if take > rem {
-			take = rem
-		}
+		take := min(BytesPerElement, rem)
 		out = append(out, b[1:1+take]...)
 		rem -= take
 	}
@@ -241,10 +227,7 @@ func Hash(domain fr.Element, inputs ...fr.Element) fr.Element {
 	st[1].SetUint64(uint64(len(inputs)))
 	Permute(&st)
 	for i := 0; i < len(inputs); i += Rate {
-		end := i + Rate
-		if end > len(inputs) {
-			end = len(inputs)
-		}
+		end := min(i+Rate, len(inputs))
 		for j := i; j < end; j++ {
 			st[j-i].Add(&st[j-i], &inputs[j])
 		}
@@ -258,10 +241,7 @@ func HashInCircuit(api frontend.API, perm *stdp2.Permutation, domain frontend.Va
 	st := [Width]frontend.Variable{domain, len(inputs), 0, 0}
 	PermuteInCircuit(perm, &st)
 	for i := 0; i < len(inputs); i += Rate {
-		end := i + Rate
-		if end > len(inputs) {
-			end = len(inputs)
-		}
+		end := min(i+Rate, len(inputs))
 		for j := i; j < end; j++ {
 			st[j-i] = api.Add(st[j-i], inputs[j])
 		}
@@ -282,24 +262,6 @@ func HashPairInCircuit(perm *stdp2.Permutation, left, right frontend.Variable) f
 	st := [Width]frontend.Variable{DomZKNode, left, right, 0}
 	PermuteInCircuit(perm, &st)
 	return st[0]
-}
-
-// HashBytesWithDomain hashes arbitrary host bytes cleanly by packing them in 31-byte Fr chunks with explicit byte length.
-func HashBytesWithDomain(domain fr.Element, b []byte) fr.Element {
-	numElems := (len(b) + BytesPerElement - 1) / BytesPerElement
-	if numElems == 0 {
-		numElems = 1
-	}
-	packed, err := PackBytes31(b, numElems)
-	if err != nil {
-		panic("zk/poseidon2: pack bytes: " + err.Error())
-	}
-	inputs := make([]fr.Element, 0, len(packed)+1)
-	var lenFr fr.Element
-	lenFr.SetUint64(uint64(len(b)))
-	inputs = append(inputs, lenFr)
-	inputs = append(inputs, packed...)
-	return Hash(domain, inputs...)
 }
 
 // HashOfferBind computes the canonical anti-replay offer binding digest for BlindCapsuleSaleCircuit.

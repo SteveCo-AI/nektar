@@ -60,8 +60,8 @@ git log --since="6 months ago" --name-only --format="@@@%H" -- cmd internal \
 ## 5. Ambient coupling (env / filesystem / SQLite)
 
 ```bash
-# All NEKTAR_* / RESTATE_* env reads across packages
-rg -o '(NEKTAR|RESTATE)_[A-Z0-9_]+' cmd/ internal/ deploy/ --glob '!*_test.go' | sort | uniq -c | sort -rn
+# All NEKTAR_* env reads across packages (also check for retired RESTATE_* ghosts in #11)
+rg -o 'NEKTAR_[A-Z0-9_]+' cmd/ internal/ deploy/ --glob '!*_test.go' | sort | uniq -c | sort -rn
 
 # All SQLite DB openers and file-path contracts
 rg -n 'sql\.Open|modernc\.org/sqlite|os\.WriteFile|os\.OpenFile' cmd/ internal/ --glob '!*_test.go'
@@ -103,7 +103,7 @@ rg -n 'time\.Sleep|time\.NewTicker|time\.After|time\.NewTimer' cmd/ internal/ --
 ```
 
 Classify every site: **retry-on-failure**, **event-substitute** (spin-polling where
-SSE/Restate attach/channel wake exists), or **substrate** (one bounded poll floor
+`EventBus`, SSE, `go-workflows` signals, or channel wake exists), or **substrate** (one bounded poll floor
 per subsystem).
 
 ## 10. Runtime census (Go failure-hunt substrate)
@@ -122,5 +122,25 @@ rg -n 'make\(map\[' cmd/ internal/ --glob '!*_test.go'
 rg -n 'signal\.Notify|Shutdown\(|Close\(\)|Stop\(\)|exec\.Command' cmd/ internal/ --glob '!*_test.go'
 
 # F3 Crash recovery & reconciliation
-rg -n 'Reconcile|Recover|Pending|Abort|UnFail|Awakeable' cmd/ internal/ --glob '!*_test.go'
+rg -n 'Reconcile|Recover|Pending|Abort|UnFail|SignalWorkflow' cmd/ internal/ --glob '!*_test.go'
+```
+
+## 11. Post-migration debt, reachability & modernization census (`S11`, `S12`)
+
+```bash
+# 1. Whole-program dead code unreachable from cmd/nektar (verify cross-package _test.go callers before deleting!)
+go run golang.org/x/tools/cmd/deadcode@latest -test ./cmd/nektar
+
+# 2. Retired-era migration ghosts (Restate, TS monorepo, legacy ZK sidecars, FlatIndex)
+rg -n -i 'restate|awakeable|risc.?zero|circom|snarkjs|bulletproof|flatindex|packages/automaton|\.runar\.ts' cmd/ internal/ docs/ deploy/ .github/
+
+# 3. Go 1.27 modernization opportunities (preview only)
+go fix -diff ./...
+
+# 4. Dependency hygiene & linter debt histogram
+go mod tidy -diff
+golangci-lint run ./... 2>&1 | rg -o '\([a-z0-9_-]+\)$' | sort | uniq -c | sort -rn
+
+# 5. Orphaned SQLite tables (defined in CREATE TABLE, check for zero non-test references)
+rg -o 'CREATE TABLE(?: IF NOT EXISTS)?\s+[a-z0-9_]+' internal/store/ --glob '!*_test.go'
 ```

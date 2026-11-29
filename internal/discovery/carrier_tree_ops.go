@@ -21,7 +21,7 @@ import (
 func (m *CarrierTreeManager) pickStripe() *carrierTreeStripe {
 	// Prefer any stripe that already has ready slots before minting a new stripe tree.
 	start := int((m.stripeRR.Add(1) - 1) % carrierTreeStripeCount)
-	for step := 0; step < carrierTreeStripeCount; step++ {
+	for step := range carrierTreeStripeCount {
 		st := &m.stripes[(start+step)%carrierTreeStripeCount]
 		st.mu.Lock()
 		hasReady := (st.state.Active != nil && st.state.Active.NextIndex < len(st.state.Active.Vouts)) ||
@@ -87,7 +87,7 @@ type allocatedCarrierSlot struct {
 }
 
 func (m *CarrierTreeManager) allocateSlotFromStripe(ctx context.Context, st *carrierTreeStripe, protoWallet sdkwallet.Interface) (allocatedCarrierSlot, error) {
-	for attempt := 0; attempt < 4; attempt++ {
+	for range 4 {
 		if slot, ok := m.tryTakeSlotLocked(st); ok {
 			return slot, nil
 		}
@@ -133,9 +133,7 @@ func (m *CarrierTreeManager) tryTakeSlotLocked(st *carrierTreeStripe) (allocated
 }
 
 func (m *CarrierTreeManager) launchAheadPreMint(parentCtx context.Context, stripeRef *carrierTreeStripe) {
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
+	m.wg.Go(func() {
 		bgCtx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 		defer cancel()
 		go func() {
@@ -154,7 +152,7 @@ func (m *CarrierTreeManager) launchAheadPreMint(parentCtx context.Context, strip
 		stripeRef.mu.Lock()
 		stripeRef.minting = false
 		stripeRef.mu.Unlock()
-	}()
+	})
 }
 
 // RetractCarrier executes the 1BSV Paper 011 §3.2 kill switch across any stripe holding treeTxID.

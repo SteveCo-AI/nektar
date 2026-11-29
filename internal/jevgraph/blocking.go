@@ -462,7 +462,7 @@ func BlockCandidates(text string, sentences []SentenceSpan, mentions []Mention, 
 		seen:      make(map[candidatePairKey]bool),
 	}
 
-	for i := 0; i < len(mentions); i++ {
+	for i := range mentions {
 		for j := i + 1; j < len(mentions); j++ {
 			m1, m2 := mentions[i], mentions[j]
 			if m2.SentenceIdx-m1.SentenceIdx > bc.MaxSentenceWindow || m2.StartOffset-m1.EndOffset > bc.MaxCharDistance {

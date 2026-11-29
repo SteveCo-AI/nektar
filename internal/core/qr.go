@@ -105,7 +105,7 @@ func qrInterleaveECC(dataCW []byte, spec qrVersionSpec) []byte {
 		ecBlocks[b] = rsRemainder(blk, gen)
 	}
 	finalCW := make([]byte, 0, spec.dataBytes+spec.blocks*spec.ecPerBlock)
-	for i := 0; i < blockDataLen; i++ {
+	for i := range blockDataLen {
 		for b := 0; b < spec.blocks; b++ {
 			finalCW = append(finalCW, dataBlocks[b][i])
 		}
@@ -122,7 +122,7 @@ func qrInitBaseGrid(spec qrVersionSpec) ([][]bool, [][]bool) {
 	n := spec.size
 	mod := make([][]bool, n)
 	fn := make([][]bool, n)
-	for y := 0; y < n; y++ {
+	for y := range n {
 		mod[y] = make([]bool, n)
 		fn[y] = make([]bool, n)
 	}
@@ -161,10 +161,10 @@ func qrInitBaseGrid(spec qrVersionSpec) ([][]bool, [][]bool) {
 			setFn(i, 8, false)
 		}
 	}
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		setFn(n-1-i, 8, false)
 	}
-	for i := 0; i < 7; i++ {
+	for i := range 7 {
 		setFn(8, n-1-i, false)
 	}
 	setFn(8, n-8, true)
@@ -196,12 +196,12 @@ func qrPlaceDataBits(mod, fn [][]bool, finalCW []byte) {
 		if right == 6 {
 			right = 5
 		}
-		for vert := 0; vert < n; vert++ {
+		for vert := range n {
 			y := vert
 			if up {
 				y = n - 1 - vert
 			}
-			for j := 0; j < 2; j++ {
+			for j := range 2 {
 				x := right - j
 				if fn[y][x] {
 					continue
@@ -221,7 +221,7 @@ func qrPlaceDataBits(mod, fn [][]bool, finalCW []byte) {
 func qrPickBestMask(mod, fn [][]bool) [][]bool {
 	bestPenalty := int(^uint(0) >> 1)
 	var bestGrid [][]bool
-	for mask := 0; mask < 8; mask++ {
+	for mask := range 8 {
 		cand := applyQRMaskAndFormat(mod, fn, mask)
 		if pen := qrPenalty(cand); pen < bestPenalty {
 			bestPenalty = pen
@@ -235,10 +235,10 @@ func qrAddBorder(grid [][]bool, border int) [][]bool {
 	n := len(grid)
 	outSize := n + 2*border
 	out := make([][]bool, outSize)
-	for y := 0; y < outSize; y++ {
+	for y := range outSize {
 		out[y] = make([]bool, outSize)
 	}
-	for y := 0; y < n; y++ {
+	for y := range n {
 		copy(out[y+border][border:border+n], grid[y])
 	}
 	return out
@@ -258,7 +258,7 @@ func RenderTerminalQR(text string) (string, error) {
 	h := len(m)
 	w := len(m[0])
 	for y := 0; y < h; y += 2 {
-		for x := 0; x < w; x++ {
+		for x := range w {
 			topLight := !m[y][x]
 			botLight := true
 			if y+1 < h {
@@ -288,8 +288,8 @@ func RenderQRSVG(text string) (string, error) {
 	}
 	size := len(m)
 	var d strings.Builder
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
+	for y := range size {
+		for x := range size {
 			if m[y][x] {
 				fmt.Fprintf(&d, "M%d,%dh1v1h-1z", x, y)
 			}
@@ -302,9 +302,9 @@ func RenderQRSVG(text string) (string, error) {
 func applyQRMaskAndFormat(mod, fn [][]bool, mask int) [][]bool {
 	n := len(mod)
 	out := make([][]bool, n)
-	for y := 0; y < n; y++ {
+	for y := range n {
 		out[y] = make([]bool, n)
-		for x := 0; x < n; x++ {
+		for x := range n {
 			v := mod[y][x]
 			if !fn[y][x] && qrMaskBit(mask, x, y) {
 				v = !v
@@ -315,7 +315,7 @@ func applyQRMaskAndFormat(mod, fn [][]bool, mask int) [][]bool {
 	// Format bits for ECC-M (indicator 00) + 3-bit mask -> 15-bit BCH(15,5) XOR 0x5412.
 	data := (0b00 << 3) | mask
 	rem := data
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		rem = (rem << 1) ^ ((rem >> 9) * 0x537)
 	}
 	bits := ((data << 10) | rem) ^ 0x5412
@@ -330,7 +330,7 @@ func applyQRMaskAndFormat(mod, fn [][]bool, mask int) [][]bool {
 	for i := 9; i < 15; i++ {
 		out[8][14-i] = bit(i)
 	}
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		out[8][n-1-i] = bit(i)
 	}
 	for i := 8; i < 15; i++ {
@@ -388,11 +388,11 @@ func qrLineRunPenalty(n int, get func(int) bool) int {
 func qrPenaltyRule1(g [][]bool) int {
 	n := len(g)
 	pen := 0
-	for y := 0; y < n; y++ {
+	for y := range n {
 		row := g[y]
 		pen += qrLineRunPenalty(n, func(i int) bool { return row[i] })
 	}
-	for x := 0; x < n; x++ {
+	for x := range n {
 		col := x
 		pen += qrLineRunPenalty(n, func(i int) bool { return g[i][col] })
 	}
@@ -430,11 +430,11 @@ func qrFinderPatternHits(n int, get func(int) bool) int {
 func qrPenaltyRule3(g [][]bool) int {
 	n := len(g)
 	pen := 0
-	for y := 0; y < n; y++ {
+	for y := range n {
 		row := g[y]
 		pen += qrFinderPatternHits(n, func(i int) bool { return row[i] })
 	}
-	for x := 0; x < n; x++ {
+	for x := range n {
 		col := x
 		pen += qrFinderPatternHits(n, func(i int) bool { return g[i][col] })
 	}
@@ -444,8 +444,8 @@ func qrPenaltyRule3(g [][]bool) int {
 func qrPenaltyRule4(g [][]bool) int {
 	n := len(g)
 	dark := 0
-	for y := 0; y < n; y++ {
-		for x := 0; x < n; x++ {
+	for y := range n {
+		for x := range n {
 			if g[y][x] {
 				dark++
 			}
@@ -468,8 +468,8 @@ func rsGeneratorPoly(degree int) []byte {
 	res := make([]byte, degree)
 	res[degree-1] = 1
 	root := byte(1)
-	for i := 0; i < degree; i++ {
-		for j := 0; j < degree; j++ {
+	for range degree {
+		for j := range degree {
 			res[j] = gfMul(res[j], root)
 			if j+1 < degree {
 				res[j] ^= res[j+1]

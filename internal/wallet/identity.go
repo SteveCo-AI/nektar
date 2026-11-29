@@ -213,10 +213,7 @@ func newTxLRU(capacity int) *txLRU {
 	if capacity <= 0 {
 		capacity = DefaultTxCacheSize
 	}
-	shardCap := (capacity + numTxLRUShards - 1) / numTxLRUShards
-	if shardCap < 1 {
-		shardCap = 1
-	}
+	shardCap := max((capacity+numTxLRUShards-1)/numTxLRUShards, 1)
 	c := &txLRU{}
 	for i := range c.shards {
 		c.shards[i] = txLRUShard{

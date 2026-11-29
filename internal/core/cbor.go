@@ -426,7 +426,7 @@ func (sr *CBORSeqReader) readArg(buf []byte, ai byte) ([]byte, uint64, error) {
 
 func (sr *CBORSeqReader) readNestedItems(buf []byte, count uint64, depth int) ([]byte, error) {
 	var err error
-	for i := uint64(0); i < count; i++ {
+	for range count {
 		buf, err = sr.readItemBytes(buf, depth)
 		if err != nil {
 			return nil, err

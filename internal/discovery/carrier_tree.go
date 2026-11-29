@@ -85,7 +85,7 @@ func NewCarrierTreeManager(port *chain.Port, db *store.DB, signer *nwallet.Marke
 		aheadAt: DefaultFundingTreeAheadThreshold,
 		stopCh:  make(chan struct{}),
 	}
-	for i := 0; i < carrierTreeStripeCount; i++ {
+	for i := range carrierTreeStripeCount {
 		kvKey := carrierTreeKVKey
 		if i > 0 {
 			kvKey = fmt.Sprintf("%s:%d", carrierTreeKVKey, i)
@@ -189,7 +189,7 @@ func (m *CarrierTreeManager) OnTxMined(txid string, height uint32, mp *transacti
 	if !m.verifyMinedMerklePath(txid, height, mp) {
 		return
 	}
-	for i := 0; i < carrierTreeStripeCount; i++ {
+	for i := range carrierTreeStripeCount {
 		st := &m.stripes[i]
 		st.mu.Lock()
 		if attachBUMPToStripeLocked(st, txid, mp) {
@@ -247,7 +247,7 @@ func (m *CarrierTreeManager) HandleReorg(forkHeight uint32) {
 	if m == nil || forkHeight == 0 {
 		return
 	}
-	for i := 0; i < carrierTreeStripeCount; i++ {
+	for i := range carrierTreeStripeCount {
 		st := &m.stripes[i]
 		st.mu.Lock()
 		changed := false

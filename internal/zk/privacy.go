@@ -98,7 +98,7 @@ func (e *Engine) ProveMembershipClearance(ctx context.Context, req MembershipCle
 		ExpiryUnix:     req.Credential.ExpiryUnix,
 		CredSig:        cSig,
 	}
-	for i := 0; i < poseidon2.TreeDepth; i++ {
+	for i := range poseidon2.TreeDepth {
 		w.Siblings[i] = req.InclusionProof.Siblings[i]
 	}
 
@@ -163,14 +163,14 @@ func (e *Engine) VerifyMembershipClearance(ctx context.Context, env *ProofEnvelo
 
 // PrivateDerivationExpectedPublic defines verifier-checked public inputs for VerifyPrivateDerivation.
 type PrivateDerivationExpectedPublic struct {
-	ZKRootHex          string
-	BatchSize          uint64
-	OntologyZKRootHex  string
-	OntologyRuleCount  uint64
-	PolicyHash32       [32]byte
-	ConclusionAtomHex  string
-	MaxAllowedLevel    uint8
-	QueryID32          [32]byte
+	ZKRootHex         string
+	BatchSize         uint64
+	OntologyZKRootHex string
+	OntologyRuleCount uint64
+	PolicyHash32      [32]byte
+	ConclusionAtomHex string
+	MaxAllowedLevel   uint8
+	QueryID32         [32]byte
 }
 
 // ProvePrivateDerivation proves in BN254 PLONK that ClaimedConclusionAtom follows in <= 8 Mangle/Policy-DAG steps

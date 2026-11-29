@@ -200,8 +200,8 @@ func TestBuyerLocalSemantic_PromotesRelevantOfferIntoTop12ForKev_AndNoDoubleCoun
 			cHigh := 0.95
 			pLow, pFit := 0.02, 0.98
 			ans := map[string]jev.Answer{
-				"best_offer":       {Type: jev.TypeChoice, Choice: "o0", Confidence: f64p(0.95)},
-				"policy_scope_fit": {Type: jev.TypeNoul, Noul: f64p(pFit)},
+				"best_offer":       {Type: jev.TypeChoice, Choice: "o0", Confidence: new(0.95)},
+				"policy_scope_fit": {Type: jev.TypeNoul, Noul: new(pFit)},
 				"risk_flag":        {Type: jev.TypeChoice, Choice: "none", Probabilities: map[string]float64{"none": 0.98}},
 			}
 			for i := range maxBuyerJevOffers {

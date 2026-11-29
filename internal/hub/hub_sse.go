@@ -293,7 +293,7 @@ func (n *Node) handleSync(w http.ResponseWriter, r *http.Request) {
 	scanCursor := cursor
 	var items []StoredEvent
 	totalRaw := 0
-	for pages := 0; pages < 25; pages++ {
+	for range 25 {
 		chunk, nextCursor, rawCount, err := n.store.EventsSinceScannedCtx(r.Context(), scanCursor, doms, syncPageSize)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -552,7 +552,7 @@ func (n *Node) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	subFilters := append([]string(nil), doms...)
 	if rawKinds := strings.TrimSpace(r.URL.Query().Get("kinds")); rawKinds != "" {
-		for _, k := range strings.Split(rawKinds, ",") {
+		for k := range strings.SplitSeq(rawKinds, ",") {
 			if k = strings.ToLower(strings.TrimSpace(k)); k != "" {
 				subFilters = append(subFilters, "__kind:"+k)
 			}

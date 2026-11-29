@@ -1,7 +1,6 @@
 package deals
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"testing"
@@ -23,8 +22,7 @@ func TestCreateOrAttachIdempotentAndConstraintHelper(t *testing.T) {
 	if err := rt.RegisterWorkflow(testNoopWorkflow); err != nil {
 		t.Fatalf("RegisterWorkflow: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := rt.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}

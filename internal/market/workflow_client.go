@@ -413,15 +413,6 @@ func (c *WorkflowClient) ResolveApproval(ctx context.Context, signalToken string
 	return c.rt.Signal(ctx, instanceID, sigName, dec)
 }
 
-// ResolveAwakeable preserves signature compatibility for ResolveApproval.
-func (c *WorkflowClient) ResolveAwakeable(ctx context.Context, awakeableID string, payload any) error {
-	dec, ok := payload.(ApprovalDecision)
-	if !ok {
-		return fmt.Errorf("workflows: unexpected approval payload type %T", payload)
-	}
-	return c.ResolveApproval(ctx, awakeableID, dec)
-}
-
 // QueryInvocations returns real workflow executions persisted in workflows.sqlite (`instances` + `history`).
 func (c *WorkflowClient) QueryInvocations(ctx context.Context, limit int) ([]WorkflowInvocation, error) {
 	if !c.IsRunning() {

@@ -295,8 +295,7 @@ func TestReadCapsuleStreamWrapsMaxBytesError(t *testing.T) {
 	w := httptest.NewRecorder()
 	limited := http.MaxBytesReader(w, req.Body, 4)
 	_, err := ReadCapsuleStream(limited, CapsuleVerifyOpts{})
-	var maxErr *http.MaxBytesError
-	if !errors.As(err, &maxErr) {
+	if _, ok := errors.AsType[*http.MaxBytesError](err); !ok {
 		t.Fatalf("expected *http.MaxBytesError wrapped from ReadCapsuleStream header read, got %v", err)
 	}
 	_, eofErr := ReadCapsuleStream(bytes.NewReader([]byte("NKT")), CapsuleVerifyOpts{})

@@ -43,14 +43,14 @@ func (e *Engine) SignFeedAuthHeaders(shard, subID string, tsUnix int64, nonce, a
 
 // SubscriptionStreamConfig configures a buyer's authenticated SSE subscription stream to a Grade S seller feed.
 type SubscriptionStreamConfig struct {
-	FeedURL       string
-	Shard         string
-	SubID         string
-	SellerPub     string
-	OntologyID    string
-	Domains       []string
-	ExpiresAtUnix int64
-	SinceSeq      int64
+	FeedURL         string
+	Shard           string
+	SubID           string
+	SellerPub       string
+	OntologyID      string
+	Domains         []string
+	ExpiresAtUnix   int64
+	SinceSeq        int64
 	DealReceipt     *DealReceipt
 	HTTPClient      *http.Client
 	MaxRetries      int           // default 1 reconnect retry before penalizing dead feed
@@ -299,10 +299,10 @@ func consumeFeedSSEFrames(body io.Reader, lastSeq *int64, cfg SubscriptionStream
 		if strings.HasPrefix(line, ":") {
 			continue
 		}
-		if strings.HasPrefix(line, "event:") {
-			curEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-		} else if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		if after, ok := strings.CutPrefix(line, "event:"); ok {
+			curEvent = strings.TrimSpace(after)
+		} else if after, ok := strings.CutPrefix(line, "data:"); ok {
+			dataLines = append(dataLines, strings.TrimSpace(after))
 		}
 	}
 	flushFrame()

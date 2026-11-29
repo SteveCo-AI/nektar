@@ -127,10 +127,7 @@ func NewClient(cfg Config) (*Client, error) {
 	if rpm <= 0 {
 		rpm = 60
 	}
-	burst := max(maxConc, rpm/6)
-	if burst < 2 {
-		burst = 2
-	}
+	burst := max(max(maxConc, rpm/6), 2)
 	tokenCap := cfg.DailyInputTokenCap
 	if tokenCap == 0 {
 		tokenCap = 2_000_000

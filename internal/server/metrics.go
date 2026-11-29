@@ -24,10 +24,7 @@ func (a *App) recordTTFV() {
 	if a.ttfvMs.Load() != 0 {
 		return
 	}
-	ms := time.Since(a.startedAt).Milliseconds()
-	if ms < 1 {
-		ms = 1
-	}
+	ms := max(time.Since(a.startedAt).Milliseconds(), 1)
 	a.ttfvMs.CompareAndSwap(0, ms)
 }
 
@@ -243,7 +240,7 @@ func (a *App) writeHubDomainMetrics(b *strings.Builder) {
 			Wants  int64
 			Offers int64
 		}, maxMetricDomainsCap+1)
-		for i := 0; i < maxMetricDomainsCap; i++ {
+		for i := range maxMetricDomainsCap {
 			capped[i].Domain = stats[i].Domain
 			capped[i].Wants = stats[i].Wants
 			capped[i].Offers = stats[i].Offers
@@ -352,10 +349,7 @@ func (a *App) handleVerifyBadge(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	leftW := 96
-	rightW := 10 + len(status)*7
-	if rightW < 76 {
-		rightW = 76
-	}
+	rightW := max(10+len(status)*7, 76)
 	totalW := leftW + rightW
 	svg := fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="20" role="img" aria-label="%s: %s">
 <linearGradient id="s" x2="0" y2="100%%"><stop offset="0" stop-color="#bbb" stop-opacity=".1"/><stop offset="1" stop-opacity=".1"/></linearGradient>

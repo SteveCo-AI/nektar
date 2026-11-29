@@ -119,7 +119,7 @@ func (c *BlindCapsuleSaleVolumetricCircuit) Define(api frontend.API) error {
 	lenCmp := cmp.NewBoundedComparator(api, big.NewInt(aead.CompactMaxBytes), false)
 
 	// 5. Verify chunk 0 (capsule header) + 4 Fiat-Shamir challenged chunks.
-	for s := 0; s < VolumetricTotalSamples; s++ {
+	for s := range VolumetricTotalSamples {
 		if s == 0 {
 			api.AssertIsEqual(c.SampleIndex[0], 0)
 		} else {

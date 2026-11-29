@@ -20,8 +20,9 @@ const (
 )
 
 // RuleCommit computes the canonical BN254 Poseidon2 commitment of a committed binary/unary Datalog rule:
-//   RuleMode == 0 (unary):  headPred(X, Y) :- body1Pred(X, Y)
-//   RuleMode == 1 (join):   headPred(X, Z) :- body1Pred(X, Y), body2Pred(Y, Z)
+//
+//	RuleMode == 0 (unary):  headPred(X, Y) :- body1Pred(X, Y)
+//	RuleMode == 1 (join):   headPred(X, Z) :- body1Pred(X, Y), body2Pred(Y, Z)
 func RuleCommit(headPred, body1Pred, body2Pred fr.Element, ruleMode uint8) fr.Element {
 	var mFr fr.Element
 	mFr.SetUint64(uint64(ruleMode))
@@ -61,42 +62,42 @@ type PrivateDerivationCircuit struct {
 	RuleSiblings  [MaxDerivSteps][OntologyTreeDepth]frontend.Variable
 
 	// Premise 1 per step: either an anchored fact in ZKRoot (P1FromPrior == 0) or prior step j < i (P1FromPrior == 1)
-	P1FromPrior   [MaxDerivSteps]frontend.Variable
-	P1PriorIdx    [MaxDerivSteps]frontend.Variable
-	P1Subj        [MaxDerivSteps]frontend.Variable
-	P1Obj         [MaxDerivSteps]frontend.Variable
-	P1Level       [MaxDerivSteps]frontend.Variable
-	P1SHALeafLo   [MaxDerivSteps]frontend.Variable
-	P1SHALeafHi   [MaxDerivSteps]frontend.Variable
-	P1OntLo       [MaxDerivSteps]frontend.Variable
-	P1OntHi       [MaxDerivSteps]frontend.Variable
-	P1EdgesLo     [MaxDerivSteps]frontend.Variable
-	P1EdgesHi     [MaxDerivSteps]frontend.Variable
-	P1UnitCount   [MaxDerivSteps]frontend.Variable
-	P1Grade       [MaxDerivSteps]frontend.Variable
-	P1Distilled   [MaxDerivSteps]frontend.Variable
-	P1CreatedAt   [MaxDerivSteps]frontend.Variable
-	P1LeafIndex   [MaxDerivSteps]frontend.Variable
-	P1Siblings    [MaxDerivSteps][poseidon2.TreeDepth]frontend.Variable
+	P1FromPrior [MaxDerivSteps]frontend.Variable
+	P1PriorIdx  [MaxDerivSteps]frontend.Variable
+	P1Subj      [MaxDerivSteps]frontend.Variable
+	P1Obj       [MaxDerivSteps]frontend.Variable
+	P1Level     [MaxDerivSteps]frontend.Variable
+	P1SHALeafLo [MaxDerivSteps]frontend.Variable
+	P1SHALeafHi [MaxDerivSteps]frontend.Variable
+	P1OntLo     [MaxDerivSteps]frontend.Variable
+	P1OntHi     [MaxDerivSteps]frontend.Variable
+	P1EdgesLo   [MaxDerivSteps]frontend.Variable
+	P1EdgesHi   [MaxDerivSteps]frontend.Variable
+	P1UnitCount [MaxDerivSteps]frontend.Variable
+	P1Grade     [MaxDerivSteps]frontend.Variable
+	P1Distilled [MaxDerivSteps]frontend.Variable
+	P1CreatedAt [MaxDerivSteps]frontend.Variable
+	P1LeafIndex [MaxDerivSteps]frontend.Variable
+	P1Siblings  [MaxDerivSteps][poseidon2.TreeDepth]frontend.Variable
 
 	// Premise 2 per step (used when RuleMode == 1): either anchored fact (P2FromPrior == 0) or prior step j < i
-	P2FromPrior   [MaxDerivSteps]frontend.Variable
-	P2PriorIdx    [MaxDerivSteps]frontend.Variable
-	P2Subj        [MaxDerivSteps]frontend.Variable
-	P2Obj         [MaxDerivSteps]frontend.Variable
-	P2Level       [MaxDerivSteps]frontend.Variable
-	P2SHALeafLo   [MaxDerivSteps]frontend.Variable
-	P2SHALeafHi   [MaxDerivSteps]frontend.Variable
-	P2OntLo       [MaxDerivSteps]frontend.Variable
-	P2OntHi       [MaxDerivSteps]frontend.Variable
-	P2EdgesLo     [MaxDerivSteps]frontend.Variable
-	P2EdgesHi     [MaxDerivSteps]frontend.Variable
-	P2UnitCount   [MaxDerivSteps]frontend.Variable
-	P2Grade       [MaxDerivSteps]frontend.Variable
-	P2Distilled   [MaxDerivSteps]frontend.Variable
-	P2CreatedAt   [MaxDerivSteps]frontend.Variable
-	P2LeafIndex   [MaxDerivSteps]frontend.Variable
-	P2Siblings    [MaxDerivSteps][poseidon2.TreeDepth]frontend.Variable
+	P2FromPrior [MaxDerivSteps]frontend.Variable
+	P2PriorIdx  [MaxDerivSteps]frontend.Variable
+	P2Subj      [MaxDerivSteps]frontend.Variable
+	P2Obj       [MaxDerivSteps]frontend.Variable
+	P2Level     [MaxDerivSteps]frontend.Variable
+	P2SHALeafLo [MaxDerivSteps]frontend.Variable
+	P2SHALeafHi [MaxDerivSteps]frontend.Variable
+	P2OntLo     [MaxDerivSteps]frontend.Variable
+	P2OntHi     [MaxDerivSteps]frontend.Variable
+	P2EdgesLo   [MaxDerivSteps]frontend.Variable
+	P2EdgesHi   [MaxDerivSteps]frontend.Variable
+	P2UnitCount [MaxDerivSteps]frontend.Variable
+	P2Grade     [MaxDerivSteps]frontend.Variable
+	P2Distilled [MaxDerivSteps]frontend.Variable
+	P2CreatedAt [MaxDerivSteps]frontend.Variable
+	P2LeafIndex [MaxDerivSteps]frontend.Variable
+	P2Siblings  [MaxDerivSteps][poseidon2.TreeDepth]frontend.Variable
 }
 
 //nolint:revive // in-circuit depth-12 inclusion helper
@@ -114,7 +115,7 @@ func verifyDepth12Inclusion(
 	api.AssertIsEqual(api.Mul(active, api.Sub(1, isLt)), 0)
 
 	cur := leaf
-	for lvl := 0; lvl < OntologyTreeDepth; lvl++ {
+	for lvl := range OntologyTreeDepth {
 		left := api.Select(idxBits[lvl], siblings[lvl], cur)
 		right := api.Select(idxBits[lvl], cur, siblings[lvl])
 		cur = poseidon2.HashPairInCircuit(perm, left, right)
@@ -135,7 +136,7 @@ func verifyConditionalZKInclusion(
 	api.AssertIsEqual(api.Mul(checkFlag, api.Sub(1, isLt)), 0)
 
 	cur := leaf
-	for lvl := 0; lvl < poseidon2.TreeDepth; lvl++ {
+	for lvl := range poseidon2.TreeDepth {
 		left := api.Select(idxBits[lvl], siblings[lvl], cur)
 		right := api.Select(idxBits[lvl], cur, siblings[lvl])
 		cur = poseidon2.HashPairInCircuit(perm, left, right)
@@ -157,7 +158,7 @@ func (c *PrivateDerivationCircuit) Define(api frontend.API) error {
 	api.AssertIsEqual(c.StepActive[0], 1)
 
 	var conclusions [MaxDerivSteps]frontend.Variable
-	for i := 0; i < MaxDerivSteps; i++ {
+	for i := range MaxDerivSteps {
 		active := c.StepActive[i]
 		api.AssertIsBoolean(active)
 		mode := c.RuleMode[i]

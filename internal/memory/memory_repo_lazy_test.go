@@ -13,7 +13,7 @@ func TestLazyGoGitProjectionBoundsLoadsAndMatchesEager(t *testing.T) {
 	svc, _ := newLifecycleTestNode(t)
 
 	var prevHash, lastHash string
-	for i := 0; i < 40; i++ {
+	for i := range 40 {
 		res, err := svc.Remember(ctx, RememberInput{
 			Shard:  "lazyrepo",
 			Path:   fmt.Sprintf("notes/file-%02d.md", i%5),

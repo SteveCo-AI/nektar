@@ -158,7 +158,7 @@ func LoadFeeSchedule(getenv func(string) string) FeeSchedule {
 		fs.LookupPrices = ParseLookupPrices(raw)
 	}
 	if raw := strings.TrimSpace(getenv("NEKTAR_SPINE_PEER_PUBS")); raw != "" {
-		for _, p := range strings.Split(raw, ",") {
+		for p := range strings.SplitSeq(raw, ",") {
 			if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
 				fs.SpinePeerPubs = append(fs.SpinePeerPubs, p)
 			}
@@ -171,7 +171,7 @@ func LoadFeeSchedule(getenv func(string) string) FeeSchedule {
 // ParseLookupPrices parses a Lightweb-style price list like "history=5,export=20".
 func ParseLookupPrices(raw string) map[string]uint64 {
 	out := make(map[string]uint64)
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue

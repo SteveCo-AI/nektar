@@ -434,10 +434,10 @@ func (n *Node) resolveTopicManager(topic string) (module.TopicManager, bool) {
 	domPrefix := "tm_nektar_" + n.net + "_dom_"
 	ontPrefix := "tm_nektar_" + n.net + "_ont_"
 	var ownerLane string
-	if strings.HasPrefix(topic, domPrefix) {
-		ownerLane = bstack.LaneOf(n.net, strings.TrimPrefix(topic, domPrefix))
-	} else if strings.HasPrefix(topic, ontPrefix) {
-		rest := strings.TrimPrefix(topic, ontPrefix)
+	if after, ok0 := strings.CutPrefix(topic, domPrefix); ok0 {
+		ownerLane = bstack.LaneOf(n.net, after)
+	} else if after, ok0 := strings.CutPrefix(topic, ontPrefix); ok0 {
+		rest := after
 		if len(rest) > 0 {
 			ownerLane = "tm_nektar_" + n.net + "_" + rest[:1]
 		}

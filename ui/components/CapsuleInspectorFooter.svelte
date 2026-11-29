@@ -37,7 +37,7 @@
           onImport(forkName, true)
         }}
       >
-        <input bind:value={forkName} placeholder="new-repo-name" maxlength="64" aria-label="Fork repo name" />
+        <input bind:value={forkName} placeholder="new-memory-name" maxlength="64" aria-label="Fork memory name" />
         <button type="submit" class="btn primary" disabled={!verified || !forkName.trim() || busy}>
           {busy ? 'Importing…' : 'Create Fork'}
         </button>
@@ -54,7 +54,7 @@
       <div class="foot-acts">
         <button class="btn" onclick={onClose}>Close</button>
         <button class="btn" onclick={() => (forkMode = true)} disabled={!verified || busy}>
-          Fork as New Repo
+          Fork as New Memory
         </button>
         <button
           class="btn primary"

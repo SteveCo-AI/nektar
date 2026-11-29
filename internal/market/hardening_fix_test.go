@@ -68,7 +68,7 @@ func TestStandingOrderInboxPreservesControlEvents(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("StartStandingOrderAsync: %v", err)
 	}
-	for i := 0; i < 70; i++ {
+	for i := range 70 {
 		_, _ = wc.SignalStandingOrderOffer(ctx, orderID, bstack.OfferAd{
 			OfferID:   "off-" + string(rune('a'+i%26)) + "-" + string(rune('0'+i/26)),
 			Domains:   []string{"ops"},
@@ -79,7 +79,7 @@ func TestStandingOrderInboxPreservesControlEvents(t *testing.T) {
 		t.Fatalf("CancelStandingOrder: ok=%v err=%v", ok, err)
 	}
 	var cancelled bool
-	for i := 0; i < 80; i++ {
+	for range 80 {
 		if st, gErr := wc.StandingOrderStatus(ctx, orderID); gErr == nil && st.Status == "cancelled" {
 			cancelled = true
 			break

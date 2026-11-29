@@ -65,10 +65,7 @@ func (s *Service) RepoBisect(ctx context.Context, in RepoBisectInput) (*RepoBise
 	var revChain []memrepo.CommitObject
 	seen := make(map[string]bool)
 	cur := badCommit
-	for {
-		if cur.CommitHash == "" || cur.CommitHash == stopHash || seen[cur.CommitHash] {
-			break
-		}
+	for cur.CommitHash != "" && cur.CommitHash != stopHash && !seen[cur.CommitHash] {
 		seen[cur.CommitHash] = true
 		revChain = append(revChain, cur)
 		if len(cur.Parents) == 0 || cur.Parents[0].CommitHash == "" {

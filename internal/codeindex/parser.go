@@ -407,7 +407,7 @@ func fallbackLanguage(relPath string) string {
 }
 
 func firstLineSignature(text string) string {
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		trim := strings.TrimSpace(line)
 		if trim != "" {
 			return trim

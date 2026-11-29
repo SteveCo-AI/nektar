@@ -189,7 +189,7 @@ func TestRCA_ReadGoGitTreeFilesFailsClosedOnUnsafePath(t *testing.T) {
 }
 
 func TestRCA_BuildEncryptedBlobZeroPlaintext(t *testing.T) {
-	b, err := BuildEncryptedBlob("secrets/key.bin", "application/octet-stream", 1024, "deadbeef", "grp1", 1, []byte(`{"ct":"abc"}`))
+	b, err := BuildEncryptedBlobWithMeta("secrets/key.bin", "application/octet-stream", 1024, "deadbeef", "", "grp1", 1, 0, []byte(`{"ct":"abc"}`), 0, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -25,58 +25,58 @@ import (
 // Optionally pass Branch or AtCommit (commit hash/prefix or tag name) for epistemic time-travel recall,
 // or Clearance for strict offline CLKA cryptographic lattice decryption.
 type RecallInput struct {
-	Memory            string             `json:"memory,omitempty"` // canonical memory name
-	Shard             string             `json:"shard,omitempty"`  // backward-compatible alias for Memory
-	Repo              string             `json:"repo,omitempty"`   // backward-compatible alias for Memory
-	Branch            string             `json:"branch,omitempty"`   // optional branch (defaults to main)
-	AtCommit          string             `json:"atCommit,omitempty"` // optional historical commit SHA/prefix or tag for time-travel recall
-	Query             string             `json:"query,omitempty"`
-	Principal         policy.Principal   `json:"principal,omitempty"`
-	Clearance         *lattice.Clearance `json:"clearance,omitempty"`
-	CallerPub         string             `json:"callerPub,omitempty"`
-	Action            string             `json:"-"` // internal Cedar action ("read" default, or "disclose")
-	DisallowBorg      bool               `json:"-"` // internal: when true, Borg-encrypted fragments are skipped
-	DisallowPrivate   bool               `json:"-"` // internal: when true, CLKA-encrypted fragments are skipped
-	IncludeSuperseded   bool          `json:"includeSuperseded,omitempty"`
-	VerifySPV           bool          `json:"verifySpv,omitempty"`
-	Limit               int           `json:"limit,omitempty"`
-	Rerank              *bool         `json:"rerank,omitempty"` // nil = node default (auto), true/false = explicit override
-	RerankTimeout       time.Duration `json:"-"`                // internal Stage-2 kev-0.8b latency cap (e.g. 250ms on L0 proxy)
-	AllowMarketFallback bool          `json:"allowMarketFallback,omitempty"` // opt-in per_query 402 fallback on local recall miss
-	MaxFallbackSats     uint64        `json:"maxFallbackSats,omitempty"`     // optional satoshi cap for per_query fallback
+	Memory              string             `json:"memory,omitempty"`   // canonical memory name
+	Shard               string             `json:"shard,omitempty"`    // backward-compatible alias for Memory
+	Repo                string             `json:"repo,omitempty"`     // backward-compatible alias for Memory
+	Branch              string             `json:"branch,omitempty"`   // optional branch (defaults to main)
+	AtCommit            string             `json:"atCommit,omitempty"` // optional historical commit SHA/prefix or tag for time-travel recall
+	Query               string             `json:"query,omitempty"`
+	Principal           policy.Principal   `json:"principal"`
+	Clearance           *lattice.Clearance `json:"clearance,omitempty"`
+	CallerPub           string             `json:"callerPub,omitempty"`
+	Action              string             `json:"-"` // internal Cedar action ("read" default, or "disclose")
+	DisallowBorg        bool               `json:"-"` // internal: when true, Borg-encrypted fragments are skipped
+	DisallowPrivate     bool               `json:"-"` // internal: when true, CLKA-encrypted fragments are skipped
+	IncludeSuperseded   bool               `json:"includeSuperseded,omitempty"`
+	VerifySPV           bool               `json:"verifySpv,omitempty"`
+	Limit               int                `json:"limit,omitempty"`
+	Rerank              *bool              `json:"rerank,omitempty"`              // nil = node default (auto), true/false = explicit override
+	RerankTimeout       time.Duration      `json:"-"`                             // internal Stage-2 kev-0.8b latency cap (e.g. 250ms on L0 proxy)
+	AllowMarketFallback bool               `json:"allowMarketFallback,omitempty"` // opt-in per_query 402 fallback on local recall miss
+	MaxFallbackSats     uint64             `json:"maxFallbackSats,omitempty"`     // optional satoshi cap for per_query fallback
 }
 
 // RecalledFragment is one authorized, decrypted, optionally SPV-verified fragment.
 type RecalledFragment struct {
-	Shard          string                  `json:"shard"`
-	Seq            int64                   `json:"seq"`
-	Path           string                  `json:"path,omitempty"`
-	CommitHash     string                  `json:"commitHash,omitempty"`
-	TransitionHash string                  `json:"transitionHash,omitempty"`
-	Text           string                  `json:"text"`
-	HDP            string                  `json:"hdp"`
-	Leaf           string                  `json:"leaf"`
-	Level          int                     `json:"level"`
-	Class          string                  `json:"class"`
-	Public         bool                    `json:"public,omitempty"`
-	LatticeEpoch   uint64                  `json:"latticeEpoch,omitempty"`
-	BorgGroup      string                  `json:"borgGroup,omitempty"`
-	BorgEpoch      int64                   `json:"borgEpoch,omitempty"`
+	Shard            string                   `json:"shard"`
+	Seq              int64                    `json:"seq"`
+	Path             string                   `json:"path,omitempty"`
+	CommitHash       string                   `json:"commitHash,omitempty"`
+	TransitionHash   string                   `json:"transitionHash,omitempty"`
+	Text             string                   `json:"text"`
+	HDP              string                   `json:"hdp"`
+	Leaf             string                   `json:"leaf"`
+	Level            int                      `json:"level"`
+	Class            string                   `json:"class"`
+	Public           bool                     `json:"public,omitempty"`
+	LatticeEpoch     uint64                   `json:"latticeEpoch,omitempty"`
+	BorgGroup        string                   `json:"borgGroup,omitempty"`
+	BorgEpoch        int64                    `json:"borgEpoch,omitempty"`
 	Modality         *core.Modality           `json:"modality,omitempty"`
 	Refines          []core.RefinementEdge    `json:"refines,omitempty"`
 	CodePins         []core.CodePinRef        `json:"codePins,omitempty"`
 	WorkingTreeDrift []codeindex.DriftWarning `json:"workingTreeDrift,omitempty"`
 	AnchorTxID       string                   `json:"anchorTxid,omitempty"`
-	AnchorState    string                  `json:"anchorState,omitempty"`
-	Tainted        bool                    `json:"tainted,omitempty"`
-	Distilled      bool                    `json:"distilled,omitempty"`
-	OntologyID     string                  `json:"ontologyId,omitempty"`
-	NMU            *nmu.Spec               `json:"nmu,omitempty"`
-	GradeMismatch  bool                    `json:"gradeMismatch,omitempty"`
-	Score          float64                 `json:"score,omitempty"`
-	MatchMode      string                  `json:"matchMode,omitempty"`
-	SPV            *contracts.VerifyResult `json:"spv,omitempty"`
-	CreatedAt      int64                   `json:"createdAt"`
+	AnchorState      string                   `json:"anchorState,omitempty"`
+	Tainted          bool                     `json:"tainted,omitempty"`
+	Distilled        bool                     `json:"distilled,omitempty"`
+	OntologyID       string                   `json:"ontologyId,omitempty"`
+	NMU              *nmu.Spec                `json:"nmu,omitempty"`
+	GradeMismatch    bool                     `json:"gradeMismatch,omitempty"`
+	Score            float64                  `json:"score,omitempty"`
+	MatchMode        string                   `json:"matchMode,omitempty"`
+	SPV              *contracts.VerifyResult  `json:"spv,omitempty"`
+	CreatedAt        int64                    `json:"createdAt"`
 }
 
 type openPlaintextOpts struct {

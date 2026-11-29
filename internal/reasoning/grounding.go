@@ -257,7 +257,7 @@ func tryEntailClaim(literal string, verifiedFrags []fetchedFrag, rules []Committ
 func extractCommittedFacts(frags []fetchedFrag) []CommittedFact {
 	var facts []CommittedFact
 	for _, vf := range frags {
-		for _, line := range strings.Split(vf.text, "\n") {
+		for line := range strings.SplitSeq(vf.text, "\n") {
 			if atom, ok := ParseGroundFact(line); ok {
 				facts = append(facts, CommittedFact{Atom: atom.String(), Ref: vf.ref, HDP: vf.hdp})
 				continue

@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -347,7 +347,7 @@ func (b *Broker) LiquidityMetrics() map[string]any {
 	}
 	var medianMs int64
 	if len(offerTimes) > 0 {
-		sort.Slice(offerTimes, func(i, j int) bool { return offerTimes[i] < offerTimes[j] })
+		slices.Sort(offerTimes)
 		medianMs = offerTimes[len(offerTimes)/2]
 	}
 	peers := b.disc.Peers()

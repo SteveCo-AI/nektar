@@ -716,7 +716,7 @@ func mergeUniqueOfferDomains(wantDoms, listingDoms []string) []string {
 }
 
 func (b *Broker) signAndFitOfferPayload(offer bstack.OfferAd, wireSale contracts.KeyedSaleOffer) (bstack.OfferAd, bstack.MarketPayload, bool) {
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		sig, sErr := bstack.SignArtifactWithSigner(b.engine.signer, offer)
 		if sErr != nil {
 			return offer, bstack.MarketPayload{}, false

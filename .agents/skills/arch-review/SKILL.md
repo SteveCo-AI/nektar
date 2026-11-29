@@ -98,10 +98,10 @@ In swarm mode this phase fans out per [references/orchestration.md](references/o
 Inline mode runs both passes yourself.
 
 - **Pass A — structural smells** ([references/smells.md](references/smells.md)):
-  seven canonical smells + nektar-specific `S1–S10` (ambient coupling, unenforced
+  seven canonical smells + nektar-specific `S1–S12` (ambient coupling, unenforced
   invariants, trust-boundary smearing, restart-invisible state, binary/UI/artifact
   skew, convergent implementations, patch stratigraphy, timer sprawl, SPoFs,
-  event-substitute waits).
+  event-substitute waits, post-migration residue/ghosts, and test-only exported fossils).
 - **Pass B — runtime failure hunt** ([references/failure-modes.md](references/failure-modes.md)):
   build the runtime topology map, then run `F1–F12` hardest on the satoshi path,
   durable workflows, wallet custody, Hub/Bbox delivery, and daemon lifecycle.

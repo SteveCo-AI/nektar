@@ -318,7 +318,7 @@ func TestCompactMMRProofAndConsistencyProofAcrossMultiBatch(t *testing.T) {
 
 	var firstSeq int64
 	var mmrRoots [][]byte
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		r, err := svc.Remember(ctx, RememberInput{
 			Shard:      "mmr-log",
 			Text:       "batch entry " + string(rune('A'+i)),

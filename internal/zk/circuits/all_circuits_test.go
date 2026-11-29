@@ -72,7 +72,7 @@ func TestMembershipAndClearanceSoundness(t *testing.T) {
 	}
 	w.AuthorityPub.Assign(tedwards.BN254, authPubBytes)
 	w.CredSig.Assign(tedwards.BN254, sigBytes)
-	for i := 0; i < poseidon2.TreeDepth; i++ {
+	for i := range poseidon2.TreeDepth {
 		w.Siblings[i] = prf.Siblings[i]
 	}
 
@@ -106,10 +106,10 @@ func buildDepth12RuleTree(rules []fr.Element) (root fr.Element, siblings [][Onto
 		levels[0][i] = r
 	}
 	cnt := len(rules)
-	for lvl := 0; lvl < OntologyTreeDepth; lvl++ {
+	for lvl := range OntologyTreeDepth {
 		nextCnt := (cnt + 1) / 2
 		levels[lvl+1] = make(map[int]fr.Element, nextCnt)
-		for idx := 0; idx < nextCnt; idx++ {
+		for idx := range nextCnt {
 			l, okL := levels[lvl][2*idx]
 			if !okL {
 				l = zero[lvl]
@@ -125,7 +125,7 @@ func buildDepth12RuleTree(rules []fr.Element) (root fr.Element, siblings [][Onto
 	siblings = make([][OntologyTreeDepth]fr.Element, len(rules))
 	for i := range rules {
 		pos := i
-		for lvl := 0; lvl < OntologyTreeDepth; lvl++ {
+		for lvl := range OntologyTreeDepth {
 			sib, ok := levels[lvl][pos^1]
 			if !ok {
 				sib = zero[lvl]
@@ -185,7 +185,7 @@ func TestPrivateDerivationSoundness(t *testing.T) {
 		QueryIdHi:             qHi,
 	}
 	// Initialize all 8 steps cleanly to zeroed defaults.
-	for i := 0; i < MaxDerivSteps; i++ {
+	for i := range MaxDerivSteps {
 		w.StepActive[i] = 0
 		w.RuleHeadPred[i] = 0
 		w.RuleBody1Pred[i] = 0
@@ -224,10 +224,10 @@ func TestPrivateDerivationSoundness(t *testing.T) {
 		w.P2Distilled[i] = 0
 		w.P2CreatedAt[i] = 0
 		w.P2LeafIndex[i] = 0
-		for l := 0; l < OntologyTreeDepth; l++ {
+		for l := range OntologyTreeDepth {
 			w.RuleSiblings[i][l] = 0
 		}
-		for l := 0; l < poseidon2.TreeDepth; l++ {
+		for l := range poseidon2.TreeDepth {
 			w.P1Siblings[i][l] = 0
 			w.P2Siblings[i][l] = 0
 		}
@@ -240,7 +240,7 @@ func TestPrivateDerivationSoundness(t *testing.T) {
 	w.RuleBody2Pred[0] = pParent
 	w.RuleMode[0] = 1
 	w.RuleIndex[0] = 0
-	for l := 0; l < OntologyTreeDepth; l++ {
+	for l := range OntologyTreeDepth {
 		w.RuleSiblings[0][l] = ruleSibs[0][l]
 	}
 	w.P1Subj[0] = alice
@@ -251,7 +251,7 @@ func TestPrivateDerivationSoundness(t *testing.T) {
 	w.P1Distilled[0] = 1
 	w.P1CreatedAt[0] = 1760000000
 	w.P1LeafIndex[0] = 0
-	for l := 0; l < poseidon2.TreeDepth; l++ {
+	for l := range poseidon2.TreeDepth {
 		w.P1Siblings[0][l] = prf0.Siblings[l]
 	}
 	w.P2Subj[0] = bob
@@ -262,7 +262,7 @@ func TestPrivateDerivationSoundness(t *testing.T) {
 	w.P2Distilled[0] = 1
 	w.P2CreatedAt[0] = 1760000001
 	w.P2LeafIndex[0] = 1
-	for l := 0; l < poseidon2.TreeDepth; l++ {
+	for l := range poseidon2.TreeDepth {
 		w.P2Siblings[0][l] = prf1.Siblings[l]
 	}
 
@@ -273,7 +273,7 @@ func TestPrivateDerivationSoundness(t *testing.T) {
 	w.RuleBody2Pred[1] = 0
 	w.RuleMode[1] = 0
 	w.RuleIndex[1] = 1
-	for l := 0; l < OntologyTreeDepth; l++ {
+	for l := range OntologyTreeDepth {
 		w.RuleSiblings[1][l] = ruleSibs[1][l]
 	}
 	w.P1FromPrior[1] = 1
@@ -331,10 +331,10 @@ func TestOnChainVerdictGroth16Soundness(t *testing.T) {
 		ZKLeaf:        leaf,
 		Index:         0,
 	}
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		w.KeyBytes[i] = uints.NewU8(k[i])
 	}
-	for i := 0; i < poseidon2.TreeDepth; i++ {
+	for i := range poseidon2.TreeDepth {
 		w.Siblings[i] = prf.Siblings[i]
 	}
 

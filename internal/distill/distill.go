@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -538,8 +539,8 @@ func (d *Distiller) findSupersededMarketSeq(marketShard string, incoming []reaso
 		return 0
 	}
 	superseded := d.mem.CollectSupersededSeqs(marketShard)
-	for i := len(frags) - 1; i >= 0; i-- {
-		f := frags[i]
+	for _, f := range slices.Backward(frags) {
+
 		if f.Forgotten || superseded[f.Seq] > 0 || len(f.TriplesJSON) == 0 {
 			continue
 		}

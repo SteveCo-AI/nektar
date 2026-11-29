@@ -461,10 +461,7 @@ func CountUnminedAncestors(tx *transaction.Transaction, capLimit int) int {
 	if tx == nil || tx.MerklePath != nil {
 		return 0
 	}
-	maxNodes := capLimit * 8
-	if maxNodes < 128 {
-		maxNodes = 128
-	}
+	maxNodes := max(capLimit*8, 128)
 	memo := make(map[string]int)
 	visiting := make(map[string]bool)
 	var depthOf func(cur *transaction.Transaction) int

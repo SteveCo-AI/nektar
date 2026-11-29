@@ -45,7 +45,7 @@ func cmdWatch(args []string) error {
 			if len(head) > 12 {
 				head = head[:12]
 			}
-			fmt.Printf("- %s -> shard=%s head=%s (%s)\n", r.RootPath, r.Shard, head, r.RepoID[:8])
+			fmt.Printf("- %s -> memory=%s head=%s (%s)\n", r.RootPath, r.Shard, head, r.RepoID[:8])
 		}
 		return nil
 	}
@@ -67,7 +67,7 @@ func cmdWatch(args []string) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(stats)
 	}
-	fmt.Printf("Indexed & watching %s -> private shard %s (%d files, %d symbols, %d commits, %d secrets blocked, %dms)\n",
+	fmt.Printf("Indexed & watching %s -> private memory %s (%d files, %d symbols, %d commits, %d secrets blocked, %dms)\n",
 		stats.RootPath, stats.Shard, stats.FilesIndexed, stats.SymbolsIndexed, stats.CommitsIndexed, stats.SecretsBlocked, stats.ElapsedMs)
 	return nil
 }

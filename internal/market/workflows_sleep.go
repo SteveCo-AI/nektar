@@ -35,12 +35,12 @@ type SleepCycleInput struct {
 
 // SleepCycleState persists durable SleepCycle telemetry in the Restate SleepCycle Virtual Object.
 type SleepCycleState struct {
-	Status           string                `json:"status"` // idle_deferred | completed | error
-	LastRunAt        int64                 `json:"lastRunAt"`
-	TotalRuns        int64                 `json:"totalRuns"`
-	TotalDistilled   int64                 `json:"totalDistilled"`
-	TotalQuarantined int64                 `json:"totalQuarantined"`
-	TotalDropped     int64                 `json:"totalDropped"`
+	Status                  string                `json:"status"` // idle_deferred | completed | error
+	LastRunAt               int64                 `json:"lastRunAt"`
+	TotalRuns               int64                 `json:"totalRuns"`
+	TotalDistilled          int64                 `json:"totalDistilled"`
+	TotalQuarantined        int64                 `json:"totalQuarantined"`
+	TotalDropped            int64                 `json:"totalDropped"`
 	TotalSuperseded         int64                 `json:"totalSuperseded"`
 	PriceDecayed            int                   `json:"priceDecayed,omitempty"`
 	DemandPrioritizedShards []string              `json:"demandPrioritizedShards,omitempty"`
@@ -240,10 +240,7 @@ func (e *Engine) processRecallMissAutoWants(ctx context.Context, nowUnix int64) 
 	if err != nil || len(misses) == 0 {
 		return nil
 	}
-	budget := autoCfg.AutoWantBudgetSats
-	if budget > maxDeal {
-		budget = maxDeal
-	}
+	budget := min(autoCfg.AutoWantBudgetSats, maxDeal)
 	if remDay := maxDay - spent; budget > remDay {
 		budget = remDay
 	}
@@ -367,4 +364,3 @@ func LoadSleepCycleState(mem *memory.Service) SleepCycleState {
 	}
 	return st
 }
-

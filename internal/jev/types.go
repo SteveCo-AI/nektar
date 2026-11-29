@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 )
@@ -178,9 +179,7 @@ func cloneAnswer(a Answer) Answer {
 	}
 	if a.Probabilities != nil {
 		pm := make(ProbabilityMap, len(a.Probabilities))
-		for pk, pv := range a.Probabilities {
-			pm[pk] = pv
-		}
+		maps.Copy(pm, a.Probabilities)
 		ac.Probabilities = pm
 	}
 	return ac

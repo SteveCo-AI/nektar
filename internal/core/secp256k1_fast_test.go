@@ -14,7 +14,7 @@ import (
 )
 
 func TestFastSecp256k1_CrossCompatibilityWithGoSDKAndBRC29(t *testing.T) {
-	for i := 0; i < 32; i++ {
+	for range 32 {
 		senderSDK, err := ec.NewPrivateKey()
 		if err != nil {
 			t.Fatal(err)

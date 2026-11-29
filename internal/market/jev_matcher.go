@@ -269,7 +269,7 @@ func riskAbuseProbBP(ans jev.Answer) int64 {
 
 func extractQueryTokens(query string) []string {
 	var tokens []string
-	for _, raw := range strings.Fields(strings.ToLower(query)) {
+	for raw := range strings.FieldsSeq(strings.ToLower(query)) {
 		tok := strings.Trim(raw, ".,?!:;\"'()[]{}")
 		if len(tok) >= 3 {
 			tokens = append(tokens, tok)

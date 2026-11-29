@@ -3,6 +3,7 @@ package reasoning
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 
@@ -486,9 +487,7 @@ func predKey(p ast.PredicateSym) string {
 
 func cloneEnv(src map[string]ast.BaseTerm) map[string]ast.BaseTerm {
 	dst := make(map[string]ast.BaseTerm, len(src)+2)
-	for k, v := range src {
-		dst[k] = v
-	}
+	maps.Copy(dst, src)
 	return dst
 }
 

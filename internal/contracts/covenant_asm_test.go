@@ -1,10 +1,7 @@
 package contracts
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -23,21 +20,14 @@ func loadFullArtifactForTest(t *testing.T, name string) *FullArtifact {
 // TestCovenantASMInvariants enforces Bitcoin Script security invariants on every
 // embedded production Rúnar artifact so dropped consensus checks (F-02, F-05) can never ship silently.
 func TestCovenantASMInvariants(t *testing.T) {
-	// 1. Parity between contracts/artifacts/*.json and internal/contracts/artifacts/*.json.
+	// 1. Every production covenant in ListArtifacts() must load cleanly with valid hex Script.
 	for _, name := range ListArtifacts() {
-		embRaw, err := artifactsFS.ReadFile("artifacts/" + name + ".json")
-		if err != nil {
-			t.Fatalf("missing embedded artifact %s: %v", name, err)
+		a := loadFullArtifactForTest(t, name)
+		if a.ContractName != name {
+			t.Fatalf("artifact %s contractName mismatch: got %q", name, a.ContractName)
 		}
-		repoPath := filepath.Join("..", "..", "contracts", "artifacts", name+".json")
-		repoRaw, err := os.ReadFile(repoPath)
-		if err != nil {
-			t.Fatalf("missing repo artifact %s: %v", repoPath, err)
-		}
-		h1 := sha256.Sum256(embRaw)
-		h2 := sha256.Sum256(repoRaw)
-		if h1 != h2 {
-			t.Fatalf("artifact parity mismatch for %s: embedded=%x repo=%x", name, h1[:8], h2[:8])
+		if len(a.Script) == 0 || len(a.Script)%2 != 0 {
+			t.Fatalf("artifact %s invalid compiled script length %d", name, len(a.Script))
 		}
 	}
 

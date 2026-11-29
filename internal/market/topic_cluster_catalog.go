@@ -193,8 +193,8 @@ func deterministicSoftClusters(topic, hint string) []TopicMembership {
 		spec := clusterBySlug["general"]
 		return []TopicMembership{{Cluster: spec.Slug, ClusterTag: ClusterPrefix + spec.Slug, Label: spec.Label, Confidence: 0.50}}
 	}
-	if strings.HasPrefix(norm, ClusterPrefix) {
-		slug := strings.TrimPrefix(norm, ClusterPrefix)
+	if after, ok := strings.CutPrefix(norm, ClusterPrefix); ok {
+		slug := after
 		if spec, ok := clusterBySlug[slug]; ok {
 			return []TopicMembership{{Cluster: spec.Slug, ClusterTag: ClusterPrefix + spec.Slug, Label: spec.Label, Confidence: 1.0}}
 		}

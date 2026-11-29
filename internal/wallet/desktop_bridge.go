@@ -153,13 +153,11 @@ func deriveDesktopBRC29Target(ctx context.Context, desktop sdkwallet.Interface, 
 
 	forSelf := false
 	pubRes, err := desktop.GetPublicKey(ctx, sdkwallet.GetPublicKeyArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID: bwallet.PaymentProtocol,
-			KeyID:      bwallet.PaymentKeyID(out.prefixB64, out.suffixB64),
-			Counterparty: sdkwallet.Counterparty{
-				Type:         sdkwallet.CounterpartyTypeOther,
-				Counterparty: target.IdentityKey(),
-			},
+		ProtocolID: bwallet.PaymentProtocol,
+		KeyID:      bwallet.PaymentKeyID(out.prefixB64, out.suffixB64),
+		Counterparty: sdkwallet.Counterparty{
+			Type:         sdkwallet.CounterpartyTypeOther,
+			Counterparty: target.IdentityKey(),
 		},
 		ForSelf: &forSelf,
 	}, target.cfg.Originator)

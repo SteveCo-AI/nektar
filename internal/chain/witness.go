@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,8 +114,8 @@ func NewWitnessedTrackerFromSpec(network, headerSpec, chainSpec, settleSpec stri
 	parts := splitSpecs(headerSpec)
 	witnesses := make([]NamedWitness, 0, len(parts))
 	for _, p := range parts {
-		if strings.HasPrefix(strings.TrimSpace(p), "anchor:") {
-			rawURL := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(p), "anchor:"))
+		if after, ok := strings.CutPrefix(strings.TrimSpace(p), "anchor:"); ok {
+			rawURL := strings.TrimSpace(after)
 			orig, oErr := NormalizeSpecOrigin(p)
 			if oErr != nil {
 				return nil, fmt.Errorf("chain: header source %q: %w", p, oErr)
@@ -173,10 +173,7 @@ func NewWitnessedTracker(network string, witnesses []NamedWitness) (*WitnessedTr
 		if len(witnesses) < 2 {
 			return nil, fmt.Errorf("%w: live network %q requires >=2 distinct-origin header witnesses", ErrCircularHeaderAnchor, netNorm)
 		}
-		quorum = len(witnesses)/2 + 1
-		if quorum < 2 {
-			quorum = 2
-		}
+		quorum = max(len(witnesses)/2+1, 2)
 		if netNorm == "main" {
 			minDiff = headers.MainnetMinDifficulty
 		} else {
@@ -337,7 +334,7 @@ func findQuorumTipCluster(heights []uint32, quorum int, maxSkew uint32) (uint32,
 		return 0, false
 	}
 	sorted := append([]uint32(nil), heights...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	slices.Sort(sorted)
 	for i := len(sorted) - 1; i >= quorum-1; i-- {
 		low := sorted[i-quorum+1]
 		high := sorted[i]
@@ -469,17 +466,14 @@ func (t *WitnessedTracker) collectQuorumTipHeight(ctx context.Context) (uint32, 
 	}
 	tip, ok := findQuorumTipCluster(heights, t.quorum, defaultMaxTipSkew)
 	if !ok {
-		sort.Slice(heights, func(i, j int) bool { return heights[i] < heights[j] })
+		slices.Sort(heights)
 		return 0, fmt.Errorf("%w: witness tip heights diverge excessively: %v", ErrHeaderDisagreement, heights)
 	}
 	return tip, nil
 }
 
 func (t *WitnessedTracker) checkTipReorg(ctx context.Context, prevTip, tip uint32, entry cachedHeader) {
-	checkH := prevTip
-	if checkH > tip {
-		checkH = tip
-	}
+	checkH := min(prevTip, tip)
 	if checkH == 0 {
 		return
 	}
@@ -530,6 +524,6 @@ func (t *WitnessedTracker) MedianTimePastAt(ctx context.Context, height uint32) 
 	if len(times) == 0 {
 		return 0, errors.New("chain: empty MTP header window")
 	}
-	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+	slices.Sort(times)
 	return times[len(times)/2], nil
 }

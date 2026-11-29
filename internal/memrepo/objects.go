@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -158,7 +159,7 @@ func NormalizePath(raw string) (string, error) {
 	if len(clean) > 256 {
 		return "", errors.New("memrepo: path exceeds 256 characters")
 	}
-	for _, seg := range strings.Split(clean, "/") {
+	for seg := range strings.SplitSeq(clean, "/") {
 		trimmed := strings.TrimRight(seg, ". ")
 		low := strings.ToLower(trimmed)
 		if low == "" || low == "." || low == ".." {
@@ -259,22 +260,6 @@ func BuildBlobWithMeta(objects bstack.ObjectStore, relPath, mediaType string, ra
 	}
 	b.BlobHash = h
 	return b, chirpHashes, nil
-}
-
-// BuildEncryptedBlob constructs a canonical content-addressed BlobObject for a Borg- or CLKA-encrypted
-// fragment WITHOUT ever storing plaintext inline or writing plaintext bytes to CHIRP.
-//
-//nolint:revive // exported API signature
-func BuildEncryptedBlob(relPath, mediaType string, size int64, contentSHA256Hex, borgGroup string, borgEpoch int64, keyedMeta []byte) (*BlobObject, error) {
-	return BuildEncryptedBlobWithMeta(relPath, mediaType, size, contentSHA256Hex, "", borgGroup, borgEpoch, 0, keyedMeta, 0, "")
-}
-
-// BuildEncryptedBlobWithLattice constructs a canonical content-addressed BlobObject for an encrypted
-// fragment (BorgGroup or CLKA lattice epoch), optionally referencing encrypted volumetric ciphertext via chirpURL.
-//
-//nolint:revive // exported API signature
-func BuildEncryptedBlobWithLattice(relPath, mediaType string, size int64, contentSHA256Hex, chirpURL, borgGroup string, borgEpoch int64, latticeEpoch uint64, keyedMeta []byte) (*BlobObject, error) {
-	return BuildEncryptedBlobWithMeta(relPath, mediaType, size, contentSHA256Hex, chirpURL, borgGroup, borgEpoch, latticeEpoch, keyedMeta, 0, "")
 }
 
 // BuildEncryptedBlobWithMeta constructs an encrypted BlobObject with Level and Class bound into BlobHash.
@@ -537,10 +522,8 @@ func guessMediaType(p string, raw []byte) string {
 	case strings.HasSuffix(lower, ".txt"):
 		return "text/plain"
 	}
-	for _, b := range raw {
-		if b == 0 {
-			return "application/octet-stream"
-		}
+	if slices.Contains(raw, 0) {
+		return "application/octet-stream"
 	}
 	return "text/plain"
 }

@@ -35,7 +35,7 @@ func TestLookupSinceSeqSortsAscendingBeforeLimit(t *testing.T) {
 	ls.mu.Unlock()
 
 	qBytes, _ := json.Marshal(MarketQuery{SinceSeq: 5, Limit: 5})
-	for trial := 0; trial < 20; trial++ {
+	for trial := range 20 {
 		ans, err := ls.Lookup(context.Background(), &lookup.LookupQuestion{
 			Service: LookupService,
 			Query:   qBytes,

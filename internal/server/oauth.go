@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -262,16 +263,14 @@ func (a *App) lookupOAuthAuthorizeClient(params map[string]string) (oauthAuthori
 	if !ok || challenge == "" || method != "S256" {
 		return oauthAuthorizeReq{}, false
 	}
-	for _, u := range client.RedirectURIs {
-		if u == redirectURI {
-			return oauthAuthorizeReq{
-				client:      client,
-				clientID:    clientID,
-				redirectURI: redirectURI,
-				state:       params["state"],
-				challenge:   challenge,
-			}, true
-		}
+	if slices.Contains(client.RedirectURIs, redirectURI) {
+		return oauthAuthorizeReq{
+			client:      client,
+			clientID:    clientID,
+			redirectURI: redirectURI,
+			state:       params["state"],
+			challenge:   challenge,
+		}, true
 	}
 	return oauthAuthorizeReq{}, false
 }

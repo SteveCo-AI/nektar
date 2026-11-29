@@ -252,7 +252,10 @@ func (n *Node) signZKTLSAttestation(sessionID, targetHost string, targetPort int
 func dialSafeZKTLSUpstream(ctx context.Context, host string, port int, allowLoopback bool) (net.Conn, error) {
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil || len(ips) == 0 {
-		return nil, fmt.Errorf("zktls: dns resolve %q failed: %v", host, err)
+		if err != nil {
+			return nil, fmt.Errorf("zktls: dns resolve %q failed: %w", host, err)
+		}
+		return nil, fmt.Errorf("zktls: dns resolve %q returned no addresses", host)
 	}
 	var chosen net.IP
 	for _, ipa := range ips {

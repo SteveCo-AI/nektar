@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -93,8 +94,8 @@ func (a *App) isNektarCredential(raw string) bool {
 	if s == "" {
 		return false
 	}
-	if strings.HasPrefix(s, "Bearer ") {
-		s = strings.TrimSpace(strings.TrimPrefix(s, "Bearer "))
+	if after, ok := strings.CutPrefix(s, "Bearer "); ok {
+		s = strings.TrimSpace(after)
 	}
 	if strings.HasPrefix(s, "nkt:") || strings.HasPrefix(s, "nkt_at_") {
 		return true
@@ -202,10 +203,7 @@ func appendCapped(teed *bytes.Buffer, chunk []byte, maxTee int, enabled bool) {
 	if !enabled || teed.Len() >= maxTee {
 		return
 	}
-	rem := maxTee - teed.Len()
-	if len(chunk) < rem {
-		rem = len(chunk)
-	}
+	rem := min(len(chunk), maxTee-teed.Len())
 	_, _ = teed.Write(chunk[:rem])
 }
 
@@ -395,8 +393,8 @@ func extractProxyUserPrompt(provider, subPath string, payload map[string]any) st
 			return s
 		}
 		if arr, ok := payload["input"].([]any); ok {
-			for i := len(arr) - 1; i >= 0; i-- {
-				if m, ok := arr[i].(map[string]any); ok && m["role"] == "user" {
+			for _, a := range slices.Backward(arr) {
+				if m, ok := a.(map[string]any); ok && m["role"] == "user" {
 					return extractProxyContentText(m["content"])
 				}
 			}
@@ -404,8 +402,8 @@ func extractProxyUserPrompt(provider, subPath string, payload map[string]any) st
 		return ""
 	}
 	msgs, _ := payload["messages"].([]any)
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if m, ok := msgs[i].(map[string]any); ok && m["role"] == "user" {
+	for _, msg := range slices.Backward(msgs) {
+		if m, ok := msg.(map[string]any); ok && m["role"] == "user" {
 			return extractProxyContentText(m["content"])
 		}
 	}
@@ -546,7 +544,7 @@ func jsonInt64Field(m map[string]any, key string) int64 {
 }
 
 func forEachSSEJSON(raw string, fn func(ev map[string]any)) {
-	for _, line := range strings.Split(raw, "\n") {
+	for line := range strings.SplitSeq(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.HasPrefix(line, "data:") {
 			continue
@@ -711,7 +709,7 @@ func extractProxyClaims(text string) []reasoning.Claim {
 		}
 	}
 	var claims []reasoning.Claim
-	for _, rawLine := range strings.Split(trimmed, "\n") {
+	for rawLine := range strings.SplitSeq(trimmed, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue

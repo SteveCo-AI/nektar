@@ -383,7 +383,7 @@ func ensurePathContained(baseDir, targetPath string) error {
 
 func rejectSymlinkComponents(baseDir, cleanPosixPath string) error {
 	cur := baseDir
-	for _, seg := range strings.Split(cleanPosixPath, "/") {
+	for seg := range strings.SplitSeq(cleanPosixPath, "/") {
 		cur = filepath.Join(cur, seg)
 		fi, err := os.Lstat(cur)
 		if err != nil {

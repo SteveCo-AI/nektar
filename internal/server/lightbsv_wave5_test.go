@@ -2,7 +2,6 @@ package server_test
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -21,8 +20,7 @@ import (
 )
 
 func TestWave5MetricsAuthZeroPollDashboardAndShardFeedSSE(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	dir := t.TempDir()
 	db, err := store.Open(dir + "/nektar.sqlite")
@@ -95,8 +93,8 @@ func TestWave5MetricsAuthZeroPollDashboardAndShardFeedSSE(t *testing.T) {
 		sc := bufio.NewScanner(sseResp.Body)
 		for sc.Scan() {
 			line := sc.Text()
-			if strings.HasPrefix(line, "data: ") {
-				dashEvCh <- strings.TrimPrefix(line, "data: ")
+			if after, ok := strings.CutPrefix(line, "data: "); ok {
+				dashEvCh <- after
 			}
 		}
 	}()
@@ -189,10 +187,10 @@ func TestWave5MetricsAuthZeroPollDashboardAndShardFeedSSE(t *testing.T) {
 		var evName string
 		for sc.Scan() {
 			line := sc.Text()
-			if strings.HasPrefix(line, "event: ") {
-				evName = strings.TrimPrefix(line, "event: ")
-			} else if strings.HasPrefix(line, "data: ") {
-				feedCh <- sseFrame{event: evName, data: strings.TrimPrefix(line, "data: ")}
+			if after, ok := strings.CutPrefix(line, "event: "); ok {
+				evName = after
+			} else if after, ok := strings.CutPrefix(line, "data: "); ok {
+				feedCh <- sseFrame{event: evName, data: after}
 				evName = ""
 			}
 		}

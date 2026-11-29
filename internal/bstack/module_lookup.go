@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -672,12 +673,7 @@ func matchesMinGrade(grades []nmu.Grade, min nmu.Grade) bool {
 }
 
 func matchesPricingMode(modes []nmu.PricingMode, want nmu.PricingMode) bool {
-	for _, m := range modes {
-		if m == want {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(modes, want)
 }
 
 func matchesUsageRights(rights []nmu.UsageRights, want nmu.UsageRights) bool {
@@ -690,12 +686,7 @@ func matchesUsageRights(rights []nmu.UsageRights, want nmu.UsageRights) bool {
 }
 
 func matchesFreshness(classes []nmu.FreshnessClass, want nmu.FreshnessClass) bool {
-	for _, c := range classes {
-		if c == want {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(classes, want)
 }
 
 func (s *MarketLookupService) GetDocumentation() string {

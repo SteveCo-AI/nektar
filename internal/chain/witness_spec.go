@@ -342,7 +342,7 @@ func normalizeNetworkName(network string) string {
 
 func splitSpecs(spec string) []string {
 	var out []string
-	for _, part := range strings.Split(spec, ",") {
+	for part := range strings.SplitSeq(spec, ",") {
 		p := strings.TrimSpace(part)
 		if p != "" {
 			out = append(out, p)

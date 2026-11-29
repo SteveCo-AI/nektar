@@ -54,27 +54,27 @@ const (
 
 // Config configures the embedded v0.1 Go Overlay Hub.
 type Config struct {
-	Network           string
-	DBPath            string        // durable SQLite path (empty -> ":memory:")
-	FastStore         *faststore.DB // optional Pebble LSM store for lock-free 16-lane event & BEEF storage
-	EnableFastStore   bool          // auto-open Pebble LSM store (in-memory or <dir>/hub.pebble) for hot-path events
-	Lanes             []string      // optional hex nibble subset (e.g. ["0","1","2","3"]); empty mounts all 0..f
-	EnableFinger      bool     // mounts lightwebinc/bfinger/module (tm_finger, ls_finger)
-	EnableBbox        bool   // mounts lightwebinc/bbox/module (zero-config default office when BBOX_OFFICES unset)
-	EnableBlogs       bool   // mounts lightwebinc/blogs/module when getenv configures BLOGS_STREAMS
-	EnableBorg        bool   // mounts lightwebinc/borg/module when getenv configures BORG_HALLS
-	EnableBsecret     bool   // mounts lightwebinc/bsecret/module when getenv configures BSECRET_CRYPTS
-	EnableBstore      bool   // mounts lightwebinc/bstore/module (zero-config default bucket when BSTORE_BUCKETS unset)
-	EnableBdns        bool   // mounts lightwebinc/bdns/module when getenv configures BDNS_ZONES
-	EnableFabric      bool   // starts embedded BRC-223 topic interest receiver + BRC-149 TCP distributor
-	FabricUDPListen   string // optional UDP address for BRC-223 interest datagrams (default "127.0.0.1:0")
-	EventBus          *eventbus.Bus
-	HandleResolver    http.HandlerFunc
-	MaxAdmitsPerMin   int // per-pubkey admission rate limit (default 120/min)
-	OnBountySubmit    BountyHandler
-	Getenv            func(string) string
-	ChainTracker      chaintracker.ChainTracker
-	HeaderHandler     http.Handler // optional sovereign Header Store serving /v1/tip, /v1/root/{height}, /v1/header/{hash}
+	Network              string
+	DBPath               string        // durable SQLite path (empty -> ":memory:")
+	FastStore            *faststore.DB // optional Pebble LSM store for lock-free 16-lane event & BEEF storage
+	EnableFastStore      bool          // auto-open Pebble LSM store (in-memory or <dir>/hub.pebble) for hot-path events
+	Lanes                []string      // optional hex nibble subset (e.g. ["0","1","2","3"]); empty mounts all 0..f
+	EnableFinger         bool          // mounts lightwebinc/bfinger/module (tm_finger, ls_finger)
+	EnableBbox           bool          // mounts lightwebinc/bbox/module (zero-config default office when BBOX_OFFICES unset)
+	EnableBlogs          bool          // mounts lightwebinc/blogs/module when getenv configures BLOGS_STREAMS
+	EnableBorg           bool          // mounts lightwebinc/borg/module when getenv configures BORG_HALLS
+	EnableBsecret        bool          // mounts lightwebinc/bsecret/module when getenv configures BSECRET_CRYPTS
+	EnableBstore         bool          // mounts lightwebinc/bstore/module (zero-config default bucket when BSTORE_BUCKETS unset)
+	EnableBdns           bool          // mounts lightwebinc/bdns/module when getenv configures BDNS_ZONES
+	EnableFabric         bool          // starts embedded BRC-223 topic interest receiver + BRC-149 TCP distributor
+	FabricUDPListen      string        // optional UDP address for BRC-223 interest datagrams (default "127.0.0.1:0")
+	EventBus             *eventbus.Bus
+	HandleResolver       http.HandlerFunc
+	MaxAdmitsPerMin      int // per-pubkey admission rate limit (default 120/min)
+	OnBountySubmit       BountyHandler
+	Getenv               func(string) string
+	ChainTracker         chaintracker.ChainTracker
+	HeaderHandler        http.Handler // optional sovereign Header Store serving /v1/tip, /v1/root/{height}, /v1/header/{hash}
 	TransportMode        TransportMode
 	PropagationOff       bool
 	DemandDrivenUpstream bool // Leaf subscribes to Spine strictly for the union of active downstream topics
@@ -100,62 +100,62 @@ type Node struct {
 	downInterestWake     chan struct{}
 	demandDrivenUpstream bool
 	net                  string
-	host                *simpleHost
-	store               *Store
-	objects             bstack.ObjectStore
-	oeStore             *OverlayStore
-	oeEngine            *engine.Engine
-	spvVerifier         *oespv.Verifier
-	fabricSrv           *fabric.HubInterestServer
-	eventBus            *eventbus.Bus
-	handleResolver      http.HandlerFunc
-	defaultBboxOffice   string
-	defaultBstoreBucket string
-	modClosers          []io.Closer
-	modOutputs          map[string]modOutputEntry
-	modOutOrder         []string
-	poisonSkipped       atomic.Uint64
-	marketLS            *bstack.MarketLookupService
-	topics              map[string]module.TopicManager
-	lookups             map[string]module.LookupService
-	subs                map[*sseSubscriber]map[string]bool
-	subsByPub           map[string]map[*sseSubscriber]struct{}
-	sseBufSize          int
-	rates               map[string]*rateBucket
-	bboxNonces          map[string]int64
-	rateShards          [64]hubRateNonceShard
-	maxPerMin           int
-	tracker             chaintracker.ChainTracker
-	headerHandler       http.Handler
-	transportMode       TransportMode
-	propagationOff      bool
-	loopGuard           *LoopGuard
-	planeSubs           map[chan PlaneFrame]map[[32]byte]bool
-	bountyHandler       BountyHandler
-	workHandler         WorkHandler
-	workTasks           map[string]WorkTask
-	workPerPubCapSats   uint64
-	workGlobalCapSats   uint64
-	fees                FeeSchedule
-	feeCollector        FeeCollector
-	prefixSecret        []byte
-	spinePeers          map[string]bool
-	upstreamSpines      []string
-	upstreamSubmitter   func(ctx context.Context, spineURL string, beef []byte, topics []string) error
-	upstreamSem         chan struct{}
-	egressAuthSigner    func(action, aud string, cursor int64, domainsCSV string) (pub, ts, nonce, sig string, err error)
-	onEgressTopup       func(ctx context.Context, spineURL string, minTopupSats uint64) error
-	fedStarted          map[string]bool
-	httpClient          *http.Client
-	sseClient           *http.Client
-	stopCh              chan struct{}
-	closeOnce           sync.Once
-	sseStopCh           chan struct{}
-	sseCloseOnce        sync.Once
-	wg                  sync.WaitGroup
-	zktlsMu             sync.Mutex
-	zktlsKey            *ec.PrivateKey
-	allowTestLoopback   bool
+	host                 *simpleHost
+	store                *Store
+	objects              bstack.ObjectStore
+	oeStore              *OverlayStore
+	oeEngine             *engine.Engine
+	spvVerifier          *oespv.Verifier
+	fabricSrv            *fabric.HubInterestServer
+	eventBus             *eventbus.Bus
+	handleResolver       http.HandlerFunc
+	defaultBboxOffice    string
+	defaultBstoreBucket  string
+	modClosers           []io.Closer
+	modOutputs           map[string]modOutputEntry
+	modOutOrder          []string
+	poisonSkipped        atomic.Uint64
+	marketLS             *bstack.MarketLookupService
+	topics               map[string]module.TopicManager
+	lookups              map[string]module.LookupService
+	subs                 map[*sseSubscriber]map[string]bool
+	subsByPub            map[string]map[*sseSubscriber]struct{}
+	sseBufSize           int
+	rates                map[string]*rateBucket
+	bboxNonces           map[string]int64
+	rateShards           [64]hubRateNonceShard
+	maxPerMin            int
+	tracker              chaintracker.ChainTracker
+	headerHandler        http.Handler
+	transportMode        TransportMode
+	propagationOff       bool
+	loopGuard            *LoopGuard
+	planeSubs            map[chan PlaneFrame]map[[32]byte]bool
+	bountyHandler        BountyHandler
+	workHandler          WorkHandler
+	workTasks            map[string]WorkTask
+	workPerPubCapSats    uint64
+	workGlobalCapSats    uint64
+	fees                 FeeSchedule
+	feeCollector         FeeCollector
+	prefixSecret         []byte
+	spinePeers           map[string]bool
+	upstreamSpines       []string
+	upstreamSubmitter    func(ctx context.Context, spineURL string, beef []byte, topics []string) error
+	upstreamSem          chan struct{}
+	egressAuthSigner     func(action, aud string, cursor int64, domainsCSV string) (pub, ts, nonce, sig string, err error)
+	onEgressTopup        func(ctx context.Context, spineURL string, minTopupSats uint64) error
+	fedStarted           map[string]bool
+	httpClient           *http.Client
+	sseClient            *http.Client
+	stopCh               chan struct{}
+	closeOnce            sync.Once
+	sseStopCh            chan struct{}
+	sseCloseOnce         sync.Once
+	wg                   sync.WaitGroup
+	zktlsMu              sync.Mutex
+	zktlsKey             *ec.PrivateKey
+	allowTestLoopback    bool
 }
 
 // NewNode constructs an embedded durable Hub Node mounting Nektar's market lanes + Lightweb Go modules.
@@ -268,11 +268,9 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 
 	// 9. Always-on background maintenance (expiry GC + fast-fee unsettleable sweep).
-	n.wg.Add(1)
-	go func() {
-		defer n.wg.Done()
+	n.wg.Go(func() {
 		n.maintenanceLoop()
-	}()
+	})
 
 	return n, nil
 }

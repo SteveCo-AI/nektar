@@ -311,7 +311,7 @@ func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 	// onto Hub bstore (`/chirp/v1/objects/{hash}`) AND cross-Hub NAT bbox (`office:nektar_nektarbbox`) run!
 	var bigDoc strings.Builder
 	bigDoc.WriteString("Runbook: Zero-Downtime Spine-and-Leaf BRC-149 Multicast Cutover.\n")
-	for i := 0; i < 320; i++ {
+	for i := range 320 {
 		fmt.Fprintf(&bigDoc, "Step %03d: Shard-lane-%02x checkpoint digest=%08x-%08x verified.\n", i, i%16, i*2654435761, (i+7)*2246822519)
 	}
 	largeText := bigDoc.String()
@@ -530,7 +530,7 @@ func TestConcurrentMicroTradeBurstZeroDeadlock(t *testing.T) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, totalDeals)
 
-	for i := 0; i < totalDeals; i++ {
+	for i := range totalDeals {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()

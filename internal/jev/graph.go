@@ -56,15 +56,15 @@ type ExtractGraphInput struct {
 
 // ExtractGraphResult summarizes entities blocked, triples extracted, and Mangle TBox consistency verification.
 type ExtractGraphResult struct {
-	OntologyHash     string            `json:"ontologyHash"`
-	Mode             string            `json:"mode"` // "jev" | "deterministic"
-	Mentions         []EntityMention   `json:"mentions,omitempty"`
-	Triples          []ExtractedTriple `json:"triples,omitempty"`
-	RejectedTriples  int               `json:"rejectedTriples,omitempty"`
-	TripleSetHash    string            `json:"tripleSetHash,omitempty"`
-	Consistent       bool              `json:"consistent"`
-	ConflictReasons  []string          `json:"conflictReasons,omitempty"`
-	InputTokens      int               `json:"inputTokens,omitempty"`
+	OntologyHash    string            `json:"ontologyHash"`
+	Mode            string            `json:"mode"` // "jev" | "deterministic"
+	Mentions        []EntityMention   `json:"mentions,omitempty"`
+	Triples         []ExtractedTriple `json:"triples,omitempty"`
+	RejectedTriples int               `json:"rejectedTriples,omitempty"`
+	TripleSetHash   string            `json:"tripleSetHash,omitempty"`
+	Consistent      bool              `json:"consistent"`
+	ConflictReasons []string          `json:"conflictReasons,omitempty"`
+	InputTokens     int               `json:"inputTokens,omitempty"`
 }
 
 type patternBinding struct {
@@ -213,7 +213,7 @@ func buildCandidatePairs(text string, mentions []EntityMention, windowBytes, max
 	}
 	seen := make(map[string]bool)
 	var pairs []candidatePair
-	for i := 0; i < len(mentions); i++ {
+	for i := range mentions {
 		for j := i + 1; j < len(mentions); j++ {
 			a, b := mentions[i], mentions[j]
 			if b.StartByte-a.EndByte > windowBytes {
@@ -269,10 +269,10 @@ func expandSentenceSpan(text string, start, end int) (int, int) {
 }
 
 // ExtractGraph executes the bounded JevGraph pipeline:
-// 1. O(n) Aho-Corasick candidate blocking with exact byte spans.
-// 2. Single batched Jev System One forward pass (Choice + Noul per candidate pair) when eval != nil,
-//    automatically falling back to deterministic pure-Go extraction when eval == nil or unavailable.
-// 3. Mangle TBox consistency verification (reasoning.CheckOntologyConsistency).
+//  1. O(n) Aho-Corasick candidate blocking with exact byte spans.
+//  2. Single batched Jev System One forward pass (Choice + Noul per candidate pair) when eval != nil,
+//     automatically falling back to deterministic pure-Go extraction when eval == nil or unavailable.
+//  3. Mangle TBox consistency verification (reasoning.CheckOntologyConsistency).
 func ExtractGraph(ctx context.Context, eval Evaluator, in ExtractGraphInput) (*ExtractGraphResult, error) {
 	if strings.TrimSpace(in.Text) == "" {
 		return nil, errors.New("jev: graph extraction requires non-empty text")
@@ -335,7 +335,7 @@ func ExtractGraph(ctx context.Context, eval Evaluator, in ExtractGraphInput) (*E
 func extractEmbeddedNTriples(text string) []ExtractedTriple {
 	var candidates []ExtractedTriple
 	// Always honor explicit canonical N-Triples embedded in the text first.
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		tr, ok := reasoning.ParseNTripleLine(line)
 		if !ok {
 			continue
@@ -514,10 +514,7 @@ func extractPairsWithJev(
 		if c, ok := relAns.ConfidenceValue(); ok && c < conf {
 			conf = c
 		}
-		confBP := int64(conf*10000 + 0.5)
-		if confBP > 10000 {
-			confBP = 10000
-		}
+		confBP := min(int64(conf*10000+0.5), 10000)
 		out = append(out, ExtractedTriple{
 			Triple: reasoning.Triple{
 				Subject:   cp.subject.EntityID,

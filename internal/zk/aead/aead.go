@@ -41,12 +41,12 @@ var (
 
 // CompactCiphertext holds a <= 4,092-byte Poseidon2-Duplex AEAD envelope verifiable byte-for-byte in BlindCapsuleSaleCircuit.
 type CompactCiphertext struct {
-	Salt4        [4]byte                    `json:"salt4"`
-	OfferNonce16 [16]byte                   `json:"offerNonce16"`
-	ByteLen      uint32                     `json:"byteLen"`
+	Salt4        [4]byte                     `json:"salt4"`
+	OfferNonce16 [16]byte                    `json:"offerNonce16"`
+	ByteLen      uint32                      `json:"byteLen"`
 	Blocks       [CompactMaxElems]fr.Element `json:"-"`
-	Tag          fr.Element                 `json:"-"`
-	Commit       fr.Element                 `json:"-"`
+	Tag          fr.Element                  `json:"-"`
+	Commit       fr.Element                  `json:"-"`
 }
 
 // MarshalBinary encodes CompactCiphertext into a canonical deterministic byte slice:
@@ -60,7 +60,7 @@ func (c *CompactCiphertext) MarshalBinary() []byte {
 	out = append(out, lb[:]...)
 	tb := c.Tag.Bytes()
 	out = append(out, tb[:]...)
-	for i := 0; i < CompactMaxElems; i++ {
+	for i := range CompactMaxElems {
 		bb := c.Blocks[i].Bytes()
 		out = append(out, bb[:]...)
 	}
@@ -84,7 +84,7 @@ func UnmarshalCompactCiphertext(raw []byte) (*CompactCiphertext, error) {
 		return nil, fmt.Errorf("%w: tag: %w", ErrInvalidCiphertext, err)
 	}
 	off := 56
-	for i := 0; i < CompactMaxElems; i++ {
+	for i := range CompactMaxElems {
 		if err := c.Blocks[i].SetBytesCanonical(raw[off : off+32]); err != nil {
 			return nil, fmt.Errorf("%w: block %d: %w", ErrInvalidCiphertext, i, err)
 		}
@@ -136,7 +136,7 @@ func SealCompact(key32 [32]byte, salt4 [4]byte, offerNonce16 [16]byte, plaintext
 		ByteLen:      uint32(len(plaintext)),
 	}
 	for i := 0; i < CompactMaxElems; i += poseidon2.Rate {
-		for j := 0; j < poseidon2.Rate; j++ {
+		for j := range poseidon2.Rate {
 			idx := i + j
 			var cElem fr.Element
 			cElem.Add(&st[j], &plainElems[idx])
@@ -175,7 +175,7 @@ func OpenCompact(key32 [32]byte, ct *CompactCiphertext) ([]byte, error) {
 
 	plainElems := make([]fr.Element, CompactMaxElems)
 	for i := 0; i < CompactMaxElems; i += poseidon2.Rate {
-		for j := 0; j < poseidon2.Rate; j++ {
+		for j := range poseidon2.Rate {
 			idx := i + j
 			plainElems[idx].Sub(&ct.Blocks[idx], &st[j])
 			st[j] = ct.Blocks[idx]
@@ -207,7 +207,7 @@ func SealCompactInCircuit(
 
 	commitInputs := make([]frontend.Variable, CompactMaxElems+1)
 	for i := 0; i < CompactMaxElems; i += poseidon2.Rate {
-		for j := 0; j < poseidon2.Rate; j++ {
+		for j := range poseidon2.Rate {
 			idx := i + j
 			cElem := api.Add(st[j], plainElems[idx])
 			commitInputs[idx] = cElem
@@ -246,16 +246,16 @@ type VolumetricCiphertext struct {
 
 // ChunkMismatchFraud is a deterministic 1-step fraud proof produced if a seller cheats on an unsampled volumetric chunk.
 type ChunkMismatchFraud struct {
-	RevealedKeyHex     string                     `json:"revealedKeyHex"`
-	Salt4Hex           string                     `json:"salt4Hex"`
-	OfferNonce16Hex    string                     `json:"offerNonce16Hex"`
-	ChunkIndex         uint32                     `json:"chunkIndex"`
-	NumChunks          uint32                     `json:"numChunks"`
-	CipherChunkBytes   []byte                     `json:"cipherChunkBytes"`
-	CipherProof        *poseidon2.InclusionProof  `json:"-"`
-	ExpectedPlainHash  string                     `json:"expectedPlainHash"`
-	ObservedPlainHash  string                     `json:"observedPlainHash"`
-	Reason             string                     `json:"reason"`
+	RevealedKeyHex    string                    `json:"revealedKeyHex"`
+	Salt4Hex          string                    `json:"salt4Hex"`
+	OfferNonce16Hex   string                    `json:"offerNonce16Hex"`
+	ChunkIndex        uint32                    `json:"chunkIndex"`
+	NumChunks         uint32                    `json:"numChunks"`
+	CipherChunkBytes  []byte                    `json:"cipherChunkBytes"`
+	CipherProof       *poseidon2.InclusionProof `json:"-"`
+	ExpectedPlainHash string                    `json:"expectedPlainHash"`
+	ObservedPlainHash string                    `json:"observedPlainHash"`
+	Reason            string                    `json:"reason"`
 }
 
 func deriveChunkNonce(salt4 [4]byte, offerNonce16 [16]byte, chunkIdx uint32) fr.Element {
@@ -289,7 +289,7 @@ func sealChunk(keyLo, keyHi, chunkNonce fr.Element, plainBytes []byte) (blocks [
 	poseidon2.Permute(&st)
 
 	for i := 0; i < CompactMaxElems; i += poseidon2.Rate {
-		for j := 0; j < poseidon2.Rate; j++ {
+		for j := range poseidon2.Rate {
 			idx := i + j
 			blocks[idx].Add(&st[j], &plainElems[idx])
 			st[j] = blocks[idx]
@@ -318,12 +318,9 @@ func SealVolumetric(key32 [32]byte, salt4 [4]byte, offerNonce16 [16]byte, plaint
 	chunks := make([]VolumetricChunk, numChunks)
 	plainLeaves := make([]fr.Element, numChunks)
 	cipherLeaves := make([]fr.Element, numChunks)
-	for i := 0; i < numChunks; i++ {
+	for i := range numChunks {
 		start := i * CompactMaxBytes
-		end := start + CompactMaxBytes
-		if end > len(plaintext) {
-			end = len(plaintext)
-		}
+		end := min(start+CompactMaxBytes, len(plaintext))
 		chunkNonce := deriveChunkNonce(salt4, offerNonce16, uint32(i))
 		blocks, tag, pHash, cHash, sErr := sealChunk(keyLo, keyHi, chunkNonce, plaintext[start:end])
 		if sErr != nil {
@@ -389,7 +386,7 @@ func OpenVolumetric(key32 [32]byte, vc *VolumetricCiphertext, expectedPlainRoot 
 
 		plainElems := make([]fr.Element, CompactMaxElems)
 		for bIdx := 0; bIdx < CompactMaxElems; bIdx += poseidon2.Rate {
-			for j := 0; j < poseidon2.Rate; j++ {
+			for j := range poseidon2.Rate {
 				idx := bIdx + j
 				plainElems[idx].Sub(&ch.Blocks[idx], &st[j])
 				st[j] = ch.Blocks[idx]
@@ -453,7 +450,7 @@ func (vc *VolumetricCiphertext) MarshalBinary() []byte {
 		out = append(out, u32[:]...)
 		tb := ch.Tag.Bytes()
 		out = append(out, tb[:]...)
-		for j := 0; j < CompactMaxElems; j++ {
+		for j := range CompactMaxElems {
 			bb := ch.Blocks[j].Bytes()
 			out = append(out, bb[:]...)
 		}
@@ -495,7 +492,7 @@ func UnmarshalVolumetricCiphertext(raw []byte) (*VolumetricCiphertext, error) {
 		}
 		off += 32
 		var blocks [CompactMaxElems]fr.Element
-		for j := 0; j < CompactMaxElems; j++ {
+		for j := range CompactMaxElems {
 			if err := blocks[j].SetBytesCanonical(raw[off : off+32]); err != nil {
 				return nil, fmt.Errorf("%w: chunk %d block %d: %w", ErrInvalidCiphertext, i, j, err)
 			}
@@ -584,7 +581,7 @@ func VerifyChunkFraud(fraud *ChunkMismatchFraud, hWrapped [32]byte, cipherChunkR
 	st[0].Add(&st[0], &lenFr)
 	poseidon2.Permute(&st)
 	for bIdx := 0; bIdx < CompactMaxElems; bIdx += poseidon2.Rate {
-		for j := 0; j < poseidon2.Rate; j++ {
+		for j := range poseidon2.Rate {
 			st[j] = cc.Blocks[bIdx+j]
 		}
 		poseidon2.Permute(&st)

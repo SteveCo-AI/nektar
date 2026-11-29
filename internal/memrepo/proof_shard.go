@@ -104,7 +104,7 @@ func BuildSubsetProof(leaves [][]byte, indices []int) (*SubsetDisclosureProof, e
 	for _, idx := range uniq {
 		sub := make([]string, 0, shardLevel)
 		pos := idx
-		for lvl := 0; lvl < shardLevel; lvl++ {
+		for lvl := range shardLevel {
 			nodes := tree.Levels[lvl]
 			sibPos := merkleSiblingPos(pos, len(nodes))
 			sub = append(sub, hex.EncodeToString(nodes[sibPos]))

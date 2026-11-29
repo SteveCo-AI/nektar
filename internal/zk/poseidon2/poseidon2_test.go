@@ -12,9 +12,9 @@ import (
 )
 
 type hashParityCircuit struct {
-	Domain frontend.Variable    `gnark:",public"`
+	Domain frontend.Variable `gnark:",public"`
 	Inputs [5]frontend.Variable
-	Digest frontend.Variable    `gnark:",public"`
+	Digest frontend.Variable `gnark:",public"`
 }
 
 func (c *hashParityCircuit) Define(api frontend.API) error {
@@ -29,9 +29,9 @@ func (c *hashParityCircuit) Define(api frontend.API) error {
 
 type treeParityCircuit struct {
 	Leaf      frontend.Variable
-	Root      frontend.Variable            `gnark:",public"`
+	Root      frontend.Variable `gnark:",public"`
 	Index     frontend.Variable
-	BatchSize frontend.Variable            `gnark:",public"`
+	BatchSize frontend.Variable `gnark:",public"`
 	Siblings  [TreeDepth]frontend.Variable
 }
 
@@ -108,7 +108,7 @@ func TestZKTreeParityAndBounds(t *testing.T) {
 		Index:     5,
 		BatchSize: tree.Size(),
 	}
-	for i := 0; i < TreeDepth; i++ {
+	for i := range TreeDepth {
 		w.Siblings[i] = prf.Siblings[i]
 	}
 	assert.ProverSucceeded(&circuit, w, test.WithCurves(ecc.BN254))

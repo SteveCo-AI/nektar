@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -265,8 +265,8 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 		}
 		stResp.Body.Close()
 
-		// 2. Hermes agent.json name == "nektar"; public :18420 MUST NOT expose /restate/ (returns 404);
-		//    dedicated Restate SDK endpoint exposes all 6 services with v4 manifest!
+		// 2. Agent card name == "nektar"; retired /restate/ route MUST return 404;
+		//    embedded go-workflows runtime is active on alpha!
 		cardResp, _ := http.Get(alpha.ts.URL + "/.well-known/agent.json")
 		var card map[string]any
 		_ = json.NewDecoder(cardResp.Body).Decode(&card)
@@ -723,8 +723,8 @@ func TestFourAgentSpeedThroughputAndConcurrency(t *testing.T) {
 		tradeDurs = append(tradeDurs, r.dur)
 		offerMs = append(offerMs, r.offer)
 	}
-	sort.Slice(tradeDurs, func(i, j int) bool { return tradeDurs[i] < tradeDurs[j] })
-	sort.Slice(offerMs, func(i, j int) bool { return offerMs[i] < offerMs[j] })
+	slices.Sort(tradeDurs)
+	slices.Sort(offerMs)
 
 	// 2. 200 Rapid Remember + Recall + GroundedAnswer + VerifyReceipt + 500 Offline SPV Verifies!
 	opStart := time.Now()

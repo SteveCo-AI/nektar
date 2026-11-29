@@ -32,7 +32,7 @@ type shaWord [32]frontend.Variable // LSB-first: w[0] = 2^0, w[31] = 2^31
 
 func constWord(v uint32) shaWord {
 	var w shaWord
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		w[i] = (v >> i) & 1
 	}
 	return w
@@ -40,7 +40,7 @@ func constWord(v uint32) shaWord {
 
 func wordFromBytes(b0, b1, b2, b3 [8]frontend.Variable) shaWord {
 	var w shaWord
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		w[i] = b3[i]
 		w[8+i] = b2[i]
 		w[16+i] = b1[i]
@@ -51,7 +51,7 @@ func wordFromBytes(b0, b1, b2, b3 [8]frontend.Variable) shaWord {
 
 func constByteBits(b byte) [8]frontend.Variable {
 	var out [8]frontend.Variable
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		out[i] = (b >> i) & 1
 	}
 	return out
@@ -59,7 +59,7 @@ func constByteBits(b byte) [8]frontend.Variable {
 
 func rotr(w shaWord, n int) shaWord {
 	var out shaWord
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		out[i] = w[(i+n)%32]
 	}
 	return out
@@ -67,7 +67,7 @@ func rotr(w shaWord, n int) shaWord {
 
 func shr(w shaWord, n int) shaWord {
 	var out shaWord
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		if i+n < 32 {
 			out[i] = w[i+n]
 		} else {
@@ -79,7 +79,7 @@ func shr(w shaWord, n int) shaWord {
 
 func xor3Words(api frontend.API, a, b, c shaWord) shaWord {
 	var out shaWord
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		out[i] = api.Xor(api.Xor(a[i], b[i]), c[i])
 	}
 	return out
@@ -87,7 +87,7 @@ func xor3Words(api frontend.API, a, b, c shaWord) shaWord {
 
 func chWord(api frontend.API, e, f, g shaWord) shaWord {
 	var out shaWord
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		out[i] = api.Select(e[i], f[i], g[i])
 	}
 	return out
@@ -95,7 +95,7 @@ func chWord(api frontend.API, e, f, g shaWord) shaWord {
 
 func majWord(api frontend.API, a, b, c shaWord) shaWord {
 	var out shaWord
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		// Maj(a,b,c) = b*c + a*(b + c - 2*b*c) (2 constraints per bit)
 		bc := api.Mul(b[i], c[i])
 		out[i] = api.Add(bc, api.Mul(a[i], api.Sub(api.Add(b[i], c[i]), api.Mul(2, bc))))
@@ -133,7 +133,7 @@ func sha256CompressBlock(api frontend.API, state [8]shaWord, block [16]shaWord) 
 	}
 
 	a, b, c, d, e, f, g, h := state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7]
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		s1 := xor3Words(api, rotr(e, 6), rotr(e, 11), rotr(e, 25))
 		ch := chWord(api, e, f, g)
 		t1Sum := api.Add(
@@ -178,7 +178,7 @@ func BytesToLimbs128(api frontend.API, b []uints.U8) (lo, hi frontend.Variable) 
 	lo = frontend.Variable(0)
 	hi = frontend.Variable(0)
 	base := big.NewInt(256)
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		lo = api.Add(api.Mul(lo, base), b[i].Val)
 		hi = api.Add(api.Mul(hi, base), b[16+i].Val)
 	}
@@ -187,7 +187,9 @@ func BytesToLimbs128(api frontend.API, b []uints.U8) (lo, hi frontend.Variable) 
 
 // AssertBRC369KeyCommitment enforces inside the circuit (using pure bit-level SHA-256 with ZERO
 // lookup/BSB22 Pedersen commitments so Gear 2 Groth16 stays 100% standard and compatible with Rúnar) that:
-//   SHA256("metanet keyed content commitment v1" || keyBytes[0..31]) == (hWrappedLo, hWrappedHi),
+//
+//	SHA256("metanet keyed content commitment v1" || keyBytes[0..31]) == (hWrappedLo, hWrappedHi),
+//
 // and returns the exact byte-constrained 128-bit limbs (keyLo, keyHi) of keyBytes so the SAME scalar
 // is guaranteed to key Poseidon2-Duplex AEAD (closing crypto/fair-exchange-mismatch).
 func AssertBRC369KeyCommitment(
@@ -197,7 +199,7 @@ func AssertBRC369KeyCommitment(
 ) (keyLo, keyHi frontend.Variable, err error) {
 	// Decompose each key byte into 8 boolean bits (enforces 0 <= keyBytes[i] <= 255 with zero Commit/lookup).
 	var keyBits [32][8]frontend.Variable
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		bits := api.ToBinary(keyBytes[i].Val, 8)
 		copy(keyBits[i][:], bits[:8])
 	}
@@ -209,10 +211,10 @@ func AssertBRC369KeyCommitment(
 	//   bytes [68..125]= 0x00
 	//   bytes [126..127] = 0x02, 0x18 (bit length 67 * 8 = 536)
 	var msg [128][8]frontend.Variable
-	for i := 0; i < 35; i++ {
+	for i := range 35 {
 		msg[i] = constByteBits(brc369KeyCommitDomain[i])
 	}
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		msg[35+i] = keyBits[i]
 	}
 	msg[67] = constByteBits(0x80)
@@ -223,13 +225,13 @@ func AssertBRC369KeyCommitment(
 	msg[127] = constByteBits(0x18)
 
 	var block0, block1 [16]shaWord
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		block0[i] = wordFromBytes(msg[4*i], msg[4*i+1], msg[4*i+2], msg[4*i+3])
 		block1[i] = wordFromBytes(msg[64+4*i], msg[64+4*i+1], msg[64+4*i+2], msg[64+4*i+3])
 	}
 
 	var st [8]shaWord
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		st[i] = constWord(sha256IV[i])
 	}
 	st = sha256CompressBlock(api, st, block0)

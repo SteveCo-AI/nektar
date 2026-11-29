@@ -3,8 +3,8 @@
 # Stage 1: Build Svelte 5 Dashboard assets natively on build host
 FROM --platform=$BUILDPLATFORM node:24-alpine AS ui-build
 WORKDIR /ui
-COPY ui/package.json ui/package-lock.json* ./
-RUN npm install --no-audit --no-fund
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci --no-audit --no-fund
 COPY ui/ ./
 RUN npm run build
 
@@ -22,15 +22,12 @@ COPY skills/nektar-memory ./skills/nektar-memory
 COPY --from=ui-build /ui/dist/ ./internal/server/ui_dist/
 RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/nektar ./cmd/nektar
 
-# Stage 3: Minimal Alpine runtime (~25 MB total, zero external sidecars)
+# Stage 3: Minimal Alpine runtime (~15 MB total, zero external sidecars; adapters are embedded in /usr/local/bin/nektar)
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates wget \
  && adduser -D -u 10001 nektar \
  && mkdir -p /data /backups && chown nektar:nektar /data /backups
 COPY --from=go-build /out/nektar /usr/local/bin/nektar
-COPY integrations/hermes /usr/local/share/nektar/integrations/hermes
-COPY integrations/openclaw /usr/local/share/nektar/integrations/openclaw
-COPY skills/nektar-memory /usr/local/share/nektar/skills/nektar-memory
 USER 10001:10001
 ENV NEKTAR_DATA_DIR=/data NEKTAR_CONTAINER=1
 EXPOSE 18420

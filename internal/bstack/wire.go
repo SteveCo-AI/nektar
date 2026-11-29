@@ -80,26 +80,26 @@ type SignedWant struct {
 }
 
 type WantAd struct {
-	WantID            string      `json:"wantId"`
-	Pub               string      `json:"pub"`
-	Net               string      `json:"net"`
-	Domains           []string    `json:"domains"`
-	Query             string      `json:"query"`
-	OntologyID        string      `json:"ontologyId,omitempty"`        // optional 32-byte hex committed TBox OntologyID
-	MaxSats           uint64      `json:"maxSats"`
-	MinGrade          string      `json:"minGrade,omitempty"`          // NMU-1 minimum grade: C | B | A | S
-	MaxSatsPer1kUnits uint64      `json:"maxSatsPer1kUnits,omitempty"` // NMU-1 max normalized unit price (milli-sats/triple)
-	FreshnessClass    string      `json:"freshnessClass,omitempty"`    // NMU-1: ephemeral | versioned | evergreen
-	RequiredRights    string      `json:"requiredRights,omitempty"`    // NMU-1: inference_only | distill_resellable
-	PricingMode       string      `json:"pricingMode,omitempty"`       // NMU-1: spot | per_query | subscription
-	Revision          int         `json:"revision"`
-	Exp               int64       `json:"exp"` // unix ms
+	WantID            string   `json:"wantId"`
+	Pub               string   `json:"pub"`
+	Net               string   `json:"net"`
+	Domains           []string `json:"domains"`
+	Query             string   `json:"query"`
+	OntologyID        string   `json:"ontologyId,omitempty"` // optional 32-byte hex committed TBox OntologyID
+	MaxSats           uint64   `json:"maxSats"`
+	MinGrade          string   `json:"minGrade,omitempty"`          // NMU-1 minimum grade: C | B | A | S
+	MaxSatsPer1kUnits uint64   `json:"maxSatsPer1kUnits,omitempty"` // NMU-1 max normalized unit price (milli-sats/triple)
+	FreshnessClass    string   `json:"freshnessClass,omitempty"`    // NMU-1: ephemeral | versioned | evergreen
+	RequiredRights    string   `json:"requiredRights,omitempty"`    // NMU-1: inference_only | distill_resellable
+	PricingMode       string   `json:"pricingMode,omitempty"`       // NMU-1: spot | per_query | subscription
+	Revision          int      `json:"revision"`
+	Exp               int64    `json:"exp"` // unix ms
 	// RFC-003 non-critical odd extension keys (101..107): Zero-Knowledge Blind-Purchase preferences.
-	RequireZK         bool        `json:"requireZk,omitempty"`
-	ZKOnChain         bool        `json:"zkOnChain,omitempty"`
-	ZKMinUnits        uint32      `json:"zkMinUnits,omitempty"`
-	ZKNonce           string      `json:"zkNonce,omitempty"` // 16-byte hex anti-replay challenge
-	Extra             []cbor.Pair `json:"-"`                 // preserved non-critical odd CBOR extension keys
+	RequireZK  bool        `json:"requireZk,omitempty"`
+	ZKOnChain  bool        `json:"zkOnChain,omitempty"`
+	ZKMinUnits uint32      `json:"zkMinUnits,omitempty"`
+	ZKNonce    string      `json:"zkNonce,omitempty"` // 16-byte hex anti-replay challenge
+	Extra      []cbor.Pair `json:"-"`                 // preserved non-critical odd CBOR extension keys
 }
 
 // SignedOffer advertises a seller's signed quote answering a WantAd.
@@ -149,14 +149,14 @@ type OfferAd struct {
 	Exp             int64           `json:"exp"`
 	PayloadFormat   string          `json:"payloadFormat,omitempty"` // "nkt" for self-verifying .nkt capsule delivery
 	// RFC-003 non-critical odd extension keys (101..113): Gear 1 & Gear 2 Zero-Knowledge Blind-Purchase proofs.
-	ZKScheme         string          `json:"zkScheme,omitempty"`         // "plonk-bn254-v1" | "groth16-bn254-v1"
-	ZKProofCBOR      []byte          `json:"zkProofCbor,omitempty"`      // canonical CBOR zk.ProofEnvelope (<= 2 KiB)
-	CiphertextMode   string          `json:"ciphertextMode,omitempty"`   // "brc369" | "poseidon2-aead-v1" | "poseidon2-chunk-v1"
-	VerdictOutpoint  string          `json:"verdictOutpoint,omitempty"`  // Gear 2 ClaimVerdict "<txid>:<vout>"
-	VerdictBEEF      []byte          `json:"verdictBeef,omitempty"`      // Gear 2 ClaimVerdict BEEF bytes
-	ZKAnchorMetaJSON string          `json:"zkAnchorMetaJson,omitempty"` // JSON store.BatchAnchorZKMeta for pre-pay VerifyAnchorMetaV2
-	ZKNonce          string          `json:"zkNonce,omitempty"`          // 16-byte hex anti-replay offer nonce bound into OfferBindHash
-	Extra            []cbor.Pair     `json:"-"`                          // preserved non-critical odd CBOR extension keys
+	ZKScheme         string      `json:"zkScheme,omitempty"`         // "plonk-bn254-v1" | "groth16-bn254-v1"
+	ZKProofCBOR      []byte      `json:"zkProofCbor,omitempty"`      // canonical CBOR zk.ProofEnvelope (<= 2 KiB)
+	CiphertextMode   string      `json:"ciphertextMode,omitempty"`   // "brc369" | "poseidon2-aead-v1" | "poseidon2-chunk-v1"
+	VerdictOutpoint  string      `json:"verdictOutpoint,omitempty"`  // Gear 2 ClaimVerdict "<txid>:<vout>"
+	VerdictBEEF      []byte      `json:"verdictBeef,omitempty"`      // Gear 2 ClaimVerdict BEEF bytes
+	ZKAnchorMetaJSON string      `json:"zkAnchorMetaJson,omitempty"` // JSON store.BatchAnchorZKMeta for pre-pay VerifyAnchorMetaV2
+	ZKNonce          string      `json:"zkNonce,omitempty"`          // 16-byte hex anti-replay offer nonce bound into OfferBindHash
+	Extra            []cbor.Pair `json:"-"`                          // preserved non-critical odd CBOR extension keys
 }
 
 // PackRef advertises a content-addressed CHIRP shard pack (or ontology/bridge repo) in a signed AnnounceAd.
@@ -450,8 +450,8 @@ func IsValidDynamicMarketTopic(net, topic string) bool {
 		return false
 	}
 	domPfx := "tm_nektar_" + net + "_dom_"
-	if strings.HasPrefix(topic, domPfx) {
-		slug := strings.TrimPrefix(topic, domPfx)
+	if after, ok := strings.CutPrefix(topic, domPfx); ok {
+		slug := after
 		if len(slug) == 0 || len(slug) > 32 {
 			return false
 		}
@@ -463,8 +463,8 @@ func IsValidDynamicMarketTopic(net, topic string) bool {
 		return true
 	}
 	ontPfx := "tm_nektar_" + net + "_ont_"
-	if strings.HasPrefix(topic, ontPfx) {
-		id16 := strings.TrimPrefix(topic, ontPfx)
+	if after, ok := strings.CutPrefix(topic, ontPfx); ok {
+		id16 := after
 		if len(id16) != 16 {
 			return false
 		}

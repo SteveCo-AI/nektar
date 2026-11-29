@@ -342,7 +342,7 @@ func loadIgnorePatterns(root string) []string {
 		if err != nil {
 			continue
 		}
-		for _, ln := range strings.Split(string(raw), "\n") {
+		for ln := range strings.SplitSeq(string(raw), "\n") {
 			ln = strings.TrimSpace(ln)
 			if ln == "" || strings.HasPrefix(ln, "#") || strings.HasPrefix(ln, "!") {
 				continue

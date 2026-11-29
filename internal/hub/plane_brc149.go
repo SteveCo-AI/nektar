@@ -78,7 +78,7 @@ func (n *Node) decodePlanePublishRequest(w http.ResponseWriter, r *http.Request,
 	}
 	var topics []string
 	if hdr := r.Header.Get("X-Topics"); hdr != "" {
-		for _, t := range strings.Split(strings.Trim(hdr, "[]\" "), ",") {
+		for t := range strings.SplitSeq(strings.Trim(hdr, "[]\" "), ",") {
 			t = strings.Trim(strings.TrimSpace(t), `"`)
 			if t != "" {
 				topics = append(topics, t)
@@ -123,7 +123,7 @@ func parsePlaneTopicFilter(rawT string) ([]string, map[[32]byte]bool) {
 	if rawT == "" {
 		return nil, tidFilter
 	}
-	for _, t := range strings.Split(rawT, ",") {
+	for t := range strings.SplitSeq(rawT, ",") {
 		if t = strings.TrimSpace(t); t != "" {
 			topicFilter = append(topicFilter, t)
 			tidFilter[TopicIDOf(t)] = true

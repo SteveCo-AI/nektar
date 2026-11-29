@@ -683,7 +683,7 @@ func main() {
 							txid = fmt.Sprint(ancObj["txid"])
 						}
 					}
-					// If Restate AnchorCadence already anchored the shard right after Remember, read anchorTxid via /v1/recall!
+					// If AnchorCadence already anchored the shard right after Remember, read anchorTxid via /v1/recall!
 					if txid == "" || txid == "<nil>" {
 						if rec, rErr := httpJSON(http.MethodPost, specs[nodeKey].URL+"/v1/recall", map[string]any{"shard": sh}); rErr == nil {
 							items, _ := rec["items"].([]any)
@@ -779,7 +779,7 @@ func main() {
 	fmt.Printf("[WAVE 1c] SPV Verify: %d/%d OK | %.1f verifies/sec | p95=%dms\n", sc.SPVVerifiesOK, sc.SPVVerifiesTotal, sc.SPVThroughputPerS, sc.SPVP95Ms)
 
 	// =========================================================================
-	// WAVE 2: Anti-Freerider Proofs + 24 Parallel Cross-Hub Paid Trades (Restate!)
+	// WAVE 2: Anti-Freerider Proofs + 24 Parallel Cross-Hub Paid Trades (go-workflows)
 	// =========================================================================
 	fmt.Printf("\n=== Wave 2: Spine-and-Leaf Anti-Freerider + %d Parallel Cross-Hub Paid Trades ===\n", *tradesN)
 

@@ -416,7 +416,7 @@ func equalStringSlices(a, b []string) bool {
 
 func isBinaryBytes(b []byte) bool {
 	limit := min(len(b), 4096)
-	for i := 0; i < limit; i++ {
+	for i := range limit {
 		if b[i] == 0 {
 			return true
 		}

@@ -70,6 +70,9 @@ func (e *Engine) AttestHTTPSOrigin(ctx context.Context, opts AttestHTTPSOpts) (*
 		reqHdr.Set("X-BSV-Payment", opts.PaymentHeader)
 	}
 	wsConn, resp, err := websocket.DefaultDialer.DialContext(ctx, wsURL, reqHdr)
+	if resp != nil && resp.Body != nil {
+		defer resp.Body.Close()
+	}
 	if err != nil {
 		if resp != nil {
 			return nil, nil, fmt.Errorf("zktls: hub proxy rejected HTTP %d: %w", resp.StatusCode, err)

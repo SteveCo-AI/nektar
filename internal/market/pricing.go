@@ -64,10 +64,7 @@ func (CalibratedTokenCounter) CountTokens(text string) int {
 	// Blend byte-length heuristic (len/4) and word+punctuation count for accurate code + prose estimates.
 	charEst := (len(s) + 3) / 4
 	wordEst := (words*13+9)/10 + (punct+1)/2
-	est := (charEst + wordEst) / 2
-	if est < 1 {
-		est = 1
-	}
+	est := max((charEst+wordEst)/2, 1)
 	return est
 }
 
@@ -241,14 +238,8 @@ func (s DynamicPriceState) QuotePriceForBuyer(basePrice uint64, buyerPriority bo
 	price := s.CurrentPriceSats
 	if buyerPriority && buyerCollabBP >= 8000 {
 		// Linearly scale discount from 5% at 8000 bp up to 15% at 10000 bp.
-		excess := buyerCollabBP - 8000
-		if excess > 2000 {
-			excess = 2000
-		}
-		discBP := int64(500) + (excess*1000)/2000
-		if discBP > DefaultMaxCollabDiscountBP {
-			discBP = DefaultMaxCollabDiscountBP
-		}
+		excess := min(buyerCollabBP-8000, 2000)
+		discBP := min(int64(500)+(excess*1000)/2000, DefaultMaxCollabDiscountBP)
 		disc := (price * uint64(discBP)) / 10000
 		if price > disc {
 			price -= disc
@@ -289,20 +280,14 @@ func (s *DynamicPriceState) OnDemandHit(basePrice uint64, sellerCompositeBP int6
 	// Step between +5% (unrated) and +10% (high seller composite rep).
 	stepBP := int64(500)
 	if sellerCompositeBP > 5000 {
-		extra := ((sellerCompositeBP - 5000) * 500) / 5000
-		if extra > 500 {
-			extra = 500
-		}
+		extra := min(((sellerCompositeBP-5000)*500)/5000, 500)
 		stepBP += extra
 	}
 	delta := (s.CurrentPriceSats * uint64(stepBP)) / 10000
 	if delta == 0 {
 		delta = 1
 	}
-	next := s.CurrentPriceSats + delta
-	if next > s.CeilingSats {
-		next = s.CeilingSats
-	}
+	next := min(s.CurrentPriceSats+delta, s.CeilingSats)
 	s.CurrentPriceSats = next
 	return s.CurrentPriceSats
 }
@@ -314,10 +299,7 @@ func (s *DynamicPriceState) ApplyIdleDecay(basePrice uint64, nowUnix int64) bool
 	if !s.Enabled || s.CurrentPriceSats <= s.FloorSats {
 		return false
 	}
-	anchor := s.LastHitUnix
-	if s.LastDecayUnix > anchor {
-		anchor = s.LastDecayUnix
-	}
+	anchor := max(s.LastDecayUnix, s.LastHitUnix)
 	if anchor <= 0 {
 		s.LastDecayUnix = nowUnix
 		return false
@@ -326,10 +308,7 @@ func (s *DynamicPriceState) ApplyIdleDecay(basePrice uint64, nowUnix int64) bool
 	if elapsed < s.DecayIntervalSec {
 		return false
 	}
-	steps := elapsed / s.DecayIntervalSec
-	if steps > 20 {
-		steps = 20
-	}
+	steps := min(elapsed/s.DecayIntervalSec, 20)
 	changed := false
 	for i := int64(0); i < steps; i++ {
 		if s.CurrentPriceSats <= s.FloorSats {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"sort"
 	"strings"
 
@@ -524,12 +525,12 @@ func decodeScriptNumUint64(b []byte) (uint64, bool) {
 		return 0, false
 	}
 	var out uint64
-	for i := len(b) - 1; i >= 0; i-- {
-		if i == 8 && b[i] != 0 {
+	for i, v := range slices.Backward(b) {
+		if i == 8 && v != 0 {
 			return 0, false
 		}
 		if i < 8 {
-			out = (out << 8) | uint64(b[i])
+			out = (out << 8) | uint64(v)
 		}
 	}
 	return out, true

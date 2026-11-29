@@ -119,13 +119,13 @@ func TestConstraintMutationMatrix_BlindSaleCompact(t *testing.T) {
 			CreatedAt:        1760000100,
 			Index:            2,
 		}
-		for i := 0; i < 32; i++ {
+		for i := range 32 {
 			w.KeyBytes[i] = uints.NewU8(key[i])
 		}
-		for i := 0; i < aead.CompactMaxElems; i++ {
+		for i := range aead.CompactMaxElems {
 			w.PlainElems[i] = plainElems[i]
 		}
-		for i := 0; i < poseidon2.TreeDepth; i++ {
+		for i := range poseidon2.TreeDepth {
 			w.Siblings[i] = prf.Siblings[i]
 		}
 		return w
@@ -234,30 +234,27 @@ func TestConstraintMutationMatrix_BlindSaleVolumetric(t *testing.T) {
 			CreatedAt:       1760000200,
 			Index:           0,
 		}
-		for i := 0; i < 32; i++ {
+		for i := range 32 {
 			w.KeyBytes[i] = uints.NewU8(key[i])
 		}
-		for i := 0; i < poseidon2.TreeDepth; i++ {
+		for i := range poseidon2.TreeDepth {
 			w.Siblings[i] = prf.Siblings[i]
 		}
-		for s := 0; s < VolumetricTotalSamples; s++ {
+		for s := range VolumetricTotalSamples {
 			cIdx := indices[s]
 			w.SampleIndex[s] = cIdx
 			w.SampleQuotient[s] = quotients[s]
 			start := int(cIdx) * aead.CompactMaxBytes
-			end := start + aead.CompactMaxBytes
-			if end > len(plain) {
-				end = len(plain)
-			}
+			end := min(start+aead.CompactMaxBytes, len(plain))
 			chunkPlain := plain[start:end]
 			w.SamplePlainLen[s] = len(chunkPlain)
 			pe, _ := poseidon2.PackBytes31(chunkPlain, aead.CompactMaxElems)
-			for j := 0; j < aead.CompactMaxElems; j++ {
+			for j := range aead.CompactMaxElems {
 				w.SamplePlainElems[s][j] = pe[j]
 			}
 			pPrf, _ := vc.PlainTree.Prove(cIdx)
 			cPrf, _ := vc.CipherTree.Prove(cIdx)
-			for lvl := 0; lvl < poseidon2.TreeDepth; lvl++ {
+			for lvl := range poseidon2.TreeDepth {
 				w.SamplePlainSiblings[s][lvl] = pPrf.Siblings[lvl]
 				w.SampleCipherSiblings[s][lvl] = cPrf.Siblings[lvl]
 			}
@@ -317,7 +314,7 @@ func TestConstraintMutationMatrix_MembershipClearance(t *testing.T) {
 			ZKRoot:         tree.Root(),
 			BatchSize:      1,
 			ShardScopeHash: clearance.ScopeHash("finance-vault"),
-			RequiredLevel:  4, // exact boundary IssuedLevel == RequiredLevel
+			RequiredLevel:  4,          // exact boundary IssuedLevel == RequiredLevel
 			NowUnix:        1800000000, // exact boundary NowUnix == ExpiryUnix
 			QueryIdLo:      qLo,
 			QueryIdHi:      qHi,
@@ -330,7 +327,7 @@ func TestConstraintMutationMatrix_MembershipClearance(t *testing.T) {
 		}
 		w.AuthorityPub.Assign(tedwards.BN254, authPubBytes)
 		w.CredSig.Assign(tedwards.BN254, sigBytes)
-		for i := 0; i < poseidon2.TreeDepth; i++ {
+		for i := range poseidon2.TreeDepth {
 			w.Siblings[i] = prf.Siblings[i]
 		}
 		return w
@@ -396,7 +393,7 @@ func TestConstraintMutationMatrix_PrivateDerivation(t *testing.T) {
 			QueryIdLo:             33,
 			QueryIdHi:             44,
 		}
-		for i := 0; i < MaxDerivSteps; i++ {
+		for i := range MaxDerivSteps {
 			w.StepActive[i] = 0
 			w.RuleHeadPred[i] = headPred
 			w.RuleBody1Pred[i] = p1Pred
@@ -435,10 +432,10 @@ func TestConstraintMutationMatrix_PrivateDerivation(t *testing.T) {
 			w.P2Distilled[i] = 1
 			w.P2CreatedAt[i] = 100
 			w.P2LeafIndex[i] = 1
-			for l := 0; l < OntologyTreeDepth; l++ {
+			for l := range OntologyTreeDepth {
 				w.RuleSiblings[i][l] = ontSibs[0][l]
 			}
-			for l := 0; l < poseidon2.TreeDepth; l++ {
+			for l := range poseidon2.TreeDepth {
 				w.P1Siblings[i][l] = prf1.Siblings[l]
 				w.P2Siblings[i][l] = prf2.Siblings[l]
 			}
@@ -508,10 +505,10 @@ func TestConstraintMutationMatrix_OnChainVerdict(t *testing.T) {
 			ZKLeaf:        leaf,
 			Index:         0,
 		}
-		for i := 0; i < 32; i++ {
+		for i := range 32 {
 			w.KeyBytes[i] = uints.NewU8(key[i])
 		}
-		for i := 0; i < poseidon2.TreeDepth; i++ {
+		for i := range poseidon2.TreeDepth {
 			w.Siblings[i] = prf.Siblings[i]
 		}
 		return w

@@ -201,7 +201,7 @@ func TestBlobTreeCommitAndVerify(t *testing.T) {
 func TestProofShardingSubsetDisclosure(t *testing.T) {
 	for _, count := range []int{1, 5, 64, 67, 200} {
 		leaves := make([][]byte, count)
-		for i := 0; i < count; i++ {
+		for i := range count {
 			leaves[i] = core.DSHA256(core.U64LE(uint64(i + 1)))
 		}
 		root, err := core.MerkleRoot(leaves)

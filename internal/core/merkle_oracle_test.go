@@ -47,7 +47,7 @@ func TestDifferentialMerkleOracleAndAdversarialForgeries(t *testing.T) {
 
 	for _, n := range sizes {
 		leaves := make([][]byte, n)
-		for i := 0; i < n; i++ {
+		for i := range n {
 			var buf [8]byte
 			binary.LittleEndian.PutUint64(buf[:], uint64(n*10000+i))
 			h := oracleDSHA256(buf[:])

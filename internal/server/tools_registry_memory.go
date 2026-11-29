@@ -24,6 +24,7 @@ import (
 
 // RememberToolInput is the canonical input schema shared by MCP, REST /v1/tools/remember, and A2A.
 type RememberToolInput struct {
+	Memory        string                `json:"memory,omitempty"`
 	Shard         string                `json:"shard,omitempty"`
 	Repo          string                `json:"repo,omitempty"`
 	Branch        string                `json:"branch,omitempty"`
@@ -149,10 +150,7 @@ func (tb *Toolbox) ExecRemember(ctx context.Context, raw RememberToolInput) (*me
 		}
 		blob = dec
 	}
-	shard := raw.Shard
-	if shard == "" {
-		shard = raw.Repo
-	}
+	shard := firstNonEmpty(raw.Memory, raw.Shard, raw.Repo)
 	txt := raw.Text
 	if txt == "" && raw.Data != "" {
 		txt = raw.Data // Hermes NektarMemoryProvider uses `data`
@@ -202,6 +200,7 @@ func (tb *Toolbox) ExecRemember(ctx context.Context, raw RememberToolInput) (*me
 
 func (tb *Toolbox) callRememberTool(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	var wire struct {
+		Memory         string                `json:"memory,omitempty"`
 		Shard          string                `json:"shard,omitempty"`
 		Repo           string                `json:"repo,omitempty"`
 		Branch         string                `json:"branch,omitempty"`
@@ -235,6 +234,7 @@ func (tb *Toolbox) callRememberTool(ctx context.Context, rawArgs json.RawMessage
 		return nil, err
 	}
 	in := RememberToolInput{
+		Memory:         wire.Memory,
 		Shard:          wire.Shard,
 		Repo:           wire.Repo,
 		Branch:         wire.Branch,

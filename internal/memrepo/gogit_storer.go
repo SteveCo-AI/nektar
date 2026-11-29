@@ -583,14 +583,8 @@ func ReadGoGitTreeFiles(tr *object.Tree) (map[string][]byte, error) {
 			return err
 		}
 		defer r.Close()
-		remain := int64(MaxGitTreeTotalBytes) - totalBytes
-		if remain < 0 {
-			remain = 0
-		}
-		fileCap := int64(MaxGitTreeFileBytes)
-		if remain < fileCap {
-			fileCap = remain
-		}
+		remain := max(int64(MaxGitTreeTotalBytes)-totalBytes, 0)
+		fileCap := min(remain, int64(MaxGitTreeFileBytes))
 		raw, err := io.ReadAll(io.LimitReader(r, fileCap+1))
 		if err != nil {
 			return err

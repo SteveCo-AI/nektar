@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -133,25 +134,25 @@ type OntologyCommitResult struct {
 //   - native AWS Cedar authorization anchored in __policies__ (internal/policy),
 //   - Google Mangle Datalog + DL-Lite/OWL 2 RL ontology in __ontology__ + proof-carrying nektarr1 receipts (internal/reasoning).
 type Service struct {
-	mu             sync.RWMutex
-	keyMu          sync.Mutex
-	hookWG         sync.WaitGroup
-	shardLocks     [64]sync.Mutex
-	publicChirpMu  sync.RWMutex
-	publicChirps   map[[32]byte]struct{}
-	projCacheMu    sync.RWMutex
-	projCache      map[string]*cachedGoGitProjection
-	db             *store.DB
-	port           *chain.Port
-	groups         *bstack.GroupRegistry
-	lattice        *lattice.Manager
-	objects        bstack.ObjectStore
-	policyText     string
-	policyCommit   *policy.PolicyCommitment
-	policyRef      *reasoning.FragmentRef
-	rules          []string
-	committedRules []reasoning.CommittedRule
-	ontologyHead   string
+	mu               sync.RWMutex
+	keyMu            sync.Mutex
+	hookWG           sync.WaitGroup
+	shardLocks       [64]sync.Mutex
+	publicChirpMu    sync.RWMutex
+	publicChirps     map[[32]byte]struct{}
+	projCacheMu      sync.RWMutex
+	projCache        map[string]*cachedGoGitProjection
+	db               *store.DB
+	port             *chain.Port
+	groups           *bstack.GroupRegistry
+	lattice          *lattice.Manager
+	objects          bstack.ObjectStore
+	policyText       string
+	policyCommit     *policy.PolicyCommitment
+	policyRef        *reasoning.FragmentRef
+	rules            []string
+	committedRules   []reasoning.CommittedRule
+	ontologyHead     string
 	verifyBaseURL    string
 	modelID          reasoning.ModelIdentity
 	bus              *eventbus.Bus
@@ -305,8 +306,8 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 
 func (s *Service) hydratePolicyShard(ctx context.Context, polName string, pc *policy.PolicyCommitment) error {
 	if polFrags, err := s.db.ListFragments(PoliciesShard); err == nil {
-		for i := len(polFrags) - 1; i >= 0; i-- {
-			f := polFrags[i]
+		for _, f := range slices.Backward(polFrags) {
+
 			if f.Forgotten || len(f.Data) == 0 {
 				continue
 			}

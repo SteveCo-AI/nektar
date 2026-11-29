@@ -205,7 +205,7 @@ func (b *BSVBroadcaster) Broadcast(ctx context.Context, tx *transaction.Transact
 	start := int((b.nextIdx.Add(1) - 1) % uint64(n))
 
 	var lastTransportErr error
-	for i := 0; i < n; i++ {
+	for i := range n {
 		if ctx.Err() != nil {
 			return fmt.Errorf("%w: %w", nwallet.ErrBroadcastUnknown, ctx.Err())
 		}
@@ -362,7 +362,7 @@ func (b *BSVBroadcaster) tryBroadcastBatchHTTP(ctx context.Context, txs []*trans
 	}
 	n := len(b.endpoints)
 	start := int((b.nextIdx.Add(1) - 1) % uint64(n))
-	for attempt := 0; attempt < n; attempt++ {
+	for attempt := range n {
 		idx := (start + attempt) % n
 		if idx < len(b.breakers) && b.breakers[idx].State() == gobreaker.StateOpen {
 			continue

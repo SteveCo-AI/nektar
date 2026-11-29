@@ -592,12 +592,10 @@ func (b *Broker) runWorkflowBuyerDeal(ctx context.Context, wantID string, dealIn
 		err error
 	}
 	attachCh := make(chan attachRes, 1)
-	b.wg.Add(1)
-	go func() {
-		defer b.wg.Done()
+	b.wg.Go(func() {
 		st, aErr := wc.AttachBuyerDeal(attachCtx, wantID)
 		attachCh <- attachRes{st: st, err: aErr}
-	}()
+	})
 
 	var fallbackCh <-chan time.Time
 	if dealCh == nil {

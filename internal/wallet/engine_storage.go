@@ -423,9 +423,6 @@ func ComputeTxFee(tx *transaction.Transaction) uint64 {
 func (e *Engine) estimateFeeSats(ctx context.Context, inputs, outputs int) uint64 {
 	rate := e.FeeRateSatPerKB(ctx)
 	bytesEst := uint64(10 + inputs*148 + outputs*34)
-	fee := (bytesEst*rate + 999) / 1000
-	if fee < 1 {
-		fee = 1
-	}
+	fee := max((bytesEst*rate+999)/1000, 1)
 	return fee
 }

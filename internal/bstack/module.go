@@ -608,7 +608,7 @@ func ParseLaneNibbles(raw []string) []string {
 	seen := make(map[string]bool, 16)
 	var out []string
 	for _, item := range raw {
-		for _, tok := range strings.Split(item, ",") {
+		for tok := range strings.SplitSeq(item, ",") {
 			tok = strings.ToLower(strings.TrimSpace(tok))
 			if idx := strings.LastIndex(tok, "_"); idx >= 0 && idx+1 < len(tok) {
 				tok = tok[idx+1:]
@@ -626,12 +626,6 @@ func ParseLaneNibbles(raw []string) []string {
 		}
 	}
 	return out
-}
-
-// NewMarketModule returns a Lightweb-compatible module.Factory registering all 16 nibble topics
-// (`tm_nektar_<net>_0..f`) and `ls_nektar`.
-func NewMarketModule(net string, onAdmit func(MarketEvent)) module.Factory {
-	return NewMarketModuleWithLanes(net, nil, onAdmit)
 }
 
 // NewMarketModuleWithLanes registers only the configured subset of nibble lanes (or all 0..f when lanes is empty),

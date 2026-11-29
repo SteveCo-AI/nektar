@@ -185,7 +185,7 @@ func readHubEnvPort(dir string) string {
 	if err != nil {
 		return DefaultLocalPort
 	}
-	for _, ln := range strings.Split(string(raw), "\n") {
+	for ln := range strings.SplitSeq(string(raw), "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(ln), "=")
 		v = strings.TrimSpace(v)
 		if ok && k == "NEKTAR_HTTP_PORT" && v != "" {

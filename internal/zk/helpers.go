@@ -42,13 +42,13 @@ type BlindSaleProveRequest struct {
 
 // BlindSaleProveResult holds the sealed ZK ciphertext + proof envelope ready to attach to OfferAd.
 type BlindSaleProveResult struct {
-	CiphertextMode    string
-	CompactCipher     *aead.CompactCiphertext
-	VolumetricCipher  *aead.VolumetricCiphertext
-	Envelope          *ProofEnvelope
-	CiphertextBytes   []byte
-	CiphertextCommit  string
-	OfferBindHashHex  string
+	CiphertextMode   string
+	CompactCipher    *aead.CompactCiphertext
+	VolumetricCipher *aead.VolumetricCiphertext
+	Envelope         *ProofEnvelope
+	CiphertextBytes  []byte
+	CiphertextCommit string
+	OfferBindHashHex string
 }
 
 // BlindSaleExpectedPublic specifies the buyer-verified public constraints that a seller's BlindSale proof MUST match.
@@ -70,16 +70,16 @@ type BlindSaleExpectedPublic struct {
 }
 
 type blindSaleCommonInputs struct {
-	hwLo, hwHi       fr.Element
-	shaLo, shaHi     fr.Element
-	ontLo, ontHi     fr.Element
-	edgLo, edgHi     fr.Element
-	wantOntLo        fr.Element
-	wantOntHi        fr.Element
-	reqOnt           int
-	distilled        int
-	nonceFr          fr.Element
-	offerBind        fr.Element
+	hwLo, hwHi   fr.Element
+	shaLo, shaHi fr.Element
+	ontLo, ontHi fr.Element
+	edgLo, edgHi fr.Element
+	wantOntLo    fr.Element
+	wantOntHi    fr.Element
+	reqOnt       int
+	distilled    int
+	nonceFr      fr.Element
+	offerBind    fr.Element
 }
 
 func buildBlindSaleCommonInputs(req BlindSaleProveRequest) (blindSaleCommonInputs, error) {
@@ -160,13 +160,13 @@ func (e *Engine) proveBlindSaleCompact(ctx context.Context, req BlindSaleProveRe
 		CreatedAt:        req.LeafMeta.CreatedAt,
 		Index:            req.InclusionProof.Index,
 	}
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		w.KeyBytes[i] = uints.NewU8(req.ContentKey[i])
 	}
-	for i := 0; i < aead.CompactMaxElems; i++ {
+	for i := range aead.CompactMaxElems {
 		w.PlainElems[i] = plainElems[i]
 	}
-	for i := 0; i < poseidon2.TreeDepth; i++ {
+	for i := range poseidon2.TreeDepth {
 		w.Siblings[i] = req.InclusionProof.Siblings[i]
 	}
 	env, err := e.ProvePLONK(ctx, CircuitBlindSaleCompact, w)
@@ -222,13 +222,13 @@ func (e *Engine) proveBlindSaleVolumetric(ctx context.Context, req BlindSaleProv
 		CreatedAt:       req.LeafMeta.CreatedAt,
 		Index:           req.InclusionProof.Index,
 	}
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		w.KeyBytes[i] = uints.NewU8(req.ContentKey[i])
 	}
-	for i := 0; i < poseidon2.TreeDepth; i++ {
+	for i := range poseidon2.TreeDepth {
 		w.Siblings[i] = req.InclusionProof.Siblings[i]
 	}
-	for s := 0; s < circuits.VolumetricTotalSamples; s++ {
+	for s := range circuits.VolumetricTotalSamples {
 		cIdx := indices[s]
 		w.SampleIndex[s] = cIdx
 		w.SampleQuotient[s] = quotients[s]
@@ -237,12 +237,12 @@ func (e *Engine) proveBlindSaleVolumetric(ctx context.Context, req BlindSaleProv
 		chunkPlain := req.Plaintext[start:end]
 		w.SamplePlainLen[s] = len(chunkPlain)
 		elems, _ := poseidon2.PackBytes31(chunkPlain, aead.CompactMaxElems)
-		for j := 0; j < aead.CompactMaxElems; j++ {
+		for j := range aead.CompactMaxElems {
 			w.SamplePlainElems[s][j] = elems[j]
 		}
 		pPrf, _ := vc.PlainTree.Prove(cIdx)
 		cPrf, _ := vc.CipherTree.Prove(cIdx)
-		for lvl := 0; lvl < poseidon2.TreeDepth; lvl++ {
+		for lvl := range poseidon2.TreeDepth {
 			w.SamplePlainSiblings[s][lvl] = pPrf.Siblings[lvl]
 			w.SampleCipherSiblings[s][lvl] = cPrf.Siblings[lvl]
 		}

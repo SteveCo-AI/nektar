@@ -25,7 +25,7 @@ func TestClaimPaymentAtomicCrossInterfaceAndInputConflict(t *testing.T) {
 	var wins atomic.Int32
 	var wg sync.WaitGroup
 	wg.Add(workers)
-	for i := 0; i < workers; i++ {
+	for range workers {
 		go func() {
 			defer wg.Done()
 			if err := db.ClaimPaymentAtomic("tx-pay-1", []string{"prevtx:0", "prevtx:1"}); err == nil {
@@ -89,7 +89,7 @@ func TestDecideApprovalCASExpiryAndSingleUseConsume(t *testing.T) {
 	var wins atomic.Int32
 	var wg sync.WaitGroup
 	wg.Add(10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		approve := i%2 == 0
 		go func() {
 			defer wg.Done()
@@ -138,7 +138,7 @@ func TestAtomicDailySpendReserveAndRelease(t *testing.T) {
 	// 10 concurrent AddDailySpend(100) must total exactly 1000!
 	var wg sync.WaitGroup
 	wg.Add(10)
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		go func() {
 			defer wg.Done()
 			if _, err := db.AddDailySpend("test_daily", 100); err != nil {
@@ -238,7 +238,7 @@ func TestReserveFaucetDripConcurrentCap(t *testing.T) {
 	var wins atomic.Int32
 	var wg sync.WaitGroup
 	wg.Add(10)
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		addr := fmt.Sprintf("1Addr%d", i)
 		go func(a string) {
 			defer wg.Done()

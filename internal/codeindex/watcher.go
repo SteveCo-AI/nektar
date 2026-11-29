@@ -510,7 +510,10 @@ func (w *Watcher) eventLoop() {
 				pendingFiles[repoID+"\x00"+rel] = struct{}{}
 			}
 			timer.Reset(debounceDelay)
-		case <-fsw.Errors:
+		case _, ok := <-fsw.Errors:
+			if !ok {
+				return
+			}
 			// Ignore transient OS watcher errors; next commit sync catches up cleanly.
 		case <-timer.C:
 			for repoID := range pendingGitRepos {

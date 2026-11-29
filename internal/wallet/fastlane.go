@@ -364,7 +364,7 @@ func (e *Engine) FastLane() *FastLanePool {
 func (fl *FastLanePool) popEligible(minSats uint64) (FastLaneUTXO, int, bool) {
 	start := fl.rr.Add(1) & (fastLaneShardCount - 1)
 	maxD := fl.maxDepth
-	for step := uint64(0); step < fastLaneShardCount; step++ {
+	for step := range uint64(fastLaneShardCount) {
 		idx := int((start + step) & (fastLaneShardCount - 1))
 		sh := &fl.shards[idx]
 		sh.mu.Lock()
@@ -646,10 +646,7 @@ func (fl *FastLanePool) PrepareFastBRC29(_ context.Context, toIdentityKey string
 	if err != nil {
 		return nil, fmt.Errorf("%w: derive BRC-29 lock script: %w", ErrInvalidArgs, err)
 	}
-	estFee := (230*fl.feePerKB + 999) / 1000
-	if estFee < 1 {
-		estFee = 1
-	}
+	estFee := max((230*fl.feePerKB+999)/1000, 1)
 	if fl.e.cfg.SpendGuardCheck != nil {
 		if err := fl.e.cfg.SpendGuardCheck(estFee, sats+estFee); err != nil {
 			return nil, fmt.Errorf("%w: %w", ErrSpendRejected, err)

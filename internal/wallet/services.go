@@ -280,16 +280,14 @@ func syntheticChainBlockHeader(height uint32) *wdk.ChainBlockHeader {
 		prev = height - 1
 	}
 	return &wdk.ChainBlockHeader{
-		ChainBaseBlockHeader: wdk.ChainBaseBlockHeader{
-			Version:      1,
-			PreviousHash: syntheticHashHex("block", prev),
-			MerkleRoot:   syntheticHashHex("root", height),
-			Time:         uint32(time.Now().Unix()),
-			Bits:         0x1d00ffff,
-			Nonce:        height,
-		},
-		Height: uint(height),
-		Hash:   syntheticHashHex("block", height),
+		Version:      1,
+		PreviousHash: syntheticHashHex("block", prev),
+		MerkleRoot:   syntheticHashHex("root", height),
+		Time:         uint32(time.Now().Unix()),
+		Bits:         0x1d00ffff,
+		Nonce:        height,
+		Height:       uint(height),
+		Hash:         syntheticHashHex("block", height),
 	}
 }
 

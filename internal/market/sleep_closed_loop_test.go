@@ -58,7 +58,7 @@ func TestSleepCycleClosedLoopDemandPriorityAndAutoWants(t *testing.T) {
 
 	// 2. Seed 3 repeated recall misses for a missing topic.
 	now := time.Now().Unix()
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if err := db.RecordRecallMiss("bsv", "Chronicle OP_SUBSTR script limits", now); err != nil {
 			t.Fatalf("RecordRecallMiss: %v", err)
 		}

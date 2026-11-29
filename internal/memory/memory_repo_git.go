@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -98,9 +99,7 @@ func (s *Service) emitShardedOrFallbackTree(rawTr, fallback *memrepo.TreeObject,
 		}
 		loadedBuckets[bh] = *bt
 	}
-	for bh, bt := range loadedBuckets {
-		trees[bh] = bt
-	}
+	maps.Copy(trees, loadedBuckets)
 	trees[rawTr.TreeHash] = memrepo.TreeObject{
 		TreeHash: rawTr.TreeHash,
 		Subtrees: rawTr.Subtrees,

@@ -119,25 +119,21 @@ func schedulePostBootSync(ctx, bgCtx context.Context, rt *runtimeBundle, isTxSet
 				obRep.Checked, obRep.Fulfilled, obRep.MarkedOverdue, obRep.RefundClaimable, obRep.StillOpen)
 		}
 	} else {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if obRep, oErr := market.ReconcileObligations(bgCtx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr == nil && obRep.Checked > 0 {
 				log.Printf("reconciled %d surviving commercial obligation(s): fulfilled=%d overdue=%d refundClaimable=%d open=%d",
 					obRep.Checked, obRep.Fulfilled, obRep.MarkedOverdue, obRep.RefundClaimable, obRep.StillOpen)
 			}
-		}()
+		})
 	}
 	if rt.mem.Chain().Network() != "memory" && rt.mem.Chain().BalanceSats() == 0 { //nolint:contextcheck // chain.Port.BalanceSats has no context parameter
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			syncCtx, syncCancel := context.WithTimeout(bgCtx, 8*time.Second)
 			defer syncCancel()
 			if rep, sErr := rt.mem.Chain().SyncFull(syncCtx); sErr == nil && (rep.AddedOutputs > 0 || rep.ProvedTxs > 0) {
 				log.Printf("synced %s wallet: +%d UTXO(s), %d proved (balance=%d sats)", rt.mem.Chain().Network(), rep.AddedOutputs, rep.ProvedTxs, rt.mem.Chain().BalanceSats()) //nolint:contextcheck // chain.Port.BalanceSats has no context parameter
 			}
-		}()
+		})
 	}
 }
 
@@ -164,7 +160,7 @@ func applyExtraDiscoveryHosts(rt *runtimeBundle, hostsFlag string) {
 		return
 	}
 	var extra []string
-	for _, h := range strings.Split(hostsFlag, ",") {
+	for h := range strings.SplitSeq(hostsFlag, ",") {
 		if h = strings.TrimSpace(h); h != "" {
 			extra = append(extra, h)
 		}
@@ -364,11 +360,9 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 	broker.Start(ctx)
 	defer registerServeDaemonInfo(st.rt, actualPort, actualURL, st.apiTok)()
 
-	st.postBootWG.Add(1)
-	go func() {
-		defer st.postBootWG.Done()
+	st.postBootWG.Go(func() {
 		runPostBootDiscovery(st.bgCtx, st.rt, broker)
-	}()
+	})
 
 	printServeBanner(st.rt, app, bannerArgs{ //nolint:contextcheck // printServeBanner calls non-ctx BalanceSats
 		actualURL: actualURL,

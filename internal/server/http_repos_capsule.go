@@ -114,8 +114,7 @@ func (a *App) handleRepoInspectCapsule(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, memrepo.MaxCapsuleDecodedBytes)
 		res, err := a.mem.InspectCapsuleStream(r.Context(), r.Body, targetRepo, cc.Principal, cc.DisallowBorg, nil)
 		if err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "capsule payload exceeds maximum allowed size"})
 				return
 			}
@@ -132,8 +131,7 @@ func (a *App) handleRepoInspectCapsule(w http.ResponseWriter, r *http.Request) {
 		TargetRepo    string `json:"targetRepo,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "capsule payload exceeds maximum allowed size"})
 			return
 		}
@@ -186,8 +184,7 @@ func (a *App) handleRepoImportCapsule(w http.ResponseWriter, r *http.Request) {
 		merge := r.URL.Query().Get("merge") != "0"
 		res, err := a.mem.ImportCapsuleStream(r.Context(), r.Body, targetRepo, targetBranch, merge, principalPtr, nil)
 		if err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "capsule payload exceeds maximum allowed size"})
 				return
 			}
@@ -207,8 +204,7 @@ func (a *App) handleRepoImportCapsule(w http.ResponseWriter, r *http.Request) {
 		MergeIntoMain *bool  `json:"mergeIntoMain,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "capsule payload exceeds maximum allowed size"})
 			return
 		}

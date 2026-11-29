@@ -136,8 +136,8 @@ func ComputeZKLeafInCircuit(
 
 // InclusionProof is a fixed-depth-20 Poseidon2 Merkle inclusion path.
 type InclusionProof struct {
-	Index    uint64                  `json:"index"`
-	Siblings [TreeDepth]fr.Element   `json:"-"`
+	Index    uint64                `json:"index"`
+	Siblings [TreeDepth]fr.Element `json:"-"`
 }
 
 // Tree is a sparse fixed-depth-20 BN254 Poseidon2 Merkle tree (only computes populated nodes).
@@ -162,10 +162,10 @@ func BuildTree(leaves []fr.Element) (*Tree, error) {
 		t.levels[0][uint64(i)] = lf
 	}
 	curCount := uint64(len(leaves))
-	for lvl := 0; lvl < TreeDepth; lvl++ {
+	for lvl := range TreeDepth {
 		nextCount := (curCount + 1) / 2
 		t.levels[lvl+1] = make(map[uint64]fr.Element, nextCount)
-		for idx := uint64(0); idx < nextCount; idx++ {
+		for idx := range nextCount {
 			left, okL := t.levels[lvl][2*idx]
 			if !okL {
 				left = zh[lvl]
@@ -197,7 +197,7 @@ func (t *Tree) Prove(index uint64) (*InclusionProof, error) {
 	var prf InclusionProof
 	prf.Index = index
 	pos := index
-	for lvl := 0; lvl < TreeDepth; lvl++ {
+	for lvl := range TreeDepth {
 		sibIdx := pos ^ 1
 		sib, ok := t.levels[lvl][sibIdx]
 		if !ok {
@@ -216,7 +216,7 @@ func VerifyInclusion(leaf, root fr.Element, batchSize uint64, proof *InclusionPr
 	}
 	cur := leaf
 	pos := proof.Index
-	for lvl := 0; lvl < TreeDepth; lvl++ {
+	for lvl := range TreeDepth {
 		if pos&1 == 0 {
 			cur = HashPair(cur, proof.Siblings[lvl])
 		} else {
@@ -246,7 +246,7 @@ func VerifyInclusionInCircuit(
 	bcmp.AssertIsLessEq(batchSize, MaxTreeLeaves)
 
 	cur := leaf
-	for lvl := 0; lvl < TreeDepth; lvl++ {
+	for lvl := range TreeDepth {
 		left := api.Select(idxBits[lvl], siblings[lvl], cur)
 		right := api.Select(idxBits[lvl], cur, siblings[lvl])
 		cur = HashPairInCircuit(perm, left, right)

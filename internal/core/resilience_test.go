@@ -1,8 +1,6 @@
 package core
 
 import (
-	"context"
-	"fmt"
 	"testing"
 	"time"
 )
@@ -25,17 +23,4 @@ func TestKeyBackoffEvictsOldestWithoutMassAmnesia(t *testing.T) {
 			t.Fatalf("expected active key %s cooldown to survive capacity eviction", hot)
 		}
 	}
-}
-
-func TestSleepContextCancel(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	start := time.Now()
-	if err := SleepContext(ctx, 5*time.Second); err == nil {
-		t.Fatal("expected canceled error")
-	}
-	if d := time.Since(start); d > 200*time.Millisecond {
-		t.Fatalf("SleepContext did not return promptly on cancel: %v", d)
-	}
-	_ = fmt.Sprint(NewExpBackoff(10*time.Millisecond, 100*time.Millisecond).NextBackOff())
 }

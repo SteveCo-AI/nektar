@@ -24,7 +24,8 @@ func (s stubGraphEval) Evaluate(ctx context.Context, req jev.Request) (*jev.Resp
 	return s.fn(ctx, req)
 }
 
-func f64p(v float64) *float64 { return &v }
+//go:fix inline
+func f64p(v float64) *float64 { return new(v) }
 
 const testCorpOntologyYAML = `
 version: 1
@@ -133,21 +134,21 @@ func corpExtractEval() jev.Evaluator {
 					answers["rel_"+pid] = jev.Answer{
 						Type:          jev.TypeChoice,
 						Choice:        "works_at",
-						Confidence:    f64p(0.93),
+						Confidence:    new(0.93),
 						Probabilities: jev.ProbabilityMap{"works_at": 0.93, "NONE": 0.07},
 					}
-					answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: f64p(0.95)}
+					answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: new(0.95)}
 				case sub == "Acme" && obj == "Zurich":
 					answers["rel_"+pid] = jev.Answer{
 						Type:          jev.TypeChoice,
 						Choice:        "headquartered_in",
-						Confidence:    f64p(0.91),
+						Confidence:    new(0.91),
 						Probabilities: jev.ProbabilityMap{"headquartered_in": 0.91, "NONE": 0.09},
 					}
-					answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: f64p(0.94)}
+					answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: new(0.94)}
 				default:
-					answers["rel_"+pid] = jev.Answer{Type: jev.TypeChoice, Choice: "NONE", Confidence: f64p(0.92)}
-					answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: f64p(0.05)}
+					answers["rel_"+pid] = jev.Answer{Type: jev.TypeChoice, Choice: "NONE", Confidence: new(0.92)}
+					answers["sup_"+pid] = jev.Answer{Type: jev.TypeNoul, Noul: new(0.05)}
 				}
 			}
 			return &jev.Response{Model: "kev-0.8b", Answers: answers}, nil
@@ -158,27 +159,27 @@ func corpExtractEval() jev.Evaluator {
 				return &jev.Response{
 					Model: "kev-0.8b",
 					Answers: map[string]jev.Answer{
-						"target_class": {Type: jev.TypeChoice, Choice: "Individual", Confidence: f64p(0.95), Probabilities: jev.ProbabilityMap{"Individual": 0.95, "NONE": 0.05}},
-						"match_kind":   {Type: jev.TypeChoice, Choice: jevgraph.PredEquivalentClass, Confidence: f64p(0.94)},
-						"is_valid":     {Type: jev.TypeNoul, Noul: f64p(0.96)},
+						"target_class": {Type: jev.TypeChoice, Choice: "Individual", Confidence: new(0.95), Probabilities: jev.ProbabilityMap{"Individual": 0.95, "NONE": 0.05}},
+						"match_kind":   {Type: jev.TypeChoice, Choice: jevgraph.PredEquivalentClass, Confidence: new(0.94)},
+						"is_valid":     {Type: jev.TypeNoul, Noul: new(0.96)},
 					},
 				}, nil
 			case "Organization":
 				return &jev.Response{
 					Model: "kev-0.8b",
 					Answers: map[string]jev.Answer{
-						"target_class": {Type: jev.TypeChoice, Choice: "Company", Confidence: f64p(0.93), Probabilities: jev.ProbabilityMap{"Company": 0.93, "NONE": 0.07}},
-						"match_kind":   {Type: jev.TypeChoice, Choice: jevgraph.PredEquivalentClass, Confidence: f64p(0.92)},
-						"is_valid":     {Type: jev.TypeNoul, Noul: f64p(0.95)},
+						"target_class": {Type: jev.TypeChoice, Choice: "Company", Confidence: new(0.93), Probabilities: jev.ProbabilityMap{"Company": 0.93, "NONE": 0.07}},
+						"match_kind":   {Type: jev.TypeChoice, Choice: jevgraph.PredEquivalentClass, Confidence: new(0.92)},
+						"is_valid":     {Type: jev.TypeNoul, Noul: new(0.95)},
 					},
 				}, nil
 			default:
 				return &jev.Response{
 					Model: "kev-0.8b",
 					Answers: map[string]jev.Answer{
-						"target_class": {Type: jev.TypeChoice, Choice: "NONE", Confidence: f64p(0.95)},
-						"match_kind":   {Type: jev.TypeChoice, Choice: jevgraph.PredCloseMatch, Confidence: f64p(0.95)},
-						"is_valid":     {Type: jev.TypeNoul, Noul: f64p(0.05)},
+						"target_class": {Type: jev.TypeChoice, Choice: "NONE", Confidence: new(0.95)},
+						"match_kind":   {Type: jev.TypeChoice, Choice: jevgraph.PredCloseMatch, Confidence: new(0.95)},
+						"is_valid":     {Type: jev.TypeNoul, Noul: new(0.05)},
 					},
 				}, nil
 			}
@@ -188,18 +189,18 @@ func corpExtractEval() jev.Evaluator {
 				return &jev.Response{
 					Model: "kev-0.8b",
 					Answers: map[string]jev.Answer{
-						"target_relation": {Type: jev.TypeChoice, Choice: "employed_by", Confidence: f64p(0.94), Probabilities: jev.ProbabilityMap{"employed_by": 0.94, "NONE": 0.06}},
-						"match_kind":      {Type: jev.TypeChoice, Choice: jevgraph.PredEquivalentProperty, Confidence: f64p(0.93)},
-						"is_valid":        {Type: jev.TypeNoul, Noul: f64p(0.96)},
+						"target_relation": {Type: jev.TypeChoice, Choice: "employed_by", Confidence: new(0.94), Probabilities: jev.ProbabilityMap{"employed_by": 0.94, "NONE": 0.06}},
+						"match_kind":      {Type: jev.TypeChoice, Choice: jevgraph.PredEquivalentProperty, Confidence: new(0.93)},
+						"is_valid":        {Type: jev.TypeNoul, Noul: new(0.96)},
 					},
 				}, nil
 			}
 			return &jev.Response{
 				Model: "kev-0.8b",
 				Answers: map[string]jev.Answer{
-					"target_relation": {Type: jev.TypeChoice, Choice: "NONE", Confidence: f64p(0.95)},
-					"match_kind":      {Type: jev.TypeChoice, Choice: jevgraph.PredCloseMatch, Confidence: f64p(0.95)},
-					"is_valid":        {Type: jev.TypeNoul, Noul: f64p(0.05)},
+					"target_relation": {Type: jev.TypeChoice, Choice: "NONE", Confidence: new(0.95)},
+					"match_kind":      {Type: jev.TypeChoice, Choice: jevgraph.PredCloseMatch, Confidence: new(0.95)},
+					"is_valid":        {Type: jev.TypeNoul, Noul: new(0.05)},
 				},
 			}, nil
 		}

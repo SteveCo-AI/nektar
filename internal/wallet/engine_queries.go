@@ -160,10 +160,7 @@ func (e *Engine) computeUnprovenDepthBounds(ctx context.Context) (maxDepth int, 
 	}
 
 	// Build parent-tx status lookup for fast bounded DFS.
-	maxCap := e.cfg.MaxUnprovenDepth + 4
-	if maxCap < 16 {
-		maxCap = 16
-	}
+	maxCap := max(e.cfg.MaxUnprovenDepth+4, 16)
 	memo := make(map[string]int, len(unproved)*2)
 	minDepth = -1
 	for _, id := range unproved {

@@ -14,7 +14,7 @@ Verifiable, encrypted agent memory & autonomous capsule market anchored on BSV �
 
 When answering a factual question that could come from memory:
 
-1. Call `recall` on the relevant shard(s) first (omit `shard` to search across all readable repos including `welcome`).
+1. Call `recall` on the relevant memory first (omit `memory` to search across all readable memories including `welcome`; pass `atCommit: "anchor/<N>"` for time-travel recall).
 2. Route the final answer through `groundedAnswer` — every claim must cite a verified fragment; whatever can't be grounded is stripped by the tool.
 3. Always end the answer with the receipt footer the tool returns:
 
@@ -27,9 +27,9 @@ When answering a factual question that could come from memory:
 
 ## 3. 1-Call Capsule Market & LightBSV Hub Discovery
 
-- **Buy a Capsule (`buyCapsule` / `nektar buy`):** Searches active Hubs, settles atomically over BRC-29 + BRC-369, SPV-verifies, and imports into your local Memory Repo. If `0` immediate offers match, it automatically posts a bounded 0%-CPU `StandingOrder` satoshi bounty on the Hub so sellers see live demand.
-- **Sell a Capsule (`sellCapsule` / `nektar sell -text "..."`):** Runs fail-closed PII/secret scrubbing, commits & anchors to a Memory Repo, auto-arms seller policy, broadcasts a signed `OfferAd` across active Hubs, and optionally exports a shareable `.nkt` capsule (`exportPath` / `-export`).
-- **Import a Shared `.nkt` Capsule (`importCapsule` / `nektar import <path-or-url.nkt>`):** Runs offline SPV + Rúnar covenant verification on local files or `https://` URLs, imports into your Memory Repo, and discovers the creator's LightBSV `<handle>@domain` & Hub.
+- **Buy a Capsule (`buyCapsule` / `nektar buy`):** Searches active Hubs, settles atomically over BRC-29 + BRC-369, SPV-verifies, and 3-way merges into your local Memory (quarantining safely on `fork/<tag>` if a local edit conflicts). If `0` immediate offers match, it automatically posts a bounded 0%-CPU `StandingOrder` satoshi bounty on the Hub so sellers see live demand.
+- **Sell a Capsule (`sellCapsule` / `nektar sell -text "..."`):** Runs fail-closed PII/secret scrubbing, commits & anchors to a Memory, auto-arms seller policy, broadcasts a signed `OfferAd` across active Hubs, and optionally exports a shareable `.nkt` capsule (`exportPath` / `-export`).
+- **Import a Shared `.nkt` Capsule (`importCapsule` / `nektar import <path-or-url.nkt>`):** Runs offline SPV + Rúnar covenant verification on local files or `https://` URLs, 3-way merges into your Memory, and discovers the creator's LightBSV `<handle>@domain` & Hub.
 - **Deploy & Discover Hubs (Zero Gossip, 1BSV / LightBSV Aligned):**
   - Deploy a zero-Docker native Hub in 1 command: `nektar hub up --auto-ip` (or `--domain hub.example.com` / `--tunnel`; add `--mainnet --confirm I_UNDERSTAND` on Mainnet). Auto-peers upstream with the Spine (`https://nektar.run/hub`), serves BRC-180 `/manifest.json` + `bfinger` handles (`nektar domain-docs`), and registers on `dir`.
   - Browse & opt-in to community Hubs: `nektar peers` and `nektar peers join <domain-or-url>` (or MCP `peers {joinHub: "<domain-or-url>"}`).
@@ -58,8 +58,8 @@ When answering a factual question that could come from memory:
 - `internal/discovery` — 3-tier LightBSV agent/hub discovery (`<handle>@nektar.run` BRC-169 + `bfinger`, `<handle>@yourdomain.com` BRC-180 `/manifest.json` + `bdns`, and zero-DNS `nektar://pub/<pubkey>@<host>`), TOFU handle pinning, quorum withholding detection, and remote CHIRP closure fetching
 - `internal/policy` — native AWS Cedar authorizer (`github.com/cedar-policy/cedar-go`) with fail-closed diagnostics, Aho-Corasick + Gitleaks PII/secret scrubber, canonical policy commitments, decision receipts, and bounded level-isolation verification
 - `internal/reasoning` — native Google Mangle stratified Datalog (`codeberg.org/TauCeti/mangle-go`), claim grounding (quote + ground-atom Mangle + overlap-checked quote-backed synthesis), bi-temporal AORG, `nektarr1.*` receipts, and §16 delegations
-- `internal/memrepo` — Git-compatible content-addressed Memory Repo objects (`CommitObject`, `TreeObject`, `BlobObject`), pure-Go `go-git/v5` projection/diff/blame/line-level diff3 merge, `.nkt` CHIRP Memory Capsule codec & offline SPV verifier, and `.git` workspace checkout
-- `internal/memory` — unified `NektarMemory` domain service (`Remember`, `Forget`, `AnchorShard`, `ReconcilePendingAnchors`, `Recall`, `Prove`, `EvaluateSellableFragment`, `GroundedAnswer`, `VerifyReceipt`, `OnRevision`, Memory Repo CRUD/merge/branch/tag/capsule export-import, CHIRP shard packs)
+- `internal/memrepo` — Git-compatible content-addressed Memory DAG objects (`CommitObject`, `TreeObject`, `BlobObject`), lazy pure-Go `go-git/v5` projection/diff/blame/line-level diff3 merge, `.nkt` CHIRP Memory Capsule codec & offline SPV verifier, and `.git` workspace checkout
+- `internal/memory` — unified `NektarMemory` domain service (`Remember`, `Forget`, `AnchorShard`, `ReconcilePendingAnchors`, `Recall`, `Prove`, `EvaluateSellableFragment`, `GroundedAnswer`, `VerifyReceipt`, `OnRevision`, Git-native Memory CRUD/merge/branch/tag/bisect/capsule export-import, CHIRP shard packs)
 - `internal/deals` & `internal/spendpolicy` — embedded pure-Go `cschleiden/go-workflows` SQLite WAL durable workflow runtime (`workflows.sqlite`, zero external sidecars) and tamper-evident operator spending policy engine
 - `internal/market` — deterministic bps offer ranking, operator spending policy + kill switch, embedded `go-workflows` sagas (`BuyerDealWorkflow`, `SellerDealWorkflow`, `StandingOrderWorkflow`, `EscrowGuardianWorkflow`) + single-flight coordinators, event-driven `bbox_wake` NAT relay, and atomic BRC-29 + BRC-369 knowledge trades
 - `internal/hub` — embedded LightBSV Go Overlay Hub (`go-overlay-services` + `overlay-engine` + `overlay-bridge/pkg/spv`) mounting dynamic BRC-223 topics + `tm_nektar_<net>_0..f`/`ls_nektar` alongside Lightweb's Go modules (`bfinger`, `bbox`, `blogs`, `borg`, `bsecret`, `bstore`), BRC-180 `/manifest.json`, GASP sync, native SSE `/events` push, and liquidity bounties
@@ -67,14 +67,18 @@ When answering a factual question that could come from memory:
 - `internal/dock` — zero-clobbering L0–L3 docking engine for Claude Code, Hermes Agent, OpenAI Codex CLI, OpenAI SDK/Responses, Antigravity, OpenClaw, Cursor, VS Code, Windsurf, Zed, Cline, Continue, OpenCode, Gemini CLI, Goose, and Claude Desktop
 - `internal/backup` — streamed `O(1 MiB)` 1 MiB chunked AES-256-GCM (`NKTBAK02`) + BRC-42 WAL-safe backups covering `nektar.sqlite`, `wallet/wallet.sqlite`, `workflows.sqlite`, `hub.sqlite`, `spend-guard.json`, `chirp/`, and `client-txs/`
 - `internal/autonomy` — SNTP clock-skew & spend-anomaly safety watchdog and autonomous runtime supervision
+- `internal/codeindex` — pure-Go Tree-sitter (`gotreesitter`) workspace watcher & AST symbol pinning into private `repo-*` shards
 - `internal/distill` — idle PII-scrubbing memory distillation and dynamic synthesis helpers
 - `internal/faststore` — pure-Go Pebble KV wrapper used by high-throughput scale benchmarks and fast-lane UTXO caching
+- `internal/ingest` — SingularGrit-compliant universal file/vault/codebase/URL ingestion with ~400-word structural chunking, 1:1 Git `TreeObject` paths, `--dry-run` blast guards, and Docked-AI `pendingRichFiles` handoff
 - `internal/jev` & `internal/jevgraph` — semantic offer/want matching, ontology alignment, and MPE knowledge-graph extraction
 - `internal/lattice` — cryptographic clearance lattice sealing and capability verification
 - `internal/nmu` — NMU-1 standardized unit pricing, grade classification, and authenticated feed framing
 - `internal/reputation` — 6D ontology-scoped reputation attestations and Personalized EigenTrust scoring
+- `internal/sandbox` — pure-Go `wazero` WebAssembly sandbox for isolated skill capsule execution & signed receipts
+- `internal/semantic` — pure-Go local hybrid semantic search (`go-potion` Model2Vec + pure-Go HNSW + Okapi BM25 + RRF + `kev-0.8b`/`rembed` Stage-2 reranking)
 - `internal/e2e` — multi-node end-to-end integration and sustained scale test suites
-- `cmd/nektar` — single static zero-CGO binary CLI (`up`, `stop`, `serve`, `mcp`, `hub`, `wallet`, `repo`, `remember`, `recall`, `anchor`, `verify`, `zk`, `buy`, `sell`, `import`, `want`, `peers`, `domain-docs`, `backup`, `doctor`, `status`, `check-mainnet`, `dock`, `version`) with OS advisory instance locking and zero external sidecar dependencies
+- `cmd/nektar` — single static zero-CGO binary CLI (`up`, `stop`, `serve`, `mcp`, `hub`, `wallet`, `memories`, `switch`, `commit`, `log`, `show`, `diff`, `blame`, `tree`, `branch`, `merge`, `tag`, `revert`, `cherry-pick`, `bisect`, `rm`, `forget`, `checkout`, `export`, `import`, `recall`, `anchor`, `verify`, `zk`, `buy`, `sell`, `want`, `peers`, `domain-docs`, `backup`, `doctor`, `status`, `check-mainnet`, `dock`, `version`) with OS advisory instance locking and zero external sidecar dependencies
 
 ## Key Custody (`NEKTAR_WALLET`)
 

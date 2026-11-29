@@ -223,7 +223,7 @@ type planeGETParams struct {
 }
 
 func (n *Node) openPlaneGETWithTopup(ctx context.Context, client *http.Client, p planeGETParams) (*http.Response, error) {
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := range 2 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.rawURL, nil)
 		if err != nil {
 			return nil, err

@@ -162,7 +162,7 @@ func TestPersonalizedEigenTrust_100SybilSockpuppetsZeroWeight(t *testing.T) {
 	})
 
 	// 100 sockpuppets rate each other 10,000 bps AND try to smear honestB with 0 bps!
-	for i := 0; i < len(sybils); i++ {
+	for i := range sybils {
 		next := (i + 1) % len(sybils)
 		next2 := (i + 2) % len(sybils)
 		for _, target := range []string{sybils[next].pub, sybils[next2].pub} {

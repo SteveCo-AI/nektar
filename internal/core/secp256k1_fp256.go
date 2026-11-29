@@ -460,7 +460,7 @@ func scalarBaseMultComb(k *dsecp.ModNScalar) fpJacPoint {
 		if !R.Z.isZero() {
 			R.double()
 		}
-		for s := uint(0); s < 4; s++ {
+		for s := range uint(4) {
 			sh := s*8 + c
 			m := ((u0 >> sh) & 1) |
 				(((u1 >> sh) & 1) << 1) |
@@ -618,12 +618,12 @@ func buildFPCombTable(pub *dsecp.PublicKey) *fpCombTable {
 	var bases [4][8]dsecp.JacobianPoint
 	var cur dsecp.JacobianPoint
 	pub.AsJacobian(&cur)
-	for idx := 0; idx < 32; idx++ {
+	for idx := range 32 {
 		r := idx >> 2
 		s := idx & 3
 		bases[s][r] = cur
 		if idx < 31 {
-			for k := 0; k < 8; k++ {
+			for range 8 {
 				dsecp.DoubleNonConst(&cur, &cur)
 			}
 		}
@@ -631,7 +631,7 @@ func buildFPCombTable(pub *dsecp.PublicKey) *fpCombTable {
 
 	const total = 4 * 255
 	var jacs [total]dsecp.JacobianPoint
-	for s := 0; s < 4; s++ {
+	for s := range 4 {
 		off := s * 255
 		for mask := 1; mask < 256; mask++ {
 			lowBit := bits.TrailingZeros8(uint8(mask))
@@ -648,7 +648,7 @@ func buildFPCombTable(pub *dsecp.PublicKey) *fpCombTable {
 	var prods [total]dsecp.FieldVal
 	var acc dsecp.FieldVal
 	acc.SetInt(1)
-	for idx := 0; idx < total; idx++ {
+	for idx := range total {
 		acc.Mul(&jacs[idx].Z)
 		prods[idx] = acc
 	}
@@ -715,7 +715,7 @@ func verifyInterleavedComb(qTbl *fpCombTable, u1, u2, r *dsecp.ModNScalar) bool 
 		if !R.Z.isZero() {
 			R.double()
 		}
-		for s := uint(0); s < 4; s++ {
+		for s := range uint(4) {
 			sh := s*8 + c
 			m1 := ((a0 >> sh) & 1) |
 				(((a1 >> sh) & 1) << 1) |

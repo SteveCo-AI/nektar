@@ -209,7 +209,7 @@ func FastSignWithPriv(priv *dsecp.PrivateKey, digest32 []byte) ([]byte, error) {
 	}
 
 	copy(hashIn[64:79], "nektar:ecdsa-k:")
-	for ctr := byte(0); ctr < 16; ctr++ {
+	for ctr := range byte(16) {
 		hashIn[79] = ctr
 		kBuf := sha256.Sum256(hashIn[:])
 		var k dsecp.ModNScalar

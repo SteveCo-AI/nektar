@@ -205,7 +205,7 @@ func TestLoadOrCreateStableKeySerializedAndFailClosedOnCorrupt(t *testing.T) {
 	results := make([][]byte, workers)
 	var wg sync.WaitGroup
 	wg.Add(workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		idx := i
 		go func() {
 			defer wg.Done()

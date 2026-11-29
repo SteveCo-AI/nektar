@@ -3,6 +3,7 @@ package semantic
 import (
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sort"
 )
 
@@ -71,10 +72,7 @@ func (g *hnswGraph) randomLevel() int {
 	if u < 1e-12 {
 		u = 1e-12
 	}
-	lvl := int(math.Floor(-math.Log(u) * hnswLevelMult))
-	if lvl > hnswMaxLayerCap {
-		lvl = hnswMaxLayerCap
-	}
+	lvl := min(int(math.Floor(-math.Log(u)*hnswLevelMult)), hnswMaxLayerCap)
 	return lvl
 }
 
@@ -135,10 +133,8 @@ func (g *hnswGraph) insert(seq int64, vec []float32) {
 
 func (g *hnswGraph) linkNeighbor(nb, target int32, layer, maxDeg int) {
 	friends := g.nodes[nb].friends[layer]
-	for _, existing := range friends {
-		if existing == target {
-			return
-		}
+	if slices.Contains(friends, target) {
+		return
 	}
 	friends = append(friends, target)
 	if len(friends) <= maxDeg {

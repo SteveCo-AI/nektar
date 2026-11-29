@@ -97,7 +97,7 @@ func TestLiveGoWorkflowsReplaySignalsCustodyAndCadence(t *testing.T) {
 	}
 	// Poll briefly for async sends to finish processing.
 	var txSt *TxState
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, gErr := rc.GetTxState(ctx, txid); gErr == nil && st.Status == "mined" && st.BlockHeight == 901234 {
 			txSt = st
 			break
@@ -123,7 +123,7 @@ func TestLiveGoWorkflowsReplaySignalsCustodyAndCadence(t *testing.T) {
 		t.Fatalf("TriggerAnchorCadence #2 (dedup): %v", err)
 	}
 	var cadSt *AnchorCadenceState
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if st, gErr := rc.GetAnchorCadenceStatus(ctx, "cadence"); gErr == nil && st.AnchorRuns >= 1 && st.LastTxID != "" {
 			cadSt = st
 			break
@@ -135,7 +135,7 @@ func TestLiveGoWorkflowsReplaySignalsCustodyAndCadence(t *testing.T) {
 	}
 	// Confirm AnchorCadence emitted internal Tx/emit broadcast!
 	var ancTx *TxState
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		if st, gErr := rc.GetTxState(ctx, cadSt.LastTxID); gErr == nil && st.Status == "broadcast" {
 			ancTx = st
 			break
@@ -147,17 +147,17 @@ func TestLiveGoWorkflowsReplaySignalsCustodyAndCadence(t *testing.T) {
 	}
 
 	// 5. R2/R3/R4/R5/R11/R13/F10 LIVE REPLAY DRILL:
-	//    BuyerDeal with domain policy requiring operator approval -> REAL Restate Awakeable ->
-	//    sleep >2.5s past 2s inactivity timeout (REAL journal suspension + replay -> ZERO RT0016!) ->
-	//    ResolveAwakeable resumes exact wantID -> Custody/global reserve -> ClaimSignal -> BRC-369 verify -> Tainted=true commit!
-	// Restrict buyer policy to domain "other" so domain "ops" triggers REAL Awakeable escalation!
+	//    BuyerDeal with domain policy requiring operator approval -> durable approval signal ->
+	//    sleep across poll boundary (journal suspension + replay) ->
+	//    ResolveApproval resumes exact wantID -> Custody/global reserve -> ClaimSignal -> BRC-369 verify -> Tainted=true commit!
+	// Restrict buyer policy to domain "other" so domain "ops" triggers approval escalation!
 	if _, err := spendpolicy.ApprovePolicyPreset(buyerMem.DB(), buyerEng.Policy(), "buyer", []string{"other"}, "test"); err != nil {
 		t.Fatal(err)
 	}
 	// Seller prepares a real BRC-369 keyed offer for Buyer!
 	rem, err := sellerMem.Remember(ctx, memory.RememberInput{
 		Shard:      "intel",
-		Text:       "Restate v1.8.1 replay drill passed with zero RT0016!",
+		Text:       "Durable workflow replay drill passed!",
 		AutoAnchor: true,
 	})
 	if err != nil {
@@ -195,9 +195,9 @@ func TestLiveGoWorkflowsReplaySignalsCustodyAndCadence(t *testing.T) {
 		t.Fatalf("StartBuyerDealAsync: %v", err)
 	}
 
-	// Wait for workflow to suspend on its REAL Restate Awakeable in SQLite approvals!
+	// Wait for workflow to suspend on its approval signal in SQLite approvals!
 	var awakeableID string
-	for i := 0; i < 60; i++ {
+	for range 60 {
 		if apprs, _ := buyerMem.DB().ListPendingApprovals(); len(apprs) > 0 && apprs[0].DealID == wantID && apprs[0].AwakeableID != "" {
 			awakeableID = apprs[0].AwakeableID
 			break
@@ -211,12 +211,12 @@ func TestLiveGoWorkflowsReplaySignalsCustodyAndCadence(t *testing.T) {
 	// Brief pause before approval resolution to exercise durable journal replay across worker polls.
 	time.Sleep(150 * time.Millisecond)
 
-	if err := rc.ResolveAwakeable(ctx, awakeableID, ApprovalDecision{Approved: true, DecidedBy: "operator-drill"}); err != nil {
-		t.Fatalf("ResolveAwakeable: %v", err)
+	if err := rc.ResolveApproval(ctx, awakeableID, ApprovalDecision{Approved: true, DecidedBy: "operator-drill"}); err != nil {
+		t.Fatalf("ResolveApproval: %v", err)
 	}
 
 	// Wait for replayed BuyerDeal to reach active post-approval state, then deliver BRC-369 key!
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if st, sErr := rc.BuyerDealStatus(ctx, wantID); sErr == nil && (st.Status == "offered" || st.Status == "paid_awaiting_reveal") {
 			break
 		}
@@ -235,7 +235,7 @@ func TestLiveGoWorkflowsReplaySignalsCustodyAndCadence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AttachBuyerDeal after replay: %v", err)
 	}
-	if finalBuyer.Status != "settled" || finalBuyer.DeliveredTxt != "Restate v1.8.1 replay drill passed with zero RT0016!" {
+	if finalBuyer.Status != "settled" || finalBuyer.DeliveredTxt != "Durable workflow replay drill passed!" {
 		t.Fatalf("unexpected settled BuyerDeal: %+v", finalBuyer)
 	}
 	// F10: Purchased fragment MUST be persisted with Tainted=true!
@@ -262,7 +262,7 @@ func TestLiveGoWorkflowsReplaySignalsCustodyAndCadence(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("StartSellerDealAsync: %v", err)
 	}
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, sErr := rc.SellerDealStatus(ctx, sellerOfferID); sErr == nil && st.Status == "offered" {
 			break
 		}
@@ -272,7 +272,7 @@ func TestLiveGoWorkflowsReplaySignalsCustodyAndCadence(t *testing.T) {
 		t.Fatalf("DeliverSellerPayment (unconfirmed): %v", err)
 	}
 	sawPending := false
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if st, sErr := rc.SellerDealStatus(ctx, sellerOfferID); sErr == nil && st.Status == "payment_pending" {
 			sawPending = true
 			break

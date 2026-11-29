@@ -232,8 +232,8 @@ func isNDJSONSpendLog(trimmed []byte) bool {
 		DayKey *string `json:"dayKey"`
 	}
 	firstLine := trimmed
-	if nl := bytes.IndexByte(trimmed, '\n'); nl >= 0 {
-		firstLine = bytes.TrimSpace(trimmed[:nl])
+	if before, _, ok := bytes.Cut(trimmed, []byte{'\n'}); ok {
+		firstLine = bytes.TrimSpace(before)
 	}
 	return json.Unmarshal(firstLine, &probe) == nil && probe.Op != ""
 }
@@ -279,7 +279,7 @@ func (g *SpendGuard) loadLegacySnapshot(trimmed []byte) {
 }
 
 func (g *SpendGuard) loadNDJSON(trimmed []byte) {
-	for _, raw := range bytes.Split(trimmed, []byte{'\n'}) {
+	for raw := range bytes.SplitSeq(trimmed, []byte{'\n'}) {
 		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
 			continue
@@ -608,10 +608,7 @@ func (g *SpendGuard) checkLocked(now time.Time, feeSats, spendSats uint64) (uint
 	if feeSats > g.maxFeePerTx {
 		return 0, fmt.Errorf("%w: tx fee %d sats exceeds per-tx cap %d sats", ErrFeeCapExceeded, feeSats, g.maxFeePerTx)
 	}
-	totalSpend := spendSats
-	if totalSpend < feeSats {
-		totalSpend = feeSats
-	}
+	totalSpend := max(spendSats, feeSats)
 	if g.spentToday > g.maxSpendDay ||
 		g.reservedToday > g.maxSpendDay-g.spentToday ||
 		totalSpend > g.maxSpendDay-g.spentToday-g.reservedToday {
@@ -635,7 +632,7 @@ func (g *SpendGuard) paceMinIntervalLocked(now *time.Time) {
 	if !g.usesWallClock || g.minInterval <= 0 || g.minInterval > 250*time.Millisecond {
 		return
 	}
-	for attempt := 0; attempt < 4; attempt++ {
+	for range 4 {
 		lastActivity := g.effectiveLastBroadcastLocked()
 		if lastActivity.IsZero() {
 			return
@@ -733,10 +730,7 @@ func (g *SpendGuard) CommitReservation(resID, txid string, actualFee, actualSpen
 			return nil
 		}
 	}
-	totalSpend := actualSpend
-	if totalSpend < actualFee {
-		totalSpend = actualFee
-	}
+	totalSpend := max(actualSpend, actualFee)
 	g.spentToday = addSaturatingUint64(g.spentToday, totalSpend)
 	g.lastBroadcast = now
 	g.txCount++

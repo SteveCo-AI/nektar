@@ -135,7 +135,7 @@ func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	var topics []string
 	if hdr := r.Header.Get("X-Topics"); hdr != "" {
 		if err := json.Unmarshal([]byte(hdr), &topics); err != nil {
-			for _, t := range strings.Split(hdr, ",") {
+			for t := range strings.SplitSeq(hdr, ",") {
 				if t = strings.TrimSpace(t); t != "" {
 					topics = append(topics, t)
 				}
@@ -332,9 +332,7 @@ func (n *Node) relayOfficeBboxToPlaneAndSpines(ctx context.Context, msg BboxMess
 	}
 	msgCopy := append([]byte(nil), rawMsg...)
 	parentCtx := context.WithoutCancel(ctx)
-	n.wg.Add(1)
-	go func() {
-		defer n.wg.Done()
+	n.wg.Go(func() {
 		for _, sp := range spines {
 			uCtx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 			uReq, rErr := http.NewRequestWithContext(uCtx, http.MethodPost, strings.TrimRight(sp, "/")+"/bbox/send", bytes.NewReader(msgCopy))
@@ -347,7 +345,7 @@ func (n *Node) relayOfficeBboxToPlaneAndSpines(ctx context.Context, msg BboxMess
 			}
 			cancel()
 		}
-	}()
+	})
 }
 
 func (n *Node) handleBboxSend(w http.ResponseWriter, r *http.Request) {

@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,11 +19,8 @@ func percentile(durs []time.Duration, pct float64) time.Duration {
 		return 0
 	}
 	cp := append([]time.Duration(nil), durs...)
-	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
-	idx := int(float64(len(cp)-1) * pct)
-	if idx < 0 {
-		idx = 0
-	}
+	slices.Sort(cp)
+	idx := max(int(float64(len(cp)-1)*pct), 0)
 	if idx >= len(cp) {
 		idx = len(cp) - 1
 	}
@@ -87,7 +84,7 @@ func TestPerfMixedReadWriteLoad(t *testing.T) {
 
 	stopReaders := make(chan struct{})
 	var readerWG sync.WaitGroup
-	for r := 0; r < readers; r++ {
+	for r := range readers {
 		readerWG.Add(1)
 		go func(rid int) {
 			defer readerWG.Done()
@@ -144,15 +141,13 @@ func TestPerfMixedReadWriteLoad(t *testing.T) {
 
 	start := time.Now()
 	var writeWG sync.WaitGroup
-	for w := 0; w < writers; w++ {
-		writeWG.Add(1)
-		go func() {
-			defer writeWG.Done()
-			for i := 0; i < txsPerWrite; i++ {
+	for range writers {
+		writeWG.Go(func() {
+			for range txsPerWrite {
 				var err error
 				var res *SendResult
 				t0 := time.Now()
-				for retry := 0; retry < 5; retry++ {
+				for range 5 {
 					res, err = eng.Send(ctx, SendArgs{
 						ToAddress:   destAddr,
 						Satoshis:    sendEach,
@@ -175,7 +170,7 @@ func TestPerfMixedReadWriteLoad(t *testing.T) {
 					writeLatMu.Unlock()
 				}
 			}
-		}()
+		})
 	}
 	writeWG.Wait()
 	elapsed := time.Since(start)
@@ -185,7 +180,7 @@ func TestPerfMixedReadWriteLoad(t *testing.T) {
 	// Post-load isolated micro-measurements on a 500+ tx database!
 	const probeN = 20
 	var postBal, postUTXO, postAct []time.Duration
-	for i := 0; i < probeN; i++ {
+	for range probeN {
 		t0 := time.Now()
 		_, _ = eng.Balance(ctx)
 		postBal = append(postBal, time.Since(t0))

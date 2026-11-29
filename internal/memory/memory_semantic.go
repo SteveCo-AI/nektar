@@ -69,13 +69,13 @@ type semanticRuntime struct {
 	index      semantic.VectorIndex
 	rerankMode string
 
-	mu            sync.RWMutex
-	embedder      semantic.Embedder
-	reranker      *semantic.KevReranker
-	rembedRerank  *semantic.RembedReranker
-	customRerank  semantic.Reranker
-	downloading   bool
-	lastErr       string
+	mu           sync.RWMutex
+	embedder     semantic.Embedder
+	reranker     *semantic.KevReranker
+	rembedRerank *semantic.RembedReranker
+	customRerank semantic.Reranker
+	downloading  bool
+	lastErr      string
 
 	pokeCh    chan struct{}
 	idleMu    sync.Mutex
@@ -357,9 +357,7 @@ func (sr *semanticRuntime) initModel2Vec(ctx context.Context) error {
 	sr.mu.Lock()
 	sr.downloading = true
 	sr.mu.Unlock()
-	sr.wg.Add(1)
-	go func() {
-		defer sr.wg.Done()
+	sr.wg.Go(func() {
 		if _, err := semantic.EnsureModelDownloaded(sr.ctx, modelsDir, sr.cfg.ModelName, nil); err != nil {
 			if sr.ctx.Err() == nil {
 				log.Printf("semantic: lazy Model2Vec download (%s) skipped/failed (keyword recall remains active): %v", sr.cfg.ModelName, err)
@@ -380,7 +378,7 @@ func (sr *semanticRuntime) initModel2Vec(ctx context.Context) error {
 		}
 		log.Printf("semantic: Model2Vec %s loaded (dim=%d, pure-Go SIMD)", emb.ModelID(), emb.Dim())
 		sr.setEmbedder(emb)
-	}()
+	})
 	return nil
 }
 
@@ -389,14 +387,12 @@ func (sr *semanticRuntime) startWorker() {
 	if bus := sr.svc.EventBus(); bus != nil {
 		sub = bus.Subscribe([]string{"shard:*"}, 256)
 	}
-	sr.wg.Add(1)
-	go func() {
-		defer sr.wg.Done()
+	sr.wg.Go(func() {
 		if sub != nil {
 			defer sub.Close()
 		}
 		sr.runLoop(sub)
-	}()
+	})
 	sr.poke()
 }
 
@@ -485,9 +481,7 @@ func (sr *semanticRuntime) initRembedReranker(_ context.Context) {
 	if !sr.cfg.AutoDownload {
 		return
 	}
-	sr.wg.Add(1)
-	go func() {
-		defer sr.wg.Done()
+	sr.wg.Go(func() {
 		dir, err := semantic.EnsureRerankModelDownloaded(sr.ctx, modelsDir, modelName, nil)
 		if err != nil {
 			if sr.ctx.Err() == nil {
@@ -504,7 +498,7 @@ func (sr *semanticRuntime) initRembedReranker(_ context.Context) {
 		sr.mu.Lock()
 		sr.rembedRerank = rr
 		sr.mu.Unlock()
-	}()
+	})
 }
 
 func (sr *semanticRuntime) poke() {
@@ -868,10 +862,7 @@ func (s *Service) SemanticScoreBP(ctx context.Context, shards []string, maxLevel
 		if h.Score < MinSemanticScore {
 			continue
 		}
-		bp := int(h.Score * 10000)
-		if bp > 10000 {
-			bp = 10000
-		}
+		bp := min(int(h.Score*10000), 10000)
 		out[semantic.VectorKey{Shard: h.Shard, Seq: h.Seq}] = bp
 	}
 	return out

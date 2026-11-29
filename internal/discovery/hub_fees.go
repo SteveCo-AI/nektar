@@ -213,10 +213,7 @@ func (s *Service) TopUpHubEgressCredits(ctx context.Context, hubURL string, minT
 	if err != nil {
 		return 0, err
 	}
-	amount := minTopupSats
-	if terms.Egress.MinTopupSats > amount {
-		amount = terms.Egress.MinTopupSats
-	}
+	amount := max(terms.Egress.MinTopupSats, minTopupSats)
 	if amount == 0 {
 		amount = 20
 	}

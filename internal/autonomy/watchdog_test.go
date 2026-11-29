@@ -138,7 +138,7 @@ func TestWatchdogSpendBreakerSlashBurstAndPeerIsolation(t *testing.T) {
 	})
 
 	// 1. 3 consecutive autonomous spend failures open the spend circuit breaker.
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		_ = w.ExecuteAutonomousSpend(func() error { return errors.New("broadcast failed") })
 	}
 	if err := w.AllowAutonomousSpend(); !errors.Is(err, ErrSpendBreakerOpen) {
@@ -165,7 +165,7 @@ func TestWatchdogSpendBreakerSlashBurstAndPeerIsolation(t *testing.T) {
 	}
 
 	// 4. Per-peer isolation isolates bad seller without affecting healthy seller.
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		_ = w.ExecutePeerQuery("02badpeer", func() error { return errors.New("invalid proof") })
 	}
 	if err := w.AllowPeerQuery("02badpeer"); !errors.Is(err, ErrPeerBreakerOpen) {

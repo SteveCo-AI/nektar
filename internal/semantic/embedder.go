@@ -233,10 +233,7 @@ func NormalizeL2(vec []float32) []float32 {
 
 // DotProduct computes the inner product of two equal-length vectors using a 4-wide unrolled loop.
 func DotProduct(a, b []float32) float32 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
+	n := min(len(b), len(a))
 	var s0, s1, s2, s3 float32
 	i := 0
 	for ; i+3 < n; i += 4 {

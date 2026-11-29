@@ -41,7 +41,7 @@ func TestConcurrentAnchorShardSingleTxAndPendingRecovery(t *testing.T) {
 	ctx := context.Background()
 	svc, db := newHardeningService(t)
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, err := svc.Remember(ctx, RememberInput{
 			Shard: "ops",
 			Text:  "concurrent anchor fact " + string(rune('A'+i)),
@@ -53,7 +53,7 @@ func TestConcurrentAnchorShardSingleTxAndPendingRecovery(t *testing.T) {
 	var nonNil atomic.Int32
 	var wg sync.WaitGroup
 	wg.Add(5)
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		go func() {
 			defer wg.Done()
 			b, err := svc.AnchorShard(ctx, "ops")
@@ -278,7 +278,7 @@ func TestProtectedKeySerializationFailClosedAndHookDrain(t *testing.T) {
 	keys := make([]string, workers)
 	var wg sync.WaitGroup
 	wg.Add(workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		idx := i
 		go func() {
 			defer wg.Done()

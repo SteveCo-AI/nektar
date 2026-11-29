@@ -257,7 +257,7 @@ func TestRCA4_ReceiptChainIntegrityAndRotateCrashRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if _, err := svc.GroundedAnswer(ctx, GroundedAnswerInput{
 			Claims: []reasoning.Claim{{Text: "sky is blue", Cites: []reasoning.FragmentRef{{Shard: "facts", Seq: r1.Seq}}}},
 		}); err != nil {

@@ -115,7 +115,7 @@
 <section class="vault">
   <div class="vault-head">
     <div class="vh-left">
-      <span class="vh-title">Memory Repos</span>
+      <span class="vh-title">Memories</span>
       <span class="vh-cnt">{rows.length}</span>
       {#if activeTopicMeta}
         <button class="filter-chip" onclick={onClearTopic} title="Clear repo filter">
@@ -183,7 +183,7 @@
         {/if}
       </div>
       <div class="rl-acts">
-        <button class="rl-link" onclick={() => onInspectRepo(activeRepoSummary.repo)}>Open repo →</button>
+        <button class="rl-link" onclick={() => onInspectRepo(activeRepoSummary.repo)}>Open memory →</button>
       </div>
     </div>
   {/if}
@@ -193,7 +193,7 @@
       <input
         bind:this={addInputEl}
         bind:value={noteText}
-        placeholder={attachFile ? `Commit message for ${attachFile.name}…` : 'Commit a fact, rule, or note to your Memory Repo…'}
+        placeholder={attachFile ? `Commit message for ${attachFile.name}…` : 'Commit a fact, rule, or note to your Memory…'}
         disabled={busy}
         onkeydown={(e) => {
           if (e.key === 'Enter' && !e.shiftKey) {

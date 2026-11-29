@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -285,9 +286,7 @@ func (a *App) writeBRC105Challenge(w http.ResponseWriter, price uint64, extraCha
 		"destination": addr,
 		"identityKey": idPub,
 	}
-	for k, v := range extraChallenge {
-		body[k] = v
-	}
+	maps.Copy(body, extraChallenge)
 	writeJSON(w, http.StatusPaymentRequired, body)
 }
 

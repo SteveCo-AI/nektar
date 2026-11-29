@@ -104,8 +104,8 @@ func classifyTopicWithPeers(ctx context.Context, matcher Matcher, localScorer lo
 	if norm == "" && strings.TrimSpace(hint) == "" {
 		norm = "general"
 	}
-	if strings.HasPrefix(norm, ClusterPrefix) {
-		slug := strings.TrimPrefix(norm, ClusterPrefix)
+	if after, ok := strings.CutPrefix(norm, ClusterPrefix); ok {
+		slug := after
 		if spec, ok := clusterBySlug[slug]; ok {
 			m := TopicMembership{Cluster: spec.Slug, ClusterTag: ClusterPrefix + spec.Slug, Label: spec.Label, Confidence: 1.0}
 			return TopicClusterResult{
@@ -295,13 +295,6 @@ func normalizePeerTopicList(exclude string, peerTopics []string) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-// ExpandDomainsWithClusters normalizes user domains and appends their soft multi-cluster
-// tags (up to top 2 non-general clusters with confidence >= 0.20) so related topics
-// converge on shared overlay lanes without strict 1-parent hierarchy.
-func ExpandDomainsWithClusters(ctx context.Context, matcher Matcher, domains []string, hint string) []string {
-	return ExpandDomainsWithCorrelations(ctx, matcher, domains, hint, nil)
 }
 
 // ExpandDomainsWithCorrelations expands user domains with BOTH soft multi-cluster tags

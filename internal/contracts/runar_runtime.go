@@ -95,7 +95,7 @@ func LoadFullArtifact(name string) (*FullArtifact, error) {
 	}
 	fullArtifactMu.RUnlock()
 
-	raw, err := artifactsFS.ReadFile("artifacts/" + name + ".json")
+	raw, err := readEmbeddedArtifactBytes(name)
 	if err != nil {
 		return nil, fmt.Errorf("contracts: load full artifact %s: %w", name, err)
 	}

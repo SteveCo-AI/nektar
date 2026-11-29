@@ -17,11 +17,11 @@ import (
 type compactAEADCircuit struct {
 	KeyLo        frontend.Variable
 	KeyHi        frontend.Variable
-	NonceFr      frontend.Variable                    `gnark:",public"`
-	ByteLen      frontend.Variable                    `gnark:",public"`
+	NonceFr      frontend.Variable `gnark:",public"`
+	ByteLen      frontend.Variable `gnark:",public"`
 	PlainElems   [CompactMaxElems]frontend.Variable
-	CipherCommit frontend.Variable                    `gnark:",public"`
-	Tag          frontend.Variable                    `gnark:",public"`
+	CipherCommit frontend.Variable `gnark:",public"`
+	Tag          frontend.Variable `gnark:",public"`
 }
 
 func (c *compactAEADCircuit) Define(api frontend.API) error {
@@ -82,7 +82,7 @@ func TestCompactAEADRoundTripAndCircuitParity(t *testing.T) {
 		CipherCommit: ct.Commit,
 		Tag:          ct.Tag,
 	}
-	for i := 0; i < CompactMaxElems; i++ {
+	for i := range CompactMaxElems {
 		w.PlainElems[i] = plainElems[i]
 	}
 	assert.ProverSucceeded(&circuit, w, test.WithCurves(ecc.BN254))

@@ -1,6 +1,8 @@
 package contracts
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"embed"
 	"encoding/binary"
@@ -8,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -15,8 +18,24 @@ import (
 	"github.com/kryptokrates/nektar/internal/core"
 )
 
-//go:embed artifacts/*.json
+//go:embed artifacts/*.json artifacts/*.json.gz
 var artifactsFS embed.FS
+
+func readEmbeddedArtifactBytes(name string) ([]byte, error) {
+	if raw, err := artifactsFS.ReadFile("artifacts/" + name + ".json"); err == nil {
+		return raw, nil
+	}
+	gzRaw, err := artifactsFS.ReadFile("artifacts/" + name + ".json.gz")
+	if err != nil {
+		return nil, err
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(gzRaw))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	return io.ReadAll(zr)
+}
 
 // Artifact represents a compiled Rúnar Bitcoin Script covenant artifact.
 type Artifact struct {
@@ -80,7 +99,7 @@ func LoadArtifact(name string) (*Artifact, error) {
 	}
 	artifactMu.RUnlock()
 
-	raw, err := artifactsFS.ReadFile("artifacts/" + name + ".json")
+	raw, err := readEmbeddedArtifactBytes(name)
 	if err != nil {
 		return nil, fmt.Errorf("contracts: load %s: %w", name, err)
 	}
@@ -110,6 +129,8 @@ func ListArtifacts() []string {
 		"DisclosureSale",
 		"NektarAgentVault",
 		"NektarCheckpointBond",
+		"ClaimVerdict",
+		"NektarGrothClaim",
 	}
 }
 

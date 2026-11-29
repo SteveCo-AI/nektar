@@ -217,13 +217,8 @@ func (m *Manager) Start(ctx context.Context) {
 	m.cancel = cancel
 	m.startMu.Unlock()
 
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
-		delay := m.cfg.StartupDelay
-		if delay < 0 {
-			delay = 0
-		}
+	m.wg.Go(func() {
+		delay := max(m.cfg.StartupDelay, 0)
 		if delay > 0 {
 			timer := time.NewTimer(delay)
 			select {
@@ -245,7 +240,7 @@ func (m *Manager) Start(ctx context.Context) {
 				_, _ = m.BackupNow(runCtx)
 			}
 		}
-	}()
+	})
 }
 
 // Stop cancels the scheduled backup loop and waits for any active snapshot to finish cleanly.
@@ -584,12 +579,10 @@ func writeEncryptedArchiveFile(
 	}
 
 	wrapRes, err := wallet.Encrypt(ctx, sdkwallet.EncryptArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID:   backupProtocol,
-			KeyID:        backupKeyID,
-			Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf},
-		},
-		Plaintext: dek,
+		ProtocolID:   backupProtocol,
+		KeyID:        backupKeyID,
+		Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf},
+		Plaintext:    dek,
 	}, chain.Originator)
 	if err != nil || wrapRes == nil || len(wrapRes.Ciphertext) == 0 {
 		return 0, "", fmt.Errorf("backup: wallet BRC-42 wrap DEK: %w", err)
@@ -946,12 +939,10 @@ func unwrapBackupAEAD(ctx context.Context, wallet sdkwallet.Interface, hdr *Enve
 		return nil, nil, errors.New("backup: invalid AES-GCM nonce")
 	}
 	unwrapRes, err := wallet.Decrypt(ctx, sdkwallet.DecryptArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID:   backupProtocol,
-			KeyID:        backupKeyID,
-			Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf},
-		},
-		Ciphertext: wrappedDEK,
+		ProtocolID:   backupProtocol,
+		KeyID:        backupKeyID,
+		Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf},
+		Ciphertext:   wrappedDEK,
 	}, chain.Originator)
 	if err != nil || unwrapRes == nil || len(unwrapRes.Plaintext) != 32 {
 		return nil, nil, fmt.Errorf("backup: wallet BRC-42 unwrap DEK failed (wrong wallet identity?): %w", err)

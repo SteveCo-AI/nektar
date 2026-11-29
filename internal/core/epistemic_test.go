@@ -164,7 +164,7 @@ func TestMMRInclusionAndConsistency(t *testing.T) {
 	}
 	roots := make([][]byte, 0, 129)
 	roots = append(roots, Zero32Bytes()) // size 0 unused
-	for i := 0; i < 128; i++ {
+	for i := range 128 {
 		leaf := DSHA256([]byte{byte(i), byte(i >> 8), 0x42})
 		idx, err := mmr.Append(leaf)
 		if err != nil || idx != uint64(i) {

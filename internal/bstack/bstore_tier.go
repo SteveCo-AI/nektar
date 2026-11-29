@@ -143,10 +143,7 @@ func computeSegmentProofRoot(data []byte) [32]byte {
 	}
 	h := sha256.New()
 	for off := 0; off < len(data); off += storerec.SegmentSize {
-		end := off + storerec.SegmentSize
-		if end > len(data) {
-			end = len(data)
-		}
+		end := min(off+storerec.SegmentSize, len(data))
 		seg := sha256.Sum256(data[off:end])
 		h.Write(seg[:])
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -227,7 +228,7 @@ func (b *Broker) runStateFlusher(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-cursorTick.C:
-			b.flushDirtyCursors() //nolint:contextcheck // external non-ctx dependency
+			b.flushDirtyCursors()    //nolint:contextcheck // external non-ctx dependency
 			b.flushDirtyReputation() //nolint:contextcheck // external non-ctx dependency
 		case <-b.repWakeCh:
 			select {
@@ -320,9 +321,7 @@ func EvaluateTrustForOntology(
 		trustCacheMu.RLock()
 		if hit, ok := trustEvalCache[cacheKey]; ok && hit.epoch == curEpoch && now.Before(hit.expiresAt) {
 			vecsCopy := make(map[string]reputation.Vector6D, len(hit.vecs))
-			for k, v := range hit.vecs {
-				vecsCopy[k] = v
-			}
+			maps.Copy(vecsCopy, hit.vecs)
 			evalCopy := hit.eval
 			trustCacheMu.RUnlock()
 			return evalCopy, vecsCopy, nil
@@ -372,9 +371,7 @@ func EvaluateTrustForOntology(
 	}
 	if canCache && eval != nil {
 		vecsSnap := make(map[string]reputation.Vector6D, len(vecs))
-		for k, v := range vecs {
-			vecsSnap[k] = v
-		}
+		maps.Copy(vecsSnap, vecs)
 		trustCacheMu.Lock()
 		if len(trustEvalCache) >= 512 {
 			clear(trustEvalCache)

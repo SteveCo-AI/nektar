@@ -177,35 +177,29 @@ func TestDialDesktopWalletHTTPJSONRoundTrip(t *testing.T) {
 	}
 
 	pub, err := cli.GetPublicKey(ctx, sdkwallet.GetPublicKeyArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID:   sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar fund"},
-			KeyID:        "nektar-fund",
-			Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf},
-		},
+		ProtocolID:   sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar fund"},
+		KeyID:        "nektar-fund",
+		Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf},
 	}, "nektar")
 	if err != nil || pub == nil || pub.PublicKey == nil {
 		t.Fatalf("GetPublicKey derived: pub=%+v err=%v", pub, err)
 	}
 
 	enc, err := cli.Encrypt(ctx, sdkwallet.EncryptArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID:   sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar storage"},
-			KeyID:        "k1",
-			Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf},
-		},
-		Plaintext: []byte("hello bsv desktop"),
+		ProtocolID:   sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar storage"},
+		KeyID:        "k1",
+		Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf},
+		Plaintext:    []byte("hello bsv desktop"),
 	}, "nektar")
 	if err != nil || len(enc.Ciphertext) == 0 {
 		t.Fatalf("Encrypt: %+v err=%v", enc, err)
 	}
 
 	dec, err := cli.Decrypt(ctx, sdkwallet.DecryptArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID:   sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar storage"},
-			KeyID:        "k1",
-			Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf},
-		},
-		Ciphertext: enc.Ciphertext,
+		ProtocolID:   sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar storage"},
+		KeyID:        "k1",
+		Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf},
+		Ciphertext:   enc.Ciphertext,
 	}, "nektar")
 	if err != nil || string(dec.Plaintext) != "hello bsv desktop" {
 		t.Fatalf("Decrypt: %+v err=%v", dec, err)

@@ -121,13 +121,13 @@ func TestRestateClientConcurrencyAndLivenessCheck(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 10; i++ {
+		for range 10 {
 			app.SetWorkflowClient(rc, "embedded://workflows.sqlite")
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 5; i++ {
+		for range 5 {
 			_ = app.BuildDashboardState(ctx, "http://127.0.0.1:18420")
 		}
 	}()

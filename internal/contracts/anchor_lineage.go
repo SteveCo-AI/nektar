@@ -91,7 +91,7 @@ func resolveAnchorParentTx(in0 *transaction.TransactionInput, prevID *chainhash.
 func walkAnchorRotateLineage(prevTx, nextTx *transaction.Transaction, prevID, nextID *chainhash.Hash, nextBeef *transaction.Beef) error {
 	cur := nextTx
 	visited := make(map[string]bool, maxAnchorRotateHops)
-	for hop := 0; hop < maxAnchorRotateHops; hop++ {
+	for range maxAnchorRotateHops {
 		curID := cur.TxID().String()
 		if visited[curID] {
 			return errors.New("contracts: cycle detected in anchor UTXO lineage")

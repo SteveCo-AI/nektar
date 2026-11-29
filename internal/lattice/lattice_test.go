@@ -156,6 +156,41 @@ func TestCLKANoUpwardOrLateralTraversal(t *testing.T) {
 	if err != nil || !bytes.Equal(ptCheck, []byte("level-0-general-secret")) {
 		t.Fatalf("opened clearance decrypt failed: %q err=%v", ptCheck, err)
 	}
+
+	// 6. Manifest integrity verification in OpenWithClearance: tampering Manifest MUST fail with ErrManifestTampered!
+	tamperedMan := *manifest
+	tamperedMan.Domains = append([]string(nil), manifest.Domains...)
+	tamperedMan.Domains = append(tamperedMan.Domains, "injected-domain")
+	if _, err := OpenWithClearance(envL3Compliance, clr, &tamperedMan); !errors.Is(err, ErrManifestTampered) {
+		t.Fatalf("expected ErrManifestTampered on mutated manifest domains, got %v", err)
+	}
+	rehashedTampered := tamperedMan
+	rehashedTampered.ManifestHash, _ = ComputeManifestHash(rehashedTampered)
+	if _, err := OpenWithClearance(envL3Compliance, clr, &rehashedTampered); !errors.Is(err, ErrManifestTampered) {
+		t.Fatalf("expected ErrManifestTampered when manifest mismatches clr.ManifestHash, got %v", err)
+	}
+
+	// 7. PolicyHash cryptographic binding + OpenFragmentForPrincipalDomains domain isolation!
+	var polCID [32]byte
+	copy(polCID[:], core.SHA256([]byte("policy-bound-secret")))
+	polHash := hex.EncodeToString(core.SHA256([]byte("permit(principal, action, resource);")))
+	envPol, polK, err := mgr.SealFragmentWithPolicy(ctx, "vault", 2, "general", polHash, polCID, []byte("policy-bound-secret"))
+	if err != nil {
+		t.Fatalf("SealFragmentWithPolicy: %v", err)
+	}
+	core.Zero32Array(&polK)
+	gotPolPt, err := mgr.OpenFragmentForPrincipalDomains(ctx, envPol, 3, []string{"compliance"})
+	if err != nil || string(gotPolPt) != "policy-bound-secret" {
+		t.Fatalf("OpenFragmentForPrincipalDomains downward failed: pt=%q err=%v", gotPolPt, err)
+	}
+	if _, err := mgr.OpenFragmentForPrincipalDomains(ctx, envPol, 3, []string{"legal"}); !errors.Is(err, ErrDomainAccess) {
+		t.Fatalf("expected ErrDomainAccess from non-dominating sibling domain legal, got %v", err)
+	}
+	tamperedPolEnv := *envPol
+	tamperedPolEnv.PolicyHash = hex.EncodeToString(core.SHA256([]byte("forbid(principal, action, resource);")))
+	if _, err := mgr.OpenFragmentForPrincipalDomains(ctx, &tamperedPolEnv, 3, []string{"compliance"}); err == nil {
+		t.Fatal("CRITICAL: tampered PolicyHash decrypted policy-bound CLKA fragment!")
+	}
 }
 
 type testKeyOpener struct {

@@ -702,6 +702,20 @@ func verifyCapsuleFragmentsAndBatches(cap *MemoryCapsule, rep *CapsuleVerifyRepo
 	fragsByBatch := make(map[int64]map[int]string)
 	for _, f := range cap.Fragments {
 		if f.Forgotten {
+			if len(f.Data) > 0 || len(f.Ciphertext) > 0 || len(f.KeyedMeta) > 0 {
+				rep.OK = false
+				rep.Reason = fmt.Sprintf("forgotten fragment seq=%d retains unredacted payload bytes", f.Seq)
+				return
+			}
+			lHex := strings.ToLower(strings.TrimSpace(f.Leaf))
+			if b, dErr := hex.DecodeString(lHex); dErr != nil || len(b) != 32 {
+				rep.OK = false
+				rep.Reason = fmt.Sprintf("forgotten fragment seq=%d has invalid 32-byte leaf digest", f.Seq)
+				return
+			}
+			if !indexFragmentInBatch(f, lHex, anchorByN, fragsByBatch, rep) {
+				return
+			}
 			continue
 		}
 		wantLeaf, ok := verifyFragmentCommitment(f, rep)

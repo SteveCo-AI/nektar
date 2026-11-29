@@ -74,16 +74,17 @@ type Manifest struct {
 // SealedEnvelope is a BRC-369 keyed content envelope sealed under a CLKA (level, domain, epoch, hdp) node key.
 // Compatible with DisclosureSale paid atomic reveals via KeyCommitment == keyed.Commitment(k).
 type SealedEnvelope struct {
-	Scheme        string `json:"scheme"`        // "clka-brc369-v1"
+	Scheme        string `json:"scheme"`               // "clka-brc369-v1"
 	Shard         string `json:"shard"`
 	Epoch         uint64 `json:"epoch"`
 	Level         int    `json:"level"`
 	Domain        string `json:"domain"`
-	ContentID     string `json:"contentId"`     // 32-byte hex HDP
-	KeyCommitment string `json:"keyCommitment"` // 32-byte hex BRC-369 keyed.Commitment(k)
-	Salt          string `json:"salt"`          // 4-byte hex BRC-369 segment salt
-	Ciphertext    string `json:"ciphertext"`    // hex BRC-369 sealed segment
-	NodeWrap      string `json:"nodeWrap"`      // hex content key wrapped to derived node key
+	PolicyHash    string `json:"policyHash,omitempty"` // optional committed Cedar policy hash bound into node key
+	ContentID     string `json:"contentId"`            // 32-byte hex HDP
+	KeyCommitment string `json:"keyCommitment"`        // 32-byte hex BRC-369 keyed.Commitment(k)
+	Salt          string `json:"salt"`                 // 4-byte hex BRC-369 segment salt
+	Ciphertext    string `json:"ciphertext"`           // hex BRC-369 sealed segment
+	NodeWrap      string `json:"nodeWrap"`             // hex content key wrapped to derived node key
 }
 
 // Clearance holds the exact cryptographic frontier keys provisioned to a principal for a shard epoch:
@@ -275,24 +276,29 @@ func ComputeManifestHash(m Manifest) (string, error) {
 }
 
 type fragmentNodeKeyInput struct {
-	levelKey  [32]byte
-	domainKey [32]byte
-	shard     string
-	epoch     uint64
-	level     int
-	domain    string
-	contentID [32]byte
+	levelKey   [32]byte
+	domainKey  [32]byte
+	shard      string
+	epoch      uint64
+	level      int
+	domain     string
+	policyHash string
+	contentID  [32]byte
 }
 
-// deriveFragmentNodeKey binds level key + domain secret + canonical CBOR fragment context (shard, epoch, level, domain, hdp).
+// deriveFragmentNodeKey binds level key + domain secret + canonical CBOR fragment context (shard, epoch, level, domain, optional policyHash, hdp).
 func deriveFragmentNodeKey(in fragmentNodeKeyInput) ([32]byte, error) {
 	var out [32]byte
-	ctxCBOR, err := core.EncodeCBOR(cbor.Map{
+	entries := cbor.Map{
 		{Key: uint64(0), Val: in.shard},
 		{Key: uint64(1), Val: in.epoch},
 		{Key: uint64(2), Val: uint64(in.level)},
 		{Key: uint64(3), Val: normDomain(in.domain)},
-	})
+	}
+	if ph := strings.ToLower(strings.TrimSpace(in.policyHash)); ph != "" {
+		entries = append(entries, cbor.Entry{Key: uint64(4), Val: ph})
+	}
+	ctxCBOR, err := core.EncodeCBOR(entries)
 	if err != nil {
 		return out, err
 	}
@@ -313,18 +319,28 @@ func deriveFragmentNodeKey(in fragmentNodeKeyInput) ([32]byte, error) {
 //
 //nolint:revive // exported signature
 func SealWithKeys(shard string, epoch uint64, level int, domain string, contentID [32]byte, levelKey, domainKey [32]byte, plaintext []byte) (*SealedEnvelope, [32]byte, error) {
+	return SealWithKeysAndPolicy(shard, epoch, level, domain, "", contentID, levelKey, domainKey, plaintext)
+}
+
+// SealWithKeysAndPolicy encrypts plaintext under a fresh BRC-369 content scalar k wrapped to the CLKA node key,
+// optionally binding policyHash cryptographically into the derived node key.
+//
+//nolint:revive // exported signature
+func SealWithKeysAndPolicy(shard string, epoch uint64, level int, domain, policyHash string, contentID [32]byte, levelKey, domainKey [32]byte, plaintext []byte) (*SealedEnvelope, [32]byte, error) {
 	if err := clampLevel(level); err != nil {
 		return nil, [32]byte{}, err
 	}
 	dom := normDomain(domain)
+	ph := strings.ToLower(strings.TrimSpace(policyHash))
 	nodeKey, err := deriveFragmentNodeKey(fragmentNodeKeyInput{
-		levelKey:  levelKey,
-		domainKey: domainKey,
-		shard:     shard,
-		epoch:     epoch,
-		level:     level,
-		domain:    dom,
-		contentID: contentID,
+		levelKey:   levelKey,
+		domainKey:  domainKey,
+		shard:      shard,
+		epoch:      epoch,
+		level:      level,
+		domain:     dom,
+		policyHash: ph,
+		contentID:  contentID,
 	})
 	if err != nil {
 		return nil, [32]byte{}, err
@@ -357,6 +373,7 @@ func SealWithKeys(shard string, epoch uint64, level int, domain string, contentI
 		Epoch:         epoch,
 		Level:         level,
 		Domain:        dom,
+		PolicyHash:    ph,
 		ContentID:     hex.EncodeToString(contentID[:]),
 		KeyCommitment: hex.EncodeToString(commit[:]),
 		Salt:          hex.EncodeToString(salt[:]),
@@ -380,6 +397,21 @@ func OpenWithClearance(env *SealedEnvelope, clr *Clearance, manifest *Manifest) 
 	}
 	if env.Level > clr.MaxLevel {
 		return nil, fmt.Errorf("%w: fragment level %d > clearance maxLevel %d", ErrUpwardTraversal, env.Level, clr.MaxLevel)
+	}
+	if manifest != nil {
+		if manifest.Shard != env.Shard || manifest.Epoch != env.Epoch {
+			return nil, ErrManifestTampered
+		}
+		gotHash, mErr := ComputeManifestHash(*manifest)
+		if mErr != nil {
+			return nil, ErrManifestTampered
+		}
+		if manifest.ManifestHash != "" && !strings.EqualFold(manifest.ManifestHash, gotHash) {
+			return nil, ErrManifestTampered
+		}
+		if clr.ManifestHash != "" && !strings.EqualFold(clr.ManifestHash, gotHash) {
+			return nil, ErrManifestTampered
+		}
 	}
 	lkBytes, err := hex.DecodeString(strings.TrimSpace(clr.LevelKeyHex))
 	if err != nil || len(lkBytes) != 32 {
@@ -432,13 +464,14 @@ func openWithNodeKeys(env *SealedEnvelope, levelKey, domainKey [32]byte) ([]byte
 	copy(salt[:], saltBytes)
 
 	nodeKey, err := deriveFragmentNodeKey(fragmentNodeKeyInput{
-		levelKey:  levelKey,
-		domainKey: domainKey,
-		shard:     env.Shard,
-		epoch:     env.Epoch,
-		level:     env.Level,
-		domain:    env.Domain,
-		contentID: cid,
+		levelKey:   levelKey,
+		domainKey:  domainKey,
+		shard:      env.Shard,
+		epoch:      env.Epoch,
+		level:      env.Level,
+		domain:     env.Domain,
+		policyHash: env.PolicyHash,
+		contentID:  cid,
 	})
 	if err != nil {
 		return nil, err
@@ -856,6 +889,11 @@ func (m *Manager) BuildManifest(ctx context.Context, shard string, epoch uint64)
 
 // SealFragment encrypts plaintext for (shard, level, domain, contentID) under the shard's current CLKA epoch.
 func (m *Manager) SealFragment(ctx context.Context, shard string, level int, domain string, contentID [32]byte, plaintext []byte) (*SealedEnvelope, [32]byte, error) {
+	return m.SealFragmentWithPolicy(ctx, shard, level, domain, "", contentID, plaintext)
+}
+
+// SealFragmentWithPolicy encrypts plaintext for (shard, level, domain, policyHash, contentID) under the shard's current CLKA epoch.
+func (m *Manager) SealFragmentWithPolicy(ctx context.Context, shard string, level int, domain, policyHash string, contentID [32]byte, plaintext []byte) (*SealedEnvelope, [32]byte, error) {
 	if err := clampLevel(level); err != nil {
 		return nil, [32]byte{}, err
 	}
@@ -864,7 +902,7 @@ func (m *Manager) SealFragment(ctx context.Context, shard string, level int, dom
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
-	return SealWithKeys(shard, epoch, level, domain, contentID, lvlKey, domKey, plaintext)
+	return SealWithKeysAndPolicy(shard, epoch, level, domain, policyHash, contentID, lvlKey, domKey, plaintext)
 }
 
 // OpenFragmentForPrincipal decrypts env strictly after deriving ONLY the key allowed by principalLevel
@@ -912,6 +950,68 @@ func (m *Manager) OpenFragmentForPrincipal(ctx context.Context, env *SealedEnvel
 	defer core.Zero32Array(&domKey)
 
 	return openWithNodeKeys(env, fragKey, domKey)
+}
+
+// OpenFragmentForPrincipalDomains decrypts env strictly after provisioning ONLY the frontier keys
+// for (principalLevel, principalDomains) at env.Epoch and verifying downward domain reachability
+// through the CBOR-committed Manifest.
+func (m *Manager) OpenFragmentForPrincipalDomains(ctx context.Context, env *SealedEnvelope, principalLevel int, principalDomains []string) ([]byte, error) {
+	if env == nil {
+		return nil, errors.New("lattice: nil envelope")
+	}
+	if principalLevel > MaxLevel {
+		principalLevel = MaxLevel
+	}
+	if principalLevel < 0 {
+		return nil, fmt.Errorf("%w: got %d", ErrInvalidLevel, principalLevel)
+	}
+	if principalLevel < env.Level {
+		return nil, fmt.Errorf("%w: principal level %d < fragment level %d", ErrUpwardTraversal, principalLevel, env.Level)
+	}
+	root, err := m.rootFn(ctx, env.Shard, env.Epoch)
+	if err != nil {
+		return nil, err
+	}
+	defer core.Zero32Array(&root)
+
+	topKey, err := deriveTopLevelKey(root, env.Shard, env.Epoch)
+	if err != nil {
+		return nil, err
+	}
+	defer core.Zero32Array(&topKey)
+
+	lvlKey, err := DeriveLevelKey(topKey, MaxLevel, principalLevel, env.Shard, env.Epoch)
+	if err != nil {
+		return nil, err
+	}
+	defer core.Zero32Array(&lvlKey)
+
+	if len(principalDomains) == 0 {
+		principalDomains = []string{DefaultDomain}
+	}
+	domKeys := make(map[string]string, len(principalDomains))
+	for _, d := range principalDomains {
+		nd := normDomain(d)
+		sk, dErr := deriveDomainSecret(root, env.Shard, env.Epoch, nd)
+		if dErr != nil {
+			return nil, dErr
+		}
+		domKeys[nd] = hex.EncodeToString(sk[:])
+		core.Zero32Array(&sk)
+	}
+	man, err := m.BuildManifest(ctx, env.Shard, env.Epoch)
+	if err != nil {
+		return nil, err
+	}
+	clr := &Clearance{
+		Shard:        env.Shard,
+		Epoch:        env.Epoch,
+		MaxLevel:     principalLevel,
+		LevelKeyHex:  hex.EncodeToString(lvlKey[:]),
+		DomainKeys:   domKeys,
+		ManifestHash: man.ManifestHash,
+	}
+	return OpenWithClearance(env, clr, man)
 }
 
 // ProvisionClearance derives ONLY the frontier keys (K_{maxLevel}, {S_d for d in domains})

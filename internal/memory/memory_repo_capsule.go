@@ -150,6 +150,21 @@ func (s *Service) filterCapsuleActiveFragments(
 	activeFrags := make([]store.FragmentRecord, 0, len(frags))
 	for _, f := range frags {
 		if f.Forgotten {
+			if f.BatchN >= 0 && (sinceCommit == "" || commitSeqSet[f.Seq] || commitHashSet[f.CommitHash]) {
+				activeFrags = append(activeFrags, store.FragmentRecord{
+					Shard:      f.Shard,
+					Seq:        f.Seq,
+					HDP:        f.HDP,
+					Leaf:       f.Leaf,
+					PrevLeaf:   f.PrevLeaf,
+					ChainHash:  f.ChainHash,
+					CommitHash: f.CommitHash,
+					BatchN:     f.BatchN,
+					LeafIndex:  f.LeafIndex,
+					AnchorTxID: f.AnchorTxID,
+					Forgotten:  true,
+				})
+			}
 			continue
 		}
 		if sinceCommit != "" && !commitSeqSet[f.Seq] && !commitHashSet[f.CommitHash] {
@@ -395,23 +410,34 @@ func (s *Service) buildSingleFragmentCapsule(ctx context.Context, shard string, 
 		frag.Public = true
 	}
 
-	relPath := frag.Path
-	if relPath == "" {
-		relPath = fmt.Sprintf("facts/%04d.md", frag.Seq)
+	frags := s.collectSingleCapsuleLineage(ctx, shard, frag, principal)
+	blobs := make(map[string]memrepo.BlobObject, len(frags))
+	treeEntries := make([]memrepo.TreeEntry, 0, len(frags))
+	usedPaths := make(map[string]bool, len(frags))
+	// Process newest-first for path assignment so head frag claims its primary relPath cleanly.
+	for i := len(frags) - 1; i >= 0; i-- {
+		cur := frags[i]
+		relPath := cur.Path
+		if relPath == "" || usedPaths[relPath] {
+			relPath = fmt.Sprintf("facts/%04d.md", cur.Seq)
+		}
+		usedPaths[relPath] = true
+		bObj, bErr := s.buildFragmentBlob(fragmentBlobSpec{
+			relPath:       relPath,
+			mediaType:     cur.MediaType,
+			data:          cur.Data,
+			chirpURL:      cur.ChirpURL,
+			contentSHAHex: cur.ContentSHA256,
+			level:         cur.Level,
+			class:         cur.Class,
+		})
+		if bErr != nil {
+			return nil, fmt.Errorf("memory: build fragment capsule blob (%s#%d): %w", shard, cur.Seq, bErr)
+		}
+		blobs[bObj.BlobHash] = *bObj
+		treeEntries = append(treeEntries, treeEntryFromBlob(bObj))
 	}
-	blob, err := s.buildFragmentBlob(fragmentBlobSpec{
-		relPath:       relPath,
-		mediaType:     frag.MediaType,
-		data:          frag.Data,
-		chirpURL:      frag.ChirpURL,
-		contentSHAHex: frag.ContentSHA256,
-		level:         frag.Level,
-		class:         frag.Class,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("memory: build fragment capsule blob: %w", err)
-	}
-	tr, err := memrepo.BuildTree([]memrepo.TreeEntry{treeEntryFromBlob(blob)})
+	tr, err := memrepo.BuildTree(treeEntries)
 	if err != nil {
 		return nil, fmt.Errorf("memory: build fragment capsule tree: %w", err)
 	}
@@ -446,18 +472,23 @@ func (s *Service) buildSingleFragmentCapsule(ctx context.Context, shard string, 
 		return nil, fmt.Errorf("memory: sign fragment capsule commit: %w", err)
 	}
 
+	maxBatchN := frag.BatchN
+	for _, f := range frags {
+		if f.BatchN > maxBatchN {
+			maxBatchN = f.BatchN
+		}
+	}
 	var anchors []store.BatchAnchor
 	allAnchors, _ := s.db.ListAnchors(shard)
-	if frag.BatchN >= 0 {
+	if maxBatchN >= 0 {
 		for _, a := range allAnchors {
-			if a.N <= frag.BatchN {
+			if a.N <= maxBatchN {
 				anchors = append(anchors, a)
 			}
 		}
 	}
 	genPub, genID, _ := s.resolveRepoGenesis(ctx, shard, allAnchors)
 	transitions, baseStateQ := s.findSingleFragmentTransition(shard, frag.TransitionHash)
-	frags := []store.FragmentRecord{frag}
 	commits := []memrepo.CommitObject{c}
 	return &memrepo.MemoryCapsule{
 		Format:         memrepo.CapsuleFormatVersion,
@@ -473,12 +504,87 @@ func (s *Service) buildSingleFragmentCapsule(ctx context.Context, shard string, 
 		ExportedAt:     time.Now().Unix(),
 		Commits:        commits,
 		Trees:          map[string]memrepo.TreeObject{tr.TreeHash: *tr},
-		Blobs:          map[string]memrepo.BlobObject{blob.BlobHash: *blob},
+		Blobs:          blobs,
 		Transitions:    transitions,
 		Anchors:        anchors,
 		Fragments:      frags,
 		BatchProofs:    s.buildCapsuleBatchProofs(shard, anchors, frags, commits),
 	}, nil
+}
+
+func (s *Service) collectSingleCapsuleLineage(ctx context.Context, shard string, head store.FragmentRecord, principal policy.Principal) []store.FragmentRecord {
+	s.mu.RLock()
+	polText := s.policyText
+	s.mu.RUnlock()
+
+	bySeq := map[int64]store.FragmentRecord{head.Seq: head}
+	queue := []store.FragmentRecord{head}
+	for len(queue) > 0 && len(bySeq) < 64 {
+		cur := queue[0]
+		queue = queue[1:]
+		var parentSeqs []int64
+		if cur.Supersedes > 0 {
+			parentSeqs = append(parentSeqs, cur.Supersedes)
+		}
+		if len(cur.Provenance) > 0 {
+			if prov, pErr := core.ParseProvenance(cur.Provenance); pErr == nil {
+				for _, e := range prov.Refines {
+					if (e.TargetShard == "" || e.TargetShard == shard) && e.TargetSeq > 0 {
+						parentSeqs = append(parentSeqs, e.TargetSeq)
+					}
+				}
+			}
+		}
+		for _, pSeq := range parentSeqs {
+			if _, seen := bySeq[pSeq]; seen {
+				continue
+			}
+			pf, err := s.db.GetFragment(shard, pSeq)
+			if err != nil || pf.Forgotten || pf.BorgGroup != "" {
+				continue
+			}
+			dec, aErr := policy.Authorize(polText, principal, "read", policy.Resource{
+				Type:  "Fragment",
+				ID:    fmt.Sprintf("%s#%d", pf.Shard, pf.Seq),
+				Level: int64(pf.Level),
+				Shard: pf.Shard,
+				Class: pf.Class,
+			})
+			if aErr != nil || !dec.Allow {
+				continue
+			}
+			if pf.LatticeEpoch > 0 && len(pf.Data) == 0 {
+				pt, ok := s.openFragmentPlaintext(ctx, pf, openPlaintextOpts{
+					principal:    principal,
+					callerPub:    s.port.IdentityPubHex(),
+					disallowBorg: true,
+				})
+				if !ok {
+					continue
+				}
+				pf.Data = pt
+				pf.KeyedMeta = nil
+				pf.LatticeEpoch = 0
+				pf.Public = true
+			}
+			bySeq[pSeq] = pf
+			queue = append(queue, pf)
+		}
+	}
+	seqs := make([]int64, 0, len(bySeq))
+	for sq := range bySeq {
+		seqs = append(seqs, sq)
+	}
+	for i := 1; i < len(seqs); i++ {
+		for j := i; j > 0 && seqs[j] < seqs[j-1]; j-- {
+			seqs[j], seqs[j-1] = seqs[j-1], seqs[j]
+		}
+	}
+	out := make([]store.FragmentRecord, len(seqs))
+	for i, sq := range seqs {
+		out[i] = bySeq[sq]
+	}
+	return out
 }
 
 // ExportFragmentCapsuleStream builds and streams a compact, self-verifying .nkt sub-capsule for a single
@@ -921,6 +1027,9 @@ func persistCapsuleFragmentsAndCommitsTx(
 	localSeqByCommit := make(map[string]int64, len(capObj.Fragments))
 	localSeqByOriginSeq := make(map[int64]int64, len(capObj.Fragments))
 	for _, f := range capObj.Fragments {
+		if f.Forgotten && isForeignImport {
+			continue
+		}
 		origSeq := f.Seq
 		f.Shard = targetRepo
 		f.Tainted = true
@@ -939,7 +1048,7 @@ func persistCapsuleFragmentsAndCommitsTx(
 		if origSeq > 0 {
 			localSeqByOriginSeq[origSeq] = storedF.Seq
 		}
-		if !dedup {
+		if !dedup && !f.Forgotten {
 			importedFrags++
 			importedSeqs = append(importedSeqs, storedF.Seq)
 		}

@@ -55,7 +55,16 @@ func TestGear2NektarGrothClaimAndBuyGatedChronicleVM(t *testing.T) {
 	rcptHash := sha256.Sum256([]byte("nektar:gear2:test-receipt"))
 	qID := sha256.Sum256([]byte("nektar:gear2:test-query"))
 
-	leaf0 := poseidon2.HashTagToFr("gear2-anchored-leaf-0")
+	payloadHash0 := poseidon2.HashTagToFr("gear2-anchored-leaf-0")
+	leaf0 := poseidon2.ComputeZKLeaf(poseidon2.LeafMeta{
+		PayloadHash: payloadHash0,
+		SHALeaf:     rcptHash,
+		UnitCount:   4,
+		Grade:       3,
+		Level:       0,
+		Distilled:   true,
+		CreatedAt:   1760000000,
+	})
 	leaf1 := poseidon2.HashTagToFr("gear2-anchored-leaf-1")
 	tree, err := poseidon2.BuildTree([]fr.Element{leaf0, leaf1})
 	if err != nil {
@@ -86,7 +95,16 @@ func TestGear2NektarGrothClaimAndBuyGatedChronicleVM(t *testing.T) {
 		QueryIdLo:     qLo,
 		QueryIdHi:     qHi,
 		SellerPkhFr:   pkhFr,
-		ZKLeaf:        leaf0,
+		PayloadHash:   payloadHash0,
+		OntLo:         0,
+		OntHi:         0,
+		EdgesLo:       0,
+		EdgesHi:       0,
+		UnitCount:     4,
+		Grade:         3,
+		Level:         0,
+		Distilled:     1,
+		CreatedAt:     1760000000,
 		Index:         0,
 	}
 	for i := range 32 {

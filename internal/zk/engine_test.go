@@ -143,7 +143,7 @@ func TestEngineBlindSaleAndCachingAndMainnetGuards(t *testing.T) {
 	}
 
 	// 3. Gear 2 OnChainVerdict Groth16 prove + verify + Rúnar VK export.
-	rcptHash := sha256.Sum256([]byte("rcpt-g2"))
+	rcptHash := meta.SHALeaf
 	qID := sha256.Sum256([]byte("q-g2"))
 	sellerPKH := make([]byte, 20)
 	_, _ = rand.Read(sellerPKH)
@@ -151,6 +151,8 @@ func TestEngineBlindSaleAndCachingAndMainnetGuards(t *testing.T) {
 	hwLo, hwHi, _ := poseidon2.Bytes32ToLimbs(hWrapped[:])
 	rLo, rHi, _ := poseidon2.Bytes32ToLimbs(rcptHash[:])
 	qLo, qHi, _ := poseidon2.Bytes32ToLimbs(qID[:])
+	ontLo, ontHi, _ := poseidon2.Bytes32ToLimbs(meta.OntologyID[:])
+	edgLo, edgHi, _ := poseidon2.Bytes32ToLimbs(meta.EdgesRoot[:])
 	pkhFr, _ := poseidon2.Bytes20ToFr(sellerPKH)
 	g2W := &circuits.OnChainVerdictCircuit{
 		StatementHash: stmtHash,
@@ -163,7 +165,16 @@ func TestEngineBlindSaleAndCachingAndMainnetGuards(t *testing.T) {
 		QueryIdLo:     qLo,
 		QueryIdHi:     qHi,
 		SellerPkhFr:   pkhFr,
-		ZKLeaf:        zkLeaf,
+		PayloadHash:   meta.PayloadHash,
+		OntLo:         ontLo,
+		OntHi:         ontHi,
+		EdgesLo:       edgLo,
+		EdgesHi:       edgHi,
+		UnitCount:     meta.UnitCount,
+		Grade:         meta.Grade,
+		Level:         meta.Level,
+		Distilled:     1,
+		CreatedAt:     meta.CreatedAt,
 		Index:         0,
 	}
 	for i := range 32 {

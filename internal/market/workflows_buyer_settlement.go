@@ -212,11 +212,12 @@ func (e *Engine) ensureExistingPaymentBroadcast(rctx context.Context, dealID, pa
 type buyerEscrowBuildSpec struct {
 	saleOffer   contracts.KeyedSaleOffer
 	sellerPKH   []byte
-	depPKH      []byte
-	refundAfter uint64
-	maxFee      uint64
-	escrowLock  *script.Script
-	escrowSats  uint64
+	depPKH          []byte
+	refundAfter     uint64
+	maxFee          uint64
+	verdictOutpoint []byte
+	escrowLock      *script.Script
+	escrowSats      uint64
 }
 
 func (e *Engine) buildBuyerEscrowSpec(rctx context.Context, chosen bstack.OfferAd, now int64) (buyerEscrowBuildSpec, string) {
@@ -277,28 +278,30 @@ func (e *Engine) buildBuyerEscrowSpec(rctx context.Context, chosen bstack.OfferA
 		return buyerEscrowBuildSpec{}, "encode DisclosureSale escrow: " + lErr.Error()
 	}
 	return buyerEscrowBuildSpec{
-		saleOffer:   so,
-		sellerPKH:   sellerPKH,
-		depPKH:      depPKH,
-		refundAfter: refundAfter,
-		maxFee:      maxFee,
-		escrowLock:  escrowLock,
-		escrowSats:  escrowParams.RequiredEscrowSatoshis() + 50,
+		saleOffer:       so,
+		sellerPKH:       sellerPKH,
+		depPKH:          depPKH,
+		refundAfter:     refundAfter,
+		maxFee:          maxFee,
+		verdictOutpoint: verdictOutpointBytes,
+		escrowLock:      escrowLock,
+		escrowSats:      escrowParams.RequiredEscrowSatoshis() + 50,
 	}, ""
 }
 
 func makeEscrowObligationPayload(chosen bstack.OfferAd, spec buyerEscrowBuildSpec, payTxID string, outIdx uint32, payBEEF []byte) *EscrowObligationPayload {
 	return &EscrowObligationPayload{
-		OfferID:      chosen.OfferID,
-		EscrowTxID:   payTxID,
-		EscrowVout:   outIdx,
-		EscrowBEEF:   hex.EncodeToString(payBEEF),
-		SellerPKH:    hex.EncodeToString(spec.sellerPKH),
-		DepositorPKH: hex.EncodeToString(spec.depPKH),
-		Price:        chosen.PriceSats,
-		HWrapped:     spec.saleOffer.Config.HWrapped,
-		RefundAfter:  spec.refundAfter,
-		MaxFee:       spec.maxFee,
+		OfferID:         chosen.OfferID,
+		EscrowTxID:      payTxID,
+		EscrowVout:      outIdx,
+		EscrowBEEF:      hex.EncodeToString(payBEEF),
+		SellerPKH:       hex.EncodeToString(spec.sellerPKH),
+		DepositorPKH:    hex.EncodeToString(spec.depPKH),
+		Price:           chosen.PriceSats,
+		HWrapped:        spec.saleOffer.Config.HWrapped,
+		RefundAfter:     spec.refundAfter,
+		MaxFee:          spec.maxFee,
+		VerdictOutpoint: hex.EncodeToString(spec.verdictOutpoint),
 	}
 }
 

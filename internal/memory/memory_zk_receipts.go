@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	ceddsa "github.com/consensys/gnark-crypto/ecc/bn254/twistededwards/eddsa"
 
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -342,6 +343,12 @@ func (s *Service) verifyReceiptZKAttestation(ctx context.Context, rcp *reasoning
 		out.Reason = "corrupt ZK proof publicInputsJson"
 		return false
 	}
+	if rec.CircuitID != att.CircuitID || rec.Scheme != att.Scheme {
+		out.Verdict = "red"
+		out.OK = false
+		out.Reason = "ZK proof circuitId/scheme mismatch"
+		return false
+	}
 	if gotCommit := zk.ComputeProofCommit(rec.CircuitID, rec.Scheme, rec.ProofBytes, pubHex); !strings.EqualFold(gotCommit, att.ProofCommit) {
 		out.Verdict = "red"
 		out.OK = false
@@ -352,6 +359,9 @@ func (s *Service) verifyReceiptZKAttestation(ctx context.Context, rcp *reasoning
 		out.Verdict = "red"
 		out.OK = false
 		out.Reason = "ZK proof publicInputsHash mismatch"
+		return false
+	}
+	if !s.verifyReceiptZKPublicBindings(att, rec.CircuitID, pubHex, out) {
 		return false
 	}
 	env := &zk.ProofEnvelope{
@@ -383,5 +393,76 @@ func (s *Service) verifyReceiptZKAttestation(ctx context.Context, rcp *reasoning
 		return false
 	}
 	out.ZKVerified = true
+	return true
+}
+
+func (s *Service) verifyReceiptZKPublicBindings(
+	att *reasoning.ZKAttestation,
+	circuitID string,
+	pubHex []string,
+	out *ReceiptVerification,
+) bool {
+	fail := func(reason string) bool {
+		out.Verdict = "red"
+		out.OK = false
+		out.Reason = reason
+		return false
+	}
+	if att.AnchorCommitTxID != "" {
+		anc, found, aErr := s.db.GetAnchorByTxID(att.AnchorCommitTxID)
+		if aErr != nil || !found {
+			return fail(fmt.Sprintf("ZK anchor txid %s not found", att.AnchorCommitTxID))
+		}
+		if anc.ZKRoot == "" {
+			return fail(fmt.Sprintf("ZK anchor txid %s missing v2 ZKRoot", att.AnchorCommitTxID))
+		}
+		switch circuitID {
+		case zk.CircuitMembershipClearance, zk.CircuitPrivateDerivation:
+			if len(pubHex) < 2 {
+				return fail("ZK proof publicInputs truncated")
+			}
+			if !strings.EqualFold(anc.ZKRoot, pubHex[0]) {
+				return fail("ZK proof ZKRoot mismatches anchored batch ZKRoot")
+			}
+			var bsFr fr.Element
+			bsFr.SetUint64(uint64(anc.Size))
+			if !strings.EqualFold(poseidon2.FrToHex(bsFr), pubHex[1]) {
+				return fail("ZK proof BatchSize mismatches anchored batch size")
+			}
+		case zk.CircuitOnChainVerdict:
+			if len(pubHex) < 5 {
+				return fail("ZK verdict proof publicInputs truncated")
+			}
+			if !strings.EqualFold(anc.ZKRoot, pubHex[3]) {
+				return fail("ZK verdict ZKRoot mismatches anchored batch ZKRoot")
+			}
+		}
+	}
+	if circuitID == zk.CircuitMembershipClearance {
+		if len(pubHex) != 10 {
+			return fail("ZK membership+clearance publicInputs count != 10")
+		}
+		if pinnedAuth := strings.TrimSpace(os.Getenv("NEKTAR_ZK_AUTHORITY_PUB")); pinnedAuth != "" {
+			authRaw, dErr := hex.DecodeString(pinnedAuth)
+			if dErr != nil {
+				return fail("invalid NEKTAR_ZK_AUTHORITY_PUB hex")
+			}
+			var authPub ceddsa.PublicKey
+			if _, pErr := authPub.SetBytes(authRaw); pErr != nil {
+				return fail("invalid NEKTAR_ZK_AUTHORITY_PUB point")
+			}
+			if !strings.EqualFold(poseidon2.FrToHex(authPub.A.X), pubHex[3]) ||
+				!strings.EqualFold(poseidon2.FrToHex(authPub.A.Y), pubHex[4]) {
+				return fail("ZK receipt authorityPub does not match pinned NEKTAR_ZK_AUTHORITY_PUB")
+			}
+		}
+		nullKey := "zk_rcpt_null:" + strings.ToLower(strings.TrimSpace(pubHex[9]))
+		if existingRcp, _ := s.db.GetKV(nullKey); existingRcp != "" && out.ReceiptHash != "" && !strings.EqualFold(existingRcp, out.ReceiptHash) {
+			return fail("ZK receipt nullifier replay detected across distinct receipts")
+		}
+		if out.ReceiptHash != "" {
+			_ = s.db.SetKV(nullKey, out.ReceiptHash)
+		}
+	}
 	return true
 }

@@ -300,9 +300,21 @@ func TestConstraintMutationMatrix_MembershipClearance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
-	leaf := poseidon2.HashTagToFr("classified-record")
+	payloadHash := poseidon2.HashTagToFr("classified-record")
+	shaLeaf := sha256.Sum256([]byte("classified-sha-leaf"))
+	meta := poseidon2.LeafMeta{
+		PayloadHash: payloadHash,
+		SHALeaf:     shaLeaf,
+		UnitCount:   2,
+		Grade:       3,
+		Level:       4,
+		Distilled:   true,
+		CreatedAt:   1760000000,
+	}
+	leaf := poseidon2.ComputeZKLeaf(meta)
 	tree, _ := poseidon2.BuildTree([]fr.Element{leaf})
 	prf, _ := tree.Prove(0)
+	shaLo, shaHi, _ := poseidon2.Bytes32ToLimbs(shaLeaf[:])
 	queryID := sha256.Sum256([]byte("mut-query-1"))
 	qLo, qHi, _ := poseidon2.Bytes32ToLimbs(queryID[:])
 	nullifier := clearance.ComputeNullifier(holderSecret, queryID)
@@ -319,7 +331,18 @@ func TestConstraintMutationMatrix_MembershipClearance(t *testing.T) {
 			QueryIdLo:      qLo,
 			QueryIdHi:      qHi,
 			Nullifier:      nullifier,
-			ZKLeaf:         leaf,
+			PayloadHash:    payloadHash,
+			SHALeafLo:      shaLo,
+			SHALeafHi:      shaHi,
+			OntLo:          0,
+			OntHi:          0,
+			EdgesLo:        0,
+			EdgesHi:        0,
+			UnitCount:      2,
+			Grade:          3,
+			FragLevel:      4,
+			Distilled:      1,
+			CreatedAt:      1760000000,
 			Index:          0,
 			HolderSecret:   holderSecret,
 			IssuedLevel:    4,
@@ -336,12 +359,27 @@ func TestConstraintMutationMatrix_MembershipClearance(t *testing.T) {
 	var circ AnchoredMembershipAndClearanceCircuit
 	assertSolved(t, &circ, makeValid())
 
+	highFragLeaf := poseidon2.ComputeZKLeaf(poseidon2.LeafMeta{
+		PayloadHash: payloadHash,
+		SHALeaf:     shaLeaf,
+		UnitCount:   2,
+		Grade:       3,
+		Level:       5,
+		Distilled:   true,
+		CreatedAt:   1760000000,
+	})
+	highTree, _ := poseidon2.BuildTree([]fr.Element{highFragLeaf})
+
 	cases := []struct {
 		name   string
 		mutate func(w *AnchoredMembershipAndClearanceCircuit)
 	}{
 		{"zero_holder_secret", func(w *AnchoredMembershipAndClearanceCircuit) { w.HolderSecret = 0 }},
 		{"level_below_required", func(w *AnchoredMembershipAndClearanceCircuit) { w.RequiredLevel = 5 }},
+		{"frag_level_above_issued", func(w *AnchoredMembershipAndClearanceCircuit) {
+			w.FragLevel = 5
+			w.ZKRoot = highTree.Root()
+		}},
 		{"expired_by_1_second", func(w *AnchoredMembershipAndClearanceCircuit) { w.NowUnix = 1800000001 }},
 		{"wrong_shard_scope", func(w *AnchoredMembershipAndClearanceCircuit) { w.ShardScopeHash = clearance.ScopeHash("other-shard") }},
 		{"forged_nullifier", func(w *AnchoredMembershipAndClearanceCircuit) { w.Nullifier = 1 }},
@@ -486,7 +524,16 @@ func TestConstraintMutationMatrix_OnChainVerdict(t *testing.T) {
 	qLo, qHi, _ := poseidon2.Bytes32ToLimbs(qID[:])
 	pkhFr, _ := poseidon2.Bytes20ToFr(sellerPKH)
 
-	leaf := poseidon2.HashTagToFr("verdict-leaf")
+	payloadHash := poseidon2.HashTagToFr("verdict-payload")
+	leaf := poseidon2.ComputeZKLeaf(poseidon2.LeafMeta{
+		PayloadHash: payloadHash,
+		SHALeaf:     rcptHash,
+		UnitCount:   4,
+		Grade:       3,
+		Level:       0,
+		Distilled:   true,
+		CreatedAt:   1760000000,
+	})
 	tree, _ := poseidon2.BuildTree([]fr.Element{leaf})
 	prf, _ := tree.Prove(0)
 
@@ -502,7 +549,16 @@ func TestConstraintMutationMatrix_OnChainVerdict(t *testing.T) {
 			QueryIdLo:     qLo,
 			QueryIdHi:     qHi,
 			SellerPkhFr:   pkhFr,
-			ZKLeaf:        leaf,
+			PayloadHash:   payloadHash,
+			OntLo:         0,
+			OntHi:         0,
+			EdgesLo:       0,
+			EdgesHi:       0,
+			UnitCount:     4,
+			Grade:         3,
+			Level:         0,
+			Distilled:     1,
+			CreatedAt:     1760000000,
 			Index:         0,
 		}
 		for i := range 32 {
@@ -517,6 +573,28 @@ func TestConstraintMutationMatrix_OnChainVerdict(t *testing.T) {
 	var circ OnChainVerdictCircuit
 	assertSolved(t, &circ, makeValid())
 
+	undistLeaf := poseidon2.ComputeZKLeaf(poseidon2.LeafMeta{
+		PayloadHash: payloadHash,
+		SHALeaf:     rcptHash,
+		UnitCount:   4,
+		Grade:       3,
+		Level:       0,
+		Distilled:   false,
+		CreatedAt:   1760000000,
+	})
+	undistTree, _ := poseidon2.BuildTree([]fr.Element{undistLeaf})
+
+	privLeaf := poseidon2.ComputeZKLeaf(poseidon2.LeafMeta{
+		PayloadHash: payloadHash,
+		SHALeaf:     rcptHash,
+		UnitCount:   4,
+		Grade:       3,
+		Level:       1,
+		Distilled:   true,
+		CreatedAt:   1760000000,
+	})
+	privTree, _ := poseidon2.BuildTree([]fr.Element{privLeaf})
+
 	cases := []struct {
 		name   string
 		mutate func(w *OnChainVerdictCircuit)
@@ -528,6 +606,14 @@ func TestConstraintMutationMatrix_OnChainVerdict(t *testing.T) {
 		{"wrong_sellerPkh", func(w *OnChainVerdictCircuit) { w.SellerPkhFr = big.NewInt(4) }},
 		{"wrong_zkRoot", func(w *OnChainVerdictCircuit) { w.ZKRoot = big.NewInt(5) }},
 		{"index_eq_batchSize", func(w *OnChainVerdictCircuit) { w.Index = 1 }},
+		{"undistilled_leaf", func(w *OnChainVerdictCircuit) {
+			w.Distilled = 0
+			w.ZKRoot = undistTree.Root()
+		}},
+		{"nonzero_level", func(w *OnChainVerdictCircuit) {
+			w.Level = 1
+			w.ZKRoot = privTree.Root()
+		}},
 	}
 	for _, tc := range cases {
 		w := makeValid()

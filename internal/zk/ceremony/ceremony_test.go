@@ -80,7 +80,16 @@ func TestGroth16Phase2MPCCeremonyEndToEnd(t *testing.T) {
 	pkh := make([]byte, 20)
 	_, _ = rand.Read(pkh)
 	stmtHash, _ := circuits.ComputeVerdictStatementHash(rcptHash, hWrapped, qID, pkh)
-	leaf := poseidon2.HashTagToFr("mainnet-leaf")
+	payloadHash := poseidon2.HashTagToFr("mainnet-payload")
+	leaf := poseidon2.ComputeZKLeaf(poseidon2.LeafMeta{
+		PayloadHash: payloadHash,
+		SHALeaf:     rcptHash,
+		UnitCount:   4,
+		Grade:       3,
+		Level:       0,
+		Distilled:   true,
+		CreatedAt:   1760000000,
+	})
 	tree, _ := poseidon2.BuildTree([]fr.Element{leaf})
 	prf, _ := tree.Prove(0)
 
@@ -100,7 +109,16 @@ func TestGroth16Phase2MPCCeremonyEndToEnd(t *testing.T) {
 		QueryIdLo:     qLo,
 		QueryIdHi:     qHi,
 		SellerPkhFr:   pkhFr,
-		ZKLeaf:        leaf,
+		PayloadHash:   payloadHash,
+		OntLo:         0,
+		OntHi:         0,
+		EdgesLo:       0,
+		EdgesHi:       0,
+		UnitCount:     4,
+		Grade:         3,
+		Level:         0,
+		Distilled:     1,
+		CreatedAt:     1760000000,
 		Index:         0,
 	}
 	for i := range 32 {

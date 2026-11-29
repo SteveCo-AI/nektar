@@ -1,5 +1,5 @@
-// ClaimVerdict — Gear 2 L1 Groth16 settlement verdict UTXO emitted by NektarGrothClaim.SettleValid
-// (and NektarAnchor.WitnessSettle). Its OP_RETURN state carries {ReceiptHash, JournalRoot, QueryId, PayeePkh}.
+// ClaimVerdict — Gear 2 L1 Groth16 settlement verdict UTXO emitted by NektarGrothClaim.SettleValid.
+// Its OP_RETURN state carries {ReceiptHash, JournalRoot, QueryId, PayeePkh}.
 // Downstream consumers (DisclosureSale.BuyGated) pin its outpoint as input[1]; spending it enforces
 // output[0] pays PayeePkh >= 1 sat so the settled prover's verdict can never be consumed without payment.
 package contracts

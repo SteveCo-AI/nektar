@@ -316,7 +316,16 @@ func TestPureGoZK_MultiNodeE2E(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ComputeVerdictStatementHash: %v", err)
 		}
-		leaf := poseidon2.HashTagToFr("e2e-gear2-leaf")
+		payloadHash := poseidon2.HashTagToFr("e2e-gear2-leaf")
+		leaf := poseidon2.ComputeZKLeaf(poseidon2.LeafMeta{
+			PayloadHash: payloadHash,
+			SHALeaf:     rcptHash,
+			UnitCount:   4,
+			Grade:       3,
+			Level:       0,
+			Distilled:   true,
+			CreatedAt:   1760000000,
+		})
 		tree, _ := poseidon2.BuildTree([]fr.Element{leaf})
 		prf, _ := tree.Prove(0)
 		hwLo, hwHi, _ := poseidon2.Bytes32ToLimbs(hWrapped[:])
@@ -335,7 +344,16 @@ func TestPureGoZK_MultiNodeE2E(t *testing.T) {
 			QueryIdLo:     qLo,
 			QueryIdHi:     qHi,
 			SellerPkhFr:   pkhFr,
-			ZKLeaf:        leaf,
+			PayloadHash:   payloadHash,
+			OntLo:         0,
+			OntHi:         0,
+			EdgesLo:       0,
+			EdgesHi:       0,
+			UnitCount:     4,
+			Grade:         3,
+			Level:         0,
+			Distilled:     1,
+			CreatedAt:     1760000000,
 			Index:         0,
 		}
 		for i := range 32 {

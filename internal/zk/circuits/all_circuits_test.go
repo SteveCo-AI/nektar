@@ -40,12 +40,24 @@ func TestMembershipAndClearanceSoundness(t *testing.T) {
 		t.Fatalf("host Verify credential: %v", err)
 	}
 
-	leaf := poseidon2.HashTagToFr("secret-medical-fragment")
+	payloadHash := poseidon2.HashTagToFr("secret-medical-fragment")
+	shaLeaf := sha256.Sum256([]byte("secret-medical-leaf"))
+	meta := poseidon2.LeafMeta{
+		PayloadHash: payloadHash,
+		SHALeaf:     shaLeaf,
+		UnitCount:   3,
+		Grade:       2,
+		Level:       2,
+		Distilled:   true,
+		CreatedAt:   1760000000,
+	}
+	leaf := poseidon2.ComputeZKLeaf(meta)
 	tree, err := poseidon2.BuildTree([]fr.Element{poseidon2.HashTagToFr("other"), leaf})
 	if err != nil {
 		t.Fatalf("BuildTree: %v", err)
 	}
 	prf, _ := tree.Prove(1)
+	shaLo, shaHi, _ := poseidon2.Bytes32ToLimbs(shaLeaf[:])
 
 	queryID := sha256.Sum256([]byte("query-991"))
 	qLo, qHi, _ := poseidon2.Bytes32ToLimbs(queryID[:])
@@ -64,7 +76,18 @@ func TestMembershipAndClearanceSoundness(t *testing.T) {
 		QueryIdLo:      qLo,
 		QueryIdHi:      qHi,
 		Nullifier:      nullifier,
-		ZKLeaf:         leaf,
+		PayloadHash:    payloadHash,
+		SHALeafLo:      shaLo,
+		SHALeafHi:      shaHi,
+		OntLo:          0,
+		OntHi:          0,
+		EdgesLo:        0,
+		EdgesHi:        0,
+		UnitCount:      3,
+		Grade:          2,
+		FragLevel:      2,
+		Distilled:      1,
+		CreatedAt:      1760000000,
 		Index:          1,
 		HolderSecret:   holderSecret,
 		IssuedLevel:    3,
@@ -307,7 +330,17 @@ func TestOnChainVerdictGroth16Soundness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ComputeVerdictStatementHash: %v", err)
 	}
-	leaf := poseidon2.HashTagToFr("verdict-leaf")
+	payloadHash := poseidon2.HashTagToFr("verdict-payload")
+	meta := poseidon2.LeafMeta{
+		PayloadHash: payloadHash,
+		SHALeaf:     receiptHash,
+		UnitCount:   4,
+		Grade:       3,
+		Level:       0,
+		Distilled:   true,
+		CreatedAt:   1760000000,
+	}
+	leaf := poseidon2.ComputeZKLeaf(meta)
 	tree, _ := poseidon2.BuildTree([]fr.Element{leaf, poseidon2.HashTagToFr("leaf2")})
 	prf, _ := tree.Prove(0)
 
@@ -328,7 +361,16 @@ func TestOnChainVerdictGroth16Soundness(t *testing.T) {
 		QueryIdLo:     qLo,
 		QueryIdHi:     qHi,
 		SellerPkhFr:   pkhFr,
-		ZKLeaf:        leaf,
+		PayloadHash:   payloadHash,
+		OntLo:         0,
+		OntHi:         0,
+		EdgesLo:       0,
+		EdgesHi:       0,
+		UnitCount:     4,
+		Grade:         3,
+		Level:         0,
+		Distilled:     1,
+		CreatedAt:     1760000000,
 		Index:         0,
 	}
 	for i := range 32 {

@@ -840,6 +840,44 @@ func (e *Engine) settleGear2VerdictForSale(
 		return nil, "", nil, err
 	}
 	if _, err := e.mem.Chain().SubmitCovenantTx(ctx, settleTx); err != nil {
+		if e.mem.DB() != nil {
+			if fundBEEF, bErr := chain.SafeAtomicBEEF(fundTx); bErr == nil {
+				fundTxID := fundTx.TxID().String()
+				raw, _ := json.Marshal(EscrowObligationPayload{
+					EscrowTxID:  fundTxID,
+					EscrowVout:  0,
+					EscrowBEEF:  hex.EncodeToString(fundBEEF),
+					RefundAfter: claimParams.RefundAfter,
+					MaxFee:      claimParams.MaxFee,
+					GrothClaim: &GrothClaimObligationSpec{
+						StatementHashHex: hex.EncodeToString(claimParams.StatementHash.Bytes()),
+						HWrappedLoHex:    hex.EncodeToString(claimParams.HWrappedLo.Bytes()),
+						HWrappedHiHex:    hex.EncodeToString(claimParams.HWrappedHi.Bytes()),
+						ZKRootHex:        hex.EncodeToString(claimParams.ZKRoot.Bytes()),
+						BatchSize:        tree.Size(),
+						ReceiptHashHex:   hex.EncodeToString(claimParams.ReceiptHash),
+						JournalRootHex:   hex.EncodeToString(claimParams.JournalRoot),
+						QueryIDHex:       hex.EncodeToString(claimParams.QueryID),
+						PayeePKH:         hex.EncodeToString(claimParams.PayeePKH),
+						DepositorPKH:     hex.EncodeToString(claimParams.DepositorPKH),
+						RefundAfter:      claimParams.RefundAfter,
+						MaxFee:           claimParams.MaxFee,
+					},
+				})
+				_ = e.mem.DB().UpsertObligation(store.ObligationRecord{
+					ID:           ObligationID("grothclaim:"+fundTxID, ObligationRefundClaimable),
+					DealID:       "grothclaim:" + fundTxID,
+					Role:         "seller",
+					Kind:         ObligationRefundClaimable,
+					AmountSats:   4000,
+					TxID:         fundTxID,
+					DeadlineUnix: int64(claimParams.RefundAfter),
+					Status:       "open",
+					LastError:    "SettleValid broadcast failed; eligible for NektarGrothClaim.Refund after RefundAfter",
+					PayloadJSON:  raw,
+				})
+			}
+		}
 		return nil, "", nil, fmt.Errorf("submit NektarGrothClaim.SettleValid: %w", err)
 	}
 	verdictBEEF, _ := chain.SafeAtomicBEEF(settleTx)

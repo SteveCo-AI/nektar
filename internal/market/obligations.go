@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/big"
 	"strings"
 	"time"
 
@@ -30,21 +31,101 @@ func ObligationID(dealID, kind string) string {
 	return "ob:" + dealID + ":" + kind
 }
 
-// EscrowObligationPayload stores the full DisclosureSale escrow metadata inside a buyer's
-// reveal_owed / refund_claimable obligation so restarts can autonomously extract a revealed
-// content key from chain OR broadcast Refund() after RefundAfter without seller cooperation.
+// GrothClaimObligationSpec persists NektarGrothClaim covenant parameters so EscrowGuardian /
+// ReconcileSingleEscrowObligation can autonomously broadcast BuildNektarGrothClaimRefundTx after RefundAfter.
+type GrothClaimObligationSpec struct {
+	StatementHashHex string `json:"statementHashHex"`
+	HWrappedLoHex    string `json:"hWrappedLoHex"`
+	HWrappedHiHex    string `json:"hWrappedHiHex"`
+	ZKRootHex        string `json:"zkRootHex"`
+	BatchSize        uint64 `json:"batchSize"`
+	ReceiptHashHex   string `json:"receiptHashHex"`
+	JournalRootHex   string `json:"journalRootHex"`
+	QueryIDHex       string `json:"queryIdHex"`
+	PayeePKH         string `json:"payeePkh"`
+	DepositorPKH     string `json:"depositorPkh"`
+	RefundAfter      uint64 `json:"refundAfter"`
+	MaxFee           uint64 `json:"maxFee"`
+}
+
+func (g GrothClaimObligationSpec) toClaimParams() (contracts.NektarGrothClaimParams, error) {
+	parseBig := func(s string) (*big.Int, error) {
+		b, err := hex.DecodeString(strings.TrimSpace(s))
+		if err != nil {
+			return nil, err
+		}
+		return new(big.Int).SetBytes(b), nil
+	}
+	stmt, err := parseBig(g.StatementHashHex)
+	if err != nil {
+		return contracts.NektarGrothClaimParams{}, err
+	}
+	hwLo, err := parseBig(g.HWrappedLoHex)
+	if err != nil {
+		return contracts.NektarGrothClaimParams{}, err
+	}
+	hwHi, err := parseBig(g.HWrappedHiHex)
+	if err != nil {
+		return contracts.NektarGrothClaimParams{}, err
+	}
+	zkRoot, err := parseBig(g.ZKRootHex)
+	if err != nil {
+		return contracts.NektarGrothClaimParams{}, err
+	}
+	rcpt, err := hex.DecodeString(g.ReceiptHashHex)
+	if err != nil {
+		return contracts.NektarGrothClaimParams{}, err
+	}
+	jRoot, err := hex.DecodeString(g.JournalRootHex)
+	if err != nil {
+		return contracts.NektarGrothClaimParams{}, err
+	}
+	qID, err := hex.DecodeString(g.QueryIDHex)
+	if err != nil {
+		return contracts.NektarGrothClaimParams{}, err
+	}
+	payee, err := hex.DecodeString(g.PayeePKH)
+	if err != nil {
+		return contracts.NektarGrothClaimParams{}, err
+	}
+	dep, err := hex.DecodeString(g.DepositorPKH)
+	if err != nil {
+		return contracts.NektarGrothClaimParams{}, err
+	}
+	p := contracts.NektarGrothClaimParams{
+		StatementHash: stmt,
+		HWrappedLo:    hwLo,
+		HWrappedHi:    hwHi,
+		ZKRoot:        zkRoot,
+		BatchSize:     new(big.Int).SetUint64(g.BatchSize),
+		ReceiptHash:   rcpt,
+		JournalRoot:   jRoot,
+		QueryID:       qID,
+		PayeePKH:      payee,
+		DepositorPKH:  dep,
+		RefundAfter:   g.RefundAfter,
+		MaxFee:        g.MaxFee,
+	}
+	return p, p.Validate()
+}
+
+// EscrowObligationPayload stores the full DisclosureSale (or Gear 2 NektarGrothClaim) escrow metadata
+// inside a reveal_owed / refund_claimable obligation so restarts can autonomously extract a revealed
+// content key from chain OR broadcast Refund() after RefundAfter without counterparty cooperation.
 type EscrowObligationPayload struct {
-	OfferID      string `json:"offerId"`
-	EscrowTxID   string `json:"escrowTxid"`
-	EscrowVout   uint32 `json:"escrowVout"`
-	EscrowBEEF   string `json:"escrowBeefHex"`
-	SellerPKH    string `json:"sellerPkh"`
-	DepositorPKH string `json:"depositorPkh"`
-	Price        uint64 `json:"price"`
-	HWrapped     string `json:"hWrapped"`
-	RefundAfter  uint64 `json:"refundAfter"`
-	MaxFee       uint64 `json:"maxFee"`
-	RefundTxID   string `json:"refundTxid,omitempty"`
+	OfferID         string                    `json:"offerId"`
+	EscrowTxID      string                    `json:"escrowTxid"`
+	EscrowVout      uint32                    `json:"escrowVout"`
+	EscrowBEEF      string                    `json:"escrowBeefHex"`
+	SellerPKH       string                    `json:"sellerPkh"`
+	DepositorPKH    string                    `json:"depositorPkh"`
+	Price           uint64                    `json:"price"`
+	HWrapped        string                    `json:"hWrapped"`
+	RefundAfter     uint64                    `json:"refundAfter"`
+	MaxFee          uint64                    `json:"maxFee"`
+	VerdictOutpoint string                    `json:"verdictOutpoint,omitempty"`
+	GrothClaim      *GrothClaimObligationSpec `json:"grothClaim,omitempty"`
+	RefundTxID      string                    `json:"refundTxid,omitempty"`
 }
 
 func (e EscrowObligationPayload) toParams() (contracts.DisclosureSaleParams, error) {
@@ -60,13 +141,21 @@ func (e EscrowObligationPayload) toParams() (contracts.DisclosureSaleParams, err
 	if err != nil {
 		return contracts.DisclosureSaleParams{}, err
 	}
+	var vop []byte
+	if strings.TrimSpace(e.VerdictOutpoint) != "" {
+		vop, err = hex.DecodeString(strings.TrimSpace(e.VerdictOutpoint))
+		if err != nil {
+			return contracts.DisclosureSaleParams{}, err
+		}
+	}
 	p := contracts.DisclosureSaleParams{
-		SellerPKH:    sellerPKH,
-		Price:        e.Price,
-		HWrapped:     hw,
-		RefundAfter:  e.RefundAfter,
-		MaxFee:       e.MaxFee,
-		DepositorPKH: depPKH,
+		SellerPKH:       sellerPKH,
+		Price:           e.Price,
+		HWrapped:        hw,
+		RefundAfter:     e.RefundAfter,
+		MaxFee:          e.MaxFee,
+		DepositorPKH:    depPKH,
+		VerdictOutpoint: vop,
 	}
 	return p, p.Validate()
 }
@@ -470,10 +559,6 @@ func escrowRefundLockTime(refundAfter uint64, curHeight uint32, nowUnix int64) (
 
 func broadcastEscrowRefundTx(ctx context.Context, db *store.DB, port *chain.Port, target escrowRefundTarget, rep *ObligationReconcileReport) error {
 	ob, esc, lockTime := target.ob, target.esc, target.lockTime
-	params, pErr := esc.toParams()
-	if pErr != nil {
-		return recordEscrowObligationNote(db, ob.ID, "invalid escrow params: "+pErr.Error(), rep) //nolint:contextcheck // external non-ctx dependency
-	}
 	rawBEEF, dErr := hex.DecodeString(esc.EscrowBEEF)
 	if dErr != nil {
 		return recordEscrowObligationNote(db, ob.ID, "corrupt escrow BEEF hex", rep) //nolint:contextcheck // external non-ctx dependency
@@ -482,9 +567,27 @@ func broadcastEscrowRefundTx(ctx context.Context, db *store.DB, port *chain.Port
 	if bErr != nil || escrowTx == nil {
 		return recordEscrowObligationNote(db, ob.ID, "parse escrow BEEF failed", rep) //nolint:contextcheck // external non-ctx dependency
 	}
-	refundTx, rErr := contracts.BuildDisclosureSaleRefundTx(
-		ctx, escrowTx, esc.EscrowVout, params, lockTime, 0, port.SignCovenantSighash,
+	var (
+		refundTx *transaction.Transaction
+		rErr     error
 	)
+	if esc.GrothClaim != nil {
+		cParams, cErr := esc.GrothClaim.toClaimParams()
+		if cErr != nil {
+			return recordEscrowObligationNote(db, ob.ID, "invalid GrothClaim params: "+cErr.Error(), rep) //nolint:contextcheck // external non-ctx dependency
+		}
+		refundTx, rErr = contracts.BuildNektarGrothClaimRefundTx(
+			ctx, escrowTx, esc.EscrowVout, cParams, lockTime, 0, port.SignCovenantSighash,
+		)
+	} else {
+		params, pErr := esc.toParams()
+		if pErr != nil {
+			return recordEscrowObligationNote(db, ob.ID, "invalid escrow params: "+pErr.Error(), rep) //nolint:contextcheck // external non-ctx dependency
+		}
+		refundTx, rErr = contracts.BuildDisclosureSaleRefundTx(
+			ctx, escrowTx, esc.EscrowVout, params, lockTime, 0, port.SignCovenantSighash,
+		)
+	}
 	if rErr != nil {
 		return recordEscrowObligationNote(db, ob.ID, "build Refund tx: "+rErr.Error(), rep) //nolint:contextcheck // external non-ctx dependency
 	}

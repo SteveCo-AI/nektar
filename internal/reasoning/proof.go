@@ -105,9 +105,8 @@ func EntailsWithProof(facts []CommittedFact, rules []CommittedRule, goalLiteral 
 	}
 	rootNode, ok := prover.prove(goalAtom, make(map[string]bool), 0)
 	if !ok || rootNode == nil || rootNode.Step == nil {
-		// Mangle derived the atom via complex transform/eval; return a checked entailment marker
-		// so grounding doesn't falsely fail, while standard rules always emit full proof trees.
-		return nil, true, nil
+		// Fail closed: every entailed claim must carry an offline-verifiable DerivationStep proof tree.
+		return nil, false, nil
 	}
 	return rootNode.Step, true, nil
 }
@@ -322,14 +321,87 @@ type FactVerifier func(ref FragmentRef, expectedHDP string, atom string) error
 // RuleVerifier confirms that a TBox rule with (ref, ruleHash, ruleText) is committed in __ontology__.
 type RuleVerifier func(ref *FragmentRef, ruleHash string, ruleText string) error
 
+// NegationVerifier confirms under closed-world stratified evaluation that positiveAtom is NOT entailed.
+type NegationVerifier func(positiveAtom string) error
+
+// CheckNotEntailed evaluates facts + rules under Mangle stratified Datalog and returns an error if positiveAtom holds.
+func CheckNotEntailed(facts []string, rules []string, positiveAtom string) error {
+	wantAtom, err := parse.Atom(strings.TrimSuffix(strings.TrimSpace(positiveAtom), "."))
+	if err != nil {
+		return fmt.Errorf("proof: invalid negated atom %q: %w", positiveAtom, err)
+	}
+	var cleanFacts []string
+	for _, f := range facts {
+		if a, ok := ParseGroundFact(f); ok {
+			cleanFacts = append(cleanFacts, a.String())
+		}
+	}
+	var cleanRules []string
+	for _, r := range rules {
+		rt := strings.TrimSpace(r)
+		if rt == "" {
+			continue
+		}
+		if !strings.HasSuffix(rt, ".") {
+			rt += "."
+		}
+		cleanRules = append(cleanRules, rt)
+	}
+	derived, err := evalFactsAndRules(cleanFacts, cleanRules)
+	if err != nil {
+		return fmt.Errorf("proof: stratified negation evaluation failed: %w", err)
+	}
+	if derived[wantAtom.String()] {
+		return fmt.Errorf("proof: negated premise !%s falsified (positive atom is entailed)", wantAtom.String())
+	}
+	return nil
+}
+
+func collectPositiveStepAtoms(step *DerivationStep, out map[string]bool) {
+	if step == nil {
+		return
+	}
+	if step.DerivedAtom != "" {
+		out[step.DerivedAtom] = true
+	}
+	for _, p := range step.Premises {
+		if p.Negated {
+			continue
+		}
+		if p.FactRef != nil && p.Atom != "" {
+			out[p.Atom] = true
+		}
+		if p.Step != nil {
+			collectPositiveStepAtoms(p.Step, out)
+		}
+	}
+}
+
 // VerifyDerivationProof independently verifies a DerivationStep proof tree offline:
 // checks every ABox leaf against factVer, checks every TBox rule against ruleVer,
 // and re-checks every modus-ponens instantiation by applying Bindings to RuleText!
 func VerifyDerivationProof(step *DerivationStep, factVer FactVerifier, ruleVer RuleVerifier) error {
-	return verifyDerivationStep(step, factVer, ruleVer, 0)
+	return VerifyDerivationProofWithNegation(step, factVer, ruleVer, nil)
 }
 
-func verifyDerivationStep(step *DerivationStep, factVer FactVerifier, ruleVer RuleVerifier, depth int) error {
+// VerifyDerivationProofWithNegation verifies a DerivationStep proof tree and checks every negated
+// premise against both positive proof witnesses and negVer (closed-world stratified Datalog check).
+func VerifyDerivationProofWithNegation(step *DerivationStep, factVer FactVerifier, ruleVer RuleVerifier, negVer NegationVerifier) error {
+	posAtoms := make(map[string]bool)
+	collectPositiveStepAtoms(step, posAtoms)
+	combinedNeg := func(atom string) error {
+		if posAtoms[atom] {
+			return fmt.Errorf("proof: negated premise !%s contradicted by positive witness in proof tree", atom)
+		}
+		if negVer != nil {
+			return negVer(atom)
+		}
+		return nil
+	}
+	return verifyDerivationStep(step, factVer, ruleVer, combinedNeg, 0)
+}
+
+func verifyDerivationStep(step *DerivationStep, factVer FactVerifier, ruleVer RuleVerifier, negVer NegationVerifier, depth int) error {
 	if step == nil {
 		return errors.New("proof: nil derivation step")
 	}
@@ -361,7 +433,7 @@ func verifyDerivationStep(step *DerivationStep, factVer FactVerifier, ruleVer Ru
 		premByAtom[pn.Atom] = pn
 	}
 	for _, pr := range cl.Premises {
-		if err := verifyRulePremise(pr, env, premByAtom, factVer, ruleVer, depth); err != nil {
+		if err := verifyRulePremise(pr, env, premByAtom, factVer, ruleVer, negVer, depth); err != nil {
 			return err
 		}
 	}
@@ -420,11 +492,12 @@ func verifyRulePremise(
 	premByAtom map[string]DerivationNode,
 	factVer FactVerifier,
 	ruleVer RuleVerifier,
+	negVer NegationVerifier,
 	depth int,
 ) error {
 	switch p := pr.(type) {
 	case ast.Atom:
-		return verifyAtomPremise(p, env, premByAtom, factVer, ruleVer, depth)
+		return verifyAtomPremise(p, env, premByAtom, factVer, ruleVer, negVer, depth)
 	case ast.NegAtom:
 		instN, ok := substituteAtom(p.Atom, env)
 		if !ok {
@@ -433,6 +506,11 @@ func verifyRulePremise(
 		node, exists := premByAtom[instN.String()]
 		if !exists || !node.Negated {
 			return fmt.Errorf("proof: missing negated premise witness for %q", instN.String())
+		}
+		if negVer != nil {
+			if err := negVer(instN.String()); err != nil {
+				return err
+			}
 		}
 	case ast.Eq:
 		l, lok := substituteBaseTerm(p.Left, env)
@@ -456,6 +534,7 @@ func verifyAtomPremise(
 	premByAtom map[string]DerivationNode,
 	factVer FactVerifier,
 	ruleVer RuleVerifier,
+	negVer NegationVerifier,
 	depth int,
 ) error {
 	instP, ok := substituteAtom(p, env)
@@ -471,7 +550,7 @@ func verifyAtomPremise(
 		if node.Step.DerivedAtom != instP.String() {
 			return fmt.Errorf("proof: child step derived %q != expected %q", node.Step.DerivedAtom, instP.String())
 		}
-		return verifyDerivationStep(node.Step, factVer, ruleVer, depth+1)
+		return verifyDerivationStep(node.Step, factVer, ruleVer, negVer, depth+1)
 	case node.FactRef != nil:
 		if factVer != nil {
 			if err := factVer(*node.FactRef, node.FactHDP, node.Atom); err != nil {

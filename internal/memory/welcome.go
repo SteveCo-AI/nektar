@@ -118,7 +118,7 @@ func (s *Service) recallAllShardsRanked(ctx context.Context, shards []string, in
 	for _, sh := range shards {
 		sub := in
 		sub.Shard = sh
-		sub.VerifySPV = false
+		sub.VerifySPV = in.VerifySPV
 		sub.Limit = perShardLimit
 		items, err := s.Recall(ctx, sub)
 		if err != nil {

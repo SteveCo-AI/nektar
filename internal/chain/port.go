@@ -359,6 +359,27 @@ func (p *Port) Signer() *bwallet.Signer              { return p.signer }
 func (p *Port) TestChain() *testchain.Chain          { return p.testChain }
 func (p *Port) IdentityPubHex() string               { return p.signer.IdentityHex() }
 
+// ConsensusTipTime returns the witnessed BSV PoW tip header timestamp and 11-block MedianTimePast
+// for consensus-anchored clock-skew & header-staleness supervision (zero external SNTP side-channels).
+func (p *Port) ConsensusTipTime(ctx context.Context) (tipUnix uint32, mtpUnix uint32, err error) {
+	if p == nil || p.witnessed == nil {
+		return 0, 0, errors.New("chain: witnessed header tracker unavailable")
+	}
+	tip, err := p.witnessed.CurrentHeight(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	hdr, err := p.witnessed.HeaderAt(ctx, tip)
+	if err != nil {
+		return 0, 0, err
+	}
+	mtp, err := p.witnessed.MedianTimePastAt(ctx, tip)
+	if err != nil {
+		return hdr.Time, hdr.Time, nil
+	}
+	return hdr.Time, mtp, nil
+}
+
 // OnReorg registers a callback invoked when the witnessed header chain reorganizes.
 func (p *Port) OnReorg(fn ReorgHandler) {
 	if fn == nil {

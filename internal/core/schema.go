@@ -107,6 +107,7 @@ type Provenance struct {
 	Modality  *Modality        `json:"modality,omitempty"`
 	Refines   []RefinementEdge `json:"refines,omitempty"`
 	CodePins  []CodePinRef     `json:"codePins,omitempty"`
+	SignerPub string           `json:"signerPub,omitempty"` // 33-byte compressed pubkey hex of originator
 }
 
 // TransitionRecord encodes one deterministic step (q_i, sigma, q_j, t, h_i) of the extended
@@ -443,7 +444,7 @@ func decodeCodePinsCBOR(raw []byte) ([]CodePinRef, error) {
 }
 
 // SerializeProvenance produces the exact canonical binary encoding of p.
-// When Refines and CodePins are empty, output is byte-identical to v0.1; when extended fields are present,
+// When Refines, CodePins, and SignerPub are empty, output is byte-identical to v0.1; when extended fields are present,
 // explicit length-prefixed slots preserve exact backward compatibility.
 func SerializeProvenance(p Provenance) []byte {
 	parts := [][]byte{
@@ -452,23 +453,29 @@ func SerializeProvenance(p Provenance) []byte {
 		Field(p.Signature),
 		Field([]byte(p.ModelID)),
 	}
-	if p.Modality != nil || len(p.Refines) > 0 || len(p.CodePins) > 0 {
+	if p.Modality != nil || len(p.Refines) > 0 || len(p.CodePins) > 0 || p.SignerPub != "" {
 		var mb []byte
 		if p.Modality != nil {
 			mb, _ = CanonicalJSON(p.Modality)
 		}
 		parts = append(parts, Field(mb))
 	}
-	if len(p.Refines) > 0 || len(p.CodePins) > 0 {
+	if len(p.Refines) > 0 || len(p.CodePins) > 0 || p.SignerPub != "" {
 		var rb []byte
 		if len(p.Refines) > 0 {
 			rb, _ = encodeRefinesCBOR(p.Refines)
 		}
 		parts = append(parts, Field(rb))
 	}
-	if len(p.CodePins) > 0 {
-		cb, _ := encodeCodePinsCBOR(p.CodePins)
+	if len(p.CodePins) > 0 || p.SignerPub != "" {
+		var cb []byte
+		if len(p.CodePins) > 0 {
+			cb, _ = encodeCodePinsCBOR(p.CodePins)
+		}
 		parts = append(parts, Field(cb))
+	}
+	if p.SignerPub != "" {
+		parts = append(parts, Field([]byte(p.SignerPub)))
 	}
 	return Concat(parts...)
 }
@@ -526,12 +533,9 @@ func ParseProvenance(b []byte) (Provenance, error) {
 		next = afterRef
 	}
 	if next < len(b) {
-		cb, end, err := takeField(b, next)
+		cb, afterPins, err := takeField(b, next)
 		if err != nil {
 			return Provenance{}, err
-		}
-		if end != len(b) {
-			return Provenance{}, errors.New("parse: trailing bytes in provenance")
 		}
 		if len(cb) > 0 {
 			pins, err := decodeCodePinsCBOR(cb)
@@ -540,6 +544,17 @@ func ParseProvenance(b []byte) (Provenance, error) {
 			}
 			p.CodePins = pins
 		}
+		next = afterPins
+	}
+	if next < len(b) {
+		sp, end, err := takeField(b, next)
+		if err != nil {
+			return Provenance{}, err
+		}
+		if end != len(b) {
+			return Provenance{}, errors.New("parse: trailing bytes in provenance")
+		}
+		p.SignerPub = string(sp)
 	}
 	return p, nil
 }
@@ -552,18 +567,41 @@ func ProvenanceDigest(data []byte, p Provenance) []byte {
 	return DSHA256(Concat(TagProvSig, Field(data), SerializeProvenance(unsigned)))
 }
 
+// VerifyProvenanceSignature verifies originator ECDSA signature on p when SignerPub (or fallbackPubHex) is present.
+func VerifyProvenanceSignature(data, provBytes []byte, fallbackPubHex string) bool {
+	p, err := ParseProvenance(provBytes)
+	if err != nil {
+		return fallbackPubHex == ""
+	}
+	pubHex := strings.ToLower(strings.TrimSpace(p.SignerPub))
+	if pubHex != "" {
+		if len(p.Signature) == 0 {
+			return false
+		}
+		return FastVerifyStrictHex(pubHex, hex.EncodeToString(p.Signature), ProvenanceDigest(data, p)) == nil
+	}
+	if fb := strings.ToLower(strings.TrimSpace(fallbackPubHex)); fb != "" && len(p.Signature) >= 64 {
+		return FastVerifyStrictHex(fb, hex.EncodeToString(p.Signature), ProvenanceDigest(data, p)) == nil
+	}
+	return true
+}
+
 // ComputeHDPV2 computes framed v2 H(d|p) = SHA256(TagProvV2 || Field(d) || SerializeProvenance(p))
 // eliminating boundary ambiguity between variable-length plaintext data and serialized provenance (F-10).
 func ComputeHDPV2(data []byte, p Provenance) []byte {
 	return SHA256(Concat(TagProvV2, Field(data), SerializeProvenance(p)))
 }
 
-// VerifyHDP checks whether hdp matches canonical length-framed v2 H(d|p) over raw provBytes.
+// VerifyHDP checks whether hdp matches canonical length-framed v2 H(d|p) over raw provBytes
+// AND verifies p.Signature against p.SignerPub whenever SignerPub is committed.
 func VerifyHDP(data, provBytes, hdp []byte) bool {
 	if len(hdp) != 32 {
 		return false
 	}
-	return EqualBytes(SHA256(Concat(TagProvV2, Field(data), provBytes)), hdp)
+	if !EqualBytes(SHA256(Concat(TagProvV2, Field(data), provBytes)), hdp) {
+		return false
+	}
+	return VerifyProvenanceSignature(data, provBytes, "")
 }
 
 // ComputeEH computes SHA256(E) (SHA256("") if empty).

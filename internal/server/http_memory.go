@@ -265,6 +265,17 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	authRequired := a.cfg.APIToken != "" || a.cfg.OperatorToken != ""
+	if ver != nil && ver.Receipt != nil && ver.Receipt.PrivateCitations && authRequired && !a.tokenMatches(a.extractToken(r), false) {
+		redacted := *ver.Receipt
+		redacted.Answer = "[redacted private receipt — authenticate to view plaintext]"
+		redacted.FragmentRefs = nil
+		redacted.Derivations = nil
+		redacted.GroundedClaims = nil
+		verCp := *ver
+		verCp.Receipt = &redacted
+		ver = &verCp
+	}
 	if strings.Contains(r.Header.Get("Accept"), "text/html") && !strings.Contains(r.Header.Get("Accept"), "application/json") {
 		color := "#dc2626"
 		switch ver.Verdict {

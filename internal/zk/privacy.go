@@ -22,6 +22,7 @@ type MembershipClearanceProveRequest struct {
 	ZKRoot         fr.Element
 	BatchSize      uint64
 	ZKLeaf         fr.Element
+	LeafMeta       poseidon2.LeafMeta
 	InclusionProof *poseidon2.InclusionProof
 	HolderSecret   *big.Int
 	Credential     *clearance.Credential

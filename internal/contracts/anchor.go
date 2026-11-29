@@ -163,21 +163,19 @@ func EncodeAnchorLockingScript(st AnchorState) (*script.Script, error) {
 	if len(st.R) != 32 || len(st.Rp) != 32 || len(st.StateHash) != 32 || len(st.MmrRoot) != 32 || len(st.OwnerPKH) != 20 {
 		return nil, errors.New("contracts: invalid R/Rp/stateHash/mmrRoot/ownerPkh lengths")
 	}
+	if !st.Metanet {
+		return nil, errors.New("contracts: NektarAnchor requires Metanet=true")
+	}
 	tag := st.Tag
 	if len(tag) == 0 {
 		tag = core.TagRPrime
 	}
-	if len(tag) > 75 {
-		return nil, errors.New("contracts: anchor tag exceeds 75-byte direct push limit")
+	if !core.EqualBytes(tag, core.TagRPrime) {
+		return nil, errors.New("contracts: NektarAnchor requires canonical TagRPrime")
 	}
 	state := make([]byte, 0, 5+33+8+8+32+32+32+32+1+len(tag)+1+20)
-	if st.Metanet {
-		state = append(state, 0x04)
-		state = append(state, core.MetaFlag...)
-	} else {
-		// Explicit empty push so NektarAnchor's OP_1 OP_SPLIT metaFlag parser stays aligned.
-		state = append(state, 0x00)
-	}
+	state = append(state, 0x04)
+	state = append(state, core.MetaFlag...)
 	state = append(state, ownerPubBytes...)
 	state = append(state, core.U64LE(st.N)...)
 	state = append(state, core.U64LE(st.Size)...)

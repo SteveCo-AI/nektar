@@ -228,9 +228,10 @@ func (s *Service) signAndCommitReceipt(
 	// Atomically commit receipt fragment (__receipts__), receipts index, and citation edges in ONE SQLite tx!
 	now := rcp.Timestamp
 	prov := core.Provenance{
-		Source:  "receipt",
-		Time:    now,
-		ModelID: s.modelID.Provider + "/" + s.modelID.Release,
+		Source:    "receipt",
+		Time:      now,
+		ModelID:   s.modelID.Provider + "/" + s.modelID.Release,
+		SignerPub: rcp.IssuerPub,
 	}
 	sigBytes, err := s.port.SignDigest(ctx, core.ProvenanceDigest(bodyJSON, prov))
 	if err != nil {
@@ -301,6 +302,7 @@ type groundingFetcher struct {
 	requireSettledSPV bool
 	spvMemos          map[recallBatchKey]*contracts.AnchorBatchMemo
 	supCache          map[string]map[int64]int64
+	hasPrivateCite    bool
 }
 
 func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef) (bool, string, string) {
@@ -326,12 +328,16 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 	if err != nil || !dec.Allow || !verifyStoredFragmentLeaf(r) {
 		return false, "", ""
 	}
+	// Verify-before-decrypt: check SPV settlement BEFORE opening encrypted payloads.
+	if gf.requireSettledSPV && !gf.verifySettledSPV(ctx, r) {
+		return false, "", ""
+	}
 	pt, ok := gf.svc.openFragmentPlaintext(ctx, r, gf.openOpts)
 	if !ok {
 		return false, "", ""
 	}
-	if gf.requireSettledSPV && !gf.verifySettledSPV(ctx, r) {
-		return false, "", ""
+	if !r.Public || r.Level > 0 || r.BorgGroup != "" || r.LatticeEpoch > 0 {
+		gf.hasPrivateCite = true
 	}
 	return true, gf.svc.appendAcceptedEdgeAtoms(ref.Shard, ref.Seq, string(pt)), r.HDP
 }
@@ -431,6 +437,8 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 		OntologyCommitHash:  ontHead,
 		RuleRefs:            ruleRefs,
 		Derivations:         report.Derivations,
+		GroundedClaims:      report.Kept,
+		PrivateCitations:    gf.hasPrivateCite,
 		TruthNote:           reasoning.TruthNote,
 		Delegations:         in.Delegations,
 		Payment:             in.Payment,
@@ -749,7 +757,78 @@ func (s *Service) verifyDerivationFactAtom(
 	return fmt.Errorf("atom %s not found in fragment %s#%d", wantAtom.String(), ref.Shard, ref.Seq)
 }
 
+func (s *Service) collectActiveABoxFactsForShards(ctx context.Context, refs []reasoning.FragmentRef) []string {
+	seenShards := make(map[string]bool)
+	openOpts := openPlaintextOpts{principal: ownerPrincipal(), callerPub: s.port.IdentityPubHex()}
+	var facts []string
+	for _, ref := range refs {
+		if ref.Shard == "" || seenShards[ref.Shard] {
+			continue
+		}
+		seenShards[ref.Shard] = true
+		sup := s.CollectSupersededSeqs(ref.Shard)
+		recs, err := s.db.ListFragments(ref.Shard)
+		if err != nil {
+			continue
+		}
+		for _, r := range recs {
+			if r.Forgotten || sup[r.Seq] > 0 || !verifyStoredFragmentLeaf(r) {
+				continue
+			}
+			pt, ok := s.openFragmentPlaintext(ctx, r, openOpts)
+			if !ok {
+				continue
+			}
+			txt := s.appendAcceptedEdgeAtoms(r.Shard, r.Seq, string(pt))
+			for line := range strings.SplitSeq(txt, "\n") {
+				if atom, okA := reasoning.ParseGroundFact(line); okA {
+					facts = append(facts, atom.String())
+				} else if tr, okT := reasoning.ParseNTripleLine(line); okT {
+					if atoms, aErr := tr.ToMangleAtoms(); aErr == nil {
+						facts = append(facts, atoms...)
+					}
+				}
+			}
+		}
+	}
+	return facts
+}
+
+func (s *Service) collectReceiptRuleTexts(ctx context.Context, rcp *reasoning.Receipt) []string {
+	s.mu.RLock()
+	base := make([]reasoning.CommittedRule, len(s.committedRules))
+	copy(base, s.committedRules)
+	s.mu.RUnlock()
+	base = s.mergeCitedDomainRules(ctx, rcp.GroundedClaims, base)
+	seen := make(map[string]bool, len(base)+len(rcp.Derivations))
+	var out []string
+	for _, cr := range base {
+		if cr.RuleText != "" && !seen[cr.RuleText] {
+			seen[cr.RuleText] = true
+			out = append(out, cr.RuleText)
+		}
+	}
+	var walk func(st *reasoning.DerivationStep)
+	walk = func(st *reasoning.DerivationStep) {
+		if st == nil {
+			return
+		}
+		if st.RuleText != "" && !seen[st.RuleText] {
+			seen[st.RuleText] = true
+			out = append(out, st.RuleText)
+		}
+		for i := range st.Premises {
+			walk(st.Premises[i].Step)
+		}
+	}
+	for i := range rcp.Derivations {
+		walk(&rcp.Derivations[i])
+	}
+	return out
+}
+
 func (s *Service) verifyReceiptDerivations(
+	ctx context.Context,
 	rcp *reasoning.Receipt,
 	factPlaintextByRef map[reasoning.FragmentRef]verifiedFactInfo,
 	ruleHashesByRef map[reasoning.FragmentRef]map[string]bool,
@@ -768,14 +847,67 @@ func (s *Service) verifyReceiptDerivations(
 		}
 		return nil
 	}
+	var negFacts, negRules []string
+	negLoaded := false
+	negVer := func(positiveAtom string) error {
+		if !negLoaded {
+			negFacts = s.collectActiveABoxFactsForShards(ctx, rcp.FragmentRefs)
+			negRules = s.collectReceiptRuleTexts(ctx, rcp)
+			negLoaded = true
+		}
+		return reasoning.CheckNotEntailed(negFacts, negRules, positiveAtom)
+	}
 	for i := range rcp.Derivations {
-		if dErr := reasoning.VerifyDerivationProof(&rcp.Derivations[i], factVer, ruleVer); dErr != nil {
+		if dErr := reasoning.VerifyDerivationProofWithNegation(&rcp.Derivations[i], factVer, ruleVer, negVer); dErr != nil {
 			out.Verdict = "red"
 			out.OK = false
 			out.Reason = fmt.Sprintf("derivation proof %d invalid: %v", i, dErr)
 			return false
 		}
 		out.DerivationsVerified++
+	}
+	return true
+}
+
+func (s *Service) verifyReceiptClaimsAndAnswer(
+	ctx context.Context,
+	rcp *reasoning.Receipt,
+	factPlaintextByRef map[reasoning.FragmentRef]verifiedFactInfo,
+	out *ReceiptVerification,
+) bool {
+	if len(rcp.GroundedClaims) == 0 || rcp.ZKAttestation != nil {
+		return true
+	}
+	texts := make([]string, len(rcp.GroundedClaims))
+	for i, c := range rcp.GroundedClaims {
+		texts[i] = c.Text
+	}
+	if rcp.Answer != strings.Join(texts, " ") {
+		out.Verdict = "red"
+		out.OK = false
+		out.Reason = "receipt answer does not match committed groundedClaims"
+		return false
+	}
+	if out.CitationsMissing > 0 || out.CitationsInvalid > 0 {
+		return true
+	}
+	s.mu.RLock()
+	rules := make([]reasoning.CommittedRule, len(s.committedRules))
+	copy(rules, s.committedRules)
+	s.mu.RUnlock()
+	rules = s.mergeCitedDomainRules(ctx, rcp.GroundedClaims, rules)
+	rep, err := reasoning.GroundWithProofs(rcp.GroundedClaims, func(ref reasoning.FragmentRef) (bool, string, string) {
+		info, ok := factPlaintextByRef[ref]
+		if !ok {
+			return false, "", ""
+		}
+		return true, s.appendAcceptedEdgeAtoms(ref.Shard, ref.Seq, info.text), info.hdp
+	}, "remove", rules)
+	if err != nil || len(rep.Kept) != len(rcp.GroundedClaims) {
+		out.Verdict = "red"
+		out.OK = false
+		out.Reason = "receipt claims failed re-grounding against verified cited fragments"
+		return false
 	}
 	return true
 }
@@ -803,7 +935,10 @@ func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*Recei
 		return out, nil
 	}
 	factPlaintextByRef := s.verifyReceiptCitations(ctx, rcp, out)
-	if !s.verifyReceiptDerivations(rcp, factPlaintextByRef, ruleHashesByRef, out) {
+	if !s.verifyReceiptDerivations(ctx, rcp, factPlaintextByRef, ruleHashesByRef, out) {
+		return out, nil
+	}
+	if !s.verifyReceiptClaimsAndAnswer(ctx, rcp, factPlaintextByRef, out) {
 		return out, nil
 	}
 
@@ -840,7 +975,51 @@ func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*Recei
 	return out, nil
 }
 
-// OnRevision returns receipt hashes citing (shard, seq) so downstream consumers can re-ground on edits.
+// OnRevision returns receipt hashes citing (shard, seq) or any transitive refinement/supersession descendant.
 func (s *Service) OnRevision(_ context.Context, shard string, seq int64) ([]string, error) {
-	return s.db.CitingReceipts(shard, seq)
+	children := make(map[int64][]int64)
+	if frags, err := s.db.ListFragments(shard); err == nil {
+		for _, f := range frags {
+			if f.Forgotten {
+				continue
+			}
+			if f.Supersedes > 0 {
+				children[f.Supersedes] = append(children[f.Supersedes], f.Seq)
+			}
+			if len(f.Provenance) > 0 {
+				if prov, pErr := core.ParseProvenance(f.Provenance); pErr == nil {
+					for _, e := range prov.Refines {
+						if (e.TargetShard == "" || e.TargetShard == shard) && e.TargetSeq > 0 {
+							children[e.TargetSeq] = append(children[e.TargetSeq], f.Seq)
+						}
+					}
+				}
+			}
+		}
+	}
+	visited := map[int64]bool{seq: true}
+	queue := []int64{seq}
+	seenReceipts := make(map[string]bool)
+	var out []string
+	for len(queue) > 0 && len(visited) <= 256 {
+		cur := queue[0]
+		queue = queue[1:]
+		rcps, err := s.db.CitingReceipts(shard, cur)
+		if err != nil && cur == seq {
+			return nil, err
+		}
+		for _, rh := range rcps {
+			if !seenReceipts[rh] {
+				seenReceipts[rh] = true
+				out = append(out, rh)
+			}
+		}
+		for _, ch := range children[cur] {
+			if !visited[ch] {
+				visited[ch] = true
+				queue = append(queue, ch)
+			}
+		}
+	}
+	return out, nil
 }

@@ -663,7 +663,7 @@ func saveDevGroth16Cache(cacheDirs []string, tag string, pk groth16.ProvingKey, 
 // so dev/regtest/testnet nodes match the embedded dev NektarGrothClaim.json without committing a multi-MB .pk file.
 // NEVER accepted on BSV mainnet (gated by ErrMainnetDevGroth16VK).
 func (e *Engine) loadOrBuildDevGroth16(ccs constraint.ConstraintSystem) (groth16.ProvingKey, groth16.VerifyingKey, error) {
-	const tag = "onchain_verdict_dev_v1"
+	const tag = "onchain_verdict_dev_v2"
 	cacheDirs := []string{}
 	if d := e.srs.cacheDir(); d != "" {
 		cacheDirs = append(cacheDirs, d)

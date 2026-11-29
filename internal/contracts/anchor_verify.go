@@ -207,10 +207,13 @@ func verifyChainTail(bundle ProofBundle, anchorTx *transaction.Transaction, pars
 	last := bundle.ChainTail[len(bundle.ChainTail)-1]
 	txidStr := anchorTx.TxID().String()
 	if last.TxID != bundle.Anchor.TxID || last.TxID != txidStr || last.N != state.N || last.Size != state.Size ||
-		!strings.EqualFold(last.R, hex.EncodeToString(state.R)) || !strings.EqualFold(last.Rp, hex.EncodeToString(state.Rp)) {
+		!strings.EqualFold(last.R, hex.EncodeToString(state.R)) || !strings.EqualFold(last.Rp, hex.EncodeToString(state.Rp)) ||
+		(last.StateHash != "" && !strings.EqualFold(last.StateHash, hex.EncodeToString(state.StateHash))) ||
+		(last.MmrRoot != "" && !strings.EqualFold(last.MmrRoot, hex.EncodeToString(state.MmrRoot))) {
 		return &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: "chainTail head mismatches on-chain anchor"}
 	}
 	prevRp := core.Zero32Bytes()
+	mmr, _ := core.NewMMR(nil)
 	var prevLinkTx *transaction.Transaction
 	for i, link := range bundle.ChainTail {
 		if link.N != uint64(i) {
@@ -224,7 +227,16 @@ func verifyChainTail(bundle ProofBundle, anchorTx *transaction.Transaction, pars
 		if !core.EqualBytes(rpBytes, core.ChainRpWithTag(state.Tag, prevRp, rBytes, link.Size)) {
 			return &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("R' link broken at n=%d", i)}
 		}
-		curLinkTx, curLinkBeef, fail := resolveChainTailLinkTx(i, len(bundle.ChainTail), link, anchorTx, parsedBeef)
+		if _, mErr := mmr.Append(rBytes); mErr != nil {
+			return &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("MMR append failed at n=%d", i)}
+		}
+		wantMmrHex := hex.EncodeToString(mmr.Root())
+		if link.MmrRoot != "" && !strings.EqualFold(link.MmrRoot, wantMmrHex) {
+			return &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("MmrRoot link broken at n=%d", i)}
+		}
+		linkWithMMR := link
+		linkWithMMR.MmrRoot = wantMmrHex
+		curLinkTx, curLinkBeef, fail := resolveChainTailLinkTx(i, len(bundle.ChainTail), linkWithMMR, anchorTx, parsedBeef)
 		if fail != nil {
 			return fail
 		}
@@ -232,7 +244,7 @@ func verifyChainTail(bundle ProofBundle, anchorTx *transaction.Transaction, pars
 			if len(bundle.ChainTail) > 1 {
 				return &VerifyResult{OK: false, Reason: "UTXOLineageBroken", Detail: fmt.Sprintf("missing anchor transaction at n=%d to verify intermediate state and UTXO lineage", i)}
 			}
-		} else if fail := verifyChainTailLinkState(i, link, curLinkTx, state, rBytes, rpBytes); fail != nil {
+		} else if fail := verifyChainTailLinkState(i, linkWithMMR, curLinkTx, state, rBytes, rpBytes); fail != nil {
 			return fail
 		}
 		if i > 0 {

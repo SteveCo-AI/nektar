@@ -34,17 +34,18 @@ type ZKCredentialRecord struct {
 // BatchAnchorZKMeta records the exact preimage components hashed into ComputeBatchMetaHashV2 so verifiers
 // can recompute NektarAnchor.StateHash and confirm zkRoot is consensus-committed on BSV L1.
 type BatchAnchorZKMeta struct {
-	Version      int    `json:"v"` // 2 = ComputeBatchMetaHashV2
-	TreeHash     string `json:"treeHash,omitempty"`
-	PolicyHash   string `json:"policyHash,omitempty"`
-	OntologyHash string `json:"ontologyHash,omitempty"`
-	ZKRoot       string `json:"zkRoot"`
-	PrevStateQ   string `json:"prevStateQ,omitempty"`
-	MmrRoot      string `json:"mmrRoot,omitempty"`
-	RootHex      string `json:"rootHex,omitempty"`
-	StateHash    string `json:"stateHash,omitempty"`
-	AnchorTxID   string `json:"anchorTxid,omitempty"`
-	BatchSize    int    `json:"batchSize,omitempty"`
+	Version        int    `json:"v"` // 2 = ComputeBatchMetaHashV2
+	TreeHash       string `json:"treeHash,omitempty"`
+	PolicyHash     string `json:"policyHash,omitempty"`
+	OntologyHash   string `json:"ontologyHash,omitempty"`
+	HeadStepStateQ string `json:"headStepStateQ,omitempty"`
+	ZKRoot         string `json:"zkRoot"`
+	PrevStateQ     string `json:"prevStateQ,omitempty"`
+	MmrRoot        string `json:"mmrRoot,omitempty"`
+	RootHex        string `json:"rootHex,omitempty"`
+	StateHash      string `json:"stateHash,omitempty"`
+	AnchorTxID     string `json:"anchorTxid,omitempty"`
+	BatchSize      int    `json:"batchSize,omitempty"`
 }
 
 func (d *DB) migrateZK() error {

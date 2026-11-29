@@ -58,6 +58,38 @@ func derivationStepToCBOR(d DerivationStep) cbor.Map {
 	return dm
 }
 
+func quoteCiteToCBOR(q QuoteCite) cbor.Map {
+	return cbor.Map{
+		{Key: uint64(1), Val: q.Quote},
+		{Key: uint64(2), Val: q.Shard},
+		{Key: uint64(3), Val: q.Seq},
+	}
+}
+
+func claimsToCBOR(claims []Claim) []cbor.Value {
+	arr := make([]cbor.Value, len(claims))
+	for i, c := range claims {
+		cm := cbor.Map{
+			{Key: uint64(1), Val: c.Text},
+		}
+		if c.Literal != "" {
+			cm = append(cm, cbor.Pair{Key: uint64(2), Val: c.Literal})
+		}
+		if len(c.Cites) > 0 {
+			cm = append(cm, cbor.Pair{Key: uint64(3), Val: fragmentRefsToCBOR(c.Cites)})
+		}
+		if len(c.Quotes) > 0 {
+			qs := make([]cbor.Value, len(c.Quotes))
+			for j, q := range c.Quotes {
+				qs[j] = quoteCiteToCBOR(q)
+			}
+			cm = append(cm, cbor.Pair{Key: uint64(4), Val: qs})
+		}
+		arr[i] = cm
+	}
+	return arr
+}
+
 // EncodeReceiptCBOR encodes r into canonical RFC 8949 CDE CBOR for deterministic hashing and signing.
 func EncodeReceiptCBOR(r Receipt) ([]byte, error) {
 	if r.TruthNote == "" {
@@ -157,6 +189,12 @@ func EncodeReceiptCBOR(r Receipt) ([]byte, error) {
 			zm = append(zm, cbor.Pair{Key: uint64(6), Val: r.ZKAttestation.VerdictTxID})
 		}
 		m = append(m, cbor.Pair{Key: uint64(19), Val: zm})
+	}
+	if len(r.GroundedClaims) > 0 {
+		m = append(m, cbor.Pair{Key: uint64(20), Val: claimsToCBOR(r.GroundedClaims)})
+	}
+	if r.PrivateCitations {
+		m = append(m, cbor.Pair{Key: uint64(21), Val: true})
 	}
 	return core.EncodeCBOR(m)
 }

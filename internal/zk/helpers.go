@@ -360,6 +360,10 @@ func VerifyAnchorMetaV2(meta store.BatchAnchorZKMeta, batchRootRHex, anchorState
 	if err != nil {
 		return err
 	}
+	stepQ, err := decOpt32(meta.HeadStepStateQ)
+	if err != nil {
+		return err
+	}
 	prevQ, err := decOpt32(meta.PrevStateQ)
 	if err != nil {
 		return err
@@ -376,7 +380,7 @@ func VerifyAnchorMetaV2(meta store.BatchAnchorZKMeta, batchRootRHex, anchorState
 	if err != nil || len(wantQ) != 32 {
 		return errors.New("zk: invalid 32-byte anchor stateHash")
 	}
-	metaHash := core.ComputeBatchMetaHashV2(treeH, polH, ontH, zkRoot)
+	metaHash := core.ComputeBatchMetaHashV2WithStepQ(treeH, polH, ontH, zkRoot, stepQ)
 	gotQ := core.ChainStateQ(prevQ, rootR, metaHash, mmrR)
 	if !bytes.Equal(gotQ, wantQ) {
 		return errors.New("zk: zkRoot does not match consensus-committed NektarAnchor.StateHash")

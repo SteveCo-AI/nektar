@@ -132,4 +132,33 @@ func TestCommittedTriplesDLLiteOntologyAndProofCarryingInference(t *testing.T) {
 	if cons.Consistent || len(cons.Conflicts) == 0 || len(cons.DeonticViolations) == 0 {
 		t.Fatalf("expected disjointness conflict + deontic violation, got: %+v", cons)
 	}
+
+	// 6. Polarity-safe quote grounding rejects negated claims citing affirmative quotes!
+	if claimSupportedByQuotes("Alice is NOT authorized to export PHI.", []string{"alice is authorized to export phi"}) {
+		t.Fatal("expected polarity inversion to be rejected by claimSupportedByQuotes")
+	}
+	if !claimSupportedByQuotes("Alice is authorized to export PHI.", []string{"alice is authorized to export phi"}) {
+		t.Fatal("expected matching polarity quote to pass claimSupportedByQuotes")
+	}
+
+	// 7. Stratified negation verification rejects forged negated premise when positive atom is entailed!
+	negRule := `clearance_active(X) :- holder(X), !revoked(X).`
+	negStep, negOK, err := EntailsWithProof(
+		[]CommittedFact{{Atom: `holder("alice")`, Ref: FragmentRef{Shard: "s", Seq: 1}}},
+		[]CommittedRule{{RuleText: negRule, RuleHash: ComputeRuleHash(negRule), Ref: &FragmentRef{Shard: "__ontology__", Seq: 1}}},
+		`clearance_active("alice")`,
+	)
+	if err != nil || !negOK || negStep == nil {
+		t.Fatalf("expected stratified negation proof, got step=%v ok=%v err=%v", negStep, negOK, err)
+	}
+	if err := VerifyDerivationProofWithNegation(
+		negStep,
+		func(_ FragmentRef, _, _ string) error { return nil },
+		func(_ *FragmentRef, _, _ string) error { return nil },
+		func(pos string) error {
+			return CheckNotEntailed([]string{`holder("alice")`, `revoked("alice")`}, []string{negRule}, pos)
+		},
+	); err == nil {
+		t.Fatal("expected VerifyDerivationProofWithNegation to reject falsified !revoked(\"alice\")")
+	}
 }

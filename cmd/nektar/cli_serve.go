@@ -169,7 +169,7 @@ func applyExtraDiscoveryHosts(rt *runtimeBundle, hostsFlag string) {
 }
 
 func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic.Pointer[server.App]) (*autonomy.Watchdog, *backup.Manager, func()) {
-	watchdog := autonomy.NewWatchdog(autonomy.DefaultConfigFromEnv(
+	wdCfg := autonomy.DefaultConfigFromEnv(
 		rt.mem.Chain().Network(),
 		rt.disc.ActiveHosts(), //nolint:contextcheck // discovery.ActiveHosts has no context parameter
 		func(reason string) {
@@ -178,7 +178,11 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 				a.BroadcastDashboardEvent("autonomy_tripped")
 			}
 		},
-	))
+	)
+	if rt.mem.Chain().Network() != "memory" {
+		wdCfg.ConsensusTipProbe = rt.mem.Chain().ConsensusTipTime
+	}
+	watchdog := autonomy.NewWatchdog(wdCfg)
 	if sg := rt.mem.Chain().SpendGuard(); sg != nil {
 		sg.SetPreCheck(watchdog.AllowAutonomousSpend)
 	}

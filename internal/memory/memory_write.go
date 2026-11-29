@@ -356,7 +356,7 @@ func extractDistilledRememberGraph(in RememberInput) (rememberGraphResult, error
 	return out, nil
 }
 
-func (s *Service) extractRememberGraph(ctx context.Context, in RememberInput, class string) (rememberGraphResult, error) {
+func (s *Service) extractRememberGraph(ctx context.Context, in RememberInput, class string, isEncrypted bool) (rememberGraphResult, error) {
 	if strings.TrimSpace(in.Ontology) == "" {
 		if len(in.DistilledEdges) > 0 {
 			return extractDistilledRememberGraph(in)
@@ -385,8 +385,8 @@ func (s *Service) extractRememberGraph(ctx context.Context, in RememberInput, cl
 		return out, nil
 	}
 	eval := s.JevEvaluator()
-	if eval != nil && in.BorgGroup != "" {
-		// Borg-encrypted secrets never leave the node to an external matcher unless explicitly permitted by Cedar.
+	if eval != nil && isEncrypted {
+		// Encrypted fragments (CLKA or Borg) never leave the node to an external matcher unless explicitly permitted by Cedar.
 		if dec, aErr := s.AuthorizeAction(policy.JevMatcherPrincipal, "disclose", policy.Resource{
 			Type:  "Fragment",
 			ID:    in.Shard + "#extract",
@@ -409,7 +409,11 @@ func (s *Service) extractRememberGraph(ctx context.Context, in RememberInput, cl
 	return out, nil
 }
 
-func populateRememberTriplesJSON(in RememberInput, extractionRes *jevgraph.ExtractionResult, rec *store.FragmentRecord) {
+func populateRememberTriplesJSON(in RememberInput, isEncrypted bool, extractionRes *jevgraph.ExtractionResult, rec *store.FragmentRecord) {
+	// Never persist plaintext triples_json in SQLite for CLKA- or Borg-encrypted fragments!
+	if isEncrypted {
+		return
+	}
 	if len(in.Triples) > 0 {
 		if rawTriples, tErr := json.Marshal(in.Triples); tErr == nil {
 			rec.TriplesJSON = rawTriples
@@ -868,8 +872,8 @@ func persistRememberGraphAndNMUTx(rtx *store.RepoTx, stored store.FragmentRecord
 		if mErr := rtx.SaveFragmentGraphMeta(stored.Shard, stored.Seq, p.graph.ontologyID, p.graph.edgesRoot); mErr != nil {
 			return mErr
 		}
-		// Never persist plaintext extracted triples into SQLite for Borg-group secrets OR quarantined mismatched purchases!
-		if p.graph.extractionRes != nil && p.in.BorgGroup == "" && !p.in.QuarantineEdges && len(p.graph.extractionRes.Edges) > 0 {
+		// Never persist plaintext extracted triples into SQLite for CLKA/Borg-encrypted secrets OR quarantined mismatched purchases!
+		if p.graph.extractionRes != nil && !p.isEncrypted && !p.in.QuarantineEdges && len(p.graph.extractionRes.Edges) > 0 {
 			rows := make([]store.KnowledgeEdgeRow, 0, len(p.graph.extractionRes.Edges))
 			for _, e := range p.graph.extractionRes.Edges {
 				rows = append(rows, edgeToStoreRow(stored.Shard, stored.Seq, p.now, e))
@@ -1014,6 +1018,119 @@ func (s *Service) validateAndAuthorizeRemember(in *RememberInput) (branch, normP
 	return branch, normPath, nil
 }
 
+func appendEncryptedGraphAtoms(in *RememberInput, isEncrypted bool, graph rememberGraphResult) {
+	if !isEncrypted || in.QuarantineEdges || graph.extractionRes == nil || len(in.Blob) > 0 {
+		return
+	}
+	var extra []string
+	for _, e := range graph.extractionRes.Edges {
+		if e.Status != jevgraph.EdgeAccepted {
+			continue
+		}
+		extra = append(extra, knowledgeEdgeToMangleAtoms(edgeToStoreRow(in.Shard, 0, 0, e))...)
+	}
+	if len(extra) == 0 {
+		return
+	}
+	joined := strings.Join(extra, "\n")
+	if strings.TrimSpace(in.Text) == "" {
+		in.Text = joined
+	} else {
+		in.Text = strings.TrimRight(in.Text, "\n") + "\n" + joined
+	}
+}
+
+func (s *Service) checkRememberOntologyConsistency(ctx context.Context, in RememberInput, graph rememberGraphResult) error {
+	if len(in.Triples) == 0 && (graph.extractionRes == nil || graph.extractionRes.AcceptedCount == 0) {
+		return nil
+	}
+	s.mu.RLock()
+	rules := make([]reasoning.CommittedRule, len(s.committedRules))
+	copy(rules, s.committedRules)
+	s.mu.RUnlock()
+	if graph.ontologyID != "" {
+		rules = append(rules, s.domainOntologyCommittedRules(ctx, map[string]bool{strings.ToLower(graph.ontologyID): true})...)
+	}
+	if len(rules) == 0 {
+		return nil
+	}
+	var ruleStrs []string
+	for _, r := range rules {
+		if strings.TrimSpace(r.RuleText) != "" {
+			ruleStrs = append(ruleStrs, r.RuleText)
+		}
+	}
+	var factStrs []string
+	for _, tr := range in.Triples {
+		if fin, err := reasoning.FinalizeTriple(tr); err == nil {
+			if atoms, aErr := fin.ToMangleAtoms(); aErr == nil {
+				factStrs = append(factStrs, atoms...)
+			}
+		}
+	}
+	if graph.extractionRes != nil && !in.QuarantineEdges {
+		for _, e := range graph.extractionRes.Edges {
+			if e.Status == jevgraph.EdgeAccepted {
+				if atoms, aErr := e.Triple.ToMangleAtoms(); aErr == nil {
+					factStrs = append(factStrs, atoms...)
+				}
+			}
+		}
+	}
+	if len(factStrs) == 0 {
+		return nil
+	}
+	rep, err := reasoning.CheckOntologyConsistency(factStrs, ruleStrs)
+	if err != nil {
+		return fmt.Errorf("memory: pre-commit ontology consistency check: %w", err)
+	}
+	if rep != nil && !rep.Consistent {
+		return fmt.Errorf("memory: pre-commit ontology conflict rejected write: %s", strings.Join(rep.Conflicts, "; "))
+	}
+	return nil
+}
+
+func (s *Service) enforcePremiseLevelFloor(in *RememberInput, resolvedRefines []core.RefinementEdge) error {
+	minFloor := in.Level
+	if in.Supersedes > 0 {
+		if tgt, err := s.db.GetFragment(in.Shard, in.Supersedes); err == nil && tgt.Level > minFloor {
+			minFloor = tgt.Level
+		}
+	}
+	for _, e := range resolvedRefines {
+		sh := e.TargetShard
+		if sh == "" {
+			sh = in.Shard
+		}
+		if e.TargetSeq > 0 {
+			if tgt, err := s.db.GetFragment(sh, e.TargetSeq); err == nil && tgt.Level > minFloor {
+				minFloor = tgt.Level
+			}
+		}
+	}
+	if minFloor <= in.Level {
+		return nil
+	}
+	in.Level = minFloor
+	writePrincipal := ownerPrincipal()
+	if in.Principal != nil && in.Principal.ID != "" {
+		writePrincipal = *in.Principal
+	}
+	if dec, aErr := s.AuthorizeAction(writePrincipal, "write", policy.Resource{
+		Type:  "Fragment",
+		ID:    in.Shard + "#new",
+		Level: int64(in.Level),
+		Shard: in.Shard,
+		Class: in.Class,
+	}); aErr != nil || !dec.Allow {
+		if aErr != nil {
+			return fmt.Errorf("memory: cedar write policy error at premise floor %d: %w", in.Level, aErr)
+		}
+		return fmt.Errorf("memory: premise level floor %d exceeds principal write clearance %d", in.Level, writePrincipal.Level)
+	}
+	return nil
+}
+
 func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, branch, normPath string, resolvedRefines []core.RefinementEdge) (rememberTxParams, error) {
 	src := in.Source
 	if src == "" {
@@ -1026,6 +1143,15 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 	useCLKA := !in.Public && in.BorgGroup == "" && !IsSystemShard(in.Shard)
 	isEncrypted := in.BorgGroup != "" || useCLKA
 
+	graph, err := s.extractRememberGraph(ctx, in, class, isEncrypted)
+	if err != nil {
+		return rememberTxParams{}, err
+	}
+	if err := s.checkRememberOntologyConsistency(ctx, in, graph); err != nil {
+		return rememberTxParams{}, err
+	}
+	appendEncryptedGraphAtoms(&in, isEncrypted, graph)
+
 	modelID := s.modelID.Provider + "/" + s.modelID.Release
 	if override := strings.TrimSpace(in.ModelIDOverride); override != "" {
 		if len(override) > 128 {
@@ -1033,14 +1159,19 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 		}
 		modelID = override
 	}
+	signerPubHex := ""
+	if signPub, pErr := s.port.SigningPubKey(ctx); pErr == nil && signPub != nil {
+		signerPubHex = hex.EncodeToString(signPub.Compressed())
+	}
 	now := time.Now().Unix()
 	prov := core.Provenance{
-		Source:   src,
-		Time:     now,
-		ModelID:  modelID,
-		Modality: in.Modality,
-		Refines:  resolvedRefines,
-		CodePins: in.CodePins,
+		Source:    src,
+		Time:      now,
+		ModelID:   modelID,
+		Modality:  in.Modality,
+		Refines:   resolvedRefines,
+		CodePins:  in.CodePins,
+		SignerPub: signerPubHex,
 	}
 
 	mediaType := strings.TrimSpace(in.MediaType)
@@ -1073,11 +1204,6 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 	if err := s.sealRememberFragment(ctx, in, hdp, data, useCLKA, &rec); err != nil {
 		return rememberTxParams{}, err
 	}
-
-	graph, err := s.extractRememberGraph(ctx, in, class)
-	if err != nil {
-		return rememberTxParams{}, err
-	}
 	dataHashHex := hex.EncodeToString(core.SHA256(data))
 	if len(contentSHA) == 32 {
 		dataHashHex = hex.EncodeToString(contentSHA)
@@ -1105,7 +1231,7 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 	} else if in.Extra != nil && strings.TrimSpace(in.Extra["ontologyId"]) != "" {
 		rec.OntologyID = strings.ToLower(strings.TrimSpace(in.Extra["ontologyId"]))
 	}
-	populateRememberTriplesJSON(in, graph.extractionRes, &rec)
+	populateRememberTriplesJSON(in, isEncrypted, graph.extractionRes, &rec)
 
 	computedNMU, err := s.resolveRememberNMU(ctx, in, rec, data, graph)
 	if err != nil {
@@ -1142,6 +1268,9 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 	}
 	resolvedRefines, err := s.resolveRememberRefinements(in)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.enforcePremiseLevelFloor(&in, resolvedRefines); err != nil {
 		return nil, err
 	}
 	txParams, err := s.buildRememberTxParams(ctx, in, branch, normPath, resolvedRefines)

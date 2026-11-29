@@ -33,7 +33,16 @@ type OnChainVerdictCircuit struct {
 	QueryIdLo     frontend.Variable
 	QueryIdHi     frontend.Variable
 	SellerPkhFr   frontend.Variable
-	ZKLeaf        frontend.Variable
+	PayloadHash   frontend.Variable
+	OntLo         frontend.Variable
+	OntHi         frontend.Variable
+	EdgesLo       frontend.Variable
+	EdgesHi       frontend.Variable
+	UnitCount     frontend.Variable
+	Grade         frontend.Variable
+	Level         frontend.Variable
+	Distilled     frontend.Variable
+	CreatedAt     frontend.Variable
 	Index         frontend.Variable
 	Siblings      [poseidon2.TreeDepth]frontend.Variable
 }
@@ -70,10 +79,23 @@ func (c *OnChainVerdictCircuit) Define(api frontend.API) error {
 		return err
 	}
 
-	// 2. Verify secret ZKLeaf ∈ ZKRoot with 0 <= Index < BatchSize.
-	poseidon2.VerifyInclusionInCircuit(api, perm, c.ZKLeaf, c.ZKRoot, c.Index, c.BatchSize, c.Siblings)
+	// 2. Recompute structured ZKLeaf from (PayloadHash, SHALeaf == ReceiptHash, Ont, Edges, Meta),
+	//    enforce PII-scrubbed public-sale invariants (Distilled == 1, Level == 0),
+	//    and verify inclusion in ZKRoot with 0 <= Index < BatchSize.
+	api.AssertIsEqual(c.Distilled, 1)
+	api.AssertIsEqual(c.Level, 0)
+	packMeta := poseidon2.PackLeafMetaInCircuit(api, c.UnitCount, c.Grade, c.Level, c.Distilled, c.CreatedAt)
+	zkLeaf := poseidon2.ComputeZKLeafInCircuit(
+		api, perm,
+		c.PayloadHash,
+		c.ReceiptHashLo, c.ReceiptHashHi,
+		c.OntLo, c.OntHi,
+		c.EdgesLo, c.EdgesHi,
+		packMeta,
+	)
+	poseidon2.VerifyInclusionInCircuit(api, perm, zkLeaf, c.ZKRoot, c.Index, c.BatchSize, c.Siblings)
 
-	// 3. Bind (receiptHash, hWrapped, queryId, sellerPkh) into frozen Public Input 0 (StatementHash).
+	// 3. Bind (receiptHash==SHALeaf, hWrapped, queryId, sellerPkh) into frozen Public Input 0 (StatementHash).
 	gotStmt := poseidon2.HashInCircuit(
 		api, perm, poseidon2.DomZKVerdict,
 		c.ReceiptHashLo, c.ReceiptHashHi,

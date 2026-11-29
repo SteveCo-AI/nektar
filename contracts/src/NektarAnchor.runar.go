@@ -53,22 +53,3 @@ func (c *NektarAnchor) Rotate(sig runar.Sig, pubKey runar.PubKey, newOwnerPkh ru
 	runar.Assert(runar.Len(newOwnerPkh) == 20)
 	c.AddOutput(1, c.MetaFlag, c.GenesisOwner, c.N, c.Size, c.R, c.Rp, c.StateHash, c.MmrRoot, c.TagRprime, newOwnerPkh)
 }
-
-// WitnessSettle implements the §4.5 anchor witness co-spent as input1 of
-// NektarZkClaim.settleAnchored. Re-emits our continuation first (same state),
-// then [verdict, payout] with c.R embedded at the journalRoot field.
-func (c *NektarAnchor) WitnessSettle(sig runar.Sig, pubKey runar.PubKey, receiptHash runar.ByteString, queryId runar.ByteString, payeePkh runar.ByteString, verdictCode runar.ByteString, verdictSats runar.Bigint, payoutSats runar.Bigint, payoutPkh runar.ByteString) {
-	runar.Assert(runar.Hash160(pubKey) == c.OwnerPkh)
-	runar.Assert(runar.CheckSig(sig, pubKey))
-	runar.Assert(runar.Len(payeePkh) == 20 && runar.Len(payoutPkh) == 20)
-	runar.Assert(runar.Len(queryId) <= 75 && runar.Len(c.R) == 32 && runar.Len(receiptHash) == 32)
-	runar.Assert(verdictSats >= 1 && payoutSats >= 1)
-	e1 := runar.Cat(runar.Num2Bin(runar.Len(payeePkh), 1), payeePkh)
-	e2 := runar.Cat(runar.Num2Bin(runar.Len(queryId), 1), queryId)
-	e3 := runar.Cat(runar.Num2Bin(runar.Len(c.R), 1), c.R)
-	e4 := runar.Cat(runar.Num2Bin(runar.Len(receiptHash), 1), receiptHash)
-	vstate := runar.Cat(e4, runar.Cat(e3, runar.Cat(e2, e1)))
-	c.AddOutput(1, c.MetaFlag, c.GenesisOwner, c.N, c.Size, c.R, c.Rp, c.StateHash, c.MmrRoot, c.TagRprime, c.OwnerPkh)
-	c.AddRawOutput(verdictSats, runar.Cat(verdictCode, runar.Cat(runar.HexToBytes("6a"), vstate)))
-	c.AddRawOutput(payoutSats, runar.Cat(runar.HexToBytes("76a914"), runar.Cat(payoutPkh, runar.HexToBytes("88ac"))))
-}

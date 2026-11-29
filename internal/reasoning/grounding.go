@@ -104,9 +104,42 @@ func isMeaningfulQuote(nq string) bool {
 	return len(contentTokens(nq)) >= 2
 }
 
+var negationTokens = map[string]bool{
+	"not": true, "never": true, "no": true, "none": true, "without": true,
+	"cannot": true, "cant": true, "wont": true, "false": true, "failed": true,
+	"rejected": true, "denied": true, "disabled": true, "unverified": true,
+	"unauthorized": true, "invalid": true,
+}
+
+func hasNegationPolarity(s string) bool {
+	var cur []rune
+	check := func() bool {
+		if len(cur) == 0 {
+			return false
+		}
+		tok := strings.ToLower(string(cur))
+		cur = cur[:0]
+		return negationTokens[tok] || strings.HasSuffix(tok, "n_t")
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			cur = append(cur, r)
+		} else if r == '\'' && len(cur) > 0 {
+			cur = append(cur, '_')
+		} else if check() {
+			return true
+		}
+	}
+	return check()
+}
+
 // claimSupportedByQuotes checks that Claim.Text shares meaningful lexical overlap with
-// the verified verbatim quotes (at least 50% of unique claim content tokens, min 1).
+// the verified verbatim quotes (at least 50% of unique claim content tokens, min 1)
+// and rejects polarity inversions between claim and quote.
 func claimSupportedByQuotes(claimText string, verifiedQuotes []string) bool {
+	if hasNegationPolarity(claimText) != hasNegationPolarity(strings.Join(verifiedQuotes, " ")) {
+		return false
+	}
 	qSet := make(map[string]bool)
 	for _, q := range verifiedQuotes {
 		for _, tok := range contentTokens(q) {
@@ -353,6 +386,8 @@ type Receipt struct {
 	OntologyCommitHash  string           `json:"ontologyCommitHash,omitempty"`
 	RuleRefs            []FragmentRef    `json:"ruleRefs,omitempty"`
 	Derivations         []DerivationStep `json:"derivations,omitempty"`
+	GroundedClaims      []Claim          `json:"groundedClaims,omitempty"`
+	PrivateCitations    bool             `json:"privateCitations,omitempty"`
 	TruthNote           string           `json:"truthNote"`
 	Delegations         []Delegation     `json:"delegations,omitempty"`
 	Payment             *PaymentSummary  `json:"payment,omitempty"`

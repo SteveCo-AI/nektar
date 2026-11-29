@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/beevik/ntp"
 	"github.com/sony/gobreaker/v2"
 
 	"github.com/kryptokrates/nektar/internal/core"
@@ -65,7 +64,9 @@ type Config struct {
 	SlashBurstThreshold     int
 	PeerBreakerCooldown     time.Duration
 	PeerConsecutiveFailures uint32
-	// NTPProbe overrides the SNTP query function (defaults to github.com/beevik/ntp).
+	// ConsensusTipProbe queries witnessed BSV PoW header tip & 11-block MedianTimePast (zero SNTP side-channel).
+	ConsensusTipProbe func(ctx context.Context) (tipUnix uint32, mtpUnix uint32, err error)
+	// NTPProbe optionally overrides clock-offset sampling in unit tests.
 	NTPProbe   func(ctx context.Context, server string) (time.Duration, error)
 	HTTPClient *http.Client
 	Now        func() time.Time
@@ -190,12 +191,8 @@ func NewWatchdog(cfg Config) *Watchdog {
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = core.SafeHTTPClientForNetwork(cfg.Network, 4*time.Second)
 	}
-	if cfg.NTPProbe == nil && strings.ToLower(strings.TrimSpace(cfg.Network)) != "memory" {
-		cfg.NTPProbe = defaultNTPProbe
-	}
-
 	initClockStatus := "pending"
-	if cfg.NTPProbe == nil {
+	if cfg.NTPProbe == nil && cfg.ConsensusTipProbe == nil && len(cfg.HTTPDateURLs) == 0 {
 		initClockStatus = "disabled"
 	}
 
@@ -207,32 +204,6 @@ func NewWatchdog(cfg Config) *Watchdog {
 	}
 	w.spendBreaker = w.newSpendBreaker()
 	return w
-}
-
-func defaultNTPProbe(ctx context.Context, server string) (time.Duration, error) {
-	type res struct {
-		offset time.Duration
-		err    error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		r, err := ntp.QueryWithOptions(server, ntp.QueryOptions{Timeout: 3 * time.Second})
-		if err != nil {
-			ch <- res{err: err}
-			return
-		}
-		if err := r.Validate(); err != nil {
-			ch <- res{err: err}
-			return
-		}
-		ch <- res{offset: r.ClockOffset}
-	}()
-	select {
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	case out := <-ch:
-		return out.offset, out.err
-	}
 }
 
 func (w *Watchdog) newSpendBreaker() *gobreaker.CircuitBreaker[struct{}] {
@@ -272,9 +243,9 @@ func (w *Watchdog) newPeerBreaker(sellerPub string) *gobreaker.CircuitBreaker[st
 	})
 }
 
-// Start launches the periodic SNTP clock-skew monitoring loop (no-op when disabled on memory network).
+// Start launches the periodic consensus header / HTTPS clock-skew monitoring loop (no-op when disabled on memory network).
 func (w *Watchdog) Start(ctx context.Context) {
-	if w == nil || w.cfg.NTPProbe == nil {
+	if w == nil || (w.cfg.NTPProbe == nil && w.cfg.ConsensusTipProbe == nil && len(w.cfg.HTTPDateURLs) == 0) {
 		return
 	}
 	w.startMu.Lock()
@@ -324,47 +295,94 @@ func (w *Watchdog) Stop() {
 	w.wg.Wait()
 }
 
-// CheckClockNow queries all configured NTP servers in parallel, uses the median offset,
-// falls back to HTTP Date headers if UDP/123 is blocked, and updates trip/recovery hysteresis.
+func (w *Watchdog) probeConsensusTip(ctx context.Context) (time.Duration, string, bool, error) {
+	if w.cfg.ConsensusTipProbe == nil {
+		return 0, "", false, nil
+	}
+	tipUnix, mtpUnix, err := w.cfg.ConsensusTipProbe(ctx)
+	if err != nil {
+		return 0, "", false, err
+	}
+	now := w.now()
+	if mtpUnix > 0 {
+		mtpTime := time.Unix(int64(mtpUnix), 0)
+		// Consensus invariant: valid blocks have MTP <= network time; if local clock lags behind PoW MTP, flag positive skew!
+		if mtpTime.After(now) {
+			return mtpTime.Sub(now), "bsv-headers:mtp", true, nil
+		}
+	}
+	if tipUnix > 0 {
+		tipTime := time.Unix(int64(tipUnix), 0)
+		// Bitcoin consensus rejects headers >2h ahead of network time; if tip exceeds now+2h, local clock lags!
+		if tipTime.Sub(now) > 2*time.Hour {
+			return tipTime.Add(-2 * time.Hour).Sub(now), "bsv-headers:tip", true, nil
+		}
+		// Conversely if local clock jumped >6h ahead of witnessed PoW tip, cross-check HTTPS Date or flag staleness!
+		if now.Sub(tipTime) > 6*time.Hour {
+			if off, src, ok := w.probeHTTPDate(ctx); ok {
+				return off, src, true, nil
+			}
+			return 0, "", false, fmt.Errorf("witnessed BSV header tip lags local clock by %s", now.Sub(tipTime).Round(time.Second))
+		}
+	}
+	if off, src, ok := w.probeHTTPDate(ctx); ok {
+		return off, src, true, nil
+	}
+	return 0, "bsv-headers:mtp", true, nil
+}
+
+// CheckClockNow verifies local clock alignment against PoW-witnessed BSV headers (MedianTimePast/tip)
+// and configured HTTPS Hub Date headers (or optional test probe), updating trip/recovery hysteresis.
 func (w *Watchdog) CheckClockNow(ctx context.Context) (time.Duration, error) {
-	if w == nil || w.cfg.NTPProbe == nil {
+	if w == nil || (w.cfg.NTPProbe == nil && w.cfg.ConsensusTipProbe == nil && len(w.cfg.HTTPDateURLs) == 0) {
 		return 0, nil
 	}
-	type sample struct {
-		server string
-		offset time.Duration
-		err    error
-	}
-	servers := w.cfg.NTPServers
-	results := make(chan sample, len(servers))
-	for _, srv := range servers {
-		go func(host string) {
-			off, err := w.cfg.NTPProbe(ctx, host)
-			results <- sample{server: host, offset: off, err: err}
-		}(srv)
-	}
-	var good []sample
 	var lastErr error
-	for range servers {
-		s := <-results
-		if s.err == nil {
-			good = append(good, s)
-		} else {
-			lastErr = s.err
+	if w.cfg.NTPProbe != nil {
+		type sample struct {
+			server string
+			offset time.Duration
+			err    error
+		}
+		servers := w.cfg.NTPServers
+		results := make(chan sample, len(servers))
+		for _, srv := range servers {
+			go func(host string) {
+				off, err := w.cfg.NTPProbe(ctx, host)
+				results <- sample{server: host, offset: off, err: err}
+			}(srv)
+		}
+		var good []sample
+		for range servers {
+			s := <-results
+			if s.err == nil {
+				good = append(good, s)
+			} else {
+				lastErr = s.err
+			}
+		}
+		if len(good) > 0 {
+			sort.Slice(good, func(i, j int) bool { return good[i].offset < good[j].offset })
+			med := good[len(good)/2]
+			w.applyClockSample(med.offset, med.server, false, nil)
+			return med.offset, nil
 		}
 	}
 
-	if len(good) > 0 {
-		sort.Slice(good, func(i, j int) bool { return good[i].offset < good[j].offset })
-		med := good[len(good)/2]
-		w.applyClockSample(med.offset, med.server, false, nil)
-		return med.offset, nil
+	if off, src, ok, cErr := w.probeConsensusTip(ctx); ok {
+		w.applyClockSample(off, src, strings.HasPrefix(src, "http:"), lastErr)
+		return off, nil
+	} else if cErr != nil {
+		lastErr = cErr
 	}
 
-	// Graceful fallback when UDP port 123 is firewalled: cross-check HTTP Date headers on configured endpoints.
 	if off, src, ok := w.probeHTTPDate(ctx); ok {
-		w.applyClockSample(off, src, true, lastErr)
+		degraded := w.cfg.NTPProbe != nil || w.cfg.ConsensusTipProbe != nil
+		w.applyClockSample(off, src, degraded, lastErr)
 		return off, nil
+	}
+	if lastErr == nil && len(w.cfg.HTTPDateURLs) > 0 {
+		lastErr = errors.New("all HTTPS Date clock probes unreachable")
 	}
 
 	w.mu.Lock()

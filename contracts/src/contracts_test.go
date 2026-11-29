@@ -91,12 +91,6 @@ func TestNektarAnchorMethods(t *testing.T) {
 		c.Rotate(sig, pub, runar.HexToBytes("010203"))
 	})
 	c.Rotate(sig, pub, runar.Hash160(runar.Bob.PubKey))
-
-	// F-19: oversized queryId (>75B) must be rejected in WitnessSettle.
-	assertPanics(t, "oversized queryId", func() {
-		c.WitnessSettle(sig, pub, runar.Sha256("rcpt"), runar.ByteString(make([]byte, 76)), pkh, runar.HexToBytes("51"), 1, 1, pkh)
-	})
-	c.WitnessSettle(sig, pub, runar.Sha256("rcpt"), runar.ByteString("q-ok"), pkh, runar.HexToBytes("51"), 1, 1, pkh)
 }
 
 func TestNektarAgentVaultTwoKeyRules(t *testing.T) {

@@ -429,19 +429,51 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 		if r.Forgotten || (!in.IncludeSuperseded && superseded[r.Seq] > 0) {
 			continue
 		}
-		if !s.authorizeRecallRecord(polText, principal, action, r) {
+		if !s.authorizeRecallRecord(polText, principal, action, r) || !verifyStoredFragmentLeaf(r) {
 			continue
+		}
+		var preSPV *contracts.VerifyResult
+		if in.VerifySPV {
+			var okSPV bool
+			preSPV, okSPV = s.verifyRecallRecordSPV(ctx, r, buildState)
+			if !okSPV {
+				continue
+			}
 		}
 		plaintext, ok := s.openFragmentPlaintext(ctx, r, openOpts)
 		if !ok {
 			continue
 		}
-		out = append(out, s.buildRecalledFragment(ctx, r, string(plaintext), buildState))
+		noSPV := *buildState
+		noSPV.verifySPV = false
+		item := s.buildRecalledFragment(ctx, r, string(plaintext), &noSPV)
+		if preSPV != nil {
+			item.SPV = preSPV
+			if preSPV.AnchorState != "" {
+				item.AnchorState = preSPV.AnchorState
+			}
+		}
+		out = append(out, item)
 		if in.Limit > 0 && len(out) >= in.Limit {
 			break
 		}
 	}
 	return out, nil
+}
+
+func (s *Service) verifyRecallRecordSPV(ctx context.Context, r store.FragmentRecord, st *recallBuildState) (*contracts.VerifyResult, bool) {
+	if r.BatchN < 0 {
+		return nil, false
+	}
+	bk := recallBatchKey{shard: r.Shard, n: r.BatchN}
+	_, vr, nextMemo, pErr := s.proveWithMemo(ctx, r.Shard, r.Seq, policy.Principal{Type: "Agent", ID: "owner", Level: 100}, st.spvMemos[bk])
+	if nextMemo != nil {
+		st.spvMemos[bk] = nextMemo
+	}
+	if pErr != nil || vr == nil || !vr.OK {
+		return nil, false
+	}
+	return vr, true
 }
 
 type recallQueryCtx struct {
@@ -457,8 +489,9 @@ type recallQueryCtx struct {
 }
 
 type authorizedRecallRecord struct {
-	rec  store.FragmentRecord
-	text string
+	rec    store.FragmentRecord
+	text   string
+	preSPV *contracts.VerifyResult
 }
 
 func (s *Service) authorizeRecallRecord(polText string, principal policy.Principal, action string, r store.FragmentRecord) bool {
@@ -552,8 +585,16 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 		if r.Forgotten || (!in.IncludeSuperseded && qctx.superseded[r.Seq] > 0) {
 			continue
 		}
-		if !s.authorizeRecallRecord(qctx.polText, qctx.principal, qctx.action, r) {
+		if !s.authorizeRecallRecord(qctx.polText, qctx.principal, qctx.action, r) || !verifyStoredFragmentLeaf(r) {
 			continue
+		}
+		var preSPV *contracts.VerifyResult
+		if in.VerifySPV {
+			var okSPV bool
+			preSPV, okSPV = s.verifyRecallRecordSPV(ctx, r, qctx.buildState)
+			if !okSPV {
+				continue
+			}
 		}
 		plaintext, ok := s.openFragmentPlaintext(ctx, r, qctx.openOpts)
 		if !ok {
@@ -564,7 +605,7 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 		subHit := strings.Contains(strings.ToLower(text), qctx.qLower)
 		isPrivate := r.LatticeEpoch > 0 || r.BorgGroup != ""
 		if ftsHit || subHit || isPrivate {
-			matched = append(matched, authorizedRecallRecord{rec: r, text: text})
+			matched = append(matched, authorizedRecallRecord{rec: r, text: text, preSPV: preSPV})
 		}
 	}
 	if len(matched) == 0 {
@@ -610,45 +651,20 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 
 	noSPVState := *qctx.buildState
 	noSPVState.verifySPV = false
-	authorizedByKey := make(map[recallFragKey]authorizedRecallRecord, len(cands))
 	items := make([]RecalledFragment, 0, len(cands))
 	for _, c := range cands {
 		it := s.buildRecalledFragment(ctx, c.ar.rec, c.ar.text, &noSPVState)
 		it.Score = c.score
 		it.MatchMode = "keyword"
-		items = append(items, it)
-		authorizedByKey[recallFragKey{Shard: c.ar.rec.Shard, Seq: c.ar.rec.Seq}] = c.ar
-	}
-	if in.VerifySPV {
-		s.attachRecallSPV(ctx, items, authorizedByKey, qctx.buildState)
-	}
-	return items
-}
-
-func (s *Service) attachRecallSPV(
-	ctx context.Context,
-	items []RecalledFragment,
-	authorized map[recallFragKey]authorizedRecallRecord,
-	st *recallBuildState,
-) {
-	for i := range items {
-		vk := recallFragKey{Shard: items[i].Shard, Seq: items[i].Seq}
-		ar, ok := authorized[vk]
-		if !ok || ar.rec.BatchN < 0 {
-			continue
-		}
-		bk := recallBatchKey{shard: ar.rec.Shard, n: ar.rec.BatchN}
-		_, vr, nextMemo, pErr := s.proveWithMemo(ctx, ar.rec.Shard, ar.rec.Seq, policy.Principal{Type: "Agent", ID: "owner", Level: 100}, st.spvMemos[bk])
-		if nextMemo != nil {
-			st.spvMemos[bk] = nextMemo
-		}
-		if pErr == nil && vr != nil {
-			items[i].SPV = vr
-			if vr.AnchorState != "" {
-				items[i].AnchorState = vr.AnchorState
+		if c.ar.preSPV != nil {
+			it.SPV = c.ar.preSPV
+			if c.ar.preSPV.AnchorState != "" {
+				it.AnchorState = c.ar.preSPV.AnchorState
 			}
 		}
+		items = append(items, it)
 	}
+	return items
 }
 
 // Prove constructs a self-contained ProofBundle for (shard, seq) and runs full offline SPV verification.

@@ -176,4 +176,29 @@ func TestNektarMemoryFullEndToEndLifecycle(t *testing.T) {
 	if err != nil || imported != 3 {
 		t.Fatalf("ImportShardPack: imported=%d err=%v", imported, err)
 	}
+
+	// 8. Premise level floor: refining a Level-2 fragment at Level 0 auto-elevates to Level 2
+	// and blocks under-cleared principals from laundering confidential premises!
+	if _, err := svc.Remember(ctx, RememberInput{
+		Shard:      "ops",
+		Text:       "Attempted downgrade of confidential r2.",
+		Level:      0,
+		Supersedes: r2.Seq,
+		Principal:  &policy.Principal{Type: "Agent", ID: "intern", Level: 1},
+	}); err == nil {
+		t.Fatal("expected level-1 principal to be blocked from superseding level-2 fragment")
+	}
+	rElevated, err := svc.Remember(ctx, RememberInput{
+		Shard:      "ops",
+		Text:       "Authorized revision of confidential r2.",
+		Level:      0,
+		Supersedes: r2.Seq,
+	})
+	if err != nil {
+		t.Fatalf("owner supersede of r2: %v", err)
+	}
+	elevRec, err := svc.DB().GetFragment("ops", rElevated.Seq)
+	if err != nil || elevRec.Level < 2 {
+		t.Fatalf("expected premise level floor >= 2, got level=%d err=%v", elevRec.Level, err)
+	}
 }

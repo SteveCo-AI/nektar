@@ -36,7 +36,18 @@ type AnchoredMembershipAndClearanceCircuit struct {
 	Nullifier      frontend.Variable `gnark:",public"`
 
 	// --- Private Witnesses ---
-	ZKLeaf       frontend.Variable
+	PayloadHash  frontend.Variable
+	SHALeafLo    frontend.Variable
+	SHALeafHi    frontend.Variable
+	OntLo        frontend.Variable
+	OntHi        frontend.Variable
+	EdgesLo      frontend.Variable
+	EdgesHi      frontend.Variable
+	UnitCount    frontend.Variable
+	Grade        frontend.Variable
+	FragLevel    frontend.Variable
+	Distilled    frontend.Variable
+	CreatedAt    frontend.Variable
 	Index        frontend.Variable
 	Siblings     [poseidon2.TreeDepth]frontend.Variable
 	HolderSecret frontend.Variable
@@ -82,15 +93,26 @@ func (c *AnchoredMembershipAndClearanceCircuit) Define(api frontend.API) error {
 		return err
 	}
 
-	// 3. Clearance & expiry floor checks (strict bounded integer comparisons).
+	// 3. Recompute canonical ZKLeaf and enforce BOTH RequiredLevel <= IssuedLevel AND FragLevel <= IssuedLevel.
+	packMeta := poseidon2.PackLeafMetaInCircuit(api, c.UnitCount, c.Grade, c.FragLevel, c.Distilled, c.CreatedAt)
+	zkLeaf := poseidon2.ComputeZKLeafInCircuit(
+		api, perm,
+		c.PayloadHash,
+		c.SHALeafLo, c.SHALeafHi,
+		c.OntLo, c.OntHi,
+		c.EdgesLo, c.EdgesHi,
+		packMeta,
+	)
+
 	cmp8 := cmp.NewBoundedComparator(api, big.NewInt(255), false)
 	cmp8.AssertIsLessEq(c.RequiredLevel, c.IssuedLevel)
+	cmp8.AssertIsLessEq(c.FragLevel, c.IssuedLevel)
 
 	cmp64 := cmp.NewBoundedComparator(api, new(big.Int).SetUint64(^uint64(0)), false)
 	cmp64.AssertIsLessEq(c.NowUnix, c.ExpiryUnix)
 
 	// 4. Anchored ZKLeaf inclusion in BSV-anchored ZKRoot (with 0 <= Index < BatchSize).
-	poseidon2.VerifyInclusionInCircuit(api, perm, c.ZKLeaf, c.ZKRoot, c.Index, c.BatchSize, c.Siblings)
+	poseidon2.VerifyInclusionInCircuit(api, perm, zkLeaf, c.ZKRoot, c.Index, c.BatchSize, c.Siblings)
 
 	// 5. Single-use anti-replay nullifier bound to (HolderSecret, QueryId).
 	gotNullifier := poseidon2.HashInCircuit(api, perm, poseidon2.DomZKQuery, c.HolderSecret, c.QueryIdLo, c.QueryIdHi)

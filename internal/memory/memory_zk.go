@@ -152,8 +152,8 @@ func (s *Service) buildBatchZKTree(ctx context.Context, unanchored []store.Fragm
 }
 
 func (s *Service) computeAnchorBatchMetaV2(shard string, zkRoot, prevStateQ, mmrRoot []byte) ([]byte, []byte) {
-	var treeHashBytes, policyHashBytes, ontologyHashBytes []byte
-	var treeHex, policyHex, ontologyHex string
+	var treeHashBytes, policyHashBytes, ontologyHashBytes, stepQBytes []byte
+	var treeHex, policyHex, ontologyHex, stepQHex string
 	if latestCommits, cErr := s.db.ListMemCommits(shard, "", 1); cErr == nil && len(latestCommits) > 0 && latestCommits[0].TreeHash != "" {
 		treeHex = latestCommits[0].TreeHash
 		treeHashBytes = decodeHex32(treeHex)
@@ -166,15 +166,22 @@ func (s *Service) computeAnchorBatchMetaV2(shard string, zkRoot, prevStateQ, mmr
 		ontologyHex = oh
 		ontologyHashBytes = decodeHex32(ontologyHex)
 	}
-	metaHash := core.ComputeBatchMetaHashV2(treeHashBytes, policyHashBytes, ontologyHashBytes, zkRoot)
+	if sq, qErr := s.db.LatestStateQ(shard); qErr == nil && sq != "" {
+		if b := decodeHex32(sq); b != nil && !core.EqualBytes(b, core.Zero32Bytes()) {
+			stepQHex = sq
+			stepQBytes = b
+		}
+	}
+	metaHash := core.ComputeBatchMetaHashV2WithStepQ(treeHashBytes, policyHashBytes, ontologyHashBytes, zkRoot, stepQBytes)
 	metaJSON, _ := json.Marshal(store.BatchAnchorZKMeta{
-		Version:      2,
-		TreeHash:     treeHex,
-		PolicyHash:   policyHex,
-		OntologyHash: ontologyHex,
-		ZKRoot:       core.ToHex(zkRoot),
-		PrevStateQ:   core.ToHex(prevStateQ),
-		MmrRoot:      core.ToHex(mmrRoot),
+		Version:        2,
+		TreeHash:       treeHex,
+		PolicyHash:     policyHex,
+		OntologyHash:   ontologyHex,
+		HeadStepStateQ: stepQHex,
+		ZKRoot:         core.ToHex(zkRoot),
+		PrevStateQ:     core.ToHex(prevStateQ),
+		MmrRoot:        core.ToHex(mmrRoot),
 	})
 	return metaHash, metaJSON
 }

@@ -298,6 +298,7 @@ func (s *Service) attachPrivateZKAttestation(
 	// Redact private fragment pointers & raw derivation steps from external receipt; keep TruthNote intact!
 	rcp.FragmentRefs = nil
 	rcp.Derivations = nil
+	rcp.GroundedClaims = nil
 	rcp.GroundingTier = "zk-private-anchored"
 	rcp.TruthNote = reasoning.TruthNote
 	return nil

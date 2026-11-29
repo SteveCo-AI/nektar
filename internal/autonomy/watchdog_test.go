@@ -178,3 +178,23 @@ func TestWatchdogSpendBreakerSlashBurstAndPeerIsolation(t *testing.T) {
 		t.Fatalf("expected isolatedPeers=[02badpeer], got %+v", st.IsolatedPeers)
 	}
 }
+
+func TestWatchdogConsensusHeaderMTPSkewTripsWithoutSNTP(t *testing.T) {
+	now := time.Unix(1_760_000_000, 0)
+	// PoW 11-block MedianTimePast is 60s ahead of local wall clock -> must trip fail-closed!
+	mtpUnix := uint32(now.Add(60 * time.Second).Unix())
+	w := NewWatchdog(Config{
+		Network:  "main",
+		TripSkew: 25 * time.Second,
+		Now:      func() time.Time { return now },
+		ConsensusTipProbe: func(_ context.Context) (uint32, uint32, error) {
+			return mtpUnix + 60, mtpUnix, nil
+		},
+	})
+	if _, err := w.CheckClockNow(context.Background()); err != nil {
+		t.Fatalf("CheckClockNow consensus MTP: %v", err)
+	}
+	if err := w.AllowAutonomousSpend(); !errors.Is(err, ErrClockSkewTripped) {
+		t.Fatalf("expected ErrClockSkewTripped when local clock trails PoW MTP, got %v", err)
+	}
+}

@@ -198,8 +198,16 @@ func TestIngest_MixedVault_1To1GitTree_SectionChunks_DockedAIPass2_AndIncrementa
 		Query: "Theorem 4 Merkle Automaton",
 		Limit: 5,
 	})
-	if err != nil || len(recalled) == 0 || recalled[0].ModelID != "claude-opus-4-6" {
-		t.Fatalf("expected recall hit with declared ModelID=claude-opus-4-6, got %+v err=%v", recalled, err)
+	if err != nil || len(recalled) == 0 {
+		t.Fatalf("expected recall hit for AI-extracted whitepaper, got %+v err=%v", recalled, err)
+	}
+	fragRow, err := mem.DB().GetFragment("research-vault", recalled[0].Seq)
+	if err != nil {
+		t.Fatalf("GetFragment: %v", err)
+	}
+	prov, err := core.ParseProvenance(fragRow.Provenance)
+	if err != nil || prov.ModelID != "claude-opus-4-6" {
+		t.Fatalf("expected declared provenance ModelID=claude-opus-4-6, got %q err=%v", prov.ModelID, err)
 	}
 
 	// Pass 3: Unchanged re-ingest skips all 3 files in O(1)!

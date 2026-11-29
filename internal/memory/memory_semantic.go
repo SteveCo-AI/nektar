@@ -40,6 +40,9 @@ type SemanticConfig struct {
 	AllowCloudPrivate bool              // fail-closed default false: blocks CLKA private text on non-loopback endpoints
 	AutoDownload      bool              // true on live daemon boot to lazily fetch & SHA-256 verify Model2Vec weights
 	RerankMode        string            // "auto" (default) | "off"
+	RerankModelName   string            // pure-Go rembed Stage-2 model (default "all-MiniLM-L6-v2")
+	RerankCustomDir   string            // optional air-gapped local rembed directory
+	Reranker          semantic.Reranker // optional pre-constructed reranker (tests / custom injection)
 }
 
 // SemanticStatus reports live hybrid search health for `nektar doctor` and `nektar models status`.
@@ -66,11 +69,13 @@ type semanticRuntime struct {
 	index      semantic.VectorIndex
 	rerankMode string
 
-	mu          sync.RWMutex
-	embedder    semantic.Embedder
-	reranker    *semantic.KevReranker
-	downloading bool
-	lastErr     string
+	mu            sync.RWMutex
+	embedder      semantic.Embedder
+	reranker      *semantic.KevReranker
+	rembedRerank  *semantic.RembedReranker
+	customRerank  semantic.Reranker
+	downloading   bool
+	lastErr       string
 
 	pokeCh    chan struct{}
 	idleMu    sync.Mutex
@@ -142,6 +147,7 @@ func (s *Service) ConfigureSemantic(parentCtx context.Context, cfg SemanticConfi
 		sr.setLastErr(err.Error())
 		return err
 	}
+	sr.initRembedReranker(parentCtx)
 	sr.startWorker()
 	return nil
 }
@@ -157,7 +163,7 @@ func (s *Service) SemanticStatus(ctx context.Context) SemanticStatus {
 	}
 	sr.mu.RLock()
 	emb := sr.embedder
-	reranker := sr.reranker
+	reranker := sr.effectiveRerankerLocked()
 	downloading := sr.downloading
 	lastErr := sr.lastErr
 	cfg := sr.cfg
@@ -245,8 +251,16 @@ func (s *Service) evictSemanticVector(shard string, seq int64) {
 	s.semMu.RLock()
 	sr := s.sem
 	s.semMu.RUnlock()
-	if sr != nil && sr.index != nil {
-		sr.index.Delete(shard, seq)
+	if sr != nil {
+		if sr.index != nil {
+			sr.index.Delete(shard, seq)
+		}
+		sr.mu.RLock()
+		rr := sr.rembedRerank
+		sr.mu.RUnlock()
+		if rr != nil {
+			rr.Evict(shard, seq)
+		}
 	}
 }
 
@@ -401,12 +415,96 @@ func (sr *semanticRuntime) stop() {
 	sr.mu.Lock()
 	emb := sr.embedder
 	sr.embedder = nil
+	rr := sr.rembedRerank
+	sr.rembedRerank = nil
 	sr.mu.Unlock()
 	if emb != nil {
 		if cl, ok := emb.(io.Closer); ok {
 			_ = cl.Close()
 		}
 	}
+	if rr != nil {
+		_ = rr.Close()
+	}
+}
+
+func (sr *semanticRuntime) effectiveRerankerLocked() semantic.Reranker {
+	if sr.customRerank != nil {
+		return sr.customRerank
+	}
+	var chain []semantic.Reranker
+	if sr.reranker != nil {
+		chain = append(chain, sr.reranker)
+	}
+	if sr.rembedRerank != nil {
+		chain = append(chain, sr.rembedRerank)
+	}
+	if len(chain) == 0 {
+		return nil
+	}
+	if len(chain) == 1 {
+		return chain[0]
+	}
+	return semantic.NewChainedReranker(chain...)
+}
+
+func (sr *semanticRuntime) initRembedReranker(_ context.Context) {
+	if sr.rerankMode == "off" {
+		return
+	}
+	if sr.cfg.Reranker != nil {
+		sr.mu.Lock()
+		sr.customRerank = sr.cfg.Reranker
+		sr.mu.Unlock()
+		return
+	}
+	if customDir := strings.TrimSpace(sr.cfg.RerankCustomDir); customDir != "" {
+		if rr, err := semantic.LoadRembedReranker(customDir); err == nil {
+			sr.mu.Lock()
+			sr.rembedRerank = rr
+			sr.mu.Unlock()
+		}
+		return
+	}
+	modelsDir := strings.TrimSpace(sr.cfg.ModelsDir)
+	if modelsDir == "" {
+		return
+	}
+	modelName := strings.TrimSpace(sr.cfg.RerankModelName)
+	if modelName == "" {
+		modelName = semantic.DefaultRerankModelName
+	}
+	if dir, cached := semantic.IsRerankModelCached(modelsDir, modelName); cached {
+		if rr, err := semantic.LoadRembedReranker(dir); err == nil {
+			sr.mu.Lock()
+			sr.rembedRerank = rr
+			sr.mu.Unlock()
+			return
+		}
+	}
+	if !sr.cfg.AutoDownload {
+		return
+	}
+	sr.wg.Add(1)
+	go func() {
+		defer sr.wg.Done()
+		dir, err := semantic.EnsureRerankModelDownloaded(sr.ctx, modelsDir, modelName, nil)
+		if err != nil {
+			if sr.ctx.Err() == nil {
+				log.Printf("semantic: lazy rembed reranker download (%s) skipped (RRF active): %v", modelName, err)
+			}
+			return
+		}
+		rr, err := semantic.LoadRembedReranker(dir)
+		if err != nil {
+			log.Printf("semantic: rembed reranker load (%s) failed: %v", modelName, err)
+			return
+		}
+		log.Printf("semantic: pure-Go rembed Stage-2 MaxSim reranker %s loaded (int8 SIMD)", modelName)
+		sr.mu.Lock()
+		sr.rembedRerank = rr
+		sr.mu.Unlock()
+	}()
 }
 
 func (sr *semanticRuntime) poke() {
@@ -779,7 +877,7 @@ func (s *Service) SemanticScoreBP(ctx context.Context, shards []string, maxLevel
 	return out
 }
 
-func (s *Service) shouldRunKevRerank(in RecallInput) (*semantic.KevReranker, time.Duration) {
+func (s *Service) shouldRunRerank(in RecallInput) (semantic.Reranker, time.Duration) {
 	if in.Rerank != nil && !*in.Rerank {
 		return nil, 0
 	}
@@ -787,11 +885,11 @@ func (s *Service) shouldRunKevRerank(in RecallInput) (*semantic.KevReranker, tim
 	sr := s.sem
 	s.semMu.RUnlock()
 
-	var reranker *semantic.KevReranker
+	var reranker semantic.Reranker
 	if sr != nil {
 		sr.mu.RLock()
 		mode := sr.rerankMode
-		reranker = sr.reranker
+		reranker = sr.effectiveRerankerLocked()
 		sr.mu.RUnlock()
 		if mode == "off" && (in.Rerank == nil || !*in.Rerank) {
 			return nil, 0
@@ -813,7 +911,7 @@ func (s *Service) rerankRecallItems(ctx context.Context, in RecallInput, items [
 	if len(items) < 2 || strings.TrimSpace(in.Query) == "" {
 		return items
 	}
-	reranker, timeout := s.shouldRunKevRerank(in)
+	reranker, timeout := s.shouldRunRerank(in)
 	if reranker == nil {
 		return items
 	}
@@ -839,11 +937,17 @@ func (s *Service) rerankRecallItems(ctx context.Context, in RecallInput, items [
 		if !ok {
 			continue
 		}
-		if rc.KevScore > 0 {
+		if rc.RerankScore > 0 {
+			it.Score = rc.RerankScore
+		} else if rc.KevScore > 0 {
 			it.Score = rc.KevScore
 		}
-		if it.MatchMode != "" && !strings.HasSuffix(it.MatchMode, "+kev") {
-			it.MatchMode += "+kev"
+		tag := rc.RerankTag
+		if tag == "" {
+			tag = "+kev"
+		}
+		if it.MatchMode != "" && !strings.HasSuffix(it.MatchMode, tag) {
+			it.MatchMode += tag
 		}
 		out = append(out, it)
 	}

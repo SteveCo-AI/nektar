@@ -4,7 +4,7 @@ Everything stated strictly as implemented in the Pure-Go `nektar` v0.1 single bi
 
 ## Sealing (writes & ZK-Fingerprint)
 
-- Records are appended to local WAL-mode SQLite (`nektar.sqlite`); each batch commits BOTH its SHA-256 Merkle root `R` (for offline SPV citations) AND a Poseidon2 algebraic `ZKRoot` (`Poseidon2` over BN254 `Fr`, fixed depth 20 = 1,048,576 leaves/batch) inside `NektarAnchor.StateHash` via `ComputeBatchMetaHashV2(R, ZKRoot, batchSize, prevHash)` — zero `NektarAnchor` contract redeploy.
+- Records are appended to local WAL-mode SQLite (`nektar.sqlite`); each batch commits BOTH its SHA-256 Merkle root `R` (for offline SPV citations) AND a Poseidon2 algebraic `ZKRoot` (`Poseidon2` over BN254 `Fr`, fixed depth 20 = 1,048,576 leaves/batch) plus `HeadStepStateQ` inside `NektarAnchor.StateHash` via `ComputeBatchMetaHashV2WithStepQ` — zero `NektarAnchor` contract redeploy.
 - Anchors carry `n` (sequence) and `size`; the head is pinned by Rúnar covenant introspection (`OP_PUSH_TX` + `hashPrevouts`/`hashOutputs`), not by trusting the node backend.
 
 ## Receipts (reads & private ZK receipts)
@@ -34,7 +34,7 @@ For high-value trades (`>= 50,000 sats` default via `ZKOnChainThresholdSats`, or
 | `NektarGrothClaim` | Stateful Rúnar covenant compiled with `AssertGroth16WitnessAssistedWithMSM()` against the frozen BN254 Groth16 VK (`numPubInputs: 5`). `SettleValid` verifies the Groth16 proof directly in Bitcoin Script (miners enforce validity — zero watcher needed) and mints a `ClaimVerdict` output; `Refund` enforces depositor signature + `nLocktime >= refundAfter`. |
 | `ClaimVerdict` | Stateless Rúnar covenant minted only by `NektarGrothClaim.SettleValid`. Pins `StatementHash` and `PayeePKH`; `Authorize` enforces atomic co-spend with `DisclosureSale.BuyGated`. |
 | `DisclosureSale` | `BuyGated` pins `hashPrevouts` to the exact `[sale, verdict]` outpoint pair so the escrowed sats cannot be claimed via `Buy()` (F-06 bypass rejected) and settlement is consensus-impossible without spending the miner-verified `ClaimVerdict` atomically. |
-| `NektarAnchor.WitnessSettle` | Co-spend witness method allowing an anchor continuation to authenticate `ZKRoot` on-chain without breaking UTXO lineage. |
+| `NektarAnchor` | Enforces Metanet `R' = SHA256(TagRPrime \|\| prevR' \|\| R)`, `MmrRoot`, and `StateHash` (`ComputeBatchMetaHashV2WithStepQ` binding `TreeHash`, `PolicyHash`, `OntologyHash`, `ZKRoot`, and `HeadStepStateQ`) across append-only singleton UTXO succession. |
 
 ## Trusted Setup & Mainnet Fail-Closed Gates
 

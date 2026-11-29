@@ -42,7 +42,7 @@ When answering a factual question that could come from memory:
 - **Whole-program dead code:** `go run golang.org/x/tools/cmd/deadcode@latest -test ./cmd/nektar` — traces reachability from `main`. Note: it does NOT see other packages' `_test.go` callers, so verify test usage before deleting flagged exported funcs.
 - **Stale deps:** `go mod tidy -diff` before committing go.mod/go.sum changes.
 - **Rebuild embedded Svelte 5 UI:** `cd ui && npm install && npm run build` then sync `ui/dist/` -> `internal/server/ui_dist/`
-- **Rúnar covenant sources & artifacts:** `contracts/src/*.runar.go`, precompiled JSON in `contracts/artifacts/` and embedded into the binary via `internal/contracts/artifacts/*.json`
+- **Rúnar covenant sources & artifacts:** `contracts/src/*.runar.go`, compiled directly into `internal/contracts/artifacts/*.json{,.gz}` via `cd contracts && go run ./cmd/compile` and embedded into the binary
 
 ### Package Map
 
@@ -58,15 +58,15 @@ When answering a factual question that could come from memory:
 - `internal/discovery` — 3-tier LightBSV agent/hub discovery (`<handle>@nektar.run` BRC-169 + `bfinger`, `<handle>@yourdomain.com` BRC-180 `/manifest.json` + `bdns`, and zero-DNS `nektar://pub/<pubkey>@<host>`), TOFU handle pinning, quorum withholding detection, and remote CHIRP closure fetching
 - `internal/policy` — native AWS Cedar authorizer (`github.com/cedar-policy/cedar-go`) with fail-closed diagnostics, Aho-Corasick + Gitleaks PII/secret scrubber, canonical policy commitments, decision receipts, and bounded level-isolation verification
 - `internal/reasoning` — native Google Mangle stratified Datalog (`codeberg.org/TauCeti/mangle-go`), claim grounding (quote + ground-atom Mangle + overlap-checked quote-backed synthesis), bi-temporal AORG, `nektarr1.*` receipts, and §16 delegations
-- `internal/memrepo` — Git-compatible content-addressed Memory DAG objects (`CommitObject`, `TreeObject`, `BlobObject`), lazy pure-Go `go-git/v5` projection/diff/blame/line-level diff3 merge, `.nkt` CHIRP Memory Capsule codec & offline SPV verifier, and `.git` workspace checkout
-- `internal/memory` — unified `NektarMemory` domain service (`Remember`, `Forget`, `AnchorShard`, `ReconcilePendingAnchors`, `Recall`, `Prove`, `EvaluateSellableFragment`, `GroundedAnswer`, `VerifyReceipt`, `OnRevision`, Git-native Memory CRUD/merge/branch/tag/bisect/capsule export-import, CHIRP shard packs)
+- `internal/memrepo` — Git-compatible content-addressed Memory DAG objects (`CommitObject`, `TreeObject`, `BlobObject`), invertible delta revisions (`DeltaPatch`), lazy pure-Go `go-git/v5` projection/diff/blame/line-level diff3 merge, `.nkt` CHIRP Memory Capsule codec & offline SPV verifier, and `.git` workspace checkout
+- `internal/memory` — unified `NektarMemory` domain service (`Remember`, `Forget`, `AnchorShard`, `ReconcilePendingAnchors`, `Recall` via deterministic SQLite FTS5 + Okapi BM25 + Mangle + Knowledge DAG, `Prove`, `EvaluateSellableFragment`, `GroundedAnswer`, `VerifyReceipt`, `OnRevision`, Git-native Memory CRUD/merge/branch/tag/bisect/capsule export-import, CHIRP shard packs)
 - `internal/deals` & `internal/spendpolicy` — embedded pure-Go `cschleiden/go-workflows` SQLite WAL durable workflow runtime (`workflows.sqlite`, zero external sidecars) and tamper-evident operator spending policy engine
 - `internal/market` — deterministic bps offer ranking, operator spending policy + kill switch, embedded `go-workflows` sagas (`BuyerDealWorkflow`, `SellerDealWorkflow`, `StandingOrderWorkflow`, `EscrowGuardianWorkflow`) + single-flight coordinators, event-driven `bbox_wake` NAT relay, and atomic BRC-29 + BRC-369 knowledge trades
 - `internal/hub` — embedded LightBSV Go Overlay Hub (`go-overlay-services` + `overlay-engine` + `overlay-bridge/pkg/spv`) mounting dynamic BRC-223 topics + `tm_nektar_<net>_0..f`/`ls_nektar` alongside Lightweb's Go modules (`bfinger`, `bbox`, `blogs`, `borg`, `bsecret`, `bstore`), BRC-180 `/manifest.json`, GASP sync, native SSE `/events` push, and liquidity bounties
 - `internal/server` — official `modelcontextprotocol/go-sdk` stdio + Streamable HTTP `/mcp`, REST API, A2A (`/.well-known/agent.json`, `/a2a`), L0 transparent OpenAI/Anthropic LLM memory proxy, BRC-105/402 BRC-29-verified paid-tool gate, authenticated `/v1/metrics`, and zero-poll `//go:embed all:ui_dist` Svelte 5 dashboard
 - `internal/dock` — zero-clobbering L0–L3 docking engine for Claude Code, Hermes Agent, OpenAI Codex CLI, OpenAI SDK/Responses, Antigravity, OpenClaw, Cursor, VS Code, Windsurf, Zed, Cline, Continue, OpenCode, Gemini CLI, Goose, and Claude Desktop
 - `internal/backup` — streamed `O(1 MiB)` 1 MiB chunked AES-256-GCM (`NKTBAK02`) + BRC-42 WAL-safe backups covering `nektar.sqlite`, `wallet/wallet.sqlite`, `workflows.sqlite`, `hub.sqlite`, `spend-guard.json`, `chirp/`, and `client-txs/`
-- `internal/autonomy` — SNTP clock-skew & spend-anomaly safety watchdog and autonomous runtime supervision
+- `internal/autonomy` — consensus BSV PoW `MedianTimePast`/tip clock-drift & spend-anomaly safety watchdog and autonomous runtime supervision
 - `internal/codeindex` — pure-Go Tree-sitter (`gotreesitter`) workspace watcher & AST symbol pinning into private `repo-*` shards
 - `internal/distill` — idle PII-scrubbing memory distillation and dynamic synthesis helpers
 - `internal/faststore` — pure-Go Pebble KV wrapper used by high-throughput scale benchmarks and fast-lane UTXO caching
@@ -76,7 +76,6 @@ When answering a factual question that could come from memory:
 - `internal/nmu` — NMU-1 standardized unit pricing, grade classification, and authenticated feed framing
 - `internal/reputation` — 6D ontology-scoped reputation attestations and Personalized EigenTrust scoring
 - `internal/sandbox` — pure-Go `wazero` WebAssembly sandbox for isolated skill capsule execution & signed receipts
-- `internal/semantic` — pure-Go local hybrid semantic search (`go-potion` Model2Vec + pure-Go HNSW + Okapi BM25 + RRF + `kev-0.8b`/`rembed` Stage-2 reranking)
 - `internal/e2e` — multi-node end-to-end integration and sustained scale test suites
 - `cmd/nektar` — single static zero-CGO binary CLI (`up`, `stop`, `serve`, `mcp`, `hub`, `wallet`, `memories`, `switch`, `commit`, `log`, `show`, `diff`, `blame`, `tree`, `branch`, `merge`, `tag`, `revert`, `cherry-pick`, `bisect`, `rm`, `forget`, `checkout`, `export`, `import`, `recall`, `anchor`, `verify`, `zk`, `buy`, `sell`, `want`, `peers`, `domain-docs`, `backup`, `doctor`, `status`, `check-mainnet`, `dock`, `version`) with OS advisory instance locking and zero external sidecar dependencies
 

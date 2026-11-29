@@ -166,9 +166,9 @@ func (s *Service) computeAnchorBatchMetaV2(shard string, zkRoot, prevStateQ, mmr
 		ontologyHex = oh
 		ontologyHashBytes = decodeHex32(ontologyHex)
 	}
-	if sq, qErr := s.db.LatestStateQ(shard); qErr == nil && sq != "" {
-		if b := decodeHex32(sq); b != nil && !core.EqualBytes(b, core.Zero32Bytes()) {
-			stepQHex = sq
+	if trRow, qErr := s.db.GetLatestTransition(shard); qErr == nil && trRow.NextQ != "" {
+		if b := decodeHex32(trRow.NextQ); b != nil && !core.EqualBytes(b, core.Zero32Bytes()) {
+			stepQHex = trRow.NextQ
 			stepQBytes = b
 		}
 	}

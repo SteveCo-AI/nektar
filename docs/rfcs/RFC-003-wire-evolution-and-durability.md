@@ -79,7 +79,7 @@ To prevent middleboxes, Hubs, and foreign implementations from ossifying on exac
 1. **Wall-clock jumps (NTP steps backward):**
    - `SpendGuard` daily rollover **MUST** enforce a monotonic UTC day floor (`today > dayKey`), never resetting `spentToday` on a backward midnight step.
    - `SpendGuard` `MinInterval` pacing **MUST** treat negative `now.Sub(lastActivity)` from a backward clock step safely (never deadlocking broadcasts).
-   - Live nodes **SHOULD** run `internal/autonomy.Watchdog` SNTP median skew checks (tripping autonomous spend before the `±60s` HTTP replay window is breached).
+   - Live nodes **SHOULD** run `internal/autonomy.Watchdog` consensus BSV PoW header `MedianTimePast`/tip drift checks (tripping autonomous spend fail-closed without trusting unauthenticated UDP NTP servers).
 2. **Workflow Timers:** Durable sagas (`go-workflows` behind `WorkflowClient`) **MUST** use deterministic `workflow.Now(ctx)` and `workflow.ScheduleTimer` inside workflow functions, never `time.Now()` or `time.Sleep()`.
 
 ### 5.2 Fencing Tokens on Mutable Deal State

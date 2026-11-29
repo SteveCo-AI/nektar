@@ -296,7 +296,7 @@ func deriveFragmentNodeKey(in fragmentNodeKeyInput) ([32]byte, error) {
 		{Key: uint64(3), Val: normDomain(in.domain)},
 	}
 	if ph := strings.ToLower(strings.TrimSpace(in.policyHash)); ph != "" {
-		entries = append(entries, cbor.Entry{Key: uint64(4), Val: ph})
+		entries = append(entries, cbor.Pair{Key: uint64(4), Val: ph})
 	}
 	ctxCBOR, err := core.EncodeCBOR(entries)
 	if err != nil {

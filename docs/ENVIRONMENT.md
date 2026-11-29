@@ -56,7 +56,7 @@ Every variable below is read directly by the single zero-CGO Go binary (`cmd/nek
 | `NEKTAR_MIN_BROADCAST_INTERVAL_MS` | `0` | Minimum milliseconds between broadcasts | `cmd/nektar/main.go` |
 | `NEKTAR_ARCADE_KEY` / `NEKTAR_WOC_KEY` / `NEKTAR_RPC_USER` / `NEKTAR_RPC_PASS` | *(empty)* | Optional API/RPC credentials for broadcaster, WoC, or regtest node | `cmd/nektar/main.go` |
 | `NEKTAR_ANCHOR_CADENCE_SEC` / `NEKTAR_SLEEP_INTERVAL_SEC` | `300` / `600` | Periodic `AnchorCadence` batch interval and idle distillation `SleepCycle` interval (seconds) | `cmd/nektar/cli_serve_wiring.go` |
-| `NEKTAR_NTP_SERVERS` | Default public NTP pool | Comma-separated SNTP servers for autonomy clock-skew watchdog | `internal/autonomy/watchdog.go` |
+| `NEKTAR_MAX_MTP_DRIFT_MIN` | `150` | Maximum allowed drift (minutes) between local clock and consensus BSV PoW header `MedianTimePast`/tip before `internal/autonomy` trips fail-closed | `internal/autonomy/watchdog.go`, `cmd/nektar/cli_serve.go` |
 
 ## Embedded Durable Execution (`go-workflows` SQLite WAL)
 
@@ -83,10 +83,8 @@ Durable deals (`BuyerDealWorkflow`, `SellerDealWorkflow`, `StandingOrderWorkflow
 | `NEKTAR_FABRIC_UPSTREAM` / `NEKTAR_PEER_HUBS` / `NEKTAR_OFFCHAIN_ADS` | *(empty)* / `0` | BRC-223 UDP multicast upstream relay, extra peer hubs, and off-chain ad toggle | `cmd/nektar/{cli_serve,hub_cmd}.go`, `internal/fabric`, `internal/hub` |
 | `NEKTAR_HUB_SUBMIT_*_SATS` / `NEKTAR_HUB_BBOX_SEND_SATS` / `NEKTAR_HUB_EGRESS_*` / `NEKTAR_HUB_LOOKUP_PRICES` | Preset defaults | Per-valve BRC-105 Hub fee overrides | `internal/hub/fees.go` |
 | `NEKTAR_HUB_RESALE_SATS` / `NEKTAR_FAUCET_DAILY_CAP` | `120` / `50000` | Hub liquidity resale floor and daily testnet faucet cap | `internal/hub/liquidity.go` |
-| `NEKTAR_JEV_MODE` / `NEKTAR_JEV_BASE_URL` / `NEKTAR_JEV_MODEL` / `NEKTAR_JEV_PRIVACY` / `NEKTAR_JEV_TIMEOUT_MS` / `NEKTAR_JEV_ALLOWED_HOSTS` | `gated` / local / `disclosable_preview` / `2500` | Optional self-hosted open-weight Jev System One evaluator (`kev-0.8b`) backing semantic market matching, JevGraph ontology extraction/alignment, and Stage-2 recall reranking | `cmd/nektar/main.go`, `internal/jev/types.go`, `internal/jevgraph`, `internal/semantic` |
-| `NEKTAR_EMBED_PROVIDER` / `NEKTAR_EMBED_MODEL` / `NEKTAR_EMBED_MODEL_DIR` | `model2vec` / `potion-base-8M` / *(empty)* | Pure-Go local semantic search provider (`model2vec` via `go-potion` \| `openai_compat` \| `off`), commit-pinned Model2Vec model (`potion-base-8M`, `potion-retrieval-32M`, `potion-code-16M-v2`, `potion-multilingual-128M`, …), and optional air-gapped model directory | `cmd/nektar/{main,models_cmd}.go`, `internal/semantic`, `internal/memory/memory_semantic.go` |
-| `NEKTAR_EMBED_BASE_URL` / `NEKTAR_EMBED_API_KEY` / `NEKTAR_EMBED_ALLOW_CLOUD_PRIVATE` | `http://127.0.0.1:11434/v1/embeddings` / *(empty)* / `0` | Optional local (Ollama / LM Studio) or opt-in cloud `/v1/embeddings` provider (`NEKTAR_EMBED_ALLOW_CLOUD_PRIVATE=1` required before non-loopback endpoints may embed CLKA private fragments) | `cmd/nektar/main.go`, `internal/semantic/openai_compat.go` |
-| `NEKTAR_RECALL_RERANK` | `auto` | Stage-2 local `kev-0.8b` top-K recall reranking (`auto` when local `:8000` is healthy, capped at `250 ms` on L0 proxy \| `off`) | `cmd/nektar/main.go`, `internal/memory/memory_semantic.go`, `internal/semantic/rerank.go` |
+| `NEKTAR_JEV_MODE` / `NEKTAR_JEV_BASE_URL` / `NEKTAR_JEV_MODEL` / `NEKTAR_JEV_PRIVACY` / `NEKTAR_JEV_TIMEOUT_MS` / `NEKTAR_JEV_ALLOWED_HOSTS` | `gated` / local / `disclosable_preview` / `2500` | Optional self-hosted open-weight Jev System One evaluator backing market matching and JevGraph ontology extraction/alignment (Cedar-gated before disclosing encrypted fragments) | `cmd/nektar/main.go`, `internal/jev/types.go`, `internal/jevgraph` |
+| `NEKTAR_ZK_AUTHORITY_PUB` | *(empty)* | Optional pinned BabyJubjub EdDSA authority public key hex enforced on `AnchoredMembershipAndClearance` private receipts | `internal/memory/memory_zk_receipts.go` |
 
 ## Zero-Knowledge, Backup, Autonomy & Operator CLI
 

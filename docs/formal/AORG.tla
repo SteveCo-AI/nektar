@@ -1,6 +1,6 @@
 ---------------------------- MODULE AORG ----------------------------
-(* AGT-008 / §18: model of the append-only reasoning graph (packages/graph)
-   and its anchoring (packages/anchor). Checked with TLC (see README.md).
+(* AGT-008 / §18: model of the append-only reasoning graph (internal/reasoning,
+   internal/memory) and its anchoring (internal/contracts). Checked with TLC.
 
    An agent appends vertices; each vertex names premises that must already
    exist; refinements invalidate (never delete) an earlier vertex; anchoring

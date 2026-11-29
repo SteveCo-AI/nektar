@@ -31,8 +31,8 @@ export ANTHROPIC_API_KEY="nkt:<NEKTAR_HTTP_TOKEN>:$ANTHROPIC_API_KEY"
 
 Optional headers per agent:
 
-- `X-Nektar-Shard: <name>` — scope recall/capture to one shard
-- `X-Nektar-Capture: 1` — opt-in passive turn capture (off by default)
+- `X-Nektar-Shard: <name>` — scope read-only grounded context recall to one shard
+- `X-Nektar-Public-Only: 1` — restrict injected context to public (`Level: 0`) fragments only
 - `X-Nektar-Recall: 0` — disable injection for a single call
 
 Run `nektar dock proxy` anytime to print ready-to-paste exports pre-filled with your local token.

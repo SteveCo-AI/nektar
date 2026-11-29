@@ -284,9 +284,9 @@ func deltaPatchCBORMap(p DeltaPatch) cbor.Map {
 	for i, op := range p.Ops {
 		m := cbor.Map{{Key: uint64(0), Val: uint64(op.Kind)}}
 		if op.Kind == DeltaOpEqual {
-			m = append(m, cbor.Entry{Key: uint64(1), Val: op.Count})
+			m = append(m, cbor.Pair{Key: uint64(1), Val: op.Count})
 		} else {
-			m = append(m, cbor.Entry{Key: uint64(2), Val: op.Data})
+			m = append(m, cbor.Pair{Key: uint64(2), Val: op.Data})
 		}
 		opVals[i] = m
 	}
@@ -324,13 +324,22 @@ func EncodeDeltaCBOR(p DeltaPatch) ([]byte, error) {
 		}
 		p.PatchHash = h
 	}
-	m := append(deltaPatchCBORMap(p), cbor.Entry{Key: uint64(6), Val: strings.ToLower(p.PatchHash)})
+	m := append(deltaPatchCBORMap(p), cbor.Pair{Key: uint64(6), Val: strings.ToLower(p.PatchHash)})
 	return core.EncodeCBOR(m)
 }
 
+var (
+	deltaPatchKnownKeys = core.KnownKeyRange(0, 6)
+	deltaOpKnownKeys    = core.KnownKeyRange(0, 2)
+)
+
 // DecodeDeltaCBOR decodes and verifies a canonical CBOR DeltaPatch.
 func DecodeDeltaCBOR(raw []byte) (*DeltaPatch, error) {
-	m, err := core.DecodeCBORMap(raw)
+	v, err := core.DecodeCBOR(raw)
+	if err != nil {
+		return nil, err
+	}
+	m, _, err := core.SplitCBORMap(v, deltaPatchKnownKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -364,9 +373,9 @@ func DecodeDeltaCBOR(raw []byte) (*DeltaPatch, error) {
 	}
 	ops := make([]DeltaOp, len(rawOps))
 	for i, rv := range rawOps {
-		om, ok := rv.(cbor.Map)
-		if !ok {
-			return nil, fmt.Errorf("memrepo: delta op[%d] is not CBOR map", i)
+		om, _, mErr := core.SplitCBORMap(rv, deltaOpKnownKeys)
+		if mErr != nil {
+			return nil, fmt.Errorf("memrepo: delta op[%d]: %w", i, mErr)
 		}
 		kindU, kErr := core.CBORUint(om, 0)
 		if kErr != nil {

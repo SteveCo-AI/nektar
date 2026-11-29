@@ -457,11 +457,12 @@ func (s *Service) verifyReceiptZKPublicBindings(
 			}
 		}
 		nullKey := "zk_rcpt_null:" + strings.ToLower(strings.TrimSpace(pubHex[9]))
-		if existingRcp, _ := s.db.GetKV(nullKey); existingRcp != "" && out.ReceiptHash != "" && !strings.EqualFold(existingRcp, out.ReceiptHash) {
+		var existingRcp string
+		if okKV, _ := s.db.GetJSON(nullKey, &existingRcp); okKV && existingRcp != "" && out.ReceiptHash != "" && !strings.EqualFold(existingRcp, out.ReceiptHash) {
 			return fail("ZK receipt nullifier replay detected across distinct receipts")
 		}
 		if out.ReceiptHash != "" {
-			_ = s.db.SetKV(nullKey, out.ReceiptHash)
+			_ = s.db.SetJSON(nullKey, out.ReceiptHash)
 		}
 	}
 	return true

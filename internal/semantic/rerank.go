@@ -116,6 +116,13 @@ func (p *HealthProbe) MarkUnhealthy() {
 	p.mu.Unlock()
 }
 
+// Reranker scores and reorders authorized Stage-1 recall candidates within a bounded timeout.
+type Reranker interface {
+	Name() string
+	IsHealthy(ctx context.Context) bool
+	Rerank(ctx context.Context, query string, cands []RerankCandidate, timeout time.Duration) ([]RerankCandidate, bool)
+}
+
 // RerankCandidate represents one already-authorized, decrypted Stage-1 memory candidate.
 type RerankCandidate struct {
 	Key         VectorKey
@@ -123,6 +130,62 @@ type RerankCandidate struct {
 	Class       string
 	Stage1Score float64
 	KevScore    float64
+	RerankScore float64
+	RerankTag   string
+}
+
+// ChainedReranker tries rerankers in priority order (e.g. external kev-0.8b when live,
+// falling back seamlessly to zero-sidecar pure-Go rembed MaxSim, then Stage-1 RRF).
+type ChainedReranker struct {
+	chain []Reranker
+}
+
+// NewChainedReranker constructs a priority-ordered Stage-2 reranker chain.
+func NewChainedReranker(rerankers ...Reranker) *ChainedReranker {
+	var clean []Reranker
+	for _, r := range rerankers {
+		if r != nil {
+			clean = append(clean, r)
+		}
+	}
+	return &ChainedReranker{chain: clean}
+}
+
+// Name returns the identifier of the first currently healthy reranker in the chain.
+func (c *ChainedReranker) Name() string {
+	if c == nil || len(c.chain) == 0 {
+		return ""
+	}
+	return c.chain[0].Name()
+}
+
+// IsHealthy reports true if at least one reranker in the chain is healthy right now.
+func (c *ChainedReranker) IsHealthy(ctx context.Context) bool {
+	if c == nil {
+		return false
+	}
+	for _, r := range c.chain {
+		if r != nil && r.IsHealthy(ctx) {
+			return true
+		}
+	}
+	return false
+}
+
+// Rerank dispatches to the first healthy reranker that succeeds within timeout.
+func (c *ChainedReranker) Rerank(ctx context.Context, query string, cands []RerankCandidate, timeout time.Duration) ([]RerankCandidate, bool) {
+	if c == nil {
+		return cands, false
+	}
+	for _, r := range c.chain {
+		if r == nil || !r.IsHealthy(ctx) {
+			continue
+		}
+		if out, ok := r.Rerank(ctx, query, cands, timeout); ok {
+			return out, true
+		}
+	}
+	return cands, false
 }
 
 // KevReranker executes Stage-2 semantic reranking over top-K authorized candidates using
@@ -132,6 +195,9 @@ type KevReranker struct {
 	probe         *HealthProbe
 	maxCandidates int
 }
+
+// Name returns "kev".
+func (r *KevReranker) Name() string { return "kev" }
 
 // NewKevReranker constructs a Stage-2 reranker backed by eval and an optional endpoint health probe.
 func NewKevReranker(eval jev.Evaluator, endpointURL string) *KevReranker {
@@ -198,6 +264,8 @@ func (r *KevReranker) Rerank(ctx context.Context, query string, cands []RerankCa
 		}
 		if sc, ok := ans.ScoreValue(); ok {
 			head[i].KevScore = sc / 4.0
+			head[i].RerankScore = head[i].KevScore
+			head[i].RerankTag = "+kev"
 		}
 	}
 	sort.SliceStable(head, func(i, j int) bool {

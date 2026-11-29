@@ -16,6 +16,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/memrepo"
@@ -39,9 +40,6 @@ func newTestIngestMemory(t *testing.T) (*memory.Service, func()) {
 	if err != nil {
 		_ = db.Close()
 		t.Fatalf("chain.Open: %v", err)
-	}
-	if _, err := port.Faucet(ctx, 50000); err != nil {
-		t.Fatalf("Faucet: %v", err)
 	}
 	bus := eventbus.New()
 	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{

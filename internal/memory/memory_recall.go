@@ -32,7 +32,7 @@ type RecallInput struct {
 	Branch              string             `json:"branch,omitempty"`   // optional branch (defaults to main)
 	AtCommit            string             `json:"atCommit,omitempty"` // optional historical commit SHA/prefix or tag for time-travel recall
 	Query               string             `json:"query,omitempty"`
-	Principal           policy.Principal   `json:"principal"`
+	Principal           policy.Principal   `json:"principal,omitempty"`
 	Clearance           *lattice.Clearance `json:"clearance,omitempty"`
 	CallerPub           string             `json:"callerPub,omitempty"`
 	Action              string             `json:"-"` // internal Cedar action ("read" default, or "disclose")

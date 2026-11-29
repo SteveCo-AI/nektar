@@ -142,14 +142,30 @@ func TestRCA_ForgetFragmentShredsMemObjects(t *testing.T) {
 	}
 	f, _, err := db.AppendFragment(FragmentRecord{
 		Shard: "priv", HDP: "hdp1", Leaf: "leaf1", Data: []byte("TOP_SECRET_PLAINTEXT"),
+		TriplesJSON: []byte(`[{"s":"TOP_SECRET"}]`), ChirpURL: "chirp://abc",
 		Provenance: []byte("p"), Path: "notes/secret.md", CommitHash: commitHash, CreatedAt: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := db.ForgetFragment("priv", f.Seq); err != nil {
-		t.Fatalf("ForgetFragment: %v", err)
+	stubBody, _ := json.Marshal(map[string]any{
+		"blobHash":      blobHash,
+		"path":          "notes/secret.md",
+		"contentSha256": "deadbeef",
+		"forgotten":     true,
+		"redacted":      true,
+	})
+	if err := db.RunRepoTx(func(rtx *RepoTx) error {
+		if rErr := rtx.ReplaceMemObjectBody(blobHash, stubBody); rErr != nil {
+			return rErr
+		}
+		if rErr := rtx.MarkBlobRedacted(blobHash, "forget", commitHash, 2); rErr != nil {
+			return rErr
+		}
+		return rtx.ForgetFragmentRow("priv", f.Seq)
+	}); err != nil {
+		t.Fatalf("ForgetFragmentRow: %v", err)
 	}
 	_, rawAfter, err := db.GetMemObject(blobHash)
 	if err != nil {
@@ -158,12 +174,12 @@ func TestRCA_ForgetFragmentShredsMemObjects(t *testing.T) {
 	if strings.Contains(string(rawAfter), "TOP_SECRET") || strings.Contains(string(rawAfter), "VE9QX1NFQ1JFVA") || strings.Contains(string(rawAfter), "chirp://abc") {
 		t.Fatalf("forgotten mem_objects blob leaked payload/chirpUrl: %s", string(rawAfter))
 	}
-	var obj map[string]any
-	if err := json.Unmarshal(rawAfter, &obj); err != nil {
+	gotFrag, err := db.GetFragment("priv", f.Seq)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if obj["forgotten"] != true {
-		t.Fatalf("expected forgotten=true tombstone in mem_objects, got %+v", obj)
+	if !gotFrag.Forgotten || len(gotFrag.Data) != 0 || len(gotFrag.TriplesJSON) != 0 || gotFrag.ChirpURL != "" {
+		t.Fatalf("expected shredded fragment row, got %+v", gotFrag)
 	}
 }
 

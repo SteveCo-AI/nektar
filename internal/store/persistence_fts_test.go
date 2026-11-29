@@ -41,8 +41,8 @@ func TestFTS5SearchAndForgetSync(t *testing.T) {
 	}
 
 	// Forgetting the fragment must remove it from FTS results immediately.
-	if err := db.ForgetFragment("ops", r1.Seq); err != nil {
-		t.Fatalf("ForgetFragment: %v", err)
+	if err := db.RunRepoTx(func(rtx *RepoTx) error { return rtx.ForgetFragmentRow("ops", r1.Seq) }); err != nil {
+		t.Fatalf("ForgetFragmentRow: %v", err)
 	}
 	hitsAfter, err := db.SearchFTS("ops", "Chronicle", 10)
 	if err != nil {

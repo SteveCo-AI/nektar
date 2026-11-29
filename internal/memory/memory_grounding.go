@@ -22,7 +22,7 @@ import (
 type GroundedAnswerInput struct {
 	Claims            []reasoning.Claim         `json:"claims"`
 	Mode              string                    `json:"mode,omitempty"` // remove (default) | flag
-	Principal         policy.Principal          `json:"principal"`
+	Principal         policy.Principal          `json:"principal,omitempty"`
 	Clearance         *lattice.Clearance        `json:"clearance,omitempty"`
 	CallerPub         string                    `json:"callerPub,omitempty"`
 	DisallowBorg      bool                      `json:"-"`

@@ -194,8 +194,8 @@ func TestForgetFragmentWipesKeyedMetaAndUpdateDealCAS(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.ForgetFragment("sec", 1); err != nil {
-		t.Fatalf("ForgetFragment: %v", err)
+	if err := db.RunRepoTx(func(rtx *RepoTx) error { return rtx.ForgetFragmentRow("sec", 1) }); err != nil {
+		t.Fatalf("ForgetFragmentRow: %v", err)
 	}
 	frag, err := db.GetFragment("sec", 1)
 	if err != nil {

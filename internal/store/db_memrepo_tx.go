@@ -66,7 +66,7 @@ func (rt *RepoTx) MarkBlobRedacted(blobHash, reason, tombstoneCommit string, red
 // ForgetFragmentRow shreds local plaintext/ciphertext/keyed_meta/FTS5/graph/NMU metadata for (shard, seq)
 // WITHOUT mutating any committed mem_commits row (append-only cryptographic erasure).
 func (rt *RepoTx) ForgetFragmentRow(shard string, seq int64) error {
-	if _, err := rt.tx.ExecContext(context.Background(), `UPDATE fragments SET data = NULL, ciphertext = NULL, keyed_meta = NULL, chirp_url = '', forgotten = 1 WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	if _, err := rt.tx.ExecContext(context.Background(), `UPDATE fragments SET data = NULL, ciphertext = NULL, keyed_meta = NULL, triples_json = NULL, chirp_url = '', forgotten = 1 WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return err
 	}
 	if _, err := rt.tx.ExecContext(context.Background(), `DELETE FROM fragments_fts WHERE shard = ? AND seq = ?`, shard, seq); err != nil {

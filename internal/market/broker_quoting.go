@@ -21,7 +21,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/reputation"
-	"github.com/kryptokrates/nektar/internal/semantic"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -336,11 +335,6 @@ func (b *Broker) resolveSellerMatcher() (Matcher, bool) {
 
 func (b *Broker) collectSellerCandidates(ctx context.Context, qctx quoteSellerContext, eligible []store.SellListing, useAI bool) []SellerCandidate {
 	tokens := extractQueryTokens(qctx.want.Query)
-	shards := make([]string, 0, len(eligible))
-	for _, l := range eligible {
-		shards = append(shards, l.Shard)
-	}
-	semScores := b.mem.SemanticScoreBP(ctx, shards, 0, qctx.want.Query)
 
 	var sellerCands []SellerCandidate
 	for _, listing := range eligible {
@@ -352,7 +346,7 @@ func (b *Broker) collectSellerCandidates(ctx context.Context, qctx quoteSellerCo
 		if strings.TrimSpace(qctx.pubURL) != "" && listing.SupportsMode(string(nmu.ModeSubscription)) {
 			candFeedURL = strings.TrimRight(strings.TrimSpace(qctx.pubURL), "/") + "/v1/market/feeds/" + listing.Shard
 		}
-		evalCfg := sellerCandEvalConfig{qctx: qctx, listing: listing, candFeedURL: candFeedURL, tokens: tokens, useAI: useAI, semScores: semScores}
+		evalCfg := sellerCandEvalConfig{qctx: qctx, listing: listing, candFeedURL: candFeedURL, tokens: tokens, useAI: useAI}
 		for _, f := range frags {
 			if cand, ok := b.evalSellerCandidateFragment(ctx, evalCfg, f); ok {
 				sellerCands = append(sellerCands, cand)
@@ -381,7 +375,6 @@ type sellerCandEvalConfig struct {
 	candFeedURL string
 	tokens      []string
 	useAI       bool
-	semScores   map[semantic.VectorKey]int
 }
 
 func (b *Broker) evalSellerCandidateFragment(ctx context.Context, cfg sellerCandEvalConfig, f memory.RecalledFragment) (SellerCandidate, bool) {
@@ -417,11 +410,10 @@ func (b *Broker) evalSellerCandidateFragment(ctx context.Context, cfg sellerCand
 		}
 	}
 	lexScore := lexicalFragmentScore(f.Text, cfg.tokens)
-	semBP := cfg.semScores[semantic.VectorKey{Shard: f.Shard, Seq: f.Seq}]
-	if !cfg.useAI && len(cfg.tokens) > 0 && lexScore == 0 && semBP == 0 && !HasExactUserDomainOverlap(qctx.want.Domains, listing.Domains) {
+	if !cfg.useAI && len(cfg.tokens) > 0 && lexScore == 0 && !HasExactUserDomainOverlap(qctx.want.Domains, listing.Domains) {
 		return SellerCandidate{}, false
 	}
-	return SellerCandidate{Listing: listing, Fragment: f, LexicalScore: lexScore, SemanticBP: semBP}, true
+	return SellerCandidate{Listing: listing, Fragment: f, LexicalScore: lexScore}, true
 }
 
 func (b *Broker) selectWinningSellerCandidate(

@@ -280,9 +280,6 @@ func (e *Engine) buyerRankAndMatch(rctx context.Context, dealID string, want bst
 	if len(ranked) == 0 {
 		return e.persistPolicyRejectedRank(fj, dealID, wantJSON, now) //nolint:contextcheck // external non-ctx dependency
 	}
-	if fj == nil && e.mem != nil && len(ranked) >= 2 {
-		ranked, _ = ApplyBuyerLocalSemanticRanking(rctx, e.mem, want, ranked, e.policy)
-	}
 
 	chosen := ranked[0].Offer
 	var matchAudit *MatchAudit

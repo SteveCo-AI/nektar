@@ -9,7 +9,6 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/policy"
-	"github.com/kryptokrates/nektar/internal/semantic"
 )
 
 const WelcomeShard = "welcome"
@@ -114,13 +113,46 @@ func (s *Service) RecallAllShards(ctx context.Context, in RecallInput) ([]string
 }
 
 func (s *Service) recallAllShardsRanked(ctx context.Context, shards []string, in RecallInput) ([]string, []RecalledFragment, error) {
-	globalVecRank := s.globalCrossShardVectorRanks(ctx, shards, in)
-	combined, err := s.collectCrossShardStage1(ctx, shards, in)
-	if err != nil || len(combined) == 0 {
-		return nil, nil, err
+	perShardLimit := max(in.Limit, 20)
+	var combined []RecalledFragment
+	for _, sh := range shards {
+		sub := in
+		sub.Shard = sh
+		sub.VerifySPV = false
+		sub.Limit = perShardLimit
+		items, err := s.Recall(ctx, sub)
+		if err != nil {
+			return nil, nil, err
+		}
+		combined = append(combined, items...)
 	}
-	combined = mergeCrossShardRanks(combined, globalVecRank)
-	combined = s.rerankRecallItems(ctx, in, combined)
+	if len(combined) == 0 {
+		return nil, nil, nil
+	}
+	texts := make([]string, len(combined))
+	qLower := strings.ToLower(strings.TrimSpace(in.Query))
+	for i := range combined {
+		texts[i] = combined[i].Text
+	}
+	globalBM25 := scoreBM25Batch(in.Query, texts)
+	for i := range combined {
+		sc := globalBM25[i]
+		if qLower != "" && strings.Contains(strings.ToLower(combined[i].Text), qLower) {
+			sc += 0.25
+		}
+		if sc > 0 {
+			combined[i].Score = sc
+		}
+	}
+	sort.SliceStable(combined, func(i, j int) bool {
+		if math.Abs(combined[i].Score-combined[j].Score) > 1e-12 {
+			return combined[i].Score > combined[j].Score
+		}
+		if combined[i].Shard != combined[j].Shard {
+			return combined[i].Shard < combined[j].Shard
+		}
+		return combined[i].Seq > combined[j].Seq
+	})
 	if in.Limit > 0 && len(combined) > in.Limit {
 		combined = combined[:in.Limit]
 	}
@@ -128,80 +160,6 @@ func (s *Service) recallAllShardsRanked(ctx context.Context, shards []string, in
 		s.attachCrossShardSPV(ctx, combined)
 	}
 	return collectVisibleShards(combined), combined, nil
-}
-
-func (s *Service) globalCrossShardVectorRanks(ctx context.Context, shards []string, in RecallInput) map[semantic.VectorKey]int {
-	principal := in.Principal
-	if principal.ID == "" {
-		principal = policy.Principal{Type: "Agent", ID: "owner", Level: 100}
-	}
-	maxLevel := int(principal.Level)
-	if in.Clearance != nil && in.Clearance.MaxLevel < maxLevel {
-		maxLevel = in.Clearance.MaxLevel
-	}
-	qVec, ok := s.embedRecallQuery(ctx, in.Query)
-	if !ok {
-		return nil
-	}
-	return s.searchAllShardsVectors(shards, maxLevel, qVec, max(100, in.Limit*4))
-}
-
-func (s *Service) collectCrossShardStage1(ctx context.Context, shards []string, in RecallInput) ([]RecalledFragment, error) {
-	noRerank := false
-	perShardLimit := max(in.Limit, 20)
-	var combined []RecalledFragment
-	for _, sh := range shards {
-		sub := in
-		sub.Shard = sh
-		sub.Rerank = &noRerank
-		sub.VerifySPV = false
-		sub.Limit = perShardLimit
-		items, err := s.Recall(ctx, sub)
-		if err != nil {
-			return nil, err
-		}
-		combined = append(combined, items...)
-	}
-	return combined, nil
-}
-
-func mergeCrossShardRanks(combined []RecalledFragment, globalVecRank map[semantic.VectorKey]int) []RecalledFragment {
-	if len(globalVecRank) == 0 {
-		sort.SliceStable(combined, func(i, j int) bool {
-			if math.Abs(combined[i].Score-combined[j].Score) > 1e-12 {
-				return combined[i].Score > combined[j].Score
-			}
-			if combined[i].Shard != combined[j].Shard {
-				return combined[i].Shard < combined[j].Shard
-			}
-			return combined[i].Seq > combined[j].Seq
-		})
-		return combined
-	}
-	kwRanks := make(map[semantic.VectorKey]int)
-	vecRanks := make(map[semantic.VectorKey]int)
-	byKey := make(map[semantic.VectorKey]RecalledFragment, len(combined))
-	kwIdx := 0
-	for _, it := range combined {
-		vk := semantic.VectorKey{Shard: it.Shard, Seq: it.Seq}
-		byKey[vk] = it
-		if it.MatchMode == "keyword" || it.MatchMode == "hybrid" {
-			kwRanks[vk] = kwIdx
-			kwIdx++
-		}
-		if vr, ok := globalVecRank[vk]; ok {
-			vecRanks[vk] = vr
-		}
-	}
-	fused := semantic.FuseRRF(kwRanks, vecRanks, semantic.DefaultRRFK)
-	rebuilt := make([]RecalledFragment, 0, len(fused))
-	for _, sk := range fused {
-		if it, ok := byKey[sk.Key]; ok {
-			it.Score = sk.Score
-			rebuilt = append(rebuilt, it)
-		}
-	}
-	return rebuilt
 }
 
 func (s *Service) attachCrossShardSPV(ctx context.Context, items []RecalledFragment) {

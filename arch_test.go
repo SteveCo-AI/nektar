@@ -38,7 +38,7 @@ var packageLayer = map[string]int{
 	"spendpolicy": 1,
 	"fabric":      1,
 	"zk":          1,
-	"semantic":    1,
+	"sandbox":     1,
 	"codeindex":   1,
 
 	// Layer 2: chain, storage repositories, backup.

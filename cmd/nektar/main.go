@@ -84,7 +84,6 @@ var cliCommands = map[string]func([]string) error{
 	"hook":          cmdHook,
 	"open":          cmdOpen,
 	"backup":        cmdBackup,
-	"models":        cmdModels,
 	"service":       cmdService,
 	"zk":            cmdZK,
 	"check-mainnet": func([]string) error { return cmdCheckMainnet() },
@@ -174,7 +173,6 @@ Hub & Node Operations:
   nektar status         Print node identity, wallet balance, memories, policy hash & SpendGuard state
   nektar vault / bond   Manage on-chain NektarAgentVault & NektarCheckpointBond covenants
   nektar backup         BRC-42 encrypted WAL-safe SQLite backups (now | verify | restore | status)
-  nektar models         Manage local pure-Go Model2Vec semantic models (status | list | pull [model])
   nektar service        Cross-platform OS daemon supervision (install | start | stop | restart | status | uninstall)
   nektar version        Print build version`)
 }
@@ -375,7 +373,6 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		_ = db.Close() //nolint:contextcheck // store.DB.Close has no context parameter
 		return nil, err
 	}
-	configureRuntimeSemantic(ctx, mem, net, dir, dbPath)
 	mkt := market.NewEngine(mem, market.DefaultPolicy())                   //nolint:contextcheck // market.NewEngine has no context parameter
 	if err := wireRuntimeMarketAndZK(db, mem, mkt, dir, net); err != nil { //nolint:contextcheck // helper calls non-ctx store/market/zk init
 		_ = port.Close() //nolint:contextcheck // chain.Port.Close has no context parameter

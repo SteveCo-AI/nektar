@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
+	"sort"
 	"strings"
-	"time"
+	"unicode"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/codeindex"
@@ -17,7 +19,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/memrepo"
 	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/policy"
-	"github.com/kryptokrates/nektar/internal/semantic"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -40,8 +41,6 @@ type RecallInput struct {
 	IncludeSuperseded   bool               `json:"includeSuperseded,omitempty"`
 	VerifySPV           bool               `json:"verifySpv,omitempty"`
 	Limit               int                `json:"limit,omitempty"`
-	Rerank              *bool              `json:"rerank,omitempty"`              // nil = node default (auto), true/false = explicit override
-	RerankTimeout       time.Duration      `json:"-"`                             // internal Stage-2 kev-0.8b latency cap (e.g. 250ms on L0 proxy)
 	AllowMarketFallback bool               `json:"allowMarketFallback,omitempty"` // opt-in per_query 402 fallback on local recall miss
 	MaxFallbackSats     uint64             `json:"maxFallbackSats,omitempty"`     // optional satoshi cap for per_query fallback
 }
@@ -412,7 +411,7 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 	}
 
 	if qLower != "" {
-		return s.recallHybridQuery(ctx, in, recallQueryCtx{
+		return s.recallKeywordQuery(ctx, in, recallQueryCtx{
 			principal:  principal,
 			action:     action,
 			polText:    polText,
@@ -473,26 +472,82 @@ func (s *Service) authorizeRecallRecord(polText string, principal policy.Princip
 	return err == nil && dec.Allow
 }
 
-type hybridCandidateSet struct {
-	authorized   map[semantic.VectorKey]authorizedRecallRecord
-	keywordRanks map[semantic.VectorKey]int
-	authVecRank  map[semantic.VectorKey]int
+type recallFragKey struct {
+	Shard string
+	Seq   int64
 }
 
-func (s *Service) collectAuthorizedRecallCandidates(
-	ctx context.Context,
-	in RecallInput,
-	qctx recallQueryCtx,
-	rawVecRank map[semantic.VectorKey]int,
-) hybridCandidateSet {
-	cs := hybridCandidateSet{
-		authorized:   make(map[semantic.VectorKey]authorizedRecallRecord),
-		keywordRanks: make(map[semantic.VectorKey]int),
-		authVecRank:  make(map[semantic.VectorKey]int),
+func tokenizeBM25(s string) []string {
+	var out []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() >= 2 {
+			out = append(out, cur.String())
+		}
+		cur.Reset()
 	}
-	var privateDocs []semantic.TextDoc
-	var substringHits []semantic.VectorKey
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
 
+func scoreBM25Batch(query string, texts []string) []float64 {
+	scores := make([]float64, len(texts))
+	qTerms := tokenizeBM25(query)
+	if len(qTerms) == 0 || len(texts) == 0 {
+		return scores
+	}
+	docTF := make([]map[string]int, len(texts))
+	docLen := make([]int, len(texts))
+	df := make(map[string]int, len(qTerms))
+	totalLen := 0
+	for i, txt := range texts {
+		toks := tokenizeBM25(txt)
+		docLen[i] = len(toks)
+		totalLen += len(toks)
+		tf := make(map[string]int, len(toks))
+		for _, t := range toks {
+			tf[t]++
+		}
+		docTF[i] = tf
+		for _, qt := range qTerms {
+			if tf[qt] > 0 {
+				df[qt]++
+			}
+		}
+	}
+	avgDL := float64(totalLen) / float64(len(texts))
+	if avgDL < 1 {
+		avgDL = 1
+	}
+	const k1, b = 1.2, 0.75
+	nDocs := float64(len(texts))
+	for i := range texts {
+		tf := docTF[i]
+		dl := float64(docLen[i])
+		var sum float64
+		for _, qt := range qTerms {
+			f := float64(tf[qt])
+			if f == 0 {
+				continue
+			}
+			nq := float64(df[qt])
+			idf := math.Log(1.0 + (nDocs-nq+0.5)/(nq+0.5))
+			sum += idf * (f * (k1 + 1.0)) / (f + k1*(1.0-b+b*(dl/avgDL)))
+		}
+		scores[i] = sum
+	}
+	return scores
+}
+
+func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx recallQueryCtx) []RecalledFragment {
+	var matched []authorizedRecallRecord
 	for _, r := range qctx.records {
 		if r.Forgotten || (!in.IncludeSuperseded && qctx.superseded[r.Seq] > 0) {
 			continue
@@ -505,118 +560,79 @@ func (s *Service) collectAuthorizedRecallCandidates(
 			continue
 		}
 		text := string(plaintext)
-		vk := semantic.VectorKey{Shard: r.Shard, Seq: r.Seq}
-		cs.authorized[vk] = authorizedRecallRecord{rec: r, text: text}
-
-		if rank, hit := qctx.ftsRank[r.Seq]; hit {
-			cs.keywordRanks[vk] = rank
-		}
-		if r.LatticeEpoch > 0 || r.BorgGroup != "" {
-			privateDocs = append(privateDocs, semantic.TextDoc{Key: vk, Text: text})
-		}
-		if strings.Contains(strings.ToLower(text), qctx.qLower) {
-			substringHits = append(substringHits, vk)
-		}
-		if rank, hit := rawVecRank[vk]; hit {
-			cs.authVecRank[vk] = rank
+		_, ftsHit := qctx.ftsRank[r.Seq]
+		subHit := strings.Contains(strings.ToLower(text), qctx.qLower)
+		isPrivate := r.LatticeEpoch > 0 || r.BorgGroup != ""
+		if ftsHit || subHit || isPrivate {
+			matched = append(matched, authorizedRecallRecord{rec: r, text: text})
 		}
 	}
-	mergePrivateAndSubstringRanks(in.Query, privateDocs, substringHits, cs.keywordRanks)
-	return cs
-}
-
-func mergePrivateAndSubstringRanks(query string, privateDocs []semantic.TextDoc, substringHits []semantic.VectorKey, keywordRanks map[semantic.VectorKey]int) {
-	if len(privateDocs) > 0 {
-		for vk, rank := range semantic.ScoreInMemoryBM25(query, privateDocs) {
-			if prev, exists := keywordRanks[vk]; !exists || rank < prev {
-				keywordRanks[vk] = rank
-			}
-		}
-	}
-	subRank := len(keywordRanks)
-	for _, vk := range substringHits {
-		if _, exists := keywordRanks[vk]; !exists {
-			keywordRanks[vk] = subRank
-			subRank++
-		}
-	}
-}
-
-func (s *Service) recallHybridQuery(ctx context.Context, in RecallInput, qctx recallQueryCtx) []RecalledFragment {
-	maxLevel := int(qctx.principal.Level)
-	if in.Clearance != nil && in.Clearance.MaxLevel < maxLevel {
-		maxLevel = in.Clearance.MaxLevel
-	}
-	var rawVecRank map[semantic.VectorKey]int
-	if qVec, ok := s.embedRecallQuery(ctx, in.Query); ok {
-		rawVecRank = s.searchShardVectors(in.Shard, maxLevel, qVec, max(100, in.Limit*4))
-	}
-
-	cs := s.collectAuthorizedRecallCandidates(ctx, in, qctx, rawVecRank)
-	fused := semantic.FuseRRF(cs.keywordRanks, cs.authVecRank, semantic.DefaultRRFK)
-	if len(fused) == 0 {
+	if len(matched) == 0 {
 		return nil
 	}
 
-	items := s.buildHybridRecalledItems(ctx, in, fused, cs.authorized, qctx.buildState)
-	items = s.rerankRecallItems(ctx, in, items)
-	if in.Limit > 0 && len(items) > in.Limit {
-		items = items[:in.Limit]
+	texts := make([]string, len(matched))
+	for i, m := range matched {
+		texts[i] = m.text
 	}
-	if in.VerifySPV {
-		s.attachRecallSPV(ctx, items, cs.authorized, qctx.buildState)
-	}
-	return items
-}
+	bm25Scores := scoreBM25Batch(in.Query, texts)
 
-func (s *Service) buildHybridRecalledItems(
-	ctx context.Context,
-	in RecallInput,
-	fused []semantic.ScoredKey,
-	authorized map[semantic.VectorKey]authorizedRecallRecord,
-	buildState *recallBuildState,
-) []RecalledFragment {
-	// Defer SPV verification until after Stage-2 reranking and Limit truncation.
-	noSPVState := *buildState
-	noSPVState.verifySPV = false
-	candCap := len(fused)
-	if in.Limit > 0 {
-		candCap = min(len(fused), max(12, in.Limit*3))
+	type scoredCandidate struct {
+		ar    authorizedRecallRecord
+		score float64
 	}
-	items := make([]RecalledFragment, 0, candCap)
-	for i := 0; i < candCap; i++ {
-		sk := fused[i]
-		ar, ok := authorized[sk.Key]
-		if !ok {
+	var cands []scoredCandidate
+	for i, m := range matched {
+		sc := bm25Scores[i]
+		if rank, hit := qctx.ftsRank[m.rec.Seq]; hit {
+			sc += 1.0 / float64(60+rank+1)
+		}
+		if strings.Contains(strings.ToLower(m.text), qctx.qLower) {
+			sc += 0.25
+		}
+		if sc <= 0 {
 			continue
 		}
-		it := s.buildRecalledFragment(ctx, ar.rec, ar.text, &noSPVState)
-		it.Score = sk.Score
-		it.MatchMode = matchModeForScoredKey(sk)
+		cands = append(cands, scoredCandidate{ar: m, score: sc})
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if math.Abs(cands[i].score-cands[j].score) > 1e-12 {
+			return cands[i].score > cands[j].score
+		}
+		return cands[i].ar.rec.Seq > cands[j].ar.rec.Seq
+	})
+	if in.Limit > 0 && len(cands) > in.Limit {
+		cands = cands[:in.Limit]
+	}
+
+	noSPVState := *qctx.buildState
+	noSPVState.verifySPV = false
+	authorizedByKey := make(map[recallFragKey]authorizedRecallRecord, len(cands))
+	items := make([]RecalledFragment, 0, len(cands))
+	for _, c := range cands {
+		it := s.buildRecalledFragment(ctx, c.ar.rec, c.ar.text, &noSPVState)
+		it.Score = c.score
+		it.MatchMode = "keyword"
 		items = append(items, it)
+		authorizedByKey[recallFragKey{Shard: c.ar.rec.Shard, Seq: c.ar.rec.Seq}] = c.ar
+	}
+	if in.VerifySPV {
+		s.attachRecallSPV(ctx, items, authorizedByKey, qctx.buildState)
 	}
 	return items
-}
-
-func matchModeForScoredKey(sk semantic.ScoredKey) string {
-	switch {
-	case sk.HasKeyword && sk.HasVector:
-		return "hybrid"
-	case sk.HasVector:
-		return "semantic"
-	default:
-		return "keyword"
-	}
 }
 
 func (s *Service) attachRecallSPV(
 	ctx context.Context,
 	items []RecalledFragment,
-	authorized map[semantic.VectorKey]authorizedRecallRecord,
+	authorized map[recallFragKey]authorizedRecallRecord,
 	st *recallBuildState,
 ) {
 	for i := range items {
-		vk := semantic.VectorKey{Shard: items[i].Shard, Seq: items[i].Seq}
+		vk := recallFragKey{Shard: items[i].Shard, Seq: items[i].Seq}
 		ar, ok := authorized[vk]
 		if !ok || ar.rec.BatchN < 0 {
 			continue

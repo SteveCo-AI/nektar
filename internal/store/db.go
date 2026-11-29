@@ -340,9 +340,7 @@ func (d *DB) migrate() error {
 	if err := d.migrateZK(); err != nil {
 		return err
 	}
-	if err := d.migrateVectors(); err != nil {
-		return err
-	}
+	_, _ = d.sql.ExecContext(context.Background(), `DROP TABLE IF EXISTS fragment_vectors`)
 	if err := d.migrateASTPins(); err != nil {
 		return err
 	}

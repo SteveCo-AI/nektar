@@ -347,13 +347,12 @@ func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string
 	// External LLM disclosure: strictly Level 0 + Cedar "disclose" + never Borg-encrypted secrets.
 	proxyPrincipal := policy.Principal{Type: "Agent", ID: "llm-proxy", Level: 0}
 	_, frags, err := a.mem.RecallAllShards(rCtx, memory.RecallInput{
-		Shard:         shard,
-		Query:         prompt,
-		Principal:     proxyPrincipal,
-		Action:        "disclose",
-		DisallowBorg:  true,
-		Limit:         8,
-		RerankTimeout: 250 * time.Millisecond,
+		Shard:        shard,
+		Query:        prompt,
+		Principal:    proxyPrincipal,
+		Action:       "disclose",
+		DisallowBorg: true,
+		Limit:        8,
 	})
 	if err != nil {
 		return "", 0

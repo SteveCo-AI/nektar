@@ -236,30 +236,12 @@ func (tb *Toolbox) doctorIntegrityAndBooksChecks() []DoctorCheck {
 	return checks
 }
 
-func (tb *Toolbox) doctorSemanticCheck(ctx context.Context) (DoctorCheck, string) {
-	st := tb.mem.SemanticStatus(ctx)
-	if !st.Enabled {
-		return DoctorCheck{
-			Name:   "semantic_search",
-			Status: "green",
-			Detail: fmt.Sprintf("disabled (NEKTAR_EMBED_PROVIDER=off); keyword recall active; rerank=%s", st.RerankMode),
-		}, ""
-	}
-	status := "green"
-	next := ""
-	detail := fmt.Sprintf("provider=%s model=%s ready=%v dim=%d indexed=%d/%d ram=%d allowsPrivate=%v rerank=%s(healthy=%v)",
-		st.Provider, st.ModelName, st.Ready, st.Dim, st.IndexedVectors, st.EligibleTotal, st.InMemoryVectors, st.AllowsPrivate, st.RerankMode, st.RerankHealthy)
-	if st.Downloading {
-		status = "amber"
-		detail += " downloading=true"
-	} else if !st.Ready {
-		status = "amber"
-		if st.LastError != "" {
-			detail += " lastError=" + st.LastError
-		}
-		next = "Run `nektar models pull` (or set NEKTAR_EMBED_MODEL_DIR) to enable pure-Go Model2Vec semantic recall"
-	}
-	return DoctorCheck{Name: "semantic_search", Status: status, Detail: detail}, next
+func (tb *Toolbox) doctorSemanticCheck(_ context.Context) (DoctorCheck, string) {
+	return DoctorCheck{
+		Name:   "fts5_search",
+		Status: "green",
+		Detail: "deterministic SQLite FTS5 + Okapi BM25 + Mangle Datalog recall active (zero neural sidecars)",
+	}, ""
 }
 
 type doctorMemorySummary struct {

@@ -115,6 +115,20 @@ func (e *Engine) Balance(ctx context.Context) (BalanceBreakdown, error) {
 	if err := rows.Err(); err != nil {
 		return b, err
 	}
+	if e.fastLane != nil {
+		flSats := e.fastLane.AvailableSats()
+		flCnt := e.fastLane.AvailableUTXOs()
+		if flSats > 0 && flCnt > 0 {
+			b.TotalSats += flSats
+			b.SpendableSats += flSats
+			b.UnprovenSats += flSats
+			b.UTXOCount += flCnt
+			b.SpendableCount += flCnt
+			b.FuelSats += flSats
+			b.FuelCount += flCnt
+			b.UnprovenFuelCount += flCnt
+		}
+	}
 
 	pendingQ := fmt.Sprintf(`SELECT COUNT(1) FROM "%s" WHERE user_id = ? AND deleted_at IS NULL AND status IN (`+sqlPendingTxStatuses+`)`, e.tables.transactions)
 	_ = e.readDB.QueryRowContext(ctx, pendingQ, e.userID).Scan(&b.PendingTxCount)

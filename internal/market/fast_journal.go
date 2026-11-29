@@ -681,21 +681,6 @@ func (j *FastMarketJournal) Close() error {
 	return err
 }
 
-// DrainAsyncCommits waits until all currently queued async go-git/SQLite projection jobs finish.
-func (j *FastMarketJournal) DrainAsyncCommits(timeout time.Duration) bool {
-	if j == nil {
-		return true
-	}
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if len(j.commitCh) == 0 {
-			return true
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	return len(j.commitCh) == 0
-}
-
 func (j *FastMarketJournal) runAsyncCommitWorker() {
 	defer j.wg.Done()
 	// Coalesce SQLite projection work into ONE single SQLite transaction on a 2s background cadence

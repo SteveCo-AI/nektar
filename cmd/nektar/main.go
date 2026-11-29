@@ -302,8 +302,17 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 	if os.Getenv("NEKTAR_EPHEMERAL") == "1" || (net == "memory" && dataDirOverride == "" && os.Getenv("NEKTAR_DATA_DIR") == "") {
 		dbPath = ":memory:"
 	}
+	releaseLock := func() {}
+	if dbPath != ":memory:" {
+		var lockErr error
+		releaseLock, lockErr = acquireInstanceLockIfUnheld(dir, "cli-runtime")
+		if lockErr != nil {
+			return nil, lockErr
+		}
+	}
 	db, err := store.Open(dbPath) //nolint:contextcheck // store.Open has no context parameter
 	if err != nil {
+		releaseLock()
 		return nil, err
 	}
 	maxFee := envUint64("NEKTAR_MAX_FEE_PER_TX", 0)
@@ -311,6 +320,9 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		maxFee = envUint64("NEKTAR_MAX_FEE_SATS_PER_TX", core.DefaultMaxFeeSatsPerTx)
 	}
 	maxDay := envUint64("NEKTAR_MAX_SPEND_PER_DAY", 0)
+	if maxDay == 0 {
+		maxDay = envUint64("NEKTAR_MAX_SPEND_SATS_DAY", 0)
+	}
 	if maxDay == 0 {
 		maxDay = envUint64("NEKTAR_MAX_SPEND_SATS_PER_DAY", core.DefaultMaxSpendSatsDay)
 	}
@@ -340,11 +352,14 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 	})
 	if err != nil {
 		_ = db.Close() //nolint:contextcheck // store.DB.Close has no context parameter
+		releaseLock()
 		return nil, err
 	}
 	objStore, err := bstack.NewFileObjectStore(dir)
 	if err != nil {
-		_ = db.Close() //nolint:contextcheck // store.DB.Close has no context parameter
+		_ = port.Close() //nolint:contextcheck // chain.Port.Close has no context parameter
+		_ = db.Close()   //nolint:contextcheck // store.DB.Close has no context parameter
+		releaseLock()
 		return nil, err
 	}
 	if listenPort == "" {
@@ -370,13 +385,17 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		JevEvaluator: jevClient,
 	})
 	if err != nil {
-		_ = db.Close() //nolint:contextcheck // store.DB.Close has no context parameter
+		_ = port.Close() //nolint:contextcheck // chain.Port.Close has no context parameter
+		_ = db.Close()   //nolint:contextcheck // store.DB.Close has no context parameter
+		releaseLock()
 		return nil, err
 	}
 	mkt := market.NewEngine(mem, market.DefaultPolicy())                   //nolint:contextcheck // market.NewEngine has no context parameter
 	if err := wireRuntimeMarketAndZK(db, mem, mkt, dir, net); err != nil { //nolint:contextcheck // helper calls non-ctx store/market/zk init
+		_ = mem.Close()  //nolint:contextcheck // memory.Service.Close has no context parameter
 		_ = port.Close() //nolint:contextcheck // chain.Port.Close has no context parameter
 		_ = db.Close()   //nolint:contextcheck // store.DB.Close has no context parameter
+		releaseLock()
 		return nil, err
 	}
 	disc := discovery.New(mem, parseCSVEnv("NEKTAR_MARKET_HOSTS"), nil) //nolint:contextcheck // discovery.New has no context parameter
@@ -389,6 +408,7 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 			_ = mem.Close()
 			_ = port.Close()
 			_ = db.Close()
+			releaseLock()
 		},
 	}, nil
 }

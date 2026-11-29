@@ -31,8 +31,57 @@ type oauthCode struct {
 }
 
 type oauthAccessToken struct {
-	ClientID  string
-	ExpiresAt time.Time
+	ClientID  string    `json:"clientId"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+type persistedOAuthState struct {
+	Clients map[string]oauthClient      `json:"clients"`
+	Tokens  map[string]oauthAccessToken `json:"tokens"`
+}
+
+const oauthStateKVKey = "oauth_state_v1"
+
+func (a *App) loadOAuthState() {
+	if a.mem == nil || a.mem.DB() == nil {
+		return
+	}
+	var st persistedOAuthState
+	ok, err := a.mem.DB().GetJSON(oauthStateKVKey, &st)
+	if err != nil || !ok {
+		return
+	}
+	now := time.Now()
+	a.oauthMu.Lock()
+	for k, c := range st.Clients {
+		a.oauthClients[k] = c
+	}
+	for k, t := range st.Tokens {
+		if now.Before(t.ExpiresAt) {
+			a.oauthTokens[k] = t
+		}
+	}
+	a.pruneOAuthLocked(now)
+	a.oauthMu.Unlock()
+}
+
+func (a *App) snapshotOAuthStateLocked() persistedOAuthState {
+	clients := make(map[string]oauthClient, len(a.oauthClients))
+	for k, c := range a.oauthClients {
+		clients[k] = c
+	}
+	tokens := make(map[string]oauthAccessToken, len(a.oauthTokens))
+	for k, t := range a.oauthTokens {
+		tokens[k] = t
+	}
+	return persistedOAuthState{Clients: clients, Tokens: tokens}
+}
+
+func (a *App) persistOAuthState(st persistedOAuthState) {
+	if a.mem == nil || a.mem.DB() == nil {
+		return
+	}
+	_ = a.mem.DB().SetJSON(oauthStateKVKey, st)
 }
 
 func (a *App) registerOAuthRoutes(mux *http.ServeMux) {
@@ -190,7 +239,9 @@ func (a *App) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.oauthClients[cid] = oauthClient{ClientID: cid, ClientName: in.ClientName, RedirectURIs: in.RedirectURIs, CreatedAt: now}
+	snap := a.snapshotOAuthStateLocked()
 	a.oauthMu.Unlock()
+	a.persistOAuthState(snap)
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"client_id":                  cid,
@@ -448,7 +499,9 @@ func (a *App) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 	a.pruneOAuthLocked(now)
 	// MCP OAuth tokens are strictly scoped to mcp:tools and NEVER grant operator privileges.
 	a.oauthTokens[tokKey] = oauthAccessToken{ClientID: entry.ClientID, ExpiresAt: now.Add(24 * time.Hour)}
+	snap := a.snapshotOAuthStateLocked()
 	a.oauthMu.Unlock()
+	a.persistOAuthState(snap)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token": accessTok,
 		"token_type":   "Bearer",

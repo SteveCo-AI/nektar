@@ -86,10 +86,12 @@ func cmdSkillPack(args []string) error {
 func cmdSkillList(args []string) error {
 	fs := flag.NewFlagSet("skill list", flag.ContinueOnError)
 	shard := fs.String("shard", "", "optional shard filter")
+	netFlag := fs.String("network", "", "network override")
+	dataDirFlag := fs.String("data-dir", "", "data directory override")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	rt, err := openRuntime(context.Background(), "", "", "")
+	rt, err := openRuntime(context.Background(), *netFlag, *dataDirFlag, "")
 	if err != nil {
 		return err
 	}
@@ -111,6 +113,8 @@ func cmdSkillRun(args []string) error {
 	capsulePath := fs.String("capsule", "", "optional .nkt Active capsule file path")
 	input := fs.String("input", "", "stdin payload string/JSON")
 	repoRoot := fs.String("repo-root", ".", "jailed repo root for Tier-1 cap_fs_read")
+	netFlag := fs.String("network", "", "network override")
+	dataDirFlag := fs.String("data-dir", "", "data directory override")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -122,7 +126,7 @@ func cmdSkillRun(args []string) error {
 		}
 		capRaw = b
 	}
-	rt, err := openRuntime(context.Background(), "", "", "")
+	rt, err := openRuntime(context.Background(), *netFlag, *dataDirFlag, "")
 	if err != nil {
 		return err
 	}

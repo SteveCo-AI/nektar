@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -232,6 +233,9 @@ func cmdBackupRestore(args []string) error {
 		return err
 	}
 	for rel := range manifest.Files {
+		if rel == "manifest.json" {
+			continue
+		}
 		src := filepath.Join(stageDir, filepath.FromSlash(rel))
 		st, sErr := os.Stat(src)
 		if sErr != nil || st.IsDir() {
@@ -253,10 +257,23 @@ func cmdBackupRestore(args []string) error {
 	return nil
 }
 
-// restoreFileAtomic removes stale SQLite WAL/SHM sidecars before swapping the target file
-// via <dst>.restore.tmp + fsync + os.Rename so an interrupted restore never leaves a
-// half-written database or config file behind.
+// moveRestoredFileAtomic removes stale SQLite WAL/SHM sidecars before streaming src into
+// <dst>.restore.tmp + fsync + os.Rename so an interrupted restore never leaves a
+// half-written database or config file behind (and works across volumes).
+func moveRestoredFileAtomic(src, dst string, isSQLite bool) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	return writeReaderAtomic(dst, in, isSQLite)
+}
+
 func restoreFileAtomic(dst string, data []byte, isSQLite bool) error {
+	return writeReaderAtomic(dst, bytes.NewReader(data), isSQLite)
+}
+
+func writeReaderAtomic(dst string, r io.Reader, isSQLite bool) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
@@ -269,7 +286,7 @@ func restoreFileAtomic(dst string, data []byte, isSQLite bool) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(data); err != nil {
+	if _, err := io.Copy(f, r); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 		return err

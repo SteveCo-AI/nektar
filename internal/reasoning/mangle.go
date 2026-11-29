@@ -96,12 +96,18 @@ func EvalDatalog(programSource string) (map[string]bool, error) {
 
 // Entails checks whether facts + rules entail goalLiteral under Mangle stratified Datalog.
 func Entails(facts []string, rules []string, goalLiteral string) (bool, error) {
+	cfacts := make([]CommittedFact, 0, len(facts))
+	for i, f := range facts {
+		if s := strings.TrimSpace(f); s != "" {
+			cfacts = append(cfacts, CommittedFact{Atom: s, Ref: FragmentRef{Shard: "abox", Seq: int64(i + 1)}})
+		}
+	}
 	crules := make([]CommittedRule, 0, len(rules))
 	for _, r := range rules {
 		if s := strings.TrimSpace(r); s != "" {
 			crules = append(crules, CommittedRule{RuleText: s, RuleHash: ComputeRuleHash(s)})
 		}
 	}
-	_, ok, err := EntailsWithProof(facts, crules, goalLiteral)
+	_, ok, err := EntailsWithProof(cfacts, crules, goalLiteral)
 	return ok, err
 }

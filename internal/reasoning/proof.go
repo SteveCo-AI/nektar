@@ -56,6 +56,9 @@ type parsedCommittedRule struct {
 // EntailsWithProof evaluates facts + rules under Mangle stratified Datalog and, if goalLiteral is
 // entailed, reconstructs a minimal, cycle-free, offline-verifiable DerivationStep proof tree.
 func EntailsWithProof(facts []CommittedFact, rules []CommittedRule, goalLiteral string) (*DerivationStep, bool, error) {
+	if len(facts) > MaxMangleFacts {
+		return nil, false, fmt.Errorf("mangle: fact count %d exceeds max %d", len(facts), MaxMangleFacts)
+	}
 	if len(rules) > MaxMangleRules {
 		return nil, false, fmt.Errorf("mangle: rule count %d exceeds max %d", len(rules), MaxMangleRules)
 	}

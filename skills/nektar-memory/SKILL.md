@@ -48,7 +48,33 @@ Starter Atomic Network domains: `ops`, `debugging`, `mcp`, `api-quirks`, `bsv`.
   ```
   Offline SPV-verifies any local `.nkt` file, `https://` URL, or `chirp://` URI, merges into your local Memory Repo, and discovers the creator's LightBSV handle & Hub.
 
-## 3. LightBSV Hub Discovery & Git Repo Power Tools
+## 3. Universal Folder, Vault, Codebase & PDF/URL Ingestion (`ingest`)
+
+When the user asks to ingest a folder, Obsidian vault, codebase, document, PDF, image, or `https://` URL into Nektar (or publish it as a capsule):
+
+1. **Pass 1 — Call `ingest` on the target path or URL** (use `dryRun: true` first if the directory may be large):
+   ```json
+   {"source": "./obsidian-vault", "repo": "research", "sell": false}
+   ```
+   Nektar natively chunks all UTF-8/Markdown/code/CSV/JSON/static-HTML files into ~400-word HNSW sections with clean 1:1 Git `TreeObject` paths, skips unchanged files in O(1) by `ContentSHA256`, links edited files via `Supersedes`, and seals the batch in one `NektarAnchor` transaction.
+2. **Pass 2 — Auto-Extract `pendingRichFiles` (PDFs, images, Office docs, JS-rendered pages):**
+   If `ingest` returns a non-empty `pendingRichFiles` array, read each listed file natively using your own multimodal/file/web tools, convert its contents into clean structured Markdown (preserving headings, tables, and key facts), and call `ingest` again with `extractedDocs` bound to each file's `sourceSha256` and your model name in `extractorModelId`:
+   ```json
+   {
+     "repo": "research",
+     "extractedDocs": [
+       {
+         "path": "papers/smith2025.pdf",
+         "sourceSha256": "<sourceSha256 from pendingRichFiles>",
+         "extractorModelId": "<your-model-id>",
+         "markdown": "# Title\n\n## Key Findings\n..."
+       }
+     ]
+   }
+   ```
+3. **1-Call Market Capsule Publishing:** Pass `"sell": true, "domains": ["ops"], "priceSats": 50, "exportPath": "./capsule.nkt"` to run fail-closed secret scrubbing (`scrub.go`), batch-anchor, arm the Hub listing, and export a shareable `.nkt` capsule in one step (raw binary bytes are omitted from public capsules unless `includeRaw: true`).
+
+## 4. LightBSV Hub Discovery & Git Repo Power Tools
 
 - **Discover & Join Hubs (`peers`):** Call `peers {refresh: true}` to inspect connected & community LightBSV Hubs (BRC-180 `/manifest.json`), `bfinger` handles, and open satoshi bounties. Call `peers {joinHub: "https://hub.example.com"}` to opt in to a community Hub.
 - **Deploy Your Own Zero-Docker Hub (CLI):** `nektar hub up --auto-ip` (or `--domain hub.example.com` / `--tunnel`; add `--mainnet --confirm I_UNDERSTAND` on Mainnet).

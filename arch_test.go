@@ -38,6 +38,8 @@ var packageLayer = map[string]int{
 	"spendpolicy": 1,
 	"fabric":      1,
 	"zk":          1,
+	"semantic":    1,
+	"codeindex":   1,
 
 	// Layer 2: chain, storage repositories, backup.
 	"chain":   2,
@@ -50,8 +52,9 @@ var packageLayer = map[string]int{
 	"discovery": 3,
 	"hub":       3,
 
-	// Layer 4: autonomous market orchestration.
+	// Layer 4: autonomous market orchestration & document ingestion.
 	"market": 4,
+	"ingest": 4,
 
 	// Layer 5: HTTP / MCP / A2A / dashboard transport.
 	"server": 5,

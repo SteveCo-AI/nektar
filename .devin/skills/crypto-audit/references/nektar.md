@@ -12,15 +12,11 @@ invariant so audits target real trust boundaries instead of generic checklists.
 
 | File | Cryptographic Role | Primary Rules to Walk |
 | --- | --- | --- |
-| `contracts/src/NektarGrothClaim.runar.go` | Groth16 validity-rail settlement (co-spends nChain-zkscript Groth16 verifier UTXO via `hashPrevouts`, emits `ClaimVerdict`) | `zk/unpinned-vk-or-stage`, `zk/statement-binding-gap`, `script/length-prefix-overflow`, `script/unbounded-fee-or-underflow` |
-| `contracts/src/NektarZkClaim.runar.go` | Optimistic ZK claim + bisection game (`Settle`, `SettleAnchored`, `Challenge`, `Reveal`, `Bisect`, `ProveStage`, timeouts) | `zk/unpinned-vk-or-stage`, `script/unpinned-cospend`, `script/length-prefix-overflow`, `script/locktime-sequence-bypass`, bisection liveness & deadline updates |
-| `contracts/src/NektarAutomatonZk.runar.go` | Stateful automaton with secp256k1 Schnorr-PoK delegation (`StepZk`), plus Merkle `fold` | `zk/fiat-shamir-incomplete`, `zk/non-canonical-field-element`, `key/missing-point-validation`, `hash/merkle-second-preimage` |
-| `contracts/src/Poseidon2Stage.runar.go` | Stateful 24-cell BabyBear Poseidon2 round transition covenant for bisection leaf | `script/signed-mod-neg`, `zk/non-canonical-field-element`, constant parity vs `risc0-zkp 3.0.5` |
-| `contracts/src/Poseidon2Blocks.runar.go`, `Poseidon2Probe.runar.go`, `BabyBearProbe.runar.go` | BabyBear ($p = 2013265921$) & Poseidon2 building-block probes | `script/signed-mod-neg`, `zk/non-canonical-field-element` |
+| `contracts/src/NektarGrothClaim.runar.go` | Gear 2 BN254 Groth16 L1 verifier (`SettleValid` via `AssertGroth16WitnessAssistedWithMSM`, emits `ClaimVerdict`; `Refund`) | `zk/unpinned-vk-or-stage`, `zk/statement-binding-gap`, `script/length-prefix-overflow`, `script/unbounded-fee-or-underflow` |
 | `contracts/src/DisclosureSale.runar.go` | Atomic payment-for-disclosure escrow (`Buy`, `BuyGated`, `Refund`) | `crypto/fair-exchange-mismatch`, `script/length-prefix-overflow` *(custom varint)*, `script/locktime-sequence-bypass`, `script/unbounded-fee-or-underflow` |
 | `contracts/src/NektarAnchor.runar.go` | Stateful anchor covenant (`Append`, `Rotate`, `WitnessSettle`) | `script/unpinned-cospend`, `hash/missing-domain-tag` (`TagRprime`), `script/length-prefix-overflow` |
-| `contracts/src/ClaimVerdict.runar.go` | Settled verdict consumer gate (`Authorize`) | `script/unpinned-cospend`, `script/unbounded-fee-or-underflow` |
-| `contracts/src/NektarAutomaton.runar.go`, `NektarCheckpointBond.runar.go`, `NektarFeeVault.runar.go` | Core automaton, checkpoint bond, fee vault covenants | `script/unpinned-cospend`, `script/locktime-sequence-bypass`, `script/unbounded-fee-or-underflow`, auth checks |
+| `contracts/src/ClaimVerdict.runar.go` | Settled verdict consumer gate (`Authorize` co-spent with `DisclosureSale.BuyGated`) | `script/unpinned-cospend`, `script/unbounded-fee-or-underflow` |
+| `contracts/src/NektarCheckpointBond.runar.go`, `NektarAgentVault.runar.go` | Checkpoint bond & agent vault covenants | `script/unpinned-cospend`, `script/locktime-sequence-bypass`, `script/unbounded-fee-or-underflow`, auth checks |
 
 ### B. Pure-Go Cryptographic Packages (`internal/*`)
 
@@ -41,15 +37,7 @@ invariant so audits target real trust boundaries instead of generic checklists.
 | `internal/wallet/identity.go`, `engine.go`, `desktop_bridge.go` | Root key / WIF `identity.json`, BRC-43 key derivation, embedded vs client wallet custody | `key/plaintext-at-rest`, `key/unzeroed-secret`, Windows ACLs, loopback client boundary |
 | `internal/server/auth_tokens.go`, `oauth.go`, `http.go`, `security_helpers.go` | Auto-generated HTTP/operator tokens, OAuth 2.1 + PKCE S256, CSRF tokens, BRC-105 / HTTP 402 paywall | `key/unchecked-rng` (`_, _ = rand.Read(...)`), `ct/variable-time-secret-cmp` (bearer token map lookup & header comparison), BRC-105 payment claim verification |
 
-### C. Cross-Language Test Vectors (`vectors/`)
-
-- `vectors/core.json` — canonical hashing, framing, Merkle vectors
-- `vectors/curve-rust.json` — secp256k1 / Schnorr / curve vectors
-- `vectors/smt-rust.json` — legacy/reference SMT vectors
-
-Whenever suggesting any change touching hashing, framing, curve math, or
-serialization, check whether `vectors/*.json` or embedded Rúnar artifacts must
-be regenerated/versioned.
+| `internal/zk/` (`poseidon2`, `aead`, `clearance`, `circuits`, `ceremony`) | Pure-Go `consensys/gnark` BN254 + Poseidon2 Two-Gear ZK (Gear 1 PLONK + Gear 2 5-input Groth16 + Phase-2 MPC ceremony) | `zk/unpinned-vk-or-stage`, `zk/statement-binding-gap`, `zk/non-canonical-field-element`, soundness & dev-VK mainnet refusal |
 
 ---
 

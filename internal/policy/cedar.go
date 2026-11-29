@@ -65,6 +65,13 @@ forbid (
 ) when {
   !resource.distilled && !(context has allowRawOverride && context.allowRawOverride == true)
 };
+forbid (
+  principal,
+  action == Action::"sell",
+  resource
+) when {
+  resource.shard like "repo-*" && !(context has allowRawOverride && context.allowRawOverride == true)
+};
 `
 
 type Principal struct {

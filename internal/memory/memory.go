@@ -15,6 +15,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
+	"github.com/kryptokrates/nektar/internal/codeindex"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/jev"
@@ -166,6 +167,8 @@ type Service struct {
 	zkEng            *zk.Engine
 	semMu            sync.RWMutex
 	sem              *semanticRuntime
+	codeMu           sync.RWMutex
+	codeWatcher      *codeindex.Watcher
 }
 
 func resolveInitialPolicy(db *store.DB, cfgPolicy string) (string, string) {
@@ -542,6 +545,7 @@ func (s *Service) Close() error {
 	if s == nil {
 		return nil
 	}
+	s.closeCodeWatcher()
 	s.closeSemantic()
 	s.hookWG.Wait()
 	return nil

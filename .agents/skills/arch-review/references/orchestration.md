@@ -22,8 +22,8 @@ failure mode, one metric) run inline and never delegate.
 | Slice | Packages & paths |
 | --- | --- |
 | `satoshi-path` | `internal/wallet`, `internal/chain`, `internal/contracts`, `internal/core/spendguard.go`, `internal/memory` (anchoring/recovery) |
-| `event-fabric` | `internal/market` (Broker, Restate workflows/client, policy), `internal/hub`, `internal/bstack`, `internal/discovery` |
-| `apps` | `cmd/nektar` (boot/shutdown/lock/restate sidecar/wallet CLI), `internal/server` (HTTP, MCP, A2A, Proxy, Paywall, OAuth, Metrics) |
+| `event-fabric` | `internal/market` (Broker, embedded `go-workflows` client, policy), `internal/deals`, `internal/hub`, `internal/bstack`, `internal/discovery` |
+| `apps` | `cmd/nektar` (boot/shutdown/lock/wallet CLI), `internal/server` (HTTP, MCP, A2A, Proxy, Paywall, OAuth, Metrics) |
 | `libs-ops` | `internal/core`, `internal/store`, `internal/policy`, `internal/reasoning`, `internal/memory` (grounding/packs), `deploy/`, `ops/`, `install/`, `.github/workflows/` |
 
 Lenses: `smells` ([smells.md](smells.md)) and `failure` ([failure-modes.md](failure-modes.md)).

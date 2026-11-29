@@ -41,6 +41,7 @@ type RememberInput struct {
 	BorgGroup     string                `json:"borgGroup,omitempty"` // if set, seals via BRC-369 keyed under group epoch
 	Modality      *core.Modality        `json:"modality,omitempty"`
 	Refines       []core.RefinementEdge `json:"refines,omitempty"`
+	CodePins      []core.CodePinRef     `json:"codePins,omitempty"`
 	Triples       []reasoning.Triple    `json:"triples,omitempty"`
 	CallerPub     string                `json:"callerPub,omitempty"`
 	Principal     *policy.Principal     `json:"principal,omitempty"`
@@ -59,8 +60,12 @@ type RememberInput struct {
 	ValidUntilUnix    int64                    `json:"validUntilUnix,omitempty"`
 	SubjectVersion    string                   `json:"subjectVersion,omitempty"`
 	UsageRights       string                   `json:"usageRights,omitempty"`
-	GradeMismatch     bool                     `json:"gradeMismatch,omitempty"`   // true when buyer post-reveal verification flagged downgrade
-	QuarantineEdges   bool                     `json:"quarantineEdges,omitempty"` // when true, skip indexing untrusted edges into knowledge_edges
+	GradeMismatch     bool                     `json:"gradeMismatch,omitempty"`     // true when buyer post-reveal verification flagged downgrade
+	QuarantineEdges   bool                     `json:"quarantineEdges,omitempty"`   // when true, skip indexing untrusted edges into knowledge_edges
+	PreserveTree      bool                     `json:"preserveTree,omitempty"`      // when true, append searchable fragment/commit without altering Git TreeObject
+	TreeFileBytes     []byte                   `json:"-"`                           // optional full-file bytes for 1:1 Git TreeObject on multi-chunk files
+	TreeFileMediaType string                   `json:"-"`                           // optional mediaType override for TreeFileBytes
+	ModelIDOverride   string                   `json:"modelIdOverride,omitempty"`   // optional declared extractor modelId (Honesty Rule)
 }
 
 // RememberResult summarizes a persisted, Git-committed, automaton-transitioned fragment.
@@ -543,8 +548,15 @@ func (s *Service) prepareRememberRepoMeta(
 			genPub, genID = gp, gid
 		}
 	}
-	if normPath == "" {
+	if normPath == "" || in.PreserveTree {
 		return genPub, genID, nil, nil
+	}
+	if len(in.TreeFileBytes) > 0 {
+		b, tbErr := s.buildFullFileTreeBlob(ctx, in, normPath, rec)
+		if tbErr != nil {
+			return "", "", nil, tbErr
+		}
+		return genPub, genID, b, nil
 	}
 	b, bErr := s.buildFragmentBlob(fragmentBlobSpec{
 		relPath:       normPath,
@@ -564,6 +576,63 @@ func (s *Service) prepareRememberRepoMeta(
 		return "", "", nil, fmt.Errorf("memory: build repo blob: %w", bErr)
 	}
 	return genPub, genID, b, nil
+}
+
+func (s *Service) buildFullFileTreeBlob(ctx context.Context, in RememberInput, normPath string, rec store.FragmentRecord) (*memrepo.BlobObject, error) {
+	mt := strings.TrimSpace(in.TreeFileMediaType)
+	if mt == "" {
+		mt = rec.MediaType
+	}
+	fileSum := sha256.Sum256(in.TreeFileBytes)
+	fileSHAHex := hex.EncodeToString(fileSum[:])
+
+	if rec.BorgGroup != "" {
+		var tmpRec store.FragmentRecord
+		if err := s.sealBorgFragment(in, fileSum, in.TreeFileBytes, &tmpRec); err != nil {
+			return nil, fmt.Errorf("memory: borg seal tree file %s: %w", normPath, err)
+		}
+		var chirpURL string
+		if len(in.TreeFileBytes) > memrepo.InlineBlobMaxBytes && s.objects != nil {
+			if u, _, _, cErr := bstack.StoreChirpWithHashes(s.objects, tmpRec.Ciphertext); cErr == nil {
+				chirpURL = u
+			}
+		}
+		return memrepo.BuildEncryptedBlobWithMeta(
+			normPath, mt, int64(len(in.TreeFileBytes)), fileSHAHex,
+			chirpURL, tmpRec.BorgGroup, tmpRec.BorgEpoch, 0, tmpRec.KeyedMeta, in.Level, rec.Class,
+		)
+	}
+	if rec.LatticeEpoch > 0 {
+		env, ck, err := s.lattice.SealFragment(ctx, in.Shard, in.Level, rec.Class, fileSum, in.TreeFileBytes)
+		core.Zero32Array(&ck)
+		if err != nil {
+			return nil, fmt.Errorf("memory: lattice seal tree file %s: %w", normPath, err)
+		}
+		metaBytes, err := json.Marshal(env)
+		if err != nil {
+			return nil, err
+		}
+		var chirpURL string
+		if len(in.TreeFileBytes) > memrepo.InlineBlobMaxBytes && s.objects != nil {
+			if ct, dErr := hex.DecodeString(env.Ciphertext); dErr == nil {
+				if u, _, _, cErr := bstack.StoreChirpWithHashes(s.objects, ct); cErr == nil {
+					chirpURL = u
+				}
+			}
+		}
+		return memrepo.BuildEncryptedBlobWithMeta(
+			normPath, mt, int64(len(in.TreeFileBytes)), fileSHAHex,
+			chirpURL, "", 0, env.Epoch, metaBytes, in.Level, rec.Class,
+		)
+	}
+	b, _, err := memrepo.BuildBlobWithMeta(
+		s.objects, normPath, mt, in.TreeFileBytes,
+		len(in.TreeFileBytes) > memrepo.InlineBlobMaxBytes, in.Level, rec.Class,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("memory: build public tree file %s: %w", normPath, err)
+	}
+	return b, nil
 }
 
 type rememberTxParams struct {
@@ -603,6 +672,20 @@ type rememberTxOutcome struct {
 
 func (s *Service) buildRememberCommitBlobs(relPath string, p rememberTxParams) (*memrepo.BlobObject, []*memrepo.BlobObject, string, error) {
 	rec := p.rec
+	msg := p.commitMsg
+	if msg == "" {
+		switch {
+		case rec.BorgGroup != "":
+			msg = fmt.Sprintf("borg: encrypted commit (%s)", relPath)
+		case rec.LatticeEpoch > 0:
+			msg = fmt.Sprintf("lattice: encrypted commit (%s)", relPath)
+		default:
+			msg = summarizeCommitText(p.in.Text, relPath)
+		}
+	}
+	if p.in.PreserveTree {
+		return nil, nil, msg, nil
+	}
 	blobObj := p.preBuiltBlob
 	if blobObj == nil {
 		var bErr error
@@ -622,17 +705,6 @@ func (s *Service) buildRememberCommitBlobs(relPath string, p rememberTxParams) (
 		})
 		if bErr != nil {
 			return nil, nil, "", fmt.Errorf("memory: build repo blob: %w", bErr)
-		}
-	}
-	msg := p.commitMsg
-	if msg == "" {
-		switch {
-		case rec.BorgGroup != "":
-			msg = fmt.Sprintf("borg: encrypted commit (%s)", relPath)
-		case rec.LatticeEpoch > 0:
-			msg = fmt.Sprintf("lattice: encrypted commit (%s)", relPath)
-		default:
-			msg = summarizeCommitText(p.in.Text, relPath)
 		}
 	}
 	var extraBlobs []*memrepo.BlobObject
@@ -708,7 +780,9 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 	}
 
 	rec := p.rec
-	rec.BlobHash = blobObj.BlobHash
+	if blobObj != nil {
+		rec.BlobHash = blobObj.BlobHash
+	}
 	cObj, expectedHead, cErr := s.prepareFragmentCommitWithExtrasTx(ctx, rtx, fragmentCommitReq{
 		shard:          p.in.Shard,
 		seq:            nextSeq,
@@ -952,13 +1026,21 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 	useCLKA := !in.Public && in.BorgGroup == "" && !IsSystemShard(in.Shard)
 	isEncrypted := in.BorgGroup != "" || useCLKA
 
+	modelID := s.modelID.Provider + "/" + s.modelID.Release
+	if override := strings.TrimSpace(in.ModelIDOverride); override != "" {
+		if len(override) > 128 {
+			override = override[:128]
+		}
+		modelID = override
+	}
 	now := time.Now().Unix()
 	prov := core.Provenance{
 		Source:   src,
 		Time:     now,
-		ModelID:  s.modelID.Provider + "/" + s.modelID.Release,
+		ModelID:  modelID,
 		Modality: in.Modality,
 		Refines:  resolvedRefines,
+		CodePins: in.CodePins,
 	}
 
 	mediaType := strings.TrimSpace(in.MediaType)

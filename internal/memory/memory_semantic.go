@@ -86,7 +86,7 @@ type semanticRuntime struct {
 func newSemanticRuntime(svc *Service, jevEval jev.Evaluator) *semanticRuntime {
 	sr := &semanticRuntime{
 		svc:        svc,
-		index:      semantic.NewFlatIndex(),
+		index:      semantic.NewHNSWIndex(),
 		rerankMode: "auto",
 		pokeCh:     make(chan struct{}, 1),
 	}

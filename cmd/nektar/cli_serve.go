@@ -213,6 +213,20 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 	if backupSink != nil {
 		backupMgr.Start(ctx)
 	}
+	if err := rt.mem.StartCodeWatcher(ctx); err != nil {
+		log.Printf("code watcher startup warning: %v", err)
+	} else if strings.TrimSpace(os.Getenv("NEKTAR_NO_AUTO_INDEX")) != "1" {
+		if cwd, cErr := os.Getwd(); cErr == nil && cwd != "" {
+			go func(dir string) {
+				iCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				defer cancel()
+				if stats, wErr := rt.mem.WatchWorkspace(iCtx, dir); wErr == nil && stats != nil && stats.SymbolsIndexed > 0 {
+					log.Printf("auto-indexed workspace %s -> shard %s (%d files, %d symbols, %dms)",
+						stats.RootPath, stats.Shard, stats.FilesIndexed, stats.SymbolsIndexed, stats.ElapsedMs)
+				}
+			}(cwd)
+		}
+	}
 	return watchdog, backupMgr, func() {
 		if backupSink != nil {
 			backupMgr.Stop()

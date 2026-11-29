@@ -213,7 +213,9 @@ func (s *Service) prepareFragmentCommitWithExtrasTx(ctx context.Context, rtx *st
 		now = time.Now().Unix()
 	}
 	allBlobs := make([]*memrepo.BlobObject, 0, 1+len(req.extraBlobs))
-	allBlobs = append(allBlobs, req.blob)
+	if req.blob != nil {
+		allBlobs = append(allBlobs, req.blob)
+	}
 	for _, eb := range req.extraBlobs {
 		if eb != nil {
 			allBlobs = append(allBlobs, eb)
@@ -249,25 +251,34 @@ func (s *Service) prepareFragmentCommitWithExtrasTx(ctx context.Context, rtx *st
 	parents = append(parents, req.extraParents...)
 
 	var tr *memrepo.TreeObject
-	if prevTree != nil && len(prevTree.Subtrees) > 0 {
+	switch {
+	case len(allBlobs) == 0 && prevTree != nil:
+		tr = prevTree
+	case prevTree != nil && len(prevTree.Subtrees) > 0:
 		tr, err = updateIncrementalShardedTreeTx(rtx, prevTree, allBlobs, now)
-	} else {
+	default:
 		tr, err = buildFullShardedTreeTx(rtx, prevTree, allBlobs, now)
 	}
 	if err != nil {
 		return memrepo.CommitObject{}, "", err
 	}
-	treeRaw, err := memrepo.EncodeTreeObjectCBOR(*tr)
-	if err != nil {
-		return memrepo.CommitObject{}, "", err
-	}
-	if err := rtx.PutMemObject(tr.TreeHash, "tree", treeRaw, now); err != nil {
-		return memrepo.CommitObject{}, "", err
+	if !(len(allBlobs) == 0 && prevTree != nil) {
+		treeRaw, encErr := memrepo.EncodeTreeObjectCBOR(*tr)
+		if encErr != nil {
+			return memrepo.CommitObject{}, "", encErr
+		}
+		if err := rtx.PutMemObject(tr.TreeHash, "tree", treeRaw, now); err != nil {
+			return memrepo.CommitObject{}, "", err
+		}
 	}
 
 	msg := strings.TrimSpace(req.message)
 	if msg == "" {
-		msg = fmt.Sprintf("Commit %s (#%d)", req.blob.Path, req.seq)
+		if req.blob != nil {
+			msg = fmt.Sprintf("Commit %s (#%d)", req.blob.Path, req.seq)
+		} else {
+			msg = fmt.Sprintf("Commit #%d", req.seq)
+		}
 	}
 	c, err := memrepo.FinalizeCommit(memrepo.CommitObject{
 		Version:        1,

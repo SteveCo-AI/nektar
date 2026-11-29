@@ -343,6 +343,9 @@ func (d *DB) migrate() error {
 	if err := d.migrateVectors(); err != nil {
 		return err
 	}
+	if err := d.migrateASTPins(); err != nil {
+		return err
+	}
 	return d.migrateMarket()
 }
 

@@ -1,6 +1,6 @@
 # `nektar.run` — Hetzner Mainnet Spine Hub Cutover & Rollback Runbook
 
-This runbook brings up the **Mainnet Spine Hub** on `https://nektar.run` (`127.0.0.1:18430`) side-by-side with the existing Testnet Hub on `https://testnet.nektar.run` (`127.0.0.1:18420`) and fleet hubs (`18421..18425`), using strictly isolated Docker volumes (`hub-mainnet-data`, `hub-mainnet-backups`, `restate-mainnet-data`) and zero changes to live Testnet CI until cutover is verified.
+This runbook brings up the **Mainnet Spine Hub** on `https://nektar.run` (`127.0.0.1:18430`) side-by-side with the existing Testnet Hub on `https://testnet.nektar.run` (`127.0.0.1:18420`) and fleet hubs (`18421..18425`), using strictly isolated Docker volumes (`hub-mainnet-data`, `hub-mainnet-backups`) and zero changes to live Testnet CI until cutover is verified.
 
 ---
 
@@ -47,14 +47,14 @@ Expected exit `0`:
 
 ---
 
-## 3. Boot Mainnet Spine Hub + Restate v1.8.1 Sidecar
+## 3. Boot Mainnet Spine Hub
 
 ```bash
 cd /opt/nektar
 docker compose \
   --env-file deploy/hetzner/nektar-mainnet.env \
   --env-file /opt/nektar/.env.mainnet \
-  -f deploy/hetzner/compose.mainnet.yaml pull hub restate
+  -f deploy/hetzner/compose.mainnet.yaml pull hub
 
 docker compose \
   --env-file deploy/hetzner/nektar-mainnet.env \
@@ -80,7 +80,7 @@ curl -fsS http://127.0.0.1:18430/hub/v1/terms
 curl -i http://127.0.0.1:18430/hub/sync?cursor=0
 # Expect: HTTP/1.1 402 Payment Required + X-BSV-Payment-Satoshis-Required
 
-# 4. Doctor all green (restate, clock_skew_guard, autonomy_watchdog, encrypted_backup)
+# 4. Doctor all green (workflows, clock_skew_guard, autonomy_watchdog, encrypted_backup)
 curl -fsS -X POST http://127.0.0.1:18430/v1/tools/doctor \
   -H "Authorization: Bearer $NEKTAR_OPERATOR_TOKEN" \
   -H "Content-Type: application/json" -d '{}'

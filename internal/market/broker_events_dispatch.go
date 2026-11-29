@@ -378,7 +378,7 @@ func (b *Broker) dispatchAnnounceToStandingOrders(ann bstack.AnnounceAd) {
 	})
 }
 
-// dispatchOfferToStandingOrders wakes any active durable Restate StandingOrder workflows whose
+// dispatchOfferToStandingOrders wakes any active durable StandingOrder workflows whose
 // domain & maxSats match an incoming verified OfferAd from the Hub SSE stream.
 func (b *Broker) dispatchOfferToStandingOrders(ctx context.Context, off bstack.OfferAd) {
 	rc := b.WorkflowClient()

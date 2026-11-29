@@ -232,7 +232,12 @@ func buildBuyerJevOfferQuestions(
 func (m *JevMatcher) fallbackBuyerJevDecision(baseRanked []ScoredOffer, aiPol AIMatchingPolicy, err error, latMs int64) BuyerMatchDecision {
 	m.errors.Add(1)
 	m.fallbacks.Add(1)
-	chosen := baseRanked[0].Offer
+	top := baseRanked[0]
+	chosen := top.Offer
+	baseBP := top.BaseScoreBP
+	if baseBP == 0 {
+		baseBP = top.ScoreBP
+	}
 	if aiPol.Mode == AIModeStrict {
 		m.escalations.Add(1)
 		reason := "strict AI matching mode: Jev AI unavailable (" + err.Error() + ")"
@@ -242,40 +247,68 @@ func (m *JevMatcher) fallbackBuyerJevDecision(baseRanked []ScoredOffer, aiPol AI
 			Ranked:  baseRanked,
 			Chosen:  &chosen,
 			Audit: MatchAudit{
-				Engine:       "jev",
-				Mode:         aiPol.Mode,
-				Role:         "buyer",
-				Verdict:      "escalate",
-				Reason:       reason,
-				ChosenID:     chosen.OfferID,
-				BaseScoreBP:  baseRanked[0].ScoreBP,
-				LatencyMs:    latMs,
-				AdvisoryNote: AdvisoryMatchNote,
+				Engine:          "jev",
+				Mode:            aiPol.Mode,
+				Role:            "buyer",
+				Verdict:         "escalate",
+				Reason:          reason,
+				ChosenID:        chosen.OfferID,
+				BaseScoreBP:     baseBP,
+				SemanticScoreBP: top.LocalSemanticBP,
+				LatencyMs:       latMs,
+				AdvisoryNote:    AdvisoryMatchNote,
 			},
 		}
 	}
+	fallbackReason := "jev unavailable, using deterministic ranking: " + err.Error()
+	if top.LocalSemanticBP > 0 {
+		fallbackReason = "jev unavailable, using local semantic + deterministic ranking: " + err.Error()
+	}
 	return BuyerMatchDecision{
 		Verdict: "fallback",
-		Reason:  "jev unavailable, using deterministic ranking: " + err.Error(),
+		Reason:  fallbackReason,
 		Ranked:  baseRanked,
 		Chosen:  &chosen,
 		Audit: MatchAudit{
-			Engine:       "jev",
-			Mode:         aiPol.Mode,
-			Role:         "buyer",
-			Verdict:      "fallback",
-			Reason:       "jev unavailable, using deterministic ranking: " + err.Error(),
-			ChosenID:     chosen.OfferID,
-			BaseScoreBP:  baseRanked[0].ScoreBP,
-			LatencyMs:    latMs,
-			AdvisoryNote: AdvisoryMatchNote,
+			Engine:          "jev",
+			Mode:            aiPol.Mode,
+			Role:            "buyer",
+			Verdict:         "fallback",
+			Reason:          fallbackReason,
+			ChosenID:        chosen.OfferID,
+			BaseScoreBP:     baseBP,
+			SemanticScoreBP: top.LocalSemanticBP,
+			LatencyMs:       latMs,
+			AdvisoryNote:    AdvisoryMatchNote,
+		},
+	}
+}
+
+func deterministicBuyerDecision(baseRanked []ScoredOffer) BuyerMatchDecision {
+	top := baseRanked[0]
+	chosen := top.Offer
+	baseBP := top.BaseScoreBP
+	if baseBP == 0 {
+		baseBP = top.ScoreBP
+	}
+	engine := "deterministic"
+	reason := "deterministic ranking"
+	if top.LocalSemanticBP > 0 {
+		engine = "model2vec+deterministic"
+		reason = "local semantic + deterministic ranking"
+	}
+	return BuyerMatchDecision{
+		Verdict: "allow", Reason: reason, Ranked: baseRanked, Chosen: &chosen,
+		Audit: MatchAudit{
+			Engine: engine, Mode: AIModeOff, Role: "buyer", Verdict: "allow",
+			ChosenID: chosen.OfferID, BaseScoreBP: baseBP, SemanticScoreBP: top.LocalSemanticBP,
 		},
 	}
 }
 
 // MatchOffersForBuyer evaluates policy-eligible, cryptographically verified offers in ONE parallel
 // Jev System One pass, fuses bounded integer-bps semantic scores with deterministic base bps,
-// and applies monotonic post-match rejection or Restate Awakeable escalation rules.
+// and applies monotonic post-match rejection or durable approval escalation rules.
 func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd, baseRanked []ScoredOffer, reps map[string]store.SellerReputation, pol *Policy) BuyerMatchDecision {
 	if len(baseRanked) == 0 {
 		return BuyerMatchDecision{
@@ -291,14 +324,7 @@ func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd
 	}
 	aiPol := m.effectivePolicy(pol)
 	if m == nil || m.eval == nil || aiPol.Mode == AIModeOff {
-		chosen := baseRanked[0].Offer
-		return BuyerMatchDecision{
-			Verdict: "allow", Reason: "deterministic ranking", Ranked: baseRanked, Chosen: &chosen,
-			Audit: MatchAudit{
-				Engine: "deterministic", Mode: AIModeOff, Role: "buyer", Verdict: "allow",
-				ChosenID: chosen.OfferID, BaseScoreBP: baseRanked[0].ScoreBP,
-			},
-		}
+		return deterministicBuyerDecision(baseRanked)
 	}
 	m.syncAllowedHosts(aiPol)
 
@@ -387,7 +413,7 @@ func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd
 		}
 	}
 
-	// 3. Human-in-the-loop escalation (Restate Awakeable) for borderline confidence or soft policy warnings.
+	// 3. Human-in-the-loop escalation (durable approval signal) for borderline confidence or soft policy warnings.
 	chosen := top.Offer
 	if escalateReason := buyerEscalationReason(top.Offer, topMeta, topConf, policyFitBP, globalRisk, aiPol); escalateReason != "" {
 		m.escalations.Add(1)

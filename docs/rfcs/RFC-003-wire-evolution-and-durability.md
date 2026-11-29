@@ -80,7 +80,7 @@ To prevent middleboxes, Hubs, and foreign implementations from ossifying on exac
    - `SpendGuard` daily rollover **MUST** enforce a monotonic UTC day floor (`today > dayKey`), never resetting `spentToday` on a backward midnight step.
    - `SpendGuard` `MinInterval` pacing **MUST** treat negative `now.Sub(lastActivity)` from a backward clock step safely (never deadlocking broadcasts).
    - Live nodes **SHOULD** run `internal/autonomy.Watchdog` SNTP median skew checks (tripping autonomous spend before the `±60s` HTTP replay window is breached).
-2. **Workflow Timers:** Durable sagas (`go-workflows` behind `RestateClient`) **MUST** use deterministic `workflow.Now(ctx)` and `workflow.ScheduleTimer` inside workflow functions, never `time.Now()` or `time.Sleep()`.
+2. **Workflow Timers:** Durable sagas (`go-workflows` behind `WorkflowClient`) **MUST** use deterministic `workflow.Now(ctx)` and `workflow.ScheduleTimer` inside workflow functions, never `time.Now()` or `time.Sleep()`.
 
 ### 5.2 Fencing Tokens on Mutable Deal State
 1. `deals.revision` acts as a monotonic fencing token per `deal_id`.
@@ -92,6 +92,6 @@ To prevent middleboxes, Hubs, and foreign implementations from ossifying on exac
 2. **Zero Silent Drops on Slow Consumers:**
    - `EventBus.WaitFor` **MUST** observe `sub.Wake()` / `sub.TakeGap()` and return `eventbus.ErrEventGap` on buffer overflow rather than hanging until timeout.
    - Hub SSE `/events` **MUST** emit `event: gap` (and close cleanly) when a subscriber buffer overflows so clients immediately resync from their persisted cursor.
-3. **Durable Workflow Lifecycle (`go-workflows` / `RestateClient`):**
+3. **Durable Workflow Lifecycle (`go-workflows` / `WorkflowClient`):**
    - `deals.Runtime.CreateOrAttach` **MUST** attach to an existing instance ONLY on `backend.ErrInstanceAlreadyExists`, propagating real SQLite/storage errors fail-closed.
    - Long-running loop workflows (`StandingOrderWorkflow`, `EscrowGuardianWorkflow`) **MUST** bound `workflows.sqlite` history growth using `workflow.ContinueAsNew` after a fixed iteration budget (`256`), carrying forward state and bounded deduplication sets cleanly.

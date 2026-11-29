@@ -25,7 +25,7 @@ func TestSPVMarketPolicyDefaultsLeafEnforcementAndReorgTransitions(t *testing.T)
 		t.Fatalf("expected live RankOffersWithRep to filter out empty-Leaf offer, got %+v", ranked)
 	}
 
-	// 3. Restate Tx VO supports mined -> reorged rollback AND reorged -> mined revival (#13).
+	// 3. Durable Tx coordinator supports mined -> reorged rollback AND reorged -> mined revival (#13).
 	if !shouldAdvanceTxStatus("mined", "reorged") {
 		t.Fatal("expected mined -> reorged rollback edge to be permitted")
 	}

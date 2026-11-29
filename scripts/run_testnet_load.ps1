@@ -1,10 +1,10 @@
 ﻿<#
 .SYNOPSIS
-  Nektar v0.1 — Real BSV Testnet Spine-and-Leaf Heavy Load & Chaos Runner (WSL2 + Restate v1.8.1).
+  Nektar v0.1 — Real BSV Testnet Spine-and-Leaf Heavy Load & Chaos Runner (WSL2 + Embedded go-workflows).
 .DESCRIPTION
   Cross-compiles zero-CGO Linux `nektar` + `testnet_load_driver`, stages the funded local
   Testnet Spine & mined seller shards onto native WSL2 ext4 (avoiding 9p SQLite lock quirks),
-  runs the full 9-process Spine-and-Leaf + Restate v1.8.1 Load & Chaos Test, and writes a JSON scorecard.
+  runs the full 9-process Spine-and-Leaf Load & Chaos Test, and writes a JSON scorecard.
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_testnet_load.ps1
   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_testnet_load.ps1 -Network memory
@@ -63,7 +63,6 @@ if ($SweepBack) {
 $bash = @"
 set -euo pipefail
 pkill -9 -x nektar 2>/dev/null || true
-pkill -9 -x restate-server 2>/dev/null || true
 pkill -9 -x testnet-load 2>/dev/null || true
 WORK_DIR="`$HOME/nektar-load-$Network"
 if [ "$Network" = "memory" ]; then
@@ -74,7 +73,7 @@ elif [ "$Network" = "main" ]; then
   if [ ! -d "`$WORK_DIR/spine/wallet" ]; then
     echo "Staging funded Mainnet Spine wallet from $wslMainSeed into `$WORK_DIR/spine..."
     cp -a "$wslMainSeed" "`$WORK_DIR/spine"
-    rm -f "`$WORK_DIR"/spine/daemon.json "`$WORK_DIR"/spine/*.lock "`$WORK_DIR"/spine/restate-server.pid "`$WORK_DIR"/spine/hub.sqlite*
+    rm -f "`$WORK_DIR"/spine/daemon.json "`$WORK_DIR"/spine/*.lock "`$WORK_DIR"/spine/hub.sqlite*
   fi
 else
   mkdir -p "`$WORK_DIR"
@@ -85,13 +84,13 @@ else
     cp -a "$wslSeed/beta"      "`$WORK_DIR/beta"
     cp -a "$wslSeed/gamma"     "`$WORK_DIR/gamma"
     cp -a "$wslSeed/delta-nat" "`$WORK_DIR/delta-nat"
-    rm -f "`$WORK_DIR"/*/daemon.json "`$WORK_DIR"/*/*.lock "`$WORK_DIR"/*/restate-server.pid "`$WORK_DIR"/spine/hub.sqlite*
+    rm -f "`$WORK_DIR"/*/daemon.json "`$WORK_DIR"/*/*.lock "`$WORK_DIR"/spine/hub.sqlite*
   fi
 fi
 cp "$wslRepo/nektar-linux" "`$WORK_DIR/nektar"
 cp "$wslRepo/testnet-load-linux" "`$WORK_DIR/testnet-load"
 chmod +x "`$WORK_DIR/nektar" "`$WORK_DIR/testnet-load"
-"`$WORK_DIR/testnet-load" -bin "`$WORK_DIR/nektar" -network "$Network" -work-dir "`$WORK_DIR" -remembers $Remembers -anchors $Anchors -verifies $Verifies -trades $Trades -trade-stagger-ms $TradeStaggerMs -restate=true -report "$wslReport"$extraFlags
+"`$WORK_DIR/testnet-load" -bin "`$WORK_DIR/nektar" -network "$Network" -work-dir "`$WORK_DIR" -remembers $Remembers -anchors $Anchors -verifies $Verifies -trades $Trades -trade-stagger-ms $TradeStaggerMs -report "$wslReport"$extraFlags
 if [ "$Network" = "main" ] && [ -d "`$WORK_DIR/spine/wallet" ]; then
   echo "Syncing updated Mainnet Spine wallet back to $wslMainSeed/wallet..."
   mkdir -p "$wslMainSeed/wallet"

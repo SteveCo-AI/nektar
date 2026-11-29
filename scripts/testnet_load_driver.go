@@ -2,16 +2,16 @@
 
 // Nektar v0.1 — Real BSV Testnet Spine-and-Leaf Heavy Load & Chaos Harness (Pure Go, zero external deps).
 //
-// Launches 9 real compiled `nektar` processes + live auto-supervised `restate-server v1.8.1`:
+// Launches 9 real compiled `nektar` processes (with embedded pure-Go `go-workflows`):
 //   - Spine Hub S  (:18810) : --hub --hub-role spine --fee-preset hybrid
 //   - Leaf Hub A   (:18811) : --hub --hub-role leaf  --fee-preset lightbsv_egress --upstream-spines Spine
 //   - Leaf Hub B   (:18812) : --hub --hub-role leaf  --fee-preset hybrid          --upstream-spines Spine
-//   - Alpha        (:18820) : Direct HTTP seller+buyer on Leaf A (Restate v1.8.1)
-//   - Beta         (:18821) : Direct HTTP seller+buyer on Leaf A (Restate v1.8.1)
-//   - Gamma        (:18822) : Direct HTTP seller+buyer on Leaf B (Restate v1.8.1)
-//   - Delta-NAT    (:18823) : NAT-only (/bbox) seller+buyer on Leaf B (Restate v1.8.1)
-//   - Epsilon      (:18824) : Direct HTTP load buyer on Leaf A (Restate v1.8.1)
-//   - Zeta-NAT     (:18825) : NAT-only (/bbox) load buyer on Spine S (Restate v1.8.1)
+//   - Alpha        (:18820) : Direct HTTP seller+buyer on Leaf A
+//   - Beta         (:18821) : Direct HTTP seller+buyer on Leaf A
+//   - Gamma        (:18822) : Direct HTTP seller+buyer on Leaf B
+//   - Delta-NAT    (:18823) : NAT-only (/bbox) seller+buyer on Leaf B
+//   - Epsilon      (:18824) : Direct HTTP load buyer on Leaf A
+//   - Zeta-NAT     (:18825) : NAT-only (/bbox) load buyer on Spine S
 //
 // Executes:
 //   - Stage 0: Wallet sync, funding fan-out from Spine, FuelKeeper UTXO warmup, policy approval & sell listings
@@ -41,13 +41,12 @@ import (
 )
 
 type nodeSpec struct {
-	Key         string
-	Port        int
-	RestatePort int
-	Args        []string
-	Env         []string
-	Dir         string
-	URL         string
+	Key  string
+	Port int
+	Args []string
+	Env  []string
+	Dir  string
+	URL  string
 }
 
 type managedProc struct {
@@ -70,7 +69,6 @@ type tradeResult struct {
 
 type scorecard struct {
 	Network            string             `json:"network"`
-	RestateEnabled     bool               `json:"restateEnabled"`
 	StartedAt          string             `json:"startedAt"`
 	DurationSec        float64            `json:"durationSec"`
 	RemembersOK        int                `json:"remembersOk"`
@@ -117,7 +115,6 @@ func main() {
 	verifiesN := flag.Int("verifies", 1000, "Total offline SPV recall verifications in Wave 1")
 	tradesN := flag.Int("trades", 24, "Total parallel cross-hub paid trades in Wave 2")
 	tradeStaggerMs := flag.Int("trade-stagger-ms", 0, "Optional stagger (ms) between trade launches inside a wave")
-	useRestate := flag.Bool("restate", true, "Require live Restate v1.8.1 on all 6 trading agents")
 	reportPath := flag.String("report", "", "Optional path to write JSON scorecard")
 	flag.Parse()
 
@@ -146,7 +143,6 @@ func main() {
 	startAll := time.Now()
 	sc := &scorecard{
 		Network:           *network,
-		RestateEnabled:    *useRestate,
 		StartedAt:         startAll.UTC().Format(time.RFC3339),
 		RemembersTotal:    *remembersN,
 		AnchorsTotal:      *anchorsN,
@@ -206,7 +202,6 @@ func main() {
 	}
 	hubEnv := append([]string(nil), commonEnv...)
 	agentEnv := append([]string(nil), commonEnv...)
-	_ = useRestate
 
 	specs := map[string]nodeSpec{
 		"spine": {
@@ -329,7 +324,7 @@ func main() {
 	fmt.Printf("\n===========================================================================\n")
 	fmt.Printf(" NEKTAR v0.1 — SPINE-AND-LEAF HEAVY LOAD & CHAOS TEST (%s)\n", strings.ToUpper(*network))
 	fmt.Printf(" 1 Spine (:18810) + 2 Leaves (:18811,:18812) + 6 Agents (:18820..:18825)\n")
-	fmt.Printf(" Restate v1.8.1 Required: %v | WorkDir: %s\n", *useRestate, *workDir)
+	fmt.Printf(" WorkDir: %s\n", *workDir)
 	fmt.Printf("===========================================================================\n\n")
 
 	// Boot 3 Hubs first so Spine & Leaves are listening before agents connect.
@@ -349,7 +344,7 @@ func main() {
 			hKey, terms["hubRole"], feesMap["submit:want"], feesMap["submit:offer"], feesMap["bbox:send"], egMap["satsPer100Events"], egMap["minTopupSats"])
 	}
 
-	// Boot all 6 trading agents (staggered 350ms so Restate free-port selection never races).
+	// Boot all 6 trading agents (staggered 350ms for smooth startup).
 	agentOrder := []string{"alpha", "beta", "gamma", "delta-nat", "epsilon", "zeta-nat"}
 	for _, k := range agentOrder {
 		startNode(k)

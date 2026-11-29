@@ -903,3 +903,64 @@ func (tb *Toolbox) ExecProveZK(ctx context.Context, in ProveZKInput) (map[string
 		"truthNote":       reasoning.TruthNote,
 	}, nil
 }
+
+// WatchWorkspaceInput configures the watchWorkspace MCP/REST tool.
+type WatchWorkspaceInput struct {
+	Dir     string `json:"dir,omitempty"`
+	Unwatch bool   `json:"unwatch,omitempty"`
+	List    bool   `json:"list,omitempty"`
+}
+
+// PinMemoryToSymbolInput binds an existing fragment (shard, seq) to a repository AST symbol hash.
+type PinMemoryToSymbolInput struct {
+	Shard    string `json:"shard"`
+	Seq      int64  `json:"seq"`
+	Dir      string `json:"dir,omitempty"`
+	RelPath  string `json:"relPath"`
+	SymbolID string `json:"symbolId"`
+}
+
+// ExecWatchWorkspace indexes/watches, unregisters, or lists local git workspaces.
+func (tb *Toolbox) ExecWatchWorkspace(ctx context.Context, in WatchWorkspaceInput) (any, error) {
+	if cc := CallerContextFor(ctx, policy.Principal{}); cc.FromHTTP && !cc.IsOperator {
+		return nil, errors.New("operator token required for workspace watching")
+	}
+	if in.List {
+		repos, err := tb.mem.ListWatchedRepos()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "repos": repos}, nil
+	}
+	dir := strings.TrimSpace(in.Dir)
+	if dir == "" {
+		dir = "."
+	}
+	if in.Unwatch {
+		if err := tb.mem.UnwatchWorkspace(dir); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "unwatched": dir}, nil
+	}
+	stats, err := tb.mem.WatchWorkspace(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "stats": stats}, nil
+}
+
+// ExecPinMemoryToSymbol binds an existing memory fragment to a live AST symbol hash.
+func (tb *Toolbox) ExecPinMemoryToSymbol(ctx context.Context, in PinMemoryToSymbolInput) (any, error) {
+	if cc := CallerContextFor(ctx, policy.Principal{}); cc.FromHTTP && !cc.IsOperator {
+		return nil, errors.New("operator token required to pin memory to repository symbols")
+	}
+	dir := strings.TrimSpace(in.Dir)
+	if dir == "" {
+		dir = "."
+	}
+	pin, err := tb.mem.PinMemoryToSymbol(ctx, strings.TrimSpace(in.Shard), in.Seq, dir, in.RelPath, in.SymbolID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "pin": pin}, nil
+}

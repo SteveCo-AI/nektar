@@ -217,8 +217,8 @@ func TestDownloadVerifiedFile_CorruptSHA256FailsClosed(t *testing.T) {
 	}
 }
 
-func TestFlatIndex_LevelIsolationAndDelete(t *testing.T) {
-	idx := NewFlatIndex()
+func TestHNSWIndex_LevelIsolationShreddingAndConcurrency(t *testing.T) {
+	idx := NewHNSWIndex()
 	idx.Upsert("notes", 1, 0, NormalizeL2([]float32{1, 0, 0, 0}))
 	idx.Upsert("notes", 2, 50, NormalizeL2([]float32{0.99, 0.01, 0, 0})) // high-clearance secret
 	idx.Upsert("notes", 3, 0, NormalizeL2([]float32{0, 1, 0, 0}))
@@ -231,34 +231,108 @@ func TestFlatIndex_LevelIsolationAndDelete(t *testing.T) {
 		t.Fatalf("expected 2 level-0 hits, got %d: %+v", len(hits), hits)
 	}
 	for _, h := range hits {
-		if h.Seq == 2 {
-			t.Fatal("level-0 search leaked level-50 fragment")
+		if h.Seq == 2 || h.Level > 0 {
+			t.Fatalf("level-0 search leaked higher-clearance fragment: %+v", h)
 		}
 	}
-	if hits[0].Seq != 1 {
-		t.Fatalf("expected seq 1 top hit, got %d", hits[0].Seq)
+	if hits[0].Seq != 1 || hits[0].Score < 0.99 {
+		t.Fatalf("expected seq 1 top hit (~1.0), got %+v", hits[0])
 	}
 
-	// Level 50 principal sees both seq=1 and seq=2.
+	// Level 50 principal sees both level-0 and level-50 fragments.
 	hits50 := idx.Search("notes", 50, q, 10)
 	if len(hits50) != 3 {
 		t.Fatalf("expected 3 level-50 hits, got %d", len(hits50))
 	}
 
-	// Cross-shard search ranks across shards.
-	allHits := idx.SearchAll([]string{"notes", "ops"}, 0, q, 2)
+	// Cross-shard search ranks across shards and deduplicates duplicate shard names.
+	allHits := idx.SearchAll([]string{"notes", "ops", "notes"}, 0, q, 2)
 	if len(allHits) != 2 || allHits[0].Shard != "notes" || allHits[1].Shard != "ops" {
 		t.Fatalf("unexpected cross-shard order: %+v", allHits)
 	}
 
-	// Swap-remove deletion works cleanly.
+	// Upsert replacing an existing key (same level & cross-level) must not panic or duplicate.
+	idx.Upsert("notes", 3, 0, NormalizeL2([]float32{0.95, 0.05, 0, 0}))
+	if idx.Len() != 4 {
+		t.Fatalf("expected Len=4 after in-place Upsert, got %d", idx.Len())
+	}
+
+	// Capture underlying vector ref inside the bucket to prove Delete crypto-shreds RAM.
+	idx.mu.RLock()
+	secretRef, ok := idx.buckets[bucketKey{shard: "notes", level: 50}].lookup(2)
+	idx.mu.RUnlock()
+	if !ok || len(secretRef) != 4 {
+		t.Fatalf("expected level-50 vector in bucket, ok=%v", ok)
+	}
+
+	// Delete unlinks node, zeroes vector in RAM, and prevents future retrieval.
+	idx.Delete("notes", 2)
+	for i, v := range secretRef {
+		if v != 0 {
+			t.Fatalf("expected shredded zero at dim %d after Delete, got %f", i, v)
+		}
+	}
+	if afterDel50 := idx.Search("notes", 50, q, 10); len(afterDel50) != 2 {
+		t.Fatalf("deleted level-50 fragment survived Forget: %+v", afterDel50)
+	}
+
 	idx.Delete("notes", 1)
-	if idx.Len() != 3 {
-		t.Fatalf("expected Len=3 after Delete, got %d", idx.Len())
+	if idx.Len() != 2 {
+		t.Fatalf("expected Len=2 after Delete, got %d", idx.Len())
 	}
 	afterDel := idx.Search("notes", 0, q, 10)
 	if len(afterDel) != 1 || afterDel[0].Seq != 3 {
 		t.Fatalf("expected only seq=3 remaining at level 0, got %+v", afterDel)
+	}
+
+	// DeleteShard removes all vectors and empties shard.
+	idx.DeleteShard("notes")
+	if idx.Len() != 1 || len(idx.Search("notes", 50, q, 10)) != 0 {
+		t.Fatalf("DeleteShard left residual entries: len=%d", idx.Len())
+	}
+}
+
+func TestHNSWIndex_DeleteAllNodesAndUpperLayerSafety(t *testing.T) {
+	idx := NewHNSWIndex()
+	const n = 40
+	for i := int64(1); i <= n; i++ {
+		v := make([]float32, 8)
+		v[int(i)%8] = 1.0
+		v[int(i+1)%8] = float32(i) * 0.01
+		idx.Upsert("stress", i, 0, NormalizeL2(v))
+	}
+	q := NormalizeL2([]float32{1, 0.1, 0, 0, 0, 0, 0, 0})
+	// Delete nodes one-by-one while searching after every deletion to prove empty upper layers never panic.
+	for i := int64(1); i <= n; i++ {
+		idx.Delete("stress", i)
+		hits := idx.Search("stress", 0, q, 5)
+		for _, h := range hits {
+			if h.Seq <= i {
+				t.Fatalf("deleted seq %d returned after deletion", h.Seq)
+			}
+		}
+	}
+	if idx.Len() != 0 {
+		t.Fatalf("expected empty index after deleting all nodes, got %d", idx.Len())
+	}
+	// Re-insert + delete churn exercises slot recycling and bidirectional edge symmetry.
+	for round := 0; round < 3; round++ {
+		for i := int64(1); i <= 60; i++ {
+			v := make([]float32, 8)
+			v[int(i+int64(round))%8] = 1.0
+			v[int(i+2)%8] = 0.25
+			idx.Upsert("churn", i, 0, NormalizeL2(v))
+		}
+		for i := int64(1); i <= 30; i++ {
+			idx.Delete("churn", i*2)
+		}
+		if hits := idx.Search("churn", 0, q, 10); len(hits) == 0 {
+			t.Fatalf("round %d: expected non-empty hits after half-delete", round)
+		}
+	}
+	idx.DeleteShard("churn")
+	if idx.Len() != 0 {
+		t.Fatalf("expected empty index after DeleteShard(churn), got %d", idx.Len())
 	}
 }
 

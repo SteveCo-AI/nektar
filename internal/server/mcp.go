@@ -84,6 +84,10 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		"1-call SPV-verified import of a portable .nkt Memory Capsule from a local file path, https:// URL, or chirp:// URI, discovering the creator's LightBSV handle & Hub.",
 		func(ctx context.Context, in ImportCapsuleInput) (any, error) { return tb.ExecImportCapsule(ctx, in) })
 
+	addMCPTool(srv, "ingest",
+		"Universal SingularGrit vault/folder/file/URL ingestion: chunks UTF-8/Markdown/code/HTML into ~400-word HNSW sections with 1:1 Git TreeObject paths, returns pendingRichFiles (PDFs/images/Office docs) so you can read them natively and submit extractedDocs bound to sourceSha256 + extractorModelId, skips unchanged files in O(1), links edits via Supersedes, batch-anchors in 1 tx, and supports 1-call market publishing (sell: true).",
+		func(ctx context.Context, in IngestToolInput) (any, error) { return tb.ExecIngest(ctx, in) })
+
 	addMCPTool(srv, "want",
 		"Low-level market buy query over BSV AtomicBEEF + BRC-369 keyed disclosure (prefer `buyCapsule` for 1-call buying + automatic bounty fallback).",
 		func(ctx context.Context, in WantToolInput) (any, error) { return tb.ExecWantTool(ctx, in) })
@@ -119,6 +123,14 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 	addMCPTool(srv, "lineage",
 		"Inspect the verified cryptographic Knowledge DAG (ancestors, descendants, signed refines/supersedes edges, and modality) for a fragment.",
 		func(ctx context.Context, in LineageToolInput) (any, error) { return tb.ExecLineage(ctx, in) })
+
+	addMCPTool(srv, "watchWorkspace",
+		"Index and watch a local git repository with pure-Go Tree-sitter (gotreesitter) into a private local-only repo-* shard with Two-Tier Merkle Automaton AST drift detection.",
+		func(ctx context.Context, in WatchWorkspaceInput) (any, error) { return tb.ExecWatchWorkspace(ctx, in) })
+
+	addMCPTool(srv, "pinMemoryToSymbol",
+		"Bind an existing memory fragment (shard, seq) to a repository AST symbol hash so future git commits that change that symbol emit signed supersession transitions.",
+		func(ctx context.Context, in PinMemoryToSymbolInput) (any, error) { return tb.ExecPinMemoryToSymbol(ctx, in) })
 }
 
 func registerMCPOperatorTools(srv *mcp.Server, tb *Toolbox) {

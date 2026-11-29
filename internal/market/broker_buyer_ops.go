@@ -19,7 +19,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-// verifySaleDelivery is the single zero-trust buyer verification path shared by the Restate
+// verifySaleDelivery is the single zero-trust buyer verification path shared by the durable
 // BuyerDeal workflow and local Broker.Want: decodes SaleOffer, extracts `k` from on-chain
 // DisclosureSale.Buy(k) when ContentKeyHex is omitted, fetches offloaded CHIRP ciphertext,
 // decrypts & verifies BRC-369 key commitment, and enforces live-network SPV ProofBundle checks
@@ -188,7 +188,7 @@ func isZeroConfAnchorAllowed(isLive bool, vr contracts.VerifyResult, pol *Policy
 }
 
 // CollectOffersForWant publishes a signed WantAd across active hubs and collects cryptographically verified OfferAds.
-// Called by both the Restate BuyerDeal workflow (inside restate.Run) and direct local unit tests.
+// Called by both the BuyerDeal workflow activity and direct local unit tests.
 func (b *Broker) CollectOffersForWant(ctx context.Context, want bstack.WantAd, collectTimeout time.Duration) ([]bstack.OfferAd, int64, error) {
 	hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
 	if len(hosts) == 0 {
@@ -446,7 +446,7 @@ func (b *Broker) decodeVerifiedOfferEvent(ctx context.Context, ev bstack.MarketE
 }
 
 // LookupOffersSingleHost queries a single hub's /lookup endpoint for wantID and cryptographically verifies
-// each returned OfferAd and its embedded BRC-369 SaleOffer. Invoked concurrently via restate.RunAsync.
+// each returned OfferAd and its embedded BRC-369 SaleOffer. Invoked concurrently as workflow activities.
 func (b *Broker) LookupOffersSingleHost(ctx context.Context, host, wantID, buyerPub string) []bstack.OfferAd {
 	raw := b.lookupOffers(ctx, []string{host}, wantID)
 	if len(raw) == 0 {

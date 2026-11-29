@@ -86,7 +86,7 @@ type BuyerMatchDecision struct {
 	Audit   MatchAudit
 }
 
-// Matcher abstracts semantic offer/want matching so Broker and Restate workflows stay testable
+// Matcher abstracts semantic offer/want matching so Broker and durable workflows stay testable
 // and deterministic on replay.
 type Matcher interface {
 	DefaultMode() string

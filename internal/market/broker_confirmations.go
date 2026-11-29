@@ -116,7 +116,7 @@ func (b *Broker) PollPendingConfirmations(ctx context.Context) {
 }
 
 // OnPaymentTxMined is wired to Monitor.OnTxMined (via Port.OnTxMined) so over-cap payments waiting
-// in payment_pending automatically verify BUMP + settleDepth, settle SellerDeal, invoke Restate
+// in payment_pending automatically verify BUMP + settleDepth, settle SellerDeal, and update durable
 // ConfirmSellerPayment, and deliver the encrypted reveal_key to Buyer via Hub bbox!
 func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight uint32, mp *transaction.MerklePath) {
 	if b == nil || txid == "" || mp == nil {
@@ -437,7 +437,7 @@ func (b *Broker) OnTipAdvanced(ctx context.Context, tip uint32) {
 }
 
 // HandleReorg rolls back deals confirmed at or above forkHeight in SQLite, invalidates cached
-// ProofBundles & pendingConfirmEntry mined heights, and notifies Restate Tx VOs.
+// ProofBundles & pendingConfirmEntry mined heights, and notifies durable Tx coordinators.
 func (b *Broker) HandleReorg(_ context.Context, forkHeight uint32) {
 	if b == nil || forkHeight == 0 || b.mem == nil || b.mem.DB() == nil {
 		return

@@ -7,23 +7,23 @@ restart, race, lost wakeup, partial failure, saturation, or drift.
 ## Runtime topology map (build before hunting)
 
 Map these six surfaces from source before hunting:
-1. **Processes & locks**: `nektar serve`, `nektar mcp`, `nektar hub`, `nektar wallet`,
-   and the managed `restate-server` sidecar (`cmd/nektar/restate_runner.go`). Verify
+1. **Processes & locks**: `nektar serve`, `nektar mcp`, `nektar hub`, `nektar wallet`
+   (with embedded `go-workflows`, zero external sidecars). Verify
    kernel advisory locking (`cmd/nektar/lock*.go`), orphan PID cleanup, and graceful
-   shutdown order (`app.Close` → `hub.CloseSSE` → `httpSrv.Shutdown` → `broker.Stop` → `restate.Close` → `db.Close`).
+   shutdown order (`app.Close` → `hub.CloseSSE` → `httpSrv.Shutdown` → `broker.Stop` → `CloseWorkflows` → `db.Close`).
 2. **Goroutines & tickers**: every `go func` and `time.NewTicker` (anchor proof
    refresh, wallet `Monitor`, broker SSE/bbox/poll loops, hub federation &
    maintenance, dashboard SSE). Verify every loop exits on `ctx.Done()` / `stopCh`
    and is joined via `sync.WaitGroup`.
 3. **Event subscriptions**: Hub SSE (`/hub/events`), Dashboard SSE (`/events`),
-   Restate Awakeables & streaming `Attach`, Bbox store-and-forward inbox. Verify
+   `go-workflows` signals & `EventBus` wakeups, Bbox store-and-forward inbox. Verify
    backlog cursor pagination and wake-on-error paths.
-4. **Durable vs in-memory state**: SQLite (`nektar.db`, `wallet.sqlite`, `hub.db`),
+4. **Durable vs in-memory state**: SQLite (`nektar.sqlite`, `wallet.sqlite`, `workflows.sqlite`, `hub.sqlite`),
    JSON files (`spend-guard.json`, `identity.json`, `daemon.json`, `*-token`),
-   Restate journal vs in-memory maps (`publicChirp`, `bboxExpected`, `oauthClients`,
+   `workflows.sqlite` journal vs in-memory maps (`publicChirp`, `bboxExpected`, `oauthClients`,
    `txCache`, `rateBuckets`). Ask: `kill -9` right now — what does boot believe?
 5. **External dependencies**: Arcade/WoC broadcasters & header trackers, BSV Desktop
-   `wirewallet` (`127.0.0.1:3321`), Restate server (`8080`/`9070`), peer hubs,
+   `wirewallet` (`127.0.0.1:3321`), peer hubs,
    OpenAI/Anthropic upstreams.
 6. **The satoshi path end-to-end**: UTXO selection → `SpendGuard.Reserve` →
    transaction build (`NoSend` / `BuildBRC29Tx`) → durable pre-broadcast persistence

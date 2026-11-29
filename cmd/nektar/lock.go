@@ -17,7 +17,7 @@ type lockFileRecord struct {
 }
 
 // acquireInstanceLock acquires a kernel-managed non-blocking OS advisory lock (flock / LockFileEx)
-// on <dataDir>/instance.lock so concurrent processes cannot race on SQLite/wallet/Restate data,
+// on <dataDir>/instance.lock so concurrent processes cannot race on SQLite/wallet/workflows data,
 // and the OS automatically releases the lock on SIGKILL/crash with zero stale-file TOCTOU race.
 func acquireInstanceLock(dataDir, listenAddr string) (func(), error) {
 	if dataDir == "" || dataDir == ":memory:" {

@@ -67,8 +67,38 @@ func (e RefinementEdge) Validate() error {
 	return nil
 }
 
+// CodePinRef cryptographically binds a fragment to a specific repository AST symbol and commit
+// so commit-boundary AST drift triggers verifiable Merkle Automaton transitions.
+type CodePinRef struct {
+	RepoID    string      `json:"repoId"`
+	CommitSHA string      `json:"commitSha"`
+	RelPath   string      `json:"relPath"`
+	SymbolID  string      `json:"symbolId"`
+	ASTHash   string      `json:"astHash"` // 32-byte lowercase hex structural AST digest
+	Language  string      `json:"language,omitempty"`
+	Extra     []cbor.Pair `json:"-"` // preserved non-critical odd CBOR extension keys
+}
+
+// Validate checks canonical formatting of a CodePinRef before signing/committing.
+func (c CodePinRef) Validate() error {
+	if strings.TrimSpace(c.RepoID) == "" {
+		return errors.New("core: code pin missing repoId")
+	}
+	if strings.TrimSpace(c.RelPath) == "" {
+		return errors.New("core: code pin missing relPath")
+	}
+	if strings.TrimSpace(c.SymbolID) == "" {
+		return errors.New("core: code pin missing symbolId")
+	}
+	if h, err := hex.DecodeString(strings.TrimSpace(c.ASTHash)); err != nil || len(h) != 32 {
+		return errors.New("core: code pin astHash must be 32-byte hex")
+	}
+	return nil
+}
+
 // Provenance binds source identity, timestamp, originator signature, model ID,
-// optional modality, and cryptographically committed Knowledge DAG refinement edges into H(d|p).
+// optional modality, cryptographically committed Knowledge DAG refinement edges,
+// and optional AST code pins into H(d|p).
 type Provenance struct {
 	Source    string           `json:"source"`
 	Time      int64            `json:"time"` // unix seconds
@@ -76,6 +106,7 @@ type Provenance struct {
 	ModelID   string           `json:"modelId"`
 	Modality  *Modality        `json:"modality,omitempty"`
 	Refines   []RefinementEdge `json:"refines,omitempty"`
+	CodePins  []CodePinRef     `json:"codePins,omitempty"`
 }
 
 // TransitionRecord encodes one deterministic step (q_i, sigma, q_j, t, h_i) of the extended
@@ -348,9 +379,72 @@ func decodeRefinesCBOR(raw []byte) ([]RefinementEdge, error) {
 	return out, nil
 }
 
+var codePinKnownKeys = KnownKeyRange(0, 5)
+
+func encodeCodePinsCBOR(pins []CodePinRef) ([]byte, error) {
+	arr := make([]cbor.Value, len(pins))
+	for i, c := range pins {
+		m := cbor.Map{
+			{Key: uint64(0), Val: c.RepoID},
+			{Key: uint64(1), Val: strings.ToLower(strings.TrimSpace(c.CommitSHA))},
+			{Key: uint64(2), Val: c.RelPath},
+			{Key: uint64(3), Val: c.SymbolID},
+			{Key: uint64(4), Val: strings.ToLower(strings.TrimSpace(c.ASTHash))},
+			{Key: uint64(5), Val: c.Language},
+		}
+		var err error
+		m, err = AppendExtraPairs(m, codePinKnownKeys, c.Extra)
+		if err != nil {
+			return nil, err
+		}
+		arr[i] = m
+	}
+	return EncodeCBOR(arr)
+}
+
+func decodeCodePinsCBOR(raw []byte) ([]CodePinRef, error) {
+	v, err := DecodeCBOR(raw)
+	if err != nil {
+		return nil, err
+	}
+	arr, ok := v.([]cbor.Value)
+	if !ok {
+		return nil, errors.New("parse: codePins expected CBOR array")
+	}
+	out := make([]CodePinRef, len(arr))
+	for i, item := range arr {
+		m, extra, err := SplitCBORMap(item, codePinKnownKeys)
+		if err != nil {
+			return nil, err
+		}
+		var c CodePinRef
+		c.Extra = extra
+		if c.RepoID, err = cborText(m, 0); err != nil {
+			return nil, err
+		}
+		if c.CommitSHA, err = cborText(m, 1); err != nil {
+			return nil, err
+		}
+		if c.RelPath, err = cborText(m, 2); err != nil {
+			return nil, err
+		}
+		if c.SymbolID, err = cborText(m, 3); err != nil {
+			return nil, err
+		}
+		if c.ASTHash, err = cborText(m, 4); err != nil {
+			return nil, err
+		}
+		if c.Language, err = cborText(m, 5); err != nil {
+			return nil, err
+		}
+		out[i] = c
+	}
+	return out, nil
+}
+
 // SerializeProvenance produces the exact canonical binary encoding of p.
-// When Refines is empty, output is byte-identical to v0.1; when Refines is present,
-// an explicit modality slot (empty if nil) is followed by canonical CBOR RefinementEdges.
+// When Refines and CodePins are empty, output is byte-identical to v0.1; when extended fields are present,
+// explicit length-prefixed slots preserve exact backward compatibility.
 func SerializeProvenance(p Provenance) []byte {
 	parts := [][]byte{
 		Field([]byte(p.Source)),
@@ -358,16 +452,23 @@ func SerializeProvenance(p Provenance) []byte {
 		Field(p.Signature),
 		Field([]byte(p.ModelID)),
 	}
-	if p.Modality != nil || len(p.Refines) > 0 {
+	if p.Modality != nil || len(p.Refines) > 0 || len(p.CodePins) > 0 {
 		var mb []byte
 		if p.Modality != nil {
 			mb, _ = CanonicalJSON(p.Modality)
 		}
 		parts = append(parts, Field(mb))
 	}
-	if len(p.Refines) > 0 {
-		rb, _ := encodeRefinesCBOR(p.Refines)
+	if len(p.Refines) > 0 || len(p.CodePins) > 0 {
+		var rb []byte
+		if len(p.Refines) > 0 {
+			rb, _ = encodeRefinesCBOR(p.Refines)
+		}
 		parts = append(parts, Field(rb))
+	}
+	if len(p.CodePins) > 0 {
+		cb, _ := encodeCodePinsCBOR(p.CodePins)
+		parts = append(parts, Field(cb))
 	}
 	return Concat(parts...)
 }
@@ -411,18 +512,34 @@ func ParseProvenance(b []byte) (Provenance, error) {
 		next = afterMod
 	}
 	if next < len(b) {
-		rb, end, err := takeField(b, next)
+		rb, afterRef, err := takeField(b, next)
+		if err != nil {
+			return Provenance{}, err
+		}
+		if len(rb) > 0 {
+			edges, err := decodeRefinesCBOR(rb)
+			if err != nil {
+				return Provenance{}, fmt.Errorf("parse: refines: %w", err)
+			}
+			p.Refines = edges
+		}
+		next = afterRef
+	}
+	if next < len(b) {
+		cb, end, err := takeField(b, next)
 		if err != nil {
 			return Provenance{}, err
 		}
 		if end != len(b) {
 			return Provenance{}, errors.New("parse: trailing bytes in provenance")
 		}
-		edges, err := decodeRefinesCBOR(rb)
-		if err != nil {
-			return Provenance{}, fmt.Errorf("parse: refines: %w", err)
+		if len(cb) > 0 {
+			pins, err := decodeCodePinsCBOR(cb)
+			if err != nil {
+				return Provenance{}, fmt.Errorf("parse: codePins: %w", err)
+			}
+			p.CodePins = pins
 		}
-		p.Refines = edges
 	}
 	return p, nil
 }

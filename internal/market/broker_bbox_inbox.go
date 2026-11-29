@@ -438,7 +438,7 @@ func (b *Broker) handleBboxRevealKey(ctx context.Context, m hub.BboxMessage, pla
 	if expSeller == "" || !strings.EqualFold(m.SenderPub, expSeller) {
 		return nil // reject spoofed reveal_key from unknown or non-seller pubkey!
 	}
-	// Wake suspended Restate BuyerDeal workflow synchronously BEFORE advancing bbox_cursor!
+	// Wake suspended BuyerDeal workflow synchronously BEFORE advancing bbox_cursor!
 	if rc != nil && wantID != "" && pResp.OK {
 		dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		_, kErr := rc.DeliverBuyerKey(dCtx, wantID, ClaimSignal{

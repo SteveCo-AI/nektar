@@ -369,3 +369,51 @@ func TestHybridSemanticRecall_RestartHydratesEncryptedCLKAVectorsFromDisk(t *tes
 		t.Fatalf("expected hydrated semantic recall after restart, got %+v err=%v", hits, err)
 	}
 }
+
+func TestScoreTextsAgainstQueryBP_HybridVectorAndBM25Fallback(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "nektar.sqlite")
+	svc, db, port := newTestSemanticService(t, dbPath, nil)
+	defer func() {
+		_ = svc.Close()
+		_ = port.Close()
+		_ = db.Close()
+	}()
+
+	docs := []string{
+		"edge TLS certificates rotate every 60 days",
+		"Stripe webhooks with idempotency keys for billing",
+		"",
+	}
+	scores, usedVec := svc.ScoreTextsAgainstQueryBP(ctx, "prevent double-charging customers", docs)
+	if !usedVec {
+		t.Fatal("expected usedVec=true when local embedder is configured")
+	}
+	if len(scores) != 3 {
+		t.Fatalf("expected 3 scores, got %d", len(scores))
+	}
+	if scores[0] != 0 || scores[2] != 0 {
+		t.Fatalf("expected off-topic and empty docs to score 0, got %+v", scores)
+	}
+	if scores[1] < 5000 {
+		t.Fatalf("expected high semantic score for billing match, got %d (all=%+v)", scores[1], scores)
+	}
+
+	// CosineSimilarities directly returns [-1, 1] per candidate.
+	sims, ok := svc.CosineSimilarities(ctx, "prevent double-charging customers", docs)
+	if !ok || len(sims) != 3 || sims[1] < 0.8 || sims[0] > 0.25 {
+		t.Fatalf("unexpected CosineSimilarities: ok=%v sims=%v", ok, sims)
+	}
+
+	// Graceful BM25-only fallback when embedder is turned off.
+	if err := svc.ConfigureSemantic(ctx, SemanticConfig{Provider: semantic.ProviderOff}); err != nil {
+		t.Fatalf("ConfigureSemantic off: %v", err)
+	}
+	bmScores, usedVecOff := svc.ScoreTextsAgainstQueryBP(ctx, "stripe idempotency webhooks", docs)
+	if usedVecOff {
+		t.Fatal("expected usedVec=false when provider=off")
+	}
+	if len(bmScores) != 3 || bmScores[1] <= 0 || bmScores[0] != 0 {
+		t.Fatalf("expected BM25 fallback to score exact keyword match only, got %+v", bmScores)
+	}
+}

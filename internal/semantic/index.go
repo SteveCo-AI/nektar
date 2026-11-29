@@ -1,6 +1,7 @@
 package semantic
 
 import (
+	"hash/fnv"
 	"sort"
 	"sync"
 )
@@ -20,8 +21,6 @@ type VectorHit struct {
 }
 
 // VectorIndex is a pluggable thread-safe similarity search index partitioned by (shard, level).
-// FlatIndex serves exact nearest-neighbor scans in <1–3 ms up to ~50k vectors, and an HNSW backend
-// can be swapped behind this interface for larger corpora without changing callers.
 type VectorIndex interface {
 	Upsert(shard string, seq int64, level int, vec []float32)
 	Delete(shard string, seq int64)
@@ -37,197 +36,185 @@ type bucketKey struct {
 	level int
 }
 
-type slabLoc struct {
-	bucket bucketKey
-	slot   int
-}
-
-type levelSlab struct {
-	dim  int
-	seqs []int64
-	data []float32 // dense contiguous [len(seqs) * dim] L2-normalized vectors
-}
-
-// FlatIndex is a thread-safe, pure-Go exact cosine similarity index partitioned by (shard, level).
-// Partitioning structurally guarantees queries at maxLevel never read higher-clearance vectors.
-type FlatIndex struct {
+// HNSWIndex is a thread-safe, zero-CGO pure-Go HNSW approximate nearest-neighbor index
+// partitioned by (shard, level). Partitioning structurally guarantees queries at maxLevel
+// never traverse or inspect higher-clearance vectors.
+type HNSWIndex struct {
 	mu      sync.RWMutex
 	dim     int
-	buckets map[bucketKey]*levelSlab
+	buckets map[bucketKey]*hnswGraph
 	byShard map[string]map[int]struct{}
-	loc     map[VectorKey]slabLoc
+	loc     map[VectorKey]bucketKey
 }
 
-// NewFlatIndex constructs an empty FlatIndex.
-func NewFlatIndex() *FlatIndex {
-	return &FlatIndex{
-		buckets: make(map[bucketKey]*levelSlab),
+// NewHNSWIndex constructs an empty HNSWIndex.
+func NewHNSWIndex() *HNSWIndex {
+	return &HNSWIndex{
+		buckets: make(map[bucketKey]*hnswGraph),
 		byShard: make(map[string]map[int]struct{}),
-		loc:     make(map[VectorKey]slabLoc),
+		loc:     make(map[VectorKey]bucketKey),
 	}
 }
 
-// Clear resets the entire in-memory index (e.g. on model switch).
-func (f *FlatIndex) Clear() {
-	f.mu.Lock()
-	f.dim = 0
-	f.buckets = make(map[bucketKey]*levelSlab)
-	f.byShard = make(map[string]map[int]struct{})
-	f.loc = make(map[VectorKey]slabLoc)
-	f.mu.Unlock()
+// Clear resets the entire in-memory index (e.g. on model switch) and zeroes stored vectors in RAM.
+func (h *HNSWIndex) Clear() {
+	h.mu.Lock()
+	h.clearLocked()
+	h.mu.Unlock()
+}
+
+func (h *HNSWIndex) clearLocked() {
+	for _, g := range h.buckets {
+		g.shredAll()
+	}
+	h.dim = 0
+	h.buckets = make(map[bucketKey]*hnswGraph)
+	h.byShard = make(map[string]map[int]struct{})
+	h.loc = make(map[VectorKey]bucketKey)
 }
 
 // Len returns the total number of indexed vectors across all shards and levels.
-func (f *FlatIndex) Len() int {
-	f.mu.RLock()
-	n := len(f.loc)
-	f.mu.RUnlock()
+func (h *HNSWIndex) Len() int {
+	h.mu.RLock()
+	n := len(h.loc)
+	h.mu.RUnlock()
 	return n
 }
 
-// Upsert inserts or updates the unit-normalized vector for (shard, seq) at clearance level.
-func (f *FlatIndex) Upsert(shard string, seq int64, level int, vec []float32) {
-	if shard == "" || seq <= 0 || len(vec) == 0 {
+// Upsert inserts or updates the L2-normalized vector for (shard, seq) at clearance level.
+func (h *HNSWIndex) Upsert(shard string, seq int64, level int, vec []float32) {
+	if shard == "" || seq <= 0 || len(vec) == 0 || isZeroVec(vec) {
 		return
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	owned := make([]float32, len(vec))
+	copy(owned, vec)
+	NormalizeL2(owned)
 
-	if f.dim == 0 {
-		f.dim = len(vec)
-	} else if f.dim != len(vec) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if h.dim == 0 {
+		h.dim = len(owned)
+	} else if h.dim != len(owned) {
 		// Dimension mismatch indicates a model switch; reset cleanly so incompatible spaces never mix.
-		f.dim = len(vec)
-		f.buckets = make(map[bucketKey]*levelSlab)
-		f.byShard = make(map[string]map[int]struct{})
-		f.loc = make(map[VectorKey]slabLoc)
+		h.clearLocked()
+		h.dim = len(owned)
 	}
 
 	vk := VectorKey{Shard: shard, Seq: seq}
-	bk := bucketKey{shard: shard, level: level}
-	if existing, ok := f.loc[vk]; ok {
-		if existing.bucket == bk {
-			slab := f.buckets[bk]
-			copy(slab.data[existing.slot*f.dim:(existing.slot+1)*f.dim], vec)
-			return
-		}
-		f.deleteLocked(vk)
+	if _, exists := h.loc[vk]; exists {
+		h.deleteLocked(vk)
 	}
 
-	slab := f.buckets[bk]
-	if slab == nil {
-		slab = &levelSlab{dim: f.dim}
-		f.buckets[bk] = slab
-		lvls := f.byShard[shard]
+	bk := bucketKey{shard: shard, level: level}
+	g := h.buckets[bk]
+	if g == nil {
+		g = newHNSWGraph(bucketSeed(bk))
+		h.buckets[bk] = g
+		lvls := h.byShard[shard]
 		if lvls == nil {
 			lvls = make(map[int]struct{})
-			f.byShard[shard] = lvls
+			h.byShard[shard] = lvls
 		}
 		lvls[level] = struct{}{}
 	}
-	slot := len(slab.seqs)
-	slab.seqs = append(slab.seqs, seq)
-	slab.data = append(slab.data, vec...)
-	f.loc[vk] = slabLoc{bucket: bk, slot: slot}
+	g.insert(seq, owned)
+	h.loc[vk] = bk
 }
 
-// Delete removes (shard, seq) in O(1) using swap-remove.
-func (f *FlatIndex) Delete(shard string, seq int64) {
-	f.mu.Lock()
-	f.deleteLocked(VectorKey{Shard: shard, Seq: seq})
-	f.mu.Unlock()
+// Delete removes (shard, seq) from its HNSW bucket and zeroes its vector in RAM.
+func (h *HNSWIndex) Delete(shard string, seq int64) {
+	h.mu.Lock()
+	h.deleteLocked(VectorKey{Shard: shard, Seq: seq})
+	h.mu.Unlock()
 }
 
-func (f *FlatIndex) deleteLocked(vk VectorKey) {
-	loc, ok := f.loc[vk]
+func (h *HNSWIndex) deleteLocked(vk VectorKey) {
+	bk, ok := h.loc[vk]
 	if !ok {
 		return
 	}
-	delete(f.loc, vk)
-	slab := f.buckets[loc.bucket]
-	if slab == nil {
+	delete(h.loc, vk)
+	g := h.buckets[bk]
+	if g == nil {
 		return
 	}
-	last := len(slab.seqs) - 1
-	dim := slab.dim
-	if loc.slot != last {
-		movedSeq := slab.seqs[last]
-		slab.seqs[loc.slot] = movedSeq
-		copy(slab.data[loc.slot*dim:(loc.slot+1)*dim], slab.data[last*dim:(last+1)*dim])
-		f.loc[VectorKey{Shard: loc.bucket.shard, Seq: movedSeq}] = slabLoc{
-			bucket: loc.bucket,
-			slot:   loc.slot,
-		}
-	}
-	slab.seqs = slab.seqs[:last]
-	slab.data = slab.data[:last*dim]
-	if len(slab.seqs) == 0 {
-		delete(f.buckets, loc.bucket)
-		if lvls := f.byShard[loc.bucket.shard]; lvls != nil {
-			delete(lvls, loc.bucket.level)
+	g.delete(vk.Seq)
+	if g.len() == 0 {
+		delete(h.buckets, bk)
+		if lvls := h.byShard[bk.shard]; lvls != nil {
+			delete(lvls, bk.level)
 			if len(lvls) == 0 {
-				delete(f.byShard, loc.bucket.shard)
+				delete(h.byShard, bk.shard)
 			}
 		}
 	}
 }
 
-// DeleteShard removes every vector belonging to shard.
-func (f *FlatIndex) DeleteShard(shard string) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	lvls := f.byShard[shard]
+// DeleteShard removes every vector belonging to shard and zeroes all associated vector slices in RAM.
+func (h *HNSWIndex) DeleteShard(shard string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lvls := h.byShard[shard]
 	for lvl := range lvls {
 		bk := bucketKey{shard: shard, level: lvl}
-		if slab := f.buckets[bk]; slab != nil {
-			for _, seq := range slab.seqs {
-				delete(f.loc, VectorKey{Shard: shard, Seq: seq})
+		if g := h.buckets[bk]; g != nil {
+			for seq := range g.bySeq {
+				delete(h.loc, VectorKey{Shard: shard, Seq: seq})
 			}
-			delete(f.buckets, bk)
+			g.shredAll()
+			delete(h.buckets, bk)
 		}
 	}
-	delete(f.byShard, shard)
+	delete(h.byShard, shard)
 }
 
 // Search returns the topK highest-cosine-similarity vectors in shard at clearance level <= maxLevel.
-func (f *FlatIndex) Search(shard string, maxLevel int, query []float32, topK int) []VectorHit {
+func (h *HNSWIndex) Search(shard string, maxLevel int, query []float32, topK int) []VectorHit {
 	if shard == "" || len(query) == 0 || topK <= 0 {
 		return nil
 	}
-	return f.SearchAll([]string{shard}, maxLevel, query, topK)
+	return h.SearchAll([]string{shard}, maxLevel, query, topK)
 }
 
 // SearchAll returns the topK highest-cosine-similarity vectors across shards at clearance level <= maxLevel.
-func (f *FlatIndex) SearchAll(shards []string, maxLevel int, query []float32, topK int) []VectorHit {
-	if len(shards) == 0 || len(query) == 0 || topK <= 0 {
+func (h *HNSWIndex) SearchAll(shards []string, maxLevel int, query []float32, topK int) []VectorHit {
+	if len(shards) == 0 || len(query) == 0 || topK <= 0 || isZeroVec(query) {
 		return nil
 	}
-	f.mu.RLock()
-	defer f.mu.RUnlock()
+	qNorm := make([]float32, len(query))
+	copy(qNorm, query)
+	NormalizeL2(qNorm)
 
-	if f.dim == 0 || len(query) != f.dim {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	if h.dim == 0 || len(qNorm) != h.dim {
 		return nil
 	}
-	dim := f.dim
+	seenShards := make(map[string]struct{}, len(shards))
 	var hits []VectorHit
 	for _, shard := range shards {
-		lvls := f.byShard[shard]
+		if _, dup := seenShards[shard]; dup {
+			continue
+		}
+		seenShards[shard] = struct{}{}
+		lvls := h.byShard[shard]
 		for lvl := range lvls {
 			if lvl > maxLevel {
 				continue
 			}
-			slab := f.buckets[bucketKey{shard: shard, level: lvl}]
-			if slab == nil {
+			g := h.buckets[bucketKey{shard: shard, level: lvl}]
+			if g == nil || g.len() == 0 {
 				continue
 			}
-			for i, seq := range slab.seqs {
-				vec := slab.data[i*dim : (i+1)*dim]
-				score := DotProduct(query, vec)
+			k := min(topK, g.len())
+			for _, res := range g.search(qNorm, k) {
 				hits = append(hits, VectorHit{
 					Shard: shard,
-					Seq:   seq,
+					Seq:   res.seq,
 					Level: lvl,
-					Score: score,
+					Score: res.score,
 				})
 			}
 		}
@@ -245,4 +232,25 @@ func (f *FlatIndex) SearchAll(shards []string, maxLevel int, query []float32, to
 		hits = hits[:topK]
 	}
 	return hits
+}
+
+func bucketSeed(bk bucketKey) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(bk.shard))
+	var lvlBuf [8]byte
+	u := uint64(bk.level)
+	for i := range 8 {
+		lvlBuf[i] = byte(u >> (i * 8))
+	}
+	_, _ = h.Write(lvlBuf[:])
+	return h.Sum64()
+}
+
+func isZeroVec(v []float32) bool {
+	for _, x := range v {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
 }

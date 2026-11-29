@@ -38,7 +38,10 @@ var cliCommands = map[string]func([]string) error{
 	"hub":           cmdHub,
 	"earn":          cmdEarn,
 	"remember":      cmdRemember,
+	"ingest":        cmdIngest,
 	"repo":          cmdRepo,
+	"watch":         cmdWatch,
+	"unwatch":       cmdUnwatch,
 	"ontology":      cmdOntology,
 	"recall":        cmdRecall,
 	"anchor":        cmdAnchor,
@@ -103,6 +106,7 @@ Get Started (25 seconds, zero Docker):
   nektar wallet         Manage BRC-100 wallet (status | address [--qr] | sync | fund | send | sweep | fuel)
 
 Memory & Knowledge Market:
+  nektar ingest         Ingest a vault, folder, file, or https:// URL (--dry-run, -repo, --sell, -export)
   nektar remember       Commit a fragment to a Memory Repo (-shard, -text, -ontology, -anchor, -group)
   nektar repo           Git-compatible BSV Memory Repos (list | log | tree | diff | commit | branch | merge | export | import | verify | checkout)
   nektar ontology       Manage domain TBox ontologies, Bridge Shards & JevGraph extraction (init | list | show | validate | extract | edges | review | align)

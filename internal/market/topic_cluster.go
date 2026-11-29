@@ -79,9 +79,27 @@ func ClassifyTopic(ctx context.Context, matcher Matcher, topic, hint string) Top
 	return ClassifyTopicWithPeers(ctx, matcher, topic, hint, nil)
 }
 
+// localTopicCorrelator matches a topic+hint against live Hub peer topic slugs using local embeddings
+// (e.g. go-potion Model2Vec) when kev-0.8b is offline. *memory.Service satisfies this interface.
+type localTopicCorrelator interface {
+	CosineSimilarities(ctx context.Context, query string, candidates []string) ([]float32, bool)
+}
+
+const localPeerTopicMinCosine = float32(0.55)
+
 // ClassifyTopicWithPeers computes BOTH soft multi-cluster memberships AND dynamic
 // flat correlations against active peerTopics on the network.
 func ClassifyTopicWithPeers(ctx context.Context, matcher Matcher, topic, hint string, peerTopics []string) TopicClusterResult {
+	return classifyTopicWithPeers(ctx, matcher, nil, topic, hint, peerTopics)
+}
+
+// ClassifyTopicWithPeersLocal behaves like ClassifyTopicWithPeers and additionally falls back to
+// local vector similarity against peerTopics when kev-0.8b is offline or disabled.
+func ClassifyTopicWithPeersLocal(ctx context.Context, matcher Matcher, localScorer localTopicCorrelator, topic, hint string, peerTopics []string) TopicClusterResult {
+	return classifyTopicWithPeers(ctx, matcher, localScorer, topic, hint, peerTopics)
+}
+
+func classifyTopicWithPeers(ctx context.Context, matcher Matcher, localScorer localTopicCorrelator, topic, hint string, peerTopics []string) TopicClusterResult {
 	norm := strings.ToLower(strings.TrimSpace(topic))
 	if norm == "" && strings.TrimSpace(hint) == "" {
 		norm = "general"
@@ -121,6 +139,8 @@ func ClassifyTopicWithPeers(ctx context.Context, matcher Matcher, topic, hint st
 	cacheMode := "det"
 	if useJev {
 		cacheMode = "jev"
+	} else if localScorer != nil {
+		cacheMode = "local"
 	}
 	cacheKey := cacheMode + "|" + norm + "|" + hintKey + "|" + strings.Join(cleanPeers, ",")
 
@@ -145,17 +165,14 @@ func ClassifyTopicWithPeers(ctx context.Context, matcher Matcher, topic, hint st
 		source = "deterministic"
 	}
 
-	var related []RelatedTopic
-	if len(cleanPeers) > 0 {
-		if useJev && clf != nil {
-			if rel, ok := clf.CorrelatePeerTopics(ctx, norm, hint, cleanPeers); ok {
-				related = rel
-			}
-		}
-		if len(related) == 0 {
-			related = deterministicCorrelatePeerTopics(norm, members, cleanPeers)
-		}
-	}
+	related := resolveRelatedPeerTopics(ctx, peerCorrelationInput{
+		clf:         clf,
+		localScorer: localScorer,
+		topic:       norm,
+		hint:        hint,
+		members:     members,
+		cleanPeers:  cleanPeers,
+	})
 
 	primary := members[0]
 	res := TopicClusterResult{
@@ -171,6 +188,76 @@ func ClassifyTopicWithPeers(ctx context.Context, matcher Matcher, topic, hint st
 
 	putTopicCache(cacheKey, res, now)
 	return res
+}
+
+type peerCorrelationInput struct {
+	clf         TopicClassifier
+	localScorer localTopicCorrelator
+	topic       string
+	hint        string
+	members     []TopicMembership
+	cleanPeers  []string
+}
+
+func resolveRelatedPeerTopics(ctx context.Context, in peerCorrelationInput) []RelatedTopic {
+	if len(in.cleanPeers) == 0 {
+		return nil
+	}
+	if in.clf != nil {
+		if rel, ok := in.clf.CorrelatePeerTopics(ctx, in.topic, in.hint, in.cleanPeers); ok && len(rel) > 0 {
+			return rel
+		}
+	}
+	if in.localScorer != nil {
+		if rel := localVectorCorrelatePeerTopics(ctx, in.localScorer, in.topic, in.hint, in.cleanPeers); len(rel) > 0 {
+			return rel
+		}
+	}
+	return deterministicCorrelatePeerTopics(in.topic, in.members, in.cleanPeers)
+}
+
+func localVectorCorrelatePeerTopics(ctx context.Context, scorer localTopicCorrelator, topic, hint string, peerTopics []string) []RelatedTopic {
+	if scorer == nil || len(peerTopics) == 0 {
+		return nil
+	}
+	slugClean := strings.NewReplacer("-", " ", "_", " ", "/", " ")
+	queryText := strings.TrimSpace(slugClean.Replace(topic) + " " + sanitizeUntrusted(hint, 160))
+	if queryText == "" {
+		return nil
+	}
+	candTexts := make([]string, len(peerTopics))
+	for i, pt := range peerTopics {
+		candTexts[i] = strings.TrimSpace(slugClean.Replace(pt))
+	}
+	sims, ok := scorer.CosineSimilarities(ctx, queryText, candTexts)
+	if !ok || len(sims) != len(peerTopics) {
+		return nil
+	}
+	var out []RelatedTopic
+	const span = float64(1.0 - localPeerTopicMinCosine)
+	for i, sim := range sims {
+		if sim < localPeerTopicMinCosine {
+			continue
+		}
+		conf := peerTopicMinConfidence + ((float64(sim)-float64(localPeerTopicMinCosine))/span)*0.34
+		if conf > 0.99 {
+			conf = 0.99
+		}
+		out = append(out, RelatedTopic{
+			Topic:      peerTopics[i],
+			Confidence: conf,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Confidence != out[j].Confidence {
+			return out[i].Confidence > out[j].Confidence
+		}
+		return out[i].Topic < out[j].Topic
+	})
+	if len(out) > expandMaxCorrelatedTopics {
+		out = out[:expandMaxCorrelatedTopics]
+	}
+	return out
 }
 
 func putTopicCache(cacheKey string, res TopicClusterResult, now time.Time) {
@@ -220,6 +307,12 @@ func ExpandDomainsWithClusters(ctx context.Context, matcher Matcher, domains []s
 // ExpandDomainsWithCorrelations expands user domains with BOTH soft multi-cluster tags
 // AND dynamically correlated live peer topics (confidence >= 0.65).
 func ExpandDomainsWithCorrelations(ctx context.Context, matcher Matcher, domains []string, hint string, peerTopics []string) []string {
+	return ExpandDomainsWithCorrelationsLocal(ctx, matcher, nil, domains, hint, peerTopics)
+}
+
+// ExpandDomainsWithCorrelationsLocal expands user domains using Stage-2 kev-0.8b when online
+// and falls back to local Model2Vec vector correlation against peerTopics when kev-0.8b is offline.
+func ExpandDomainsWithCorrelationsLocal(ctx context.Context, matcher Matcher, localScorer localTopicCorrelator, domains []string, hint string, peerTopics []string) []string {
 	seen := make(map[string]bool, len(domains)*3)
 	out := make([]string, 0, len(domains)*3)
 	var extraTags []string
@@ -236,7 +329,7 @@ func ExpandDomainsWithCorrelations(ctx context.Context, matcher Matcher, domains
 		if d == "*" || IsClusterDomain(d) {
 			continue
 		}
-		res := ClassifyTopicWithPeers(ctx, matcher, d, hint, peerTopics)
+		res := ClassifyTopicWithPeersLocal(ctx, matcher, localScorer, d, hint, peerTopics)
 		extraTags = appendExpandedDomainTags(extraTags, seen, d, res)
 	}
 	return append(out, extraTags...)

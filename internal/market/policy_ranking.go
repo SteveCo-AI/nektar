@@ -17,6 +17,7 @@ type ScoredOffer struct {
 	Offer           bstack.OfferAd `json:"offer"`
 	ScoreBP         int64          `json:"scoreBp"`
 	BaseScoreBP     int64          `json:"baseScoreBp,omitempty"`
+	LocalSemanticBP int64          `json:"localSemanticBp,omitempty"`
 	SemanticScoreBP int64          `json:"semanticScoreBp,omitempty"`
 	ConfidenceBP    int64          `json:"confidenceBp,omitempty"`
 	RiskFlag        string         `json:"riskFlag,omitempty"`

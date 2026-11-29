@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/codeindex"
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/lattice"
@@ -60,9 +61,11 @@ type RecalledFragment struct {
 	LatticeEpoch   uint64                  `json:"latticeEpoch,omitempty"`
 	BorgGroup      string                  `json:"borgGroup,omitempty"`
 	BorgEpoch      int64                   `json:"borgEpoch,omitempty"`
-	Modality       *core.Modality          `json:"modality,omitempty"`
-	Refines        []core.RefinementEdge   `json:"refines,omitempty"`
-	AnchorTxID     string                  `json:"anchorTxid,omitempty"`
+	Modality         *core.Modality           `json:"modality,omitempty"`
+	Refines          []core.RefinementEdge    `json:"refines,omitempty"`
+	CodePins         []core.CodePinRef        `json:"codePins,omitempty"`
+	WorkingTreeDrift []codeindex.DriftWarning `json:"workingTreeDrift,omitempty"`
+	AnchorTxID       string                   `json:"anchorTxid,omitempty"`
 	AnchorState    string                  `json:"anchorState,omitempty"`
 	Tainted        bool                    `json:"tainted,omitempty"`
 	Distilled      bool                    `json:"distilled,omitempty"`
@@ -254,34 +257,38 @@ type recallBuildState struct {
 func (s *Service) buildRecalledFragment(ctx context.Context, r store.FragmentRecord, text string, st *recallBuildState) RecalledFragment {
 	var mod *core.Modality
 	var refines []core.RefinementEdge
+	var codePins []core.CodePinRef
 	if len(r.Provenance) > 0 {
 		if prov, pErr := core.ParseProvenance(r.Provenance); pErr == nil {
 			mod = prov.Modality
 			refines = prov.Refines
+			codePins = prov.CodePins
 		}
 	}
 	item := RecalledFragment{
-		Shard:          r.Shard,
-		Seq:            r.Seq,
-		Path:           r.Path,
-		CommitHash:     r.CommitHash,
-		TransitionHash: r.TransitionHash,
-		Text:           text,
-		HDP:            r.HDP,
-		Leaf:           r.Leaf,
-		Level:          r.Level,
-		Class:          r.Class,
-		Public:         r.Public,
-		LatticeEpoch:   r.LatticeEpoch,
-		BorgGroup:      r.BorgGroup,
-		BorgEpoch:      r.BorgEpoch,
-		Modality:       mod,
-		Refines:        refines,
-		AnchorTxID:     r.AnchorTxID,
-		Tainted:        r.Tainted,
-		Distilled:      r.Distilled,
-		OntologyID:     r.OntologyID,
-		CreatedAt:      r.CreatedAt,
+		Shard:            r.Shard,
+		Seq:              r.Seq,
+		Path:             r.Path,
+		CommitHash:       r.CommitHash,
+		TransitionHash:   r.TransitionHash,
+		Text:             text,
+		HDP:              r.HDP,
+		Leaf:             r.Leaf,
+		Level:            r.Level,
+		Class:            r.Class,
+		Public:           r.Public,
+		LatticeEpoch:     r.LatticeEpoch,
+		BorgGroup:        r.BorgGroup,
+		BorgEpoch:        r.BorgEpoch,
+		Modality:         mod,
+		Refines:          refines,
+		CodePins:         codePins,
+		WorkingTreeDrift: s.WorkingTreeDrift(r.Shard, r.Seq),
+		AnchorTxID:       r.AnchorTxID,
+		Tainted:          r.Tainted,
+		Distilled:        r.Distilled,
+		OntologyID:       r.OntologyID,
+		CreatedAt:        r.CreatedAt,
 	}
 	if nm, hasNMU := st.nmuMap[r.Seq]; hasNMU {
 		item.NMU = &nmu.Spec{

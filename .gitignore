@@ -13,8 +13,12 @@ dist/
 infra/arcade/
 infra/teranode-quickstart/
 infra/wallet-services/
-# legacy duplicate artifact path (single source of truth is internal/contracts/artifacts/)
-contracts/artifacts/
+# legacy duplicate artifact path (single source of truth is internal/contracts//artifacts/
+!internal/contracts/artifacts/
+!internal/contracts/artifacts/*)
+contracts//artifacts/
+!internal/contracts/artifacts/
+!internal/contracts/artifacts/*
 *.tmp
 # agent boot/session output — never commit run artifacts
 *.log
@@ -27,7 +31,9 @@ videos/
 *.mp4
 *.wav
 .tts-cache/
-artifacts/
+/artifacts/
+!internal/contracts/artifacts/
+!internal/contracts/artifacts/*
 ddia-*.md
 
 # local research checkouts (linked worktrees — never ship)

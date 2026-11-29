@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -436,7 +437,7 @@ func (s *Service) recordAnchorTag(ctx context.Context, shard string, batch store
 	if sigBytes, err := s.port.SignDigest(ctx, core.DSHA256(core.Concat([]byte("nektar:tag:v1"), signable))); err == nil {
 		sigHex = hex.EncodeToString(sigBytes)
 	}
-	_ = s.db.SaveMemTag(store.MemTagRow{
+	if err := s.db.SaveMemTag(store.MemTagRow{
 		Repo:       shard,
 		Tag:        tagName,
 		CommitHash: headCommit,
@@ -446,7 +447,9 @@ func (s *Service) recordAnchorTag(ctx context.Context, shard string, batch store
 		AuthorPub:  authorPub,
 		Signature:  sigHex,
 		CreatedAt:  batch.CreatedAt,
-	})
+	}); err != nil {
+		log.Printf("memory/anchor: save anchor tag %s on %s: %v", tagName, shard, err)
+	}
 }
 
 // ProveCompact constructs an O(log N) MMR CompactProofBundle proving (shard, seq) directly against

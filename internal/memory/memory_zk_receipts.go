@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"os"
 	"strings"
@@ -150,7 +151,7 @@ func (s *Service) ProveMembershipClearance(
 		return nil, "", err
 	}
 	if pubJSON, mErr := json.Marshal(env.PublicInputsHex); mErr == nil {
-		_ = s.db.SaveZKProof(store.ZKProofRecord{
+		if err := s.db.SaveZKProof(store.ZKProofRecord{
 			CommitHex:        env.CommitHex,
 			CircuitID:        env.CircuitID,
 			Scheme:           env.Scheme,
@@ -158,7 +159,9 @@ func (s *Service) ProveMembershipClearance(
 			PublicInputsJSON: pubJSON,
 			AnchorCommitTxID: anchor.TxID,
 			CreatedAt:        time.Now().Unix(),
-		})
+		}); err != nil {
+			log.Printf("memory/zk: persist proof audit %s: %v", env.CommitHex, err)
+		}
 	}
 	return env, nullHex, nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -274,11 +275,15 @@ func (w *Watcher) SyncHead(ctx context.Context, repoID string) (*SyncResult, err
 		newPins = w.syncChangedFileAtHead(ctx, repo, info.HeadCommit, relPath, res, newPins)
 	}
 	if len(newPins) > 0 {
-		_ = w.db.UpsertFragmentASTPins(newPins)
+		if err := w.db.UpsertFragmentASTPins(newPins); err != nil {
+			log.Printf("codeindex: upsert %d AST pins for %s: %v", len(newPins), repo.RepoID, err)
+		}
 	}
 	repo.HeadCommit = info.HeadCommit
 	repo.LastIndexedAt = time.Now().Unix()
-	_ = w.db.UpsertWatchedRepo(repo)
+	if err := w.db.UpsertWatchedRepo(repo); err != nil {
+		log.Printf("codeindex: update watched repo %s head %s: %v", repo.RepoID, info.HeadCommit, err)
+	}
 	w.mu.Lock()
 	w.repos[repo.RepoID] = repo
 	w.mu.Unlock()
@@ -392,7 +397,9 @@ func (w *Watcher) emitPinDriftTransition(
 	if wErr != nil {
 		return nil, updatedSym
 	}
-	_ = w.db.MarkASTPinDrifted(pin.Shard, pin.Seq, pin.RepoID, pin.RelPath, pin.SymbolID, status, newSeq)
+	if err := w.db.MarkASTPinDrifted(pin.Shard, pin.Seq, pin.RepoID, pin.RelPath, pin.SymbolID, status, newSeq); err != nil {
+		log.Printf("codeindex: mark AST pin drifted %s#%d %s: %v", pin.Shard, pin.Seq, pin.SymbolID, err)
+	}
 	if len(codePins) == 0 {
 		return nil, updatedSym
 	}

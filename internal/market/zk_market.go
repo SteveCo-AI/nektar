@@ -349,7 +349,7 @@ func (e *Engine) persistZKProofAudit(env *zk.ProofEnvelope, anchorTxID string, v
 	if verdictTx != nil {
 		verdictTxID = verdictTx.TxID().String()
 	}
-	_ = e.mem.DB().SaveZKProof(store.ZKProofRecord{
+	if err := e.mem.DB().SaveZKProof(store.ZKProofRecord{
 		CommitHex:        env.CommitHex,
 		CircuitID:        env.CircuitID,
 		Scheme:           env.Scheme,
@@ -358,7 +358,9 @@ func (e *Engine) persistZKProofAudit(env *zk.ProofEnvelope, anchorTxID string, v
 		AnchorCommitTxID: anchorTxID,
 		VerdictTxID:      verdictTxID,
 		CreatedAt:        time.Now().Unix(),
-	})
+	}); err != nil {
+		log.Printf("market/zk: persist proof audit %s: %v", env.CommitHex, err)
+	}
 }
 
 func (e *Engine) stageSaleCiphertextBytes(shard string, seq int64, ctBytes []byte, offer *contracts.KeyedSaleOffer) (string, error) {
@@ -870,7 +872,7 @@ func (e *Engine) settleGear2VerdictForSale(
 						MaxFee:           claimParams.MaxFee,
 					},
 				})
-				_ = e.mem.DB().UpsertObligation(store.ObligationRecord{
+				if obErr := e.mem.DB().UpsertObligation(store.ObligationRecord{
 					ID:           ObligationID("grothclaim:"+fundTxID, ObligationRefundClaimable),
 					DealID:       "grothclaim:" + fundTxID,
 					Role:         "seller",
@@ -881,7 +883,9 @@ func (e *Engine) settleGear2VerdictForSale(
 					Status:       "open",
 					LastError:    "SettleValid broadcast failed; eligible for NektarGrothClaim.Refund after RefundAfter",
 					PayloadJSON:  raw,
-				})
+				}); obErr != nil {
+					log.Printf("market/zk: record grothclaim refund obligation for %s: %v", fundTxID, obErr)
+				}
 			}
 		}
 		return nil, "", nil, fmt.Errorf("submit NektarGrothClaim.SettleValid: %w", err)

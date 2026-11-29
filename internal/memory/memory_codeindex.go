@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,13 +145,15 @@ func (s *Service) PinMemoryToSymbol(ctx context.Context, shard string, seq int64
 	}
 	// Ensure repo is registered in watched_repos so commit-boundary syncs track this pin.
 	if _, found, _ := s.db.GetWatchedRepo(info.RepoID); !found {
-		_ = s.db.UpsertWatchedRepo(store.WatchedRepo{
+		if err := s.db.UpsertWatchedRepo(store.WatchedRepo{
 			RepoID:     info.RepoID,
 			RootPath:   info.RootPath,
 			Shard:      info.Shard,
 			HeadCommit: info.HeadCommit,
 			AutoWatch:  true,
-		})
+		}); err != nil {
+			log.Printf("memory/codeindex: register watched repo %s: %v", info.RepoID, err)
+		}
 	}
 	return &pin, nil
 }
@@ -188,7 +191,9 @@ func (s *Service) CommitCodeFragment(ctx context.Context, req codeindex.CodeFrag
 				Status:    "active",
 			})
 		}
-		_ = s.db.UpsertFragmentASTPins(rows)
+		if err := s.db.UpsertFragmentASTPins(rows); err != nil {
+			log.Printf("memory/codeindex: upsert %d AST pins for %s#%d: %v", len(rows), res.Shard, res.Seq, err)
+		}
 	}
 	return res.Seq, res.HDP, res.Leaf, nil
 }

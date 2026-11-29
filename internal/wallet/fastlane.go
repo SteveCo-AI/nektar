@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -209,7 +210,9 @@ func (fl *FastLanePool) loadFromWAL() {
 				_ = b.Set(fastLaneUTXOKey(rec.TxID, rec.Vout), migrated, nil)
 			}
 			_ = b.Delete(key, nil)
-			_ = fl.fs.CommitBatch(b)
+			if err := fl.fs.CommitBatch(b); err != nil {
+				log.Printf("wallet/fastlane: migrate legacy key %q: %v", string(key), err)
+			}
 		}
 		return true
 	})

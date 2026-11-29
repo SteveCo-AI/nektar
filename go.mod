@@ -5,7 +5,6 @@ go 1.27.4
 require (
 	codeberg.org/TauCeti/mangle-go v0.7.0
 	github.com/BobuSumisu/aho-corasick v1.0.3
-	github.com/beevik/ntp v1.6.0
 	github.com/bsv-blockchain/go-overlay-services v1.3.10
 	github.com/bsv-blockchain/go-sdk v1.7.8
 	github.com/bsv-blockchain/go-wallet-toolbox v0.192.1
@@ -37,13 +36,11 @@ require (
 	github.com/lightwebinc/shard-common v0.29.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/odvcencio/gotreesitter v0.58.0
-	github.com/rostamlabs/rembed v0.3.0
 	github.com/sergi/go-diff v1.3.2-0.20230802210424-5b0b94c5c0d3
 	github.com/sony/gobreaker/v2 v2.4.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tetratelabs/wazero v1.9.0
 	github.com/thejerf/suture/v4 v4.0.6
-	github.com/trengrj/go-potion v0.2.0
 	github.com/zricethezav/gitleaks/v8 v8.30.1
 	go.uber.org/goleak v1.3.0
 	golang.org/x/crypto v0.59.0
@@ -149,7 +146,6 @@ require (
 	github.com/muesli/termenv v0.15.1 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
-	github.com/nlpodyssey/safetensors v0.0.0-20250209183917-bfb01cc25f7c // indirect
 	github.com/nwaples/rardecode/v2 v2.1.0 // indirect
 	github.com/pandatix/go-abnf v0.5.2 // indirect
 	github.com/pelletier/go-toml/v2 v2.4.3 // indirect
@@ -161,7 +157,6 @@ require (
 	github.com/prometheus/common v0.73.0 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
-	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
 	github.com/ronanh/intcomp v1.1.1 // indirect
 	github.com/rs/zerolog v1.35.1 // indirect

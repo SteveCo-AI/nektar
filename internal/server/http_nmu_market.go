@@ -1155,7 +1155,9 @@ func summarizeLocalListingFrom(ctx context.Context, mem *memory.Service, l store
 
 func shortRandHex(n int) string {
 	b := make([]byte, n)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic("server: crypto/rand failure: " + err.Error())
+	}
 	return hex.EncodeToString(b)
 }
 

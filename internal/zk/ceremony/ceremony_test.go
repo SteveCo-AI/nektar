@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+	"github.com/consensys/gnark/backend/groth16/bn254/mpcsetup"
 	"github.com/consensys/gnark/std/math/uints"
 	"github.com/lightwebinc/bcommon/keyed"
 
@@ -17,15 +19,20 @@ import (
 )
 
 func TestManifestMainnetReadinessGate(t *testing.T) {
+	validPTau := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	cases := []struct {
 		name  string
 		m     Manifest
 		ready bool
 	}{
-		{"unfinalized", Manifest{Finalized: false, VKSHA256: "aa", BeaconHex: "bb", Contributions: make([]ContributionRecord, 4)}, false},
-		{"too_few_contributors", Manifest{Finalized: true, VKSHA256: "aa", BeaconHex: "bb", Contributions: make([]ContributionRecord, 3)}, false}, // genesis + 2 < 3
-		{"missing_beacon", Manifest{Finalized: true, VKSHA256: "aa", BeaconHex: "", Contributions: make([]ContributionRecord, 4)}, false},
-		{"three_contributors_finalized", Manifest{Finalized: true, VKSHA256: "aa", BeaconHex: "bb", Contributions: make([]ContributionRecord, 4)}, true},
+		{"unfinalized", Manifest{Finalized: false, VKSHA256: "aa", BeaconHex: "bb", Phase1Source: "ptau:hermez", PTauSHA256: validPTau, Contributions: make([]ContributionRecord, 4)}, false},
+		{"too_few_contributors", Manifest{Finalized: true, VKSHA256: "aa", BeaconHex: "bb", Phase1Source: "ptau:hermez", PTauSHA256: validPTau, Contributions: make([]ContributionRecord, 3)}, false}, // genesis + 2 < 3
+		{"missing_beacon", Manifest{Finalized: true, VKSHA256: "aa", BeaconHex: "", Phase1Source: "ptau:hermez", PTauSHA256: validPTau, Contributions: make([]ContributionRecord, 4)}, false},
+		{"dev_single_phase1_blocked", Manifest{Finalized: true, VKSHA256: "aa", BeaconHex: "bb", Phase1Source: "dev-single", Phase1Contributors: 1, Contributions: make([]ContributionRecord, 4)}, false},
+		{"legacy_unattributed_phase1_blocked", Manifest{Finalized: true, VKSHA256: "aa", BeaconHex: "bb", Contributions: make([]ContributionRecord, 4)}, false},
+		{"ptau_missing_prefix_blocked", Manifest{Finalized: true, VKSHA256: "aa", BeaconHex: "bb", Phase1Source: "hermez", PTauSHA256: validPTau, Contributions: make([]ContributionRecord, 4)}, false},
+		{"ptau_three_contributors_finalized", Manifest{Finalized: true, VKSHA256: "aa", BeaconHex: "bb", Phase1Source: "ptau:hermez-28", PTauSHA256: validPTau, Contributions: make([]ContributionRecord, 4)}, true},
+		{"multiparty_phase1_and_phase2_finalized", Manifest{Finalized: true, VKSHA256: "aa", BeaconHex: "bb", Phase1Source: "mpc-phase1", Phase1Contributors: 3, Contributions: make([]ContributionRecord, 4)}, true},
 	}
 	for _, tc := range cases {
 		if got := tc.m.IsMainnetReady(); got != tc.ready {
@@ -39,9 +46,20 @@ func TestGroth16Phase2MPCCeremonyEndToEnd(t *testing.T) {
 		t.Skip("skipping ~4m full BN254 Phase-1/Phase-2 MPC ceremony under -short (run without -short to execute full ceremony)")
 	}
 	dir := t.TempDir()
-	m, err := Init(dir, []byte("test-phase1-beacon"))
+	_, dom, err := RequiredPhase1Power()
 	if err != nil {
-		t.Fatalf("Init: %v", err)
+		t.Fatalf("RequiredPhase1Power: %v", err)
+	}
+	var p1 mpcsetup.Phase1
+	p1.Initialize(dom)
+	p1.Contribute()
+	commons, err := mpcsetup.VerifyPhase1(dom, []byte("test-phase1-beacon"), &p1)
+	if err != nil {
+		t.Fatalf("VerifyPhase1: %v", err)
+	}
+	m, err := InitFromCommons(dir, &commons, "ptau:hermez-test", strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatalf("InitFromCommons: %v", err)
 	}
 	if m.IsMainnetReady() {
 		t.Fatal("fresh unfinalized ceremony must not be mainnet ready")

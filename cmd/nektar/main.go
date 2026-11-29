@@ -86,7 +86,7 @@ var cliCommands = map[string]func([]string) error{
 	"backup":        cmdBackup,
 	"service":       cmdService,
 	"zk":            cmdZK,
-	"check-mainnet": func([]string) error { return cmdCheckMainnet() },
+	"check-mainnet": cmdCheckMainnet,
 }
 
 func main() {

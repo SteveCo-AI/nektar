@@ -437,6 +437,11 @@ func (s *Service) invalidateProjectionCache() {
 		s.projCache = make(map[string]*cachedGoGitProjection, 8)
 	}
 	s.projCacheMu.Unlock()
+	s.mergedCapMu.Lock()
+	if len(s.mergedCapsules) > 0 {
+		clear(s.mergedCapsules)
+	}
+	s.mergedCapMu.Unlock()
 }
 
 // RepoDiffPatch computes Myers unified line-by-line diffs between fromRef and toRef via go-git/v5.

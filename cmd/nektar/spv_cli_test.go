@@ -15,20 +15,25 @@ func TestCmdCheckMainnetEnforcesNonCircularHeaderIndependence(t *testing.T) {
 	// 1. Single circular woc:main MUST fail (#1, #2).
 	t.Setenv("NEKTAR_HEADERS_SOURCE", "woc:main")
 	t.Setenv("NEKTAR_CHAIN_SPEC", "woc:main")
-	if err := cmdCheckMainnet(); err == nil {
+	if err := cmdCheckMainnet(nil); err == nil {
 		t.Fatal("expected cmdCheckMainnet to reject single circular woc:main header source")
 	}
 
 	// 2. Native zero-PoW header source MUST fail (#1).
 	t.Setenv("NEKTAR_HEADERS_SOURCE", "native:http://127.0.0.1:8080,woc:main")
-	if err := cmdCheckMainnet(); err == nil {
+	if err := cmdCheckMainnet(nil); err == nil {
 		t.Fatal("expected cmdCheckMainnet to reject Native header source on mainnet")
 	}
 
 	// 3. Independent >=2 PoW witnesses MUST pass (#1, #2).
 	t.Setenv("NEKTAR_HEADERS_SOURCE", chain.DefaultHeaderSources("main"))
-	if err := cmdCheckMainnet(); err != nil {
+	if err := cmdCheckMainnet([]string{"-timeout", "5s"}); err != nil {
 		t.Fatalf("expected cmdCheckMainnet to accept independent witnesses: %v", err)
+	}
+
+	// 4. Unknown flag MUST fail closed.
+	if err := cmdCheckMainnet([]string{"-not-a-flag"}); err == nil {
+		t.Fatal("expected cmdCheckMainnet to reject unknown flags")
 	}
 }
 

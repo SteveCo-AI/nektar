@@ -413,9 +413,7 @@ func (s *Service) ForgetAuthorized(ctx context.Context, shard string, seq int64,
 	if err != nil {
 		return err
 	}
-	s.projCacheMu.Lock()
-	s.projCache = nil
-	s.projCacheMu.Unlock()
+	s.invalidateProjectionCache()
 	if bus := s.EventBus(); bus != nil {
 		bus.Publish("shard:"+shard, "fragment_forgotten", map[string]any{"shard": shard, "seq": seq})
 	}

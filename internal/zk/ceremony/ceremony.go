@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/bits"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/consensys/gnark-crypto/ecc"
@@ -17,6 +19,7 @@ import (
 	"github.com/consensys/gnark/frontend"
 	"github.com/consensys/gnark/frontend/cs/r1cs"
 
+	"github.com/kryptokrates/nektar/internal/zk"
 	"github.com/kryptokrates/nektar/internal/zk/circuits"
 )
 
@@ -27,17 +30,20 @@ const (
 
 // Manifest records the verifiable audit trail of a Nektar Gear 2 BN254 Groth16 MPC ceremony.
 type Manifest struct {
-	Version        int                  `json:"version"`
-	CircuitID      string               `json:"circuitId"`
-	DomainSize     uint64               `json:"domainSize"`
-	Phase1Digest   string               `json:"phase1Digest"`
-	Contributions  []ContributionRecord `json:"contributions"`
-	Finalized      bool                 `json:"finalized"`
-	BeaconHex      string               `json:"beaconHex,omitempty"`
-	VKSHA256       string               `json:"vkSha256,omitempty"`
-	PKSHA256       string               `json:"pkSha256,omitempty"`
-	CreatedAtUnix  int64                `json:"createdAtUnix"`
-	FinalizedUnix  int64                `json:"finalizedUnix,omitempty"`
+	Version            int                  `json:"version"`
+	CircuitID          string               `json:"circuitId"`
+	DomainSize         uint64               `json:"domainSize"`
+	Phase1Source       string               `json:"phase1Source,omitempty"`
+	Phase1Contributors int                  `json:"phase1Contributors,omitempty"`
+	PTauSHA256         string               `json:"ptauSha256,omitempty"`
+	Phase1Digest       string               `json:"phase1Digest"`
+	Contributions      []ContributionRecord `json:"contributions"`
+	Finalized          bool                 `json:"finalized"`
+	BeaconHex          string               `json:"beaconHex,omitempty"`
+	VKSHA256           string               `json:"vkSha256,omitempty"`
+	PKSHA256           string               `json:"pkSha256,omitempty"`
+	CreatedAtUnix      int64                `json:"createdAtUnix"`
+	FinalizedUnix      int64                `json:"finalizedUnix,omitempty"`
 }
 
 // ContributionRecord binds one participant's sequential Phase-2 contribution file and SHA-256 hash.
@@ -62,7 +68,80 @@ func compileOnChainVerdictR1CS() (*csbn254.R1CS, uint64, error) {
 	return r1, dom, nil
 }
 
-// Init creates a new BN254 Groth16 Phase-1/Phase-2 ceremony workspace in dir for the frozen OnChainVerdictCircuit.
+// RequiredPhase1Power returns the minimum Powers-of-Tau exponent and domain size (2^power)
+// required for the frozen OnChainVerdictCircuit R1CS constraint system.
+func RequiredPhase1Power() (uint32, uint64, error) {
+	_, dom, err := compileOnChainVerdictR1CS()
+	if err != nil {
+		return 0, 0, err
+	}
+	if dom == 0 {
+		return 0, 0, errors.New("ceremony: empty constraint domain")
+	}
+	return uint32(bits.TrailingZeros64(dom)), dom, nil
+}
+
+// InitFromPTau initializes a production-grade Gear 2 BN254 Groth16 Phase-2 ceremony workspace in dir
+// directly from an audited iden3/snarkjs/Hermez Powers-of-Tau (.ptau) file, eliminating single-party Phase-1 trust.
+func InitFromPTau(dir, ptauPath, expectedPTauSHA256, phase1Label string) (*Manifest, error) {
+	pow, _, err := RequiredPhase1Power()
+	if err != nil {
+		return nil, err
+	}
+	commons, info, err := zk.ImportPTauToPhase1Commons(ptauPath, expectedPTauSHA256, pow)
+	if err != nil {
+		return nil, fmt.Errorf("ceremony: import ptau Phase-1: %w", err)
+	}
+	label := strings.TrimSpace(phase1Label)
+	if label == "" {
+		label = filepath.Base(ptauPath)
+	}
+	source := label
+	if !strings.HasPrefix(source, "ptau:") {
+		source = "ptau:" + source
+	}
+	return InitFromCommons(dir, commons, source, info.SHA256Hex)
+}
+
+// InitFromCommons initializes a Gear 2 BN254 Groth16 Phase-2 ceremony workspace in dir from a pre-verified
+// Phase-1 mpcsetup.SrsCommons (e.g. imported from Hermez Powers of Tau).
+func InitFromCommons(dir string, commons *mpcsetup.SrsCommons, phase1Source, ptauSHA256 string) (*Manifest, error) {
+	if commons == nil {
+		return nil, errors.New("ceremony: nil phase1 commons")
+	}
+	phase1Source = strings.TrimSpace(phase1Source)
+	if phase1Source == "" {
+		return nil, errors.New("ceremony: phase1Source is required")
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return nil, err
+	}
+	r1, dom, err := compileOnChainVerdictR1CS()
+	if err != nil {
+		return nil, err
+	}
+	wantTauG1 := int(2*dom - 1)
+	if len(commons.G1.Tau) < wantTauG1 || len(commons.G1.AlphaTau) < int(dom) || len(commons.G1.BetaTau) < int(dom) || len(commons.G2.Tau) < int(dom) {
+		return nil, fmt.Errorf("ceremony: phase1 commons too small for domain %d (tauG1=%d alphaTauG1=%d tauG2=%d)",
+			dom, len(commons.G1.Tau), len(commons.G1.AlphaTau), len(commons.G2.Tau))
+	}
+	trimmed := mpcsetup.SrsCommons{}
+	trimmed.G1.Tau = commons.G1.Tau[:wantTauG1]
+	trimmed.G1.AlphaTau = commons.G1.AlphaTau[:dom]
+	trimmed.G1.BetaTau = commons.G1.BetaTau[:dom]
+	trimmed.G2.Tau = commons.G2.Tau[:dom]
+	trimmed.G2.Beta = commons.G2.Beta
+
+	p1Contributors := 0
+	if phase1Source == "dev-single" {
+		p1Contributors = 1
+	}
+	return writeInitialCeremonyState(dir, r1, dom, &trimmed, phase1Source, p1Contributors, strings.ToLower(strings.TrimSpace(ptauSHA256)))
+}
+
+// Init creates a dev/test single-party Phase-1 + Phase-2 ceremony workspace in dir for OnChainVerdictCircuit.
+// Because Phase 1 uses a single local contributor, Manifest.IsMainnetReady() returns false; production
+// mainnet ceremonies MUST use InitFromPTau / InitFromCommons backed by an audited Powers-of-Tau file.
 func Init(dir string, phase1Beacon []byte) (*Manifest, error) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, err
@@ -90,7 +169,10 @@ func Init(dir string, phase1Beacon []byte) (*Manifest, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ceremony: verify phase1: %w", err)
 	}
+	return writeInitialCeremonyState(dir, r1, dom, &commons, "dev-single", 1, "")
+}
 
+func writeInitialCeremonyState(dir string, r1 *csbn254.R1CS, dom uint64, commons *mpcsetup.SrsCommons, phase1Source string, phase1Contributors int, ptauSHA256 string) (*Manifest, error) {
 	var commonsBuf bytes.Buffer
 	if _, err := commons.WriteTo(&commonsBuf); err != nil {
 		return nil, fmt.Errorf("ceremony: encode commons: %w", err)
@@ -101,7 +183,7 @@ func Init(dir string, phase1Beacon []byte) (*Manifest, error) {
 	p1Hash := sha256.Sum256(commonsBuf.Bytes())
 
 	var p2 mpcsetup.Phase2
-	_ = p2.Initialize(r1, &commons)
+	_ = p2.Initialize(r1, commons)
 
 	var p2Buf bytes.Buffer
 	if _, err := p2.WriteTo(&p2Buf); err != nil {
@@ -114,10 +196,13 @@ func Init(dir string, phase1Beacon []byte) (*Manifest, error) {
 	p2Hash := sha256.Sum256(p2Buf.Bytes())
 
 	m := &Manifest{
-		Version:      1,
-		CircuitID:    "onchain_verdict_v1",
-		DomainSize:   dom,
-		Phase1Digest: hex.EncodeToString(p1Hash[:]),
+		Version:            1,
+		CircuitID:          "onchain_verdict_v1",
+		DomainSize:         dom,
+		Phase1Source:       phase1Source,
+		Phase1Contributors: phase1Contributors,
+		PTauSHA256:         ptauSHA256,
+		Phase1Digest:       hex.EncodeToString(p1Hash[:]),
 		Contributions: []ContributionRecord{
 			{Seq: 0, Participant: "genesis", File: initFile, SHA256: hex.EncodeToString(p2Hash[:]), CreatedAt: time.Now().Unix()},
 		},
@@ -181,7 +266,7 @@ func Contribute(dir, participant string) (*ContributionRecord, error) {
 	return &rec, nil
 }
 
-// VerifyTranscript cryptographically verifies every sequential Phase-2 contribution link in dir.
+// VerifyTranscript cryptographically verifies phase1_commons integrity and every sequential Phase-2 contribution link in dir.
 func VerifyTranscript(dir string) (*Manifest, error) {
 	m, err := LoadManifest(dir)
 	if err != nil {
@@ -189,6 +274,14 @@ func VerifyTranscript(dir string) (*Manifest, error) {
 	}
 	if len(m.Contributions) < 2 {
 		return nil, errors.New("ceremony: requires at least 1 contribution beyond genesis")
+	}
+	commonsRaw, err := os.ReadFile(filepath.Join(dir, "phase1_commons.bin"))
+	if err != nil {
+		return nil, fmt.Errorf("ceremony: read phase1_commons.bin: %w", err)
+	}
+	cSum := sha256.Sum256(commonsRaw)
+	if hex.EncodeToString(cSum[:]) != m.Phase1Digest {
+		return nil, errors.New("ceremony: phase1_commons.bin sha256 mismatch")
 	}
 	var prev mpcsetup.Phase2
 	for i, c := range m.Contributions {
@@ -286,12 +379,20 @@ func Finalize(dir string, beacon []byte) (*Manifest, error) {
 	return m, nil
 }
 
-// IsMainnetReady returns true iff m is finalized with at least MinMainnetContributors independent participants beyond genesis.
+// IsMainnetReady returns true iff m is finalized with at least MinMainnetContributors independent Phase-2
+// participants beyond genesis AND Phase 1 is backed either by an audited Powers-of-Tau file (ptau:<label> + PTauSHA256)
+// or by at least MinMainnetContributors independent Phase-1 contributors.
 func (m *Manifest) IsMainnetReady() bool {
 	if m == nil || !m.Finalized || m.VKSHA256 == "" || m.BeaconHex == "" {
 		return false
 	}
-	return len(m.Contributions)-1 >= MinMainnetContributors
+	if len(m.Contributions)-1 < MinMainnetContributors {
+		return false
+	}
+	if m.PTauSHA256 != "" && strings.HasPrefix(m.Phase1Source, "ptau:") {
+		return true
+	}
+	return m.Phase1Contributors >= MinMainnetContributors
 }
 
 // LoadManifest reads ceremony manifest.json from dir.

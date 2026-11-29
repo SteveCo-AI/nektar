@@ -576,8 +576,8 @@ func broadcastEscrowRefundTx(ctx context.Context, db *store.DB, port *chain.Port
 		if cErr != nil {
 			return recordEscrowObligationNote(db, ob.ID, "invalid GrothClaim params: "+cErr.Error(), rep) //nolint:contextcheck // external non-ctx dependency
 		}
-		refundTx, rErr = contracts.BuildNektarGrothClaimRefundTx(
-			ctx, escrowTx, esc.EscrowVout, cParams, lockTime, 0, port.SignCovenantSighash,
+		refundTx, rErr = contracts.BuildNektarGrothClaimRefundTxForNetwork(
+			ctx, port.Network(), escrowTx, esc.EscrowVout, cParams, lockTime, 0, port.SignCovenantSighash,
 		)
 	} else {
 		params, pErr := esc.toParams()

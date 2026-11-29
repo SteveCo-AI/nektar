@@ -29,9 +29,9 @@ chmod 600 /opt/nektar/.env.mainnet
 
 ---
 
-## 2. Pre-Flight Gate (`nektar check-mainnet`)
+## 2. Pre-Flight Gate (`nektar check-mainnet -live`)
 
-Verify the exact Mainnet env passes all fail-closed safety gates (confirmation, 2-of-3 non-circular PoW header witnesses, US/EU broadcaster spec, and SpendGuard):
+Verify the exact Mainnet env passes all fail-closed safety gates (confirmation, 2-of-3 non-circular PoW header witnesses with live tip quorum `>800,000`, US/EU broadcaster spec, SpendGuard, and ZK provenance):
 
 ```bash
 cd /opt/nektar
@@ -39,11 +39,12 @@ docker compose \
   --env-file deploy/hetzner/nektar-mainnet.env \
   --env-file /opt/nektar/.env.mainnet \
   -f deploy/hetzner/compose.mainnet.yaml \
-  run --rm --no-deps hub check-mainnet
+  run --rm --no-deps hub check-mainnet -live
 ```
 
 Expected exit `0`:
-`mainnet gates OK: confirmation, >=2 independent PoW header witnesses (non-circular), settlement spec, and SpendGuard configured`
+- `live PoW header quorum OK: tip=<height> (...)`
+- `mainnet gates OK: confirmation, >=2 independent PoW header witnesses (non-circular), settlement spec, SpendGuard, and ZK (...) configured`
 
 ---
 
@@ -85,10 +86,43 @@ curl -fsS -X POST http://127.0.0.1:18430/v1/tools/doctor \
   -H "Authorization: Bearer $NEKTAR_OPERATOR_TOKEN" \
   -H "Content-Type: application/json" -d '{}'
 
-# 5. Get Mainnet funding address & send 5,000-10,000 real canary sats
+# 5. Verify BRC-42 encrypted WAL backup round-trip
+docker compose \
+  --env-file deploy/hetzner/nektar-mainnet.env \
+  --env-file /opt/nektar/.env.mainnet \
+  -f deploy/hetzner/compose.mainnet.yaml \
+  exec hub nektar backup now
+
+# 6. Get Mainnet funding address & send 5,000-10,000 real canary sats
 curl -fsS http://127.0.0.1:18430/v1/wallet \
   -H "Authorization: Bearer $NEKTAR_OPERATOR_TOKEN"
 ```
+
+---
+
+## 4b. Phase 2 / Phase 3 — Enable Mainnet ZK (Gear 1 PLONK & Gear 2 Groth16)
+
+1. **Gear 1 (PLONK universal SRS from audited Hermez Powers of Tau):**
+   ```bash
+   nektar zk import-ptau \
+     -in powersOfTau28_hez_final_18.ptau \
+     -sha256 <official-hermez-ptau-sha256> \
+     -power 18 \
+     -out-srs /zk/bn254_kzg_universal.srs
+   # Record NEKTAR_ZK_SRS_PATH and NEKTAR_ZK_SRS_SHA256 in /opt/nektar/.env.mainnet
+   ```
+2. **Gear 2 (On-Chain Groth16 L1 Verdict — requires >=3 independent Phase-2 contributors):**
+   ```bash
+   nektar zk ceremony init -dir /zk/ceremony-mainnet -ptau powersOfTau28_hez_final_18.ptau -ptau-sha256 <sha256> -phase1-label hermez-28
+   # Pass workspace sequentially to >=3 independent machines/operators:
+   nektar zk ceremony contribute -dir /zk/ceremony-mainnet -participant "<operator-1>"
+   nektar zk ceremony contribute -dir /zk/ceremony-mainnet -participant "<operator-2>"
+   nektar zk ceremony contribute -dir /zk/ceremony-mainnet -participant "<operator-3>"
+   nektar zk ceremony verify -dir /zk/ceremony-mainnet
+   nektar zk ceremony finalize -dir /zk/ceremony-mainnet -beacon <future-bsv-block-hash> -out-vk-json contracts/vk/onchain_verdict_mainnet.vk.json
+   # Recompile Rúnar covenants to embed NektarGrothClaimMainnet.json.gz and rebuild release image:
+   (cd contracts && go run ./cmd/compile -groth16-mainnet-vk vk/onchain_verdict_mainnet.vk.json)
+   ```
 
 ---
 

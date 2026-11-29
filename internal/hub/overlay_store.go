@@ -49,6 +49,9 @@ func (f *FileBlobs) path(txid chainhash.Hash) (dir, file string) {
 
 func (f *FileBlobs) Put(_ context.Context, txid chainhash.Hash, data []byte) error {
 	dir, dst := f.path(txid)
+	if info, sErr := os.Stat(dst); sErr == nil && info.Size() == int64(len(data)) {
+		return nil
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -68,6 +71,11 @@ func (f *FileBlobs) Put(_ context.Context, txid chainhash.Hash, data []byte) err
 	}
 	if rErr := os.Rename(tmpName, dst); rErr != nil {
 		_ = os.Remove(tmpName)
+		// On Windows NTFS, concurrent Put() or Get() of the identical content-addressed <txid>.beef
+		// can cause os.Rename to return ERROR_ACCESS_DENIED after the winning writer already wrote dst.
+		if info, sErr := os.Stat(dst); sErr == nil && info.Size() > 0 {
+			return nil
+		}
 		return rErr
 	}
 	return nil

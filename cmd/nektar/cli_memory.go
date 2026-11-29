@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 
 	"github.com/kryptokrates/nektar/internal/chain"
+	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
@@ -553,7 +554,14 @@ func printStatusHuman(daemon *server.DaemonInfo, raw any) {
 	fmt.Print(formatConsoleText(b.String()))
 }
 
-func cmdCheckMainnet() error {
+func cmdCheckMainnet(args []string) error {
+	fs := flag.NewFlagSet("check-mainnet", flag.ContinueOnError)
+	live := fs.Bool("live", false, "Actively query configured PoW header witnesses and verify mainnet tip quorum (>800,000)")
+	timeout := fs.Duration("timeout", 15*time.Second, "Timeout for --live PoW witness quorum probe")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
 	var missing []string
 	if os.Getenv("NEKTAR_MAINNET_CONFIRM") != "I_UNDERSTAND" {
 		missing = append(missing, "NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND")
@@ -580,7 +588,29 @@ func cmdCheckMainnet() error {
 	if err != nil {
 		return fmt.Errorf("mainnet ZK gate failed: %w", err)
 	}
+	if *live {
+		wt, err := chain.NewWitnessedTrackerFromSpec("main", headerSpec, chainSpec, settleSpec, nil)
+		if err != nil {
+			return fmt.Errorf("mainnet live witness tracker init failed: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+		defer cancel()
+		tip, err := wt.CurrentHeight(ctx)
+		if err != nil {
+			return fmt.Errorf("mainnet live PoW header quorum probe failed: %w", err)
+		}
+		if tip < 800_000 {
+			return fmt.Errorf("mainnet live PoW header quorum returned implausibly low tip %d (< 800000; verify witnesses point to BSV mainnet)", tip)
+		}
+		fmt.Printf("live PoW header quorum OK: tip=%d (sources=%s)\n", tip, headerSpec)
+	}
 	fmt.Printf("mainnet gates OK: confirmation, >=2 independent PoW header witnesses (non-circular), settlement spec, SpendGuard, and ZK (%s) configured\n", zkSummary)
+	if strings.TrimSpace(os.Getenv("NEKTAR_OPERATOR_PUBKEY")) == "" {
+		fmt.Println("advisory: NEKTAR_OPERATOR_PUBKEY is unset (recommended: pin off-box cold operator pubkey before funding)")
+	}
+	if strings.TrimSpace(os.Getenv("NEKTAR_BACKUP_DIR")) == "" && strings.TrimSpace(os.Getenv("NEKTAR_BACKUP_S3_BUCKET")) == "" {
+		fmt.Println("advisory: neither NEKTAR_BACKUP_DIR nor NEKTAR_BACKUP_S3_BUCKET is set (recommended: enable encrypted WAL backups)")
+	}
 	return nil
 }
 
@@ -597,7 +627,7 @@ func validateMainnetZKGates() (string, error) {
 	reqZK := strings.EqualFold(strings.TrimSpace(os.Getenv("NEKTAR_REQUIRE_ZK")), "1") ||
 		strings.EqualFold(strings.TrimSpace(os.Getenv("NEKTAR_REQUIRE_ZK")), "true")
 
-	srsStatus := "lazy (set NEKTAR_ZK_SRS_PATH or run `nektar zk init` before ZK trades)"
+	srsStatus := "lazy (set NEKTAR_ZK_SRS_PATH or run `nektar zk import-ptau` before ZK trades)"
 	switch {
 	case srsPath != "":
 		raw, err := os.ReadFile(srsPath)
@@ -626,8 +656,12 @@ func validateMainnetZKGates() (string, error) {
 			return "", fmt.Errorf("load NEKTAR_ZK_GROTH16_CEREMONY_DIR (%s): %w", cDir, err)
 		}
 		if !m.IsMainnetReady() {
-			return "", fmt.Errorf("gear 2 Groth16 ceremony in %s is not mainnet-ready (finalized=%v, contributors=%d, need >=%d)",
-				cDir, m.Finalized, max(0, len(m.Contributions)-1), ceremony.MinMainnetContributors)
+			return "", fmt.Errorf("gear 2 Groth16 ceremony in %s is not mainnet-ready (finalized=%v, phase1=%s, contributors=%d, need >=%d)",
+				cDir, m.Finalized, m.Phase1Source, max(0, len(m.Contributions)-1), ceremony.MinMainnetContributors)
+		}
+		if !contracts.HasMainnetGrothClaimArtifact() {
+			return "", fmt.Errorf("%w (ceremony in %s is finalized, recompile Rúnar covenants with -groth16-mainnet-vk and rebuild binary)",
+				contracts.ErrMainnetGrothClaimUnavailable, cDir)
 		}
 		gStatus = fmt.Sprintf("gear2:ceremony-ready(%d-contributors)", len(m.Contributions)-1)
 	}

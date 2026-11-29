@@ -51,7 +51,13 @@ services:
       NEKTAR_MAX_FEE_PER_TX: ${NEKTAR_MAX_FEE_PER_TX:-2000}
       NEKTAR_MAX_SPEND_PER_DAY: ${NEKTAR_MAX_SPEND_PER_DAY:-10000}
       NEKTAR_FAUCET_DAILY_CAP: '0'
-      NEKTAR_NTP_SERVERS: ${NEKTAR_NTP_SERVERS:-time.cloudflare.com,time.google.com,pool.ntp.org}
+      NEKTAR_MAX_MTP_DRIFT_MIN: ${NEKTAR_MAX_MTP_DRIFT_MIN:-150}
+      NEKTAR_ZK_SRS_PATH: ${NEKTAR_ZK_SRS_PATH:-}
+      NEKTAR_ZK_SRS_URL: ${NEKTAR_ZK_SRS_URL:-}
+      NEKTAR_ZK_SRS_SHA256: ${NEKTAR_ZK_SRS_SHA256:-}
+      NEKTAR_ZK_GROTH16_CEREMONY_DIR: ${NEKTAR_ZK_GROTH16_CEREMONY_DIR:-}
+      NEKTAR_ZK_AUTHORITY_PUB: ${NEKTAR_ZK_AUTHORITY_PUB:-}
+      NEKTAR_REQUIRE_ZK: ${NEKTAR_REQUIRE_ZK:-0}
       NEKTAR_BACKUP_DIR: ${NEKTAR_BACKUP_DIR:-/backups}
       NEKTAR_BACKUP_INTERVAL: ${NEKTAR_BACKUP_INTERVAL:-6h}
       NEKTAR_BACKUP_KEEP: ${NEKTAR_BACKUP_KEEP:-14}
@@ -64,7 +70,9 @@ services:
     volumes:
       - hub-mainnet-data:/data
       - hub-mainnet-backups:/backups
+      - hub-mainnet-zk:/zk
 
 volumes:
   hub-mainnet-data: {}
   hub-mainnet-backups: {}
+  hub-mainnet-zk: {}

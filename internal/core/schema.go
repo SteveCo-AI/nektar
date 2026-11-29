@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/lightwebinc/bcommon/cbor"
 )
@@ -567,6 +568,17 @@ func ProvenanceDigest(data []byte, p Provenance) []byte {
 	return DSHA256(Concat(TagProvSig, Field(data), SerializeProvenance(unsigned)))
 }
 
+var verifiedHDPCache [64]struct {
+	mu sync.RWMutex
+	m  map[[32]byte]struct{}
+}
+
+func init() {
+	for i := range verifiedHDPCache {
+		verifiedHDPCache[i].m = make(map[[32]byte]struct{}, 64)
+	}
+}
+
 // VerifyProvenanceSignature verifies originator ECDSA signature on p when SignerPub (or fallbackPubHex) is present.
 func VerifyProvenanceSignature(data, provBytes []byte, fallbackPubHex string) bool {
 	p, err := ParseProvenance(provBytes)
@@ -578,10 +590,10 @@ func VerifyProvenanceSignature(data, provBytes []byte, fallbackPubHex string) bo
 		if len(p.Signature) == 0 {
 			return false
 		}
-		return FastVerifyStrictHex(pubHex, hex.EncodeToString(p.Signature), ProvenanceDigest(data, p)) == nil
+		return FastVerifyStrictBytes(pubHex, p.Signature, ProvenanceDigest(data, p)) == nil
 	}
 	if fb := strings.ToLower(strings.TrimSpace(fallbackPubHex)); fb != "" && len(p.Signature) >= 64 {
-		return FastVerifyStrictHex(fb, hex.EncodeToString(p.Signature), ProvenanceDigest(data, p)) == nil
+		return FastVerifyStrictBytes(fb, p.Signature, ProvenanceDigest(data, p)) == nil
 	}
 	return true
 }
@@ -601,7 +613,25 @@ func VerifyHDP(data, provBytes, hdp []byte) bool {
 	if !EqualBytes(SHA256(Concat(TagProvV2, Field(data), provBytes)), hdp) {
 		return false
 	}
-	return VerifyProvenanceSignature(data, provBytes, "")
+	var key [32]byte
+	copy(key[:], hdp)
+	sh := &verifiedHDPCache[key[0]&63]
+	sh.mu.RLock()
+	_, ok := sh.m[key]
+	sh.mu.RUnlock()
+	if ok {
+		return true
+	}
+	if !VerifyProvenanceSignature(data, provBytes, "") {
+		return false
+	}
+	sh.mu.Lock()
+	if len(sh.m) >= 256 {
+		clear(sh.m)
+	}
+	sh.m[key] = struct{}{}
+	sh.mu.Unlock()
+	return true
 }
 
 // ComputeEH computes SHA256(E) (SHA256("") if empty).

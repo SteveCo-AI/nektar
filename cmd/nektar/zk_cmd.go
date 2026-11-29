@@ -61,6 +61,8 @@ func cmdZK(args []string) error {
 		return cmdZKStatus(args[1:])
 	case "init":
 		return cmdZKInit(args[1:])
+	case "import-ptau":
+		return cmdZKImportPTau(args[1:])
 	case "export-vk":
 		return cmdZKExportVK(args[1:])
 	case "prove":
@@ -84,6 +86,7 @@ func printZKUsage() {
 Subcommands:
   nektar zk status      Show ZK engine network, universal SRS provenance, and Gear 2 Groth16 readiness
   nektar zk init        Pre-warm universal BN254 KZG SRS and cache Gear 1 PLONK circuits under <data-dir>/zk/
+  nektar zk import-ptau Import audited iden3/Hermez BN254 .ptau into canonical KZG SRS (and optionally init Gear 2 ceremony)
   nektar zk prove       Generate a BN254 PLONK membership+clearance proof (-shard, -seq, -level, -query)
   nektar zk verify      Verify a stored ZK proof artifact locally by commit hash (-commit <64hex>)
   nektar zk export-vk   Export Rúnar SP1-format Gear 2 BN254 Groth16 vk.json (-out, -ceremony-dir)
@@ -174,6 +177,69 @@ func cmdZKInit(args []string) error {
 		"ok":     true,
 		"status": eng.Status(),
 	})
+}
+
+func cmdZKImportPTau(args []string) error {
+	fs := flag.NewFlagSet("zk import-ptau", flag.ExitOnError)
+	inPath := fs.String("in", "", "Path to audited iden3/snarkjs/Hermez BN254 .ptau file")
+	expectedSHA := fs.String("sha256", "", "Optional pinned 64-hex SHA-256 of the .ptau file")
+	power := fs.Uint("power", 0, "Target KZG power (2^power); required when .ptau power > 20 (e.g. 18)")
+	outSRS := fs.String("out-srs", "", "Output path for canonical gnark KZG SRS (default <data-dir>/zk/bn254_kzg_universal.srs)")
+	initCeremonyDir := fs.String("init-ceremony", "", "Optional directory to also initialize Gear 2 Groth16 Phase-2 ceremony from this .ptau")
+	phase1Label := fs.String("phase1-label", "", "Optional Phase-1 source label (default basename of -in)")
+	dataDir := fs.String("data-dir", "", "Data directory override")
+	netName := fs.String("network", "", "Network override (testnet|main|memory)")
+	_ = fs.Parse(args)
+
+	ptauFile := strings.TrimSpace(*inPath)
+	if ptauFile == "" {
+		return errors.New("zk import-ptau: -in <path.ptau> is required")
+	}
+	net := strings.TrimSpace(*netName)
+	if net == "" {
+		net = envOr("NEKTAR_NETWORK", "main")
+	}
+	dir := strings.TrimSpace(*dataDir)
+	if dir == "" {
+		dir = defaultDataDirForNetwork(net)
+	}
+	srsPath := strings.TrimSpace(*outSRS)
+	if srsPath == "" {
+		srsPath = filepath.Join(dir, "zk", zk.DefaultUniversalSRSFile)
+	}
+
+	srs, info, err := zk.ImportPTauToKZGSRS(ptauFile, strings.TrimSpace(*expectedSHA), uint32(*power))
+	if err != nil {
+		return err
+	}
+	srsSHA, srsBytes, err := zk.WriteKZGSRSFile(srsPath, srs)
+	if err != nil {
+		return err
+	}
+	res := map[string]any{
+		"ok":           true,
+		"ptauPath":     ptauFile,
+		"ptauSha256":   info.SHA256Hex,
+		"ptauPower":    info.Power,
+		"montgomery":   info.Montgomery,
+		"srsPath":      srsPath,
+		"srsSha256":    srsSHA,
+		"srsBytes":     srsBytes,
+		"srsG1Points":  len(srs.Pk.G1),
+		"envHint": map[string]string{
+			"NEKTAR_ZK_SRS_PATH":   srsPath,
+			"NEKTAR_ZK_SRS_SHA256": srsSHA,
+		},
+	}
+	if cDir := strings.TrimSpace(*initCeremonyDir); cDir != "" {
+		m, err := ceremony.InitFromPTau(cDir, ptauFile, info.SHA256Hex, strings.TrimSpace(*phase1Label))
+		if err != nil {
+			return fmt.Errorf("zk import-ptau: init ceremony in %s: %w", cDir, err)
+		}
+		res["ceremonyDir"] = cDir
+		res["ceremonyManifest"] = m
+	}
+	return printJSON(res)
 }
 
 func cmdZKExportVK(args []string) error {
@@ -347,16 +413,31 @@ func cmdZKCeremony(args []string) error {
 func cmdZKCeremonyInit(rest []string) error {
 	fs := flag.NewFlagSet("zk ceremony init", flag.ExitOnError)
 	dir := fs.String("dir", "", "Ceremony workspace directory")
-	beacon := fs.String("beacon", "nektar:zk:phase1:bn254:v1", "Phase-1 beacon string or hex")
+	ptauPath := fs.String("ptau", "", "Audited iden3/Hermez BN254 .ptau file (required for mainnet-ready Phase 1)")
+	ptauSHA := fs.String("ptau-sha256", "", "Optional pinned 64-hex SHA-256 for -ptau")
+	phase1Label := fs.String("phase1-label", "", "Optional Phase-1 label recorded in manifest (e.g. hermez-28)")
+	beacon := fs.String("beacon", "nektar:zk:phase1:bn254:v1", "Dev-only Phase-1 beacon string (ignored when -ptau is set)")
 	_ = fs.Parse(rest)
 	if strings.TrimSpace(*dir) == "" {
 		return errors.New("zk ceremony init: -dir is required")
+	}
+	if p := strings.TrimSpace(*ptauPath); p != "" {
+		m, err := ceremony.InitFromPTau(strings.TrimSpace(*dir), p, strings.TrimSpace(*ptauSHA), strings.TrimSpace(*phase1Label))
+		if err != nil {
+			return err
+		}
+		return printJSON(map[string]any{"ok": true, "manifest": m, "mainnetReady": m.IsMainnetReady()})
 	}
 	m, err := ceremony.Init(strings.TrimSpace(*dir), []byte(*beacon))
 	if err != nil {
 		return err
 	}
-	return printJSON(map[string]any{"ok": true, "manifest": m, "mainnetReady": m.IsMainnetReady()})
+	return printJSON(map[string]any{
+		"ok":           true,
+		"manifest":     m,
+		"mainnetReady": m.IsMainnetReady(),
+		"warning":      "dev-single Phase-1 is NOT mainnet-ready; pass -ptau <audited.ptau> for mainnet ceremonies",
+	})
 }
 
 func cmdZKCeremonyContribute(rest []string) error {

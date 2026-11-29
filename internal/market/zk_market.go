@@ -568,14 +568,14 @@ func (e *Engine) VerifyOfferBlindSaleZK(ctx context.Context, want bstack.WantAd,
 		if !strings.EqualFold(strings.TrimSpace(off.VerdictOutpoint), strings.TrimSpace(so.VerdictOutpoint)) {
 			return false, errors.New("market: OfferAd verdictOutpoint does not match signed V3 SaleOffer.verdictOutpoint")
 		}
-		if err := verifyGear2OfferVerdict(ctx, want, off, so, anchorMeta); err != nil {
+		if err := e.verifyGear2OfferVerdict(ctx, want, off, so, anchorMeta); err != nil {
 			return false, fmt.Errorf("market: Gear 2 ClaimVerdict provenance verification failed: %w", err)
 		}
 	}
 	return true, nil
 }
 
-func verifyGear2OfferVerdict(
+func (e *Engine) verifyGear2OfferVerdict(
 	ctx context.Context,
 	want bstack.WantAd,
 	off bstack.OfferAd,
@@ -618,8 +618,13 @@ func verifyGear2OfferVerdict(
 	copy(zkRoot32[:], zkRootBytes)
 	expectedQueryID := sha256.Sum256([]byte("nektar:gear2:want:" + want.WantID))
 
-	vState, err := contracts.VerifyNektarGrothClaimVerdictTx(
+	netName := "testnet"
+	if e != nil && e.mem != nil && e.mem.Chain() != nil {
+		netName = e.mem.Chain().Network()
+	}
+	vState, err := contracts.VerifyNektarGrothClaimVerdictTxForNetwork(
 		ctx,
+		netName,
 		settleTx,
 		uint32(voutU64),
 		hw32,
@@ -821,7 +826,8 @@ func (e *Engine) settleGear2VerdictForSale(
 		RefundAfter:   uint64(time.Now().Add(2 * time.Hour).Unix()),
 		MaxFee:        5000,
 	}
-	claimLock, err := contracts.EncodeNektarGrothClaimLockingScript(claimParams)
+	netName := e.mem.Chain().Network()
+	claimLock, err := contracts.EncodeNektarGrothClaimLockingScriptForNetwork(netName, claimParams)
 	if err != nil {
 		return nil, "", nil, err
 	}
@@ -835,7 +841,7 @@ func (e *Engine) settleGear2VerdictForSale(
 	if _, err := e.mem.Chain().Broadcast(ctx, fundTx, fee, spend); err != nil {
 		return nil, "", nil, fmt.Errorf("broadcast NektarGrothClaim UTXO: %w", err)
 	}
-	settleTx, err := contracts.BuildNektarGrothClaimSettleValidTx(fundTx, 0, claimParams, vk, grothProof, 1, 1500)
+	settleTx, err := contracts.BuildNektarGrothClaimSettleValidTxForNetwork(netName, fundTx, 0, claimParams, vk, grothProof, 1, 1500)
 	if err != nil {
 		return nil, "", nil, err
 	}

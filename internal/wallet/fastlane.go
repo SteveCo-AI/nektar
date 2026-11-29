@@ -76,6 +76,7 @@ type FastLanePool struct {
 	fs         *faststore.DB
 	ownsFS     bool
 	rootFast   *dsecp.PrivateKey
+	rootPub    *dsecp.PublicKey
 	fundFast   *dsecp.PrivateKey
 	fundPub33  [33]byte
 	fundScript []byte
@@ -85,6 +86,8 @@ type FastLanePool struct {
 	mainnet    bool
 
 	shards     [fastLaneShardCount]fastLaneShard
+	ecdhMu     sync.RWMutex
+	ecdhCache  map[string][33]byte
 	rr         atomic.Uint64
 	totalCount atomic.Int64
 	totalSats  atomic.Uint64
@@ -130,6 +133,7 @@ func newFastLanePool(ctx context.Context, e *Engine, fs *faststore.DB, ownsFS bo
 		fs:         fs,
 		ownsFS:     ownsFS,
 		rootFast:   rootFast,
+		rootPub:    rootFast.PubKey(),
 		fundFast:   fundFast,
 		fundPub33:  pub33,
 		fundScript: lockScript,
@@ -137,6 +141,7 @@ func newFastLanePool(ctx context.Context, e *Engine, fs *faststore.DB, ownsFS bo
 		feePerKB:   feePerKB,
 		maxDepth:   e.cfg.MaxUnprovenDepth,
 		mainnet:    e.cfg.Mainnet,
+		ecdhCache:  make(map[string][33]byte, 64),
 		prepared:   make(map[string]*preparedFastTx, 256),
 	}
 	fl.loadFromWAL()
@@ -227,6 +232,13 @@ func (fl *FastLanePool) Close() error {
 	if fl.fundFast != nil {
 		fl.fundFast.Zero()
 	}
+	fl.ecdhMu.Lock()
+	for k, v := range fl.ecdhCache {
+		core.Zero32Array((*([32]byte))(v[1:]))
+		v[0] = 0
+		delete(fl.ecdhCache, k)
+	}
+	fl.ecdhMu.Unlock()
 	if fl.ownsFS && fl.fs != nil {
 		return fl.fs.Close()
 	}
@@ -453,7 +465,7 @@ func (fl *FastLanePool) deriveFastSendDest(args SendArgs) (*fastSendDest, error)
 		}
 		suffixB64 = base64.StdEncoding.EncodeToString(sufRaw[:])
 	}
-	lockBytes, err := core.FastDeriveBRC29LockingScript(fl.rootFast, args.ToIdentityKey, prefixB64, suffixB64)
+	lockBytes, err := fl.DeriveBRC29SendScriptFast(args.ToIdentityKey, prefixB64, suffixB64)
 	if err != nil {
 		return nil, fmt.Errorf("%w: derive BRC-29 lock script: %w", ErrInvalidArgs, err)
 	}
@@ -908,13 +920,59 @@ func (fl *FastLanePool) RecordIncomingBRC29(tx *transaction.Transaction, vout ui
 	return nil
 }
 
-// DeriveBRC29ReceiveScriptFast computes the Seller's expected 25-byte BRC-29 P2PKH locking script
-// for an incoming payment from senderPubHex using decred/secp256k1/v4.
-func (fl *FastLanePool) DeriveBRC29ReceiveScriptFast(senderPubHex, prefix, suffix string) ([]byte, error) {
+func (fl *FastLanePool) cachedSharedSecret(peerPubHex string) (*dsecp.PublicKey, [33]byte, error) {
+	norm := strings.ToLower(strings.TrimSpace(peerPubHex))
+	peerPub, _, err := core.ParseFastStrictPubKey(norm)
+	if err != nil {
+		return nil, [33]byte{}, err
+	}
+	fl.ecdhMu.RLock()
+	if sh, ok := fl.ecdhCache[norm]; ok {
+		fl.ecdhMu.RUnlock()
+		return peerPub, sh, nil
+	}
+	fl.ecdhMu.RUnlock()
+
+	sh, err := core.FastECDHSharedFromPub(fl.rootFast, peerPub)
+	if err != nil {
+		return nil, [33]byte{}, err
+	}
+	fl.ecdhMu.Lock()
+	if len(fl.ecdhCache) >= 512 {
+		for k, v := range fl.ecdhCache {
+			core.ZeroBytes(v[:])
+			delete(fl.ecdhCache, k)
+		}
+	}
+	fl.ecdhCache[norm] = sh
+	fl.ecdhMu.Unlock()
+	return peerPub, sh, nil
+}
+
+// DeriveBRC29SendScriptFast computes the Buyer's 25-byte BRC-29 P2PKH locking script for recipPubHex
+// using FastLanePool's cached peer ECDH secret and precomputed G-table scalar base mult.
+func (fl *FastLanePool) DeriveBRC29SendScriptFast(recipPubHex, prefix, suffix string) ([]byte, error) {
 	if fl == nil || fl.rootFast == nil {
 		return nil, errors.New("wallet: fast-lane pool not initialized")
 	}
-	return core.FastDeriveBRC29LockingScriptForRecipient(fl.rootFast, senderPubHex, prefix, suffix)
+	recipPub, shared, err := fl.cachedSharedSecret(recipPubHex)
+	if err != nil {
+		return nil, err
+	}
+	return core.BRC29LockScriptFromShared(recipPub, shared[:], prefix, suffix)
+}
+
+// DeriveBRC29ReceiveScriptFast computes the Seller's expected 25-byte BRC-29 P2PKH locking script
+// for an incoming payment from senderPubHex using decred/secp256k1/v4.
+func (fl *FastLanePool) DeriveBRC29ReceiveScriptFast(senderPubHex, prefix, suffix string) ([]byte, error) {
+	if fl == nil || fl.rootFast == nil || fl.rootPub == nil {
+		return nil, errors.New("wallet: fast-lane pool not initialized")
+	}
+	_, shared, err := fl.cachedSharedSecret(senderPubHex)
+	if err != nil {
+		return nil, err
+	}
+	return core.BRC29LockScriptFromShared(fl.rootPub, shared[:], prefix, suffix)
 }
 
 func fastLaneUTXOKey(txid string, vout uint32) []byte {

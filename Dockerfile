@@ -26,7 +26,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags=
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates wget \
  && adduser -D -u 10001 nektar \
- && mkdir -p /data /backups && chown nektar:nektar /data /backups
+ && mkdir -p /data /backups /zk && chown nektar:nektar /data /backups /zk
 COPY --from=go-build /out/nektar /usr/local/bin/nektar
 USER 10001:10001
 ENV NEKTAR_DATA_DIR=/data NEKTAR_CONTAINER=1

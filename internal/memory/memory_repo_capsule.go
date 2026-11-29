@@ -1223,22 +1223,57 @@ func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq
 	defer unlock()
 
 	isForeignImport, anchorTargetShard, importBranch := s.resolveCapsuleImportShards(targetRepo, dstBranch, req.mergeIntoMain, cap)
+
+	var lastHead memrepo.CommitObject
+	if len(cap.Commits) > 0 {
+		lastHead = cap.Commits[len(cap.Commits)-1]
+	}
+	normStrategy := normalizeCapsuleMergeStrategy(req.mergeStrategy)
+	mergedCacheKey := fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%s", targetRepo, dstBranch, importBranch, req.mergeIntoMain, lastHead.CommitHash)
+	if lastHead.CommitHash != "" && normStrategy != "quarantine" {
+		s.mergedCapMu.RLock()
+		cachedMergeHash, hit := s.mergedCapsules[mergedCacheKey]
+		s.mergedCapMu.RUnlock()
+		if hit {
+			return &CapsuleImportResult{
+				Repo:            targetRepo,
+				Branch:          dstBranch,
+				MergeCommitHash: cachedMergeHash,
+				Verification:    ver,
+			}, nil
+		}
+		if impBr, bErr := s.db.GetMemBranch(targetRepo, importBranch); bErr == nil && impBr.HeadCommit == lastHead.CommitHash {
+			if !req.mergeIntoMain {
+				s.recordMergedCapsuleCache(mergedCacheKey, "")
+				return &CapsuleImportResult{
+					Repo:         targetRepo,
+					Branch:       dstBranch,
+					Verification: ver,
+				}, nil
+			}
+			if dstBr, dErr := s.db.GetMemBranch(targetRepo, dstBranch); dErr == nil && s.isCommitAlreadyMerged(dstBr.HeadCommit, lastHead.CommitHash) {
+				s.recordMergedCapsuleCache(mergedCacheKey, dstBr.HeadCommit)
+				return &CapsuleImportResult{
+					Repo:            targetRepo,
+					Branch:          dstBranch,
+					MergeCommitHash: dstBr.HeadCommit,
+					Verification:    ver,
+				}, nil
+			}
+		}
+	}
+
 	if err := s.checkCapsuleAnchorConflicts(targetRepo, anchorTargetShard, cap); err != nil {
 		return nil, err
 	}
 
 	now := time.Now().Unix()
-	var lastHead memrepo.CommitObject
-	if len(cap.Commits) > 0 {
-		lastHead = cap.Commits[len(cap.Commits)-1]
-	}
 
 	var (
 		mergePlan        *preparedCapsuleMerge
 		quarantineBranch string
 		mergeConflicts   []memrepo.MergeConflict
 	)
-	normStrategy := normalizeCapsuleMergeStrategy(req.mergeStrategy)
 	if req.mergeIntoMain && lastHead.CommitHash != "" {
 		if normStrategy == "quarantine" {
 			quarantineBranch = importBranch
@@ -1295,6 +1330,9 @@ func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq
 	}
 
 	s.invalidateProjectionCache()
+	if lastHead.CommitHash != "" && normStrategy != "quarantine" && quarantineBranch == "" {
+		s.recordMergedCapsuleCache(mergedCacheKey, mergeCommitHash)
+	}
 
 	if importedFrags > 0 || mergeCommitHash != "" {
 		s.notifyRemember(targetRepo)
@@ -1311,6 +1349,44 @@ func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq
 		MergeConflicts:   mergeConflicts,
 		Verification:     ver,
 	}, nil
+}
+
+func (s *Service) recordMergedCapsuleCache(key, mergeHash string) {
+	s.mergedCapMu.Lock()
+	if s.mergedCapsules == nil {
+		s.mergedCapsules = make(map[string]string, 64)
+	} else if len(s.mergedCapsules) >= 1024 {
+		clear(s.mergedCapsules)
+	}
+	s.mergedCapsules[key] = mergeHash
+	s.mergedCapMu.Unlock()
+}
+
+func (s *Service) isCommitAlreadyMerged(branchHead, targetCommit string) bool {
+	if branchHead == "" || targetCommit == "" {
+		return false
+	}
+	if branchHead == targetCommit {
+		return true
+	}
+	cur := branchHead
+	for range 32 {
+		row, err := s.db.GetMemCommit(cur)
+		if err != nil {
+			return false
+		}
+		c := commitFromRow(row)
+		if len(c.Parents) == 0 {
+			return false
+		}
+		for _, p := range c.Parents {
+			if p.CommitHash == targetCommit {
+				return true
+			}
+		}
+		cur = c.Parents[0].CommitHash
+	}
+	return false
 }
 
 type countingWriter struct {

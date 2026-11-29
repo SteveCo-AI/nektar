@@ -47,12 +47,13 @@ export NEKTAR_MAX_SPEND_SATS_PER_DAY=10000
 export NEKTAR_WALLET_PROFILE="standard"
 ```
 
-Verify the gate before starting any daemon:
+Verify the gate (including live PoW witness quorum) before starting any daemon:
 
 ```bash
-nektar check-mainnet
+nektar check-mainnet -live
 # Expected exit 0:
-# mainnet gates OK: confirmation, >=2 independent PoW header witnesses (non-circular), settlement spec, and SpendGuard configured
+# live PoW header quorum OK: tip=<height> (...)
+# mainnet gates OK: confirmation, >=2 independent PoW header witnesses (non-circular), settlement spec, SpendGuard, and ZK (...) configured
 ```
 
 ---
@@ -161,15 +162,35 @@ nektar vault sweep --to <cold-bsv-address>
 nektar wallet sweep -to <cold-bsv-address> -confirm I_UNDERSTAND
 ```
 
+### Step E — Backup Verification & Optional Phase 2/3 ZK Activation
+
+```bash
+# Verify BRC-42 encrypted WAL-safe backup + restore check
+nektar backup now
+nektar backup verify
+
+# Phase 2 (Gear 1 PLONK): import audited Hermez BN254 .ptau into canonical KZG SRS
+nektar zk import-ptau \
+  -in powersOfTau28_hez_final_18.ptau \
+  -sha256 <official-hermez-ptau-sha256> \
+  -power 18 \
+  -network main
+# Pin printed NEKTAR_ZK_SRS_PATH and NEKTAR_ZK_SRS_SHA256 in your env, then warm circuits:
+nektar zk init -network main
+```
+
+For Phase 3 (Gear 2 on-chain Groth16 `NektarGrothClaimMainnet`), run the `>=3`-contributor Phase-2 ceremony from the same verified `.ptau` (`nektar zk ceremony init -ptau ...`, `contribute` x3, `verify`, `finalize -out-vk-json contracts/vk/onchain_verdict_mainnet.vk.json`), recompile with `cd contracts && go run ./cmd/compile -groth16-mainnet-vk vk/onchain_verdict_mainnet.vk.json`, and rebuild the binary.
+
 ---
 
 ## 6. Go / No-Go Mainnet Checklist
 
 - [ ] `go test -count=1 ./...` all packages green
-- [ ] `nektar check-mainnet` exits `0` with `>=2` distinct-origin PoW witnesses
+- [ ] `nektar check-mainnet -live` exits `0` with `>=2` distinct-origin PoW witnesses at live mainnet tip
 - [ ] Embedded `workflows.sqlite` durable runtime active (`nektar doctor` shows `workflows` GREEN)
-- [ ] `NEKTAR_OPERATOR_PUBKEY` pinned to off-box cold key
+- [ ] `NEKTAR_OPERATOR_PUBKEY` pinned to off-box cold key (`nektar doctor` shows `operator_custody` GREEN)
 - [ ] SpendGuard caps conservative (`NEKTAR_MAX_FEE_SATS_PER_TX <= 2000`, `NEKTAR_MAX_SPEND_SATS_PER_DAY <= 10000`)
+- [ ] `nektar backup now && nektar backup verify` green
 - [ ] Canary anchor mined & `nektar recall -spv` green
 - [ ] Canary trade settled & `nektar verify` green
 - [ ] Kill-switch & sweep drill verified end-to-end

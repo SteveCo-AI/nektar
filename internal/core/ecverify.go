@@ -40,11 +40,20 @@ type pubCacheShard struct {
 	m  map[string]*pubCacheEntry
 }
 
-var fastPubCache [pubCacheShards]pubCacheShard
+var (
+	fastPubCache     [pubCacheShards]pubCacheShard
+	verifiedSigCache [64]struct {
+		mu sync.RWMutex
+		m  map[[32]byte]struct{}
+	}
+)
 
 func init() {
 	for i := range fastPubCache {
 		fastPubCache[i].m = make(map[string]*pubCacheEntry, 32)
+	}
+	for i := range verifiedSigCache {
+		verifiedSigCache[i].m = make(map[[32]byte]struct{}, 64)
 	}
 }
 
@@ -154,9 +163,37 @@ func FastSignWithPriv(priv *dsecp.PrivateKey, digest32 []byte) ([]byte, error) {
 	return decdsa.Sign(priv, digest32).Serialize(), nil
 }
 
-// FastVerifyStrictHex validates canonical 33-byte lowercase compressed pubHex, strict minimal low-S DER sigHex,
+// isStrictBIP66DER checks canonical minimal DER encoding of an ECDSA signature without heap allocation.
+func isStrictBIP66DER(b []byte) bool {
+	if len(b) < 8 || len(b) > 72 || b[0] != 0x30 || int(b[1])+2 != len(b) || b[2] != 0x02 {
+		return false
+	}
+	rLen := int(b[3])
+	if rLen == 0 || 4+rLen+2 > len(b) {
+		return false
+	}
+	rBytes := b[4 : 4+rLen]
+	if (rBytes[0]&0x80) != 0 || (rLen > 1 && rBytes[0] == 0x00 && (rBytes[1]&0x80) == 0) {
+		return false
+	}
+	sPos := 4 + rLen
+	if b[sPos] != 0x02 {
+		return false
+	}
+	sLen := int(b[sPos+1])
+	if sLen == 0 || sPos+2+sLen != len(b) {
+		return false
+	}
+	sBytes := b[sPos+2:]
+	if (sBytes[0]&0x80) != 0 || (sLen > 1 && sBytes[0] == 0x00 && (sBytes[1]&0x80) == 0) {
+		return false
+	}
+	return true
+}
+
+// FastVerifyStrictBytes validates canonical 33-byte lowercase compressed pubHex, strict minimal low-S DER sigBytes,
 // and verifies the ECDSA signature over digest32 via decred/dcrd/dcrec/secp256k1/v4.
-func FastVerifyStrictHex(pubHex, sigHex string, digest32 []byte) error {
+func FastVerifyStrictBytes(pubHex string, sigBytes, digest32 []byte) error {
 	if len(digest32) != 32 {
 		return fmt.Errorf("crypto: digest must be 32 bytes (got %d)", len(digest32))
 	}
@@ -164,18 +201,30 @@ func FastVerifyStrictHex(pubHex, sigHex string, digest32 []byte) error {
 	if err != nil {
 		return err
 	}
-	sigBytes, err := hex.DecodeString(sigHex)
-	if err != nil || len(sigBytes) < 8 || len(sigBytes) > 73 {
+	if !isStrictBIP66DER(sigBytes) {
 		return ErrNonCanonicalDER
 	}
+	var cacheBuf [200]byte
+	n := copy(cacheBuf[:], "nektar:sigok:v1\x00")
+	n += copy(cacheBuf[n:], pubHex)
+	cacheBuf[n] = 0
+	n++
+	n += copy(cacheBuf[n:], sigBytes)
+	n += copy(cacheBuf[n:], digest32)
+	cacheKey := sha256.Sum256(cacheBuf[:n])
+	sigShard := &verifiedSigCache[cacheKey[0]&63]
+	sigShard.mu.RLock()
+	_, cachedOK := sigShard.m[cacheKey]
+	sigShard.mu.RUnlock()
+	if cachedOK {
+		return nil
+	}
+
 	sig, err := decdsa.ParseDERSignature(sigBytes)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrNonCanonicalDER, err)
-	}
-	if sig == nil {
-		return ErrNonCanonicalDER
-	}
-	if !EqualBytes(sigBytes, sig.Serialize()) {
+	if err != nil || sig == nil {
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrNonCanonicalDER, err)
+		}
 		return ErrNonCanonicalDER
 	}
 	r := sig.R()
@@ -189,7 +238,50 @@ func FastVerifyStrictHex(pubHex, sigHex string, digest32 []byte) error {
 	if !sig.Verify(digest32, pub) {
 		return errors.New("crypto: invalid ECDSA signature")
 	}
+	sigShard.mu.Lock()
+	if len(sigShard.m) >= 256 {
+		clear(sigShard.m)
+	}
+	sigShard.m[cacheKey] = struct{}{}
+	sigShard.mu.Unlock()
 	return nil
+}
+
+// FastVerifyStrictHex validates canonical 33-byte lowercase compressed pubHex, strict minimal low-S DER sigHex,
+// and verifies the ECDSA signature over digest32 via decred/dcrd/dcrec/secp256k1/v4.
+func FastVerifyStrictHex(pubHex, sigHex string, digest32 []byte) error {
+	var sigBuf [73]byte
+	if len(sigHex) < 16 || len(sigHex) > 146 || len(sigHex)%2 != 0 {
+		return ErrNonCanonicalDER
+	}
+	n, err := hex.Decode(sigBuf[:], []byte(sigHex))
+	if err != nil {
+		return ErrNonCanonicalDER
+	}
+	return FastVerifyStrictBytes(pubHex, sigBuf[:n], digest32)
+}
+
+// FastECDHSharedFromPub computes the 33-byte compressed ECDH shared point (0x02/0x03 || X)
+// directly from an already-parsed *dsecp.PublicKey (avoiding redundant modular square-root decompression).
+func FastECDHSharedFromPub(priv *dsecp.PrivateKey, peerPub *dsecp.PublicKey) ([33]byte, error) {
+	var out [33]byte
+	if priv == nil || peerPub == nil {
+		return out, errors.New("crypto: invalid ECDH inputs")
+	}
+	var peerJac, resJac dsecp.JacobianPoint
+	peerPub.AsJacobian(&peerJac)
+	dsecp.ScalarMultNonConst(&priv.Key, &peerJac, &resJac)
+	resJac.ToAffine()
+	if (resJac.X.IsZero() && resJac.Y.IsZero()) || resJac.Z.IsZero() {
+		return out, errors.New("crypto: invalid ECDH shared point at infinity")
+	}
+	if resJac.Y.IsOdd() {
+		out[0] = 0x03
+	} else {
+		out[0] = 0x02
+	}
+	resJac.X.PutBytesUnchecked(out[1:])
+	return out, nil
 }
 
 // FastECDHSharedCompressed computes the 33-byte compressed ECDH shared point (0x02/0x03 || X),
@@ -202,14 +294,13 @@ func FastECDHSharedCompressed(priv *dsecp.PrivateKey, peerPubCompressed33 []byte
 	if err != nil {
 		return nil, err
 	}
-	var peerJac, resJac dsecp.JacobianPoint
-	peerPub.AsJacobian(&peerJac)
-	dsecp.ScalarMultNonConst(&priv.Key, &peerJac, &resJac)
-	resJac.ToAffine()
-	if (resJac.X.IsZero() && resJac.Y.IsZero()) || resJac.Z.IsZero() {
-		return nil, errors.New("crypto: invalid ECDH shared point at infinity")
+	arr, err := FastECDHSharedFromPub(priv, peerPub)
+	if err != nil {
+		return nil, err
 	}
-	return dsecp.NewPublicKey(&resJac.X, &resJac.Y).SerializeCompressed(), nil
+	out := make([]byte, 33)
+	copy(out, arr[:])
+	return out, nil
 }
 
 func brc29InvoiceHMAC(shared []byte, prefix, suffix string) [32]byte {
@@ -221,6 +312,14 @@ func brc29InvoiceHMAC(shared []byte, prefix, suffix string) [32]byte {
 	mac.Write([]byte(suffix))
 	mac.Sum(out[:0])
 	return out
+}
+
+// BRC29LockScriptFromShared computes the 25-byte P2PKH BRC-29 locking script from a precomputed
+// 33-byte ECDH shared secret and recipient base public key (using fast precomputed G-table base mult).
+func BRC29LockScriptFromShared(basePub *dsecp.PublicKey, shared33 []byte, prefix, suffix string) ([]byte, error) {
+	tweakBuf := brc29InvoiceHMAC(shared33, prefix, suffix)
+	defer Zero32Array(&tweakBuf)
+	return brc29LockScriptFromBaseAndTweak(basePub, &tweakBuf)
 }
 
 func brc29LockScriptFromBaseAndTweak(basePub *dsecp.PublicKey, tweakBytes *[32]byte) ([]byte, error) {
@@ -236,8 +335,14 @@ func brc29LockScriptFromBaseAndTweak(basePub *dsecp.PublicKey, tweakBytes *[32]b
 	if (sumJac.X.IsZero() && sumJac.Y.IsZero()) || sumJac.Z.IsZero() {
 		return nil, errors.New("crypto: invalid derived BRC-29 public key")
 	}
-	comp := dsecp.NewPublicKey(&sumJac.X, &sumJac.Y).SerializeCompressed()
-	return P2PKHLockScript(Hash160(comp)), nil
+	var comp [33]byte
+	if sumJac.Y.IsOdd() {
+		comp[0] = 0x03
+	} else {
+		comp[0] = 0x02
+	}
+	sumJac.X.PutBytesUnchecked(comp[1:])
+	return P2PKHLockScript(Hash160(comp[:])), nil
 }
 
 // FastDeriveBRC29LockingScript derives the 25-byte P2PKH locking script for a BRC-29 payment
@@ -246,18 +351,16 @@ func FastDeriveBRC29LockingScript(senderRoot *dsecp.PrivateKey, recipPubHex, pre
 	if senderRoot == nil {
 		return nil, errors.New("crypto: nil senderRoot")
 	}
-	recipPub, recipBytes, err := ParseFastStrictPubKey(strings.ToLower(strings.TrimSpace(recipPubHex)))
+	recipPub, _, err := ParseFastStrictPubKey(strings.ToLower(strings.TrimSpace(recipPubHex)))
 	if err != nil {
 		return nil, err
 	}
-	shared, err := FastECDHSharedCompressed(senderRoot, recipBytes[:])
+	shared, err := FastECDHSharedFromPub(senderRoot, recipPub)
 	if err != nil {
 		return nil, err
 	}
-	defer ZeroBytes(shared)
-	tweakBuf := brc29InvoiceHMAC(shared, prefix, suffix)
-	defer Zero32Array(&tweakBuf)
-	return brc29LockScriptFromBaseAndTweak(recipPub, &tweakBuf)
+	defer ZeroBytes(shared[:])
+	return BRC29LockScriptFromShared(recipPub, shared[:], prefix, suffix)
 }
 
 // FastDeriveBRC29LockingScriptForRecipient computes the recipient's expected 25-byte P2PKH locking script
@@ -266,18 +369,16 @@ func FastDeriveBRC29LockingScriptForRecipient(recipRoot *dsecp.PrivateKey, sende
 	if recipRoot == nil {
 		return nil, errors.New("crypto: nil recipRoot")
 	}
-	_, senderBytes, err := ParseFastStrictPubKey(strings.ToLower(strings.TrimSpace(senderPubHex)))
+	senderPub, _, err := ParseFastStrictPubKey(strings.ToLower(strings.TrimSpace(senderPubHex)))
 	if err != nil {
 		return nil, err
 	}
-	shared, err := FastECDHSharedCompressed(recipRoot, senderBytes[:])
+	shared, err := FastECDHSharedFromPub(recipRoot, senderPub)
 	if err != nil {
 		return nil, err
 	}
-	defer ZeroBytes(shared)
-	tweakBuf := brc29InvoiceHMAC(shared, prefix, suffix)
-	defer Zero32Array(&tweakBuf)
-	return brc29LockScriptFromBaseAndTweak(recipRoot.PubKey(), &tweakBuf)
+	defer ZeroBytes(shared[:])
+	return BRC29LockScriptFromShared(recipRoot.PubKey(), shared[:], prefix, suffix)
 }
 
 // FastDeriveBRC29PrivKey derives the spending private key for a BRC-29 output received from senderPubHex.

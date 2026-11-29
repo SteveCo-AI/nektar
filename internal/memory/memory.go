@@ -142,6 +142,8 @@ type Service struct {
 	publicChirps     map[[32]byte]struct{}
 	projCacheMu      sync.RWMutex
 	projCache        map[string]*cachedGoGitProjection
+	mergedCapMu      sync.RWMutex
+	mergedCapsules   map[string]string
 	db               *store.DB
 	port             *chain.Port
 	groups           *bstack.GroupRegistry

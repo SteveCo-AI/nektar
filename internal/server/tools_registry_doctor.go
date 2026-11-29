@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -280,7 +281,7 @@ func (tb *Toolbox) doctorRuntimeAndBackupChecks() ([]DoctorCheck, []string) {
 			clkStatus = "amber"
 		case "tripped":
 			clkStatus = "red"
-			nextSteps = append(nextSteps, "Sync your system clock (NTP/chrony/w32tm) so offset stays well within ±25s of UTC, or run POST /v1/autonomy/reset after fixing time.")
+			nextSteps = append(nextSteps, "Sync your host OS clock (chrony/systemd-timesyncd/w32tm) so local time aligns with witnessed BSV PoW MedianTimePast/tip (NEKTAR_MAX_MTP_DRIFT_MIN, default 150m), then run POST /v1/autonomy/reset.")
 		}
 		checks = append(checks, DoctorCheck{
 			Name:   "clock_skew_guard",
@@ -326,6 +327,22 @@ func (tb *Toolbox) doctorRuntimeAndBackupChecks() ([]DoctorCheck, []string) {
 			detail += fmt.Sprintf(" staleAgeSec=%d", time.Now().Unix()-bst.LastBackupAt)
 		}
 		checks = append(checks, DoctorCheck{Name: "encrypted_backup", Status: st, Detail: detail})
+	}
+	if tb.mem != nil && tb.mem.Chain() != nil && tb.mem.Chain().Network() == "main" {
+		if strings.TrimSpace(os.Getenv("NEKTAR_OPERATOR_PUBKEY")) == "" {
+			checks = append(checks, DoctorCheck{
+				Name:   "operator_custody",
+				Status: "amber",
+				Detail: "NEKTAR_OPERATOR_PUBKEY unset on mainnet (hot node can self-sign policy changes)",
+			})
+			nextSteps = append(nextSteps, "Set NEKTAR_OPERATOR_PUBKEY=<02/03 66-hex cold operator pubkey> to require off-box cold signatures on mainnet spend policy updates.")
+		} else {
+			checks = append(checks, DoctorCheck{
+				Name:   "operator_custody",
+				Status: "green",
+				Detail: "NEKTAR_OPERATOR_PUBKEY pinned for cold-key policy enforcement",
+			})
+		}
 	}
 	return checks, nextSteps
 }

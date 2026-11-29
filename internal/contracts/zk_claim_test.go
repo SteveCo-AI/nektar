@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -224,5 +225,16 @@ func TestGear2NektarGrothClaimAndBuyGatedChronicleVM(t *testing.T) {
 	}
 	if _, err := BuildNektarGrothClaimRefundTx(ctx, claimFundTx, 0, claimParams, 900_000, 300, buyerSigner); err != nil {
 		t.Fatalf("BuildNektarGrothClaimRefundTx failed at valid lockTime: %v", err)
+	}
+
+	// 8. Mainnet artifact isolation: if NektarGrothClaimMainnet is not embedded, mainnet Gear 2 MUST fail closed
+	// and never fall back to the dev VK artifact.
+	if !HasMainnetGrothClaimArtifact() {
+		if _, err := EncodeNektarGrothClaimLockingScriptForNetwork("main", claimParams); !errors.Is(err, ErrMainnetGrothClaimUnavailable) {
+			t.Fatalf("expected ErrMainnetGrothClaimUnavailable on mainnet encode, got %v", err)
+		}
+		if _, err := VerifyNektarGrothClaimVerdictTxForNetwork(ctx, "main", settleTx, 0, hWrapped, zkRootBytes, tree.Size(), qID[:], sellerPKH); !errors.Is(err, ErrMainnetGrothClaimUnavailable) {
+			t.Fatalf("expected ErrMainnetGrothClaimUnavailable on mainnet verify, got %v", err)
+		}
 	}
 }

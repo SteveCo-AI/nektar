@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ import (
 
 const (
 	DefaultPollInterval            = 5 * time.Minute
+	DefaultMaxMTPDrift             = 150 * time.Minute
 	DefaultWarnSkew                = 15 * time.Second
 	DefaultTripSkew                = 25 * time.Second
 	DefaultRecoverSkew             = 10 * time.Second
@@ -48,11 +50,12 @@ var (
 	ErrPeerBreakerOpen = errors.New("autonomy: peer seller temporarily isolated by circuit breaker")
 )
 
-// Config configures the Nektar autonomy safety Watchdog (SNTP clock-skew guard + gobreaker circuit breakers).
+// Config configures the Nektar autonomy safety Watchdog (consensus BSV MTP clock-skew guard + gobreaker circuit breakers).
 type Config struct {
 	Network                 string
 	NTPServers              []string
 	HTTPDateURLs            []string
+	MaxMTPDrift             time.Duration
 	PollInterval            time.Duration
 	WarnSkew                time.Duration
 	TripSkew                time.Duration
@@ -124,7 +127,7 @@ type Watchdog struct {
 	wg      sync.WaitGroup
 }
 
-// ParseNTPServersEnv splits a comma-separated NEKTAR_NTP_SERVERS string into clean hostnames.
+// ParseNTPServersEnv splits a comma-separated host list string into clean hostnames.
 func ParseNTPServersEnv(raw string) []string {
 	var out []string
 	for part := range strings.SplitSeq(raw, ",") {
@@ -136,12 +139,17 @@ func ParseNTPServersEnv(raw string) []string {
 	return out
 }
 
-// DefaultConfigFromEnv builds a Watchdog Config honoring NEKTAR_NTP_SERVERS and network defaults.
+// DefaultConfigFromEnv builds a Watchdog Config honoring NEKTAR_MAX_MTP_DRIFT_MIN and network defaults.
 func DefaultConfigFromEnv(network string, httpDateURLs []string, onTrip func(string)) Config {
-	servers := ParseNTPServersEnv(os.Getenv("NEKTAR_NTP_SERVERS"))
+	maxDrift := DefaultMaxMTPDrift
+	if raw := strings.TrimSpace(os.Getenv("NEKTAR_MAX_MTP_DRIFT_MIN")); raw != "" {
+		if mins, err := strconv.Atoi(raw); err == nil && mins > 0 {
+			maxDrift = time.Duration(mins) * time.Minute
+		}
+	}
 	return Config{
 		Network:      network,
-		NTPServers:   servers,
+		MaxMTPDrift:  maxDrift,
 		HTTPDateURLs: httpDateURLs,
 		OnTrip:       onTrip,
 	}
@@ -151,6 +159,9 @@ func DefaultConfigFromEnv(network string, httpDateURLs []string, onTrip func(str
 func NewWatchdog(cfg Config) *Watchdog {
 	if len(cfg.NTPServers) == 0 {
 		cfg.NTPServers = append([]string(nil), DefaultNTPServers...)
+	}
+	if cfg.MaxMTPDrift <= 0 {
+		cfg.MaxMTPDrift = DefaultMaxMTPDrift
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = DefaultPollInterval
@@ -313,12 +324,17 @@ func (w *Watchdog) probeConsensusTip(ctx context.Context) (time.Duration, string
 	}
 	if tipUnix > 0 {
 		tipTime := time.Unix(int64(tipUnix), 0)
-		// Bitcoin consensus rejects headers >2h ahead of network time; if tip exceeds now+2h, local clock lags!
-		if tipTime.Sub(now) > 2*time.Hour {
-			return tipTime.Add(-2 * time.Hour).Sub(now), "bsv-headers:tip", true, nil
+		maxAhead := w.cfg.MaxMTPDrift
+		if maxAhead <= 0 {
+			maxAhead = DefaultMaxMTPDrift
 		}
-		// Conversely if local clock jumped >6h ahead of witnessed PoW tip, cross-check HTTPS Date or flag staleness!
-		if now.Sub(tipTime) > 6*time.Hour {
+		// Bitcoin consensus rejects headers far ahead of network time; if tip exceeds now+maxAhead, local clock lags!
+		if tipTime.Sub(now) > maxAhead {
+			return tipTime.Add(-maxAhead).Sub(now), "bsv-headers:tip", true, nil
+		}
+		// Conversely if local clock jumped far ahead of witnessed PoW tip, cross-check HTTPS Date or flag staleness!
+		maxBehind := max(6*time.Hour, maxAhead*2)
+		if now.Sub(tipTime) > maxBehind {
 			if off, src, ok := w.probeHTTPDate(ctx); ok {
 				return off, src, true, nil
 			}

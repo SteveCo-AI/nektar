@@ -205,10 +205,11 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 	// =========================================================================
 	t.Run("Phase2_CrossHubPolicyFilteredTrade", func(t *testing.T) {
 		deal, err := agent3.broker.Want(ctx, market.WantRequest{
-			Domains:     []string{"travel"},
-			Question:    "Flight cancelled — fastest EU261 rebook and refund path",
-			MaxSats:     150, // MUST filter out agent2 (220s on hub2) and auto-pick agent1 (110s on hub1)!
-			TargetShard: "bought/travel",
+			Domains:        []string{"travel"},
+			Question:       "Flight cancelled — fastest EU261 rebook and refund path",
+			MaxSats:        150, // MUST filter out agent2 (220s on hub2) and auto-pick agent1 (110s on hub1)!
+			TargetShard:    "bought/travel",
+			CollectTimeout: 12 * time.Second,
 		})
 		if err != nil || deal.Status != "settled" {
 			t.Fatalf("cross-hub trade (hub3 <- hub1) failed: err=%v deal=%+v", err, deal)

@@ -24,6 +24,42 @@ import (
 	"github.com/kryptokrates/nektar/internal/zk/poseidon2"
 )
 
+// ErrMainnetGrothClaimUnavailable is returned fail-closed on BSV mainnet when the ceremony-finalized
+// NektarGrothClaimMainnet Rúnar artifact has not yet been compiled and embedded.
+var ErrMainnetGrothClaimUnavailable = errors.New("contracts: mainnet Gear 2 NektarGrothClaimMainnet artifact not embedded; finalize >=3-contributor ceremony and recompile with -groth16-mainnet-vk")
+
+func isMainnetNetwork(network string) bool {
+	n := strings.ToLower(strings.TrimSpace(network))
+	return n == "main" || n == "mainnet"
+}
+
+// NektarGrothClaimArtifactName returns the embedded Rúnar artifact name for network
+// ("NektarGrothClaimMainnet" on BSV mainnet, "NektarGrothClaim" on testnet/regtest/memory).
+func NektarGrothClaimArtifactName(network string) string {
+	if isMainnetNetwork(network) {
+		return "NektarGrothClaimMainnet"
+	}
+	return "NektarGrothClaim"
+}
+
+// HasMainnetGrothClaimArtifact reports whether a ceremony-finalized NektarGrothClaimMainnet artifact is embedded.
+func HasMainnetGrothClaimArtifact() bool {
+	_, err := LoadFullArtifact("NektarGrothClaimMainnet")
+	return err == nil
+}
+
+func loadNektarGrothClaimArtifact(network string) (*FullArtifact, error) {
+	name := NektarGrothClaimArtifactName(network)
+	art, err := LoadFullArtifact(name)
+	if err != nil {
+		if isMainnetNetwork(network) {
+			return nil, fmt.Errorf("%w: %v", ErrMainnetGrothClaimUnavailable, err)
+		}
+		return nil, err
+	}
+	return art, nil
+}
+
 // EncodeOutpointBytes returns the canonical 36-byte BIP-143 wire outpoint (32B internal txid || 4B vout LE).
 func EncodeOutpointBytes(txid *chainhash.Hash, vout uint32) []byte {
 	out := make([]byte, 36)
@@ -211,9 +247,15 @@ func (p NektarGrothClaimParams) PublicInputs() []*big.Int {
 	}
 }
 
-// EncodeNektarGrothClaimLockingScript splices all constructorSlots of NektarGrothClaim.json
-// (with its baked-in BN254 Groth16 WA MSM verifier) to produce the exact L1 locking script.
+// EncodeNektarGrothClaimLockingScript splices all constructorSlots of the dev/testnet NektarGrothClaim artifact.
+// Production network-aware callers should use EncodeNektarGrothClaimLockingScriptForNetwork.
 func EncodeNektarGrothClaimLockingScript(p NektarGrothClaimParams) (*script.Script, error) {
+	return EncodeNektarGrothClaimLockingScriptForNetwork("testnet", p)
+}
+
+// EncodeNektarGrothClaimLockingScriptForNetwork splices all constructorSlots of the network-appropriate
+// NektarGrothClaim artifact ("NektarGrothClaimMainnet" on BSV mainnet, failing closed if absent).
+func EncodeNektarGrothClaimLockingScriptForNetwork(network string, p NektarGrothClaimParams) (*script.Script, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
@@ -225,7 +267,7 @@ func EncodeNektarGrothClaimLockingScript(p NektarGrothClaimParams) (*script.Scri
 			return nil, err
 		}
 	}
-	art, err := LoadFullArtifact("NektarGrothClaim")
+	art, err := loadNektarGrothClaimArtifact(network)
 	if err != nil {
 		return nil, err
 	}
@@ -246,16 +288,28 @@ func EncodeNektarGrothClaimLockingScript(p NektarGrothClaimParams) (*script.Scri
 	})
 }
 
-// BuildNektarGrothClaimSettleValidTx constructs, unlocks with the full BN254 witness-assisted Groth16 proof,
-// and Chronicle-VM-verifies the Gear 2 L1 settlement transaction:
-//   - Input[0]: NektarGrothClaim.SettleValid(verdictSats, payoutSats, txPreimage) with bn254witness preamble stack
-//   - Output[0]: ClaimVerdict{ReceiptHash, JournalRoot, QueryID, PayeePKH} (verdictSats)
-//   - Output[1]: P2PKH(PayeePKH, payoutSats)
-//
-// Executes the full ~1.5 MB BN254 Groth16 pairing + 5-input MSM check inside the real BSV Chronicle Script VM!
+// BuildNektarGrothClaimSettleValidTx constructs and verifies SettleValid against the dev/testnet artifact.
+// Production network-aware callers should use BuildNektarGrothClaimSettleValidTxForNetwork.
 //
 //nolint:revive // exported API signature
 func BuildNektarGrothClaimSettleValidTx(
+	claimTx *transaction.Transaction,
+	claimVout uint32,
+	p NektarGrothClaimParams,
+	vk *groth16bn254.VerifyingKey,
+	proof *groth16bn254.Proof,
+	verdictSats uint64,
+	minerFeeSats uint64,
+) (*transaction.Transaction, error) {
+	return BuildNektarGrothClaimSettleValidTxForNetwork("testnet", claimTx, claimVout, p, vk, proof, verdictSats, minerFeeSats)
+}
+
+// BuildNektarGrothClaimSettleValidTxForNetwork constructs, unlocks with the full BN254 witness-assisted Groth16 proof,
+// and Chronicle-VM-verifies the Gear 2 L1 settlement transaction against the network-appropriate NektarGrothClaim artifact.
+//
+//nolint:revive // exported API signature
+func BuildNektarGrothClaimSettleValidTxForNetwork(
+	network string,
 	claimTx *transaction.Transaction,
 	claimVout uint32,
 	p NektarGrothClaimParams,
@@ -331,7 +385,7 @@ func BuildNektarGrothClaimSettleValidTx(
 	}
 
 	// 2. Compute OP_PUSH_TX preimage for method 0 (settleValid).
-	art, err := LoadFullArtifact("NektarGrothClaim")
+	art, err := loadNektarGrothClaimArtifact(network)
 	if err != nil {
 		return nil, err
 	}
@@ -371,12 +425,29 @@ func BuildNektarGrothClaimSettleValidTx(
 	return tx, nil
 }
 
-// BuildNektarGrothClaimRefundTx constructs, signs, unlocks, and Chronicle-VM-verifies the F-02 timeout
-// Refund(sig, pubKey, changeSats, txPreimage) transaction reclaiming an unsettled NektarGrothClaim UTXO.
+// BuildNektarGrothClaimRefundTx constructs, signs, unlocks, and Chronicle-VM-verifies Refund against the dev/testnet artifact.
+// Production network-aware callers should use BuildNektarGrothClaimRefundTxForNetwork.
 //
 //nolint:revive // exported API signature
 func BuildNektarGrothClaimRefundTx(
 	ctx context.Context,
+	claimTx *transaction.Transaction,
+	claimVout uint32,
+	p NektarGrothClaimParams,
+	lockTime uint32,
+	minerFeeSats uint64,
+	signer CovenantSighashSigner,
+) (*transaction.Transaction, error) {
+	return BuildNektarGrothClaimRefundTxForNetwork(ctx, "testnet", claimTx, claimVout, p, lockTime, minerFeeSats, signer)
+}
+
+// BuildNektarGrothClaimRefundTxForNetwork constructs, signs, unlocks, and Chronicle-VM-verifies the F-02 timeout
+// Refund(sig, pubKey, changeSats, txPreimage) transaction reclaiming an unsettled NektarGrothClaim UTXO for network.
+//
+//nolint:revive // exported API signature
+func BuildNektarGrothClaimRefundTxForNetwork(
+	ctx context.Context,
+	network string,
 	claimTx *transaction.Transaction,
 	claimVout uint32,
 	p NektarGrothClaimParams,
@@ -428,7 +499,7 @@ func BuildNektarGrothClaimRefundTx(
 	})
 	tx.AddOutput(&transaction.TransactionOutput{Satoshis: changeSats, LockingScript: depositorLock})
 
-	art, err := LoadFullArtifact("NektarGrothClaim")
+	art, err := loadNektarGrothClaimArtifact(network)
 	if err != nil {
 		return nil, err
 	}
@@ -588,18 +659,32 @@ func extractStatelessCtorPushes(art *FullArtifact, actual []byte) (map[int][]byt
 	return params, nil
 }
 
-// VerifyNektarGrothClaimVerdictTx cryptographically verifies Gear 2 ClaimVerdict provenance end-to-end:
-//  1. Output[vout] of settleTx decodes as a valid embedded ClaimVerdict matching expectedZKRoot32, expectedQueryID, expectedPayeePKH.
-//  2. settleTx has exactly 1 input whose carried SourceTransaction output is bit-for-bit our embedded NektarGrothClaim
-//     covenant (same baked-in BN254 Groth16 VK + 5-input MSM verifier) with StatementHash == ComputeVerdictStatementHash(st.ReceiptHash, expectedHWrapped32, expectedQueryID, expectedPayeePKH),
-//     matching expectedHWrapped32, expectedZKRoot32, expectedBatchSize, st.ReceiptHash, st.JournalRoot, st.QueryID, expectedPayeePKH, and ClaimVerdictCodePart().
-//  3. Executes settleTx input[0] through the real BSV Chronicle Script VM (BN254 Groth16 pairing + 5-input MSM check).
-//
-// Closes zk/unpinned-vk-or-stage and zk/statement-binding-gap for Gear 2 BuyGated buyers.
+// VerifyNektarGrothClaimVerdictTx verifies Gear 2 ClaimVerdict provenance against the dev/testnet artifact.
+// Production network-aware callers should use VerifyNektarGrothClaimVerdictTxForNetwork.
 //
 //nolint:revive // exported verification API
 func VerifyNektarGrothClaimVerdictTx(
 	ctx context.Context,
+	settleTx *transaction.Transaction,
+	vout uint32,
+	expectedHWrapped32 [32]byte,
+	expectedZKRoot32 [32]byte,
+	expectedBatchSize uint64,
+	expectedQueryID []byte,
+	expectedPayeePKH []byte,
+) (*ClaimVerdictState, error) {
+	return VerifyNektarGrothClaimVerdictTxForNetwork(
+		ctx, "testnet", settleTx, vout, expectedHWrapped32, expectedZKRoot32, expectedBatchSize, expectedQueryID, expectedPayeePKH,
+	)
+}
+
+// VerifyNektarGrothClaimVerdictTxForNetwork cryptographically verifies Gear 2 ClaimVerdict provenance end-to-end
+// against the network-appropriate embedded NektarGrothClaim artifact (failing closed on mainnet if absent).
+//
+//nolint:revive // exported verification API
+func VerifyNektarGrothClaimVerdictTxForNetwork(
+	ctx context.Context,
+	network string,
 	settleTx *transaction.Transaction,
 	vout uint32,
 	expectedHWrapped32 [32]byte,
@@ -636,7 +721,7 @@ func VerifyNektarGrothClaimVerdictTx(
 		return nil, errors.New("contracts: NektarGrothClaim parent output missing locking script")
 	}
 
-	art, err := LoadFullArtifact("NektarGrothClaim")
+	art, err := loadNektarGrothClaimArtifact(network)
 	if err != nil {
 		return nil, err
 	}
@@ -671,7 +756,7 @@ func VerifyNektarGrothClaimVerdictTx(
 	if err != nil {
 		return nil, err
 	}
-	expectedLock, err := EncodeNektarGrothClaimLockingScript(NektarGrothClaimParams{
+	expectedLock, err := EncodeNektarGrothClaimLockingScriptForNetwork(network, NektarGrothClaimParams{
 		StatementHash: poseidon2.FrToBigInt(stmtHash),
 		HWrappedLo:    poseidon2.FrToBigInt(hwLo),
 		HWrappedHi:    poseidon2.FrToBigInt(hwHi),

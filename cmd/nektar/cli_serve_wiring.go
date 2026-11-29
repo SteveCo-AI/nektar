@@ -97,6 +97,10 @@ func initEmbeddedHub(ctx context.Context, rt *runtimeBundle, opts serveOptions) 
 		Fees:                 feeSched,
 		FeeCollector:         hub.NewPortFeeCollector(rt.mem.Chain()),
 		UpstreamSpines:       upstreamSpines,
+		ZKTLSWitnessPubHex:   rt.mem.Chain().IdentityPubHex(),
+		ZKTLSSignDigest: func(digest []byte) ([]byte, error) {
+			return rt.mem.Chain().SignDigest(context.Background(), digest)
+		},
 	})
 	if err != nil {
 		return nil, nil, nil, err

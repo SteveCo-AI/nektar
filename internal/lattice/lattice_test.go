@@ -140,15 +140,26 @@ func TestCLKANoUpwardOrLateralTraversal(t *testing.T) {
 	// 5. ECDH-sealed clearance provisioning to agent keypair!
 	agentKey, _ := ec.NewPrivateKey()
 	otherKey, _ := ec.NewPrivateKey()
-	sealedClr, err := SealClearanceForRecipient(hex.EncodeToString(agentKey.PubKey().Compressed()), clr)
+	agentPub := hex.EncodeToString(agentKey.PubKey().Compressed())
+	otherPub := hex.EncodeToString(otherKey.PubKey().Compressed())
+	ecdhFor := func(priv *ec.PrivateKey) func(*ec.PublicKey) ([]byte, error) {
+		return func(eph *ec.PublicKey) ([]byte, error) {
+			sh, dErr := priv.DeriveSharedSecret(eph)
+			if dErr != nil {
+				return nil, dErr
+			}
+			return sh.Compressed(), nil
+		}
+	}
+	sealedClr, err := SealClearanceForRecipient(agentPub, clr)
 	if err != nil {
 		t.Fatalf("SealClearanceForRecipient: %v", err)
 	}
-	openedClr, err := OpenSealedClearance(agentKey, "vault", 1, sealedClr)
+	openedClr, err := OpenSealedClearance(agentPub, ecdhFor(agentKey), "vault", 1, sealedClr)
 	if err != nil || openedClr.LevelKeyHex != clr.LevelKeyHex {
 		t.Fatalf("OpenSealedClearance mismatch: %+v err=%v", openedClr, err)
 	}
-	if _, err := OpenSealedClearance(otherKey, "vault", 1, sealedClr); err == nil {
+	if _, err := OpenSealedClearance(otherPub, ecdhFor(otherKey), "vault", 1, sealedClr); err == nil {
 		t.Fatal("wrong recipient key opened ECDH-sealed clearance!")
 	}
 	ptCheck, err := OpenWithClearance(envL0General, openedClr, manifest)

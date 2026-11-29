@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
-	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/lightwebinc/bbox/boxrec"
 	bboxmod "github.com/lightwebinc/bbox/module"
@@ -85,6 +84,8 @@ type Config struct {
 	UpstreamSubmitter    func(ctx context.Context, spineURL string, beef []byte, topics []string) error
 	EgressAuthSigner     func(action, aud string, cursor int64, domainsCSV string) (pub, ts, nonce, sig string, err error)
 	OnEgressTopup        func(ctx context.Context, spineURL string, minTopupSats uint64) error
+	ZKTLSWitnessPubHex   string
+	ZKTLSSignDigest      func(digest []byte) ([]byte, error)
 }
 
 // Node is a durable, self-contained Go overlay hub serving BRC-22 /submit, BRC-24 /lookup,
@@ -154,7 +155,8 @@ type Node struct {
 	sseCloseOnce         sync.Once
 	wg                   sync.WaitGroup
 	zktlsMu              sync.Mutex
-	zktlsKey             *ec.PrivateKey
+	zktlsPubHex          string
+	zktlsSigner          func(digest []byte) ([]byte, error)
 	allowTestLoopback    bool
 }
 
@@ -220,6 +222,8 @@ func NewNode(cfg Config) (*Node, error) {
 		upstreamSem:          make(chan struct{}, 64),
 		egressAuthSigner:     cfg.EgressAuthSigner,
 		onEgressTopup:        cfg.OnEgressTopup,
+		zktlsPubHex:          strings.ToLower(strings.TrimSpace(cfg.ZKTLSWitnessPubHex)),
+		zktlsSigner:          cfg.ZKTLSSignDigest,
 		fedStarted:           make(map[string]bool),
 		httpClient:           core.SafeHTTPClientForNetwork(net, 20*time.Second),
 		sseClient:            core.SafeHTTPClientForNetwork(net, 0),

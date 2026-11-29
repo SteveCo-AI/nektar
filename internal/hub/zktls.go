@@ -3,13 +3,13 @@ package hub
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	dsecp "github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/gorilla/websocket"
 
 	"github.com/kryptokrates/nektar/internal/core"
@@ -48,23 +48,29 @@ func (n *Node) SetAllowLoopbackZKTLSForTest(allow bool) {
 	n.zktlsMu.Unlock()
 }
 
-func (n *Node) ensureZKTLSKey() (*ec.PrivateKey, string, error) {
+func (n *Node) ensureZKTLSSigner() (string, func([]byte) ([]byte, error), error) {
 	n.zktlsMu.Lock()
 	defer n.zktlsMu.Unlock()
-	if n.zktlsKey != nil {
-		return n.zktlsKey, hex.EncodeToString(n.zktlsKey.PubKey().Compressed()), nil
+	if n.zktlsPubHex != "" && n.zktlsSigner != nil {
+		return n.zktlsPubHex, n.zktlsSigner, nil
 	}
-	k, err := ec.NewPrivateKey()
-	if err != nil {
-		return nil, "", fmt.Errorf("hub: generate zktls witness key: %w", err)
+	mac := hmac.New(sha256.New, n.prefixSecret)
+	mac.Write([]byte("nektar/hub/zktls-witness/v1"))
+	seed := mac.Sum(nil)
+	priv := dsecp.PrivKeyFromBytes(seed)
+	core.ZeroBytes(seed)
+	pubHex := hex.EncodeToString(priv.PubKey().SerializeCompressed())
+	signFn := func(digest []byte) ([]byte, error) {
+		return core.FastSignWithPriv(priv, digest)
 	}
-	n.zktlsKey = k
-	return k, hex.EncodeToString(k.PubKey().Compressed()), nil
+	n.zktlsPubHex = pubHex
+	n.zktlsSigner = signFn
+	return pubHex, signFn, nil
 }
 
 // ZKTLSWitnessPubHex returns the Hub's compressed secp256k1 pubkey used to sign blind zkTLS attestations.
 func (n *Node) ZKTLSWitnessPubHex() string {
-	_, pub, err := n.ensureZKTLSKey()
+	pub, _, err := n.ensureZKTLSSigner()
 	if err != nil {
 		return ""
 	}
@@ -72,7 +78,7 @@ func (n *Node) ZKTLSWitnessPubHex() string {
 }
 
 func (n *Node) handleZktlsPubkey(w http.ResponseWriter, _ *http.Request) {
-	_, pubHex, err := n.ensureZKTLSKey()
+	pubHex, _, err := n.ensureZKTLSSigner()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -87,30 +93,36 @@ func (n *Node) handleZktlsPubkey(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (n *Node) handleZktlsProxy(w http.ResponseWriter, r *http.Request) {
+func parseZKTLSTarget(r *http.Request, allowLoop bool) (string, int, int, string) {
 	targetHost := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("host")))
 	if targetHost == "" || strings.ContainsAny(targetHost, " /:\\@") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "missing or invalid ?host= query parameter"})
-		return
+		return "", 0, http.StatusBadRequest, "missing or invalid ?host= query parameter"
 	}
 	targetPort := 443
 	if pRaw := strings.TrimSpace(r.URL.Query().Get("port")); pRaw != "" {
 		p, err := strconv.Atoi(pRaw)
 		if err != nil || p <= 0 || p > 65535 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ?port= parameter"})
-			return
+			return "", 0, http.StatusBadRequest, "invalid ?port= parameter"
 		}
 		targetPort = p
 	}
+	if !allowLoop && targetPort != 443 {
+		return "", 0, http.StatusForbidden, "zkTLS witness proxy permits port 443 only"
+	}
+	return targetHost, targetPort, 0, ""
+}
+
+func (n *Node) handleZktlsProxy(w http.ResponseWriter, r *http.Request) {
 	n.zktlsMu.Lock()
 	allowLoop := n.allowTestLoopback
 	n.zktlsMu.Unlock()
-	if !allowLoop && targetPort != 443 {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "zkTLS witness proxy permits port 443 only"})
+
+	targetHost, targetPort, errCode, errMsg := parseZKTLSTarget(r, allowLoop)
+	if errCode != 0 {
+		writeJSON(w, errCode, map[string]string{"error": errMsg})
 		return
 	}
 
-	// Enforce BRC-105 metering BEFORE dialing any upstream host!
 	if price := n.fees.ZktlsWitnessSats; price > 0 {
 		out := n.verifyAndCollectFee(r.Context(), ActionZktlsWitness, targetHost, price, r.Header.Get("X-BSV-Payment"))
 		if out.HTTPStatus != http.StatusOK {
@@ -119,7 +131,6 @@ func (n *Node) handleZktlsProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// DNS-rebinding-safe SSRF dial guard: resolve & verify every IP before opening TCP connection.
 	dialCtx, dialCancel := context.WithTimeout(r.Context(), 8*time.Second)
 	upstream, err := dialSafeZKTLSUpstream(dialCtx, targetHost, targetPort, allowLoop)
 	dialCancel()
@@ -129,16 +140,21 @@ func (n *Node) handleZktlsProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer upstream.Close()
 
+	var sid [16]byte
+	if _, err := rand.Read(sid[:]); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "csprng failure"})
+		return
+	}
 	ws, err := zktlsWSUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer ws.Close()
 
-	var sid [16]byte
-	_, _ = rand.Read(sid[:])
-	sessionID := hex.EncodeToString(sid[:])
+	n.pumpZKTLSSession(ws, upstream, hex.EncodeToString(sid[:]), targetHost, targetPort)
+}
 
+func (n *Node) pumpZKTLSSession(ws *websocket.Conn, upstream net.Conn, sessionID, targetHost string, targetPort int) {
 	sessDeadline := time.Now().Add(zktlsMaxSessionDuration)
 	_ = upstream.SetDeadline(sessDeadline)
 	_ = ws.SetReadDeadline(sessDeadline)
@@ -147,7 +163,6 @@ func (n *Node) handleZktlsProxy(w http.ResponseWriter, r *http.Request) {
 	var totalBytes int64
 	var wsWriteMu sync.Mutex
 
-	// Pump server -> client (WebSocket binary frames) while blindly hashing TLS 1.3 response records.
 	serverDone := make(chan struct{})
 	go func() {
 		defer close(serverDone)
@@ -170,7 +185,6 @@ func (n *Node) handleZktlsProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// Pump client -> server (WebSocket binary frames). Text frame {"op":"finish"} ends forwarding & requests attestation.
 	for {
 		mt, data, rErr := ws.ReadMessage()
 		if rErr != nil {
@@ -213,7 +227,7 @@ func (n *Node) handleZktlsProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) signZKTLSAttestation(sessionID, targetHost string, targetPort int, obs *zktlsTranscriptObserver) (*core.ZKTLSWitnessAttestation, error) {
-	priv, pubHex, err := n.ensureZKTLSKey()
+	pubHex, signFn, err := n.ensureZKTLSSigner()
 	if err != nil {
 		return nil, err
 	}
@@ -241,11 +255,11 @@ func (n *Node) signZKTLSAttestation(sessionID, targetHost string, targetPort int
 	if err != nil {
 		return nil, err
 	}
-	sig, err := priv.Sign(digest)
+	sigDER, err := signFn(digest)
 	if err != nil {
 		return nil, err
 	}
-	att.SignatureDERHex = hex.EncodeToString(sig.Serialize())
+	att.SignatureDERHex = hex.EncodeToString(sigDER)
 	return &att, nil
 }
 
@@ -279,7 +293,6 @@ func isPrivateOrReservedIP(ip net.IP) bool {
 		return true
 	}
 	if v4 := ip.To4(); v4 != nil {
-		// Block 100.64.0.0/10 (CGNAT) and 169.254.0.0/16 (cloud metadata).
 		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
 			return true
 		}
@@ -290,8 +303,6 @@ func isPrivateOrReservedIP(ip net.IP) bool {
 	return false
 }
 
-// zktlsTranscriptObserver parses TLS 1.3 record framing blindly on the wire,
-// hashing application_data (0x17) ciphertext payloads without ever decrypting them.
 type zktlsTranscriptObserver struct {
 	mu          sync.Mutex
 	targetHost  string
@@ -331,7 +342,6 @@ func (o *zktlsTranscriptObserver) drainRecords(buf *bytes.Buffer, clientToServer
 		_, _ = io.ReadFull(buf, payload)
 
 		if recType == zktlsRecordHandshake && !clientToServer {
-			// Inspect cleartext ServerHello (handshake type 0x02) to record negotiated cipher suite.
 			if cs, ok := parseServerHelloCipherSuite(payload); ok {
 				o.cipherSuite = cs
 			}
@@ -359,9 +369,7 @@ func (o *zktlsTranscriptObserver) drainRecords(buf *bytes.Buffer, clientToServer
 	}
 }
 
-// parseServerHelloCipherSuite extracts the 2-byte TLS cipher suite from a cleartext ServerHello handshake message.
 func parseServerHelloCipherSuite(handshake []byte) (uint16, bool) {
-	// Handshake header: 1B msg_type (0x02) + 3B length + 2B legacy_version + 32B random = 38 bytes
 	if len(handshake) < 39 || handshake[0] != 0x02 {
 		return 0, false
 	}
@@ -372,6 +380,3 @@ func parseServerHelloCipherSuite(handshake []byte) (uint16, bool) {
 	}
 	return binary.BigEndian.Uint16(handshake[off : off+2]), true
 }
-
-// errZKTLSUnused guards against unused errors import if extended.
-var _ = errors.New

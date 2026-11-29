@@ -97,6 +97,10 @@ type OriginAttestation struct {
 	RespRecordSeq    uint64                    `json:"respRecordSeq"`
 	ReqBlockOffset   uint32                    `json:"reqBlockOffset"`
 	RespBlockOffset  uint32                    `json:"respBlockOffset"`
+	ReqNonceHex      string                    `json:"reqNonceHex"`
+	RespNonceHex     string                    `json:"respNonceHex"`
+	ReqRecordCipher  []byte                    `json:"reqRecordCipher"`
+	RespRecordCipher []byte                    `json:"respRecordCipher"`
 	CapsuleBindHex   string                    `json:"capsuleBindHex"`
 	ProofBytes       []byte                    `json:"proofBytes"`
 	PublicInputsHex  []string                  `json:"publicInputsHex"`

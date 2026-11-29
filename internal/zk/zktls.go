@@ -44,6 +44,123 @@ type AttestHTTPSOpts struct {
 	RedactSubstr   []string          // extra substrings to mask out of revealed response in ZK
 }
 
+type proxiedTLSCapture struct {
+	cs         uint16
+	rawResp    []byte
+	att        *core.ZKTLSWitnessAttestation
+	c2sRecords []capturedTLSRecord
+	s2cRecords []capturedTLSRecord
+	reqKey     []byte
+	reqIV      []byte
+	respKey    []byte
+	respIV     []byte
+}
+
+func (p *proxiedTLSCapture) zeroKeys() {
+	core.ZeroBytes(p.reqKey)
+	core.ZeroBytes(p.reqIV)
+	core.ZeroBytes(p.respKey)
+	core.ZeroBytes(p.respIV)
+}
+
+func executeProxiedTLS13Fetch(ctx context.Context, opts AttestHTTPSOpts, u *url.URL, port int) (*proxiedTLSCapture, error) {
+	wsURL, err := buildHubProxyWSURL(opts.HubURL, u.Hostname(), port)
+	if err != nil {
+		return nil, err
+	}
+	reqHdr := http.Header{}
+	if strings.TrimSpace(opts.PaymentHeader) != "" {
+		reqHdr.Set("X-BSV-Payment", opts.PaymentHeader)
+	}
+	wsConn, resp, err := websocket.DefaultDialer.DialContext(ctx, wsURL, reqHdr)
+	if resp != nil && resp.Body != nil {
+		defer resp.Body.Close()
+	}
+	if err != nil {
+		if resp != nil {
+			return nil, fmt.Errorf("zktls: hub proxy rejected HTTP %d: %w", resp.StatusCode, err)
+		}
+		return nil, fmt.Errorf("zktls: dial hub proxy: %w", err)
+	}
+	defer wsConn.Close()
+
+	proxyConn := newRecordingWSConn(wsConn)
+	var keyLogBuf bytes.Buffer
+	var keyLogMu sync.Mutex
+	tlsCfg := &tls.Config{
+		ServerName:   u.Hostname(),
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+		KeyLogWriter: &lockedBufferWriter{mu: &keyLogMu, buf: &keyLogBuf},
+	}
+	if opts.TLSConfig != nil {
+		tlsCfg.RootCAs = opts.TLSConfig.RootCAs
+		tlsCfg.InsecureSkipVerify = opts.TLSConfig.InsecureSkipVerify //nolint:gosec // test CA opt-in only
+	}
+	tlsConn := tls.Client(proxyConn, tlsCfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return nil, fmt.Errorf("zktls: tls 1.3 handshake via hub failed: %w", err)
+	}
+	cs := tlsConn.ConnectionState().CipherSuite
+	if cs != tls.TLS_CHACHA20_POLY1305_SHA256 && cs != tls.TLS_AES_128_GCM_SHA256 {
+		return nil, fmt.Errorf("zktls: unsupported negotiated TLS 1.3 cipher suite 0x%04x", cs)
+	}
+	rawResp, err := sendAndReadHTTPSGet(tlsConn, u, opts.Headers)
+	if err != nil {
+		return nil, err
+	}
+	att, err := proxyConn.finishAndReadAttestation()
+	if err != nil {
+		return nil, fmt.Errorf("zktls: read hub witness attestation: %w", err)
+	}
+	if err := core.VerifyZKTLSWitnessAttestation(*att); err != nil {
+		return nil, fmt.Errorf("zktls: hub witness attestation invalid: %w", err)
+	}
+	keyLogMu.Lock()
+	secrets := parseTLS13KeyLog(keyLogBuf.String())
+	core.ZeroBytes(keyLogBuf.Bytes())
+	keyLogMu.Unlock()
+	clientSecret := secrets["CLIENT_TRAFFIC_SECRET_0"]
+	serverSecret := secrets["SERVER_TRAFFIC_SECRET_0"]
+	defer core.ZeroBytes(clientSecret)
+	defer core.ZeroBytes(serverSecret)
+	if len(clientSecret) != 32 || len(serverSecret) != 32 {
+		return nil, errors.New("zktls: missing TLS 1.3 SHA-256 application traffic secrets")
+	}
+	keyLen := 32
+	if cs == tls.TLS_AES_128_GCM_SHA256 {
+		keyLen = 16
+	}
+	reqKey, reqIV := deriveTLS13TrafficKeyIV(clientSecret, keyLen)
+	respKey, respIV := deriveTLS13TrafficKeyIV(serverSecret, keyLen)
+	return &proxiedTLSCapture{
+		cs: cs, rawResp: rawResp, att: att,
+		c2sRecords: proxyConn.c2sRecords, s2cRecords: proxyConn.s2cRecords,
+		reqKey: reqKey, reqIV: reqIV, respKey: respKey, respIV: respIV,
+	}, nil
+}
+
+func sendAndReadHTTPSGet(tlsConn *tls.Conn, u *url.URL, headers map[string]string) ([]byte, error) {
+	var reqBuilder strings.Builder
+	fmt.Fprintf(&reqBuilder, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: nektar-zktls/1\r\n", u.RequestURI(), u.Host)
+	for k, v := range headers {
+		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Connection") {
+			continue
+		}
+		fmt.Fprintf(&reqBuilder, "%s: %s\r\n", k, v)
+	}
+	reqBuilder.WriteString("\r\n")
+	if _, err := io.WriteString(tlsConn, reqBuilder.String()); err != nil {
+		return nil, fmt.Errorf("zktls: write https request: %w", err)
+	}
+	rawResp, err := io.ReadAll(io.LimitReader(tlsConn, 1<<20))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("zktls: read https response: %w", err)
+	}
+	_ = tlsConn.Close()
+	return rawResp, nil
+}
+
 // AttestHTTPSOrigin executes an HTTPS GET through a blind-witness LightBSV Hub (/v1/zktls/proxy),
 // derives TLS 1.3 application traffic keys strictly in local RAM via KeyLogWriter + RFC 8446 HKDF-Expand-Label,
 // redacts private headers in ZK, and emits a self-verifying core.OriginAttestation containing a Gear 1 BN254 PLONK proof.
@@ -61,119 +178,22 @@ func (e *Engine) AttestHTTPSOrigin(ctx context.Context, opts AttestHTTPSOpts) (*
 		port = pv
 	}
 
-	wsURL, err := buildHubProxyWSURL(opts.HubURL, u.Hostname(), port)
+	capTLS, err := executeProxiedTLS13Fetch(ctx, opts, u, port)
 	if err != nil {
 		return nil, nil, err
 	}
-	reqHdr := http.Header{}
-	if strings.TrimSpace(opts.PaymentHeader) != "" {
-		reqHdr.Set("X-BSV-Payment", opts.PaymentHeader)
-	}
-	wsConn, resp, err := websocket.DefaultDialer.DialContext(ctx, wsURL, reqHdr)
-	if resp != nil && resp.Body != nil {
-		defer resp.Body.Close()
-	}
-	if err != nil {
-		if resp != nil {
-			return nil, nil, fmt.Errorf("zktls: hub proxy rejected HTTP %d: %w", resp.StatusCode, err)
-		}
-		return nil, nil, fmt.Errorf("zktls: dial hub proxy: %w", err)
-	}
-	defer wsConn.Close()
+	defer capTLS.zeroKeys()
+	cs, att := capTLS.cs, capTLS.att
 
-	// Wrap WebSocket binary stream as a net.Conn that captures raw TLS 1.3 0x17 application_data ciphertexts.
-	proxyConn := newRecordingWSConn(wsConn)
-
-	// Capture TLS 1.3 traffic secrets strictly in memory via standard NSS SSLKEYLOG format.
-	var keyLogBuf bytes.Buffer
-	var keyLogMu sync.Mutex
-	keyLogWriter := &lockedBufferWriter{mu: &keyLogMu, buf: &keyLogBuf}
-
-	tlsCfg := &tls.Config{
-		ServerName:   u.Hostname(),
-		MinVersion:   tls.VersionTLS13,
-		MaxVersion:   tls.VersionTLS13,
-		KeyLogWriter: keyLogWriter,
-	}
-	if opts.TLSConfig != nil {
-		tlsCfg.RootCAs = opts.TLSConfig.RootCAs
-		tlsCfg.InsecureSkipVerify = opts.TLSConfig.InsecureSkipVerify //nolint:gosec // test CA opt-in only
-	}
-
-	tlsConn := tls.Client(proxyConn, tlsCfg)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return nil, nil, fmt.Errorf("zktls: tls 1.3 handshake via hub failed: %w", err)
-	}
-	cs := tlsConn.ConnectionState().CipherSuite
-	if cs != tls.TLS_CHACHA20_POLY1305_SHA256 && cs != tls.TLS_AES_128_GCM_SHA256 {
-		return nil, nil, fmt.Errorf("zktls: unsupported negotiated TLS 1.3 cipher suite 0x%04x", cs)
-	}
-
-	// Send HTTP/1.1 request over the proxied TLS 1.3 tunnel (Connection: close so server finishes cleanly).
-	reqPath := u.RequestURI()
-	var reqBuilder strings.Builder
-	fmt.Fprintf(&reqBuilder, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: nektar-zktls/1\r\n", reqPath, u.Host)
-	for k, v := range opts.Headers {
-		if strings.EqualFold(k, "Host") || strings.EqualFold(k, "Connection") {
-			continue
-		}
-		fmt.Fprintf(&reqBuilder, "%s: %s\r\n", k, v)
-	}
-	reqBuilder.WriteString("\r\n")
-	if _, err := io.WriteString(tlsConn, reqBuilder.String()); err != nil {
-		return nil, nil, fmt.Errorf("zktls: write https request: %w", err)
-	}
-	rawResp, err := io.ReadAll(io.LimitReader(tlsConn, 1<<20))
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, nil, fmt.Errorf("zktls: read https response: %w", err)
-	}
-	_ = tlsConn.Close()
-
-	// Request signed blind witness attestation from Hub.
-	att, err := proxyConn.finishAndReadAttestation()
-	if err != nil {
-		return nil, nil, fmt.Errorf("zktls: read hub witness attestation: %w", err)
-	}
-	if err := core.VerifyZKTLSWitnessAttestation(*att); err != nil {
-		return nil, nil, fmt.Errorf("zktls: hub witness attestation invalid: %w", err)
-	}
-
-	// Parse TLS 1.3 application traffic secrets from in-memory KeyLog and zero buffer immediately after deriving keys.
-	keyLogMu.Lock()
-	secrets := parseTLS13KeyLog(keyLogBuf.String())
-	core.ZeroBytes(keyLogBuf.Bytes())
-	keyLogMu.Unlock()
-
-	clientSecret := secrets["CLIENT_TRAFFIC_SECRET_0"]
-	serverSecret := secrets["SERVER_TRAFFIC_SECRET_0"]
-	defer core.ZeroBytes(clientSecret)
-	defer core.ZeroBytes(serverSecret)
-	if len(clientSecret) != 32 || len(serverSecret) != 32 {
-		return nil, nil, errors.New("zktls: missing TLS 1.3 SHA-256 application traffic secrets")
-	}
-
-	keyLen := 32
-	if cs == tls.TLS_AES_128_GCM_SHA256 {
-		keyLen = 16
-	}
-	reqKey, reqIV := deriveTLS13TrafficKeyIV(clientSecret, keyLen)
-	respKey, respIV := deriveTLS13TrafficKeyIV(serverSecret, keyLen)
-	defer core.ZeroBytes(reqKey)
-	defer core.ZeroBytes(reqIV)
-	defer core.ZeroBytes(respKey)
-	defer core.ZeroBytes(respIV)
-
-	// Locate the exact captured client request & server response 0x17 records matching Hub's signed SHA-256 commitments.
-	reqRec, reqPlain, err := findDecryptedRecord(proxyConn.c2sRecords, att.ReqRecords, cs, reqKey, reqIV, "GET ")
+	reqRec, reqPlain, err := findDecryptedRecord(capTLS.c2sRecords, att.ReqRecords, cs, capTLS.reqKey, capTLS.reqIV, "GET ")
 	if err != nil {
 		return nil, nil, fmt.Errorf("zktls: match request record: %w", err)
 	}
-	respRec, respPlain, err := findDecryptedRecord(proxyConn.s2cRecords, att.RespRecords, cs, respKey, respIV, "HTTP/1.")
+	respRec, respPlain, err := findDecryptedRecord(capTLS.s2cRecords, att.RespRecords, cs, capTLS.respKey, capTLS.respIV, "HTTP/1.")
 	if err != nil {
 		return nil, nil, fmt.Errorf("zktls: match response record: %w", err)
 	}
 
-	// Select aligned 64B request window (block 0) and 128B response window covering the body (or start of response).
 	reqBlockOffset := uint32(0)
 	respBlockOffset := selectResponseBlockOffset(respPlain, cs)
 
@@ -185,74 +205,23 @@ func (e *Engine) AttestHTTPSOrigin(ctx context.Context, opts AttestHTTPSOpts) (*
 	reqPlainWin := slicePadded(reqPlain, int(reqBlockOffset)*blockStride(cs), circuits.ZKTLSReqBytes)
 	respPlainWin := slicePadded(respPlain, int(respBlockOffset)*blockStride(cs), circuits.ZKTLSRespBytes)
 
-	// Build boolean redaction masks (mask out Authorization/Cookie headers in request, and any caller redact substrings).
 	reqMask := buildRedactionMask(reqPlainWin, collectSecretValues(opts.Headers))
 	respMask := buildRedactionMask(respPlainWin, opts.RedactSubstr)
 	reqRedacted := applyMask(reqPlainWin, reqMask)
 	respRedacted := applyMask(respPlainWin, respMask)
 
-	reqNonce := computeTLS13RecordNonce(reqIV, reqRec.trafficSeq)
-	respNonce := computeTLS13RecordNonce(respIV, respRec.trafficSeq)
-	baseCounter := uint32(1)
-	if cs == tls.TLS_AES_128_GCM_SHA256 {
-		baseCounter = 2 // NIST SP 800-38D: counter 1 is GHASH tag mask, encryption starts at counter 2
-	}
-	reqCounter := baseCounter + reqBlockOffset
-	respCounter := baseCounter + respBlockOffset
+	reqNonce := computeTLS13RecordNonce(capTLS.reqIV, reqRec.trafficSeq)
+	respNonce := computeTLS13RecordNonce(capTLS.respIV, respRec.trafficSeq)
+	reqCounter := baseCounterForSuite(cs) + reqBlockOffset
+	respCounter := baseCounterForSuite(cs) + respBlockOffset
 
-	capsuleBind := poseidon2.HashTagToFr("nektar:zktls:bind:" + strings.TrimSpace(opts.CapsuleBindHex))
-	cipherCommit := circuits.ComputeZKTLSCipherCommit(reqNonce, reqCounter, reqCipherSlice, respNonce, respCounter, respCipherSlice)
-	reqCommit := circuits.ComputeZKTLSRevealedCommit(reqRedacted, reqMask)
-	respCommit := circuits.ComputeZKTLSRevealedCommit(respRedacted, respMask)
-	transcriptBind := circuits.ComputeZKTLSTranscriptBind(cipherCommit, reqCommit, respCommit, capsuleBind)
-
-	var (
-		circuitID string
-		env       *ProofEnvelope
-	)
-	if cs == tls.TLS_CHACHA20_POLY1305_SHA256 {
-		circuitID = CircuitZKTLSOrigin
-		assign := &circuits.ZKTLSOriginCircuit{
-			CipherCommit:       cipherCommit,
-			RevealedReqCommit:  reqCommit,
-			RevealedRespCommit: respCommit,
-			CapsuleBindHash:    capsuleBind,
-			TranscriptBind:     transcriptBind,
-			ReqCounter:         uints.NewU32(reqCounter),
-			RespCounter:        uints.NewU32(respCounter),
-		}
-		copyU8Arr(assign.ReqKey[:], reqKey)
-		copyU8Arr(assign.ReqNonce[:], reqNonce[:])
-		copyU8Arr(assign.ReqCipher[:], reqCipherSlice[:])
-		copyMaskVars(assign.ReqMask[:], reqMask)
-		copyU8Arr(assign.RespKey[:], respKey)
-		copyU8Arr(assign.RespNonce[:], respNonce[:])
-		copyU8Arr(assign.RespCipher[:], respCipherSlice[:])
-		copyMaskVars(assign.RespMask[:], respMask)
-		env, err = e.ProvePLONK(ctx, circuitID, assign)
-	} else {
-		circuitID = CircuitZKTLSAES128Origin
-		assign := &circuits.ZKTLSAES128OriginCircuit{
-			CipherCommit:       cipherCommit,
-			RevealedReqCommit:  reqCommit,
-			RevealedRespCommit: respCommit,
-			CapsuleBindHash:    capsuleBind,
-			TranscriptBind:     transcriptBind,
-			ReqCounter:         uints.NewU32(reqCounter),
-			RespCounter:        uints.NewU32(respCounter),
-		}
-		copyU8Arr(assign.ReqKey[:], reqKey)
-		copyU8Arr(assign.ReqNonce[:], reqNonce[:])
-		copyU8Arr(assign.ReqCipher[:], reqCipherSlice[:])
-		copyMaskVars(assign.ReqMask[:], reqMask)
-		copyU8Arr(assign.RespKey[:], respKey)
-		copyU8Arr(assign.RespNonce[:], respNonce[:])
-		copyU8Arr(assign.RespCipher[:], respCipherSlice[:])
-		copyMaskVars(assign.RespMask[:], respMask)
-		env, err = e.ProvePLONK(ctx, circuitID, assign)
-	}
+	circuitID, env, err := e.proveZKTLSWindow(ctx, zktlsProveSpec{
+		cs: cs, capsuleBindHex: opts.CapsuleBindHex,
+		reqKey: capTLS.reqKey, reqNonce: reqNonce, reqCounter: reqCounter, reqCipher: reqCipherSlice, reqRedacted: reqRedacted, reqMask: reqMask,
+		respKey: capTLS.respKey, respNonce: respNonce, respCounter: respCounter, respCipher: respCipherSlice, respRedacted: respRedacted, respMask: respMask,
+	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("zktls: prove %s: %w", circuitID, err)
+		return nil, nil, err
 	}
 
 	origin := &core.OriginAttestation{
@@ -266,19 +235,138 @@ func (e *Engine) AttestHTTPSOrigin(ctx context.Context, opts AttestHTTPSOpts) (*
 		RespRecordSeq:    respRec.wireSeq,
 		ReqBlockOffset:   reqBlockOffset,
 		RespBlockOffset:  respBlockOffset,
+		ReqNonceHex:      hex.EncodeToString(reqNonce[:]),
+		RespNonceHex:     hex.EncodeToString(respNonce[:]),
+		ReqRecordCipher:  append([]byte(nil), reqRec.ciphertext...),
+		RespRecordCipher: append([]byte(nil), respRec.ciphertext...),
 		CapsuleBindHex:   strings.TrimSpace(opts.CapsuleBindHex),
 		ProofBytes:       env.ProofBytes,
 		PublicInputsHex:  env.PublicInputsHex,
 		Witnesses:        []core.ZKTLSWitnessAttestation{*att},
 		TruthNote:        core.FormatOriginTruthNote(u.Hostname(), att.TimestampUnix, []string{att.HubPubHex}),
 	}
-	return origin, rawResp, nil
+	return origin, capTLS.rawResp, nil
+}
+
+func baseCounterForSuite(cs uint16) uint32 {
+	if cs == tls.TLS_AES_128_GCM_SHA256 {
+		return 2
+	}
+	return 1
+}
+
+type zktlsProveSpec struct {
+	cs             uint16
+	capsuleBindHex string
+	reqKey         []byte
+	reqNonce       [12]byte
+	reqCounter     uint32
+	reqCipher      [circuits.ZKTLSReqBytes]byte
+	reqRedacted    []byte
+	reqMask        []byte
+	respKey        []byte
+	respNonce      [12]byte
+	respCounter    uint32
+	respCipher     [circuits.ZKTLSRespBytes]byte
+	respRedacted   []byte
+	respMask       []byte
+}
+
+func (e *Engine) proveZKTLSWindow(ctx context.Context, sp zktlsProveSpec) (string, *ProofEnvelope, error) {
+	capsuleBind := poseidon2.HashTagToFr("nektar:zktls:bind:" + strings.TrimSpace(sp.capsuleBindHex))
+	cipherCommit := circuits.ComputeZKTLSCipherCommit(sp.reqNonce, sp.reqCounter, sp.reqCipher, sp.respNonce, sp.respCounter, sp.respCipher)
+	reqCommit := circuits.ComputeZKTLSRevealedCommit(sp.reqRedacted, sp.reqMask)
+	respCommit := circuits.ComputeZKTLSRevealedCommit(sp.respRedacted, sp.respMask)
+	transcriptBind := circuits.ComputeZKTLSTranscriptBind(cipherCommit, reqCommit, respCommit, capsuleBind)
+
+	if sp.cs == tls.TLS_CHACHA20_POLY1305_SHA256 {
+		assign := &circuits.ZKTLSOriginCircuit{
+			CipherCommit: cipherCommit, RevealedReqCommit: reqCommit, RevealedRespCommit: respCommit,
+			CapsuleBindHash: capsuleBind, TranscriptBind: transcriptBind,
+			ReqCounter: uints.NewU32(sp.reqCounter), RespCounter: uints.NewU32(sp.respCounter),
+		}
+		copyU8Arr(assign.ReqKey[:], sp.reqKey)
+		copyU8Arr(assign.ReqNonce[:], sp.reqNonce[:])
+		copyU8Arr(assign.ReqCipher[:], sp.reqCipher[:])
+		copyMaskVars(assign.ReqMask[:], sp.reqMask)
+		copyU8Arr(assign.RespKey[:], sp.respKey)
+		copyU8Arr(assign.RespNonce[:], sp.respNonce[:])
+		copyU8Arr(assign.RespCipher[:], sp.respCipher[:])
+		copyMaskVars(assign.RespMask[:], sp.respMask)
+		env, err := e.ProvePLONK(ctx, CircuitZKTLSOrigin, assign)
+		if err != nil {
+			return "", nil, fmt.Errorf("zktls: prove %s: %w", CircuitZKTLSOrigin, err)
+		}
+		return CircuitZKTLSOrigin, env, nil
+	}
+	assign := &circuits.ZKTLSAES128OriginCircuit{
+		CipherCommit: cipherCommit, RevealedReqCommit: reqCommit, RevealedRespCommit: respCommit,
+		CapsuleBindHash: capsuleBind, TranscriptBind: transcriptBind,
+		ReqCounter: uints.NewU32(sp.reqCounter), RespCounter: uints.NewU32(sp.respCounter),
+	}
+	copyU8Arr(assign.ReqKey[:], sp.reqKey)
+	copyU8Arr(assign.ReqNonce[:], sp.reqNonce[:])
+	copyU8Arr(assign.ReqCipher[:], sp.reqCipher[:])
+	copyMaskVars(assign.ReqMask[:], sp.reqMask)
+	copyU8Arr(assign.RespKey[:], sp.respKey)
+	copyU8Arr(assign.RespNonce[:], sp.respNonce[:])
+	copyU8Arr(assign.RespCipher[:], sp.respCipher[:])
+	copyMaskVars(assign.RespMask[:], sp.respMask)
+	env, err := e.ProvePLONK(ctx, CircuitZKTLSAES128Origin, assign)
+	if err != nil {
+		return "", nil, fmt.Errorf("zktls: prove %s: %w", CircuitZKTLSAES128Origin, err)
+	}
+	return CircuitZKTLSAES128Origin, env, nil
+}
+
+func hasWitnessedRecordSHA(recs []core.TLSRecordCommitment, wantSHA string, wantLen int) bool {
+	for _, r := range recs {
+		if r.ByteLen == wantLen && strings.EqualFold(r.CiphertextSHA256, wantSHA) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyRevealedRequestHost(revealedReq, targetHost string) error {
+	if !strings.HasPrefix(revealedReq, "GET ") {
+		return errors.New("zktls: revealedRequest must begin with GET request line")
+	}
+	wantHost := strings.ToLower(strings.TrimSpace(targetHost))
+	if wantHost == "" {
+		return errors.New("zktls: missing targetHost")
+	}
+	lowerReq := strings.ToLower(revealedReq)
+	idx := strings.Index(lowerReq, "\r\nhost:")
+	if idx < 0 {
+		return nil
+	}
+	val := strings.TrimLeft(lowerReq[idx+7:], " \t")
+	hasLineEnd := strings.ContainsAny(val, "\r\n")
+	if cut := strings.IndexAny(val, "\r\n:"); cut >= 0 {
+		val = val[:cut]
+	}
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return nil
+	}
+	if hasLineEnd || strings.Contains(lowerReq[idx+7:], ":") {
+		if val != wantHost {
+			return fmt.Errorf("zktls: revealedRequest Host %q mismatches targetHost %q", val, wantHost)
+		}
+		return nil
+	}
+	if !strings.HasPrefix(wantHost, val) {
+		return fmt.Errorf("zktls: revealedRequest Host prefix %q mismatches targetHost %q", val, wantHost)
+	}
+	return nil
 }
 
 // VerifyOriginAttestation verifies a seller's zkTLS OriginAttestation completely offline before BRC-29 payment:
-//  1. Verifies >= minWitnesses distinct LightBSV Hub blind-witness ECDSA signatures over matching targetHost.
-//  2. Verifies RevealedRequest contains TargetHost and matches the proof's public RevealedReqCommit/RevealedRespCommit.
-//  3. Verifies CapsuleBindHex matches TranscriptBind (anti-replay) and runs BN254 PLONK verification.
+//  1. Verifies >= minWitnesses distinct LightBSV Hub blind-witness ECDSA signatures over matching targetHost
+//     AND verifies that ReqRecordCipher / RespRecordCipher match every Hub witness's signed SHA-256 commitments.
+//  2. Verifies CipherCommit (pubElems[0]) matches the Hub-witnessed ciphertext slices + nonces + counters.
+//  3. Verifies RevealedRequest Host header + RevealedReqCommit/RevealedRespCommit/CapsuleBindHash/TranscriptBind + BN254 PLONK proof.
 func (e *Engine) VerifyOriginAttestation(ctx context.Context, att *core.OriginAttestation, minWitnesses int) error {
 	if att == nil || att.Version != 1 {
 		return errors.New("zktls: nil or invalid origin attestation")
@@ -292,6 +380,17 @@ func (e *Engine) VerifyOriginAttestation(ctx context.Context, att *core.OriginAt
 	if len(att.Witnesses) < minWitnesses {
 		return fmt.Errorf("zktls: insufficient hub witnesses (%d < %d)", len(att.Witnesses), minWitnesses)
 	}
+	if len(att.ReqRecordCipher) == 0 || len(att.RespRecordCipher) == 0 {
+		return errors.New("zktls: missing witnessed TLS record ciphertexts")
+	}
+	if err := verifyRevealedRequestHost(att.RevealedRequest, att.TargetHost); err != nil {
+		return err
+	}
+	reqSum := sha256.Sum256(att.ReqRecordCipher)
+	respSum := sha256.Sum256(att.RespRecordCipher)
+	reqSHA := hex.EncodeToString(reqSum[:])
+	respSHA := hex.EncodeToString(respSum[:])
+
 	seenHubs := make(map[string]bool, len(att.Witnesses))
 	for i, w := range att.Witnesses {
 		if err := core.VerifyZKTLSWitnessAttestation(w); err != nil {
@@ -299,6 +398,12 @@ func (e *Engine) VerifyOriginAttestation(ctx context.Context, att *core.OriginAt
 		}
 		if !strings.EqualFold(w.TargetHost, att.TargetHost) {
 			return fmt.Errorf("zktls: witness[%d] targetHost %q mismatches attestation %q", i, w.TargetHost, att.TargetHost)
+		}
+		if !hasWitnessedRecordSHA(w.ReqRecords, reqSHA, len(att.ReqRecordCipher)) {
+			return fmt.Errorf("zktls: witness[%d] did not witness reqRecordCipher SHA-256", i)
+		}
+		if !hasWitnessedRecordSHA(w.RespRecords, respSHA, len(att.RespRecordCipher)) {
+			return fmt.Errorf("zktls: witness[%d] did not witness respRecordCipher SHA-256", i)
 		}
 		hubKey := strings.ToLower(strings.TrimSpace(w.HubPubHex))
 		if seenHubs[hubKey] {
@@ -313,7 +418,33 @@ func (e *Engine) VerifyOriginAttestation(ctx context.Context, att *core.OriginAt
 	if err != nil {
 		return err
 	}
-	// Verify anti-replay CapsuleBindHash + TranscriptBind against public inputs.
+	reqNonceRaw, err := hex.DecodeString(strings.TrimSpace(att.ReqNonceHex))
+	if err != nil || len(reqNonceRaw) != 12 {
+		return errors.New("zktls: invalid 12-byte reqNonceHex")
+	}
+	respNonceRaw, err := hex.DecodeString(strings.TrimSpace(att.RespNonceHex))
+	if err != nil || len(respNonceRaw) != 12 {
+		return errors.New("zktls: invalid 12-byte respNonceHex")
+	}
+	var reqNonce, respNonce [12]byte
+	copy(reqNonce[:], reqNonceRaw)
+	copy(respNonce[:], respNonceRaw)
+
+	cs := uint16(tls.TLS_CHACHA20_POLY1305_SHA256)
+	if att.CircuitID == CircuitZKTLSAES128Origin {
+		cs = tls.TLS_AES_128_GCM_SHA256
+	}
+	var reqCipherSlice [circuits.ZKTLSReqBytes]byte
+	copy(reqCipherSlice[:], slicePadded(att.ReqRecordCipher, int(att.ReqBlockOffset)*blockStride(cs), circuits.ZKTLSReqBytes))
+	var respCipherSlice [circuits.ZKTLSRespBytes]byte
+	copy(respCipherSlice[:], slicePadded(att.RespRecordCipher, int(att.RespBlockOffset)*blockStride(cs), circuits.ZKTLSRespBytes))
+	wantCipher := circuits.ComputeZKTLSCipherCommit(
+		reqNonce, baseCounterForSuite(cs)+att.ReqBlockOffset, reqCipherSlice,
+		respNonce, baseCounterForSuite(cs)+att.RespBlockOffset, respCipherSlice,
+	)
+	if !pubElems[0].Equal(&wantCipher) {
+		return errors.New("zktls: cipherCommit public input mismatches Hub-witnessed TLS ciphertext")
+	}
 	wantBind := poseidon2.HashTagToFr("nektar:zktls:bind:" + strings.TrimSpace(att.CapsuleBindHex))
 	if !pubElems[3].Equal(&wantBind) {
 		return errors.New("zktls: capsuleBindHex mismatches proof public input (replay rejected)")
@@ -322,7 +453,6 @@ func (e *Engine) VerifyOriginAttestation(ctx context.Context, att *core.OriginAt
 	if !pubElems[4].Equal(&wantTranscript) {
 		return errors.New("zktls: transcriptBind public input mismatch")
 	}
-	// Verify RevealedResponse is bound to the exact RevealedRespCommit inside the PLONK proof.
 	respWin := slicePadded([]byte(att.RevealedResponse), 0, circuits.ZKTLSRespBytes)
 	respMask := make([]byte, circuits.ZKTLSRespBytes)
 	for i, b := range respWin {
@@ -330,7 +460,6 @@ func (e *Engine) VerifyOriginAttestation(ctx context.Context, att *core.OriginAt
 			respMask[i] = 1
 		}
 	}
-	// Verify RevealedRequest commitment as well (exact match when unmasked bytes match).
 	reqWin := slicePadded([]byte(att.RevealedRequest), 0, circuits.ZKTLSReqBytes)
 	reqMask := make([]byte, circuits.ZKTLSReqBytes)
 	for i, b := range reqWin {

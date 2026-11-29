@@ -67,7 +67,6 @@ var allowedPrivateKeyPkgs = map[string]bool{
 	"wallet":    true,
 	"bstack":    true,
 	"contracts": true,
-	"lattice":   true,
 	"nmu":       true,
 }
 
@@ -148,9 +147,6 @@ func TestArchLayerBoundaries(t *testing.T) {
 
 func TestArchKeyCustodyBoundary(t *testing.T) {
 	walkProdGoFiles(t, []string{"internal", "cmd"}, func(relPath string, f *ast.File) {
-		if relPath == "internal/reasoning/grounding.go" {
-			return
-		}
 		if pkg := internalPkgName(relPath); allowedPrivateKeyPkgs[pkg] {
 			return
 		}

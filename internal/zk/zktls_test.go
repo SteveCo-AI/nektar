@@ -207,4 +207,9 @@ func TestZKTLSAES128CircuitConstraintsAndLiveTLS13HubProxyEndToEnd(t *testing.T)
 	tamperedBind := *att
 	tamperedBind.CapsuleBindHex = "different-capsule-replay"
 	require.Error(t, eng.VerifyOriginAttestation(context.Background(), &tamperedBind, 1))
+
+	tamperedCipher := *att
+	tamperedCipher.RespRecordCipher = append([]byte(nil), att.RespRecordCipher...)
+	tamperedCipher.RespRecordCipher[0] ^= 0xff
+	require.Error(t, eng.VerifyOriginAttestation(context.Background(), &tamperedCipher, 1))
 }

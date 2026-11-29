@@ -533,14 +533,14 @@ func SealClearanceForRecipient(recipientPubHex string, clr *Clearance) (json.Raw
 	return bstack.SealBboxBody(recipientPubHex, aad, raw)
 }
 
-// OpenSealedClearance decrypts a Clearance bundle addressed to recipientKey.
-func OpenSealedClearance(recipientKey *ec.PrivateKey, shard string, epoch uint64, sealed json.RawMessage) (*Clearance, error) {
-	if recipientKey == nil {
-		return nil, errors.New("lattice: nil recipient key")
+// OpenSealedClearance decrypts a Clearance bundle addressed to recipientPubHex via a wallet-bound ECDH callback.
+func OpenSealedClearance(recipientPubHex string, ecdhFn func(ephPub *ec.PublicKey) ([]byte, error), shard string, epoch uint64, sealed json.RawMessage) (*Clearance, error) {
+	recPub := strings.ToLower(strings.TrimSpace(recipientPubHex))
+	if recPub == "" || ecdhFn == nil {
+		return nil, errors.New("lattice: recipient pubkey and ECDH callback are required")
 	}
-	recPub := hex.EncodeToString(recipientKey.PubKey().Compressed())
 	aad := core.Concat([]byte("nektar:lattice:clearance:v1"), core.Field([]byte(shard)), core.U64LE(epoch), core.Field([]byte(recPub)))
-	pt, err := bstack.OpenBboxBody(recipientKey, aad, sealed)
+	pt, err := bstack.OpenBboxBodyWithSigner(recPub, ecdhFn, aad, sealed)
 	if err != nil {
 		return nil, err
 	}

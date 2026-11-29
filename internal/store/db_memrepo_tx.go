@@ -202,32 +202,7 @@ func (rt *RepoTx) CompareAndSwapMemBranch(r MemBranchRow, expectedHead string) e
 }
 
 func (rt *RepoTx) SaveBatchAnchorStrict(anchor BatchAnchor) error {
-	var existingID, existingRoot, existingTx string
-	var existingSettled, existingBeefLen int
-	err := rt.tx.QueryRowContext(context.Background(), `SELECT shard_id, root_hex, txid, settled, length(beef) FROM anchors WHERE shard = ? AND n = ?`, anchor.Shard, anchor.N).
-		Scan(&existingID, &existingRoot, &existingTx, &existingSettled, &existingBeefLen)
-	if err == nil {
-		if existingID != anchor.ShardID || existingRoot != anchor.RootHex || existingTx != anchor.TxID {
-			return fmt.Errorf("store: conflicting local anchor already exists for %s#%d", anchor.Shard, anchor.N)
-		}
-		if len(anchor.Beef) > 0 && ((existingSettled == 0 && anchor.Settled) || existingBeefLen == 0) {
-			_, uErr := rt.tx.ExecContext(context.Background(), `UPDATE anchors SET beef = ?, settled = ?, block_height = ? WHERE shard = ? AND n = ?`,
-				anchor.Beef, boolToInt(anchor.Settled || existingSettled != 0), anchor.BlockHeight, anchor.Shard, anchor.N,
-			)
-			return uErr
-		}
-		return nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	_, err = rt.tx.ExecContext(context.Background(), `
-		INSERT INTO anchors (shard, shard_id, n, size, root_hex, chained_hex, state_hash, mmr_root, txid, beef, settled, block_height, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		anchor.Shard, anchor.ShardID, anchor.N, anchor.Size, anchor.RootHex, anchor.ChainedHex,
-		anchor.StateHash, anchor.MmrRoot, anchor.TxID, anchor.Beef, boolToInt(anchor.Settled), anchor.BlockHeight, anchor.CreatedAt,
-	)
-	return err
+	return saveBatchAnchorStrictExec(rt.tx, anchor)
 }
 
 // UpsertMemBranch saves or updates a branch ref (preserving existing GenesisPub/GenesisShardID if omitted).

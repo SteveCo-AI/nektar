@@ -73,8 +73,8 @@ func TestStoreNMUStorageAndMultiModeSellListing(t *testing.T) {
 	if err != nil || meta == nil || meta.Grade != "A" || meta.UnitCount != 5 || meta.SubjectVersion != "go-1.27.4" {
 		t.Fatalf("GetFragmentNMUMeta mismatch: %+v err=%v", meta, err)
 	}
-	if err := db.ForgetFragment("market-ops", rec.Seq); err != nil {
-		t.Fatalf("ForgetFragment: %v", err)
+	if err := db.RunRepoTx(func(rtx *RepoTx) error { return rtx.ForgetFragmentRow("market-ops", rec.Seq) }); err != nil {
+		t.Fatalf("ForgetFragmentRow: %v", err)
 	}
 	shredded, err := db.GetFragmentNMUMeta("market-ops", rec.Seq)
 	if err != nil || shredded != nil {

@@ -101,9 +101,14 @@ func TestKnowledgeEdgesCRUDAndForgetShredding(t *testing.T) {
 		t.Fatalf("ListKnowledgeEdges = %+v err=%v", edges, err)
 	}
 
-	// ForgetFragment MUST atomically shred knowledge_edges AND companion graph sidecar blob!
-	if err := db.ForgetFragment("ops", frag.Seq); err != nil {
-		t.Fatalf("ForgetFragment: %v", err)
+	// ForgetFragmentRow + ReplaceMemObjectBody MUST atomically shred knowledge_edges AND companion graph sidecar blob!
+	if err := db.RunRepoTx(func(rtx *RepoTx) error {
+		if err := rtx.ForgetFragmentRow("ops", frag.Seq); err != nil {
+			return err
+		}
+		return rtx.ReplaceMemObjectBody("sidecar-hash-1", []byte(`{"forgotten":true,"redacted":true}`))
+	}); err != nil {
+		t.Fatalf("ForgetFragmentRow: %v", err)
 	}
 	after, err := db.ListKnowledgeEdges(KnowledgeEdgeFilter{Shard: "ops", IncludeInactive: true})
 	if err != nil || len(after) != 0 {

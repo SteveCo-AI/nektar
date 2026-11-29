@@ -484,28 +484,6 @@ func (c *WorkflowClient) GetAnchorCadenceStatus(_ context.Context, shard string)
 	return c.eng.GetAnchorCadenceStatusLocal(shard) //nolint:contextcheck // external non-ctx dependency
 }
 
-func (c *WorkflowClient) EpistemicTransition(ctx context.Context, shard string, in EpistemicTransitionInput) (*EpistemicTransitionResult, error) {
-	if c == nil || c.eng == nil {
-		return nil, errors.New("workflows: engine unavailable")
-	}
-	return c.eng.ExecuteEpistemicTransition(ctx, shard, in)
-}
-
-func (c *WorkflowClient) EpistemicAnchor(ctx context.Context, shard string) (*EpistemicShardState, error) {
-	if c == nil || c.eng == nil {
-		return nil, errors.New("workflows: engine unavailable")
-	}
-	return c.eng.ExecuteEpistemicAnchor(ctx, shard)
-}
-
-func (c *WorkflowClient) EpistemicState(_ context.Context, shard string) (*EpistemicShardState, error) {
-	if c == nil || c.eng == nil {
-		return nil, errors.New("workflows: engine unavailable")
-	}
-	st := c.eng.loadEpistemicStateFromDB(shard) //nolint:contextcheck // external non-ctx dependency
-	return &st, nil
-}
-
 func (c *WorkflowClient) TriggerSleepCycle(ctx context.Context, in SleepCycleInput) (*SleepCycleState, error) {
 	if c == nil || c.eng == nil {
 		return nil, errors.New("workflows: engine unavailable")

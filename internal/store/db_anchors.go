@@ -8,21 +8,22 @@ import (
 	"fmt"
 )
 
-// SaveBatchAnchorStrict inserts a batch anchor only if no conflicting local anchor exists at (shard, n).
-func (d *DB) SaveBatchAnchorStrict(anchor BatchAnchor) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+type sqlExecQueryer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func saveBatchAnchorStrictExec(eq sqlExecQueryer, anchor BatchAnchor) error {
 	var existingID, existingRoot, existingTx string
 	var existingSettled, existingBeefLen int
-	err := d.sql.QueryRowContext(context.Background(), `SELECT shard_id, root_hex, txid, settled, length(beef) FROM anchors WHERE shard = ? AND n = ?`, anchor.Shard, anchor.N).
+	err := eq.QueryRowContext(context.Background(), `SELECT shard_id, root_hex, txid, settled, length(beef) FROM anchors WHERE shard = ? AND n = ?`, anchor.Shard, anchor.N).
 		Scan(&existingID, &existingRoot, &existingTx, &existingSettled, &existingBeefLen)
 	if err == nil {
 		if existingID != anchor.ShardID || existingRoot != anchor.RootHex || existingTx != anchor.TxID {
 			return fmt.Errorf("store: conflicting local anchor already exists for %s#%d", anchor.Shard, anchor.N)
 		}
-		// Upgrade unsettled or proofless local anchor when incoming anchor carries verified mined BUMP/BEEF (D3/D6).
 		if len(anchor.Beef) > 0 && ((existingSettled == 0 && anchor.Settled) || existingBeefLen == 0) {
-			_, uErr := d.sql.ExecContext(context.Background(), `UPDATE anchors SET beef = ?, settled = ?, block_height = ? WHERE shard = ? AND n = ?`,
+			_, uErr := eq.ExecContext(context.Background(), `UPDATE anchors SET beef = ?, settled = ?, block_height = ? WHERE shard = ? AND n = ?`,
 				anchor.Beef, boolToInt(anchor.Settled || existingSettled != 0), anchor.BlockHeight, anchor.Shard, anchor.N,
 			)
 			return uErr
@@ -32,13 +33,20 @@ func (d *DB) SaveBatchAnchorStrict(anchor BatchAnchor) error {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	_, err = d.sql.ExecContext(context.Background(), `
+	_, err = eq.ExecContext(context.Background(), `
 		INSERT INTO anchors (shard, shard_id, n, size, root_hex, chained_hex, state_hash, mmr_root, zk_root, batch_meta_json, txid, beef, settled, block_height, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		anchor.Shard, anchor.ShardID, anchor.N, anchor.Size, anchor.RootHex, anchor.ChainedHex,
 		anchor.StateHash, anchor.MmrRoot, anchor.ZKRoot, anchor.BatchMetaJSON, anchor.TxID, anchor.Beef, boolToInt(anchor.Settled), anchor.BlockHeight, anchor.CreatedAt,
 	)
 	return err
+}
+
+// SaveBatchAnchorStrict inserts a batch anchor only if no conflicting local anchor exists at (shard, n).
+func (d *DB) SaveBatchAnchorStrict(anchor BatchAnchor) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return saveBatchAnchorStrictExec(d.sql, anchor)
 }
 
 // SavePendingAnchor persists an in-flight anchor batch or rotation BEFORE broadcast.

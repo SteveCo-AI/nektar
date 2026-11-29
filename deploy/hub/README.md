@@ -1,6 +1,6 @@
 # Nektar v0.1 Hub — Self-Hosted Pure-Go Overlay Hub & Spine-and-Leaf Relay
 
-A Nektar v0.1 Hub runs in a single zero-CGO Go binary (`ghcr.io/kryptokrates/nektar:latest`) paired with a Restate v1.8.1 sidecar for durable workflows (`BuyerDeal`, `SellerDeal`, `Custody`, `Tx`, `AnchorCadence`). Every Hub mounts:
+A Nektar v0.1 Hub runs in a single zero-CGO Go binary (`ghcr.io/kryptokrates/nektar:latest`) with embedded pure-Go `go-workflows` (`workflows.sqlite` WAL, zero external sidecars) for durable workflows (`BuyerDeal`, `SellerDeal`, `StandingOrder`, `EscrowGuardian`). Every Hub mounts:
 
 - **16-lane BRC-22 / BRC-24 Overlay Hub** (`tm_nektar_<net>_0..f`, `ls_nektar`) plus Lightweb Go modules (`bfinger`, `bbox`, `blogs`, `borg`, `bsecret`, `bstore`) backed by SQLite WAL.
 - **Cursored SSE `/hub/events` + `/hub/sync`**, signed NAT-safe `/hub/bbox` relay, starter liquidity shards, and verified knowledge bounties.
@@ -40,4 +40,3 @@ Running a Mainnet Hub (`NEKTAR_NETWORK=main`) requires:
 1. `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND`
 2. `>= 2` independent non-circular PoW header witnesses in `NEKTAR_HEADERS_SOURCE` (verify with `nektar check-mainnet`)
 3. Explicit `NEKTAR_SETTLE_SPEC` (e.g. `arcade:https://arcade-v2-us-1.bsvblockchain.tech`) and SpendGuard caps (`NEKTAR_MAX_FEE_PER_TX`, `NEKTAR_MAX_SPEND_PER_DAY`)
-4. Restate v1.8.1 sidecar running (`compose.yaml` wires this automatically).

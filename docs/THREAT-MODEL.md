@@ -138,12 +138,11 @@ A purchased patch is untrusted code even when its record verifies. The patch eva
 - **Chain data and status providers**: transaction broadcasters, header services, and transaction/proof APIs can fail, censor, or present stale views. A 200/202 response or a status event is not mined confirmation.
   - Main/testnet runtime uses a configured Chaintracks header source with WoC fallback; regtest uses its configured node/tracker. Inclusion is checked relative to those accepted headers. This does not independently establish that the source supplied the latest best-work chain, and fallback is not an independent multi-source agreement check.
   - Header-source authenticity, freshness, chain selection, consensus assumptions, and finality policy are part of the trust boundary. A Merkle path alone does not remove those assumptions.
-- **ZK implementation trust (ADR-020)**: the membership and derivation STARKs have no trusted setup, and they are proven over the same double-SHA-256 structures that are anchored, so there is no tree-equality gap any more. Residual risks:
-  - a bug in the RISC Zero 3.0.3 prover or verifier;
-  - a wrong pinned program id. They are rebuilt reproducibly, and `reproduce` checks both against committed real receipts.
-- **ZK derivation premises are private context by default**: a §14 attestation proves the path is well-formed under rules committed in the anchored DAG; context (EDB) premises are uncommitted. When full binding is required, premises must be committed DAG fact nodes — the guest supports both modes.
-- **Prover sees the witness**: proving runs locally (Docker). Outsourcing proving would hand the leaf and path to the prover.
-- **Proof size and latency**: about 224 KB and 35–50 s to prove on CPU; DoS via expensive verification is bounded by a max receipt size and cheap pre-checks.
+- **ZK implementation & setup trust (`internal/zk`, pure-Go `consensys/gnark` BN254 + Poseidon2)**:
+  - Gear 1 PLONK uses a Universal KZG SRS (`internal/zk/srs.go`); Gear 2 L1 Groth16 (`OnChainVerdict` compiled into `NektarGrothClaim`) requires a finalized `>= 3`-contributor Phase-2 MPC ceremony (`nektar zk ceremony`) on mainnet (dev VK is refused fail-closed on mainnet).
+  - Residual risks: bugs in `gnark` circuit constraints or verifier code (mitigated by adversarial constraint-mutation negative tests in `internal/zk` and BSV Chronicle VM execution tests in `internal/contracts`).
+- **Prover sees the witness**: proving runs locally in-process in pure Go (`CGO_ENABLED=0`). Outsourcing proving would expose private witnesses to the remote prover.
+- **Anti-replay nullifiers**: ZK receipts and challenges are persisted in SQLite (`internal/store/db_zk.go`) so consumed nullifiers survive restarts.
 - **Clearance authority honesty** is assumed (trust is by configuration).
 - **Challenge TTL**: a nonce can be reused by the same caller within 5 minutes on the same instance. ZK transcripts are single-use.
 - **Security-state persistence**: challenges, used ZK transcripts, issued ZK membership queries and revocations persist through `securityStore` (`FileSecurityStore`, atomic replace) and survive a restart (TC-73). Without a configured store they are in-memory, as in the demo server.

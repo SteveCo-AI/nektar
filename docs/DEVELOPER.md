@@ -1,59 +1,41 @@
 # Developer guide (DOC-002)
 
-> [!WARNING]
-> **Historical v0.1-TS documentation**: Parts of this document still reference the pre-Go TypeScript/pnpm monorepo (`packages/*`, `pnpm`). For the current pure-Go 1.27 single-binary architecture and commands, see [AGENTS.md](../AGENTS.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [OPERATIONS.md](OPERATIONS.md), and [ENVIRONMENT.md](ENVIRONMENT.md).
+Pure-Go 1.27 single-binary (`CGO_ENABLED=0`) developer reference for Nektar v0.1. See also [AGENTS.md](../AGENTS.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [OPERATIONS.md](OPERATIONS.md), and [ENVIRONMENT.md](ENVIRONMENT.md).
 
 ## Hard rules
 
-1. **Never hand-write Bitcoin Script.** Custom locking logic is a Rúnar contract in `packages/contracts/src/*.runar.ts`. SDK P2PKH is used only for fee funding.
-2. **Use the file tools for every file read and edit**, never `sed`/`cat` or `node -e` rewrites. The shell is for running builds, tests and programs only.
-3. **Short timeouts.** Each unit test ≤10 s; the offline e2e ≤60 s; the regtest e2e ~2 min. A long wait means a bug.
-4. **Errors are never swallowed in tests.** Negative tests assert the specific reason.
-5. **Production and tests use the same code path.** No `as any` reach-ins: add a public accessor instead.
-6. **Every new cryptographic structure** needs vectors, negative tests and an entry in `PROOFS.md`.
-7. **Every import is declared** (`pnpm check:deps`). New dependency versions must be ≥7 days old and pinned.
+1. **Never hand-write Bitcoin Script.** Custom locking logic is a Rúnar covenant in `contracts/src/*.runar.go`, compiled into `contracts/artifacts/*.json` and embedded via `internal/contracts/artifacts/*.json`.
+2. **Short timeouts.** Keep unit tests fast and deterministic; use in-memory SQLite and `memory` chain network for unit/integration suites.
+3. **Errors are never swallowed in tests.** Negative tests assert specific error reasons.
+4. **Production and tests use the same code path.** No mock-only bypasses of SPV, Cedar, Mangle, or SpendGuard invariants.
+5. **Every new cryptographic structure** needs negative tests and an entry in [PROOFS.md](PROOFS.md) and [CLAIMS.md](CLAIMS.md).
+6. **Keep Go dependencies tidy.** Run `go mod tidy -diff`, `go vet ./...`, `golangci-lint run ./...`, and `go test -race ./...`.
 
 ## Package map
 
-| Package     | Responsibility                                                                                                                                                                                                                                                          |
-| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `core`      | canonical serialization, domain tags, double-SHA-256 Merkle, R' chaining, anchor codec                                                                                                                                                                                  |
-| `chain`     | Broadcaster/ChainTracker/Funder interfaces; `StackChain`/`StackFunder` test kit on the regtest stack (real script admission, real BUMPs); Teranode adapters                                                                                                             |
-| `log`       | append-only BatchLog, dedup by H(d‖p), signed inclusion promises, batch policy, stores                                                                                                                                                                                  |
-| `contracts` | Rúnar `NektarAnchor`, `NektarAutomaton` (+ measured `NektarAutomatonZk`), artifacts, byte-authenticated decoders                                                                                                                                                        |
-| `anchor`    | `AnchorChain` (one head UTXO per shard, retry and adoption, BEEF normalization), `NektarProvider`                                                                                                                                                                       |
-| `overlay`   | `tm_nektar` topic manager, `ls_nektar` lookup, GASP sync                                                                                                                                                                                                                |
-| `verify`    | proof bundles, `verifyFragment`                                                                                                                                                                                                                                         |
-| `crypto`    | per-fragment HKDF keys, AES-256-GCM, level keyspaces, shredding                                                                                                                                                                                                         |
-| `identity`  | bindings, challenges, rotation certs, SMT (TS ≡ Rust), custody, disclosure, ZK clearance                                                                                                                                                                                |
-| `zk`        | Wright §13 membership: L_ZKMem v2 codec, WASM STARK verifier (`stark/`), RISC Zero prover adapter, anchored verifier with issued single-use queryIds. Guest + host + WASM sources live in `tools/stark/` (`pnpm stark:image`, `pnpm stark:build`, `pnpm stark:vectors`) |
-| `datalog`   | L_pol parser, linter, stratified semi-naive engine with canonical provenance                                                                                                                                                                                            |
-| `graph`     | AORG, GraphAnchor, PolicyDAG (layers, conflicts, derivation proofs), instancing/delegation                                                                                                                                                                              |
-| `policy`    | Cedar authorize, canonical policy sets, receipts                                                                                                                                                                                                                        |
-| `automaton` | automaton definition, δ/F tables, `AutomatonChain`, light-mode trace verification                                                                                                                                                                                       |
-| `mcp`       | `NektarMemory` service, MCP tools, stdio server (`bin.js`), demo client                                                                                                                                                                                                 |
-| `reasoning` | grounding, model identity, receipts, citation index and correction loop, consensus time, audit bundles                                                                                                                                                                  |
-| `fuzz`      | seeded fuzzing of every decoder and verifier                                                                                                                                                                                                                            |
-| `e2e`       | offline and regtest e2e, the full-paper scenario, benchmarks                                                                                                                                                                                                            |
+| Package | Responsibility |
+| --- | --- |
+| `cmd/nektar` | Single static zero-CGO CLI (`up`, `stop`, `serve`, `mcp`, `hub`, `wallet`, `repo`, `remember`, `recall`, `anchor`, `verify`, `zk`, `buy`, `sell`, `import`, `want`, `peers`, `backup`, `doctor`, `status`, `dock`) |
+| `internal/core` | Canonical hashing (`DSHA256`, `Hash160`), double-SHA-256 Merkle trees, fragment/provenance binary framing, canonical JSON, SSRF-safe HTTP clients, `SpendGuard` |
+| `internal/store` | Pure-Go SQLite (`modernc.org/sqlite`, split writer/reader WAL pools) for fragments + FTS5, anchors, receipts, deals, obligations, ZK nullifiers, KV state |
+| `internal/wallet` | Embedded BRC-100 SQLite wallet engine, BRC-43/BRC-29 key derivation, UTXO basket/pool management, Desktop bridge (`:3321`), raw key custody boundary |
+| `internal/contracts` | Embedded Rúnar covenant artifacts (`NektarAnchor`, `DisclosureSale`, `NektarAgentVault`, `NektarCheckpointBond`, `NektarGrothClaim`, `ClaimVerdict`), locking script codec, offline SPV `VerifyFragment`, BRC-369 `keyed` paid disclosure, Gear 2 `BuyGated` atomic settlement |
+| `internal/zk` | Pure-Go `consensys/gnark` BN254 + Poseidon2 Two-Gear ZK engine: Gear 1 Universal-SRS PLONK (`BlindCapsuleSale*`, `AnchoredMembershipAndClearance`, `PrivateDerivation`) + Gear 2 5-input BN254 Groth16 (`OnChainVerdict` + Phase-2 MPC `ceremony`) |
+| `internal/chain` | Chain `Port` over embedded wallet or `wirewallet`, header verification, broadcast, `SpendGuard` reservation, mainnet confirmation gate |
+| `internal/bstack` | Canonical CBOR `nkt1` market wire, LightBSV `bbox`/`bstore`/`chirp` envelopes, `BorgGroup` + BRC-369 epoch key sealing |
+| `internal/discovery` | 3-tier LightBSV agent/hub discovery (`bfinger`, BRC-180 `/manifest.json`, `nektar://pub/...`), TOFU handle pinning, quorum withholding detection |
+| `internal/policy` | Native AWS Cedar (`cedar-go`) authorizer, Aho-Corasick + Gitleaks PII/secret scrubber, signed decision receipts |
+| `internal/reasoning` | Native Google Mangle (`mangle-go`) stratified Datalog, claim grounding, bi-temporal AORG, `nektarr1.*` receipts, §16 delegations |
+| `internal/memrepo` | Git-compatible content-addressed Memory Repo objects, `go-git/v5` projection/diff/blame/diff3 merge, `.nkt` capsule codec & offline SPV verifier |
+| `internal/memory` | Unified `NektarMemory` domain service (`Remember`, `Forget`, `AnchorShard`, `Recall`, `Prove`, `GroundedAnswer`, `VerifyReceipt`, Memory Repo CRUD) |
+| `internal/deals` & `internal/market` | Embedded pure-Go `cschleiden/go-workflows` SQLite WAL runtime (`workflows.sqlite`), deterministic offer ranking, operator spending policy, atomic BRC-29 + BRC-369 knowledge trades |
+| `internal/hub` | Embedded LightBSV Go Overlay Hub (`go-overlay-services`, `bfinger`, `bbox`, `blogs`, `borg`, `bsecret`, `bstore`, SSE `/events`, GASP sync) |
+| `internal/server` | Official `modelcontextprotocol/go-sdk` stdio + HTTP `/mcp`, REST API, A2A, L0 LLM proxy, BRC-105/402 paywall, embedded Svelte 5 dashboard |
 
-## How to…
+## Common commands
 
-- **Add a Rúnar contract method.** Declare state in `super()` order and keep "constants" as mutable state. Use distinct `const`s, never reassign a `let` from a private method. Every method must `addOutput` (a terminal method reads deploy-time state). Then run `pnpm --filter @nektar/contracts build`. Add tests that go through `stackWorld`/`stackChain` — the real node's script admission is the oracle.
-- **Add an MCP tool.** Add the schema to `TOOLS` and a case in `callTool` that calls a **public** `NektarMemory` method. Add a test in `mcp/test` and, where it adds I/O, a stdio test.
-- **Add a policy rule.** Write L_pol with an `@id`; run `lint()`; anchor the new DAG root and configure `anchoredPolicyRoot`; add a derivation test with `verifyDerivation`.
-- **Add an automaton.** Write the `AutomatonDef` (≤16 transitions, deterministic, F non-empty), then call `AutomatonChain.deploy`; steps are δ-checked on-chain.
-- **Add a topic manager or lookup service.** Follow `overlay/src/tm.ts`: decode with the byte-authenticated decoder and admit successors only.
-
-## CI and releases
-
-- `.github/workflows/ci.yml` runs on every push and PR. It builds, runs `check:deps`, all unit/contract/integration/fuzz tests, `reproduce` and the offline e2e, plus a Docker clean build with an in-image MCP session.
-- `.github/workflows/release.yml` pushes `ghcr.io/kryptokrates/nektar`: `edge` on master; `<version>` and `latest` on `v*` tags. Each push is smoke-tested.
-- These stay manual because they need local infrastructure: `NEKTAR_NETWORK=regtest pnpm e2e`, `pnpm e2e:mcp`, `pnpm formal`, `pnpm cedar:symcc`, `pnpm smt:vectors`, `pnpm curve:vectors`.
-- To release: bump versions, then `git tag v0.x.y && git push --tags`.
-
-## Test conventions
-
-- `node:test` + `node:assert/strict`. Each package has `test/*.test.ts`, compiled to `dist/test`.
-- Spend paths are exercised through `stackWorld`/`stackChain` — the real node evaluates every covenant script at broadcast.
-- Close every worker and handle (`shutdownZk()`, `knex.destroy()`); never `process.exit` in tests.
-- Fuzz with seeds: `NEKTAR_FUZZ_SEED`, `NEKTAR_FUZZ_N`.
+- **Build binary:** `go build -o nektar ./cmd/nektar`
+- **Vet & test:** `go vet ./... && go test -race ./...`
+- **Lint:** `golangci-lint run ./...`
+- **Recompile Rúnar covenants:** `cd contracts && go run ./cmd/compile`
+- **Rebuild embedded UI:** `cd ui && npm install && npm run build` (sync `ui/dist/` → `internal/server/ui_dist/`)

@@ -117,16 +117,15 @@
     <h2>Membership without exposure</h2>
 
     <p>
-      Sometimes the question is which batch holds an item, and the holder wants to prove membership without showing the item. The verifier issues a query nonce
-      bound to its id; the hash of tag, nonce and verifier id becomes a single-use queryId. The holder proves inside a RISC Zero STARK that the double-SHA-256
-      Merkle root of its leaf, index and path equals the anchored batch root. The journal — the public output of the proof — exposes only the root, the batch
-      size and the queryId. The leaf never leaves the holder.
+      Sometimes the question is which batch holds an item, and the holder wants to prove membership without showing the item. The verifier issues a single-use
+      challenge bound to its id. Using pure-Go <code>consensys/gnark</code> (BN254 + Poseidon2), the holder proves in a Gear 1 Universal-SRS PLONK circuit that
+      its leaf belongs to the anchored tree and satisfies the required BabyJubjub EdDSA clearance — or, for L1 consensus settlement, proves a 5-input BN254
+      Groth16 <code>OnChainVerdict</code> verified directly by BSV miners in <code>NektarGrothClaim</code>. The leaf never leaves the holder.
     </p>
 
     <p>
-      A STARK here means Fiat-Shamir over FRI: transparent, hash-based, no trusted setup. The receipt is about 224 KB and proving takes roughly 35 to 50 seconds
-      on a CPU; those are the costs paid for skipping a ceremony. Verification runs off-chain in WASM against a pinned program id, checks that the proven root
-      and size equal the SPV-verified anchor of the shard on the canonical chain, and burns the queryId so the same proof cannot be replayed.
+      Verification runs in milliseconds in pure Go with zero external sidecars, checks the proof against the SPV-verified anchor of the shard on the canonical
+      chain, and burns the nullifier in SQLite so the same proof cannot be replayed.
     </p>
 
     <h2>From memory to answer</h2>

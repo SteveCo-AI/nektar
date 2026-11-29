@@ -23,7 +23,7 @@ Runs the published zero-CGO single binary image `ghcr.io/kryptokrates/nektar:lat
 curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/agent/install.sh | bash
 ```
 
-Installs Docker if missing, generates `NEKTAR_HTTP_TOKEN` and `NEKTAR_OPERATOR_TOKEN` into `.env`, and starts `agent` + `restate` on `127.0.0.1:18420`.
+Installs Docker if missing, generates `NEKTAR_HTTP_TOKEN` and `NEKTAR_OPERATOR_TOKEN` into `.env`, and starts the single-binary `agent` container (with embedded `go-workflows`) on `127.0.0.1:18420`.
 
 Mainnet one-liner (real BSV — requires explicit `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND`; leaving `NEKTAR_HEADERS_SOURCE` unset automatically enables dual-witness non-circular PoW headers):
 

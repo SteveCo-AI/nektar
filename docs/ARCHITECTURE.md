@@ -170,19 +170,18 @@ flowchart LR
   verifier["verifier"] -- "inclusion / non-inclusion proof vs anchored root" --> smt
 ```
 
-## 8. ZK: membership and clearance over one query
+## 8. ZK: Two-Gear Pure-Go `consensys/gnark` BN254 + Poseidon2
 
 ```mermaid
 flowchart TB
-  q["verifier issues zkQuery {nonce, verifierId}"] --> qid["queryId = dsha256(tag‖nonce‖verifierId) — single use"]
-  subgraph holder["holder (secrets: leaf, index, path, level, opening)"]
-    mem["ZK-STARK (RISC Zero): dsha256-Merkle(leaf, index, path) = R_n<br/>journal = (R_n, size, queryId) — no trusted setup"]
-    clr["Bulletproof: level − required ≥ 0 on C = ℓG + rH<br/>(C signed by a trusted authority, bound to holder pk)"]
+  q["verifier issues challenge {nonce, verifierId}"] --> qid["single-use nullifier / domain-separated challenge"]
+  subgraph holder["holder (secrets: leaf, path, clearance credential, key k)"]
+    g1["Gear 1 PLONK (Universal KZG SRS):<br/>BlindCapsuleSaleCompact/Volumetric · AnchoredMembershipAndClearance · PrivateDerivation"]
+    g2["Gear 2 Groth16 (5 public inputs):<br/>OnChainVerdict verified directly in BSV Script via NektarGrothClaim"]
   end
-  qid --> mem & clr
-  mem --> v1["verifyMembershipAnchoredStark: pinned program · R_n/size = SPV-verified anchor of our shard · canonical chain · queryId issued + unused"]
-  clr --> v2["verifyClearance: trusted authority · holder = verified caller · transcript scope · single use"]
-  v1 & v2 --> comb["verifyCombined: same nonce, same queryId"]
+  qid --> g1 & g2
+  g1 --> v1["pure-Go gnark PLONK verifier · SPV-verified anchor · SQLite anti-replay nullifier"]
+  g2 --> v2["NektarGrothClaim.SettleValid -> ClaimVerdict.Authorize + DisclosureSale.BuyGated"]
 ```
 
 ## 9. Instance synchronisation — bstack carriers
@@ -368,45 +367,23 @@ flowchart LR
 | 017 | Automaton δ and F Merkle-committed in the Rúnar state; every method continues state                                                                                                                                                                                                                                                           |
 | 018 | One `@bsv/sdk` version across the dependency graph (pnpm overrides)                                                                                                                                                                                                                                                                           |
 | 019 | Verifier-issued challenges; clearance holder-bound and authority-pinned; the Cedar level comes only from a verified ZK proof                                                                                                                                                                                                                  |
-| 020 | ZK membership as Wright §13 specifies: **one** double-SHA-256 tree (the anchored R_n), proven with a transparent **ZK-STARK** (RISC Zero 3.0.3 succinct receipt; Fiat–Shamir, FRI, no trusted setup), verified off-chain (WASM) against the SPV-verified anchor with a pinned program ID and a verifier-issued single-use queryId. See below. |
+| 020 | Pure-Go Two-Gear ZK (`internal/zk`, `consensys/gnark` BN254 + Poseidon2): Gear 1 PLONK (Universal KZG SRS) for blind capsule sales, anchored membership + BabyJubjub EdDSA clearance, and private derivations; Gear 2 5-input BN254 Groth16 (`OnChainVerdict`) verified directly on BSV L1 via Rúnar `NektarGrothClaim` → `ClaimVerdict` → `DisclosureSale.BuyGated`. See [CLAIMS.md](CLAIMS.md) and [PROOFS.md](PROOFS.md). |
 | 021 | One repair substrate: every multi-host fan-out leg produces per-host repair rows via `trackFanout`/`queueRepairs` keyed on the journaled carrier — envelopes, artifacts, log batches, mined-log publishes and finger sub-records alike. See below.                                                                                            |
-| 022 | `@nektar/bstack` surface grouped by consumer: the wire contract a counterparty implements (envelopes, codecs, queries), the delivery plane that runs it (lanes, trees, hosts, journal), and the sandbox-host module — named exports, no star surface. See below.                                                                              |
-| 023 | The memory domain sits behind a package boundary (`@nektar/memory`): the layer chain and ops port interfaces live in the package; the concrete `*Ops` impls and composition stay in `mcp`. See below.                                                                                                                                         |
+| 022 | `internal/bstack` surface grouped by consumer: canonical CBOR `nkt1` wire codecs, native LightBSV `bbox`/`bstore`/`chirp` delivery, and `BorgGroup` + BRC-369 epoch key sealing. See below.                                                                                                                                                 |
+| 023 | The memory domain sits behind `internal/memory` (`NektarMemory`), with pure-Go SQLite persistence in `internal/store`, Rúnar covenants in `internal/contracts`, and HTTP/MCP/A2A transport in `internal/server`. See below.                                                                                                                 |
 
-### ADR-020 — hash-based STARK over the anchored SHA-256 tree
+### ADR-020 — Pure-Go Two-Gear BN254 + Poseidon2 ZK (`internal/zk`)
 
-**Context.** Wright §13 / App. C define π = ZKMerkleProve(h_j, R_n, P_j) over the tree anchored on-chain. H is "a collision-resistant hash, e.g., SHA-256". Proofs are non-interactive via Fiat–Shamir. Only "public parameters for H, ZKProve, ZKAccess" are needed, with no central authority. ADR-015 departed from this in two ways:
+**Context.** Earlier prototypes evaluated external STARK provers and Docker watcher sidecars, which added heavy external binaries, slow CPU proving, and no direct L1 settlement path. Nektar v0.1 replaces all external ZK sidecars with a single pure-Go (`CGO_ENABLED=0`) `consensys/gnark` BN254 + Poseidon2 engine (`internal/zk`):
 
-- a second (Poseidon) tree, whose equality with R_n was never proven;
-- a Groth16 trusted setup.
-
-**Options evaluated (measured or documented, Nov 2026).**
-
-| Option                                                                                                          | Finding                                                                                                                                                                                                                                                           |
-| --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| SP1 (Plonky3 STARK) — the BSV-stack choice (Rúnar ships an SP1 FRI verifier; BSVM verifies SP1 STARKs on-chain) | **Rejected:** Succinct's security model states "individual STARK proofs in SP1 do not currently satisfy the zero-knowledge property". Only the Groth16/PLONK wrapper is ZK, which reintroduces a trusted setup. A non-ZK proof would leak the leaf, breaking §13. |
-| RISC Zero succinct receipt                                                                                      | **Chosen:** documented as a zero-knowledge STARK (DEEP-ALI + FRI, trace noise added; "hides all program inputs"). Composite receipts leak the trace length, so only succinct receipts are accepted.                                                               |
-| Noir/UltraHonk                                                                                                  | Not chosen: universal setup (KZG), so not hash-only.                                                                                                                                                                                                              |
-| Bulletproofs over SHA-256                                                                                       | Transparent, but impractical prover cost at depth 16.                                                                                                                                                                                                             |
-
-**Measured on this machine** (CPU only, prover in Docker; spike `tools/stark/`):
-
-- **Program:** reproduces `core/merkle.ts` for all 561 leaf positions of sizes 1..33, and refuses index ≥ size, a short path, a broken odd self-pair and a foreign leaf at the odd position.
-- **Real Teranode anchor** `662e9ae9…7a77`:
-  - prove **34.9 s**, succinct receipt **224 KB**;
-  - WASM verify in native Node **37–83 ms**;
-  - the proven root equals the anchored R and the size equals the anchored size.
-- **WASM verifier rejects:** a tampered receipt, a swapped header root or queryId, and a foreign program ID.
-
-**On-chain verification:** not available for RISC Zero receipts in Rúnar, which only has an SP1 FRI verifier. Verification stays off-chain against the SPV-verified anchor, which §13 permits ("executable on-chain if necessary").
+- **Gear 1 (Off-Chain Universal PLONK):** Uses a Universal KZG SRS (`internal/zk/srs.go`) with zero per-circuit ceremony for `BlindCapsuleSaleCompact`, `BlindCapsuleSaleVolumetric`, `AnchoredMembershipAndClearance` (fixed-depth 20 `ZKTree` + BabyJubjub EdDSA clearance), and `PrivateDerivation`.
+- **Gear 2 (On-Chain L1 Consensus Groth16):** A frozen 5-public-input BN254 Groth16 circuit (`OnChainVerdict`) compiled into Rúnar `NektarGrothClaim.runar.go` via `AssertGroth16WitnessAssistedWithMSM()`. `SettleValid` verifies the Groth16 proof directly in Bitcoin Script and mints `ClaimVerdict`, which atomically co-spends with `DisclosureSale.BuyGated`. Mainnet deployment requires a finalized `>= 3`-contributor `nektar zk ceremony` VK (dev VK is refused fail-closed on mainnet).
 
 **Consequences:**
 
-- the Poseidon tree, the Groth16 circuits and ceremony, and the anchor's `poseidonRoot` are removed (NektarAnchor v3, fresh regtest chains);
-- the nullifier is replaced by a verifier-issued single-use queryId;
-- proofs are larger (224 KB vs 389 B, all off-chain);
-- proving is slower (≈35–50 s per proof on CPU);
-- trust moves from a ceremony to the RISC Zero implementation plus the pinned program ID.
+- Zero external prover sidecars, zero Docker requirement, and zero CGO.
+- Compact proofs verified in milliseconds in pure Go (Gear 1) or directly by BSV miners in Script (Gear 2).
+- Replay protection uses SQLite-backed nullifiers (`internal/store/db_zk.go`).
 
 ### ADR-021 — one repair substrate for every fan-out leg
 

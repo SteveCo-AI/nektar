@@ -86,7 +86,9 @@ func TestForgetSafeCapsuleAndSingleFragmentRefinesLineage(t *testing.T) {
 		Refines: []core.RefinementEdge{{
 			TargetShard: "research",
 			TargetSeq:   f2.Seq,
-			Relation:    "refines",
+			TargetHDP:   f2.HDP,
+			TargetLeaf:  f2.Leaf,
+			Kind:        core.RefinementRefines,
 		}},
 	})
 	if err != nil {

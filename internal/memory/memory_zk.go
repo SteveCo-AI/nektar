@@ -123,6 +123,7 @@ func (s *Service) buildBatchZKTree(ctx context.Context, unanchored []store.Fragm
 	leaves := make([]fr.Element, len(unanchored))
 	zkLeavesHex = make([]string, len(unanchored))
 	opts := openPlaintextOpts{
+		principal: ownerPrincipal(),
 		callerPub: s.port.IdentityPubHex(),
 	}
 	for i, f := range unanchored {

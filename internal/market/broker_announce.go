@@ -55,7 +55,7 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 			norm = append(norm, d)
 		}
 	}
-	norm = ExpandDomainsWithCorrelationsLocal(ctx, b.Matcher(), b.mem, norm, in.Description, b.ActiveNetworkTopics()) //nolint:contextcheck // external non-ctx dependency
+	norm = ExpandDomainsWithCorrelations(ctx, b.Matcher(), norm, in.Description, b.ActiveNetworkTopics()) //nolint:contextcheck // external non-ctx dependency
 	var dynJSON []byte
 	if in.DynamicPricing {
 		dp := DynamicPriceState{

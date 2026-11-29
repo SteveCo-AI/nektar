@@ -438,7 +438,7 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 		return nil, errors.New("market: no active hub hosts configured (join a hub first)")
 	}
 
-	wantDomains := ExpandDomainsWithCorrelationsLocal(ctx, b.Matcher(), b.mem, req.Domains, req.Question, b.ActiveNetworkTopics()) //nolint:contextcheck // external non-ctx dependency
+	wantDomains := ExpandDomainsWithCorrelations(ctx, b.Matcher(), req.Domains, req.Question, b.ActiveNetworkTopics()) //nolint:contextcheck // external non-ctx dependency
 	if len(wantDomains) > bstack.MaxDomains {
 		wantDomains = wantDomains[:bstack.MaxDomains]
 	}

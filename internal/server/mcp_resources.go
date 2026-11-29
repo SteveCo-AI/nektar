@@ -14,7 +14,7 @@ import (
 
 func registerMCPResourcesAndPrompts(srv *mcp.Server, tb *Toolbox) {
 	registerMCPStaticResources(srv, tb)
-	registerMCPRepoResourceTemplates(srv, tb)
+	registerMCPMemoryResourceTemplates(srv, tb)
 	registerMCPWorkflowPrompts(srv)
 }
 
@@ -25,7 +25,7 @@ func registerMCPStaticResources(srv *mcp.Server, tb *Toolbox) {
 		Description: "Seeded starter memory fragments and usage instructions.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		res, err := tb.ExecRecall(ctx, memory.RecallInput{Shard: "welcome", Limit: 20})
+		res, err := tb.ExecRecall(ctx, memory.RecallInput{Memory: "welcome", Limit: 20})
 		if err != nil {
 			return nil, err
 		}
@@ -33,9 +33,9 @@ func registerMCPStaticResources(srv *mcp.Server, tb *Toolbox) {
 	})
 
 	srv.AddResource(&mcp.Resource{
-		URI:         "nektar://repos",
-		Name:        "Nektar Memory Repos",
-		Description: "List of all Git-compatible, BSV UTXO-anchored Memory Repos with branch heads and anchor status.",
+		URI:         "nektar://memories",
+		Name:        "Nektar Memories",
+		Description: "List of all Git-compatible, BSV UTXO-anchored Memories with branch heads and anchor status.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		cc := CallerContextFor(ctx, policy.Principal{})
@@ -43,7 +43,7 @@ func registerMCPStaticResources(srv *mcp.Server, tb *Toolbox) {
 		if err != nil {
 			return nil, err
 		}
-		return jsonResourceResult(req.Params.URI, map[string]any{"repos": repos, "count": len(repos)}), nil
+		return jsonResourceResult(req.Params.URI, map[string]any{"memories": repos, "repos": repos, "count": len(repos)}), nil
 	})
 }
 
@@ -57,53 +57,53 @@ func jsonResourceResult(uri string, payload any) *mcp.ReadResourceResult {
 	}
 }
 
-func registerMCPRepoResourceTemplates(srv *mcp.Server, tb *Toolbox) {
+func registerMCPMemoryResourceTemplates(srv *mcp.Server, tb *Toolbox) {
 	srv.AddResourceTemplate(&mcp.ResourceTemplate{
-		URITemplate: "nektar://repo/{repo}/tree",
-		Name:        "Memory Repo File Tree",
-		Description: "Active file tree snapshot of a Memory Repo (default branch main).",
+		URITemplate: "nektar://memory/{memory}/tree",
+		Name:        "Memory File Tree",
+		Description: "Active file tree snapshot of a Memory (default branch main).",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		repo := extractRepoFromResourceURI(req.Params.URI, "/tree")
-		if repo == "" {
-			return nil, fmt.Errorf("invalid repo tree URI %q", req.Params.URI)
+		memName := extractMemoryFromResourceURI(req.Params.URI, "/tree")
+		if memName == "" {
+			return nil, fmt.Errorf("invalid memory tree URI %q", req.Params.URI)
 		}
 		cc := CallerContextFor(ctx, policy.Principal{})
-		c, tr, _, err := tb.mem.RepoTreeAuthorized(ctx, repo, memrepo.DefaultBranch, "", cc.Principal, cc.DisallowBorg)
+		c, tr, _, err := tb.mem.RepoTreeAuthorized(ctx, memName, memrepo.DefaultBranch, "", cc.Principal, cc.DisallowBorg)
 		if err != nil {
 			return nil, err
 		}
-		return jsonResourceResult(req.Params.URI, map[string]any{"repo": repo, "commit": c, "tree": tr}), nil
+		return jsonResourceResult(req.Params.URI, map[string]any{"memory": memName, "repo": memName, "commit": c, "tree": tr}), nil
 	})
 
 	srv.AddResourceTemplate(&mcp.ResourceTemplate{
-		URITemplate: "nektar://repo/{repo}/log",
-		Name:        "Memory Repo Commit Log",
-		Description: "Recent signed Git/Metanet commits and BSV UTXO anchors for a Memory Repo.",
+		URITemplate: "nektar://memory/{memory}/log",
+		Name:        "Memory Commit Log",
+		Description: "Recent signed Git/Metanet commits and BSV UTXO anchors for a Memory.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		repo := extractRepoFromResourceURI(req.Params.URI, "/log")
-		if repo == "" {
-			return nil, fmt.Errorf("invalid repo log URI %q", req.Params.URI)
+		memName := extractMemoryFromResourceURI(req.Params.URI, "/log")
+		if memName == "" {
+			return nil, fmt.Errorf("invalid memory log URI %q", req.Params.URI)
 		}
 		cc := CallerContextFor(ctx, policy.Principal{})
-		commits, err := tb.mem.RepoLogAuthorized(ctx, repo, "", 50, cc.Principal)
+		commits, err := tb.mem.RepoLogAuthorized(ctx, memName, "", 50, cc.Principal)
 		if err != nil {
 			return nil, err
 		}
-		return jsonResourceResult(req.Params.URI, map[string]any{"repo": repo, "commits": commits}), nil
+		return jsonResourceResult(req.Params.URI, map[string]any{"memory": memName, "repo": memName, "commits": commits}), nil
 	})
 
 	srv.AddResourceTemplate(&mcp.ResourceTemplate{
-		URITemplate: "nektar://repo/{repo}/file/{+path}",
-		Name:        "Memory Repo File Content",
-		Description: "Read a specific memory file at {path} inside Memory Repo {repo}.",
+		URITemplate: "nektar://memory/{memory}/file/{+path}",
+		Name:        "Memory File Content",
+		Description: "Read a specific memory file at {path} inside Memory {memory}.",
 	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		repo, relPath := extractRepoFileFromResourceURI(req.Params.URI)
-		if repo == "" || relPath == "" {
-			return nil, fmt.Errorf("invalid repo file URI %q", req.Params.URI)
+		memName, relPath := extractMemoryFileFromResourceURI(req.Params.URI)
+		if memName == "" || relPath == "" {
+			return nil, fmt.Errorf("invalid memory file URI %q", req.Params.URI)
 		}
-		res, err := tb.ExecRepo(ctx, RepoToolInput{Action: "read", Repo: repo, Path: relPath})
+		res, err := tb.ExecRepo(ctx, RepoToolInput{Action: "read", Memory: memName, Path: relPath})
 		if err != nil {
 			return nil, err
 		}
@@ -133,14 +133,14 @@ func registerMCPWorkflowPrompts(srv *mcp.Server) {
 		Description: "Recall verified memory and draft a strictly grounded answer with a checkable nektarr1.* receipt footer.",
 		Arguments: []*mcp.PromptArgument{
 			{Name: "question", Description: "Factual question to answer from verified memory", Required: true},
-			{Name: "repo", Description: "Optional Memory Repo name to scope recall", Required: false},
+			{Name: "memory", Description: "Optional Memory name to scope recall", Required: false},
 		},
 	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		q := req.Params.Arguments["question"]
-		repo := req.Params.Arguments["repo"]
-		scope := "across all readable repos"
-		if repo != "" {
-			scope = fmt.Sprintf("in repo %q", repo)
+		memName := firstNonEmpty(req.Params.Arguments["memory"], req.Params.Arguments["repo"])
+		scope := "across all readable memories"
+		if memName != "" {
+			scope = fmt.Sprintf("in memory %q", memName)
 		}
 		return &mcp.GetPromptResult{
 			Description: "Recall and produce a strictly grounded, receipt-backed answer",
@@ -155,14 +155,14 @@ func registerMCPWorkflowPrompts(srv *mcp.Server) {
 
 	srv.AddPrompt(&mcp.Prompt{
 		Name:        "fork_and_investigate",
-		Description: "Create an isolated reasoning branch in a Memory Repo, commit findings non-destructively, diff against main, and prepare a clean 3-way merge.",
+		Description: "Create an isolated reasoning branch in a Memory, commit findings non-destructively, diff against main, and prepare a clean 3-way merge.",
 		Arguments: []*mcp.PromptArgument{
-			{Name: "repo", Description: "Target Memory Repo name", Required: true},
-			{Name: "branch", Description: "New branch name (e.g. agent/research)", Required: true},
+			{Name: "memory", Description: "Target Memory name", Required: true},
+			{Name: "branch", Description: "New branch name (e.g. working/research)", Required: true},
 			{Name: "goal", Description: "Research or editing goal", Required: true},
 		},
 	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		repo := req.Params.Arguments["repo"]
+		memName := firstNonEmpty(req.Params.Arguments["memory"], req.Params.Arguments["repo"])
 		br := req.Params.Arguments["branch"]
 		goal := req.Params.Arguments["goal"]
 		return &mcp.GetPromptResult{
@@ -170,7 +170,7 @@ func registerMCPWorkflowPrompts(srv *mcp.Server) {
 			Messages: []*mcp.PromptMessage{{
 				Role: mcp.Role("user"),
 				Content: &mcp.TextContent{
-					Text: fmt.Sprintf("In Memory Repo %q:\n1. Call repo {action:\"branch\", repo:%q, branch:%q} to fork an isolated branch.\n2. Investigate %q and commit structured markdown notes via repo {action:\"commit\", repo:%q, branch:%q, path:\"notes/...\", text:..., message:...}.\n3. Call repo {action:\"diff\", repo:%q, from:\"main\", to:%q} to review exact line changes before proposing a 3-way merge.", repo, repo, br, goal, repo, br, repo, br),
+					Text: fmt.Sprintf("In Memory %q:\n1. Call memory {action:\"branch\", memory:%q, branch:%q} to create an isolated branch.\n2. Investigate %q and commit structured markdown notes via memory {action:\"commit\", memory:%q, branch:%q, path:\"notes/...\", text:..., message:...}.\n3. Call memory {action:\"diff\", memory:%q, from:\"main\", to:%q} to review exact line changes before proposing a 3-way merge.", memName, memName, br, goal, memName, br, memName, br),
 				},
 			}},
 		}, nil
@@ -178,47 +178,50 @@ func registerMCPWorkflowPrompts(srv *mcp.Server) {
 
 	srv.AddPrompt(&mcp.Prompt{
 		Name:        "audit_provenance",
-		Description: "Audit line-by-line authorship (blame), strict NektarAnchor UTXO spend lineage, and selective disclosure proofs for a Memory Repo.",
+		Description: "Audit line-by-line authorship (blame), strict NektarAnchor UTXO spend lineage, and selective disclosure proofs for a Memory.",
 		Arguments: []*mcp.PromptArgument{
-			{Name: "repo", Description: "Memory Repo name to audit", Required: true},
+			{Name: "memory", Description: "Memory name to audit", Required: true},
 			{Name: "path", Description: "Optional file path for line-by-line UTXO blame", Required: false},
 		},
 	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		repo := req.Params.Arguments["repo"]
+		memName := firstNonEmpty(req.Params.Arguments["memory"], req.Params.Arguments["repo"])
 		p := req.Params.Arguments["path"]
 		extra := ""
 		if p != "" {
-			extra = fmt.Sprintf("\n3. Call repo {action:\"blame\", repo:%q, path:%q} to trace every line to its authoring commit, modelId, and BSV UTXO.", repo, p)
+			extra = fmt.Sprintf("\n3. Call memory {action:\"blame\", memory:%q, path:%q} to trace every line to its authoring commit, modelId, and BSV UTXO.", memName, p)
 		}
 		return &mcp.GetPromptResult{
 			Description: "Audit cryptographic provenance and UTXO lineage",
 			Messages: []*mcp.PromptMessage{{
 				Role: mcp.Role("user"),
 				Content: &mcp.TextContent{
-					Text: fmt.Sprintf("Audit Memory Repo %q:\n1. Call repo {action:\"verify\", repo:%q} to verify strict NektarAnchor UTXO spend lineage (tx_{n-1}:0 -> tx_n:0), Merkle Automaton StateHash Q_n, MMR accumulator, and unified TagLeaf commitments.\n2. Call repo {action:\"log\", repo:%q} to review commit ancestry and any external Market Forks.%s", repo, repo, repo, extra),
+					Text: fmt.Sprintf("Audit Memory %q:\n1. Call memory {action:\"verify\", memory:%q} to verify strict NektarAnchor UTXO spend lineage (tx_{n-1}:0 -> tx_n:0), Merkle Automaton StateHash Q_n, MMR accumulator, and unified TagLeaf commitments.\n2. Call memory {action:\"log\", memory:%q} to review commit ancestry and any external Market Forks.%s", memName, memName, memName, extra),
 				},
 			}},
 		}, nil
 	})
 }
 
-func extractRepoFromResourceURI(uri, suffix string) string {
-	const prefix = "nektar://repo/"
-	if !strings.HasPrefix(uri, prefix) || !strings.HasSuffix(uri, suffix) {
-		return ""
+func extractMemoryFromResourceURI(uri, suffix string) string {
+	for _, prefix := range []string{"nektar://memory/", "nektar://repo/"} {
+		if strings.HasPrefix(uri, prefix) && strings.HasSuffix(uri, suffix) {
+			return strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(uri, prefix), suffix))
+		}
 	}
-	return strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(uri, prefix), suffix))
+	return ""
 }
 
-func extractRepoFileFromResourceURI(uri string) (string, string) {
-	const prefix = "nektar://repo/"
-	if !strings.HasPrefix(uri, prefix) {
-		return "", ""
+func extractMemoryFileFromResourceURI(uri string) (string, string) {
+	for _, prefix := range []string{"nektar://memory/", "nektar://repo/"} {
+		if !strings.HasPrefix(uri, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(uri, prefix)
+		idx := strings.Index(rest, "/file/")
+		if idx <= 0 {
+			return "", ""
+		}
+		return strings.TrimSpace(rest[:idx]), strings.TrimSpace(rest[idx+len("/file/"):])
 	}
-	rest := strings.TrimPrefix(uri, prefix)
-	idx := strings.Index(rest, "/file/")
-	if idx <= 0 {
-		return "", ""
-	}
-	return strings.TrimSpace(rest[:idx]), strings.TrimSpace(rest[idx+len("/file/"):])
+	return "", ""
 }

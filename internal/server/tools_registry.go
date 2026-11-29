@@ -138,11 +138,14 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		{Name: "borgGroup", Profile: "operator", Description: "Manage Borg access groups and BRC-369 epoch key rotation (create, add, revoke, get)."},
 		{Name: "exportPack", Profile: "operator", Description: "Export a shard and its anchor proofs as a verified BRC-167 CHIRP closure."},
 		{Name: "importPack", Profile: "operator", Description: "Import and verify a local or remote BRC-167 CHIRP shard pack closure into a local shard."},
-		{Name: "repo", Profile: "agent", Description: "Full Git + SingularGrit Memory Repo tool anchored via strict BSV NektarAnchor UTXO lineage (action: list|log|show|tree|read|diff|blame|verify|commit|rm|branch|fork|merge|cherryPick|revert|tag|export|import|prove|rotate)."},
+		{Name: "memory", Profile: "agent", Description: "Git-compatible versioned Memory operations anchored via strict BSV NektarAnchor UTXO lineage (action: list|log|show|tree|read|diff|blame|verify|commit|rm|branch|fork|merge|cherryPick|revert|tag|bisect|export|import|prove|rotate)."},
 		{Name: "ontology", Profile: "agent", Description: "Manage committed domain TBox ontologies (ont-<domain>), cross-ontology Bridge Shards, bounded JevGraph ABox extraction, and Mangle-gated edge review (action: init|list|show|validate|extract|edges|review|align)."},
 		{Name: "lineage", Profile: "agent", Description: "Inspect the verified cryptographic Knowledge DAG (ancestors, descendants, signed refinement/supersedes edges, and modality) for a fragment."},
 		{Name: "watchWorkspace", Profile: "agent", Description: "Index and watch a local git repository with pure-Go Tree-sitter into a private local-only repo-* shard with Two-Tier Merkle Automaton AST drift detection."},
 		{Name: "pinMemoryToSymbol", Profile: "agent", Description: "Bind an existing memory fragment (shard, seq) to a repository AST symbol hash so future git commits that change that symbol emit signed supersession transitions."},
+		{Name: "listSkills", Profile: "agent", Description: "List verified Active .nkt WebAssembly skills stored in local Memory Repos (tier, author, SHA-256, requested Cedar capabilities)."},
+		{Name: "runSkill", Profile: "agent", Description: "Execute a verified Active .nkt WebAssembly skill inside Nektar's pure-Go wazero sandbox under live Cedar capability policy and return a signed nektarx1.* ExecutionReceipt."},
+		{Name: "attestWebOrigin", Profile: "agent", Description: "Fetch an HTTPS URL through a blind-witness LightBSV Hub (/v1/zktls/proxy), redact private headers in ZK, generate a Gear 1 BN254 PLONK origin proof, and commit the origin-witnessed excerpt."},
 		{Name: "commitOntology", Profile: "operator", Description: "Compile and commit DL-Lite / OWL 2 RL / deontic axioms into the immutable __ontology__ shard (Memory as Law)."},
 		{Name: "provisionClearance", Profile: "operator", Description: "Provision a downward-only CLKA clearance bundle (+ public manifest, optionally ECDH-sealed to a recipient pubkey) for a shard."},
 		{Name: "rotateLattice", Profile: "operator", Description: "Rotate a shard's CLKA encryption epoch for forward secrecy (revoking prior-epoch clearances for future writes)."},
@@ -165,6 +168,9 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 
 // IsAllowedTool reports whether tool name is permitted under the active tool profile.
 func (tb *Toolbox) IsAllowedTool(name string) bool {
+	if name == "repo" {
+		name = "memory"
+	}
 	for _, t := range tb.ListTools() {
 		if t.Name == name {
 			return true
@@ -208,11 +214,15 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 		"importPack":     tb.callImportPackTool,
 		"authorize":      tb.callAuthorizeTool,
 		"status":         func(ctx context.Context, _ json.RawMessage) (any, error) { return BuildStatus(ctx, tb.mem, tb.mkt), nil },
+		"memory":         func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecRepo) },
 		"repo":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecRepo) },
 		"ontology":       func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecOntology) },
 		"lineage":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecLineage) },
 		"watchWorkspace":    func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecWatchWorkspace) },
 		"pinMemoryToSymbol": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecPinMemoryToSymbol) },
+		"listSkills":        func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecListSkills) },
+		"runSkill":          func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecRunSkill) },
+		"attestWebOrigin":   func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecAttestWebOrigin) },
 		"commitOntology": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecCommitOntology) },
 		"provisionClearance": func(ctx context.Context, raw json.RawMessage) (any, error) {
 			return callTypedTool(ctx, raw, tb.ExecProvisionClearance)

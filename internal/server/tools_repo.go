@@ -14,34 +14,39 @@ import (
 	"github.com/kryptokrates/nektar/internal/policy"
 )
 
-// RepoToolInput is the unified input schema for the `repo` tool across MCP, HTTP /v1/tools/repo, and A2A.
+// RepoToolInput is the unified input schema for the Git-compatible `memory` tool across MCP, HTTP, and A2A.
 type RepoToolInput struct {
-	Action        string            `json:"action"` // list|log|show|tree|read|diff|blame|verify|commit|rm|branch|fork|merge|cherryPick|revert|tag|export|import|prove|rotate
-	Repo          string            `json:"repo,omitempty"`
-	Shard         string            `json:"shard,omitempty"` // backward-compatible alias for repo
-	Branch        string            `json:"branch,omitempty"`
-	Path          string            `json:"path,omitempty"`
-	Text          string            `json:"text,omitempty"`
-	BlobBase64    string            `json:"blobBase64,omitempty"`
-	MediaType     string            `json:"mediaType,omitempty"`
-	Commit        string            `json:"commit,omitempty"`
-	From          string            `json:"from,omitempty"`
-	To            string            `json:"to,omitempty"`
-	SourceBranch  string            `json:"sourceBranch,omitempty"`
-	TargetBranch  string            `json:"targetBranch,omitempty"`
-	NewRepo       string            `json:"newRepo,omitempty"`
-	Tag           string            `json:"tag,omitempty"`
-	Message       string            `json:"message,omitempty"`
-	Strategy      string            `json:"strategy,omitempty"`
-	Resolutions   map[string]string `json:"resolutions,omitempty"`
-	Since         string            `json:"since,omitempty"`
-	ChirpURL      string            `json:"chirpUrl,omitempty"`
-	CapsuleBase64 string            `json:"capsuleBase64,omitempty"`
-	MergeIntoMain *bool             `json:"mergeIntoMain,omitempty"`
-	Seq           int64             `json:"seq,omitempty"`
-	BatchN        int64             `json:"batchN,omitempty"`
-	Seqs          []int64           `json:"seqs,omitempty"`
-	Fields        []string          `json:"fields,omitempty"`
+	Action         string            `json:"action"` // list|log|show|tree|read|diff|blame|verify|commit|rm|branch|fork|merge|cherryPick|revert|tag|bisect|export|import|prove|rotate
+	Memory         string            `json:"memory,omitempty"`
+	Repo           string            `json:"repo,omitempty"`  // backward-compatible alias for memory
+	Shard          string            `json:"shard,omitempty"` // backward-compatible alias for memory
+	Branch         string            `json:"branch,omitempty"`
+	Path           string            `json:"path,omitempty"`
+	Text           string            `json:"text,omitempty"`
+	BlobBase64     string            `json:"blobBase64,omitempty"`
+	MediaType      string            `json:"mediaType,omitempty"`
+	Commit         string            `json:"commit,omitempty"`
+	From           string            `json:"from,omitempty"`
+	To             string            `json:"to,omitempty"`
+	GoodRef        string            `json:"goodRef,omitempty"`
+	BadRef         string            `json:"badRef,omitempty"`
+	Query          string            `json:"query,omitempty"`
+	SourceBranch   string            `json:"sourceBranch,omitempty"`
+	TargetBranch   string            `json:"targetBranch,omitempty"`
+	NewMemory      string            `json:"newMemory,omitempty"`
+	NewRepo        string            `json:"newRepo,omitempty"`
+	Tag            string            `json:"tag,omitempty"`
+	Message        string            `json:"message,omitempty"`
+	Strategy       string            `json:"strategy,omitempty"`
+	Resolutions    map[string]string `json:"resolutions,omitempty"`
+	Since          string            `json:"since,omitempty"`
+	ChirpURL       string            `json:"chirpUrl,omitempty"`
+	CapsuleBase64  string            `json:"capsuleBase64,omitempty"`
+	MergeIntoMain  *bool             `json:"mergeIntoMain,omitempty"`
+	Seq            int64             `json:"seq,omitempty"`
+	BatchN         int64             `json:"batchN,omitempty"`
+	Seqs           []int64           `json:"seqs,omitempty"`
+	Fields         []string          `json:"fields,omitempty"`
 	NewOwner       string            `json:"newOwner,omitempty"`
 	BorgGroup      string            `json:"borgGroup,omitempty"`
 	Public         bool              `json:"public,omitempty"`
@@ -52,9 +57,9 @@ type RepoToolInput struct {
 	Limit          int               `json:"limit,omitempty"`
 }
 
-// ExecRepo executes every Git-native & SingularGrit Memory Repo operation from one shared entry point.
+// ExecRepo executes every Git-native & SingularGrit Memory operation from one shared entry point.
 func (tb *Toolbox) ExecRepo(ctx context.Context, in RepoToolInput) (any, error) {
-	repo := firstNonEmpty(in.Repo, in.Shard)
+	repo := firstNonEmpty(in.Memory, in.Repo, in.Shard)
 	cc := CallerContextFor(ctx, policy.Principal{})
 	var principalPtr *policy.Principal
 	if cc.FromHTTP {
@@ -63,18 +68,18 @@ func (tb *Toolbox) ExecRepo(ctx context.Context, in RepoToolInput) (any, error) 
 	}
 
 	switch strings.ToLower(strings.TrimSpace(in.Action)) {
-	case "", "list":
+	case "", "list", "memories":
 		repos, err := tb.mem.ListReposAuthorized(ctx, cc.Principal)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"repos": repos, "count": len(repos)}, nil
+		return map[string]any{"memories": repos, "repos": repos, "count": len(repos)}, nil
 	case "log":
 		commits, err := tb.mem.RepoLogAuthorized(ctx, repo, in.Branch, in.Limit, cc.Principal)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"repo": repo, "branch": in.Branch, "commits": commits, "count": len(commits)}, nil
+		return map[string]any{"memory": repo, "repo": repo, "branch": in.Branch, "commits": commits, "count": len(commits)}, nil
 	case "show":
 		return tb.execRepoShow(ctx, repo, in, cc)
 	case "tree":
@@ -88,7 +93,7 @@ func (tb *Toolbox) ExecRepo(ctx context.Context, in RepoToolInput) (any, error) 
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"repo": repo, "path": in.Path, "lines": lines}, nil
+		return map[string]any{"memory": repo, "repo": repo, "path": in.Path, "lines": lines}, nil
 	case "verify":
 		return tb.execRepoVerify(ctx, repo, in, cc)
 	case "commit":
@@ -102,6 +107,14 @@ func (tb *Toolbox) ExecRepo(ctx context.Context, in RepoToolInput) (any, error) 
 		return tb.execRepoBranchOps(ctx, strings.ToLower(strings.TrimSpace(in.Action)), repo, in, cc, principalPtr)
 	case "tag", "tags":
 		return tb.execRepoTag(ctx, repo, in, cc, principalPtr)
+	case "bisect":
+		return tb.mem.RepoBisect(ctx, memory.RepoBisectInput{
+			Repo:      repo,
+			GoodRef:   firstNonEmpty(in.GoodRef, in.From),
+			BadRef:    firstNonEmpty(in.BadRef, in.To, in.Branch),
+			Query:     firstNonEmpty(in.Query, in.Text),
+			Principal: cc.Principal,
+		})
 	case "export", "import":
 		return tb.execRepoCapsuleIO(ctx, strings.ToLower(strings.TrimSpace(in.Action)), repo, in, cc, principalPtr)
 	case "prove":
@@ -115,7 +128,7 @@ func (tb *Toolbox) ExecRepo(ctx context.Context, in RepoToolInput) (any, error) 
 		}
 		return tb.mem.RotateShardOwner(ctx, repo, in.NewOwner)
 	default:
-		return nil, fmt.Errorf("unknown repo action %q (use list|log|show|tree|read|diff|blame|verify|commit|rm|branch|fork|merge|cherryPick|revert|tag|export|import|prove|rotate)", in.Action)
+		return nil, fmt.Errorf("unknown memory action %q (use list|log|show|tree|read|diff|blame|verify|commit|rm|branch|fork|merge|cherryPick|revert|tag|bisect|export|import|prove|rotate)", in.Action)
 	}
 }
 
@@ -258,7 +271,7 @@ func (tb *Toolbox) execRepoBranchOps(ctx context.Context, action, repo string, i
 	case "branch":
 		return tb.mem.CreateBranchAuthorized(ctx, repo, in.Branch, in.From, principalPtr)
 	case "fork":
-		return tb.mem.ForkRepo(ctx, repo, in.Branch, in.NewRepo, in.AutoAnchor, principalPtr)
+		return tb.mem.ForkRepo(ctx, repo, in.Branch, firstNonEmpty(in.NewMemory, in.NewRepo), in.AutoAnchor, principalPtr)
 	case "merge":
 		res, err := tb.mem.MergeBranchWithOptions(ctx, memory.MergeBranchInput{
 			Repo:         repo,

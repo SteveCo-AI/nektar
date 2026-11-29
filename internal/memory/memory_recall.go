@@ -25,8 +25,9 @@ import (
 // Optionally pass Branch or AtCommit (commit hash/prefix or tag name) for epistemic time-travel recall,
 // or Clearance for strict offline CLKA cryptographic lattice decryption.
 type RecallInput struct {
-	Shard             string             `json:"shard,omitempty"`
-	Repo              string             `json:"repo,omitempty"`     // alias for Shard
+	Memory            string             `json:"memory,omitempty"` // canonical memory name
+	Shard             string             `json:"shard,omitempty"`  // backward-compatible alias for Memory
+	Repo              string             `json:"repo,omitempty"`   // backward-compatible alias for Memory
 	Branch            string             `json:"branch,omitempty"`   // optional branch (defaults to main)
 	AtCommit          string             `json:"atCommit,omitempty"` // optional historical commit SHA/prefix or tag for time-travel recall
 	Query             string             `json:"query,omitempty"`
@@ -347,6 +348,9 @@ func (s *Service) loadRecallIndex(shard, query string) (ftsRank map[int64]int, a
 }
 
 func (s *Service) normalizeRecallDefaults(in *RecallInput) (policy.Principal, string, string) {
+	if in.Shard == "" && strings.TrimSpace(in.Memory) != "" {
+		in.Shard = strings.TrimSpace(in.Memory)
+	}
 	if in.Shard == "" && strings.TrimSpace(in.Repo) != "" {
 		in.Shard = strings.TrimSpace(in.Repo)
 	}

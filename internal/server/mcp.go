@@ -34,15 +34,15 @@ func NewMCPServerWithToolbox(tb *Toolbox) *mcp.Server {
 func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 	// --- Core Agent Profile Tools (all routed through canonical Toolbox.Exec* methods) ---
 	addMCPTool(srv, "remember",
-		"Commit or edit a provenance-signed memory fragment/file in a Memory Repo (CLKA private-by-default unless public:true, supports branch, path, triples, modality, signed DAG refines edges, volumetric blobBase64/chirpUrl, BRC-369 Borg encryption, unified TagLeaf MPE+Commit+Transition, and NektarAnchor UTXO anchoring).",
+		"Commit or edit a provenance-signed memory fragment/file in a Memory (CLKA private-by-default unless public:true, supports branch, path, triples, modality, signed DAG refines edges, volumetric blobBase64/chirpUrl, BRC-369 Borg encryption, unified TagLeaf MPE+Commit+Transition, and NektarAnchor UTXO anchoring).",
 		func(ctx context.Context, raw RememberToolInput) (any, error) { return tb.ExecRemember(ctx, raw) })
 
 	addMCPTool(srv, "recall",
-		"Recall active, Cedar-authorized, Borg-decrypted fragments. Omit shard/repo to search across all repos; pass branch or atCommit (SHA/prefix/tag) for epistemic time-travel recall.",
+		"Recall active, Cedar-authorized, Borg-decrypted fragments. Omit memory/shard to search across all memories; pass branch or atCommit (SHA/prefix/anchor tag) for epistemic time-travel recall.",
 		func(ctx context.Context, in memory.RecallInput) (any, error) { return tb.ExecRecall(ctx, in) })
 
-	addMCPTool(srv, "repo",
-		"Full Git + SingularGrit Memory Repo tool anchored via strict BSV NektarAnchor UTXO lineage (action: list|log|show|tree|read|diff|blame|verify|commit|rm|branch|fork|merge|cherryPick|revert|tag|export|import|prove|rotate).",
+	addMCPTool(srv, "memory",
+		"Git-compatible versioned Memory operations anchored via strict BSV NektarAnchor UTXO lineage (action: list|log|show|tree|read|diff|blame|verify|commit|rm|branch|fork|merge|cherryPick|revert|tag|bisect|export|import|prove|rotate).",
 		func(ctx context.Context, in RepoToolInput) (any, error) { return tb.ExecRepo(ctx, in) })
 
 	addMCPTool(srv, "ontology",

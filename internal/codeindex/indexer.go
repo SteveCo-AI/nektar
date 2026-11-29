@@ -55,16 +55,20 @@ func IndexRepo(ctx context.Context, db *store.DB, writer MemoryWriter, dir strin
 		return nil, fmt.Errorf("codeindex: %q is not inside a git repository", dir)
 	}
 
-	// If already indexed at the exact same HEAD commit, skip redundant work.
-	if existing, found, gErr := db.GetWatchedRepo(info.RepoID); gErr == nil && found &&
-		existing.HeadCommit != "" && existing.HeadCommit == info.HeadCommit {
-		return &IndexStats{
-			RepoID:     info.RepoID,
-			RootPath:   info.RootPath,
-			Shard:      existing.Shard,
-			HeadCommit: info.HeadCommit,
-			ElapsedMs:  time.Since(start).Milliseconds(),
-		}, nil
+	// Preserve existing watched shard name (e.g. legacy repo-* shards) and skip redundant work at identical HEAD.
+	if existing, found, gErr := db.GetWatchedRepo(info.RepoID); gErr == nil && found {
+		if existing.Shard != "" {
+			info.Shard = existing.Shard
+		}
+		if existing.HeadCommit != "" && existing.HeadCommit == info.HeadCommit {
+			return &IndexStats{
+				RepoID:     info.RepoID,
+				RootPath:   info.RootPath,
+				Shard:      info.Shard,
+				HeadCommit: info.HeadCommit,
+				ElapsedMs:  time.Since(start).Milliseconds(),
+			}, nil
+		}
 	}
 
 	files, blocked, err := ScanRepoFiles(info.RootPath, maxFiles)

@@ -44,13 +44,13 @@ func TestWorkspaceTwoTierMerkleAutomatonAndReceiptDowngrade(t *testing.T) {
 	require.NoError(t, err)
 	defer svc.Close()
 
-	// 1. Auto-index git repo into private local-only repo-* shard.
+	// 1. Auto-index git repo into private local-only code-* memory.
 	stats, err := svc.WatchWorkspace(ctx, dir)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, stats.SymbolsIndexed, 1)
-	require.True(t, len(stats.Shard) > 5 && stats.Shard[:5] == "repo-")
+	require.True(t, len(stats.Shard) > 5 && stats.Shard[:5] == "code-")
 
-	// Cedar DefaultPolicySet must forbid selling local-only repo-* shards without override.
+	// Cedar DefaultPolicySet must forbid selling local-only code-* memories without override.
 	dec, err := svc.AuthorizeAction(policy.Principal{Type: "Agent", ID: "owner", Level: 100}, "sell", policy.Resource{
 		Type:      "Fragment",
 		ID:        stats.Shard + "#1",
@@ -60,7 +60,7 @@ func TestWorkspaceTwoTierMerkleAutomatonAndReceiptDowngrade(t *testing.T) {
 		Distilled: true,
 	})
 	require.NoError(t, err)
-	require.False(t, dec.Allow, "local-only repo-* shard must be forbidden from Action::sell by default")
+	require.False(t, dec.Allow, "local-only code-* memory must be forbidden from Action::sell by default")
 
 	// 2. Commit a memory note in `ops`, anchor it, pin it to gateway.go:EdgePort, and issue a grounded receipt.
 	note, err := svc.Remember(ctx, RememberInput{

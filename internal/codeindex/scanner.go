@@ -70,7 +70,7 @@ var defaultExcludedDirs = map[string]bool{
 }
 
 // DiscoverRepo walks upward from dir to locate the nearest git repository root and computes
-// its deterministic RepoID and private local-only shard name (`repo-<slug>-<8hex>`).
+// its deterministic RepoID and private local-only memory name (`code-<slug>-<8hex>`).
 func DiscoverRepo(dir string) (RepoInfo, bool, error) {
 	if strings.TrimSpace(dir) == "" {
 		return RepoInfo{}, false, nil
@@ -94,7 +94,7 @@ func DiscoverRepo(dir string) (RepoInfo, bool, error) {
 	idSum := sha256.Sum256([]byte(strings.ToLower(filepath.ToSlash(cleanRoot))))
 	repoID := hex.EncodeToString(idSum[:16])
 	slug := sanitizeRepoSlug(filepath.Base(cleanRoot))
-	shard := fmt.Sprintf("repo-%s-%s", slug, repoID[:8])
+	shard := fmt.Sprintf("code-%s-%s", slug, repoID[:8])
 	return RepoInfo{
 		RepoID:     repoID,
 		RootPath:   cleanRoot,

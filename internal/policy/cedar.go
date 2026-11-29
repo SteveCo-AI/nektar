@@ -70,7 +70,7 @@ forbid (
   action == Action::"sell",
   resource
 ) when {
-  resource.shard like "repo-*" && !(context has allowRawOverride && context.allowRawOverride == true)
+  (resource.shard like "code-*" || resource.shard like "repo-*") && !(context has allowRawOverride && context.allowRawOverride == true)
 };
 permit (
   principal,

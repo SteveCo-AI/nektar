@@ -16,27 +16,29 @@ import (
 )
 
 func (a *App) registerRepoRoutes(mux *http.ServeMux) {
-	mux.Handle("GET /v1/repos", a.withAuth(http.HandlerFunc(a.handleRepoList)))
-	mux.Handle("GET /v1/repos/{repo}", a.withAuth(http.HandlerFunc(a.handleRepoInspect)))
-	mux.Handle("GET /v1/repos/{repo}/log", a.withAuth(http.HandlerFunc(a.handleRepoLog)))
-	mux.Handle("GET /v1/repos/{repo}/tree", a.withAuth(http.HandlerFunc(a.handleRepoTree)))
-	mux.Handle("GET /v1/repos/{repo}/diff", a.withAuth(http.HandlerFunc(a.handleRepoDiff)))
-	mux.Handle("GET /v1/repos/{repo}/blame", a.withAuth(http.HandlerFunc(a.handleRepoBlame)))
-	mux.Handle("POST /v1/repos/{repo}/commit", a.withAuth(http.HandlerFunc(a.handleRepoCommit)))
-	mux.Handle("DELETE /v1/repos/{repo}/file", a.withAuth(http.HandlerFunc(a.handleRepoDeleteFile)))
-	mux.Handle("POST /v1/repos/{repo}/branches", a.withOperatorAuth(http.HandlerFunc(a.handleRepoBranch)))
-	mux.Handle("POST /v1/repos/{repo}/merge", a.withOperatorAuth(http.HandlerFunc(a.handleRepoMerge)))
-	mux.Handle("POST /v1/repos/{repo}/revert", a.withOperatorAuth(http.HandlerFunc(a.handleRepoRevert)))
-	mux.Handle("POST /v1/repos/{repo}/cherry-pick", a.withOperatorAuth(http.HandlerFunc(a.handleRepoCherryPick)))
-	mux.Handle("POST /v1/repos/{repo}/fork", a.withOperatorAuth(http.HandlerFunc(a.handleRepoFork)))
-	mux.Handle("GET /v1/repos/{repo}/tags", a.withAuth(http.HandlerFunc(a.handleRepoListTags)))
-	mux.Handle("POST /v1/repos/{repo}/tags", a.withOperatorAuth(http.HandlerFunc(a.handleRepoCreateTag)))
-	mux.Handle("POST /v1/repos/{repo}/prove-fields", a.withAuth(http.HandlerFunc(a.handleRepoProveFields)))
-	mux.Handle("POST /v1/repos/{repo}/rotate", a.withOperatorAuth(http.HandlerFunc(a.handleRepoRotate)))
-	mux.Handle("GET /v1/repos/{repo}/capsule", a.withOperatorAuth(http.HandlerFunc(a.handleRepoExportCapsule)))
-	mux.Handle("POST /v1/repos/inspect-capsule", a.withAuth(http.HandlerFunc(a.handleRepoInspectCapsule)))
-	mux.Handle("POST /v1/repos/import", a.withOperatorAuth(http.HandlerFunc(a.handleRepoImportCapsule)))
-	mux.Handle("POST /v1/repos/{repo}/checkout", a.withOperatorAuth(http.HandlerFunc(a.handleRepoCheckout)))
+	for _, base := range []string{"/v1/memories", "/v1/repos"} {
+		mux.Handle("GET "+base, a.withAuth(http.HandlerFunc(a.handleRepoList)))
+		mux.Handle("GET "+base+"/{repo}", a.withAuth(http.HandlerFunc(a.handleRepoInspect)))
+		mux.Handle("GET "+base+"/{repo}/log", a.withAuth(http.HandlerFunc(a.handleRepoLog)))
+		mux.Handle("GET "+base+"/{repo}/tree", a.withAuth(http.HandlerFunc(a.handleRepoTree)))
+		mux.Handle("GET "+base+"/{repo}/diff", a.withAuth(http.HandlerFunc(a.handleRepoDiff)))
+		mux.Handle("GET "+base+"/{repo}/blame", a.withAuth(http.HandlerFunc(a.handleRepoBlame)))
+		mux.Handle("POST "+base+"/{repo}/commit", a.withAuth(http.HandlerFunc(a.handleRepoCommit)))
+		mux.Handle("DELETE "+base+"/{repo}/file", a.withAuth(http.HandlerFunc(a.handleRepoDeleteFile)))
+		mux.Handle("POST "+base+"/{repo}/branches", a.withOperatorAuth(http.HandlerFunc(a.handleRepoBranch)))
+		mux.Handle("POST "+base+"/{repo}/merge", a.withOperatorAuth(http.HandlerFunc(a.handleRepoMerge)))
+		mux.Handle("POST "+base+"/{repo}/revert", a.withOperatorAuth(http.HandlerFunc(a.handleRepoRevert)))
+		mux.Handle("POST "+base+"/{repo}/cherry-pick", a.withOperatorAuth(http.HandlerFunc(a.handleRepoCherryPick)))
+		mux.Handle("POST "+base+"/{repo}/fork", a.withOperatorAuth(http.HandlerFunc(a.handleRepoFork)))
+		mux.Handle("GET "+base+"/{repo}/tags", a.withAuth(http.HandlerFunc(a.handleRepoListTags)))
+		mux.Handle("POST "+base+"/{repo}/tags", a.withOperatorAuth(http.HandlerFunc(a.handleRepoCreateTag)))
+		mux.Handle("POST "+base+"/{repo}/prove-fields", a.withAuth(http.HandlerFunc(a.handleRepoProveFields)))
+		mux.Handle("POST "+base+"/{repo}/rotate", a.withOperatorAuth(http.HandlerFunc(a.handleRepoRotate)))
+		mux.Handle("GET "+base+"/{repo}/capsule", a.withOperatorAuth(http.HandlerFunc(a.handleRepoExportCapsule)))
+		mux.Handle("POST "+base+"/inspect-capsule", a.withAuth(http.HandlerFunc(a.handleRepoInspectCapsule)))
+		mux.Handle("POST "+base+"/import", a.withOperatorAuth(http.HandlerFunc(a.handleRepoImportCapsule)))
+		mux.Handle("POST "+base+"/{repo}/checkout", a.withOperatorAuth(http.HandlerFunc(a.handleRepoCheckout)))
+	}
 }
 
 func (a *App) handleRepoList(w http.ResponseWriter, r *http.Request) {
@@ -46,7 +48,7 @@ func (a *App) handleRepoList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"repos": repos})
+	writeJSON(w, http.StatusOK, map[string]any{"memories": repos, "repos": repos})
 }
 
 func (a *App) handleRepoInspect(w http.ResponseWriter, r *http.Request) {

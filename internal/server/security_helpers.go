@@ -387,7 +387,11 @@ func (a *App) mcpPaywallKey(method, name, uri string) string {
 		if uri == "nektar://welcome" && a.cfg.ToolPrices["recall"] > 0 {
 			return "recall"
 		}
-		if (uri == "nektar://repos" || strings.HasPrefix(uri, "nektar://repo/")) && a.cfg.ToolPrices["repo"] > 0 {
+		if (uri == "nektar://memories" || strings.HasPrefix(uri, "nektar://memory/") || uri == "nektar://repos" || strings.HasPrefix(uri, "nektar://repo/")) &&
+			(a.cfg.ToolPrices["memory"] > 0 || a.cfg.ToolPrices["repo"] > 0) {
+			if a.cfg.ToolPrices["memory"] > 0 {
+				return "memory"
+			}
 			return "repo"
 		}
 	}

@@ -112,10 +112,10 @@ func loadMergeTreeSnapshot(
 			delete(snap.entries, e.Path)
 			continue
 		}
-		if b.Encrypted || e.Encrypted {
+		if b.Encrypted || b.Redacted || e.Encrypted {
 			e.Encrypted = true
 			snap.entries[e.Path] = e
-			// Keep encrypted entry metadata only; do NOT synthesize plaintext bytes.
+			// Keep encrypted/redacted entry metadata only; do NOT synthesize plaintext bytes.
 			continue
 		}
 		snap.files[e.Path] = ResolveBlobBytes(b, objects)

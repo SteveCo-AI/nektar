@@ -72,6 +72,16 @@ forbid (
 ) when {
   resource.shard like "repo-*" && !(context has allowRawOverride && context.allowRawOverride == true)
 };
+permit (
+  principal,
+  action == Action::"execute_skill",
+  resource
+) when {
+  principal.level >= resource.level &&
+  context has tier && context.tier == 0 &&
+  context has maxMemoryBytes && context.maxMemoryBytes <= 67108864 &&
+  context has maxTimeoutMs && context.maxTimeoutMs <= 5000
+};
 `
 
 type Principal struct {
@@ -162,6 +172,40 @@ func Canonicalize(name, text string) (*PolicyCommitment, error) {
 // Authorize evaluates a Cedar policy set in native Go (zero WASM overhead).
 func Authorize(policyText string, principal Principal, action string, resource Resource) (Decision, error) {
 	return authorizeWithContext(policyText, principal, action, resource, cedar.NewRecord(nil))
+}
+
+// SkillContext carries deterministic capability attributes into Cedar Request.Context
+// for Action::"execute_skill" and Tier-1 hostcall actions ("cap_recall", "cap_remember", "cap_fs_read", "cap_http").
+type SkillContext struct {
+	Tier           int64  `json:"tier"`
+	CapsuleHash    string `json:"capsuleHash,omitempty"`
+	WasmSHA256     string `json:"wasmSha256,omitempty"`
+	AuthorPub      string `json:"authorPub,omitempty"`
+	TargetShard    string `json:"targetShard,omitempty"`
+	TargetHost     string `json:"targetHost,omitempty"`
+	TargetPath     string `json:"targetPath,omitempty"`
+	MaxMemoryBytes int64  `json:"maxMemoryBytes"`
+	MaxTimeoutMs   int64  `json:"maxTimeoutMs"`
+}
+
+// AuthorizeSkill evaluates Cedar policy for WASM Active .nkt skill execution and Tier-1 hostcalls.
+// DefaultPolicySet permits Tier-0 pure deterministic execution only; all Tier-1 hostcalls are default-deny.
+func AuthorizeSkill(policyText string, principal Principal, action string, resource Resource, sctx SkillContext) (Decision, error) {
+	if resource.Type == "" {
+		resource.Type = "Skill"
+	}
+	ctxRec := cedar.NewRecord(cedar.RecordMap{
+		"tier":           cedar.Long(sctx.Tier),
+		"capsuleHash":    cedar.String(sctx.CapsuleHash),
+		"wasmSha256":     cedar.String(sctx.WasmSHA256),
+		"authorPub":      cedar.String(sctx.AuthorPub),
+		"targetShard":    cedar.String(sctx.TargetShard),
+		"targetHost":     cedar.String(sctx.TargetHost),
+		"targetPath":     cedar.String(sctx.TargetPath),
+		"maxMemoryBytes": cedar.Long(sctx.MaxMemoryBytes),
+		"maxTimeoutMs":   cedar.Long(sctx.MaxTimeoutMs),
+	})
+	return authorizeWithContext(policyText, principal, action, resource, ctxRec)
 }
 
 // AuthorizeSell evaluates Action::"sell" under fail-closed Cedar rules enforcing resource.distilled == true

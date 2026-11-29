@@ -22,6 +22,7 @@ import (
 func cmdRemember(args []string) error {
 	fs := flag.NewFlagSet("remember", flag.ExitOnError)
 	shard := fs.String("shard", "default", "Target shard name")
+	branch := fs.String("branch", "", "Optional target branch (defaults to main; e.g. working/session-1)")
 	text := fs.String("text", "", "Memory fragment text")
 	group := fs.String("group", "", "Optional Borg group ID for BRC-369 encryption")
 	publicFlag := fs.Bool("public", false, "Opt out of private-by-default CLKA encryption")
@@ -36,7 +37,7 @@ func cmdRemember(args []string) error {
 	_ = fs.Parse(args)
 
 	if info, ok := detectDaemon(*dataDir, ""); ok {
-		out, err := callLiveTool(info, "remember", map[string]any{
+		payload := map[string]any{
 			"shard":          *shard,
 			"text":           *text,
 			"borgGroup":      *group,
@@ -48,7 +49,11 @@ func cmdRemember(args []string) error {
 			"subjectVersion": strings.TrimSpace(*subjectVersion),
 			"usageRights":    strings.TrimSpace(*rights),
 			"autoAnchor":     *anchor,
-		})
+		}
+		if strings.TrimSpace(*branch) != "" {
+			payload["branch"] = strings.TrimSpace(*branch)
+		}
+		out, err := callLiveTool(info, "remember", payload)
 		if err != nil {
 			return err
 		}
@@ -64,6 +69,7 @@ func cmdRemember(args []string) error {
 
 	res, err := rt.mem.Remember(ctx, memory.RememberInput{
 		Shard:          *shard,
+		Branch:         strings.TrimSpace(*branch),
 		Text:           *text,
 		BorgGroup:      *group,
 		Public:         *publicFlag,
@@ -84,17 +90,26 @@ func cmdRemember(args []string) error {
 func cmdRecall(args []string) error {
 	fs := flag.NewFlagSet("recall", flag.ExitOnError)
 	shard := fs.String("shard", "", "Optional shard name (omit to recall across all shards)")
+	branch := fs.String("branch", "", "Optional branch name (defaults to main)")
+	atRef := fs.String("at", "", "Optional commit hash/prefix or tag (e.g. anchor/0) for deterministic time-travel recall")
 	query := fs.String("query", "", "Filter query")
 	spv := fs.Bool("spv", false, "Verify SPV proofs offline")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	_ = fs.Parse(args)
 
 	if info, ok := detectDaemon(*dataDir, ""); ok {
-		out, err := callLiveTool(info, "recall", map[string]any{
+		payload := map[string]any{
 			"shard":     *shard,
 			"query":     *query,
 			"verifySpv": *spv,
-		})
+		}
+		if strings.TrimSpace(*branch) != "" {
+			payload["branch"] = strings.TrimSpace(*branch)
+		}
+		if strings.TrimSpace(*atRef) != "" {
+			payload["atCommit"] = strings.TrimSpace(*atRef)
+		}
+		out, err := callLiveTool(info, "recall", payload)
 		if err != nil {
 			return err
 		}
@@ -109,7 +124,13 @@ func cmdRecall(args []string) error {
 	defer rt.closeFn()
 
 	_, _ = rt.mem.EnsureWelcome(ctx)
-	shards, items, err := rt.mem.RecallAllShards(ctx, memory.RecallInput{Shard: *shard, Query: *query, VerifySPV: *spv})
+	shards, items, err := rt.mem.RecallAllShards(ctx, memory.RecallInput{
+		Shard:     *shard,
+		Branch:    strings.TrimSpace(*branch),
+		AtCommit:  strings.TrimSpace(*atRef),
+		Query:     *query,
+		VerifySPV: *spv,
+	})
 	if err != nil {
 		return err
 	}

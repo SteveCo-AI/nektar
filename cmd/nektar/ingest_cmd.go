@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/kryptokrates/nektar/internal/ingest"
+	"github.com/kryptokrates/nektar/internal/server"
 )
 
 var ingestValueFlags = map[string]bool{
@@ -131,7 +132,7 @@ type liveIngestSpec struct {
 	asJSON     bool
 }
 
-func runLiveDaemonIngest(info daemonConn, s liveIngestSpec) error {
+func runLiveDaemonIngest(info *server.DaemonInfo, s liveIngestSpec) error {
 	payload := map[string]any{
 		"source":        s.source,
 		"repo":          s.repo,

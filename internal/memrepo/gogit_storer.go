@@ -117,6 +117,7 @@ func BuildGoGitRepo(
 	// Topologically sort commits parent-first so every parent Git OID is encoded before its children.
 	ordered := topoSortCommits(commits)
 	anchorNotes := make(map[string][]byte)
+	revocationNotes := make(map[string][]byte)
 	cache := &goGitTreeCache{
 		blobs: make(map[string]plumbing.Hash, len(blobs)),
 		trees: make(map[string]plumbing.Hash, len(trees)),
@@ -156,9 +157,13 @@ func BuildGoGitRepo(
 		if c.AnchorTxID != "" {
 			anchorNotes[gitOID.String()] = formatAnchorNote(c)
 		}
+		if strings.HasPrefix(c.Message, "Forget ") || strings.HasPrefix(c.Message, "Tombstone ") {
+			revocationNotes[gitOID.String()] = formatRevocationNote(c)
+		}
 	}
 
-	writeGoGitAnchorNotes(st, anchorNotes)
+	writeGoGitNotesRef(st, "refs/notes/nektar", "nektar-anchor", "Nektar BSV anchor notes\n", anchorNotes)
+	writeGoGitNotesRef(st, "refs/notes/nektar/revocations", "nektar-revocation", "Nektar non-destructive revocation notes\n", revocationNotes)
 	populateGoGitRefs(st, proj, branches, tags)
 	return proj, nil
 }
@@ -279,25 +284,35 @@ func formatAnchorNote(c CommitObject) []byte {
 	return []byte(nb.String())
 }
 
-// writeGoGitAnchorNotes emits BSV anchor metadata as standard Git notes under refs/notes/nektar
-// so anchoring never mutates already-cloned Git commit SHA-1s.
-func writeGoGitAnchorNotes(st *memory.Storage, anchorNotes map[string][]byte) {
-	if len(anchorNotes) == 0 {
+func formatRevocationNote(c CommitObject) []byte {
+	var nb strings.Builder
+	fmt.Fprintf(&nb, "Nektar-Revocation: non-destructive-tombstone\n")
+	fmt.Fprintf(&nb, "Nektar-Commit: %s\n", c.CommitHash)
+	if c.Message != "" {
+		fmt.Fprintf(&nb, "Reason: %s\n", strings.TrimSpace(c.Message))
+	}
+	return []byte(nb.String())
+}
+
+// writeGoGitNotesRef emits metadata as standard Git notes under refName
+// so anchoring and revocations never mutate already-cloned Git commit SHA-1s.
+func writeGoGitNotesRef(st *memory.Storage, refName, authorName, commitMsg string, notes map[string][]byte) {
+	if len(notes) == 0 {
 		return
 	}
-	notesTreeOID, nErr := storeGoGitTree(st, anchorNotes)
+	notesTreeOID, nErr := storeGoGitTree(st, notes)
 	if nErr != nil {
 		return
 	}
 	notesSig := object.Signature{
-		Name:  "nektar-anchor",
-		Email: "nektar-anchor@nektar.local",
+		Name:  authorName,
+		Email: authorName + "@nektar.local",
 		When:  time.Unix(1, 0).UTC(),
 	}
 	notesCommit := &object.Commit{
 		Author:    notesSig,
 		Committer: notesSig,
-		Message:   "Nektar BSV anchor notes\n",
+		Message:   commitMsg,
 		TreeHash:  notesTreeOID,
 	}
 	encNotes := st.NewEncodedObject()
@@ -305,7 +320,7 @@ func writeGoGitAnchorNotes(st *memory.Storage, anchorNotes map[string][]byte) {
 		return
 	}
 	if notesOID, err := st.SetEncodedObject(encNotes); err == nil {
-		_ = st.SetReference(plumbing.NewHashReference(plumbing.ReferenceName("refs/notes/nektar"), notesOID))
+		_ = st.SetReference(plumbing.NewHashReference(plumbing.ReferenceName(refName), notesOID))
 	}
 }
 

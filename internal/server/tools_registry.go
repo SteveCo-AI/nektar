@@ -141,6 +141,8 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		{Name: "repo", Profile: "agent", Description: "Full Git + SingularGrit Memory Repo tool anchored via strict BSV NektarAnchor UTXO lineage (action: list|log|show|tree|read|diff|blame|verify|commit|rm|branch|fork|merge|cherryPick|revert|tag|export|import|prove|rotate)."},
 		{Name: "ontology", Profile: "agent", Description: "Manage committed domain TBox ontologies (ont-<domain>), cross-ontology Bridge Shards, bounded JevGraph ABox extraction, and Mangle-gated edge review (action: init|list|show|validate|extract|edges|review|align)."},
 		{Name: "lineage", Profile: "agent", Description: "Inspect the verified cryptographic Knowledge DAG (ancestors, descendants, signed refinement/supersedes edges, and modality) for a fragment."},
+		{Name: "watchWorkspace", Profile: "agent", Description: "Index and watch a local git repository with pure-Go Tree-sitter into a private local-only repo-* shard with Two-Tier Merkle Automaton AST drift detection."},
+		{Name: "pinMemoryToSymbol", Profile: "agent", Description: "Bind an existing memory fragment (shard, seq) to a repository AST symbol hash so future git commits that change that symbol emit signed supersession transitions."},
 		{Name: "commitOntology", Profile: "operator", Description: "Compile and commit DL-Lite / OWL 2 RL / deontic axioms into the immutable __ontology__ shard (Memory as Law)."},
 		{Name: "provisionClearance", Profile: "operator", Description: "Provision a downward-only CLKA clearance bundle (+ public manifest, optionally ECDH-sealed to a recipient pubkey) for a shard."},
 		{Name: "rotateLattice", Profile: "operator", Description: "Rotate a shard's CLKA encryption epoch for forward secrecy (revoking prior-epoch clearances for future writes)."},
@@ -208,7 +210,9 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 		"status":         func(ctx context.Context, _ json.RawMessage) (any, error) { return BuildStatus(ctx, tb.mem, tb.mkt), nil },
 		"repo":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecRepo) },
 		"ontology":       func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecOntology) },
-		"lineage":        func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecLineage) },
+		"lineage":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecLineage) },
+		"watchWorkspace":    func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecWatchWorkspace) },
+		"pinMemoryToSymbol": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecPinMemoryToSymbol) },
 		"commitOntology": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecCommitOntology) },
 		"provisionClearance": func(ctx context.Context, raw json.RawMessage) (any, error) {
 			return callTypedTool(ctx, raw, tb.ExecProvisionClearance)

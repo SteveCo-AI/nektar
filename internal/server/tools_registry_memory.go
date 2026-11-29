@@ -964,3 +964,61 @@ func (tb *Toolbox) ExecPinMemoryToSymbol(ctx context.Context, in PinMemoryToSymb
 	}
 	return map[string]any{"ok": true, "pin": pin}, nil
 }
+
+// ListSkillsInput filters verified Active .nkt WASM skills by shard.
+type ListSkillsInput struct {
+	Shard string `json:"shard,omitempty"`
+}
+
+// RunSkillToolInput invokes a verified Active .nkt WASM skill via MCP/REST.
+type RunSkillToolInput struct {
+	Shard     string `json:"shard,omitempty"`
+	SkillName string `json:"skillName"`
+	Input     string `json:"input,omitempty"`
+}
+
+// ExecListSkills returns all verified Active .nkt skills stored locally.
+func (tb *Toolbox) ExecListSkills(ctx context.Context, in ListSkillsInput) (any, error) {
+	skills, err := tb.mem.ListSkills(ctx, strings.TrimSpace(in.Shard))
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "skills": skills}, nil
+}
+
+// ExecRunSkill executes a verified Active .nkt WASM skill under Cedar policy.
+func (tb *Toolbox) ExecRunSkill(ctx context.Context, in RunSkillToolInput) (any, error) {
+	cc := CallerContextFor(ctx, policy.Principal{})
+	res, err := tb.mem.RunSkill(ctx, memory.RunSkillInput{
+		Shard:     strings.TrimSpace(in.Shard),
+		SkillName: strings.TrimSpace(in.SkillName),
+		Input:     []byte(in.Input),
+		Principal: cc.Principal,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"ok":               true,
+		"output":           string(res.Output),
+		"elapsedMs":        res.ElapsedMs,
+		"receiptToken":     res.ReceiptToken,
+		"decisionReceipts": res.DecisionReceipts,
+	}, nil
+}
+
+// ExecAttestWebOrigin executes a blind-witnessed TLS 1.3 zkTLS fetch + BN254 PLONK origin proof.
+func (tb *Toolbox) ExecAttestWebOrigin(ctx context.Context, in memory.AttestWebOriginInput) (any, error) {
+	if cc := CallerContextFor(ctx, policy.Principal{}); cc.FromHTTP && !cc.IsOperator {
+		return nil, errors.New("operator token required for attestWebOrigin")
+	}
+	res, err := tb.mem.AttestWebOrigin(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"ok":          true,
+		"fragment":    res.Fragment,
+		"attestation": res.Attestation,
+	}, nil
+}

@@ -43,15 +43,25 @@ type CapsuleExportResult struct {
 	SizeBytes      int    `json:"sizeBytes"`
 }
 
+// CapsuleImportOpts controls capsule import authorization, decryption, and 3-way merge behavior.
+type CapsuleImportOpts struct {
+	Principal     *policy.Principal
+	UnwrapDEK     func(memrepo.CapsuleEnvelopeHeader) ([]byte, error)
+	MergeStrategy string            // "" | "auto" (3-way, quarantine on conflict) | "ours" | "theirs" | "quarantine"
+	Resolutions   map[string]string // optional per-path conflict resolutions
+}
+
 // CapsuleImportResult summarizes a verified .nkt Memory Capsule import (or Market fork/merge).
 type CapsuleImportResult struct {
-	Repo            string                       `json:"repo"`
-	Branch          string                       `json:"branch"`
-	ImportedCommits int                          `json:"importedCommits"`
-	ImportedFrags   int                          `json:"importedFragments"`
-	ImportedSeqs    []int64                      `json:"importedSeqs,omitempty"`
-	MergeCommitHash string                       `json:"mergeCommitHash,omitempty"`
-	Verification    *memrepo.CapsuleVerifyReport `json:"verification"`
+	Repo             string                       `json:"repo"`
+	Branch           string                       `json:"branch"`
+	ImportedCommits  int                          `json:"importedCommits"`
+	ImportedFrags    int                          `json:"importedFragments"`
+	ImportedSeqs     []int64                      `json:"importedSeqs,omitempty"`
+	MergeCommitHash  string                       `json:"mergeCommitHash,omitempty"`
+	QuarantineBranch string                       `json:"quarantineBranch,omitempty"`
+	MergeConflicts   []memrepo.MergeConflict      `json:"mergeConflicts,omitempty"`
+	Verification     *memrepo.CapsuleVerifyReport `json:"verification"`
 }
 
 // CapsuleInspectResult is a read-only offline verification & preview summary of a .nkt Capsule.
@@ -601,6 +611,13 @@ func (s *Service) ImportVerifiedCapsule(
 //
 //nolint:revive // exported signature preserved for cross-package callers
 func (s *Service) ImportCapsuleAuthorized(ctx context.Context, raw []byte, chirpURL, targetRepo, targetBranch string, mergeIntoMain bool, principal *policy.Principal) (*CapsuleImportResult, error) {
+	return s.ImportCapsuleWithOpts(ctx, raw, chirpURL, targetRepo, targetBranch, mergeIntoMain, &CapsuleImportOpts{Principal: principal})
+}
+
+// ImportCapsuleWithOpts verifies and imports a .nkt Memory Capsule with explicit 3-way merge strategy/resolutions.
+//
+//nolint:revive // exported API
+func (s *Service) ImportCapsuleWithOpts(ctx context.Context, raw []byte, chirpURL, targetRepo, targetBranch string, mergeIntoMain bool, opts *CapsuleImportOpts) (*CapsuleImportResult, error) {
 	if len(raw) == 0 && strings.TrimSpace(chirpURL) != "" {
 		var err error
 		raw, err = bstack.ResolveChirp(s.objects, strings.TrimSpace(chirpURL))
@@ -608,7 +625,34 @@ func (s *Service) ImportCapsuleAuthorized(ctx context.Context, raw []byte, chirp
 			return nil, fmt.Errorf("memory: resolve capsule chirp: %w", err)
 		}
 	}
-	return s.ImportCapsuleStream(ctx, bytes.NewReader(raw), targetRepo, targetBranch, mergeIntoMain, principal, nil)
+	var (
+		principal   *policy.Principal
+		unwrapDEK   func(memrepo.CapsuleEnvelopeHeader) ([]byte, error)
+		strategy    string
+		resolutions map[string]string
+	)
+	if opts != nil {
+		principal = opts.Principal
+		unwrapDEK = opts.UnwrapDEK
+		strategy = opts.MergeStrategy
+		resolutions = opts.Resolutions
+	}
+	capObj, err := memrepo.ReadCapsuleStream(bytes.NewReader(raw), memrepo.CapsuleVerifyOpts{
+		Objects:   s.objects,
+		UnwrapDEK: unwrapDEK,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.importDecodedCapsule(ctx, importCapsuleReq{
+		capObj:        capObj,
+		targetRepo:    targetRepo,
+		targetBranch:  targetBranch,
+		mergeIntoMain: mergeIntoMain,
+		principal:     principal,
+		mergeStrategy: strategy,
+		resolutions:   resolutions,
+	})
 }
 
 func (s *Service) resolveLocalBaseAnchor(targetRepo string, capObj *memrepo.MemoryCapsule, mergeIntoMain bool) *store.BatchAnchor {
@@ -666,11 +710,70 @@ func (s *Service) checkCapsuleAnchorConflicts(targetRepo, anchorTargetShard stri
 }
 
 type preparedCapsuleMerge struct {
-	prep    *preparedFileSnapshot
-	parents []memrepo.ParentRef
-	genPub  string
-	genID   string
-	expHead string
+	prep      *preparedFileSnapshot
+	parents   []memrepo.ParentRef
+	genPub    string
+	genID     string
+	expHead   string
+	conflicts []memrepo.MergeConflict
+}
+
+func (s *Service) buildCombinedCapsuleProjection(
+	ctx context.Context,
+	targetRepo string,
+	capObj *memrepo.MemoryCapsule,
+	principal policy.Principal,
+) (*memrepo.GoGitProjection, map[string]memrepo.TreeObject, map[string]memrepo.BlobObject, error) {
+	rows, err := s.db.ListAllMemCommits(targetRepo)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	commits := make([]memrepo.CommitObject, 0, len(rows)+len(capObj.Commits))
+	seenCommit := make(map[string]bool, len(rows)+len(capObj.Commits))
+	for _, r := range rows {
+		c := commitFromRow(r)
+		if !seenCommit[c.CommitHash] {
+			seenCommit[c.CommitHash] = true
+			commits = append(commits, c)
+		}
+	}
+	trees, blobs, _ := s.collectCommitDAGObjects(targetRepo, commits, principal, false, false)
+	projTrees, projBlobs, _ := s.prepareProjectionTreesAndBlobs(ctx, trees, blobs, principal, false)
+
+	for _, c := range capObj.Commits {
+		if !seenCommit[c.CommitHash] {
+			seenCommit[c.CommitHash] = true
+			commits = append(commits, c)
+		}
+	}
+	for th, tr := range capObj.Trees {
+		if _, exists := projTrees[th]; !exists {
+			projTrees[th] = tr
+		}
+	}
+	for bh, b := range capObj.Blobs {
+		if _, exists := projBlobs[bh]; !exists {
+			projBlobs[bh] = b
+		}
+	}
+	proj, err := memrepo.BuildGoGitRepo(commits, projTrees, projBlobs, nil, nil, s.objects)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return proj, projTrees, projBlobs, nil
+}
+
+func normalizeCapsuleMergeStrategy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "ours":
+		return "ours"
+	case "theirs":
+		return "theirs"
+	case "quarantine":
+		return "quarantine"
+	default:
+		return ""
+	}
 }
 
 func (s *Service) prepareCapsuleMerge(
@@ -678,38 +781,28 @@ func (s *Service) prepareCapsuleMerge(
 	targetRepo, dstBranch string,
 	capObj *memrepo.MemoryCapsule,
 	lastHead memrepo.CommitObject,
+	principal *policy.Principal,
+	strategy string,
+	resolutions map[string]string,
 ) (*preparedCapsuleMerge, error) {
 	out := &preparedCapsuleMerge{}
-	mergedEntries := make(map[string]memrepo.TreeEntry)
+	var curCommit *memrepo.CommitObject
 	if curBr, bErr := s.db.GetMemBranch(targetRepo, dstBranch); bErr == nil && curBr.HeadCommit != "" {
 		out.expHead = curBr.HeadCommit
 		out.genPub = curBr.GenesisPub
 		out.genID = curBr.GenesisShardID
 		if curRow, rErr := s.db.GetMemCommit(curBr.HeadCommit); rErr == nil {
-			curC := commitFromRow(curRow)
-			if curTree, ctErr := s.loadTreeObject(curC.TreeHash); ctErr == nil && curTree != nil {
-				for _, e := range curTree.Entries {
-					mergedEntries[e.Path] = e
-				}
-			}
+			cc := commitFromRow(curRow)
+			curCommit = &cc
 			out.parents = append(out.parents, memrepo.ParentRef{
-				CommitHash: curC.CommitHash,
-				AnchorTxID: curC.AnchorTxID,
+				CommitHash: cc.CommitHash,
+				AnchorTxID: cc.AnchorTxID,
 			})
 		}
 	}
 	if out.genPub == "" || out.genID == "" {
 		localAnchors, _ := s.db.ListAnchors(targetRepo)
 		out.genPub, out.genID, _ = s.resolveRepoGenesis(ctx, targetRepo, localAnchors)
-	}
-	if srcEntries, fErr := memrepo.FlattenTreeFromMap(lastHead.TreeHash, capObj.Trees); fErr == nil {
-		for _, e := range srcEntries {
-			mergedEntries[e.Path] = e
-		}
-	} else if tr, ok := capObj.Trees[lastHead.TreeHash]; ok {
-		for _, e := range tr.Entries {
-			mergedEntries[e.Path] = e
-		}
 	}
 	sellerAnchorTx := lastHead.AnchorTxID
 	if sellerAnchorTx == "" && len(capObj.Anchors) > 0 {
@@ -720,16 +813,72 @@ func (s *Service) prepareCapsuleMerge(
 		AnchorTxID:  sellerAnchorTx,
 		RepoGenesis: capObj.GenesisShardID,
 	})
+
+	msg := fmt.Sprintf("Fork & merge verified capsule %s (%d commits)", capObj.Repo, len(capObj.Commits))
+
+	// Fast-path: target branch has no commits yet -> preserve all capsule tree entries directly.
+	if curCommit == nil {
+		mergedEntries := make(map[string]memrepo.TreeEntry)
+		if srcEntries, fErr := memrepo.FlattenTreeFromMap(lastHead.TreeHash, capObj.Trees); fErr == nil {
+			for _, e := range srcEntries {
+				mergedEntries[e.Path] = e
+			}
+		} else if tr, ok := capObj.Trees[lastHead.TreeHash]; ok {
+			for _, e := range tr.Entries {
+				mergedEntries[e.Path] = e
+			}
+		}
+		prep, pErr := s.prepareFileSnapshot(
+			ctx, targetRepo, nil, msg, "capsule-merge",
+			&commitSnapshotOpts{PreservedEntries: mergedEntries},
+		)
+		if pErr != nil {
+			return nil, fmt.Errorf("memory: prepare capsule merge: %w", pErr)
+		}
+		out.prep = prep
+		return out, nil
+	}
+
+	// Target branch already has commits: perform a true LCA 3-way merge via go-git/v5 Commit.MergeBase()
+	// so local edits are never silently overwritten by an incoming capsule.
+	readPrincipal := ownerPrincipal()
+	if principal != nil && principal.ID != "" {
+		readPrincipal = *principal
+	}
+	proj, combinedTrees, combinedBlobs, err := s.buildCombinedCapsuleProjection(ctx, targetRepo, capObj, readPrincipal)
+	if err != nil {
+		return nil, fmt.Errorf("memory: build capsule 3-way projection: %w", err)
+	}
+	normStrategy := normalizeCapsuleMergeStrategy(strategy)
+	mergeRes, err := memrepo.ThreeWayMergeTrees(
+		proj,
+		curCommit.CommitHash,
+		lastHead.CommitHash,
+		combinedTrees,
+		combinedBlobs,
+		s.objects,
+		resolutions,
+		normStrategy,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("memory: capsule 3-way merge: %w", err)
+	}
+	if len(mergeRes.Conflicts) > 0 {
+		out.conflicts = mergeRes.Conflicts
+		return out, nil
+	}
+
+	existingByPath, existingByContent := s.collectStoredTreeMeta(combinedTrees, curCommit.TreeHash, lastHead.TreeHash)
 	prep, pErr := s.prepareFileSnapshot(
-		ctx,
-		targetRepo,
-		nil,
-		fmt.Sprintf("Fork & merge verified capsule %s (%d commits)", capObj.Repo, len(capObj.Commits)),
-		"capsule-merge",
-		&commitSnapshotOpts{PreservedEntries: mergedEntries},
+		ctx, targetRepo, mergeRes.MergedFiles, msg, "capsule-merge",
+		&commitSnapshotOpts{
+			PreservedEntries:  mergeRes.PreservedEncrypted,
+			ExistingEntries:   existingByPath,
+			ExistingByContent: existingByContent,
+		},
 	)
 	if pErr != nil {
-		return nil, fmt.Errorf("memory: prepare capsule merge: %w", pErr)
+		return nil, fmt.Errorf("memory: prepare capsule 3-way merge snapshot: %w", pErr)
 	}
 	out.prep = prep
 	return out, nil
@@ -935,6 +1084,8 @@ type importCapsuleReq struct {
 	targetBranch  string
 	mergeIntoMain bool
 	principal     *policy.Principal
+	mergeStrategy string
+	resolutions   map[string]string
 }
 
 func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq) (*CapsuleImportResult, error) {
@@ -973,11 +1124,25 @@ func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq
 		lastHead = cap.Commits[len(cap.Commits)-1]
 	}
 
-	var mergePlan *preparedCapsuleMerge
+	var (
+		mergePlan        *preparedCapsuleMerge
+		quarantineBranch string
+		mergeConflicts   []memrepo.MergeConflict
+	)
+	normStrategy := normalizeCapsuleMergeStrategy(req.mergeStrategy)
 	if req.mergeIntoMain && lastHead.CommitHash != "" {
-		mergePlan, err = s.prepareCapsuleMerge(ctx, targetRepo, dstBranch, cap, lastHead)
-		if err != nil {
-			return nil, err
+		if normStrategy == "quarantine" {
+			quarantineBranch = importBranch
+		} else {
+			mergePlan, err = s.prepareCapsuleMerge(ctx, targetRepo, dstBranch, cap, lastHead, req.principal, normStrategy, req.resolutions)
+			if err != nil {
+				return nil, err
+			}
+			if mergePlan != nil && len(mergePlan.conflicts) > 0 {
+				mergeConflicts = mergePlan.conflicts
+				quarantineBranch = importBranch
+				mergePlan = nil
+			}
 		}
 	}
 
@@ -1000,7 +1165,7 @@ func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq
 		if err := persistCapsuleTransitionsAndAnchorsTx(rtx, cap, ver, targetRepo, anchorTargetShard, isForeignImport); err != nil {
 			return err
 		}
-		if mergePlan != nil {
+		if mergePlan != nil && mergePlan.prep != nil {
 			mc, mErr := s.commitFileSnapshotTx(
 				ctx, rtx, targetRepo, dstBranch, mergePlan.parents,
 				mergePlan.prep, mergePlan.genPub, mergePlan.genID,
@@ -1020,24 +1185,22 @@ func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq
 		return nil, err
 	}
 
-	s.projCacheMu.Lock()
-	if s.projCache != nil {
-		delete(s.projCache, targetRepo)
-	}
-	s.projCacheMu.Unlock()
+	s.invalidateProjectionCache()
 
 	if importedFrags > 0 || mergeCommitHash != "" {
 		s.notifyRemember(targetRepo)
 	}
 
 	return &CapsuleImportResult{
-		Repo:            targetRepo,
-		Branch:          dstBranch,
-		ImportedCommits: importedCommits,
-		ImportedFrags:   importedFrags,
-		ImportedSeqs:    importedSeqs,
-		MergeCommitHash: mergeCommitHash,
-		Verification:    ver,
+		Repo:             targetRepo,
+		Branch:           dstBranch,
+		ImportedCommits:  importedCommits,
+		ImportedFrags:    importedFrags,
+		ImportedSeqs:     importedSeqs,
+		MergeCommitHash:  mergeCommitHash,
+		QuarantineBranch: quarantineBranch,
+		MergeConflicts:   mergeConflicts,
+		Verification:     ver,
 	}, nil
 }
 

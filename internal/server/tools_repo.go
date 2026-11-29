@@ -323,7 +323,11 @@ func (tb *Toolbox) execRepoCapsuleIO(ctx context.Context, action, repo string, i
 	if in.MergeIntoMain != nil {
 		merge = *in.MergeIntoMain
 	}
-	return tb.mem.ImportCapsuleAuthorized(ctx, raw, in.ChirpURL, repo, in.TargetBranch, merge, principalPtr)
+	return tb.mem.ImportCapsuleWithOpts(ctx, raw, in.ChirpURL, repo, in.TargetBranch, merge, &memory.CapsuleImportOpts{
+		Principal:     principalPtr,
+		MergeStrategy: in.Strategy,
+		Resolutions:   in.Resolutions,
+	})
 }
 
 func (tb *Toolbox) execRepoProve(ctx context.Context, repo string, in RepoToolInput, cc CallerContext) (any, error) {

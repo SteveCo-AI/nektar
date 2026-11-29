@@ -14,6 +14,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/memrepo"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
@@ -398,7 +399,54 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 	if err := s.db.UpdateBatchZKLeaves(shard, step.nextN, zkRootHex, batchMetaJSON, seqs, zkLeavesHex); err != nil {
 		return nil, fmt.Errorf("memory: persist batch zk leaves: %w", err)
 	}
+	s.recordAnchorTag(ctx, shard, batch)
+	s.invalidateProjectionCache()
 	return &batch, nil
+}
+
+// recordAnchorTag automatically pins an immutable signed Git checkpoint tag ("anchor/<N>")
+// to the shard's current head commit so every BSV anchor batch is immediately addressable
+// in ResolveCommitRef, RepoDiff, RepoBlame, ExportCapsule --since, and Recall --at.
+func (s *Service) recordAnchorTag(ctx context.Context, shard string, batch store.BatchAnchor) {
+	tagName := fmt.Sprintf("anchor/%d", batch.N)
+	if _, err := s.db.GetMemTag(shard, tagName); err == nil {
+		return
+	}
+	var headCommit string
+	if br, err := s.db.GetMemBranch(shard, memrepo.DefaultBranch); err == nil && br.HeadCommit != "" {
+		headCommit = br.HeadCommit
+	} else if commits, err := s.db.ListMemCommits(shard, "", 1); err == nil && len(commits) > 0 {
+		headCommit = commits[0].CommitHash
+	}
+	if headCommit == "" {
+		return
+	}
+	msg := fmt.Sprintf("BSV NektarAnchor batch n=%d tx=%s", batch.N, batch.TxID)
+	authorPub := s.commitAuthorPubHex(ctx)
+	signable, _ := core.CanonicalJSON(map[string]any{
+		"repo":       shard,
+		"tag":        tagName,
+		"commitHash": headCommit,
+		"anchorTxid": batch.TxID,
+		"anchorN":    batch.N,
+		"message":    msg,
+		"timestamp":  batch.CreatedAt,
+	})
+	var sigHex string
+	if sigBytes, err := s.port.SignDigest(ctx, core.DSHA256(core.Concat([]byte("nektar:tag:v1"), signable))); err == nil {
+		sigHex = hex.EncodeToString(sigBytes)
+	}
+	_ = s.db.SaveMemTag(store.MemTagRow{
+		Repo:       shard,
+		Tag:        tagName,
+		CommitHash: headCommit,
+		AnchorTxID: batch.TxID,
+		AnchorN:    batch.N,
+		Message:    msg,
+		AuthorPub:  authorPub,
+		Signature:  sigHex,
+		CreatedAt:  batch.CreatedAt,
+	})
 }
 
 // ProveCompact constructs an O(log N) MMR CompactProofBundle proving (shard, seq) directly against

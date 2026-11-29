@@ -314,7 +314,8 @@ func TestIngest_MarketSellScrubGateAndOfflineVerifiableCapsule(t *testing.T) {
 		t.Fatalf("ExportCapsuleStream: %v", err)
 	}
 	_, rep, err := memrepo.VerifyCapsuleStream(ctx, bytes.NewReader(capBuf.Bytes()), memrepo.CapsuleVerifyOpts{
-		Objects: mem.Objects(),
+		Objects:    mem.Objects(),
+		MemoryMode: true,
 	})
 	if err != nil || rep == nil || !rep.OK {
 		t.Fatalf("exported .nkt capsule failed offline verification: err=%v rep=%+v", err, rep)

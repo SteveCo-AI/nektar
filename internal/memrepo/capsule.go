@@ -32,6 +32,12 @@ const (
 	CapsuleModePlainZstd byte = 0x00
 	// CapsuleModeAEAD indicates an outer BRC-42/ECDH AES-256-GCM chunked envelope wrapping the zstd CBOR Sequence.
 	CapsuleModeAEAD byte = 0x01
+
+	// Non-critical odd CBOR extension keys on CapsuleHeader (RFC-003: older readers preserve/skip cleanly).
+	HeaderExtHasActiveSkill uint64 = 105
+	HeaderExtSkillTier      uint64 = 107
+	HeaderExtWasmSHA256     uint64 = 109
+	HeaderExtOriginAttest   uint64 = 111
 )
 
 // CapsuleEnvelopeHeader is the authenticated plaintext CBOR header (AAD) of an encrypted (mode 0x01) .nkt capsule.
@@ -159,10 +165,11 @@ type CapsuleVerifyReport struct {
 	TrailerVerified      bool            `json:"trailerVerified"`
 	TrailerSignerPub     string          `json:"trailerSignerPub,omitempty"`
 	EncryptedEnvelope    bool            `json:"encryptedEnvelope,omitempty"`
-	SettledByN           map[int64]bool  `json:"-"`
-	BlockHeightByN       map[int64]int64 `json:"-"`
-	GenesisShardID       string          `json:"genesisShardId,omitempty"`
-	Reason               string          `json:"reason,omitempty"`
+	SettledByN           map[int64]bool         `json:"-"`
+	BlockHeightByN       map[int64]int64        `json:"-"`
+	GenesisShardID       string                 `json:"genesisShardId,omitempty"`
+	Skills               []VerifiedSkillSummary `json:"skills,omitempty"`
+	Reason               string                 `json:"reason,omitempty"`
 }
 
 // IsCapsuleBytes reports whether raw starts with the NKTCAP1 binary framing magic.
@@ -250,6 +257,9 @@ func VerifyCapsuleWithOpts(
 	}
 
 	if !verifyCapsuleObjects(cap, opts, rep) {
+		return rep, nil
+	}
+	if !verifyCapsuleSkills(cap, opts, rep) {
 		return rep, nil
 	}
 	if !verifyCapsuleTransitions(cap, rep) {

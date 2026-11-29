@@ -42,6 +42,8 @@ var cliCommands = map[string]func([]string) error{
 	"repo":          cmdRepo,
 	"watch":         cmdWatch,
 	"unwatch":       cmdUnwatch,
+	"skill":         cmdSkill,
+	"attest-url":    cmdAttestURL,
 	"ontology":      cmdOntology,
 	"recall":        cmdRecall,
 	"anchor":        cmdAnchor,

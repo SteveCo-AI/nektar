@@ -31,6 +31,7 @@ const (
 	ActionSubmitAnnounce = "submit:announce"
 	ActionBboxSend       = "bbox:send"
 	ActionEgressTopup    = "egress:topup"
+	ActionZktlsWitness   = "zktls:witness"
 	ActionLookupPrefix   = "lookup:"
 
 	defaultPrefixTTL        = 10 * time.Minute
@@ -50,6 +51,7 @@ type FeeSchedule struct {
 	SubmitOfferSats        uint64            `json:"submitOfferSats"`
 	SubmitAnnounceSats     uint64            `json:"submitAnnounceSats"`
 	BboxSendSats           uint64            `json:"bboxSendSats"`
+	ZktlsWitnessSats       uint64            `json:"zktlsWitnessSats"`
 	EgressSatsPer100Events uint64            `json:"egressSatsPer100Events"`
 	EgressMinTopupSats     uint64            `json:"egressMinTopupSats"`
 	LookupPrices           map[string]uint64 `json:"lookupPrices,omitempty"` // e.g. {"history": 5, "export": 20}
@@ -103,6 +105,7 @@ func DefaultFeeSchedule(preset string) FeeSchedule {
 			SubmitOfferSats:        2,
 			SubmitAnnounceSats:     0,
 			BboxSendSats:           2,
+			ZktlsWitnessSats:       5,
 			EgressSatsPer100Events: 10,
 			EgressMinTopupSats:     defaultMinTopupSats,
 			LookupPrices:           map[string]uint64{"history": 5, "export": 20},
@@ -145,6 +148,7 @@ func LoadFeeSchedule(getenv func(string) string) FeeSchedule {
 	parseU64("NEKTAR_HUB_SUBMIT_OFFER_SATS", &fs.SubmitOfferSats)
 	parseU64("NEKTAR_HUB_SUBMIT_ANNOUNCE_SATS", &fs.SubmitAnnounceSats)
 	parseU64("NEKTAR_HUB_BBOX_SEND_SATS", &fs.BboxSendSats)
+	parseU64("NEKTAR_HUB_ZKTLS_WITNESS_SATS", &fs.ZktlsWitnessSats)
 	parseU64("NEKTAR_HUB_EGRESS_SATS_PER_100", &fs.EgressSatsPer100Events)
 	parseU64("NEKTAR_HUB_EGRESS_MIN_TOPUP_SATS", &fs.EgressMinTopupSats)
 	parseU64("NEKTAR_HUB_ACCEPT_THRESHOLD_SATS", &fs.AcceptThresholdSats)
@@ -209,7 +213,7 @@ func (f *FeeSchedule) Normalize() {
 
 // HasAnyFees reports whether any of the 4 Hub fee valves has a non-zero price.
 func (f FeeSchedule) HasAnyFees() bool {
-	if f.SubmitWantSats > 0 || f.SubmitOfferSats > 0 || f.SubmitAnnounceSats > 0 || f.BboxSendSats > 0 || f.EgressSatsPer100Events > 0 {
+	if f.SubmitWantSats > 0 || f.SubmitOfferSats > 0 || f.SubmitAnnounceSats > 0 || f.BboxSendSats > 0 || f.ZktlsWitnessSats > 0 || f.EgressSatsPer100Events > 0 {
 		return true
 	}
 	for _, p := range f.LookupPrices {

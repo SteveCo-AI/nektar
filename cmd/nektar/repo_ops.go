@@ -281,6 +281,7 @@ func cmdRepoImport(args []string) error {
 	targetRepo := fs.String("repo", "", "target local repo name")
 	targetBranch := fs.String("branch", "main", "target branch")
 	merge := fs.Bool("merge", true, "fork & merge preserving seller UTXO parent lineage")
+	strategy := fs.String("strategy", "", "3-way merge strategy on conflict: auto (quarantine on conflict) | ours | theirs | quarantine")
 	dataDir := fs.String("data-dir", "", "data directory override")
 	netName := fs.String("network", "", "network override")
 	pos, err := parseRepoArgs(fs, args)
@@ -288,7 +289,7 @@ func cmdRepoImport(args []string) error {
 		return err
 	}
 	if len(pos) == 0 {
-		return errors.New("usage: nektar repo import <file.nkt | chirp://...> [-repo target] [-branch main] [-merge=true]")
+		return errors.New("usage: nektar repo import <file.nkt | chirp://...> [-repo target] [-branch main] [-merge=true] [-strategy auto|ours|theirs|quarantine]")
 	}
 	source := pos[0]
 
@@ -312,6 +313,9 @@ func cmdRepoImport(args []string) error {
 			"chirpUrl":      chirpURL,
 			"mergeIntoMain": *merge,
 		}
+		if strings.TrimSpace(*strategy) != "" {
+			payload["strategy"] = strings.TrimSpace(*strategy)
+		}
 		if len(raw) > 0 {
 			payload["capsuleBase64"] = base64.StdEncoding.EncodeToString(raw)
 		}
@@ -330,7 +334,9 @@ func cmdRepoImport(args []string) error {
 	}
 	defer cleanup()
 
-	res, err := mem.ImportCapsule(ctx, raw, chirpURL, *targetRepo, *targetBranch, *merge)
+	res, err := mem.ImportCapsuleWithOpts(ctx, raw, chirpURL, *targetRepo, *targetBranch, *merge, &memory.CapsuleImportOpts{
+		MergeStrategy: *strategy,
+	})
 	if err != nil {
 		return err
 	}

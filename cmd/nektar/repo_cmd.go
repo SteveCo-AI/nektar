@@ -43,6 +43,8 @@ func cmdRepo(args []string) error {
 		return cmdRepoVerify(rest)
 	case "checkout":
 		return cmdRepoCheckout(rest)
+	case "bisect":
+		return cmdRepoBisect(rest)
 	default:
 		printRepoUsage()
 		return fmt.Errorf("unknown repo subcommand %q", sub)
@@ -63,7 +65,42 @@ Usage:
   nektar repo export <repo> [-out repo.nkt]       Export a self-verifying .nkt CHIRP Memory Capsule
   nektar repo import <file.nkt | chirp://...>     Verify SPV proofs and fork/merge a .nkt Capsule
   nektar repo verify <file.nkt>                   Verify a .nkt Capsule offline (commits, MPE, anchors)
-  nektar repo checkout <repo> [-dir ./out]        Materialize a real .git workspace (MemFS) on disk`)
+  nektar repo checkout <repo> [-dir ./out]        Materialize a real .git workspace (MemFS) on disk
+  nektar repo bisect <repo> -query "..."          O(log N) epistemic bisect between -good and -bad refs`)
+}
+
+func cmdRepoBisect(args []string) error {
+	fs := flag.NewFlagSet("repo bisect", flag.ExitOnError)
+	goodRef := fs.String("good", "", "optional known-good commit/tag (e.g. anchor/0)")
+	badRef := fs.String("bad", "main", "bad commit/branch/tag (defaults to main)")
+	query := fs.String("query", "", "claim/substring to pinpoint in commit history")
+	dataDir := fs.String("data-dir", "", "data directory override")
+	netName := fs.String("network", "", "network override")
+	pos, err := parseRepoArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 || strings.TrimSpace(*query) == "" {
+		return errors.New("usage: nektar repo bisect <repo> -query \"...\" [-good anchor/0] [-bad main]")
+	}
+	repo := pos[0]
+	dir := resolveRepoDataDir(*dataDir, *netName)
+	ctx := context.Background()
+	mem, cleanup, err := openNode(ctx, *netName, dir)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	res, err := mem.RepoBisect(ctx, memory.RepoBisectInput{
+		Repo:    repo,
+		GoodRef: strings.TrimSpace(*goodRef),
+		BadRef:  strings.TrimSpace(*badRef),
+		Query:   strings.TrimSpace(*query),
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(res)
 }
 
 // parseRepoArgs reorders flags before positional arguments so callers can pass either

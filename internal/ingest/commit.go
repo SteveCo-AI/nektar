@@ -262,11 +262,11 @@ func finalizeChunks(normPath string, chunks []Chunk, mustScrub bool) ([]string, 
 func (s *Service) executeIngestPlan(
 	ctx context.Context,
 	req Request,
-	repo, branch string,
 	ops []plannedFileOp,
 	stateMap map[string]ingestedFileState,
 	res *Result,
 ) error {
+	repo, branch := res.Repo, res.Branch
 	activeByPath := s.collectActiveSeqsByPath(repo)
 	cls := strings.TrimSpace(req.Class)
 	if cls == "" {

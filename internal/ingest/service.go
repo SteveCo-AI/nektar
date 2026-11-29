@@ -161,7 +161,7 @@ func (s *Service) Run(ctx context.Context, req Request) (*Result, error) {
 		return res, fmt.Errorf("ingest: blocked %d file(s) containing secrets (%s)", len(blocked), blocked[0].Path)
 	}
 
-	if err := s.executeIngestPlan(ctx, req, repo, branch, planned, stateMap, res); err != nil {
+	if err := s.executeIngestPlan(ctx, req, planned, stateMap, res); err != nil {
 		return nil, err
 	}
 	s.saveRepoIngestState(repo, branch, stateMap)

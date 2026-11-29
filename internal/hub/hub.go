@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/lightwebinc/bbox/boxrec"
 	bboxmod "github.com/lightwebinc/bbox/module"
@@ -152,6 +153,9 @@ type Node struct {
 	sseStopCh           chan struct{}
 	sseCloseOnce        sync.Once
 	wg                  sync.WaitGroup
+	zktlsMu             sync.Mutex
+	zktlsKey            *ec.PrivateKey
+	allowTestLoopback   bool
 }
 
 // NewNode constructs an embedded durable Hub Node mounting Nektar's market lanes + Lightweb Go modules.
@@ -665,5 +669,8 @@ func (n *Node) Handler() http.Handler {
 	// Zero-sat verifiable Hub work bounties — lets fresh 0-sat nodes earn their initial BSV float!
 	mux.HandleFunc("GET /work-bounties", n.handleWorkBountiesList)
 	mux.HandleFunc("POST /work-bounties/submit", n.handleWorkBountiesSubmit)
+	// Blind-witness zkTLS TLS 1.3 notary proxy (BRC-105 metered, zero plaintext visibility).
+	mux.HandleFunc("GET /v1/zktls/pubkey", n.handleZktlsPubkey)
+	mux.HandleFunc("GET /v1/zktls/proxy", n.handleZktlsProxy)
 	return mux
 }

@@ -66,13 +66,15 @@ type SellCapsuleInput struct {
 
 // ImportCapsuleInput drives the 1-call `importCapsule` verb across MCP, REST, A2A, and CLI (`nektar import`).
 type ImportCapsuleInput struct {
-	Source         string `json:"source,omitempty"`
-	CapsuleBase64  string `json:"capsuleBase64,omitempty"`
-	Repo           string `json:"repo,omitempty"`
-	Shard          string `json:"shard,omitempty"`
-	Branch         string `json:"branch,omitempty"`
-	CreatorHandle  string `json:"creatorHandle,omitempty"`
-	JoinCreatorHub *bool  `json:"joinCreatorHub,omitempty"`
+	Source         string            `json:"source,omitempty"`
+	CapsuleBase64  string            `json:"capsuleBase64,omitempty"`
+	Repo           string            `json:"repo,omitempty"`
+	Shard          string            `json:"shard,omitempty"`
+	Branch         string            `json:"branch,omitempty"`
+	Strategy       string            `json:"strategy,omitempty"`
+	Resolutions    map[string]string `json:"resolutions,omitempty"`
+	CreatorHandle  string            `json:"creatorHandle,omitempty"`
+	JoinCreatorHub *bool             `json:"joinCreatorHub,omitempty"`
 }
 
 func normalizeCapsuleDomains(domains []string, single string) []string {
@@ -654,7 +656,11 @@ func (tb *Toolbox) ExecImportCapsule(ctx context.Context, in ImportCapsuleInput)
 		return nil, err
 	}
 
-	impRes, err := tb.mem.ImportCapsuleAuthorized(ctx, raw, chirpURL, firstNonEmpty(in.Repo, in.Shard), in.Branch, true, principalPtr)
+	impRes, err := tb.mem.ImportCapsuleWithOpts(ctx, raw, chirpURL, firstNonEmpty(in.Repo, in.Shard), in.Branch, true, &memory.CapsuleImportOpts{
+		Principal:     principalPtr,
+		MergeStrategy: in.Strategy,
+		Resolutions:   in.Resolutions,
+	})
 	if err != nil {
 		return nil, err
 	}

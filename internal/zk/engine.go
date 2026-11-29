@@ -39,6 +39,8 @@ const (
 	CircuitMembershipClearance = "membership_clearance_v1"
 	CircuitPrivateDerivation   = "private_derivation_v1"
 	CircuitOnChainVerdict      = "onchain_verdict_v1"
+	CircuitZKTLSOrigin         = "zktls_origin_v1"
+	CircuitZKTLSAES128Origin   = "zktls_aes128_origin_v1"
 )
 
 var (
@@ -232,6 +234,10 @@ func newCircuitInstance(circuitID string) (frontend.Circuit, error) {
 		return &circuits.PrivateDerivationCircuit{}, nil
 	case CircuitOnChainVerdict:
 		return &circuits.OnChainVerdictCircuit{}, nil
+	case CircuitZKTLSOrigin:
+		return &circuits.ZKTLSOriginCircuit{}, nil
+	case CircuitZKTLSAES128Origin:
+		return &circuits.ZKTLSAES128OriginCircuit{}, nil
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnknownCircuit, circuitID)
 	}

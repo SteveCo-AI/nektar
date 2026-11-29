@@ -432,6 +432,14 @@ func (s *Service) BuildRepoGoGitProjectionAuthorized(ctx context.Context, repo s
 	return proj, commits, projTrees, projBlobs, nil
 }
 
+func (s *Service) invalidateProjectionCache() {
+	s.projCacheMu.Lock()
+	if len(s.projCache) > 0 {
+		s.projCache = make(map[string]*cachedGoGitProjection, 8)
+	}
+	s.projCacheMu.Unlock()
+}
+
 // RepoDiffPatch computes Myers unified line-by-line diffs between fromRef and toRef via go-git/v5.
 // If fromRef is empty, diffs toRef against its first parent (or empty tree for root commits).
 func (s *Service) RepoDiffPatch(ctx context.Context, repo, fromRef, toRef string) ([]memrepo.UnifiedFileDiff, error) {
@@ -458,7 +466,8 @@ func (s *Service) RepoDiffPatchAuthorized(ctx context.Context, repo, fromRef, to
 		fromHash = toCommit.Parents[0].CommitHash
 	}
 
-	proj, _, _, _, err := s.BuildRepoGoGitProjectionAuthorized(ctx, repo, principal, disallowBorg)
+	lazySrc := s.newLazyObjectSource(ctx, repo, principal, disallowBorg, nil)
+	proj, err := memrepo.BuildLazyDiffProjection(lazySrc, fromHash, toCommit.CommitHash, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -485,7 +494,8 @@ func (s *Service) RepoBlameAuthorized(ctx context.Context, repo, branch, commitR
 	if err != nil {
 		return nil, err
 	}
-	proj, _, _, _, err := s.BuildRepoGoGitProjectionAuthorized(ctx, repo, principal, disallowBorg)
+	lazySrc := s.newLazyObjectSource(ctx, repo, principal, disallowBorg, nil)
+	proj, err := memrepo.BuildLazyAncestryProjection(lazySrc, []string{c.CommitHash}, relPath, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -14,15 +14,17 @@ func cmdWatch(args []string) error {
 	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", false, "output JSON")
 	listOnly := fs.Bool("list", false, "list currently watched repositories")
+	dataDir := fs.String("data-dir", "", "data directory override")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	rt, err := openRuntime(true)
+	ctx := context.Background()
+	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}
-	defer rt.close()
+	defer rt.closeFn()
 
 	if *listOnly {
 		repos, err := rt.mem.ListWatchedRepos()
@@ -72,6 +74,7 @@ func cmdWatch(args []string) error {
 
 func cmdUnwatch(args []string) error {
 	fs := flag.NewFlagSet("unwatch", flag.ContinueOnError)
+	dataDir := fs.String("data-dir", "", "data directory override")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -79,11 +82,12 @@ func cmdUnwatch(args []string) error {
 	if fs.NArg() > 0 && strings.TrimSpace(fs.Arg(0)) != "" {
 		target = fs.Arg(0)
 	}
-	rt, err := openRuntime(true)
+	ctx := context.Background()
+	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}
-	defer rt.close()
+	defer rt.closeFn()
 	if err := rt.mem.UnwatchWorkspace(target); err != nil {
 		return err
 	}

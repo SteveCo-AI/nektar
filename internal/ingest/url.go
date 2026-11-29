@@ -185,25 +185,30 @@ func (s *htmlExtractState) walk(n *html.Node, skip bool) {
 		return
 	}
 	if n.Type == html.TextNode && !skip {
-		if s.inPre {
-			s.buf.WriteString(n.Data)
-			return
-		}
-		txt := strings.Join(strings.Fields(n.Data), " ")
-		if txt != "" {
-			if s.buf.Len() > 0 {
-				last := s.buf.String()[s.buf.Len()-1]
-				if last != '\n' && last != ' ' && last != '#' {
-					s.buf.WriteByte(' ')
-				}
-			}
-			s.buf.WriteString(txt)
-		}
+		s.emitTextNode(n.Data)
 		return
 	}
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
 		s.walk(c, skip)
 	}
+}
+
+func (s *htmlExtractState) emitTextNode(raw string) {
+	if s.inPre {
+		s.buf.WriteString(raw)
+		return
+	}
+	txt := strings.Join(strings.Fields(raw), " ")
+	if txt == "" {
+		return
+	}
+	if s.buf.Len() > 0 {
+		last := s.buf.String()[s.buf.Len()-1]
+		if last != '\n' && last != ' ' && last != '#' {
+			s.buf.WriteByte(' ')
+		}
+	}
+	s.buf.WriteString(txt)
 }
 
 func isIgnoredHTMLTag(tag string) bool {

@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 
-	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/lightwebinc/bcommon/cbor"
 	"github.com/lightwebinc/bcommon/keyed"
 
@@ -533,14 +532,14 @@ func SealClearanceForRecipient(recipientPubHex string, clr *Clearance) (json.Raw
 	return bstack.SealBboxBody(recipientPubHex, aad, raw)
 }
 
-// OpenSealedClearance decrypts a Clearance bundle addressed to recipientPubHex via a wallet-bound ECDH callback.
-func OpenSealedClearance(recipientPubHex string, ecdhFn func(ephPub *ec.PublicKey) ([]byte, error), shard string, epoch uint64, sealed json.RawMessage) (*Clearance, error) {
-	recPub := strings.ToLower(strings.TrimSpace(recipientPubHex))
-	if recPub == "" || ecdhFn == nil {
-		return nil, errors.New("lattice: recipient pubkey and ECDH callback are required")
+// OpenSealedClearance decrypts a Clearance bundle addressed to opener via BboxOpener.
+func OpenSealedClearance(opener bstack.BboxOpener, shard string, epoch uint64, sealed json.RawMessage) (*Clearance, error) {
+	if opener == nil || len(opener.PubCompressed()) != 33 {
+		return nil, errors.New("lattice: nil recipient opener")
 	}
+	recPub := hex.EncodeToString(opener.PubCompressed())
 	aad := core.Concat([]byte("nektar:lattice:clearance:v1"), core.Field([]byte(shard)), core.U64LE(epoch), core.Field([]byte(recPub)))
-	pt, err := bstack.OpenBboxBodyWithSigner(recPub, ecdhFn, aad, sealed)
+	pt, err := bstack.OpenBboxBodyWithSigner(opener, aad, sealed)
 	if err != nil {
 		return nil, err
 	}

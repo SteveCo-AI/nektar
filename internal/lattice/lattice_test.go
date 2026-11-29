@@ -141,29 +141,32 @@ func TestCLKANoUpwardOrLateralTraversal(t *testing.T) {
 	agentKey, _ := ec.NewPrivateKey()
 	otherKey, _ := ec.NewPrivateKey()
 	agentPub := hex.EncodeToString(agentKey.PubKey().Compressed())
-	otherPub := hex.EncodeToString(otherKey.PubKey().Compressed())
-	ecdhFor := func(priv *ec.PrivateKey) func(*ec.PublicKey) ([]byte, error) {
-		return func(eph *ec.PublicKey) ([]byte, error) {
-			sh, dErr := priv.DeriveSharedSecret(eph)
-			if dErr != nil {
-				return nil, dErr
-			}
-			return sh.Compressed(), nil
-		}
-	}
 	sealedClr, err := SealClearanceForRecipient(agentPub, clr)
 	if err != nil {
 		t.Fatalf("SealClearanceForRecipient: %v", err)
 	}
-	openedClr, err := OpenSealedClearance(agentPub, ecdhFor(agentKey), "vault", 1, sealedClr)
+	openedClr, err := OpenSealedClearance(testKeyOpener{priv: agentKey}, "vault", 1, sealedClr)
 	if err != nil || openedClr.LevelKeyHex != clr.LevelKeyHex {
 		t.Fatalf("OpenSealedClearance mismatch: %+v err=%v", openedClr, err)
 	}
-	if _, err := OpenSealedClearance(otherPub, ecdhFor(otherKey), "vault", 1, sealedClr); err == nil {
+	if _, err := OpenSealedClearance(testKeyOpener{priv: otherKey}, "vault", 1, sealedClr); err == nil {
 		t.Fatal("wrong recipient key opened ECDH-sealed clearance!")
 	}
 	ptCheck, err := OpenWithClearance(envL0General, openedClr, manifest)
 	if err != nil || !bytes.Equal(ptCheck, []byte("level-0-general-secret")) {
 		t.Fatalf("opened clearance decrypt failed: %q err=%v", ptCheck, err)
 	}
+}
+
+type testKeyOpener struct {
+	priv *ec.PrivateKey
+}
+
+func (o testKeyOpener) PubCompressed() []byte { return o.priv.PubKey().Compressed() }
+func (o testKeyOpener) ECDHSharedCompressed(peer *ec.PublicKey) ([]byte, error) {
+	sh, err := o.priv.DeriveSharedSecret(peer)
+	if err != nil {
+		return nil, err
+	}
+	return sh.Compressed(), nil
 }

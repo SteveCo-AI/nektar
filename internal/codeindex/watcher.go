@@ -271,146 +271,8 @@ func (w *Watcher) SyncHead(ctx context.Context, repoID string) (*SyncResult, err
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
-		if isSensitiveFilename(filepath.Base(relPath)) {
-			continue
-		}
-		raw, existsInCommit, rErr := ReadFileAtCommit(repo.RootPath, info.HeadCommit, relPath)
-		if rErr != nil {
-			continue
-		}
-		var symMap map[string]Symbol
-		var syms []Symbol
-		if existsInCommit && !isLikelyBinary(raw) {
-			if scrub := policy.Scrub(string(raw)); scrub.Verdict != policy.ScrubBlocked {
-				if parsed, _, pErr := ParseFile(relPath, raw); pErr == nil {
-					syms = parsed
-					symMap = SymbolMap(parsed)
-				}
-			}
-		}
-
-		activePins, pErr := w.db.ListActiveASTPinsForRepo(repo.RepoID, relPath)
-		if pErr != nil {
-			continue
-		}
-		handledSymbols := make(map[string]bool)
-
-		for _, pin := range activePins {
-			w.clearDirtyForPin(pin.Shard, pin.Seq, pin.RepoID, pin.RelPath, pin.SymbolID)
-			cur, stillExists := symMap[pin.SymbolID]
-			if stillExists && strings.EqualFold(cur.ASTHash, pin.ASTHash) {
-				handledSymbols[pin.SymbolID] = true
-				continue
-			}
-
-			var (
-				status     string
-				text       string
-				reason     string
-				codePins   []core.CodePinRef
-				shortOld   = pin.ASTHash[:min(12, len(pin.ASTHash))]
-				shortHead  = info.HeadCommit[:min(12, len(info.HeadCommit))]
-			)
-			if !stillExists {
-				status = "deleted"
-				reason = fmt.Sprintf("ast_deleted:%s:%s:%s@%s", pin.RelPath, pin.SymbolID, shortOld, shortHead)
-				text = fmt.Sprintf("AST transition (commit %s): symbol %s in %s was deleted (previous AST %s).", shortHead, pin.SymbolID, pin.RelPath, shortOld)
-				res.DeletedPins++
-			} else {
-				status = "drifted"
-				shortNew := cur.ASTHash[:min(12, len(cur.ASTHash))]
-				reason = fmt.Sprintf("ast_drift:%s:%s:%s->%s@%s", pin.RelPath, pin.SymbolID, shortOld, shortNew, shortHead)
-				if pin.Shard == repo.Shard {
-					// Repo's own indexed symbol fragment: supersede directly with the updated AST symbol fragment.
-					text = formatSymbolFragmentText(cur, info.HeadCommit)
-					codePins = []core.CodePinRef{{
-						RepoID:    repo.RepoID,
-						CommitSHA: info.HeadCommit,
-						RelPath:   cur.RelPath,
-						SymbolID:  cur.QualifiedName,
-						ASTHash:   cur.ASTHash,
-						Language:  cur.Language,
-					}}
-					handledSymbols[pin.SymbolID] = true
-					res.UpdatedSymbols++
-				} else {
-					// User/agent memory fragment in another shard pinned to this symbol:
-					// emit a signed append-only AST-drift supersession transition record so citing receipts downgrade to "amber".
-					text = fmt.Sprintf("AST transition (commit %s): pinned symbol %s in %s changed (%s -> %s); prior memory %s#%d requires re-verification.",
-						shortHead, pin.SymbolID, pin.RelPath, shortOld, shortNew, pin.Shard, pin.Seq)
-				}
-				res.DriftedPins++
-			}
-
-			newSeq, _, _, wErr := w.writer.CommitCodeFragment(ctx, CodeFragmentRequest{
-				Shard:         pin.Shard,
-				Path:          fmt.Sprintf("transitions/%s/%s-%s.md", pin.RelPath, sanitizePathToken(pin.SymbolID), shortHead),
-				Text:          text,
-				Class:         "ast_transition",
-				Source:        "codeindex:merkle-automaton",
-				CommitMessage: reason,
-				SupersedesSeq: pin.Seq,
-				CodePins:      codePins,
-			})
-			if wErr != nil {
-				continue
-			}
-			_ = w.db.MarkASTPinDrifted(pin.Shard, pin.Seq, pin.RepoID, pin.RelPath, pin.SymbolID, status, newSeq)
-			if len(codePins) > 0 {
-				newPins = append(newPins, store.FragmentASTPin{
-					Shard:     pin.Shard,
-					Seq:       newSeq,
-					RepoID:    repo.RepoID,
-					RelPath:   cur.RelPath,
-					SymbolID:  cur.QualifiedName,
-					Language:  cur.Language,
-					ASTHash:   cur.ASTHash,
-					CommitSHA: info.HeadCommit,
-					Status:    "active",
-				})
-			}
-		}
-
-		// Index any brand-new symbols added in this commit into the repo's local shard.
-		for _, sym := range syms {
-			if handledSymbols[sym.QualifiedName] {
-				continue
-			}
-			pin := core.CodePinRef{
-				RepoID:    repo.RepoID,
-				CommitSHA: info.HeadCommit,
-				RelPath:   sym.RelPath,
-				SymbolID:  sym.QualifiedName,
-				ASTHash:   sym.ASTHash,
-				Language:  sym.Language,
-			}
-			seq, _, _, cErr := w.writer.CommitCodeFragment(ctx, CodeFragmentRequest{
-				Shard:         repo.Shard,
-				Path:          fmt.Sprintf("symbols/%s/%s.md", sym.RelPath, sanitizePathToken(sym.QualifiedName)),
-				Text:          formatSymbolFragmentText(sym, info.HeadCommit),
-				Class:         "code_symbol",
-				Source:        "codeindex:gotreesitter",
-				CommitMessage: fmt.Sprintf("codeindex: add %s:%s", sym.RelPath, sym.QualifiedName),
-				CodePins:      []core.CodePinRef{pin},
-			})
-			if cErr != nil {
-				continue
-			}
-			res.UpdatedSymbols++
-			newPins = append(newPins, store.FragmentASTPin{
-				Shard:     repo.Shard,
-				Seq:       seq,
-				RepoID:    repo.RepoID,
-				RelPath:   sym.RelPath,
-				SymbolID:  sym.QualifiedName,
-				Language:  sym.Language,
-				ASTHash:   sym.ASTHash,
-				CommitSHA: info.HeadCommit,
-				Status:    "active",
-			})
-		}
+		newPins = w.syncChangedFileAtHead(ctx, repo, info.HeadCommit, relPath, res, newPins)
 	}
-
 	if len(newPins) > 0 {
 		_ = w.db.UpsertFragmentASTPins(newPins)
 	}
@@ -421,6 +283,163 @@ func (w *Watcher) SyncHead(ctx context.Context, repoID string) (*SyncResult, err
 	w.repos[repo.RepoID] = repo
 	w.mu.Unlock()
 	return res, nil
+}
+
+func (w *Watcher) syncChangedFileAtHead(
+	ctx context.Context,
+	repo store.WatchedRepo,
+	headCommit, relPath string,
+	res *SyncResult,
+	newPins []store.FragmentASTPin,
+) []store.FragmentASTPin {
+	if isSensitiveFilename(filepath.Base(relPath)) {
+		return newPins
+	}
+	raw, existsInCommit, rErr := ReadFileAtCommit(repo.RootPath, headCommit, relPath)
+	if rErr != nil {
+		return newPins
+	}
+	var symMap map[string]Symbol
+	var syms []Symbol
+	if existsInCommit && !isLikelyBinary(raw) {
+		if scrub := policy.Scrub(string(raw)); scrub.Verdict != policy.ScrubBlocked {
+			if parsed, _, pErr := ParseFile(relPath, raw); pErr == nil {
+				syms = parsed
+				symMap = SymbolMap(parsed)
+			}
+		}
+	}
+
+	activePins, pErr := w.db.ListActiveASTPinsForRepo(repo.RepoID, relPath)
+	if pErr != nil {
+		return newPins
+	}
+	handledSymbols := make(map[string]bool)
+	for _, pin := range activePins {
+		w.clearDirtyForPin(pin.Shard, pin.Seq, pin.RepoID, pin.RelPath, pin.SymbolID)
+		cur, stillExists := symMap[pin.SymbolID]
+		if stillExists && strings.EqualFold(cur.ASTHash, pin.ASTHash) {
+			handledSymbols[pin.SymbolID] = true
+			continue
+		}
+		added, updatedSym := w.emitPinDriftTransition(ctx, repo, headCommit, pin, cur, stillExists, res)
+		if updatedSym {
+			handledSymbols[pin.SymbolID] = true
+		}
+		if added != nil {
+			newPins = append(newPins, *added)
+		}
+	}
+	return w.indexAddedFileSymbols(ctx, repo, headCommit, syms, handledSymbols, res, newPins)
+}
+
+func (w *Watcher) emitPinDriftTransition(
+	ctx context.Context,
+	repo store.WatchedRepo,
+	headCommit string,
+	pin store.FragmentASTPin,
+	cur Symbol,
+	stillExists bool,
+	res *SyncResult,
+) (*store.FragmentASTPin, bool) {
+	var (
+		status     string
+		text       string
+		reason     string
+		codePins   []core.CodePinRef
+		updatedSym bool
+		shortOld   = pin.ASTHash[:min(12, len(pin.ASTHash))]
+		shortHead  = headCommit[:min(12, len(headCommit))]
+	)
+	if !stillExists {
+		status = "deleted"
+		reason = fmt.Sprintf("ast_deleted:%s:%s:%s@%s", pin.RelPath, pin.SymbolID, shortOld, shortHead)
+		text = fmt.Sprintf("AST transition (commit %s): symbol %s in %s was deleted (previous AST %s).", shortHead, pin.SymbolID, pin.RelPath, shortOld)
+		res.DeletedPins++
+	} else {
+		status = "drifted"
+		shortNew := cur.ASTHash[:min(12, len(cur.ASTHash))]
+		reason = fmt.Sprintf("ast_drift:%s:%s:%s->%s@%s", pin.RelPath, pin.SymbolID, shortOld, shortNew, shortHead)
+		if pin.Shard == repo.Shard {
+			text = formatSymbolFragmentText(cur, headCommit)
+			codePins = []core.CodePinRef{{
+				RepoID: repo.RepoID, CommitSHA: headCommit, RelPath: cur.RelPath,
+				SymbolID: cur.QualifiedName, ASTHash: cur.ASTHash, Language: cur.Language,
+			}}
+			updatedSym = true
+			res.UpdatedSymbols++
+		} else {
+			text = fmt.Sprintf("AST transition (commit %s): pinned symbol %s in %s changed (%s -> %s); prior memory %s#%d requires re-verification.",
+				shortHead, pin.SymbolID, pin.RelPath, shortOld, shortNew, pin.Shard, pin.Seq)
+		}
+		res.DriftedPins++
+	}
+	pinLevel := 0
+	if orig, gErr := w.db.GetFragment(pin.Shard, pin.Seq); gErr == nil {
+		pinLevel = orig.Level
+	}
+	newSeq, _, _, wErr := w.writer.CommitCodeFragment(ctx, CodeFragmentRequest{
+		Shard:         pin.Shard,
+		Path:          fmt.Sprintf("transitions/%s/%s-%s.md", pin.RelPath, sanitizePathToken(pin.SymbolID), shortHead),
+		Text:          text,
+		Class:         "ast_transition",
+		Source:        "codeindex:merkle-automaton",
+		CommitMessage: reason,
+		SupersedesSeq: pin.Seq,
+		Level:         pinLevel,
+		CodePins:      codePins,
+	})
+	if wErr != nil {
+		return nil, updatedSym
+	}
+	_ = w.db.MarkASTPinDrifted(pin.Shard, pin.Seq, pin.RepoID, pin.RelPath, pin.SymbolID, status, newSeq)
+	if len(codePins) == 0 {
+		return nil, updatedSym
+	}
+	return &store.FragmentASTPin{
+		Shard: pin.Shard, Seq: newSeq, RepoID: repo.RepoID, RelPath: cur.RelPath,
+		SymbolID: cur.QualifiedName, Language: cur.Language, ASTHash: cur.ASTHash,
+		CommitSHA: headCommit, Status: "active",
+	}, updatedSym
+}
+
+func (w *Watcher) indexAddedFileSymbols(
+	ctx context.Context,
+	repo store.WatchedRepo,
+	headCommit string,
+	syms []Symbol,
+	handledSymbols map[string]bool,
+	res *SyncResult,
+	newPins []store.FragmentASTPin,
+) []store.FragmentASTPin {
+	for _, sym := range syms {
+		if handledSymbols[sym.QualifiedName] {
+			continue
+		}
+		pin := core.CodePinRef{
+			RepoID: repo.RepoID, CommitSHA: headCommit, RelPath: sym.RelPath,
+			SymbolID: sym.QualifiedName, ASTHash: sym.ASTHash, Language: sym.Language,
+		}
+		seq, _, _, cErr := w.writer.CommitCodeFragment(ctx, CodeFragmentRequest{
+			Shard:         repo.Shard,
+			Path:          fmt.Sprintf("symbols/%s/%s.md", sym.RelPath, sanitizePathToken(sym.QualifiedName)),
+			Text:          formatSymbolFragmentText(sym, headCommit),
+			Class:         "code_symbol",
+			Source:        "codeindex:gotreesitter",
+			CommitMessage: fmt.Sprintf("codeindex: add %s:%s", sym.RelPath, sym.QualifiedName),
+			CodePins:      []core.CodePinRef{pin},
+		})
+		if cErr != nil {
+			continue
+		}
+		res.UpdatedSymbols++
+		newPins = append(newPins, store.FragmentASTPin{
+			Shard: repo.Shard, Seq: seq, RepoID: repo.RepoID, RelPath: sym.RelPath,
+			SymbolID: sym.QualifiedName, Language: sym.Language, ASTHash: sym.ASTHash,
+			CommitSHA: headCommit, Status: "active",
+		})
+	}
+	return newPins
 }
 
 func (w *Watcher) addRepoWatches(r store.WatchedRepo) error {

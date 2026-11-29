@@ -33,16 +33,16 @@ type HostBridge interface {
 
 // ExecuteRequest configures one Cedar-gated WASM skill invocation inside wazero.
 type ExecuteRequest struct {
-	CapsuleHash string
-	Manifest    SkillManifest
-	WasmBytes   []byte
-	Input       []byte
-	Principal   policy.Principal
-	PolicyText  string
+	CapsuleHash  string
+	Manifest     SkillManifest
+	WasmBytes    []byte
+	Input        []byte
+	Principal    policy.Principal
+	PolicyText   string
 	PolicyCommit *policy.PolicyCommitment
-	Host        HostBridge
-	ExecutorPub string
-	SignDigest  func(digest []byte) ([]byte, error)
+	Host         HostBridge
+	ExecutorPub  string
+	SignDigest   func(digest []byte) ([]byte, error)
 }
 
 // ExecuteResult holds the skill output, Cedar audit trail, and optional signed nektarx1.* receipt.
@@ -64,10 +64,10 @@ func (deterministicZeroReader) Read(p []byte) (int, error) {
 }
 
 // Engine executes verified Active .nkt WASM skills inside pure-Go wazero sandboxes with
-// hard memory/timeout caps and live Cedar capability enforcement.
+// hard memory/timeout caps, signed RequestedCaps enforcement, and live Cedar authorization.
 type Engine struct {
 	httpCli   *http.Client
-	compCache map[string][]byte // reserved for future pre-validated hash cache
+	compCache map[string][]byte
 }
 
 // NewEngine constructs a pure-Go wazero sandbox engine.
@@ -81,16 +81,7 @@ func NewEngine() *Engine {
 	}
 }
 
-// Execute verifies the skill manifest & WASM digest, evaluates Cedar execute_skill authorization,
-// runs the module inside an isolated wazero Runtime (Tier 0 = zero-IO deterministic; Tier 1 = Cedar-gated
-// nektar_v1 hostcalls), and emits a signed nektarx1.* ExecutionReceipt.
-func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
-	start := time.Now()
-	req.Manifest.Normalize()
-	if err := VerifyManifest(req.Manifest, req.WasmBytes); err != nil {
-		return nil, err
-	}
-
+func resolveSkillPolicyAndPrincipal(req ExecuteRequest) (string, *policy.PolicyCommitment, policy.Principal, error) {
 	polText := req.PolicyText
 	if strings.TrimSpace(polText) == "" {
 		polText = policy.DefaultPolicySet
@@ -100,12 +91,28 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 		var cErr error
 		pc, cErr = policy.Canonicalize("runtime", polText)
 		if cErr != nil {
-			return nil, cErr
+			return "", nil, policy.Principal{}, cErr
 		}
 	}
 	principal := req.Principal
 	if principal.ID == "" {
-		principal = policy.Principal{Type: "Agent", ID: "owner", Level: 100}
+		// Least-privilege default: untrusted skills default to Level 0, never owner Level 100.
+		principal = policy.Principal{Type: "Agent", ID: "skill:" + req.Manifest.Name, Level: 0}
+	}
+	return polText, pc, principal, nil
+}
+
+// Execute verifies the skill manifest & WASM digest, evaluates Cedar execute_skill authorization,
+// runs the module inside an isolated wazero Runtime, and emits a signed nektarx1.* ExecutionReceipt.
+func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
+	start := time.Now()
+	req.Manifest.Normalize()
+	if err := VerifyManifest(req.Manifest, req.WasmBytes); err != nil {
+		return nil, err
+	}
+	polText, pc, principal, err := resolveSkillPolicyAndPrincipal(req)
+	if err != nil {
+		return nil, err
 	}
 
 	maxMemBytes := int64(req.Manifest.MaxMemoryPages) * 65536
@@ -143,6 +150,30 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 		return nil, fmt.Errorf("sandbox: cedar denied execute_skill for %q (tier=%d)", req.Manifest.Name, req.Manifest.Tier)
 	}
 
+	outBytes, err := e.runWasmModule(parentCtx, req, hostCallState{
+		polText:        polText,
+		principal:      principal,
+		skillRes:       skillRes,
+		baseCtx:        baseSkillCtx,
+		manifest:       req.Manifest,
+		host:           req.Host,
+		recordDecision: recordDecision,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	elapsed := time.Since(start).Milliseconds()
+	res := &ExecuteResult{
+		Output:           outBytes,
+		DecisionReceipts: decisions,
+		ElapsedMs:        elapsed,
+	}
+	attachExecutionReceipt(res, req, decisions, outBytes, elapsed)
+	return res, nil
+}
+
+func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st hostCallState) ([]byte, error) {
 	timeout := time.Duration(req.Manifest.MaxTimeoutMs) * time.Millisecond
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
@@ -156,26 +187,14 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 	if _, err := wasi_snapshot_preview1.Instantiate(ctx, rt); err != nil {
 		return nil, fmt.Errorf("sandbox: instantiate wasi: %w", err)
 	}
-
-	// Tier 1 only: instantiate Cedar-gated nektar_v1 hostcall module.
-	// Tier 0 modules NEVER see nektar_v1 or any external I/O.
 	if req.Manifest.Tier == 1 {
-		if err := e.instantiateHostModule(ctx, rt, hostCallState{
-			polText:        polText,
-			principal:      principal,
-			skillRes:       skillRes,
-			baseCtx:        baseSkillCtx,
-			manifest:       req.Manifest,
-			host:           req.Host,
-			recordDecision: recordDecision,
-		}); err != nil {
+		if err := e.instantiateHostModule(ctx, rt, st); err != nil {
 			return nil, fmt.Errorf("sandbox: instantiate nektar_v1 host module: %w", err)
 		}
 	}
 
-	var stdoutBuf limitedBuffer
+	var stdoutBuf, stderrBuf limitedBuffer
 	stdoutBuf.limit = MaxSkillOutputBytes
-	var stderrBuf limitedBuffer
 	stderrBuf.limit = 16 << 10
 
 	modCfg := wazero.NewModuleConfig().
@@ -183,9 +202,7 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 		WithStdin(bytes.NewReader(req.Input)).
 		WithStdout(&stdoutBuf).
 		WithStderr(&stderrBuf)
-
 	if req.Manifest.Tier == 0 {
-		// Strictly deterministic frozen walltime & PRNG for Tier-0 Active .nkt capsules.
 		modCfg = modCfg.
 			WithWalltime(func() (int64, int32) { return 0, 0 }, 1).
 			WithNanotime(func() int64 { return 0 }, 1).
@@ -198,9 +215,6 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: compile wasm: %w", err)
 	}
-
-	// If Entrypoint is "_start" (standard WASI), InstantiateModule invokes it automatically.
-	// For custom exported entrypoints, suppress auto-start and call the exported function directly.
 	if req.Manifest.Entrypoint != "_start" {
 		modCfg = modCfg.WithStartFunctions()
 	}
@@ -223,47 +237,45 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 			return nil, fmt.Errorf("sandbox: call %s: %w", req.Manifest.Entrypoint, err)
 		}
 	}
+	return append([]byte(nil), stdoutBuf.buf.Bytes()...), nil
+}
 
-	outBytes := append([]byte(nil), stdoutBuf.buf.Bytes()...)
-	elapsed := time.Since(start).Milliseconds()
-
-	res := &ExecuteResult{
-		Output:           outBytes,
-		DecisionReceipts: decisions,
-		ElapsedMs:        elapsed,
+func attachExecutionReceipt(res *ExecuteResult, req ExecuteRequest, decisions []policy.DecisionReceipt, outBytes []byte, elapsed int64) {
+	if req.ExecutorPub == "" || req.SignDigest == nil {
+		return
 	}
-
-	if req.ExecutorPub != "" && req.SignDigest != nil {
-		manHash, _ := req.Manifest.ManifestSHA256Hex()
-		decHashes := make([]string, 0, len(decisions))
-		for _, dr := range decisions {
-			decHashes = append(decHashes, hex.EncodeToString(policy.DecisionReceiptDigest(dr)))
-		}
-		rec := ExecutionReceipt{
-			Version:             1,
-			CapsuleHash:         req.CapsuleHash,
-			SkillName:           req.Manifest.Name,
-			WasmSHA256:          req.Manifest.WasmSHA256,
-			ManifestSHA256:      manHash,
-			InputSHA256:         sha256Hex(req.Input),
-			OutputSHA256:        sha256Hex(outBytes),
-			Tier:                req.Manifest.Tier,
-			CedarDecisionHashes: decHashes,
-			ElapsedMs:           elapsed,
-			Timestamp:           time.Now().Unix(),
-			ExecutorPubHex:      strings.ToLower(strings.TrimSpace(req.ExecutorPub)),
-		}
-		if digest, dErr := rec.SignableDigest(); dErr == nil {
-			if sig, sErr := req.SignDigest(digest); sErr == nil {
-				rec.SignatureDERHex = hex.EncodeToString(sig)
-				res.Receipt = &rec
-				if tok, tErr := rec.EncodeToken(); tErr == nil {
-					res.ReceiptToken = tok
-				}
-			}
-		}
+	manHash, _ := req.Manifest.ManifestSHA256Hex()
+	decHashes := make([]string, 0, len(decisions))
+	for _, dr := range decisions {
+		decHashes = append(decHashes, hex.EncodeToString(policy.DecisionReceiptDigest(dr)))
 	}
-	return res, nil
+	rec := ExecutionReceipt{
+		Version:             1,
+		CapsuleHash:         req.CapsuleHash,
+		SkillName:           req.Manifest.Name,
+		WasmSHA256:          req.Manifest.WasmSHA256,
+		ManifestSHA256:      manHash,
+		InputSHA256:         sha256Hex(req.Input),
+		OutputSHA256:        sha256Hex(outBytes),
+		Tier:                req.Manifest.Tier,
+		CedarDecisionHashes: decHashes,
+		ElapsedMs:           elapsed,
+		Timestamp:           time.Now().Unix(),
+		ExecutorPubHex:      strings.ToLower(strings.TrimSpace(req.ExecutorPub)),
+	}
+	digest, dErr := rec.SignableDigest()
+	if dErr != nil {
+		return
+	}
+	sig, sErr := req.SignDigest(digest)
+	if sErr != nil {
+		return
+	}
+	rec.SignatureDERHex = hex.EncodeToString(sig)
+	res.Receipt = &rec
+	if tok, tErr := rec.EncodeToken(); tErr == nil {
+		res.ReceiptToken = tok
+	}
 }
 
 type hostCallState struct {
@@ -276,9 +288,36 @@ type hostCallState struct {
 	recordDecision func(action string, res policy.Resource, allow bool)
 }
 
+func manifestPermitsCap(m SkillManifest, action, target string) bool {
+	for _, c := range m.RequestedCaps {
+		if c.Action != action {
+			continue
+		}
+		switch action {
+		case "cap_recall", "cap_remember":
+			ts := strings.TrimSpace(c.TargetShard)
+			if ts == "" || ts == "*" || ts == target {
+				return true
+			}
+		case "cap_fs_read":
+			tp := filepath.ToSlash(strings.TrimSpace(c.TargetPath))
+			if tp == "" || tp == "*" || tp == target {
+				return true
+			}
+			if strings.HasSuffix(tp, "/*") && strings.HasPrefix(target, strings.TrimSuffix(tp, "*")) {
+				return true
+			}
+		case "cap_http":
+			th := strings.ToLower(strings.TrimSpace(c.TargetHost))
+			if th == "" || th == "*" || th == strings.ToLower(target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *Engine) instantiateHostModule(ctx context.Context, rt wazero.Runtime, st hostCallState) error {
-	// Each hostcall uses a uniform pointer/length ABI:
-	//   (reqPtr, reqLen, respPtr, respCap uint32) -> int32 (>=0 bytes written, <0 error code: -1 denied, -2 invalid, -3 bridge error)
 	b := rt.NewHostModuleBuilder("nektar_v1")
 	b.NewFunctionBuilder().WithFunc(func(callCtx context.Context, m api.Module, reqPtr, reqLen, respPtr, respCap uint32) int32 {
 		return e.handleCapRecall(callCtx, m, st, reqPtr, reqLen, respPtr, respCap)
@@ -313,6 +352,10 @@ func (e *Engine) handleCapRecall(ctx context.Context, m api.Module, st hostCallS
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return -2
 	}
+	if !manifestPermitsCap(st.manifest, "cap_recall", strings.TrimSpace(req.Shard)) {
+		st.recordDecision("cap_recall", st.skillRes, false)
+		return -1
+	}
 	sctx := st.baseCtx
 	sctx.TargetShard = req.Shard
 	dec, err := policy.AuthorizeSkill(st.polText, st.principal, "cap_recall", st.skillRes, sctx)
@@ -339,6 +382,10 @@ func (e *Engine) handleCapRemember(ctx context.Context, m api.Module, st hostCal
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return -2
 	}
+	if !manifestPermitsCap(st.manifest, "cap_remember", strings.TrimSpace(req.Shard)) {
+		st.recordDecision("cap_remember", st.skillRes, false)
+		return -1
+	}
 	sctx := st.baseCtx
 	sctx.TargetShard = req.Shard
 	dec, err := policy.AuthorizeSkill(st.polText, st.principal, "cap_remember", st.skillRes, sctx)
@@ -346,7 +393,6 @@ func (e *Engine) handleCapRemember(ctx context.Context, m api.Module, st hostCal
 	if err != nil || !dec.Allow || st.host == nil {
 		return -1
 	}
-	// Fail-closed secret scrub before a WASM skill may commit to memory.
 	if scrub := policy.Scrub(req.Text); scrub.Verdict == policy.ScrubBlocked {
 		return -1
 	}
@@ -364,6 +410,10 @@ func (e *Engine) handleCapFSRead(_ context.Context, m api.Module, st hostCallSta
 	}
 	relPath := filepath.ToSlash(strings.TrimSpace(string(raw)))
 	if relPath == "" || strings.HasPrefix(relPath, "/") || strings.Contains(relPath, "..") || filepath.IsAbs(relPath) {
+		st.recordDecision("cap_fs_read", st.skillRes, false)
+		return -1
+	}
+	if !manifestPermitsCap(st.manifest, "cap_fs_read", relPath) {
 		st.recordDecision("cap_fs_read", st.skillRes, false)
 		return -1
 	}
@@ -403,6 +453,10 @@ func (e *Engine) handleCapHTTPGet(ctx context.Context, m api.Module, st hostCall
 	rawURL := strings.TrimSpace(string(raw))
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		st.recordDecision("cap_http", st.skillRes, false)
+		return -1
+	}
+	if !manifestPermitsCap(st.manifest, "cap_http", u.Hostname()) {
 		st.recordDecision("cap_http", st.skillRes, false)
 		return -1
 	}

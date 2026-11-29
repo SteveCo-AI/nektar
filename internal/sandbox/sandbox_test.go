@@ -265,4 +265,20 @@ permit (principal, action in [Action::"execute_skill", Action::"cap_fs_read"], r
 	require.NoError(t, err)
 	require.Empty(t, resEvil.Output, "path traversal must return -1 and zero bytes")
 	require.Equal(t, "Deny", resEvil.DecisionReceipts[1].Decision)
+
+	// 4. Undeclared capability target ("OTHER.md" when manifest only requested "README.md") MUST be denied even under permissive policy!
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, "OTHER.md"), []byte("undeclared-target"), 0o600))
+	wasmUndeclared := wasmTier1FSRead("OTHER.md")
+	manUndeclared := man
+	manUndeclared.WasmSHA256 = sha256Hex(wasmUndeclared)
+	require.NoError(t, manUndeclared.Sign(pubHex, signFn))
+	resUndec, err := eng.Execute(context.Background(), ExecuteRequest{
+		Manifest:   manUndeclared,
+		WasmBytes:  wasmUndeclared,
+		PolicyText: permissivePol,
+		Host:       stubHostBridge{repoRoot: repoDir},
+	})
+	require.NoError(t, err)
+	require.Empty(t, resUndec.Output, "undeclared manifest capability target must return -1")
+	require.Equal(t, "Deny", resUndec.DecisionReceipts[1].Decision)
 }

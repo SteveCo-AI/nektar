@@ -166,7 +166,7 @@ Zero-Code LLM Memory Proxy (works with ANY OpenAI/Anthropic agent):
   export OPENAI_API_KEY="%s"
   export ANTHROPIC_BASE_URL="%s/v1/proxy/anthropic"
   export ANTHROPIC_API_KEY="%s"
-  # Optional headers: X-Nektar-Shard: %s | X-Nektar-Capture: 1 | X-Nektar-Recall: 0
+  # Optional headers: X-Nektar-Shard: %s | X-Nektar-Grounding: strict | X-Nektar-Public-Only: 1 | X-Nektar-Recall: 0
 `, liveURL, keyHint, liveURL, antHint, shardHint)
 }
 

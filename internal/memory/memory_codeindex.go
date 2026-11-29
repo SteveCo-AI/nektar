@@ -168,7 +168,7 @@ func (s *Service) CommitCodeFragment(ctx context.Context, req codeindex.CodeFrag
 		Supersedes:    req.SupersedesSeq,
 		Refines:       req.Refines,
 		CodePins:      req.CodePins,
-		Level:         0,
+		Level:         req.Level,
 	})
 	if err != nil {
 		return 0, "", "", err

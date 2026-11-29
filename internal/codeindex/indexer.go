@@ -20,6 +20,7 @@ type CodeFragmentRequest struct {
 	Source        string
 	CommitMessage string
 	SupersedesSeq int64
+	Level         int
 	Refines       []core.RefinementEdge
 	CodePins      []core.CodePinRef
 }

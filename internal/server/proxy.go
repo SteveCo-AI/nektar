@@ -109,7 +109,6 @@ type proxyTurnMeta struct {
 	userPrompt string
 	rawResp    string
 	isStream   bool
-	captureOn  bool
 	memoryHits int
 }
 
@@ -119,6 +118,7 @@ type proxyInferenceOpts struct {
 	shard         string
 	groundingMode string
 	skipRecall    bool
+	publicOnly    bool
 }
 
 func (a *App) prepareProxyInferenceBody(ctx context.Context, opts proxyInferenceOpts, rawBody []byte) ([]byte, string, int) {
@@ -130,19 +130,31 @@ func (a *App) prepareProxyInferenceBody(ctx context.Context, opts proxyInference
 		return rawBody, "", 0
 	}
 	userPrompt := extractProxyUserPrompt(opts.provider, opts.subPath, payload)
-	if opts.skipRecall {
-		return rawBody, userPrompt, 0
-	}
-	memCtx, hits := a.buildPromptMemoryContext(ctx, opts.shard, userPrompt)
-	if memCtx == "" {
-		return rawBody, userPrompt, hits
-	}
+	mutated := false
+	// When Automaton Language Gate (strict/flag) is active, force non-streaming upstream JSON
+	// so unverified hallucinations can never stream past the grounding gate.
 	if opts.groundingMode == "strict" || opts.groundingMode == "flag" {
-		memCtx += "\nCite [shard:seq] on every factual assertion so Nektar can verify and attach a nektarr1.* receipt.\n"
+		if st, hasStream := payload["stream"].(bool); hasStream && st {
+			payload["stream"] = false
+			mutated = true
+		}
 	}
-	injectProxyMemory(opts.provider, opts.subPath, payload, memCtx)
-	if updated, mErr := json.Marshal(payload); mErr == nil {
-		rawBody = updated
+	var hits int
+	if !opts.skipRecall {
+		var memCtx string
+		memCtx, hits = a.buildPromptMemoryContext(ctx, opts.shard, userPrompt, opts.publicOnly)
+		if memCtx != "" {
+			if opts.groundingMode == "strict" || opts.groundingMode == "flag" {
+				memCtx += "\nCite [shard:seq] on every factual assertion so Nektar can verify and attach a nektarr1.* receipt.\n"
+			}
+			injectProxyMemory(opts.provider, opts.subPath, payload, memCtx)
+			mutated = true
+		}
+	}
+	if mutated {
+		if updated, mErr := json.Marshal(payload); mErr == nil {
+			rawBody = updated
+		}
 	}
 	return rawBody, userPrompt, hits
 }
@@ -240,7 +252,7 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 	isInferencePost := r.Method == http.MethodPost && (strings.HasSuffix(subPath, "/chat/completions") || strings.HasSuffix(subPath, "/responses") || strings.HasSuffix(subPath, "/messages"))
 	shard := strings.TrimSpace(r.Header.Get("X-Nektar-Shard"))
 	skipRecall := strings.TrimSpace(r.Header.Get("X-Nektar-Recall")) == "0"
-	captureOn := strings.TrimSpace(r.Header.Get("X-Nektar-Capture")) == "1"
+	publicOnly := strings.TrimSpace(r.Header.Get("X-Nektar-Public-Only")) == "1"
 	groundingMode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Nektar-Grounding")))
 	requireSPV := strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Nektar-SPV")), "required")
 	var userPrompt string
@@ -252,6 +264,7 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 			shard:         shard,
 			groundingMode: groundingMode,
 			skipRecall:    skipRecall,
+			publicOnly:    publicOnly,
 		}, rawBody)
 	}
 
@@ -289,9 +302,9 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 		w.Header().Set("Cache-Control", "no-cache")
 	}
 
-	if (groundingMode == "strict" || groundingMode == "flag") && isInferencePost && !isStream && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		a.handleProxyGroundedResponse(w, r, resp, groundingMode, requireSPV, proxyTurnMeta{
-			provider: provider, shard: shard, userPrompt: userPrompt, captureOn: captureOn, memoryHits: memoryHits,
+	if (groundingMode == "strict" || groundingMode == "flag") && isInferencePost && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		a.handleProxyGroundedResponse(w, r, resp, groundingMode, requireSPV, isStream, proxyTurnMeta{
+			provider: provider, shard: shard, userPrompt: userPrompt, memoryHits: memoryHits,
 		})
 		return
 	}
@@ -301,7 +314,7 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 	if isInferencePost && resp.StatusCode >= 200 && resp.StatusCode < 300 && rawResp != "" {
 		turn := proxyTurnMeta{
 			provider: provider, shard: shard, userPrompt: userPrompt, rawResp: rawResp,
-			isStream: isStream, captureOn: captureOn, memoryHits: memoryHits,
+			isStream: isStream, memoryHits: memoryHits,
 		}
 		a.goBackground(func(bgCtx context.Context) { //nolint:contextcheck // intentional detached post-response task bound to app lifecycle
 			a.postProxyTurn(bgCtx, turn)
@@ -321,11 +334,21 @@ func copyUpstreamResponseHeaders(dst, src http.Header) {
 	}
 }
 
-func (a *App) handleProxyGroundedResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, groundingMode string, requireSPV bool, turn proxyTurnMeta) {
+func (a *App) handleProxyGroundedResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, groundingMode string, requireSPV, isStream bool, turn proxyTurnMeta) {
 	bodyBytes, rErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if rErr != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": rErr.Error()})
 		return
+	}
+	if isStream {
+		txt := extractAssistantText(turn.provider, string(bodyBytes), true)
+		synth := map[string]any{
+			"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": txt}}},
+		}
+		if turn.provider == "anthropic" {
+			synth = map[string]any{"content": []map[string]any{{"type": "text", "text": txt}}}
+		}
+		bodyBytes, _ = json.Marshal(synth)
 	}
 	rewritten, rcpTok, grounded := a.applyProxyGroundingGate(r.Context(), turn.provider, bodyBytes, groundingMode, requireSPV)
 	w.Header().Set("X-Nektar-Grounded", strconv.FormatBool(grounded))
@@ -341,33 +364,44 @@ func (a *App) handleProxyGroundedResponse(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string) (string, int) {
+func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string, publicOnly bool) (string, int) {
 	rCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel()
-	// External LLM disclosure: strictly Level 0 + Cedar "disclose" + never Borg-encrypted secrets.
+	// External LLM disclosure: strictly Level 0 + Cedar "disclose" + never Borg secrets + never tainted external market text.
 	proxyPrincipal := policy.Principal{Type: "Agent", ID: "llm-proxy", Level: 0}
 	_, frags, err := a.mem.RecallAllShards(rCtx, memory.RecallInput{
-		Shard:        shard,
-		Query:        prompt,
-		Principal:    proxyPrincipal,
-		Action:       "disclose",
-		DisallowBorg: true,
-		Limit:        8,
+		Shard:           shard,
+		Query:           prompt,
+		Principal:       proxyPrincipal,
+		Action:          "disclose",
+		DisallowBorg:    true,
+		DisallowPrivate: publicOnly,
+		Limit:           8,
 	})
 	if err != nil {
 		return "", 0
 	}
-	// If prompt FTS returned 0 hits, fall back to top 4 most-recent fragments so welcome/core rules stay visible.
 	if len(frags) == 0 && strings.TrimSpace(prompt) != "" {
 		_, frags, _ = a.mem.RecallAllShards(rCtx, memory.RecallInput{
-			Shard:        shard,
-			Principal:    proxyPrincipal,
-			Action:       "disclose",
-			DisallowBorg: true,
-			Limit:        4,
+			Shard:           shard,
+			Principal:       proxyPrincipal,
+			Action:          "disclose",
+			DisallowBorg:    true,
+			DisallowPrivate: publicOnly,
+			Limit:           4,
 		})
 	}
-	if len(frags) == 0 {
+	var kept []memory.RecalledFragment
+	for _, f := range frags {
+		if f.Tainted {
+			continue
+		}
+		if shard == "" && (strings.HasPrefix(f.Shard, "repo-") || strings.HasPrefix(f.Shard, "code-")) {
+			continue
+		}
+		kept = append(kept, f)
+	}
+	if len(kept) == 0 {
 		return "", 0
 	}
 	var sb strings.Builder
@@ -376,14 +410,10 @@ func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string
 		label = "all shards"
 	}
 	sb.WriteString("[Nektar Verified Memory — " + label + "]\n")
-	for _, f := range frags {
-		taintTag := ""
-		if f.Tainted {
-			taintTag = " [external-market]"
-		}
-		fmt.Fprintf(&sb, "- [%s:%d]%s %s\n", f.Shard, f.Seq, taintTag, f.Text)
+	for _, f := range kept {
+		fmt.Fprintf(&sb, "- [%s:%d] %s\n", f.Shard, f.Seq, f.Text)
 	}
-	return sb.String(), len(frags)
+	return sb.String(), len(kept)
 }
 
 func extractProxyUserPrompt(provider, subPath string, payload map[string]any) string {
@@ -499,28 +529,6 @@ func (a *App) postProxyTurn(parentCtx context.Context, turn proxyTurnMeta) {
 	for _, tok := range proxyReceiptRe.FindAllString(assistantText, 3) {
 		if _, vErr := a.mem.VerifyReceipt(ctx, tok); vErr != nil {
 			log.Printf("server proxy: verify receipt telemetry warning: %v", vErr)
-		}
-	}
-
-	if turn.captureOn {
-		targetShard := turn.shard
-		if targetShard == "" {
-			targetShard = "proxy-captures"
-		}
-		summary := assistantText
-		if turn.userPrompt != "" {
-			summary = "Q: " + shortStr(turn.userPrompt, 300) + "\nA: " + shortStr(assistantText, 1200)
-		}
-		proxyPrincipal := policy.Principal{Type: "Agent", ID: "llm-proxy", Level: 0}
-		if _, rErr := a.mem.Remember(ctx, memory.RememberInput{
-			Shard:     targetShard,
-			Text:      summary,
-			Source:    "proxy:" + turn.provider,
-			Class:     "capture",
-			Principal: &proxyPrincipal,
-			Tainted:   true,
-		}); rErr != nil {
-			log.Printf("server proxy: capture remember shard=%s: %v", targetShard, rErr)
 		}
 	}
 }

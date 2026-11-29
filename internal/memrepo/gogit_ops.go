@@ -7,10 +7,7 @@ import (
 	"strings"
 
 	git "github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/format/diff"
-	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/storage/memory"
 )
 
 // UnifiedDiffLine represents one line in a Myers unified diff patch.
@@ -39,24 +36,6 @@ type BlameLine struct {
 	Timestamp  int64  `json:"timestamp"`
 	AnchorTxID string `json:"anchorTxid,omitempty"`
 	AnchorN    int64  `json:"anchorN"`
-}
-
-// PushedGitCommit describes one Git commit unpacked from an incoming Smart HTTP git-receive-pack.
-type PushedGitCommit struct {
-	GitOID             plumbing.Hash
-	Parents            []plumbing.Hash
-	Message            string
-	RawMessage         string
-	Timestamp          int64
-	AuthorName         string
-	AuthorEmail        string
-	AuthorWhen         int64
-	AuthorOffsetSec    int
-	CommitterName      string
-	CommitterEmail     string
-	CommitterWhen      int64
-	CommitterOffsetSec int
-	Files              map[string][]byte
 }
 
 // ComputeUnifiedDiff computes Myers unified diffs between fromNektarHash (may be empty for root commit)
@@ -203,139 +182,6 @@ func ComputeCommitBlame(proj *GoGitProjection, nektarCommitHash, relPath string)
 			bl.CommitHash = ln.Hash.String()
 		}
 		out = append(out, bl)
-	}
-	return out, nil
-}
-
-func markExistingCommitsVisited(repo *git.Repository, oldOID, newOID plumbing.Hash) map[plumbing.Hash]bool {
-	visited := make(map[plumbing.Hash]bool)
-	markReachable := func(start *object.Commit) {
-		if start == nil || visited[start.Hash] {
-			return
-		}
-		_ = object.NewCommitPreorderIter(start, nil, nil).ForEach(func(c *object.Commit) error {
-			visited[c.Hash] = true
-			return nil
-		})
-	}
-	if !oldOID.IsZero() {
-		oldCommit, _ := repo.CommitObject(oldOID)
-		markReachable(oldCommit)
-		return visited
-	}
-	brIter, bErr := repo.Branches()
-	if bErr != nil {
-		return visited
-	}
-	_ = brIter.ForEach(func(ref *plumbing.Reference) error {
-		if ref == nil || ref.Hash() == newOID || ref.Hash().IsZero() {
-			return nil
-		}
-		if c, cErr := repo.CommitObject(ref.Hash()); cErr == nil {
-			markReachable(c)
-		}
-		return nil
-	})
-	return visited
-}
-
-func topoCollectNewCommits(repo *git.Repository, newCommit *object.Commit, visited map[plumbing.Hash]bool) ([]*object.Commit, error) {
-	var ordered []*object.Commit
-	var dfs func(c *object.Commit) error
-	dfs = func(c *object.Commit) error {
-		if c == nil || visited[c.Hash] {
-			return nil
-		}
-		visited[c.Hash] = true
-		for _, pHash := range c.ParentHashes {
-			if visited[pHash] {
-				continue
-			}
-			pc, err := repo.CommitObject(pHash)
-			if err != nil {
-				return fmt.Errorf("memrepo: missing parent commit %s in packfile: %w", pHash.String(), err)
-			}
-			if err := dfs(pc); err != nil {
-				return err
-			}
-		}
-		ordered = append(ordered, c)
-		return nil
-	}
-	if err := dfs(newCommit); err != nil {
-		return nil, err
-	}
-	return ordered, nil
-}
-
-// ExtractPushedCommits walks newly pushed Git commits in store from oldOID..newOID in topological
-// parent-first order. Strictly enforces fast-forward ancestry (rejects history rewrites when
-// !oldOID.IsZero() and oldOID is not an ancestor of newOID).
-func ExtractPushedCommits(st *memory.Storage, oldOID, newOID plumbing.Hash) ([]PushedGitCommit, error) {
-	if st == nil {
-		return nil, errors.New("memrepo: nil git storage")
-	}
-	repo, err := git.Open(st, nil)
-	if err != nil {
-		return nil, fmt.Errorf("memrepo: open pushed git store: %w", err)
-	}
-	newCommit, err := repo.CommitObject(newOID)
-	if err != nil {
-		return nil, fmt.Errorf("memrepo: pushed commit %s not found: %w", newOID.String(), err)
-	}
-
-	// Enforce SingularGrit anti-revisionism: non-fast-forward history rewrites are strictly refused!
-	if !oldOID.IsZero() {
-		oldCommit, err := repo.CommitObject(oldOID)
-		if err != nil {
-			return nil, fmt.Errorf("memrepo: existing head %s missing: %w", oldOID.String(), err)
-		}
-		isAnc, err := oldCommit.IsAncestor(newCommit)
-		if err != nil || !isAnc {
-			return nil, errors.New("memrepo: non-fast-forward push rejected (memory history is append-only; use git revert or a new branch)")
-		}
-	}
-
-	// Collect all commits reachable from newOID stopping at oldOID (or existing branch heads on new-branch push)
-	// so pushing a new branch NEVER re-imports the entire already-persisted repository history!
-	visited := markExistingCommitsVisited(repo, oldOID, newOID)
-	ordered, err := topoCollectNewCommits(repo, newCommit, visited)
-	if err != nil {
-		return nil, err
-	}
-
-	out := make([]PushedGitCommit, 0, len(ordered))
-	for _, c := range ordered {
-		tr, err := c.Tree()
-		if err != nil {
-			return nil, fmt.Errorf("memrepo: commit %s tree: %w", c.Hash.String(), err)
-		}
-		files, err := ReadGoGitTreeFiles(tr)
-		if err != nil {
-			return nil, fmt.Errorf("memrepo: commit %s files: %w", c.Hash.String(), err)
-		}
-		ts := c.Author.When.Unix()
-		if ts <= 0 {
-			ts = c.Committer.When.Unix()
-		}
-		_, aOff := c.Author.When.Zone()
-		_, cOff := c.Committer.When.Zone()
-		out = append(out, PushedGitCommit{
-			GitOID:             c.Hash,
-			Parents:            append([]plumbing.Hash(nil), c.ParentHashes...),
-			Message:            strings.TrimSpace(c.Message),
-			RawMessage:         c.Message,
-			Timestamp:          ts,
-			AuthorName:         c.Author.Name,
-			AuthorEmail:        c.Author.Email,
-			AuthorWhen:         c.Author.When.Unix(),
-			AuthorOffsetSec:    aOff,
-			CommitterName:      c.Committer.Name,
-			CommitterEmail:     c.Committer.Email,
-			CommitterWhen:      c.Committer.When.Unix(),
-			CommitterOffsetSec: cOff,
-			Files:              files,
-		})
 	}
 	return out, nil
 }

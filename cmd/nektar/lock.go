@@ -5,15 +5,44 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/server"
 )
 
+var (
+	heldLocksMu sync.Mutex
+	heldLocks   = make(map[string]int)
+)
+
+func cleanLockKey(dataDir string) string {
+	if abs, err := filepath.Abs(dataDir); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(dataDir)
+}
+
 type lockFileRecord struct {
 	PID       int    `json:"pid"`
 	StartedAt int64  `json:"startedAt"`
 	Listen    string `json:"listen,omitempty"`
+}
+
+// acquireInstanceLockIfUnheld acquires the OS advisory lock for dataDir unless the current
+// process already holds it (e.g., nektar serve / mcp / hub / hook calling openRuntime after locking).
+func acquireInstanceLockIfUnheld(dataDir, listenAddr string) (func(), error) {
+	if dataDir == "" || dataDir == ":memory:" {
+		return func() {}, nil
+	}
+	key := cleanLockKey(dataDir)
+	heldLocksMu.Lock()
+	if heldLocks[key] > 0 {
+		heldLocksMu.Unlock()
+		return func() {}, nil
+	}
+	heldLocksMu.Unlock()
+	return acquireInstanceLock(dataDir, listenAddr)
 }
 
 // acquireInstanceLock acquires a kernel-managed non-blocking OS advisory lock (flock / LockFileEx)
@@ -36,6 +65,11 @@ func acquireInstanceLock(dataDir, listenAddr string) (func(), error) {
 		return nil, describeLockConflict(lockPath, dataDir, err)
 	}
 
+	key := cleanLockKey(dataDir)
+	heldLocksMu.Lock()
+	heldLocks[key]++
+	heldLocksMu.Unlock()
+
 	rec := lockFileRecord{
 		PID:       os.Getpid(),
 		StartedAt: time.Now().Unix(),
@@ -47,9 +81,19 @@ func acquireInstanceLock(dataDir, listenAddr string) (func(), error) {
 	_, _ = f.Write(b)
 	_ = f.Sync()
 
+	var releaseOnce sync.Once
 	return func() {
-		_ = unlockFileExclusive(f)
-		_ = f.Close()
+		releaseOnce.Do(func() {
+			heldLocksMu.Lock()
+			if heldLocks[key] <= 1 {
+				delete(heldLocks, key)
+			} else {
+				heldLocks[key]--
+			}
+			heldLocksMu.Unlock()
+			_ = unlockFileExclusive(f)
+			_ = f.Close()
+		})
 	}, nil
 }
 

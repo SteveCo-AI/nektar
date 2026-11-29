@@ -487,9 +487,12 @@ func inspectActivePolicies(info *server.DaemonInfo) (hasActive, hasBuyer, hasSel
 	if err != nil {
 		return false, false, false
 	}
-	list, ok := out.([]any)
-	if !ok {
-		return false, false, false
+	var list []any
+	switch v := out.(type) {
+	case map[string]any:
+		list, _ = v["policies"].([]any)
+	case []any:
+		list = v
 	}
 	for _, item := range list {
 		pm, _ := item.(map[string]any)
@@ -498,12 +501,25 @@ func inspectActivePolicies(info *server.DaemonInfo) (hasActive, hasBuyer, hasSel
 			continue
 		}
 		hasActive = true
-		role := strings.ToLower(fmt.Sprint(pm["role"]))
-		if role == "both" || role == "buyer" {
-			hasBuyer = true
+		if roles, ok := pm["roles"].([]any); ok {
+			for _, rv := range roles {
+				r := strings.ToLower(strings.TrimSpace(fmt.Sprint(rv)))
+				if r == "both" || r == "buyer" {
+					hasBuyer = true
+				}
+				if r == "both" || r == "seller" {
+					hasSeller = true
+				}
+			}
 		}
-		if role == "both" || role == "seller" {
-			hasSeller = true
+		if rawRole, exists := pm["role"]; exists && rawRole != nil {
+			role := strings.ToLower(strings.TrimSpace(fmt.Sprint(rawRole)))
+			if role == "both" || role == "buyer" {
+				hasBuyer = true
+			}
+			if role == "both" || role == "seller" {
+				hasSeller = true
+			}
 		}
 	}
 	return hasActive, hasBuyer, hasSeller

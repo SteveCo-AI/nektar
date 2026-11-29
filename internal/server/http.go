@@ -252,6 +252,7 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 			app.BroadcastDashboardPayload(event, &evCopy)
 		})
 	}
+	app.loadOAuthState()
 	app.attachMemoryEventBridge(mem)
 	app.handler = app.buildMux()
 	return app, nil

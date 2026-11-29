@@ -33,12 +33,9 @@ import (
 )
 
 const (
-	archiveMagicV1        = "NKTBAK01"
 	archiveMagic          = "NKTBAK02"
-	archiveVersionV1      = 1
 	archiveVersion        = 2
 	aeadChunkSize         = 1 << 20 // 1 MiB constant-RAM streaming AEAD frame size (ARCH-F10)
-	cipherMonolithicGCM   = "aes-256-gcm"
 	cipherChunkedGCM1M    = "aes-256-gcm-chunked-1m"
 	DefaultBackupInterval = 6 * time.Hour
 	DefaultBackupKeep     = 14
@@ -329,9 +326,12 @@ func (m *Manager) BackupToSink(ctx context.Context, sink Sink, keep int) (*Resul
 	name := fmt.Sprintf("nektar-%s-%s-%s.nktbak", manifest.Network, idShort, ts)
 
 	var loc string
-	if localSink, ok := sink.(*LocalDirSink); ok {
-		loc, err = localSink.PutFile(ctx, name, tmpPath)
-	} else {
+	switch typed := sink.(type) {
+	case *LocalDirSink:
+		loc, err = typed.PutFile(ctx, name, tmpPath)
+	case *S3Sink:
+		loc, err = typed.PutFile(ctx, name, tmpPath, sizeBytes, shaHex)
+	default:
 		raw, rErr := os.ReadFile(tmpPath)
 		if rErr != nil {
 			return nil, rErr
@@ -864,12 +864,12 @@ func (r *chunkedGCMReader) Read(p []byte) (int, error) {
 }
 
 // unpackToDir streams decryption + zstd decompression + tar extraction directly onto disk inside outDir
-// in O(1 MiB) constant memory while verifying every manifest SHA-256 checksum (supports both NKTBAK02 and legacy NKTBAK01).
+// in O(1 MiB) constant memory while verifying every manifest SHA-256 checksum.
 func unpackToDir(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, outDir string) (*Manifest, map[string]string, error) {
 	if wallet == nil {
 		return nil, nil, errors.New("backup: wallet interface required to decrypt archive")
 	}
-	hdr, hdrJSON, isV2, err := readArchiveEnvelopeHeader(r)
+	hdr, hdrJSON, err := readArchiveEnvelopeHeader(r)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -877,11 +877,8 @@ func unpackToDir(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, o
 	if err != nil {
 		return nil, nil, err
 	}
-	plainStream, v2Reader, err := openArchivePlainStream(r, gcm, nonce, hdrJSON, isV2)
-	if err != nil {
-		return nil, nil, err
-	}
-	actualSums, extractedPaths, err := extractTarStreamToDir(plainStream, v2Reader, outDir)
+	v2Reader := newChunkedGCMReader(r, gcm, nonce, hdrJSON)
+	actualSums, extractedPaths, err := extractTarStreamToDir(v2Reader, v2Reader, outDir)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -892,41 +889,35 @@ func unpackToDir(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, o
 	return manifest, extractedPaths, nil
 }
 
-func readArchiveEnvelopeHeader(r io.Reader) (*EnvelopeHeader, []byte, bool, error) {
+func readArchiveEnvelopeHeader(r io.Reader) (*EnvelopeHeader, []byte, error) {
 	var magicBuf [8]byte
 	if _, err := io.ReadFull(r, magicBuf[:]); err != nil {
-		return nil, nil, false, errors.New("backup: invalid archive magic header")
+		return nil, nil, errors.New("backup: invalid archive magic header")
 	}
-	magic := string(magicBuf[:])
-	if magic != archiveMagic && magic != archiveMagicV1 {
-		return nil, nil, false, errors.New("backup: invalid archive magic header")
+	if string(magicBuf[:]) != archiveMagic {
+		return nil, nil, errors.New("backup: invalid archive magic header")
 	}
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
-		return nil, nil, false, errors.New("backup: malformed envelope header length")
+		return nil, nil, errors.New("backup: malformed envelope header length")
 	}
 	hdrLen := binary.BigEndian.Uint32(lenBuf[:])
 	if hdrLen == 0 || hdrLen > 1<<20 {
-		return nil, nil, false, errors.New("backup: malformed envelope header length")
+		return nil, nil, errors.New("backup: malformed envelope header length")
 	}
 	hdrJSON := make([]byte, hdrLen)
 	if _, err := io.ReadFull(r, hdrJSON); err != nil {
-		return nil, nil, false, errors.New("backup: truncated envelope header")
+		return nil, nil, errors.New("backup: truncated envelope header")
 	}
 
 	var hdr EnvelopeHeader
 	if err := json.Unmarshal(hdrJSON, &hdr); err != nil {
-		return nil, nil, false, fmt.Errorf("backup: parse envelope header: %w", err)
+		return nil, nil, fmt.Errorf("backup: parse envelope header: %w", err)
 	}
-	if hdr.Compression != "zstd" {
-		return nil, nil, false, fmt.Errorf("backup: unsupported compression %q", hdr.Compression)
+	if hdr.Compression != "zstd" || hdr.Version != archiveVersion || hdr.Cipher != cipherChunkedGCM1M {
+		return nil, nil, fmt.Errorf("backup: unsupported archive format v%d (%s/%s)", hdr.Version, hdr.Cipher, hdr.Compression)
 	}
-	isV2 := magic == archiveMagic && hdr.Version == archiveVersion && hdr.Cipher == cipherChunkedGCM1M
-	isV1 := magic == archiveMagicV1 && hdr.Version == archiveVersionV1 && hdr.Cipher == cipherMonolithicGCM
-	if !isV2 && !isV1 {
-		return nil, nil, false, fmt.Errorf("backup: unsupported archive format v%d (%s/%s)", hdr.Version, hdr.Cipher, hdr.Compression)
-	}
-	return &hdr, hdrJSON, isV2, nil
+	return &hdr, hdrJSON, nil
 }
 
 func unwrapBackupAEAD(ctx context.Context, wallet sdkwallet.Interface, hdr *EnvelopeHeader) (cipher.AEAD, []byte, error) {
@@ -959,22 +950,6 @@ func unwrapBackupAEAD(ctx context.Context, wallet sdkwallet.Interface, hdr *Enve
 		return nil, nil, err
 	}
 	return gcm, nonce, nil
-}
-
-func openArchivePlainStream(r io.Reader, gcm cipher.AEAD, nonce, hdrJSON []byte, isV2 bool) (io.Reader, *chunkedGCMReader, error) {
-	if isV2 {
-		v2Reader := newChunkedGCMReader(r, gcm, nonce, hdrJSON)
-		return v2Reader, v2Reader, nil
-	}
-	ct, err := io.ReadAll(r)
-	if err != nil {
-		return nil, nil, err
-	}
-	compressed, err := gcm.Open(nil, nonce, ct, hdrJSON)
-	if err != nil {
-		return nil, nil, fmt.Errorf("backup: AES-256-GCM authentication failed (tampered or wrong key): %w", err)
-	}
-	return bytes.NewReader(compressed), nil, nil
 }
 
 func extractTarStreamToDir(
@@ -1108,6 +1083,26 @@ func VerifyArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.R
 		}
 	}
 	return manifest, nil
+}
+
+// VerifyArchiveFile stream-verifies an encrypted .nktbak archive file on disk in O(1 MiB) RAM.
+func VerifyArchiveFile(ctx context.Context, wallet sdkwallet.Interface, archivePath string) (*Manifest, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return VerifyArchiveReader(ctx, wallet, f)
+}
+
+// RestoreArchiveFile stream-restores an encrypted .nktbak archive file on disk into targetDataDir in O(1 MiB) RAM.
+func RestoreArchiveFile(ctx context.Context, wallet sdkwallet.Interface, archivePath, targetDataDir string) (*Manifest, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return RestoreArchiveReader(ctx, wallet, f, targetDataDir)
 }
 
 // RestoreArchive verifies an encrypted .nktbak archive end-to-end and atomically restores its SQLite

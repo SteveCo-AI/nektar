@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,10 +135,6 @@ func cmdBackupVerify(args []string) error {
 		_ = os.Setenv("NEKTAR_MAINNET_CONFIRM", strings.TrimSpace(*confirmFlag))
 	}
 
-	archiveBytes, err := os.ReadFile(targetFile)
-	if err != nil {
-		return err
-	}
 	ctx := context.Background()
 	netName := *netFlag
 	if netName == "" {
@@ -159,7 +156,7 @@ func cmdBackupVerify(args []string) error {
 	}
 	defer port.Close()
 
-	manifest, err := backup.VerifyArchive(ctx, port.WalletInterface(), archiveBytes)
+	manifest, err := backup.VerifyArchiveFile(ctx, port.WalletInterface(), targetFile)
 	if err != nil {
 		return err
 	}
@@ -207,10 +204,6 @@ func cmdBackupRestore(args []string) error {
 	}
 	defer releaseLock()
 
-	archiveBytes, err := os.ReadFile(targetFile)
-	if err != nil {
-		return err
-	}
 	ctx := context.Background()
 	wDir := strings.TrimSpace(*walletDirFlag)
 	if wDir == "" {
@@ -226,11 +219,6 @@ func cmdBackupRestore(args []string) error {
 	if err != nil {
 		return err
 	}
-	// Close port BEFORE overwriting targetDir/wallet/wallet.sqlite!
-	// Wait: we need WalletInterface() to decrypt first; VerifyArchive runs on a copy, and we close port only if wDir == targetDir right after decrypt?
-	// Even cleaner: restore into a staging subdir inside targetDir first? Actually RestoreArchive writes wallet.sqlite only AFTER decrypting,
-	// so if wDir == targetDir on Windows, open SQLite handle on wallet.sqlite could block rename.
-	// Therefore, stage into temp dir while port is open, close port, then move restored files into targetDir!
 	stageDir, err := os.MkdirTemp("", "nektar-restore-stage-*")
 	if err != nil {
 		_ = port.Close()
@@ -238,19 +226,19 @@ func cmdBackupRestore(args []string) error {
 	}
 	defer os.RemoveAll(stageDir)
 
-	manifest, err := backup.RestoreArchive(ctx, port.WalletInterface(), archiveBytes, stageDir)
+	manifest, err := backup.RestoreArchiveFile(ctx, port.WalletInterface(), targetFile, stageDir)
 	_ = port.Close()
 	if err != nil {
 		return err
 	}
-	for _, rel := range []string{"nektar.sqlite", "wallet/wallet.sqlite", "spend-guard.json"} {
+	for rel := range manifest.Files {
 		src := filepath.Join(stageDir, filepath.FromSlash(rel))
-		data, rErr := os.ReadFile(src)
-		if rErr != nil {
+		st, sErr := os.Stat(src)
+		if sErr != nil || st.IsDir() {
 			continue
 		}
 		dst := filepath.Join(targetDir, filepath.FromSlash(rel))
-		if err := restoreFileAtomic(dst, data, strings.HasSuffix(rel, ".sqlite")); err != nil {
+		if err := moveRestoredFileAtomic(src, dst, strings.HasSuffix(rel, ".sqlite")); err != nil {
 			return err
 		}
 	}

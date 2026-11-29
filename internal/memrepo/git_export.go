@@ -171,7 +171,9 @@ func formatGitCommitBody(rootTreeOID string, c CommitObject, gitCommitByNektar m
 	commitBody.WriteString(msg)
 	commitBody.WriteString("\n\n")
 	fmt.Fprintf(&commitBody, "Nektar-Commit: %s\n", c.CommitHash)
-	fmt.Fprintf(&commitBody, "Nektar-MPE-Root: %s\n", c.MPERoot)
+	if c.MPERoot != "" {
+		fmt.Fprintf(&commitBody, "Nektar-MPE-Root: %s\n", c.MPERoot)
+	}
 	if c.ModelID != "" {
 		fmt.Fprintf(&commitBody, "Model-Identity: %s\n", c.ModelID)
 	}

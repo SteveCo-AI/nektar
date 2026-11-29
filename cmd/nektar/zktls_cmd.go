@@ -17,6 +17,8 @@ func cmdAttestURL(args []string) error {
 	shard := fs.String("shard", "attested", "target Memory Repo shard")
 	headerFlag := fs.String("header", "", "optional private HTTP header (e.g. 'Authorization: Bearer ...', redacted in ZK)")
 	publicFlag := fs.Bool("public", false, "commit fragment without CLKA encryption")
+	netFlag := fs.String("network", "", "network override")
+	dataDirFlag := fs.String("data-dir", "", "data directory override")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -29,7 +31,7 @@ func cmdAttestURL(args []string) error {
 			headers[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
 		}
 	}
-	rt, err := openRuntime(context.Background(), "", "", "")
+	rt, err := openRuntime(context.Background(), *netFlag, *dataDirFlag, "")
 	if err != nil {
 		return err
 	}

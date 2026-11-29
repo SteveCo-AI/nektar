@@ -280,23 +280,27 @@ func awsURIEncode(s string) string {
 }
 
 func (s *S3Sink) signAndDo(ctx context.Context, method, rawURL string, body []byte, contentType string) (*http.Response, error) {
+	var r io.Reader
+	if len(body) > 0 {
+		r = bytes.NewReader(body)
+	}
+	return s.signAndDoStream(ctx, method, rawURL, r, int64(len(body)), sha256Hex(body), contentType)
+}
+
+func (s *S3Sink) signAndDoStream(ctx context.Context, method, rawURL string, bodyReader io.Reader, contentLen int64, payloadHash, contentType string) (*http.Response, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	payloadHash := sha256Hex(body)
 	now := s.now().UTC()
 	amzDate := now.Format("20060102T150405Z")
 	dateStamp := now.Format("20060102")
 
-	var bodyReader io.Reader
-	if len(body) > 0 {
-		bodyReader = bytes.NewReader(body)
-	}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
 	if err != nil {
 		return nil, err
 	}
+	req.ContentLength = contentLen
 	req.Host = u.Host
 	req.Header.Set("Host", u.Host)
 	req.Header.Set("X-Amz-Date", amzDate)
@@ -376,6 +380,26 @@ func sha256Hex(b []byte) string {
 func (s *S3Sink) Put(ctx context.Context, key string, data []byte) (string, error) {
 	fk := s.fullKey(key)
 	resp, err := s.signAndDo(ctx, http.MethodPut, s.objectURL(fk), data, "application/octet-stream")
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("backup: S3 PUT HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return fmt.Sprintf("s3://%s/%s", s.cfg.Bucket, fk), nil
+}
+
+// PutFile streams srcPath directly to S3 via AWS SigV4 using the precomputed SHA-256 hex digest (zero full-file RAM buffer).
+func (s *S3Sink) PutFile(ctx context.Context, key, srcPath string, sizeBytes int64, shaHex string) (string, error) {
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	fk := s.fullKey(key)
+	resp, err := s.signAndDoStream(ctx, http.MethodPut, s.objectURL(fk), f, sizeBytes, strings.ToLower(strings.TrimSpace(shaHex)), "application/octet-stream")
 	if err != nil {
 		return "", err
 	}

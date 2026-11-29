@@ -394,7 +394,7 @@ func (a *App) handleAgentCard(w http.ResponseWriter, r *http.Request) {
 		},
 		"skills": []map[string]string{
 			{"id": "memory.recall", "name": "Verified Recall", "description": "Recall SPV-verified, Cedar-authorized fragments."},
-			{"id": "memory.repo", "name": "Git Memory Repos", "description": "Clone, branch, diff, blame, and merge BSV UTXO-anchored Memory Repos over MCP or Git Smart HTTP."},
+			{"id": "memory.repo", "name": "Git Memory Repos", "description": "Clone, branch, diff, blame, and merge BSV UTXO-anchored Memory Repos over MCP or .nkt capsules."},
 			{"id": "memory.answer", "name": "Grounded Answer", "description": "Produce Mangle-grounded answers with nektarr1.* receipts."},
 			{"id": "memory.verify", "name": "Verify Receipt", "description": "Verify a nektarr1.* receipt offline."},
 			{"id": "market.want", "name": "Buy Verified Knowledge", "description": "Buy BRC-369 disclosed knowledge over AtomicBEEF."},

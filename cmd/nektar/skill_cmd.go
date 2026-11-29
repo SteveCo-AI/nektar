@@ -40,6 +40,8 @@ func cmdSkillPack(args []string) error {
 	tier := fs.Int("tier", 0, "capability tier (0=pure deterministic, 1=Cedar hostcalls)")
 	exportPath := fs.String("export", "", "optional .nkt output path")
 	publicFlag := fs.Bool("public", true, "store plaintext blobs for portable Active .nkt capsules")
+	netFlag := fs.String("network", "", "network override")
+	dataDirFlag := fs.String("data-dir", "", "data directory override")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -50,7 +52,7 @@ func cmdSkillPack(args []string) error {
 	if err != nil {
 		return err
 	}
-	rt, err := openRuntime(context.Background(), "", "", "")
+	rt, err := openRuntime(context.Background(), *netFlag, *dataDirFlag, "")
 	if err != nil {
 		return err
 	}

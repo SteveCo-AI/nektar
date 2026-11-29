@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"sort"
 	"strings"
 	"time"
@@ -300,7 +299,15 @@ func writeGoGitNotesRef(st *memory.Storage, refName, authorName, commitMsg strin
 	if len(notes) == 0 {
 		return
 	}
-	notesTreeOID, nErr := storeGoGitTree(st, notes)
+	noteOIDs := make(map[string]plumbing.Hash, len(notes))
+	for path, raw := range notes {
+		oid, bErr := storeGoGitBlob(st, raw)
+		if bErr != nil {
+			return
+		}
+		noteOIDs[path] = oid
+	}
+	notesTreeOID, nErr := storeGoGitTreeOIDs(st, noteOIDs)
 	if nErr != nil {
 		return
 	}
@@ -488,113 +495,4 @@ func encodeGoGitTreeOIDNode(st *memory.Storage, node *gitTreeOIDNode) (plumbing.
 		return plumbing.ZeroHash, err
 	}
 	return st.SetEncodedObject(obj)
-}
-
-func storeGoGitTree(st *memory.Storage, flat map[string][]byte) (plumbing.Hash, error) {
-	root := newGitTreeNode()
-	for p, data := range flat {
-		parts := strings.Split(p, "/")
-		cur := root
-		for i := 0; i < len(parts)-1; i++ {
-			seg := parts[i]
-			if cur.dirs[seg] == nil {
-				cur.dirs[seg] = newGitTreeNode()
-			}
-			cur = cur.dirs[seg]
-		}
-		cur.files[parts[len(parts)-1]] = data
-	}
-	return encodeGoGitTreeNode(st, root)
-}
-
-func encodeGoGitTreeNode(st *memory.Storage, node *gitTreeNode) (plumbing.Hash, error) {
-	type sortEntry struct {
-		sortKey string
-		entry   object.TreeEntry
-	}
-	items := make([]sortEntry, 0, len(node.files)+len(node.dirs))
-	for name, data := range node.files {
-		h, err := storeGoGitBlob(st, data)
-		if err != nil {
-			return plumbing.ZeroHash, err
-		}
-		items = append(items, sortEntry{
-			sortKey: name,
-			entry: object.TreeEntry{
-				Name: name,
-				Mode: filemode.Regular,
-				Hash: h,
-			},
-		})
-	}
-	for name, sub := range node.dirs {
-		h, err := encodeGoGitTreeNode(st, sub)
-		if err != nil {
-			return plumbing.ZeroHash, err
-		}
-		items = append(items, sortEntry{
-			sortKey: name + "/",
-			entry: object.TreeEntry{
-				Name: name,
-				Mode: filemode.Dir,
-				Hash: h,
-			},
-		})
-	}
-	sort.Slice(items, func(i, j int) bool { return items[i].sortKey < items[j].sortKey })
-	tr := &object.Tree{Entries: make([]object.TreeEntry, len(items))}
-	for i, it := range items {
-		tr.Entries[i] = it.entry
-	}
-	obj := st.NewEncodedObject()
-	if err := tr.Encode(obj); err != nil {
-		return plumbing.ZeroHash, err
-	}
-	return st.SetEncodedObject(obj)
-}
-
-const (
-	// MaxGitTreeFileBytes caps any single file read out of a go-git tree (32 MiB).
-	MaxGitTreeFileBytes = 32 << 20
-	// MaxGitTreeTotalBytes caps total memory consumed across all files in a go-git tree (64 MiB).
-	MaxGitTreeTotalBytes = 64 << 20
-	// MaxGitTreeFiles caps total file count in a go-git tree (4096 files).
-	MaxGitTreeFiles = 4096
-)
-
-// ReadGoGitTreeFiles extracts all files from a go-git Tree object into a flat map[relPath][]byte.
-// Fails closed on any unsafe/reserved path or total-tree memory/file-count DoS cap.
-func ReadGoGitTreeFiles(tr *object.Tree) (map[string][]byte, error) {
-	if tr == nil {
-		return nil, errors.New("memrepo: nil go-git tree")
-	}
-	out := make(map[string][]byte)
-	var totalBytes int64
-	err := tr.Files().ForEach(func(f *object.File) error {
-		if len(out) >= MaxGitTreeFiles {
-			return fmt.Errorf("memrepo: tree exceeds max %d files", MaxGitTreeFiles)
-		}
-		norm, nErr := NormalizePath(f.Name)
-		if nErr != nil {
-			return fmt.Errorf("memrepo: invalid tree path %q: %w", f.Name, nErr)
-		}
-		r, err := f.Reader()
-		if err != nil {
-			return err
-		}
-		defer r.Close()
-		remain := max(int64(MaxGitTreeTotalBytes)-totalBytes, 0)
-		fileCap := min(remain, int64(MaxGitTreeFileBytes))
-		raw, err := io.ReadAll(io.LimitReader(r, fileCap+1))
-		if err != nil {
-			return err
-		}
-		if int64(len(raw)) > fileCap {
-			return fmt.Errorf("memrepo: tree file %q exceeds size/total-tree memory cap (%d bytes)", norm, MaxGitTreeTotalBytes)
-		}
-		totalBytes += int64(len(raw))
-		out[norm] = raw
-		return nil
-	})
-	return out, err
 }

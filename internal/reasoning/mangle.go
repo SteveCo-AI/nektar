@@ -95,44 +95,13 @@ func EvalDatalog(programSource string) (map[string]bool, error) {
 }
 
 // Entails checks whether facts + rules entail goalLiteral under Mangle stratified Datalog.
-// Every element of facts is strictly validated as a ground atom via ParseGroundFact so
-// untrusted fragment text can never inject Datalog rules or break parsing.
 func Entails(facts []string, rules []string, goalLiteral string) (bool, error) {
-	if len(rules) > MaxMangleRules {
-		return false, fmt.Errorf("mangle: rule count %d exceeds max %d", len(rules), MaxMangleRules)
-	}
-	var b strings.Builder
-	factCount := 0
-	for _, f := range facts {
-		atom, ok := ParseGroundFact(f)
-		if !ok {
-			continue
-		}
-		factCount++
-		if factCount > MaxMangleFacts {
-			return false, fmt.Errorf("mangle: ground fact count exceeds max %d", MaxMangleFacts)
-		}
-		b.WriteString(atom.String())
-		b.WriteString(".\n")
-	}
+	crules := make([]CommittedRule, 0, len(rules))
 	for _, r := range rules {
-		r = strings.TrimSpace(r)
-		if r == "" {
-			continue
+		if s := strings.TrimSpace(r); s != "" {
+			crules = append(crules, CommittedRule{RuleText: s, RuleHash: ComputeRuleHash(s)})
 		}
-		if !strings.HasSuffix(r, ".") {
-			r += "."
-		}
-		b.WriteString(r)
-		b.WriteByte('\n')
 	}
-	goalAtom, err := parse.Atom(strings.TrimSuffix(strings.TrimSpace(goalLiteral), "."))
-	if err != nil {
-		return false, fmt.Errorf("mangle: invalid goal %q: %w", goalLiteral, err)
-	}
-	derived, err := EvalDatalog(b.String())
-	if err != nil {
-		return false, err
-	}
-	return derived[goalAtom.String()], nil
+	_, ok, err := EntailsWithProof(facts, crules, goalLiteral)
+	return ok, err
 }

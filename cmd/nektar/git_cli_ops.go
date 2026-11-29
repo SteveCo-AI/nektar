@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -238,7 +239,7 @@ func cmdRm(args []string) error {
 func cmdBranch(args []string) error {
 	fs := flag.NewFlagSet("branch", flag.ExitOnError)
 	memFlag := fs.String("memory", "", "target memory (defaults to active HEAD memory)")
-	from := fs.String("from", memrepo.DefaultBranch, "source branch or commit")
+	from := fs.String("from", "", "source branch or commit (defaults to active branch head)")
 	dataDir := fs.String("data-dir", "", "data directory override")
 	netName := fs.String("network", "", "network override")
 	jsonOut := fs.Bool("json", false, "output raw JSON")
@@ -269,9 +270,13 @@ func cmdBranch(args []string) error {
 	if newBr == "" {
 		return listMemoryBranches(dir, *dataDir, *netName, targetMem, active.Branch, *jsonOut)
 	}
+	baseRef := strings.TrimSpace(*from)
+	if baseRef == "" && targetMem == active.Memory && active.Branch != "" && active.Branch != memrepo.DefaultBranch {
+		baseRef = active.Branch
+	}
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
 		out, err := callLiveTool(info, "memory", map[string]any{
-			"action": "branch", "memory": targetMem, "branch": newBr, "from": *from,
+			"action": "branch", "memory": targetMem, "branch": newBr, "from": baseRef,
 		})
 		if err != nil {
 			return err
@@ -284,7 +289,7 @@ func cmdBranch(args []string) error {
 		return err
 	}
 	defer cleanup()
-	br, err := mem.CreateBranch(ctx, targetMem, newBr, *from)
+	br, err := mem.CreateBranch(ctx, targetMem, newBr, baseRef)
 	if err != nil {
 		return err
 	}
@@ -367,7 +372,17 @@ func cmdMerge(args []string) error {
 		if err != nil {
 			return err
 		}
-		return printJSON(out)
+		_ = printJSON(out)
+		if m, ok := out.(map[string]any); ok {
+			if conflict, _ := m["conflict"].(bool); conflict {
+				errMsg, _ := m["error"].(string)
+				if errMsg == "" {
+					errMsg = memory.ErrMergeConflict.Error()
+				}
+				return errors.New(errMsg)
+			}
+		}
+		return nil
 	}
 	ctx := context.Background()
 	mem, cleanup, err := openMemoryNode(ctx, *netName, dir)
@@ -384,6 +399,15 @@ func cmdMerge(args []string) error {
 		AutoAnchor:   *anchor,
 	})
 	if err != nil {
+		if errors.Is(err, memory.ErrMergeConflict) && res != nil {
+			_ = printJSON(map[string]any{
+				"ok":             false,
+				"conflict":       true,
+				"error":          err.Error(),
+				"baseCommitHash": res.BaseCommitHash,
+				"conflicts":      res.Conflicts,
+			})
+		}
 		return err
 	}
 	return printJSON(res)
@@ -418,12 +442,34 @@ func cmdTag(args []string) error {
 		targetMem, tagName = pos[0], pos[1]
 	}
 
+	active := readActiveHead(dir)
+	refTarget := strings.TrimSpace(*atRef)
+	if refTarget == "" && tagName != "" {
+		if targetMem == active.Memory {
+			refTarget = resolveActiveBranch(dir, "")
+		} else {
+			refTarget = memrepo.DefaultBranch
+		}
+	}
+
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
 		out, err := callLiveTool(info, "memory", map[string]any{
-			"action": "tag", "memory": targetMem, "tag": tagName, "commit": *atRef, "message": *msg,
+			"action": "tag", "memory": targetMem, "tag": tagName, "commit": refTarget, "message": *msg,
 		})
 		if err != nil {
 			return err
+		}
+		if tagName == "" && !*jsonOut {
+			b, _ := json.Marshal(out)
+			var wrapped struct {
+				Tags []memrepo.TagRef `json:"tags"`
+			}
+			if json.Unmarshal(b, &wrapped) == nil {
+				for _, tg := range wrapped.Tags {
+					fmt.Printf("%-18s -> %s  %s\n", tg.Tag, shortHashStr(tg.CommitHash, 12), tg.Message)
+				}
+				return nil
+			}
 		}
 		return printJSON(out)
 	}
@@ -447,7 +493,7 @@ func cmdTag(args []string) error {
 		}
 		return nil
 	}
-	ref, err := mem.CreateTag(ctx, targetMem, tagName, *atRef, *msg)
+	ref, err := mem.CreateTag(ctx, targetMem, tagName, refTarget, *msg)
 	if err != nil {
 		return err
 	}
@@ -625,28 +671,74 @@ func cmdCheckout(args []string) error {
 }
 
 func checkoutLiveMemory(info *server.DaemonInfo, memName, branch, customDir, dest string) error {
+	out, err := callLiveAPI(info, http.MethodPost, "/v1/memories/"+url.PathEscape(memName)+"/checkout", map[string]any{
+		"branch": branch,
+	})
+	if err == nil {
+		if customDir == "" {
+			return printJSON(out)
+		}
+		// Copy the daemon-decrypted local `.git` checkout (preserving CLKA decryption & CHIRP blobs) into customDir.
+		if m, ok := out.(map[string]any); ok {
+			if srcDir, _ := m["dir"].(string); srcDir != "" {
+				if st, sErr := os.Stat(srcDir); sErr == nil && st.IsDir() {
+					if cpErr := mirrorDirTree(srcDir, dest); cpErr != nil {
+						return cpErr
+					}
+					m["dir"] = dest
+					return printJSON(m)
+				}
+			}
+		}
+	}
 	if customDir == "" {
-		out, err := callLiveAPI(info, http.MethodPost, "/v1/memories/"+url.PathEscape(memName)+"/checkout", map[string]any{
-			"branch": branch,
-		})
+		return err
+	}
+	raw, dlErr := downloadLiveMemoryCapsule(info, memName, branch, "")
+	if dlErr != nil {
+		return dlErr
+	}
+	capObj, dErr := memrepo.DecodeCapsule(raw)
+	if dErr != nil {
+		return dErr
+	}
+	res, eErr := memrepo.ExportGitWorkspace(dest, capObj, nil)
+	if eErr != nil {
+		return eErr
+	}
+	return printJSON(res)
+}
+
+func mirrorDirTree(srcDir, dstDir string) error {
+	cleanSrc := filepath.Clean(srcDir)
+	cleanDst := filepath.Clean(dstDir)
+	if cleanSrc == cleanDst {
+		return nil
+	}
+	if err := os.RemoveAll(cleanDst); err != nil {
+		return err
+	}
+	return filepath.WalkDir(cleanSrc, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(cleanSrc, p)
 		if err != nil {
 			return err
 		}
-		return printJSON(out)
-	}
-	raw, err := downloadLiveMemoryCapsule(info, memName, branch, "")
-	if err != nil {
-		return err
-	}
-	capObj, err := memrepo.DecodeCapsule(raw)
-	if err != nil {
-		return err
-	}
-	res, err := memrepo.ExportGitWorkspace(dest, capObj, nil)
-	if err != nil {
-		return err
-	}
-	return printJSON(res)
+		target := filepath.Join(cleanDst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o750)
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			return err
+		}
+		return os.WriteFile(target, raw, 0o640)
+	})
 }
 
 func cmdExport(args []string) error {

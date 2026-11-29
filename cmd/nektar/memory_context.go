@@ -149,11 +149,11 @@ func shortHashStr(s string, n int) string {
 	return s[:n] + "…"
 }
 
-// cmdSwitch implements `nektar switch <memory> [branch] [-c] [-from ref]` (Git-like HEAD context switcher).
+// cmdSwitch implements `nektar switch <memory> [branch] [-c] [-from ref]` or `nektar switch -c <branch>` (Git-like HEAD context switcher).
 func cmdSwitch(args []string) error {
 	fs := flag.NewFlagSet("switch", flag.ExitOnError)
 	createBr := fs.Bool("c", false, "create the target branch if it does not exist")
-	fromRef := fs.String("from", memrepo.DefaultBranch, "base ref when creating a branch with -c")
+	fromRef := fs.String("from", "", "base ref when creating a branch with -c (defaults to active branch head)")
 	dataDir := fs.String("data-dir", "", "data directory override")
 	netName := fs.String("network", "", "network override (testnet|main|memory)")
 	jsonOut := fs.Bool("json", false, "output JSON")
@@ -162,28 +162,45 @@ func cmdSwitch(args []string) error {
 		return err
 	}
 	dir := resolveMemoryDataDir(*dataDir, *netName)
+	cur := readActiveHead(dir)
 	if len(pos) == 0 {
-		cur := readActiveHead(dir)
 		if *jsonOut {
 			return printJSON(cur)
 		}
 		fmt.Printf("On memory %q (branch %s)\n", cur.Memory, cur.Branch)
 		return nil
 	}
-	memName := strings.TrimSpace(pos[0])
-	if err := memory.ValidateShardName(memName, false); err != nil {
-		return err
-	}
-	branch := memrepo.DefaultBranch
-	if len(pos) >= 2 && strings.TrimSpace(pos[1]) != "" {
-		normBr, bErr := memrepo.NormalizeBranch(pos[1])
+
+	var memName, branch string
+	if *createBr && len(pos) == 1 {
+		// Standard `git switch -c <branch>` ergonomics: create & switch to branch on the active HEAD memory.
+		memName = cur.Memory
+		normBr, bErr := memrepo.NormalizeBranch(pos[0])
 		if bErr != nil {
 			return bErr
 		}
 		branch = normBr
+	} else {
+		memName = strings.TrimSpace(pos[0])
+		if err := memory.ValidateShardName(memName, false); err != nil {
+			return err
+		}
+		branch = memrepo.DefaultBranch
+		if len(pos) >= 2 && strings.TrimSpace(pos[1]) != "" {
+			normBr, bErr := memrepo.NormalizeBranch(pos[1])
+			if bErr != nil {
+				return bErr
+			}
+			branch = normBr
+		}
 	}
+
 	if *createBr && branch != memrepo.DefaultBranch {
-		if err := createSwitchBranch(dir, *dataDir, *netName, memName, branch, *fromRef); err != nil {
+		baseRef := strings.TrimSpace(*fromRef)
+		if baseRef == "" && memName == cur.Memory && cur.Branch != "" && cur.Branch != memrepo.DefaultBranch {
+			baseRef = cur.Branch
+		}
+		if err := createSwitchBranch(dir, *dataDir, *netName, memName, branch, baseRef); err != nil {
 			return err
 		}
 	}

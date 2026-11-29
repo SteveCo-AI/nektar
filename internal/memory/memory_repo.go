@@ -352,12 +352,15 @@ func (s *Service) CreateBranchAuthorized(ctx context.Context, repo, newBranch, f
 	unlock := s.lockShard(repo)
 	defer unlock()
 	var headCommit string
-	from := strings.TrimSpace(fromBranchOrCommit)
+	explicitFrom := strings.TrimSpace(fromBranchOrCommit)
+	from := explicitFrom
 	if from == "" {
 		from = memrepo.DefaultBranch
 	}
 	if c, cErr := s.ResolveCommitRef(ctx, repo, from); cErr == nil {
 		headCommit = c.CommitHash
+	} else if explicitFrom != "" {
+		return nil, fmt.Errorf("memory: resolve branch base %q in repo %q: %w", explicitFrom, repo, cErr)
 	}
 	var genPubHex, genID string
 	if pub, pErr := s.port.DeriveRepoGenesisPubKey(ctx, repo, brName); pErr == nil && pub != nil {

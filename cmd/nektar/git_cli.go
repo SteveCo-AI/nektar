@@ -182,12 +182,7 @@ func cmdShow(args []string) error {
 	defaultBr := resolveActiveBranch(dir, "")
 
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
-		targetMem, ref := resolveMemAndRefFromPos(*memFlag, activeMem, defaultBr, pos, nil)
-		out, cErr := callLiveTool(info, "memory", map[string]any{"action": "show", "memory": targetMem, "commit": ref})
-		if cErr != nil {
-			return cErr
-		}
-		return printJSON(out)
+		return showLiveMemory(info, *memFlag, activeMem, defaultBr, pos, *jsonOut)
 	}
 	ctx := context.Background()
 	mem, cleanup, err := openMemoryNode(ctx, *netName, dir)
@@ -213,6 +208,40 @@ func cmdShow(args []string) error {
 	}
 	renderCommitLog([]memrepo.CommitObject{c})
 	renderUnifiedPatch(patch)
+	return nil
+}
+
+func showLiveMemory(info *server.DaemonInfo, explicitMem, activeMem, defaultBr string, pos []string, jsonOut bool) error {
+	var (
+		out any
+		err error
+	)
+	if explicitMem == "" && len(pos) == 1 && !strings.Contains(pos[0], "..") && !strings.HasPrefix(pos[0], "anchor/") && pos[0] != "HEAD" {
+		// Probe active memory first so `nektar show <tag|branch|commit>` resolves refs under a live daemon too.
+		out, err = callLiveTool(info, "memory", map[string]any{"action": "show", "memory": activeMem, "commit": pos[0]})
+		if err != nil {
+			out, err = callLiveTool(info, "memory", map[string]any{"action": "show", "memory": pos[0], "commit": defaultBr})
+		}
+	} else {
+		targetMem, ref := resolveMemAndRefFromPos(explicitMem, activeMem, defaultBr, pos, nil)
+		out, err = callLiveTool(info, "memory", map[string]any{"action": "show", "memory": targetMem, "commit": ref})
+	}
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return printJSON(out)
+	}
+	b, _ := json.Marshal(out)
+	var wrapped struct {
+		Commit memrepo.CommitObject      `json:"commit"`
+		Patch  []memrepo.UnifiedFileDiff `json:"patch"`
+	}
+	if json.Unmarshal(b, &wrapped) != nil || wrapped.Commit.CommitHash == "" {
+		return printJSON(out)
+	}
+	renderCommitLog([]memrepo.CommitObject{wrapped.Commit})
+	renderUnifiedPatch(wrapped.Patch)
 	return nil
 }
 
@@ -280,29 +309,10 @@ func cmdDiff(args []string) error {
 		return err
 	}
 	dir := resolveMemoryDataDir(*dataDir, *netName)
-	targetMem, rangeOrRef := resolveMemAndOptionalRef(dir, *memFlag, pos)
-	if l, r, ok := splitDiffRange(rangeOrRef); ok {
-		if *fromC == "" {
-			*fromC = l
-		}
-		if *toC == "" {
-			*toC = r
-		}
-	} else if rangeOrRef != "" && *toC == "" {
-		*toC = rangeOrRef
-	}
+	activeMem := resolveActiveMemory(dir, *memFlag)
 
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
-		out, err := callLiveTool(info, "memory", map[string]any{
-			"action": "diff", "memory": targetMem, "from": *fromC, "to": *toC,
-		})
-		if err != nil {
-			return err
-		}
-		if *jsonOut {
-			return printJSON(out)
-		}
-		return renderLiveDiffPatch(out)
+		return diffLiveMemory(info, dir, *memFlag, activeMem, *fromC, *toC, pos, *jsonOut)
 	}
 
 	ctx := context.Background()
@@ -312,20 +322,76 @@ func cmdDiff(args []string) error {
 	}
 	defer cleanup()
 
+	targetMem, rangeOrRef := resolveDiffTarget(dir, *memFlag, activeMem, pos, func(candidateRef string) bool {
+		_, rErr := mem.ResolveCommitRef(ctx, activeMem, candidateRef)
+		return rErr == nil
+	})
+	fromRef, toRef := applyDiffRangeOrRef(*fromC, *toC, rangeOrRef)
+
 	if *jsonOut {
-		changes, cErr := mem.RepoDiff(ctx, targetMem, *fromC, *toC)
+		changes, cErr := mem.RepoDiff(ctx, targetMem, fromRef, toRef)
 		if cErr != nil {
 			return cErr
 		}
-		patch, _ := mem.RepoDiffPatch(ctx, targetMem, *fromC, *toC)
-		return printJSON(map[string]any{"memory": targetMem, "from": *fromC, "to": *toC, "changes": changes, "patch": patch})
+		patch, _ := mem.RepoDiffPatch(ctx, targetMem, fromRef, toRef)
+		return printJSON(map[string]any{"memory": targetMem, "from": fromRef, "to": toRef, "changes": changes, "patch": patch})
 	}
-	patch, err := mem.RepoDiffPatch(ctx, targetMem, *fromC, *toC)
+	patch, err := mem.RepoDiffPatch(ctx, targetMem, fromRef, toRef)
 	if err != nil {
 		return err
 	}
 	renderUnifiedPatch(patch)
 	return nil
+}
+
+func resolveDiffTarget(dir, explicitMem, activeMem string, pos []string, isRefInActive func(string) bool) (memName, rangeOrRef string) {
+	if explicitMem == "" && len(pos) == 1 && isRefInActive != nil && !strings.Contains(pos[0], "..") && !strings.HasPrefix(pos[0], "anchor/") && pos[0] != "HEAD" {
+		if isRefInActive(pos[0]) {
+			return activeMem, pos[0]
+		}
+	}
+	return resolveMemAndOptionalRef(dir, explicitMem, pos)
+}
+
+func applyDiffRangeOrRef(fromIn, toIn, rangeOrRef string) (string, string) {
+	if l, r, ok := splitDiffRange(rangeOrRef); ok {
+		if fromIn == "" {
+			fromIn = l
+		}
+		if toIn == "" {
+			toIn = r
+		}
+		return fromIn, toIn
+	}
+	if rangeOrRef != "" && toIn == "" {
+		toIn = rangeOrRef
+	}
+	return fromIn, toIn
+}
+
+func diffLiveMemory(info *server.DaemonInfo, dir, explicitMem, activeMem, fromIn, toIn string, pos []string, jsonOut bool) error {
+	var (
+		out any
+		err error
+	)
+	if explicitMem == "" && len(pos) == 1 && !strings.Contains(pos[0], "..") && !strings.HasPrefix(pos[0], "anchor/") && pos[0] != "HEAD" {
+		f1, t1 := applyDiffRangeOrRef(fromIn, toIn, pos[0])
+		out, err = callLiveTool(info, "memory", map[string]any{"action": "diff", "memory": activeMem, "from": f1, "to": t1})
+		if err != nil {
+			out, err = callLiveTool(info, "memory", map[string]any{"action": "diff", "memory": pos[0], "from": fromIn, "to": toIn})
+		}
+	} else {
+		targetMem, rangeOrRef := resolveMemAndOptionalRef(dir, explicitMem, pos)
+		fromRef, toRef := applyDiffRangeOrRef(fromIn, toIn, rangeOrRef)
+		out, err = callLiveTool(info, "memory", map[string]any{"action": "diff", "memory": targetMem, "from": fromRef, "to": toRef})
+	}
+	if err != nil {
+		return err
+	}
+	if jsonOut {
+		return printJSON(out)
+	}
+	return renderLiveDiffPatch(out)
 }
 
 func renderLiveDiffPatch(out any) error {

@@ -193,17 +193,6 @@ func TestPruneBboxAndGlobalFaucetCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	_, err = st.SaveBboxMessage(BboxMessage{
-		Office: "default", RecipientPub: "02aa", SenderPub: "02bb", DealID: "d1", Kind: "test",
-		Body: json.RawMessage(`{}`), CreatedAt: time.Now().Add(-48 * time.Hour).UnixMilli(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pruned, err := st.PruneBbox(time.Now().Add(-24*time.Hour).UnixMilli(), 1000)
-	if err != nil || pruned != 1 {
-		t.Fatalf("expected 1 pruned bbox message, got %d err=%v", pruned, err)
-	}
 
 	// Global daily faucet cap check.
 	t.Setenv("NEKTAR_FAUCET_DAILY_CAP", "3000")

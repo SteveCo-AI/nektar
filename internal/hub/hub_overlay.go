@@ -2,18 +2,14 @@ package hub
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
-	"github.com/bsv-blockchain/go-overlay-services/pkg/core/gasp"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/overlay"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
@@ -508,6 +504,26 @@ func isLoopbackHostHeader(host string) bool {
 	return strings.HasPrefix(h, "127.0.0.1") || strings.HasPrefix(h, "localhost") || strings.HasPrefix(h, "[::1]")
 }
 
+// topicNameForID resolves a 32-byte BRC-148/223 TopicID back to a mounted or leased topic name.
+func (n *Node) topicNameForID(tid [32]byte) string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	for name := range n.topics {
+		if TopicIDOf(name) == tid {
+			return name
+		}
+	}
+	now := time.Now()
+	for _, leases := range n.adminTopicLeases {
+		for name, exp := range leases {
+			if now.Before(exp) && TopicIDOf(name) == tid {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
 // handleManifestJSON serves a strict BRC-180 + BRC-68 + BRC-169 `/manifest.json` document compatible
 // with Lightweb's `bcommon/resolve.ParseManifest` and `FetchManifest`.
 func (n *Node) handleManifestJSON(w http.ResponseWriter, r *http.Request) {
@@ -564,80 +580,36 @@ func (n *Node) handleManifestJSON(w http.ResponseWriter, r *http.Request) {
 			"defaultBucket": bstoreBucket,
 		}
 	}
+	brc223 := map[string]any{}
 	if n.fabricSrv != nil {
 		udpAP := n.fabricSrv.UDPAddr()
 		if !udpAP.Addr().IsLoopback() || isLoopbackHostHeader(host) {
-			metanet["brc223"] = map[string]any{
-				"udpAddr": udpAP.String(),
+			brc223["udpAddr"] = udpAP.String()
+		}
+	}
+	if n.lanRelay != nil {
+		downAP := n.lanRelay.DownUDPAddr()
+		if _, has := brc223["udpAddr"]; !has && (!downAP.Addr().IsLoopback() || isLoopbackHostHeader(host)) {
+			brc223["udpAddr"] = downAP.String()
+		}
+		if pubAP := n.lanRelay.PublishAddr(); pubAP.IsValid() {
+			if !pubAP.Addr().IsLoopback() || isLoopbackHostHeader(host) {
+				brc223["publishAddr"] = pubAP.String()
 			}
 		}
+	}
+	if len(brc223) > 0 {
+		metanet["brc223"] = brc223
 	}
 	// RFC 9170 / RFC 6709 capability advertisement (ignored cleanly by stock BRC-180 clients).
 	metanet["nektar"] = map[string]any{
 		"wireVersion":       "nkt1",
 		"supportedKinds":    []int{1, 2, 3, 4},
 		"cborExtensionRule": "even-critical-odd-optional",
-		"planeMediaTypes":   []string{"application/vnd.nektar.brc149-stream"},
+		"transportMode":     string(n.transportMode),
 	}
 
 	writeJSONWithETag(w, r, map[string]any{
 		"metanet": metanet,
 	})
-}
-
-func (n *Node) handleRequestForeignGASP(w http.ResponseWriter, r *http.Request) {
-	if n.oeEngine == nil || n.oeEngine.Storage == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "GASP requires disk-backed overlay storage"})
-		return
-	}
-	topic := strings.TrimSpace(r.Header.Get("X-BSV-Topic"))
-	var req struct {
-		GraphID  *transaction.Outpoint `json:"graphID"`
-		TxID     *chainhash.Hash       `json:"txid"`
-		OutIndex uint32                `json:"outputIndex"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil || req.TxID == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid GASP foreign node request"})
-		return
-	}
-	outpoint := &transaction.Outpoint{Txid: *req.TxID, Index: req.OutIndex}
-	node, err := n.oeEngine.ProvideForeignGASPNode(r.Context(), req.GraphID, outpoint, topic)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, node)
-}
-
-func (n *Node) handleProvideForeignGASP(w http.ResponseWriter, r *http.Request) {
-	topic := strings.TrimSpace(r.Header.Get("X-BSV-Topic"))
-	raw, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
-	if len(raw) > 0 && topic != "" {
-		n.submitForeignGASPNode(r.Context(), topic, raw)
-	}
-	var ack gasp.InitialResponse
-	writeJSON(w, http.StatusOK, ack)
-}
-
-func (n *Node) submitForeignGASPNode(ctx context.Context, topic string, raw []byte) {
-	var node gasp.Node
-	if json.Unmarshal(raw, &node) != nil || len(node.RawTx) == 0 {
-		return
-	}
-	tx, tErr := transaction.NewTransactionFromBytes(node.RawTx)
-	if tErr != nil || tx == nil {
-		return
-	}
-	if len(node.Proof) > 0 {
-		if mp, mErr := transaction.NewMerklePathFromBinary(node.Proof); mErr == nil {
-			tx.MerklePath = mp
-		}
-	}
-	beefBytes, bErr := tx.AtomicBEEF(false)
-	if bErr != nil || len(beefBytes) == 0 {
-		return
-	}
-	if _, sErr := n.submitInternal(ctx, beefBytes, []string{topic}, true); sErr != nil {
-		log.Printf("hub: GASP foreign submit topic=%s: %v", topic, sErr)
-	}
 }

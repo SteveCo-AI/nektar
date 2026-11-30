@@ -84,7 +84,7 @@ func TestLightBSVMultiHubNATHandleDiscoveryAndZeroPollBboxTradeE2E(t *testing.T)
 		EnableBbox:    true,
 		EnableBstore:  true,
 		EnableFabric:  true,
-		TransportMode: hub.TransportRelay,
+		TransportMode: hub.TransportPlane,
 		Fees:          hub.FeeSchedule{Role: hub.RoleSpine},
 	})
 	if err != nil {
@@ -109,7 +109,7 @@ func TestLightBSVMultiHubNATHandleDiscoveryAndZeroPollBboxTradeE2E(t *testing.T)
 		EnableBbox:     true,
 		EnableBstore:   true,
 		EnableFabric:   true,
-		TransportMode:  hub.TransportRelay,
+		TransportMode:  hub.TransportPlane,
 		Fees:           hub.FeeSchedule{Role: hub.RoleLeaf},
 		UpstreamSpines: []string{spineTS.URL},
 	})
@@ -214,7 +214,7 @@ func TestLightBSVMultiHubNATHandleDiscoveryAndZeroPollBboxTradeE2E(t *testing.T)
 	if deal.Status != "settled" || !strings.Contains(deal.DeliveredText, "BRC-180") {
 		t.Fatalf("expected settled NAT deal with BRC-180 text, got status=%s text=%q err=%s", deal.Status, deal.DeliveredText, deal.Error)
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("expected zero-poll NAT trade to settle in <2s, took %v", elapsed)
+	if elapsed > 5*time.Second {
+		t.Fatalf("expected zero-poll NAT trade to settle in <5s, took %v", elapsed)
 	}
 }

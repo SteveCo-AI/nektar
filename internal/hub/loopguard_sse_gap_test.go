@@ -98,9 +98,9 @@ func TestHubManifestCapabilitiesAndUnknownTopicRFC6709(t *testing.T) {
 		t.Fatalf("expected known topic %s to admit output, got %+v", knownTopic, steak)
 	}
 
-	// 3. LoopGuard MUST be keyed on rawBEEF (matching plane_brc149_client), not txid[:].
-	if !node.loopGuard.Seen(beef, knownTopic) {
-		t.Fatalf("expected LoopGuard.Seen(rawBEEF, topic) == true after Submit")
+	// 3. bridgeGuard (overlay-bridge/guard) MUST be keyed on rawBEEF content hash.
+	if !node.guard.Seen(beef, knownTopic) {
+		t.Fatalf("expected bridgeGuard.Seen(rawBEEF, topic) == true after Submit")
 	}
 }
 

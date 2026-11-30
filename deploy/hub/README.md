@@ -40,3 +40,23 @@ Running a Mainnet Hub (`NEKTAR_NETWORK=main`) requires:
 1. `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND`
 2. `>= 2` independent non-circular PoW header witnesses in `NEKTAR_HEADERS_SOURCE` (verify with `nektar check-mainnet`)
 3. Explicit `NEKTAR_SETTLE_SPEC` (e.g. `arcade:https://arcade-v2-us-1.bsvblockchain.tech`) and SpendGuard caps (`NEKTAR_MAX_FEE_PER_TX`, `NEKTAR_MAX_SPEND_PER_DAY`)
+
+## 1BSV Layered Multicast Overlays (Papers 007, 008, 017 & RFC-004)
+
+To run a Hub natively on the 1BSV IPv6 multicast plane without HTTP gossip or polling, layer the stock `lightwebinc` bridge sidecars on top of `compose.yaml` (see [`docs/rfcs/RFC-004-1bsv-multicast-native-architecture.md`](../../docs/rfcs/RFC-004-1bsv-multicast-native-architecture.md) for the full 6-phase migration spec and Go module blueprints):
+
+- **`compose.overlay-bridge.yaml`** (`ghcr.io/lightwebinc/overlay-bridge:v0.18.2`): Joins the IPv6 multicast plane (`NEKTAR_PLANE_ADDR`), forwards verified BEEF transactions into the local Nektar overlay with `NEKTAR_HUB_PROPAGATION=off`, exposes the facade (`[::]:9175`), and drives BRC-223 dynamic topic interest (`-interest-upstream` / `-interest-deliver-to`).
+- **`compose.interest-relay.yaml`** (`ghcr.io/lightwebinc/interest-relay:v0.1.0`): LAN-level BRC-223 interest concentrator (`INTEREST_UPSTREAM`), local LAN distributor (`DISTRIBUTE_LISTEN`), and unicast publish ingress (`PUBLISH_LISTEN`) so multiple colocated Nektar daemons share a single upstream plane connection.
+- **`compose.arcade-bridge.yaml`** (`ghcr.io/lightwebinc/arcade-bridge:v0.1.10`): Dedicated bridge between Arcade/Kafka and the 1BSV multicast plane (supports `submit-tx` and `broadcast-block` modes, plus edge ingress and asset hydration).
+
+```bash
+# Hub + stock overlay-bridge on a multicast-capable host
+docker compose -f compose.yaml -f compose.overlay-bridge.yaml --env-file .env up -d
+
+# Hub + LAN interest-relay + overlay-bridge (shared LAN concentrator)
+docker compose -f compose.yaml -f compose.interest-relay.yaml -f compose.overlay-bridge.yaml --env-file .env up -d
+
+# Hub + arcade-bridge (for nodes directly bridging Arcade/Kafka to the multicast plane)
+docker compose -f compose.yaml -f compose.arcade-bridge.yaml --env-file .env up -d
+```
+

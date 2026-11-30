@@ -15,35 +15,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 )
 
-// enforceSubmitFee enforces Valve 1 submission fees on both POST /submit and POST /plane/publish
-// (validate-before-charge: malformed payloads fail with 400 before any fee is taken).
-// Authenticated bilateral Spine peers (signed X-Nektar-* headers matching IsSpinePeer) are exempt.
-// Returns (collectedTxID, ok). When ok is false, the HTTP response has already been written.
-func (n *Node) enforceSubmitFee(w http.ResponseWriter, r *http.Request, authAction string, rawBEEF []byte, topics []string) (string, bool) {
-	if n.fees.SubmitWantSats == 0 && n.fees.SubmitOfferSats == 0 && n.fees.SubmitAnnounceSats == 0 {
-		return "", true
-	}
-	if strings.TrimSpace(r.Header.Get("X-Nektar-Pub")) != "" {
-		if _, isSpinePeer, authErr := n.authenticateEgressCaller(r, authAction, 0, strings.Join(topics, ",")); authErr == nil && isSpinePeer {
-			return "", true
-		}
-	}
-	kind, cErr := n.classifySubmitPayload(rawBEEF, topics)
-	if cErr != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": cErr.Error()})
-		return "", false
-	}
-	if price, action := n.fees.FeeForKind(kind); price > 0 {
-		out := n.verifyAndCollectFee(r.Context(), action, string(kind), price, r.Header.Get("X-BSV-Payment"))
-		if out.HTTPStatus != http.StatusOK {
-			n.writeFeeOutcome(w, action, price, out)
-			return "", false
-		}
-		return out.TxID, true
-	}
-	return "", true
-}
-
 // writeFeeOutcome writes standard Lightweb/BRC-105 challenge headers & JSON body for non-200 fee outcomes.
 func (n *Node) writeFeeOutcome(w http.ResponseWriter, action string, priceSats uint64, out feeCollectOutcome) {
 	if out.HTTPStatus == http.StatusPaymentRequired {
@@ -83,7 +54,7 @@ func (n *Node) writeFeeOutcome(w http.ResponseWriter, action string, priceSats u
 }
 
 // authenticateEgressCaller verifies signed X-Nektar-Pub / X-Nektar-Ts / X-Nektar-Nonce / X-Nektar-Sig headers
-// on metered GET /events and GET /sync requests (same replay-safe contract as GET /bbox/inbox).
+// on metered GET /events and GET /sync requests with replay-safe nonce enforcement.
 func (n *Node) authenticateEgressCaller(r *http.Request, action string, cursor int64, domainsCSV string) (pub string, isSpinePeer bool, err error) {
 	hdrPub := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Nektar-Pub")))
 	hdrTs := strings.TrimSpace(r.Header.Get("X-Nektar-Ts"))

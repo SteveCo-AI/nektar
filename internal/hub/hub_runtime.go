@@ -179,9 +179,6 @@ func (n *Node) maintenanceLoop() {
 			if _, pErr := n.store.PruneExpired(nowMs); pErr != nil {
 				log.Printf("hub maintenance: PruneExpired: %v", pErr)
 			}
-			if _, bErr := n.store.PruneBbox(nowMs-int64(7*24*time.Hour/time.Millisecond), 100_000); bErr != nil {
-				log.Printf("hub maintenance: PruneBbox: %v", bErr)
-			}
 			if n.marketLS != nil {
 				n.marketLS.PruneExpired(nowMs)
 			}
@@ -300,14 +297,7 @@ func (n *Node) SetBountyHandler(h BountyHandler) {
 	n.mu.Unlock()
 }
 
-// SetUpstreamSubmitter configures the Leaf -> Spine upstream BEEF push function.
-func (n *Node) SetUpstreamSubmitter(fn func(ctx context.Context, spineURL string, beef []byte, topics []string) error) {
-	n.mu.Lock()
-	n.upstreamSubmitter = fn
-	n.mu.Unlock()
-}
-
-// SetUpstreamSpines registers Spine Hub URLs that a Leaf Hub forwards local ads UP to.
+// SetUpstreamSpines registers Spine Hub URLs for discovery metadata.
 func (n *Node) SetUpstreamSpines(spines []string) {
 	n.mu.Lock()
 	seen := make(map[string]bool)

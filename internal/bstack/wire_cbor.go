@@ -51,7 +51,7 @@ func (a HubEgressAuth) EncodeCanonicalCBOR() ([]byte, error) {
 	})
 }
 
-// BboxInboxAuth is the canonical CBOR-signed payload authenticating GET /bbox/inbox polling.
+// BboxInboxAuth is a canonical CBOR-signed payload retained for historical BRC-169 signature verification compatibility.
 type BboxInboxAuth struct {
 	Pub   string
 	TS    int64

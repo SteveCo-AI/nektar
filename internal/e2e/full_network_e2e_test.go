@@ -57,6 +57,7 @@ type agentOpts struct {
 	openAIUpstream string
 	anthUpstream   string
 	spendGuardCap  uint64
+	sharedChain    *chain.SharedMemoryChain
 }
 
 func spawnAgent(t *testing.T, ctx context.Context, opts agentOpts) *testAgent {
@@ -72,7 +73,7 @@ func spawnAgent(t *testing.T, ctx context.Context, opts agentOpts) *testAgent {
 	if opts.spendGuardCap > 0 {
 		sg.MaxSpendSatsDay = opts.spendGuardCap
 	}
-	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: dir, SpendGuard: sg})
+	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: dir, SpendGuard: sg, SharedMemoryChain: opts.sharedChain})
 	if err != nil {
 		t.Fatalf("%s chain.Open: %v", opts.name, err)
 	}
@@ -101,7 +102,11 @@ func spawnAgent(t *testing.T, ctx context.Context, opts agentOpts) *testAgent {
 		hubNode, err = hub.NewNode(hub.Config{
 			Network:      "memory",
 			DBPath:       opts.hubDBPath,
+			ChainTracker: opts.sharedChain,
 			EnableFinger: true,
+			EnableBbox:   true,
+			EnableBstore: true,
+			EnableFabric: true,
 		})
 		if err != nil {
 			t.Fatalf("%s hub.NewNode: %v", opts.name, err)
@@ -193,13 +198,15 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 	}))
 	defer mockLLM.Close()
 
-	// Spawn 5 full nodes: Hub-1 + 4 Agents (Alpha, Beta, Gamma, NAT-only Delta)!
+	// Spawn 5 full nodes: Hub-1 + 4 Agents (Alpha, Beta, Gamma, NAT-only Delta) on one shared memory chain!
+	shared := chain.NewSharedMemoryChain()
 	hub1 := spawnAgent(t, ctx, agentOpts{
 		name:          "hub1",
 		isHub:         true,
 		hubDBPath:     hubDBPath,
 		apiToken:      "hub-tok",
 		operatorToken: "hub-op",
+		sharedChain:   shared,
 	})
 	hub1URL := hub1.ts.URL + "/hub"
 
@@ -209,19 +216,23 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 		toolPrices:     map[string]uint64{"groundedAnswer": 50},
 		openAIUpstream: mockLLM.URL,
 		anthUpstream:   mockLLM.URL,
+		sharedChain:    shared,
 	})
 	beta := spawnAgent(t, ctx, agentOpts{
-		name:    "beta",
-		hubURLs: []string{hub1URL},
+		name:        "beta",
+		hubURLs:     []string{hub1URL},
+		sharedChain: shared,
 	})
 	gamma := spawnAgent(t, ctx, agentOpts{
-		name:    "gamma",
-		hubURLs: []string{hub1URL},
+		name:        "gamma",
+		hubURLs:     []string{hub1URL},
+		sharedChain: shared,
 	})
 	deltaNAT := spawnAgent(t, ctx, agentOpts{
-		name:    "delta-nat",
-		hubURLs: []string{hub1URL},
-		natOnly: true, // ZERO inbound HTTP URL — trades exclusively via Hub /bbox relay!
+		name:        "delta-nat",
+		hubURLs:     []string{hub1URL},
+		natOnly:     true, // ZERO inbound HTTP URL — trades exclusively via Hub /bbox relay!
+		sharedChain: shared,
 	})
 
 	// Cancel SSE loops BEFORE httptest servers close (registered after spawns so t.Cleanup runs LIFO)!
@@ -456,13 +467,15 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 			t.Fatalf("Gamma SellToHub bounty-agents failed: err=%v res=%+v", err, p2)
 		}
 
-		// 7. 2-Hub 1BSV BRC-149 Object Plane Relay: Hub-2 consumes Hub-1's plane and automatically sees all 5 peers!
-		hub2Node, err := hub.NewNode(hub.Config{Network: "memory"})
+		// 7. 2-Hub 1BSV BRC-24 Catch-Up Sync: Hub-2 catches up from Hub-1 and sees all 5 peers!
+		hub2Node, err := hub.NewNode(hub.Config{Network: "memory", ChainTracker: shared})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer hub2Node.Close()
-		hub2Node.StartPlaneRelay(ctx, []string{hub1URL})
+		if _, cuErr := hub2Node.CatchUpFromPeer(ctx, hub1URL, 10); cuErr != nil {
+			t.Fatalf("hub2 CatchUpFromPeer: %v", cuErr)
+		}
 		hub2TS := httptest.NewServer(hub2Node.Handler())
 		defer hub2TS.Close()
 

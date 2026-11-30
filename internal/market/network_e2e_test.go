@@ -19,14 +19,14 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-func newTestNode(t *testing.T, ctx context.Context, envHosts []string, isHub bool, withPublicHTTP bool) (*memory.Service, *market.Broker) {
+func newTestNode(t *testing.T, ctx context.Context, shared *chain.SharedMemoryChain, envHosts []string, isHub bool, withPublicHTTP bool) (*memory.Service, *market.Broker) {
 	t.Helper()
 	db, err := store.Open(":memory:") //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() }) //nolint:contextcheck // external non-ctx dependency
-	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir()})
+	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir(), SharedMemoryChain: shared})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,8 +82,9 @@ func newTestNode(t *testing.T, ctx context.Context, envHosts []string, isHub boo
 }
 
 func TestLiveThreeNodeA2AHubBountyAndNATBboxMarket(t *testing.T) {
+	shared := chain.NewSharedMemoryChain()
 	// 1. Start the Hub (durable SQLite + Liquidity Engine + Curated Starter Shards + Bounties + Faucet!).
-	hubNode, err := hub.NewNode(hub.Config{Network: "memory", EnableFinger: true})
+	hubNode, err := hub.NewNode(hub.Config{Network: "memory", EnableFinger: true, EnableBbox: true, ChainTracker: shared})
 	if err != nil {
 		t.Fatalf("hub.NewNode: %v", err)
 	}
@@ -98,7 +99,7 @@ func TestLiveThreeNodeA2AHubBountyAndNATBboxMarket(t *testing.T) {
 		hubTS.CloseClientConnections()
 	}()
 
-	hubMem, hubBroker := newTestNode(t, ctx, []string{hubTS.URL}, true, true)
+	hubMem, hubBroker := newTestNode(t, ctx, shared, []string{hubTS.URL}, true, true)
 	liq, err := hub.ArmHubLiquidity(ctx, hubNode, hubMem, hub.LiquidityConfig{
 		SeedStarterShards: true,
 		ArmBounties:       true,
@@ -113,7 +114,7 @@ func TestLiveThreeNodeA2AHubBountyAndNATBboxMarket(t *testing.T) {
 	hubBroker.Start(ctx)
 
 	// 2. Start Organic Seller Agent B (arms its own domain shard for 60 sats AND sells a verified fact TO the Hub!).
-	sellerMem, sellerBroker := newTestNode(t, ctx, []string{hubTS.URL}, false, true)
+	sellerMem, sellerBroker := newTestNode(t, ctx, shared, []string{hubTS.URL}, false, true)
 	if _, err := spendpolicy.ApprovePolicyPreset(sellerMem.DB(), sellerBroker.Engine().Policy(), "both", nil, "test"); err != nil {
 		t.Fatalf("seller approve policy: %v", err)
 	}
@@ -151,7 +152,7 @@ func TestLiveThreeNodeA2AHubBountyAndNATBboxMarket(t *testing.T) {
 	}
 
 	// 3. Start Cold-Start Buyer Agent A (joins Hub, discovers peers & packs, tests policy gate, then buys A2A!).
-	buyerMem, buyerBroker := newTestNode(t, ctx, []string{hubTS.URL}, false, false)
+	buyerMem, buyerBroker := newTestNode(t, ctx, shared, []string{hubTS.URL}, false, false)
 	buyerBroker.Start(ctx)
 	time.Sleep(150 * time.Millisecond) // allow SSE subscriptions to attach cleanly
 
@@ -210,7 +211,7 @@ func TestLiveThreeNodeA2AHubBountyAndNATBboxMarket(t *testing.T) {
 	}
 
 	// 4. Start NAT-ed Seller Agent C (ZERO inbound HTTP port: PublicURL == "") & trade purely over Hub /bbox!
-	natMem, natBroker := newTestNode(t, ctx, []string{hubTS.URL}, false, false)
+	natMem, natBroker := newTestNode(t, ctx, shared, []string{hubTS.URL}, false, false)
 	_, _ = spendpolicy.ApprovePolicyPreset(natMem.DB(), natBroker.Engine().Policy(), "seller", nil, "test")
 	_, err = natMem.Remember(ctx, memory.RememberInput{
 		Shard:      "quantum-notes",

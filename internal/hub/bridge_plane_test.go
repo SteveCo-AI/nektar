@@ -18,60 +18,37 @@ import (
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/testchain"
+	"github.com/lightwebinc/teranode-bridge/registry"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/fabric"
 )
 
 func TestBRC149FramingAndBands(t *testing.T) {
-	// Verify Paper 010 §2 exact table for "tm_uhrp_files":
-	//   width 0  -> 0x1000
-	//   width 4  -> 0x1004
-	//   width 8  -> 0x104B
-	//   width 12 -> 0x14BD
-	//   width 15 -> 0x35EA
-	tid := TopicIDOf("tm_uhrp_files")
-	cases := []struct {
-		bits uint8
-		want uint16
-	}{
-		{0, 0x1000},
-		{4, 0x1004},
-		{8, 0x104B},
-		{12, 0x14BD},
-		{15, 0x35EA},
+	// Verify deterministic BRC-148 object-plane group derivation via shard-common/shard.NewPlane.
+	idx1, ip1, err := fabric.ObjectPlaneGroup(0x01, 12, "tm_uhrp_files")
+	if err != nil {
+		t.Fatalf("ObjectPlaneGroup: %v", err)
 	}
-	for _, tc := range cases {
-		if got := BandOf(tid, tc.bits); got != tc.want {
-			t.Fatalf("BandOf(tm_uhrp_files, %d) = 0x%04X, want 0x%04X", tc.bits, got, tc.want)
-		}
+	idx2, ip2, err := fabric.ObjectPlaneGroup(0x01, 12, "tm_uhrp_files")
+	if err != nil {
+		t.Fatalf("ObjectPlaneGroup repeat: %v", err)
+	}
+	if idx1 != idx2 || !ip1.Equal(ip2) || !ip1.IsMulticast() {
+		t.Fatalf("ObjectPlaneGroup mismatch: idx=(%d,%d) ip=(%v,%v)", idx1, idx2, ip1, ip2)
 	}
 
 	raw := []byte{0x01, 0x00, 0xBE, 0xEF, 0x42, 0x99}
-	rec, err := EncodeBRC149Record("tm_nektar_testnet_a", raw)
+	drec, ids, err := fabric.EncodeDeliveryRecord([]string{"tm_nektar_testnet_a"}, raw)
 	if err != nil {
-		t.Fatalf("EncodeBRC149Record: %v", err)
+		t.Fatalf("EncodeDeliveryRecord: %v", err)
 	}
-	if len(rec) != BRC149HeaderBytes+len(raw) {
-		t.Fatalf("unexpected BRC-149 record len %d", len(rec))
-	}
-	gotTID, gotBEEF, err := DecodeBRC149Record(bytes.NewReader(rec), MaxPlaneObjectLen)
+	gotTID, gotNames, gotBEEF, err := fabric.DecodeDeliveryRecord(bytes.NewReader(drec), 1<<20)
 	if err != nil {
-		t.Fatalf("DecodeBRC149Record: %v", err)
+		t.Fatalf("DecodeDeliveryRecord: %v", err)
 	}
-	if gotTID != TopicIDOf("tm_nektar_testnet_a") || !bytes.Equal(gotBEEF, raw) {
-		t.Fatalf("BRC-149 roundtrip mismatch")
-	}
-
-	frameBytes, err := EncodePlaneFrame(PlaneFrame{FlowSeq: 77, Topic: "tm_nektar_testnet_a", BEEF: raw})
-	if err != nil {
-		t.Fatalf("EncodePlaneFrame: %v", err)
-	}
-	gotFrame, err := DecodePlaneFrame(bytes.NewReader(frameBytes), MaxPlaneObjectLen)
-	if err != nil {
-		t.Fatalf("DecodePlaneFrame: %v", err)
-	}
-	if gotFrame.FlowSeq != 77 || gotFrame.TopicID != TopicIDOf("tm_nektar_testnet_a") || !bytes.Equal(gotFrame.BEEF, raw) {
-		t.Fatalf("PlaneFrame roundtrip mismatch: %+v", gotFrame)
+	if [32]byte(gotTID) != TopicIDOf("tm_nektar_testnet_a") || len(ids) != 1 || len(gotNames) != 1 || gotNames[0] != "tm_nektar_testnet_a" || !bytes.Equal(gotBEEF, raw) {
+		t.Fatalf("BRC-149 delivery record roundtrip mismatch: names=%v beef=%x", gotNames, gotBEEF)
 	}
 }
 
@@ -129,18 +106,18 @@ func TestOverlayBridgeEngineContractAndLoopGuard(t *testing.T) {
 		t.Fatalf("expected %s in /listLookupServiceProviders, got %+v", bstack.LookupService, lss)
 	}
 
-	// 3. LoopGuard suppresses byte-identical echo, but passes proof-refreshed BEEF (different bytes!).
-	lg := NewLoopGuard(4)
+	// 3. bridgeGuard (overlay-bridge/guard) suppresses byte-identical echo, but passes proof-refreshed BEEF (different bytes!).
+	lg := newBridgeGuard()
 	beefV1 := []byte("beef-unmined-bytes")
 	beefV2WithBUMP := []byte("beef-with-mined-bump-bytes")
-	if !lg.MarkIfUnseen(beefV1, "tm_nektar_testnet_0") {
+	if !lg.MarkIfUnseen(beefV1, "tm_nektar_testnet_0", registry.Submitted) {
 		t.Fatal("first sight of beefV1 must be unseen")
 	}
-	if lg.MarkIfUnseen(beefV1, "tm_nektar_testnet_0") {
+	if lg.MarkIfUnseen(beefV1, "tm_nektar_testnet_0", registry.Delivered) {
 		t.Fatal("byte-identical echo of beefV1 must be suppressed")
 	}
-	if !lg.MarkIfUnseen(beefV2WithBUMP, "tm_nektar_testnet_0") {
-		t.Fatal("proof-refreshed beefV2WithBUMP must NOT be suppressed by LoopGuard")
+	if !lg.MarkIfUnseen(beefV2WithBUMP, "tm_nektar_testnet_0", registry.Delivered) {
+		t.Fatal("proof-refreshed beefV2WithBUMP must NOT be suppressed by bridgeGuard")
 	}
 }
 

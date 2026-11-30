@@ -1,0 +1,28 @@
+# Stock lightwebinc/arcade-bridge sidecar for 1-Submit Multicast Settlement Broadcast & Local Proof Ingest
+# (1BSV Paper 007 & Paper 008 §8 — Deliver Once Per Landing Site)
+#
+# Usage (when co-locating an unmodified Arcade v2 + merkle-service stack beside your Nektar Hub on one 1BSV tunnel):
+#   docker compose \
+#     -f deploy/hub/compose.yaml \
+#     -f deploy/hub/compose.overlay-bridge.yaml \
+#     -f deploy/hub/compose.arcade-bridge.yaml up -d
+#
+# Architecture (Paper 007 §2–4):
+#   - Broadcast (up):  Arcade v2 submits batches ONCE to arcade-bridge's facade -> up-tunnel -> every miner on 1BSV
+#                      (collapses O(N) datahub POST fan-out to 1 submit).
+#   - Proofs (down):   Pushed BRC-143 subtrees & BRC-144 blocks arrive down the tunnel, are cached locally, and
+#                      announced to merkle-service via Kafka with dataHubUrl pointing at this landing machine.
+#   - Point Nektar's NEKTAR_SETTLE_SPEC at your local Arcade v2 endpoint (e.g. arcade:http://arcade:8080).
+
+services:
+  arcade-bridge:
+    image: ${ARCADE_BRIDGE_IMAGE:-ghcr.io/lightwebinc/arcade-bridge:v0.1.10}
+    restart: unless-stopped
+    network_mode: "service:hub"
+    command:
+      - "-mode=${ARCADE_BRIDGE_MODE:-all}"
+      - "-advertise=${ARCADE_BRIDGE_ADVERTISE:?Set ARCADE_BRIDGE_ADVERTISE to reachable retrieval URL e.g. http://192.0.2.10:9165}"
+      - "-kafka=${ARCADE_BRIDGE_KAFKA:-localhost:19092}"
+      - "-edge-ingress=${ARCADE_BRIDGE_EDGE_INGRESS:?Set ARCADE_BRIDGE_EDGE_INGRESS to 1BSV fabric ingress addresses}"
+      - "-hydrate-asset=${ARCADE_BRIDGE_HYDRATE_ASSET:-}"
+      - "-stats-every=${ARCADE_BRIDGE_STATS_EVERY:-30s}"

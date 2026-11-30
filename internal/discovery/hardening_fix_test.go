@@ -35,55 +35,52 @@ func TestHubTermsCacheEnforcesHardCap(t *testing.T) {
 	}
 }
 
-func TestBuildAndSubmitMarketAdCumulativeFeeCap(t *testing.T) {
+func TestBuildAndSubmitMarketAdPlaneSingleAndUnicastSet(t *testing.T) {
 	ctx := context.Background()
 	var submitCount atomic.Int32
 
-	makePaidHub := func() *httptest.Server {
+	makeHub := func() *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/v1/terms":
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(HubTerms{
-					Network: "memory",
-					Fees:    map[string]uint64{"submit:want": 40},
-				})
 			case "/submit":
 				submitCount.Add(1)
+				var reqTopics []string
+				hdr := r.Header.Get("X-Topics")
+				if err := json.Unmarshal([]byte(hdr), &reqTopics); err != nil && hdr != "" {
+					reqTopics = []string{hdr}
+				}
+				steak := make(map[string]any, len(reqTopics))
+				for _, tp := range reqTopics {
+					steak[tp] = map[string]any{"outputsToAdmit": []int{0}, "coinsToRetain": []int{}}
+				}
+				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(`{}`))
+				_ = json.NewEncoder(w).Encode(steak)
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
 		}))
 	}
-	h1 := makePaidHub()
+	h1 := makeHub()
 	defer h1.Close()
-	h2 := makePaidHub()
+	h2 := makeHub()
 	defer h2.Close()
-	h3 := makePaidHub()
+	h3 := makeHub()
 	defer h3.Close()
 
 	svc := New(nil, nil, h1.Client())
 	svc.network = "memory"
-	// Cap cumulative spend at 80 sats: 2 hubs (40+40=80) allowed, 3rd hub (120) MUST be skipped!
-	svc.SetHubFeePolicy(func(_ string, sats uint64) error {
-		if sats > 80 {
-			return fmt.Errorf("cap exceeded: %d > 80", sats)
-		}
-		return nil
-	}, nil)
 
 	priv, err := ec.NewPrivateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := bstack.WantAd{
-		WantID:  "w-cap-1",
+		WantID:  "w-plane-1",
 		Pub:     svc.AnnouncePubHex(),
 		Net:     "memory",
 		Domains: []string{"ops"},
-		Query:   "cap check",
+		Query:   "rfc004 transport check",
 		MaxSats: 100,
 		Exp:     time.Now().Add(10 * time.Minute).UnixMilli(),
 	}
@@ -95,12 +92,27 @@ func TestBuildAndSubmitMarketAdCumulativeFeeCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	submitted, err := svc.BuildAndSubmitMarketAd(ctx, nwallet.NewMarketSigner(priv), wantPayload, []string{h1.URL, h2.URL, h3.URL}, []string{bstack.LaneOf("memory", "ops")})
+	topics := []string{bstack.LaneOf("memory", "ops")}
+
+	// 1. Default RFC-004 "plane" mode: publish ONCE (single submission, zero O(N) fanout).
+	t.Setenv("NEKTAR_HUB_TRANSPORT", "plane")
+	submitted, err := svc.BuildAndSubmitMarketAd(ctx, nwallet.NewMarketSigner(priv), wantPayload, []string{h1.URL, h2.URL, h3.URL}, topics)
 	if err != nil {
-		t.Fatalf("BuildAndSubmitMarketAd: %v", err)
+		t.Fatalf("BuildAndSubmitMarketAd(plane): %v", err)
 	}
-	if submitted != 2 || submitCount.Load() != 2 {
-		t.Fatalf("expected cumulative fee cap to allow exactly 2 hubs (80 sats), got submitted=%d calls=%d", submitted, submitCount.Load())
+	if submitted != 1 || submitCount.Load() != 1 {
+		t.Fatalf("expected plane mode to submit exactly once, got submitted=%d calls=%d", submitted, submitCount.Load())
+	}
+
+	// 2. Explicit "unicast" mode: fans out concurrently via bcommon/unicast.Set to all 3 hosts.
+	submitCount.Store(0)
+	t.Setenv("NEKTAR_HUB_TRANSPORT", "unicast")
+	submitted, err = svc.BuildAndSubmitMarketAd(ctx, nwallet.NewMarketSigner(priv), wantPayload, []string{h1.URL, h2.URL, h3.URL}, topics)
+	if err != nil {
+		t.Fatalf("BuildAndSubmitMarketAd(unicast): %v", err)
+	}
+	if submitted != 3 || submitCount.Load() != 3 {
+		t.Fatalf("expected unicast.Set mode to submit to all 3 hosts, got submitted=%d calls=%d", submitted, submitCount.Load())
 	}
 }
 

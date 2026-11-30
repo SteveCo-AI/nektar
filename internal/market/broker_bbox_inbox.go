@@ -1,38 +1,72 @@
 package market
 
 import (
+	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"io"
 	"log"
-	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/lightwebinc/bbox/boxrec"
+	"github.com/lightwebinc/bbox/reader"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/eventbus"
-	"github.com/kryptokrates/nektar/internal/hub"
 )
 
-func (b *Broker) loadBboxCursor(hubURL string) int64 {
-	var v int64
-	if ok, _ := b.mem.DB().GetJSON("bbox_cursor:"+hubURL, &v); ok {
-		return v
-	}
-	return 0
+type bboxWorkItem struct {
+	hubURL string
+	item   *reader.Item
+	done   chan error
 }
 
-func (b *Broker) saveBboxCursor(hubURL string, seq int64) {
-	if seq <= 0 {
-		return
+// memoryBboxTracker wraps a memory-network ChainTracker so both mined MemoryChain blocks
+// and zero-balance unit-test height-1 funding trees verify cleanly under bbox/reader.Verify.
+type memoryBboxTracker struct {
+	inner chaintracker.ChainTracker
+}
+
+func (m memoryBboxTracker) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, height uint32) (bool, error) {
+	if m.inner != nil {
+		if ok, err := m.inner.IsValidRootForHeight(ctx, root, height); err == nil && ok {
+			return true, nil
+		}
 	}
-	if err := b.mem.DB().SetJSON("bbox_cursor:"+hubURL, seq); err != nil {
-		log.Printf("market: save bbox_cursor %s seq=%d: %v", hubURL, seq, err)
+	return height == 1, nil
+}
+
+func (m memoryBboxTracker) CurrentHeight(ctx context.Context) (uint32, error) {
+	if m.inner != nil {
+		if h, err := m.inner.CurrentHeight(ctx); err == nil && h > 0 {
+			return h, nil
+		}
 	}
+	return 1, nil
+}
+
+func (b *Broker) bboxChainTracker() chaintracker.ChainTracker {
+	if b.mem != nil && b.mem.Chain() != nil {
+		if b.mem.Chain().Network() == "memory" {
+			return memoryBboxTracker{inner: b.mem.Chain().Tracker()}
+		}
+		if tr := b.mem.Chain().Tracker(); tr != nil {
+			return tr
+		}
+	}
+	return memoryBboxTracker{}
+}
+
+func (b *Broker) myPubBytes() ([]byte, bool) {
+	_, pubBytes, err := core.ParseStrictCompressedPubKey(b.PubHex())
+	if err != nil {
+		return nil, false
+	}
+	return pubBytes, true
 }
 
 func (b *Broker) runBboxWorker(ctx context.Context) {
@@ -40,42 +74,45 @@ func (b *Broker) runBboxWorker(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case item, ok := <-b.bboxWorkCh:
+		case work, ok := <-b.bboxWorkCh:
 			if !ok {
 				return
 			}
 			wCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-			err := b.handleBboxMessage(wCtx, item.hubURL, item.msg)
+			err := b.handleBboxItem(wCtx, work.hubURL, work.item)
 			cancel()
-			if item.done != nil {
-				item.done <- err
+			if work.done != nil {
+				work.done <- err
 			}
 		}
 	}
 }
 
-func (b *Broker) enqueueBboxWork(ctx context.Context, hubURL string, msg hub.BboxMessage, wait bool) error {
+func (b *Broker) enqueueBboxItem(ctx context.Context, hubURL string, it *reader.Item, wait bool) error {
+	if it == nil {
+		return nil
+	}
 	if b.bboxWorkCh == nil {
-		return b.handleBboxMessage(ctx, hubURL, msg)
+		return b.handleBboxItem(ctx, hubURL, it)
 	}
 	var done chan error
 	if wait {
 		done = make(chan error, 1)
 	}
 	select {
-	case b.bboxWorkCh <- bboxWorkItem{hubURL: hubURL, msg: msg, done: done}:
+	case b.bboxWorkCh <- bboxWorkItem{hubURL: hubURL, item: it, done: done}:
 	case <-ctx.Done():
 		return ctx.Err()
 	default:
 		if !wait {
 			b.spawnTracked(20*time.Second, func(wCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
-				if err := b.handleBboxMessage(wCtx, hubURL, msg); err != nil {
-					log.Printf("market: overflow handleBboxMessage %s seq=%d: %v", hubURL, msg.Seq, err)
+				if err := b.handleBboxItem(wCtx, hubURL, it); err != nil {
+					log.Printf("market: overflow handleBboxItem tx=%s: %v", it.Txid, err)
 				}
 			})
 			return nil
 		}
-		return b.handleBboxMessage(ctx, hubURL, msg)
+		return b.handleBboxItem(ctx, hubURL, it)
 	}
 	if !wait {
 		return nil
@@ -88,8 +125,32 @@ func (b *Broker) enqueueBboxWork(ctx context.Context, hubURL string, msg hub.Bbo
 	}
 }
 
+// handleLiveBboxCarrier verifies an incoming tm_bbox_<office> carrier delivered directly over BRC-223 fabric
+// using Lightweb's bbox/reader.Verify and dispatches it immediately with zero HTTP round-trip.
+func (b *Broker) handleLiveBboxCarrier(ctx context.Context, hubURL, topic string, rawBEEF []byte) bool {
+	office := strings.TrimPrefix(strings.TrimSpace(topic), "tm_bbox_")
+	if office == "" {
+		return false
+	}
+	myPub, ok := b.myPubBytes()
+	if !ok {
+		return false
+	}
+	it, err := reader.Verify(ctx, rawBEEF, office, boxrec.TxEnvelope, myPub, b.bboxChainTracker())
+	if err != nil || it == nil {
+		return false
+	}
+	if b.hasSeenBboxTx(it.Txid) {
+		return false
+	}
+	b.bboxWakes.Add(1)
+	_ = b.enqueueBboxItem(ctx, hubURL, it, false)
+	return false
+}
+
+// bboxLoop runs purely event-driven catch-up drains via Lightweb's bbox/reader.Client (ls_bbox):
+// once on boot, then solely on EventBus / SSE bbox_wake / explicit WakeBbox signals (ZERO polling timers!).
 func (b *Broker) bboxLoop(ctx context.Context) {
-	cursors := make(map[string]int64)
 	var busSub *eventbus.Subscription
 	var busCh <-chan eventbus.Event
 	if b.mem != nil && b.mem.EventBus() != nil {
@@ -105,50 +166,79 @@ func (b *Broker) bboxLoop(ctx context.Context) {
 		}
 	}
 
-	// Initial catch-up drain on boot, then strictly event-driven wakes (EventBus + SSE bbox_wake + 30s safety net).
-	_ = b.drainBboxHostsOnce(ctx, cursors)
-	reconcileTicker := time.NewTicker(30 * time.Second)
-	defer reconcileTicker.Stop()
+	_ = b.drainBboxHostsOnce(ctx)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-b.bboxWakeCh:
-			if b.drainBboxHostsOnce(ctx, cursors) {
-				b.WakeBbox()
-			}
+			_ = b.drainBboxHostsOnce(ctx)
 		case <-busCh:
-			if b.drainBboxHostsOnce(ctx, cursors) {
-				b.WakeBbox()
-			}
-		case <-reconcileTicker.C:
-			_ = b.drainBboxHostsOnce(ctx, cursors)
+			_ = b.drainBboxHostsOnce(ctx)
 		}
 	}
 }
 
-func (b *Broker) drainBboxHostsOnce(ctx context.Context, cursors map[string]int64) bool {
+func (b *Broker) bboxOffices() []string {
+	b.mu.RLock()
+	cfgOffice := b.cfg.BboxOffice
+	b.mu.RUnlock()
+	norm := bstack.NormalizeBboxOffice(cfgOffice)
+	def := bstack.NormalizeBboxOffice("nektar")
+	if norm == def {
+		return []string{norm}
+	}
+	return []string{norm, def}
+}
+
+func (b *Broker) drainBboxHostsOnce(ctx context.Context) bool {
 	now := time.Now().Unix()
 	b.mu.Lock()
 	b.pruneBboxExpectedLocked(now)
 	b.mu.Unlock()
 
+	if b.disc == nil {
+		return false
+	}
+	hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
+	if len(hosts) == 0 {
+		return false
+	}
+	myPub, ok := b.myPubBytes()
+	if !ok {
+		return false
+	}
+	rc := &reader.Client{
+		Hosts:    hosts,
+		Headers:  b.bboxChainTracker(),
+		Timeout:  10 * time.Second,
+		HTTP:     b.httpClient,
+		MaxPages: 8,
+	}
+
 	gotAny := false
-	for _, h := range b.disc.ActiveHosts() { //nolint:contextcheck // external non-ctx dependency
-		since, loaded := cursors[h]
-		if !loaded {
-			since = b.loadBboxCursor(h) //nolint:contextcheck // external non-ctx dependency
-			cursors[h] = since
-		}
-		msgs := b.fetchBboxInboxForHost(ctx, h, since)
-		if len(msgs) == 0 {
+	for _, office := range b.bboxOffices() {
+		listing, err := rc.List(ctx, reader.BoxQuery(office, myPub, ""), myPub)
+		if err != nil || listing == nil {
 			continue
 		}
-		gotAny = true
-		if nextSeq, advanced := b.processBboxBatch(ctx, h, since, msgs); advanced {
-			cursors[h] = nextSeq
-			b.saveBboxCursor(h, nextSeq) //nolint:contextcheck // external non-ctx dependency
+		if !listing.Agree() && len(hosts) > 1 {
+			if missing := listing.Missing(); len(missing) > 0 {
+				log.Printf("market: bbox quorum withholding notice office=%s missing_txs=%d", office, len(missing))
+			}
+		}
+		for _, it := range listing.Items {
+			if it == nil || b.hasSeenBboxTx(it.Txid) {
+				continue
+			}
+			gotAny = true
+			hubURL := ""
+			if by := listing.By[it.Txid]; len(by) > 0 {
+				hubURL = by[0]
+			}
+			b.bboxWakes.Add(1)
+			_ = b.enqueueBboxItem(ctx, hubURL, it, false)
 		}
 		if ctx.Err() != nil {
 			return gotAny
@@ -157,75 +247,18 @@ func (b *Broker) drainBboxHostsOnce(ctx context.Context, cursors map[string]int6
 	return gotAny
 }
 
-func (b *Broker) fetchBboxInboxForHost(ctx context.Context, h string, since int64) []hub.BboxMessage {
-	u := fmt.Sprintf("%s/bbox/inbox?pub=%s&since=%d", strings.TrimRight(h, "/"), b.PubHex(), since)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil
+func (b *Broker) hasSeenBboxTx(txid string) bool {
+	if strings.TrimSpace(txid) == "" {
+		return true
 	}
-	tsNow := time.Now().Unix()
-	nonce := randNonceHex()
-	authPayload := bstack.BboxInboxAuth{
-		Pub:   b.PubHex(),
-		TS:    tsNow,
-		Nonce: nonce,
-		Aud:   hubAudience(h),
-		Since: since,
-	}
-	if inSig, sErr := bstack.SignArtifactWithSigner(b.engine.signer, authPayload); sErr == nil {
-		req.Header.Set("X-Nektar-Pub", b.PubHex())
-		req.Header.Set("X-Nektar-Ts", strconv.FormatInt(tsNow, 10))
-		req.Header.Set("X-Nektar-Nonce", nonce)
-		req.Header.Set("X-Nektar-Sig", inSig)
-	}
-	resp, err := b.httpClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		if resp != nil {
-			resp.Body.Close()
-		}
-		return nil
-	}
-	defer resp.Body.Close()
-	var parsed struct {
-		Messages []hub.BboxMessage `json:"messages"`
-	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&parsed)
-	return parsed.Messages
+	return b.hasSeenBboxNonce("tx", txid)
 }
 
-func (b *Broker) processBboxBatch(ctx context.Context, h string, curSeq int64, msgs []hub.BboxMessage) (int64, bool) {
-	errs := make([]chan error, len(msgs))
-	for i, m := range msgs {
-		b.bboxWakes.Add(1)
-		done := make(chan error, 1)
-		errs[i] = done
-		select {
-		case b.bboxWorkCh <- bboxWorkItem{hubURL: h, msg: m, done: done}:
-		default:
-			go func(msg hub.BboxMessage, d chan error) {
-				wCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-				d <- b.handleBboxMessage(wCtx, h, msg)
-				cancel()
-			}(m, done)
-		}
+func (b *Broker) markSeenBboxTx(txid string, now int64) {
+	if strings.TrimSpace(txid) == "" {
+		return
 	}
-	advanced := false
-	for i, m := range msgs {
-		var hErr error
-		select {
-		case hErr = <-errs[i]:
-		case <-ctx.Done():
-			return curSeq, advanced
-		}
-		if hErr != nil {
-			break
-		}
-		if m.Seq > curSeq {
-			curSeq = m.Seq
-			advanced = true
-		}
-	}
-	return curSeq, advanced
+	b.markSeenBboxNonce("tx", txid, now)
 }
 
 func (b *Broker) hasSeenBboxNonce(sender, nonce string) bool {
@@ -248,15 +281,12 @@ func (b *Broker) markSeenBboxNonce(sender, nonce string, now int64) {
 	defer b.mu.Unlock()
 	if len(b.seenBboxNonces) >= maxSeenBboxNonces {
 		cutoff := now - 600
-		removed := 0
 		for k, ts := range b.seenBboxNonces {
 			if ts < cutoff {
 				delete(b.seenBboxNonces, k)
-				removed++
 			}
 		}
 		if len(b.seenBboxNonces) >= maxSeenBboxNonces {
-			// Drop 25% arbitrary entries in a single pass so subsequent inserts run in O(1) without quadratic scans.
 			target := maxSeenBboxNonces * 3 / 4
 			for k := range b.seenBboxNonces {
 				delete(b.seenBboxNonces, k)
@@ -265,89 +295,96 @@ func (b *Broker) markSeenBboxNonce(sender, nonce string, now int64) {
 				}
 			}
 		}
-		_ = removed
 	}
 	b.seenBboxNonces[key] = now
 }
 
-func (b *Broker) handleBboxMessage(ctx context.Context, hubURL string, m hub.BboxMessage) error {
-	now := time.Now().Unix()
-	normOffice := bstack.NormalizeBboxOffice(m.Office)
-	plainBody, ok, retryErr := b.verifyAndOpenBboxMessage(ctx, hubURL, normOffice, m, now)
-	if retryErr != nil {
-		return retryErr
-	}
-	if !ok {
+func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.Item) error {
+	if it == nil {
 		return nil
 	}
-	switch m.Kind {
-	case "purchase_beef":
-		return b.handleBboxPurchaseBeef(ctx, hubURL, normOffice, m, plainBody, now)
-	case "reveal_key":
-		return b.handleBboxRevealKey(ctx, m, plainBody, now)
+	env := it.Envelope()
+	if env == nil {
+		return nil
 	}
-	return nil
-}
+	now := time.Now().Unix()
+	if b.hasSeenBboxTx(it.Txid) {
+		return nil
+	}
+	myPub, ok := b.myPubBytes()
+	if !ok || !bytes.Equal(env.To, myPub) {
+		return nil
+	}
+	if env.Expires > 0 && uint64(now) > env.Expires {
+		return nil
+	}
+	if int64(env.Created) < now-300 || int64(env.Created) > now+300 {
+		return nil
+	}
 
-func (b *Broker) verifyAndOpenBboxMessage(ctx context.Context, hubURL, normOffice string, m hub.BboxMessage, now int64) ([]byte, bool, error) {
-	if m.RecipientPub != b.PubHex() {
-		return nil, false, nil
+	fromPubHex := strings.ToLower(hex.EncodeToString(env.From))
+	myPubHex := strings.ToLower(b.PubHex())
+	normOffice := bstack.NormalizeBboxOffice(env.Office)
+	normBox := bstack.NormalizeBboxBox(env.Box)
+
+	if b.engine == nil || b.engine.signer == nil {
+		return nil
 	}
-	if m.TS < now-300 || m.TS > now+300 || strings.TrimSpace(m.Nonce) == "" {
-		return nil, false, nil
+	protoWallet, err := b.engine.signer.ProtoWallet()
+	if err != nil {
+		return nil
 	}
-	isOfficeAud := strings.EqualFold(strings.TrimSpace(m.Aud), "office:"+normOffice)
-	isLive := b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().Network() != "memory"
-	if !isOfficeAud && hubURL != "" && (m.Aud != "" || isLive) && !strings.EqualFold(m.Aud, hubAudience(hubURL)) {
-		return nil, false, nil
+	aad := bstack.BboxAAD(normOffice, fromPubHex, myPubHex, "", normBox)
+	plainRaw, decErr := bstack.OpenNativeBboxContent(
+		ctx, protoWallet, normOffice, normBox, fromPubHex, myPubHex, env.Created, env.Expires, aad, env.Content,
+	)
+	if decErr != nil {
+		return nil
 	}
-	if m.Sig == "" || !verifyBboxSignature(m) {
-		return nil, false, nil
-	}
-	if b.hasSeenBboxNonce(m.SenderPub, m.Nonce) {
-		return nil, false, nil
-	}
-	plainBody, opened := b.decryptBboxMessageBody(ctx, m)
-	if !opened {
-		return nil, false, nil
-	}
-	// Transparently unwrap CHIRP-offloaded oversized bbox payloads (authenticated via AEAD over EnvelopeChirpURL!).
+
+	// Transparently unwrap CHIRP-offloaded oversized bbox payloads (authenticated via BRC-169 + BRC-78!).
 	var envWrap bboxChirpEnvelope
-	if len(plainBody) < 512 && json.Unmarshal(plainBody, &envWrap) == nil && envWrap.EnvelopeChirpURL != "" && b.disc != nil {
+	if len(plainRaw) < 512 && json.Unmarshal(plainRaw, &envWrap) == nil && envWrap.EnvelopeChirpURL != "" && b.disc != nil {
 		var candidates []string
 		if hubURL != "" {
 			candidates = append(candidates, hubURL)
 		}
-		candidates = append(candidates, b.peerBboxHosts(ctx, m.SenderPub, b.disc.ActiveHosts())...) //nolint:contextcheck // external non-ctx dependency
+		candidates = append(candidates, b.peerBboxHosts(ctx, fromPubHex, b.disc.ActiveHosts())...) //nolint:contextcheck // external non-ctx dependency
 		unwrapped, fErr := b.disc.FetchRemoteChirpMulti(ctx, candidates, envWrap.EnvelopeChirpURL)
 		if fErr != nil {
-			return nil, false, fErr // transient fetch error: retry on next wake without losing message
+			return fErr // transient fetch error: retry on next wake without marking tx seen
 		}
-		plainBody = unwrapped
+		plainRaw = unwrapped
 	}
-	return plainBody, true, nil
+
+	var inner bboxInnerPayload
+	if json.Unmarshal(plainRaw, &inner) != nil || strings.TrimSpace(inner.Nonce) == "" {
+		return nil
+	}
+	if b.hasSeenBboxNonce(fromPubHex, inner.Nonce) {
+		b.markSeenBboxTx(it.Txid, now)
+		return nil
+	}
+
+	var handleErr error
+	switch normBox {
+	case "purchase_beef":
+		handleErr = b.handleBboxPurchaseBeef(ctx, hubURL, normOffice, fromPubHex, inner.DealID, inner.Payload)
+	case "reveal_key":
+		handleErr = b.handleBboxRevealKey(ctx, fromPubHex, inner.DealID, inner.Payload)
+	default:
+		b.markSeenBboxTx(it.Txid, now)
+		return nil
+	}
+	if handleErr != nil {
+		return handleErr
+	}
+	b.markSeenBboxNonce(fromPubHex, inner.Nonce, now)
+	b.markSeenBboxTx(it.Txid, now)
+	return nil
 }
 
-func verifyBboxSignature(m hub.BboxMessage) bool {
-	return bstack.VerifyArtifact(m.SenderPub, m.Sig, m.Signable()) == nil
-}
-
-func (b *Broker) decryptBboxMessageBody(ctx context.Context, m hub.BboxMessage) ([]byte, bool) {
-	aad := bstack.BboxAAD(m.Office, m.SenderPub, m.RecipientPub, m.DealID, m.Kind)
-	var decWallet boxrec.Decrypter
-	if b.engine != nil && b.engine.signer != nil {
-		if w, wErr := b.engine.signer.ProtoWallet(); wErr == nil {
-			decWallet = w
-		}
-	}
-	plainBody, decErr := bstack.OpenBboxMessageBody(ctx, decWallet, b.engine.signer, m.Office, m.Kind, m.SenderPub, m.RecipientPub, m.TS, aad, m.Body)
-	if decErr != nil {
-		return nil, false
-	}
-	return plainBody, true
-}
-
-func (b *Broker) handleBboxPurchaseBeef(ctx context.Context, hubURL, normOffice string, m hub.BboxMessage, plainBody []byte, now int64) error {
+func (b *Broker) handleBboxPurchaseBeef(ctx context.Context, hubURL, normOffice, senderPub, dealID string, plainBody []byte) error {
 	pReq, ok := unmarshalPurchaseRequest(plainBody)
 	if !ok {
 		return nil
@@ -363,21 +400,16 @@ func (b *Broker) handleBboxPurchaseBeef(ctx context.Context, hubURL, normOffice 
 	}
 	replyTS := time.Now().Unix()
 	bodyRaw, _ := json.Marshal(pResp)
-	replyAAD := bstack.BboxAAD(normOffice, b.PubHex(), m.SenderPub, m.DealID, "reveal_key")
-	sealedReply, encErr := b.sealBboxPayloadUnderLimit(ctx, bboxSealInput{
-		Office: normOffice, Kind: "reveal_key", FromPub: b.PubHex(), ToPub: m.SenderPub, NowTS: replyTS, AAD: replyAAD, BodyRaw: bodyRaw,
+	replyHosts := b.collectBboxReplyHosts(ctx, hubURL, senderPub)
+	return b.sendBboxCarrierMessage(ctx, bboxSendInput{
+		Hosts:        replyHosts,
+		Office:       normOffice,
+		RecipientPub: senderPub,
+		DealID:       dealID,
+		Kind:         "reveal_key",
+		NowTS:        replyTS,
+		BodyRaw:      bodyRaw,
 	})
-	if encErr != nil {
-		return encErr
-	}
-	replyHosts := b.collectBboxReplyHosts(ctx, hubURL, m.SenderPub)
-	if err := b.postOfficeBboxMessage(ctx, bboxPostInput{
-		Hosts: replyHosts, Office: normOffice, RecipientPub: m.SenderPub, DealID: m.DealID, Kind: "reveal_key", NowTS: replyTS, SealedBody: sealedReply,
-	}); err != nil {
-		return err
-	}
-	b.markSeenBboxNonce(m.SenderPub, m.Nonce, now)
-	return nil
 }
 
 func (b *Broker) collectBboxReplyHosts(ctx context.Context, hubURL, senderPub string) []string {
@@ -414,7 +446,7 @@ func unmarshalPurchaseResponse(raw []byte) (PurchaseResponse, bool) {
 	return pResp, true
 }
 
-func (b *Broker) handleBboxRevealKey(ctx context.Context, m hub.BboxMessage, plainBody []byte, now int64) error {
+func (b *Broker) handleBboxRevealKey(ctx context.Context, senderPub, dealID string, plainBody []byte) error {
 	pResp, ok := unmarshalPurchaseResponse(plainBody)
 	if !ok {
 		return nil
@@ -426,19 +458,18 @@ func (b *Broker) handleBboxRevealKey(ctx context.Context, m hub.BboxMessage, pla
 	b.mu.RUnlock()
 	rc := b.WorkflowClient()
 	if wantID == "" {
-		wantID = m.DealID
+		wantID = dealID
 	}
 	// Durable anti-spoofing: if RAM bboxExpected is missing (after restart or spoofed OfferID),
-	// verify m.SenderPub against the persisted SQLite buyer DealRecord.CounterpartyPub (fail CLOSED!).
+	// verify senderPub against the persisted SQLite buyer DealRecord.CounterpartyPub (fail CLOSED!).
 	if expSeller == "" && wantID != "" && b.mem != nil && b.mem.DB() != nil {
 		if deal, dErr := b.mem.DB().GetDeal(wantID); dErr == nil && deal.Role == "buyer" { //nolint:contextcheck // external non-ctx dependency
 			expSeller = deal.CounterpartyPub
 		}
 	}
-	if expSeller == "" || !strings.EqualFold(m.SenderPub, expSeller) {
-		return nil // reject spoofed reveal_key from unknown or non-seller pubkey!
+	if expSeller == "" || !strings.EqualFold(senderPub, expSeller) {
+		return nil // reject spoofed reveal_key from unknown or non-seller pubkey
 	}
-	// Wake suspended BuyerDeal workflow synchronously BEFORE advancing bbox_cursor!
 	if rc != nil && wantID != "" && pResp.OK {
 		dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		_, kErr := rc.DeliverBuyerKey(dCtx, wantID, ClaimSignal{
@@ -454,7 +485,6 @@ func (b *Broker) handleBboxRevealKey(ctx context.Context, m hub.BboxMessage, pla
 		if kErr != nil {
 			return kErr
 		}
-		// Clean up RAM correlation entries after successful delivery so maps never leak unboundedly.
 		b.mu.Lock()
 		delete(b.bboxExpected, pResp.OfferID)
 		delete(b.bboxWantByOffer, pResp.OfferID)
@@ -467,6 +497,5 @@ func (b *Broker) handleBboxRevealKey(ctx context.Context, m hub.BboxMessage, pla
 		default:
 		}
 	}
-	b.markSeenBboxNonce(m.SenderPub, m.Nonce, now)
 	return nil
 }

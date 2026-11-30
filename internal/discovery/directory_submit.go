@@ -15,13 +15,15 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/lightwebinc/bcommon/unicast"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/fabric"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
 // BuildMarketBEEF encodes a MarketPayload into an OP_FALSE OP_RETURN AtomicBEEF transaction for Hub /submit
-// (memory/regtest test mode only; live networks use CarrierTreeManager.MintCarrier / BuildFundedMarketCarrierWithHubFees).
+// (memory/regtest test mode only; live networks use CarrierTreeManager.MintCarrier).
 func BuildMarketBEEF(p bstack.MarketPayload) ([]byte, error) {
 	cborBytes, err := bstack.EncodePayload(p)
 	if err != nil {
@@ -35,9 +37,23 @@ func BuildMarketBEEF(p bstack.MarketPayload) ([]byte, error) {
 	return tx.AtomicBEEF(false)
 }
 
-// BuildAndSubmitMarketAd builds a market artifact BEEF and submits it to all eligible hosts,
-// automatically piggybacking paid Hub BRC-29 tolls onto ONE single mined fundTx on live networks
-// (zero extra miner fee!) and enforcing HubFeeApprover fail-closed against fee-gouging hubs.
+// TransportMode returns the active RFC-004 submission transport mode ("plane", "lan-relay", or "unicast").
+// Defaults to "plane" (1BSV Paper 008 / RFC-004: single publication onto the plane, zero O(N) fan-out).
+func TransportMode() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_HUB_TRANSPORT"))) {
+	case "unicast":
+		return "unicast"
+	case "lan-relay":
+		return "lan-relay"
+	default:
+		return "plane"
+	}
+}
+
+// BuildAndSubmitMarketAd builds a market artifact BEEF and publishes it according to RFC-004:
+//   - plane (default): single submission to NEKTAR_BRIDGE_URL or the primary eligible Hub (Free at the Edge: 0 sats)
+//   - lan-relay: single BRC-223 record publish to NEKTAR_FABRIC_PUBLISH_ADDR / manifest publishAddr (fallback primary Hub)
+//   - unicast: explicit multi-host publication delegated to lightwebinc/bcommon/unicast.Set
 func (s *Service) BuildAndSubmitMarketAd(
 	ctx context.Context,
 	signer *nwallet.MarketSigner,
@@ -45,134 +61,131 @@ func (s *Service) BuildAndSubmitMarketAd(
 	hosts []string,
 	topics []string,
 ) (int, error) {
-	if len(hosts) == 0 {
+	if len(hosts) == 0 && strings.TrimSpace(os.Getenv("NEKTAR_BRIDGE_URL")) == "" && strings.TrimSpace(os.Getenv("NEKTAR_FABRIC_PUBLISH_ADDR")) == "" {
 		return 0, nil
 	}
-	if s.laneRouter != nil && len(hosts) > 1 && len(topics) > 0 {
+	if len(topics) == 0 {
+		return 0, errors.New("discovery: at least 1 topic required for BRC-22/BRC-149 submission")
+	}
+	if len(topics) > fabric.MaxSubmissionTopics {
+		return 0, fmt.Errorf("discovery: too many topics (%d > %d)", len(topics), fabric.MaxSubmissionTopics)
+	}
+	if s.laneRouter != nil && len(hosts) > 1 {
 		hosts = s.laneRouter.FilterHostsForTopics(ctx, s.httpClient, hosts, topics)
 	}
-	action := "submit:" + string(p.Kind)
-	s.mu.RLock()
-	approver := s.feeApprover
-	recorder := s.feeRecorder
-	s.mu.RUnlock()
-
+	eligibleHosts := normalizeHosts(hosts)
 	isLive := s.network == "main" || s.network == "testnet"
-	eligibleHosts, piggyTargets := s.selectEligibleHubsAndFees(ctx, hosts, action, isLive, approver)
-	if len(eligibleHosts) == 0 {
-		return 0, fmt.Errorf("discovery: all %d hub(s) exceeded operator fee policy for %s", len(hosts), action)
-	}
 
-	beef, perHubPay, err := s.buildMarketAdCarrier(ctx, signer, p, isLive, piggyTargets, recorder)
+	beef, err := s.buildMarketAdCarrier(ctx, signer, p, isLive)
 	if err != nil {
 		return 0, err
 	}
-
-	if len(eligibleHosts) == 1 {
-		hu := eligibleHosts[0]
-		if sErr := s.SubmitBEEFWithPayment(ctx, hu, beef, topics, perHubPay[hu]); sErr != nil {
-			return 0, sErr
-		}
-		return 1, nil
-	}
-	return s.submitMarketAdParallel(ctx, eligibleHosts, beef, topics, perHubPay)
+	return s.SubmitTopicBEEF(ctx, "submit:"+string(p.Kind), eligibleHosts, beef, topics)
 }
 
-func (s *Service) selectEligibleHubsAndFees(
-	ctx context.Context,
-	hosts []string,
-	action string,
-	isLive bool,
-	approver HubFeeApprover,
-) ([]string, []HubPiggybackTarget) {
-	var eligibleHosts []string
-	var piggyTargets []HubPiggybackTarget
-	var plannedFeeSats uint64
-	for _, h := range hosts {
-		hu := normalizeHostURL(h)
-		if hu == "" {
-			continue
+// SubmitTopicBEEF publishes a pre-built AtomicBEEF carrier to topics according to RFC-004:
+//   - plane (default): single submission to NEKTAR_BRIDGE_URL or the primary eligible Hub (Free at the Edge: 0 sats)
+//   - lan-relay: single BRC-223 record publish to NEKTAR_FABRIC_PUBLISH_ADDR / manifest publishAddr (fallback primary Hub)
+//   - unicast: explicit multi-host publication delegated to lightwebinc/bcommon/unicast.Set
+func (s *Service) SubmitTopicBEEF(ctx context.Context, what string, hosts []string, beef []byte, topics []string) (int, error) {
+	if len(topics) == 0 {
+		return 0, errors.New("discovery: at least 1 topic required for BRC-22/BRC-149 submission")
+	}
+	if len(topics) > fabric.MaxSubmissionTopics {
+		return 0, fmt.Errorf("discovery: too many topics (%d > %d)", len(topics), fabric.MaxSubmissionTopics)
+	}
+	eligibleHosts := normalizeHosts(hosts)
+	if s.laneRouter != nil && len(eligibleHosts) > 1 {
+		eligibleHosts = s.laneRouter.FilterHostsForTopics(ctx, s.httpClient, eligibleHosts, topics)
+	}
+
+	switch TransportMode() {
+	case "unicast":
+		if len(eligibleHosts) == 0 {
+			return 0, nil
 		}
-		target, allowed := s.evaluateHubFeeTarget(ctx, hu, action, isLive, approver, plannedFeeSats)
-		if !allowed {
-			continue
-		}
-		if target != nil {
-			plannedFeeSats += target.AmountSats
-			if target.PayeeIdentityKey != "" {
-				piggyTargets = append(piggyTargets, *target)
+		return s.submitViaUnicastSet(ctx, what, eligibleHosts, beef, topics)
+	case "lan-relay":
+		if pubAddr := s.resolveLanRelayPublishAddr(ctx, eligibleHosts); pubAddr != "" {
+			if pErr := fabric.PublishRecordToAddr(ctx, pubAddr, topics, beef); pErr == nil {
+				return 1, nil
 			}
 		}
-		eligibleHosts = append(eligibleHosts, hu)
+		if len(eligibleHosts) == 0 {
+			return 0, errors.New("discovery: no lan-relay publish target available")
+		}
+		return s.submitSinglePrimary(ctx, eligibleHosts, beef, topics)
+	default: // "plane" — 1BSV Paper 008: publish ONCE; the plane replicates to all subscribers.
+		if bridgeURL := normalizeHostURL(os.Getenv("NEKTAR_BRIDGE_URL")); bridgeURL != "" {
+			if sErr := s.SubmitBEEF(ctx, bridgeURL, beef, topics); sErr == nil {
+				return 1, nil
+			}
+		}
+		if len(eligibleHosts) == 0 {
+			return 0, nil
+		}
+		return s.submitSinglePrimary(ctx, eligibleHosts, beef, topics)
 	}
-	return eligibleHosts, piggyTargets
 }
 
-func (s *Service) evaluateHubFeeTarget(
-	ctx context.Context,
-	hu, action string,
-	isLive bool,
-	approver HubFeeApprover,
-	plannedFeeSats uint64,
-) (*HubPiggybackTarget, bool) {
-	terms, tErr := s.FetchHubTerms(ctx, hu, false)
-	if tErr != nil {
-		return nil, true
+func (s *Service) resolveLanRelayPublishAddr(ctx context.Context, hosts []string) string {
+	if envAddr := strings.TrimSpace(os.Getenv("NEKTAR_FABRIC_PUBLISH_ADDR")); envAddr != "" {
+		return envAddr
 	}
-	fee := terms.Fees[action]
-	if fee == 0 {
-		return nil, true
+	if s.laneRouter != nil && len(hosts) > 0 {
+		_, pubAddrs := s.laneRouter.DiscoverFabricEndpoints(ctx, s.httpClient, hosts)
+		if len(pubAddrs) > 0 {
+			return pubAddrs[0]
+		}
 	}
-	// Check both per-hub fee AND cumulative planned spend across all target hubs!
-	if approver == nil || approver(action, fee) != nil || approver(action, plannedFeeSats+fee) != nil {
-		return nil, false // skip gouging/over-policy hub fail-closed before spending a single sat!
-	}
-	t := &HubPiggybackTarget{
-		HubURL:     hu,
-		Action:     action,
-		AmountSats: fee,
-	}
-	if isLive && terms.PayeeIdentityKey != "" && terms.Prefixes[action] != "" {
-		t.PayeeIdentityKey = terms.PayeeIdentityKey
-		t.DerivationPrefix = terms.Prefixes[action]
-	}
-	return t, true
+	return ""
 }
 
-func (s *Service) buildMarketAdCarrier(
-	ctx context.Context,
-	signer *nwallet.MarketSigner,
-	p bstack.MarketPayload,
-	isLive bool,
-	piggyTargets []HubPiggybackTarget,
-	recorder HubFeeRecorder,
-) ([]byte, map[string]string, error) {
-	offchainAds := os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1"
-	if !isLive || (offchainAds && len(piggyTargets) == 0) {
-		beef, err := BuildMarketBEEF(p)
-		return beef, nil, err
+// submitSinglePrimary emits at most ONE successful submission (trying secondary hosts only as failover
+// if the primary is unreachable, never fanning out O(N) writes on the plane).
+func (s *Service) submitSinglePrimary(ctx context.Context, eligibleHosts []string, beef []byte, topics []string) (int, error) {
+	var lastErr error
+	for _, hu := range eligibleHosts {
+		if err := s.SubmitBEEF(ctx, hu, beef, topics); err == nil {
+			return 1, nil
+		} else {
+			lastErr = err
+		}
 	}
-	if s.mem == nil || s.mem.Chain() == nil {
-		return nil, nil, errors.New("discovery: chain port required to mint funded PushDrop carrier on live network")
-	}
-	if len(piggyTargets) == 0 {
-		// Paper 011 §3.2 / bcommon/producer.Trees: reuse persistent mined funding tree
-		// (16-256x lower miner fees, instant mined-parent BUMP, kill-switch retractable).
-		tree := s.CarrierTree(signer)
-		beef, _, _, err := tree.MintCarrier(ctx, p)
-		return beef, nil, err
-	}
-	beef, perHubPay, piggySats, err := BuildFundedMarketCarrierWithHubFees(ctx, s.mem.Chain(), signer, p, piggyTargets)
-	if err != nil {
-		return nil, nil, err
-	}
-	if piggySats > 0 && recorder != nil {
-		recorder(piggySats)
-	}
-	return beef, perHubPay, nil
+	return 0, lastErr
 }
 
-func (s *Service) submitMarketAdParallel(ctx context.Context, eligibleHosts []string, beef []byte, topics []string, perHubPay map[string]string) (int, error) {
+// submitViaUnicastSet delegates explicit multi-host submission in unicast mode to
+// Lightweb's github.com/lightwebinc/bcommon/unicast.Set (RFC-004 Phase 2).
+func (s *Service) submitViaUnicastSet(ctx context.Context, what string, eligibleHosts []string, beef []byte, topics []string) (int, error) {
+	if len(topics) == 1 {
+		set := &unicast.Set{
+			Hosts: eligibleHosts,
+			Need:  1,
+			HTTP:  s.httpClient,
+		}
+		out := set.Send(ctx, what, topics[0], beef, 1, nil)
+		taken := 0
+		var lastErr error
+		for _, r := range out.Results {
+			if r.Took() {
+				taken++
+			} else if r.Err != nil {
+				lastErr = r.Err
+			}
+		}
+		if taken > 0 {
+			return taken, nil
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("discovery: unicast set submitted to 0/%d host(s)", len(eligibleHosts))
+		}
+		return 0, lastErr
+	}
+	return s.submitMultiTopicUnicast(ctx, eligibleHosts, beef, topics)
+}
+
+func (s *Service) submitMultiTopicUnicast(ctx context.Context, eligibleHosts []string, beef []byte, topics []string) (int, error) {
 	var submitted atomic.Int32
 	var errMu sync.Mutex
 	var lastErr error
@@ -180,7 +193,7 @@ func (s *Service) submitMarketAdParallel(ctx context.Context, eligibleHosts []st
 	sem := make(chan struct{}, 16)
 	for _, hu := range eligibleHosts {
 		wg.Add(1)
-		go func(hostURL, payHdr string) {
+		go func(hostURL string) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -191,28 +204,53 @@ func (s *Service) submitMarketAdParallel(ctx context.Context, eligibleHosts []st
 				errMu.Unlock()
 				return
 			}
-			if sErr := s.SubmitBEEFWithPayment(ctx, hostURL, beef, topics, payHdr); sErr == nil {
+			if sErr := s.SubmitBEEF(ctx, hostURL, beef, topics); sErr == nil {
 				submitted.Add(1)
 			} else {
 				errMu.Lock()
 				lastErr = sErr
 				errMu.Unlock()
 			}
-		}(hu, perHubPay[hu])
+		}(hu)
 	}
 	wg.Wait()
 	return int(submitted.Load()), lastErr
 }
 
-// SubmitBEEF posts an AtomicBEEF to a Hub's /submit endpoint for topics, handling BRC-105 HTTP 402
-// payment challenges automatically within operator policy caps.
+func (s *Service) buildMarketAdCarrier(
+	ctx context.Context,
+	signer *nwallet.MarketSigner,
+	p bstack.MarketPayload,
+	isLive bool,
+) ([]byte, error) {
+	offchainAds := os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1"
+	if !isLive || offchainAds {
+		return BuildMarketBEEF(p)
+	}
+	if s.mem == nil || s.mem.Chain() == nil {
+		return nil, errors.New("discovery: chain port required to mint funded PushDrop carrier on live network")
+	}
+	// Paper 011 §3.2 / bcommon/producer.Trees: reuse persistent mined funding tree
+	// (16-256x lower miner fees, instant mined-parent BUMP, kill-switch retractable).
+	tree := s.CarrierTree(signer)
+	beef, _, _, err := tree.MintCarrier(ctx, p)
+	return beef, err
+}
+
+// SubmitBEEF posts an AtomicBEEF to a Hub's /submit endpoint for topics (Free at the Edge: 0 sats).
 func (s *Service) SubmitBEEF(ctx context.Context, hubURL string, beef []byte, topics []string) error {
 	return s.SubmitBEEFWithPayment(ctx, hubURL, beef, topics, "")
 }
 
 // SubmitBEEFWithPayment posts an AtomicBEEF to a Hub's /submit endpoint with an optional prebuilt
-// X-BSV-Payment header (e.g. from fundTx piggybacking) and falls back to 1-shot 402 retry on challenge.
+// X-BSV-Payment header (retained for backward compatibility with third-party 402-gated hosts).
 func (s *Service) SubmitBEEFWithPayment(ctx context.Context, hubURL string, beef []byte, topics []string, prebuiltPaymentHdr string) error {
+	if len(topics) == 0 {
+		return errors.New("hub submit: X-Topics must contain 1..15 topics")
+	}
+	if len(topics) > fabric.MaxSubmissionTopics {
+		return fmt.Errorf("hub submit: X-Topics exceeds max %d", fabric.MaxSubmissionTopics)
+	}
 	target := strings.TrimRight(hubURL, "/") + "/submit"
 	tHdr, _ := json.Marshal(topics)
 

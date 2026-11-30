@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -15,14 +16,16 @@ import (
 	"github.com/bsv-blockchain/go-sdk/overlay"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/lightwebinc/bbox/boxrec"
 	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/module"
+	"github.com/lightwebinc/teranode-bridge/registry"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 )
 
 // Submit processes a BRC-22 Atomic BEEF submission against requested topics, persists durably with a monotonic seq,
-// notifies lookup services, pushes numbered SSE events, and fans out over BRC-223 topic interest lanes.
+// notifies lookup services, pushes local SSE events, and fans out over BRC-223 topic interest lanes.
 func (n *Node) Submit(ctx context.Context, rawBEEF []byte, topics []string) (overlay.Steak, error) {
 	return n.submitInternal(ctx, rawBEEF, topics, false)
 }
@@ -66,9 +69,14 @@ type submitSession struct {
 	verifiedNktVouts map[uint32]bstack.MarketPayload
 	admittedNktVouts map[uint32]bool
 	admittedNktSeq   map[uint32]int64
-	shouldForwardUp  bool
-	forwardTopics    []string
 	fanoutTopics     []string
+}
+
+func (ss *submitSession) guardDir() registry.Direction {
+	if ss.isFederation {
+		return registry.Delivered
+	}
+	return registry.Submitted
 }
 
 func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []string, isFederation bool) (overlay.Steak, error) {
@@ -139,15 +147,14 @@ func (n *Node) submitInternal(ctx context.Context, rawBEEF []byte, topics []stri
 		}
 	}
 
-	// Fan out admitted BEEFs over BRC-223 topic interest distributor (O(1) non-blocking copy per interested subscriber).
-	if n.fabricSrv != nil && len(ss.fanoutTopics) > 0 {
-		n.fabricSrv.Fanout(ss.fanoutTopics, rawBEEF, netip.Addr{})
-	}
-
-	// Spine-and-Leaf upstream push: when a Leaf Hub admits a new local market artifact,
-	// push the verified BEEF ONCE UP to configured Spine(s) asynchronously.
-	if !isFederation && !n.propagationOff && n.transportMode != TransportPlane && n.transportMode != TransportUnicast && ss.shouldForwardUp && n.fees.Role == RoleLeaf {
-		n.forwardToUpstreamSpinesAsync(context.WithoutCancel(ctx), rawBEEF, ss.forwardTopics)
+	// Fan out admitted BEEFs over BRC-223 topic interest distributor / LAN relay (O(1) non-blocking copy per interested subscriber).
+	if len(ss.fanoutTopics) > 0 {
+		if n.fabricSrv != nil {
+			n.fabricSrv.Fanout(ss.fanoutTopics, rawBEEF, netip.Addr{})
+		}
+		if n.lanRelay != nil {
+			n.lanRelay.Fanout(ss.fanoutTopics, rawBEEF, netip.Addr{})
+		}
 	}
 
 	// Mark any previously admitted outpoints spent by this verified transaction and notify SpendListeners.
@@ -338,36 +345,12 @@ func (ss *submitSession) admitTopic(topic string, steak overlay.Steak) error {
 	return nil
 }
 
-func (ss *submitSession) broadcastPlaneIfSubscribed(seq int64, topic string) {
-	if seq <= 0 {
-		return
-	}
-	ss.node.mu.RLock()
-	hasPlane := len(ss.node.planeSubs) > 0
-	ss.node.mu.RUnlock()
-	if !hasPlane {
-		return
-	}
-	ss.node.broadcastPlaneFrame(PlaneFrame{
-		FlowSeq: uint64(seq),
-		TopicID: TopicIDOf(topic),
-		Topic:   topic,
-		BEEF:    append([]byte(nil), ss.rawBEEF...),
-	})
-}
-
-func (ss *submitSession) fanoutColocatedVout(topic string, vout uint32) {
-	if ss.node.loopGuard.MarkIfUnseen(ss.rawBEEF, topic) {
+func (ss *submitSession) fanoutColocatedVout(topic string, _ uint32) {
+	if ss.node.guard.MarkIfUnseen(ss.rawBEEF, topic, ss.guardDir()) {
 		ss.fanoutTopics = append(ss.fanoutTopics, topic)
-		vp := ss.verifiedNktVouts[vout]
-		if vp.Kind == bstack.KindWant || vp.Kind == bstack.KindOffer || vp.Kind == bstack.KindAnnounce {
-			ss.shouldForwardUp = true
-			ss.forwardTopics = append(ss.forwardTopics, topic)
-		}
-		ss.broadcastPlaneIfSubscribed(ss.admittedNktSeq[vout], topic)
 	}
 	if bus := ss.node.EventBus(); bus != nil {
-		op := transaction.Outpoint{Txid: *ss.txid, Index: vout}
+		op := transaction.Outpoint{Txid: *ss.txid}
 		bus.Publish("hub:admit:"+topic, "admit", op.String())
 	}
 }
@@ -400,9 +383,6 @@ func (ss *submitSession) admitNktVout(topic string, vout uint32, out *transactio
 		return fmt.Errorf("%w for pubkey", ErrRateLimited)
 	}
 	ss.admittedNktVouts[vout] = true
-	// When Pebble fastEventStore is enabled, AppendEventWithCarrierClaim uses 64-shard
-	// outpoint stripe locking + atomic seq, marketLS has its own lock, and SSE deduplicates
-	// against backlogWatermark — so no per-lane mutex is needed (zero cross-request stall!).
 	if ss.node.store.fastStore() == nil {
 		laneMu := ss.node.laneLock(topic)
 		laneMu.Lock()
@@ -437,13 +417,9 @@ func (ss *submitSession) admitNktVout(topic string, vout uint32, out *transactio
 		}
 	}
 	ss.notifyAdmittedNktLookups(topic, op, out, seq)
-	unseenBytes := ss.node.loopGuard.MarkIfUnseen(ss.rawBEEF, topic)
+	unseenBytes := ss.node.guard.MarkIfUnseen(ss.rawBEEF, topic, ss.guardDir())
 	if isNew || unseenBytes {
 		ss.fanoutTopics = append(ss.fanoutTopics, topic)
-		if p.Kind == bstack.KindWant || p.Kind == bstack.KindOffer || p.Kind == bstack.KindAnnounce {
-			ss.shouldForwardUp = true
-			ss.forwardTopics = append(ss.forwardTopics, topic)
-		}
 		var buyerPub string
 		if p.Kind == bstack.KindOffer {
 			if so, dErr := bstack.DecodeOfferPayload(p.Body); dErr == nil {
@@ -460,7 +436,6 @@ func (ss *submitSession) admitNktVout(topic string, vout uint32, out *transactio
 			BEEF:       ss.rawBEEF,
 			BuyerPub:   buyerPub,
 		}, domains)
-		ss.broadcastPlaneIfSubscribed(seq, topic)
 	}
 	return nil
 }
@@ -500,7 +475,7 @@ func (ss *submitSession) admitModuleVout(topic string, vout uint32, out *transac
 	}); rErr != nil {
 		return rErr
 	}
-	modSeq, modNew, modErr := ss.node.store.AppendEventCtx(ss.ctx, StoredEvent{
+	_, modNew, modErr := ss.node.store.AppendEventCtx(ss.ctx, StoredEvent{
 		Outpoint:    op.String(),
 		Topic:       topic,
 		TxID:        ss.txid.String(),
@@ -525,73 +500,31 @@ func (ss *submitSession) admitModuleVout(topic string, vout uint32, out *transac
 			log.Printf("hub: module lookup OutputAdmittedByTopic topic=%s outpoint=%s: %v", topic, op.String(), lErr)
 		}
 	}
-	unseenMod := ss.node.loopGuard.MarkIfUnseen(ss.rawBEEF, topic)
+	unseenMod := ss.node.guard.MarkIfUnseen(ss.rawBEEF, topic, ss.guardDir())
 	if modNew || unseenMod {
 		ss.fanoutTopics = append(ss.fanoutTopics, topic)
-		ss.shouldForwardUp = true
-		ss.forwardTopics = append(ss.forwardTopics, topic)
-		ss.broadcastPlaneIfSubscribed(modSeq, topic)
+		if strings.HasPrefix(topic, "tm_bbox_") {
+			ss.wakeBboxRecipient()
+		}
 	}
 	return nil
 }
 
-func (n *Node) forwardToUpstreamSpinesAsync(parentCtx context.Context, rawBEEF []byte, forwardTopics []string) {
-	n.mu.RLock()
-	spines := append([]string(nil), n.upstreamSpines...)
-	subFn := n.upstreamSubmitter
-	n.mu.RUnlock()
-	if len(spines) == 0 || subFn == nil {
+func (ss *submitSession) wakeBboxRecipient() {
+	c, err := carrier.Decode(ss.tx, func(payload []byte) (bool, error) {
+		return boxrec.IsEnvelope(payload), nil
+	})
+	if err != nil || c == nil {
 		return
 	}
-	if n.upstreamSem != nil {
-		select {
-		case n.upstreamSem <- struct{}{}:
-		case <-n.stopCh:
-			return
-		case <-time.After(250 * time.Millisecond):
-			return
-		}
+	env, err := boxrec.DecodeEnvelope(c.Payload)
+	if err != nil || env == nil || len(env.To) == 0 {
+		return
 	}
-	beefCopy := append([]byte(nil), rawBEEF...)
-	topicsCopy := append([]string(nil), forwardTopics...)
-	n.wg.Go(func() {
-		if n.upstreamSem != nil {
-			defer func() { <-n.upstreamSem }()
-		}
-		for _, sp := range spines {
-			n.pushToSingleUpstreamSpine(parentCtx, subFn, sp, beefCopy, topicsCopy)
-		}
-	})
-}
-
-func (n *Node) pushToSingleUpstreamSpine(parentCtx context.Context, subFn func(ctx context.Context, spineURL string, beef []byte, topics []string) error, sp string, beefCopy []byte, topicsCopy []string) {
-	for attempt := range 2 {
-		upCtx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
-		doneWatch := make(chan struct{})
-		go func() {
-			select {
-			case <-n.stopCh:
-				cancel()
-			case <-doneWatch:
-			}
-		}()
-		uErr := subFn(upCtx, sp, beefCopy, topicsCopy)
-		close(doneWatch)
-		cancel()
-		if uErr == nil {
-			return
-		}
-		lower := strings.ToLower(uErr.Error())
-		retryable := attempt == 0 && (errors.Is(uErr, context.DeadlineExceeded) || errors.Is(uErr, ErrRateLimited) || errors.Is(uErr, ErrHubTransient) || strings.Contains(lower, "deadline") || strings.Contains(lower, "busy") || strings.Contains(lower, "locked") || strings.Contains(lower, "429"))
-		if !retryable {
-			log.Printf("hub: upstream push to %s (%v) failed: %v", sp, topicsCopy, uErr)
-			return
-		}
-		select {
-		case <-n.stopCh:
-			return
-		case <-time.After(1 * time.Second):
-		}
+	recipPub := strings.ToLower(hex.EncodeToString(env.To))
+	ss.node.broadcastBboxWake(recipPub)
+	if bus := ss.node.EventBus(); bus != nil {
+		bus.Publish("hub:bbox:"+recipPub, "bbox_wake", recipPub)
 	}
 }
 

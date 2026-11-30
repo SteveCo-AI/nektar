@@ -11,11 +11,12 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/lightwebinc/bbox/boxrec"
+	"github.com/lightwebinc/bbox/reader"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/contracts"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
 )
@@ -174,8 +175,8 @@ func TestRCA_S2_DeferredEscrowOnPaymentTxMinedBroadcastsBuyBeforeReveal(t *testi
 	}
 }
 
-// TestRCA_S6_BboxDuplicateNonceRejected proves handleBboxMessage rejects replayed signed bbox
-// frames carrying an already-processed (SenderPub, Nonce) pair.
+// TestRCA_S6_BboxDuplicateNonceRejected proves handleBboxItem rejects replayed native bbox
+// carriers carrying either an already-seen Txid OR an already-processed (SenderPub, Nonce) pair.
 func TestRCA_S6_BboxDuplicateNonceRejected(t *testing.T) {
 	ctx := context.Background()
 	_, _, buyerBroker := newTestNodeForEscrow(t, nil)
@@ -197,36 +198,62 @@ func TestRCA_S6_BboxDuplicateNonceRejected(t *testing.T) {
 		SellerPub:     sellerBroker.PubHex(),
 		ContentKeyHex: strings.Repeat("11", 32),
 	})
-	aad := bstack.BboxAAD("default", sellerBroker.PubHex(), buyerBroker.PubHex(), dealID, "reveal_key")
-	sealed, err := bstack.SealBboxBody(buyerBroker.PubHex(), aad, bodyRaw)
+	innerRaw, _ := json.Marshal(bboxInnerPayload{
+		DealID:  dealID,
+		Nonce:   "fixed-replay-nonce-1",
+		Payload: json.RawMessage(bodyRaw),
+	})
+	sellerPW, err := sellerBroker.engine.signer.ProtoWallet()
 	if err != nil {
-		t.Fatalf("SealBboxBody: %v", err)
+		t.Fatalf("ProtoWallet: %v", err)
 	}
-	msg := hub.BboxMessage{
-		Office:       "default",
-		RecipientPub: buyerBroker.PubHex(),
-		SenderPub:    sellerBroker.PubHex(),
-		DealID:       dealID,
-		Kind:         "reveal_key",
-		TS:           time.Now().Unix(),
-		Nonce:        "fixed-replay-nonce-1",
-		Body:         sealed,
-	}
-	sig, err := bstack.SignArtifactWithSigner(sellerBroker.engine.signer, msg.Signable())
+	normOffice := bstack.NormalizeBboxOffice("nektar")
+	now := uint64(time.Now().Unix())
+	aad := bstack.BboxAAD(normOffice, sellerBroker.PubHex(), buyerBroker.PubHex(), "", "reveal_key")
+	_, envCBOR, err := bstack.SealNativeBboxEnvelope(ctx, sellerPW, normOffice, "reveal_key", sellerBroker.PubHex(), buyerBroker.PubHex(), aad, innerRaw, now, now+3600)
 	if err != nil {
-		t.Fatalf("SignArtifact: %v", err)
+		t.Fatalf("SealNativeBboxEnvelope: %v", err)
 	}
-	msg.Sig = sig
+	buyerPub, _ := buyerBroker.myPubBytes()
 
-	if err := buyerBroker.handleBboxMessage(ctx, "http://hub.local", msg); err != nil {
-		t.Fatalf("first handleBboxMessage: %v", err)
+	beef1, err := sellerBroker.mintBboxCarrierBEEF(ctx, sellerPW, envCBOR)
+	if err != nil {
+		t.Fatalf("mintBboxCarrierBEEF(1): %v", err)
+	}
+	item1, err := reader.Verify(ctx, beef1, normOffice, boxrec.TxEnvelope, buyerPub, sellerBroker.bboxChainTracker())
+	if err != nil {
+		t.Fatalf("reader.Verify(1): %v", err)
+	}
+
+	if err := buyerBroker.handleBboxItem(ctx, "http://hub.local", item1); err != nil {
+		t.Fatalf("first handleBboxItem: %v", err)
 	}
 	if len(replyCh) != 1 {
 		t.Fatalf("expected 1 delivered reply on first frame, got %d", len(replyCh))
 	}
-	// Replay exact same signed message -> MUST be dropped by hasSeenBboxNonce!
-	if err := buyerBroker.handleBboxMessage(ctx, "http://hub.local", msg); err != nil {
-		t.Fatalf("replayed handleBboxMessage: %v", err)
+
+	// Replay #1: exact same verified reader.Item (same Txid) -> MUST be dropped!
+	if err := buyerBroker.handleBboxItem(ctx, "http://hub.local", item1); err != nil {
+		t.Fatalf("replayed handleBboxItem(same txid): %v", err)
+	}
+	if len(replyCh) != 1 {
+		t.Fatalf("expected duplicate bbox txid replay to be rejected (len=1), got len=%d", len(replyCh))
+	}
+
+	// Replay #2: distinct carrier Txid carrying the EXACT same inner nonce -> MUST be dropped by hasSeenBboxNonce!
+	beef2, err := sellerBroker.mintBboxCarrierBEEF(ctx, sellerPW, envCBOR)
+	if err != nil {
+		t.Fatalf("mintBboxCarrierBEEF(2): %v", err)
+	}
+	item2, err := reader.Verify(ctx, beef2, normOffice, boxrec.TxEnvelope, buyerPub, sellerBroker.bboxChainTracker())
+	if err != nil {
+		t.Fatalf("reader.Verify(2): %v", err)
+	}
+	if item2.Txid == item1.Txid {
+		t.Fatalf("expected distinct carrier txid for second funding slot, got same %s", item2.Txid)
+	}
+	if err := buyerBroker.handleBboxItem(ctx, "http://hub.local", item2); err != nil {
+		t.Fatalf("replayed handleBboxItem(dup nonce): %v", err)
 	}
 	if len(replyCh) != 1 {
 		t.Fatalf("expected duplicate bbox nonce replay to be rejected (len=1), got len=%d", len(replyCh))

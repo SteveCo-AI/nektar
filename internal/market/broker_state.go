@@ -80,7 +80,7 @@ type SellInput struct {
 	CeilingSats             uint64   `json:"ceilingSats,omitempty"`
 }
 
-// PurchaseRequest is sent from Buyer to Seller (via direct HTTP POST /v1/market/purchase OR Hub NAT /bbox/send).
+// PurchaseRequest is sent from Buyer to Seller (via direct HTTP POST /v1/market/purchase OR native tm_bbox_<office> carrier envelope).
 type PurchaseRequest struct {
 	OfferID           string `json:"offerId"`
 	WantID            string `json:"wantId"`

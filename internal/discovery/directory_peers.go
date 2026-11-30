@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/lightwebinc/bcommon/chirp"
+	"github.com/lightwebinc/bcommon/hostset"
 	"github.com/lightwebinc/bcommon/verify"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -133,16 +134,20 @@ func (s *Service) fetchDirFromHosts(ctx context.Context, hosts []string, qBytes 
 }
 
 func (s *Service) fetchDirFromSingleHost(ctx context.Context, hostURL string, qBytes []byte) hostFetchResult {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hostURL+"/lookup", bytes.NewReader(qBytes))
-	if err != nil {
-		return hostFetchResult{}
+	hs := &hostset.Client{
+		HTTP:    s.httpClient,
+		Timeout: 10 * time.Second,
+		MaxBody: 8 << 20,
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := s.httpClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		if resp != nil {
-			resp.Body.Close()
+	results, err := hs.Do(ctx, hostURL, func(h hostset.Host) (*http.Request, error) {
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(h.Base, "/")+"/lookup", bytes.NewReader(qBytes))
+		if rErr != nil {
+			return nil, rErr
 		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
+	if err != nil || len(results) == 0 || results[0].Status != http.StatusOK {
 		if hErr := s.mem.DB().UpdateHostHealth(hostURL, "down", time.Now().Unix()); hErr != nil {
 			log.Printf("discovery: update host health down %s: %v", hostURL, hErr)
 		}
@@ -151,8 +156,7 @@ func (s *Service) fetchDirFromSingleHost(ctx context.Context, hostURL string, qB
 	var ans struct {
 		Result []bstack.MarketEvent `json:"result"`
 	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&ans)
-	resp.Body.Close()
+	_ = json.Unmarshal(results[0].Body, &ans)
 	if hErr := s.mem.DB().UpdateHostHealth(hostURL, "up", time.Now().Unix()); hErr != nil {
 		log.Printf("discovery: update host health up %s: %v", hostURL, hErr)
 	}
@@ -484,69 +488,6 @@ func (s *Service) chaseMissingCapsuleBlobs(ctx context.Context, peerURL string, 
 	bwg.Wait()
 }
 
-// PushChirpClosureToHosts stages content-addressed BRC-167 CHIRP objects (`hashes`) from `store`
-// onto active Hub `bstore` HTTP endpoints (`PUT /chirp/v1/objects/{hash}`) so NAT Sellers with
-// `PublicURL == ""` can deliver >12 KiB encrypted capsules and multi-ancestor ProofBundles across any Hub.
-func (s *Service) PushChirpClosureToHosts(ctx context.Context, hosts []string, store bstack.ObjectStore, hashes [][32]byte) int {
-	if s == nil || store == nil || len(hashes) == 0 {
-		return 0
-	}
-	if len(hosts) == 0 {
-		hosts = s.ActiveHosts()
-	}
-	if len(hosts) == 0 {
-		return 0
-	}
-	uploaded := 0
-	for _, rawHost := range hosts {
-		base := normalizeHostURL(rawHost)
-		if base == "" {
-			continue
-		}
-		if _, vErr := core.ValidateOutboundURL(base, core.SafeHTTPOpts{
-			AllowPrivate: core.AllowPrivateOutboundForNetwork(s.network),
-			RequireHTTPS: s.network == "main",
-		}); vErr != nil {
-			continue
-		}
-		hostOK := true
-		for _, h := range hashes {
-			data, gErr := store.GetObject(h)
-			if gErr != nil {
-				hostOK = false
-				break
-			}
-			hx := hex.EncodeToString(h[:])
-			pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			req, rErr := http.NewRequestWithContext(pCtx, http.MethodPut, base+"/chirp/v1/objects/"+hx, bytes.NewReader(data))
-			if rErr != nil {
-				cancel()
-				hostOK = false
-				break
-			}
-			req.Header.Set("Content-Type", "application/octet-stream")
-			if pub := s.AnnouncePubHex(); pub != "" {
-				req.Header.Set("X-Nektar-Pub", pub)
-			}
-			resp, dErr := s.httpClient.Do(req)
-			if dErr != nil {
-				cancel()
-				hostOK = false
-				break
-			}
-			resp.Body.Close()
-			cancel()
-			if resp.StatusCode >= 300 {
-				hostOK = false
-				break
-			}
-		}
-		if hostOK {
-			uploaded++
-		}
-	}
-	return uploaded
-}
 
 // FetchRemoteChirpMulti resolves a `chirp://` URL across multiple candidate base URLs (e.g. SellerURL,
 // Seller's advertised Hubs, and Buyer's own local Leaf Hubs with Spine pull-through), verifying every
@@ -658,4 +599,48 @@ func (s *Service) fetchRemoteChirpObjectOnce(ctx context.Context, base, path str
 // verifying every node & blob cryptographically via lightwebinc/bcommon/chirp.Verify!
 func (s *Service) FetchRemoteChirp(ctx context.Context, peerBaseURL, chirpURL string) ([]byte, error) {
 	return s.FetchRemoteChirpMulti(ctx, []string{peerBaseURL}, chirpURL)
+}
+
+// StageChirpClosureToHost uploads a content-addressed CHIRP closure to a SINGLE Hub's
+// PUT /chirp/v1/objects/{hash} endpoint (zero O(N) fanout; used when a NAT-ed agent has no public URL).
+func (s *Service) StageChirpClosureToHost(ctx context.Context, hostURL string, hashes [][32]byte) error {
+	if s == nil || s.mem == nil || s.mem.Objects() == nil || len(hashes) == 0 {
+		return nil
+	}
+	base := normalizeHostURL(hostURL)
+	if base == "" {
+		return errors.New("discovery: empty hostURL for CHIRP stage")
+	}
+	if _, err := core.ValidateOutboundURL(base, core.SafeHTTPOpts{
+		AllowPrivate: core.AllowPrivateOutboundForNetwork(s.network),
+		RequireHTTPS: s.network == "main",
+	}); err != nil {
+		return err
+	}
+	pubHex := s.AnnouncePubHex()
+	for _, h := range hashes {
+		raw, err := s.mem.Objects().GetObject(h)
+		if err != nil {
+			return fmt.Errorf("discovery: read local chirp object %x: %w", h[:8], err)
+		}
+		target := base + "/chirp/v1/objects/" + hex.EncodeToString(h[:])
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, bytes.NewReader(raw))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		if pubHex != "" {
+			req.Header.Set("X-Nektar-Pub", pubHex)
+		}
+		resp, err := s.httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			return fmt.Errorf("discovery: stage chirp object %x HTTP %d at %s", h[:8], resp.StatusCode, base)
+		}
+	}
+	return nil
 }

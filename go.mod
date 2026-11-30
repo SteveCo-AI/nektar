@@ -22,18 +22,19 @@ require (
 	github.com/icellan/runar/packages/runar-go v0.3.3-0.20261124180334-dbcc4269f8e0
 	github.com/kardianos/service v1.3.0
 	github.com/klauspost/compress v1.20.4
-	github.com/lightwebinc/bbox v0.7.1
+	github.com/lightwebinc/bbox v0.7.2
 	github.com/lightwebinc/bcommon v0.40.0
 	github.com/lightwebinc/bdns v0.4.2
-	github.com/lightwebinc/bfinger v0.9.1
-	github.com/lightwebinc/blogs v0.7.1
+	github.com/lightwebinc/bfinger v0.9.2
+	github.com/lightwebinc/blogs v0.7.2
 	github.com/lightwebinc/borg v0.9.0
-	github.com/lightwebinc/bsecret v0.7.1
-	github.com/lightwebinc/bstore v0.39.0
+	github.com/lightwebinc/bsecret v0.7.2
+	github.com/lightwebinc/bstore v0.40.0
 	github.com/lightwebinc/interest-relay v0.1.0
-	github.com/lightwebinc/overlay-bridge v0.18.1
+	github.com/lightwebinc/overlay-bridge v0.18.2
 	github.com/lightwebinc/overlay-engine v0.23.0
 	github.com/lightwebinc/shard-common v0.29.0
+	github.com/lightwebinc/teranode-bridge v0.13.3
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/odvcencio/gotreesitter v0.58.0
 	github.com/sergi/go-diff v1.3.2-0.20230802210424-5b0b94c5c0d3
@@ -64,6 +65,8 @@ require (
 	github.com/Masterminds/sprig/v3 v3.3.0 // indirect
 	github.com/Microsoft/go-winio v0.6.4 // indirect
 	github.com/ProtonMail/go-crypto v1.1.6 // indirect
+	github.com/RaduBerinde/axisds v0.1.0 // indirect
+	github.com/RaduBerinde/btreemap v0.0.0-20250419174037-3d62b7205d54 // indirect
 	github.com/STARRY-S/zip v0.2.1 // indirect
 	github.com/andybalholm/brotli v1.2.7 // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
@@ -82,10 +85,13 @@ require (
 	github.com/charmbracelet/lipgloss v0.5.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
 	github.com/cloudflare/circl v1.6.3 // indirect
+	github.com/cockroachdb/crlib v0.0.0-20241112164430-1264a2edc35b // indirect
 	github.com/cockroachdb/errors v1.11.3 // indirect
 	github.com/cockroachdb/fifo v0.0.0-20240606204812-0bbfbd93a7ce // indirect
 	github.com/cockroachdb/logtags v0.0.0-20230118201751-21c54148d20b // indirect
+	github.com/cockroachdb/pebble/v2 v2.1.7 // indirect
 	github.com/cockroachdb/redact v1.1.5 // indirect
+	github.com/cockroachdb/swiss v0.0.0-20260820225851-333444432258 // indirect
 	github.com/cockroachdb/tokenbucket v0.0.0-20230807174530-cc333fc44b06 // indirect
 	github.com/cyphar/filepath-securejoin v0.6.1 // indirect
 	github.com/dsnet/compress v0.0.2-0.20230904184137-39efe44ab707 // indirect

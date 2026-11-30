@@ -470,10 +470,10 @@ func (e *Engine) PrepareDirectSaleWithFragment(ctx context.Context, target memor
 		return nil, [32]byte{}, "", err
 	}
 	e.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
-	// Stage offloaded (>12 KiB) or NAT-Seller CHIRP closures onto Seller's active Hub(s) (`PUT /chirp/v1/objects/{hash}`)
-	// so Buyers on any Leaf Hub fetch & verify `bcommon/chirp.Verify` closures with zero direct NAT connection!
-	if br != nil && br.disc != nil && (len(ctBytes) > bstack.InlineOfferMaxBytes || isNATSeller) {
-		br.disc.PushChirpClosureToHosts(ctx, br.disc.ActiveHosts(), e.mem.Objects(), hashes) //nolint:contextcheck // external non-ctx dependency
+	if br != nil && br.disc != nil && br.PublicURL() == "" && len(hashes) > 0 {
+		if hosts := br.disc.ActiveHosts(); len(hosts) > 0 { //nolint:contextcheck // external non-ctx dependency
+			_ = br.disc.StageChirpClosureToHost(ctx, hosts[0], hashes)
+		}
 	}
 	return offer, offer.ContentKey(), chirpURL, nil
 }

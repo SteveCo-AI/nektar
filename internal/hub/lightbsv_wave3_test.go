@@ -326,7 +326,7 @@ func TestLightBSVWave3BatchedEgressRefundPoisonSkipAndFastFeeSweep(t *testing.T)
 	}
 
 	// ARCH-F5: inject a corrupted poison BEEF row on Spine's DB followed by a valid frame, and verify
-	// a Leaf Hub on StartPlaneRelay skips & counts the poison frame and still receives the valid frame!
+	// a Leaf Hub catching up via BRC-24 /lookup skips the poison frame and still admits the valid frame!
 	_, _, _ = spine.Store().AppendEvent(hub.StoredEvent{
 		Outpoint:   strings.Repeat("11", 32) + ".0",
 		Topic:      lane,
@@ -342,38 +342,24 @@ func TestLightBSVWave3BatchedEgressRefundPoisonSkipAndFastFeeSweep(t *testing.T)
 	if _, err := spine.Submit(ctx, buildTestWantBEEF(t, adKey, "memory", "after-poison-valid", "ops", ""), []string{lane}); err != nil {
 		t.Fatal(err)
 	}
-	leafKey, _ := ec.NewPrivateKey()
-	leafPub := hex.EncodeToString(leafKey.PubKey().Compressed())
-	spine.AddSpinePeerPub(leafPub)
 
 	leaf, err := hub.NewNode(hub.Config{Network: "memory"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer leaf.Close()
-	leaf.SetEgressAuth(func(action, aud string, cursor int64, domainsCSV string) (string, string, string, string, error) {
-		return discovery.SignEgressAuthHeaders(nwallet.NewMarketSigner(leafKey), action, aud, cursor, domainsCSV)
-	}, nil)
-	relCtx, relCancel := context.WithCancel(ctx)
-	defer relCancel()
-	leaf.StartPlaneRelay(relCtx, []string{spineTS.URL})
-
+	if _, err := leaf.CatchUpFromPeer(ctx, spineTS.URL, 50); err != nil {
+		t.Fatalf("CatchUpFromPeer: %v", err)
+	}
+	evs, _ := leaf.Store().EventsSince(0, nil, 50)
 	gotAfterPoison := false
-	deadline = time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		evs, _ := leaf.Store().EventsSince(0, nil, 20)
-		for _, ev := range evs {
-			if sw, dErr := bstack.DecodeWantPayload(ev.Payload.Body); dErr == nil && sw.Want.WantID == "after-poison-valid" {
-				gotAfterPoison = true
-				break
-			}
-		}
-		if gotAfterPoison {
+	for _, ev := range evs {
+		if sw, dErr := bstack.DecodeWantPayload(ev.Payload.Body); dErr == nil && sw.Want.WantID == "after-poison-valid" {
+			gotAfterPoison = true
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
-	if !gotAfterPoison || leaf.PoisonFramesSkipped() == 0 {
-		t.Fatalf("ARCH-F5 poison skip failed: gotAfterPoison=%v poisonSkipped=%d", gotAfterPoison, leaf.PoisonFramesSkipped())
+	if !gotAfterPoison {
+		t.Fatalf("ARCH-F5 poison skip failed during BRC-24 catch-up: events=%d", len(evs))
 	}
 }

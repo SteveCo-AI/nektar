@@ -1,20 +1,16 @@
 package hub
 
 import (
-	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
-	"log"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 )
 
-// Objects returns the Hub's content-addressed BRC-167 CHIRP store backing `/chirp/v1/objects/{hash}`.
+// Objects returns the Hub's local content-addressed BRC-167 CHIRP object store.
 func (n *Node) Objects() bstack.ObjectStore {
 	if n == nil {
 		return nil
@@ -22,6 +18,8 @@ func (n *Node) Objects() bstack.ObjectStore {
 	return n.objects
 }
 
+// handleChirpPut stages a content-addressed CHIRP object locally (zero Leaf->Spine HTTP mirroring;
+// cross-host capsule delivery uses Lightweb's native bstore module / tm_bstore_<bucket>, RFC-004 Phase 4).
 func (n *Node) handleChirpPut(w http.ResponseWriter, r *http.Request) {
 	if n.objects == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "hub chirp object store unavailable"})
@@ -63,26 +61,6 @@ func (n *Node) handleChirpPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Leaf -> Spine content-addressed staging: mirror uploaded CHIRP objects UP to configured Spine(s)
-	// before returning 201 Created so Buyers behind sibling Leaf Hubs pull them with zero race window!
-	if r.Header.Get("X-Nektar-Chirp-Relayed") == "" && !n.propagationOff && n.fees.Role != RoleSpine {
-		n.mu.RLock()
-		spines := append([]string(nil), n.upstreamSpines...)
-		n.mu.RUnlock()
-		for _, sp := range spines {
-			uCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			uReq, rErr := http.NewRequestWithContext(uCtx, http.MethodPut, strings.TrimRight(sp, "/")+"/chirp/v1/objects/"+hashHex, bytes.NewReader(body))
-			if rErr == nil {
-				uReq.Header.Set("Content-Type", "application/octet-stream")
-				uReq.Header.Set("X-Nektar-Chirp-Relayed", "1")
-				if uResp, dErr := n.httpClient.Do(uReq); dErr == nil && uResp != nil {
-					uResp.Body.Close()
-				}
-			}
-			cancel()
-		}
-	}
-
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"ok":     true,
 		"sha256": hashHex,
@@ -90,6 +68,7 @@ func (n *Node) handleChirpPut(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleChirpGet serves locally staged content-addressed CHIRP objects (zero Spine pull-through HTTP cache).
 func (n *Node) handleChirpGet(w http.ResponseWriter, r *http.Request) {
 	if n.objects == nil {
 		http.NotFound(w, r)
@@ -106,12 +85,6 @@ func (n *Node) handleChirpGet(w http.ResponseWriter, r *http.Request) {
 
 	data, err := n.objects.GetObject(want)
 	if err != nil {
-		if fetched, ok := n.pullThroughChirpFromSpines(r.Context(), hashHex, want); ok {
-			data = fetched
-			err = nil
-		}
-	}
-	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -122,42 +95,4 @@ func (n *Node) handleChirpGet(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(data)
 	}
-}
-
-func (n *Node) pullThroughChirpFromSpines(ctx context.Context, hashHex string, want [32]byte) ([]byte, bool) {
-	// Leaf <- Spine pull-through cache on local miss (content-addressed SHA-256 verified before caching!).
-	n.mu.RLock()
-	spines := append([]string(nil), n.upstreamSpines...)
-	n.mu.RUnlock()
-	for _, sp := range spines {
-		if fetched, ok := n.fetchVerifiedChirpFromSpine(ctx, sp, hashHex, want); ok {
-			if pErr := n.objects.PutObject(want, fetched); pErr != nil {
-				log.Printf("hub bstore: cache PutObject %x: %v", want[:8], pErr)
-			}
-			return fetched, true
-		}
-	}
-	return nil, false
-}
-
-func (n *Node) fetchVerifiedChirpFromSpine(ctx context.Context, sp, hashHex string, want [32]byte) ([]byte, bool) {
-	fCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	uReq, rErr := http.NewRequestWithContext(fCtx, http.MethodGet, strings.TrimRight(sp, "/")+"/chirp/v1/objects/"+hashHex, nil)
-	if rErr != nil {
-		return nil, false
-	}
-	uResp, dErr := n.httpClient.Do(uReq)
-	if dErr != nil {
-		return nil, false
-	}
-	defer uResp.Body.Close()
-	if uResp.StatusCode != http.StatusOK {
-		return nil, false
-	}
-	fetched, rBodyErr := io.ReadAll(io.LimitReader(uResp.Body, bstack.MaxChirpObjectBytes+1))
-	if rBodyErr != nil || len(fetched) > bstack.MaxChirpObjectBytes || sha256.Sum256(fetched) != want {
-		return nil, false
-	}
-	return fetched, true
 }

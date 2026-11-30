@@ -98,13 +98,16 @@ func DefaultFeeSchedule(preset string) FeeSchedule {
 			AcceptWindow:           defaultAcceptWindow,
 		}
 	case PresetHybrid:
+		// RFC-004 / Paper 003 & Paper 009 §6 ("Free at the Edge"):
+		// BRC-22 POST /submit and bbox ingress are ALWAYS 0 sats; monetization lives
+		// strictly in priced lookup classes (history/export), metered egress, and zkTLS notary.
 		return FeeSchedule{
 			Role:                   RoleLeaf,
 			Preset:                 PresetHybrid,
-			SubmitWantSats:         5,
-			SubmitOfferSats:        2,
+			SubmitWantSats:         0,
+			SubmitOfferSats:        0,
 			SubmitAnnounceSats:     0,
-			BboxSendSats:           2,
+			BboxSendSats:           0,
 			ZktlsWitnessSats:       5,
 			EgressSatsPer100Events: 10,
 			EgressMinTopupSats:     defaultMinTopupSats,
@@ -129,6 +132,7 @@ func DefaultFeeSchedule(preset string) FeeSchedule {
 
 // LoadFeeSchedule builds a FeeSchedule from environment variables via getenv.
 // Defaults to free (0 sats) unless NEKTAR_HUB_FEE_PRESET or explicit fee env vars are set.
+// Per RFC-004 / Paper 003 ("Free at the Edge"), ingress submit and bbox tolls are always 0.
 func LoadFeeSchedule(getenv func(string) string) FeeSchedule {
 	if getenv == nil {
 		return DefaultFeeSchedule(PresetFree)
@@ -144,10 +148,6 @@ func LoadFeeSchedule(getenv func(string) string) FeeSchedule {
 			}
 		}
 	}
-	parseU64("NEKTAR_HUB_SUBMIT_WANT_SATS", &fs.SubmitWantSats)
-	parseU64("NEKTAR_HUB_SUBMIT_OFFER_SATS", &fs.SubmitOfferSats)
-	parseU64("NEKTAR_HUB_SUBMIT_ANNOUNCE_SATS", &fs.SubmitAnnounceSats)
-	parseU64("NEKTAR_HUB_BBOX_SEND_SATS", &fs.BboxSendSats)
 	parseU64("NEKTAR_HUB_ZKTLS_WITNESS_SATS", &fs.ZktlsWitnessSats)
 	parseU64("NEKTAR_HUB_EGRESS_SATS_PER_100", &fs.EgressSatsPer100Events)
 	parseU64("NEKTAR_HUB_EGRESS_MIN_TOPUP_SATS", &fs.EgressMinTopupSats)
@@ -189,11 +189,16 @@ func ParseLookupPrices(raw string) map[string]uint64 {
 	return out
 }
 
-// Normalize fills safe defaults for missing role, exposure caps, and top-up minimums.
+// Normalize fills safe defaults for missing role, exposure caps, and top-up minimums,
+// and enforces RFC-004 / Paper 003 Free-at-the-Edge ingress (zero submit & bbox fees).
 func (f *FeeSchedule) Normalize() {
 	if f.Role != RoleSpine && f.Role != RoleLeaf {
 		f.Role = RoleLeaf
 	}
+	f.SubmitWantSats = 0
+	f.SubmitOfferSats = 0
+	f.SubmitAnnounceSats = 0
+	f.BboxSendSats = 0
 	if f.EgressMinTopupSats == 0 {
 		f.EgressMinTopupSats = defaultMinTopupSats
 	}
@@ -211,9 +216,9 @@ func (f *FeeSchedule) Normalize() {
 	}
 }
 
-// HasAnyFees reports whether any of the 4 Hub fee valves has a non-zero price.
+// HasAnyFees reports whether any active Hub fee valve (lookup classes, egress, zkTLS) has a non-zero price.
 func (f FeeSchedule) HasAnyFees() bool {
-	if f.SubmitWantSats > 0 || f.SubmitOfferSats > 0 || f.SubmitAnnounceSats > 0 || f.BboxSendSats > 0 || f.ZktlsWitnessSats > 0 || f.EgressSatsPer100Events > 0 {
+	if f.ZktlsWitnessSats > 0 || f.EgressSatsPer100Events > 0 {
 		return true
 	}
 	for _, p := range f.LookupPrices {

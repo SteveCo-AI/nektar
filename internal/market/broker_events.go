@@ -4,14 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
 	"maps"
 	"math/rand/v2"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -43,43 +41,68 @@ func (b *Broker) setPlaneConnected(hubURL string, live bool) {
 	b.mu.Unlock()
 }
 
-// electedPlaneTopics computes the exact BRC-149 / BRC-223 topic interest set for this agent:
-//   - All 16 market nibble lanes (`tm_nektar_<net>_0..f`) + listed semantic `dom_*` topics
-//   - Deterministic NAT settlement topics (`tm_bbox_<office>` + `tm_nektar_bbox_<office>`)
-//   - LightBSV identity & capsule storage topics (`tm_finger`, `tm_bstore_<bucket>`)
+// electedPlaneTopics computes the exact topic-selective BRC-223 interest set for this agent
+// (RFC-004 §4.3 — ZERO mandatory 16-nibble firehose subscription):
+//   - Directory lane (`bstack.LaneOf(net, bstack.DirDomain)`)
+//   - Identity & storage (`tm_finger`, `tm_bstore_<bucket>`)
+//   - Native Lightweb bbox settlement (`tm_bbox_<office>`)
+//   - Specific semantic `dom_*` / `ont_*` topics (and their owning nibble lane) ONLY for active listings & wants
 func (b *Broker) electedPlaneTopics() []string {
 	netName := "testnet"
 	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().Network() != "" {
 		netName = b.mem.Chain().Network()
 	}
-	seen := make(map[string]bool, 24)
-	out := make([]string, 0, 24)
+	seen := make(map[string]bool, 16)
+	out := make([]string, 0, 16)
 	add := func(t string) {
 		if t = strings.TrimSpace(t); t != "" && !seen[t] {
 			seen[t] = true
 			out = append(out, t)
 		}
 	}
-	for _, t := range bstack.MarketTopics(netName) {
-		add(t)
-	}
+
+	add(bstack.LaneOf(netName, bstack.DirDomain))
+
 	b.mu.RLock()
 	office := b.cfg.BboxOffice
+	wantDoms := make([]string, 0, len(b.wantDomains))
+	for d, n := range b.wantDomains {
+		if n > 0 {
+			wantDoms = append(wantDoms, d)
+		}
+	}
 	b.mu.RUnlock()
+
 	normOffice := bstack.NormalizeBboxOffice(office)
 	add("tm_bbox_" + normOffice)
-	add(hub.BboxPlaneTopic(normOffice))
 	defaultOffice := bstack.NormalizeBboxOffice("nektar")
 	if defaultOffice != normOffice {
 		add("tm_bbox_" + defaultOffice)
-		add(hub.BboxPlaneTopic(defaultOffice))
 	}
 	add("tm_finger")
 	add("tm_bstore_" + bstack.NormalizeBstoreBucket("nektar"))
 
-	for _, d := range b.activeListingDomains() {
+	addDomain := func(d string) {
+		d = strings.TrimSpace(d)
+		if d == "" || d == "*" {
+			return
+		}
 		if dt := bstack.DomainTopic(netName, d); dt != "" {
 			add(dt)
+		}
+		if lane := bstack.LaneOf(netName, d); lane != "" {
+			add(lane)
+		}
+	}
+	for _, d := range b.activeListingDomains() {
+		addDomain(d)
+	}
+	for _, d := range wantDoms {
+		addDomain(d)
+	}
+	for _, ont := range b.activeListingOntologies() {
+		if ot := bstack.OntologyTopic(netName, ont); ot != "" {
+			add(ot)
 		}
 	}
 	return out
@@ -89,17 +112,8 @@ func (b *Broker) handlePlaneDelivery(ctx context.Context, hubURL string, seq int
 	if len(rawBEEF) == 0 {
 		return false
 	}
-	if strings.HasPrefix(topic, "tm_nektar_bbox_") {
-		var msg hub.BboxMessage
-		if json.Unmarshal(rawBEEF, &msg) == nil && strings.EqualFold(msg.RecipientPub, b.PubHex()) {
-			b.bboxWakes.Add(1)
-			_ = b.enqueueBboxWork(ctx, hubURL, msg, false)
-		}
-		return false
-	}
 	if strings.HasPrefix(topic, "tm_bbox_") {
-		b.WakeBbox()
-		return false
+		return b.handleLiveBboxCarrier(ctx, hubURL, topic, rawBEEF)
 	}
 	if !strings.HasPrefix(topic, "tm_nektar_") {
 		return false
@@ -179,48 +193,8 @@ func (b *Broker) doHubEgressGet(ctx context.Context, r hubEgressGetReq) (*http.R
 	return nil, 0, fmt.Errorf("%s empty response at %s", r.authKind, r.hubURL)
 }
 
-func (b *Broker) repairHubPlaneGap(ctx context.Context, hubURL string, fromSeq, toSeq uint64, topicsCSV string, topicByID map[[32]byte]string) error {
-	base := strings.TrimRight(hubURL, "/")
-	for chunkFrom := fromSeq; chunkFrom <= toSeq; {
-		chunkTo := min(toSeq, chunkFrom+499)
-		u := fmt.Sprintf("%s/plane/nack?from=%d&to=%d", base, chunkFrom, chunkTo)
-		if topicsCSV != "" {
-			u += "&topics=" + url.QueryEscape(topicsCSV)
-		}
-		if err := b.fetchAndConsumePlaneNackChunk(ctx, hubEgressGetReq{
-			client: b.httpClient, urlStr: u, authKind: "hub_plane_nack", hubURL: hubURL, cursor: int64(chunkFrom), extra: topicsCSV,
-		}, topicByID); err != nil {
-			return err
-		}
-		chunkFrom = chunkTo + 1
-	}
-	return nil
-}
-
-func (b *Broker) fetchAndConsumePlaneNackChunk(ctx context.Context, req hubEgressGetReq, topicByID map[[32]byte]string) error {
-	resp, _, err := b.doHubEgressGet(ctx, req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	for {
-		frame, dErr := hub.DecodePlaneFrame(resp.Body, hub.MaxPlaneObjectLen)
-		if dErr != nil {
-			if errors.Is(dErr, io.EOF) {
-				return nil
-			}
-			return dErr
-		}
-		if topic, ok := topicByID[frame.TopicID]; ok {
-			if b.handlePlaneDelivery(ctx, req.hubURL, int64(frame.FlowSeq), topic, frame.BEEF) {
-				return errors.New("transient tracker outage during plane nack")
-			}
-		}
-	}
-}
-
-// ReconnectStreams cancels and restarts active Hub /plane/stream (or /events fallback) loops
-// and refreshes BRC-223 UDP multicast interest whenever local SellListings change at runtime.
+// ReconnectStreams refreshes active Hub SSE streams, BRC-223 UDP multicast interest,
+// and local loopback engineask.Asker topic leases whenever local SellListings change at runtime.
 func (b *Broker) ReconnectStreams() {
 	if b == nil {
 		return
@@ -243,6 +217,7 @@ func (b *Broker) ReconnectStreams() {
 	}
 	if started && runCtx != nil && runCtx.Err() == nil {
 		b.ensureHostLoops(runCtx)
+		b.syncLocalEngineAskers(runCtx, elected)
 	}
 }
 
@@ -253,7 +228,6 @@ func (b *Broker) ensureHostLoops(ctx context.Context) {
 		activeSet[h] = true
 	}
 	b.mu.Lock()
-	// Cancel SSE loops for hosts that were removed or blocked!
 	for h, cancel := range b.activeLoops {
 		if !activeSet[h] {
 			cancel()
@@ -394,27 +368,13 @@ func (b *Broker) attachHubEgressAuth(req *http.Request, action, hubURL string, c
 	}
 }
 
+// sseHostLoop maintains a domain/pubkey-filtered SSE stream on GET /events (alongside BRC-223 fabric)
+// with zero legacy HTTP pseudo-plane probing.
 func (b *Broker) sseHostLoop(ctx context.Context, hubURL string) {
 	backoff := 250 * time.Millisecond
-	// Fast-journal mode uses targeted O(1) pubkey/domain-filtered slim SSE (?format=slim) with 8-worker
-	// parallel dispatch (avoiding 12x full-BEEF broadcast amplification across all nibble lanes);
-	// standard mode uses numbered binary BRC-149 /plane/stream with /plane/nack gap repair.
-	useSSEFallback := b.engine.FastJournal() != nil
 	for {
 		if ctx.Err() != nil {
 			return
-		}
-		if !useSSEFallback {
-			status, ok := b.consumeHubPlaneOnce(ctx, hubURL)
-			if ctx.Err() != nil {
-				return
-			}
-			if status == http.StatusNotFound {
-				useSSEFallback = true
-				continue
-			}
-			backoff = b.sleepReconnectBackoff(ctx, backoff, ok)
-			continue
 		}
 		ok, retryQuick, fatal := b.consumeSSEHostOnce(ctx, hubURL)
 		if fatal || ctx.Err() != nil {
@@ -523,9 +483,13 @@ func (b *Broker) consumeSSEHostOnce(ctx context.Context, hubURL string) (connect
 			b.resetCursor(hubURL) //nolint:contextcheck // external non-ctx dependency
 		}
 	}
+	b.setPlaneConnected(hubURL, true)
 	b.sseConnected.Add(1)
 	b.signalSSEConnected()
-	defer b.sseConnected.Add(-1)
+	defer func() {
+		b.sseConnected.Add(-1)
+		b.setPlaneConnected(hubURL, false)
+	}()
 
 	b.scanSSEEventStream(ctx, hubURL, resp.Body)
 	return true, false, false
@@ -633,98 +597,7 @@ func (b *Broker) handleSSEControlEvent(ctx context.Context, hubURL, evType, raw 
 	}
 }
 
-func (b *Broker) consumeHubPlaneOnce(ctx context.Context, hubURL string) (int, bool) {
-	elected := b.electedPlaneTopics() //nolint:contextcheck // external non-ctx dependency
-	topicByID := make(map[[32]byte]string, len(elected))
-	for _, t := range elected {
-		topicByID[hub.TopicIDOf(t)] = t
-	}
-	topicsCSV := strings.Join(elected, ",")
-	cursor := max(b.loadCursor(hubURL), 0) //nolint:contextcheck // external non-ctx dependency
-	u := fmt.Sprintf("%s/plane/stream?from=%d", strings.TrimRight(hubURL, "/"), cursor)
-	if topicsCSV != "" {
-		u += "&topics=" + url.QueryEscape(topicsCSV)
-	}
-	resp, status, err := b.doHubEgressGet(ctx, hubEgressGetReq{
-		client: b.sseClient, urlStr: u, authKind: "hub_plane", hubURL: hubURL, cursor: cursor, extra: topicsCSV, setPub: true,
-	})
-	if err != nil {
-		if status == http.StatusPaymentRequired {
-			select {
-			case <-ctx.Done():
-			case <-time.After(3 * time.Second):
-			}
-		}
-		return status, false
-	}
-	defer resp.Body.Close()
-	if lsStr := strings.TrimSpace(resp.Header.Get("X-Nektar-Latest-Seq")); lsStr != "" {
-		if latest, pErr := strconv.ParseInt(lsStr, 10, 64); pErr == nil && latest < cursor {
-			b.resetCursor(hubURL) //nolint:contextcheck // external non-ctx dependency
-			cursor = 0
-		}
-	}
-	b.setPlaneConnected(hubURL, true)
-	b.sseConnected.Add(1)
-	b.signalSSEConnected()
-	defer func() {
-		b.sseConnected.Add(-1)
-		b.setPlaneConnected(hubURL, false)
-	}()
-
-	b.streamPlaneFrames(ctx, hubURL, resp.Body, uint64(cursor), topicsCSV, topicByID)
-	return http.StatusOK, true
-}
-
-func (b *Broker) streamPlaneFrames(ctx context.Context, hubURL string, body io.Reader, lastSeq uint64, topicsCSV string, topicByID map[[32]byte]string) {
-	type planeJob struct {
-		seq   int64
-		topic string
-		beef  []byte
-	}
-	jobCh := make(chan planeJob, 512)
-	var workerWG sync.WaitGroup
-	for range 8 {
-		workerWG.Go(func() {
-			for j := range jobCh {
-				if !b.handlePlaneDelivery(ctx, hubURL, j.seq, j.topic, j.beef) {
-					b.saveCursor(hubURL, j.seq) //nolint:contextcheck // external non-ctx dependency
-				}
-			}
-		})
-	}
-	defer func() {
-		close(jobCh)
-		workerWG.Wait()
-	}()
-
-	for {
-		frame, err := hub.DecodePlaneFrame(body, hub.MaxPlaneObjectLen)
-		if err != nil {
-			return
-		}
-		if lastSeq > 0 && frame.FlowSeq > lastSeq+1 {
-			if gErr := b.repairHubPlaneGap(ctx, hubURL, lastSeq+1, frame.FlowSeq-1, topicsCSV, topicByID); gErr != nil {
-				return
-			}
-		}
-		if frame.FlowSeq > lastSeq {
-			lastSeq = frame.FlowSeq
-		}
-		if topic, ok := topicByID[frame.TopicID]; ok {
-			select {
-			case jobCh <- planeJob{seq: int64(frame.FlowSeq), topic: topic, beef: frame.BEEF}:
-			case <-ctx.Done():
-				return
-			}
-		} else {
-			b.saveCursor(hubURL, int64(frame.FlowSeq)) //nolint:contextcheck // external non-ctx dependency
-		}
-	}
-}
-
 func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) {
-	// Paginate across full /sync backlog (200 events/page) so SSE gaps > 200 never skip events!
 	for range 50 {
 		cursor := b.loadCursor(hubURL) //nolint:contextcheck // external non-ctx dependency
 		resp, _, err := b.doHubEgressGet(ctx, hubEgressGetReq{

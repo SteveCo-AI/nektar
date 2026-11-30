@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,7 +40,7 @@ func TestHubRiskDBErrorsFailClosed(t *testing.T) {
 
 	node, err := NewNode(Config{
 		Network:      "memory",
-		Fees:         FeeSchedule{Role: RoleLeaf, SubmitWantSats: 5},
+		Fees:         FeeSchedule{Role: RoleLeaf, EgressSatsPer100Events: 10},
 		FeeCollector: NewPortFeeCollector(hubPort),
 	})
 	if err != nil {
@@ -49,22 +48,22 @@ func TestHubRiskDBErrorsFailClosed(t *testing.T) {
 	}
 	defer node.Close()
 
-	// Build a valid BRC-29 payment header for submit:want.
-	prefix := node.IssuePrefix(ActionSubmitWant, 5, time.Now())
+	// Build a valid BRC-29 payment header for egress:topup.
+	prefix := node.IssuePrefix(ActionEgressTopup, 20, time.Now())
 	suffix := "dGVzdHN1ZmZpeA=="
 	wantScript, err := node.feeCollector.DeriveBRC29Script(ctx, payerPort.IdentityPubHex(), prefix, suffix)
 	if err != nil {
 		t.Fatal(err)
 	}
 	tx := transaction.NewTransaction()
-	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 5, LockingScript: wantScript})
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 20, LockingScript: wantScript})
 	// Add a dummy input so guard.ParseBEEF accepts it as a funded tx structure.
 	_ = tx
 	// Use ClaimFeePaymentAtomic directly on a broken table to verify non-constraint errors don't map to ErrFeePaymentConflict/Replayed.
 	if _, err := node.store.sql.Exec(`DROP TABLE hub_fee_claim_inputs`); err != nil {
 		t.Fatal(err)
 	}
-	claimErr := node.store.ClaimFeePaymentAtomic("deadbeef01", []string{"in0:0"}, ActionSubmitWant, payerPort.IdentityPubHex(), 5, "claimed")
+	claimErr := node.store.ClaimFeePaymentAtomic("deadbeef01", []string{"in0:0"}, ActionEgressTopup, payerPort.IdentityPubHex(), 20, "claimed")
 	if claimErr == nil {
 		t.Fatal("expected ClaimFeePaymentAtomic to fail when hub_fee_claim_inputs is missing")
 	}
@@ -83,7 +82,7 @@ func TestHubRiskDBErrorsFailClosed(t *testing.T) {
 	}
 	// Construct a valid AtomicBEEF payment paying wantScript using payerPort.
 	builtTx, builtBEEF, _, _, err := payerPort.BuildFundedTxWithBasket(ctx, []*transaction.TransactionOutput{{
-		Satoshis:      5,
+		Satoshis:      20,
 		LockingScript: wantScript,
 	}}, "test hub fee", nil, nil)
 	if err != nil {
@@ -103,17 +102,15 @@ func TestHubRiskDBErrorsFailClosed(t *testing.T) {
 		DerivationSuffix:  suffix,
 		SenderIdentityKey: payerPort.IdentityPubHex(),
 	})
-	verOut := node.verifyAndCollectFee(ctx, ActionSubmitWant, string(bstack.KindWant), 5, string(payJSON))
+	verOut := node.verifyAndCollectFee(ctx, ActionEgressTopup, ActionEgressTopup, 20, string(payJSON))
 	if verOut.HTTPStatus != http.StatusServiceUnavailable || verOut.Code != "ERR_HUB_STORE_UNAVAILABLE" {
 		t.Fatalf("expected 503 ERR_HUB_STORE_UNAVAILABLE when IsPayerFlagged fails, got %+v", verOut)
 	}
 }
 
-// TestPlaneGapRepairDoesNotAdvanceCursorOnFailure verifies H1:
-// When /plane/nack returns HTTP 503 during a sequence gap, consumePlaneOnce MUST NOT advance
-// the persisted federation cursor, and MUST recover the missed frame once /plane/nack returns 200.
-func TestPlaneGapRepairDoesNotAdvanceCursorOnFailure(t *testing.T) {
-	ctx := context.Background()
+// TestSubmitEnforcesStrictTopicBounds verifies RFC-004 / BRC-148/149 submission bounds:
+// POST /submit with 0 topics or >15 topics MUST be rejected with HTTP 400.
+func TestSubmitEnforcesStrictTopicBounds(t *testing.T) {
 	leaf, err := NewNode(Config{Network: "memory"})
 	if err != nil {
 		t.Fatal(err)
@@ -121,102 +118,58 @@ func TestPlaneGapRepairDoesNotAdvanceCursorOnFailure(t *testing.T) {
 	defer leaf.Close()
 
 	key, _ := ec.NewPrivateKey()
-	lane := bstack.LaneOf("memory", "ops")
-	makeCarrier := func(id string) []byte {
-		w := bstack.WantAd{
-			WantID:   id,
-			Pub:      hex.EncodeToString(key.PubKey().Compressed()),
-			Net:      "memory",
-			Domains:  []string{"ops"},
-			Query:    "q " + id,
-			MaxSats:  10,
-			Revision: 1,
-			Exp:      time.Now().Add(time.Hour).UnixMilli(),
-		}
-		sig, sErr := bstack.SignArtifact(key, w)
-		if sErr != nil {
-			t.Fatal(sErr)
-		}
-		pWant, pErr := bstack.NewWantPayload(bstack.SignedWant{Want: w, Sig: sig})
-		if pErr != nil {
-			t.Fatal(pErr)
-		}
-		cborBytes, err := bstack.EncodePayload(pWant)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var opRet script.Script
-		_ = opRet.AppendOpcodes(script.OpFALSE, script.OpRETURN)
-		_ = opRet.AppendPushData(cborBytes)
-		tx := transaction.NewTransaction()
-		tx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: &opRet})
-		beef, err := tx.AtomicBEEF(false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return beef
+	w := bstack.WantAd{
+		WantID:   "bounds-1",
+		Pub:      hex.EncodeToString(key.PubKey().Compressed()),
+		Net:      "memory",
+		Domains:  []string{"ops"},
+		Query:    "topic cap check",
+		MaxSats:  10,
+		Revision: 1,
+		Exp:      time.Now().Add(time.Hour).UnixMilli(),
 	}
-	b1 := makeCarrier("gap-1")
-	b2 := makeCarrier("gap-2")
-	b3 := makeCarrier("gap-3")
-
-	var nackFail atomic.Bool
-	nackFail.Store(true)
-	var sawSignedNack atomic.Bool
-
-	spineSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/plane/stream":
-			w.Header().Set("Content-Type", "application/vnd.nektar.brc149-stream")
-			w.WriteHeader(http.StatusOK)
-			// Emit seq 1, then jump to seq 3 (creating a gap at seq 2).
-			f1, _ := EncodePlaneFrame(PlaneFrame{FlowSeq: 1, Topic: lane, BEEF: b1})
-			f3, _ := EncodePlaneFrame(PlaneFrame{FlowSeq: 3, Topic: lane, BEEF: b3})
-			_, _ = w.Write(f1)
-			_, _ = w.Write(f3)
-		case "/plane/nack":
-			if r.Header.Get("X-Nektar-Pub") != "" && r.Header.Get("X-Nektar-Sig") != "" {
-				sawSignedNack.Store(true)
-			}
-			if nackFail.Load() {
-				http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
-				return
-			}
-			w.Header().Set("Content-Type", "application/vnd.nektar.brc149-stream")
-			w.WriteHeader(http.StatusOK)
-			f2, _ := EncodePlaneFrame(PlaneFrame{FlowSeq: 2, Topic: lane, BEEF: b2})
-			_, _ = w.Write(f2)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer spineSrv.Close()
-
-	leaf.SetEgressAuth(func(action, aud string, cursor int64, domainsCSV string) (string, string, string, string, error) {
-		return "02deadbeef", "1700000000", "nonce-1", "sig-1", nil
-	}, nil)
-
-	// Attempt 1: /plane/nack returns 503 -> cursor MUST remain at 1 (NOT 3)!
-	next1 := leaf.consumePlaneOnce(ctx, spineSrv.URL, 0)
-	if !sawSignedNack.Load() {
-		t.Fatal("expected repairPlaneGap to send signed X-Nektar-* headers on /plane/nack")
+	sig, err := bstack.SignArtifact(key, w)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if next1 != 1 {
-		t.Fatalf("H1 REGRESSION: cursor advanced to %d despite /plane/nack 503 failure (want 1)", next1)
+	pWant, err := bstack.NewWantPayload(bstack.SignedWant{Want: w, Sig: sig})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if persisted := leaf.store.GetFedCursor("plane:" + spineSrv.URL); persisted != 1 {
-		t.Fatalf("H1 REGRESSION: persisted fed cursor = %d, want 1", persisted)
+	cborBytes, err := bstack.EncodePayload(pWant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opRet script.Script
+	_ = opRet.AppendOpcodes(script.OpFALSE, script.OpRETURN)
+	_ = opRet.AppendPushData(cborBytes)
+	tx := transaction.NewTransaction()
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: &opRet})
+	beef, err := tx.AtomicBEEF(false)
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	// Attempt 2: /plane/nack recovers (200) -> gap event 2 AND event 3 are admitted and cursor reaches 3!
-	nackFail.Store(false)
-	next2 := leaf.consumePlaneOnce(ctx, spineSrv.URL, next1)
-	if next2 != 3 {
-		t.Fatalf("expected cursor to advance to 3 after NACK recovery, got %d", next2)
+	// 0 topics -> HTTP 400.
+	req0 := httptest.NewRequest(http.MethodPost, "/submit", bytes.NewReader(beef))
+	rec0 := httptest.NewRecorder()
+	leaf.Handler().ServeHTTP(rec0, req0)
+	if rec0.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for 0 X-Topics, got %d: %s", rec0.Code, rec0.Body.String())
 	}
-	evs, err := leaf.store.EventsSince(0, nil, 10)
-	if err != nil || len(evs) != 3 {
-		t.Fatalf("expected all 3 events admitted after gap repair, got %d err=%v", len(evs), err)
+
+	// 16 topics -> HTTP 400 (exceeds objfmt.BEEFMaxTopics=15).
+	sixteen := make([]string, 16)
+	for i := range sixteen {
+		sixteen[i] = bstack.DomainTopic("memory", "ops"+string(rune('a'+i)))
+	}
+	hdr16, _ := json.Marshal(sixteen)
+	req16 := httptest.NewRequest(http.MethodPost, "/submit", bytes.NewReader(beef))
+	req16.Header.Set("X-Topics", string(hdr16))
+	rec16 := httptest.NewRecorder()
+	leaf.Handler().ServeHTTP(rec16, req16)
+	if rec16.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for 16 X-Topics, got %d: %s", rec16.Code, rec16.Body.String())
 	}
 }
 
@@ -291,7 +244,7 @@ func TestHubStoreMigrationIdempotentAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Seed a legacy pre-migration hub_events & hub_bbox schema lacking newer columns.
+	// Seed a legacy pre-migration hub_events schema lacking newer columns.
 	if _, err := rawDB.Exec(`
 		CREATE TABLE hub_events (
 			seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -306,16 +259,6 @@ func TestHubStoreMigrationIdempotentAndFailClosed(t *testing.T) {
 			beef BLOB,
 			exp INTEGER NOT NULL DEFAULT 0,
 			admitted_at INTEGER NOT NULL
-		);
-		CREATE TABLE hub_bbox (
-			seq INTEGER PRIMARY KEY AUTOINCREMENT,
-			office TEXT NOT NULL DEFAULT 'default',
-			recipient_pub TEXT NOT NULL,
-			sender_pub TEXT NOT NULL,
-			deal_id TEXT NOT NULL,
-			kind TEXT NOT NULL,
-			body_json BLOB NOT NULL,
-			created_at INTEGER NOT NULL
 		);
 	`); err != nil {
 		t.Fatal(err)
@@ -336,9 +279,6 @@ func TestHubStoreMigrationIdempotentAndFailClosed(t *testing.T) {
 	if _, err := st2.sql.Exec(`SELECT spent, block_height FROM hub_events LIMIT 1`); err != nil {
 		t.Fatalf("migrated hub_events columns missing: %v", err)
 	}
-	if _, err := st2.sql.Exec(`SELECT sig, ts, nonce, aud FROM hub_bbox LIMIT 1`); err != nil {
-		t.Fatalf("migrated hub_bbox columns missing: %v", err)
-	}
 	_ = st2.Close()
 
 	// Fail-closed check: corrupt a table name into a VIEW so ALTER TABLE fails -> OpenStore MUST return an error!
@@ -347,12 +287,12 @@ func TestHubStoreMigrationIdempotentAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := badDB.Exec(`CREATE VIEW hub_bbox AS SELECT 1 AS seq`); err != nil {
+	if _, err := badDB.Exec(`CREATE VIEW hub_events AS SELECT 1 AS seq`); err != nil {
 		t.Fatal(err)
 	}
 	_ = badDB.Close()
 	if badSt, err := OpenStore(badPath); err == nil {
 		_ = badSt.Close()
-		t.Fatal("RCA-RT-7 REGRESSION: OpenStore silently ignored failed migration on invalid hub_bbox view")
+		t.Fatal("RCA-RT-7 REGRESSION: OpenStore silently ignored failed migration on invalid hub_events view")
 	}
 }

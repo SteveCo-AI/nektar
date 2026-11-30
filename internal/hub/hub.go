@@ -35,17 +35,16 @@ import (
 	"github.com/kryptokrates/nektar/internal/faststore"
 )
 
-// TransportMode selects how Hub-to-Hub live propagation operates (aligned with 1BSV Papers 006/008/009/010).
+// TransportMode selects how Hub-to-Hub live propagation operates (RFC-004 / 1BSV Papers 006/008/009/010).
 type TransportMode string
 
 const (
-	// TransportRelay runs Spine as an Application-Layer BRC-149 Object Plane Relay (Paper 010 §8.2)
-	// and Leafs with sibling gossip OFF (O(N) crossings instead of O(N^2), same wire format as 1BSV).
-	// This is the default built-in Hub-to-Hub transport (zero mesh gossip fallback).
-	TransportRelay TransportMode = "relay"
-	// TransportPlane switches internal Hub propagation completely OFF so stock Apache-2.0
+	// TransportPlane (default) keeps internal Hub propagation completely OFF so stock Apache-2.0
 	// lightwebinc/overlay-bridge delivers BRC-149 objects & BRC-135 headers (Paper 008).
 	TransportPlane TransportMode = "plane"
+	// TransportLanRelay embeds stock lightwebinc/interest-relay/relay + publish so a single
+	// LAN/dev/private cluster aggregates BRC-223 topic interest without external sidecars.
+	TransportLanRelay TransportMode = "lan-relay"
 	// TransportUnicast disables live Hub-to-Hub propagation; publishers fan out via bcommon/unicast
 	// and Hubs backfill offline gaps via bcommon/replay (Paper 009 §4.5).
 	TransportUnicast TransportMode = "unicast"
@@ -67,6 +66,7 @@ type Config struct {
 	EnableBdns           bool          // mounts lightwebinc/bdns/module when getenv configures BDNS_ZONES
 	EnableFabric         bool          // starts embedded BRC-223 topic interest receiver + BRC-149 TCP distributor
 	FabricUDPListen      string        // optional UDP address for BRC-223 interest datagrams (default "127.0.0.1:0")
+	LanRelayConfig       *fabric.LanRelayConfig
 	EventBus             *eventbus.Bus
 	HandleResolver       http.HandlerFunc
 	MaxAdmitsPerMin      int // per-pubkey admission rate limit (default 120/min)
@@ -81,7 +81,6 @@ type Config struct {
 	FeeCollector         FeeCollector
 	PrefixSecret         []byte
 	UpstreamSpines       []string
-	UpstreamSubmitter    func(ctx context.Context, spineURL string, beef []byte, topics []string) error
 	EgressAuthSigner     func(action, aud string, cursor int64, domainsCSV string) (pub, ts, nonce, sig string, err error)
 	OnEgressTopup        func(ctx context.Context, spineURL string, minTopupSats uint64) error
 	ZKTLSWitnessPubHex   string
@@ -90,7 +89,7 @@ type Config struct {
 
 // Node is a durable, self-contained Go overlay hub serving BRC-22 /submit, BRC-24 /lookup,
 // BRC-180 /manifest.json, BRC-223 topic interest fabric, numbered/cursored SSE /events,
-// native Lightweb bbox / bfinger / bstore modules, /bounties, and Hub-to-Hub federation.
+// native Lightweb bbox / bfinger / bstore modules, and /bounties (RFC-004: zero gossip, zero pseudo-plane).
 type Node struct {
 	mu                   sync.RWMutex
 	admitMu              sync.Mutex     // legacy fallback lock for non-lane topics
@@ -108,6 +107,7 @@ type Node struct {
 	oeEngine             *engine.Engine
 	spvVerifier          *oespv.Verifier
 	fabricSrv            *fabric.HubInterestServer
+	lanRelay             *fabric.LanRelayServer
 	eventBus             *eventbus.Bus
 	handleResolver       http.HandlerFunc
 	defaultBboxOffice    string
@@ -115,6 +115,7 @@ type Node struct {
 	modClosers           []io.Closer
 	modOutputs           map[string]modOutputEntry
 	modOutOrder          []string
+	adminTopicLeases     map[string]map[string]time.Time
 	poisonSkipped        atomic.Uint64
 	marketLS             *bstack.MarketLookupService
 	topics               map[string]module.TopicManager
@@ -123,15 +124,13 @@ type Node struct {
 	subsByPub            map[string]map[*sseSubscriber]struct{}
 	sseBufSize           int
 	rates                map[string]*rateBucket
-	bboxNonces           map[string]int64
 	rateShards           [64]hubRateNonceShard
 	maxPerMin            int
 	tracker              chaintracker.ChainTracker
 	headerHandler        http.Handler
 	transportMode        TransportMode
 	propagationOff       bool
-	loopGuard            *LoopGuard
-	planeSubs            map[chan PlaneFrame]map[[32]byte]bool
+	guard                *bridgeGuard
 	bountyHandler        BountyHandler
 	workHandler          WorkHandler
 	workTasks            map[string]WorkTask
@@ -142,11 +141,8 @@ type Node struct {
 	prefixSecret         []byte
 	spinePeers           map[string]bool
 	upstreamSpines       []string
-	upstreamSubmitter    func(ctx context.Context, spineURL string, beef []byte, topics []string) error
-	upstreamSem          chan struct{}
 	egressAuthSigner     func(action, aud string, cursor int64, domainsCSV string) (pub, ts, nonce, sig string, err error)
 	onEgressTopup        func(ctx context.Context, spineURL string, minTopupSats uint64) error
-	fedStarted           map[string]bool
 	httpClient           *http.Client
 	sseClient            *http.Client
 	stopCh               chan struct{}
@@ -199,32 +195,28 @@ func NewNode(cfg Config) (*Node, error) {
 		downInterestWake:     make(chan struct{}, 1),
 		demandDrivenUpstream: demandUp,
 		modOutputs:           make(map[string]modOutputEntry),
+		adminTopicLeases:     make(map[string]map[string]time.Time),
 		topics:               make(map[string]module.TopicManager),
 		lookups:              make(map[string]module.LookupService),
 		subs:                 make(map[*sseSubscriber]map[string]bool),
 		subsByPub:            make(map[string]map[*sseSubscriber]struct{}),
-		planeSubs:            make(map[chan PlaneFrame]map[[32]byte]bool),
 		rates:                make(map[string]*rateBucket),
-		bboxNonces:           make(map[string]int64),
 		maxPerMin:            maxPerMin,
 		tracker:              cfg.ChainTracker,
 		headerHandler:        cfg.HeaderHandler,
 		transportMode:        tMode,
 		propagationOff:       propOff,
-		loopGuard:            NewLoopGuard(DefaultLoopGuardCap),
+		guard:                newBridgeGuard(),
 		bountyHandler:        cfg.OnBountySubmit,
 		fees:                 fees,
 		feeCollector:         cfg.FeeCollector,
 		prefixSecret:         prefixSecret,
 		spinePeers:           normalizeSpinePeerSet(fees.SpinePeerPubs),
 		upstreamSpines:       dedupeUpstreamSpines(cfg.UpstreamSpines),
-		upstreamSubmitter:    cfg.UpstreamSubmitter,
-		upstreamSem:          make(chan struct{}, 64),
 		egressAuthSigner:     cfg.EgressAuthSigner,
 		onEgressTopup:        cfg.OnEgressTopup,
 		zktlsPubHex:          strings.ToLower(strings.TrimSpace(cfg.ZKTLSWitnessPubHex)),
 		zktlsSigner:          cfg.ZKTLSSignDigest,
-		fedStarted:           make(map[string]bool),
 		httpClient:           core.SafeHTTPClientForNetwork(net, 20*time.Second),
 		sseClient:            core.SafeHTTPClientForNetwork(net, 0),
 		stopCh:               make(chan struct{}),
@@ -237,6 +229,9 @@ func NewNode(cfg Config) (*Node, error) {
 		}
 		if n.fabricSrv != nil {
 			_ = n.fabricSrv.Close()
+		}
+		if n.lanRelay != nil {
+			_ = n.lanRelay.Close()
 		}
 		if n.oeStore != nil {
 			_ = n.oeStore.Close()
@@ -334,15 +329,16 @@ func resolveHubTransport(cfg Config, getenv func(string) string) (TransportMode,
 	tMode := cfg.TransportMode
 	if tMode == "" {
 		switch strings.ToLower(strings.TrimSpace(getenv("NEKTAR_HUB_TRANSPORT"))) {
-		case "plane":
-			tMode = TransportPlane
+		case "lan-relay":
+			tMode = TransportLanRelay
 		case "unicast":
 			tMode = TransportUnicast
 		default:
-			tMode = TransportRelay
+			tMode = TransportPlane
 		}
 	}
-	propOff := cfg.PropagationOff || strings.EqualFold(strings.TrimSpace(getenv("NEKTAR_HUB_PROPAGATION")), "off") || tMode == TransportPlane || tMode == TransportUnicast
+	// RFC-004: Internal Hub-to-Hub HTTP propagation is ALWAYS off in plane, lan-relay, and unicast modes.
+	propOff := true
 	return tMode, propOff
 }
 
@@ -550,6 +546,13 @@ func (n *Node) mountBstoreModule(getenv func(string) string, isDisk bool, stateB
 }
 
 func (n *Node) initFabricServer(cfg Config, getenv func(string) string) error {
+	if cfg.LanRelayConfig != nil {
+		lr, err := fabric.StartLanRelayServer(context.Background(), *cfg.LanRelayConfig)
+		if err != nil {
+			return fmt.Errorf("hub: start lan-relay: %w", err)
+		}
+		n.lanRelay = lr
+	}
 	udpListen := strings.TrimSpace(cfg.FabricUDPListen)
 	if udpListen == "" {
 		udpListen = strings.TrimSpace(getenv("NEKTAR_HUB_BRC223_UDP"))
@@ -601,6 +604,9 @@ func (n *Node) Close() error {
 	n.CloseSSE()
 	n.closeOnce.Do(func() { close(n.stopCh) })
 	n.wg.Wait()
+	if n.lanRelay != nil {
+		_ = n.lanRelay.Close()
+	}
 	if n.fabricSrv != nil {
 		_ = n.fabricSrv.Close()
 	}
@@ -621,8 +627,17 @@ func (n *Node) MarketLookup() *bstack.MarketLookupService {
 	return n.marketLS
 }
 
-// Handler returns the HTTP handler exposing BRC-22 /submit, BRC-24 /lookup, BRC-180 /manifest.json,
-// GASP foreign-node sync, numbered/cursored SSE /events, /sync, /bbox, /bounties, and /v1/health.
+// LanRelayServer returns the embedded Lightweb interest-relay/relay + publish server (when configured).
+func (n *Node) LanRelayServer() *fabric.LanRelayServer {
+	if n == nil {
+		return nil
+	}
+	return n.lanRelay
+}
+
+// Handler returns the HTTP handler exposing standard BRC-22 /submit, BRC-24 /lookup, BRC-180 /manifest.json,
+// loopback POST /admin/topics (bcommon/engineask), local /events & /sync,
+// local content-addressed CHIRP staging, and /bounties (zero fake HTTP plane or custom bbox HTTP routes).
 func (n *Node) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", n.handleHealth)
@@ -631,11 +646,10 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("GET /manifest.json", n.handleManifestJSON)
 	mux.HandleFunc("GET /hub/manifest.json", n.handleManifestJSON)
 	mux.HandleFunc("GET /.well-known/metanet-handles/resolve", n.handleWellKnownResolve)
-	// Standard BRC-22 / BRC-24 / GASP engine routes (compatible with lightwebinc/overlay-bridge).
+	// Standard BRC-22 / BRC-24 engine routes (compatible with lightwebinc/overlay-bridge & bcommon/engineask).
 	mux.HandleFunc("GET /listTopicManagers", n.handleListTopicManagers)
 	mux.HandleFunc("GET /listLookupServiceProviders", n.handleListLookupServiceProviders)
-	mux.HandleFunc("POST /requestForeignGASPNode", n.handleRequestForeignGASP)
-	mux.HandleFunc("POST /provideForeignGASPNode", n.handleProvideForeignGASP)
+	mux.HandleFunc("POST /admin/topics", n.handleAdminTopics)
 	// Optional Sovereign Header Store (1BSV Paper 008 §4: /v1/tip, /v1/root/{height}, /v1/header/{hash}).
 	if n.headerHandler != nil {
 		mux.Handle("GET /v1/tip", n.headerHandler)
@@ -647,18 +661,11 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/hub/earnings", n.handleEarnings)
 	mux.HandleFunc("POST /submit", n.handleSubmit)
 	mux.HandleFunc("POST /lookup", n.handleLookup)
-	// Application-Layer BRC-149 Object Plane Relay (1BSV Paper 006 §4.2 & Paper 010 §8.2).
-	mux.HandleFunc("GET /plane/stream", n.handlePlaneStream)
-	mux.HandleFunc("POST /plane/publish", n.handlePlanePublish)
-	mux.HandleFunc("GET /plane/nack", n.handlePlaneNACK)
-	// Numbered /sync feed for Hub-to-Hub federation & cursor gap repair (Valve 2: metered egress).
+	// Numbered /sync feed for local cursor catch-up (Valve 2: metered egress).
 	mux.HandleFunc("GET /sync", n.handleSync)
-	// Native numbered/cursored SSE /events?cursor=<seq>&domains=<csv> (Valve 2: metered egress with breaker!).
+	// Local dashboard / agent SSE /events?cursor=<seq>&domains=<csv> (Valve 2: metered egress with breaker!).
 	mux.HandleFunc("GET /events", n.handleEvents)
-	// Authenticated NAT-safe counterparty store-and-forward relay (/bbox/send & /bbox/inbox) (Valve 3: unbypassable toll).
-	mux.HandleFunc("POST /bbox/send", n.handleBboxSend)
-	mux.HandleFunc("GET /bbox/inbox", n.handleBboxInbox)
-	// Content-addressed BRC-167 CHIRP / bstore object staging for >12 KiB encrypted capsules & NAT Sellers.
+	// Local content-addressed BRC-167 CHIRP staging (zero Leaf->Spine HTTP mirroring).
 	mux.HandleFunc("PUT /chirp/v1/objects/{hash}", n.handleChirpPut)
 	mux.HandleFunc("GET /chirp/v1/objects/{hash}", n.handleChirpGet)
 	mux.HandleFunc("HEAD /chirp/v1/objects/{hash}", n.handleChirpGet)

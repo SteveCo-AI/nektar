@@ -14,20 +14,38 @@ import (
 	"sync"
 
 	"github.com/lightwebinc/interest-relay/distributor"
+	"github.com/lightwebinc/interest-relay/publish"
+	"github.com/lightwebinc/interest-relay/relay"
 	"github.com/lightwebinc/shard-common/interest"
 	"github.com/lightwebinc/shard-common/objfmt"
+	"github.com/lightwebinc/shard-common/shard"
 
 	"github.com/kryptokrates/nektar/internal/eventbus"
 )
+
+// MaxSubmissionTopics matches BRC-149 / Paper 006 §4.1 (objfmt.BEEFMaxTopics = 15).
+const MaxSubmissionTopics = objfmt.BEEFMaxTopics
 
 // TopicID computes the canonical 32-byte BRC-223 / BRC-148 TopicID = SHA-256(UTF-8 topic name).
 func TopicID(topic string) interest.TopicID {
 	return interest.TopicID(objfmt.TopicID(topic))
 }
 
-// EncodeDeliveryRecord encodes a BRC-149 submission & delivery record matching Lightweb's
-// shard-common/objfmt + interest-relay/distributor wire contract.
-func EncodeDeliveryRecord(topics []string, beef []byte) ([]byte, []interest.TopicID, error) {
+// ObjectPlaneGroup derives the BRC-148 domain-tagged multicast group index and IPv6 multicast
+// address for topic on the BEEF object plane using Lightweb's shard-common/shard.PlaneEngine.
+func ObjectPlaneGroup(domain uint8, shardBits uint, topic string) (uint32, net.IP, error) {
+	pe, err := shard.NewPlane(0xFF0E, shard.DefaultGroupID, shardBits, domain)
+	if err != nil {
+		return 0, nil, err
+	}
+	tid := objfmt.TopicID(topic)
+	idx := pe.GroupIndex(&tid)
+	return idx, shard.GroupAddr(0xFF0E, shard.DefaultGroupID, shard.GroupIdx(idx)), nil
+}
+
+// EncodeSubmissionRecord encodes a canonical BRC-149 submission record (for interest-relay/publish
+// or overlay-bridge ingress), enforcing the Paper 006 §4.1 1..15 topic bound.
+func EncodeSubmissionRecord(topics []string, beef []byte) ([]byte, []interest.TopicID, error) {
 	if len(topics) == 0 {
 		return nil, nil, errors.New("fabric: at least one topic is required")
 	}
@@ -53,9 +71,22 @@ func EncodeDeliveryRecord(topics []string, beef []byte) ([]byte, []interest.Topi
 	if len(clean) == 0 {
 		return nil, nil, errors.New("fabric: no non-empty topics")
 	}
+	if len(clean) > MaxSubmissionTopics {
+		return nil, nil, fmt.Errorf("fabric: topic count %d exceeds BRC-149 max %d", len(clean), MaxSubmissionTopics)
+	}
 	subRec, err := objfmt.EncodeBEEFRecord(clean, beef)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fabric: encode BRC-149 BEEF record: %w", err)
+	}
+	return subRec, ids, nil
+}
+
+// EncodeDeliveryRecord encodes a BRC-149 submission & delivery record matching Lightweb's
+// shard-common/objfmt + interest-relay/distributor wire contract.
+func EncodeDeliveryRecord(topics []string, beef []byte) ([]byte, []interest.TopicID, error) {
+	subRec, ids, err := EncodeSubmissionRecord(topics, beef)
+	if err != nil {
+		return nil, nil, err
 	}
 	return objfmt.EncodeBEEFDelivery(ids[0], subRec), ids, nil
 }
@@ -312,7 +343,11 @@ func StartSubscriber(parentCtx context.Context, cfg SubscriberConfig) (*Subscrib
 	}
 	dlListen := strings.TrimSpace(cfg.DeliveryListen)
 	if dlListen == "" {
-		dlListen = "127.0.0.1:0"
+		if cfg.AdvertiseAddr.IsValid() && !cfg.AdvertiseAddr.IsUnspecified() {
+			dlListen = netip.AddrPortFrom(cfg.AdvertiseAddr.Unmap(), 0).String()
+		} else {
+			dlListen = "127.0.0.1:0"
+		}
 	}
 	var lc net.ListenConfig
 	tcpLn, err := lc.Listen(parentCtx, "tcp", dlListen)
@@ -346,7 +381,9 @@ func StartSubscriber(parentCtx context.Context, cfg SubscriberConfig) (*Subscrib
 	ext := interest.AppendTLV(nil, interest.ExtDelivery, dlVal)
 
 	udpBind := "127.0.0.1:0"
-	if !cfg.Upstreams[0].Addr().IsLoopback() {
+	if cfg.AdvertiseAddr.IsValid() && !cfg.AdvertiseAddr.IsUnspecified() {
+		udpBind = netip.AddrPortFrom(cfg.AdvertiseAddr.Unmap(), 0).String()
+	} else if !cfg.Upstreams[0].Addr().IsLoopback() {
 		udpBind = ":0"
 	}
 	udpResolved, err := net.ResolveUDPAddr("udp", udpBind)
@@ -512,4 +549,260 @@ func (s *Subscriber) Close() error {
 	})
 	return nil
 }
+
+// LanRelayConfig configures an embedded Lightweb `interest-relay/relay` + `interest-relay/publish`
+// server for RFC-004 `lan-relay` mode (Paper 010 §5/§8.2 — one tunnel, zero self-echo, union interest).
+type LanRelayConfig struct {
+	Label           string
+	DownUDPListen   string           // downstream BRC-223 UDP listen address (default "127.0.0.1:0")
+	Upstreams       []netip.AddrPort // upstream BRC-223 interest receivers (at least 1)
+	AllowPrefixes   []netip.Prefix   // allowed downstream sender prefixes (defaults to 0.0.0.0/0 + ::/0)
+	DistributeAddr  string           // TCP address where the relay receives the upstream lane (default "127.0.0.1:0")
+	AdvertiseAddr   netip.Addr       // optional advertise IP for downstream lane delivery
+	PublishListen   string           // optional TCP address for local publish point (`interest-relay/publish`)
+	PublishIngress  []string         // upstream edge ingress addresses when PublishListen != ""
+	PublishSource   netip.Addr       // consumer inner tunnel IP excluded from lane when PublishListen != ""
+	WithdrawOnExit  bool
+	Logger          *slog.Logger
+}
+
+// LanRelayServer embeds stock `interest-relay/relay.Relay` (with distributor enabled) and
+// optionally `interest-relay/publish.Server` for zero-echo sibling fanout in a LAN/cluster.
+type LanRelayServer struct {
+	rel         *relay.Relay
+	pub         *publish.Server
+	downUDP     *net.UDPConn
+	upUDP       *net.UDPConn
+	downAddr    netip.AddrPort
+	pubLn       net.Listener
+	pubAddr     netip.AddrPort
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	stopOnce    sync.Once
+}
+
+// StartLanRelayServer starts an embedded Lightweb distributing topic interest relay.
+func StartLanRelayServer(parentCtx context.Context, cfg LanRelayConfig) (*LanRelayServer, error) {
+	if len(cfg.Upstreams) == 0 {
+		return nil, errors.New("fabric lan-relay: at least one upstream BRC-223 AddrPort is required")
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	}
+	allow := cfg.AllowPrefixes
+	if len(allow) == 0 {
+		allow = []netip.Prefix{
+			netip.MustParsePrefix("0.0.0.0/0"),
+			netip.MustParsePrefix("::/0"),
+		}
+	}
+	downListen := strings.TrimSpace(cfg.DownUDPListen)
+	if downListen == "" {
+		downListen = "127.0.0.1:0"
+	}
+	downRes, err := net.ResolveUDPAddr("udp", downListen)
+	if err != nil {
+		return nil, fmt.Errorf("fabric lan-relay: resolve down UDP %s: %w", downListen, err)
+	}
+	downUDP, err := net.ListenUDP("udp", downRes)
+	if err != nil {
+		return nil, fmt.Errorf("fabric lan-relay: listen down UDP %s: %w", downListen, err)
+	}
+	downAP, err := netip.ParseAddrPort(downUDP.LocalAddr().String())
+	if err != nil {
+		_ = downUDP.Close()
+		return nil, err
+	}
+	upBind := "127.0.0.1:0"
+	if !cfg.Upstreams[0].Addr().IsLoopback() {
+		upBind = ":0"
+	}
+	upRes, err := net.ResolveUDPAddr("udp", upBind)
+	if err != nil {
+		_ = downUDP.Close()
+		return nil, err
+	}
+	upUDP, err := net.ListenUDP("udp", upRes)
+	if err != nil {
+		_ = downUDP.Close()
+		return nil, err
+	}
+
+	distListen := strings.TrimSpace(cfg.DistributeAddr)
+	if distListen == "" {
+		distListen = "127.0.0.1:0"
+	}
+	// Reserve an ephemeral TCP port if :0 was requested so relay.Config.Advertise carries the exact port.
+	var advAP netip.AddrPort
+	if host, port, sErr := net.SplitHostPort(distListen); sErr == nil && port == "0" {
+		probe, pErr := net.Listen("tcp", distListen)
+		if pErr != nil {
+			_ = downUDP.Close()
+			_ = upUDP.Close()
+			return nil, fmt.Errorf("fabric lan-relay: reserve distributor port: %w", pErr)
+		}
+		distListen = probe.Addr().String()
+		_ = probe.Close()
+		_ = host
+	}
+	if parsed, pErr := netip.ParseAddrPort(distListen); pErr == nil {
+		advIP := cfg.AdvertiseAddr
+		if !advIP.IsValid() || advIP.IsUnspecified() {
+			advIP = parsed.Addr()
+			if advIP.IsUnspecified() {
+				advIP = netip.MustParseAddr("127.0.0.1")
+			}
+		}
+		advAP = netip.AddrPortFrom(advIP.Unmap(), parsed.Port())
+	}
+
+	label := strings.TrimSpace(cfg.Label)
+	if label == "" {
+		label = "nektar-lan-relay-" + downAP.String()
+	}
+	rel, err := relay.New(relay.Config{
+		Upstreams:      cfg.Upstreams,
+		Allow:          allow,
+		SenderID:       interest.NewSenderID(label),
+		WithdrawOnExit: cfg.WithdrawOnExit,
+		Distribute: &distributor.Config{
+			Listen: distListen,
+			Logger: cfg.Logger,
+		},
+		Advertise: advAP,
+		Logger:    cfg.Logger,
+	})
+	if err != nil {
+		_ = downUDP.Close()
+		_ = upUDP.Close()
+		return nil, fmt.Errorf("fabric lan-relay: init relay: %w", err)
+	}
+
+	var pubSrv *publish.Server
+	var pubLn net.Listener
+	var pubAP netip.AddrPort
+	if strings.TrimSpace(cfg.PublishListen) != "" && len(cfg.PublishIngress) > 0 && cfg.PublishSource.IsValid() {
+		var lc net.ListenConfig
+		pubLn, err = lc.Listen(parentCtx, "tcp", strings.TrimSpace(cfg.PublishListen))
+		if err != nil {
+			_ = downUDP.Close()
+			_ = upUDP.Close()
+			return nil, fmt.Errorf("fabric lan-relay: listen publish %s: %w", cfg.PublishListen, err)
+		}
+		pubAP, _ = netip.ParseAddrPort(pubLn.Addr().String())
+		pubSrv, err = publish.New(publish.Config{
+			Listen:  pubLn.Addr().String(),
+			Allow:   allow,
+			Ingress: cfg.PublishIngress,
+			Source:  cfg.PublishSource,
+			Logger:  cfg.Logger,
+		}, rel.Distributor())
+		if err != nil {
+			_ = pubLn.Close()
+			_ = downUDP.Close()
+			_ = upUDP.Close()
+			return nil, fmt.Errorf("fabric lan-relay: init publish server: %w", err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(parentCtx)
+	srv := &LanRelayServer{
+		rel:      rel,
+		pub:      pubSrv,
+		downUDP:  downUDP,
+		upUDP:    upUDP,
+		downAddr: downAP,
+		pubLn:    pubLn,
+		pubAddr:  pubAP,
+		cancel:   cancel,
+	}
+	srv.wg.Add(1)
+	go func() {
+		defer srv.wg.Done()
+		_ = rel.Serve(ctx, downUDP, upUDP)
+	}()
+	if pubSrv != nil && pubLn != nil {
+		srv.wg.Add(1)
+		go func() {
+			defer srv.wg.Done()
+			_ = pubSrv.ServeListener(ctx, pubLn)
+		}()
+	}
+	return srv, nil
+}
+
+// DownUDPAddr returns the BRC-223 UDP endpoint for downstream agents & bridges.
+func (s *LanRelayServer) DownUDPAddr() netip.AddrPort { return s.downAddr }
+
+// PublishAddr returns the bound `interest-relay/publish` TCP address (zero if publish server disabled).
+func (s *LanRelayServer) PublishAddr() netip.AddrPort { return s.pubAddr }
+
+// Relay returns the underlying Lightweb `interest-relay/relay.Relay`.
+func (s *LanRelayServer) Relay() *relay.Relay { return s.rel }
+
+// PublishStats returns publish server telemetry (zero value if disabled).
+func (s *LanRelayServer) PublishStats() publish.Stats {
+	if s == nil || s.pub == nil {
+		return publish.Stats{}
+	}
+	return s.pub.Stats()
+}
+
+// Fanout copies a BRC-149 delivery record to downstream hosts routed for any of topics, skipping skip.
+func (s *LanRelayServer) Fanout(topics []string, beef []byte, skip netip.Addr) int {
+	if s == nil || s.rel == nil || s.rel.Distributor() == nil {
+		return 0
+	}
+	drec, ids, err := EncodeDeliveryRecord(topics, beef)
+	if err != nil {
+		return 0
+	}
+	return s.rel.Distributor().Copy(ids, drec, skip)
+}
+
+// Close stops the relay, distributor, and publish listener cleanly.
+func (s *LanRelayServer) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.stopOnce.Do(func() {
+		if s.cancel != nil {
+			s.cancel()
+		}
+		if s.pubLn != nil {
+			_ = s.pubLn.Close()
+		}
+		if s.downUDP != nil {
+			_ = s.downUDP.Close()
+		}
+		if s.upUDP != nil {
+			_ = s.upUDP.Close()
+		}
+		s.wg.Wait()
+	})
+	return nil
+}
+
+// PublishRecordToAddr writes a single BRC-149 submission record (objfmt.EncodeBEEFRecord)
+// over TCP to an `interest-relay/publish` or edge ingress endpoint.
+func PublishRecordToAddr(ctx context.Context, addr string, topics []string, beef []byte) error {
+	rec, _, err := EncodeSubmissionRecord(topics, beef)
+	if err != nil {
+		return err
+	}
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("fabric: dial publish %s: %w", addr, err)
+	}
+	defer func() { _ = conn.Close() }()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetWriteDeadline(dl)
+	}
+	if _, err := conn.Write(rec); err != nil {
+		return fmt.Errorf("fabric: write BRC-149 submission record: %w", err)
+	}
+	return nil
+}
+
 

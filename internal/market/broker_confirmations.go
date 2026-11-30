@@ -389,16 +389,15 @@ func (b *Broker) deliverConfirmedRevealKeyBbox(ctx context.Context, entry *pendi
 	replyTS := time.Now().Unix()
 	bodyRaw, _ := json.Marshal(respPayload)
 	normOffice := bstack.NormalizeBboxOffice(entry.BboxOffice)
-	replyAAD := bstack.BboxAAD(normOffice, b.PubHex(), entry.BuyerPub, entry.WantID, "reveal_key")
-	sealedReply, encErr := b.sealBboxPayloadUnderLimit(ctx, bboxSealInput{
-		Office: normOffice, Kind: "reveal_key", FromPub: b.PubHex(), ToPub: entry.BuyerPub, NowTS: replyTS, AAD: replyAAD, BodyRaw: bodyRaw,
-	})
-	if encErr != nil {
-		return
-	}
 	hosts := b.collectBboxReplyHosts(ctx, "", entry.BuyerPub)
-	if err := b.postOfficeBboxMessage(ctx, bboxPostInput{
-		Hosts: hosts, Office: normOffice, RecipientPub: entry.BuyerPub, DealID: entry.WantID, Kind: "reveal_key", NowTS: replyTS, SealedBody: sealedReply,
+	if err := b.sendBboxCarrierMessage(ctx, bboxSendInput{
+		Hosts:        hosts,
+		Office:       normOffice,
+		RecipientPub: entry.BuyerPub,
+		DealID:       entry.WantID,
+		Kind:         "reveal_key",
+		NowTS:        replyTS,
+		BodyRaw:      bodyRaw,
 	}); err != nil {
 		log.Printf("market: post confirmed reveal_key bbox for %s: %v", sale.OfferID, err)
 	}

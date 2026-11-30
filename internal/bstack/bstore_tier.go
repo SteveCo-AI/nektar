@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/lightwebinc/bbox/boxrec"
+	"github.com/lightwebinc/bcommon/commit"
 	"github.com/lightwebinc/bstore/storerec"
 )
 
@@ -113,7 +114,10 @@ func BuildBstoreEntryForData(
 			return "", nil, nil, nil, sErr
 		}
 		contentHash = sha256.Sum256(data)
-		proofRoot = computeSegmentProofRoot(data)
+		proofRoot, sErr = commit.SegmentRoot(data, storerec.SegmentSize)
+		if sErr != nil {
+			return "", nil, nil, nil, fmt.Errorf("bstore tier: segment proof root: %w", sErr)
+		}
 	}
 
 	e := &storerec.Entry{
@@ -135,19 +139,4 @@ func BuildBstoreEntryForData(
 		return "", nil, nil, nil, fmt.Errorf("bstore tier: encode storerec.Entry: %w", encErr)
 	}
 	return chirpURL, e, enc, hashes, nil
-}
-
-func computeSegmentProofRoot(data []byte) [32]byte {
-	if len(data) == 0 {
-		return storerec.EmptyHash
-	}
-	h := sha256.New()
-	for off := 0; off < len(data); off += storerec.SegmentSize {
-		end := min(off+storerec.SegmentSize, len(data))
-		seg := sha256.Sum256(data[off:end])
-		h.Write(seg[:])
-	}
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
 }

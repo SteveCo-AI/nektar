@@ -1,13 +1,13 @@
 package market
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +17,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/discovery"
+	"github.com/kryptokrates/nektar/internal/fabric"
 	"github.com/kryptokrates/nektar/internal/faststore"
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/memory"
@@ -179,12 +180,12 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 	}
 }
 
-// TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade verifies end-to-end:
-//  1. Spine (`PresetSpineWholesale`: 0 ingress, 5 sats/100 frames) <-> Leaf H1 & Leaf H2 (`PresetLightBSVEgress`: 0 ingress, 12 sats/100 frames).
-//  2. Demand-driven upstream multicast: Leaf H2 subscribes to 0 Spine topics when 0 downstream agents are connected.
+// TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade verifies end-to-end under RFC-004:
+//  1. Free-at-the-Edge fee presets (`PresetSpineWholesale` & `PresetLightBSVEgress`: 0 ingress, metered egress).
+//  2. Hub with embedded BRC-223 fabric + Lightweb `interest-relay/relay` (`StartLanRelayServer`) attached upstream.
 //  3. Unified BRC-100 identity across Chain, Discovery, and Market (`IdentityPubHex == AnnouncePubHex == Broker.PubHex`).
-//  4. NAT Seller (connected ONLY to Leaf H1) <-> NAT Buyer (connected ONLY to Leaf H2) settling an offloaded
-//     >20 KiB BRC-369 .nkt capsule over binary /plane/stream + cross-Hub bbox + Hub bstore CHIRP!
+//  4. NAT Seller <-> NAT Buyer settling an offloaded >20 KiB BRC-369 .nkt capsule over native Lightweb
+//     `tm_bbox_<office>` (`boxrec.Envelope` + `carrier.Mint` + `bbox/reader.Client`) + Hub CHIRP bstore!
 func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -199,90 +200,40 @@ func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 		t.Fatalf("unexpected PresetLightBSVEgress schedule: %+v", leafRetailSched)
 	}
 
-	spineNode, err := hub.NewNode(hub.Config{
+	hubNode, err := hub.NewNode(hub.Config{
 		Network:      "memory",
 		EnableBbox:   true,
 		EnableBstore: true,
 		EnableFinger: true,
+		EnableFabric: true,
 		ChainTracker: shared,
 	})
 	if err != nil {
-		t.Fatalf("spine NewNode: %v", err)
+		t.Fatalf("hub NewNode: %v", err)
 	}
-	spineSrv := httptest.NewServer(spineNode.Handler())
+	hubSrv := httptest.NewServer(hubNode.Handler())
 
-	makeUpstreamSubmitter := func() func(context.Context, string, []byte, []string) error {
-		hc := &http.Client{Timeout: 10 * time.Second}
-		return func(uCtx context.Context, spineURL string, beef []byte, topics []string) error {
-			req, rErr := http.NewRequestWithContext(uCtx, http.MethodPost, strings.TrimRight(spineURL, "/")+"/submit", bytes.NewReader(beef))
-			if rErr != nil {
-				return rErr
-			}
-			req.Header.Set("Content-Type", "application/octet-stream")
-			req.Header.Set("X-Topics", strings.Join(topics, ","))
-			resp, dErr := hc.Do(req)
-			if dErr != nil {
-				return dErr
-			}
-			resp.Body.Close()
-			return nil
-		}
-	}
-
-	leaf1, err := hub.NewNode(hub.Config{
-		Network:              "memory",
-		EnableBbox:           true,
-		EnableBstore:         true,
-		EnableFinger:         true,
-		ChainTracker:         shared,
-		DemandDrivenUpstream: true,
-		UpstreamSpines:       []string{spineSrv.URL},
-		UpstreamSubmitter:    makeUpstreamSubmitter(),
+	// Attach a real Lightweb distributing interest-relay upstream to the Hub's BRC-223 UDP fabric.
+	lanRelay, err := fabric.StartLanRelayServer(ctx, fabric.LanRelayConfig{
+		Label:          "test-lan-relay",
+		Upstreams:      []netip.AddrPort{hubNode.FabricServer().UDPAddr()},
+		WithdrawOnExit: true,
 	})
 	if err != nil {
-		t.Fatalf("leaf1 NewNode: %v", err)
+		t.Fatalf("StartLanRelayServer: %v", err)
 	}
-	leaf1Srv := httptest.NewServer(leaf1.Handler())
-
-	leaf2, err := hub.NewNode(hub.Config{
-		Network:              "memory",
-		EnableBbox:           true,
-		EnableBstore:         true,
-		EnableFinger:         true,
-		ChainTracker:         shared,
-		DemandDrivenUpstream: true,
-		UpstreamSpines:       []string{spineSrv.URL},
-		UpstreamSubmitter:    makeUpstreamSubmitter(),
-	})
-	if err != nil {
-		t.Fatalf("leaf2 NewNode: %v", err)
-	}
-	leaf2Srv := httptest.NewServer(leaf2.Handler())
 
 	t.Cleanup(func() {
 		cancel()
-		leaf1Srv.CloseClientConnections()
-		leaf2Srv.CloseClientConnections()
-		spineSrv.CloseClientConnections()
-		leaf1Srv.Close()
-		leaf2Srv.Close()
-		spineSrv.Close()
-		_ = leaf1.Close()
-		_ = leaf2.Close()
-		_ = spineNode.Close()
+		_ = lanRelay.Close()
+		hubSrv.CloseClientConnections()
+		hubSrv.Close()
+		_ = hubNode.Close()
 	})
 
-	leaf1.StartPlaneRelay(ctx, []string{spineSrv.URL})
-	leaf2.StartPlaneRelay(ctx, []string{spineSrv.URL})
-
-	// Before any downstream agent connects to Leaf H2, DemandDrivenUpstream MUST hold 0 active topics.
-	if got := leaf2.ActiveDownstreamTopics(); len(got) != 0 {
-		t.Fatalf("expected 0 active downstream topics on idle Leaf H2, got %v", got)
-	}
-
-	// Connect NAT Seller S ONLY to Leaf H1 and NAT Buyer B ONLY to Leaf H2.
-	seller := newAutonomyAgentNode(t, ctx, shared, []string{leaf1Srv.URL}, true, false)
-	buyer := newAutonomyAgentNode(t, ctx, shared, []string{leaf2Srv.URL}, true, false)
+	// Connect NAT Seller S and NAT Buyer B (100% behind NAT, PublicURL=="").
+	seller := newAutonomyAgentNode(t, ctx, shared, []string{hubSrv.URL}, true, false)
+	buyer := newAutonomyAgentNode(t, ctx, shared, []string{hubSrv.URL}, true, false)
 
 	// Verify unified BRC-100 identity across Chain, Discovery, and Market!
 	if seller.broker.PubHex() != seller.mem.Chain().IdentityPubHex() || seller.disc.AnnouncePubHex() != seller.broker.PubHex() {
@@ -293,22 +244,8 @@ func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 	seller.broker.WaitConnected(ctx, 1, 4*time.Second)
 	buyer.broker.WaitConnected(ctx, 1, 4*time.Second)
 
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(leaf1.ActiveDownstreamTopics()) > 0 && len(leaf2.ActiveDownstreamTopics()) > 0 {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if len(leaf1.ActiveDownstreamTopics()) == 0 || len(leaf2.ActiveDownstreamTopics()) == 0 {
-		t.Fatalf("expected active downstream topics on Leaf H1 (%v) and Leaf H2 (%v)",
-			leaf1.ActiveDownstreamTopics(), leaf2.ActiveDownstreamTopics())
-	}
-	// Allow Leaf -> Spine BRC-149 upstream demand-driven reconnect to attach cleanly.
-	time.Sleep(150 * time.Millisecond)
-
-	// Seller commits & lists a LARGE (>20 KiB) capsule on Leaf H1 so BOTH BRC-369 ciphertext staging
-	// onto Hub bstore (`/chirp/v1/objects/{hash}`) AND cross-Hub NAT bbox (`office:nektar_nektarbbox`) run!
+	// Seller commits & lists a LARGE (>20 KiB) capsule so BOTH BRC-369 ciphertext staging
+	// onto Hub bstore (`/chirp/v1/objects/{hash}`) AND native Lightweb `tm_bbox_<office>` run!
 	var bigDoc strings.Builder
 	bigDoc.WriteString("Runbook: Zero-Downtime Spine-and-Leaf BRC-149 Multicast Cutover.\n")
 	for i := range 320 {

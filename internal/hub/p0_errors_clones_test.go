@@ -95,15 +95,7 @@ func TestHubSubmitHTTPStatusClassification(t *testing.T) {
 	if rec2.Code != http.StatusTooManyRequests {
 		t.Fatalf("POST /submit rate limit expected 429, got %d: %s", rec2.Code, rec2.Body.String())
 	}
-
-	// Third submit via /plane/publish also hits ErrRateLimited -> 429 via hubSubmitHTTPStatus.
-	req3 := httptest.NewRequest(http.MethodPost, "/plane/publish", bytes.NewReader(beef3))
-	req3.Header.Set("X-Topics", lane)
-	rec3 := httptest.NewRecorder()
-	node.Handler().ServeHTTP(rec3, req3)
-	if rec3.Code != http.StatusTooManyRequests {
-		t.Fatalf("POST /plane/publish rate limit expected 429, got %d: %s", rec3.Code, rec3.Body.String())
-	}
+	_ = beef3
 }
 
 func TestParseHubSubmitBEEFBoundaries(t *testing.T) {
@@ -232,9 +224,9 @@ func TestHubStoreWriteErrorsSurfaceInsteadOfSilentDiscard(t *testing.T) {
 	defer node2.Close()
 	if err := node2.store.RecordFeeLedger(FeeLedgerEntry{
 		TxID:      "tx-stale",
-		Action:    ActionSubmitWant,
+		Action:    ActionEgressTopup,
 		PayerPub:  "02bb",
-		Sats:      5,
+		Sats:      20,
 		Decision:  "fast",
 		Status:    "unmined",
 		CreatedAt: time.Now().Add(-3 * time.Hour).Unix(),

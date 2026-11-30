@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"testing"
 	"time"
@@ -14,16 +15,17 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/discovery"
+	"github.com/kryptokrates/nektar/internal/fabric"
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
 // TestSixHubBRC149RelayReplayAndFundingTreeE2E verifies the full 1BSV / Lightweb Hub-to-Hub
-// architecture across 6 live Hubs (1 Spine BRC-149 Relay + 5 Leaf Hubs with zero sibling gossip):
+// architecture across 6 live Hubs (1 Spine BRC-223/BRC-149 Hub + 5 Leaf Hubs with zero sibling gossip):
 //   - M=16 Carrier Funding Tree (CarrierTreeManager) minting + Ahead pre-minting
-//   - O(N) BRC-149 Application-Layer Object Plane delivery from Spine to all 5 Leaf Hubs
-//   - Automatic NACK gap repair (/plane/nack) & offline BRC-24 CatchUpFromPeer backfill
+//   - O(N) BRC-223 + BRC-149 Object Plane delivery from Spine to all 4 online Leaf Hubs
+//   - Offline 5th Leaf Hub BRC-24 CatchUpFromPeer backfill
 //   - Kill-switch sweep retraction (RetractCarrier) evicting the carrier cleanly
 func TestSixHubBRC149RelayReplayAndFundingTreeE2E(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -32,12 +34,13 @@ func TestSixHubBRC149RelayReplayAndFundingTreeE2E(t *testing.T) {
 	shared := chain.NewSharedMemoryChain()
 	_ = testchain.New(1) // ensure testchain import availability
 
-	// Boot 1 Spine Hub (BRC-149 Application-Layer Object Plane Relay)
+	// Boot 1 Spine Hub with embedded Lightweb BRC-223 + BRC-149 HubInterestServer.
 	spine, err := hub.NewNode(hub.Config{
 		Network:       "memory",
 		DBPath:        filepath.Join(t.TempDir(), "spine.sqlite"),
 		ChainTracker:  shared,
-		TransportMode: hub.TransportRelay,
+		TransportMode: hub.TransportPlane,
+		EnableFabric:  true,
 		Fees:          hub.FeeSchedule{Role: hub.RoleSpine},
 	})
 	if err != nil {
@@ -47,14 +50,16 @@ func TestSixHubBRC149RelayReplayAndFundingTreeE2E(t *testing.T) {
 	spineTS := httptest.NewServer(spine.Handler())
 	defer spineTS.Close()
 
-	// Boot 4 online Leaf Hubs (hub1..hub4) subscribing to Spine's BRC-149 plane stream (NO sibling mesh!)
+	topic := bstack.LaneOf("memory", "travel")
+
+	// Boot 4 online Leaf Hubs (hub1..hub4) subscribing via BRC-223 + BRC-149 to Spine (NO sibling mesh!)
 	leaves := make([]*hub.Node, 4)
 	for i := range 4 {
 		leaf, lErr := hub.NewNode(hub.Config{
 			Network:        "memory",
 			DBPath:         filepath.Join(t.TempDir(), "leaf.sqlite"),
 			ChainTracker:   shared,
-			TransportMode:  hub.TransportRelay,
+			TransportMode:  hub.TransportPlane,
 			Fees:           hub.FeeSchedule{Role: hub.RoleLeaf},
 			UpstreamSpines: []string{spineTS.URL},
 		})
@@ -62,10 +67,31 @@ func TestSixHubBRC149RelayReplayAndFundingTreeE2E(t *testing.T) {
 			t.Fatalf("new leaf %d: %v", i+1, lErr)
 		}
 		defer leaf.Close()
-		leaf.StartPlaneRelay(ctx, []string{spineTS.URL})
+		sub, sErr := fabric.StartSubscriber(ctx, fabric.SubscriberConfig{
+			Label:     "e2e-leaf-" + string(rune('1'+i)),
+			Upstreams: []netip.AddrPort{spine.FabricServer().UDPAddr()},
+			OnObject: func(octx context.Context, ev fabric.DeliveryEvent) {
+				topics := ev.Topics
+				if len(topics) == 0 && ev.Topic != "" {
+					topics = []string{ev.Topic}
+				}
+				_, _ = leaf.Submit(octx, ev.BEEF, topics)
+			},
+		})
+		if sErr != nil {
+			t.Fatalf("StartSubscriber leaf %d: %v", i+1, sErr)
+		}
+		defer sub.Close()
+		sub.SetTopics([]string{topic})
 		leaves[i] = leaf
 	}
-	time.Sleep(150 * time.Millisecond)
+	deadlineSub := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadlineSub) {
+		if spine.FabricServer().DistributorStats().Routes >= 4 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 
 	// Open a publisher wallet on the shared memory chain and mint 3 carriers from ONE M=16 Funding Tree!
 	pubPort, err := chain.Open(ctx, chain.Config{
@@ -87,7 +113,6 @@ func TestSixHubBRC149RelayReplayAndFundingTreeE2E(t *testing.T) {
 	pubHex := hex.EncodeToString(priv.PubKey().Compressed())
 	treeMgr := discovery.NewCarrierTreeManager(pubPort, pubDB, nwallet.NewMarketSigner(priv))
 
-	topic := bstack.LaneOf("memory", "travel")
 	var firstFundingTreeTxID string
 	var firstVout uint32
 	for i := range 3 {

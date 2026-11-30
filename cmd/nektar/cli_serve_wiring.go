@@ -133,7 +133,6 @@ func wireEmbeddedHub(ctx context.Context, rt *runtimeBundle, hubNode *hub.Node, 
 	if rt.disc != nil && rt.mkt != nil && rt.mkt.Policy() != nil {
 		rt.disc.SetHubFeePolicy(rt.mkt.Policy().CanPayHubFee, rt.mkt.Policy().RecordHubFeeSpend)
 	}
-	hubNode.SetUpstreamSubmitter(rt.disc.SubmitBEEF)
 	hubNode.SetEgressAuth(
 		func(action, aud string, cursor int64, domainsCSV string) (string, string, string, string, error) {
 			return discovery.SignEgressAuthHeaders(rt.disc.AnnounceKey(), action, aud, cursor, domainsCSV)
@@ -157,19 +156,9 @@ func wireEmbeddedHub(ctx context.Context, rt *runtimeBundle, hubNode *hub.Node, 
 			}
 		}()
 	}
-	// Hub-to-Hub transport wiring (1BSV Papers 006/008/010 — zero mesh gossip):
-	//   - relay (default): Leaf connects to Spine's BRC-149 Application-Layer Object Plane (/plane/stream + /plane/nack)
-	//   - plane:           External lightwebinc/overlay-bridge handles live propagation; Nektar propagation OFF
-	//   - unicast:         Publisher unicast fan-out + explicit BRC-24 /lookup catch-up; Hub propagation OFF
-	tMode := strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_HUB_TRANSPORT")))
-	switch tMode {
-	case string(hub.TransportPlane), string(hub.TransportUnicast):
-		// Propagation switched OFF by design (Paper 008 §5 / Paper 009 §4.5).
-	default:
-		if len(upstreamSpines) > 0 {
-			hubNode.StartPlaneRelay(ctx, upstreamSpines)
-		}
-	}
+	// RFC-004 Hub transport: live propagation runs exclusively through the BRC-148/149/223 plane
+	// (external overlay-bridge / embedded lan-relay) or explicit publisher unicast; zero Hub-to-Hub HTTP relay.
+	_ = upstreamSpines
 	// Explicit offline catch-up backfill via BRC-24 /lookup (strictly separated from live propagation, Paper 008 §6).
 	catchupCtx, cancelCatchup := context.WithCancel(ctx)
 	var catchupWG sync.WaitGroup

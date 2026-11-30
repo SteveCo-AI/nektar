@@ -21,6 +21,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
+	"github.com/kryptokrates/nektar/internal/fabric"
 	"github.com/kryptokrates/nektar/internal/hub"
 )
 
@@ -79,6 +80,8 @@ type hubRunOpts struct {
 	seedBounties   bool
 	lanes          string
 	fabricUDP      string
+	fabricPublish  string
+	transportMode  hub.TransportMode
 	feeSched       hub.FeeSchedule
 }
 
@@ -87,20 +90,18 @@ func parseHubRunOpts(args []string) hubRunOpts {
 	addr := fs.String("listen", ":"+envOr("NEKTAR_HUB_PORT", "18421"), "Hub HTTP listen address")
 	netName := fs.String("network", envOr("NEKTAR_NETWORK", "testnet"), "Network name (memory|regtest|testnet|main)")
 	dataDir := fs.String("data-dir", "", "Data directory for hub.sqlite")
-	upstreamFlag := fs.String("upstream-spines", os.Getenv("NEKTAR_UPSTREAM_SPINES"), "Comma-separated Spine Hub URLs for Leaf BRC-149 Object Plane relay & upstream submission")
+	upstreamFlag := fs.String("upstream-spines", os.Getenv("NEKTAR_UPSTREAM_SPINES"), "Comma-separated catch-up Spine Hub URLs for BRC-24 /lookup backfill")
 	withLiquidity := fs.Bool("liquidity", true, "Seed curated Hub starter shards & packs")
 	seedBounties := fs.Bool("seed-bounties", os.Getenv("NEKTAR_HUB_SEED_BOUNTIES") == "1", "Explicitly fund Hub-sponsored bounties out of Hub wallet (default: false)")
 	hubRoleFlag := fs.String("hub-role", os.Getenv("NEKTAR_HUB_ROLE"), "Hub topology role (leaf|spine)")
 	feePresetFlag := fs.String("fee-preset", os.Getenv("NEKTAR_HUB_FEE_PRESET"), "Hub fee preset (free|spine_wholesale|lightbsv_egress|hybrid)")
-	wantFeeFlag := fs.Uint64("want-fee-sats", 0, "BRC-105 fee in satoshis for WantAd POST /submit")
-	offerFeeFlag := fs.Uint64("offer-fee-sats", 0, "BRC-105 fee in satoshis for OfferAd POST /submit")
-	announceFeeFlag := fs.Uint64("announce-fee-sats", 0, "BRC-105 fee in satoshis for AnnounceAd POST /submit")
-	bboxFeeFlag := fs.Uint64("bbox-fee-sats", 0, "BRC-105 fee in satoshis for NAT POST /bbox/send")
 	egressFeeFlag := fs.Uint64("egress-sats-per-100", 0, "Metered egress fee in satoshis per 100 market events")
 	lookupPricesFlag := fs.String("lookup-prices", os.Getenv("NEKTAR_HUB_LOOKUP_PRICES"), "Priced lookup classes (e.g. history=5,export=20)")
 	spinePeersFlag := fs.String("spine-peer-pubs", os.Getenv("NEKTAR_SPINE_PEER_PUBS"), "Comma-separated bilateral Spine peer pubkeys (settlement-free peering)")
 	lanesFlag := fs.String("lanes", os.Getenv("NEKTAR_HUB_LANES"), "Optional comma-separated hex nibble lanes to mount (e.g. 0,1,2,3; default all 0..f)")
 	fabricUDPFlag := fs.String("brc223-udp", os.Getenv("NEKTAR_HUB_BRC223_UDP"), "UDP listen address for BRC-223 topic interest datagrams (e.g. :18423)")
+	fabricPubFlag := fs.String("brc223-publish", os.Getenv("NEKTAR_HUB_BRC223_PUBLISH"), "TCP listen address for LAN relay BRC-223 record publish (lan-relay mode)")
+	transportFlag := fs.String("transport", os.Getenv("NEKTAR_HUB_TRANSPORT"), "Hub transport mode (plane|lan-relay|unicast; default plane)")
 	_ = fs.Parse(args)
 
 	visited := make(map[string]bool)
@@ -119,15 +120,21 @@ func parseHubRunOpts(args []string) hubRunOpts {
 		}
 	}
 	applyHubFeeOverrides(&feeSched, visited, hubFeeOverrides{
-		wantFee:      *wantFeeFlag,
-		offerFee:     *offerFeeFlag,
-		announceFee:  *announceFeeFlag,
-		bboxFee:      *bboxFeeFlag,
 		egressFee:    *egressFeeFlag,
 		lookupPrices: *lookupPricesFlag,
 		spinePeers:   *spinePeersFlag,
 	})
 	feeSched.Normalize()
+
+	var tMode hub.TransportMode
+	switch strings.ToLower(strings.TrimSpace(*transportFlag)) {
+	case string(hub.TransportLanRelay):
+		tMode = hub.TransportLanRelay
+	case string(hub.TransportUnicast):
+		tMode = hub.TransportUnicast
+	default:
+		tMode = hub.TransportPlane
+	}
 
 	return hubRunOpts{
 		addr:           *addr,
@@ -138,33 +145,19 @@ func parseHubRunOpts(args []string) hubRunOpts {
 		seedBounties:   *seedBounties,
 		lanes:          *lanesFlag,
 		fabricUDP:      strings.TrimSpace(*fabricUDPFlag),
+		fabricPublish:  strings.TrimSpace(*fabricPubFlag),
+		transportMode:  tMode,
 		feeSched:       feeSched,
 	}
 }
 
 type hubFeeOverrides struct {
-	wantFee      uint64
-	offerFee     uint64
-	announceFee  uint64
-	bboxFee      uint64
 	egressFee    uint64
 	lookupPrices string
 	spinePeers   string
 }
 
 func applyHubFeeOverrides(feeSched *hub.FeeSchedule, visited map[string]bool, ov hubFeeOverrides) {
-	if visited["want-fee-sats"] {
-		feeSched.SubmitWantSats = ov.wantFee
-	}
-	if visited["offer-fee-sats"] {
-		feeSched.SubmitOfferSats = ov.offerFee
-	}
-	if visited["announce-fee-sats"] {
-		feeSched.SubmitAnnounceSats = ov.announceFee
-	}
-	if visited["bbox-fee-sats"] {
-		feeSched.BboxSendSats = ov.bboxFee
-	}
 	if visited["egress-sats-per-100"] {
 		feeSched.EgressSatsPer100Events = ov.egressFee
 	}
@@ -247,7 +240,6 @@ func wireStandaloneHubRuntime(ctx context.Context, node *hub.Node, rt *runtimeBu
 	}
 	if rt.disc != nil {
 		node.SetHandleResolver(rt.disc.WellKnownHandleHandler("", node.DefaultBboxOffice()))
-		node.SetUpstreamSubmitter(rt.disc.SubmitBEEF)
 		node.SetEgressAuth(
 			func(action, aud string, cursor int64, domainsCSV string) (string, string, string, string, error) {
 				return discovery.SignEgressAuthHeaders(rt.disc.AnnounceKey(), action, aud, cursor, domainsCSV)
@@ -357,10 +349,17 @@ func cmdHubRun(args []string) error {
 		EnableBstore:         true,
 		EnableFabric:         true,
 		FabricUDPListen:      opts.fabricUDP,
+		TransportMode:        opts.transportMode,
 		DemandDrivenUpstream: isLiveNet && opts.feeSched.Role == hub.RoleLeaf,
 		Getenv:               os.Getenv,
 		Fees:                 opts.feeSched,
 		UpstreamSpines:       opts.upstreamSpines,
+	}
+	if opts.transportMode == hub.TransportLanRelay && opts.fabricPublish != "" {
+		hCfg.LanRelayConfig = &fabric.LanRelayConfig{
+			DownUDPListen: opts.fabricUDP,
+			PublishListen: opts.fabricPublish,
+		}
 	}
 	if err := attachStandaloneHubTracker(&hCfg, rt, opts.netName); err != nil {
 		return err
@@ -373,10 +372,6 @@ func cmdHubRun(args []string) error {
 
 	wireStandaloneHubRuntime(ctx, node, rt, opts.withLiquidity, opts.seedBounties)
 
-	tMode := strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_HUB_TRANSPORT")))
-	if tMode != string(hub.TransportPlane) && tMode != string(hub.TransportUnicast) && len(opts.upstreamSpines) > 0 {
-		node.StartPlaneRelay(ctx, opts.upstreamSpines)
-	}
 	stopCatchup := startHubCatchup(ctx, node)
 	defer stopCatchup()
 

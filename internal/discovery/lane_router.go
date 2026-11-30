@@ -8,16 +8,22 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/lightwebinc/bcommon/resolve"
 )
 
 type hubTopicCacheEntry struct {
-	topics    map[string]bool
-	fetchedAt time.Time
+	topics        map[string]bool
+	etag          string
+	udpAddr       string
+	publishAddr   string
+	transportMode string
+	fetchedAt     time.Time
 }
 
-// hubLaneRouter caches each Hub's mounted topics (from GET /health) with a 60s TTL
-// so BuildAndSubmitMarketAd routes WantAd/OfferAd strictly to the Hub(s) owning those topic lanes
-// instead of broadcasting redundantly to every sharded Hub.
+// hubLaneRouter caches each Hub's mounted topics (via BRC-22 GET /listTopicManagers with ETag)
+// and BRC-180 /manifest.json metadata (including metanet.brc223 udpAddr/publishAddr) so clients
+// route submissions and discover multicast fabric endpoints without polling /v1/health (RFC-004 Phase 2).
 type hubLaneRouter struct {
 	mu      sync.RWMutex
 	entries map[string]hubTopicCacheEntry
@@ -45,19 +51,21 @@ func (r *hubLaneRouter) SetHostTopics(hostURL string, topics []string) {
 		}
 	}
 	r.mu.Lock()
-	r.entries[hu] = hubTopicCacheEntry{topics: m, fetchedAt: time.Now()}
+	ent := r.entries[hu]
+	ent.topics = m
+	ent.fetchedAt = time.Now()
+	r.entries[hu] = ent
 	r.mu.Unlock()
 }
 
 // FilterHostsForTopics returns only the hosts from hosts that mount at least one topic in topics.
-// If any host has no cached topic map yet, it fetches /health once (bounded 500ms); if no host matches
-// (e.g. legacy Hub not reporting mountedTopics), it falls back safely to all hosts.
+// Topics are discovered from BRC-22 GET /listTopicManagers (ETag-cached) and BRC-180 /manifest.json.
 func (r *hubLaneRouter) FilterHostsForTopics(ctx context.Context, client *http.Client, hosts []string, topics []string) []string {
 	if r == nil || len(hosts) <= 1 || len(topics) == 0 {
 		return hosts
 	}
 	now := time.Now()
-	const ttl = 60 * time.Second
+	const ttl = 5 * time.Minute
 
 	var matched []string
 	var unknown []string
@@ -66,19 +74,7 @@ func (r *hubLaneRouter) FilterHostsForTopics(ctx context.Context, client *http.C
 		if hu == "" {
 			continue
 		}
-		r.mu.RLock()
-		ent, ok := r.entries[hu]
-		r.mu.RUnlock()
-		if !ok || now.Sub(ent.fetchedAt) > ttl {
-			fetched := r.fetchHostTopics(ctx, client, hu)
-			if fetched != nil {
-				r.mu.Lock()
-				r.entries[hu] = hubTopicCacheEntry{topics: fetched, fetchedAt: time.Now()}
-				r.mu.Unlock()
-				ent = hubTopicCacheEntry{topics: fetched, fetchedAt: now}
-				ok = true
-			}
-		}
+		ent, ok := r.ensureEntry(ctx, client, hu, now, ttl)
 		if !ok || len(ent.topics) == 0 {
 			unknown = append(unknown, rawHost)
 			continue
@@ -100,53 +96,187 @@ func (r *hubLaneRouter) FilterHostsForTopics(ctx context.Context, client *http.C
 	return hosts
 }
 
-func (r *hubLaneRouter) fetchHostTopics(ctx context.Context, client *http.Client, hostURL string) map[string]bool {
-	if client == nil {
-		return nil
+// DiscoverFabricEndpoints inspects each Hub's BRC-180 /manifest.json (cached) and returns all
+// advertised BRC-223 UDP multicast/interest-relay addresses and publish ingress addresses.
+func (r *hubLaneRouter) DiscoverFabricEndpoints(ctx context.Context, client *http.Client, hosts []string) (udpAddrs []string, publishAddrs []string) {
+	if r == nil || len(hosts) == 0 {
+		return nil, nil
 	}
-	base := strings.TrimRight(hostURL, "/")
-	for _, path := range []string{"/v1/health", "/health"} {
-		fCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		req, err := http.NewRequestWithContext(fCtx, http.MethodGet, base+path, nil)
-		if err != nil {
-			cancel()
+	now := time.Now()
+	const ttl = 5 * time.Minute
+	seenUDP := make(map[string]bool)
+	seenPub := make(map[string]bool)
+	for _, rawHost := range hosts {
+		hu := normalizeHostURL(rawHost)
+		if hu == "" {
 			continue
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			cancel()
+		ent, ok := r.ensureEntry(ctx, client, hu, now, ttl)
+		if !ok {
 			continue
 		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			cancel()
-			continue
+		if ent.udpAddr != "" && !seenUDP[ent.udpAddr] {
+			seenUDP[ent.udpAddr] = true
+			udpAddrs = append(udpAddrs, ent.udpAddr)
 		}
-		var payload struct {
-			Topics        []string `json:"topics"`
-			MountedTopics []string `json:"mountedTopics"`
+		if ent.publishAddr != "" && !seenPub[ent.publishAddr] {
+			seenPub[ent.publishAddr] = true
+			publishAddrs = append(publishAddrs, ent.publishAddr)
 		}
-		decErr := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&payload)
-		resp.Body.Close()
-		cancel()
-		if decErr != nil {
-			continue
+	}
+	return udpAddrs, publishAddrs
+}
+
+func (r *hubLaneRouter) ensureEntry(ctx context.Context, client *http.Client, hu string, now time.Time, ttl time.Duration) (hubTopicCacheEntry, bool) {
+	r.mu.RLock()
+	ent, ok := r.entries[hu]
+	r.mu.RUnlock()
+	if ok && now.Sub(ent.fetchedAt) <= ttl {
+		return ent, true
+	}
+	updated, fetched := r.fetchHostMetadata(ctx, client, hu, ent)
+	if !fetched {
+		return ent, ok
+	}
+	updated.fetchedAt = time.Now()
+	r.mu.Lock()
+	r.entries[hu] = updated
+	r.mu.Unlock()
+	return updated, true
+}
+
+func (r *hubLaneRouter) fetchHostMetadata(ctx context.Context, client *http.Client, hostURL string, prev hubTopicCacheEntry) (hubTopicCacheEntry, bool) {
+	if client == nil {
+		return prev, false
+	}
+	out := prev
+	gotAny := false
+
+	if topics, etag, ok := fetchTopicManagersETag(ctx, client, hostURL, prev.etag); ok {
+		gotAny = true
+		if topics != nil {
+			out.topics = topics
 		}
-		all := make([]string, 0, len(payload.Topics)+len(payload.MountedTopics))
-		all = append(all, payload.Topics...)
-		all = append(all, payload.MountedTopics...)
-		if len(all) == 0 {
-			continue
+		if etag != "" {
+			out.etag = etag
 		}
-		m := make(map[string]bool, len(all))
-		for _, t := range all {
-			if t = strings.TrimSpace(t); t != "" {
-				m[t] = true
+	}
+	if mfTopics, udpAddr, pubAddr, tMode, ok := fetchManifestCapabilities(ctx, client, hostURL); ok {
+		gotAny = true
+		if len(out.topics) == 0 && len(mfTopics) > 0 {
+			out.topics = mfTopics
+		}
+		if udpAddr != "" {
+			out.udpAddr = udpAddr
+		}
+		if pubAddr != "" {
+			out.publishAddr = pubAddr
+		}
+		if tMode != "" {
+			out.transportMode = tMode
+		}
+	}
+	return out, gotAny
+}
+
+func fetchTopicManagersETag(ctx context.Context, client *http.Client, hostURL, prevETag string) (map[string]bool, string, bool) {
+	fCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fCtx, http.MethodGet, strings.TrimRight(hostURL, "/")+"/listTopicManagers", nil)
+	if err != nil {
+		return nil, "", false
+	}
+	if prevETag != "" {
+		req.Header.Set("If-None-Match", prevETag)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, prevETag, true
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", false
+	}
+	var raw map[string]any
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 512<<10)).Decode(&raw); err != nil {
+		return nil, "", false
+	}
+	if len(raw) == 0 {
+		return nil, resp.Header.Get("ETag"), false
+	}
+	topics := make(map[string]bool, len(raw))
+	for k := range raw {
+		if t := strings.TrimSpace(k); t != "" {
+			topics[t] = true
+		}
+	}
+	return topics, resp.Header.Get("ETag"), len(topics) > 0
+}
+
+func fetchManifestCapabilities(ctx context.Context, client *http.Client, hostURL string) (topics map[string]bool, udpAddr, publishAddr, transportMode string, ok bool) {
+	fCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(fCtx, http.MethodGet, strings.TrimRight(hostURL, "/")+"/manifest.json", nil)
+	if err != nil {
+		return nil, "", "", "", false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", "", "", false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, "", "", "", false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return nil, "", "", "", false
+	}
+	if mf, pErr := resolve.ParseManifest(body); pErr == nil && mf != nil && len(mf.Overlays) > 0 {
+		topics = make(map[string]bool, len(mf.Overlays))
+		for k := range mf.Overlays {
+			if strings.HasPrefix(k, "tm_") {
+				topics[k] = true
 			}
 		}
-		if len(m) > 0 {
-			return m
+		ok = true
+	}
+	var ext struct {
+		Metanet struct {
+			BRC223 *struct {
+				UDPAddr     string `json:"udpAddr"`
+				PublishAddr string `json:"publishAddr"`
+			} `json:"brc223"`
+			Nektar *struct {
+				TransportMode string `json:"transportMode"`
+			} `json:"nektar"`
+		} `json:"metanet"`
+	}
+	if json.Unmarshal(body, &ext) == nil {
+		if ext.Metanet.BRC223 != nil {
+			udpAddr = strings.TrimSpace(ext.Metanet.BRC223.UDPAddr)
+			publishAddr = strings.TrimSpace(ext.Metanet.BRC223.PublishAddr)
+			if udpAddr != "" || publishAddr != "" {
+				ok = true
+			}
+		}
+		if ext.Metanet.Nektar != nil {
+			transportMode = strings.TrimSpace(ext.Metanet.Nektar.TransportMode)
 		}
 	}
-	return nil
+	return topics, udpAddr, publishAddr, transportMode, ok
+}
+
+// DiscoverFabricAddrs returns BRC-223 UDP and publish addresses advertised in active Hubs' BRC-180 /manifest.json.
+func (s *Service) DiscoverFabricAddrs(ctx context.Context, hosts []string) (udpAddrs []string, publishAddrs []string) {
+	if s == nil || s.laneRouter == nil {
+		return nil, nil
+	}
+	if len(hosts) == 0 {
+		hosts = s.ActiveHosts()
+	}
+	return s.laneRouter.DiscoverFabricEndpoints(ctx, s.httpClient, hosts)
 }

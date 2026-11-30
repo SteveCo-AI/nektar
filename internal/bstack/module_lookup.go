@@ -3,18 +3,22 @@ package bstack
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/overlay"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/module"
+	"github.com/lightwebinc/bcommon/replay"
 
 	"github.com/kryptokrates/nektar/internal/nmu"
 )
@@ -699,4 +703,92 @@ func (s *MarketLookupService) GetMetaData() *overlay.MetaData {
 		Description: "Nektar v0.1 market lookup service",
 		Version:     "0.1.0",
 	}
+}
+
+var _ module.Replayer = (*MarketLookupService)(nil)
+
+// Replay implements lightwebinc/bcommon/module.Replayer using bcommon/replay.Run so offline
+// or newly booted Hubs converge via bounded BRC-24 /lookup walks (RFC-004 Phase 4).
+func (s *MarketLookupService) Replay(ctx context.Context, req *module.ReplayRequest) (*module.ReplayAnswer, error) {
+	if req == nil || req.Ask == nil {
+		return &module.ReplayAnswer{Done: true}, nil
+	}
+	return replay.Run(ctx, req, replay.Phase{
+		Name: "nektar_market",
+		Items: func(_ context.Context, _ *replay.Walk) ([]string, error) {
+			return []string{"all"}, nil
+		},
+		Do: func(ctx context.Context, w *replay.Walk, _ string, page *string) (bool, error) {
+			var sinceSeq int64
+			if page != nil && *page != "" {
+				sinceSeq, _ = strconv.ParseInt(*page, 10, 64)
+			}
+			qBytes, err := json.Marshal(MarketQuery{SinceSeq: sinceSeq, Limit: 200})
+			if err != nil {
+				return false, err
+			}
+			ans, err := req.Ask(ctx, &lookup.LookupQuestion{
+				Service: LookupService,
+				Query:   qBytes,
+			})
+			if err != nil {
+				return false, err
+			}
+			if ans == nil {
+				return true, nil
+			}
+			var events []MarketEvent
+			switch v := ans.Result.(type) {
+			case []MarketEvent:
+				events = v
+			default:
+				if raw, mErr := json.Marshal(ans.Result); mErr == nil {
+					_ = json.Unmarshal(raw, &events)
+				}
+			}
+			if len(events) == 0 {
+				return true, nil
+			}
+			var maxSeq int64
+			for _, ev := range events {
+				if ev.Seq > maxSeq {
+					maxSeq = ev.Seq
+				}
+				if len(ev.BEEF) == 0 || ev.TxID == "" {
+					continue
+				}
+				txid, hErr := chainhash.NewHashFromHex(ev.TxID)
+				if hErr != nil || txid == nil {
+					continue
+				}
+				wanted, wErr := w.Wanted(ctx, *txid)
+				if wErr != nil {
+					return false, wErr
+				}
+				if !wanted {
+					continue
+				}
+				if eErr := w.Emit(module.ReplayObject{
+					Txid: *txid,
+					BEEF: ev.BEEF,
+					Kind: string(ev.Payload.Kind),
+				}); eErr != nil {
+					if errors.Is(eErr, replay.ErrBudget) {
+						if page != nil && maxSeq > sinceSeq {
+							*page = strconv.FormatInt(maxSeq, 10)
+						}
+						return false, nil
+					}
+					return false, eErr
+				}
+			}
+			if len(events) < 200 || maxSeq <= sinceSeq {
+				return true, nil
+			}
+			if page != nil {
+				*page = strconv.FormatInt(maxSeq, 10)
+			}
+			return false, nil
+		},
+	})
 }

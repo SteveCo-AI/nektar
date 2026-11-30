@@ -8,9 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -196,117 +194,50 @@ func TestHubSQLiteRestartFederationBboxAndBounties(t *testing.T) {
 		t.Fatal("expected SQLite-persisted want to replay over /events?cursor=0 after hub restart")
 	}
 
-	// Start Hub 2 on the 1BSV BRC-149 Object Plane Relay from Hub 1 and verify it pulls persist-want-1 automatically!
-	node2, err := NewNode(Config{Network: "memory"})
+	// Verify Hub 2 catches up persist-want-1 from Hub 1 via standard BRC-24 /lookup (no legacy /plane/stream relay!).
+	node2, err := NewNode(Config{Network: "memory", EnableBbox: true})
 	if err != nil {
 		t.Fatalf("NewNode 2: %v", err)
 	}
 	defer node2.Close()
-	fedCtx := t.Context()
-	node2.StartPlaneRelay(fedCtx, []string{ts1.URL})
-
-	deadline := time.Now().Add(4 * time.Second)
-	federated := false
-	for time.Now().Before(deadline) {
-		evs, _ := node2.Store().EventsSince(0, nil, 10)
-		if len(evs) > 0 {
-			federated = true
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !federated {
-		t.Fatal("expected Hub 2 to federate persist-want-1 from Hub 1")
+	res, err := node2.CatchUpFromPeer(context.Background(), ts1.URL, 10)
+	if err != nil || res.Admitted == 0 {
+		t.Fatalf("expected Hub 2 CatchUpFromPeer to admit persist-want-1, got res=%+v err=%v", res, err)
 	}
 
-	// Verify NAT bbox relay (/bbox/send & /bbox/inbox) enforces ECDSA signatures!
-	senderKey, _ := ec.NewPrivateKey()
-	recipientKey, _ := ec.NewPrivateKey()
-	senderPub := hex.EncodeToString(senderKey.PubKey().Compressed())
-	recipientPub := hex.EncodeToString(recipientKey.PubKey().Compressed())
-
-	unsignedPayload, _ := json.Marshal(BboxMessage{
-		Office:       "default",
-		RecipientPub: recipientPub,
-		SenderPub:    senderPub,
-		DealID:       "deal-nat-unsigned",
-		Kind:         "purchase_beef",
-		Body:         json.RawMessage(`{"ok":true}`),
-	})
-	if unResp, err := http.Post(ts1.URL+"/bbox/send", "application/json", bytes.NewReader(unsignedPayload)); err != nil || unResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected HTTP 401 for unsigned /bbox/send, got err=%v resp=%+v", err, unResp)
+	// Verify legacy custom /bbox/send and /bbox/inbox are deleted (404), while native Lightweb
+	// tm_bbox_<office> and ls_bbox are mounted when EnableBbox is enabled.
+	if r404, err := http.Post(ts1.URL+"/bbox/send", "application/json", strings.NewReader(`{}`)); err != nil || r404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected HTTP 404 for deleted /bbox/send, got err=%v resp=%+v", err, r404)
 	} else {
-		unResp.Body.Close()
+		r404.Body.Close()
 	}
-
-	u1, _ := url.Parse(ts1.URL)
-	hubAud := strings.ToLower(u1.Host)
-
-	signedMsg := BboxMessage{
-		Office:       "default",
-		RecipientPub: recipientPub,
-		SenderPub:    senderPub,
-		DealID:       "deal-nat-1",
-		Kind:         "purchase_beef",
-		TS:           time.Now().Unix(),
-		Nonce:        "nonce-send-1",
-		Aud:          hubAud,
-		Body:         json.RawMessage(`{"ok":true}`),
-	}
-	bboxSig, err := bstack.SignArtifact(senderKey, signedMsg.Signable())
-	if err != nil {
-		t.Fatalf("SignArtifact bbox send: %v", err)
-	}
-	signedMsg.Sig = bboxSig
-	bboxPayload, _ := json.Marshal(signedMsg)
-	bResp, err := http.Post(ts1.URL+"/bbox/send", "application/json", bytes.NewReader(bboxPayload))
-	if err != nil || bResp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /bbox/send failed: err=%v resp=%+v", err, bResp)
-	}
-	bResp.Body.Close()
-
-	// Replaying the exact same signed /bbox/send nonce must return 409!
-	if repResp, err := http.Post(ts1.URL+"/bbox/send", "application/json", bytes.NewReader(bboxPayload)); err != nil || repResp.StatusCode != http.StatusConflict {
-		t.Fatalf("expected HTTP 409 for replayed /bbox/send nonce, got err=%v resp=%+v", err, repResp)
+	if r404, err := http.Get(ts1.URL + "/bbox/inbox?pub=02deadbeef"); err != nil || r404.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected HTTP 404 for deleted /bbox/inbox, got err=%v resp=%+v", err, r404)
 	} else {
-		repResp.Body.Close()
+		r404.Body.Close()
 	}
-
-	// Unsigned /bbox/inbox must return 401!
-	if unInResp, err := http.Get(ts1.URL + "/bbox/inbox?pub=" + recipientPub + "&since=0"); err != nil || unInResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected HTTP 401 for unsigned /bbox/inbox, got err=%v resp=%+v", err, unInResp)
-	} else {
-		unInResp.Body.Close()
+	ts2 := httptest.NewServer(node2.Handler())
+	defer ts2.Close()
+	tmResp, err := http.Get(ts2.URL + "/listTopicManagers")
+	if err != nil || tmResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /listTopicManagers: err=%v resp=%+v", err, tmResp)
 	}
-
-	tsNow := time.Now().Unix()
-	inNonce := "nonce-inbox-1"
-	inSig, err := bstack.SignArtifact(recipientKey, bstack.BboxInboxAuth{
-		Pub:   recipientPub,
-		TS:    tsNow,
-		Nonce: inNonce,
-		Aud:   hubAud,
-		Since: 0,
-	})
-	if err != nil {
-		t.Fatalf("SignArtifact bbox inbox: %v", err)
+	var tms map[string]any
+	_ = json.NewDecoder(tmResp.Body).Decode(&tms)
+	tmResp.Body.Close()
+	if _, ok := tms["tm_bbox_"+node2.DefaultBboxOffice()]; !ok {
+		t.Fatalf("expected native tm_bbox_%s in /listTopicManagers, got %v", node2.DefaultBboxOffice(), tms)
 	}
-	inReq, _ := http.NewRequest(http.MethodGet, ts1.URL+"/bbox/inbox?pub="+recipientPub+"&since=0", nil)
-	inReq.Header.Set("X-Nektar-Pub", recipientPub)
-	inReq.Header.Set("X-Nektar-Ts", strconv.FormatInt(tsNow, 10))
-	inReq.Header.Set("X-Nektar-Nonce", inNonce)
-	inReq.Header.Set("X-Nektar-Sig", inSig)
-	inResp, err := http.DefaultClient.Do(inReq)
-	if err != nil || inResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /bbox/inbox failed: err=%v resp=%+v", err, inResp)
+	lsResp, err := http.Get(ts2.URL + "/listLookupServiceProviders")
+	if err != nil || lsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /listLookupServiceProviders: err=%v resp=%+v", err, lsResp)
 	}
-	var inbox struct {
-		Messages []BboxMessage `json:"messages"`
-	}
-	_ = json.NewDecoder(inResp.Body).Decode(&inbox)
-	inResp.Body.Close()
-	if len(inbox.Messages) != 1 || inbox.Messages[0].DealID != "deal-nat-1" {
-		t.Fatalf("expected 1 bbox message, got %+v", inbox.Messages)
+	var lss map[string]any
+	_ = json.NewDecoder(lsResp.Body).Decode(&lss)
+	lsResp.Body.Close()
+	if _, ok := lss["ls_bbox"]; !ok {
+		t.Fatalf("expected native ls_bbox in /listLookupServiceProviders, got %v", lss)
 	}
 
 	// Verify bounty registration, payout handler, and duplicate-HDP rejection (HTTP 409) including mixed-case hex!

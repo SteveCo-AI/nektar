@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
+	"github.com/kryptokrates/nektar/internal/fabric"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/reasoning"
@@ -55,13 +58,57 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 		leafURLs[i] = leaves[i].ts.URL + "/hub"
 	}
 
-	// Wire pure 1BSV Spine-and-Leaf BRC-149 Object Plane across all 5 Leaf Hubs (ZERO gossip!):
-	//   - Each Leaf forwards local admissions UP once to Spine (POST /submit)
-	//   - Each Leaf receives Spine's numbered BRC-149 Object Plane stream DOWN (/plane/stream + /plane/nack)
+	// Wire pure 1BSV Spine-and-Leaf BRC-223 + BRC-149 Object Plane across all 5 Leaf Hubs (ZERO gossip!):
+	//   - Spine subscribes to all 5 Leaf FabricServers on fedTopics (BRC-223 upstream ingest)
+	//   - Each Leaf subscribes DOWN via BRC-223 + BRC-149 fabric.Subscriber to Spine's HubInterestServer
+	fedTopics := []string{
+		bstack.LaneOf("memory", bstack.DirDomain),
+		bstack.LaneOf("memory", "travel"),
+		bstack.DomainTopic("memory", "travel"),
+		bstack.LaneOf("memory", "prosumer"),
+		bstack.DomainTopic("memory", "prosumer"),
+		"tm_bbox_" + bstack.NormalizeBboxOffice("nektar"),
+	}
+	leafAddrs := make([]netip.AddrPort, 5)
 	for i := range 5 {
-		leaves[i].hubNode.SetUpstreamSpines([]string{spineURL})
-		leaves[i].hubNode.SetUpstreamSubmitter(leaves[i].disc.SubmitBEEF)
-		leaves[i].hubNode.StartPlaneRelay(ctx, []string{spineURL})
+		leafAddrs[i] = leaves[i].hubNode.FabricServer().UDPAddr()
+	}
+	spineSub, spErr := fabric.StartSubscriber(ctx, fabric.SubscriberConfig{
+		Label:     "cross-hub-spine-up",
+		Upstreams: leafAddrs,
+		OnObject: func(octx context.Context, ev fabric.DeliveryEvent) {
+			topics := ev.Topics
+			if len(topics) == 0 && ev.Topic != "" {
+				topics = []string{ev.Topic}
+			}
+			_, _ = spine.hubNode.Submit(octx, ev.BEEF, topics)
+		},
+	})
+	if spErr != nil {
+		t.Fatalf("spine StartSubscriber: %v", spErr)
+	}
+	t.Cleanup(func() { _ = spineSub.Close() })
+	spineSub.SetTopics(fedTopics)
+
+	for i := range 5 {
+		leaf := leaves[i]
+		leaf.hubNode.SetUpstreamSpines([]string{spineURL})
+		sub, sErr := fabric.StartSubscriber(ctx, fabric.SubscriberConfig{
+			Label:     fmt.Sprintf("cross-hub-leaf-%d", i+1),
+			Upstreams: []netip.AddrPort{spine.hubNode.FabricServer().UDPAddr()},
+			OnObject: func(octx context.Context, ev fabric.DeliveryEvent) {
+				topics := ev.Topics
+				if len(topics) == 0 && ev.Topic != "" {
+					topics = []string{ev.Topic}
+				}
+				_, _ = leaf.hubNode.Submit(octx, ev.BEEF, topics)
+			},
+		})
+		if sErr != nil {
+			t.Fatalf("leaf %d StartSubscriber: %v", i+1, sErr)
+		}
+		t.Cleanup(func() { _ = sub.Close() })
+		sub.SetTopics(fedTopics)
 	}
 
 	// 2. Spawn 5 Agents — each docked on a DIFFERENT Leaf Hub!

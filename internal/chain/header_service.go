@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/lightwebinc/bcommon/headers"
+	obchainclient "github.com/lightwebinc/overlay-bridge/headers/chainclient"
 )
 
 // SovereignHeaderJSON is the wire JSON returned by /v1/tip, /v1/root/{height}, and /v1/header/{id}.
@@ -181,24 +182,17 @@ func NewHeaderAnchorClient(baseURL string, cli *http.Client) *HeaderAnchorClient
 	}
 }
 
+// ChainClient returns Lightweb's stock overlay-bridge/headers/chainclient.Client pointed at this
+// header store's base URL (RFC-004 Phase 4).
+func (c *HeaderAnchorClient) ChainClient() *obchainclient.Client {
+	return &obchainclient.Client{
+		Base: c.BaseURL,
+		HTTP: c.Client,
+	}
+}
+
 func (c *HeaderAnchorClient) CurrentHeight(ctx context.Context) (uint32, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/v1/tip", nil)
-	if err != nil {
-		return 0, err
-	}
-	resp, err := c.Client.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("header anchor %s/v1/tip: HTTP %d", c.BaseURL, resp.StatusCode)
-	}
-	var out SovereignHeaderJSON
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
-		return 0, err
-	}
-	return out.Height, nil
+	return c.ChainClient().CurrentHeight(ctx)
 }
 
 func (c *HeaderAnchorClient) HeaderAt(ctx context.Context, height uint32) (*headers.Header, error) {

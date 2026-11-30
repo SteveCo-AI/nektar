@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/lightwebinc/teranode-bridge/registry"
+
 	"github.com/kryptokrates/nektar/internal/bstack"
 )
 
@@ -25,8 +27,8 @@ type CatchUpResult struct {
 }
 
 // CatchUpFromPeer runs a bounded, cursor-resumable BRC-24 POST /lookup catch-up walk against
-// an explicit sibling peer Hub (NEKTAR_CATCHUP_PEERS). Used on startup or after a gap exceeding
-// the plane's NACK repair window so offline Hubs converge cleanly before riding the live stream.
+// an explicit sibling peer Hub (NEKTAR_CATCHUP_PEERS). Used on startup or after an outage
+// so offline Hubs converge cleanly via bcommon/replay-style lookup pagination.
 func (n *Node) CatchUpFromPeer(ctx context.Context, peerURL string, maxPages int) (CatchUpResult, error) {
 	peer := strings.TrimRight(strings.TrimSpace(peerURL), "/")
 	res := CatchUpResult{Peer: peer}
@@ -110,7 +112,7 @@ func (n *Node) admitCatchUpEvents(ctx context.Context, peer string, events []bst
 		if ev.Seq > maxSeq {
 			maxSeq = ev.Seq
 		}
-		if len(ev.BEEF) == 0 || ev.Topic == "" || n.loopGuard.Seen(ev.BEEF, ev.Topic) {
+		if len(ev.BEEF) == 0 || ev.Topic == "" || n.guard.Seen(ev.BEEF, ev.Topic) {
 			res.Skipped++
 			continue
 		}
@@ -121,7 +123,7 @@ func (n *Node) admitCatchUpEvents(ctx context.Context, peer string, events []bst
 		}
 		if errors.Is(sErr, ErrHubRefused) {
 			n.poisonSkipped.Add(1)
-			n.loopGuard.MarkIfUnseen(ev.BEEF, ev.Topic)
+			n.guard.MarkIfUnseen(ev.BEEF, ev.Topic, registry.Delivered)
 			res.Skipped++
 			continue
 		}

@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -73,60 +72,32 @@ func TestHandleSyncDomainFilterPaginatesPast200NonMatchingRows(t *testing.T) {
 	}
 }
 
-func TestHandlePlaneStreamPaginatesPast500Frames(t *testing.T) {
+func TestDeletedLegacyEndpointsReturn404(t *testing.T) {
 	node, err := NewNode(Config{Network: "regtest"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer node.Close()
 
-	exp := time.Now().Add(time.Hour).UnixMilli()
-	topic := bstack.LaneOf("regtest", "ops")
-	const total = 520
-	for i := 1; i <= total; i++ {
-		if _, _, err := node.store.AppendEvent(StoredEvent{
-			Outpoint: fmt.Sprintf("cc%062d.0", i),
-			Topic:    topic,
-			TxID:     fmt.Sprintf("cc%062d", i),
-			Vout:     0,
-			Kind:     bstack.KindWant,
-			Pub:      "02" + fmt.Sprintf("%064d", i),
-			Domains:  []string{"ops"},
-			Payload:  bstack.MarketPayload{Kind: bstack.KindWant, Body: json.RawMessage(`{}`)},
-			BEEF:     []byte{0xde, 0xad, byte(i >> 8), byte(i)},
-			Exp:      exp,
-		}); err != nil {
-			t.Fatalf("AppendEvent %d: %v", i, err)
+	deleted := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/plane/stream?from=0"},
+		{http.MethodGet, "/plane/nack?from=0&to=10"},
+		{http.MethodPost, "/plane/publish"},
+		{http.MethodPost, "/bbox/send"},
+		{http.MethodGet, "/bbox/inbox?pub=02deadbeef"},
+		{http.MethodPost, "/requestForeignGASPNode"},
+	}
+	for _, tc := range deleted {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		node.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 for deleted RFC-004 route %s %s, got %d", tc.method, tc.path, rec.Code)
 		}
 	}
-
-	srv := httptest.NewServer(node.Handler())
-	defer srv.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/plane/stream?from=0", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatalf("GET /plane/stream: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200, got %d", resp.StatusCode)
-	}
-	for wantSeq := uint64(1); wantSeq <= total; wantSeq++ {
-		f, dErr := DecodePlaneFrame(resp.Body, MaxPlaneObjectLen)
-		if dErr != nil {
-			t.Fatalf("DecodePlaneFrame seq=%d failed: %v", wantSeq, dErr)
-		}
-		if f.FlowSeq != wantSeq {
-			t.Fatalf("expected FlowSeq=%d, got %d", wantSeq, f.FlowSeq)
-		}
-	}
-	cancel()
 }
 
 func TestAllowPubRateHardCapAndPrefixRejectsPipe(t *testing.T) {

@@ -110,27 +110,23 @@ func (n *Node) broadcastEvent(ev bstack.MarketEvent, domains []string) {
 	n.mu.RUnlock()
 }
 
+// broadcastBboxWake notifies SSE subscribers matching recipientPub (plus anonymous watchers)
+// when a native Lightweb tm_bbox_<office> carrier is admitted so agents drain via bbox/reader.Client with zero polling.
 func (n *Node) broadcastBboxWake(recipientPub string) {
-	pub := strings.ToLower(strings.TrimSpace(recipientPub))
-	if pub == "" {
+	pubKey := strings.ToLower(strings.TrimSpace(recipientPub))
+	if pubKey == "" {
 		return
 	}
-	wakeEv := bstack.MarketEvent{Seq: -1, Topic: "bbox:" + pub}
+	ev := bstack.MarketEvent{Topic: "bbox_wake", BuyerPub: pubKey}
 	n.mu.RLock()
-	if set := n.subsByPub[pub]; len(set) > 0 {
+	if set := n.subsByPub[pubKey]; len(set) > 0 {
 		for sub := range set {
-			select {
-			case sub.ch <- wakeEv:
-			default:
-			}
+			sub.trySend(ev)
 		}
 	}
 	if anonSet := n.subsByPub[""]; len(anonSet) > 0 {
 		for sub := range anonSet {
-			select {
-			case sub.ch <- wakeEv:
-			default:
-			}
+			sub.trySend(ev)
 		}
 	}
 	n.mu.RUnlock()
@@ -453,13 +449,10 @@ func (s *sseSession) replayBacklog(cursor int64) bool {
 }
 
 func (s *sseSession) writeLiveEvent(ev bstack.MarketEvent, chLen int, backlogWatermark int64) bool {
-	if ev.Seq == -1 && strings.HasPrefix(ev.Topic, "bbox:") {
-		recPub := strings.TrimPrefix(ev.Topic, "bbox:")
-		if s.subPub == "" || strings.EqualFold(s.subPub, recPub) {
-			wData, _ := json.Marshal(map[string]string{"pub": recPub})
-			_, _ = fmt.Fprintf(s.w, "event: bbox_wake\ndata: %s\n\n", wData)
-			s.flusher.Flush()
-		}
+	if ev.Topic == "bbox_wake" {
+		b, _ := json.Marshal(map[string]string{"pub": ev.BuyerPub})
+		_, _ = fmt.Fprintf(s.w, "event: bbox_wake\ndata: %s\n\n", b)
+		s.flusher.Flush()
 		return true
 	}
 	// Deduplicate strictly against backlogWatermark (NOT live lastSent!) so concurrent

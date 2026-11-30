@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,7 +9,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -91,15 +89,104 @@ func writeJSONWithETag(w http.ResponseWriter, r *http.Request, v any) {
 }
 
 // handleListTopicManagers implements the standard BRC-22 engine metadata route consumed by
-// lightwebinc/overlay-bridge (`-topics-from engine`), including ETag / 304 Not Modified support.
+// lightwebinc/overlay-bridge (`-topics-from engine`), including ETag / 304 Not Modified support
+// and active TTL-leased dynamic topics registered via loopback `POST /admin/topics`.
 func (n *Node) handleListTopicManagers(w http.ResponseWriter, r *http.Request) {
-	n.mu.RLock()
+	now := time.Now()
+	n.mu.Lock()
 	out := make(map[string]map[string]any, len(n.topics))
 	for name, tm := range n.topics {
 		out[name] = formatOverlayMeta(name, "Nektar v0.1 overlay topic manager", tm.GetMetaData())
 	}
-	n.mu.RUnlock()
+	for askerID, leaseMap := range n.adminTopicLeases {
+		for topic, exp := range leaseMap {
+			if now.After(exp) {
+				delete(leaseMap, topic)
+				continue
+			}
+			if _, exists := out[topic]; !exists {
+				out[topic] = formatOverlayMeta(topic, "Nektar v0.1 leased dynamic overlay topic", nil)
+			}
+		}
+		if len(leaseMap) == 0 {
+			delete(n.adminTopicLeases, askerID)
+		}
+	}
+	n.mu.Unlock()
 	writeJSONWithETag(w, r, out)
+}
+
+// handleAdminTopics implements the loopback-only `POST /admin/topics` contract expected by
+// Lightweb's `bcommon/engineask.Asker`, allowing local agents to lease dynamic topics
+// (`tm_nektar_<net>_dom_*`, `tm_nektar_<net>_ont_*`, `tm_bbox_*`, `tm_bstore_*`) with TTLs
+// so `overlay-bridge -topics-from=engine` subscribes to them on the 1BSV plane.
+func (n *Node) handleAdminTopics(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics is loopback-only"})
+		return
+	}
+	var req struct {
+		ID         string              `json:"id"`
+		TTLSeconds int64               `json:"ttl_seconds"`
+		Settings   map[string][]string `json:"settings"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	if req.ID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id is required"})
+		return
+	}
+	ttl := time.Duration(req.TTLSeconds) * time.Second
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	if ttl > 24*time.Hour {
+		ttl = 24 * time.Hour
+	}
+	exp := time.Now().Add(ttl)
+
+	var requested []string
+	seen := make(map[string]bool)
+	for _, list := range req.Settings {
+		for _, t := range list {
+			t = strings.TrimSpace(t)
+			if t == "" || seen[t] {
+				continue
+			}
+			seen[t] = true
+			requested = append(requested, t)
+		}
+	}
+	mounted := make([]string, 0, len(requested))
+	for _, t := range requested {
+		if _, ok := n.resolveTopicManager(t); ok {
+			mounted = append(mounted, t)
+		}
+	}
+	n.mu.Lock()
+	if n.adminTopicLeases == nil {
+		n.adminTopicLeases = make(map[string]map[string]time.Time)
+	}
+	if len(mounted) == 0 {
+		delete(n.adminTopicLeases, req.ID)
+	} else {
+		lease := make(map[string]time.Time, len(mounted))
+		for _, t := range mounted {
+			lease[t] = exp
+		}
+		n.adminTopicLeases[req.ID] = lease
+	}
+	n.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"id":         req.ID,
+		"topics":     requested,
+		"mounted":    mounted,
+		"expiresAt":  exp.UTC().Format(time.RFC3339),
+	})
 }
 
 // handleListLookupServiceProviders implements the standard BRC-24 engine metadata route.
@@ -126,6 +213,9 @@ func (n *Node) handleEarnings(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, sum)
 }
 
+// maxSubmitTopics matches BRC-149 / Paper 006 §4.1 (objfmt.BEEFMaxTopics = 15).
+const maxSubmitTopics = 15
+
 func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	if err != nil {
@@ -133,7 +223,7 @@ func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var topics []string
-	if hdr := r.Header.Get("X-Topics"); hdr != "" {
+	if hdr := strings.TrimSpace(r.Header.Get("X-Topics")); hdr != "" {
 		if err := json.Unmarshal([]byte(hdr), &topics); err != nil {
 			for t := range strings.SplitSeq(hdr, ",") {
 				if t = strings.TrimSpace(t); t != "" {
@@ -142,25 +232,32 @@ func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if len(topics) == 0 {
-		topics = n.Topics()
+	// Clean & deduplicate X-Topics.
+	cleanTopics := make([]string, 0, len(topics))
+	seenTopic := make(map[string]bool, len(topics))
+	for _, t := range topics {
+		t = strings.TrimSpace(t)
+		if t == "" || seenTopic[t] {
+			continue
+		}
+		seenTopic[t] = true
+		cleanTopics = append(cleanTopics, t)
 	}
-	// Valve 1 (Validate-before-charge): classify & validate market payload before asking for or claiming payment!
-	collectedTxID, ok := n.enforceSubmitFee(w, r, "hub_submit", raw, topics)
-	if !ok {
+	// RFC-004 / Paper 006 §4.1 strict BRC-149 X-Topics contract: 1..15 explicit topics required.
+	if len(cleanTopics) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "X-Topics header with 1..15 topics is required"})
+		return
+	}
+	if len(cleanTopics) > maxSubmitTopics {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "X-Topics exceeds BRC-149 maximum of 15 topics"})
 		return
 	}
 	// Paper 008 §12.1: honor explicit plane/historical submission mode so deliveries arriving
-	// from overlay-bridge or a BRC-149 relay never re-propagate.
+	// from overlay-bridge mark registry.Delivered on the bridge guard.
 	submitMode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Nektar-Submit-Mode")))
-	suppressProp := submitMode == "plane" || submitMode == "historical"
-	steak, err := n.submitInternal(r.Context(), raw, topics, suppressProp)
+	fromPlane := submitMode == "plane" || submitMode == "historical"
+	steak, err := n.submitInternal(r.Context(), raw, cleanTopics, fromPlane)
 	if err != nil {
-		if collectedTxID != "" {
-			if rErr := n.store.ReleaseFeeClaimCtx(r.Context(), collectedTxID); rErr != nil {
-				log.Printf("hub: ReleaseFeeClaim failed txid=%s: %v", collectedTxID, rErr)
-			}
-		}
 		code := hubSubmitHTTPStatus(err)
 		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
@@ -196,261 +293,6 @@ func (n *Node) handleLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, ans)
-}
-
-// BboxPlaneTopic returns the deterministic BRC-149 plane relay topic for a normalized bbox office.
-func BboxPlaneTopic(office string) string {
-	return "tm_nektar_bbox_" + bstack.NormalizeBboxOffice(office)
-}
-
-func bboxAudMatchesHubOrOffice(aud, hostHeader, office string) bool {
-	aud = strings.ToLower(strings.TrimSpace(aud))
-	if aud == "" {
-		return false
-	}
-	if strings.EqualFold(aud, "office:"+bstack.NormalizeBboxOffice(office)) {
-		return true
-	}
-	if hostHeader == "" {
-		return true
-	}
-	return strings.EqualFold(aud, strings.TrimSpace(hostHeader))
-}
-
-func (n *Node) admitRelayedBboxPlaneFrame(ctx context.Context, raw []byte) error {
-	var msg BboxMessage
-	if err := json.Unmarshal(raw, &msg); err != nil {
-		return ErrHubRefused
-	}
-	if msg.RecipientPub == "" || msg.SenderPub == "" || msg.DealID == "" || msg.Kind == "" || strings.TrimSpace(msg.Nonce) == "" || msg.Sig == "" {
-		return ErrHubRefused
-	}
-	now := time.Now().Unix()
-	if msg.TS < now-bboxSkewSeconds || msg.TS > now+bboxSkewSeconds {
-		return nil // expired frame; skip cleanly withoutpoison-stalling
-	}
-	if !strings.EqualFold(msg.Aud, "office:"+bstack.NormalizeBboxOffice(msg.Office)) {
-		return ErrHubRefused
-	}
-	if err := bstack.VerifyArtifact(msg.SenderPub, msg.Sig, msg.Signable()); err != nil {
-		return ErrHubRefused
-	}
-	if !n.claimBboxNonce("send:"+msg.SenderPub, msg.Nonce, now) {
-		return nil // idempotent duplicate
-	}
-	seq, err := n.store.SaveBboxMessageCtx(ctx, msg)
-	if err != nil {
-		return err
-	}
-	planeTopic := BboxPlaneTopic(msg.Office)
-	rawCopy := append([]byte(nil), raw...)
-	modSeq, _, aErr := n.store.AppendEventCtx(ctx, StoredEvent{
-		Outpoint:   "bbox:" + strings.ToLower(msg.SenderPub) + ":" + msg.Nonce,
-		Topic:      planeTopic,
-		Kind:       bstack.ArtifactKind("module"),
-		Pub:        msg.RecipientPub,
-		BEEF:       rawCopy,
-		Exp:        (now + 600) * 1000,
-		AdmittedAt: time.Now().UnixMilli(),
-	})
-	if aErr != nil {
-		return aErr
-	}
-	if modSeq > 0 {
-		n.broadcastPlaneFrame(PlaneFrame{
-			FlowSeq: uint64(modSeq),
-			TopicID: TopicIDOf(planeTopic),
-			Topic:   planeTopic,
-			BEEF:    rawCopy,
-		})
-	}
-	if bus := n.EventBus(); bus != nil {
-		bus.Publish("hub:bbox:"+strings.ToLower(strings.TrimSpace(msg.RecipientPub)), "bbox", seq)
-	}
-	n.broadcastBboxWake(msg.RecipientPub)
-	return nil
-}
-
-func validateBboxSendMessage(msg BboxMessage, hostHeader string, now int64) (int, string) {
-	if msg.RecipientPub == "" || msg.SenderPub == "" || msg.DealID == "" || msg.Kind == "" {
-		return http.StatusBadRequest, "recipientPub, senderPub, dealId, and kind are required"
-	}
-	if msg.TS < now-bboxSkewSeconds || msg.TS > now+bboxSkewSeconds {
-		return http.StatusUnauthorized, "expired or missing bbox ts"
-	}
-	if strings.TrimSpace(msg.Nonce) == "" {
-		return http.StatusUnauthorized, "bbox nonce required"
-	}
-	if !bboxAudMatchesHubOrOffice(msg.Aud, hostHeader, msg.Office) {
-		return http.StatusUnauthorized, "bbox aud does not match hub host"
-	}
-	if msg.Sig == "" {
-		return http.StatusUnauthorized, "bbox message signature required"
-	}
-	if err := bstack.VerifyArtifact(msg.SenderPub, msg.Sig, msg.Signable()); err != nil {
-		return http.StatusUnauthorized, "invalid bbox sender signature"
-	}
-	return 0, ""
-}
-
-func (n *Node) relayOfficeBboxToPlaneAndSpines(ctx context.Context, msg BboxMessage, now int64, alreadyRelayed bool) {
-	rawMsg, mErr := json.Marshal(msg)
-	if mErr != nil {
-		return
-	}
-	planeTopic := BboxPlaneTopic(msg.Office)
-	n.loopGuard.MarkIfUnseen(rawMsg, planeTopic)
-	modSeq, _, aErr := n.store.AppendEventCtx(ctx, StoredEvent{
-		Outpoint:   "bbox:" + strings.ToLower(msg.SenderPub) + ":" + msg.Nonce,
-		Topic:      planeTopic,
-		Kind:       bstack.ArtifactKind("module"),
-		Pub:        msg.RecipientPub,
-		BEEF:       rawMsg,
-		Exp:        (now + 600) * 1000,
-		AdmittedAt: time.Now().UnixMilli(),
-	})
-	if aErr != nil {
-		log.Printf("hub: bbox AppendEvent failed planeTopic=%s: %v", planeTopic, aErr)
-	}
-	if modSeq > 0 {
-		n.broadcastPlaneFrame(PlaneFrame{
-			FlowSeq: uint64(modSeq),
-			TopicID: TopicIDOf(planeTopic),
-			Topic:   planeTopic,
-			BEEF:    rawMsg,
-		})
-	}
-	// Leaf -> Spine free upstream push for office-bound NAT settlement envelopes.
-	if alreadyRelayed || n.propagationOff || n.fees.Role == RoleSpine {
-		return
-	}
-	n.mu.RLock()
-	spines := append([]string(nil), n.upstreamSpines...)
-	n.mu.RUnlock()
-	if len(spines) == 0 {
-		return
-	}
-	msgCopy := append([]byte(nil), rawMsg...)
-	parentCtx := context.WithoutCancel(ctx)
-	n.wg.Go(func() {
-		for _, sp := range spines {
-			uCtx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
-			uReq, rErr := http.NewRequestWithContext(uCtx, http.MethodPost, strings.TrimRight(sp, "/")+"/bbox/send", bytes.NewReader(msgCopy))
-			if rErr == nil {
-				uReq.Header.Set("Content-Type", "application/json")
-				uReq.Header.Set("X-Nektar-Bbox-Relayed", "1")
-				if uResp, dErr := n.httpClient.Do(uReq); dErr == nil && uResp != nil {
-					uResp.Body.Close()
-				}
-			}
-			cancel()
-		}
-	})
-}
-
-func (n *Node) handleBboxSend(w http.ResponseWriter, r *http.Request) {
-	var msg BboxMessage
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&msg); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	now := time.Now().Unix()
-	if code, errMsg := validateBboxSendMessage(msg, r.Host, now); code != 0 {
-		writeJSON(w, code, map[string]string{"error": errMsg})
-		return
-	}
-	// Rate-limit BEFORE claiming global bboxNonce slot or charging fee so 1 client cannot DoS Hub-wide bbox.
-	if !n.allowPubRate(msg.SenderPub) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
-		return
-	}
-	// Check replayed nonce BEFORE charging Valve 3 fee so replayed messages never consume a payment,
-	// while preserving unpaid 402 challenge retries (PostJSONWithHub402 resends the same body + nonce with X-BSV-Payment).
-	if n.hasBboxNonce("send:"+msg.SenderPub, msg.Nonce) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "replayed bbox message nonce"})
-		return
-	}
-	// Valve 3: enforce unbypassable NAT relay toll AFTER validating sender signature & replay check.
-	var collectedTxID string
-	if n.fees.BboxSendSats > 0 {
-		out := n.verifyAndCollectFee(r.Context(), ActionBboxSend, msg.Kind, n.fees.BboxSendSats, r.Header.Get("X-BSV-Payment"))
-		if out.HTTPStatus != http.StatusOK {
-			n.writeFeeOutcome(w, ActionBboxSend, n.fees.BboxSendSats, out)
-			return
-		}
-		collectedTxID = out.TxID
-	}
-	if !n.claimBboxNonce("send:"+msg.SenderPub, msg.Nonce, now) {
-		if collectedTxID != "" {
-			if rErr := n.store.ReleaseFeeClaimCtx(r.Context(), collectedTxID); rErr != nil {
-				log.Printf("hub: ReleaseFeeClaim failed txid=%s: %v", collectedTxID, rErr)
-			}
-		}
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "replayed bbox message nonce"})
-		return
-	}
-	seq, err := n.store.SaveBboxMessageCtx(r.Context(), msg)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	if strings.EqualFold(strings.TrimSpace(msg.Aud), "office:"+bstack.NormalizeBboxOffice(msg.Office)) {
-		n.relayOfficeBboxToPlaneAndSpines(r.Context(), msg, now, r.Header.Get("X-Nektar-Bbox-Relayed") != "")
-	}
-	if bus := n.EventBus(); bus != nil {
-		bus.Publish("hub:bbox:"+strings.ToLower(strings.TrimSpace(msg.RecipientPub)), "bbox", seq)
-	}
-	n.broadcastBboxWake(msg.RecipientPub)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "seq": seq})
-}
-
-func (n *Node) handleBboxInbox(w http.ResponseWriter, r *http.Request) {
-	pub := strings.TrimSpace(r.URL.Query().Get("pub"))
-	if pub == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "pub query parameter required"})
-		return
-	}
-	hdrPub := strings.TrimSpace(r.Header.Get("X-Nektar-Pub"))
-	hdrTs := strings.TrimSpace(r.Header.Get("X-Nektar-Ts"))
-	hdrNonce := strings.TrimSpace(r.Header.Get("X-Nektar-Nonce"))
-	hdrSig := strings.TrimSpace(r.Header.Get("X-Nektar-Sig"))
-	if hdrPub != pub || hdrTs == "" || hdrNonce == "" || hdrSig == "" {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "signed X-Nektar-Pub / X-Nektar-Ts / X-Nektar-Nonce / X-Nektar-Sig headers required for bbox inbox"})
-		return
-	}
-	ts, tsErr := strconv.ParseInt(hdrTs, 10, 64)
-	now := time.Now().Unix()
-	if tsErr != nil || ts < now-bboxSkewSeconds || ts > now+bboxSkewSeconds {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "expired or invalid X-Nektar-Ts"})
-		return
-	}
-	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
-	aud := strings.ToLower(strings.TrimSpace(r.Host))
-	authPayload := bstack.BboxInboxAuth{
-		Pub:   pub,
-		TS:    ts,
-		Nonce: hdrNonce,
-		Aud:   aud,
-		Since: since,
-	}
-	if err := bstack.VerifyArtifact(pub, hdrSig, authPayload); err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid bbox inbox signature"})
-		return
-	}
-	if !n.allowPubRate(pub) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
-		return
-	}
-	if !n.claimBboxNonce("inbox:"+pub, hdrNonce, now) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "replayed bbox inbox nonce"})
-		return
-	}
-	msgs, err := n.store.ListBboxMessagesCtx(r.Context(), pub, since, 200)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
 }
 
 func (n *Node) collectStandingBounties(ctx context.Context) []bstack.WantAd {

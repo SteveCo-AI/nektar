@@ -1,7 +1,6 @@
 package discovery
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lightwebinc/bcommon/hostset"
+	"github.com/lightwebinc/bcommon/knownkeys"
+	bclookup "github.com/lightwebinc/bcommon/lookup"
 	"github.com/lightwebinc/bcommon/resolve"
 	"github.com/lightwebinc/bdns/zonerec"
 	fingermod "github.com/lightwebinc/bfinger/module"
@@ -21,16 +23,20 @@ import (
 	"github.com/kryptokrates/nektar/internal/core"
 )
 
-const handlePinKVPrefix = "handle_pin:"
+const (
+	handlePinKVPrefix  = "handle_pin:"
+	knownKeysStoreKey  = "known_keys_store_v1"
+)
 
 // ErrHandleKeyChanged is returned fail-closed when a previously TOFU-pinned handle resolves
 // to a different secp256k1 identity public key without an explicit operator pin reset.
 var ErrHandleKeyChanged = errors.New("discovery: handle identity key changed against TOFU pin (refusing silent key swap)")
 
-// HandlePinRecord persists a TOFU handle -> secp256k1 identity key pin in SQLite KV.
+// HandlePinRecord persists a TOFU handle -> secp256k1 identity key pin backed by bcommon/knownkeys.
 type HandlePinRecord struct {
 	Acct           string `json:"acct"`
 	IdentityPubHex string `json:"identityPubHex"`
+	Fingerprint    string `json:"fingerprint,omitempty"`
 	Messagebox     string `json:"messagebox,omitempty"`
 	PinnedAt       int64  `json:"pinnedAt"`
 	UpdatedAt      int64  `json:"updatedAt"`
@@ -38,39 +44,88 @@ type HandlePinRecord struct {
 
 // DomainDocsBundle holds ready-to-serve Tier-2 sovereign domain files for `nektar domain-docs`.
 type DomainDocsBundle struct {
-	Domain             string          `json:"domain"`
-	Handle             string          `json:"handle"`
-	Acct               string          `json:"acct"`
-	IdentityPubHex     string          `json:"identityPubHex"`
-	HubURL             string          `json:"hubUrl"`
-	BboxOffice         string          `json:"bboxOffice"`
-	ManifestPath       string          `json:"manifestPath"`
-	ManifestJSON       json.RawMessage `json:"manifestJson"`
-	WellKnownPath      string          `json:"wellKnownPath"`
-	WellKnownJSON      json.RawMessage `json:"wellKnownJson"`
-	BdnsLookupService  string          `json:"bdnsLookupService"`
-	SetupInstructions  []string        `json:"setupInstructions"`
+	Domain            string          `json:"domain"`
+	Handle            string          `json:"handle"`
+	Acct              string          `json:"acct"`
+	IdentityPubHex    string          `json:"identityPubHex"`
+	HubURL            string          `json:"hubUrl"`
+	BboxOffice        string          `json:"bboxOffice"`
+	ManifestPath      string          `json:"manifestPath"`
+	ManifestJSON      json.RawMessage `json:"manifestJson"`
+	WellKnownPath     string          `json:"wellKnownPath"`
+	WellKnownJSON     json.RawMessage `json:"wellKnownJson"`
+	BdnsLookupService string          `json:"bdnsLookupService"`
+	SetupInstructions []string        `json:"setupInstructions"`
 }
 
-// VerifyOrPinHandle enforces TOFU handle -> pubkey pinning in SQLite KV when a DB is attached.
+func (s *Service) loadKnownKeysLocked() []knownkeys.Record {
+	if s == nil || s.mem == nil || s.mem.DB() == nil {
+		return nil
+	}
+	var raw string
+	if ok, err := s.mem.DB().GetJSON(knownKeysStoreKey, &raw); err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	recs, err := knownkeys.Parse(strings.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	return recs
+}
+
+func (s *Service) saveKnownKeysLocked(recs []knownkeys.Record) error {
+	if s == nil || s.mem == nil || s.mem.DB() == nil {
+		return nil
+	}
+	var buf strings.Builder
+	for _, r := range recs {
+		buf.WriteString(r.Line())
+		buf.WriteByte('\n')
+	}
+	return s.mem.DB().SetJSON(knownKeysStoreKey, buf.String())
+}
+
+// VerifyOrPinHandle enforces TOFU handle -> pubkey pinning via Lightweb's github.com/lightwebinc/bcommon/knownkeys.
 func (s *Service) VerifyOrPinHandle(acct, pubHex, messagebox string) error {
 	acct = strings.ToLower(strings.TrimSpace(acct))
 	pubHex = strings.ToLower(strings.TrimSpace(pubHex))
 	if acct == "" || pubHex == "" {
 		return errors.New("discovery: handle and identity pubkey required")
 	}
-	if _, _, err := core.ParseStrictCompressedPubKey(pubHex); err != nil {
+	_, pubBytes, err := core.ParseStrictCompressedPubKey(pubHex)
+	if err != nil {
 		return err
 	}
 	if s == nil || s.mem == nil || s.mem.DB() == nil {
 		return nil
 	}
+	fp := knownkeys.Fingerprint(pubBytes)
+	nowTime := time.Now().UTC()
+	now := nowTime.Unix()
 	kvKey := handlePinKVPrefix + acct
-	now := time.Now().Unix()
-	var existing HandlePinRecord
-	if ok, err := s.mem.DB().GetJSON(kvKey, &existing); err == nil && ok && existing.IdentityPubHex != "" {
-		if !strings.EqualFold(existing.IdentityPubHex, pubHex) {
-			return fmt.Errorf("%w: %s pinned to %s, got %s", ErrHandleKeyChanged, acct, existing.IdentityPubHex, pubHex)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	recs := s.loadKnownKeysLocked()
+	if active, ok := knownkeys.ActiveFor(recs, acct); ok {
+		if !strings.EqualFold(active.KeyHex, pubHex) {
+			return fmt.Errorf("%w: %s pinned to %s (fp=%s), got %s (fp=%s)", ErrHandleKeyChanged, acct, active.KeyHex, active.Fingerprint, pubHex, fp)
+		}
+		updatedRecs, pErr := knownkeys.Pin(recs, acct, pubHex, active.Seq, fp, nowTime)
+		if pErr != nil {
+			return pErr
+		}
+		if err := s.saveKnownKeysLocked(updatedRecs); err != nil {
+			return err
+		}
+		var existing HandlePinRecord
+		_, _ = s.mem.DB().GetJSON(kvKey, &existing)
+		existing.Acct = acct
+		existing.IdentityPubHex = pubHex
+		existing.Fingerprint = fp
+		if existing.PinnedAt == 0 {
+			existing.PinnedAt = active.First.Unix()
 		}
 		existing.UpdatedAt = now
 		if messagebox != "" {
@@ -78,34 +133,118 @@ func (s *Service) VerifyOrPinHandle(acct, pubHex, messagebox string) error {
 		}
 		return s.mem.DB().SetJSON(kvKey, existing)
 	}
+	// Migrate any legacy HandlePinRecord into knownkeys before pinning.
+	var existing HandlePinRecord
+	if ok, gErr := s.mem.DB().GetJSON(kvKey, &existing); gErr == nil && ok && existing.IdentityPubHex != "" {
+		if !strings.EqualFold(existing.IdentityPubHex, pubHex) {
+			return fmt.Errorf("%w: %s pinned to %s, got %s", ErrHandleKeyChanged, acct, existing.IdentityPubHex, pubHex)
+		}
+	}
+	updatedRecs, pErr := knownkeys.Pin(recs, acct, pubHex, 0, fp, nowTime)
+	if pErr != nil {
+		return pErr
+	}
+	if err := s.saveKnownKeysLocked(updatedRecs); err != nil {
+		return err
+	}
+	pinnedAt := now
+	if existing.PinnedAt > 0 {
+		pinnedAt = existing.PinnedAt
+	}
+	if messagebox == "" {
+		messagebox = existing.Messagebox
+	}
 	return s.mem.DB().SetJSON(kvKey, HandlePinRecord{
 		Acct:           acct,
 		IdentityPubHex: pubHex,
+		Fingerprint:    fp,
 		Messagebox:     messagebox,
-		PinnedAt:       now,
+		PinnedAt:       pinnedAt,
 		UpdatedAt:      now,
 	})
 }
 
-// GetHandlePin returns the persisted TOFU pin for acct if present.
+// RotateHandlePin records an operator-approved key rotation for acct using bcommon/knownkeys.Rotate.
+func (s *Service) RotateHandlePin(acct, newPubHex, messagebox string) error {
+	acct = strings.ToLower(strings.TrimSpace(acct))
+	newPubHex = strings.ToLower(strings.TrimSpace(newPubHex))
+	_, pubBytes, err := core.ParseStrictCompressedPubKey(newPubHex)
+	if err != nil {
+		return err
+	}
+	if s == nil || s.mem == nil || s.mem.DB() == nil {
+		return nil
+	}
+	fp := knownkeys.Fingerprint(pubBytes)
+	nowTime := time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	recs := s.loadKnownKeysLocked()
+	var nextSeq uint64 = 1
+	if active, ok := knownkeys.ActiveFor(recs, acct); ok {
+		nextSeq = active.Seq + 1
+	}
+	updatedRecs, rErr := knownkeys.Rotate(recs, acct, newPubHex, nextSeq, fp, nowTime)
+	if rErr != nil {
+		return rErr
+	}
+	if err := s.saveKnownKeysLocked(updatedRecs); err != nil {
+		return err
+	}
+	return s.mem.DB().SetJSON(handlePinKVPrefix+acct, HandlePinRecord{
+		Acct:           acct,
+		IdentityPubHex: newPubHex,
+		Fingerprint:    fp,
+		Messagebox:     messagebox,
+		PinnedAt:       nowTime.Unix(),
+		UpdatedAt:      nowTime.Unix(),
+	})
+}
+
+// GetHandlePin returns the persisted TOFU pin for acct if present (checking bcommon/knownkeys first).
 func (s *Service) GetHandlePin(acct string) (HandlePinRecord, bool) {
 	if s == nil || s.mem == nil || s.mem.DB() == nil {
 		return HandlePinRecord{}, false
 	}
+	acct = strings.ToLower(strings.TrimSpace(acct))
+	s.mu.RLock()
+	recs := s.loadKnownKeysLocked()
+	s.mu.RUnlock()
 	var rec HandlePinRecord
-	ok, err := s.mem.DB().GetJSON(handlePinKVPrefix+strings.ToLower(strings.TrimSpace(acct)), &rec)
-	if err != nil || !ok || rec.IdentityPubHex == "" {
+	okKV, _ := s.mem.DB().GetJSON(handlePinKVPrefix+acct, &rec)
+	if active, ok := knownkeys.ActiveFor(recs, acct); ok {
+		if !okKV || rec.IdentityPubHex == "" {
+			rec = HandlePinRecord{
+				Acct:           acct,
+				IdentityPubHex: active.KeyHex,
+				Fingerprint:    active.Fingerprint,
+				PinnedAt:       active.First.Unix(),
+				UpdatedAt:      active.Last.Unix(),
+			}
+		} else if rec.Fingerprint == "" {
+			rec.Fingerprint = active.Fingerprint
+		}
+		return rec, true
+	}
+	if !okKV || rec.IdentityPubHex == "" {
 		return HandlePinRecord{}, false
 	}
 	return rec, true
 }
 
-// ResetHandlePin clears a persisted TOFU handle pin after operator verification of a key rotation.
+// ResetHandlePin clears a persisted TOFU handle pin via bcommon/knownkeys.Forget.
 func (s *Service) ResetHandlePin(acct string) error {
 	if s == nil || s.mem == nil || s.mem.DB() == nil {
 		return nil
 	}
-	return s.mem.DB().SetJSON(handlePinKVPrefix+strings.ToLower(strings.TrimSpace(acct)), HandlePinRecord{})
+	acct = strings.ToLower(strings.TrimSpace(acct))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	recs := knownkeys.Forget(s.loadKnownKeysLocked(), acct, true)
+	if err := s.saveKnownKeysLocked(recs); err != nil {
+		return err
+	}
+	return s.mem.DB().SetJSON(handlePinKVPrefix+acct, HandlePinRecord{})
 }
 
 // ParseAgentURI parses Tier-3 direct zero-DNS URIs (`nektar://pub/<66-hex>@<host>[?office=...]` or `<66-hex>@<host>`).
@@ -494,45 +633,33 @@ func (s *Service) lookupFingerOrCachedPeer(ctx context.Context, acctStr string) 
 	return PeerInfo{}, false
 }
 
-// enrichPeerFromFingerOverlay queries Lightweb's `ls_finger` (`{ identityKey: "<66-hex>" }`) across active Hubs
-// and decodes any returned `OutputList` BEEF outputs to confirm live unkilled `bfinger` state.
+// enrichPeerFromFingerOverlay queries Lightweb's `ls_finger` (`{ identityKey: "<66-hex>" }`) via
+// bcommon/lookup.Query + bcommon/hostset.Client to confirm live unkilled `bfinger` state.
 func (s *Service) enrichPeerFromFingerOverlay(ctx context.Context, p *PeerInfo) bool {
 	if s == nil || p == nil || len(strings.TrimSpace(p.Pub)) != 66 {
 		return false
 	}
-	qBytes, err := json.Marshal(map[string]any{
-		"service": fingermod.LookupName,
-		"query":   map[string]string{"identityKey": strings.ToLower(strings.TrimSpace(p.Pub))},
-	})
-	if err != nil {
-		return false
+	hs := &hostset.Client{
+		HTTP:    s.httpClient,
+		Timeout: 2 * time.Second,
+		MaxBody: 2 << 20,
+	}
+	q := bclookup.Question{
+		Service: fingermod.LookupName,
+		Query:   map[string]string{"identityKey": strings.ToLower(strings.TrimSpace(p.Pub))},
 	}
 	for _, h := range s.ActiveHosts() {
 		fCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		req, rErr := http.NewRequestWithContext(fCtx, http.MethodPost, strings.TrimRight(h, "/")+"/lookup", bytes.NewReader(qBytes))
-		if rErr != nil {
-			cancel()
-			continue
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, dErr := s.httpClient.Do(req)
-		if dErr != nil {
-			cancel()
-			continue
-		}
-		var ans struct {
-			Type    string `json:"type"`
-			Outputs []struct {
-				Beef        []byte `json:"beef"`
-				OutputIndex uint32 `json:"outputIndex"`
-			} `json:"outputs"`
-		}
-		decErr := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&ans)
-		resp.Body.Close()
+		answers, err := bclookup.Query(fCtx, hs, h, q)
 		cancel()
-		if decErr == nil && len(ans.Outputs) > 0 {
-			p.Hosts = appendUnique(p.Hosts, h)
-			return true
+		if err != nil {
+			continue
+		}
+		for _, ans := range answers {
+			if len(ans.Answer.Outputs) > 0 {
+				p.Hosts = appendUnique(p.Hosts, h)
+				return true
+			}
 		}
 	}
 	return false

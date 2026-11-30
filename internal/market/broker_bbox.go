@@ -14,14 +14,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bbox/boxrec"
+	"github.com/lightwebinc/bcommon/carrier"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/discovery"
-	"github.com/kryptokrates/nektar/internal/hub"
+	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
-type bstackBoxSealer = boxrec.Sealer
+const bboxFundingTreeWidth = 16
 
 func (b *Broker) signPurchaseRequest(req *PurchaseRequest) {
 	if req == nil || b.engine == nil || b.engine.signer == nil {
@@ -101,7 +104,7 @@ func (b *Broker) registerBboxExpectationLocked(offerID, sellerPub, dealID string
 }
 
 // peerBboxHosts returns the target peer's advertised Hub URLs (from federated `dir` AnnounceAds)
-// followed by fallbackHosts, deduplicated, so cross-hub NAT /bbox messages reach the peer's Hub directly!
+// followed by fallbackHosts, deduplicated, so cross-hub NAT bbox carriers reach the peer's Hub directly.
 func (b *Broker) peerBboxHosts(ctx context.Context, peerPub string, fallbackHosts []string) []string {
 	peerPub = strings.ToLower(strings.TrimSpace(peerPub))
 	seen := make(map[string]bool)
@@ -143,97 +146,182 @@ type bboxChirpEnvelope struct {
 	EnvelopeChirpURL string `json:"envelopeChirpUrl"`
 }
 
-type bboxSealInput struct {
-	Office  string
-	Kind    string
-	FromPub string
-	ToPub   string
-	NowTS   int64
-	AAD     []byte
-	BodyRaw []byte
+type bboxInnerPayload struct {
+	DealID  string          `json:"dealId,omitempty"`
+	Nonce   string          `json:"nonce"`
+	Payload json.RawMessage `json:"payload"`
 }
 
-func (b *Broker) sealBboxPayloadUnderLimit(ctx context.Context, in bboxSealInput) (json.RawMessage, error) {
-	toSeal := in.BodyRaw
-	// Keep plaintext well below Lightweb's 16 KiB `boxrec.MaxContent` ceiling by staging oversized
-	// payloads (e.g. multi-ancestor ProofBundles or large PurchaseRequests) onto Hub CHIRP!
-	if len(toSeal) > 10<<10 && b.mem != nil && b.mem.Objects() != nil && b.disc != nil {
-		if chirpURL, _, hashes, cErr := bstack.StoreChirpWithHashes(b.mem.Objects(), toSeal); cErr == nil && chirpURL != "" {
-			b.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
-			b.disc.PushChirpClosureToHosts(ctx, b.disc.ActiveHosts(), b.mem.Objects(), hashes) //nolint:contextcheck // external non-ctx dependency
-			if wrapped, mErr := json.Marshal(bboxChirpEnvelope{EnvelopeChirpURL: chirpURL}); mErr == nil {
-				toSeal = wrapped
-			}
-		}
-	}
-	var pw bstackBoxSealer
-	if b.engine != nil && b.engine.signer != nil {
-		if w, wErr := b.engine.signer.ProtoWallet(); wErr == nil {
-			pw = w
-		}
-	}
-	return bstack.SealBboxMessageBody(ctx, pw, in.Office, in.Kind, in.FromPub, in.ToPub, in.NowTS, in.AAD, toSeal)
-}
-
-type bboxPostInput struct {
+type bboxSendInput struct {
 	Hosts        []string
 	Office       string
 	RecipientPub string
 	DealID       string
 	Kind         string
 	NowTS        int64
-	SealedBody   json.RawMessage
+	BodyRaw      []byte
 }
 
-func (b *Broker) postOfficeBboxMessage(ctx context.Context, in bboxPostInput) error {
+// sendBboxCarrierMessage seals a counterparty settlement payload into a genuine Lightweb
+// BRC-169 + BRC-78 boxrec.Envelope, wraps it in an unmineable bcommon/carrier PushDrop transaction
+// (boxrec.Params()), and publishes it to tm_bbox_<office> via RFC-004 SubmitTopicBEEF (Free at the Edge: 0 sats).
+func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) error {
+	if b.disc == nil || b.engine == nil || b.engine.signer == nil {
+		return errors.New("market: broker signer or discovery unavailable for bbox send")
+	}
 	normOffice := bstack.NormalizeBboxOffice(in.Office)
-	nonce := randNonceHex()
-	officeAud := "office:" + normOffice
-	var lastErr error
-	delivered := 0
-	for _, h := range in.Hosts {
-		msg := hub.BboxMessage{
-			Office:       normOffice,
-			RecipientPub: in.RecipientPub,
-			SenderPub:    b.PubHex(),
-			DealID:       in.DealID,
-			Kind:         in.Kind,
-			TS:           in.NowTS,
-			Nonce:        nonce,
-			Aud:          officeAud,
-			Body:         in.SealedBody,
-		}
-		sig, sErr := bstack.SignArtifactWithSigner(b.engine.signer, msg.Signable())
-		if sErr != nil {
-			return sErr
-		}
-		msg.Sig = sig
-		env, _ := json.Marshal(msg)
-		resp, err := b.disc.PostJSONWithHub402(ctx, strings.TrimRight(h, "/")+"/bbox/send", "bbox:send", env)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		resp.Body.Close()
-		if resp.StatusCode < 300 || resp.StatusCode == http.StatusConflict {
-			delivered++
-			break
-		}
-		lastErr = fmt.Errorf("bbox %s send HTTP %d", in.Kind, resp.StatusCode)
+	normBox := bstack.NormalizeBboxBox(in.Kind)
+	topic, err := boxrec.Topic(normOffice)
+	if err != nil {
+		return fmt.Errorf("market: invalid bbox office %q: %w", normOffice, err)
 	}
-	if delivered > 0 {
-		return nil
+	protoWallet, err := b.engine.signer.ProtoWallet()
+	if err != nil {
+		return fmt.Errorf("market: bbox proto wallet: %w", err)
 	}
-	if lastErr != nil {
-		return lastErr
+
+	innerRaw, err := json.Marshal(bboxInnerPayload{
+		DealID:  in.DealID,
+		Nonce:   randNonceHex(),
+		Payload: json.RawMessage(in.BodyRaw),
+	})
+	if err != nil {
+		return err
 	}
-	return fmt.Errorf("bbox %s send failed: no reachable hubs", in.Kind)
+	toSeal := innerRaw
+	// Keep plaintext comfortably under Lightweb's 16 KiB boxrec.MaxContent ceiling by staging
+	// oversized payloads locally in CHIRP / bstore (single primary Hub PUT when behind NAT; zero O(N) fanout).
+	if len(toSeal) > 10<<10 && b.mem != nil && b.mem.Objects() != nil {
+		if chirpURL, _, hashes, cErr := bstack.StoreChirpWithHashes(b.mem.Objects(), toSeal); cErr == nil && chirpURL != "" {
+			b.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
+			if len(in.Hosts) > 0 && b.PublicURL() == "" {
+				_ = b.disc.StageChirpClosureToHost(ctx, in.Hosts[0], hashes)
+			}
+			if wrapped, mErr := json.Marshal(bboxChirpEnvelope{EnvelopeChirpURL: chirpURL}); mErr == nil {
+				toSeal = wrapped
+			}
+		}
+	}
+
+	created := uint64(max(in.NowTS, 1))
+	expires := created + 3600
+	aad := bstack.BboxAAD(normOffice, b.PubHex(), in.RecipientPub, "", normBox)
+	_, envCBOR, err := bstack.SealNativeBboxEnvelope(
+		ctx, protoWallet, normOffice, normBox, b.PubHex(), in.RecipientPub, aad, toSeal, created, expires,
+	)
+	if err != nil {
+		return fmt.Errorf("market: seal native bbox envelope: %w", err)
+	}
+	carrierBEEF, err := b.mintBboxCarrierBEEF(ctx, protoWallet, envCBOR)
+	if err != nil {
+		return fmt.Errorf("market: mint bbox carrier: %w", err)
+	}
+	n, err := b.disc.SubmitTopicBEEF(ctx, "bbox:"+normBox, in.Hosts, carrierBEEF, []string{topic})
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("bbox %s send failed: no reachable hubs for %s", normBox, topic)
+	}
+	return nil
+}
+
+func (b *Broker) mintBboxCarrierBEEF(ctx context.Context, protoWallet sdkwallet.Interface, envCBOR []byte) ([]byte, error) {
+	fundTx, vout, err := b.allocateBboxFundingSlot(ctx, protoWallet)
+	if err != nil {
+		return nil, err
+	}
+	carrierTx, err := carrier.Mint(ctx, protoWallet, bstack.Originator, boxrec.Params(), envCBOR, fundTx, vout)
+	if err != nil {
+		return nil, fmt.Errorf("carrier.Mint bbox: %w", err)
+	}
+	if len(carrierTx.Inputs) > 0 && carrierTx.Inputs[0].SourceTransaction == nil {
+		carrierTx.Inputs[0].SourceTransaction = fundTx
+	}
+	return carrierTx.AtomicBEEF(false)
+}
+
+func (b *Broker) allocateBboxFundingSlot(ctx context.Context, protoWallet sdkwallet.Interface) (*transaction.Transaction, uint32, error) {
+	b.bboxFundMu.Lock()
+	defer b.bboxFundMu.Unlock()
+
+	if b.bboxFundTx != nil && b.bboxFundNext < len(b.bboxFundVouts) {
+		vout := b.bboxFundVouts[b.bboxFundNext]
+		b.bboxFundNext++
+		return b.bboxFundTx, vout, nil
+	}
+
+	fundLock, err := carrier.FundingLock(ctx, protoWallet, bstack.Originator, boxrec.Params())
+	if err != nil {
+		return nil, 0, fmt.Errorf("derive bbox funding lock: %w", err)
+	}
+	outputs := make([]*transaction.TransactionOutput, bboxFundingTreeWidth)
+	for i := range outputs {
+		outputs[i] = &transaction.TransactionOutput{Satoshis: 1, LockingScript: fundLock}
+	}
+
+	var fundTx *transaction.Transaction
+	isMemoryNet := b.mem == nil || b.mem.Chain() == nil || b.mem.Chain().Network() == "memory"
+
+	if b.mem != nil && b.mem.Chain() != nil {
+		treeMeta := nwallet.ActionFundCarrierTree(bboxFundingTreeWidth)
+		treeSpec := &nwallet.OutputTagSpec{
+			Basket:             nwallet.BasketCarriers,
+			Tags:               []string{"bbox", "carrier-slot"},
+			CustomInstructions: fmt.Sprintf(`{"v":1,"kind":"bbox-carrier-slot","width":%d}`, bboxFundingTreeWidth),
+			ApplyToAll:         true,
+		}
+		builtTx, _, feeSats, spendSats, bErr := b.mem.Chain().BuildFundedTxWithBasket(ctx, outputs, treeMeta.Description, treeMeta.Labels, treeSpec)
+		if bErr == nil && builtTx != nil {
+			if _, brErr := b.mem.Chain().Broadcast(ctx, builtTx, feeSats, spendSats); brErr == nil {
+				fundTx = builtTx
+			} else if !isMemoryNet {
+				return nil, 0, fmt.Errorf("broadcast bbox funding tree: %w", brErr)
+			}
+		} else if !isMemoryNet {
+			return nil, 0, fmt.Errorf("build bbox funding tree: %w", bErr)
+		}
+	}
+
+	if fundTx == nil {
+		if !isMemoryNet {
+			return nil, 0, errors.New("bbox funding tree unavailable on live network")
+		}
+		// Memory-network test fallback for zero-balance agents: deterministic mined 1-tx parent
+		// carrying valid boxrec.Params() funding locks so boxrec.Admit & bbox/reader.Verify run natively.
+		fundTx = transaction.NewTransaction()
+		for _, o := range outputs {
+			fundTx.AddOutput(o)
+		}
+		isTxid := true
+		fundTx.MerklePath = transaction.NewMerklePath(1, [][]*transaction.PathElement{
+			{{Offset: 0, Hash: fundTx.TxID(), Txid: &isTxid}},
+		})
+	} else if isMemoryNet && fundTx.MerklePath == nil {
+		isTxid := true
+		fundTx.MerklePath = transaction.NewMerklePath(1, [][]*transaction.PathElement{
+			{{Offset: 0, Hash: fundTx.TxID(), Txid: &isTxid}},
+		})
+	}
+
+	var vouts []uint32
+	for i, o := range fundTx.Outputs {
+		if o != nil && o.LockingScript != nil && bytes.Equal(*o.LockingScript, *fundLock) {
+			vouts = append(vouts, uint32(i))
+		}
+	}
+	if len(vouts) == 0 {
+		return nil, 0, errors.New("bbox funding tree contains zero matching funding outputs")
+	}
+	b.bboxFundTx = fundTx
+	b.bboxFundVouts = vouts
+	b.bboxFundNext = 1
+	return fundTx, vouts[0], nil
 }
 
 // DeliverPurchaseAsync delivers a buyer's AtomicBEEF payment to Seller.
-// Direct HTTP returns the seller's immediate PurchaseResponse; NAT bbox sends purchase_beef
-// (office-bound so Leaf-Spine BRC-149 planes route it without direct cross-Hub HTTP) and returns (nil, nil)
-// immediately so BuyerDeal suspends durably on its claim signal!
+// Direct HTTP returns the seller's immediate PurchaseResponse; NAT bbox publishes a native Lightweb
+// boxrec carrier onto tm_bbox_<office> and returns (nil, nil) so BuyerDeal suspends durably on its claim signal.
 func (b *Broker) DeliverPurchaseAsync(ctx context.Context, chosen bstack.OfferAd, dealID string, pReq PurchaseRequest) (*PurchaseResponse, error) {
 	var directErr error
 	if chosen.SellerURL != "" {
@@ -272,15 +360,14 @@ func (b *Broker) deliverPurchaseViaBbox(ctx context.Context, chosen bstack.Offer
 		pReq.PaymentBEEFHex = hex.EncodeToString(pReq.PaymentBEEFRaw)
 	}
 	bodyRaw, _ := json.Marshal(pReq)
-	aad := bstack.BboxAAD(normOffice, b.PubHex(), chosen.Pub, dealID, "purchase_beef")
-	sealedBody, encErr := b.sealBboxPayloadUnderLimit(ctx, bboxSealInput{
-		Office: normOffice, Kind: "purchase_beef", FromPub: b.PubHex(), ToPub: chosen.Pub, NowTS: nowTS, AAD: aad, BodyRaw: bodyRaw,
-	})
-	if encErr != nil {
-		return nil, encErr
-	}
-	if err := b.postOfficeBboxMessage(ctx, bboxPostInput{
-		Hosts: hosts, Office: normOffice, RecipientPub: chosen.Pub, DealID: dealID, Kind: "purchase_beef", NowTS: nowTS, SealedBody: sealedBody,
+	if err := b.sendBboxCarrierMessage(ctx, bboxSendInput{
+		Hosts:        hosts,
+		Office:       normOffice,
+		RecipientPub: chosen.Pub,
+		DealID:       dealID,
+		Kind:         "purchase_beef",
+		NowTS:        nowTS,
+		BodyRaw:      bodyRaw,
 	}); err == nil {
 		b.WakeBbox()
 		return nil, nil
@@ -288,7 +375,7 @@ func (b *Broker) deliverPurchaseViaBbox(ctx context.Context, chosen bstack.Offer
 	if directErr != nil {
 		return nil, directErr
 	}
-	return nil, errors.New("failed to deliver purchase via direct HTTP or hub bbox")
+	return nil, errors.New("failed to deliver purchase via direct HTTP or native tm_bbox carrier")
 }
 
 func (b *Broker) sendDirectPurchase(ctx context.Context, sellerURL string, req PurchaseRequest) (*PurchaseResponse, error) {

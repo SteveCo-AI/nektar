@@ -7,8 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lightwebinc/bbox/boxrec"
+	"github.com/lightwebinc/bbox/reader"
+
 	"github.com/kryptokrates/nektar/internal/bstack"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -92,10 +94,11 @@ func TestStandingOrderInboxPreservesControlEvents(t *testing.T) {
 	}
 }
 
-func TestBboxMessageRejectsMismatchedAudience(t *testing.T) {
+func TestBboxItemRejectsMismatchedRecipientAndExpired(t *testing.T) {
 	ctx := context.Background()
 	_, _, buyerBroker := newTestNodeForEscrow(t, nil)
 	_, _, sellerBroker := newTestNodeForEscrow(t, nil)
+	_, _, otherBroker := newTestNodeForEscrow(t, nil)
 
 	offerID := "off-aud-1"
 	dealID := "want-aud-1"
@@ -112,33 +115,60 @@ func TestBboxMessageRejectsMismatchedAudience(t *testing.T) {
 		SellerPub:     sellerBroker.PubHex(),
 		ContentKeyHex: strings.Repeat("22", 32),
 	})
-	aad := bstack.BboxAAD("default", sellerBroker.PubHex(), buyerBroker.PubHex(), dealID, "reveal_key")
-	sealed, err := bstack.SealBboxBody(buyerBroker.PubHex(), aad, bodyRaw)
+	innerRaw, _ := json.Marshal(bboxInnerPayload{
+		DealID:  dealID,
+		Nonce:   "aud-nonce-1",
+		Payload: json.RawMessage(bodyRaw),
+	})
+	sellerPW, err := sellerBroker.engine.signer.ProtoWallet()
 	if err != nil {
-		t.Fatalf("SealBboxBody: %v", err)
+		t.Fatalf("ProtoWallet: %v", err)
 	}
-	msg := hub.BboxMessage{
-		Office:       "default",
-		RecipientPub: buyerBroker.PubHex(),
-		SenderPub:    sellerBroker.PubHex(),
-		DealID:       dealID,
-		Kind:         "reveal_key",
-		TS:           time.Now().Unix(),
-		Nonce:        "aud-nonce-1",
-		Aud:          "hub-a.example",
-		Body:         sealed,
-	}
-	sig, err := bstack.SignArtifactWithSigner(sellerBroker.engine.signer, msg.Signable())
-	if err != nil {
-		t.Fatalf("SignArtifact: %v", err)
-	}
-	msg.Sig = sig
+	normOffice := bstack.NormalizeBboxOffice("nektar")
+	now := uint64(time.Now().Unix())
 
-	if err := buyerBroker.handleBboxMessage(ctx, "https://hub-b.example", msg); err != nil {
-		t.Fatalf("handleBboxMessage: %v", err)
+	// 1. Envelope addressed to a DIFFERENT recipient (otherBroker) MUST be rejected by buyerBroker.
+	aadOther := bstack.BboxAAD(normOffice, sellerBroker.PubHex(), otherBroker.PubHex(), "", "reveal_key")
+	_, envOtherCBOR, err := bstack.SealNativeBboxEnvelope(ctx, sellerPW, normOffice, "reveal_key", sellerBroker.PubHex(), otherBroker.PubHex(), aadOther, innerRaw, now, now+3600)
+	if err != nil {
+		t.Fatalf("SealNativeBboxEnvelope(other): %v", err)
+	}
+	beefOther, err := sellerBroker.mintBboxCarrierBEEF(ctx, sellerPW, envOtherCBOR)
+	if err != nil {
+		t.Fatalf("mintBboxCarrierBEEF(other): %v", err)
+	}
+	otherPub, _ := otherBroker.myPubBytes()
+	itemOther, err := reader.Verify(ctx, beefOther, normOffice, boxrec.TxEnvelope, otherPub, sellerBroker.bboxChainTracker())
+	if err != nil {
+		t.Fatalf("reader.Verify(other): %v", err)
+	}
+	if err := buyerBroker.handleBboxItem(ctx, "https://hub-b.example", itemOther); err != nil {
+		t.Fatalf("handleBboxItem(other): %v", err)
 	}
 	if len(replyCh) != 0 {
-		t.Fatalf("expected mismatched m.Aud bbox message to be rejected, got %d replies", len(replyCh))
+		t.Fatalf("expected mismatched recipient bbox item to be rejected, got %d replies", len(replyCh))
+	}
+
+	// 2. Expired envelope addressed to buyerBroker MUST also be rejected!
+	aadBuyer := bstack.BboxAAD(normOffice, sellerBroker.PubHex(), buyerBroker.PubHex(), "", "reveal_key")
+	_, envExpCBOR, err := bstack.SealNativeBboxEnvelope(ctx, sellerPW, normOffice, "reveal_key", sellerBroker.PubHex(), buyerBroker.PubHex(), aadBuyer, innerRaw, now-200, now-10)
+	if err != nil {
+		t.Fatalf("SealNativeBboxEnvelope(expired): %v", err)
+	}
+	beefExp, err := sellerBroker.mintBboxCarrierBEEF(ctx, sellerPW, envExpCBOR)
+	if err != nil {
+		t.Fatalf("mintBboxCarrierBEEF(expired): %v", err)
+	}
+	buyerPub, _ := buyerBroker.myPubBytes()
+	itemExp, err := reader.Verify(ctx, beefExp, normOffice, boxrec.TxEnvelope, buyerPub, sellerBroker.bboxChainTracker())
+	if err != nil {
+		t.Fatalf("reader.Verify(expired): %v", err)
+	}
+	if err := buyerBroker.handleBboxItem(ctx, "https://hub-b.example", itemExp); err != nil {
+		t.Fatalf("handleBboxItem(expired): %v", err)
+	}
+	if len(replyCh) != 0 {
+		t.Fatalf("expected expired bbox item to be rejected, got %d replies", len(replyCh))
 	}
 }
 

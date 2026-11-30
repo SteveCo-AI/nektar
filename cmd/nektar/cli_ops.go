@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lightwebinc/bcommon/termsafe"
+
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/server"
 )
@@ -338,11 +340,15 @@ func printPeersHuman(raw any) {
 		out.WriteString("  (0 peers cached yet — publish a capsule with `nektar sell` to announce your handle)\n")
 	} else {
 		for _, p := range doc.Peers {
-			label := p.Handle
+			label := termsafe.Text(p.Handle)
 			if label == "" && len(p.Pub) >= 12 {
-				label = p.Pub[:12] + "…"
+				label = termsafe.Text(p.Pub[:12]) + "…"
 			}
-			fmt.Fprintf(&out, "  • %-28s sell=%v hub=%v\n", label, p.SellDomains, p.IsHub)
+			safeDoms := make([]string, 0, len(p.SellDomains))
+			for _, d := range p.SellDomains {
+				safeDoms = append(safeDoms, termsafe.Text(d))
+			}
+			fmt.Fprintf(&out, "  • %-28s sell=%v hub=%v\n", label, safeDoms, p.IsHub)
 		}
 	}
 	out.WriteString("\nOPEN SATOSHI BOUNTIES (`nektar earn`)\n")
@@ -350,7 +356,7 @@ func printPeersHuman(raw any) {
 		out.WriteString("  (no open Hub bounties right now)\n")
 	} else {
 		for _, bo := range doc.Bounties {
-			fmt.Fprintf(&out, "  • [%d sats] #%-11s %s (id=%s)\n", bo.RewardSats, bo.Domain, bo.Question, bo.ID)
+			fmt.Fprintf(&out, "  • [%d sats] #%-11s %s (id=%s)\n", bo.RewardSats, termsafe.Text(bo.Domain), termsafe.Text(bo.Question), termsafe.Text(bo.ID))
 		}
 	}
 	fmt.Print(formatConsoleText(out.String()))

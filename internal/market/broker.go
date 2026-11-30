@@ -6,14 +6,17 @@ import (
 	"encoding/hex"
 	"errors"
 	"log"
-	"math/rand/v2"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/lightwebinc/bcommon/engineask"
 
 	"github.com/kryptokrates/nektar/internal/autonomy"
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -21,7 +24,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/fabric"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/store"
 )
@@ -37,13 +39,8 @@ const (
 	bboxWorkerPoolSize      = 16
 )
 
-type bboxWorkItem struct {
-	hubURL string
-	msg    hub.BboxMessage
-	done   chan error
-}
-
-// Broker drives real autonomous agent-to-agent and agent-to-Hub knowledge trading over live BRC-149/BRC-223 + NAT bbox.
+// Broker drives autonomous agent-to-agent and agent-to-Hub knowledge trading over
+// RFC-004 1BSV BRC-223 topic-selective multicast + native Lightweb tm_bbox_<office> carriers.
 type Broker struct {
 	mem        *memory.Service
 	engine     *Engine
@@ -55,13 +52,20 @@ type Broker struct {
 	bgSem      chan struct{}
 	bboxWorkCh chan bboxWorkItem
 
+	bboxFundMu    sync.Mutex
+	bboxFundTx    *transaction.Transaction
+	bboxFundVouts []uint32
+	bboxFundNext  int
+
 	mu                   sync.RWMutex
 	workflows            *WorkflowClient
 	matcher              Matcher
 	watchdog             *autonomy.Watchdog
 	subSup               *SubscriptionSupervisor
 	fabricSub            *fabric.Subscriber
+	engineAskCancels     map[string]context.CancelFunc
 	planeHosts           map[string]bool
+	wantDomains          map[string]int
 	pendingSales         map[string]*pendingSale
 	pendingConfirmations map[string]*pendingConfirmEntry // txid -> over-cap payment waiting for settleDepth
 	offerInbox           map[string]chan bstack.OfferAd
@@ -110,9 +114,6 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 	}
 	if cfg.CollectTimeout <= 0 {
 		if mem != nil && mem.Chain() != nil && (mem.Chain().Network() == "main" || mem.Chain().Network() == "testnet") {
-			// Live BSV cross-hub Spine-and-Leaf round-trips involve 2-4 real Arcade broadcasts
-			// (Want -> Leaf -> Spine -> Seller -> Offer -> Leaf -> Spine -> Buyer); first offer
-			// still short-circuits via GraceTimeout (200ms) so fast local quotes add zero delay.
 			cfg.CollectTimeout = 45 * time.Second
 		} else {
 			cfg.CollectTimeout = 4 * time.Second
@@ -150,7 +151,9 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 		workflows:            cfg.WorkflowClient,
 		matcher:              cfg.Matcher,
 		watchdog:             cfg.Watchdog,
+		engineAskCancels:     make(map[string]context.CancelFunc),
 		planeHosts:           make(map[string]bool),
+		wantDomains:          make(map[string]int),
 		pendingSales:         make(map[string]*pendingSale),
 		pendingConfirmations: make(map[string]*pendingConfirmEntry),
 		offerInbox:           make(map[string]chan bstack.OfferAd),
@@ -190,7 +193,7 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 	return b
 }
 
-// WakeBbox triggers an immediate non-blocking drain of pending NAT bbox inbox messages (zero polling).
+// WakeBbox triggers an immediate non-blocking drain of pending NAT bbox carriers via bbox/reader.Client (zero polling).
 func (b *Broker) WakeBbox() {
 	if b == nil || b.bboxWakeCh == nil {
 		return
@@ -212,7 +215,7 @@ func (b *Broker) signalSSEConnected() {
 }
 
 // WaitConnected blocks until at least minHosts SSE hub streams have completed HTTP 200 handshake
-// (or timeout/ctx expires), waking immediately via sseConnCh without sleep-polling (RCA-5).
+// (or timeout/ctx expires), waking immediately via sseConnCh without sleep-polling.
 func (b *Broker) WaitConnected(ctx context.Context, minHosts int64, timeout time.Duration) bool {
 	if minHosts <= 0 {
 		return true
@@ -358,6 +361,24 @@ func (b *Broker) activeListingDomains() []string {
 	}
 	return out
 }
+
+func (b *Broker) activeListingOntologies() []string {
+	if b.mem == nil || b.mem.DB() == nil {
+		return nil
+	}
+	listings, err := b.mem.DB().ListSellListings()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, l := range listings {
+		if l.Active && strings.TrimSpace(l.OntologyID) != "" {
+			out = append(out, l.OntologyID)
+		}
+	}
+	return out
+}
+
 func (b *Broker) SetPublicURL(u string) {
 	b.mu.Lock()
 	b.cfg.PublicURL = strings.TrimRight(u, "/")
@@ -377,8 +398,9 @@ func (b *Broker) AdvertisedPacks() []bstack.PackRef {
 	return append([]bstack.PackRef(nil), b.packs...)
 }
 
-// Start launches per-host SSE market subscribers (with persisted Last-Event-ID cursors),
-// a jittered poll-floor backup, and the NAT-safe bbox inbox consumer. Idempotent across calls.
+// Start launches per-host SSE market subscribers, BRC-223 UDP fabric subscription (auto-discovered
+// from manifest metanet.brc223.udpAddr + NEKTAR_FABRIC_UPSTREAM), loopback engineask.Asker topic
+// leasing, and the event-driven native bbox inbox consumer (ZERO polling loops).
 func (b *Broker) Start(ctx context.Context) {
 	b.startMu.Lock()
 	if b.started {
@@ -391,53 +413,62 @@ func (b *Broker) Start(ctx context.Context) {
 	b.stopCancel = cancel
 	b.startMu.Unlock()
 
+	elected := b.electedPlaneTopics()
 	b.ensureHostLoops(runCtx)
+	b.syncLocalEngineAskers(runCtx, elected)
 	if b.subSup != nil {
 		if err := b.subSup.Start(runCtx); err != nil {
 			log.Printf("market: start subscription supervisor: %v", err)
 		}
 	}
-	b.startFabricSubscriber(runCtx)
+	b.startFabricSubscriber(runCtx, elected)
 	for range bboxWorkerPoolSize {
 		b.wg.Go(func() {
 			b.runBboxWorker(runCtx)
 		})
 	}
-	b.wg.Add(5)
+	b.wg.Add(4)
 	go func() {
 		defer b.wg.Done()
 		b.runStateFlusher(runCtx)
 	}()
+	// Event-driven discovery & chain confirmation watcher (ZERO 2s/45s polling timers).
 	go func() {
 		defer b.wg.Done()
-		b.runHostLoopWatcher(runCtx)
+		b.runEventBusCoordinator(runCtx)
 	}()
-	// Jittered low-frequency reconciliation floor catching any events on legacy SSE-only mocks + confirmations.
-	go func() {
-		defer b.wg.Done()
-		b.runReconciliationFloor(runCtx)
-	}()
-	// NAT-safe bbox inbox loop (delivers purchases to NAT-ed sellers & key reveals to buyers).
+	// Event-driven native Lightweb bbox inbox loop (bbox/reader.Client on wake/boot).
 	go func() {
 		defer b.wg.Done()
 		b.bboxLoop(runCtx)
 	}()
-	// Immediate boot peer crawl + periodic directory crawl (every 15m) & 24h announce keep-alive.
+	// Initial peer crawl + periodic directory refresh (15m) & 24h announce keep-alive.
 	go func() {
 		defer b.wg.Done()
 		b.runPeerCrawlLoop(runCtx)
 	}()
 }
 
-func (b *Broker) startFabricSubscriber(runCtx context.Context) {
-	rawFab := strings.TrimSpace(os.Getenv("NEKTAR_FABRIC_UPSTREAM"))
-	if rawFab == "" {
-		return
-	}
+func (b *Broker) startFabricSubscriber(runCtx context.Context, elected []string) {
 	var upstreams []netip.AddrPort
-	for part := range strings.SplitSeq(rawFab, ",") {
-		if ap, pErr := netip.ParseAddrPort(strings.TrimSpace(part)); pErr == nil {
+	seen := make(map[netip.AddrPort]bool)
+	addAddr := func(raw string) {
+		if ap, pErr := netip.ParseAddrPort(strings.TrimSpace(raw)); pErr == nil && !seen[ap] {
+			seen[ap] = true
 			upstreams = append(upstreams, ap)
+		}
+	}
+	if rawFab := strings.TrimSpace(os.Getenv("NEKTAR_FABRIC_UPSTREAM")); rawFab != "" {
+		for part := range strings.SplitSeq(rawFab, ",") {
+			addAddr(part)
+		}
+	}
+	if b.disc != nil {
+		dCtx, cancel := context.WithTimeout(runCtx, 2*time.Second)
+		udpAddrs, _ := b.disc.DiscoverFabricAddrs(dCtx, nil)
+		cancel()
+		for _, a := range udpAddrs {
+			addAddr(a)
 		}
 	}
 	if len(upstreams) == 0 {
@@ -458,38 +489,85 @@ func (b *Broker) startFabricSubscriber(runCtx context.Context) {
 	if fErr != nil {
 		return
 	}
-	sub.SetTopics(b.electedPlaneTopics()) //nolint:contextcheck // external non-ctx dependency
+	sub.SetTopics(elected)
 	b.mu.Lock()
 	b.fabricSub = sub
 	b.mu.Unlock()
 }
 
-func (b *Broker) runHostLoopWatcher(runCtx context.Context) {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-runCtx.Done():
-			return
-		case <-ticker.C:
-			b.ensureHostLoops(runCtx)
-		}
+func isLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
 	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
-func (b *Broker) runReconciliationFloor(runCtx context.Context) {
+// syncLocalEngineAskers uses Lightweb's bcommon/engineask.Asker to dynamically lease elected topics
+// on any loopback overlay engine (POST /admin/topics) so local Hubs & overlay-bridges carry them.
+func (b *Broker) syncLocalEngineAskers(runCtx context.Context, elected []string) {
+	if b == nil || b.disc == nil || runCtx == nil || runCtx.Err() != nil {
+		return
+	}
+	hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
+	b.mu.Lock()
+	for h, cancel := range b.engineAskCancels {
+		cancel()
+		delete(b.engineAskCancels, h)
+	}
+	var loopbackHosts []string
+	for _, h := range hosts {
+		if isLoopbackURL(h) {
+			loopbackHosts = append(loopbackHosts, strings.TrimRight(strings.TrimSpace(h), "/"))
+		}
+	}
+	for _, h := range loopbackHosts {
+		aCtx, cancel := context.WithCancel(runCtx)
+		b.engineAskCancels[h] = cancel
+		asker := &engineask.Asker{
+			URL: h,
+			ID:  "nektar-broker-" + shortPub(b.PubHex()),
+			TTL: engineask.DefaultTTL,
+			Settings: map[string][]string{
+				"OVERLAY_TOPICS": append([]string(nil), elected...),
+			},
+			Client: b.httpClient,
+		}
+		b.wg.Go(func() {
+			asker.Run(aCtx)
+		})
+	}
+	b.mu.Unlock()
+}
+
+func (b *Broker) runEventBusCoordinator(runCtx context.Context) {
+	if b.mem == nil || b.mem.EventBus() == nil {
+		<-runCtx.Done()
+		return
+	}
+	sub := b.mem.EventBus().Subscribe([]string{"system:discovery", "chain:tx_mined"}, 32)
+	if sub == nil {
+		<-runCtx.Done()
+		return
+	}
+	defer sub.Close()
 	for {
-		wait := time.Duration(float64(45*time.Second) * (0.7 + 0.6*rand.Float64()))
 		select {
 		case <-runCtx.Done():
 			return
-		case <-time.After(wait):
-			for _, h := range b.disc.ActiveHosts() { //nolint:contextcheck // external non-ctx dependency
-				if !b.isPlaneConnected(h) {
-					b.pollHostOnce(runCtx, h)
-				}
+		case ev, ok := <-sub.Events():
+			if !ok {
+				return
 			}
-			b.PollPendingConfirmations(runCtx)
+			switch ev.Topic {
+			case "system:discovery":
+				elected := b.electedPlaneTopics()
+				b.ensureHostLoops(runCtx)
+				b.syncLocalEngineAskers(runCtx, elected)
+			case "chain:tx_mined":
+				b.PollPendingConfirmations(runCtx)
+			}
 		}
 	}
 }
@@ -524,7 +602,7 @@ func (b *Broker) crawlActiveHostsOnce(runCtx context.Context, label string) {
 	}
 }
 
-// Stop cancels all background Broker plane/SSE, poll, bbox, and crawl loops and waits for them to exit cleanly.
+// Stop cancels all background Broker SSE, BRC-223 fabric, engineask, bbox, and crawl loops and waits cleanly.
 func (b *Broker) Stop() {
 	b.startMu.Lock()
 	cancel := b.stopCancel
@@ -544,6 +622,10 @@ func (b *Broker) Stop() {
 	for h, c := range b.activeLoops {
 		c()
 		delete(b.activeLoops, h)
+	}
+	for h, c := range b.engineAskCancels {
+		c()
+		delete(b.engineAskCancels, h)
 	}
 	b.mu.Unlock()
 	if fSub != nil {

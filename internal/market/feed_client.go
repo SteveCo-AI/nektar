@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v5"
+	"github.com/lightwebinc/beefcat/recv"
 
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/reputation"
@@ -349,4 +351,33 @@ func (e *Engine) slashDeadSubscriptionFeed(ctx context.Context, cfg Subscription
 	if cfg.OnSlash != nil {
 		cfg.OnSlash(sellerPub, reason)
 	}
+}
+
+// FetchVerifiedBeefcatStream downloads and SPV-verifies a `BEEFCAT\x01` P2P carrier stream
+// from `streamURL`, writing verified payload bytes to `dst` via LightBSV `beefcat/recv.Receive`.
+func (e *Engine) FetchVerifiedBeefcatStream(
+	ctx context.Context,
+	streamURL string,
+	expectedSellerPub string,
+	dst io.Writer,
+	hc *http.Client,
+) (recv.Summary, error) {
+	if e == nil || e.mem == nil || e.mem.Chain() == nil || e.mem.Chain().Tracker() == nil {
+		return recv.Summary{}, errors.New("market: chain header tracker required to verify beefcat stream")
+	}
+	client := e.resolveFeedHTTPClient(hc)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(streamURL), nil)
+	if err != nil {
+		return recv.Summary{}, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return recv.Summary{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return recv.Summary{}, fmt.Errorf("market: beefcat HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return bstack.ReceiveBeefcatStream(ctx, resp.Body, dst, e.mem.Chain().Tracker(), strings.TrimSpace(expectedSellerPub))
 }

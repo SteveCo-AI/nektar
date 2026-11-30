@@ -192,12 +192,8 @@ type SignedAnnounce struct {
 	Extra    []cbor.Pair `json:"-"` // preserved non-critical odd envelope extension keys
 }
 
-// HubFeeAdvert summarizes a Hub operator's advertised fee schedule on the directory lane.
+// HubFeeAdvert summarizes a Hub operator's advertised metered-egress schedule on the directory lane.
 type HubFeeAdvert struct {
-	SubmitWantSats         uint64      `json:"submitWantSats,omitempty"`
-	SubmitOfferSats        uint64      `json:"submitOfferSats,omitempty"`
-	SubmitAnnounceSats     uint64      `json:"submitAnnounceSats,omitempty"`
-	BboxSendSats           uint64      `json:"bboxSendSats,omitempty"`
 	EgressSatsPer100Events uint64      `json:"egressSatsPer100Events,omitempty"`
 	EgressMinTopupSats     uint64      `json:"egressMinTopupSats,omitempty"`
 	Extra                  []cbor.Pair `json:"-"` // preserved non-critical odd CBOR extension keys

@@ -2,15 +2,17 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"testing"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/brc29"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	dsecp "github.com/decred/dcrd/dcrec/secp256k1/v4"
 	decdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
+	"github.com/lightwebinc/bcommon/bwallet"
 )
 
 func TestFastSecp256k1_CrossCompatibilityWithGoSDKAndBRC29(t *testing.T) {
@@ -84,12 +86,22 @@ func TestFastSecp256k1_CrossCompatibilityWithGoSDKAndBRC29(t *testing.T) {
 		preB64 := base64.StdEncoding.EncodeToString(pre[:])
 		sufB64 := base64.StdEncoding.EncodeToString(suf[:])
 
-		sdkLock, err := brc29.LockForCounterparty(senderSDK, brc29.KeyID{
-			DerivationPrefix: preB64,
-			DerivationSuffix: sufB64,
-		}, recipSDK.PubKey(), brc29.WithTestNet())
+		senderPW, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+			Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+			PrivateKey: senderSDK,
+		})
 		if err != nil {
-			t.Fatalf("brc29.LockForCounterparty: %v", err)
+			t.Fatalf("NewProtoWallet: %v", err)
+		}
+		senderSigner := &bwallet.Signer{
+			Interface:  &bwallet.Embedded{ProtoWallet: senderPW},
+			Identity:   senderSDK.PubKey(),
+			Originator: "nektar-test",
+			Mainnet:    false,
+		}
+		sdkLock, err := senderSigner.PaymentDestination(context.Background(), recipPubHex, preB64, sufB64)
+		if err != nil {
+			t.Fatalf("bwallet.Signer.PaymentDestination: %v", err)
 		}
 		fastLock, err := FastDeriveBRC29LockingScript(senderFast, recipPubHex, preB64, sufB64)
 		if err != nil {

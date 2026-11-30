@@ -2,206 +2,685 @@ package wallet
 
 import (
 	"context"
-	"database/sql"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
+	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/guard"
 )
 
-func isSafeSQLiteIdent(s string) bool {
-	if s == "" || len(s) > 128 {
-		return false
-	}
-	for i, c := range s {
-		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isAlpha {
-			return false
-		}
-		if i > 0 && !isAlpha && !isDigit {
-			return false
-		}
-	}
-	return true
+func randomActionRef() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return "nkt-" + hex.EncodeToString(b[:])
 }
 
-func isHex64(s string) bool {
-	if len(s) != 64 {
-		return false
+func (e *Engine) currentTipBestEffort(ctx context.Context) uint32 {
+	if e.cfg.Tracker == nil {
+		return 0
 	}
-	for _, c := range s {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
-			return false
-		}
+	h, err := e.cfg.Tracker.CurrentHeight(ctx)
+	if err != nil {
+		return 0
 	}
-	return true
+	return h
 }
 
-// discoverAndIndexToolboxTables inspects sqlite_master once after Migrate to locate the exact
-// GORM table names (honoring defs.DefaultTablePrefix) and adds covering partial indexes for
-// O(unspent) Balance, ListUTXOs, and ListRecentActions queries without altering toolbox schema.
-func discoverAndIndexToolboxTables(ctx context.Context, db *sql.DB) toolboxTables {
-	t := toolboxTables{
-		outputs:      defs.DefaultTablePrefix + "outputs",
-		transactions: defs.DefaultTablePrefix + "transactions",
-		userUTXOs:    defs.DefaultTablePrefix + "user_utxos",
-		knownTxs:     defs.DefaultTablePrefix + "known_txes",
+func (e *Engine) estimateFeeSats(ctx context.Context, inputs, outputs int) uint64 {
+	fees := e.activeFees(ctx)
+	size := 10 + inputs*149 + outputs*34
+	f, err := fees.For(size)
+	if err != nil || f == 0 {
+		rate := e.FeeRateSatPerKB(ctx)
+		return max((uint64(size)*rate+999)/1000, 1)
 	}
-	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table'`)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var name string
-			if rows.Scan(&name) != nil || !isSafeSQLiteIdent(name) {
-				continue
-			}
-			switch {
-			case name == t.outputs || strings.HasSuffix(name, "_outputs") || name == "outputs":
-				t.outputs = name
-			case name == t.transactions || strings.HasSuffix(name, "_transactions") || name == "transactions":
-				t.transactions = name
-			case name == t.userUTXOs || strings.HasSuffix(name, "_user_utxos") || name == "user_utxos":
-				t.userUTXOs = name
-			case name == t.knownTxs || strings.HasSuffix(name, "_known_txes") || strings.HasSuffix(name, "_known_txs") || name == "known_txes" || name == "known_txs":
-				t.knownTxs = name
-			}
-		}
-		_ = rows.Err()
-	}
-	// Covering partial indexes for O(unspent) reads and O(1) per-tx fee aggregation.
-	_, _ = db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_outputs_unspent ON "%s"(user_id, spendable, basket_name) WHERE deleted_at IS NULL AND spent_by IS NULL`, t.outputs))
-	_, _ = db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_outputs_tx_fee ON "%s"(transaction_id, satoshis) WHERE deleted_at IS NULL`, t.outputs))
-	_, _ = db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_outputs_spent_fee ON "%s"(spent_by, satoshis) WHERE deleted_at IS NULL AND spent_by IS NOT NULL`, t.outputs))
-	_, _ = db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_txs_user_id_desc ON "%s"(user_id, id DESC) WHERE deleted_at IS NULL`, t.transactions))
-	_, _ = db.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_nektar_txs_user_status ON "%s"(user_id, status) WHERE deleted_at IS NULL`, t.transactions))
-	// Durable pre-broadcast journal for BRC-29 desktop fund/sweep transfers (prevents orphaned funds on crash).
-	_, _ = db.ExecContext(ctx, `
-		CREATE TABLE IF NOT EXISTS nektar_pending_brc29 (
-			id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-			direction          TEXT NOT NULL,
-			wire_url           TEXT NOT NULL DEFAULT '',
-			counterparty_pub   TEXT NOT NULL,
-			derivation_prefix  TEXT NOT NULL,
-			derivation_suffix  TEXT NOT NULL,
-			locking_script_hex TEXT NOT NULL DEFAULT '',
-			satoshis           INTEGER NOT NULL DEFAULT 0,
-			tx_id              TEXT NOT NULL DEFAULT '',
-			output_index       INTEGER NOT NULL DEFAULT 0,
-			atomic_beef        BLOB,
-			status             TEXT NOT NULL DEFAULT 'pending',
-			created_at         INTEGER NOT NULL,
-			updated_at         INTEGER NOT NULL
-		)`)
-	_, _ = db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_nektar_pending_brc29_status ON nektar_pending_brc29(status, id)`)
-	return t
+	return f
 }
 
-func (e *Engine) isIncomingTx(txid string) bool {
+// CacheTx stores a parsed transaction in the Engine's 64-shard LRU cache.
+func (e *Engine) CacheTx(tx *transaction.Transaction) {
+	if tx != nil && e.txCache != nil {
+		e.txCache.Put(tx.TxID().String(), tx)
+	}
+}
+
+func (e *Engine) loadTxFromStorage(ctx context.Context, txid string) *transaction.Transaction {
 	if e.readDB == nil || txid == "" {
-		return false
-	}
-	var isOut int
-	q := fmt.Sprintf(`SELECT is_outgoing FROM "%s" WHERE tx_id = ? AND user_id = ? AND deleted_at IS NULL LIMIT 1`, e.tables.transactions)
-	if err := e.readDB.QueryRowContext(context.Background(), q, txid, e.userID).Scan(&isOut); err != nil {
-		return false
-	}
-	return isOut == 0
-}
-
-func (e *Engine) loadBeefFromStorage(ctx context.Context, txid string) (*transaction.Beef, error) {
-	if e.provider == nil || txid == "" {
-		return nil, fmt.Errorf("wallet: storage unavailable")
-	}
-	return e.provider.GetBeefForTransaction(ctx, txid, wdk.StorageGetBeefOptions{})
-}
-
-func (e *Engine) loadTxFromKnownTxs(ctx context.Context, txid string) *transaction.Transaction {
-	if e.provider == nil || txid == "" {
 		return nil
 	}
-	ktxs, err := e.provider.KnownTxEntity().Read().TxID(txid).Find(ctx)
-	if err != nil || len(ktxs) == 0 {
+	var rawTx, atomicBeef, bump []byte
+	err := e.readDB.QueryRowContext(ctx,
+		`SELECT raw_tx, atomic_beef, bump FROM wallet_txs WHERE txid = ? ORDER BY id DESC LIMIT 1`,
+		txid,
+	).Scan(&rawTx, &atomicBeef, &bump)
+	if err != nil {
 		return nil
 	}
-	ktx := ktxs[0]
-	if len(ktx.RawTx) == 0 {
+	if len(bump) == 0 && len(atomicBeef) > 0 {
+		if _, parsed, _, bErr := guard.ParseBEEF(atomicBeef, guard.DefaultBound); bErr == nil && parsed != nil {
+			return parsed
+		}
+	}
+	if len(rawTx) == 0 {
 		return nil
 	}
-	tx, pErr := transaction.NewTransactionFromBytes(ktx.RawTx)
+	tx, pErr := guard.ParseTransaction(rawTx, guard.DefaultBound)
 	if pErr != nil {
 		return nil
 	}
-	if len(ktx.MerklePath) > 0 {
-		if mp, mpErr := transaction.NewMerklePathFromBinary(ktx.MerklePath); mpErr == nil {
+	if len(bump) > 0 {
+		if mp, mpErr := guard.ParseBUMP(bump, guard.DefaultBound); mpErr == nil {
 			tx.MerklePath = mp
-		}
-	}
-	if tx.MerklePath == nil && len(ktx.InputBEEF) > 0 {
-		if inBeef, _, _, bErr := guard.ParseBEEF(ktx.InputBEEF, guard.DefaultBound); bErr == nil && inBeef != nil {
-			hydrateInputs(tx, inBeef, e.txCache, nil, 0, e.cfg.MaxUnprovenDepth)
 		}
 	}
 	return tx
 }
 
-func (e *Engine) ownedOutputSumForTx(txid string) (uint64, bool) {
+func (e *Engine) loadBeefFromStorage(ctx context.Context, txid string) (*transaction.Beef, error) {
 	if e.readDB == nil || txid == "" {
-		return 0, false
+		return nil, errors.New("wallet: storage unavailable")
 	}
-	q := fmt.Sprintf(`
-		SELECT t.id, COALESCE((
-			SELECT SUM(o.satoshis)
-			FROM "%s" o
-			WHERE o.transaction_id = t.id
-			  AND o.deleted_at IS NULL
-			  AND o.basket_name IN ('default','reserve','fuel','nektar funding')
-		), 0)
-		FROM "%s" t
-		WHERE t.tx_id = ?
-		  AND t.user_id = ?
-		  AND t.deleted_at IS NULL
-		LIMIT 1`,
-		e.tables.outputs, e.tables.transactions,
-	)
-	var tid, sum int64
-	if err := e.readDB.QueryRowContext(context.Background(), q, txid, e.userID).Scan(&tid, &sum); err != nil {
-		return 0, false
+	var atomicBeef []byte
+	if err := e.readDB.QueryRowContext(ctx,
+		`SELECT atomic_beef FROM wallet_txs WHERE txid = ? AND length(atomic_beef) > 0 ORDER BY id DESC LIMIT 1`,
+		txid,
+	).Scan(&atomicBeef); err == nil && len(atomicBeef) > 0 {
+		if beef, _, _, pErr := guard.ParseBEEF(atomicBeef, guard.DefaultBound); pErr == nil && beef != nil {
+			return beef, nil
+		}
 	}
-	if sum < 0 {
-		sum = 0
+	tx := e.loadTxFromStorage(ctx, txid)
+	if tx == nil {
+		return nil, fmt.Errorf("wallet: tx %s not found in storage", txid)
 	}
-	return uint64(sum), true
+	if tx.MerklePath == nil {
+		hydrateInputs(tx, nil, e.txCache, e.svc.dbLoader(ctx), 0, e.cfg.MaxUnprovenDepth)
+	}
+	return transaction.NewBeefFromTransaction(tx)
 }
 
-func (e *Engine) countDustUTXOs(ctx context.Context, belowSats uint64) int {
-	if e.readDB == nil || belowSats == 0 {
+// LoadParsedTx resolves a transaction by txid from LRU cache or wallet.sqlite, hydrating unmined inputs.
+func (e *Engine) LoadParsedTx(ctx context.Context, txid string) (*transaction.Transaction, error) {
+	if tx, ok := e.txCache.Get(txid); ok && tx != nil {
+		return tx, nil
+	}
+	tx := e.loadTxFromStorage(ctx, txid)
+	if tx == nil {
+		return nil, fmt.Errorf("wallet: tx %s not found", txid)
+	}
+	if tx.MerklePath == nil {
+		hydrateInputs(tx, nil, e.txCache, e.svc.dbLoader(ctx), 0, e.cfg.MaxUnprovenDepth)
+	}
+	e.txCache.Put(txid, tx)
+	return tx, nil
+}
+
+// TxStatus returns the persisted wallet_txs.status for txid.
+func (e *Engine) TxStatus(ctx context.Context, txid string) (string, bool) {
+	if e.readDB == nil || txid == "" {
+		return "", false
+	}
+	var st string
+	if err := e.readDB.QueryRowContext(ctx, `SELECT status FROM wallet_txs WHERE txid = ? ORDER BY id DESC LIMIT 1`, txid).Scan(&st); err != nil || st == "" {
+		return "", false
+	}
+	return st, true
+}
+
+// TxFeeSats returns the persisted or computed fee in satoshis for txid.
+func (e *Engine) TxFeeSats(ctx context.Context, txid string) uint64 {
+	if e.readDB != nil && txid != "" {
+		var fee int64
+		if err := e.readDB.QueryRowContext(ctx, `SELECT fee_sats FROM wallet_txs WHERE txid = ? ORDER BY id DESC LIMIT 1`, txid).Scan(&fee); err == nil && fee > 0 {
+			return uint64(fee)
+		}
+	}
+	tx, err := e.LoadParsedTx(ctx, txid)
+	if err != nil || tx == nil {
 		return 0
 	}
-	q := fmt.Sprintf(`
-		SELECT COUNT(1)
-		FROM "%s" o
-		INNER JOIN "%s" owner ON owner.id = o.transaction_id
-		LEFT JOIN "%s" u ON u.output_id = o.id AND u.user_id = o.user_id
-		WHERE o.user_id = ?
-		  AND o.deleted_at IS NULL
-		  AND o.spent_by IS NULL
-		  AND o.spendable = 1
-		  AND u.reserved_by_id IS NULL
-		  AND o.satoshis > 0
-		  AND o.satoshis <= ?
-		  AND o.basket_name IN ('default','fuel')
-		  AND owner.status NOT IN (`+sqlNonSpendableParentStatuses+`)`,
-		e.tables.outputs, e.tables.transactions, e.tables.userUTXOs,
+	return ComputeTxFee(tx)
+}
+
+// HasOutput reports whether outpoint (txid, vout) is already persisted in wallet_outputs.
+func (e *Engine) HasOutput(ctx context.Context, txid string, vout uint32) bool {
+	if e.readDB == nil || txid == "" {
+		return false
+	}
+	var one int
+	return e.readDB.QueryRowContext(ctx, `SELECT 1 FROM wallet_outputs WHERE txid = ? AND vout = ? LIMIT 1`, txid, vout).Scan(&one) == nil
+}
+
+// SeedCoinbase defines one pre-mined coinbase/funding output for batch seeding.
+type SeedCoinbase struct {
+	Tx         *transaction.Transaction
+	Vout       uint32
+	MerklePath *transaction.MerklePath
+	Height     uint32
+	Basket     string
+}
+
+// SeedCoinbaseOutput seeds a single mature coinbase output into BasketFunding.
+func (e *Engine) SeedCoinbaseOutput(tx *transaction.Transaction, vout uint32, mp *transaction.MerklePath, height uint32) error {
+	return e.SeedCoinbaseOutputsBatch(context.Background(), []SeedCoinbase{{
+		Tx:         tx,
+		Vout:       vout,
+		MerklePath: mp,
+		Height:     height,
+		Basket:     BasketFunding,
+	}})
+}
+
+// SeedCoinbaseOutputCtx seeds a single mature coinbase output with caller context.
+func (e *Engine) SeedCoinbaseOutputCtx(ctx context.Context, tx *transaction.Transaction, vout uint32, mp *transaction.MerklePath) error {
+	var h uint32
+	if mp != nil {
+		h = mp.BlockHeight
+	}
+	return e.SeedCoinbaseOutputsBatch(ctx, []SeedCoinbase{{
+		Tx:         tx,
+		Vout:       vout,
+		MerklePath: mp,
+		Height:     h,
+		Basket:     BasketFunding,
+	}})
+}
+
+// SeedCoinbaseOutputsBatch atomically inserts one or more confirmed funding outputs in a single SQLite transaction.
+func (e *Engine) SeedCoinbaseOutputsBatch(ctx context.Context, items []SeedCoinbase) error {
+	if len(items) == 0 {
+		return nil
+	}
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbTx.Rollback() }()
+
+	now := time.Now().Unix()
+	for _, item := range items {
+		if item.Tx == nil || int(item.Vout) >= len(item.Tx.Outputs) {
+			continue
+		}
+		out := item.Tx.Outputs[item.Vout]
+		if out == nil || out.LockingScript == nil || out.Satoshis == 0 {
+			continue
+		}
+		cp := *item.Tx
+		if item.MerklePath != nil {
+			cp.MerklePath = item.MerklePath
+		}
+		txid := cp.TxID().String()
+		var exists int
+		if dbTx.QueryRowContext(ctx, `SELECT 1 FROM wallet_outputs WHERE txid = ? AND vout = ? LIMIT 1`, txid, item.Vout).Scan(&exists) == nil {
+			continue
+		}
+		h := item.Height
+		if h == 0 && cp.MerklePath != nil {
+			h = cp.MerklePath.BlockHeight
+		}
+		var bumpBytes []byte
+		st := StatusUnproven
+		utxoSt := "unproven"
+		if cp.MerklePath != nil {
+			bumpBytes = cp.MerklePath.Bytes()
+			st = StatusCompleted
+			utxoSt = "mined"
+		}
+		beefBytes, _ := SafeAtomicBEEF(&cp)
+		res, iErr := dbTx.ExecContext(ctx, `
+			INSERT INTO wallet_txs (txid, reference, status, is_outgoing, satoshis, fee_sats, description, labels_json, raw_tx, atomic_beef, bump, block_height, version, lock_time, created_at, updated_at)
+			VALUES (?, ?, ?, 0, ?, 0, 'Seeded funding output', '["seed"]', ?, ?, ?, ?, ?, ?, ?, ?)`,
+			txid, "seed-"+txid+fmt.Sprintf("-%d", item.Vout), st, int64(out.Satoshis), cp.Bytes(), beefBytes, bumpBytes, h, cp.Version, cp.LockTime, now, now,
+		)
+		if iErr != nil {
+			return iErr
+		}
+		rowID, _ := res.LastInsertId()
+		basket := item.Basket
+		if basket == "" {
+			basket = BasketFunding
+		}
+		isCB := 0
+		if len(cp.Inputs) > 0 && cp.Inputs[0].SourceTxOutIndex == 0xffffffff {
+			isCB = 1
+		}
+		if _, oErr := dbTx.ExecContext(ctx, `
+			INSERT INTO wallet_outputs (tx_row_id, txid, vout, satoshis, locking_script, basket, spendable, utxo_status, key_kind, is_coinbase, block_height, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+			rowID, txid, item.Vout, out.Satoshis, []byte(*out.LockingScript), basket, utxoSt, KeyKindFund, isCB, h, now,
+		); oErr != nil {
+			return oErr
+		}
+		e.txCache.Put(txid, &cp)
+	}
+	return dbTx.Commit()
+}
+
+func (e *Engine) importPoolOutput(ctx context.Context, o bwallet.Output, tx *transaction.Transaction) error {
+	out := tx.Outputs[o.Vout]
+	var preB64, sufB64, senderHex string
+	keyKind := KeyKindFund
+	basket := BasketFunding
+	if o.Derivation != nil {
+		keyKind = KeyKindBRC29
+		basket = BasketDefault
+		senderHex = o.Derivation.CounterpartyHex
+		parts := strings.SplitN(o.Derivation.KeyID, " ", 2)
+		if len(parts) == 2 {
+			preB64, sufB64 = parts[0], parts[1]
+		}
+	}
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+	if e.HasOutput(ctx, o.TxID, o.Vout) {
+		return nil
+	}
+	now := time.Now().Unix()
+	st := StatusUnproven
+	utxoSt := "unproven"
+	var bumpBytes []byte
+	if tx.MerklePath != nil {
+		st = StatusCompleted
+		utxoSt = "mined"
+		bumpBytes = tx.MerklePath.Bytes()
+	}
+	beefBytes, _ := SafeAtomicBEEF(tx)
+	res, err := e.sqlDB.ExecContext(ctx, `
+		INSERT INTO wallet_txs (txid, reference, status, is_outgoing, satoshis, fee_sats, description, labels_json, raw_tx, atomic_beef, bump, block_height, version, lock_time, created_at, updated_at)
+		VALUES (?, ?, ?, 0, ?, 0, 'Migrated bwallet output', '["migrated"]', ?, ?, ?, ?, ?, ?, ?, ?)`,
+		o.TxID, "mig-"+o.Outpoint(), st, int64(o.Satoshis), tx.Bytes(), beefBytes, bumpBytes, o.Height, tx.Version, tx.LockTime, now, now,
 	)
-	var cnt int
-	_ = e.readDB.QueryRowContext(ctx, q, e.userID, belowSats).Scan(&cnt)
-	return cnt
+	if err != nil {
+		return err
+	}
+	rowID, _ := res.LastInsertId()
+	isCB := 0
+	if o.Coinbase {
+		isCB = 1
+	}
+	_, err = e.sqlDB.ExecContext(ctx, `
+		INSERT INTO wallet_outputs (tx_row_id, txid, vout, satoshis, locking_script, basket, spendable, utxo_status, key_kind, derivation_prefix, derivation_suffix, sender_identity_key, is_coinbase, block_height, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rowID, o.TxID, o.Vout, out.Satoshis, []byte(*out.LockingScript), basket, utxoSt, keyKind, preB64, sufB64, senderHex, isCB, o.Height, now,
+	)
+	if err == nil {
+		e.txCache.Put(o.TxID, tx)
+	}
+	return err
+}
+
+// PruneUnrecognizedTxs removes outputs/transactions from previous ephemeral testchain runs not present in keep(txid).
+func (e *Engine) PruneUnrecognizedTxs(ctx context.Context, keep func(txid string) bool) error {
+	if e.sqlDB == nil || keep == nil {
+		return nil
+	}
+	rows, err := e.readDB.QueryContext(ctx, `SELECT id, txid FROM wallet_txs WHERE txid != ''`)
+	if err != nil {
+		return err
+	}
+	var dropIDs []int64
+	var dropTxIDs []string
+	for rows.Next() {
+		var id int64
+		var txid string
+		if rows.Scan(&id, &txid) == nil && !keep(txid) {
+			dropIDs = append(dropIDs, id)
+			dropTxIDs = append(dropTxIDs, txid)
+		}
+	}
+	_ = rows.Close()
+	if len(dropIDs) == 0 {
+		return nil
+	}
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbTx.Rollback() }()
+	for i, id := range dropIDs {
+		e.txCache.Delete(dropTxIDs[i])
+		_, _ = dbTx.ExecContext(ctx, `DELETE FROM wallet_outputs WHERE tx_row_id = ?`, id)
+		_, _ = dbTx.ExecContext(ctx, `DELETE FROM wallet_txs WHERE id = ?`, id)
+	}
+	return dbTx.Commit()
+}
+
+// HandleReorg resets mined transactions and UTXOs at or above forkHeight (or matching orphanedHashes) back to unproven.
+func (e *Engine) HandleReorg(ctx context.Context, forkHeight uint32, orphanedHashes []string) error {
+	e.txCache.EvictFromHeight(forkHeight)
+	if e.sqlDB == nil {
+		return nil
+	}
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbTx.Rollback() }()
+
+	now := time.Now().Unix()
+	for _, bh := range orphanedHashes {
+		if bh == "" {
+			continue
+		}
+		_, _ = dbTx.ExecContext(ctx, `
+			UPDATE wallet_outputs SET utxo_status = 'unproven', block_height = 0
+			WHERE tx_row_id IN (SELECT id FROM wallet_txs WHERE block_hash = ?)`, bh)
+		_, _ = dbTx.ExecContext(ctx, `
+			UPDATE wallet_txs SET status = 'unproven', bump = NULL, block_height = 0, block_hash = '', merkle_root = '', updated_at = ?
+			WHERE block_hash = ? AND status = 'completed'`, now, bh)
+	}
+	if forkHeight > 0 {
+		if _, err := dbTx.ExecContext(ctx, `
+			UPDATE wallet_outputs SET utxo_status = 'unproven', block_height = 0
+			WHERE utxo_status = 'mined' AND (block_height >= ? OR tx_row_id IN (SELECT id FROM wallet_txs WHERE block_height >= ? AND block_height > 0))`,
+			forkHeight, forkHeight,
+		); err != nil {
+			return err
+		}
+		if _, err := dbTx.ExecContext(ctx, `
+			UPDATE wallet_txs SET status = 'unproven', bump = NULL, block_height = 0, block_hash = '', merkle_root = '', updated_at = ?
+			WHERE block_height >= ? AND block_height > 0 AND status = 'completed'`,
+			now, forkHeight,
+		); err != nil {
+			return err
+		}
+	}
+	return dbTx.Commit()
+}
+
+type promoteTxRequest struct {
+	dbTxRowID  int64
+	txid       string
+	newStatus  string
+	txObj      *transaction.Transaction
+	mp         *transaction.MerklePath
+	height     uint32
+	blockHash  string
+	merkleRoot string
+}
+
+func (e *Engine) promoteTxStatusAtomic(ctx context.Context, req promoteTxRequest) error {
+	if e.sqlDB == nil || req.txid == "" {
+		return errors.New("wallet: sqlDB unavailable")
+	}
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+
+	rowID := req.dbTxRowID
+	if rowID == 0 {
+		_ = e.sqlDB.QueryRowContext(ctx, `SELECT id FROM wallet_txs WHERE txid = ? ORDER BY id DESC LIMIT 1`, req.txid).Scan(&rowID)
+	}
+	if rowID == 0 {
+		return fmt.Errorf("wallet: transaction row not found for %s", req.txid)
+	}
+
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbTx.Rollback() }()
+
+	now := time.Now().Unix()
+	var rawTx, beefBytes, bumpBytes []byte
+	if req.txObj != nil {
+		cp := *req.txObj
+		if req.mp != nil {
+			cp.MerklePath = req.mp
+		}
+		rawTx = cp.Bytes()
+		beefBytes, _ = SafeAtomicBEEF(&cp)
+	}
+	if req.mp != nil {
+		bumpBytes = req.mp.Bytes()
+	}
+
+	if _, err := dbTx.ExecContext(ctx, `
+		UPDATE wallet_txs
+		SET status = ?,
+		    raw_tx = CASE WHEN length(?) > 0 THEN ? ELSE raw_tx END,
+		    atomic_beef = CASE WHEN length(?) > 0 THEN ? ELSE atomic_beef END,
+		    bump = CASE WHEN length(?) > 0 THEN ? ELSE bump END,
+		    block_height = CASE WHEN ? > 0 THEN ? ELSE block_height END,
+		    block_hash = CASE WHEN ? != '' THEN ? ELSE block_hash END,
+		    merkle_root = CASE WHEN ? != '' THEN ? ELSE merkle_root END,
+		    updated_at = ?
+		WHERE id = ?`,
+		req.newStatus, rawTx, rawTx, beefBytes, beefBytes, bumpBytes, bumpBytes,
+		req.height, req.height, req.blockHash, req.blockHash, req.merkleRoot, req.merkleRoot, now, rowID,
+	); err != nil {
+		return err
+	}
+
+	if req.txObj != nil {
+		for _, in := range req.txObj.Inputs {
+			if in == nil || in.SourceTXID == nil {
+				continue
+			}
+			_, _ = dbTx.ExecContext(ctx, `
+				UPDATE wallet_outputs
+				SET spendable = 0, reserved_by_tx_id = 0, spent_by_tx_id = ?
+				WHERE txid = ? AND vout = ?`,
+				rowID, in.SourceTXID.String(), in.SourceTxOutIndex,
+			)
+		}
+	}
+	_, _ = dbTx.ExecContext(ctx, `
+		UPDATE wallet_outputs SET spendable = 0, reserved_by_tx_id = 0, spent_by_tx_id = ?
+		WHERE reserved_by_tx_id = ?`, rowID, rowID)
+
+	utxoStatus := "unproven"
+	if req.newStatus == StatusCompleted {
+		utxoStatus = "mined"
+	}
+	if _, err := dbTx.ExecContext(ctx, `
+		UPDATE wallet_outputs
+		SET spendable = CASE WHEN satoshis > 0 THEN 1 ELSE 0 END,
+		    utxo_status = ?,
+		    block_height = CASE WHEN ? > 0 THEN ? ELSE block_height END
+		WHERE tx_row_id = ? AND spent_by_tx_id = 0`,
+		utxoStatus, req.height, req.height, rowID,
+	); err != nil {
+		return err
+	}
+
+	return dbTx.Commit()
+}
+
+// MarkSubmissionUnknown transitions a transaction whose broadcast outcome was ambiguous into submission_unknown,
+// keeping its inputs locked and its outputs unspendable until Monitor.UnFail reconciles against the chain.
+func (e *Engine) MarkSubmissionUnknown(ctx context.Context, txid string) error {
+	if e.sqlDB == nil || txid == "" {
+		return nil
+	}
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+
+	var rowID int64
+	if err := e.sqlDB.QueryRowContext(ctx, `SELECT id FROM wallet_txs WHERE txid = ? ORDER BY id DESC LIMIT 1`, txid).Scan(&rowID); err != nil {
+		return nil
+	}
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbTx.Rollback() }()
+
+	_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_txs SET status = ?, updated_at = ? WHERE id = ? AND status != ?`,
+		StatusSubmissionUnknown, time.Now().Unix(), rowID, StatusCompleted)
+	_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_outputs SET spendable = 0, reserved_by_tx_id = 0, spent_by_tx_id = ? WHERE reserved_by_tx_id = ?`,
+		rowID, rowID)
+	_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_outputs SET spendable = 0 WHERE tx_row_id = ?`, rowID)
+	return dbTx.Commit()
+}
+
+// AbortNoSendByTxID aborts an unbroadcast nosend/unsigned transaction and releases its reserved inputs.
+func (e *Engine) AbortNoSendByTxID(ctx context.Context, txid string) error {
+	if e.sqlDB == nil || txid == "" {
+		return nil
+	}
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+
+	var rowID int64
+	var st string
+	if err := e.sqlDB.QueryRowContext(ctx, `SELECT id, status FROM wallet_txs WHERE txid = ? ORDER BY id DESC LIMIT 1`, txid).Scan(&rowID, &st); err != nil {
+		return nil
+	}
+	if st == StatusCompleted || st == StatusUnproven {
+		return nil
+	}
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbTx.Rollback() }()
+
+	_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_outputs SET reserved_by_tx_id = 0, spent_by_tx_id = 0, spendable = 1 WHERE reserved_by_tx_id = ? OR (spent_by_tx_id = ? AND ? != 'completed')`,
+		rowID, rowID, st)
+	_, _ = dbTx.ExecContext(ctx, `DELETE FROM wallet_outputs WHERE tx_row_id = ?`, rowID)
+	_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_txs SET status = ?, updated_at = ? WHERE id = ?`, StatusAborted, time.Now().Unix(), rowID)
+	e.txCache.Delete(txid)
+	return dbTx.Commit()
+}
+
+// SendNoSendTx broadcasts a previously prepared NoSend transaction through the single SpendGuard chokepoint.
+func (e *Engine) SendNoSendTx(ctx context.Context, txid string) error {
+	if txid == "" {
+		return ErrInvalidArgs
+	}
+	var rowID int64
+	var status string
+	var extSpend, feeSats int64
+	if err := e.readDB.QueryRowContext(ctx,
+		`SELECT id, status, external_spend, fee_sats FROM wallet_txs WHERE txid = ? ORDER BY id DESC LIMIT 1`,
+		txid,
+	).Scan(&rowID, &status, &extSpend, &feeSats); err != nil {
+		return fmt.Errorf("wallet: nosend tx %s not found: %w", txid, err)
+	}
+	if status == StatusCompleted || status == StatusUnproven {
+		return nil
+	}
+	tx, err := e.LoadParsedTx(ctx, txid)
+	if err != nil || tx == nil {
+		return fmt.Errorf("wallet: load nosend tx %s: %w", txid, err)
+	}
+	if feeSats <= 0 {
+		feeSats = int64(ComputeTxFee(tx))
+	}
+	mp, height, bErr := e.broadcastGuarded(ctx, tx, uint64(max(feeSats, 0)), uint64(max(extSpend, 0)))
+	if bErr != nil {
+		if errors.Is(bErr, ErrSpendRejected) {
+			_ = e.AbortNoSendByTxID(ctx, txid)
+			return bErr
+		}
+		_ = e.MarkSubmissionUnknown(ctx, txid)
+		return bErr
+	}
+	newSt := StatusUnproven
+	if mp != nil {
+		newSt = StatusCompleted
+		tx.MerklePath = mp
+	}
+	if err := e.promoteTxStatusAtomic(ctx, promoteTxRequest{
+		dbTxRowID: rowID,
+		txid:      txid,
+		newStatus: newSt,
+		txObj:     tx,
+		mp:        mp,
+		height:    height,
+	}); err != nil {
+		return err
+	}
+	e.txCache.Put(txid, tx)
+	e.fuel.Wake()
+	return nil
+}
+
+// ReconcileOrphanedNoSend reclaims nosend transactions abandoned past ReservationTTL.
+func (e *Engine) ReconcileOrphanedNoSend(ctx context.Context) (int, error) {
+	if e.sqlDB == nil {
+		return 0, nil
+	}
+	cutoff := time.Now().Add(-e.cfg.ReservationTTL).Unix()
+	rows, err := e.readDB.QueryContext(ctx,
+		`SELECT txid FROM wallet_txs WHERE status = 'nosend' AND updated_at <= ? LIMIT 100`,
+		cutoff,
+	)
+	if err != nil {
+		return 0, err
+	}
+	var stale []string
+	for rows.Next() {
+		var txid string
+		if rows.Scan(&txid) == nil && txid != "" {
+			stale = append(stale, txid)
+		}
+	}
+	_ = rows.Close()
+	aborted := 0
+	for _, txid := range stale {
+		if e.AbortNoSendByTxID(ctx, txid) == nil {
+			aborted++
+		}
+	}
+	return aborted, nil
+}
+
+func (e *Engine) verifyOutpointSpent(ctx context.Context, txid string, vout uint32, satoshis uint64, lockScript []byte) (bool, error) {
+	if e.cfg.Chain == nil {
+		return false, nil
+	}
+	spenderID, err := e.cfg.Chain.Spender(ctx, txid, vout)
+	if err != nil || spenderID == "" {
+		return false, err
+	}
+	raw, err := e.cfg.Chain.TxRaw(ctx, spenderID)
+	if err != nil || len(raw) == 0 {
+		return false, err
+	}
+	spendTx, err := guard.ParseTransaction(raw, guard.DefaultBound)
+	if err != nil || !strings.EqualFold(spendTx.TxID().String(), spenderID) {
+		return false, err
+	}
+	vin := -1
+	for i, in := range spendTx.Inputs {
+		if in != nil && in.SourceTXID != nil && strings.EqualFold(in.SourceTXID.String(), txid) && in.SourceTxOutIndex == vout {
+			vin = i
+			break
+		}
+	}
+	if vin < 0 {
+		return false, nil
+	}
+	if mp, _, ok, pErr := e.svc.lookupProof(ctx, spenderID); pErr == nil && ok && mp != nil {
+		return true, nil
+	}
+	ls := new(transaction.TransactionOutput)
+	ls.Satoshis = satoshis
+	lsScript := make([]byte, len(lockScript))
+	copy(lsScript, lockScript)
+	ls.LockingScript = (*
+		// script.Script is []byte
+		scriptAlias)(&lsScript)
+	if err := chronicleVerifyInput(spendTx, vin, ls); err == nil {
+		return true, nil
+	}
+	return false, nil
 }
 
 // SavePendingBRC29 persists BRC-29 derivation nonces BEFORE broadcasting a desktop fund/sweep tx.
@@ -247,9 +726,7 @@ func (e *Engine) MarkPendingBRC29Done(ctx context.Context, id int64) error {
 	return err
 }
 
-// DeletePendingBRC29 deletes a pending BRC-29 journal row after a definite pre-broadcast failure
-// (e.g. user rejected BSV Desktop prompt or SpendGuard pre-flight refusal) so stale rows never
-// stall Monitor's reconciliation pass.
+// DeletePendingBRC29 deletes a pending BRC-29 journal row after a definite pre-broadcast failure.
 func (e *Engine) DeletePendingBRC29(ctx context.Context, id int64) error {
 	if e.sqlDB == nil || id <= 0 {
 		return nil
@@ -291,31 +768,6 @@ func (e *Engine) ListPendingBRC29(ctx context.Context) ([]PendingBRC29Record, er
 	return out, rows.Err()
 }
 
-// TxStatus returns the persisted go-wallet-toolbox transactions.status for txid.
-func (e *Engine) TxStatus(ctx context.Context, txid string) (string, bool) {
-	if e.readDB == nil || txid == "" {
-		return "", false
-	}
-	var st string
-	q := fmt.Sprintf(`SELECT COALESCE(status, '') FROM "%s" WHERE user_id = ? AND tx_id = ? AND deleted_at IS NULL LIMIT 1`, e.tables.transactions)
-	if err := e.readDB.QueryRowContext(ctx, q, e.userID, txid).Scan(&st); err != nil || st == "" {
-		return "", false
-	}
-	return st, true
-}
-
-// HasOutput reports whether outpoint (txid, vout) is already persisted in outputs for this user.
-func (e *Engine) HasOutput(ctx context.Context, txid string, vout uint32) bool {
-	if e.readDB == nil || txid == "" {
-		return false
-	}
-	var one int
-	q := fmt.Sprintf(`SELECT 1 FROM "%s" o INNER JOIN "%s" t ON t.id = o.transaction_id WHERE o.user_id = ? AND t.tx_id = ? AND o.vout = ? AND o.deleted_at IS NULL AND t.deleted_at IS NULL LIMIT 1`, e.tables.outputs, e.tables.transactions)
-	return e.readDB.QueryRowContext(ctx, q, e.userID, txid, vout).Scan(&one) == nil
-}
-
-// findTxByLockingScript scans local outputs for a transaction containing lockScriptHex (used by ReconcilePendingBRC29
-// when a crash occurred after broadcast but before UpdatePendingBRC29Tx persisted tx_id/atomic_beef).
 func (e *Engine) findTxByLockingScript(ctx context.Context, lockScriptHex string) (string, uint32, []byte) {
 	if e.readDB == nil || lockScriptHex == "" {
 		return "", 0, nil
@@ -324,10 +776,12 @@ func (e *Engine) findTxByLockingScript(ctx context.Context, lockScriptHex string
 	if err != nil || len(wantBytes) == 0 {
 		return "", 0, nil
 	}
-	q := fmt.Sprintf(`SELECT COALESCE(t.tx_id, ''), o.vout FROM "%s" o INNER JOIN "%s" t ON t.id = o.transaction_id WHERE o.user_id = ? AND o.deleted_at IS NULL AND t.deleted_at IS NULL AND t.tx_id IS NOT NULL AND t.tx_id != '' AND o.locking_script = ? ORDER BY o.id DESC LIMIT 1`, e.tables.outputs, e.tables.transactions)
 	var txid string
 	var vout uint32
-	if err := e.readDB.QueryRowContext(ctx, q, e.userID, wantBytes).Scan(&txid, &vout); err != nil || txid == "" {
+	if err := e.readDB.QueryRowContext(ctx,
+		`SELECT txid, vout FROM wallet_outputs WHERE locking_script = ? AND txid != '' ORDER BY id DESC LIMIT 1`,
+		wantBytes,
+	).Scan(&txid, &vout); err != nil || txid == "" {
 		return "", 0, nil
 	}
 	tx, tErr := e.LoadParsedTx(ctx, txid)
@@ -338,91 +792,10 @@ func (e *Engine) findTxByLockingScript(ctx context.Context, lockScriptHex string
 	return txid, vout, beef
 }
 
-// LoadParsedTx resolves a transaction by txid from LRU cache or go-wallet-toolbox KnownTx storage,
-// hydrating unmined parent inputs from InputBEEF and SQLite known_txes before caching.
-func (e *Engine) LoadParsedTx(ctx context.Context, txid string) (*transaction.Transaction, error) {
-	if tx, ok := e.txCache.Get(txid); ok && tx != nil {
-		return tx, nil
+func decodeB64Bytes(s string) []byte {
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil
 	}
-	loader := e.svc.dbLoader(ctx)
-	if beef, err := e.provider.GetBeefForTransaction(ctx, txid, wdk.StorageGetBeefOptions{IgnoreServices: true}); err == nil && beef != nil {
-		if tx := beef.FindTransaction(txid); tx != nil {
-			hydrateInputs(tx, beef, e.txCache, loader, 0, e.cfg.MaxUnprovenDepth)
-			e.txCache.Put(txid, tx)
-			return tx, nil
-		}
-	}
-	if tx, ok := e.loadParsedTxFromKnownEntity(ctx, txid, loader); ok {
-		return tx, nil
-	}
-	return nil, fmt.Errorf("wallet: tx %s not found", txid)
-}
-
-func (e *Engine) loadParsedTxFromKnownEntity(ctx context.Context, txid string, loader func(string) *transaction.Transaction) (*transaction.Transaction, bool) {
-	ktxs, err := e.provider.KnownTxEntity().Read().TxID(txid).Find(ctx)
-	if err != nil || len(ktxs) == 0 || len(ktxs[0].RawTx) == 0 {
-		return nil, false
-	}
-	ktx := ktxs[0]
-	tx, pErr := transaction.NewTransactionFromBytes(ktx.RawTx)
-	if pErr != nil {
-		return nil, false
-	}
-	if len(ktx.MerklePath) > 0 {
-		if mp, mpErr := transaction.NewMerklePathFromBinary(ktx.MerklePath); mpErr == nil {
-			tx.MerklePath = mp
-		}
-	}
-	if tx.MerklePath == nil {
-		var inBeef *transaction.Beef
-		if len(ktx.InputBEEF) > 0 {
-			inBeef, _, _, _ = guard.ParseBEEF(ktx.InputBEEF, guard.DefaultBound)
-		}
-		hydrateInputs(tx, inBeef, e.txCache, loader, 0, e.cfg.MaxUnprovenDepth)
-	}
-	e.txCache.Put(txid, tx)
-	return tx, true
-}
-
-func (e *Engine) CacheTx(tx *transaction.Transaction) {
-	if tx != nil {
-		e.txCache.Put(tx.TxID().String(), tx)
-	}
-}
-
-// TxFeeSats computes the exact fee paid by a wallet transaction from its hydrated inputs/outputs.
-func (e *Engine) TxFeeSats(ctx context.Context, txid string) uint64 {
-	tx, err := e.LoadParsedTx(ctx, txid)
-	if err != nil || tx == nil {
-		return 0
-	}
-	return ComputeTxFee(tx)
-}
-
-// ComputeTxFee computes the exact fee paid by a hydrated transaction (inTotal - outTotal, or 0 if incomplete).
-func ComputeTxFee(tx *transaction.Transaction) uint64 {
-	if tx == nil {
-		return 0
-	}
-	var inTotal, outTotal uint64
-	for _, in := range tx.Inputs {
-		if in.SourceTransaction == nil || int(in.SourceTxOutIndex) >= len(in.SourceTransaction.Outputs) {
-			return 0
-		}
-		inTotal += in.SourceTransaction.Outputs[in.SourceTxOutIndex].Satoshis
-	}
-	for _, o := range tx.Outputs {
-		outTotal += o.Satoshis
-	}
-	if inTotal > outTotal {
-		return inTotal - outTotal
-	}
-	return 0
-}
-
-func (e *Engine) estimateFeeSats(ctx context.Context, inputs, outputs int) uint64 {
-	rate := e.FeeRateSatPerKB(ctx)
-	bytesEst := uint64(10 + inputs*148 + outputs*34)
-	fee := max((bytesEst*rate+999)/1000, 1)
-	return fee
+	return b
 }

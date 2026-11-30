@@ -55,16 +55,15 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 		DataDir:           t.TempDir(),
 		SharedMemoryChain: shared,
 		FastStore:         fs,
-		EnableFastLane:    fastMode,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = port.Close() }) //nolint:contextcheck // external non-ctx dependency
 
-	if fastMode {
-		if _, pErr := port.ProvisionFastLane(runCtx, 64, 5_000); pErr != nil {
-			t.Fatalf("ProvisionFastLane: %v", pErr)
+	if fastMode && port.Engine() != nil {
+		if _, pErr := port.Engine().FuelKeeper().WarmFuel(runCtx, 64, 5_000); pErr != nil {
+			t.Fatalf("WarmFuel: %v", pErr)
 		}
 	}
 
@@ -192,11 +191,11 @@ func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 	shared := chain.NewSharedMemoryChain()
 
 	spineSched := hub.DefaultFeeSchedule(hub.PresetSpineWholesale)
-	if spineSched.SubmitWantSats != 0 || spineSched.SubmitOfferSats != 0 || spineSched.SubmitAnnounceSats != 0 || spineSched.EgressSatsPer100Events != 5 {
+	if spineSched.EgressSatsPer100Events != 5 {
 		t.Fatalf("unexpected PresetSpineWholesale schedule: %+v", spineSched)
 	}
 	leafRetailSched := hub.DefaultFeeSchedule(hub.PresetLightBSVEgress)
-	if leafRetailSched.SubmitWantSats != 0 || leafRetailSched.SubmitOfferSats != 0 || leafRetailSched.BboxSendSats != 0 || leafRetailSched.EgressSatsPer100Events != 12 {
+	if leafRetailSched.EgressSatsPer100Events != 12 {
 		t.Fatalf("unexpected PresetLightBSVEgress schedule: %+v", leafRetailSched)
 	}
 
@@ -421,7 +420,6 @@ func TestConcurrentMicroTradeBurstZeroDeadlock(t *testing.T) {
 		Network:         "memory",
 		EnableBbox:      true,
 		EnableBstore:    true,
-		EnableFastStore: true,
 		MaxAdmitsPerMin: 10_000,
 		ChainTracker:    shared,
 	})

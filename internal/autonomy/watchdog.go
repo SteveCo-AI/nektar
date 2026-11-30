@@ -35,13 +35,6 @@ const (
 )
 
 var (
-	// DefaultNTPServers lists independent public SNTP pools queried for median clock-skew detection.
-	DefaultNTPServers = []string{
-		"time.cloudflare.com",
-		"pool.ntp.org",
-		"time.google.com",
-	}
-
 	// ErrClockSkewTripped indicates local system time drifted past the safety guard inside the ±60s SSE replay window.
 	ErrClockSkewTripped = errors.New("autonomy: autonomous spending paused due to system clock skew")
 	// ErrSpendBreakerOpen indicates the anomaly circuit breaker opened after repeated settlement failures or slashing bursts.
@@ -50,10 +43,9 @@ var (
 	ErrPeerBreakerOpen = errors.New("autonomy: peer seller temporarily isolated by circuit breaker")
 )
 
-// Config configures the Nektar autonomy safety Watchdog (consensus BSV MTP clock-skew guard + gobreaker circuit breakers).
+// Config configures the Nektar autonomy safety Watchdog (consensus BSV PoW MTP clock-skew guard + gobreaker circuit breakers).
 type Config struct {
 	Network                 string
-	NTPServers              []string
 	HTTPDateURLs            []string
 	MaxMTPDrift             time.Duration
 	PollInterval            time.Duration
@@ -69,11 +61,9 @@ type Config struct {
 	PeerConsecutiveFailures uint32
 	// ConsensusTipProbe queries witnessed BSV PoW header tip & 11-block MedianTimePast (zero SNTP side-channel).
 	ConsensusTipProbe func(ctx context.Context) (tipUnix uint32, mtpUnix uint32, err error)
-	// NTPProbe optionally overrides clock-offset sampling in unit tests.
-	NTPProbe   func(ctx context.Context, server string) (time.Duration, error)
-	HTTPClient *http.Client
-	Now        func() time.Time
-	OnTrip     func(reason string)
+	HTTPClient        *http.Client
+	Now               func() time.Time
+	OnTrip            func(reason string)
 }
 
 // Status is the JSON-serializable operational snapshot exposed to nektar doctor, /state, and /v1/metrics.
@@ -127,18 +117,6 @@ type Watchdog struct {
 	wg      sync.WaitGroup
 }
 
-// ParseNTPServersEnv splits a comma-separated host list string into clean hostnames.
-func ParseNTPServersEnv(raw string) []string {
-	var out []string
-	for part := range strings.SplitSeq(raw, ",") {
-		s := strings.TrimSpace(part)
-		if s != "" {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
 // DefaultConfigFromEnv builds a Watchdog Config honoring NEKTAR_MAX_MTP_DRIFT_MIN and network defaults.
 func DefaultConfigFromEnv(network string, httpDateURLs []string, onTrip func(string)) Config {
 	maxDrift := DefaultMaxMTPDrift
@@ -157,9 +135,6 @@ func DefaultConfigFromEnv(network string, httpDateURLs []string, onTrip func(str
 
 // NewWatchdog constructs a Watchdog with fail-closed defaults.
 func NewWatchdog(cfg Config) *Watchdog {
-	if len(cfg.NTPServers) == 0 {
-		cfg.NTPServers = append([]string(nil), DefaultNTPServers...)
-	}
 	if cfg.MaxMTPDrift <= 0 {
 		cfg.MaxMTPDrift = DefaultMaxMTPDrift
 	}
@@ -203,7 +178,7 @@ func NewWatchdog(cfg Config) *Watchdog {
 		cfg.HTTPClient = core.SafeHTTPClientForNetwork(cfg.Network, 4*time.Second)
 	}
 	initClockStatus := "pending"
-	if cfg.NTPProbe == nil && cfg.ConsensusTipProbe == nil && len(cfg.HTTPDateURLs) == 0 {
+	if cfg.ConsensusTipProbe == nil && len(cfg.HTTPDateURLs) == 0 {
 		initClockStatus = "disabled"
 	}
 
@@ -256,7 +231,7 @@ func (w *Watchdog) newPeerBreaker(sellerPub string) *gobreaker.CircuitBreaker[st
 
 // Start launches the periodic consensus header / HTTPS clock-skew monitoring loop (no-op when disabled on memory network).
 func (w *Watchdog) Start(ctx context.Context) {
-	if w == nil || (w.cfg.NTPProbe == nil && w.cfg.ConsensusTipProbe == nil && len(w.cfg.HTTPDateURLs) == 0) {
+	if w == nil || (w.cfg.ConsensusTipProbe == nil && len(w.cfg.HTTPDateURLs) == 0) {
 		return
 	}
 	w.startMu.Lock()
@@ -347,44 +322,13 @@ func (w *Watchdog) probeConsensusTip(ctx context.Context) (time.Duration, string
 	return 0, "bsv-headers:mtp", true, nil
 }
 
-// CheckClockNow verifies local clock alignment against PoW-witnessed BSV headers (MedianTimePast/tip)
-// and configured HTTPS Hub Date headers (or optional test probe), updating trip/recovery hysteresis.
+// CheckClockNow verifies local clock alignment strictly against PoW-witnessed BSV headers (MedianTimePast/tip)
+// and configured HTTPS Hub Date headers (zero UDP SNTP side-channels), updating trip/recovery hysteresis.
 func (w *Watchdog) CheckClockNow(ctx context.Context) (time.Duration, error) {
-	if w == nil || (w.cfg.NTPProbe == nil && w.cfg.ConsensusTipProbe == nil && len(w.cfg.HTTPDateURLs) == 0) {
+	if w == nil || (w.cfg.ConsensusTipProbe == nil && len(w.cfg.HTTPDateURLs) == 0) {
 		return 0, nil
 	}
 	var lastErr error
-	if w.cfg.NTPProbe != nil {
-		type sample struct {
-			server string
-			offset time.Duration
-			err    error
-		}
-		servers := w.cfg.NTPServers
-		results := make(chan sample, len(servers))
-		for _, srv := range servers {
-			go func(host string) {
-				off, err := w.cfg.NTPProbe(ctx, host)
-				results <- sample{server: host, offset: off, err: err}
-			}(srv)
-		}
-		var good []sample
-		for range servers {
-			s := <-results
-			if s.err == nil {
-				good = append(good, s)
-			} else {
-				lastErr = s.err
-			}
-		}
-		if len(good) > 0 {
-			sort.Slice(good, func(i, j int) bool { return good[i].offset < good[j].offset })
-			med := good[len(good)/2]
-			w.applyClockSample(med.offset, med.server, false, nil)
-			return med.offset, nil
-		}
-	}
-
 	if off, src, ok, cErr := w.probeConsensusTip(ctx); ok {
 		w.applyClockSample(off, src, strings.HasPrefix(src, "http:"), lastErr)
 		return off, nil
@@ -393,7 +337,7 @@ func (w *Watchdog) CheckClockNow(ctx context.Context) (time.Duration, error) {
 	}
 
 	if off, src, ok := w.probeHTTPDate(ctx); ok {
-		degraded := w.cfg.NTPProbe != nil || w.cfg.ConsensusTipProbe != nil
+		degraded := w.cfg.ConsensusTipProbe != nil
 		w.applyClockSample(off, src, degraded, lastErr)
 		return off, nil
 	}

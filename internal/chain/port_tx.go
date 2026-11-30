@@ -141,13 +141,6 @@ func (p *Port) BuildBRC29Tx(ctx context.Context, toIdentityKey string, sats uint
 		}
 		return sr.Tx, sr.FeeSats, sr.Satoshis + sr.FeeSats, sr, true, nil
 	}
-	if fl := p.engine.FastLane(); fl != nil && fl.AvailableUTXOs() > 0 {
-		if sr, fErr := fl.PrepareFastBRC29(ctx, toIdentityKey, sats); fErr == nil && sr != nil {
-			return sr.Tx, sr.FeeSats, sr.Satoshis + sr.FeeSats, sr, false, nil
-		} else if !errors.Is(fErr, nwallet.ErrFastLaneUnavailable) {
-			return nil, 0, 0, nil, false, fErr
-		}
-	}
 	preB64, sufB64 := randomBRC29Nonce()
 	lockScript, err := p.signer.PaymentDestination(ctx, strings.TrimSpace(toIdentityKey), preB64, sufB64)
 	if err != nil {
@@ -210,16 +203,6 @@ func (p *Port) Broadcast(ctx context.Context, tx *transaction.Transaction, feeSa
 	// Client mode: BuildFundedTx already broadcast via remote BRC-100 CreateAction (and ran SpendGuard).
 	if p.engine == nil && p.hasClientTx(txid) {
 		return txid, nil
-	}
-
-	// FastLanePool prepared BRC-29 payment: enforce SpendGuard + commit WAL + broadcast in <50us (zero GORM/SQLite).
-	if p.engine != nil {
-		if fl := p.engine.FastLane(); fl != nil && fl.HasPrepared(txid) {
-			if err := fl.BroadcastPrepared(ctx, txid); err != nil {
-				return "", err
-			}
-			return txid, nil
-		}
 	}
 
 	// Consult durable wallet.sqlite status (sole source of truth; no RAM shadow) so restarts/retries

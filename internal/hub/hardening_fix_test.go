@@ -110,11 +110,9 @@ func TestAllowPubRateHardCapAndPrefixRejectsPipe(t *testing.T) {
 	for i := range maxRateBuckets + 200 {
 		node.allowPubRate(fmt.Sprintf("pub-%d", i))
 	}
-	node.mu.RLock()
-	rateCount := len(node.rates)
-	node.mu.RUnlock()
+	rateCount := node.pubBudget.Size()
 	if rateCount > maxRateBuckets {
-		t.Fatalf("expected n.rates len <= %d, got %d", maxRateBuckets, rateCount)
+		t.Fatalf("expected pubBudget size <= %d, got %d", maxRateBuckets, rateCount)
 	}
 
 	prices := ParseLookupPrices("bad|class=10,good=5")

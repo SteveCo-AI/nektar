@@ -58,7 +58,7 @@ func newFastMockBroadcaster() *fastMockBroadcaster {
 		validRoots: make(map[uint32]map[string]bool),
 		fallback:   chain.NewSharedMemoryChain(),
 	}
-	m.tipHeight.Store(200)
+	m.tipHeight.Store(10_000)
 	for i := range m.shards {
 		m.shards[i].txs = make(map[string]*transaction.Transaction, 256)
 		m.shards[i].spent = make(map[string]string, 256)
@@ -150,23 +150,29 @@ func (m *fastMockBroadcaster) IsValidRootForHeight(ctx context.Context, root *ch
 	return false, nil
 }
 
-func (m *fastMockBroadcaster) CurrentHeight(_ context.Context) (uint32, error) {
-	return m.tipHeight.Load(), nil
+func (m *fastMockBroadcaster) CurrentHeight(ctx context.Context) (uint32, error) {
+	h := m.tipHeight.Load()
+	if m.fallback != nil {
+		if fh, err := m.fallback.CurrentHeight(ctx); err == nil && fh+100 > h {
+			h = fh + 100
+		}
+	}
+	return h, nil
 }
 
-// SeedBuyerFastLane creates numUTXOs compact 1-output confirmed funding txs paying the buyer's
-// BRC-43 funding script, registers their Merkle roots on the mock ChainTracker, and loads all outputs
-// into the buyer's 64-shard Pebble FastLanePool (keeping every payment AtomicBEEF ~450 bytes!).
-func (m *fastMockBroadcaster) SeedBuyerFastLane(tb testing.TB, buyer *chain.Port, numUTXOs int, satsEach uint64) {
+// SeedBuyerFuel creates numUTXOs compact 1-output confirmed funding txs paying the buyer's
+// BRC-43 funding script, registers their Merkle roots on the mock ChainTracker, and seeds them
+// directly into the buyer's zero-GORM bwallet-backed Engine (keeping every payment AtomicBEEF ~450 bytes!).
+func (m *fastMockBroadcaster) SeedBuyerFuel(tb testing.TB, buyer *chain.Port, numUTXOs int, satsEach uint64) {
 	tb.Helper()
-	if buyer == nil || buyer.Engine() == nil || buyer.FastLane() == nil {
-		tb.Fatalf("buyer wallet FastLanePool is not initialized")
+	if buyer == nil || buyer.Engine() == nil {
+		tb.Fatalf("buyer wallet Engine is not initialized")
 	}
 	lockScript := buyer.Engine().FundScript()
 	height := uint32(100)
 	isTx := true
 
-	utxos := make([]nwallet.FastLaneUTXO, 0, numUTXOs)
+	seeded := make([]nwallet.SeedCoinbase, 0, numUTXOs)
 	m.rootsMu.Lock()
 	if m.validRoots[height] == nil {
 		m.validRoots[height] = make(map[string]bool, numUTXOs)
@@ -200,18 +206,18 @@ func (m *fastMockBroadcaster) SeedBuyerFastLane(tb testing.TB, buyer *chain.Port
 		tsh.txs[txHash.String()] = tx
 		tsh.mu.Unlock()
 
-		utxos = append(utxos, nwallet.FastLaneUTXO{
-			TxID:          txHash.String(),
-			Vout:          0,
-			Satoshis:      satsEach,
-			UnprovenDepth: 0,
-			SourceTx:      tx,
+		seeded = append(seeded, nwallet.SeedCoinbase{
+			Tx:         tx,
+			Vout:       0,
+			MerklePath: mp,
+			Height:     height,
+			Basket:     nwallet.BasketFuel,
 		})
 	}
 	m.rootsMu.Unlock()
 
-	if err := buyer.SeedFastLaneUTXOs(utxos); err != nil {
-		tb.Fatalf("SeedFastLaneUTXOs: %v", err)
+	if err := buyer.Engine().SeedCoinbaseOutputsBatch(context.Background(), seeded); err != nil {
+		tb.Fatalf("SeedCoinbaseOutputsBatch: %v", err)
 	}
 }
 
@@ -265,9 +271,7 @@ func openFastScaleNode(
 		FastBroadcaster:   mockARC,
 		TestTracker:       mockARC,
 		FastStore:         fs,
-		EnableFastLane:    true,
 		SpendGuard: core.SpendGuardOpts{
-			// In-memory SpendGuard caps enforced synchronously on every FastLane BRC-29 tx.
 			MaxFeeSatsPerTx: 50_000,
 			MaxSpendSatsDay: 500_000_000,
 		},
@@ -278,7 +282,7 @@ func openFastScaleNode(
 	tb.Cleanup(func() { _ = port.Close() })
 
 	if seedUTXOs > 0 {
-		mockARC.SeedBuyerFastLane(tb, port, seedUTXOs, 200_000)
+		mockARC.SeedBuyerFuel(tb, port, seedUTXOs, 200_000)
 	}
 
 	objStore, err := bstack.NewFileObjectStore(dir)
@@ -453,7 +457,6 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 		hNode, err := hub.NewNode(hub.Config{
 			Network:         "memory",
 			DBPath:          ":memory:",
-			EnableFastStore: true,
 			Lanes:           lanes,
 			MaxAdmitsPerMin: 10_000_000,
 			PropagationOff:  true,

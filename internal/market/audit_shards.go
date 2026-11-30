@@ -5,12 +5,13 @@ import (
 	"encoding/hex"
 	"errors"
 
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-// DealAuditEntry is the canonical record committed into the __deals__ NektarAnchor system shard.
+// DealAuditEntry is the canonical JSONL record emitted onto the LightBSV `blogs` audit stream (`tm_log_nektar_nektarlogs`).
 type DealAuditEntry struct {
 	Kind          string `json:"kind"`
 	DealID        string `json:"dealId"`
@@ -26,7 +27,7 @@ type DealAuditEntry struct {
 	SettledAt     int64  `json:"settledAt"`
 }
 
-// PolicyAuditEntry is the canonical record committed into the __policies__ NektarAnchor system shard.
+// PolicyAuditEntry is the canonical JSONL record emitted onto the LightBSV `blogs` audit stream (`tm_log_nektar_nektarlogs`).
 type PolicyAuditEntry struct {
 	Kind        string   `json:"kind"`
 	PolicyID    string   `json:"policyId"`
@@ -42,9 +43,9 @@ type PolicyAuditEntry struct {
 	ApprovedAt  int64    `json:"approvedAt"`
 }
 
-// CommitDealAudit commits a canonical settled DealReceipt digest into the reserved __deals__
-// system shard (inheriting per-fragment prev_leaf chaining and NektarAnchor.Append() singleton anchoring).
-func CommitDealAudit(ctx context.Context, mem *memory.Service, rcp DealReceipt, autoAnchor bool) (*store.FragmentRecord, *store.BatchAnchor, error) {
+// CommitDealAudit emits a canonical settled DealReceipt digest as a LightBSV `blogs` `blb\x01` batch
+// carrier onto `tm_log_nektar_nektarlogs` (and mines an RFC 6962 `bla\x01` interval anchor when autoAnchor is true).
+func CommitDealAudit(ctx context.Context, mem *memory.Service, rcp DealReceipt, autoAnchor bool) (*bstack.BlogsBatchResult, *bstack.BlogsAnchorResult, error) {
 	if mem == nil {
 		return nil, nil, errors.New("market: nil memory service for CommitDealAudit")
 	}
@@ -66,12 +67,12 @@ func CommitDealAudit(ctx context.Context, mem *memory.Service, rcp DealReceipt, 
 		Bilateral:     rcp.BuyerSig != "" && rcp.SellerSig != "",
 		SettledAt:     rcp.SettledAt,
 	}
-	return mem.CommitSystemAuditRecord(ctx, memory.DealsShard, "deal_receipt", entry, autoAnchor)
+	return mem.AppendAuditEvent(ctx, entry, autoAnchor)
 }
 
-// CommitPolicyAudit commits a canonical OperatorPolicyRecord commitment into the reserved __policies__
-// system shard (inheriting per-fragment prev_leaf chaining and NektarAnchor.Append() singleton anchoring).
-func CommitPolicyAudit(ctx context.Context, mem *memory.Service, rec store.OperatorPolicyRecord, autoAnchor bool) (*store.FragmentRecord, *store.BatchAnchor, error) {
+// CommitPolicyAudit emits a canonical OperatorPolicyRecord commitment as a LightBSV `blogs` `blb\x01` batch
+// carrier onto `tm_log_nektar_nektarlogs` (and mines an RFC 6962 `bla\x01` interval anchor when autoAnchor is true).
+func CommitPolicyAudit(ctx context.Context, mem *memory.Service, rec store.OperatorPolicyRecord, autoAnchor bool) (*bstack.BlogsBatchResult, *bstack.BlogsAnchorResult, error) {
 	if mem == nil {
 		return nil, nil, errors.New("market: nil memory service for CommitPolicyAudit")
 	}
@@ -89,5 +90,5 @@ func CommitPolicyAudit(ctx context.Context, mem *memory.Service, rec store.Opera
 		ApprovedBy:  rec.ApprovedBy,
 		ApprovedAt:  rec.ApprovedAt,
 	}
-	return mem.CommitSystemAuditRecord(ctx, memory.PoliciesShard, "operator_policy", entry, autoAnchor)
+	return mem.AppendAuditEvent(ctx, entry, autoAnchor)
 }

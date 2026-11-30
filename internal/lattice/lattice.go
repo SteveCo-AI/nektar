@@ -551,9 +551,14 @@ func resolveDomainKeyFromClearance(shard string, epoch uint64, target string, cl
 	return zero, fmt.Errorf("%w: target domain %q", ErrDomainAccess, target)
 }
 
-// SealClearanceForRecipient encrypts a Clearance bundle end-to-end to recipientPubHex
-// via ephemeral secp256k1 ECDH + HKDF-SHA256 + AES-256-GCM (bstack.SealBboxBody).
-func SealClearanceForRecipient(recipientPubHex string, clr *Clearance) (json.RawMessage, error) {
+// SealClearanceForRecipient seals a Clearance bundle end-to-end to recipientPubHex using
+// LightBSV's canonical BRC-169 + BRC-78 `boxrec.SealEnvelope` (via `bstack.SealNativeBboxEnvelope`).
+func SealClearanceForRecipient(
+	ctx context.Context,
+	senderWallet sdkwallet.Interface,
+	senderPubHex, recipientPubHex string,
+	clr *Clearance,
+) (json.RawMessage, error) {
 	if clr == nil {
 		return nil, errors.New("lattice: nil clearance")
 	}
@@ -562,18 +567,27 @@ func SealClearanceForRecipient(recipientPubHex string, clr *Clearance) (json.Raw
 		return nil, err
 	}
 	defer core.ZeroBytes(raw)
-	aad := core.Concat([]byte("nektar:lattice:clearance:v1"), core.Field([]byte(clr.Shard)), core.U64LE(clr.Epoch), core.Field([]byte(recipientPubHex)))
-	return bstack.SealBboxBody(recipientPubHex, aad, raw)
+	office := bstack.NormalizeBboxOffice("nektar")
+	aad := core.Concat([]byte("nektar:lattice:clearance:v2"), core.Field([]byte(clr.Shard)), core.U64LE(clr.Epoch), core.Field([]byte(recipientPubHex)))
+	env, _, err := bstack.SealNativeBboxEnvelope(ctx, senderWallet, office, "clearance", senderPubHex, recipientPubHex, aad, raw, 1, 0)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(env.Content), nil
 }
 
-// OpenSealedClearance decrypts a Clearance bundle addressed to opener via BboxOpener.
-func OpenSealedClearance(opener bstack.BboxOpener, shard string, epoch uint64, sealed json.RawMessage) (*Clearance, error) {
-	if opener == nil || len(opener.PubCompressed()) != 33 {
-		return nil, errors.New("lattice: nil recipient opener")
-	}
-	recPub := hex.EncodeToString(opener.PubCompressed())
-	aad := core.Concat([]byte("nektar:lattice:clearance:v1"), core.Field([]byte(shard)), core.U64LE(epoch), core.Field([]byte(recPub)))
-	pt, err := bstack.OpenBboxBodyWithSigner(opener, aad, sealed)
+// OpenSealedClearance verifies and decrypts a BRC-169 + BRC-78 sealed Clearance bundle via `boxrec.Open`.
+func OpenSealedClearance(
+	ctx context.Context,
+	recipientWallet sdkwallet.Interface,
+	senderPubHex, recipientPubHex string,
+	shard string,
+	epoch uint64,
+	sealed json.RawMessage,
+) (*Clearance, error) {
+	office := bstack.NormalizeBboxOffice("nektar")
+	aad := core.Concat([]byte("nektar:lattice:clearance:v2"), core.Field([]byte(shard)), core.U64LE(epoch), core.Field([]byte(recipientPubHex)))
+	pt, err := bstack.OpenNativeBboxContent(ctx, recipientWallet, office, "clearance", senderPubHex, recipientPubHex, 1, 0, aad, sealed)
 	if err != nil {
 		return nil, err
 	}

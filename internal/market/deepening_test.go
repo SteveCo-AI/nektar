@@ -40,9 +40,7 @@ func TestTripleEntryDealReceiptBilateralSelectiveDisclosureAndTamper(t *testing.
 		pc,
 		true,
 	)
-	if err := policy.SignDecisionReceipt(sellerPub, func(d []byte) ([]byte, error) {
-		return sellerMem.Chain().SignDigest(ctx, d)
-	}, &cedarRcp); err != nil {
+	if err := policy.SignDecisionReceipt(ctx, sellerMem.Chain().WalletInterface(), "nektar", &cedarRcp); err != nil {
 		t.Fatalf("SignDecisionReceipt: %v", err)
 	}
 

@@ -1,15 +1,28 @@
 package server
 
 import (
+	"context"
+	"encoding/hex"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
+
+	"github.com/lightwebinc/bweb/siterec"
+
+	"github.com/kryptokrates/nektar/internal/bstack"
 )
+
+func uiBwebSiteEnv() string {
+	return os.Getenv("NEKTAR_UI_BWEB_SITE")
+}
 
 func (a *App) registerBwebAndVerifyPortalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /verify", a.handleFragmentVerifyPortal)
+	mux.HandleFunc("HEAD /verify", a.handleFragmentVerifyPortal)
 	mux.HandleFunc("GET /bweb/{site}/{path...}", a.handleBwebServe)
 	mux.HandleFunc("HEAD /bweb/{site}/{path...}", a.handleBwebServe)
 	mux.Handle("POST /v1/bweb/publish", a.withOperatorAuth(http.HandlerFunc(a.handleBwebPublish)))
@@ -99,14 +112,7 @@ func (a *App) handleBwebUnblock451(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "site": strings.ToLower(site)})
 }
 
-// handleFragmentVerifyPortal serves a zero-external-dependency, fragment-preserving (`#nektarr1.<token>`)
-// static verification portal compatible with LightBSV `bweb` hosting (zero token leakage in URL path/query).
-func (a *App) handleFragmentVerifyPortal(w http.ResponseWriter, _ *http.Request) {
-	a.verifyViews.Add(1)
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, `<!doctype html><html><head><meta charset="utf-8"><title>Nektar Universal Receipt Verifier (#nektarr1.*)</title>
+const fragmentVerifyPortalHTML = `<!doctype html><html><head><meta charset="utf-8"><title>Nektar Universal Receipt Verifier (#nektarr1.*)</title>
 <meta name="referrer" content="no-referrer">
 <style>
 body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:1rem;background:#120e0c;color:#ece7e4}
@@ -169,5 +175,69 @@ pre{background:#120e0c;border:1px solid #3a2f28;border-radius:8px;padding:.75rem
     }
   });
 })();
-</script></body></html>`)
+</script></body></html>`
+
+func (a *App) buildEmbeddedUIBwebRegistry() (*bstack.BwebRegistry, string) {
+	uiSub, err := fs.Sub(uiDistFS, "ui_dist")
+	if err != nil {
+		return nil, ""
+	}
+	files := make(map[string][]byte, 32)
+	_ = fs.WalkDir(uiSub, ".", func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil || d == nil || d.IsDir() {
+			return nil
+		}
+		cleanKey := strings.TrimPrefix(p, "/")
+		if !siterec.ValidKey(cleanKey) {
+			return nil
+		}
+		if raw, rErr := fs.ReadFile(uiSub, p); rErr == nil {
+			files[cleanKey] = raw
+		}
+		return nil
+	})
+	files["verify/index.html"] = []byte(fragmentVerifyPortalHTML)
+
+	var ownerPub []byte
+	if a.mem != nil && a.mem.Chain() != nil {
+		ownerPub, _ = hex.DecodeString(a.mem.Chain().IdentityPubHex())
+	}
+	if len(ownerPub) != 33 {
+		ownerPub = append([]byte{0x02}, make([]byte, 32)...)
+		ownerPub[32] = 0x01
+	}
+
+	reg := bstack.NewBwebRegistry(nil, nil)
+	bundle, err := reg.Publish(context.Background(), nil, bstack.BwebPublishInput{
+		Bucket:   bstack.NormalizeBstoreBucket("nektarui"),
+		OwnerPub: ownerPub,
+		Seq:      0,
+		Hosts:    []string{"ui.nektar.local"},
+		Index:    "index.html",
+		Headers: []siterec.Rule{{
+			Prefix: "/verify",
+			Set:    []siterec.Header{{Name: "Referrer-Policy", Value: "no-referrer"}},
+		}},
+		Files: files,
+	})
+	if err != nil || bundle == nil {
+		return nil, ""
+	}
+	a.uiBwebReg = reg
+	a.uiBwebSiteID = bundle.SiteIDHex
+	return reg, bundle.SiteIDHex
+}
+
+// handleFragmentVerifyPortal serves the fragment-preserving (`#nektarr1.<token>`) receipt verifier
+// directly through the LightBSV `bweb` origin registry (`Bweb-Site`, `Bweb-Root`, `ETag: "<sha256>"`).
+func (a *App) handleFragmentVerifyPortal(w http.ResponseWriter, r *http.Request) {
+	a.verifyViews.Add(1)
+	if a.uiBwebReg != nil && a.uiBwebSiteID != "" {
+		a.uiBwebReg.ServeSiteHTTP(w, r, a.uiBwebSiteID, "/verify/")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, fragmentVerifyPortalHTML)
 }

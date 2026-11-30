@@ -73,18 +73,7 @@ func (p *Port) InternalizeBRC29(ctx context.Context, beef []byte, outputIndex ui
 	if uint64(outputIndex) >= uint64(len(tx.Outputs)) {
 		return 0, fmt.Errorf("chain: BRC-29 outputIndex %d out of range", outputIndex)
 	}
-	// Fast-lane zero-GORM internalization: SPV already verified above; commit incoming BRC-29 UTXO + BEEF
-	// atomically into Pebble WAL in ~50us without blocking Seller's HandlePurchase on wallet.sqlite GORM!
-	if p.engine != nil {
-		if fl := p.engine.FastLane(); fl != nil {
-			if err := fl.RecordIncomingBRC29(tx, outputIndex, prefixB64, suffixB64, senderPubHex, beef); err != nil {
-				return 0, fmt.Errorf("chain: fast-lane internalize BRC-29: %w", err)
-			}
-			return tx.Outputs[outputIndex].Satoshis, nil
-		}
-	}
-	// Mark incoming internalization so go-wallet-toolbox's BackgroundBroadcast never charges the
-	// buyer's change output against the seller's SpendGuard budget.
+	// Mark incoming internalization so incoming relay never charges the buyer's change against the seller's SpendGuard.
 	intCtx := nwallet.WithIncomingInternalize(ctx)
 	res, err := p.wallet.InternalizeAction(intCtx, sdkwallet.InternalizeActionArgs{
 		Tx:          beef,

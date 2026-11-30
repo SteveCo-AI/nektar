@@ -5,13 +5,10 @@ import (
 	"fmt"
 	"sync"
 	"time"
-
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk/primitives"
 )
 
-// FuelKeeper maintains go-wallet-toolbox's two-tier StrategyThroughput UTXO hierarchy
-// (default -> reserve -> fuel) completely off the critical path using toolboxwallet.FanOutFuel.
+// FuelKeeper maintains the two-tier UTXO hierarchy (default -> reserve -> fuel)
+// off the critical path using Engine.fanOutBasket over lightwebinc/bcommon/mint + bwallet.Signer.
 type FuelKeeper struct {
 	engine    *Engine
 	wakeCh    chan struct{}
@@ -35,7 +32,6 @@ func (f *FuelKeeper) Wake() {
 }
 
 func (f *FuelKeeper) run(ctx context.Context) {
-	// Warm fuel stock immediately at startup (no 15s cold-start gap).
 	if _, err := f.RunOnce(ctx); err != nil && ctx.Err() == nil {
 		f.engine.logf("wallet fuelkeeper: startup warm warning: %v", err)
 	}
@@ -73,8 +69,6 @@ func (f *FuelKeeper) run(ctx context.Context) {
 	}
 }
 
-// waitSpendGuardInterval paces internal zero-external-spend fan-out rounds so consecutive
-// FanOutFuel transactions never collide with SpendGuard.MinInterval.
 func (f *FuelKeeper) waitSpendGuardInterval(ctx context.Context) error {
 	if f.engine == nil || f.engine.cfg.SpendGuardRemainingInterval == nil {
 		return nil
@@ -93,7 +87,7 @@ func (f *FuelKeeper) waitSpendGuardInterval(ctx context.Context) error {
 	}
 }
 
-// RunOnce checks whether proven/total fuel count is below low-water mark and replenishes via FanOutFuel.
+// RunOnce checks whether proven/total fuel count is below low-water mark and replenishes via fanOutBasket.
 func (f *FuelKeeper) RunOnce(ctx context.Context) (int, error) {
 	if !f.engine.svc.hasBroadcaster() {
 		return 0, nil
@@ -104,21 +98,16 @@ func (f *FuelKeeper) RunOnce(ctx context.Context) (int, error) {
 	}
 	prof := f.engine.profile
 	lowWater := max(prof.FuelTarget*prof.LowWaterPct/100, 1)
-	// On live wallets with zero confirmed balance, never cannibalize unconfirmed change chains
-	// past 1/3 of MaxUnprovenDepth so real user/hub transactions keep ample depth headroom.
 	if !f.engine.cfg.InMemoryStore && bal.ConfirmedSats == 0 && f.engine.cfg.MaxUnprovenDepth > 0 {
 		fuelDepthCap := max(3, f.engine.cfg.MaxUnprovenDepth/3)
 		if bal.MaxUnprovenDepth >= fuelDepthCap && bal.FuelCount >= 2 {
 			return 0, nil
 		}
 	}
-	// Gate refill on proven (mined) fuel slots when confirmed balance is available, while also
-	// enforcing total fuel low-water so live lanes never hit 0 proven slots.
 	needProvenRefill := bal.ProvenFuelCount < lowWater && bal.ConfirmedSats >= f.engine.fuelDenom*2 && bal.FuelCount < prof.FuelTarget
 	if bal.FuelCount < lowWater || needProvenRefill {
 		return f.WarmFuel(ctx, prof.FuelTarget, prof.FuelSats)
 	}
-	// Idle dust consolidation: merge fragmented small UTXOs only when fuel stock is healthy.
 	if err := f.consolidateIdleDust(ctx, prof); err != nil {
 		return 0, err
 	}
@@ -144,13 +133,11 @@ func (f *FuelKeeper) consolidateIdleDust(ctx context.Context, prof FuelProfile) 
 	return nil
 }
 
-// WarmFuel synchronously mints exact-denomination fuel UTXOs via go-wallet-toolbox's official
-// FanOutFuel(default -> reserve -> fuel) pipeline until at least targetCount fuel UTXOs exist.
+// WarmFuel synchronously mints exact-denomination fuel UTXOs until at least targetCount fuel UTXOs exist.
 func (f *FuelKeeper) WarmFuel(ctx context.Context, targetCount int, _ uint64) (int, error) {
 	if targetCount <= 0 {
 		targetCount = f.engine.profile.FuelTarget
 	}
-	// go-wallet-toolbox enforces fuelShape.Satoshis == active DenominationSatoshis!
 	fuelSats := f.engine.fuelDenom
 	if fuelSats == 0 {
 		fuelSats = f.engine.profile.FuelSats
@@ -162,7 +149,6 @@ func (f *FuelKeeper) WarmFuel(ctx context.Context, targetCount int, _ uint64) (i
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	// Step 0: Absorb any static FundAddress() deposits into go-wallet-toolbox's native BRC-29 "default" basket!
 	if _, err := f.engine.AbsorbFundingBasket(ctx); err != nil {
 		f.engine.logf("wallet fuelkeeper: absorb funding warning: %v", err)
 	}
@@ -183,20 +169,14 @@ func (f *FuelKeeper) WarmFuel(ctx context.Context, targetCount int, _ uint64) (i
 	if err := f.fanOutReserveIfNeeded(ctx, bal, need, maxOut, fuelSats); err != nil {
 		return 0, err
 	}
-
-	// Step 2: Mint leaf fuel UTXOs from "reserve" (auto-falling back to "default") via FanOutFuel(BasketFuel)!
 	return f.mintFuelLeaves(ctx, need, maxOut, fuelSats)
 }
 
 func (f *FuelKeeper) fanOutReserveIfNeeded(ctx context.Context, bal BalanceBreakdown, need, maxOut int, fuelSats uint64) error {
-	// Estimate satoshis needed in reserve to mint `need` fuel UTXOs (including leaf fan-out fees).
 	leafTxs := (need + maxOut - 1) / maxOut
 	estLeafFee := f.engine.estimateFeeSats(ctx, 2, min(need, maxOut)+1)
 	neededReserveSats := uint64(need)*fuelSats + uint64(leafTxs)*(estLeafFee+200)
 
-	// go-wallet-toolbox requires reserve-basket chunks >= fanout_outputs_per_tx * denomination.
-	// Only mint reserve chunks when default balance meets that threshold; otherwise leaf FanOutFuel
-	// automatically falls back to funding directly from the default basket!
 	minReserveChunk := f.engine.fanoutMax * fuelSats
 	if bal.ReserveSats >= neededReserveSats || bal.DefaultSats <= minReserveChunk+2000 {
 		return nil
@@ -222,20 +202,8 @@ func (f *FuelKeeper) fanOutReserveIfNeeded(ctx context.Context, bal BalanceBreak
 	if err := f.waitSpendGuardInterval(ctx); err != nil {
 		return err
 	}
-	f.engine.actionMu.Lock()
-	_, rErr := f.engine.tb.FanOutFuel(withExternalSpend(ctx, 0), wdk.ShapedChange{
-		Basket:   BasketReserve,
-		Count:    uint64(chunks),
-		Satoshis: primitives.SatoshiValue(chunkSats),
-	}, f.engine.cfg.Originator)
-	f.engine.actionMu.Unlock()
-	if rErr != nil {
+	if _, rErr := f.engine.fanOutBasket(ctx, BasketReserve, chunks, chunkSats); rErr != nil {
 		return fmt.Errorf("wallet fuelkeeper: fan-out reserve: %w", rErr)
-	}
-	// go-wallet-toolbox FanOutFuel queues delayed broadcast ('sending'): flush SendWaiting
-	// immediately so reserve outputs reach 'unproven'/'completed' before leaf fan-out spends them!
-	if _, sErr := f.engine.monitor.SendWaiting(ctx); sErr != nil {
-		return fmt.Errorf("wallet fuelkeeper: broadcast reserve fan-out: %w", sErr)
 	}
 	return nil
 }
@@ -265,10 +233,9 @@ func (f *FuelKeeper) mintFuelLeaves(ctx context.Context, need, maxOut int, fuelS
 			return minted, bErr
 		}
 		if minted > 0 && !f.engine.cfg.InMemoryStore && balNow.ConfirmedSats == 0 && f.engine.cfg.MaxUnprovenDepth > 0 {
-			// Avoid chaining multiple unconfirmed fan-out rounds off a single unconfirmed change chain.
 			break
 		}
-		avail := balNow.ReserveSats + balNow.DefaultSats
+		avail := balNow.ReserveSats + balNow.DefaultSats + balNow.FundingSats
 		batch, batchFee := f.fitFuelBatch(ctx, avail, min(need-minted, maxOut), fuelSats)
 		if batch <= 0 || uint64(batch)*fuelSats+batchFee > avail {
 			if minted == 0 {
@@ -279,28 +246,14 @@ func (f *FuelKeeper) mintFuelLeaves(ctx context.Context, need, maxOut int, fuelS
 		if err := f.waitSpendGuardInterval(ctx); err != nil {
 			return minted, err
 		}
-		f.engine.actionMu.Lock()
-		_, lErr := f.engine.tb.FanOutFuel(withExternalSpend(ctx, 0), wdk.ShapedChange{
-			Basket:   BasketFuel,
-			Count:    uint64(batch),
-			Satoshis: primitives.SatoshiValue(fuelSats),
-		}, f.engine.cfg.Originator)
-		f.engine.actionMu.Unlock()
+		n, lErr := f.engine.fanOutBasket(ctx, BasketFuel, batch, fuelSats)
 		if lErr != nil {
 			if minted > 0 {
 				return minted, lErr
 			}
 			return 0, fmt.Errorf("wallet fuelkeeper: fan-out fuel: %w", lErr)
 		}
-		// Flush queued FanOutFuel immediately so minted fuel UTXOs transition out of 'sending'.
-		if _, sErr := f.engine.monitor.SendWaiting(ctx); sErr != nil {
-			if minted > 0 {
-				return minted, sErr
-			}
-			return 0, fmt.Errorf("wallet fuelkeeper: broadcast fuel fan-out: %w", sErr)
-		}
-		minted += batch
+		minted += n
 	}
-
 	return minted, nil
 }

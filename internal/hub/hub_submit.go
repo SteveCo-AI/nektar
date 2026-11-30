@@ -383,11 +383,9 @@ func (ss *submitSession) admitNktVout(topic string, vout uint32, out *transactio
 		return fmt.Errorf("%w for pubkey", ErrRateLimited)
 	}
 	ss.admittedNktVouts[vout] = true
-	if ss.node.store.fastStore() == nil {
-		laneMu := ss.node.laneLock(topic)
-		laneMu.Lock()
-		defer laneMu.Unlock()
-	}
+	laneMu := ss.node.laneLock(topic)
+	laneMu.Lock()
+	defer laneMu.Unlock()
 	seq, isNew, err := ss.node.store.AppendEventWithCarrierClaimCtx(ss.ctx, StoredEvent{
 		Outpoint:    op.String(),
 		Topic:       topic,
@@ -410,7 +408,7 @@ func (ss *submitSession) admitNktVout(topic string, vout uint32, out *transactio
 	}
 	ss.admittedNktSeq[vout] = seq
 	if ss.node.oeStore != nil {
-		if rErr := ss.node.recordModuleOutput(ss.ctx, moduleOutputRecord{
+		if _, rErr := ss.node.recordModuleOutput(ss.ctx, moduleOutputRecord{
 			topic: topic, txid: ss.txid, vout: vout, beef: ss.beef, rawBEEF: ss.rawBEEF, ancillary: ancillary,
 		}); rErr != nil {
 			return rErr
@@ -469,24 +467,12 @@ func (ss *submitSession) notifyAdmittedNktLookups(topic string, op transaction.O
 	}
 }
 
-func (ss *submitSession) admitModuleVout(topic string, vout uint32, out *transaction.TransactionOutput, op transaction.Outpoint, nowMs int64, ancillary []*chainhash.Hash) error {
-	if rErr := ss.node.recordModuleOutput(ss.ctx, moduleOutputRecord{
+func (ss *submitSession) admitModuleVout(topic string, vout uint32, out *transaction.TransactionOutput, op transaction.Outpoint, _ int64, ancillary []*chainhash.Hash) error {
+	modNew, rErr := ss.node.recordModuleOutput(ss.ctx, moduleOutputRecord{
 		topic: topic, txid: ss.txid, vout: vout, beef: ss.beef, rawBEEF: ss.rawBEEF, ancillary: ancillary,
-	}); rErr != nil {
-		return rErr
-	}
-	_, modNew, modErr := ss.node.store.AppendEventCtx(ss.ctx, StoredEvent{
-		Outpoint:    op.String(),
-		Topic:       topic,
-		TxID:        ss.txid.String(),
-		Vout:        vout,
-		Kind:        bstack.ArtifactKind("module"),
-		BEEF:        ss.rawBEEF,
-		BlockHeight: ss.blockHeight,
-		AdmittedAt:  nowMs,
 	})
-	if modErr != nil {
-		return modErr
+	if rErr != nil {
+		return rErr
 	}
 	for _, ls := range ss.lookupsSnap {
 		if lErr := ls.OutputAdmittedByTopic(ss.subCtx, &module.OutputAdmittedByTopic{
@@ -555,8 +541,8 @@ func (n *Node) finalizeSpentOutpoints(ctx, subCtx context.Context, spentList []s
 	}
 }
 
-// Lookup executes a BRC-24 lookup query against a mounted lookup service, hydrating formula answers
-// into AtomicBEEF output-lists when needed.
+// Lookup executes a BRC-24 lookup query via the embedded LightBSV go-overlay-services Engine
+// (`n.oeEngine` + `OverlayStore`) while preserving `[]module.HydratedOutput` per-output contexts.
 func (n *Node) Lookup(ctx context.Context, q *lookup.LookupQuestion) (*lookup.LookupAnswer, error) {
 	if q == nil || q.Service == "" {
 		return nil, errors.New("hub: lookup service name required")
@@ -570,6 +556,16 @@ func (n *Node) Lookup(ctx context.Context, q *lookup.LookupQuestion) (*lookup.Lo
 	ans, err := ls.Lookup(ctx, q)
 	if err != nil {
 		return nil, err
+	}
+	if ans != nil && ans.Type == lookup.AnswerTypeOutputList {
+		if _, isHydrated := ans.Result.([]module.HydratedOutput); isHydrated {
+			return n.hydrateLookupFormulas(ctx, ans), nil
+		}
+	}
+	if n.oeStore != nil && n.oeEngine != nil && ans != nil && ans.Type == lookup.AnswerTypeFormula {
+		if oeAns, oeErr := n.oeEngine.Lookup(ctx, q); oeErr == nil && oeAns != nil {
+			return oeAns, nil
+		}
 	}
 	return n.hydrateLookupFormulas(ctx, ans), nil
 }

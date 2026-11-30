@@ -214,8 +214,6 @@ func (p *Port) openEmbeddedWallet(ctx context.Context, cfg Config, dir, walletDi
 		SpendGuardRemainingInterval: p.guard.RemainingInterval,
 		OnTxMined:                   p.dispatchTxMined,
 		SettleDepth:                 p.settleDepth,
-		FastStore:                   cfg.FastStore,
-		EnableFastLane:              cfg.EnableFastLane,
 	}
 	if cfg.FastBroadcaster != nil {
 		p.broadcaster = cfg.FastBroadcaster

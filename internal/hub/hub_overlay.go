@@ -265,14 +265,15 @@ type moduleOutputRecord struct {
 	ancillary []*chainhash.Hash
 }
 
-func (n *Node) recordModuleOutput(ctx context.Context, rec moduleOutputRecord) error {
+func (n *Node) recordModuleOutput(ctx context.Context, rec moduleOutputRecord) (bool, error) {
 	op := transaction.Outpoint{Txid: *rec.txid, Index: rec.vout}
 	key := op.String()
 	n.mu.Lock()
 	if n.modOutputs == nil {
 		n.modOutputs = make(map[string]modOutputEntry)
 	}
-	if _, exists := n.modOutputs[key]; !exists {
+	_, exists := n.modOutputs[key]
+	if !exists {
 		if len(n.modOutOrder) >= maxInMemModOutputs {
 			evict := n.modOutOrder[0]
 			n.modOutOrder = n.modOutOrder[1:]
@@ -288,13 +289,13 @@ func (n *Node) recordModuleOutput(ctx context.Context, rec moduleOutputRecord) e
 
 	if n.oeStore != nil {
 		if err := n.oeStore.InsertOutputs(ctx, rec.topic, rec.txid, []uint32{rec.vout}, nil, rec.beef, rec.ancillary); err != nil {
-			return fmt.Errorf("hub: overlay insert outputs: %w", err)
+			return false, fmt.Errorf("hub: overlay insert outputs: %w", err)
 		}
 		if err := n.oeStore.InsertAppliedTransaction(ctx, &overlay.AppliedTransaction{Txid: rec.txid, Topic: rec.topic}); err != nil {
-			return fmt.Errorf("hub: overlay insert applied tx: %w", err)
+			return false, fmt.Errorf("hub: overlay insert applied tx: %w", err)
 		}
 	}
-	return nil
+	return !exists, nil
 }
 
 func (n *Node) findModuleOutpointTopic(ctx context.Context, op transaction.Outpoint) (topic string, spent bool, found bool) {

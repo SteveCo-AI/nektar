@@ -133,8 +133,8 @@ func TestHubFeesTermsAndPrefixValidation(t *testing.T) {
 	if t1.PayeeIdentityKey != hubPort.IdentityPubHex() {
 		t.Fatalf("payee identity key mismatch")
 	}
-	if t1.Fees[hub.ActionSubmitWant] != 0 || t1.Fees[hub.ActionSubmitOffer] != 0 || t1.Fees[hub.ActionBboxSend] != 0 {
-		t.Fatalf("RFC-004 Free-at-the-Edge requires 0 ingress submit/bbox fees, got: %+v", t1.Fees)
+	if len(t1.Fees) != 3 || len(t1.Classes) != 2 {
+		t.Fatalf("RFC-004 Free-at-the-Edge requires zero ingress fee keys in terms, got fees=%+v classes=%+v", t1.Fees, t1.Classes)
 	}
 	if t1.Egress.SatsPer100Events != 10 || t1.Prefixes[hub.ActionEgressTopup] == "" || t1.Fees[hub.ActionLookupPrefix+"history"] != 5 {
 		t.Fatalf("missing egress, lookup prices, or prefixes in terms: %+v", t1)

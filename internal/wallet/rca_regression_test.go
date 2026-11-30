@@ -112,8 +112,7 @@ func TestRCA_S3_ExplicitSignActionBroadcastUnknown(t *testing.T) {
 	countUnknown := func() int {
 		var n int
 		_ = eng.readDB.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM "`+eng.tables.transactions+`" WHERE user_id = ? AND status = 'submission_unknown'`,
-			eng.userID,
+			`SELECT COUNT(*) FROM wallet_txs WHERE status = 'submission_unknown'`,
 		).Scan(&n)
 		return n
 	}
@@ -153,16 +152,14 @@ func TestRCA_S3_ExplicitSignActionBroadcastUnknown(t *testing.T) {
 	}
 	var sweepUnknown int
 	_ = eng2.readDB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM "`+eng2.tables.transactions+`" WHERE user_id = ? AND status = 'submission_unknown'`,
-		eng2.userID,
+		`SELECT COUNT(*) FROM wallet_txs WHERE status = 'submission_unknown'`,
 	).Scan(&sweepUnknown)
 	if sweepUnknown < 1 {
 		t.Fatalf("expected >=1 submission_unknown tx after Sweep timeout, got %d", sweepUnknown)
 	}
 	var spendableOnUnknown int
 	_ = eng2.readDB.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM "`+eng2.tables.outputs+`" o JOIN "`+eng2.tables.transactions+`" t ON o.transaction_id = t.id WHERE t.user_id = ? AND t.status = 'submission_unknown' AND o.spendable = 1`,
-		eng2.userID,
+		`SELECT COUNT(*) FROM wallet_outputs o JOIN wallet_txs t ON o.tx_row_id = t.id WHERE t.status = 'submission_unknown' AND o.spendable = 1`,
 	).Scan(&spendableOnUnknown)
 	if spendableOnUnknown != 0 {
 		t.Fatalf("expected 0 spendable outputs on submission_unknown tx, got %d", spendableOnUnknown)
@@ -202,9 +199,9 @@ func TestRCA_S8_ReconcilePendingBRC29SurfacesErrors(t *testing.T) {
 	}
 }
 
-// TestRatchet_WalletSingleTBActionChokepoint enforces RCA-S3 structurally:
-// all e.tb.CreateAction and e.tb.SignAction calls MUST live in engine_brc100.go,
-// and UserUTXOEntity reservation queries must never silently discard errors.
+// TestRatchet_WalletSingleGuardedBroadcastChokepoint enforces RCA-S3 & RFC-006 structurally:
+// zero go-wallet-toolbox / gorm.io imports in internal/wallet, and all outgoing broadcasts
+// flow through engine_brc100.go's broadcastGuarded chokepoint.
 func TestRatchet_WalletSingleTBActionChokepoint(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -220,13 +217,11 @@ func TestRatchet_WalletSingleTBActionChokepoint(t *testing.T) {
 			t.Fatalf("ReadFile %s: %v", name, err)
 		}
 		src := string(raw)
-		if name != "engine_brc100.go" {
-			if strings.Contains(src, "e.tb.CreateAction(") || strings.Contains(src, "e.tb.SignAction(") {
-				t.Errorf("RCA-S3 ratchet violated: %s calls e.tb.CreateAction/SignAction directly instead of engine_brc100.go chokepoint", name)
-			}
+		if strings.Contains(src, `"github.com/bsv-blockchain/go-wallet-toolbox`) || strings.Contains(src, `"gorm.io/`) {
+			t.Errorf("RFC-006 ratchet violated: %s imports go-wallet-toolbox or gorm.io", name)
 		}
-		if strings.Contains(src, "utxos, _ := e.provider.UserUTXOEntity()") {
-			t.Errorf("RCA-S3 ratchet violated: %s swallows UserUTXOEntity() error", name)
+		if name != "engine_brc100.go" && name != "schema.go" && strings.Contains(src, ".Broadcaster.Broadcast(") {
+			t.Errorf("RCA-S3 ratchet violated: %s calls Broadcaster.Broadcast directly instead of broadcastGuarded chokepoint", name)
 		}
 	}
 }

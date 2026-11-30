@@ -13,11 +13,6 @@ import (
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/defs"
-	"gorm.io/driver/sqlite"
-	"gorm.io/gorm"
-	glogger "gorm.io/gorm/logger"
-	"gorm.io/gorm/schema"
 	_ "modernc.org/sqlite"
 )
 
@@ -107,17 +102,23 @@ func loadIdentityFile(idPath string) (*ec.PrivateKey, error) {
 	return nil, fmt.Errorf("wallet: %s missing wif", idPath)
 }
 
-// openPureGoGORM opens a pure-Go modernc.org/sqlite writer connection (MaxOpenConns=1 for
-// contention-free GORM writes) plus a dedicated read-only WAL reader pool (MaxOpenConns=4)
+func zeroECKey(k *ec.PrivateKey) {
+	if k != nil && k.D != nil {
+		k.D.SetInt64(0)
+	}
+}
+
+// openPureGoSQLite opens a pure-Go modernc.org/sqlite writer connection (MaxOpenConns=1 for
+// contention-free atomic SQLite writes) plus a dedicated read-only WAL reader pool (MaxOpenConns=16)
 // for lock-free concurrent Balance / ListUTXOs / ListRecentActions queries under heavy write load.
-func openPureGoGORM(ctx context.Context, dbPath string, inMemory bool) (*sql.DB, *sql.DB, *gorm.DB, error) {
+func openPureGoSQLite(ctx context.Context, dbPath string, inMemory bool) (*sql.DB, *sql.DB, error) {
 	var dsn string
 	isMem := inMemory || dbPath == "" || dbPath == ":memory:"
 	if isMem {
 		dsn = ":memory:?_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)"
 	} else {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
-			return nil, nil, nil, fmt.Errorf("wallet: mkdir db dir: %w", err)
+			return nil, nil, fmt.Errorf("wallet: mkdir db dir: %w", err)
 		}
 		dsn = fmt.Sprintf(
 			"file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-64000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(134217728)&_pragma=wal_autocheckpoint(4000)&_pragma=journal_size_limit(67108864)",
@@ -127,39 +128,24 @@ func openPureGoGORM(ctx context.Context, dbPath string, inMemory bool) (*sql.DB,
 
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("wallet: open modernc sqlite: %w", err)
+		return nil, nil, fmt.Errorf("wallet: open modernc sqlite: %w", err)
 	}
-	// SQLite allows one writer at a time; pinning MaxOpenConns(1) prevents SQLITE_BUSY across
-	// concurrent goroutines inside go-wallet-toolbox's GORM transactions (where dbretry only
-	// retries Postgres class-40 conflicts).
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 
 	if err := sqlDB.PingContext(ctx); err != nil {
 		_ = sqlDB.Close()
-		return nil, nil, nil, fmt.Errorf("wallet: ping modernc sqlite: %w", err)
+		return nil, nil, fmt.Errorf("wallet: ping modernc sqlite: %w", err)
 	}
 	if !isMem {
 		if err := hardenFileACL(dbPath); err != nil {
 			_ = sqlDB.Close()
-			return nil, nil, nil, fmt.Errorf("wallet: harden ACL on %s: %w", dbPath, err)
+			return nil, nil, fmt.Errorf("wallet: harden ACL on %s: %w", dbPath, err)
 		}
 	}
-
-	gormDB, err := gorm.Open(sqlite.Dialector{
-		DriverName: "sqlite",
-		Conn:       sqlDB,
-	}, &gorm.Config{
-		Logger: glogger.Discard,
-		NamingStrategy: schema.NamingStrategy{
-			TablePrefix:   defs.DefaultTablePrefix,
-			SingularTable: false,
-		},
-		TranslateError: true,
-	})
-	if err != nil {
+	if _, err := sqlDB.ExecContext(ctx, walletSchemaSQL); err != nil {
 		_ = sqlDB.Close()
-		return nil, nil, nil, fmt.Errorf("wallet: gorm open over modernc sqlite: %w", err)
+		return nil, nil, fmt.Errorf("wallet: apply schema: %w", err)
 	}
 
 	readDB := sqlDB
@@ -178,7 +164,7 @@ func openPureGoGORM(ctx context.Context, dbPath string, inMemory bool) (*sql.DB,
 			}
 		}
 	}
-	return sqlDB, readDB, gormDB, nil
+	return sqlDB, readDB, nil
 }
 
 const numTxLRUShards = 64

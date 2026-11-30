@@ -52,15 +52,14 @@ type cachedGoGitProjection struct {
 
 const (
 	ReceiptsShard = "__receipts__"
-	DealsShard    = "__deals__"
 	PoliciesShard = "__policies__"
 	OntologyShard = "__ontology__"
 )
 
-// IsSystemShard reports whether shard is a reserved internal audit shard anchored by NektarAnchor.
+// IsSystemShard reports whether shard is a reserved internal Memory-as-Law shard anchored by NektarAnchor.
 func IsSystemShard(shard string) bool {
 	s := strings.TrimSpace(shard)
-	return s == ReceiptsShard || s == DealsShard || s == PoliciesShard || s == OntologyShard
+	return s == ReceiptsShard || s == PoliciesShard || s == OntologyShard
 }
 
 func isValidShardRune(c rune) bool {
@@ -170,6 +169,9 @@ type Service struct {
 	zkEng            *zk.Engine
 	codeMu           sync.RWMutex
 	codeWatcher      *codeindex.Watcher
+	auditMu          sync.RWMutex
+	auditStream      *bstack.BlogsStreamProducer
+	auditPublish     func(ctx context.Context, topic string, beef []byte) error
 }
 
 func resolveInitialPolicy(db *store.DB, cfgPolicy string) (string, string) {

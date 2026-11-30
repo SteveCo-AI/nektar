@@ -14,12 +14,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bbox/boxrec"
-	"github.com/lightwebinc/bcommon/carrier"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -226,70 +228,71 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	return nil
 }
 
-func (b *Broker) mintBboxCarrierBEEF(ctx context.Context, protoWallet sdkwallet.Interface, envCBOR []byte) ([]byte, error) {
-	fundTx, vout, err := b.allocateBboxFundingSlot(ctx, protoWallet)
-	if err != nil {
-		return nil, err
+func (b *Broker) ensureBboxPostage() *bstack.CarrierPostage {
+	b.bboxPostageMu.Lock()
+	defer b.bboxPostageMu.Unlock()
+	if b.bboxPostage != nil {
+		return b.bboxPostage
 	}
-	carrierTx, err := carrier.Mint(ctx, protoWallet, bstack.Originator, boxrec.Params(), envCBOR, fundTx, vout)
-	if err != nil {
-		return nil, fmt.Errorf("carrier.Mint bbox: %w", err)
+	topic, _ := boxrec.Topic(bstack.NormalizeBboxOffice(b.cfg.BboxOffice))
+	if topic == "" {
+		topic = "tm_bbox_nektar_nektarbbox"
 	}
-	if len(carrierTx.Inputs) > 0 && carrierTx.Inputs[0].SourceTransaction == nil {
-		carrierTx.Inputs[0].SourceTransaction = fundTx
-	}
-	return carrierTx.AtomicBEEF(false)
+	b.bboxPostage = bstack.NewCarrierPostage(bstack.CarrierPostageConfig{
+		IdentityPubHex: b.PubHex(),
+		Params:         boxrec.Params(),
+		Topic:          topic,
+		Width:          bboxFundingTreeWidth,
+		Ahead:          bboxFundingTreeWidth / 4,
+		Fund:           b.fundBboxCarrierTree,
+	})
+	return b.bboxPostage
 }
 
-func (b *Broker) allocateBboxFundingSlot(ctx context.Context, protoWallet sdkwallet.Interface) (*transaction.Transaction, uint32, error) {
-	b.bboxFundMu.Lock()
-	defer b.bboxFundMu.Unlock()
-
-	if b.bboxFundTx != nil && b.bboxFundNext < len(b.bboxFundVouts) {
-		vout := b.bboxFundVouts[b.bboxFundNext]
-		b.bboxFundNext++
-		return b.bboxFundTx, vout, nil
+func (b *Broker) fundBboxCarrierTree(ctx context.Context, fundLock *script.Script, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+	if count <= 0 {
+		count = bboxFundingTreeWidth
 	}
-
-	fundLock, err := carrier.FundingLock(ctx, protoWallet, bstack.Originator, boxrec.Params())
-	if err != nil {
-		return nil, 0, fmt.Errorf("derive bbox funding lock: %w", err)
-	}
-	outputs := make([]*transaction.TransactionOutput, bboxFundingTreeWidth)
+	outputs := make([]*transaction.TransactionOutput, count)
 	for i := range outputs {
 		outputs[i] = &transaction.TransactionOutput{Satoshis: 1, LockingScript: fundLock}
 	}
-
-	var fundTx *transaction.Transaction
 	isMemoryNet := b.mem == nil || b.mem.Chain() == nil || b.mem.Chain().Network() == "memory"
 
+	var fundTx *transaction.Transaction
 	if b.mem != nil && b.mem.Chain() != nil {
-		treeMeta := nwallet.ActionFundCarrierTree(bboxFundingTreeWidth)
+		treeMeta := nwallet.ActionFundCarrierTree(count)
 		treeSpec := &nwallet.OutputTagSpec{
 			Basket:             nwallet.BasketCarriers,
 			Tags:               []string{"bbox", "carrier-slot"},
-			CustomInstructions: fmt.Sprintf(`{"v":1,"kind":"bbox-carrier-slot","width":%d}`, bboxFundingTreeWidth),
+			CustomInstructions: fmt.Sprintf(`{"v":2,"kind":"bbox-carrier-slot","width":%d}`, count),
 			ApplyToAll:         true,
 		}
 		builtTx, _, feeSats, spendSats, bErr := b.mem.Chain().BuildFundedTxWithBasket(ctx, outputs, treeMeta.Description, treeMeta.Labels, treeSpec)
-		if bErr == nil && builtTx != nil {
-			if _, brErr := b.mem.Chain().Broadcast(ctx, builtTx, feeSats, spendSats); brErr == nil {
-				fundTx = builtTx
-			} else if !isMemoryNet {
-				return nil, 0, fmt.Errorf("broadcast bbox funding tree: %w", brErr)
-			}
-		} else if !isMemoryNet {
-			return nil, 0, fmt.Errorf("build bbox funding tree: %w", bErr)
+		if bErr != nil || builtTx == nil {
+			return nil, nil, 0, fmt.Errorf("build bbox funding tree: %w", bErr)
 		}
-	}
-
-	if fundTx == nil {
+		if _, brErr := b.mem.Chain().Broadcast(ctx, builtTx, feeSats, spendSats); brErr != nil {
+			return nil, nil, 0, fmt.Errorf("broadcast bbox funding tree: %w", brErr)
+		}
+		fundTx = builtTx
+	} else {
 		if !isMemoryNet {
-			return nil, 0, errors.New("bbox funding tree unavailable on live network")
+			return nil, nil, 0, errors.New("bbox funding tree unavailable on live network")
 		}
-		// Memory-network test fallback for zero-balance agents: deterministic mined 1-tx parent
-		// carrying valid boxrec.Params() funding locks so boxrec.Admit & bbox/reader.Verify run natively.
+		// Chainless unit-test fallback: valid 1-input mined coinbase parent carrying boxrec.Params()
+		// funding locks so funding.BEEF, boxrec.Admit & bbox/reader.Verify pass cleanly.
 		fundTx = transaction.NewTransaction()
+		var nonce [16]byte
+		_, _ = crand.Read(nonce[:])
+		cbHash, _ := chainhash.NewHash(core.DSHA256(nonce[:]))
+		cbUnlock := script.Script(append([]byte{0x04, 0x01, 0x00, 0x00, 0x00}, nonce[:]...))
+		fundTx.AddInput(&transaction.TransactionInput{
+			SourceTXID:       cbHash,
+			SourceTxOutIndex: 0xffffffff,
+			UnlockingScript:  &cbUnlock,
+			SequenceNumber:   transaction.DefaultSequenceNumber,
+		})
 		for _, o := range outputs {
 			fundTx.AddOutput(o)
 		}
@@ -297,26 +300,52 @@ func (b *Broker) allocateBboxFundingSlot(ctx context.Context, protoWallet sdkwal
 		fundTx.MerklePath = transaction.NewMerklePath(1, [][]*transaction.PathElement{
 			{{Offset: 0, Hash: fundTx.TxID(), Txid: &isTxid}},
 		})
-	} else if isMemoryNet && fundTx.MerklePath == nil {
-		isTxid := true
-		fundTx.MerklePath = transaction.NewMerklePath(1, [][]*transaction.PathElement{
-			{{Offset: 0, Hash: fundTx.TxID(), Txid: &isTxid}},
-		})
 	}
 
-	var vouts []uint32
-	for i, o := range fundTx.Outputs {
-		if o != nil && o.LockingScript != nil && bytes.Equal(*o.LockingScript, *fundLock) {
-			vouts = append(vouts, uint32(i))
+	var mp *transaction.MerklePath
+	var h uint32
+	if fundTx.MerklePath != nil {
+		mp = fundTx.MerklePath
+		h = mp.BlockHeight
+	}
+	return fundTx, mp, h, nil
+}
+
+func (b *Broker) mintBboxCarrierBEEF(ctx context.Context, protoWallet sdkwallet.Interface, envCBOR []byte) ([]byte, error) {
+	beef, _, _, err := b.ensureBboxPostage().MintCarrier(ctx, protoWallet, envCBOR)
+	return beef, err
+}
+
+func (b *Broker) publishBboxReceiptAsync(hubURL, office, envTxID string, created uint64) {
+	if b.disc == nil || b.engine == nil || b.engine.signer == nil || envTxID == "" {
+		return
+	}
+	normOffice := bstack.NormalizeBboxOffice(office)
+	topic, err := boxrec.Topic(normOffice)
+	if err != nil {
+		return
+	}
+	b.spawnTracked(10*time.Second, func(rCtx context.Context) {
+		pw, pErr := b.engine.signer.ProtoWallet()
+		if pErr != nil {
+			return
 		}
-	}
-	if len(vouts) == 0 {
-		return nil, 0, errors.New("bbox funding tree contains zero matching funding outputs")
-	}
-	b.bboxFundTx = fundTx
-	b.bboxFundVouts = vouts
-	b.bboxFundNext = 1
-	return fundTx, vouts[0], nil
+		fundTx, vout, sErr := b.ensureBboxPostage().SpendSlot(rCtx, pw)
+		if sErr != nil {
+			return
+		}
+		rcptBEEF, _, mErr := bstack.MintNativeBboxReceipt(rCtx, pw, normOffice, b.PubHex(), []string{envTxID}, created, fundTx, vout)
+		if mErr != nil {
+			return
+		}
+		hosts := b.disc.ActiveHosts()
+		if hubURL != "" {
+			hosts = append([]string{hubURL}, hosts...)
+		}
+		if len(hosts) > 0 {
+			_, _ = b.disc.SubmitTopicBEEF(rCtx, "bbox:receipt", hosts, rcptBEEF, []string{topic})
+		}
+	})
 }
 
 // DeliverPurchaseAsync delivers a buyer's AtomicBEEF payment to Seller.

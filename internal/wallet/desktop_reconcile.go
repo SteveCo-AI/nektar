@@ -252,11 +252,9 @@ func (s *brc29ReconcileState) reconcileFund(ctx context.Context, rec PendingBRC2
 		return
 	}
 	// Skip cleanly if output is already internalized in wallet storage.
-	if txID != "" {
-		if existing, cErr := s.e.provider.OutputsEntity().Read().UserID().Equals(s.e.userID).TxID().Equals(txID).Vout().Equals(outIdx).Count(ctx); cErr == nil && existing > 0 {
-			s.markDone(ctx, rec.ID, "fund")
-			return
-		}
+	if txID != "" && s.e.HasOutput(ctx, txID, outIdx) {
+		s.markDone(ctx, rec.ID, "fund")
+		return
 	}
 	senderPub, pErr := guard.ParsePubKeyHex(rec.CounterpartyPub)
 	if pErr != nil {

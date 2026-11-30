@@ -67,10 +67,8 @@ type Config struct {
 	TestTracker chaintracker.ChainTracker
 	// FastBroadcaster optionally overrides the broadcaster (e.g. parallel non-blocking mock ARC in scale benchmarks).
 	FastBroadcaster nwallet.Broadcaster
-	// FastStore optionally supplies a shared Pebble WAL store for the embedded wallet's 64-shard FastLanePool.
+	// FastStore optionally supplies a shared Pebble WAL store for high-throughput SpendGuard journaling.
 	FastStore *faststore.DB
-	// EnableFastLane enables the zero-GORM 64-shard BRC-29 FastLanePool inside internal/wallet.
-	EnableFastLane bool
 	// SharedMemoryChain optionally shares one in-process testchain across multiple memory-network nodes
 	// so cross-node BRC-29 SPV verification runs against a single synchronized consensus chain.
 	SharedMemoryChain *SharedMemoryChain

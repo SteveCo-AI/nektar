@@ -165,7 +165,7 @@ func TestRFC004_OverlayEngineStoreRoundTripAndBridgeGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := node.recordModuleOutput(ctx, moduleOutputRecord{
+	if _, err := node.recordModuleOutput(ctx, moduleOutputRecord{
 		topic:   "tm_nektar_memory_0",
 		txid:    h,
 		vout:    0,

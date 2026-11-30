@@ -6,9 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
-	"strings"
-	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -180,90 +177,4 @@ func exactInputlessBEEFLength(rawBEEF []byte, t0 *transaction.Transaction) bool 
 	default:
 		return false
 	}
-}
-
-// classifySubmitPayload validates a POST /submit BEEF and market payload BEFORE charging any fee
-// (Lightweb validate-before-charge rule: malformed payloads return 400 with zero sats taken).
-// Returns kind=="" for valid non-market Lightweb module submissions (bfinger, bbox, bstore, etc.).
-func (n *Node) classifySubmitPayload(rawBEEF []byte, topics []string) (bstack.ArtifactKind, error) {
-	if len(rawBEEF) == 0 {
-		return "", errors.New("hub: empty BEEF body")
-	}
-	if len(rawBEEF) > 4<<20 {
-		return "", errors.New("hub: BEEF exceeds 4 MiB limit")
-	}
-	isLive := n.net == "main" || n.net == "testnet"
-	allMarket, hasMarket := classifyMarketTopics(topics)
-	allowInputless := (!isLive || os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1") && allMarket
-	_, tx, parseErr := parseHubSubmitBEEF(rawBEEF, allowInputless)
-	if parseErr != nil {
-		return "", fmt.Errorf("hub: %w", parseErr)
-	}
-	if !hasMarket {
-		return "", nil
-	}
-	now := time.Now()
-	// Validate carrier & payload against at least one matching market topic before charging!
-	var lastErr error
-	for _, topic := range topics {
-		if !strings.HasPrefix(topic, "tm_nektar_") {
-			continue
-		}
-		kind, vErr := n.classifyTopicMarketPayload(tx, topic, isLive, now)
-		if vErr == nil && kind != "" {
-			return kind, nil
-		}
-		if vErr != nil {
-			lastErr = vErr
-		}
-	}
-	if lastErr != nil {
-		return "", fmt.Errorf("hub: invalid market submission: %w", lastErr)
-	}
-	return "", nil
-}
-
-func classifyMarketTopics(topics []string) (allMarket, hasMarket bool) {
-	if len(topics) == 0 {
-		return false, false
-	}
-	allMarket = true
-	for _, t := range topics {
-		if strings.HasPrefix(t, "tm_nektar_") {
-			hasMarket = true
-		} else {
-			allMarket = false
-		}
-	}
-	return allMarket, hasMarket
-}
-
-func (n *Node) classifyTopicMarketPayload(tx *transaction.Transaction, topic string, isLive bool, now time.Time) (bstack.ArtifactKind, error) {
-	if isLive && (len(tx.Inputs) > 0 || os.Getenv("NEKTAR_OFFCHAIN_ADS") != "1") {
-		_, p, vErr := bstack.VerifyMarketCarrier(tx, n.net, topic, now)
-		if vErr != nil {
-			return "", vErr
-		}
-		return p.Kind, nil
-	}
-	var lastErr error
-	if len(tx.Inputs) > 0 {
-		_, p, vErr := bstack.VerifyMarketCarrier(tx, n.net, topic, now)
-		if vErr == nil {
-			return p.Kind, nil
-		}
-		lastErr = vErr
-	}
-	for _, out := range tx.Outputs {
-		p, ok, _ := bstack.ExtractNkt1Payload(out.LockingScript)
-		if !ok {
-			continue
-		}
-		vErr := bstack.ValidateMarketPayload(p, n.net, topic, now)
-		if vErr == nil {
-			return p.Kind, nil
-		}
-		lastErr = vErr
-	}
-	return "", lastErr
 }

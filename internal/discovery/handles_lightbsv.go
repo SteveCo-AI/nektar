@@ -12,6 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/hostset"
 	"github.com/lightwebinc/bcommon/knownkeys"
 	bclookup "github.com/lightwebinc/bcommon/lookup"
@@ -21,11 +24,13 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
+	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
 const (
-	handlePinKVPrefix  = "handle_pin:"
-	knownKeysStoreKey  = "known_keys_store_v1"
+	knownKeysStoreKey    = "known_keys_store_v1"
+	bfingerStateStoreKey = "bfinger_producer_state_v1"
+	bfingerTreesStoreKey = "bfinger_postage_trees_v1"
 )
 
 // ErrHandleKeyChanged is returned fail-closed when a previously TOFU-pinned handle resolves
@@ -85,7 +90,7 @@ func (s *Service) saveKnownKeysLocked(recs []knownkeys.Record) error {
 	return s.mem.DB().SetJSON(knownKeysStoreKey, buf.String())
 }
 
-// VerifyOrPinHandle enforces TOFU handle -> pubkey pinning via Lightweb's github.com/lightwebinc/bcommon/knownkeys.
+// VerifyOrPinHandle enforces TOFU handle -> pubkey pinning purely via Lightweb's github.com/lightwebinc/bcommon/knownkeys.
 func (s *Service) VerifyOrPinHandle(acct, pubHex, messagebox string) error {
 	acct = strings.ToLower(strings.TrimSpace(acct))
 	pubHex = strings.ToLower(strings.TrimSpace(pubHex))
@@ -101,67 +106,29 @@ func (s *Service) VerifyOrPinHandle(acct, pubHex, messagebox string) error {
 	}
 	fp := knownkeys.Fingerprint(pubBytes)
 	nowTime := time.Now().UTC()
-	now := nowTime.Unix()
-	kvKey := handlePinKVPrefix + acct
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	recs := s.loadKnownKeysLocked()
+	var seq uint64
 	if active, ok := knownkeys.ActiveFor(recs, acct); ok {
 		if !strings.EqualFold(active.KeyHex, pubHex) {
 			return fmt.Errorf("%w: %s pinned to %s (fp=%s), got %s (fp=%s)", ErrHandleKeyChanged, acct, active.KeyHex, active.Fingerprint, pubHex, fp)
 		}
-		updatedRecs, pErr := knownkeys.Pin(recs, acct, pubHex, active.Seq, fp, nowTime)
-		if pErr != nil {
-			return pErr
-		}
-		if err := s.saveKnownKeysLocked(updatedRecs); err != nil {
-			return err
-		}
-		var existing HandlePinRecord
-		_, _ = s.mem.DB().GetJSON(kvKey, &existing)
-		existing.Acct = acct
-		existing.IdentityPubHex = pubHex
-		existing.Fingerprint = fp
-		if existing.PinnedAt == 0 {
-			existing.PinnedAt = active.First.Unix()
-		}
-		existing.UpdatedAt = now
-		if messagebox != "" {
-			existing.Messagebox = messagebox
-		}
-		return s.mem.DB().SetJSON(kvKey, existing)
+		seq = active.Seq
 	}
-	// Migrate any legacy HandlePinRecord into knownkeys before pinning.
-	var existing HandlePinRecord
-	if ok, gErr := s.mem.DB().GetJSON(kvKey, &existing); gErr == nil && ok && existing.IdentityPubHex != "" {
-		if !strings.EqualFold(existing.IdentityPubHex, pubHex) {
-			return fmt.Errorf("%w: %s pinned to %s, got %s", ErrHandleKeyChanged, acct, existing.IdentityPubHex, pubHex)
-		}
-	}
-	updatedRecs, pErr := knownkeys.Pin(recs, acct, pubHex, 0, fp, nowTime)
+	updatedRecs, pErr := knownkeys.Pin(recs, acct, pubHex, seq, fp, nowTime)
 	if pErr != nil {
 		return pErr
 	}
-	if err := s.saveKnownKeysLocked(updatedRecs); err != nil {
-		return err
+	if messagebox != "" {
+		if s.handleBoxes == nil {
+			s.handleBoxes = make(map[string]string)
+		}
+		s.handleBoxes[acct] = messagebox
 	}
-	pinnedAt := now
-	if existing.PinnedAt > 0 {
-		pinnedAt = existing.PinnedAt
-	}
-	if messagebox == "" {
-		messagebox = existing.Messagebox
-	}
-	return s.mem.DB().SetJSON(kvKey, HandlePinRecord{
-		Acct:           acct,
-		IdentityPubHex: pubHex,
-		Fingerprint:    fp,
-		Messagebox:     messagebox,
-		PinnedAt:       pinnedAt,
-		UpdatedAt:      now,
-	})
+	return s.saveKnownKeysLocked(updatedRecs)
 }
 
 // RotateHandlePin records an operator-approved key rotation for acct using bcommon/knownkeys.Rotate.
@@ -188,20 +155,16 @@ func (s *Service) RotateHandlePin(acct, newPubHex, messagebox string) error {
 	if rErr != nil {
 		return rErr
 	}
-	if err := s.saveKnownKeysLocked(updatedRecs); err != nil {
-		return err
+	if messagebox != "" {
+		if s.handleBoxes == nil {
+			s.handleBoxes = make(map[string]string)
+		}
+		s.handleBoxes[acct] = messagebox
 	}
-	return s.mem.DB().SetJSON(handlePinKVPrefix+acct, HandlePinRecord{
-		Acct:           acct,
-		IdentityPubHex: newPubHex,
-		Fingerprint:    fp,
-		Messagebox:     messagebox,
-		PinnedAt:       nowTime.Unix(),
-		UpdatedAt:      nowTime.Unix(),
-	})
+	return s.saveKnownKeysLocked(updatedRecs)
 }
 
-// GetHandlePin returns the persisted TOFU pin for acct if present (checking bcommon/knownkeys first).
+// GetHandlePin returns the persisted TOFU pin for acct from bcommon/knownkeys.
 func (s *Service) GetHandlePin(acct string) (HandlePinRecord, bool) {
 	if s == nil || s.mem == nil || s.mem.DB() == nil {
 		return HandlePinRecord{}, false
@@ -209,27 +172,20 @@ func (s *Service) GetHandlePin(acct string) (HandlePinRecord, bool) {
 	acct = strings.ToLower(strings.TrimSpace(acct))
 	s.mu.RLock()
 	recs := s.loadKnownKeysLocked()
+	mbox := s.handleBoxes[acct]
 	s.mu.RUnlock()
-	var rec HandlePinRecord
-	okKV, _ := s.mem.DB().GetJSON(handlePinKVPrefix+acct, &rec)
-	if active, ok := knownkeys.ActiveFor(recs, acct); ok {
-		if !okKV || rec.IdentityPubHex == "" {
-			rec = HandlePinRecord{
-				Acct:           acct,
-				IdentityPubHex: active.KeyHex,
-				Fingerprint:    active.Fingerprint,
-				PinnedAt:       active.First.Unix(),
-				UpdatedAt:      active.Last.Unix(),
-			}
-		} else if rec.Fingerprint == "" {
-			rec.Fingerprint = active.Fingerprint
-		}
-		return rec, true
-	}
-	if !okKV || rec.IdentityPubHex == "" {
+	active, ok := knownkeys.ActiveFor(recs, acct)
+	if !ok {
 		return HandlePinRecord{}, false
 	}
-	return rec, true
+	return HandlePinRecord{
+		Acct:           acct,
+		IdentityPubHex: active.KeyHex,
+		Fingerprint:    active.Fingerprint,
+		Messagebox:     mbox,
+		PinnedAt:       active.First.Unix(),
+		UpdatedAt:      active.Last.Unix(),
+	}, true
 }
 
 // ResetHandlePin clears a persisted TOFU handle pin via bcommon/knownkeys.Forget.
@@ -240,11 +196,9 @@ func (s *Service) ResetHandlePin(acct string) error {
 	acct = strings.ToLower(strings.TrimSpace(acct))
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.handleBoxes, acct)
 	recs := knownkeys.Forget(s.loadKnownKeysLocked(), acct, true)
-	if err := s.saveKnownKeysLocked(recs); err != nil {
-		return err
-	}
-	return s.mem.DB().SetJSON(handlePinKVPrefix+acct, HandlePinRecord{})
+	return s.saveKnownKeysLocked(recs)
 }
 
 // ParseAgentURI parses Tier-3 direct zero-DNS URIs (`nektar://pub/<66-hex>@<host>[?office=...]` or `<66-hex>@<host>`).
@@ -643,11 +597,11 @@ func (s *Service) lookupFingerOrCachedPeer(ctx context.Context, acctStr string) 
 	return PeerInfo{}, false
 }
 
-// enrichPeerFromFingerOverlay queries Lightweb's `ls_finger` (`{ identityKey: "<66-hex>" }`) via
-// bcommon/lookup.Query + bcommon/hostset.Client to confirm live unkilled `bfinger` state.
-func (s *Service) enrichPeerFromFingerOverlay(ctx context.Context, p *PeerInfo) bool {
-	if s == nil || p == nil || len(strings.TrimSpace(p.Pub)) != 66 {
-		return false
+// LookupFingerProfileCtx queries `ls_finger` across active Hubs and cryptographically verifies
+// the returned `bf\x01` state token, `bfr\x01` carrier record, and witness chain.
+func (s *Service) LookupFingerProfileCtx(ctx context.Context, identityPubHex string) (*bstack.BfingerVerifiedProfile, string, error) {
+	if s == nil || len(strings.TrimSpace(identityPubHex)) != 66 {
+		return nil, "", errors.New("discovery: valid 66-hex identityPubHex required for ls_finger lookup")
 	}
 	hs := &hostset.Client{
 		HTTP:    s.httpClient,
@@ -656,23 +610,186 @@ func (s *Service) enrichPeerFromFingerOverlay(ctx context.Context, p *PeerInfo) 
 	}
 	q := bclookup.Question{
 		Service: fingermod.LookupName,
-		Query:   map[string]string{"identityKey": strings.ToLower(strings.TrimSpace(p.Pub))},
+		Query:   map[string]string{"identityKey": strings.ToLower(strings.TrimSpace(identityPubHex))},
 	}
+	var lastErr error
 	for _, h := range s.ActiveHosts() {
 		fCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		answers, err := bclookup.Query(fCtx, hs, h, q)
 		cancel()
 		if err != nil {
+			lastErr = err
 			continue
 		}
 		for _, ans := range answers {
-			if len(ans.Answer.Outputs) > 0 {
-				p.Hosts = appendUnique(p.Hosts, h)
-				return true
+			if len(ans.Answer.Outputs) == 0 {
+				continue
 			}
+			beefs := make([][]byte, 0, len(ans.Answer.Outputs))
+			for _, out := range ans.Answer.Outputs {
+				beefs = append(beefs, out.Beef)
+			}
+			ver, vErr := bstack.VerifyBfingerLookupOutputs(identityPubHex, beefs)
+			if vErr != nil {
+				lastErr = vErr
+				continue
+			}
+			return ver, h, nil
 		}
 	}
-	return false
+	if lastErr == nil {
+		lastErr = fmt.Errorf("discovery: no verified ls_finger profile found for %s", identityPubHex)
+	}
+	return nil, "", lastErr
+}
+
+// PublishFingerProfileCtx mints and publishes a genuine LightBSV `bfinger` profile transition
+// (`bfr\x01` unmined carrier + `bf\x01` mined state token) to `tm_finger` on active Hubs.
+func (s *Service) PublishFingerProfileCtx(ctx context.Context, fields map[string]string) (*bstack.BfingerPublishResult, error) {
+	if s == nil || s.mem == nil || s.mem.Chain() == nil || s.mem.Chain().WalletInterface() == nil {
+		return nil, errors.New("discovery: chain wallet required to publish bfinger profile")
+	}
+	prod, err := s.ensureFingerProducer()
+	if err != nil {
+		return nil, err
+	}
+	return prod.PublishProfile(ctx, fields)
+}
+
+func (s *Service) ensureFingerProducer() (*bstack.BfingerProducer, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fingerProd != nil {
+		return s.fingerProd, nil
+	}
+	port := s.mem.Chain()
+	prod, err := bstack.NewBfingerProducer(bstack.BfingerProducerConfig{
+		IdentityPubHex: port.IdentityPubHex(),
+		Wallet:         port.WalletInterface(),
+		FundTree: func(ctx context.Context, fundLock *script.Script, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+			if count <= 0 {
+				count = 16
+			}
+			if bal, bErr := port.BalanceChecked(ctx); bErr == nil && bal > 0 && bal < 5000 && count > 4 {
+				count = 4
+			}
+			outs := bstack.BuildCarrierTreeOutputs(fundLock, count, bstack.DefaultBfingerFundSats)
+			spec := &nwallet.OutputTagSpec{
+				Basket:             nwallet.BasketCarriers,
+				Tags:               []string{"bfinger", "slot"},
+				CustomInstructions: fmt.Sprintf(`{"v":1,"kind":"bfinger-slot","width":%d}`, count),
+				ApplyToAll:         true,
+			}
+			tx, _, feeSats, spendSats, fErr := port.BuildFundedTxWithBasket(ctx, outs, "nektar bfinger funding tree", []string{"bfinger", "profile"}, spec)
+			if fErr != nil {
+				return nil, nil, 0, fErr
+			}
+			if _, fErr = port.Broadcast(ctx, tx, feeSats, spendSats); fErr != nil {
+				return nil, nil, 0, fErr
+			}
+			var height uint32
+			if tx.MerklePath != nil {
+				height = tx.MerklePath.BlockHeight
+			}
+			return tx, tx.MerklePath, height, nil
+		},
+		SettleToken: func(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error) {
+			var inSats, outSats uint64
+			for _, in := range tx.Inputs {
+				if src := in.SourceTxOutput(); src != nil {
+					inSats += src.Satoshis
+				}
+			}
+			for _, out := range tx.Outputs {
+				if out != nil {
+					outSats += out.Satoshis
+				}
+			}
+			var feeSats uint64
+			if inSats > outSats {
+				feeSats = inSats - outSats
+			}
+			if _, bErr := port.Broadcast(ctx, tx, feeSats, inSats); bErr != nil {
+				return nil, 0, bErr
+			}
+			var height uint32
+			if tx.MerklePath != nil {
+				height = tx.MerklePath.BlockHeight
+			}
+			return tx.MerklePath, height, nil
+		},
+		VerifyRoot: func(ctx context.Context, root *chainhash.Hash, height uint32) bool {
+			if port.Tracker() == nil || root == nil {
+				return true
+			}
+			ok, err := port.Tracker().IsValidRootForHeight(ctx, root, height)
+			return err == nil && ok
+		},
+		PublishTopic: func(ctx context.Context, topic string, rawBEEF []byte) error {
+			hosts := s.ActiveHosts()
+			if len(hosts) == 0 {
+				return nil
+			}
+			_, err := s.SubmitTopicBEEF(ctx, "bfinger", hosts, rawBEEF, []string{topic})
+			return err
+		},
+		LoadState: func() (bstack.PersistedBfingerState, bool) {
+			if s.mem.DB() == nil {
+				return bstack.PersistedBfingerState{}, false
+			}
+			var st bstack.PersistedBfingerState
+			ok, err := s.mem.DB().GetJSON(bfingerStateStoreKey, &st)
+			return st, err == nil && ok
+		},
+		SaveState: func(st bstack.PersistedBfingerState) error {
+			if s.mem.DB() == nil {
+				return nil
+			}
+			return s.mem.DB().SetJSON(bfingerStateStoreKey, st)
+		},
+		LoadPostage: func() (bstack.PersistedCarrierTrees, bool) {
+			if s.mem.DB() == nil {
+				return bstack.PersistedCarrierTrees{}, false
+			}
+			var pt bstack.PersistedCarrierTrees
+			ok, err := s.mem.DB().GetJSON(bfingerTreesStoreKey, &pt)
+			return pt, err == nil && ok
+		},
+		SavePostage: func(pt bstack.PersistedCarrierTrees) error {
+			if s.mem.DB() == nil {
+				return nil
+			}
+			return s.mem.DB().SetJSON(bfingerTreesStoreKey, pt)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.fingerProd = prod
+	return prod, nil
+}
+
+// enrichPeerFromFingerOverlay queries Lightweb's `ls_finger` (`{ identityKey: "<66-hex>" }`) via
+// bcommon/lookup.Query + bcommon/hostset.Client and verifies the joined `bfinger` state token & carrier.
+func (s *Service) enrichPeerFromFingerOverlay(ctx context.Context, p *PeerInfo) bool {
+	if s == nil || p == nil || len(strings.TrimSpace(p.Pub)) != 66 {
+		return false
+	}
+	ver, hostURL, err := s.LookupFingerProfileCtx(ctx, p.Pub)
+	if err != nil || ver == nil {
+		return false
+	}
+	p.Hosts = appendUnique(p.Hosts, hostURL)
+	if p.PublicURL == "" && ver.Fields["publicUrl"] != "" {
+		p.PublicURL = ver.Fields["publicUrl"]
+	}
+	if p.BboxOffice == "" && ver.Fields["messagebox"] != "" {
+		p.BboxOffice = ver.Fields["messagebox"]
+	}
+	if p.ClaimedHandle == "" && ver.Fields["handle"] != "" {
+		p.ClaimedHandle = ver.Fields["handle"]
+	}
+	return true
 }
 
 // WellKnownHandleHandler returns a standards-compliant BRC-169 `/.well-known/metanet-handles/resolve`

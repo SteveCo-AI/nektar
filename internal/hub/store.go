@@ -12,35 +12,15 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
-
-	"github.com/kryptokrates/nektar/internal/faststore"
 )
 
-// Store persists Hub market events, NAT bbox relay messages, and bounty pools in pure-Go SQLite,
-// offloading hot-path event logs + BEEF blobs onto Pebble LSM (fastEventStore) when enabled.
+// Store persists Hub market events, bounty pools, and fee state in pure-Go SQLite,
+// paired with content-addressed fileblobs for BEEF payloads.
 type Store struct {
 	mu      sync.Mutex
 	sql     *sql.DB
 	readSQL *sql.DB
 	blobs   BlobStore
-	fast    *fastEventStore
-}
-
-// SetFastStore binds a pure-Go Pebble LSM store for lock-free high-throughput event admission & BEEF storage.
-func (s *Store) SetFastStore(db *faststore.DB, owns bool) {
-	if s == nil || db == nil {
-		return
-	}
-	s.mu.Lock()
-	s.fast = newFastEventStore(db, owns)
-	s.mu.Unlock()
-}
-
-func (s *Store) fastStore() *fastEventStore {
-	if s == nil {
-		return nil
-	}
-	return s.fast
 }
 
 func (s *Store) rdb() (*sql.DB, func()) {
@@ -114,9 +94,6 @@ func OpenStore(path string) (*Store, error) {
 }
 
 func (s *Store) Close() error {
-	if s.fast != nil {
-		_ = s.fast.Close()
-	}
 	if s.readSQL != nil && s.readSQL != s.sql {
 		_ = s.readSQL.Close()
 	}

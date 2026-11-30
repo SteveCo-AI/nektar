@@ -329,8 +329,8 @@ func (m *Manager) BackupToSink(ctx context.Context, sink Sink, keep int) (*Resul
 	switch typed := sink.(type) {
 	case *LocalDirSink:
 		loc, err = typed.PutFile(ctx, name, tmpPath)
-	case *S3Sink:
-		loc, err = typed.PutFile(ctx, name, tmpPath, sizeBytes, shaHex)
+	case *BstoreSink:
+		loc, err = typed.PutFile(ctx, name, tmpPath)
 	default:
 		raw, rErr := os.ReadFile(tmpPath)
 		if rErr != nil {

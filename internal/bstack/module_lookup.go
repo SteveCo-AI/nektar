@@ -445,6 +445,7 @@ func (s *MarketLookupService) Restore(_ context.Context, outputs []module.Output
 // MarketQuery is the structured JSON query accepted by `ls_nektar`.
 type MarketQuery struct {
 	Kind              ArtifactKind `json:"kind,omitempty"`
+	Topic             string       `json:"topic,omitempty"`
 	WantID            string       `json:"wantId,omitempty"`
 	OfferID           string       `json:"offerId,omitempty"`
 	Domain            string       `json:"domain,omitempty"`
@@ -502,6 +503,9 @@ func (f *compiledMarketFilter) matchesIdentity(rec indexedRecord) bool {
 		return false
 	}
 	if q.Kind != "" && rec.payload.Kind != q.Kind {
+		return false
+	}
+	if q.Topic != "" && rec.topic != q.Topic {
 		return false
 	}
 	if q.WantID != "" && rec.wantID != q.WantID {
@@ -744,12 +748,28 @@ func (s *MarketLookupService) GetMetaData() *overlay.MetaData {
 
 var _ module.Replayer = (*MarketLookupService)(nil)
 
+type marketReplaySeqTracker struct {
+	startSeq int64
+	maxSeq   int64
+}
+
+type marketReplaySeqKey struct{}
+
+// ReplaySince executes MarketLookupService.Replay (`bcommon/replay.Run`) starting at `startSeq`
+// and returns the replay answer alongside the highest peer sequence number observed.
+func (s *MarketLookupService) ReplaySince(ctx context.Context, req *module.ReplayRequest, startSeq int64) (*module.ReplayAnswer, int64, error) {
+	tr := &marketReplaySeqTracker{startSeq: startSeq, maxSeq: startSeq}
+	ans, err := s.Replay(context.WithValue(ctx, marketReplaySeqKey{}, tr), req)
+	return ans, tr.maxSeq, err
+}
+
 // Replay implements lightwebinc/bcommon/module.Replayer using bcommon/replay.Run so offline
 // or newly booted Hubs converge via bounded BRC-24 /lookup walks (RFC-004 Phase 4).
 func (s *MarketLookupService) Replay(ctx context.Context, req *module.ReplayRequest) (*module.ReplayAnswer, error) {
 	if req == nil || req.Ask == nil {
 		return &module.ReplayAnswer{Done: true}, nil
 	}
+	tr, _ := ctx.Value(marketReplaySeqKey{}).(*marketReplaySeqTracker)
 	return replay.Run(ctx, req, replay.Phase{
 		Name: "nektar_market",
 		Items: func(_ context.Context, _ *replay.Walk) ([]string, error) {
@@ -757,6 +777,9 @@ func (s *MarketLookupService) Replay(ctx context.Context, req *module.ReplayRequ
 		},
 		Do: func(ctx context.Context, w *replay.Walk, _ string, page *string) (bool, error) {
 			var sinceSeq int64
+			if tr != nil {
+				sinceSeq = tr.startSeq
+			}
 			if page != nil && *page != "" {
 				sinceSeq, _ = strconv.ParseInt(*page, 10, 64)
 			}
@@ -791,24 +814,42 @@ func (s *MarketLookupService) Replay(ctx context.Context, req *module.ReplayRequ
 				if ev.Seq > maxSeq {
 					maxSeq = ev.Seq
 				}
-				if len(ev.BEEF) == 0 || ev.TxID == "" {
+				if tr != nil && ev.Seq > tr.maxSeq {
+					tr.maxSeq = ev.Seq
+				}
+				if len(ev.BEEF) == 0 {
 					continue
 				}
-				txid, hErr := chainhash.NewHashFromHex(ev.TxID)
-				if hErr != nil || txid == nil {
-					continue
+				var txidHash chainhash.Hash
+				if ev.TxID != "" {
+					if parsed, hErr := chainhash.NewHashFromHex(ev.TxID); hErr == nil && parsed != nil {
+						txidHash = *parsed
+					}
 				}
-				wanted, wErr := w.Wanted(ctx, *txid)
+				if txidHash == (chainhash.Hash{}) {
+					if tx, tErr := transaction.NewTransactionFromBEEF(ev.BEEF); tErr == nil && tx != nil {
+						txidHash = *tx.TxID()
+					} else {
+						// Still emit corrupt BEEF with synthetic hash so host ARCH-F5 poison skip counts & skips it cleanly.
+						txidHash[0] = 0xff
+						txidHash[1] = byte(ev.Seq)
+					}
+				}
+				wanted, wErr := w.Wanted(ctx, txidHash)
 				if wErr != nil {
 					return false, wErr
 				}
 				if !wanted {
 					continue
 				}
+				topic := ev.Topic
+				if topic == "" {
+					topic = req.Topic
+				}
 				if eErr := w.Emit(module.ReplayObject{
-					Txid: *txid,
+					Txid: txidHash,
 					BEEF: ev.BEEF,
-					Kind: string(ev.Payload.Kind),
+					Kind: topic,
 				}); eErr != nil {
 					if errors.Is(eErr, replay.ErrBudget) {
 						if page != nil && maxSeq > sinceSeq {

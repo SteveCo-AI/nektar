@@ -2,59 +2,69 @@ package bstack
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
-	"encoding/json"
 	"testing"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bbox/boxrec"
 )
 
-// TestBboxE2EHKDFAndAADFraming verifies F-29 (HKDF-SHA256 v2, framed AAD collision resistance, strict v2-only).
-func TestBboxE2EHKDFAndAADFraming(t *testing.T) {
-	recPriv, err := ec.NewPrivateKey()
-	if err != nil {
-		t.Fatalf("NewPrivateKey: %v", err)
-	}
-	recPubHex := hex.EncodeToString(recPriv.PubKey().Compressed())
+// TestBboxNativeBRC169AndAADFraming verifies pure LightBSV boxrec BRC-169 + BRC-78 sealing,
+// AAD collision resistance, recipient authentication, and canonical boxrec.Receipt encoding.
+func TestBboxNativeBRC169AndAADFraming(t *testing.T) {
+	ctx := context.Background()
+	sendPriv, _ := ec.NewPrivateKey()
+	recPriv, _ := ec.NewPrivateKey()
+	wrongPriv, _ := ec.NewPrivateKey()
 
-	// F-29 AAD delimiter collision resistance: shifting "|" across fields MUST yield distinct AADs.
-	aad1 := BboxAAD("off", "sender", recPubHex, "deal|a", "kind")
-	aad2 := BboxAAD("off", "sender", recPubHex, "deal", "a|kind")
+	sendPW, _ := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypePrivateKey, PrivateKey: sendPriv})
+	recPW, _ := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypePrivateKey, PrivateKey: recPriv})
+	wrongPW, _ := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypePrivateKey, PrivateKey: wrongPriv})
+
+	sendPubHex := hex.EncodeToString(sendPriv.PubKey().Compressed())
+	recPubHex := hex.EncodeToString(recPriv.PubKey().Compressed())
+	wrongPubHex := hex.EncodeToString(wrongPriv.PubKey().Compressed())
+	office := NormalizeBboxOffice("nektar")
+
+	// AAD delimiter collision resistance: shifting "|" across fields MUST yield distinct AADs.
+	aad1 := BboxAAD(office, sendPubHex, recPubHex, "deal|a", "reveal_key")
+	aad2 := BboxAAD(office, sendPubHex, recPubHex, "deal", "a|reveal_key")
 	if bytes.Equal(aad1, aad2) {
-		t.Fatal("F-29: BboxAAD collided across delimiter shift")
+		t.Fatal("BboxAAD collided across delimiter shift")
 	}
 
 	plaintext := []byte(`{"contentKeyHex":"deadbeef"}`)
-	sealed, err := SealBboxBody(recPubHex, aad1, plaintext)
-	if err != nil {
-		t.Fatalf("SealBboxBody: %v", err)
-	}
-	var env BboxSealedBody
-	if err := json.Unmarshal(sealed, &env); err != nil {
-		t.Fatalf("unmarshal sealed: %v", err)
-	}
-	if env.V != 2 {
-		t.Fatalf("expected BboxSealedBody V=2 (HKDF-SHA256), got V=%d", env.V)
+	env, envCBOR, err := SealNativeBboxEnvelope(ctx, sendPW, office, "reveal_key", sendPubHex, recPubHex, aad1, plaintext, 1700000000, 1700003600)
+	if err != nil || env == nil || len(envCBOR) == 0 {
+		t.Fatalf("SealNativeBboxEnvelope: %v", err)
 	}
 
 	// Valid decrypt succeeds.
-	got, err := OpenBboxBody(recPriv, aad1, sealed)
+	got, err := OpenNativeBboxContent(ctx, recPW, office, "reveal_key", sendPubHex, recPubHex, 1700000000, 1700003600, aad1, env.Content)
 	if err != nil || !bytes.Equal(got, plaintext) {
-		t.Fatalf("OpenBboxBody v2 failed: err=%v got=%q", err, got)
+		t.Fatalf("OpenNativeBboxContent failed: err=%v got=%q", err, got)
 	}
-	// Wrong AAD (shifted delimiter) MUST fail authentication.
-	if _, err := OpenBboxBody(recPriv, aad2, sealed); err == nil {
-		t.Fatal("OpenBboxBody accepted mismatched AAD")
+	// Wrong AAD MUST fail authentication.
+	if _, err := OpenNativeBboxContent(ctx, recPW, office, "reveal_key", sendPubHex, recPubHex, 1700000000, 1700003600, aad2, env.Content); err == nil {
+		t.Fatal("OpenNativeBboxContent accepted mismatched AAD")
 	}
-	// Legacy V=1 envelopes MUST be rejected (strict v2-only).
-	v1Raw, _ := json.Marshal(BboxSealedBody{
-		V:      1,
-		EphPub: env.EphPub,
-		Nonce:  env.Nonce,
-		CT:     env.CT,
-	})
-	if _, err := OpenBboxBody(recPriv, aad1, v1Raw); err == nil {
-		t.Fatal("OpenBboxBody accepted legacy V=1 envelope")
+	// Wrong recipient wallet MUST fail BRC-78 decryption.
+	if _, err := OpenNativeBboxContent(ctx, wrongPW, office, "reveal_key", sendPubHex, wrongPubHex, 1700000000, 1700003600, aad1, env.Content); err == nil {
+		t.Fatal("OpenNativeBboxContent decrypted under wrong recipient key")
+	}
+
+	// Canonical boxrec.Receipt round-trip (bbr\x01).
+	txA := "aa" + hex.EncodeToString(bytes.Repeat([]byte{0x11}, 31))
+	txB := "11" + hex.EncodeToString(bytes.Repeat([]byte{0xaa}, 31))
+	rcptCBOR, err := EncodeNativeBboxReceipt(office, recPubHex, []string{txA, txB, txA}, 1700000010)
+	if err != nil {
+		t.Fatalf("EncodeNativeBboxReceipt: %v", err)
+	}
+	decodedRcpt, err := boxrec.DecodeReceipt(rcptCBOR)
+	if err != nil || len(decodedRcpt.Acks) != 2 {
+		t.Fatalf("DecodeReceipt: rcpt=%+v err=%v", decodedRcpt, err)
 	}
 }
 
@@ -71,7 +81,6 @@ func TestArtifactDomainSeparation(t *testing.T) {
 	if err := VerifyArtifact(pubHex, sig, want); err != nil {
 		t.Fatalf("VerifyArtifact valid WantAd failed: %v", err)
 	}
-	// Replaying the exact same JSON fields as a generic map (different domain tag) MUST fail!
 	asMap := map[string]any{
 		"wantId": "w1", "pub": pubHex, "net": "testnet",
 		"domains": []string{"test"}, "query": "q", "maxSats": 100, "revision": 0, "exp": 9999999999999,
@@ -98,30 +107,33 @@ func TestBorgGroupRevocationAndRedaction(t *testing.T) {
 	if _, err := mgr.RevokeMember("g1", member); err != nil {
 		t.Fatalf("RevokeMember: %v", err)
 	}
-	// Revoked member MUST NOT read epoch 2 OR historical epoch 1.
 	if _, err := mgr.EpochKey("g1", member, 2); err == nil {
 		t.Fatal("F-14: revoked member accessed new epoch 2")
 	}
 	if _, err := mgr.EpochKey("g1", member, 1); err == nil {
 		t.Fatal("F-14: revoked member accessed historical epoch 1")
 	}
-	// GetGroup MUST redact Epochs map.
 	g, ok := mgr.GetGroup("g1")
 	if !ok || g.Epochs != nil {
 		t.Fatalf("F-14: GetGroup leaked epoch keys: epochs=%v", g.Epochs)
 	}
 }
 
-// FuzzOpenBboxBody exercises E2E bbox envelope decoding & decryption against arbitrary payloads.
-func FuzzOpenBboxBody(f *testing.F) {
+// FuzzOpenNativeBboxContent exercises BRC-169 + BRC-78 bbox decoding & decryption against arbitrary payloads.
+func FuzzOpenNativeBboxContent(f *testing.F) {
+	ctx := context.Background()
 	priv, _ := ec.NewPrivateKey()
+	pw, _ := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypePrivateKey, PrivateKey: priv})
 	pubHex := hex.EncodeToString(priv.PubKey().Compressed())
-	aad := BboxAAD("off", pubHex, pubHex, "deal", "kind")
-	valid, _ := SealBboxBody(pubHex, aad, []byte("secret"))
-	f.Add([]byte(valid), aad)
-	f.Add([]byte(`{"v":2,"ephPub":"04","nonce":"00","ct":"00"}`), aad)
+	office := NormalizeBboxOffice("nektar")
+	aad := BboxAAD(office, pubHex, pubHex, "deal", "kind")
+	env, _, _ := SealNativeBboxEnvelope(ctx, pw, office, "kind", pubHex, pubHex, aad, []byte("secret"), 1700000000, 1700003600)
+	if env != nil {
+		f.Add([]byte(env.Content), aad)
+	}
+	f.Add([]byte(`{"metanetHandles":{}}`), aad)
 	f.Add([]byte(`not json`), []byte{})
 	f.Fuzz(func(t *testing.T, raw, fuzzAAD []byte) {
-		_, _ = OpenBboxBody(priv, fuzzAAD, json.RawMessage(raw))
+		_, _ = OpenNativeBboxContent(ctx, pw, office, "kind", pubHex, pubHex, 1700000000, 1700003600, fuzzAAD, raw)
 	})
 }

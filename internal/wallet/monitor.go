@@ -7,14 +7,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk"
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 
 	"github.com/kryptokrates/nektar/internal/core"
 )
 
-// Monitor runs go-wallet-toolbox's official storage lifecycle tasks (AbortAbandoned,
-// SendWaitingTransactions, SynchronizeTransactionStatuses, UnFail) alongside Nektar's
-// rate-limited WhatsOnChain scanner for external P2PKH deposits to FundAddress().
+// Monitor runs wallet lifecycle tasks (AbortAbandoned, SendWaiting, CheckForProofs, UnFail)
+// alongside rate-limited WhatsOnChain scanning for external deposits to FundAddress().
 type Monitor struct {
 	engine   *Engine
 	httpCli  *http.Client
@@ -40,8 +39,6 @@ func newMonitor(e *Engine) *Monitor {
 }
 
 func (m *Monitor) run(ctx context.Context) {
-	// Decouple slow external scans (Desktop BRC-29 dial + WoC address sync) AND SendWaiting
-	// onto dedicated goroutines so CheckForProofs / network I/O never head-of-line blocks SendWaiting.
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -131,13 +128,6 @@ func (m *Monitor) SyncAll(ctx context.Context) (SyncReport, error) {
 		rep.SentWaiting = n
 	}
 
-	// Clear go-wallet-toolbox's cached last_block watermark on explicit SyncAll so a prior
-	// transient indexer error cannot poison manual `wallet sync` until the next block mines.
-	if m.engine != nil && m.engine.sqlDB != nil {
-		if _, kvErr := m.engine.sqlDB.ExecContext(ctx, `DELETE FROM bsv_key_values WHERE key = 'synchronize_tx_statuses_last_block'`); kvErr != nil {
-			m.engine.logf("wallet monitor: clear synchronize_tx_statuses_last_block: %v", kvErr)
-		}
-	}
 	if n, err := m.CheckForProofs(ctx); err != nil && firstErr == nil {
 		firstErr = err
 	} else {
@@ -168,85 +158,188 @@ func (m *Monitor) SyncAll(ctx context.Context) (SyncReport, error) {
 	return rep, firstErr
 }
 
-// AbortAbandoned reclaims stale unsigned/unprocessed transactions and releases their reserved UTXOs
-// via go-wallet-toolbox's Provider.AbortAbandoned.
+// AbortAbandoned reclaims stale unsigned/unprocessed transactions past ReservationTTL and releases their reserved UTXOs.
 func (m *Monitor) AbortAbandoned(ctx context.Context) (int, error) {
-	before, _ := m.engine.provider.TransactionEntity().Read().
-		UserID().Equals(m.engine.userID).
-		Status().In(wdk.TxStatusUnsigned, wdk.TxStatusUnprocessed).
-		Count(ctx)
-
-	if err := m.engine.provider.AbortAbandoned(ctx); err != nil {
+	if m.engine == nil || m.engine.sqlDB == nil {
+		return 0, nil
+	}
+	cutoff := time.Now().Add(-m.engine.cfg.ReservationTTL).Unix()
+	rows, err := m.engine.readDB.QueryContext(ctx,
+		`SELECT id, txid FROM wallet_txs WHERE status IN ('unsigned','unprocessed') AND updated_at <= ? LIMIT 200`,
+		cutoff,
+	)
+	if err != nil {
 		return 0, err
 	}
-
-	after, _ := m.engine.provider.TransactionEntity().Read().
-		UserID().Equals(m.engine.userID).
-		Status().In(wdk.TxStatusUnsigned, wdk.TxStatusUnprocessed).
-		Count(ctx)
+	type staleRow struct {
+		id   int64
+		txid string
+	}
+	var stale []staleRow
+	for rows.Next() {
+		var r staleRow
+		if rows.Scan(&r.id, &r.txid) == nil {
+			stale = append(stale, r)
+		}
+	}
+	_ = rows.Close()
 
 	aborted := 0
-	if before > after {
-		aborted = int(before - after)
+	if len(stale) > 0 {
+		m.engine.utxoMu.Lock()
+		dbTx, bErr := m.engine.sqlDB.BeginTx(ctx, nil)
+		if bErr == nil {
+			now := time.Now().Unix()
+			for _, r := range stale {
+				_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_outputs SET reserved_by_tx_id = 0 WHERE reserved_by_tx_id = ?`, r.id)
+				_, _ = dbTx.ExecContext(ctx, `DELETE FROM wallet_outputs WHERE tx_row_id = ?`, r.id)
+				if res, uErr := dbTx.ExecContext(ctx, `UPDATE wallet_txs SET status = 'aborted', pending_json = '', updated_at = ? WHERE id = ? AND status IN ('unsigned','unprocessed')`, now, r.id); uErr == nil {
+					if n, _ := res.RowsAffected(); n > 0 {
+						aborted++
+					}
+				}
+				if r.txid != "" {
+					m.engine.txCache.Delete(r.txid)
+				}
+			}
+			_ = dbTx.Commit()
+		}
+		m.engine.utxoMu.Unlock()
 	}
+
 	if ns, err := m.engine.ReconcileOrphanedNoSend(ctx); err == nil && ns > 0 {
 		aborted += ns
 	}
 	return aborted, nil
 }
 
-// SendWaiting retries queued delayed/unprocessed transactions via go-wallet-toolbox's Provider.SendWaitingTransactions.
+// SendWaiting broadcasts any queued delayed ('sending') transactions.
 func (m *Monitor) SendWaiting(ctx context.Context) (int, error) {
-	if !m.engine.svc.hasBroadcaster() {
+	if !m.engine.svc.hasBroadcaster() || m.engine.readDB == nil {
 		return 0, nil
 	}
-	res, err := m.engine.provider.SendWaitingTransactions(ctx, 0)
-	sent := 0
-	if res != nil {
-		for _, r := range res.SendWithResults {
-			if r.Status != wdk.SendWithResultStatusFailed {
-				sent++
-			}
-		}
-		for _, r := range res.NotDelayedResults {
-			if r.Status != wdk.ReviewActionResultStatusDoubleSpend && r.Status != wdk.ReviewActionResultStatusServiceError {
-				sent++
-			}
+	rows, err := m.engine.readDB.QueryContext(ctx, `SELECT txid FROM wallet_txs WHERE status = 'sending' ORDER BY id ASC LIMIT 100`)
+	if err != nil {
+		return 0, err
+	}
+	var txids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" {
+			txids = append(txids, id)
 		}
 	}
-	return sent, err
+	_ = rows.Close()
+
+	sent := 0
+	var firstErr error
+	for _, txid := range txids {
+		if err := m.engine.SendNoSendTx(ctx, txid); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		sent++
+	}
+	return sent, firstErr
 }
 
-// CheckForProofs polls Arcade/Chain for MerklePaths on unproven transactions via go-wallet-toolbox's
-// Provider.SynchronizeTransactionStatuses, evicts stale txCache entries, notifies OnTxMined listeners,
-// and wakes FuelKeeper when proven stock increases.
+// CheckForProofs polls Broadcaster/Chain for MerklePaths on unproven transactions, verifies roots
+// against Tracker, promotes completed rows, notifies OnTxMined listeners, and wakes FuelKeeper.
 func (m *Monitor) CheckForProofs(ctx context.Context) (int, error) {
-	statuses, err := m.engine.provider.SynchronizeTransactionStatuses(ctx)
+	if m.engine == nil || m.engine.readDB == nil || m.engine.cfg.Tracker == nil {
+		return 0, nil
+	}
+	rows, err := m.engine.readDB.QueryContext(ctx,
+		`SELECT id, txid FROM wallet_txs WHERE status = 'unproven' AND txid != '' ORDER BY id ASC LIMIT 250`,
+	)
+	if err != nil {
+		return 0, err
+	}
+	type unprovRow struct {
+		id   int64
+		txid string
+	}
+	var cands []unprovRow
+	for rows.Next() {
+		var r unprovRow
+		if rows.Scan(&r.id, &r.txid) == nil {
+			cands = append(cands, r)
+		}
+	}
+	_ = rows.Close()
+
 	proved := 0
-	for _, st := range statuses {
-		if st.Status == wdk.ProvenTxStatusCompleted {
-			proved++
-			// Evict stale MerklePath==nil entry from txCache and reload freshly mined tx + BUMP.
-			m.engine.txCache.Delete(st.TxID)
-			if txObj, lErr := m.engine.LoadParsedTx(ctx, st.TxID); lErr == nil && txObj != nil && txObj.MerklePath != nil {
-				if m.engine.cfg.OnTxMined != nil {
-					m.engine.cfg.OnTxMined(st.TxID, txObj.MerklePath.BlockHeight, txObj.MerklePath)
-				}
+	var firstErr error
+	for _, c := range cands {
+		mp, h, ok, pErr := m.engine.svc.lookupProof(ctx, c.txid)
+		if pErr != nil {
+			if firstErr == nil {
+				firstErr = pErr
 			}
+			continue
+		}
+		if !ok || mp == nil {
+			continue
+		}
+		if h == 0 {
+			h = mp.BlockHeight
+		}
+		txHash, hErr := chainhash.NewHashFromHex(c.txid)
+		if hErr != nil {
+			continue
+		}
+		root, rErr := mp.ComputeRoot(txHash)
+		if rErr != nil || root == nil {
+			continue
+		}
+		rootHex := root.String()
+		hdr, hdrErr := m.engine.svc.ChainHeaderByHeight(ctx, h)
+		if hdrErr != nil && !m.engine.cfg.InMemoryStore {
+			if firstErr == nil {
+				firstErr = hdrErr
+			}
+			continue
+		}
+		if !rootsAgree(hdr, rootHex, m.engine.cfg.InMemoryStore) {
+			continue
+		}
+		blockHash, bErr := normalizeHeaderBlockHash(hdr, h, m.engine.cfg.InMemoryStore)
+		if bErr != nil {
+			continue
+		}
+
+		m.engine.txCache.Delete(c.txid)
+		txObj, _ := m.engine.LoadParsedTx(ctx, c.txid)
+		if txObj != nil {
+			txObj.MerklePath = mp
+		}
+		if err := m.engine.promoteTxStatusAtomic(ctx, promoteTxRequest{
+			dbTxRowID:  c.id,
+			txid:       c.txid,
+			newStatus:  StatusCompleted,
+			txObj:      txObj,
+			mp:         mp,
+			height:     h,
+			blockHash:  blockHash,
+			merkleRoot: rootHex,
+		}); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if txObj != nil {
+			m.engine.txCache.Put(c.txid, txObj)
+		}
+		proved++
+		if m.engine.cfg.OnTxMined != nil {
+			m.engine.cfg.OnTxMined(c.txid, h, mp)
 		}
 	}
 	if proved > 0 {
 		m.engine.fuel.Wake()
 	}
-	// Clear go-wallet-toolbox's synchronize_tx_statuses_last_block watermark ONLY when an error occurred
-	// during status synchronization (never unconditionally on every 30s tick when unproven txs exist,
-	// which previously caused an O(N_unproven) status stampede every 30s).
-	if err != nil {
-		if m.engine.sqlDB != nil {
-			if _, kvErr := m.engine.sqlDB.ExecContext(ctx, `DELETE FROM bsv_key_values WHERE key = 'synchronize_tx_statuses_last_block'`); kvErr != nil {
-				m.engine.logf("wallet monitor: clear synchronize_tx_statuses_last_block: %v", kvErr)
-			}
-		}
-	}
-	return proved, err
+	return proved, firstErr
 }

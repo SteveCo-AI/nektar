@@ -13,11 +13,8 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-// HubFeeSummary captures exact satoshi relay & egress fees advertised by a Hub's /v1/terms.
+// HubFeeSummary captures exact satoshi metered-egress fees advertised by a Hub's /v1/terms.
 type HubFeeSummary struct {
-	WantSats         uint64 `json:"wantSats"`
-	OfferSats        uint64 `json:"offerSats"`
-	BboxSats         uint64 `json:"bboxSats"`
 	EgressSatsPer100 uint64 `json:"egressSatsPer100"`
 	MinTopupSats     uint64 `json:"minTopupSats"`
 }
@@ -234,21 +231,17 @@ func (s *Service) addCommunityHubsFromPeers(addCandidate func(rawURL, name, sour
 		}
 		ent := addCandidate(hubURL, hostDisplayName(hubURL), "discovered", p.HubRole, p.SellDomains)
 		if ent != nil && p.HubFees != nil && ent.FeePreset == "" {
-			ent.FeePreset = classifyHubFeePreset(p.HubFees.SubmitWantSats, p.HubFees.SubmitOfferSats, 0, p.HubFees.EgressSatsPer100Events)
+			ent.FeePreset = classifyHubFeePreset(p.HubFees.EgressSatsPer100Events)
 		}
 	}
 	return peersPerHub
 }
 
-func classifyHubFeePreset(wantSats, offerSats, bboxSats, egressSatsPer100 uint64) string {
-	switch {
-	case wantSats == 0 && offerSats == 0 && bboxSats == 0 && egressSatsPer100 == 0:
+func classifyHubFeePreset(egressSatsPer100 uint64) string {
+	if egressSatsPer100 == 0 {
 		return "free"
-	case wantSats == 0 && offerSats == 0 && egressSatsPer100 > 0:
-		return "lightbsv_egress"
-	default:
-		return "hybrid"
 	}
+	return "lightbsv_egress"
 }
 
 func (s *Service) probeCatalogEntries(ctx context.Context, entries []*HubCatalogEntry, previewOnlyRemote bool) {
@@ -296,31 +289,34 @@ func (s *Service) probeSingleHub(ctx context.Context, e *HubCatalogEntry) {
 	hubBase := strings.TrimRight(e.URL, "/")
 	rootBase := strings.TrimSuffix(hubBase, "/hub")
 
-	// 1. Fast /v1/health check (measures real RTT latency)
-	var health struct {
-		OK      bool   `json:"ok"`
-		Network string `json:"network"`
+	// 1. Standard LightBSV BRC-180 /manifest.json + BRC-22 /listTopicManagers discovery via laneRouter.
+	manifestOK := false
+	if s.laneRouter != nil {
+		if ent, ok := s.laneRouter.ensureEntry(pCtx, s.httpClient, hubBase, time.Now(), 0); ok && len(ent.topics) > 0 {
+			manifestOK = true
+			for t := range ent.topics {
+				e.Topics = appendUnique(e.Topics, t)
+			}
+			sort.Strings(e.Topics)
+		}
 	}
-	code, err := s.getJSON(pCtx, hubBase+"/v1/health", &health)
-	if err != nil || code != http.StatusOK || !health.OK {
+
+	// 2. LightBSV /v1/terms document for role, metered-egress pricing, and network metadata.
+	termsOK, termsCode, termsErr := s.probeHubTerms(pCtx, hubBase, e)
+
+	if !manifestOK && !termsOK {
 		e.Reachable = false
-		if err != nil {
-			e.Error = err.Error()
-		} else if code != 0 {
-			e.Error = http.StatusText(code)
+		if termsErr != nil {
+			e.Error = termsErr.Error()
+		} else if termsCode != 0 {
+			e.Error = http.StatusText(termsCode)
 		}
 		s.recordCatalogHostHealth(e, "down")
 		return
 	}
 	e.Reachable = true
 	e.LatencyMs = max(int64(1), time.Since(t0).Milliseconds())
-	if health.Network != "" {
-		e.Network = health.Network
-	}
 	s.recordCatalogHostHealth(e, "up")
-
-	// 2. /v1/terms for role, exact satoshi fees, egress pricing & network metadata
-	s.probeHubTerms(pCtx, hubBase, e)
 
 	// 3. /.well-known/nektar for federated peer hub links (+ network fallback)
 	if rootBase != "" && rootBase != hubBase {
@@ -346,12 +342,11 @@ func (s *Service) recordCatalogHostHealth(e *HubCatalogEntry, state string) {
 	}
 }
 
-func (s *Service) probeHubTerms(ctx context.Context, hubBase string, e *HubCatalogEntry) {
+func (s *Service) probeHubTerms(ctx context.Context, hubBase string, e *HubCatalogEntry) (bool, int, error) {
 	var terms struct {
-		Network   string            `json:"network"`
-		HubRole   string            `json:"hubRole"`
-		FeePreset string            `json:"feePreset"`
-		Fees      map[string]uint64 `json:"fees"`
+		Network   string `json:"network"`
+		HubRole   string `json:"hubRole"`
+		FeePreset string `json:"feePreset"`
 		Egress    struct {
 			SatsPer100Events uint64 `json:"satsPer100Events"`
 			MinTopupSats     uint64 `json:"minTopupSats"`
@@ -359,7 +354,7 @@ func (s *Service) probeHubTerms(ctx context.Context, hubBase string, e *HubCatal
 	}
 	tCode, tErr := s.getJSON(ctx, hubBase+"/v1/terms", &terms)
 	if tErr != nil || tCode != http.StatusOK {
-		return
+		return false, tCode, tErr
 	}
 	if terms.Network != "" {
 		e.Network = terms.Network
@@ -371,16 +366,14 @@ func (s *Service) probeHubTerms(ctx context.Context, hubBase string, e *HubCatal
 		e.FeePreset = terms.FeePreset
 	}
 	fs := &HubFeeSummary{
-		WantSats:         terms.Fees["submit:want"],
-		OfferSats:        terms.Fees["submit:offer"],
-		BboxSats:         terms.Fees["bbox:send"],
 		EgressSatsPer100: terms.Egress.SatsPer100Events,
 		MinTopupSats:     terms.Egress.MinTopupSats,
 	}
 	e.Fees = fs
 	if e.FeePreset == "" {
-		e.FeePreset = classifyHubFeePreset(fs.WantSats, fs.OfferSats, fs.BboxSats, fs.EgressSatsPer100)
+		e.FeePreset = classifyHubFeePreset(fs.EgressSatsPer100)
 	}
+	return true, tCode, nil
 }
 
 func (s *Service) probeHubWellKnown(ctx context.Context, rootBase string, e *HubCatalogEntry) {

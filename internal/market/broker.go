@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/engineask"
 
 	"github.com/kryptokrates/nektar/internal/autonomy"
@@ -52,10 +51,8 @@ type Broker struct {
 	bgSem      chan struct{}
 	bboxWorkCh chan bboxWorkItem
 
-	bboxFundMu    sync.Mutex
-	bboxFundTx    *transaction.Transaction
-	bboxFundVouts []uint32
-	bboxFundNext  int
+	bboxPostageMu sync.Mutex
+	bboxPostage   *bstack.CarrierPostage
 
 	mu                   sync.RWMutex
 	workflows            *WorkflowClient
@@ -76,6 +73,7 @@ type Broker struct {
 	activeLoops          map[string]context.CancelFunc
 	seenWants            map[string]int64 // wantID -> seenUnix (bounded)
 	seenBboxNonces       map[string]int64 // sender:nonce -> seenUnix (bounded replay guard)
+	inFlightBboxTxs      map[string]bool  // txid -> worker currently processing handleBboxItem
 	announceWantSeen     map[string]int64 // orderID:sellerPub -> lastWantUnix (5m rate limit)
 	packs                []bstack.PackRef
 	bountyDoms           []string
@@ -164,6 +162,7 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 		activeLoops:          make(map[string]context.CancelFunc),
 		seenWants:            make(map[string]int64),
 		seenBboxNonces:       make(map[string]int64),
+		inFlightBboxTxs:      make(map[string]bool),
 		hubCursors:           make(map[string]int64),
 		dirtyCursors:         make(map[string]int64),
 		dirtyRepOnts:         make(map[string]struct{}),

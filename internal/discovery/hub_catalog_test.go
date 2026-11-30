@@ -107,11 +107,11 @@ func TestProbeHubCatalogAndConnectAllReachable(t *testing.T) {
 	if catalog[0].Role != "spine" || !catalog[0].Reachable || !catalog[0].Connected {
 		t.Fatalf("expected healthy connected spine first, got %+v", catalog[0])
 	}
-	if catalog[0].Fees == nil || catalog[0].Fees.WantSats != 5 || catalog[0].Fees.OfferSats != 2 || catalog[0].Fees.EgressSatsPer100 != 10 {
-		t.Fatalf("expected parsed exact satoshi fees (5/2/10), got %+v", catalog[0].Fees)
+	if catalog[0].Fees == nil || catalog[0].Fees.EgressSatsPer100 != 10 {
+		t.Fatalf("expected parsed exact satoshi egress fees (10), got %+v", catalog[0].Fees)
 	}
-	if catalog[0].FeePreset != "hybrid" {
-		t.Fatalf("expected inferred hybrid fee preset, got %q", catalog[0].FeePreset)
+	if catalog[0].FeePreset != "lightbsv_egress" {
+		t.Fatalf("expected inferred lightbsv_egress fee preset, got %q", catalog[0].FeePreset)
 	}
 
 	connected, skipped, updated := svc.ConnectAllReachable(context.Background())

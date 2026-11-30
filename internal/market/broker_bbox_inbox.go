@@ -81,6 +81,9 @@ func (b *Broker) runBboxWorker(ctx context.Context) {
 			wCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			err := b.handleBboxItem(wCtx, work.hubURL, work.item)
 			cancel()
+			if err != nil && work.done == nil {
+				log.Printf("market: handleBboxItem tx=%s: %v", work.item.Txid, err)
+			}
 			if work.done != nil {
 				work.done <- err
 			}
@@ -221,6 +224,9 @@ func (b *Broker) drainBboxHostsOnce(ctx context.Context) bool {
 	for _, office := range b.bboxOffices() {
 		listing, err := rc.List(ctx, reader.BoxQuery(office, myPub, ""), myPub)
 		if err != nil || listing == nil {
+			if err != nil && ctx.Err() == nil {
+				log.Printf("market: bbox List office=%s: %v", office, err)
+			}
 			continue
 		}
 		if !listing.Agree() && len(hosts) > 1 {
@@ -299,6 +305,36 @@ func (b *Broker) markSeenBboxNonce(sender, nonce string, now int64) {
 	b.seenBboxNonces[key] = now
 }
 
+func (b *Broker) claimBboxTxInFlight(txid string) bool {
+	txid = strings.TrimSpace(txid)
+	if txid == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, seen := b.seenBboxNonces["tx:"+txid]; seen {
+		return false
+	}
+	if b.inFlightBboxTxs == nil {
+		b.inFlightBboxTxs = make(map[string]bool)
+	}
+	if b.inFlightBboxTxs[txid] {
+		return false
+	}
+	b.inFlightBboxTxs[txid] = true
+	return true
+}
+
+func (b *Broker) releaseBboxTxInFlight(txid string) {
+	txid = strings.TrimSpace(txid)
+	if txid == "" {
+		return
+	}
+	b.mu.Lock()
+	delete(b.inFlightBboxTxs, txid)
+	b.mu.Unlock()
+}
+
 func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.Item) error {
 	if it == nil {
 		return nil
@@ -311,6 +347,10 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 	if b.hasSeenBboxTx(it.Txid) {
 		return nil
 	}
+	if !b.claimBboxTxInFlight(it.Txid) {
+		return nil
+	}
+	defer b.releaseBboxTxInFlight(it.Txid)
 	myPub, ok := b.myPubBytes()
 	if !ok || !bytes.Equal(env.To, myPub) {
 		return nil
@@ -339,6 +379,7 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 		ctx, protoWallet, normOffice, normBox, fromPubHex, myPubHex, env.Created, env.Expires, aad, env.Content,
 	)
 	if decErr != nil {
+		log.Printf("market: OpenNativeBboxContent tx=%s box=%s: %v", it.Txid, normBox, decErr)
 		return nil
 	}
 
@@ -381,6 +422,7 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 	}
 	b.markSeenBboxNonce(fromPubHex, inner.Nonce, now)
 	b.markSeenBboxTx(it.Txid, now)
+	b.publishBboxReceiptAsync(hubURL, normOffice, it.Txid, uint64(max(now, 1)))
 	return nil
 }
 

@@ -1,18 +1,21 @@
 package market
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
-	"github.com/lightwebinc/bcommon/guard"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
-	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
 )
@@ -137,34 +140,63 @@ func TestCheckpointBondLifecycleCommitSeizeCloseAndRankingBoostE2E(t *testing.T)
 	}
 }
 
-// TestSystemShardsDealsAndPoliciesSingletonAnchoringE2E proves Wave 2 __deals__ and __policies__
-// reserved system shards:
-//  1. External Remember / ValidateShardName(..., false) fail closed on __deals__ and __policies__.
-//  2. UserShards() excludes __deals__ and __policies__.
-//  3. CommitDealAudit and CommitPolicyAudit anchor multiple batches using the consensus-linearized
-//     NektarAnchor.Append() singleton UTXO chain (verified via VerifyAnchorUTXOLineage + Chronicle VM),
-//     passing VerifyShardChain and SPV Prove!
+// TestSystemShardsDealsAndPoliciesSingletonAnchoringE2E proves LightBSV `blogs` audit streams
+// (`tm_log_nektar_nektarlogs` + `ls_log`) and Memory-as-Law system shard isolation (`__policies__`,
+// `__ontology__`, `__receipts__`):
+//  1. External Remember / ValidateShardName(..., false) fail closed on reserved Memory-as-Law shards.
+//  2. CommitPolicyAudit and CommitDealAudit emit canonical LightBSV `blb\x01` batches and contiguous
+//     `bla\x01` RFC 6962 interval anchors admitted directly into `hub.Node` (`blogs/module`).
 func TestSystemShardsDealsAndPoliciesSingletonAnchoringE2E(t *testing.T) {
 	ctx := context.Background()
 	mem, _, _ := newTestNodeForEscrow(t, nil)
 
-	// 1. Isolation: external callers CANNOT target __deals__ or __policies__ directly!
-	for _, sys := range []string{memory.DealsShard, memory.PoliciesShard} {
+	hubNode, err := hub.NewNode(hub.Config{
+		Network:      "memory",
+		EnableBlogs:  true,
+		ChainTracker: mem.Chain().Tracker(),
+	})
+	if err != nil {
+		t.Fatalf("hub.NewNode(EnableBlogs): %v", err)
+	}
+	t.Cleanup(func() { _ = hubNode.Close() })
+	ts := httptest.NewServer(hubNode.Handler())
+	t.Cleanup(ts.Close)
+
+	mem.SetAuditPublish(func(pCtx context.Context, topic string, beef []byte) error {
+		req, rErr := http.NewRequestWithContext(pCtx, http.MethodPost, ts.URL+"/submit", bytes.NewReader(beef))
+		if rErr != nil {
+			return rErr
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("X-Topics", `["`+topic+`"]`)
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			return dErr
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			t.Fatalf("hub /submit(%s) status=%d", topic, resp.StatusCode)
+		}
+		return nil
+	})
+
+	// 1. Isolation: external callers CANNOT target reserved Memory-as-Law shards directly!
+	for _, sys := range []string{memory.PoliciesShard, memory.OntologyShard, memory.ReceiptsShard} {
 		if err := memory.ValidateShardName(sys, false); err == nil {
 			t.Fatalf("expected ValidateShardName(%q, false) to fail", sys)
 		}
-		if _, err := mem.Remember(ctx, memory.RememberInput{Shard: sys, Text: "spoofed audit entry"}); err == nil {
+		if _, err := mem.Remember(ctx, memory.RememberInput{Shard: sys, Text: "spoofed law entry"}); err == nil {
 			t.Fatalf("expected Remember(%q) to fail", sys)
 		}
 	}
 
-	// 2. Commit 2 signed OperatorPolicyRecords into __policies__ anchored by NektarAnchor.Append()!
+	// 2. Emit 2 signed OperatorPolicyRecords onto LightBSV `blogs` (batch 1 unanchored + batch 2 flushing Interval 1)!
 	opKey, _ := ec.NewPrivateKey()
 	opPubHex := hex.EncodeToString(opKey.PubKey().Compressed())
 	opSign := func(_ context.Context, d []byte) ([]byte, error) {
-		sig, err := opKey.Sign(d)
-		if err != nil {
-			return nil, err
+		sig, sErr := opKey.Sign(d)
+		if sErr != nil {
+			return nil, sErr
 		}
 		return sig.Serialize(), nil
 	}
@@ -172,28 +204,25 @@ func TestSystemShardsDealsAndPoliciesSingletonAnchoringE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("spendpolicy.ApprovePolicyPresetSigned(1): %v", err)
 	}
-	fPol1, aPol0, err := CommitPolicyAudit(ctx, mem, pol1, true)
-	if err != nil || fPol1 == nil || aPol0 == nil {
-		t.Fatalf("CommitPolicyAudit(1): f=%v a=%v err=%v", fPol1, aPol0, err)
+	bPol1, aPol0, err := CommitPolicyAudit(ctx, mem, pol1, false)
+	if err != nil || bPol1 == nil || bPol1.Seq != 1 || aPol0 != nil {
+		t.Fatalf("CommitPolicyAudit(1): b=%+v a=%+v err=%v", bPol1, aPol0, err)
 	}
 
 	pol2, err := spendpolicy.ApprovePolicyPresetSigned(ctx, mem.DB(), nil, "both", []string{"ops", "bsv"}, "op-cold", nil, opPubHex, opSign)
 	if err != nil {
 		t.Fatalf("spendpolicy.ApprovePolicyPresetSigned(2): %v", err)
 	}
-	fPol2, aPol1, err := CommitPolicyAudit(ctx, mem, pol2, true)
-	if err != nil || fPol2 == nil || aPol1 == nil {
-		t.Fatalf("CommitPolicyAudit(2): f=%v a=%v err=%v", fPol2, aPol1, err)
+	bPol2, aInt1, err := CommitPolicyAudit(ctx, mem, pol2, true)
+	if err != nil || bPol2 == nil || bPol2.Seq != 2 || aInt1 == nil || aInt1.Interval != 1 || aInt1.Count != 2 {
+		t.Fatalf("CommitPolicyAudit(2): b=%+v a=%+v err=%v", bPol2, aInt1, err)
+	}
+	path1, err := bstack.ProveBlogsBatch(aInt1.Anchor, aInt1.Commitments, 1)
+	if err != nil || !bstack.VerifyBlogsBatch(aInt1.Anchor, bPol1.Commitment, 1, path1) {
+		t.Fatalf("VerifyBlogsBatch(seq=1) failed: err=%v", err)
 	}
 
-	// Verify __policies__ batch 1 spent batch 0 via NektarAnchor.Append() under real Chronicle Script VM!
-	_, polTx0, _, _ := guard.ParseBEEF(aPol0.Beef, guard.DefaultBound)
-	_, polTx1, _, _ := guard.ParseBEEF(aPol1.Beef, guard.DefaultBound)
-	if err := contracts.VerifyAnchorUTXOLineage(polTx0, polTx1); err != nil {
-		t.Fatalf("__policies__ singleton NektarAnchor.Append lineage failed: %v", err)
-	}
-
-	// 3. Commit 2 settled bilateral DealReceipts into __deals__ anchored by NektarAnchor.Append()!
+	// 3. Emit 2 settled DealReceipts onto LightBSV `blogs` and mine Interval 2 chained from Interval 1!
 	dr1 := DealReceipt{
 		Version:       1,
 		DealID:        "deal-audit-1",
@@ -205,43 +234,37 @@ func TestSystemShardsDealsAndPoliciesSingletonAnchoringE2E(t *testing.T) {
 		KeyCommitment: hex.EncodeToString(core.SHA256([]byte("k1"))),
 		SettledAt:     time.Now().Unix(),
 	}
-	fDeal1, aDeal0, err := CommitDealAudit(ctx, mem, dr1, true)
-	if err != nil || fDeal1 == nil || aDeal0 == nil {
-		t.Fatalf("CommitDealAudit(1): f=%v a=%v err=%v", fDeal1, aDeal0, err)
+	bDeal1, _, err := CommitDealAudit(ctx, mem, dr1, false)
+	if err != nil || bDeal1 == nil || bDeal1.Seq != 3 {
+		t.Fatalf("CommitDealAudit(1): b=%+v err=%v", bDeal1, err)
 	}
 	dr2 := dr1
 	dr2.DealID = "deal-audit-2"
 	dr2.OfferID = "off-audit-2"
 	dr2.PriceSats = 2500
-	fDeal2, aDeal1, err := CommitDealAudit(ctx, mem, dr2, true)
-	if err != nil || fDeal2 == nil || aDeal1 == nil {
-		t.Fatalf("CommitDealAudit(2): f=%v a=%v err=%v", fDeal2, aDeal1, err)
+	bDeal2, aInt2, err := CommitDealAudit(ctx, mem, dr2, true)
+	if err != nil || bDeal2 == nil || bDeal2.Seq != 4 || aInt2 == nil || aInt2.Interval != 2 || aInt2.First != 3 || aInt2.Count != 2 {
+		t.Fatalf("CommitDealAudit(2): b=%+v a=%+v err=%v", bDeal2, aInt2, err)
+	}
+	if aInt2.Anchor.Prev == ([32]byte{}) {
+		t.Fatal("expected Interval 2 Prev hash to be non-zero")
 	}
 
-	_, dealTx0, _, _ := guard.ParseBEEF(aDeal0.Beef, guard.DefaultBound)
-	_, dealTx1, _, _ := guard.ParseBEEF(aDeal1.Beef, guard.DefaultBound)
-	if err := contracts.VerifyAnchorUTXOLineage(dealTx0, dealTx1); err != nil {
-		t.Fatalf("__deals__ singleton NektarAnchor.Append lineage failed: %v", err)
+	// 4. Query Hub `/lookup` (`ls_log`) for interval=2!
+	qBody, _ := json.Marshal(map[string]any{
+		"service": bstack.BlogsLookupService,
+		"query": map[string]any{
+			"stream":   hubNode.DefaultBlogsStream(),
+			"producer": mem.Chain().IdentityPubHex(),
+			"interval": 2,
+		},
+	})
+	lResp, err := http.Post(ts.URL+"/lookup", "application/json", bytes.NewReader(qBody))
+	if err != nil || lResp.StatusCode != http.StatusOK {
+		t.Fatalf("hub /lookup ls_log failed: resp=%v err=%v", lResp, err)
 	}
+	_ = lResp.Body.Close()
 
-	// 4. Both system shards pass full VerifyShardChain integrity AND SPV Prove, and stay hidden from UserShards!
-	// __policies__ includes 1 bootstrap Cedar policy commitment (Memory as Law) + 2 OperatorPolicyRecords = 3 fragments.
-	expectedCounts := map[string]int{
-		memory.DealsShard:    2,
-		memory.PoliciesShard: 3,
-	}
-	for _, sys := range []string{memory.DealsShard, memory.PoliciesShard} {
-		rep, err := mem.VerifyShardChain(sys)
-		if err != nil || !rep.OK || rep.FragmentCount != expectedCounts[sys] || rep.AnchorCount != 2 {
-			t.Fatalf("VerifyShardChain(%s) failed: rep=%+v err=%v", sys, rep, err)
-		}
-	}
-	if pb, vr, err := mem.Prove(ctx, memory.DealsShard, fDeal2.Seq); err != nil || pb == nil || !vr.OK || !vr.Settled {
-		t.Fatalf("Prove(__deals__#%d) failed: vr=%+v err=%v", fDeal2.Seq, vr, err)
-	}
-	if pb, vr, err := mem.Prove(ctx, memory.PoliciesShard, fPol2.Seq); err != nil || pb == nil || !vr.OK || !vr.Settled {
-		t.Fatalf("Prove(__policies__#%d) failed: vr=%+v err=%v", fPol2.Seq, vr, err)
-	}
 	userShards, err := mem.ListUserShards()
 	if err != nil {
 		t.Fatalf("ListUserShards: %v", err)

@@ -286,13 +286,8 @@ func TestSpineAndLeafHubFeesMultiHubEndToEnd(t *testing.T) {
 
 	// 5. Verify Free-at-the-Edge + Valve 2 metered egress earnings & Hub wallet balance increase!
 	spineEarn, _ := spine.node.Store().FeeEarningsSummary(0)
-	if spineEarn.ByActionSats[hub.ActionSubmitWant] != 0 ||
-		spineEarn.ByActionSats[hub.ActionSubmitOffer] != 0 ||
-		spineEarn.ByActionSats[hub.ActionBboxSend] != 0 {
-		t.Fatalf("RFC-004 Free-at-the-Edge violation: expected 0 submit/bbox earnings, got %+v", spineEarn)
-	}
-	if spineEarn.ByActionSats[hub.ActionEgressTopup] < 10 || spineEarn.TotalEgressDelivered < 2 {
-		t.Fatalf("expected metered Valve 2 egress earnings, got %+v", spineEarn)
+	if len(spineEarn.ByActionSats) != 1 || spineEarn.ByActionSats[hub.ActionEgressTopup] < 10 || spineEarn.TotalEgressDelivered < 2 {
+		t.Fatalf("expected strictly metered Valve 2 egress earnings (zero ingress fees), got %+v", spineEarn)
 	}
 	if spine.port.BalanceSats() <= spine.startBal {
 		t.Fatalf("expected Hub wallet balance to increase (start=%d now=%d)", spine.startBal, spine.port.BalanceSats())

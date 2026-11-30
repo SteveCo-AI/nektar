@@ -83,7 +83,7 @@ func TestNativeBboxBoxrecEnvelopeAndZeroPollWake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SealNativeBboxEnvelope: %v", err)
 	}
-	if !bstack.IsNativeBboxContent(env.Content) {
+	if !strings.Contains(string(env.Content), `"metanetHandles"`) {
 		t.Fatalf("expected native BRC-169 metanetHandles bbox envelope, got %s", string(env.Content))
 	}
 	opened, err := bstack.OpenNativeBboxContent(ctx, bobW, "nektar_abcdefghij", "purchase_beef", alice.PubHex(), bob.PubHex(), env.Created, env.Expires, aad, env.Content)

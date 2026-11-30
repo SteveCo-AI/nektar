@@ -641,18 +641,6 @@ func (a AnnounceAd) DomainTag() []byte { return announceDomainTag }
 
 func encodeHubFeesCBOR(hf *HubFeeAdvert) (cbor.Map, error) {
 	fm := cbor.Map{}
-	if hf.SubmitWantSats > 0 {
-		fm = append(fm, cbor.Pair{Key: uint64(1), Val: hf.SubmitWantSats})
-	}
-	if hf.SubmitOfferSats > 0 {
-		fm = append(fm, cbor.Pair{Key: uint64(2), Val: hf.SubmitOfferSats})
-	}
-	if hf.SubmitAnnounceSats > 0 {
-		fm = append(fm, cbor.Pair{Key: uint64(3), Val: hf.SubmitAnnounceSats})
-	}
-	if hf.BboxSendSats > 0 {
-		fm = append(fm, cbor.Pair{Key: uint64(4), Val: hf.BboxSendSats})
-	}
 	if hf.EgressSatsPer100Events > 0 {
 		fm = append(fm, cbor.Pair{Key: uint64(5), Val: hf.EgressSatsPer100Events})
 	}
@@ -850,18 +838,6 @@ func decodeHubFeesCBOR(fv cbor.Value) (*HubFeeAdvert, error) {
 	}
 	hf := &HubFeeAdvert{Extra: fExtra}
 	var err error
-	if hf.SubmitWantSats, err = core.CBORUint(fm, 1); err != nil {
-		return nil, err
-	}
-	if hf.SubmitOfferSats, err = core.CBORUint(fm, 2); err != nil {
-		return nil, err
-	}
-	if hf.SubmitAnnounceSats, err = core.CBORUint(fm, 3); err != nil {
-		return nil, err
-	}
-	if hf.BboxSendSats, err = core.CBORUint(fm, 4); err != nil {
-		return nil, err
-	}
 	if hf.EgressSatsPer100Events, err = core.CBORUint(fm, 5); err != nil {
 		return nil, err
 	}

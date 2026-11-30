@@ -49,18 +49,15 @@ Usage:
 
 Environment variables (automated background backups in nektar serve):
   NEKTAR_BACKUP_DIR          Local directory for atomic .nktbak snapshots
-  NEKTAR_BACKUP_S3_BUCKET    S3 / Cloudflare R2 / Backblaze B2 / MinIO bucket (stdlib SigV4)
-  NEKTAR_BACKUP_S3_ENDPOINT  Custom S3-compatible endpoint URL
-  NEKTAR_BACKUP_S3_REGION    S3 region (default us-east-1)
-  NEKTAR_BACKUP_S3_PREFIX    Optional object key prefix
-  NEKTAR_BACKUP_S3_ACCESS_KEY / NEKTAR_BACKUP_S3_SECRET_KEY
+  NEKTAR_BACKUP_BSTORE_URL   LightBSV Hub URL for content-addressed CHIRP bstore backups
+  NEKTAR_BACKUP_INDEX_PATH   Optional local index path for remote bstore backups
   NEKTAR_BACKUP_INTERVAL     Schedule interval (default 6h)
   NEKTAR_BACKUP_KEEP         Retention count (default 14)`)
 }
 
 func cmdBackupNow(args []string) error {
 	fs := flag.NewFlagSet("backup now", flag.ContinueOnError)
-	outDir := fs.String("out", os.Getenv("NEKTAR_BACKUP_DIR"), "Local output directory (overrides NEKTAR_BACKUP_DIR / S3)")
+	outDir := fs.String("out", os.Getenv("NEKTAR_BACKUP_DIR"), "Local output directory (overrides NEKTAR_BACKUP_DIR / BSTORE)")
 	keep := fs.Int("keep", backup.ParseKeepEnv(os.Getenv("NEKTAR_BACKUP_KEEP")), "Number of archives to retain")
 	netFlag := fs.String("network", "", "Network override")
 	dataDirFlag := fs.String("data-dir", "", "Data directory override")

@@ -2,14 +2,16 @@ package bstack
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bbox/boxrec"
+	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/cbor"
 	"github.com/lightwebinc/bcommon/record"
 	"github.com/lightwebinc/bstore/storerec"
@@ -36,8 +38,8 @@ func TestNkt1EvolutionRoundTripPreservesOddKeys(t *testing.T) {
 			Extra:    []cbor.Pair{{Key: uint64(101), Val: "pack-ext"}},
 		}},
 		HubFees: &HubFeeAdvert{
-			SubmitWantSats: 10,
-			Extra:          []cbor.Pair{{Key: uint64(103), Val: uint64(7)}},
+			EgressSatsPer100Events: 10,
+			Extra:                  []cbor.Pair{{Key: uint64(103), Val: uint64(7)}},
 		},
 		Exp:   exp,
 		Extra: []cbor.Pair{{Key: uint64(105), Val: "ann-ext"}},
@@ -275,13 +277,29 @@ func TestBoxrecAndStorerecEvolutionInterop(t *testing.T) {
 		t.Fatalf("storerec.Entry lost unknown kind/extra: %+v", decEntry)
 	}
 
-	// 3. IsNativeBboxContent rejects spoofed JSON where "metanetHandles" appears only inside a string value.
-	spoof := json.RawMessage(`{"v":2,"ct":"fake \"metanetHandles\" inside value"}`)
-	if IsNativeBboxContent(spoof) {
-		t.Fatalf("IsNativeBboxContent falsely matched spoofed nested string")
+	// 3. boxrec.Receipt preserves unknown Extra keys and OpenNativeBboxContent rejects spoofed legacy JSON.
+	var itemID [32]byte
+	itemID[0] = 0xab
+	rcp := &boxrec.Receipt{
+		Office:  NormalizeBboxOffice("nektar"),
+		By:      pub,
+		Acks:    [][32]byte{itemID},
+		Created: 1700000001,
+		Extra:   cbor.Map{{Key: uint64(99), Val: "bbox-receipt-future-ext"}},
 	}
-	realNative := json.RawMessage(`{"metanetHandles":{"protocol":"brc169"}}`)
-	if !IsNativeBboxContent(realNative) {
-		t.Fatalf("IsNativeBboxContent failed to recognize top-level metanetHandles object")
+	rcpBytes, err := rcp.Encode()
+	if err != nil {
+		t.Fatalf("boxrec.Receipt.Encode: %v", err)
+	}
+	decRcp, err := boxrec.DecodeReceipt(rcpBytes)
+	if err != nil || len(decRcp.Extra) != 1 || decRcp.Extra[0].Key.(uint64) != 99 {
+		t.Fatalf("boxrec.Receipt lost Extra key 99: %+v err=%v", decRcp, err)
+	}
+	pw, _ := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypePrivateKey, PrivateKey: priv})
+	w := &bwallet.Embedded{ProtoWallet: pw}
+	pubHex := hex.EncodeToString(pub)
+	spoof := []byte(`{"v":2,"ct":"fake \"metanetHandles\" inside value"}`)
+	if _, err := OpenNativeBboxContent(context.Background(), w, "nektar", "market", pubHex, pubHex, 1700000000, 0, nil, spoof); err == nil {
+		t.Fatalf("OpenNativeBboxContent accepted spoofed legacy JSON")
 	}
 }

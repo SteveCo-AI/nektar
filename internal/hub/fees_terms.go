@@ -15,6 +15,7 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/lightwebinc/bcommon/bwallet"
+	"github.com/lightwebinc/bcommon/termsroute"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
@@ -84,11 +85,8 @@ type BRC105PaymentHeader struct {
 	SenderIdentityKey string   `json:"senderIdentityKey"`
 }
 
-// TermsClass matches Lightweb's bcommon/termsroute terms document class format.
-type TermsClass struct {
-	Class    string `json:"class"`
-	Satoshis uint64 `json:"satoshis"`
-}
+// TermsClass aliases LightBSV's canonical bcommon/termsroute.TermsClass.
+type TermsClass = termsroute.TermsClass
 
 // EgressTerms advertises Spine-and-Leaf metered egress rates and top-up endpoint.
 type EgressTerms struct {
@@ -186,19 +184,23 @@ func (n *Node) Terms() TermsDocument {
 	if n.feeCollector != nil {
 		payeePub = n.feeCollector.IdentityPubHex()
 	}
-	fees := map[string]uint64{
-		ActionSubmitWant:     n.fees.SubmitWantSats,
-		ActionSubmitOffer:    n.fees.SubmitOfferSats,
-		ActionSubmitAnnounce: n.fees.SubmitAnnounceSats,
-		ActionBboxSend:       n.fees.BboxSendSats,
+	fees := make(map[string]uint64, len(n.fees.LookupPrices)+1)
+	if n.fees.ZktlsWitnessSats > 0 {
+		fees[ActionZktlsWitness] = n.fees.ZktlsWitnessSats
 	}
-	classes := make([]TermsClass, 0, len(n.fees.LookupPrices))
+	dynClasses := append([]termsroute.PricedClass(nil), LookupClasses...)
+	knownClass := map[string]bool{"live": true, "history": true, "export": true}
 	for cls, price := range n.fees.LookupPrices {
 		if price > 0 {
 			fees[ActionLookupPrefix+cls] = price
-			classes = append(classes, TermsClass{Class: cls, Satoshis: price})
+			if !knownClass[cls] {
+				knownClass[cls] = true
+				dynClasses = append(dynClasses, termsroute.PricedClass{Name: cls})
+			}
 		}
 	}
+	baseDoc := termsroute.TermsDocument(bstack.LookupService, dynClasses, n.fees.LookupPrices)
+	classes := baseDoc.Classes
 	prefixes := make(map[string]string)
 	if payeePub != "" && n.fees.HasAnyFees() {
 		for act, price := range fees {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/lightwebinc/bcommon/termsroute"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 )
@@ -20,7 +21,7 @@ func (n *Node) writeFeeOutcome(w http.ResponseWriter, action string, priceSats u
 	if out.HTTPStatus == http.StatusPaymentRequired {
 		prefix := n.IssuePrefix(action, priceSats, time.Now())
 		payeePub := n.PayeeIdentityKey()
-		w.Header().Set("X-BSV-Payment-Version", "1.0")
+		w.Header().Set("X-BSV-Payment-Version", termsroute.PaymentVersion)
 		w.Header().Set("X-BSV-Payment-Protocol", "BRC-105")
 		w.Header().Set("X-BSV-Payment-Satoshis-Required", strconv.FormatUint(priceSats, 10))
 		w.Header().Set("X-BSV-Payment-Derivation-Prefix", prefix)
@@ -82,7 +83,7 @@ func (n *Node) authenticateEgressCaller(r *http.Request, action string, cursor i
 	if vErr := bstack.VerifyArtifact(hdrPub, hdrSig, authPayload); vErr != nil {
 		return "", false, errors.New("invalid hub egress signature")
 	}
-	if !n.claimBboxNonce("egress:"+action+":"+hdrPub, hdrNonce, now) {
+	if !n.claimSeenRequest("egress:"+action+":"+hdrPub, hdrNonce) {
 		return "", false, errors.New("replayed hub egress nonce")
 	}
 	isSelf := n.PayeeIdentityKey() != "" && strings.EqualFold(hdrPub, n.PayeeIdentityKey())

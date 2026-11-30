@@ -39,7 +39,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/fabric"
-	"github.com/kryptokrates/nektar/internal/faststore"
 )
 
 // TransportMode selects how Hub-to-Hub live propagation operates (RFC-004 / 1BSV Papers 006/008/009/010).
@@ -60,10 +59,8 @@ const (
 // Config configures the embedded v0.1 Go Overlay Hub.
 type Config struct {
 	Network              string
-	DBPath               string        // durable SQLite path (empty -> ":memory:")
-	FastStore            *faststore.DB // optional Pebble LSM store for lock-free 16-lane event & BEEF storage
-	EnableFastStore      bool          // auto-open Pebble LSM store (in-memory or <dir>/hub.pebble) for hot-path events
-	Lanes                []string      // optional hex nibble subset (e.g. ["0","1","2","3"]); empty mounts all 0..f
+	DBPath               string   // durable SQLite path (empty -> ":memory:")
+	Lanes                []string // optional hex nibble subset (e.g. ["0","1","2","3"]); empty mounts all 0..f
 	EnableFinger         bool          // mounts lightwebinc/bfinger/module (tm_finger, ls_finger)
 	EnableBbox           bool          // mounts lightwebinc/bbox/module (zero-config default office when BBOX_OFFICES unset)
 	EnableBlogs          bool          // mounts lightwebinc/blogs/module when getenv configures BLOGS_STREAMS
@@ -123,6 +120,7 @@ type Node struct {
 	defaultBstoreBucket  string
 	defaultBorgHall      string
 	defaultBsecretCrypt  string
+	defaultBlogsStream   string
 	bdnsMounted          *bdnsmod.Mounted
 	bwebMounted          *bwebmod.Mounted
 	bwebSites            [][32]byte
@@ -143,8 +141,11 @@ type Node struct {
 	subs                 map[*sseSubscriber]map[string]bool
 	subsByPub            map[string]map[*sseSubscriber]struct{}
 	sseBufSize           int
-	rates                map[string]*rateBucket
-	rateShards           [64]hubRateNonceShard
+	pubBudget            *termsroute.KeyedBudget
+	seenRequests         *termsroute.SeenRequests
+	handshakeBudget      *termsroute.HandshakeBudget
+	payeeBook            payee.Book
+	payeeLedgerPath      string
 	maxPerMin            int
 	tracker              chaintracker.ChainTracker
 	headerHandler        http.Handler
@@ -207,6 +208,12 @@ func NewNode(cfg Config) (*Node, error) {
 	tMode, propOff := resolveHubTransport(cfg, getenv)
 	demandUp := cfg.DemandDrivenUpstream || strings.EqualFold(strings.TrimSpace(getenv("NEKTAR_HUB_DEMAND_UPSTREAM")), "1")
 
+	pubBudget, _ := termsroute.NewKeyedBudget(termsroute.ResponseBudgetConfig{
+		PerSec: float64(maxPerMin) / 60.0,
+		Burst:  maxPerMin,
+	}, maxRateBuckets, nil)
+	hsBudget, _ := termsroute.NewHandshakeBudget(termsroute.DefaultBudget, nil)
+
 	modCtx, modCancel := context.WithCancel(context.Background())
 	n := &Node{
 		net:                  net,
@@ -228,7 +235,9 @@ func NewNode(cfg Config) (*Node, error) {
 		replayCursors:        make(map[string]any),
 		subs:                 make(map[*sseSubscriber]map[string]bool),
 		subsByPub:            make(map[string]map[*sseSubscriber]struct{}),
-		rates:                make(map[string]*rateBucket),
+		pubBudget:            pubBudget,
+		seenRequests:         termsroute.NewSeenRequests(termsroute.MaxSeenRequests),
+		handshakeBudget:      hsBudget,
 		maxPerMin:            maxPerMin,
 		tracker:              cfg.ChainTracker,
 		headerHandler:        cfg.HeaderHandler,
@@ -279,6 +288,9 @@ func NewNode(cfg Config) (*Node, error) {
 	if err != nil {
 		return cleanupFail(err)
 	}
+	if isDisk {
+		n.payeeLedgerPath = filepath.Join(stateBaseDir, termsroute.LedgerFile)
+	}
 	n.objects = openHubObjectStore(isDisk, stateBaseDir, getenv("NEKTAR_PUBLIC_URL"))
 	if pErr := n.mountOptionalBstoreProvider(getenv); pErr != nil {
 		return nil, fmt.Errorf("hub bstore provider: %w", pErr)
@@ -309,29 +321,8 @@ func NewNode(cfg Config) (*Node, error) {
 	return n, nil
 }
 
-func openHubStore(cfg Config, getenv func(string) string) (*Store, error) {
-	st, err := OpenStore(cfg.DBPath)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.FastStore != nil {
-		st.SetFastStore(cfg.FastStore, false)
-		return st, nil
-	}
-	if cfg.EnableFastStore || getenv("NEKTAR_FAST_HUB") == "1" {
-		var fsDir string
-		if cfg.DBPath != "" && cfg.DBPath != ":memory:" {
-			fsDir = filepath.Join(filepath.Dir(cfg.DBPath), "hub.pebble")
-		}
-		if fs, fErr := faststore.Open(faststore.Options{
-			Dir:        fsDir,
-			InMemory:   fsDir == "",
-			SyncWrites: fsDir != "",
-		}); fErr == nil {
-			st.SetFastStore(fs, true)
-		}
-	}
-	return st, nil
+func openHubStore(cfg Config, _ func(string) string) (*Store, error) {
+	return OpenStore(cfg.DBPath)
 }
 
 func resolveHubFeesAndSecret(cfg Config, getenv func(string) string, st *Store) (FeeSchedule, []byte, error) {
@@ -543,16 +534,10 @@ func (n *Node) mountBboxModule(getenv func(string) string, isDisk bool, stateBas
 }
 
 func (n *Node) mountOptionalEnvModules(cfg Config, getenv func(string) string, isDisk bool, stateBaseDir string) error {
-	if cfg.EnableBlogs && getenv("BLOGS_STREAMS") != "" {
-		m, err := blogsmod.New(n.host, getenv)
-		if err != nil {
-			return fmt.Errorf("hub: mount blogs: %w", err)
+	if cfg.EnableBlogs || strings.TrimSpace(getenv("BLOGS_STREAMS")) != "" {
+		if err := n.mountBlogsModule(getenv, isDisk, stateBaseDir); err != nil {
+			return err
 		}
-		n.mountModule(m.Module)
-		if cl, ok := any(m).(io.Closer); ok {
-			n.modClosers = append(n.modClosers, cl)
-		}
-		n.startModuleBackground(m)
 	}
 	if cfg.EnableBorg || strings.TrimSpace(getenv("BORG_HALLS")) != "" {
 		if err := n.mountBorgModule(getenv, isDisk, stateBaseDir); err != nil {
@@ -566,6 +551,45 @@ func (n *Node) mountOptionalEnvModules(cfg Config, getenv func(string) string, i
 	}
 	return nil
 }
+
+func (n *Node) mountBlogsModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
+	rawStreams := strings.TrimSpace(getenv("BLOGS_STREAMS"))
+	if rawStreams == "" {
+		rawStreams = bstack.NormalizeBlogsStream("nektar") + "=open"
+	}
+	streams, err := blogsmod.ParseStreams(rawStreams)
+	if err != nil {
+		return fmt.Errorf("hub: parse BLOGS_STREAMS: %w", err)
+	}
+	ret, err := blogsmod.ParseRetention(func(k string) string {
+		if k == "BLOGS_STATE_DIR" && isDisk && strings.TrimSpace(getenv("BLOGS_STATE_DIR")) == "" {
+			return filepath.Join(stateBaseDir, "blogs")
+		}
+		return getenv(k)
+	})
+	if err != nil {
+		return fmt.Errorf("hub: parse blogs retention: %w", err)
+	}
+	m, err := blogsmod.Mount(n.host, &blogsmod.Config{
+		Streams:   streams,
+		Retention: ret,
+	}, nil, nil, n.moduleChainTracker(), nil)
+	if err != nil {
+		return fmt.Errorf("hub: mount blogs: %w", err)
+	}
+	n.mountModule(m.Module)
+	if cl, ok := any(m).(io.Closer); ok {
+		n.modClosers = append(n.modClosers, cl)
+	}
+	n.startModuleBackground(m)
+	if len(streams) > 0 {
+		n.defaultBlogsStream = streams[0].Stream
+	}
+	return nil
+}
+
+// DefaultBlogsStream returns the primary mounted LightBSV `blogs` stream identifier (or empty if disabled).
+func (n *Node) DefaultBlogsStream() string { return n.defaultBlogsStream }
 
 func (n *Node) mountBorgModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
 	var halls []string

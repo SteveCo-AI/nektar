@@ -112,7 +112,7 @@ func TestSinglePostSigningSpendGuardAndTimeoutUnknown(t *testing.T) {
 func TestServicesFailClosedHeaderSPVAndNoSelfSubmittedCache(t *testing.T) {
 	ctx := context.Background()
 	cache := newTxLRU(32)
-	svc := newBcommonServices(Config{
+	svc := newChainSync(Config{
 		Mainnet:       true,
 		InMemoryStore: false,
 	}, cache)
@@ -261,7 +261,7 @@ func (notMinedChainStub) Proof(context.Context, string) (*transaction.MerklePath
 func TestLookupProofClearsBroadcasterErrorOnFallbackNotMined(t *testing.T) {
 	ctx := context.Background()
 	tc := testchain.New(1)
-	svc := newBcommonServices(Config{
+	svc := newChainSync(Config{
 		Tracker:     tc,
 		Broadcaster: failingProofBroadcaster{},
 		Chain:       notMinedChainStub{},
@@ -285,12 +285,10 @@ func TestHandleReorgResetsUserUTXOsAndPromotePersistsRawTx(t *testing.T) {
 		t.Fatalf("AbsorbFundingBasket: %v", err)
 	}
 
-	// Mark a known_txes row as mined at height 500 and user_utxos as 'mined', then invoke HandleReorg(500).
 	var txRowID int64
 	var txid string
 	if err := eng.readDB.QueryRowContext(ctx,
-		`SELECT id, tx_id FROM "`+eng.tables.transactions+`" WHERE user_id = ? AND tx_id != '' ORDER BY id DESC LIMIT 1`,
-		eng.userID,
+		`SELECT id, txid FROM wallet_txs WHERE txid != '' ORDER BY id DESC LIMIT 1`,
 	).Scan(&txRowID, &txid); err != nil {
 		t.Fatalf("select tx: %v", err)
 	}
@@ -298,8 +296,8 @@ func TestHandleReorgResetsUserUTXOsAndPromotePersistsRawTx(t *testing.T) {
 	if err != nil || txObj == nil {
 		t.Fatalf("LoadParsedTx: %v", err)
 	}
-	// Clear raw_tx and call promoteTxStatusAtomic to verify raw_tx is persisted back into known_txes!
-	if _, err := eng.sqlDB.ExecContext(ctx, `UPDATE "`+eng.tables.knownTxs+`" SET raw_tx = NULL WHERE tx_id = ?`, txid); err != nil {
+	// Clear raw_tx and call promoteTxStatusAtomic to verify raw_tx is persisted back into wallet_txs!
+	if _, err := eng.sqlDB.ExecContext(ctx, `UPDATE wallet_txs SET raw_tx = NULL WHERE id = ?`, txRowID); err != nil {
 		t.Fatalf("clear raw_tx: %v", err)
 	}
 	if err := eng.promoteTxStatusAtomic(ctx, promoteTxRequest{
@@ -311,26 +309,23 @@ func TestHandleReorgResetsUserUTXOsAndPromotePersistsRawTx(t *testing.T) {
 		t.Fatalf("promoteTxStatusAtomic: %v", err)
 	}
 	var rawLen int
-	if err := eng.readDB.QueryRowContext(ctx, `SELECT COALESCE(length(raw_tx), 0) FROM "`+eng.tables.knownTxs+`" WHERE tx_id = ?`, txid).Scan(&rawLen); err != nil || rawLen == 0 {
+	if err := eng.readDB.QueryRowContext(ctx, `SELECT COALESCE(length(raw_tx), 0) FROM wallet_txs WHERE id = ?`, txRowID).Scan(&rawLen); err != nil || rawLen == 0 {
 		t.Fatalf("expected promoteTxStatusAtomic to persist raw_tx, got len=%d err=%v", rawLen, err)
 	}
 
-	// Simulate mined state at height 500, then verify HandleReorg(500) resets user_utxos.utxo_status -> 'unproven'.
-	if _, err := eng.sqlDB.ExecContext(ctx, `UPDATE "`+eng.tables.knownTxs+`" SET status = 'completed', block_height = 500 WHERE tx_id = ?`, txid); err != nil {
-		t.Fatalf("mark known_tx mined: %v", err)
+	// Simulate mined state at height 500, then verify HandleReorg(500) resets wallet_outputs.utxo_status -> 'unproven'.
+	if _, err := eng.sqlDB.ExecContext(ctx, `UPDATE wallet_txs SET status = 'completed', block_height = 500 WHERE id = ?`, txRowID); err != nil {
+		t.Fatalf("mark wallet_txs mined: %v", err)
 	}
-	if _, err := eng.sqlDB.ExecContext(ctx, `UPDATE "`+eng.tables.transactions+`" SET status = 'completed' WHERE id = ?`, txRowID); err != nil {
-		t.Fatalf("mark tx completed: %v", err)
-	}
-	if _, err := eng.sqlDB.ExecContext(ctx, `UPDATE "`+eng.tables.userUTXOs+`" SET utxo_status = 'mined' WHERE user_id = ?`, eng.userID); err != nil {
-		t.Fatalf("mark user_utxos mined: %v", err)
+	if _, err := eng.sqlDB.ExecContext(ctx, `UPDATE wallet_outputs SET utxo_status = 'mined', block_height = 500`); err != nil {
+		t.Fatalf("mark wallet_outputs mined: %v", err)
 	}
 	if err := eng.HandleReorg(ctx, 500, nil); err != nil {
 		t.Fatalf("HandleReorg: %v", err)
 	}
 	var stillMined int
-	if err := eng.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM "`+eng.tables.userUTXOs+`" WHERE user_id = ? AND utxo_status = 'mined'`, eng.userID).Scan(&stillMined); err != nil || stillMined != 0 {
-		t.Fatalf("expected HandleReorg to reset user_utxos.utxo_status='unproven', stillMined=%d err=%v", stillMined, err)
+	if err := eng.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM wallet_outputs WHERE utxo_status = 'mined'`).Scan(&stillMined); err != nil || stillMined != 0 {
+		t.Fatalf("expected HandleReorg to reset wallet_outputs.utxo_status='unproven', stillMined=%d err=%v", stillMined, err)
 	}
 }
 

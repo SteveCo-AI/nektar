@@ -243,7 +243,7 @@ func (a *App) handleAutonomyStatus(w http.ResponseWriter, _ *http.Request) {
 
 func (a *App) handleAutonomyBackup(w http.ResponseWriter, r *http.Request) {
 	if a.backupMgr == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "backup sink not configured (set NEKTAR_BACKUP_DIR or NEKTAR_BACKUP_S3_BUCKET)"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "backup sink not configured (set NEKTAR_BACKUP_DIR or NEKTAR_BACKUP_BSTORE_URL)"})
 		return
 	}
 	res, err := a.backupMgr.BackupNow(r.Context())
@@ -341,21 +341,36 @@ func (a *App) registerDashboardUIRoutes(mux *http.ServeMux) {
 	})))
 	mux.Handle("GET /events", a.withAuth(http.HandlerFunc(a.handleDashboardSSE)))
 
-	uiSub, err := fs.Sub(uiDistFS, "ui_dist")
-	if err != nil {
-		return
-	}
-	fileSrv := http.FileServer(http.FS(uiSub))
-	mux.Handle("GET /assets/", fileSrv)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	uiBwebReg, uiSiteID := a.buildEmbeddedUIBwebRegistry()
+	serveUI := func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if override := strings.TrimSpace(r.Header.Get("X-Nektar-Bweb-Site")); override == "" {
+			if envSite := strings.TrimSpace(uiBwebSiteEnv()); envSite != "" {
+				if _, ok := a.toolbox.BwebRegistry().GetSite(envSite); ok {
+					a.toolbox.BwebRegistry().ServeSiteHTTP(w, r, envSite, r.URL.Path)
+					return
+				}
+			}
+		}
+		if uiBwebReg != nil && uiSiteID != "" {
+			uiBwebReg.ServeSiteHTTP(w, r, uiSiteID, r.URL.Path)
+			return
+		}
+		uiSub, err := fs.Sub(uiDistFS, "ui_dist")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path != "/" {
-			fileSrv.ServeHTTP(w, r)
+			http.FileServer(http.FS(uiSub)).ServeHTTP(w, r)
 			return
 		}
 		serveEmbeddedIndex(w, uiSub)
-	})
+	}
+	mux.HandleFunc("GET /assets/", serveUI)
+	mux.HandleFunc("HEAD /assets/", serveUI)
+	mux.HandleFunc("/", serveUI)
 }

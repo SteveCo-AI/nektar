@@ -1,14 +1,17 @@
 package policy
 
 import (
-	"encoding/hex"
+	"context"
 	"testing"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bcommon/bwallet"
 )
 
-// TestDecisionReceiptSigningAndFraming verifies F-32 structured DecisionReceipt signing & tamper rejection.
+// TestDecisionReceiptSigningAndFraming verifies LightBSV bcommon/authz DecisionReceipt signing & tamper rejection.
 func TestDecisionReceiptSigningAndFraming(t *testing.T) {
+	ctx := context.Background()
 	pc, err := Canonicalize("default", DefaultPolicySet)
 	if err != nil {
 		t.Fatalf("Canonicalize: %v", err)
@@ -17,7 +20,15 @@ func TestDecisionReceiptSigningAndFraming(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewPrivateKey: %v", err)
 	}
-	pubHex := hex.EncodeToString(priv.PubKey().Compressed())
+	pw, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatalf("NewProtoWallet: %v", err)
+	}
+	w := &bwallet.Embedded{ProtoWallet: pw}
+
 	dr := MakeReceipt(
 		Principal{Type: "Agent", ID: "alice::read", Level: 2},
 		"read",
@@ -25,15 +36,11 @@ func TestDecisionReceiptSigningAndFraming(t *testing.T) {
 		pc,
 		true,
 	)
-	err = SignDecisionReceipt(pubHex, func(digest []byte) ([]byte, error) {
-		sig, sErr := priv.Sign(digest)
-		if sErr != nil {
-			return nil, sErr
-		}
-		return sig.Serialize(), nil
-	}, &dr)
-	if err != nil {
+	if err := SignDecisionReceipt(ctx, w, "nektar", &dr); err != nil {
 		t.Fatalf("SignDecisionReceipt: %v", err)
+	}
+	if dr.AuthzRecordHex == "" || dr.Signature == "" {
+		t.Fatalf("expected canonical LightBSV authzRecordHex and signature on DecisionReceipt: %+v", dr)
 	}
 	if err := VerifyDecisionReceipt(dr); err != nil {
 		t.Fatalf("VerifyDecisionReceipt valid failed: %v", err)
@@ -42,13 +49,13 @@ func TestDecisionReceiptSigningAndFraming(t *testing.T) {
 	tampered := dr
 	tampered.Decision = "Deny"
 	if err := VerifyDecisionReceipt(tampered); err == nil {
-		t.Fatal("F-32: tampered DecisionReceipt verified")
+		t.Fatal("tampered DecisionReceipt verified")
 	}
 	shifted := dr
 	shifted.PrincipalID = "alice"
 	shifted.Action = "read::read"
 	if err := VerifyDecisionReceipt(shifted); err == nil {
-		t.Fatal("F-32: field-shifted DecisionReceipt verified")
+		t.Fatal("field-shifted DecisionReceipt verified")
 	}
 
 	// Default entity type normalization in MakeReceipt must match authorizeWithContext ("Agent"/"Fragment").

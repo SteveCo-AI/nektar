@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -150,6 +152,40 @@ func (n *Node) parseAndVerifyFeePaymentHeader(ctx context.Context, action string
 	}, nil
 }
 
+func (n *Node) appendTermsRouteLedger(p *parsedFeePayment, class, decision, reason string) {
+	if n == nil || n.payeeLedgerPath == "" || p == nil {
+		return
+	}
+	line, err := termsroute.LedgerLine(&termsroute.Received{
+		Txid:              p.txid,
+		Beef:              p.rawBeef,
+		OutputIndex:       p.pay.OutputIndex,
+		Satoshis:          p.paidSats,
+		DerivationPrefix:  p.pay.DerivationPrefix,
+		DerivationSuffix:  p.pay.DerivationSuffix,
+		SenderIdentityKey: p.pay.SenderIdentityKey,
+		Class:             class,
+		Inputs:            p.inKeys,
+		Decision:          decision,
+		Reason:            reason,
+	}, time.Now().Unix(), termsroute.LayoutPayee)
+	if err != nil {
+		log.Printf("hub: termsroute.LedgerLine txid=%s: %v", p.txid, err)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(n.payeeLedgerPath), 0o700); err != nil {
+		log.Printf("hub: mkdir ledger dir: %v", err)
+		return
+	}
+	f, err := os.OpenFile(n.payeeLedgerPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		log.Printf("hub: open payee ledger %s: %v", n.payeeLedgerPath, err)
+		return
+	}
+	_, _ = f.Write(line)
+	_ = f.Close()
+}
+
 func (n *Node) recordHeldFeePayment(ctx context.Context, p *parsedFeePayment, action, kind, reason string) feeCollectOutcome {
 	if cErr := n.store.ClaimFeePaymentAtomicCtx(ctx, p.txid, p.inKeys, action, p.payerPub, p.paidSats, "held"); cErr != nil {
 		return mapClaimErr(cErr, p.txid)
@@ -171,6 +207,7 @@ func (n *Node) recordHeldFeePayment(ctx context.Context, p *parsedFeePayment, ac
 			TxID:       p.txid,
 		}
 	}
+	n.appendTermsRouteLedger(p, kind, "hold", reason)
 	return feeCollectOutcome{
 		HTTPStatus: http.StatusAccepted,
 		Code:       heldpay.Code,
@@ -374,6 +411,8 @@ func (n *Node) verifyAndCollectFee(ctx context.Context, action, kind string, pri
 	}); lErr != nil {
 		log.Printf("hub: CRITICAL RecordFeeLedger failed after InternalizeBRC29 txid=%s: %v", p.txid, lErr)
 	}
+	n.payeeBook.AddSettled(p.txid)
+	n.appendTermsRouteLedger(p, kind, decision, "")
 	return feeCollectOutcome{
 		HTTPStatus: http.StatusOK,
 		TxID:       p.txid,

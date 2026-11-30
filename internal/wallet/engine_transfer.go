@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -13,13 +12,8 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/template/p2pkh"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/brc29"
 	"github.com/lightwebinc/bcommon/guard"
 )
-
-// -----------------------------------------------------------------------------
-// High-Level Transfer Operators: Send
-// -----------------------------------------------------------------------------
 
 type sendDestination struct {
 	lockScript *script.Script
@@ -28,7 +22,7 @@ type sendDestination struct {
 	senderHex  string
 }
 
-// Send sends BSV to a P2PKH address OR a BRC-100 identity public key (BRC-29).
+// Send sends BSV to a P2PKH address OR a BRC-100 identity public key (BRC-29 via lightwebinc/bcommon/bwallet.Signer).
 func (e *Engine) Send(ctx context.Context, args SendArgs) (*SendResult, error) {
 	if args.Satoshis == 0 {
 		return nil, fmt.Errorf("%w: send satoshis must be > 0", ErrInvalidArgs)
@@ -36,24 +30,26 @@ func (e *Engine) Send(ctx context.Context, args SendArgs) (*SendResult, error) {
 	if (args.ToAddress == "" && args.ToIdentityKey == "") || (args.ToAddress != "" && args.ToIdentityKey != "") {
 		return nil, fmt.Errorf("%w: specify exactly one of toAddress or toIdentityKey", ErrInvalidArgs)
 	}
-	if e.fastLane != nil && !args.NoSend {
-		if res, err := e.fastLane.SendFast(ctx, args); err == nil {
-			return res, nil
-		} else if !errors.Is(err, errFastLaneUnavailable) {
-			return nil, err
-		}
-	}
 
-	dest, err := e.resolveSendDestination(args)
+	dest, err := e.resolveSendDestination(ctx, args)
 	if err != nil {
 		return nil, err
 	}
 
-	desc := ensureDesc(args.Description, "nektar wallet send")
+	desc := strings.TrimSpace(args.Description)
+	if desc == "" {
+		desc = "nektar wallet send"
+	}
+	if args.OverrideGuard {
+		ctx = WithOverrideGuard(ctx)
+	} else {
+		ctx = withExternalSpend(ctx, args.Satoshis)
+	}
+
 	noSend := args.NoSend
 	acceptDelayed := args.AcceptDelayed
 	randomize := false
-	caRes, err := e.createActionGuarded(ctx, sdkwallet.CreateActionArgs{
+	caRes, err := e.CreateAction(ctx, sdkwallet.CreateActionArgs{
 		Description: desc,
 		Labels:      args.Labels,
 		Outputs: []sdkwallet.CreateActionOutput{{
@@ -66,7 +62,7 @@ func (e *Engine) Send(ctx context.Context, args SendArgs) (*SendResult, error) {
 			AcceptDelayedBroadcast: &acceptDelayed,
 			RandomizeOutputs:       &randomize,
 		},
-	}, e.cfg.Originator, args.OverrideGuard, false)
+	}, e.cfg.Originator)
 	if err != nil {
 		return nil, err
 	}
@@ -74,6 +70,9 @@ func (e *Engine) Send(ctx context.Context, args SendArgs) (*SendResult, error) {
 	txid := caRes.Txid.String()
 	parsed := e.parseOrLoadSendTx(ctx, txid, caRes.Tx)
 	outIdx, inputCount, feeSats := inspectSendTx(parsed, dest.lockScript, args.Satoshis)
+	if feeSats == 0 {
+		feeSats = e.TxFeeSats(ctx, txid)
+	}
 	return &SendResult{
 		TxID:              txid,
 		Satoshis:          args.Satoshis,
@@ -89,7 +88,7 @@ func (e *Engine) Send(ctx context.Context, args SendArgs) (*SendResult, error) {
 	}, nil
 }
 
-func (e *Engine) resolveSendDestination(args SendArgs) (*sendDestination, error) {
+func (e *Engine) resolveSendDestination(ctx context.Context, args SendArgs) (*sendDestination, error) {
 	if args.ToAddress != "" {
 		addr, aErr := script.NewAddressFromString(strings.TrimSpace(args.ToAddress))
 		if aErr != nil {
@@ -109,20 +108,11 @@ func (e *Engine) resolveSendDestination(args SendArgs) (*sendDestination, error)
 	if err != nil {
 		return nil, err
 	}
-	recipPub, pErr := guard.ParsePubKeyHex(strings.TrimSpace(args.ToIdentityKey))
-	if pErr != nil {
+	recipHex := strings.TrimSpace(args.ToIdentityKey)
+	if _, pErr := guard.ParsePubKeyHex(recipHex); pErr != nil {
 		return nil, fmt.Errorf("%w: invalid toIdentityKey: %w", ErrInvalidArgs, pErr)
 	}
-	keyID := brc29.KeyID{
-		DerivationPrefix: prefixB64,
-		DerivationSuffix: suffixB64,
-	}
-	var lockScript *script.Script
-	if !e.cfg.Mainnet {
-		lockScript, err = brc29.LockForCounterparty(e.rootKey, keyID, recipPub, brc29.WithTestNet())
-	} else {
-		lockScript, err = brc29.LockForCounterparty(e.rootKey, keyID, recipPub)
-	}
+	lockScript, err := e.signer.PaymentDestination(ctx, recipHex, prefixB64, suffixB64)
 	if err != nil {
 		return nil, fmt.Errorf("wallet: derive BRC-29 payment script: %w", err)
 	}

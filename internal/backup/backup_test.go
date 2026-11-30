@@ -2,7 +2,8 @@ package backup
 
 import (
 	"context"
-	"encoding/xml"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/memory"
@@ -147,111 +147,69 @@ func TestEncryptedBackupRoundTripTamperAndRetention(t *testing.T) {
 	}
 }
 
-func TestS3SigV4SinkPutGetListAndPrune(t *testing.T) {
+func TestBstoreChirpSinkPutGetListAndPrune(t *testing.T) {
 	var mu sync.Mutex
 	objects := make(map[string][]byte)
-	var sawSigV4 int
 
-	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		auth := r.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=AKIA_TEST/") || r.Header.Get("X-Amz-Content-Sha256") == "" {
-			http.Error(w, "missing SigV4 headers", http.StatusForbidden)
-			return
-		}
-		mu.Lock()
-		sawSigV4++
-		mu.Unlock()
-
-		path := strings.TrimPrefix(r.URL.Path, "/mybucket")
-		key := strings.TrimPrefix(path, "/")
-
+	bstoreSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hx := strings.TrimPrefix(r.URL.Path, "/v1/bstore/object/")
 		switch r.Method {
 		case http.MethodPut:
 			body, _ := io.ReadAll(r.Body)
-			mu.Lock()
-			objects[key] = body
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		case http.MethodGet:
-			if r.URL.Query().Get("list-type") == "2" {
-				pref := r.URL.Query().Get("prefix")
-				type item struct {
-					Key          string `xml:"Key"`
-					Size         int64  `xml:"Size"`
-					LastModified string `xml:"LastModified"`
-				}
-				var resp struct {
-					XMLName  xml.Name `xml:"ListBucketResult"`
-					Contents []item   `xml:"Contents"`
-				}
-				mu.Lock()
-				for k, v := range objects {
-					if pref == "" || strings.HasPrefix(k, pref) {
-						resp.Contents = append(resp.Contents, item{
-							Key:          k,
-							Size:         int64(len(v)),
-							LastModified: time.Now().UTC().Format(time.RFC3339),
-						})
-					}
-				}
-				mu.Unlock()
-				w.Header().Set("Content-Type", "application/xml")
-				_ = xml.NewEncoder(w).Encode(resp)
+			sum := sha256.Sum256(body)
+			if hex.EncodeToString(sum[:]) != hx {
+				http.Error(w, "sha256 mismatch", http.StatusBadRequest)
 				return
 			}
 			mu.Lock()
-			data, ok := objects[key]
+			objects[hx] = body
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			mu.Lock()
+			data, ok := objects[hx]
 			mu.Unlock()
 			if !ok {
 				http.NotFound(w, r)
 				return
 			}
 			_, _ = w.Write(data)
-		case http.MethodDelete:
-			mu.Lock()
-			delete(objects, key)
-			mu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 	}))
-	defer s3Srv.Close()
+	defer bstoreSrv.Close()
 
-	sink, err := NewS3Sink(S3Config{
-		Endpoint:   s3Srv.URL,
-		Bucket:     "mybucket",
-		Region:     "us-east-1",
-		Prefix:     "node1",
-		AccessKey:  "AKIA_TEST",
-		SecretKey:  "SECRET_TEST_KEY",
-		HTTPClient: s3Srv.Client(),
+	idxPath := filepath.Join(t.TempDir(), "backups-bstore-index.json")
+	sink, err := NewBstoreSink(BstoreSinkConfig{
+		HubURL:     bstoreSrv.URL,
+		IndexPath:  idxPath,
+		HTTPClient: bstoreSrv.Client(),
 	}, "memory")
 	if err != nil {
-		t.Fatalf("NewS3Sink: %v", err)
+		t.Fatalf("NewBstoreSink: %v", err)
 	}
 	ctx := context.Background()
 	for i := 1; i <= 3; i++ {
 		loc, err := sink.Put(ctx, fmt.Sprintf("nektar-main-20261127T12000%dZ.nktbak", i), []byte(fmt.Sprintf("blob-%d", i)))
 		if err != nil {
-			t.Fatalf("S3 Put %d: %v", i, err)
+			t.Fatalf("Bstore Put %d: %v", i, err)
 		}
-		if !strings.HasPrefix(loc, "s3://mybucket/node1/") {
-			t.Fatalf("unexpected S3 location %q", loc)
+		if !strings.HasPrefix(loc, "chirp://") {
+			t.Fatalf("unexpected Bstore CHIRP location %q", loc)
 		}
 	}
 	got, err := sink.Get(ctx, "nektar-main-20261127T120003Z.nktbak")
 	if err != nil || string(got) != "blob-3" {
-		t.Fatalf("S3 Get mismatch: got=%q err=%v", string(got), err)
+		t.Fatalf("Bstore Get mismatch: got=%q err=%v", string(got), err)
 	}
 	deleted, err := sink.Prune(ctx, 2)
 	if err != nil || deleted != 1 {
-		t.Fatalf("expected S3 Prune(2) to delete 1 oldest archive, got deleted=%d err=%v", deleted, err)
+		t.Fatalf("expected Bstore Prune(2) to delete 1 oldest archive, got deleted=%d err=%v", deleted, err)
 	}
 	list, err := sink.List(ctx)
 	if err != nil || len(list) != 2 {
-		t.Fatalf("expected 2 remaining S3 objects, got %d err=%v", len(list), err)
-	}
-	if sawSigV4 < 6 {
-		t.Fatalf("expected SigV4 auth on all S3 requests, got %d", sawSigV4)
+		t.Fatalf("expected 2 remaining Bstore backup entries, got %d err=%v", len(list), err)
 	}
 }
 

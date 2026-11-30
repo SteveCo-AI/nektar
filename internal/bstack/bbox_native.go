@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bbox/boxrec"
 	"github.com/lightwebinc/bcommon/carrier"
 
@@ -35,6 +38,19 @@ var BboxCarrierParams = carrier.Params{
 type nativeBboxPlainPayload struct {
 	AADHex     string `json:"aadHex"`
 	PayloadB64 string `json:"payloadB64"`
+}
+
+// BboxAAD returns canonical length-prefixed associated data binding the encrypted payload
+// unambiguously to its exact envelope metadata (eliminates delimiter collision across fields).
+func BboxAAD(office, senderPub, recipientPub, dealID, kind string) []byte {
+	return core.Concat(
+		[]byte("nektar/bbox-e2e/v2"),
+		core.Field([]byte(office)),
+		core.Field([]byte(senderPub)),
+		core.Field([]byte(recipientPub)),
+		core.Field([]byte(dealID)),
+		core.Field([]byte(kind)),
+	)
 }
 
 // NormalizeBboxOffice normalizes a configured office string into Lightweb's strict `<name>_<10letters>`
@@ -222,17 +238,85 @@ func OpenNativeBboxContent(
 	return base64.StdEncoding.DecodeString(wrapped.PayloadB64)
 }
 
-// IsNativeBboxContent reports whether raw JSON is a top-level object carrying Lightweb's BRC-169 `metanetHandles` key.
-func IsNativeBboxContent(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) < 2 || trimmed[0] != '{' {
-		return false
+// TxIDToHashByteOrder converts a 64-hex display txid into 32-byte internal hash byte order
+// (reversed display bytes), as required by LightBSV commitments (boxrec.Receipt.Acks, blogs, bfinger).
+func TxIDToHashByteOrder(txidHex string) ([32]byte, error) {
+	var out [32]byte
+	raw, err := hex.DecodeString(strings.TrimSpace(txidHex))
+	if err != nil || len(raw) != 32 {
+		return out, fmt.Errorf("bbox native: invalid 64-hex txid %q", txidHex)
 	}
-	var probe struct {
-		MetanetHandles json.RawMessage `json:"metanetHandles"`
+	for i := range 32 {
+		out[i] = raw[31-i]
 	}
-	if err := json.Unmarshal(trimmed, &probe); err != nil {
-		return false
+	return out, nil
+}
+
+// EncodeNativeBboxReceipt encodes a canonical LightBSV `boxrec.Receipt` (`bbr\x01`) acknowledging
+// 1..64 envelope carrier txids (sorted in ascending hash byte order) so `ls_bbox` retires them across hosts.
+func EncodeNativeBboxReceipt(office, byPubHex string, envelopeTxIDs []string, created uint64) ([]byte, error) {
+	_, byBytes, err := core.ParseStrictCompressedPubKey(byPubHex)
+	if err != nil {
+		return nil, fmt.Errorf("bbox receipt: invalid recipient pubkey: %w", err)
 	}
-	return len(bytes.TrimSpace(probe.MetanetHandles)) > 0
+	seen := make(map[[32]byte]struct{}, len(envelopeTxIDs))
+	acks := make([][32]byte, 0, min(len(envelopeTxIDs), boxrec.MaxAcks))
+	for _, id := range envelopeTxIDs {
+		c, cErr := TxIDToHashByteOrder(id)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		acks = append(acks, c)
+		if len(acks) >= boxrec.MaxAcks {
+			break
+		}
+	}
+	if len(acks) == 0 {
+		return nil, boxrec.ErrAcks
+	}
+	slices.SortFunc(acks, func(a, b [32]byte) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	if created == 0 {
+		created = 1
+	}
+	rec := &boxrec.Receipt{
+		Office:  NormalizeBboxOffice(office),
+		By:      byBytes,
+		Acks:    acks,
+		Created: created,
+	}
+	return rec.Encode()
+}
+
+// MintNativeBboxReceipt mints an unmineable LightBSV receipt carrier (`bbr\x01`) spending `(fundTx, vout)`.
+func MintNativeBboxReceipt(
+	ctx context.Context,
+	w sdkwallet.Interface,
+	office, byPubHex string,
+	envelopeTxIDs []string,
+	created uint64,
+	fundTx *transaction.Transaction,
+	vout uint32,
+) ([]byte, string, error) {
+	receiptCBOR, err := EncodeNativeBboxReceipt(office, byPubHex, envelopeTxIDs, created)
+	if err != nil {
+		return nil, "", err
+	}
+	carrierTx, err := carrier.Mint(ctx, w, Originator, boxrec.Params(), receiptCBOR, fundTx, vout)
+	if err != nil {
+		return nil, "", fmt.Errorf("bbox receipt carrier.Mint: %w", err)
+	}
+	if len(carrierTx.Inputs) > 0 && carrierTx.Inputs[0].SourceTransaction == nil {
+		carrierTx.Inputs[0].SourceTransaction = fundTx
+	}
+	beef, err := carrierTx.AtomicBEEF(false)
+	if err != nil {
+		return nil, "", err
+	}
+	return beef, carrierTx.TxID().String(), nil
 }

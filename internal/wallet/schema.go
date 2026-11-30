@@ -3,35 +3,37 @@ package wallet
 import (
 	"context"
 	"errors"
-	"sync"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/lightwebinc/bcommon/bwallet"
+	"github.com/lightwebinc/bcommon/chainview"
 	"github.com/lightwebinc/bcommon/feepolicy"
+	"github.com/lightwebinc/bcommon/funding"
 	"github.com/lightwebinc/bcommon/mint"
 	"github.com/lightwebinc/bcommon/nodeapi"
-
-	"github.com/kryptokrates/nektar/internal/faststore"
 )
 
-// Transaction lifecycle statuses aligned with BRC-100 / go-wallet-toolbox.
+// Transaction lifecycle statuses aligned with BRC-100.
 const (
+	StatusUnsigned          = "unsigned"
+	StatusUnprocessed       = "unprocessed"
+	StatusNoSend            = "nosend"
+	StatusSending           = "sending"
 	StatusSubmissionUnknown = "submission_unknown"
 	StatusUnproven          = "unproven"
 	StatusCompleted         = "completed"
 	StatusFailed            = "failed"
 	StatusAborted           = "aborted"
 
-	// Canonical SQL status sets shared across Balance, ListUTXOs, countDustUTXOs, PendingTxCount,
-	// and computeUnprovenDepthBounds so spendable/pending telemetry never drifts across call sites.
 	sqlNonSpendableParentStatuses = `'failed','aborted','unsigned','unprocessed','nosend','sending','submission_unknown'`
 	sqlPendingTxStatuses          = `'unsigned','unprocessed','nosend','sending','submission_unknown'`
-	sqlSpendableUnprovenStatuses  = `'unproven'`
 )
 
-// Standard spending baskets managed by go-wallet-toolbox StrategyThroughput plus Nektar's static funding basket.
+// Standard spending baskets plus Nektar's static BRC-43 funding basket.
 // Any custom application basket is never auto-spent for fees (per BRC-46 / BRC-100).
 const (
 	BasketDefault = "default"
@@ -42,9 +44,9 @@ const (
 
 // Key kinds exposed in UTXO listings.
 const (
-	KeyKindFund   = "fund"   // derived under Nektar Profile (nektar fund / nektar-fund, self)
-	KeyKindBRC29  = "brc29"  // derived under BRC-29 (wallet payment / go-wallet-toolbox change)
-	KeyKindCustom = "custom" // basket insertion or external script not auto-signed by wallet
+	KeyKindFund   = "fund"   // derived under Nektar bwallet.Profile (nektar fund / nektar-fund, self)
+	KeyKindBRC29  = "brc29"  // derived under BRC-29 (wallet payment / purse.Remittance)
+	KeyKindCustom = "custom" // basket insertion or external covenant script not auto-signed by wallet
 )
 
 const (
@@ -57,7 +59,7 @@ const (
 	// DefaultTxCacheSize bounds the in-memory parsed transaction LRU cache (sharded across 64 buckets).
 	DefaultTxCacheSize = 65536
 	// WalletVersion is returned by BRC-100 GetVersion.
-	WalletVersion = "nektar-toolbox-0.1.0"
+	WalletVersion = "nektar-bwallet-0.2.0"
 )
 
 // Standard errors returned by the wallet engine.
@@ -75,68 +77,9 @@ var (
 
 type ctxKeyOverrideGuard struct{}
 type ctxKeyExternalSpend struct{}
-type ctxKeyPostErrSink struct{}
 type ctxKeyIncomingInternalize struct{}
-
-type postErrSink struct {
-	mu           sync.Mutex
-	txid         string
-	err          error
-	preBroadcast bool
-}
-
-func (p *postErrSink) record(txid string, err error) {
-	if p == nil || err == nil {
-		return
-	}
-	p.mu.Lock()
-	p.txid = txid
-	p.err = err
-	p.preBroadcast = false
-	p.mu.Unlock()
-}
-
-func (p *postErrSink) recordPreBroadcast(txid string, err error) {
-	if p == nil || err == nil {
-		return
-	}
-	p.mu.Lock()
-	p.txid = txid
-	p.err = err
-	p.preBroadcast = true
-	p.mu.Unlock()
-}
-
-func (p *postErrSink) get() (string, error) {
-	if p == nil {
-		return "", nil
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.txid, p.err
-}
-
-func (p *postErrSink) isPreBroadcast() bool {
-	if p == nil {
-		return false
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.preBroadcast
-}
-
-func withPostErrSink(ctx context.Context) (context.Context, *postErrSink) {
-	s := &postErrSink{}
-	return context.WithValue(ctx, ctxKeyPostErrSink{}, s), s
-}
-
-func postErrSinkFromCtx(ctx context.Context) *postErrSink {
-	if ctx == nil {
-		return nil
-	}
-	s, _ := ctx.Value(ctxKeyPostErrSink{}).(*postErrSink)
-	return s
-}
+type ctxKeyPreverifiedTx struct{}
+type ctxKeyAsyncBroadcast struct{}
 
 type externalSpendHint struct {
 	set      bool
@@ -158,7 +101,7 @@ func isOverrideGuard(ctx context.Context) bool {
 }
 
 // WithIncomingInternalize marks a context as internalizing a verified incoming third-party transaction
-// so go-wallet-toolbox's BackgroundBroadcast does not debit buyer change against the receiver's SpendGuard.
+// so relay never debits buyer change against the receiver's SpendGuard.
 func WithIncomingInternalize(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ctxKeyIncomingInternalize{}, true)
 }
@@ -170,9 +113,6 @@ func isIncomingInternalize(ctx context.Context) bool {
 	v, _ := ctx.Value(ctxKeyIncomingInternalize{}).(bool)
 	return v
 }
-
-type ctxKeyPreverifiedTx struct{}
-type ctxKeyAsyncBroadcast struct{}
 
 // WithPreverifiedTx attaches a consensus-SPV-verified *transaction.Transaction to ctx so downstream
 // InternalizeBRC29 and Engine.InternalizeAction skip redundant BEEF parsing and spv.Verify passes.
@@ -192,9 +132,8 @@ func PreverifiedTxFromCtx(ctx context.Context) *transaction.Transaction {
 	return tx
 }
 
-// WithAsyncBroadcast enables zero-conf P2P fast-path broadcast on live networks: PostFromBEEF runs
-// SpendGuard synchronously and then dispatches ARC HTTP submission on a bounded background pool so
-// Buyer delivers AtomicBEEF to Seller immediately without blocking on ARC network RTT.
+// WithAsyncBroadcast enables zero-conf P2P fast-path broadcast on live networks: SpendGuard runs
+// synchronously and ARC HTTP submission is dispatched on a bounded background pool.
 func WithAsyncBroadcast(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ctxKeyAsyncBroadcast{}, true)
 }
@@ -231,7 +170,7 @@ var DefaultNetworkFees = mint.Fees{
 	MaxRate: mint.Rate{Sats: 500, Bytes: 1000},
 }
 
-// FuelProfile tunes go-wallet-toolbox StrategyThroughput + FuelKeeper FanOutFuel rounds.
+// FuelProfile tunes UTXO fan-out and dust consolidation thresholds.
 type FuelProfile struct {
 	Name                   string
 	FuelTarget             int    // desired spendable fuel UTXOs
@@ -239,7 +178,7 @@ type FuelProfile struct {
 	LowWaterPct            int    // replenish when fuel count < FuelTarget * LowWaterPct / 100
 	ReserveTarget          int    // desired reserve UTXOs
 	ReserveSats            uint64 // satoshis per reserve UTXO
-	MaxFanOutOutputs       int    // max outputs per single FanOutFuel tx
+	MaxFanOutOutputs       int    // max outputs per single fan-out tx
 	DustThresholdSats      uint64 // outputs below this (in default/fuel) are eligible for consolidation
 	DustConsolidateTrigger int    // trigger idle dust consolidation when dust count >= this
 	DefaultAcceptDelayed   bool   // throughput hint when caller leaves AcceptDelayedBroadcast nil
@@ -261,7 +200,7 @@ func StandardFuelProfile() FuelProfile {
 	}
 }
 
-// ThroughputFuelProfile is tuned for busy Hub or market-maker nodes (high concurrency burst, 100+ TPS/node).
+// ThroughputFuelProfile is tuned for busy Hub or market-maker nodes.
 func ThroughputFuelProfile() FuelProfile {
 	return FuelProfile{
 		Name:                   "throughput",
@@ -286,11 +225,9 @@ func FuelProfileByName(name string) FuelProfile {
 }
 
 // SpendGuardCheck is invoked before broadcasting an outgoing transaction.
-// overrideGuard is true only for explicit operator treasury sweeps.
 type SpendGuardCheck func(txid string, feeSats, spendSats uint64, overrideGuard bool) error
 
-// Broadcaster is the single streamlined transaction broadcasting and proof-lookup interface
-// used across Nektar (backed on live networks by github.com/bsv-blockchain/go-sdk/transaction/broadcaster).
+// Broadcaster is the streamlined transaction broadcasting and proof-lookup interface.
 type Broadcaster interface {
 	Name() string
 	Broadcast(ctx context.Context, tx *transaction.Transaction) error
@@ -303,7 +240,7 @@ type BroadcastFunc func(ctx context.Context, tx *transaction.Transaction) error
 // ProofLookupFunc resolves a mined MerklePath + block height for txid if available.
 type ProofLookupFunc func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool, error)
 
-// HeaderBytesFunc returns the 80-byte raw block header for height (optional, for BRC-100 GetHeaderForHeight).
+// HeaderBytesFunc returns the 80-byte raw block header for height.
 type HeaderBytesFunc func(ctx context.Context, height uint32) ([]byte, error)
 
 // MedianTimePastFunc returns the consensus 11-block median time past at the current chain tip.
@@ -312,33 +249,31 @@ type MedianTimePastFunc func(ctx context.Context) (uint32, error)
 // TxMinedHook is notified when Monitor proves a transaction mined with a verified MerklePath.
 type TxMinedHook func(txid string, height uint32, mp *transaction.MerklePath)
 
-// Config configures a pure-Go BRC-100 Engine backed by go-wallet-toolbox + modernc.org/sqlite.
+// Config configures a pure-Go BRC-100 Engine backed by lightwebinc/bcommon + modernc.org/sqlite.
 type Config struct {
-	Dir                         string                                // directory holding identity.json & wallet.sqlite (empty => in-memory)
-	InMemoryStore               bool                                  // keep identity.json in Dir, run SQLite in-memory (ideal for ephemeral memory testchain)
-	Mainnet                     bool                                  // true for mainnet, false for testnet/regtest/memory
-	Originator                  string                                // BRC-100 originator (default "nektar")
-	Profile                     bwallet.Profile                       // BRC-43 static funding derivation profile
-	Tracker                     chaintracker.ChainTracker             // SPV header verifier & height source
-	HeaderBytes                 HeaderBytesFunc                       // optional raw 80-byte header getter
-	MedianTimePast              MedianTimePastFunc                    // optional consensus 11-block MTP getter
-	FeeSource                   feepolicy.Source                      // live BSV Broadcaster policy or static rate
-	Broadcaster                 Broadcaster                           // single live BSV Broadcaster / RPC skeleton
-	Chain                       nodeapi.Chain                         // optional Tx/Proof/Spend view (WoC / node)
-	WoC                         *nodeapi.WoC                          // optional WhatsOnChain client for external address sync
-	Broadcast                   BroadcastFunc                         // optional custom broadcaster (overrides Broadcaster; used for testchain)
-	ProofLookup                 ProofLookupFunc                       // optional custom proof lookup (used for testchain)
-	SpendGuard                  SpendGuardCheck                       // optional fail-closed spend guard hook (enforced post-signing in PostFromBEEF)
-	SpendGuardCheck             func(feeSats, spendSats uint64) error // optional read-only pre-build cap check
-	FastStore                   *faststore.DB                         // optional Pebble WAL store for 64-shard FastLanePool
-	EnableFastLane              bool                                  // enable zero-GORM 64-shard BRC-29 FastLanePool
-	SpendGuardRemainingInterval func() time.Duration                  // optional min-interval remaining time for FuelKeeper pacing
-	OnTxMined                   TxMinedHook                           // optional callback invoked when Monitor verifies a mined BUMP
-	SettleDepth                 int                                   // confirmations before finalizing proofs / BlocksDelay (>=1 on live)
-	FuelProfile                 *FuelProfile                          // nil => StandardFuelProfile()
-	MaxUnprovenDepth            int                                   // 0 => DefaultMaxUnprovenDepth (15)
-	ReservationTTL              time.Duration                         // 0 => DefaultReservationTTL (5m)
-	TxCacheSize                 int                                   // 0 => DefaultTxCacheSize (512)
+	Dir                         string
+	InMemoryStore               bool
+	Mainnet                     bool
+	Originator                  string
+	Profile                     bwallet.Profile
+	Tracker                     chaintracker.ChainTracker
+	HeaderBytes                 HeaderBytesFunc
+	MedianTimePast              MedianTimePastFunc
+	FeeSource                   feepolicy.Source
+	Broadcaster                 Broadcaster
+	Chain                       nodeapi.Chain
+	WoC                         *nodeapi.WoC
+	Broadcast                   BroadcastFunc
+	ProofLookup                 ProofLookupFunc
+	SpendGuard                  SpendGuardCheck
+	SpendGuardCheck             func(feeSats, spendSats uint64) error
+	SpendGuardRemainingInterval func() time.Duration
+	OnTxMined                   TxMinedHook
+	SettleDepth                 int
+	FuelProfile                 *FuelProfile
+	MaxUnprovenDepth            int
+	ReservationTTL              time.Duration
+	TxCacheSize                 int
 	Logger                      func(format string, args ...any)
 }
 
@@ -410,8 +345,8 @@ type BalanceBreakdown struct {
 type SendArgs struct {
 	ToAddress        string   `json:"toAddress,omitempty"`
 	ToIdentityKey    string   `json:"toIdentityKey,omitempty"`
-	DerivationPrefix string   `json:"derivationPrefix,omitempty"` // optional server-issued BRC-105 prefix
-	DerivationSuffix string   `json:"derivationSuffix,omitempty"` // optional caller-supplied suffix
+	DerivationPrefix string   `json:"derivationPrefix,omitempty"`
+	DerivationSuffix string   `json:"derivationSuffix,omitempty"`
 	Satoshis         uint64   `json:"satoshis"`
 	Description      string   `json:"description,omitempty"`
 	Labels           []string `json:"labels,omitempty"`
@@ -420,7 +355,7 @@ type SendArgs struct {
 	OverrideGuard    bool     `json:"overrideGuard,omitempty"`
 }
 
-// SendResult returns the signed tx, AtomicBEEF, and BRC-29 remittance (when sent to an identity key).
+// SendResult returns the signed tx, AtomicBEEF, and BRC-29 remittance.
 type SendResult struct {
 	TxID              string                   `json:"txid"`
 	Satoshis          uint64                   `json:"satoshis"`
@@ -445,8 +380,7 @@ type SweepArgs struct {
 	OverrideGuard bool   `json:"overrideGuard,omitempty"`
 }
 
-// PendingBRC29Record durably persists BRC-29 derivation nonces before broadcasting desktop fund/sweep txs
-// so a crash between CreateAction and InternalizeAction never orphans funds.
+// PendingBRC29Record durably persists BRC-29 derivation nonces before broadcasting desktop fund/sweep txs.
 type PendingBRC29Record struct {
 	ID               int64  `json:"id"`
 	Direction        string `json:"direction"` // "fund" | "sweep"
@@ -526,3 +460,200 @@ type SyncReport struct {
 func IsSpendingBasket(basket string) bool {
 	return basket == BasketDefault || basket == BasketReserve || basket == BasketFuel || basket == BasketFunding
 }
+
+// SafeAtomicBEEF encodes tx as a strict BRC-95 AtomicBEEF via lightwebinc/bcommon/funding.BEEF
+// (refusing placeholder parents that carry zero inputs).
+func SafeAtomicBEEF(tx *transaction.Transaction) ([]byte, error) {
+	return funding.BEEF(tx)
+}
+
+// CountUnminedAncestors returns the maximum unconfirmed ancestor chain depth beneath tx (0 if tx or all
+// direct inputs are mined), capped at maxCap to avoid unbounded recursion on deep graphs.
+func CountUnminedAncestors(tx *transaction.Transaction, maxCap int) int {
+	if tx == nil || tx.MerklePath != nil {
+		return 0
+	}
+	if maxCap <= 0 {
+		maxCap = DefaultMaxUnprovenDepth + 2
+	}
+	var walk func(t *transaction.Transaction, depth int, seen map[string]bool) int
+	walk = func(t *transaction.Transaction, depth int, seen map[string]bool) int {
+		if t == nil || t.MerklePath != nil || depth >= maxCap {
+			return depth
+		}
+		best := depth
+		for _, in := range t.Inputs {
+			if in == nil || in.SourceTransaction == nil || in.SourceTransaction.MerklePath != nil {
+				continue
+			}
+			id := in.SourceTransaction.TxID().String()
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			if d := walk(in.SourceTransaction, depth+1, seen); d > best {
+				best = d
+			}
+			delete(seen, id)
+		}
+		return best
+	}
+	return walk(tx, 0, make(map[string]bool))
+}
+
+// ComputeTxFee computes sum(inputs) - sum(outputs) when SourceTransaction outputs are populated.
+func ComputeTxFee(tx *transaction.Transaction) uint64 {
+	if tx == nil {
+		return 0
+	}
+	var inSum uint64
+	for _, in := range tx.Inputs {
+		if in == nil {
+			return 0
+		}
+		out := in.SourceTxOutput()
+		if out == nil {
+			return 0
+		}
+		inSum += out.Satoshis
+	}
+	outSum := tx.TotalOutputSatoshis()
+	if inSum < outSum {
+		return 0
+	}
+	return inSum - outSum
+}
+
+// IsAlreadyKnownBroadcastError reports whether err indicates the transaction is already accepted
+// in the network mempool or chain.
+func IsAlreadyKnownBroadcastError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "already in mempool") ||
+		strings.Contains(low, "already known") ||
+		strings.Contains(low, "txn-already-known") ||
+		strings.Contains(low, "transaction already in block chain")
+}
+
+// IsUncertainBroadcastError reports whether err is a timeout, canceled context, network transport
+// failure, rate-limit (429), or 5xx response where the transaction MAY have been accepted by the
+// network. Definite network refusals classified by bcommon/chainview return false.
+func IsUncertainBroadcastError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrBroadcastUnknown) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	if _, ok := errors.AsType[net.Error](err); ok {
+		return true
+	}
+	if _, refused := chainview.RefusedAnswer(err); refused {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, tok := range []string{
+		"timeout", "deadline exceeded", "eof", "connection reset", "connection refused",
+		"broken pipe", "http 5", "status 5", "http 429", "status 429",
+		"too many requests", "service unavailable", "bad gateway", "gateway timeout",
+		"temporary failure", "context canceled",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+const walletSchemaSQL = `
+CREATE TABLE IF NOT EXISTS wallet_txs (
+	id             INTEGER PRIMARY KEY AUTOINCREMENT,
+	txid           TEXT NOT NULL DEFAULT '',
+	reference      TEXT NOT NULL UNIQUE,
+	status         TEXT NOT NULL,
+	is_outgoing    INTEGER NOT NULL DEFAULT 1,
+	satoshis       INTEGER NOT NULL DEFAULT 0,
+	external_spend INTEGER NOT NULL DEFAULT 0,
+	fee_sats       INTEGER NOT NULL DEFAULT 0,
+	description    TEXT NOT NULL DEFAULT '',
+	labels_json    TEXT NOT NULL DEFAULT '[]',
+	raw_tx         BLOB,
+	atomic_beef    BLOB,
+	pending_json   TEXT NOT NULL DEFAULT '',
+	bump           BLOB,
+	block_height   INTEGER NOT NULL DEFAULT 0,
+	block_hash     TEXT NOT NULL DEFAULT '',
+	merkle_root    TEXT NOT NULL DEFAULT '',
+	version        INTEGER NOT NULL DEFAULT 1,
+	lock_time      INTEGER NOT NULL DEFAULT 0,
+	created_at     INTEGER NOT NULL,
+	updated_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wallet_txs_txid ON wallet_txs(txid) WHERE txid != '';
+CREATE INDEX IF NOT EXISTS idx_wallet_txs_status_updated ON wallet_txs(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wallet_txs_created ON wallet_txs(created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS wallet_outputs (
+	id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+	tx_row_id           INTEGER NOT NULL DEFAULT 0,
+	txid                TEXT NOT NULL,
+	vout                INTEGER NOT NULL,
+	satoshis            INTEGER NOT NULL,
+	locking_script      BLOB NOT NULL,
+	basket              TEXT NOT NULL DEFAULT 'default',
+	spendable           INTEGER NOT NULL DEFAULT 1,
+	reserved_by_tx_id   INTEGER NOT NULL DEFAULT 0,
+	spent_by_tx_id      INTEGER NOT NULL DEFAULT 0,
+	utxo_status         TEXT NOT NULL DEFAULT 'unproven',
+	key_kind            TEXT NOT NULL DEFAULT 'fund',
+	derivation_prefix   TEXT NOT NULL DEFAULT '',
+	derivation_suffix   TEXT NOT NULL DEFAULT '',
+	sender_identity_key TEXT NOT NULL DEFAULT '',
+	tags_json           TEXT NOT NULL DEFAULT '[]',
+	custom_instructions TEXT NOT NULL DEFAULT '',
+	output_description  TEXT NOT NULL DEFAULT '',
+	is_coinbase         INTEGER NOT NULL DEFAULT 0,
+	block_height        INTEGER NOT NULL DEFAULT 0,
+	unproven_depth      INTEGER NOT NULL DEFAULT 0,
+	created_at          INTEGER NOT NULL,
+	UNIQUE(txid, vout)
+);
+CREATE INDEX IF NOT EXISTS idx_wallet_outputs_unspent ON wallet_outputs(basket, reserved_by_tx_id, utxo_status, satoshis) WHERE spendable = 1;
+CREATE INDEX IF NOT EXISTS idx_wallet_outputs_reserved ON wallet_outputs(reserved_by_tx_id) WHERE reserved_by_tx_id != 0;
+CREATE INDEX IF NOT EXISTS idx_wallet_outputs_spent ON wallet_outputs(spent_by_tx_id) WHERE spent_by_tx_id != 0;
+CREATE INDEX IF NOT EXISTS idx_wallet_outputs_tx_row ON wallet_outputs(tx_row_id);
+
+CREATE TABLE IF NOT EXISTS wallet_certs (
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	cert_type     TEXT NOT NULL,
+	serial_number TEXT NOT NULL UNIQUE,
+	certifier     TEXT NOT NULL,
+	subject       TEXT NOT NULL,
+	revocation    TEXT NOT NULL DEFAULT '',
+	signature     TEXT NOT NULL DEFAULT '',
+	fields_json   TEXT NOT NULL DEFAULT '{}',
+	keyring_json  TEXT NOT NULL DEFAULT '{}',
+	relinquished  INTEGER NOT NULL DEFAULT 0,
+	created_at    INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nektar_pending_brc29 (
+	id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+	direction           TEXT NOT NULL,
+	wire_url            TEXT NOT NULL DEFAULT '',
+	counterparty_pub    TEXT NOT NULL,
+	derivation_prefix   TEXT NOT NULL,
+	derivation_suffix   TEXT NOT NULL,
+	locking_script_hex  TEXT NOT NULL DEFAULT '',
+	satoshis            INTEGER NOT NULL DEFAULT 0,
+	tx_id               TEXT NOT NULL DEFAULT '',
+	output_index        INTEGER NOT NULL DEFAULT 0,
+	atomic_beef         BLOB,
+	status              TEXT NOT NULL DEFAULT 'pending',
+	created_at          INTEGER NOT NULL,
+	updated_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pending_brc29_status ON nektar_pending_brc29(status, id ASC);
+`

@@ -199,3 +199,80 @@ func TestTier2SovereignDomainDocsAndManifestJoin(t *testing.T) {
 	}
 	_ = time.Second
 }
+
+func TestPublishAndLookupBfingerProfileOverEmbeddedHub(t *testing.T) {
+	ctx := context.Background()
+	shared := chain.NewSharedMemoryChain()
+	hubNode, err := hub.NewNode(hub.Config{
+		Network:      "memory",
+		EnableFinger: true,
+		EnableBbox:   true,
+		ChainTracker: shared,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hubNode.Close()
+	ts := httptest.NewServer(hubNode.Handler())
+	defer ts.Close()
+
+	makeAgent := func() (*discovery.Service, string) {
+		dir := t.TempDir()
+		db, oErr := store.Open(dir + "/nektar.sqlite")
+		if oErr != nil {
+			t.Fatal(oErr)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		port, pErr := chain.Open(ctx, chain.Config{
+			Network:           "memory",
+			DataDir:           dir,
+			SharedMemoryChain: shared,
+		})
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		t.Cleanup(func() { _ = port.Close() })
+		mem, mErr := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		return discovery.New(mem, []string{ts.URL}, ts.Client()), port.IdentityPubHex()
+	}
+
+	aliceDisc, alicePub := makeAgent()
+	bobDisc, _ := makeAgent()
+
+	res1, err := aliceDisc.PublishFingerProfileCtx(ctx, map[string]string{
+		"handle":     "alice@nektar.run",
+		"messagebox": hubNode.DefaultBboxOffice(),
+		"publicUrl":  "https://alice.nektar.run",
+		"status":     "ready",
+	})
+	if err != nil {
+		t.Fatalf("PublishFingerProfileCtx(seq=1): %v", err)
+	}
+	if res1.Seq != 1 {
+		t.Fatalf("expected seq=1, got %d", res1.Seq)
+	}
+
+	res2, err := aliceDisc.PublishFingerProfileCtx(ctx, map[string]string{
+		"handle":     "alice@nektar.run",
+		"messagebox": hubNode.DefaultBboxOffice(),
+		"publicUrl":  "https://alice-updated.nektar.run",
+		"status":     "active",
+	})
+	if err != nil {
+		t.Fatalf("PublishFingerProfileCtx(seq=2): %v", err)
+	}
+	if res2.Seq != 2 {
+		t.Fatalf("expected seq=2, got %d", res2.Seq)
+	}
+
+	ver, hostURL, err := bobDisc.LookupFingerProfileCtx(ctx, alicePub)
+	if err != nil {
+		t.Fatalf("LookupFingerProfileCtx: %v", err)
+	}
+	if hostURL != ts.URL || ver.Seq != 2 || ver.Fields["publicUrl"] != "https://alice-updated.nektar.run" {
+		t.Fatalf("unexpected verified finger profile: host=%s ver=%+v", hostURL, ver)
+	}
+}

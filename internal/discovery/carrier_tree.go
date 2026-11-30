@@ -5,35 +5,29 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/lightwebinc/bcommon/guard"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bcommon/funding"
 
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
 const (
-	// DefaultFundingTreeWidth pre-mints 64 equal-valued 1-sat outputs per tree (1BSV Paper 011 §9 scaled
-	// 4x across 4 stripes = 256 pre-minted PushDrop carrier slots with 1 miner fee per 64 carriers).
+	// DefaultFundingTreeWidth pre-mints 64 equal-valued 1-sat outputs per funding.Tree.
 	DefaultFundingTreeWidth = 64
-	// DefaultFundingTreeAheadThreshold pre-mints the next tree at <=25% remaining slots (16 outputs)
-	// so Ahead trees warm asynchronously off the critical path before Active exhausts.
+	// DefaultFundingTreeAheadThreshold pre-mints the next funding.Tree at <=25% remaining slots (16 outputs).
 	DefaultFundingTreeAheadThreshold = DefaultFundingTreeWidth / 4
-	carrierTreeStripeCount           = 4
-	maxRetiredFundingTrees           = 8
-	retiredFundingTreeMaxAgeSec      = 72 * 3600
-	carrierTreeKVKey                 = "carrier_funding_tree_v1"
+	carrierTreeKVKey                 = "carrier_funding_tree_bcommon_v2"
 )
 
-// FundingTreeRecord persists one mined carrier funding tree and its allocation cursor
-// (aligned with 1BSV Paper 011 §3.2 & bcommon/producer.Trees).
+// FundingTreeRecord projects a LightBSV funding.Tree for status/diagnostic callers.
 type FundingTreeRecord struct {
 	TxID      string   `json:"txid"`
 	BEEFHex   string   `json:"beefHex"`
@@ -43,243 +37,267 @@ type FundingTreeRecord struct {
 	CreatedAt int64    `json:"createdAt"`
 }
 
-// FundingTreeState holds the active funding tree, an optional background pre-minted next tree,
-// and recently rotated trees retained so RetractCarrier can always sweep live carriers.
+// FundingTreeState projects the active, ahead, and retired LightBSV funding.Tree records.
 type FundingTreeState struct {
 	Active  *FundingTreeRecord   `json:"active,omitempty"`
 	Ahead   *FundingTreeRecord   `json:"ahead,omitempty"`
-	Pending *FundingTreeRecord   `json:"pending,omitempty"`
 	Retired []*FundingTreeRecord `json:"retired,omitempty"`
 }
 
-type carrierTreeStripe struct {
-	mu      sync.Mutex
-	mintMu  sync.Mutex
-	kvKey   string
-	state   FundingTreeState
-	minting bool
-}
-
-// CarrierTreeManager manages 4 striped M=64 carrier funding trees (256 slots total; adaptive M=16
-// on tiny <500-sat balances) with background Ahead pre-minting and mined kill-switch sweeps (carrier.Sweep).
+// CarrierTreeManager wraps bstack.CarrierPostage (lightwebinc/bcommon/producer.Trees + bcommon/funding.Tree)
+// for Nektar market carrier postage (`tm_nektar_*`).
 type CarrierTreeManager struct {
-	stripes   [carrierTreeStripeCount]carrierTreeStripe
-	stripeRR  atomic.Uint64
-	port      *chain.Port
-	db        *store.DB
-	signer    *nwallet.MarketSigner
-	width     int
-	aheadAt   int
-	stopCh    chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
+	postage *bstack.CarrierPostage
+	port    *chain.Port
+	db      *store.DB
+	signer  *nwallet.MarketSigner
+	width   int
 }
 
-// NewCarrierTreeManager opens or initializes a persistent 4x64 striped carrier funding tree manager.
+// NewCarrierTreeManager initializes a CarrierTreeManager backed directly by bcommon/producer.Trees.
 func NewCarrierTreeManager(port *chain.Port, db *store.DB, signer *nwallet.MarketSigner) *CarrierTreeManager {
+	var idPub string
+	if signer != nil {
+		idPub = signer.PubHex()
+	} else if port != nil {
+		idPub = port.IdentityPubHex()
+	}
+
 	m := &CarrierTreeManager{
-		port:    port,
-		db:      db,
-		signer:  signer,
-		width:   DefaultFundingTreeWidth,
-		aheadAt: DefaultFundingTreeAheadThreshold,
-		stopCh:  make(chan struct{}),
+		port:   port,
+		db:     db,
+		signer: signer,
+		width:  DefaultFundingTreeWidth,
 	}
-	for i := range carrierTreeStripeCount {
-		kvKey := carrierTreeKVKey
-		if i > 0 {
-			kvKey = fmt.Sprintf("%s:%d", carrierTreeKVKey, i)
-		}
-		m.stripes[i].kvKey = kvKey
-		if db != nil {
-			_, _ = db.GetJSON(kvKey, &m.stripes[i].state)
-		}
-	}
+
+	m.postage = bstack.NewCarrierPostage(bstack.CarrierPostageConfig{
+		IdentityPubHex: idPub,
+		Params:         bstack.MarketCarrierParams,
+		Topic:          "tm_nektar",
+		Width:          DefaultFundingTreeWidth,
+		Ahead:          DefaultFundingTreeAheadThreshold,
+		Fund:           m.fundCarrierTree,
+		VerifyRoot: func(ctx context.Context, root *chainhash.Hash, height uint32) bool {
+			if m.port == nil || m.port.Tracker() == nil {
+				return true
+			}
+			ok, err := m.port.Tracker().IsValidRootForHeight(ctx, root, height)
+			return err == nil && ok
+		},
+		LoadState: func() (bstack.PersistedCarrierTrees, bool) {
+			var st bstack.PersistedCarrierTrees
+			if db == nil {
+				return st, false
+			}
+			ok, err := db.GetJSON(carrierTreeKVKey, &st)
+			return st, err == nil && ok
+		},
+		SaveState: func(st bstack.PersistedCarrierTrees) error {
+			if db == nil {
+				return nil
+			}
+			return db.SetJSON(carrierTreeKVKey, st)
+		},
+	})
 	return m
 }
 
-// Close stops background pre-minting goroutines and waits for them to exit cleanly.
-func (m *CarrierTreeManager) Close() {
-	if m == nil {
-		return
+func (m *CarrierTreeManager) fundCarrierTree(ctx context.Context, fundLock *script.Script, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+	if m.port == nil {
+		return nil, nil, 0, errors.New("discovery: chain port required to fund carrier tree")
 	}
-	m.closeOnce.Do(func() {
-		if m.stopCh != nil {
-			close(m.stopCh)
-		}
-	})
-	m.wg.Wait()
+	if count <= 0 {
+		count = m.width
+	}
+	if bal, err := m.port.BalanceChecked(ctx); err == nil && bal > 0 && bal < 500 && count > 16 {
+		count = 16
+	}
+	outputs := make([]*transaction.TransactionOutput, count)
+	for i := range outputs {
+		outputs[i] = &transaction.TransactionOutput{Satoshis: 1, LockingScript: fundLock}
+	}
+	treeMeta := nwallet.ActionFundCarrierTree(count)
+	treeSpec := &nwallet.OutputTagSpec{
+		Basket:             nwallet.BasketCarriers,
+		Tags:               []string{"carrier", "slot"},
+		CustomInstructions: fmt.Sprintf(`{"v":2,"kind":"carrier-slot","width":%d}`, count),
+		ApplyToAll:         true,
+	}
+	fundTx, _, feeSats, spendSats, err := m.port.BuildFundedTxWithBasket(ctx, outputs, treeMeta.Description, treeMeta.Labels, treeSpec)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("discovery: build M=%d funding tree: %w", count, err)
+	}
+	if _, bErr := m.port.Broadcast(ctx, fundTx, feeSats, spendSats); bErr != nil {
+		return nil, nil, 0, fmt.Errorf("discovery: broadcast M=%d funding tree: %w", count, bErr)
+	}
+	var mp *transaction.MerklePath
+	var h uint32
+	if fundTx.MerklePath != nil {
+		mp = fundTx.MerklePath
+		h = mp.BlockHeight
+	}
+	return fundTx, mp, h, nil
 }
 
-func (m *CarrierTreeManager) saveStripeLocked(st *carrierTreeStripe) {
-	if m.db == nil || st == nil {
-		return
+// WarmStock pre-warms the active funding.Tree on boot so the first MintCarrier allocates in memory.
+func (m *CarrierTreeManager) WarmStock(ctx context.Context) error {
+	if m == nil || m.postage == nil || m.signer == nil {
+		return errors.New("discovery: carrier tree requires chain port and signing key")
 	}
-	if err := m.db.SetJSON(st.kvKey, st.state); err != nil {
-		log.Printf("discovery: persist carrier tree %s: %v", st.kvKey, err)
-	}
-}
-
-func retireStripeActiveLocked(st *carrierTreeStripe) {
-	if st == nil || st.state.Active == nil {
-		return
-	}
-	old := st.state.Active
-	now := time.Now().Unix()
-	filtered := make([]*FundingTreeRecord, 0, len(st.state.Retired)+1)
-	for _, r := range st.state.Retired {
-		if r == nil || r.TxID == "" || r.TxID == old.TxID {
-			continue
-		}
-		if r.CreatedAt > 0 && now-r.CreatedAt > retiredFundingTreeMaxAgeSec {
-			continue
-		}
-		filtered = append(filtered, r)
-	}
-	filtered = append(filtered, old)
-	if len(filtered) > maxRetiredFundingTrees {
-		filtered = filtered[len(filtered)-maxRetiredFundingTrees:]
-	}
-	st.state.Retired = filtered
-}
-
-func allStripeTreesLocked(st *carrierTreeStripe) []*FundingTreeRecord {
-	if st == nil {
+	cur, _, _ := m.postage.Snapshot()
+	if cur != nil && cur.Remaining() > 0 {
 		return nil
 	}
-	out := make([]*FundingTreeRecord, 0, 3+len(st.state.Retired))
-	if st.state.Active != nil {
-		out = append(out, st.state.Active)
+	pw, err := m.signer.ProtoWallet()
+	if err != nil {
+		return err
 	}
-	if st.state.Ahead != nil {
-		out = append(out, st.state.Ahead)
+	// Trigger tree adoption via SpendSlot + roll Next back to 0? No: Spend(ctx, 0) or minting on first carrier.
+	// Calling SpendSlot and rewinding is unnecessary if we check wallet readiness; let's warm by allocating
+	// only when empty? Wait: WarmStock should pre-mint without burning slot 0!
+	// Even simpler: if cur == nil, SpendSlot allocates vout 0 only when MintCarrier runs, OR let's mint & Hold!
+	fundLock, err := m.deriveLock(ctx, pw)
+	if err != nil {
+		return err
 	}
-	if st.state.Pending != nil {
-		out = append(out, st.state.Pending)
+	tx, mp, h, err := m.fundCarrierTree(ctx, fundLock, m.width)
+	if err != nil {
+		return err
 	}
-	out = append(out, st.state.Retired...)
+	beefHex, err := funding.KeepBEEF(tx, mp)
+	if err != nil {
+		return err
+	}
+	rec := funding.Tree{
+		IdentityKeyHex: m.signer.PubHex(),
+		Txid:           tx.TxID().String(),
+		RawHex:         tx.Hex(),
+		BumpHex:        funding.BumpHex(mp),
+		BeefHex:        beefHex,
+		Height:         h,
+		Sats:           1,
+		Count:          uint32(countMatchingLock(tx, *fundLock)),
+		Next:           0,
+		Funder:         "wallet",
+	}
+	return m.holdWarmTree(rec)
+}
+
+func (m *CarrierTreeManager) deriveLock(ctx context.Context, pw sdkwallet.Interface) (*script.Script, error) {
+	return bstack.DeriveCarrierFundingLock(ctx, pw, bstack.MarketCarrierParams)
+}
+
+// MintCarrier encodes MarketPayload as canonical CBOR and mints a PushDrop carrier via bstack.CarrierPostage.
+func (m *CarrierTreeManager) MintCarrier(ctx context.Context, p bstack.MarketPayload) ([]byte, string, string, error) {
+	if m == nil || m.postage == nil || m.signer == nil {
+		return nil, "", "", errors.New("discovery: carrier tree requires chain port and signing key")
+	}
+	cborBytes, err := bstack.EncodePayload(p)
+	if err != nil {
+		return nil, "", "", err
+	}
+	pw, err := m.signer.ProtoWallet()
+	if err != nil {
+		return nil, "", "", err
+	}
+	return m.postage.MintCarrier(ctx, pw, cborBytes)
+}
+
+// RetractCarrier executes the 1BSV kill-switch sweep spending (treeTxID, vout).
+func (m *CarrierTreeManager) RetractCarrier(ctx context.Context, treeTxID string, vout uint32) (string, []byte, error) {
+	if m == nil || m.postage == nil || m.signer == nil {
+		return "", nil, errors.New("discovery: carrier tree requires chain port and signing key")
+	}
+	pw, err := m.signer.ProtoWallet()
+	if err != nil {
+		return "", nil, err
+	}
+	return m.postage.RetractSlot(ctx, pw, treeTxID, vout)
+}
+
+// OnTxMined attaches a verified BUMP to any held funding.Tree matching txid.
+func (m *CarrierTreeManager) OnTxMined(txid string, height uint32, mp *transaction.MerklePath) {
+	if m != nil && m.postage != nil {
+		m.postage.OnTxMined(txid, height, mp)
+	}
+}
+
+// HandleReorg strips cached BUMPs at or above forkHeight.
+func (m *CarrierTreeManager) HandleReorg(forkHeight uint32) {
+	if m != nil && m.postage != nil {
+		m.postage.HandleReorg(forkHeight)
+	}
+}
+
+// Close drains background Ahead mints cleanly.
+func (m *CarrierTreeManager) Close() {
+	if m == nil || m.postage == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	m.postage.Close(ctx)
+}
+
+// State returns a snapshot of the active, ahead, and retired funding trees.
+func (m *CarrierTreeManager) State() FundingTreeState {
+	if m == nil || m.postage == nil {
+		return FundingTreeState{}
+	}
+	cur, held, hist := m.postage.Snapshot()
+	var out FundingTreeState
+	if cur != nil {
+		out.Active = toFundingTreeRecord(*cur)
+	}
+	if len(held) > 0 {
+		out.Ahead = toFundingTreeRecord(held[0])
+	}
+	for _, h := range hist {
+		if cur != nil && h.Txid == cur.Txid {
+			continue
+		}
+		out.Retired = append(out.Retired, toFundingTreeRecord(h))
+	}
 	return out
 }
 
-// WarmStock pre-mints Active (and Ahead) carrier funding trees on stripe 0 on boot so the first
-// MintCarrier does not stall waiting for funding-tree construction or mining.
-func (m *CarrierTreeManager) WarmStock(ctx context.Context) error {
-	if m.port == nil || m.signer == nil {
-		return errors.New("discovery: carrier tree requires chain port and signing key")
+func toFundingTreeRecord(t funding.Tree) *FundingTreeRecord {
+	vouts := make([]uint32, t.Count)
+	for i := range vouts {
+		vouts[i] = uint32(i)
 	}
-	protoWallet, err := m.signer.ProtoWallet()
-	if err != nil {
-		return fmt.Errorf("discovery: init carrier wallet: %w", err)
-	}
-	if err := m.ensureActiveTree(ctx, &m.stripes[0], protoWallet); err != nil {
-		return err
-	}
-	if err := m.ensureAheadTree(ctx, &m.stripes[0], protoWallet); err != nil {
-		log.Printf("discovery: carrier tree WarmStock ahead pre-mint failed: %v", err)
-	}
-	return nil
-}
-
-// OnTxMined asynchronously attaches a verified BUMP to any locally held Active, Ahead, or Retired
-// funding tree matching txid across all stripes, so MintCarrier never hits the network on the hot path.
-func (m *CarrierTreeManager) OnTxMined(txid string, height uint32, mp *transaction.MerklePath) {
-	if m == nil || txid == "" || mp == nil {
-		return
-	}
-	if !m.verifyMinedMerklePath(txid, height, mp) {
-		return
-	}
-	for i := range carrierTreeStripeCount {
-		st := &m.stripes[i]
-		st.mu.Lock()
-		if attachBUMPToStripeLocked(st, txid, mp) {
-			m.saveStripeLocked(st)
-		}
-		st.mu.Unlock()
-	}
-}
-
-func (m *CarrierTreeManager) verifyMinedMerklePath(txid string, height uint32, mp *transaction.MerklePath) bool {
-	if m.port == nil || m.port.Tracker() == nil {
-		return true
-	}
-	txHash, err := chainhash.NewHashFromHex(txid)
-	if err != nil {
-		return false
-	}
-	root, err := mp.ComputeRoot(txHash)
-	if err != nil || root == nil {
-		return false
-	}
-	ok, err := m.port.Tracker().IsValidRootForHeight(context.Background(), root, height)
-	return err == nil && ok
-}
-
-func attachBUMPToStripeLocked(st *carrierTreeStripe, txid string, mp *transaction.MerklePath) bool {
-	changed := false
-	for _, rec := range allStripeTreesLocked(st) {
-		if rec == nil || rec.TxID != txid {
-			continue
-		}
-		raw, err := hex.DecodeString(rec.BEEFHex)
-		if err != nil {
-			continue
-		}
-		_, tx, _, err := guard.ParseBEEF(raw, guard.DefaultBound)
-		if err != nil || tx == nil {
-			continue
-		}
-		tx.MerklePath = mp
-		upgraded, err := tx.AtomicBEEF(false)
-		if err != nil {
-			continue
-		}
-		rec.BEEFHex = hex.EncodeToString(upgraded)
-		rec.Mined = true
-		changed = true
-	}
-	return changed
-}
-
-// HandleReorg strips any cached BUMP at block height >= forkHeight from Active, Ahead, and Retired
-// funding trees across all stripes so orphaned proofs are never re-emitted on subsequent carriers.
-func (m *CarrierTreeManager) HandleReorg(forkHeight uint32) {
-	if m == nil || forkHeight == 0 {
-		return
-	}
-	for i := range carrierTreeStripeCount {
-		st := &m.stripes[i]
-		st.mu.Lock()
-		changed := false
-		for _, rec := range allStripeTreesLocked(st) {
-			if rec == nil || rec.BEEFHex == "" {
-				continue
-			}
-			raw, err := hex.DecodeString(rec.BEEFHex)
-			if err != nil {
-				continue
-			}
-			_, tx, _, err := guard.ParseBEEF(raw, guard.DefaultBound)
-			if err != nil || tx == nil || tx.MerklePath == nil {
-				continue
-			}
-			if tx.MerklePath.BlockHeight >= forkHeight {
-				tx.MerklePath = nil
-				if downgraded, dErr := tx.AtomicBEEF(false); dErr == nil {
-					rec.BEEFHex = hex.EncodeToString(downgraded)
-				}
-				rec.Mined = false
-				changed = true
+	beefHex := t.BeefHex
+	if beefHex == "" && t.RawHex != "" {
+		if tx, err := funding.Rebuild(t.RawHex, t.BumpHex, ""); err == nil && tx != nil {
+			if b, bErr := tx.AtomicBEEF(false); bErr == nil {
+				beefHex = hex.EncodeToString(b)
 			}
 		}
-		if changed {
-			m.saveStripeLocked(st)
-		}
-		st.mu.Unlock()
+	}
+	return &FundingTreeRecord{
+		TxID:      t.Txid,
+		BEEFHex:   beefHex,
+		Vouts:     vouts,
+		NextIndex: int(t.Next),
+		Mined:     t.BumpHex != "",
 	}
 }
 
-// CarrierTree returns (lazily initializing) the Service's persistent 4x64 funding tree manager.
+func countMatchingLock(tx *transaction.Transaction, lock []byte) int {
+	n := 0
+	for _, o := range tx.Outputs {
+		if o != nil && o.LockingScript != nil && string(*o.LockingScript) == string(lock) {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *CarrierTreeManager) holdWarmTree(rec funding.Tree) error {
+	return m.postage.HoldTree(rec)
+}
+
+// CarrierTree returns (lazily initializing) the Service's persistent CarrierTreeManager.
 func (s *Service) CarrierTree(signer *nwallet.MarketSigner) *CarrierTreeManager {
 	if signer == nil {
 		signer = s.signer
@@ -296,11 +314,4 @@ func (s *Service) CarrierTree(signer *nwallet.MarketSigner) *CarrierTreeManager 
 		s.carrierTree = NewCarrierTreeManager(port, db, signer)
 	}
 	return s.carrierTree
-}
-
-// State returns a snapshot of stripe 0's active & ahead funding trees (for diagnostics & tests).
-func (m *CarrierTreeManager) State() FundingTreeState {
-	m.stripes[0].mu.Lock()
-	defer m.stripes[0].mu.Unlock()
-	return m.stripes[0].state
 }

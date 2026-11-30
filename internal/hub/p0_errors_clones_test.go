@@ -296,7 +296,7 @@ func TestHubStoreWriteErrorsSurfaceInsteadOfSilentDiscard(t *testing.T) {
 	}
 	_ = node5.oeStore.Close()
 	h, _ := chainhash.NewHashFromHex("0000000000000000000000000000000000000000000000000000000000000001")
-	if err := node5.recordModuleOutput(ctx, moduleOutputRecord{topic: "tm_finger", txid: h, vout: 0, rawBEEF: []byte{0x01}}); err == nil {
+	if _, err := node5.recordModuleOutput(ctx, moduleOutputRecord{topic: "tm_finger", txid: h, vout: 0, rawBEEF: []byte{0x01}}); err == nil {
 		_ = node5.Close()
 		t.Fatal("expected recordModuleOutput to return error when oeStore is closed")
 	}

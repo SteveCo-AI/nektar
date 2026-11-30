@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/lightwebinc/bcommon/headers"
+	obheaders "github.com/lightwebinc/overlay-bridge/headers"
 	obchainclient "github.com/lightwebinc/overlay-bridge/headers/chainclient"
 )
 
@@ -33,12 +34,12 @@ type SovereignHeaderJSON struct {
 	Nonce      uint32 `json:"nonce,omitempty"`
 	RawHex     string `json:"rawHex,omitempty"`
 	Source     string `json:"source,omitempty"`
+	Known      bool   `json:"known"`
 }
 
-// HeaderStoreHandler returns an http.Handler serving /v1/tip, /v1/root/{height}, and
-// /v1/header/{heightOrHash} from this Port's verified WitnessedTracker (or memory testchain).
-// A Spine Hub (or overlay-bridge) mounts this handler so sibling Leaf Hubs anchor off ONE
-// PoW-verified header store instead of hammering public WoC endpoints (1BSV Paper 008 §4).
+// HeaderStoreHandler returns an http.Handler serving both native LightBSV header routes
+// (/v1/tip, /v1/root/{height}, /v1/header/{heightOrHash}) and the Chaintracks v2 read surface
+// (/chaintracks/v2/height, /chaintracks/v2/header/height/{height}) matching overlay-bridge/headers.API.
 func (p *Port) HeaderStoreHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/tip", func(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +48,7 @@ func (p *Port) HeaderStoreHandler() http.Handler {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		out := SovereignHeaderJSON{Height: h, Source: "sovereign"}
+		out := SovereignHeaderJSON{Height: h, Source: "sovereign", Known: true}
 		if p.witnessed != nil {
 			if hdr, hErr := p.witnessed.HeaderAt(r.Context(), h); hErr == nil && hdr != nil {
 				out.Hash = hdr.Hash.String()
@@ -61,6 +62,36 @@ func (p *Port) HeaderStoreHandler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("GET "+obheaders.DefaultChaintracksPrefix+"/height", func(w http.ResponseWriter, r *http.Request) {
+		h, err := p.Height(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"height": h})
+	})
+	mux.HandleFunc("GET "+obheaders.DefaultChaintracksPrefix+"/header/height/{height}", func(w http.ResponseWriter, r *http.Request) {
+		h64, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("height")), 10, 32)
+		if err != nil {
+			http.Error(w, "invalid height", http.StatusBadRequest)
+			return
+		}
+		out, code, hErr := p.resolveSovereignHeader(r.Context(), uint32(h64))
+		if hErr != nil || out.Hash == "" || out.MerkleRoot == "" {
+			if code == 0 || code == http.StatusOK {
+				code = http.StatusNotFound
+			}
+			w.WriteHeader(code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"height":     out.Height,
+			"hash":       out.Hash,
+			"merkleRoot": out.MerkleRoot,
+		})
 	})
 	mux.HandleFunc("GET /v1/root/{height}", func(w http.ResponseWriter, r *http.Request) {
 		h64, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("height")), 10, 32)
@@ -131,7 +162,7 @@ func (p *Port) resolveSovereignHeader(ctx context.Context, height uint32) (Sover
 		if height > tip {
 			return SovereignHeaderJSON{}, http.StatusNotFound, errors.New("height above tip")
 		}
-		return SovereignHeaderJSON{Height: height, Source: "memory"}, http.StatusOK, nil
+		return SovereignHeaderJSON{Height: height, Source: "memory", Known: true}, http.StatusOK, nil
 	}
 	return SovereignHeaderJSON{}, http.StatusServiceUnavailable, errors.New("no header store attached")
 }
@@ -147,6 +178,7 @@ func sovereignJSONFromHeader(hdr *headers.Header, raw []byte) SovereignHeaderJSO
 		Bits:       hdr.Bits,
 		Nonce:      hdr.Nonce,
 		Source:     "anchor",
+		Known:      true,
 	}
 	if len(raw) == 80 {
 		out.RawHex = hex.EncodeToString(raw)

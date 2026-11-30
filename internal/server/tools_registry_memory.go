@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/lattice"
 	"github.com/kryptokrates/nektar/internal/market"
@@ -533,13 +534,9 @@ func (tb *Toolbox) ExecAuthorize(ctx context.Context, in AuthorizeToolInput) (ma
 		return nil, err
 	}
 	rcp := policy.MakeReceipt(in.Principal, in.Action, in.Resource, pc, dec.Allow)
-	if tb.mem.Chain() != nil {
-		if pub, pErr := tb.mem.Chain().SigningPubKey(ctx); pErr == nil && pub != nil {
-			if sErr := policy.SignDecisionReceipt(hex.EncodeToString(pub.Compressed()), func(digest []byte) ([]byte, error) {
-				return tb.mem.Chain().SignDigest(ctx, digest)
-			}, &rcp); sErr != nil {
-				return nil, fmt.Errorf("authorize: sign decision receipt: %w", sErr)
-			}
+	if tb.mem.Chain() != nil && tb.mem.Chain().WalletInterface() != nil {
+		if sErr := policy.SignDecisionReceipt(ctx, tb.mem.Chain().WalletInterface(), "nektar", &rcp); sErr != nil {
+			return nil, fmt.Errorf("authorize: sign decision receipt: %w", sErr)
 		}
 	}
 	return map[string]any{"decision": dec, "receipt": rcp}, nil
@@ -706,15 +703,22 @@ func (tb *Toolbox) recordRecallXRay(
 }
 
 type BorgGroupInput struct {
-	Op        string            `json:"op"`
-	GroupID   string            `json:"groupId"`
-	Name      string            `json:"name,omitempty"`
-	PubHex    string            `json:"pubHex,omitempty"`
-	Role      string            `json:"role,omitempty"`
-	Principal *policy.Principal `json:"principal,omitempty"`
+	Op                  string            `json:"op"`
+	GroupID             string            `json:"groupId"`
+	Name                string            `json:"name,omitempty"`
+	PubHex              string            `json:"pubHex,omitempty"`
+	Role                string            `json:"role,omitempty"`
+	Hall                string            `json:"hall,omitempty"`
+	OrgPubHex           string            `json:"orgPubHex,omitempty"`
+	Hosts               []string          `json:"hosts,omitempty"`
+	Epoch               int64             `json:"epoch,omitempty"`
+	RecipientEpochKeyHex string           `json:"recipientEpochKeyHex,omitempty"`
+	BsecretRecordCBORHex string           `json:"bsecretRecordCborHex,omitempty"`
+	Principal           *policy.Principal `json:"principal,omitempty"`
 }
 
-// ExecBorgGroupCtx enforces operator authentication before mutating or inspecting Borg groups.
+// ExecBorgGroupCtx enforces operator authentication before mutating, binding on-chain Borg halls,
+// or exchanging `bsecret` `ses\x01` epoch records across team nodes.
 func (tb *Toolbox) ExecBorgGroupCtx(ctx context.Context, in BorgGroupInput) (any, error) {
 	cc := CallerContextFor(ctx, policy.Principal{})
 	if !cc.IsOperator {
@@ -729,6 +733,82 @@ func (tb *Toolbox) ExecBorgGroupCtx(ctx context.Context, in BorgGroupInput) (any
 		princ = *in.Principal
 	}
 	switch in.Op {
+	case "bindHall":
+		hall := strings.TrimSpace(in.Hall)
+		if hall == "" {
+			hall = bstack.NormalizeBorgHall("nektar")
+		}
+		orgPub := strings.TrimSpace(in.OrgPubHex)
+		if orgPub == "" && tb.mem.Chain() != nil {
+			orgPub = tb.mem.Chain().IdentityPubHex()
+		}
+		hosts := append([]string(nil), in.Hosts...)
+		if len(hosts) == 0 && tb.disc != nil {
+			hosts = tb.disc.ActiveHosts()
+		}
+		if tb.mem.Chain() == nil || tb.mem.Chain().Tracker() == nil || tb.mem.Chain().WalletInterface() == nil {
+			return nil, errors.New("borgGroup bindHall requires active chain tracker and BRC-100 wallet")
+		}
+		if _, err := tb.mem.Groups().BindBorgHall(in.GroupID, bstack.BorgHallBinding{
+			Hall:       hall,
+			OrgPubHex:  orgPub,
+			Hosts:      hosts,
+			Headers:    tb.mem.Chain().Tracker(),
+			Wallet:     tb.mem.Chain().WalletInterface(),
+			HTTPClient: tb.httpClient,
+		}); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "groupId": in.GroupID, "hall": hall, "orgPubHex": orgPub, "hosts": hosts}, nil
+	case "exportEpoch":
+		if tb.mem.Chain() == nil || tb.mem.Chain().WalletInterface() == nil {
+			return nil, errors.New("borgGroup exportEpoch requires active BRC-100 wallet")
+		}
+		_, orgBytes, err := core.ParseStrictCompressedPubKey(tb.mem.Chain().IdentityPubHex())
+		if err != nil {
+			return nil, err
+		}
+		var recipKey [32]byte
+		if hx := strings.TrimSpace(in.RecipientEpochKeyHex); hx != "" {
+			raw, dErr := hex.DecodeString(hx)
+			if dErr != nil || len(raw) != 32 {
+				return nil, errors.New("recipientEpochKeyHex must be 64 hex chars (32 bytes)")
+			}
+			copy(recipKey[:], raw)
+		}
+		rec, err := tb.mem.Groups().ExportEpochBsecret(ctx, tb.mem.Chain().WalletInterface(), orgBytes, in.GroupID, in.Epoch, recipKey)
+		if err != nil {
+			return nil, err
+		}
+		enc, err := rec.Encode()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"groupId": in.GroupID, "epoch": rec.Epoch, "bsecretRecordCborHex": hex.EncodeToString(enc)}, nil
+	case "importEpoch":
+		rawRec, err := hex.DecodeString(strings.TrimSpace(in.BsecretRecordCBORHex))
+		if err != nil || len(rawRec) == 0 {
+			return nil, errors.New("bsecretRecordCborHex is required for importEpoch")
+		}
+		rec, err := bstack.DecodeBsecretRecord(rawRec)
+		if err != nil {
+			return nil, err
+		}
+		rawKey, err := hex.DecodeString(strings.TrimSpace(in.RecipientEpochKeyHex))
+		if err != nil || len(rawKey) != 32 {
+			return nil, errors.New("recipientEpochKeyHex (32-byte hex) is required for importEpoch")
+		}
+		var memberEpochKey [32]byte
+		copy(memberEpochKey[:], rawKey)
+		memberPub := strings.TrimSpace(in.PubHex)
+		if memberPub == "" && tb.mem.Chain() != nil {
+			memberPub = tb.mem.Chain().IdentityPubHex()
+		}
+		if err := tb.mem.Groups().ImportEpochBsecret(in.GroupID, in.Name, memberPub, in.Role, rec, memberEpochKey); err != nil {
+			return nil, err
+		}
+		g, _ := tb.mem.Groups().GetGroup(in.GroupID)
+		return g, nil
 	case "create":
 		owner := in.PubHex
 		if owner == "" {
@@ -809,7 +889,16 @@ func (tb *Toolbox) ExecProvisionClearance(ctx context.Context, in ProvisionClear
 		"manifest": man,
 	}
 	if recPub := strings.TrimSpace(in.RecipientPubHex); recPub != "" {
-		sealed, sErr := lattice.SealClearanceForRecipient(recPub, clr)
+		if tb.mem == nil || tb.mem.Chain() == nil || tb.mem.Chain().WalletInterface() == nil {
+			return nil, errors.New("BRC-100 wallet required to seal clearance envelope")
+		}
+		sealed, sErr := lattice.SealClearanceForRecipient(
+			ctx,
+			tb.mem.Chain().WalletInterface(),
+			tb.mem.Chain().IdentityPubHex(),
+			recPub,
+			clr,
+		)
 		if sErr != nil {
 			return nil, sErr
 		}

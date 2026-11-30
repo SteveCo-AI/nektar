@@ -3,21 +3,23 @@ package backup
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/xml"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/lightwebinc/bcommon/chirp"
+
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 )
 
@@ -26,6 +28,7 @@ type ObjectInfo struct {
 	Key          string    `json:"key"`
 	Size         int64     `json:"size"`
 	LastModified time.Time `json:"lastModified"`
+	RootHex      string    `json:"rootHex,omitempty"`
 }
 
 // Sink is the storage backend interface for encrypted Nektar backup archives (.nktbak).
@@ -165,7 +168,6 @@ func (s *LocalDirSink) List(_ context.Context) ([]ObjectInfo, error) {
 			LastModified: fi.ModTime().UTC(),
 		})
 	}
-	// Sort newest-first by archive filename (timestamp-prefixed), then ModTime.
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Key != out[j].Key {
 			return out[i].Key > out[j].Key
@@ -192,41 +194,31 @@ func (s *LocalDirSink) Prune(ctx context.Context, keep int) (int, error) {
 	return deleted, nil
 }
 
-// S3Config configures the lightweight pure-Go stdlib AWS SigV4 S3/R2/B2/MinIO Sink (zero extra deps).
-type S3Config struct {
-	Endpoint   string // e.g. https://s3.us-east-1.amazonaws.com or https://<account>.r2.cloudflarestorage.com
-	Bucket     string
-	Region     string // default "auto" or "us-east-1"
-	Prefix     string // optional key prefix (e.g. "nektar-backups/")
-	AccessKey  string
-	SecretKey  string
+// BstoreSinkConfig configures content-addressed remote/local backup storage over LightBSV `bstore` + `bcommon/chirp`.
+type BstoreSinkConfig struct {
+	HubURL     string             // LightBSV Hub URL serving /v1/bstore/object/{sha256}
+	Store      bstack.ObjectStore // optional in-process ObjectStore (when HubURL is empty)
+	IndexPath  string             // local JSON index tracking archive key -> CHIRP root hash & metadata
 	HTTPClient *http.Client
 	Now        func() time.Time
 }
 
-// S3Sink implements Sink over any S3-compatible object store using stdlib AWS Signature Version 4.
-type S3Sink struct {
-	cfg S3Config
-	hc  *http.Client
-	now func() time.Time
+// BstoreSink stores encrypted `.nktbak` archives as verified `bcommon/chirp` (BRC-167) content-addressed closures
+// on LightBSV `bstore` without any AWS S3 SigV4 or XML dependencies.
+type BstoreSink struct {
+	mu      sync.Mutex
+	cfg     BstoreSinkConfig
+	hc      *http.Client
+	now     func() time.Time
+	entries map[string]ObjectInfo
 }
 
-// NewS3Sink constructs a path-style AWS SigV4 S3/R2/B2/MinIO Sink.
-func NewS3Sink(cfg S3Config, network string) (*S3Sink, error) {
-	cfg.Endpoint = strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
-	cfg.Bucket = strings.TrimSpace(cfg.Bucket)
-	cfg.Region = strings.TrimSpace(cfg.Region)
-	cfg.Prefix = strings.Trim(strings.TrimSpace(cfg.Prefix), "/")
-	cfg.AccessKey = strings.TrimSpace(cfg.AccessKey)
-	cfg.SecretKey = strings.TrimSpace(cfg.SecretKey)
-	if cfg.Bucket == "" || cfg.AccessKey == "" || cfg.SecretKey == "" {
-		return nil, errors.New("backup: S3 sink requires bucket, access key, and secret key")
-	}
-	if cfg.Region == "" {
-		cfg.Region = "us-east-1"
-	}
-	if cfg.Endpoint == "" {
-		cfg.Endpoint = fmt.Sprintf("https://s3.%s.amazonaws.com", cfg.Region)
+// NewBstoreSink constructs a LightBSV `bstore` + CHIRP backup Sink.
+func NewBstoreSink(cfg BstoreSinkConfig, network string) (*BstoreSink, error) {
+	cfg.HubURL = strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/")
+	cfg.IndexPath = strings.TrimSpace(cfg.IndexPath)
+	if cfg.HubURL == "" && cfg.Store == nil {
+		return nil, errors.New("backup: bstore sink requires HubURL or ObjectStore")
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
@@ -236,235 +228,57 @@ func NewS3Sink(cfg S3Config, network string) (*S3Sink, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	return &S3Sink{cfg: cfg, hc: hc, now: nowFn}, nil
-}
-
-func (s *S3Sink) Name() string {
-	if s.cfg.Prefix != "" {
-		return fmt.Sprintf("s3://%s/%s", s.cfg.Bucket, s.cfg.Prefix)
+	s := &BstoreSink{
+		cfg:     cfg,
+		hc:      hc,
+		now:     nowFn,
+		entries: make(map[string]ObjectInfo),
 	}
-	return fmt.Sprintf("s3://%s", s.cfg.Bucket)
-}
-
-func (s *S3Sink) fullKey(key string) string {
-	k := strings.TrimLeft(strings.TrimSpace(key), "/")
-	if s.cfg.Prefix != "" && !strings.HasPrefix(k, s.cfg.Prefix+"/") {
-		return s.cfg.Prefix + "/" + k
-	}
-	return k
-}
-
-func (s *S3Sink) objectURL(fullKey string) string {
-	return s.cfg.Endpoint + "/" + url.PathEscape(s.cfg.Bucket) + "/" + encodeS3Path(fullKey)
-}
-
-func encodeS3Path(p string) string {
-	parts := strings.Split(p, "/")
-	for i, part := range parts {
-		parts[i] = awsURIEncode(part)
-	}
-	return strings.Join(parts, "/")
-}
-
-func awsURIEncode(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
-			b.WriteByte(c)
-		} else {
-			fmt.Fprintf(&b, "%%%02X", c)
+	if cfg.IndexPath != "" {
+		if raw, err := os.ReadFile(cfg.IndexPath); err == nil {
+			var list []ObjectInfo
+			if json.Unmarshal(raw, &list) == nil {
+				for _, it := range list {
+					if it.Key != "" && it.RootHex != "" {
+						s.entries[it.Key] = it
+					}
+				}
+			}
 		}
 	}
-	return b.String()
+	return s, nil
 }
 
-func (s *S3Sink) signAndDo(ctx context.Context, method, rawURL string, body []byte, contentType string) (*http.Response, error) {
-	var r io.Reader
-	if len(body) > 0 {
-		r = bytes.NewReader(body)
+func (s *BstoreSink) Name() string {
+	if s.cfg.HubURL != "" {
+		return "bstore:" + s.cfg.HubURL
 	}
-	return s.signAndDoStream(ctx, method, rawURL, r, int64(len(body)), sha256Hex(body), contentType)
+	return "bstore:local"
 }
 
-func (s *S3Sink) signAndDoStream(ctx context.Context, method, rawURL string, bodyReader io.Reader, contentLen int64, payloadHash, contentType string) (*http.Response, error) {
-	u, err := url.Parse(rawURL)
+func (s *BstoreSink) persistIndexLocked() error {
+	if s.cfg.IndexPath == "" {
+		return nil
+	}
+	list := s.sortedEntriesLocked()
+	raw, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
-		return nil, err
+		return err
 	}
-	now := s.now().UTC()
-	amzDate := now.Format("20060102T150405Z")
-	dateStamp := now.Format("20060102")
-
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
-	if err != nil {
-		return nil, err
+	if err := os.MkdirAll(filepath.Dir(s.cfg.IndexPath), 0o700); err != nil {
+		return err
 	}
-	req.ContentLength = contentLen
-	req.Host = u.Host
-	req.Header.Set("Host", u.Host)
-	req.Header.Set("X-Amz-Date", amzDate)
-	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
+	tmp := s.cfg.IndexPath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
 	}
-
-	canonicalURI := u.EscapedPath()
-	if canonicalURI == "" {
-		canonicalURI = "/"
-	}
-	canonicalQuery := canonicalizeS3Query(u.Query())
-	canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", u.Host, payloadHash, amzDate)
-	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
-	canonicalReq := strings.Join([]string{
-		method,
-		canonicalURI,
-		canonicalQuery,
-		canonicalHeaders,
-		signedHeaders,
-		payloadHash,
-	}, "\n")
-
-	scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, s.cfg.Region)
-	stringToSign := strings.Join([]string{
-		"AWS4-HMAC-SHA256",
-		amzDate,
-		scope,
-		sha256Hex([]byte(canonicalReq)),
-	}, "\n")
-
-	kDate := hmacSHA256([]byte("AWS4"+s.cfg.SecretKey), dateStamp)
-	kRegion := hmacSHA256(kDate, s.cfg.Region)
-	kService := hmacSHA256(kRegion, "s3")
-	kSigning := hmacSHA256(kService, "aws4_request")
-	sig := hex.EncodeToString(hmacSHA256(kSigning, stringToSign))
-
-	auth := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		s.cfg.AccessKey, scope, signedHeaders, sig)
-	req.Header.Set("Authorization", auth)
-
-	return s.hc.Do(req)
+	return os.Rename(tmp, s.cfg.IndexPath)
 }
 
-func canonicalizeS3Query(q url.Values) string {
-	if len(q) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(q))
-	for k := range q {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var pairs []string
-	for _, k := range keys {
-		vals := append([]string(nil), q[k]...)
-		sort.Strings(vals)
-		for _, v := range vals {
-			pairs = append(pairs, awsURIEncode(k)+"="+awsURIEncode(v))
-		}
-	}
-	return strings.Join(pairs, "&")
-}
-
-func hmacSHA256(key []byte, data string) []byte {
-	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write([]byte(data))
-	return mac.Sum(nil)
-}
-
-func sha256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-func (s *S3Sink) Put(ctx context.Context, key string, data []byte) (string, error) {
-	fk := s.fullKey(key)
-	resp, err := s.signAndDo(ctx, http.MethodPut, s.objectURL(fk), data, "application/octet-stream")
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("backup: S3 PUT HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	return fmt.Sprintf("s3://%s/%s", s.cfg.Bucket, fk), nil
-}
-
-// PutFile streams srcPath directly to S3 via AWS SigV4 using the precomputed SHA-256 hex digest (zero full-file RAM buffer).
-func (s *S3Sink) PutFile(ctx context.Context, key, srcPath string, sizeBytes int64, shaHex string) (string, error) {
-	f, err := os.Open(srcPath)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	fk := s.fullKey(key)
-	resp, err := s.signAndDoStream(ctx, http.MethodPut, s.objectURL(fk), f, sizeBytes, strings.ToLower(strings.TrimSpace(shaHex)), "application/octet-stream")
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return "", fmt.Errorf("backup: S3 PUT HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	return fmt.Sprintf("s3://%s/%s", s.cfg.Bucket, fk), nil
-}
-
-func (s *S3Sink) Get(ctx context.Context, key string) ([]byte, error) {
-	fk := s.fullKey(key)
-	resp, err := s.signAndDo(ctx, http.MethodGet, s.objectURL(fk), nil, "")
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("backup: S3 GET HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	return io.ReadAll(resp.Body)
-}
-
-type listBucketResultXML struct {
-	Contents []struct {
-		Key          string `xml:"Key"`
-		Size         int64  `xml:"Size"`
-		LastModified string `xml:"LastModified"`
-	} `xml:"Contents"`
-}
-
-func (s *S3Sink) List(ctx context.Context) ([]ObjectInfo, error) {
-	u := s.cfg.Endpoint + "/" + url.PathEscape(s.cfg.Bucket) + "?list-type=2"
-	if s.cfg.Prefix != "" {
-		u += "&prefix=" + awsURIEncode(s.cfg.Prefix+"/")
-	}
-	resp, err := s.signAndDo(ctx, http.MethodGet, u, nil, "")
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("backup: S3 LIST HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	var parsed listBucketResultXML
-	if err := xml.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("backup: parse S3 list XML: %w", err)
-	}
-	var out []ObjectInfo
-	for _, c := range parsed.Contents {
-		if !strings.HasSuffix(c.Key, ".nktbak") {
-			continue
-		}
-		lm, _ := time.Parse(time.RFC3339, c.LastModified)
-		out = append(out, ObjectInfo{
-			Key:          c.Key,
-			Size:         c.Size,
-			LastModified: lm.UTC(),
-		})
+func (s *BstoreSink) sortedEntriesLocked() []ObjectInfo {
+	out := make([]ObjectInfo, 0, len(s.entries))
+	for _, it := range s.entries {
+		out = append(out, it)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Key != out[j].Key {
@@ -472,42 +286,186 @@ func (s *S3Sink) List(ctx context.Context) ([]ObjectInfo, error) {
 		}
 		return out[i].LastModified.After(out[j].LastModified)
 	})
+	return out
+}
+
+func (s *BstoreSink) putChunk(ctx context.Context, hash [32]byte, data []byte) error {
+	if s.cfg.Store != nil {
+		return s.cfg.Store.PutObject(hash, data)
+	}
+	hx := hex.EncodeToString(hash[:])
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.cfg.HubURL+"/v1/bstore/object/"+hx, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := s.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("backup: bstore PUT %s HTTP %d: %s", hx, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}
+
+func (s *BstoreSink) getChunk(ctx context.Context, hash [32]byte) ([]byte, error) {
+	if s.cfg.Store != nil {
+		return s.cfg.Store.GetObject(hash)
+	}
+	hx := hex.EncodeToString(hash[:])
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.HubURL+"/v1/bstore/object/"+hx, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, chirp.ErrMissing
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("backup: bstore GET %s HTTP %d: %s", hx, resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, bstack.MaxChirpObjectBytes+1024))
+}
+
+// Put builds a verified `bcommon/chirp` DAG closure, uploads every blob, branch, and root object to `bstore`,
+// and records the archive's root hash in the sink index.
+func (s *BstoreSink) Put(ctx context.Context, key string, data []byte) (string, error) {
+	base := filepath.Base(strings.TrimSpace(key))
+	if base == "" || base == "." || base == ".." {
+		return "", errors.New("backup: invalid backup key")
+	}
+	built, err := chirp.Build(data, nil)
+	if err != nil {
+		return "", fmt.Errorf("backup: chirp build: %w", err)
+	}
+	for _, blob := range built.Blobs {
+		if err := s.putChunk(ctx, sha256.Sum256(blob), blob); err != nil {
+			return "", err
+		}
+	}
+	for _, br := range built.Branches {
+		if err := s.putChunk(ctx, sha256.Sum256(br), br); err != nil {
+			return "", err
+		}
+	}
+	if err := s.putChunk(ctx, built.RootHash, built.Root); err != nil {
+		return "", err
+	}
+	rootHex := hex.EncodeToString(built.RootHash[:])
+	s.mu.Lock()
+	s.entries[base] = ObjectInfo{
+		Key:          base,
+		Size:         int64(len(data)),
+		LastModified: s.now().UTC(),
+		RootHex:      rootHex,
+	}
+	pErr := s.persistIndexLocked()
+	s.mu.Unlock()
+	if pErr != nil {
+		return "", pErr
+	}
+	return chirp.URL(built.RootHash), nil
+}
+
+// PutFile reads srcPath and uploads its CHIRP closure to `bstore`.
+func (s *BstoreSink) PutFile(ctx context.Context, key, srcPath string) (string, error) {
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		return "", err
+	}
+	return s.Put(ctx, key, raw)
+}
+
+// Get verifies and reassembles the CHIRP closure for `key` from `bstore` via `bcommon/chirp.Verify`.
+func (s *BstoreSink) Get(ctx context.Context, key string) ([]byte, error) {
+	base := filepath.Base(strings.TrimSpace(key))
+	s.mu.Lock()
+	ent, ok := s.entries[base]
+	s.mu.Unlock()
+	if !ok || ent.RootHex == "" {
+		return nil, os.ErrNotExist
+	}
+	rootBytes, err := hex.DecodeString(ent.RootHex)
+	if err != nil || len(rootBytes) != 32 {
+		return nil, errors.New("backup: corrupt bstore root hex")
+	}
+	var root [32]byte
+	copy(root[:], rootBytes)
+	maxLen := uint64(max(ent.Size+1024, int64(bstack.MaxChirpTotalBytes)))
+	held := make(map[[32]byte][]byte)
+	closure, err := chirp.Verify(root, func(h [32]byte) ([]byte, error) {
+		b, gErr := s.getChunk(ctx, h)
+		if gErr != nil {
+			return nil, gErr
+		}
+		held[h] = b
+		return b, nil
+	}, chirp.Limits{
+		MaxReferences: 4096,
+		MaxLength:     maxLen,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("backup: chirp verify: %w", err)
+	}
+	out := make([]byte, 0, ent.Size)
+	for _, blobRef := range closure.Blobs {
+		b, ok := held[blobRef.Hash]
+		if !ok {
+			return nil, errors.New("backup: missing verified blob in chirp closure")
+		}
+		out = append(out, b...)
+	}
 	return out, nil
 }
 
-func (s *S3Sink) Prune(ctx context.Context, keep int) (int, error) {
+func (s *BstoreSink) List(_ context.Context) ([]ObjectInfo, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sortedEntriesLocked(), nil
+}
+
+func (s *BstoreSink) Prune(_ context.Context, keep int) (int, error) {
 	if keep <= 0 {
 		return 0, nil
 	}
-	objs, err := s.List(ctx)
-	if err != nil || len(objs) <= keep {
-		return 0, err
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sorted := s.sortedEntriesLocked()
+	if len(sorted) <= keep {
+		return 0, nil
 	}
 	deleted := 0
-	for _, obj := range objs[keep:] {
-		resp, dErr := s.signAndDo(ctx, http.MethodDelete, s.objectURL(obj.Key), nil, "")
-		if dErr != nil {
-			continue
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			deleted++
-		}
+	for _, old := range sorted[keep:] {
+		delete(s.entries, old.Key)
+		deleted++
+	}
+	if err := s.persistIndexLocked(); err != nil {
+		return deleted, err
 	}
 	return deleted, nil
 }
 
-// NewSinkFromEnv resolves the configured backup Sink from NEKTAR_BACKUP_S3_BUCKET or NEKTAR_BACKUP_DIR.
+// NewSinkFromEnv resolves the configured backup Sink from NEKTAR_BACKUP_BSTORE_URL or NEKTAR_BACKUP_DIR.
 // Returns (nil, nil) if neither backup target is configured.
 func NewSinkFromEnv(network string) (Sink, error) {
-	if bucket := strings.TrimSpace(os.Getenv("NEKTAR_BACKUP_S3_BUCKET")); bucket != "" {
-		return NewS3Sink(S3Config{
-			Endpoint:  os.Getenv("NEKTAR_BACKUP_S3_ENDPOINT"),
-			Bucket:    bucket,
-			Region:    os.Getenv("NEKTAR_BACKUP_S3_REGION"),
-			Prefix:    os.Getenv("NEKTAR_BACKUP_S3_PREFIX"),
-			AccessKey: os.Getenv("NEKTAR_BACKUP_S3_ACCESS_KEY"),
-			SecretKey: os.Getenv("NEKTAR_BACKUP_S3_SECRET_KEY"),
+	if hubURL := strings.TrimSpace(os.Getenv("NEKTAR_BACKUP_BSTORE_URL")); hubURL != "" {
+		idxPath := strings.TrimSpace(os.Getenv("NEKTAR_BACKUP_INDEX_PATH"))
+		if idxPath == "" {
+			if dataDir := strings.TrimSpace(os.Getenv("NEKTAR_DATA_DIR")); dataDir != "" {
+				idxPath = filepath.Join(dataDir, "backups-bstore-index.json")
+			}
+		}
+		return NewBstoreSink(BstoreSinkConfig{
+			HubURL:    hubURL,
+			IndexPath: idxPath,
 		}, network)
 	}
 	if dir := strings.TrimSpace(os.Getenv("NEKTAR_BACKUP_DIR")); dir != "" {

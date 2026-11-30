@@ -1,13 +1,18 @@
 package policy
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
 	"time"
 
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	cedar "github.com/cedar-policy/cedar-go"
+	"github.com/lightwebinc/bcommon/authz"
 
 	"github.com/kryptokrates/nektar/internal/core"
 )
@@ -143,18 +148,19 @@ type Decision struct {
 }
 
 type DecisionReceipt struct {
-	Request       string `json:"request"`
-	PrincipalType string `json:"principalType,omitempty"`
-	PrincipalID   string `json:"principalId,omitempty"`
-	Action        string `json:"action,omitempty"`
-	ResourceType  string `json:"resourceType,omitempty"`
-	ResourceShard string `json:"resourceShard,omitempty"`
-	ResourceID    string `json:"resourceId,omitempty"`
-	PolicySetHash string `json:"policySetHash"`
-	Decision      string `json:"decision"` // Allow | Deny
-	Time          int64  `json:"time"`
-	IssuerPub     string `json:"issuerPub,omitempty"`
-	Signature     string `json:"signature,omitempty"`
+	Request        string `json:"request"`
+	PrincipalType  string `json:"principalType,omitempty"`
+	PrincipalID    string `json:"principalId,omitempty"`
+	Action         string `json:"action,omitempty"`
+	ResourceType   string `json:"resourceType,omitempty"`
+	ResourceShard  string `json:"resourceShard,omitempty"`
+	ResourceID     string `json:"resourceId,omitempty"`
+	PolicySetHash  string `json:"policySetHash"`
+	Decision       string `json:"decision"` // Allow | Deny
+	Time           int64  `json:"time"`
+	IssuerPub      string `json:"issuerPub,omitempty"`
+	Signature      string `json:"signature,omitempty"`
+	AuthzRecordHex string `json:"authzRecordHex,omitempty"` // canonical LightBSV bcommon/authz `azr\x01` CBOR
 }
 
 // Canonicalize parses and canonically formats a Cedar policy document using native cedar-go
@@ -343,38 +349,101 @@ func DecisionReceiptDigest(dr DecisionReceipt) []byte {
 	))
 }
 
-// SignDecisionReceipt signs dr using issuerPubHex and a digest signer callback (preserving BRC-43 key custody).
-func SignDecisionReceipt(issuerPubHex string, signDigest func(digest []byte) ([]byte, error), dr *DecisionReceipt) error {
-	if issuerPubHex == "" || signDigest == nil || dr == nil {
-		return errors.New("policy: missing issuerPub, signer, or decision receipt")
+// SignDecisionReceipt encodes and signs a canonical LightBSV `bcommon/authz.Signed` (`azr\x01`)
+// decision receipt via BRC-100 `sdkwallet.Interface` (`[1, "authz decision"]` key `"receipt"`),
+// binding the exact structured Cedar DecisionReceiptDigest into `Policies[0]`.
+func SignDecisionReceipt(ctx context.Context, w sdkwallet.Interface, originator string, dr *DecisionReceipt) error {
+	if w == nil || dr == nil {
+		return errors.New("policy: wallet and decision receipt are required")
 	}
-	if _, _, err := core.ParseStrictCompressedPubKey(issuerPubHex); err != nil {
-		return fmt.Errorf("policy: invalid issuerPub: %w", err)
+	if originator == "" {
+		originator = "nektar"
 	}
-	dr.IssuerPub = issuerPubHex
-	sigBytes, err := signDigest(DecisionReceiptDigest(*dr))
+	idRes, err := w.GetPublicKey(ctx, sdkwallet.GetPublicKeyArgs{IdentityKey: true}, originator)
+	if err != nil || idRes == nil || idRes.PublicKey == nil {
+		return fmt.Errorf("policy: resolve wallet identity key: %w", err)
+	}
+	byBytes := idRes.PublicKey.Compressed()
+	subjBytes := byBytes
+	if _, parsedSubj, pErr := core.ParseStrictCompressedPubKey(dr.PrincipalID); pErr == nil {
+		subjBytes = parsedSubj
+	}
+	hall := dr.ResourceShard
+	if hall == "" || len(hall) > authz.MaxHall {
+		hall = "nektar"
+	}
+	perm := dr.Action
+	if perm == "" {
+		perm = "read"
+	}
+	if len(perm) > authz.MaxPermission {
+		perm = perm[:authz.MaxPermission]
+	}
+	allow := dr.Decision == "Allow"
+	reason := ""
+	if !allow {
+		reason = "cedar-deny"
+	}
+	ts := uint64(max(dr.Time, 1))
+	commitDigest := sha256.Sum256(DecisionReceiptDigest(*dr))
+	var polToken [32]byte
+	if b, dErr := hex.DecodeString(dr.PolicySetHash); dErr == nil && len(b) == 32 {
+		copy(polToken[:], b)
+	}
+	signed, err := authz.Sign(ctx, w, originator, &authz.Receipt{
+		By:         byBytes,
+		Org:        byBytes,
+		Hall:       hall,
+		Subject:    subjBytes,
+		Permission: perm,
+		Allow:      allow,
+		Seq:        0,
+		Token:      polToken,
+		Policies:   [][32]byte{commitDigest},
+		Time:       ts,
+		Reason:     reason,
+	})
 	if err != nil {
 		return err
 	}
-	dr.Signature = hex.EncodeToString(sigBytes)
+	dr.IssuerPub = hex.EncodeToString(byBytes)
+	dr.AuthzRecordHex = hex.EncodeToString(signed.Record)
+	dr.Signature = hex.EncodeToString(signed.Signature)
 	return nil
 }
 
-// VerifyDecisionReceipt validates IssuerPub and Signature on a signed DecisionReceipt.
+// VerifyDecisionReceipt cryptographically verifies the embedded LightBSV `bcommon/authz.Signed`
+// receipt (`azr\x01` + BRC-43 `[1, "authz decision"]` signature) and checks exact structured Cedar field binding.
 func VerifyDecisionReceipt(dr DecisionReceipt) error {
-	if dr.IssuerPub == "" || dr.Signature == "" {
-		return errors.New("policy: unsigned decision receipt")
+	if dr.IssuerPub == "" || dr.Signature == "" || dr.AuthzRecordHex == "" {
+		return errors.New("policy: unsigned authz decision receipt")
 	}
-	pub, _, err := core.ParseStrictCompressedPubKey(dr.IssuerPub)
+	_, wantBy, err := core.ParseStrictCompressedPubKey(dr.IssuerPub)
 	if err != nil {
 		return fmt.Errorf("policy: invalid issuerPub: %w", err)
 	}
-	sig, err := core.ParseStrictLowSDER(dr.Signature)
+	recBytes, err := hex.DecodeString(dr.AuthzRecordHex)
 	if err != nil {
-		return fmt.Errorf("policy: invalid signature: %w", err)
+		return fmt.Errorf("policy: invalid authzRecordHex: %w", err)
 	}
-	if !sig.Verify(DecisionReceiptDigest(dr), pub) {
-		return errors.New("policy: invalid decision receipt signature")
+	sigBytes, err := hex.DecodeString(dr.Signature)
+	if err != nil {
+		return fmt.Errorf("policy: invalid signature hex: %w", err)
+	}
+	signed := &authz.Signed{Record: recBytes, Signature: sigBytes}
+	verified, err := signed.Verify()
+	if err != nil {
+		return fmt.Errorf("policy: authz receipt verification failed: %w", err)
+	}
+	if !bytes.Equal(verified.By, wantBy) {
+		return errors.New("policy: authz receipt signer mismatch")
+	}
+	if verified.Allow != (dr.Decision == "Allow") {
+		return errors.New("policy: authz receipt allow mismatch")
+	}
+	wantCommit := sha256.Sum256(DecisionReceiptDigest(dr))
+	if len(verified.Policies) != 1 || verified.Policies[0] != wantCommit {
+		return errors.New("policy: authz receipt Cedar commitment mismatch")
 	}
 	return nil
 }

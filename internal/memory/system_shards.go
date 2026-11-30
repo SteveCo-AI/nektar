@@ -6,13 +6,165 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/store"
+	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
-// CommitSystemAuditRecord commits a signed canonical JSON audit record into a reserved system
-// shard (__deals__, __policies__, or __receipts__), preserving the per-fragment prev_leaf/chain_hash
-// ledger chain, and optionally anchors it immediately via NektarAnchor.Append() singleton lineage.
+const (
+	blogsAuditStateKVKey   = "blogs_audit_state_v1"
+	blogsAuditPostageKVKey = "blogs_audit_postage_v1"
+)
+
+// SetAuditPublish wires an overlay publisher (e.g. Hub or remote Spine `/submit`) so `blogs`
+// funding trees, `blb\x01` batches, and `bla\x01` interval anchors propagate onto `tm_log_<stream>`.
+func (s *Service) SetAuditPublish(fn func(ctx context.Context, topic string, beef []byte) error) {
+	if s == nil {
+		return
+	}
+	s.auditMu.Lock()
+	s.auditPublish = fn
+	s.auditMu.Unlock()
+}
+
+// AuditStream lazily opens and returns the node's LightBSV `blogs` audit stream producer.
+func (s *Service) AuditStream() (*bstack.BlogsStreamProducer, error) {
+	if s == nil || s.port == nil || s.db == nil {
+		return nil, errors.New("memory: chain port and store required for blogs audit stream")
+	}
+	s.auditMu.Lock()
+	defer s.auditMu.Unlock()
+	if s.auditStream != nil {
+		return s.auditStream, nil
+	}
+	prod, err := bstack.NewBlogsStreamProducer(bstack.BlogsStreamConfig{
+		Stream:         bstack.NormalizeBlogsStream("nektar"),
+		IdentityPubHex: s.port.IdentityPubHex(),
+		Wallet:         s.port.WalletInterface(),
+		FundTree: func(ctx context.Context, fundLock *script.Script, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+			if count <= 0 {
+				count = 16
+			}
+			if bal, bErr := s.port.BalanceChecked(ctx); bErr == nil && bal > 0 && bal < 5000 && count > 4 {
+				count = 4
+			}
+			outs := bstack.BuildCarrierTreeOutputs(fundLock, count, bstack.DefaultBlogsFundingSats)
+			spec := &nwallet.OutputTagSpec{
+				Basket:             nwallet.BasketCarriers,
+				Tags:               []string{"blogs", "slot"},
+				CustomInstructions: fmt.Sprintf(`{"v":1,"kind":"blogs-slot","width":%d}`, count),
+				ApplyToAll:         true,
+			}
+			tx, _, feeSats, spendSats, fErr := s.port.BuildFundedTxWithBasket(ctx, outs, "nektar blogs audit funding tree", []string{"blogs", "audit"}, spec)
+			if fErr != nil {
+				return nil, nil, 0, fErr
+			}
+			if _, fErr = s.port.Broadcast(ctx, tx, feeSats, spendSats); fErr != nil {
+				return nil, nil, 0, fErr
+			}
+			var mp *transaction.MerklePath
+			var h uint32
+			if tx.MerklePath != nil {
+				mp = tx.MerklePath
+				h = mp.BlockHeight
+			}
+			return tx, mp, h, nil
+		},
+		SettleAnchor: func(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error) {
+			var inSats uint64
+			for _, in := range tx.Inputs {
+				if src := in.SourceTxOutput(); src != nil {
+					inSats += src.Satoshis
+				}
+			}
+			var outSats uint64
+			for _, out := range tx.Outputs {
+				if out != nil {
+					outSats += out.Satoshis
+				}
+			}
+			var feeSats uint64
+			if inSats > outSats {
+				feeSats = inSats - outSats
+			}
+			if _, bErr := s.port.Broadcast(ctx, tx, feeSats, inSats); bErr != nil {
+				return nil, 0, bErr
+			}
+			if tx.MerklePath == nil {
+				return nil, 0, errors.New("memory: blogs interval anchor awaits mined MerklePath")
+			}
+			return tx.MerklePath, tx.MerklePath.BlockHeight, nil
+		},
+		VerifyRoot: func(ctx context.Context, root *chainhash.Hash, height uint32) bool {
+			if s.port.Tracker() == nil {
+				return true
+			}
+			ok, vErr := s.port.Tracker().IsValidRootForHeight(ctx, root, height)
+			return vErr == nil && ok
+		},
+		PublishTopic: func(ctx context.Context, topic string, beef []byte) error {
+			s.auditMu.RLock()
+			pubFn := s.auditPublish
+			s.auditMu.RUnlock()
+			if pubFn == nil {
+				return nil
+			}
+			return pubFn(ctx, topic, beef)
+		},
+		LoadState: func() (bstack.PersistedBlogsStreamState, bool) {
+			var st bstack.PersistedBlogsStreamState
+			ok, lErr := s.db.GetJSON(blogsAuditStateKVKey, &st)
+			return st, lErr == nil && ok
+		},
+		SaveState: func(st bstack.PersistedBlogsStreamState) error {
+			return s.db.SetJSON(blogsAuditStateKVKey, st)
+		},
+		LoadPostage: func() (bstack.PersistedCarrierTrees, bool) {
+			var st bstack.PersistedCarrierTrees
+			ok, lErr := s.db.GetJSON(blogsAuditPostageKVKey, &st)
+			return st, lErr == nil && ok
+		},
+		SavePostage: func(st bstack.PersistedCarrierTrees) error {
+			return s.db.SetJSON(blogsAuditPostageKVKey, st)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.auditStream = prod
+	return prod, nil
+}
+
+// AppendAuditEvent appends a canonical JSONL audit record onto the node's LightBSV `blogs` stream
+// (`blb\x01` carrier batch on `tm_log_nektar_nektarlogs`) and optionally flushes a mined `bla\x01`
+// RFC 6962 interval anchor token (`flushAnchor == true`).
+func (s *Service) AppendAuditEvent(ctx context.Context, payload any, flushAnchor bool) (*bstack.BlogsBatchResult, *bstack.BlogsAnchorResult, error) {
+	prod, err := s.AuditStream()
+	if err != nil {
+		return nil, nil, err
+	}
+	batchRes, err := prod.AppendJSONLine(ctx, payload)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !flushAnchor {
+		return batchRes, nil, nil
+	}
+	anchorRes, err := prod.FlushAnchor(ctx)
+	if err != nil {
+		return batchRes, nil, err
+	}
+	return batchRes, anchorRes, nil
+}
+
+// CommitSystemAuditRecord commits a signed canonical JSON law/receipt record into a reserved
+// Memory-as-Law shard (__policies__, __ontology__, or __receipts__), preserving per-fragment
+// prev_leaf/chain_hash lineage and optional NektarAnchor.Append() singleton anchoring.
 func (s *Service) CommitSystemAuditRecord(
 	ctx context.Context,
 	shard string,
@@ -24,14 +176,14 @@ func (s *Service) CommitSystemAuditRecord(
 		return nil, nil, errors.New("memory: nil service or store")
 	}
 	if !IsSystemShard(shard) {
-		return nil, nil, fmt.Errorf("memory: %q is not a reserved system audit shard", shard)
+		return nil, nil, fmt.Errorf("memory: %q is not a reserved Memory-as-Law shard", shard)
 	}
 	if class == "" {
 		class = "audit"
 	}
 	data, err := core.CanonicalJSON(payload)
 	if err != nil {
-		return nil, nil, fmt.Errorf("memory: canonicalize system audit payload: %w", err)
+		return nil, nil, fmt.Errorf("memory: canonicalize system shard payload: %w", err)
 	}
 
 	now := time.Now().Unix()
@@ -57,7 +209,7 @@ func (s *Service) CommitSystemAuditRecord(
 		dataHashHex: core.ToHex(core.SHA256(data)),
 	})
 	if mErr != nil || mpe == nil {
-		return nil, nil, fmt.Errorf("memory: build %s audit MPE: %w", shard, mErr)
+		return nil, nil, fmt.Errorf("memory: build %s MPE: %w", shard, mErr)
 	}
 	leaf := core.ComputeLeaf(core.Fragment{
 		Data:       data,
@@ -80,7 +232,7 @@ func (s *Service) CommitSystemAuditRecord(
 	}
 	stored, _, err := s.db.AppendFragment(rec)
 	if err != nil {
-		return nil, nil, fmt.Errorf("memory: append %s audit fragment: %w", shard, err)
+		return nil, nil, fmt.Errorf("memory: append %s fragment: %w", shard, err)
 	}
 	var batch *store.BatchAnchor
 	if autoAnchor && s.port != nil {

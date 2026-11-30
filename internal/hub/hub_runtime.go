@@ -132,40 +132,11 @@ func (h *simpleHost) Gauge(name string, fn func() float64) {
 	h.mu.Unlock()
 }
 
-type rateBucket struct {
-	windowStart time.Time
-	count       int
-}
-
 const (
-	maxHubSSESubs       = 4096
-	maxRateBucketsShard = 64
-	maxRateBuckets      = 64 * maxRateBucketsShard
-	maxNoncesPerShard   = 32768 // 64 shards * 32,768 = 2,097,152 active nonces (~3,495 req/s over 600s window)
-	bboxSkewSeconds     = 300
+	maxHubSSESubs  = 4096
+	maxRateBuckets = 4096
+	bboxSkewSeconds = 300
 )
-
-type hubNonceEntry struct {
-	key string
-	ts  int64
-}
-
-type hubRateNonceShard struct {
-	mu         sync.Mutex
-	rates      map[string]*rateBucket
-	nonces     map[string]int64
-	nonceOrder []hubNonceEntry
-	nonceHead  int
-}
-
-func hubShardIdx(s string) uint32 {
-	var h uint32 = 2166136261
-	for i := 0; i < len(s); i++ {
-		h ^= uint32(s[i])
-		h *= 16777619
-	}
-	return h & 63
-}
 
 func (n *Node) maintenanceLoop() {
 	ticker := time.NewTicker(2 * time.Minute)
@@ -189,18 +160,6 @@ func (n *Node) maintenanceLoop() {
 			}
 			if _, sErr := n.SweepUnsettleableFees(winSec); sErr != nil {
 				log.Printf("hub maintenance: SweepUnsettleableFees: %v", sErr)
-			}
-			// Evict stale per-pubkey rate-limit buckets per shard without touching Node.mu.
-			now := time.Now()
-			for i := range n.rateShards {
-				sh := &n.rateShards[i]
-				sh.mu.Lock()
-				for pub, b := range sh.rates {
-					if now.Sub(b.windowStart) >= 2*time.Minute {
-						delete(sh.rates, pub)
-					}
-				}
-				sh.mu.Unlock()
 			}
 		}
 	}
@@ -425,104 +384,23 @@ func (n *Node) Lookups() []string {
 }
 
 func (n *Node) allowPubRate(pub string) bool {
-	if pub == "" {
+	if pub == "" || n.maxPerMin <= 0 || n.pubBudget == nil {
 		return true
 	}
-	limit := n.maxPerMin
-	if limit <= 0 {
-		return true
-	}
-	sh := &n.rateShards[hubShardIdx(pub)]
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	if sh.rates == nil {
-		sh.rates = make(map[string]*rateBucket, 32)
-	}
-	now := time.Now()
-	b, ok := sh.rates[pub]
-	if ok && now.Sub(b.windowStart) < time.Minute {
-		if b.count >= limit {
-			return false
-		}
-		b.count++
-		return true
-	}
-	if !ok && len(sh.rates) >= maxRateBucketsShard {
-		evictRateShardLocked(sh, now)
-	}
-	sh.rates[pub] = &rateBucket{windowStart: now, count: 1}
-	return true
+	return n.pubBudget.Take(pub).OK
 }
 
-func evictRateShardLocked(sh *hubRateNonceShard, now time.Time) {
-	for k, v := range sh.rates {
-		if now.Sub(v.windowStart) >= time.Minute {
-			delete(sh.rates, k)
-		}
-	}
-	if len(sh.rates) < maxRateBucketsShard {
-		return
-	}
-	var oldestKey string
-	var oldestStart time.Time
-	for k, v := range sh.rates {
-		if oldestKey == "" || v.windowStart.Before(oldestStart) {
-			oldestKey = k
-			oldestStart = v.windowStart
-		}
-	}
-	if oldestKey != "" {
-		delete(sh.rates, oldestKey)
-	}
-}
-
-func (n *Node) hasBboxNonce(scope, nonce string) bool {
-	if strings.TrimSpace(nonce) == "" {
-		return true
-	}
-	key := scope + ":" + nonce
-	sh := &n.rateShards[hubShardIdx(key)]
-	sh.mu.Lock()
-	_, exists := sh.nonces[key]
-	sh.mu.Unlock()
-	return exists
-}
-
-func (n *Node) claimBboxNonce(scope, nonce string, now int64) bool {
-	if strings.TrimSpace(nonce) == "" {
+func (n *Node) claimSeenRequest(scope, nonce string) bool {
+	nonce = strings.TrimSpace(nonce)
+	if nonce == "" || n.seenRequests == nil {
 		return false
 	}
 	key := scope + ":" + nonce
-	sh := &n.rateShards[hubShardIdx(key)]
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	if sh.nonces == nil {
-		sh.nonces = make(map[string]int64, 128)
-	}
-	cutoff := now - bboxSkewSeconds*2
-	for sh.nonceHead < len(sh.nonceOrder) && sh.nonceOrder[sh.nonceHead].ts < cutoff {
-		old := sh.nonceOrder[sh.nonceHead]
-		sh.nonceOrder[sh.nonceHead] = hubNonceEntry{}
-		sh.nonceHead++
-		if curTS, ok := sh.nonces[old.key]; ok && curTS < cutoff {
-			delete(sh.nonces, old.key)
-		}
-	}
-	for len(sh.nonces) >= maxNoncesPerShard && sh.nonceHead < len(sh.nonceOrder) {
-		old := sh.nonceOrder[sh.nonceHead]
-		sh.nonceOrder[sh.nonceHead] = hubNonceEntry{}
-		sh.nonceHead++
-		delete(sh.nonces, old.key)
-	}
-	if sh.nonceHead > 0 && sh.nonceHead*2 >= len(sh.nonceOrder) {
-		rem := copy(sh.nonceOrder, sh.nonceOrder[sh.nonceHead:])
-		sh.nonceOrder = sh.nonceOrder[:rem]
-		sh.nonceHead = 0
-	}
-	if ts, exists := sh.nonces[key]; exists && ts >= cutoff {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.seenRequests.Has(key) {
 		return false
 	}
-	sh.nonces[key] = now
-	sh.nonceOrder = append(sh.nonceOrder, hubNonceEntry{key: key, ts: now})
+	n.seenRequests.Add(key)
 	return true
 }

@@ -111,7 +111,9 @@ type Service struct {
 	feeApprover        HubFeeApprover
 	feeRecorder        HubFeeRecorder
 	carrierTree        *CarrierTreeManager
+	fingerProd         *bstack.BfingerProducer
 	peers              map[string]PeerInfo
+	handleBoxes        map[string]string
 	bdnsPins           map[string]PinnedZone
 	withholdings       []WithholdingWarning
 	localHandle        string
@@ -141,9 +143,10 @@ func New(mem *memory.Service, envHosts []string, hc *http.Client) *Service {
 		httpClient: hc,
 		termsCache: NewHubTermsCache(),
 		laneRouter: newHubLaneRouter(),
-		topupLocks: make(map[string]*sync.Mutex),
-		peers:      make(map[string]PeerInfo),
-		bdnsPins:   DefaultPinnedZones(netName),
+		topupLocks:  make(map[string]*sync.Mutex),
+		peers:       make(map[string]PeerInfo),
+		handleBoxes: make(map[string]string),
+		bdnsPins:    DefaultPinnedZones(netName),
 	}
 }
 

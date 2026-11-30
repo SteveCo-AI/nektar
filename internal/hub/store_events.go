@@ -57,9 +57,6 @@ func (s *Store) AppendEventWithCarrierClaim(ev StoredEvent, fundingOutpoint stri
 
 // AppendEventWithCarrierClaimCtx atomically claims fundingOutpoint and appends/upgrades the event with ctx.
 func (s *Store) AppendEventWithCarrierClaimCtx(ctx context.Context, ev StoredEvent, fundingOutpoint string) (int64, bool, error) {
-	if fs := s.fastStore(); fs != nil {
-		return fs.AppendEventWithCarrierClaim(ev, fundingOutpoint)
-	}
 	// Write content-addressed BEEF blob OUTSIDE s.mu so disk temp+rename never blocks SQLite readers/writers!
 	blobs := s.BlobStore()
 	inlineBEEF, err := persistEventBEEFBlob(ctx, blobs, ev.TxID, ev.BEEF)
@@ -186,13 +183,10 @@ func (s *Store) hydrateEventBEEFLocked(ctx context.Context, e *StoredEvent) {
 }
 
 // LoadEventBEEFByOutpointCtx loads the raw AtomicBEEF for a previously admitted outpoint on demand
-// from Pebble fastStore, file-backed BlobStore, or hub_events SQLite without pinning BEEF in RAM.
+// from file-backed BlobStore or hub_events SQLite without pinning BEEF in RAM.
 func (s *Store) LoadEventBEEFByOutpointCtx(ctx context.Context, outpoint, txid string) ([]byte, error) {
 	if s == nil {
 		return nil, nil
-	}
-	if fs := s.fastStore(); fs != nil && txid != "" {
-		return fs.LoadBEEFByTxID(txid)
 	}
 	if blobs := s.BlobStore(); blobs != nil && txid != "" {
 		if txHash, err := chainhash.NewHashFromHex(txid); err == nil && txHash != nil {
@@ -218,9 +212,6 @@ func (s *Store) FindEventTopicByOutpoint(outpoint string) (topic string, spent b
 
 // FindEventTopicByOutpointCtx reports whether an outpoint was previously admitted with ctx.
 func (s *Store) FindEventTopicByOutpointCtx(ctx context.Context, outpoint string) (topic string, spent bool, found bool, err error) {
-	if fs := s.fastStore(); fs != nil {
-		return fs.FindEventTopicByOutpoint(outpoint)
-	}
 	rdb, release := s.rdb()
 	defer release()
 	var sp int
@@ -241,9 +232,6 @@ func (s *Store) MarkOutpointSpent(outpoint string) (string, bool, error) {
 
 // MarkOutpointSpentCtx marks a previously admitted Hub event outpoint as spent with ctx.
 func (s *Store) MarkOutpointSpentCtx(ctx context.Context, outpoint string) (string, bool, error) {
-	if fs := s.fastStore(); fs != nil {
-		return fs.MarkOutpointSpent(outpoint)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var topic string
@@ -315,9 +303,6 @@ func (s *Store) LatestSeq() int64 {
 
 // LatestSeqCtx returns the highest monotonic sequence number persisted in hub_events with ctx.
 func (s *Store) LatestSeqCtx(ctx context.Context) int64 {
-	if fs := s.fastStore(); fs != nil {
-		return fs.LatestSeq()
-	}
 	rdb, release := s.rdb()
 	defer release()
 	var latest int64
@@ -346,30 +331,6 @@ func (s *Store) EventsSinceScanned(cursor int64, domainFilter []string, limit in
 
 // EventsSinceScannedCtx loads up to `limit` raw rows with seq > cursor with ctx.
 func (s *Store) EventsSinceScannedCtx(ctx context.Context, cursor int64, domainFilter []string, limit int) (events []StoredEvent, nextCursor int64, rawCount int, err error) {
-	if fs := s.fastStore(); fs != nil {
-		evs, fErr := fs.ListEventsSince(cursor, domainFilter, limit)
-		if fErr != nil {
-			return nil, cursor, 0, fErr
-		}
-		out := make([]StoredEvent, 0, len(evs))
-		next := cursor
-		for _, m := range evs {
-			if m.Seq > next {
-				next = m.Seq
-			}
-			out = append(out, StoredEvent{
-				Seq:        m.Seq,
-				Topic:      m.Topic,
-				TxID:       m.TxID,
-				Vout:       m.Vout,
-				Kind:       m.Payload.Kind,
-				Payload:    m.Payload,
-				BEEF:       m.BEEF,
-				AdmittedAt: m.AdmittedAt,
-			})
-		}
-		return out, next, len(out), nil
-	}
 	blobs := s.BlobStore()
 	rdb, release := s.rdb()
 	defer release()
@@ -418,29 +379,6 @@ func (s *Store) EventsSinceScannedCtx(ctx context.Context, cursor int64, domainF
 		out = append(out, e)
 	}
 	return out, nextCursor, rawCount, rows.Err()
-}
-
-func storedEventMatchesTopicFilter(e StoredEvent, wantTopic map[string]bool) string {
-	if len(wantTopic) == 0 {
-		return e.Topic
-	}
-	if wantTopic[e.Topic] {
-		return e.Topic
-	}
-	if strings.HasPrefix(e.Topic, "tm_nektar_") && e.Payload.Kind != "" {
-		// Derive network prefix from stored topic ("tm_nektar_<net>_...") so dynamic dom_/ont_
-		// subscribers match co-submitted market events without duplicate SQLite rows.
-		rest := strings.TrimPrefix(e.Topic, "tm_nektar_")
-		netName, _, ok := strings.Cut(rest, "_")
-		if ok && netName != "" {
-			for wt := range wantTopic {
-				if strings.HasPrefix(wt, "tm_nektar_"+netName+"_") && bstack.TopicMatchesPayload(netName, wt, e.Payload) {
-					return wt
-				}
-			}
-		}
-	}
-	return ""
 }
 
 func matchesAnyDomain(doms []string, want map[string]bool) bool {
@@ -595,88 +533,6 @@ func (s *Store) MarkCarrierFundingSweptCtx(ctx context.Context, fundingOutpoint,
 		return carrierOutpoint, topic, true, nil
 	}
 	return "", "", false, nil
-}
-
-// EventsInRange loads unexpired active events with seq >= fromSeq AND seq <= toSeq (ordered ascending)
-// for BRC-149 Application-Layer Object Plane NACK repair.
-func (s *Store) EventsInRange(fromSeq, toSeq int64, topics []string, limit int) ([]StoredEvent, error) {
-	ev, _, _, err := s.EventsInRangeScannedCtx(context.Background(), fromSeq, toSeq, topics, limit)
-	return ev, err
-}
-
-// EventsInRangeCtx loads unexpired active events in [fromSeq, toSeq] with ctx.
-func (s *Store) EventsInRangeCtx(ctx context.Context, fromSeq, toSeq int64, topics []string, limit int) ([]StoredEvent, error) {
-	ev, _, _, err := s.EventsInRangeScannedCtx(ctx, fromSeq, toSeq, topics, limit)
-	return ev, err
-}
-
-// EventsInRangeScanned loads up to `limit` raw rows with seq in [fromSeq, toSeq], applies optional
-// topic filtering, and returns the matched events PLUS the highest raw SQLite seq scanned and raw row count
-// so BRC-149 plane backfill can paginate past 500 frames and non-matching topics without truncation.
-func (s *Store) EventsInRangeScanned(fromSeq, toSeq int64, topics []string, limit int) (events []StoredEvent, nextSeq int64, rawCount int, err error) {
-	return s.EventsInRangeScannedCtx(context.Background(), fromSeq, toSeq, topics, limit)
-}
-
-// EventsInRangeScannedCtx loads up to `limit` raw rows with seq in [fromSeq, toSeq] with ctx.
-func (s *Store) EventsInRangeScannedCtx(ctx context.Context, fromSeq, toSeq int64, topics []string, limit int) (events []StoredEvent, nextSeq int64, rawCount int, err error) {
-	if fs := s.fastStore(); fs != nil {
-		return fs.EventsInRangeScanned(fromSeq, toSeq, topics, limit)
-	}
-	blobs := s.BlobStore()
-	rdb, release := s.rdb()
-	defer release()
-	if fromSeq < 1 {
-		fromSeq = 1
-	}
-	if toSeq < fromSeq {
-		return nil, fromSeq - 1, 0, nil
-	}
-	if limit <= 0 || limit > 1000 {
-		limit = 200
-	}
-	nowMs := time.Now().UnixMilli()
-	rows, err := rdb.QueryContext(ctx, `
-		SELECT seq, outpoint, topic, txid, vout, kind, pub, domains_json, payload_json, beef, COALESCE(block_height, 0), exp, admitted_at
-		FROM hub_events
-		WHERE seq >= ? AND seq <= ? AND spent = 0 AND (exp = 0 OR exp > ?)
-		ORDER BY seq ASC LIMIT ?`, fromSeq, toSeq, nowMs, limit)
-	if err != nil {
-		return nil, fromSeq - 1, 0, err
-	}
-	defer rows.Close()
-	wantTopic := make(map[string]bool, len(topics))
-	for _, t := range topics {
-		if t = strings.TrimSpace(t); t != "" {
-			wantTopic[t] = true
-		}
-	}
-	nextSeq = fromSeq - 1
-	var out []StoredEvent
-	for rows.Next() {
-		var e StoredEvent
-		var kindStr, domJSON string
-		var pJSON []byte
-		if err := rows.Scan(&e.Seq, &e.Outpoint, &e.Topic, &e.TxID, &e.Vout, &kindStr, &e.Pub, &domJSON, &pJSON, &e.BEEF, &e.BlockHeight, &e.Exp, &e.AdmittedAt); err != nil {
-			return nil, nextSeq, rawCount, err
-		}
-		rawCount++
-		if e.Seq > nextSeq {
-			nextSeq = e.Seq
-		}
-		e.Kind = bstack.ArtifactKind(kindStr)
-		_ = json.Unmarshal([]byte(domJSON), &e.Domains)
-		_ = json.Unmarshal(pJSON, &e.Payload)
-		matchedTopic := storedEventMatchesTopicFilter(e, wantTopic)
-		if len(wantTopic) > 0 && matchedTopic == "" {
-			continue
-		}
-		if matchedTopic != "" {
-			e.Topic = matchedTopic
-		}
-		hydrateEventBEEF(ctx, blobs, &e)
-		out = append(out, e)
-	}
-	return out, nextSeq, rawCount, rows.Err()
 }
 
 // DomainDensityStats counts unexpired wants and offers per domain on this Hub.

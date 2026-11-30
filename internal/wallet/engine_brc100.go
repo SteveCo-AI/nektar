@@ -1,677 +1,1802 @@
 package wallet
 
 import (
+	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/spv"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
-	"github.com/bsv-blockchain/go-wallet-toolbox/pkg/wdk/primitives"
+	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/guard"
+	"github.com/lightwebinc/bcommon/purse"
 )
 
-func (e *Engine) normalizeOrig(orig string) string {
-	if strings.TrimSpace(orig) == "" {
-		return e.cfg.Originator
-	}
-	return strings.TrimSpace(orig)
+type scriptAlias = script.Script
+
+var (
+	incomingRelaySem     = make(chan struct{}, 64)
+	outgoingBroadcastSem = make(chan struct{}, 128)
+)
+
+type reservedUTXO struct {
+	ID                int64   `json:"id"`
+	TxID              string  `json:"txid"`
+	Vout              uint32  `json:"vout"`
+	Satoshis          uint64  `json:"satoshis"`
+	LockingScript     []byte  `json:"lockingScript"`
+	Basket            string  `json:"basket"`
+	KeyKind           string  `json:"keyKind"`
+	DerivationPrefix  string  `json:"derivationPrefix,omitempty"`
+	DerivationSuffix  string  `json:"derivationSuffix,omitempty"`
+	SenderIdentityKey string  `json:"senderIdentityKey,omitempty"`
+	UnprovenDepth     int     `json:"unprovenDepth"`
+	UTXOStatus        string  `json:"utxoStatus"`
+	SourceTx          *transaction.Transaction `json:"-"`
 }
 
-func ensureDesc(s, fallback string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 5 {
-		return s
-	}
-	if s == "" {
-		return fallback
-	}
-	return s + " action"
+type pendingExternalInput struct {
+	TxID                  string  `json:"txid"`
+	Vout                  uint32  `json:"vout"`
+	Satoshis              uint64  `json:"satoshis"`
+	LockingScript         []byte  `json:"lockingScript"`
+	UnlockingScript       []byte  `json:"unlockingScript,omitempty"`
+	UnlockingScriptLength uint32  `json:"unlockingScriptLength"`
+	SequenceNumber        uint32  `json:"sequenceNumber"`
+}
+
+type pendingPlannedOutput struct {
+	LockingScript      []byte   `json:"lockingScript"`
+	Satoshis           uint64   `json:"satoshis"`
+	Basket             string   `json:"basket"`
+	KeyKind            string   `json:"keyKind"`
+	Tags               []string `json:"tags,omitempty"`
+	CustomInstructions string   `json:"customInstructions,omitempty"`
+	OutputDescription  string   `json:"outputDescription,omitempty"`
+	IsChange           bool     `json:"isChange,omitempty"`
+}
+
+type pendingActionMeta struct {
+	ExternalInputs []pendingExternalInput `json:"externalInputs,omitempty"`
+	WalletInputs   []reservedUTXO         `json:"walletInputs,omitempty"`
+	Outputs        []pendingPlannedOutput `json:"outputs"`
+	LockTime       uint32                 `json:"lockTime"`
+	Version        uint32                 `json:"version"`
+	FeeSats        uint64                 `json:"feeSats"`
+	ExternalSpend  uint64                 `json:"externalSpend"`
 }
 
 // -----------------------------------------------------------------------------
-// BRC-100 sdkwallet.Interface (28 methods delegated to go-wallet-toolbox)
+// BRC-100 Metadata, Auth & Chain Height
 // -----------------------------------------------------------------------------
 
-func (e *Engine) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {
-	return e.createActionGuarded(ctx, args, originator, false, false)
+func (e *Engine) GetNetwork(_ context.Context, _ any, _ string) (*sdkwallet.GetNetworkResult, error) {
+	net := sdkwallet.NetworkTestnet
+	if e.cfg.Mainnet {
+		net = sdkwallet.NetworkMainnet
+	}
+	return &sdkwallet.GetNetworkResult{Network: net}, nil
 }
 
-func (e *Engine) createActionGuarded(ctx context.Context, args sdkwallet.CreateActionArgs, originator string, overrideGuard, skipGuard bool) (*sdkwallet.CreateActionResult, error) {
-	orig := e.normalizeOrig(originator)
-	args.Description = ensureDesc(args.Description, "nektar wallet action")
-	for i := range args.Outputs {
-		args.Outputs[i].OutputDescription = ensureDesc(args.Outputs[i].OutputDescription, "nektar output")
+func (e *Engine) GetVersion(_ context.Context, _ any, _ string) (*sdkwallet.GetVersionResult, error) {
+	v := e.cfg.Profile.Version
+	if v == "" {
+		v = WalletVersion
 	}
-	for i := range args.Inputs {
-		args.Inputs[i].InputDescription = ensureDesc(args.Inputs[i].InputDescription, "nektar input")
-	}
+	return &sdkwallet.GetVersionResult{Version: v}, nil
+}
 
-	if args.Options == nil {
-		args.Options = &sdkwallet.CreateActionOptions{}
-	}
-	if args.Options.AcceptDelayedBroadcast == nil {
-		d := e.profile.DefaultAcceptDelayed
-		args.Options.AcceptDelayedBroadcast = &d
-	}
+func (e *Engine) IsAuthenticated(_ context.Context, _ any, _ string) (*sdkwallet.AuthenticatedResult, error) {
+	return &sdkwallet.AuthenticatedResult{Authenticated: true}, nil
+}
 
-	isNoSend := args.Options.NoSend != nil && *args.Options.NoSend
-	isSignLater := args.Options.SignAndProcess != nil && !*args.Options.SignAndProcess
-	isPureSendWith := len(args.Inputs) == 0 && len(args.Outputs) == 0 && len(args.Options.SendWith) > 0
+func (e *Engine) WaitForAuthentication(_ context.Context, _ any, _ string) (*sdkwallet.AuthenticatedResult, error) {
+	return &sdkwallet.AuthenticatedResult{Authenticated: true}, nil
+}
 
-	var outTotal uint64
-	hasSweepAll := false
-	for _, o := range args.Outputs {
-		if o.Satoshis == primitives.SweepMaxSatoshis {
-			hasSweepAll = true
-		} else {
-			outTotal += o.Satoshis
-		}
-	}
-
-	// Enforce MaxUnprovenDepth as a real spend cap on live networks when ONLY deep unproven UTXOs exist
-	// (fast-path O(1) index probe skips Balance + unproven DFS whenever any confirmed UTXO is spendable!).
-	if err := e.checkUnprovenDepthCap(ctx, isSignLater, isPureSendWith); err != nil {
-		return nil, err
-	}
-
-	// Read-only SpendGuard pre-check for fast fail (zero phantom deduction; real deduction happens
-	// once post-signing inside bcommonServices.PostFromBEEF with exact fee + external net spend).
-	if !skipGuard && !overrideGuard && !isNoSend && !isSignLater && !isPureSendWith && e.cfg.SpendGuardCheck != nil {
-		estFee := e.estimateFeeSats(ctx, max(1, len(args.Inputs)), len(args.Outputs)+1)
-		if err := e.cfg.SpendGuardCheck(estFee, outTotal+estFee); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrSpendRejected, err)
-		}
-	}
-	ctx = applyGuardSpendContext(ctx, overrideGuard, skipGuard, isPureSendWith, hasSweepAll, outTotal)
-
-	res, err := e.callTBCreateAction(ctx, args, orig)
-	if err != nil && isNotEnoughFunds(err) && !isPureSendWith && e.svc.hasBroadcaster() {
-		res, err = e.retryCreateActionAfterReclaim(ctx, args, orig, err)
-	}
+func (e *Engine) GetHeight(ctx context.Context, _ any, _ string) (*sdkwallet.GetHeightResult, error) {
+	h, err := e.svc.CurrentHeight(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	if res != nil && isNoSend && !res.Txid.IsEqual(&chainhash.Hash{}) {
-		e.svc.setPlannedSpend(res.Txid.String(), outTotal)
-	}
-	if res != nil && len(res.Tx) > 0 {
-		if _, parsed, _, pErr := guard.ParseBEEF(res.Tx, guard.DefaultBound); pErr == nil && parsed != nil {
-			e.txCache.Put(parsed.TxID().String(), parsed)
-		}
-	}
-	if !isSignLater && !isNoSend {
-		e.fuel.Wake()
-	}
-	return res, nil
+	return &sdkwallet.GetHeightResult{Height: h}, nil
 }
 
-func (e *Engine) checkUnprovenDepthCap(ctx context.Context, isSignLater, isPureSendWith bool) error {
-	if e.cfg.InMemoryStore || isSignLater || isPureSendWith || e.cfg.MaxUnprovenDepth <= 0 || e.HasConfirmedSpendableOutput(ctx) {
-		return nil
-	}
-	if bal, bErr := e.Balance(ctx); bErr == nil && bal.ConfirmedSats == 0 && bal.MaxUnprovenDepth >= e.cfg.MaxUnprovenDepth {
-		if _, minDepth, dErr := e.computeUnprovenDepthBounds(ctx); dErr == nil && minDepth >= e.cfg.MaxUnprovenDepth {
-			return fmt.Errorf("%w: active unproven chain depth %d reached policy cap %d (wait for a block confirmation)",
-				ErrDepthExceeded, minDepth, e.cfg.MaxUnprovenDepth)
+func (e *Engine) GetHeaderForHeight(ctx context.Context, args sdkwallet.GetHeaderArgs, _ string) (*sdkwallet.GetHeaderResult, error) {
+	if e.cfg.HeaderBytes != nil {
+		raw, err := e.cfg.HeaderBytes(ctx, args.Height)
+		if err != nil {
+			return nil, err
 		}
+		if len(raw) == blockHeaderBytesLen {
+			return &sdkwallet.GetHeaderResult{Header: raw}, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: raw header unavailable for height %d", ErrNoChain, args.Height)
+}
+
+// -----------------------------------------------------------------------------
+// BRC-100 Certificates & Discovery (Minimal Pure-Go Compliance)
+// -----------------------------------------------------------------------------
+
+func (e *Engine) AcquireCertificate(_ context.Context, _ sdkwallet.AcquireCertificateArgs, _ string) (*sdkwallet.Certificate, error) {
+	return nil, fmt.Errorf("%w: AcquireCertificate not supported", bwallet.ErrNotSupported)
+}
+
+func (e *Engine) ListCertificates(_ context.Context, _ sdkwallet.ListCertificatesArgs, _ string) (*sdkwallet.ListCertificatesResult, error) {
+	return &sdkwallet.ListCertificatesResult{TotalCertificates: 0, Certificates: []sdkwallet.CertificateResult{}}, nil
+}
+
+func (e *Engine) ProveCertificate(_ context.Context, _ sdkwallet.ProveCertificateArgs, _ string) (*sdkwallet.ProveCertificateResult, error) {
+	return nil, fmt.Errorf("%w: ProveCertificate not supported", bwallet.ErrNotSupported)
+}
+
+func (e *Engine) RelinquishCertificate(_ context.Context, _ sdkwallet.RelinquishCertificateArgs, _ string) (*sdkwallet.RelinquishCertificateResult, error) {
+	return &sdkwallet.RelinquishCertificateResult{Relinquished: true}, nil
+}
+
+func (e *Engine) DiscoverByIdentityKey(_ context.Context, _ sdkwallet.DiscoverByIdentityKeyArgs, _ string) (*sdkwallet.DiscoverCertificatesResult, error) {
+	return &sdkwallet.DiscoverCertificatesResult{TotalCertificates: 0, Certificates: []sdkwallet.IdentityCertificate{}}, nil
+}
+
+func (e *Engine) DiscoverByAttributes(_ context.Context, _ sdkwallet.DiscoverByAttributesArgs, _ string) (*sdkwallet.DiscoverCertificatesResult, error) {
+	return &sdkwallet.DiscoverCertificatesResult{TotalCertificates: 0, Certificates: []sdkwallet.IdentityCertificate{}}, nil
+}
+
+// -----------------------------------------------------------------------------
+// Single Guarded Broadcast Chokepoint (RCA-S3)
+// -----------------------------------------------------------------------------
+
+func (e *Engine) broadcastGuarded(ctx context.Context, tx *transaction.Transaction, feeSats, externalSpend uint64) (*transaction.MerklePath, uint32, error) {
+	if tx == nil {
+		return nil, 0, ErrInvalidArgs
+	}
+	if !e.svc.hasBroadcaster() {
+		return nil, 0, ErrNoSettler
+	}
+	txid := tx.TxID().String()
+
+	if !isIncomingInternalize(ctx) && e.cfg.SpendGuard != nil {
+		if sgErr := e.cfg.SpendGuard(txid, feeSats, externalSpend, isOverrideGuard(ctx)); sgErr != nil {
+			return nil, 0, fmt.Errorf("%w: %w", ErrSpendRejected, sgErr)
+		}
+	}
+
+	// Hydrate unmined ancestors so Settler / testchain receives full SourceTransactions.
+	hydrateInputs(tx, nil, e.txCache, e.svc.dbLoader(ctx), 0, e.svc.maxDepth())
+
+	if isAsyncBroadcast(ctx) && e.cfg.Broadcast == nil && e.cfg.Broadcaster != nil {
+		e.dispatchAsyncBroadcast(txid, tx)
+		return tx.MerklePath, 0, nil
+	}
+
+	var bErr error
+	if e.cfg.Broadcast != nil {
+		// Also broadcast unmined ancestors first in topological order (bcommon/purse.Unmined).
+		for _, anc := range purse.Unmined(tx) {
+			_ = e.cfg.Broadcast(ctx, anc)
+		}
+		bErr = e.cfg.Broadcast(ctx, tx)
+	} else if e.cfg.Broadcaster != nil {
+		for _, anc := range purse.Unmined(tx) {
+			_ = e.cfg.Broadcaster.Broadcast(ctx, anc)
+		}
+		bErr = e.cfg.Broadcaster.Broadcast(ctx, tx)
+	}
+
+	if bErr != nil && !IsAlreadyKnownBroadcastError(bErr) {
+		if IsUncertainBroadcastError(bErr) {
+			return nil, 0, fmt.Errorf("wallet: broadcast %s: %w: %w", txid, ErrBroadcastUnknown, bErr)
+		}
+		return nil, 0, fmt.Errorf("wallet: broadcast %s: %w", txid, bErr)
+	}
+	var h uint32
+	if tx.MerklePath != nil {
+		h = tx.MerklePath.BlockHeight
+	}
+	return tx.MerklePath, h, nil
+}
+
+func (e *Engine) dispatchAsyncBroadcast(txid string, tx *transaction.Transaction) {
+	select {
+	case outgoingBroadcastSem <- struct{}{}:
+		go func() {
+			defer func() { <-outgoingBroadcastSem }()
+			bCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			for _, anc := range purse.Unmined(tx) {
+				_ = e.cfg.Broadcaster.Broadcast(bCtx, anc)
+			}
+			if err := e.cfg.Broadcaster.Broadcast(bCtx, tx); err != nil && !IsAlreadyKnownBroadcastError(err) {
+				e.logf("wallet: async broadcast %s failed: %v", txid, err)
+				_ = e.MarkSubmissionUnknown(bCtx, txid)
+			}
+		}()
+	default:
+		// Pool saturated: submit synchronously rather than dropping broadcast.
+		bCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := e.cfg.Broadcaster.Broadcast(bCtx, tx); err != nil && !IsAlreadyKnownBroadcastError(err) {
+			_ = e.MarkSubmissionUnknown(bCtx, txid)
+		}
+	}
+}
+
+func (e *Engine) relayIncomingAsync(tx *transaction.Transaction) {
+	if tx == nil || tx.MerklePath != nil || e.cfg.Broadcast != nil || e.cfg.Broadcaster == nil {
+		return
+	}
+	select {
+	case incomingRelaySem <- struct{}{}:
+		go func() {
+			defer func() { <-incomingRelaySem }()
+			rCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			for _, anc := range purse.Unmined(tx) {
+				_ = e.cfg.Broadcaster.Broadcast(rCtx, anc)
+			}
+			_ = e.cfg.Broadcaster.Broadcast(rCtx, tx)
+		}()
+	default:
+	}
+}
+
+// -----------------------------------------------------------------------------
+// UTXO Selection, Reservation & Signing via lightwebinc/bcommon/bwallet.Signer
+// -----------------------------------------------------------------------------
+
+func (e *Engine) unlockerForUTXO(u reservedUTXO) (transaction.UnlockingScriptTemplate, error) {
+	if u.KeyKind == KeyKindBRC29 {
+		d := &bwallet.Derivation{
+			SecurityLevel:   int(bwallet.PaymentProtocol.SecurityLevel),
+			Protocol:        bwallet.PaymentProtocol.Protocol,
+			KeyID:           bwallet.PaymentKeyID(u.DerivationPrefix, u.DerivationSuffix),
+			CounterpartyHex: u.SenderIdentityKey,
+			OwnerHex:        e.IdentityPubHex(),
+		}
+		return e.signer.DerivedUnlocker(d), nil
+	}
+	return e.signer.FundUnlocker(), nil
+}
+
+// reserveWalletUTXOs atomically creates a wallet_txs placeholder row and reserves enough spendable UTXOs
+// to cover targetSats, preferring proven fuel -> reserve -> default -> funding UTXOs.
+func (e *Engine) reserveWalletUTXOs(
+	ctx context.Context,
+	ref string,
+	desc string,
+	labels []string,
+	targetSats uint64,
+	preferredBaskets []string,
+) (int64, []reservedUTXO, uint64, error) {
+	tip := e.currentTipBestEffort(ctx)
+	maxDepth := e.svc.maxDepth()
+
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	defer func() { _ = dbTx.Rollback() }()
+
+	now := time.Now().Unix()
+	labelsJSON, _ := json.Marshal(NormalizeActionLabels(labels...))
+	txRes, err := dbTx.ExecContext(ctx, `
+		INSERT INTO wallet_txs (txid, reference, status, is_outgoing, description, labels_json, created_at, updated_at)
+		VALUES ('', ?, ?, 1, ?, ?, ?, ?)`,
+		ref, StatusUnsigned, desc, string(labelsJSON), now, now,
+	)
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	txRowID, err := txRes.LastInsertId()
+	if err != nil {
+		return 0, nil, 0, err
+	}
+
+	if targetSats == 0 {
+		if err := dbTx.Commit(); err != nil {
+			return 0, nil, 0, err
+		}
+		return txRowID, nil, 0, nil
+	}
+
+	baskets := preferredBaskets
+	if len(baskets) == 0 {
+		baskets = []string{BasketFuel, BasketReserve, BasketDefault, BasketFunding}
+	}
+
+	rows, err := dbTx.QueryContext(ctx, `
+		SELECT o.id, o.txid, o.vout, o.satoshis, o.locking_script, o.basket, o.key_kind,
+		       o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
+		       o.utxo_status, o.is_coinbase, o.block_height, o.unproven_depth
+		FROM wallet_outputs o
+		LEFT JOIN wallet_txs owner ON owner.id = o.tx_row_id
+		WHERE o.spendable = 1
+		  AND o.reserved_by_tx_id = 0
+		  AND o.spent_by_tx_id = 0
+		  AND o.satoshis > 0
+		  AND o.basket IN ('fuel','reserve','default','nektar funding')
+		  AND (o.tx_row_id = 0 OR owner.status NOT IN (`+sqlNonSpendableParentStatuses+`))`,
+	)
+	if err != nil {
+		return 0, nil, 0, err
+	}
+	var cands []reservedUTXO
+	for rows.Next() {
+		var u reservedUTXO
+		var isCB int
+		var blkH uint32
+		if sErr := rows.Scan(
+			&u.ID, &u.TxID, &u.Vout, &u.Satoshis, &u.LockingScript, &u.Basket, &u.KeyKind,
+			&u.DerivationPrefix, &u.DerivationSuffix, &u.SenderIdentityKey,
+			&u.UTXOStatus, &isCB, &blkH, &u.UnprovenDepth,
+		); sErr != nil {
+			_ = rows.Close()
+			return 0, nil, 0, sErr
+		}
+		if !slices.Contains(baskets, u.Basket) {
+			continue
+		}
+		if isCB != 0 && tip > 0 && uint64(blkH)+bwallet.CoinbaseMaturity > uint64(tip) {
+			continue
+		}
+		if u.UTXOStatus != "mined" && u.UnprovenDepth >= maxDepth {
+			continue
+		}
+		cands = append(cands, u)
+	}
+	_ = rows.Close()
+
+	selected, selSum := pickBestUTXOs(cands, targetSats, baskets)
+	if selSum < targetSats {
+		return 0, nil, 0, fmt.Errorf("%w: need %d sats, spendable %d sats", ErrInsufficient, targetSats, selSum)
+	}
+
+	for _, u := range selected {
+		if _, uErr := dbTx.ExecContext(ctx, `UPDATE wallet_outputs SET reserved_by_tx_id = ? WHERE id = ?`, txRowID, u.ID); uErr != nil {
+			return 0, nil, 0, uErr
+		}
+	}
+	if err := dbTx.Commit(); err != nil {
+		return 0, nil, 0, err
+	}
+	return txRowID, selected, selSum, nil
+}
+
+// reserveWalletUTXOsWithWait mirrors LightBSV producer.Payer.Take: when a single-coin wallet cannot
+// immediately cover targetSats ONLY because another in-flight CreateAction(NoSend) on a sibling goroutine
+// transiently holds a short-lived reservation whose change output will cover targetSats once broadcast,
+// it waits briefly for that reservation to commit rather than failing immediately with ErrInsufficient.
+func (e *Engine) reserveWalletUTXOsWithWait(
+	ctx context.Context,
+	ref string,
+	desc string,
+	labels []string,
+	targetSats uint64,
+	preferredBaskets []string,
+) (int64, []reservedUTXO, uint64, error) {
+	wait := 4 * time.Millisecond
+	for attempt := range 8 {
+		txRowID, ins, sum, err := e.reserveWalletUTXOs(ctx, ref, desc, labels, targetSats, preferredBaskets)
+		if err == nil || !errors.Is(err, ErrInsufficient) || attempt == 7 {
+			return txRowID, ins, sum, err
+		}
+		if e.reservedSpendingPoolSats(ctx) == 0 {
+			return 0, nil, 0, err
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return 0, nil, 0, ctx.Err()
+		case <-timer.C:
+		}
+		if wait < 64*time.Millisecond {
+			wait *= 2
+		}
+	}
+	return e.reserveWalletUTXOs(ctx, ref, desc, labels, targetSats, preferredBaskets)
+}
+
+func (e *Engine) reservedSpendingPoolSats(ctx context.Context) uint64 {
+	if e.readDB == nil {
+		return 0
+	}
+	var sum int64
+	_ = e.readDB.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(satoshis), 0)
+		FROM wallet_outputs
+		WHERE spendable = 1
+		  AND reserved_by_tx_id != 0
+		  AND spent_by_tx_id = 0
+		  AND basket IN ('fuel','reserve','default','nektar funding')`,
+	).Scan(&sum)
+	if sum <= 0 {
+		return 0
+	}
+	return uint64(sum)
+}
+
+func basketRank(basket string, order []string) int {
+	for i, b := range order {
+		if b == basket {
+			return i
+		}
+	}
+	return len(order)
+}
+
+// pickBestUTXOs chooses a single fitting proven UTXO first (minimizing tx size & BEEF size),
+// falling back to single fitting unproven UTXO, then multi-input accumulation largest-first.
+func pickBestUTXOs(cands []reservedUTXO, target uint64, order []string) ([]reservedUTXO, uint64) {
+	if len(cands) == 0 {
+		return nil, 0
+	}
+	// 1. Single proven coin >= target (preferring basket order, then smallest fitting).
+	bestIdx := -1
+	for i, c := range cands {
+		if c.UTXOStatus != "mined" || c.Satoshis < target {
+			continue
+		}
+		if bestIdx < 0 ||
+			basketRank(c.Basket, order) < basketRank(cands[bestIdx].Basket, order) ||
+			(basketRank(c.Basket, order) == basketRank(cands[bestIdx].Basket, order) && c.Satoshis < cands[bestIdx].Satoshis) {
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 {
+		return []reservedUTXO{cands[bestIdx]}, cands[bestIdx].Satoshis
+	}
+	// 2. Single unproven coin >= target (shallowest depth first, then smallest fitting).
+	for i, c := range cands {
+		if c.Satoshis < target {
+			continue
+		}
+		if bestIdx < 0 ||
+			c.UnprovenDepth < cands[bestIdx].UnprovenDepth ||
+			(c.UnprovenDepth == cands[bestIdx].UnprovenDepth && c.Satoshis < cands[bestIdx].Satoshis) {
+			bestIdx = i
+		}
+	}
+	if bestIdx >= 0 {
+		return []reservedUTXO{cands[bestIdx]}, cands[bestIdx].Satoshis
+	}
+	// 3. Multi-input accumulation: proven first, then largest satoshis first so input count stays minimal.
+	sorted := slices.Clone(cands)
+	slices.SortStableFunc(sorted, func(a, b reservedUTXO) int {
+		aMined := a.UTXOStatus == "mined"
+		bMined := b.UTXOStatus == "mined"
+		if aMined != bMined {
+			if aMined {
+				return -1
+			}
+			return 1
+		}
+		if a.Satoshis != b.Satoshis {
+			if a.Satoshis > b.Satoshis {
+				return -1
+			}
+			return 1
+		}
+		return int(a.ID - b.ID)
+	})
+	var out []reservedUTXO
+	var sum uint64
+	for _, c := range sorted {
+		out = append(out, c)
+		sum += c.Satoshis
+		if sum >= target {
+			break
+		}
+	}
+	return out, sum
+}
+
+func (e *Engine) attachReservedParents(ctx context.Context, utxos []reservedUTXO) error {
+	for i := range utxos {
+		tx, err := e.LoadParsedTx(ctx, utxos[i].TxID)
+		if err != nil || tx == nil {
+			// Fallback: fetch from Chain if configured.
+			if b, bErr := e.svc.GetBEEF(ctx, utxos[i].TxID, nil); bErr == nil && b != nil {
+				tx = b.FindTransaction(utxos[i].TxID)
+			}
+		}
+		if tx == nil {
+			return fmt.Errorf("wallet: parent transaction %s missing for UTXO %s:%d", utxos[i].TxID, utxos[i].TxID, utxos[i].Vout)
+		}
+		utxos[i].SourceTx = tx
 	}
 	return nil
 }
 
-func applyGuardSpendContext(ctx context.Context, overrideGuard, skipGuard, isPureSendWith, hasSweepAll bool, outTotal uint64) context.Context {
-	if overrideGuard || skipGuard {
-		return WithOverrideGuard(ctx)
+func (e *Engine) releaseTxReservation(ctx context.Context, txRowID int64) {
+	if e.sqlDB == nil || txRowID <= 0 {
+		return
 	}
-	if isPureSendWith {
-		return ctx
-	}
-	if hasSweepAll {
-		return withSweepAllExternalSpend(ctx)
-	}
-	return withExternalSpend(ctx, outTotal)
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+	_, _ = e.sqlDB.ExecContext(ctx, `UPDATE wallet_outputs SET reserved_by_tx_id = 0 WHERE reserved_by_tx_id = ?`, txRowID)
+	_, _ = e.sqlDB.ExecContext(ctx, `DELETE FROM wallet_outputs WHERE tx_row_id = ?`, txRowID)
+	_, _ = e.sqlDB.ExecContext(ctx, `DELETE FROM wallet_txs WHERE id = ?`, txRowID)
 }
 
-func (e *Engine) retryCreateActionAfterReclaim(ctx context.Context, args sdkwallet.CreateActionArgs, orig string, origErr error) (*sdkwallet.CreateActionResult, error) {
-	var res *sdkwallet.CreateActionResult
-	err := origErr
-	// 1. If static FundAddress() deposits are waiting in BasketFunding, absorb into native BRC-29 "default".
-	if absorbed, aErr := e.AbsorbFundingBasket(ctx); aErr != nil {
-		e.logf("wallet: CreateAction funding-basket absorb failed: %v", aErr)
-	} else if absorbed > 0 {
-		res, err = e.callTBCreateAction(ctx, args, orig)
-	}
-	// 2. If funds are split across StrategyThroughput baskets (default + reserve + fuel) such that no
-	// single basket covers this action alone, reclaim just enough reserve/fuel into "default" and retry!
-	if err == nil || !isNotEnoughFunds(err) {
-		return res, err
-	}
-	var needed uint64
-	for _, o := range args.Outputs {
-		if o.Satoshis != primitives.SweepMaxSatoshis {
-			needed += o.Satoshis
+// -----------------------------------------------------------------------------
+// BRC-100 CreateAction, SignAction, AbortAction
+// -----------------------------------------------------------------------------
+
+func (e *Engine) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, _ string) (*sdkwallet.CreateActionResult, error) {
+	signAndProc := true
+	noSend := false
+	acceptDelayed := e.profile.DefaultAcceptDelayed
+	if args.Options != nil {
+		if args.Options.SignAndProcess != nil {
+			signAndProc = *args.Options.SignAndProcess
+		}
+		if args.Options.NoSend != nil {
+			noSend = *args.Options.NoSend
+		}
+		if args.Options.AcceptDelayedBroadcast != nil {
+			acceptDelayed = *args.Options.AcceptDelayedBroadcast
 		}
 	}
-	reclaimed, rErr := e.reclaimPoolToDefault(ctx, needed+e.estimateFeeSats(ctx, 4, len(args.Outputs)+1))
-	if rErr != nil {
-		e.logf("wallet: CreateAction pool reclaim failed: %v", rErr)
-		return res, err
-	}
-	if reclaimed > 0 {
-		return e.callTBCreateAction(ctx, args, orig)
-	}
-	return res, err
-}
 
-// callTBCreateAction is the single serialized chokepoint around e.tb.CreateAction.
-// For live auto-funded sends (SignAndProcess=true, NoSend=false, no explicit inputs/SweepMax),
-// it reserves UTXOs under e.actionMu in <1ms with SignAndProcess=false and then runs SignAction
-// + live HTTP PostFromBEEF OUTSIDE e.actionMu so all fuel UTXOs broadcast in parallel (PERF-4).
-func (e *Engine) callTBCreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {
-	orig := e.normalizeOrig(originator)
-	isNoSend := args.Options != nil && args.Options.NoSend != nil && *args.Options.NoSend
-	isSignLater := args.Options != nil && args.Options.SignAndProcess != nil && !*args.Options.SignAndProcess
-	isPureSendWith := len(args.Inputs) == 0 && len(args.Outputs) == 0 && args.Options != nil && len(args.Options.SendWith) > 0
-	hasSweepAll := hasSweepMaxOutput(args.Outputs)
-
-	if !isNoSend && !isSignLater && !isPureSendWith && !hasSweepAll && len(args.Inputs) == 0 && len(args.Outputs) > 0 {
-		return e.createActionTwoPhase(ctx, args, orig)
-	}
-
-	callCtx, errSink := withPostErrSink(ctx)
-	var (
-		res *sdkwallet.CreateActionResult
-		err error
-	)
-	if isPureSendWith {
-		// Pure SendWith broadcasts an ALREADY-reserved NoSend tx over live HTTP ARC:
-		// NEVER hold e.actionMu across network RTT so concurrent buyer broadcasts run in parallel!
-		res, err = e.tb.CreateAction(callCtx, args, orig)
-	} else {
-		e.actionMu.Lock()
-		res, err = e.tb.CreateAction(callCtx, args, orig)
-		e.actionMu.Unlock()
-	}
-	if _, sinkErr := e.resolvePostErrSink(ctx, errSink, err); sinkErr != nil {
-		return nil, sinkErr
-	}
+	extInputs, inBeef, extSum, extraScriptBytes, err := e.parseExternalActionInputs(args)
 	if err != nil {
-		return nil, e.markBroadcastUnknownIfRes(ctx, res, err)
+		return nil, err
 	}
-	return res, nil
-}
 
-func hasSweepMaxOutput(outputs []sdkwallet.CreateActionOutput) bool {
-	for _, o := range outputs {
-		if o.Satoshis == primitives.SweepMaxSatoshis {
-			return true
+	plannedOuts, outSum, extOutSum := buildPlannedOutputs(args.Outputs, e.fundScript)
+	fees := e.activeFees(ctx)
+
+	estWalletIns := 1
+	if extSum > outSum {
+		estWalletIns = 0
+	}
+	estBytes := 12 + extraScriptBytes + estWalletIns*149 + (len(plannedOuts)+1)*34
+	estFee, fErr := fees.For(estBytes)
+	if fErr != nil {
+		return nil, fErr
+	}
+
+	var needFromWallet uint64
+	if outSum+estFee > extSum {
+		needFromWallet = (outSum + estFee) - extSum
+	}
+
+	ref := randomActionRef()
+	txRowID, walletIns, walletSum, err := e.reserveWalletUTXOsWithWait(ctx, ref, args.Description, args.Labels, needFromWallet, nil)
+	if err != nil {
+		return nil, err
+	}
+	rollback := func() { e.releaseTxReservation(ctx, txRowID) }
+
+	// Check multi-input fee bump: if many small UTXOs were combined, ensure total inputs cover multi-input fee!
+	actualEstBytes := 12 + extraScriptBytes + len(walletIns)*149 + (len(plannedOuts)+1)*34
+	actualEstFee, fErr := fees.For(actualEstBytes)
+	if fErr != nil {
+		rollback()
+		return nil, fErr
+	}
+	if extSum+walletSum < outSum+actualEstFee {
+		// Re-reserve with full multi-input fee estimate.
+		rollback()
+		need2 := (outSum + actualEstFee) - extSum
+		txRowID, walletIns, _, err = e.reserveWalletUTXOsWithWait(ctx, ref, args.Description, args.Labels, need2, nil)
+		if err != nil {
+			return nil, err
 		}
 	}
-	return false
+
+	if err := e.attachReservedParents(ctx, walletIns); err != nil {
+		e.releaseTxReservation(ctx, txRowID)
+		return nil, err
+	}
+
+	version := uint32(1)
+	if args.Version != nil && *args.Version > 0 {
+		version = *args.Version
+	}
+	var lockTime uint32
+	if args.LockTime != nil {
+		lockTime = *args.LockTime
+	}
+
+	hint := externalSpendFromCtx(ctx)
+	extSpend := extOutSum
+	if hint.set {
+		if !hint.sweepAll {
+			extSpend = hint.sats
+		}
+	}
+
+	if !signAndProc {
+		return e.buildTwoPhaseUnsignedAction(ctx, txRowID, ref, extInputs, inBeef, walletIns, plannedOuts, version, lockTime, extSpend, fees)
+	}
+
+	return e.finishSignedAction(ctx, txRowID, ref, extInputs, inBeef, walletIns, plannedOuts, version, lockTime, extSpend, fees, noSend, acceptDelayed)
 }
 
-func (e *Engine) createActionTwoPhase(ctx context.Context, args sdkwallet.CreateActionArgs, orig string) (*sdkwallet.CreateActionResult, error) {
-	phase1Args := args
-	optsCopy := sdkwallet.CreateActionOptions{}
-	if args.Options != nil {
-		optsCopy = *args.Options
+func (e *Engine) parseExternalActionInputs(args sdkwallet.CreateActionArgs) ([]pendingExternalInput, *transaction.Beef, uint64, int, error) {
+	if len(args.Inputs) == 0 {
+		return nil, nil, 0, 0, nil
 	}
-	signFalse := false
-	optsCopy.SignAndProcess = &signFalse
-	phase1Args.Options = &optsCopy
+	if len(args.InputBEEF) == 0 {
+		return nil, nil, 0, 0, fmt.Errorf("%w: InputBEEF required when CreateAction specifies external Inputs", ErrInvalidArgs)
+	}
+	inBeef, _, _, err := guard.ParseBEEF(args.InputBEEF, guard.DefaultBound)
+	if err != nil || inBeef == nil {
+		return nil, nil, 0, 0, fmt.Errorf("%w: invalid InputBEEF: %v", ErrInvalidArgs, err)
+	}
+	out := make([]pendingExternalInput, 0, len(args.Inputs))
+	var sum uint64
+	var extraBytes int
+	for i, in := range args.Inputs {
+		srcID := in.Outpoint.Txid.String()
+		srcTx := inBeef.FindTransaction(srcID)
+		if srcTx == nil || int(in.Outpoint.Index) >= len(srcTx.Outputs) || srcTx.Outputs[in.Outpoint.Index] == nil {
+			return nil, nil, 0, 0, fmt.Errorf("%w: external input %d (%s.%d) missing from InputBEEF", ErrInvalidArgs, i, srcID, in.Outpoint.Index)
+		}
+		prevOut := srcTx.Outputs[in.Outpoint.Index]
+		seq := uint32(transaction.DefaultSequenceNumber)
+		if in.SequenceNumber != nil {
+			seq = *in.SequenceNumber
+		}
+		uLen := in.UnlockingScriptLength
+		if len(in.UnlockingScript) > 0 {
+			uLen = uint32(len(in.UnlockingScript))
+		} else if uLen == 0 {
+			uLen = 108
+		}
+		extraBytes += 41 + int(uLen)
+		sum += prevOut.Satoshis
+		out = append(out, pendingExternalInput{
+			TxID:                  srcID,
+			Vout:                  in.Outpoint.Index,
+			Satoshis:              prevOut.Satoshis,
+			LockingScript:         append([]byte(nil), (*prevOut.LockingScript)...),
+			UnlockingScript:       append([]byte(nil), in.UnlockingScript...),
+			UnlockingScriptLength: uLen,
+			SequenceNumber:        seq,
+		})
+	}
+	return out, inBeef, sum, extraBytes, nil
+}
 
-	e.actionMu.Lock()
-	created, cErr := e.tb.CreateAction(ctx, phase1Args, orig)
-	e.actionMu.Unlock()
-	if cErr != nil {
-		return nil, cErr
-	}
-	if created == nil || created.SignableTransaction == nil {
-		return nil, errors.New("wallet: two-phase CreateAction did not return SignableTransaction")
-	}
-	signOpts := &sdkwallet.SignActionOptions{}
-	if args.Options != nil {
-		signOpts.AcceptDelayedBroadcast = args.Options.AcceptDelayedBroadcast
-		signOpts.ReturnTXIDOnly = args.Options.ReturnTXIDOnly
-		signOpts.SendWith = args.Options.SendWith
-	}
-	signed, preBroadcast, sErr := e.signActionGuardedWithOrigin(ctx, sdkwallet.SignActionArgs{
-		Reference: created.SignableTransaction.Reference,
-		Options:   signOpts,
-	}, orig, false)
-	if sErr != nil {
-		if preBroadcast && !IsUncertainBroadcastError(sErr) {
-			if _, aErr := e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, orig); aErr != nil {
-				e.logf("wallet: abort signable action: %v", aErr)
+func buildPlannedOutputs(outs []sdkwallet.CreateActionOutput, fundScript *script.Script) ([]pendingPlannedOutput, uint64, uint64) {
+	planned := make([]pendingPlannedOutput, 0, len(outs)+1)
+	var outSum, extOutSum uint64
+	fundBytes := []byte(*fundScript)
+	for _, o := range outs {
+		basket := strings.TrimSpace(o.Basket)
+		keyKind := KeyKindCustom
+		if bytes.Equal(o.LockingScript, fundBytes) {
+			keyKind = KeyKindFund
+			if basket == "" {
+				basket = BasketDefault
 			}
 		}
-		return nil, sErr
+		outSum += o.Satoshis
+		if !IsSpendingBasket(basket) {
+			extOutSum += o.Satoshis
+		}
+		planned = append(planned, pendingPlannedOutput{
+			LockingScript:      append([]byte(nil), o.LockingScript...),
+			Satoshis:           o.Satoshis,
+			Basket:             basket,
+			KeyKind:            keyKind,
+			Tags:               NormalizeActionLabels(o.Tags...),
+			CustomInstructions: o.CustomInstructions,
+			OutputDescription:  o.OutputDescription,
+		})
 	}
+	return planned, outSum, extOutSum
+}
+
+func (e *Engine) buildTwoPhaseUnsignedAction(
+	ctx context.Context,
+	txRowID int64,
+	ref string,
+	extInputs []pendingExternalInput,
+	inBeef *transaction.Beef,
+	walletIns []reservedUTXO,
+	plannedOuts []pendingPlannedOutput,
+	version, lockTime uint32,
+	extSpend uint64,
+	fees interface{ For(int) (uint64, error) },
+) (*sdkwallet.CreateActionResult, error) {
+	var inSum, outSum uint64
+	var extBytes int
+	for _, ei := range extInputs {
+		inSum += ei.Satoshis
+		extBytes += 41 + int(ei.UnlockingScriptLength)
+	}
+	for _, wi := range walletIns {
+		inSum += wi.Satoshis
+	}
+	for _, po := range plannedOuts {
+		outSum += po.Satoshis
+	}
+
+	dust := DefaultNetworkFees.Dust
+	estSizeWithChange := 10 + extBytes + len(walletIns)*149 + (len(plannedOuts)+1)*34
+	feeSats, err := fees.For(estSizeWithChange)
+	if err != nil {
+		e.releaseTxReservation(ctx, txRowID)
+		return nil, err
+	}
+	if inSum < outSum+feeSats {
+		e.releaseTxReservation(ctx, txRowID)
+		return nil, fmt.Errorf("%w: inputs %d < outputs %d + fee %d", ErrInsufficient, inSum, outSum, feeSats)
+	}
+
+	outsWithChange := slices.Clone(plannedOuts)
+	if rest := inSum - outSum - feeSats; rest >= dust {
+		outsWithChange = append(outsWithChange, pendingPlannedOutput{
+			LockingScript: append([]byte(nil), (*e.fundScript)...),
+			Satoshis:      rest,
+			Basket:        BasketDefault,
+			KeyKind:       KeyKindFund,
+			IsChange:      true,
+		})
+	} else {
+		feeSats = inSum - outSum
+	}
+
+	tx := e.assembleUnsignedSkeleton(extInputs, inBeef, walletIns, outsWithChange, version, lockTime)
+	signableBEEF, err := SafeAtomicBEEF(tx)
+	if err != nil {
+		e.releaseTxReservation(ctx, txRowID)
+		return nil, fmt.Errorf("wallet: encode signable BEEF: %w", err)
+	}
+
+	meta := pendingActionMeta{
+		ExternalInputs: extInputs,
+		WalletInputs:   walletIns,
+		Outputs:        outsWithChange,
+		LockTime:       lockTime,
+		Version:        version,
+		FeeSats:        feeSats,
+		ExternalSpend:  extSpend,
+	}
+	metaBytes, _ := json.Marshal(meta)
+
+	var rawInBeef []byte
+	if inBeef != nil {
+		rawInBeef, _ = inBeef.Bytes()
+	}
+
+	e.utxoMu.Lock()
+	_, uErr := e.sqlDB.ExecContext(ctx, `
+		UPDATE wallet_txs
+		SET pending_json = ?, atomic_beef = ?, fee_sats = ?, external_spend = ?, version = ?, lock_time = ?, updated_at = ?
+		WHERE id = ?`,
+		string(metaBytes), rawInBeef, feeSats, extSpend, version, lockTime, time.Now().Unix(), txRowID,
+	)
+	e.utxoMu.Unlock()
+	if uErr != nil {
+		e.releaseTxReservation(ctx, txRowID)
+		return nil, uErr
+	}
+
 	return &sdkwallet.CreateActionResult{
-		Txid:            signed.Txid,
-		Tx:              signed.Tx,
-		SendWithResults: signed.SendWithResults,
+		SignableTransaction: &sdkwallet.SignableTransaction{
+			Reference: []byte(ref),
+			Tx:        signableBEEF,
+		},
 	}, nil
 }
 
-func (e *Engine) resolvePostErrSink(ctx context.Context, errSink *postErrSink, primaryErr error) (bool, error) {
-	sinkTxID, sinkErr := errSink.get()
-	if sinkErr == nil {
-		return false, nil
-	}
-	var mErr error
-	if errors.Is(sinkErr, ErrBroadcastUnknown) && sinkTxID != "" {
-		if mErr = e.MarkSubmissionUnknown(ctx, sinkTxID); mErr != nil {
-			e.logf("wallet: mark submission_unknown %s failed: %v", sinkTxID, mErr)
+func (e *Engine) assembleUnsignedSkeleton(
+	extInputs []pendingExternalInput,
+	inBeef *transaction.Beef,
+	walletIns []reservedUTXO,
+	outs []pendingPlannedOutput,
+	version, lockTime uint32,
+) *transaction.Transaction {
+	tx := transaction.NewTransaction()
+	tx.Version = version
+	tx.LockTime = lockTime
+	for _, ei := range extInputs {
+		var srcTx *transaction.Transaction
+		if inBeef != nil {
+			srcTx = inBeef.FindTransaction(ei.TxID)
 		}
+		h, _ := chainhash.NewHashFromHex(ei.TxID)
+		var us *script.Script
+		if len(ei.UnlockingScript) > 0 {
+			s := script.Script(append([]byte(nil), ei.UnlockingScript...))
+			us = &s
+		}
+		tx.AddInput(&transaction.TransactionInput{
+			SourceTXID:        h,
+			SourceTxOutIndex:  ei.Vout,
+			SourceTransaction: srcTx,
+			UnlockingScript:   us,
+			SequenceNumber:    ei.SequenceNumber,
+		})
 	}
-	preBroadcast := errSink.isPreBroadcast()
-	outErr := sinkErr
-	if primaryErr != nil {
-		outErr = fmt.Errorf("%w (%w)", sinkErr, primaryErr)
+	for _, wi := range walletIns {
+		h, _ := chainhash.NewHashFromHex(wi.TxID)
+		tx.AddInput(&transaction.TransactionInput{
+			SourceTXID:        h,
+			SourceTxOutIndex:  wi.Vout,
+			SourceTransaction: wi.SourceTx,
+			SequenceNumber:    transaction.DefaultSequenceNumber,
+		})
 	}
-	if mErr != nil {
-		return preBroadcast, errors.Join(outErr, fmt.Errorf("mark submission_unknown: %w", mErr))
+	for _, po := range outs {
+		ls := script.Script(append([]byte(nil), po.LockingScript...))
+		tx.AddOutput(&transaction.TransactionOutput{
+			Satoshis:      po.Satoshis,
+			LockingScript: &ls,
+		})
 	}
-	return preBroadcast, outErr
+	return tx
 }
 
-func (e *Engine) markBroadcastUnknownIfRes(ctx context.Context, res *sdkwallet.CreateActionResult, err error) error {
-	if errors.Is(err, ErrBroadcastUnknown) && res != nil && !res.Txid.IsEqual(&chainhash.Hash{}) {
-		if mErr := e.MarkSubmissionUnknown(ctx, res.Txid.String()); mErr != nil {
-			e.logf("wallet: mark submission_unknown %s failed: %v", res.Txid.String(), mErr)
-			return errors.Join(err, fmt.Errorf("mark submission_unknown: %w", mErr))
-		}
-	}
-	return err
-}
-
-// signActionGuarded is the single chokepoint around e.tb.SignAction.
-// It attaches a postErrSink, marks uncertain broadcasts as submission_unknown, and caches signed txs.
-func (e *Engine) signActionGuarded(ctx context.Context, args sdkwallet.SignActionArgs, originator string, wakeFuel bool) (*sdkwallet.SignActionResult, error) {
-	res, _, err := e.signActionGuardedWithOrigin(ctx, args, originator, wakeFuel)
-	return res, err
-}
-
-func (e *Engine) signActionGuardedWithOrigin(ctx context.Context, args sdkwallet.SignActionArgs, originator string, wakeFuel bool) (*sdkwallet.SignActionResult, bool, error) {
-	if args.Options == nil {
-		args.Options = &sdkwallet.SignActionOptions{}
-	}
-	if args.Options.AcceptDelayedBroadcast == nil {
-		d := e.profile.DefaultAcceptDelayed
-		args.Options.AcceptDelayedBroadcast = &d
-	}
-	callCtx, errSink := withPostErrSink(ctx)
-	res, err := e.tb.SignAction(callCtx, args, e.normalizeOrig(originator))
-	if preBroadcast, sinkErr := e.resolvePostErrSink(ctx, errSink, err); sinkErr != nil {
-		return nil, preBroadcast, sinkErr
-	}
-	if err != nil {
-		if errors.Is(err, ErrBroadcastUnknown) && res != nil && !res.Txid.IsEqual(&chainhash.Hash{}) {
-			if mErr := e.MarkSubmissionUnknown(ctx, res.Txid.String()); mErr != nil {
-				e.logf("wallet: mark submission_unknown %s failed: %v", res.Txid.String(), mErr)
-				return nil, !IsUncertainBroadcastError(err), errors.Join(err, fmt.Errorf("mark submission_unknown: %w", mErr))
-			}
-		}
-		return nil, !IsUncertainBroadcastError(err), err
-	}
-	if res != nil && len(res.Tx) > 0 {
-		if _, parsed, _, pErr := guard.ParseBEEF(res.Tx, guard.DefaultBound); pErr == nil && parsed != nil {
-			e.txCache.Put(parsed.TxID().String(), parsed)
-		}
-	}
-	if wakeFuel {
-		e.fuel.Wake()
-	}
-	return res, false, nil
-}
-
-// runExplicitSignAction executes the two-phase CreateAction(SignAndProcess=false) -> custom input signing ->
-// SignAction lifecycle through the single guarded chokepoints (actionMu, postErrSink, MarkSubmissionUnknown).
-func (e *Engine) runExplicitSignAction(
+func (e *Engine) finishSignedAction(
 	ctx context.Context,
-	createArgs sdkwallet.CreateActionArgs,
-	zeroExternalSpend bool,
-	buildSpends func(tx *transaction.Transaction) (map[uint32]sdkwallet.SignActionSpend, error),
-	acceptDelayed bool,
-	wakeFuel bool,
-) (*sdkwallet.SignActionResult, error) {
-	created, err := e.callTBCreateAction(ctx, createArgs, e.cfg.Originator)
+	txRowID int64,
+	ref string,
+	extInputs []pendingExternalInput,
+	inBeef *transaction.Beef,
+	walletIns []reservedUTXO,
+	plannedOuts []pendingPlannedOutput,
+	version, lockTime uint32,
+	extSpend uint64,
+	fees interface{ For(int) (uint64, error) },
+	noSend, acceptDelayed bool,
+) (*sdkwallet.CreateActionResult, error) {
+	tx, finalOuts, feeSats, err := e.buildAndSignIterative(extInputs, inBeef, walletIns, plannedOuts, version, lockTime, fees)
 	if err != nil {
+		e.releaseTxReservation(ctx, txRowID)
 		return nil, err
 	}
-	if created == nil || created.SignableTransaction == nil {
-		return nil, errors.New("wallet: CreateAction did not return SignableTransaction")
+	if err := chronicleVerifyAllInputs(tx); err != nil {
+		e.releaseTxReservation(ctx, txRowID)
+		return nil, err
 	}
-	tx, err := transaction.NewTransactionFromBEEF(created.SignableTransaction.Tx)
-	if err != nil {
-		if _, aErr := e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, e.cfg.Originator); aErr != nil {
-			e.logf("wallet: abort signable action: %v", aErr)
+
+	txidHash := tx.TxID()
+	txid := txidHash.String()
+	beef, bErr := SafeAtomicBEEF(tx)
+	if bErr != nil {
+		e.releaseTxReservation(ctx, txRowID)
+		return nil, bErr
+	}
+
+	if noSend {
+		if err := e.commitActionTx(ctx, txRowID, tx, beef, walletIns, finalOuts, StatusNoSend, feeSats, extSpend, nil, 0); err != nil {
+			e.releaseTxReservation(ctx, txRowID)
+			return nil, err
 		}
-		return nil, err
+		e.txCache.Put(txid, tx)
+		return &sdkwallet.CreateActionResult{Txid: *txidHash, Tx: beef}, nil
 	}
-	spends, err := buildSpends(tx)
-	if err != nil {
-		if _, aErr := e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, e.cfg.Originator); aErr != nil {
-			e.logf("wallet: abort signable action: %v", aErr)
+
+	if acceptDelayed {
+		if err := e.commitActionTx(ctx, txRowID, tx, beef, walletIns, finalOuts, StatusSending, feeSats, extSpend, nil, 0); err != nil {
+			e.releaseTxReservation(ctx, txRowID)
+			return nil, err
 		}
-		return nil, err
+		e.txCache.Put(txid, tx)
+		return &sdkwallet.CreateActionResult{Txid: *txidHash, Tx: beef}, nil
 	}
-	signCtx := ctx
-	if zeroExternalSpend {
-		signCtx = withExternalSpend(ctx, 0)
-	}
-	res, preBroadcast, err := e.signActionGuardedWithOrigin(signCtx, sdkwallet.SignActionArgs{
-		Reference: created.SignableTransaction.Reference,
-		Spends:    spends,
-		Options: &sdkwallet.SignActionOptions{
-			AcceptDelayedBroadcast: &acceptDelayed,
-		},
-	}, e.cfg.Originator, wakeFuel)
-	if err != nil {
-		if preBroadcast && !IsUncertainBroadcastError(err) {
-			if _, aErr := e.tb.AbortAction(ctx, sdkwallet.AbortActionArgs{Reference: created.SignableTransaction.Reference}, e.cfg.Originator); aErr != nil {
-				e.logf("wallet: abort signable action: %v", aErr)
-			}
+
+	mp, height, sendErr := e.broadcastGuarded(ctx, tx, feeSats, extSpend)
+	if sendErr != nil {
+		if errors.Is(sendErr, ErrSpendRejected) {
+			e.releaseTxReservation(ctx, txRowID)
+			return nil, sendErr
 		}
+		// Broadcast outcome uncertain or post-submit error: persist as submission_unknown so inputs stay locked!
+		_ = e.commitActionTx(ctx, txRowID, tx, beef, walletIns, finalOuts, StatusSubmissionUnknown, feeSats, extSpend, nil, 0)
+		e.txCache.Put(txid, tx)
+		return nil, sendErr
+	}
+
+	st := StatusUnproven
+	storedBeef := beef
+	if mp != nil {
+		st = StatusCompleted
+		tx.MerklePath = mp
+		if mb, mErr := SafeAtomicBEEF(tx); mErr == nil {
+			storedBeef = mb
+		}
+	}
+	if err := e.commitActionTx(ctx, txRowID, tx, storedBeef, walletIns, finalOuts, st, feeSats, extSpend, mp, height); err != nil {
 		return nil, err
 	}
-	return res, nil
-}
-
-func (e *Engine) SignAction(ctx context.Context, args sdkwallet.SignActionArgs, originator string) (*sdkwallet.SignActionResult, error) {
-	return e.signActionGuarded(ctx, args, originator, true)
-}
-
-func (e *Engine) AbortAction(ctx context.Context, args sdkwallet.AbortActionArgs, originator string) (*sdkwallet.AbortActionResult, error) {
-	return e.tb.AbortAction(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) ListActions(ctx context.Context, args sdkwallet.ListActionsArgs, originator string) (*sdkwallet.ListActionsResult, error) {
-	return e.tb.ListActions(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) InternalizeAction(ctx context.Context, args sdkwallet.InternalizeActionArgs, originator string) (*sdkwallet.InternalizeActionResult, error) {
-	args.Description = ensureDesc(args.Description, "nektar internalize action")
-	parsed, err := e.resolveIncomingActionTx(ctx, args.Tx)
-	if err != nil {
-		return nil, err
-	}
-
-	// Mark incoming internalization so go-wallet-toolbox BackgroundBroadcast never debits buyer
-	// change against the receiver's SpendGuard, and capture any swallowed broadcast errors.
-	intCtx, errSink := withPostErrSink(WithIncomingInternalize(ctx))
-	res, err := e.tb.InternalizeAction(intCtx, args, e.normalizeOrig(originator))
-	if err != nil {
-		return nil, err
-	}
-	if sinkTxID, sinkErr := errSink.get(); sinkErr != nil {
-		e.logf("wallet: InternalizeAction background broadcast warning for %s: %v", sinkTxID, sinkErr)
-	}
-	e.txCache.Put(parsed.TxID().String(), parsed)
+	e.txCache.Put(txid, tx)
 	e.fuel.Wake()
-	return res, nil
+	_ = ref
+	return &sdkwallet.CreateActionResult{Txid: *txidHash, Tx: beef}, nil
 }
 
-func (e *Engine) resolveIncomingActionTx(ctx context.Context, beefBytes []byte) (*transaction.Transaction, error) {
-	if preTx := PreverifiedTxFromCtx(ctx); preTx != nil {
-		// Upstream caller (e.g. HandlePurchase / verifyBRC105Payment) ALREADY ran full consensus
-		// VerifyCounterpartyPaymentBEEF against the witnessed ChainTracker — skip duplicate ParseBEEF + spv.Verify!
-		return preTx, nil
+// buildAndSignIterative mirrors bcommon/mint's exact iterative fee loop while supporting mixed
+// external covenant inputs + multiple wallet inputs (signed via bwallet.Signer unlockers outside SQLite locks).
+func (e *Engine) buildAndSignIterative(
+	extInputs []pendingExternalInput,
+	inBeef *transaction.Beef,
+	walletIns []reservedUTXO,
+	plannedOuts []pendingPlannedOutput,
+	version, lockTime uint32,
+	fees interface{ For(int) (uint64, error) },
+) (*transaction.Transaction, []pendingPlannedOutput, uint64, error) {
+	var inSum, outSum uint64
+	for _, ei := range extInputs {
+		inSum += ei.Satoshis
 	}
-	// Run full consensus go-sdk/spv.Verify (coinbase maturity 100, confiscation maturity 1000,
-	// finality with 11-block MTP, out<=in overspend, duplicate inputs, era scripts, BUMP verification)
-	// before accepting any incoming BEEF into wallet storage.
-	parsedBeef, parsed, _, pErr := guard.ParseBEEF(beefBytes, guard.DefaultBound)
-	if pErr != nil {
-		return nil, fmt.Errorf("wallet: InternalizeAction invalid BEEF: %w", pErr)
+	for _, wi := range walletIns {
+		inSum += wi.Satoshis
 	}
-	if parsed == nil {
-		return nil, errors.New("wallet: InternalizeAction invalid BEEF: nil transaction")
+	for _, po := range plannedOuts {
+		outSum += po.Satoshis
 	}
-	if e.cfg.Tracker == nil {
-		return nil, ErrNoChain
+	unlockers := make([]transaction.UnlockingScriptTemplate, len(walletIns))
+	for i, wi := range walletIns {
+		u, err := e.unlockerForUTXO(wi)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		unlockers[i] = u
 	}
-	if parsed.MerklePath == nil {
-		hydrateInputs(parsed, parsedBeef, e.txCache, e.svc.dbLoader(ctx), 0, e.cfg.MaxUnprovenDepth)
-		if !e.cfg.InMemoryStore && e.cfg.MaxUnprovenDepth > 0 {
-			if depth := CountUnminedAncestors(parsed, e.cfg.MaxUnprovenDepth+2); depth > e.cfg.MaxUnprovenDepth {
-				return nil, fmt.Errorf("%w: incoming tx %s has %d unconfirmed ancestors (max %d)", ErrDepthExceeded, parsed.TxID().String(), depth, e.cfg.MaxUnprovenDepth)
+
+	fee, err := fees.For(0)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	dust := DefaultNetworkFees.Dust
+
+	for pass := 0; pass < 6; pass++ {
+		if inSum < outSum+fee {
+			return nil, nil, 0, fmt.Errorf("%w: inputs %d < outputs %d + fee %d", ErrInsufficient, inSum, outSum, fee)
+		}
+		outs := slices.Clone(plannedOuts)
+		if rest := inSum - outSum - fee; rest >= dust {
+			outs = append(outs, pendingPlannedOutput{
+				LockingScript: append([]byte(nil), (*e.fundScript)...),
+				Satoshis:      rest,
+				Basket:        BasketDefault,
+				KeyKind:       KeyKindFund,
+				IsChange:      true,
+			})
+		}
+		tx := transaction.NewTransaction()
+		tx.Version = version
+		tx.LockTime = lockTime
+		for _, ei := range extInputs {
+			var srcTx *transaction.Transaction
+			if inBeef != nil {
+				srcTx = inBeef.FindTransaction(ei.TxID)
+			}
+			h, _ := chainhash.NewHashFromHex(ei.TxID)
+			s := script.Script(append([]byte(nil), ei.UnlockingScript...))
+			tx.AddInput(&transaction.TransactionInput{
+				SourceTXID:        h,
+				SourceTxOutIndex:  ei.Vout,
+				SourceTransaction: srcTx,
+				UnlockingScript:   &s,
+				SequenceNumber:    ei.SequenceNumber,
+			})
+		}
+		for i, wi := range walletIns {
+			tx.AddInputFromTx(wi.SourceTx, wi.Vout, unlockers[i])
+		}
+		for _, po := range outs {
+			ls := script.Script(append([]byte(nil), po.LockingScript...))
+			tx.AddOutput(&transaction.TransactionOutput{
+				Satoshis:      po.Satoshis,
+				LockingScript: &ls,
+			})
+		}
+		if err := e.signWalletInputsOnly(tx, len(extInputs), unlockers); err != nil {
+			return nil, nil, 0, err
+		}
+		need, err := fees.For(tx.Size())
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		actualFee := inSum - tx.TotalOutputSatoshis()
+		if need <= actualFee {
+			return tx, outs, actualFee, nil
+		}
+		fee, err = fees.For(tx.Size() + 2*len(tx.Inputs))
+		if err != nil {
+			return nil, nil, 0, err
+		}
+	}
+	return nil, nil, 0, errors.New("wallet: fee calculation did not converge")
+}
+
+func (e *Engine) signWalletInputsOnly(tx *transaction.Transaction, offset int, unlockers []transaction.UnlockingScriptTemplate) error {
+	for i, u := range unlockers {
+		idx := offset + i
+		us, err := u.Sign(tx, uint32(idx))
+		if err != nil {
+			return fmt.Errorf("wallet: sign input %d: %w", idx, err)
+		}
+		tx.Inputs[idx].UnlockingScript = us
+	}
+	return nil
+}
+
+func (e *Engine) commitActionTx(
+	ctx context.Context,
+	txRowID int64,
+	tx *transaction.Transaction,
+	beef []byte,
+	walletIns []reservedUTXO,
+	outs []pendingPlannedOutput,
+	status string,
+	feeSats, extSpend uint64,
+	mp *transaction.MerklePath,
+	height uint32,
+) error {
+	txid := tx.TxID().String()
+	maxInDepth := 0
+	for _, wi := range walletIns {
+		if wi.UTXOStatus != "mined" && wi.UnprovenDepth+1 > maxInDepth {
+			maxInDepth = wi.UnprovenDepth + 1
+		}
+	}
+	if mp == nil && maxInDepth == 0 {
+		maxInDepth = 1
+	}
+	if mp != nil {
+		maxInDepth = 0
+	}
+
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbTx.Rollback() }()
+
+	now := time.Now().Unix()
+	var bumpBytes []byte
+	if mp != nil {
+		bumpBytes = mp.Bytes()
+		if height == 0 {
+			height = mp.BlockHeight
+		}
+	}
+
+	if _, err := dbTx.ExecContext(ctx, `
+		UPDATE wallet_txs
+		SET txid = ?, status = ?, satoshis = ?, external_spend = ?, fee_sats = ?,
+		    raw_tx = ?, atomic_beef = ?, pending_json = '', bump = ?, block_height = ?,
+		    version = ?, lock_time = ?, updated_at = ?
+		WHERE id = ?`,
+		txid, status, -int64(extSpend+feeSats), extSpend, feeSats,
+		tx.Bytes(), beef, bumpBytes, height, tx.Version, tx.LockTime, now, txRowID,
+	); err != nil {
+		return err
+	}
+
+	switch status {
+	case StatusNoSend, StatusSending:
+		// Keep inputs reserved (spendable=1, reserved_by_tx_id=txRowID) until broadcast completes.
+	default:
+		// Completed, unproven, or submission_unknown: mark wallet inputs spent!
+		for _, wi := range walletIns {
+			if _, err := dbTx.ExecContext(ctx, `
+				UPDATE wallet_outputs
+				SET spendable = 0, reserved_by_tx_id = 0, spent_by_tx_id = ?
+				WHERE id = ?`, txRowID, wi.ID); err != nil {
+				return err
+			}
+		}
+		for _, in := range tx.Inputs {
+			if in != nil && in.SourceTXID != nil {
+				_, _ = dbTx.ExecContext(ctx, `
+					UPDATE wallet_outputs
+					SET spendable = 0, reserved_by_tx_id = 0, spent_by_tx_id = ?
+					WHERE txid = ? AND vout = ? AND id NOT IN (SELECT id FROM wallet_outputs WHERE tx_row_id = ?)`,
+					txRowID, in.SourceTXID.String(), in.SourceTxOutIndex, txRowID,
+				)
 			}
 		}
 	}
-	ok, sErr := spv.Verify(ctx, parsed, e.cfg.Tracker, nil)
-	if sErr != nil {
-		return nil, fmt.Errorf("wallet: InternalizeAction SPV verify failed for %s: %w", parsed.TxID().String(), sErr)
+
+	outSpendable := 0
+	if status == StatusCompleted || status == StatusUnproven {
+		outSpendable = 1
 	}
-	if !ok {
-		return nil, fmt.Errorf("wallet: InternalizeAction SPV verify returned false for %s", parsed.TxID().String())
+	utxoSt := "unproven"
+	if status == StatusCompleted {
+		utxoSt = "mined"
 	}
-	return parsed, nil
+
+	for vout, po := range outs {
+		if po.Basket == "" && po.KeyKind == KeyKindCustom {
+			// External recipient output (not tracked in a wallet basket).
+			continue
+		}
+		sp := outSpendable
+		if po.Satoshis == 0 {
+			sp = 0
+		}
+		tagsJSON, _ := json.Marshal(po.Tags)
+		if _, err := dbTx.ExecContext(ctx, `
+			INSERT INTO wallet_outputs (
+				tx_row_id, txid, vout, satoshis, locking_script, basket, spendable,
+				utxo_status, key_kind, tags_json, custom_instructions, output_description,
+				block_height, unproven_depth, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(txid, vout) DO UPDATE SET
+				tx_row_id = excluded.tx_row_id,
+				spendable = excluded.spendable,
+				utxo_status = excluded.utxo_status,
+				block_height = excluded.block_height`,
+			txRowID, txid, uint32(vout), po.Satoshis, po.LockingScript, po.Basket, sp,
+			utxoSt, po.KeyKind, string(tagsJSON), po.CustomInstructions, po.OutputDescription,
+			height, maxInDepth, now,
+		); err != nil {
+			return err
+		}
+	}
+
+	return dbTx.Commit()
 }
 
-// CountUnminedAncestors returns the maximum unmined ancestor chain depth rooted at tx, capped at capLimit.
-func CountUnminedAncestors(tx *transaction.Transaction, capLimit int) int {
-	if tx == nil || tx.MerklePath != nil {
+func (e *Engine) SignAction(ctx context.Context, args sdkwallet.SignActionArgs, _ string) (*sdkwallet.SignActionResult, error) {
+	ref := string(args.Reference)
+	if ref == "" {
+		return nil, fmt.Errorf("%w: SignAction requires Reference", ErrInvalidArgs)
+	}
+	noSend := false
+	acceptDelayed := false
+	if args.Options != nil {
+		if args.Options.NoSend != nil {
+			noSend = *args.Options.NoSend
+		}
+		if args.Options.AcceptDelayedBroadcast != nil {
+			acceptDelayed = *args.Options.AcceptDelayedBroadcast
+		}
+	}
+
+	var txRowID int64
+	var status, pendingJSON string
+	var rawInBeef []byte
+	if err := e.readDB.QueryRowContext(ctx,
+		`SELECT id, status, pending_json, atomic_beef FROM wallet_txs WHERE reference = ? LIMIT 1`,
+		ref,
+	).Scan(&txRowID, &status, &pendingJSON, &rawInBeef); err != nil {
+		return nil, fmt.Errorf("wallet: SignAction reference %q not found: %w", ref, err)
+	}
+	if status != StatusUnsigned || pendingJSON == "" {
+		return nil, fmt.Errorf("wallet: SignAction reference %q has status %q (expected unsigned)", ref, status)
+	}
+
+	var meta pendingActionMeta
+	if err := json.Unmarshal([]byte(pendingJSON), &meta); err != nil {
+		return nil, fmt.Errorf("wallet: decode pending action %q: %w", ref, err)
+	}
+	var inBeef *transaction.Beef
+	if len(rawInBeef) > 0 {
+		inBeef, _, _, _ = guard.ParseBEEF(rawInBeef, guard.DefaultBound)
+	}
+	if err := e.attachReservedParents(ctx, meta.WalletInputs); err != nil {
+		return nil, err
+	}
+
+	for idx, sp := range args.Spends {
+		if int(idx) >= len(meta.ExternalInputs) {
+			return nil, fmt.Errorf("%w: SignAction spend index %d out of external input range %d", ErrInvalidArgs, idx, len(meta.ExternalInputs))
+		}
+		meta.ExternalInputs[idx].UnlockingScript = append([]byte(nil), sp.UnlockingScript...)
+		if sp.SequenceNumber != nil {
+			meta.ExternalInputs[idx].SequenceNumber = *sp.SequenceNumber
+		}
+	}
+
+	// Build exact transaction preserving exact input & output indices (critical for Rúnar BIP-143 sighashes!).
+	tx := e.assembleUnsignedSkeleton(meta.ExternalInputs, inBeef, meta.WalletInputs, meta.Outputs, meta.Version, meta.LockTime)
+	unlockers := make([]transaction.UnlockingScriptTemplate, len(meta.WalletInputs))
+	for i, wi := range meta.WalletInputs {
+		u, err := e.unlockerForUTXO(wi)
+		if err != nil {
+			return nil, err
+		}
+		unlockers[i] = u
+	}
+	if err := e.signWalletInputsOnly(tx, len(meta.ExternalInputs), unlockers); err != nil {
+		return nil, err
+	}
+	if err := chronicleVerifyAllInputs(tx); err != nil {
+		return nil, err
+	}
+
+	txidHash := tx.TxID()
+	txid := txidHash.String()
+	feeSats := ComputeTxFee(tx)
+	if feeSats == 0 {
+		feeSats = meta.FeeSats
+	}
+
+	if noSend {
+		beef, err := SafeAtomicBEEF(tx)
+		if err != nil {
+			return nil, err
+		}
+		if err := e.commitActionTx(ctx, txRowID, tx, beef, meta.WalletInputs, meta.Outputs, StatusNoSend, feeSats, meta.ExternalSpend, nil, 0); err != nil {
+			return nil, err
+		}
+		e.txCache.Put(txid, tx)
+		return &sdkwallet.SignActionResult{Txid: *txidHash, Tx: beef}, nil
+	}
+
+	if acceptDelayed {
+		beef, err := SafeAtomicBEEF(tx)
+		if err != nil {
+			return nil, err
+		}
+		if err := e.commitActionTx(ctx, txRowID, tx, beef, meta.WalletInputs, meta.Outputs, StatusSending, feeSats, meta.ExternalSpend, nil, 0); err != nil {
+			return nil, err
+		}
+		e.txCache.Put(txid, tx)
+		return &sdkwallet.SignActionResult{Txid: *txidHash, Tx: beef}, nil
+	}
+
+	mp, height, bErr := e.broadcastGuarded(ctx, tx, feeSats, meta.ExternalSpend)
+	if bErr != nil {
+		if errors.Is(bErr, ErrSpendRejected) {
+			e.releaseTxReservation(ctx, txRowID)
+			return nil, bErr
+		}
+		beef, _ := SafeAtomicBEEF(tx)
+		_ = e.commitActionTx(ctx, txRowID, tx, beef, meta.WalletInputs, meta.Outputs, StatusSubmissionUnknown, feeSats, meta.ExternalSpend, nil, 0)
+		e.txCache.Put(txid, tx)
+		return nil, bErr
+	}
+
+	st := StatusUnproven
+	if mp != nil {
+		st = StatusCompleted
+		tx.MerklePath = mp
+	}
+	beef, err := SafeAtomicBEEF(tx)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.commitActionTx(ctx, txRowID, tx, beef, meta.WalletInputs, meta.Outputs, st, feeSats, meta.ExternalSpend, mp, height); err != nil {
+		return nil, err
+	}
+	e.txCache.Put(txid, tx)
+	e.fuel.Wake()
+	return &sdkwallet.SignActionResult{Txid: *txidHash, Tx: beef}, nil
+}
+
+func (e *Engine) AbortAction(ctx context.Context, args sdkwallet.AbortActionArgs, _ string) (*sdkwallet.AbortActionResult, error) {
+	ref := string(args.Reference)
+	if ref == "" {
+		return nil, fmt.Errorf("%w: AbortAction requires Reference", ErrInvalidArgs)
+	}
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+
+	var rowID int64
+	var status, txid string
+	if err := e.sqlDB.QueryRowContext(ctx, `SELECT id, status, txid FROM wallet_txs WHERE reference = ? LIMIT 1`, ref).Scan(&rowID, &status, &txid); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return &sdkwallet.AbortActionResult{Aborted: false}, nil
+		}
+		return nil, err
+	}
+	if status == StatusCompleted || status == StatusUnproven || status == StatusSubmissionUnknown {
+		return nil, fmt.Errorf("wallet: cannot abort %s transaction %s", status, ref)
+	}
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dbTx.Rollback() }()
+
+	_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_outputs SET reserved_by_tx_id = 0 WHERE reserved_by_tx_id = ?`, rowID)
+	_, _ = dbTx.ExecContext(ctx, `DELETE FROM wallet_outputs WHERE tx_row_id = ?`, rowID)
+	_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_txs SET status = ?, pending_json = '', updated_at = ? WHERE id = ?`, StatusAborted, time.Now().Unix(), rowID)
+	if txid != "" {
+		e.txCache.Delete(txid)
+	}
+	if err := dbTx.Commit(); err != nil {
+		return nil, err
+	}
+	return &sdkwallet.AbortActionResult{Aborted: true}, nil
+}
+
+// -----------------------------------------------------------------------------
+// BRC-100 InternalizeAction (bcommon/purse + bwallet.Derivation + Basket Insertion)
+// -----------------------------------------------------------------------------
+
+type verifiedInternalizeOut struct {
+	vout               uint32
+	satoshis           uint64
+	lockingScript      []byte
+	basket             string
+	keyKind            string
+	prefixB64          string
+	suffixB64          string
+	senderHex          string
+	customInstructions string
+	tags               []string
+}
+
+func (e *Engine) InternalizeAction(ctx context.Context, args sdkwallet.InternalizeActionArgs, _ string) (*sdkwallet.InternalizeActionResult, error) {
+	if len(args.Outputs) == 0 {
+		return nil, fmt.Errorf("%w: InternalizeAction requires at least one output", ErrInvalidArgs)
+	}
+	tx := PreverifiedTxFromCtx(ctx)
+	if tx == nil {
+		var err error
+		_, tx, _, err = guard.ParseBEEF(args.Tx, guard.DefaultBound)
+		if err != nil || tx == nil {
+			return nil, fmt.Errorf("wallet: invalid InternalizeAction AtomicBEEF: %w", err)
+		}
+		if e.cfg.Tracker == nil {
+			return nil, ErrNoChain
+		}
+		ok, vErr := spv.Verify(ctx, tx, e.cfg.Tracker, nil)
+		if vErr != nil || !ok {
+			return nil, fmt.Errorf("wallet: InternalizeAction SPV verification failed: %v", vErr)
+		}
+	}
+
+	meHex := e.IdentityPubHex()
+	verifiedOuts := make([]verifiedInternalizeOut, 0, len(args.Outputs))
+	var totalCredited uint64
+
+	for _, io := range args.Outputs {
+		if uint64(io.OutputIndex) >= uint64(len(tx.Outputs)) {
+			return nil, fmt.Errorf("%w: output index %d out of range", ErrInvalidArgs, io.OutputIndex)
+		}
+		txOut := tx.Outputs[io.OutputIndex]
+		if txOut == nil || txOut.LockingScript == nil {
+			return nil, fmt.Errorf("%w: output %d missing locking script", ErrInvalidArgs, io.OutputIndex)
+		}
+		switch io.Protocol {
+		case sdkwallet.InternalizeProtocolWalletPayment:
+			if io.PaymentRemittance == nil || io.PaymentRemittance.SenderIdentityKey == nil {
+				return nil, fmt.Errorf("%w: wallet payment output %d missing PaymentRemittance", ErrInvalidArgs, io.OutputIndex)
+			}
+			preB64 := base64.StdEncoding.EncodeToString(io.PaymentRemittance.DerivationPrefix)
+			sufB64 := base64.StdEncoding.EncodeToString(io.PaymentRemittance.DerivationSuffix)
+			senderHex := hex.EncodeToString(io.PaymentRemittance.SenderIdentityKey.Compressed())
+			// Validate via bcommon/purse.Remittance + bwallet.Derivation!
+			if _, rErr := purse.Remittance(preB64, sufB64, senderHex); rErr != nil {
+				return nil, rErr
+			}
+			d := &bwallet.Derivation{
+				SecurityLevel:   int(bwallet.PaymentProtocol.SecurityLevel),
+				Protocol:        bwallet.PaymentProtocol.Protocol,
+				KeyID:           bwallet.PaymentKeyID(preB64, sufB64),
+				CounterpartyHex: senderHex,
+				OwnerHex:        meHex,
+			}
+			wantScript, dErr := e.signer.DerivedScript(ctx, d)
+			if dErr != nil {
+				return nil, dErr
+			}
+			if !bytes.Equal(*txOut.LockingScript, *wantScript) {
+				return nil, fmt.Errorf("wallet: output %d locking script does not match BRC-29 derivation", io.OutputIndex)
+			}
+			totalCredited += txOut.Satoshis
+			verifiedOuts = append(verifiedOuts, verifiedInternalizeOut{
+				vout:          io.OutputIndex,
+				satoshis:      txOut.Satoshis,
+				lockingScript: append([]byte(nil), (*txOut.LockingScript)...),
+				basket:        BasketDefault,
+				keyKind:       KeyKindBRC29,
+				prefixB64:     preB64,
+				suffixB64:     sufB64,
+				senderHex:     senderHex,
+			})
+		case sdkwallet.InternalizeProtocolBasketInsertion:
+			if io.InsertionRemittance == nil || strings.TrimSpace(io.InsertionRemittance.Basket) == "" {
+				return nil, fmt.Errorf("%w: basket insertion output %d missing basket name", ErrInvalidArgs, io.OutputIndex)
+			}
+			basket := strings.TrimSpace(io.InsertionRemittance.Basket)
+			if IsSpendingBasket(basket) {
+				return nil, fmt.Errorf("%w: basket insertion cannot target spending basket %q", ErrInvalidArgs, basket)
+			}
+			verifiedOuts = append(verifiedOuts, verifiedInternalizeOut{
+				vout:               io.OutputIndex,
+				satoshis:           txOut.Satoshis,
+				lockingScript:      append([]byte(nil), (*txOut.LockingScript)...),
+				basket:             basket,
+				keyKind:            KeyKindCustom,
+				customInstructions: io.InsertionRemittance.CustomInstructions,
+				tags:               NormalizeActionLabels(io.InsertionRemittance.Tags...),
+			})
+		default:
+			return nil, fmt.Errorf("%w: unsupported internalize protocol %q", ErrInvalidArgs, io.Protocol)
+		}
+	}
+
+	txid := tx.TxID().String()
+	if tx.MerklePath == nil && e.cfg.Tracker != nil {
+		if mp, _, ok, _ := e.svc.lookupProof(ctx, txid); ok && mp != nil {
+			tx.MerklePath = mp
+		}
+	}
+	e.relayIncomingAsync(tx)
+
+	unprovenDepth := 0
+	if tx.MerklePath == nil {
+		unprovenDepth = countTxAncestryDepth(tx, 1)
+	}
+
+	st := StatusUnproven
+	utxoSt := "unproven"
+	var bumpBytes []byte
+	var height uint32
+	if tx.MerklePath != nil {
+		st = StatusCompleted
+		utxoSt = "mined"
+		bumpBytes = tx.MerklePath.Bytes()
+		height = tx.MerklePath.BlockHeight
+	}
+	beefBytes := args.Tx
+	if len(beefBytes) == 0 {
+		beefBytes, _ = SafeAtomicBEEF(tx)
+	}
+
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dbTx.Rollback() }()
+
+	now := time.Now().Unix()
+	labelsJSON, _ := json.Marshal(NormalizeActionLabels(args.Labels...))
+
+	var txRowID int64
+	if qErr := dbTx.QueryRowContext(ctx, `SELECT id FROM wallet_txs WHERE txid = ? LIMIT 1`, txid).Scan(&txRowID); qErr != nil {
+		res, iErr := dbTx.ExecContext(ctx, `
+			INSERT INTO wallet_txs (txid, reference, status, is_outgoing, satoshis, fee_sats, description, labels_json, raw_tx, atomic_beef, bump, block_height, version, lock_time, created_at, updated_at)
+			VALUES (?, ?, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			txid, "int-"+txid[:16]+"-"+randomActionRef()[4:12], st, int64(totalCredited), args.Description, string(labelsJSON),
+			tx.Bytes(), beefBytes, bumpBytes, height, tx.Version, tx.LockTime, now, now,
+		)
+		if iErr != nil {
+			return nil, iErr
+		}
+		txRowID, _ = res.LastInsertId()
+	}
+
+	for _, vo := range verifiedOuts {
+		tagsJSON, _ := json.Marshal(vo.tags)
+		if _, oErr := dbTx.ExecContext(ctx, `
+			INSERT INTO wallet_outputs (
+				tx_row_id, txid, vout, satoshis, locking_script, basket, spendable,
+				utxo_status, key_kind, derivation_prefix, derivation_suffix, sender_identity_key,
+				tags_json, custom_instructions, output_description, block_height, unproven_depth, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(txid, vout) DO UPDATE SET
+				spendable = CASE WHEN wallet_outputs.spent_by_tx_id = 0 THEN 1 ELSE 0 END,
+				derivation_prefix = CASE WHEN excluded.derivation_prefix != '' THEN excluded.derivation_prefix ELSE wallet_outputs.derivation_prefix END,
+				derivation_suffix = CASE WHEN excluded.derivation_suffix != '' THEN excluded.derivation_suffix ELSE wallet_outputs.derivation_suffix END,
+				sender_identity_key = CASE WHEN excluded.sender_identity_key != '' THEN excluded.sender_identity_key ELSE wallet_outputs.sender_identity_key END`,
+			txRowID, txid, vo.vout, vo.satoshis, vo.lockingScript, vo.basket,
+			utxoSt, vo.keyKind, vo.prefixB64, vo.suffixB64, vo.senderHex,
+			string(tagsJSON), vo.customInstructions, args.Description, height, unprovenDepth, now,
+		); oErr != nil {
+			return nil, oErr
+		}
+	}
+	if err := dbTx.Commit(); err != nil {
+		return nil, err
+	}
+	e.txCache.Put(txid, tx)
+	return &sdkwallet.InternalizeActionResult{Accepted: true}, nil
+}
+
+type chronicleSPVVerifier struct{}
+
+func (*chronicleSPVVerifier) VerifyScripts(_ context.Context, tx *transaction.Transaction) (bool, error) {
+	if err := chronicleVerifyAllInputs(tx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func countTxAncestryDepth(tx *transaction.Transaction, cur int) int {
+	if tx == nil || tx.MerklePath != nil || cur > DefaultMaxUnprovenDepth {
 		return 0
 	}
-	maxNodes := max(capLimit*8, 128)
-	memo := make(map[string]int)
-	visiting := make(map[string]bool)
-	var depthOf func(cur *transaction.Transaction) int
-	depthOf = func(cur *transaction.Transaction) int {
-		if cur == nil || cur.MerklePath != nil {
-			return 0
-		}
-		id := cur.TxID().String()
-		if d, ok := memo[id]; ok {
-			return d
-		}
-		if visiting[id] || len(memo) >= maxNodes {
-			return capLimit
-		}
-		visiting[id] = true
-		best := 1
-		for _, in := range cur.Inputs {
-			if in != nil && in.SourceTransaction != nil && in.SourceTransaction.MerklePath == nil {
-				pd := depthOf(in.SourceTransaction)
-				if pd+1 > best {
-					best = pd + 1
-				}
-				if best >= capLimit {
-					best = capLimit
-					break
-				}
+	best := cur
+	for _, in := range tx.Inputs {
+		if in != nil && in.SourceTransaction != nil && in.SourceTransaction.MerklePath == nil {
+			if d := countTxAncestryDepth(in.SourceTransaction, cur+1); d > best {
+				best = d
 			}
 		}
-		delete(visiting, id)
-		memo[id] = best
-		return best
 	}
-	return depthOf(tx)
+	return best
 }
 
-func (e *Engine) ListOutputs(ctx context.Context, args sdkwallet.ListOutputsArgs, originator string) (*sdkwallet.ListOutputsResult, error) {
-	// Read-only BRC-100 RPC: never trigger synchronous AbsorbFundingBasket broadcasts here.
-	return e.tb.ListOutputs(ctx, args, e.normalizeOrig(originator))
+// -----------------------------------------------------------------------------
+// BRC-100 ListOutputs, RelinquishOutput & ListActions
+// -----------------------------------------------------------------------------
+
+func (e *Engine) ListOutputs(ctx context.Context, args sdkwallet.ListOutputsArgs, _ string) (*sdkwallet.ListOutputsResult, error) {
+	basket := strings.TrimSpace(args.Basket)
+	if basket == "" {
+		basket = BasketDefault
+	}
+	limit := 100
+	if args.Limit != nil && *args.Limit > 0 {
+		limit = int(*args.Limit)
+	}
+	offset := 0
+	if args.Offset != nil && *args.Offset > 0 {
+		offset = int(*args.Offset)
+	}
+
+	rows, err := e.readDB.QueryContext(ctx, `
+		SELECT o.txid, o.vout, o.satoshis, o.locking_script, o.spendable, o.reserved_by_tx_id,
+		       o.tags_json, o.custom_instructions, COALESCE(t.labels_json, '[]')
+		FROM wallet_outputs o
+		LEFT JOIN wallet_txs t ON t.id = o.tx_row_id
+		WHERE o.basket = ?
+		  AND o.spendable = 1
+		  AND o.spent_by_tx_id = 0
+		  AND (o.tx_row_id = 0 OR t.status NOT IN (`+sqlNonSpendableParentStatuses+`))
+		ORDER BY o.id ASC`,
+		basket,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	incCI := args.IncludeCustomInstructions != nil && *args.IncludeCustomInstructions
+	incTags := args.IncludeTags != nil && *args.IncludeTags
+	incLabels := args.IncludeLabels != nil && *args.IncludeLabels
+	incLS := args.Include == sdkwallet.OutputIncludeLockingScripts || args.Include == sdkwallet.OutputIncludeEntireTransactions
+	incBeef := args.Include == sdkwallet.OutputIncludeEntireTransactions
+
+	var matched []sdkwallet.Output
+	var matchedTxIDs []string
+	seenTx := make(map[string]bool)
+
+	for rows.Next() {
+		var txid, tagsJSON, ci, labelsJSON string
+		var vout uint32
+		var sats uint64
+		var ls []byte
+		var sp int
+		var resBy int64
+		if err := rows.Scan(&txid, &vout, &sats, &ls, &sp, &resBy, &tagsJSON, &ci, &labelsJSON); err != nil {
+			return nil, err
+		}
+		var tags []string
+		_ = json.Unmarshal([]byte(tagsJSON), &tags)
+		if !matchesTags(tags, args.Tags, args.TagQueryMode) {
+			continue
+		}
+		h, hErr := chainhash.NewHashFromHex(txid)
+		if hErr != nil {
+			continue
+		}
+		wo := sdkwallet.Output{
+			Satoshis:  sats,
+			Spendable: sp == 1 && resBy == 0,
+			Outpoint:  transaction.Outpoint{Txid: *h, Index: vout},
+		}
+		if incLS {
+			wo.LockingScript = ls
+		}
+		if incCI {
+			wo.CustomInstructions = ci
+		}
+		if incTags {
+			wo.Tags = tags
+		}
+		if incLabels {
+			var lbls []string
+			_ = json.Unmarshal([]byte(labelsJSON), &lbls)
+			wo.Labels = lbls
+		}
+		matched = append(matched, wo)
+		if incBeef && !seenTx[txid] {
+			seenTx[txid] = true
+			matchedTxIDs = append(matchedTxIDs, txid)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	total := uint32(len(matched))
+	if offset >= len(matched) {
+		matched = []sdkwallet.Output{}
+	} else {
+		end := min(offset+limit, len(matched))
+		matched = matched[offset:end]
+	}
+
+	out := &sdkwallet.ListOutputsResult{
+		TotalOutputs: total,
+		Outputs:      matched,
+	}
+	if incBeef && len(matchedTxIDs) > 0 {
+		merged := transaction.NewBeefV2()
+		for _, id := range matchedTxIDs {
+			if tx, tErr := e.LoadParsedTx(ctx, id); tErr == nil && tx != nil {
+				_, _ = merged.MergeTransaction(tx)
+			}
+		}
+		if bBytes, bErr := merged.Bytes(); bErr == nil {
+			out.BEEF = bBytes
+		}
+	}
+	return out, nil
 }
 
-func (e *Engine) RelinquishOutput(ctx context.Context, args sdkwallet.RelinquishOutputArgs, originator string) (*sdkwallet.RelinquishOutputResult, error) {
-	return e.tb.RelinquishOutput(ctx, args, e.normalizeOrig(originator))
-}
-
-func isFastPathBRC43(p sdkwallet.Protocol, keyID string) bool {
-	if p.SecurityLevel < 0 || p.SecurityLevel > 2 {
+func matchesTags(have, want []string, mode sdkwallet.QueryMode) bool {
+	if len(want) == 0 {
+		return true
+	}
+	if mode == sdkwallet.QueryModeAny {
+		for _, w := range want {
+			if slices.Contains(have, w) {
+				return true
+			}
+		}
 		return false
 	}
-	if len(p.Protocol) < 5 || len(p.Protocol) > 400 || strings.TrimSpace(p.Protocol) != p.Protocol || strings.Contains(p.Protocol, "  ") {
-		return false
-	}
-	for i := 0; i < len(p.Protocol); i++ {
-		c := p.Protocol[i]
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != ' ' {
+	for _, w := range want {
+		if !slices.Contains(have, w) {
 			return false
 		}
 	}
-	return len(keyID) >= 1 && len(keyID) <= 800
+	return true
 }
 
-func (e *Engine) GetPublicKey(ctx context.Context, args sdkwallet.GetPublicKeyArgs, originator string) (*sdkwallet.GetPublicKeyResult, error) {
-	if res, ok := e.deriveFastPathPublicKey(args); ok {
-		return res, nil
-	}
-	return e.tb.GetPublicKey(ctx, args, e.normalizeOrig(originator))
-}
+func (e *Engine) RelinquishOutput(ctx context.Context, args sdkwallet.RelinquishOutputArgs, _ string) (*sdkwallet.RelinquishOutputResult, error) {
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
 
-func (e *Engine) deriveFastPathPublicKey(args sdkwallet.GetPublicKeyArgs) (*sdkwallet.GetPublicKeyResult, bool) {
-	if e.keyDeriver == nil {
-		return nil, false
+	txid := args.Output.Txid.String()
+	q := `UPDATE wallet_outputs SET spendable = 0 WHERE txid = ? AND vout = ?`
+	qArgs := []any{txid, args.Output.Index}
+	if strings.TrimSpace(args.Basket) != "" {
+		q += ` AND basket = ?`
+		qArgs = append(qArgs, strings.TrimSpace(args.Basket))
 	}
-	if args.IdentityKey {
-		return &sdkwallet.GetPublicKeyResult{PublicKey: e.rootKey.PubKey()}, true
-	}
-	if args.Privileged || !isFastPathBRC43(args.ProtocolID, args.KeyID) {
-		return nil, false
-	}
-	cp := args.Counterparty
-	if cp.Type == sdkwallet.CounterpartyUninitialized {
-		cp = sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf}
-	}
-	forSelf := args.ForSelf != nil && *args.ForSelf
-	pub, err := e.keyDeriver.DerivePublicKey(args.ProtocolID, args.KeyID, cp, forSelf)
+	res, err := e.sqlDB.ExecContext(ctx, q, qArgs...)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
-	return &sdkwallet.GetPublicKeyResult{PublicKey: pub}, true
+	n, _ := res.RowsAffected()
+	return &sdkwallet.RelinquishOutputResult{Relinquished: n > 0}, nil
 }
 
-func (e *Engine) RevealCounterpartyKeyLinkage(ctx context.Context, args sdkwallet.RevealCounterpartyKeyLinkageArgs, originator string) (*sdkwallet.RevealCounterpartyKeyLinkageResult, error) {
-	return e.tb.RevealCounterpartyKeyLinkage(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) RevealSpecificKeyLinkage(ctx context.Context, args sdkwallet.RevealSpecificKeyLinkageArgs, originator string) (*sdkwallet.RevealSpecificKeyLinkageResult, error) {
-	return e.tb.RevealSpecificKeyLinkage(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) Encrypt(ctx context.Context, args sdkwallet.EncryptArgs, originator string) (*sdkwallet.EncryptResult, error) {
-	return e.tb.Encrypt(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) Decrypt(ctx context.Context, args sdkwallet.DecryptArgs, originator string) (*sdkwallet.DecryptResult, error) {
-	return e.tb.Decrypt(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) CreateHMAC(ctx context.Context, args sdkwallet.CreateHMACArgs, originator string) (*sdkwallet.CreateHMACResult, error) {
-	if e.keyDeriver != nil && !args.Privileged && isFastPathBRC43(args.ProtocolID, args.KeyID) {
-		cp := args.Counterparty
-		if cp.Type == sdkwallet.CounterpartyUninitialized {
-			cp = sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf}
-		}
-		if sym, err := e.keyDeriver.DeriveSymmetricKey(args.ProtocolID, args.KeyID, cp); err == nil {
-			mac := hmac.New(sha256.New, sym.ToBytes())
-			mac.Write(args.Data)
-			res := &sdkwallet.CreateHMACResult{}
-			copy(res.HMAC[:], mac.Sum(nil))
-			return res, nil
-		}
+func (e *Engine) ListActions(ctx context.Context, args sdkwallet.ListActionsArgs, _ string) (*sdkwallet.ListActionsResult, error) {
+	limit := 100
+	if args.Limit != nil && *args.Limit > 0 {
+		limit = int(*args.Limit)
 	}
-	return e.tb.CreateHMAC(ctx, args, e.normalizeOrig(originator))
-}
+	offset := 0
+	if args.Offset != nil && *args.Offset > 0 {
+		offset = int(*args.Offset)
+	}
 
-func (e *Engine) VerifyHMAC(ctx context.Context, args sdkwallet.VerifyHMACArgs, originator string) (*sdkwallet.VerifyHMACResult, error) {
-	return e.tb.VerifyHMAC(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) CreateSignature(ctx context.Context, args sdkwallet.CreateSignatureArgs, originator string) (*sdkwallet.CreateSignatureResult, error) {
-	if res, ok := e.signFastPath(args); ok {
-		return res, nil
-	}
-	return e.tb.CreateSignature(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) signFastPath(args sdkwallet.CreateSignatureArgs) (*sdkwallet.CreateSignatureResult, bool) {
-	if e.keyDeriver == nil || args.Privileged || !isFastPathBRC43(args.ProtocolID, args.KeyID) {
-		return nil, false
-	}
-	if len(args.HashToDirectlySign) != 32 && len(args.Data) == 0 {
-		return nil, false
-	}
-	cp := args.Counterparty
-	if cp.Type == sdkwallet.CounterpartyUninitialized {
-		cp = sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeAnyone}
-	}
-	priv, err := e.keyDeriver.DerivePrivateKey(args.ProtocolID, args.KeyID, cp)
+	rows, err := e.readDB.QueryContext(ctx, `
+		SELECT id, txid, status, is_outgoing, satoshis, description, labels_json, version, lock_time, raw_tx
+		FROM wallet_txs
+		ORDER BY id ASC`)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
-	var digest []byte
-	if len(args.HashToDirectlySign) > 0 {
-		digest = args.HashToDirectlySign
+	defer rows.Close()
+
+	incLabels := args.IncludeLabels != nil && *args.IncludeLabels
+	incInputs := args.IncludeInputs != nil && *args.IncludeInputs
+	incOutputs := args.IncludeOutputs != nil && *args.IncludeOutputs
+	incOutLS := args.IncludeOutputLockingScripts != nil && *args.IncludeOutputLockingScripts
+
+	var actions []sdkwallet.Action
+	for rows.Next() {
+		var rowID, sats int64
+		var txid, st, desc, labelsJSON string
+		var isOut int
+		var ver, lt uint32
+		var rawTx []byte
+		if err := rows.Scan(&rowID, &txid, &st, &isOut, &sats, &desc, &labelsJSON, &ver, &lt, &rawTx); err != nil {
+			return nil, err
+		}
+		var lbls []string
+		_ = json.Unmarshal([]byte(labelsJSON), &lbls)
+		if !matchesTags(lbls, args.Labels, args.LabelQueryMode) {
+			continue
+		}
+		var h chainhash.Hash
+		if txid != "" {
+			if parsedH, hErr := chainhash.NewHashFromHex(txid); hErr == nil && parsedH != nil {
+				h = *parsedH
+			}
+		}
+		act := sdkwallet.Action{
+			Txid:        h,
+			Satoshis:    sats,
+			Status:      sdkwallet.ActionStatus(st),
+			IsOutgoing:  isOut != 0,
+			Description: desc,
+			Version:     ver,
+			LockTime:    lt,
+		}
+		if incLabels {
+			act.Labels = lbls
+		}
+		if (incInputs || incOutputs) && len(rawTx) > 0 {
+			if parsed, pErr := guard.ParseTransaction(rawTx, guard.DefaultBound); pErr == nil && parsed != nil {
+				if incInputs {
+					for _, in := range parsed.Inputs {
+						if in == nil || in.SourceTXID == nil {
+							continue
+						}
+						act.Inputs = append(act.Inputs, sdkwallet.ActionInput{
+							SourceOutpoint: transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex},
+							SequenceNumber: in.SequenceNumber,
+						})
+					}
+				}
+				if incOutputs {
+					for idx, o := range parsed.Outputs {
+						if o == nil {
+							continue
+						}
+						ao := sdkwallet.ActionOutput{
+							Satoshis:    o.Satoshis,
+							OutputIndex: uint32(idx),
+							Spendable:   true,
+						}
+						if incOutLS && o.LockingScript != nil {
+							ao.LockingScript = append([]byte(nil), (*o.LockingScript)...)
+						}
+						act.Outputs = append(act.Outputs, ao)
+					}
+				}
+			}
+		}
+		_ = rowID
+		actions = append(actions, act)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	total := uint32(len(actions))
+	if offset >= len(actions) {
+		actions = []sdkwallet.Action{}
 	} else {
-		sum := sha256.Sum256(args.Data)
-		digest = sum[:]
+		end := min(offset+limit, len(actions))
+		actions = actions[offset:end]
 	}
-	sig, sErr := priv.Sign(digest)
-	if sErr != nil {
-		return nil, false
-	}
-	return &sdkwallet.CreateSignatureResult{Signature: sig}, true
-}
-
-func (e *Engine) VerifySignature(ctx context.Context, args sdkwallet.VerifySignatureArgs, originator string) (*sdkwallet.VerifySignatureResult, error) {
-	return e.tb.VerifySignature(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) AcquireCertificate(ctx context.Context, args sdkwallet.AcquireCertificateArgs, originator string) (*sdkwallet.Certificate, error) {
-	return e.tb.AcquireCertificate(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) ListCertificates(ctx context.Context, args sdkwallet.ListCertificatesArgs, originator string) (*sdkwallet.ListCertificatesResult, error) {
-	return e.tb.ListCertificates(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) ProveCertificate(ctx context.Context, args sdkwallet.ProveCertificateArgs, originator string) (*sdkwallet.ProveCertificateResult, error) {
-	return e.tb.ProveCertificate(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) RelinquishCertificate(ctx context.Context, args sdkwallet.RelinquishCertificateArgs, originator string) (*sdkwallet.RelinquishCertificateResult, error) {
-	return e.tb.RelinquishCertificate(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) DiscoverByIdentityKey(ctx context.Context, args sdkwallet.DiscoverByIdentityKeyArgs, originator string) (*sdkwallet.DiscoverCertificatesResult, error) {
-	return e.tb.DiscoverByIdentityKey(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) DiscoverByAttributes(ctx context.Context, args sdkwallet.DiscoverByAttributesArgs, originator string) (*sdkwallet.DiscoverCertificatesResult, error) {
-	return e.tb.DiscoverByAttributes(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) IsAuthenticated(ctx context.Context, args any, originator string) (*sdkwallet.AuthenticatedResult, error) {
-	return e.tb.IsAuthenticated(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) WaitForAuthentication(ctx context.Context, args any, originator string) (*sdkwallet.AuthenticatedResult, error) {
-	return e.tb.WaitForAuthentication(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) GetHeight(ctx context.Context, args any, originator string) (*sdkwallet.GetHeightResult, error) {
-	return e.tb.GetHeight(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) GetHeaderForHeight(ctx context.Context, args sdkwallet.GetHeaderArgs, originator string) (*sdkwallet.GetHeaderResult, error) {
-	return e.tb.GetHeaderForHeight(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) GetNetwork(ctx context.Context, args any, originator string) (*sdkwallet.GetNetworkResult, error) {
-	return e.tb.GetNetwork(ctx, args, e.normalizeOrig(originator))
-}
-
-func (e *Engine) GetVersion(_ context.Context, _ any, _ string) (*sdkwallet.GetVersionResult, error) {
-	return &sdkwallet.GetVersionResult{Version: WalletVersion}, nil
+	return &sdkwallet.ListActionsResult{
+		TotalActions: total,
+		Actions:      actions,
+	}, nil
 }

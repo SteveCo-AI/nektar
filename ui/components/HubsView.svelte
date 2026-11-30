@@ -12,11 +12,12 @@
   interface Props {
     s: State
     pulse?: PulseSignal | null
+    embedded?: boolean
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
   }
 
-  let { s, pulse = null, onRefresh, onToast }: Props = $props()
+  let { s, pulse = null, embedded = false, onRefresh, onToast }: Props = $props()
 
   let graphRef = $state<{ shareSnapshot: (filename?: string) => Promise<void> } | null>(null)
   let hubs = $state<HubCatalogEntry[]>([])
@@ -160,11 +161,11 @@
   })
 </script>
 
-<div class="hubs-page">
-  <!-- Pixel-Locked 54px Sticky Header -->
-  <header class="topbar">
+<div class="hubs-page" class:embedded>
+  <!-- Topbar / Inline Actions -->
+  <header class="topbar" class:embedded-bar={embedded}>
     <div class="tleft">
-      <h1>Hubs</h1>
+      {#if !embedded}<h1>Hubs</h1>{/if}
       <span class="net-pill">{s.network}</span>
       {#if !loading}
         <span class="mesh-stat" class:ok={quorumActive}>
@@ -292,6 +293,10 @@
     display: flex;
     flex-direction: column;
     min-height: 100vh;
+    background: #000000;
+  }
+  .hubs-page.embedded {
+    min-height: 0;
   }
 
   /* Pixel-locked 54px Sticky Header */
@@ -306,9 +311,15 @@
     justify-content: space-between;
     gap: 1rem;
     padding: 0 1.25rem;
-    background: rgb(9 8 7 / 92%);
+    background: rgb(0 0 0 / 92%);
     backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--line);
+  }
+  .topbar.embedded-bar {
+    position: static;
+    height: auto;
+    padding: 0.65rem 1.25rem;
+    background: #000000;
   }
   .tleft { display: flex; align-items: center; gap: 0.6rem; min-width: 0; }
   h1 { margin: 0; font-size: 1.06rem; font-weight: 800; letter-spacing: -0.02em; }

@@ -598,7 +598,7 @@ type WithholdingWarning = {
   missingPub: string
 }
 
-export type XRayEvent = {
+type XRayEvent = {
   id: string
   at: number
   agent: string
@@ -610,7 +610,7 @@ export type XRayEvent = {
   summary?: string
 }
 
-export type ShardHandoff = {
+type ShardHandoff = {
   shard: string
   writtenBy?: string
   recalledBy?: string[]
@@ -795,7 +795,7 @@ export type HubCatalogEntry = {
   error?: string
 }
 
-export type NavTab = 'home' | 'agents' | 'hubs' | 'wallet' | 'settings'
+export type NavTab = 'home' | 'agents' | 'wallet' | 'settings'
 
 export type DrawerTarget =
   | { kind: 'memory'; item: FeedFragment }

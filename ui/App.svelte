@@ -18,7 +18,6 @@
   import Sidebar from './components/Sidebar.svelte'
   import MarketHome from './components/MarketHome.svelte'
   import AgentsView from './components/AgentsView.svelte'
-  import HubsView from './components/HubsView.svelte'
   import WalletView from './components/WalletView.svelte'
   import NodeView from './components/NodeView.svelte'
   import AppOverlays from './components/AppOverlays.svelte'
@@ -28,7 +27,7 @@
   let needsAuth = $state(false)
   let live = $state(false)
   let tab = $state<NavTab>('home')
-  let settingsSub = $state<'policy' | 'network' | 'system'>('policy')
+  let settingsSub = $state<'hubs' | 'policy' | 'system'>('hubs')
   let searchQuery = $state('')
   let sellInputEl = $state<HTMLTextAreaElement | null>(null)
   let buyInputEl = $state<HTMLTextAreaElement | null>(null)
@@ -204,6 +203,10 @@
       focusBuy,
       focusSell,
       setTab: (t) => (tab = t),
+      openHubs: () => {
+        settingsSub = 'hubs'
+        tab = 'settings'
+      },
       openAbout,
       openDock: () => (dockOpen = true),
       openIngest: () => {
@@ -372,12 +375,10 @@
           }}
           {openRepoRequest}
         />
-      {:else if tab === 'hubs'}
-        <HubsView {s} {pulse} onRefresh={load} onToast={showToast} />
       {:else if tab === 'wallet'}
         <WalletView {s} {pulse} onRefresh={load} onToast={showToast} onConfirm={askConfirm} />
       {:else}
-        <NodeView {s} {live} bind:sub={settingsSub} onRefresh={load} onToast={showToast} onConfirm={askConfirm} onOpenDock={() => (dockOpen = true)} />
+        <NodeView {s} {live} {pulse} bind:sub={settingsSub} onRefresh={load} onToast={showToast} onConfirm={askConfirm} onOpenDock={() => (dockOpen = true)} />
       {/if}
     </main>
   </div>

@@ -61,16 +61,16 @@
   onmouseenter={() => onCoreHover?.(formatRepHoverSummary(repVector))}
   onmouseleave={() => onCoreHover?.(null)}
 >
-  <circle r={RING_R} fill="none" stroke="#1e1b18" stroke-width="3.2" />
+  <circle r={RING_R} fill="none" stroke="#18181c" stroke-width="3.2" />
   <circle
     r={RING_R}
     fill="none"
-    stroke="#4cc26b"
+    stroke="#2ee58d"
     stroke-width="3.2"
     stroke-linecap="round"
     stroke-dasharray={`${leftArcLen.toFixed(1)} ${RING_CIRC.toFixed(1)}`}
     transform="rotate(90)"
-    opacity={ringMuted ? 0.45 : 0.86}
+    opacity={ringMuted ? 0.42 : 0.9}
   />
   <circle
     r={RING_R}
@@ -88,31 +88,31 @@
     <circle r={shockwaveR} fill="none" stroke="#ffd479" stroke-width="2.2" opacity={shockwaveOpacity} />
   {/if}
 
-  <path d={SMOOTH_HEX_PATH} fill={`url(#${uid}-hex)`} stroke="#332e29" stroke-width="1.4" stroke-linejoin="round" />
+  <path d={SMOOTH_HEX_PATH} fill={`url(#${uid}-hex)`} stroke="#26262b" stroke-width="1.4" stroke-linejoin="round" />
   <HexReputationOverlay radius={51} vector={repVector} trusted={repTrusted} untrusted={repUntrusted} />
-  <path d={SMOOTH_HEX_PATH} transform="scale(0.92)" fill="none" stroke="#f7991b" stroke-opacity="0.14" stroke-width="1" />
+  <path d={SMOOTH_HEX_PATH} transform="scale(0.92)" fill="none" stroke="#f7991b" stroke-opacity="0.16" stroke-width="1" />
 
   <path fill="#f7991b" transform="translate(-7,-38) scale(0.036)" d={NEKTAR_DROPLET_PATH} />
-  <text x="0" y="9" text-anchor="middle" fill="#f1ede9" font-size="22" font-weight="800" font-family="ui-monospace, monospace">
+  <text x="0" y="9" text-anchor="middle" fill="#ffffff" font-size="22" font-weight="800" font-family="ui-monospace, monospace">
     {coreValue}
   </text>
-  <text x="0" y="27" text-anchor="middle" fill="#7d746b" font-size="10" font-weight="700" letter-spacing="0.08em" font-family="system-ui, sans-serif">
+  <text x="0" y="27" text-anchor="middle" fill="#7c7c84" font-size="10" font-weight="700" letter-spacing="0.08em" font-family="system-ui, sans-serif">
     {coreLabel}
   </text>
-  <circle cx="0" cy="42" r="2.8" fill={live ? '#4cc26b' : '#e5534b'} class:live-dot={live} />
+  <circle cx="0" cy="42" r="2.8" fill={live ? '#2ee58d' : '#ff4d4f'} class:live-dot={live} />
 </g>
 
-<!-- Bottom 49px Strip (identical height across Market & Agents) -->
-<line x1="0" y1="218" x2="920" y2="218" stroke="#1e1b18" stroke-width="1" />
-<rect x="0" y="219" width="920" height="49" fill="#0c0b09" />
+<!-- Bottom 49px Strip (identical height across Market & Brain) -->
+<line x1="0" y1="218" x2="920" y2="218" stroke="#18181c" stroke-width="1" />
+<rect x="0" y="219" width="920" height="49" fill="#050506" />
 
 {#if heartbeats && heartbeats.length > 0}
-  <line x1="24" y1="243" x2="896" y2="243" stroke="#1f1c19" stroke-width="1" />
+  <line x1="24" y1="243" x2="896" y2="243" stroke="#1a1a1f" stroke-width="1" />
   {#each heartbeats as slot, i}
     {@const x = 24 + i * 20}
     {@const fade = 0.28 + (i / heartbeats.length) * 0.68}
     {#if slot.buy > 0}
-      <rect {x} y={242 - slot.buy} width="9" height={slot.buy} rx="2.5" fill="#4cc26b" opacity={fade} />
+      <rect {x} y={242 - slot.buy} width="9" height={slot.buy} rx="2.5" fill="#2ee58d" opacity={fade} />
     {/if}
     {#if slot.sell > 0}
       <rect {x} y="244" width="9" height={slot.sell} rx="2.5" fill="#f7991b" opacity={fade} />

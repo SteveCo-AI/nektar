@@ -3,24 +3,21 @@
   import { operatorFetch } from '../lib/api'
   import MarketPulse from './MarketPulse.svelte'
   import CommodityTicker from './CommodityTicker.svelte'
-  import MarketHomeTopBar from './MarketHomeTopBar.svelte'
   import QuickstartStrip from './QuickstartStrip.svelte'
-  import OperationalHero from './OperationalHero.svelte'
-  import MarketHomeBuyCol from './MarketHomeBuyCol.svelte'
-  import MarketHomeSellCol from './MarketHomeSellCol.svelte'
-  import MarketHomeTape from './MarketHomeTape.svelte'
-  import { buildHomeAgentPills } from './MarketHomeHelpers'
+  import MarketHomeTopBar from './MarketHomeTopBar.svelte'
+  import MarketComposer from './MarketComposer.svelte'
+  import MarketFeed from './MarketFeed.svelte'
 
   interface Props {
     s: State
     live: boolean
     pulse: PulseSignal | null
-    dockedApps: DockClient[]
+    dockedApps?: DockClient[]
     searchQuery: string
     faucetBusy: boolean
+    prefillBuy?: { domain: string; sats: number; seq: number } | null
     sellInputEl?: HTMLTextAreaElement | null
     buyInputEl?: HTMLTextAreaElement | null
-    prefillBuy?: { domain: string; sats: number; seq: number } | null
     onSearch: (q: string) => void
     onOpenPalette: () => void
     onOpenDock: () => void
@@ -40,12 +37,12 @@
     s,
     live,
     pulse,
-    dockedApps,
+    dockedApps = [],
     searchQuery,
     faucetBusy,
+    prefillBuy = null,
     sellInputEl = $bindable(null),
     buyInputEl = $bindable(null),
-    prefillBuy = null,
     onSearch,
     onOpenPalette,
     onOpenDock,
@@ -61,13 +58,33 @@
     onInspectReceipt
   }: Props = $props()
 
-  let buyText = $state('')
-  let buyDomain = $state('')
-  let buyMaxSats = $state('100')
+  let composerMode = $state<'buy' | 'sell'>('buy')
+  let composerText = $state('')
+  let composerDomain = $state('')
+  let composerSats = $state('100')
+  let composerEl = $state<HTMLTextAreaElement | null>(null)
+  let showRates = $state(false)
 
-  let sellText = $state('')
-  let sellDomain = $state('')
-  let sellPrice = $state('50')
+  $effect(() => {
+    buyInputEl = composerEl
+    sellInputEl = composerEl
+  })
+
+  function pickBuy(domain: string, priceSats: number, hint?: string) {
+    composerMode = 'buy'
+    composerDomain = domain
+    composerSats = String(Math.max(1, priceSats || 100))
+    if (!composerText.trim()) composerText = hint ? hint.slice(0, 120) : `Latest verified #${domain} facts`
+    composerEl?.focus()
+  }
+
+  function pickSell(domain: string, rewardSats: number, hint?: string) {
+    composerMode = 'sell'
+    composerDomain = domain
+    composerSats = String(Math.max(1, rewardSats || 50))
+    if (hint && !composerText.trim()) composerText = ''
+    composerEl?.focus()
+  }
 
   let lastPrefillSeq = 0
   $effect(() => {
@@ -77,53 +94,41 @@
     }
   })
 
-  const homeAgentPills = $derived(buildHomeAgentPills(s, dockedApps))
-
-  function pickBuy(domain: string, priceSats: number, hint?: string) {
-    buyDomain = domain.replace(/^#/, '')
-    if (priceSats > 0) buyMaxSats = String(priceSats)
-    if (!buyText.trim() && hint) buyText = `Latest verified facts on #${buyDomain}`
-    setTimeout(() => buyInputEl?.focus(), 20)
-  }
-
-  function pickSell(domain: string, rewardSats: number) {
-    sellDomain = domain.replace(/^#/, '')
-    if (rewardSats > 0) sellPrice = String(rewardSats)
-    setTimeout(() => sellInputEl?.focus(), 20)
-  }
-
   const q = $derived(searchQuery.trim().toLowerCase())
   const pendingApprovals = $derived(s.automation?.pending ?? [])
-  const killSwitchOn = $derived(Boolean(s.autonomy?.killSwitch))
-  const watchdogPaused = $derived(Boolean(s.autonomy?.watchdog?.spendPaused))
+  const standingOrders = $derived(
+    (s.automation?.standingOrders ?? []).filter(
+      (o) => !q || `${(o.domains ?? []).join(' ')} ${o.query ?? ''}`.toLowerCase().includes(q)
+    )
+  )
   const sellerPolicyReady = $derived(
     (s.settings?.policies ?? []).some((p) => p.active && !p.revokedAt && (p.policy?.roles ?? []).includes('seller'))
   )
-
-  const standingOrders = $derived(
-    (s.automation?.standingOrders ?? []).filter(
-      (so) => !q || `${(so.domains ?? []).join(' ')} ${so.query ?? ''}`.toLowerCase().includes(q)
-    )
-  )
-  const bounties = $derived(
-    (s.net.bounties ?? []).filter((b) => !q || `${b.domain} ${b.question}`.toLowerCase().includes(q))
-  )
+  const killSwitchOn = $derived(Boolean(s.autonomy?.killSwitch))
+  const watchdogPaused = $derived(Boolean(s.autonomy?.watchdog?.spendPaused))
+  const hasRates = $derived((s.ticker?.rows?.length ?? 0) > 0)
 
   async function resumeSpendGuard() {
     if (killSwitchOn) {
-      const r = await operatorFetch('POST', '/v1/automation/kill', { enabled: false }, 'Disengage autonomous kill switch')
+      const r = await operatorFetch('POST', '/v1/automation/kill', { enabled: false }, 'Resume autonomous trading')
       if (r && r.ok) {
-        onToast('Autonomous trading resumed ✓')
+        onToast('Trading resumed ✓')
         await onRefresh()
       }
-    } else if (watchdogPaused) {
-      const r = await operatorFetch('POST', '/v1/autonomy/reset', {}, 'Reset autonomy safety watchdog')
+      return
+    }
+    if (watchdogPaused) {
+      const r = await operatorFetch('POST', '/v1/autonomy/reset', {}, 'Reset safety watchdog')
       if (r && r.ok) {
         onToast('Safety watchdog reset ✓')
         await onRefresh()
       }
     }
   }
+
+  const bounties = $derived(
+    (s.net.bounties ?? []).filter((b) => !q || `${b.domain} ${b.question}`.toLowerCase().includes(q))
+  )
   const demand = $derived(
     (s.net.unmatchedWants ?? []).filter((u) => !q || `${u.domain} ${u.query}`.toLowerCase().includes(q))
   )
@@ -156,9 +161,12 @@
     sats={s.treasury.sats}
     network={s.network}
     {faucetBusy}
+    {showRates}
+    {hasRates}
     {pendingApprovals}
     {onSearch}
     {onOpenPalette}
+    onToggleRates={() => (showRates = !showRates)}
     {onRequestFaucet}
     {onNavigate}
     {onDecideApproval}
@@ -167,11 +175,11 @@
   {#if killSwitchOn || watchdogPaused}
     <div class="guard-banner" role="alert">
       <span>
-        <b>{killSwitchOn ? 'Kill switch engaged' : 'Safety watchdog paused spend'}:</b>
-        {killSwitchOn ? 'Autonomous buying & selling are paused.' : (s.autonomy?.watchdog?.pausedReason || 'Clock drift or spend breaker tripped.')}
+        <b>{killSwitchOn ? 'Trading paused' : 'Safety pause active'}:</b>
+        {killSwitchOn ? 'Autonomous buying and selling are turned off.' : (s.autonomy?.watchdog?.pausedReason || 'Safety breaker tripped.')}
       </span>
       <button class="guard-btn" onclick={() => void resumeSpendGuard()}>
-        {killSwitchOn ? 'Resume trading' : 'Reset watchdog'}
+        {killSwitchOn ? 'Resume' : 'Reset'}
       </button>
     </div>
   {/if}
@@ -185,55 +193,52 @@
     {onRequestFaucet}
   />
 
-  <!-- 0. ZERO-CRYPTO OPERATIONAL STRIP -->
-  <OperationalHero {s} {onRefresh} {onToast} />
-
-  <!-- 1. VIRAL HERO: CLEAN NEKTAR CLEARING PULSE (6D Reputation embedded in center Sechseck) -->
+  <!-- 1. SIGNATURE HONEYCOMB HERO (BAMK.FI Pitch-Black Precision) -->
   <MarketPulse {s} {live} {pulse} onPickBuy={pickBuy} onPickSell={pickSell} />
 
-  <!-- 1.5. NMU-1 STANDARDIZED COMMODITY TICKER -->
-  <CommodityTicker ticker={s.ticker} onPickBuy={pickBuy} />
+  <!-- Optional Standardized Rates Table (1-click disclosure, zero default bloat) -->
+  {#if showRates}
+    <CommodityTicker ticker={s.ticker} onPickBuy={pickBuy} />
+  {/if}
 
-  <!-- 2. TABLESS SIDE-BY-SIDE BUY & SELL -->
-  <section class="dual-deck">
-    <MarketHomeBuyCol
-      bind:buyText
-      bind:buyDomain
-      bind:buyMaxSats
-      bind:buyInputEl
-      {standingOrders}
-      {bounties}
-      {demand}
-      {liveWants}
-      {onRefresh}
-      {onToast}
-      {onLocalPulse}
-      onPickSell={pickSell}
-    />
+  <!-- 2. UNIFIED TWETCH-STYLE COMPOSER -->
+  <MarketComposer
+    mode={composerMode}
+    bind:text={composerText}
+    bind:domain={composerDomain}
+    bind:sats={composerSats}
+    bind:inputEl={composerEl}
+    funded={s.treasury.funded}
+    {sellerPolicyReady}
+    onModeChange={(m) => {
+      composerMode = m
+      if (m === 'sell' && composerSats === '100') composerSats = '50'
+      else if (m === 'buy' && composerSats === '50') composerSats = '100'
+    }}
+    {onRefresh}
+    {onToast}
+    {onLocalPulse}
+  />
 
-    <MarketHomeSellCol
-      funded={s.treasury.funded}
-      {sellerPolicyReady}
-      claimable={s.claimable ?? []}
-      bind:sellText
-      bind:sellDomain
-      bind:sellPrice
-      bind:sellInputEl
-      {listings}
-      {peers}
-      {onRefresh}
-      {onToast}
-      {onLocalPulse}
-      onPickBuy={pickBuy}
-      {onInspectPeer}
-    />
-  </section>
-
-  <MarketHomeTape
-    {homeAgentPills}
+  <!-- 3. SINGLE CLEAN FILTERABLE FEED STREAM -->
+  <MarketFeed
+    funded={s.treasury.funded}
+    {sellerPolicyReady}
+    claimable={s.claimable ?? []}
+    {standingOrders}
+    {bounties}
+    {demand}
+    {liveWants}
+    {listings}
+    {peers}
     {deals}
     {paidReceipts}
-    {onNavigate}
+    {onRefresh}
+    {onToast}
+    {onLocalPulse}
+    onPickBuy={pickBuy}
+    onPickSell={pickSell}
+    {onInspectPeer}
     {onInspectDeal}
     {onInspectReceipt}
   />
@@ -244,42 +249,29 @@
     display: flex;
     flex-direction: column;
     min-height: 100vh;
+    background: #000000;
   }
-
-  /* Tabless Side-by-Side Dual Deck */
-  .dual-deck {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    flex: 1;
-  }
-
   .guard-banner {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
-    flex-wrap: wrap;
-    padding: 0.52rem 1.25rem;
-    background: rgb(229 83 75 / 11%);
-    border-bottom: 1px solid rgb(229 83 75 / 34%);
-    font-size: 0.78rem;
-    color: #ffd5d2;
+    padding: 0.6rem 1.25rem;
+    background: rgb(255 77 79 / 10%);
+    border-bottom: 1px solid rgb(255 77 79 / 35%);
+    font-size: 0.8rem;
+    color: #ffd6d6;
   }
-  .guard-banner b { color: #ff8e88; }
   .guard-btn {
-    background: var(--surf);
-    color: var(--ink);
-    border: 1px solid rgb(229 83 75 / 45%);
+    background: var(--bad);
+    color: #ffffff;
+    border: 0;
     border-radius: 999px;
-    padding: 0.22rem 0.72rem;
+    padding: 0.28rem 0.78rem;
     font: inherit;
-    font-size: 0.72rem;
-    font-weight: 700;
+    font-size: 0.74rem;
+    font-weight: 800;
     cursor: pointer;
-  }
-  .guard-btn:hover { border-color: var(--amber); color: var(--amber); }
-
-  @media (max-width: 820px) {
-    .dual-deck { grid-template-columns: 1fr; }
+    flex-shrink: 0;
   }
 </style>

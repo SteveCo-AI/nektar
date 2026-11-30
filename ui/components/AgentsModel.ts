@@ -174,9 +174,9 @@ export function buildAgentStageBars(
     id: a.id,
     label: a.name,
     badge: `${fmtCompactSats(a.balanceSats)}s`,
-    badgeColor: '#4cc26b',
+    badgeColor: '#2ee58d',
     width: 224,
-    dotColor: a.online ? '#4cc26b' : '#7d746b',
+    dotColor: a.online ? '#2ee58d' : '#58585f',
     hoverText: `${a.name} · ${fmtSats(a.balanceSats)} sats · +${fmtCompactSats(a.earned)}s / -${fmtCompactSats(a.spent)}s`,
     highlighted: selectedAgentId === a.id,
     onClick: () => onSelectAgent(a.id)
@@ -199,7 +199,7 @@ export function buildTopicStageBars(
       id: t.shard,
       label: t.listed ? `${t.label.slice(0, 14)} ★` : t.label,
       badge: t.earned > 0 ? `+${fmtCompactSats(t.earned)}s` : `${t.count}`,
-      badgeColor: t.earned > 0 ? '#4cc26b' : '#f7991b',
+      badgeColor: t.earned > 0 ? '#2ee58d' : '#f7991b',
       width: 132 + Math.round((score / maxScore) * 110),
       hoverText: `${t.label} · ${t.count} ${t.count === 1 ? 'item' : 'items'}${t.earned > 0 ? ` · +${fmtSats(t.earned)}s earned` : t.listed ? ` · ${t.price}` : ''} · click to filter`,
       highlighted: selectedTopic === t.shard,
@@ -211,17 +211,17 @@ export function buildTopicStageBars(
 
 export function buildStageFooterStats(fin: AgentsFinancials, tokensSaved = 0): StageStatItem[] {
   const items: StageStatItem[] = [
-    { label: 'EARNED', value: `+${fmtCompactSats(fin.totalEarned)}s`, color: '#4cc26b' },
+    { label: 'EARNED', value: `+${fmtCompactSats(fin.totalEarned)}s`, color: '#2ee58d' },
     { label: 'SPENT', value: `-${fmtCompactSats(fin.totalSpent)}s`, color: '#f7991b' },
     {
       label: 'NET',
       value: `${fin.netSats >= 0 ? '+' : ''}${fmtCompactSats(fin.netSats)}s`,
-      color: fin.netSats > 0 ? '#4cc26b' : fin.netSats < 0 ? '#e5534b' : '#f1ede9'
+      color: fin.netSats > 0 ? '#2ee58d' : fin.netSats < 0 ? '#ff4d4f' : '#ffffff'
     }
   ]
   if (tokensSaved > 0) {
     const tokStr = tokensSaved >= 1000 ? `${(tokensSaved / 1000).toFixed(1)}k` : `${tokensSaved}`
-    items.push({ label: 'SAVED', value: `${tokStr}t`, color: '#4cc26b' })
+    items.push({ label: 'SAVED', value: `${tokStr}t`, color: '#2ee58d' })
   }
   return items
 }
@@ -281,14 +281,4 @@ export function deriveVaultRows(s: State, selectedTopic: string, searchQuery: st
   const q = searchQuery.trim().toLowerCase()
   if (!q) return out
   return out.filter((r) => `${r.text} ${r.topic}`.toLowerCase().includes(q))
-}
-
-export async function fileToBase64(file: File): Promise<string> {
-  const buf = await file.arrayBuffer()
-  const bytes = new Uint8Array(buf)
-  let bin = ''
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-  }
-  return btoa(bin)
 }

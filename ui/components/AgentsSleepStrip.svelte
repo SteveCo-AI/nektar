@@ -5,14 +5,13 @@
 
   interface Props {
     distill?: DistillState
-    totalRecords: number
     onForgetMemory: (shard: string, seq: number) => void
     onInspectRepo: (repo: string) => void
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
   }
 
-  let { distill, totalRecords, onForgetMemory, onInspectRepo, onRefresh, onToast }: Props = $props()
+  let { distill, onForgetMemory, onInspectRepo, onRefresh, onToast }: Props = $props()
   let expanded = $state(false)
   let running = $state(false)
 
@@ -20,7 +19,7 @@
   const qCount = $derived(Math.max(distill?.quarantinedCount ?? 0, qList.length))
   const dCount = $derived(distill?.distilledCount ?? 0)
   const supCount = $derived(distill?.lastCycle?.totalSuperseded ?? 0)
-  const visible = $derived(Boolean(distill) && (totalRecords > 0 || dCount > 0 || qCount > 0))
+  const visible = $derived(qCount > 0)
 
   async function runSleepCycle() {
     if (running) return

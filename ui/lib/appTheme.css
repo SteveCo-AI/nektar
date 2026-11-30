@@ -1,22 +1,23 @@
 html {
   scrollbar-gutter: stable;
+  background: #000000;
 }
 * {
   box-sizing: border-box;
 }
 :root {
   color-scheme: dark;
-  --bg: #090807;
-  --surf: #11100e;
-  --hover: #171513;
-  --line: #23201d;
-  --line2: #342f2a;
-  --ink: #f1ede9;
-  --mut: #9a9087;
-  --mut2: #6d655e;
+  --bg: #000000;
+  --surf: #0a0a0b;
+  --hover: #131316;
+  --line: #1c1c20;
+  --line2: #2e2e34;
+  --ink: #ffffff;
+  --mut: #8e8e96;
+  --mut2: #58585f;
   --amber: #f7991b;
-  --ok: #4cc26b;
-  --bad: #e5534b;
+  --ok: #2ee58d;
+  --bad: #ff4d4f;
 }
 body {
   margin: 0;
@@ -24,10 +25,12 @@ body {
   color: var(--ink);
   font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif;
   font-size: 14px;
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
   -webkit-font-smoothing: antialiased;
 }
 .mono {
   font-family: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
+  font-variant-numeric: tabular-nums;
 }
 input[type='number'] {
   -moz-appearance: textfield;

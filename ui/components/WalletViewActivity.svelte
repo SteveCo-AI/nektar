@@ -21,6 +21,21 @@
   let { actions, network, isDesktopCustody }: Props = $props()
 
   let agentFilter = $state<string>('all')
+  let showInternal = $state(false)
+
+  function isInternalTx(a: WalletAction): boolean {
+    const d = (a.description ?? '').toLowerCase()
+    const lbls = a.labels ?? []
+    return (
+      d.includes('fuel fan-out') ||
+      d.includes('fuel pool') ||
+      d.includes('absorb funding') ||
+      lbls.includes('absorb') ||
+      lbls.includes('fuel')
+    )
+  }
+
+  const internalCount = $derived(actions.filter(isInternalTx).length)
 
   const availableAgents = $derived.by(() => {
     const set = new Set<string>()
@@ -35,9 +50,10 @@
   })
 
   const filteredActions = $derived.by(() => {
-    if (agentFilter === 'all') return actions
+    let list = showInternal ? actions : actions.filter((a) => !isInternalTx(a))
+    if (agentFilter === 'all') return list
     const want = `agent:${agentFilter}`
-    return actions.filter((a) => (a.labels ?? []).includes(want))
+    return list.filter((a) => (a.labels ?? []).includes(want))
   })
 
   function explorerTxUrl(txid: string): string {
@@ -60,14 +76,19 @@
     <div class="section-lbl">
       Activity {#if isDesktopCustody}<span class="sync-tag">· synced with BSV Desktop</span>{/if}
     </div>
-    {#if availableAgents.length > 0}
-      <div class="agent-pills">
+    <div class="agent-pills">
+      {#if internalCount > 0}
+        <button class="apill" class:on={showInternal} onclick={() => (showInternal = !showInternal)}>
+          {showInternal ? 'Hide internal' : `+ ${internalCount} internal`}
+        </button>
+      {/if}
+      {#if availableAgents.length > 0}
         <button class="apill" class:on={agentFilter === 'all'} onclick={() => (agentFilter = 'all')}>All</button>
         {#each availableAgents as ag}
           <button class="apill" class:on={agentFilter === ag} onclick={() => (agentFilter = ag)}>{ag}</button>
         {/each}
-      </div>
-    {/if}
+      {/if}
+    </div>
   </div>
   {#each filteredActions as a}
     {@const tx = a.txid || ''}

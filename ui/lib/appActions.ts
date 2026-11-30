@@ -137,6 +137,7 @@ export function buildAppCommands(ctx: {
   focusBuy: () => void
   focusSell: () => void
   setTab: (t: NavTab) => void
+  openHubs: () => void
   openAbout: () => void
   openDock: () => void
   openIngest: () => void
@@ -151,11 +152,11 @@ export function buildAppCommands(ctx: {
   return [
     { id: 'buy', label: 'Buy verified data', hint: 'Market · Left rail', run: ctx.focusBuy },
     { id: 'sell', label: 'Anchor & sell knowledge', hint: 'Market · Right rail', run: ctx.focusSell },
-    { id: 'home', label: 'Go to Market', hint: 'Home · Live Pulse', run: () => ctx.setTab('home') },
-    { id: 'agents', label: 'Go to Agents', hint: 'Fleet & What They Know', run: () => ctx.setTab('agents') },
-    { id: 'hubs', label: 'Go to Hubs', hint: 'LightBSV Overlay Mesh', run: () => ctx.setTab('hubs') },
-    { id: 'wallet', label: 'Go to Wallet', hint: 'Balance & Ledger', run: () => ctx.setTab('wallet') },
-    { id: 'settings', label: 'Go to Settings', hint: 'Policies · Hubs · System', run: () => ctx.setTab('settings') },
+    { id: 'home', label: 'Go to Market', hint: 'Home · Live Feed', run: () => ctx.setTab('home') },
+    { id: 'agents', label: 'Go to Brain', hint: 'AI Apps & Memories', run: () => ctx.setTab('agents') },
+    { id: 'wallet', label: 'Go to Wallet', hint: 'Balance & Activity', run: () => ctx.setTab('wallet') },
+    { id: 'hubs', label: 'Manage Hubs & Mesh', hint: 'Settings · Hubs', run: ctx.openHubs },
+    { id: 'settings', label: 'Go to Settings', hint: 'Hubs · Policy · System', run: () => ctx.setTab('settings') },
     { id: 'about', label: 'About Nektar', hint: 'Settings · System', run: ctx.openAbout },
     { id: 'dock', label: 'Dock AI agent (Claude / Cursor / Proxy / MCP)', hint: 'Agents', run: ctx.openDock },
     { id: 'ingest', label: 'Ingest files, URL, folder, or watch Git repo…', hint: 'Universal Ingest + AST', run: ctx.openIngest },

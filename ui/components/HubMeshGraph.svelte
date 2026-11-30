@@ -214,8 +214,8 @@
       </filter>
     </defs>
 
-    <!-- Obsidian Canvas + Subtle Radar Rings -->
-    <rect width={MESH_W} height={MESH_H} fill="#090807" />
+    <!-- Pure OLED Black Canvas + Subtle Radar Rings -->
+    <rect width={MESH_W} height={MESH_H} fill="#000000" />
     <rect width={MESH_W} height={382} fill={`url(#${uid}-glow-c)`} />
     <rect width={MESH_W} height={382} fill={`url(#${uid}-glow-l)`} />
     <rect width={MESH_W} height={382} fill={`url(#${uid}-glow-r)`} />
@@ -274,7 +274,7 @@
 <style>
   .mesh-stage {
     border-bottom: 1px solid var(--line);
-    background: #090807;
+    background: #000000;
   }
   .svg {
     display: block;

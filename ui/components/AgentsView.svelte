@@ -188,16 +188,13 @@
 </script>
 
 <div class="agents-page">
-  <!-- Pixel-Locked 54px Topbar (Zero Shift vs Market) -->
+  <!-- Pixel-Locked 54px Topbar -->
   <header class="topbar">
     <div class="tleft">
-      <h1>Agents</h1>
-      {#if s.treasury.dailyCapSats}
-        <span class="cap-pill">Cap {fmtCompactSats(s.treasury.dailyCapSats)}s/d</span>
-      {/if}
+      <h1>Brain</h1>
     </div>
     <div class="tright">
-      <button class="share-btn" onclick={() => stageRef?.shareSnapshot('nektar-agents.png')} title="Copy crisp PNG card for X / Twitter">
+      <button class="share-btn" onclick={() => stageRef?.shareSnapshot('nektar-brain.png')} title="Copy PNG flex card for X">
         Share Card ↗
       </button>
       <button class="connect-btn" onclick={onOpenDock}>
@@ -209,11 +206,11 @@
     </div>
   </header>
 
-  <!-- ZONE 1: SHARED HONEYCOMB STAGE (Single Source of Truth for Agents, Money & Memory Repos) -->
+  <!-- ZONE 1: SHARED HONEYCOMB STAGE -->
   <HoneycombStage
     bind:this={stageRef}
-    ariaLabel="Your AI Agents Economy"
-    leftTitle={`YOUR AGENTS · ${myAgents.length}`}
+    ariaLabel="Your AI Brain"
+    leftTitle={`YOUR AI · ${myAgents.length}`}
     rightTitle="MEMORIES"
     leftBars={agentStageBars}
     rightBars={topicStageBars}
@@ -231,20 +228,19 @@
     {onToast}
   />
 
-  <!-- Urgent Pending Approvals (only rendered if an action genuinely waits on you) -->
+  <!-- Urgent Pending Approvals (only rendered if waiting on you) -->
   <AgentsApprovalsBanner approvals={pendingApprovals} {onDecideApproval} />
 
-  <!-- Autonomous SleepCycle & Secret Quarantine Briefing -->
+  <!-- Secret Quarantine Alert (only rendered when secrets are actually quarantined) -->
   <AgentsSleepStrip
     distill={s.distill}
-    totalRecords={s.memory.records}
     {onForgetMemory}
     onInspectRepo={(r) => openRepoDrawer(r, null)}
     {onRefresh}
     {onToast}
   />
 
-  <!-- ZONE 2: ULTRA-CLEAN MEMORY REPOS & COMMITS LIST -->
+  <!-- ZONE 2: UNIFIED BRAIN COMPOSER + MINIMAL MEMORY STREAM -->
   <AgentsVaultSection
     {rows}
     {selectedTopic}
@@ -252,15 +248,11 @@
     {activeRepoSummary}
     {firstRepoName}
     repos={s.repos ?? []}
-    xray={s.xray ?? []}
-    handoffs={s.handoffs ?? {}}
     watchedRepos={s.watchedRepos ?? []}
     treasuryFunded={s.treasury.funded}
     onClearTopic={() => (selectedTopic = '__all__')}
-    onSelectTopic={(sh) => (selectedTopic = sh)}
     onToggleListing={toggleListing}
     onInspectRepo={(repo, branch) => openRepoDrawer(repo, branch ?? null)}
-    {onInspectCapsuleFile}
     {onOpenIngest}
     onOpenRow={openRow}
     {onRefresh}
@@ -300,17 +292,12 @@
     justify-content: space-between;
     gap: 1rem;
     padding: 0 1.25rem;
-    background: rgb(9 8 7 / 92%);
+    background: rgb(0 0 0 / 92%);
     backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--line);
   }
   .tleft { display: flex; align-items: center; gap: 0.65rem; }
-  h1 { margin: 0; font-size: 1.06rem; font-weight: 800; letter-spacing: -0.02em; }
-  .cap-pill {
-    font-size: 0.72rem; font-weight: 700; color: var(--amber);
-    background: rgb(247 153 27 / 10%); border: 1px solid rgb(247 153 27 / 26%);
-    border-radius: 999px; padding: 0.12rem 0.55rem;
-  }
+  h1 { margin: 0; font-size: 1.08rem; font-weight: 800; letter-spacing: -0.03em; color: #ffffff; }
   .tright { display: flex; align-items: center; gap: 0.5rem; }
   .share-btn {
     background: var(--surf); color: var(--ink); border: 1px solid var(--line2);

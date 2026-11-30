@@ -182,14 +182,14 @@
   <svg bind:this={svgEl} viewBox="0 0 920 268" class="svg" xmlns="http://www.w3.org/2000/svg">
     <HoneycombDefs {uid} />
 
-    <!-- Pure Obsidian Canvas -->
-    <rect width="920" height="268" fill="#090807" />
+    <!-- Pure OLED Black Canvas -->
+    <rect width="920" height="268" fill="#000000" />
     <rect width="920" height="218" fill={`url(#${uid}-glow-l)`} />
     <rect width="920" height="218" fill={`url(#${uid}-glow-r)`} />
     <rect width="920" height="218" fill={`url(#${uid}-glow-c)`} />
 
     <!-- Minimal Wing Titles -->
-    <text x="24" y="28" fill="#4cc26b" font-size="10.5" font-weight="800" letter-spacing="0.1em" font-family="system-ui, sans-serif">
+    <text x="24" y="28" fill="#2ee58d" font-size="10.5" font-weight="800" letter-spacing="0.1em" font-family="system-ui, sans-serif">
       {leftTitle}
     </text>
     <text x="896" y="28" text-anchor="end" fill="#f7991b" font-size="10.5" font-weight="800" letter-spacing="0.1em" font-family="system-ui, sans-serif">
@@ -199,8 +199,8 @@
     <!-- Ephemeral Hover / Settlement Pill -->
     {#if hoverLabel || (flashVisible && flashText)}
       <g transform="translate(460, 22)">
-        <rect x="-156" y="-11" width="312" height="22" rx="11" fill="#171412" stroke={flashVisible ? '#f7991b' : '#2f2a25'} />
-        <text x="0" y="3.5" text-anchor="middle" fill={flashVisible ? '#ffd479' : '#f1ede9'} font-size="10.5" font-weight="600" font-family="ui-monospace, monospace">
+        <rect x="-156" y="-11" width="312" height="22" rx="11" fill="#0a0a0c" stroke={flashVisible ? '#f7991b' : '#26262b'} />
+        <text x="0" y="3.5" text-anchor="middle" fill={flashVisible ? '#ffd479' : '#ffffff'} font-size="10.5" font-weight="600" font-family="ui-monospace, monospace">
           {flashVisible ? flashText : hoverLabel}
         </text>
       </g>
@@ -252,7 +252,7 @@
 <style>
   .pulse-stage {
     border-bottom: 1px solid var(--line);
-    background: #090807;
+    background: #000000;
   }
   .svg {
     display: block;

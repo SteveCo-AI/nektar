@@ -84,17 +84,17 @@
       height="26"
       rx="8"
       fill={`url(#${uid}-bar-l)`}
-      stroke={focused ? '#4cc26b' : '#1f3325'}
+      stroke={focused ? '#2ee58d' : '#183326'}
       stroke-width={focused ? 1.3 : 1}
     />
     {#if b.dotColor}
       <circle cx="36" cy={y + 13} r="3.2" fill={b.dotColor} />
     {/if}
-    <text x={b.dotColor ? 46 : 34} y={y + 17} fill="#f1ede9" font-size="11.5" font-weight="700" font-family="system-ui, sans-serif">
+    <text x={b.dotColor ? 46 : 34} y={y + 17} fill="#ffffff" font-size="11.5" font-weight="700" font-family="system-ui, sans-serif">
       {b.label.slice(0, 16)}
     </text>
     {#if b.badge}
-      <text x={24 + b.width - 10} y={y + 17} text-anchor="end" fill={b.badgeColor || '#4cc26b'} font-size="11" font-weight="800" font-family="ui-monospace, monospace">
+      <text x={24 + b.width - 10} y={y + 17} text-anchor="end" fill={b.badgeColor || '#2ee58d'} font-size="11" font-weight="800" font-family="ui-monospace, monospace">
         {b.badge}
       </text>
     {/if}
@@ -127,7 +127,7 @@
         height="26"
         rx="8"
         fill={`url(#${uid}-bar-r)`}
-        stroke={focused ? '#f7991b' : '#382917'}
+        stroke={focused ? '#f7991b' : '#332412'}
         stroke-width={focused ? 1.3 : 1}
       />
       {#if b.badge}
@@ -135,7 +135,7 @@
           {b.badge}
         </text>
       {/if}
-      <text x="886" y={y + 17} text-anchor="end" fill="#f1ede9" font-size="11.5" font-weight="700" font-family="system-ui, sans-serif">
+      <text x="886" y={y + 17} text-anchor="end" fill="#ffffff" font-size="11.5" font-weight="700" font-family="system-ui, sans-serif">
         {b.label.slice(0, 16)}
       </text>
     </g>

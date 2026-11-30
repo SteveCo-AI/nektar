@@ -7,9 +7,12 @@
     sats: number
     network: string
     faucetBusy: boolean
+    showRates?: boolean
+    hasRates?: boolean
     pendingApprovals: PendingApproval[]
     onSearch: (q: string) => void
     onOpenPalette: () => void
+    onToggleRates?: () => void
     onRequestFaucet: () => void
     onNavigate: (tab: NavTab) => void
     onDecideApproval: (id: string, approve: boolean) => void
@@ -20,9 +23,12 @@
     sats,
     network,
     faucetBusy,
+    showRates = false,
+    hasRates = false,
     pendingApprovals,
     onSearch,
     onOpenPalette,
+    onToggleRates,
     onRequestFaucet,
     onNavigate,
     onDecideApproval
@@ -50,12 +56,17 @@
   </div>
 
   <div class="tright">
+    {#if hasRates && onToggleRates}
+      <button class="rates-btn" class:on={showRates} onclick={onToggleRates} title="Toggle standardized knowledge rates">
+        Rates
+      </button>
+    {/if}
     {#if sats === 0 && network === 'testnet'}
       <button class="faucet-btn" onclick={onRequestFaucet} disabled={faucetBusy}>
         {faucetBusy ? 'Loading…' : '+ Free sats'}
       </button>
     {/if}
-    <button class="bal-pill" onclick={() => onNavigate('wallet')} title="Chain & Vault (UTXOs, BRC-29, Covenants)">
+    <button class="bal-pill" onclick={() => onNavigate('wallet')} title="Open Wallet">
       <span class="bval">{fmtSats(sats)}</span>
       <span class="bunit">sats</span>
     </button>
@@ -91,10 +102,23 @@
     justify-content: space-between;
     gap: 1rem;
     padding: 0 1.25rem;
-    background: rgb(9 8 7 / 92%);
+    background: rgb(0 0 0 / 92%);
     backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--line);
   }
+  .rates-btn {
+    background: none;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    color: var(--mut);
+    padding: 0.3rem 0.72rem;
+    font: inherit;
+    font-size: 0.76rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: border-color 0.14s, color 0.14s;
+  }
+  .rates-btn:hover, .rates-btn.on { border-color: var(--amber); color: var(--amber); }
   .search-box {
     flex: 1;
     max-width: 340px;

@@ -106,8 +106,7 @@
 
 <div class="view">
   <header class="sticky-head">
-    <h1>Chain &amp; Vault</h1>
-    <p class="vault-sub">BSV UTXOs, AtomicBEEF, BRC-29 &amp; Rúnar Covenants (Advanced)</p>
+    <h1>Wallet</h1>
   </header>
 
   <div class="wallet-grid">
@@ -178,23 +177,16 @@
 
         {#if !isDesktopCustody}
           <div class="pool-strip">
-            <span><b>{s.treasury.utxos}</b> UTXOs{#if (s.treasury.fuelUtxos ?? 0) > 0}{` (${s.treasury.fuelUtxos} fuel)`}{/if}{#if totalBasketItems > 0}{` + ${totalBasketItems} locked`}{/if}</span>
+            <span><b>{s.treasury.utxos}</b> UTXOs{#if totalBasketItems > 0}{` · ${totalBasketItems} locked`}{/if}</span>
             {#if (s.treasury.unprovenSats ?? 0) > 0}
-              <span>· <b>{fmtCompactSats(s.treasury.unprovenSats ?? 0)}s</b> pending SPV</span>
+              <span>· <b>Pending</b> confirmation</span>
             {:else if (s.treasury.confirmedSats ?? 0) > 0}
-              {#if (s.treasury.confirmedSats ?? 0) >= s.treasury.sats && s.treasury.sats > 0}
-                <span>· <b class="ok">100%</b> SPV confirmed</span>
-              {:else}
-                <span>· <b class="ok">{fmtCompactSats(s.treasury.confirmedSats ?? 0)}s</b> SPV confirmed</span>
-              {/if}
+              <span>· <b class="ok">Confirmed ✓</b></span>
             {/if}
             {#if s.treasury.spendGuard && s.treasury.spendGuard.maxPerDay > 0}
               <span>
-                · SpendGuard <b>{fmtCompactSats(s.treasury.spendGuard.spentToday)}/{fmtCompactSats(s.treasury.spendGuard.maxPerDay)}s</b>
+                · Daily limit <b>{fmtCompactSats(s.treasury.spendGuard.spentToday)}/{fmtCompactSats(s.treasury.spendGuard.maxPerDay)}s</b>
               </span>
-            {/if}
-            {#if s.treasury.feeRateSatPerKB}
-              <span>· {s.treasury.feeRateSatPerKB} sat/KB</span>
             {/if}
           </div>
         {/if}
@@ -238,20 +230,20 @@
   }
   .sticky-head {
     position: sticky; top: 0; z-index: 15;
-    padding: 0.9rem 1.25rem;
-    background: rgb(9 8 7 / 92%); backdrop-filter: blur(12px);
+    height: 54px; display: flex; align-items: center;
+    padding: 0 1.25rem;
+    background: rgb(0 0 0 / 92%); backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--line);
   }
-  h1 { margin: 0; font-size: 1.15rem; font-weight: 800; letter-spacing: -0.02em; }
-  .vault-sub { margin: 0.15rem 0 0; font-size: 0.72rem; color: var(--mut2); }
+  h1 { margin: 0; font-size: 1.08rem; font-weight: 800; letter-spacing: -0.03em; color: #ffffff; }
   .hero {
-    padding: 2.2rem 1.25rem 1.7rem; text-align: center;
+    padding: 2.35rem 1.25rem 1.8rem; text-align: center;
     border-bottom: 1px solid var(--line);
-    background: radial-gradient(ellipse 65% 75% at 50% 0%, rgb(247 153 27 / 9%), transparent 75%);
+    background: #000000;
   }
   .bal {
-    font-size: 3.4rem; font-weight: 800; letter-spacing: -0.04em;
-    font-variant-numeric: tabular-nums; line-height: 1; color: var(--ink);
+    font-size: 3.35rem; font-weight: 800; letter-spacing: -0.045em;
+    font-variant-numeric: tabular-nums; line-height: 1; color: #ffffff;
   }
   .unit { margin-top: 0.45rem; font-size: 0.86rem; color: var(--mut); font-weight: 600; }
   .ok { color: var(--ok); }

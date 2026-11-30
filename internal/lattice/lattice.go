@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/cbor"
 	"github.com/lightwebinc/bcommon/keyed"
 
@@ -579,6 +580,61 @@ func OpenSealedClearance(opener bstack.BboxOpener, shard string, epoch uint64, s
 	defer core.ZeroBytes(pt)
 	var clr Clearance
 	if err := json.Unmarshal(pt, &clr); err != nil {
+		return nil, err
+	}
+	return &clr, nil
+}
+
+// SealClearanceBsecret seals a Clearance bundle into a frozen LightBSV `ses\x01` `bsecret` record
+// bound to a `borg` group epoch so revoking a member in `borg` forces clearance rotation.
+func SealClearanceBsecret(
+	ctx context.Context,
+	ownerWallet sdkwallet.Interface,
+	orgPub []byte,
+	groupID string,
+	groupEpoch uint64,
+	epochSymKey [32]byte,
+	clr *Clearance,
+) (*bstack.BsecretRecord, error) {
+	if clr == nil {
+		return nil, errors.New("lattice: nil clearance")
+	}
+	raw, err := json.Marshal(clr)
+	if err != nil {
+		return nil, err
+	}
+	defer core.ZeroBytes(raw)
+	vaultID := sha256.Sum256([]byte(bstack.DomainBsecretVaultID + ":lattice:" + clr.Shard))
+	var gid16 [16]byte
+	gh := sha256.Sum256([]byte(groupID))
+	copy(gid16[:], gh[:16])
+	epochID := sha256.Sum256(fmt.Appendf(nil, "lattice:epoch:%s:%d", groupID, groupEpoch))
+	rec, _, err := bstack.SealBsecretRecord(ctx, ownerWallet, bstack.SealBsecretInput{
+		Crypt:       bstack.NormalizeBsecretCrypt("nektar"),
+		OrgPub:      orgPub,
+		VaultID:     vaultID,
+		GroupID:     gid16,
+		Epoch:       groupEpoch,
+		EpochID:     epochID,
+		EpochSymKey: epochSymKey,
+		Version:     max(clr.Epoch, 1),
+		Label:       "clearance",
+		Name:        fmt.Sprintf("clearance/%s/%d", clr.Shard, clr.MaxLevel),
+		Value:       raw,
+		MediaType:   "application/json",
+	})
+	return rec, err
+}
+
+// OpenClearanceBsecret opens a `ses\x01` `bsecret`-wrapped Clearance bundle under the group's epoch key.
+func OpenClearanceBsecret(rec *bstack.BsecretRecord, epochSymKey [32]byte) (*Clearance, error) {
+	pl, err := bstack.OpenBsecretAsMember(rec, nil, epochSymKey)
+	if err != nil {
+		return nil, err
+	}
+	defer core.ZeroBytes(pl.Value)
+	var clr Clearance
+	if err := json.Unmarshal(pl.Value, &clr); err != nil {
 		return nil, err
 	}
 	return &clr, nil

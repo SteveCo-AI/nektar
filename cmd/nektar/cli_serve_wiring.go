@@ -89,6 +89,8 @@ func initEmbeddedHub(ctx context.Context, rt *runtimeBundle, opts serveOptions) 
 		EnableBorg:           true,
 		EnableBsecret:        true,
 		EnableBstore:         true,
+		EnableBdns:           true,
+		EnableBweb:           true,
 		EnableFabric:         true,
 		DemandDrivenUpstream: isLiveNet && feeSched.Role == hub.RoleLeaf,
 		Getenv:               os.Getenv,

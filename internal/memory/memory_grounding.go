@@ -454,7 +454,7 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 		return nil, err
 	}
 
-	verifyURL := s.verifyBaseURL + "/" + tok
+	verifyURL := formatVerifyURL(s.verifyBaseURL, tok)
 	footer := fmt.Sprintf("receipt: %s\nverify: %s", tok, verifyURL)
 
 	return &GroundedAnswerResult{
@@ -468,6 +468,13 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 		Receipt:      &rcp,
 		AnchorTxID:   anchorTxID,
 	}, nil
+}
+
+func formatVerifyURL(base, tok string) string {
+	if strings.HasSuffix(base, "#") {
+		return base + tok
+	}
+	return strings.TrimRight(base, "/") + "/" + tok
 }
 
 // ReceiptVerification is the traffic-light verdict returned by VerifyReceipt and GET /v1/verify/{token}.

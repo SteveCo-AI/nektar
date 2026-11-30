@@ -385,6 +385,16 @@ func (s *Service) resolveTier3URI(ctx context.Context, pubHex, hostURL, office s
 }
 
 func (s *Service) resolveTier12Handle(ctx context.Context, target parsedHandleTarget) (PeerInfo, bool, error) {
+	// 1. Primary Sovereign Path: owner-published Bitcoin DNS zone (`bdns` `ls_bdns` + RFC 6962 Merkle proof).
+	if bdnsPeer, ok, bErr := s.ResolveHandleViaBdns(ctx, target.handle, target.domain); bErr != nil {
+		if errors.Is(bErr, ErrHandleKeyChanged) {
+			return PeerInfo{}, false, bErr
+		}
+	} else if ok {
+		return bdnsPeer, true, nil
+	}
+
+	// 2. BRC-180 /manifest.json + BRC-169 well-known endpoint + TOFU handle pin.
 	peer, rErr := s.resolveHandleViaWellKnown(ctx, target)
 	if rErr == nil {
 		return peer, true, nil
@@ -392,7 +402,7 @@ func (s *Service) resolveTier12Handle(ctx context.Context, target parsedHandleTa
 	if errors.Is(rErr, ErrHandleKeyChanged) || errors.Is(rErr, resolve.ErrRevoked) {
 		return PeerInfo{}, false, rErr
 	}
-	// Fallback to overlay `ls_finger` (`bfinger`) + verified `dir` peers, still enforcing TOFU handle pinning!
+	// 3. Fallback to overlay `ls_finger` (`bfinger`) + verified `dir` peers, enforcing TOFU handle pinning!
 	if peer, ok := s.lookupFingerOrCachedPeer(ctx, target.acctStr); ok {
 		if pinErr := s.VerifyOrPinHandle(target.acctStr, peer.Pub, peer.BboxOffice); pinErr != nil {
 			return PeerInfo{}, false, pinErr
@@ -721,28 +731,25 @@ func (s *Service) lookupWellKnownHandle(handle, fullAcct string) (identityKey, m
 		return "", ""
 	}
 	s.mu.RLock()
-	lh := s.localHandle
+	lh := strings.ToLower(strings.TrimSpace(s.localHandle))
 	loff := s.localBboxOffice
 	s.mu.RUnlock()
-	localBare, _, _ := strings.Cut(lh, "@")
-	if lh != "" && (strings.EqualFold(lh, handle) || strings.EqualFold(lh, fullAcct) || strings.EqualFold(localBare, handle)) {
-		return s.AnnouncePubHex(), loff
+	if lh != "" {
+		localBare, localDom, hasAt := strings.Cut(lh, "@")
+		_, reqDom, _ := strings.Cut(strings.ToLower(fullAcct), "@")
+		if lh == strings.ToLower(fullAcct) || (!hasAt && localBare == handle) || (localDom == reqDom && localBare == handle) {
+			return s.AnnouncePubHex(), loff
+		}
 	}
-	for _, p := range s.Peers() {
-		pHandle := strings.ToLower(strings.TrimSpace(p.Handle))
-		if pHandle == "" {
-			continue
-		}
-		pBare, _, _ := strings.Cut(pHandle, "@")
-		if pHandle == fullAcct || pHandle == handle || pBare == handle {
-			return p.Pub, p.BboxOffice
-		}
+	// Only answer for handles explicitly verified/pinned under THIS exact domain (never foreign dir claims).
+	if pin, ok := s.GetHandlePin(strings.ToLower(fullAcct)); ok && pin.IdentityPubHex != "" {
+		return pin.IdentityPubHex, pin.Messagebox
 	}
 	return "", ""
 }
 
 // GenerateDomainDocs builds ready-to-serve Tier-2 sovereign domain artifacts (`/manifest.json` +
-// `/.well-known/metanet-handles/resolve` + `bdns` overlay guidance) for `nektar domain-docs`.
+// `/.well-known/metanet-handles/resolve` + `bdns`/`bweb` overlay guidance) for `nektar domain-docs`.
 func GenerateDomainDocs(domain, handle, identityPubHex, hubURL, bboxOffice string) (DomainDocsBundle, error) {
 	acct, err := resolve.ParseAcct(strings.TrimSpace(handle) + "@" + strings.TrimSpace(domain))
 	if err != nil {
@@ -762,13 +769,16 @@ func GenerateDomainDocs(domain, handle, identityPubHex, hubURL, bboxOffice strin
 		"bsv": "0.1",
 		"metanet": map[string]any{
 			"overlays": map[string]string{
-				bstack.LookupService:   cleanHub,
-				fingermod.LookupName:   cleanHub,
-				"ls_bbox":              cleanHub,
-				"ls_bstore":            cleanHub,
-				zonerec.LookupService:  cleanHub,
-				"tm_finger":            cleanHub,
-				"tm_bbox_" + office:    cleanHub,
+				bstack.LookupService:  cleanHub,
+				fingermod.LookupName:  cleanHub,
+				"ls_bbox":             cleanHub,
+				"ls_bstore":           cleanHub,
+				"ls_bsecret":          cleanHub,
+				"ls_borg":             cleanHub,
+				"ls_bweb":             cleanHub,
+				zonerec.LookupService: cleanHub,
+				"tm_finger":           cleanHub,
+				"tm_bbox_" + office:   cleanHub,
 			},
 			"handles": map[string]any{
 				"version":    "1.0",
@@ -816,9 +826,9 @@ func GenerateDomainDocs(domain, handle, identityPubHex, hubURL, bboxOffice strin
 		WellKnownJSON:     wellKnownBytes,
 		BdnsLookupService: zonerec.LookupService,
 		SetupInstructions: []string{
-			fmt.Sprintf("1. Serve manifestJson at https://%s/manifest.json with Content-Type: application/json", acct.Domain),
-			fmt.Sprintf("2. Point https://%s/.well-known/metanet-handles/resolve to your Nektar Hub (%s) or serve wellKnownJson for ?handle=%s", acct.Domain, cleanHub, acct.Handle),
-			fmt.Sprintf("3. Start your Nektar node with --handle %s and --public-url https://%s", acct.String(), acct.Domain),
+			fmt.Sprintf("1. Publish a sovereign bdns zone (`bdns create -domain %s`) and bind `_handle.%s TXT \"v=nkt1 pub=%s box=%s hub=%s\"`", acct.Domain, acct.Handle, pubHex, office, cleanHub),
+			fmt.Sprintf("2. Optional competing web portal: bind `_bweb.%s TXT \"v=bweb1 site=<site-id>\"` via `bdns bind` and guard protected names with `bdns guard set`", acct.Domain),
+			fmt.Sprintf("3. Legacy HTTPS bridge: serve manifestJson at https://%s/manifest.json and wellKnownJson at https://%s/.well-known/metanet-handles/resolve?handle=%s", acct.Domain, acct.Domain, acct.Handle),
 		},
 	}, nil
 }

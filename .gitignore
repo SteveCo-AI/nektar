@@ -42,6 +42,7 @@ __pycache__/
 /nektar
 /nektar.exe
 /nektar-*.exe
+*.exe~
 *.test.exe
 *.prof
 .lint-*.json

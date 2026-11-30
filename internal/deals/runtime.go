@@ -110,11 +110,29 @@ func NewRuntime(dataDir string) (*Runtime, error) {
 	}
 
 	quietLogger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	wfKey, err := loadOrCreateWorkflowKey(dataDir, inMem)
+	if err != nil {
+		if memConn != nil {
+			_ = memConn.Close()
+		}
+		_ = sqlDB.Close()
+		return nil, err
+	}
+	sealedConv, err := NewSealedConverter(wfKey)
+	clear(wfKey[:])
+	if err != nil {
+		if memConn != nil {
+			_ = memConn.Close()
+		}
+		_ = sqlDB.Close()
+		return nil, err
+	}
 	sb := sqlite.NewSqliteBackendWithDB(
 		sqlDB,
 		sqlite.WithApplyMigrations(false),
 		sqlite.WithBackendOptions(
 			backend.WithLogger(quietLogger),
+			backend.WithConverter(sealedConv),
 			backend.WithRemoveContinuedAsNewInstances(),
 		),
 	)

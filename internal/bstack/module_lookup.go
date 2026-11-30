@@ -24,22 +24,27 @@ import (
 )
 
 // MarketLookupService implements lightwebinc/bcommon/module.LookupService + SpendListener + Restorer
-// for `ls_nektar` with O(1) FIFO eviction and secondary inverted indexes for O(matches) queries.
+// for `ls_nektar` with O(1) FIFO eviction, secondary inverted indexes for O(matches) queries, and
+// on-demand BEEF hydration via beefLoader so raw BEEF bytes are never pinned in Go heap.
 type MarketLookupService struct {
-	mu        sync.RWMutex
-	records   map[string]indexedRecord // outpoint string -> record
-	order     []string
-	orderHead int
-	byWantID  map[string]map[string]struct{}
-	byOfferID map[string]map[string]struct{}
-	byDomain  map[string]map[string]struct{}
-	byPub     map[string]map[string]struct{}
-	byKind    map[ArtifactKind]map[string]struct{}
-	onAdmit   func(MarketEvent)
-	host      module.Host
+	mu         sync.RWMutex
+	records    map[string]indexedRecord // outpoint string -> record
+	order      []string
+	orderHead  int
+	byWantID   map[string]map[string]struct{}
+	byOfferID  map[string]map[string]struct{}
+	byDomain   map[string]map[string]struct{}
+	byPub      map[string]map[string]struct{}
+	byKind     map[ArtifactKind]map[string]struct{}
+	onAdmit    func(MarketEvent)
+	beefLoader func(ctx context.Context, op transaction.Outpoint, topic string) ([]byte, error)
+	host       module.Host
 }
 
-const maxIndexedMarketRecords = 262144
+const (
+	maxIndexedMarketRecords  = 262144
+	maxInlineFallbackRecords = 4096
+)
 
 type indexedRecord struct {
 	seq               int64
@@ -157,6 +162,23 @@ func (s *MarketLookupService) SpendNotificationMode() module.SpendNotificationMo
 	return module.SpendTxid
 }
 
+// SetBEEFLoader attaches an on-demand BEEF loader backed by OverlayStore/BlobStore/HubStore.
+// Once attached, MarketLookupService drops raw BEEF bytes from its in-memory index (saving 1-4 GiB RAM)
+// and hydrates AtomicBEEF strictly for matched Lookup results.
+func (s *MarketLookupService) SetBEEFLoader(fn func(ctx context.Context, op transaction.Outpoint, topic string) ([]byte, error)) {
+	s.mu.Lock()
+	s.beefLoader = fn
+	if fn != nil {
+		for k, rec := range s.records {
+			if len(rec.beef) > 0 {
+				rec.beef = nil
+				s.records[k] = rec
+			}
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *MarketLookupService) indexOutput(op transaction.Outpoint, topic string, lock *script.Script, beef []byte) error {
 	p, ok, _ := ExtractNkt1Payload(lock)
 	if !ok || p.IsUnknownExtensionKind() {
@@ -166,7 +188,6 @@ func (s *MarketLookupService) indexOutput(op transaction.Outpoint, topic string,
 		outpoint:   op,
 		topic:      topic,
 		payload:    p,
-		beef:       append([]byte(nil), beef...),
 		admittedAt: time.Now().UnixMilli(),
 	}
 	if err := populateIndexedRecord(&rec, p); err != nil {
@@ -174,6 +195,9 @@ func (s *MarketLookupService) indexOutput(op transaction.Outpoint, topic string,
 	}
 	key := op.String()
 	s.mu.Lock()
+	if s.beefLoader == nil && len(beef) > 0 {
+		rec.beef = append([]byte(nil), beef...)
+	}
 	s.upsertRecordLocked(key, &rec)
 	cb := s.onAdmit
 	s.mu.Unlock()
@@ -189,18 +213,22 @@ func (s *MarketLookupService) indexOutput(op transaction.Outpoint, topic string,
 			Vout:       op.Index,
 			AdmittedAt: rec.admittedAt,
 			Payload:    p,
-			BEEF:       append([]byte(nil), rec.beef...),
+			BEEF:       append([]byte(nil), beef...),
 		})
 	}
 	return nil
 }
 
 func (s *MarketLookupService) upsertRecordLocked(key string, rec *indexedRecord) {
+	capLimit := maxIndexedMarketRecords
+	if s.beefLoader == nil {
+		capLimit = maxInlineFallbackRecords
+	}
 	if existing, ok := s.records[key]; ok {
 		rec.seq = existing.seq
 		s.removeRecordLocked(key)
 	} else {
-		for len(s.records) >= maxIndexedMarketRecords && s.orderHead < len(s.order) {
+		for len(s.records) >= capLimit && s.orderHead < len(s.order) {
 			oldKey := s.order[s.orderHead]
 			s.order[s.orderHead] = ""
 			s.orderHead++
@@ -611,7 +639,7 @@ func sortMatchedRecords(matched []indexedRecord, q MarketQuery) {
 	}
 }
 
-func (s *MarketLookupService) Lookup(_ context.Context, question *lookup.LookupQuestion) (*lookup.LookupAnswer, error) {
+func (s *MarketLookupService) Lookup(ctx context.Context, question *lookup.LookupQuestion) (*lookup.LookupAnswer, error) {
 	var q MarketQuery
 	if question != nil && len(question.Query) > 0 {
 		if err := json.Unmarshal(question.Query, &q); err != nil {
@@ -628,6 +656,7 @@ func (s *MarketLookupService) Lookup(_ context.Context, question *lookup.LookupQ
 
 	s.mu.RLock()
 	matched := s.collectMatchedLocked(&filter, needSort, q.Limit)
+	loader := s.beefLoader
 	s.mu.RUnlock()
 
 	sortMatchedRecords(matched, q)
@@ -638,6 +667,14 @@ func (s *MarketLookupService) Lookup(_ context.Context, question *lookup.LookupQ
 	results := make([]MarketEvent, 0, len(matched))
 	formulas := make([]lookup.LookupFormula, 0, len(matched))
 	for _, rec := range matched {
+		rawBEEF := rec.beef
+		if len(rawBEEF) == 0 && loader != nil {
+			if loaded, lErr := loader(ctx, rec.outpoint, rec.topic); lErr == nil && len(loaded) > 0 {
+				rawBEEF = loaded
+			}
+		} else if len(rawBEEF) > 0 {
+			rawBEEF = append([]byte(nil), rawBEEF...)
+		}
 		results = append(results, MarketEvent{
 			Seq:        rec.seq,
 			Topic:      rec.topic,
@@ -645,7 +682,7 @@ func (s *MarketLookupService) Lookup(_ context.Context, question *lookup.LookupQ
 			Vout:       rec.outpoint.Index,
 			AdmittedAt: rec.admittedAt,
 			Payload:    rec.payload,
-			BEEF:       append([]byte(nil), rec.beef...),
+			BEEF:       rawBEEF,
 		})
 		opCopy := rec.outpoint
 		formulas = append(formulas, lookup.LookupFormula{Outpoint: &opCopy})

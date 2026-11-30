@@ -77,6 +77,7 @@ When the user asks to ingest a folder, Obsidian vault, codebase, document, PDF, 
 ## 4. LightBSV Hub Discovery & Git-Native Memory Power Tools
 
 - **Discover & Join Hubs (`peers`):** Call `peers {refresh: true}` to inspect connected & community LightBSV Hubs (BRC-180 `/manifest.json`), `bfinger` handles, and open satoshi bounties. Call `peers {joinHub: "https://hub.example.com"}` to opt in to a community Hub.
-- **Deploy Your Own Zero-Docker Hub (CLI):** `nektar hub up --auto-ip` (or `--domain hub.example.com` / `--tunnel`; add `--mainnet --confirm I_UNDERSTAND` on Mainnet).
+- **Deploy Your Own Zero-Docker Hub (CLI):** `nektar hub up --domain hub.example.com` (or `--bdns-zone <64-hex> --bweb-site <64-hex>`; add `--mainnet --confirm I_UNDERSTAND` on Mainnet).
+- **Publish Verifiable `bweb` Sites (`publishSite` / `nektar publish`):** Publish any public Memory tree or static directory onto LightBSV `bweb` + `bstore` with automatic `bdns` `_bweb` TXT binding.
 - **Git-Native Memory Operations (`memory` MCP tool / `nektar <git-verb>` CLI):** `action` supports `list`, `log`, `show`, `tree`, `read`, `diff`, `blame`, `verify`, `commit`, `rm`, `branch`, `fork`, `merge`, `cherryPick`, `revert`, `tag`, `bisect`, `export`, `import`, `prove`, and `rotate` (CLI: `nektar switch`, `commit`, `log`, `diff`, `blame`, `branch`, `merge`, `tag`, `bisect`, `export`, `import`, `verify`).
 - **Diagnostics & Funding:** Call `doctor {}`, `fund {faucet?: true}`, or `deals {}`.

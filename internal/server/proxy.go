@@ -14,6 +14,9 @@ import (
 	"strings"
 	"time"
 
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
@@ -159,32 +162,78 @@ func (a *App) prepareProxyInferenceBody(ctx context.Context, opts proxyInference
 	return rawBody, userPrompt, hits
 }
 
+func (a *App) resolveUpstreamSecretValue(ctx context.Context, raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if _, _, ok := bstack.ParseBsecretURI(trimmed); !ok {
+		return trimmed
+	}
+	var kv bstack.BsecretKVStore
+	var w sdkwallet.Interface
+	if a.mem != nil {
+		if a.mem.DB() != nil {
+			kv = a.mem.DB()
+		}
+		if a.mem.Chain() != nil {
+			w = a.mem.Chain().BRC100Wallet()
+		}
+	}
+	secretBytes, err := bstack.ResolveBsecretURI(ctx, kv, w, a.cfg.HTTPClient, trimmed)
+	if err != nil {
+		return ""
+	}
+	val := strings.TrimSpace(string(secretBytes))
+	clear(secretBytes)
+	return val
+}
+
 func (a *App) applyProxyUpstreamHeaders(upReq, r *http.Request, provider, upstreamKeyOverride string, hasOverride bool) {
 	for _, h := range []string{"Content-Type", "Accept", "anthropic-version", "anthropic-beta", "OpenAI-Beta", "OpenAI-Organization"} {
 		if v := r.Header.Get(h); v != "" {
 			upReq.Header.Set(h, v)
 		}
 	}
+	secretHdr := strings.TrimSpace(r.Header.Get("X-Nektar-Secret"))
+	if secretHdr != "" && !hasOverride {
+		upstreamKeyOverride = secretHdr
+		hasOverride = true
+	}
 	if provider == "anthropic" {
 		if hasOverride {
-			if upstreamKeyOverride != "" {
-				upReq.Header.Set("x-api-key", upstreamKeyOverride)
+			if resolved := a.resolveUpstreamSecretValue(r.Context(), upstreamKeyOverride); resolved != "" {
+				upReq.Header.Set("x-api-key", resolved)
 			}
 			return
 		}
-		if v := r.Header.Get("x-api-key"); v != "" && !a.isNektarCredential(v) {
-			upReq.Header.Set("x-api-key", v)
+		if v := strings.TrimSpace(r.Header.Get("x-api-key")); v != "" && !a.isNektarCredential(v) {
+			if resolved := a.resolveUpstreamSecretValue(r.Context(), v); resolved != "" {
+				upReq.Header.Set("x-api-key", resolved)
+			}
+			return
+		}
+		if resolved := a.resolveUpstreamSecretValue(r.Context(), "bsecret://llm/anthropic"); resolved != "" {
+			upReq.Header.Set("x-api-key", resolved)
 		}
 		return
 	}
 	if hasOverride {
-		if upstreamKeyOverride != "" {
-			upReq.Header.Set("Authorization", "Bearer "+upstreamKeyOverride)
+		if resolved := a.resolveUpstreamSecretValue(r.Context(), upstreamKeyOverride); resolved != "" {
+			upReq.Header.Set("Authorization", "Bearer "+resolved)
 		}
 		return
 	}
-	if v := r.Header.Get("Authorization"); v != "" && !a.isNektarCredential(v) {
+	if v := strings.TrimSpace(r.Header.Get("Authorization")); v != "" && !a.isNektarCredential(v) {
+		tokenPart := strings.TrimSpace(strings.TrimPrefix(v, "Bearer "))
+		if _, _, isBsec := bstack.ParseBsecretURI(tokenPart); isBsec {
+			if resolved := a.resolveUpstreamSecretValue(r.Context(), tokenPart); resolved != "" {
+				upReq.Header.Set("Authorization", "Bearer "+resolved)
+			}
+			return
+		}
 		upReq.Header.Set("Authorization", v)
+		return
+	}
+	if resolved := a.resolveUpstreamSecretValue(r.Context(), "bsecret://llm/openai"); resolved != "" {
+		upReq.Header.Set("Authorization", "Bearer "+resolved)
 	}
 }
 

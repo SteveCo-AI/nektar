@@ -621,18 +621,25 @@ func (tb *Toolbox) attachCreatorHubDiscovery(ctx context.Context, out map[string
 		return
 	}
 	candidateHub := sourceOrigin
+	verifiedCreator := false
 	if handle := strings.TrimSpace(in.CreatorHandle); handle != "" {
-		if peer, ok := tb.disc.ResolveHandle(handle); ok && len(peer.Hosts) > 0 {
+		// Require cryptographic bdns / BRC-169 / TOFU-pinned handle verification via ResolveAgentCtx
+		// before trusting any creator Hub URL (never unverified AnnounceAd claims or blind @domain slicing).
+		if peer, rErr := tb.disc.ResolveAgentCtx(ctx, handle); rErr == nil && len(peer.Hosts) > 0 {
 			candidateHub = peer.Hosts[0]
+			verifiedCreator = true
 			out["creator"] = map[string]any{"handle": handle, "pub": peer.Pub, "hosts": peer.Hosts}
-		} else if idx := strings.LastIndex(handle, "@"); idx > 0 && idx+1 < len(handle) {
-			candidateHub = "https://" + handle[idx+1:]
+		} else if candidateHub == "" {
+			if idx := strings.LastIndex(handle, "@"); idx > 0 && idx+1 < len(handle) {
+				out["suggestedHubJoin"] = fmt.Sprintf("nektar peers join https://%s", handle[idx+1:])
+			}
+			return
 		}
 	}
 	if candidateHub == "" {
 		return
 	}
-	if in.JoinCreatorHub != nil && *in.JoinCreatorHub && allowHostFS {
+	if in.JoinCreatorHub != nil && *in.JoinCreatorHub && allowHostFS && (verifiedCreator || sourceOrigin != "") {
 		if joinedURL, _, jErr := tb.disc.JoinHost(ctx, candidateHub); jErr == nil {
 			out["joinedHub"] = joinedURL
 		}

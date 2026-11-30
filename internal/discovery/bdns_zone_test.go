@@ -1,0 +1,314 @@
+package discovery
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bcommon/cbor"
+	"github.com/lightwebinc/bdns/zonerec"
+
+	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/hub"
+)
+
+func makeDNSTXTData(t *testing.T, s string) zonerec.Data {
+	t.Helper()
+	if len(s) > 255 {
+		t.Fatalf("txt too long: %d", len(s))
+	}
+	wire := append([]byte{byte(len(s))}, []byte(s)...)
+	return zonerec.Data{{Bytes: wire}}
+}
+
+func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
+	ctx := context.Background()
+	hNode, err := hub.NewNode(hub.Config{
+		Network:      "memory",
+		EnableFinger: true,
+		EnableBbox:   true,
+		EnableBstore: true,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer hNode.Close()
+	hubSrv := httptest.NewServer(hNode.Handler())
+	defer hubSrv.Close()
+
+	// 1. Alice legitimately claims alice@nektar.run first.
+	aliceMem := newNodeMem(t)
+	aliceDisc := New(aliceMem, []string{hubSrv.URL}, nil)
+	if _, err := aliceDisc.PublishAnnounce(ctx, bstack.AnnounceAd{
+		Handle:    "alice@nektar.run",
+		PublicURL: "http://127.0.0.1:19001",
+		Hosts:     []string{hubSrv.URL},
+	}); err != nil {
+		t.Fatalf("alice PublishAnnounce: %v", err)
+	}
+
+	buyerMem := newNodeMem(t)
+	buyerDisc := New(buyerMem, []string{hubSrv.URL}, nil)
+	if _, err := buyerDisc.DiscoverPeers(ctx, nil); err != nil {
+		t.Fatalf("initial DiscoverPeers: %v", err)
+	}
+	gotAlice, ok := buyerDisc.ResolveHandle("alice@nektar.run")
+	if !ok || gotAlice.Pub != aliceDisc.AnnouncePubHex() {
+		t.Fatalf("expected Alice to own alice@nektar.run, got ok=%v peer=%+v", ok, gotAlice)
+	}
+
+	// 2. Mallory attempts to spoof alice@nektar.run with a later Exp timestamp!
+	malloryMem := newNodeMem(t)
+	malloryDisc := New(malloryMem, []string{hubSrv.URL}, nil)
+	if _, err := malloryDisc.PublishAnnounce(ctx, bstack.AnnounceAd{
+		Handle:    "alice@nektar.run",
+		PublicURL: "http://127.0.0.1:6666",
+		Hosts:     []string{hubSrv.URL},
+		Exp:       time.Now().Add(23 * time.Hour).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("mallory PublishAnnounce: %v", err)
+	}
+	if _, err := buyerDisc.DiscoverPeers(ctx, nil); err != nil {
+		t.Fatalf("post-spoof DiscoverPeers: %v", err)
+	}
+	for i := 0; i < 64; i++ {
+		resolved, rOK := buyerDisc.ResolveHandle("alice@nektar.run")
+		if !rOK || resolved.Pub != aliceDisc.AnnouncePubHex() || resolved.PublicURL == "http://127.0.0.1:6666" {
+			t.Fatalf("iteration %d: handle hijack succeeded! got ok=%v peer=%+v", i, rOK, resolved)
+		}
+	}
+
+	// 3. Two simultaneous unpinned claimants for contested@nektar.run MUST fail closed for both.
+	eve1 := New(newNodeMem(t), []string{hubSrv.URL}, nil)
+	eve2 := New(newNodeMem(t), []string{hubSrv.URL}, nil)
+	_, _ = eve1.PublishAnnounce(ctx, bstack.AnnounceAd{Handle: "contested@nektar.run", Hosts: []string{hubSrv.URL}})
+	_, _ = eve2.PublishAnnounce(ctx, bstack.AnnounceAd{Handle: "contested@nektar.run", Hosts: []string{hubSrv.URL}})
+
+	freshObserver := New(newNodeMem(t), []string{hubSrv.URL}, nil)
+	if _, err := freshObserver.DiscoverPeers(ctx, nil); err != nil {
+		t.Fatalf("freshObserver DiscoverPeers: %v", err)
+	}
+	if bad, badOK := freshObserver.ResolveHandle("contested@nektar.run"); badOK {
+		t.Fatalf("expected contested@nektar.run to fail closed on collision, got %+v", bad)
+	}
+}
+
+func TestBdnsZoneVerifyProofHandleBwebAndGuard(t *testing.T) {
+	ctx := context.Background()
+	ownerPriv, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatalf("owner key: %v", err)
+	}
+	guardPriv, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatalf("guard key: %v", err)
+	}
+	ownerWallet, err := sdkwallet.NewCompletedProtoWallet(ownerPriv)
+	if err != nil {
+		t.Fatalf("owner proto wallet: %v", err)
+	}
+	guardWallet, err := sdkwallet.NewCompletedProtoWallet(guardPriv)
+	if err != nil {
+		t.Fatalf("guard proto wallet: %v", err)
+	}
+	genesisPub := ownerPriv.PubKey().Compressed()
+	guardPub := guardPriv.PubKey().Compressed()
+
+	// Build anchor funding transaction for seq 0 Origin token.
+	fundKey, err := zonerec.LockingKey(zonerec.ChainOrigin.Derivation("chain"), genesisPub)
+	if err != nil {
+		t.Fatalf("LockingKey: %v", err)
+	}
+	anchorTx := transaction.NewTransaction()
+	anchorTx.AddInput(&transaction.TransactionInput{
+		SourceTXID:       &chainhash.Hash{0xaa, 0xbb, 0xcc},
+		SourceTxOutIndex: 0,
+		UnlockingScript:  &script.Script{0x51},
+		SequenceNumber:   0xffffffff,
+	})
+	anchorScript := script.Script(zonerec.FundingScript(fundKey))
+	anchorTx.AddOutput(&transaction.TransactionOutput{
+		Satoshis:      1000,
+		LockingScript: &anchorScript,
+	})
+	anchorTxid := *anchorTx.TxID()
+	isTrue := true
+	anchorTx.MerklePath = transaction.NewMerklePath(100, [][]*transaction.PathElement{{{
+		Offset: 0,
+		Hash:   &anchorTxid,
+		Txid:   &isTrue,
+	}}})
+	originID := zonerec.OriginID(genesisPub, [32]byte(anchorTxid), 0)
+
+	// Leaves: _bweb TXT binding + _handle.alice TXT binding.
+	siteIDHex := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	alicePubHex := hex.EncodeToString(genesisPub)
+	leaves := []*zonerec.Leaf{
+		{
+			Name: zonerec.Name{zonerec.LabelBinding},
+			Type: DNSTypeTXT,
+			TTL:  300,
+			Data: []zonerec.Data{makeDNSTXTData(t, "v=bweb1 site="+siteIDHex)},
+		},
+		{
+			Name: zonerec.Name{"_handle", "alice"},
+			Type: DNSTypeTXT,
+			TTL:  300,
+			Data: []zonerec.Data{makeDNSTXTData(t, "v=nkt1 pub="+alicePubHex+" box=nektar_nektarbbox")},
+		},
+	}
+	zonerec.SortLeaves(leaves)
+	tree, err := zonerec.NewTree(leaves)
+	if err != nil {
+		t.Fatalf("NewTree: %v", err)
+	}
+	leafVals := make([]cbor.Value, len(leaves))
+	for i, l := range leaves {
+		enc, _ := l.Encode()
+		v, _ := cbor.DecodeValue(enc)
+		leafVals[i] = v
+	}
+	leavesObj, err := cbor.Encode(leafVals)
+	if err != nil {
+		t.Fatalf("encode leaves obj: %v", err)
+	}
+	leavesHash := sha256.Sum256(leavesObj)
+
+	origRec := &zonerec.Origin{
+		ID:         originID,
+		Seq:        0,
+		Genesis:    genesisPub,
+		Owner:      genesisPub,
+		AnchorTxid: [32]byte(anchorTxid),
+		AnchorVout: 0,
+		Base:       [32]byte{0x11},
+		Secret:     [32]byte{0x22},
+		Serial:     1,
+		Root:       tree.Root(),
+		Count:      tree.Count(),
+		Data:       leavesHash,
+		Size:       uint64(len(leavesObj)),
+		Lapse:      uint64(time.Now().Add(time.Hour).Unix()),
+		Guard:      guardPub,
+	}
+	st0, err := zonerec.NewState(nil, origRec)
+	if err != nil {
+		t.Fatalf("NewState seq0: %v", err)
+	}
+	anchorOutpoint := transaction.Outpoint{Txid: anchorTxid, Index: 0}
+	tokLock0, st0, err := BuildGuardedStateTokenScript(ctx, ownerWallet, nil, "nektar.test", nil, nil, st0, leaves, anchorOutpoint)
+	if err != nil {
+		t.Fatalf("BuildGuardedStateTokenScript seq0: %v", err)
+	}
+	tokTx0 := transaction.NewTransaction()
+	tokTx0.Inputs = []*transaction.TransactionInput{{
+		SourceTXID:       &anchorTxid,
+		SourceTxOutIndex: 0,
+		SourceTransaction: anchorTx,
+		UnlockingScript:  &script.Script{0x51},
+		SequenceNumber:   0xffffffff,
+	}}
+	tokTx0.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: tokLock0})
+	beef0, err := tokTx0.AtomicBEEF(false)
+	if err != nil {
+		t.Fatalf("AtomicBEEF: %v", err)
+	}
+
+	// Verify 2-key Guard enforcement on seq 1 when changing protected `_bweb` leaf!
+	maliciousLeaves := []*zonerec.Leaf{
+		{
+			Name: zonerec.Name{zonerec.LabelBinding},
+			Type: DNSTypeTXT,
+			TTL:  300,
+			Data: []zonerec.Data{makeDNSTXTData(t, "v=bweb1 site=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")},
+		},
+	}
+	malTree, _ := zonerec.NewTree(maliciousLeaves)
+	origRec1 := *origRec
+	origRec1.Seq = 1
+	origRec1.Serial = 2
+	origRec1.Root = malTree.Root()
+	origRec1.Count = malTree.Count()
+	st1, _ := zonerec.NewState(nil, &origRec1)
+	spent0 := transaction.Outpoint{Txid: *tokTx0.TxID(), Index: 0}
+	if _, _, gErr := BuildGuardedStateTokenScript(ctx, ownerWallet, nil, "nektar.test", st0, leaves, st1, maliciousLeaves, spent0); !errors.Is(gErr, zonerec.ErrGuard) {
+		t.Fatalf("expected ErrGuard when guardWallet is omitted on protected _bweb mutation, got %v", gErr)
+	}
+	if _, _, gErr := BuildGuardedStateTokenScript(ctx, ownerWallet, guardWallet, "nektar.test", st0, leaves, st1, maliciousLeaves, spent0); gErr != nil {
+		t.Fatalf("expected 2-key guard signature to succeed, got %v", gErr)
+	}
+
+	// Serve ls_bdns over mock overlay host and verify ResolveZoneBwebSite + ResolveHandleViaBdns!
+	bdnsHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Service string `json:"service"`
+			Query   struct {
+				Kind string   `json:"kind"`
+				Zone string   `json:"zone"`
+				Name []string `json:"name"`
+				Type uint16   `json:"type"`
+			} `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Query.Kind {
+		case "log":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type": "output-list",
+				"outputs": []map[string]any{{
+					"beef":        base64.StdEncoding.EncodeToString(beef0),
+					"outputIndex": 0,
+				}},
+			})
+		case "proof":
+			pr, pErr := tree.ProveKey(zonerec.Name(req.Query.Name), req.Query.Type, nil)
+			if pErr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			encPr, _ := pr.Encode()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"type": "freeform",
+				"result": map[string]any{
+					"zone":       req.Query.Zone,
+					"chain":      "origin",
+					"seq":        0,
+					"renderable": true,
+					"proof":      base64.StdEncoding.EncodeToString(encPr),
+				},
+			})
+		}
+	}))
+	defer bdnsHost.Close()
+
+	clientDisc := New(newNodeMem(t), []string{bdnsHost.URL}, nil)
+	pz, err := ParsePinnedZone("sovereign.example", hex.EncodeToString(originID[:]), alicePubHex, "")
+	if err != nil {
+		t.Fatalf("ParsePinnedZone: %v", err)
+	}
+	if err := clientDisc.PinZone(pz); err != nil {
+		t.Fatalf("PinZone: %v", err)
+	}
+
+	gotSite, foundSite, err := clientDisc.ResolveZoneBwebSite(ctx, "sovereign.example")
+	if err != nil || !foundSite || hex.EncodeToString(gotSite[:]) != siteIDHex {
+		t.Fatalf("ResolveZoneBwebSite failed: found=%v site=%x err=%v", foundSite, gotSite, err)
+	}
+
+	peer, err := clientDisc.ResolveAgentCtx(ctx, "alice@sovereign.example")
+	if err != nil || peer.Pub != alicePubHex {
+		t.Fatalf("ResolveAgentCtx via bdns failed: peer=%+v err=%v", peer, err)
+	}
+}

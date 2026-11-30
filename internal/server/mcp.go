@@ -197,6 +197,10 @@ func registerMCPOperatorTools(srv *mcp.Server, tb *Toolbox) {
 		"Evaluate the active native Cedar policy set for a principal, action, and resource.",
 		func(ctx context.Context, in AuthorizeToolInput) (any, error) { return tb.ExecAuthorize(ctx, in) })
 
+	addMCPTool(srv, "publishSite",
+		"Publish a Nektar Memory tree or static directory as a verifiable LightBSV bweb site (bws\\x01) backed by bstore, returning its siteId, tm_bweb_<56hex> topic, and bdns _bweb TXT binding.",
+		func(ctx context.Context, in PublishSiteInput) (any, error) { return tb.ExecPublishSite(ctx, in) })
+
 	addMCPTool(srv, "status",
 		"Return Nektar v0.1 node status: identity, network, wallet balance, repos, SpendGuard, policy hash, and market deals.",
 		func(ctx context.Context, _ struct{}) (any, error) { return BuildStatus(ctx, tb.mem, tb.mkt), nil })

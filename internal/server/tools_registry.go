@@ -11,6 +11,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/autonomy"
 	"github.com/kryptokrates/nektar/internal/backup"
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/hub"
@@ -35,6 +36,7 @@ type Toolbox struct {
 	hubNode        *hub.Node
 	watchdog       *autonomy.Watchdog
 	backupMgr      *backup.Manager
+	bwebReg        *bstack.BwebRegistry
 	xray           *XRayTracker
 	profile        string // "agent" (focused 10-tool default) | "operator" (all 18 tools)
 	httpClient     *http.Client
@@ -154,6 +156,7 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		{Name: "compactProve", Profile: "operator", Description: "Build and SPV-verify an O(log N) MMR CompactProofBundle proving a fragment against the shard's head NektarAnchor UTXO."},
 		{Name: "consistencyProof", Profile: "operator", Description: "Build an O(log N) MMR consistency proof proving anchor batch fromN is an unaltered prefix of batch toN."},
 		{Name: "authorize", Profile: "operator", Description: "Evaluate the active native Cedar policy set for a principal, action, and resource."},
+		{Name: "publishSite", Profile: "operator", Description: "Publish a Nektar Memory tree or static directory as a verifiable LightBSV bweb site (bws\\x01) backed by bstore, returning its siteId, tm_bweb_<56hex> topic, and bdns _bweb TXT binding."},
 		{Name: "status", Profile: "operator", Description: "Return Nektar v0.1 node status: identity, network, wallet balance, shards, SpendGuard, policy hash, and market deals."},
 	}
 	if tb.profile == "agent" {
@@ -232,6 +235,7 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 		"rotateLattice":    func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecRotateLattice) },
 		"compactProve":     func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecCompactProve) },
 		"consistencyProof": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecConsistencyProof) },
+		"publishSite":      func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecPublishSite) },
 	}
 }
 

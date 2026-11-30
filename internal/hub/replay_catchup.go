@@ -8,9 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
+	"sort"
 	"strings"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/overlay"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/lightwebinc/bcommon/module"
 	"github.com/lightwebinc/teranode-bridge/registry"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -66,7 +71,134 @@ func (n *Node) CatchUpFromPeer(ctx context.Context, peerURL string, maxPages int
 			break
 		}
 	}
+	// Also run ordered LightBSV Ruling R-o `bcommon/module.Replayer` walks across non-market
+	// chain/vault modules (`ls_borg`, `ls_bsecret`, `ls_bstore`) carried by this Hub.
+	_ = n.ReplayModulesFromPeer(ctx, peer, maxPages*4, maxPages*200, &res)
 	return res, nil
+}
+
+// ReplayModulesFromPeer executes LightBSV Ruling R-o ordered `bcommon/module.Replayer` catch-up
+// across every mounted non-market replayable topic (`tm_borg_*`, `tm_bsecret_*`, `tm_bstore_*`)
+// from peerURL, respecting `ReplayObject.After` causal ordering.
+func (n *Node) ReplayModulesFromPeer(ctx context.Context, peerURL string, maxQuestions, maxObjects int, res *CatchUpResult) error {
+	peer := strings.TrimRight(strings.TrimSpace(peerURL), "/")
+	if n == nil || peer == "" {
+		return nil
+	}
+	if maxQuestions <= 0 {
+		maxQuestions = 64
+	}
+	if maxObjects <= 0 {
+		maxObjects = 512
+	}
+
+	n.mu.RLock()
+	topics := make([]string, 0, len(n.replayers))
+	replayers := make(map[string]module.Replayer, len(n.replayers))
+	for t, r := range n.replayers {
+		if strings.HasPrefix(t, "tm_nektar_") {
+			continue
+		}
+		topics = append(topics, t)
+		replayers[t] = r
+	}
+	n.mu.RUnlock()
+	sort.Strings(topics)
+
+	ask := n.peerLookupAsker(peer)
+	for _, topic := range topics {
+		r := replayers[topic]
+		cursorKey := topic + "@" + peer
+		n.replayWalkMu.Lock()
+		cur := n.replayCursors[cursorKey]
+		n.replayWalkMu.Unlock()
+
+		ans, err := r.Replay(ctx, &module.ReplayRequest{
+			Topic:        topic,
+			Peer:         peer,
+			Ask:          ask,
+			Cursor:       cur,
+			MaxQuestions: maxQuestions,
+			MaxObjects:   maxObjects,
+			Applied: func(aCtx context.Context, txid chainhash.Hash) (bool, error) {
+				if n.oeStore != nil {
+					return n.oeStore.DoesAppliedTransactionExist(aCtx, &overlay.AppliedTransaction{Txid: &txid, Topic: topic})
+				}
+				return false, nil
+			},
+		})
+		if err != nil {
+			if errors.Is(err, module.ErrNoReplay) {
+				continue
+			}
+			return err
+		}
+		admittedSet := make(map[chainhash.Hash]bool, len(ans.Objects))
+		for _, obj := range ans.Objects {
+			if res != nil {
+				res.Fetched++
+			}
+			if slices.ContainsFunc(obj.After, func(dep chainhash.Hash) bool { return !admittedSet[dep] }) {
+				if res != nil {
+					res.Skipped++
+				}
+				continue
+			}
+			if len(obj.BEEF) == 0 {
+				continue
+			}
+			if _, sErr := n.submitInternal(ctx, obj.BEEF, []string{topic}, true); sErr == nil {
+				admittedSet[obj.Txid] = true
+				if res != nil {
+					res.Admitted++
+				}
+			} else if errors.Is(sErr, ErrHubRefused) {
+				n.poisonSkipped.Add(1)
+				if res != nil {
+					res.Skipped++
+				}
+			}
+		}
+		n.replayWalkMu.Lock()
+		if ans.Done {
+			delete(n.replayCursors, cursorKey)
+		} else {
+			n.replayCursors[cursorKey] = ans.Cursor
+		}
+		n.replayWalkMu.Unlock()
+	}
+	return nil
+}
+
+func (n *Node) peerLookupAsker(peer string) module.Ask {
+	return func(ctx context.Context, q *lookup.LookupQuestion) (*lookup.LookupAnswer, error) {
+		body, err := json.Marshal(q)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, peer+"/lookup", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := n.httpClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		raw, rErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close()
+		if rErr != nil {
+			return nil, rErr
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("peer lookup %s HTTP %d: %s", peer, resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		var ans lookup.LookupAnswer
+		if err := json.Unmarshal(raw, &ans); err != nil {
+			return nil, err
+		}
+		return &ans, nil
+	}
 }
 
 func (n *Node) fetchCatchUpPage(ctx context.Context, peer string, cursor int64) ([]bstack.MarketEvent, error) {

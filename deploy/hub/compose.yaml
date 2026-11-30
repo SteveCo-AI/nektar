@@ -1,11 +1,10 @@
 # Nektar v0.1 Hub — Single static Pure-Go binary hosting:
 #   - Nektar Agent (MCP + HTTP + A2A + L0 LLM Proxy + Svelte 5 Dashboard + embedded go-workflows SQLite WAL)
-#   - Embedded Go Overlay Hub (BRC-223 topics, ls_nektar, bfinger, bbox, blogs, borg, bsecret, bstore)
+#   - Embedded LightBSV Overlay Hub (BRC-223 topics, ls_nektar, bfinger, bbox, blogs, borg, bsecret, bstore, bdns, bweb)
 #   - Native SSE /hub/events push, curated starter liquidity, verified bounties & testnet faucet
 #
 #   docker compose -f deploy/hub/compose.yaml up -d
 #   docker compose -f deploy/hub/compose.yaml --profile tls up -d
-#   docker compose -f deploy/hub/compose.yaml --profile tls --profile tunnel up -d
 name: nektar-hub
 services:
   hub:
@@ -25,7 +24,7 @@ services:
       NEKTAR_HTTP_TOKEN: ${NEKTAR_HTTP_TOKEN:-}
       NEKTAR_OPERATOR_TOKEN: ${NEKTAR_OPERATOR_TOKEN:-}
       NEKTAR_MARKET_HOSTS: ${NEKTAR_MARKET_HOSTS:-}
-      NEKTAR_HUB_TRANSPORT: ${NEKTAR_HUB_TRANSPORT:-relay}
+      NEKTAR_HUB_TRANSPORT: ${NEKTAR_HUB_TRANSPORT:-plane}
       NEKTAR_UPSTREAM_SPINES: ${NEKTAR_UPSTREAM_SPINES:-}
       NEKTAR_CATCHUP_PEERS: ${NEKTAR_CATCHUP_PEERS:-}
       NEKTAR_SPINE_PEER_PUBS: ${NEKTAR_SPINE_PEER_PUBS:-}
@@ -73,6 +72,8 @@ services:
       BORG_HALLS: ${BORG_HALLS:-}
       BSECRET_CRYPTS: ${BSECRET_CRYPTS:-}
       BSTORE_BUCKETS: ${BSTORE_BUCKETS:-}
+      BDNS_ZONES: ${BDNS_ZONES:-}
+      BWEB_SITES: ${BWEB_SITES:-}
     volumes:
       - hub-data:/data
       - hub-backups:/backups
@@ -92,24 +93,6 @@ services:
     volumes:
       - caddy-data:/data
       - caddy-config:/config
-    depends_on:
-      - hub
-
-  cloudflared:
-    profiles: [tunnel]
-    image: cloudflare/cloudflared:2025.2.1
-    restart: unless-stopped
-    command: ['tunnel', '--no-autoupdate', '--url', 'http://hub:18420']
-    depends_on:
-      - hub
-
-  cloudflared-named:
-    profiles: [tunnel-token]
-    image: cloudflare/cloudflared:2025.2.1
-    restart: unless-stopped
-    command: ['tunnel', '--no-autoupdate', 'run']
-    environment:
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
     depends_on:
       - hub
 

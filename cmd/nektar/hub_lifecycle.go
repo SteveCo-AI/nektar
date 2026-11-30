@@ -146,7 +146,7 @@ func stopNativeHubProcesses(dir, hubDataDir string) bool {
 		terminatePIDGracefully(info.PID)
 		stopped = true
 	}
-	for _, pidFile := range []string{"hub.pid", "tunnel.pid"} {
+	for _, pidFile := range []string{"hub.pid"} {
 		pPath := filepath.Join(dir, pidFile)
 		raw, rErr := os.ReadFile(pPath)
 		if rErr != nil {
@@ -259,18 +259,9 @@ func cmdHubTemplate(args []string) error {
 			return nil
 		}
 	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, hubRawBase+"/templates/"+filepath.ToSlash(rel), nil)
-	if err != nil {
-		return err
+	if strings.HasSuffix(rel, ".yaml") || strings.HasSuffix(rel, ".yml") {
+		fmt.Print(embeddedHubComposeYAML)
+		return nil
 	}
-	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("fetch template failed (HTTP %d)", resp.StatusCode)
-	}
-	_, err = io.Copy(os.Stdout, resp.Body)
-	return err
+	return fmt.Errorf("template %q not found locally (offline-safe mode never pulls mutable templates from GitHub master)", kind)
 }

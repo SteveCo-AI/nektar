@@ -456,6 +456,29 @@ func (d *DB) GetJSON(key string, out any) (bool, error) {
 	return true, json.Unmarshal(raw, out)
 }
 
+// SetKV stores a raw UTF-8/hex string value under key in the kv table.
+func (d *DB) SetKV(key, val string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, err := d.sql.ExecContext(context.Background(), `INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, key, []byte(val))
+	return err
+}
+
+// GetKV loads a raw string value stored under key in the kv table.
+func (d *DB) GetKV(key string) (string, bool, error) {
+	rdb, release := d.rdb()
+	defer release()
+	var raw []byte
+	err := rdb.QueryRowContext(context.Background(), `SELECT value FROM kv WHERE key = ?`, key).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return string(raw), true, nil
+}
+
 // DeleteKV removes a key from the kv table.
 func (d *DB) DeleteKV(key string) error {
 	d.mu.Lock()

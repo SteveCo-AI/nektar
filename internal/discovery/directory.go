@@ -70,6 +70,7 @@ func DefaultSeedHosts(network string) []string {
 type PeerInfo struct {
 	Pub               string               `json:"pub"`
 	Handle            string               `json:"handle,omitempty"`
+	ClaimedHandle     string               `json:"claimedHandle,omitempty"`
 	PublicURL         string               `json:"publicUrl,omitempty"`
 	BboxOffice        string               `json:"bboxOffice,omitempty"`
 	Hosts             []string             `json:"hosts"`
@@ -111,6 +112,7 @@ type Service struct {
 	feeRecorder        HubFeeRecorder
 	carrierTree        *CarrierTreeManager
 	peers              map[string]PeerInfo
+	bdnsPins           map[string]PinnedZone
 	withholdings       []WithholdingWarning
 	localHandle        string
 	localPublicURL     string
@@ -141,6 +143,7 @@ func New(mem *memory.Service, envHosts []string, hc *http.Client) *Service {
 		laneRouter: newHubLaneRouter(),
 		topupLocks: make(map[string]*sync.Mutex),
 		peers:      make(map[string]PeerInfo),
+		bdnsPins:   DefaultPinnedZones(netName),
 	}
 }
 

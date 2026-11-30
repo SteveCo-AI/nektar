@@ -481,17 +481,20 @@ func stageOptionalDataDirFiles(
 	if err := stageSpendGuardFile(dataDir, tmpDir, addStaged); err != nil {
 		return err
 	}
-	return stageSubdirFiles(dataDir, []string{"chirp", "client-txs"}, addStaged)
+	return stageSubdirFiles(dataDir, []string{"chirp", "client-txs", "hub_overlay/blobs", "hub_modules"}, addStaged)
 }
 
 func stageAuxSQLiteDBs(ctx context.Context, dataDir, tmpDir string, addStaged func(arcName, diskPath string) error) error {
-	for _, auxDB := range []string{"workflows.sqlite", "hub.sqlite"} {
-		srcDB := filepath.Join(dataDir, auxDB)
+	for _, auxDB := range []string{"workflows.sqlite", "hub.sqlite", "hub_overlay/index.sqlite"} {
+		srcDB := filepath.Join(dataDir, filepath.FromSlash(auxDB))
 		fi, sErr := os.Stat(srcDB)
 		if sErr != nil || fi.IsDir() || fi.Size() == 0 {
 			continue
 		}
-		snapPath := filepath.Join(tmpDir, auxDB)
+		snapPath := filepath.Join(tmpDir, filepath.FromSlash(auxDB))
+		if mErr := os.MkdirAll(filepath.Dir(snapPath), 0o700); mErr != nil {
+			return mErr
+		}
 		if vErr := vacuumSQLiteFileInto(ctx, srcDB, snapPath); vErr != nil {
 			return fmt.Errorf("backup: snapshot %s: %w", auxDB, vErr)
 		}
@@ -503,11 +506,15 @@ func stageAuxSQLiteDBs(ctx context.Context, dataDir, tmpDir string, addStaged fu
 }
 
 func stageSpendGuardFile(dataDir, tmpDir string, addStaged func(arcName, diskPath string) error) error {
-	sgPath := filepath.Join(dataDir, "spend-guard.json")
-	if fi, sErr := os.Stat(sgPath); sErr == nil && !fi.IsDir() && fi.Size() > 0 {
-		sgCopy := filepath.Join(tmpDir, "spend-guard.json")
-		if copyFileStream(sgPath, sgCopy) == nil {
-			return addStaged("spend-guard.json", sgCopy)
+	for _, name := range []string{"spend-guard.json", "workflows.key"} {
+		srcPath := filepath.Join(dataDir, name)
+		if fi, sErr := os.Stat(srcPath); sErr == nil && !fi.IsDir() && fi.Size() > 0 {
+			dstCopy := filepath.Join(tmpDir, name)
+			if copyFileStream(srcPath, dstCopy) == nil {
+				if err := addStaged(name, dstCopy); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -546,6 +553,10 @@ func collectSubdirRelPaths(dataDir, subRoot, dirPrefix string) ([]string, error)
 		}
 		relSlash := filepath.ToSlash(rel)
 		if !strings.HasPrefix(relSlash, dirPrefix+"/") || strings.Contains(relSlash, "..") {
+			return nil
+		}
+		base := filepath.Base(p)
+		if strings.HasSuffix(base, ".lock") || strings.HasSuffix(base, ".tmp") {
 			return nil
 		}
 		relPaths = append(relPaths, relSlash)
@@ -1053,6 +1064,7 @@ var archivedSQLiteDBNames = []string{
 	"wallet/wallet.sqlite",
 	"workflows.sqlite",
 	"hub.sqlite",
+	"hub_overlay/index.sqlite",
 }
 
 // VerifyArchive stream-decrypts, checks chunked GCM authentication & SHA-256 checksums, and runs SQLite
@@ -1143,12 +1155,17 @@ func RestoreArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.
 		"nektar.sqlite",
 		"wallet/wallet.sqlite",
 		"workflows.sqlite",
+		"workflows.key",
 		"hub.sqlite",
+		"hub_overlay/index.sqlite",
 		"spend-guard.json",
 	}
 	var dynamicTargets []string
 	for rel := range extracted {
-		if (strings.HasPrefix(rel, "chirp/") || strings.HasPrefix(rel, "client-txs/")) &&
+		if (strings.HasPrefix(rel, "chirp/") ||
+			strings.HasPrefix(rel, "client-txs/") ||
+			strings.HasPrefix(rel, "hub_overlay/blobs/") ||
+			strings.HasPrefix(rel, "hub_modules/")) &&
 			!strings.Contains(rel, "..") && !strings.HasPrefix(rel, "/") {
 			dynamicTargets = append(dynamicTargets, rel)
 		}
@@ -1164,6 +1181,15 @@ func RestoreArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.
 		dst := filepath.Join(targetDataDir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			return nil, err
+		}
+		// LightBSV overlay-engine storage.md invariant: never truncate a live monotonic payments.jsonl
+		// ledger back to an older checkpoint if the target file already contains more bytes.
+		if strings.HasPrefix(rel, "hub_modules/") && strings.HasSuffix(rel, "/payments.jsonl") {
+			if liveInfo, lErr := os.Stat(dst); lErr == nil && !liveInfo.IsDir() {
+				if stagedInfo, sErr := os.Stat(staged); sErr == nil && liveInfo.Size() >= stagedInfo.Size() {
+					continue
+				}
+			}
 		}
 		if err := atomicCopyFromStaged(staged, dst, 0o600); err != nil {
 			return nil, fmt.Errorf("backup: write %s: %w", rel, err)

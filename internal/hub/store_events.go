@@ -185,6 +185,32 @@ func (s *Store) hydrateEventBEEFLocked(ctx context.Context, e *StoredEvent) {
 	hydrateEventBEEF(ctx, s.blobs, e)
 }
 
+// LoadEventBEEFByOutpointCtx loads the raw AtomicBEEF for a previously admitted outpoint on demand
+// from Pebble fastStore, file-backed BlobStore, or hub_events SQLite without pinning BEEF in RAM.
+func (s *Store) LoadEventBEEFByOutpointCtx(ctx context.Context, outpoint, txid string) ([]byte, error) {
+	if s == nil {
+		return nil, nil
+	}
+	if fs := s.fastStore(); fs != nil && txid != "" {
+		return fs.LoadBEEFByTxID(txid)
+	}
+	if blobs := s.BlobStore(); blobs != nil && txid != "" {
+		if txHash, err := chainhash.NewHashFromHex(txid); err == nil && txHash != nil {
+			if raw, gErr := blobs.Get(ctx, *txHash); gErr == nil && len(raw) > 0 {
+				return raw, nil
+			}
+		}
+	}
+	rdb, release := s.rdb()
+	defer release()
+	var raw []byte
+	err := rdb.QueryRowContext(ctx, `SELECT beef FROM hub_events WHERE outpoint = ?`, outpoint).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return raw, err
+}
+
 // FindEventTopicByOutpoint reports whether an outpoint was previously admitted and whether it is spent.
 func (s *Store) FindEventTopicByOutpoint(outpoint string) (topic string, spent bool, found bool, err error) {
 	return s.FindEventTopicByOutpointCtx(context.Background(), outpoint)

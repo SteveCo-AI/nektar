@@ -22,12 +22,16 @@ import (
 	"github.com/lightwebinc/bcommon/payee"
 	"github.com/lightwebinc/bcommon/termsroute"
 	bdnsmod "github.com/lightwebinc/bdns/module"
+	"github.com/lightwebinc/bdns/zonerec"
 	bfingermod "github.com/lightwebinc/bfinger/module"
 	blogsmod "github.com/lightwebinc/blogs/module"
+	"github.com/lightwebinc/borg/borgrec"
 	borgmod "github.com/lightwebinc/borg/module"
 	bsecretmod "github.com/lightwebinc/bsecret/module"
 	bstoremod "github.com/lightwebinc/bstore/module"
 	"github.com/lightwebinc/bstore/storerec"
+	bwebmod "github.com/lightwebinc/bweb/module"
+	"github.com/lightwebinc/bweb/siterec"
 	oespv "github.com/lightwebinc/overlay-bridge/pkg/spv"
 	"github.com/lightwebinc/shard-common/interest"
 
@@ -63,10 +67,11 @@ type Config struct {
 	EnableFinger         bool          // mounts lightwebinc/bfinger/module (tm_finger, ls_finger)
 	EnableBbox           bool          // mounts lightwebinc/bbox/module (zero-config default office when BBOX_OFFICES unset)
 	EnableBlogs          bool          // mounts lightwebinc/blogs/module when getenv configures BLOGS_STREAMS
-	EnableBorg           bool          // mounts lightwebinc/borg/module when getenv configures BORG_HALLS
-	EnableBsecret        bool          // mounts lightwebinc/bsecret/module when getenv configures BSECRET_CRYPTS
+	EnableBorg           bool          // mounts lightwebinc/borg/module (zero-config default hall when BORG_HALLS unset)
+	EnableBsecret        bool          // mounts lightwebinc/bsecret/module (zero-config default crypt when BSECRET_CRYPTS unset)
 	EnableBstore         bool          // mounts lightwebinc/bstore/module (zero-config default bucket when BSTORE_BUCKETS unset)
-	EnableBdns           bool          // mounts lightwebinc/bdns/module when getenv configures BDNS_ZONES
+	EnableBdns           bool          // mounts lightwebinc/bdns/module (ls_bdns + tm_bdns_<zone>, dynamic zone carry)
+	EnableBweb           bool          // mounts lightwebinc/bweb/module (ls_bweb + tm_bweb_<site>, dynamic site onboarding)
 	EnableFabric         bool          // starts embedded BRC-223 topic interest receiver + BRC-149 TCP distributor
 	FabricUDPListen      string        // optional UDP address for BRC-223 interest datagrams (default "127.0.0.1:0")
 	LanRelayConfig       *fabric.LanRelayConfig
@@ -116,6 +121,13 @@ type Node struct {
 	handleResolver       http.HandlerFunc
 	defaultBboxOffice    string
 	defaultBstoreBucket  string
+	defaultBorgHall      string
+	defaultBsecretCrypt  string
+	bdnsMounted          *bdnsmod.Mounted
+	bwebMounted          *bwebmod.Mounted
+	bwebSites            [][32]byte
+	modCtx               context.Context
+	modCancel            context.CancelFunc
 	modClosers           []io.Closer
 	modOutputs           map[string]modOutputEntry
 	modOutOrder          []string
@@ -124,6 +136,10 @@ type Node struct {
 	marketLS             *bstack.MarketLookupService
 	topics               map[string]module.TopicManager
 	lookups              map[string]module.LookupService
+	restoreTopics        map[string][]string
+	replayers            map[string]module.Replayer
+	replayWalkMu         sync.Mutex
+	replayCursors        map[string]any
 	subs                 map[*sseSubscriber]map[string]bool
 	subsByPub            map[string]map[*sseSubscriber]struct{}
 	sseBufSize           int
@@ -191,6 +207,7 @@ func NewNode(cfg Config) (*Node, error) {
 	tMode, propOff := resolveHubTransport(cfg, getenv)
 	demandUp := cfg.DemandDrivenUpstream || strings.EqualFold(strings.TrimSpace(getenv("NEKTAR_HUB_DEMAND_UPSTREAM")), "1")
 
+	modCtx, modCancel := context.WithCancel(context.Background())
 	n := &Node{
 		net:                  net,
 		host:                 newSimpleHost(),
@@ -200,10 +217,15 @@ func NewNode(cfg Config) (*Node, error) {
 		downTopicRefs:        make(map[string]int),
 		downInterestWake:     make(chan struct{}, 1),
 		demandDrivenUpstream: demandUp,
+		modCtx:               modCtx,
+		modCancel:            modCancel,
 		modOutputs:           make(map[string]modOutputEntry),
 		adminTopicLeases:     make(map[string]map[string]time.Time),
 		topics:               make(map[string]module.TopicManager),
 		lookups:              make(map[string]module.LookupService),
+		restoreTopics:        make(map[string][]string),
+		replayers:            make(map[string]module.Replayer),
+		replayCursors:        make(map[string]any),
 		subs:                 make(map[*sseSubscriber]map[string]bool),
 		subsByPub:            make(map[string]map[*sseSubscriber]struct{}),
 		rates:                make(map[string]*rateBucket),
@@ -232,6 +254,8 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 
 	cleanupFail := func(err error) (*Node, error) {
+		modCancel()
+		n.wg.Wait()
 		for _, c := range n.modClosers {
 			_ = c.Close()
 		}
@@ -402,6 +426,7 @@ func (n *Node) mountHubModules(cfg Config, getenv func(string) string, net strin
 	n.mountModule(nktMod)
 	if ls, ok := nktMod.Lookups[bstack.LookupService].(*bstack.MarketLookupService); ok {
 		n.marketLS = ls
+		ls.SetBEEFLoader(n.loadMarketRecordBEEF)
 	}
 
 	// 2. Mount Lightweb bfinger (tm_finger + ls_finger).
@@ -420,8 +445,8 @@ func (n *Node) mountHubModules(cfg Config, getenv func(string) string, net strin
 		}
 	}
 
-	// 4. Mount Lightweb blogs / borg / bsecret when configured via env.
-	if err := n.mountOptionalEnvModules(cfg, getenv); err != nil {
+	// 4. Mount Lightweb blogs / borg / bsecret (zero-config defaults when enabled, or explicit env config).
+	if err := n.mountOptionalEnvModules(cfg, getenv, isDisk, stateBaseDir); err != nil {
 		return err
 	}
 
@@ -432,26 +457,63 @@ func (n *Node) mountHubModules(cfg Config, getenv func(string) string, net strin
 		}
 	}
 
-	// 6. Mount Lightweb bdns when configured via BDNS_ZONES.
-	if cfg.EnableBdns && strings.TrimSpace(getenv("BDNS_ZONES")) != "" {
-		m, err := bdnsmod.New(n.host, getenv)
-		if err != nil {
-			return fmt.Errorf("hub: mount bdns: %w", err)
+	// 6. Mount Lightweb bdns (ls_bdns + configured BDNS_ZONES, plus runtime RegisterBdnsZone onboarding).
+	if cfg.EnableBdns || strings.TrimSpace(getenv("BDNS_ZONES")) != "" {
+		if err := n.mountBdnsModule(getenv); err != nil {
+			return err
 		}
-		n.mountModule(m.Module)
+	}
+
+	// 7. Mount Lightweb bweb (ls_bweb + configured BWEB_SITES, plus runtime RegisterBwebSite onboarding).
+	if cfg.EnableBweb || strings.TrimSpace(getenv("BWEB_SITES")) != "" {
+		if err := n.mountBwebModule(getenv); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
+func (n *Node) startModuleBackground(m any) {
+	if starter, ok := m.(interface{ Start(context.Context) error }); ok && n.modCtx != nil {
+		n.wg.Go(func() {
+			_ = starter.Start(n.modCtx)
+		})
+	}
+}
+
+func (n *Node) moduleChainTracker() chaintracker.ChainTracker {
+	if n.tracker != nil {
+		return n.tracker
+	}
+	return noopChainTracker{}
+}
+
 func (n *Node) mountBboxModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
 	if rawOffices := strings.TrimSpace(getenv("BBOX_OFFICES")); rawOffices != "" {
-		m, err := bboxmod.New(n.host, getenv)
+		offices, err := bboxmod.ParseOffices(rawOffices)
+		if err != nil {
+			return fmt.Errorf("hub: parse BBOX_OFFICES: %w", err)
+		}
+		bCfg := &bboxmod.Config{
+			Offices:       offices,
+			RetentionDays: bboxmod.FloorDays,
+			MaxBEEF:       boxrec.DefaultMaxBEEF,
+			JournalSync:   bboxmod.DefaultJournalSyncMs * time.Millisecond,
+		}
+		var jrn bboxmod.Journal
+		if isDisk {
+			bCfg.StateDir = filepath.Join(stateBaseDir, "bbox")
+		} else {
+			jrn = &bboxmod.MemoryJournal{}
+		}
+		m, err := bboxmod.Mount(n.host, bCfg, nil, jrn, n.moduleChainTracker(), nil)
 		if err != nil {
 			return fmt.Errorf("hub: mount bbox: %w", err)
 		}
 		n.mountModule(m.Module)
 		n.modClosers = append(n.modClosers, m)
-		if offices, pErr := bboxmod.ParseOffices(rawOffices); pErr == nil && len(offices) > 0 {
+		n.startModuleBackground(m)
+		if len(offices) > 0 {
 			n.defaultBboxOffice = offices[0]
 		}
 		return nil
@@ -469,57 +531,145 @@ func (n *Node) mountBboxModule(getenv func(string) string, isDisk bool, stateBas
 	} else {
 		jrn = &bboxmod.MemoryJournal{}
 	}
-	m, err := bboxmod.Mount(n.host, bCfg, nil, jrn, n.tracker, nil)
+	m, err := bboxmod.Mount(n.host, bCfg, nil, jrn, n.moduleChainTracker(), nil)
 	if err != nil {
 		return fmt.Errorf("hub: mount default bbox: %w", err)
 	}
 	n.mountModule(m.Module)
 	n.modClosers = append(n.modClosers, m)
+	n.startModuleBackground(m)
 	n.defaultBboxOffice = office
 	return nil
 }
 
-func (n *Node) mountOptionalEnvModules(cfg Config, getenv func(string) string) error {
+func (n *Node) mountOptionalEnvModules(cfg Config, getenv func(string) string, isDisk bool, stateBaseDir string) error {
 	if cfg.EnableBlogs && getenv("BLOGS_STREAMS") != "" {
 		m, err := blogsmod.New(n.host, getenv)
 		if err != nil {
 			return fmt.Errorf("hub: mount blogs: %w", err)
 		}
 		n.mountModule(m.Module)
-	}
-	if cfg.EnableBorg && getenv("BORG_HALLS") != "" {
-		m, err := borgmod.New(n.host, getenv)
-		if err != nil {
-			return fmt.Errorf("hub: mount borg: %w", err)
+		if cl, ok := any(m).(io.Closer); ok {
+			n.modClosers = append(n.modClosers, cl)
 		}
-		n.mountModule(m.Module)
+		n.startModuleBackground(m)
 	}
-	if cfg.EnableBsecret && getenv("BSECRET_CRYPTS") != "" {
-		m, err := bsecretmod.New(n.host, getenv)
-		if err != nil {
-			return fmt.Errorf("hub: mount bsecret: %w", err)
+	if cfg.EnableBorg || strings.TrimSpace(getenv("BORG_HALLS")) != "" {
+		if err := n.mountBorgModule(getenv, isDisk, stateBaseDir); err != nil {
+			return err
 		}
-		n.mountModule(m.Module)
+	}
+	if cfg.EnableBsecret || strings.TrimSpace(getenv("BSECRET_CRYPTS")) != "" {
+		if err := n.mountBsecretModule(getenv, isDisk, stateBaseDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (n *Node) mountBorgModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
+	var halls []string
+	if raw := strings.TrimSpace(getenv("BORG_HALLS")); raw != "" {
+		parsed, err := borgmod.ParseHalls(raw)
+		if err != nil {
+			return fmt.Errorf("hub: parse BORG_HALLS: %w", err)
+		}
+		halls = parsed
+	} else {
+		halls = []string{bstack.NormalizeBorgHall("nektar")}
+	}
+	bCfg := &borgmod.Config{
+		Halls:          halls,
+		RetentionDays:  borgmod.FloorDays,
+		MaxBEEF:        borgrec.DefaultMaxBEEF,
+		MaxSweepInputs: borgrec.DefaultMaxSweepInputs,
+		SpendTable:     borgmod.MinSpendTable,
+		JournalSync:    borgmod.DefaultJournalSyncMs * time.Millisecond,
+	}
+	var jrn borgmod.Journal
+	if isDisk {
+		bCfg.StateDir = filepath.Join(stateBaseDir, "borg")
+	} else {
+		jrn = &borgmod.MemoryJournal{}
+	}
+	m, err := borgmod.Mount(n.host, bCfg, nil, jrn, n.moduleChainTracker(), nil)
+	if err != nil {
+		return fmt.Errorf("hub: mount borg: %w", err)
+	}
+	n.mountModule(m.Module)
+	n.modClosers = append(n.modClosers, m)
+	n.startModuleBackground(m)
+	if len(halls) > 0 {
+		n.defaultBorgHall = halls[0]
+	}
+	return nil
+}
+
+func (n *Node) mountBsecretModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
+	var crypts []string
+	if raw := strings.TrimSpace(getenv("BSECRET_CRYPTS")); raw != "" {
+		parsed, err := bsecretmod.ParseCrypts(raw)
+		if err != nil {
+			return fmt.Errorf("hub: parse BSECRET_CRYPTS: %w", err)
+		}
+		crypts = parsed
+	} else {
+		crypts = []string{bstack.NormalizeBsecretCrypt("nektar")}
+	}
+	sCfg := &bsecretmod.Config{
+		Crypts:         crypts,
+		RetentionDays:  bsecretmod.FloorDays,
+		UnheldHours:    bsecretmod.FloorUnheldHours,
+		MaxBEEF:        borgrec.DefaultMaxBEEF,
+		MaxSweepInputs: storerec.DefaultMaxSweepInputs,
+		SpendTable:     bsecretmod.MinSpendTable,
+		JournalSync:    bsecretmod.DefaultJournalSyncMs * time.Millisecond,
+		MemberTTL:      bsecretmod.DefaultMemberTTL * time.Second,
+	}
+	if privRaw := strings.TrimSpace(getenv("BSECRET_PRIVATE")); privRaw != "" {
+		priv, err := bsecretmod.ParsePrivate(privRaw, crypts)
+		if err != nil {
+			return fmt.Errorf("hub: parse BSECRET_PRIVATE: %w", err)
+		}
+		sCfg.Private = priv
+		hallURLs, err := bsecretmod.ParseHallURLs(getenv("BSECRET_HALL_URL"))
+		if err != nil {
+			return fmt.Errorf("hub: parse BSECRET_HALL_URL: %w", err)
+		}
+		sCfg.HallURLs = hallURLs
+	}
+	var jrn bsecretmod.Journal
+	if isDisk {
+		sCfg.StateDir = filepath.Join(stateBaseDir, "bsecret")
+	} else {
+		jrn = &bsecretmod.MemoryJournal{}
+	}
+	m, err := bsecretmod.Mount(n.host, sCfg, nil, jrn, n.moduleChainTracker(), nil)
+	if err != nil {
+		return fmt.Errorf("hub: mount bsecret: %w", err)
+	}
+	n.mountModule(m.Module)
+	n.modClosers = append(n.modClosers, m)
+	n.startModuleBackground(m)
+	if len(crypts) > 0 {
+		n.defaultBsecretCrypt = crypts[0]
 	}
 	return nil
 }
 
 func (n *Node) mountBstoreModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
+	var buckets []string
 	if rawBuckets := strings.TrimSpace(getenv("BSTORE_BUCKETS")); rawBuckets != "" {
-		m, err := bstoremod.New(n.host, getenv)
+		parsed, err := bstoremod.ParseBuckets(rawBuckets)
 		if err != nil {
-			return fmt.Errorf("hub: mount bstore: %w", err)
+			return fmt.Errorf("hub: parse BSTORE_BUCKETS: %w", err)
 		}
-		n.mountModule(m.Module)
-		n.modClosers = append(n.modClosers, m)
-		if buckets, pErr := bstoremod.ParseBuckets(rawBuckets); pErr == nil && len(buckets) > 0 {
-			n.defaultBstoreBucket = buckets[0]
-		}
-		return nil
+		buckets = parsed
+	} else {
+		buckets = []string{bstack.NormalizeBstoreBucket("nektar")}
 	}
-	bucket := bstack.NormalizeBstoreBucket("nektar")
 	bsCfg := &bstoremod.Config{
-		Buckets:        []string{bucket},
+		Buckets:        buckets,
 		KeepDays:       bstoremod.FloorKeepDays,
 		PendingDays:    bstoremod.FloorPendingDays,
 		OtherHours:     bstoremod.FloorOtherHours,
@@ -533,17 +683,77 @@ func (n *Node) mountBstoreModule(getenv func(string) string, isDisk bool, stateB
 	} else {
 		bsJrn = &bstoremod.MemoryJournal{}
 	}
-	hdrs := n.tracker
-	if hdrs == nil {
-		hdrs = noopChainTracker{}
-	}
-	m, err := bstoremod.Mount(n.host, bsCfg, nil, bsJrn, hdrs, nil)
+	m, err := bstoremod.Mount(n.host, bsCfg, nil, bsJrn, n.moduleChainTracker(), nil)
 	if err != nil {
-		return fmt.Errorf("hub: mount default bstore: %w", err)
+		return fmt.Errorf("hub: mount bstore: %w", err)
 	}
 	n.mountModule(m.Module)
 	n.modClosers = append(n.modClosers, m)
-	n.defaultBstoreBucket = bucket
+	n.startModuleBackground(m)
+	if len(buckets) > 0 {
+		n.defaultBstoreBucket = buckets[0]
+	}
+	return nil
+}
+
+func (n *Node) mountBdnsModule(getenv func(string) string) error {
+	var zones [][32]byte
+	seen := make(map[[32]byte]bool)
+	for _, entry := range strings.Split(getenv("BDNS_ZONES"), ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		z, ok := bdnsmod.ParseZone(strings.ToLower(entry))
+		if !ok {
+			return fmt.Errorf("hub: BDNS_ZONES: %q is not 64 lower-case hex digits", entry)
+		}
+		if !seen[z] {
+			seen[z] = true
+			zones = append(zones, z)
+		}
+	}
+	m, err := bdnsmod.Mount(n.host, &bdnsmod.Config{
+		Zones:   zones,
+		MaxBEEF: zonerec.DefaultMaxBEEF,
+	}, n.moduleChainTracker(), nil)
+	if err != nil {
+		return fmt.Errorf("hub: mount bdns: %w", err)
+	}
+	n.bdnsMounted = m
+	n.mountModule(m.Module)
+	n.startModuleBackground(m)
+	return nil
+}
+
+func (n *Node) mountBwebModule(getenv func(string) string) error {
+	var sites [][32]byte
+	seen := make(map[[32]byte]bool)
+	for _, entry := range strings.Split(getenv("BWEB_SITES"), ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		site, ok := siterec.ParseSiteID(strings.ToLower(entry))
+		if !ok {
+			return fmt.Errorf("hub: BWEB_SITES: %q is not 64 lower-case hex digits", entry)
+		}
+		if !seen[site] {
+			seen[site] = true
+			sites = append(sites, site)
+		}
+	}
+	m, err := bwebmod.Mount(n.host, &bwebmod.Config{
+		Sites:   sites,
+		MaxBEEF: siterec.DefaultMaxBEEF,
+	}, n.moduleChainTracker(), nil)
+	if err != nil {
+		return fmt.Errorf("hub: mount bweb: %w", err)
+	}
+	n.bwebMounted = m
+	n.bwebSites = sites
+	n.mountModule(m.Module)
+	n.startModuleBackground(m)
 	return nil
 }
 
@@ -604,7 +814,12 @@ func (n *Node) CloseSSE() {
 
 func (n *Node) Close() error {
 	n.CloseSSE()
-	n.closeOnce.Do(func() { close(n.stopCh) })
+	n.closeOnce.Do(func() {
+		if n.modCancel != nil {
+			n.modCancel()
+		}
+		close(n.stopCh)
+	})
 	n.wg.Wait()
 	if n.lanRelay != nil {
 		_ = n.lanRelay.Close()
@@ -652,7 +867,9 @@ func (n *Node) Handler() http.Handler {
 	// Standard BRC-22 / BRC-24 engine routes (compatible with lightwebinc/overlay-bridge & bcommon/engineask).
 	mux.HandleFunc("GET /listTopicManagers", n.handleListTopicManagers)
 	mux.HandleFunc("GET /listLookupServiceProviders", n.handleListLookupServiceProviders)
+	mux.HandleFunc("GET /admin/topics", n.handleAdminTopicsGet)
 	mux.HandleFunc("POST /admin/topics", n.handleAdminTopics)
+	mux.HandleFunc("DELETE /admin/topics/{id}", n.handleAdminTopicsDelete)
 	// Optional Sovereign Header Store (1BSV Paper 008 §4: /v1/tip, /v1/root/{height}, /v1/header/{hash}).
 	if n.headerHandler != nil {
 		mux.Handle("GET /v1/tip", n.headerHandler)

@@ -23,20 +23,35 @@ import (
 	"github.com/kryptokrates/nektar/internal/server"
 )
 
-const hubRawBase = "https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub"
+const embeddedHubComposeYAML = `services:
+  nektar-hub:
+    image: ghcr.io/kryptokrates/nektar:v0.1.0
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${NEKTAR_HTTP_PORT:-18420}:${NEKTAR_HTTP_PORT:-18420}"
+    volumes:
+      - ./data:/data
+    command: ["serve", "--hub", "--listen", "0.0.0.0:${NEKTAR_HTTP_PORT:-18420}", "--data-dir", "/data"]
+`
 
 type hubUpConfig struct {
-	hubDir       string
-	net          string
-	domain       string
-	tunnel       bool
-	useDocker    bool
-	hubPort      string
-	roleNorm     string
-	presetNorm   string
-	seedBounties bool
-	dry          bool
-	noJoin       bool
+	hubDir         string
+	net            string
+	domain         string
+	publicEndpoint string
+	bdnsZones      string
+	bwebSites      string
+	bsecretCrypts  string
+	borgHalls      string
+	useDocker      bool
+	hubPort        string
+	roleNorm       string
+	presetNorm     string
+	seedBounties   bool
+	dry            bool
+	noJoin         bool
 }
 
 func httpGetWithContext(hc *http.Client, targetURL string) (*http.Response, error) {
@@ -49,9 +64,12 @@ func httpGetWithContext(hc *http.Client, targetURL string) (*http.Response, erro
 
 func parseHubUpConfig(args []string) (hubUpConfig, error) {
 	fs := flag.NewFlagSet("hub up", flag.ExitOnError)
-	domainFlag := fs.String("domain", "", "Public domain (serves BRC-180 /manifest.json + bfinger handles)")
-	autoIP := fs.Bool("auto-ip", false, "Zero-domain HTTPS host via <public-ip>.sslip.io")
-	tunnel := fs.Bool("tunnel", false, "Zero-port HTTPS via Cloudflare Quick Tunnel")
+	domainFlag := fs.String("domain", "", "Public domain (serves LightBSV BRC-180 /manifest.json + bfinger + bdns)")
+	pubEndpoint := fs.String("public-endpoint", os.Getenv("NEKTAR_PUBLIC_ENDPOINT"), "Optional host:port for zero-DNS nektar://pub/<pubkey>@<host:port> peering")
+	bdnsZones := fs.String("bdns-zone", os.Getenv("BDNS_ZONES"), "Comma-separated 64-hex LightBSV bdns zone/origin IDs")
+	bwebSites := fs.String("bweb-site", os.Getenv("BWEB_SITES"), "Comma-separated 64-hex LightBSV bweb site IDs")
+	bsecretCrypts := fs.String("bsecret-crypts", os.Getenv("BSECRET_CRYPTS"), "Comma-separated LightBSV bsecret crypt IDs")
+	borgHalls := fs.String("borg-halls", os.Getenv("BORG_HALLS"), "Comma-separated LightBSV borg hall IDs")
 	portFlag := fs.String("port", envOr("NEKTAR_HUB_PORT", "18421"), "Hub HTTP port in native mode")
 	dockerMode := fs.Bool("docker", false, "Deploy via Docker Compose instead of default zero-Docker native binary mode")
 	nativeMode := fs.Bool("native", true, "Zero-Docker native binary mode (default)")
@@ -88,15 +106,6 @@ func parseHubUpConfig(args []string) (hubUpConfig, error) {
 	}
 
 	domain := normalizeHubDomain(*domainFlag)
-	if domain == "" && *autoIP {
-		ip, err := detectPublicIPv4()
-		if err != nil {
-			return hubUpConfig{}, fmt.Errorf("--auto-ip could not detect public IPv4 (%w) — pass --domain <fqdn> or --tunnel", err)
-		}
-		domain = strings.ReplaceAll(ip, ".", "-") + ".sslip.io"
-		fmt.Printf("nektar hub: resolved zero-domain TLS host -> https://%s\n", domain)
-	}
-
 	hubPort := strings.TrimSpace(*portFlag)
 	if hubPort == "" {
 		hubPort = "18421"
@@ -110,17 +119,21 @@ func parseHubUpConfig(args []string) (hubUpConfig, error) {
 	}
 	presetNorm := resolveHubFeePreset(*feePresetFlag, net, roleNorm)
 	return hubUpConfig{
-		hubDir:       *hubDir,
-		net:          net,
-		domain:       domain,
-		tunnel:       *tunnel,
-		useDocker:    useDocker,
-		hubPort:      hubPort,
-		roleNorm:     roleNorm,
-		presetNorm:   presetNorm,
-		seedBounties: *seedBountiesFlag,
-		dry:          *dry,
-		noJoin:       *noJoin,
+		hubDir:         *hubDir,
+		net:            net,
+		domain:         domain,
+		publicEndpoint: strings.TrimSpace(*pubEndpoint),
+		bdnsZones:      strings.TrimSpace(*bdnsZones),
+		bwebSites:      strings.TrimSpace(*bwebSites),
+		bsecretCrypts:  strings.TrimSpace(*bsecretCrypts),
+		borgHalls:      strings.TrimSpace(*borgHalls),
+		useDocker:      useDocker,
+		hubPort:        hubPort,
+		roleNorm:       roleNorm,
+		presetNorm:     presetNorm,
+		seedBounties:   *seedBountiesFlag,
+		dry:            *dry,
+		noJoin:         *noJoin,
 	}, nil
 }
 
@@ -154,16 +167,7 @@ func writeHubComposeFile(composeDst string) error {
 		}
 		return os.WriteFile(composeDst, raw, 0o644)
 	}
-	resp, err := httpGetWithContext(&http.Client{Timeout: 15 * time.Second}, hubRawBase+"/compose.yaml")
-	if err != nil || resp.StatusCode != http.StatusOK {
-		if resp != nil {
-			resp.Body.Close()
-		}
-		return fmt.Errorf("failed to fetch compose.yaml from %s", hubRawBase)
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	resp.Body.Close()
-	return os.WriteFile(composeDst, raw, 0o644)
+	return os.WriteFile(composeDst, []byte(embeddedHubComposeYAML), 0o644)
 }
 
 func prepareHubEnvFile(cfg hubUpConfig) (envPath, envText string, profiles []string, err error) {
@@ -185,6 +189,19 @@ func prepareHubEnvFile(cfg hubUpConfig) (envPath, envText string, profiles []str
 	} else {
 		envText = upsertEnvKV(envText, "NEKTAR_HUB_SEED_BOUNTIES", "0")
 	}
+	if cfg.bdnsZones != "" {
+		envText = upsertEnvKV(envText, "BDNS_ZONES", cfg.bdnsZones)
+	}
+	if cfg.bwebSites != "" {
+		envText = upsertEnvKV(envText, "BWEB_SITES", cfg.bwebSites)
+	}
+	if cfg.bsecretCrypts != "" {
+		envText = upsertEnvKV(envText, "BSECRET_CRYPTS", cfg.bsecretCrypts)
+	}
+	if cfg.borgHalls != "" {
+		envText = upsertEnvKV(envText, "BORG_HALLS", cfg.borgHalls)
+	}
+
 	seedHub := "https://testnet.nektar.run/hub"
 	if cfg.net == "main" {
 		seedHub = "https://nektar.run/hub"
@@ -203,14 +220,6 @@ func prepareHubEnvFile(cfg hubUpConfig) (envPath, envText string, profiles []str
 		envText = upsertEnvKV(envText, "NEKTAR_PUBLIC_URL", "https://"+cfg.domain)
 		envText = upsertEnvKV(envText, "NEKTAR_TRUST_PROXY", "1")
 		profiles = append(profiles, "tls")
-	} else if cfg.tunnel {
-		envText = upsertEnvKV(envText, "NEKTAR_DOMAIN", ":80")
-		envText = upsertEnvKV(envText, "NEKTAR_TRUST_PROXY", "1")
-		if strings.TrimSpace(os.Getenv("CLOUDFLARE_TUNNEL_TOKEN")) != "" {
-			profiles = append(profiles, "tunnel-token")
-		} else {
-			profiles = append(profiles, "tunnel")
-		}
 	}
 
 	tmpEnv := envPath + ".tmp"
@@ -236,7 +245,7 @@ func launchNativeHub(cfg hubUpConfig, envPath, envText string) (bool, error) {
 		return false, err
 	}
 	listenHost := "0.0.0.0:" + cfg.hubPort
-	if cfg.domain != "" || cfg.tunnel {
+	if cfg.domain != "" {
 		listenHost = "127.0.0.1:" + cfg.hubPort
 	}
 	unitPath := filepath.Join(cfg.hubDir, "nektar-hub.service")
@@ -261,7 +270,7 @@ WantedBy=multi-user.target
 		return false, err
 	}
 	if cfg.dry {
-		fmt.Printf("\n✓ Zero-Docker Hub config ready in %s [dry]\n", cfg.hubDir)
+		fmt.Printf("\n✓ Zero-Docker LightBSV Hub config ready in %s [dry]\n", cfg.hubDir)
 		fmt.Printf("  systemd VPS : sudo cp %q /etc/systemd/system/ && sudo systemctl enable --now nektar-hub\n", unitPath)
 		if cfg.domain != "" {
 			fmt.Printf("  TLS proxy   : caddy reverse-proxy --from %s --to 127.0.0.1:%s\n", cfg.domain, cfg.hubPort)
@@ -275,9 +284,6 @@ WantedBy=multi-user.target
 	}
 	if err := spawnNativeHubChild(cfg, exePath, listenHost, hubDataDir, envText); err != nil {
 		return false, err
-	}
-	if cfg.tunnel {
-		maybeStartHubTunnel(cfg.hubDir, cfg.hubPort)
 	}
 	return false, nil
 }
@@ -329,44 +335,28 @@ func spawnNativeHubChild(cfg hubUpConfig, exePath, listenHost, hubDataDir, envTe
 	return nil
 }
 
-func maybeStartHubTunnel(hubDir, hubPort string) {
-	cfPath, cfErr := exec.LookPath("cloudflared")
-	if cfErr != nil || cfPath == "" {
-		fmt.Printf("  note: install `cloudflared` and run `cloudflared tunnel --url http://127.0.0.1:%s` for zero-port public HTTPS\n", hubPort)
-		return
-	}
-	cfLog, oErr := os.OpenFile(filepath.Join(hubDir, "tunnel.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
-	if oErr != nil {
-		return
-	}
-	cfCmd := exec.CommandContext(context.Background(), cfPath, "tunnel", "--url", "http://127.0.0.1:"+hubPort)
-	cfCmd.Stdout = cfLog
-	cfCmd.Stderr = cfLog
-	detachCmd(cfCmd)
-	if cfCmd.Start() == nil {
-		_ = os.WriteFile(filepath.Join(hubDir, "tunnel.pid"), []byte(fmt.Sprintf("%d\n", cfCmd.Process.Pid)), 0o600)
-	}
-	_ = cfLog.Close()
-}
-
-func waitHubHealthAndFundAddr(localBase, envText string) (bool, string) {
+func waitHubHealthAndFundAddr(localBase, envText string) (bool, string, string) {
 	hc := &http.Client{Timeout: 3 * time.Second}
 	healthy := false
+	var payeePub string
 	deadline := time.Now().Add(35 * time.Second)
 	for time.Now().Before(deadline) {
 		if resp, err := httpGetWithContext(hc, localBase+"/hub/v1/health"); err == nil {
+			var hMap map[string]any
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&hMap)
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				healthy = true
+				payeePub, _ = hMap["payeeIdentityKey"].(string)
 				break
 			}
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
 	if !healthy {
-		return false, ""
+		return false, "", ""
 	}
-	return true, fetchHubFundAddress(hc, localBase, envText)
+	return true, fetchHubFundAddress(hc, localBase, envText), payeePub
 }
 
 func fetchWalletFundAddress(hc *http.Client, localBase, authTok string) string {
@@ -435,8 +425,6 @@ func cmdHubUp(args []string) error {
 	modeDesc := "native 0.0.0.0:" + cfg.hubPort
 	if cfg.domain != "" {
 		modeDesc = "TLS https://" + cfg.domain
-	} else if cfg.tunnel {
-		modeDesc = "Cloudflare Tunnel"
 	}
 	fmt.Printf("nektar hub: prepared %s (%s · role=%s · fees=%s · %s)\n", envPath, cfg.net, cfg.roleNorm, cfg.presetNorm, modeDesc)
 
@@ -464,7 +452,7 @@ func cmdHubUp(args []string) error {
 	}
 
 	localBase := "http://127.0.0.1:" + cfg.hubPort
-	healthy, fundAddr := waitHubHealthAndFundAddr(localBase, envText)
+	healthy, fundAddr, payeePub := waitHubHealthAndFundAddr(localBase, envText)
 
 	joinTarget := localBase + "/hub"
 	if cfg.domain != "" {
@@ -475,11 +463,11 @@ func cmdHubUp(args []string) error {
 			_, _ = callLiveAPI(info, http.MethodPost, "/v1/hosts", map[string]string{"url": joinTarget})
 		}
 	}
-	printHubUpSummary(cfg, localBase, healthy, fundAddr)
+	printHubUpSummary(cfg, localBase, healthy, fundAddr, payeePub)
 	return nil
 }
 
-func printHubUpSummary(cfg hubUpConfig, localBase string, healthy bool, fundAddr string) {
+func printHubUpSummary(cfg hubUpConfig, localBase string, healthy bool, fundAddr, payeePub string) {
 	if healthy {
 		fmt.Printf("\n✓ nektar hub LIVE & HEALTHY in %s (%s · role=%s · fees=%s · zero-Docker=%v)\n", cfg.hubDir, cfg.net, cfg.roleNorm, cfg.presetNorm, !cfg.useDocker)
 	} else {
@@ -489,11 +477,14 @@ func printHubUpSummary(cfg hubUpConfig, localBase string, healthy bool, fundAddr
 	fmt.Printf("  logs     : nektar hub logs --dir %q\n", cfg.hubDir)
 	fmt.Printf("  down     : nektar hub down --dir %q\n", cfg.hubDir)
 	if cfg.domain != "" {
-		fmt.Printf("  manifest : https://%s/manifest.json  (LightBSV BRC-180)\n", cfg.domain)
+		fmt.Printf("  manifest : https://%s/manifest.json  (LightBSV BRC-180 + bdns + bweb + bsecret + borg)\n", cfg.domain)
 		fmt.Printf("  handles  : nektar domain-docs --domain %s --handle operator\n", cfg.domain)
 		fmt.Printf("  reverse  : caddy reverse-proxy --from %s --to 127.0.0.1:%s\n", cfg.domain, cfg.hubPort)
 	} else {
 		fmt.Printf("  local    : %s/manifest.json\n", localBase)
+		if payeePub != "" && cfg.publicEndpoint != "" {
+			fmt.Printf("  peer URI : nektar://pub/%s@%s\n", payeePub, cfg.publicEndpoint)
+		}
 	}
 	if fundAddr != "" && cfg.net == "main" {
 		fmt.Printf("  fund     : %s (send 5,000–10,000 sats for upstream Spine egress & liquidity)\n", fundAddr)
@@ -501,24 +492,6 @@ func printHubUpSummary(cfg hubUpConfig, localBase string, healthy bool, fundAddr
 			fmt.Print(qr)
 		}
 	}
-}
-
-func detectPublicIPv4() (string, error) {
-	ipRe := regexp.MustCompile(`^\d{1,3}(\.\d{1,3}){3}$`)
-	hc := &http.Client{Timeout: 4 * time.Second}
-	for _, u := range []string{"https://api.ipify.org", "https://ifconfig.me/ip"} {
-		resp, err := httpGetWithContext(hc, u)
-		if err != nil {
-			continue
-		}
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 128))
-		resp.Body.Close()
-		ip := strings.TrimSpace(string(raw))
-		if resp.StatusCode == http.StatusOK && ipRe.MatchString(ip) {
-			return ip, nil
-		}
-	}
-	return "", errors.New("all IP detection endpoints unreachable")
 }
 
 func hasEnvKey(content, key string) bool {

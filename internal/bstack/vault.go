@@ -3,6 +3,7 @@ package bstack
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/keyed"
 	"github.com/lightwebinc/borg/enforce"
 
@@ -330,6 +332,119 @@ func (r *GroupRegistry) EpochKey(groupID, pubHex string, epoch int64) ([32]byte,
 		return [32]byte{}, fmt.Errorf("borg: unknown epoch %d", epoch)
 	}
 	return sym, nil
+}
+
+// ExportEpochBsecret seals the requested group epoch's 32-byte BRC-369 symmetric key into a frozen
+// LightBSV `ses\x01` `BsecretRecord` wrapped both to ownerWallet and under the group epoch so sibling
+// Nektar nodes in the Borg group can import and verify it over `tm_bsecret_<crypt>` / `ls_bsecret`.
+func (r *GroupRegistry) ExportEpochBsecret(
+	ctx context.Context,
+	ownerWallet sdkwallet.Interface,
+	orgPub []byte,
+	groupID string,
+	epoch int64,
+	recipientEpochKey [32]byte,
+) (*BsecretRecord, error) {
+	sym, err := r.EpochKey(groupID, hex.EncodeToString(orgPub), epoch)
+	if err != nil {
+		return nil, err
+	}
+	defer core.Zero32Array(&sym)
+	if epoch <= 0 {
+		if g, ok := r.GetGroup(groupID); ok {
+			epoch = g.CurrentEpoch
+		}
+	}
+	vaultID := sha256.Sum256([]byte(DomainBsecretVaultID + ":borg:" + groupID))
+	var gid16 [16]byte
+	gh := sha256.Sum256([]byte(groupID))
+	copy(gid16[:], gh[:16])
+	epochID := sha256.Sum256(fmt.Appendf(nil, "borg:epoch:%s:%d", groupID, epoch))
+
+	wrapEpochKey := recipientEpochKey
+	if wrapEpochKey == ([32]byte{}) {
+		wrapEpochKey = sym
+	}
+	rec, _, err := SealBsecretRecord(ctx, ownerWallet, SealBsecretInput{
+		Crypt:       NormalizeBsecretCrypt("nektar"),
+		OrgPub:      orgPub,
+		VaultID:     vaultID,
+		GroupID:     gid16,
+		Epoch:       uint64(epoch),
+		EpochID:     epochID,
+		EpochSymKey: wrapEpochKey,
+		Version:     uint64(epoch),
+		Label:       "shard",
+		Name:        fmt.Sprintf("epoch/%d", epoch),
+		Value:       sym[:],
+	})
+	return rec, err
+}
+
+// ImportEpochBsecret opens a `ses\x01` `BsecretRecord` carrying a BorgGroup epoch key (via member epoch
+// symmetric key) and installs the verified epoch key for memberPubHex on a sibling node.
+func (r *GroupRegistry) ImportEpochBsecret(
+	groupID, groupName, memberPubHex, role string,
+	rec *BsecretRecord,
+	memberEpochKey [32]byte,
+) error {
+	if rec == nil {
+		return errors.New("borg: nil bsecret epoch record")
+	}
+	pl, err := OpenBsecretAsMember(rec, rec.Inline, memberEpochKey)
+	if err != nil {
+		return err
+	}
+	defer core.ZeroBytes(pl.Value)
+	if len(pl.Value) != 32 {
+		return errors.New("borg: opened bsecret epoch payload is not 32 bytes")
+	}
+	var sym [32]byte
+	copy(sym[:], pl.Value)
+	ep := int64(rec.Epoch)
+	if ep <= 0 {
+		ep = 1
+	}
+	if role == "" {
+		role = "reader"
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.requireOnChain && r.enforcers[groupID] == nil {
+		core.Zero32Array(&sym)
+		return ErrBorgOnChainRequired
+	}
+	var next *BorgGroup
+	if existing, ok := r.groups[groupID]; ok {
+		next = cloneBorgGroup(existing)
+	} else {
+		next = &BorgGroup{
+			GroupID:      groupID,
+			Name:         groupName,
+			CurrentEpoch: ep,
+			Members:      make(map[string]string),
+			Revoked:      make(map[string]int64),
+			Epochs:       make(map[int64][32]byte),
+			EpochMembers: make(map[int64][]string),
+		}
+	}
+	if ep > next.CurrentEpoch {
+		next.CurrentEpoch = ep
+	}
+	next.Members[memberPubHex] = role
+	delete(next.Revoked, memberPubHex)
+	next.Epochs[ep] = sym
+	if !slices.Contains(next.EpochMembers[ep], memberPubHex) {
+		next.EpochMembers[ep] = append(next.EpochMembers[ep], memberPubHex)
+	}
+	if r.persist != nil {
+		if err := r.persist.SaveBorgGroup(next); err != nil {
+			return err
+		}
+	}
+	r.groups[groupID] = next
+	return nil
 }
 
 // GetGroup returns a redacted copy of the group summary (without exposing raw Epochs keys).

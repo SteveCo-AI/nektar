@@ -142,22 +142,6 @@ CREATE TABLE IF NOT EXISTS hub_events (
 );
 CREATE INDEX IF NOT EXISTS idx_hub_events_exp ON hub_events(exp);
 
-CREATE TABLE IF NOT EXISTS hub_bbox (
-	seq           INTEGER PRIMARY KEY AUTOINCREMENT,
-	office        TEXT NOT NULL DEFAULT 'default',
-	recipient_pub TEXT NOT NULL,
-	sender_pub    TEXT NOT NULL,
-	deal_id       TEXT NOT NULL,
-	kind          TEXT NOT NULL,
-	body_json     BLOB NOT NULL,
-	sig           TEXT NOT NULL DEFAULT '',
-	ts            INTEGER NOT NULL DEFAULT 0,
-	nonce         TEXT NOT NULL DEFAULT '',
-	aud           TEXT NOT NULL DEFAULT '',
-	created_at    INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_hub_bbox_recip ON hub_bbox(recipient_pub, seq);
-
 CREATE TABLE IF NOT EXISTS hub_bounties (
 	id          TEXT PRIMARY KEY,
 	domain      TEXT NOT NULL,
@@ -280,12 +264,6 @@ func (s *Store) migrate() error {
 		{"hub_bounty_claims", []columnSpec{
 			{name: "status", def: "TEXT NOT NULL DEFAULT 'paid'"},
 		}},
-		{"hub_bbox", []columnSpec{
-			{name: "sig", def: "TEXT NOT NULL DEFAULT ''"},
-			{name: "ts", def: "INTEGER NOT NULL DEFAULT 0"},
-			{name: "nonce", def: "TEXT NOT NULL DEFAULT ''"},
-			{name: "aud", def: "TEXT NOT NULL DEFAULT ''"},
-		}},
 		{"hub_events", []columnSpec{
 			{name: "spent", def: "INTEGER NOT NULL DEFAULT 0"},
 			{name: "block_height", def: "INTEGER NOT NULL DEFAULT 0"},
@@ -296,6 +274,8 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	// Purge retired pre-LightBSV hub_bbox table (NAT relay is exclusively served by lightwebinc/bbox/module).
+	_, _ = tx.ExecContext(ctx, `DROP TABLE IF EXISTS hub_bbox;`)
 	if _, err := tx.ExecContext(ctx, `
 		CREATE INDEX IF NOT EXISTS idx_hub_events_height ON hub_events(block_height);
 		CREATE INDEX IF NOT EXISTS idx_hub_events_active_kind ON hub_events(spent, kind, exp);

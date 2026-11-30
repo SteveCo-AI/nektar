@@ -30,8 +30,10 @@ func (a *App) buildMux() http.Handler {
 	// 3. Health, discovery, app manifest/icons, public card & A2A Agent Card.
 	a.registerDiscoveryAndToolRoutes(mux)
 
-	// 4. Memory, Grounding, Ontology, CLKA Lattice & Receipts REST API.
+	// 4. Memory, Grounding, Ontology, CLKA Lattice, Bsecret Vault, Bweb Sites & Receipts REST API.
 	a.registerMemoryRESTRoutes(mux)
+	a.registerSecretVaultRoutes(mux)
+	a.registerBwebAndVerifyPortalRoutes(mux)
 	a.registerRepoRoutes(mux)
 	a.registerWalletRoutes(mux)
 
@@ -121,6 +123,7 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/prove/compact/{shard}/{seq}", a.withAuth(http.HandlerFunc(a.handleCompactProve)))
 	mux.Handle("GET /v1/prove/consistency/{shard}", a.withAuth(http.HandlerFunc(a.handleConsistencyProof)))
 	mux.HandleFunc("GET /v1/verify", a.handleVerifyReceipt)
+	mux.HandleFunc("POST /v1/verify", a.handleVerifyReceipt)
 	mux.HandleFunc("GET /v1/verify/{token}", a.handleVerifyReceipt)
 	mux.HandleFunc("GET /v1/zkproof/{commit}", a.handleGetZKProof)
 	mux.Handle("GET /v1/pack/{shard}", a.withOperatorAuth(http.HandlerFunc(a.handleShardPack)))

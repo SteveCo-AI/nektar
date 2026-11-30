@@ -261,6 +261,17 @@ func (f *fastEventStore) FindEventTopicByOutpoint(outpoint string) (string, bool
 	return orec.Topic, orec.Spent, true, nil
 }
 
+func (f *fastEventStore) LoadBEEFByTxID(txid string) ([]byte, error) {
+	if f == nil || f.db == nil || txid == "" {
+		return nil, nil
+	}
+	raw, err := f.db.Get([]byte("hb:beef:" + txid))
+	if errors.Is(err, faststore.ErrNotFound) {
+		return nil, nil
+	}
+	return raw, err
+}
+
 func (f *fastEventStore) MarkOutpointSpent(outpoint string) (string, bool, error) {
 	sh := &f.stripes[fastStripeIdx(outpoint)]
 	sh.Lock()

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -83,7 +84,8 @@ type verifiedAnn struct {
 }
 
 func mergeAnnouncedPeer(byPub map[string]*PeerInfo, ann bstack.AnnounceAd, host string) {
-	existing, ok := byPub[ann.Pub]
+	pub := strings.ToLower(strings.TrimSpace(ann.Pub))
+	existing, ok := byPub[pub]
 	if ok && ann.Exp <= existing.Exp {
 		existing.SeenOnHosts = appendUnique(existing.SeenOnHosts, host)
 		return
@@ -92,9 +94,10 @@ func mergeAnnouncedPeer(byPub map[string]*PeerInfo, ann bstack.AnnounceAd, host 
 	if ok {
 		seenHosts = appendUnique(existing.SeenOnHosts, host)
 	}
-	byPub[ann.Pub] = &PeerInfo{
-		Pub:               ann.Pub,
-		Handle:            ann.Handle,
+	claimed := strings.ToLower(strings.TrimSpace(ann.Handle))
+	byPub[pub] = &PeerInfo{
+		Pub:               pub,
+		ClaimedHandle:     claimed,
 		PublicURL:         ann.PublicURL,
 		BboxOffice:        ann.BboxOffice,
 		Hosts:             ann.Hosts,
@@ -294,8 +297,16 @@ func (s *Service) DiscoverPeers(ctx context.Context, hosts []string) ([]PeerInfo
 	// legitimate community Sellers peered with a single Leaf Hub.
 	warnings := collectWithholdingWarnings(byPub, perHostSeen)
 
+	s.reconcileAnnouncedPeerHandles(ctx, byPub, win.isLive)
+
 	nowMs := time.Now().UnixMilli()
-	out := make([]PeerInfo, 0, len(byPub))
+	pubs := make([]string, 0, len(byPub))
+	for pub := range byPub {
+		pubs = append(pubs, pub)
+	}
+	slices.Sort(pubs)
+
+	out := make([]PeerInfo, 0, len(pubs))
 	s.mu.Lock()
 	// Evict any expired peers from the local cache.
 	for pub, old := range s.peers {
@@ -303,7 +314,8 @@ func (s *Service) DiscoverPeers(ctx context.Context, hosts []string) ([]PeerInfo
 			delete(s.peers, pub)
 		}
 	}
-	for pub, p := range byPub {
+	for _, pub := range pubs {
+		p := byPub[pub]
 		if p.Exp > 0 && p.Exp < nowMs {
 			continue
 		}
@@ -313,6 +325,79 @@ func (s *Service) DiscoverPeers(ctx context.Context, hosts []string) ([]PeerInfo
 	s.withholdings = warnings
 	s.mu.Unlock()
 	return out, nil
+}
+
+// reconcileAnnouncedPeerHandles enforces Sybil-proof handle verification on announced peers:
+//   - Any handle pinned to another identity key is stripped immediately.
+//   - Any handle inside a pinned bdns zone MUST match a verified bdns proof (`ls_bdns` + RFC 6962).
+//   - On live networks (testnet/main), unpinned handles MUST verify via bdns or BRC-169 well-known before promotion.
+//   - On local/regtest networks, handles claimed by >=2 distinct unpinned keys fail closed for all claimants,
+//     and unique unpinned claims are TOFU-locked so later Sybil spoofers cannot hijack them.
+func (s *Service) reconcileAnnouncedPeerHandles(ctx context.Context, byPub map[string]*PeerInfo, isLive bool) {
+	pubs := make([]string, 0, len(byPub))
+	claimOwners := make(map[string]map[string]struct{})
+	for pub, p := range byPub {
+		pubs = append(pubs, pub)
+		if p.ClaimedHandle != "" {
+			if claimOwners[p.ClaimedHandle] == nil {
+				claimOwners[p.ClaimedHandle] = make(map[string]struct{})
+			}
+			claimOwners[p.ClaimedHandle][pub] = struct{}{}
+		}
+	}
+	s.mu.RLock()
+	nowMs := time.Now().UnixMilli()
+	for pub, existing := range s.peers {
+		if existing.Exp > 0 && existing.Exp < nowMs {
+			continue
+		}
+		h := strings.ToLower(strings.TrimSpace(existing.Handle))
+		if h != "" {
+			if claimOwners[h] == nil {
+				claimOwners[h] = make(map[string]struct{})
+			}
+			claimOwners[h][pub] = struct{}{}
+		}
+	}
+	s.mu.RUnlock()
+	slices.Sort(pubs)
+
+	for _, pub := range pubs {
+		p := byPub[pub]
+		claimed := p.ClaimedHandle
+		if claimed == "" {
+			continue
+		}
+		if pin, ok := s.GetHandlePin(claimed); ok && pin.IdentityPubHex != "" {
+			if strings.EqualFold(pin.IdentityPubHex, pub) {
+				p.Handle = claimed
+			}
+			continue
+		}
+		target, tErr := s.parseHandleTarget(claimed)
+		if tErr == nil && target.domain != "" {
+			if _, _, pinnedZone := s.MatchPinnedZone(target.domain); pinnedZone {
+				if zp, ok, zErr := s.ResolveHandleViaBdns(ctx, target.handle, target.domain); zErr == nil && ok && strings.EqualFold(zp.Pub, pub) {
+					p.Handle = claimed
+				}
+				continue
+			}
+			if isLive {
+				if wp, wErr := s.resolveHandleViaWellKnown(ctx, target); wErr == nil && strings.EqualFold(wp.Pub, pub) {
+					p.Handle = claimed
+				}
+				continue
+			}
+		} else if isLive {
+			continue
+		}
+		// Local memory/regtest: refuse ambiguous multi-key collisions; TOFU-pin unique owner deterministically.
+		if len(claimOwners[claimed]) == 1 {
+			if err := s.VerifyOrPinHandle(claimed, pub, p.BboxOffice); err == nil {
+				p.Handle = claimed
+			}
+		}
+	}
 }
 
 func (s *Service) processHostDirEvents(
@@ -353,8 +438,7 @@ func (s *Service) processHostDirEvents(
 	return hostSeen, hostIncomplete
 }
 
-// Peers returns all currently known unexpired verified peers.
-// Peers returns all non-expired verified peers currently cached in memory.
+// Peers returns all non-expired verified peers currently cached in memory, sorted deterministically by pubkey.
 func (s *Service) Peers() []PeerInfo {
 	nowMs := time.Now().UnixMilli()
 	s.mu.RLock()
@@ -366,6 +450,9 @@ func (s *Service) Peers() []PeerInfo {
 		}
 		out = append(out, p)
 	}
+	slices.SortFunc(out, func(a, b PeerInfo) int {
+		return strings.Compare(a.Pub, b.Pub)
+	})
 	return out
 }
 
@@ -384,17 +471,51 @@ func (s *Service) UpsertPeer(p PeerInfo) {
 	s.mu.Unlock()
 }
 
-// ResolveHandle looks up a peer by its bfinger handle (e.g. "alice@nektar.run") or pubkey prefix.
+// ResolveHandle looks up a peer deterministically by its verified handle (e.g. "alice@nektar.run")
+// or by exact 66-hex compressed pubkey (or unique >=16-hex prefix). Ambiguous collisions fail closed.
 func (s *Service) ResolveHandle(handleOrPub string) (PeerInfo, bool) {
 	q := strings.ToLower(strings.TrimSpace(handleOrPub))
+	if q == "" {
+		return PeerInfo{}, false
+	}
+	nowMs := time.Now().UnixMilli()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, p := range s.peers {
-		if strings.ToLower(p.Handle) == q || strings.HasPrefix(strings.ToLower(p.Pub), q) {
-			return p, true
+
+	if p, ok := s.peers[q]; ok && (p.Exp <= 0 || p.Exp >= nowMs) {
+		return p, true
+	}
+
+	pubs := make([]string, 0, len(s.peers))
+	for pub, p := range s.peers {
+		if p.Exp > 0 && p.Exp < nowMs {
+			continue
+		}
+		pubs = append(pubs, pub)
+	}
+	slices.Sort(pubs)
+
+	var matched []PeerInfo
+	isHexPrefix := len(q) >= 16 && len(q) <= 66 && !strings.Contains(q, "@")
+	if isHexPrefix {
+		if _, err := hex.DecodeString(q[:len(q)&^1]); err != nil {
+			isHexPrefix = false
 		}
 	}
-	return PeerInfo{}, false
+	for _, pub := range pubs {
+		p := s.peers[pub]
+		if p.Handle != "" && strings.ToLower(p.Handle) == q {
+			matched = append(matched, p)
+			continue
+		}
+		if isHexPrefix && strings.HasPrefix(pub, q) {
+			matched = append(matched, p)
+		}
+	}
+	if len(matched) != 1 {
+		return PeerInfo{}, false
+	}
+	return matched[0], true
 }
 
 // SeedFromNetwork (Layer 2) discovers announced packs matching seedDomains ("*" = all),

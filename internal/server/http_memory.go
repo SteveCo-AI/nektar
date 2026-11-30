@@ -269,6 +269,14 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 	if tok == "" {
 		tok = strings.TrimSpace(r.URL.Query().Get("r"))
 	}
+	if tok == "" && r.Method == http.MethodPost {
+		var body struct {
+			Token string `json:"token"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&body) == nil {
+			tok = strings.TrimSpace(body.Token)
+		}
+	}
 	ver, err := a.mem.VerifyReceipt(r.Context(), tok)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -311,12 +319,9 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 <meta property="og:site_name" content="Nektar">
 <meta property="og:title" content="Nektar Receipt (%s) — Verifiable AI Answer">
 <meta property="og:description" content="%s — Verified by Nektar: one shared, verifiable brain for all your AI agents.">
-<meta property="og:image" content="https://nektar.run/og-card.jpg?v=2">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:site" content="@nektardotrun">
+<meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="Nektar Receipt (%s) — Verifiable AI Answer">
 <meta name="twitter:description" content="%s — Verified by Nektar: one shared, verifiable brain for all your AI agents.">
-<meta name="twitter:image" content="https://nektar.run/og-card.jpg?v=2">
 <style>body{font-family:system-ui,sans-serif;max-width:740px;margin:2rem auto;padding:1rem;background:#120e0c;color:#ece7e4}
 .badge{display:inline-block;padding:.35rem .8rem;border-radius:999px;font-weight:700;text-transform:uppercase;background:%s;color:#fff}
 .card{background:#211b17;border:1px solid #3a2f28;border-radius:12px;padding:1.25rem;margin-top:1rem}
@@ -331,8 +336,8 @@ pre{background:#120e0c;border:1px solid #3a2f28;border-radius:8px;padding:.65rem
 <p><small>%s</small></p></div>
 <div class="card"><h3>Verify locally or dock your AI agents in 25 seconds</h3>
 <p>One shared, verifiable brain for Claude Code, Cursor, Codex, Hermes, OpenClaw, and 9 more AI clients — encrypted, Git-versioned memory &amp; cryptographic receipts in 1 command:</p>
-<pre>curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up</pre>
-<p><small>Embeddable badge: <code>![nektar receipt](%s)</code> · <a href="https://nektar.run">nektar.run ↗</a> · <a href="https://github.com/kryptokrates/nektar">GitHub &amp; Windows installer ↗</a></small></p></div></body></html>`,
+<pre>curl -fsSL https://nektar.run/install.sh | sh -s -- --up</pre>
+<p><small>Embeddable badge: <code>![nektar receipt](%s)</code> · <a href="/verify">Fragment Verifier (#nektarr1.*) ↗</a></small></p></div></body></html>`,
 			html.EscapeString(ver.Verdict),
 			html.EscapeString(ver.Verdict),
 			html.EscapeString(ver.Reason),

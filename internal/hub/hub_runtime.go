@@ -367,16 +367,37 @@ func (n *Node) SweepUnsettleableFees(maxAgeSec int64) (int, error) {
 }
 
 func (n *Node) mountModule(m module.Module) {
+	ownTopics := make([]string, 0, len(m.Topics))
 	for k, tm := range m.Topics {
+		ownTopics = append(ownTopics, k)
 		n.topics[k] = tm
 		if n.oeEngine != nil {
 			n.oeEngine.RegisterTopicManager(k, n.wrapEngineTopicManager(tm))
 		}
 	}
-	for k, ls := range m.Lookups {
+	sort.Strings(ownTopics)
+	var modReplayer module.Replayer
+	lsNames := make([]string, 0, len(m.Lookups))
+	for k := range m.Lookups {
+		lsNames = append(lsNames, k)
+	}
+	sort.Strings(lsNames)
+	for _, k := range lsNames {
+		ls := m.Lookups[k]
 		n.lookups[k] = ls
+		if len(ownTopics) > 0 {
+			n.restoreTopics[k] = append([]string(nil), ownTopics...)
+		}
+		if r, ok := ls.(module.Replayer); ok && modReplayer == nil {
+			modReplayer = r
+		}
 		if n.oeEngine != nil {
 			n.oeEngine.RegisterLookupService(k, n.wrapEngineLookupService(ls))
+		}
+	}
+	if modReplayer != nil {
+		for _, t := range ownTopics {
+			n.replayers[t] = modReplayer
 		}
 	}
 }

@@ -15,6 +15,10 @@ import (
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/module"
+	bdnsmod "github.com/lightwebinc/bdns/module"
+	"github.com/lightwebinc/bdns/zonerec"
+	bwebmod "github.com/lightwebinc/bweb/module"
+	"github.com/lightwebinc/bweb/siterec"
 	oespv "github.com/lightwebinc/overlay-bridge/pkg/spv"
 	oemodule "github.com/lightwebinc/overlay-engine/pkg/module"
 
@@ -172,40 +176,59 @@ func (s *oeRestoreSeam) DeleteAppliedTransaction(ctx context.Context, txid *chai
 }
 
 func (n *Node) restoreOverlayModules(ctx context.Context) error {
-	rows, err := n.loadOverlayModuleRows(ctx)
-	if err != nil {
-		return err
+	if n.oeStore == nil {
+		return nil
 	}
+	byTopic := make(map[string][]module.Output)
 	seam := &oeRestoreSeam{st: n.oeStore}
 	for name, ls := range n.lookups {
 		if name == bstack.LookupService {
 			continue
 		}
-		if r, ok := ls.(module.Restorer); ok {
-			if _, err := r.Restore(ctx, rows, seam); err != nil {
-				return fmt.Errorf("hub: restore lookup %s: %w", name, err)
+		r, ok := ls.(module.Restorer)
+		if !ok {
+			continue
+		}
+		ownTopics := n.restoreTopics[name]
+		if len(ownTopics) == 0 {
+			continue
+		}
+		var rows []module.Output
+		for _, topic := range ownTopics {
+			topicRows, loaded := byTopic[topic]
+			if !loaded {
+				var err error
+				topicRows, err = n.loadOverlayTopicRows(ctx, topic)
+				if err != nil {
+					return err
+				}
+				byTopic[topic] = topicRows
 			}
+			rows = append(rows, topicRows...)
+		}
+		if _, err := r.Restore(ctx, rows, seam); err != nil {
+			return fmt.Errorf("hub: restore lookup %s: %w", name, err)
 		}
 	}
 	return nil
 }
 
-func (n *Node) loadOverlayModuleRows(ctx context.Context) ([]module.Output, error) {
-	if n.oeStore == nil {
-		return nil, nil
-	}
-	var rows []module.Output
-	for topic := range n.topics {
-		if strings.HasPrefix(topic, "tm_nektar_") {
-			continue
+func (n *Node) loadMarketRecordBEEF(ctx context.Context, op transaction.Outpoint, topic string) ([]byte, error) {
+	if n.oeStore != nil {
+		var tp *string
+		if topic != "" {
+			tp = &topic
 		}
-		topicRows, err := n.loadOverlayTopicRows(ctx, topic)
-		if err != nil {
-			return nil, err
+		if o, err := n.oeStore.FindOutput(ctx, &op, tp, nil, true); err == nil && o != nil && o.Beef != nil {
+			if ab, aErr := o.Beef.AtomicBytes(&o.Outpoint.Txid); aErr == nil && len(ab) > 0 {
+				return ab, nil
+			}
 		}
-		rows = append(rows, topicRows...)
 	}
-	return rows, nil
+	if n.store != nil {
+		return n.store.LoadEventBEEFByOutpointCtx(ctx, op.String(), op.Txid.String())
+	}
+	return nil, nil
 }
 
 func (n *Node) loadOverlayTopicRows(ctx context.Context, topic string) ([]module.Output, error) {
@@ -307,7 +330,34 @@ func (n *Node) markModuleOutpointSpent(ctx context.Context, op transaction.Outpo
 }
 
 func (n *Node) hydrateLookupFormulas(ctx context.Context, ans *lookup.LookupAnswer) *lookup.LookupAnswer {
-	if ans == nil || ans.Type != lookup.AnswerTypeFormula {
+	if ans == nil {
+		return nil
+	}
+	if hydrated, ok := ans.Result.([]module.HydratedOutput); ok && ans.Type == lookup.AnswerTypeOutputList {
+		outs := make([]*lookup.OutputListItem, 0, len(hydrated))
+		resolved := make([]module.HydratedOutput, 0, len(hydrated))
+		for i, h := range hydrated {
+			raw := h.Beef
+			if len(raw) == 0 && i < len(ans.Outputs) && ans.Outputs[i] != nil {
+				raw = ans.Outputs[i].Beef
+			}
+			resolved = append(resolved, module.HydratedOutput{
+				Beef:        raw,
+				OutputIndex: h.OutputIndex,
+				Context:     h.Context,
+			})
+			outs = append(outs, &lookup.OutputListItem{
+				Beef:        raw,
+				OutputIndex: h.OutputIndex,
+			})
+		}
+		return &lookup.LookupAnswer{
+			Type:    lookup.AnswerTypeOutputList,
+			Outputs: outs,
+			Result:  resolved,
+		}
+	}
+	if ans.Type != lookup.AnswerTypeFormula {
 		return ans
 	}
 	outs := make([]*lookup.OutputListItem, 0, len(ans.Formulas))
@@ -414,6 +464,117 @@ func (n *Node) DefaultBstoreBucket() string {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	return n.defaultBstoreBucket
+}
+
+// DefaultBorgHall returns this Hub's mounted Lightweb borg hall identifier (`<name>_<10letters>`).
+func (n *Node) DefaultBorgHall() string {
+	if n == nil {
+		return ""
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.defaultBorgHall
+}
+
+// DefaultBsecretCrypt returns this Hub's mounted Lightweb bsecret crypt identifier (`<name>_<10letters>`).
+func (n *Node) DefaultBsecretCrypt() string {
+	if n == nil {
+		return ""
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.defaultBsecretCrypt
+}
+
+// RegisterBdnsZone dynamically onboards a 32-byte `bdns` zone/origin onto `ls_bdns` and mounts
+// its `tm_bdns_<z>` topic manager in-place without restarting the Hub.
+func (n *Node) RegisterBdnsZone(ctx context.Context, zone [32]byte) (string, error) {
+	if n == nil {
+		return "", errors.New("hub: nil node")
+	}
+	topic := zonerec.Topic(zone)
+	n.mu.Lock()
+	if _, exists := n.topics[topic]; exists {
+		n.mu.Unlock()
+		return topic, nil
+	}
+	if n.bdnsMounted == nil {
+		m, err := bdnsmod.Mount(n.host, &bdnsmod.Config{MaxBEEF: zonerec.DefaultMaxBEEF}, n.moduleChainTracker(), nil)
+		if err != nil {
+			n.mu.Unlock()
+			return "", err
+		}
+		n.bdnsMounted = m
+		n.mountModule(m.Module)
+		n.startModuleBackground(m)
+	}
+	tm, err := bdnsmod.NewTopicManager(n.host, zonerec.Admitter{
+		Zone:    zone,
+		Headers: n.moduleChainTracker(),
+		MaxBEEF: zonerec.DefaultMaxBEEF,
+		View:    n.bdnsMounted.LS.Carry(zone),
+	})
+	if err != nil {
+		n.mu.Unlock()
+		return "", err
+	}
+	n.topics[topic] = tm
+	n.restoreTopics[zonerec.LookupService] = append(n.restoreTopics[zonerec.LookupService], topic)
+	if n.oeEngine != nil {
+		n.oeEngine.RegisterTopicManager(topic, n.wrapEngineTopicManager(tm))
+	}
+	ls := n.bdnsMounted.LS
+	n.mu.Unlock()
+
+	if n.oeStore != nil {
+		if rows, rErr := n.loadOverlayTopicRows(ctx, topic); rErr == nil && len(rows) > 0 {
+			_, _ = ls.Restore(ctx, rows, &oeRestoreSeam{st: n.oeStore})
+		}
+	}
+	return topic, nil
+}
+
+// RegisterBwebSite dynamically onboards a 32-byte `bweb` site ID onto `ls_bweb` and mounts
+// its `tm_bweb_<site>` topic manager without restarting the Hub.
+func (n *Node) RegisterBwebSite(ctx context.Context, site [32]byte) (string, error) {
+	if n == nil {
+		return "", errors.New("hub: nil node")
+	}
+	topic := siterec.Topic(site)
+	n.mu.Lock()
+	if _, exists := n.topics[topic]; exists {
+		n.mu.Unlock()
+		return topic, nil
+	}
+	nextSites := append([][32]byte(nil), n.bwebSites...)
+	nextSites = append(nextSites, site)
+	m, err := bwebmod.Mount(n.host, &bwebmod.Config{
+		Sites:   nextSites,
+		MaxBEEF: siterec.DefaultMaxBEEF,
+	}, n.moduleChainTracker(), nil)
+	if err != nil {
+		n.mu.Unlock()
+		return "", err
+	}
+	n.bwebMounted = m
+	n.bwebSites = nextSites
+	n.mountModule(m.Module)
+	topicsToRestore := append([]string(nil), n.restoreTopics[siterec.LookupService]...)
+	ls := m.LS
+	n.mu.Unlock()
+
+	if n.oeStore != nil && len(topicsToRestore) > 0 {
+		var rows []module.Output
+		for _, tp := range topicsToRestore {
+			if tpRows, rErr := n.loadOverlayTopicRows(ctx, tp); rErr == nil {
+				rows = append(rows, tpRows...)
+			}
+		}
+		if len(rows) > 0 {
+			_, _ = ls.Restore(ctx, rows, &oeRestoreSeam{st: n.oeStore})
+		}
+	}
+	return topic, nil
 }
 
 // resolveTopicManager looks up a mounted topic manager or dynamically instantiates a semantic/ontology
@@ -554,6 +715,8 @@ func (n *Node) handleManifestJSON(w http.ResponseWriter, r *http.Request) {
 	hasResolver := n.handleResolver != nil
 	bboxOffice := n.defaultBboxOffice
 	bstoreBucket := n.defaultBstoreBucket
+	borgHall := n.defaultBorgHall
+	bsecretCrypt := n.defaultBsecretCrypt
 	n.mu.RUnlock()
 
 	metanet := map[string]any{
@@ -578,6 +741,16 @@ func (n *Node) handleManifestJSON(w http.ResponseWriter, r *http.Request) {
 	if bstoreBucket != "" {
 		metanet["bstore"] = map[string]any{
 			"defaultBucket": bstoreBucket,
+		}
+	}
+	if borgHall != "" {
+		metanet["borg"] = map[string]any{
+			"defaultHall": borgHall,
+		}
+	}
+	if bsecretCrypt != "" {
+		metanet["bsecret"] = map[string]any{
+			"defaultCrypt": bsecretCrypt,
 		}
 	}
 	brc223 := map[string]any{}

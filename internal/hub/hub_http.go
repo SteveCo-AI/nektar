@@ -14,6 +14,9 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/overlay"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/lightwebinc/bcommon/module"
+	bdnsmod "github.com/lightwebinc/bdns/module"
+	"github.com/lightwebinc/bweb/siterec"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
@@ -35,6 +38,8 @@ func (n *Node) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"activeBounties":      len(bounties),
 		"defaultBboxOffice":   n.DefaultBboxOffice(),
 		"defaultBstoreBucket": n.DefaultBstoreBucket(),
+		"defaultBorgHall":     n.DefaultBorgHall(),
+		"defaultBsecretCrypt": n.DefaultBsecretCrypt(),
 		"poisonFramesSkipped": n.PoisonFramesSkipped(),
 	}
 	if n.fabricSrv != nil {
@@ -116,10 +121,49 @@ func (n *Node) handleListTopicManagers(w http.ResponseWriter, r *http.Request) {
 	writeJSONWithETag(w, r, out)
 }
 
+func (n *Node) handleAdminTopicsGet(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics is loopback-only"})
+		return
+	}
+	now := time.Now()
+	n.mu.Lock()
+	leases := make(map[string][]string, len(n.adminTopicLeases))
+	for askerID, m := range n.adminTopicLeases {
+		for t, exp := range m {
+			if now.After(exp) {
+				delete(m, t)
+				continue
+			}
+			leases[askerID] = append(leases[askerID], t)
+		}
+		if len(m) == 0 {
+			delete(n.adminTopicLeases, askerID)
+		}
+	}
+	n.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"topics": n.Topics(),
+		"leases": leases,
+	})
+}
+
+func (n *Node) handleAdminTopicsDelete(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics is loopback-only"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	n.mu.Lock()
+	delete(n.adminTopicLeases, id)
+	n.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+}
+
 // handleAdminTopics implements the loopback-only `POST /admin/topics` contract expected by
 // Lightweb's `bcommon/engineask.Asker`, allowing local agents to lease dynamic topics
-// (`tm_nektar_<net>_dom_*`, `tm_nektar_<net>_ont_*`, `tm_bbox_*`, `tm_bstore_*`) with TTLs
-// so `overlay-bridge -topics-from=engine` subscribes to them on the 1BSV plane.
+// (`BDNS_ZONES`, `BWEB_SITES`, `tm_nektar_<net>_dom_*`, `tm_nektar_<net>_ont_*`, `tm_bbox_*`, `tm_bstore_*`)
+// with TTLs so `overlay-bridge -topics-from=engine` subscribes to them on the 1BSV plane.
 func (n *Node) handleAdminTopics(w http.ResponseWriter, r *http.Request) {
 	if !isLoopbackRemote(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics is loopback-only"})
@@ -149,21 +193,59 @@ func (n *Node) handleAdminTopics(w http.ResponseWriter, r *http.Request) {
 	exp := time.Now().Add(ttl)
 
 	var requested []string
+	var mounted []string
 	seen := make(map[string]bool)
-	for _, list := range req.Settings {
-		for _, t := range list {
-			t = strings.TrimSpace(t)
-			if t == "" || seen[t] {
-				continue
-			}
-			seen[t] = true
-			requested = append(requested, t)
+	seenMounted := make(map[string]bool)
+	addMounted := func(tp string) {
+		if tp != "" && !seenMounted[tp] {
+			seenMounted[tp] = true
+			mounted = append(mounted, tp)
 		}
 	}
-	mounted := make([]string, 0, len(requested))
-	for _, t := range requested {
-		if _, ok := n.resolveTopicManager(t); ok {
-			mounted = append(mounted, t)
+
+	for key, list := range req.Settings {
+		upperKey := strings.ToUpper(strings.TrimSpace(key))
+		for _, item := range list {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			switch upperKey {
+			case "BDNS_ZONES":
+				z, ok := bdnsmod.ParseZone(strings.ToLower(item))
+				if !ok {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "BDNS_ZONES item must be 64 lower-case hex digits"})
+					return
+				}
+				tp, err := n.RegisterBdnsZone(r.Context(), z)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+				requested = append(requested, tp)
+				addMounted(tp)
+			case "BWEB_SITES":
+				s, ok := siterec.ParseSiteID(strings.ToLower(item))
+				if !ok {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "BWEB_SITES item must be 64 lower-case hex digits"})
+					return
+				}
+				tp, err := n.RegisterBwebSite(r.Context(), s)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+				requested = append(requested, tp)
+				addMounted(tp)
+			default:
+				if !seen[item] {
+					seen[item] = true
+					requested = append(requested, item)
+				}
+				if _, ok := n.resolveTopicManager(item); ok {
+					addMounted(item)
+				}
+			}
 		}
 	}
 	n.mu.Lock()
@@ -181,11 +263,11 @@ func (n *Node) handleAdminTopics(w http.ResponseWriter, r *http.Request) {
 	}
 	n.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"id":         req.ID,
-		"topics":     requested,
-		"mounted":    mounted,
-		"expiresAt":  exp.UTC().Format(time.RFC3339),
+		"ok":        true,
+		"id":        req.ID,
+		"topics":    requested,
+		"mounted":   mounted,
+		"expiresAt": exp.UTC().Format(time.RFC3339),
 	})
 }
 
@@ -291,6 +373,39 @@ func (n *Node) handleLookup(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	writeLookupAnswerJSON(w, ans)
+}
+
+type hydratedOutputWire struct {
+	Beef        []byte `json:"beef"`
+	OutputIndex uint32 `json:"outputIndex"`
+	Context     []byte `json:"context,omitempty"`
+}
+
+// writeLookupAnswerJSON serializes BRC-24 answers while preserving per-output `context` from
+// `[]module.HydratedOutput` (required by LightBSV `ls_bsecret`, `ls_borg`, `ls_bstore`, etc.).
+func writeLookupAnswerJSON(w http.ResponseWriter, ans *lookup.LookupAnswer) {
+	if ans == nil {
+		writeJSON(w, http.StatusOK, &lookup.LookupAnswer{Type: lookup.AnswerTypeOutputList})
+		return
+	}
+	if ans.Type == lookup.AnswerTypeOutputList {
+		if hydrated, ok := ans.Result.([]module.HydratedOutput); ok {
+			outs := make([]hydratedOutputWire, len(hydrated))
+			for i, h := range hydrated {
+				outs[i] = hydratedOutputWire{
+					Beef:        h.Beef,
+					OutputIndex: h.OutputIndex,
+					Context:     h.Context,
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"type":    lookup.AnswerTypeOutputList,
+				"outputs": outs,
+			})
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, ans)
 }

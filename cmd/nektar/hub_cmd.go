@@ -35,9 +35,11 @@ const hubUsage = `nektar hub — 1-command zero-Docker LightBSV Hub deployment &
   nektar hub run [flags]                run foreground Go overlay hub directly in this process
 
 Options for 'up':
-  --domain <fqdn>          Public domain (serves BRC-180 /manifest.json + bfinger handles)
-  --auto-ip                Zero-domain HTTPS host (<public-ip>.sslip.io)
-  --tunnel                 Zero-port HTTPS via Cloudflare Quick Tunnel (works behind NAT)
+  --domain <fqdn>          Public domain (serves BRC-180 /manifest.json + bfinger + bdns)
+  --bdns-zone <64-hex>     Comma-separated LightBSV bdns zone/origin IDs to carry (tm_bdns_<z>, ls_bdns)
+  --bweb-site <64-hex>     Comma-separated LightBSV bweb site IDs to carry (tm_bweb_<site>, ls_bweb)
+  --bsecret-crypts <csv>   Comma-separated LightBSV bsecret crypts (default: nektar_nektarsecr)
+  --borg-halls <csv>       Comma-separated LightBSV borg halls (default: nektar_nektarborg)
   --port <port>            Hub HTTP listen port in native mode (default: 18421)
   --docker                 Use Docker Compose stack instead of zero-Docker native binary mode
   --native                 Explicit alias for default zero-Docker native binary mode
@@ -347,6 +349,8 @@ func cmdHubRun(args []string) error {
 		EnableBorg:           true,
 		EnableBsecret:        true,
 		EnableBstore:         true,
+		EnableBdns:           true,
+		EnableBweb:           true,
 		EnableFabric:         true,
 		FabricUDPListen:      opts.fabricUDP,
 		TransportMode:        opts.transportMode,

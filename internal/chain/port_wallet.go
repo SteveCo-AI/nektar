@@ -228,6 +228,15 @@ func (p *Port) FastLane() *nwallet.FastLanePool {
 	return p.engine.FastLane()
 }
 
+// BRC100Wallet returns the BRC-100 sdkwallet.Interface (embedded engine or loopback BSV Desktop wirewallet)
+// for protocol-derived signing and encryption (bsecret, borg, bdns, bweb) without exposing raw private keys.
+func (p *Port) BRC100Wallet() sdkwallet.Interface {
+	if p == nil {
+		return nil
+	}
+	return p.wallet
+}
+
 // MarketSigner returns a unified BRC-100 MarketSigner backed by the embedded wallet's identity key
 // (or nil in client mode where raw identity signing is delegated or falls back to protected local key).
 func (p *Port) MarketSigner() *nwallet.MarketSigner {

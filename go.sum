@@ -511,6 +511,8 @@ github.com/lightwebinc/bsecret v0.7.2 h1:3MGJ2S2ZjDyHWFebeDlci0oC2GpIdIgu2pFnERV
 github.com/lightwebinc/bsecret v0.7.2/go.mod h1:Wu+mRlZugomjACOUohqPsRlPaCKkE0TUQiPwpPKTLcU=
 github.com/lightwebinc/bstore v0.40.0 h1:+Z2UlZujAUrEzfz2qJ+WdEvfBpir7m4nq9xD0ObxtM4=
 github.com/lightwebinc/bstore v0.40.0/go.mod h1:HervRredozD+83vOfCkYs4keYiCDPyjQiwF4zGoakRA=
+github.com/lightwebinc/bweb v0.10.1 h1:1QYCRJFGId8Ji5sF72biaTXVO7BzRvj4uEg8yK13KdU=
+github.com/lightwebinc/bweb v0.10.1/go.mod h1:1CUawDd/npkMujVuVYg9iEtb12MC077X4IdSi0qF7Mk=
 github.com/lightwebinc/interest-relay v0.1.0 h1:Y/s26YUkp5LkZ8JSFy0Han4dUq5f+9d8MUEq6K2E854=
 github.com/lightwebinc/interest-relay v0.1.0/go.mod h1:HjiZ+sCMyTHh97bw9IHDbD+p6fn1tXjdPUlY7jo0Ns0=
 github.com/lightwebinc/overlay-bridge v0.18.2 h1:piLcP60sk/J1l1vnoV2TSxM4I1YAxLl2GTsmgz5DsK8=

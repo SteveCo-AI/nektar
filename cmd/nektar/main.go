@@ -57,6 +57,7 @@ var cliCommands = map[string]func([]string) error{
 	"bisect":        cmdBisect,
 	"checkout":      cmdCheckout,
 	"export":        cmdExport,
+	"publish":       cmdPublish,
 	"ingest":        cmdIngest,
 	"watch":         cmdWatch,
 	"unwatch":       cmdUnwatch,
@@ -374,11 +375,17 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 	if listenPort == "" {
 		listenPort = envOr("NEKTAR_HTTP_PORT", DefaultLocalPort)
 	}
-	publicURL := strings.TrimRight(envOr("NEKTAR_PUBLIC_URL", envOr("NEKTAR_VERIFY_BASE", "http://127.0.0.1:"+listenPort)), "/")
-	publicURL = strings.TrimSuffix(publicURL, "/v1/verify")
-	verifyBase := publicURL + "/v1/verify"
-	if strings.Contains(publicURL, "127.0.0.1") || strings.Contains(publicURL, "localhost") {
-		if relay := strings.TrimRight(strings.TrimSpace(os.Getenv("NEKTAR_PUBLIC_VERIFY_RELAY")), "/"); relay != "" && strings.ToLower(relay) != "off" {
+	rawPublicURL := strings.TrimRight(strings.TrimSpace(os.Getenv("NEKTAR_PUBLIC_URL")), "/")
+	rawVerifyBase := strings.TrimSpace(os.Getenv("NEKTAR_VERIFY_BASE"))
+	verifyBase := memory.DefaultUniversalVerifyBaseURL
+	switch {
+	case rawVerifyBase != "":
+		verifyBase = rawVerifyBase
+	case rawPublicURL != "" && !strings.Contains(rawPublicURL, "127.0.0.1") && !strings.Contains(rawPublicURL, "localhost"):
+		cleanPub := strings.TrimSuffix(rawPublicURL, "/v1/verify")
+		verifyBase = cleanPub + "/verify#"
+	default:
+		if relay := strings.TrimSpace(os.Getenv("NEKTAR_PUBLIC_VERIFY_RELAY")); relay != "" && strings.ToLower(relay) != "off" {
 			verifyBase = relay
 		}
 	}

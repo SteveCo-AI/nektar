@@ -234,6 +234,10 @@ func migrateLegacyPublicChirpHashes(db *store.DB, pubChirps map[[32]byte]struct{
 	}
 }
 
+// DefaultUniversalVerifyBaseURL is the fragment-preserving LightBSV `bweb` verification portal URL.
+// Using `#` ensures `nektarr1.*` receipt tokens remain in the browser URL fragment (never leaked in server logs/Referers).
+const DefaultUniversalVerifyBaseURL = "https://verify.nektar.run/#"
+
 // New constructs a NektarMemory Service.
 func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects bstack.ObjectStore, cfg Config) (*Service, error) {
 	if db == nil || port == nil {
@@ -257,9 +261,11 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 			rules = savedRules
 		}
 	}
-	baseURL := strings.TrimRight(cfg.VerifyBaseURL, "/")
+	baseURL := strings.TrimSpace(cfg.VerifyBaseURL)
 	if baseURL == "" {
-		baseURL = "http://127.0.0.1:18420/v1/verify"
+		baseURL = DefaultUniversalVerifyBaseURL
+	} else if !strings.HasSuffix(baseURL, "#") {
+		baseURL = strings.TrimRight(baseURL, "/")
 	}
 	mid := cfg.ModelID
 	if mid.Kind == "" {

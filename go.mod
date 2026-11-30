@@ -30,6 +30,7 @@ require (
 	github.com/lightwebinc/borg v0.9.0
 	github.com/lightwebinc/bsecret v0.7.2
 	github.com/lightwebinc/bstore v0.40.0
+	github.com/lightwebinc/bweb v0.10.1
 	github.com/lightwebinc/interest-relay v0.1.0
 	github.com/lightwebinc/overlay-bridge v0.18.2
 	github.com/lightwebinc/overlay-engine v0.23.0

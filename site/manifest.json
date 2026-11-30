@@ -46,7 +46,7 @@
     "basketPermissions": [
       {
         "basket": "nektar-anchors",
-        "description": "Track live Rúnar NektarAnchor memory shard singletons"
+        "description": "Track live Rúnar NektarAnchor memory anchor singletons"
       },
       {
         "basket": "nektar-vaults",

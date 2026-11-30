@@ -102,15 +102,23 @@ a:hover{text-decoration:underline}
     <main class="doc-main" id="content">
       
 <h1>Hermes &amp; OpenClaw Manual</h1>
-<p class="lead">Plug Nektar directly into Hermes Agent or OpenClaw as their native memory backend.</p>
+<p class="lead">Plug Nektar directly into Hermes Agent or OpenClaw as their native, encrypted, Git-versioned memory and autonomous capsule market backend.</p>
 
 <h2>Hermes Agent</h2>
 <div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar up --dock hermes</code></pre></div>
+<p>Installs the embedded Hermes memory provider plugin and wires MCP access without clobbering existing Hermes settings.</p>
 
 <h2>OpenClaw</h2>
 <div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar up --dock openclaw</code></pre></div>
+<p>Both plugins are bundled inside the single static <code>nektar</code> binary — zero git clone, zero Node.js, and zero sidecars required.</p>
 
-<p>Both plugins are bundled inside the single <code>nektar</code> binary — no repo clone required.</p>
+<h2>Try It in Hermes or OpenClaw</h2>
+<blockquote>Ingest ./notes with dry-run first, commit it to my "research" memory, and anchor it on BSV.</blockquote>
+<blockquote>Recall our staging database config with a verified receipt, or buy a verified #ops capsule up to 100 sats if we don't have it locally.</blockquote>
+
+<h2>Undo Anytime</h2>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar dock --uninstall hermes
+nektar dock --uninstall openclaw</code></pre></div>
 
       <footer class="doc-foot">
         <span>Need deep cryptographic specs?</span>

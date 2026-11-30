@@ -101,15 +101,25 @@ a:hover{text-decoration:underline}
 </aside>
     <main class="doc-main" id="content">
       
-<h1>Codex CLI Manual</h1>
-<p class="lead">Connect OpenAI Codex CLI to your local Nektar brain and share memory with Claude and Cursor.</p>
+<h1>Codex CLI &amp; OpenAI SDK Manual</h1>
+<p class="lead">Connect OpenAI Codex CLI or any OpenAI SDK / Responses app to your local Nektar brain and share verified memory with Claude, Cursor, Antigravity, and Hermes.</p>
 
-<h2>Step 1 — Dock Codex</h2>
+<h2>Step 1 — Dock Codex CLI (MCP)</h2>
 <div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar up --dock codex</code></pre></div>
-<p>Safely appends <code>[mcp_servers.nektar]</code> to <code>~/.codex/config.toml</code>.</p>
+<p>Safely appends <code>[mcp_servers.nektar]</code> to <code>~/.codex/config.toml</code> without touching sibling servers, exposing all 26 Agent MCP tools (<code>recall</code>, <code>groundedAnswer</code>, <code>memory</code>, <code>ingest</code>, <code>buyCapsule</code>, <code>sellCapsule</code>, <code>watchWorkspace</code>, …).</p>
+
+<h2>Option B — OpenAI SDK / Responses / L0 Transparent Proxy</h2>
+<p>Using the OpenAI SDK or any OpenAI-compatible client directly? Generate ready-to-source proxy &amp; MCP config in one command:</p>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar dock openai
+source ~/.nektar/openai.env   # sets OPENAI_BASE_URL=http://127.0.0.1:18420/v1/proxy/openai/v1</code></pre></div>
+<p>Also writes <code>~/.nektar/openai-mcp.json</code> for Responses API MCP server integration.</p>
 
 <h2>Step 2 — Start Codex &amp; Test</h2>
-<blockquote>Recall what we saved earlier, or remember that deploy runs on Fridays.</blockquote>
+<blockquote>Recall what we saved earlier with a verified receipt, or commit that production deploys run on Fridays and anchor it.</blockquote>
+<blockquote>Buy a verified #ops capsule on SQLite WAL tuning up to 100 sats using buyCapsule.</blockquote>
+
+<h2>Undo Anytime</h2>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar dock --uninstall codex</code></pre></div>
 
       <footer class="doc-foot">
         <span>Need deep cryptographic specs?</span>

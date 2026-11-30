@@ -101,20 +101,30 @@ a:hover{text-decoration:underline}
 </aside>
     <main class="doc-main" id="content">
       
-<h1>Cursor, VS Code &amp; Desktop AI Manual</h1>
-<p class="lead">Share one persistent brain across Cursor, VS Code, Windsurf, Zed, Cline, and Claude Desktop.</p>
+<h1>Cursor, VS Code, Antigravity &amp; IDE Manual</h1>
+<p class="lead">Share one encrypted, Git-versioned brain across Cursor, VS Code, Antigravity, Windsurf, Zed, Cline, Continue, OpenCode, Gemini CLI, Goose, and Claude Desktop.</p>
 
 <h2>Step 1 — Auto-Dock Your Editors</h2>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar up --dock cursor,vscode,claude-desktop</code></pre></div>
-<p>Or open <strong>Agents → + Dock Agent</strong> inside the dashboard (<code>nektar open</code>) for 1-click docking.</p>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># Auto-detect and dock every installed editor &amp; CLI safely
+nektar up
 
-<h2>Step 2 — Restart Your Editor</h2>
-<p>Reload Cursor / VS Code. All editors now share the exact same local memory.</p>
+# Or target specific editors explicitly (non-clobbering)
+nektar up --dock cursor,vscode,antigravity,windsurf,zed,cline</code></pre></div>
+<p>Or open <strong>Agents → + Dock Agent</strong> inside the dashboard (<code>nektar open</code>) for 1-click docking. Run <code>nektar dock --dry</code> anytime to preview config edits before writing.</p>
+
+<h2>Step 2 — Restart Your Editor &amp; Watch Your Codebase</h2>
+<p>Reload your IDE so it picks up the Nektar MCP tools. For live AST symbol drift detection inside your repo:</p>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar watch .          # pure-Go Tree-sitter indexes symbols into a private repo-* Memory</code></pre></div>
+<p>Then ask your IDE agent to pin architectural decisions to symbols with <code>pinMemoryToSymbol</code>, ingest local docs with <code>ingest</code>, or recall past decisions at <code>atCommit: "anchor/0"</code>.</p>
 
 <h2>Using Any Other OpenAI / Anthropic App?</h2>
-<p>Point your app's base URL at Nektar's local proxy — zero code changes:</p>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>export OPENAI_BASE_URL="http://127.0.0.1:18420/v1/proxy/openai/v1"
+<p>Point your app's base URL at Nektar's local L0 transparent memory proxy — zero code changes:</p>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar dock openai
+export OPENAI_BASE_URL="http://127.0.0.1:18420/v1/proxy/openai/v1"
 export ANTHROPIC_BASE_URL="http://127.0.0.1:18420/v1/proxy/anthropic"</code></pre></div>
+
+<h2>Undo Anytime</h2>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar dock --uninstall cursor</code></pre></div>
 
       <footer class="doc-foot">
         <span>Need deep cryptographic specs?</span>

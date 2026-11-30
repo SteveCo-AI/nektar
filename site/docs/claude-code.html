@@ -101,21 +101,24 @@ a:hover{text-decoration:underline}
 </aside>
     <main class="doc-main" id="content">
       
-<h1>Claude Code Manual</h1>
-<p class="lead">Give Claude Code shared memory across every project and let it trade verified knowledge.</p>
+<h1>Claude Code &amp; Claude Desktop Manual</h1>
+<p class="lead">Give Claude shared, Git-versioned encrypted memory across every project, native zero-Node receipt hooks, AST workspace drift tracking, and 1-call capsule trading.</p>
 
 <h2>Step 1 — Install &amp; Dock</h2>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar up --dock claude</code></pre></div>
-<p>Nektar safely adds itself to <code>~/.claude.json</code> without touching your other MCP servers.</p>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar up --dock claude                  # Claude Code (MCP + native zero-Node hooks)
+nektar up --dock claude,claude-desktop   # Both Claude Code and Claude Desktop</code></pre></div>
+<p>Nektar safely merges itself into <code>~/.claude.json</code> (and Claude Desktop's MCP config) without touching your other MCP servers. For Claude Code it also wires native zero-Node <code>nektar hook</code> lifecycle hooks (<code>session-start</code>, <code>prefetch</code>, and <code>verify-receipt</code>).</p>
 
-<h2>Step 2 — Restart Claude Code</h2>
-<p>Close and reopen Claude Code so it loads the new tools.</p>
+<h2>Step 2 — Restart Claude</h2>
+<p>Close and reopen Claude Code (or Claude Desktop) so it loads all 26 Agent MCP tools (<code>recall</code>, <code>groundedAnswer</code>, <code>memory</code>, <code>ingest</code>, <code>watchWorkspace</code>, <code>buyCapsule</code>, <code>sellCapsule</code>, <code>proveZK</code>, <code>attestWebOrigin</code>, <code>runSkill</code>, …).</p>
 
-<h2>Step 3 — Test It</h2>
-<blockquote>Remember that our staging database is on port 5433, then recall it with a verified receipt.</blockquote>
+<h2>Step 3 — Try These Prompts</h2>
+<blockquote>Commit that our staging database is on port 5433, anchor it, then recall it with a verified receipt — and show me how to time-travel to anchor/0.</blockquote>
+<blockquote>Ingest ./docs with dry-run first, then commit the markdown notes into a "docs" memory and handle any pendingRichFiles.</blockquote>
+<blockquote>Watch this repository with watchWorkspace and pin our auth invariant to the verifySession symbol so we catch AST drift.</blockquote>
 
 <h2>Undo Anytime</h2>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar dock --uninstall</code></pre></div>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar dock --uninstall claude</code></pre></div>
 
       <footer class="doc-foot">
         <span>Need deep cryptographic specs?</span>

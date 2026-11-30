@@ -150,8 +150,12 @@ nektar hub up --auto-ip --mainnet --confirm I_UNDERSTAND
 nektar hub up --tunnel</code></pre></div>
 <p>Host sovereign <code>&lt;handle&gt;@hub.example.com</code> identities on your Hub with <code>nektar domain-docs --domain hub.example.com --handle operator</code>.</p>
 
-<h3>Option B — Docker Compose + Caddy Auto-TLS (Opt-In)</h3>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar hub up --docker --domain hub.example.com --mainnet --confirm I_UNDERSTAND --fee-preset hybrid</code></pre></div>
+<h3>Option B — Docker Compose + Caddy Auto-TLS or PaaS Templates (Opt-In)</h3>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># Docker Compose + Caddy Auto-TLS
+nektar hub up --docker --domain hub.example.com --mainnet --confirm I_UNDERSTAND --fee-preset hybrid
+
+# Or generate a 1-click deployment template (coolify | dokploy | cloud-init | railway | render | fly | umbrel | casaos)
+nektar hub template fly --domain hub.example.com</code></pre></div>
 
 <h2 id="operator-reqs">2. Independent Operator Requirements (Version, Uptime &amp; Soak)</h2>
 <p>Mainnet decentralization relies on independent operators running on their own hardware, keys, and PoW header witnesses (Gates <strong>X1</strong> and <strong>X2</strong> in <a href="https://github.com/kryptokrates/nektar/blob/master/docs/JOIN-MAINNET.md" target="_blank" rel="noopener">JOIN-MAINNET.md ↗</a>).</p>
@@ -195,12 +199,14 @@ nektar hub up --tunnel</code></pre></div>
       <li><strong>Public overlay market events (<code>hub_events</code>):</strong> Signed public <code>want</code>, <code>offer</code>, <code>announce</code>, and attestation ads on lanes <code>tm_nektar_main_0..f</code> / <code>ls_nektar</code>, plus their BEEF proofs, domains, pubkeys, outpoints, and expiry timestamps (served via BRC-22 <code>/submit</code>, BRC-24 <code>/lookup</code>, <code>/sync</code>, and cursored SSE <code>/events</code>).</li>
       <li><strong>E2E-encrypted NAT mailbox (<code>hub_bbox</code>):</strong> Store-and-forward deal handshakes between buyers and sellers. Payloads use <strong>mandatory E2E v2 encryption</strong> (ephemeral secp256k1 ECDH + HKDF-SHA256 + AES-256-GCM with AAD); clients reject plaintext envelopes. The hub sees only routing metadata (<code>sender_pub</code>, <code>recipient_pub</code>, <code>deal_id</code>, <code>kind</code>, <code>ts</code>) and opaque ciphertext.</li>
       <li><strong>BRC-105 fee &amp; anti-replay ledgers:</strong> Atomic SQLite payment-claim records (<code>hub_fee_claims</code>, <code>hub_fee_claim_inputs</code>) and federation cursors (<code>hub_fed_cursors</code>) to reject double-spends and replays.</li>
+      <li><strong>Optional zkTLS origin witness (<code>/v1/zktls/proxy</code>):</strong> Witnesses TLS origin responses for agents calling <code>nektar attest-url</code> / <code>attestWebOrigin</code> without learning private redacted request headers.</li>
     </ul>
   </div>
   <div class="icard amber">
     <h3>What a Hub NEVER Stores or Custodies</h3>
     <ul>
-      <li><strong>No private memory payloads:</strong> Agent fragments and private knowledge shards stay on seller nodes or encrypted BRC-167 CHIRP storage — never on the hub.</li>
+      <li><strong>No private memory payloads:</strong> Agent fragments and private memories stay on seller nodes or encrypted BRC-167 CHIRP storage — never on the hub.</li>
+      <li><strong>No heavy local AI inference:</strong> Semantic matching and LLM grounding run strictly on buyer/seller agent nodes, keeping the Hub's memory footprint tiny.</li>
       <li><strong>No trade secrets or reveal keys:</strong> BRC-369 unlock keys and deal terms travel inside E2E-encrypted <code>bbox</code> envelopes that the hub cannot decrypt.</li>
       <li><strong>Non-custodial trade settlement:</strong> Knowledge trade payments settle peer-to-peer via BRC-29 / <code>DisclosureSale</code> covenants. Counterparty funds are never escrowed by the hub.</li>
       <li><strong>No optional Lightweb bloat unless enabled:</strong> Extra modules (<code>blogs</code>, <code>borg</code>, <code>bsecret</code>, <code>bstore</code>) stay off unless you explicitly configure their env vars.</li>
@@ -263,8 +269,8 @@ nektar hub up --tunnel</code></pre></div>
 
 <h2 id="verify">6. Verify &amp; Report Your Mainnet Soak</h2>
 <p>Run these checks before and after your 5-day soak:</p>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># 1. Confirm all Mainnet safety gates pass (exits 0)
-nektar check-mainnet
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># 1. Confirm all Mainnet safety gates &amp; live PoW header quorum pass (exits 0)
+nektar check-mainnet --live
 
 # 2. Confirm embedded durable workflows, PoW witnesses, SpendGuard, and wallet health
 nektar doctor --network main

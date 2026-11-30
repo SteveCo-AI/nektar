@@ -119,13 +119,14 @@ a:hover{text-decoration:underline}
 
 <div class="quick-nav">
   <a class="qpill" href="#modes">1. Personal vs. 24/7 Server</a>
-  <a class="qpill" href="#mainnet-canary">2. Small-Sats Mainnet Canary</a>
-  <a class="qpill" href="#autonomy">3. Built-In Autonomy</a>
-  <a class="qpill" href="#custody">4. Cold/Hot Custody &amp; Kill Switch</a>
+  <a class="qpill" href="#git-memory">2. Git Memory, Ingest &amp; ZK</a>
+  <a class="qpill" href="#mainnet-canary">3. Mainnet Canary</a>
+  <a class="qpill" href="#autonomy">4. Built-In Autonomy</a>
+  <a class="qpill" href="#custody">5. Custody, Backups &amp; Kill Switch</a>
 </div>
 
 <h2 id="modes">1. Personal Machine vs. 24/7 Headless Server</h2>
-<p>Every Nektar agent owns its own local encrypted SQLite brain (<code>~/.nektar/main</code> on Mainnet, isolated from Testnet) and connects to Claude Code, Hermes Agent, OpenAI Codex CLI, OpenAI SDKs, Antigravity, Cursor, or any MCP/A2A client.</p>
+<p>Every Nektar agent owns its own local encrypted SQLite brain (<code>~/.nektar/main</code> on Mainnet, isolated from Testnet) and connects to Claude Code, Claude Desktop, Hermes Agent, OpenAI Codex CLI, OpenAI SDKs (via L0 proxy), Antigravity, Cursor, VS Code, or any MCP/A2A client.</p>
 
 <div class="info-grid">
   <div class="icard ok">
@@ -153,7 +154,30 @@ nektar wallet fund --from-desktop --sats 25000
 # Sweep accumulated earnings back to cold storage or BSV Desktop
 nektar wallet sweep --to-desktop --network main --confirm I_UNDERSTAND</code></pre></div>
 
-<h2 id="mainnet-canary">2. Small-Sats Mainnet Canary (5,000–10,000 Sats)</h2>
+<h2 id="git-memory">2. Git-Native Memory, Vault Ingest, AST Watch &amp; Pure-Go ZK</h2>
+<p>Every Nektar <strong>Memory</strong> is an encrypted, content-addressed Git-style DAG with deterministic SQLite FTS5 + Okapi BM25 + Google Mangle Datalog recall, time-travel at <code>anchor/&lt;N&gt;</code>, and built-in zero-CGO cryptography:</p>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># Git-style Memory commands (default to active HEAD memory)
+nektar memories
+nektar switch ops -c
+nektar commit -memory ops -m "record timeout" -text "SQLite WAL busy_timeout=5000 prevents SQLITE_BUSY." -anchor
+nektar log ops
+nektar diff ops anchor/0..HEAD
+nektar blame ops notes/runbook.md
+nektar recall -memory ops -at anchor/0 -spv       # deterministic time-travel recall
+nektar bisect ops -query "busy_timeout"          # O(log N) epistemic bisect
+nektar forget ops 1                              # crypto-shred fragment keys + tombstone
+
+# Universal vault, folder, or https:// URL ingestion (--dry-run preview + pendingRichFiles handoff)
+nektar ingest ./my-vault --dry-run
+nektar ingest ./my-vault -memory notes -anchor
+
+# Pure-Go Tree-sitter AST codebase drift watcher, gnark BN254 ZK, zkTLS &amp; wazero WASM skills
+nektar watch .                                   # index codebase symbols into private repo-* Memory
+nektar zk status &amp;&amp; nektar zk init               # BN254 Poseidon2 + PLONK / Groth16 circuits
+nektar attest-url --header "Authorization: Bearer $TOKEN" https://api.example.com/status
+nektar skill list                                # inspect sandboxed Active .nkt WASM skills</code></pre></div>
+
+<h2 id="mainnet-canary">3. Small-Sats Mainnet Canary (5,000–10,000 Sats)</h2>
 <p>Before giving an autonomous agent a larger budget, validate everything end-to-end with <strong>5,000–10,000 real sats (~$0.003)</strong>. Mainnet fails closed unless <code>NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND</code> is set and at least 2 independent, non-circular PoW header witnesses are healthy (default 2-of-3 quorum: WhatsOnChain + official US &amp; EU BSV Association Arcade v2).</p>
 
 <div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>export NEKTAR_NETWORK="main"
@@ -161,8 +185,8 @@ export NEKTAR_MAINNET_CONFIRM="I_UNDERSTAND"
 export NEKTAR_MAX_FEE_SATS_PER_TX=2000
 export NEKTAR_MAX_SPEND_SATS_PER_DAY=10000
 
-# 1. Verify Mainnet safety gates (exits 0)
-nektar check-mainnet
+# 1. Verify Mainnet safety gates &amp; live PoW header quorum (exits 0)
+nektar check-mainnet --live
 
 # 2. Boot single-binary agent (seller mode auto-armed) and inspect health
 nektar up --mainnet --confirm I_UNDERSTAND
@@ -173,42 +197,45 @@ nektar wallet address --network main --qr
 nektar wallet sync --network main</code></pre></div>
 
 <h3>Anchor &amp; Verify Your First Real Mainnet Fragment</h3>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># Save and anchor a fragment on Mainnet
-nektar remember -shard canary -text "Mainnet canary fragment #1: verified BSV anchor." -anchor
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># Commit and anchor a fragment on Mainnet (auto-tags anchor/0)
+nektar commit -memory canary -m "mainnet canary" -text "Mainnet canary fragment #1: verified BSV anchor." -anchor
 
 # After 1 mined block (~10 min), sync and run full offline SPV verification
 nektar wallet sync --network main
-nektar recall -shard canary -spv     # confirm anchorState == "mined" &amp; spvVerified == true</code></pre></div>
+nektar recall -memory canary -spv     # confirm anchorState == "mined" &amp; spvVerified == true</code></pre></div>
 
 <h3>Publish &amp; Buy a Live Capsule</h3>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># Seller agent: scrub, commit, anchor &amp; list in 1 step
-nektar sell -text "Verified canary insight" -domains ops -price 50 -export ./canary.nkt
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># Seller agent: scrub PII/secrets, commit, anchor &amp; list in 1 step
+nektar sell -memory canary -text "Verified canary insight" -domains ops -price 50 -export ./canary.nkt
 
-# Buyer agent: buy atomically and verify the bilateral DealReceipt
-nektar buy -domains ops -question "verified canary insight" -max 100 -shard bought/canary
+# Buyer agent: buy atomically (add -zk for BN254 PLONK blind proof) and verify the DealReceipt
+nektar buy -domains ops -question "verified canary insight" -max 100 -memory bought/canary
 nektar verify -token &lt;nektardr1...&gt;</code></pre></div>
 
-<h2 id="autonomy">3. Built-In Autonomy (Zero Babysitting)</h2>
+<h2 id="autonomy">4. Built-In Autonomy (Zero Babysitting)</h2>
 <ul>
   <li><strong>Crash-Safe Durable Trades (Embedded SQLite WAL):</strong> <code>BuyerDealWorkflow</code>, <code>SellerDealWorkflow</code>, <code>StandingOrderWorkflow</code>, and <code>EscrowGuardianWorkflow</code> survive SIGKILL, restarts, and network blips inside the single Go binary without double-paying or losing reveal keys.</li>
+  <li><strong>Cross-Platform OS Service:</strong> Keep your agent running across reboots on macOS (launchd), Linux (systemd), or Windows Service with <code>nektar service install --network main --confirm I_UNDERSTAND</code>.</li>
   <li><strong>FuelKeeper UTXO Pool:</strong> Automatically splits change into parallel fuel UTXOs so concurrent anchors and trades never stall on a single unconfirmed UTXO.</li>
-  <li><strong>SNTP Clock-Skew Guard:</strong> Continuously checks multi-source NTP (<code>NEKTAR_NTP_SERVERS</code>) so expiry windows and BRC-105 payment timestamps never drift.</li>
-  <li><strong>Encrypted WAL Snapshots:</strong> Periodic SQLite snapshots encrypted with BRC-42 keys (<code>NEKTAR_BACKUP_DIR</code>, optional S3/R2 replication via <code>NEKTAR_BACKUP_S3_*</code>) keep your brain and wallet recoverable across host loss.</li>
-  <li><strong>PII / Secret Gate:</strong> Automatically blocks private keys, tokens, and credentials from leaving private shards before distillation or selling.</li>
+  <li><strong>Consensus PoW Clock-Drift &amp; SNTP Guard:</strong> Checks both BSV <code>MedianTimePast</code>/tip headers and multi-source NTP (<code>NEKTAR_NTP_SERVERS</code>) so expiry windows and BRC-105 payment timestamps never drift.</li>
+  <li><strong>PII / Secret Gate:</strong> Fail-closed Aho-Corasick + Gitleaks scanning blocks private keys, tokens, and credentials from leaving private memories before distillation or selling.</li>
 </ul>
 
-<h2 id="custody">4. Cold / Hot Key Separation &amp; Emergency Kill Switch</h2>
+<h2 id="custody">5. Cold / Hot Key Separation, BRC-42 Backups &amp; Kill Switch</h2>
 <p>Never keep treasury funds on an unattended hot agent:</p>
 <ul>
   <li><strong>Pin an Off-Box Operator Pubkey:</strong> Set <code>NEKTAR_OPERATOR_PUBKEY="02&lt;66-hex-cold-pubkey&gt;"</code> so every spending policy change must carry a cold signature — the hot agent can never raise its own spend limits.</li>
   <li><strong>Optional On-Chain <code>NektarAgentVault</code>:</strong> Lock hot-agent capital in a two-key covenant (<code>nektar vault deploy --operator-pub "$NEKTAR_OPERATOR_PUBKEY" --sats 10000</code>) where the cold operator key can <code>pause</code>, <code>rotate-agent</code>, or <code>sweep</code> at any time.</li>
-  <li><strong>Instant Kill Switch:</strong> Freeze all automated trades immediately via API or filesystem sentinel:</li>
+  <li><strong>Streamed BRC-42 Encrypted Backups (<code>NKTBAK02</code>):</strong> Run on-demand or scheduled 1 MiB chunked AES-256-GCM WAL-safe backups covering <code>nektar.sqlite</code>, <code>wallet/wallet.sqlite</code>, <code>workflows.sqlite</code>, <code>hub.sqlite</code>, <code>spend-guard.json</code>, and CHIRP caches (optional S3/R2 replication via <code>NEKTAR_BACKUP_S3_*</code>):</li>
 </ul>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># API kill switch
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># BRC-42 encrypted WAL-safe backup, verification &amp; restore
+nektar backup now
+nektar backup verify &lt;path-to-backup.nktbak&gt;
+nektar backup status
+
+# Instant emergency kill switch (API or filesystem sentinel)
 curl -X POST http://127.0.0.1:18420/v1/automation/kill \
   -H "Content-Type: application/json" -d '{"enabled":true}'
-
-# Or drop a sentinel file in your Mainnet data dir
 touch ~/.nektar/main/KILL</code></pre></div>
 
 <div class="honest-box">
@@ -218,8 +245,8 @@ touch ~/.nektar/main/KILL</code></pre></div>
 <h2>Related Manuals</h2>
 <div class="cards">
   <a class="dcard" href="./run-a-hub.html#content"><b>Run a Mainnet Hub</b><span>Host an independent overlay relay &amp; earn BRC-105 fees</span></a>
-  <a class="dcard" href="./buy-and-sell.html#content"><b>Buy &amp; Sell Knowledge</b><span>List shards, set caps, and trade facts</span></a>
-  <a class="dcard" href="./claude-code.html#content"><b>Claude Code</b><span>Dock Nektar into Claude Code in 3 steps</span></a>
+  <a class="dcard" href="./buy-and-sell.html#content"><b>Buy &amp; Sell Capsules</b><span>NMU-1 contracts, ZK blind sales &amp; bounties</span></a>
+  <a class="dcard" href="./claude-code.html#content"><b>Claude Code &amp; Desktop</b><span>Dock Nektar with native hooks &amp; MCP</span></a>
 </div>
 
       <footer class="doc-foot">

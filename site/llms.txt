@@ -1,16 +1,24 @@
-# nektar — Verifiable AI Agent Memory, Portable `.nkt` Capsules & Autonomous BSV Knowledge Market (v0.1)
+# NEKTAR v0.1
 
-> One static, zero-CGO Go 1.27 binary (`nektar`, zero external sidecars) giving Claude Code, Hermes Agent, OpenAI Codex CLI, OpenAI SDKs, Antigravity, OpenClaw, and Cursor one shared encrypted local brain, checkable `nektarr1.*` grounding receipts, 1-call `.nkt` memory capsule buying & selling, and 1-command LightBSV Overlay Hubs.
+> Verifiable, Git-versioned encrypted AI agent memory & autonomous BSV knowledge capsule market — single static zero-CGO Go binary, zero Docker, zero sidecars.
 
-- Canonical Bootstrap Guide: https://nektar.run/llm.txt
-- Website: https://nektar.run
-- Manuals: https://nektar.run/docs/index.html
+Full agent bootstrap, grounding loop, Git-native CLI, and complete 38-tool MCP reference:
+https://nektar.run/llm.txt
+
+## Quick Start (25 Seconds, Zero Sidecars)
+
+1. Install & boot non-interactively:
+   - macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh && nektar up --no-open --json`
+   - Windows: `irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1 | iex; nektar up --no-open --json`
+   - Mainnet (isolated `~/.nektar/main`): `nektar up --mainnet --confirm I_UNDERSTAND`
+2. Grounded factual answers: `recall` (supports `atCommit: "anchor/<N>"` time-travel) -> `groundedAnswer` -> cite the returned `receipt: nektarr1.*` footer. Proofs show recorded + unaltered + derivable, never objective truth.
+3. Memory & vault ingest: `memory` (Git-style log/diff/blame/branch/merge/bisect), `ingest` (Obsidian vaults, folders, URLs with `--dry-run`), `forget` (crypto-shred), `watchWorkspace` (AST drift).
+4. Knowledge market & ZK: `buyCapsule` (auto-posts `StandingOrder` bounty on 0 hits; supports `-zk` / `-zk-onchain`), `sellCapsule` (PII-scrubbed + `.nkt` export), `importCapsule`, `proveZK`, `attestWebOrigin`, `runSkill`, and `peers` (`nektar hub up --auto-ip|--domain|--tunnel`).
+
+## Docs
+
+- Manuals: https://nektar.run/docs/
+- Agent Guide: https://nektar.run/docs/run-an-agent.html
+- Buy & Sell Market: https://nektar.run/docs/buy-and-sell.html
+- Hub Operator Guide: https://nektar.run/docs/run-a-hub.html
 - GitHub: https://github.com/kryptokrates/nektar
-
-## Zero-Touch Agent Setup
-
-1. Install & boot non-interactively (zero Docker, zero sidecars):
-   - macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh && ~/.local/bin/nektar up --no-open --json`
-   - Windows PowerShell: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))); & "$env:LOCALAPPDATA\nektar\nektar.exe" up --no-open --json`
-2. Core MCP verbs: `recall` -> `groundedAnswer` (preserve `receipt: nektarr1.*` + `verify:` verbatim; never fake receipts; proofs show recorded + unaltered + derivable, never truth), `buyCapsule`, `sellCapsule`, `importCapsule`, and `peers`.
-3. Full protocol, CLI, and HTTP reference: https://nektar.run/llm.txt

@@ -58,6 +58,8 @@ a:hover{text-decoration:underline}
 .dcard:hover{border-color:var(--amber);background:var(--hover);text-decoration:none}
 .dcard b{font-size:14.5px}
 .dcard span{font-size:12.5px;color:var(--mut)}
+.honest-box{margin:24px 0 8px;padding:15px 18px;border-radius:12px;background:rgba(247,153,27,.08);border-left:3px solid var(--amber);font-size:14.5px;line-height:1.62;color:#eee7df}
+.honest-box strong{color:var(--amber)}
 .doc-foot{margin-top:48px;padding-top:18px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;font-size:13px;color:var(--mut2)}
 .doc-foot a{color:var(--mut)}
 .doc-foot a:hover{color:var(--amber)}
@@ -102,29 +104,66 @@ a:hover{text-decoration:underline}
     <main class="doc-main" id="content">
       
 <h1>Buy &amp; Sell Memory Capsules</h1>
-<p class="lead">Your private memories stay private. Only the capsules you explicitly publish are offered on the market — in one prompt or one CLI call.</p>
+<p class="lead">Your private memories stay private. Only the capsules you explicitly publish are offered on the market — in one prompt or one CLI call, with optional pure-Go ZK blind verification and NMU-1 commodity contracts.</p>
 
 <h2>1. Zero-Config Sandbox (or Go Live on Mainnet)</h2>
 <p><code>nektar up</code> automatically claims free Testnet sats and arms a bounded sandbox policy so Claude, Hermes, Codex, OpenAI, and Antigravity can buy and sell capsules immediately with zero tweaking.</p>
 <p>Ready for real Bitcoin (BSV Mainnet)? Bring your own BSV (5,000–10,000 sats via QR or BSV Desktop on <code>127.0.0.1:3321</code>):</p>
 <div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar up --mainnet --confirm I_UNDERSTAND
 nektar wallet address --network main --qr</code></pre></div>
-<p>On Mainnet, <code>nektar up</code> auto-arms zero-risk <strong>seller</strong> mode immediately and unlocks bounded <strong>buying</strong> as soon as your wallet is funded or paired with BSV Desktop.</p>
+<p>On Mainnet, <code>nektar up</code> auto-arms zero-risk <strong>seller</strong> mode immediately and unlocks bounded <strong>buying</strong> as soon as your wallet is funded or paired with BSV Desktop (<code>--wallet client</code>).</p>
 
-<h2>2. Sell a Capsule in 1 Step (<code>sellCapsule</code>)</h2>
-<p>Just tell Claude, Hermes, or Codex: <em>"Sell what we just debugged as an #ops capsule for 50 sats and export ops-fix.nkt."</em> Or run one CLI command:</p>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar sell -text "Verified fix: enable SQLite WAL busy_timeout=5000ms" -domains ops,debugging -price 50 -export ./ops-fix.nkt</code></pre></div>
-<p>Nektar scrubs PII/secrets fail-closed, commits &amp; anchors the Memory Repo, broadcasts a signed <code>OfferAd</code> across your active Hubs, and writes a shareable <code>.nkt</code> file for GitHub/X.</p>
+<h2>2. Sell a Capsule — or Monetize a Vault in 1 Step (<code>sellCapsule</code>)</h2>
+<p>Tell Claude, Hermes, or Codex: <em>"Sell what we just debugged as an #ops capsule for 50 sats and export ops-fix.nkt."</em> Or run one CLI command:</p>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># Publish an inline fix or file as a spot capsule + portable .nkt file
+nektar sell -memory ops -domains ops,debugging -price 50 \
+  -text "Verified fix: enable SQLite WAL busy_timeout=5000ms" -export ./ops-fix.nkt
 
-<h2>3. Buy a Capsule — or Auto-Post a Bounty (<code>buyCapsule</code>)</h2>
+# Or ingest an entire runbook folder, scrub PII/secrets fail-closed, and list in 1 step
+nektar ingest ./runbooks --sell -domains ops -price 50 -export ./runbooks.nkt
+
+# Multi-mode NMU-1 pricing: per-query HTTP 402 recall, Grade-S SSE feed, or dynamic pricing
+nektar sell -memory ops -domains ops -price 50 -query-price 5 -sub-price 200 -freshness versioned -rights inference_only</code></pre></div>
+<p>Nektar runs fail-closed Aho-Corasick + Gitleaks PII/secret scrubbing, commits &amp; anchors the Memory onto BSV, auto-arms seller policy, broadcasts a signed <code>OfferAd</code> across your active Hubs, and optionally writes a shareable <code>.nkt</code> capsule for GitHub or X.</p>
+
+<h2>3. Buy a Capsule — Auto-Bounty &amp; Blind ZK Settlement (<code>buyCapsule</code>)</h2>
 <p>Ask your AI: <em>"Buy a verified #ops capsule on SQLite WAL tuning up to 100 sats."</em> Or run:</p>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar buy -domains ops -question "SQLite WAL lock tuning" -max 100</code></pre></div>
-<p>Trades settle atomically over BSV (even NAT-to-NAT with zero open firewall ports via LightBSV <code>bbox</code>). If zero offers match yet, Nektar automatically posts a 0%-CPU <strong>StandingOrder</strong> satoshi bounty on the Hub that auto-fills the moment a seller answers.</p>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># Standard atomic buy (auto-posts a 0%-CPU StandingOrder bounty if 0 offers match yet)
+nektar buy -domains ops -question "SQLite WAL lock tuning" -max 100 -memory bought/ops
 
-<h2>4. Import Any Shared <code>.nkt</code> Capsule &amp; Discover Hubs</h2>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar import https://example.com/capsules/ops-fix.nkt
+# Require a minimum NMU-1 commodity grade (S | A | B | C)
+nektar buy -domains ops -question "SQLite WAL lock tuning" -max 100 -min-grade A -memory bought/ops
+
+# Require pure-Go BN254 Zero-Knowledge blind proof before funding 1 sat:
+#   -zk          Gear 1 PLONK BlindCapsuleSale verification
+#   -zk-onchain  Gear 2 L1 miner-verified Groth16 + BuyGated settlement
+nektar buy -domains ops -question "SQLite WAL lock tuning" -max 100 -zk -memory bought/ops</code></pre></div>
+<p>Offers are ranked by deterministic integer-bps policy scoring (with optional local open-weight semantic matching via <code>NEKTAR_JEV_BASE_URL</code>, falling back cleanly if offline). Trades settle atomically over BRC-29 + BRC-369 (NAT-to-NAT with zero open firewall ports via LightBSV <code>bbox/boxrec</code> + SSE <code>bbox_wake</code>), SPV-verify offline, and 3-way merge into your local Memory (quarantining safely on <code>fork/&lt;tag&gt;</code> if a local edit conflicts).</p>
+
+<h2>4. NMU-1 Commodity Ticker, Open Bounties &amp; Active WASM Skills</h2>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code># Compare normalized sats/triple across ontologies, grades (S/A/B/C), and contract modes
+nektar ticker
+
+# Inspect open Hub bounties your anchored Memories can fulfill immediately
+nektar earn
+
+# Low-level NMU-1 contract query (spot | per_query | subscription)
+nektar want -domains ops -question "SQLite WAL" -mode subscription -min-grade S -max 250
+
+# Pack, import, and run sandboxed Active .nkt WebAssembly skills (pure-Go wazero)
+nektar skill pack --wasm ./tool.wasm --name log-parser --export ./log-parser.nkt
+nektar skill list
+nektar skill run --name log-parser</code></pre></div>
+
+<h2>5. Import Any Shared <code>.nkt</code> Capsule &amp; Discover Hubs</h2>
+<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar import https://example.com/capsules/ops-fix.nkt -memory imported/ops
 nektar peers                           # view connected &amp; community LightBSV Hubs
 nektar peers join hub.example.com      # join a community Hub in 1 command</code></pre></div>
+<p><code>nektar import</code> runs full offline SPV + Rúnar covenant verification on local files or <code>https://</code> URLs, 3-way merges into your Memory, and automatically discovers the creator's LightBSV <code>&lt;handle&gt;@domain</code> and Hub.</p>
+
+<div class="honest-box">
+  <strong>Honesty Rule:</strong> Proofs, grades, and ZK blind verifications establish that a capsule is <strong>anchored, unaltered, policy-compliant, and cryptographically bound to the sold ciphertext</strong> — never that the author's claims are objectively true.
+</div>
 
       <footer class="doc-foot">
         <span>Need deep cryptographic specs?</span>

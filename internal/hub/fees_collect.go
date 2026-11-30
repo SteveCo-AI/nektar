@@ -12,11 +12,26 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/lightwebinc/bcommon/chaintoken"
 	"github.com/lightwebinc/bcommon/guard"
+	"github.com/lightwebinc/bcommon/heldpay"
+	"github.com/lightwebinc/bcommon/payee"
+	"github.com/lightwebinc/bcommon/termsroute"
 
 	"github.com/kryptokrates/nektar/internal/chain"
 )
+
+// ValidateStrictDER checks that sig is a strict low-S DER signature via stock bcommon/chaintoken.CheckDER.
+func ValidateStrictDER(sig []byte) error {
+	return chaintoken.CheckDER(sig)
+}
+
+// IsMinimalMerklePath reports whether mp is a minimal BRC-74 Merkle path for txid via stock bcommon/chaintoken.MinimalPath.
+func IsMinimalMerklePath(mp *transaction.MerklePath, txid chainhash.Hash) bool {
+	return chaintoken.MinimalPath(mp, txid)
+}
 
 type feeCollectOutcome struct {
 	HTTPStatus int
@@ -123,12 +138,7 @@ func (n *Node) parseAndVerifyFeePaymentHeader(ctx context.Context, action string
 			Error:      fmt.Sprintf("insufficient payment (%d < %d sats)", out.Satoshis, priceSats),
 		}
 	}
-	inKeys := make([]string, 0, len(tx.Inputs))
-	for _, in := range tx.Inputs {
-		if in != nil && in.SourceTXID != nil {
-			inKeys = append(inKeys, fmt.Sprintf("%s:%d", in.SourceTXID.String(), in.SourceTxOutIndex))
-		}
-	}
+	inKeys := termsroute.SpentOutpoints(tx)
 	return &parsedFeePayment{
 		pay:      pay,
 		rawBeef:  rawBeef,
@@ -163,7 +173,7 @@ func (n *Node) recordHeldFeePayment(ctx context.Context, p *parsedFeePayment, ac
 	}
 	return feeCollectOutcome{
 		HTTPStatus: http.StatusAccepted,
-		Code:       "ERR_PAYMENT_HELD",
+		Code:       heldpay.Code,
 		Error:      reason,
 		TxID:       p.txid,
 		PayerPub:   p.payerPub,
@@ -173,6 +183,11 @@ func (n *Node) recordHeldFeePayment(ctx context.Context, p *parsedFeePayment, ac
 }
 
 func (n *Node) evaluateFeeHoldReason(ctx context.Context, payerPub string, paidSats uint64) (string, *feeCollectOutcome) {
+	if n.feeExposure != nil {
+		if why, ok := n.feeExposure.Flagged(payerPub); ok {
+			return "payer flagged for prior unsettleable payment: " + why, nil
+		}
+	}
 	flagged, flagReason, flagErr := n.store.IsPayerFlaggedCtx(ctx, payerPub)
 	if flagErr != nil {
 		return "", &feeCollectOutcome{
@@ -187,6 +202,15 @@ func (n *Node) evaluateFeeHoldReason(ctx context.Context, payerPub string, paidS
 			HTTPStatus: http.StatusServiceUnavailable,
 			Code:       "ERR_HUB_STORE_UNAVAILABLE",
 			Error:      fmt.Sprintf("unmined exposure lookup failed: %v", expErr),
+		}
+	}
+	if n.feeExposure != nil {
+		memPayer, memTotal := n.feeExposure.Unmined(payerPub, n.fees.AcceptWindow)
+		if memPayer > payerExp {
+			payerExp = memPayer
+		}
+		if memTotal > totalExp {
+			totalExp = memTotal
 		}
 	}
 	switch {
@@ -247,6 +271,9 @@ func (n *Node) mapFeeSPVError(ctx context.Context, p *parsedFeePayment, vErr err
 		}
 	}
 	if errors.Is(vErr, chain.ErrConflictDetected) {
+		if n.feeExposure != nil {
+			n.feeExposure.Flag(p.payerPub, vErr.Error())
+		}
 		if fErr := n.store.FlagPayerCtx(ctx, p.payerPub, p.txid, vErr.Error()); fErr != nil {
 			log.Printf("hub: FlagPayer failed payer=%s txid=%s: %v", p.payerPub, p.txid, fErr)
 		}
@@ -296,6 +323,16 @@ func (n *Node) verifyAndCollectFee(ctx context.Context, action, kind string, pri
 		return *early
 	}
 
+	// Fast in-memory replay/conflict gate via stock bcommon/payee.Claims before hitting SQLite.
+	if n.feeClaims != nil {
+		switch n.feeClaims.Refusal(p.txid, p.inKeys) {
+		case payee.Replayed:
+			return mapClaimErr(ErrFeePaymentReplayed, p.txid)
+		case payee.Conflict:
+			return mapClaimErr(ErrFeePaymentConflict, p.txid)
+		}
+	}
+
 	// Atomic anti-replay & anti-conflict claim BEFORE internalizing or admitting.
 	if cErr := n.store.ClaimFeePaymentAtomicCtx(ctx, p.txid, p.inKeys, action, p.payerPub, p.paidSats, "claimed"); cErr != nil {
 		return mapClaimErr(cErr, p.txid)
@@ -311,6 +348,12 @@ func (n *Node) verifyAndCollectFee(ctx context.Context, action, kind string, pri
 			Code:       "ERR_PAYMENT_INTERNALIZE",
 			Error:      fmt.Sprintf("internalize hub fee failed: %v", iErr),
 		}
+	}
+	if n.feeClaims != nil {
+		n.feeClaims.Take(p.txid, p.inKeys)
+	}
+	if !settled && n.feeExposure != nil {
+		n.feeExposure.Charge(p.payerPub, p.txid, p.paidSats, time.Now())
 	}
 
 	decision := "fast"

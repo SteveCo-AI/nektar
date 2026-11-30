@@ -201,7 +201,7 @@ func (s *Service) sealBorgFragment(in RememberInput, contentID [32]byte, sealTar
 		}
 	}
 	epoch := grp.CurrentEpoch
-	epochSym, err := s.groups.EpochKey(in.BorgGroup, caller, epoch)
+	epochSym, _, err := s.groups.AuthorizeEpochKey(context.Background(), in.BorgGroup, caller, "write", epoch)
 	if err != nil {
 		return fmt.Errorf("memory: borg encrypt access: %w", err)
 	}

@@ -129,7 +129,7 @@ func (s *Service) openFragmentPlaintext(ctx context.Context, r store.FragmentRec
 		if err := json.Unmarshal(r.KeyedMeta, &env); err != nil {
 			return nil, false
 		}
-		epochSym, err := s.groups.EpochKey(r.BorgGroup, opts.callerPub, r.BorgEpoch)
+		epochSym, _, err := s.groups.AuthorizeEpochKey(ctx, r.BorgGroup, opts.callerPub, "read", r.BorgEpoch)
 		if err != nil {
 			return nil, false
 		}
@@ -204,7 +204,7 @@ func (s *Service) openEncryptedBlob(ctx context.Context, b memrepo.BlobObject, o
 		if jErr := json.Unmarshal(b.KeyedMeta, &env); jErr != nil || env.GroupID != b.BorgGroup || env.Epoch != b.BorgEpoch {
 			return nil, false
 		}
-		epochSym, kErr := s.groups.EpochKey(b.BorgGroup, opts.callerPub, b.BorgEpoch)
+		epochSym, _, kErr := s.groups.AuthorizeEpochKey(context.Background(), b.BorgGroup, opts.callerPub, "read", b.BorgEpoch)
 		if kErr != nil {
 			return nil, false
 		}

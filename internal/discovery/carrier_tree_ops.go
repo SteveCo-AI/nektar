@@ -12,7 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/carrier"
-	"github.com/lightwebinc/bcommon/guard"
+	"github.com/lightwebinc/bcommon/funding"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
@@ -381,7 +381,9 @@ func (m *CarrierTreeManager) mintNewTree(ctx context.Context, st *carrierTreeStr
 		}
 		return nil, fmt.Errorf("discovery: broadcast M=%d funding tree: %w", effWidth, bErr)
 	}
-	if freshBEEF, fErr := fundTx.AtomicBEEF(false); fErr == nil && len(freshBEEF) > 0 {
+	if freshHex, fErr := funding.KeepBEEF(fundTx, fundTx.MerklePath); fErr == nil && freshHex != "" {
+		rec.BEEFHex = freshHex
+	} else if freshBEEF, fErr := fundTx.AtomicBEEF(false); fErr == nil && len(freshBEEF) > 0 {
 		rec.BEEFHex = hex.EncodeToString(freshBEEF)
 	}
 	m.verifyMintedTreeMerklePath(ctx, fundTx, rec)
@@ -431,11 +433,7 @@ func (m *CarrierTreeManager) verifyMintedTreeMerklePath(ctx context.Context, fun
 }
 
 func (m *CarrierTreeManager) loadOrUpgradeTreeTx(ctx context.Context, beefHex string) (*transaction.Transaction, error) {
-	raw, err := hex.DecodeString(beefHex)
-	if err != nil {
-		return nil, fmt.Errorf("discovery: decode stored funding tree BEEF: %w", err)
-	}
-	_, tx, _, err := guard.ParseBEEF(raw, guard.DefaultBound)
+	tx, err := funding.Rebuild("", "", beefHex)
 	if err != nil || tx == nil {
 		if err == nil {
 			err = errors.New("empty funding tree transaction")

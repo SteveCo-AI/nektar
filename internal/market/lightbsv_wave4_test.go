@@ -75,28 +75,28 @@ func TestNativeBboxBoxrecEnvelopeAndZeroPollWake(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	nowTS := time.Now().Unix()
+	nowTS := uint64(time.Now().Unix())
 	aad := bstack.BboxAAD("nektar_abcdefghij", alice.PubHex(), bob.PubHex(), "deal-native-1", "purchase_beef")
 	plain := []byte(`{"offerId":"off-1","txid":"deadbeef"}`)
 
-	sealed, err := bstack.SealBboxMessageBody(ctx, aliceW, "nektar_abcdefghij", "purchase_beef", alice.PubHex(), bob.PubHex(), nowTS, aad, plain)
+	env, _, err := bstack.SealNativeBboxEnvelope(ctx, aliceW, "nektar_abcdefghij", "purchase_beef", alice.PubHex(), bob.PubHex(), aad, plain, nowTS, nowTS+3600)
 	if err != nil {
-		t.Fatalf("SealBboxMessageBody: %v", err)
+		t.Fatalf("SealNativeBboxEnvelope: %v", err)
 	}
-	if !bstack.IsNativeBboxContent(sealed) {
-		t.Fatalf("expected native BRC-169 metanetHandles bbox envelope, got %s", string(sealed))
+	if !bstack.IsNativeBboxContent(env.Content) {
+		t.Fatalf("expected native BRC-169 metanetHandles bbox envelope, got %s", string(env.Content))
 	}
-	opened, err := bstack.OpenBboxMessageBody(ctx, bobW, bob, "nektar_abcdefghij", "purchase_beef", alice.PubHex(), bob.PubHex(), nowTS, aad, sealed)
+	opened, err := bstack.OpenNativeBboxContent(ctx, bobW, "nektar_abcdefghij", "purchase_beef", alice.PubHex(), bob.PubHex(), env.Created, env.Expires, aad, env.Content)
 	if err != nil {
-		t.Fatalf("OpenBboxMessageBody: %v", err)
+		t.Fatalf("OpenNativeBboxContent: %v", err)
 	}
 	if string(opened) != string(plain) {
 		t.Fatalf("decrypted payload mismatch: got %q, want %q", string(opened), string(plain))
 	}
 	// Tampered AAD MUST fail closed!
 	badAAD := bstack.BboxAAD("nektar_abcdefghij", alice.PubHex(), bob.PubHex(), "deal-other", "purchase_beef")
-	if _, err := bstack.OpenBboxMessageBody(ctx, bobW, bob, "nektar_abcdefghij", "purchase_beef", alice.PubHex(), bob.PubHex(), nowTS, badAAD, sealed); err == nil {
-		t.Fatal("expected AAD mismatch to fail closed on OpenBboxMessageBody")
+	if _, err := bstack.OpenNativeBboxContent(ctx, bobW, "nektar_abcdefghij", "purchase_beef", alice.PubHex(), bob.PubHex(), env.Created, env.Expires, badAAD, env.Content); err == nil {
+		t.Fatal("expected AAD mismatch to fail closed on OpenNativeBboxContent")
 	}
 
 	// 2. Full NAT-to-NAT trade (neither Seller nor Buyer has a PublicURL) over SSE bbox_wake with ZERO spin-polling!

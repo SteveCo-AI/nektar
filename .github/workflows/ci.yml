@@ -99,9 +99,9 @@ jobs:
         run: go test -race -v ./...
       - name: static cross-compile smoke (CGO_ENABLED=0)
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/nektar-linux ./cmd/nektar
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /tmp/nektar-darwin ./cmd/nektar
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /tmp/nektar-win.exe ./cmd/nektar
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/nektar-linux ./cmd/nektar
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/nektar-darwin ./cmd/nektar
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/nektar-win.exe ./cmd/nektar
           /tmp/nektar-linux version
           size_bytes="$(stat -c%s /tmp/nektar-linux)"
           max_bytes=$((120 * 1024 * 1024))

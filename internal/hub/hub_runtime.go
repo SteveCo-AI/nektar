@@ -350,6 +350,12 @@ func (n *Node) SweepUnsettleableFees(maxAgeSec int64) (int, error) {
 	}
 	var flagErrs []error
 	for _, e := range stale {
+		if n.feeExposure != nil {
+			n.feeExposure.Release(strings.ToLower(strings.TrimSpace(e.TxID)))
+			if e.PayerPub != "" {
+				n.feeExposure.Flag(strings.ToLower(strings.TrimSpace(e.PayerPub)), "fast fee payment failed to mine within acceptance window")
+			}
+		}
 		if e.PayerPub != "" {
 			if fErr := n.store.FlagPayer(e.PayerPub, e.TxID, "fast fee payment failed to mine within acceptance window"); fErr != nil {
 				log.Printf("hub: FlagPayer failed payer=%s txid=%s: %v", e.PayerPub, e.TxID, fErr)

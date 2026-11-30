@@ -267,12 +267,19 @@ func (n *Node) IsSpinePeer(pubHex string) bool {
 
 // OnFeePaymentMined promotes a collected fee payment to 'mined' once confirmed at settleDepth.
 func (n *Node) OnFeePaymentMined(txid string, height uint32) error {
+	if n.feeExposure != nil {
+		n.feeExposure.Release(strings.ToLower(strings.TrimSpace(txid)))
+	}
 	return n.store.MarkFeeMined(txid, height)
 }
 
 // OnFeePaymentLost records an unsettleable fast fee payment and permanently flags its payer
 // (forcing all future payments from that pubkey onto confirmation hold).
 func (n *Node) OnFeePaymentLost(txid, payerPub, reason string) error {
+	if n.feeExposure != nil {
+		n.feeExposure.Release(strings.ToLower(strings.TrimSpace(txid)))
+		n.feeExposure.Flag(strings.ToLower(strings.TrimSpace(payerPub)), reason)
+	}
 	return errors.Join(
 		n.store.MarkFeeLost(txid),
 		n.store.FlagPayer(payerPub, txid, reason),

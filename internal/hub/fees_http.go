@@ -39,10 +39,11 @@ func (n *Node) writeFeeOutcome(w http.ResponseWriter, action string, priceSats u
 		return
 	}
 	body := map[string]any{
-		"status": "error",
-		"code":   out.Code,
-		"error":  out.Error,
-		"action": action,
+		"status":      "error",
+		"code":        out.Code,
+		"error":       out.Error,
+		"description": out.Error,
+		"action":      action,
 	}
 	if out.TxID != "" {
 		body["txid"] = out.TxID

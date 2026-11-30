@@ -17,7 +17,10 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/lightwebinc/bbox/boxrec"
 	bboxmod "github.com/lightwebinc/bbox/module"
+	"github.com/lightwebinc/bcommon/acceptance"
 	"github.com/lightwebinc/bcommon/module"
+	"github.com/lightwebinc/bcommon/payee"
+	"github.com/lightwebinc/bcommon/termsroute"
 	bdnsmod "github.com/lightwebinc/bdns/module"
 	bfingermod "github.com/lightwebinc/bfinger/module"
 	blogsmod "github.com/lightwebinc/blogs/module"
@@ -103,6 +106,7 @@ type Node struct {
 	host                 *simpleHost
 	store                *Store
 	objects              bstack.ObjectStore
+	bstoreProvider       hubBstoreProvider
 	oeStore              *OverlayStore
 	oeEngine             *engine.Engine
 	spvVerifier          *oespv.Verifier
@@ -138,6 +142,8 @@ type Node struct {
 	workGlobalCapSats    uint64
 	fees                 FeeSchedule
 	feeCollector         FeeCollector
+	feeExposure          *acceptance.Exposure
+	feeClaims            *payee.Claims
 	prefixSecret         []byte
 	spinePeers           map[string]bool
 	upstreamSpines       []string
@@ -210,6 +216,8 @@ func NewNode(cfg Config) (*Node, error) {
 		bountyHandler:        cfg.OnBountySubmit,
 		fees:                 fees,
 		feeCollector:         cfg.FeeCollector,
+		feeExposure:          acceptance.NewExposure(),
+		feeClaims:            &payee.Claims{},
 		prefixSecret:         prefixSecret,
 		spinePeers:           normalizeSpinePeerSet(fees.SpinePeerPubs),
 		upstreamSpines:       dedupeUpstreamSpines(cfg.UpstreamSpines),
@@ -247,7 +255,10 @@ func NewNode(cfg Config) (*Node, error) {
 	if err != nil {
 		return cleanupFail(err)
 	}
-	n.objects = openHubObjectStore(isDisk, stateBaseDir)
+	n.objects = openHubObjectStore(isDisk, stateBaseDir, getenv("NEKTAR_PUBLIC_URL"))
+	if pErr := n.mountOptionalBstoreProvider(getenv); pErr != nil {
+		return nil, fmt.Errorf("hub bstore provider: %w", pErr)
+	}
 
 	if err := n.mountHubModules(cfg, getenv, net, isDisk, stateBaseDir); err != nil {
 		return cleanupFail(err)
@@ -374,15 +385,6 @@ func initHubStateDir(dbPath string) (bool, string, error) {
 		return false, "", err
 	}
 	return true, filepath.Join(filepath.Dir(absDB), strings.TrimSuffix(filepath.Base(absDB), filepath.Ext(absDB))+"_modules"), nil
-}
-
-func openHubObjectStore(isDisk bool, stateBaseDir string) bstack.ObjectStore {
-	if isDisk {
-		if fos, oErr := bstack.NewFileObjectStore(stateBaseDir); oErr == nil {
-			return fos
-		}
-	}
-	return bstack.NewMemoryObjectStore()
 }
 
 func (n *Node) mountHubModules(cfg Config, getenv func(string) string, net string, isDisk bool, stateBaseDir string) error {
@@ -642,6 +644,7 @@ func (n *Node) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", n.handleHealth)
 	mux.HandleFunc("GET /v1/terms", n.handleTerms)
+	mux.HandleFunc("GET "+termsroute.TermsPath(bstack.LookupService), n.handleTerms)
 	// Standard BRC-180 + BRC-68 + BRC-169 manifest & handle discovery routes.
 	mux.HandleFunc("GET /manifest.json", n.handleManifestJSON)
 	mux.HandleFunc("GET /hub/manifest.json", n.handleManifestJSON)

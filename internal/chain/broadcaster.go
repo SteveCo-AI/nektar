@@ -16,6 +16,7 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/broadcaster"
+	"github.com/lightwebinc/bcommon/chainview"
 	"github.com/lightwebinc/bcommon/nodeapi"
 	"github.com/sony/gobreaker/v2"
 
@@ -585,9 +586,25 @@ func queryEndpointProof(ctx context.Context, ep *broadcaster.Arc, txid string) (
 	return mp, h, true, nil
 }
 
+// ClassifyBroadcastRefusal delegates to Lightweb's stock bcommon/chainview.RefusedAnswer
+// to distinguish permanent on-chain transaction refusals (double-spend, missing input, invalid script)
+// from transient transport or broadcaster outages.
+func ClassifyBroadcastRefusal(err error) (string, bool) {
+	return chainview.RefusedAnswer(err)
+}
+
+// CheckSpentElsewhere delegates to Lightweb's stock bcommon/chainview.SpentElsewhere to detect
+// whether any input of tx was already spent by a competing transaction on the configured asset view.
+func CheckSpentElsewhere(ctx context.Context, asset *nodeapi.Asset, tx *transaction.Transaction) string {
+	return chainview.SpentElsewhere(ctx, asset, tx)
+}
+
 func isRetryableBroadcasterFailure(f *transaction.BroadcastFailure) bool {
 	if f == nil {
 		return true
+	}
+	if _, refused := chainview.RefusedAnswer(fmt.Errorf("arcade answered %s: %s", strings.TrimSpace(f.Code), f.Description)); refused {
+		return false
 	}
 	switch strings.TrimSpace(f.Code) {
 	case "429", "500", "502", "503", "504", "ERR_INVALID_RESPONSE":

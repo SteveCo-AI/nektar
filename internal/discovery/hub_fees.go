@@ -56,16 +56,6 @@ type HubPaymentHeader struct {
 	SenderIdentityKey string `json:"senderIdentityKey"`
 }
 
-// HubPiggybackTarget specifies one paid Hub output to embed directly into a carrier's mined fundTx
-// so broadcasting to k paid hubs costs only ONE BSV transaction / miner fee total.
-type HubPiggybackTarget struct {
-	HubURL           string
-	PayeeIdentityKey string
-	DerivationPrefix string
-	Action           string
-	AmountSats       uint64
-}
-
 type cachedHubTerms struct {
 	terms     HubTerms
 	fetchedAt time.Time

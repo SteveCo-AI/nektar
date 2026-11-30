@@ -117,13 +117,14 @@ type GroupPersistence interface {
 	SaveBorgGroup(g *BorgGroup) error
 }
 
-// GroupRegistry manages borg groups & epoch keys for Nektar shards, optionally backed by
-// Lightweb's cryptographic github.com/lightwebinc/borg/enforce.Enforcer (RFC-004 Phase 4).
+// GroupRegistry manages borg groups & epoch keys for Nektar shards, backed by Lightweb's
+// cryptographic github.com/lightwebinc/borg/{borgrec,reader,enforce} (fail-closed on live networks).
 type GroupRegistry struct {
-	mu        sync.RWMutex
-	groups    map[string]*BorgGroup
-	enforcers map[string]*enforce.Enforcer
-	persist   GroupPersistence
+	mu             sync.RWMutex
+	groups         map[string]*BorgGroup
+	enforcers      map[string]*enforce.Enforcer
+	requireOnChain bool
+	persist        GroupPersistence
 }
 
 func NewGroupRegistry() *GroupRegistry {
@@ -148,32 +149,16 @@ func (r *GroupRegistry) AttachBorgEnforcer(groupID string, e *enforce.Enforcer) 
 	r.enforcers[groupID] = e
 }
 
-// AuthorizeEpochKey checks Lightweb's borg/enforce.Enforcer (when attached to groupID, failing
-// closed on any deny or verification error) and then returns the BRC-369 epoch symmetric key.
+// AuthorizeEpochKey enforces Lightweb's borg/enforce.Enforcer (mandatory on live networks when
+// requireOnChain is true, failing closed on any missing enforcer, deny, or verification error)
+// and then returns the BRC-369 epoch symmetric key.
 func (r *GroupRegistry) AuthorizeEpochKey(ctx context.Context, groupID, pubHex, permission string, epoch int64) ([32]byte, *enforce.Verdict, error) {
-	r.mu.RLock()
-	enf := r.enforcers[groupID]
-	r.mu.RUnlock()
-	if enf != nil {
-		_, pubBytes, err := core.ParseStrictCompressedPubKey(pubHex)
-		if err != nil {
-			return [32]byte{}, nil, fmt.Errorf("borg enforce: invalid subject pubkey: %w", err)
-		}
-		if permission == "" {
-			permission = "read"
-		}
-		verdict, err := enf.Allow(ctx, pubBytes, permission)
-		if err != nil {
-			return [32]byte{}, &verdict, fmt.Errorf("borg enforce %q: %w", groupID, err)
-		}
-		if !verdict.Allow {
-			return [32]byte{}, &verdict, fmt.Errorf("borg enforce %q denied (%s)", groupID, verdict.Reason)
-		}
-		sym, err := r.EpochKey(groupID, pubHex, epoch)
-		return sym, &verdict, err
+	verdict, err := r.CheckBorgPermission(ctx, groupID, pubHex, permission)
+	if err != nil {
+		return [32]byte{}, verdict, err
 	}
 	sym, err := r.EpochKey(groupID, pubHex, epoch)
-	return sym, nil, err
+	return sym, verdict, err
 }
 
 // SetPersistence attaches a durable store, loading any previously saved groups immediately.
@@ -196,10 +181,13 @@ func (r *GroupRegistry) SetPersistence(p GroupPersistence) error {
 	return nil
 }
 
-// CreateGroup creates a new borg group at epoch 1 with ownerPub as the initial member.
+// CreateGroup creates a local borg group at epoch 1 (refused on live networks where on-chain borg halls are required).
 func (r *GroupRegistry) CreateGroup(groupID, name, ownerPub string) (*BorgGroup, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.requireOnChain && r.enforcers[groupID] == nil {
+		return nil, ErrBorgOnChainRequired
+	}
 	if _, exists := r.groups[groupID]; exists {
 		return nil, fmt.Errorf("borg: group %q already exists", groupID)
 	}
@@ -249,6 +237,9 @@ func cloneBorgGroup(g *BorgGroup) *BorgGroup {
 func (r *GroupRegistry) AddMember(groupID, pubHex, role string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.requireOnChain && r.enforcers[groupID] == nil {
+		return ErrBorgOnChainRequired
+	}
 	g, ok := r.groups[groupID]
 	if !ok {
 		return fmt.Errorf("borg: unknown group %q", groupID)
@@ -277,6 +268,9 @@ func (r *GroupRegistry) AddMember(groupID, pubHex, role string) error {
 func (r *GroupRegistry) RevokeMember(groupID, pubHex string) (int64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.requireOnChain && r.enforcers[groupID] == nil {
+		return 0, ErrBorgOnChainRequired
+	}
 	g, ok := r.groups[groupID]
 	if !ok {
 		return 0, fmt.Errorf("borg: unknown group %q", groupID)

@@ -265,6 +265,10 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 	if mid.Kind == "" {
 		mid = reasoning.ModelIdentity{Kind: "api", Provider: "nektar", Release: "v0.1"}
 	}
+	if port != nil {
+		net := port.Network()
+		groups.SetRequireOnChainBorg(net == "main" || net == "testnet")
+	}
 	if err := groups.SetPersistence(&dbGroupStore{db: db, port: port}); err != nil {
 		return nil, fmt.Errorf("memory: load borg groups: %w", err)
 	}

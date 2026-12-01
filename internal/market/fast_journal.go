@@ -1066,7 +1066,7 @@ func (j *FastMarketJournal) CachedListings(db *store.DB) ([]store.SellListing, e
 		return db.ListSellListings()
 	}
 	j.listMu.RLock()
-	if time.Since(j.listingsAt) < 2*time.Second && len(j.listingsCached) > 0 {
+	if !j.listingsAt.IsZero() && time.Since(j.listingsAt) < 2*time.Second {
 		out := j.listingsCached
 		j.listMu.RUnlock()
 		return out, nil

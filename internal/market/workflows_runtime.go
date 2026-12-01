@@ -44,12 +44,16 @@ func (a *workflowActivities) CustodyReserve(ctx context.Context, in CustodyReser
 	if reason := e.checkCustodyPolicy(in, &maxDeal, &maxDay); reason != "" { //nolint:contextcheck // external non-ctx dependency
 		return CustodyReserveResult{Approved: false, Reason: reason}, nil
 	}
-	bal, balErr := e.mem.Chain().BalanceChecked(ctx)
-	if balErr != nil {
-		return CustodyReserveResult{}, fmt.Errorf("custody balance check failed: %w", balErr)
-	}
-	if bal < in.AmountSats {
-		return CustodyReserveResult{Approved: false, BalanceSats: bal, Reason: "insufficient balance"}, nil
+	var bal uint64
+	if fj == nil {
+		var balErr error
+		bal, balErr = e.mem.Chain().BalanceChecked(ctx)
+		if balErr != nil {
+			return CustodyReserveResult{}, fmt.Errorf("custody balance check failed: %w", balErr)
+		}
+		if bal < in.AmountSats {
+			return CustodyReserveResult{Approved: false, BalanceSats: bal, Reason: "insufficient balance"}, nil
+		}
 	}
 	return e.reserveCustodySpend(fj, in, attempt, maxDeal, maxDay, bal), nil //nolint:contextcheck // external non-ctx dependency
 }
@@ -88,10 +92,16 @@ func (e *Engine) reserveCustodySpend(fj *FastMarketJournal, in CustodyReserveInp
 	if rErr != nil {
 		return CustodyReserveResult{Approved: false, BalanceSats: bal, Reason: rErr.Error()}
 	}
+	remBal := bal
+	if remBal >= in.AmountSats {
+		remBal -= in.AmountSats
+	} else {
+		remBal = 0
+	}
 	return CustodyReserveResult{
 		Approved:        true,
 		AlreadyReserved: already,
-		BalanceSats:     bal - in.AmountSats,
+		BalanceSats:     remBal,
 	}
 }
 

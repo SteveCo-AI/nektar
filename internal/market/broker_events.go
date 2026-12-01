@@ -331,6 +331,13 @@ func (b *Broker) hasInFlightDealActivity() bool {
 	return false
 }
 
+func (b *Broker) hasActiveFabricSub() bool {
+	b.mu.RLock()
+	active := b.fabricSub != nil
+	b.mu.RUnlock()
+	return active
+}
+
 func (b *Broker) nextLookupInterval(lastOK bool) time.Duration {
 	if !lastOK {
 		return time.Duration(float64(500*time.Millisecond) * (0.75 + 0.5*rand.Float64()))
@@ -338,6 +345,14 @@ func (b *Broker) nextLookupInterval(lastOK bool) time.Duration {
 	netName := "testnet"
 	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().Network() != "" {
 		netName = b.mem.Chain().Network()
+	}
+	// LightBSV Paper 008: when BRC-223 push delivery (fabricSub) is active, POST /lookup is strictly
+	// a slow safety-net catch-up rather than an aggressive polling loop.
+	if b.hasActiveFabricSub() {
+		if netName == "memory" || netName == "regtest" {
+			return 2 * time.Second
+		}
+		return 15 * time.Second
 	}
 	if b.hasInFlightDealActivity() {
 		switch netName {

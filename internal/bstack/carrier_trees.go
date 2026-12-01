@@ -147,12 +147,13 @@ func (rt localTreeFacadeTransport) RoundTrip(req *http.Request) (*http.Response,
 // bbox envelopes/receipts, blogs batches, bfinger records, and beefcat streams) directly on
 // lightwebinc/bcommon/producer.Trees + bcommon/funding.Tree + bcommon/carrier.Mint.
 type CarrierPostage struct {
-	mu     sync.Mutex
-	cfg    CarrierPostageConfig
-	state  *postageTreeState
-	kept   *producer.Kept
-	trees  *producer.Trees
-	closed bool
+	mu             sync.Mutex
+	cfg            CarrierPostageConfig
+	state          *postageTreeState
+	kept           *producer.Kept
+	trees          *producer.Trees
+	cachedFundLock *script.Script
+	closed         bool
 }
 
 // NewCarrierPostage opens a CarrierPostage allocator backed by bcommon/producer.Trees.
@@ -239,15 +240,21 @@ func (p *CarrierPostage) SpendSlot(ctx context.Context, protoWallet sdkwallet.In
 	if protoWallet == nil {
 		return nil, 0, errors.New("bstack: wallet required for carrier postage")
 	}
-	fundLock, err := carrier.FundingLock(ctx, protoWallet, Originator, p.cfg.Params)
-	if err != nil {
-		return nil, 0, fmt.Errorf("bstack: derive carrier funding lock: %w", err)
-	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return nil, 0, errors.New("bstack: carrier postage closed")
+	}
+
+	fundLock := p.cachedFundLock
+	if fundLock == nil {
+		derived, err := carrier.FundingLock(ctx, protoWallet, Originator, p.cfg.Params)
+		if err != nil {
+			return nil, 0, fmt.Errorf("bstack: derive carrier funding lock: %w", err)
+		}
+		p.cachedFundLock = derived
+		fundLock = derived
 	}
 
 	p.state.activeLock = fundLock

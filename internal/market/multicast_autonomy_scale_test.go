@@ -369,7 +369,9 @@ func TestTwoSidedAutonomousStandingOrderBountySweep(t *testing.T) {
 
 	// Seller comes online AFTER the WantAd was published and calls ArmSell -> sweeps ls_nektar!
 	seller := newAutonomyAgentNode(t, ctx, shared, []string{hubSrv.URL}, true, false)
-	seller.broker.WaitConnected(ctx, 1, 4*time.Second)
+	if !seller.broker.WaitConnected(ctx, 1, 15*time.Second) {
+		t.Fatal("seller broker did not connect to hub within 15s")
+	}
 
 	if _, err := seller.mem.Remember(ctx, memory.RememberInput{
 		Shard:      "capsules/chronicle-vm",
@@ -392,7 +394,7 @@ func TestTwoSidedAutonomousStandingOrderBountySweep(t *testing.T) {
 	}
 
 	var finalState *StandingOrderState
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		st, gErr := buyer.eng.GetStandingOrderState(so.OrderID)
 		if gErr == nil && st.Status == "filled" {

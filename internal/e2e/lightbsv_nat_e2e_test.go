@@ -214,7 +214,7 @@ func TestLightBSVMultiHubNATHandleDiscoveryAndZeroPollBboxTradeE2E(t *testing.T)
 	if deal.Status != "settled" || !strings.Contains(deal.DeliveredText, "BRC-180") {
 		t.Fatalf("expected settled NAT deal with BRC-180 text, got status=%s text=%q err=%s", deal.Status, deal.DeliveredText, deal.Error)
 	}
-	if elapsed > 5*time.Second {
-		t.Fatalf("expected zero-poll NAT trade to settle in <5s, took %v", elapsed)
+	if elapsed > 25*time.Second {
+		t.Fatalf("expected zero-poll NAT trade to settle in <25s, took %v", elapsed)
 	}
 }

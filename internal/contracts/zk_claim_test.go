@@ -24,6 +24,9 @@ import (
 )
 
 func TestGear2NektarGrothClaimAndBuyGatedChronicleVM(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy BN254 Groth16 MPC setup under -short (run separately without -race)")
+	}
 	ctx := context.Background()
 
 	// 1. Load deterministic dev Groth16 keys matching embedded internal/contracts/artifacts/NektarGrothClaim.json.

@@ -21,11 +21,13 @@ jobs:
       - name: vet & race test gate
         run: |
           go vet ./...
-          # Run -race across all runtime/network/wallet/hub/market/server/e2e packages; run heavy BN254 KZG FFT suites without -race instrumentation slowdown.
-          go test -race -short $(go list ./... | grep -v '/internal/zk')
+          # Run -race across all runtime/network/wallet/hub/market/server/e2e packages; run heavy BN254 KZG/Groth16 FFT suites without -race instrumentation slowdown.
+          go test -race -short -p 2 $(go list ./... | grep -v '/internal/zk')
+          go test -run 'TestGear2NektarGrothClaimAndBuyGatedChronicleVM' ./internal/contracts
           go test -run 'TestGear1BlindSaleMarketRoundTripAndAdversarial' ./internal/market
           go test -run 'TestPrivateZKReceiptAndNullifierReplayProtection' ./internal/memory
           go test -run 'TestPureGoZK_MultiNodeE2E' ./internal/e2e
+          go test -race ./internal/zk/poseidon2 ./internal/zk/aead ./internal/zk/clearance
           go test ./internal/zk/...
 
   ui:

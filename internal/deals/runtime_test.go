@@ -4,12 +4,14 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/cschleiden/go-workflows/workflow"
 	sqliteDriver "modernc.org/sqlite"
 )
 
-func testNoopWorkflow(_ workflow.Context) error {
+func testNoopWorkflow(ctx workflow.Context) error {
+	_ = workflow.Sleep(ctx, 10*time.Second)
 	return nil
 }
 

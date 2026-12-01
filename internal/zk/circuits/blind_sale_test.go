@@ -247,6 +247,6 @@ func TestBlindCapsuleSaleVolumetricSoundness(t *testing.T) {
 
 	// Forging sample index (trying to dodge Fiat-Shamir challenged chunk) must fail!
 	badSample := *w
-	badSample.SampleIndex[1] = 0
+	badSample.SampleIndex[1] = (indices[1] + 1) % uint64(vc.NumChunks)
 	assert.SolvingFailed(&circuit, &badSample, test.WithCurves(ecc.BN254))
 }

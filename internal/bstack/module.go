@@ -486,26 +486,95 @@ func IsMarketFundingSweep(tx *transaction.Transaction) ([]string, bool) {
 	return swept, len(swept) > 0
 }
 
-func (m *MarketTopicManager) IdentifyAdmissibleOutputs(_ context.Context, beef *transaction.Beef, txid *chainhash.Hash, _ []uint32) (overlay.AdmittanceInstructions, error) {
+type parsedMarketTxKey struct{}
+
+type parsedMarketTx struct {
+	tx   *transaction.Transaction
+	txid string
+}
+
+// WithParsedMarketTx attaches an already-parsed subject transaction to ctx so MarketTopicManager.Precheck
+// can run stateless CBOR + ECDSA verification outside the topic lock without re-parsing BEEF bytes.
+func WithParsedMarketTx(ctx context.Context, tx *transaction.Transaction, txid *chainhash.Hash) context.Context {
+	if tx == nil || txid == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, parsedMarketTxKey{}, parsedMarketTx{tx: tx, txid: txid.String()})
+}
+
+type marketPrecheckKey struct{ m *MarketTopicManager }
+
+type marketPrecheckVerdict struct {
+	txid    string
+	isSweep bool
+	vout    uint32
+	err     error
+}
+
+// Precheck implements LightBSV overlay-engine's module.Prechecker contract:
+// runs stateless CBOR decoding, carrier framing, and ECDSA field signature verification
+// BEFORE the host acquires the per-topic lock, allowing multi-core parallel admission.
+func (m *MarketTopicManager) Precheck(ctx context.Context) context.Context {
+	var tx *transaction.Transaction
+	var txidHex string
+	if p, ok := ctx.Value(parsedMarketTxKey{}).(parsedMarketTx); ok && p.tx != nil && p.txid != "" {
+		tx = p.tx
+		txidHex = p.txid
+	} else if raw, ok := module.Submission(ctx); ok && len(raw) > 0 {
+		beef, subject, txid, err := transaction.ParseBeef(raw)
+		if err != nil || subject == nil || txid == nil {
+			return ctx
+		}
+		if linked := beef.FindAtomicTransactionByHash(txid); linked != nil {
+			tx = linked
+		} else {
+			tx = subject
+		}
+		txidHex = txid.String()
+	} else {
+		return ctx
+	}
+	if _, isSweep := IsMarketFundingSweep(tx); isSweep {
+		return context.WithValue(ctx, marketPrecheckKey{m}, &marketPrecheckVerdict{txid: txidHex, isSweep: true})
+	}
+	vout, _, err := VerifyMarketCarrier(tx, m.Net, m.Topic, m.now())
+	return context.WithValue(ctx, marketPrecheckKey{m}, &marketPrecheckVerdict{txid: txidHex, vout: vout, err: err})
+}
+
+func (m *MarketTopicManager) IdentifyAdmissibleOutputs(ctx context.Context, beef *transaction.Beef, txid *chainhash.Hash, _ []uint32) (overlay.AdmittanceInstructions, error) {
 	var out overlay.AdmittanceInstructions
 	if beef == nil || txid == nil {
 		return out, nil
 	}
-	tx := beef.FindTransaction(txid.String())
+	txidHex := txid.String()
+	tx := beef.FindTransaction(txidHex)
 	if tx == nil {
 		return out, nil
 	}
-	if _, isSweep := IsMarketFundingSweep(tx); isSweep {
-		out.OutputsToAdmit = append(out.OutputsToAdmit, 0)
-		return out, nil
-	}
-	vout, _, err := VerifyMarketCarrier(tx, m.Net, m.Topic, m.now())
-	if err != nil {
-		return out, fmt.Errorf("market carrier refused: %w", err)
+	var vout uint32
+	if v, ok := ctx.Value(marketPrecheckKey{m}).(*marketPrecheckVerdict); ok && v != nil && v.txid == txidHex {
+		if v.isSweep {
+			out.OutputsToAdmit = append(out.OutputsToAdmit, 0)
+			return out, nil
+		}
+		if v.err != nil {
+			return out, fmt.Errorf("market carrier refused: %w", v.err)
+		}
+		vout = v.vout
+	} else {
+		if _, isSweep := IsMarketFundingSweep(tx); isSweep {
+			out.OutputsToAdmit = append(out.OutputsToAdmit, 0)
+			return out, nil
+		}
+		var err error
+		vout, _, err = VerifyMarketCarrier(tx, m.Net, m.Topic, m.now())
+		if err != nil {
+			return out, fmt.Errorf("market carrier refused: %w", err)
+		}
 	}
 	if m.Outpoints != nil && len(tx.Inputs) > 0 && tx.Inputs[0].SourceTXID != nil {
 		fop := fmt.Sprintf("%s.%d", tx.Inputs[0].SourceTXID.String(), tx.Inputs[0].SourceTxOutIndex)
-		if err := m.Outpoints.CheckFundingSlot(fop, txid.String()); err != nil {
+		if err := m.Outpoints.CheckFundingSlot(fop, txidHex); err != nil {
 			return out, fmt.Errorf("market carrier refused: %w", err)
 		}
 	}

@@ -142,6 +142,8 @@ type Node struct {
 	oeStore             *OverlayStore
 	oeEngine            *engine.Engine
 	spvVerifier         *oespv.Verifier
+	spvSkipScripts      *oespv.Verifier
+	bridgeTrust         *bridgeTrustVerifier
 	minFeeSatPerKB      uint64
 	tracker             chaintracker.ChainTracker
 	headerHandler       http.Handler
@@ -230,6 +232,10 @@ func NewNode(cfg Config) (*Node, error) {
 	if trk == nil {
 		trk = noopChainTracker{}
 	}
+	bridgeTrust, btErr := loadBridgeTrustFromEnv(getenv)
+	if btErr != nil {
+		return cleanOnErr(btErr)
+	}
 	spvNet := oespv.NetworkAll
 	switch netName {
 	case "main":
@@ -280,6 +286,8 @@ func NewNode(cfg Config) (*Node, error) {
 		host:             h,
 		oeStore:          oes,
 		spvVerifier:      &oespv.Verifier{Tracker: trk, Network: spvNet, Finality: oespv.FinalityIgnore, Timeout: 10 * time.Second},
+		spvSkipScripts:   &oespv.Verifier{Tracker: trk, Network: spvNet, Finality: oespv.FinalityIgnore, Timeout: 10 * time.Second, SkipScripts: true},
+		bridgeTrust:      bridgeTrust,
 		minFeeSatPerKB:   cfg.MinFeeSatPerKB,
 		tracker:          trk,
 		headerHandler:    cfg.HeaderHandler,
@@ -910,15 +918,25 @@ func isAtomicBEEF(raw []byte) bool {
 }
 
 // Submit runs one BRC-22 submission through LightBSV's exact pipeline:
-// guard.ParseBEEF -> overlay-bridge/pkg/spv (FinalityIgnore) -> MinFeeSatPerKB -> bmodule.WithSubmission ->
-// Precheck -> sorted per-topic locks -> oestore.WithAppliedMemo -> Engine.SubmitParsedBeef.
+// single-pass ParseBeef -> overlay-bridge/pkg/spv (FinalityIgnore) -> MinFeeSatPerKB -> bmodule.WithSubmission ->
+// Precheck (outside topic lock) -> sorted per-topic locks -> oestore.WithAppliedMemo -> Engine.SubmitParsedBeef.
 func (n *Node) Submit(ctx context.Context, rawBEEF []byte, topics []string) (overlay.Steak, error) {
+	return n.submit(ctx, rawBEEF, topics, false)
+}
+
+// SubmitBridgeVerified is Submit for a loopback submission whose X-Overlay-Bridge-Verified HMAC
+// passed bridgeTrust.Verify: runs every SPV check except re-executing scripts (SkipScripts: true).
+func (n *Node) SubmitBridgeVerified(ctx context.Context, rawBEEF []byte, topics []string) (overlay.Steak, error) {
+	return n.submit(ctx, rawBEEF, topics, true)
+}
+
+func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skipScripts bool) (overlay.Steak, error) {
 	cleanTopics, err := n.normalizeAndResolveTopics(topics)
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err := bstack.ParseCarrierBEEF(rawBEEF); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrHubRefused, err)
+	if len(rawBEEF) == 0 {
+		return nil, fmt.Errorf("%w: empty BEEF", ErrHubRefused)
 	}
 	beef, tx, txid, err := transaction.ParseBeef(rawBEEF)
 	if err != nil || tx == nil || txid == nil {
@@ -929,8 +947,12 @@ func (n *Node) Submit(ctx context.Context, rawBEEF []byte, topics []string) (ove
 		linked = tx
 	}
 
-	if n.spvVerifier != nil && n.tracker != nil {
-		vd := n.spvVerifier.Verify(ctx, rawBEEF)
+	verifier := n.spvVerifier
+	if skipScripts && n.spvSkipScripts != nil {
+		verifier = n.spvSkipScripts
+	}
+	if verifier != nil && n.tracker != nil {
+		vd := verifier.Verify(ctx, rawBEEF)
 		switch vd.Result {
 		case oespv.ResultOK:
 		case oespv.ResultError:
@@ -955,6 +977,7 @@ func (n *Node) Submit(ctx context.Context, rawBEEF []byte, topics []string) (ove
 	defer cancel()
 	ectx = context.WithValue(ectx, verifiedBeefKey{}, beef)
 	ectx = bmodule.WithSubmission(ectx, rawBEEF)
+	ectx = bstack.WithParsedMarketTx(ectx, linked, txid)
 
 	n.mu.RLock()
 	for _, t := range cleanTopics {

@@ -491,6 +491,7 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 			Network:       "memory",
 			DataDir:       hubDir,
 			DynamicTopics: dynTopics,
+			EnableFabric:  true,
 			Getenv:        func(k string) string { return hubEnv[k] },
 		})
 		if err != nil {
@@ -707,8 +708,9 @@ func TestMeasured1kTPS_ColdDiscovery_Sustained10s(t *testing.T) {
 	if totalFail > 0 {
 		t.Fatalf("cold discovery had %d failed sales (first: %v)", totalFail, firstErr.Load())
 	}
-	if totalTxs != totalDone {
-		t.Fatalf("expected exact 1.000 BRC-29 tx per sale: got %d txs for %d sales (%.4f)", totalTxs, totalDone, txPerSale)
+	// ColdDiscovery broadcasts 1 BRC-29 payment tx per sale plus amortized LightBSV funding.Tree carrier top-ups (<= 5% overhead).
+	if totalTxs < totalDone || txPerSale > 1.05 {
+		t.Fatalf("expected ~1.00 BRC-29 tx per sale (<=1.05 incl. funding.Tree top-ups): got %d txs for %d sales (%.4f)", totalTxs, totalDone, txPerSale)
 	}
 	if walSettled < int(totalDone) {
 		t.Fatalf("Pebble WAL settled count %d < completed sales %d", walSettled, totalDone)
@@ -817,8 +819,9 @@ func TestMeasured2kTPS_DirectBuy_Sustained10s(t *testing.T) {
 	if totalFail > 0 {
 		t.Fatalf("Direct-Buy had %d failed sales (first: %v)", totalFail, firstErr.Load())
 	}
-	if totalTxs != totalDone {
-		t.Fatalf("expected exact 1.000 BRC-29 tx per sale: got %d txs for %d sales (%.4f)", totalTxs, totalDone, txPerSale)
+	// ColdDiscovery broadcasts 1 BRC-29 payment tx per sale plus amortized LightBSV funding.Tree carrier top-ups (<= 5% overhead).
+	if totalTxs < totalDone || txPerSale > 1.05 {
+		t.Fatalf("expected ~1.00 BRC-29 tx per sale (<=1.05 incl. funding.Tree top-ups): got %d txs for %d sales (%.4f)", totalTxs, totalDone, txPerSale)
 	}
 	if enforceStrictScaleSLA() {
 		if tps < 2000.0 {

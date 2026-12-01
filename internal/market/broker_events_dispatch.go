@@ -124,22 +124,7 @@ func listingDomainsMatchWant(listingDomains, wantDomains []string) bool {
 }
 
 func (b *Broker) markSeenWantID(wantID string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if _, dup := b.seenWants[wantID]; dup {
-		return false
-	}
-	nowUnix := time.Now().Unix()
-	if len(b.seenWants) >= 4096 {
-		cutoff := nowUnix - 3600
-		for k, ts := range b.seenWants {
-			if ts < cutoff || len(b.seenWants) >= 3072 {
-				delete(b.seenWants, k)
-			}
-		}
-	}
-	b.seenWants[wantID] = nowUnix
-	return true
+	return b.seenWants.MarkOnce(wantID)
 }
 
 func (b *Broker) dispatchVerifiedWant(ctx context.Context, body []byte, myNet string, nowMs, maxExpMs int64) {
@@ -150,10 +135,7 @@ func (b *Broker) dispatchVerifiedWant(ctx context.Context, body []byte, myNet st
 	if sw.Want.Pub == b.PubHex() || !b.fastJournalListingMatchesWant(sw.Want.Domains) { //nolint:contextcheck // external non-ctx dependency
 		return
 	}
-	b.mu.RLock()
-	_, dupPre := b.seenWants[sw.Want.WantID]
-	b.mu.RUnlock()
-	if dupPre {
+	if b.seenWants.Has(sw.Want.WantID) {
 		return
 	}
 	if bstack.VerifyArtifactRaw(sw.Want.Pub, sw.Sig, sw.Want.DomainTag(), sw.RawCBOR) != nil {

@@ -221,7 +221,12 @@ func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "X-Topics header with 1..15 topics is required"})
 		return
 	}
-	steak, err := n.Submit(r.Context(), raw, topics)
+	var steak overlay.Steak
+	if n.bridgeTrust != nil && n.bridgeTrust.Verify(r, raw) {
+		steak, err = n.SubmitBridgeVerified(r.Context(), raw, topics)
+	} else {
+		steak, err = n.Submit(r.Context(), raw, topics)
+	}
 	if err != nil {
 		code := http.StatusBadRequest
 		switch {

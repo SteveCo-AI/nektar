@@ -71,9 +71,9 @@ type Broker struct {
 	bboxWantByOffer      map[string]string // offerID -> wantID (for BuyerDeal/deliverKey wakeup)
 	bboxExpectedAt       map[string]int64  // offerID -> registered unix timestamp (bounded TTL eviction)
 	activeLoops          map[string]context.CancelFunc
-	seenWants            map[string]int64 // wantID -> seenUnix (bounded)
+	seenWants            *seenRing        // wantID O(1) FIFO ring (bounded)
 	seenBboxNonces       map[string]int64 // sender:nonce -> seenUnix (bounded replay guard)
-	seenLookupOutpoints  map[string]int64 // host|txid:vout -> seenUnix (bounded lookup dedup)
+	seenLookupOutpoints  *seenRing        // host|txid.vout O(1) FIFO ring (bounded lookup dedup)
 	inFlightBboxTxs      map[string]bool  // txid -> worker currently processing handleBboxItem
 	packs                []bstack.PackRef
 	bountyDoms           []string
@@ -174,9 +174,9 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 		bboxWantByOffer:      make(map[string]string),
 		bboxExpectedAt:       make(map[string]int64),
 		activeLoops:          make(map[string]context.CancelFunc),
-		seenWants:            make(map[string]int64),
+		seenWants:            newSeenRing(4096),
 		seenBboxNonces:       make(map[string]int64),
-		seenLookupOutpoints:  make(map[string]int64),
+		seenLookupOutpoints:  newSeenRing(maxSeenLookupOutpoints),
 		inFlightBboxTxs:      make(map[string]bool),
 		hubCursors:           make(map[string]int64),
 		dirtyCursors:         make(map[string]int64),

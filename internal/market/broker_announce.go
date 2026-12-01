@@ -295,11 +295,7 @@ func (b *Broker) quoteSweptWantEvent(ctx context.Context, ev bstack.MarketEvent,
 	if bstack.VerifyArtifactRaw(sw.Want.Pub, sw.Sig, sw.Want.DomainTag(), sw.RawCBOR) != nil {
 		return
 	}
-	b.mu.Lock()
-	if _, seen := b.seenWants[sw.Want.WantID]; !seen {
-		b.seenWants[sw.Want.WantID] = time.Now().Unix()
-	}
-	b.mu.Unlock()
+	b.seenWants.MarkOnce(sw.Want.WantID)
 	b.autoQuoteWant(ctx, sw.Want)
 }
 

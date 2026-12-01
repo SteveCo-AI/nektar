@@ -362,41 +362,14 @@ func (b *Broker) hasSeenLookupOutpoint(hubURL, txid string, vout uint32) bool {
 	if txid == "" {
 		return false
 	}
-	key := fmt.Sprintf("%s|%s.%d", hubURL, txid, vout)
-	b.mu.RLock()
-	_, ok := b.seenLookupOutpoints[key]
-	b.mu.RUnlock()
-	return ok
+	return b.seenLookupOutpoints.Has(fmt.Sprintf("%s|%s.%d", hubURL, txid, vout))
 }
 
-func (b *Broker) markLookupOutpointSeen(hubURL, txid string, vout uint32, now int64) {
+func (b *Broker) markLookupOutpointSeen(hubURL, txid string, vout uint32, _ int64) {
 	if txid == "" {
 		return
 	}
-	key := fmt.Sprintf("%s|%s.%d", hubURL, txid, vout)
-	b.mu.Lock()
-	if b.seenLookupOutpoints == nil {
-		b.seenLookupOutpoints = make(map[string]int64, 256)
-	}
-	if len(b.seenLookupOutpoints) >= maxSeenLookupOutpoints {
-		cutoff := now - 1800
-		for k, ts := range b.seenLookupOutpoints {
-			if ts < cutoff {
-				delete(b.seenLookupOutpoints, k)
-			}
-		}
-		if len(b.seenLookupOutpoints) >= maxSeenLookupOutpoints {
-			target := maxSeenLookupOutpoints * 3 / 4
-			for k := range b.seenLookupOutpoints {
-				delete(b.seenLookupOutpoints, k)
-				if len(b.seenLookupOutpoints) <= target {
-					break
-				}
-			}
-		}
-	}
-	b.seenLookupOutpoints[key] = now
-	b.mu.Unlock()
+	b.seenLookupOutpoints.MarkOnce(fmt.Sprintf("%s|%s.%d", hubURL, txid, vout))
 }
 
 func (b *Broker) getLastPollSeq(hubURL, qKey string) int64 {

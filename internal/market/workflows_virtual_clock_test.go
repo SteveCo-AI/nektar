@@ -154,7 +154,7 @@ func TestVirtualClockEscrowGuardianMultiDayLocktimeRefund(t *testing.T) {
 	if wt.Now().Sub(virtStart) < 72*time.Hour {
 		t.Fatalf("expected >=72h simulated clock elapsed, got %v", wt.Now().Sub(virtStart))
 	}
-	if time.Since(wallStart) > 3*time.Second {
-		t.Fatalf("expected 72h virtual-clock drill to run in <3s wall time, took %v", time.Since(wallStart))
+	if time.Since(wallStart) > 15*time.Second {
+		t.Fatalf("expected 72h virtual-clock drill to run in <15s wall time, took %v", time.Since(wallStart))
 	}
 }

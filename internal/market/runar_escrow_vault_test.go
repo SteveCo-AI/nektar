@@ -60,6 +60,7 @@ func newTestNodeForEscrow(t *testing.T, sharedPort *chain.Port) (*memory.Service
 	eng := NewEngine(mem, pol)
 	disc := discovery.New(mem, nil, nil)
 	brk := NewBroker(mem, eng, disc, BrokerConfig{})
+	t.Cleanup(func() { brk.Stop() })
 	pol.ZeroConfMaxSats = 10_000
 	pol.SetEscrowMode(EscrowModeAlways, 1)
 	return mem, eng, brk

@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/server"
 )
 
@@ -92,7 +91,7 @@ func cmdHubLifecycle(sub string, args []string) error {
 		}
 	}
 	if sub == "status" {
-		printHubEarningsStatus(dir, isNative)
+		printHubReadyzAndStats(dir, isNative)
 	}
 	return nil
 }
@@ -108,9 +107,9 @@ func runNativeHubLifecycle(sub, dir string) (bool, error) {
 			_ = exec.CommandContext(ctx, "systemctl", "stop", "nektar-hub").Run()
 		}
 		if stopped {
-			fmt.Printf("Stopped native nektar hub in %s\n", dir)
+			fmt.Printf("Stopped native nektar overlay host in %s\n", dir)
 		} else {
-			fmt.Printf("No running native hub process found in %s\n", dir)
+			fmt.Printf("No running native overlay host process found in %s\n", dir)
 		}
 		return true, nil
 	case "logs":
@@ -129,11 +128,16 @@ func runNativeHubLifecycle(sub, dir string) (bool, error) {
 		}
 		return true, fmt.Errorf("no hub log found at %s", hubLogPath)
 	case "status":
-		if info, ok := server.DetectLiveDaemon(hubDataDir); ok && info != nil {
-			fmt.Printf("native hub : UP (pid=%d · %s · url=%s)\n", info.PID, info.Network, info.URL)
-		} else {
-			fmt.Printf("native hub : STOPPED (start with `nektar hub up --dir %q`)\n", dir)
+		port := readHubEnvPort(dir)
+		hc := &http.Client{Timeout: 2 * time.Second}
+		if resp, err := httpGetWithContext(hc, "http://127.0.0.1:"+port+"/readyz"); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				fmt.Printf("native hub : READY (http://127.0.0.1:%s)\n", port)
+				return false, nil
+			}
 		}
+		fmt.Printf("native hub : STOPPED (start with `nektar hub up --dir %q`)\n", dir)
 		return false, nil
 	default:
 		return false, nil
@@ -183,21 +187,21 @@ func runDockerHubLifecycle(sub, compose string) error {
 func readHubEnvPort(dir string) string {
 	raw, err := os.ReadFile(filepath.Join(dir, ".env"))
 	if err != nil {
-		return DefaultLocalPort
+		return "18421"
 	}
 	for ln := range strings.SplitSeq(string(raw), "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(ln), "=")
 		v = strings.TrimSpace(v)
-		if ok && k == "NEKTAR_HTTP_PORT" && v != "" {
+		if ok && (k == "NEKTAR_HUB_PORT" || k == "NEKTAR_HTTP_PORT") && v != "" {
 			if _, pErr := strconv.Atoi(v); pErr == nil {
 				return v
 			}
 		}
 	}
-	return DefaultLocalPort
+	return "18421"
 }
 
-func printHubEarningsStatus(dir string, isNative bool) {
+func printHubReadyzAndStats(dir string, isNative bool) {
 	fmt.Printf("\nhub dir : %s", dir)
 	if isNative {
 		fmt.Print(" (native systemd)")
@@ -205,32 +209,20 @@ func printHubEarningsStatus(dir string, isNative bool) {
 	fmt.Println()
 	port := readHubEnvPort(dir)
 	hc := &http.Client{Timeout: 3 * time.Second}
-	for _, path := range []string{"/hub/v1/hub/earnings", "/v1/hub/earnings"} {
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1:"+port+path, nil)
-		if err != nil {
-			continue
-		}
-		resp, err := hc.Do(req)
-		if err != nil {
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			continue
-		}
-		var res struct {
-			Role     string                 `json:"role"`
-			Earnings hub.FeeEarningsSummary `json:"earnings"`
-		}
-		if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&res) == nil {
-			fmt.Printf("role    : %s\n", res.Role)
-			fmt.Printf("earned  : %d sats total (%d sats 24h, %d mined, %d unmined fast)\n",
-				res.Earnings.TotalEarnedSats, res.Earnings.Earned24hSats, res.Earnings.MinedEarnedSats, res.Earnings.UnminedFastSats)
-			fmt.Printf("egress  : %d events billed across %d account(s) (flagged payers: %d)\n",
-				res.Earnings.TotalEgressDelivered, res.Earnings.ActiveCreditAccounts, res.Earnings.FlaggedPayers)
+	if resp, err := httpGetWithContext(hc, "http://127.0.0.1:"+port+"/readyz"); err == nil {
+		var rMap map[string]any
+		if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&rMap) == nil {
+			fmt.Printf("readyz  : status=%v network=%v topics=%v lookups=%v\n", rMap["status"], rMap["network"], rMap["topics"], rMap["lookups"])
 		}
 		resp.Body.Close()
-		break
+	}
+	if resp, err := httpGetWithContext(hc, "http://127.0.0.1:"+port+"/admin/stats"); err == nil {
+		var sMap map[string]any
+		if resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&sMap) == nil {
+			raw, _ := json.Marshal(sMap)
+			fmt.Printf("stats   : %s\n", string(raw))
+		}
+		resp.Body.Close()
 	}
 }
 
@@ -259,9 +251,5 @@ func cmdHubTemplate(args []string) error {
 			return nil
 		}
 	}
-	if strings.HasSuffix(rel, ".yaml") || strings.HasSuffix(rel, ".yml") {
-		fmt.Print(embeddedHubComposeYAML)
-		return nil
-	}
-	return fmt.Errorf("template %q not found locally (offline-safe mode never pulls mutable templates from GitHub master)", kind)
+	return fmt.Errorf("template %s not found locally (check deploy/hub/templates/%s)", kind, rel)
 }

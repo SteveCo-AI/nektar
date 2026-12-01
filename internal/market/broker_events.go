@@ -1,26 +1,21 @@
 package market
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
-	"maps"
 	"math/rand/v2"
 	"net/http"
-	"os"
-	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
-	"github.com/kryptokrates/nektar/internal/discovery"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/store"
 )
+
+const maxSeenLookupOutpoints = 65536
 
 func (b *Broker) isPlaneConnected(hubURL string) bool {
 	b.mu.RLock()
@@ -41,12 +36,62 @@ func (b *Broker) setPlaneConnected(hubURL string, live bool) {
 	b.mu.Unlock()
 }
 
+// WakeLookup triggers an immediate non-blocking adaptive POST /lookup sweep across active overlay hosts.
+func (b *Broker) WakeLookup() {
+	if b == nil || b.lookupWakeCh == nil {
+		return
+	}
+	select {
+	case b.lookupWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// LiquidityMetrics reports local deal settlement and overlay wakeup telemetry.
+func (b *Broker) LiquidityMetrics() map[string]any {
+	if b == nil {
+		return map[string]any{}
+	}
+	var buyerTotal, settled, zeroOffers int
+	if b.mem != nil && b.mem.DB() != nil {
+		deals, _ := b.mem.DB().ListDeals(200)
+		for _, d := range deals {
+			if d.Role != "buyer" {
+				continue
+			}
+			buyerTotal++
+			if d.Status == "settled" {
+				settled++
+			} else if len(d.ChosenOfferJSON) == 0 && (d.Status == "failed" || d.Status == "no_offers" || strings.Contains(strings.ToLower(d.Error), "no offer")) {
+				zeroOffers++
+			}
+		}
+	}
+	var fillRate, zeroRate float64
+	if buyerTotal > 0 {
+		fillRate = float64(settled) / float64(buyerTotal)
+		zeroRate = float64(zeroOffers) / float64(buyerTotal)
+	}
+	activePeers := 0
+	if b.disc != nil {
+		activePeers = len(b.disc.Peers())
+	}
+	return map[string]any{
+		"fillRate":       fillRate,
+		"zeroRate":       zeroRate,
+		"hubSupplyShare": 0.0,
+		"activePeers":    activePeers,
+		"sseWakes":       b.sseWakes.Load(),
+		"pollWakes":      b.pollWakes.Load(),
+		"bboxWakes":      b.bboxWakes.Load(),
+	}
+}
+
 // electedPlaneTopics computes the exact topic-selective BRC-223 interest set for this agent
 // (RFC-004 §4.3 — ZERO mandatory 16-nibble firehose subscription):
-//   - Directory lane (`bstack.LaneOf(net, bstack.DirDomain)`)
 //   - Identity & storage (`tm_finger`, `tm_bstore_<bucket>`)
 //   - Native Lightweb bbox settlement (`tm_bbox_<office>`)
-//   - Specific semantic `dom_*` / `ont_*` topics (and their owning nibble lane) ONLY for active listings & wants
+//   - Specific semantic `dom_*` / `ont_*` topics (and their owning `a..p` shard lane) ONLY for active listings & wants
 func (b *Broker) electedPlaneTopics() []string {
 	netName := "testnet"
 	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().Network() != "" {
@@ -55,13 +100,11 @@ func (b *Broker) electedPlaneTopics() []string {
 	seen := make(map[string]bool, 16)
 	out := make([]string, 0, 16)
 	add := func(t string) {
-		if t = strings.TrimSpace(t); t != "" && !seen[t] {
+		if t = strings.TrimSpace(t); t != "" && bstack.CheckBRC87Topic(t) == nil && !seen[t] {
 			seen[t] = true
 			out = append(out, t)
 		}
 	}
-
-	add(bstack.LaneOf(netName, bstack.DirDomain))
 
 	b.mu.RLock()
 	office := b.cfg.BboxOffice
@@ -75,12 +118,17 @@ func (b *Broker) electedPlaneTopics() []string {
 
 	normOffice := bstack.NormalizeBboxOffice(office)
 	add("tm_bbox_" + normOffice)
-	defaultOffice := bstack.NormalizeBboxOffice("nektar")
-	if defaultOffice != normOffice {
-		add("tm_bbox_" + defaultOffice)
+	if b.disc != nil {
+		tCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		for _, t := range b.disc.CarriedTopicsWithPrefix(tCtx, nil, "tm_bbox_") {
+			add(t)
+		}
+		for _, t := range b.disc.CarriedTopicsWithPrefix(tCtx, nil, "tm_bstore_") {
+			add(t)
+		}
+		cancel()
 	}
 	add("tm_finger")
-	add("tm_bstore_" + bstack.NormalizeBstoreBucket("nektar"))
 
 	addDomain := func(d string) {
 		d = strings.TrimSpace(d)
@@ -118,10 +166,7 @@ func (b *Broker) handlePlaneDelivery(ctx context.Context, hubURL string, seq int
 	if !strings.HasPrefix(topic, "tm_nektar_") {
 		return false
 	}
-	myNet := b.mem.Chain().Network()
-	isLive := myNet == "main" || myNet == "testnet"
-	offchainAds := os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1"
-	_, tx, pErr := bstack.ParseCarrierBEEF(rawBEEF, !isLive || offchainAds)
+	_, tx, pErr := bstack.ParseCarrierBEEF(rawBEEF)
 	if pErr != nil || tx == nil {
 		return false
 	}
@@ -134,6 +179,7 @@ func (b *Broker) handlePlaneDelivery(ctx context.Context, hubURL string, seq int
 		if !isNkt {
 			continue
 		}
+		b.markLookupOutpointSeen(hubURL, txidStr, uint32(vout), time.Now().Unix())
 		b.sseWakes.Add(1)
 		if b.handleMarketEvent(ctx, bstack.MarketEvent{
 			Seq:     seq,
@@ -149,52 +195,8 @@ func (b *Broker) handlePlaneDelivery(ctx context.Context, hubURL string, seq int
 	return false
 }
 
-type hubEgressGetReq struct {
-	client   *http.Client
-	urlStr   string
-	authKind string
-	hubURL   string
-	cursor   int64
-	extra    string
-	setPub   bool
-}
-
-func (b *Broker) doHubEgressGet(ctx context.Context, r hubEgressGetReq) (*http.Response, int, error) {
-	for attempt := range 2 {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.urlStr, nil)
-		if err != nil {
-			return nil, 0, err
-		}
-		if r.setPub {
-			if pub := b.PubHex(); pub != "" {
-				req.Header.Set("X-Nektar-Pub", pub)
-			}
-		}
-		b.attachHubEgressAuth(req, r.authKind, r.hubURL, r.cursor, r.extra)
-		resp, err := r.client.Do(req)
-		if err != nil {
-			return nil, 0, err
-		}
-		if resp.StatusCode == http.StatusPaymentRequired && attempt == 0 {
-			minTopup, _ := strconv.ParseUint(strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
-			resp.Body.Close()
-			if _, tErr := b.disc.TopUpHubEgressCredits(ctx, r.hubURL, minTopup, b.PubHex()); tErr == nil {
-				continue
-			}
-			return nil, http.StatusPaymentRequired, fmt.Errorf("%s 402 at %s", r.authKind, r.hubURL)
-		}
-		if resp.StatusCode != http.StatusOK {
-			code := resp.StatusCode
-			resp.Body.Close()
-			return nil, code, fmt.Errorf("%s HTTP %d at %s", r.authKind, code, r.hubURL)
-		}
-		return resp, http.StatusOK, nil
-	}
-	return nil, 0, fmt.Errorf("%s empty response at %s", r.authKind, r.hubURL)
-}
-
-// ReconnectStreams refreshes active Hub SSE streams, BRC-223 UDP multicast interest,
-// and local loopback engineask.Asker topic leases whenever local SellListings change at runtime.
+// ReconnectStreams refreshes active host lookup loops, BRC-223 UDP multicast interest,
+// and local loopback engineask.Asker topic leases whenever local SellListings or wants change.
 func (b *Broker) ReconnectStreams() {
 	if b == nil {
 		return
@@ -207,10 +209,6 @@ func (b *Broker) ReconnectStreams() {
 	elected := b.electedPlaneTopics()
 	b.mu.Lock()
 	fab := b.fabricSub
-	for h, cancel := range b.activeLoops {
-		cancel()
-		delete(b.activeLoops, h)
-	}
 	b.mu.Unlock()
 	if fab != nil {
 		fab.SetTopics(elected)
@@ -218,11 +216,12 @@ func (b *Broker) ReconnectStreams() {
 	if started && runCtx != nil && runCtx.Err() == nil {
 		b.ensureHostLoops(runCtx)
 		b.syncLocalEngineAskers(runCtx, elected)
+		b.WakeLookup()
 	}
 }
 
 func (b *Broker) ensureHostLoops(ctx context.Context) {
-	active := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
+	active := b.disc.ActiveHosts()
 	activeSet := make(map[string]bool, len(active))
 	for _, h := range active {
 		activeSet[h] = true
@@ -256,399 +255,256 @@ func (b *Broker) startHostLoopIfMissing(ctx context.Context, h string) {
 	b.activeLoops[h] = cancel
 	b.mu.Unlock()
 	b.wg.Go(func() {
-		b.sseHostLoop(hCtx, h)
+		b.lookupHostLoop(hCtx, h)
 	})
 }
 
-func (b *Broker) loadCursor(hubURL string) int64 {
-	b.cursorMu.Lock()
-	defer b.cursorMu.Unlock()
-	if b.hubCursors == nil {
-		b.hubCursors = make(map[string]int64)
-	}
-	if v, ok := b.hubCursors[hubURL]; ok {
-		return v
-	}
-	var v int64
-	if b.mem != nil && b.mem.DB() != nil {
-		ok, _ := b.mem.DB().GetJSON("hub_cursor:"+hubURL, &v)
-		if !ok {
-			v = 0
+func (b *Broker) flushDirtyCursors() {}
+
+// lookupHostLoop runs LightBSV's stateless wakeup fallback alongside `interest-relay`:
+// polite adaptive free `POST /lookup` queries (`ls_nektar` live class + `WakeBbox` when deals are active)
+// with zero Hub SSE (`GET /events`) or custom `/sync` endpoints.
+func (b *Broker) lookupHostLoop(ctx context.Context, hubURL string) {
+	connected := false
+	markUp := func(up bool) {
+		if up == connected {
+			return
+		}
+		connected = up
+		if up {
+			b.setPlaneConnected(hubURL, true)
+			b.sseConnected.Add(1)
+			b.signalSSEConnected()
+		} else {
+			b.sseConnected.Add(-1)
+			b.setPlaneConnected(hubURL, false)
 		}
 	}
-	b.hubCursors[hubURL] = v
-	return v
-}
+	defer func() {
+		markUp(false)
+	}()
 
-func (b *Broker) saveCursor(hubURL string, seq int64) {
-	if seq <= 0 {
-		return
-	}
-	var flushBatch map[string]int64
-	b.cursorMu.Lock()
-	if b.hubCursors == nil {
-		b.hubCursors = make(map[string]int64)
-	}
-	if b.dirtyCursors == nil {
-		b.dirtyCursors = make(map[string]int64)
-	}
-	cur, loaded := b.hubCursors[hubURL]
-	if !loaded && b.mem != nil && b.mem.DB() != nil {
-		_, _ = b.mem.DB().GetJSON("hub_cursor:"+hubURL, &cur)
-		b.hubCursors[hubURL] = cur
-	}
-	if seq > cur {
-		b.hubCursors[hubURL] = seq
-		b.dirtyCursors[hubURL] = seq
-		b.cursorDirtyN++
-		if b.cursorDirtyN >= 250 {
-			flushBatch = make(map[string]int64, len(b.dirtyCursors))
-			maps.Copy(flushBatch, b.dirtyCursors)
-			clear(b.dirtyCursors)
-			b.cursorDirtyN = 0
-		}
-	}
-	b.cursorMu.Unlock()
-	if len(flushBatch) > 0 && b.mem != nil && b.mem.DB() != nil {
-		for k, v := range flushBatch {
-			if err := b.mem.DB().SetJSON("hub_cursor:"+k, v); err != nil {
-				log.Printf("market: save hub_cursor %s=%d: %v", k, v, err)
-			}
-		}
-	}
-}
-
-func (b *Broker) flushDirtyCursors() {
-	if b == nil || b.mem == nil || b.mem.DB() == nil {
-		return
-	}
-	b.cursorMu.Lock()
-	if len(b.dirtyCursors) == 0 {
-		b.cursorMu.Unlock()
-		return
-	}
-	batch := make(map[string]int64, len(b.dirtyCursors))
-	maps.Copy(batch, b.dirtyCursors)
-	clear(b.dirtyCursors)
-	b.cursorDirtyN = 0
-	b.cursorMu.Unlock()
-	for k, v := range batch {
-		if err := b.mem.DB().SetJSON("hub_cursor:"+k, v); err != nil {
-			log.Printf("market: flush hub_cursor %s=%d: %v", k, v, err)
-		}
-	}
-}
-
-func (b *Broker) resetCursor(hubURL string) {
-	b.cursorMu.Lock()
-	if b.hubCursors == nil {
-		b.hubCursors = make(map[string]int64)
-	}
-	b.hubCursors[hubURL] = 0
-	if b.dirtyCursors != nil {
-		delete(b.dirtyCursors, hubURL)
-	}
-	b.cursorMu.Unlock()
-	if b.mem != nil && b.mem.DB() != nil {
-		if err := b.mem.DB().SetJSON("hub_cursor:"+hubURL, int64(0)); err != nil {
-			log.Printf("market: reset hub_cursor %s=0: %v", hubURL, err)
-		}
-	}
-}
-
-func (b *Broker) attachHubEgressAuth(req *http.Request, action, hubURL string, cursor int64, domainsCSV string) {
-	if b == nil || b.engine == nil || b.engine.signer == nil {
-		return
-	}
-	if pub, ts, nonce, sig, err := discovery.SignEgressAuthHeaders(b.engine.signer, action, hubURL, cursor, domainsCSV); err == nil {
-		req.Header.Set("X-Nektar-Pub", pub)
-		req.Header.Set("X-Nektar-Ts", ts)
-		req.Header.Set("X-Nektar-Nonce", nonce)
-		req.Header.Set("X-Nektar-Sig", sig)
-	}
-}
-
-// sseHostLoop maintains a domain/pubkey-filtered SSE stream on GET /events (alongside BRC-223 fabric)
-// with zero legacy HTTP pseudo-plane probing.
-func (b *Broker) sseHostLoop(ctx context.Context, hubURL string) {
-	backoff := 250 * time.Millisecond
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		ok, retryQuick, fatal := b.consumeSSEHostOnce(ctx, hubURL)
-		if fatal || ctx.Err() != nil {
-			return
+		ok := b.pollHostOnce(ctx, hubURL)
+		markUp(ok)
+		if b.hasPendingBboxActivity() {
+			b.WakeBbox()
 		}
-		if retryQuick {
-			backoff = 100 * time.Millisecond
-			continue
-		}
-		backoff = b.sleepReconnectBackoff(ctx, backoff, ok)
-	}
-}
 
-func (b *Broker) sleepReconnectBackoff(ctx context.Context, backoff time.Duration, reset bool) time.Duration {
-	if reset {
-		backoff = 250 * time.Millisecond
-	}
-	jitter := time.Duration(float64(backoff) * (0.5 + rand.Float64()))
-	select {
-	case <-ctx.Done():
-	case <-time.After(jitter):
-	}
-	if backoff < 2*time.Second {
-		backoff *= 2
-	}
-	return backoff
-}
-
-func (b *Broker) buildSSEEventsURL(hubURL string, cursor int64) (string, string) {
-	urlStr := fmt.Sprintf("%s/events?cursor=%d&format=slim", strings.TrimRight(hubURL, "/"), cursor)
-	fj := b.engine.FastJournal()
-	if fj == nil {
-		return urlStr, ""
-	}
-	listings, lErr := fj.CachedListings(b.mem.DB())
-	if lErr != nil {
-		return urlStr, ""
-	}
-	if len(listings) == 0 {
-		return urlStr + "&kinds=offer", ""
-	}
-	domainsCSV, hasWild := activeListedDomainsCSV(listings)
-	if !hasWild && domainsCSV != "" {
-		return urlStr + "&domains=" + domainsCSV, domainsCSV
-	}
-	return urlStr, ""
-}
-
-func activeListedDomainsCSV(listings []store.SellListing) (string, bool) {
-	domSeen := make(map[string]bool, 8)
-	var listedDoms []string
-	for i := range listings {
-		if !listings[i].Active {
-			continue
-		}
-		for _, d := range listings[i].Domains {
-			dl := strings.ToLower(strings.TrimSpace(d))
-			if dl == "*" {
-				return "", true
-			}
-			if dl != "" && !domSeen[dl] {
-				domSeen[dl] = true
-				listedDoms = append(listedDoms, dl)
-			}
-		}
-	}
-	return strings.Join(listedDoms, ","), false
-}
-
-func (b *Broker) consumeSSEHostOnce(ctx context.Context, hubURL string) (connected, retryQuick, fatal bool) {
-	cursor := b.loadCursor(hubURL)                            //nolint:contextcheck // external non-ctx dependency
-	urlStr, domainsCSV := b.buildSSEEventsURL(hubURL, cursor) //nolint:contextcheck // external non-ctx dependency
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-	if err != nil {
-		return false, false, true
-	}
-	if cursor > 0 {
-		req.Header.Set("Last-Event-ID", strconv.FormatInt(cursor, 10))
-	}
-	if pub := b.PubHex(); pub != "" {
-		req.Header.Set("X-Nektar-Pub", pub)
-	}
-	b.attachHubEgressAuth(req, "hub_events", hubURL, cursor, domainsCSV)
-	resp, err := b.sseClient.Do(req)
-	if err == nil && resp.StatusCode == http.StatusPaymentRequired {
-		minTopup, _ := strconv.ParseUint(strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Satoshis-Required")), 10, 64)
-		resp.Body.Close()
-		if _, tErr := b.disc.TopUpHubEgressCredits(ctx, hubURL, minTopup, b.PubHex()); tErr == nil {
-			return false, true, false
-		}
+		wait := b.nextLookupInterval(ok)
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
-		case <-time.After(3 * time.Second):
-		}
-		return false, false, false
-	}
-	if err != nil || resp.StatusCode != http.StatusOK {
-		if resp != nil {
-			resp.Body.Close()
-		}
-		return false, false, false
-	}
-	defer resp.Body.Close()
-	if lsStr := strings.TrimSpace(resp.Header.Get("X-Nektar-Latest-Seq")); lsStr != "" {
-		if latest, pErr := strconv.ParseInt(lsStr, 10, 64); pErr == nil && latest < cursor {
-			b.resetCursor(hubURL) //nolint:contextcheck // external non-ctx dependency
-		}
-	}
-	b.setPlaneConnected(hubURL, true)
-	b.sseConnected.Add(1)
-	b.signalSSEConnected()
-	defer func() {
-		b.sseConnected.Add(-1)
-		b.setPlaneConnected(hubURL, false)
-	}()
-
-	b.scanSSEEventStream(ctx, hubURL, resp.Body)
-	return true, false, false
-}
-
-func (b *Broker) scanSSEEventStream(ctx context.Context, hubURL string, body io.Reader) {
-	sc := bufio.NewScanner(body)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	dispatchCh, stopWorkers := b.startFastSSEWorkers(ctx, hubURL)
-	defer stopWorkers()
-
-	var pendingEvent string
-	for sc.Scan() {
-		line := sc.Text()
-		if after, ok := strings.CutPrefix(line, "event: "); ok {
-			pendingEvent = strings.TrimSpace(after)
-			continue
-		}
-		if !strings.HasPrefix(line, "data: ") {
-			continue
-		}
-		evType := pendingEvent
-		pendingEvent = ""
-		if b.dispatchSSEDataLine(ctx, hubURL, evType, strings.TrimPrefix(line, "data: "), dispatchCh) {
+			timer.Stop()
 			return
+		case <-b.lookupWakeCh:
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }
 
-func (b *Broker) startFastSSEWorkers(ctx context.Context, hubURL string) (chan bstack.MarketEvent, func()) {
-	if b.engine.FastJournal() == nil {
-		return nil, func() {}
-	}
-	dispatchCh := make(chan bstack.MarketEvent, 512)
-	var dispatchWG sync.WaitGroup
-	for range 8 {
-		dispatchWG.Go(func() {
-			for ev := range dispatchCh {
-				if !b.handleMarketEvent(ctx, ev) {
-					b.saveCursor(hubURL, ev.Seq) //nolint:contextcheck // external non-ctx dependency
-				}
-			}
-		})
-	}
-	return dispatchCh, func() {
-		close(dispatchCh)
-		dispatchWG.Wait()
-	}
+func (b *Broker) hasPendingBboxActivity() bool {
+	b.mu.RLock()
+	hasBbox := len(b.bboxReplies) > 0 || len(b.bboxExpected) > 0 || len(b.pendingSales) > 0
+	b.mu.RUnlock()
+	return hasBbox
 }
 
-func (b *Broker) dispatchSSEDataLine(ctx context.Context, hubURL, evType, raw string, dispatchCh chan bstack.MarketEvent) bool {
-	if b.handleSSEControlEvent(ctx, hubURL, evType, raw) {
+func (b *Broker) hasInFlightDealActivity() bool {
+	b.mu.RLock()
+	active := len(b.offerInbox) > 0 || len(b.bboxReplies) > 0 || len(b.bboxExpected) > 0 || len(b.pendingSales) > 0
+	b.mu.RUnlock()
+	if active {
 		return true
 	}
-	if evType == "cursor_reset" || evType == "bbox_wake" {
-		return false
+	netName := ""
+	if b.mem != nil && b.mem.Chain() != nil {
+		netName = b.mem.Chain().Network()
 	}
-	var ev bstack.MarketEvent
-	if json.Unmarshal([]byte(raw), &ev) != nil {
-		return false
-	}
-	b.sseWakes.Add(1)
-	if dispatchCh != nil {
-		select {
-		case dispatchCh <- ev:
-		case <-ctx.Done():
-		}
-		return false
-	}
-	if prev := b.loadCursor(hubURL); prev > 0 && ev.Seq > prev+1 { //nolint:contextcheck // external non-ctx dependency
-		b.pollHostOnce(ctx, hubURL)
-	}
-	if !b.handleMarketEvent(ctx, ev) {
-		b.saveCursor(hubURL, ev.Seq) //nolint:contextcheck // external non-ctx dependency
+	if netName == "memory" || netName == "regtest" {
+		return len(b.activeListingDomains()) > 0
 	}
 	return false
 }
 
-func (b *Broker) handleSSEControlEvent(ctx context.Context, hubURL, evType, raw string) (shouldBreak bool) {
-	switch evType {
-	case "cursor_reset":
-		b.resetCursor(hubURL) //nolint:contextcheck // external non-ctx dependency
-		return false
-	case "gap":
-		return true
-	case "bbox_wake":
-		var bw struct {
-			Pub string `json:"pub"`
-		}
-		if json.Unmarshal([]byte(raw), &bw) == nil && (bw.Pub == "" || strings.EqualFold(bw.Pub, b.PubHex())) {
-			b.WakeBbox()
-		}
-		return false
-	case "payment_required":
-		var pr struct {
-			MinTopupSats uint64 `json:"minTopupSats"`
-		}
-		_ = json.Unmarshal([]byte(raw), &pr)
-		if _, err := b.disc.TopUpHubEgressCredits(ctx, hubURL, pr.MinTopupSats, b.PubHex()); err != nil {
-			log.Printf("market: top up hub egress credits %s: %v", hubURL, err)
-		}
-		return true
-	default:
-		return false
+func (b *Broker) nextLookupInterval(lastOK bool) time.Duration {
+	if !lastOK {
+		return time.Duration(float64(500*time.Millisecond) * (0.75 + 0.5*rand.Float64()))
 	}
+	netName := "testnet"
+	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().Network() != "" {
+		netName = b.mem.Chain().Network()
+	}
+	if b.hasInFlightDealActivity() {
+		switch netName {
+		case "memory":
+			return 60 * time.Millisecond
+		case "regtest":
+			return 150 * time.Millisecond
+		default:
+			return 750 * time.Millisecond
+		}
+	}
+	if netName == "memory" || netName == "regtest" {
+		return 500 * time.Millisecond
+	}
+	if len(b.activeListingDomains()) > 0 {
+		return 4 * time.Second
+	}
+	return 15 * time.Second
 }
 
-func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) {
-	for range 50 {
-		cursor := b.loadCursor(hubURL) //nolint:contextcheck // external non-ctx dependency
-		resp, _, err := b.doHubEgressGet(ctx, hubEgressGetReq{
-			client: b.httpClient, urlStr: fmt.Sprintf("%s/sync?cursor=%d", strings.TrimRight(hubURL, "/"), cursor),
-			authKind: "hub_sync", hubURL: hubURL, cursor: cursor,
-		})
-		if err != nil {
-			return
-		}
-		if lsStr := strings.TrimSpace(resp.Header.Get("X-Nektar-Latest-Seq")); lsStr != "" {
-			if latest, pErr := strconv.ParseInt(lsStr, 10, 64); pErr == nil && latest < cursor {
-				b.resetCursor(hubURL) //nolint:contextcheck // external non-ctx dependency
-				cursor = 0
+func (b *Broker) hasSeenLookupOutpoint(hubURL, txid string, vout uint32) bool {
+	if txid == "" {
+		return false
+	}
+	key := fmt.Sprintf("%s|%s.%d", hubURL, txid, vout)
+	b.mu.RLock()
+	_, ok := b.seenLookupOutpoints[key]
+	b.mu.RUnlock()
+	return ok
+}
+
+func (b *Broker) markLookupOutpointSeen(hubURL, txid string, vout uint32, now int64) {
+	if txid == "" {
+		return
+	}
+	key := fmt.Sprintf("%s|%s.%d", hubURL, txid, vout)
+	b.mu.Lock()
+	if b.seenLookupOutpoints == nil {
+		b.seenLookupOutpoints = make(map[string]int64, 256)
+	}
+	if len(b.seenLookupOutpoints) >= maxSeenLookupOutpoints {
+		cutoff := now - 1800
+		for k, ts := range b.seenLookupOutpoints {
+			if ts < cutoff {
+				delete(b.seenLookupOutpoints, k)
 			}
 		}
-		var items []hub.StoredEvent
-		dErr := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&items)
-		resp.Body.Close()
-		if dErr != nil || len(items) == 0 {
-			return
-		}
-		b.pollWakes.Add(1)
-		maxSeq, hitRetryable := b.processPolledEvents(ctx, items)
-		if maxSeq <= cursor {
-			return
-		}
-		b.saveCursor(hubURL, maxSeq) //nolint:contextcheck // external non-ctx dependency
-		if hitRetryable || len(items) < 200 {
-			return
+		if len(b.seenLookupOutpoints) >= maxSeenLookupOutpoints {
+			target := maxSeenLookupOutpoints * 3 / 4
+			for k := range b.seenLookupOutpoints {
+				delete(b.seenLookupOutpoints, k)
+				if len(b.seenLookupOutpoints) <= target {
+					break
+				}
+			}
 		}
 	}
+	b.seenLookupOutpoints[key] = now
+	b.mu.Unlock()
 }
 
-func (b *Broker) processPolledEvents(ctx context.Context, items []hub.StoredEvent) (int64, bool) {
-	var maxSeq int64
-	for _, it := range items {
-		retryable := b.handleMarketEvent(ctx, bstack.MarketEvent{
-			Seq:        it.Seq,
-			Topic:      it.Topic,
-			TxID:       it.TxID,
-			Vout:       it.Vout,
-			AdmittedAt: it.AdmittedAt,
-			Payload:    it.Payload,
-			BEEF:       it.BEEF,
+func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) bool {
+	queries := b.buildLiveLookupQueries()
+	reached := false
+	now := time.Now().Unix()
+	for _, q := range queries {
+		qRaw, err := json.Marshal(map[string]any{
+			"service": bstack.LookupService,
+			"query":   q,
 		})
-		if retryable {
-			return maxSeq, true
+		if err != nil {
+			continue
 		}
-		if it.Seq > maxSeq {
-			maxSeq = it.Seq
+		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		req, rErr := http.NewRequestWithContext(pCtx, http.MethodPost, strings.TrimRight(hubURL, "/")+"/lookup", bytes.NewReader(qRaw))
+		if rErr != nil {
+			cancel()
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := b.httpClient.Do(req)
+		if doErr != nil {
+			cancel()
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			cancel()
+			continue
+		}
+		reached = true
+		var ans struct {
+			Result []bstack.MarketEvent `json:"result"`
+		}
+		dErr := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&ans)
+		_ = resp.Body.Close()
+		cancel()
+		if dErr != nil || len(ans.Result) == 0 {
+			continue
+		}
+		for _, ev := range ans.Result {
+			if b.hasSeenLookupOutpoint(hubURL, ev.TxID, ev.Vout) {
+				continue
+			}
+			b.pollWakes.Add(1)
+			retryable := b.handleMarketEvent(ctx, ev)
+			if !retryable {
+				b.markLookupOutpointSeen(hubURL, ev.TxID, ev.Vout, now)
+			}
 		}
 	}
-	return maxSeq, false
+	return reached
+}
+
+func (b *Broker) buildLiveLookupQueries() []bstack.MarketQuery {
+	var listings []store.SellListing
+	if b.mem != nil && b.mem.DB() != nil {
+		if fj := b.engine.FastJournal(); fj != nil {
+			listings, _ = fj.CachedListings(b.mem.DB())
+		} else {
+			listings, _ = b.mem.DB().ListSellListings()
+		}
+	}
+	b.mu.RLock()
+	hasOpenWants := len(b.offerInbox) > 0
+	var wantDoms []string
+	for d, n := range b.wantDomains {
+		if n > 0 {
+			wantDoms = append(wantDoms, d)
+		}
+	}
+	b.mu.RUnlock()
+
+	if len(listings) == 0 && !hasOpenWants && len(wantDoms) == 0 {
+		return []bstack.MarketQuery{{Kind: bstack.KindOffer, Limit: 50}}
+	}
+	domSeen := make(map[string]bool, 8)
+	var doms []string
+	hasWildcard := false
+	addDom := func(d string) {
+		dl := strings.ToLower(strings.TrimSpace(d))
+		if dl == "*" {
+			hasWildcard = true
+			return
+		}
+		if dl != "" && !domSeen[dl] {
+			domSeen[dl] = true
+			doms = append(doms, dl)
+		}
+	}
+	for i := range listings {
+		if listings[i].Active {
+			for _, d := range listings[i].Domains {
+				addDom(d)
+			}
+		}
+	}
+	for _, d := range wantDoms {
+		addDom(d)
+	}
+	if hasWildcard || len(doms) == 0 || len(doms) > 4 {
+		return []bstack.MarketQuery{{Limit: 150}}
+	}
+	out := make([]bstack.MarketQuery, 0, len(doms))
+	for _, d := range doms {
+		out = append(out, bstack.MarketQuery{Domain: d, Limit: 100})
+	}
+	return out
 }

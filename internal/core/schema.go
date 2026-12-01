@@ -583,7 +583,7 @@ func init() {
 func VerifyProvenanceSignature(data, provBytes []byte, fallbackPubHex string) bool {
 	p, err := ParseProvenance(provBytes)
 	if err != nil {
-		return fallbackPubHex == ""
+		return false
 	}
 	pubHex := strings.ToLower(strings.TrimSpace(p.SignerPub))
 	if pubHex != "" {

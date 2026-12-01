@@ -117,6 +117,7 @@ func (a *App) handleDockProbe(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.mem.EnsureWelcome(ctx); err != nil {
 		log.Printf("server: dock probe ensure welcome: %v", err)
 	}
+	_, _ = a.mem.AnchorShard(ctx, "welcome")
 	cc := CallerContextFor(ctx, policy.Principal{})
 	recallIn := memory.RecallInput{Limit: 8}
 	if cc.FromHTTP {
@@ -124,6 +125,11 @@ func (a *App) handleDockProbe(w http.ResponseWriter, r *http.Request) {
 		recallIn.DisallowBorg = cc.DisallowBorg
 	}
 	shards, items, _ := a.mem.RecallAllShards(ctx, recallIn)
+	if len(items) == 0 {
+		// Unfunded cold-boot fallback: allow inspecting unanchored welcome note if wallet has 0 sats.
+		recallIn.AllowUnanchoredDraft = true
+		shards, items, _ = a.mem.RecallAllShards(ctx, recallIn)
+	}
 
 	out := map[string]any{
 		"ok":           true,
@@ -147,6 +153,8 @@ func (a *App) attachDockProbeReceipt(ctx context.Context, cc CallerContext, firs
 		snippet = snippet[:90]
 	}
 	gaIn := memory.GroundedAnswerInput{
+		AutoAnchor:           true,
+		AllowUnanchoredDraft: first.AnchorState == "unanchored",
 		Claims: []reasoning.Claim{
 			{
 				Text:  snippet,

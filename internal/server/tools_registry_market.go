@@ -14,7 +14,6 @@ import (
 	"github.com/lightwebinc/bcommon/guard"
 
 	"github.com/kryptokrates/nektar/internal/chain"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -140,9 +139,6 @@ type SellToolInput struct {
 func (tb *Toolbox) ExecSell(ctx context.Context, in SellToolInput) (any, error) {
 	if tb.broker == nil {
 		return nil, errors.New("market broker is not attached")
-	}
-	if in.BountyID != "" {
-		return tb.broker.SellToHub(ctx, in.HubURL, in.BountyID, in.Shard, in.Seq)
 	}
 	doms := in.Domains
 	if len(doms) == 0 && in.Domain != "" {
@@ -470,7 +466,7 @@ func (tb *Toolbox) requestFaucet(ctx context.Context, address, hubURL string) (s
 	if tb.hubNode != nil {
 		myAddr, _ := tb.mem.Chain().FundAddress()
 		if !strings.EqualFold(strings.TrimSpace(address), strings.TrimSpace(myAddr)) {
-			if txid, _, sats, err := hub.DripFaucetBEEF(ctx, tb.mem, address, 2000, 10_000); err == nil {
+			if txid, _, sats, err := dripTestnetFaucetBEEF(ctx, tb.mem, address, 2000, 10_000); err == nil {
 				return txid, sats, nil
 			}
 		}

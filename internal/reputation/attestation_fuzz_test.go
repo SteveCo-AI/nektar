@@ -4,8 +4,9 @@ import "testing"
 
 func FuzzDecodeAttestationToken(f *testing.F) {
 	f.Add("")
+	f.Add("nektarrep1.")
+	f.Add("nektarrep1.oQ")
 	f.Add("nektaratt1.")
-	f.Add("nektaratt1.oQ==")
 	f.Add("invalid.token")
 	f.Fuzz(func(t *testing.T, tok string) {
 		att, err := DecodeAttestationToken(tok)

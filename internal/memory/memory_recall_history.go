@@ -46,6 +46,16 @@ func (s *Service) recallAtCommit(ctx context.Context, in RecallInput) ([]Recalle
 	if err != nil || c == nil || tr == nil {
 		return nil, err
 	}
+	// Paper §6 & §13 Verify-Before-Decrypt on historical commit recall:
+	// unanchored commits are skipped unless AllowUnanchoredDraft is explicitly set;
+	// anchored commits MUST verify against their persisted NektarAnchor batch before decrypting blobs.
+	if c.AnchorN < 0 && strings.TrimSpace(c.AnchorTxID) == "" {
+		if !in.AllowUnanchoredDraft {
+			return nil, nil
+		}
+	} else if !s.verifyAnchoredCommitSPV(ctx, in.Shard, *c) {
+		return nil, nil
+	}
 	principal := in.Principal
 	if principal.ID == "" {
 		principal = policy.Principal{Type: "Agent", ID: "owner", Level: 100}
@@ -123,4 +133,21 @@ func (s *Service) recallAtCommit(ctx context.Context, in RecallInput) ([]Recalle
 		}
 	}
 	return out, nil
+}
+
+func (s *Service) verifyAnchoredCommitSPV(ctx context.Context, shard string, c memrepo.CommitObject) bool {
+	if strings.TrimSpace(c.FragmentLeaf) == "" || c.AnchorN < 0 {
+		return false
+	}
+	frags, err := s.db.ListFragments(shard)
+	if err != nil {
+		return false
+	}
+	for _, f := range frags {
+		if f.BatchN == c.AnchorN && strings.EqualFold(f.Leaf, c.FragmentLeaf) {
+			_, vr, _, pErr := s.proveWithMemo(ctx, shard, f.Seq, ownerPrincipal(), nil)
+			return pErr == nil && vr != nil && vr.OK
+		}
+	}
+	return false
 }

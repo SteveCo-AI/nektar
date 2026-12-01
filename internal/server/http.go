@@ -42,7 +42,8 @@ type Config struct {
 	ToolPrices        map[string]uint64 // optional BRC-105/402 satoshi price per route/tool name
 	OpenAIUpstream    string            // L0 proxy upstream (default https://api.openai.com)
 	AnthropicUpstream string            // L0 proxy upstream (default https://api.anthropic.com)
-	Hub               *hub.Node         // optional embedded Go overlay hub mounted under /hub/
+	Hub               *hub.Node         // optional co-process LightBSV overlay host (served on bare OverlayOrigin)
+	OverlayOrigin     string            // bare origin of co-process or domain overlay host (e.g. http://127.0.0.1:18421 or https://overlay.example.com)
 	Discovery         *discovery.Service
 	Broker            *market.Broker
 	Watchdog          *autonomy.Watchdog     // optional SNTP clock-skew & spend anomaly safety watchdog

@@ -331,7 +331,7 @@ func (e *Engine) VerifyBlindSale(ctx context.Context, env *ProofEnvelope, want B
 // VerifyAnchorMetaV2 cryptographically verifies that zkRoot inside meta is consensus-committed in anchorStateHash
 // via ChainStateQ(prevStateQ, batchRootR, ComputeBatchMetaHashV2(treeHash, policyHash, ontologyHash, zkRoot), mmrRoot).
 func VerifyAnchorMetaV2(meta store.BatchAnchorZKMeta, batchRootRHex, anchorStateHashHex string) error {
-	if meta.Version != 2 {
+	if meta.Version != 2 && meta.Version != 3 {
 		return fmt.Errorf("zk: unsupported batch anchor meta version %d", meta.Version)
 	}
 	decOpt32 := func(h string) ([]byte, error) {
@@ -380,7 +380,16 @@ func VerifyAnchorMetaV2(meta store.BatchAnchorZKMeta, batchRootRHex, anchorState
 	if err != nil || len(wantQ) != 32 {
 		return errors.New("zk: invalid 32-byte anchor stateHash")
 	}
-	metaHash := core.ComputeBatchMetaHashV2WithStepQ(treeH, polH, ontH, zkRoot, stepQ)
+	smtR, err := decOpt32(meta.RevocationSMTRoot)
+	if err != nil {
+		return err
+	}
+	var metaHash []byte
+	if meta.Version >= 3 || len(smtR) == 32 {
+		metaHash = core.ComputeBatchMetaHashV3(treeH, polH, ontH, zkRoot, stepQ, smtR)
+	} else {
+		metaHash = core.ComputeBatchMetaHashV2WithStepQ(treeH, polH, ontH, zkRoot, stepQ)
+	}
 	gotQ := core.ChainStateQ(prevQ, rootR, metaHash, mmrR)
 	if !bytes.Equal(gotQ, wantQ) {
 		return errors.New("zk: zkRoot does not match consensus-committed NektarAnchor.StateHash")

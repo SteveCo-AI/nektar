@@ -11,11 +11,10 @@ import (
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
-	"github.com/kryptokrates/nektar/internal/memory"
-	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
@@ -23,8 +22,9 @@ func TestHubTermsCacheEnforcesHardCap(t *testing.T) {
 	c := NewHubTermsCache()
 	for i := range maxHubTermsCache + 50 {
 		c.Put(fmt.Sprintf("https://hub-%d.example", i), HubTerms{
-			Network:         "regtest",
-			PrefixExpiresAt: time.Now().Add(10 * time.Minute).Unix(),
+			Service: "ls_nektar",
+			Terms:   1,
+			Fees:    map[string]uint64{"lookup": 5},
 		})
 	}
 	c.mu.RLock()
@@ -116,62 +116,33 @@ func TestBuildAndSubmitMarketAdPlaneSingleAndUnicastSet(t *testing.T) {
 	}
 }
 
-func TestTopUpHubEgressCreditsRecordsSpendBeforeHTTPPost(t *testing.T) {
+func TestGatedPaymentWalletEnforcesApproverAndRecordsSpend(t *testing.T) {
 	ctx := context.Background()
-	dir := t.TempDir()
-	db, err := store.Open(dir + "/nektar.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: dir})
+	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer port.Close()
-	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
-	if err != nil {
-		t.Fatal(err)
+
+	// 1. Verify fail-closed rejection when approver is nil.
+	gwNil := &gatedPaymentWallet{Interface: port.WalletInterface(), action: "lookup:ls_nektar"}
+	if _, err := gwNil.CreateAction(ctx, sdkwallet.CreateActionArgs{
+		Description: "test termsroute payment",
+		Outputs:     []sdkwallet.CreateActionOutput{{Satoshis: 25}},
+	}, "nektar"); err == nil {
+		t.Fatal("expected nil approver to reject CreateAction fail-closed")
 	}
 
-	payeeKey, err := ec.NewPrivateKey()
-	if err != nil {
-		t.Fatal(err)
+	// 2. Verify fail-closed rejection when approver rejects cap.
+	gwDeny := &gatedPaymentWallet{
+		Interface: port.WalletInterface(),
+		action:    "lookup:ls_nektar",
+		approver:  func(_ string, _ uint64) error { return fmt.Errorf("exceeds cap") },
 	}
-	payeePub := fmt.Sprintf("%x", payeeKey.PubKey().Compressed())
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/terms":
-			var terms HubTerms
-			terms.Network = "memory"
-			terms.PayeeIdentityKey = payeePub
-			terms.Egress.MinTopupSats = 25
-			terms.Egress.TopupPath = "/v1/credits/topup"
-			terms.Prefixes = map[string]string{"egress:topup": "dGVzdC1wcmVmaXg="}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(terms)
-		case "/v1/credits/topup":
-			// Simulate Hub 500 AFTER buyer already broadcast the on-chain BRC-29 payment!
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"error":"hub transient db error"}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
-
-	svc := New(mem, nil, srv.Client())
-	var recorded uint64
-	svc.SetHubFeePolicy(func(_ string, _ uint64) error { return nil }, func(sats uint64) {
-		recorded += sats
-	})
-
-	_, err = svc.TopUpHubEgressCredits(ctx, srv.URL, 25, svc.AnnouncePubHex())
-	if err == nil {
-		t.Fatal("expected HTTP 500 error from TopUpHubEgressCredits")
-	}
-	if recorded != 25 {
-		t.Fatalf("expected recorder(25) called immediately after on-chain broadcast despite HTTP 500, got %d", recorded)
+	if _, err := gwDeny.CreateAction(ctx, sdkwallet.CreateActionArgs{
+		Description: "test termsroute payment",
+		Outputs:     []sdkwallet.CreateActionOutput{{Satoshis: 25}},
+	}, "nektar"); err == nil {
+		t.Fatal("expected denying approver to reject CreateAction fail-closed")
 	}
 }

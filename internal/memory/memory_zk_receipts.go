@@ -221,65 +221,149 @@ func ComputeZKAtomFr(pred, subj, obj string) fr.Element {
 	)
 }
 
-func (s *Service) findAnchoredZKCitation(refs []reasoning.FragmentRef) (*reasoning.FragmentRef, store.FragmentRecord, store.BatchAnchor, error) {
-	for i := range refs {
-		f, err := s.db.GetFragment(refs[i].Shard, refs[i].Seq)
-		if err != nil || f.BatchN < 0 || f.ZKLeaf == "" {
+// RegisterTrustedZKAuthority pins a trusted 32-byte BabyJubjub EdDSA clearance authority pubkey hex
+// for §13 ZK memory-access attestations (validating point encoding fail-closed).
+func (s *Service) RegisterTrustedZKAuthority(pubHex string) error {
+	clean := strings.ToLower(strings.TrimSpace(pubHex))
+	raw, err := hex.DecodeString(clean)
+	if err != nil || len(raw) == 0 {
+		return errors.New("memory: invalid BabyJubjub authority pubkey hex")
+	}
+	var pub ceddsa.PublicKey
+	if _, err := pub.SetBytes(raw); err != nil {
+		return fmt.Errorf("memory: invalid BabyJubjub authority point: %w", err)
+	}
+	s.zkMu.Lock()
+	if s.trustedZKAuths == nil {
+		s.trustedZKAuths = make(map[string]bool)
+	}
+	s.trustedZKAuths[clean] = true
+	s.zkMu.Unlock()
+	return nil
+}
+
+// TrustedZKAuthorities returns all pinned BabyJubjub authority pubkey hexes from Service config and NEKTAR_ZK_AUTHORITY_PUB.
+func (s *Service) TrustedZKAuthorities() []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(hx string) {
+		c := strings.ToLower(strings.TrimSpace(hx))
+		if c != "" && !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	if s != nil {
+		s.zkMu.Lock()
+		for k := range s.trustedZKAuths {
+			add(k)
+		}
+		s.zkMu.Unlock()
+	}
+	for _, part := range strings.Split(os.Getenv("NEKTAR_ZK_AUTHORITY_PUB"), ",") {
+		add(part)
+	}
+	return out
+}
+
+// IsTrustedZKAuthority reports whether authorityPubHex is in the pinned trusted authority set (§13).
+func (s *Service) IsTrustedZKAuthority(authorityPubHex string) bool {
+	want := strings.ToLower(strings.TrimSpace(authorityPubHex))
+	if want == "" {
+		return false
+	}
+	for _, ap := range s.TrustedZKAuthorities() {
+		if ap == want {
+			return true
+		}
+	}
+	return false
+}
+
+type resolvedZKCitation struct {
+	ref    reasoning.FragmentRef
+	frag   store.FragmentRecord
+	anchor store.BatchAnchor
+}
+
+func (s *Service) resolveAllAnchoredZKCitations(refs []reasoning.FragmentRef) ([]resolvedZKCitation, error) {
+	if len(refs) == 0 {
+		return nil, errors.New("memory: private ZK mode requires at least one anchored citation")
+	}
+	seen := make(map[reasoning.FragmentRef]bool, len(refs))
+	var out []resolvedZKCitation
+	for _, r := range refs {
+		if seen[r] {
 			continue
 		}
-		a, aErr := s.db.GetAnchor(refs[i].Shard, f.BatchN)
+		seen[r] = true
+		f, err := s.db.GetFragment(r.Shard, r.Seq)
+		if err != nil {
+			return nil, fmt.Errorf("memory: private ZK citation %s#%d missing: %w", r.Shard, r.Seq, err)
+		}
+		if f.BatchN < 0 || f.ZKLeaf == "" {
+			return nil, fmt.Errorf("memory: private ZK mode requires every cited fragment (%s#%d) to be anchored with v2 ZKRoot", r.Shard, r.Seq)
+		}
+		a, aErr := s.db.GetAnchor(r.Shard, f.BatchN)
 		if aErr != nil || a.ZKRoot == "" {
-			continue
+			return nil, fmt.Errorf("memory: cited anchor %s batch %d missing v2 ZKRoot", r.Shard, f.BatchN)
 		}
-		cp := refs[i]
-		return &cp, f, a, nil
+		out = append(out, resolvedZKCitation{ref: r, frag: f, anchor: a})
 	}
-	return nil, store.FragmentRecord{}, store.BatchAnchor{}, errors.New("memory: private ZK mode requires cited fragment to be anchored with v2 ZKRoot (run AnchorShard first)")
+	return out, nil
 }
 
-func resolvePrivateReceiptClearance(in GroundedAnswerInput, shard string, fragLevel int) (*big.Int, *clearance.Credential, uint8, error) {
-	reqLevel := uint8(0)
-	if fragLevel > 0 && fragLevel <= 255 {
-		reqLevel = uint8(fragLevel)
+func (s *Service) resolvePrivateReceiptClearance(in GroundedAnswerInput, cites []resolvedZKCitation) (*big.Int, *clearance.Credential, uint8, error) {
+	// Paper §13: clearance MUST be certified by a pinned trusted authority — never self-issued via ephemeral keygen!
+	if in.ZKClearance == nil || in.ZKClearance.Credential == nil || strings.TrimSpace(in.ZKClearance.HolderSecretHex) == "" {
+		return nil, nil, 0, errors.New("memory: private ZK mode requires an explicit authority-signed zkClearance credential (§13)")
 	}
-	if in.ZKClearance != nil && in.ZKClearance.Credential != nil && in.ZKClearance.HolderSecretHex != "" {
-		hsBytes, err := hex.DecodeString(strings.TrimSpace(in.ZKClearance.HolderSecretHex))
-		if err != nil || len(hsBytes) == 0 {
-			return nil, nil, 0, errors.New("memory: invalid zkClearance.holderSecretHex")
+	cred := in.ZKClearance.Credential
+	if err := clearance.Verify(cred); err != nil {
+		return nil, nil, 0, fmt.Errorf("memory: invalid zkClearance credential signature: %w", err)
+	}
+	if !s.IsTrustedZKAuthority(cred.AuthorityPubHex) {
+		return nil, nil, 0, fmt.Errorf("memory: zkClearance authority %s is not in trusted authority set", cred.AuthorityPubHex)
+	}
+	if s.IsKeyRevoked(cred.AuthorityPubHex) {
+		return nil, nil, 0, fmt.Errorf("memory: zkClearance authority %s has been revoked (§19)", cred.AuthorityPubHex)
+	}
+	if s.IsKeyRevoked(cred.HolderPubXHex) {
+		return nil, nil, 0, errors.New("memory: zkClearance holder credential has been revoked (§19)")
+	}
+	hsBytes, err := hex.DecodeString(strings.TrimSpace(in.ZKClearance.HolderSecretHex))
+	if err != nil || len(hsBytes) == 0 {
+		return nil, nil, 0, errors.New("memory: invalid zkClearance.holderSecretHex")
+	}
+	holderSecret := new(big.Int).SetBytes(hsBytes)
+	hPt, err := clearance.HolderKeyFromSecret(holderSecret)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if !strings.EqualFold(poseidon2.FrToHex(hPt.X), cred.HolderPubXHex) || !strings.EqualFold(poseidon2.FrToHex(hPt.Y), cred.HolderPubYHex) {
+		return nil, nil, 0, errors.New("memory: zkClearance holderSecret does not match credential holderPub")
+	}
+	reqLevel := in.ZKClearance.RequiredLevel
+	for _, c := range cites {
+		if cred.ShardScope != "*" && cred.ShardScope != c.ref.Shard {
+			return nil, nil, 0, fmt.Errorf("memory: zkClearance scope %q does not cover cited shard %q", cred.ShardScope, c.ref.Shard)
 		}
-		if in.ZKClearance.RequiredLevel > reqLevel {
-			reqLevel = in.ZKClearance.RequiredLevel
+		if c.frag.Level > 255 {
+			return nil, nil, 0, fmt.Errorf("memory: fragment level %d exceeds uint8 ZK clearance range", c.frag.Level)
 		}
-		return new(big.Int).SetBytes(hsBytes), in.ZKClearance.Credential, reqLevel, nil
+		if c.frag.Level > 0 && uint8(c.frag.Level) > reqLevel {
+			reqLevel = uint8(c.frag.Level)
+		}
 	}
-	// Zero-config self-attested private receipt mode: generate fresh ephemeral BabyJubjub holder+authority
-	// proving real inclusion in BSV-anchored ZKRoot at fragment's clearance level.
-	auth, err := clearance.GenerateKeyPair()
-	if err != nil {
-		return nil, nil, 0, err
+	if cred.Level < reqLevel {
+		return nil, nil, 0, fmt.Errorf("memory: zkClearance level %d < required citation level %d", cred.Level, reqLevel)
 	}
-	sec, err := clearance.SampleHolderSecret()
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	hPt, err := clearance.HolderKeyFromSecret(sec)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	issuedLvl := reqLevel
-	if in.Principal.Level > int64(issuedLvl) && in.Principal.Level <= 255 {
-		issuedLvl = uint8(in.Principal.Level)
-	}
-	c, err := clearance.Issue(auth, hPt, shard, issuedLvl, uint64(time.Now().Add(time.Hour).Unix()))
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	return sec, c, reqLevel, nil
+	return holderSecret, cred, reqLevel, nil
 }
 
-// attachPrivateZKAttestation generates a real BN254 PLONK proof against the cited fragment's BSV-anchored
-// ZKRoot, persists it in zk_proofs, attaches rcp.ZKAttestation, and strips raw plaintext citations so
-// external verifiers verify recorded+anchored provenance without seeing private fragment content.
+// attachPrivateZKAttestation generates real BN254 PLONK proofs against EVERY cited fragment's BSV-anchored
+// ZKRoot under a pinned trusted authority credential (§13), attaches rcp.ZKAttestations, and strips raw
+// plaintext citations so external verifiers verify recorded+anchored provenance without seeing private content.
 // Honesty Rule: rcp.TruthNote is ALWAYS preserved verbatim.
 func (s *Service) attachPrivateZKAttestation(
 	ctx context.Context,
@@ -287,32 +371,34 @@ func (s *Service) attachPrivateZKAttestation(
 	rcp *reasoning.Receipt,
 	refs []reasoning.FragmentRef,
 ) error {
-	if len(refs) == 0 {
-		return errors.New("memory: private ZK mode requires at least one anchored citation")
-	}
-	chosenRef, chosenFrag, chosenAnchor, err := s.findAnchoredZKCitation(refs)
+	cites, err := s.resolveAllAnchoredZKCitations(refs)
 	if err != nil {
 		return err
 	}
-	holderSecret, cred, reqLevel, err := resolvePrivateReceiptClearance(in, chosenRef.Shard, chosenFrag.Level)
+	holderSecret, cred, reqLevel, err := s.resolvePrivateReceiptClearance(in, cites)
 	if err != nil {
 		return err
 	}
 
-	queryID := fmt.Sprintf("rcpt:%s:%d:%d", rcp.GroundingReportHash, rcp.Timestamp, chosenRef.Seq)
-	env, _, err := s.ProveMembershipClearance(ctx, chosenRef.Shard, chosenRef.Seq, holderSecret, cred, reqLevel, queryID)
-	if err != nil {
-		return fmt.Errorf("memory: generate private ZK receipt proof: %w", err)
+	attestations := make([]reasoning.ZKAttestation, 0, len(cites))
+	for idx, c := range cites {
+		queryID := fmt.Sprintf("rcpt:%s:%d:%d:%s:%d", rcp.GroundingReportHash, rcp.Timestamp, idx, c.ref.Shard, c.ref.Seq)
+		env, _, pErr := s.ProveMembershipClearance(ctx, c.ref.Shard, c.ref.Seq, holderSecret, cred, reqLevel, queryID)
+		if pErr != nil {
+			return fmt.Errorf("memory: generate private ZK receipt proof [%d] (%s#%d): %w", idx, c.ref.Shard, c.ref.Seq, pErr)
+		}
+		attestations = append(attestations, reasoning.ZKAttestation{
+			CircuitID:        env.CircuitID,
+			Scheme:           env.Scheme,
+			ProofCommit:      env.CommitHex,
+			PublicInputsHash: zk.ComputePublicInputsHash(env.PublicInputsHex),
+			AnchorCommitTxID: c.anchor.TxID,
+			VerificationTier: "gear1-plonk",
+		})
 	}
 
-	rcp.ZKAttestation = &reasoning.ZKAttestation{
-		CircuitID:        env.CircuitID,
-		Scheme:           env.Scheme,
-		ProofCommit:      env.CommitHex,
-		PublicInputsHash: zk.ComputePublicInputsHash(env.PublicInputsHex),
-		AnchorCommitTxID: chosenAnchor.TxID,
-		VerificationTier: "gear1-plonk",
-	}
+	rcp.ZKAttestations = attestations
+	rcp.ZKAttestation = &attestations[0]
 	// Redact private fragment pointers & raw derivation steps from external receipt; keep TruthNote intact!
 	rcp.FragmentRefs = nil
 	rcp.Derivations = nil
@@ -322,18 +408,38 @@ func (s *Service) attachPrivateZKAttestation(
 	return nil
 }
 
-// verifyReceiptZKAttestation cryptographically verifies rcp.ZKAttestation against the stored proof artifact
-// in zk_proofs (fail-closed on missing proof, hash mismatch, or invalid PLONK/Groth16 proof).
+// verifyReceiptZKAttestation cryptographically verifies every ZKAttestation in rcp against the stored proof
+// artifacts in zk_proofs (fail-closed on missing proof, untrusted authority, hash mismatch, or invalid proof).
 func (s *Service) verifyReceiptZKAttestation(ctx context.Context, rcp *reasoning.Receipt, out *ReceiptVerification) bool {
-	if rcp == nil || rcp.ZKAttestation == nil {
+	if rcp == nil || (rcp.ZKAttestation == nil && len(rcp.ZKAttestations) == 0) {
 		return true
 	}
-	att := rcp.ZKAttestation
+	atts := rcp.ZKAttestations
+	if len(atts) == 0 && rcp.ZKAttestation != nil {
+		atts = []reasoning.ZKAttestation{*rcp.ZKAttestation}
+	}
+	if rcp.ZKAttestation != nil && len(rcp.ZKAttestations) > 0 && rcp.ZKAttestation.ProofCommit != rcp.ZKAttestations[0].ProofCommit {
+		out.Verdict = "red"
+		out.OK = false
+		out.Reason = "ZK primary attestation mismatches zkAttestations[0]"
+		return false
+	}
+	seenNullifiers := make(map[string]bool, len(atts))
+	for i := range atts {
+		if !s.verifySingleReceiptZKAttestation(ctx, &atts[i], seenNullifiers, out) {
+			return false
+		}
+	}
+	out.ZKVerified = true
+	return true
+}
+
+func (s *Service) verifySingleReceiptZKAttestation(ctx context.Context, att *reasoning.ZKAttestation, seenNulls map[string]bool, out *ReceiptVerification) bool {
 	out.ZKCircuitID = att.CircuitID
 	out.ZKTier = att.VerificationTier
 
 	rec, err := s.db.GetZKProof(att.ProofCommit)
-	if err != nil {
+	if err != nil || rec == nil {
 		out.Verdict = "red"
 		out.OK = false
 		out.Reason = fmt.Sprintf("ZK proof artifact %s not found", att.ProofCommit)
@@ -364,7 +470,7 @@ func (s *Service) verifyReceiptZKAttestation(ctx context.Context, rcp *reasoning
 		out.Reason = "ZK proof publicInputsHash mismatch"
 		return false
 	}
-	if !s.verifyReceiptZKPublicBindings(att, rec.CircuitID, pubHex, out) {
+	if !s.verifyReceiptZKPublicBindings(att, rec.CircuitID, pubHex, seenNulls, out) {
 		return false
 	}
 	env := &zk.ProofEnvelope{
@@ -395,7 +501,6 @@ func (s *Service) verifyReceiptZKAttestation(ctx context.Context, rcp *reasoning
 		out.Reason = fmt.Sprintf("unsupported ZK proof scheme %q", rec.Scheme)
 		return false
 	}
-	out.ZKVerified = true
 	return true
 }
 
@@ -403,6 +508,7 @@ func (s *Service) verifyReceiptZKPublicBindings(
 	att *reasoning.ZKAttestation,
 	circuitID string,
 	pubHex []string,
+	seenNulls map[string]bool,
 	out *ReceiptVerification,
 ) bool {
 	fail := func(reason string) bool {
@@ -445,21 +551,41 @@ func (s *Service) verifyReceiptZKPublicBindings(
 		if len(pubHex) != 10 {
 			return fail("ZK membership+clearance publicInputs count != 10")
 		}
-		if pinnedAuth := strings.TrimSpace(os.Getenv("NEKTAR_ZK_AUTHORITY_PUB")); pinnedAuth != "" {
+		// Paper §13: fail closed unless the proof's authorityPub matches at least one pinned trusted authority!
+		trusted := s.TrustedZKAuthorities()
+		if len(trusted) == 0 {
+			return fail("ZK membership+clearance receipt cannot verify: no trusted ZK clearance authority pinned")
+		}
+		matchedAuth := false
+		for _, pinnedAuth := range trusted {
 			authRaw, dErr := hex.DecodeString(pinnedAuth)
 			if dErr != nil {
-				return fail("invalid NEKTAR_ZK_AUTHORITY_PUB hex")
+				continue
 			}
 			var authPub ceddsa.PublicKey
 			if _, pErr := authPub.SetBytes(authRaw); pErr != nil {
-				return fail("invalid NEKTAR_ZK_AUTHORITY_PUB point")
+				continue
 			}
-			if !strings.EqualFold(poseidon2.FrToHex(authPub.A.X), pubHex[3]) ||
-				!strings.EqualFold(poseidon2.FrToHex(authPub.A.Y), pubHex[4]) {
-				return fail("ZK receipt authorityPub does not match pinned NEKTAR_ZK_AUTHORITY_PUB")
+			if strings.EqualFold(poseidon2.FrToHex(authPub.A.X), pubHex[3]) &&
+				strings.EqualFold(poseidon2.FrToHex(authPub.A.Y), pubHex[4]) {
+				if s.IsKeyRevoked(pinnedAuth) {
+					return fail("ZK receipt authorityPub has been revoked in §19 SMT")
+				}
+				matchedAuth = true
+				break
 			}
 		}
-		nullKey := "zk_rcpt_null:" + strings.ToLower(strings.TrimSpace(pubHex[9]))
+		if !matchedAuth {
+			return fail("ZK receipt authorityPub does not match any pinned trusted authority")
+		}
+		nullRaw := strings.ToLower(strings.TrimSpace(pubHex[9]))
+		if seenNulls != nil {
+			if seenNulls[nullRaw] {
+				return fail("ZK receipt duplicate nullifier within multi-citation receipt")
+			}
+			seenNulls[nullRaw] = true
+		}
+		nullKey := "zk_rcpt_null:" + nullRaw
 		var existingRcp string
 		if okKV, _ := s.db.GetJSON(nullKey, &existingRcp); okKV && existingRcp != "" && out.ReceiptHash != "" && !strings.EqualFold(existingRcp, out.ReceiptHash) {
 			return fail("ZK receipt nullifier replay detected across distinct receipts")

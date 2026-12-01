@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -67,7 +68,7 @@ func (deterministicZeroReader) Read(p []byte) (int, error) {
 // hard memory/timeout caps, signed RequestedCaps enforcement, and live Cedar authorization.
 type Engine struct {
 	httpCli   *http.Client
-	compCache map[string][]byte
+	compCache wazero.CompilationCache
 }
 
 // NewEngine constructs a pure-Go wazero sandbox engine.
@@ -77,7 +78,7 @@ func NewEngine() *Engine {
 			Timeout:      5 * time.Second,
 			RequireHTTPS: true,
 		}),
-		compCache: make(map[string][]byte),
+		compCache: wazero.NewCompilationCache(),
 	}
 }
 
@@ -181,6 +182,9 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 	rtCfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(req.Manifest.MaxMemoryPages).
 		WithCloseOnContextDone(true)
+	if e.compCache != nil {
+		rtCfg = rtCfg.WithCompilationCache(e.compCache)
+	}
 	rt := wazero.NewRuntimeWithConfig(ctx, rtCfg)
 	defer func() { _ = rt.Close(context.Background()) }()
 
@@ -352,18 +356,19 @@ func (e *Engine) handleCapRecall(ctx context.Context, m api.Module, st hostCallS
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return -2
 	}
-	if !manifestPermitsCap(st.manifest, "cap_recall", strings.TrimSpace(req.Shard)) {
+	shard := strings.TrimSpace(req.Shard)
+	if !manifestPermitsCap(st.manifest, "cap_recall", shard) {
 		st.recordDecision("cap_recall", st.skillRes, false)
 		return -1
 	}
 	sctx := st.baseCtx
-	sctx.TargetShard = req.Shard
+	sctx.TargetShard = shard
 	dec, err := policy.AuthorizeSkill(st.polText, st.principal, "cap_recall", st.skillRes, sctx)
 	st.recordDecision("cap_recall", st.skillRes, err == nil && dec.Allow)
 	if err != nil || !dec.Allow || st.host == nil {
 		return -1
 	}
-	out, err := st.host.RecallJSON(ctx, st.principal, req.Shard, req.Query, req.Limit)
+	out, err := st.host.RecallJSON(ctx, st.principal, shard, req.Query, req.Limit)
 	if err != nil {
 		return -3
 	}
@@ -382,12 +387,13 @@ func (e *Engine) handleCapRemember(ctx context.Context, m api.Module, st hostCal
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return -2
 	}
-	if !manifestPermitsCap(st.manifest, "cap_remember", strings.TrimSpace(req.Shard)) {
+	shard := strings.TrimSpace(req.Shard)
+	if !manifestPermitsCap(st.manifest, "cap_remember", shard) {
 		st.recordDecision("cap_remember", st.skillRes, false)
 		return -1
 	}
 	sctx := st.baseCtx
-	sctx.TargetShard = req.Shard
+	sctx.TargetShard = shard
 	dec, err := policy.AuthorizeSkill(st.polText, st.principal, "cap_remember", st.skillRes, sctx)
 	st.recordDecision("cap_remember", st.skillRes, err == nil && dec.Allow)
 	if err != nil || !dec.Allow || st.host == nil {
@@ -396,7 +402,7 @@ func (e *Engine) handleCapRemember(ctx context.Context, m api.Module, st hostCal
 	if scrub := policy.Scrub(req.Text); scrub.Verdict == policy.ScrubBlocked {
 		return -1
 	}
-	out, err := st.host.RememberText(ctx, st.principal, req.Shard, req.Text)
+	out, err := st.host.RememberText(ctx, st.principal, shard, req.Text)
 	if err != nil {
 		return -3
 	}
@@ -408,8 +414,13 @@ func (e *Engine) handleCapFSRead(_ context.Context, m api.Module, st hostCallSta
 	if !ok {
 		return -2
 	}
-	relPath := filepath.ToSlash(strings.TrimSpace(string(raw)))
-	if relPath == "" || strings.HasPrefix(relPath, "/") || strings.Contains(relPath, "..") || filepath.IsAbs(relPath) {
+	rawPath := filepath.ToSlash(strings.TrimSpace(string(raw)))
+	if rawPath == "" || strings.HasPrefix(rawPath, "/") || strings.Contains(rawPath, "..") || filepath.IsAbs(rawPath) {
+		st.recordDecision("cap_fs_read", st.skillRes, false)
+		return -1
+	}
+	relPath := path.Clean(rawPath)
+	if relPath == "." || relPath == "" || strings.HasPrefix(relPath, "/") || strings.HasPrefix(relPath, "..") {
 		st.recordDecision("cap_fs_read", st.skillRes, false)
 		return -1
 	}

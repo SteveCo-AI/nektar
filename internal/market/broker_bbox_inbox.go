@@ -187,12 +187,24 @@ func (b *Broker) bboxOffices() []string {
 	b.mu.RLock()
 	cfgOffice := b.cfg.BboxOffice
 	b.mu.RUnlock()
-	norm := bstack.NormalizeBboxOffice(cfgOffice)
-	def := bstack.NormalizeBboxOffice("nektar")
-	if norm == def {
-		return []string{norm}
+	seen := make(map[string]bool, 4)
+	var out []string
+	add := func(off string) {
+		n := bstack.NormalizeBboxOffice(off)
+		if n != "" && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
 	}
-	return []string{norm, def}
+	add(cfgOffice)
+	if b.disc != nil {
+		tCtx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
+		for _, tp := range b.disc.CarriedTopicsWithPrefix(tCtx, nil, "tm_bbox_") {
+			add(strings.TrimPrefix(tp, "tm_bbox_"))
+		}
+		cancel()
+	}
+	return out
 }
 
 func (b *Broker) drainBboxHostsOnce(ctx context.Context) bool {

@@ -2,16 +2,12 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/discovery"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
@@ -542,51 +538,15 @@ func (tb *Toolbox) ExecPeersWithInput(ctx context.Context, in PeersToolInput) (m
 		}
 		hubs = tb.disc.ProbeHubCatalog(ctx, in.Refresh)
 	}
-	bounties := tb.fetchHubBounties(ctx, hosts)
 	out := map[string]any{
 		"hosts":    hosts,
 		"hubs":     hubs,
 		"peers":    peers,
-		"bounties": bounties,
+		"bounties": []any{},
 	}
 	if joinedURL != "" {
 		out["joinedHub"] = joinedURL
 		out["discoveredHubs"] = joinedDiscovered
 	}
 	return out, nil
-}
-
-func (tb *Toolbox) fetchHubBounties(ctx context.Context, hosts []string) []hub.Bounty {
-	if tb.hubNode != nil {
-		if b, err := tb.hubNode.Store().ListBounties(true); err == nil { //nolint:contextcheck // hub.Store has no ctx
-			return b
-		}
-	}
-	var out []hub.Bounty
-	seen := make(map[string]bool)
-	for _, h := range hosts {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(h, "/")+"/bounties", nil)
-		if err != nil {
-			continue
-		}
-		resp, err := tb.httpClient.Do(req)
-		if err != nil || resp.StatusCode != http.StatusOK {
-			if resp != nil {
-				resp.Body.Close()
-			}
-			continue
-		}
-		var parsed struct {
-			Bounties []hub.Bounty `json:"bounties"`
-		}
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&parsed)
-		resp.Body.Close()
-		for _, b := range parsed.Bounties {
-			if !seen[b.ID] {
-				seen[b.ID] = true
-				out = append(out, b)
-			}
-		}
-	}
-	return out
 }

@@ -20,10 +20,11 @@ type SignedCBORArtifact interface {
 }
 
 var (
-	wantDomainTag        = []byte("nektar:artifact:want:v2")
-	offerDomainTag       = []byte("nektar:artifact:offer:v2")
-	announceDomainTag    = []byte("nektar:artifact:announce:v2")
-	attestationDomainTag = []byte("nektar:artifact:attestation:v2")
+	wantDomainTag        = []byte(DomainWant)
+	offerDomainTag       = []byte(DomainOffer)
+	announceDomainTag    = []byte(DomainAnnounce)
+	attestationDomainTag = []byte(DomainAttestation)
+	retirementDomainTag  = []byte(DomainRetirement)
 )
 
 // HubEgressAuth is the canonical CBOR-signed payload authenticating metered Hub /events, /sync, and /submit calls.
@@ -1092,4 +1093,92 @@ func DecodeAttestationPayload(body []byte) (SignedAttestation, error) {
 		return SignedAttestation{}, err
 	}
 	return SignedAttestation{Attestation: att, Sig: sigHex, RawCBOR: rawAd, Extra: envExtra}, nil
+}
+
+// --- RetirementAd CBOR (`nkr\x01`) ---
+
+var retirementKnownKeys = core.KnownKeyRange(1, 6)
+
+func (r RetirementAd) DomainTag() []byte { return retirementDomainTag }
+
+func (r RetirementAd) EncodeCanonicalCBOR() ([]byte, error) {
+	m := cbor.Map{
+		{Key: uint64(1), Val: r.TargetID},
+		{Key: uint64(2), Val: r.Target},
+		{Key: uint64(3), Val: r.Pub},
+		{Key: uint64(4), Val: r.Net},
+		{Key: uint64(6), Val: r.Exp},
+	}
+	if len(r.Domains) > 0 {
+		m = append(m, cbor.Pair{Key: uint64(5), Val: core.CBORStringsVal(r.Domains)})
+	}
+	var err error
+	m, err = core.AppendExtraPairs(m, retirementKnownKeys, r.Extra)
+	if err != nil {
+		return nil, err
+	}
+	m = core.MaybeAppendGrease(m, core.WireGreaseEnabled())
+	return core.EncodeCBOR(m)
+}
+
+func decodeRetirementCBOR(raw []byte) (RetirementAd, error) {
+	v, err := core.DecodeCBOR(raw)
+	if err != nil {
+		return RetirementAd{}, fmt.Errorf("bstack: decode retirement cbor: %w", err)
+	}
+	m, extra, err := core.SplitCBORMap(v, retirementKnownKeys)
+	if err != nil {
+		return RetirementAd{}, fmt.Errorf("bstack: retirement map: %w", err)
+	}
+	var r RetirementAd
+	r.Extra = extra
+	if r.TargetID, err = core.CBORText(m, 1); err != nil {
+		return RetirementAd{}, err
+	}
+	if r.Target, err = core.CBORText(m, 2); err != nil {
+		return RetirementAd{}, err
+	}
+	if r.Pub, err = core.CBORText(m, 3); err != nil {
+		return RetirementAd{}, err
+	}
+	if r.Net, err = core.CBORText(m, 4); err != nil {
+		return RetirementAd{}, err
+	}
+	if r.Domains, err = core.CBORStrings(m, 5); err != nil {
+		return RetirementAd{}, err
+	}
+	if r.Exp, err = core.CBORInt(m, 6); err != nil {
+		return RetirementAd{}, err
+	}
+	return r, nil
+}
+
+// NewRetirementPayload encodes a SignedRetirement into a pure RFC 8949 CDE CBOR MarketPayload (`nkr\x01`).
+func NewRetirementPayload(sr SignedRetirement) (MarketPayload, error) {
+	raw := sr.RawCBOR
+	if len(raw) == 0 {
+		var err error
+		raw, err = sr.Retirement.EncodeCanonicalCBOR()
+		if err != nil {
+			return MarketPayload{}, err
+		}
+	}
+	body, err := encodeSignedEnvelope(raw, sr.Sig, sr.Extra)
+	if err != nil {
+		return MarketPayload{}, err
+	}
+	return MarketPayload{Kind: KindRetirement, KindNum: 8, Body: body}, nil
+}
+
+// DecodeRetirementPayload decodes a pure CBOR SignedRetirement body (`nkr\x01`).
+func DecodeRetirementPayload(body []byte) (SignedRetirement, error) {
+	rawAd, sigHex, envExtra, err := decodeSignedEnvelope(body)
+	if err != nil {
+		return SignedRetirement{}, err
+	}
+	r, err := decodeRetirementCBOR(rawAd)
+	if err != nil {
+		return SignedRetirement{}, err
+	}
+	return SignedRetirement{Retirement: r, Sig: sigHex, RawCBOR: rawAd, Extra: envExtra}, nil
 }

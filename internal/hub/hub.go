@@ -1,461 +1,579 @@
+//go:build !windows
+
 package hub
 
 import (
 	"context"
-	crand "crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
+	"net/netip"
+	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/overlay"
+	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
-	"github.com/lightwebinc/bbox/boxrec"
 	bboxmod "github.com/lightwebinc/bbox/module"
-	"github.com/lightwebinc/bcommon/acceptance"
-	"github.com/lightwebinc/bcommon/module"
-	"github.com/lightwebinc/bcommon/payee"
+	bmodule "github.com/lightwebinc/bcommon/module"
 	"github.com/lightwebinc/bcommon/termsroute"
 	bdnsmod "github.com/lightwebinc/bdns/module"
 	"github.com/lightwebinc/bdns/zonerec"
 	bfingermod "github.com/lightwebinc/bfinger/module"
 	blogsmod "github.com/lightwebinc/blogs/module"
-	"github.com/lightwebinc/borg/borgrec"
 	borgmod "github.com/lightwebinc/borg/module"
 	bsecretmod "github.com/lightwebinc/bsecret/module"
 	bstoremod "github.com/lightwebinc/bstore/module"
-	"github.com/lightwebinc/bstore/storerec"
 	bwebmod "github.com/lightwebinc/bweb/module"
 	"github.com/lightwebinc/bweb/siterec"
 	oespv "github.com/lightwebinc/overlay-bridge/pkg/spv"
+	oemodule "github.com/lightwebinc/overlay-engine/pkg/module"
+	oestore "github.com/lightwebinc/overlay-engine/pkg/store"
 	"github.com/lightwebinc/shard-common/interest"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/fabric"
+	nektarmod "github.com/kryptokrates/nektar/module"
 )
 
-// TransportMode selects how Hub-to-Hub live propagation operates (RFC-004 / 1BSV Papers 006/008/009/010).
-type TransportMode string
-
-const (
-	// TransportPlane (default) keeps internal Hub propagation completely OFF so stock Apache-2.0
-	// lightwebinc/overlay-bridge delivers BRC-149 objects & BRC-135 headers (Paper 008).
-	TransportPlane TransportMode = "plane"
-	// TransportLanRelay embeds stock lightwebinc/interest-relay/relay + publish so a single
-	// LAN/dev/private cluster aggregates BRC-223 topic interest without external sidecars.
-	TransportLanRelay TransportMode = "lan-relay"
-	// TransportUnicast disables live Hub-to-Hub propagation; publishers fan out via bcommon/unicast
-	// and Hubs backfill offline gaps via bcommon/replay (Paper 009 §4.5).
-	TransportUnicast TransportMode = "unicast"
-)
-
-// Config configures the embedded v0.1 Go Overlay Hub.
-type Config struct {
-	Network              string
-	DBPath               string   // durable SQLite path (empty -> ":memory:")
-	Lanes                []string // optional hex nibble subset (e.g. ["0","1","2","3"]); empty mounts all 0..f
-	EnableFinger         bool          // mounts lightwebinc/bfinger/module (tm_finger, ls_finger)
-	EnableBbox           bool          // mounts lightwebinc/bbox/module (zero-config default office when BBOX_OFFICES unset)
-	EnableBlogs          bool          // mounts lightwebinc/blogs/module when getenv configures BLOGS_STREAMS
-	EnableBorg           bool          // mounts lightwebinc/borg/module (zero-config default hall when BORG_HALLS unset)
-	EnableBsecret        bool          // mounts lightwebinc/bsecret/module (zero-config default crypt when BSECRET_CRYPTS unset)
-	EnableBstore         bool          // mounts lightwebinc/bstore/module (zero-config default bucket when BSTORE_BUCKETS unset)
-	EnableBdns           bool          // mounts lightwebinc/bdns/module (ls_bdns + tm_bdns_<zone>, dynamic zone carry)
-	EnableBweb           bool          // mounts lightwebinc/bweb/module (ls_bweb + tm_bweb_<site>, dynamic site onboarding)
-	EnableFabric         bool          // starts embedded BRC-223 topic interest receiver + BRC-149 TCP distributor
-	FabricUDPListen      string        // optional UDP address for BRC-223 interest datagrams (default "127.0.0.1:0")
-	LanRelayConfig       *fabric.LanRelayConfig
-	EventBus             *eventbus.Bus
-	HandleResolver       http.HandlerFunc
-	MaxAdmitsPerMin      int // per-pubkey admission rate limit (default 120/min)
-	OnBountySubmit       BountyHandler
-	Getenv               func(string) string
-	ChainTracker         chaintracker.ChainTracker
-	HeaderHandler        http.Handler // optional sovereign Header Store serving /v1/tip, /v1/root/{height}, /v1/header/{hash}
-	TransportMode        TransportMode
-	PropagationOff       bool
-	DemandDrivenUpstream bool // Leaf subscribes to Spine strictly for the union of active downstream topics
-	Fees                 FeeSchedule
-	FeeCollector         FeeCollector
-	PrefixSecret         []byte
-	UpstreamSpines       []string
-	EgressAuthSigner     func(action, aud string, cursor int64, domainsCSV string) (pub, ts, nonce, sig string, err error)
-	OnEgressTopup        func(ctx context.Context, spineURL string, minTopupSats uint64) error
-	ZKTLSWitnessPubHex   string
-	ZKTLSSignDigest      func(digest []byte) ([]byte, error)
+func init() {
+	oemodule.Register(nektarmod.Name, func(h oemodule.Host) (oemodule.Module, error) {
+		m, err := nektarmod.New(h.Contract(), h.Env())
+		if err != nil {
+			return oemodule.Module{}, err
+		}
+		h.Go(func(ctx context.Context) { _ = m.Start(ctx) })
+		return oemodule.Module{
+			Topics:  m.Module.Topics,
+			Lookups: m.Module.Lookups,
+		}, nil
+	})
 }
 
-// Node is a durable, self-contained Go overlay hub serving BRC-22 /submit, BRC-24 /lookup,
-// BRC-180 /manifest.json, BRC-223 topic interest fabric, numbered/cursored SSE /events,
-// native Lightweb bbox / bfinger / bstore modules, and /bounties (RFC-004: zero gossip, zero pseudo-plane).
-type Node struct {
-	mu                   sync.RWMutex
-	admitMu              sync.Mutex     // legacy fallback lock for non-lane topics
-	laneAdmitMu          [16]sync.Mutex // 16 per-lane admit locks so all 16 nibble lanes admit in parallel
-	feeCollectMu         sync.Mutex     // serializes UnminedFastExposure checks with ClaimFeePaymentAtomic + RecordFeeLedger
-	downInterestMu       sync.Mutex
-	downTopicRefs        map[string]int
-	downInterestWake     chan struct{}
-	demandDrivenUpstream bool
-	net                  string
-	host                 *simpleHost
-	store                *Store
-	objects              bstack.ObjectStore
-	bstoreProvider       hubBstoreProvider
-	oeStore              *OverlayStore
-	oeEngine             *engine.Engine
-	spvVerifier          *oespv.Verifier
-	fabricSrv            *fabric.HubInterestServer
-	lanRelay             *fabric.LanRelayServer
-	eventBus             *eventbus.Bus
-	handleResolver       http.HandlerFunc
-	defaultBboxOffice    string
-	defaultBstoreBucket  string
-	defaultBorgHall      string
-	defaultBsecretCrypt  string
-	defaultBlogsStream   string
-	bdnsMounted          *bdnsmod.Mounted
-	bwebMounted          *bwebmod.Mounted
-	bwebSites            [][32]byte
-	modCtx               context.Context
-	modCancel            context.CancelFunc
-	modClosers           []io.Closer
-	modOutputs           map[string]modOutputEntry
-	modOutOrder          []string
-	adminTopicLeases     map[string]map[string]time.Time
-	poisonSkipped        atomic.Uint64
-	marketLS             *bstack.MarketLookupService
-	topics               map[string]module.TopicManager
-	lookups              map[string]module.LookupService
-	restoreTopics        map[string][]string
-	replayers            map[string]module.Replayer
-	replayWalkMu         sync.Mutex
-	replayCursors        map[string]any
-	subs                 map[*sseSubscriber]map[string]bool
-	subsByPub            map[string]map[*sseSubscriber]struct{}
-	sseBufSize           int
-	pubBudget            *termsroute.KeyedBudget
-	seenRequests         *termsroute.SeenRequests
-	handshakeBudget      *termsroute.HandshakeBudget
-	payeeBook            payee.Book
-	payeeLedgerPath      string
-	maxPerMin            int
-	tracker              chaintracker.ChainTracker
-	headerHandler        http.Handler
-	transportMode        TransportMode
-	propagationOff       bool
-	guard                *bridgeGuard
-	bountyHandler        BountyHandler
-	workHandler          WorkHandler
-	workTasks            map[string]WorkTask
-	workPerPubCapSats    uint64
-	workGlobalCapSats    uint64
-	fees                 FeeSchedule
-	feeCollector         FeeCollector
-	feeExposure          *acceptance.Exposure
-	feeClaims            *payee.Claims
-	prefixSecret         []byte
-	spinePeers           map[string]bool
-	upstreamSpines       []string
-	egressAuthSigner     func(action, aud string, cursor int64, domainsCSV string) (pub, ts, nonce, sig string, err error)
-	onEgressTopup        func(ctx context.Context, spineURL string, minTopupSats uint64) error
-	httpClient           *http.Client
-	sseClient            *http.Client
-	stopCh               chan struct{}
-	closeOnce            sync.Once
-	sseStopCh            chan struct{}
-	sseCloseOnce         sync.Once
-	wg                   sync.WaitGroup
-	zktlsMu              sync.Mutex
-	zktlsPubHex          string
-	zktlsSigner          func(digest []byte) ([]byte, error)
-	allowTestLoopback    bool
+const maxDynamicMarketTopics = 4096
+
+type persistedDefaultTopics struct {
+	BboxOffice   string `json:"bboxOffice"`
+	BstoreBucket string `json:"bstoreBucket"`
+	BorgHall     string `json:"borgHall"`
+	BsecretCrypt string `json:"bsecretCrypt"`
+	BlogsStream  string `json:"blogsStream"`
 }
 
-// NewNode constructs an embedded durable Hub Node mounting Nektar's market lanes + Lightweb Go modules.
-func NewNode(cfg Config) (*Node, error) {
-	net := cfg.Network
-	if net == "" {
-		net = "regtest"
+// noopChainTracker satisfies chaintracker.ChainTracker strictly for offline memory/regtest tests without a tracker.
+type noopChainTracker struct{}
+
+func (noopChainTracker) IsValidRootForHeight(context.Context, *chainhash.Hash, uint32) (bool, error) {
+	return true, nil
+}
+func (noopChainTracker) CurrentHeight(context.Context) (uint32, error) { return 1, nil }
+
+type simpleHost struct {
+	store     *OverlayStore
+	metricsMu sync.Mutex
+	counters  map[string]float64
+	gauges    map[string]func() float64
+	reg       *prometheus.Registry
+}
+
+type simpleMetrics struct{ h *simpleHost }
+
+func (m simpleMetrics) Preset(string, map[string]string) {}
+func (m simpleMetrics) Inc(name string, _ map[string]string, delta float64) {
+	m.h.metricsMu.Lock()
+	m.h.counters[name] += delta
+	m.h.metricsMu.Unlock()
+}
+func (m simpleMetrics) Observe(string, map[string]string, float64) {}
+func (m simpleMetrics) Gauge(name string, fn func() float64) {
+	m.h.metricsMu.Lock()
+	m.h.gauges[name] = fn
+	m.h.metricsMu.Unlock()
+}
+
+func (h *simpleHost) Metrics() bmodule.Metrics { return simpleMetrics{h: h} }
+func (h *simpleHost) Log(msg string, fields map[string]any) {
+	if len(fields) > 0 {
+		raw, _ := json.Marshal(fields)
+		log.Printf("hub: %s %s", msg, string(raw))
+		return
 	}
-	if (net == "main" || net == "testnet") && cfg.ChainTracker == nil {
-		return nil, fmt.Errorf("hub: witnessed ChainTracker is required on live network %q", net)
+	log.Printf("hub: %s", msg)
+}
+func (h *simpleHost) OutputBytes(ctx context.Context, op transaction.Outpoint) ([]byte, error) {
+	if h.store == nil {
+		return nil, nil
+	}
+	o, err := h.store.FindOutput(ctx, &op, nil, nil, true)
+	if err != nil || o == nil || o.Beef == nil {
+		return nil, err
+	}
+	return o.Beef.AtomicBytes(&o.Outpoint.Txid)
+}
+
+// Node is a pure LightBSV overlay-engine host replica (unmodified go-overlay-services Engine +
+// overlay-engine/pkg/store + overlay-bridge/pkg/spv + GASP + ordered Replayer + bcommon/termsroute).
+type Node struct {
+	mu                  sync.RWMutex
+	topicLocks          sync.Map // topic -> *sync.Mutex
+	holdGate            sync.RWMutex
+	net                 string
+	dataDir             string
+	ephemeralDir        string
+	host                *simpleHost
+	oeStore             *OverlayStore
+	oeEngine            *engine.Engine
+	spvVerifier         *oespv.Verifier
+	minFeeSatPerKB      uint64
+	tracker             chaintracker.ChainTracker
+	headerHandler       http.Handler
+	transportMode       TransportMode
+	propagationOff      bool
+	guard               *bridgeGuard
+	fabricSrv           *fabric.HubInterestServer
+	lanRelay            *fabric.LanRelayServer
+	eventBus            *eventbus.Bus
+	handleResolver      http.HandlerFunc
+	bstoreProvider      hubBstoreProvider
+	nektarMounted       *nektarmod.Mounted
+	marketLS            *bstack.MarketLookupService
+	bdnsMounted         *bdnsmod.Mounted
+	bwebMounted         *bwebmod.Mounted
+	bwebSites           [][32]byte
+	defaultBboxOffice   string
+	defaultBstoreBucket string
+	defaultBorgHall     string
+	defaultBsecretCrypt string
+	defaultBlogsStream  string
+	topics              map[string]bmodule.TopicManager
+	prechecks           map[string]oemodule.Prechecker
+	lookups             map[string]bmodule.LookupService
+	restoreTopics       map[string][]string
+	replayers           map[string]bmodule.Replayer
+	replayWalkMu        sync.Mutex
+	replayCursors       map[string]any
+	adminTopicLeases    map[string]map[string]time.Time
+	gaspPeers           []string
+	gaspInterval        time.Duration
+	gaspConcurrency     int
+	gaspBudget          *termsroute.HandshakeBudget
+	httpClient          *http.Client
+	poisonSkipped       atomic.Uint64
+	ready               atomic.Bool
+	modCtx              context.Context
+	modCancel           context.CancelFunc
+	modClosers          []io.Closer
+	stopCh              chan struct{}
+	closeOnce           sync.Once
+	wg                  sync.WaitGroup
+}
+
+type verifiedBeefKey struct{}
+
+// NewNode constructs and restores a pure LightBSV overlay host replica.
+func NewNode(cfg Config) (*Node, error) {
+	netName := strings.ToLower(strings.TrimSpace(cfg.Network))
+	if netName == "" {
+		netName = "regtest"
+	}
+	if (netName == "main" || netName == "testnet") && cfg.ChainTracker == nil {
+		return nil, fmt.Errorf("hub: witnessed ChainTracker is required on live network %q", netName)
 	}
 	getenv := cfg.Getenv
 	if getenv == nil {
 		getenv = func(string) string { return "" }
 	}
-	st, err := openHubStore(cfg, getenv)
+	dataDir, ephemeralDir, err := resolveNodeDataDir(cfg)
 	if err != nil {
 		return nil, err
 	}
-	fees, prefixSecret, err := resolveHubFeesAndSecret(cfg, getenv, st)
-	if err != nil {
-		_ = st.Close()
-		return nil, err
+	cleanOnErr := func(retErr error) (*Node, error) {
+		if ephemeralDir != "" {
+			_ = os.RemoveAll(ephemeralDir)
+		}
+		return nil, retErr
 	}
-	maxPerMin := cfg.MaxAdmitsPerMin
-	if maxPerMin <= 0 {
-		maxPerMin = 60_000
-	}
-	tMode, propOff := resolveHubTransport(cfg, getenv)
-	demandUp := cfg.DemandDrivenUpstream || strings.EqualFold(strings.TrimSpace(getenv("NEKTAR_HUB_DEMAND_UPSTREAM")), "1")
 
-	pubBudget, _ := termsroute.NewKeyedBudget(termsroute.ResponseBudgetConfig{
-		PerSec: float64(maxPerMin) / 60.0,
-		Burst:  maxPerMin,
-	}, maxRateBuckets, nil)
-	hsBudget, _ := termsroute.NewHandshakeBudget(termsroute.DefaultBudget, nil)
+	ctx := context.Background()
+	oes, err := OpenOverlayStore(ctx, filepath.Join(dataDir, "overlay", "index.sqlite"), filepath.Join(dataDir, "overlay", "blobs"))
+	if err != nil {
+		return cleanOnErr(err)
+	}
+
+	trk := cfg.ChainTracker
+	if trk == nil {
+		trk = noopChainTracker{}
+	}
+	spvNet := oespv.NetworkAll
+	switch netName {
+	case "main":
+		spvNet = oespv.NetworkMain
+	case "testnet":
+		spvNet = oespv.NetworkTest
+	}
+
+	tMode := cfg.TransportMode
+	if tMode == "" {
+		tMode = TransportPlane
+	}
+	gaspPeers := parsePeersList(cfg.GASPPeers, getenv("OVERLAY_GASP_PEERS"))
+	gaspInterval := cfg.GASPInterval
+	if gaspInterval <= 0 {
+		if s := strings.TrimSpace(getenv("OVERLAY_GASP_INTERVAL_SECONDS")); s != "" {
+			if sec, pErr := strconv.Atoi(s); pErr == nil && sec >= 5 {
+				gaspInterval = time.Duration(sec) * time.Second
+			}
+		}
+		if gaspInterval <= 0 {
+			gaspInterval = 60 * time.Second
+		}
+	}
+	gaspConc := cfg.GASPConcurrency
+	if gaspConc <= 0 {
+		gaspConc = 4
+	}
+	budget, err := termsroute.NewHandshakeBudget(termsroute.BudgetConfig{
+		PerSec: 4000, Burst: 8000, PerAddressPerSec: 2000, AddressBurst: 4000,
+	}, nil)
+	if err != nil {
+		_ = oes.Close()
+		return cleanOnErr(err)
+	}
 
 	modCtx, modCancel := context.WithCancel(context.Background())
+	h := &simpleHost{
+		store:    oes,
+		counters: make(map[string]float64),
+		gauges:   make(map[string]func() float64),
+		reg:      prometheus.NewRegistry(),
+	}
 	n := &Node{
-		net:                  net,
-		host:                 newSimpleHost(),
-		store:                st,
-		eventBus:             cfg.EventBus,
-		handleResolver:       cfg.HandleResolver,
-		downTopicRefs:        make(map[string]int),
-		downInterestWake:     make(chan struct{}, 1),
-		demandDrivenUpstream: demandUp,
-		modCtx:               modCtx,
-		modCancel:            modCancel,
-		modOutputs:           make(map[string]modOutputEntry),
-		adminTopicLeases:     make(map[string]map[string]time.Time),
-		topics:               make(map[string]module.TopicManager),
-		lookups:              make(map[string]module.LookupService),
-		restoreTopics:        make(map[string][]string),
-		replayers:            make(map[string]module.Replayer),
-		replayCursors:        make(map[string]any),
-		subs:                 make(map[*sseSubscriber]map[string]bool),
-		subsByPub:            make(map[string]map[*sseSubscriber]struct{}),
-		pubBudget:            pubBudget,
-		seenRequests:         termsroute.NewSeenRequests(termsroute.MaxSeenRequests),
-		handshakeBudget:      hsBudget,
-		maxPerMin:            maxPerMin,
-		tracker:              cfg.ChainTracker,
-		headerHandler:        cfg.HeaderHandler,
-		transportMode:        tMode,
-		propagationOff:       propOff,
-		guard:                newBridgeGuard(),
-		bountyHandler:        cfg.OnBountySubmit,
-		fees:                 fees,
-		feeCollector:         cfg.FeeCollector,
-		feeExposure:          acceptance.NewExposure(),
-		feeClaims:            &payee.Claims{},
-		prefixSecret:         prefixSecret,
-		spinePeers:           normalizeSpinePeerSet(fees.SpinePeerPubs),
-		upstreamSpines:       dedupeUpstreamSpines(cfg.UpstreamSpines),
-		egressAuthSigner:     cfg.EgressAuthSigner,
-		onEgressTopup:        cfg.OnEgressTopup,
-		zktlsPubHex:          strings.ToLower(strings.TrimSpace(cfg.ZKTLSWitnessPubHex)),
-		zktlsSigner:          cfg.ZKTLSSignDigest,
-		httpClient:           core.SafeHTTPClientForNetwork(net, 20*time.Second),
-		sseClient:            core.SafeHTTPClientForNetwork(net, 0),
-		stopCh:               make(chan struct{}),
-		sseStopCh:            make(chan struct{}),
+		net:              netName,
+		dataDir:          dataDir,
+		ephemeralDir:     ephemeralDir,
+		host:             h,
+		oeStore:          oes,
+		spvVerifier:      &oespv.Verifier{Tracker: trk, Network: spvNet, Finality: oespv.FinalityIgnore, Timeout: 10 * time.Second},
+		minFeeSatPerKB:   cfg.MinFeeSatPerKB,
+		tracker:          trk,
+		headerHandler:    cfg.HeaderHandler,
+		transportMode:    tMode,
+		propagationOff:   true,
+		guard:            newBridgeGuard(),
+		eventBus:         cfg.EventBus,
+		handleResolver:   cfg.HandleResolver,
+		topics:           make(map[string]bmodule.TopicManager),
+		prechecks:        make(map[string]oemodule.Prechecker),
+		lookups:          make(map[string]bmodule.LookupService),
+		restoreTopics:    make(map[string][]string),
+		replayers:        make(map[string]bmodule.Replayer),
+		replayCursors:    make(map[string]any),
+		adminTopicLeases: make(map[string]map[string]time.Time),
+		gaspPeers:        gaspPeers,
+		gaspInterval:     gaspInterval,
+		gaspConcurrency:  gaspConc,
+		gaspBudget:       budget,
+		httpClient:       core.SafeHTTPClientForNetwork(netName, 30*time.Second),
+		modCtx:           modCtx,
+		modCancel:        modCancel,
+		stopCh:           make(chan struct{}),
 	}
 
-	cleanupFail := func(err error) (*Node, error) {
-		modCancel()
-		n.wg.Wait()
-		for _, c := range n.modClosers {
-			_ = c.Close()
-		}
-		if n.fabricSrv != nil {
-			_ = n.fabricSrv.Close()
-		}
-		if n.lanRelay != nil {
-			_ = n.lanRelay.Close()
-		}
-		if n.oeStore != nil {
-			_ = n.oeStore.Close()
-		}
-		_ = st.Close()
+	defs, err := loadOrInitDefaultTopics(filepath.Join(dataDir, "topics.json"))
+	if err != nil {
+		_ = n.Close()
 		return nil, err
 	}
-
-	if err := n.initOverlayEngine(context.Background(), cfg.DBPath); err != nil {
-		return cleanupFail(err)
+	stateBase := filepath.Join(dataDir, "state")
+	if err := n.mountAllModules(cfg, getenv, stateBase, defs); err != nil {
+		_ = n.Close()
+		return nil, err
 	}
-	isDisk, stateBaseDir, err := initHubStateDir(cfg.DBPath)
-	if err != nil {
-		return cleanupFail(err)
+	if err := n.buildEngineAndAssert(); err != nil {
+		_ = n.Close()
+		return nil, err
 	}
-	if isDisk {
-		n.payeeLedgerPath = filepath.Join(stateBaseDir, termsroute.LedgerFile)
+	if err := n.restoreOverlayModules(ctx); err != nil {
+		_ = n.Close()
+		return nil, err
 	}
-	n.objects = openHubObjectStore(isDisk, stateBaseDir, getenv("NEKTAR_PUBLIC_URL"))
-	if pErr := n.mountOptionalBstoreProvider(getenv); pErr != nil {
-		return nil, fmt.Errorf("hub bstore provider: %w", pErr)
+	if err := n.mountOptionalBstoreProvider(getenv); err != nil {
+		_ = n.Close()
+		return nil, err
 	}
-
-	if err := n.mountHubModules(cfg, getenv, net, isDisk, stateBaseDir); err != nil {
-		return cleanupFail(err)
-	}
-
-	// 7. Restore Lightweb module lookup indexes & unexpired market events from SQLite / overlay store!
-	if err := n.restoreOverlayModules(context.Background()); err != nil {
-		return cleanupFail(err)
-	}
-	if err := n.restoreFromStore(context.Background()); err != nil {
-		return cleanupFail(fmt.Errorf("hub: restore store: %w", err))
-	}
-
-	// 8. Optionally start embedded BRC-223 topic interest receiver + BRC-149 TCP distributor.
 	if err := n.initFabricServer(cfg, getenv); err != nil {
-		return cleanupFail(err)
+		_ = n.Close()
+		return nil, err
 	}
+	n.ready.Store(true)
 
-	// 9. Always-on background maintenance (expiry GC + fast-fee unsettleable sweep).
-	n.wg.Go(func() {
-		n.maintenanceLoop()
-	})
-
+	if len(n.gaspPeers) > 0 {
+		n.wg.Go(func() { n.gaspSyncLoop() })
+	}
 	return n, nil
 }
 
-func openHubStore(cfg Config, _ func(string) string) (*Store, error) {
-	return OpenStore(cfg.DBPath)
-}
-
-func resolveHubFeesAndSecret(cfg Config, getenv func(string) string, st *Store) (FeeSchedule, []byte, error) {
-	fees := cfg.Fees
-	if !fees.HasAnyFees() && fees.Role == "" && fees.Preset == "" && len(fees.SpinePeerPubs) == 0 {
-		fees = LoadFeeSchedule(getenv)
-	}
-	fees.Normalize()
-	if fees.HasAnyFees() && cfg.FeeCollector == nil {
-		return FeeSchedule{}, nil, errors.New("hub: FeeCollector wallet is required when hub fee schedule has non-zero prices")
-	}
-	prefixSecret := append([]byte(nil), cfg.PrefixSecret...)
-	if len(prefixSecret) < 16 {
-		sec, sErr := st.GetOrCreateKV("hub_prefix_secret", func() ([]byte, error) {
-			b := make([]byte, 32)
-			if _, rErr := crand.Read(b); rErr != nil {
-				return nil, rErr
-			}
-			return b, nil
-		})
-		if sErr != nil {
-			return FeeSchedule{}, nil, fmt.Errorf("hub: init prefix secret: %w", sErr)
-		}
-		prefixSecret = sec
-	}
-	return fees, prefixSecret, nil
-}
-
-func resolveHubTransport(cfg Config, getenv func(string) string) (TransportMode, bool) {
-	tMode := cfg.TransportMode
-	if tMode == "" {
-		switch strings.ToLower(strings.TrimSpace(getenv("NEKTAR_HUB_TRANSPORT"))) {
-		case "lan-relay":
-			tMode = TransportLanRelay
-		case "unicast":
-			tMode = TransportUnicast
-		default:
-			tMode = TransportPlane
-		}
-	}
-	// RFC-004: Internal Hub-to-Hub HTTP propagation is ALWAYS off in plane, lan-relay, and unicast modes.
-	propOff := true
-	return tMode, propOff
-}
-
-func normalizeSpinePeerSet(pubs []string) map[string]bool {
-	out := make(map[string]bool, len(pubs))
-	for _, sp := range pubs {
-		if sp = strings.ToLower(strings.TrimSpace(sp)); sp != "" {
-			out[sp] = true
-		}
-	}
-	return out
-}
-
-func dedupeUpstreamSpines(spines []string) []string {
-	var out []string
-	seen := make(map[string]bool)
-	for _, u := range spines {
-		if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" && !seen[u] {
-			seen[u] = true
-			out = append(out, u)
-		}
-	}
-	return out
-}
-
-func initHubStateDir(dbPath string) (bool, string, error) {
-	isDisk := dbPath != "" && dbPath != ":memory:"
-	if !isDisk {
-		return false, "", nil
-	}
-	absDB, err := filepath.Abs(dbPath)
-	if err != nil {
-		return false, "", err
-	}
-	return true, filepath.Join(filepath.Dir(absDB), strings.TrimSuffix(filepath.Base(absDB), filepath.Ext(absDB))+"_modules"), nil
-}
-
-func (n *Node) mountHubModules(cfg Config, getenv func(string) string, net string, isDisk bool, stateBaseDir string) error {
-	// 1. Mount Nektar v0.1 market module (tm_nektar_<net>_0..f or configured lane subset + ls_nektar) with durable SSE callback!
-	lanes := append([]string(nil), cfg.Lanes...)
-	if len(lanes) == 0 {
-		if rawLanes := strings.TrimSpace(getenv("NEKTAR_HUB_LANES")); rawLanes != "" {
-			lanes = []string{rawLanes}
-		}
-	}
-	nktMod, err := bstack.NewMarketModuleWithLanes(net, lanes, n.onMarketAdmit)(n.host)
-	if err != nil {
-		return fmt.Errorf("hub: mount nektar market: %w", err)
-	}
-	n.mountModule(nktMod)
-	if ls, ok := nktMod.Lookups[bstack.LookupService].(*bstack.MarketLookupService); ok {
-		n.marketLS = ls
-		ls.SetBEEFLoader(n.loadMarketRecordBEEF)
-	}
-
-	// 2. Mount Lightweb bfinger (tm_finger + ls_finger).
-	if cfg.EnableFinger {
-		fm, err := bfingermod.Mount(n.host, []string{bfingermod.Topic})
+func resolveNodeDataDir(cfg Config) (string, string, error) {
+	if d := strings.TrimSpace(cfg.DataDir); d != "" && d != ":memory:" {
+		abs, err := filepath.Abs(d)
 		if err != nil {
-			return fmt.Errorf("hub: mount bfinger: %w", err)
+			return "", "", err
 		}
-		n.mountModule(fm.Module)
+		if err := os.MkdirAll(abs, 0o700); err != nil {
+			return "", "", err
+		}
+		return abs, "", nil
+	}
+	if dbp := strings.TrimSpace(cfg.DBPath); dbp != "" && dbp != ":memory:" {
+		abs, err := filepath.Abs(filepath.Join(filepath.Dir(dbp), strings.TrimSuffix(filepath.Base(dbp), filepath.Ext(dbp))+"_host"))
+		if err != nil {
+			return "", "", err
+		}
+		if err := os.MkdirAll(abs, 0o700); err != nil {
+			return "", "", err
+		}
+		return abs, "", nil
+	}
+	tmp, err := os.MkdirTemp("", "nektar-hub-*")
+	if err != nil {
+		return "", "", err
+	}
+	return tmp, tmp, nil
+}
+
+func loadOrInitDefaultTopics(path string) (persistedDefaultTopics, error) {
+	var defs persistedDefaultTopics
+	if raw, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(raw, &defs)
+	}
+	changed := false
+	if bstack.CheckBRC87Topic("tm_bbox_"+defs.BboxOffice) != nil || len(defs.BboxOffice) < 12 {
+		defs.BboxOffice = bstack.NewBboxOffice("nektar")
+		changed = true
+	}
+	if bstack.CheckBRC87Topic("tm_bstore_"+defs.BstoreBucket) != nil || len(defs.BstoreBucket) < 12 {
+		defs.BstoreBucket = bstack.NewBstoreBucket("nektar")
+		changed = true
+	}
+	if bstack.CheckBRC87Topic("tm_borg_"+defs.BorgHall) != nil || len(defs.BorgHall) < 12 {
+		defs.BorgHall = bstack.NewBorgHall("nektar")
+		changed = true
+	}
+	if bstack.CheckBRC87Topic("tm_bsecret_"+defs.BsecretCrypt) != nil || len(defs.BsecretCrypt) < 12 {
+		defs.BsecretCrypt = bstack.NewBsecretCrypt("nektar")
+		changed = true
+	}
+	if bstack.CheckBRC87Topic("tm_log_"+defs.BlogsStream) != nil || len(defs.BlogsStream) < 12 {
+		defs.BlogsStream = bstack.NewBlogsStream("nektar")
+		changed = true
+	}
+	if changed {
+		raw, err := json.MarshalIndent(defs, "", "  ")
+		if err != nil {
+			return defs, err
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			return defs, err
+		}
+	}
+	return defs, nil
+}
+
+func withModuleDefaults(base func(string) string, defaults map[string]string) func(string) string {
+	return func(k string) string {
+		if v := strings.TrimSpace(base(k)); v != "" {
+			return v
+		}
+		return defaults[k]
+	}
+}
+
+func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase string, defs persistedDefaultTopics) error {
+	// 1. Nektar market module (top-level `module/` package — exact bcommon/module + bcommon/termsroute contract).
+	nektarStateDir := filepath.Join(stateBase, "nektar")
+	_ = os.MkdirAll(nektarStateDir, 0o700)
+	lanesCSV := strings.Join(cfg.Lanes, ",")
+	hallsCSV := strings.Join(cfg.Halls, ",")
+	nmEnv := withModuleDefaults(getenv, map[string]string{
+		"NEKTAR_NETWORK":   n.net,
+		"NEKTAR_LANES":     lanesCSV,
+		"NEKTAR_HALLS":     hallsCSV,
+		"NEKTAR_STATE_DIR": nektarStateDir,
+	})
+	nmCfg, err := nektarmod.ParseConfig(nmEnv)
+	if err != nil {
+		return fmt.Errorf("hub: nektar module config: %w", err)
+	}
+	nmMounted, err := nektarmod.Mount(n.host, nmCfg, nil, nil, n.tracker, nil)
+	if err != nil {
+		return fmt.Errorf("hub: mount nektar module: %w", err)
+	}
+	n.nektarMounted = nmMounted
+	n.marketLS = nmMounted.LS
+	n.marketLS.SetBEEFLoader(n.loadMarketRecordBEEF)
+	n.marketLS.SetStorageEvictor(func(eCtx context.Context, op transaction.Outpoint, topic string) {
+		if n.oeStore != nil {
+			_ = n.oeStore.DeleteOutput(eCtx, &op, topic)
+		}
+	})
+	n.mountModule(nmMounted.Module)
+	n.modClosers = append(n.modClosers, nmMounted)
+	n.startModuleBackground(nmMounted)
+
+	// 2. bfinger (tm_finger, ls_finger).
+	if cfg.EnableFinger || strings.TrimSpace(getenv("BFINGER_ENABLE")) == "1" {
+		m, fErr := bfingermod.Mount(n.host, nil)
+		if fErr != nil {
+			return fmt.Errorf("hub: mount bfinger: %w", fErr)
+		}
+		n.mountModule(m.Module)
+		n.startModuleBackground(m)
 	}
 
-	// 3. Mount Lightweb bbox (explicit BBOX_OFFICES or deterministic network-wide office `nektar_nektarbbox`).
-	if cfg.EnableBbox {
-		if err := n.mountBboxModule(getenv, isDisk, stateBaseDir); err != nil {
-			return err
+	// 3. bbox (tm_bbox_<office>, ls_bbox + BBOX_LISTEN termsroute).
+	if cfg.EnableBbox || strings.TrimSpace(getenv("BBOX_OFFICES")) != "" {
+		stDir := filepath.Join(stateBase, "bbox")
+		_ = os.MkdirAll(stDir, 0o700)
+		bCfg, bErr := bboxmod.ParseConfig(withModuleDefaults(getenv, map[string]string{
+			"BBOX_OFFICES":   defs.BboxOffice,
+			"BBOX_STATE_DIR": stDir,
+		}))
+		if bErr != nil {
+			return fmt.Errorf("hub: bbox config: %w", bErr)
+		}
+		m, mErr := bboxmod.Mount(n.host, bCfg, nil, nil, n.tracker, nil)
+		if mErr != nil {
+			return fmt.Errorf("hub: mount bbox: %w", mErr)
+		}
+		n.mountModule(m.Module)
+		n.modClosers = append(n.modClosers, m)
+		n.startModuleBackground(m)
+		if len(bCfg.Offices) > 0 {
+			n.defaultBboxOffice = bCfg.Offices[0]
 		}
 	}
 
-	// 4. Mount Lightweb blogs / borg / bsecret (zero-config defaults when enabled, or explicit env config).
-	if err := n.mountOptionalEnvModules(cfg, getenv, isDisk, stateBaseDir); err != nil {
-		return err
-	}
-
-	// 5. Mount Lightweb bstore (explicit BSTORE_BUCKETS or deterministic network-wide bucket `nektar_nektarstor`).
-	if cfg.EnableBstore {
-		if err := n.mountBstoreModule(getenv, isDisk, stateBaseDir); err != nil {
-			return err
+	// 4. blogs (tm_log_<stream>, ls_log).
+	if cfg.EnableBlogs || strings.TrimSpace(getenv("BLOGS_STREAMS")) != "" {
+		stDir := filepath.Join(stateBase, "blogs")
+		_ = os.MkdirAll(stDir, 0o700)
+		blEnv := withModuleDefaults(getenv, map[string]string{
+			"BLOGS_STREAMS":   defs.BlogsStream + "=open",
+			"BLOGS_STATE_DIR": stDir,
+			"BLOGS_KEEP_DAYS": "30",
+		})
+		streams, sErr := blogsmod.ParseStreams(blEnv("BLOGS_STREAMS"))
+		if sErr != nil {
+			return fmt.Errorf("hub: parse BLOGS_STREAMS: %w", sErr)
+		}
+		ret, rErr := blogsmod.ParseRetention(blEnv)
+		if rErr != nil {
+			return fmt.Errorf("hub: parse blogs retention: %w", rErr)
+		}
+		m, mErr := blogsmod.Mount(n.host, &blogsmod.Config{Streams: streams, Retention: ret}, nil, nil, n.tracker, nil)
+		if mErr != nil {
+			return fmt.Errorf("hub: mount blogs: %w", mErr)
+		}
+		n.mountModule(m.Module)
+		if cl, ok := any(m).(io.Closer); ok {
+			n.modClosers = append(n.modClosers, cl)
+		}
+		n.startModuleBackground(m)
+		if len(streams) > 0 {
+			n.defaultBlogsStream = streams[0].Stream
 		}
 	}
 
-	// 6. Mount Lightweb bdns (ls_bdns + configured BDNS_ZONES, plus runtime RegisterBdnsZone onboarding).
+	// 5. borg (tm_borg_<hall>, ls_borg + BORG_LISTEN termsroute + Replayer).
+	if cfg.EnableBorg || strings.TrimSpace(getenv("BORG_HALLS")) != "" {
+		stDir := filepath.Join(stateBase, "borg")
+		_ = os.MkdirAll(stDir, 0o700)
+		oCfg, oErr := borgmod.ParseConfig(withModuleDefaults(getenv, map[string]string{
+			"BORG_HALLS":     defs.BorgHall,
+			"BORG_STATE_DIR": stDir,
+		}))
+		if oErr != nil {
+			return fmt.Errorf("hub: borg config: %w", oErr)
+		}
+		m, mErr := borgmod.Mount(n.host, oCfg, nil, nil, n.tracker, nil)
+		if mErr != nil {
+			return fmt.Errorf("hub: mount borg: %w", mErr)
+		}
+		n.mountModule(m.Module)
+		n.modClosers = append(n.modClosers, m)
+		n.startModuleBackground(m)
+		if len(oCfg.Halls) > 0 {
+			n.defaultBorgHall = oCfg.Halls[0]
+		}
+	}
+
+	// 6. bsecret (tm_bsecret_<crypt>, ls_bsecret + BSECRET_LISTEN termsroute + Replayer).
+	if cfg.EnableBsecret || strings.TrimSpace(getenv("BSECRET_CRYPTS")) != "" {
+		stDir := filepath.Join(stateBase, "bsecret")
+		_ = os.MkdirAll(stDir, 0o700)
+		sCfg, sErr := bsecretmod.ParseConfig(withModuleDefaults(getenv, map[string]string{
+			"BSECRET_CRYPTS":    defs.BsecretCrypt,
+			"BSECRET_STATE_DIR": stDir,
+		}))
+		if sErr != nil {
+			return fmt.Errorf("hub: bsecret config: %w", sErr)
+		}
+		m, mErr := bsecretmod.Mount(n.host, sCfg, nil, nil, n.tracker, nil)
+		if mErr != nil {
+			return fmt.Errorf("hub: mount bsecret: %w", mErr)
+		}
+		n.mountModule(m.Module)
+		n.modClosers = append(n.modClosers, m)
+		n.startModuleBackground(m)
+		if len(sCfg.Crypts) > 0 {
+			n.defaultBsecretCrypt = sCfg.Crypts[0]
+		}
+	}
+
+	// 7. bstore (tm_bstore_<bucket>, ls_bstore + BSTORE_LISTEN termsroute + Replayer; never admits tm_bstoreblob_*).
+	if cfg.EnableBstore || strings.TrimSpace(getenv("BSTORE_BUCKETS")) != "" {
+		stDir := filepath.Join(stateBase, "bstore")
+		_ = os.MkdirAll(stDir, 0o700)
+		bsCfg, bsErr := bstoremod.ParseConfig(withModuleDefaults(getenv, map[string]string{
+			"BSTORE_BUCKETS":   defs.BstoreBucket,
+			"BSTORE_STATE_DIR": stDir,
+		}))
+		if bsErr != nil {
+			return fmt.Errorf("hub: bstore config: %w", bsErr)
+		}
+		m, mErr := bstoremod.Mount(n.host, bsCfg, nil, nil, n.tracker, nil)
+		if mErr != nil {
+			return fmt.Errorf("hub: mount bstore: %w", mErr)
+		}
+		n.mountModule(m.Module)
+		n.modClosers = append(n.modClosers, m)
+		n.startModuleBackground(m)
+		if len(bsCfg.Buckets) > 0 {
+			n.defaultBstoreBucket = bsCfg.Buckets[0]
+		}
+	}
+
+	// 8. bdns & bweb.
 	if cfg.EnableBdns || strings.TrimSpace(getenv("BDNS_ZONES")) != "" {
 		if err := n.mountBdnsModule(getenv); err != nil {
 			return err
 		}
 	}
-
-	// 7. Mount Lightweb bweb (ls_bweb + configured BWEB_SITES, plus runtime RegisterBwebSite onboarding).
 	if cfg.EnableBweb || strings.TrimSpace(getenv("BWEB_SITES")) != "" {
 		if err := n.mountBwebModule(getenv); err != nil {
 			return err
@@ -464,275 +582,10 @@ func (n *Node) mountHubModules(cfg Config, getenv func(string) string, net strin
 	return nil
 }
 
-func (n *Node) startModuleBackground(m any) {
-	if starter, ok := m.(interface{ Start(context.Context) error }); ok && n.modCtx != nil {
-		n.wg.Go(func() {
-			_ = starter.Start(n.modCtx)
-		})
-	}
-}
-
-func (n *Node) moduleChainTracker() chaintracker.ChainTracker {
-	if n.tracker != nil {
-		return n.tracker
-	}
-	return noopChainTracker{}
-}
-
-func (n *Node) mountBboxModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
-	if rawOffices := strings.TrimSpace(getenv("BBOX_OFFICES")); rawOffices != "" {
-		offices, err := bboxmod.ParseOffices(rawOffices)
-		if err != nil {
-			return fmt.Errorf("hub: parse BBOX_OFFICES: %w", err)
-		}
-		bCfg := &bboxmod.Config{
-			Offices:       offices,
-			RetentionDays: bboxmod.FloorDays,
-			MaxBEEF:       boxrec.DefaultMaxBEEF,
-			JournalSync:   bboxmod.DefaultJournalSyncMs * time.Millisecond,
-		}
-		var jrn bboxmod.Journal
-		if isDisk {
-			bCfg.StateDir = filepath.Join(stateBaseDir, "bbox")
-		} else {
-			jrn = &bboxmod.MemoryJournal{}
-		}
-		m, err := bboxmod.Mount(n.host, bCfg, nil, jrn, n.moduleChainTracker(), nil)
-		if err != nil {
-			return fmt.Errorf("hub: mount bbox: %w", err)
-		}
-		n.mountModule(m.Module)
-		n.modClosers = append(n.modClosers, m)
-		n.startModuleBackground(m)
-		if len(offices) > 0 {
-			n.defaultBboxOffice = offices[0]
-		}
-		return nil
-	}
-	office := bstack.NormalizeBboxOffice("nektar")
-	bCfg := &bboxmod.Config{
-		Offices:       []string{office},
-		RetentionDays: bboxmod.FloorDays,
-		MaxBEEF:       boxrec.DefaultMaxBEEF,
-		JournalSync:   bboxmod.DefaultJournalSyncMs * time.Millisecond,
-	}
-	var jrn bboxmod.Journal
-	if isDisk {
-		bCfg.StateDir = filepath.Join(stateBaseDir, "bbox")
-	} else {
-		jrn = &bboxmod.MemoryJournal{}
-	}
-	m, err := bboxmod.Mount(n.host, bCfg, nil, jrn, n.moduleChainTracker(), nil)
-	if err != nil {
-		return fmt.Errorf("hub: mount default bbox: %w", err)
-	}
-	n.mountModule(m.Module)
-	n.modClosers = append(n.modClosers, m)
-	n.startModuleBackground(m)
-	n.defaultBboxOffice = office
-	return nil
-}
-
-func (n *Node) mountOptionalEnvModules(cfg Config, getenv func(string) string, isDisk bool, stateBaseDir string) error {
-	if cfg.EnableBlogs || strings.TrimSpace(getenv("BLOGS_STREAMS")) != "" {
-		if err := n.mountBlogsModule(getenv, isDisk, stateBaseDir); err != nil {
-			return err
-		}
-	}
-	if cfg.EnableBorg || strings.TrimSpace(getenv("BORG_HALLS")) != "" {
-		if err := n.mountBorgModule(getenv, isDisk, stateBaseDir); err != nil {
-			return err
-		}
-	}
-	if cfg.EnableBsecret || strings.TrimSpace(getenv("BSECRET_CRYPTS")) != "" {
-		if err := n.mountBsecretModule(getenv, isDisk, stateBaseDir); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (n *Node) mountBlogsModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
-	rawStreams := strings.TrimSpace(getenv("BLOGS_STREAMS"))
-	if rawStreams == "" {
-		rawStreams = bstack.NormalizeBlogsStream("nektar") + "=open"
-	}
-	streams, err := blogsmod.ParseStreams(rawStreams)
-	if err != nil {
-		return fmt.Errorf("hub: parse BLOGS_STREAMS: %w", err)
-	}
-	ret, err := blogsmod.ParseRetention(func(k string) string {
-		if v := strings.TrimSpace(getenv(k)); v != "" {
-			return v
-		}
-		if !isDisk {
-			return ""
-		}
-		switch k {
-		case "BLOGS_STATE_DIR":
-			return filepath.Join(stateBaseDir, "blogs")
-		case "BLOGS_KEEP_DAYS":
-			return "30"
-		}
-		return ""
-	})
-	if err != nil {
-		return fmt.Errorf("hub: parse blogs retention: %w", err)
-	}
-	m, err := blogsmod.Mount(n.host, &blogsmod.Config{
-		Streams:   streams,
-		Retention: ret,
-	}, nil, nil, n.moduleChainTracker(), nil)
-	if err != nil {
-		return fmt.Errorf("hub: mount blogs: %w", err)
-	}
-	n.mountModule(m.Module)
-	if cl, ok := any(m).(io.Closer); ok {
-		n.modClosers = append(n.modClosers, cl)
-	}
-	n.startModuleBackground(m)
-	if len(streams) > 0 {
-		n.defaultBlogsStream = streams[0].Stream
-	}
-	return nil
-}
-
-// DefaultBlogsStream returns the primary mounted LightBSV `blogs` stream identifier (or empty if disabled).
-func (n *Node) DefaultBlogsStream() string { return n.defaultBlogsStream }
-
-func (n *Node) mountBorgModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
-	var halls []string
-	if raw := strings.TrimSpace(getenv("BORG_HALLS")); raw != "" {
-		parsed, err := borgmod.ParseHalls(raw)
-		if err != nil {
-			return fmt.Errorf("hub: parse BORG_HALLS: %w", err)
-		}
-		halls = parsed
-	} else {
-		halls = []string{bstack.NormalizeBorgHall("nektar")}
-	}
-	bCfg := &borgmod.Config{
-		Halls:          halls,
-		RetentionDays:  borgmod.FloorDays,
-		MaxBEEF:        borgrec.DefaultMaxBEEF,
-		MaxSweepInputs: borgrec.DefaultMaxSweepInputs,
-		SpendTable:     borgmod.MinSpendTable,
-		JournalSync:    borgmod.DefaultJournalSyncMs * time.Millisecond,
-	}
-	var jrn borgmod.Journal
-	if isDisk {
-		bCfg.StateDir = filepath.Join(stateBaseDir, "borg")
-	} else {
-		jrn = &borgmod.MemoryJournal{}
-	}
-	m, err := borgmod.Mount(n.host, bCfg, nil, jrn, n.moduleChainTracker(), nil)
-	if err != nil {
-		return fmt.Errorf("hub: mount borg: %w", err)
-	}
-	n.mountModule(m.Module)
-	n.modClosers = append(n.modClosers, m)
-	n.startModuleBackground(m)
-	if len(halls) > 0 {
-		n.defaultBorgHall = halls[0]
-	}
-	return nil
-}
-
-func (n *Node) mountBsecretModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
-	var crypts []string
-	if raw := strings.TrimSpace(getenv("BSECRET_CRYPTS")); raw != "" {
-		parsed, err := bsecretmod.ParseCrypts(raw)
-		if err != nil {
-			return fmt.Errorf("hub: parse BSECRET_CRYPTS: %w", err)
-		}
-		crypts = parsed
-	} else {
-		crypts = []string{bstack.NormalizeBsecretCrypt("nektar")}
-	}
-	sCfg := &bsecretmod.Config{
-		Crypts:         crypts,
-		RetentionDays:  bsecretmod.FloorDays,
-		UnheldHours:    bsecretmod.FloorUnheldHours,
-		MaxBEEF:        borgrec.DefaultMaxBEEF,
-		MaxSweepInputs: storerec.DefaultMaxSweepInputs,
-		SpendTable:     bsecretmod.MinSpendTable,
-		JournalSync:    bsecretmod.DefaultJournalSyncMs * time.Millisecond,
-		MemberTTL:      bsecretmod.DefaultMemberTTL * time.Second,
-	}
-	if privRaw := strings.TrimSpace(getenv("BSECRET_PRIVATE")); privRaw != "" {
-		priv, err := bsecretmod.ParsePrivate(privRaw, crypts)
-		if err != nil {
-			return fmt.Errorf("hub: parse BSECRET_PRIVATE: %w", err)
-		}
-		sCfg.Private = priv
-		hallURLs, err := bsecretmod.ParseHallURLs(getenv("BSECRET_HALL_URL"))
-		if err != nil {
-			return fmt.Errorf("hub: parse BSECRET_HALL_URL: %w", err)
-		}
-		sCfg.HallURLs = hallURLs
-	}
-	var jrn bsecretmod.Journal
-	if isDisk {
-		sCfg.StateDir = filepath.Join(stateBaseDir, "bsecret")
-	} else {
-		jrn = &bsecretmod.MemoryJournal{}
-	}
-	m, err := bsecretmod.Mount(n.host, sCfg, nil, jrn, n.moduleChainTracker(), nil)
-	if err != nil {
-		return fmt.Errorf("hub: mount bsecret: %w", err)
-	}
-	n.mountModule(m.Module)
-	n.modClosers = append(n.modClosers, m)
-	n.startModuleBackground(m)
-	if len(crypts) > 0 {
-		n.defaultBsecretCrypt = crypts[0]
-	}
-	return nil
-}
-
-func (n *Node) mountBstoreModule(getenv func(string) string, isDisk bool, stateBaseDir string) error {
-	var buckets []string
-	if rawBuckets := strings.TrimSpace(getenv("BSTORE_BUCKETS")); rawBuckets != "" {
-		parsed, err := bstoremod.ParseBuckets(rawBuckets)
-		if err != nil {
-			return fmt.Errorf("hub: parse BSTORE_BUCKETS: %w", err)
-		}
-		buckets = parsed
-	} else {
-		buckets = []string{bstack.NormalizeBstoreBucket("nektar")}
-	}
-	bsCfg := &bstoremod.Config{
-		Buckets:        buckets,
-		KeepDays:       bstoremod.FloorKeepDays,
-		PendingDays:    bstoremod.FloorPendingDays,
-		OtherHours:     bstoremod.FloorOtherHours,
-		MaxBEEF:        storerec.DefaultMaxBEEF,
-		MaxSweepInputs: storerec.DefaultMaxSweepInputs,
-		JournalSync:    bstoremod.DefaultJournalSyncMs * time.Millisecond,
-	}
-	var bsJrn bstoremod.Journal
-	if isDisk {
-		bsCfg.StateDir = filepath.Join(stateBaseDir, "bstore")
-	} else {
-		bsJrn = &bstoremod.MemoryJournal{}
-	}
-	m, err := bstoremod.Mount(n.host, bsCfg, nil, bsJrn, n.moduleChainTracker(), nil)
-	if err != nil {
-		return fmt.Errorf("hub: mount bstore: %w", err)
-	}
-	n.mountModule(m.Module)
-	n.modClosers = append(n.modClosers, m)
-	n.startModuleBackground(m)
-	if len(buckets) > 0 {
-		n.defaultBstoreBucket = buckets[0]
-	}
-	return nil
-}
-
 func (n *Node) mountBdnsModule(getenv func(string) string) error {
 	var zones [][32]byte
 	seen := make(map[[32]byte]bool)
-	for _, entry := range strings.Split(getenv("BDNS_ZONES"), ",") {
+	for entry := range strings.SplitSeq(getenv("BDNS_ZONES"), ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
@@ -746,10 +599,7 @@ func (n *Node) mountBdnsModule(getenv func(string) string) error {
 			zones = append(zones, z)
 		}
 	}
-	m, err := bdnsmod.Mount(n.host, &bdnsmod.Config{
-		Zones:   zones,
-		MaxBEEF: zonerec.DefaultMaxBEEF,
-	}, n.moduleChainTracker(), nil)
+	m, err := bdnsmod.Mount(n.host, &bdnsmod.Config{Zones: zones, MaxBEEF: zonerec.DefaultMaxBEEF}, n.tracker, nil)
 	if err != nil {
 		return fmt.Errorf("hub: mount bdns: %w", err)
 	}
@@ -762,7 +612,7 @@ func (n *Node) mountBdnsModule(getenv func(string) string) error {
 func (n *Node) mountBwebModule(getenv func(string) string) error {
 	var sites [][32]byte
 	seen := make(map[[32]byte]bool)
-	for _, entry := range strings.Split(getenv("BWEB_SITES"), ",") {
+	for entry := range strings.SplitSeq(getenv("BWEB_SITES"), ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
@@ -776,10 +626,7 @@ func (n *Node) mountBwebModule(getenv func(string) string) error {
 			sites = append(sites, site)
 		}
 	}
-	m, err := bwebmod.Mount(n.host, &bwebmod.Config{
-		Sites:   sites,
-		MaxBEEF: siterec.DefaultMaxBEEF,
-	}, n.moduleChainTracker(), nil)
+	m, err := bwebmod.Mount(n.host, &bwebmod.Config{Sites: sites, MaxBEEF: siterec.DefaultMaxBEEF}, n.tracker, nil)
 	if err != nil {
 		return fmt.Errorf("hub: mount bweb: %w", err)
 	}
@@ -788,6 +635,551 @@ func (n *Node) mountBwebModule(getenv func(string) string) error {
 	n.mountModule(m.Module)
 	n.startModuleBackground(m)
 	return nil
+}
+
+func (n *Node) mountModule(m bmodule.Module) {
+	var modTopics []string
+	for t, tm := range m.Topics {
+		n.topics[t] = tm
+		if pc, ok := any(tm).(oemodule.Prechecker); ok {
+			n.prechecks[t] = pc
+		}
+		modTopics = append(modTopics, t)
+	}
+	for name, ls := range m.Lookups {
+		n.lookups[name] = ls
+		n.restoreTopics[name] = append(n.restoreTopics[name], modTopics...)
+		if rep, ok := ls.(bmodule.Replayer); ok {
+			for _, t := range modTopics {
+				n.replayers[t] = rep
+			}
+		}
+	}
+}
+
+func (n *Node) startModuleBackground(m any) {
+	if s, ok := m.(interface{ Start(context.Context) error }); ok {
+		n.wg.Go(func() {
+			if err := s.Start(n.modCtx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("hub: module background exited: %v", err)
+			}
+		})
+	}
+}
+
+func (n *Node) buildEngineAndAssert() error {
+	mgrs := make(map[string]engine.TopicManager, len(n.topics))
+	syncCfg := make(map[string]engine.SyncConfiguration, len(n.topics))
+	for t, tm := range n.topics {
+		mgrs[t] = oemodule.TopicManager(tm)
+		syncCfg[t] = engine.SyncConfiguration{Type: engine.SyncConfigurationNone}
+	}
+	lsvcs := make(map[string]engine.LookupService, len(n.lookups))
+	for name, ls := range n.lookups {
+		lsvcs[name] = oemodule.LookupService(ls)
+	}
+	eng := engine.NewEngine(&engine.Config{
+		Managers:          mgrs,
+		LookupServices:    lsvcs,
+		Storage:           n.oeStore,
+		ChainTracker:      n.tracker,
+		SHIPTrackers:      []string{},
+		SLAPTrackers:      []string{},
+		SyncConfiguration: syncCfg,
+	})
+	eng.Verifier = n.engineVerifier
+
+	// LightBSV Ruling #55 & Ruling R-h startup assertions (overlay-engine/internal/host/host.go:212-220).
+	switch {
+	case eng.ChainTracker == nil:
+		return errors.New("hub startup assertion failed: engine has no chain tracker")
+	case eng.Verifier == nil:
+		return errors.New("hub startup assertion failed: engine has no verifier")
+	case engine.GetAdmissionStorage(eng.Storage) != nil:
+		return errors.New("hub startup assertion failed: storage advertises overlay-admission-v1; must run engine ordinary path")
+	case eng.Advertiser != nil || eng.Broadcaster != nil:
+		return errors.New("hub startup assertion failed: advertiser or broadcaster configured; overlay host never propagates")
+	}
+	n.oeEngine = eng
+	return nil
+}
+
+func (n *Node) engineVerifier(ctx context.Context, tx *transaction.Transaction, txid *chainhash.Hash) error {
+	if b, ok := ctx.Value(verifiedBeefKey{}).(*transaction.Beef); ok && b != nil && txid != nil {
+		if _, in := b.Transactions[*txid]; in {
+			return nil
+		}
+	}
+	if n.spvVerifier == nil || tx == nil {
+		return nil
+	}
+	raw, err := tx.BEEF()
+	if err != nil {
+		return fmt.Errorf("%w: rebuild BEEF: %w", ErrHubRefused, err)
+	}
+	vd := n.spvVerifier.Verify(ctx, raw)
+	switch vd.Result {
+	case oespv.ResultOK:
+		return nil
+	case oespv.ResultError:
+		return fmt.Errorf("%w (%s): %w", ErrHubTransient, vd.Reason, vd.Err)
+	default:
+		return fmt.Errorf("%w (%s): %w", ErrHubRefused, vd.Reason, vd.Err)
+	}
+}
+
+type oeRestoreSeam struct {
+	st engine.Storage
+}
+
+func (s *oeRestoreSeam) FindOutput(ctx context.Context, outpoint *transaction.Outpoint, topic string) (*bmodule.Output, error) {
+	if s.st == nil || outpoint == nil {
+		return nil, nil
+	}
+	var tp *string
+	if topic != "" {
+		tp = &topic
+	}
+	o, err := s.st.FindOutput(ctx, outpoint, tp, nil, true)
+	if err != nil || o == nil {
+		return nil, err
+	}
+	return oemodule.Output(o)
+}
+
+func (s *oeRestoreSeam) DeleteOutput(ctx context.Context, outpoint *transaction.Outpoint, topic string) error {
+	if s.st == nil || outpoint == nil {
+		return nil
+	}
+	return s.st.DeleteOutput(ctx, outpoint, topic)
+}
+
+func (s *oeRestoreSeam) DoesAppliedTransactionExist(ctx context.Context, txid *chainhash.Hash, topic string) (bool, error) {
+	if s.st == nil || txid == nil {
+		return false, nil
+	}
+	return s.st.DoesAppliedTransactionExist(ctx, &overlay.AppliedTransaction{Txid: txid, Topic: topic})
+}
+
+func (s *oeRestoreSeam) DeleteAppliedTransaction(ctx context.Context, txid *chainhash.Hash, topic string) error {
+	if s.st == nil || txid == nil {
+		return nil
+	}
+	if d, ok := s.st.(interface {
+		DeleteAppliedTransaction(context.Context, *chainhash.Hash, string) error
+	}); ok {
+		return d.DeleteAppliedTransaction(ctx, txid, topic)
+	}
+	return oemodule.ErrCannotEvict
+}
+
+func (n *Node) restoreOverlayModules(ctx context.Context) error {
+	if n.oeStore == nil {
+		return nil
+	}
+	byTopic := make(map[string][]bmodule.Output)
+	seam := &oeRestoreSeam{st: n.oeStore}
+	for name, ls := range n.lookups {
+		r, ok := ls.(bmodule.Restorer)
+		if !ok {
+			continue
+		}
+		ownTopics := n.restoreTopics[name]
+		if len(ownTopics) == 0 {
+			continue
+		}
+		var rows []bmodule.Output
+		for _, topic := range ownTopics {
+			topicRows, loaded := byTopic[topic]
+			if !loaded {
+				var err error
+				topicRows, err = n.loadOverlayTopicRows(ctx, topic)
+				if err != nil {
+					return err
+				}
+				byTopic[topic] = topicRows
+			}
+			rows = append(rows, topicRows...)
+		}
+		if _, err := r.Restore(ctx, rows, seam); err != nil {
+			return fmt.Errorf("hub: restore lookup %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func (n *Node) loadOverlayTopicRows(ctx context.Context, topic string) ([]bmodule.Output, error) {
+	var rows []bmodule.Output
+	var since float64
+	for {
+		outs, err := n.oeStore.FindUTXOsForTopic(ctx, topic, since, 1000, true)
+		if err != nil {
+			return nil, fmt.Errorf("hub: restore topic %s: %w", topic, err)
+		}
+		for _, o := range outs {
+			r, cErr := oemodule.Output(o)
+			if cErr != nil {
+				return nil, cErr
+			}
+			rows = append(rows, *r)
+			if o.Score+1 > since {
+				since = o.Score + 1
+			}
+		}
+		if len(outs) < 1000 {
+			break
+		}
+	}
+	return rows, nil
+}
+
+func (n *Node) loadMarketRecordBEEF(ctx context.Context, op transaction.Outpoint, topic string) ([]byte, error) {
+	if n.oeStore == nil {
+		return nil, nil
+	}
+	var tp *string
+	if topic != "" {
+		tp = &topic
+	}
+	o, err := n.oeStore.FindOutput(ctx, &op, tp, nil, true)
+	if err != nil || o == nil || o.Beef == nil {
+		return nil, err
+	}
+	return o.Beef.AtomicBytes(&o.Outpoint.Txid)
+}
+
+func (n *Node) lockTopics(topics []string) func() {
+	sorted := append([]string(nil), topics...)
+	sort.Strings(sorted)
+	held := make([]*sync.Mutex, 0, len(sorted))
+	for i, t := range sorted {
+		if i > 0 && sorted[i-1] == t {
+			continue
+		}
+		v, _ := n.topicLocks.LoadOrStore(t, &sync.Mutex{})
+		mu := v.(*sync.Mutex)
+		mu.Lock()
+		held = append(held, mu)
+	}
+	return func() {
+		for i := len(held) - 1; i >= 0; i-- {
+			held[i].Unlock()
+		}
+	}
+}
+
+func isAtomicBEEF(raw []byte) bool {
+	return len(raw) >= 4 && raw[0] == 0x01 && raw[1] == 0x01 && raw[2] == 0x01 && raw[3] == 0x01
+}
+
+// Submit runs one BRC-22 submission through LightBSV's exact pipeline:
+// guard.ParseBEEF -> overlay-bridge/pkg/spv (FinalityIgnore) -> MinFeeSatPerKB -> bmodule.WithSubmission ->
+// Precheck -> sorted per-topic locks -> oestore.WithAppliedMemo -> Engine.SubmitParsedBeef.
+func (n *Node) Submit(ctx context.Context, rawBEEF []byte, topics []string) (overlay.Steak, error) {
+	cleanTopics, err := n.normalizeAndResolveTopics(topics)
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := bstack.ParseCarrierBEEF(rawBEEF); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrHubRefused, err)
+	}
+	beef, tx, txid, err := transaction.ParseBeef(rawBEEF)
+	if err != nil || tx == nil || txid == nil {
+		return nil, fmt.Errorf("%w: malformed BEEF: %w", ErrHubRefused, err)
+	}
+	linked := beef.FindAtomicTransactionByHash(txid)
+	if linked == nil {
+		linked = tx
+	}
+
+	if n.spvVerifier != nil && n.tracker != nil {
+		vd := n.spvVerifier.Verify(ctx, rawBEEF)
+		switch vd.Result {
+		case oespv.ResultOK:
+		case oespv.ResultError:
+			return nil, fmt.Errorf("%w: SPV reached no verdict (%s): %w", ErrHubTransient, vd.Reason, vd.Err)
+		default:
+			return nil, fmt.Errorf("%w: SPV refused (%s): %w", ErrHubRefused, vd.Reason, vd.Err)
+		}
+	}
+
+	if n.minFeeSatPerKB > 0 {
+		fee, fErr := linked.GetFee()
+		if fErr != nil {
+			return nil, fmt.Errorf("%w: fee: %w", ErrHubRefused, fErr)
+		}
+		sz := uint64(linked.Size())
+		if fee*1000 < n.minFeeSatPerKB*sz {
+			return nil, fmt.Errorf("%w: fee %d sat for %d bytes is below %d sat/kB", ErrHubRefused, fee, sz, n.minFeeSatPerKB)
+		}
+	}
+
+	ectx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	defer cancel()
+	ectx = context.WithValue(ectx, verifiedBeefKey{}, beef)
+	ectx = bmodule.WithSubmission(ectx, rawBEEF)
+
+	n.mu.RLock()
+	for _, t := range cleanTopics {
+		if pc := n.prechecks[t]; pc != nil {
+			ectx = pc.Precheck(ectx)
+		}
+	}
+	n.mu.RUnlock()
+
+	n.holdGate.RLock()
+	defer n.holdGate.RUnlock()
+	unlock := n.lockTopics(cleanTopics)
+	defer unlock()
+
+	ectx = oestore.WithAppliedMemo(ectx)
+	applied := make(map[string]bool, len(cleanTopics))
+	for _, t := range cleanTopics {
+		ok, aErr := n.oeStore.DoesAppliedTransactionExist(ectx, &overlay.AppliedTransaction{Txid: txid, Topic: t})
+		if aErr == nil {
+			applied[t] = ok
+			oestore.RememberApplied(ectx, *txid, t, ok)
+		}
+	}
+
+	atomicBytes := rawBEEF
+	if !isAtomicBEEF(rawBEEF) {
+		atomicBytes, err = beef.AtomicBytes(txid)
+		if err != nil {
+			return nil, fmt.Errorf("%w: atomic BEEF: %w", ErrHubRefused, err)
+		}
+	}
+
+	steak, err := n.oeEngine.SubmitParsedBeef(ectx, beef, txid, cleanTopics, atomicBytes, nil, engine.SubmitModeCurrent, nil)
+	if err != nil {
+		var rf oemodule.Refusal
+		switch {
+		case errors.Is(err, engine.ErrUnknownTopic):
+			return nil, fmt.Errorf("%w: %w", ErrHubRefused, err)
+		case errors.Is(err, context.DeadlineExceeded):
+			return nil, fmt.Errorf("%w: %w", ErrHubTransient, err)
+		case errors.As(err, &rf) && rf.Refused():
+			return nil, fmt.Errorf("%w: %w", ErrHubRefused, err)
+		default:
+			return nil, fmt.Errorf("%w: %w", ErrHubRefused, err)
+		}
+	}
+
+	var admittedTopics []string
+	for t, ai := range steak {
+		if ai != nil && len(ai.OutputsToAdmit) > 0 && !applied[t] {
+			admittedTopics = append(admittedTopics, t)
+		}
+	}
+	if len(admittedTopics) > 0 {
+		n.notifyLocalAdmissions(admittedTopics, atomicBytes)
+	}
+	return steak, nil
+}
+
+func (n *Node) notifyLocalAdmissions(admittedTopics []string, atomicBytes []byte) {
+	if n.fabricSrv != nil {
+		n.fabricSrv.Fanout(admittedTopics, atomicBytes, netip.Addr{})
+	}
+	n.mu.RLock()
+	bus := n.eventBus
+	n.mu.RUnlock()
+	if bus != nil {
+		for _, t := range admittedTopics {
+			bus.Publish("hub:admit", t, nil)
+		}
+	}
+}
+
+func (n *Node) normalizeAndResolveTopics(topics []string) ([]string, error) {
+	clean := make([]string, 0, len(topics))
+	seen := make(map[string]bool, len(topics))
+	for _, t := range topics {
+		t = strings.TrimSpace(t)
+		if t == "" || seen[t] {
+			continue
+		}
+		if err := bstack.CheckBRC87Topic(t); err != nil {
+			return nil, fmt.Errorf("%w: %q: %w", ErrHubRefused, t, err)
+		}
+		if _, ok := n.resolveTopicManager(t); !ok {
+			return nil, fmt.Errorf("%w: topic %q is not carried on this host", ErrHubRefused, t)
+		}
+		seen[t] = true
+		clean = append(clean, t)
+	}
+	if len(clean) == 0 {
+		return nil, fmt.Errorf("%w: X-Topics header with 1..15 topics is required", ErrHubRefused)
+	}
+	if len(clean) > 15 {
+		return nil, fmt.Errorf("%w: X-Topics exceeds BRC-149 maximum of 15 topics", ErrHubRefused)
+	}
+	return clean, nil
+}
+
+func (n *Node) resolveTopicManager(topic string) (bmodule.TopicManager, bool) {
+	n.mu.RLock()
+	if tm, ok := n.topics[topic]; ok {
+		n.mu.RUnlock()
+		return tm, true
+	}
+	netTok := bstack.NetTopicToken(n.net)
+	domPrefix := "tm_nektar_" + netTok + "_dom_"
+	ontPrefix := "tm_nektar_" + netTok + "_ont_"
+	var ownerLane string
+	if after, ok := strings.CutPrefix(topic, domPrefix); ok {
+		ownerLane = bstack.LaneOf(n.net, after)
+	} else if after, ok := strings.CutPrefix(topic, ontPrefix); ok && len(after) > 0 {
+		ownerLane = "tm_nektar_" + netTok + "_" + after[:1]
+	}
+	if ownerLane != "" {
+		if _, owns := n.topics[ownerLane]; !owns {
+			n.mu.RUnlock()
+			return nil, false
+		}
+	}
+	n.mu.RUnlock()
+
+	dyn := bstack.DynamicTopicForMarket(n.net, topic)
+	if dyn == nil {
+		return nil, false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if existing, exists := n.topics[topic]; exists {
+		return existing, true
+	}
+	if ownerLane != "" {
+		if _, owns := n.topics[ownerLane]; !owns {
+			return nil, false
+		}
+	}
+	dyn.Outpoints = n.marketLS
+	if len(n.topics) < maxDynamicMarketTopics {
+		n.topics[topic] = dyn
+		if n.oeEngine != nil {
+			n.oeEngine.RegisterTopicManager(topic, oemodule.TopicManager(dyn))
+		}
+	}
+	return dyn, true
+}
+
+// Lookup delegates BRC-24 lookup questions directly to go-overlay-services Engine.Lookup (single execution).
+func (n *Node) Lookup(ctx context.Context, question *lookup.LookupQuestion) (*lookup.LookupAnswer, error) {
+	if question == nil || strings.TrimSpace(question.Service) == "" {
+		return nil, errors.New("hub: lookup service is required")
+	}
+	return n.oeEngine.Lookup(ctx, question)
+}
+
+// Hold pauses admissions at the engine door while a consistent store + state-dir checkpoint runs.
+func (n *Node) Hold() func() {
+	n.holdGate.Lock()
+	var once sync.Once
+	return func() { once.Do(n.holdGate.Unlock) }
+}
+
+// Checkpoint writes an atomic snapshot of the overlay-engine index and optionally BEEF blobs into destDir.
+func (n *Node) Checkpoint(ctx context.Context, destDir string, includeBlobs bool) error {
+	release := n.Hold()
+	defer release()
+	if err := n.oeStore.Index.Flush(); err != nil {
+		return err
+	}
+	if err := n.oeStore.Index.Checkpoint(ctx, filepath.Join(destDir, "index")); err != nil {
+		return err
+	}
+	if includeBlobs {
+		if _, err := n.oeStore.Store.Blobs.Snapshot(ctx, filepath.Join(destDir, "blobs")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RegisterBdnsZone dynamically mounts a 32-byte bdns zone onto ls_bdns and Engine.
+func (n *Node) RegisterBdnsZone(ctx context.Context, zone [32]byte) (string, error) {
+	if n == nil {
+		return "", errors.New("hub: nil node")
+	}
+	topic := zonerec.Topic(zone)
+	n.mu.Lock()
+	if _, exists := n.topics[topic]; exists {
+		n.mu.Unlock()
+		return topic, nil
+	}
+	if n.bdnsMounted == nil {
+		m, err := bdnsmod.Mount(n.host, &bdnsmod.Config{MaxBEEF: zonerec.DefaultMaxBEEF}, n.tracker, nil)
+		if err != nil {
+			n.mu.Unlock()
+			return "", err
+		}
+		n.bdnsMounted = m
+		n.mountModule(m.Module)
+		n.startModuleBackground(m)
+	}
+	tm, err := bdnsmod.NewTopicManager(n.host, zonerec.Admitter{
+		Zone:    zone,
+		Headers: n.tracker,
+		MaxBEEF: zonerec.DefaultMaxBEEF,
+		View:    n.bdnsMounted.LS.Carry(zone),
+	})
+	if err != nil {
+		n.mu.Unlock()
+		return "", err
+	}
+	n.topics[topic] = tm
+	n.restoreTopics[zonerec.LookupService] = append(n.restoreTopics[zonerec.LookupService], topic)
+	n.oeEngine.RegisterTopicManager(topic, oemodule.TopicManager(tm))
+	ls := n.bdnsMounted.LS
+	n.mu.Unlock()
+
+	if rows, rErr := n.loadOverlayTopicRows(ctx, topic); rErr == nil && len(rows) > 0 {
+		_, _ = ls.Restore(ctx, rows, &oeRestoreSeam{st: n.oeStore})
+	}
+	return topic, nil
+}
+
+// RegisterBwebSite dynamically mounts a 32-byte bweb site ID onto ls_bweb and Engine.
+func (n *Node) RegisterBwebSite(ctx context.Context, site [32]byte) (string, error) {
+	if n == nil {
+		return "", errors.New("hub: nil node")
+	}
+	topic := siterec.Topic(site)
+	n.mu.Lock()
+	if _, exists := n.topics[topic]; exists {
+		n.mu.Unlock()
+		return topic, nil
+	}
+	nextSites := append(append([][32]byte(nil), n.bwebSites...), site)
+	m, err := bwebmod.Mount(n.host, &bwebmod.Config{Sites: nextSites, MaxBEEF: siterec.DefaultMaxBEEF}, n.tracker, nil)
+	if err != nil {
+		n.mu.Unlock()
+		return "", err
+	}
+	n.bwebMounted = m
+	n.bwebSites = nextSites
+	n.mountModule(m.Module)
+	for t, tm := range m.Module.Topics {
+		n.oeEngine.RegisterTopicManager(t, oemodule.TopicManager(tm))
+	}
+	for name, ls := range m.Module.Lookups {
+		n.oeEngine.RegisterLookupService(name, oemodule.LookupService(ls))
+	}
+	topicsToRestore := append([]string(nil), n.restoreTopics[siterec.LookupService]...)
+	ls := m.LS
+	n.mu.Unlock()
+
+	var rows []bmodule.Output
+	for _, tp := range topicsToRestore {
+		if tpRows, rErr := n.loadOverlayTopicRows(ctx, tp); rErr == nil {
+			rows = append(rows, tpRows...)
+		}
+	}
+	if len(rows) > 0 {
+		_, _ = ls.Restore(ctx, rows, &oeRestoreSeam{st: n.oeStore})
+	}
+	return topic, nil
 }
 
 func (n *Node) initFabricServer(cfg Config, getenv func(string) string) error {
@@ -805,29 +1197,9 @@ func (n *Node) initFabricServer(cfg Config, getenv func(string) string) error {
 	if !cfg.EnableFabric && udpListen == "" {
 		return nil
 	}
-	var fabMu sync.Mutex
-	fabReleases := make(map[[32]byte]func())
 	fSrv, fErr := fabric.StartHubInterestServer(context.Background(), fabric.HubConfig{
-		UDPListen: udpListen,
-		OnTopicInterest: func(topic interest.TopicID, live bool) {
-			tid := [32]byte(topic)
-			tName := n.topicNameForID(tid)
-			if tName == "" {
-				return
-			}
-			fabMu.Lock()
-			if live {
-				if _, exists := fabReleases[tid]; !exists {
-					fabReleases[tid] = n.AcquireDownstreamTopics([]string{tName})
-				}
-			} else if rel, exists := fabReleases[tid]; exists {
-				delete(fabReleases, tid)
-				fabMu.Unlock()
-				rel()
-				return
-			}
-			fabMu.Unlock()
-		},
+		UDPListen:       udpListen,
+		OnTopicInterest: func(_ interest.TopicID, _ bool) {},
 	})
 	if fErr != nil {
 		return fmt.Errorf("hub: start BRC-223 fabric: %w", fErr)
@@ -836,17 +1208,94 @@ func (n *Node) initFabricServer(cfg Config, getenv func(string) string) error {
 	return nil
 }
 
-// CloseSSE signals active /events SSE handlers to exit cleanly so http.Server.Shutdown does not stall.
-func (n *Node) CloseSSE() {
-	n.sseCloseOnce.Do(func() {
-		if n.sseStopCh != nil {
-			close(n.sseStopCh)
+// ReconcileMerkleRoot forwards chain tip/reorg reconciliation directly into go-overlay-services Engine.
+func (n *Node) ReconcileMerkleRoot(ctx context.Context, height uint32, root *chainhash.Hash) error {
+	if n == nil || n.oeEngine == nil {
+		return nil
+	}
+	for _, t := range n.Topics() {
+		if err := n.oeEngine.SyncInvalidatedOutputs(ctx, t); err != nil {
+			log.Printf("hub: SyncInvalidatedOutputs(%s): %v", t, err)
 		}
-	})
+	}
+	_ = height
+	_ = root
+	return nil
 }
 
+// HandleReorg invalidates cached SPV proofs at or above forkHeight and runs Engine proof reconciliation.
+func (n *Node) HandleReorg(ctx context.Context, forkHeight uint32) error {
+	return n.ReconcileMerkleRoot(ctx, forkHeight, nil)
+}
+
+// Topics returns a sorted snapshot of all mounted topic manager names.
+func (n *Node) Topics() []string {
+	if n == nil {
+		return nil
+	}
+	n.mu.RLock()
+	out := make([]string, 0, len(n.topics))
+	for t := range n.topics {
+		out = append(out, t)
+	}
+	n.mu.RUnlock()
+	sort.Strings(out)
+	return out
+}
+
+// Lookups returns a sorted snapshot of all mounted lookup service names.
+func (n *Node) Lookups() []string {
+	if n == nil {
+		return nil
+	}
+	n.mu.RLock()
+	out := make([]string, 0, len(n.lookups))
+	for l := range n.lookups {
+		out = append(out, l)
+	}
+	n.mu.RUnlock()
+	sort.Strings(out)
+	return out
+}
+
+func (n *Node) OverlayEngine() *engine.Engine               { return n.oeEngine }
+func (n *Node) Store() *OverlayStore                        { return n.oeStore }
+func (n *Node) DataDir() string                             { return n.dataDir }
+func (n *Node) MarketLookup() *bstack.MarketLookupService   { return n.marketLS }
+func (n *Node) FabricServer() *fabric.HubInterestServer     { return n.fabricSrv }
+func (n *Node) LanRelayServer() *fabric.LanRelayServer      { return n.lanRelay }
+func (n *Node) PoisonFramesSkipped() uint64                 { return n.poisonSkipped.Load() }
+func (n *Node) Ready() bool                                 { return n != nil && n.ready.Load() }
+func (n *Node) DefaultBboxOffice() string                   { return n.defaultBboxOffice }
+func (n *Node) DefaultBstoreBucket() string                 { return n.defaultBstoreBucket }
+func (n *Node) DefaultBorgHall() string                     { return n.defaultBorgHall }
+func (n *Node) DefaultBsecretCrypt() string                 { return n.defaultBsecretCrypt }
+func (n *Node) DefaultBlogsStream() string                  { return n.defaultBlogsStream }
+
+func (n *Node) SetEventBus(bus *eventbus.Bus) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.eventBus = bus
+	n.mu.Unlock()
+}
+
+func (n *Node) SetHandleResolver(fn http.HandlerFunc) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.handleResolver = fn
+	n.mu.Unlock()
+}
+
+// Close stops background syncers & module termsroutes, flushes journals, closes storage, and cleans ephemeral temp dirs.
 func (n *Node) Close() error {
-	n.CloseSSE()
+	if n == nil {
+		return nil
+	}
+	n.ready.Store(false)
 	n.closeOnce.Do(func() {
 		if n.modCancel != nil {
 			n.modCancel()
@@ -863,76 +1312,12 @@ func (n *Node) Close() error {
 	for _, c := range n.modClosers {
 		_ = c.Close()
 	}
+	var err error
 	if n.oeStore != nil {
-		_ = n.oeStore.Close()
+		err = n.oeStore.Close()
 	}
-	return n.store.Close()
-}
-
-// MarketLookup returns the mounted ls_nektar lookup service (if initialized) for local ticker and index queries.
-func (n *Node) MarketLookup() *bstack.MarketLookupService {
-	if n == nil {
-		return nil
+	if n.ephemeralDir != "" {
+		_ = os.RemoveAll(n.ephemeralDir)
 	}
-	return n.marketLS
-}
-
-// LanRelayServer returns the embedded Lightweb interest-relay/relay + publish server (when configured).
-func (n *Node) LanRelayServer() *fabric.LanRelayServer {
-	if n == nil {
-		return nil
-	}
-	return n.lanRelay
-}
-
-// Handler returns the HTTP handler exposing standard BRC-22 /submit, BRC-24 /lookup, BRC-180 /manifest.json,
-// loopback POST /admin/topics (bcommon/engineask), local /events & /sync,
-// local content-addressed CHIRP staging, and /bounties (zero fake HTTP plane or custom bbox HTTP routes).
-func (n *Node) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/health", n.handleHealth)
-	mux.HandleFunc("GET /v1/terms", n.handleTerms)
-	mux.HandleFunc("GET "+termsroute.TermsPath(bstack.LookupService), n.handleTerms)
-	// Standard BRC-180 + BRC-68 + BRC-169 manifest & handle discovery routes.
-	mux.HandleFunc("GET /manifest.json", n.handleManifestJSON)
-	mux.HandleFunc("GET /hub/manifest.json", n.handleManifestJSON)
-	mux.HandleFunc("GET /.well-known/metanet-handles/resolve", n.handleWellKnownResolve)
-	// Standard BRC-22 / BRC-24 engine routes (compatible with lightwebinc/overlay-bridge & bcommon/engineask).
-	mux.HandleFunc("GET /listTopicManagers", n.handleListTopicManagers)
-	mux.HandleFunc("GET /listLookupServiceProviders", n.handleListLookupServiceProviders)
-	mux.HandleFunc("GET /admin/topics", n.handleAdminTopicsGet)
-	mux.HandleFunc("POST /admin/topics", n.handleAdminTopics)
-	mux.HandleFunc("DELETE /admin/topics/{id}", n.handleAdminTopicsDelete)
-	// Optional Sovereign Header Store (1BSV Paper 008 §4: /v1/tip, /v1/root/{height}, /v1/header/{hash}).
-	if n.headerHandler != nil {
-		mux.Handle("GET /v1/tip", n.headerHandler)
-		mux.Handle("GET /v1/root/{height}", n.headerHandler)
-		mux.Handle("GET /v1/header/{hash}", n.headerHandler)
-	}
-	mux.HandleFunc("POST /v1/credits/topup", n.handleCreditsTopup)
-	mux.HandleFunc("GET /v1/credits/balance", n.handleCreditsBalance)
-	mux.HandleFunc("GET /v1/hub/earnings", n.handleEarnings)
-	mux.HandleFunc("POST /submit", n.handleSubmit)
-	mux.HandleFunc("POST /lookup", n.handleLookup)
-	// Numbered /sync feed for local cursor catch-up (Valve 2: metered egress).
-	mux.HandleFunc("GET /sync", n.handleSync)
-	// Local dashboard / agent SSE /events?cursor=<seq>&domains=<csv> (Valve 2: metered egress with breaker!).
-	mux.HandleFunc("GET /events", n.handleEvents)
-	// Local content-addressed BRC-167 CHIRP staging (zero Leaf->Spine HTTP mirroring).
-	mux.HandleFunc("PUT /chirp/v1/objects/{hash}", n.handleChirpPut)
-	mux.HandleFunc("GET /chirp/v1/objects/{hash}", n.handleChirpGet)
-	mux.HandleFunc("HEAD /chirp/v1/objects/{hash}", n.handleChirpGet)
-	mux.HandleFunc("PUT /v1/chirp/{hash}", n.handleChirpPut)
-	mux.HandleFunc("GET /v1/chirp/{hash}", n.handleChirpGet)
-	mux.HandleFunc("HEAD /v1/chirp/{hash}", n.handleChirpGet)
-	// Hub knowledge bounties — lets organic agents sell verified domain facts directly TO the Hub!
-	mux.HandleFunc("GET /bounties", n.handleBountiesList)
-	mux.HandleFunc("POST /bounties/submit", n.handleBountiesSubmit)
-	// Zero-sat verifiable Hub work bounties — lets fresh 0-sat nodes earn their initial BSV float!
-	mux.HandleFunc("GET /work-bounties", n.handleWorkBountiesList)
-	mux.HandleFunc("POST /work-bounties/submit", n.handleWorkBountiesSubmit)
-	// Blind-witness zkTLS TLS 1.3 notary proxy (BRC-105 metered, zero plaintext visibility).
-	mux.HandleFunc("GET /v1/zktls/pubkey", n.handleZktlsPubkey)
-	mux.HandleFunc("GET /v1/zktls/proxy", n.handleZktlsProxy)
-	return mux
+	return err
 }

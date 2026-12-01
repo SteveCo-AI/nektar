@@ -280,3 +280,35 @@ func (s *Service) DiscoverFabricAddrs(ctx context.Context, hosts []string) (udpA
 	}
 	return s.laneRouter.DiscoverFabricEndpoints(ctx, s.httpClient, hosts)
 }
+
+// CarriedTopicsWithPrefix returns deduplicated topic manager names starting with prefix (e.g. "tm_bbox_", "tm_bstore_")
+// carried across hosts (discovered via GET /listTopicManagers and BRC-180 /manifest.json).
+func (s *Service) CarriedTopicsWithPrefix(ctx context.Context, hosts []string, prefix string) []string {
+	if s == nil || s.laneRouter == nil || prefix == "" {
+		return nil
+	}
+	if len(hosts) == 0 {
+		hosts = s.ActiveHosts()
+	}
+	now := time.Now()
+	const ttl = 5 * time.Minute
+	seen := make(map[string]bool)
+	var out []string
+	for _, rawHost := range hosts {
+		hu := normalizeHostURL(rawHost)
+		if hu == "" {
+			continue
+		}
+		ent, ok := s.laneRouter.ensureEntry(ctx, s.httpClient, hu, now, ttl)
+		if !ok {
+			continue
+		}
+		for t := range ent.topics {
+			if strings.HasPrefix(t, prefix) && !seen[t] {
+				seen[t] = true
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}

@@ -203,4 +203,32 @@ func TestCLKANoUpwardOrLateralTraversal(t *testing.T) {
 	if _, err := mgr.OpenFragmentForPrincipalDomains(ctx, &tamperedPolEnv, 3, []string{"compliance"}); err == nil {
 		t.Fatal("CRITICAL: tampered PolicyHash decrypted policy-bound CLKA fragment!")
 	}
+
+	// 8. Strict §7 Tier Compartmentalization: holding ONLY Tier 3 key yields ZERO insight into Tier 2 or Tier 0!
+	envTier0 := seal(0, "compliance", "tier-0-compartment-secret")
+	envTier2 := seal(2, "compliance", "tier-2-compartment-secret")
+	envTier3 := seal(3, "compliance", "tier-3-compartment-secret")
+	strictClr3, strictMan, err := mgr.ProvisionStrictTierClearance(ctx, "vault", []int{3}, []string{"compliance"})
+	if err != nil {
+		t.Fatalf("ProvisionStrictTierClearance: %v", err)
+	}
+	if ptT3, oErr := OpenWithClearance(envTier3, strictClr3, strictMan); oErr != nil || string(ptT3) != "tier-3-compartment-secret" {
+		t.Fatalf("expected strict tier-3 clearance to open tier 3: pt=%q err=%v", ptT3, oErr)
+	}
+	if _, oErr := OpenWithClearance(envTier2, strictClr3, strictMan); !errors.Is(oErr, ErrTierCompartmentDenied) {
+		t.Fatalf("expected ErrTierCompartmentDenied for unprovisioned tier 2, got %v", oErr)
+	}
+	// Adversarial key substitution: copying K_tier^(3) into TierKeys[2] and TierKeys[0] MUST fail cryptographically!
+	stuffedClr := *strictClr3
+	stuffedClr.TierKeys = map[string]string{
+		"0": strictClr3.TierKeys["3"],
+		"2": strictClr3.TierKeys["3"],
+		"3": strictClr3.TierKeys["3"],
+	}
+	if _, oErr := OpenWithClearance(envTier2, &stuffedClr, strictMan); oErr == nil {
+		t.Fatal("CRITICAL: Tier 3 key decrypted Tier 2 envelope — §7 strict compartmentalization violated!")
+	}
+	if _, oErr := OpenWithClearance(envTier0, &stuffedClr, strictMan); oErr == nil {
+		t.Fatal("CRITICAL: Tier 3 key decrypted Tier 0 envelope — §7 strict compartmentalization violated!")
+	}
 }

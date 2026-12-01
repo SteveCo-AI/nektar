@@ -64,3 +64,22 @@ func TestWorkflowSQLitePayloadsSealedAtRest(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkflowKeyRefusesCorruptFailOpenOverwrite(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "workflows.key")
+	corruptBytes := []byte("corrupt-partial-key-bytes\n")
+	if err := os.WriteFile(keyPath, corruptBytes, 0o600); err != nil {
+		t.Fatalf("write corrupt key: %v", err)
+	}
+	if _, err := NewRuntime(dir); err == nil {
+		t.Fatal("expected NewRuntime to fail closed on corrupt workflows.key without overwriting")
+	}
+	afterBytes, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read key after rejected open: %v", err)
+	}
+	if !bytes.Equal(afterBytes, corruptBytes) {
+		t.Fatalf("workflows.key was overwritten on failure! got %q want %q", string(afterBytes), string(corruptBytes))
+	}
+}

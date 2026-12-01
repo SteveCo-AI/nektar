@@ -506,26 +506,3 @@ func (c *WorkflowClient) SleepCycleStatus(_ context.Context) (*SleepCycleState, 
 	st := LoadSleepCycleState(c.eng.mem) //nolint:contextcheck // external non-ctx dependency
 	return &st, nil
 }
-
-func (c *WorkflowClient) RunMicroEarner(ctx context.Context, in MicroEarnerInput) (*MicroEarnerState, error) {
-	if c == nil || c.eng == nil {
-		return nil, errors.New("workflows: engine unavailable")
-	}
-	return c.eng.RunMicroEarnerLocal(ctx, in)
-}
-
-func (c *WorkflowClient) ToggleMicroEarner(_ context.Context, in MicroEarnerToggleInput) (*MicroEarnerState, error) {
-	if c == nil || c.eng == nil {
-		return nil, errors.New("workflows: engine unavailable")
-	}
-	st := SetMicroEarnerEnabled(c.eng.mem, in.Enabled, in.TargetFloatSats) //nolint:contextcheck // external non-ctx dependency
-	return &st, nil
-}
-
-func (c *WorkflowClient) MicroEarnerStatus(_ context.Context) (*MicroEarnerState, error) {
-	if c == nil || c.eng == nil {
-		return nil, errors.New("workflows: engine unavailable")
-	}
-	st := LoadMicroEarnerState(c.eng.mem) //nolint:contextcheck // external non-ctx dependency
-	return &st, nil
-}

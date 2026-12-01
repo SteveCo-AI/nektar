@@ -119,6 +119,7 @@ func TestClientWalletWireRoundTrip(t *testing.T) {
 		Dir:        t.TempDir(),
 		Mainnet:    false,
 		Originator: "bsv-desktop",
+		Profile:    NektarWalletProfile,
 		Tracker:    tc,
 		Broadcast: func(_ context.Context, tx *transaction.Transaction) error {
 			tcMu.Lock()

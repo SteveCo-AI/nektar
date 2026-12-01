@@ -339,7 +339,7 @@ func verifyRevealedRequestHost(revealedReq, targetHost string) error {
 	lowerReq := strings.ToLower(revealedReq)
 	idx := strings.Index(lowerReq, "\r\nhost:")
 	if idx < 0 {
-		return nil
+		return errors.New("zktls: revealedRequest must include an unmasked Host header")
 	}
 	val := strings.TrimLeft(lowerReq[idx+7:], " \t")
 	hasLineEnd := strings.ContainsAny(val, "\r\n")
@@ -348,7 +348,7 @@ func verifyRevealedRequestHost(revealedReq, targetHost string) error {
 	}
 	val = strings.TrimSpace(val)
 	if val == "" {
-		return nil
+		return errors.New("zktls: revealedRequest Host header value is empty or masked")
 	}
 	if hasLineEnd || strings.Contains(lowerReq[idx+7:], ":") {
 		if val != wantHost {
@@ -362,23 +362,50 @@ func verifyRevealedRequestHost(revealedReq, targetHost string) error {
 	return nil
 }
 
-// VerifyOriginAttestation verifies a seller's zkTLS OriginAttestation completely offline before BRC-29 payment:
-//  1. Verifies >= minWitnesses distinct LightBSV Hub blind-witness ECDSA signatures over matching targetHost
+func expectedZKTLSWitnessCipherSuite(circuitID string) uint16 {
+	switch circuitID {
+	case CircuitZKTLSOrigin:
+		return tls.TLS_CHACHA20_POLY1305_SHA256
+	case CircuitZKTLSAES128Origin:
+		return tls.TLS_AES_128_GCM_SHA256
+	default:
+		return 0
+	}
+}
+
+// VerifyOriginAttestation verifies a seller's zkTLS OriginAttestation completely offline before BRC-29 payment.
+func (e *Engine) VerifyOriginAttestation(ctx context.Context, att *core.OriginAttestation, minWitnesses int) error {
+	return e.VerifyOriginAttestationTrusted(ctx, att, minWitnesses, e.cfg.TrustedHubPubs)
+}
+
+// VerifyOriginAttestationTrusted verifies a seller's zkTLS OriginAttestation against an explicit trusted Hub witness pubkey set
+// (required unconditionally on Mainnet, and whenever trustedHubPubs is non-empty on test networks):
+//  1. Verifies >= minWitnesses distinct LightBSV Hub blind-witness ECDSA signatures over matching targetHost & cipherSuite
 //     AND verifies that ReqRecordCipher / RespRecordCipher match every Hub witness's signed SHA-256 commitments.
 //  2. Verifies CipherCommit (pubElems[0]) matches the Hub-witnessed ciphertext slices + nonces + counters.
-//  3. Verifies RevealedRequest Host header + RevealedReqCommit/RevealedRespCommit/CapsuleBindHash/TranscriptBind + BN254 PLONK proof.
-func (e *Engine) VerifyOriginAttestation(ctx context.Context, att *core.OriginAttestation, minWitnesses int) error {
+//  3. Verifies RevealedRequest unmasked Host header + RevealedReqCommit/RevealedRespCommit/CapsuleBindHash/TranscriptBind + BN254 PLONK proof.
+func (e *Engine) VerifyOriginAttestationTrusted(ctx context.Context, att *core.OriginAttestation, minWitnesses int, trustedHubPubs []string) error {
 	if att == nil || att.Version != 1 {
 		return errors.New("zktls: nil or invalid origin attestation")
 	}
 	if minWitnesses <= 0 {
 		minWitnesses = 1
 	}
-	if att.CircuitID != CircuitZKTLSOrigin && att.CircuitID != CircuitZKTLSAES128Origin {
+	wantCS := expectedZKTLSWitnessCipherSuite(att.CircuitID)
+	if wantCS == 0 {
 		return fmt.Errorf("zktls: unsupported circuitId %q", att.CircuitID)
 	}
 	if len(att.Witnesses) < minWitnesses {
 		return fmt.Errorf("zktls: insufficient hub witnesses (%d < %d)", len(att.Witnesses), minWitnesses)
+	}
+	trustedSet := make(map[string]bool, len(trustedHubPubs))
+	for _, pub := range trustedHubPubs {
+		if k := strings.ToLower(strings.TrimSpace(pub)); k != "" {
+			trustedSet[k] = true
+		}
+	}
+	if isMainnet(e.cfg.Network) && len(trustedSet) == 0 {
+		return errors.New("zktls: mainnet origin verification requires at least one pinned trusted Hub witness pubkey")
 	}
 	if len(att.ReqRecordCipher) == 0 || len(att.RespRecordCipher) == 0 {
 		return errors.New("zktls: missing witnessed TLS record ciphertexts")
@@ -396,6 +423,9 @@ func (e *Engine) VerifyOriginAttestation(ctx context.Context, att *core.OriginAt
 		if err := core.VerifyZKTLSWitnessAttestation(w); err != nil {
 			return fmt.Errorf("zktls: witness[%d] invalid: %w", i, err)
 		}
+		if w.CipherSuite != 0 && w.CipherSuite != wantCS {
+			return fmt.Errorf("zktls: witness[%d] cipherSuite 0x%04x mismatches circuit %s", i, w.CipherSuite, att.CircuitID)
+		}
 		if !strings.EqualFold(w.TargetHost, att.TargetHost) {
 			return fmt.Errorf("zktls: witness[%d] targetHost %q mismatches attestation %q", i, w.TargetHost, att.TargetHost)
 		}
@@ -406,6 +436,9 @@ func (e *Engine) VerifyOriginAttestation(ctx context.Context, att *core.OriginAt
 			return fmt.Errorf("zktls: witness[%d] did not witness respRecordCipher SHA-256", i)
 		}
 		hubKey := strings.ToLower(strings.TrimSpace(w.HubPubHex))
+		if len(trustedSet) > 0 && !trustedSet[hubKey] {
+			return fmt.Errorf("zktls: witness[%d] hub pubkey %s is not in trusted Hub witness set", i, hubKey)
+		}
 		if seenHubs[hubKey] {
 			return fmt.Errorf("zktls: duplicate witness hub pubkey %s", hubKey)
 		}

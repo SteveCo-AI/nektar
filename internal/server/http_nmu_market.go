@@ -257,13 +257,14 @@ func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().Unix()
 	recalled, rErr := a.mem.Recall(r.Context(), memory.RecallInput{
-		Shard:        shard,
-		Query:        strings.TrimSpace(in.Query),
-		Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
-		Action:       "disclose",
-		DisallowBorg: true,
-		VerifySPV:    false,
-		Limit:        limit * 3,
+		Shard:                shard,
+		Query:                strings.TrimSpace(in.Query),
+		Principal:            policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
+		Action:               "disclose",
+		DisallowBorg:         true,
+		VerifySPV:            false,
+		AllowUnanchoredDraft: true,
+		Limit:                limit * 3,
 	})
 	if rErr != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": rErr.Error()})
@@ -509,11 +510,12 @@ func (a *App) replayFeedFragments(
 	writeSSE func(string, any),
 ) int64 {
 	frags, rErr := a.mem.Recall(ctx, memory.RecallInput{
-		Shard:        shard,
-		Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
-		Action:       "disclose",
-		DisallowBorg: true,
-		VerifySPV:    false,
+		Shard:                shard,
+		Principal:            policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
+		Action:               "disclose",
+		DisallowBorg:         true,
+		VerifySPV:            false,
+		AllowUnanchoredDraft: true,
 	})
 	if rErr != nil {
 		return sinceSeq

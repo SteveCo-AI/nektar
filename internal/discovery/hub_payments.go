@@ -2,17 +2,19 @@ package discovery
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
+	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/heldpay"
 	"github.com/lightwebinc/bcommon/nodeapi"
 
@@ -20,8 +22,19 @@ import (
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
+// PeerPaymentHeader is the direct peer-to-peer X-BSV-Payment JSON header used on Nektar agent endpoints (/v1/market/query, /mcp).
+type PeerPaymentHeader struct {
+	TxID              string `json:"txid"`
+	AmountSats        uint64 `json:"amountSats,omitempty"`
+	BEEFHex           string `json:"beefHex"`
+	OutputIndex       uint32 `json:"outputIndex"`
+	DerivationPrefix  string `json:"derivationPrefix"`
+	DerivationSuffix  string `json:"derivationSuffix"`
+	SenderIdentityKey string `json:"senderIdentityKey"`
+}
+
 // NewHeldPayClient wraps base with Lightweb's stock bcommon/heldpay.Tap transport so callers
-// sending BRC-105 X-BSV-Payment headers automatically detect HTTP 202 ERR_PAYMENT_HELD responses
+// sending BRC-105 x-bsv-payment headers automatically detect HTTP 202 ERR_PAYMENT_HELD responses
 // and retain the exact payment header for zero-double-pay retry after confirmation.
 func NewHeldPayClient(base *http.Client) (*http.Client, *heldpay.Tap) {
 	var next http.RoundTripper
@@ -43,21 +56,155 @@ func WaitPaymentMined(ctx context.Context, chainAPI nodeapi.Chain, tx *transacti
 	return heldpay.Mined(ctx, chainAPI, tx, wait, poll)
 }
 
-// BuildStandaloneHubPayment builds and broadcasts a single BRC-29 payment honoring a Hub's server-issued prefix.
+// gatedPaymentWallet wraps a BRC-100 wallet.Interface so go-sdk's AuthFetch enforces Nektar's
+// operator HubFeeApprover fail-closed BEFORE CreateAction builds or signs any BRC-105 payment.
+type gatedPaymentWallet struct {
+	sdkwallet.Interface
+	action   string
+	approver HubFeeApprover
+	recorder HubFeeRecorder
+}
+
+func (g *gatedPaymentWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {
+	var totalOut uint64
+	for _, o := range args.Outputs {
+		totalOut += o.Satoshis
+	}
+	if g.approver == nil {
+		return nil, errors.New("discovery: operator hub fee approver policy is required before paying BRC-105 termsroute")
+	}
+	if err := g.approver(g.action, totalOut); err != nil {
+		return nil, err
+	}
+	res, err := g.Interface.CreateAction(ctx, args, originator)
+	if err != nil {
+		return nil, err
+	}
+	if g.recorder != nil && totalOut > 0 {
+		g.recorder(totalOut)
+	}
+	return res, nil
+}
+
+// FetchWithBRC104And105 executes an authenticated BRC-104 + BRC-105 HTTP request against a LightBSV
+// `bcommon/termsroute.Front` endpoint using go-sdk's official `authhttp.AuthFetch` and `bcommon/heldpay.Tap`.
+// If the server holds an unmined payment (`202 ERR_PAYMENT_HELD`), it waits for confirmation (when a chain
+// source is available) and resends the exact held `x-bsv-payment` header without paying a second time.
+func FetchWithBRC104And105(
+	ctx context.Context,
+	port *chain.Port,
+	baseHTTP *http.Client,
+	approver HubFeeApprover,
+	recorder HubFeeRecorder,
+	action string,
+	method string,
+	targetURL string,
+	headers map[string]string,
+	body []byte,
+) (*http.Response, error) {
+	if port == nil || port.WalletInterface() == nil {
+		return nil, errors.New("discovery: BRC-100 wallet required for BRC-104/105 request")
+	}
+	hpClient, tap := NewHeldPayClient(baseHTTP)
+	af := authhttp.New(&gatedPaymentWallet{
+		Interface: port.WalletInterface(),
+		action:    action,
+		approver:  approver,
+		recorder:  recorder,
+	}, authhttp.WithHttpClient(hpClient), authhttp.WithoutLogging())
+
+	hdrCopy := make(map[string]string, len(headers))
+	for k, v := range headers {
+		hdrCopy[k] = v
+	}
+	resp, err := af.Fetch(ctx, targetURL, &authhttp.SimplifiedFetchRequestOptions{
+		Method:  method,
+		Headers: hdrCopy,
+		Body:    body,
+	})
+	if err != nil {
+		return nil, err
+	}
+	why, held := tap.Held()
+	if !held {
+		return resp, nil
+	}
+	heldPayHdr := tap.Payment()
+	if heldPayHdr == "" {
+		return resp, nil
+	}
+	// Attempt zero-double-pay resend if the payment mines within ctx deadline.
+	tx, ok := parseHeldPaymentTx(heldPayHdr)
+	if !ok {
+		return resp, fmt.Errorf("termsroute payment held for confirmation: %s", why)
+	}
+	_ = resp.Body.Close()
+	if err := waitPortTxMined(ctx, port, tx); err != nil {
+		return nil, fmt.Errorf("termsroute payment %s held (%s) and not yet mined: %w", tx.TxID().String(), why, err)
+	}
+	tap.Reset()
+	hdrCopy["x-bsv-payment"] = heldPayHdr
+	return af.Fetch(ctx, targetURL, &authhttp.SimplifiedFetchRequestOptions{
+		Method:  method,
+		Headers: hdrCopy,
+		Body:    body,
+	})
+}
+
+func parseHeldPaymentTx(rawHdr string) (*transaction.Transaction, bool) {
+	var p struct {
+		Transaction string `json:"transaction"`
+	}
+	if json.Unmarshal([]byte(rawHdr), &p) != nil || p.Transaction == "" {
+		return nil, false
+	}
+	beef, err := base64.StdEncoding.DecodeString(p.Transaction)
+	if err != nil {
+		return nil, false
+	}
+	_, tx, _, err := guard.ParseBEEF(beef, guard.DefaultBound)
+	if err != nil || tx == nil {
+		return nil, false
+	}
+	return tx, true
+}
+
+func waitPortTxMined(ctx context.Context, port *chain.Port, tx *transaction.Transaction) error {
+	if tx == nil {
+		return errors.New("nil transaction")
+	}
+	txid := tx.TxID().String()
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	for {
+		if mp, _, ok, err := port.ProofChecked(ctx, txid); err == nil && ok && mp != nil {
+			tx.MerklePath = mp
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// BuildStandaloneHubPayment builds and broadcasts a direct BRC-29 payment for Nektar's peer-to-peer
+// `/v1/market/query` and `/mcp` BRC-105 gates.
 func BuildStandaloneHubPayment(ctx context.Context, port *chain.Port, payeePub, prefixB64, action string, amountSats uint64) (string, string, error) {
 	if port == nil {
-		return "", "", errors.New("discovery: chain port required for hub fee payment")
+		return "", "", errors.New("discovery: chain port required for BRC-29 payment")
 	}
 	if payeePub == "" || prefixB64 == "" || amountSats == 0 {
 		return "", "", errors.New("discovery: payeePub, derivationPrefix, and amountSats > 0 required")
 	}
-	hubFeeMeta := nwallet.ActionPayHubFee(action, amountSats)
+	feeMeta := nwallet.ActionPayHubFee(action, amountSats)
 	res, err := port.Send(ctx, nwallet.SendArgs{
 		ToIdentityKey:    strings.TrimSpace(payeePub),
 		DerivationPrefix: strings.TrimSpace(prefixB64),
 		Satoshis:         amountSats,
-		Description:      hubFeeMeta.Description,
-		Labels:           hubFeeMeta.Labels,
+		Description:      feeMeta.Description,
+		Labels:           feeMeta.Labels,
 	})
 	if err != nil {
 		return "", "", err
@@ -66,7 +213,7 @@ func BuildStandaloneHubPayment(ctx context.Context, port *chain.Port, payeePub, 
 	if beefHex == "" && len(res.BEEF) > 0 {
 		beefHex = hex.EncodeToString(res.BEEF)
 	}
-	hdrBytes, err := json.Marshal(HubPaymentHeader{
+	hdrBytes, err := json.Marshal(PeerPaymentHeader{
 		TxID:              res.TxID,
 		AmountSats:        amountSats,
 		BEEFHex:           beefHex,
@@ -79,63 +226,4 @@ func BuildStandaloneHubPayment(ctx context.Context, port *chain.Port, payeePub, 
 		return "", "", err
 	}
 	return string(hdrBytes), res.TxID, nil
-}
-
-// PayHub402Challenge inspects an HTTP 402 Payment Required response, enforces operator fee policy
-// fail-closed via approver, builds a BRC-29 payment, records spend, and returns the X-BSV-Payment header JSON.
-func PayHub402Challenge(
-	ctx context.Context,
-	port *chain.Port,
-	approver HubFeeApprover,
-	recorder HubFeeRecorder,
-	fallbackAction string,
-	resp *http.Response,
-) (headerJSON string, paidSats uint64, err error) {
-	if resp == nil {
-		return "", 0, errors.New("discovery: nil 402 response")
-	}
-	var body struct {
-		Action           string `json:"action"`
-		AmountSats       uint64 `json:"amountSats"`
-		IdentityKey      string `json:"identityKey"`
-		DerivationPrefix string `json:"derivationPrefix"`
-	}
-	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	_ = json.Unmarshal(rawBody, &body)
-
-	action := strings.TrimSpace(body.Action)
-	if action == "" {
-		action = fallbackAction
-	}
-	amountSats := body.AmountSats
-	if h := strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Satoshis-Required")); h != "" {
-		if v, pErr := strconv.ParseUint(h, 10, 64); pErr == nil && v > 0 {
-			amountSats = v
-		}
-	}
-	payeePub := strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Identity"))
-	if payeePub == "" {
-		payeePub = strings.TrimSpace(body.IdentityKey)
-	}
-	prefix := strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Derivation-Prefix"))
-	if prefix == "" {
-		prefix = strings.TrimSpace(body.DerivationPrefix)
-	}
-	if amountSats == 0 || payeePub == "" || prefix == "" {
-		return "", 0, fmt.Errorf("discovery: incomplete 402 BRC-105 challenge (sats=%d payee=%v prefix=%v)", amountSats, payeePub != "", prefix != "")
-	}
-	if approver == nil {
-		return "", 0, errors.New("discovery: hub fee approver policy required to auto-pay 402")
-	}
-	if err := approver(action, amountSats); err != nil {
-		return "", 0, err
-	}
-	hdr, _, err := BuildStandaloneHubPayment(ctx, port, payeePub, prefix, action, amountSats)
-	if err != nil {
-		return "", 0, err
-	}
-	if recorder != nil {
-		recorder(amountSats)
-	}
-	return hdr, amountSats, nil
 }

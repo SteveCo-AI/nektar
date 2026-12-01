@@ -91,7 +91,7 @@ func VerifyOperatorPolicy(rec store.OperatorPolicyRecord, pinnedOperatorPub stri
 	if err != nil {
 		return err
 	}
-	if rec.PolicyHash != "" && !strings.EqualFold(rec.PolicyHash, wantHash) {
+	if strings.TrimSpace(rec.PolicyHash) == "" || !strings.EqualFold(rec.PolicyHash, wantHash) {
 		return fmt.Errorf("market: policy %s hash mismatch (tampered SQLite row)", rec.PolicyID)
 	}
 	pinned := strings.ToLower(strings.TrimSpace(pinnedOperatorPub))
@@ -404,13 +404,22 @@ func applyOperatorPoliciesList(pol *Policy, list []store.OperatorPolicyRecord) e
 
 	agg := aggregateActivePoliciesLocked(pol, list, pinnedOp)
 	switch {
+	case pol.tamperedPolicies > 0:
+		// Fail closed: ANY tampered active policy row in SQLite halts autonomous spending immediately.
+		pol.BuyerApproved = false
+		pol.SellerApproved = false
+		pol.MaxSatsPerDeal = 0
+		pol.MaxSatsPerDay = 0
+		pol.ZeroConfMaxSats = 0
+		pol.AllowedDomains = nil
+		pol.AIMatching = nil
 	case agg.activeCount > 0:
 		pol.MaxSatsPerDeal = agg.maxDeal
 		pol.MaxSatsPerDay = agg.maxDay
 		pol.ZeroConfMaxSats = agg.zeroConf
 		pol.AllowedDomains = agg.doms
 		pol.AIMatching = agg.latestAI
-	case len(list) > 0 || pinnedOp != "" || pol.tamperedPolicies > 0:
+	case len(list) > 0 || pinnedOp != "":
 		// Fail closed: when operator policies exist in SQLite (all revoked or tampered) or an
 		// operator key is pinned with zero valid signed policies, spending caps drop to 0.
 		pol.MaxSatsPerDeal = 0

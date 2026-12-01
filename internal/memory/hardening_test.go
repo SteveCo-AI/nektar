@@ -90,6 +90,9 @@ func TestHardeningEncryptedLeafAndSignedReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Remember(pub): %v", err)
 	}
+	if _, err := svc.AnchorShard(ctx, "pub"); err != nil {
+		t.Fatalf("AnchorShard(pub): %v", err)
+	}
 	ga, err := svc.GroundedAnswer(ctx, GroundedAnswerInput{
 		Claims: []reasoning.Claim{{
 			Text:  "Nektar uses pure Go cryptographic verification.",

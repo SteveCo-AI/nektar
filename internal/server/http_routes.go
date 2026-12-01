@@ -49,15 +49,7 @@ func (a *App) buildMux() http.Handler {
 	a.registerColdStartRoutes(mux)
 	a.registerAutonomousRoutes(mux)
 
-	// 7. Embedded Overlay Hub & Svelte 5 Dashboard routes.
-	if a.cfg.Hub != nil {
-		hubH := http.StripPrefix("/hub", a.cfg.Hub.Handler())
-		mux.Handle("/hub/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			r2 := r.Clone(r.Context())
-			r2.Header.Set("X-Nektar-Hub-Prefix", "/hub")
-			hubH.ServeHTTP(w, r2)
-		}))
-	}
+	// 7. Svelte 5 Dashboard routes (overlay host runs on its own bare origin — never under /hub/).
 	a.registerDashboardUIRoutes(mux)
 
 	return a.withSecurityHeaders(a.withBrowserOriginGuard(mux))
@@ -108,8 +100,8 @@ func (a *App) handleWellKnownNektar(w http.ResponseWriter, _ *http.Request) {
 	if pubURL := strings.TrimRight(strings.TrimSpace(a.cfg.PublicURL), "/"); pubURL != "" && !isLoopbackURL(pubURL) {
 		resp["publicUrl"] = pubURL
 	}
-	if a.cfg.Hub != nil {
-		resp["hub"] = "/hub"
+	if a.cfg.Hub != nil || strings.TrimSpace(a.cfg.OverlayOrigin) != "" {
+		resp["overlayOrigin"] = a.resolvedOverlayOrigin("")
 		if addr, err := a.mem.Chain().FundAddress(); err == nil && addr != "" {
 			resp["fundAddress"] = addr
 		}

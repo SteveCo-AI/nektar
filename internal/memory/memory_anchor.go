@@ -535,6 +535,10 @@ func (s *Service) ProveCompactAuthorized(ctx context.Context, shard string, seq 
 		return nil, nil, err
 	}
 	head := anchors[len(anchors)-1]
+	var headMetaHex string
+	if mh, ok := store.RecomputeBatchMetaHash(head.BatchMetaJSON); ok {
+		headMetaHex = core.ToHex(mh)
+	}
 	bundle := &contracts.CompactProofBundle{
 		Version:   1,
 		Shard:     head.ShardID,
@@ -546,14 +550,15 @@ func (s *Service) ProveCompactAuthorized(ctx context.Context, shard string, seq 
 		BatchPath: pathHex,
 		MMRProof:  mmrProof,
 		HeadAnchor: contracts.AnchorLink{
-			TxID:        head.TxID,
-			OutputIndex: 0,
-			N:           uint64(head.N),
-			Size:        uint64(head.Size),
-			R:           head.RootHex,
-			Rp:          head.ChainedHex,
-			StateHash:   head.StateHash,
-			MmrRoot:     head.MmrRoot,
+			TxID:          head.TxID,
+			OutputIndex:   0,
+			N:             uint64(head.N),
+			Size:          uint64(head.Size),
+			R:             head.RootHex,
+			Rp:            head.ChainedHex,
+			StateHash:     head.StateHash,
+			BatchMetaHash: headMetaHex,
+			MmrRoot:       head.MmrRoot,
 		},
 		HeadAnchorBEEF: head.Beef,
 	}

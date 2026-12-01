@@ -3,9 +3,13 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 // ZKProofRecord persists a verified or locally generated ZK proof artifact for /v1/zkproof/{commit} and offline verification.
@@ -31,21 +35,75 @@ type ZKCredentialRecord struct {
 	CreatedAt    int64  `json:"createdAt"`
 }
 
-// BatchAnchorZKMeta records the exact preimage components hashed into ComputeBatchMetaHashV2 so verifiers
-// can recompute NektarAnchor.StateHash and confirm zkRoot is consensus-committed on BSV L1.
+// BatchAnchorZKMeta records the exact preimage components hashed into ComputeBatchMetaHashV2/V3 so verifiers
+// can recompute NektarAnchor.StateHash and confirm zkRoot + revocationSmtRoot are consensus-committed on BSV L1.
 type BatchAnchorZKMeta struct {
-	Version        int    `json:"v"` // 2 = ComputeBatchMetaHashV2
-	TreeHash       string `json:"treeHash,omitempty"`
-	PolicyHash     string `json:"policyHash,omitempty"`
-	OntologyHash   string `json:"ontologyHash,omitempty"`
-	HeadStepStateQ string `json:"headStepStateQ,omitempty"`
-	ZKRoot         string `json:"zkRoot"`
-	PrevStateQ     string `json:"prevStateQ,omitempty"`
-	MmrRoot        string `json:"mmrRoot,omitempty"`
-	RootHex        string `json:"rootHex,omitempty"`
-	StateHash      string `json:"stateHash,omitempty"`
-	AnchorTxID     string `json:"anchorTxid,omitempty"`
-	BatchSize      int    `json:"batchSize,omitempty"`
+	Version           int    `json:"v"` // 1 = V1, 2 = V2, 3 = ComputeBatchMetaHashV3 (+RevocationSMTRoot)
+	TreeHash          string `json:"treeHash,omitempty"`
+	PolicyHash        string `json:"policyHash,omitempty"`
+	OntologyHash      string `json:"ontologyHash,omitempty"`
+	HeadStepStateQ    string `json:"headStepStateQ,omitempty"`
+	ZKRoot            string `json:"zkRoot"`
+	RevocationSMTRoot string `json:"revocationSmtRoot,omitempty"`
+	PrevStateQ        string `json:"prevStateQ,omitempty"`
+	MmrRoot           string `json:"mmrRoot,omitempty"`
+	RootHex           string `json:"rootHex,omitempty"`
+	StateHash         string `json:"stateHash,omitempty"`
+	AnchorTxID        string `json:"anchorTxid,omitempty"`
+	BatchSize         int    `json:"batchSize,omitempty"`
+}
+
+func decodeMetaHex32(s string) ([]byte, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, true
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != 32 {
+		return nil, false
+	}
+	return b, true
+}
+
+// RecomputeBatchMetaHash deterministically reconstructs the 32-byte BatchMetaHash committed inside
+// NektarAnchor.StateHash (Q_n) from persisted BatchAnchor.BatchMetaJSON (v1, v2, or v3).
+func RecomputeBatchMetaHash(rawJSON []byte) ([]byte, bool) {
+	if len(rawJSON) == 0 {
+		return nil, false
+	}
+	var m BatchAnchorZKMeta
+	if err := json.Unmarshal(rawJSON, &m); err != nil {
+		return nil, false
+	}
+	treeB, ok1 := decodeMetaHex32(m.TreeHash)
+	polB, ok2 := decodeMetaHex32(m.PolicyHash)
+	ontB, ok3 := decodeMetaHex32(m.OntologyHash)
+	zkB, ok4 := decodeMetaHex32(m.ZKRoot)
+	stepQB, ok5 := decodeMetaHex32(m.HeadStepStateQ)
+	smtB, ok6 := decodeMetaHex32(m.RevocationSMTRoot)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+		return nil, false
+	}
+	switch {
+	case m.Version == 1 && len(zkB) == 0 && len(smtB) == 0:
+		return core.ComputeBatchMetaHash(treeB, polB, ontB), true
+	case m.Version >= 3 || len(smtB) == 32:
+		return core.ComputeBatchMetaHashV3(treeB, polB, ontB, zkB, stepQB, smtB), true
+	default:
+		return core.ComputeBatchMetaHashV2WithStepQ(treeB, polB, ontB, zkB, stepQB), true
+	}
+}
+
+// RecomputeBatchMetaHashMust reconstructs the 32-byte BatchMetaHash from an already-decoded *BatchAnchorZKMeta.
+func RecomputeBatchMetaHashMust(m *BatchAnchorZKMeta) ([]byte, bool) {
+	if m == nil {
+		return nil, false
+	}
+	raw, err := json.Marshal(*m)
+	if err != nil {
+		return nil, false
+	}
+	return RecomputeBatchMetaHash(raw)
 }
 
 func (d *DB) migrateZK() error {

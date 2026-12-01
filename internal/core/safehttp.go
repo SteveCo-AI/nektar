@@ -254,9 +254,13 @@ func SafeHTTPClientWithWrapper(opts SafeHTTPOpts, wrap func(http.RoundTripper) h
 // permitted for network. Live networks (main/testnet) and empty/unknown network names block
 // private/loopback peers by default; testnet/main permit them only when NEKTAR_ALLOW_LOCAL_PEERS=1
 // is explicitly set by the operator (e.g. co-located Docker Compose hubs or local multi-node clusters).
+func isMainnetNetworkName(n string) bool {
+	return n == "main" || n == "mainnet"
+}
+
 func AllowPrivateOutboundForNetwork(network string) bool {
 	n := strings.ToLower(strings.TrimSpace(network))
-	return n == "memory" || n == "regtest" || ((n == "testnet" || n == "main") && os.Getenv("NEKTAR_ALLOW_LOCAL_PEERS") == "1")
+	return n == "memory" || n == "regtest" || ((n == "testnet" || isMainnetNetworkName(n)) && os.Getenv("NEKTAR_ALLOW_LOCAL_PEERS") == "1")
 }
 
 // SafeHTTPClientForNetwork returns an SSRF-hardened *http.Client calibrated to the BSV network:
@@ -274,6 +278,6 @@ func SafeHTTPClientForNetworkWithWrapper(network string, timeout time.Duration, 
 	return SafeHTTPClientWithWrapper(SafeHTTPOpts{
 		Timeout:      timeout,
 		AllowPrivate: allowPriv,
-		RequireHTTPS: n == "main" && !allowPriv,
+		RequireHTTPS: isMainnetNetworkName(n) && !allowPriv,
 	}, wrap)
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/consensys/gnark/frontend"
@@ -589,6 +590,10 @@ func VerifyChunkFraud(fraud *ChunkMismatchFraud, hWrapped [32]byte, cipherChunkR
 	wantTag := st[0].Bytes()
 	gotTag := cc.Tag.Bytes()
 	if subtle.ConstantTimeCompare(wantTag[:], gotTag[:]) == 1 {
+		// Even when AEAD tag is valid under k, verify whether decrypted plaintext chunk mismatches an expected PlainHash!
+		if fraud.ExpectedPlainHash != "" && fraud.ObservedPlainHash != "" && !strings.EqualFold(fraud.ExpectedPlainHash, fraud.ObservedPlainHash) {
+			return nil
+		}
 		return errors.New("zk/aead: chunk actually authenticated validly (no fraud)")
 	}
 	return nil

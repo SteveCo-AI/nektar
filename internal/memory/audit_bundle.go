@@ -1,0 +1,653 @@
+package memory
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+	"github.com/lightwebinc/bcommon/guard"
+
+	"github.com/kryptokrates/nektar/internal/contracts"
+	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/reasoning"
+	"github.com/kryptokrates/nektar/internal/store"
+)
+
+// AuditFragmentEvidence packages one anchored fragment's payload, provenance, leaf preimage metadata,
+// SPV ProofBundle, and extracted on-chain authorship for standalone offline verification (§16).
+type AuditFragmentEvidence struct {
+	Shard          string                 `json:"shard"`
+	Seq            int64                  `json:"seq"`
+	Level          int                    `json:"level,omitempty"`
+	Class          string                 `json:"class,omitempty"`
+	Distilled      bool                   `json:"distilled,omitempty"`
+	HDP            string                 `json:"hdp"`
+	Leaf           string                 `json:"leaf"`
+	MPERoot        string                 `json:"mpeRoot"`
+	ContentSHA256  string                 `json:"contentSha256,omitempty"`
+	CommitHash     string                 `json:"commitHash,omitempty"`
+	TransitionHash string                 `json:"transitionHash,omitempty"`
+	Data           []byte                 `json:"data,omitempty"`
+	Provenance     []byte                 `json:"provenance,omitempty"`
+	AcceptedAtoms  []string               `json:"acceptedAtoms,omitempty"`
+	Proof          *contracts.ProofBundle `json:"proof"`
+	Authorship     *contracts.AnchorAuthorship `json:"authorship,omitempty"`
+}
+
+// AuditRevocationProof binds a 256-bit Sparse Merkle non-inclusion proof to an anchored batch's
+// BatchAnchorZKMeta (which commits RevocationSMTRoot inside NektarAnchor.StateHash, §19).
+type AuditRevocationProof struct {
+	KeyID          string                  `json:"keyId"`
+	SMTRootHex     string                  `json:"smtRootHex"`
+	SMTProof       *core.SMTProof          `json:"smtProof"`
+	AnchorBatchR   string                  `json:"anchorBatchR,omitempty"`
+	AnchorStateQ   string                  `json:"anchorStateQ,omitempty"`
+	AnchorBatchMeta *store.BatchAnchorZKMeta `json:"anchorBatchMeta,omitempty"`
+}
+
+// AuditBundle is a self-contained, SQLite-free verification artifact (§16) bundling a signed
+// nektarr1.* Receipt, SPV ProofBundles for every citation/rule/policy, Merkle-committed PolicyDAGProofs,
+// optional §19 RotationCert chains, and 256-bit Sparse Merkle non-revocation proofs.
+type AuditBundle struct {
+	Version          int                              `json:"v"`
+	BundleHash       string                           `json:"bundleHash"`
+	ReceiptToken     string                           `json:"receiptToken"`
+	Receipt          reasoning.Receipt                `json:"receipt"`
+	ReceiptProof     *contracts.ProofBundle           `json:"receiptProof,omitempty"`
+	Citations        map[string]AuditFragmentEvidence `json:"citations,omitempty"`
+	Rules            map[string]AuditFragmentEvidence `json:"rules,omitempty"`
+	PolicyFragment   *AuditFragmentEvidence           `json:"policyFragment,omitempty"`
+	PolicyDAGRoot    string                           `json:"policyDagRoot,omitempty"`
+	PolicyPrincipal  policy.Principal                 `json:"policyPrincipal,omitempty"`
+	PolicyDAGProofs  map[string]*policy.PolicyDAGProof `json:"policyDagProofs,omitempty"`
+	GenesisIssuerPub string                           `json:"genesisIssuerPub,omitempty"`
+	RotationChain    []contracts.RotationCert         `json:"rotationChain,omitempty"`
+	RevocationProofs []AuditRevocationProof           `json:"revocationProofs,omitempty"`
+	TruthNote        string                           `json:"truthNote"`
+}
+
+// AuditVerifyOptions configures standalone offline VerifyAuditBundle (§16).
+type AuditVerifyOptions struct {
+	Tracker              chaintracker.ChainTracker
+	MinDepth             int
+	OfflineStructural    bool
+	TrustedPolicyDAGRoot string // optional pinned PolicyDAG root required by the external verifier
+	ExpectedGenesisPub   string // optional pinned genesis issuer pubkey hex (verified via RotationChain -> Receipt.IssuerPub)
+}
+
+// AuditBundleVerification summarizes the standalone offline verification verdict for an AuditBundle.
+type AuditBundleVerification struct {
+	OK                  bool   `json:"ok"`
+	Verdict             string `json:"verdict"` // green | red
+	Reason              string `json:"reason"`
+	BundleHash          string `json:"bundleHash"`
+	ReceiptHash         string `json:"receiptHash"`
+	CitationsVerified   int    `json:"citationsVerified"`
+	RulesVerified       int    `json:"rulesVerified"`
+	DerivationsVerified int    `json:"derivationsVerified"`
+	PolicyDAGVerified   int    `json:"policyDagVerified"`
+	RevocationsVerified int    `json:"revocationsVerified"`
+	RotationVerified    bool   `json:"rotationVerified,omitempty"`
+	TruthNote           string `json:"truthNote"`
+}
+
+func computeAuditBundleHash(b AuditBundle) (string, error) {
+	b.BundleHash = ""
+	raw, err := core.CanonicalJSON(b)
+	if err != nil {
+		return "", err
+	}
+	return core.ToHex(core.DSHA256(core.Concat(core.TagAuditBundleV1, raw))), nil
+}
+
+func refKeyStr(ref reasoning.FragmentRef) string {
+	return fmt.Sprintf("%s#%d", ref.Shard, ref.Seq)
+}
+
+func extractBlockHeightFromBEEF(beef []byte) int64 {
+	if len(beef) == 0 {
+		return 0
+	}
+	_, tx, _, err := guard.ParseBEEF(beef, guard.DefaultBound)
+	if err != nil || tx == nil || tx.MerklePath == nil {
+		return 0
+	}
+	return int64(tx.MerklePath.BlockHeight)
+}
+
+func (s *Service) buildAuditFragmentEvidence(ctx context.Context, ref reasoning.FragmentRef, principal policy.Principal) (AuditFragmentEvidence, error) {
+	f, err := s.db.GetFragment(ref.Shard, ref.Seq)
+	if err != nil || f.Forgotten {
+		return AuditFragmentEvidence{}, fmt.Errorf("memory: fragment %s#%d missing or forgotten", ref.Shard, ref.Seq)
+	}
+	if f.BatchN < 0 {
+		return AuditFragmentEvidence{}, fmt.Errorf("memory: AuditBundle requires anchored fragment (%s#%d is unanchored)", ref.Shard, ref.Seq)
+	}
+	pb, vr, _, err := s.proveWithMemo(ctx, ref.Shard, ref.Seq, principal, nil)
+	if err != nil || pb == nil || vr == nil || !vr.OK {
+		return AuditFragmentEvidence{}, fmt.Errorf("memory: SPV proof failed for %s#%d", ref.Shard, ref.Seq)
+	}
+	plain := f.Data
+	if len(plain) == 0 && (f.LatticeEpoch > 0 || f.BorgGroup != "") {
+		opened, ok := s.openFragmentPlaintext(ctx, f, openPlaintextOpts{
+			principal: principal,
+			callerPub: s.port.IdentityPubHex(),
+		})
+		if !ok {
+			return AuditFragmentEvidence{}, fmt.Errorf("memory: failed to open %s#%d for AuditBundle", ref.Shard, ref.Seq)
+		}
+		plain = opened
+	}
+	var edgeAtoms []string
+	if edges, eErr := s.db.ListKnowledgeEdges(store.KnowledgeEdgeFilter{Shard: ref.Shard, Seq: ref.Seq, Status: "accepted"}); eErr == nil {
+		for _, ed := range edges {
+			if ed.EvidenceQuote == "" || strings.Contains(string(plain), ed.EvidenceQuote) {
+				edgeAtoms = append(edgeAtoms, knowledgeEdgeToMangleAtoms(ed)...)
+			}
+		}
+	}
+	var auth *contracts.AnchorAuthorship
+	if len(pb.ChainTail) >= 2 {
+		prev := pb.ChainTail[len(pb.ChainTail)-2]
+		cur := pb.ChainTail[len(pb.ChainTail)-1]
+		_, prevTx, _, err1 := guard.ParseBEEF(prev.AnchorBEEF, guard.DefaultBound)
+		_, curTx, _, err2 := guard.ParseBEEF(cur.AnchorBEEF, guard.DefaultBound)
+		if err1 == nil && err2 == nil && prevTx != nil && curTx != nil && len(prevTx.Outputs) > 0 {
+			if a, aErr := contracts.ExtractAnchorAuthorship(curTx, 0, prevTx.Outputs[0]); aErr == nil {
+				auth = a
+			}
+		}
+	}
+	return AuditFragmentEvidence{
+		Shard:          f.Shard,
+		Seq:            f.Seq,
+		Level:          f.Level,
+		Class:          f.Class,
+		Distilled:      f.Distilled,
+		HDP:            f.HDP,
+		Leaf:           f.Leaf,
+		MPERoot:        f.MPERoot,
+		ContentSHA256:  f.ContentSHA256,
+		CommitHash:     f.CommitHash,
+		TransitionHash: f.TransitionHash,
+		Data:           plain,
+		Provenance:     f.Provenance,
+		AcceptedAtoms:  edgeAtoms,
+		Proof:          pb,
+		Authorship:     auth,
+	}, nil
+}
+
+// ExportAuditBundle constructs a self-contained §16 AuditBundle for receipt tokenOrHash (optionally
+// anchoring __receipts__, __policies__, and __ontology__ first when autoAnchorLaw is true).
+func (s *Service) ExportAuditBundle(ctx context.Context, tokenOrHash string, genesisIssuerPub string, autoAnchorLaw bool) (*AuditBundle, error) {
+	if autoAnchorLaw {
+		_, _ = s.AnchorShard(ctx, PoliciesShard)
+		_, _ = s.AnchorShard(ctx, OntologyShard)
+		_, _ = s.AnchorShard(ctx, ReceiptsShard)
+	}
+	rec, rcp, prelim := s.loadAndCheckReceiptEnvelope(tokenOrHash)
+	if rec == nil || rcp == nil {
+		return nil, fmt.Errorf("memory: invalid receipt for AuditBundle: %s", prelim.Reason)
+	}
+	principal := ownerPrincipal()
+	bundle := AuditBundle{
+		Version:         1,
+		ReceiptToken:    prelim.ReceiptToken,
+		Receipt:         *rcp,
+		Citations:       make(map[string]AuditFragmentEvidence),
+		Rules:           make(map[string]AuditFragmentEvidence),
+		PolicyPrincipal: principal,
+		PolicyDAGProofs: make(map[string]*policy.PolicyDAGProof),
+		TruthNote:       reasoning.TruthNote,
+	}
+	if dag := s.PolicyDAG(); dag != nil {
+		bundle.PolicyDAGRoot = dag.RootHex()
+	}
+	if rec.ShardSeq > 0 {
+		if f, err := s.db.GetFragment(ReceiptsShard, rec.ShardSeq); err == nil && f.BatchN >= 0 {
+			if pb, vr, _, pErr := s.proveWithMemo(ctx, ReceiptsShard, rec.ShardSeq, principal, nil); pErr == nil && vr != nil && vr.OK {
+				bundle.ReceiptProof = pb
+			}
+		}
+	}
+	if rcp.PolicyRef != nil && rcp.PolicyRef.Shard != "" && rcp.PolicyRef.Seq > 0 {
+		if pf, fErr := s.db.GetFragment(rcp.PolicyRef.Shard, rcp.PolicyRef.Seq); fErr == nil && pf.BatchN >= 0 {
+			if ev, eErr := s.buildAuditFragmentEvidence(ctx, *rcp.PolicyRef, principal); eErr == nil {
+				bundle.PolicyFragment = &ev
+			}
+		}
+	}
+	for _, ref := range rcp.FragmentRefs {
+		ev, err := s.buildAuditFragmentEvidence(ctx, ref, principal)
+		if err != nil {
+			return nil, err
+		}
+		key := refKeyStr(ref)
+		bundle.Citations[key] = ev
+		if dagProof, pErr := s.ProvePolicyAuthorization(principal, "read", policy.Resource{
+			Type:      "Fragment",
+			ID:        key,
+			Level:     int64(ev.Level),
+			Shard:     ev.Shard,
+			Class:     ev.Class,
+			Distilled: ev.Distilled,
+		}); pErr == nil && dagProof != nil {
+			bundle.PolicyDAGProofs[key] = dagProof
+		}
+	}
+	seenRules := make(map[reasoning.FragmentRef]bool)
+	var allRuleRefs []reasoning.FragmentRef
+	for _, rr := range rcp.RuleRefs {
+		if !seenRules[rr] {
+			seenRules[rr] = true
+			allRuleRefs = append(allRuleRefs, rr)
+		}
+	}
+	for i := range rcp.Derivations {
+		collectDerivationRuleRefs(&rcp.Derivations[i], seenRules, &allRuleRefs)
+	}
+	for _, rr := range allRuleRefs {
+		ev, err := s.buildAuditFragmentEvidence(ctx, rr, principal)
+		if err != nil {
+			return nil, err
+		}
+		bundle.Rules[refKeyStr(rr)] = ev
+	}
+	if strings.TrimSpace(genesisIssuerPub) != "" {
+		bundle.GenesisIssuerPub = strings.ToLower(strings.TrimSpace(genesisIssuerPub))
+		if chain, cErr := s.RotationCertChain(bundle.GenesisIssuerPub); cErr == nil && len(chain) > 0 {
+			bundle.RotationChain = chain
+		}
+	}
+	bundle.RevocationProofs = append(bundle.RevocationProofs, s.buildAuditNonRevocationProof(rcp.IssuerPub))
+	bh, err := computeAuditBundleHash(bundle)
+	if err != nil {
+		return nil, err
+	}
+	bundle.BundleHash = bh
+	return &bundle, nil
+}
+
+func (s *Service) buildAuditNonRevocationProof(keyID string) AuditRevocationProof {
+	smtProof, smtRoot := s.ProveKeyRevocation(keyID)
+	out := AuditRevocationProof{
+		KeyID:      strings.ToLower(strings.TrimSpace(keyID)),
+		SMTRootHex: smtRoot,
+		SMTProof:   smtProof,
+	}
+	// Attach the latest anchored batch's BatchAnchorZKMeta if it commits this exact SMTRootHex!
+	if shList, err := s.db.ListShards(); err == nil {
+		for _, sh := range shList {
+			anchors, aErr := s.db.ListAnchors(sh)
+			if aErr != nil || len(anchors) == 0 {
+				continue
+			}
+			last := anchors[len(anchors)-1]
+			var meta store.BatchAnchorZKMeta
+			if json.Unmarshal(last.BatchMetaJSON, &meta) == nil && strings.EqualFold(meta.RevocationSMTRoot, smtRoot) {
+				out.AnchorBatchR = last.RootHex
+				out.AnchorStateQ = last.StateHash
+				out.AnchorBatchMeta = &meta
+				break
+			}
+		}
+	}
+	return out
+}
+
+func verifyAuditSPVBundle(ctx context.Context, pb *contracts.ProofBundle, opts AuditVerifyOptions) error {
+	if pb == nil {
+		return errors.New("missing SPV ProofBundle")
+	}
+	minDepth := opts.MinDepth
+	if minDepth <= 0 {
+		minDepth = 1
+	}
+	if opts.OfflineStructural {
+		vr := contracts.VerifyFragmentStructural(*pb)
+		if !vr.OK {
+			return fmt.Errorf("structural SPV verification failed: %s", vr.Reason)
+		}
+		return nil
+	}
+	vr, _ := contracts.VerifyFragmentWithMemo(ctx, *pb, opts.Tracker, minDepth, nil)
+	if !vr.OK {
+		return fmt.Errorf("SPV verification failed: %s", vr.Reason)
+	}
+	return nil
+}
+
+func verifyAuditFragmentEvidence(ctx context.Context, ev AuditFragmentEvidence, opts AuditVerifyOptions) (string, error) {
+	if ev.Proof == nil || !strings.EqualFold(ev.Leaf, ev.Proof.Leaf) {
+		return "", fmt.Errorf("fragment %s#%d leaf does not match SPV ProofBundle leaf", ev.Shard, ev.Seq)
+	}
+	hdpBytes, err := hex.DecodeString(strings.TrimSpace(ev.HDP))
+	if err != nil || len(hdpBytes) != 32 {
+		return "", fmt.Errorf("fragment %s#%d invalid 32-byte HDP", ev.Shard, ev.Seq)
+	}
+	if len(ev.Provenance) > 0 && !core.VerifyHDP(ev.Data, ev.Provenance, hdpBytes) {
+		return "", fmt.Errorf("fragment %s#%d plaintext/provenance HDP verification failed", ev.Shard, ev.Seq)
+	}
+	mpeBytes, err := hex.DecodeString(strings.TrimSpace(ev.MPERoot))
+	if err != nil || len(mpeBytes) != 32 {
+		return "", fmt.Errorf("fragment %s#%d invalid 32-byte MPERoot", ev.Shard, ev.Seq)
+	}
+	var contentB, commitB, transB []byte
+	if ev.ContentSHA256 != "" {
+		contentB, _ = hex.DecodeString(ev.ContentSHA256)
+	}
+	if ev.CommitHash != "" {
+		commitB, _ = hex.DecodeString(ev.CommitHash)
+	}
+	if ev.TransitionHash != "" {
+		transB, _ = hex.DecodeString(ev.TransitionHash)
+	}
+	// Note: encrypted CLKA/Borg fragments commit Ciphertext in ComputeLeaf while AuditBundle carries decrypted Data
+	// authenticated by ContentSHA256/HDP; plaintext fragments recompute Data directly in ComputeLeaf.
+	if len(contentB) == 32 && !core.EqualBytes(core.SHA256(ev.Data), contentB) {
+		return "", fmt.Errorf("fragment %s#%d decrypted data SHA-256 mismatches ContentSHA256", ev.Shard, ev.Seq)
+	}
+	if ev.Class == "receipt" || ev.Class == "ontology-axiom" || ev.Class == "mangle-rule" || ev.Class == "cedar-policy" || len(contentB) == 0 {
+		gotLeaf := core.ToHex(core.ComputeLeaf(core.Fragment{
+			Data:           ev.Data,
+			HDP:            hdpBytes,
+			MPERoot:        mpeBytes,
+			ContentSHA256:  contentB,
+			CommitHash:     commitB,
+			TransitionHash: transB,
+		}))
+		if !strings.EqualFold(gotLeaf, ev.Leaf) {
+			return "", fmt.Errorf("fragment %s#%d recomputed Leaf mismatch", ev.Shard, ev.Seq)
+		}
+	}
+	if err := verifyAuditSPVBundle(ctx, ev.Proof, opts); err != nil {
+		return "", fmt.Errorf("fragment %s#%d %w", ev.Shard, ev.Seq, err)
+	}
+	txt := string(ev.Data)
+	if len(ev.AcceptedAtoms) > 0 {
+		txt = strings.TrimRight(txt, "\n") + "\n" + strings.Join(ev.AcceptedAtoms, "\n")
+	}
+	if bh := extractBlockHeightFromBEEF(ev.Proof.AnchorBEEF); bh > 0 {
+		ref := reasoning.FragmentRef{Shard: ev.Shard, Seq: ev.Seq}
+		txt = reasoning.AppendConsensusTimeAtoms(ref, bh, reasoning.ConsensusTimeForAnchor(bh, 0), txt)
+	}
+	return txt, nil
+}
+
+// VerifyAuditBundle verifies an §16 AuditBundle completely offline without any SQLite store:
+// checks canonical BundleHash, receipt signature + delegations, TruthNote, optional RotationCertChain,
+// 256-bit SMT non-revocation proofs, SPV ProofBundles for every citation/rule/policy, Merkle-committed
+// PolicyDAGProofs against TrustedPolicyDAGRoot, and full Mangle + quote claim re-grounding.
+func VerifyAuditBundle(ctx context.Context, bundle *AuditBundle, opts AuditVerifyOptions) (*AuditBundleVerification, error) {
+	out := &AuditBundleVerification{Verdict: "red", TruthNote: reasoning.TruthNote}
+	if bundle == nil {
+		out.Reason = "nil AuditBundle"
+		return out, nil
+	}
+	fail := func(reason string) (*AuditBundleVerification, error) {
+		out.OK = false
+		out.Verdict = "red"
+		out.Reason = reason
+		return out, nil
+	}
+	wantBH, err := computeAuditBundleHash(*bundle)
+	if err != nil || !strings.EqualFold(wantBH, bundle.BundleHash) {
+		return fail("AuditBundle hash mismatch (tampered)")
+	}
+	out.BundleHash = wantBH
+	if bundle.TruthNote != reasoning.TruthNote || bundle.Receipt.TruthNote != reasoning.TruthNote {
+		return fail("Honesty Rule violated: missing or altered TruthNote")
+	}
+	rcpHash, err := reasoning.ReceiptHash(bundle.Receipt)
+	if err != nil {
+		return fail("invalid receipt hash computation")
+	}
+	out.ReceiptHash = rcpHash
+	if bundle.ReceiptToken != "" {
+		parsedHash, pErr := reasoning.ParseReceiptToken(bundle.ReceiptToken)
+		if pErr != nil || parsedHash != rcpHash {
+			return fail("receiptToken mismatches ReceiptHash")
+		}
+	}
+	if err := reasoning.VerifyDelegations(bundle.Receipt); err != nil {
+		return fail(err.Error())
+	}
+	if err := reasoning.VerifyReceiptSignature(bundle.Receipt); err != nil {
+		return fail(err.Error())
+	}
+	if okRot, reason := verifyAuditRotationAndRevocation(bundle, opts, out); !okRot {
+		return fail(reason)
+	}
+	if bundle.ReceiptProof != nil {
+		if err := verifyAuditSPVBundle(ctx, bundle.ReceiptProof, opts); err != nil {
+			return fail("receipt anchor " + err.Error())
+		}
+	}
+	if okPol, reason := verifyAuditPolicyProofs(ctx, bundle, opts, out); !okPol {
+		return fail(reason)
+	}
+	return verifyAuditCitationsRulesAndClaims(ctx, bundle, opts, out)
+}
+
+func verifyAuditRotationAndRevocation(bundle *AuditBundle, opts AuditVerifyOptions, out *AuditBundleVerification) (bool, string) {
+	genPub := strings.TrimSpace(opts.ExpectedGenesisPub)
+	if genPub == "" {
+		genPub = strings.TrimSpace(bundle.GenesisIssuerPub)
+	}
+	if genPub != "" {
+		if len(bundle.RotationChain) == 0 {
+			if !strings.EqualFold(genPub, bundle.Receipt.IssuerPub) {
+				return false, "receipt issuerPub mismatches expected genesis pubkey (missing RotationChain)"
+			}
+		} else {
+			tipPub, rErr := contracts.VerifyRotationCertChain(genPub, bundle.RotationChain)
+			if rErr != nil {
+				return false, fmt.Sprintf("rotation certificate chain invalid: %v", rErr)
+			}
+			if !strings.EqualFold(tipPub, bundle.Receipt.IssuerPub) {
+				return false, "rotation certificate chain tip mismatches receipt issuerPub"
+			}
+			out.RotationVerified = true
+		}
+	}
+	for _, rp := range bundle.RevocationProofs {
+		if rp.SMTProof == nil || rp.SMTProof.Included {
+			return false, fmt.Sprintf("key %s is revoked or missing SMT non-inclusion proof", rp.KeyID)
+		}
+		wantKey := RevocationKeyDigest(rp.KeyID)
+		if !strings.EqualFold(rp.SMTProof.KeyHex, hex.EncodeToString(wantKey[:])) {
+			return false, fmt.Sprintf("SMT proof keyHex mismatch for %s", rp.KeyID)
+		}
+		if err := core.VerifySMTProof(rp.SMTProof, rp.SMTRootHex); err != nil {
+			return false, fmt.Sprintf("SMT non-inclusion proof failed for %s: %v", rp.KeyID, err)
+		}
+		if rp.AnchorBatchMeta != nil && rp.AnchorBatchR != "" && rp.AnchorStateQ != "" {
+			if !strings.EqualFold(rp.AnchorBatchMeta.RevocationSMTRoot, rp.SMTRootHex) {
+				return false, "SMT root mismatches anchored BatchAnchorZKMeta.RevocationSMTRoot"
+			}
+			gotMeta, okM := store.RecomputeBatchMetaHashMust(rp.AnchorBatchMeta)
+			prevQ, _ := hex.DecodeString(rp.AnchorBatchMeta.PrevStateQ)
+			rootR, _ := hex.DecodeString(rp.AnchorBatchR)
+			mmrR, _ := hex.DecodeString(rp.AnchorBatchMeta.MmrRoot)
+			wantQ, _ := hex.DecodeString(rp.AnchorStateQ)
+			if !okM || !core.EqualBytes(core.ChainStateQ(prevQ, rootR, gotMeta, mmrR), wantQ) {
+				return false, "anchored RevocationSMTRoot failed NektarAnchor.StateHash binding check"
+			}
+		}
+		out.RevocationsVerified++
+	}
+	return true, ""
+}
+
+func verifyAuditPolicyProofs(ctx context.Context, bundle *AuditBundle, opts AuditVerifyOptions, out *AuditBundleVerification) (bool, string) {
+	if bundle.PolicyFragment != nil {
+		if _, err := verifyAuditFragmentEvidence(ctx, *bundle.PolicyFragment, opts); err != nil {
+			return false, "policy fragment: " + err.Error()
+		}
+	}
+	wantDAGRoot := strings.TrimSpace(opts.TrustedPolicyDAGRoot)
+	if wantDAGRoot != "" && !strings.EqualFold(wantDAGRoot, bundle.PolicyDAGRoot) {
+		return false, fmt.Sprintf("AuditBundle policyDagRoot %s != verifier trusted root %s", bundle.PolicyDAGRoot, wantDAGRoot)
+	}
+	if wantDAGRoot == "" {
+		wantDAGRoot = bundle.PolicyDAGRoot
+	}
+	if wantDAGRoot == "" {
+		return true, ""
+	}
+	for _, ref := range bundle.Receipt.FragmentRefs {
+		key := refKeyStr(ref)
+		ev, okE := bundle.Citations[key]
+		if !okE {
+			return false, fmt.Sprintf("missing citation evidence for %s", key)
+		}
+		dp, okP := bundle.PolicyDAGProofs[key]
+		if !okP || dp == nil {
+			return false, fmt.Sprintf("missing PolicyDAGProof for citation %s", key)
+		}
+		res := policy.Resource{
+			Type:      "Fragment",
+			ID:        key,
+			Level:     int64(ev.Level),
+			Shard:     ev.Shard,
+			Class:     ev.Class,
+			Distilled: ev.Distilled,
+		}
+		if err := policy.VerifyPolicyDAGProof(dp, wantDAGRoot, bundle.PolicyPrincipal, "read", res); err != nil {
+			return false, fmt.Sprintf("PolicyDAGProof failed for %s: %v", key, err)
+		}
+		out.PolicyDAGVerified++
+	}
+	return true, ""
+}
+
+func verifyAuditCitationsRulesAndClaims(
+	ctx context.Context,
+	bundle *AuditBundle,
+	opts AuditVerifyOptions,
+	out *AuditBundleVerification,
+) (*AuditBundleVerification, error) {
+	fail := func(reason string) (*AuditBundleVerification, error) {
+		out.OK = false
+		out.Verdict = "red"
+		out.Reason = reason
+		return out, nil
+	}
+	factsByRef := make(map[reasoning.FragmentRef]verifiedFactInfo, len(bundle.Citations))
+	for _, ref := range bundle.Receipt.FragmentRefs {
+		ev, ok := bundle.Citations[refKeyStr(ref)]
+		if !ok {
+			return fail(fmt.Sprintf("missing citation %s#%d in AuditBundle", ref.Shard, ref.Seq))
+		}
+		txt, err := verifyAuditFragmentEvidence(ctx, ev, opts)
+		if err != nil {
+			return fail(err.Error())
+		}
+		factsByRef[ref] = verifiedFactInfo{text: txt, hdp: ev.HDP}
+		out.CitationsVerified++
+	}
+
+	ruleHashesByRef := make(map[reasoning.FragmentRef]map[string]bool, len(bundle.Rules))
+	var committedRules []reasoning.CommittedRule
+	for _, ev := range bundle.Rules {
+		if _, err := verifyAuditFragmentEvidence(ctx, ev, opts); err != nil {
+			return fail(err.Error())
+		}
+		rr := reasoning.FragmentRef{Shard: ev.Shard, Seq: ev.Seq}
+		hset, reason := extractRuleHashesFromFragment(rr, store.FragmentRecord{Class: ev.Class, Data: ev.Data})
+		if reason != "" {
+			return fail(reason)
+		}
+		ruleHashesByRef[rr] = hset
+		for _, rt := range extractStoredAxiomRules(ev.Data) {
+			rc := rr
+			committedRules = append(committedRules, reasoning.CommittedRule{
+				RuleText: rt,
+				Ref:      &rc,
+				RuleHash: reasoning.ComputeRuleHash(rt),
+			})
+		}
+		out.RulesVerified++
+	}
+
+	if err := verifyAuditDerivationsOffline(&bundle.Receipt, factsByRef, ruleHashesByRef, committedRules, out); err != nil {
+		return fail(err.Error())
+	}
+	if len(bundle.Receipt.GroundedClaims) > 0 {
+		rep, err := reasoning.GroundWithProofs(bundle.Receipt.GroundedClaims, func(ref reasoning.FragmentRef) (bool, string, string) {
+			info, ok := factsByRef[ref]
+			return ok, info.text, info.hdp
+		}, "remove", committedRules)
+		if err != nil || len(rep.Kept) != len(bundle.Receipt.GroundedClaims) {
+			return fail("AuditBundle claims failed offline re-grounding against SPV-verified citations")
+		}
+	}
+	out.OK = true
+	out.Verdict = "green"
+	out.Reason = "self-contained AuditBundle SPV, PolicyDAG, non-revocation, and grounding proofs verified offline"
+	return out, nil
+}
+
+func verifyAuditDerivationsOffline(
+	rcp *reasoning.Receipt,
+	factsByRef map[reasoning.FragmentRef]verifiedFactInfo,
+	ruleHashesByRef map[reasoning.FragmentRef]map[string]bool,
+	committedRules []reasoning.CommittedRule,
+	out *AuditBundleVerification,
+) error {
+	factVer := func(ref reasoning.FragmentRef, expectedHDP string, atom string) error {
+		info, ok := factsByRef[ref]
+		if !ok {
+			return fmt.Errorf("cited fact %s#%d missing", ref.Shard, ref.Seq)
+		}
+		if expectedHDP != "" && !strings.EqualFold(info.hdp, expectedHDP) {
+			return fmt.Errorf("cited fact %s#%d HDP mismatch", ref.Shard, ref.Seq)
+		}
+		wantAtom, okA := reasoning.ParseGroundFact(atom)
+		if !okA {
+			return fmt.Errorf("invalid ground atom %q", atom)
+		}
+		for line := range strings.SplitSeq(info.text, "\n") {
+			if parsed, okL := reasoning.ParseGroundFact(line); okL && parsed.String() == wantAtom.String() {
+				return nil
+			}
+		}
+		return fmt.Errorf("atom %s not found in %s#%d", wantAtom.String(), ref.Shard, ref.Seq)
+	}
+	ruleVer := func(ref *reasoning.FragmentRef, ruleHash string, _ string) error {
+		if ref == nil {
+			return errors.New("uncommitted rule (missing ruleRef)")
+		}
+		if hset, ok := ruleHashesByRef[*ref]; !ok || !hset[ruleHash] {
+			return fmt.Errorf("rule %s not verified at %s#%d", ruleHash, ref.Shard, ref.Seq)
+		}
+		return nil
+	}
+	var allFacts, allRules []string
+	for _, info := range factsByRef {
+		for line := range strings.SplitSeq(info.text, "\n") {
+			if a, okA := reasoning.ParseGroundFact(line); okA {
+				allFacts = append(allFacts, a.String())
+			}
+		}
+	}
+	for _, cr := range committedRules {
+		allRules = append(allRules, cr.RuleText)
+	}
+	negVer := func(posAtom string) error {
+		return reasoning.CheckNotEntailed(allFacts, allRules, posAtom)
+	}
+	for i := range rcp.Derivations {
+		if err := reasoning.VerifyDerivationProofWithNegation(&rcp.Derivations[i], factVer, ruleVer, negVer); err != nil {
+			return fmt.Errorf("derivation %d invalid: %v", i, err)
+		}
+		out.DerivationsVerified++
+	}
+	return nil
+}

@@ -237,6 +237,24 @@ func (a *App) applyProxyUpstreamHeaders(upReq, r *http.Request, provider, upstre
 	}
 }
 
+func appendRollingTail(teed *bytes.Buffer, chunk []byte, maxTee int, enabled bool) {
+	if !enabled || maxTee <= 0 || len(chunk) == 0 {
+		return
+	}
+	if len(chunk) >= maxTee {
+		teed.Reset()
+		_, _ = teed.Write(chunk[len(chunk)-maxTee:])
+		return
+	}
+	if teed.Len()+len(chunk) > maxTee {
+		drop := teed.Len() + len(chunk) - maxTee
+		cur := append([]byte(nil), teed.Bytes()[drop:]...)
+		teed.Reset()
+		_, _ = teed.Write(cur)
+	}
+	_, _ = teed.Write(chunk)
+}
+
 func streamAndTeeProxyBody(w http.ResponseWriter, body io.Reader, isStream, isInferencePost bool) string {
 	flusher, _ := w.(http.Flusher)
 	var teed bytes.Buffer
@@ -251,21 +269,13 @@ func streamAndTeeProxyBody(w http.ResponseWriter, body io.Reader, isStream, isIn
 			if isStream && flusher != nil {
 				flusher.Flush()
 			}
-			appendCapped(&teed, buf[:n], maxTee, isInferencePost)
+			appendRollingTail(&teed, buf[:n], maxTee, isInferencePost)
 		}
 		if rErr != nil {
 			break
 		}
 	}
 	return teed.String()
-}
-
-func appendCapped(teed *bytes.Buffer, chunk []byte, maxTee int, enabled bool) {
-	if !enabled || teed.Len() >= maxTee {
-		return
-	}
-	rem := min(len(chunk), maxTee-teed.Len())
-	_, _ = teed.Write(chunk[:rem])
 }
 
 func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, subPath string) {
@@ -445,7 +455,12 @@ func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string
 		if f.Tainted {
 			continue
 		}
-		if shard == "" && (strings.HasPrefix(f.Shard, "repo-") || strings.HasPrefix(f.Shard, "code-")) {
+		fShard := strings.ToLower(strings.TrimSpace(f.Shard))
+		if strings.HasPrefix(fShard, "repo-") || strings.HasPrefix(fShard, "code-") {
+			continue
+		}
+		scrubRes := policy.Scrub(f.Text)
+		if scrubRes.Verdict == policy.ScrubBlocked {
 			continue
 		}
 		kept = append(kept, f)

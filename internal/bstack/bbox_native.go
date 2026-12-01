@@ -54,26 +54,13 @@ func BboxAAD(office, senderPub, recipientPub, dealID, kind string) []byte {
 }
 
 // NormalizeBboxOffice normalizes a configured office string into Lightweb's strict `<name>_<10letters>`
-// office grammar (`boxrec.CheckOffice`). Already-compliant office identifiers are returned unchanged.
+// BRC-87 office grammar (`boxrec.CheckOffice`). Already-compliant office identifiers are returned unchanged.
 func NormalizeBboxOffice(office string) string {
 	s := strings.ToLower(strings.TrimSpace(office))
-	if s == "" {
-		s = "default"
-	}
-	if boxrec.CheckOffice(s) == nil {
+	if s != "" && boxrec.CheckOffice(s) == nil && CheckBRC87Topic(boxrec.TopicPrefix+s) == nil {
 		return s
 	}
-	var b strings.Builder
-	for i := 0; i < len(s) && b.Len() < boxrec.MaxOfficeName; i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
-			b.WriteByte(c)
-		}
-	}
-	prefix := strings.Trim(b.String(), "-")
-	if prefix == "" {
-		prefix = "nektar"
-	}
+	prefix := SanitizeBRC87Label(s, "nektar", boxrec.MaxOfficeName)
 	cand := prefix + "_" + defaultBboxSuffix10
 	if boxrec.CheckOffice(cand) == nil {
 		return cand

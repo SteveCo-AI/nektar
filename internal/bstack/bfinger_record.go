@@ -201,7 +201,7 @@ func (r *BfingerRecord) Validate() error {
 			return errors.New("bfinger: retire requires empty body")
 		}
 	}
-	return nil
+	return record.CheckExtraKeys(r.Extra, 13)
 }
 
 // Encode serializes r as canonical RFC 8949 CDE CBOR (`bfr\x01`).
@@ -705,6 +705,16 @@ func (p *BfingerProducer) PublishProfile(ctx context.Context, fields map[string]
 	if mp != nil {
 		tokTx.MerklePath = mp
 	}
+	// Persist settled state token and nextWitness BEFORE network topic publishing so a transient
+	// Hub publish failure or crash after on-chain settlement can never strand the witness chain.
+	p.seq = nextSeq
+	p.commitment = c
+	p.witness = nextWitness
+	p.tokenRawHex = tokTx.Hex()
+	p.tokenVout = 0
+	if err := p.saveLocked(); err != nil {
+		return nil, err
+	}
 	var tokenBEEF []byte
 	if tokTx.MerklePath != nil {
 		tokenBEEF, err = funding.BEEF(tokTx)
@@ -722,15 +732,6 @@ func (p *BfingerProducer) PublishProfile(ctx context.Context, fields map[string]
 		if err := p.cfg.PublishTopic(ctx, BfingerTopic, tokenBEEF); err != nil {
 			return nil, fmt.Errorf("bfinger producer: publish token to %s: %w", BfingerTopic, err)
 		}
-	}
-
-	p.seq = nextSeq
-	p.commitment = c
-	p.witness = nextWitness
-	p.tokenRawHex = tokTx.Hex()
-	p.tokenVout = 0
-	if err := p.saveLocked(); err != nil {
-		return nil, err
 	}
 
 	return &BfingerPublishResult{

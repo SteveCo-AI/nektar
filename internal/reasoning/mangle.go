@@ -63,40 +63,6 @@ func ParseGroundFact(raw string) (ast.Atom, bool) {
 	return atom, true
 }
 
-func ensureNegatedPredDecls(unit *parse.SourceUnit) {
-	known := make(map[string]bool)
-	for _, d := range unit.Decls {
-		known[fmt.Sprintf("%s/%d", d.DeclaredAtom.Predicate.Symbol, d.DeclaredAtom.Predicate.Arity)] = true
-	}
-	for _, cl := range unit.Clauses {
-		known[fmt.Sprintf("%s/%d", cl.Head.Predicate.Symbol, cl.Head.Predicate.Arity)] = true
-	}
-	var extra strings.Builder
-	for _, cl := range unit.Clauses {
-		for _, pr := range cl.Premises {
-			neg, ok := pr.(ast.NegAtom)
-			if !ok {
-				continue
-			}
-			key := fmt.Sprintf("%s/%d", neg.Atom.Predicate.Symbol, neg.Atom.Predicate.Arity)
-			if known[key] || neg.Atom.Predicate.Arity < 0 {
-				continue
-			}
-			known[key] = true
-			args := make([]string, neg.Atom.Predicate.Arity)
-			for i := range args {
-				args[i] = fmt.Sprintf("A%d", i)
-			}
-			extra.WriteString(fmt.Sprintf("Decl %s(%s).\n", neg.Atom.Predicate.Symbol, strings.Join(args, ", ")))
-		}
-	}
-	if extra.Len() > 0 {
-		if declUnit, err := parse.Unit(strings.NewReader(extra.String())); err == nil {
-			unit.Decls = append(unit.Decls, declUnit.Decls...)
-		}
-	}
-}
-
 // EvalDatalog runs Google Mangle (mangle-go) semi-naive stratified evaluation over
 // ground facts and rules in deterministic order, returning all derived fact strings.
 func EvalDatalog(programSource string) (map[string]bool, error) {
@@ -107,7 +73,7 @@ func EvalDatalog(programSource string) (map[string]bool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mangle: parse: %w", err)
 	}
-	ensureNegatedPredDecls(&unit)
+	ensurePremisePredDecls(&unit)
 	info, err := analysis.AnalyzeOneUnit(unit, nil)
 	if err != nil {
 		return nil, fmt.Errorf("mangle: analyze: %w", err)

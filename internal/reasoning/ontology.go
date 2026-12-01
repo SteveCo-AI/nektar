@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"codeberg.org/TauCeti/mangle-go/analysis"
+	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/parse"
 	"github.com/lightwebinc/bcommon/cbor"
 
@@ -166,13 +167,80 @@ func CompileAxiom(ax OntologyAxiom) ([]string, error) {
 			return nil, fmt.Errorf("ontology: analyze compiled axiom %q: %w", id, err)
 		}
 	} else {
-		// For custom Mangle rules, reject bare facts without premises or malformed rules;
-		// full stratification runs when evaluated against ABox facts.
+		// For custom Mangle rules, reject bare facts without premises, range-unsafe heads, or unstratified rules.
 		if len(unit.Clauses) == 0 {
 			return nil, fmt.Errorf("ontology: mangleRule %q produced no clauses", id)
 		}
+		for _, cl := range unit.Clauses {
+			if len(cl.Premises) == 0 {
+				return nil, fmt.Errorf("ontology: mangleRule %q must have premises (bare EDB facts forbidden)", id)
+			}
+		}
+		ensurePremisePredDecls(&unit)
+		info, err := analysis.AnalyzeOneUnit(unit, nil)
+		if err != nil {
+			return nil, fmt.Errorf("ontology: analyze mangleRule %q: %w", id, err)
+		}
+		edbPreds := make(map[ast.PredicateSym]struct{}, len(info.Decls))
+		for k := range info.Decls {
+			if _, isIDB := info.IdbPredicates[k]; !isIDB {
+				edbPreds[k] = struct{}{}
+			}
+		}
+		if _, _, sErr := analysis.Stratify(analysis.Program{
+			EdbPredicates: edbPreds,
+			IdbPredicates: info.IdbPredicates,
+			Rules:         info.Rules,
+		}); sErr != nil {
+			return nil, fmt.Errorf("ontology: unstratified mangleRule %q: %w", id, sErr)
+		}
 	}
 	return rules, nil
+}
+
+func ensurePremisePredDecls(unit *parse.SourceUnit) {
+	known := make(map[string]bool)
+	for _, d := range unit.Decls {
+		known[fmt.Sprintf("%s/%d", d.DeclaredAtom.Predicate.Symbol, d.DeclaredAtom.Predicate.Arity)] = true
+	}
+	for _, cl := range unit.Clauses {
+		known[fmt.Sprintf("%s/%d", cl.Head.Predicate.Symbol, cl.Head.Predicate.Arity)] = true
+	}
+	var extra strings.Builder
+	addPred := func(p ast.PredicateSym) {
+		if p.Arity < 0 || strings.HasPrefix(p.Symbol, ":") {
+			return
+		}
+		key := fmt.Sprintf("%s/%d", p.Symbol, p.Arity)
+		if known[key] {
+			return
+		}
+		known[key] = true
+		if p.Arity == 0 {
+			extra.WriteString(fmt.Sprintf("Decl %s().\n", p.Symbol))
+			return
+		}
+		args := make([]string, p.Arity)
+		for i := range args {
+			args[i] = fmt.Sprintf("A%d", i)
+		}
+		extra.WriteString(fmt.Sprintf("Decl %s(%s).\n", p.Symbol, strings.Join(args, ", ")))
+	}
+	for _, cl := range unit.Clauses {
+		for _, pr := range cl.Premises {
+			switch v := pr.(type) {
+			case ast.Atom:
+				addPred(v.Predicate)
+			case ast.NegAtom:
+				addPred(v.Atom.Predicate)
+			}
+		}
+	}
+	if extra.Len() > 0 {
+		if declUnit, err := parse.Unit(strings.NewReader(extra.String())); err == nil {
+			unit.Decls = append(unit.Decls, declUnit.Decls...)
+		}
+	}
 }
 
 // FinalizeAxiom validates, compiles, and populates the canonical Hash of an OntologyAxiom.

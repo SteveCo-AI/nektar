@@ -207,17 +207,15 @@ func (a *App) writeBrokerMetrics(b *strings.Builder) {
 }
 
 func (a *App) writeHubMetrics(b *strings.Builder) {
-	if a.cfg.Hub == nil || a.cfg.Hub.Store() == nil {
+	if a.cfg.Hub == nil || a.cfg.Hub.MarketLookup() == nil {
 		return
 	}
 	a.writeHubDomainMetrics(b)
-	a.writeHubBountyMetrics(b)
-	a.writeHubEarningsMetrics(b)
 }
 
 func (a *App) writeHubDomainMetrics(b *strings.Builder) {
-	stats, err := a.cfg.Hub.Store().DomainDensityStats()
-	if err != nil || len(stats) == 0 {
+	stats := a.cfg.Hub.MarketLookup().DomainDensityStats()
+	if len(stats) == 0 {
 		return
 	}
 	sort.Slice(stats, func(i, j int) bool {
@@ -274,51 +272,6 @@ func (a *App) writeHubDomainMetrics(b *strings.Builder) {
 	}
 }
 
-func (a *App) writeHubBountyMetrics(b *strings.Builder) {
-	bounties, err := a.cfg.Hub.Store().ListBounties(false)
-	if err != nil || len(bounties) == 0 {
-		return
-	}
-	byDom := make(map[string]int)
-	for _, bt := range bounties {
-		byDom[bt.Domain] += bt.Filled
-	}
-	doms := make([]string, 0, len(byDom))
-	for d := range byDom {
-		doms = append(doms, d)
-	}
-	sort.Strings(doms)
-	fmt.Fprintln(b, "# HELP nektar_hub_bounties_filled_total Hub bounties filled per domain.")
-	fmt.Fprintln(b, "# TYPE nektar_hub_bounties_filled_total counter")
-	for _, d := range doms {
-		fmt.Fprintf(b, "nektar_hub_bounties_filled_total{domain=%q} %d\n", d, byDom[d])
-	}
-}
-
-func (a *App) writeHubEarningsMetrics(b *strings.Builder) {
-	earn, err := a.cfg.Hub.Store().FeeEarningsSummary(time.Now().Add(-24 * time.Hour).Unix())
-	if err != nil {
-		return
-	}
-	if len(earn.ByActionSats) > 0 {
-		acts := make([]string, 0, len(earn.ByActionSats))
-		for act := range earn.ByActionSats {
-			acts = append(acts, act)
-		}
-		sort.Strings(acts)
-		fmt.Fprintln(b, "# HELP nektar_hub_fee_earned_sats_total Total Hub operator BRC-105 fees earned by action in satoshis.")
-		fmt.Fprintln(b, "# TYPE nektar_hub_fee_earned_sats_total counter")
-		for _, act := range acts {
-			fmt.Fprintf(b, "nektar_hub_fee_earned_sats_total{action=%q} %d\n", act, earn.ByActionSats[act])
-		}
-	}
-	writePromCounter(b, "nektar_hub_fee_earned_total_sats", "Total Hub operator BRC-105 fees earned across all valves in satoshis.", float64(earn.TotalEarnedSats))
-	writePromCounter(b, "nektar_hub_egress_events_billed_total", "Total metered market events delivered on Hub egress streams.", float64(earn.TotalEgressDelivered))
-	writePromGauge(b, "nektar_hub_egress_active_accounts", "Active prepaid Hub egress credit accounts.", float64(earn.ActiveCreditAccounts))
-	writePromGauge(b, "nektar_hub_flagged_payers", "Payers permanently flagged for unsettleable fast payments.", float64(earn.FlaggedPayers))
-	writePromGauge(b, "nektar_hub_unmined_fast_sats", "Unmined fast-path Hub fee exposure in satoshis.", float64(earn.UnminedFastSats))
-}
-
 func (a *App) handleVerifyBadge(w http.ResponseWriter, r *http.Request) {
 	tok := strings.TrimSpace(r.PathValue("token"))
 	ver, err := a.mem.VerifyReceipt(r.Context(), tok)
@@ -344,7 +297,14 @@ func (a *App) handleVerifyBadge(w http.ResponseWriter, r *http.Request) {
 			}
 			color = "#d97706"
 		default:
-			status = "unverified"
+			switch {
+			case ver.CitationsContradicted > 0:
+				status = "contradicted"
+			case ver.CitationsSuperseded > 0:
+				status = "superseded"
+			default:
+				status = "unverified"
+			}
 			color = "#dc2626"
 		}
 	}

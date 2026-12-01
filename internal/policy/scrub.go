@@ -71,15 +71,15 @@ var hardSecretRules = []hardSecretRule{
 	{id: "jwt-token", re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)},
 	{id: "bearer-secret", re: regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*bearer\s+[A-Za-z0-9._~+/=-]{16,}`)},
 	{id: "db-uri-password", re: regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@]{1,64}:[^/\s@]{4,128}@`)},
-	{id: "hex-private-key-assign", re: regexp.MustCompile(`(?i)\b(?:priv(?:ate)?[_-]?key|wif|secret[_-]?key|api[_-]?key|access[_-]?token|master[_-]?key|mnemonic|seed[_-]?phrase)\s*[:=]\s*["']?[0-9a-fA-F]{32,}["']?`)},
+	{id: "hex-private-key-assign", re: regexp.MustCompile(`(?i)\b(?:priv(?:ate)?[_-]?key|wif|secret[_-]?key|api[_-]?key|access[_-]?token|master[_-]?key|mnemonic|seed[_-]?phrase)["']?\s*[:=]\s*["']?[0-9a-fA-F]{32,}["']?`)},
 }
 
-var secretAssignRe = regexp.MustCompile(`(?i)\b(?:secret|token|apikey|api_key|password|passwd|pwd|private_key|privkey|auth_token|client_secret)\s*[:=]\s*["']?([A-Za-z0-9+/=._-]{16,128})["']?`)
+var secretAssignRe = regexp.MustCompile(`(?i)\b(?:secret|token|apikey|api_key|password|passwd|pwd|private_key|privkey|auth_token|client_secret)["']?\s*[:=]\s*["']?([A-Za-z0-9+/=._-]{16,128})["']?`)
 
 var (
 	publicNektarTokenRe = regexp.MustCompile(`\bnektar(?:r|dr|rep)1\.[A-Za-z0-9_-]{16,}\b`)
 	standaloneHexRe     = regexp.MustCompile(`\b(?:0x)?[0-9a-fA-F]{64,66}\b`)
-	secretContextWordRe = regexp.MustCompile(`(?i)(?:priv|secret|wif|seed|mnemonic|key|token|pass|auth)\s*[:=]?\s*$`)
+	secretContextWordRe = regexp.MustCompile(`(?i)(?:priv|secret|wif|seed|mnemonic|key|token|pass|auth)["']?\s*[:=]?\s*["']?$`)
 )
 
 var bip39HintWords = map[string]bool{
@@ -562,7 +562,10 @@ func maskSafePublicHex(text string) string {
 func hasBIP39SeedRun(text string) bool {
 	run := 0
 	for raw := range strings.FieldsSeq(text) {
-		w := strings.Trim(raw, `"'`)
+		w := strings.ToLower(strings.Trim(raw, `"'.,;:()[]{}0123456789-`))
+		if w == "" {
+			continue
+		}
 		if len(w) >= 3 && len(w) <= 8 && bip39HintWords[w] {
 			run++
 			if run >= 12 {

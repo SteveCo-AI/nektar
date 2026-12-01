@@ -148,23 +148,33 @@ func TestNMUWireValidationAndLookup(t *testing.T) {
 	aWire, _ := EncodePayload(aPayload)
 
 	ls := NewMarketLookupService(nil, nil)
-	makeLock := func(payload []byte) *script.Script {
-		s := &script.Script{}
-		_ = s.AppendOpcodes(script.OpFALSE, script.OpRETURN)
-		_ = s.AppendPushData(payload)
-		return s
+	txA, _, err := BuildMarketCarrierTx(context.Background(), priv, oPayload, nil, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
+	txC, _, err := BuildMarketCarrierTx(context.Background(), priv, ocPayload, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txAnn, _, err := BuildMarketCarrierTx(context.Background(), priv, aPayload, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = oWireA
+	_ = oWireC
+	_ = aWire
+	_ = script.OpFALSE
 	tx1, _ := chainhash.NewHashFromHex("3000000000000000000000000000000000000000000000000000000000000001")
 	tx2, _ := chainhash.NewHashFromHex("3000000000000000000000000000000000000000000000000000000000000002")
 	tx3, _ := chainhash.NewHashFromHex("3000000000000000000000000000000000000000000000000000000000000003")
 	_ = ls.OutputAdmittedByTopic(context.Background(), &module.OutputAdmittedByTopic{
-		Outpoint: transaction.Outpoint{Txid: *tx1, Index: 0}, Topic: LaneOf("testnet", "ops"), LockingScript: makeLock(oWireA),
+		Outpoint: transaction.Outpoint{Txid: *tx1, Index: 0}, Topic: LaneOf("testnet", "ops"), LockingScript: txA.Outputs[0].LockingScript,
 	})
 	_ = ls.OutputAdmittedByTopic(context.Background(), &module.OutputAdmittedByTopic{
-		Outpoint: transaction.Outpoint{Txid: *tx2, Index: 0}, Topic: LaneOf("testnet", "ops"), LockingScript: makeLock(oWireC),
+		Outpoint: transaction.Outpoint{Txid: *tx2, Index: 0}, Topic: LaneOf("testnet", "ops"), LockingScript: txC.Outputs[0].LockingScript,
 	})
 	_ = ls.OutputAdmittedByTopic(context.Background(), &module.OutputAdmittedByTopic{
-		Outpoint: transaction.Outpoint{Txid: *tx3, Index: 0}, Topic: LaneOf("testnet", DirDomain), LockingScript: makeLock(aWire),
+		Outpoint: transaction.Outpoint{Txid: *tx3, Index: 0}, Topic: LaneOf("testnet", DirDomain), LockingScript: txAnn.Outputs[0].LockingScript,
 	})
 
 	// Query offers with MinGrade=A and MaxSatsPer1kUnits=10000 -> only offerA matches.

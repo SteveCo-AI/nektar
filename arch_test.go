@@ -64,6 +64,7 @@ var packageLayer = map[string]int{
 }
 
 var allowedPrivateKeyPkgs = map[string]bool{
+	"core":      true,
 	"wallet":    true,
 	"bstack":    true,
 	"contracts": true,
@@ -156,8 +157,8 @@ func TestArchKeyCustodyBoundary(t *testing.T) {
 				return true
 			}
 			id, ok := sel.X.(*ast.Ident)
-			if ok && id.Name == "ec" && sel.Sel.Name == "PrivateKey" {
-				t.Errorf("%s: raw ec.PrivateKey reference outside allowed key-custody packages", relPath)
+			if ok && (id.Name == "ec" || id.Name == "dsecp") && sel.Sel.Name == "PrivateKey" {
+				t.Errorf("%s: raw %s.PrivateKey reference outside allowed key-custody packages", relPath, id.Name)
 			}
 			return true
 		})

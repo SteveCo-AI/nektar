@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -34,11 +35,20 @@ type MarketLookupService struct {
 	byWantID   map[string]map[string]struct{}
 	byOfferID  map[string]map[string]struct{}
 	byDomain   map[string]map[string]struct{}
-	byPub      map[string]map[string]struct{}
-	byKind     map[ArtifactKind]map[string]struct{}
-	onAdmit    func(MarketEvent)
-	beefLoader func(ctx context.Context, op transaction.Outpoint, topic string) ([]byte, error)
-	host       module.Host
+	byPub            map[string]map[string]struct{}
+	byKind           map[ArtifactKind]map[string]struct{}
+	fundingToCarrier map[string]string
+	retractedFunding map[string]bool
+	onAdmit          func(MarketEvent)
+	onJournalAdd     func(op transaction.Outpoint, topic string, admittedAt int64)
+	onJournalDel     func(op transaction.Outpoint)
+	onStorageEvict   func(ctx context.Context, op transaction.Outpoint, topic string)
+	beefLoader       func(ctx context.Context, op transaction.Outpoint, topic string) ([]byte, error)
+	priced       map[string]bool
+	termsRoute   string
+	nextSeq      atomic.Int64
+	restored     atomic.Bool
+	host         module.Host
 }
 
 const (
@@ -49,6 +59,7 @@ const (
 type indexedRecord struct {
 	seq               int64
 	outpoint          transaction.Outpoint
+	fundingOutpoint   string
 	topic             string
 	payload           MarketPayload
 	beef              []byte
@@ -69,18 +80,92 @@ type indexedRecord struct {
 	exp               int64
 }
 
-// NewMarketLookupService creates an ls_nektar lookup service with an optional live admission callback (for Hub SSE).
+// NewMarketLookupService creates an ls_nektar lookup service.
 func NewMarketLookupService(host module.Host, onAdmit func(MarketEvent)) *MarketLookupService {
-	return &MarketLookupService{
-		records:   make(map[string]indexedRecord, 1024),
-		byWantID:  make(map[string]map[string]struct{}),
-		byOfferID: make(map[string]map[string]struct{}),
-		byDomain:  make(map[string]map[string]struct{}),
-		byPub:     make(map[string]map[string]struct{}),
-		byKind:    make(map[ArtifactKind]map[string]struct{}),
-		onAdmit:   onAdmit,
-		host:      host,
+	s := &MarketLookupService{
+		records:          make(map[string]indexedRecord, 1024),
+		byWantID:         make(map[string]map[string]struct{}),
+		byOfferID:        make(map[string]map[string]struct{}),
+		byDomain:         make(map[string]map[string]struct{}),
+		byPub:            make(map[string]map[string]struct{}),
+		byKind:           make(map[ArtifactKind]map[string]struct{}),
+		fundingToCarrier: make(map[string]string),
+		retractedFunding: make(map[string]bool),
+		onAdmit:          onAdmit,
+		host:             host,
 	}
+	s.restored.Store(true)
+	return s
+}
+
+// SetStorageEvictor attaches an optional engine storage deleter invoked when a kill-switch sweep retracts a held carrier.
+func (s *MarketLookupService) SetStorageEvictor(fn func(ctx context.Context, op transaction.Outpoint, topic string)) {
+	s.mu.Lock()
+	s.onStorageEvict = fn
+	s.mu.Unlock()
+}
+
+// CheckFundingSlot implements FundingOutpointTracker: refuses a carrier whose nk\x02 funding outpoint
+// was already retracted by a kill-switch sweep or is already occupied by a different carrier txid.
+func (s *MarketLookupService) CheckFundingSlot(fundingOutpoint, carrierTxid string) error {
+	if fundingOutpoint == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.retractedFunding[fundingOutpoint] {
+		return fmt.Errorf("funding outpoint %s is retracted", fundingOutpoint)
+	}
+	if opKey, exists := s.fundingToCarrier[fundingOutpoint]; exists {
+		if existing, ok := s.records[opKey]; ok && existing.outpoint.Txid.String() != carrierTxid {
+			return fmt.Errorf("funding outpoint %s already claimed by carrier %s", fundingOutpoint, existing.outpoint.Txid.String())
+		}
+	}
+	return nil
+}
+
+// MarkRestored sets whether the lookup service has finished restoring from storage.
+func (s *MarketLookupService) MarkRestored(ok bool) {
+	s.restored.Store(ok)
+}
+
+// Restored reports whether the lookup service is ready to answer queries (used by termsroute.Answerer).
+func (s *MarketLookupService) Restored() bool {
+	return s.restored.Load()
+}
+
+// SetPricedClasses configures which lookup classes ("history", "export", "search") are priced on the
+// host's terms route so unauthenticated engine /lookup refuses them naming termsRoute (bcommon/docs/host-module.md).
+func (s *MarketLookupService) SetPricedClasses(priced map[string]bool, termsRoute string) {
+	s.mu.Lock()
+	cp := make(map[string]bool, len(priced))
+	for k, v := range priced {
+		if v {
+			cp[k] = true
+		}
+	}
+	s.priced = cp
+	s.termsRoute = termsRoute
+	s.mu.Unlock()
+}
+
+// SetJournalHooks wires optional outpoint row journal callbacks (NEKTAR_STATE_DIR/rows.jsonl).
+func (s *MarketLookupService) SetJournalHooks(onAdd func(op transaction.Outpoint, topic string, admittedAt int64), onDel func(op transaction.Outpoint)) {
+	s.mu.Lock()
+	s.onJournalAdd = onAdd
+	s.onJournalDel = onDel
+	s.mu.Unlock()
+}
+
+// Counts returns live indexed record counts for Prometheus gauges.
+func (s *MarketLookupService) Counts() (total, wants, offers, attestations int) {
+	s.mu.RLock()
+	total = len(s.records)
+	wants = len(s.byKind[KindWant])
+	offers = len(s.byKind[KindOffer])
+	attestations = len(s.byKind[KindAttestation])
+	s.mu.RUnlock()
+	return total, wants, offers, attestations
 }
 
 func addStrSet(idx map[string]map[string]struct{}, k, opKey string) {
@@ -138,6 +223,9 @@ func (s *MarketLookupService) removeRecordLocked(opKey string) {
 		return
 	}
 	delete(s.records, opKey)
+	if rec.fundingOutpoint != "" && s.fundingToCarrier[rec.fundingOutpoint] == opKey {
+		delete(s.fundingToCarrier, rec.fundingOutpoint)
+	}
 	delStrSet(s.byWantID, rec.wantID, opKey)
 	delStrSet(s.byOfferID, rec.offerID, opKey)
 	delStrSet(s.byPub, rec.pub, opKey)
@@ -155,7 +243,7 @@ func (s *MarketLookupService) removeRecordLocked(opKey string) {
 }
 
 func (s *MarketLookupService) AdmissionMode() module.AdmissionMode {
-	return module.AdmitLockingScript
+	return module.AdmitWholeTx
 }
 
 func (s *MarketLookupService) SpendNotificationMode() module.SpendNotificationMode {
@@ -179,29 +267,61 @@ func (s *MarketLookupService) SetBEEFLoader(fn func(ctx context.Context, op tran
 	s.mu.Unlock()
 }
 
-func (s *MarketLookupService) indexOutput(op transaction.Outpoint, topic string, lock *script.Script, beef []byte) error {
-	p, ok, _ := ExtractNkt1Payload(lock)
+func (s *MarketLookupService) indexOutput(ctx context.Context, op transaction.Outpoint, topic string, lock *script.Script, beef []byte) error {
+	var fundingOutpoint string
+	if len(beef) > 0 {
+		if _, parsedTx, err := ParseCarrierBEEF(beef); err == nil && parsedTx != nil {
+			if swept, isSweep := IsMarketFundingSweep(parsedTx); isSweep {
+				s.applyFundingSweep(ctx, swept)
+				return nil
+			}
+			if lock == nil && int(op.Index) < len(parsedTx.Outputs) && parsedTx.Outputs[op.Index] != nil {
+				lock = parsedTx.Outputs[op.Index].LockingScript
+			}
+			if len(parsedTx.Inputs) > 0 && parsedTx.Inputs[0].SourceTXID != nil {
+				fundingOutpoint = fmt.Sprintf("%s.%d", parsedTx.Inputs[0].SourceTXID.String(), parsedTx.Inputs[0].SourceTxOutIndex)
+			}
+		}
+	}
+	p, ok, _ := ExtractMarketPayload(lock)
 	if !ok || p.IsUnknownExtensionKind() {
 		return nil
 	}
+	if p.Kind == KindRetirement {
+		return s.applyRetirement(op, topic, p, beef)
+	}
+	admittedAt := time.Now().UnixMilli()
 	rec := indexedRecord{
-		outpoint:   op,
-		topic:      topic,
-		payload:    p,
-		admittedAt: time.Now().UnixMilli(),
+		seq:             s.nextSeq.Add(1),
+		outpoint:        op,
+		fundingOutpoint: fundingOutpoint,
+		topic:           topic,
+		payload:         p,
+		admittedAt:      admittedAt,
 	}
 	if err := populateIndexedRecord(&rec, p); err != nil {
 		return err
 	}
 	key := op.String()
 	s.mu.Lock()
+	if fundingOutpoint != "" && s.retractedFunding[fundingOutpoint] {
+		s.mu.Unlock()
+		return nil
+	}
 	if s.beefLoader == nil && len(beef) > 0 {
 		rec.beef = append([]byte(nil), beef...)
 	}
 	s.upsertRecordLocked(key, &rec)
+	if fundingOutpoint != "" {
+		s.fundingToCarrier[fundingOutpoint] = key
+	}
 	cb := s.onAdmit
+	jAdd := s.onJournalAdd
 	s.mu.Unlock()
 
+	if jAdd != nil {
+		jAdd(op, topic, admittedAt)
+	}
 	if s.host != nil {
 		s.host.Metrics().Inc("nektar_market_admitted_total", map[string]string{"kind": string(p.Kind)}, 1)
 	}
@@ -212,6 +332,87 @@ func (s *MarketLookupService) indexOutput(op transaction.Outpoint, topic string,
 			TxID:       op.Txid.String(),
 			Vout:       op.Index,
 			AdmittedAt: rec.admittedAt,
+			Payload:    p,
+			BEEF:       append([]byte(nil), beef...),
+		})
+	}
+	return nil
+}
+
+func (s *MarketLookupService) applyFundingSweep(ctx context.Context, swept []string) {
+	type evictedItem struct {
+		op    transaction.Outpoint
+		topic string
+	}
+	var evicted []evictedItem
+	s.mu.Lock()
+	for _, fop := range swept {
+		s.retractedFunding[fop] = true
+		if opKey, exists := s.fundingToCarrier[fop]; exists {
+			if rec, ok := s.records[opKey]; ok {
+				evicted = append(evicted, evictedItem{op: rec.outpoint, topic: rec.topic})
+			}
+			s.removeRecordLocked(opKey)
+		}
+	}
+	jDel := s.onJournalDel
+	evictFn := s.onStorageEvict
+	s.mu.Unlock()
+
+	for _, ev := range evicted {
+		if jDel != nil {
+			jDel(ev.op)
+		}
+		if evictFn != nil {
+			evictFn(ctx, ev.op, ev.topic)
+		}
+	}
+}
+
+func (s *MarketLookupService) applyRetirement(op transaction.Outpoint, topic string, p MarketPayload, beef []byte) error {
+	sr, err := DecodeRetirementPayload(p.Body)
+	if err != nil {
+		return err
+	}
+	ret := sr.Retirement
+	var retiredOps []transaction.Outpoint
+	s.mu.Lock()
+	var candidates map[string]struct{}
+	switch ret.Target {
+	case string(KindWant):
+		candidates = s.byWantID[ret.TargetID]
+	case string(KindOffer):
+		candidates = s.byOfferID[ret.TargetID]
+	}
+	var keys []string
+	for k := range candidates {
+		if existing, exists := s.records[k]; exists && strings.EqualFold(existing.pub, ret.Pub) {
+			keys = append(keys, k)
+			retiredOps = append(retiredOps, existing.outpoint)
+		}
+	}
+	for _, k := range keys {
+		s.removeRecordLocked(k)
+	}
+	cb := s.onAdmit
+	jDel := s.onJournalDel
+	s.mu.Unlock()
+
+	if jDel != nil {
+		for _, rop := range retiredOps {
+			jDel(rop)
+		}
+	}
+	if s.host != nil {
+		s.host.Metrics().Inc("nektar_market_admitted_total", map[string]string{"kind": string(KindRetirement)}, 1)
+	}
+	if cb != nil {
+		cb(MarketEvent{
+			Seq:        s.nextSeq.Add(1),
+			Topic:      topic,
+			TxID:       op.Txid.String(),
+			Vout:       op.Index,
+			AdmittedAt: time.Now().UnixMilli(),
 			Payload:    p,
 			BEEF:       append([]byte(nil), beef...),
 		})
@@ -402,11 +603,11 @@ func (s *MarketLookupService) PruneExpired(nowMs int64) int {
 	return pruned
 }
 
-func (s *MarketLookupService) OutputAdmittedByTopic(_ context.Context, payload *module.OutputAdmittedByTopic) error {
+func (s *MarketLookupService) OutputAdmittedByTopic(ctx context.Context, payload *module.OutputAdmittedByTopic) error {
 	if payload == nil {
 		return nil
 	}
-	return s.indexOutput(payload.Outpoint, payload.Topic, payload.LockingScript, payload.AtomicBEEF)
+	return s.indexOutput(ctx, payload.Outpoint, payload.Topic, payload.LockingScript, payload.AtomicBEEF)
 }
 
 func (s *MarketLookupService) OutputSpent(_ context.Context, payload *module.OutputSpent) error {
@@ -415,7 +616,11 @@ func (s *MarketLookupService) OutputSpent(_ context.Context, payload *module.Out
 	}
 	s.mu.Lock()
 	s.removeRecordLocked(payload.Outpoint.String())
+	jDel := s.onJournalDel
 	s.mu.Unlock()
+	if jDel != nil {
+		jDel(payload.Outpoint)
+	}
 	return nil
 }
 
@@ -425,20 +630,25 @@ func (s *MarketLookupService) OutputEvicted(_ context.Context, outpoint *transac
 	}
 	s.mu.Lock()
 	s.removeRecordLocked(outpoint.String())
+	jDel := s.onJournalDel
 	s.mu.Unlock()
+	if jDel != nil {
+		jDel(*outpoint)
+	}
 	return nil
 }
 
-func (s *MarketLookupService) Restore(_ context.Context, outputs []module.Output, _ module.RestoreStorage) (int, error) {
+func (s *MarketLookupService) Restore(ctx context.Context, outputs []module.Output, _ module.RestoreStorage) (int, error) {
 	n := 0
 	for _, o := range outputs {
 		if o.Spent {
 			continue
 		}
-		if err := s.indexOutput(o.Outpoint, o.Topic, o.OutputScript, o.Beef); err == nil {
+		if err := s.indexOutput(ctx, o.Outpoint, o.Topic, o.OutputScript, o.Beef); err == nil {
 			n++
 		}
 	}
+	s.restored.Store(true)
 	return n, nil
 }
 
@@ -643,11 +853,63 @@ func sortMatchedRecords(matched []indexedRecord, q MarketQuery) {
 	}
 }
 
-func (s *MarketLookupService) Lookup(ctx context.Context, question *lookup.LookupQuestion) (*lookup.LookupAnswer, error) {
+// Lookup class names for bcommon/termsroute (`live` is always free; `history`, `export`, and `search` may be priced).
+const (
+	LookupClassLive    = "live"
+	LookupClassHistory = "history"
+	LookupClassExport  = "export"
+	LookupClassSearch  = "search"
+)
+
+// ClassifyMarketQuery parses raw JSON query bytes and classifies the lookup question into one of
+// Nektar's four classes ("live", "history", "export", "search") per bcommon/docs/host-module.md.
+func ClassifyMarketQuery(raw json.RawMessage) (string, MarketQuery, error) {
 	var q MarketQuery
-	if question != nil && len(question.Query) > 0 {
-		if err := json.Unmarshal(question.Query, &q); err != nil {
-			return nil, fmt.Errorf("ls_nektar: invalid query: %w", err)
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &q); err != nil {
+			return "", MarketQuery{}, fmt.Errorf("ls_nektar: invalid query: %w", err)
+		}
+	}
+	switch {
+	case q.SinceMs > 0 || q.SinceSeq > 0:
+		return LookupClassHistory, q, nil
+	case q.Limit > 100:
+		return LookupClassExport, q, nil
+	case q.OntologyID != "" || q.TargetOntologyID != "" || q.MinGrade != "" || q.PricingMode != "" || q.UsageRights != "" || q.FreshnessClass != "" || q.MaxSatsPer1kUnits > 0:
+		return LookupClassSearch, q, nil
+	default:
+		return LookupClassLive, q, nil
+	}
+}
+
+func (s *MarketLookupService) Lookup(ctx context.Context, question *lookup.LookupQuestion) (*lookup.LookupAnswer, error) {
+	return s.lookupInternal(ctx, question, false)
+}
+
+// LookupAuthorized executes a lookup question after bcommon/termsroute has verified BRC-104/105 payment.
+func (s *MarketLookupService) LookupAuthorized(ctx context.Context, question *lookup.LookupQuestion) (*lookup.LookupAnswer, error) {
+	return s.lookupInternal(ctx, question, true)
+}
+
+func (s *MarketLookupService) lookupInternal(ctx context.Context, question *lookup.LookupQuestion, paid bool) (*lookup.LookupAnswer, error) {
+	var raw json.RawMessage
+	if question != nil {
+		raw = question.Query
+	}
+	cls, q, err := ClassifyMarketQuery(raw)
+	if err != nil {
+		return nil, err
+	}
+	if !paid && cls != LookupClassLive {
+		s.mu.RLock()
+		isPriced := s.priced[cls]
+		routeHint := s.termsRoute
+		s.mu.RUnlock()
+		if isPriced {
+			if routeHint == "" {
+				routeHint = HostTermsRoute
+			}
+			return nil, fmt.Errorf("ls_nektar: class %q is priced on this host; ask over BRC-104 on the terms route (%s)", cls, routeHint)
 		}
 	}
 	if q.Limit <= 0 {
@@ -869,4 +1131,41 @@ func (s *MarketLookupService) Replay(ctx context.Context, req *module.ReplayRequ
 			return false, nil
 		},
 	})
+}
+
+// DomainDensityStat summarizes active indexed wants and offers per domain in ls_nektar.
+type DomainDensityStat struct {
+	Domain string `json:"domain"`
+	Wants  int64  `json:"wants"`
+	Offers int64  `json:"offers"`
+}
+
+// DomainDensityStats returns live want and offer counts per domain from the indexed ls_nektar records.
+func (s *MarketLookupService) DomainDensityStats() []DomainDensityStat {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]DomainDensityStat, 0, len(s.byDomain))
+	for dom, ops := range s.byDomain {
+		var wants, offers int64
+		for op := range ops {
+			rec, ok := s.records[op]
+			if !ok {
+				continue
+			}
+			switch rec.payload.Kind {
+			case KindWant:
+				wants++
+			case KindOffer:
+				offers++
+			}
+		}
+		if wants > 0 || offers > 0 {
+			out = append(out, DomainDensityStat{Domain: dom, Wants: wants, Offers: offers})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Domain < out[j].Domain })
+	return out
 }

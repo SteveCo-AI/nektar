@@ -73,6 +73,7 @@ type Broker struct {
 	activeLoops          map[string]context.CancelFunc
 	seenWants            map[string]int64 // wantID -> seenUnix (bounded)
 	seenBboxNonces       map[string]int64 // sender:nonce -> seenUnix (bounded replay guard)
+	seenLookupOutpoints  map[string]int64 // host|txid:vout -> seenUnix (bounded lookup dedup)
 	inFlightBboxTxs      map[string]bool  // txid -> worker currently processing handleBboxItem
 	announceWantSeen     map[string]int64 // orderID:sellerPub -> lastWantUnix (5m rate limit)
 	packs                []bstack.PackRef
@@ -97,6 +98,7 @@ type Broker struct {
 
 	sseConnected atomic.Int64
 	sseConnCh    chan struct{}
+	lookupWakeCh chan struct{}
 	bboxWakeCh   chan struct{}
 	sseWakes     atomic.Int64
 	pollWakes    atomic.Int64
@@ -106,7 +108,19 @@ type Broker struct {
 // NewBroker constructs a live Broker attached to mem, engine, and disc, syncing persisted operator policies.
 func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg BrokerConfig) *Broker {
 	if cfg.BboxOffice == "" || strings.EqualFold(cfg.BboxOffice, "default") {
-		cfg.BboxOffice = bstack.NormalizeBboxOffice("nektar")
+		if cfg.Hub != nil && cfg.Hub.DefaultBboxOffice() != "" {
+			cfg.BboxOffice = cfg.Hub.DefaultBboxOffice()
+		} else if mem != nil && mem.DB() != nil {
+			var saved string
+			if ok, _ := mem.DB().GetJSON("local_bbox_office_v1", &saved); ok && saved != "" {
+				cfg.BboxOffice = bstack.NormalizeBboxOffice(saved)
+			} else {
+				cfg.BboxOffice = bstack.NewBboxOffice("nektar")
+				_ = mem.DB().SetJSON("local_bbox_office_v1", cfg.BboxOffice)
+			}
+		} else {
+			cfg.BboxOffice = bstack.NewBboxOffice("nektar")
+		}
 	} else {
 		cfg.BboxOffice = bstack.NormalizeBboxOffice(cfg.BboxOffice)
 	}
@@ -162,12 +176,14 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 		activeLoops:          make(map[string]context.CancelFunc),
 		seenWants:            make(map[string]int64),
 		seenBboxNonces:       make(map[string]int64),
+		seenLookupOutpoints:  make(map[string]int64),
 		inFlightBboxTxs:      make(map[string]bool),
 		hubCursors:           make(map[string]int64),
 		dirtyCursors:         make(map[string]int64),
 		dirtyRepOnts:         make(map[string]struct{}),
 		repWakeCh:            make(chan struct{}, 1),
 		sseConnCh:            make(chan struct{}, 1),
+		lookupWakeCh:         make(chan struct{}, 1),
 		bboxWakeCh:           make(chan struct{}, 1),
 	}
 	if engine != nil {

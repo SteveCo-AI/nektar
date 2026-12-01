@@ -102,23 +102,28 @@ func TestOntologyIDWireValidationAndLookup(t *testing.T) {
 	}
 
 	ls := NewMarketLookupService(nil, nil)
-	makeLock := func(payload []byte) *script.Script {
-		s := &script.Script{}
-		_ = s.AppendOpcodes(script.OpFALSE, script.OpRETURN)
-		_ = s.AppendPushData(payload)
-		return s
+	oTx, _, err := BuildMarketCarrierTx(context.Background(), priv, oPayload, nil, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
+	aTx, _, err := BuildMarketCarrierTx(context.Background(), priv, aPayload, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = oWire
+	_ = aWire
+	_ = script.OpFALSE
 	tx1, _ := chainhash.NewHashFromHex("1000000000000000000000000000000000000000000000000000000000000001")
 	tx2, _ := chainhash.NewHashFromHex("2000000000000000000000000000000000000000000000000000000000000002")
 	_ = ls.OutputAdmittedByTopic(context.Background(), &module.OutputAdmittedByTopic{
 		Outpoint:      transaction.Outpoint{Txid: *tx1, Index: 0},
 		Topic:         LaneOf("testnet", "ops"),
-		LockingScript: makeLock(oWire),
+		LockingScript: oTx.Outputs[0].LockingScript,
 	})
 	_ = ls.OutputAdmittedByTopic(context.Background(), &module.OutputAdmittedByTopic{
 		Outpoint:      transaction.Outpoint{Txid: *tx2, Index: 0},
 		Topic:         LaneOf("testnet", DirDomain),
-		LockingScript: makeLock(aWire),
+		LockingScript: aTx.Outputs[0].LockingScript,
 	})
 
 	// Lookup offers filtered by OntologyID.

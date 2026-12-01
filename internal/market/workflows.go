@@ -34,7 +34,6 @@ type Engine struct {
 	txStateMu       sync.Mutex
 	cadenceMu       sync.Mutex
 	sleepMu         sync.Mutex
-	microMu         sync.Mutex
 
 	mem        *memory.Service
 	policy     *Policy

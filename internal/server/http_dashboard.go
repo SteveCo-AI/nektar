@@ -97,18 +97,17 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 		"repos":       repos,
 		"feed":        a.buildDashboardFeed(), //nolint:contextcheck // store.DB has no context parameter
 		"ai":          a.buildDashboardAIStatus(),
-		"economics":   econSec.economics,
-		"reputation":  econSec.reputation,
-		"distill":     econSec.distill,
-		"microEarner": econSec.microEarner,
-		"autonomy":    a.buildDashboardAutonomy(),
-		"market":      netSec.marketRows,
-		"ticker":      a.BuildCommodityTicker(ctx, TickerFilter{}),
-		"marketTape":  autoSec.marketTape,
+		"economics":  econSec.economics,
+		"reputation": econSec.reputation,
+		"distill":    econSec.distill,
+		"autonomy":   a.buildDashboardAutonomy(),
+		"market":     netSec.marketRows,
+		"ticker":     a.BuildCommodityTicker(ctx, TickerFilter{}),
+		"marketTape": autoSec.marketTape,
 		"net": map[string]any{
 			"hosts": netSec.hostRows, "seeds": discovery.DefaultSeedHosts(a.mem.Chain().Network()),
-			"slots": map[string]int{"peers": len(netSec.peers), "bounties": len(netSec.bounties), "listings": len(listings)},
-			"boot": "dir-v1", "push": pushURL, "peers": netSec.peers, "bounties": netSec.bounties,
+			"slots": map[string]int{"peers": len(netSec.peers), "bounties": len(netSec.unmatchedWants), "listings": len(listings)},
+			"boot": "lightbsv-v1", "push": pushURL, "peers": netSec.peers, "bounties": []any{},
 			"liquidity": netSec.liquidity, "unmatchedWants": netSec.unmatchedWants, "withholdings": netSec.withholdings,
 		},
 		"automation": map[string]any{
@@ -121,7 +120,7 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 			"hosts":    map[string]any{"env": netSec.envHosts, "added": netSec.addedHosts, "blocked": netSec.blockedHosts},
 		},
 	}
-	a.attachRetentionHooks(ctx, out, netSec.bounties, netSec.unmatchedWants, listings)
+	a.attachRetentionHooks(ctx, out, netSec.unmatchedWants, listings)
 	a.stateCache.Set(sKey, out, 200*time.Millisecond)
 	return out
 }
@@ -241,18 +240,17 @@ func (a *App) buildDashboardAIStatus() map[string]any {
 	return aiStatus
 }
 
-func (a *App) buildDashboardHubState(cutoff24h int64) map[string]any {
-	if a.cfg.Hub == nil || a.cfg.Hub.Store() == nil {
+func (a *App) buildDashboardHubState(_ int64) map[string]any {
+	if a.cfg.Hub == nil {
 		return nil
 	}
-	fs := a.cfg.Hub.FeeSchedule()
-	earn, _ := a.cfg.Hub.Store().FeeEarningsSummary(cutoff24h)
 	return map[string]any{
-		"role":             fs.Role,
-		"preset":           fs.Preset,
-		"payeeIdentityKey": a.cfg.Hub.PayeeIdentityKey(),
-		"fees":             fs,
-		"earnings":         earn,
+		"ready":               a.cfg.Hub.Ready(),
+		"overlayOrigin":       a.resolvedOverlayOrigin(""),
+		"topics":              len(a.cfg.Hub.Topics()),
+		"lookups":             len(a.cfg.Hub.Lookups()),
+		"defaultBboxOffice":   a.cfg.Hub.DefaultBboxOffice(),
+		"defaultBstoreBucket": a.cfg.Hub.DefaultBstoreBucket(),
 	}
 }
 

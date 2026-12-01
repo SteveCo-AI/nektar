@@ -1177,19 +1177,3 @@ func (tb *Toolbox) ExecRunSkill(ctx context.Context, in RunSkillToolInput) (any,
 		"decisionReceipts": res.DecisionReceipts,
 	}, nil
 }
-
-// ExecAttestWebOrigin executes a blind-witnessed TLS 1.3 zkTLS fetch + BN254 PLONK origin proof.
-func (tb *Toolbox) ExecAttestWebOrigin(ctx context.Context, in memory.AttestWebOriginInput) (any, error) {
-	if cc := CallerContextFor(ctx, policy.Principal{}); cc.FromHTTP && !cc.IsOperator {
-		return nil, errors.New("operator token required for attestWebOrigin")
-	}
-	res, err := tb.mem.AttestWebOrigin(ctx, in)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"ok":          true,
-		"fragment":    res.Fragment,
-		"attestation": res.Attestation,
-	}, nil
-}

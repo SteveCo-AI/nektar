@@ -13,13 +13,20 @@ func isPIDAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	const processQueryLimitedInfo = 0x1000
+	const (
+		processQueryLimitedInfo = 0x1000
+		stillActiveExitCode     = 259
+	)
 	h, err := syscall.OpenProcess(processQueryLimitedInfo, false, uint32(pid))
 	if err != nil {
 		return false
 	}
-	_ = syscall.CloseHandle(h)
-	return true
+	defer func() { _ = syscall.CloseHandle(h) }()
+	var exitCode uint32
+	if err := syscall.GetExitCodeProcess(h, &exitCode); err != nil {
+		return true
+	}
+	return exitCode == stillActiveExitCode
 }
 
 // Lock a high sentinel byte offset outside the JSON metadata bytes so sibling processes

@@ -39,7 +39,7 @@ const (
 	BasketDefault = "default"
 	BasketReserve = "reserve"
 	BasketFuel    = "fuel"
-	BasketFunding = "nektar funding"
+	BasketFunding = "nektar fund"
 )
 
 // Key kinds exposed in UTXO listings.

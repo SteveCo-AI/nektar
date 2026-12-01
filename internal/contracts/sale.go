@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
@@ -38,9 +39,10 @@ type KeyedSaleOffer struct {
 	Direct           bool       `json:"direct,omitempty"`
 	Version          int        `json:"version,omitempty"`         // 2 = framed OfferDigestV2, 3 = OfferDigestV3 (+ZK/Gear2 fields)
 	PayloadFormat    string     `json:"payloadFormat,omitempty"`   // "nkt" when sealed payload is a self-verifying .nkt capsule
-	VerdictOutpoint  string     `json:"verdictOutpoint,omitempty"` // Gear 2 ClaimVerdict "<txid>:<vout>" (signed in V3)
-	ZKProofCommit    string     `json:"zkProofCommit,omitempty"`   // 32-byte hex SHA-256 of canonical ZKProofCBOR (signed in V3)
-	CiphertextMode   string     `json:"ciphertextMode,omitempty"`  // ""/"brc369" | "poseidon2-aead-v1" | "poseidon2-chunk-v1" (signed in V3)
+	VerdictOutpoint      string     `json:"verdictOutpoint,omitempty"`      // Gear 2 ClaimVerdict "<txid>:<vout>" (signed in V3)
+	ZKProofCommit        string     `json:"zkProofCommit,omitempty"`        // 32-byte hex SHA-256 of canonical ZKProofCBOR (signed in V3)
+	CiphertextMode       string     `json:"ciphertextMode,omitempty"`       // ""/"brc369" | "poseidon2-aead-v1" | "poseidon2-chunk-v1" (signed in V3)
+	ExpectedPlainRootHex string     `json:"expectedPlainRootHex,omitempty"` // ZK-verified PlainChunkRoot for volumetric fraud detection
 	// Seller-only secret material (never placed on public wire offer).
 	contentKey [32]byte
 }
@@ -152,10 +154,11 @@ type SaleOfferV3Opts struct {
 	Key             *[32]byte            // optional pre-sampled 32-byte BRC-369 content scalar
 	Salt            *[keyed.SaltLen]byte // optional pre-sampled 4-byte salt
 	Ciphertext      []byte               // optional pre-sealed ciphertext matching CiphertextMode
-	CiphertextMode  string               // ""/"brc369" | "poseidon2-aead-v1" | "poseidon2-chunk-v1"
-	ZKProofCommit   string               // optional 32-byte hex SHA-256 of canonical ZKProofCBOR
-	VerdictOutpoint string               // optional Gear 2 ClaimVerdict "<txid>:<vout>"
-	PayloadFormat   string               // e.g. "nkt"
+	CiphertextMode       string               // ""/"brc369" | "poseidon2-aead-v1" | "poseidon2-chunk-v1"
+	ZKProofCommit        string               // optional 32-byte hex SHA-256 of canonical ZKProofCBOR
+	VerdictOutpoint      string               // optional Gear 2 ClaimVerdict "<txid>:<vout>"
+	PayloadFormat        string               // e.g. "nkt"
+	ExpectedPlainRootHex string               // optional ZK-verified volumetric PlainChunkRoot hex
 }
 
 func resolveSaleOfferKeyAndSalt(opts SaleOfferV3Opts) ([32]byte, [keyed.SaltLen]byte, error) {
@@ -277,10 +280,11 @@ func CreateKeyedSaleOfferV3WithSigner(
 		Direct:           direct,
 		Version:          3,
 		PayloadFormat:    opts.PayloadFormat,
-		VerdictOutpoint:  opts.VerdictOutpoint,
-		ZKProofCommit:    opts.ZKProofCommit,
-		CiphertextMode:   ctMode,
-		contentKey:       k,
+		VerdictOutpoint:      opts.VerdictOutpoint,
+		ZKProofCommit:        opts.ZKProofCommit,
+		CiphertextMode:       ctMode,
+		ExpectedPlainRootHex: opts.ExpectedPlainRootHex,
+		contentKey:           k,
 	}, nil
 }
 
@@ -562,7 +566,17 @@ func ClaimKeyedSale(offer *KeyedSaleOffer, releasedKey []byte) ([]byte, error) {
 		if vc.Salt4 != salt {
 			return nil, errors.New("sale: volumetric poseidon2 salt mismatch")
 		}
-		plain, fraud, oErr := aead.OpenVolumetric(k, vc, fr.Element{})
+		var expectedPlainRoot fr.Element
+		if strings.TrimSpace(offer.ExpectedPlainRootHex) != "" {
+			rootBytes, rErr := hex.DecodeString(strings.TrimSpace(offer.ExpectedPlainRootHex))
+			if rErr != nil || len(rootBytes) != 32 {
+				return nil, errors.New("sale: invalid expectedPlainRootHex")
+			}
+			if err := expectedPlainRoot.SetBytesCanonical(rootBytes); err != nil {
+				return nil, fmt.Errorf("sale: non-canonical expectedPlainRootHex: %w", err)
+			}
+		}
+		plain, fraud, oErr := aead.OpenVolumetric(k, vc, expectedPlainRoot)
 		if oErr != nil {
 			if fraud != nil {
 				return nil, fmt.Errorf("sale: volumetric poseidon2 chunk fraud (chunk=%d): %w", fraud.ChunkIndex, oErr)

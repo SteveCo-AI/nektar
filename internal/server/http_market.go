@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,10 +11,49 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/template/p2pkh"
+
 	"github.com/kryptokrates/nektar/internal/chain"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
+	"github.com/kryptokrates/nektar/internal/memory"
 )
+
+func dripTestnetFaucetBEEF(ctx context.Context, mem *memory.Service, recipientAddr string, dripSats, minReserveSats uint64) (string, string, uint64, error) {
+	if mem == nil || mem.Chain() == nil {
+		return "", "", 0, errors.New("faucet: chain port unavailable")
+	}
+	if mem.Chain().Mainnet() {
+		return "", "", 0, errors.New("faucet is disabled on mainnet")
+	}
+	addr, err := script.NewAddressFromString(strings.TrimSpace(recipientAddr))
+	if err != nil {
+		return "", "", 0, fmt.Errorf("faucet: invalid recipient address: %w", err)
+	}
+	lock, err := p2pkh.Lock(addr)
+	if err != nil {
+		return "", "", 0, err
+	}
+	if mem.Chain().BalanceSats() < dripSats+minReserveSats {
+		return "", "", 0, errors.New("faucet reserve depleted on this testnet node")
+	}
+	tx, fee, spend, err := mem.Chain().BuildFundedTx(ctx, []*transaction.TransactionOutput{
+		{Satoshis: dripSats, LockingScript: lock},
+	})
+	if err != nil {
+		return "", "", 0, err
+	}
+	txid, err := mem.Chain().Broadcast(ctx, tx, fee, spend)
+	if err != nil {
+		return "", "", 0, err
+	}
+	beef, err := tx.AtomicBEEF(false)
+	if err != nil {
+		return txid, "", dripSats, nil
+	}
+	return txid, hex.EncodeToString(beef), dripSats, nil
+}
 
 var hubBundleDomainRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
@@ -181,7 +222,7 @@ func (a *App) handlePublicFaucet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	txid, beefHex, sats, err := hub.DripFaucetBEEF(r.Context(), a.mem, in.Address, 2000, 10_000)
+	txid, beefHex, sats, err := dripTestnetFaucetBEEF(r.Context(), a.mem, in.Address, 2000, 10_000)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -258,23 +299,11 @@ func (a *App) handlePolicyPreset(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleHubBundle(w http.ResponseWriter, r *http.Request) {
 	mode := r.URL.Query().Get("mode")
 	if mode == "" {
-		mode = "auto-ip"
+		mode = "domain"
 	}
 	net := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("network")))
 	if net != "main" && net != "testnet" {
 		net = "testnet"
-	}
-	role := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("role")))
-	if role != "spine" {
-		role = "leaf"
-	}
-	feePreset := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("feePreset")))
-	if feePreset != "hybrid" && feePreset != "lightbsv_egress" && feePreset != "free" {
-		if net == "main" {
-			feePreset = "hybrid"
-		} else {
-			feePreset = "free"
-		}
 	}
 	if strings.Contains(r.URL.RawQuery, ";") {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain hostname"})
@@ -282,7 +311,7 @@ func (a *App) handleHubBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
 	if domain == "" {
-		domain = "hub.example.com"
+		domain = "overlay.example.com"
 	} else if len(domain) > 253 || !hubBundleDomainRe.MatchString(domain) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain hostname"})
 		return
@@ -293,33 +322,19 @@ func (a *App) handleHubBundle(w http.ResponseWriter, r *http.Request) {
 		confirmFlag = " --confirm I_UNDERSTAND"
 		confirmEnv = " NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND"
 	}
-	roleFlags := fmt.Sprintf(" --hub-role %s --fee-preset %s", role, feePreset)
-	roleEnv := fmt.Sprintf(" NEKTAR_HUB_ROLE=%s NEKTAR_HUB_FEE_PRESET=%s", role, feePreset)
 
-	cliCmd := fmt.Sprintf("nektar hub up --auto-ip --network %s%s%s", net, confirmFlag, roleFlags)
-	nativeCmd := fmt.Sprintf("nektar hub up --native --auto-ip --network %s%s%s", net, confirmFlag, roleFlags)
-	vpsCmd := fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | NEKTAR_NETWORK=%s%s%s NEKTAR_AUTO_IP=1 bash", net, confirmEnv, roleEnv)
-	switch mode {
-	case "domain":
-		cliCmd = fmt.Sprintf("nektar hub up --domain %s --network %s%s%s", domain, net, confirmFlag, roleFlags)
-		nativeCmd = fmt.Sprintf("nektar hub up --native --domain %s --network %s%s%s", domain, net, confirmFlag, roleFlags)
-		vpsCmd = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | NEKTAR_NETWORK=%s%s%s NEKTAR_DOMAIN=%s bash", net, confirmEnv, roleEnv, domain)
-	case "tunnel":
-		cliCmd = fmt.Sprintf("nektar hub up --tunnel --network %s%s%s", net, confirmFlag, roleFlags)
-		nativeCmd = fmt.Sprintf("nektar serve --hub --network %s%s%s", net, confirmFlag, roleFlags)
-		vpsCmd = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | NEKTAR_NETWORK=%s%s%s NEKTAR_TUNNEL=1 bash", net, confirmEnv, roleEnv)
+	cliCmd := fmt.Sprintf("nektar hub up --domain %s --network %s%s", domain, net, confirmFlag)
+	nativeCmd := fmt.Sprintf("nektar hub up --native --domain %s --network %s%s", domain, net, confirmFlag)
+	vpsCmd := fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | NEKTAR_NETWORK=%s%s NEKTAR_DOMAIN=%s bash", net, confirmEnv, domain)
+	if mode != "domain" {
+		cliCmd = fmt.Sprintf("nektar hub up --network %s%s", net, confirmFlag)
+		nativeCmd = fmt.Sprintf("nektar hub up --native --network %s%s", net, confirmFlag)
+		vpsCmd = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | NEKTAR_NETWORK=%s%s bash", net, confirmEnv)
 	}
-	localCmd := fmt.Sprintf("nektar serve --hub --network %s%s%s", net, confirmFlag, roleFlags)
+	localCmd := fmt.Sprintf("nektar hub run --network %s", net)
 	ciConfirm := ""
 	if net == "main" {
 		ciConfirm = "\n    export NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND"
-	}
-	ciMode := "export NEKTAR_AUTO_IP=1"
-	switch mode {
-	case "domain":
-		ciMode = "export NEKTAR_DOMAIN=" + domain
-	case "tunnel":
-		ciMode = "export NEKTAR_TUNNEL=1"
 	}
 	cloudInit := fmt.Sprintf(`#cloud-config
 package_update: true
@@ -328,19 +343,15 @@ runcmd:
   - |
     export NEKTAR_HUB_DIR=/opt/nektar-hub
     export NEKTAR_NETWORK=%s%s
-    export NEKTAR_HUB_ROLE=%s
-    export NEKTAR_HUB_FEE_PRESET=%s
-    %s
+    export NEKTAR_DOMAIN=%s
     curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | bash
-`, net, ciConfirm, role, feePreset, ciMode)
+`, net, ciConfirm, domain)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"cliCommand":         cliCmd,
 		"nativeCommand":      nativeCmd,
 		"localCommand":       localCmd,
 		"vpsOneLiner":        vpsCmd,
 		"cloudInitYaml":      cloudInit,
-		"role":               role,
-		"feePreset":          feePreset,
 		"coolifyTemplateUrl": "https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/templates/coolify.compose.yaml",
 		"helmCommand":        "helm install nektar-hub deploy/hub/helm --set network=" + net + " --set publicUrl=https://" + domain,
 	})

@@ -147,3 +147,41 @@ func TestCBORMaxKeysGreaseAndSchemaEvolution(t *testing.T) {
 		t.Fatalf("expected odd key 101 preserved on TransitionRecord, got %+v", decTr.Extra)
 	}
 }
+
+func TestSpendGuardUTCMidnightReservationCarryForwardAndTTL(t *testing.T) {
+	cur := time.Date(2026, 11, 29, 23, 59, 59, 900_000_000, time.UTC)
+	sg := NewSpendGuard(SpendGuardOpts{
+		MaxFeeSatsPerTx: 1000,
+		MaxSpendSatsDay: 100,
+		MinInterval:     2 * time.Second,
+		ReservationTTL:  5 * time.Minute,
+		Now:             func() time.Time { return cur },
+	})
+	defer sg.Close()
+
+	// Goroutine A reserves full daily cap 100ms before UTC midnight.
+	resA, err := sg.Reserve(10, 100)
+	if err != nil {
+		t.Fatalf("pre-midnight Reserve failed: %v", err)
+	}
+
+	// Goroutine B arrives 200ms later (00:00:00.1 UTC): active reservation from A MUST still hold budget & MinInterval!
+	cur = time.Date(2026, 11, 30, 0, 0, 0, 100_000_000, time.UTC)
+	if _, err := sg.Reserve(10, 100); !errors.Is(err, ErrDailyCapExceeded) {
+		t.Fatalf("expected carried-forward pre-midnight reservation to block 2x daily cap, got %v", err)
+	}
+	if _, err := sg.Reserve(1, 0); !errors.Is(err, ErrDailyCapExceeded) {
+		t.Fatalf("expected full cap held by resA across midnight, got %v", err)
+	}
+
+	// Once resA cancels or expires past ReservationTTL, budget releases cleanly without permanent lockup.
+	cur = cur.Add(6 * time.Minute)
+	resB, err := sg.Reserve(10, 60)
+	if err != nil {
+		t.Fatalf("expected expired uncertain reservation to release after ReservationTTL, got %v", err)
+	}
+	_ = resA
+	if err := sg.CommitReservation(resB, "tx-post-ttl", 10, 60); err != nil {
+		t.Fatalf("CommitReservation resB: %v", err)
+	}
+}

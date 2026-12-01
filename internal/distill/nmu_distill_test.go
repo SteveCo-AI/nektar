@@ -114,7 +114,10 @@ func TestDistillerNMU_UsageRightsEnforcementEdgesRootAndOnSupersede(t *testing.T
 	if err != nil || nmuMeta == nil || nmuMeta.Grade != "B" || nmuMeta.UnitCount == 0 || nmuMeta.FreshnessClass != "versioned" || nmuMeta.UsageRights != "distill_resellable" {
 		t.Fatalf("unexpected distilled NMU meta: %+v err=%v", nmuMeta, err)
 	}
-	// Verify provenance edge links back to the licensed purchased fragment.
+	// Anchor market-ops and verify provenance edge links back to the licensed purchased fragment (Verify-Before-Decrypt).
+	if _, err := mem.AnchorShard(ctx, "market-ops"); err != nil {
+		t.Fatalf("AnchorShard(market-ops): %v", err)
+	}
 	recalled, err := mem.Recall(ctx, memory.RecallInput{Shard: "market-ops"})
 	if err != nil || len(recalled) != 1 || len(recalled[0].Refines) == 0 || recalled[0].Refines[0].TargetSeq != resLicensed.Seq {
 		t.Fatalf("expected RefinementRefines provenance edge to work-ops#%d, got %+v", resLicensed.Seq, recalled)

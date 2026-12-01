@@ -63,10 +63,40 @@ func (rt *RepoTx) MarkBlobRedacted(blobHash, reason, tombstoneCommit string, red
 	return err
 }
 
-// ForgetFragmentRow shreds local plaintext/ciphertext/keyed_meta/FTS5/graph/NMU metadata for (shard, seq)
-// WITHOUT mutating any committed mem_commits row (append-only cryptographic erasure).
+// ForgetFragmentRow shreds local plaintext/keyed_meta/FTS5/graph/NMU metadata for (shard, seq)
+// WITHOUT mutating any committed mem_commits row or breaking ComputeLeaf on anchored encrypted records (§11).
 func (rt *RepoTx) ForgetFragmentRow(shard string, seq int64) error {
-	if _, err := rt.tx.ExecContext(context.Background(), `UPDATE fragments SET data = NULL, ciphertext = NULL, keyed_meta = NULL, triples_json = NULL, chirp_url = '', forgotten = 1 WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+	var preservedCT []byte
+	var batchN int64
+	var latEpoch uint64
+	var borgGrp, blobHash string
+	var curCT, curKM []byte
+	if err := rt.tx.QueryRowContext(context.Background(),
+		`SELECT batch_n, COALESCE(lattice_epoch, 0), COALESCE(borg_group, ''), ciphertext, keyed_meta, COALESCE(blob_hash, '')
+		 FROM fragments WHERE shard = ? AND seq = ?`, shard, seq,
+	).Scan(&batchN, &latEpoch, &borgGrp, &curCT, &curKM, &blobHash); err == nil {
+		if batchN >= 0 && (latEpoch > 0 || borgGrp != "") {
+			switch {
+			case len(curCT) > 0:
+				preservedCT = curCT
+			case len(curKM) > 0:
+				preservedCT = extractCiphertextFromKeyedMeta(curKM)
+			case blobHash != "":
+				var rawBlob []byte
+				if bErr := rt.tx.QueryRowContext(context.Background(),
+					`SELECT body_json FROM mem_objects WHERE hash = ? AND kind = 'blob'`, blobHash,
+				).Scan(&rawBlob); bErr == nil {
+					if bp, ok := decodeBlobPayloadLite(rawBlob); ok && len(bp.KeyedMeta) > 0 {
+						preservedCT = extractCiphertextFromKeyedMeta(bp.KeyedMeta)
+					}
+				}
+			}
+		}
+	}
+	if _, err := rt.tx.ExecContext(context.Background(),
+		`UPDATE fragments SET data = NULL, ciphertext = ?, keyed_meta = NULL, triples_json = NULL, chirp_url = '', forgotten = 1 WHERE shard = ? AND seq = ?`,
+		preservedCT, shard, seq,
+	); err != nil {
 		return err
 	}
 	if _, err := rt.tx.ExecContext(context.Background(), `DELETE FROM fragments_fts WHERE shard = ? AND seq = ?`, shard, seq); err != nil {

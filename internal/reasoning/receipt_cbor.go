@@ -58,6 +58,23 @@ func derivationStepToCBOR(d DerivationStep) cbor.Map {
 	return dm
 }
 
+func zkAttestationToCBOR(att ZKAttestation) cbor.Map {
+	zm := cbor.Map{
+		{Key: uint64(1), Val: att.CircuitID},
+		{Key: uint64(2), Val: att.Scheme},
+		{Key: uint64(3), Val: att.ProofCommit},
+		{Key: uint64(4), Val: att.PublicInputsHash},
+		{Key: uint64(7), Val: att.VerificationTier},
+	}
+	if att.AnchorCommitTxID != "" {
+		zm = append(zm, cbor.Pair{Key: uint64(5), Val: att.AnchorCommitTxID})
+	}
+	if att.VerdictTxID != "" {
+		zm = append(zm, cbor.Pair{Key: uint64(6), Val: att.VerdictTxID})
+	}
+	return zm
+}
+
 func quoteCiteToCBOR(q QuoteCite) cbor.Map {
 	return cbor.Map{
 		{Key: uint64(1), Val: q.Quote},
@@ -175,26 +192,23 @@ func EncodeReceiptCBOR(r Receipt) ([]byte, error) {
 		m = append(m, cbor.Pair{Key: uint64(17), Val: r.IssuerSig})
 	}
 	if r.ZKAttestation != nil {
-		zm := cbor.Map{
-			{Key: uint64(1), Val: r.ZKAttestation.CircuitID},
-			{Key: uint64(2), Val: r.ZKAttestation.Scheme},
-			{Key: uint64(3), Val: r.ZKAttestation.ProofCommit},
-			{Key: uint64(4), Val: r.ZKAttestation.PublicInputsHash},
-			{Key: uint64(7), Val: r.ZKAttestation.VerificationTier},
-		}
-		if r.ZKAttestation.AnchorCommitTxID != "" {
-			zm = append(zm, cbor.Pair{Key: uint64(5), Val: r.ZKAttestation.AnchorCommitTxID})
-		}
-		if r.ZKAttestation.VerdictTxID != "" {
-			zm = append(zm, cbor.Pair{Key: uint64(6), Val: r.ZKAttestation.VerdictTxID})
-		}
-		m = append(m, cbor.Pair{Key: uint64(19), Val: zm})
+		m = append(m, cbor.Pair{Key: uint64(19), Val: zkAttestationToCBOR(*r.ZKAttestation)})
 	}
 	if len(r.GroundedClaims) > 0 {
 		m = append(m, cbor.Pair{Key: uint64(20), Val: claimsToCBOR(r.GroundedClaims)})
 	}
 	if r.PrivateCitations {
 		m = append(m, cbor.Pair{Key: uint64(21), Val: true})
+	}
+	if len(r.ZKAttestations) > 0 {
+		atts := make([]cbor.Value, len(r.ZKAttestations))
+		for i, a := range r.ZKAttestations {
+			atts[i] = zkAttestationToCBOR(a)
+		}
+		m = append(m, cbor.Pair{Key: uint64(22), Val: atts})
+	}
+	if r.ConsensusTime > 0 {
+		m = append(m, cbor.Pair{Key: uint64(23), Val: r.ConsensusTime})
 	}
 	return core.EncodeCBOR(m)
 }

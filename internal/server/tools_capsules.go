@@ -513,14 +513,6 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 
 	tb.ensureAutoTradingPolicy(allowHostFS) //nolint:contextcheck // policy helpers call non-ctx store/market methods
 
-	if strings.TrimSpace(in.BountyID) != "" {
-		seq := in.Seq
-		if seq <= 0 {
-			seq = committedSeq
-		}
-		return tb.broker.SellToHub(ctx, in.HubURL, in.BountyID, repo, seq)
-	}
-
 	price := in.PriceSats
 	if price == 0 {
 		price = 50

@@ -149,7 +149,6 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		{Name: "pinMemoryToSymbol", Profile: "agent", Description: "Bind an existing memory fragment (shard, seq) to a repository AST symbol hash so future git commits that change that symbol emit signed supersession transitions."},
 		{Name: "listSkills", Profile: "agent", Description: "List verified Active .nkt WebAssembly skills stored in local Memory Repos (tier, author, SHA-256, requested Cedar capabilities)."},
 		{Name: "runSkill", Profile: "agent", Description: "Execute a verified Active .nkt WebAssembly skill inside Nektar's pure-Go wazero sandbox under live Cedar capability policy and return a signed nektarx1.* ExecutionReceipt."},
-		{Name: "attestWebOrigin", Profile: "agent", Description: "Fetch an HTTPS URL through a blind-witness LightBSV Hub (/v1/zktls/proxy), redact private headers in ZK, generate a Gear 1 BN254 PLONK origin proof, and commit the origin-witnessed excerpt."},
 		{Name: "commitOntology", Profile: "operator", Description: "Compile and commit DL-Lite / OWL 2 RL / deontic axioms into the immutable __ontology__ shard (Memory as Law)."},
 		{Name: "provisionClearance", Profile: "operator", Description: "Provision a downward-only CLKA clearance bundle (+ public manifest, optionally ECDH-sealed to a recipient pubkey) for a shard."},
 		{Name: "rotateLattice", Profile: "operator", Description: "Rotate a shard's CLKA encryption epoch for forward secrecy (revoking prior-epoch clearances for future writes)."},
@@ -227,7 +226,6 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 		"pinMemoryToSymbol": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecPinMemoryToSymbol) },
 		"listSkills":        func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecListSkills) },
 		"runSkill":          func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecRunSkill) },
-		"attestWebOrigin":   func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecAttestWebOrigin) },
 		"commitOntology": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecCommitOntology) },
 		"provisionClearance": func(ctx context.Context, raw json.RawMessage) (any, error) {
 			return callTypedTool(ctx, raw, tb.ExecProvisionClearance)

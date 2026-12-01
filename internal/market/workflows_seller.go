@@ -346,11 +346,12 @@ func (e *Engine) PrepareDirectSale(ctx context.Context, shard string, seq int64,
 	}
 	sellerPrincipal := policy.Principal{Type: "Agent", ID: "market-seller", Level: 0}
 	recalled, err := e.mem.Recall(ctx, memory.RecallInput{
-		Shard:        shard,
-		Principal:    sellerPrincipal,
-		Action:       "disclose",
-		DisallowBorg: true,
-		VerifySPV:    false,
+		Shard:                shard,
+		Principal:            sellerPrincipal,
+		Action:               "disclose",
+		DisallowBorg:         true,
+		VerifySPV:            false,
+		AllowUnanchoredDraft: true,
 	})
 	if err != nil {
 		return nil, [32]byte{}, "", err

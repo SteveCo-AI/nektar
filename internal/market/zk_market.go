@@ -291,12 +291,13 @@ func (e *Engine) PrepareBlindSaleWithFragment(
 		priceSats, expiresAt+3600, 150, expiresAt,
 		want.Pub, target.Leaf, true,
 		contracts.SaleOfferV3Opts{
-			Key:             &k,
-			Salt:            &salt,
-			Ciphertext:      proveRes.CiphertextBytes,
-			CiphertextMode:  proveRes.CiphertextMode,
-			ZKProofCommit:   proveRes.Envelope.CommitHex,
-			VerdictOutpoint: verdictOutpoint,
+			Key:                  &k,
+			Salt:                 &salt,
+			Ciphertext:           proveRes.CiphertextBytes,
+			CiphertextMode:       proveRes.CiphertextMode,
+			ZKProofCommit:        proveRes.Envelope.CommitHex,
+			VerdictOutpoint:      verdictOutpoint,
+			ExpectedPlainRootHex: poseidon2.FrToHex(leafMeta.PayloadHash),
 		},
 	)
 	if err != nil {
@@ -307,9 +308,11 @@ func (e *Engine) PrepareBlindSaleWithFragment(
 	if err != nil {
 		return nil, err
 	}
+	revealKey := saleOffer.ContentKey()
+	saleOffer.ClearContentKey()
 	return &BlindSaleOfferArtifacts{
 		SaleOffer:        saleOffer,
-		RevealKey:        saleOffer.ContentKey(),
+		RevealKey:        revealKey,
 		ChirpURL:         chirpURL,
 		ZKScheme:         proveRes.Envelope.Scheme,
 		ZKProofCBOR:      proofCBOR,

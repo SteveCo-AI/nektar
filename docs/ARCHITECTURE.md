@@ -1,410 +1,108 @@
 # nektar architecture
 
-> [!WARNING]
-> **Historical v0.1-TS documentation**: Parts of this document still reference the pre-Go TypeScript monorepo (`packages/*`, Cedar WASM, STARKs). For the current pure-Go 1.27 single-binary package map and architecture, see [AGENTS.md](../AGENTS.md) and [OPERATIONS.md](OPERATIONS.md).
+Nektar v0.1 is a pure-Go (`go 1.27`, `CGO_ENABLED=0`, single static binary `cmd/nektar` with zero external sidecars) BSV-native implementation of Craig S. Wright's Merkle Automaton & ECDH-Keyed Immutable Agent Memory framework ([arXiv:2506.13246](https://arxiv.org/abs/2506.13246) — full section-by-section mapping in [PAPER-COMPLIANCE.md](PAPER-COMPLIANCE.md)).
 
-nektar is a BSV-native implementation of the Merkle Automaton (arXiv:2506.13246). It is encrypted, provenance-bearing agent memory whose history is append-only and anchored. State transitions are enforced by Rúnar UTXO contracts. Everything a verifier needs ends in the BSV header chain (GEN-003).
+## 1. Layered Pure-Go Architecture (`arch_test.go`)
 
-## 1. Layers
+Nektar enforces strict directed package layering via CI fitness tests (`TestArchLayerBoundaries`, `TestArchKeyCustodyBoundary`, `TestArchForbiddenImportsAndSymbols` in [arch_test.go](../arch_test.go)):
 
 ```mermaid
 flowchart TB
-  subgraph L8["L8 Agent interface"]
-    MCP["MCP stdio server<br/>remember · recall · prove · anchor · challenge · authorize<br/>proveMembership · verifyMembership · rotate · revoke · disclose · automaton"]
+  subgraph L5["Layer 5 — Transport & UI (internal/server, cmd/nektar)"]
+    SRV["MCP (stdio + HTTP) · REST /v1/* · A2A · L0 LLM Proxy · Embedded Svelte 5 UI"]
   end
-  subgraph L7["L7 Reasoning"]
-    RS["grounding · receipts · correction loop · audit bundle · consensus time"]
+  subgraph L4["Layer 4 — Autonomous Market & Ingestion (internal/market, internal/ingest)"]
+    MKT["go-workflows Sagas · BRC-29 + BRC-369 Atomic Trades · StandingOrders · Universal Ingest"]
   end
-  subgraph L6["L6 Policy"]
-    CED["Cedar (WASM) + SymCC proof"]
-    DAG["Policy DAG (stratified Datalog)"]
+  subgraph L3["Layer 3 — Memory Domain, Discovery & Overlay Hub (internal/memory, internal/discovery, internal/hub, internal/distill)"]
+    MEM["NektarMemory · Verify-Before-Decrypt · InstanceDAG · AuditBundle · Embedded LightBSV Hub"]
   end
-  subgraph L5["L5 Graph"]
-    AORG["AORG · refinement · instancing/delegation"]
+  subgraph L2["Layer 2 — Chain Port, Git Memory Repos & Backup (internal/chain, internal/memrepo, internal/backup)"]
+    CHN["ChainPort · Dual-Witness PoW Headers · Git Commit/Tree/Blob DAG · .nkt Capsules · NKTBAK02"]
   end
-  subgraph L4["L4 Identity & ZK"]
-    ID["bindings · challenges · rotation certs · SMT revocation · custody"]
-    ZKA["ZK clearance (Bulletproofs)"]
-    ZKM["ZK membership (STARK over the anchored SHA-256 root)"]
+  subgraph L1["Layer 1 — Covenants, ZK, Policy, Reasoning, Lattice & Wallet (internal/contracts, internal/zk, internal/policy, internal/reasoning, internal/lattice, internal/wallet, internal/bstack)"]
+    COV["7 Rúnar Covenants (NektarAnchor, NektarAutomaton, DisclosureSale, NektarGrothClaim, ClaimVerdict, NektarAgentVault, NektarCheckpointBond)"]
+    ZK["Pure-Go gnark BN254 PLONK + Groth16 · Poseidon2 ZKTree · BabyJubjub EdDSA"]
+    GOV["AWS Cedar ∧ Mangle PolicyDAG · Stratified Google Mangle · Disjoint Tier CLKA v2 · BRC-100 Wallet"]
   end
-  subgraph L3["L3 Crypto"]
-    CR["per-fragment HKDF keys · AES-256-GCM · level keyspaces · disclosure wraps"]
+  subgraph L0["Layer 0 — Foundational Leaves (internal/core, internal/store, internal/deals, internal/eventbus, internal/dock)"]
+    FND["DSHA256 · Odd-Pair Merkle · MMR · 256-Bit Revocation SMT · Merkle Automaton · Pure-Go SQLite WAL + FTS5"]
   end
-  subgraph L2["L2 Log & verify"]
-    LOG["BatchLog (append-only, promises)"]
-    VER["verifyFragment (leaf→R→anchor→BUMP→headers)"]
-  end
-  subgraph L1["L1 Anchoring (Rúnar contracts)"]
-    ANC["NektarAnchor — one head UTXO per shard"]
-    AUT["NektarAutomaton — δ enforced on-chain"]
-  end
-  subgraph L0["L0 BSV"]
-    TN["Teranode (Chronicle) · headers · BEEF/BUMP · hosts serve tm_* lanes"]
-  end
-  MCP --> RS --> DAG --> AORG
-  MCP --> CED
-  MCP --> ZKA & ZKM & ID
-  AORG --> LOG
-  CR --> LOG
-  LOG --> ANC --> TN
-  AUT --> TN
-  VER --> TN
-  ZKM --> VER
+
+  SRV --> MKT --> MEM --> CHN --> COV & ZK & GOV --> FND
 ```
 
-## 2. Package graph
-
-```mermaid
-flowchart LR
-  core --> chain
-  core --> log
-  core --> contracts
-  contracts --> anchor
-  chain --> anchor
-  log --> anchor
-  identity --> anchor
-  chain --> bstack
-  contracts --> verify
-  chain --> verify
-  core --> crypto
-  core --> identity
-  crypto --> zk
-  contracts --> zk
-  identity --> zk
-  datalog --> aorg["graph"]
-  identity --> aorg
-  contracts --> automaton
-  anchor --> automaton
-  anchor & bstack & verify & crypto & identity & zk & aorg & datalog & policy & automaton --> mcp
-  mcp & aorg & verify & datalog --> reasoning
-  mcp & reasoning --> e2e
-  mcp & zk & automaton & identity --> fuzz
-```
-
-## 3. Write path: remember → batch → anchor
+## 2. Write Path: `Remember` → Disjoint CLKA v2 → `AnchorShard`
 
 ```mermaid
 sequenceDiagram
   autonumber
-  participant A as Agent
-  participant M as NektarMemory
-  participant L as BatchLog
-  participant C as AnchorChain (Rúnar)
-  participant T as Teranode
-  A->>M: remember(shard, d, provenance, level)
-  M->>M: hdp = H(d‖p) · E = AES-GCM(k_frag(level), d)
-  M->>L: append(fragment) — dedup by hdp
-  L-->>A: signed inclusion promise (seq, leaf)
-  Note over L: batch closes (count policy, ≤ 65,536 leaves)
-  M->>M: R = dsha256-Merkle(leaves)
-  M->>C: anchor(size, R)
-  C->>C: fresh contract from decoded head · sign append
-  C->>T: tx spends head UTXO → new head (n+1, R' = H(tag‖R'‖R‖size))
-  T-->>C: accepted (script-evaluated) · later mined → BUMP
+  participant A as Agent / CLI
+  participant M as memory.Service
+  participant S as store.DB (SQLite WAL)
+  participant C as NektarAnchor (Rúnar)
+  participant B as BSV Network
+  A->>M: Remember(shard, text/blob, level, refines, premiseRefs)
+  M->>M: Floor level >= max(cited levels) · Authorize(Cedar ∧ PolicyDAG)
+  M->>M: Sign Provenance · hdp = ComputeHDPV2(d, p) · MPE selective root
+  M->>M: Seal under disjoint tier key K_tier^(l) (clka-brc369-v2 + PolicyHash)
+  M->>S: Atomic RepoTx: append fragment + Git CommitObject + TransitionRecord (prevQ -> nextQ)
+  M->>M: AnchorShard: R = DSHA256-Merkle(leaves), ZKRoot = Poseidon2-Tree(leaves), RevocationSMTRoot
+  M->>M: BatchMetaHash = ComputeBatchMetaHashV3(Tree, Policy, Ontology, ZKRoot, StepQ, SMTRoot)
+  M->>C: Spend prior head UTXO -> output 0 {n+1, R, R', StateHash=Q_n, MmrRoot}
+  C->>B: Broadcast guarded by SpendGuard · persist AtomicBEEF + BUMP
 ```
 
-## 4. Read path: recall with identity, ZK clearance, Cedar and DAG
+## 3. Read & Grounding Path: Verify-Before-Decrypt + `Cedar ∧ PolicyDAG` + Contradiction Guard
 
 ```mermaid
 sequenceDiagram
   autonumber
-  participant B as Reader B
-  participant M as NektarMemory
-  participant Z as ZK clearance verifier
-  participant P as Cedar + Policy DAG
-  participant V as verifyFragment
-  B->>M: challenge()
-  M-->>B: nonce (issued here, 5 min)
-  B->>M: recall(shard, seq, identity{binding, sig(nonce)}, zk{commitment, proof, transcript})
-  M->>M: verifiedCaller: binding.pubkey = pubkey · nonce issued & fresh · sig ok
-  M->>Z: authority ∈ trusted · holder = caller · transcript scope = shard/seq · not replayed · range proof
-  M->>P: Cedar(principal = hash160(pk), level = PROVEN level) ∧ DAG derives permit ∧ no conflict
-  M->>V: proof bundle → anchor → BUMP → headers
-  alt every gate passes
-    M->>M: decrypt with the level key (only now)
-    M-->>B: plaintext + receipt (zk, cedar, dag root, derivation hash, truth note)
-  else any gate fails
-    M-->>B: no plaintext, no ciphertext · specific reason
+  participant R as Reader / Verifier
+  participant M as memory.Service
+  participant P as Cedar ∧ PolicyDAG
+  participant V as contracts.VerifyFragment
+  participant G as Google Mangle + Quote Gate
+  R->>M: GroundedAnswer(claims, clearance, privateMode?)
+  M->>M: Reject forgotten, superseded, or §15 ancestor-contradicted citations
+  M->>P: Authorize(principal, "read", resource) via Cedar ∧ Merkle-committed PolicyDAG
+  M->>V: VerifyFragment SPV (Leaf -> R_n -> NektarAnchor UTXO chain -> BUMP -> PoW headers)
+  Note over M,V: Verify-Before-Decrypt: unanchored drafts or failed SPV never reach decryption
+  M->>M: Open ciphertext via disjoint TierKeys[l] · inject consensus_time/2 atoms (§12)
+  M->>G: GroundWithProofs (strip ungrounded claims, check joint ontology consistency)
+  alt privateMode == true (§13)
+    M->>M: Verify pinned BabyJubjub authority & non-revocation · prove PLONK ZKAttestations for ALL citations
   end
+  M-->>R: Signed nektarr1.* receipt + TruthNote (exportable as standalone offline AuditBundle)
 ```
 
-## 5. Anchor contract state machine (`NektarAnchor`)
+## 4. Rúnar Covenant State Machines (`contracts/src/*.runar.go`)
 
-```mermaid
-stateDiagram-v2
-  [*] --> Head0: deploy (genesis, n=0, owner pk0)
-  Head0 --> HeadN: append(sig_owner, R, size) — n+1, R' chained
-  HeadN --> HeadN: append — spends the head UTXO (no fork possible)
-  HeadN --> HeadN: rotate(sig_owner, newOwnerPkh) — n, R, R' unchanged
-  note right of HeadN
-    shard id = hash160(genesisOwner), stable across rotations
-    wrong signer / n / R' / tag → script fails (Teranode rejects)
-  end note
-```
+### 4.1 `NektarAnchor` (Singleton Shard Head UTXO)
+- Enforces `n + 1` sequence monotonicity, Metanet `R' = SHA256(TagRPrime || prevR' || R || size)`, `StateHash` ($Q_n$), and `MmrRoot` across single-spend UTXO succession (`Append`) and ownership handover (`Rotate`), keeping `shardId = Hash160(genesisOwner)` immutable.
+- Discrete authorship signatures $\sigma_n$ are extractable and verifiable offline via `contracts.ExtractAnchorAuthorship` (Paper Appendix D).
 
-## 6. Automaton contract (`NektarAutomaton`)
+### 4.2 `NektarAutomaton` (On-Chain Merkle DFA, Paper §3)
+- Enforces deterministic transitions `(fromQ, eventHash, toQ) ∈ δ` via depth-8 double-SHA-256 Merkle inclusion proofs against `deltaRoot` (up to 256 transitions) and terminal halting `q ∈ F` against `finalRoot` (`contracts/src/NektarAutomaton.runar.go`, `3,326 B` compiled Bitcoin Script).
+- Off-chain formal language membership $\mathcal{L}(\mathcal{A}_{\text{Merkle}})$ is verified by `core.VerifyAutomatonAcceptedRun`.
 
-```mermaid
-stateDiagram-v2
-  [*] --> Running: deploy(q0, deltaRoot, finalRoot)
-  Running --> Running: step(sig, from = q, sym, to, outHash, δ-path) — (from, sym, to) ∈ δ
-  Running --> Halted: halt(sig, F-path) — q ∈ F
-  Halted --> [*]
-  note right of Running
-    δ and F are Merkle-committed (depth 4, 16 entries each)
-    no nested IFs over the table (AUT-007) · 1,007-byte locking script
-    halt continues state (runar 0.4.6 terminal-method caveat)
-  end note
-```
+### 4.3 `DisclosureSale`, `NektarGrothClaim` & `ClaimVerdict` (Atomic Market Settlement)
+- **Gear 1 (`DisclosureSale.Buy`):** Buyer-funded BIP-199-style covenant revealing `wrapped` with `SHA256(wrapped) == HWrapped` while paying `price` to `sellerPkh` and change to `depositorPkh` (`fee <= maxFee`), paired with off-chain BN254 PLONK blind-capsule proofs.
+- **Gear 2 (`NektarGrothClaim.SettleValid` → `ClaimVerdict.Authorize` + `DisclosureSale.BuyGated`):** Verifies the 5-input BN254 Groth16 `OnChainVerdict` proof directly inside BSV Bitcoin Script via `AssertGroth16WitnessAssistedWithMSM()`, minting `ClaimVerdict` co-spent atomically with `DisclosureSale.BuyGated` (watcher-free consensus settlement).
 
-## 7. Identity, rotation and revocation
+## 5. Identity Rotation, 256-Bit SMT Revocation & Non-Destructive Retraction
 
-```mermaid
-flowchart LR
-  pk0["owner pk⁰ (genesis)"] -- "rotation cert C¹ = Sign_pk⁰(H(pk⁰‖pk¹‖t))" --> pk1["pk¹"]
-  pk1 -- "C²" --> pk2["pk²"]
-  pk1 -. "NektarAnchor.rotate (on-chain)" .-> head["anchor head ownerPkh"]
-  pk0 -- "derive_key(pk⁰)" --> smt["revocation SMT (2²⁵⁶ keys)"]
-  smt -- "root anchored" --> chain[("BSV")]
-  cert["cert log"] -- "anchored" --> chain
-  verifier["verifier"] -- "inclusion / non-inclusion proof vs anchored root" --> smt
-```
+- **Dual-Signed Rotation Chains (`internal/contracts/rotation.go`):** Every key rotation $C_U^{(i)}$ in `__identity__` carries strict low-$S$ DER signatures from **both** $P_U^{(i-1)}$ and $P_U^{(i)}$ over `TagRotationCertV1`, verified from genesis via `VerifyRotationCertChain` and automatically revoking $P_U^{(i-1)}$.
+- **256-Bit Sparse Merkle Revocation Tree (`internal/core/smt.go`):** Maps `SHA256("nektar:smt:key:v1:" || keyId)` across 256 levels with compact non-default sibling proofs (`VerifySMTProof`) for both inclusion (revoked) and non-inclusion (active), anchored in `NektarAnchor.StateHash` via `ComputeBatchMetaHashV3`.
+- **Append-Only Retraction (`internal/memory/memory_forget.go`):** `Forget` shreds local plaintext, FTS5 entries, and `keyed_meta` key-wrapping envelopes while preserving anchored `Ciphertext` bytes (so `core.ComputeLeaf` and `VerifyShardChain` remain valid forever), rotating the shard's CLKA epoch, appending a signed tombstone `CommitObject` + `__revocations__` AORG vertex, and reconciling citing receipts via `OnRevision`.
 
-## 8. ZK: Two-Gear Pure-Go `consensys/gnark` BN254 + Poseidon2
+## 6. LightBSV Overlay Sync & Build/Verification Pipeline
 
-```mermaid
-flowchart TB
-  q["verifier issues challenge {nonce, verifierId}"] --> qid["single-use nullifier / domain-separated challenge"]
-  subgraph holder["holder (secrets: leaf, path, clearance credential, key k)"]
-    g1["Gear 1 PLONK (Universal KZG SRS):<br/>BlindCapsuleSaleCompact/Volumetric · AnchoredMembershipAndClearance · PrivateDerivation"]
-    g2["Gear 2 Groth16 (5 public inputs):<br/>OnChainVerdict verified directly in BSV Script via NektarGrothClaim"]
-  end
-  qid --> g1 & g2
-  g1 --> v1["pure-Go gnark PLONK verifier · SPV-verified anchor · SQLite anti-replay nullifier"]
-  g2 --> v2["NektarGrothClaim.SettleValid -> ClaimVerdict.Authorize + DisclosureSale.BuyGated"]
-```
-
-## 9. Instance synchronisation — bstack carriers
-
-```mermaid
-sequenceDiagram
-  participant A as agent A
-  participant H1 as host 1 (tm_nektar_* lanes)
-  participant H2 as host 2 (tm_nektar_* lanes)
-  participant B as agent B
-  A->>H1: signed carrier (funding-tree spend, expiry)
-  A->>H2: same carrier
-  Note over H1,H2: host module admits only proven-tree carriers,<br/>fresh signatures, unexpired artifacts
-  B->>H1: read lane
-  B->>H2: read lane (parallel, quorum)
-  H1 & H2-->>B: envelopes / records
-  Note over B: verifies signatures + BEEF/SPV locally —<br/>hosts are relays, never trust roots
-```
-
-Artifacts move as carriers on `tm_*` lanes admitted by each host's module —
-wants/offers on `tm_nektar_<net>_<lane>`, deal envelopes via bbox, identity
-records via bfinger (`tm_finger`), journals via blogs (`tm_log_*`). Knowledge
-shards transfer as verified packs over `/v1/pack/{shard}` or `importShard` —
-there is no chain-side UTXO sync between hosts; the old GASP overlay sync was
-removed with the rendezvous transport.
-
-Everything on these lanes is a stock Lightweb encoding; nektar adds no custom
-envelope or record format:
-
-- **Market artifacts** are canonical `nkt1` records — a CBOR record
-  (`{1: kind, 2: body}` plus preserved extension keys) claiming the `nkt1`
-  magic, so any stock `recordReader` walks them. The legacy JSON payload is
-  still accepted on decode, and `NEKTAR_MARKET_V1=1` opts back out of v2.
-- **Deal envelopes** are stock bbox records — BRC-78 sealed, opened by the
-  counterparty's wallet only. Stock plaintext members carry nektar content
-  (`nektar:` object) and evidence pointers ride the stock `refs[]` member
-  (`{url, sha256, length}` — https/uhrp URLs only, per stock admission).
-- **Objects are content-addressed**: packs, evidence bundles, and proofs are
-  written to bstore AND as CHIRP closures (`chirp://<identifier>`); refs
-  carry both the `chirp` URI and the keyed `{bucket, key, sha256, size}`.
-  Readers resolve CHIRP first and verify the closure, then fall back to the
-  keyed ref — every unsigned read is digest-verified either way. The
-  operator's `/v1/pack/{shard}` origin is a compatibility fallback, not the
-  data plane.
-- **Discovery is committed**: the operator's bfinger record `refs` advertises
-  the `nektar-packs` store — an RFC-6962 root over member commitments. Each
-  pack is a kind-5 sub-record (its carrier commitment is the member); a
-  kind-6 manifest lists members once count > 1 and `refs.head` points at it.
-  A reader holding only the operator pubkey resolves the whole store through
-  `ls_finger` — `resolveFinger` surfaces the record's decoded `refs`, and
-  `resolveStoreMembers` walks `{identityKey, carrier: head}` (the third stock
-  question class) to the member records — no `/.well-known` or origin
-  dependency.
-
-Object reads share one resolver (`fetchObjectByRef`): CHIRP signed → CHIRP
-unsigned → keyed signed → keyed unsigned. `delivered` envelopes carry the
-pack's plaintext `refs[]`; receipts carry `proofStore` locators so ZK proof
-bytes resolve via `chirp/<commit>` with no origin call. Residual refs gaps:
-stock `refs[]` admit https/uhrp only, so a local http gateway can't ride an
-envelope ref (the message fields still carry everything).
-
-**Payments** use two stock rails, each where it fits. x402-style tool/quote
-invoices settle through the stock `LedgerReceiver` — `payments.jsonl` (the
-stock `LedgerFile` name and line format) in the data dir, claimed atomically:
-a txid replay AND a conflicting input spend are both refused. Deal payments
-keep the NektarAnchor sale escrow covenant: it is the application primitive
-(timeout refund, disclosure binding) that no stock rail replaces, so envelope
-`Payment`/`checkPayment` is not bolted on as a parallel stream. `PaymentGate`/
-`decidePayment`/`LedgerReceiver`-as-envelope-payee stay unadopted — they gate
-a stock host engine's paid question classes, and nektar runs no stock host;
-`LookupFront` stays unadopted for the same reason (client, not front
-operator). `keyed` is Go-only at the vendored upstream versions with no TS
-twin, so fragment keys remain the local HKDF scheme (divergence recorded in
-the plan).
-
-Residual central dependencies are infrastructure, not application servers:
-the broadcaster, a WoC/chaintracks tip source, the regtest node, and the
-deployment's S3/bstore gateway — all replaceable, none trusted with content
-or settlement truth.
-
-## 10. Reasoning, correction and audit
-
-```mermaid
-flowchart LR
-  ans["model answer (claims + citations)"] --> g["ground(): quote or Datalog entailment from VERIFIED fragments"]
-  g --> rcp["receipt = H(answer‖refs‖check‖model id‖time‖grounding hash) → anchored"]
-  rcp --> idx["citation index"]
-  rev["source revised (new record)"] --> idx
-  idx --> corr["onRevision: re-ground → withdrawn claims → correction anchored"]
-  rcp --> bundle["audit bundle: output → fragments → signers → policy path → anchors"]
-  bundle --> off["verifyAuditBundle(headers, OUR policy DAG) — offline"]
-```
-
-## 11. Data model
-
-```mermaid
-classDiagram
-  class Fragment { d: bytes (plaintext, dropped when encrypted) p: Provenance hdp = H(d‖p) E: AES-GCM ciphertext }
-  class Provenance { source time signature modelId }
-  class LogRecord { shard seq leaf hdp level batchIndex leafIndex anchorTxid }
-  class AnchorState { genesisOwner n size R Rp tagRprime ownerPkh }
-  class ProofBundle { shard n size leaf leafIndex path anchor chainTail anchorBEEF }
-  class Vertex { kind phi sigma t context h }
-  class Edge { from to rule e = H(from‖to‖rule) }
-  class Receipt { answer fragmentRefs checkResult modelId timestamp groundingReportHash truthNote }
-  class AuditBundle { receipt receiptHash fragments signers policy }
-  Fragment --> Provenance
-  LogRecord --> Fragment
-  LogRecord --> AnchorState : batchIndex → n
-  ProofBundle --> AnchorState
-  Vertex --> Edge
-  AuditBundle --> Receipt
-  AuditBundle --> ProofBundle
-```
-
-## 12. Deployment
-
-```mermaid
-flowchart LR
-  subgraph host["operator host"]
-    subgraph nektar["nektar (docker compose)"]
-      mcp["nektar-mcp (stdio)"]
-      demo["demo client (health/smoke)"]
-    end
-    subgraph tn["Teranode regtest (pnpm stack:up)"]
-      prop["propagation :8833"]
-      asset["asset API :8090 (block_legacy)"]
-      rpc["RPC :9292 (headers)"]
-      pg[("postgres")]
-      ae[("aerospike")]
-      kf[("kafka")]
-    end
-    st[(".state/ treasury, reserve — gitignored")]
-  end
-  client["Claude Desktop / local Qwen (OpenAI-compatible)"] -- MCP --> mcp
-  mcp -- broadcast --> prop
-  mcp -- BUMP --> asset
-  mcp -- headers --> rpc
-  mcp --- st
-```
-
-## 13. Checkpoints, promise monitor, finality and the HTTP surface
-
-```mermaid
-flowchart LR
-  w["remember (signed provenance verified)"] --> pr["inclusion promise (seq, leaf, sig)"]
-  w --> b["batch close: leaves · age · bytes · cost"] --> a["anchor (Rúnar spend)"]
-  a --> cp["signed checkpoint (logId, size, n, R, R', time, txid)"]
-  pr --> mon["PromiseMonitor (max merge delay)"]
-  cp --> mon
-  mon --> met["/v1/metrics → ops/alerts.yml"]
-  a --> fin["anchorStatus: pending → mined(k) → final(depth)"]
-  fin --> rd["recall(requireFinal)"]
-  cp --> api["/v1/checkpoint/{shard}"]
-  a --> api2["/v1/proof/{shard}/{seq}"]
-  sec[("securityStore: challenges · transcripts · issued ZK queries · revocations")] --- rd
-```
-
-## 14. Test and release pipeline
-
-```mermaid
-flowchart LR
-  b["pnpm -r build"] --> d["pnpm check:deps"] --> t["pnpm -r test (unit · contract · integration · fuzz)"] --> r["pnpm reproduce (vectors, vkey)"] --> e["pnpm e2e (offline, full paper)"] --> rg["NEKTAR_NETWORK=regtest pnpm e2e ×3"]
-  t -.-> f["pnpm formal (TLC)"]
-  t -.-> s["pnpm cedar:symcc (SymCC + cvc5)"]
-  t -.-> v["pnpm smt:vectors (Rust oracle)"]
-  rg --> img["docker build (clean-checkout gate)"]
-```
-
-## Key decisions (ADR summary)
-
-| ADR | Decision                                                                                                                                                                                                                                                                                                                                      |
-| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 001 | TypeScript on `@bsv/sdk`; Rust references used as vector oracles (SMT run via Docker cargo)                                                                                                                                                                                                                                                   |
-| 002 | Double-SHA-256 Merkle, odd self-pairing, leaf count committed                                                                                                                                                                                                                                                                                 |
-| 003 | Trillian is a design reference only; fork-freedom comes from the head UTXO                                                                                                                                                                                                                                                                    |
-| 011 | Standard BSV stack (Teranode, overlay, BEEF/BUMP) replaces custom chain code                                                                                                                                                                                                                                                                  |
-| 012 | One anchor UTXO per shard; every successor spends it (Rúnar `NektarAnchor`)                                                                                                                                                                                                                                                                   |
-| 013 | Standard BEEF/BUMP proofs (no patented proof-entity formats)                                                                                                                                                                                                                                                                                  |
-| 014 | BRC-42-style key derivation, level as KDF namespace                                                                                                                                                                                                                                                                                           |
-| 015 | ~~ZK membership over a Poseidon companion tree whose root rides in the anchor~~ — **superseded by ADR-020**                                                                                                                                                                                                                                   |
-| 016 | Horizontal sharding; shards never coordinate                                                                                                                                                                                                                                                                                                  |
-| 017 | Automaton δ and F Merkle-committed in the Rúnar state; every method continues state                                                                                                                                                                                                                                                           |
-| 018 | One `@bsv/sdk` version across the dependency graph (pnpm overrides)                                                                                                                                                                                                                                                                           |
-| 019 | Verifier-issued challenges; clearance holder-bound and authority-pinned; the Cedar level comes only from a verified ZK proof                                                                                                                                                                                                                  |
-| 020 | Pure-Go Two-Gear ZK (`internal/zk`, `consensys/gnark` BN254 + Poseidon2): Gear 1 PLONK (Universal KZG SRS) for blind capsule sales, anchored membership + BabyJubjub EdDSA clearance, and private derivations; Gear 2 5-input BN254 Groth16 (`OnChainVerdict`) verified directly on BSV L1 via Rúnar `NektarGrothClaim` → `ClaimVerdict` → `DisclosureSale.BuyGated`. See [CLAIMS.md](CLAIMS.md) and [PROOFS.md](PROOFS.md). |
-| 021 | One repair substrate: every multi-host fan-out leg produces per-host repair rows via `trackFanout`/`queueRepairs` keyed on the journaled carrier — envelopes, artifacts, log batches, mined-log publishes and finger sub-records alike. See below.                                                                                            |
-| 022 | `internal/bstack` surface grouped by consumer: canonical CBOR `nkt1` wire codecs, native LightBSV `bbox`/`bstore`/`chirp` delivery, and `BorgGroup` + BRC-369 epoch key sealing. See below.                                                                                                                                                 |
-| 023 | The memory domain sits behind `internal/memory` (`NektarMemory`), with pure-Go SQLite persistence in `internal/store`, Rúnar covenants in `internal/contracts`, and HTTP/MCP/A2A transport in `internal/server`. See below.                                                                                                                 |
-
-### ADR-020 — Pure-Go Two-Gear BN254 + Poseidon2 ZK (`internal/zk`)
-
-**Context.** Earlier prototypes evaluated external STARK provers and Docker watcher sidecars, which added heavy external binaries, slow CPU proving, and no direct L1 settlement path. Nektar v0.1 replaces all external ZK sidecars with a single pure-Go (`CGO_ENABLED=0`) `consensys/gnark` BN254 + Poseidon2 engine (`internal/zk`):
-
-- **Gear 1 (Off-Chain Universal PLONK):** Uses a Universal KZG SRS (`internal/zk/srs.go`) with zero per-circuit ceremony for `BlindCapsuleSaleCompact`, `BlindCapsuleSaleVolumetric`, `AnchoredMembershipAndClearance` (fixed-depth 20 `ZKTree` + BabyJubjub EdDSA clearance), and `PrivateDerivation`.
-- **Gear 2 (On-Chain L1 Consensus Groth16):** A frozen 5-public-input BN254 Groth16 circuit (`OnChainVerdict`) compiled into Rúnar `NektarGrothClaim.runar.go` via `AssertGroth16WitnessAssistedWithMSM()`. `SettleValid` verifies the Groth16 proof directly in Bitcoin Script and mints `ClaimVerdict`, which atomically co-spends with `DisclosureSale.BuyGated`. Mainnet deployment requires a finalized `>= 3`-contributor `nektar zk ceremony` VK (dev VK is refused fail-closed on mainnet).
-
-**Consequences:**
-
-- Zero external prover sidecars, zero Docker requirement, and zero CGO.
-- Compact proofs verified in milliseconds in pure Go (Gear 1) or directly by BSV miners in Script (Gear 2).
-- Replay protection uses SQLite-backed nullifiers (`internal/store/db_zk.go`).
-
-### ADR-021 — one repair substrate for every fan-out leg
-
-**Context.** Three delivery semantics had accreted for the same host set: `publishArtifact`/`sendBox` produced per-host repair rows through `trackFanout`, `publishFinger` reconciled on its own schedule, and numbered `appendLog`/`anchorLog`/`publishMinedLog` batches produced none — a host that missed batch N kept a permanent replica gap that reader-side fanout masked but nothing repaired.
-
-**Decision.** Every multi-host submission reports its per-leg outcome (`{ ok, missed }`) and the caller queues a repair row keyed on the journaled carrier (`log:{stream}:{seq}`, `logpub:{stream}:{txid}`, `finger:sub:{kind}:{id}`). The journal stays the retry layer; sends keep `retryWaits: []` so a dead host never sleeps the message path.
-
-**Consequences.** Missed hosts converge on the same mechanism for every stream type; gap repair is visible in `deals {operationId}` instead of silent; new fan-outs must return `missed` — a publish that hides leg outcomes is a lintable smell.
-
-### ADR-022 — bstack surface grouped by consumer
-
-**Context.** `bstack/src/index.ts` star-exported every module, so wire contracts (`market-wire`, `box`, `log` codecs) were indistinguishable from plane internals (`journal`, `trees`, host plumbing) at the boundary — an interop implementer could not tell which exports _are_ the protocol, and knip/depcruise cannot police a star surface.
-
-**Decision.** The index lists named exports in three groups: the wire contract a counterparty implements, the delivery plane that runs it, and the sandbox-host module an overlay loads. Adding to the first group is a wire-contract decision, not a drive-by export.
-
-**Consequences.** The public surface is enumerable and reviewable; star exports inside `src/` remain banned by convention (new `export *` in bstack is a review flag).
-
-### ADR-023 — memory domain behind a package boundary
-
-**Context.** `@nektar/mcp` concentrated three subsystems — the memory domain (`memory/` + the `*ops` modules it wires, ≈5k LOC), the protocol surface (`server`/`http`/`dispatch`), and runtime assembly — carrying ~40% of all churn with the widest fan-out in the repo. The god-file is already gone (`memory.ts` 1976→315-line facade over a layer chain); the remaining hazard is that the most-changed package is also the widest blast-radius.
-
-**Decision.** `@nektar/memory` is the domain boundary — executed. The seam resolved the second way: the ops port interfaces moved with the domain (`ports.ts`) while the concrete `*Ops` impls stayed in `mcp`, wired at the composition root (`mcp/src/memory.ts`). The subtree's `mcp`-root imports went to zero, so the extraction moved coupling, not just files.
-
-**Consequences.** `mcp` sheds the layer chain (11239→9138 LOC; `@nektar/memory` enters at 2394) and the memory model is importable without the app tier; `check:arch` carries the new package's edges and `mcp`'s residual is the composition root plus the concrete `*Ops` impls, not domain coupling.
+- **Zero-Gossip LightBSV Carriers (`internal/bstack`, `internal/hub`):** Market records use canonical RFC 8949 CBOR `nkt1` (`bcommon/record`), private deal messages use BRC-78 `bbox/boxrec` with `bbr\x01` receipts, capsules/packs stream over content-addressed `bstore` + BRC-167 `chirp` closures, and identities resolve via `bdns` + `bfinger` + BRC-180 `/manifest.json`.
+- **Verification Gates:**
+  ```sh
+  go build -o nektar ./cmd/nektar
+  go vet ./...
+  go test -race ./...
+  golangci-lint run ./...
+  ```

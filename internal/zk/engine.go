@@ -130,9 +130,10 @@ type EngineConfig struct {
 	Network             string
 	MaxConcurrentProves int
 	SRS                 SRSConfig
-	Groth16PKPath       string // optional ceremony-finalized PK for OnChainVerdictCircuit
-	Groth16VKPath       string // optional ceremony-finalized VK for OnChainVerdictCircuit
-	Groth16IsProduction bool   // true iff Groth16 keys came from verified >=3-contributor MPC ceremony
+	Groth16PKPath       string   // optional ceremony-finalized PK for OnChainVerdictCircuit
+	Groth16VKPath       string   // optional ceremony-finalized VK for OnChainVerdictCircuit
+	Groth16IsProduction bool     // true iff Groth16 keys came from verified >=3-contributor MPC ceremony
+	TrustedHubPubs      []string // optional allowlist of trusted LightBSV Hub zkTLS witness pubkeys (mandatory on mainnet)
 }
 
 // Status summarizes live ZK engine readiness for `nektar zk status`, `nektar doctor`, and `nektar check-mainnet`.
@@ -415,6 +416,9 @@ func (e *Engine) EnsureOnChainGroth16() (*compiledGroth16, error) {
 	production := e.cfg.Groth16IsProduction
 
 	if e.cfg.Groth16PKPath != "" && e.cfg.Groth16VKPath != "" {
+		if isMainnet(e.cfg.Network) && !e.cfg.Groth16IsProduction {
+			return nil, ErrMainnetDevGroth16VK
+		}
 		pk, vk, err = loadCeremonyGroth16Keys(e.cfg.Groth16PKPath, e.cfg.Groth16VKPath)
 		if err != nil {
 			return nil, err

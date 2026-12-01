@@ -26,8 +26,6 @@ type backgroundDaemonOpts struct {
 	Listen        string
 	DataDir       string
 	WithHub       bool
-	HubRole       string
-	FeePreset     string
 	Quiet         bool
 }
 
@@ -53,12 +51,6 @@ func buildServeArgs(opts backgroundDaemonOpts) []string {
 	}
 	if opts.WithHub {
 		args = append(args, "--hub")
-	}
-	if strings.TrimSpace(opts.HubRole) != "" {
-		args = append(args, "--hub-role", strings.TrimSpace(opts.HubRole))
-	}
-	if strings.TrimSpace(opts.FeePreset) != "" {
-		args = append(args, "--fee-preset", strings.TrimSpace(opts.FeePreset))
 	}
 	return args
 }
@@ -177,9 +169,7 @@ func parseUpFlags(args []string) upFlags {
 	walletWireURL := fs.String("wallet-wire-url", os.Getenv("NEKTAR_WALLET_WIRE_URL"), "BSV Desktop / BRC-100 wire URL (default http://127.0.0.1:3321)")
 	listenAddr := fs.String("listen", "", "HTTP listen address override (default 127.0.0.1:18420)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
-	withHub := fs.Bool("hub", false, "Also mount embedded Overlay Hub at /hub/")
-	hubRole := fs.String("hub-role", "", "Embedded Hub role (leaf|spine)")
-	feePreset := fs.String("fee-preset", "", "Embedded Hub fee preset (free|lightbsv_egress|hybrid)")
+	withHub := fs.Bool("hub", false, "Also start bare-origin LightBSV Overlay Hub on :18421 (Unix/Linux)")
 	dockTarget := fs.String("dock", "auto", "Clients to dock (auto or comma-separated IDs: claude,codex,hermes,openclaw,antigravity,openai,cursor,vscode)")
 	noDock := fs.Bool("no-dock", false, "Skip auto-docking AI clients")
 	noOpen := fs.Bool("no-open", false, "Do not auto-open the Dashboard in your browser")
@@ -198,8 +188,6 @@ func parseUpFlags(args []string) upFlags {
 			Listen:        *listenAddr,
 			DataDir:       *dataDir,
 			WithHub:       *withHub,
-			HubRole:       *hubRole,
-			FeePreset:     *feePreset,
 			Quiet:         *asJSON,
 		},
 		dockTarget: *dockTarget,

@@ -162,22 +162,13 @@ func (a *App) collectColdStartDomains(bars ColdStartBars) (domains []DomainDensi
 }
 
 func (a *App) mergeHubDomainDensity(ensureDom func(string) *DomainDensityHealth) {
-	if a.cfg.Hub == nil || a.cfg.Hub.Store() == nil {
+	if a.cfg.Hub == nil || a.cfg.Hub.MarketLookup() == nil {
 		return
 	}
-	if stats, err := a.cfg.Hub.Store().DomainDensityStats(); err == nil { //nolint:contextcheck // hub.Store has no context parameter
-		for _, st := range stats {
-			if row := ensureDom(st.Domain); row != nil {
-				row.Wants += int(st.Wants)
-				row.Offers += int(st.Offers)
-			}
-		}
-	}
-	if bounties, err := a.cfg.Hub.Store().ListBounties(false); err == nil { //nolint:contextcheck // hub.Store has no context parameter
-		for _, b := range bounties {
-			if row := ensureDom(b.Domain); row != nil {
-				row.BountiesFilled += b.Filled
-			}
+	for _, st := range a.cfg.Hub.MarketLookup().DomainDensityStats() {
+		if row := ensureDom(st.Domain); row != nil {
+			row.Wants += int(st.Wants)
+			row.Offers += int(st.Offers)
 		}
 	}
 }

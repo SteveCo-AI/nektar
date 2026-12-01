@@ -132,10 +132,11 @@ func (b *Broker) scrubShardBeforeArmSell(ctx context.Context, shard string) (has
 		return false, false, nil
 	}
 	frags, rErr := b.mem.Recall(ctx, memory.RecallInput{
-		Shard:        shard,
-		Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
-		Action:       "disclose",
-		DisallowBorg: true,
+		Shard:                shard,
+		Principal:            policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
+		Action:               "disclose",
+		DisallowBorg:         true,
+		AllowUnanchoredDraft: true,
 	})
 	if rErr != nil {
 		frags = nil
@@ -205,10 +206,11 @@ func (b *Broker) evaluateArmSellReadiness(ctx context.Context, listing store.Sel
 
 func (b *Broker) shardHasUsableAnchor(ctx context.Context, shard string, priceSats, zcMax uint64) bool {
 	frags, rErr := b.mem.Recall(ctx, memory.RecallInput{
-		Shard:        shard,
-		Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
-		Action:       "disclose",
-		DisallowBorg: true,
+		Shard:                shard,
+		Principal:            policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
+		Action:               "disclose",
+		DisallowBorg:         true,
+		AllowUnanchoredDraft: true,
 	})
 	if rErr != nil {
 		return false
@@ -423,18 +425,6 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 	var hubFees *bstack.HubFeeAdvert
 	if b.cfg.Hub != nil {
 		isHub = true
-		fs := b.cfg.Hub.FeeSchedule()
-		hubRole = string(fs.Role)
-		hubPayKey = b.cfg.Hub.PayeeIdentityKey()
-		hubFees = fs.AdvertSummary()
-		if pubURL != "" {
-			base := strings.TrimRight(pubURL, "/")
-			if strings.HasSuffix(base, "/hub") {
-				hubTermsURL = base + "/v1/terms"
-			} else {
-				hubTermsURL = base + "/hub/v1/terms"
-			}
-		}
 	}
 
 	return b.disc.PublishAnnounce(ctx, bstack.AnnounceAd{
@@ -460,11 +450,12 @@ func (b *Broker) summarizeListingNMU(ctx context.Context, l store.SellListing, h
 		return "", 1, 0, ""
 	}
 	recalled, err := b.mem.Recall(ctx, memory.RecallInput{
-		Shard:        l.Shard,
-		Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
-		Action:       "disclose",
-		DisallowBorg: true,
-		VerifySPV:    false,
+		Shard:                l.Shard,
+		Principal:            policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
+		Action:               "disclose",
+		DisallowBorg:         true,
+		VerifySPV:            false,
+		AllowUnanchoredDraft: true,
 	})
 	if err != nil {
 		return "", 1, 0, ""

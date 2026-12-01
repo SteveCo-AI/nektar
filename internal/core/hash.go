@@ -23,8 +23,16 @@ var (
 	TagRPrime             = []byte("nektar:rprime:v1")
 	TagBatchMeta          = []byte("nektar:batch-meta:v1")
 	TagBatchMetaV2        = []byte("nektar:batch-meta:v2")
+	TagBatchMetaV3        = []byte("nektar:batch-meta:v3")
 	TagStateQ             = []byte("nektar:state-q:v1")
 	TagTransitionV1       = []byte("nektar:transition:v1")
+	TagAutomatonDelta     = []byte("nektar:automaton:delta:v1")
+	TagAutomatonFinal     = []byte("nektar:automaton:final:v1")
+	TagAutomatonEvent     = []byte("nektar:automaton:event:v1")
+	TagRevocationSMTLeaf  = []byte("nektar:smt:leaf:v1")
+	TagRevocationSMTNode  = []byte("nektar:smt:node:v1")
+	TagRotationCertV1     = []byte("nektar:rotcert:v1")
+	TagAuditBundleV1      = []byte("nektar:audit-bundle:v1")
 	TagMMRNode            = []byte("nektar:mmr:node:v1")
 	TagMMRBag             = []byte("nektar:mmr:bag:v1")
 	TagTripleV1           = []byte("nektar:triple:v1")
@@ -156,6 +164,23 @@ func ComputeBatchMetaHashV2WithStepQ(treeHash, policyHash, ontologyHash, zkRoot,
 		return DSHA256(Concat(TagBatchMetaV2, pad32(treeHash), pad32(policyHash), pad32(ontologyHash), pad32(zkRoot), headStepStateQ))
 	}
 	return DSHA256(Concat(TagBatchMetaV2, pad32(treeHash), pad32(policyHash), pad32(ontologyHash), pad32(zkRoot)))
+}
+
+// ComputeBatchMetaHashV3 extends ComputeBatchMetaHashV2WithStepQ with the 32-byte §19 Sparse Merkle Tree
+// revocation registry root when non-zero; falls back cleanly to V2 when revocationSMTRoot is empty/zero.
+func ComputeBatchMetaHashV3(treeHash, policyHash, ontologyHash, zkRoot, headStepStateQ, revocationSMTRoot []byte) []byte {
+	if len(revocationSMTRoot) == 32 && !EqualBytes(revocationSMTRoot, Zero32Bytes()) {
+		return DSHA256(Concat(
+			TagBatchMetaV3,
+			pad32(treeHash),
+			pad32(policyHash),
+			pad32(ontologyHash),
+			pad32(zkRoot),
+			pad32(headStepStateQ),
+			revocationSMTRoot,
+		))
+	}
+	return ComputeBatchMetaHashV2WithStepQ(treeHash, policyHash, ontologyHash, zkRoot, headStepStateQ)
 }
 
 // ChainStateQ computes the consensus-enforced NektarAnchor Merkle Automaton state hash:

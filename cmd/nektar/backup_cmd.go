@@ -239,6 +239,11 @@ func cmdBackupRestore(args []string) error {
 			continue
 		}
 		dst := filepath.Join(targetDir, filepath.FromSlash(rel))
+		if strings.HasPrefix(rel, "hub_modules/") && strings.HasSuffix(rel, "/payments.jsonl") {
+			if liveInfo, lErr := os.Stat(dst); lErr == nil && !liveInfo.IsDir() && liveInfo.Size() >= st.Size() {
+				continue
+			}
+		}
 		if err := moveRestoredFileAtomic(src, dst, strings.HasSuffix(rel, ".sqlite")); err != nil {
 			return err
 		}

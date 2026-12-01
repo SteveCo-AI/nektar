@@ -164,6 +164,26 @@ type bboxSendInput struct {
 	BodyRaw      []byte
 }
 
+func (b *Broker) resolveSendBboxOffice(ctx context.Context, office string, hosts []string) string {
+	cand := bstack.NormalizeBboxOffice(office)
+	if b.disc == nil {
+		return cand
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	carried := b.disc.CarriedTopicsWithPrefix(tCtx, hosts, "tm_bbox_")
+	cancel()
+	if len(carried) == 0 {
+		return cand
+	}
+	wantTopic := "tm_bbox_" + cand
+	for _, tp := range carried {
+		if tp == wantTopic {
+			return cand
+		}
+	}
+	return bstack.NormalizeBboxOffice(strings.TrimPrefix(carried[0], "tm_bbox_"))
+}
+
 // sendBboxCarrierMessage seals a counterparty settlement payload into a genuine Lightweb
 // BRC-169 + BRC-78 boxrec.Envelope, wraps it in an unmineable bcommon/carrier PushDrop transaction
 // (boxrec.Params()), and publishes it to tm_bbox_<office> via RFC-004 SubmitTopicBEEF (Free at the Edge: 0 sats).
@@ -171,7 +191,7 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	if b.disc == nil || b.engine == nil || b.engine.signer == nil {
 		return errors.New("market: broker signer or discovery unavailable for bbox send")
 	}
-	normOffice := bstack.NormalizeBboxOffice(in.Office)
+	normOffice := b.resolveSendBboxOffice(ctx, in.Office, in.Hosts)
 	normBox := bstack.NormalizeBboxBox(in.Kind)
 	topic, err := boxrec.Topic(normOffice)
 	if err != nil {

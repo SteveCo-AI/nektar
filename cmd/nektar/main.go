@@ -36,7 +36,7 @@ var cliCommands = map[string]func([]string) error{
 	"serve":         cmdServe,
 	"mcp":           cmdMCP,
 	"hub":           cmdHub,
-	"earn":          cmdEarn,
+	"payee":         cmdPayee,
 	"memories":      cmdMemories,
 	"ls":            cmdMemories,
 	"switch":        cmdSwitch,
@@ -62,7 +62,6 @@ var cliCommands = map[string]func([]string) error{
 	"watch":         cmdWatch,
 	"unwatch":       cmdUnwatch,
 	"skill":         cmdSkill,
-	"attest-url":    cmdAttestURL,
 	"ontology":      cmdOntology,
 	"recall":        cmdRecall,
 	"anchor":        cmdAnchor,
@@ -157,14 +156,13 @@ Recall, Ingestion & Capsule Market:
   nektar sell           Publish & sell a scrubbed Capsule (-memory, -text, -file, -price, -export)
   nektar want           Low-level market buy query (-domains, -question, -max, -zk, -zk-onchain)
   nektar ticker         Show standardized NMU-1 Commodity Ticker (sats/triple by ontology and grade)
-  nektar earn           Inspect open Hub bounties & earn sats from anchored Memories
+  nektar payee          Manage LightBSV termsroute payee keys & batch-settle payments.jsonl
   nektar skill          Inspect & execute sandboxed Active .nkt WebAssembly skills (list | run)
-  nektar attest-url     Commit zkTLS origin-witnessed HTTPS excerpts with BN254 PLONK proofs
   nektar zk             Pure-Go gnark BN254 ZK tools (status | init | prove | verify | export-vk | ceremony)
 
 Hub & Node Operations:
-  nektar hub            Deploy/manage a public Hub (up [--auto-ip|--domain|--tunnel|--native] | status | logs | down | run)
-  nektar peers          Discover verified peers, bfinger handles, CHIRP capsules & Hub bounties
+  nektar hub            Deploy/manage a LightBSV Overlay Host (up [--domain|--auto-ip|--tunnel|--native] | status | logs | down | run)
+  nektar peers          Discover verified peers, bfinger handles, and LightBSV Overlay Hosts
   nektar domain-docs    Print LightBSV custom-domain bdns TXT + BRC-169 handle resolver setup instructions
   nektar policy         Manage operator trading policies (approve --preset buyer|seller|both | list | revoke)
   nektar mcp            Stdio MCP bridge (auto-connects & auto-starts shared daemon; zero lock contention)

@@ -173,16 +173,19 @@ func (s *Service) computeAnchorBatchMetaV2(shard string, zkRoot, prevStateQ, mmr
 			stepQBytes = b
 		}
 	}
-	metaHash := core.ComputeBatchMetaHashV2WithStepQ(treeHashBytes, policyHashBytes, ontologyHashBytes, zkRoot, stepQBytes)
+	smtRootHex := s.RevocationSMTRoot()
+	smtRootBytes := decodeHex32(smtRootHex)
+	metaHash := core.ComputeBatchMetaHashV3(treeHashBytes, policyHashBytes, ontologyHashBytes, zkRoot, stepQBytes, smtRootBytes)
 	metaJSON, _ := json.Marshal(store.BatchAnchorZKMeta{
-		Version:        2,
-		TreeHash:       treeHex,
-		PolicyHash:     policyHex,
-		OntologyHash:   ontologyHex,
-		HeadStepStateQ: stepQHex,
-		ZKRoot:         core.ToHex(zkRoot),
-		PrevStateQ:     core.ToHex(prevStateQ),
-		MmrRoot:        core.ToHex(mmrRoot),
+		Version:           3,
+		TreeHash:          treeHex,
+		PolicyHash:        policyHex,
+		OntologyHash:      ontologyHex,
+		HeadStepStateQ:    stepQHex,
+		ZKRoot:            core.ToHex(zkRoot),
+		RevocationSMTRoot: smtRootHex,
+		PrevStateQ:        core.ToHex(prevStateQ),
+		MmrRoot:           core.ToHex(mmrRoot),
 	})
 	return metaHash, metaJSON
 }

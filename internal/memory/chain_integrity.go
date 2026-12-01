@@ -116,8 +116,9 @@ func verifyShardFragments(frags []store.FragmentRecord, rep *ShardChainReport) b
 		}
 		prevChain = f.ChainHash
 
-		// Verify local plaintext/ciphertext unified L1-bound leaf commitment on non-forgotten rows.
-		if !f.Forgotten {
+		// Verify local plaintext/ciphertext unified L1-bound leaf commitment on non-forgotten rows
+		// AND on retracted anchored encrypted rows whose Ciphertext is preserved under §11.
+		if !f.Forgotten || (f.BatchN >= 0 && len(f.Ciphertext) > 0) {
 			if reason, ok := verifyFragmentLeafCommitment(f); !ok {
 				rep.OK = false
 				rep.BrokenSeq = f.Seq
@@ -168,6 +169,7 @@ func verifyShardTransitions(transitions []store.TransitionRow, rep *ShardChainRe
 
 type anchorChainCursor struct {
 	prevRp          []byte
+	prevStateQ      []byte
 	mmr             *core.MMR
 	prevAnchorTx    *transaction.Transaction
 	genesisShard    string
@@ -220,6 +222,16 @@ func verifySingleAnchor(i int, a store.BatchAnchor, cur *anchorChainCursor, rep 
 	if a.StateHash != "" && !strings.EqualFold(core.ToHex(st.StateHash), a.StateHash) {
 		return failAnchor(fmt.Sprintf("anchor n=%d on-chain StateHash Q_n mismatches persisted anchor", a.N))
 	}
+	if len(a.BatchMetaJSON) > 0 {
+		metaHash, ok := store.RecomputeBatchMetaHash(a.BatchMetaJSON)
+		if !ok {
+			return failAnchor(fmt.Sprintf("anchor n=%d malformed BatchMetaJSON", a.N))
+		}
+		wantQ := core.ChainStateQ(cur.prevStateQ, rBytes, metaHash, wantMmr)
+		if !core.EqualBytes(st.StateHash, wantQ) {
+			return failAnchor(fmt.Sprintf("anchor n=%d StateHash Q_n recomputation mismatch", a.N))
+		}
+	}
 	if cur.genesisShard == "" {
 		cur.genesisShard = st.Shard
 		cur.genesisOwnerPub = st.OwnerPub
@@ -233,6 +245,7 @@ func verifySingleAnchor(i int, a store.BatchAnchor, cur *anchorChainCursor, rep 
 	}
 	cur.prevAnchorTx = curTx
 	cur.prevRp = rpBytes
+	cur.prevStateQ = append([]byte(nil), st.StateHash...)
 	rep.HeadMmrRoot = core.ToHex(wantMmr)
 	if len(st.StateHash) == 32 {
 		rep.HeadStateQ = core.ToHex(st.StateHash)
@@ -277,8 +290,9 @@ func (s *Service) VerifyShardChainAuthorized(shard string, principal policy.Prin
 	rep.AnchorCount = len(anchors)
 	mmr, _ := core.NewMMR(nil)
 	cur := &anchorChainCursor{
-		prevRp: core.Zero32Bytes(),
-		mmr:    mmr,
+		prevRp:     core.Zero32Bytes(),
+		prevStateQ: core.Zero32Bytes(),
+		mmr:        mmr,
 	}
 	for i, a := range anchors {
 		if !verifySingleAnchor(i, a, cur, rep) {

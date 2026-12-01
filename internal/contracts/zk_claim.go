@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sighash "github.com/bsv-blockchain/go-sdk/transaction/sighash"
+	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	groth16bn254 "github.com/consensys/gnark/backend/groth16/bn254"
 	"github.com/icellan/runar/packages/runar-go/bn254witness"
 
@@ -219,9 +220,10 @@ type NektarGrothClaimParams struct {
 
 // Validate checks NektarGrothClaim constructor invariants fail-closed.
 func (p NektarGrothClaimParams) Validate() error {
+	mod := fr.Modulus()
 	for i, v := range []*big.Int{p.StatementHash, p.HWrappedLo, p.HWrappedHi, p.ZKRoot, p.BatchSize} {
-		if v == nil || v.Sign() < 0 {
-			return fmt.Errorf("contracts: NektarGrothClaim public input[%d] must be non-negative *big.Int", i)
+		if v == nil || v.Sign() < 0 || v.Cmp(mod) >= 0 {
+			return fmt.Errorf("contracts: NektarGrothClaim public input[%d] must be canonical BN254 Fr scalar in [0, r)", i)
 		}
 	}
 	if len(p.ReceiptHash) != 32 || len(p.JournalRoot) != 32 || len(p.QueryID) > 75 {

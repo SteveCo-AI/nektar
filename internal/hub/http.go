@@ -1,0 +1,591 @@
+//go:build !windows
+
+package hub
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/overlay"
+	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	bmodule "github.com/lightwebinc/bcommon/module"
+	bdnsmod "github.com/lightwebinc/bdns/module"
+	"github.com/lightwebinc/bweb/siterec"
+	oestore "github.com/lightwebinc/overlay-engine/pkg/store"
+)
+
+const maxSubmitTopics = 15
+
+// Handler returns the pure bare-origin LightBSV overlay-engine HTTP surface:
+//   - POST /submit, POST /lookup
+//   - GET /listTopicManagers, GET /listLookupServiceProviders (with ETag / 304)
+//   - POST /requestSyncResponse, POST /requestForeignGASPNode (BRC-88 GASP)
+//   - GET /healthz, GET /readyz, GET /metrics
+//   - Loopback-only /admin/topics, /admin/gc, /admin/checkpoint, /admin/stats
+//   - Bare-domain /manifest.json (BRC-180) + /.well-known/metanet-handles/resolve (BRC-169)
+func (n *Node) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", n.handleHealthz)
+	mux.HandleFunc("GET /readyz", n.handleReadyz)
+	mux.HandleFunc("GET /metrics", n.handleMetrics)
+
+	mux.HandleFunc("GET /manifest.json", n.handleManifestJSON)
+	mux.HandleFunc("GET /.well-known/metanet-handles/resolve", n.handleWellKnownResolve)
+
+	mux.HandleFunc("GET /listTopicManagers", n.handleListTopicManagers)
+	mux.HandleFunc("GET /listLookupServiceProviders", n.handleListLookupServiceProviders)
+	mux.HandleFunc("POST /submit", n.handleSubmit)
+	mux.HandleFunc("POST /lookup", n.handleLookup)
+
+	mux.HandleFunc("POST /requestSyncResponse", n.handleRequestSyncResponse)
+	mux.HandleFunc("POST /requestForeignGASPNode", n.handleRequestForeignGASPNode)
+
+	mux.HandleFunc("GET /admin/topics", n.handleAdminTopicsGet)
+	mux.HandleFunc("POST /admin/topics", n.handleAdminTopics)
+	mux.HandleFunc("DELETE /admin/topics/{id}", n.handleAdminTopicsDelete)
+	mux.HandleFunc("POST /admin/gc", n.handleAdminGC)
+	mux.HandleFunc("POST /admin/checkpoint", n.handleAdminCheckpoint)
+	mux.HandleFunc("GET /admin/stats", n.handleAdminStats)
+
+	if n.headerHandler != nil {
+		mux.Handle("GET /v1/tip", n.headerHandler)
+		mux.Handle("GET /v1/root/{height}", n.headerHandler)
+		mux.Handle("GET /v1/header/{hash}", n.headerHandler)
+	}
+	return mux
+}
+
+func (n *Node) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "network": n.net})
+}
+
+func (n *Node) handleReadyz(w http.ResponseWriter, _ *http.Request) {
+	if !n.Ready() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "starting"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":  "ready",
+		"network": n.net,
+		"topics":  len(n.Topics()),
+		"lookups": len(n.Lookups()),
+	})
+}
+
+func (n *Node) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	var b strings.Builder
+	fmt.Fprintf(&b, "overlay_go_ready %d\n", boolToInt(n.Ready()))
+	fmt.Fprintf(&b, "overlay_go_poison_skipped_total %d\n", n.PoisonFramesSkipped())
+	if n.host != nil {
+		n.host.metricsMu.Lock()
+		keys := make([]string, 0, len(n.host.counters))
+		for k := range n.host.counters {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "%s %g\n", k, n.host.counters[k])
+		}
+		gkeys := make([]string, 0, len(n.host.gauges))
+		for k := range n.host.gauges {
+			gkeys = append(gkeys, k)
+		}
+		sort.Strings(gkeys)
+		for _, k := range gkeys {
+			fmt.Fprintf(&b, "%s %g\n", k, n.host.gauges[k]())
+		}
+		n.host.metricsMu.Unlock()
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func formatOverlayMeta(name, defaultDesc string, md *overlay.MetaData) map[string]any {
+	meta := map[string]any{
+		"name":             name,
+		"shortDescription": defaultDesc,
+		"version":          "0.1.0",
+	}
+	if md == nil {
+		return meta
+	}
+	if md.Name != "" {
+		meta["name"] = md.Name
+	}
+	if md.Description != "" {
+		meta["shortDescription"] = md.Description
+	}
+	if md.Version != "" {
+		meta["version"] = md.Version
+	}
+	if md.Icon != "" {
+		meta["iconURL"] = md.Icon
+	}
+	if md.InfoUrl != "" {
+		meta["informationURL"] = md.InfoUrl
+	}
+	return meta
+}
+
+func writeJSONWithETag(w http.ResponseWriter, r *http.Request, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	w.Header().Set("ETag", etag)
+	if strings.TrimSpace(r.Header.Get("If-None-Match")) == etag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body)
+}
+
+func (n *Node) handleListTopicManagers(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	n.mu.Lock()
+	out := make(map[string]map[string]any, len(n.topics))
+	for name, tm := range n.topics {
+		out[name] = formatOverlayMeta(name, "LightBSV overlay topic manager", tm.GetMetaData())
+	}
+	for askerID, leaseMap := range n.adminTopicLeases {
+		for topic, exp := range leaseMap {
+			if now.After(exp) {
+				delete(leaseMap, topic)
+				continue
+			}
+			if _, exists := out[topic]; !exists {
+				out[topic] = formatOverlayMeta(topic, "Leased dynamic overlay topic", nil)
+			}
+		}
+		if len(leaseMap) == 0 {
+			delete(n.adminTopicLeases, askerID)
+		}
+	}
+	n.mu.Unlock()
+	writeJSONWithETag(w, r, out)
+}
+
+func (n *Node) handleListLookupServiceProviders(w http.ResponseWriter, r *http.Request) {
+	n.mu.RLock()
+	out := make(map[string]map[string]any, len(n.lookups))
+	for name, ls := range n.lookups {
+		out[name] = formatOverlayMeta(name, "LightBSV overlay lookup service", ls.GetMetaData())
+	}
+	n.mu.RUnlock()
+	writeJSONWithETag(w, r, out)
+}
+
+func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
+	if !n.Ready() {
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "overlay host starting"})
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	var topics []string
+	if hdr := strings.TrimSpace(r.Header.Get("X-Topics")); hdr != "" {
+		if err := json.Unmarshal([]byte(hdr), &topics); err != nil {
+			for t := range strings.SplitSeq(hdr, ",") {
+				if t = strings.TrimSpace(t); t != "" {
+					topics = append(topics, t)
+				}
+			}
+		}
+	}
+	if len(topics) == 0 || len(topics) > maxSubmitTopics {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "X-Topics header with 1..15 topics is required"})
+		return
+	}
+	steak, err := n.Submit(r.Context(), raw, topics)
+	if err != nil {
+		code := http.StatusBadRequest
+		switch {
+		case errors.Is(err, ErrRateLimited):
+			code = http.StatusTooManyRequests
+		case errors.Is(err, ErrHubTransient):
+			code = http.StatusServiceUnavailable
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-BSV-Engine-Format")), "steak") {
+		writeJSON(w, http.StatusOK, map[string]overlay.Steak{"STEAK": steak})
+		return
+	}
+	writeJSON(w, http.StatusOK, steak)
+}
+
+func (n *Node) handleLookup(w http.ResponseWriter, r *http.Request) {
+	if !n.Ready() {
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "overlay host starting"})
+		return
+	}
+	var q lookup.LookupQuestion
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&q); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	ans, err := n.Lookup(r.Context(), &q)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeLookupAnswerJSON(w, ans)
+}
+
+type hydratedOutputWire struct {
+	Beef        []byte `json:"beef"`
+	OutputIndex uint32 `json:"outputIndex"`
+	Context     []byte `json:"context,omitempty"`
+}
+
+func writeLookupAnswerJSON(w http.ResponseWriter, ans *lookup.LookupAnswer) {
+	if ans == nil {
+		writeJSON(w, http.StatusOK, &lookup.LookupAnswer{Type: lookup.AnswerTypeOutputList})
+		return
+	}
+	if ans.Type == lookup.AnswerTypeOutputList {
+		if hydrated, ok := ans.Result.([]bmodule.HydratedOutput); ok {
+			outs := make([]hydratedOutputWire, len(hydrated))
+			for i, h := range hydrated {
+				outs[i] = hydratedOutputWire{
+					Beef:        h.Beef,
+					OutputIndex: h.OutputIndex,
+					Context:     h.Context,
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"type":    lookup.AnswerTypeOutputList,
+				"outputs": outs,
+			})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, ans)
+}
+
+func (n *Node) handleAdminTopicsGet(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics is loopback-only"})
+		return
+	}
+	now := time.Now()
+	n.mu.Lock()
+	leases := make(map[string][]string, len(n.adminTopicLeases))
+	for askerID, m := range n.adminTopicLeases {
+		for t, exp := range m {
+			if now.After(exp) {
+				delete(m, t)
+				continue
+			}
+			leases[askerID] = append(leases[askerID], t)
+		}
+		if len(m) == 0 {
+			delete(n.adminTopicLeases, askerID)
+		}
+	}
+	n.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"topics": n.Topics(),
+		"leases": leases,
+	})
+}
+
+func (n *Node) handleAdminTopicsDelete(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics is loopback-only"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	n.mu.Lock()
+	delete(n.adminTopicLeases, id)
+	n.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+}
+
+func (n *Node) handleAdminTopics(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics is loopback-only"})
+		return
+	}
+	var req struct {
+		ID         string              `json:"id"`
+		TTLSeconds int64               `json:"ttl_seconds"`
+		Settings   map[string][]string `json:"settings"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	if req.ID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id is required"})
+		return
+	}
+	ttl := time.Duration(req.TTLSeconds) * time.Second
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	if ttl > 7*24*time.Hour {
+		ttl = 7 * 24 * time.Hour
+	}
+	exp := time.Now().Add(ttl)
+
+	var requested, mounted []string
+	seen := map[string]bool{}
+	seenMounted := map[string]bool{}
+	addMounted := func(tp string) {
+		if tp != "" && !seenMounted[tp] {
+			seenMounted[tp] = true
+			mounted = append(mounted, tp)
+		}
+	}
+
+	for key, list := range req.Settings {
+		upperKey := strings.ToUpper(strings.TrimSpace(key))
+		for _, item := range list {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			switch upperKey {
+			case "BDNS_ZONES":
+				z, ok := bdnsmod.ParseZone(strings.ToLower(item))
+				if !ok {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "BDNS_ZONES item must be 64 lower-case hex digits"})
+					return
+				}
+				tp, err := n.RegisterBdnsZone(r.Context(), z)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+				requested = append(requested, tp)
+				addMounted(tp)
+			case "BWEB_SITES":
+				s, ok := siterec.ParseSiteID(strings.ToLower(item))
+				if !ok {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "BWEB_SITES item must be 64 lower-case hex digits"})
+					return
+				}
+				tp, err := n.RegisterBwebSite(r.Context(), s)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+				requested = append(requested, tp)
+				addMounted(tp)
+			default:
+				if !seen[item] {
+					seen[item] = true
+					requested = append(requested, item)
+				}
+				if _, ok := n.resolveTopicManager(item); ok {
+					addMounted(item)
+				}
+			}
+		}
+	}
+
+	n.mu.Lock()
+	if len(mounted) == 0 {
+		delete(n.adminTopicLeases, req.ID)
+	} else {
+		lease := make(map[string]time.Time, len(mounted))
+		for _, t := range mounted {
+			lease[t] = exp
+		}
+		n.adminTopicLeases[req.ID] = lease
+	}
+	n.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"id":        req.ID,
+		"topics":    requested,
+		"mounted":   mounted,
+		"expiresAt": exp.UTC().Format(time.RFC3339),
+	})
+}
+
+func (n *Node) handleAdminGC(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/gc is loopback-only"})
+		return
+	}
+	res, ok, err := n.oeStore.TryGC(r.Context(), oestore.GCOptions{
+		DryRun:  r.URL.Query().Get("dry_run") == "1",
+		Rowless: r.URL.Query().Get("rowless") == "1",
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "result": res})
+}
+
+func (n *Node) handleAdminCheckpoint(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/checkpoint is loopback-only"})
+		return
+	}
+	var req struct {
+		Dir   string `json:"dir"`
+		Blobs bool   `json:"blobs"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil || strings.TrimSpace(req.Dir) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "dir is required"})
+		return
+	}
+	if err := n.Checkpoint(r.Context(), strings.TrimSpace(req.Dir), req.Blobs); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dir": req.Dir})
+}
+
+func (n *Node) handleAdminStats(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/stats is loopback-only"})
+		return
+	}
+	st, err := n.oeStore.Stats(r.Context(), r.URL.Query().Get("files") == "1")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (n *Node) handleWellKnownResolve(w http.ResponseWriter, r *http.Request) {
+	n.mu.RLock()
+	fn := n.handleResolver
+	n.mu.RUnlock()
+	if fn != nil {
+		fn(w, r)
+		return
+	}
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "handle resolver not configured on this host"})
+}
+
+func isLoopbackHostHeader(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return strings.HasPrefix(h, "127.0.0.1") || strings.HasPrefix(h, "localhost") || strings.HasPrefix(h, "[::1]")
+}
+
+// ManifestObject builds a strict BRC-180 + BRC-169 manifest document where every entry in
+// metanet.overlays is strictly a bare origin (zero subpath prefixes).
+func (n *Node) ManifestObject(domainOrigin, overlayOrigin string) map[string]any {
+	domainOrigin = strings.TrimRight(strings.TrimSpace(domainOrigin), "/")
+	overlayOrigin = strings.TrimRight(strings.TrimSpace(overlayOrigin), "/")
+	if overlayOrigin == "" {
+		overlayOrigin = domainOrigin
+	}
+
+	n.mu.RLock()
+	overlays := make(map[string]string, len(n.topics)+len(n.lookups))
+	for name := range n.topics {
+		overlays[name] = overlayOrigin
+	}
+	for name := range n.lookups {
+		overlays[name] = overlayOrigin
+	}
+	hasFinger := n.lookups["ls_finger"] != nil
+	hasResolver := n.handleResolver != nil
+	bboxOffice := n.defaultBboxOffice
+	bstoreBucket := n.defaultBstoreBucket
+	borgHall := n.defaultBorgHall
+	bsecretCrypt := n.defaultBsecretCrypt
+	n.mu.RUnlock()
+
+	metanet := map[string]any{
+		"overlays": overlays,
+	}
+	if hasFinger || hasResolver || bboxOffice != "" {
+		handles := map[string]any{
+			"version": "1.0",
+			"resolve": domainOrigin + "/.well-known/metanet-handles/resolve",
+		}
+		if bboxOffice != "" {
+			handles["messagebox"] = bboxOffice
+		}
+		metanet["handles"] = handles
+	}
+	if bstoreBucket != "" {
+		metanet["bstore"] = map[string]any{"defaultBucket": bstoreBucket}
+	}
+	if borgHall != "" {
+		metanet["borg"] = map[string]any{"defaultHall": borgHall}
+	}
+	if bsecretCrypt != "" {
+		metanet["bsecret"] = map[string]any{"defaultCrypt": bsecretCrypt}
+	}
+	return map[string]any{"metanet": metanet}
+}
+
+func (n *Node) handleManifestJSON(w http.ResponseWriter, r *http.Request) {
+	scheme := "https"
+	if r.TLS == nil && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "http"
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	bareOrigin := scheme + "://" + host
+	doc := n.ManifestObject(bareOrigin, bareOrigin)
+	metanet, _ := doc["metanet"].(map[string]any)
+	brc223 := map[string]any{}
+	if n.fabricSrv != nil {
+		udpAP := n.fabricSrv.UDPAddr()
+		if !udpAP.Addr().IsLoopback() || isLoopbackHostHeader(host) {
+			brc223["udpAddr"] = udpAP.String()
+		}
+	}
+	if n.lanRelay != nil {
+		downAP := n.lanRelay.DownUDPAddr()
+		if _, has := brc223["udpAddr"]; !has && (!downAP.Addr().IsLoopback() || isLoopbackHostHeader(host)) {
+			brc223["udpAddr"] = downAP.String()
+		}
+		if pubAP := n.lanRelay.PublishAddr(); pubAP.IsValid() {
+			if !pubAP.Addr().IsLoopback() || isLoopbackHostHeader(host) {
+				brc223["publishAddr"] = pubAP.String()
+			}
+		}
+	}
+	if len(brc223) > 0 && metanet != nil {
+		metanet["brc223"] = brc223
+	}
+	writeJSONWithETag(w, r, doc)
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}

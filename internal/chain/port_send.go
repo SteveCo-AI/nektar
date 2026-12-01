@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -57,9 +60,18 @@ func (p *Port) Send(ctx context.Context, args nwallet.SendArgs) (*nwallet.SendRe
 		if err != nil {
 			return nil, err
 		}
+		// Persist BRC-29 derivation nonces BEFORE remote wirewallet CreateAction so a crash or HTTP
+		// timeout after BSV Desktop broadcasts never strands the buyer's remittance derivation keys.
+		journalPath := p.persistClientPendingBRC29(strings.TrimSpace(args.ToIdentityKey), args.Satoshis, args.Description, preB64, sufB64, hex.EncodeToString(*lockScript))
 		res, sErr := p.clientCreateActionWithLabels(ctx, []*transaction.TransactionOutput{{Satoshis: args.Satoshis, LockingScript: lockScript}}, args.Description, append([]string{"brc29"}, args.Labels...), args.OverrideGuard)
 		if sErr != nil {
+			if journalPath != "" && !nwallet.IsUncertainBroadcastError(sErr) {
+				_ = os.Remove(journalPath)
+			}
 			return nil, sErr
+		}
+		if journalPath != "" {
+			_ = os.Remove(journalPath)
 		}
 		if res.Tx == nil {
 			return nil, fmt.Errorf("chain: client wallet returned unparseable BRC-29 BEEF for broadcast tx %s (outputIndex unknown)", res.TxID)
@@ -317,6 +329,46 @@ func (p *Port) SendToAddress(ctx context.Context, address string, sats uint64) (
 		return nil, "", err
 	}
 	return res.Tx, res.TxID, nil
+}
+
+func (p *Port) persistClientPendingBRC29(toIdentityKey string, sats uint64, desc, preB64, sufB64, lockScriptHex string) string {
+	if p == nil || p.clientTxDir == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(toIdentityKey + "|" + preB64 + "|" + sufB64))
+	recPath := filepath.Join(p.clientTxDir, "pending-brc29-"+hex.EncodeToString(sum[:8])+".json")
+	payload, err := json.Marshal(map[string]any{
+		"toIdentityKey":    toIdentityKey,
+		"satoshis":         sats,
+		"description":      desc,
+		"derivationPrefix": preB64,
+		"derivationSuffix": sufB64,
+		"lockingScriptHex": lockScriptHex,
+		"createdAt":        time.Now().Unix(),
+	})
+	if err != nil {
+		return ""
+	}
+	if err := os.MkdirAll(p.clientTxDir, 0o700); err != nil {
+		return ""
+	}
+	tmp := recPath + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return ""
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return ""
+	}
+	_ = f.Sync()
+	_ = f.Close()
+	if err := os.Rename(tmp, recPath); err != nil {
+		_ = os.Remove(tmp)
+		return ""
+	}
+	return recPath
 }
 
 func randomBRC29Nonce() (string, string) {

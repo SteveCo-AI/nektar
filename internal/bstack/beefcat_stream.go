@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
@@ -172,6 +173,22 @@ func (s *BeefcatSender) SendStream(ctx context.Context, r io.Reader, w io.Writer
 	}
 }
 
+const MaxBeefcatStreamPayloadBytes = 64 << 20 // 64 MiB defensive aggregate cap
+
+type limitedWriter struct {
+	w         io.Writer
+	remaining int64
+}
+
+func (lw *limitedWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > lw.remaining {
+		return 0, fmt.Errorf("beefcat recv: stream payload exceeds %d-byte limit", MaxBeefcatStreamPayloadBytes)
+	}
+	n, err := lw.w.Write(p)
+	lw.remaining -= int64(n)
+	return n, err
+}
+
 // ReceiveBeefcatStream verifies a `BEEFCAT\x01` stream against `headers` (and optional pinned sender identity keys)
 // via upstream `github.com/lightwebinc/beefcat/recv.Receive`, writing payload bytes to `w` only as each carrier passes SPV.
 func ReceiveBeefcatStream(
@@ -183,10 +200,11 @@ func ReceiveBeefcatStream(
 ) (recv.Summary, error) {
 	var trusted [][33]byte
 	for _, raw := range trustedPubHexes {
-		if raw == "" {
-			continue
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return recv.Summary{}, errors.New("beefcat recv: empty trusted pubkey entry")
 		}
-		_, pubBytes, err := core.ParseStrictCompressedPubKey(raw)
+		_, pubBytes, err := core.ParseStrictCompressedPubKey(trimmed)
 		if err != nil {
 			return recv.Summary{}, fmt.Errorf("beefcat recv: invalid trusted pubkey %q: %w", raw, err)
 		}
@@ -194,7 +212,8 @@ func ReceiveBeefcatStream(
 		copy(k[:], pubBytes)
 		trusted = append(trusted, k)
 	}
-	return recv.Receive(ctx, r, w, recv.Options{
+	lw := &limitedWriter{w: w, remaining: MaxBeefcatStreamPayloadBytes}
+	return recv.Receive(ctx, r, lw, recv.Options{
 		Headers: headers,
 		Trusted: trusted,
 	})

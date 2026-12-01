@@ -38,23 +38,14 @@ func ClassifyDeliveryTier(payloadBytes int) string {
 	return DeliveryTierBstore
 }
 
-// NormalizeBstoreBucket normalizes a bucket name into Lightweb's `<name>_<10letters>` grammar (`storerec.MinBucket`..`MaxBucket`).
+// NormalizeBstoreBucket normalizes a bucket name into Lightweb's BRC-87 `<name>_<10letters>` grammar (`storerec.CheckBucket`).
+// Already-compliant bucket identifiers are returned unchanged (avoiding double-suffixing).
 func NormalizeBstoreBucket(bucket string) string {
 	s := strings.ToLower(strings.TrimSpace(bucket))
-	if s == "" {
-		s = "nektar"
+	if s != "" && storerec.CheckBucket(s) == nil && CheckBRC87Topic(storerec.RecordsPrefix+s) == nil && CheckBRC87Topic(storerec.BlobPrefix+s) == nil {
+		return s
 	}
-	var b strings.Builder
-	for i := 0; i < len(s) && b.Len() < storerec.MaxName; i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
-			b.WriteByte(c)
-		}
-	}
-	prefix := strings.Trim(b.String(), "-")
-	if prefix == "" {
-		prefix = "nektar"
-	}
+	prefix := SanitizeBRC87Label(s, "nektar", storerec.MaxName)
 	return prefix + "_" + defaultBstoreSuffix10
 }
 

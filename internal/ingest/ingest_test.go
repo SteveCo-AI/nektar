@@ -193,6 +193,9 @@ func TestIngest_MixedVault_1To1GitTree_SectionChunks_DockedAIPass2_AndIncrementa
 		t.Fatalf("expected verbatim encrypted PDF preserved in Git tree (%dB), got %dB", len(rawPDF), len(rawPDFRead))
 	}
 	// Searchable AI-extracted Markdown MUST be recallable and declare claude-opus-4-6 provenance!
+	if _, err := mem.AnchorShard(ctx, "research-vault"); err != nil {
+		t.Fatalf("AnchorShard(research-vault): %v", err)
+	}
 	recalled, err := mem.Recall(ctx, memory.RecallInput{
 		Shard: "research-vault",
 		Query: "Theorem 4 Merkle Automaton",
@@ -227,6 +230,9 @@ func TestIngest_MixedVault_1To1GitTree_SectionChunks_DockedAIPass2_AndIncrementa
 	}
 	if res4.CommittedFiles != 1 || res4.SkippedUnchanged != 2 || res4.SupersededFragments < 2 {
 		t.Fatalf("expected 1 revised file, 2 skipped, >=2 superseded chunks, got %+v", res4)
+	}
+	if _, err := mem.AnchorShard(ctx, "research-vault"); err != nil {
+		t.Fatalf("AnchorShard(research-vault) Pass 4: %v", err)
 	}
 	revHits, err := mem.Recall(ctx, memory.RecallInput{Shard: "research-vault", Query: "v2-eddsa", Limit: 5})
 	if err != nil || len(revHits) == 0 {
@@ -348,6 +354,9 @@ func TestIngest_URLStaticHTMLAndJSShellDetection(t *testing.T) {
 	}
 	if resStatic.CommittedFiles != 1 || len(resStatic.PendingRichFiles) != 0 {
 		t.Fatalf("expected static HTML committed cleanly, got %+v", resStatic)
+	}
+	if _, err := mem.AnchorShard(ctx, "web-docs"); err != nil {
+		t.Fatalf("AnchorShard(web-docs): %v", err)
 	}
 	hits, err := mem.Recall(ctx, memory.RecallInput{Shard: "web-docs", Query: "busy_timeout 5000", Limit: 3})
 	if err != nil || len(hits) == 0 || strings.Contains(hits[0].Text, "window.analytics") {

@@ -280,9 +280,9 @@ type peerHubView struct {
 }
 
 func writePeersHubsSection(out *strings.Builder, hubs []peerHubView, hosts []string) {
-	out.WriteString("LIGHTBSV HUBS & DIRECTORY (opt-in via `nektar peers join <domain-or-url>`)\n")
+	out.WriteString("LIGHTBSV OVERLAY HOSTS & DIRECTORY (opt-in via `nektar peers join <domain-or-origin>`)\n")
 	if len(hubs) == 0 && len(hosts) == 0 {
-		out.WriteString("  (no Hubs configured — run `nektar hub up` or `nektar peers join https://nektar.run/hub`)\n")
+		out.WriteString("  (no Overlay Hosts configured — run `nektar hub up` or `nektar peers join https://overlay.nektar.run`)\n")
 		return
 	}
 	for _, h := range hubs {
@@ -293,16 +293,12 @@ func writePeersHubsSection(out *strings.Builder, hubs []peerHubView, hosts []str
 		case !h.Reachable:
 			state = "offline"
 		}
-		role := h.Role
-		if role == "" {
-			role = "leaf"
-		}
 		fee := h.FeePreset
 		if fee == "" {
 			fee = "free"
 		}
-		fmt.Fprintf(out, "  [%-10s] %-26s role=%-5s fees=%-7s rtt=%dms  (%s)\n",
-			state, h.Name, role, fee, h.LatencyMs, h.URL)
+		fmt.Fprintf(out, "  [%-10s] %-26s terms=%-7s rtt=%dms  (%s)\n",
+			state, h.Name, fee, h.LatencyMs, h.URL)
 	}
 }
 
@@ -321,12 +317,6 @@ func printPeersHuman(raw any) {
 			IsHub       bool     `json:"isHub"`
 			SellDomains []string `json:"sellDomains"`
 		} `json:"peers"`
-		Bounties []struct {
-			ID         string `json:"id"`
-			Domain     string `json:"domain"`
-			Question   string `json:"question"`
-			RewardSats uint64 `json:"rewardSats"`
-		} `json:"bounties"`
 	}
 	if json.Unmarshal(b, &doc) != nil {
 		_ = printJSON(raw)
@@ -348,14 +338,6 @@ func printPeersHuman(raw any) {
 				safeDoms = append(safeDoms, bstack.SanitizeTerminal(d))
 			}
 			fmt.Fprintf(&out, "  • %-28s sell=%v hub=%v\n", label, safeDoms, p.IsHub)
-		}
-	}
-	out.WriteString("\nOPEN SATOSHI BOUNTIES (`nektar earn`)\n")
-	if len(doc.Bounties) == 0 {
-		out.WriteString("  (no open Hub bounties right now)\n")
-	} else {
-		for _, bo := range doc.Bounties {
-			fmt.Fprintf(&out, "  • [%d sats] #%-11s %s (id=%s)\n", bo.RewardSats, bstack.SanitizeTerminal(bo.Domain), bstack.SanitizeTerminal(bo.Question), bstack.SanitizeTerminal(bo.ID))
 		}
 	}
 	fmt.Print(formatConsoleText(out.String()))

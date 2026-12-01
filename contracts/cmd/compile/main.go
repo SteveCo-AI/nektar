@@ -18,6 +18,7 @@ import (
 // for //go:embed in cmd/nektar (single canonical artifact directory).
 var productionContracts = []string{
 	"NektarAnchor",
+	"NektarAutomaton",
 	"NektarAgentVault",
 	"NektarCheckpointBond",
 	"DisclosureSale",

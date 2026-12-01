@@ -381,6 +381,9 @@ func TestCrossOntologyBridgeGroundingAndReviewGate(t *testing.T) {
 	}
 
 	// Ground a claim in TARGET ontology vocabulary ("employed_by") via committed Bridge Shard!
+	if _, err := svc.AnchorShard(ctx, "private-intel"); err != nil {
+		t.Fatalf("AnchorShard(private-intel): %v", err)
+	}
 	ga, err := svc.GroundedAnswer(ctx, GroundedAnswerInput{
 		Claims: []reasoning.Claim{{
 			Text:    "Alice is employed_by Acme.",

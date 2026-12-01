@@ -77,7 +77,7 @@ flowchart LR
   end
 
   subgraph Net["BSV & LightBSV Overlay Network"]
-    BSV["BSV L1 (9 Rúnar Covenants + Dual-Witness PoW)"]
+    BSV["BSV L1 (7 Rúnar Covenants + Dual-Witness PoW)"]
     HUB["LightBSV Hubs (BRC-223 + BRC-180 Manifest + NAT bbox)"]
   end
 
@@ -288,8 +288,8 @@ nektar check-mainnet  # Validate Mainnet confirmation, >=2 non-circular PoW head
 <summary><strong>Pure-Go Architecture, Covenants, Tooling &amp; Protocols</strong></summary>
 
 - **Zero-CGO Pure-Go Core (`go 1.27.4`):** Static cross-compiled binaries for `linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64`, and `windows/amd64`, plus multi-arch GHCR images (`linux/amd64,linux/arm64`).
-- **BSV & LightBSV Stack:** `bsv-blockchain/go-sdk`, `go-wallet-toolbox`, Nektar's embedded SQLite BRC-100 wallet engine (`internal/wallet`), `lightwebinc/bcommon` (`wirewallet`, `keyed` BRC-369 encryption, `chirp` BRC-167 storage, `headers` dual-witness PoW verification, `nkt1` CBOR wire), and Lightweb's native `bfinger`, `bbox`, `bdns`, `bstore`, and `go-overlay-services`.
-- **6 Embedded Rúnar Bitcoin Script Covenants (`contracts/src/*.runar.go`):** `NektarAnchor`, `DisclosureSale`, `NektarAgentVault`, `NektarCheckpointBond`, `NektarGrothClaim`, and `ClaimVerdict`.
+- **BSV & LightBSV Stack:** `bsv-blockchain/go-sdk`, Nektar's embedded pure-LightBSV SQLite BRC-100 wallet engine (`internal/wallet`, zero GORM / zero `go-wallet-toolbox`), `lightwebinc/bcommon` (`wirewallet`, `keyed` BRC-369 encryption, `chirp` BRC-167 storage, `headers` dual-witness PoW verification, `nkt1` CBOR wire), and Lightweb's native `bfinger`, `bbox`, `bdns`, `bstore`, and `overlay-engine`.
+- **7 Embedded Rúnar Bitcoin Script Covenants (`contracts/src/*.runar.go`):** `NektarAnchor`, `NektarAutomaton`, `DisclosureSale`, `NektarAgentVault`, `NektarCheckpointBond`, `NektarGrothClaim`, and `ClaimVerdict`.
 - **Policy, Reasoning & Formal Verification:** Native AWS Cedar (`cedar-go`), native Google Mangle stratified Datalog (`mangle-go`), bi-temporal AORG with a TLA+ model ([docs/formal/AORG.tla](docs/formal/AORG.tla)), and optional keyless local openweight LLM matcher (`internal/jev`).
 - **Unified Tools Across 4 Protocols:** Focused `agent`-profile default (`remember`, `recall`, `forget`, `groundedAnswer`, `verifyReceipt`, `buyCapsule`, `sellCapsule`, `importCapsule`, `peers`, `repo`, `ontology`, `lineage`, `want`, `watchKnowledge`, `sell`, `marketContract`, `deals`, `fund`, `doctor`) + `operator`-profile admin tools exposed identically via official `modelcontextprotocol/go-sdk`, REST `/v1/tools/{name}`, and A2A (`/.well-known/agent.json`, `/a2a`).
 - **Durable Execution:** Embedded pure-Go `cschleiden/go-workflows` SQLite WAL runtime (`workflows.sqlite` — zero external sidecars) driving `BuyerDealWorkflow`, `SellerDealWorkflow`, `StandingOrderWorkflow`, and `EscrowGuardianWorkflow`.
@@ -304,8 +304,8 @@ nektar check-mainnet  # Validate Mainnet confirmation, >=2 non-circular PoW head
 |---|---|
 | **Agent Manuals** | [Claude Code](docs/MANUAL-CLAUDE-CODE.md) &middot; [Codex CLI](docs/MANUAL-CODEX.md) &middot; [Hermes &amp; OpenClaw](docs/MANUAL-HERMES.md) &middot; [Docking &amp; Hubs](docs/DOCKING-AND-HUBS.md) &middot; [Adapters](docs/ADAPTERS.md) &middot; [Integration](docs/INTEGRATION.md) |
 | **Networks &amp; Operations** | [Join Testnet](docs/JOIN-TESTNET.md) &middot; [Join Mainnet](docs/JOIN-MAINNET.md) &middot; [Mainnet Canary](docs/MAINNET-CANARY.md) &middot; [Cold Start](docs/COLD-START.md) &middot; [Operations](docs/OPERATIONS.md) &middot; [Environment Vars](docs/ENVIRONMENT.md) |
-| **Architecture &amp; Proofs** | [Architecture](docs/ARCHITECTURE.md) &middot; [What Each Proof Proves](docs/PROOFS.md) &middot; [Benchmarks](BENCHMARKS.md) &middot; [TLA+ AORG Spec](docs/formal/AORG.tla) &middot; [Threat Model](docs/THREAT-MODEL.md) &middot; [Security](SECURITY.md) |
-| **Knowledge Market** | [Market Overview](docs/MARKET.md) &middot; [Market Wire (`nkt1`)](docs/MARKET-WIRE.md) &middot; [Money Path](docs/MONEY-PATH.md) &middot; [Developer Guide](docs/DEVELOPER.md) &middot; [Contributing](CONTRIBUTING.md) |
+| **Architecture &amp; Proofs** | [Architecture](docs/ARCHITECTURE.md) &middot; [Paper Compliance (`arXiv:2506.13246`)](docs/PAPER-COMPLIANCE.md) &middot; [What Each Proof Proves](docs/PROOFS.md) &middot; [Claims &amp; ZK](docs/CLAIMS.md) &middot; [Benchmarks](BENCHMARKS.md) &middot; [TLA+ AORG Spec](docs/formal/AORG.tla) &middot; [Threat Model](docs/THREAT-MODEL.md) &middot; [Security](SECURITY.md) |
+| **Knowledge Market** | [Market Overview](docs/MARKET.md) &middot; [Market Wire (`nkt1`)](docs/MARKET-WIRE.md) &middot; [Developer Guide](docs/DEVELOPER.md) &middot; [Contributing](CONTRIBUTING.md) |
 
 </details>
 

@@ -711,19 +711,24 @@ func (p *Policy) Snapshot() (kill bool, maxDeal, maxDay, zeroConf, spent uint64,
 }
 
 func (p *Policy) CanSpend(sellerPub string, sats uint64) error {
-	return p.CanSpendForDomains(sellerPub, nil, sats)
+	return p.canSpendInternal(sellerPub, nil, false, sats)
 }
 
 func (p *Policy) CanSpendForDomains(sellerPub string, domains []string, sats uint64) error {
+	return p.canSpendInternal(sellerPub, domains, true, sats)
+}
+
+func (p *Policy) canSpendInternal(sellerPub string, domains []string, enforceDomains bool, sats uint64) error {
 	if p == nil {
 		return ErrNilPolicy
 	}
 	if err := p.Refresh(); err != nil {
 		return err
 	}
+	normSeller := strings.ToLower(strings.TrimSpace(sellerPub))
 	p.mu.RLock()
 	kill := p.KillSwitch
-	blocked := p.BlockedSellers[sellerPub]
+	blocked := p.BlockedSellers[normSeller] || p.BlockedSellers[sellerPub]
 	maxDeal := p.MaxSatsPerDeal
 	maxDay := p.MaxSatsPerDay
 	spent := p.DailySpentSats
@@ -739,7 +744,7 @@ func (p *Policy) CanSpendForDomains(sellerPub string, domains []string, sats uin
 	if blocked {
 		return ErrSellerBlocked
 	}
-	if len(allowedCopy) > 0 && len(domains) > 0 && !allowedCopy["*"] {
+	if enforceDomains && len(allowedCopy) > 0 && !allowedCopy["*"] {
 		domOK := false
 		for _, d := range domains {
 			if allowedCopy[strings.ToLower(strings.TrimSpace(d))] {

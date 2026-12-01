@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -40,6 +41,9 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 		EnableBsecret: true,
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skipf("skipping Unix overlay-engine host backup test on Windows: %v", err)
+		}
 		t.Fatalf("hub.NewNode: %v", err)
 	}
 	_ = hNode.Close()

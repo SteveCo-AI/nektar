@@ -137,19 +137,20 @@ jobs:
         run: |
           go test -v ./internal/core -run 'TestWycheproof|TestHDPV2|TestCanonicalJSON|TestMerkleHardening'
           go test -v ./internal/contracts -run 'TestCovenantASMInvariants|TestVerifyGrothClaimSettlement|TestOfferDigestV2'
-          go test -v ./internal/bstack -run 'TestBboxE2E|TestArtifactDomain|TestBorgGroup'
+          go test -v ./internal/bstack -run 'TestBboxNativeBRC169AndAADFraming|TestArtifactDomain|TestBorgGroup'
           go test -v ./internal/reasoning -run 'TestDelegationAndReceiptHardening'
           go test -v ./internal/policy -run 'TestDecisionReceiptSigning'
           go test -v ./internal/memory -run 'TestHardeningEncryptedLeaf|TestShardPackRejects'
       - name: Fuzz smoke (3s each)
         run: |
           go test ./internal/core -run=^$ -fuzz=FuzzParseProvenance -fuzztime=3s
-          go test ./internal/bstack -run=^$ -fuzz=FuzzOpenBboxBody -fuzztime=3s
+          go test ./internal/bstack -run=^$ -fuzz=FuzzOpenNativeBboxContent -fuzztime=3s
           go test ./internal/bstack -run=^$ -fuzz=FuzzDecodeNkt1Payload -fuzztime=3s
           go test ./internal/contracts -run=^$ -fuzz=FuzzVerifyFragment -fuzztime=3s
           go test ./internal/memrepo -run=^$ -fuzz=FuzzVerifyCapsuleStream -fuzztime=3s
           go test ./internal/market -run=^$ -fuzz=FuzzDecodeDealReceiptToken -fuzztime=3s
           go test ./internal/reputation -run=^$ -fuzz=FuzzDecodeAttestationToken -fuzztime=3s
+          go test ./internal/policy -run=^$ -fuzz=FuzzScrub -fuzztime=3s
       - name: Static crypto pre-scanner & unit tests
         run: |
           node --test .agents/skills/crypto-audit/scripts/crypto-scan.test.mjs

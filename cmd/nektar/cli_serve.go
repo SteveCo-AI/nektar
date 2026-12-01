@@ -29,31 +29,29 @@ func cmdServe(args []string) error {
 }
 
 type serveOptions struct {
-	addr           string
-	withHub        bool
-	seedBounties   bool
-	hubRole        string
-	feePreset      string
-	upstreamSpines string
-	netName        string
-	dataDir        string
-	ephemeral      bool
-	publicURL      string
-	hosts          string
+	addr      string
+	withHub   bool
+	hubListen string
+	netName   string
+	dataDir   string
+	ephemeral bool
+	publicURL string
+	hosts     string
 }
 
 func parseServeFlags(args []string) (serveOptions, error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	defaultListen := "127.0.0.1:" + envOr("NEKTAR_HTTP_PORT", DefaultLocalPort)
+	defaultHubListen := envOr("NEKTAR_HUB_ENGINE_LISTEN", "127.0.0.1:"+envOr("NEKTAR_HUB_PORT", "18421"))
 	if server.IsContainerEnv() {
 		defaultListen = ":" + envOr("NEKTAR_HTTP_PORT", DefaultLocalPort)
+		if os.Getenv("NEKTAR_HUB_ENGINE_LISTEN") == "" {
+			defaultHubListen = ":" + envOr("NEKTAR_HUB_PORT", "18421")
+		}
 	}
 	addr := fs.String("listen", defaultListen, "HTTP listen address")
-	withHub := fs.Bool("hub", os.Getenv("NEKTAR_EMBED_HUB") == "1", "Mount embedded durable SQLite Go Overlay Hub at /hub/")
-	seedBountiesFlag := fs.Bool("seed-bounties", os.Getenv("NEKTAR_HUB_SEED_BOUNTIES") == "1", "Explicitly fund Hub-sponsored bounties out of Hub wallet (default: false)")
-	hubRoleFlag := fs.String("hub-role", os.Getenv("NEKTAR_HUB_ROLE"), "Embedded Hub topology role (leaf|spine)")
-	feePresetFlag := fs.String("fee-preset", os.Getenv("NEKTAR_HUB_FEE_PRESET"), "Embedded Hub fee preset (free|spine_wholesale|lightbsv_egress|hybrid)")
-	upstreamSpinesFlag := fs.String("upstream-spines", os.Getenv("NEKTAR_UPSTREAM_SPINES"), "Comma-separated Spine Hub URLs for Leaf upstream forwarding")
+	withHub := fs.Bool("hub", os.Getenv("NEKTAR_EMBED_HUB") == "1", "Also start co-process bare-origin LightBSV Overlay Host")
+	hubListen := fs.String("hub-listen", defaultHubListen, "Bare-origin listen address for co-process LightBSV Overlay Host")
 	netName := fs.String("network", "", "Network override (memory|regtest|testnet|main)")
 	confirmFlag := fs.String("confirm", "", "Mainnet acknowledgement (pass I_UNDERSTAND with --network main)")
 	walletModeFlag := fs.String("wallet", os.Getenv("NEKTAR_WALLET"), "Wallet custody mode: auto (default: BSV Desktop if running on :3321, else embedded) | client | embedded")
@@ -61,7 +59,7 @@ func parseServeFlags(args []string) (serveOptions, error) {
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	ephemeral := fs.Bool("ephemeral", false, "Run with in-memory SQLite (data discarded on exit)")
 	publicURLFlag := fs.String("public-url", os.Getenv("NEKTAR_PUBLIC_URL"), "Publicly reachable HTTP base URL for direct A2A trades (empty = NAT bbox fallback)")
-	hostsFlag := fs.String("hosts", os.Getenv("NEKTAR_MARKET_HOSTS"), "Comma-separated market hub URLs to join")
+	hostsFlag := fs.String("hosts", os.Getenv("NEKTAR_MARKET_HOSTS"), "Comma-separated bare-origin overlay host URLs to join")
 	if err := fs.Parse(args); err != nil {
 		return serveOptions{}, err
 	}
@@ -78,17 +76,14 @@ func parseServeFlags(args []string) (serveOptions, error) {
 		_ = os.Setenv("NEKTAR_EPHEMERAL", "1")
 	}
 	return serveOptions{
-		addr:           *addr,
-		withHub:        *withHub,
-		seedBounties:   *seedBountiesFlag,
-		hubRole:        *hubRoleFlag,
-		feePreset:      *feePresetFlag,
-		upstreamSpines: *upstreamSpinesFlag,
-		netName:        *netName,
-		dataDir:        *dataDir,
-		ephemeral:      *ephemeral,
-		publicURL:      *publicURLFlag,
-		hosts:          *hostsFlag,
+		addr:      *addr,
+		withHub:   *withHub,
+		hubListen: strings.TrimSpace(*hubListen),
+		netName:   *netName,
+		dataDir:   *dataDir,
+		ephemeral: *ephemeral,
+		publicURL: *publicURLFlag,
+		hosts:     *hostsFlag,
 	}, nil
 }
 
@@ -129,12 +124,12 @@ func schedulePostBootSync(ctx, bgCtx context.Context, rt *runtimeBundle, isTxSet
 			}
 		})
 	}
-	if rt.mem.Chain().Network() != "memory" && rt.mem.Chain().BalanceSats() == 0 { //nolint:contextcheck // chain.Port.BalanceSats has no context parameter
+	if rt.mem.Chain().Network() != "memory" && rt.mem.Chain().BalanceSats() == 0 {
 		wg.Go(func() {
 			syncCtx, syncCancel := context.WithTimeout(bgCtx, 8*time.Second)
 			defer syncCancel()
 			if rep, sErr := rt.mem.Chain().SyncFull(syncCtx); sErr == nil && (rep.AddedOutputs > 0 || rep.ProvedTxs > 0) {
-				log.Printf("synced %s wallet: +%d UTXO(s), %d proved (balance=%d sats)", rt.mem.Chain().Network(), rep.AddedOutputs, rep.ProvedTxs, rt.mem.Chain().BalanceSats()) //nolint:contextcheck // chain.Port.BalanceSats has no context parameter
+				log.Printf("synced %s wallet: +%d UTXO(s), %d proved (balance=%d sats)", rt.mem.Chain().Network(), rep.AddedOutputs, rep.ProvedTxs, rt.mem.Chain().BalanceSats())
 				if bus := rt.mem.EventBus(); bus != nil {
 					bus.Publish("wallet:sync", "wallet_sync", rep.AddedOutputs)
 				}
@@ -147,8 +142,6 @@ func resolveServePublicURL(flagVal string) string {
 	if pubURL := strings.TrimRight(strings.TrimSpace(flagVal), "/"); pubURL != "" {
 		return pubURL
 	}
-	// Derive public URL from standard PaaS platform env vars when present; NEVER advertise 127.0.0.1
-	// on public market lanes (empty pubURL cleanly selects NAT/bbox fallback).
 	if u := strings.TrimRight(strings.TrimSpace(os.Getenv("RENDER_EXTERNAL_URL")), "/"); u != "" {
 		return u
 	}
@@ -177,7 +170,7 @@ func applyExtraDiscoveryHosts(rt *runtimeBundle, hostsFlag string) {
 func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic.Pointer[server.App]) (*autonomy.Watchdog, *backup.Manager, func()) {
 	wdCfg := autonomy.DefaultConfigFromEnv(
 		rt.mem.Chain().Network(),
-		rt.disc.ActiveHosts(), //nolint:contextcheck // discovery.ActiveHosts has no context parameter
+		rt.disc.ActiveHosts(),
 		func(reason string) {
 			log.Printf("autonomy watchdog tripped: %s", reason)
 			if a := appRef.Load(); a != nil {
@@ -198,7 +191,7 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 	if bSinkErr != nil {
 		log.Printf("encrypted backup sink misconfigured (disabled): %v", bSinkErr)
 	}
-	backupMgr := backup.NewManager(backup.Config{ //nolint:contextcheck // backup.NewManager has no ctx
+	backupMgr := backup.NewManager(backup.Config{
 		DB:       rt.mem.DB(),
 		Port:     rt.mem.Chain(),
 		DataDir:  rt.dataDir,
@@ -219,12 +212,16 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 	if backupSink != nil {
 		backupMgr.Start(ctx)
 	}
+	var subWG sync.WaitGroup
+	subCtx, cancelSub := context.WithCancel(ctx)
 	if err := rt.mem.StartCodeWatcher(ctx); err != nil {
 		log.Printf("code watcher startup warning: %v", err)
 	} else if strings.TrimSpace(os.Getenv("NEKTAR_NO_AUTO_INDEX")) != "1" {
 		if cwd, cErr := os.Getwd(); cErr == nil && cwd != "" {
+			subWG.Add(1)
 			go func(dir string) {
-				iCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				defer subWG.Done()
+				iCtx, cancel := context.WithTimeout(subCtx, 45*time.Second)
 				defer cancel()
 				if stats, wErr := rt.mem.WatchWorkspace(iCtx, dir); wErr == nil && stats != nil && stats.SymbolsIndexed > 0 {
 					log.Printf("auto-indexed workspace %s -> shard %s (%d files, %d symbols, %dms)",
@@ -237,6 +234,8 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 		}
 	}
 	return watchdog, backupMgr, func() {
+		cancelSub()
+		subWG.Wait()
 		if backupSink != nil {
 			backupMgr.Stop()
 		}
@@ -279,29 +278,27 @@ func registerServeDaemonInfo(rt *runtimeBundle, actualPort int, actualURL, apiTo
 }
 
 type serveRunState struct {
-	opts           serveOptions
-	rt             *runtimeBundle
-	hubNode        *hub.Node
-	liqState       *hub.LiquidityState
-	upstreamSpines []string
-	watchdog       *autonomy.Watchdog
-	backupMgr      *backup.Manager
-	wfClient       *market.WorkflowClient
-	appRef         *atomic.Pointer[server.App]
-	isTxSettled    func(string) bool
-	localBase      string
-	pubURL         string
-	apiTok         string
-	opTok          string
-	genTokens      bool
-	bootStart      time.Time
-	bgCtx          context.Context
-	postBootWG     *sync.WaitGroup
-	stop           context.CancelFunc
+	opts        serveOptions
+	rt          *runtimeBundle
+	hubNode     *hub.Node
+	watchdog    *autonomy.Watchdog
+	backupMgr   *backup.Manager
+	wfClient    *market.WorkflowClient
+	appRef      *atomic.Pointer[server.App]
+	isTxSettled func(string) bool
+	localBase   string
+	pubURL      string
+	apiTok      string
+	opTok       string
+	genTokens   bool
+	bootStart   time.Time
+	bgCtx       context.Context
+	postBootWG  *sync.WaitGroup
+	stop        context.CancelFunc
 }
 
 func runServeServer(ctx context.Context, st serveRunState) error {
-	broker := market.NewBroker(st.rt.mem, st.rt.mkt, st.rt.disc, market.BrokerConfig{ //nolint:contextcheck // market.NewBroker has no context parameter
+	broker := market.NewBroker(st.rt.mem, st.rt.mkt, st.rt.disc, market.BrokerConfig{
 		PublicURL:  st.pubURL,
 		BboxOffice: envOr("NEKTAR_BBOX_OFFICE", "default"),
 		Handle:     os.Getenv("NEKTAR_HANDLE"),
@@ -315,16 +312,21 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 			}
 		},
 	})
-	defer broker.Stop() //nolint:contextcheck // broker.Stop has no context parameter
-	if st.liqState != nil {
-		broker.SetAdvertisedPacks(st.liqState.Packs, st.liqState.BountyDomains)
-	}
-	if st.hubNode != nil {
-		defer wireEmbeddedHub(ctx, st.rt, st.hubNode, st.upstreamSpines, st.pubURL)()
-	}
-	defer startPeriodicReconciliationFloor(ctx, st.rt, st.hubNode, st.isTxSettled)()
+	defer broker.Stop()
 
-	app, err := server.NewApp(st.rt.mem, st.rt.mkt, server.Config{ //nolint:contextcheck // server.NewApp has no context parameter
+	var overlayOrigin string
+	if st.hubNode != nil {
+		var stopHubListener func()
+		var err error
+		overlayOrigin, stopHubListener, err = wireEmbeddedHub(ctx, st.rt, st.hubNode, st.opts.hubListen, st.pubURL)
+		if err != nil {
+			return err
+		}
+		defer stopHubListener()
+	}
+	defer startPeriodicReconciliationFloor(ctx, st.rt, st.isTxSettled)()
+
+	app, err := server.NewApp(st.rt.mem, st.rt.mkt, server.Config{
 		ListenAddr:        st.opts.addr,
 		PublicURL:         st.pubURL,
 		DataDir:           st.rt.dataDir,
@@ -335,6 +337,7 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 		OpenAIUpstream:    os.Getenv("NEKTAR_OPENAI_UPSTREAM"),
 		AnthropicUpstream: os.Getenv("NEKTAR_ANTHROPIC_UPSTREAM"),
 		Hub:               st.hubNode,
+		OverlayOrigin:     overlayOrigin,
 		Discovery:         st.rt.disc,
 		Broker:            broker,
 		Watchdog:          st.watchdog,
@@ -350,7 +353,7 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 	defer app.Close()
 
 	defer attachWorkflowClient(ctx, st.rt, broker, app, st.wfClient, st.wfClient.IsRunning)()
-	wireChainCallbacks(ctx, st.rt, broker, st.hubNode, st.liqState)
+	wireChainCallbacks(ctx, st.rt, broker, st.hubNode)
 
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", st.opts.addr)
 	if err != nil {
@@ -362,12 +365,12 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 		broker.SetPublicURL(actualURL)
 	}
 
-	serveErrCh, shutdownDone, cancelDrain := startServeHTTPServer(ctx, ln, app, st.hubNode)
+	serveErrCh, shutdownDone, cancelDrain := startServeHTTPServer(ctx, ln, app)
 	defer cancelDrain()
 
-	if st.opts.withHub {
-		if _, _, jErr := st.rt.disc.JoinHost(ctx, actualURL+"/hub"); jErr != nil {
-			log.Printf("hub self-join warning: %v", jErr)
+	if overlayOrigin != "" {
+		if _, _, jErr := st.rt.disc.JoinHost(ctx, overlayOrigin); jErr != nil {
+			log.Printf("overlay host self-join warning (%s): %v", overlayOrigin, jErr)
 		}
 	}
 	broker.Start(ctx)
@@ -377,7 +380,7 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 		runPostBootDiscovery(st.bgCtx, st.rt, broker)
 	})
 
-	printServeBanner(st.rt, app, bannerArgs{ //nolint:contextcheck // printServeBanner calls non-ctx BalanceSats
+	printServeBanner(st.rt, app, bannerArgs{
 		actualURL: actualURL,
 		pubURL:    st.pubURL,
 		apiTok:    st.apiTok,
@@ -439,17 +442,15 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 	defer startAnchorProofRefresher(ctx, rt.mem)()
 
 	var hubNode *hub.Node
-	var liqState *hub.LiquidityState
-	var upstreamSpines []string
 	if opts.withHub {
-		hubNode, liqState, upstreamSpines, err = initEmbeddedHub(ctx, rt, opts)
+		hubNode, err = initEmbeddedHub(rt, opts)
 		if err != nil {
 			return err
 		}
-		defer hubNode.Close() //nolint:contextcheck // hub.Node.Close has no ctx
+		defer hubNode.Close()
 	}
 
-	applyExtraDiscoveryHosts(rt, opts.hosts) //nolint:contextcheck // discovery.New has no context parameter
+	applyExtraDiscoveryHosts(rt, opts.hosts)
 
 	var appRef atomic.Pointer[server.App]
 	watchdog, backupMgr, stopSubsystems := startServeSubsystems(ctx, rt, &appRef)
@@ -468,25 +469,23 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 	defer func() { _ = rt.mkt.CloseWorkflows() }()
 
 	return runServeServer(ctx, serveRunState{
-		opts:           opts,
-		rt:             rt,
-		hubNode:        hubNode,
-		liqState:       liqState,
-		upstreamSpines: upstreamSpines,
-		watchdog:       watchdog,
-		backupMgr:      backupMgr,
-		wfClient:       wfClient,
-		appRef:         &appRef,
-		isTxSettled:    isTxSettled,
-		localBase:      fmt.Sprintf("http://127.0.0.1:%d", portNum),
-		pubURL:         resolveServePublicURL(opts.publicURL),
-		apiTok:         apiTok,
-		opTok:          opTok,
-		genTokens:      genTokens,
-		bootStart:      bootStart,
-		bgCtx:          bgCtx,
-		postBootWG:     &postBootWG,
-		stop:           stop,
+		opts:        opts,
+		rt:          rt,
+		hubNode:     hubNode,
+		watchdog:    watchdog,
+		backupMgr:   backupMgr,
+		wfClient:    wfClient,
+		appRef:      &appRef,
+		isTxSettled: isTxSettled,
+		localBase:   fmt.Sprintf("http://127.0.0.1:%d", portNum),
+		pubURL:      resolveServePublicURL(opts.publicURL),
+		apiTok:      apiTok,
+		opTok:       opTok,
+		genTokens:   genTokens,
+		bootStart:   bootStart,
+		bgCtx:       bgCtx,
+		postBootWG:  &postBootWG,
+		stop:        stop,
 	})
 }
 
@@ -500,7 +499,7 @@ type bannerArgs struct {
 	bootStart time.Time
 }
 
-func startServeHTTPServer(ctx context.Context, ln net.Listener, app *server.App, hubNode *hub.Node) (chan error, chan struct{}, context.CancelFunc) {
+func startServeHTTPServer(ctx context.Context, ln net.Listener, app *server.App) (chan error, chan struct{}, context.CancelFunc) {
 	drainCtx, cancelDrain := context.WithCancel(context.WithoutCancel(ctx))
 	httpSrv := &http.Server{
 		Handler:           app.Handler(),
@@ -520,9 +519,6 @@ func startServeHTTPServer(ctx context.Context, ln net.Listener, app *server.App,
 		defer close(shutdownDone)
 		<-ctx.Done()
 		app.Close()
-		if hubNode != nil {
-			hubNode.CloseSSE()
-		}
 		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)

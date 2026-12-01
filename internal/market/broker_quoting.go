@@ -361,11 +361,12 @@ func (b *Broker) recallListingFragments(ctx context.Context, fj *FastMarketJourn
 		return fj.CachedSellableFragments(ctx, b.mem, shard)
 	}
 	return b.mem.Recall(ctx, memory.RecallInput{
-		Shard:        shard,
-		Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
-		Action:       "disclose",
-		DisallowBorg: true,
-		VerifySPV:    false,
+		Shard:                shard,
+		Principal:            policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
+		Action:               "disclose",
+		DisallowBorg:         true,
+		VerifySPV:            false,
+		AllowUnanchoredDraft: true,
 	})
 }
 

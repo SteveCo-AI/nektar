@@ -13,29 +13,12 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/bsv-blockchain/go-sdk/script"
-	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/unicast"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/fabric"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
-
-// BuildMarketBEEF encodes a MarketPayload into an OP_FALSE OP_RETURN AtomicBEEF transaction for Hub /submit
-// (memory/regtest test mode only; live networks use CarrierTreeManager.MintCarrier).
-func BuildMarketBEEF(p bstack.MarketPayload) ([]byte, error) {
-	cborBytes, err := bstack.EncodePayload(p)
-	if err != nil {
-		return nil, err
-	}
-	ls := &script.Script{}
-	_ = ls.AppendOpcodes(script.OpFALSE, script.OpRETURN)
-	_ = ls.AppendPushData(cborBytes)
-	tx := transaction.NewTransaction()
-	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: ls})
-	return tx.AtomicBEEF(false)
-}
 
 // TransportMode returns the active RFC-004 submission transport mode ("plane", "lan-relay", or "unicast").
 // Defaults to "plane" (1BSV Paper 008 / RFC-004: single publication onto the plane, zero O(N) fan-out).
@@ -74,9 +57,7 @@ func (s *Service) BuildAndSubmitMarketAd(
 		hosts = s.laneRouter.FilterHostsForTopics(ctx, s.httpClient, hosts, topics)
 	}
 	eligibleHosts := normalizeHosts(hosts)
-	isLive := s.network == "main" || s.network == "testnet"
-
-	beef, err := s.buildMarketAdCarrier(ctx, signer, p, isLive)
+	beef, err := s.buildMarketAdCarrier(ctx, signer, p)
 	if err != nil {
 		return 0, err
 	}
@@ -221,30 +202,17 @@ func (s *Service) buildMarketAdCarrier(
 	ctx context.Context,
 	signer *nwallet.MarketSigner,
 	p bstack.MarketPayload,
-	isLive bool,
 ) ([]byte, error) {
-	offchainAds := os.Getenv("NEKTAR_OFFCHAIN_ADS") == "1"
-	if !isLive || offchainAds {
-		return BuildMarketBEEF(p)
-	}
 	if s.mem == nil || s.mem.Chain() == nil {
-		return nil, errors.New("discovery: chain port required to mint funded PushDrop carrier on live network")
+		return nil, errors.New("discovery: chain port required to mint funded PushDrop carrier")
 	}
-	// Paper 011 §3.2 / bcommon/producer.Trees: reuse persistent mined funding tree
-	// (16-256x lower miner fees, instant mined-parent BUMP, kill-switch retractable).
 	tree := s.CarrierTree(signer)
 	beef, _, _, err := tree.MintCarrier(ctx, p)
 	return beef, err
 }
 
-// SubmitBEEF posts an AtomicBEEF to a Hub's /submit endpoint for topics (Free at the Edge: 0 sats).
+// SubmitBEEF posts an AtomicBEEF to an overlay host's bare-origin POST /submit endpoint for topics (Free at the Edge: 0 sats).
 func (s *Service) SubmitBEEF(ctx context.Context, hubURL string, beef []byte, topics []string) error {
-	return s.SubmitBEEFWithPayment(ctx, hubURL, beef, topics, "")
-}
-
-// SubmitBEEFWithPayment posts an AtomicBEEF to a Hub's /submit endpoint with an optional prebuilt
-// X-BSV-Payment header (retained for backward compatibility with third-party 402-gated hosts).
-func (s *Service) SubmitBEEFWithPayment(ctx context.Context, hubURL string, beef []byte, topics []string, prebuiltPaymentHdr string) error {
 	if len(topics) == 0 {
 		return errors.New("hub submit: X-Topics must contain 1..15 topics")
 	}
@@ -254,49 +222,17 @@ func (s *Service) SubmitBEEFWithPayment(ctx context.Context, hubURL string, beef
 	target := strings.TrimRight(hubURL, "/") + "/submit"
 	tHdr, _ := json.Marshal(topics)
 
-	sendOnce := func(payHdr string) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(beef))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("X-Topics", string(tHdr))
-		req.Header.Set("Content-Type", "application/octet-stream")
-		if payHdr != "" {
-			req.Header.Set("X-BSV-Payment", payHdr)
-		}
-		return s.httpClient.Do(req)
-	}
-
-	resp, err := sendOnce(prebuiltPaymentHdr)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(beef))
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode == http.StatusPaymentRequired && prebuiltPaymentHdr == "" {
-		s.termsCache.Invalidate(hubURL)
-		if s.mem == nil || s.mem.Chain() == nil {
-			msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			resp.Body.Close()
-			return fmt.Errorf("hub submit HTTP 402: %s", strings.TrimSpace(string(msg)))
-		}
-		s.mu.RLock()
-		approver := s.feeApprover
-		recorder := s.feeRecorder
-		s.mu.RUnlock()
-		payHdr, _, pErr := PayHub402Challenge(ctx, s.mem.Chain(), approver, recorder, "submit:market", resp)
-		resp.Body.Close()
-		if pErr != nil {
-			return fmt.Errorf("hub submit HTTP 402: %w", pErr)
-		}
-		resp, err = sendOnce(payHdr)
-		if err != nil {
-			return err
-		}
+	req.Header.Set("X-Topics", string(tHdr))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusAccepted {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("hub submit HTTP 202 (payment held awaiting confirmation): %s", strings.TrimSpace(string(msg)))
-	}
 	if resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return fmt.Errorf("hub submit HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))

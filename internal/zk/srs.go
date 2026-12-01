@@ -189,6 +189,9 @@ func (m *srsManager) ensureBaseLocked(ctx context.Context, minSize uint64) error
 }
 
 func (m *srsManager) loadSRSFileLocked(path, expectedSHA256 string) error {
+	if isMainnet(m.cfg.Network) && strings.TrimSpace(expectedSHA256) == "" {
+		return fmt.Errorf("%w: NEKTAR_ZK_SRS_SHA256 must be pinned on mainnet", ErrMainnetDevSRSDisallowed)
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("zk: read SRS %s: %w", path, err)

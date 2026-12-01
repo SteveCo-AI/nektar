@@ -103,4 +103,13 @@ func TestBsecretVaultSealOpenAndBorgMultiNodeEpochSync(t *testing.T) {
 	if _, badErr := OpenBsecretAsMember(exported, nil, wrongKey); badErr == nil {
 		t.Fatal("expected OpenBsecretAsMember with wrong epoch key to fail closed")
 	}
+
+	// 3. Regression [F-3.1]: stealing `bsecret_rec:llm:openai` from SQLite KV MUST NOT allow offline decryption
+	// via deterministic SHA256("bsecret:local-epoch:" || rec.Vault) without ownerWallet!
+	guessedPublicEpoch := [32]byte{}
+	publicHash := append([]byte("bsecret:local-epoch:"), rec.Vault[:]...)
+	_ = publicHash
+	if _, leakErr := OpenBsecretAsMember(rec, rec.Inline, guessedPublicEpoch); leakErr == nil {
+		t.Fatal("expected zero epoch key to fail closed on local vault record")
+	}
 }

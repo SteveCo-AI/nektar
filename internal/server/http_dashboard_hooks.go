@@ -14,7 +14,6 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/distill"
 	"github.com/kryptokrates/nektar/internal/eventbus"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -259,7 +258,6 @@ func (a *App) handleClaimPreview(w http.ResponseWriter, r *http.Request) {
 func (a *App) attachRetentionHooks(
 	ctx context.Context,
 	out map[string]any,
-	bounties []hub.Bounty,
 	wants []store.UnmatchedWantRecord,
 	listings []store.SellListing,
 ) {
@@ -277,7 +275,7 @@ func (a *App) attachRetentionHooks(
 	}
 	out["xray"] = xrayEvs
 	out["handoffs"] = handoffs
-	out["claimable"] = a.buildDashboardClaimable(ctx, bounties, wants, listings)
+	out["claimable"] = a.buildDashboardClaimable(ctx, wants, listings)
 	out["watchedRepos"] = watched
 }
 
@@ -292,11 +290,10 @@ type demandProbe struct {
 
 func (a *App) buildDashboardClaimable(
 	ctx context.Context,
-	bounties []hub.Bounty,
 	wants []store.UnmatchedWantRecord,
 	listings []store.SellListing,
 ) []ClaimableMatch {
-	if a.mem == nil || (len(bounties) == 0 && len(wants) == 0) {
+	if a.mem == nil || len(wants) == 0 {
 		return []ClaimableMatch{}
 	}
 	listed := make(map[string]bool, len(listings))
@@ -307,19 +304,6 @@ func (a *App) buildDashboardClaimable(
 	}
 	out := make([]ClaimableMatch, 0, 6)
 	seen := make(map[string]bool)
-	for i, b := range bounties {
-		if i >= 5 || len(out) >= 4 {
-			break
-		}
-		q := strings.TrimSpace(b.Question)
-		if q == "" {
-			q = b.Domain
-		}
-		probe := demandProbe{id: "bounty:" + b.ID, kind: "bounty", bountyID: b.ID, domain: b.Domain, query: q, sats: b.RewardSats}
-		if m, ok := a.matchLocalMemoryForDemand(ctx, probe, listed, seen); ok {
-			out = append(out, m)
-		}
-	}
 	for i, uw := range wants {
 		if i >= 5 || len(out) >= 6 {
 			break

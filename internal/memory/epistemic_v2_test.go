@@ -56,7 +56,21 @@ func TestCLKAPrivateByDefaultAndZeroPlaintextAtRest(t *testing.T) {
 		t.Fatal("CLKA plaintext leaked into tree object")
 	}
 
-	// Owner recall decrypts seamlessly and verifies HDP.
+	// Paper §6 & §13 Verify-Before-Decrypt: default Recall MUST skip unanchored BatchN<0 drafts
+	// unless AllowUnanchoredDraft=true, and succeed once anchored on BSV!
+	unanchoredItems, err := svc.Recall(ctx, RecallInput{Shard: "vault"})
+	if err != nil || len(unanchoredItems) != 0 {
+		t.Fatalf("expected default Recall to skip unanchored draft before AnchorShard, got %+v err=%v", unanchoredItems, err)
+	}
+	draftItems, err := svc.Recall(ctx, RecallInput{Shard: "vault", AllowUnanchoredDraft: true})
+	if err != nil || len(draftItems) != 1 || draftItems[0].Text != secret {
+		t.Fatalf("AllowUnanchoredDraft Recall failed: err=%v items=%+v", err, draftItems)
+	}
+	if _, err := svc.AnchorShard(ctx, "vault"); err != nil {
+		t.Fatalf("AnchorShard(vault #0): %v", err)
+	}
+
+	// Owner recall after anchoring verifies SPV BEFORE decrypting seamlessly and verifies HDP.
 	items, err := svc.Recall(ctx, RecallInput{Shard: "vault"})
 	if err != nil || len(items) != 1 || items[0].Text != secret {
 		t.Fatalf("owner Recall failed: err=%v items=%+v", err, items)
@@ -71,6 +85,9 @@ func TestCLKAPrivateByDefaultAndZeroPlaintextAtRest(t *testing.T) {
 	}
 	if _, err := svc.Remember(ctx, RememberInput{Shard: "vault", Text: "Patient chart 42", Class: "medical", Level: 1}); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := svc.AnchorShard(ctx, "vault"); err != nil {
+		t.Fatalf("AnchorShard(vault #1): %v", err)
 	}
 
 	// Provision Level 1 finance clearance and verify strict cryptographic lattice enforcement.
@@ -103,6 +120,9 @@ func TestCLKAPrivateByDefaultAndZeroPlaintextAtRest(t *testing.T) {
 	rEp2, err := svc.Remember(ctx, RememberInput{Shard: "vault", Text: "Post-rotation secret", Class: "finance", Level: 1})
 	if err != nil || rEp2.LatticeEpoch != 2 {
 		t.Fatalf("Remember post-rotation: res=%+v err=%v", rEp2, err)
+	}
+	if _, err := svc.AnchorShard(ctx, "vault"); err != nil {
+		t.Fatalf("AnchorShard(vault #2): %v", err)
 	}
 	clrItems2, err := svc.Recall(ctx, RecallInput{
 		Shard:     "vault",
@@ -184,6 +204,9 @@ func TestCryptographicKnowledgeDAGAndSignedSuperseding(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Remember(r3): %v", err)
+	}
+	if _, err := svc.AnchorShard(ctx, "science"); err != nil {
+		t.Fatalf("AnchorShard(science): %v", err)
 	}
 
 	// Default Recall MUST exclude cryptographically superseded r1!

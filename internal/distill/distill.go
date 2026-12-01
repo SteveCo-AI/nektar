@@ -89,13 +89,13 @@ func NewDistiller(mem *memory.Service, cfg Config) (*Distiller, error) {
 }
 
 // IsWorkingShard reports whether shard is an eligible private working shard (excluding system,
-// market, ontology, bridge, and curated shards).
+// code/repo auto-index shards, welcome, market, ontology, bridge, and curated shards).
 func IsWorkingShard(shard string) bool {
 	s := strings.ToLower(strings.TrimSpace(shard))
-	if s == "" || memory.IsSystemShard(s) {
+	if s == "" || memory.IsSystemShard(s) || s == "welcome" {
 		return false
 	}
-	for _, pref := range []string{"market-", "market/", "ont-", "bridge-", "curated/", "ops/"} {
+	for _, pref := range []string{"code-", "repo-", "market-", "market/", "ont-", "bridge-", "curated/", "ops/"} {
 		if strings.HasPrefix(s, pref) {
 			return false
 		}
@@ -197,16 +197,20 @@ func (d *Distiller) resolveWorkingShards(explicit []string) ([]string, error) {
 }
 
 func (d *Distiller) distillShard(ctx context.Context, shard string, st *cycleState) {
+	if !IsWorkingShard(shard) {
+		return
+	}
 	cursor, cErr := d.mem.DB().GetDistillCursor(shard) //nolint:contextcheck // store.DB.GetDistillCursor does not accept context.Context
 	if cErr != nil {
 		st.sum.Errors = append(st.sum.Errors, fmt.Sprintf("%s: cursor: %v", shard, cErr))
 		return
 	}
 	recalled, rErr := d.mem.Recall(ctx, memory.RecallInput{
-		Shard:        shard,
-		Principal:    st.distillPrincipal,
-		Action:       "read",
-		DisallowBorg: true,
+		Shard:                shard,
+		Principal:            st.distillPrincipal,
+		Action:               "read",
+		DisallowBorg:         true,
+		AllowUnanchoredDraft: true,
 	})
 	if rErr != nil {
 		st.sum.Errors = append(st.sum.Errors, fmt.Sprintf("%s: recall: %v", shard, rErr))

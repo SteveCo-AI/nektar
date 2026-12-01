@@ -273,6 +273,7 @@ func (p *Port) seedTestChainCoins(ctx context.Context) error {
 	known := make(map[string]bool)
 
 	p.tcMu.Lock()
+	startH := p.testChain.Height()
 	// Generate 105 blocks so the earliest coinbases mature past testchain.Maturity (100).
 	if _, err := p.testChain.Generate(testchain.Maturity+5, addr); err != nil {
 		p.tcMu.Unlock()
@@ -282,7 +283,7 @@ func (p *Port) seedTestChainCoins(ctx context.Context) error {
 	for _, txid := range p.testChain.Txids() {
 		known[txid] = true
 		mp, h, ok := p.testChain.Proof(txid)
-		if !ok || h+testchain.Maturity > tip {
+		if !ok || h <= startH || h+testchain.Maturity > tip {
 			continue
 		}
 		cbTx := p.testChain.Tx(txid)

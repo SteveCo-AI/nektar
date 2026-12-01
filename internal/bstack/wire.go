@@ -10,10 +10,8 @@ import (
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
-	"github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/cbor"
-	"github.com/lightwebinc/bcommon/pushdrop"
 	"github.com/lightwebinc/bcommon/record"
 
 	"github.com/kryptokrates/nektar/internal/core"
@@ -29,16 +27,14 @@ const (
 )
 
 var (
-	MarketMagic = []byte("nkt1")
-	FundingTag  = []byte("nektar-fund")
+	MarketMagic = MagicMarket
+	FundingTag  = TagFunding
 
-	// MarketCarrierParams pins Nektar's PushDrop carrier derivation & tag on Lightweb's bcommon/carrier.
+	// MarketCarrierParams pins Nektar's PushDrop carrier derivation ([1, "nektar"], key "record")
+	// and funding-tree tag ("nk\x02") on Lightweb's bcommon/carrier (bcommon/docs/registry.md).
 	MarketCarrierParams = carrier.Params{
-		Derivation: pushdrop.Derivation{
-			Protocol: wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "nektar market"},
-			KeyID:    "1",
-		},
-		FundingTag: FundingTag,
+		Derivation: RecordDerivation,
+		FundingTag: TagFunding,
 		ValidatePayload: func(b []byte) error {
 			_, err := DecodePayload(b)
 			return err
@@ -53,6 +49,7 @@ const (
 	KindOffer       ArtifactKind = "offer"
 	KindAnnounce    ArtifactKind = "announce"
 	KindAttestation ArtifactKind = "attestation"
+	KindRetirement  ArtifactKind = "retirement"
 )
 
 // ErrUnknownCriticalKind is returned when an nkt1 payload carries an unknown EVEN kind >= 6 (RFC 6709 / RFC-003).
@@ -246,19 +243,46 @@ type AttestationAd struct {
 	Extra           []cbor.Pair `json:"-"`   // preserved non-critical odd CBOR extension keys
 }
 
-// EncodePayload encodes a MarketPayload as a pure RFC 8949 CDE CBOR nkt1 record via bcommon/record.
-// Key 0 = b"nkt1", Key 1 = uint(kind), Key 2 = bstr(canonical CBOR signed envelope), plus any preserved odd Extra keys.
+// SignedRetirement advertises a signed carrier retirement/revocation (`nkr\x01`) on the overlay.
+type SignedRetirement struct {
+	Retirement RetirementAd `json:"retirement"`
+	Sig        string       `json:"sig"`
+	RawCBOR    []byte       `json:"-"`
+	Extra      []cbor.Pair  `json:"-"`
+}
+
+// RetirementAd retires a previously advertised WantID or OfferID signed by its original author.
+type RetirementAd struct {
+	TargetID string      `json:"targetId"`
+	Target   string      `json:"target"` // want | offer
+	Pub      string      `json:"pub"`
+	Net      string      `json:"net"`
+	Domains  []string    `json:"domains,omitempty"`
+	Exp      int64       `json:"exp"`
+	Extra    []cbor.Pair `json:"-"`
+}
+
+// EncodePayload encodes a MarketPayload as a pure RFC 8949 CDE CBOR record via bcommon/record
+// using Nektar's registered 4-byte magics (`nkw\x01`, `nko\x01`, `nka\x01`, `nkr\x01`, `nkm\x01`).
 func EncodePayload(p MarketPayload) ([]byte, error) {
 	var kindNum uint64
+	magic := MagicMarket
 	switch p.Kind {
 	case KindWant:
 		kindNum = 1
+		magic = MagicWant
 	case KindOffer:
 		kindNum = 2
+		magic = MagicOffer
 	case KindAnnounce:
 		kindNum = 3
+		magic = MagicMarket
 	case KindAttestation:
 		kindNum = 4
+		magic = MagicAttestation
+	case KindRetirement:
+		kindNum = 8
+		magic = MagicRetirement
 	default:
 		if p.KindNum >= 5 && p.KindNum <= 255 {
 			kindNum = p.KindNum
@@ -276,13 +300,13 @@ func EncodePayload(p MarketPayload) ([]byte, error) {
 		}
 	}
 	if len(p.Body) == 0 {
-		return nil, errors.New("bstack: empty nkt1 body")
+		return nil, errors.New("bstack: empty market record body")
 	}
 	if _, err := core.DecodeCBOR(p.Body); err != nil {
-		return nil, fmt.Errorf("bstack: nkt1 body must be canonical CBOR: %w", err)
+		return nil, fmt.Errorf("bstack: market record body must be canonical CBOR: %w", err)
 	}
 	m := cbor.Map{
-		{Key: uint64(0), Val: MarketMagic},
+		{Key: uint64(0), Val: magic},
 		{Key: uint64(1), Val: kindNum},
 		{Key: uint64(2), Val: p.Body},
 	}
@@ -292,7 +316,7 @@ func EncodePayload(p MarketPayload) ([]byte, error) {
 		for _, pair := range p.Extra {
 			k, ok := pair.Key.(uint64)
 			if !ok || k <= 2 {
-				return nil, fmt.Errorf("bstack: invalid nkt1 extension key %v", pair.Key)
+				return nil, fmt.Errorf("bstack: invalid market record extension key %v", pair.Key)
 			}
 			if k%2 == 0 {
 				return nil, fmt.Errorf("bstack: %w: %d", core.ErrUnknownCriticalKey, k)
@@ -306,16 +330,17 @@ func EncodePayload(p MarketPayload) ([]byte, error) {
 	return record.Encode(m, extra, MaxPayload)
 }
 
-// DecodePayload decodes a pure RFC 8949 CDE CBOR nkt1 record via bcommon/record,
-// enforcing critical (even) unknown-key and unknown-kind rejection while preserving
-// non-critical (odd) extension keys and odd extension kinds (RFC 9413 / RFC 6709 / RFC-003).
+// DecodePayload decodes a pure RFC 8949 CDE CBOR Nektar market record via bcommon/record,
+// enforcing 4-byte magic alignment (`nkw\x01`, `nko\x01`, `nka\x01`, `nkr\x01`, `nkm\x01`),
+// critical (even) unknown-key/kind rejection, and non-critical (odd) extension preservation.
 func DecodePayload(b []byte) (MarketPayload, error) {
-	if !record.Claims(b, MarketMagic) {
-		return MarketPayload{}, errors.New("bstack: payload does not carry nkt1 magic")
+	matchedMagic, ok := ClaimsMarketMagic(b)
+	if !ok {
+		return MarketPayload{}, errors.New("bstack: payload does not carry registered nk*\\x01 record magic")
 	}
-	f, err := record.Decode(b, MaxPayload, 2, MarketMagic)
+	f, err := record.Decode(b, MaxPayload, 2, matchedMagic)
 	if err != nil {
-		return MarketPayload{}, fmt.Errorf("bstack: decode nkt1 record: %w", err)
+		return MarketPayload{}, fmt.Errorf("bstack: decode market record: %w", err)
 	}
 	kindNum, err := f.Uint(1, 1, 255)
 	if err != nil {
@@ -326,10 +351,10 @@ func DecodePayload(b []byte) (MarketPayload, error) {
 		return MarketPayload{}, fmt.Errorf("bstack: body field: %w", err)
 	}
 	if len(bodyBytes) == 0 {
-		return MarketPayload{}, errors.New("bstack: empty nkt1 body")
+		return MarketPayload{}, errors.New("bstack: empty market record body")
 	}
 	if _, err := core.DecodeCBOR(bodyBytes); err != nil {
-		return MarketPayload{}, fmt.Errorf("bstack: nkt1 body is not canonical CBOR: %w", err)
+		return MarketPayload{}, fmt.Errorf("bstack: market record body is not canonical CBOR: %w", err)
 	}
 	var extra []cbor.Pair
 	for _, p := range f.Extra {
@@ -345,16 +370,36 @@ func DecodePayload(b []byte) (MarketPayload, error) {
 	var kind ArtifactKind
 	switch kindNum {
 	case 1:
+		if string(matchedMagic) != string(MagicWant) && string(matchedMagic) != string(MagicMarket) {
+			return MarketPayload{}, record.ErrMagic
+		}
 		kind = KindWant
 	case 2:
+		if string(matchedMagic) != string(MagicOffer) && string(matchedMagic) != string(MagicMarket) {
+			return MarketPayload{}, record.ErrMagic
+		}
 		kind = KindOffer
 	case 3:
+		if string(matchedMagic) != string(MagicMarket) {
+			return MarketPayload{}, record.ErrMagic
+		}
 		kind = KindAnnounce
 	case 4:
+		if string(matchedMagic) != string(MagicAttestation) && string(matchedMagic) != string(MagicMarket) {
+			return MarketPayload{}, record.ErrMagic
+		}
 		kind = KindAttestation
+	case 8:
+		if string(matchedMagic) != string(MagicRetirement) && string(matchedMagic) != string(MagicMarket) {
+			return MarketPayload{}, record.ErrMagic
+		}
+		kind = KindRetirement
 	default:
 		if kindNum%2 == 0 {
 			return MarketPayload{}, fmt.Errorf("%w: %d", ErrUnknownCriticalKind, kindNum)
+		}
+		if string(matchedMagic) != string(MagicMarket) {
+			return MarketPayload{}, record.ErrMagic
 		}
 		kind = ArtifactKind(fmt.Sprintf("ext:%d", kindNum))
 	}
@@ -363,61 +408,38 @@ func DecodePayload(b []byte) (MarketPayload, error) {
 	return MarketPayload{Kind: kind, KindNum: kindNum, Body: cp, Extra: extra}, nil
 }
 
-// LaneNibble hashes domain to one hex nibble [0-9a-f].
+// LaneNibble hashes domain to one BRC-87 lowercase shard letter ["a".."p"] (no digits, BRC-87 compliant).
 func LaneNibble(domain string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(domain))))
-	return fmt.Sprintf("%x", sum[0]>>4)
+	return string('a' + (sum[0] >> 4))
 }
 
-// LaneOf returns the legacy nibble overlay topic name `tm_nektar_<net>_<nibble>`.
+// LaneOf returns the BRC-87 shard overlay topic name `tm_nektar_<main|test|reg>_<a..p>`.
 func LaneOf(net, domain string) string {
-	return fmt.Sprintf("tm_nektar_%s_%s", net, LaneNibble(domain))
+	return fmt.Sprintf("tm_nektar_%s_%s", NetTopicToken(net), LaneNibble(domain))
 }
 
-// DomainSlug canonicalizes a free-form domain label into a safe ASCII topic slug ([a-z0-9_-]{1,32}).
+// DomainSlug canonicalizes a free-form domain label into a strict BRC-87 slug ([a-z_]{1,28}, no digits/hyphens/__).
 func DomainSlug(domain string) string {
-	s := strings.ToLower(strings.TrimSpace(domain))
-	var b strings.Builder
-	prevUnderscore := false
-	for i := 0; i < len(s) && b.Len() < 32; i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
-			b.WriteByte(c)
-			prevUnderscore = false
-		} else if !prevUnderscore && b.Len() > 0 {
-			b.WriteByte('_')
-			prevUnderscore = true
-		}
-	}
-	out := strings.Trim(b.String(), "_-")
-	if out == "" {
-		return "general"
-	}
-	return out
+	return SanitizeBRC87Label(domain, "general", MaxDomainSlug)
 }
 
-// DomainTopic returns the dynamic BRC-223 semantic domain topic `tm_nektar_<net>_dom_<slug>`.
+// DomainTopic returns the dynamic BRC-87/BRC-223 semantic domain topic `tm_nektar_<main|test|reg>_dom_<slug>`.
 func DomainTopic(net, domain string) string {
-	if strings.TrimSpace(net) == "" {
-		net = "regtest"
-	}
-	return fmt.Sprintf("tm_nektar_%s_dom_%s", strings.ToLower(strings.TrimSpace(net)), DomainSlug(domain))
+	return fmt.Sprintf("tm_nektar_%s_dom_%s", NetTopicToken(net), DomainSlug(domain))
 }
 
-// OntologyTopic returns the dynamic BRC-223 ontology topic `tm_nektar_<net>_ont_<id16>` (empty if invalid).
+// OntologyTopic returns the dynamic BRC-87/BRC-223 ontology topic `tm_nektar_<main|test|reg>_ont_<alpha16>` (empty if invalid).
 func OntologyTopic(net, ontologyID string) string {
 	oid := strings.ToLower(strings.TrimSpace(ontologyID))
-	if len(oid) < 16 || strings.EqualFold(oid, "global") {
+	if len(oid) < OntologyAlpha16 || strings.EqualFold(oid, "global") {
 		return ""
 	}
-	prefix := oid[:16]
-	if _, err := hex.DecodeString(prefix); err != nil {
+	alpha16, ok := encodeHexToAlpha16(oid[:OntologyAlpha16])
+	if !ok {
 		return ""
 	}
-	if strings.TrimSpace(net) == "" {
-		net = "regtest"
-	}
-	return fmt.Sprintf("tm_nektar_%s_ont_%s", strings.ToLower(strings.TrimSpace(net)), prefix)
+	return fmt.Sprintf("tm_nektar_%s_ont_%s", NetTopicToken(net), alpha16)
 }
 
 // TopicsForMarketAd returns deduplicated dynamic semantic & ontology topics for a market artifact.
@@ -438,48 +460,33 @@ func TopicsForMarketAd(net string, domains []string, ontologyID string) []string
 	return out
 }
 
-// IsValidDynamicMarketTopic validates whether topic is a well-formed `tm_nektar_<net>_dom_<slug>`
-// or `tm_nektar_<net>_ont_<id16>` topic for net.
+// IsValidDynamicMarketTopic validates whether topic is a BRC-87 compliant `tm_nektar_<net>_dom_<slug>`,
+// `tm_nektar_<net>_ont_<alpha16>`, or `tm_nektar_<name>_<10letters>` hall topic.
 func IsValidDynamicMarketTopic(net, topic string) bool {
-	net = strings.ToLower(strings.TrimSpace(net))
-	if net == "" {
+	if CheckBRC87Topic(topic) != nil {
 		return false
 	}
-	domPfx := "tm_nektar_" + net + "_dom_"
-	if after, ok := strings.CutPrefix(topic, domPfx); ok {
-		slug := after
-		if len(slug) == 0 || len(slug) > 32 {
+	tok := NetTopicToken(net)
+	domPfx := "tm_nektar_" + tok + "_dom_"
+	if slug, ok := strings.CutPrefix(topic, domPfx); ok {
+		return len(slug) >= 1 && len(slug) <= MaxDomainSlug
+	}
+	ontPfx := "tm_nektar_" + tok + "_ont_"
+	if alpha16, ok := strings.CutPrefix(topic, ontPfx); ok {
+		if len(alpha16) != OntologyAlpha16 {
 			return false
 		}
-		for i := 0; i < len(slug); i++ {
-			if !isTopicSlugByte(slug[i]) {
+		for i := 0; i < len(alpha16); i++ {
+			if !isAlpha16Byte(alpha16[i]) {
 				return false
 			}
 		}
 		return true
 	}
-	ontPfx := "tm_nektar_" + net + "_ont_"
-	if after, ok := strings.CutPrefix(topic, ontPfx); ok {
-		id16 := after
-		if len(id16) != 16 {
-			return false
-		}
-		for i := 0; i < len(id16); i++ {
-			if !isLowerHexByte(id16[i]) {
-				return false
-			}
-		}
-		return true
+	if hall, ok := strings.CutPrefix(topic, TopicPrefix); ok {
+		return CheckMarketHall(hall) == nil
 	}
 	return false
-}
-
-func isTopicSlugByte(c byte) bool {
-	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
-}
-
-func isLowerHexByte(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
 }
 
 // DigestSigner signs 32-byte digests without exposing raw *ec.PrivateKey across package boundaries (ARCH-S1).

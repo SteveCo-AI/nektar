@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/discovery"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/reasoning"
@@ -197,7 +196,6 @@ type dashboardNetSection struct {
 	activeHostURLs []string
 	hostRows       []map[string]any
 	peers          []discovery.PeerInfo
-	bounties       []hub.Bounty
 	liquidity      map[string]any
 }
 
@@ -306,10 +304,6 @@ func (a *App) buildDashboardMarketAndNet(ctx context.Context, listings []store.S
 	if peers == nil {
 		peers = []discovery.PeerInfo{}
 	}
-	bounties := a.toolbox.fetchHubBounties(ctx, activeHostURLs)
-	if bounties == nil {
-		bounties = []hub.Bounty{}
-	}
 	var liquidity map[string]any
 	if a.broker != nil {
 		liquidity = a.broker.LiquidityMetrics() //nolint:contextcheck // market.Broker.LiquidityMetrics has no context parameter
@@ -324,7 +318,6 @@ func (a *App) buildDashboardMarketAndNet(ctx context.Context, listings []store.S
 		activeHostURLs: activeHostURLs,
 		hostRows:       hostRows,
 		peers:          peers,
-		bounties:       bounties,
 		liquidity:      liquidity,
 	}
 }
@@ -374,7 +367,7 @@ func (a *App) buildDashboardAutomation(
 	ops := []map[string]any{}
 	if a.broker != nil {
 		ops = append(ops,
-			map[string]any{"role": "broker", "kind": "sse-market-feed", "state": "running"},
+			map[string]any{"role": "broker", "kind": "overlay-lookup-feed", "state": "running"},
 			map[string]any{"role": "broker", "kind": "nat-bbox-relay", "state": "running"},
 		)
 		if len(listings) > 0 {

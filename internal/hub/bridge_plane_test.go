@@ -1,3 +1,5 @@
+//go:build !windows
+
 package hub
 
 import (
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/template/p2pkh"
@@ -252,10 +255,14 @@ func TestCarrierOutpointJournalAndKillSwitchSweep(t *testing.T) {
 		t.Fatalf("kill-switch sweep Submit failed: %v", err)
 	}
 
-	// Verify carrier 1 was evicted from active events & ls_nektar!
-	evs, _ := node.store.EventsSince(0, nil, 50)
-	if len(evs) != 0 {
-		t.Fatalf("expected retracted carrier to be excluded from EventsSince, got %d", len(evs))
+	// Verify carrier 1 was evicted from ls_nektar!
+	qRaw, _ := json.Marshal(bstack.MarketQuery{Domain: "ops", Kind: bstack.KindWant})
+	ans, lErr := node.Lookup(ctx, &lookup.LookupQuestion{Service: bstack.LookupService, Query: qRaw})
+	if lErr != nil {
+		t.Fatalf("Lookup after sweep: %v", lErr)
+	}
+	if evs, _ := ans.Result.([]bstack.MarketEvent); len(evs) != 0 {
+		t.Fatalf("expected retracted carrier to be evicted from ls_nektar, got %d", len(evs))
 	}
 
 	// Re-submitting carrier 1 after the kill-switch sweep MUST stay refused permanently!

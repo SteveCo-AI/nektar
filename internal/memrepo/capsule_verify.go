@@ -298,6 +298,8 @@ func verifyCapsuleTransitions(cap *MemoryCapsule, rep *CapsuleVerifyReport) bool
 
 type anchorChainCursor struct {
 	prevRp        []byte
+	prevStateQ    []byte
+	hasPrevStateQ bool
 	prevAnchorTx  *transaction.Transaction
 	expectedN     int64
 	isIncremental bool
@@ -306,15 +308,22 @@ type anchorChainCursor struct {
 func initAnchorChainCursor(cap *MemoryCapsule, opts CapsuleVerifyOpts, rep *CapsuleVerifyReport) (anchorChainCursor, bool) {
 	cur := anchorChainCursor{
 		prevRp:        core.Zero32Bytes(),
+		prevStateQ:    core.Zero32Bytes(),
+		hasPrevStateQ: true,
 		isIncremental: cap.BaseAnchorN >= 0 && len(cap.Anchors) > 0 && cap.Anchors[0].N == cap.BaseAnchorN+1,
 	}
 	if !cur.isIncremental {
 		return cur, true
 	}
+	cur.hasPrevStateQ = false
 	cur.expectedN = cap.BaseAnchorN + 1
 	if opts.LocalBaseAnchor != nil && opts.LocalBaseAnchor.N == cap.BaseAnchorN {
 		if rpBytes, err := hex.DecodeString(strings.TrimSpace(opts.LocalBaseAnchor.ChainedHex)); err == nil && len(rpBytes) == 32 {
 			cur.prevRp = rpBytes
+		}
+		if qBytes, err := hex.DecodeString(strings.TrimSpace(opts.LocalBaseAnchor.StateHash)); err == nil && len(qBytes) == 32 {
+			cur.prevStateQ = qBytes
+			cur.hasPrevStateQ = true
 		}
 		if len(opts.LocalBaseAnchor.Beef) > 0 {
 			if _, baseTx, _, err := guard.ParseBEEF(opts.LocalBaseAnchor.Beef, guard.DefaultBound); err == nil && baseTx != nil {
@@ -405,6 +414,16 @@ func (cur *anchorChainCursor) verifyLink(
 	wantRp := core.ChainRpWithTag(st.Tag, cur.prevRp, st.R, st.Size)
 	if !core.EqualBytes(wantRp, st.Rp) {
 		return fmt.Sprintf("anchor n=%d R' chain link broken", a.N)
+	}
+	if cur.hasPrevStateQ && len(a.BatchMetaJSON) > 0 {
+		metaHash, ok := store.RecomputeBatchMetaHash(a.BatchMetaJSON)
+		if !ok {
+			return fmt.Sprintf("anchor n=%d malformed BatchMetaJSON", a.N)
+		}
+		wantQ := core.ChainStateQ(cur.prevStateQ, st.R, metaHash, st.MmrRoot)
+		if !core.EqualBytes(wantQ, st.StateHash) {
+			return fmt.Sprintf("anchor n=%d StateHash Q_n link broken", a.N)
+		}
 	}
 	if cur.prevAnchorTx != nil {
 		if lErr := contracts.VerifyAnchorUTXOLineageWithBEEF(cur.prevAnchorTx, tx, parsedBeef); lErr != nil {
@@ -529,6 +548,8 @@ func verifyCapsuleAnchors(
 		}
 		cur.prevAnchorTx = tx
 		cur.prevRp = st.Rp
+		cur.prevStateQ = append([]byte(nil), st.StateHash...)
+		cur.hasPrevStateQ = true
 		cur.expectedN++
 		rep.AnchorsVerified++
 	}

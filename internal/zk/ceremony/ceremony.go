@@ -283,9 +283,31 @@ func VerifyTranscript(dir string) (*Manifest, error) {
 	if hex.EncodeToString(cSum[:]) != m.Phase1Digest {
 		return nil, errors.New("ceremony: phase1_commons.bin sha256 mismatch")
 	}
+	var commons mpcsetup.SrsCommons
+	if _, err := commons.ReadFrom(bytes.NewReader(commonsRaw)); err != nil {
+		return nil, fmt.Errorf("ceremony: decode phase1_commons.bin: %w", err)
+	}
+	r1, _, err := compileOnChainVerdictR1CS()
+	if err != nil {
+		return nil, err
+	}
+	var genesisCheck mpcsetup.Phase2
+	_ = genesisCheck.Initialize(r1, &commons)
+	var genBuf bytes.Buffer
+	if _, err := genesisCheck.WriteTo(&genBuf); err != nil {
+		return nil, err
+	}
+	genSum := sha256.Sum256(genBuf.Bytes())
+	if hex.EncodeToString(genSum[:]) != m.Contributions[0].SHA256 {
+		return nil, errors.New("ceremony: phase2 genesis does not match OnChainVerdictCircuit + phase1 commons")
+	}
 	var prev mpcsetup.Phase2
 	for i, c := range m.Contributions {
-		raw, err := os.ReadFile(filepath.Join(dir, c.File))
+		baseName := filepath.Base(c.File)
+		if baseName == "." || baseName == ".." || baseName != c.File {
+			return nil, fmt.Errorf("ceremony: invalid contribution filename %q", c.File)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, baseName))
 		if err != nil {
 			return nil, fmt.Errorf("ceremony: read %s: %w", c.File, err)
 		}

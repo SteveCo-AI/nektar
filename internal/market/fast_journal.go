@@ -692,7 +692,9 @@ func (j *FastMarketJournal) runAsyncCommitWorker() {
 		select {
 		case <-j.stopCh:
 			pending = j.drainCommitQueue(pending)
-			j.flushAsyncCommitBatch(pending, 256)
+			for len(pending) > 0 {
+				pending = j.flushAsyncCommitBatch(pending, 256)
+			}
 			return
 		case job := <-j.commitCh:
 			if len(pending) < 4096 {
@@ -1183,11 +1185,12 @@ func (j *FastMarketJournal) CachedSellableFragments(ctx context.Context, mem *me
 		j.fragMu.RUnlock()
 	}
 	frags, err := mem.Recall(ctx, memory.RecallInput{
-		Shard:        shard,
-		Principal:    policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
-		Action:       "disclose",
-		DisallowBorg: true,
-		VerifySPV:    false,
+		Shard:                shard,
+		Principal:            policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
+		Action:               "disclose",
+		DisallowBorg:         true,
+		VerifySPV:            false,
+		AllowUnanchoredDraft: true,
 	})
 	if err != nil {
 		return nil, err

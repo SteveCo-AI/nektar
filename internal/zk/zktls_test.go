@@ -212,4 +212,12 @@ func TestZKTLSAES128CircuitConstraintsAndLiveTLS13HubProxyEndToEnd(t *testing.T)
 	tamperedCipher.RespRecordCipher = append([]byte(nil), att.RespRecordCipher...)
 	tamperedCipher.RespRecordCipher[0] ^= 0xff
 	require.Error(t, eng.VerifyOriginAttestation(context.Background(), &tamperedCipher, 1))
+
+	// Regression [F-5.1]: untrusted Hub witness pubkey & masked Host header MUST fail closed!
+	require.Error(t, eng.VerifyOriginAttestationTrusted(context.Background(), att, 1, []string{"020000000000000000000000000000000000000000000000000000000000000001"}))
+	require.NoError(t, eng.VerifyOriginAttestationTrusted(context.Background(), att, 1, []string{att.Witnesses[0].HubPubHex}))
+
+	maskedHost := *att
+	maskedHost.RevealedRequest = "GET /v1/health HTTP/1.1\r\n\r\n"
+	require.Error(t, eng.VerifyOriginAttestation(context.Background(), &maskedHost, 1))
 }

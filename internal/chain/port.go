@@ -32,12 +32,12 @@ const (
 	Originator = "nektar"
 )
 
-// NektarWalletProfile is the canonical BRC-43/BRC-100 profile for Nektar v0.1.
+// NektarWalletProfile is the canonical BRC-43/BRC-100 profile for Nektar v0.1 (bcommon/docs/registry.md: [1, "nektar"], key "fund", basket "nektar fund").
 // All funding UTXOs derive cleanly from this profile with zero raw private keys leaving the wallet engine.
 var NektarWalletProfile = bwallet.Profile{
-	FundProtocol:   sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryAppAndCounterparty, Protocol: "nektar fund"},
-	FundKeyID:      "nektar-fund",
-	FundBasket:     "nektar funding",
+	FundProtocol:   sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar"},
+	FundKeyID:      "fund",
+	FundBasket:     "nektar fund",
 	Version:        "0.1.0",
 	LegacyPoolFile: "nektar-pool.json",
 }

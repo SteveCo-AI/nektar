@@ -80,13 +80,15 @@ func TestKindAttestationWireAndLookup(t *testing.T) {
 
 	// 4. ls_nektar indexes and filters KindAttestation by SubjectPub and OntologyID.
 	ls := NewMarketLookupService(nil, nil)
-	lock := &script.Script{}
-	_ = lock.AppendOpcodes(script.OpFALSE, script.OpRETURN)
-	_ = lock.AppendPushData(enc)
+	attTx, _, err := BuildMarketCarrierTx(context.Background(), issuerKey, payload, nil, 0)
+	if err != nil {
+		t.Fatalf("BuildMarketCarrierTx: %v", err)
+	}
+	_ = script.OpFALSE
 	if err := ls.OutputAdmittedByTopic(context.Background(), &module.OutputAdmittedByTopic{
 		Topic:         topic,
 		Outpoint:      transaction.Outpoint{Index: 0},
-		LockingScript: lock,
+		LockingScript: attTx.Outputs[0].LockingScript,
 	}); err != nil {
 		t.Fatalf("OutputAdmittedByTopic: %v", err)
 	}

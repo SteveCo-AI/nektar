@@ -15,12 +15,13 @@ const (
 	maxActionDescRunes = 128
 	maxActionLabelLen  = 64
 
-	// Canonical BRC-100 asset-class baskets inside BSV Desktop / go-wallet-toolbox.
+	// Canonical BRC-100 / bcommon/docs/registry.md asset-class baskets inside BSV Desktop / bwallet.
 	// These hold Nektar's stateful covenant & carrier UTXOs (never splitting fungible satoshis).
-	BasketAnchors  = "nektar-anchors"
-	BasketVaults   = "nektar-vaults"
-	BasketEscrows  = "nektar-escrows"
-	BasketCarriers = "nektar-carriers"
+	BasketAnchors   = "nektar-anchors"
+	BasketVaults    = "nektar-vaults"
+	BasketEscrows   = "nektar-escrows"
+	BasketCarriers  = "nektar record funding"
+	BasketTombstone = "nektar kill tombstone"
 )
 
 // AllAssetBaskets lists Nektar's canonical BRC-100 stateful UTXO baskets in display order.

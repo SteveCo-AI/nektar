@@ -68,7 +68,7 @@ func TestWorkspaceTwoTierMerkleAutomatonAndReceiptDowngrade(t *testing.T) {
 		Text:  "Edge gateway listens on port 8080.",
 	})
 	require.NoError(t, err)
-	_, err = svc.AnchorShard(ctx, "ops")
+	ancOps, err := svc.AnchorShard(ctx, "ops")
 	require.NoError(t, err)
 
 	pin, err := svc.PinMemoryToSymbol(ctx, "ops", note.Seq, dir, "gateway.go", "EdgePort")
@@ -112,6 +112,14 @@ func TestWorkspaceTwoTierMerkleAutomatonAndReceiptDowngrade(t *testing.T) {
 
 	vrAfter, err := svc.VerifyReceipt(ctx, ga.ReceiptToken)
 	require.NoError(t, err)
-	require.Equal(t, "amber", vrAfter.Verdict, "commit-boundary AST drift must downgrade citing receipt to amber")
+	require.False(t, vrAfter.OK, "commit-boundary AST drift supersession must invalidate current-tip receipt (§8/§15)")
+	require.Equal(t, "red", vrAfter.Verdict)
 	require.GreaterOrEqual(t, vrAfter.CitationsSuperseded, 1)
+
+	// Historical consensus-height verification at ancOps.BlockHeight remains green (§8/§15)!
+	vrHist, err := svc.VerifyReceiptAtHeight(ctx, ga.ReceiptToken, ancOps.BlockHeight)
+	require.NoError(t, err)
+	require.True(t, vrHist.OK)
+	require.Equal(t, "green", vrHist.Verdict)
+	require.Equal(t, 0, vrHist.CitationsSuperseded)
 }

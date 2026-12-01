@@ -259,13 +259,62 @@ func fetchCitedFragments(cites []FragmentRef, fetch DetailedFragmentFetcher) []f
 	return verifiedFrags
 }
 
+func extractAlphaNumericTokens(s string) []string {
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, strings.ToLower(string(cur)))
+			cur = cur[:0]
+		}
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			cur = append(cur, r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+func hasTokenSubsequence(haystack, needle string) bool {
+	hToks := extractAlphaNumericTokens(haystack)
+	nToks := extractAlphaNumericTokens(needle)
+	if len(nToks) == 0 || len(nToks) > len(hToks) {
+		return false
+	}
+	for i := 0; i <= len(hToks)-len(nToks); i++ {
+		match := true
+		for j := range nToks {
+			if hToks[i+j] != nToks[j] {
+				match = false
+				break
+			}
+		}
+		if !match {
+			continue
+		}
+		// Check negation polarity inside the local +-4 token window around the matched span.
+		winStart := max(0, i-4)
+		winEnd := min(len(hToks), i+len(nToks)+4)
+		winStr := strings.Join(hToks[winStart:winEnd], " ")
+		if hasNegationPolarity(winStr) == hasNegationPolarity(needle) {
+			return true
+		}
+	}
+	return false
+}
+
 func hasExactQuoteMatch(claimText string, frags []fetchedFrag) bool {
 	nt := normText(claimText)
-	if nt == "" {
+	if nt == "" || !isMeaningfulQuote(nt) {
 		return false
 	}
 	for _, vf := range frags {
-		if strings.Contains(normText(vf.text), nt) {
+		nf := normText(vf.text)
+		if strings.Contains(nf, nt) && hasTokenSubsequence(vf.text, claimText) {
 			return true
 		}
 	}
@@ -392,6 +441,8 @@ type Receipt struct {
 	Delegations         []Delegation     `json:"delegations,omitempty"`
 	Payment             *PaymentSummary  `json:"payment,omitempty"`
 	ZKAttestation       *ZKAttestation   `json:"zkAttestation,omitempty"`
+	ZKAttestations      []ZKAttestation  `json:"zkAttestations,omitempty"`
+	ConsensusTime       int64            `json:"consensusTime,omitempty"`
 	IssuerPub           string           `json:"issuerPub,omitempty"`
 	IssuerSig           string           `json:"issuerSig,omitempty"`
 }

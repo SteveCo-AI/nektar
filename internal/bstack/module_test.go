@@ -14,7 +14,7 @@ import (
 	"github.com/lightwebinc/bcommon/module"
 )
 
-func TestMarketOverlayModuleAdmitAndLookup(t *testing.T) {
+func TestMarketOverlayModuleAdmitLookupAndRetirement(t *testing.T) {
 	ctx := context.Background()
 	var events []MarketEvent
 	factory := NewMarketModuleWithLanes("regtest", nil, func(ev MarketEvent) {
@@ -25,7 +25,12 @@ func TestMarketOverlayModuleAdmitAndLookup(t *testing.T) {
 		t.Fatalf("NewMarketModuleWithLanes: %v", err)
 	}
 	if len(mod.Topics) != 16 {
-		t.Fatalf("expected 16 nibble topics, got %d", len(mod.Topics))
+		t.Fatalf("expected 16 BRC-87 shard topics, got %d", len(mod.Topics))
+	}
+	for tp := range mod.Topics {
+		if err := CheckBRC87Topic(tp); err != nil {
+			t.Fatalf("topic %q violates BRC-87: %v", tp, err)
+		}
 	}
 
 	buyerKey, _ := ec.NewPrivateKey()
@@ -48,34 +53,43 @@ func TestMarketOverlayModuleAdmitAndLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cborBytes, err := EncodePayload(payloadWant)
-	if err != nil {
-		t.Fatalf("EncodePayload: %v", err)
-	}
 
-	// Build a minimal tx with OP_FALSE OP_RETURN <cborBytes> on the matching nibble lane.
-	ls := &script.Script{}
-	_ = ls.AppendOpcodes(script.OpFALSE, script.OpRETURN)
-	_ = ls.AppendPushData(cborBytes)
-	tx := transaction.NewTransaction()
-	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: ls})
-	beef := transaction.NewBeef()
-	if _, err := beef.MergeTransaction(tx); err != nil {
-		t.Fatal(err)
-	}
-	txid := tx.TxID()
+	// 1. Inputless 0-input OP_RETURN MUST be refused!
+	cborBytes, _ := EncodePayload(payloadWant)
+	opRet := &script.Script{}
+	_ = opRet.AppendOpcodes(script.OpFALSE, script.OpRETURN)
+	_ = opRet.AppendPushData(cborBytes)
+	badTx := transaction.NewTransaction()
+	badTx.AddOutput(&transaction.TransactionOutput{Satoshis: 0, LockingScript: opRet})
+	badBeef := transaction.NewBeef()
+	_, _ = badBeef.MergeTransaction(badTx)
 	lane := LaneOf("regtest", "finance")
 	tm := mod.Topics[lane]
 	if tm == nil {
 		t.Fatalf("missing topic manager for lane %s", lane)
 	}
+	if _, err := tm.IdentifyAdmissibleOutputs(ctx, badBeef, badTx.TxID(), nil); err == nil {
+		t.Fatal("expected 0-input OP_RETURN transaction to be refused")
+	}
+
+	// 2. Canonical PushDrop carrier ([1, "nektar"], key "record", tag "nk\x02") is admitted!
+	carrierTx, rawBEEF, err := BuildMarketCarrierTx(ctx, buyerKey, payloadWant, nil, 0)
+	if err != nil {
+		t.Fatalf("BuildMarketCarrierTx: %v", err)
+	}
+	beef, _, err := ParseCarrierBEEF(rawBEEF)
+	if err != nil {
+		t.Fatalf("ParseCarrierBEEF: %v", err)
+	}
+	txid := carrierTx.TxID()
 	inst, err := tm.IdentifyAdmissibleOutputs(ctx, beef, txid, nil)
 	if err != nil {
 		t.Fatalf("IdentifyAdmissibleOutputs: %v", err)
 	}
-	if len(inst.OutputsToAdmit) != 1 || inst.OutputsToAdmit[0] != 0 {
-		t.Fatalf("expected output 0 admitted on %s, got %+v", lane, inst.OutputsToAdmit)
+	if len(inst.OutputsToAdmit) != 1 {
+		t.Fatalf("expected 1 output admitted on %s, got %+v", lane, inst.OutputsToAdmit)
 	}
+	vout := inst.OutputsToAdmit[0]
 
 	// Wrong lane must refuse admission!
 	wrongLane := LaneOf("regtest", "dir")
@@ -87,14 +101,15 @@ func TestMarketOverlayModuleAdmitAndLookup(t *testing.T) {
 		t.Fatalf("expected wrong lane %s to admit 0 outputs, got %+v", wrongLane, wrongInst.OutputsToAdmit)
 	}
 
-	// Admit into ls_nektar and verify both Lookup and live SSE callback!
+	// 3. Admit into ls_nektar and verify Lookup!
 	lsvc := mod.Lookups[LookupService]
-	op := transaction.Outpoint{Txid: *txid, Index: 0}
+	op := transaction.Outpoint{Txid: *txid, Index: vout}
 	if err := lsvc.OutputAdmittedByTopic(ctx, &module.OutputAdmittedByTopic{
 		Mode:          module.AdmitLockingScript,
 		Outpoint:      op,
 		Topic:         lane,
-		LockingScript: ls,
+		LockingScript: carrierTx.Outputs[vout].LockingScript,
+		AtomicBEEF:    rawBEEF,
 	}); err != nil {
 		t.Fatalf("OutputAdmittedByTopic: %v", err)
 	}
@@ -109,5 +124,49 @@ func TestMarketOverlayModuleAdmitAndLookup(t *testing.T) {
 	gotEvents, ok := ans.Result.([]MarketEvent)
 	if !ok || len(gotEvents) != 1 {
 		t.Fatalf("expected 1 lookup result, got %#v", ans.Result)
+	}
+
+	// 4. nkr\x01 RetirementAd from original author retires want-001!
+	ret := RetirementAd{
+		TargetID: "want-001",
+		Target:   string(KindWant),
+		Pub:      buyerPub,
+		Net:      "regtest",
+		Domains:  []string{"finance"},
+		Exp:      time.Now().Add(time.Hour).UnixMilli(),
+	}
+	rSig, err := SignArtifact(buyerKey, ret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rPayload, err := NewRetirementPayload(SignedRetirement{Retirement: ret, Sig: rSig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retTx, retBEEF, err := BuildMarketCarrierTx(ctx, buyerKey, rPayload, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retParsedBeef, _, err := ParseCarrierBEEF(retBEEF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retInst, err := tm.IdentifyAdmissibleOutputs(ctx, retParsedBeef, retTx.TxID(), nil)
+	if err != nil || len(retInst.OutputsToAdmit) != 1 {
+		t.Fatalf("retirement IdentifyAdmissibleOutputs: inst=%+v err=%v", retInst, err)
+	}
+	rv := retInst.OutputsToAdmit[0]
+	if err := lsvc.OutputAdmittedByTopic(ctx, &module.OutputAdmittedByTopic{
+		Mode:          module.AdmitLockingScript,
+		Outpoint:      transaction.Outpoint{Txid: *retTx.TxID(), Index: rv},
+		Topic:         lane,
+		LockingScript: retTx.Outputs[rv].LockingScript,
+		AtomicBEEF:    retBEEF,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ansAfter, _ := lsvc.Lookup(ctx, &lookup.LookupQuestion{Service: LookupService, Query: qBytes})
+	if len(ansAfter.Result.([]MarketEvent)) != 0 {
+		t.Fatalf("expected want-001 retired, got %+v", ansAfter.Result)
 	}
 }

@@ -91,6 +91,9 @@ func TestNektarMemoryFullEndToEndLifecycle(t *testing.T) {
 	if err != nil || !sec1.Encrypted || sec1.BorgEpoch != 1 {
 		t.Fatalf("expected epoch 1 encrypted fragment, got %+v err=%v", sec1, err)
 	}
+	if _, err := svc.AnchorShard(ctx, "vault"); err != nil {
+		t.Fatalf("AnchorShard(vault #0): %v", err)
+	}
 	// Bob can read epoch 1.
 	bobRec1, _ := svc.Recall(ctx, RecallInput{Shard: "vault", CallerPub: bobPub})
 	if len(bobRec1) != 1 || bobRec1[0].Text != "Epoch 1 secret key rotation schedule." {
@@ -108,6 +111,9 @@ func TestNektarMemoryFullEndToEndLifecycle(t *testing.T) {
 	})
 	if err != nil || sec2.BorgEpoch != 2 {
 		t.Fatalf("expected epoch 2 encrypted fragment, got %+v err=%v", sec2, err)
+	}
+	if _, err := svc.AnchorShard(ctx, "vault"); err != nil {
+		t.Fatalf("AnchorShard(vault #1): %v", err)
 	}
 	// Revoked Bob must NOT decrypt any group fragments (neither epoch 1 nor epoch 2); owner sees both!
 	bobRec2, _ := svc.Recall(ctx, RecallInput{Shard: "vault", CallerPub: bobPub})

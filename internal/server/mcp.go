@@ -139,10 +139,6 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 	addMCPTool(srv, "runSkill",
 		"Execute a verified Active .nkt WebAssembly skill inside Nektar's pure-Go wazero sandbox under live Cedar capability policy and return output plus a signed nektarx1.* ExecutionReceipt.",
 		func(ctx context.Context, in RunSkillToolInput) (any, error) { return tb.ExecRunSkill(ctx, in) })
-
-	addMCPTool(srv, "attestWebOrigin",
-		"Fetch an HTTPS URL through a blind-witness LightBSV Hub (/v1/zktls/proxy), redact private headers in ZK, generate a Gear 1 BN254 PLONK origin proof (zktls_origin_v1 / zktls_aes128_origin_v1), and commit the origin-witnessed excerpt to a Memory Repo.",
-		func(ctx context.Context, in memory.AttestWebOriginInput) (any, error) { return tb.ExecAttestWebOrigin(ctx, in) })
 }
 
 func registerMCPOperatorTools(srv *mcp.Server, tb *Toolbox) {

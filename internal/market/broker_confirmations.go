@@ -15,6 +15,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/contracts"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -171,7 +172,7 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 		log.Printf("market: seal confirmed claim key for offer %s failed: %v", sale.OfferID, sealErr)
 		return
 	}
-	sellerReceipt, sellerReceiptJSON := b.buildSignedSellerConfirmReceipt(ctx, sale, entry.BuyerPub, txid)
+	sellerReceipt, sellerReceiptJSON := b.buildSignedSellerConfirmReceipt(ctx, entry, sale, entry.BuyerPub, txid)
 	if err := b.persistAndNotifySellerSettled(ctx, sellerSettleInput{
 		Sale:              sale,
 		BuyerPub:          entry.BuyerPub,
@@ -311,23 +312,40 @@ func (b *Broker) claimDeferredEscrowOnConfirm(ctx context.Context, txid string, 
 	return claimTxID, claimTxBEEFHex, true
 }
 
-func (b *Broker) buildSignedSellerConfirmReceipt(ctx context.Context, sale *pendingSale, buyerPub, txid string) (*DealReceipt, []byte) {
+func (b *Broker) buildSignedSellerConfirmReceipt(ctx context.Context, entry *pendingConfirmEntry, sale *pendingSale, buyerPub, txid string) (*DealReceipt, []byte) {
 	sellerSignPub := b.engine.salePubHex()
 	if sellerSignPub == "" {
 		return nil, nil
 	}
+	offerDigestHex := hex.EncodeToString(core.DSHA256(core.Concat(
+		[]byte("nektar:offer-digest:v1"),
+		core.Field([]byte(sale.OfferID)),
+		core.Field([]byte(sale.SaleOffer.KeyCommitment)),
+		core.Field([]byte(sale.SaleOffer.OfferSig)),
+		core.U64LE(sale.SaleOffer.Config.Price),
+	)))
+	receiptDealID := ""
+	var outIdx uint32
+	if entry != nil {
+		receiptDealID = strings.TrimSpace(entry.WantID)
+		outIdx = entry.EscrowVout
+	}
+	if receiptDealID == "" {
+		receiptDealID = sale.WantID
+	}
 	dr := DealReceipt{
-		Version:         1,
-		DealID:          sale.WantID,
-		OfferID:         sale.OfferID,
-		BuyerPub:        buyerPub,
-		SellerPub:       sellerSignPub,
-		PriceSats:       sale.SaleOffer.Config.Price,
-		OfferDigestHash: sha256CanonicalHex(sale.SaleOffer),
-		PaymentTxID:     txid,
-		KeyCommitment:   sale.SaleOffer.KeyCommitment,
-		NMU:             sale.OfferNMU,
-		SettledAt:       time.Now().Unix(),
+		Version:            1,
+		DealID:             receiptDealID,
+		OfferID:            sale.OfferID,
+		BuyerPub:           buyerPub,
+		SellerPub:          sellerSignPub,
+		PriceSats:          sale.SaleOffer.Config.Price,
+		OfferDigestHash:    offerDigestHex,
+		PaymentTxID:        txid,
+		PaymentOutputIndex: outIdx,
+		KeyCommitment:      sale.SaleOffer.KeyCommitment,
+		NMU:                sale.OfferNMU,
+		SettledAt:          time.Now().Unix(),
 	}
 	if sale.ProofBundle != nil {
 		dr.FragmentLeaf = sale.ProofBundle.Leaf

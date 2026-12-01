@@ -49,6 +49,7 @@ type SpendGuardOpts struct {
 	MaxFeeSatsPerTx uint64        // per-tx miner fee ceiling (0 = DefaultMaxFeeSatsPerTx)
 	MaxSpendSatsDay uint64        // UTC daily spend ceiling (0 = NEKTAR_MAX_SPEND_SATS_DAY or DefaultMaxSpendSatsDay)
 	MinInterval     time.Duration // minimum spacing between broadcasts
+	ReservationTTL  time.Duration // optional TTL for uncertain pre-broadcast reservations (0 = 15m default)
 	StatePath       string        // optional persisted daily spend ledger (append-only NDJSON, legacy JSON compatible)
 	Journal         SpendJournal  // optional fast WAL journal (takes precedence over StatePath when set)
 	Now             func() time.Time
@@ -103,29 +104,32 @@ type spendLogEntry struct {
 	TS        int64  `json:"ts,omitempty"`
 }
 
+const DefaultReservationTTL = 15 * time.Minute
+
 // SpendGuard is the mandatory fail-closed spend circuit breaker sitting in
 // front of every live transaction broadcaster.
 type SpendGuard struct {
-	mu            sync.Mutex
-	maxFeePerTx   uint64
-	maxSpendDay   uint64
-	minInterval   time.Duration
-	statePath     string
-	journal       SpendJournal
-	logFile       *os.File
-	now           func() time.Time
-	dayKey        string
-	spentToday    uint64
-	reservedToday uint64
-	lastBroadcast time.Time
-	txSpend       map[string]uint64
-	txCount       int
-	reservations  map[string]spendReservation
-	resSeq        uint64
-	needsCompact  bool
-	usesWallClock bool
-	corruptErr    error
-	preCheck      atomic.Pointer[func() error]
+	mu             sync.Mutex
+	maxFeePerTx    uint64
+	maxSpendDay    uint64
+	minInterval    time.Duration
+	reservationTTL time.Duration
+	statePath      string
+	journal        SpendJournal
+	logFile        *os.File
+	now            func() time.Time
+	dayKey         string
+	spentToday     uint64
+	reservedToday  uint64
+	lastBroadcast  time.Time
+	txSpend        map[string]uint64
+	txCount        int
+	reservations   map[string]spendReservation
+	resSeq         uint64
+	needsCompact   bool
+	usesWallClock  bool
+	corruptErr     error
+	preCheck       atomic.Pointer[func() error]
 }
 
 // SetPreCheck registers an optional fail-closed external pre-spend gate (e.g. autonomy Watchdog
@@ -173,17 +177,22 @@ func NewSpendGuard(opts SpendGuardOpts) *SpendGuard {
 		nowFn = time.Now
 		usesWall = true
 	}
+	resTTL := opts.ReservationTTL
+	if resTTL <= 0 {
+		resTTL = DefaultReservationTTL
+	}
 	g := &SpendGuard{
-		maxFeePerTx:   maxFee,
-		maxSpendDay:   maxDay,
-		minInterval:   opts.MinInterval,
-		statePath:     opts.StatePath,
-		journal:       opts.Journal,
-		now:           nowFn,
-		usesWallClock: usesWall,
-		dayKey:        nowFn().UTC().Format("2006-01-02"),
-		txSpend:       make(map[string]uint64, 256),
-		reservations:  make(map[string]spendReservation, 64),
+		maxFeePerTx:    maxFee,
+		maxSpendDay:    maxDay,
+		minInterval:    opts.MinInterval,
+		reservationTTL: resTTL,
+		statePath:      opts.StatePath,
+		journal:        opts.Journal,
+		now:            nowFn,
+		usesWallClock:  usesWall,
+		dayKey:         nowFn().UTC().Format("2006-01-02"),
+		txSpend:        make(map[string]uint64, 256),
+		reservations:   make(map[string]spendReservation, 64),
 	}
 	g.load()
 	return g
@@ -567,10 +576,32 @@ func (g *SpendGuard) compactLocked(_ spendLogEntry) error {
 	return nil
 }
 
+func (g *SpendGuard) pruneExpiredReservationsLocked(now time.Time) {
+	if g.reservationTTL <= 0 || len(g.reservations) == 0 {
+		return
+	}
+	var activeReserved uint64
+	changed := false
+	for id, res := range g.reservations {
+		if now.Sub(res.createdAt) > g.reservationTTL {
+			delete(g.reservations, id)
+			changed = true
+			continue
+		}
+		activeReserved = addSaturatingUint64(activeReserved, res.amount)
+	}
+	if changed {
+		g.reservedToday = activeReserved
+		g.needsCompact = true
+	}
+}
+
 func (g *SpendGuard) rollDayLocked(now time.Time) {
 	today := now.UTC().Format("2006-01-02")
 	// DDIA Ch. 8 monotonic UTC day floor: ISO-8601 dates sort lexicographically, so a backward
 	// NTP clock step across UTC midnight MUST NOT reset spentToday or reservedToday.
+	// Active in-flight reservations from just before UTC midnight carry forward so two concurrent
+	// broadcasts straddling 00:00:00 UTC can never commit 2x MaxSpendSatsDay or erase MinInterval.
 	if today > g.dayKey {
 		g.dayKey = today
 		g.spentToday = 0
@@ -578,7 +609,7 @@ func (g *SpendGuard) rollDayLocked(now time.Time) {
 		clear(g.txSpend)
 		var activeReserved uint64
 		for id, res := range g.reservations {
-			if res.dayKey != today {
+			if g.reservationTTL > 0 && now.Sub(res.createdAt) > g.reservationTTL {
 				delete(g.reservations, id)
 				continue
 			}
@@ -586,7 +617,9 @@ func (g *SpendGuard) rollDayLocked(now time.Time) {
 		}
 		g.reservedToday = activeReserved
 		g.needsCompact = true
+		return
 	}
+	g.pruneExpiredReservationsLocked(now)
 }
 
 func (g *SpendGuard) effectiveLastBroadcastLocked() time.Time {

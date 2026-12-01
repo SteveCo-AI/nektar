@@ -148,6 +148,9 @@ func TestShardValidationAndPackVerificationHardening(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("expected encrypted Borg group to reload seamlessly after restart: %v", err)
 	}
+	if _, err := memReload.AnchorShard(ctx, "vault-reloaded"); err != nil {
+		t.Fatalf("AnchorShard(vault-reloaded): %v", err)
+	}
 	reloadedRec, err := memReload.Recall(ctx, RecallInput{Shard: "vault-reloaded", CallerPub: port.IdentityPubHex()})
 	if err != nil || len(reloadedRec) != 1 || reloadedRec[0].Text != "post-restart encrypted secret" {
 		t.Fatalf("expected reloaded Borg group to decrypt seamlessly, got %+v err=%v", reloadedRec, err)

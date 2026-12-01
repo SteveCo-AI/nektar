@@ -413,9 +413,86 @@ func (s *Service) ForgetAuthorized(ctx context.Context, shard string, seq int64,
 	if err != nil {
 		return err
 	}
+	// Paper §11: rotate forward-secure CLKA epoch so prior key envelopes cannot protect future disclosures,
+	// append a signed AORG retraction vertex into __revocations__, and reconcile impacted citing receipts.
+	if rec.LatticeEpoch > 0 && s.lattice != nil {
+		_, _ = s.lattice.RotateEpoch(shard)
+	}
+	_ = s.appendRetractionVertex(ctx, rec, authorPubHex, now)
 	s.invalidateProjectionCache()
+	_, _ = s.ReconcileRevisedReceipts(ctx, shard, seq)
 	if bus := s.EventBus(); bus != nil {
 		bus.Publish("shard:"+shard, "fragment_forgotten", map[string]any{"shard": shard, "seq": seq})
 	}
 	return nil
+}
+
+func (s *Service) appendRetractionVertex(ctx context.Context, target store.FragmentRecord, authorPubHex string, now int64) error {
+	if s == nil || s.db == nil || s.port == nil {
+		return nil
+	}
+	bodyJSON, err := core.CanonicalJSON(map[string]any{
+		"kind":        "retraction",
+		"targetShard": target.Shard,
+		"targetSeq":   target.Seq,
+		"targetHdp":   target.HDP,
+		"targetLeaf":  target.Leaf,
+		"timestamp":   now,
+	})
+	if err != nil {
+		return err
+	}
+	prov := core.Provenance{
+		Source:    "retraction",
+		Time:      now,
+		ModelID:   s.modelID.Provider + "/" + s.modelID.Release,
+		SignerPub: authorPubHex,
+		Refines: []core.RefinementEdge{{
+			TargetShard: target.Shard,
+			TargetSeq:   target.Seq,
+			TargetHDP:   target.HDP,
+			TargetLeaf:  target.Leaf,
+			Kind:        core.RefinementSupersedes,
+			Reason:      "retracted",
+		}},
+	}
+	sigBytes, err := s.port.SignDigest(ctx, core.ProvenanceDigest(bodyJSON, prov))
+	if err != nil {
+		return err
+	}
+	prov.Signature = sigBytes
+	provBytes := core.SerializeProvenance(prov)
+	hdp := core.ComputeHDPV2(bodyJSON, prov)
+	hdpHex := core.ToHex(hdp)
+	mpe, mErr := buildCommittedFragmentMPE(fragmentMPESpec{
+		shard:       RevocationsShard,
+		hdpHex:      hdpHex,
+		prov:        prov,
+		level:       0,
+		class:       "retraction",
+		dataHashHex: core.ToHex(core.SHA256(bodyJSON)),
+	})
+	if mErr != nil || mpe == nil {
+		return mErr
+	}
+	leaf := core.ComputeLeaf(core.Fragment{
+		Data:       bodyJSON,
+		Provenance: prov,
+		HDP:        hdp,
+		MPERoot:    mpe.Root,
+	})
+	_, _, err = s.db.AppendFragment(store.FragmentRecord{
+		Shard:      RevocationsShard,
+		HDP:        hdpHex,
+		Leaf:       core.ToHex(leaf),
+		MPERoot:    mpe.RootHex,
+		Data:       bodyJSON,
+		Provenance: provBytes,
+		Class:      "retraction",
+		Public:     true,
+		BatchN:     -1,
+		LeafIndex:  -1,
+		CreatedAt:  now,
+	})
+	return err
 }

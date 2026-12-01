@@ -182,7 +182,7 @@ func resolveChainTailLinkTx(i int, chainLen int, link AnchorLink, anchorTx *tran
 	}
 }
 
-func verifyChainTailLinkState(i int, link AnchorLink, wantMmrHex string, curLinkTx *transaction.Transaction, state *AnchorState, rBytes, rpBytes []byte) *VerifyResult {
+func verifyChainTailLinkState(i int, link AnchorLink, wantMmrHex, wantStateHex string, curLinkTx *transaction.Transaction, state *AnchorState, rBytes, rpBytes []byte) *VerifyResult {
 	if len(curLinkTx.Outputs) == 0 || curLinkTx.Outputs[0] == nil || curLinkTx.Outputs[0].LockingScript == nil {
 		return &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("chainTail tx at n=%d missing output 0", i)}
 	}
@@ -194,11 +194,48 @@ func verifyChainTailLinkState(i int, link AnchorLink, wantMmrHex string, curLink
 		curSt.N != link.N || curSt.Size != link.Size ||
 		!core.EqualBytes(curSt.R, rBytes) || !core.EqualBytes(curSt.Rp, rpBytes) ||
 		(link.StateHash != "" && !strings.EqualFold(hex.EncodeToString(curSt.StateHash), link.StateHash)) ||
+		(wantStateHex != "" && !strings.EqualFold(hex.EncodeToString(curSt.StateHash), wantStateHex)) ||
 		(link.MmrRoot != "" && !strings.EqualFold(hex.EncodeToString(curSt.MmrRoot), link.MmrRoot)) ||
 		(len(curSt.MmrRoot) == 32 && !core.EqualBytes(curSt.MmrRoot, core.Zero32Bytes()) && !strings.EqualFold(hex.EncodeToString(curSt.MmrRoot), wantMmrHex)) {
 		return &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("chainTail tx at n=%d locking script state mismatches link fields", i)}
 	}
 	return nil
+}
+
+func chainTailCarriesBatchMeta(tail []AnchorLink) bool {
+	for _, l := range tail {
+		if strings.TrimSpace(l.BatchMetaHash) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyChainTailStateQStep(i int, link AnchorLink, requireMeta bool, prevStateQ, rBytes, mmrRoot []byte) ([]byte, string, *VerifyResult) {
+	metaTrim := strings.TrimSpace(link.BatchMetaHash)
+	if metaTrim == "" {
+		if requireMeta {
+			return nil, "", &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("missing batchMetaHash at n=%d in Q_n chain", i)}
+		}
+		if link.StateHash != "" {
+			stBytes, err := hex.DecodeString(link.StateHash)
+			if err != nil || len(stBytes) != 32 {
+				return nil, "", &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("invalid stateHash hex at n=%d", i)}
+			}
+			return stBytes, "", nil
+		}
+		return prevStateQ, "", nil
+	}
+	metaBytes, err := hex.DecodeString(metaTrim)
+	if err != nil || len(metaBytes) != 32 {
+		return nil, "", &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("invalid batchMetaHash hex at n=%d", i)}
+	}
+	wantQ := core.ChainStateQ(prevStateQ, rBytes, metaBytes, mmrRoot)
+	wantQHex := hex.EncodeToString(wantQ)
+	if link.StateHash != "" && !strings.EqualFold(link.StateHash, wantQHex) {
+		return nil, "", &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("StateHash Q_n link broken at n=%d", i)}
+	}
+	return wantQ, wantQHex, nil
 }
 
 func verifyChainTail(bundle ProofBundle, anchorTx *transaction.Transaction, parsedBeef *transaction.Beef, state *AnchorState) *VerifyResult {
@@ -213,7 +250,13 @@ func verifyChainTail(bundle ProofBundle, anchorTx *transaction.Transaction, pars
 		(last.MmrRoot != "" && !strings.EqualFold(last.MmrRoot, hex.EncodeToString(state.MmrRoot))) {
 		return &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: "chainTail head mismatches on-chain anchor"}
 	}
+	requireMeta := chainTailCarriesBatchMeta(bundle.ChainTail) || strings.TrimSpace(bundle.Anchor.BatchMetaHash) != ""
+	if strings.TrimSpace(bundle.Anchor.BatchMetaHash) != "" && last.BatchMetaHash != "" &&
+		!strings.EqualFold(bundle.Anchor.BatchMetaHash, last.BatchMetaHash) {
+		return &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: "anchor batchMetaHash mismatches chainTail head"}
+	}
 	prevRp := core.Zero32Bytes()
+	prevStateQ := core.Zero32Bytes()
 	mmr, _ := core.NewMMR(nil)
 	var prevLinkTx *transaction.Transaction
 	for i, link := range bundle.ChainTail {
@@ -231,9 +274,14 @@ func verifyChainTail(bundle ProofBundle, anchorTx *transaction.Transaction, pars
 		if _, mErr := mmr.Append(rBytes); mErr != nil {
 			return &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("MMR append failed at n=%d", i)}
 		}
-		wantMmrHex := hex.EncodeToString(mmr.Root())
+		mmrRoot := mmr.Root()
+		wantMmrHex := hex.EncodeToString(mmrRoot)
 		if link.MmrRoot != "" && !strings.EqualFold(link.MmrRoot, wantMmrHex) {
 			return &VerifyResult{OK: false, Reason: "ChainInconsistent", Detail: fmt.Sprintf("MmrRoot link broken at n=%d", i)}
+		}
+		nextQ, wantStateHex, qFail := verifyChainTailStateQStep(i, link, requireMeta, prevStateQ, rBytes, mmrRoot)
+		if qFail != nil {
+			return qFail
 		}
 		curLinkTx, curLinkBeef, fail := resolveChainTailLinkTx(i, len(bundle.ChainTail), link, anchorTx, parsedBeef)
 		if fail != nil {
@@ -252,12 +300,13 @@ func verifyChainTail(bundle ProofBundle, anchorTx *transaction.Transaction, pars
 					return &VerifyResult{OK: false, Reason: "UTXOLineageBroken", Detail: fmt.Sprintf("anchor n=%d failed UTXO spend lineage: %v", i, lErr)}
 				}
 			}
-			if fail := verifyChainTailLinkState(i, link, wantMmrHex, curLinkTx, state, rBytes, rpBytes); fail != nil {
+			if fail := verifyChainTailLinkState(i, link, wantMmrHex, wantStateHex, curLinkTx, state, rBytes, rpBytes); fail != nil {
 				return fail
 			}
 		}
 		prevLinkTx = curLinkTx
 		prevRp = rpBytes
+		prevStateQ = nextQ
 	}
 	return nil
 }

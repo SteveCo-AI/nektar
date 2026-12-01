@@ -230,12 +230,25 @@ func TestPureGoZK_MultiNodeE2E(t *testing.T) {
 	})
 
 	t.Run("PrivateZKReceipt_HTTP_Verify_And_NullifierReplay", func(t *testing.T) {
+		authKP, _ := clearance.GenerateKeyPair()
+		hs, _ := clearance.SampleHolderSecret()
+		pt, _ := clearance.HolderKeyFromSecret(hs)
+		cred, _ := clearance.Issue(authKP, pt, "zk-ops", 3, uint64(time.Now().Add(time.Hour).Unix()))
+		if err := seller.mem.RegisterTrustedZKAuthority(cred.AuthorityPubHex); err != nil {
+			t.Fatalf("RegisterTrustedZKAuthority: %v", err)
+		}
+
 		gaRes, err := seller.mem.GroundedAnswer(ctx, memory.GroundedAnswerInput{
 			Claims: []reasoning.Claim{{
 				Text:  fragText,
 				Cites: []reasoning.FragmentRef{{Shard: "zk-ops", Seq: remRes.Seq}},
 			}},
 			PrivateMode: true,
+			ZKClearance: &memory.ZKClearanceInput{
+				HolderSecretHex: hex.EncodeToString(hs.Bytes()),
+				Credential:      cred,
+				RequiredLevel:   2,
+			},
 		})
 		if err != nil {
 			t.Fatalf("GroundedAnswer PrivateMode: %v", err)
@@ -270,10 +283,6 @@ func TestPureGoZK_MultiNodeE2E(t *testing.T) {
 		}
 
 		// Anti-replay SQLite nullifier check: 1st consume succeeds, 2nd replay rejected!
-		authKP, _ := clearance.GenerateKeyPair()
-		hs, _ := clearance.SampleHolderSecret()
-		pt, _ := clearance.HolderKeyFromSecret(hs)
-		cred, _ := clearance.Issue(authKP, pt, "zk-ops", 3, uint64(time.Now().Add(time.Hour).Unix()))
 		env, nullHex, err := seller.mem.ProveMembershipClearance(ctx, "zk-ops", remRes.Seq, hs, cred, 2, "replay-q-e2e")
 		if err != nil {
 			t.Fatalf("ProveMembershipClearance: %v", err)

@@ -97,18 +97,38 @@ func loadOrCreateWorkflowKey(dataDir string, inMem bool) ([32]byte, error) {
 		return key, nil
 	}
 	keyPath := filepath.Join(dataDir, "workflows.key")
-	if existing, err := os.ReadFile(keyPath); err == nil {
+	existing, err := os.ReadFile(keyPath)
+	if err == nil {
 		decoded, dErr := hex.DecodeString(strings.TrimSpace(string(existing)))
-		if dErr == nil && len(decoded) == 32 && [32]byte(decoded) != ([32]byte{}) {
-			return [32]byte(decoded), nil
+		if dErr != nil || len(decoded) != 32 || [32]byte(decoded) == ([32]byte{}) {
+			return [32]byte{}, fmt.Errorf("deals: corrupt workflows.key at %s (refusing fail-open overwrite)", keyPath)
 		}
+		return [32]byte(decoded), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return [32]byte{}, fmt.Errorf("deals: read workflows.key: %w", err)
 	}
 	if _, err := io.ReadFull(rand.Reader, key[:]); err != nil {
 		return [32]byte{}, err
 	}
 	tmpPath := keyPath + ".tmp"
-	if err := os.WriteFile(tmpPath, []byte(hex.EncodeToString(key[:])+"\n"), 0o600); err != nil {
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("deals: create workflows.key: %w", err)
+	}
+	if _, err := f.WriteString(hex.EncodeToString(key[:]) + "\n"); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
 		return [32]byte{}, fmt.Errorf("deals: write workflows.key: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return [32]byte{}, fmt.Errorf("deals: sync workflows.key: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return [32]byte{}, fmt.Errorf("deals: close workflows.key: %w", err)
 	}
 	if err := os.Rename(tmpPath, keyPath); err != nil {
 		_ = os.Remove(tmpPath)

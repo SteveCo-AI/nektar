@@ -54,6 +54,7 @@ type Runtime struct {
 	started bool
 	closed  bool
 	cancel  context.CancelFunc
+	bgWG    sync.WaitGroup
 }
 
 // NewRuntime opens <dataDir>/workflows.sqlite in WAL + immediate-txlock mode (or a named pure-Go
@@ -190,7 +191,9 @@ func (r *Runtime) Start(parentCtx context.Context) error {
 	// Automatically prune completed workflow history older than 30 minutes so workflows.sqlite
 	// stays bounded under 24/7 high-TPS deal execution.
 	if r.client != nil {
+		r.bgWG.Add(1)
 		go func() {
+			defer r.bgWG.Done()
 			if err := r.client.StartAutoExpiration(wCtx, 30*time.Minute); err != nil && wCtx.Err() == nil {
 				slog.Warn("deals: workflow auto-expiration exited", "err", err)
 			}
@@ -211,7 +214,7 @@ func (r *Runtime) IsRunning() bool {
 	return r.started && !r.closed
 }
 
-// Close stops the embedded worker, waits for in-flight tasks to drain cleanly (bounded to 10s), and closes workflows.sqlite.
+// Close stops the embedded worker, waits for in-flight tasks and auto-expiration to finish cleanly, and closes workflows.sqlite.
 func (r *Runtime) Close() error {
 	if r == nil {
 		return nil
@@ -229,16 +232,11 @@ func (r *Runtime) Close() error {
 	if cancel != nil {
 		cancel()
 	}
-	if wasStarted && r.worker != nil {
-		done := make(chan struct{})
-		go func() {
+	if wasStarted {
+		if r.worker != nil {
 			_ = r.worker.WaitForCompletion()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
 		}
+		r.bgWG.Wait()
 	}
 	if r.backend != nil {
 		_ = r.backend.Close()

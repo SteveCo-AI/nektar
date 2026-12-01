@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -283,17 +284,28 @@ func cmdAnchor(args []string) error {
 func cmdVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ExitOnError)
 	token := fs.String("token", "", "Receipt token (nektarr1.... or nektardr1....)")
+	bundlePath := fs.String("bundle", "", "Verify a standalone offline §16 AuditBundle JSON file (zero SQLite required)")
+	exportBundle := fs.String("export-bundle", "", "Export a self-contained §16 AuditBundle JSON file for -token")
+	trustedDAGRoot := fs.String("policy-dag-root", "", "Optional pinned 64-hex PolicyDAG Merkle root for -bundle")
 	netName := fs.String("network", "", "Network for SPV verification (testnet|main|memory)")
-	offlineStructural := fs.Bool("offline-structural", false, "Skip witnessed PoW header verification on .nkt capsules")
+	offlineStructural := fs.Bool("offline-structural", false, "Skip witnessed PoW header verification on .nkt capsules / bundles")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	pos, err := parseMemoryArgs(fs, args)
 	if err != nil {
 		return err
 	}
 
+	if bp := strings.TrimSpace(*bundlePath); bp != "" {
+		return verifyAuditBundleFileCLI(bp, *netName, *offlineStructural, *trustedDAGRoot)
+	}
+
 	target := strings.TrimSpace(*token)
 	if target == "" && len(pos) > 0 {
 		target = strings.TrimSpace(pos[0])
+	}
+
+	if outPath := strings.TrimSpace(*exportBundle); outPath != "" {
+		return exportAuditBundleFileCLI(target, outPath, *dataDir)
 	}
 
 	// 1. Deal receipt token (nektardr1.*)
@@ -401,6 +413,66 @@ func verifyCapsuleFileCLI(filePath, netFlag string, offlineStructural bool) erro
 		return fmt.Errorf("capsule verification failed: %s", rep.Reason)
 	}
 	return nil
+}
+
+func verifyAuditBundleFileCLI(filePath, netFlag string, offlineStructural bool, trustedDAGRoot string) error {
+	netName := strings.TrimSpace(netFlag)
+	if netName == "" {
+		netName = envOr("NEKTAR_NETWORK", "testnet")
+	}
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return err
+	}
+	var bundle memory.AuditBundle
+	if err := json.Unmarshal(raw, &bundle); err != nil {
+		return fmt.Errorf("parse AuditBundle JSON: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	tracker, memoryMode, err := buildVerifyTracker(netName, offlineStructural)
+	if err != nil {
+		return err
+	}
+	ver, err := memory.VerifyAuditBundle(ctx, &bundle, memory.AuditVerifyOptions{
+		Tracker:              tracker,
+		OfflineStructural:    memoryMode,
+		TrustedPolicyDAGRoot: strings.TrimSpace(trustedDAGRoot),
+	})
+	if err != nil {
+		return err
+	}
+	if err := printJSON(ver); err != nil {
+		return err
+	}
+	if !ver.OK {
+		return fmt.Errorf("AuditBundle verification failed: %s", ver.Reason)
+	}
+	return nil
+}
+
+func exportAuditBundleFileCLI(tok, outPath, dataDir string) error {
+	if tok == "" {
+		return errors.New("verify -export-bundle requires a receipt token (-token nektarr1....)")
+	}
+	ctx := context.Background()
+	rt, err := openRuntime(ctx, "", dataDir, DefaultLocalPort)
+	if err != nil {
+		return err
+	}
+	defer rt.closeFn()
+	bundle, err := rt.mem.ExportAuditBundle(ctx, tok, "", true)
+	if err != nil {
+		return err
+	}
+	encoded, err := json.MarshalIndent(bundle, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(outPath, encoded, 0o600); err != nil {
+		return err
+	}
+	return printJSON(map[string]any{"ok": true, "path": outPath, "bundleHash": bundle.BundleHash})
 }
 
 func buildVerifyTracker(netName string, offlineStructural bool) (chaintracker.ChainTracker, bool, error) {

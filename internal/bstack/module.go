@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 	sdkpushdrop "github.com/bsv-blockchain/go-sdk/transaction/template/pushdrop"
 	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/module"
-	"github.com/lightwebinc/bcommon/record"
 
 	"github.com/kryptokrates/nektar/internal/nmu"
 )
@@ -37,12 +35,19 @@ type MarketEvent struct {
 	BuyerPub   string        `json:"-"` // optional OfferAd recipient pubkey for targeted Hub SSE delivery
 }
 
-// MarketTopicManager implements lightwebinc/bcommon/module.TopicManager for one `tm_nektar_<net>_<nibble>` lane.
+// FundingOutpointTracker enforces 1-carrier-per-funding-outpoint and kill-switch sweep retraction
+// inside MarketTopicManager (Paper 011 §6 / bbox module parity, zero external SQLite required).
+type FundingOutpointTracker interface {
+	CheckFundingSlot(fundingOutpoint, carrierTxid string) error
+}
+
+// MarketTopicManager implements lightwebinc/bcommon/module.TopicManager for one `tm_nektar_*` lane or hall.
 type MarketTopicManager struct {
-	Net    string
-	Topic  string
-	Nibble string
-	Now    func() time.Time
+	Net       string
+	Topic     string
+	Nibble    string
+	Outpoints FundingOutpointTracker
+	Now       func() time.Time
 }
 
 func (m *MarketTopicManager) now() time.Time {
@@ -52,35 +57,44 @@ func (m *MarketTopicManager) now() time.Time {
 	return time.Now()
 }
 
-// ExtractNkt1Payload extracts the nkt1 canonical CBOR payload from a PushDrop locking script or OP_RETURN data push.
-func ExtractNkt1Payload(s *script.Script) (MarketPayload, bool, error) {
+// ExtractMarketPayload extracts a canonical Nektar CBOR record from a PushDrop locking script.
+func ExtractMarketPayload(s *script.Script) (MarketPayload, bool, error) {
 	if s == nil {
 		return MarketPayload{}, false, nil
 	}
-	// 1. Canonical PushDrop carrier (Lightweb native format).
 	if pd := sdkpushdrop.Decode(s); pd != nil && len(pd.Fields) > 0 {
 		p, decErr := DecodePayload(pd.Fields[0])
 		if decErr == nil {
 			return p, true, nil
 		}
 	}
-	// 2. Also inspect raw data pushes (OP_RETURN / script pushes carrying nkt1 CBOR).
-	if ops, err := s.ParseOps(); err == nil {
-		for _, op := range ops {
-			if len(op.Data) >= 6 {
-				if p, decErr := DecodePayload(op.Data); decErr == nil {
-					return p, true, nil
-				}
-			}
-		}
-	}
 	return MarketPayload{}, false, nil
+}
+
+// ExtractNkt1Payload is preserved as an alias for ExtractMarketPayload.
+func ExtractNkt1Payload(s *script.Script) (MarketPayload, bool, error) {
+	return ExtractMarketPayload(s)
+}
+
+func isCustomHallTopic(topic string) bool {
+	hall, ok := strings.CutPrefix(topic, TopicPrefix)
+	return ok && CheckMarketHall(hall) == nil
+}
+
+func netsCompatible(expectedNet, gotNet string) bool {
+	if expectedNet == "" {
+		return true
+	}
+	if strings.EqualFold(expectedNet, gotNet) {
+		return true
+	}
+	return NetTopicToken(expectedNet) == NetTopicToken(gotNet)
 }
 
 // TopicMatchesPayload checks whether an already-signature-verified MarketPayload matches expectedTopic
 // on expectedNet (avoiding redundant ECDSA verification when one submission targets multiple topics on the same Hub).
 func TopicMatchesPayload(expectedNet, expectedTopic string, p MarketPayload) bool {
-	if expectedTopic == "" {
+	if expectedTopic == "" || isCustomHallTopic(expectedTopic) {
 		return true
 	}
 	switch p.Kind {
@@ -125,6 +139,16 @@ func TopicMatchesPayload(expectedNet, expectedTopic string, p MarketPayload) boo
 		return topicMatchesAd(expectedNet, expectedTopic, doms, sat.Attestation.OntologyID) ||
 			expectedTopic == LaneOf(expectedNet, DirDomain) ||
 			expectedTopic == DomainTopic(expectedNet, DirDomain)
+	case KindRetirement:
+		sr, err := DecodeRetirementPayload(p.Body)
+		if err != nil {
+			return false
+		}
+		doms := sr.Retirement.Domains
+		if len(doms) == 0 {
+			return true
+		}
+		return topicMatchesAd(expectedNet, expectedTopic, doms, "")
 	default:
 		return false
 	}
@@ -143,6 +167,8 @@ func ValidateMarketPayload(p MarketPayload, expectedNet, expectedTopic string, n
 		return validateAnnouncePayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	case KindAttestation:
 		return validateAttestationPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
+	case KindRetirement:
+		return validateRetirementPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	default:
 		return fmt.Errorf("unsupported market kind %q", p.Kind)
 	}
@@ -156,7 +182,7 @@ func validateWantPayload(body []byte, expectedNet, expectedTopic string, nowMs, 
 	if sw.Want.WantID == "" || sw.Want.Pub == "" {
 		return errors.New("want missing wantId or pub")
 	}
-	if expectedNet != "" && sw.Want.Net != expectedNet {
+	if !netsCompatible(expectedNet, sw.Want.Net) {
 		return fmt.Errorf("want net %q != %q", sw.Want.Net, expectedNet)
 	}
 	if len(sw.Want.Domains) == 0 || len(sw.Want.Domains) > MaxDomains {
@@ -177,7 +203,7 @@ func validateWantPayload(body []byte, expectedNet, expectedTopic string, nowMs, 
 	if err := VerifyArtifactRaw(sw.Want.Pub, sw.Sig, sw.Want.DomainTag(), sw.RawCBOR); err != nil {
 		return err
 	}
-	if expectedTopic != "" && !topicMatchesAd(expectedNet, expectedTopic, sw.Want.Domains, sw.Want.OntologyID) {
+	if expectedTopic != "" && !isCustomHallTopic(expectedTopic) && !topicMatchesAd(expectedNet, expectedTopic, sw.Want.Domains, sw.Want.OntologyID) {
 		return errors.New("want domain or ontology does not match topic lane")
 	}
 	return nil
@@ -194,7 +220,7 @@ func validateOfferPayload(body []byte, expectedNet, expectedTopic string, nowMs,
 	if err := VerifyArtifactRaw(so.Offer.Pub, so.Sig, so.Offer.DomainTag(), so.RawCBOR); err != nil {
 		return err
 	}
-	if expectedTopic != "" && !topicMatchesAd(expectedNet, expectedTopic, so.Offer.Domains, so.Offer.OntologyID) {
+	if expectedTopic != "" && !isCustomHallTopic(expectedTopic) && !topicMatchesAd(expectedNet, expectedTopic, so.Offer.Domains, so.Offer.OntologyID) {
 		return errors.New("offer domain or ontology does not match topic lane")
 	}
 	return nil
@@ -228,7 +254,7 @@ func validateOfferFields(off OfferAd, expectedNet string, nowMs, maxExp int64) e
 	}, off.PriceSats); err != nil {
 		return fmt.Errorf("offer %w", err)
 	}
-	if expectedNet != "" && off.Net != expectedNet {
+	if !netsCompatible(expectedNet, off.Net) {
 		return fmt.Errorf("offer net %q != %q", off.Net, expectedNet)
 	}
 	if len(off.Domains) == 0 || len(off.Domains) > MaxDomains {
@@ -259,7 +285,7 @@ func validateAnnouncePayload(body []byte, expectedNet, expectedTopic string, now
 	if sa.Announce.Pub == "" || len(sa.Announce.Hosts) == 0 {
 		return errors.New("announce missing pub or hosts")
 	}
-	if expectedNet != "" && sa.Announce.Net != expectedNet {
+	if !netsCompatible(expectedNet, sa.Announce.Net) {
 		return fmt.Errorf("announce net %q != %q", sa.Announce.Net, expectedNet)
 	}
 	if sa.Announce.Exp <= 0 || sa.Announce.Exp < nowMs || sa.Announce.Exp > maxExp {
@@ -369,7 +395,7 @@ func validateAttestationFields(att AttestationAd, expectedNet string, nowMs, max
 	if att.CompositeBP < 0 || att.CompositeBP > 10000 {
 		return errors.New("attestation compositeBp out of range [0, 10000]")
 	}
-	if expectedNet != "" && att.Net != expectedNet {
+	if !netsCompatible(expectedNet, att.Net) {
 		return fmt.Errorf("attestation net %q != %q", att.Net, expectedNet)
 	}
 	if len(att.Domains) > MaxDomains {
@@ -377,6 +403,33 @@ func validateAttestationFields(att AttestationAd, expectedNet string, nowMs, max
 	}
 	if att.Exp <= 0 || att.Exp < nowMs || att.Exp > maxExp {
 		return errors.New("attestation missing exp, expired, or lifetime too long")
+	}
+	return nil
+}
+
+func validateRetirementPayload(body []byte, expectedNet, expectedTopic string, nowMs, maxExp int64) error {
+	sr, err := DecodeRetirementPayload(body)
+	if err != nil {
+		return fmt.Errorf("invalid retirement CBOR: %w", err)
+	}
+	ret := sr.Retirement
+	if ret.TargetID == "" || ret.Pub == "" || (ret.Target != string(KindWant) && ret.Target != string(KindOffer)) {
+		return errors.New("retirement missing targetId, pub, or valid target kind")
+	}
+	if !netsCompatible(expectedNet, ret.Net) {
+		return fmt.Errorf("retirement net %q != %q", ret.Net, expectedNet)
+	}
+	if len(ret.Domains) > MaxDomains {
+		return errors.New("retirement domains out of range")
+	}
+	if ret.Exp <= 0 || ret.Exp < nowMs || ret.Exp > maxExp {
+		return errors.New("retirement missing exp, expired, or lifetime too long")
+	}
+	if err := VerifyArtifactRaw(ret.Pub, sr.Sig, ret.DomainTag(), sr.RawCBOR); err != nil {
+		return err
+	}
+	if expectedTopic != "" && !isCustomHallTopic(expectedTopic) && len(ret.Domains) > 0 && !topicMatchesAd(expectedNet, expectedTopic, ret.Domains, "") {
+		return errors.New("retirement domain does not match topic lane")
 	}
 	return nil
 }
@@ -463,9 +516,9 @@ func DynamicTopicForMarket(net, topic string) *MarketTopicManager {
 	}
 }
 
-// ClassifyNkt1 implements bcommon/carrier.Classify for canonical CBOR nkt1 PushDrop records.
+// ClassifyNkt1 implements bcommon/carrier.Classify for canonical CBOR Nektar PushDrop records.
 func ClassifyNkt1(payload []byte) (bool, error) {
-	if !record.Claims(payload, MarketMagic) {
+	if _, ok := ClaimsMarketMagic(payload); !ok {
 		return false, nil
 	}
 	if _, err := DecodePayload(payload); err != nil {
@@ -502,6 +555,12 @@ func ExtractPayloadIdentity(p MarketPayload) ([]byte, error) {
 			return nil, fmt.Errorf("invalid attestation CBOR: %w", err)
 		}
 		pubHex = sat.Attestation.Pub
+	case KindRetirement:
+		sr, err := DecodeRetirementPayload(p.Body)
+		if err != nil {
+			return nil, fmt.Errorf("invalid retirement CBOR: %w", err)
+		}
+		pubHex = sr.Retirement.Pub
 	default:
 		return nil, fmt.Errorf("unsupported market kind %q", p.Kind)
 	}
@@ -538,6 +597,31 @@ func VerifyMarketCarrier(tx *transaction.Transaction, expectedNet, expectedTopic
 	return c.OutputIndex, p, nil
 }
 
+// IsMarketFundingSweep reports whether tx is a mineable kill-switch sweep spending at least one
+// Nektar `nk\x02` funding-tree output (`LockTime == 0`, final input sequence, >=1 output).
+func IsMarketFundingSweep(tx *transaction.Transaction) ([]string, bool) {
+	if tx == nil || tx.LockTime != 0 || len(tx.Inputs) == 0 || len(tx.Outputs) == 0 {
+		return nil, false
+	}
+	var swept []string
+	for _, in := range tx.Inputs {
+		if in == nil || in.SourceTXID == nil || in.SequenceNumber != transaction.MaxTxInSequenceNum {
+			return nil, false
+		}
+		if in.SourceTransaction == nil || int(in.SourceTxOutIndex) >= len(in.SourceTransaction.Outputs) {
+			continue
+		}
+		srcOut := in.SourceTransaction.Outputs[in.SourceTxOutIndex]
+		if srcOut == nil || srcOut.LockingScript == nil {
+			continue
+		}
+		if pd := sdkpushdrop.Decode(srcOut.LockingScript); pd != nil && len(pd.Fields) == 1 && string(pd.Fields[0]) == string(TagFunding) {
+			swept = append(swept, fmt.Sprintf("%s.%d", in.SourceTXID.String(), in.SourceTxOutIndex))
+		}
+	}
+	return swept, len(swept) > 0
+}
+
 func (m *MarketTopicManager) IdentifyAdmissibleOutputs(_ context.Context, beef *transaction.Beef, txid *chainhash.Hash, _ []uint32) (overlay.AdmittanceInstructions, error) {
 	var out overlay.AdmittanceInstructions
 	if beef == nil || txid == nil {
@@ -547,37 +631,21 @@ func (m *MarketTopicManager) IdentifyAdmissibleOutputs(_ context.Context, beef *
 	if tx == nil {
 		return out, nil
 	}
-	now := m.now()
-	isLive := m.Net == "main" || m.Net == "testnet"
-	if isLive && (len(tx.Inputs) > 0 || os.Getenv("NEKTAR_OFFCHAIN_ADS") != "1") {
-		vout, _, err := VerifyMarketCarrier(tx, m.Net, m.Topic, now)
-		if err != nil {
-			return out, fmt.Errorf("market carrier refused: %w", err)
-		}
-		out.OutputsToAdmit = append(out.OutputsToAdmit, vout)
+	if _, isSweep := IsMarketFundingSweep(tx); isSweep {
+		out.OutputsToAdmit = append(out.OutputsToAdmit, 0)
 		return out, nil
 	}
-	// On memory/regtest: if the transaction carries a PushDrop carrier (with inputs), enforce
-	// the full REFUSED-* carrier contract so tests can exercise live carrier rules directly.
-	if len(tx.Inputs) > 0 {
-		vout, _, err := VerifyMarketCarrier(tx, m.Net, m.Topic, now)
-		if err == nil {
-			out.OutputsToAdmit = append(out.OutputsToAdmit, vout)
-			return out, nil
-		}
-		if !errors.Is(err, carrier.ErrNotCarrier) {
+	vout, _, err := VerifyMarketCarrier(tx, m.Net, m.Topic, m.now())
+	if err != nil {
+		return out, fmt.Errorf("market carrier refused: %w", err)
+	}
+	if m.Outpoints != nil && len(tx.Inputs) > 0 && tx.Inputs[0].SourceTXID != nil {
+		fop := fmt.Sprintf("%s.%d", tx.Inputs[0].SourceTXID.String(), tx.Inputs[0].SourceTxOutIndex)
+		if err := m.Outpoints.CheckFundingSlot(fop, txid.String()); err != nil {
 			return out, fmt.Errorf("market carrier refused: %w", err)
 		}
 	}
-	for i, txOut := range tx.Outputs {
-		p, ok, _ := ExtractNkt1Payload(txOut.LockingScript)
-		if !ok {
-			continue
-		}
-		if err := ValidateMarketPayload(p, m.Net, m.Topic, now); err == nil {
-			out.OutputsToAdmit = append(out.OutputsToAdmit, uint32(i))
-		}
-	}
+	out.OutputsToAdmit = append(out.OutputsToAdmit, vout)
 	return out, nil
 }
 
@@ -595,9 +663,10 @@ func (m *MarketTopicManager) GetMetaData() *overlay.MetaData {
 
 // MarketTopics returns all 16 canonical nibble market lane topic names (`tm_nektar_<net>_0..f`).
 func MarketTopics(net string) []string {
+	tok := NetTopicToken(net)
 	out := make([]string, 16)
 	for i := range 16 {
-		out[i] = fmt.Sprintf("tm_nektar_%s_%x", net, i)
+		out[i] = fmt.Sprintf("tm_nektar_%s_%c", tok, 'a'+i)
 	}
 	return out
 }
@@ -613,7 +682,7 @@ func ParseLaneNibbles(raw []string) []string {
 			if idx := strings.LastIndex(tok, "_"); idx >= 0 && idx+1 < len(tok) {
 				tok = tok[idx+1:]
 			}
-			if len(tok) == 1 && ((tok[0] >= '0' && tok[0] <= '9') || (tok[0] >= 'a' && tok[0] <= 'f')) && !seen[tok] {
+			if len(tok) == 1 && tok[0] >= 'a' && tok[0] <= 'p' && !seen[tok] {
 				seen[tok] = true
 				out = append(out, tok)
 			}
@@ -622,7 +691,7 @@ func ParseLaneNibbles(raw []string) []string {
 	if len(out) == 0 {
 		out = make([]string, 16)
 		for i := range 16 {
-			out[i] = fmt.Sprintf("%x", i)
+			out[i] = string('a' + byte(i))
 		}
 	}
 	return out
@@ -631,21 +700,24 @@ func ParseLaneNibbles(raw []string) []string {
 // NewMarketModuleWithLanes registers only the configured subset of nibble lanes (or all 0..f when lanes is empty),
 // enabling horizontal Hub sharding across independent nodes.
 func NewMarketModuleWithLanes(net string, lanes []string, onAdmit func(MarketEvent)) module.Factory {
-	nibbles := ParseLaneNibbles(lanes)
+	shards := ParseLaneNibbles(lanes)
+	netTok := NetTopicToken(net)
 	return func(h module.Host) (module.Module, error) {
-		topics := make(map[string]module.TopicManager, len(nibbles))
-		for _, nibble := range nibbles {
-			name := fmt.Sprintf("tm_nektar_%s_%s", net, nibble)
+		ls := NewMarketLookupService(h, onAdmit)
+		topics := make(map[string]module.TopicManager, len(shards))
+		for _, shard := range shards {
+			name := fmt.Sprintf("tm_nektar_%s_%s", netTok, shard)
 			topics[name] = &MarketTopicManager{
-				Net:    net,
-				Topic:  name,
-				Nibble: nibble,
+				Net:       net,
+				Topic:     name,
+				Nibble:    shard,
+				Outpoints: ls,
 			}
 		}
 		return module.Module{
 			Topics: topics,
 			Lookups: map[string]module.LookupService{
-				LookupService: NewMarketLookupService(h, onAdmit),
+				LookupService: ls,
 			},
 		}, nil
 	}

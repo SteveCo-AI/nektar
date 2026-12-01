@@ -1,0 +1,475 @@
+//go:build !windows
+
+package hub
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
+	"github.com/bsv-blockchain/go-overlay-services/pkg/core/gasp"
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/overlay"
+	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	bmodule "github.com/lightwebinc/bcommon/module"
+)
+
+func parsePeersList(explicit []string, envCSV string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(raw string) {
+		p := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	for _, p := range explicit {
+		add(p)
+	}
+	for p := range strings.SplitSeq(envCSV, ",") {
+		add(p)
+	}
+	return out
+}
+
+// isReplayOnlyTopic matches LightBSV overlay-engine/docs/catch-up.md ("What GASP never carries"):
+// chain applications forbid unordered synchronization of unspent outputs and catch up strictly via
+// ordered bcommon/module.Replayer (`tm_bsecret_*`, `tm_bstore_*`, `tm_borg_*`, `tm_bchat_*`) or interest (`tm_bdns_*`, `tm_bweb_*`).
+func isReplayOnlyTopic(topic string) bool {
+	for _, pfx := range []string{
+		"tm_bsecret_",
+		"tm_bstore_",
+		"tm_bstoreblob_",
+		"tm_borg_",
+		"tm_bchat_",
+		"tm_bdns_",
+		"tm_bweb_",
+	} {
+		if strings.HasPrefix(topic, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *Node) gaspSyncLoop() {
+	// Initial catch-up pass once ready, then every gaspInterval (overlay-engine/docs/catch-up.md).
+	n.runGASPRound()
+	t := time.NewTicker(n.gaspInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case <-t.C:
+			n.runGASPRound()
+		}
+	}
+}
+
+func (n *Node) runGASPRound() {
+	if !n.Ready() {
+		return
+	}
+	for _, peer := range n.gaspPeers {
+		select {
+		case <-n.stopCh:
+			return
+		default:
+		}
+		rCtx, cancel := context.WithTimeout(n.modCtx, 2*time.Minute)
+		if _, err := n.SyncFromPeer(rCtx, peer); err != nil && !errors.Is(err, context.Canceled) {
+			log.Printf("hub: GASP/replay sync from %s: %v", peer, err)
+		}
+		cancel()
+	}
+}
+
+// SyncFromPeer runs one LightBSV catch-up round from peerOrigin:
+//  1. BRC-88 GASP pulls (`POST /requestSyncResponse` + `POST /requestForeignGASPNode`) for independent-UTXO topics
+//     (`tm_nektar_*`, `tm_bbox_*`, `tm_finger`, `tm_log_*`) in peer score order with durable `GetLastInteraction` cursors.
+//  2. Ordered `bcommon/module.Replayer` walks for chain topics (`tm_bsecret_*`, `tm_bstore_*`, `tm_borg_*`)
+//     with durable `DoesAppliedTransactionExist` parent (`After`) verification.
+func (n *Node) SyncFromPeer(ctx context.Context, peerOrigin string) (SyncResult, error) {
+	peer := strings.TrimRight(strings.TrimSpace(peerOrigin), "/")
+	res := SyncResult{Peer: peer}
+	if n == nil || peer == "" || n.oeStore == nil || n.oeEngine == nil {
+		return res, nil
+	}
+
+	topics := n.Topics()
+	for _, topic := range topics {
+		if isReplayOnlyTopic(topic) {
+			continue
+		}
+		if err := n.pullTopicGASP(ctx, peer, topic, &res); err != nil {
+			return res, err
+		}
+	}
+	if err := n.replayChainModulesFromPeer(ctx, peer, 64, 512, &res); err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+func (n *Node) pullTopicGASP(ctx context.Context, peer, topic string, res *SyncResult) error {
+	since, err := n.oeStore.GetLastInteraction(ctx, peer, topic)
+	if err != nil {
+		since = 0
+	}
+	remote := engine.NewOverlayGASPRemote(peer, topic, n.httpClient, n.gaspConcurrency)
+	initResp, err := remote.GetInitialResponse(ctx, &gasp.InitialRequest{
+		Version: 1,
+		Since:   since,
+		Limit:   engine.DefaultGASPSyncLimit,
+	})
+	if err != nil {
+		return fmt.Errorf("GASP list %s (%s): %w", peer, topic, err)
+	}
+	if initResp == nil || len(initResp.UTXOList) == 0 {
+		return nil
+	}
+
+	var nextCursor float64 = since
+	seenTx := make(map[chainhash.Hash]bool, len(initResp.UTXOList))
+	for _, item := range initResp.UTXOList {
+		if item == nil {
+			continue
+		}
+		if seenTx[item.Txid] {
+			if item.Score > nextCursor {
+				nextCursor = item.Score
+			}
+			continue
+		}
+		seenTx[item.Txid] = true
+
+		applied, aErr := n.oeStore.DoesAppliedTransactionExist(ctx, &overlay.AppliedTransaction{
+			Txid:  &item.Txid,
+			Topic: topic,
+		})
+		if aErr == nil && applied {
+			res.Skipped++
+			if item.Score > nextCursor {
+				nextCursor = item.Score
+			}
+			continue
+		}
+
+		op := &transaction.Outpoint{Txid: item.Txid, Index: item.OutputIndex}
+		rawBEEF, fErr := n.assembleGASPObjectBEEF(ctx, remote, op)
+		if fErr != nil {
+			return fmt.Errorf("GASP fetch %s %s: %w", topic, op.String(), fErr)
+		}
+		res.Fetched++
+
+		_, sErr := n.Submit(ctx, rawBEEF, []string{topic})
+		switch {
+		case sErr == nil:
+			res.Admitted++
+			if item.Score > nextCursor {
+				nextCursor = item.Score
+			}
+		case errors.Is(sErr, ErrHubRefused):
+			n.poisonSkipped.Add(1)
+			res.Skipped++
+			if item.Score > nextCursor {
+				nextCursor = item.Score
+			}
+		default:
+			// Transient error: hold cursor before this object so next round retries it (docs/catch-up.md §5).
+			if nextCursor > since {
+				_ = n.oeStore.UpdateLastInteraction(ctx, peer, topic, nextCursor)
+			}
+			return sErr
+		}
+	}
+
+	if nextCursor > since {
+		_ = n.oeStore.UpdateLastInteraction(ctx, peer, topic, nextCursor)
+	}
+	return nil
+}
+
+func (n *Node) assembleGASPObjectBEEF(ctx context.Context, remote *engine.OverlayGASPRemote, rootOp *transaction.Outpoint) ([]byte, error) {
+	tx, err := n.fetchGASPTransactionGraph(ctx, remote, rootOp, rootOp, 0, map[chainhash.Hash]*transaction.Transaction{})
+	if err != nil {
+		return nil, err
+	}
+	return tx.AtomicBEEF(false)
+}
+
+func (n *Node) fetchGASPTransactionGraph(
+	ctx context.Context,
+	remote *engine.OverlayGASPRemote,
+	graphID *transaction.Outpoint,
+	targetOp *transaction.Outpoint,
+	depth int,
+	memo map[chainhash.Hash]*transaction.Transaction,
+) (*transaction.Transaction, error) {
+	if depth > 64 || len(memo) > 1000 {
+		return nil, errors.New("GASP ancestry exceeds safety bound")
+	}
+	if cached, ok := memo[targetOp.Txid]; ok {
+		return cached, nil
+	}
+	// Reuse locally held BEEF blob if we already store this ancestor under any topic!
+	if n.oeStore != nil {
+		if rawBlob, bErr := n.oeStore.Blobs.Get(ctx, targetOp.Txid); bErr == nil && len(rawBlob) > 0 {
+			if tx, tErr := transaction.NewTransactionFromBEEF(rawBlob); tErr == nil && tx != nil {
+				memo[targetOp.Txid] = tx
+				return tx, nil
+			}
+		}
+	}
+
+	node, err := remote.RequestNode(ctx, graphID, targetOp, true)
+	if err != nil || node == nil || len(node.RawTx) == 0 {
+		return nil, fmt.Errorf("request foreign GASP node %s: %w", targetOp.String(), err)
+	}
+	tx, err := transaction.NewTransactionFromBytes(node.RawTx)
+	if err != nil {
+		return nil, fmt.Errorf("parse GASP rawTx %s: %w", targetOp.String(), err)
+	}
+	if !tx.TxID().Equal(targetOp.Txid) {
+		return nil, fmt.Errorf("peer returned mismatched txid %s for %s", tx.TxID().String(), targetOp.Txid.String())
+	}
+	memo[targetOp.Txid] = tx
+	if len(node.Proof) > 0 {
+		mp, pErr := transaction.NewMerklePathFromBinary(node.Proof)
+		if pErr != nil {
+			return nil, fmt.Errorf("parse GASP BUMP %s: %w", targetOp.String(), pErr)
+		}
+		tx.MerklePath = mp
+		return tx, nil
+	}
+	for _, in := range tx.Inputs {
+		if in == nil || in.SourceTXID == nil {
+			continue
+		}
+		parentOp := &transaction.Outpoint{Txid: *in.SourceTXID, Index: in.SourceTxOutIndex}
+		parentTx, fErr := n.fetchGASPTransactionGraph(ctx, remote, graphID, parentOp, depth+1, memo)
+		if fErr != nil {
+			return nil, fErr
+		}
+		in.SourceTransaction = parentTx
+	}
+	return tx, nil
+}
+
+// replayChainModulesFromPeer executes LightBSV Ruling R-o ordered bcommon/module.Replayer catch-up
+// for chain topics (`tm_borg_*`, `tm_bsecret_*`, `tm_bstore_*`), checking durable HasApplied for After parents.
+func (n *Node) replayChainModulesFromPeer(ctx context.Context, peer string, maxQuestions, maxObjects int, res *SyncResult) error {
+	n.mu.RLock()
+	topics := make([]string, 0, len(n.replayers))
+	replayers := make(map[string]bmodule.Replayer, len(n.replayers))
+	for t, r := range n.replayers {
+		if !isReplayOnlyTopic(t) {
+			continue
+		}
+		topics = append(topics, t)
+		replayers[t] = r
+	}
+	n.mu.RUnlock()
+	sort.Strings(topics)
+
+	ask := n.peerLookupAsker(peer)
+	for _, topic := range topics {
+		r := replayers[topic]
+		cursorKey := topic + "@" + peer
+		n.replayWalkMu.Lock()
+		cur := n.replayCursors[cursorKey]
+		n.replayWalkMu.Unlock()
+
+		isApplied := func(aCtx context.Context, txid chainhash.Hash) (bool, error) {
+			return n.oeStore.DoesAppliedTransactionExist(aCtx, &overlay.AppliedTransaction{Txid: &txid, Topic: topic})
+		}
+
+		ans, err := r.Replay(ctx, &bmodule.ReplayRequest{
+			Topic:        topic,
+			Peer:         peer,
+			Ask:          ask,
+			Cursor:       cur,
+			MaxQuestions: maxQuestions,
+			MaxObjects:   maxObjects,
+			Applied:      isApplied,
+		})
+		if err != nil {
+			if errors.Is(err, bmodule.ErrNoReplay) {
+				continue
+			}
+			return err
+		}
+		admittedSet := make(map[chainhash.Hash]bool, len(ans.Objects))
+		for _, obj := range ans.Objects {
+			res.Fetched++
+			parentMissing := slices.ContainsFunc(obj.After, func(dep chainhash.Hash) bool {
+				if admittedSet[dep] {
+					return false
+				}
+				ok, _ := isApplied(ctx, dep)
+				return !ok
+			})
+			if parentMissing || len(obj.BEEF) == 0 {
+				res.Skipped++
+				continue
+			}
+			if _, sErr := n.Submit(ctx, obj.BEEF, []string{topic}); sErr == nil {
+				admittedSet[obj.Txid] = true
+				res.Admitted++
+			} else if errors.Is(sErr, ErrHubRefused) {
+				n.poisonSkipped.Add(1)
+				res.Skipped++
+			}
+		}
+		n.replayWalkMu.Lock()
+		if ans.Done {
+			delete(n.replayCursors, cursorKey)
+		} else {
+			n.replayCursors[cursorKey] = ans.Cursor
+		}
+		n.replayWalkMu.Unlock()
+	}
+	return nil
+}
+
+func (n *Node) peerLookupAsker(peer string) bmodule.Ask {
+	return func(ctx context.Context, q *lookup.LookupQuestion) (*lookup.LookupAnswer, error) {
+		body, err := json.Marshal(q)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, peer+"/lookup", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := n.httpClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		raw, rErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close()
+		if rErr != nil {
+			return nil, rErr
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("peer lookup %s HTTP %d: %s", peer, resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		var ans lookup.LookupAnswer
+		if err := json.Unmarshal(raw, &ans); err != nil {
+			return nil, err
+		}
+		return &ans, nil
+	}
+}
+
+func (n *Node) checkGASPBudget(w http.ResponseWriter, r *http.Request) bool {
+	if n.gaspBudget == nil {
+		return true
+	}
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	verdict := n.gaspBudget.Take(host)
+	if verdict.OK {
+		return true
+	}
+	retry := max(1, verdict.RetryAfter)
+	w.Header().Set("Retry-After", strconv.Itoa(retry))
+	writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "ERR_RATE_LIMITED"})
+	return false
+}
+
+func (n *Node) handleRequestSyncResponse(w http.ResponseWriter, r *http.Request) {
+	if !n.checkGASPBudget(w, r) {
+		return
+	}
+	topic := strings.TrimSpace(r.Header.Get("X-BSV-Topic"))
+	if topic == "" {
+		topic = strings.TrimSpace(r.URL.Query().Get("topic"))
+	}
+	if topic == "" || isReplayOnlyTopic(topic) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "GASP topic missing or replay-only"})
+		return
+	}
+	if _, ok := n.resolveTopicManager(topic); !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "topic not carried on this host"})
+		return
+	}
+	var req gasp.InitialRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if req.Limit == 0 || req.Limit > engine.DefaultGASPSyncLimit {
+		req.Limit = engine.DefaultGASPSyncLimit
+	}
+	resp, err := n.oeEngine.ProvideForeignSyncResponse(r.Context(), &req, topic)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+type foreignGASPNodeReq struct {
+	GraphID     string `json:"graphID"`
+	Txid        string `json:"txid"`
+	OutputIndex uint32 `json:"outputIndex"`
+}
+
+func (n *Node) handleRequestForeignGASPNode(w http.ResponseWriter, r *http.Request) {
+	if !n.checkGASPBudget(w, r) {
+		return
+	}
+	topic := strings.TrimSpace(r.Header.Get("X-BSV-Topic"))
+	if topic == "" {
+		topic = strings.TrimSpace(r.URL.Query().Get("topic"))
+	}
+	if topic == "" || isReplayOnlyTopic(topic) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "GASP topic missing or replay-only"})
+		return
+	}
+	var req foreignGASPNodeReq
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	graphOp, err := transaction.OutpointFromString(strings.TrimSpace(req.GraphID))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid graphID outpoint"})
+		return
+	}
+	txHash, err := chainhash.NewHashFromHex(strings.TrimSpace(req.Txid))
+	if err != nil || txHash == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid txid"})
+		return
+	}
+	targetOp := &transaction.Outpoint{Txid: *txHash, Index: req.OutputIndex}
+	node, err := n.oeEngine.ProvideForeignGASPNode(r.Context(), graphOp, targetOp, topic)
+	if err != nil {
+		if errors.Is(err, engine.ErrMissingOutput) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, node)
+}

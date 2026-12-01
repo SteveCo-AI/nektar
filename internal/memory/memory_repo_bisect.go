@@ -89,10 +89,11 @@ func (s *Service) RepoBisect(ctx context.Context, in RepoBisectInput) (*RepoBise
 	check := func(idx int) ([]RecalledFragment, error) {
 		steps++
 		return s.Recall(ctx, RecallInput{
-			Shard:     in.Repo,
-			AtCommit:  chain[idx].CommitHash,
-			Query:     q,
-			Principal: principal,
+			Shard:                in.Repo,
+			AtCommit:             chain[idx].CommitHash,
+			Query:                q,
+			Principal:            principal,
+			AllowUnanchoredDraft: true,
 		})
 	}
 

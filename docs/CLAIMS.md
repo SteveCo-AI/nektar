@@ -4,13 +4,13 @@ Everything stated strictly as implemented in the Pure-Go `nektar` v0.1 single bi
 
 ## Sealing (writes & ZK-Fingerprint)
 
-- Records are appended to local WAL-mode SQLite (`nektar.sqlite`); each batch commits BOTH its SHA-256 Merkle root `R` (for offline SPV citations) AND a Poseidon2 algebraic `ZKRoot` (`Poseidon2` over BN254 `Fr`, fixed depth 20 = 1,048,576 leaves/batch) plus `HeadStepStateQ` inside `NektarAnchor.StateHash` via `ComputeBatchMetaHashV2WithStepQ` — zero `NektarAnchor` contract redeploy.
-- Anchors carry `n` (sequence) and `size`; the head is pinned by Rúnar covenant introspection (`OP_PUSH_TX` + `hashPrevouts`/`hashOutputs`), not by trusting the node backend.
+- Records are appended to local WAL-mode SQLite (`nektar.sqlite`); private fragments seal under strictly disjoint per-tier HKDF keys (`clka-brc369-v2` in `internal/lattice`) bound to the active `PolicyHash`. Each batch commits BOTH its SHA-256 Merkle root `R` (for offline SPV citations) AND a Poseidon2 algebraic `ZKRoot` (`Poseidon2` over BN254 `Fr`, fixed depth 20 = 1,048,576 leaves/batch), `HeadStepStateQ`, and the 256-bit `RevocationSMTRoot` inside `NektarAnchor.StateHash` via `ComputeBatchMetaHashV3`.
+- Anchors carry `n` (sequence) and `size`; the head is pinned by Rúnar covenant introspection (`OP_PUSH_TX` + `hashPrevouts`/`hashOutputs`), and `VerifyFragment` recomputes $R'_n$, $Q_n$, and MMR continuity from genesis to tip.
 
 ## Receipts (reads & private ZK receipts)
 
-- Standard `recall` + `groundedAnswer` returns claims grounded by verbatim quote or stratified Google Mangle Datalog derivation, signed and committed into a `nektarr1.*` receipt.
-- **Private ZK Receipts (`privateMode: true`):** Redacts raw `FragmentRefs` from the public receipt while attaching a BN254 PLONK `ZKAttestation` (`AnchoredMembershipAndClearanceCircuit` or `PrivateDerivationCircuit`) bound into canonical CBOR (key `19`) and the receipt signature. Proof bytes (<= 64 KiB, hash-verified on read) are served at `GET /v1/zkproof/{commit}`. Anti-replay is enforced via SQLite `zk_nullifiers` (`Poseidon2(DomZKNullifier, holderSecret, queryId)`).
+- Standard `recall` + `groundedAnswer` enforces Verify-Before-Decrypt (`VerifyFragment` SPV before opening ciphertexts), checks ancestor contradiction freedom (§15), evaluates conjoined `Cedar ∧ PolicyDAG` authorization (§14), and returns claims grounded by verbatim quote or stratified Google Mangle Datalog derivation (including §12 `consensus_time/2`), signed and committed into a `nektarr1.*` receipt (exportable as a standalone SQLite-free `AuditBundle` via `nektar verify -export-bundle`).
+- **Private ZK Receipts (`privateMode: true`):** Redacts raw `FragmentRefs` from the public receipt while requiring a pinned BabyJubjub EdDSA authority credential and attaching BN254 PLONK `ZKAttestations` (`AnchoredMembershipAndClearanceCircuit`) for **every** cited fragment (CBOR keys `19` & `22`). Proof bytes (`<= 64 KiB`, hash-verified on read) are served at `GET /v1/zkproof/{commit}`. Anti-replay is enforced via SQLite `zk_nullifiers` and receipt nullifier bindings.
 - **Honesty Rule:** Proofs establish **recorded + unaltered + derivable + encrypted-to-key** — never that a memory's content is objectively true, and model identity is _declared_, not zkML-proven. `TruthNote` is never omitted.
 
 ## Pure-Go Zero Knowledge (`internal/zk` — `consensys/gnark` BN254 + Poseidon2)
@@ -34,7 +34,8 @@ For high-value trades (`>= 50,000 sats` default via `ZKOnChainThresholdSats`, or
 | `NektarGrothClaim` | Stateful Rúnar covenant compiled with `AssertGroth16WitnessAssistedWithMSM()` against the frozen BN254 Groth16 VK (`numPubInputs: 5`). `SettleValid` verifies the Groth16 proof directly in Bitcoin Script (miners enforce validity — zero watcher needed) and mints a `ClaimVerdict` output; `Refund` enforces depositor signature + `nLocktime >= refundAfter`. |
 | `ClaimVerdict` | Stateless Rúnar covenant minted only by `NektarGrothClaim.SettleValid`. Pins `StatementHash` and `PayeePKH`; `Authorize` enforces atomic co-spend with `DisclosureSale.BuyGated`. |
 | `DisclosureSale` | `BuyGated` pins `hashPrevouts` to the exact `[sale, verdict]` outpoint pair so the escrowed sats cannot be claimed via `Buy()` (F-06 bypass rejected) and settlement is consensus-impossible without spending the miner-verified `ClaimVerdict` atomically. |
-| `NektarAnchor` | Enforces Metanet `R' = SHA256(TagRPrime \|\| prevR' \|\| R)`, `MmrRoot`, and `StateHash` (`ComputeBatchMetaHashV2WithStepQ` binding `TreeHash`, `PolicyHash`, `OntologyHash`, `ZKRoot`, and `HeadStepStateQ`) across append-only singleton UTXO succession. |
+| `NektarAnchor` | Enforces Metanet `R' = SHA256(TagRPrime \|\| prevR' \|\| R)`, `MmrRoot`, and `StateHash` (`ComputeBatchMetaHashV3` binding `TreeHash`, `PolicyHash`, `OntologyHash`, `ZKRoot`, `HeadStepStateQ`, and `RevocationSMTRoot`) across append-only singleton UTXO succession. |
+| `NektarAutomaton` | Enforces on-chain deterministic finite-automaton transitions `(fromQ, eventHash, toQ) ∈ δ` and terminal acceptance `q ∈ F` via depth-8 double-SHA-256 Merkle proofs (`contracts/src/NektarAutomaton.runar.go`). |
 
 ## Trusted Setup & Mainnet Fail-Closed Gates
 

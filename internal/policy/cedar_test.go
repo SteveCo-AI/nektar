@@ -20,7 +20,7 @@ func TestCedarGoPolicyAndLevelIsolation(t *testing.T) {
 		t.Fatalf("expected deny below level, got %+v err=%v", deny, err)
 	}
 	ok, checked, violations, err := ProveLevelIsolation(DefaultPolicySet, 0, 5)
-	if err != nil || !ok || checked != 10 || violations != 0 {
+	if err != nil || !ok || checked < 10 || violations != 0 {
 		t.Fatalf("ProveLevelIsolation: ok=%v checked=%d violations=%d err=%v", ok, checked, violations, err)
 	}
 

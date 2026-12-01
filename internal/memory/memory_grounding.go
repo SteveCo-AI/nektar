@@ -25,10 +25,11 @@ type GroundedAnswerInput struct {
 	Principal         policy.Principal          `json:"principal,omitempty"`
 	Clearance         *lattice.Clearance        `json:"clearance,omitempty"`
 	CallerPub         string                    `json:"callerPub,omitempty"`
-	DisallowBorg      bool                      `json:"-"`
-	DisallowPrivate   bool                      `json:"-"`
-	RequireSettledSPV bool                      `json:"requireSettledSpv,omitempty"`
-	Delegations       []reasoning.Delegation    `json:"delegations,omitempty"`
+	DisallowBorg         bool                      `json:"-"`
+	DisallowPrivate      bool                      `json:"-"`
+	RequireSettledSPV    bool                      `json:"requireSettledSpv,omitempty"`
+	AllowUnanchoredDraft bool                      `json:"allowUnanchoredDraft,omitempty"` // explicit opt-in to cite BatchN<0 staging drafts
+	Delegations          []reasoning.Delegation    `json:"delegations,omitempty"`
 	Payment           *reasoning.PaymentSummary `json:"payment,omitempty"`
 	AutoAnchor        bool                      `json:"autoAnchor,omitempty"`
 	PrivateMode       bool                      `json:"privateMode,omitempty"` // redact cited fragments & attach BN254 PLONK ZKAttestation
@@ -295,14 +296,28 @@ func (s *Service) signAndCommitReceipt(
 }
 
 type groundingFetcher struct {
-	svc               *Service
-	polText           string
-	principal         policy.Principal
-	openOpts          openPlaintextOpts
-	requireSettledSPV bool
-	spvMemos          map[recallBatchKey]*contracts.AnchorBatchMemo
-	supCache          map[string]map[int64]int64
-	hasPrivateCite    bool
+	svc                  *Service
+	polText              string
+	principal            policy.Principal
+	openOpts             openPlaintextOpts
+	requireSettledSPV    bool
+	allowUnanchoredDraft bool
+	spvMemos             map[recallBatchKey]*contracts.AnchorBatchMemo
+	supCache             map[string]map[int64]int64
+	fetchedTexts         map[reasoning.FragmentRef]string
+	maxConsensusTime     int64
+	hasPrivateCite       bool
+}
+
+func (s *Service) resolveFragmentConsensusTime(shard string, batchN int64) (blockHeight, consensusUnix int64) {
+	if batchN < 0 {
+		return 0, 0
+	}
+	anc, err := s.db.GetAnchor(shard, batchN)
+	if err != nil || anc.BlockHeight <= 0 {
+		return 0, 0
+	}
+	return anc.BlockHeight, reasoning.ConsensusTimeForAnchor(anc.BlockHeight, 0)
 }
 
 func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef) (bool, string, string) {
@@ -318,7 +333,10 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 	if m[ref.Seq] > 0 {
 		return false, "", ""
 	}
-	dec, err := policy.Authorize(gf.polText, gf.principal, "read", policy.Resource{
+	if contra, _ := gf.svc.HasUnresolvedContradiction(ref.Shard, ref.Seq); contra {
+		return false, "", ""
+	}
+	dec, err := gf.svc.AuthorizeAction(gf.principal, "read", policy.Resource{
 		Type:  "Fragment",
 		ID:    fmt.Sprintf("%s#%d", r.Shard, r.Seq),
 		Level: int64(r.Level),
@@ -328,8 +346,14 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 	if err != nil || !dec.Allow || !verifyStoredFragmentLeaf(r) {
 		return false, "", ""
 	}
-	// Verify-before-decrypt: check SPV settlement BEFORE opening encrypted payloads.
-	if gf.requireSettledSPV && !gf.verifySettledSPV(ctx, r) {
+	// Paper §6 & §13 Verify-before-decrypt: unanchored references are void ab initio unless
+	// AllowUnanchoredDraft is explicitly set (and RequireSettledSPV is false); anchored fragments
+	// ALWAYS verify SPV settlement BEFORE opening encrypted payloads.
+	if r.BatchN < 0 {
+		if gf.requireSettledSPV || !gf.allowUnanchoredDraft {
+			return false, "", ""
+		}
+	} else if !gf.verifySettledSPV(ctx, r) {
 		return false, "", ""
 	}
 	pt, ok := gf.svc.openFragmentPlaintext(ctx, r, gf.openOpts)
@@ -339,7 +363,18 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 	if !r.Public || r.Level > 0 || r.BorgGroup != "" || r.LatticeEpoch > 0 {
 		gf.hasPrivateCite = true
 	}
-	return true, gf.svc.appendAcceptedEdgeAtoms(ref.Shard, ref.Seq, string(pt)), r.HDP
+	fullText := gf.svc.appendAcceptedEdgeAtoms(ref.Shard, ref.Seq, string(pt))
+	if bh, tc := gf.svc.resolveFragmentConsensusTime(r.Shard, r.BatchN); bh > 0 {
+		fullText = reasoning.AppendConsensusTimeAtoms(ref, bh, tc, fullText)
+		if tc > gf.maxConsensusTime {
+			gf.maxConsensusTime = tc
+		}
+	}
+	if gf.fetchedTexts != nil {
+		gf.fetchedTexts[ref] = fullText
+	}
+	gf.svc.logAccessEvent(ctx, "ground_read", ref.Shard, ref.Seq, gf.principal, true)
+	return true, fullText, r.HDP
 }
 
 func (gf *groundingFetcher) verifySettledSPV(ctx context.Context, r store.FragmentRecord) bool {
@@ -351,7 +386,32 @@ func (gf *groundingFetcher) verifySettledSPV(ctx context.Context, r store.Fragme
 	if nextMemo != nil {
 		gf.spvMemos[bk] = nextMemo
 	}
-	return pErr == nil && vr != nil && vr.OK && vr.Settled
+	if pErr != nil || vr == nil || !vr.OK {
+		return false
+	}
+	if gf.requireSettledSPV {
+		return vr.Settled
+	}
+	return true
+}
+
+func (s *Service) autoAnchorCitedShards(ctx context.Context, claims []reasoning.Claim) {
+	if s.port == nil {
+		return
+	}
+	seen := make(map[string]bool)
+	for _, cl := range claims {
+		for _, ref := range cl.Cites {
+			sh := strings.TrimSpace(ref.Shard)
+			if sh == "" || seen[sh] {
+				continue
+			}
+			seen[sh] = true
+			if unanc, err := s.db.ListUnanchored(sh); err == nil && len(unanc) > 0 {
+				_, _ = s.AnchorShard(ctx, sh)
+			}
+		}
+	}
 }
 
 // GroundedAnswer verifies claims against authorized, cryptographically verified fragments,
@@ -383,6 +443,9 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 	copy(committedRules, s.committedRules)
 	s.mu.RUnlock()
 
+	if in.AutoAnchor && !in.RequireSettledSPV {
+		s.autoAnchorCitedShards(ctx, in.Claims)
+	}
 	committedRules = s.mergeCitedDomainRules(ctx, in.Claims, committedRules)
 
 	gf := &groundingFetcher{
@@ -396,9 +459,11 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 			disallowBorg:    in.DisallowBorg,
 			disallowPrivate: in.DisallowPrivate,
 		},
-		requireSettledSPV: in.RequireSettledSPV,
-		spvMemos:          make(map[recallBatchKey]*contracts.AnchorBatchMemo),
-		supCache:          make(map[string]map[int64]int64),
+		requireSettledSPV:    in.RequireSettledSPV,
+		allowUnanchoredDraft: in.AllowUnanchoredDraft,
+		spvMemos:             make(map[recallBatchKey]*contracts.AnchorBatchMemo),
+		supCache:             make(map[string]map[int64]int64),
+		fetchedTexts:         make(map[reasoning.FragmentRef]string),
 	}
 	detailedFetch := func(ref reasoning.FragmentRef) (bool, string, string) {
 		return gf.fetch(ctx, ref)
@@ -410,6 +475,11 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 	}
 
 	parts, refs, ruleRefs := collectGroundedClaimOutputs(report)
+	if len(refs) > 1 {
+		if cErr := s.checkJointCitationConsistency(refs, gf.fetchedTexts, committedRules); cErr != nil {
+			return nil, cErr
+		}
+	}
 	// Honesty rule: if nothing grounded, never emit a receipt footer!
 	if len(parts) == 0 {
 		return &GroundedAnswerResult{
@@ -430,6 +500,7 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 		CheckResult:         "verified",
 		ModelID:             s.modelID,
 		Timestamp:           time.Now().Unix(),
+		ConsensusTime:       gf.maxConsensusTime,
 		GroundingReportHash: report.ReportHash,
 		GroundingTier:       tier,
 		PolicyCommitHash:    polCommitHash,
@@ -492,11 +563,14 @@ type ReceiptVerification struct {
 	CitationsChecked     int                `json:"citationsChecked"`
 	CitationsMined       int                `json:"citationsMined"`
 	CitationsMissing     int                `json:"citationsMissing"`
-	CitationsInvalid     int                `json:"citationsInvalid,omitempty"`
-	CitationsUnavailable int                `json:"citationsUnavailable,omitempty"`
-	CitationsSuperseded  int                `json:"citationsSuperseded,omitempty"`
-	SupersededRefs       []string           `json:"supersededRefs,omitempty"`
-	ZKVerified           bool               `json:"zkVerified,omitempty"`
+	CitationsInvalid      int                `json:"citationsInvalid,omitempty"`
+	CitationsUnavailable  int                `json:"citationsUnavailable,omitempty"`
+	CitationsSuperseded   int                `json:"citationsSuperseded,omitempty"`
+	SupersededRefs        []string           `json:"supersededRefs,omitempty"`
+	CitationsContradicted int                `json:"citationsContradicted,omitempty"`
+	ContradictedRefs      []string           `json:"contradictedRefs,omitempty"`
+	HistoricalMaxHeight   int64              `json:"historicalMaxHeight,omitempty"`
+	ZKVerified            bool               `json:"zkVerified,omitempty"`
 	ZKCircuitID          string             `json:"zkCircuitId,omitempty"`
 	ZKTier               string             `json:"zkTier,omitempty"`
 	TruthNote            string             `json:"truthNote"`
@@ -663,9 +737,62 @@ func (s *Service) verifyReceiptOntologyRules(ctx context.Context, rcp *reasoning
 	return ruleHashesByRef, true
 }
 
-func (s *Service) verifyReceiptCitations(ctx context.Context, rcp *reasoning.Receipt, out *ReceiptVerification) map[reasoning.FragmentRef]verifiedFactInfo {
+func (s *Service) checkJointCitationConsistency(
+	refs []reasoning.FragmentRef,
+	fetchedTexts map[reasoning.FragmentRef]string,
+	committedRules []reasoning.CommittedRule,
+) error {
+	refSet := make(map[reasoning.FragmentRef]bool, len(refs))
+	for _, r := range refs {
+		refSet[r] = true
+	}
+	for _, r := range refs {
+		for _, e := range s.loadFragmentRefines(r.Shard, r.Seq) {
+			if e.Kind != core.RefinementContradicts || e.TargetSeq <= 0 {
+				continue
+			}
+			tShard := e.TargetShard
+			if tShard == "" {
+				tShard = r.Shard
+			}
+			if refSet[reasoning.FragmentRef{Shard: tShard, Seq: e.TargetSeq}] {
+				return fmt.Errorf("memory: unresolved contradiction between cited premises %s#%d and %s#%d (§15)", r.Shard, r.Seq, tShard, e.TargetSeq)
+			}
+		}
+	}
+	var facts []string
+	for _, r := range refs {
+		txt := fetchedTexts[r]
+		for line := range strings.SplitSeq(txt, "\n") {
+			if atom, okA := reasoning.ParseGroundFact(line); okA {
+				facts = append(facts, atom.String())
+			} else if tr, okT := reasoning.ParseNTripleLine(line); okT {
+				if atoms, aErr := tr.ToMangleAtoms(); aErr == nil {
+					facts = append(facts, atoms...)
+				}
+			}
+		}
+	}
+	if len(facts) == 0 {
+		return nil
+	}
+	var rules []string
+	for _, cr := range committedRules {
+		if cr.RuleText != "" {
+			rules = append(rules, cr.RuleText)
+		}
+	}
+	rep, err := reasoning.CheckOntologyConsistency(facts, rules)
+	if err == nil && rep != nil && !rep.Consistent {
+		return fmt.Errorf("memory: ontology contradiction across cited premises (§15): %s", strings.Join(rep.Conflicts, "; "))
+	}
+	return nil
+}
+
+func (s *Service) verifyReceiptCitationsAtHeight(ctx context.Context, rcp *reasoning.Receipt, maxBlockHeight int64, out *ReceiptVerification) map[reasoning.FragmentRef]verifiedFactInfo {
 	spvMemos := make(map[recallBatchKey]*contracts.AnchorBatchMemo)
 	supCache := make(map[string]map[int64]int64)
+	heightCache := make(map[string]map[int64]int64)
 	factPlaintextByRef := make(map[reasoning.FragmentRef]verifiedFactInfo)
 	openOpts := openPlaintextOpts{
 		principal: ownerPrincipal(),
@@ -679,21 +806,40 @@ func (s *Service) verifyReceiptCitations(ctx context.Context, rcp *reasoning.Rec
 			out.CitationsMissing++
 			continue
 		}
+		if maxBlockHeight > 0 {
+			hm, okH := heightCache[ref.Shard]
+			if !okH {
+				hm = s.anchorHeightMap(ref.Shard)
+				heightCache[ref.Shard] = hm
+			}
+			if !visibleAtBlockHeight(f, hm, maxBlockHeight) {
+				out.CitationsMissing++
+				continue
+			}
+		}
 		if !verifyStoredFragmentLeaf(f) {
 			out.CitationsInvalid++
 			continue
 		}
 		if pt, ok := s.openFragmentPlaintext(ctx, f, openOpts); ok {
-			factPlaintextByRef[ref] = verifiedFactInfo{text: string(pt), hdp: f.HDP}
+			txt := string(pt)
+			if bh, tc := s.resolveFragmentConsensusTime(ref.Shard, f.BatchN); bh > 0 {
+				txt = reasoning.AppendConsensusTimeAtoms(ref, bh, tc, txt)
+			}
+			factPlaintextByRef[ref] = verifiedFactInfo{text: txt, hdp: f.HDP}
 		}
 		m, cached := supCache[ref.Shard]
 		if !cached {
-			m = s.CollectSupersededSeqs(ref.Shard)
+			m = s.CollectSupersededSeqsAtHeight(ref.Shard, maxBlockHeight)
 			supCache[ref.Shard] = m
 		}
 		if newerSeq := m[ref.Seq]; newerSeq > 0 {
 			out.CitationsSuperseded++
 			out.SupersededRefs = append(out.SupersededRefs, fmt.Sprintf("%s#%d->#%d", ref.Shard, ref.Seq, newerSeq))
+		}
+		if contra, reason := s.HasUnresolvedContradictionAtHeight(ref.Shard, ref.Seq, maxBlockHeight); contra {
+			out.CitationsContradicted++
+			out.ContradictedRefs = append(out.ContradictedRefs, reason)
 		}
 		if f.BatchN < 0 {
 			continue
@@ -919,13 +1065,20 @@ func (s *Service) verifyReceiptClaimsAndAnswer(
 	return true
 }
 
-// VerifyReceipt validates a nektarr1.* token or 64-hex hash, its §16 delegations, its issuer signature,
-// its committed __policies__ / __ontology__ proof-carrying derivations, and its cited SPV proofs.
+// VerifyReceipt validates a nektarr1.* token or 64-hex hash at current consensus tip (failing closed if
+// any cited fragment was superseded, contradicted, retracted, or failed SPV verification per Paper §§8, 15).
 func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*ReceiptVerification, error) {
+	return s.VerifyReceiptAtHeight(ctx, tokenOrHash, 0)
+}
+
+// VerifyReceiptAtHeight validates a nektarr1.* token or 64-hex hash against consensus state up to
+// maxBlockHeight (when maxBlockHeight > 0, revisions anchored strictly above maxBlockHeight do not invalidate historical validity).
+func (s *Service) VerifyReceiptAtHeight(ctx context.Context, tokenOrHash string, maxBlockHeight int64) (*ReceiptVerification, error) {
 	rec, rcp, out := s.loadAndCheckReceiptEnvelope(tokenOrHash)
 	if rec == nil || rcp == nil {
 		return out, nil
 	}
+	out.HistoricalMaxHeight = maxBlockHeight
 	if rec.ShardSeq > 0 {
 		if _, rvr, _, rpErr := s.proveWithMemo(ctx, ReceiptsShard, rec.ShardSeq, ownerPrincipal(), nil); rpErr == nil && rvr != nil && rvr.OK && rvr.Settled {
 			out.ReceiptAnchored = true
@@ -941,7 +1094,7 @@ func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*Recei
 	if !s.verifyReceiptZKAttestation(ctx, rcp, out) {
 		return out, nil
 	}
-	factPlaintextByRef := s.verifyReceiptCitations(ctx, rcp, out)
+	factPlaintextByRef := s.verifyReceiptCitationsAtHeight(ctx, rcp, maxBlockHeight, out)
 	if !s.verifyReceiptDerivations(ctx, rcp, factPlaintextByRef, ruleHashesByRef, out) {
 		return out, nil
 	}
@@ -957,15 +1110,19 @@ func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*Recei
 	case out.CitationsMissing > 0:
 		out.Verdict = "red"
 		out.OK = false
-		out.Reason = fmt.Sprintf("%d cited fragment(s) missing or forgotten", out.CitationsMissing)
+		out.Reason = fmt.Sprintf("%d cited fragment(s) missing, forgotten, or not yet anchored at requested height", out.CitationsMissing)
+	case out.CitationsContradicted > 0:
+		out.Verdict = "red"
+		out.OK = false
+		out.Reason = fmt.Sprintf("%d cited fragment(s) have unresolved contradictions (§15)", out.CitationsContradicted)
+	case out.CitationsSuperseded > 0:
+		out.Verdict = "red"
+		out.OK = false
+		out.Reason = fmt.Sprintf("%d cited fragment(s) were superseded by a newer revision (§8/§15); use VerifyReceiptAtHeight for historical state", out.CitationsSuperseded)
 	case out.CitationsUnavailable > 0:
 		out.Verdict = "amber"
 		out.OK = true
 		out.Reason = fmt.Sprintf("header tracker unavailable while verifying %d cited fragment(s); retryable", out.CitationsUnavailable)
-	case out.CitationsSuperseded > 0:
-		out.Verdict = "amber"
-		out.OK = true
-		out.Reason = fmt.Sprintf("%d cited fragment(s) were superseded by a newer revision; re-grounding recommended", out.CitationsSuperseded)
 	case out.ZKVerified && out.CitationsChecked == 0:
 		out.Verdict = "green"
 		out.OK = true
@@ -982,8 +1139,9 @@ func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*Recei
 	return out, nil
 }
 
-// OnRevision returns receipt hashes citing (shard, seq) or any transitive refinement/supersession descendant.
-func (s *Service) OnRevision(_ context.Context, shard string, seq int64) ([]string, error) {
+// OnRevision traverses the full unbounded transitive refinement/supersession descendant closure of (shard, seq),
+// reconciles any invalidated receipts by appending signed withdrawal vertices into __receipts__, and returns all impacted receipt hashes.
+func (s *Service) OnRevision(ctx context.Context, shard string, seq int64) ([]string, error) {
 	children := make(map[int64][]int64)
 	if frags, err := s.db.ListFragments(shard); err == nil {
 		for _, f := range frags {
@@ -1008,7 +1166,7 @@ func (s *Service) OnRevision(_ context.Context, shard string, seq int64) ([]stri
 	queue := []int64{seq}
 	seenReceipts := make(map[string]bool)
 	var out []string
-	for len(queue) > 0 && len(visited) <= 256 {
+	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
 		rcps, err := s.db.CitingReceipts(shard, cur)
@@ -1028,5 +1186,93 @@ func (s *Service) OnRevision(_ context.Context, shard string, seq int64) ([]stri
 			}
 		}
 	}
+	if ctx != nil && len(out) > 0 {
+		s.reconcileImpactedReceipts(ctx, shard, seq, out)
+	}
 	return out, nil
+}
+
+// ReconcileRevisedReceipts walks the full OnRevision closure for (shard, seq) and commits signed
+// receipt:withdrawal vertices in __receipts__ for every receipt whose claims no longer ground at tip.
+func (s *Service) ReconcileRevisedReceipts(ctx context.Context, shard string, seq int64) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.OnRevision(ctx, shard, seq)
+}
+
+func (s *Service) reconcileImpactedReceipts(ctx context.Context, shard string, seq int64, receiptHashes []string) {
+	if s == nil || s.db == nil || s.port == nil {
+		return
+	}
+	now := time.Now().Unix()
+	authorPub := s.commitAuthorPubHex(ctx)
+	for _, rh := range receiptHashes {
+		kvKey := "rcpt_withdrawn:" + strings.ToLower(strings.TrimSpace(rh))
+		var already bool
+		if okKV, _ := s.db.GetJSON(kvKey, &already); okKV && already {
+			continue
+		}
+		vr, err := s.VerifyReceipt(ctx, rh)
+		if err != nil || vr == nil || vr.OK {
+			continue
+		}
+		bodyJSON, bErr := core.CanonicalJSON(map[string]any{
+			"kind":         "receipt_withdrawal",
+			"receiptHash":  rh,
+			"triggerShard": shard,
+			"triggerSeq":   seq,
+			"reason":       vr.Reason,
+			"timestamp":    now,
+		})
+		if bErr != nil {
+			continue
+		}
+		prov := core.Provenance{
+			Source:    "receipt_withdrawal",
+			Time:      now,
+			ModelID:   s.modelID.Provider + "/" + s.modelID.Release,
+			SignerPub: authorPub,
+		}
+		sigBytes, sErr := s.port.SignDigest(ctx, core.ProvenanceDigest(bodyJSON, prov))
+		if sErr != nil {
+			continue
+		}
+		prov.Signature = sigBytes
+		provBytes := core.SerializeProvenance(prov)
+		hdp := core.ComputeHDPV2(bodyJSON, prov)
+		hdpHex := core.ToHex(hdp)
+		mpe, mErr := buildCommittedFragmentMPE(fragmentMPESpec{
+			shard:       ReceiptsShard,
+			hdpHex:      hdpHex,
+			prov:        prov,
+			level:       0,
+			class:       "receipt:withdrawal",
+			dataHashHex: core.ToHex(core.SHA256(bodyJSON)),
+		})
+		if mErr != nil || mpe == nil {
+			continue
+		}
+		leaf := core.ComputeLeaf(core.Fragment{
+			Data:       bodyJSON,
+			Provenance: prov,
+			HDP:        hdp,
+			MPERoot:    mpe.Root,
+		})
+		if _, _, aErr := s.db.AppendFragment(store.FragmentRecord{
+			Shard:      ReceiptsShard,
+			HDP:        hdpHex,
+			Leaf:       core.ToHex(leaf),
+			MPERoot:    mpe.RootHex,
+			Data:       bodyJSON,
+			Provenance: provBytes,
+			Class:      "receipt:withdrawal",
+			Public:     true,
+			BatchN:     -1,
+			LeafIndex:  -1,
+			CreatedAt:  now,
+		}); aErr == nil {
+			_ = s.db.SetJSON(kvKey, true)
+		}
+	}
 }

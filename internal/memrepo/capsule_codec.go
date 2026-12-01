@@ -392,7 +392,11 @@ func (cw *StreamCapsuleWriter) WriteBlob(b BlobObject, payload io.Reader) error 
 		payload = bytes.NewReader(inlineBytes)
 	}
 	if payload == nil && cw.opts.SelfContained && b.ChirpURL != "" && cw.opts.Objects != nil {
-		if resolved, rErr := bstack.ResolveChirp(cw.opts.Objects, b.ChirpURL); rErr == nil && len(resolved) > 0 {
+		resolved, rErr := bstack.ResolveChirp(cw.opts.Objects, b.ChirpURL)
+		if rErr != nil {
+			return fmt.Errorf("capsule: resolve self-contained chirp blob %s (%s): %w", b.BlobHash, b.ChirpURL, rErr)
+		}
+		if len(resolved) > 0 {
 			payload = bytes.NewReader(resolved)
 		}
 	}

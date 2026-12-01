@@ -39,9 +39,10 @@ type RememberInput struct {
 	Class         string                `json:"class,omitempty"`
 	Public        bool                  `json:"public,omitempty"`    // explicit opt-out of CLKA encryption-at-rest
 	BorgGroup     string                `json:"borgGroup,omitempty"` // if set, seals via BRC-369 keyed under group epoch
-	Modality      *core.Modality        `json:"modality,omitempty"`
-	Refines       []core.RefinementEdge `json:"refines,omitempty"`
-	CodePins      []core.CodePinRef     `json:"codePins,omitempty"`
+	Modality      *core.Modality          `json:"modality,omitempty"`
+	Refines       []core.RefinementEdge   `json:"refines,omitempty"`
+	PremiseRefs   []reasoning.FragmentRef `json:"premiseRefs,omitempty"` // explicit premises elevating output classification floor (App E)
+	CodePins      []core.CodePinRef       `json:"codePins,omitempty"`
 	Triples       []reasoning.Triple    `json:"triples,omitempty"`
 	CallerPub     string                `json:"callerPub,omitempty"`
 	Principal     *policy.Principal     `json:"principal,omitempty"`
@@ -150,7 +151,7 @@ func hasSupersedesEdge(edges []core.RefinementEdge, shard string, seq int64) boo
 	return false
 }
 
-func (s *Service) prepareRememberPayload(in RememberInput, normPath string, isEncrypted bool) ([]byte, []byte, string) {
+func (s *Service) prepareRememberPayload(in RememberInput, normPath string, isEncrypted bool) ([]byte, []byte, string, error) {
 	payloadBytes := []byte(in.Text)
 	var contentSHA []byte
 	chirpURL := strings.TrimSpace(in.ChirpURL)
@@ -159,10 +160,17 @@ func (s *Service) prepareRememberPayload(in RememberInput, normPath string, isEn
 	case len(in.Blob) > 0:
 		sum := sha256.Sum256(in.Blob)
 		contentSHA = sum[:]
-		if !isEncrypted && chirpURL == "" {
-			if u, _, _, cErr := bstack.StoreChirpWithHashes(s.objects, in.Blob); cErr == nil {
+		if !isEncrypted && chirpURL == "" && s.objects != nil {
+			u, _, _, cErr := bstack.StoreChirpWithHashes(s.objects, in.Blob)
+			if cErr != nil {
+				if len(in.Blob) > memrepo.InlineBlobMaxBytes {
+					return nil, nil, "", fmt.Errorf("memory: store volumetric chirp blob: %w", cErr)
+				}
+			} else {
 				chirpURL = u
 			}
+		} else if !isEncrypted && chirpURL == "" && s.objects == nil && len(in.Blob) > memrepo.InlineBlobMaxBytes {
+			return nil, nil, "", errors.New("memory: volumetric blob (>64 KiB) requires configured CHIRP object store")
 		}
 		if isEncrypted {
 			// For encrypted binary blobs (Borg or CLKA), HDP MUST commit to the exact plaintext bytes
@@ -184,7 +192,7 @@ func (s *Service) prepareRememberPayload(in RememberInput, normPath string, isEn
 			payloadBytes = []byte(fmt.Sprintf("[chirp:%s]", chirpURL))
 		}
 	}
-	return payloadBytes, contentSHA, chirpURL
+	return payloadBytes, contentSHA, chirpURL, nil
 }
 
 func (s *Service) sealBorgFragment(in RememberInput, contentID [32]byte, sealTarget []byte, rec *store.FragmentRecord) error {
@@ -240,8 +248,15 @@ func (s *Service) sealRememberFragment(ctx context.Context, in RememberInput, hd
 	if !useCLKA {
 		return nil
 	}
-	// Private-by-default Cryptographic Lattice Key Assignment (CLKA): zero plaintext in SQLite/FTS/CHIRP!
-	env, contentKey, err := s.lattice.SealFragment(ctx, in.Shard, in.Level, rec.Class, contentID, sealTarget)
+	// Private-by-default Cryptographic Lattice Key Assignment (CLKA v2): zero plaintext in SQLite/FTS/CHIRP,
+	// with mandatory PolicyHash + provenance HDP bound into HKDF fragment keys (arXiv:2506.13246 §6–§7).
+	polHash := ""
+	if pc := s.PolicyCommit(); pc != nil && pc.Hash != "" {
+		polHash = pc.Hash
+	} else if defPC, pErr := policy.Canonicalize("default", policy.DefaultPolicySet); pErr == nil && defPC != nil {
+		polHash = defPC.Hash
+	}
+	env, contentKey, err := s.lattice.SealFragmentWithPolicy(ctx, in.Shard, in.Level, rec.Class, polHash, contentID, sealTarget)
 	core.Zero32Array(&contentKey)
 	if err != nil {
 		return fmt.Errorf("memory: lattice seal fragment: %w", err)
@@ -255,10 +270,19 @@ func (s *Service) sealRememberFragment(ctx context.Context, in RememberInput, hd
 	if err != nil {
 		return fmt.Errorf("memory: decode lattice ciphertext: %w", err)
 	}
-	if len(in.Blob) > 0 && rec.ChirpURL == "" && s.objects != nil {
-		// Store ONLY encrypted ciphertext bytes in CHIRP for volumetric blobs (never plaintext).
-		if u, _, _, cErr := bstack.StoreChirpWithHashes(s.objects, rec.Ciphertext); cErr == nil {
-			rec.ChirpURL = u
+	if len(in.Blob) > 0 && rec.ChirpURL == "" {
+		if s.objects != nil {
+			// Store ONLY encrypted ciphertext bytes in CHIRP for volumetric blobs (never plaintext).
+			u, _, _, cErr := bstack.StoreChirpWithHashes(s.objects, rec.Ciphertext)
+			if cErr != nil {
+				if len(in.Blob) > memrepo.InlineBlobMaxBytes {
+					return fmt.Errorf("memory: store encrypted volumetric chirp blob: %w", cErr)
+				}
+			} else {
+				rec.ChirpURL = u
+			}
+		} else if len(in.Blob) > memrepo.InlineBlobMaxBytes {
+			return errors.New("memory: encrypted volumetric blob (>64 KiB) requires configured CHIRP object store")
 		}
 	}
 	rec.KeyedMeta = metaBytes
@@ -960,7 +984,7 @@ func (s *Service) notifyRememberCommitAndSupersessions(
 		fireSup(in.Shard, in.Supersedes, "superseded")
 	}
 	for _, e := range resolvedRefines {
-		if e.Kind != core.RefinementSupersedes || e.TargetSeq <= 0 {
+		if (e.Kind != core.RefinementSupersedes && e.Kind != core.RefinementContradicts) || e.TargetSeq <= 0 {
 			continue
 		}
 		k := fmt.Sprintf("%s#%d", e.TargetShard, e.TargetSeq)
@@ -971,7 +995,9 @@ func (s *Service) notifyRememberCommitAndSupersessions(
 		if imp, err := s.OnRevision(ctx, e.TargetShard, e.TargetSeq); err == nil {
 			impacted = append(impacted, imp...)
 		}
-		fireSup(e.TargetShard, e.TargetSeq, e.Reason)
+		if e.Kind == core.RefinementSupersedes {
+			fireSup(e.TargetShard, e.TargetSeq, e.Reason)
+		}
 	}
 	return impacted
 }
@@ -1108,6 +1134,17 @@ func (s *Service) enforcePremiseLevelFloor(in *RememberInput, resolvedRefines []
 			}
 		}
 	}
+	for _, pr := range in.PremiseRefs {
+		sh := strings.TrimSpace(pr.Shard)
+		if sh == "" {
+			sh = in.Shard
+		}
+		if pr.Seq > 0 {
+			if tgt, err := s.db.GetFragment(sh, pr.Seq); err == nil && tgt.Level > minFloor {
+				minFloor = tgt.Level
+			}
+		}
+	}
 	if minFloor <= in.Level {
 		return nil
 	}
@@ -1175,7 +1212,10 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 	}
 
 	mediaType := strings.TrimSpace(in.MediaType)
-	data, contentSHA, chirpURL := s.prepareRememberPayload(in, normPath, isEncrypted)
+	data, contentSHA, chirpURL, err := s.prepareRememberPayload(in, normPath, isEncrypted)
+	if err != nil {
+		return rememberTxParams{}, err
+	}
 
 	sigBytes, err := s.port.SignDigest(ctx, core.ProvenanceDigest(data, prov))
 	if err != nil {

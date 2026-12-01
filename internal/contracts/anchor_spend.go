@@ -3,6 +3,7 @@ package contracts
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 
@@ -260,4 +261,119 @@ func VerifyAnchorUTXOLineage(prevTx, nextTx *transaction.Transaction) error {
 		return fmt.Errorf("contracts: anchor lineage non-monotonic n: prev=%d next=%d", prevSt.N, nextSt.N)
 	}
 	return VerifyInputScriptChronicleConsensus(nextTx, 0, prevTx.Outputs[0])
+}
+
+// AnchorAuthorship represents the discrete extractable author signature artifact sigma_n
+// from a NektarAnchor spend transaction (arXiv:2506.13246 Appendix D).
+type AnchorAuthorship struct {
+	SpendTxID    string `json:"spendTxid"`
+	Method       string `json:"method"` // append | rotate
+	Shard        string `json:"shard"`
+	N            uint64 `json:"n"`
+	OwnerPubHex  string `json:"ownerPubHex"`
+	SigDERHex    string `json:"sigDerHex"`
+	SigHashFlag  byte   `json:"sigHashFlag"`
+	PreimageHex  string `json:"preimageHex"`
+	RHex         string `json:"rHex"`
+	RpHex        string `json:"rpHex"`
+	StateHashHex string `json:"stateHashHex"`
+}
+
+// ExtractAnchorAuthorship extracts and cryptographically validates the discrete owner signature sigma_n
+// and BIP-143 sighash preimage from a NektarAnchor Append() or Rotate() spend (Paper Appendix D).
+func ExtractAnchorAuthorship(spendTx *transaction.Transaction, inputIdx int, prevOut *transaction.TransactionOutput) (*AnchorAuthorship, error) {
+	if spendTx == nil || prevOut == nil || prevOut.LockingScript == nil {
+		return nil, errors.New("contracts: ExtractAnchorAuthorship requires spendTx and prevOut")
+	}
+	if inputIdx < 0 || inputIdx >= len(spendTx.Inputs) || spendTx.Inputs[inputIdx] == nil || spendTx.Inputs[inputIdx].UnlockingScript == nil {
+		return nil, errors.New("contracts: ExtractAnchorAuthorship missing unlocking script")
+	}
+	if len(spendTx.Outputs) == 0 || spendTx.Outputs[0] == nil || spendTx.Outputs[0].LockingScript == nil {
+		return nil, errors.New("contracts: ExtractAnchorAuthorship spendTx missing output 0")
+	}
+	prevScript := []byte(*prevOut.LockingScript)
+	prevState, err := DecodeNektarAnchor(prevScript)
+	if err != nil {
+		return nil, err
+	}
+	nextState, err := DecodeNektarAnchor(*spendTx.Outputs[0].LockingScript)
+	if err != nil {
+		return nil, err
+	}
+	pushes, err := ExtractUnlockPushes([]byte(*spendTx.Inputs[inputIdx].UnlockingScript))
+	if err != nil || len(pushes) < 6 {
+		return nil, errors.New("contracts: invalid NektarAnchor unlocking script pushes")
+	}
+	sigWithFlag := pushes[1]
+	pubCompressed := pushes[2]
+	preimage := pushes[len(pushes)-2]
+	methodPush := pushes[len(pushes)-1]
+
+	methodIdx := 0
+	methodName := "append"
+	if len(methodPush) == 1 && methodPush[0] == 1 {
+		methodIdx = 1
+		methodName = "rotate"
+	} else if len(methodPush) != 0 {
+		return nil, errors.New("contracts: unknown NektarAnchor method selector")
+	}
+	if len(sigWithFlag) < 9 || len(pubCompressed) != 33 {
+		return nil, errors.New("contracts: malformed sig or pubkey push in NektarAnchor unlock")
+	}
+	if !bytes.Equal(core.Hash160(pubCompressed), prevState.OwnerPKH) {
+		return nil, errors.New("contracts: anchor authorship pubkey does not match prevState.OwnerPKH")
+	}
+	art, err := LoadFullArtifact("NektarAnchor")
+	if err != nil {
+		return nil, err
+	}
+	codeSepIdx := ResolveMethodCodeSepOffset(art, prevScript, methodIdx)
+	flag := sighash.Flag(sigWithFlag[len(sigWithFlag)-1])
+	wantPreimage, err := ComputeOpPushTxPreimage(spendTx, inputIdx, prevScript, prevOut.Satoshis, codeSepIdx, flag)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(preimage, wantPreimage) {
+		return nil, errors.New("contracts: anchor authorship preimage mismatch")
+	}
+	derHex := hex.EncodeToString(sigWithFlag[:len(sigWithFlag)-1])
+	pubHex := hex.EncodeToString(pubCompressed)
+	auth := &AnchorAuthorship{
+		SpendTxID:    spendTx.TxID().String(),
+		Method:       methodName,
+		Shard:        nextState.Shard,
+		N:            nextState.N,
+		OwnerPubHex:  pubHex,
+		SigDERHex:    derHex,
+		SigHashFlag:  byte(flag),
+		PreimageHex:  hex.EncodeToString(preimage),
+		RHex:         hex.EncodeToString(nextState.R),
+		RpHex:        hex.EncodeToString(nextState.Rp),
+		StateHashHex: hex.EncodeToString(nextState.StateHash),
+	}
+	if err := VerifyAnchorAuthorship(*auth); err != nil {
+		return nil, err
+	}
+	return auth, nil
+}
+
+// VerifyAnchorAuthorship verifies a standalone AnchorAuthorship proof sigma_n without needing Bitcoin Script execution.
+func VerifyAnchorAuthorship(auth AnchorAuthorship) error {
+	pub, _, err := core.ParseStrictCompressedPubKey(auth.OwnerPubHex)
+	if err != nil {
+		return fmt.Errorf("contracts: invalid authorship pubkey: %w", err)
+	}
+	sig, err := core.ParseStrictLowSDER(auth.SigDERHex)
+	if err != nil {
+		return fmt.Errorf("contracts: invalid authorship DER signature: %w", err)
+	}
+	preimage, err := hex.DecodeString(auth.PreimageHex)
+	if err != nil || len(preimage) < 100 {
+		return errors.New("contracts: invalid authorship preimage")
+	}
+	digest := core.DSHA256(preimage)
+	if !sig.Verify(digest, pub) {
+		return errors.New("contracts: anchor authorship ECDSA verification failed")
+	}
+	return nil
 }

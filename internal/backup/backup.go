@@ -481,7 +481,7 @@ func stageOptionalDataDirFiles(
 	if err := stageSpendGuardFile(dataDir, tmpDir, addStaged); err != nil {
 		return err
 	}
-	return stageSubdirFiles(dataDir, []string{"chirp", "client-txs", "hub_overlay/blobs", "hub_modules"}, addStaged)
+	return stageSubdirFiles(ctx, dataDir, tmpDir, []string{"chirp", "client-txs", "hub_overlay/blobs", "hub_modules"}, addStaged)
 }
 
 func stageAuxSQLiteDBs(ctx context.Context, dataDir, tmpDir string, addStaged func(arcName, diskPath string) error) error {
@@ -520,7 +520,7 @@ func stageSpendGuardFile(dataDir, tmpDir string, addStaged func(arcName, diskPat
 	return nil
 }
 
-func stageSubdirFiles(dataDir string, prefixes []string, addStaged func(arcName, diskPath string) error) error {
+func stageSubdirFiles(ctx context.Context, dataDir, tmpDir string, prefixes []string, addStaged func(arcName, diskPath string) error) error {
 	for _, dirPrefix := range prefixes {
 		subRoot := filepath.Join(dataDir, dirPrefix)
 		info, statErr := os.Stat(subRoot)
@@ -532,8 +532,27 @@ func stageSubdirFiles(dataDir string, prefixes []string, addStaged func(arcName,
 			return fmt.Errorf("backup: walk %s dir: %w", dirPrefix, wErr)
 		}
 		for _, relSlash := range relPaths {
+			if strings.HasSuffix(relSlash, "-wal") || strings.HasSuffix(relSlash, "-shm") || strings.HasSuffix(relSlash, "-journal") {
+				continue
+			}
 			srcFile := filepath.Join(dataDir, filepath.FromSlash(relSlash))
-			if err := addStaged(relSlash, srcFile); err != nil {
+			dstCopy := filepath.Join(tmpDir, filepath.FromSlash(relSlash))
+			if mErr := os.MkdirAll(filepath.Dir(dstCopy), 0o700); mErr != nil {
+				return mErr
+			}
+			if strings.HasSuffix(relSlash, ".sqlite") {
+				if vErr := vacuumSQLiteFileInto(ctx, srcFile, dstCopy); vErr != nil {
+					return fmt.Errorf("backup: snapshot %s: %w", relSlash, vErr)
+				}
+			} else {
+				if cErr := copyFileStream(srcFile, dstCopy); cErr != nil {
+					if errors.Is(cErr, os.ErrNotExist) {
+						continue
+					}
+					return fmt.Errorf("backup: stage %s: %w", relSlash, cErr)
+				}
+			}
+			if err := addStaged(relSlash, dstCopy); err != nil {
 				return err
 			}
 		}

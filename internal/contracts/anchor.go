@@ -126,6 +126,7 @@ func (a *Artifact) ID() CovenantID {
 func ListArtifacts() []string {
 	return []string{
 		"NektarAnchor",
+		"NektarAutomaton",
 		"DisclosureSale",
 		"NektarAgentVault",
 		"NektarCheckpointBond",
@@ -257,15 +258,16 @@ func DecodeNektarAnchor(scriptBytes []byte) (*AnchorState, error) {
 
 // AnchorLink summarizes one anchor UTXO in a repo's consensus-linearized singleton chain.
 type AnchorLink struct {
-	TxID        string `json:"txid"`
-	OutputIndex uint32 `json:"outputIndex"`
-	N           uint64 `json:"n"`
-	Size        uint64 `json:"size"`
-	R           string `json:"R"`
-	Rp          string `json:"Rp"`
-	StateHash   string `json:"stateHash,omitempty"`
-	MmrRoot     string `json:"mmrRoot,omitempty"`
-	AnchorBEEF  []byte `json:"anchorBeef,omitempty"`
+	TxID          string `json:"txid"`
+	OutputIndex   uint32 `json:"outputIndex"`
+	N             uint64 `json:"n"`
+	Size          uint64 `json:"size"`
+	R             string `json:"R"`
+	Rp            string `json:"Rp"`
+	StateHash     string `json:"stateHash,omitempty"`
+	BatchMetaHash string `json:"batchMetaHash,omitempty"`
+	MmrRoot       string `json:"mmrRoot,omitempty"`
+	AnchorBEEF    []byte `json:"anchorBeef,omitempty"`
 }
 
 // CompactProofBundle proves any historical fragment against the shard's HEAD NektarAnchor UTXO

@@ -18,8 +18,6 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/chain"
-	"github.com/kryptokrates/nektar/internal/core"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/server"
 )
 
@@ -30,10 +28,10 @@ const embeddedHubComposeYAML = `services:
     env_file:
       - .env
     ports:
-      - "${NEKTAR_HTTP_PORT:-18420}:${NEKTAR_HTTP_PORT:-18420}"
+      - "${NEKTAR_HUB_PORT:-18421}:${NEKTAR_HUB_PORT:-18421}"
     volumes:
       - ./data:/data
-    command: ["serve", "--hub", "--listen", "0.0.0.0:${NEKTAR_HTTP_PORT:-18420}", "--data-dir", "/data"]
+    command: ["hub", "run", "--listen", "0.0.0.0:${NEKTAR_HUB_PORT:-18421}", "--data-dir", "/data"]
 `
 
 type hubUpConfig struct {
@@ -41,15 +39,15 @@ type hubUpConfig struct {
 	net            string
 	domain         string
 	publicEndpoint string
+	gaspPeers      string
 	bdnsZones      string
 	bwebSites      string
 	bsecretCrypts  string
 	borgHalls      string
+	prices         string
+	termsListen    string
 	useDocker      bool
 	hubPort        string
-	roleNorm       string
-	presetNorm     string
-	seedBounties   bool
 	dry            bool
 	noJoin         bool
 }
@@ -64,24 +62,24 @@ func httpGetWithContext(hc *http.Client, targetURL string) (*http.Response, erro
 
 func parseHubUpConfig(args []string) (hubUpConfig, error) {
 	fs := flag.NewFlagSet("hub up", flag.ExitOnError)
-	domainFlag := fs.String("domain", "", "Public domain (serves LightBSV BRC-180 /manifest.json + bfinger + bdns)")
-	pubEndpoint := fs.String("public-endpoint", os.Getenv("NEKTAR_PUBLIC_ENDPOINT"), "Optional host:port for zero-DNS nektar://pub/<pubkey>@<host:port> peering")
+	domainFlag := fs.String("domain", "", "Public bare domain (serves LightBSV BRC-180 /manifest.json + /submit + /lookup)")
+	pubEndpoint := fs.String("public-endpoint", os.Getenv("NEKTAR_PUBLIC_ENDPOINT"), "Optional host:port for zero-DNS nektar://pub/<pubkey>@<host:port>")
+	gaspPeers := fs.String("gasp-peers", os.Getenv("OVERLAY_GASP_PEERS"), "Comma-separated sibling bare origins for BRC-88 GASP + Replayer catch-up")
 	bdnsZones := fs.String("bdns-zone", os.Getenv("BDNS_ZONES"), "Comma-separated 64-hex LightBSV bdns zone/origin IDs")
 	bwebSites := fs.String("bweb-site", os.Getenv("BWEB_SITES"), "Comma-separated 64-hex LightBSV bweb site IDs")
-	bsecretCrypts := fs.String("bsecret-crypts", os.Getenv("BSECRET_CRYPTS"), "Comma-separated LightBSV bsecret crypt IDs")
-	borgHalls := fs.String("borg-halls", os.Getenv("BORG_HALLS"), "Comma-separated LightBSV borg hall IDs")
-	portFlag := fs.String("port", envOr("NEKTAR_HUB_PORT", "18421"), "Hub HTTP port in native mode")
+	bsecretCrypts := fs.String("bsecret-crypts", os.Getenv("BSECRET_CRYPTS"), "Comma-separated LightBSV bsecret crypt IDs (<name>_<10letters>)")
+	borgHalls := fs.String("borg-halls", os.Getenv("BORG_HALLS"), "Comma-separated LightBSV borg hall IDs (<name>_<10letters>)")
+	prices := fs.String("prices", os.Getenv("NEKTAR_PRICES"), "Optional NEKTAR_PRICES for termsroute (e.g. history=5,export=20)")
+	termsListen := fs.String("terms-listen", os.Getenv("NEKTAR_LISTEN"), "Optional NEKTAR_LISTEN for priced termsroute.Front (e.g. :18422)")
+	portFlag := fs.String("port", envOr("NEKTAR_HUB_PORT", "18421"), "Bare-origin HTTP port")
 	dockerMode := fs.Bool("docker", false, "Deploy via Docker Compose instead of default zero-Docker native binary mode")
 	nativeMode := fs.Bool("native", true, "Zero-Docker native binary mode (default)")
 	netFlag := fs.String("network", envOr("NEKTAR_NETWORK", "testnet"), "Network (testnet|main)")
 	mainnetShort := fs.Bool("mainnet", false, "Shorthand for --network main (requires --confirm I_UNDERSTAND)")
 	confirm := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND for mainnet")
-	hubRoleFlag := fs.String("hub-role", envOr("NEKTAR_HUB_ROLE", string(hub.RoleLeaf)), "Spine-and-Leaf topology role (leaf|spine)")
-	feePresetFlag := fs.String("fee-preset", os.Getenv("NEKTAR_HUB_FEE_PRESET"), "Monetization preset (free|spine_wholesale|lightbsv_egress|hybrid)")
-	seedBountiesFlag := fs.Bool("seed-bounties", os.Getenv("NEKTAR_HUB_SEED_BOUNTIES") == "1", "Explicitly fund Hub-sponsored cold-start bounties out of Hub wallet (default: false)")
-	hubDir := fs.String("dir", defaultHubDir(), "Hub directory")
-	dry := fs.Bool("dry", false, "Write .env + systemd unit / compose.yaml without starting Hub")
-	noJoin := fs.Bool("no-join", false, "Skip auto-joining local agent to this new hub")
+	hubDir := fs.String("dir", defaultHubDir(), "Host directory")
+	dry := fs.Bool("dry", false, "Write .env + systemd unit / compose.yaml without starting process")
+	noJoin := fs.Bool("no-join", false, "Skip auto-joining local agent to this bare origin")
 	_ = fs.Parse(args)
 
 	if *mainnetShort {
@@ -102,36 +100,27 @@ func parseHubUpConfig(args []string) (hubUpConfig, error) {
 		return hubUpConfig{}, fmt.Errorf("--network must be testnet|main, got %q", net)
 	}
 	if net == "main" && *confirm != "I_UNDERSTAND" {
-		return hubUpConfig{}, errors.New("refusing mainnet hub without --confirm I_UNDERSTAND")
+		return hubUpConfig{}, errors.New("refusing mainnet overlay host without --confirm I_UNDERSTAND")
 	}
 
-	domain := normalizeHubDomain(*domainFlag)
 	hubPort := strings.TrimSpace(*portFlag)
 	if hubPort == "" {
 		hubPort = "18421"
 	}
-	if useDocker {
-		hubPort = DefaultLocalPort
-	}
-	roleNorm := strings.ToLower(strings.TrimSpace(*hubRoleFlag))
-	if roleNorm != string(hub.RoleSpine) {
-		roleNorm = string(hub.RoleLeaf)
-	}
-	presetNorm := resolveHubFeePreset(*feePresetFlag, net, roleNorm)
 	return hubUpConfig{
 		hubDir:         *hubDir,
 		net:            net,
-		domain:         domain,
+		domain:         normalizeHubDomain(*domainFlag),
 		publicEndpoint: strings.TrimSpace(*pubEndpoint),
+		gaspPeers:      strings.TrimSpace(*gaspPeers),
 		bdnsZones:      strings.TrimSpace(*bdnsZones),
 		bwebSites:      strings.TrimSpace(*bwebSites),
 		bsecretCrypts:  strings.TrimSpace(*bsecretCrypts),
 		borgHalls:      strings.TrimSpace(*borgHalls),
+		prices:         strings.TrimSpace(*prices),
+		termsListen:    strings.TrimSpace(*termsListen),
 		useDocker:      useDocker,
 		hubPort:        hubPort,
-		roleNorm:       roleNorm,
-		presetNorm:     presetNorm,
-		seedBounties:   *seedBountiesFlag,
 		dry:            *dry,
 		noJoin:         *noJoin,
 	}, nil
@@ -144,19 +133,6 @@ func normalizeHubDomain(raw string) string {
 		d = d[:idx]
 	}
 	return d
-}
-
-func resolveHubFeePreset(rawPreset, net, roleNorm string) string {
-	if p := strings.ToLower(strings.TrimSpace(rawPreset)); p != "" {
-		return p
-	}
-	if net != "main" {
-		return hub.PresetFree
-	}
-	if roleNorm == string(hub.RoleSpine) {
-		return hub.PresetSpineWholesale
-	}
-	return hub.PresetLightBSVEgress
 }
 
 func writeHubComposeFile(composeDst string) error {
@@ -175,20 +151,8 @@ func prepareHubEnvFile(cfg hubUpConfig) (envPath, envText string, profiles []str
 	if raw, rErr := os.ReadFile(envPath); rErr == nil {
 		envText = string(raw)
 	}
-	for _, k := range []string{"NEKTAR_HTTP_TOKEN", "NEKTAR_OPERATOR_TOKEN"} {
-		if !hasEnvKey(envText, k) {
-			envText = upsertEnvKV(envText, k, randomHex32())
-		}
-	}
 	envText = upsertEnvKV(envText, "NEKTAR_NETWORK", cfg.net)
-	envText = upsertEnvKV(envText, "NEKTAR_HTTP_PORT", cfg.hubPort)
-	envText = upsertEnvKV(envText, "NEKTAR_HUB_ROLE", cfg.roleNorm)
-	envText = upsertEnvKV(envText, "NEKTAR_HUB_FEE_PRESET", cfg.presetNorm)
-	if cfg.seedBounties {
-		envText = upsertEnvKV(envText, "NEKTAR_HUB_SEED_BOUNTIES", "1")
-	} else {
-		envText = upsertEnvKV(envText, "NEKTAR_HUB_SEED_BOUNTIES", "0")
-	}
+	envText = upsertEnvKV(envText, "NEKTAR_HUB_PORT", cfg.hubPort)
 	if cfg.bdnsZones != "" {
 		envText = upsertEnvKV(envText, "BDNS_ZONES", cfg.bdnsZones)
 	}
@@ -201,10 +165,16 @@ func prepareHubEnvFile(cfg hubUpConfig) (envPath, envText string, profiles []str
 	if cfg.borgHalls != "" {
 		envText = upsertEnvKV(envText, "BORG_HALLS", cfg.borgHalls)
 	}
+	if cfg.prices != "" {
+		envText = upsertEnvKV(envText, "NEKTAR_PRICES", cfg.prices)
+	}
+	if cfg.termsListen != "" {
+		envText = upsertEnvKV(envText, "NEKTAR_LISTEN", cfg.termsListen)
+	}
 
-	seedHub := "https://testnet.nektar.run/hub"
+	seedPeer := "https://testnet-overlay.nektar.run"
 	if cfg.net == "main" {
-		seedHub = "https://nektar.run/hub"
+		seedPeer = "https://overlay.nektar.run"
 		envText = upsertEnvKV(envText, "NEKTAR_MAINNET_CONFIRM", "I_UNDERSTAND")
 		envText = upsertEnvKV(envText, "NEKTAR_HEADERS_SOURCE", chain.DefaultHeaderSources("main"))
 		envText = upsertEnvKV(envText, "NEKTAR_SETTLE_SPEC", chain.DefaultSettleSpec("main"))
@@ -212,13 +182,13 @@ func prepareHubEnvFile(cfg hubUpConfig) (envPath, envText string, profiles []str
 		envText = upsertEnvKV(envText, "NEKTAR_HEADERS_SOURCE", chain.DefaultHeaderSources("testnet"))
 		envText = upsertEnvKV(envText, "NEKTAR_SETTLE_SPEC", chain.DefaultSettleSpec("testnet"))
 	}
-	if cfg.roleNorm == string(hub.RoleLeaf) && !hasEnvKey(envText, "NEKTAR_UPSTREAM_SPINES") {
-		envText = upsertEnvKV(envText, "NEKTAR_UPSTREAM_SPINES", seedHub)
+	if cfg.gaspPeers != "" {
+		envText = upsertEnvKV(envText, "OVERLAY_GASP_PEERS", cfg.gaspPeers)
+	} else if !hasEnvKey(envText, "OVERLAY_GASP_PEERS") {
+		envText = upsertEnvKV(envText, "OVERLAY_GASP_PEERS", seedPeer)
 	}
 	if cfg.domain != "" {
 		envText = upsertEnvKV(envText, "NEKTAR_DOMAIN", cfg.domain)
-		envText = upsertEnvKV(envText, "NEKTAR_PUBLIC_URL", "https://"+cfg.domain)
-		envText = upsertEnvKV(envText, "NEKTAR_TRUST_PROXY", "1")
 		profiles = append(profiles, "tls")
 	}
 
@@ -250,7 +220,7 @@ func launchNativeHub(cfg hubUpConfig, envPath, envText string) (bool, error) {
 	}
 	unitPath := filepath.Join(cfg.hubDir, "nektar-hub.service")
 	unitText := fmt.Sprintf(`[Unit]
-Description=Nektar v0.1 Pure-Go LightBSV Hub (%s · %s)
+Description=Nektar v0.1 Pure LightBSV Bare-Origin Overlay Host (%s)
 After=network-online.target
 Wants=network-online.target
 
@@ -258,19 +228,18 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%s
 EnvironmentFile=%s
-Environment=NEKTAR_DATA_DIR=%s
-ExecStart=%s serve -hub -listen %s -data-dir %s
+ExecStart=%s hub run -listen %s -data-dir %s
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
-`, cfg.net, cfg.roleNorm, cfg.hubDir, envPath, hubDataDir, exePath, listenHost, hubDataDir)
+`, cfg.net, cfg.hubDir, envPath, exePath, listenHost, hubDataDir)
 	if err := os.WriteFile(unitPath, []byte(unitText), 0o644); err != nil {
 		return false, err
 	}
 	if cfg.dry {
-		fmt.Printf("\n✓ Zero-Docker LightBSV Hub config ready in %s [dry]\n", cfg.hubDir)
+		fmt.Printf("\n✓ Zero-Docker LightBSV Overlay Host config ready in %s [dry]\n", cfg.hubDir)
 		fmt.Printf("  systemd VPS : sudo cp %q /etc/systemd/system/ && sudo systemctl enable --now nektar-hub\n", unitPath)
 		if cfg.domain != "" {
 			fmt.Printf("  TLS proxy   : caddy reverse-proxy --from %s --to 127.0.0.1:%s\n", cfg.domain, cfg.hubPort)
@@ -278,10 +247,7 @@ WantedBy=multi-user.target
 		return true, nil
 	}
 
-	if oldInfo, ok := server.DetectLiveDaemon(hubDataDir); ok && oldInfo != nil && oldInfo.PID > 0 {
-		terminatePIDGracefully(oldInfo.PID)
-		time.Sleep(250 * time.Millisecond)
-	}
+	_ = stopNativeHubProcesses(cfg.hubDir, hubDataDir)
 	if err := spawnNativeHubChild(cfg, exePath, listenHost, hubDataDir, envText); err != nil {
 		return false, err
 	}
@@ -294,114 +260,50 @@ func spawnNativeHubChild(cfg hubUpConfig, exePath, listenHost, hubDataDir, envTe
 	if err != nil {
 		return err
 	}
-	serveArgs := []string{
-		"serve", "--hub",
+	runArgs := []string{
+		"hub", "run",
 		"--network", cfg.net,
-		"--hub-role", cfg.roleNorm,
-		"--fee-preset", cfg.presetNorm,
 		"--listen", listenHost,
 		"--data-dir", hubDataDir,
 	}
-	if cfg.net == "main" {
-		serveArgs = append(serveArgs, "--confirm", "I_UNDERSTAND")
+	if gp := extractEnvVal(envText, "OVERLAY_GASP_PEERS"); gp != "" {
+		runArgs = append(runArgs, "--gasp-peers", gp)
 	}
-	if cfg.domain != "" {
-		serveArgs = append(serveArgs, "--public-url", "https://"+cfg.domain)
-	}
-	if cfg.seedBounties {
-		serveArgs = append(serveArgs, "--seed-bounties")
-	}
-	if cfg.roleNorm == string(hub.RoleLeaf) {
-		serveArgs = append(serveArgs, "--upstream-spines", extractEnvVal(envText, "NEKTAR_UPSTREAM_SPINES"))
-	}
-	child := exec.CommandContext(context.Background(), exePath, serveArgs...)
+	child := exec.CommandContext(context.Background(), exePath, runArgs...)
 	childEnv := os.Environ()
 	for ln := range strings.SplitSeq(envText, "\n") {
 		if ln = strings.TrimSpace(ln); ln != "" && !strings.HasPrefix(ln, "#") {
 			childEnv = append(childEnv, ln)
 		}
 	}
-	childEnv = append(childEnv, "NEKTAR_ISOLATED_DAEMON=1")
 	child.Env = childEnv
 	child.Stdout = logFile
 	child.Stderr = logFile
 	detachCmd(child)
 	if err := child.Start(); err != nil {
 		_ = logFile.Close()
-		return fmt.Errorf("start native hub daemon: %w", err)
+		return fmt.Errorf("start native overlay host: %w", err)
 	}
 	_ = logFile.Close()
 	_ = os.WriteFile(filepath.Join(cfg.hubDir, "hub.pid"), []byte(fmt.Sprintf("%d\n", child.Process.Pid)), 0o600)
 	return nil
 }
 
-func waitHubHealthAndFundAddr(localBase, envText string) (bool, string, string) {
+func waitHubReadyz(localBase string) bool {
 	hc := &http.Client{Timeout: 3 * time.Second}
-	healthy := false
-	var payeePub string
 	deadline := time.Now().Add(35 * time.Second)
 	for time.Now().Before(deadline) {
-		if resp, err := httpGetWithContext(hc, localBase+"/hub/v1/health"); err == nil {
-			var hMap map[string]any
-			_ = json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&hMap)
+		if resp, err := httpGetWithContext(hc, localBase+"/readyz"); err == nil {
+			var rMap map[string]any
+			_ = json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&rMap)
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
-				healthy = true
-				payeePub, _ = hMap["payeeIdentityKey"].(string)
-				break
+				return true
 			}
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	if !healthy {
-		return false, "", ""
-	}
-	return true, fetchHubFundAddress(hc, localBase, envText), payeePub
-}
-
-func fetchWalletFundAddress(hc *http.Client, localBase, authTok string) string {
-	req, rErr := http.NewRequestWithContext(context.Background(), http.MethodGet, localBase+"/v1/wallet", nil)
-	if rErr != nil {
-		return ""
-	}
-	if authTok != "" {
-		req.Header.Set("Authorization", "Bearer "+authTok)
-	}
-	resp, wErr := hc.Do(req)
-	if wErr != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return ""
-	}
-	var wm map[string]any
-	if json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&wm) != nil {
-		return ""
-	}
-	fundAddr, _ := wm["fundAddress"].(string)
-	return fundAddr
-}
-
-func fetchHubFundAddress(hc *http.Client, localBase, envText string) string {
-	authTok := extractEnvVal(envText, "NEKTAR_OPERATOR_TOKEN")
-	if authTok == "" {
-		authTok = extractEnvVal(envText, "NEKTAR_HTTP_TOKEN")
-	}
-	if fundAddr := fetchWalletFundAddress(hc, localBase, authTok); fundAddr != "" {
-		return fundAddr
-	}
-	resp, err := httpGetWithContext(hc, localBase+"/.well-known/nektar")
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-	var wk map[string]any
-	if json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&wk) == nil {
-		addr, _ := wk["fundAddress"].(string)
-		return addr
-	}
-	return ""
+	return false
 }
 
 func cmdHubUp(args []string) error {
@@ -422,11 +324,11 @@ func cmdHubUp(args []string) error {
 	if err != nil {
 		return err
 	}
-	modeDesc := "native 0.0.0.0:" + cfg.hubPort
+	modeDesc := "bare-origin 0.0.0.0:" + cfg.hubPort
 	if cfg.domain != "" {
-		modeDesc = "TLS https://" + cfg.domain
+		modeDesc = "bare-origin https://" + cfg.domain
 	}
-	fmt.Printf("nektar hub: prepared %s (%s · role=%s · fees=%s · %s)\n", envPath, cfg.net, cfg.roleNorm, cfg.presetNorm, modeDesc)
+	fmt.Printf("nektar hub: prepared %s (%s · %s)\n", envPath, cfg.net, modeDesc)
 
 	if !cfg.useDocker {
 		dryDone, err := launchNativeHub(cfg, envPath, envText)
@@ -452,45 +354,36 @@ func cmdHubUp(args []string) error {
 	}
 
 	localBase := "http://127.0.0.1:" + cfg.hubPort
-	healthy, fundAddr, payeePub := waitHubHealthAndFundAddr(localBase, envText)
+	ready := waitHubReadyz(localBase)
 
-	joinTarget := localBase + "/hub"
+	joinTarget := localBase
 	if cfg.domain != "" {
-		joinTarget = "https://" + cfg.domain + "/hub"
+		joinTarget = "https://" + cfg.domain
 	}
-	if healthy && !cfg.noJoin {
+	if ready && !cfg.noJoin {
 		if info, ok := server.DetectLiveDaemon(defaultDataDirForNetwork(cfg.net)); ok && info.URL != localBase {
 			_, _ = callLiveAPI(info, http.MethodPost, "/v1/hosts", map[string]string{"url": joinTarget})
 		}
 	}
-	printHubUpSummary(cfg, localBase, healthy, fundAddr, payeePub)
+	printHubUpSummary(cfg, localBase, ready)
 	return nil
 }
 
-func printHubUpSummary(cfg hubUpConfig, localBase string, healthy bool, fundAddr, payeePub string) {
-	if healthy {
-		fmt.Printf("\n✓ nektar hub LIVE & HEALTHY in %s (%s · role=%s · fees=%s · zero-Docker=%v)\n", cfg.hubDir, cfg.net, cfg.roleNorm, cfg.presetNorm, !cfg.useDocker)
+func printHubUpSummary(cfg hubUpConfig, localBase string, ready bool) {
+	if ready {
+		fmt.Printf("\n✓ nektar hub LIVE & READY in %s (%s · bare-origin · zero-Docker=%v)\n", cfg.hubDir, cfg.net, !cfg.useDocker)
 	} else {
-		fmt.Printf("\nnektar hub STARTED in %s (still booting — check `nektar hub logs`)\n", cfg.hubDir)
+		fmt.Printf("\nnektar hub STARTED in %s (still restoring — check `nektar hub logs`)\n", cfg.hubDir)
 	}
 	fmt.Printf("  status   : nektar hub status --dir %q\n", cfg.hubDir)
 	fmt.Printf("  logs     : nektar hub logs --dir %q\n", cfg.hubDir)
 	fmt.Printf("  down     : nektar hub down --dir %q\n", cfg.hubDir)
 	if cfg.domain != "" {
-		fmt.Printf("  manifest : https://%s/manifest.json  (LightBSV BRC-180 + bdns + bweb + bsecret + borg)\n", cfg.domain)
+		fmt.Printf("  manifest : https://%s/manifest.json  (BRC-180 bare origin)\n", cfg.domain)
 		fmt.Printf("  handles  : nektar domain-docs --domain %s --handle operator\n", cfg.domain)
 		fmt.Printf("  reverse  : caddy reverse-proxy --from %s --to 127.0.0.1:%s\n", cfg.domain, cfg.hubPort)
 	} else {
 		fmt.Printf("  local    : %s/manifest.json\n", localBase)
-		if payeePub != "" && cfg.publicEndpoint != "" {
-			fmt.Printf("  peer URI : nektar://pub/%s@%s\n", payeePub, cfg.publicEndpoint)
-		}
-	}
-	if fundAddr != "" && cfg.net == "main" {
-		fmt.Printf("  fund     : %s (send 5,000–10,000 sats for upstream Spine egress & liquidity)\n", fundAddr)
-		if qr, err := core.RenderTerminalQR("bitcoin:" + fundAddr); err == nil {
-			fmt.Print(qr)
-		}
 	}
 }
 

@@ -189,7 +189,7 @@ func (s *Service) visitRefinementParents(sh string, sq int64, dfs func(string, i
 	return nil
 }
 
-func collectProvenanceSupersedes(shard string, r store.FragmentRecord, hdpToSeq map[string]int64, out map[int64]int64) {
+func collectProvenanceKind(shard string, kind core.RefinementKind, r store.FragmentRecord, hdpToSeq map[string]int64, out map[int64]int64) {
 	if len(r.Provenance) == 0 {
 		return
 	}
@@ -198,7 +198,7 @@ func collectProvenanceSupersedes(shard string, r store.FragmentRecord, hdpToSeq 
 		return
 	}
 	for _, e := range prov.Refines {
-		if e.Kind != core.RefinementSupersedes {
+		if e.Kind != kind {
 			continue
 		}
 		tShard := e.TargetShard
@@ -218,28 +218,150 @@ func collectProvenanceSupersedes(shard string, r store.FragmentRecord, hdpToSeq 
 	}
 }
 
+func (s *Service) anchorHeightMap(shard string) map[int64]int64 {
+	m := make(map[int64]int64)
+	if anchors, err := s.db.ListAnchors(shard); err == nil {
+		for _, a := range anchors {
+			if a.BlockHeight > 0 {
+				m[a.N] = a.BlockHeight
+			}
+		}
+	}
+	return m
+}
+
+func visibleAtBlockHeight(r store.FragmentRecord, heights map[int64]int64, maxBlockHeight int64) bool {
+	if maxBlockHeight <= 0 {
+		return true
+	}
+	if r.BatchN < 0 {
+		return false
+	}
+	h := heights[r.BatchN]
+	return h > 0 && h <= maxBlockHeight
+}
+
 // CollectSupersededSeqs returns a map targetSeq -> newest superseding seq across both legacy
-// Supersedes columns AND cryptographically signed Provenance.Refines edges of kind "supersedes".
+// Supersedes columns, cryptographically signed Provenance.Refines edges of kind "supersedes",
+// and cross-shard __revocations__ retraction vertices.
 func (s *Service) CollectSupersededSeqs(shard string) map[int64]int64 {
+	return s.CollectSupersededSeqsAtHeight(shard, 0)
+}
+
+// CollectSupersededSeqsAtHeight returns targetSeq -> superseding seq restricted to revisions
+// anchored at block height <= maxBlockHeight (or all active revisions when maxBlockHeight <= 0).
+func (s *Service) CollectSupersededSeqsAtHeight(shard string, maxBlockHeight int64) map[int64]int64 {
 	out := make(map[int64]int64)
 	records, err := s.db.ListFragments(shard)
 	if err != nil {
 		return out
 	}
+	heights := s.anchorHeightMap(shard)
 	hdpToSeq := make(map[string]int64, len(records))
 	for _, r := range records {
 		hdpToSeq[strings.ToLower(r.HDP)] = r.Seq
 	}
 	for _, r := range records {
-		if r.Forgotten {
+		if !visibleAtBlockHeight(r, heights, maxBlockHeight) {
+			continue
+		}
+		if maxBlockHeight <= 0 && r.Forgotten {
 			continue
 		}
 		if r.Supersedes > 0 && r.Seq > out[r.Supersedes] {
 			out[r.Supersedes] = r.Seq
 		}
-		collectProvenanceSupersedes(shard, r, hdpToSeq, out)
+		collectProvenanceKind(shard, core.RefinementSupersedes, r, hdpToSeq, out)
+	}
+	if shard != RevocationsShard {
+		s.collectCrossShardRetractions(shard, hdpToSeq, maxBlockHeight, out)
 	}
 	return out
+}
+
+func (s *Service) collectCrossShardRetractions(shard string, hdpToSeq map[string]int64, maxBlockHeight int64, out map[int64]int64) {
+	revs, err := s.db.ListFragments(RevocationsShard)
+	if err != nil || len(revs) == 0 {
+		return
+	}
+	revHeights := s.anchorHeightMap(RevocationsShard)
+	for _, rv := range revs {
+		if rv.Forgotten || !visibleAtBlockHeight(rv, revHeights, maxBlockHeight) {
+			continue
+		}
+		collectProvenanceKind(shard, core.RefinementSupersedes, rv, hdpToSeq, out)
+	}
+}
+
+// CollectContradictedSeqsAtHeight returns targetSeq -> newest active non-superseded contradicting seq
+// restricted to fragments anchored at <= maxBlockHeight (or all active fragments when maxBlockHeight <= 0).
+func (s *Service) CollectContradictedSeqsAtHeight(shard string, maxBlockHeight int64) map[int64]int64 {
+	out := make(map[int64]int64)
+	records, err := s.db.ListFragments(shard)
+	if err != nil {
+		return out
+	}
+	sup := s.CollectSupersededSeqsAtHeight(shard, maxBlockHeight)
+	heights := s.anchorHeightMap(shard)
+	hdpToSeq := make(map[string]int64, len(records))
+	for _, r := range records {
+		hdpToSeq[strings.ToLower(r.HDP)] = r.Seq
+	}
+	for _, r := range records {
+		if r.Forgotten || sup[r.Seq] > 0 || !visibleAtBlockHeight(r, heights, maxBlockHeight) {
+			continue
+		}
+		collectProvenanceKind(shard, core.RefinementContradicts, r, hdpToSeq, out)
+	}
+	return out
+}
+
+// HasUnresolvedContradiction walks (shard, seq) and its transitive ancestor Refines lineage (§15)
+// reporting whether (shard, seq) or an inherited premise has an active unresolved RefinementContradicts edge.
+func (s *Service) HasUnresolvedContradiction(shard string, seq int64) (bool, string) {
+	return s.HasUnresolvedContradictionAtHeight(shard, seq, 0)
+}
+
+// HasUnresolvedContradictionAtHeight evaluates §15 ancestor consistency at consensus height maxBlockHeight (0 = tip).
+func (s *Service) HasUnresolvedContradictionAtHeight(shard string, seq int64, maxBlockHeight int64) (bool, string) {
+	visited := make(map[string]bool)
+	contraCache := make(map[string]map[int64]int64)
+	getContra := func(sh string) map[int64]int64 {
+		m, ok := contraCache[sh]
+		if !ok {
+			m = s.CollectContradictedSeqsAtHeight(sh, maxBlockHeight)
+			contraCache[sh] = m
+		}
+		return m
+	}
+	type node struct {
+		sh string
+		sq int64
+	}
+	queue := []node{{sh: shard, sq: seq}}
+	visited[fmt.Sprintf("%s#%d", shard, seq)] = true
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if bySeq := getContra(cur.sh)[cur.sq]; bySeq > 0 {
+			return true, fmt.Sprintf("%s#%d contradicted by %s#%d", cur.sh, cur.sq, cur.sh, bySeq)
+		}
+		for _, e := range s.loadFragmentRefines(cur.sh, cur.sq) {
+			if e.Kind == core.RefinementSupersedes || e.Kind == core.RefinementContradicts || e.TargetSeq <= 0 {
+				continue
+			}
+			tShard := e.TargetShard
+			if tShard == "" {
+				tShard = cur.sh
+			}
+			key := fmt.Sprintf("%s#%d", tShard, e.TargetSeq)
+			if !visited[key] {
+				visited[key] = true
+				queue = append(queue, node{sh: tShard, sq: e.TargetSeq})
+			}
+		}
+	}
+	return false, ""
 }
 
 // IsSupersededCryptographically reports whether (shard, seq) has been superseded via either

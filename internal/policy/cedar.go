@@ -450,56 +450,9 @@ func VerifyDecisionReceipt(dr DecisionReceipt) error {
 
 const maxLevelIsolationSpan = 10000
 
-// ProveLevelIsolation performs bounded exhaustive verification confirming no principal
-// below fragmentLevel can read or disclose a fragment at fragmentLevel.
+// ProveLevelIsolation performs structural AST dominance verification plus AST-extracted
+// multi-dimensional witness checking confirming no principal below fragmentLevel can read
+// or disclose any fragment at fragmentLevel across principals, shards, classes, distilled flags, or contexts (§14).
 func ProveLevelIsolation(policyText string, minLevel, fragmentLevel int64) (ok bool, checked, violations int, err error) {
-	if minLevel >= fragmentLevel {
-		return false, 0, 0, fmt.Errorf("policy: invalid level isolation range [%d, %d)", minLevel, fragmentLevel)
-	}
-	if fragmentLevel-minLevel > maxLevelIsolationSpan {
-		return false, 0, 0, fmt.Errorf("policy: level isolation span %d exceeds max %d", fragmentLevel-minLevel, maxLevelIsolationSpan)
-	}
-	ps, err := parsePolicySetCached(policyText)
-	if err != nil {
-		return false, 0, 0, err
-	}
-	pUID := cedar.NewEntityUID(cedar.EntityType("Agent"), cedar.String("probe"))
-	rUID := cedar.NewEntityUID(cedar.EntityType("Fragment"), cedar.String("f"))
-	rEnt := cedar.Entity{
-		UID: rUID,
-		Attributes: cedar.NewRecord(cedar.RecordMap{
-			"level":     cedar.Long(fragmentLevel),
-			"shard":     cedar.String("s"),
-			"class":     cedar.String("c"),
-			"distilled": cedar.Boolean(true),
-		}),
-	}
-	for lvl := minLevel; lvl < fragmentLevel; lvl++ {
-		entities := cedar.EntityMap{
-			pUID: cedar.Entity{
-				UID: pUID,
-				Attributes: cedar.NewRecord(cedar.RecordMap{
-					"level": cedar.Long(lvl),
-				}),
-			},
-			rUID: rEnt,
-		}
-		for _, act := range []string{"read", "disclose"} {
-			aUID := cedar.NewEntityUID(cedar.EntityType("Action"), cedar.String(act))
-			dec, diag := cedar.Authorize(ps, entities, cedar.Request{
-				Principal: pUID,
-				Action:    aUID,
-				Resource:  rUID,
-				Context:   cedar.NewRecord(nil),
-			})
-			if len(diag.Errors) > 0 {
-				return false, checked, violations, fmt.Errorf("policy: cedar evaluation error at level %d: %s", lvl, diag.Errors[0].Message)
-			}
-			checked++
-			if dec == cedar.Allow {
-				violations++
-			}
-		}
-	}
-	return violations == 0, checked, violations, nil
+	return proveCedarLevelIsolation(policyText, minLevel, fragmentLevel)
 }

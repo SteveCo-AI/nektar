@@ -1,19 +1,23 @@
 package bstack
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"testing"
+	"time"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/chirp"
 	"github.com/lightwebinc/bcommon/guard"
 )
 
-func TestParseCarrierBEEFInputlessBounds(t *testing.T) {
+func TestParseCarrierBEEFRefusesInputlessAndAcceptsPushDropCarrier(t *testing.T) {
 	tx := transaction.NewTransaction()
-	ls, err := script.NewFromHex("006a046e6b7431")
+	ls, err := script.NewFromHex("006a046e6b7701")
 	if err != nil {
 		t.Fatalf("script.NewFromHex: %v", err)
 	}
@@ -23,16 +27,32 @@ func TestParseCarrierBEEFInputlessBounds(t *testing.T) {
 		t.Fatalf("AtomicBEEF: %v", err)
 	}
 
-	if _, _, err := ParseCarrierBEEF(raw, false); !errors.Is(err, guard.ErrBEEF) {
-		t.Fatalf("expected guard.ErrBEEF when allowInputless=false, got %v", err)
+	// Inputless 0-input OP_RETURN transactions MUST always be refused (bcommon/docs/registry.md).
+	if _, _, err := ParseCarrierBEEF(raw); !errors.Is(err, guard.ErrBEEF) {
+		t.Fatalf("expected guard.ErrBEEF on 0-input tx, got %v", err)
 	}
-	_, parsed, err := ParseCarrierBEEF(raw, true)
-	if err != nil || parsed == nil || len(parsed.Inputs) != 0 {
-		t.Fatalf("expected 0-input carrier parse when allowInputless=true, got parsed=%v err=%v", parsed, err)
+
+	// Funded PushDrop carrier ([1, "nektar"], key "record", tag "nk\x02") parses cleanly.
+	priv, _ := ec.NewPrivateKey()
+	pubHex := hex.EncodeToString(priv.PubKey().Compressed())
+	want := WantAd{
+		WantID:   "w-beef-1",
+		Pub:      pubHex,
+		Net:      "testnet",
+		Domains:  []string{"ops"},
+		Query:    "real pushdrop carrier",
+		MaxSats:  100,
+		Revision: 1,
+		Exp:      time.Now().Add(time.Hour).UnixMilli(),
 	}
-	trailing := append(append([]byte(nil), raw...), 0x00)
-	if _, _, err := ParseCarrierBEEF(trailing, true); err == nil {
-		t.Fatal("expected trailing bytes on 0-input BEEF to be rejected")
+	sig, _ := SignArtifact(priv, want)
+	p, _ := NewWantPayload(SignedWant{Want: want, Sig: sig})
+	_, carrierBEEF, err := BuildMarketCarrierTx(context.Background(), priv, p, nil, 0)
+	if err != nil {
+		t.Fatalf("BuildMarketCarrierTx: %v", err)
+	}
+	if _, parsed, err := ParseCarrierBEEF(carrierBEEF); err != nil || parsed == nil || len(parsed.Inputs) != 1 {
+		t.Fatalf("expected valid 1-input PushDrop carrier parse, got parsed=%v err=%v", parsed, err)
 	}
 }
 
@@ -57,7 +77,6 @@ func TestDeleteChirpPropagatesDeleteErrors(t *testing.T) {
 		t.Fatalf("DeleteChirp err = %v, want %v", err, wantErr)
 	}
 	if len(hashes) == 0 || hashes[len(hashes)-1] != root && sha256.Sum256([]byte("shred me")) != root {
-		// Ensure hashes were still collected.
 		if len(hashes) == 0 {
 			t.Fatal("expected collected hashes even when DeleteObject failed")
 		}

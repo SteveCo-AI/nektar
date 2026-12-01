@@ -21,6 +21,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/testkit"
 )
 
 func TestFourPillarsBwebPublishSecretVaultAndFragmentVerify(t *testing.T) {
@@ -61,7 +62,7 @@ func TestFourPillarsBwebPublishSecretVaultAndFragmentVerify(t *testing.T) {
 	if hNode != nil {
 		defer func() { _ = hNode.Close() }()
 	} else {
-		ov := newTestRealLightBSVOverlay(t, port.Tracker())
+		ov := testkit.NewLightBSVOverlay(t, port.Tracker())
 		overlayHosts = []string{ov.URL()}
 		disc = discovery.New(mem, overlayHosts, nil)
 	}

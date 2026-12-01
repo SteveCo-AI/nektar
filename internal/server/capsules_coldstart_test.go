@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/testkit"
 )
 
 func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
@@ -50,20 +53,23 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 		EnableBstore: true,
 		EnableFabric: true,
 	})
-	if err != nil {
-		if errors.Is(err, hub.ErrHubRequiresUnix) {
-			t.Skip("LightBSV overlay-engine hub requires Unix")
-		}
+	if err != nil && !errors.Is(err, hub.ErrHubRequiresUnix) {
 		t.Fatal(err)
 	}
-	defer hubNode.Close()
 	_ = hubMem
 
 	// Host both the real LightBSV Hub (native BRC-180 /manifest.json + /v1/health) AND a static .nkt download route!
 	capsuleDir := t.TempDir()
 	hubMux := http.NewServeMux()
 	hubMux.Handle("/capsules/", http.StripPrefix("/capsules/", http.FileServer(http.Dir(capsuleDir))))
-	hubMux.Handle("/", hubNode.Handler())
+	if hubNode != nil {
+		defer hubNode.Close()
+		hubMux.Handle("/", hubNode.Handler())
+	} else {
+		realOv := testkit.NewLightBSVOverlay(t, shared)
+		u, _ := url.Parse(realOv.URL())
+		hubMux.Handle("/", httputil.NewSingleHostReverseProxy(u))
+	}
 	hubSrv := httptest.NewServer(hubMux)
 	defer hubSrv.Close()
 	hubURL := hubSrv.URL

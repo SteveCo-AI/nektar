@@ -41,10 +41,11 @@ var packageLayer = map[string]int{
 	"sandbox":     1,
 	"codeindex":   1,
 
-	// Layer 2: chain, storage repositories, backup.
+	// Layer 2: chain, storage repositories, backup, shared testkit.
 	"chain":   2,
 	"backup":  2,
 	"memrepo": 2,
+	"testkit": 2,
 
 	// Layer 3: core domain services, distillation, and network planes.
 	"memory":    3,

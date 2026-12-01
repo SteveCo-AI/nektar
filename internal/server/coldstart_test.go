@@ -18,6 +18,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/testkit"
 )
 
 func TestColdStartDashboardParityPairingAndStdioMCPBridge(t *testing.T) {
@@ -188,20 +189,9 @@ func TestColdStartDashboardParityPairingAndStdioMCPBridge(t *testing.T) {
 		t.Fatalf("expected v0.1 hub CLI command in hub-bundle, got %s", string(bunBody))
 	}
 
-	// Join bare-origin overlay host via POST /v1/hosts!
-	overlayMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/readyz":
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		case "/listTopicManagers":
-			_, _ = w.Write([]byte(`{"tm_nektar_reg_a":{"name":"nektar"}}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer overlayMock.Close()
-	reqJoin, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/hosts", strings.NewReader(`{"url":"`+overlayMock.URL+`"}`))
+	// Join bare-origin LightBSV overlay host via POST /v1/hosts!
+	overlayHost := testkit.NewLightBSVOverlay(t, port.Tracker())
+	reqJoin, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/hosts", strings.NewReader(`{"url":"`+overlayHost.URL()+`"}`))
 	reqJoin.Header.Set("Authorization", "Bearer op-secret-2")
 	jResp, err := http.DefaultClient.Do(reqJoin)
 	if err != nil || jResp.StatusCode != http.StatusOK {

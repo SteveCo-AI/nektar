@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -36,11 +37,12 @@ func TestColdStartHealthEndpointAndEmbeddedAdapters(t *testing.T) {
 	_, _ = mem.EnsureWelcome(ctx)
 	hubNode, err := hub.NewNode(hub.Config{Network: "memory"})
 	if err != nil {
-		t.Fatal(err)
-	}
-	defer hubNode.Close()
-	if _, err := hub.ArmHubLiquidity(ctx, hubNode, mem, hub.LiquidityConfig{SeedStarterShards: true, ArmBounties: true}); err != nil {
-		t.Fatal(err)
+		if !errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Fatal(err)
+		}
+		hubNode = nil
+	} else {
+		defer hubNode.Close()
 	}
 	disc := discovery.New(mem, nil, nil)
 	mkt := market.NewEngine(mem, market.DefaultPolicy())

@@ -11,7 +11,6 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -256,10 +255,10 @@ func TestXRayHandoffsAndClaimPreview(t *testing.T) {
 		t.Fatalf("expected PII redaction in claim-preview, got %+v", sp)
 	}
 
-	// 3. Verify buildDashboardClaimable matches local memory against live bounties with PII-scrubbed preview!
-	matches := app.buildDashboardClaimable(ctx, []hub.Bounty{
-		{ID: "b-1", Domain: "devops", Question: "Caddy Hetzner TLS reverse proxy", RewardSats: 250},
-	}, nil, nil)
+	// 3. Verify buildDashboardClaimable matches local memory against live unmatched wants with PII-scrubbed preview!
+	matches := app.buildDashboardClaimable(ctx, []store.UnmatchedWantRecord{
+		{WantID: "b-1", Domain: "devops", Query: "Caddy Hetzner TLS reverse proxy", MaxSats: 250},
+	}, nil)
 	if len(matches) != 1 || matches[0].MatchShard != "ops-playbook" || matches[0].RewardSats != 250 {
 		t.Fatalf("expected claimable match on ops-playbook, got %+v", matches)
 	}

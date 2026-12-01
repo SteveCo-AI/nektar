@@ -123,27 +123,16 @@ func TestAutonomousHTTPAndDashboardStateEndpoints(t *testing.T) {
 	var state map[string]any
 	_ = json.NewDecoder(sResp.Body).Decode(&state)
 	sResp.Body.Close()
-	for _, key := range []string{"economics", "reputation", "distill", "microEarner"} {
+	for _, key := range []string{"economics", "reputation", "distill"} {
 		if _, ok := state[key]; !ok {
 			t.Fatalf("GET /state missing %q key", key)
 		}
 	}
 
-	// 4. GET /v1/reputation and POST /v1/microearner/toggle return 200 OK.
+	// 4. GET /v1/reputation returns 200 OK.
 	rResp, err := http.Get(ts.URL + "/v1/reputation")
 	if err != nil || rResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/reputation: resp=%v err=%v", rResp, err)
 	}
 	rResp.Body.Close()
-
-	mResp, err := http.Post(ts.URL+"/v1/microearner/toggle", "application/json", bytes.NewReader([]byte(`{"enabled":false}`)))
-	if err != nil || mResp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /v1/microearner/toggle: resp=%v err=%v", mResp, err)
-	}
-	var me market.MicroEarnerState
-	_ = json.NewDecoder(mResp.Body).Decode(&me)
-	mResp.Body.Close()
-	if me.Enabled || me.Status != "disabled" {
-		t.Fatalf("expected disabled microEarner, got %+v", me)
-	}
 }

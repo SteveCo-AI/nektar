@@ -92,7 +92,6 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 
 	for i := range 5 {
 		leaf := leaves[i]
-		leaf.hubNode.SetUpstreamSpines([]string{spineURL})
 		sub, sErr := fabric.StartSubscriber(ctx, fabric.SubscriberConfig{
 			Label:     fmt.Sprintf("cross-hub-leaf-%d", i+1),
 			Upstreams: []netip.AddrPort{spine.hubNode.FabricServer().UDPAddr()},
@@ -126,7 +125,6 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 	// Cancel SSE/federation goroutines BEFORE httptest servers tear down (t.Cleanup is LIFO).
 	t.Cleanup(func() {
 		cancel()
-		spine.hubNode.CloseSSE()
 		spine.ts.CloseClientConnections()
 		for _, lf := range leaves {
 			lf.hubNode.CloseSSE()

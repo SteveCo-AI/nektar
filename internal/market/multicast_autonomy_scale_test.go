@@ -3,6 +3,7 @@ package market
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -190,15 +191,6 @@ func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 	t.Cleanup(cancel)
 	shared := chain.NewSharedMemoryChain()
 
-	spineSched := hub.DefaultFeeSchedule(hub.PresetSpineWholesale)
-	if spineSched.EgressSatsPer100Events != 5 {
-		t.Fatalf("unexpected PresetSpineWholesale schedule: %+v", spineSched)
-	}
-	leafRetailSched := hub.DefaultFeeSchedule(hub.PresetLightBSVEgress)
-	if leafRetailSched.EgressSatsPer100Events != 12 {
-		t.Fatalf("unexpected PresetLightBSVEgress schedule: %+v", leafRetailSched)
-	}
-
 	hubNode, err := hub.NewNode(hub.Config{
 		Network:      "memory",
 		EnableBbox:   true,
@@ -208,6 +200,9 @@ func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 		ChainTracker: shared,
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skip("LightBSV overlay-engine hub requires Unix")
+		}
 		t.Fatalf("hub NewNode: %v", err)
 	}
 	hubSrv := httptest.NewServer(hubNode.Handler())
@@ -423,13 +418,15 @@ func TestConcurrentMicroTradeBurstZeroDeadlock(t *testing.T) {
 	shared := chain.NewSharedMemoryChain()
 
 	hubNode, err := hub.NewNode(hub.Config{
-		Network:         "memory",
-		EnableBbox:      true,
-		EnableBstore:    true,
-		MaxAdmitsPerMin: 10_000,
-		ChainTracker:    shared,
+		Network:      "memory",
+		EnableBbox:   true,
+		EnableBstore: true,
+		ChainTracker: shared,
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skip("LightBSV overlay-engine hub requires Unix")
+		}
 		t.Fatalf("hub NewNode: %v", err)
 	}
 	hubSrv := httptest.NewServer(hubNode.Handler())

@@ -85,44 +85,37 @@ func TestLightBSVMultiHubNATHandleDiscoveryAndZeroPollBboxTradeE2E(t *testing.T)
 		EnableBstore:  true,
 		EnableFabric:  true,
 		TransportMode: hub.TransportPlane,
-		Fees:          hub.FeeSchedule{Role: hub.RoleSpine},
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skip("LightBSV overlay-engine hub requires Unix")
+		}
 		t.Fatalf("spine hub.NewNode: %v", err)
 	}
 	t.Cleanup(func() { _ = spine.Close() })
 	spineTS := httptest.NewServer(spine.Handler())
 	t.Cleanup(func() {
-		spine.CloseSSE()
 		spineTS.CloseClientConnections()
 		spineTS.Close()
 	})
 
-	leafSigner, _ := nwallet.NewEphemeralMarketSigner()
-	spine.AddSpinePeerPub(leafSigner.PubHex())
-
 	leaf, err := hub.NewNode(hub.Config{
-		Network:        "memory",
-		DBPath:         filepath.Join(t.TempDir(), "leaf.sqlite"),
-		ChainTracker:   shared,
-		EnableFinger:   true,
-		EnableBbox:     true,
-		EnableBstore:   true,
-		EnableFabric:   true,
-		TransportMode:  hub.TransportPlane,
-		Fees:           hub.FeeSchedule{Role: hub.RoleLeaf},
-		UpstreamSpines: []string{spineTS.URL},
+		Network:       "memory",
+		DBPath:        filepath.Join(t.TempDir(), "leaf.sqlite"),
+		ChainTracker:  shared,
+		EnableFinger:  true,
+		EnableBbox:    true,
+		EnableBstore:  true,
+		EnableFabric:  true,
+		TransportMode: hub.TransportPlane,
+		GASPPeers:     []string{spineTS.URL},
 	})
 	if err != nil {
 		t.Fatalf("leaf hub.NewNode: %v", err)
 	}
 	t.Cleanup(func() { _ = leaf.Close() })
-	leaf.SetEgressAuth(func(action, aud string, cursor int64, domainsCSV string) (string, string, string, string, error) {
-		return discovery.SignEgressAuthHeaders(leafSigner, action, aud, cursor, domainsCSV)
-	}, nil)
 	leafTS := httptest.NewServer(leaf.Handler())
 	t.Cleanup(func() {
-		leaf.CloseSSE()
 		leafTS.CloseClientConnections()
 		leafTS.Close()
 	})

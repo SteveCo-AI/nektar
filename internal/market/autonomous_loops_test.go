@@ -2,14 +2,12 @@ package market
 
 import (
 	"context"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/discovery"
-	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/reputation"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -81,100 +79,6 @@ func TestAutonomousSleepCycle_CedarSellGateAndSecretBlock(t *testing.T) {
 	listings, err := db.ListSellListings()
 	if err != nil || len(listings) != 1 || listings[0].Shard != "market-ops" || listings[0].AllowRaw {
 		t.Fatalf("expected auto-listed market-ops with AllowRaw=false, got %+v err=%v", listings, err)
-	}
-}
-
-func TestZeroSatMicroEarner_EndToEndWorkAndSponsoredBounty(t *testing.T) {
-	ctx := context.Background()
-
-	// Boot a funded Hub with Track A work bounties & Track B sponsored bounties armed!
-	hubDB, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hubDB.Close()
-	hubPort, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hubPort.Close()
-	hubMem, err := memory.New(hubDB, hubPort, nil, nil, memory.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	hubNode, err := hub.NewNode(hub.Config{Network: "memory"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hubNode.Close()
-	if _, err := hub.ArmHubLiquidity(ctx, hubNode, hubMem, hub.LiquidityConfig{
-		SeedStarterShards: false,
-		ArmBounties:       true,
-		BountyRewardSats:  100,
-	}); err != nil {
-		t.Fatalf("ArmHubLiquidity: %v", err)
-	}
-	srv := httptest.NewServer(hubNode.Handler())
-	defer srv.Close()
-
-	// Boot a fresh worker node with a distilled fact ready for Track B sponsored bounty as well.
-	nodeDB, err := store.Open(":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nodeDB.Close()
-	nodePort, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nodePort.Close()
-	nodeMem, err := memory.New(nodeDB, nodePort, nil, nil, memory.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := nodeMem.Remember(ctx, memory.RememberInput{
-		Shard:     "market-ops",
-		Text:      "Go 1.27 zero-CGO builds use modernc.org/sqlite with SetMaxOpenConns(1) and WAL for reliable concurrent writes.",
-		Public:    true,
-		Distilled: true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	eng := NewEngine(nodeMem, DefaultPolicy())
-
-	// Target above the memory testchain initial balance so MicroEarner actively runs Track A + Track B!
-	initBal := nodePort.BalanceSats()
-	st, err := eng.RunMicroEarnerCycle(ctx, MicroEarnerInput{
-		TargetFloatSats: initBal + 500,
-		MaxTasks:        5,
-		HubURLs:         []string{srv.URL},
-	})
-	if err != nil {
-		t.Fatalf("RunMicroEarnerCycle: %v", err)
-	}
-	if st.TasksCompleted < 1 {
-		t.Fatalf("expected MicroEarner to complete >= 1 Track A work bounty, got %+v", st)
-	}
-	if st.EarnedSatsTotal == 0 {
-		t.Fatalf("expected non-zero earned sats from MicroEarner, got %+v", st)
-	}
-
-	// Verify economics_events recorded the work_earn telemetry!
-	econ, err := nodeDB.SummarizeEconomics(0)
-	if err != nil {
-		t.Fatalf("SummarizeEconomics: %v", err)
-	}
-	if econ.WorkBounties < 1 || econ.EarnedSats == 0 {
-		t.Fatalf("expected economics work_earn recorded, got %+v", econ)
-	}
-
-	// Once target float is reached, MicroEarner parks cleanly at funded_idle!
-	idleSt, err := eng.RunMicroEarnerCycle(ctx, MicroEarnerInput{
-		TargetFloatSats: 1,
-		HubURLs:         []string{srv.URL},
-	})
-	if err != nil || idleSt.Status != "funded_idle" {
-		t.Fatalf("expected funded_idle when balance >= target, got %+v err=%v", idleSt, err)
 	}
 }
 

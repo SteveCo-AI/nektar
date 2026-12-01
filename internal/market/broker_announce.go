@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/distill"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/nmu"
@@ -396,53 +397,68 @@ func (b *Broker) buildListingPackRef(ctx context.Context, l store.SellListing, b
 	}
 }
 
-// AnnounceSelf publishes this node's signed AnnounceAd to the enumerable `dir` lane across active hubs.
+// AnnounceSelf updates this node's local PeerInfo and, when active overlay hosts and wallet
+// postage are available, publishes a LightBSV `bfinger` (`tm_finger` `bfr\x01` + `bf\x01`) profile transition.
 func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
+	if b == nil || b.disc == nil || b.mem == nil || b.mem.DB() == nil {
+		return 0, nil
+	}
 	listings, _ := b.mem.DB().ListSellListings() //nolint:contextcheck // external non-ctx dependency
 	sellDoms := collectActiveSellDomains(listings)
 	b.mu.RLock()
 	pubURL := b.cfg.PublicURL
 	office := b.cfg.BboxOffice
 	handle := b.cfg.Handle
-	isHub := b.cfg.IsHub
+	isHub := b.cfg.IsHub || b.cfg.Hub != nil
 	packs := append([]bstack.PackRef(nil), b.packs...)
 	bountyDoms := append([]string(nil), b.bountyDoms...)
 	b.mu.RUnlock()
 
-	var bondOutpoint, bondBEEF string
 	hasActiveBond := false
 	if bRec, _, bErr := LoadActiveBond(b.mem.DB()); bErr == nil && bRec != nil && !bRec.State.Seized { //nolint:contextcheck // external non-ctx dependency
 		hasActiveBond = true
-		bondOutpoint = bRec.Outpoint()
-		if len(bRec.BEEFHex) <= 8192 {
-			bondBEEF = bRec.BEEFHex
-		}
 	}
-
 	packs = b.enrichAnnouncePacks(ctx, listings, packs, pubURL, hasActiveBond)
 
-	var hubRole, hubPayKey, hubTermsURL string
-	var hubFees *bstack.HubFeeAdvert
-	if b.cfg.Hub != nil {
-		isHub = true
-	}
-
-	return b.disc.PublishAnnounce(ctx, bstack.AnnounceAd{
-		Handle:            handle,
-		PublicURL:         pubURL,
-		BboxOffice:        office,
-		Domains:           sellDoms,
-		SellDomains:       sellDoms,
-		BountyDomains:     bountyDoms,
-		Packs:             packs,
-		BondOutpoint:      bondOutpoint,
-		BondBEEFHex:       bondBEEF,
-		IsHub:             isHub,
-		HubRole:           hubRole,
-		HubPayIdentityKey: hubPayKey,
-		HubTermsURL:       hubTermsURL,
-		HubFees:           hubFees,
+	hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
+	b.disc.UpsertPeer(discovery.PeerInfo{
+		Pub:           b.PubHex(),
+		Handle:        handle,
+		ClaimedHandle: handle,
+		PublicURL:     pubURL,
+		BboxOffice:    office,
+		Hosts:         hosts,
+		Domains:       sellDoms,
+		SellDomains:   sellDoms,
+		BountyDomains: bountyDoms,
+		Packs:         packs,
+		IsHub:         isHub,
+		Exp:           time.Now().Add(72 * time.Hour).UnixMilli(),
 	})
+
+	if len(hosts) == 0 || b.mem.Chain() == nil || b.mem.Chain().BalanceSats() < bstack.DefaultBfingerFundSats { //nolint:contextcheck // external non-ctx dependency
+		return 0, nil
+	}
+	carriedFinger := b.disc.CarriedTopicsWithPrefix(ctx, hosts, bstack.BfingerTopic)
+	if len(carriedFinger) == 0 {
+		return 0, nil
+	}
+	fields := map[string]string{
+		"messagebox": office,
+	}
+	if handle != "" {
+		fields["handle"] = handle
+	}
+	if pubURL != "" {
+		fields["publicUrl"] = pubURL
+	}
+	if len(sellDoms) > 0 {
+		fields["sellDomains"] = strings.Join(sellDoms, ",")
+	}
+	if _, err := b.disc.PublishFingerProfileCtx(ctx, fields); err != nil {
+		return 0, err
+	}
+	return len(hosts), nil
 }
 
 func (b *Broker) summarizeListingNMU(ctx context.Context, l store.SellListing, hasActiveBond bool, feedEP string) (bestGrade nmu.Grade, avgUnits uint32, count int, ontID string) {

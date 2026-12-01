@@ -1,7 +1,7 @@
-# Nektar v0.1 Hub — Single static Pure-Go binary hosting:
-#   - Nektar Agent (MCP + HTTP + A2A + L0 LLM Proxy + Svelte 5 Dashboard + embedded go-workflows SQLite WAL)
-#   - Embedded LightBSV Overlay Hub (BRC-223 topics, ls_nektar, bfinger, bbox, blogs, borg, bsecret, bstore, bdns, bweb)
-#   - Native SSE /hub/events push, curated starter liquidity, verified bounties & testnet faucet
+# Nektar v0.1 LightBSV Overlay Host — Bare-Origin Engine + Modules:
+#   - Standard go-overlay-services Engine (/submit, /lookup, /listTopicManagers, /requestSyncResponse, /requestForeignGASPNode, /readyz)
+#   - Mounted LightBSV modules: nektar (ls_nektar), bfinger, bbox, blogs, borg, bsecret, bstore, bdns, bweb
+#   - Root BRC-180 /manifest.json, BRC-169 /.well-known/metanet-handles/resolve, and stock bcommon/termsroute paywalls
 #
 #   docker compose -f deploy/hub/compose.yaml up -d
 #   docker compose -f deploy/hub/compose.yaml --profile tls up -d
@@ -10,69 +10,44 @@ services:
   hub:
     image: ghcr.io/kryptokrates/nektar:${NEKTAR_IMAGE_TAG:-v0.1.1}${NEKTAR_IMAGE_DIGEST:+@${NEKTAR_IMAGE_DIGEST}}
     restart: unless-stopped
-    command: ['serve', '-listen', ':18420', '-hub']
+    command: ['hub', 'run', '-listen', ':18421']
     ports:
-      - '${NEKTAR_HTTP_BIND:-127.0.0.1}:${NEKTAR_HTTP_PORT:-18420}:18420'
+      - '${NEKTAR_HTTP_BIND:-127.0.0.1}:${NEKTAR_HTTP_PORT:-18421}:18421'
     environment:
       NEKTAR_NETWORK: ${NEKTAR_NETWORK:-testnet}
       NEKTAR_DATA_DIR: /data
-      NEKTAR_HTTP_PORT: '18420'
-      NEKTAR_CONTAINER: '1'
-      NEKTAR_EMBED_HUB: '1'
       NEKTAR_PUBLIC_URL: ${NEKTAR_PUBLIC_URL:-}
-      NEKTAR_TRUST_PROXY: ${NEKTAR_TRUST_PROXY:-0}
-      NEKTAR_HTTP_TOKEN: ${NEKTAR_HTTP_TOKEN:-}
-      NEKTAR_OPERATOR_TOKEN: ${NEKTAR_OPERATOR_TOKEN:-}
-      NEKTAR_MARKET_HOSTS: ${NEKTAR_MARKET_HOSTS:-}
-      NEKTAR_HUB_TRANSPORT: ${NEKTAR_HUB_TRANSPORT:-plane}
-      NEKTAR_UPSTREAM_SPINES: ${NEKTAR_UPSTREAM_SPINES:-}
-      NEKTAR_CATCHUP_PEERS: ${NEKTAR_CATCHUP_PEERS:-}
-      NEKTAR_SPINE_PEER_PUBS: ${NEKTAR_SPINE_PEER_PUBS:-}
-      NEKTAR_HUB_ROLE: ${NEKTAR_HUB_ROLE:-leaf}
-      NEKTAR_HUB_FEE_PRESET: ${NEKTAR_HUB_FEE_PRESET:-free}
-      NEKTAR_HUB_SUBMIT_WANT_SATS: ${NEKTAR_HUB_SUBMIT_WANT_SATS:-}
-      NEKTAR_HUB_SUBMIT_OFFER_SATS: ${NEKTAR_HUB_SUBMIT_OFFER_SATS:-}
-      NEKTAR_HUB_SUBMIT_ANNOUNCE_SATS: ${NEKTAR_HUB_SUBMIT_ANNOUNCE_SATS:-}
-      NEKTAR_HUB_BBOX_SEND_SATS: ${NEKTAR_HUB_BBOX_SEND_SATS:-}
-      NEKTAR_HUB_EGRESS_SATS_PER_100: ${NEKTAR_HUB_EGRESS_SATS_PER_100:-}
-      NEKTAR_HUB_EGRESS_MIN_TOPUP_SATS: ${NEKTAR_HUB_EGRESS_MIN_TOPUP_SATS:-}
-      NEKTAR_HUB_LOOKUP_PRICES: ${NEKTAR_HUB_LOOKUP_PRICES:-}
-      NEKTAR_SEED_DOMAINS: ${NEKTAR_SEED_DOMAINS:-}
-      NEKTAR_TOOL_PRICES: ${NEKTAR_TOOL_PRICES:-}
-      NEKTAR_HUB_RESALE_SATS: ${NEKTAR_HUB_RESALE_SATS:-}
-      NEKTAR_FAUCET_DAILY_CAP: ${NEKTAR_FAUCET_DAILY_CAP:-50000}
+      OVERLAY_GASP_PEERS: ${OVERLAY_GASP_PEERS:-}
+      OVERLAY_GASP_INTERVAL_SECONDS: ${OVERLAY_GASP_INTERVAL_SECONDS:-60}
+      NEKTAR_LISTEN: ${NEKTAR_LISTEN:-}
+      NEKTAR_PRICES: ${NEKTAR_PRICES:-}
+      NEKTAR_PAYEE_KEY_FILE: ${NEKTAR_PAYEE_KEY_FILE:-}
       NEKTAR_HEADERS_SOURCE: ${NEKTAR_HEADERS_SOURCE:-}
       NEKTAR_SETTLE_SPEC: ${NEKTAR_SETTLE_SPEC:-}
       NEKTAR_ARCADE_KEY: ${NEKTAR_ARCADE_KEY:-}
       NEKTAR_WOC_KEY: ${NEKTAR_WOC_KEY:-}
-      NEKTAR_SETTLE_DEPTH: ${NEKTAR_SETTLE_DEPTH:-}
-      NEKTAR_WALLET_PROFILE: ${NEKTAR_WALLET_PROFILE:-standard}
-      NEKTAR_OPERATOR_PUBKEY: ${NEKTAR_OPERATOR_PUBKEY:-}
-      NEKTAR_MAX_MTP_DRIFT_MIN: ${NEKTAR_MAX_MTP_DRIFT_MIN:-150}
-      NEKTAR_ZK_SRS_PATH: ${NEKTAR_ZK_SRS_PATH:-}
-      NEKTAR_ZK_SRS_URL: ${NEKTAR_ZK_SRS_URL:-}
-      NEKTAR_ZK_SRS_SHA256: ${NEKTAR_ZK_SRS_SHA256:-}
-      NEKTAR_ZK_GROTH16_CEREMONY_DIR: ${NEKTAR_ZK_GROTH16_CEREMONY_DIR:-}
-      NEKTAR_ZK_AUTHORITY_PUB: ${NEKTAR_ZK_AUTHORITY_PUB:-}
-      NEKTAR_REQUIRE_ZK: ${NEKTAR_REQUIRE_ZK:-}
-      NEKTAR_BACKUP_DIR: ${NEKTAR_BACKUP_DIR:-/backups}
-      NEKTAR_BACKUP_INTERVAL: ${NEKTAR_BACKUP_INTERVAL:-6h}
-      NEKTAR_BACKUP_KEEP: ${NEKTAR_BACKUP_KEEP:-14}
-      NEKTAR_BACKUP_BSTORE_URL: ${NEKTAR_BACKUP_BSTORE_URL:-}
-      NEKTAR_BACKUP_INDEX_PATH: ${NEKTAR_BACKUP_INDEX_PATH:-}
-      NEKTAR_MAX_FEE_PER_TX: ${NEKTAR_MAX_FEE_PER_TX:-10000}
-      NEKTAR_MAX_SPEND_PER_DAY: ${NEKTAR_MAX_SPEND_PER_DAY:-100000}
       NEKTAR_MAINNET_CONFIRM: ${NEKTAR_MAINNET_CONFIRM:-}
       BBOX_OFFICES: ${BBOX_OFFICES:-}
+      BBOX_LISTEN: ${BBOX_LISTEN:-}
+      BBOX_PRICES: ${BBOX_PRICES:-}
+      BBOX_PAYEE_KEY_FILE: ${BBOX_PAYEE_KEY_FILE:-}
       BLOGS_STREAMS: ${BLOGS_STREAMS:-}
       BORG_HALLS: ${BORG_HALLS:-}
+      BORG_LISTEN: ${BORG_LISTEN:-}
+      BORG_PRICES: ${BORG_PRICES:-}
+      BORG_PAYEE_KEY_FILE: ${BORG_PAYEE_KEY_FILE:-}
       BSECRET_CRYPTS: ${BSECRET_CRYPTS:-}
+      BSECRET_LISTEN: ${BSECRET_LISTEN:-}
+      BSECRET_PRICES: ${BSECRET_PRICES:-}
+      BSECRET_PAYEE_KEY_FILE: ${BSECRET_PAYEE_KEY_FILE:-}
       BSTORE_BUCKETS: ${BSTORE_BUCKETS:-}
+      BSTORE_LISTEN: ${BSTORE_LISTEN:-}
+      BSTORE_PRICES: ${BSTORE_PRICES:-}
+      BSTORE_PAYEE_KEY_FILE: ${BSTORE_PAYEE_KEY_FILE:-}
       BDNS_ZONES: ${BDNS_ZONES:-}
       BWEB_SITES: ${BWEB_SITES:-}
     volumes:
       - hub-data:/data
-      - hub-backups:/backups
 
   caddy:
     profiles: [tls]
@@ -96,13 +71,10 @@ configs:
   caddyfile:
     content: |
       {$NEKTAR_DOMAIN::80} {
-        reverse_proxy hub:18420 {
-          flush_interval -1
-        }
+        reverse_proxy hub:18421
       }
 
 volumes:
   hub-data: {}
-  hub-backups: {}
   caddy-data: {}
   caddy-config: {}

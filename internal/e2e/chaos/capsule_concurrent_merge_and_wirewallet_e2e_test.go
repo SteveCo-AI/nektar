@@ -223,8 +223,8 @@ func TestConcurrentCapsuleMergeQuarantineAnchorCrashAndWireWalletE2E(t *testing.
 		}
 		// Snapshot pre-anchor SQLite state (where `anchors`, `zk_leaf`, and `anchor/0` do NOT yet exist!).
 		preAnchorPath := filepath.Join(t.TempDir(), "pre-anchor.sqlite")
-		if err := db1.BackupTo(ctx, preAnchorPath); err != nil {
-			t.Fatalf("BackupTo pre-anchor snapshot: %v", err)
+		if err := db1.VacuumInto(ctx, preAnchorPath); err != nil {
+			t.Fatalf("VacuumInto pre-anchor snapshot: %v", err)
 		}
 		// Broadcast a real NektarAnchor UTXO on SharedMemoryChain!
 		anc, err := mem1.AnchorShard(ctx, "crash-ops")

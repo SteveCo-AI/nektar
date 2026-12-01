@@ -90,7 +90,7 @@ Durable deals (`BuyerDealWorkflow`, `SellerDealWorkflow`, `StandingOrderWorkflow
 
 | Variable | Default | Purpose | Readers |
 |---|---|---|---|
-| `NEKTAR_ZK_SRS_PATH` / `NEKTAR_ZK_SRS_URL` / `NEKTAR_ZK_SRS_SHA256` / `NEKTAR_ZK_GROTH16_CEREMONY_DIR` / `NEKTAR_REQUIRE_ZK` / `NEKTAR_ZKTLS_HUB` | `<dataDir>/zk` / `0` / *(empty)* | Pure-Go `gnark` Universal KZG SRS path/URL/pinned SHA-256, Phase-2 Groth16 ceremony dir, mandatory ZK gate, and zkTLS attesting Hub URL | `cmd/nektar/cli_memory.go`, `internal/zk`, `internal/market` |
+| `NEKTAR_ZK_SRS_PATH` / `NEKTAR_ZK_SRS_URL` / `NEKTAR_ZK_SRS_SHA256` / `NEKTAR_ZK_GROTH16_CEREMONY_DIR` / `NEKTAR_REQUIRE_ZK` | `<dataDir>/zk` / `0` | Pure-Go `gnark` Universal KZG SRS path/URL/pinned SHA-256, Phase-2 Groth16 ceremony dir, and mandatory ZK gate | `cmd/nektar/cli_memory.go`, `internal/zk`, `internal/market` |
 | `NEKTAR_BACKUP_DIR` / `NEKTAR_BACKUP_BSTORE_URL` / `NEKTAR_BACKUP_INDEX_PATH` / `NEKTAR_BACKUP_INTERVAL` / `NEKTAR_BACKUP_KEEP` | *(disabled)* / `6h` / `7` | Streamed `O(1 MiB)` `NKTBAK02` BRC-42 + AES-256-GCM WAL-safe backup sink (`LocalDirSink` or `BstoreSink`), schedule interval, and retention count | `internal/backup/{backup,sink}.go`, `cmd/nektar/backup_cmd.go` |
 | `NEKTAR_AUTO_WANT_*` / `NEKTAR_AUTO_QUERY_*` / `NEKTAR_MICROEARNER_TARGET_SATS` | *(disabled)* | Optional autonomous buyer demand & micro-earner balance target | `internal/autonomy`, `cmd/nektar/cli_serve_wiring.go` |
 | `NEKTAR_MEMORY` / `NEKTAR_BRANCH` / `NEKTAR_CHIRP_QUOTA_MB` / `NEKTAR_NO_AUTO_INDEX` | `default` / `main` / `512` / `0` | Default CLI memory/branch, CHIRP disk quota, and opt-out for background code indexing | `cmd/nektar/{repo_cmd,watch_cmd,main}.go`, `internal/memory` |

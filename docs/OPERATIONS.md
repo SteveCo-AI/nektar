@@ -72,7 +72,10 @@ nektar stop --uninstall-service
 
 # Foreground server (for systemd / Docker / debugging):
 nektar serve --listen 127.0.0.1:18420
-nektar serve --hub --listen :18420                     # with embedded 16-lane Overlay Hub at /hub/
+nektar serve --hub --listen :18420 --hub-listen :18421 # with co-process bare-origin Overlay Host on :18421 (Unix/Linux)
+nektar hub run --listen :18421                         # standalone bare-origin LightBSV Overlay Host (Unix/Linux)
+nektar bstore-provider run -config provider.json       # standalone BRC-178 bstore storage provider (Unix/Linux)
+nektar payee settle /data/state/nektar/payments.jsonl  # batch-settle BRC-29 termsroute payments
 ```
 
 ### Custody & Funding Operations

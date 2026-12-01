@@ -50,7 +50,7 @@ func TestMidDealDaemonCrashRestartZeroDoubleSpendAndUncertainBroadcastE2E(t *tes
 
 	t.Run("MidDealCrashAfterPaymentBroadcastRebootsZeroDoublePayAndSettles", func(t *testing.T) {
 		sellerDir := t.TempDir()
-		sDB, sPort, _, sellerMem := openDiskNode(t, ctx, sellerDir, shared)
+		sDB, sPort, sObj, sellerMem := openDiskNode(t, ctx, sellerDir, shared)
 		defer func() {
 			_ = sellerMem.Close()
 			_ = sPort.Close()
@@ -114,10 +114,12 @@ func TestMidDealDaemonCrashRestartZeroDoubleSpendAndUncertainBroadcastE2E(t *tes
 		if err != nil {
 			t.Fatalf("PrepareDirectSale: %v", err)
 		}
-		// If CHIRP payload was offloaded, copy ciphertext into Buyer's object store (simulating Hub bstore fetch).
-		if chirpURL != "" && saleOffer.CiphertextHex == "" {
-			rawCT, _ := hex.DecodeString(saleOffer.CiphertextHex)
-			if len(rawCT) > 0 {
+		// If CHIRP payload was offloaded on Seller, resolve raw ciphertext bytes from Seller's object store
+		// so Seller can include CiphertextHex (or StoreChirpWithHashes into Buyer's store) on key reveal!
+		deliveredCTHex := saleOffer.CiphertextHex
+		if chirpURL != "" && deliveredCTHex == "" {
+			if rawCT, rErr := bstack.ResolveChirp(sObj, chirpURL); rErr == nil && len(rawCT) > 0 {
+				deliveredCTHex = hex.EncodeToString(rawCT)
 				_, _, _, _ = bstack.StoreChirpWithHashes(bObj1, rawCT)
 			}
 		}
@@ -246,7 +248,7 @@ func TestMidDealDaemonCrashRestartZeroDoubleSpendAndUncertainBroadcastE2E(t *tes
 		ok, err := wc2.DeliverBuyerKey(ctx, wantID, market.ClaimSignal{
 			ClaimTxID:     firstPayTxID,
 			ContentKeyHex: hex.EncodeToString(revealKey[:]),
-			CiphertextHex: saleOffer.CiphertextHex,
+			CiphertextHex: deliveredCTHex,
 			ChirpURL:      chirpURL,
 			ProofBundle:   pb,
 		})
@@ -264,9 +266,10 @@ func TestMidDealDaemonCrashRestartZeroDoubleSpendAndUncertainBroadcastE2E(t *tes
 			time.Sleep(50 * time.Millisecond)
 		}
 		if finalState == nil || finalState.Status != "settled" || finalState.PaymentTxID != firstPayTxID {
-			t.Fatalf("expected settled deal with original PaymentTxID %s after reboot, got %+v", firstPayTxID, finalState)
+			st, _ := wc2.BuyerDealStatus(ctx, wantID)
+			t.Fatalf("expected settled deal with original PaymentTxID %s after reboot, got %+v (latest=%+v)", firstPayTxID, finalState, st)
 		}
-		recalled, err := buyerMem2.Recall(ctx, memory.RecallInput{Shard: "acquired-crash"})
+		recalled, err := buyerMem2.Recall(ctx, memory.RecallInput{Shard: "acquired-crash", AllowUnanchoredDraft: true})
 		if err != nil || len(recalled) == 0 || !strings.Contains(recalled[0].Text, "strictly once across daemon restarts") {
 			t.Fatalf("expected purchased fragment committed into acquired-crash after reboot, got recalled=%+v err=%v", recalled, err)
 		}

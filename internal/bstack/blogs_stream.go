@@ -34,7 +34,6 @@ const (
 	BlogsTopicPrefix   = "tm_log_"
 	BlogsLookupService = "ls_log"
 
-	defaultBlogsSuffix10     = "nektarlogs"
 	blogsSuffixLen           = 10
 	blogsMaxStream           = 50 - len(BlogsTopicPrefix) // 43
 	blogsMaxStreamName       = blogsMaxStream - 1 - blogsSuffixLen
@@ -128,11 +127,12 @@ func NormalizeBlogsStream(stream string) string {
 	if prefix == "" {
 		prefix = "nektar"
 	}
-	cand := prefix + "_" + defaultBlogsSuffix10
+	sfx := deterministicLetters10("blogs:" + s)
+	cand := prefix + "_" + sfx
 	if CheckBlogsStream(cand) == nil {
 		return cand
 	}
-	return "nektar_" + defaultBlogsSuffix10
+	return "nektar_" + sfx
 }
 
 // BlogsTopic returns `tm_log_<stream>` for a validated stream identifier.

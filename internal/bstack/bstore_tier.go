@@ -25,8 +25,6 @@ const (
 
 	DeliveryTierInline = "inline"
 	DeliveryTierBstore = "bstore"
-
-	defaultBstoreSuffix10 = "nektarstor"
 )
 
 // ClassifyDeliveryTier returns "inline" for <= 16 KiB payloads (`boxrec.MaxContent`) and "bstore"
@@ -39,14 +37,14 @@ func ClassifyDeliveryTier(payloadBytes int) string {
 }
 
 // NormalizeBstoreBucket normalizes a bucket name into Lightweb's BRC-87 `<name>_<10letters>` grammar (`storerec.CheckBucket`).
-// Already-compliant bucket identifiers are returned unchanged (avoiding double-suffixing).
+// Already-compliant bucket identifiers are returned unchanged; new buckets at creation should call NewBstoreBucket.
 func NormalizeBstoreBucket(bucket string) string {
 	s := strings.ToLower(strings.TrimSpace(bucket))
 	if s != "" && storerec.CheckBucket(s) == nil && CheckBRC87Topic(storerec.RecordsPrefix+s) == nil && CheckBRC87Topic(storerec.BlobPrefix+s) == nil {
 		return s
 	}
 	prefix := SanitizeBRC87Label(s, "nektar", storerec.MaxName)
-	return prefix + "_" + defaultBstoreSuffix10
+	return prefix + "_" + deterministicLetters10("bstore:"+s)
 }
 
 // ComputeBstoreBucketID computes Lightweb's deterministic 32-byte `bstore` bucket ID (`storerec.DomainBucketID`).
@@ -84,7 +82,11 @@ func BuildBstoreEntryForData(
 	if cleanKey == "" {
 		cleanKey = "capsules/default.nkt"
 	}
-	if strings.TrimSpace(contentType) == "" {
+	if base, _, ok := strings.Cut(contentType, ";"); ok {
+		contentType = base
+	}
+	contentType = strings.ToLower(strings.TrimSpace(contentType))
+	if storerec.CheckContentType(contentType) != nil {
 		contentType = "application/octet-stream"
 	}
 	if createdMs == 0 {

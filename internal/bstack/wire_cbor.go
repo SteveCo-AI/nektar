@@ -22,35 +22,9 @@ type SignedCBORArtifact interface {
 var (
 	wantDomainTag        = []byte(DomainWant)
 	offerDomainTag       = []byte(DomainOffer)
-	announceDomainTag    = []byte(DomainAnnounce)
 	attestationDomainTag = []byte(DomainAttestation)
 	retirementDomainTag  = []byte(DomainRetirement)
 )
-
-// HubEgressAuth is the canonical CBOR-signed payload authenticating metered Hub /events, /sync, and /submit calls.
-type HubEgressAuth struct {
-	Action  string
-	Pub     string
-	TS      int64
-	Nonce   string
-	Aud     string
-	Cursor  int64
-	Domains string
-}
-
-func (a HubEgressAuth) DomainTag() []byte { return core.TagHubEgressV1 }
-
-func (a HubEgressAuth) EncodeCanonicalCBOR() ([]byte, error) {
-	return core.EncodeCBOR(cbor.Map{
-		{Key: uint64(1), Val: a.Action},
-		{Key: uint64(2), Val: strings.ToLower(strings.TrimSpace(a.Pub))},
-		{Key: uint64(3), Val: a.TS},
-		{Key: uint64(4), Val: a.Nonce},
-		{Key: uint64(5), Val: strings.ToLower(strings.TrimSpace(a.Aud))},
-		{Key: uint64(6), Val: a.Cursor},
-		{Key: uint64(7), Val: strings.ToLower(strings.TrimSpace(a.Domains))},
-	})
-}
 
 // BboxInboxAuth is a canonical CBOR-signed payload retained for historical BRC-169 signature verification compatibility.
 type BboxInboxAuth struct {
@@ -489,13 +463,9 @@ func decodeOfferDeliveryFields(m map[uint64]cbor.Value, o *OfferAd) error {
 	return nil
 }
 
-// --- AnnounceAd CBOR ---
+// --- PackRef CBOR ---
 
-var (
-	packRefKnownKeys  = core.KnownKeyRange(1, 20)
-	hubFeesKnownKeys  = core.KnownKeyRange(1, 6)
-	announceKnownKeys = core.KnownKeyRange(1, 18)
-)
+var packRefKnownKeys = core.KnownKeyRange(1, 20)
 
 func packRefToCBOR(pk PackRef) cbor.Map {
 	m := cbor.Map{
@@ -636,216 +606,6 @@ func decodePackRefCBOR(v cbor.Value) (PackRef, error) {
 		return PackRef{}, err
 	}
 	return pk, nil
-}
-
-func (a AnnounceAd) DomainTag() []byte { return announceDomainTag }
-
-func encodeHubFeesCBOR(hf *HubFeeAdvert) (cbor.Map, error) {
-	fm := cbor.Map{}
-	if hf.EgressSatsPer100Events > 0 {
-		fm = append(fm, cbor.Pair{Key: uint64(5), Val: hf.EgressSatsPer100Events})
-	}
-	if hf.EgressMinTopupSats > 0 {
-		fm = append(fm, cbor.Pair{Key: uint64(6), Val: hf.EgressMinTopupSats})
-	}
-	if len(hf.Extra) > 0 {
-		return core.AppendExtraPairs(fm, hubFeesKnownKeys, hf.Extra)
-	}
-	return fm, nil
-}
-
-func (a AnnounceAd) EncodeCanonicalCBOR() ([]byte, error) {
-	m := cbor.Map{
-		{Key: uint64(1), Val: a.Pub},
-		{Key: uint64(2), Val: a.Net},
-		{Key: uint64(6), Val: core.CBORStringsVal(a.Hosts)},
-		{Key: uint64(18), Val: a.Exp},
-	}
-	m = appendAnnounceIdentityFields(m, a)
-	m = appendAnnounceHubFields(m, a)
-	if a.HubFees != nil {
-		fm, err := encodeHubFeesCBOR(a.HubFees)
-		if err != nil {
-			return nil, err
-		}
-		m = append(m, cbor.Pair{Key: uint64(17), Val: fm})
-	}
-	var err error
-	m, err = core.AppendExtraPairs(m, announceKnownKeys, a.Extra)
-	if err != nil {
-		return nil, err
-	}
-	m = core.MaybeAppendGrease(m, core.WireGreaseEnabled())
-	return core.EncodeCBOR(m)
-}
-
-func appendAnnounceIdentityFields(m cbor.Map, a AnnounceAd) cbor.Map {
-	if a.Handle != "" {
-		m = append(m, cbor.Pair{Key: uint64(3), Val: a.Handle})
-	}
-	if a.PublicURL != "" {
-		m = append(m, cbor.Pair{Key: uint64(4), Val: a.PublicURL})
-	}
-	if a.BboxOffice != "" {
-		m = append(m, cbor.Pair{Key: uint64(5), Val: a.BboxOffice})
-	}
-	if len(a.Domains) > 0 {
-		m = append(m, cbor.Pair{Key: uint64(7), Val: core.CBORStringsVal(a.Domains)})
-	}
-	if len(a.SellDomains) > 0 {
-		m = append(m, cbor.Pair{Key: uint64(8), Val: core.CBORStringsVal(a.SellDomains)})
-	}
-	if len(a.BountyDomains) > 0 {
-		m = append(m, cbor.Pair{Key: uint64(9), Val: core.CBORStringsVal(a.BountyDomains)})
-	}
-	if len(a.Packs) > 0 {
-		pks := make([]cbor.Value, len(a.Packs))
-		for i, pk := range a.Packs {
-			pks[i] = packRefToCBOR(pk)
-		}
-		m = append(m, cbor.Pair{Key: uint64(10), Val: pks})
-	}
-	return m
-}
-
-func appendAnnounceHubFields(m cbor.Map, a AnnounceAd) cbor.Map {
-	if a.BondOutpoint != "" {
-		m = append(m, cbor.Pair{Key: uint64(11), Val: a.BondOutpoint})
-	}
-	if a.BondBEEFHex != "" {
-		m = append(m, cbor.Pair{Key: uint64(12), Val: a.BondBEEFHex})
-	}
-	if a.IsHub {
-		m = append(m, cbor.Pair{Key: uint64(13), Val: true})
-	}
-	if a.HubRole != "" {
-		m = append(m, cbor.Pair{Key: uint64(14), Val: a.HubRole})
-	}
-	if a.HubPayIdentityKey != "" {
-		m = append(m, cbor.Pair{Key: uint64(15), Val: a.HubPayIdentityKey})
-	}
-	if a.HubTermsURL != "" {
-		m = append(m, cbor.Pair{Key: uint64(16), Val: a.HubTermsURL})
-	}
-	return m
-}
-
-func decodeAnnounceCBOR(raw []byte) (AnnounceAd, error) {
-	v, err := core.DecodeCBOR(raw)
-	if err != nil {
-		return AnnounceAd{}, fmt.Errorf("bstack: decode announce cbor: %w", err)
-	}
-	m, extra, err := core.SplitCBORMap(v, announceKnownKeys)
-	if err != nil {
-		return AnnounceAd{}, fmt.Errorf("bstack: announce map: %w", err)
-	}
-	var a AnnounceAd
-	a.Extra = extra
-	if err := decodeAnnounceIdentityFields(m, &a); err != nil {
-		return AnnounceAd{}, err
-	}
-	if err := decodeAnnounceHubFields(m, &a); err != nil {
-		return AnnounceAd{}, err
-	}
-	return a, nil
-}
-
-func decodeAnnounceIdentityFields(m map[uint64]cbor.Value, a *AnnounceAd) error {
-	var err error
-	if a.Pub, err = core.CBORText(m, 1); err != nil {
-		return err
-	}
-	if a.Net, err = core.CBORText(m, 2); err != nil {
-		return err
-	}
-	if a.Handle, err = core.CBORText(m, 3); err != nil {
-		return err
-	}
-	if a.PublicURL, err = core.CBORText(m, 4); err != nil {
-		return err
-	}
-	if a.BboxOffice, err = core.CBORText(m, 5); err != nil {
-		return err
-	}
-	if a.Hosts, err = core.CBORStrings(m, 6); err != nil {
-		return err
-	}
-	if a.Domains, err = core.CBORStrings(m, 7); err != nil {
-		return err
-	}
-	if a.SellDomains, err = core.CBORStrings(m, 8); err != nil {
-		return err
-	}
-	if a.BountyDomains, err = core.CBORStrings(m, 9); err != nil {
-		return err
-	}
-	if a.Packs, err = decodeAnnouncePacks(m); err != nil {
-		return err
-	}
-	return nil
-}
-
-func decodeAnnouncePacks(m map[uint64]cbor.Value) ([]PackRef, error) {
-	rawPacks, err := core.CBORArray(m, 10)
-	if err != nil || len(rawPacks) == 0 {
-		return nil, err
-	}
-	packs := make([]PackRef, len(rawPacks))
-	for i, item := range rawPacks {
-		pk, pErr := decodePackRefCBOR(item)
-		if pErr != nil {
-			return nil, fmt.Errorf("bstack: pack[%d]: %w", i, pErr)
-		}
-		packs[i] = pk
-	}
-	return packs, nil
-}
-
-func decodeAnnounceHubFields(m map[uint64]cbor.Value, a *AnnounceAd) error {
-	var err error
-	if a.BondOutpoint, err = core.CBORText(m, 11); err != nil {
-		return err
-	}
-	if a.BondBEEFHex, err = core.CBORText(m, 12); err != nil {
-		return err
-	}
-	if a.IsHub, err = core.CBORBool(m, 13); err != nil {
-		return err
-	}
-	if a.HubRole, err = core.CBORText(m, 14); err != nil {
-		return err
-	}
-	if a.HubPayIdentityKey, err = core.CBORText(m, 15); err != nil {
-		return err
-	}
-	if a.HubTermsURL, err = core.CBORText(m, 16); err != nil {
-		return err
-	}
-	if fv, ok := m[17]; ok {
-		if a.HubFees, err = decodeHubFeesCBOR(fv); err != nil {
-			return err
-		}
-	}
-	if a.Exp, err = core.CBORInt(m, 18); err != nil {
-		return err
-	}
-	return nil
-}
-
-func decodeHubFeesCBOR(fv cbor.Value) (*HubFeeAdvert, error) {
-	fm, fExtra, fErr := core.SplitCBORMap(fv, hubFeesKnownKeys)
-	if fErr != nil {
-		return nil, fmt.Errorf("bstack: hubFees: %w", fErr)
-	}
-	hf := &HubFeeAdvert{Extra: fExtra}
-	var err error
-	if hf.EgressSatsPer100Events, err = core.CBORUint(fm, 5); err != nil {
-		return nil, err
-	}
-	if hf.EgressMinTopupSats, err = core.CBORUint(fm, 6); err != nil {
-		return nil, err
-	}
-	return hf, nil
 }
 
 // --- AttestationAd CBOR ---
@@ -1033,36 +793,6 @@ func DecodeOfferPayload(body []byte) (SignedOffer, error) {
 		return SignedOffer{}, err
 	}
 	return SignedOffer{Offer: o, Sig: sigHex, RawCBOR: rawAd, Extra: envExtra}, nil
-}
-
-// NewAnnouncePayload encodes a SignedAnnounce into a pure RFC 8949 CDE CBOR MarketPayload.
-func NewAnnouncePayload(sa SignedAnnounce) (MarketPayload, error) {
-	raw := sa.RawCBOR
-	if len(raw) == 0 {
-		var err error
-		raw, err = sa.Announce.EncodeCanonicalCBOR()
-		if err != nil {
-			return MarketPayload{}, err
-		}
-	}
-	body, err := encodeSignedEnvelope(raw, sa.Sig, sa.Extra)
-	if err != nil {
-		return MarketPayload{}, err
-	}
-	return MarketPayload{Kind: KindAnnounce, KindNum: 3, Body: body}, nil
-}
-
-// DecodeAnnouncePayload decodes a pure CBOR SignedAnnounce body (preserving RawCBOR & odd Extra keys).
-func DecodeAnnouncePayload(body []byte) (SignedAnnounce, error) {
-	rawAd, sigHex, envExtra, err := decodeSignedEnvelope(body)
-	if err != nil {
-		return SignedAnnounce{}, err
-	}
-	a, err := decodeAnnounceCBOR(rawAd)
-	if err != nil {
-		return SignedAnnounce{}, err
-	}
-	return SignedAnnounce{Announce: a, Sig: sigHex, RawCBOR: rawAd, Extra: envExtra}, nil
 }
 
 // NewAttestationPayload encodes a SignedAttestation into a pure RFC 8949 CDE CBOR MarketPayload.

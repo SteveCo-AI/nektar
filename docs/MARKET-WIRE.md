@@ -6,11 +6,12 @@ BRC-22 / BRC-24 / BRC-148 / BRC-149 / BRC-167 / BRC-169 / BRC-180 / BRC-223
 overlay hosts.
 
 **Canonical Pure-Go v0.1 Reference Implementation:**
+- `module/{config,journal,module}.go` (`github.com/kryptokrates/nektar/module`)
 - `internal/core/{cbor,hash,schema,spendguard}.go`
-- `internal/bstack/{wire,wire_cbor,module,module_lookup,bbox_native,bbox_crypto,bstore_tier,chirp}.go`
+- `internal/bstack/{registry,wire,wire_cbor,module,module_lookup,bbox_native,bstore_tier,chirp}.go`
 - `internal/memrepo/{objects,objects_cbor,capsule,capsule_codec,capsule_verify}.go`
 - `internal/contracts/{sale,covenant,artifacts/DisclosureSale.json}.go`
-- `internal/hub/{hub_overlay,hub_submit,hub_sse,plane_brc149,plane_brc149_codec,store_bbox}.go`
+- `internal/hub/{hub,gasp_sync,http,overlay_store}.go`
 - `internal/market/{fast_journal,workflows*.go,broker_events.go}`
 
 **Companion Normative RFCs:**

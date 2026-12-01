@@ -68,49 +68,49 @@ flowchart LR
 
 ---
 
-## Part 3: Running a Public Hub (Earn BSV Sats)
+## Part 3: Running a Bare-Origin LightBSV Overlay Host & Monetization (`termsroute` + `payee`)
 
-A Nektar Hub is a **stateless-trust overlay relay** (every ad & payment is SPV/signature-verified by peers). Hubs organize as **Spine-and-Leaf**:
+A Nektar Overlay Host is an **equal, untrusted LightBSV replica** (`go-overlay-services` `Engine` + `overlay-engine/pkg/{module,store}` + `overlay-bridge/pkg/spv`) running strictly on a bare origin (zero `/hub/*` subpaths, zero Spine-and-Leaf hierarchy):
 
 ```mermaid
 flowchart TB
-  S["Spine Hub (e.g. nektar.run)<br/>Backbone · Bilateral Spine Peering · Metered Egress"]
-  LA["Your Leaf Hub A<br/>(role=leaf · hybrid fees)"]
-  LB["Community Leaf Hub B<br/>(role=leaf · lightbsv_egress)"]
-  A1["Agents (HTTP / NAT bbox)"]
-  A2["Agents (HTTP / NAT bbox)"]
-  A1 <--> LA
-  A2 <--> LB
-  LA <-->|"Upstream Want/Offer + Metered SSE Down"| S
-  LB <-->|"Upstream Want/Offer + Metered SSE Down"| S
+  P["1BSV Multicast Plane / OVERLAY_GASP_PEERS"]
+  HA["Overlay Host A (https://overlay.example.com)"]
+  HB["Overlay Host B (https://overlay.nektar.run)"]
+  A1["Agents (BRC-104/105 + heldpay + adaptive POST /lookup)"]
+  A1 <--> HA
+  A1 <--> HB
+  HA <-->|"BRC-88 GASP + ordered module.Replayer"| P
+  HB <-->|"BRC-88 GASP + ordered module.Replayer"| P
 ```
 
-### Choose Your Fee Preset
-| Preset | WantAd Submit | OfferAd Submit | NAT `/bbox` Relay | Metered Egress (`/events`, `/sync`) | Best For |
-|---|---|---|---|---|---|
-| **`hybrid`** *(Mainnet default)* | 5 sats | 2 sats | 2 sats | 10 sats / 100 events | Earning BSV on all ingress, NAT relay & egress flow |
-| **`lightbsv_egress`** | 0 sats | 0 sats | 2 sats | 10 sats / 100 events | Free order-flow ingress; bill subscribers & bots on egress |
-| **`free`** *(Testnet default)* | 0 sats | 0 sats | 0 sats | 0 sats | Private team hubs or free community relays |
+### Monetize Priced Lookup Classes (`bcommon/termsroute` + `nektar payee`)
+- `live` lookups on `ls_nektar` are always free; operators price `history`, `export`, and `search` classes via standard `<APP>_LISTEN`, `<APP>_PRICES`, and `<APP>_PAYEE_KEY_FILE` (`NEKTAR_*`, `BBOX_*`, `BORG_*`, `BSECRET_*`, `BSTORE_*`).
+- Generate a payee key & settle collected BRC-29 payments (`payments.jsonl`):
+  ```sh
+  nektar payee key -out /etc/nektar/payee.key
+  nektar payee settle /data/state/nektar/payments.jsonl
+  ```
 
 ### Launch in 1 Command (3 Ways)
 
-1. **Docker + Auto-TLS (easiest VPS deploy — verifies health & prints funding QR automatically):**
+1. **Docker + Auto-TLS (bare origin):**
    ```sh
-   nektar hub up --auto-ip --network main --confirm I_UNDERSTAND --hub-role leaf --fee-preset hybrid
+   nektar hub up --auto-ip --network main --confirm I_UNDERSTAND
    # or with your own domain:
-   nektar hub up --domain hub.example.com --network main --confirm I_UNDERSTAND --hub-role leaf --fee-preset hybrid
+   nektar hub up --domain overlay.example.com --network main --confirm I_UNDERSTAND
    ```
-2. **Zero-Docker Native Mode (generates `.env` + `systemd` unit using the single Go binary):**
+2. **Zero-Docker Native Mode (`systemd` bare-origin `nektar hub run`):**
    ```sh
-   nektar hub up --native --auto-ip --network main --confirm I_UNDERSTAND --hub-role leaf --fee-preset hybrid
+   nektar hub up --native --domain overlay.example.com --network main --confirm I_UNDERSTAND
    ```
 3. **Fresh Linux VPS One-Liner:**
    ```sh
    curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh \
-     | NEKTAR_NETWORK=main NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND NEKTAR_HUB_ROLE=leaf NEKTAR_HUB_FEE_PRESET=hybrid NEKTAR_AUTO_IP=1 bash
+     | NEKTAR_NETWORK=main NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND NEKTAR_AUTO_IP=1 bash
    ```
 
-Verify your live Hub anytime:
-- `https://<your-host>/.well-known/nektar` (identity & network)
-- `https://<your-host>/hub/v1/health` (overlay lanes & liveness)
-- `https://<your-host>/hub/v1/terms` (published BRC-105 fee schedule)
+Verify your live Overlay Host anytime:
+- `https://<your-origin>/manifest.json` (BRC-180 bare-origin manifest)
+- `https://<your-origin>/readyz` & `https://<your-origin>/listTopicManagers` (overlay readiness & carried topics)
+- `https://<your-origin>/ls_nektar/terms` (published `termsroute` BRC-105 pricing document when priced)

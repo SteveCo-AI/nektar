@@ -481,11 +481,18 @@ func stageOptionalDataDirFiles(
 	if err := stageSpendGuardFile(dataDir, tmpDir, addStaged); err != nil {
 		return err
 	}
-	return stageSubdirFiles(ctx, dataDir, tmpDir, []string{"chirp", "client-txs", "hub_overlay/blobs", "hub_modules"}, addStaged)
+	return stageSubdirFiles(ctx, dataDir, tmpDir, []string{
+		"client-txs",
+		"hub_host/overlay/blobs",
+		"hub_host/state",
+		"overlay/blobs",
+		"state",
+		"hub_modules",
+	}, addStaged)
 }
 
 func stageAuxSQLiteDBs(ctx context.Context, dataDir, tmpDir string, addStaged func(arcName, diskPath string) error) error {
-	for _, auxDB := range []string{"workflows.sqlite", "hub.sqlite", "hub_overlay/index.sqlite"} {
+	for _, auxDB := range []string{"workflows.sqlite", "hub_host/overlay/index.sqlite", "overlay/index.sqlite"} {
 		srcDB := filepath.Join(dataDir, filepath.FromSlash(auxDB))
 		fi, sErr := os.Stat(srcDB)
 		if sErr != nil || fi.IsDir() || fi.Size() == 0 {
@@ -506,10 +513,13 @@ func stageAuxSQLiteDBs(ctx context.Context, dataDir, tmpDir string, addStaged fu
 }
 
 func stageSpendGuardFile(dataDir, tmpDir string, addStaged func(arcName, diskPath string) error) error {
-	for _, name := range []string{"spend-guard.json", "workflows.key"} {
-		srcPath := filepath.Join(dataDir, name)
+	for _, name := range []string{"spend-guard.json", "workflows.key", "topics.json", "hub_host/topics.json"} {
+		srcPath := filepath.Join(dataDir, filepath.FromSlash(name))
 		if fi, sErr := os.Stat(srcPath); sErr == nil && !fi.IsDir() && fi.Size() > 0 {
-			dstCopy := filepath.Join(tmpDir, name)
+			dstCopy := filepath.Join(tmpDir, filepath.FromSlash(name))
+			if mErr := os.MkdirAll(filepath.Dir(dstCopy), 0o700); mErr != nil {
+				return mErr
+			}
 			if copyFileStream(srcPath, dstCopy) == nil {
 				if err := addStaged(name, dstCopy); err != nil {
 					return err
@@ -1082,8 +1092,8 @@ var archivedSQLiteDBNames = []string{
 	"nektar.sqlite",
 	"wallet/wallet.sqlite",
 	"workflows.sqlite",
-	"hub.sqlite",
-	"hub_overlay/index.sqlite",
+	"hub_host/overlay/index.sqlite",
+	"overlay/index.sqlite",
 }
 
 // VerifyArchive stream-decrypts, checks chunked GCM authentication & SHA-256 checksums, and runs SQLite
@@ -1175,15 +1185,19 @@ func RestoreArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.
 		"wallet/wallet.sqlite",
 		"workflows.sqlite",
 		"workflows.key",
-		"hub.sqlite",
-		"hub_overlay/index.sqlite",
+		"topics.json",
+		"hub_host/topics.json",
+		"hub_host/overlay/index.sqlite",
+		"overlay/index.sqlite",
 		"spend-guard.json",
 	}
 	var dynamicTargets []string
 	for rel := range extracted {
-		if (strings.HasPrefix(rel, "chirp/") ||
-			strings.HasPrefix(rel, "client-txs/") ||
-			strings.HasPrefix(rel, "hub_overlay/blobs/") ||
+		if (strings.HasPrefix(rel, "client-txs/") ||
+			strings.HasPrefix(rel, "hub_host/overlay/blobs/") ||
+			strings.HasPrefix(rel, "hub_host/state/") ||
+			strings.HasPrefix(rel, "overlay/blobs/") ||
+			strings.HasPrefix(rel, "state/") ||
 			strings.HasPrefix(rel, "hub_modules/")) &&
 			!strings.Contains(rel, "..") && !strings.HasPrefix(rel, "/") {
 			dynamicTargets = append(dynamicTargets, rel)
@@ -1202,8 +1216,9 @@ func RestoreArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.
 			return nil, err
 		}
 		// LightBSV overlay-engine storage.md invariant: never truncate a live monotonic payments.jsonl
-		// ledger back to an older checkpoint if the target file already contains more bytes.
-		if strings.HasPrefix(rel, "hub_modules/") && strings.HasSuffix(rel, "/payments.jsonl") {
+		// or unsettleable.jsonl ledger back to an older checkpoint if the target file already contains more bytes.
+		if (strings.HasPrefix(rel, "hub_host/state/") || strings.HasPrefix(rel, "state/") || strings.HasPrefix(rel, "hub_modules/")) &&
+			(strings.HasSuffix(rel, "/payments.jsonl") || strings.HasSuffix(rel, "/unsettleable.jsonl")) {
 			if liveInfo, lErr := os.Stat(dst); lErr == nil && !liveInfo.IsDir() {
 				if stagedInfo, sErr := os.Stat(staged); sErr == nil && liveInfo.Size() >= stagedInfo.Size() {
 					continue

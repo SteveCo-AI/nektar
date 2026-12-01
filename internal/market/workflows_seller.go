@@ -471,10 +471,6 @@ func (e *Engine) PrepareDirectSaleWithFragment(ctx context.Context, target memor
 		return nil, [32]byte{}, "", err
 	}
 	e.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
-	if br != nil && br.disc != nil && br.PublicURL() == "" && len(hashes) > 0 {
-		if hosts := br.disc.ActiveHosts(); len(hosts) > 0 { //nolint:contextcheck // external non-ctx dependency
-			_ = br.disc.StageChirpClosureToHost(ctx, hosts[0], hashes)
-		}
-	}
+	_ = br
 	return offer, offer.ContentKey(), chirpURL, nil
 }

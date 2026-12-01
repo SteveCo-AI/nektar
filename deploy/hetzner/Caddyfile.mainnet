@@ -61,10 +61,8 @@ nektar.run {
 			flush_interval -1
 		}
 	}
-	handle /hub/* {
-		reverse_proxy localhost:18430 {
-			flush_interval -1
-		}
+	handle /manifest.json {
+		reverse_proxy localhost:18430
 	}
 	handle /events {
 		reverse_proxy localhost:18430 {

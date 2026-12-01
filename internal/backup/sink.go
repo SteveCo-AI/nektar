@@ -196,29 +196,37 @@ func (s *LocalDirSink) Prune(ctx context.Context, keep int) (int, error) {
 
 // BstoreSinkConfig configures content-addressed remote/local backup storage over LightBSV `bstore` + `bcommon/chirp`.
 type BstoreSinkConfig struct {
-	HubURL     string             // LightBSV Hub URL serving /chirp/v1/objects/{sha256}
-	Store      bstack.ObjectStore // optional in-process ObjectStore (when HubURL is empty)
-	IndexPath  string             // local JSON index tracking archive key -> CHIRP root hash & metadata
-	HTTPClient *http.Client
-	Now        func() time.Time
+	ProviderURL string                      // LightBSV bstore-provider URL serving BRC-167 /chirp/v1/objects/{sha256}
+	HubURL      string                      // Deprecated alias for ProviderURL
+	Gateway     *bstack.BstoreGatewayClient // Optional embedded bstore/gateway client for verified reads
+	Bucket      string                      // Optional S3 bucket name on Gateway
+	Store       bstack.ObjectStore          // Optional local bstore/backend.Native or ObjectStore
+	IndexPath   string                      // Local JSON index tracking archive key -> CHIRP root hash & metadata
+	HTTPClient  *http.Client
+	Now         func() time.Time
 }
 
 // BstoreSink stores encrypted `.nktbak` archives as verified `bcommon/chirp` (BRC-167) content-addressed closures
-// on LightBSV `bstore` without any AWS S3 SigV4 or XML dependencies.
+// on LightBSV `bstore` (`bstore/gateway` + `bstore/backend.Native` + `bstore/provider`).
 type BstoreSink struct {
-	mu      sync.Mutex
-	cfg     BstoreSinkConfig
-	hc      *http.Client
-	now     func() time.Time
-	entries map[string]ObjectInfo
+	mu          sync.Mutex
+	cfg         BstoreSinkConfig
+	providerURL string
+	hc          *http.Client
+	now         func() time.Time
+	entries     map[string]ObjectInfo
 }
 
 // NewBstoreSink constructs a LightBSV `bstore` + CHIRP backup Sink.
 func NewBstoreSink(cfg BstoreSinkConfig, network string) (*BstoreSink, error) {
-	cfg.HubURL = strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/")
+	provURL := strings.TrimRight(strings.TrimSpace(cfg.ProviderURL), "/")
+	if provURL == "" {
+		provURL = strings.TrimRight(strings.TrimSpace(cfg.HubURL), "/")
+	}
+	cfg.ProviderURL = provURL
 	cfg.IndexPath = strings.TrimSpace(cfg.IndexPath)
-	if cfg.HubURL == "" && cfg.Store == nil {
-		return nil, errors.New("backup: bstore sink requires HubURL or ObjectStore")
+	if provURL == "" && cfg.Store == nil && cfg.Gateway == nil {
+		return nil, errors.New("backup: bstore sink requires ProviderURL, Gateway, or ObjectStore")
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
@@ -229,10 +237,11 @@ func NewBstoreSink(cfg BstoreSinkConfig, network string) (*BstoreSink, error) {
 		nowFn = time.Now
 	}
 	s := &BstoreSink{
-		cfg:     cfg,
-		hc:      hc,
-		now:     nowFn,
-		entries: make(map[string]ObjectInfo),
+		cfg:         cfg,
+		providerURL: provURL,
+		hc:          hc,
+		now:         nowFn,
+		entries:     make(map[string]ObjectInfo),
 	}
 	if cfg.IndexPath != "" {
 		if raw, err := os.ReadFile(cfg.IndexPath); err == nil {
@@ -250,8 +259,11 @@ func NewBstoreSink(cfg BstoreSinkConfig, network string) (*BstoreSink, error) {
 }
 
 func (s *BstoreSink) Name() string {
-	if s.cfg.HubURL != "" {
-		return "bstore:" + s.cfg.HubURL
+	if s.providerURL != "" {
+		return "bstore:" + s.providerURL
+	}
+	if s.cfg.Gateway != nil {
+		return "bstore:gateway"
 	}
 	return "bstore:local"
 }
@@ -293,8 +305,11 @@ func (s *BstoreSink) putChunk(ctx context.Context, hash [32]byte, data []byte) e
 	if s.cfg.Store != nil {
 		return s.cfg.Store.PutObject(hash, data)
 	}
+	if s.providerURL == "" {
+		return errors.New("backup: bstore PUT requires ObjectStore or ProviderURL")
+	}
 	hx := hex.EncodeToString(hash[:])
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.cfg.HubURL+"/chirp/v1/objects/"+hx, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.providerURL+"/chirp/v1/objects/"+hx, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -315,8 +330,11 @@ func (s *BstoreSink) getChunk(ctx context.Context, hash [32]byte) ([]byte, error
 	if s.cfg.Store != nil {
 		return s.cfg.Store.GetObject(hash)
 	}
+	if s.providerURL == "" {
+		return nil, chirp.ErrMissing
+	}
 	hx := hex.EncodeToString(hash[:])
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.HubURL+"/chirp/v1/objects/"+hx, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.providerURL+"/chirp/v1/objects/"+hx, nil)
 	if err != nil {
 		return nil, err
 	}

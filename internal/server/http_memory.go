@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -364,35 +363,6 @@ func (a *App) handleShardPack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
-}
-
-func (a *App) handleChirpObject(w http.ResponseWriter, r *http.Request) {
-	rawHex := r.PathValue("hash")
-	b, err := hex.DecodeString(rawHex)
-	if err != nil || len(b) != 32 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid 32-byte CHIRP object hash"})
-		return
-	}
-	var h [32]byte
-	copy(h[:], b)
-	// Unauthenticated callers may ONLY fetch CHIRP objects explicitly published to the public allowlist
-	// (e.g. starter packs or active BRC-369 sale ciphertexts). All other objects require authentication.
-	if !a.mem.IsPublicChirp(h) {
-		if a.cfg.APIToken != "" || a.cfg.OperatorToken != "" {
-			if !a.tokenMatches(a.extractToken(r), false) {
-				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-				return
-			}
-		}
-	}
-	obj, err := a.mem.Objects().GetObject(h)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "object not found"})
-		return
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(obj)
 }
 
 func (a *App) handleAgentCard(w http.ResponseWriter, r *http.Request) {

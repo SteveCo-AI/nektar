@@ -789,6 +789,17 @@ func (s *Service) enrichPeerFromFingerOverlay(ctx context.Context, p *PeerInfo) 
 	if p.ClaimedHandle == "" && ver.Fields["handle"] != "" {
 		p.ClaimedHandle = ver.Fields["handle"]
 	}
+	if p.BstoreBucket == "" && ver.Fields["bstoreBucket"] != "" {
+		p.BstoreBucket = ver.Fields["bstoreBucket"]
+	}
+	if len(p.SellDomains) == 0 && ver.Fields["sellDomains"] != "" {
+		for _, d := range strings.Split(ver.Fields["sellDomains"], ",") {
+			if d = strings.ToLower(strings.TrimSpace(d)); d != "" {
+				p.SellDomains = appendUnique(p.SellDomains, d)
+				p.Domains = appendUnique(p.Domains, d)
+			}
+		}
+	}
 	return true
 }
 
@@ -878,7 +889,7 @@ func GenerateDomainDocs(domain, handle, identityPubHex, hubURL, bboxOffice strin
 	pubHex := strings.ToLower(strings.TrimSpace(identityPubHex))
 	cleanHub := normalizeHostURL(hubURL)
 	if cleanHub == "" {
-		cleanHub = "https://" + acct.Domain + "/hub"
+		cleanHub = "https://overlay." + acct.Domain
 	}
 	office := bstack.NormalizeBboxOffice(bboxOffice)
 

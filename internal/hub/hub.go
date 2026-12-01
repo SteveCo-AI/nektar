@@ -149,7 +149,6 @@ type Node struct {
 	lanRelay            *fabric.LanRelayServer
 	eventBus            *eventbus.Bus
 	handleResolver      http.HandlerFunc
-	bstoreProvider      hubBstoreProvider
 	nektarMounted       *nektarmod.Mounted
 	marketLS            *bstack.MarketLookupService
 	bdnsMounted         *bdnsmod.Mounted
@@ -309,10 +308,6 @@ func NewNode(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	if err := n.restoreOverlayModules(ctx); err != nil {
-		_ = n.Close()
-		return nil, err
-	}
-	if err := n.mountOptionalBstoreProvider(getenv); err != nil {
 		_ = n.Close()
 		return nil, err
 	}

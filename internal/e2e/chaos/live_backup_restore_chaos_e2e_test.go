@@ -17,6 +17,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
 )
@@ -195,8 +196,19 @@ func TestLiveUnderLoadBackupAndCleanRoomRestoreContinuesWorkflowsE2E(t *testing.
 	}
 	defer func() { _ = mkt2.CloseWorkflows() }()
 
-	// Verify CLKA-encrypted shard decrypts cleanly & `nektarr1.*` receipt verifies green in clean room!
-	privRecalled, err := mem2.Recall(ctx, memory.RecallInput{Shard: "private-vault"})
+	// Verify CLKA-encrypted shard decrypts cleanly for Level-2 owner (while Level-0 external peer stays isolated!) & `nektarr1.*` receipt verifies green in clean room!
+	if l0, _ := mem2.Recall(ctx, memory.RecallInput{
+		Shard:                "private-vault",
+		Principal:            policy.Principal{Type: "Agent", ID: "external-peer", Level: 0},
+		AllowUnanchoredDraft: true,
+	}); len(l0) != 0 {
+		t.Fatalf("expected Level-0 principal to be blocked from Level-2 CLKA vault, got %+v", l0)
+	}
+	privRecalled, err := mem2.Recall(ctx, memory.RecallInput{
+		Shard:                "private-vault",
+		Principal:            policy.Principal{Type: "Agent", ID: "owner", Level: 2},
+		AllowUnanchoredDraft: true,
+	})
 	if err != nil || len(privRecalled) == 0 || !strings.Contains(privRecalled[0].Text, "every 30 days") {
 		t.Fatalf("clean-room CLKA Recall failed: recalled=%+v err=%v", privRecalled, err)
 	}
@@ -207,7 +219,7 @@ func TestLiveUnderLoadBackupAndCleanRoomRestoreContinuesWorkflowsE2E(t *testing.
 
 	// 5. Prove the restored `StandingOrderWorkflow` wakes up in `cleanRoomDir` and fills a live Seller offer!
 	sellerDir := t.TempDir()
-	sDB, sPort, _, sellerMem := openDiskNode(t, ctx, sellerDir, shared)
+	sDB, sPort, sObj, sellerMem := openDiskNode(t, ctx, sellerDir, shared)
 	defer func() {
 		_ = sellerMem.Close()
 		_ = sPort.Close()
@@ -232,6 +244,12 @@ func TestLiveUnderLoadBackupAndCleanRoomRestoreContinuesWorkflowsE2E(t *testing.
 	soOffer, soKey, soChirp, err := sellerMkt.PrepareDirectSale(ctx, "bsv-intel", sFrag.Seq, 180, buyerPub)
 	if err != nil {
 		t.Fatal(err)
+	}
+	soCTHex := soOffer.CiphertextHex
+	if soChirp != "" && soCTHex == "" {
+		if rawCT, rErr := bstack.ResolveChirp(sObj, soChirp); rErr == nil && len(rawCT) > 0 {
+			soCTHex = hex.EncodeToString(rawCT)
+		}
 	}
 	soOfferJSON, _ := json.Marshal(soOffer)
 
@@ -263,7 +281,7 @@ func TestLiveUnderLoadBackupAndCleanRoomRestoreContinuesWorkflowsE2E(t *testing.
 	if ok, err := wc2.DeliverBuyerKey(ctx, childDealID, market.ClaimSignal{
 		ClaimTxID:     "tx-restored-claim-1",
 		ContentKeyHex: hex.EncodeToString(soKey[:]),
-		CiphertextHex: soOffer.CiphertextHex,
+		CiphertextHex: soCTHex,
 		ChirpURL:      soChirp,
 		ProofBundle:   sPB,
 	}); err != nil || !ok {

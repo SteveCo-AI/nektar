@@ -102,7 +102,7 @@ func TestNMUWireValidationAndLookup(t *testing.T) {
 		t.Fatal("expected Grade S without feedUrl to fail validation")
 	}
 
-	// 3. Multi-mode AnnounceAd + Grade A vs Grade C OfferAds in ls_nektar lookup filtering.
+	// 3. Grade A vs Grade C vs Subscription Grade S OfferAds in ls_nektar lookup filtering.
 	offerC := offerA
 	offerC.OfferID = "off-grade-c"
 	offerC.Grade = "C"
@@ -113,39 +113,17 @@ func TestNMUWireValidationAndLookup(t *testing.T) {
 	ocSig, _ := SignArtifact(priv, offerC)
 	ocPayload, _ := NewOfferPayload(SignedOffer{Offer: offerC, Sig: ocSig})
 
-	ann := AnnounceAd{
-		Pub:   pubHex,
-		Net:   "testnet",
-		Hosts: []string{"https://hub.example"},
-		Packs: []PackRef{{
-			Shard:                 "market-ops",
-			Domains:               []string{"ops"},
-			ChirpURL:              "chirp://" + leaf,
-			OntologyID:            ontA,
-			Grade:                 "S",
-			UnitCount:             10,
-			EnabledModes:          []string{"spot", "per_query", "subscription"},
-			PriceSats:             50,
-			SatsPer1kUnits:        5000,
-			QueryPriceSats:        15,
-			SubscriptionPriceSats: 250,
-			SubscriptionSec:       7 * 86400,
-			FreshnessClass:        "versioned",
-			UsageRights:           "distill_resellable",
-			QueryEndpoint:         "https://seller.example/v1/market/query",
-			FeedEndpoint:          "https://seller.example/v1/market/feeds/market-ops",
-		}},
-		Exp: now.Add(time.Hour).UnixMilli(),
+	offerS := offerA
+	offerS.OfferID = "off-grade-s"
+	offerS.Grade = "S"
+	offerS.PricingMode = "subscription"
+	offerS.SubscriptionSec = 7 * 86400
+	offerS.FeedURL = "https://seller.example/v1/market/feeds/market-ops"
+	osSig, _ := SignArtifact(priv, offerS)
+	osPayload, _ := NewOfferPayload(SignedOffer{Offer: offerS, Sig: osSig})
+	if err := ValidateMarketPayload(osPayload, "testnet", LaneOf("testnet", "ops"), now); err != nil {
+		t.Fatalf("valid Grade S subscription offer rejected: %v", err)
 	}
-	aSig, _ := SignArtifact(priv, ann)
-	aPayload, _ := NewAnnouncePayload(SignedAnnounce{Announce: ann, Sig: aSig})
-	if err := ValidateMarketPayload(aPayload, "testnet", LaneOf("testnet", DirDomain), now); err != nil {
-		t.Fatalf("valid multi-mode Grade S announce rejected: %v", err)
-	}
-
-	oWireA, _ := EncodePayload(oPayload)
-	oWireC, _ := EncodePayload(ocPayload)
-	aWire, _ := EncodePayload(aPayload)
 
 	ls := NewMarketLookupService(nil, nil)
 	txA, _, err := BuildMarketCarrierTx(context.Background(), priv, oPayload, nil, 0)
@@ -156,13 +134,10 @@ func TestNMUWireValidationAndLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	txAnn, _, err := BuildMarketCarrierTx(context.Background(), priv, aPayload, nil, 0)
+	txS, _, err := BuildMarketCarrierTx(context.Background(), priv, osPayload, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = oWireA
-	_ = oWireC
-	_ = aWire
 	_ = script.OpFALSE
 	tx1, _ := chainhash.NewHashFromHex("3000000000000000000000000000000000000000000000000000000000000001")
 	tx2, _ := chainhash.NewHashFromHex("3000000000000000000000000000000000000000000000000000000000000002")
@@ -174,12 +149,13 @@ func TestNMUWireValidationAndLookup(t *testing.T) {
 		Outpoint: transaction.Outpoint{Txid: *tx2, Index: 0}, Topic: LaneOf("testnet", "ops"), LockingScript: txC.Outputs[0].LockingScript,
 	})
 	_ = ls.OutputAdmittedByTopic(context.Background(), &module.OutputAdmittedByTopic{
-		Outpoint: transaction.Outpoint{Txid: *tx3, Index: 0}, Topic: LaneOf("testnet", DirDomain), LockingScript: txAnn.Outputs[0].LockingScript,
+		Outpoint: transaction.Outpoint{Txid: *tx3, Index: 0}, Topic: LaneOf("testnet", "ops"), LockingScript: txS.Outputs[0].LockingScript,
 	})
 
-	// Query offers with MinGrade=A and MaxSatsPer1kUnits=10000 -> only offerA matches.
+	// Query spot offers with MinGrade=A and MaxSatsPer1kUnits=10000 -> only offerA matches.
 	q, _ := json.Marshal(MarketQuery{
 		Kind:              KindOffer,
+		PricingMode:       "spot",
 		MinGrade:          "A",
 		UsageRights:       "distill_resellable",
 		MaxSatsPer1kUnits: 10000,
@@ -190,18 +166,15 @@ func TestNMUWireValidationAndLookup(t *testing.T) {
 	}
 	evs := ans.Result.([]MarketEvent)
 	if len(evs) != 1 {
-		t.Fatalf("expected 1 Grade A offer under 10000 milli-sats, got %d", len(evs))
+		t.Fatalf("expected 1 Grade A spot offer under 10000 milli-sats, got %d", len(evs))
 	}
 
-	// Query multi-mode announce by PricingMode=subscription AND PricingMode=per_query.
-	for _, mode := range []string{"spot", "per_query", "subscription"} {
-		qm, _ := json.Marshal(MarketQuery{Kind: KindAnnounce, MinGrade: "S", PricingMode: mode})
-		am, err := ls.Lookup(context.Background(), &lookup.LookupQuestion{Service: LookupService, Query: qm})
-		if err != nil {
-			t.Fatalf("Lookup multi-mode %s: %v", mode, err)
-		}
-		if len(am.Result.([]MarketEvent)) != 1 {
-			t.Fatalf("expected 1 announce for mode %s, got %d", mode, len(am.Result.([]MarketEvent)))
-		}
+	qm, _ := json.Marshal(MarketQuery{Kind: KindOffer, MinGrade: "S", PricingMode: "subscription"})
+	am, err := ls.Lookup(context.Background(), &lookup.LookupQuestion{Service: LookupService, Query: qm})
+	if err != nil {
+		t.Fatalf("Lookup subscription offer: %v", err)
+	}
+	if len(am.Result.([]MarketEvent)) != 1 {
+		t.Fatalf("expected 1 subscription offer, got %d", len(am.Result.([]MarketEvent)))
 	}
 }

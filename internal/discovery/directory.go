@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lightwebinc/bcommon/hostset"
 	"github.com/lightwebinc/bcommon/resolve"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -22,37 +23,31 @@ import (
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
-// SeedHubSpec describes one curated Layer-0 bootstrap hub in the nektar.run fleet.
+// SeedHubSpec describes one curated Layer-0 bootstrap LightBSV overlay origin.
 type SeedHubSpec struct {
 	URL    string
 	Name   string
-	Role   string
 	Topics []string
 }
 
-// DefaultSeedSpecs returns curated Layer-0 bootstrap hubs and human metadata for each network.
-// Explicit NEKTAR_MARKET_HOSTS always overrides; hubs are untrusted relays (every artifact is signature-verified).
+// DefaultSeedSpecs returns curated Layer-0 bare-origin overlay hosts for each network.
+// Explicit NEKTAR_MARKET_HOSTS always overrides; hosts are untrusted relays (every artifact is signature-verified).
 func DefaultSeedSpecs(network string) []SeedHubSpec {
 	switch network {
 	case "testnet":
 		return []SeedHubSpec{
-			{URL: "https://testnet.nektar.run/hub", Name: "testnet.nektar.run", Role: "spine", Topics: []string{"general", "ops", "bsv"}},
-			{URL: "https://hub1.nektar.run/hub", Name: "hub1.nektar.run", Role: "leaf", Topics: []string{"ops", "nektar", "agents"}},
-			{URL: "https://hub2.nektar.run/hub", Name: "hub2.nektar.run", Role: "leaf", Topics: []string{"bsv", "spv", "runar"}},
-			{URL: "https://hub3.nektar.run/hub", Name: "hub3.nektar.run", Role: "leaf", Topics: []string{"travel", "deals", "prosumer"}},
-			{URL: "https://hub4.nektar.run/hub", Name: "hub4.nektar.run", Role: "leaf", Topics: []string{"research", "workflows", "ai"}},
-			{URL: "https://hub5.nektar.run/hub", Name: "hub5.nektar.run", Role: "leaf", Topics: []string{"devops", "cloud", "security"}},
+			{URL: "https://testnet-overlay.nektar.run", Name: "testnet-overlay.nektar.run", Topics: []string{"general", "ops", "bsv"}},
 		}
 	case "main":
 		return []SeedHubSpec{
-			{URL: "https://nektar.run/hub", Name: "nektar.run", Role: "spine", Topics: []string{"general", "bsv", "agents"}},
+			{URL: "https://overlay.nektar.run", Name: "overlay.nektar.run", Topics: []string{"general", "bsv", "agents"}},
 		}
 	default:
 		return nil
 	}
 }
 
-// DefaultSeedHosts returns Layer-0 bootstrap seed hubs for each network.
+// DefaultSeedHosts returns Layer-0 bootstrap bare-origin overlay hosts for each network.
 // Explicit NEKTAR_MARKET_HOSTS always overrides; hosts are untrusted relays (every artifact is signature-verified).
 func DefaultSeedHosts(network string) []string {
 	specs := DefaultSeedSpecs(network)
@@ -66,25 +61,22 @@ func DefaultSeedHosts(network string) []string {
 	return out
 }
 
-// PeerInfo summarizes one signature-verified operator/agent/hub discovered on the `dir` lane.
+// PeerInfo summarizes one signature-verified operator/agent discovered via bfinger / bdns / BRC-169 / ls_nektar.
 type PeerInfo struct {
-	Pub               string               `json:"pub"`
-	Handle            string               `json:"handle,omitempty"`
-	ClaimedHandle     string               `json:"claimedHandle,omitempty"`
-	PublicURL         string               `json:"publicUrl,omitempty"`
-	BboxOffice        string               `json:"bboxOffice,omitempty"`
-	Hosts             []string             `json:"hosts"`
-	Domains           []string             `json:"domains,omitempty"`
-	SellDomains       []string             `json:"sellDomains,omitempty"`
-	BountyDomains     []string             `json:"bountyDomains,omitempty"`
-	Packs             []bstack.PackRef     `json:"packs,omitempty"`
-	IsHub             bool                 `json:"isHub,omitempty"`
-	HubRole           string               `json:"hubRole,omitempty"`
-	HubPayIdentityKey string               `json:"hubPayIdentityKey,omitempty"`
-	HubTermsURL       string               `json:"hubTermsUrl,omitempty"`
-	HubFees           *bstack.HubFeeAdvert `json:"hubFees,omitempty"`
-	Exp               int64                `json:"exp"`
-	SeenOnHosts       []string             `json:"seenOnHosts"`
+	Pub           string           `json:"pub"`
+	Handle        string           `json:"handle,omitempty"`
+	ClaimedHandle string           `json:"claimedHandle,omitempty"`
+	PublicURL     string           `json:"publicUrl,omitempty"`
+	BboxOffice    string           `json:"bboxOffice,omitempty"`
+	BstoreBucket  string           `json:"bstoreBucket,omitempty"`
+	Hosts         []string         `json:"hosts"`
+	Domains       []string         `json:"domains,omitempty"`
+	SellDomains   []string         `json:"sellDomains,omitempty"`
+	BountyDomains []string         `json:"bountyDomains,omitempty"`
+	Packs         []bstack.PackRef `json:"packs,omitempty"`
+	IsHub         bool             `json:"isHub,omitempty"`
+	Exp           int64            `json:"exp"`
+	SeenOnHosts   []string         `json:"seenOnHosts"`
 }
 
 // WithholdingWarning records when a queried host omitted a valid peer returned by a sibling host.
@@ -292,8 +284,8 @@ func (s *Service) HostLists() (envList, added, blocked []string) {
 	return envList, added, blocked
 }
 
-// JoinHost probes rawURL (/.well-known/nektar or /v1/health), persists it as an active Hub host,
-// and crawls any peer hosts it advertises (supporting the Dashboard paste-anything join flow!).
+// JoinHost resolves rawURL via BRC-180 /manifest.json (if given a sovereign domain) and probes
+// its bare overlay origin via hostset.DNS (/readyz + /listTopicManagers), persisting it as an active host.
 func (s *Service) JoinHost(ctx context.Context, rawURL string) (hubURL string, discovered []string, err error) {
 	base := normalizeHostURL(rawURL)
 	if base == "" {
@@ -301,12 +293,31 @@ func (s *Service) JoinHost(ctx context.Context, rawURL string) (hubURL string, d
 	}
 	probeURL, discovered := s.resolveJoinProbeURL(ctx, base)
 
-	var health struct {
-		OK bool `json:"ok"`
+	readyOK := false
+	hs := &hostset.Client{
+		Source:  hostset.DNS{},
+		HTTP:    s.httpClient,
+		Timeout: 5 * time.Second,
+		MaxBody: 256 << 10,
 	}
-	code, hErr := s.getJSON(ctx, probeURL+"/v1/health", &health)
-	if hErr != nil || code != http.StatusOK || !health.OK {
-		return "", nil, fmt.Errorf("discovery: host %s health check failed (status=%d err=%w)", probeURL, code, hErr)
+	if reps, rErr := hs.Do(ctx, probeURL, func(h hostset.Host) (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(h.Base, "/")+"/readyz", nil)
+	}); rErr == nil {
+		for _, rep := range reps {
+			if rep.Status == http.StatusOK {
+				readyOK = true
+				break
+			}
+		}
+	}
+	topicsOK := false
+	if s.laneRouter != nil {
+		if ent, ok := s.laneRouter.ensureEntry(ctx, s.httpClient, probeURL, time.Now(), 0); ok && len(ent.topics) > 0 {
+			topicsOK = true
+		}
+	}
+	if !readyOK && !topicsOK {
+		return "", nil, fmt.Errorf("discovery: overlay host %s failed /readyz and /listTopicManagers probe", probeURL)
 	}
 	if err := s.mem.DB().UpsertHost(store.HostRecord{
 		URL:      probeURL,
@@ -319,7 +330,6 @@ func (s *Service) JoinHost(ctx context.Context, rawURL string) (hubURL string, d
 	}
 	s.invalidateActiveHostsCache()
 
-	// Crawl dir lane on the newly joined hub to discover additional peer hosts!
 	discovered = s.crawlDiscoveredPeerHosts(ctx, probeURL, discovered)
 	return probeURL, discovered, nil
 }
@@ -327,7 +337,7 @@ func (s *Service) JoinHost(ctx context.Context, rawURL string) (hubURL string, d
 func (s *Service) resolveJoinProbeURL(ctx context.Context, base string) (string, []string) {
 	probeURL := base
 	var discovered []string
-	// Try probing BRC-180 /manifest.json first so pasting any LightBSV sovereign domain or Hub origin works seamlessly!
+	// Probe BRC-180 /manifest.json first so pasting any LightBSV sovereign domain or overlay origin works seamlessly.
 	if mf, mErr := s.fetchManifestFromBaseURL(ctx, base); mErr == nil && mf != nil {
 		if lsURL, ok := mf.Overlay(bstack.LookupService); ok {
 			if cand := normalizeHostURL(lsURL); cand != "" {
@@ -340,46 +350,7 @@ func (s *Service) resolveJoinProbeURL(ctx context.Context, base string) (string,
 			}
 		}
 	}
-	// Also probe as direct Hub (/v1/health) OR as Nektar node (/.well-known/nektar -> /hub) on both base and probeURL.
-	for _, wkOrigin := range appendUnique([]string{base}, probeURL) {
-		wkProbe, wkHosts, ok := s.probeWellKnownOrigin(ctx, wkOrigin)
-		if !ok {
-			continue
-		}
-		if wkProbe != "" {
-			probeURL = wkProbe
-		}
-		for _, h := range wkHosts {
-			discovered = appendUnique(discovered, h)
-		}
-		break
-	}
 	return probeURL, discovered
-}
-
-func (s *Service) probeWellKnownOrigin(ctx context.Context, wkOrigin string) (string, []string, bool) {
-	var wellKnown struct {
-		Hosts []string `json:"hosts"`
-		Hub   string   `json:"hub"`
-	}
-	resp, rErr := s.getJSON(ctx, wkOrigin+"/.well-known/nektar", &wellKnown)
-	if rErr != nil || resp != http.StatusOK {
-		return "", nil, false
-	}
-	var resolved string
-	if wellKnown.Hub != "" {
-		if strings.HasPrefix(wellKnown.Hub, "/") {
-			resolved = wkOrigin + strings.TrimRight(wellKnown.Hub, "/")
-		} else if candidate := normalizeHostURL(wellKnown.Hub); candidate != "" && sameOriginURL(wkOrigin, candidate) {
-			resolved = candidate
-		}
-	} else {
-		var hCheck map[string]any
-		if code, _ := s.getJSON(ctx, wkOrigin+"/hub/v1/health", &hCheck); code == http.StatusOK {
-			resolved = wkOrigin + "/hub"
-		}
-	}
-	return resolved, normalizeHosts(wellKnown.Hosts), true
 }
 
 func (s *Service) crawlDiscoveredPeerHosts(ctx context.Context, probeURL string, discovered []string) []string {
@@ -468,15 +439,6 @@ func normalizeHostURL(raw string) string {
 	}
 	parsed.Scheme = scheme
 	return strings.TrimRight(parsed.String(), "/")
-}
-
-func sameOriginURL(a, b string) bool {
-	ua, err1 := url.Parse(a)
-	ub, err2 := url.Parse(b)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
 }
 
 func normalizeHosts(in []string) []string {

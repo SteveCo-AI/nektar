@@ -1,32 +1,17 @@
-# Nektar v0.1 — 5-Hub Federated Fleet on hub1..hub5.nektar.run
-# Each Hub runs the single Pure-Go binary (with embedded go-workflows SQLite WAL) in isolated storage,
-# federated over HTTPS with the primary Spine Hub (https://nektar.run) and all sibling hubs.
+# Nektar v0.1 — Equal-Replica Bare-Origin Overlay Fleet
 name: nektar-fleet
 
 x-hub-common: &hub-common
   image: ghcr.io/kryptokrates/nektar:${NEKTAR_IMAGE_TAG:-edge}${NEKTAR_IMAGE_DIGEST:+@${NEKTAR_IMAGE_DIGEST}}
   restart: unless-stopped
-  command: ['serve', '-listen', ':18420', '-hub']
+  command: ['hub', 'run', '-listen', ':18421']
   mem_limit: 512m
   environment: &hub-env
     NEKTAR_NETWORK: testnet
     NEKTAR_DATA_DIR: /data
-    NEKTAR_HTTP_PORT: '18420'
-    NEKTAR_CONTAINER: '1'
-    NEKTAR_EMBED_HUB: '1'
-    NEKTAR_TRUST_PROXY: '1'
-    NEKTAR_HUB_ROLE: leaf
-    NEKTAR_HUB_TRANSPORT: plane
-    NEKTAR_HUB_FEE_PRESET: hybrid
-    NEKTAR_UPSTREAM_SPINES: https://testnet.nektar.run/hub
-    NEKTAR_CATCHUP_PEERS: https://testnet.nektar.run/hub
-    NEKTAR_HEADERS_SOURCE: anchor:https://testnet.nektar.run/hub
+    OVERLAY_GASP_PEERS: https://testnet-overlay.nektar.run
+    NEKTAR_HEADERS_SOURCE: anchor:https://testnet-overlay.nektar.run
     NEKTAR_SETTLE_SPEC: broadcaster:testnet
-    NEKTAR_MAX_FEE_PER_TX: '2000'
-    NEKTAR_MAX_SPEND_PER_DAY: '100000'
-    NEKTAR_FAUCET_DAILY_CAP: '20000'
-    NEKTAR_HTTP_TOKEN: ${NEKTAR_HTTP_TOKEN:-}
-    NEKTAR_OPERATOR_TOKEN: ${NEKTAR_OPERATOR_TOKEN:-}
 
 services:
   hub1:

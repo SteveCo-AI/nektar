@@ -31,10 +31,10 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 	}
 	defer port.Close()
 
-	// Create a disk-backed Hub so hub.sqlite, hub_overlay/index.sqlite, and hub_modules/* exist!
+	// Create a disk-backed Hub so hub_host/overlay/index.sqlite, hub_host/topics.json, and hub_host/state/* exist!
 	hNode, err := hub.NewNode(hub.Config{
 		Network:       "memory",
-		DBPath:        filepath.Join(dataDir, "hub.sqlite"),
+		DataDir:       filepath.Join(dataDir, "hub_host"),
 		EnableBbox:    true,
 		EnableBstore:  true,
 		EnableBorg:    true,
@@ -48,12 +48,12 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 	}
 	_ = hNode.Close()
 
-	// Seed workflows.key and a monotonic payments.jsonl file under hub_modules/bsecret.
+	// Seed workflows.key and a monotonic payments.jsonl file under hub_host/state/bsecret.
 	wfKeyBytes := bytes.Repeat([]byte{0x42}, 32)
 	if err := os.WriteFile(filepath.Join(dataDir, "workflows.key"), wfKeyBytes, 0o600); err != nil {
 		t.Fatalf("write workflows.key: %v", err)
 	}
-	payPath := filepath.Join(dataDir, "hub_modules", "bsecret", "payments.jsonl")
+	payPath := filepath.Join(dataDir, "hub_host", "state", "bsecret", "payments.jsonl")
 	if err := os.MkdirAll(filepath.Dir(payPath), 0o700); err != nil {
 		t.Fatalf("mkdir bsecret: %v", err)
 	}
@@ -76,15 +76,18 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BackupNow: %v", err)
 	}
-	if res.Manifest.Files["hub_overlay/index.sqlite"].Size == 0 {
-		t.Fatalf("expected hub_overlay/index.sqlite in manifest, got %+v", res.Manifest.Files)
+	if res.Manifest.Files["hub_host/overlay/index.sqlite"].Size == 0 {
+		t.Fatalf("expected hub_host/overlay/index.sqlite in manifest, got %+v", res.Manifest.Files)
+	}
+	if res.Manifest.Files["hub_host/topics.json"].Size == 0 {
+		t.Fatalf("expected hub_host/topics.json in manifest, got %+v", res.Manifest.Files)
 	}
 	if res.Manifest.Files["workflows.key"].Size != 32 {
 		t.Fatalf("expected workflows.key in manifest, got %+v", res.Manifest.Files["workflows.key"])
 	}
 
 	// Pre-populate a LARGER live payments.jsonl in restoreDir to verify monotonicity protection.
-	livePayPath := filepath.Join(restoreDir, "hub_modules", "bsecret", "payments.jsonl")
+	livePayPath := filepath.Join(restoreDir, "hub_host", "state", "bsecret", "payments.jsonl")
 	_ = os.MkdirAll(filepath.Dir(livePayPath), 0o700)
 	longerLiveLedger := []byte("{\"tx\":\"1\"}\n{\"tx\":\"2\"}\n")
 	_ = os.WriteFile(livePayPath, longerLiveLedger, 0o600)
@@ -93,8 +96,8 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 		t.Fatalf("RestoreArchiveFile: %v", err)
 	}
 
-	if _, err := os.Stat(filepath.Join(restoreDir, "hub_overlay", "index.sqlite")); err != nil {
-		t.Fatalf("expected restored hub_overlay/index.sqlite: %v", err)
+	if _, err := os.Stat(filepath.Join(restoreDir, "hub_host", "overlay", "index.sqlite")); err != nil {
+		t.Fatalf("expected restored hub_host/overlay/index.sqlite: %v", err)
 	}
 	gotWFKey, err := os.ReadFile(filepath.Join(restoreDir, "workflows.key"))
 	if err != nil || !bytes.Equal(gotWFKey, wfKeyBytes) {

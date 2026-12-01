@@ -110,23 +110,6 @@ func TopicMatchesPayload(expectedNet, expectedTopic string, p MarketPayload) boo
 			return false
 		}
 		return topicMatchesAd(expectedNet, expectedTopic, so.Offer.Domains, so.Offer.OntologyID)
-	case KindAnnounce:
-		sa, err := DecodeAnnouncePayload(p.Body)
-		if err != nil {
-			return false
-		}
-		if expectedTopic == LaneOf(expectedNet, DirDomain) ||
-			expectedTopic == DomainTopic(expectedNet, DirDomain) ||
-			topicMatchesAd(expectedNet, expectedTopic, sa.Announce.Domains, "") ||
-			topicMatchesAd(expectedNet, expectedTopic, sa.Announce.SellDomains, "") {
-			return true
-		}
-		for _, pk := range sa.Announce.Packs {
-			if pk.OntologyID != "" && OntologyTopic(expectedNet, pk.OntologyID) == expectedTopic {
-				return true
-			}
-		}
-		return false
 	case KindAttestation:
 		sat, err := DecodeAttestationPayload(p.Body)
 		if err != nil {
@@ -134,11 +117,9 @@ func TopicMatchesPayload(expectedNet, expectedTopic string, p MarketPayload) boo
 		}
 		doms := sat.Attestation.Domains
 		if len(doms) == 0 {
-			doms = []string{DirDomain}
+			doms = []string{"general"}
 		}
-		return topicMatchesAd(expectedNet, expectedTopic, doms, sat.Attestation.OntologyID) ||
-			expectedTopic == LaneOf(expectedNet, DirDomain) ||
-			expectedTopic == DomainTopic(expectedNet, DirDomain)
+		return topicMatchesAd(expectedNet, expectedTopic, doms, sat.Attestation.OntologyID)
 	case KindRetirement:
 		sr, err := DecodeRetirementPayload(p.Body)
 		if err != nil {
@@ -163,8 +144,6 @@ func ValidateMarketPayload(p MarketPayload, expectedNet, expectedTopic string, n
 		return validateWantPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	case KindOffer:
 		return validateOfferPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
-	case KindAnnounce:
-		return validateAnnouncePayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	case KindAttestation:
 		return validateAttestationPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	case KindRetirement:
@@ -277,67 +256,6 @@ func validateOfferFields(off OfferAd, expectedNet string, nowMs, maxExp int64) e
 	return nil
 }
 
-func validateAnnouncePayload(body []byte, expectedNet, expectedTopic string, nowMs, maxExp int64) error {
-	sa, err := DecodeAnnouncePayload(body)
-	if err != nil {
-		return fmt.Errorf("invalid announce CBOR: %w", err)
-	}
-	if sa.Announce.Pub == "" || len(sa.Announce.Hosts) == 0 {
-		return errors.New("announce missing pub or hosts")
-	}
-	if !netsCompatible(expectedNet, sa.Announce.Net) {
-		return fmt.Errorf("announce net %q != %q", sa.Announce.Net, expectedNet)
-	}
-	if sa.Announce.Exp <= 0 || sa.Announce.Exp < nowMs || sa.Announce.Exp > maxExp {
-		return errors.New("announce missing exp, expired, or lifetime too long")
-	}
-	packOnts, err := validateAnnouncePacks(sa.Announce.Packs)
-	if err != nil {
-		return err
-	}
-	if err := VerifyArtifactRaw(sa.Announce.Pub, sa.Sig, sa.Announce.DomainTag(), sa.RawCBOR); err != nil {
-		return err
-	}
-	if expectedTopic != "" && !announceMatchesTopic(expectedNet, expectedTopic, sa.Announce, packOnts) {
-		return errors.New("announce only allowed on dir or matching semantic/ontology lane")
-	}
-	return nil
-}
-
-func validateAnnouncePacks(packs []PackRef) ([]string, error) {
-	var packOnts []string
-	for _, pk := range packs {
-		if err := validateOptionalHash32("pack ontologyId", pk.OntologyID); err != nil {
-			return nil, err
-		}
-		if err := validateOptionalHash32("pack targetOntologyId", pk.TargetOntologyID); err != nil {
-			return nil, err
-		}
-		if err := validatePackRefNMU(pk); err != nil {
-			return nil, err
-		}
-		if pk.OntologyID != "" {
-			packOnts = append(packOnts, pk.OntologyID)
-		}
-	}
-	return packOnts, nil
-}
-
-func announceMatchesTopic(expectedNet, expectedTopic string, ann AnnounceAd, packOnts []string) bool {
-	if expectedTopic == LaneOf(expectedNet, DirDomain) ||
-		expectedTopic == DomainTopic(expectedNet, DirDomain) ||
-		topicMatchesAd(expectedNet, expectedTopic, ann.Domains, "") ||
-		topicMatchesAd(expectedNet, expectedTopic, ann.SellDomains, "") {
-		return true
-	}
-	for _, oid := range packOnts {
-		if OntologyTopic(expectedNet, oid) == expectedTopic {
-			return true
-		}
-	}
-	return false
-}
-
 func validateAttestationPayload(body []byte, expectedNet, expectedTopic string, nowMs, maxExp int64) error {
 	sat, err := DecodeAttestationPayload(body)
 	if err != nil {
@@ -350,16 +268,14 @@ func validateAttestationPayload(body []byte, expectedNet, expectedTopic string, 
 	if err := VerifyArtifactRaw(att.Pub, sat.Sig, att.DomainTag(), sat.RawCBOR); err != nil {
 		return err
 	}
-	if expectedTopic == "" {
+	if expectedTopic == "" || isCustomHallTopic(expectedTopic) {
 		return nil
 	}
 	doms := att.Domains
 	if len(doms) == 0 {
-		doms = []string{DirDomain}
+		doms = []string{"general"}
 	}
-	if !topicMatchesAd(expectedNet, expectedTopic, doms, att.OntologyID) &&
-		expectedTopic != LaneOf(expectedNet, DirDomain) &&
-		expectedTopic != DomainTopic(expectedNet, DirDomain) {
+	if !topicMatchesAd(expectedNet, expectedTopic, doms, att.OntologyID) {
 		return errors.New("attestation domain does not match topic lane")
 	}
 	return nil
@@ -446,52 +362,6 @@ func validateOptionalHash32(label, val string) error {
 	return nil
 }
 
-func validatePackRefNMU(pk PackRef) error {
-	if pk.Grade != "" {
-		g := nmu.NormalizeGrade(pk.Grade)
-		if !nmu.ValidGrade(g) {
-			return fmt.Errorf("pack invalid grade %q", pk.Grade)
-		}
-		if g == nmu.GradeS && strings.TrimSpace(pk.FeedEndpoint) == "" {
-			return errors.New("pack grade S requires feedEndpoint")
-		}
-	}
-	if pk.UnitCount > nmu.MaxUnitCount {
-		return fmt.Errorf("pack unitCount %d exceeds max %d", pk.UnitCount, nmu.MaxUnitCount)
-	}
-	if pk.PricingMode != "" && !nmu.ValidPricingMode(nmu.NormalizePricingMode(pk.PricingMode)) {
-		return fmt.Errorf("pack invalid pricingMode %q", pk.PricingMode)
-	}
-	if len(pk.EnabledModes) > 3 {
-		return errors.New("pack enabledModes exceeds max 3")
-	}
-	for _, m := range pk.EnabledModes {
-		if !nmu.ValidPricingMode(nmu.NormalizePricingMode(m)) {
-			return fmt.Errorf("pack invalid enabledMode %q", m)
-		}
-	}
-	if pk.FreshnessClass != "" && !nmu.ValidFreshness(nmu.NormalizeFreshness(pk.FreshnessClass)) {
-		return fmt.Errorf("pack invalid freshnessClass %q", pk.FreshnessClass)
-	}
-	if pk.UsageRights != "" && !nmu.ValidRights(nmu.NormalizeRights(pk.UsageRights)) {
-		return fmt.Errorf("pack invalid usageRights %q", pk.UsageRights)
-	}
-	if pk.SubscriptionSec < 0 {
-		return errors.New("pack subscriptionSec cannot be negative")
-	}
-	if len(pk.QueryEndpoint) > nmu.MaxFeedURLLen || len(pk.FeedEndpoint) > nmu.MaxFeedURLLen {
-		return errors.New("pack endpoint exceeds max length")
-	}
-	if pk.SatsPer1kUnits > 0 && pk.PriceSats > 0 {
-		want := nmu.ComputeSatsPer1kUnits(pk.PriceSats, pk.UnitCount)
-		if pk.SatsPer1kUnits != want {
-			return fmt.Errorf("pack satsPer1kUnits %d does not match priceSats=%d unitCount=%d (want %d)",
-				pk.SatsPer1kUnits, pk.PriceSats, pk.UnitCount, want)
-		}
-	}
-	return nil
-}
-
 func topicMatchesAd(net, topic string, domains []string, ontologyID string) bool {
 	if ot := OntologyTopic(net, ontologyID); ot != "" && ot == topic {
 		return true
@@ -543,12 +413,6 @@ func ExtractPayloadIdentity(p MarketPayload) ([]byte, error) {
 			return nil, fmt.Errorf("invalid offer CBOR: %w", err)
 		}
 		pubHex = so.Offer.Pub
-	case KindAnnounce:
-		sa, err := DecodeAnnouncePayload(p.Body)
-		if err != nil {
-			return nil, fmt.Errorf("invalid announce CBOR: %w", err)
-		}
-		pubHex = sa.Announce.Pub
 	case KindAttestation:
 		sat, err := DecodeAttestationPayload(p.Body)
 		if err != nil {

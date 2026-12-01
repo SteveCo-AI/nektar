@@ -124,7 +124,6 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/verify/{token}", a.handleVerifyReceipt)
 	mux.HandleFunc("GET /v1/zkproof/{commit}", a.handleGetZKProof)
 	mux.Handle("GET /v1/pack/{shard}", a.withOperatorAuth(http.HandlerFunc(a.handleShardPack)))
-	mux.HandleFunc("GET /v1/chirp/{hash}", a.handleChirpObject)
 }
 
 func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
@@ -338,22 +337,12 @@ func (a *App) registerDashboardUIRoutes(mux *http.ServeMux) {
 	})))
 	mux.Handle("GET /events", a.withAuth(http.HandlerFunc(a.handleDashboardSSE)))
 
-	uiBwebReg, uiSiteID := a.buildEmbeddedUIBwebRegistry()
 	serveUI := func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		if a.serveHostBwebIfMatched(w, r) {
 			return
 		}
-		if override := strings.TrimSpace(r.Header.Get("X-Nektar-Bweb-Site")); override == "" {
-			if envSite := strings.TrimSpace(uiBwebSiteEnv()); envSite != "" {
-				if _, ok := a.toolbox.BwebRegistry().GetSite(envSite); ok {
-					a.toolbox.BwebRegistry().ServeSiteHTTP(w, r, envSite, r.URL.Path)
-					return
-				}
-			}
-		}
-		if uiBwebReg != nil && uiSiteID != "" {
-			uiBwebReg.ServeSiteHTTP(w, r, uiSiteID, r.URL.Path)
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		uiSub, err := fs.Sub(uiDistFS, "ui_dist")

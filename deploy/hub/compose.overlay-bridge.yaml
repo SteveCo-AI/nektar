@@ -15,11 +15,8 @@
 services:
   hub:
     environment:
-      NEKTAR_HUB_TRANSPORT: "plane"
-      NEKTAR_HUB_PROPAGATION: "off"
-      NEKTAR_HUB_ENGINE_LISTEN: "127.0.0.1:18429"
       NEKTAR_HEADERS_SOURCE: "${NEKTAR_HEADERS_SOURCE:-anchor:http://127.0.0.1:9178}"
-      NEKTAR_CATCHUP_PEERS: "${NEKTAR_CATCHUP_PEERS:-https://nektar.run/hub}"
+      OVERLAY_GASP_PEERS: "${OVERLAY_GASP_PEERS:-https://overlay.nektar.run}"
 
   overlay-bridge:
     image: ${OVERLAY_BRIDGE_IMAGE:-ghcr.io/lightwebinc/overlay-bridge:v0.18.2}
@@ -29,11 +26,11 @@ services:
       - hub
     command:
       - "-mode=all"
-      - "-engine=http://127.0.0.1:18429"
+      - "-engine=http://127.0.0.1:18421"
       - "-topics-from=engine"
       - "-topics-every=10s"
       - "-facade-listen=${OVERLAY_BRIDGE_FACADE_LISTEN:-[::]:9175}"
-      - "-header-anchor=${OVERLAY_BRIDGE_HEADER_ANCHOR:-https://nektar.run/hub}"
+      - "-header-anchor=${OVERLAY_BRIDGE_HEADER_ANCHOR:-https://overlay.nektar.run}"
       - "-verify=enforce"
       - "-beef-lane=${OVERLAY_BRIDGE_BEEF_LANE:-[::]:9171}"
       - "-header-lane=${OVERLAY_BRIDGE_HEADER_LANE:-[::]:9172}"

@@ -10,17 +10,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lightwebinc/bcommon/hostset"
+	"github.com/lightwebinc/bcommon/termsroute"
+
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-// HubFeeSummary captures exact satoshi metered-egress fees advertised by a Hub's /v1/terms.
+// HubFeeSummary summarizes optional priced lookup classes advertised at GET <base>/ls_nektar/terms.
 type HubFeeSummary struct {
-	EgressSatsPer100 uint64 `json:"egressSatsPer100"`
-	MinTopupSats     uint64 `json:"minTopupSats"`
+	Prices map[string]uint64 `json:"prices,omitempty"`
 }
 
-// HubCatalogEntry summarizes one known, seed, joined, or peer-discovered Overlay Hub
-// with live LightBSV-style reachability, latency, role, exact satoshi fees, federation links, and topics.
+// HubCatalogEntry summarizes one known, seed, joined, or peer-discovered bare-origin LightBSV Overlay Host
+// with live /readyz + /listTopicManagers reachability, latency, termsroute pricing, and carried topics.
 type HubCatalogEntry struct {
 	URL             string         `json:"url"`
 	Name            string         `json:"name"`
@@ -30,11 +33,10 @@ type HubCatalogEntry struct {
 	LatencyMs       int64          `json:"latencyMs"`
 	Network         string         `json:"network,omitempty"`
 	NetworkMismatch bool           `json:"networkMismatch,omitempty"`
-	Role            string         `json:"role,omitempty"`      // "spine" | "leaf"
-	FeePreset       string         `json:"feePreset,omitempty"` // "free" | "hybrid" | "lightbsv_egress"
+	FeePreset       string         `json:"feePreset,omitempty"` // "free" | "termsroute"
 	Fees            *HubFeeSummary `json:"fees,omitempty"`
 	Topics          []string       `json:"topics,omitempty"`
-	LinkedHubs      []string       `json:"linkedHubs,omitempty"`
+	Replicas        int            `json:"replicas,omitempty"`
 	PeersCount      int            `json:"peersCount,omitempty"`
 	Error           string         `json:"error,omitempty"`
 }
@@ -62,9 +64,9 @@ func hostDisplayName(rawURL string) string {
 	return u.Host
 }
 
-// ProbeHubCatalog gathers all default seed hubs, env/joined/blocked hosts, and
-// dir-lane discovered community hubs (IsHub==true), probes their live health & terms
-// in parallel, and returns a sorted catalog for the browser Hubs page.
+// ProbeHubCatalog gathers all default seed overlay origins, env/joined/blocked hosts, and
+// peer-referenced bare overlay origins, probes their live /readyz, /listTopicManagers, and
+// /ls_nektar/terms in parallel, and returns a sorted catalog.
 func (s *Service) ProbeHubCatalog(ctx context.Context, forceRefresh bool) []HubCatalogEntry {
 	if s == nil {
 		return nil
@@ -95,8 +97,6 @@ func (s *Service) ProbeHubCatalog(ctx context.Context, forceRefresh bool) []HubC
 	}
 	addCandidate := builder.add
 
-	// 1. Default curated seed fleet for the active network (and show live testnet fleet
-	//    preview in memory mode when no custom local hubs are configured yet).
 	specs := DefaultSeedSpecs(s.network)
 	previewOnlyRemote := false
 	if len(specs) == 0 && s.network == "memory" && len(s.envHosts) == 0 && len(joinedSet) == 0 {
@@ -104,27 +104,24 @@ func (s *Service) ProbeHubCatalog(ctx context.Context, forceRefresh bool) []HubC
 		previewOnlyRemote = true
 	}
 	for _, sp := range specs {
-		ent := addCandidate(sp.URL, sp.Name, "seed", sp.Role, sp.Topics)
+		ent := addCandidate(sp.URL, sp.Name, "seed", sp.Topics)
 		if previewOnlyRemote && ent != nil {
 			ent.Network = "testnet"
 		}
 	}
 
-	// 2. Explicit env hosts & persisted joined/blocked hosts.
 	for _, h := range s.envHosts {
-		addCandidate(h, "", "seed", "", nil)
+		addCandidate(h, "", "seed", nil)
 	}
 	for u := range joinedSet {
-		addCandidate(u, "", "joined", "", nil)
+		addCandidate(u, "", "joined", nil)
 	}
 	for u := range blockedSet {
-		addCandidate(u, "", "blocked", "", nil)
+		addCandidate(u, "", "blocked", nil)
 	}
 
-	// 3. Community hubs announced on the signed dir lane (IsHub == true) + peer counts per hub.
-	peersPerHub := s.addCommunityHubsFromPeers(addCandidate)
+	peersPerHub := s.addPeerReferencedHosts(addCandidate)
 
-	// Probe all candidates concurrently (skip live internet calls in offline memory preview unless explicit local/joined).
 	entries := make([]*HubCatalogEntry, 0, len(builder.byURL))
 	for _, ent := range builder.byURL {
 		ent.PeersCount = peersPerHub[ent.URL]
@@ -178,15 +175,12 @@ type hubCatalogBuilder struct {
 	joinedSet  map[string]bool
 }
 
-func (b *hubCatalogBuilder) add(rawURL, name, source, role string, topics []string) *HubCatalogEntry {
+func (b *hubCatalogBuilder) add(rawURL, name, source string, topics []string) *HubCatalogEntry {
 	u := normalizeHostURL(rawURL)
 	if u == "" {
 		return nil
 	}
 	if cur, ok := b.byURL[u]; ok {
-		if cur.Role == "" && role != "" {
-			cur.Role = role
-		}
 		if len(cur.Topics) == 0 && len(topics) > 0 {
 			cur.Topics = append([]string(nil), topics...)
 		}
@@ -206,42 +200,26 @@ func (b *hubCatalogBuilder) add(rawURL, name, source, role string, topics []stri
 		Name:      name,
 		Source:    src,
 		Connected: b.activeSet[u],
-		Role:      role,
 		Topics:    append([]string(nil), topics...),
 	}
 	b.byURL[u] = ent
 	return ent
 }
 
-func (s *Service) addCommunityHubsFromPeers(addCandidate func(rawURL, name, source, role string, topics []string) *HubCatalogEntry) map[string]int {
+func (s *Service) addPeerReferencedHosts(addCandidate func(rawURL, name, source string, topics []string) *HubCatalogEntry) map[string]int {
 	peersPerHub := make(map[string]int)
 	for _, p := range s.Peers() {
 		for _, sh := range p.SeenOnHosts {
 			peersPerHub[normalizeHostURL(sh)]++
 		}
-		if !p.IsHub {
-			continue
-		}
-		hubURL := strings.TrimSpace(p.PublicURL)
-		if hubURL == "" {
-			continue
-		}
-		if !strings.HasSuffix(strings.TrimRight(hubURL, "/"), "/hub") {
-			hubURL = strings.TrimRight(hubURL, "/") + "/hub"
-		}
-		ent := addCandidate(hubURL, hostDisplayName(hubURL), "discovered", p.HubRole, p.SellDomains)
-		if ent != nil && p.HubFees != nil && ent.FeePreset == "" {
-			ent.FeePreset = classifyHubFeePreset(p.HubFees.EgressSatsPer100Events)
+		for _, h := range p.Hosts {
+			norm := normalizeHostURL(h)
+			if norm != "" {
+				addCandidate(norm, hostDisplayName(norm), "discovered", p.SellDomains)
+			}
 		}
 	}
 	return peersPerHub
-}
-
-func classifyHubFeePreset(egressSatsPer100 uint64) string {
-	if egressSatsPer100 == 0 {
-		return "free"
-	}
-	return "lightbsv_egress"
 }
 
 func (s *Service) probeCatalogEntries(ctx context.Context, entries []*HubCatalogEntry, previewOnlyRemote bool) {
@@ -271,9 +249,6 @@ func sortHubCatalog(out []HubCatalogEntry) {
 		if out[i].Reachable != out[j].Reachable {
 			return out[i].Reachable
 		}
-		if (out[i].Role == "spine") != (out[j].Role == "spine") {
-			return out[i].Role == "spine"
-		}
 		if out[i].LatencyMs > 0 && out[j].LatencyMs > 0 && out[i].LatencyMs != out[j].LatencyMs {
 			return out[i].LatencyMs < out[j].LatencyMs
 		}
@@ -287,50 +262,85 @@ func (s *Service) probeSingleHub(ctx context.Context, e *HubCatalogEntry) {
 
 	t0 := time.Now()
 	hubBase := strings.TrimRight(e.URL, "/")
-	rootBase := strings.TrimSuffix(hubBase, "/hub")
 
-	// 1. Standard LightBSV BRC-180 /manifest.json + BRC-22 /listTopicManagers discovery via laneRouter.
-	manifestOK := false
+	if replicas, err := (hostset.DNS{}).Hosts(pCtx, hubBase); err == nil {
+		e.Replicas = len(replicas)
+	}
+
+	readyCode, readyErr := s.getStatusCode(pCtx, hubBase+"/readyz")
+	readyOK := readyErr == nil && readyCode == http.StatusOK
+
+	topicsOK := false
 	if s.laneRouter != nil {
 		if ent, ok := s.laneRouter.ensureEntry(pCtx, s.httpClient, hubBase, time.Now(), 0); ok && len(ent.topics) > 0 {
-			manifestOK = true
+			topicsOK = true
 			for t := range ent.topics {
 				e.Topics = appendUnique(e.Topics, t)
 			}
 			sort.Strings(e.Topics)
+			e.Network = inferNetworkFromTopics(e.Topics)
 		}
 	}
 
-	// 2. LightBSV /v1/terms document for role, metered-egress pricing, and network metadata.
-	termsOK, termsCode, termsErr := s.probeHubTerms(pCtx, hubBase, e)
-
-	if !manifestOK && !termsOK {
+	if !readyOK && !topicsOK {
 		e.Reachable = false
-		if termsErr != nil {
-			e.Error = termsErr.Error()
-		} else if termsCode != 0 {
-			e.Error = http.StatusText(termsCode)
+		if readyErr != nil {
+			e.Error = readyErr.Error()
+		} else if readyCode != 0 {
+			e.Error = http.StatusText(readyCode)
 		}
 		s.recordCatalogHostHealth(e, "down")
 		return
 	}
+
 	e.Reachable = true
 	e.LatencyMs = max(int64(1), time.Since(t0).Milliseconds())
+	s.probeTermsRoute(pCtx, hubBase, e)
 	s.recordCatalogHostHealth(e, "up")
 
-	// 3. /.well-known/nektar for federated peer hub links (+ network fallback)
-	if rootBase != "" && rootBase != hubBase {
-		s.probeHubWellKnown(pCtx, rootBase, e)
-	}
-
-	// Default Spine link for the curated hub1..hub5.nektar.run fleet leaves -> nektar.run Spine.
-	if strings.HasSuffix(e.Name, ".nektar.run") && e.Name != "nektar.run" {
-		e.LinkedHubs = appendUnique(e.LinkedHubs, "https://nektar.run/hub")
-	}
-
-	if e.Network != "" && s.network != "" && !strings.EqualFold(e.Network, s.network) {
+	if e.Network != "" && s.network != "" && s.network != "memory" && !strings.EqualFold(e.Network, s.network) {
 		e.NetworkMismatch = true
 	}
+}
+
+func inferNetworkFromTopics(topics []string) string {
+	for _, t := range topics {
+		switch {
+		case strings.HasPrefix(t, "tm_nektar_main_"):
+			return "main"
+		case strings.HasPrefix(t, "tm_nektar_test_"):
+			return "testnet"
+		case strings.HasPrefix(t, "tm_nektar_reg_"):
+			return "regtest"
+		}
+	}
+	return ""
+}
+
+func (s *Service) getStatusCode(ctx context.Context, targetURL string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
+func (s *Service) probeTermsRoute(ctx context.Context, hubBase string, e *HubCatalogEntry) {
+	var doc struct {
+		Prices map[string]uint64 `json:"prices"`
+	}
+	code, err := s.getJSON(ctx, hubBase+termsroute.TermsPath(bstack.LookupService), &doc)
+	if err != nil || code != http.StatusOK || len(doc.Prices) == 0 {
+		e.FeePreset = "free"
+		return
+	}
+	e.FeePreset = "termsroute"
+	e.Fees = &HubFeeSummary{Prices: doc.Prices}
 }
 
 func (s *Service) recordCatalogHostHealth(e *HubCatalogEntry, state string) {
@@ -342,61 +352,8 @@ func (s *Service) recordCatalogHostHealth(e *HubCatalogEntry, state string) {
 	}
 }
 
-func (s *Service) probeHubTerms(ctx context.Context, hubBase string, e *HubCatalogEntry) (bool, int, error) {
-	var terms struct {
-		Network   string `json:"network"`
-		HubRole   string `json:"hubRole"`
-		FeePreset string `json:"feePreset"`
-		Egress    struct {
-			SatsPer100Events uint64 `json:"satsPer100Events"`
-			MinTopupSats     uint64 `json:"minTopupSats"`
-		} `json:"egress"`
-	}
-	tCode, tErr := s.getJSON(ctx, hubBase+"/v1/terms", &terms)
-	if tErr != nil || tCode != http.StatusOK {
-		return false, tCode, tErr
-	}
-	if terms.Network != "" {
-		e.Network = terms.Network
-	}
-	if terms.HubRole != "" {
-		e.Role = terms.HubRole
-	}
-	if terms.FeePreset != "" {
-		e.FeePreset = terms.FeePreset
-	}
-	fs := &HubFeeSummary{
-		EgressSatsPer100: terms.Egress.SatsPer100Events,
-		MinTopupSats:     terms.Egress.MinTopupSats,
-	}
-	e.Fees = fs
-	if e.FeePreset == "" {
-		e.FeePreset = classifyHubFeePreset(fs.EgressSatsPer100)
-	}
-	return true, tCode, nil
-}
-
-func (s *Service) probeHubWellKnown(ctx context.Context, rootBase string, e *HubCatalogEntry) {
-	var wk struct {
-		Network string   `json:"network"`
-		Hosts   []string `json:"hosts"`
-	}
-	wCode, wErr := s.getJSON(ctx, rootBase+"/.well-known/nektar", &wk)
-	if wErr != nil || wCode != http.StatusOK {
-		return
-	}
-	if e.Network == "" && wk.Network != "" {
-		e.Network = wk.Network
-	}
-	for _, lh := range normalizeHosts(wk.Hosts) {
-		if lh != e.URL {
-			e.LinkedHubs = appendUnique(e.LinkedHubs, lh)
-		}
-	}
-}
-
-// ConnectAllReachable probes all known hubs in parallel and connects to every reachable
-// hub matching this node's BSV network (LightBSV 1-click multi-hub mesh bootstrap).
+// ConnectAllReachable probes all known overlay hosts in parallel and connects to every reachable
+// host matching this node's BSV network.
 func (s *Service) ConnectAllReachable(ctx context.Context) (connected []string, skipped []string, catalog []HubCatalogEntry) {
 	if s == nil {
 		return nil, nil, nil
@@ -425,7 +382,7 @@ func (s *Service) ConnectAllReachable(ctx context.Context) (connected []string, 
 		}
 		connected = append(connected, e.URL)
 	}
-	// Refresh cached catalog with updated Connected flags.
+	s.invalidateActiveHostsCache()
 	cc := s.getCatalogCache()
 	cc.mu.Lock()
 	cc.entries = make([]HubCatalogEntry, len(probed))

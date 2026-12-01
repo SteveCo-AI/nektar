@@ -82,24 +82,20 @@ if [ -n "$DOMAIN" ] || [ "$MODE" = "tunnel" ]; then
   TRUST_PROXY="1"
 fi
 
-SEED_HUB="$( [ "$NET" = "main" ] && echo "https://nektar.run/hub" || echo "https://testnet.nektar.run/hub" )"
-DEFAULT_PRESET="$( [ "$NET" = "main" ] && echo "hybrid" || echo "free" )"
+SEED_HUB="$( [ "$NET" = "main" ] && echo "https://overlay.nektar.run" || echo "https://testnet-overlay.nektar.run" )"
 
 cat > .env <<EOF
 NEKTAR_NETWORK=${NET}
 NEKTAR_HTTP_BIND=127.0.0.1
-NEKTAR_HTTP_PORT=18420
+NEKTAR_HTTP_PORT=18421
 NEKTAR_PUBLIC_URL=${NEKTAR_PUBLIC_URL:-}
 NEKTAR_DOMAIN=${DOMAIN:-:80}
 NEKTAR_TRUST_PROXY=${TRUST_PROXY}
 NEKTAR_HTTP_TOKEN=${HTTP_TOK}
 NEKTAR_OPERATOR_TOKEN=${OP_TOK}
-NEKTAR_HUB_ROLE=${NEKTAR_HUB_ROLE:-leaf}
-NEKTAR_HUB_TRANSPORT=${NEKTAR_HUB_TRANSPORT:-relay}
-NEKTAR_HUB_FEE_PRESET=${NEKTAR_HUB_FEE_PRESET:-${DEFAULT_PRESET}}
-NEKTAR_UPSTREAM_SPINES=${NEKTAR_UPSTREAM_SPINES:-${SEED_HUB}}
-NEKTAR_CATCHUP_PEERS=${NEKTAR_CATCHUP_PEERS:-${SEED_HUB}}
-NEKTAR_SPINE_PEER_PUBS=${NEKTAR_SPINE_PEER_PUBS:-}
+OVERLAY_GASP_PEERS=${OVERLAY_GASP_PEERS:-${SEED_HUB}}
+NEKTAR_PRICES=${NEKTAR_PRICES:-}
+NEKTAR_PAYEE_KEY_FILE=${NEKTAR_PAYEE_KEY_FILE:-}
 NEKTAR_HEADERS_SOURCE=${NEKTAR_HEADERS_SOURCE:-}
 NEKTAR_SETTLE_SPEC=${NEKTAR_SETTLE_SPEC:-}
 NEKTAR_MAINNET_CONFIRM=${NEKTAR_MAINNET_CONFIRM:-}
@@ -122,14 +118,14 @@ $DOCKER compose -f compose.yaml --env-file .env "${PROFILES[@]}" pull
 $DOCKER compose -f compose.yaml --env-file .env "${PROFILES[@]}" up -d
 
 echo ""
-echo "✓ Nektar v0.1 Hub running in ${HUB_DIR}"
+echo "✓ Nektar v0.1 LightBSV Overlay Host running in ${HUB_DIR}"
 if [ -n "$DOMAIN" ]; then
-  echo "  Public URL : https://${DOMAIN}"
-  echo "  Discovery  : https://${DOMAIN}/.well-known/nektar"
-  echo "  Hub API    : https://${DOMAIN}/hub/v1/health"
+  echo "  Overlay Origin : https://${DOMAIN}"
+  echo "  Manifest       : https://${DOMAIN}/manifest.json"
+  echo "  Readiness      : https://${DOMAIN}/readyz"
 elif [ "$MODE" = "tunnel" ]; then
   echo "  Tunnel URL : docker compose -f ${HUB_DIR}/compose.yaml logs cloudflared"
 else
-  echo "  Local URL  : http://127.0.0.1:18420"
+  echo "  Local URL  : http://127.0.0.1:18421"
 fi
 echo "  Logs       : docker compose -f ${HUB_DIR}/compose.yaml logs -f hub"

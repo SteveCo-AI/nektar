@@ -56,8 +56,8 @@ func TestBwebSitePublishServeChallengeAdmitAnd451(t *testing.T) {
 		{Offset: 1, Hash: &parentTxid, Txid: &isTrue},
 	}})
 
-	reg := NewBwebRegistry(NewMemoryObjectStore(), memKV{})
-	bundle, err := reg.Publish(ctx, ownerWallet, BwebPublishInput{
+	objs := NewMemoryObjectStore()
+	bundle, err := StageBwebSiteToBstore(ctx, objs, ownerWallet, BwebPublishInput{
 		OwnerPub:   ownerPub,
 		OriginTxid: [32]byte(parentTxid),
 		OriginVout: 0,
@@ -69,13 +69,13 @@ func TestBwebSitePublishServeChallengeAdmitAnd451(t *testing.T) {
 			Set:    []siterec.Header{{Name: "Cache-Control", Value: "public, max-age=300"}},
 		}},
 		Files: map[string][]byte{
-			"index.html":   []byte("<!doctype html><html><body>Nektar Universal Verify Portal</body></html>"),
-			"app.js":       []byte("console.log('verify #nektarr1');"),
-			"404.html":     []byte("not found"),
+			"index.html": []byte("<!doctype html><html><body>Nektar Universal Verify Portal</body></html>"),
+			"app.js":     []byte("console.log('verify #nektarr1');"),
+			"404.html":   []byte("not found"),
 		},
 	})
 	if err != nil {
-		t.Fatalf("Publish: %v", err)
+		t.Fatalf("StageBwebSiteToBstore: %v", err)
 	}
 
 	// 1. Verify upstream LightBSV `siterec.Admit` admits our signed `bws\x01` Site token!
@@ -108,22 +108,26 @@ func TestBwebSitePublishServeChallengeAdmitAnd451(t *testing.T) {
 		t.Fatalf("siterec.Admit rejected our site token: adm=%+v err=%v", adm, err)
 	}
 
-	// 2. Serve the site over HTTP and run upstream LightBSV `bweb/challenge` against it!
+	// 2. Serve the site over Host-routed HTTP and run upstream LightBSV `bweb/challenge` against it!
+	ref := &BwebStoreReference{Objects: objs, Bundles: []*BwebSiteBundle{bundle}}
+	deny := make(map[string]string)
 	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reg.ServeSiteHTTP(w, r, r.Host, r.URL.Path)
+		if !ServeBwebHostHTTP(w, r, ref, []*BwebSiteBundle{bundle}, deny) {
+			http.NotFound(w, r)
+		}
 	}))
 	defer originSrv.Close()
 
-	chRes, err := reg.RunChallenge(ctx, bundle.SiteIDHex, originSrv.URL, 6, 2*time.Second, true)
+	chRes, err := RunBwebChallenge(ctx, ref, bundle.Site, originSrv.URL, 6, 2*time.Second, true)
 	if err != nil {
-		t.Fatalf("RunChallenge error: %v", err)
+		t.Fatalf("RunBwebChallenge error: %v", err)
 	}
 	if !chRes.Pass() {
 		t.Fatalf("expected bweb/challenge to PASS 100%%, got passed=%d/%d failures=%v", chRes.Passed, chRes.Samples, chRes.Failures)
 	}
 
-	// 3. Operator 451 legal/abuse deny-list returns 451 Unavailable For Legal Reasons and fails challenge!
-	reg.BlockSite451(bundle.SiteIDHex, "signed abuse takedown")
+	// 3. Operator 451 legal/abuse deny-list returns 451 Unavailable For Legal Reasons!
+	deny[bundle.SiteIDHex] = "signed abuse takedown"
 	req, _ := http.NewRequest(http.MethodGet, originSrv.URL+"/", nil)
 	req.Host = "verify.nektar.run"
 	resp, err := originSrv.Client().Do(req)

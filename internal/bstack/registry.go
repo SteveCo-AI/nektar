@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -54,7 +55,6 @@ const (
 	DomainOffer       = "nektar offer v1"
 	DomainAttestation = "nektar attestation v1"
 	DomainRetirement  = "nektar retirement v1"
-	DomainAnnounce    = "nektar announce v1"
 )
 
 var (
@@ -261,6 +261,15 @@ func NewBsecretCrypt(prefix string) string {
 func NewBlogsStream(prefix string) string {
 	name := SanitizeBRC87Label(prefix, "nektar", blogsMaxStreamName)
 	return name + "_" + mustRandomSuffix10()
+}
+
+func deterministicLetters10(seed string) string {
+	sum := sha256.Sum256([]byte("nektar:brc87:suffix10:" + seed))
+	var out [SuffixLen]byte
+	for i := 0; i < SuffixLen; i++ {
+		out[i] = 'a' + (sum[i] % 26)
+	}
+	return string(out[:])
 }
 
 // NetTopicToken maps a network name ("main", "testnet"/"test", "regtest"/"reg"/"memory")

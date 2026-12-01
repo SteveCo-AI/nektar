@@ -81,9 +81,8 @@ func cmdPublish(args []string) error {
 	fmt.Printf("✓ Published LightBSV bweb site (%d object(s))\n", out.ObjectCount)
 	fmt.Printf("  siteId    : %s\n", out.SiteID)
 	fmt.Printf("  topic     : %s\n", out.Topic)
-	fmt.Printf("  bucket    : %s\n", out.Bucket)
+	fmt.Printf("  bucket    : %s (s3: %s)\n", out.Bucket, out.BucketS3)
 	fmt.Printf("  hosts     : %s\n", strings.Join(out.Hosts, ", "))
 	fmt.Printf("  bdns TXT  : _bweb TXT %q\n", out.BdnsTXT)
-	fmt.Printf("  servePath : %s\n", out.ServePath)
 	return nil
 }

@@ -75,7 +75,6 @@ type Broker struct {
 	seenBboxNonces       map[string]int64 // sender:nonce -> seenUnix (bounded replay guard)
 	seenLookupOutpoints  map[string]int64 // host|txid:vout -> seenUnix (bounded lookup dedup)
 	inFlightBboxTxs      map[string]bool  // txid -> worker currently processing handleBboxItem
-	announceWantSeen     map[string]int64 // orderID:sellerPub -> lastWantUnix (5m rate limit)
 	packs                []bstack.PackRef
 	bountyDoms           []string
 	marketTape           []MarketTapeEvent

@@ -427,7 +427,7 @@ func (b *Broker) PublishAttestation(ctx context.Context, att reputation.Attestat
 	if err != nil {
 		return err
 	}
-	topics := []string{bstack.LaneOf(ad.Net, bstack.DirDomain)}
+	topics := []string{bstack.LaneOf(ad.Net, "general")}
 	if len(cleanDoms) > 0 {
 		topics = lanesForDomains(ad.Net, cleanDoms)
 	}

@@ -84,8 +84,6 @@ func (b *Broker) dispatchVerifiedMarketEvent(ctx context.Context, payload bstack
 		b.dispatchVerifiedWant(ctx, payload.Body, myNet, nowMs, maxExpMs)
 	case bstack.KindOffer:
 		b.dispatchVerifiedOffer(ctx, payload.Body, myNet, nowMs, maxExpMs)
-	case bstack.KindAnnounce:
-		b.dispatchVerifiedAnnounce(payload.Body, myNet, nowMs, maxExpMs) //nolint:contextcheck // external non-ctx dependency
 	case bstack.KindAttestation:
 		b.dispatchVerifiedAttestation(payload.Body, myNet, nowMs, maxExpMs) //nolint:contextcheck // external non-ctx dependency
 	}
@@ -247,20 +245,6 @@ func (b *Broker) dispatchVerifiedOffer(ctx context.Context, body []byte, myNet s
 	b.dispatchOfferToStandingOrders(ctx, so.Offer)
 }
 
-func (b *Broker) dispatchVerifiedAnnounce(body []byte, myNet string, nowMs, maxExpMs int64) {
-	sa, err := bstack.DecodeAnnouncePayload(body)
-	if err != nil || sa.Announce.Net != myNet || sa.Announce.Exp <= nowMs || sa.Announce.Exp > maxExpMs {
-		return
-	}
-	if sa.Announce.Pub == "" || sa.Announce.Pub == b.PubHex() {
-		return
-	}
-	if bstack.VerifyArtifactRaw(sa.Announce.Pub, sa.Sig, sa.Announce.DomainTag(), sa.RawCBOR) != nil {
-		return
-	}
-	b.dispatchAnnounceToStandingOrders(sa.Announce)
-}
-
 func (b *Broker) dispatchVerifiedAttestation(body []byte, myNet string, nowMs, maxExpMs int64) {
 	sat, err := bstack.DecodeAttestationPayload(body)
 	if err != nil {
@@ -270,7 +254,7 @@ func (b *Broker) dispatchVerifiedAttestation(body []byte, myNet string, nowMs, m
 	if ad.Net != myNet || ad.Exp <= nowMs || ad.Exp > maxExpMs {
 		return
 	}
-	if bstack.VerifyArtifactRaw(ad.Pub, sat.Sig, ad.DomainTag(), sat.RawCBOR) != nil {
+	if bstack.VerifyArtifactRaw(ad.Pub, sat.Sig, ad.DomainTag(), sat.RawCBOR) != nil && bstack.VerifyArtifact(ad.Pub, sat.Sig, ad) != nil {
 		return
 	}
 	att, decErr := reputation.DecodeAttestationToken(ad.Token)
@@ -293,89 +277,6 @@ func (b *Broker) dispatchVerifiedAttestation(body []byte, myNet string, nowMs, m
 			})
 		}
 	}
-}
-
-func (b *Broker) pruneAnnounceWantSeenLocked(now int64) {
-	if b.announceWantSeen == nil {
-		b.announceWantSeen = make(map[string]int64)
-	}
-	if len(b.announceWantSeen) < 2048 {
-		return
-	}
-	for k, ts := range b.announceWantSeen {
-		if now-ts > 600 {
-			delete(b.announceWantSeen, k)
-		}
-	}
-	for len(b.announceWantSeen) >= 2048 {
-		var oldestKey string
-		var oldestTS int64
-		for k, ts := range b.announceWantSeen {
-			if oldestKey == "" || ts < oldestTS {
-				oldestKey = k
-				oldestTS = ts
-			}
-		}
-		if oldestKey == "" {
-			break
-		}
-		delete(b.announceWantSeen, oldestKey)
-	}
-}
-
-// dispatchAnnounceToStandingOrders triggers a rate-limited WantAd broadcast (max 1x per 5m per order+seller)
-// whenever a newly announced seller advertises SellDomains matching an active watching StandingOrder.
-func (b *Broker) dispatchAnnounceToStandingOrders(ann bstack.AnnounceAd) {
-	if b.mem == nil || b.mem.DB() == nil || len(ann.SellDomains) == 0 {
-		return
-	}
-	entries := LoadStandingOrderIndex(b.mem.DB())
-	if len(entries) == 0 {
-		return
-	}
-	now := time.Now().Unix()
-	var matched []StandingOrderIndexEntry
-	b.mu.Lock()
-	b.pruneAnnounceWantSeenLocked(now)
-	for _, entry := range entries {
-		if entry.Status != "watching" || entry.OrderID == "" {
-			continue
-		}
-		if entry.ExpiresAtUnix > 0 && entry.ExpiresAtUnix <= now {
-			continue
-		}
-		if !standingOrderDomainMatches(entry.Domains, ann.SellDomains) {
-			continue
-		}
-		rateKey := entry.OrderID + ":" + ann.Pub
-		if last, ok := b.announceWantSeen[rateKey]; ok && now-last < 300 {
-			continue
-		}
-		b.announceWantSeen[rateKey] = now
-		matched = append(matched, entry)
-	}
-	b.mu.Unlock()
-	if len(matched) == 0 {
-		return
-	}
-	b.spawnTracked(15*time.Second, func(ctx context.Context) {
-		for _, entry := range matched {
-			if err := b.PublishWantForStandingOrderNMU(ctx, StandingOrderState{
-				OrderID:           entry.OrderID,
-				Domains:           entry.Domains,
-				Query:             entry.Query,
-				OntologyID:        entry.OntologyID,
-				MaxSats:           entry.MaxSats,
-				MinGrade:          entry.MinGrade,
-				MaxSatsPer1kUnits: entry.MaxSatsPer1kUnits,
-				FreshnessClass:    entry.FreshnessClass,
-				RequiredRights:    entry.RequiredRights,
-				PricingMode:       entry.PricingMode,
-			}); err != nil {
-				log.Printf("market: publish standing order want %s: %v", entry.OrderID, err)
-			}
-		}
-	})
 }
 
 // dispatchOfferToStandingOrders wakes any active durable StandingOrder workflows whose

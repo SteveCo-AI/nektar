@@ -17,7 +17,6 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/autonomy"
 	"github.com/kryptokrates/nektar/internal/backup"
-	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
@@ -86,8 +85,6 @@ type App struct {
 	httpClient     *http.Client
 	proxyTransport *http.Transport
 	handler        http.Handler
-	uiBwebReg      *bstack.BwebRegistry
-	uiBwebSiteID   string
 
 	evMu   sync.Mutex
 	evSubs map[chan []byte]struct{}

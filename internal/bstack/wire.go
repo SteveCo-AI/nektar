@@ -22,7 +22,6 @@ const (
 	MaxDomains    = 3
 	MaxLifetime   = 7 * 24 * time.Hour
 	LookupService = "ls_nektar"
-	DirDomain     = "dir"
 	Originator    = "nektar"
 )
 
@@ -47,7 +46,6 @@ type ArtifactKind string
 const (
 	KindWant        ArtifactKind = "want"
 	KindOffer       ArtifactKind = "offer"
-	KindAnnounce    ArtifactKind = "announce"
 	KindAttestation ArtifactKind = "attestation"
 	KindRetirement  ArtifactKind = "retirement"
 )
@@ -181,43 +179,6 @@ type PackRef struct {
 	Extra                 []cbor.Pair `json:"-"`                       // preserved non-critical odd CBOR extension keys
 }
 
-// SignedAnnounce advertises an operator/hub node on the enumerable dir lane.
-type SignedAnnounce struct {
-	Announce AnnounceAd  `json:"announce"`
-	Sig      string      `json:"sig"`
-	RawCBOR  []byte      `json:"-"`
-	Extra    []cbor.Pair `json:"-"` // preserved non-critical odd envelope extension keys
-}
-
-// HubFeeAdvert summarizes a Hub operator's advertised metered-egress schedule on the directory lane.
-type HubFeeAdvert struct {
-	EgressSatsPer100Events uint64      `json:"egressSatsPer100Events,omitempty"`
-	EgressMinTopupSats     uint64      `json:"egressMinTopupSats,omitempty"`
-	Extra                  []cbor.Pair `json:"-"` // preserved non-critical odd CBOR extension keys
-}
-
-type AnnounceAd struct {
-	Pub               string        `json:"pub"`
-	Net               string        `json:"net"`
-	Handle            string        `json:"handle,omitempty"` // bfinger user@domain
-	PublicURL         string        `json:"publicUrl,omitempty"`
-	BboxOffice        string        `json:"bboxOffice,omitempty"`
-	Hosts             []string      `json:"hosts"`
-	Domains           []string      `json:"domains,omitempty"`
-	SellDomains       []string      `json:"sellDomains,omitempty"`
-	BountyDomains     []string      `json:"bountyDomains,omitempty"`
-	Packs             []PackRef     `json:"packs,omitempty"`
-	BondOutpoint      string        `json:"bondOutpoint,omitempty"`
-	BondBEEFHex       string        `json:"bondBeefHex,omitempty"`
-	IsHub             bool          `json:"isHub,omitempty"`
-	HubRole           string        `json:"hubRole,omitempty"` // spine | leaf
-	HubPayIdentityKey string        `json:"hubPayIdentityKey,omitempty"`
-	HubTermsURL       string        `json:"hubTermsUrl,omitempty"`
-	HubFees           *HubFeeAdvert `json:"hubFees,omitempty"`
-	Exp               int64         `json:"exp"`
-	Extra             []cbor.Pair   `json:"-"` // preserved non-critical odd CBOR extension keys
-}
-
 // SignedAttestation advertises a signed bilateral reputation attestation (`nektarrep1.*`) on the overlay.
 type SignedAttestation struct {
 	Attestation AttestationAd `json:"attestation"`
@@ -274,9 +235,6 @@ func EncodePayload(p MarketPayload) ([]byte, error) {
 	case KindOffer:
 		kindNum = 2
 		magic = MagicOffer
-	case KindAnnounce:
-		kindNum = 3
-		magic = MagicMarket
 	case KindAttestation:
 		kindNum = 4
 		magic = MagicAttestation
@@ -379,11 +337,6 @@ func DecodePayload(b []byte) (MarketPayload, error) {
 			return MarketPayload{}, record.ErrMagic
 		}
 		kind = KindOffer
-	case 3:
-		if string(matchedMagic) != string(MagicMarket) {
-			return MarketPayload{}, record.ErrMagic
-		}
-		kind = KindAnnounce
 	case 4:
 		if string(matchedMagic) != string(MagicAttestation) && string(matchedMagic) != string(MagicMarket) {
 			return MarketPayload{}, record.ErrMagic

@@ -19,8 +19,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/core"
 )
 
-const defaultBboxSuffix10 = "nektarbbox"
-
 // BboxCarrierParams pins Lightweb's canonical bbox carrier parameters (`[1, "bbox message"]` key `"envelope"`, tag `bb\x02`).
 var BboxCarrierParams = carrier.Params{
 	Derivation: boxrec.EnvelopeDerivation,
@@ -54,18 +52,20 @@ func BboxAAD(office, senderPub, recipientPub, dealID, kind string) []byte {
 }
 
 // NormalizeBboxOffice normalizes a configured office string into Lightweb's strict `<name>_<10letters>`
-// BRC-87 office grammar (`boxrec.CheckOffice`). Already-compliant office identifiers are returned unchanged.
+// BRC-87 office grammar (`boxrec.CheckOffice`). Already-compliant office identifiers are returned unchanged;
+// new offices at creation should call NewBboxOffice.
 func NormalizeBboxOffice(office string) string {
 	s := strings.ToLower(strings.TrimSpace(office))
 	if s != "" && boxrec.CheckOffice(s) == nil && CheckBRC87Topic(boxrec.TopicPrefix+s) == nil {
 		return s
 	}
 	prefix := SanitizeBRC87Label(s, "nektar", boxrec.MaxOfficeName)
-	cand := prefix + "_" + defaultBboxSuffix10
+	sfx := deterministicLetters10("bbox:" + s)
+	cand := prefix + "_" + sfx
 	if boxrec.CheckOffice(cand) == nil {
 		return cand
 	}
-	return "nektar_" + defaultBboxSuffix10
+	return "nektar_" + sfx
 }
 
 // NormalizeBboxBox normalizes a message kind into a valid `boxrec.CheckBox` box name.

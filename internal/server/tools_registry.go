@@ -11,7 +11,6 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/autonomy"
 	"github.com/kryptokrates/nektar/internal/backup"
-	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/hub"
@@ -29,17 +28,16 @@ type ToolSpec struct {
 
 // Toolbox is the single source of truth backing MCP stdio/HTTP, REST /v1/tools/{name}, and A2A.
 type Toolbox struct {
-	mem            *memory.Service
-	mkt            *market.Engine
-	broker         *market.Broker
-	disc           *discovery.Service
-	hubNode        *hub.Node
-	watchdog       *autonomy.Watchdog
-	backupMgr      *backup.Manager
-	bwebReg        *bstack.BwebRegistry
-	xray           *XRayTracker
-	profile        string // "agent" (focused 10-tool default) | "operator" (all 18 tools)
-	httpClient     *http.Client
+	mem             *memory.Service
+	mkt             *market.Engine
+	broker          *market.Broker
+	disc            *discovery.Service
+	hubNode         *hub.Node
+	watchdog        *autonomy.Watchdog
+	backupMgr       *backup.Manager
+	xray            *XRayTracker
+	profile         string // "agent" (focused 10-tool default) | "operator" (all 18 tools)
+	httpClient      *http.Client
 	workflowMu      sync.RWMutex
 	workflowAliveFn func() bool
 }

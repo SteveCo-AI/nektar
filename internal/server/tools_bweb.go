@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -10,7 +11,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/lightwebinc/bweb/siterec"
 
@@ -20,7 +20,9 @@ import (
 	"github.com/kryptokrates/nektar/internal/reasoning"
 )
 
-// PublishSiteInput parameterizes `publishSite` (publishing a Nektar Memory or local static directory onto LightBSV `bweb`).
+const bwebPublishedSitesKVKey = "bweb_published_sites_v2"
+
+// PublishSiteInput parameterizes `publishSite` (publishing a Nektar Memory or local static directory onto LightBSV `bstore` + `bweb`).
 type PublishSiteInput struct {
 	Memory   string   `json:"memory,omitempty"`
 	Shard    string   `json:"shard,omitempty"`
@@ -33,41 +35,93 @@ type PublishSiteInput struct {
 	ErrorDoc string   `json:"error,omitempty"`
 }
 
-// PublishSiteOutput returns the published `bweb` site ID, overlay topic, `bdns` `_bweb` binding TXT, and served path.
+// PublishSiteOutput returns the published `bweb` site ID, overlay topic, `bstore` bucket, and `bdns` `_bweb` binding TXT.
 type PublishSiteOutput struct {
 	OK          bool     `json:"ok"`
 	SiteID      string   `json:"siteId"`
 	Topic       string   `json:"topic"`
 	BdnsTXT     string   `json:"bdnsTxt"`
 	Bucket      string   `json:"bucket"`
+	BucketS3    string   `json:"bucketS3,omitempty"`
 	Hosts       []string `json:"hosts"`
 	Index       string   `json:"index"`
 	ObjectCount int      `json:"objectCount"`
-	ServePath   string   `json:"servePath"`
 	TruthNote   string   `json:"truthNote"`
 }
 
-// BwebRegistry returns the Toolbox's shared LightBSV `bweb` origin & challenge registry.
-func (tb *Toolbox) BwebRegistry() *bstack.BwebRegistry {
-	tb.workflowMu.Lock()
-	defer tb.workflowMu.Unlock()
-	if tb.bwebReg == nil {
-		var objs bstack.ObjectStore
-		var kv bstack.BsecretKVStore
-		if tb.mem != nil {
-			objs = tb.mem.Objects()
-			if tb.mem.DB() != nil {
-				kv = tb.mem.DB()
-			}
-		}
-		tb.bwebReg = bstack.NewBwebRegistry(objs, kv)
+func (tb *Toolbox) bstoreSiteObjects() bstack.ObjectStore {
+	if tb == nil || tb.mem == nil {
+		return nil
 	}
-	return tb.bwebReg
+	return tb.mem.Objects()
 }
 
-// ExecPublishSite stages a Memory Repo's committed tree or a local static directory into `bstore`,
-// builds & signs a `siterec.Site` (`bws\x01`), registers `tm_bweb_<site>` on any embedded Hub,
-// and mounts the site on `/bweb/<siteId>/`.
+func (tb *Toolbox) loadPublishedBwebBundles() []*bstack.BwebSiteBundle {
+	if tb == nil || tb.mem == nil || tb.mem.DB() == nil {
+		return nil
+	}
+	raw, ok, err := tb.mem.DB().GetKV(bwebPublishedSitesKVKey)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var saved []*bstack.BwebSiteBundle
+	if json.Unmarshal([]byte(raw), &saved) != nil {
+		return nil
+	}
+	out := make([]*bstack.BwebSiteBundle, 0, len(saved))
+	for _, b := range saved {
+		if b == nil || b.SiteRecordCBOR == "" {
+			continue
+		}
+		recBytes, dErr := hex.DecodeString(b.SiteRecordCBOR)
+		if dErr != nil {
+			continue
+		}
+		site, sErr := siterec.DecodeSite(recBytes)
+		if sErr != nil {
+			continue
+		}
+		b.Site = site
+		out = append(out, b)
+	}
+	return out
+}
+
+func (tb *Toolbox) findPublishedBwebBundle(siteIDHex string) (*bstack.BwebSiteBundle, bool) {
+	q := strings.ToLower(strings.TrimSpace(siteIDHex))
+	for _, b := range tb.loadPublishedBwebBundles() {
+		if strings.EqualFold(b.SiteIDHex, q) {
+			return b, true
+		}
+	}
+	return nil, false
+}
+
+func (tb *Toolbox) savePublishedBwebBundle(bundle *bstack.BwebSiteBundle) {
+	if tb == nil || tb.mem == nil || tb.mem.DB() == nil || bundle == nil {
+		return
+	}
+	tb.workflowMu.Lock()
+	defer tb.workflowMu.Unlock()
+	existing := tb.loadPublishedBwebBundles()
+	byID := make(map[string]*bstack.BwebSiteBundle, len(existing)+1)
+	for _, b := range existing {
+		byID[strings.ToLower(b.SiteIDHex)] = b
+	}
+	byID[strings.ToLower(bundle.SiteIDHex)] = bundle
+	list := make([]*bstack.BwebSiteBundle, 0, len(byID))
+	for _, b := range byID {
+		list = append(list, b)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].SiteIDHex < list[j].SiteIDHex })
+	if raw, err := json.Marshal(list); err == nil {
+		_ = tb.mem.DB().SetKV(bwebPublishedSitesKVKey, string(raw))
+	}
+}
+
+// ExecPublishSite stages a Memory Repo's committed tree or a local static directory as verified
+// BRC-167 CHIRP closures + `storerec.Entry` (`ste\x01`) in `bstore`, builds & signs `siterec.Site` (`bws\x01`),
+// and registers `tm_bweb_<site>` on any co-hosted LightBSV overlay host.
 func (tb *Toolbox) ExecPublishSite(ctx context.Context, in PublishSiteInput) (*PublishSiteOutput, error) {
 	if tb.mem == nil || tb.mem.Chain() == nil {
 		return nil, errors.New("publishSite: memory/chain runtime unavailable")
@@ -103,8 +157,17 @@ func (tb *Toolbox) ExecPublishSite(ctx context.Context, in PublishSiteInput) (*P
 		return nil, errors.New("publishSite: invalid compressed node identity public key")
 	}
 
-	bundle, err := tb.BwebRegistry().Publish(ctx, tb.mem.Chain().BRC100Wallet(), bstack.BwebPublishInput{
-		Bucket:   in.Bucket,
+	bucket := strings.TrimSpace(in.Bucket)
+	if bucket == "" {
+		if tb.hubNode != nil && tb.hubNode.DefaultBstoreBucket() != "" {
+			bucket = tb.hubNode.DefaultBstoreBucket()
+		} else {
+			bucket = bstack.NewBstoreBucket("bweb")
+		}
+	}
+
+	bundle, err := bstack.StageBwebSiteToBstore(ctx, tb.bstoreSiteObjects(), tb.mem.Chain().BRC100Wallet(), bstack.BwebPublishInput{
+		Bucket:   bucket,
 		OwnerPub: ownerPub,
 		Hosts:    in.Hosts,
 		Index:    in.Index,
@@ -114,6 +177,7 @@ func (tb *Toolbox) ExecPublishSite(ctx context.Context, in PublishSiteInput) (*P
 	if err != nil {
 		return nil, err
 	}
+	tb.savePublishedBwebBundle(bundle)
 
 	if tb.hubNode != nil {
 		if siteID, ok := siterec.ParseSiteID(bundle.SiteIDHex); ok {
@@ -127,10 +191,10 @@ func (tb *Toolbox) ExecPublishSite(ctx context.Context, in PublishSiteInput) (*P
 		Topic:       bundle.Topic,
 		BdnsTXT:     bundle.BdnsTXT,
 		Bucket:      bundle.Bucket,
+		BucketS3:    bundle.BucketS3Name,
 		Hosts:       bundle.Hosts,
 		Index:       bundle.Index,
 		ObjectCount: len(bundle.Objects),
-		ServePath:   "/bweb/" + bundle.SiteIDHex + "/",
 		TruthNote:   reasoning.TruthNote,
 	}, nil
 }
@@ -227,19 +291,4 @@ func collectDirSiteFiles(rootDir string, out map[string][]byte) error {
 		count++
 		return nil
 	})
-}
-
-func (tb *Toolbox) runBwebLoopbackCheck(ctx context.Context, siteHex, targetURL string, samples int) (map[string]any, error) {
-	res, err := tb.BwebRegistry().RunChallenge(ctx, siteHex, targetURL, samples, 2500*time.Millisecond, true)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"ok":       res.Pass(),
-		"pass":     res.Pass(),
-		"samples":  res.Samples,
-		"passed":   res.Passed,
-		"failures": res.Failures,
-		"unread":   res.Unread,
-	}, nil
 }

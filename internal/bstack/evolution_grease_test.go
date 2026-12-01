@@ -27,33 +27,31 @@ func TestNkt1EvolutionRoundTripPreservesOddKeys(t *testing.T) {
 	pubHex := hex.EncodeToString(priv.PubKey().Compressed())
 	exp := time.Now().Add(time.Hour).UnixMilli()
 
-	// AnnounceAd with nested PackRef + HubFeeAdvert + SignedAnnounce envelope all carrying odd extension keys.
-	ann := AnnounceAd{
-		Pub:   pubHex,
-		Net:   "testnet",
-		Hosts: []string{"https://hub.example.com"},
-		Packs: []PackRef{{
-			Shard:    "ops",
-			ChirpURL: "chirp://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-			Extra:    []cbor.Pair{{Key: uint64(101), Val: "pack-ext"}},
-		}},
-		HubFees: &HubFeeAdvert{
-			EgressSatsPer100Events: 10,
-			Extra:                  []cbor.Pair{{Key: uint64(103), Val: uint64(7)}},
-		},
-		Exp:   exp,
-		Extra: []cbor.Pair{{Key: uint64(105), Val: "ann-ext"}},
+	// OfferAd + SignedOffer envelope carrying odd extension keys.
+	off := OfferAd{
+		OfferID:   "off-evol-1",
+		WantID:    "want-evol-1",
+		Pub:       pubHex,
+		BuyerPub:  pubHex,
+		Net:       "testnet",
+		Domains:   []string{"ops"},
+		PriceSats: 25,
+		Shard:     "ops",
+		Leaf:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Revision:  1,
+		Exp:       exp,
+		Extra:     []cbor.Pair{{Key: uint64(115), Val: "off-ext"}},
 	}
-	sig, err := SignArtifact(priv, ann)
+	sig, err := SignArtifact(priv, off)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sa := SignedAnnounce{
-		Announce: ann,
-		Sig:      sig,
-		Extra:    []cbor.Pair{{Key: uint64(107), Val: "env-ext"}},
+	so := SignedOffer{
+		Offer: off,
+		Sig:   sig,
+		Extra: []cbor.Pair{{Key: uint64(107), Val: "env-ext"}},
 	}
-	p, err := NewAnnouncePayload(sa)
+	p, err := NewOfferPayload(so)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,26 +63,20 @@ func TestNkt1EvolutionRoundTripPreservesOddKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decSA, err := DecodeAnnouncePayload(decP.Body)
+	decSO, err := DecodeOfferPayload(decP.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(decSA.Extra) != 1 || decSA.Extra[0].Key.(uint64) != 107 {
-		t.Fatalf("SignedAnnounce extra lost: %+v", decSA.Extra)
+	if len(decSO.Extra) != 1 || decSO.Extra[0].Key.(uint64) != 107 {
+		t.Fatalf("SignedOffer extra lost: %+v", decSO.Extra)
 	}
-	if len(decSA.Announce.Extra) != 1 || decSA.Announce.Extra[0].Key.(uint64) != 105 {
-		t.Fatalf("AnnounceAd extra lost: %+v", decSA.Announce.Extra)
-	}
-	if len(decSA.Announce.Packs) != 1 || len(decSA.Announce.Packs[0].Extra) != 1 || decSA.Announce.Packs[0].Extra[0].Key.(uint64) != 101 {
-		t.Fatalf("PackRef extra lost: %+v", decSA.Announce.Packs)
-	}
-	if decSA.Announce.HubFees == nil || len(decSA.Announce.HubFees.Extra) != 1 || decSA.Announce.HubFees.Extra[0].Key.(uint64) != 103 {
-		t.Fatalf("HubFeeAdvert extra lost: %+v", decSA.Announce.HubFees)
+	if len(decSO.Offer.Extra) != 1 || decSO.Offer.Extra[0].Key.(uint64) != 115 {
+		t.Fatalf("OfferAd extra lost: %+v", decSO.Offer.Extra)
 	}
 
 	// Re-encoding decoded struct (without RawCBOR) MUST reproduce byte-identical canonical CBOR and keep sig valid (DDIA Ch. 4 Fig. 4-7).
-	decSA.RawCBOR = nil
-	reP, err := NewAnnouncePayload(decSA)
+	decSO.RawCBOR = nil
+	reP, err := NewOfferPayload(decSO)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,27 +87,18 @@ func TestNkt1EvolutionRoundTripPreservesOddKeys(t *testing.T) {
 	if !bytes.Equal(wire1, wire2) {
 		t.Fatalf("round-trip wire mismatch: odd extension keys were not preserved identically")
 	}
-	if err := ValidateMarketPayload(reP, "testnet", LaneOf("testnet", DirDomain), time.Now()); err != nil {
-		t.Fatalf("re-encoded AnnounceAd failed signature validation: %v", err)
+	if err := ValidateMarketPayload(reP, "testnet", LaneOf("testnet", "ops"), time.Now()); err != nil {
+		t.Fatalf("re-encoded OfferAd failed signature validation: %v", err)
 	}
 
-	// Unknown EVEN key inside nested PackRef MUST fail closed.
-	badRaw, err := core.EncodeCBOR(cbor.Map{
-		{Key: uint64(1), Val: pubHex},
-		{Key: uint64(2), Val: "testnet"},
-		{Key: uint64(6), Val: core.CBORStringsVal([]string{"https://hub.example.com"})},
-		{Key: uint64(10), Val: []cbor.Value{cbor.Map{
-			{Key: uint64(1), Val: "ops"},
-			{Key: uint64(3), Val: "chirp://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-			{Key: uint64(100), Val: true}, // critical even key
-		}}},
-		{Key: uint64(18), Val: exp},
-	})
-	if err != nil {
-		t.Fatal(err)
+	// Unknown EVEN key inside PackRef MUST fail closed.
+	badPack := cbor.Map{
+		{Key: uint64(1), Val: "ops"},
+		{Key: uint64(3), Val: "chirp://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{Key: uint64(100), Val: true}, // critical even key
 	}
-	if _, err := decodeAnnounceCBOR(badRaw); !errors.Is(err, core.ErrUnknownCriticalKey) {
-		t.Fatalf("expected ErrUnknownCriticalKey for nested PackRef key 100, got %v", err)
+	if _, err := decodePackRefCBOR(badPack); !errors.Is(err, core.ErrUnknownCriticalKey) {
+		t.Fatalf("expected ErrUnknownCriticalKey for PackRef key 100, got %v", err)
 	}
 }
 

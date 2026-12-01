@@ -452,8 +452,6 @@ func populateIndexedRecord(rec *indexedRecord, p MarketPayload) error {
 		return populateWantRecord(rec, p.Body)
 	case KindOffer:
 		return populateOfferRecord(rec, p.Body)
-	case KindAnnounce:
-		return populateAnnounceRecord(rec, p.Body)
 	case KindAttestation:
 		return populateAttestationRecord(rec, p.Body)
 	default:
@@ -515,55 +513,6 @@ func populateOfferRecord(rec *indexedRecord, body []byte) error {
 	return nil
 }
 
-func populateAnnounceRecord(rec *indexedRecord, body []byte) error {
-	sa, err := DecodeAnnouncePayload(body)
-	if err != nil {
-		return err
-	}
-	rec.pub = sa.Announce.Pub
-	rec.domains = append([]string{DirDomain}, sa.Announce.Domains...)
-	for _, pk := range sa.Announce.Packs {
-		indexAnnouncePack(rec, pk)
-	}
-	rec.exp = sa.Announce.Exp
-	return nil
-}
-
-func indexAnnouncePack(rec *indexedRecord, pk PackRef) {
-	if oid := strings.ToLower(strings.TrimSpace(pk.OntologyID)); oid != "" {
-		rec.ontologyIDs = append(rec.ontologyIDs, oid)
-	}
-	if tid := strings.ToLower(strings.TrimSpace(pk.TargetOntologyID)); tid != "" {
-		rec.targetOntologyIDs = append(rec.targetOntologyIDs, tid)
-	}
-	if g := nmu.NormalizeGrade(pk.Grade); g != "" {
-		rec.grades = append(rec.grades, g)
-	}
-	switch {
-	case len(pk.EnabledModes) > 0:
-		for _, m := range pk.EnabledModes {
-			if pm := nmu.NormalizePricingMode(m); nmu.ValidPricingMode(pm) {
-				rec.pricingModes = append(rec.pricingModes, pm)
-			}
-		}
-	case pk.PricingMode != "":
-		rec.pricingModes = append(rec.pricingModes, nmu.EffectivePricingMode(nmu.PricingMode(pk.PricingMode)))
-	default:
-		rec.pricingModes = append(rec.pricingModes, nmu.ModeSpot)
-	}
-	rec.usageRights = append(rec.usageRights, nmu.EffectiveRights(nmu.UsageRights(pk.UsageRights)))
-	if fc := nmu.NormalizeFreshness(pk.FreshnessClass); fc != "" {
-		rec.freshnessClasses = append(rec.freshnessClasses, fc)
-	}
-	rate := pk.SatsPer1kUnits
-	if rate == 0 && pk.PriceSats > 0 {
-		rate = nmu.ComputeSatsPer1kUnits(pk.PriceSats, pk.UnitCount)
-	}
-	if rate > 0 && (rec.minSatsPer1kUnits == 0 || rate < rec.minSatsPer1kUnits) {
-		rec.minSatsPer1kUnits = rate
-	}
-}
-
 func populateAttestationRecord(rec *indexedRecord, body []byte) error {
 	sat, err := DecodeAttestationPayload(body)
 	if err != nil {
@@ -571,7 +520,11 @@ func populateAttestationRecord(rec *indexedRecord, body []byte) error {
 	}
 	rec.pub = sat.Attestation.Pub
 	rec.subjectPub = sat.Attestation.SubjectPub
-	rec.domains = append([]string{DirDomain}, sat.Attestation.Domains...)
+	if len(sat.Attestation.Domains) > 0 {
+		rec.domains = append([]string(nil), sat.Attestation.Domains...)
+	} else {
+		rec.domains = []string{"general"}
+	}
 	if oid := strings.ToLower(strings.TrimSpace(sat.Attestation.OntologyID)); oid != "" {
 		rec.ontologyIDs = []string{oid}
 	}
@@ -836,20 +789,6 @@ func sortMatchedRecords(matched []indexedRecord, q MarketQuery) {
 			}
 			return matched[i].outpoint.String() < matched[j].outpoint.String()
 		})
-		return
-	}
-	if q.Kind == KindAnnounce {
-		// Deterministic ordering across sibling Hubs prevents non-deterministic map-iteration truncation
-		// from causing false multi-host WithholdingWarning quarantines when >Limit peers exist.
-		sort.Slice(matched, func(i, j int) bool {
-			if matched[i].pub != matched[j].pub {
-				return matched[i].pub < matched[j].pub
-			}
-			if matched[i].exp != matched[j].exp {
-				return matched[i].exp > matched[j].exp
-			}
-			return matched[i].outpoint.String() < matched[j].outpoint.String()
-		})
 	}
 }
 
@@ -918,7 +857,7 @@ func (s *MarketLookupService) lookupInternal(ctx context.Context, question *look
 		q.Limit = 2000
 	}
 	filter := compileMarketFilter(q, time.Now().UnixMilli())
-	needSort := q.SinceSeq > 0 || q.Kind == KindAnnounce
+	needSort := q.SinceSeq > 0
 
 	s.mu.RLock()
 	matched := s.collectMatchedLocked(&filter, needSort, q.Limit)

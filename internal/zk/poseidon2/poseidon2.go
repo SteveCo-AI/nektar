@@ -42,9 +42,8 @@ var (
 	DomZKCred      = HashTagToFr("nektar:zk:cred:v1")
 	DomZKRule      = HashTagToFr("nektar:zk:rule:v1")
 	DomZKDeriv     = HashTagToFr("nektar:zk:deriv:v1")
-	DomZKQuery     = HashTagToFr("nektar:zk:query:v1")
-	DomZKVerdict   = HashTagToFr("nektar:zk:verdict:v1")
-	DomZKTLSOrigin = HashTagToFr("nektar:zk:zktls-origin:v1")
+	DomZKQuery   = HashTagToFr("nektar:zk:query:v1")
+	DomZKVerdict = HashTagToFr("nektar:zk:verdict:v1")
 
 	hostPermOnce sync.Once
 	hostPerm     *p2.Permutation

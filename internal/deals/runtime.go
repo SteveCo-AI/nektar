@@ -144,6 +144,16 @@ func NewRuntime(dataDir string) (*Runtime, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("deals: migrate workflows.sqlite: %w", err)
 	}
+	if !inMem {
+		// Single-node SQLite invariant: Nektar holds an exclusive DataDir lock, so any `worker` /
+		// `sticky_until` / `locked_until` leases surviving on disk belong to a dead prior process
+		// (or a live NKTBAK02 backup snapshot). Release them immediately so crash/restore recovery
+		// resumes in-flight sagas in milliseconds instead of waiting out 5s–60s lease timeouts.
+		_, _ = sqlDB.ExecContext(context.Background(), `
+			UPDATE instances SET worker = NULL, sticky_until = NULL, locked_until = NULL WHERE completed_at IS NULL;
+			UPDATE activities SET worker = NULL, locked_until = NULL;
+		`)
+	}
 
 	opts := worker.DefaultOptions
 	opts.WorkflowPollingInterval = 2 * time.Millisecond

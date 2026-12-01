@@ -39,8 +39,6 @@ const (
 	CircuitMembershipClearance = "membership_clearance_v1"
 	CircuitPrivateDerivation   = "private_derivation_v1"
 	CircuitOnChainVerdict      = "onchain_verdict_v1"
-	CircuitZKTLSOrigin         = "zktls_origin_v1"
-	CircuitZKTLSAES128Origin   = "zktls_aes128_origin_v1"
 )
 
 var (
@@ -130,10 +128,9 @@ type EngineConfig struct {
 	Network             string
 	MaxConcurrentProves int
 	SRS                 SRSConfig
-	Groth16PKPath       string   // optional ceremony-finalized PK for OnChainVerdictCircuit
-	Groth16VKPath       string   // optional ceremony-finalized VK for OnChainVerdictCircuit
-	Groth16IsProduction bool     // true iff Groth16 keys came from verified >=3-contributor MPC ceremony
-	TrustedHubPubs      []string // optional allowlist of trusted LightBSV Hub zkTLS witness pubkeys (mandatory on mainnet)
+	Groth16PKPath       string // optional ceremony-finalized PK for OnChainVerdictCircuit
+	Groth16VKPath       string // optional ceremony-finalized VK for OnChainVerdictCircuit
+	Groth16IsProduction bool   // true iff Groth16 keys came from verified >=3-contributor MPC ceremony
 }
 
 // Status summarizes live ZK engine readiness for `nektar zk status`, `nektar doctor`, and `nektar check-mainnet`.
@@ -243,10 +240,6 @@ func newCircuitInstance(circuitID string) (frontend.Circuit, error) {
 		return &circuits.PrivateDerivationCircuit{}, nil
 	case CircuitOnChainVerdict:
 		return &circuits.OnChainVerdictCircuit{}, nil
-	case CircuitZKTLSOrigin:
-		return &circuits.ZKTLSOriginCircuit{}, nil
-	case CircuitZKTLSAES128Origin:
-		return &circuits.ZKTLSAES128OriginCircuit{}, nil
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnknownCircuit, circuitID)
 	}

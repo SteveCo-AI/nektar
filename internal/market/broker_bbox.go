@@ -216,9 +216,6 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	if len(toSeal) > 10<<10 && b.mem != nil && b.mem.Objects() != nil {
 		if chirpURL, _, hashes, cErr := bstack.StoreChirpWithHashes(b.mem.Objects(), toSeal); cErr == nil && chirpURL != "" {
 			b.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
-			if len(in.Hosts) > 0 && b.PublicURL() == "" {
-				_ = b.disc.StageChirpClosureToHost(ctx, in.Hosts[0], hashes)
-			}
 			if wrapped, mErr := json.Marshal(bboxChirpEnvelope{EnvelopeChirpURL: chirpURL}); mErr == nil {
 				toSeal = wrapped
 			}

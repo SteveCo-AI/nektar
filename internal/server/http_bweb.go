@@ -1,45 +1,42 @@
 package server
 
 import (
-	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
-	"io/fs"
+	"net"
 	"net/http"
-	"os"
+	"net/netip"
 	"strconv"
 	"strings"
-
-	"github.com/lightwebinc/bweb/siterec"
+	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 )
 
-func uiBwebSiteEnv() string {
-	return os.Getenv("NEKTAR_UI_BWEB_SITE")
-}
-
 func (a *App) registerBwebAndVerifyPortalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /verify", a.handleFragmentVerifyPortal)
 	mux.HandleFunc("HEAD /verify", a.handleFragmentVerifyPortal)
-	mux.HandleFunc("GET /bweb/{site}/{path...}", a.handleBwebServe)
-	mux.HandleFunc("HEAD /bweb/{site}/{path...}", a.handleBwebServe)
 	mux.Handle("POST /v1/bweb/publish", a.withOperatorAuth(http.HandlerFunc(a.handleBwebPublish)))
-	mux.Handle("GET /v1/bweb/sites", a.withAuth(http.HandlerFunc(a.handleBwebListSites)))
-	mux.HandleFunc("GET /v1/bweb/advertised", a.handleBwebAdvertised)
-	mux.Handle("GET /v1/bweb/check", a.withAuth(http.HandlerFunc(a.handleBwebCheck)))
-	mux.Handle("POST /v1/bweb/block", a.withOperatorAuth(http.HandlerFunc(a.handleBwebBlock451)))
-	mux.Handle("DELETE /v1/bweb/block/{site}", a.withOperatorAuth(http.HandlerFunc(a.handleBwebUnblock451)))
+	mux.HandleFunc("/v1/check", a.handleBwebLoopbackCheck)
+	mux.HandleFunc("/v1/advertised", a.handleBwebLoopbackAdvertised)
 }
 
-func (a *App) handleBwebServe(w http.ResponseWriter, r *http.Request) {
-	site := strings.TrimSpace(r.PathValue("site"))
-	reqPath := r.PathValue("path")
-	if reqPath == "" && strings.HasSuffix(r.URL.Path, "/") {
-		reqPath = "/"
+func (a *App) serveHostBwebIfMatched(w http.ResponseWriter, r *http.Request) bool {
+	if a == nil || a.toolbox == nil {
+		return false
 	}
-	a.toolbox.BwebRegistry().ServeSiteHTTP(w, r, site, reqPath)
+	bundles := a.toolbox.loadPublishedBwebBundles()
+	if len(bundles) == 0 && r.URL.Path != "/.well-known/bweb/health" {
+		return false
+	}
+	ref := &bstack.BwebStoreReference{
+		Objects: a.toolbox.bstoreSiteObjects(),
+		Bundles: bundles,
+	}
+	return bstack.ServeBwebHostHTTP(w, r, ref, bundles, nil)
 }
 
 func (a *App) handleBwebPublish(w http.ResponseWriter, r *http.Request) {
@@ -56,60 +53,185 @@ func (a *App) handleBwebPublish(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (a *App) handleBwebListSites(w http.ResponseWriter, _ *http.Request) {
-	sites := a.toolbox.BwebRegistry().ListSites()
+func isLoopbackRemote(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+func isLoopbackOrAuthorized(a *App, r *http.Request) bool {
+	if isLoopbackRemote(r.RemoteAddr) {
+		return true
+	}
+	if a != nil && (a.cfg.APIToken != "" || a.cfg.OperatorToken != "") {
+		return a.tokenMatches(a.extractToken(r), false)
+	}
+	return false
+}
+
+func isValidLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalAddrString(ip netip.Addr) string {
+	ip = ip.Unmap()
+	return ip.String()
+}
+
+type bwebCheckVerdict struct {
+	Address  string `json:"address"`
+	Port     int    `json:"port"`
+	URL      string `json:"url"`
+	Pass     bool   `json:"pass"`
+	Unjudged bool   `json:"unjudged"`
+	Checked  string `json:"checked"`
+	Samples  int    `json:"samples"`
+	Passed   int    `json:"passed"`
+	Reason   string `json:"reason"`
+}
+
+// handleBwebLoopbackCheck implements LightBSV `bweb check`'s loopback contract (`bweb/docs/check.md`):
+// `GET /v1/check?site=<64 hex>&addr=<ip>&addr=<ip>...&port=<n>[&fresh=1]`.
+func (a *App) handleBwebLoopbackCheck(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method must be GET"})
+		return
+	}
+	if !isLoopbackOrAuthorized(a, r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "loopback or bearer token required"})
+		return
+	}
+	q := r.URL.Query()
+	siteHex := q.Get("site")
+	if !isValidLowerHex64(siteHex) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "site must be 64 lower-case hex digits"})
+		return
+	}
+	if fresh := q.Get("fresh"); fresh != "" && fresh != "1" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "fresh must be 1 when set"})
+		return
+	}
+	port, pErr := strconv.Atoi(q.Get("port"))
+	if pErr != nil || port < 1 || port > 65535 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "port must be 1 to 65535"})
+		return
+	}
+	rawAddrs := q["addr"]
+	if len(rawAddrs) == 0 || len(rawAddrs) > 16 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "1 to 16 addr parameters required"})
+		return
+	}
+	var addrs []string
+	seenAddr := make(map[string]bool, len(rawAddrs))
+	for _, raw := range rawAddrs {
+		ip, err := netip.ParseAddr(raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid ip addr %q", raw)})
+			return
+		}
+		canon := canonicalAddrString(ip)
+		if !seenAddr[canon] {
+			seenAddr[canon] = true
+			addrs = append(addrs, canon)
+		}
+	}
+
+	bundle, ok := a.toolbox.findPublishedBwebBundle(siteHex)
+	if !ok || bundle == nil || bundle.Site == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "site token not found"})
+		return
+	}
+	ref := &bstack.BwebStoreReference{
+		Objects: a.toolbox.bstoreSiteObjects(),
+		Bundles: []*bstack.BwebSiteBundle{bundle},
+	}
+
+	servers := make([]bwebCheckVerdict, 0, len(addrs))
+	for _, addr := range addrs {
+		hostPort := fmt.Sprintf("%s:%d", addr, port)
+		if strings.Contains(addr, ":") {
+			hostPort = fmt.Sprintf("[%s]:%d", addr, port)
+		}
+		targetURL := "http://" + hostPort
+		checkedAt := time.Now().UTC().Format(time.RFC3339)
+		chRes, err := bstack.RunBwebChallenge(r.Context(), ref, bundle.Site, targetURL, 3, 2*time.Second, true)
+		if err != nil {
+			servers = append(servers, bwebCheckVerdict{
+				Address:  addr,
+				Port:     port,
+				URL:      targetURL,
+				Pass:     false,
+				Unjudged: true,
+				Checked:  checkedAt,
+				Reason:   err.Error(),
+			})
+			continue
+		}
+		reason := ""
+		if len(chRes.Failures) > 0 {
+			reason = fmt.Sprint(chRes.Failures[0])
+		}
+		servers = append(servers, bwebCheckVerdict{
+			Address:  addr,
+			Port:     port,
+			URL:      targetURL,
+			Pass:     chRes.Pass(),
+			Unjudged: false,
+			Checked:  checkedAt,
+			Samples:  chRes.Samples,
+			Passed:   chRes.Passed,
+			Reason:   reason,
+		})
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"sites": sites,
-		"count": len(sites),
+		"site":    siteHex,
+		"servers": servers,
 	})
 }
 
-// handleBwebAdvertised serves the `bdns render` compatible list of locally served `bweb` site IDs.
-func (a *App) handleBwebAdvertised(w http.ResponseWriter, _ *http.Request) {
-	bundles := a.toolbox.BwebRegistry().ListSites()
-	ids := make([]string, 0, len(bundles))
-	for _, b := range bundles {
-		if b.Public {
-			ids = append(ids, b.SiteIDHex)
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"sites": ids})
-}
-
-// handleBwebCheck executes `bweb/challenge` against a target server URL (`?site=<hex>&url=<http-url>&samples=4`).
-func (a *App) handleBwebCheck(w http.ResponseWriter, r *http.Request) {
-	site := strings.TrimSpace(r.URL.Query().Get("site"))
-	target := strings.TrimSpace(r.URL.Query().Get("url"))
-	samples, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("samples")))
-	if site == "" || target == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "site and url query parameters are required"})
+// handleBwebLoopbackAdvertised implements LightBSV `bweb check`'s advertised-server endpoint (`bweb/docs/check.md`):
+// `GET /v1/advertised?site=<64 hex>[&fresh=1]`.
+func (a *App) handleBwebLoopbackAdvertised(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method must be GET"})
 		return
 	}
-	res, err := a.toolbox.runBwebLoopbackCheck(r.Context(), site, target, samples)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if !isLoopbackOrAuthorized(a, r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "loopback or bearer token required"})
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (a *App) handleBwebBlock451(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Site   string `json:"site"`
-		Reason string `json:"reason"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil || strings.TrimSpace(body.Site) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "site is required"})
+	q := r.URL.Query()
+	siteHex := q.Get("site")
+	if !isValidLowerHex64(siteHex) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "site must be 64 lower-case hex digits"})
 		return
 	}
-	a.toolbox.BwebRegistry().BlockSite451(body.Site, body.Reason)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "site": strings.ToLower(strings.TrimSpace(body.Site)), "status": 451})
-}
-
-func (a *App) handleBwebUnblock451(w http.ResponseWriter, r *http.Request) {
-	site := strings.TrimSpace(r.PathValue("site"))
-	a.toolbox.BwebRegistry().UnblockSite451(site)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "site": strings.ToLower(site)})
+	if fresh := q.Get("fresh"); fresh != "" && fresh != "1" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "fresh must be 1 when set"})
+		return
+	}
+	if _, ok := a.toolbox.findPublishedBwebBundle(siteHex); !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "site token not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"site":    siteHex,
+		"servers": []bwebCheckVerdict{},
+	})
 }
 
 const fragmentVerifyPortalHTML = `<!doctype html><html><head><meta charset="utf-8"><title>Nektar Universal Receipt Verifier (#nektarr1.*)</title>
@@ -124,7 +246,7 @@ code,pre{color:#f7991b;word-break:break-all}
 pre{background:#120e0c;border:1px solid #3a2f28;border-radius:8px;padding:.75rem;overflow-x:auto}
 </style></head><body>
 <h1>Nektar Zero-Leakage Receipt Verifier</h1>
-<p><small>Fragment-preserving LightBSV <code>bweb</code> portal: your <code>#nektarr1.*</code> receipt stays in browser memory and is never sent in URL paths or Referer headers.</small></p>
+<p><small>Fragment-preserving portal: your <code>#nektarr1.*</code> receipt stays in browser memory and is never sent in URL paths or Referer headers.</small></p>
 <div class="card">
   <input id="tok" placeholder="Paste nektarr1.<token> or open /verify#nektarr1.<token>" />
   <button id="btn">Verify Receipt</button>
@@ -177,67 +299,23 @@ pre{background:#120e0c;border:1px solid #3a2f28;border-radius:8px;padding:.75rem
 })();
 </script></body></html>`
 
-func (a *App) buildEmbeddedUIBwebRegistry() (*bstack.BwebRegistry, string) {
-	uiSub, err := fs.Sub(uiDistFS, "ui_dist")
-	if err != nil {
-		return nil, ""
-	}
-	files := make(map[string][]byte, 32)
-	_ = fs.WalkDir(uiSub, ".", func(p string, d fs.DirEntry, wErr error) error {
-		if wErr != nil || d == nil || d.IsDir() {
-			return nil
-		}
-		cleanKey := strings.TrimPrefix(p, "/")
-		if !siterec.ValidKey(cleanKey) {
-			return nil
-		}
-		if raw, rErr := fs.ReadFile(uiSub, p); rErr == nil {
-			files[cleanKey] = raw
-		}
-		return nil
-	})
-	files["verify/index.html"] = []byte(fragmentVerifyPortalHTML)
+var fragmentVerifyPortalETag = func() string {
+	sum := sha256.Sum256([]byte(fragmentVerifyPortalHTML))
+	return `"` + hex.EncodeToString(sum[:]) + `"`
+}()
 
-	var ownerPub []byte
-	if a.mem != nil && a.mem.Chain() != nil {
-		ownerPub, _ = hex.DecodeString(a.mem.Chain().IdentityPubHex())
-	}
-	if len(ownerPub) != 33 {
-		ownerPub = append([]byte{0x02}, make([]byte, 32)...)
-		ownerPub[32] = 0x01
-	}
-
-	reg := bstack.NewBwebRegistry(nil, nil)
-	bundle, err := reg.Publish(context.Background(), nil, bstack.BwebPublishInput{
-		Bucket:   bstack.NormalizeBstoreBucket("nektarui"),
-		OwnerPub: ownerPub,
-		Seq:      0,
-		Hosts:    []string{"ui.nektar.local"},
-		Index:    "index.html",
-		Headers: []siterec.Rule{{
-			Prefix: "/verify",
-			Set:    []siterec.Header{{Name: "Referrer-Policy", Value: "no-referrer"}},
-		}},
-		Files: files,
-	})
-	if err != nil || bundle == nil {
-		return nil, ""
-	}
-	a.uiBwebReg = reg
-	a.uiBwebSiteID = bundle.SiteIDHex
-	return reg, bundle.SiteIDHex
-}
-
-// handleFragmentVerifyPortal serves the fragment-preserving (`#nektarr1.<token>`) receipt verifier
-// directly through the LightBSV `bweb` origin registry (`Bweb-Site`, `Bweb-Root`, `ETag: "<sha256>"`).
+// handleFragmentVerifyPortal serves the fragment-preserving (`#nektarr1.<token>`) receipt verifier directly.
 func (a *App) handleFragmentVerifyPortal(w http.ResponseWriter, r *http.Request) {
 	a.verifyViews.Add(1)
-	if a.uiBwebReg != nil && a.uiBwebSiteID != "" {
-		a.uiBwebReg.ServeSiteHTTP(w, r, a.uiBwebSiteID, "/verify/")
-		return
-	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("ETag", fragmentVerifyPortalETag)
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == fragmentVerifyPortalETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, fragmentVerifyPortalHTML)
+	if r.Method != http.MethodHead {
+		_, _ = io.WriteString(w, fragmentVerifyPortalHTML)
+	}
 }

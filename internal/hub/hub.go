@@ -420,6 +420,9 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 	if err != nil {
 		return fmt.Errorf("hub: nektar module config: %w", err)
 	}
+	if len(cfg.DynamicTopics) > 0 {
+		nmCfg.DynamicTopics = append(nmCfg.DynamicTopics, cfg.DynamicTopics...)
+	}
 	nmMounted, err := nektarmod.Mount(n.host, nmCfg, nil, nil, n.tracker, nil)
 	if err != nil {
 		return fmt.Errorf("hub: mount nektar module: %w", err)

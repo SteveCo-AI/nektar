@@ -43,6 +43,7 @@ type Config struct {
 	DBPath          string // optional legacy alias: filepath.Dir(DBPath) is used when DataDir is empty and DBPath != ":memory:"
 	Lanes           []string
 	Halls           []string
+	DynamicTopics   []string
 	EnableFinger    bool
 	EnableBbox      bool
 	EnableBlogs     bool

@@ -442,42 +442,15 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 
 	mockARC := newFastMockBroadcaster()
 
-	// 4 sharded overlay replicas splitting the 16 BRC-87 [a..p] lanes cleanly: a-d, e-h, i-l, m-p.
+	// Pick 16 domains (1 per BRC-87 letter a..p) and mount them across 4 equal LightBSV replicas.
 	laneGroups := [][]string{
 		{"a", "b", "c", "d"},
 		{"e", "f", "g", "h"},
 		{"i", "j", "k", "l"},
 		{"m", "n", "o", "p"},
 	}
-	hubs := make([]*hub.Node, 4)
-	hubURLs := make([]string, 4)
-	hubTopicMap := make(map[string][]string, 4)
-	for i, lanes := range laneGroups {
-		hNode, err := hub.NewNode(hub.Config{
-			Network: "memory",
-			DBPath:  ":memory:",
-			Lanes:   lanes,
-		})
-		if err != nil {
-			if errors.Is(err, hub.ErrHubRequiresUnix) {
-				t.Skip(err)
-			}
-			t.Fatalf("hub[%d] NewNode: %v", i, err)
-		}
-		t.Cleanup(func() { _ = hNode.Close() })
-		ts := httptest.NewServer(hNode.Handler())
-		t.Cleanup(ts.Close)
-		hubs[i] = hNode
-		hubURLs[i] = ts.URL
-		topics := make([]string, 0, len(lanes))
-		for _, nib := range lanes {
-			topics = append(topics, "tm_nektar_reg_"+nib)
-		}
-		hubTopicMap[ts.URL] = topics
-	}
-
-	// Pick 16 domains (1 per BRC-87 letter a..p, 4 domains per Hub) so ALL 16 parallel Hub lanes run concurrently!
 	domains := make([]string, 0, 16)
+	dynTopics := []string{bstack.DomainTopic("memory", "cluster_finance_markets")}
 	for g, lanes := range laneGroups {
 		for _, wantNib := range lanes {
 			found := ""
@@ -492,7 +465,37 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 				t.Fatalf("failed to find domain for lane %s", wantNib)
 			}
 			domains = append(domains, found)
+			dynTopics = append(dynTopics, bstack.DomainTopic("memory", found))
 		}
+	}
+
+	allNibbleTopics := make([]string, 0, 16+len(dynTopics))
+	for _, ch := range "abcdefghijklmnop" {
+		allNibbleTopics = append(allNibbleTopics, "tm_nektar_reg_"+string(ch))
+	}
+	allNibbleTopics = append(allNibbleTopics, dynTopics...)
+
+	hubs := make([]*hub.Node, 4)
+	hubURLs := make([]string, 4)
+	hubTopicMap := make(map[string][]string, 4)
+	for i := range 4 {
+		hNode, err := hub.NewNode(hub.Config{
+			Network:       "memory",
+			DBPath:        ":memory:",
+			DynamicTopics: dynTopics,
+		})
+		if err != nil {
+			if errors.Is(err, hub.ErrHubRequiresUnix) {
+				t.Skip(err)
+			}
+			t.Fatalf("hub[%d] NewNode: %v", i, err)
+		}
+		t.Cleanup(func() { _ = hNode.Close() })
+		ts := httptest.NewServer(hNode.Handler())
+		t.Cleanup(ts.Close)
+		hubs[i] = hNode
+		hubURLs[i] = ts.URL
+		hubTopicMap[ts.URL] = append([]string(nil), allNibbleTopics...)
 	}
 
 	sellers := make([]*fastScaleNode, numSellers)

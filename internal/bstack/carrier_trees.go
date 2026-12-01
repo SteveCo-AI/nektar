@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -227,7 +228,9 @@ func (p *CarrierPostage) persistLocked() {
 		cp := *p.state.cur
 		snap.Current = &cp
 	}
-	_ = p.cfg.SaveState(snap)
+	if err := p.cfg.SaveState(snap); err != nil {
+		log.Printf("bstack: persist carrier trees: %v", err)
+	}
 }
 
 // SpendSlot allocates one 1-sat funding output from the active funding.Tree (minting or switching
@@ -302,7 +305,9 @@ func (p *CarrierPostage) SpendSlot(ctx context.Context, protoWallet sdkwallet.In
 		snap.Current = &cp
 	}
 	if p.cfg.SaveState != nil {
-		_ = p.cfg.SaveState(snap)
+		if err := p.cfg.SaveState(snap); err != nil {
+			log.Printf("bstack: persist carrier trees: %v", err)
+		}
 	}
 	return treeTx, vout, nil
 }

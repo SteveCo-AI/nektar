@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"path"
 	"sort"
 	"strings"
@@ -226,7 +227,9 @@ func (p *BstoreBucketPublisher) now() time.Time {
 
 func (p *BstoreBucketPublisher) save(st *BstoreBucketChainState) {
 	if p != nil && p.SaveState != nil && st != nil {
-		_ = p.SaveState(st)
+		if err := p.SaveState(st); err != nil {
+			log.Printf("bstack: save bstore bucket state: %v", err)
+		}
 	}
 }
 

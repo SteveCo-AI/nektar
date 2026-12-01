@@ -148,8 +148,8 @@ jobs:
             check_port_health() {
               local port="$1"
               for i in $(seq 1 30); do
-                if curl -sf -m 5 "http://127.0.0.1:${port}/v1/health" >/dev/null && \
-                   curl -sf -m 5 "http://127.0.0.1:${port}/hub/manifest.json" >/dev/null; then
+                if curl -sf -m 5 "http://127.0.0.1:${port}/healthz" >/dev/null && \
+                   curl -sf -m 5 "http://127.0.0.1:${port}/manifest.json" >/dev/null; then
                   return 0
                 fi
                 sleep 2

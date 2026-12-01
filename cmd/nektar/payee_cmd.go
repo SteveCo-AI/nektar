@@ -223,7 +223,9 @@ func runPayeeSettle(ctx context.Context, dataDir, netName, app string, paths []s
 				fmt.Fprintf(os.Stderr, "payment %s (%d sat, %s): NOT SETTLED: %s\n", pay.Txid, pay.Satoshis, payee.Field(pay.Class), payee.Field(iErr.Error()))
 				return
 			}
-			_ = rec.RecordSettled(pay.Txid)
+			if rErr := rec.RecordSettled(pay.Txid); rErr != nil {
+				fmt.Fprintf(os.Stderr, "payment %s: failed to record settled ledger entry: %s\n", pay.Txid, payee.Field(rErr.Error()))
+			}
 			rep.Settled++
 			rep.Sats += pay.Satoshis
 			fmt.Fprintf(os.Stdout, "settled %s: %d sat for %s\n", pay.Txid, pay.Satoshis, payee.Field(pay.Class))

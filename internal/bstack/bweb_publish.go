@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -92,7 +93,9 @@ func (p *BwebSitePublisher) now() time.Time {
 
 func (p *BwebSitePublisher) save(st *BwebSiteChainState) {
 	if p != nil && p.SaveState != nil && st != nil {
-		_ = p.SaveState(st)
+		if err := p.SaveState(st); err != nil {
+			log.Printf("bstack: save bweb site state: %v", err)
+		}
 	}
 }
 

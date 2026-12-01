@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
@@ -187,9 +188,11 @@ func (s *Service) buildAuditFragmentEvidence(ctx context.Context, ref reasoning.
 // anchoring __receipts__, __policies__, and __ontology__ first when autoAnchorLaw is true).
 func (s *Service) ExportAuditBundle(ctx context.Context, tokenOrHash string, genesisIssuerPub string, autoAnchorLaw bool) (*AuditBundle, error) {
 	if autoAnchorLaw {
-		_, _ = s.AnchorShard(ctx, PoliciesShard)
-		_, _ = s.AnchorShard(ctx, OntologyShard)
-		_, _ = s.AnchorShard(ctx, ReceiptsShard)
+		for _, lawShard := range []string{PoliciesShard, OntologyShard, ReceiptsShard} {
+			if _, aErr := s.AnchorShard(ctx, lawShard); aErr != nil {
+				log.Printf("memory: auto-anchor %s for AuditBundle: %v", lawShard, aErr)
+			}
+		}
 	}
 	rec, rcp, prelim := s.loadAndCheckReceiptEnvelope(tokenOrHash)
 	if rec == nil || rcp == nil {

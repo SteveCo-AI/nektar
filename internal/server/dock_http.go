@@ -117,7 +117,9 @@ func (a *App) handleDockProbe(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.mem.EnsureWelcome(ctx); err != nil {
 		log.Printf("server: dock probe ensure welcome: %v", err)
 	}
-	_, _ = a.mem.AnchorShard(ctx, "welcome")
+	if _, err := a.mem.AnchorShard(ctx, "welcome"); err != nil {
+		log.Printf("server: dock probe anchor welcome: %v", err)
+	}
 	cc := CallerContextFor(ctx, policy.Principal{})
 	recallIn := memory.RecallInput{Limit: 8}
 	if cc.FromHTTP {

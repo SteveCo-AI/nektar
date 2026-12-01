@@ -169,14 +169,18 @@ func (e *Engine) executeSweepChunk(ctx context.Context, sess *sweepSession, batc
 	tx, finalOuts, feeSats, err := e.buildExactSingleOutputSweep(rawIns, destLock, "", KeyKindCustom, fees)
 	if err != nil {
 		if pendingID > 0 {
-			_ = e.DeletePendingBRC29(ctx, pendingID)
+			if delErr := e.DeletePendingBRC29(ctx, pendingID); delErr != nil {
+				e.logf("wallet: delete pending BRC29 %d: %v", pendingID, delErr)
+			}
 		}
 		rollback()
 		return err
 	}
 	if err := chronicleVerifyAllInputs(tx); err != nil {
 		if pendingID > 0 {
-			_ = e.DeletePendingBRC29(ctx, pendingID)
+			if delErr := e.DeletePendingBRC29(ctx, pendingID); delErr != nil {
+				e.logf("wallet: delete pending BRC29 %d: %v", pendingID, delErr)
+			}
 		}
 		rollback()
 		return err
@@ -187,7 +191,9 @@ func (e *Engine) executeSweepChunk(ctx context.Context, sess *sweepSession, batc
 	beef, bErr := SafeAtomicBEEF(tx)
 	if bErr != nil {
 		if pendingID > 0 {
-			_ = e.DeletePendingBRC29(ctx, pendingID)
+			if delErr := e.DeletePendingBRC29(ctx, pendingID); delErr != nil {
+				e.logf("wallet: delete pending BRC29 %d: %v", pendingID, delErr)
+			}
 		}
 		rollback()
 		return bErr
@@ -201,7 +207,9 @@ func (e *Engine) executeSweepChunk(ctx context.Context, sess *sweepSession, batc
 	if sendErr != nil {
 		if errors.Is(sendErr, ErrSpendRejected) {
 			if pendingID > 0 {
-				_ = e.DeletePendingBRC29(ctx, pendingID)
+				if delErr := e.DeletePendingBRC29(ctx, pendingID); delErr != nil {
+					e.logf("wallet: delete pending BRC29 %d: %v", pendingID, delErr)
+				}
 			}
 			rollback()
 			return sendErr

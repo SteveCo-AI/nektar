@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -408,7 +409,9 @@ func (s *Service) autoAnchorCitedShards(ctx context.Context, claims []reasoning.
 			}
 			seen[sh] = true
 			if unanc, err := s.db.ListUnanchored(sh); err == nil && len(unanc) > 0 {
-				_, _ = s.AnchorShard(ctx, sh)
+				if _, aErr := s.AnchorShard(ctx, sh); aErr != nil {
+					log.Printf("memory: auto-anchor cited shard %s: %v", sh, aErr)
+				}
 			}
 		}
 	}

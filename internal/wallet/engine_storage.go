@@ -588,7 +588,9 @@ func (e *Engine) SendNoSendTx(ctx context.Context, txid string) error {
 			_ = e.AbortNoSendByTxID(ctx, txid)
 			return bErr
 		}
-		_ = e.MarkSubmissionUnknown(ctx, txid)
+		if mErr := e.MarkSubmissionUnknown(ctx, txid); mErr != nil {
+			e.logf("wallet: mark submission unknown %s: %v", txid, mErr)
+		}
 		return bErr
 	}
 	newSt := StatusUnproven

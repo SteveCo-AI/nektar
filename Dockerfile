@@ -16,6 +16,7 @@ COPY go.mod go.sum embed_adapters.go ./
 RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
+COPY module/ ./module/
 COPY integrations/hermes ./integrations/hermes
 COPY integrations/openclaw ./integrations/openclaw
 COPY skills/nektar-memory ./skills/nektar-memory

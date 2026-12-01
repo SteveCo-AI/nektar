@@ -220,7 +220,9 @@ func (e *Engine) dispatchAsyncBroadcast(txid string, tx *transaction.Transaction
 			}
 			if err := e.cfg.Broadcaster.Broadcast(bCtx, tx); err != nil && !IsAlreadyKnownBroadcastError(err) {
 				e.logf("wallet: async broadcast %s failed: %v", txid, err)
-				_ = e.MarkSubmissionUnknown(bCtx, txid)
+				if mErr := e.MarkSubmissionUnknown(bCtx, txid); mErr != nil {
+					e.logf("wallet: mark submission unknown %s: %v", txid, mErr)
+				}
 			}
 		}()
 	default:
@@ -228,7 +230,9 @@ func (e *Engine) dispatchAsyncBroadcast(txid string, tx *transaction.Transaction
 		bCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		if err := e.cfg.Broadcaster.Broadcast(bCtx, tx); err != nil && !IsAlreadyKnownBroadcastError(err) {
-			_ = e.MarkSubmissionUnknown(bCtx, txid)
+			if mErr := e.MarkSubmissionUnknown(bCtx, txid); mErr != nil {
+				e.logf("wallet: mark submission unknown %s: %v", txid, mErr)
+			}
 		}
 	}
 }

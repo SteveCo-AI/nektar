@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"strconv"
 	"time"
 
@@ -420,7 +421,9 @@ func (s *Service) ForgetAuthorized(ctx context.Context, shard string, seq int64,
 	}
 	_ = s.appendRetractionVertex(ctx, rec, authorPubHex, now)
 	s.invalidateProjectionCache()
-	_, _ = s.ReconcileRevisedReceipts(ctx, shard, seq)
+	if _, rErr := s.ReconcileRevisedReceipts(ctx, shard, seq); rErr != nil {
+		log.Printf("memory: reconcile revised receipts %s#%d: %v", shard, seq, rErr)
+	}
 	if bus := s.EventBus(); bus != nil {
 		bus.Publish("shard:"+shard, "fragment_forgotten", map[string]any{"shard": shard, "seq": seq})
 	}

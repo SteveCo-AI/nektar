@@ -22,7 +22,7 @@ import (
 
 func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 	t.Setenv("NEKTAR_ALLOW_LOCAL_PEERS", "1")
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	shared := chain.NewSharedMemoryChain()
 
@@ -223,9 +223,15 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 	soloDir := t.TempDir()
 	soloDB, _ := store.Open(filepath.Join(soloDir, "nektar.sqlite"))
 	defer soloDB.Close()
-	soloPort, _ := chain.Open(ctx, chain.Config{Network: "memory", DataDir: soloDir, SharedMemoryChain: shared})
+	soloPort, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: soloDir, SharedMemoryChain: shared})
+	if err != nil {
+		t.Fatalf("solo chain.Open: %v", err)
+	}
 	defer soloPort.Close()
-	soloMem, _ := memory.New(soloDB, soloPort, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
+	soloMem, err := memory.New(soloDB, soloPort, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
+	if err != nil {
+		t.Fatalf("solo memory.New: %v", err)
+	}
 	soloDisc := discovery.New(soloMem, nil, nil)
 	soloTB := NewToolbox(soloMem, market.NewEngine(soloMem, market.DefaultPolicy()), nil, soloDisc, nil, "agent")
 

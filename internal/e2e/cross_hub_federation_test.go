@@ -29,6 +29,7 @@ import (
 //   - Full protocol surface (MCP stdio bridge, REST, online & offline receipt verification)
 //   - Adversarial fail-closed checks (tampered receipt, 401 auth gate, SpendGuard cap)
 func TestCrossHubSixHubFederationE2E(t *testing.T) {
+	t.Setenv("NEKTAR_ALLOW_LOCAL_PEERS", "1")
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// 1. Spawn primary overlay replica + 5 sibling overlay replicas (hub1..hub5), all on bare origins!
@@ -57,6 +58,8 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 
 	fedTopics := []string{
 		bstack.BfingerTopic,
+		bstack.LaneOf("memory", "directory"),
+		bstack.DomainTopic("memory", "directory"),
 		bstack.LaneOf("memory", "travel"),
 		bstack.DomainTopic("memory", "travel"),
 		bstack.LaneOf("memory", "prosumer"),

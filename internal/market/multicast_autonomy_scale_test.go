@@ -240,8 +240,12 @@ func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 			seller.mem.Chain().IdentityPubHex(), seller.disc.AnnouncePubHex(), seller.broker.PubHex())
 	}
 
-	seller.broker.WaitConnected(ctx, 1, 4*time.Second)
-	buyer.broker.WaitConnected(ctx, 1, 4*time.Second)
+	if !seller.broker.WaitConnected(ctx, 1, 15*time.Second) {
+		t.Fatal("seller broker failed to connect to hub SSE within 15s")
+	}
+	if !buyer.broker.WaitConnected(ctx, 1, 15*time.Second) {
+		t.Fatal("buyer broker failed to connect to hub SSE within 15s")
+	}
 
 	// Seller commits & lists a LARGE (>20 KiB) capsule so BOTH BRC-369 ciphertext staging
 	// onto Hub bstore (`/chirp/v1/objects/{hash}`) AND native Lightweb `tm_bbox_<office>` run!
@@ -437,8 +441,12 @@ func TestConcurrentMicroTradeBurstZeroDeadlock(t *testing.T) {
 	seller := newAutonomyAgentNode(t, ctx, shared, []string{hubSrv.URL}, false, true)
 	buyer := newAutonomyAgentNode(t, ctx, shared, []string{hubSrv.URL}, false, true)
 
-	seller.broker.WaitConnected(ctx, 1, 4*time.Second)
-	buyer.broker.WaitConnected(ctx, 1, 4*time.Second)
+	if !seller.broker.WaitConnected(ctx, 1, 15*time.Second) {
+		t.Fatal("seller broker failed to connect to hub SSE within 15s")
+	}
+	if !buyer.broker.WaitConnected(ctx, 1, 15*time.Second) {
+		t.Fatal("buyer broker failed to connect to hub SSE within 15s")
+	}
 
 	if _, err := seller.mem.Remember(ctx, memory.RememberInput{
 		Shard:      "capsules/burst-bench",
@@ -460,7 +468,10 @@ func TestConcurrentMicroTradeBurstZeroDeadlock(t *testing.T) {
 		t.Fatalf("seller ArmSell: %v", err)
 	}
 
-	const totalDeals = 40
+	totalDeals := 40
+	if testing.Short() {
+		totalDeals = 10
+	}
 	var settledCount atomic.Int64
 	var wg sync.WaitGroup
 	errCh := make(chan error, totalDeals)
@@ -471,10 +482,11 @@ func TestConcurrentMicroTradeBurstZeroDeadlock(t *testing.T) {
 			defer wg.Done()
 			targetRepo := fmt.Sprintf("burst/deal-%02d", idx)
 			deal, wErr := buyer.broker.Want(ctx, WantRequest{
-				Domains:     []string{"scale"},
-				Question:    "LightBSV 64-shard parallel BRC-29 micro-trade capsule",
-				MaxSats:     100,
-				TargetShard: targetRepo,
+				Domains:        []string{"scale"},
+				Question:       "LightBSV 64-shard parallel BRC-29 micro-trade capsule",
+				MaxSats:        100,
+				TargetShard:    targetRepo,
+				CollectTimeout: 10 * time.Second,
 			})
 			if wErr != nil {
 				errCh <- fmt.Errorf("deal %d error: %w", idx, wErr)
@@ -497,7 +509,7 @@ func TestConcurrentMicroTradeBurstZeroDeadlock(t *testing.T) {
 	for e := range errCh {
 		t.Errorf("concurrent burst error: %v", e)
 	}
-	if got := settledCount.Load(); got != totalDeals {
+	if got := settledCount.Load(); got != int64(totalDeals) {
 		t.Fatalf("expected all %d concurrent micro-trades settled & recallable, got %d", totalDeals, got)
 	}
 }

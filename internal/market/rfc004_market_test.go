@@ -3,6 +3,7 @@ package market
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -22,33 +23,33 @@ func TestRFC004_ElectedPlaneTopicsExcludes16NibbleFirehose(t *testing.T) {
 	defer cancel()
 	shared := chain.NewSharedMemoryChain()
 
+	var hosts []string
 	hubNode, err := hub.NewNode(hub.Config{Network: "memory", EnableBbox: true, EnableFabric: true, ChainTracker: shared})
-	if err != nil {
+	if err != nil && !errors.Is(err, hub.ErrHubRequiresUnix) {
 		t.Fatal(err)
 	}
-	hubSrv := httptest.NewServer(hubNode.Handler())
-	t.Cleanup(func() {
-		cancel()
-		hubSrv.CloseClientConnections()
-		hubSrv.Close()
-		_ = hubNode.Close()
-	})
+	if hubNode != nil {
+		hubSrv := httptest.NewServer(hubNode.Handler())
+		hosts = []string{hubSrv.URL}
+		t.Cleanup(func() {
+			cancel()
+			hubSrv.CloseClientConnections()
+			hubSrv.Close()
+			_ = hubNode.Close()
+		})
+	}
 
-	node := newAutonomyAgentNode(t, ctx, shared, []string{hubSrv.URL}, true, false)
+	node := newAutonomyAgentNode(t, ctx, shared, hosts, true, false)
 
-	dirLane := bstack.LaneOf("memory", bstack.DirDomain)
 	firehose := bstack.MarketTopics("memory")
 	initial := node.broker.electedPlaneTopics()
 	for _, fh := range firehose {
-		if fh == dirLane {
-			continue
-		}
 		if slices.Contains(initial, fh) {
 			t.Fatalf("RFC-004 violation: idle electedPlaneTopics() subscribed to unrelated nibble lane %q, got %v", fh, initial)
 		}
 	}
 
-	// Arming a listing for domain "photonics" dynamically adds tm_nektar_memory_dom_photonics (and only its owning lane, never the 16-nibble firehose).
+	// Arming a listing for domain "photonics" dynamically adds tm_nektar_reg_dom_photonics (and only its owning lane, never the 16-nibble firehose).
 	if _, err := node.mem.Remember(ctx, memory.RememberInput{
 		Shard:      "capsules/photonics",
 		Text:       "Silicon photonics ring modulator waveguide loss is 0.8 dB/cm.",
@@ -71,7 +72,7 @@ func TestRFC004_ElectedPlaneTopicsExcludes16NibbleFirehose(t *testing.T) {
 	if !slices.Contains(after, wantDom) {
 		t.Fatalf("expected electedPlaneTopics() to include %s after ArmSell, got %v", wantDom, after)
 	}
-	allowedLanes := map[string]bool{dirLane: true}
+	allowedLanes := map[string]bool{}
 	for _, d := range node.broker.activeListingDomains() {
 		if lane := bstack.LaneOf("memory", d); lane != "" {
 			allowedLanes[lane] = true
@@ -136,6 +137,9 @@ func TestRFC004_NativeBboxDealSettlementZeroPolling(t *testing.T) {
 		ChainTracker: shared,
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skip(err)
+		}
 		t.Fatal(err)
 	}
 	hubSrv := httptest.NewServer(hubNode.Handler())

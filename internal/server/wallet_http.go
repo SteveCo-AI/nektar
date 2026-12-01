@@ -154,7 +154,7 @@ func (a *App) handleWalletUTXOs(w http.ResponseWriter, r *http.Request) {
 	uLim := uint32(limit)
 	baskets := []string{basket}
 	if basket == "all" {
-		baskets = []string{nwallet.BasketDefault, "nektar funding"}
+		baskets = []string{nwallet.BasketDefault, nwallet.BasketFunding, nwallet.BasketFundingLegacy}
 	}
 	var res *sdkwallet.ListOutputsResult
 	var err error

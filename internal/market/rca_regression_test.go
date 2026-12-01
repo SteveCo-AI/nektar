@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -299,29 +297,5 @@ func TestFriction_7_3_ArmSellReadinessFields(t *testing.T) {
 	}
 	if !res2.QuotingReady || len(res2.BlockedReasons) != 0 {
 		t.Fatalf("expected QuotingReady=true after seller policy approval, got %+v", res2)
-	}
-}
-
-// TestFriction_7_10_SellToHubSurfacesHubReason verifies SellToHub parses and surfaces the Hub's
-// JSON error reason on HTTP >= 300 instead of returning only the status code.
-func TestFriction_7_10_SellToHubSurfacesHubReason(t *testing.T) {
-	ctx := context.Background()
-	mem, _, broker := newTestNodeForEscrow(t, nil)
-	if _, err := mem.Remember(ctx, memory.RememberInput{Shard: "ops", Text: "duplicate bounty test fact", AutoAnchor: true}); err != nil {
-		t.Fatalf("Remember: %v", err)
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"duplicate fragment HDP"}`))
-	}))
-	defer srv.Close()
-
-	_, err := broker.SellToHub(ctx, srv.URL, "ops", "ops", 0)
-	if err == nil {
-		t.Fatal("expected error on HTTP 400 bounty rejection")
-	}
-	if !strings.Contains(err.Error(), "HTTP 400") || !strings.Contains(err.Error(), "duplicate fragment HDP") {
-		t.Fatalf("expected error to include HTTP 400 and Hub JSON reason, got: %v", err)
 	}
 }

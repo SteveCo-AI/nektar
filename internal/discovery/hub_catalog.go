@@ -298,9 +298,28 @@ func (s *Service) probeSingleHub(ctx context.Context, e *HubCatalogEntry) {
 	s.probeTermsRoute(pCtx, hubBase, e)
 	s.recordCatalogHostHealth(e, "up")
 
-	if e.Network != "" && s.network != "" && s.network != "memory" && !strings.EqualFold(e.Network, s.network) {
+	if !networksCompatible(s.network, e.Network) {
 		e.NetworkMismatch = true
 	}
+}
+
+func networksCompatible(localNet, hubNet string) bool {
+	if localNet == "" || hubNet == "" {
+		return true
+	}
+	norm := func(n string) string {
+		switch strings.ToLower(strings.TrimSpace(n)) {
+		case "memory", "regtest", "reg":
+			return "regtest"
+		case "test", "testnet":
+			return "testnet"
+		case "main", "mainnet":
+			return "main"
+		default:
+			return strings.ToLower(strings.TrimSpace(n))
+		}
+	}
+	return norm(localNet) == norm(hubNet)
 }
 
 func inferNetworkFromTopics(topics []string) string {
@@ -332,15 +351,37 @@ func (s *Service) getStatusCode(ctx context.Context, targetURL string) (int, err
 
 func (s *Service) probeTermsRoute(ctx context.Context, hubBase string, e *HubCatalogEntry) {
 	var doc struct {
-		Prices map[string]uint64 `json:"prices"`
+		Classes []termsroute.TermsClass `json:"classes"`
+		Fees    map[string]uint64       `json:"fees"`
+		Prices  map[string]uint64       `json:"prices"`
 	}
 	code, err := s.getJSON(ctx, hubBase+termsroute.TermsPath(bstack.LookupService), &doc)
-	if err != nil || code != http.StatusOK || len(doc.Prices) == 0 {
+	if err != nil || code != http.StatusOK {
+		e.FeePreset = "free"
+		return
+	}
+	prices := make(map[string]uint64)
+	for _, cl := range doc.Classes {
+		if cl.Satoshis > 0 {
+			prices[cl.Class] = cl.Satoshis
+		}
+	}
+	for k, v := range doc.Fees {
+		if v > 0 {
+			prices[k] = v
+		}
+	}
+	for k, v := range doc.Prices {
+		if v > 0 {
+			prices[k] = v
+		}
+	}
+	if len(prices) == 0 {
 		e.FeePreset = "free"
 		return
 	}
 	e.FeePreset = "termsroute"
-	e.Fees = &HubFeeSummary{Prices: doc.Prices}
+	e.Fees = &HubFeeSummary{Prices: prices}
 }
 
 func (s *Service) recordCatalogHostHealth(e *HubCatalogEntry, state string) {

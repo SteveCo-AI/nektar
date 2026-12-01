@@ -131,25 +131,28 @@ touch ~/.nektar/main/KILL     # mainnet-only sentinel
 
 Use `nektar backup now` (streamed chunked AES-256-GCM + BRC-42 WAL-safe backups) or back up the data directory (`~/.nektar` on testnet, `~/.nektar/main` on mainnet, or `/data` in Docker/Helm):
 - `nektar.sqlite` (fragments, FTS5 index, anchors, receipts, deals, policies, MemRepo commits)
-- `workflows.sqlite` (embedded pure-Go `go-workflows` durable workflow journals)
+- `workflows.sqlite` & `workflows.key` (embedded pure-Go `go-workflows` durable workflow journals)
 - `wallet/` (BRC-100 embedded wallet identity & UTXO state — absent in `client` mode)
-- `chirp/` & `objects/` (content-addressed CHIRP blobs & `.nkt` capsules)
-- `http-token`, `operator-token`, `wallet-mode.json`, `spend-guard.json`
+- `hub_host/overlay/index.sqlite`, `hub_host/overlay/blobs/`, `hub_host/state/`, `hub_host/topics.json` (overlay-engine store & monotonic `payments.jsonl` ledgers)
+- `http-token`, `operator-token`, `wallet-mode.json`, `spend-guard.json`, `client-txs/`
 
-Stop the daemon (`nektar stop`) before taking a cold filesystem snapshot, or use SQLite online backup. On restore, start `nektar serve` / `nektar up` — pending anchor crash journals and surviving commercial obligations reconcile automatically on boot.
+Stop the daemon (`nektar stop`) before taking a cold filesystem snapshot, or use `nektar backup now` for live WAL-safe `VACUUM INTO` snapshots. On restore, monotonic `payments.jsonl` / `unsettleable.jsonl` ledgers are never truncated back to an older checkpoint.
 
 ---
 
-## 5. Hub Operations (`nektar hub`)
+## 5. Overlay Host Operations (`nektar hub` & `nektar payee`)
 
 ```sh
 nektar hub up --auto-ip --network testnet
-nektar hub up --domain hub.example.com --network main --confirm I_UNDERSTAND --fee-preset hybrid
-nektar hub up --native --auto-ip --network main --confirm I_UNDERSTAND --fee-preset hybrid
+nektar hub up --domain overlay.example.com --network main --confirm I_UNDERSTAND
+nektar hub up --native --domain overlay.example.com --network main --confirm I_UNDERSTAND
 
-nektar hub status             # works for both Docker Compose and --native systemd Hubs (~/.nektar-hub)
+nektar hub status             # probes bare-origin /readyz + /admin/stats
 nektar hub logs
 nektar hub down
+
+nektar payee key -out /etc/nektar/payee.key
+nektar payee settle /data/state/nektar/payments.jsonl
 ```
 
 See [DOCKING-AND-HUBS.md](DOCKING-AND-HUBS.md), [JOIN-TESTNET.md](JOIN-TESTNET.md), and [MAINNET-CANARY.md](MAINNET-CANARY.md) for full Hub and Mainnet runbooks.

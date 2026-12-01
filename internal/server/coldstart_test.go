@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -38,11 +39,14 @@ func TestColdStartDashboardParityPairingAndStdioMCPBridge(t *testing.T) {
 	if err != nil || !seeded {
 		t.Fatalf("EnsureWelcome expected seeded=true, got %v err=%v", seeded, err)
 	}
+	_, _ = mem.AnchorShard(ctx, "welcome")
 	hubNode, err := hub.NewNode(hub.Config{Network: "memory", EnableFinger: true})
-	if err != nil {
+	if err != nil && !errors.Is(err, hub.ErrHubRequiresUnix) {
 		t.Fatal(err)
 	}
-	defer hubNode.Close()
+	if hubNode != nil {
+		defer hubNode.Close()
+	}
 	disc := discovery.New(mem, nil, nil)
 	mkt := market.NewEngine(mem, market.DefaultPolicy())
 	broker := market.NewBroker(mem, mkt, disc, market.BrokerConfig{IsHub: true})
@@ -123,7 +127,7 @@ func TestColdStartDashboardParityPairingAndStdioMCPBridge(t *testing.T) {
 	// 5. OnboardingCard step 2b: groundedAnswer + Hermes GET /v1/verify?r=<token>!
 	gaPayload, _ := json.Marshal(map[string]any{
 		"claims": []map[string]any{
-			{"text": recBody.Items[0].Text[:60], "cites": []map[string]any{{"shard": recBody.Items[0].Shard, "seq": recBody.Items[0].Seq}}},
+			{"text": recBody.Items[0].Text, "cites": []map[string]any{{"shard": recBody.Items[0].Shard, "seq": recBody.Items[0].Seq}}},
 		},
 	})
 	reqGA, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/tools/groundedAnswer", bytes.NewReader(gaPayload))
@@ -163,7 +167,7 @@ func TestColdStartDashboardParityPairingAndStdioMCPBridge(t *testing.T) {
 		t.Fatalf("expected agent.json name==\"nektar\" for Hermes discovery, got %v", card["name"])
 	}
 
-	// 7. OnboardingCard policy-preset + hub-bundle + faucet + host join/leave!
+	// 7. OnboardingCard policy-preset + hub-bundle + bare-origin host join!
 	reqPol, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/onboard/policy-preset", strings.NewReader(`{"preset":"both"}`))
 	reqPol.Header.Set("Authorization", "Bearer op-secret-2")
 	polResp, err := http.DefaultClient.Do(reqPol)
@@ -180,12 +184,24 @@ func TestColdStartDashboardParityPairingAndStdioMCPBridge(t *testing.T) {
 	}
 	bunBody, _ := io.ReadAll(bunResp.Body)
 	bunResp.Body.Close()
-	if !strings.Contains(string(bunBody), "nektar hub up --auto-ip") {
+	if !strings.Contains(string(bunBody), "nektar hub up --network testnet") {
 		t.Fatalf("expected v0.1 hub CLI command in hub-bundle, got %s", string(bunBody))
 	}
 
-	// Join self /hub via POST /v1/hosts!
-	reqJoin, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/hosts", strings.NewReader(`{"url":"`+ts.URL+`"}`))
+	// Join bare-origin overlay host via POST /v1/hosts!
+	overlayMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/readyz":
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/listTopicManagers":
+			_, _ = w.Write([]byte(`{"tm_nektar_reg_a":{"name":"nektar"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer overlayMock.Close()
+	reqJoin, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/hosts", strings.NewReader(`{"url":"`+overlayMock.URL+`"}`))
 	reqJoin.Header.Set("Authorization", "Bearer op-secret-2")
 	jResp, err := http.DefaultClient.Do(reqJoin)
 	if err != nil || jResp.StatusCode != http.StatusOK {

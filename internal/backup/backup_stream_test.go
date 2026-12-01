@@ -28,10 +28,13 @@ func TestStreamedChunkedBackupMultiChunkTruncationAndAuxDBs(t *testing.T) {
 	}
 	defer port.Close()
 
-	// Create auxiliary workflows.sqlite & hub.sqlite in dataDir plus client-txs/ and a >2.5 MiB random CHIRP blob
+	// Create auxiliary workflows.sqlite & overlay/index.sqlite in dataDir plus client-txs/ and a >2.5 MiB random CHIRP blob
 	// to force multiple 1 MiB AEAD chunks (ARCH-F10).
-	for _, aux := range []string{"workflows.sqlite", "hub.sqlite"} {
-		auxDB, oErr := sql.Open("sqlite", filepath.Join(dataDir, aux))
+	if err := os.MkdirAll(filepath.Join(dataDir, "overlay"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, aux := range []string{"workflows.sqlite", "overlay/index.sqlite"} {
+		auxDB, oErr := sql.Open("sqlite", filepath.Join(dataDir, filepath.FromSlash(aux)))
 		if oErr != nil {
 			t.Fatal(oErr)
 		}
@@ -74,7 +77,7 @@ func TestStreamedChunkedBackupMultiChunkTruncationAndAuxDBs(t *testing.T) {
 		"nektar.sqlite",
 		"wallet/wallet.sqlite",
 		"workflows.sqlite",
-		"hub.sqlite",
+		"overlay/index.sqlite",
 		"client-txs/deadbeef.beef",
 		"chirp/ab/volumetric.bin",
 	} {
@@ -100,8 +103,8 @@ func TestStreamedChunkedBackupMultiChunkTruncationAndAuxDBs(t *testing.T) {
 	if _, err := RestoreArchiveReader(ctx, port.WalletInterface(), bytes.NewReader(arcBytes), restoreDir); err != nil {
 		t.Fatalf("RestoreArchiveReader: %v", err)
 	}
-	for _, aux := range []string{"workflows.sqlite", "hub.sqlite"} {
-		if err := sqliteIntegrityCheck(ctx, filepath.Join(restoreDir, aux)); err != nil {
+	for _, aux := range []string{"workflows.sqlite", "overlay/index.sqlite"} {
+		if err := sqliteIntegrityCheck(ctx, filepath.Join(restoreDir, filepath.FromSlash(aux))); err != nil {
 			t.Fatalf("restored %s integrity check: %v", aux, err)
 		}
 	}

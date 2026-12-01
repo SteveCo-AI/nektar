@@ -34,7 +34,7 @@ import (
 func TestCrossHubSixHubFederationE2E(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// 1. Spawn Spine Hub + 5 Leaf Hubs (hub1..hub5), all with isolated SQLite vaults.
+	// 1. Spawn primary overlay replica + 5 sibling overlay replicas (hub1..hub5), all on bare origins!
 	spine := spawnAgent(t, ctx, agentOpts{
 		name:          "spine",
 		isHub:         true,
@@ -42,7 +42,7 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 		apiToken:      "spine-tok",
 		operatorToken: "spine-op",
 	})
-	spineURL := spine.ts.URL + "/hub"
+	spineURL := spine.hubTS.URL
 
 	leaves := make([]*testAgent, 5)
 	leafURLs := make([]string, 5)
@@ -55,19 +55,16 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 			apiToken:      name + "-tok",
 			operatorToken: name + "-op",
 		})
-		leafURLs[i] = leaves[i].ts.URL + "/hub"
+		leafURLs[i] = leaves[i].hubTS.URL
 	}
 
-	// Wire pure 1BSV Spine-and-Leaf BRC-223 + BRC-149 Object Plane across all 5 Leaf Hubs (ZERO gossip!):
-	//   - Spine subscribes to all 5 Leaf FabricServers on fedTopics (BRC-223 upstream ingest)
-	//   - Each Leaf subscribes DOWN via BRC-223 + BRC-149 fabric.Subscriber to Spine's HubInterestServer
 	fedTopics := []string{
-		bstack.LaneOf("memory", bstack.DirDomain),
+		bstack.BfingerTopic,
 		bstack.LaneOf("memory", "travel"),
 		bstack.DomainTopic("memory", "travel"),
 		bstack.LaneOf("memory", "prosumer"),
 		bstack.DomainTopic("memory", "prosumer"),
-		"tm_bbox_" + bstack.NormalizeBboxOffice("nektar"),
+		"tm_bbox_" + spine.hubNode.DefaultBboxOffice(),
 	}
 	leafAddrs := make([]netip.AddrPort, 5)
 	for i := range 5 {
@@ -122,12 +119,11 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 	agent4 := spawnAgent(t, ctx, agentOpts{name: "agent4-h4", hubURLs: []string{leafURLs[3]}})
 	agent5NAT := spawnAgent(t, ctx, agentOpts{name: "agent5-h5-nat", hubURLs: []string{leafURLs[4]}, natOnly: true})
 
-	// Cancel SSE/federation goroutines BEFORE httptest servers tear down (t.Cleanup is LIFO).
+	// Cancel federation goroutines BEFORE httptest servers tear down (t.Cleanup is LIFO).
 	t.Cleanup(func() {
 		cancel()
 		spine.ts.CloseClientConnections()
 		for _, lf := range leaves {
-			lf.hubNode.CloseSSE()
 			lf.ts.CloseClientConnections()
 		}
 	})
@@ -153,7 +149,7 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 		t.Fatalf("agent1 ArmSell: %v", err)
 	}
 
-	remA2, err := agent2.mem.Remember(ctx, memory.RememberInput{
+	_, err = agent2.mem.Remember(ctx, memory.RememberInput{
 		Shard:      "travel/expensive",
 		Text:       "Overpriced travel summary that exceeds the 150 sat preset buyer policy.",
 		Source:     "agent2",
@@ -321,19 +317,10 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 	})
 
 	// =========================================================================
-	// PHASE 4: HUB BOUNTY PAYOUT + REPLAY REJECTION + MCP STDIO + FAIL-CLOSED AUTH & SPENDGUARD
+	// PHASE 4: MCP STDIO + FAIL-CLOSED AUTH & SPENDGUARD
 	// =========================================================================
-	t.Run("Phase4_BountiesMCPAndFailClosedSecurity", func(t *testing.T) {
-		// 1. Agent-2 claims live Hub bounty on Hub 2 + duplicate replay rejected!
-		paid, err := agent2.broker.SellToHub(ctx, leafURLs[1], "bounty-ops", "travel/expensive", remA2.Seq)
-		if err != nil || !paid.Accepted || paid.TxID == "" {
-			t.Fatalf("agent2 SellToHub on hub2 failed: err=%v res=%+v", err, paid)
-		}
-		if _, dupErr := agent2.broker.SellToHub(ctx, leafURLs[1], "bounty-ops", "travel/expensive", remA2.Seq); dupErr == nil {
-			t.Fatal("expected duplicate bounty replay on hub2 to fail closed")
-		}
-
-		// 2. MCP stdio bridge against Agent-3 recalls the cross-hub purchased shard!
+	t.Run("Phase4_MCPAndFailClosedSecurity", func(t *testing.T) {
+		// 1. MCP stdio bridge against Agent-3 recalls the cross-hub purchased shard!
 		in := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recall","arguments":{"shard":"bought/travel"}}}` + "\n"
 		var out bytes.Buffer
 		if err := server.RunStdioBridge(ctx, agent3.ts.URL, "", strings.NewReader(in), &out); err != nil {

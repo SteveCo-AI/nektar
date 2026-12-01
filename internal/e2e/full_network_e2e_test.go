@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,6 +44,7 @@ type testAgent struct {
 	app     *server.App
 	ts      *httptest.Server
 	hubNode *hub.Node
+	hubTS   *httptest.Server
 }
 
 type agentOpts struct {
@@ -77,7 +79,6 @@ func spawnAgent(t *testing.T, ctx context.Context, opts agentOpts) *testAgent {
 	if err != nil {
 		t.Fatalf("%s chain.Open: %v", opts.name, err)
 	}
-	// Pre-split coins so concurrent trades never starve!
 	if port.Engine() != nil {
 		_, _ = port.Engine().FuelKeeper().WarmFuel(ctx, 12, 5000)
 	}
@@ -97,7 +98,8 @@ func spawnAgent(t *testing.T, ctx context.Context, opts agentOpts) *testAgent {
 	_, _ = mem.EnsureWelcome(ctx)
 
 	var hubNode *hub.Node
-	var liq *hub.LiquidityState
+	var hubTS *httptest.Server
+	bboxOffice := bstack.NewBboxOffice("nektar")
 	if opts.isHub {
 		hubNode, err = hub.NewNode(hub.Config{
 			Network:      "memory",
@@ -109,18 +111,20 @@ func spawnAgent(t *testing.T, ctx context.Context, opts agentOpts) *testAgent {
 			EnableFabric: true,
 		})
 		if err != nil {
+			if errors.Is(err, hub.ErrHubRequiresUnix) {
+				t.Skip(err)
+			}
 			t.Fatalf("%s hub.NewNode: %v", opts.name, err)
 		}
-		t.Cleanup(func() { _ = hubNode.Close() })
-		liq, err = hub.ArmHubLiquidity(ctx, hubNode, mem, hub.LiquidityConfig{
-			SeedStarterShards: true,
-			ArmBounties:       true,
-			StarterPriceSats:  90,
-			BountyRewardSats:  100,
-		})
-		if err != nil {
-			t.Fatalf("%s ArmHubLiquidity: %v", opts.name, err)
+		if hubNode.DefaultBboxOffice() != "" {
+			bboxOffice = hubNode.DefaultBboxOffice()
 		}
+		hubTS = httptest.NewServer(hubNode.Handler())
+		t.Cleanup(func() {
+			hubTS.CloseClientConnections()
+			hubTS.Close()
+			_ = hubNode.Close()
+		})
 	}
 
 	mkt := market.NewEngine(mem, market.DefaultPolicy())
@@ -128,13 +132,10 @@ func spawnAgent(t *testing.T, ctx context.Context, opts agentOpts) *testAgent {
 	broker := market.NewBroker(mem, mkt, disc, market.BrokerConfig{
 		Handle:         opts.name + "@nektar.test",
 		IsHub:          opts.isHub,
-		BboxOffice:     "default",
+		BboxOffice:     bboxOffice,
 		CollectTimeout: 3500 * time.Millisecond,
 	})
 	t.Cleanup(market.AttachTestWorkflows(broker))
-	if liq != nil {
-		broker.SetAdvertisedPacks(liq.Packs, liq.BountyDomains)
-	}
 
 	app, err := server.NewApp(mem, mkt, server.Config{
 		APIToken:          opts.apiToken,
@@ -151,17 +152,14 @@ func spawnAgent(t *testing.T, ctx context.Context, opts agentOpts) *testAgent {
 	}
 	ts := httptest.NewServer(app.Handler())
 	t.Cleanup(func() {
-		if hubNode != nil {
-			hubNode.CloseSSE()
-		}
 		ts.CloseClientConnections()
 		ts.Close()
 	})
 	if !opts.natOnly {
 		broker.SetPublicURL(ts.URL)
 	}
-	if opts.isHub {
-		_, _, _ = disc.JoinHost(ctx, ts.URL+"/hub")
+	if opts.isHub && hubTS != nil {
+		_, _, _ = disc.JoinHost(ctx, hubTS.URL)
 	}
 
 	return &testAgent{
@@ -174,6 +172,7 @@ func spawnAgent(t *testing.T, ctx context.Context, opts agentOpts) *testAgent {
 		app:     app,
 		ts:      ts,
 		hubNode: hubNode,
+		hubTS:   hubTS,
 	}
 }
 
@@ -208,7 +207,7 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 		operatorToken: "hub-op",
 		sharedChain:   shared,
 	})
-	hub1URL := hub1.ts.URL + "/hub"
+	hub1URL := hub1.hubTS.URL
 
 	alpha := spawnAgent(t, ctx, agentOpts{
 		name:           "alpha",
@@ -387,7 +386,7 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 	})
 	_, _ = beta.broker.ArmSell(ctx, market.SellInput{Shard: "bsv-spv", Domains: []string{"bsv"}, PriceSats: 65, AllowRaw: true})
 
-	remGamma, _ := gamma.mem.Remember(ctx, memory.RememberInput{
+	_, _ = gamma.mem.Remember(ctx, memory.RememberInput{
 		Shard: "agents-ai", Text: "Gamma AI: MCP Streamable HTTP supports stateless fan-out across concurrent tool calls.", Source: "gamma", AutoAnchor: true,
 	})
 	_, _ = gamma.broker.ArmSell(ctx, market.SellInput{Shard: "agents-ai", Domains: []string{"agents"}, PriceSats: 60, AllowRaw: true})
@@ -398,28 +397,24 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 	})
 	_, _ = deltaNAT.broker.ArmSell(ctx, market.SellInput{Shard: "nat-edge", Domains: []string{"nat"}, PriceSats: 50, AllowRaw: true})
 
-	// Start all 5 brokers & announce all 5 nodes on the signed `dir` lane!
+	// Start all 5 brokers & publish `bfinger` profiles!
 	for _, n := range []*testAgent{hub1, alpha, beta, gamma, deltaNAT} {
 		n.broker.Start(ctx)
 		_, _ = n.broker.AnnounceSelf(ctx)
 	}
 	time.Sleep(250 * time.Millisecond)
 
-	t.Run("PhaseB_FourAgentMeshCompetitionNATAndBounties", func(t *testing.T) {
-		// 1. Peer discovery + bfinger handle lookup + Layer-2 CHIRP starter pack seeding!
+	t.Run("PhaseB_FourAgentMeshCompetitionNATAndGASP", func(t *testing.T) {
+		// 1. Peer discovery + bfinger handle lookup!
 		peers, err := gamma.disc.DiscoverPeers(ctx, nil)
-		if err != nil || len(peers) < 5 {
-			t.Fatalf("expected >=5 verified peers (Hub + 4 agents), got %d err=%v", len(peers), err)
+		if err != nil || len(peers) < 4 {
+			t.Fatalf("expected >=4 verified peers, got %d err=%v", len(peers), err)
 		}
 		if p, ok := gamma.disc.ResolveHandle("delta-nat@nektar.test"); !ok || p.PublicURL != "" {
 			t.Fatalf("expected bfinger handle delta-nat@nektar.test with empty PublicURL, got ok=%v p=%+v", ok, p)
 		}
-		seeded, err := gamma.disc.SeedFromNetwork(ctx, []string{"ops"})
-		if err != nil || seeded < 2 {
-			t.Fatalf("Layer-2 SeedFromNetwork expected >=2 starter items, got %d err=%v", seeded, err)
-		}
 
-		// 2. Competitive Ranking: Gamma wants "ops" -> Alpha (70), Beta (55), Hub (90) all quote -> Beta (55) MUST win!
+		// 2. Competitive Ranking: Gamma wants "ops" -> Alpha (70), Beta (55) quote -> Beta (55) MUST win!
 		dComp, err := gamma.broker.Want(ctx, market.WantRequest{
 			Domains: []string{"ops"}, Question: "Kubernetes etcd quorum snapshots", MaxSats: 150, TargetShard: "bought/ops",
 		})
@@ -454,27 +449,14 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 			t.Fatalf("Delta(NAT) <- Beta trade failed: err=%v deal=%+v", err, dNATB)
 		}
 
-		// 6. Sell-to-Hub Bounties: Alpha -> bounty-ops AND Gamma -> bounty-agents (+ HDP duplicate 409 check)!
-		p1, err := alpha.broker.SellToHub(ctx, hub1URL, "bounty-ops", "ops-infra", remAlpha.Seq)
-		if err != nil || !p1.Accepted || p1.TxID == "" {
-			t.Fatalf("Alpha SellToHub bounty-ops failed: err=%v res=%+v", err, p1)
-		}
-		if _, dupErr := alpha.broker.SellToHub(ctx, hub1URL, "bounty-ops", "ops-infra", remAlpha.Seq); dupErr == nil {
-			t.Fatal("expected duplicate HDP bounty submission to be rejected")
-		}
-		p2, err := gamma.broker.SellToHub(ctx, hub1URL, "bounty-agents", "agents-ai", remGamma.Seq)
-		if err != nil || !p2.Accepted || p2.TxID == "" {
-			t.Fatalf("Gamma SellToHub bounty-agents failed: err=%v res=%+v", err, p2)
-		}
-
-		// 7. 2-Hub 1BSV BRC-24 Catch-Up Sync: Hub-2 catches up from Hub-1 and sees all 5 peers!
-		hub2Node, err := hub.NewNode(hub.Config{Network: "memory", ChainTracker: shared})
+		// 6. 2-Replica LightBSV BRC-88 GASP Sync: Hub-2 syncs from Hub-1 and sees active peers!
+		hub2Node, err := hub.NewNode(hub.Config{Network: "memory", ChainTracker: shared, EnableFinger: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer hub2Node.Close()
-		if _, cuErr := hub2Node.CatchUpFromPeer(ctx, hub1URL, 10); cuErr != nil {
-			t.Fatalf("hub2 CatchUpFromPeer: %v", cuErr)
+		if _, cuErr := hub2Node.SyncFromPeer(ctx, hub1URL); cuErr != nil {
+			t.Fatalf("hub2 SyncFromPeer: %v", cuErr)
 		}
 		hub2TS := httptest.NewServer(hub2Node.Handler())
 		defer hub2TS.Close()
@@ -483,13 +465,13 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 		var fedPeers []discovery.PeerInfo
 		for time.Now().Before(deadline) {
 			fedPeers, _ = alpha.disc.DiscoverPeers(ctx, []string{hub2TS.URL})
-			if len(fedPeers) >= 5 {
+			if len(fedPeers) >= 4 {
 				break
 			}
 			time.Sleep(60 * time.Millisecond)
 		}
-		if len(fedPeers) < 5 {
-			t.Fatalf("expected Hub-2 federation to replicate >=5 peers from Hub-1, got %d", len(fedPeers))
+		if len(fedPeers) < 4 {
+			t.Fatalf("expected Hub-2 GASP sync to replicate >=4 peers from Hub-1, got %d", len(fedPeers))
 		}
 	})
 
@@ -603,8 +585,8 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 			Exp: time.Now().Add(time.Hour).UnixMilli(),
 		}
 		badSig, _ := bstack.SignArtifact(k2, forgedOffer) // signed by k2!
-		badBody, _ := json.Marshal(bstack.SignedOffer{Offer: forgedOffer, Sig: badSig})
-		badBEEF, _ := discovery.BuildMarketBEEF(bstack.MarketPayload{Kind: bstack.KindOffer, Body: badBody})
+		badPayload, _ := bstack.NewOfferPayload(bstack.SignedOffer{Offer: forgedOffer, Sig: badSig})
+		_, badBEEF, _ := bstack.BuildMarketCarrierTx(ctx, k2, badPayload, nil, 0)
 		// Good if rejected at HTTP level; if 200 steak with 0 admitted outputs, verify lookup does NOT return it.
 		_ = alpha.disc.SubmitBEEF(ctx, hub1URL, badBEEF, []string{bstack.LaneOf("memory", "ops")})
 		qBytes, _ := json.Marshal(map[string]any{"service": bstack.LookupService, "query": bstack.MarketQuery{Kind: bstack.KindOffer, WantID: "w-1"}})
@@ -639,20 +621,16 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 			t.Fatal("expected SpendGuard daily cap (100 sats) to refuse 500-sat payment")
 		}
 
-		// 5. Hub SQLite Crash & Restart Recovery Mid-Flight!
+		// 5. Overlay Store Crash & Restart Recovery Mid-Flight!
 		_ = hub1.hubNode.Close()
 		reopened, err := hub.NewNode(hub.Config{Network: "memory", DBPath: hubDBPath, EnableFinger: true})
 		if err != nil {
-			t.Fatalf("reopen hub SQLite after crash: %v", err)
+			t.Fatalf("reopen overlay store after crash: %v", err)
 		}
 		defer reopened.Close()
-		evs, err := reopened.Store().EventsSince(0, nil, 500)
-		if err != nil || len(evs) < 5 {
-			t.Fatalf("expected >=5 persisted market/dir events after Hub crash & restart, got %d err=%v", len(evs), err)
-		}
-		bounties, _ := reopened.Store().ListBounties(true)
-		if len(bounties) < 3 {
-			t.Fatalf("expected persisted Hub bounties to survive crash & restart, got %d", len(bounties))
+		tot, _, _, _ := reopened.MarketLookup().Counts()
+		if tot < 1 {
+			t.Fatalf("expected >=1 persisted market carrier after overlay store crash & restart, got %d", tot)
 		}
 	})
 }
@@ -661,7 +639,7 @@ func TestFourAgentSpeedThroughputAndConcurrency(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	hub1 := spawnAgent(t, ctx, agentOpts{name: "perf-hub", isHub: true})
-	hubURL := hub1.ts.URL + "/hub"
+	hubURL := hub1.hubTS.URL
 
 	agents := make([]*testAgent, 4)
 	domains := []string{"d0", "d1", "d2", "d3"}

@@ -482,6 +482,7 @@ func stageOptionalDataDirFiles(
 		return err
 	}
 	return stageSubdirFiles(ctx, dataDir, tmpDir, []string{
+		"chirp",
 		"client-txs",
 		"hub_host/overlay/blobs",
 		"hub_host/state",
@@ -1193,7 +1194,8 @@ func RestoreArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.
 	}
 	var dynamicTargets []string
 	for rel := range extracted {
-		if (strings.HasPrefix(rel, "client-txs/") ||
+		if (strings.HasPrefix(rel, "chirp/") ||
+			strings.HasPrefix(rel, "client-txs/") ||
 			strings.HasPrefix(rel, "hub_host/overlay/blobs/") ||
 			strings.HasPrefix(rel, "hub_host/state/") ||
 			strings.HasPrefix(rel, "overlay/blobs/") ||

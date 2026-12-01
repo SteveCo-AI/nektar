@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,10 +41,12 @@ func TestServerSecurityOAuthProxyAdaptersMetricsAndBadge(t *testing.T) {
 	}
 	mkt := market.NewEngine(mem, market.DefaultPolicy())
 	hubNode, err := hub.NewNode(hub.Config{Network: "memory"})
-	if err != nil {
+	if err != nil && !errors.Is(err, hub.ErrHubRequiresUnix) {
 		t.Fatal(err)
 	}
-	defer hubNode.Close()
+	if hubNode != nil {
+		defer hubNode.Close()
+	}
 
 	// Seed a fragment so L0 proxy injects it.
 	r1, err := mem.Remember(ctx, memory.RememberInput{

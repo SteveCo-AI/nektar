@@ -20,7 +20,7 @@ func (e *Engine) AbsorbFundingBasket(ctx context.Context) (int, error) {
 	if !e.svc.hasBroadcaster() {
 		return 0, nil
 	}
-	utxos, totalIn, err := e.reserveBasketBatch(ctx, "absorb-"+randomActionRef()[4:], "Absorb funding basket into default", []string{"nektar", "absorb"}, []string{BasketFunding}, 0, DefaultSweepChunkInputs)
+	utxos, totalIn, err := e.reserveBasketBatch(ctx, "absorb-"+randomActionRef()[4:], "Absorb funding basket into default", []string{"nektar", "absorb"}, []string{BasketFunding, BasketFundingLegacy}, 0, DefaultSweepChunkInputs)
 	if err != nil || len(utxos) == 0 {
 		return 0, err
 	}

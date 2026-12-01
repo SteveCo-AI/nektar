@@ -329,7 +329,7 @@ func (e *Engine) reserveWalletUTXOs(
 		  AND o.reserved_by_tx_id = 0
 		  AND o.spent_by_tx_id = 0
 		  AND o.satoshis > 0
-		  AND o.basket IN ('fuel','reserve','default','nektar funding')
+		  AND o.basket IN ('fuel','reserve','default','nektar fund','nektar funding')
 		  AND (o.tx_row_id = 0 OR owner.status NOT IN (`+sqlNonSpendableParentStatuses+`))`,
 	)
 	if err != nil {
@@ -348,7 +348,7 @@ func (e *Engine) reserveWalletUTXOs(
 			_ = rows.Close()
 			return 0, nil, 0, sErr
 		}
-		if !slices.Contains(baskets, u.Basket) {
+		if !slices.Contains(baskets, u.Basket) && !(u.Basket == BasketFundingLegacy && slices.Contains(baskets, BasketFunding)) {
 			continue
 		}
 		if isCB != 0 && tip > 0 && uint64(blkH)+bwallet.CoinbaseMaturity > uint64(tip) {
@@ -423,7 +423,7 @@ func (e *Engine) reservedSpendingPoolSats(ctx context.Context) uint64 {
 		WHERE spendable = 1
 		  AND reserved_by_tx_id != 0
 		  AND spent_by_tx_id = 0
-		  AND basket IN ('fuel','reserve','default','nektar funding')`,
+		  AND basket IN ('fuel','reserve','default','nektar fund','nektar funding')`,
 	).Scan(&sum)
 	if sum <= 0 {
 		return 0

@@ -1,6 +1,7 @@
 package market
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -315,6 +316,9 @@ func TestTwoSidedAutonomousStandingOrderBountySweep(t *testing.T) {
 		ChainTracker: shared,
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skip(err)
+		}
 		t.Fatalf("hub NewNode: %v", err)
 	}
 	hubSrv := httptest.NewServer(hubNode.Handler())
@@ -340,26 +344,30 @@ func TestTwoSidedAutonomousStandingOrderBountySweep(t *testing.T) {
 		t.Fatalf("StartStandingOrder: %v", err)
 	}
 
-	// Verify Hub GET /bounties surfaces the live Buyer StandingOrder WantAd in standingBounties!
+	// Verify Hub POST /lookup (ls_nektar KindWant) surfaces the live Buyer StandingOrder WantAd!
 	var standingCount int
 	bDeadline := time.Now().Add(3 * time.Second)
+	qBytes, _ := json.Marshal(map[string]any{
+		"service": bstack.LookupService,
+		"query":   bstack.MarketQuery{Kind: bstack.KindWant, Domain: "bounty-ops", Limit: 10},
+	})
 	for time.Now().Before(bDeadline) {
-		bResp, bErr := http.Get(hubSrv.URL + "/bounties")
+		bResp, bErr := http.Post(hubSrv.URL+"/lookup", "application/json", bytes.NewReader(qBytes))
 		if bErr == nil {
-			var bountyDoc struct {
-				StandingBounties []any `json:"standingBounties"`
+			var ans struct {
+				Result []bstack.MarketEvent `json:"result"`
 			}
-			_ = json.NewDecoder(bResp.Body).Decode(&bountyDoc)
+			_ = json.NewDecoder(bResp.Body).Decode(&ans)
 			bResp.Body.Close()
-			if len(bountyDoc.StandingBounties) > 0 {
-				standingCount = len(bountyDoc.StandingBounties)
+			if len(ans.Result) > 0 {
+				standingCount = len(ans.Result)
 				break
 			}
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
 	if standingCount == 0 {
-		t.Fatalf("expected Hub GET /bounties standingBounties to expose Buyer's live StandingOrder WantAd (orderID=%s)", so.OrderID)
+		t.Fatalf("expected Hub POST /lookup ls_nektar to expose Buyer's live StandingOrder WantAd (orderID=%s)", so.OrderID)
 	}
 
 	// Seller comes online AFTER the WantAd was published and calls ArmSell -> sweeps ls_nektar!

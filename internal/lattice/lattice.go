@@ -607,6 +607,8 @@ func resolveDomainKeyFromClearance(shard string, epoch uint64, target string, cl
 	return zero, fmt.Errorf("%w: target domain %q", ErrDomainAccess, target)
 }
 
+const latticeClearanceOffice = "nektar_clearances"
+
 // SealClearanceForRecipient seals a Clearance bundle end-to-end to recipientPubHex using
 // LightBSV's canonical BRC-169 + BRC-78 `boxrec.SealEnvelope` (via `bstack.SealNativeBboxEnvelope`).
 func SealClearanceForRecipient(
@@ -623,9 +625,8 @@ func SealClearanceForRecipient(
 		return nil, err
 	}
 	defer core.ZeroBytes(raw)
-	office := bstack.NormalizeBboxOffice("nektar")
 	aad := core.Concat([]byte("nektar:lattice:clearance:v2"), core.Field([]byte(clr.Shard)), core.U64LE(clr.Epoch), core.Field([]byte(recipientPubHex)))
-	env, _, err := bstack.SealNativeBboxEnvelope(ctx, senderWallet, office, "clearance", senderPubHex, recipientPubHex, aad, raw, 1, 0)
+	env, _, err := bstack.SealNativeBboxEnvelope(ctx, senderWallet, latticeClearanceOffice, "clearance", senderPubHex, recipientPubHex, aad, raw, 1, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -641,9 +642,8 @@ func OpenSealedClearance(
 	epoch uint64,
 	sealed json.RawMessage,
 ) (*Clearance, error) {
-	office := bstack.NormalizeBboxOffice("nektar")
 	aad := core.Concat([]byte("nektar:lattice:clearance:v2"), core.Field([]byte(shard)), core.U64LE(epoch), core.Field([]byte(recipientPubHex)))
-	pt, err := bstack.OpenNativeBboxContent(ctx, recipientWallet, office, "clearance", senderPubHex, recipientPubHex, 1, 0, aad, sealed)
+	pt, err := bstack.OpenNativeBboxContent(ctx, recipientWallet, latticeClearanceOffice, "clearance", senderPubHex, recipientPubHex, 1, 0, aad, sealed)
 	if err != nil {
 		return nil, err
 	}

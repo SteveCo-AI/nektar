@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -38,10 +39,12 @@ func newServerHardeningFixture(t *testing.T) (*App, *store.DB) {
 	disc := discovery.New(mem, nil, nil)
 	broker := market.NewBroker(mem, mkt, disc, market.BrokerConfig{})
 	hubNode, err := hub.NewNode(hub.Config{Network: "memory", DBPath: ":memory:"})
-	if err != nil {
+	if err != nil && !errors.Is(err, hub.ErrHubRequiresUnix) {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = hubNode.Close() })
+	if hubNode != nil {
+		t.Cleanup(func() { _ = hubNode.Close() })
+	}
 
 	app, err := NewApp(mem, mkt, Config{
 		ToolPrices: map[string]uint64{"recall": 100},

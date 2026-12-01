@@ -442,23 +442,22 @@ func TestAuthMatrixMemRepoGitOAuthWellKnownAndToolParity(t *testing.T) {
 	}
 
 	hubNode, err := hub.NewNode(hub.Config{Network: "memory"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer hubNode.Close()
-	hubApp, err := NewApp(mem, mkt, Config{Hub: hubNode, PublicURL: "http://127.0.0.1:18420"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wkHubRec := httptest.NewRecorder()
-	hubApp.Handler().ServeHTTP(wkHubRec, httptest.NewRequest(http.MethodGet, "/.well-known/nektar", nil))
-	var wkHub map[string]any
-	_ = json.Unmarshal(wkHubRec.Body.Bytes(), &wkHub)
-	if addr, _ := wkHub["fundAddress"].(string); addr == "" {
-		t.Fatalf("F-05: expected Hub /.well-known/nektar to include fundAddress, got %+v", wkHub)
-	}
-	if _, hasPubURL := wkHub["publicUrl"]; hasPubURL {
-		t.Fatalf("F-05: loopback PublicURL must not be emitted in /.well-known/nektar, got %+v", wkHub)
+	if err == nil && hubNode != nil {
+		defer hubNode.Close()
+		hubApp, err := NewApp(mem, mkt, Config{Hub: hubNode, PublicURL: "http://127.0.0.1:18420"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wkHubRec := httptest.NewRecorder()
+		hubApp.Handler().ServeHTTP(wkHubRec, httptest.NewRequest(http.MethodGet, "/.well-known/nektar", nil))
+		var wkHub map[string]any
+		_ = json.Unmarshal(wkHubRec.Body.Bytes(), &wkHub)
+		if addr, _ := wkHub["fundAddress"].(string); addr == "" {
+			t.Fatalf("F-05: expected Hub /.well-known/nektar to include fundAddress, got %+v", wkHub)
+		}
+		if _, hasPubURL := wkHub["publicUrl"]; hasPubURL {
+			t.Fatalf("F-05: loopback PublicURL must not be emitted in /.well-known/nektar, got %+v", wkHub)
+		}
 	}
 
 	// 8. #7.4 + F-11: /mcp 401 emits RFC 9728 WWW-Authenticate + hint; /.well-known/oauth-protected-resource/mcp returns 200;

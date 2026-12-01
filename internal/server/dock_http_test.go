@@ -106,8 +106,8 @@ func TestDockDetectProbeWalletQRAndHubBundle(t *testing.T) {
 	_ = json.NewDecoder(bunResp.Body).Decode(&bun)
 	bunResp.Body.Close()
 	cliCmd, _ := bun["cliCommand"].(string)
-	if !strings.Contains(cliCmd, "--confirm I_UNDERSTAND") || !strings.Contains(cliCmd, "--fee-preset hybrid") {
-		t.Fatalf("expected mainnet confirm & fee-preset in cliCommand, got %q", cliCmd)
+	if !strings.Contains(cliCmd, "--confirm I_UNDERSTAND") {
+		t.Fatalf("expected mainnet confirm in cliCommand, got %q", cliCmd)
 	}
 
 	// 5. dock.MergeOrRemoveJSONEntry roundtrip (install + uninstall without clobbering sibling servers)

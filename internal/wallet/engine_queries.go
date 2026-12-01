@@ -84,7 +84,7 @@ func (e *Engine) Balance(ctx context.Context) (BalanceBreakdown, error) {
 		case BasketDefault:
 			b.DefaultCount += cnt
 			b.DefaultSats += sats
-		case BasketFunding:
+		case BasketFunding, BasketFundingLegacy:
 			b.FundingCount += cnt
 			b.FundingSats += sats
 		}

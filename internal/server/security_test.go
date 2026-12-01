@@ -123,15 +123,15 @@ func TestSecurityBoundariesAuthCSRFPaywallProxyAndLeakage(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	// 3. Unauthenticated GET /v1/chirp/{hash}: private hash returns 401, public allowlisted hash returns 200!
+	// 3. Retired GET /v1/chirp/{hash} on :18420 returns 404 for both private and public hashes (D6a)!
 	resp, _ = http.Get(ts.URL + "/v1/chirp/" + hex.EncodeToString(privHash[:]))
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on unauth private CHIRP fetch, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on retired /v1/chirp/ route, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 	resp, _ = http.Get(ts.URL + "/v1/chirp/" + hex.EncodeToString(pubHash[:]))
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on allowlisted public CHIRP fetch, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on retired /v1/chirp/ route, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 

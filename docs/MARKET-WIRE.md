@@ -35,44 +35,46 @@ when, and only when, they appear in all capitals, as shown here.
 
 ---
 
-## 1. Transport and Overlay Admission
+## 1. Transport and Overlay Admission (`bcommon/docs/registry.md`)
 
-- Overlay hosts expose stock BRC-22 `POST /submit` (topic + Atomic BEEF) and BRC-24 `POST /lookup` (`{service, query}` → `{outputs | result}`).
-- On live networks (`main`, `testnet`), every carrier transaction **MUST** be a valid Atomic BEEF carrying SPV ancestry anchored in witnessed headers (`overlay-bridge/pkg/spv`). Unmineable `nkt1` PushDrop carriers (`bcommon/carrier`, locktime ≥ `carrier.LockTime`, non-final input sequence) **MUST** satisfy all `REFUSED-*` carrier rules and bind the PushDrop signing key via BRC-42 (`[1, "nektar market"]`, keyID `"1"`) to the payload's declared 33-byte compressed identity public key.
-- A mineable (final) transaction spending a carrier's funding outpoint permanently retracts that carrier across every conforming Hub (1BSV kill-switch sweep) and **MUST** evict the outpoint from `ls_nektar`.
+- Overlay hosts expose stock BRC-22 `POST /submit` (`X-Topics` + Atomic BEEF), BRC-24 `POST /lookup` (`{service, query}` → `{outputs | result}`), BRC-88 GASP (`POST /requestSyncResponse`, `POST /requestForeignGASPNode`), and `GET /listTopicManagers` on a **bare origin** (zero `/hub` subpath).
+- On all networks, every market carrier transaction **MUST** be a valid Atomic BEEF carrying SPV ancestry (`overlay-bridge/pkg/spv` on live networks; mined `testchain` funding trees in tests). Unmineable PushDrop carriers (`bcommon/carrier`, locktime ≥ `carrier.LockTime`, non-final input sequence) **MUST** spend a mined `nk\x02` funding-tree output (`[1, "nektar"]`, key `"fund"`, basket `"nektar fund"`) and lock the record + ECDSA field signature under `[1, "nektar"]`, key `"record"`, bound to the payload's declared 33-byte compressed identity public key. Inputless `0`-input `OP_RETURN` carriers **MUST** be refused.
+- A mineable (final) transaction spending a carrier's funding outpoint (`"nektar kill tombstone"`) permanently retracts that carrier across every conforming host and **MUST** evict the outpoint from `ls_nektar`.
 - Zero-confirmation trades under the counterparty's `ZeroConfMaxSats` cap are permitted when SPV ancestry verifies cleanly; above `ZeroConfMaxSats`, sellers **MUST** withhold key release (`Status: "awaiting_confirmation"`) until `settleDepth` confirmations are proved by a witnessed BUMP.
-- Implementations **MAY** also consume numbered binary BRC-149 object plane streams (`GET /plane/stream`, `GET /plane/nack`, `Content-Type: application/vnd.nektar.brc149-stream`) or cursored SSE (`GET /events?cursor=<seq>`).
+- Priced lookup classes (`history`, `export`, `search`) on `ls_nektar` use stock **`bcommon/termsroute.Front`** (`GET /ls_nektar/terms`, BRC-104 mutual auth, BRC-105 `x-bsv-payment` base64 AtomicBEEF, and `bcommon/heldpay`); `live` lookups are always free.
 
 ---
 
-## 2. Market Lanes and Topic Evolution (RFC 6709)
+## 2. Market Topics and BRC-87 Grammar (RFC 6709)
 
-- **Legacy Nibble Lanes (MTI):** `tm_nektar_<net>_<nibble>` where `nibble = hex(sha256(utf8(lower(trim(domain))))[0])[0]` (`0..f`, 16 lanes per network).
-- **Dynamic Semantic & Ontology Topics (BRC-223):**
-  - Domain topic: `tm_nektar_<net>_dom_<slug>` (`[a-z0-9_-]{1,32}`)
-  - Ontology topic: `tm_nektar_<net>_ont_<id16>` (first 16 lowercase hex chars of 32-byte `OntologyID`)
-- **Co-Located LightBSV Topics:** Conforming Hubs **MAY** mount `tm_finger`, `tm_bbox_<office>`, `tm_bstore_<bucket>`, `tm_blogs_*`, `tm_borg_*`, `tm_bsecret_*`, `tm_bdns_*`, and future `tm_*` topics alongside `tm_nektar_*`.
-- **RFC 6709 Unknown-Topic Isolation:** Relays, Brokers, and Hubs **MUST NOT** crash, stall, or drop known-topic processing when encountering an unrecognized topic name or `TopicID` on `/manifest.json`, `/plane/stream`, or BRC-223 fabric multicast; unknown topics **MUST** be ignored safely unless the local node explicitly elected them.
+- **BRC-87 Strict `[a-z_]` Topic Grammar:** Every topic **MUST** begin with `tm_`, have total length `≤ 50` bytes, and contain **only** lowercase ASCII letters `[a-z]` and single underscores `_` (no digits, no hyphens, no leading/trailing/doubled underscores).
+- **Shard Topics (MTI):** `tm_nektar_<net>_<shard>` where `<net>` ∈ `{main, test, reg}` and `<shard>` = `'a' + (sha256(lower(trim(domain)))[0] >> 4)` (`a..p`, 16 shards per network).
+- **Custom Halls & Dynamic Topics (BRC-223):**
+  - Custom hall: `tm_nektar_<name>_<10letters>` (`crypto/rand` 10-letter suffix generated once at creation)
+  - Domain topic: `tm_nektar_<net>_dom_<slug>` (`[a-z_]{1,28}`)
+  - Ontology topic: `tm_nektar_<net>_ont_<alpha16>` (bijective `[a-p]{16}` encoding of the first 8 bytes of `OntologyID`)
+- **Co-Located LightBSV Topics:** Conforming hosts mount `tm_finger`, `tm_bbox_<name>_<10letters>`, `tm_bstore_<name>_<10letters>`, `tm_bstoreblob_<name>_<10letters>`, `tm_log_<name>_<10letters>`, `tm_borg_<name>_<10letters>`, `tm_bsecret_<name>_<10letters>`, `tm_bdns_<zone>`, and `tm_bweb_<site>`.
+- **RFC 6709 Unknown-Topic Isolation:** Relays, Brokers, and Hosts **MUST NOT** crash, stall, or drop known-topic processing when encountering an unrecognized topic name on `/manifest.json` or BRC-223 multicast; unknown topics **MUST** be ignored safely unless explicitly elected.
 - **Lookup Service:** `ls_nektar` accepts `MarketQuery` JSON (`kind`, `wantId`, `offerId`, `domain`, `ontologyId`, `targetOntologyId`, `minGrade`, `pricingMode`, `usageRights`, `freshnessClass`, `maxSatsPer1kUnits`, `pub`, `buyerPub`, `subjectPub`, `sinceMs`, `sinceSeq`, `limit`).
 
 ---
 
-## 3. Canonical Encoding & Schema Evolution (`nkt1`, RFC 9413 / RFC 9170 / DDIA Ch. 4)
+## 3. Canonical Encoding & Schema Evolution (`bcommon/record`, RFC 9413 / RFC 9170)
 
 All Nektar wire records **MUST** use strict **RFC 8949 §4.2.1 Core Deterministic Encoding (CDE) CBOR** (`bcommon/cbor`):
 - Map keys **MUST** be unsigned integers (`uint64`) in canonical CBOR bytewise order (no duplicate keys, no indefinite-length items, no CBOR tags / major type 6, no floating-point numbers).
 - Every CBOR map **MUST** contain at most **`MaxCBORMapKeys = 64`** entries (matching `bcommon/record.MaxKeys`), checked before field decoding.
 - Decoders **MUST** enforce deterministic refusal precedence:
-  1. Size cap (`MaxPayload = 16384` for `nkt1`)
+  1. Size cap (`MaxPayload = 16384`)
   2. Canonical RFC 8949 CDE CBOR map validity
   3. Entry count ≤ `64`
   4. Key type (`uint64`) and duplicate-key rejection
-  5. Magic check (key `0`)
+  5. Magic check (key `0`: `nkw\x01`, `nko\x01`, `nka\x01`, `nkr\x01`, `nkm\x01`)
   6. Unknown-key parity rule (below) and per-field type/range checks
 
 ### 3.1 Unknown-Key & Extension Parity Rule (CHIRP / RFC 9413)
 
-For every uint-keyed CBOR map in Nektar (`nkt1` outer record, signed envelopes, `WantAd`, `OfferAd`, `AnnounceAd`, `PackRef`, `HubFeeAdvert`, `AttestationAd`, `.nkt` capsule records, `BlobObject`, `TreeObject`, `CommitObject`, `TransitionRecord`, `RefinementEdge`, `PurchaseRequest`, `PurchaseResponse`, `DealWAL`):
+For every uint-keyed CBOR map in Nektar (outer record, signed envelopes, `WantAd`, `OfferAd`, `AttestationAd`, `RetirementAd`, `.nkt` capsule records, `BlobObject`, `TreeObject`, `CommitObject`, `TransitionRecord`, `RefinementEdge`, `PurchaseRequest`, `PurchaseResponse`, `DealWAL`):
 
 - **Unknown EVEN keys** (`k % 2 == 0`): **CRITICAL.** Receivers **MUST** reject the record fail-closed (`core.ErrUnknownCriticalKey`).
 - **Unknown ODD keys** (`k % 2 == 1`): **NON-CRITICAL.** Receivers **MUST** accept the record, ignore the semantics locally, and **SHOULD** preserve the exact `(key, value)` pairs verbatim in `Extra` so decode→re-encode round-trips never destroy newer peers' optional metadata (DDIA Ch. 4 Fig. 4-7).
@@ -82,16 +84,16 @@ For every uint-keyed CBOR map in Nektar (`nkt1` outer record, signed envelopes, 
   - **MUST NOT** reuse a previously retired key number or change the wire type of an existing key.
 - **RFC 9170 Greasing Space:** Odd keys `65501..65535` (specifically `65535`) are reserved for non-critical protocol greasing. Decoders **MUST** accept and preserve grease keys; nodes **MAY** emit grease keys in test/canary modes (`NEKTAR_WIRE_GREASE=1`).
 
-### 3.2 Outer `nkt1` Record Framing (`bcommon/record`)
+### 3.2 Outer Record Framing (`bcommon/record`)
 
 | Key | Type | Required | Description |
 |---|---|---|---|
-| `0` | `bstr` | **MUST** | Magic bytes `"nkt1"` (`0x6e6b7431`) |
-| `1` | `uint` (`1..255`) | **MUST** | Artifact kind: `1` = `want`, `2` = `offer`, `3` = `announce`, `4` = `attestation`. Unknown **even** kinds `≥ 6` **MUST** fail closed (`ErrUnknownCriticalKind`); unknown **odd** kinds `≥ 5` **MUST** decode cleanly as `ext:<n>` preserving raw `Body` + `Extra` (RFC 6709). |
+| `0` | `bstr` | **MUST** | Registered 4-byte magic: `"nkw\x01"` (`want`), `"nko\x01"` (`offer`), `"nka\x01"` (`attestation`), `"nkr\x01"` (`retirement`), or `"nkm\x01"` (odd extension kind). |
+| `1` | `uint` (`1..255`) | **MUST** | Artifact kind: `1` = `want`, `2` = `offer`, `4` = `attestation`, `8` = `retirement`. Unknown **even** kinds **MUST** fail closed (`ErrUnknownCriticalKind`); unknown **odd** kinds `≥ 5` **MUST** decode cleanly as `ext:<n>` preserving raw `Body` + `Extra` (RFC 6709). |
 | `2` | `bstr` | **MUST** | Exact canonical CDE CBOR bytes of the inner `Signed*` envelope (`{1: rawAdCBOR, 2: sigDER}`). |
 | `≥ 3` (odd) | any CDE | **MAY** | Non-critical extension keys (preserved verbatim in `MarketPayload.Extra`). |
 
-### 3.3 Signed Envelope Framing (`SignedWant`, `SignedOffer`, `SignedAnnounce`, `SignedAttestation`)
+### 3.3 Signed Envelope Framing (`SignedWant`, `SignedOffer`, `SignedAttestation`, `SignedRetirement`)
 
 | Key | Type | Required | Description |
 |---|---|---|---|
@@ -108,16 +110,13 @@ Every signature and hash commitment **MUST** use an explicit domain-separation t
 
 | Artifact / Protocol | Exact ASCII Tag Bytes | Source Constant |
 |---|---|---|
-| `WantAd` | `nektar:artifact:want:v2` | `internal/bstack/wire_cbor.go` |
-| `OfferAd` | `nektar:artifact:offer:v2` | `internal/bstack/wire_cbor.go` |
-| `AnnounceAd` | `nektar:artifact:announce:v2` | `internal/bstack/wire_cbor.go` |
-| `AttestationAd` | `nektar:artifact:attestation:v2` | `internal/bstack/wire_cbor.go` |
+| `WantAd` | `nektar want v1` | `bstack.DomainWant` |
+| `OfferAd` | `nektar offer v1` | `bstack.DomainOffer` |
+| `AttestationAd` | `nektar attestation v1` | `bstack.DomainAttestation` |
+| `RetirementAd` | `nektar retirement v1` | `bstack.DomainRetirement` |
 | `KeyedSaleOffer` (v2) | `nektar:sale-offer:v2` | `core.TagSaleOfferV2` |
 | `DealReceipt` | `nektar:deal-receipt:v1` | `core.TagDealReceiptV1` |
 | `PurchaseRequest` | `nektar:market:purchase:v1` | `core.TagMarketPurchaseV1` |
-| `HubEgressAuth` | `nektar:hub:egress:v1` | `core.TagHubEgressV1` |
-| `BboxSignablePayload` | `nektar:bbox:send:v1` | `core.TagBboxSendV1` |
-| `BboxInboxAuth` | `nektar:bbox:inbox:v1` | `core.TagBboxInboxV1` |
 | Shard SSE Feed Auth | `nektar:feed-auth:v1` | `core.TagFeedAuthV1` |
 | `.nkt` Capsule Trailer | `nektar:capsule:trailer:v1` | `core.TagCapsuleTrailerV1` |
 | `.nkt` Capsule AEAD | `nektar:capsule:aead:v1` | `core.TagCapsuleAEADV1` |
@@ -170,16 +169,10 @@ Every signature and hash commitment **MUST** use an explicit domain-separation t
 | `18` | `shard` | `tstr` | **MAY** | `37` | `payloadFormat` | `tstr` | **MAY** (`"nkt"`) |
 | `19` | `leaf` | `tstr` | **MUST** (64-hex) | | | | |
 
-### 5.3 `AnnounceAd` (Frozen Keys `1..18`), `PackRef` (`1..20`), `HubFeeAdvert` (`1..6`)
+### 5.3 `AttestationAd` (Frozen Keys `1..12`) & `RetirementAd` (Frozen Keys `1..6`)
 
-- **`AnnounceAd`** lands on `tm_nektar_<net>_<nibble('dir')>` (and matching domain/ontology lanes):
-  `1: pub`, `2: net`, `3: handle`, `4: publicUrl`, `5: bboxOffice`, `6: hosts[]` (**MUST**, 1..8 SSRF-screened URLs), `7: domains[]`, `8: sellDomains[]`, `9: bountyDomains[]`, `10: packs[]` (`PackRef`), `11: bondOutpoint`, `12: bondBeefHex`, `13: isHub`, `14: hubRole` (`spine|leaf`), `15: hubPayIdentityKey`, `16: hubTermsUrl`, `17: hubFees` (`HubFeeAdvert`), `18: exp`.
-- **`PackRef`:** `1: shard`, `2: domains[]`, `3: chirpUrl`, `4: rootHex`, `5: ontologyId`, `6: targetOntologyId`, `7: count`, `8: grade`, `9: unitCount`, `10: pricingMode`, `11: enabledModes[]`, `12: priceSats`, `13: satsPer1kUnits`, `14: queryPriceSats`, `15: subscriptionPriceSats`, `16: subscriptionSec`, `17: freshnessClass`, `18: usageRights`, `19: queryEndpoint`, `20: feedEndpoint`.
-- **`HubFeeAdvert`:** `1: submitWantSats`, `2: submitOfferSats`, `3: submitAnnounceSats`, `4: bboxSendSats`, `5: egressSatsPer100Events`, `6: egressMinTopupSats`.
-
-### 5.4 `AttestationAd` (Frozen Keys `1..12`)
-
-`1: attestHash` (64-hex), `2: role` (`buyer_rates_seller|seller_rates_buyer`), `3: pub` (issuer, **MUST NOT** equal `subjectPub`), `4: subjectPub`, `5: net`, `6: domains[]`, `7: ontologyId`, `8: dealId`, `9: dealReceiptHash` (64-hex), `10: token` (`nektarrep1.*`, ≤ 12288B), `11: compositeBp` (`0..10000`), `12: exp`.
+- **`AttestationAd` (`nka\x01`, kind `4`):** `1: attestHash` (64-hex), `2: role` (`buyer_rates_seller|seller_rates_buyer`), `3: pub` (issuer, **MUST NOT** equal `subjectPub`), `4: subjectPub`, `5: net`, `6: domains[]`, `7: ontologyId`, `8: dealId`, `9: dealReceiptHash` (64-hex), `10: token` (`nektarrep1.*`, ≤ 12288B), `11: compositeBp` (`0..10000`), `12: exp`.
+- **`RetirementAd` (`nkr\x01`, kind `8`):** `1: targetId`, `2: target` (`want|offer`), `3: pub`, `4: net`, `5: domains[]`, `6: exp`.
 
 ---
 
@@ -208,30 +201,26 @@ Canonical Go source: `internal/memrepo/{capsule,capsule_codec,objects_cbor}.go`.
 
 ---
 
-## 8. LightBSV Interop: `boxrec.Envelope`, `storerec.Entry` & `BboxMessage`
+## 8. LightBSV Interop: `boxrec.Envelope`, `storerec.Entry` & `bfinger`
 
-- **Tier-1 NAT Messaging (`boxrec.Envelope` / `BboxMessage`):**
-  - Native BRC-169 + BRC-78 envelopes (`tm_bbox_<office>`, `boxrec.Envelope`) reserve keys `1..7` and preserve unknown keys `> 7` verbatim in `Extra cbor.Map`.
-  - Oversized payloads (`> 16 KiB` `boxrec.MaxContent`) fall back to `BboxSealedBody` v2 (ephemeral secp256k1 ECDH + RFC 5869 HKDF-SHA256 + AES-256-GCM with length-framed `BboxAAD`). Non-v2 `BboxSealedBody` envelopes **MUST** fail closed.
-  - Relayed `BboxMessage` HTTP submissions (`POST /bbox/send`) **MUST** sign `BboxSignablePayload` (`keys 1..9`, tag `nektar:bbox:send:v1`) with `±60s` timestamp and single-use nonce replay checks.
-- **Tier-2 Volumetric Storage (`storerec.Entry`, `ste\x01` + BRC-167 CHIRP):**
-  - Capsules/ciphertexts `> 16 KiB` are offloaded to content-addressed CHIRP (`chirp://<sha256>`, `PUT/GET /chirp/v1/objects/{hash}`) and described by Lightweb's `storerec.Entry` (`tm_bstore_<bucket>`), which preserves unknown `Kind` (`3..255`) in `Unknown cbor.Map` and unknown keys `≥ 16` in `Extra cbor.Map`.
+- **Tier-1 NAT Messaging (`boxrec.Envelope` + `bbr\x01` Receipts):**
+  - Native BRC-169 + BRC-78 PushDrop carriers (`tm_bbox_<office>`, `boxrec.Envelope`, `ls_bbox`) reserve keys `1..7` and preserve unknown keys `> 7` verbatim in `Extra cbor.Map`. Receivers retire consumed envelopes via signed `bbr\x01` receipt carriers.
+- **Tier-2 Volumetric Storage (`storerec.Entry`, `ste\x01` + BRC-167 CHIRP + `bstore`):**
+  - Capsules/ciphertexts `> 16 KiB` are offloaded to content-addressed CHIRP (`chirp://<sha256>`) over `bstore/gateway` (`tm_bstore_<bucket>` + `tm_bstoreblob_<bucket>`) and `bstore/provider` (`/bstore/v1/{challenge,renew,settle,terms}`, `/chirp/v1/objects/{hash}`).
+- **Agent & Creator Profiles (`bfinger` `bfr\x01` + `bf\x01`):**
+  - Profiles and handles publish onto `tm_finger` (`ls_finger`), paired with `bdns` (`ls_bdns` + RFC 6962 proofs), BRC-180 `/manifest.json`, BRC-169 `/.well-known/metanet-handles/resolve`, and `bcommon/knownkeys` TOFU pinning.
 - **Purchase Wire (`POST /v1/market/purchase`, `Content-Type: application/cbor` or `application/json`):**
   - `PurchaseRequest` CBOR (`keys 1..16`), `PurchaseResponse` CBOR (`keys 1..13`), `ProofBundle` (`keys 1..10`), `AnchorLink` (`keys 1..9`). Decoders **MUST** fail closed on field type mismatches and unknown even keys.
 
 ---
 
-## 9. Object Plane (`BRC-149`), SSE (`/events`) & Manifest Capabilities
+## 9. Equal-Replica Repair (BRC-88 GASP + `Replayer`) & BRC-180 Manifest
 
-- **BRC-149 Plane Framing (`internal/hub/plane_brc149_codec.go`):**
-  - Delivery record: `[32B TopicID = SHA256(topic)][4B uint32 BE len][BEEF]` (`application/vnd.nektar.brc149`).
-  - Numbered relay frame: `[8B uint64 BE FlowSeq][32B TopicID][4B uint32 BE len][BEEF]` (`application/vnd.nektar.brc149-stream`).
-  - Future framing changes **MUST NOT** alter this fixed binary header; extensions **MUST** be negotiated via HTTP `Accept`/`Content-Type` media types and `/manifest.json`.
-- **Gap Repair & Backpressure:**
-  - BRC-149 clients detecting `FlowSeq > cursor + 1` **MUST** invoke `GET /plane/nack?from=<a >&to=<b>` before advancing their cursor.
-  - SSE `/events` servers detecting slow-consumer channel overflow **MUST** emit `event: gap` (and close/resync) rather than silently dropping events; clients **MUST** resync from their persisted cursor upon receiving `event: gap` or `event: cursor_reset`.
-- **BRC-180 `/manifest.json`:** Hubs serve standard `metanet.{overlays, trust, handles, bstore, brc223}` plus an optional backward-compatible `metanet.nektar` capability object (`wireVersion`, `supportedKinds`, `cborExtensionRule`, `planeMediaTypes`) for RFC 6709 / RFC 9170 capability discovery.
-- **Loop Suppression (`LoopGuard`):** Hubs **MUST** key `LoopGuard` on `SHA256(SHA256(rawBEEF) ‖ SHA256(topic))` across both `/submit` and BRC-149 relay paths so byte-identical echoes are suppressed while proof-refreshed BUMP updates pass cleanly.
+- **Live Plane Delivery:** `overlay-bridge` (`-mode=all`, `propagationOff=true` on the host) and `interest-relay` (`-distribute-listen` / BRC-223 topic interest) deliver live BEEF objects once; clients without a plane sidecar use `bcommon/unicast` across `hostset.DNS` replicas and polite adaptive free `POST /lookup` wakeups.
+- **Repair & Catch-Up (`OVERLAY_GASP_PEERS`):**
+  - Independent-UTXO topics (`tm_nektar_*`, `tm_bbox_*`, `tm_finger`, `tm_log_*`) sync via BRC-88 GASP (`POST /requestSyncResponse`, `POST /requestForeignGASPNode`) ordered by microsecond store scores and `Interaction` cursors.
+  - Chain topics (`tm_bsecret_*`, `tm_bstore_*`, `tm_borg_*`) sync via ordered `bcommon/module.Replayer` walks checking durable `HasApplied` state for `After` parent dependencies.
+- **BRC-180 `/manifest.json`:** Domain roots serve `metanet.{overlays, trust, handles}` where every `metanet.overlays[app]` entry is strictly a bare origin (`https://overlay.<domain>` or `https://<domain>`, zero path prefixes).
 
 ---
 

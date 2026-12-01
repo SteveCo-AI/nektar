@@ -33,6 +33,42 @@ func makeDNSTXTData(t *testing.T, s string) zonerec.Data {
 	return zonerec.Data{{Bytes: wire}}
 }
 
+func publishTestPeerWithFinger(t *testing.T, ctx context.Context, disc *Service, hostURL, handle, publicURL string) {
+	t.Helper()
+	w := bstack.WantAd{
+		WantID:   "want-peer-" + handle + "-" + disc.AnnouncePubHex()[:8],
+		Pub:      disc.AnnouncePubHex(),
+		Net:      "memory",
+		Domains:  []string{"ops"},
+		Query:    "peer presence",
+		MaxSats:  50,
+		Revision: 1,
+		Exp:      time.Now().Add(time.Hour).UnixMilli(),
+	}
+	sig, err := bstack.SignArtifactWithSigner(disc.signer, w)
+	if err != nil {
+		t.Fatalf("SignArtifactWithSigner: %v", err)
+	}
+	payload, err := bstack.NewWantPayload(bstack.SignedWant{Want: w, Sig: sig})
+	if err != nil {
+		t.Fatalf("NewWantPayload: %v", err)
+	}
+	beef, _, _, err := disc.CarrierTree(nil).MintCarrier(ctx, payload)
+	if err != nil {
+		t.Fatalf("MintCarrier: %v", err)
+	}
+	if err := disc.SubmitBEEF(ctx, hostURL, beef, []string{bstack.LaneOf("memory", "ops")}); err != nil {
+		t.Fatalf("SubmitBEEF: %v", err)
+	}
+	fields := map[string]string{"handle": handle}
+	if publicURL != "" {
+		fields["publicUrl"] = publicURL
+	}
+	if _, err := disc.PublishFingerProfileCtx(ctx, fields); err != nil {
+		t.Fatalf("PublishFingerProfileCtx(%s): %v", handle, err)
+	}
+}
+
 func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
 	ctx := context.Background()
 	hNode, err := hub.NewNode(hub.Config{
@@ -42,22 +78,19 @@ func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
 		EnableBstore: true,
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skip(err)
+		}
 		t.Fatalf("NewNode: %v", err)
 	}
 	defer hNode.Close()
 	hubSrv := httptest.NewServer(hNode.Handler())
 	defer hubSrv.Close()
 
-	// 1. Alice legitimately claims alice@nektar.run first.
+	// 1. Alice legitimately claims alice@nektar.run first via bfinger + ls_nektar.
 	aliceMem := newNodeMem(t)
 	aliceDisc := New(aliceMem, []string{hubSrv.URL}, nil)
-	if _, err := aliceDisc.PublishAnnounce(ctx, bstack.AnnounceAd{
-		Handle:    "alice@nektar.run",
-		PublicURL: "http://127.0.0.1:19001",
-		Hosts:     []string{hubSrv.URL},
-	}); err != nil {
-		t.Fatalf("alice PublishAnnounce: %v", err)
-	}
+	publishTestPeerWithFinger(t, ctx, aliceDisc, hubSrv.URL, "alice@nektar.run", "http://127.0.0.1:19001")
 
 	buyerMem := newNodeMem(t)
 	buyerDisc := New(buyerMem, []string{hubSrv.URL}, nil)
@@ -69,17 +102,11 @@ func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
 		t.Fatalf("expected Alice to own alice@nektar.run, got ok=%v peer=%+v", ok, gotAlice)
 	}
 
-	// 2. Mallory attempts to spoof alice@nektar.run with a later Exp timestamp!
+	// 2. Mallory attempts to spoof alice@nektar.run after Alice is TOFU-pinned!
 	malloryMem := newNodeMem(t)
 	malloryDisc := New(malloryMem, []string{hubSrv.URL}, nil)
-	if _, err := malloryDisc.PublishAnnounce(ctx, bstack.AnnounceAd{
-		Handle:    "alice@nektar.run",
-		PublicURL: "http://127.0.0.1:6666",
-		Hosts:     []string{hubSrv.URL},
-		Exp:       time.Now().Add(23 * time.Hour).UnixMilli(),
-	}); err != nil {
-		t.Fatalf("mallory PublishAnnounce: %v", err)
-	}
+	publishTestPeerWithFinger(t, ctx, malloryDisc, hubSrv.URL, "alice@nektar.run", "http://127.0.0.1:6666")
+
 	if _, err := buyerDisc.DiscoverPeers(ctx, nil); err != nil {
 		t.Fatalf("post-spoof DiscoverPeers: %v", err)
 	}
@@ -93,8 +120,8 @@ func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
 	// 3. Two simultaneous unpinned claimants for contested@nektar.run MUST fail closed for both.
 	eve1 := New(newNodeMem(t), []string{hubSrv.URL}, nil)
 	eve2 := New(newNodeMem(t), []string{hubSrv.URL}, nil)
-	_, _ = eve1.PublishAnnounce(ctx, bstack.AnnounceAd{Handle: "contested@nektar.run", Hosts: []string{hubSrv.URL}})
-	_, _ = eve2.PublishAnnounce(ctx, bstack.AnnounceAd{Handle: "contested@nektar.run", Hosts: []string{hubSrv.URL}})
+	publishTestPeerWithFinger(t, ctx, eve1, hubSrv.URL, "contested@nektar.run", "")
+	publishTestPeerWithFinger(t, ctx, eve2, hubSrv.URL, "contested@nektar.run", "")
 
 	freshObserver := New(newNodeMem(t), []string{hubSrv.URL}, nil)
 	if _, err := freshObserver.DiscoverPeers(ctx, nil); err != nil {
@@ -166,7 +193,7 @@ func TestBdnsZoneVerifyProofHandleBwebAndGuard(t *testing.T) {
 			Name: zonerec.Name{"_handle", "alice"},
 			Type: DNSTypeTXT,
 			TTL:  300,
-			Data: []zonerec.Data{makeDNSTXTData(t, "v=nkt1 pub="+alicePubHex+" box=nektar_nektarbbox")},
+			Data: []zonerec.Data{makeDNSTXTData(t, "v=nkt1 pub="+alicePubHex+" box=nektar_abcdefghij")},
 		},
 	}
 	zonerec.SortLeaves(leaves)

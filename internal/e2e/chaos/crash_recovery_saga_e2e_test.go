@@ -95,6 +95,7 @@ func TestMidDealDaemonCrashRestartZeroDoubleSpendAndUncertainBroadcastE2E(t *tes
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(market.PurchaseResponse{
+					OK:        true,
 					Status:    "awaiting_confirmation",
 					OfferID:   req.OfferID,
 					ClaimTxID: req.TxID,

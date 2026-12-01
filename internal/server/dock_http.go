@@ -149,8 +149,8 @@ func (a *App) handleDockProbe(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) attachDockProbeReceipt(ctx context.Context, cc CallerContext, first memory.RecalledFragment, out map[string]any) {
 	snippet := strings.TrimSpace(first.Text)
-	if len(snippet) > 90 {
-		snippet = snippet[:90]
+	if idx := strings.Index(snippet, ". "); idx > 0 {
+		snippet = snippet[:idx+1]
 	}
 	gaIn := memory.GroundedAnswerInput{
 		AutoAnchor:           true,

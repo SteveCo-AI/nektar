@@ -36,10 +36,11 @@ const (
 // Standard spending baskets plus Nektar's static BRC-43 funding basket.
 // Any custom application basket is never auto-spent for fees (per BRC-46 / BRC-100).
 const (
-	BasketDefault = "default"
-	BasketReserve = "reserve"
-	BasketFuel    = "fuel"
-	BasketFunding = "nektar fund"
+	BasketDefault       = "default"
+	BasketReserve       = "reserve"
+	BasketFuel          = "fuel"
+	BasketFunding       = "nektar fund"
+	BasketFundingLegacy = "nektar funding"
 )
 
 // Key kinds exposed in UTXO listings.
@@ -458,7 +459,7 @@ type SyncReport struct {
 
 // IsSpendingBasket reports whether basket is part of the wallet's spendable balance.
 func IsSpendingBasket(basket string) bool {
-	return basket == BasketDefault || basket == BasketReserve || basket == BasketFuel || basket == BasketFunding
+	return basket == BasketDefault || basket == BasketReserve || basket == BasketFuel || basket == BasketFunding || basket == BasketFundingLegacy
 }
 
 // SafeAtomicBEEF encodes tx as a strict BRC-95 AtomicBEEF via lightwebinc/bcommon/funding.BEEF

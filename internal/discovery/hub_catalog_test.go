@@ -12,67 +12,63 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-func TestDefaultSeedHostsIncludesFullFleet(t *testing.T) {
+func TestDefaultSeedHostsBareOrigins(t *testing.T) {
 	seeds := DefaultSeedHosts("testnet")
-	if len(seeds) < 6 {
-		t.Fatalf("expected >=6 default testnet fleet hubs, got %d: %v", len(seeds), seeds)
+	if len(seeds) != 1 || seeds[0] != "https://testnet-overlay.nektar.run" {
+		t.Fatalf("expected bare-origin testnet seed https://testnet-overlay.nektar.run, got %v", seeds)
 	}
-	wantTestnetFirst := "https://testnet.nektar.run/hub"
-	if seeds[0] != wantTestnetFirst {
-		t.Fatalf("expected primary testnet spine %q first, got %q", wantTestnetFirst, seeds[0])
-	}
-	wantMainFirst := "https://nektar.run/hub"
-	if mainSeeds := DefaultSeedHosts("main"); len(mainSeeds) != 1 || mainSeeds[0] != wantMainFirst {
-		t.Fatalf("unexpected mainnet seeds: %v", mainSeeds)
+	if mainSeeds := DefaultSeedHosts("main"); len(mainSeeds) != 1 || mainSeeds[0] != "https://overlay.nektar.run" {
+		t.Fatalf("expected bare-origin mainnet seed https://overlay.nektar.run, got %v", mainSeeds)
 	}
 }
 
 func TestProbeHubCatalogAndConnectAllReachable(t *testing.T) {
-	// 1. Healthy matching-network Spine hub
-	spineSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// 1. Healthy matching-network priced overlay host (`termsroute` on /ls_nektar/terms)
+	paidSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/hub/v1/health":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "network": "memory"})
-		case "/hub/v1/terms":
+		case "/readyz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/listTopicManagers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"tm_nektar_reg_a": map[string]any{"name": "nektar"}})
+		case "/ls_nektar/terms":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"network": "memory",
-				"hubRole": "spine",
-				"fees": map[string]uint64{
-					"submit:want":  5,
-					"submit:offer": 2,
-					"bbox:send":    2,
-				},
-				"egress": map[string]uint64{
-					"satsPer100Events": 10,
-					"minTopupSats":     20,
+				"prices": map[string]uint64{
+					"history": 5,
 				},
 			})
 		default:
 			http.NotFound(w, r)
 		}
 	}))
-	defer spineSrv.Close()
+	defer paidSrv.Close()
 
-	// 2. Healthy matching-network Leaf hub
-	leafSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// 2. Healthy matching-network free overlay host
+	freeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/hub/v1/health":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "network": "memory"})
-		case "/hub/v1/terms":
-			_ = json.NewEncoder(w).Encode(map[string]any{"network": "memory", "hubRole": "leaf", "feePreset": "free"})
+		case "/readyz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/listTopicManagers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"tm_nektar_reg_b": map[string]any{"name": "nektar"}})
+		case "/ls_nektar/terms":
+			_ = json.NewEncoder(w).Encode(map[string]any{"prices": map[string]uint64{}})
 		default:
 			http.NotFound(w, r)
 		}
 	}))
-	defer leafSrv.Close()
+	defer freeSrv.Close()
 
-	// 3. Mismatched-network hub (must NOT be auto-connected!)
+	// 3. Mismatched-network overlay host (mainnet topics on a memory/regtest node -> must NOT be auto-connected!)
 	wrongNetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/hub/v1/health":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "network": "main"})
-		case "/hub/v1/terms":
-			_ = json.NewEncoder(w).Encode(map[string]any{"network": "main", "hubRole": "leaf", "feePreset": "hybrid"})
+		case "/readyz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/listTopicManagers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"tm_nektar_main_a": map[string]any{"name": "nektar"}})
+		case "/ls_nektar/terms":
+			_ = json.NewEncoder(w).Encode(map[string]any{"prices": map[string]uint64{"history": 10}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -94,40 +90,38 @@ func TestProbeHubCatalogAndConnectAllReachable(t *testing.T) {
 		t.Fatalf("memory.New: %v", err)
 	}
 
-	// Seed spine as envHost, leaf and wrongNet as blocked/known candidates so ConnectAllReachable tests filtering.
-	svc := New(mem, []string{spineSrv.URL + "/hub"}, spineSrv.Client())
-	_ = db.BlockHost(leafSrv.URL + "/hub")
-	_ = db.BlockHost(wrongNetSrv.URL + "/hub")
+	svc := New(mem, []string{paidSrv.URL}, paidSrv.Client())
+	_ = db.BlockHost(freeSrv.URL)
+	_ = db.BlockHost(wrongNetSrv.URL)
 
 	catalog := svc.ProbeHubCatalog(context.Background(), true)
 	if len(catalog) != 3 {
 		t.Fatalf("expected 3 catalog hubs, got %d: %+v", len(catalog), catalog)
 	}
-	// Spine must sort first as connected + reachable + spine with parsed exact satoshi fees.
-	if catalog[0].Role != "spine" || !catalog[0].Reachable || !catalog[0].Connected {
-		t.Fatalf("expected healthy connected spine first, got %+v", catalog[0])
+	if !catalog[0].Reachable || !catalog[0].Connected {
+		t.Fatalf("expected healthy connected overlay host first, got %+v", catalog[0])
 	}
-	if catalog[0].Fees == nil || catalog[0].Fees.EgressSatsPer100 != 10 {
-		t.Fatalf("expected parsed exact satoshi egress fees (10), got %+v", catalog[0].Fees)
+	if catalog[0].Fees == nil || catalog[0].Fees.Prices["history"] != 5 {
+		t.Fatalf("expected parsed termsroute history price (5), got %+v", catalog[0].Fees)
 	}
-	if catalog[0].FeePreset != "lightbsv_egress" {
-		t.Fatalf("expected inferred lightbsv_egress fee preset, got %q", catalog[0].FeePreset)
+	if catalog[0].FeePreset != "termsroute" {
+		t.Fatalf("expected inferred termsroute fee preset, got %q", catalog[0].FeePreset)
 	}
 
 	connected, skipped, updated := svc.ConnectAllReachable(context.Background())
 	if len(connected) != 2 {
-		t.Fatalf("expected 2 matching-network hubs connected (spine+leaf), got connected=%v skipped=%v", connected, skipped)
+		t.Fatalf("expected 2 matching-network overlay hosts connected, got connected=%v skipped=%v", connected, skipped)
 	}
-	if len(skipped) != 1 || skipped[0] != wrongNetSrv.URL+"/hub" {
-		t.Fatalf("expected wrong-network hub skipped, got %v", skipped)
+	if len(skipped) != 1 || skipped[0] != wrongNetSrv.URL {
+		t.Fatalf("expected wrong-network overlay host skipped, got %v", skipped)
 	}
 	mismatchFound := false
 	for _, h := range updated {
-		if h.URL == wrongNetSrv.URL+"/hub" && h.NetworkMismatch && !h.Connected {
+		if h.URL == wrongNetSrv.URL && h.NetworkMismatch && !h.Connected {
 			mismatchFound = true
 		}
 	}
 	if !mismatchFound {
-		t.Fatalf("expected wrong-network hub marked NetworkMismatch & disconnected, got %+v", updated)
+		t.Fatalf("expected wrong-network overlay host marked NetworkMismatch & disconnected, got %+v", updated)
 	}
 }

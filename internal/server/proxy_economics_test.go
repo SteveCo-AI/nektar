@@ -56,8 +56,9 @@ func TestAutonomousHTTPAndDashboardStateEndpoints(t *testing.T) {
 
 	// Seed a private working fact so POST /v1/distill/run promotes it!
 	_, err = mem.Remember(ctx, memory.RememberInput{
-		Shard: "dev-work",
-		Text:  "BSV SPV verification checks Merkle paths offline against headers without trusting any RPC.",
+		Shard:      "dev-work",
+		Text:       "BSV SPV verification checks Merkle paths offline against headers without trusting any RPC.",
+		AutoAnchor: true,
 	})
 	if err != nil {
 		t.Fatal(err)

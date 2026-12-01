@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -36,8 +37,11 @@ func TestUnifiedServerRESTA2AProxyPaywallAndDashboard(t *testing.T) {
 	}
 	mkt := market.NewEngine(mem, market.DefaultPolicy())
 	hubNode, err := hub.NewNode(hub.Config{Network: "regtest", EnableFinger: true})
-	if err != nil {
+	if err != nil && !errors.Is(err, hub.ErrHubRequiresUnix) {
 		t.Fatal(err)
+	}
+	if hubNode != nil {
+		defer func() { _ = hubNode.Close() }()
 	}
 
 	// Mock upstream LLM capturing L0 proxy memory injection!
@@ -169,12 +173,15 @@ func TestUnifiedServerRESTA2AProxyPaywallAndDashboard(t *testing.T) {
 		t.Fatalf("unexpected A2A verify response: %s", string(a2aBody))
 	}
 
-	// 7. Embedded Hub mounted under /hub/v1/health!
+	// 7. Retired /hub/* subpath MUST NOT be mounted on :18420 (Overlay Host runs on bare origin :18421 per D2)!
 	hResp, err := http.Get(ts.URL + "/hub/v1/health")
-	if err != nil || hResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /hub/v1/health failed: %+v %v", hResp, err)
+	if err != nil {
+		t.Fatalf("GET /hub/v1/health request failed: %v", err)
 	}
 	hResp.Body.Close()
+	if hResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected retired /hub/v1/health subpath to return 404, got %d", hResp.StatusCode)
+	}
 
 	// 8. Public :18420 server MUST NOT expose /restate/ (returns 404); embedded go-workflows runs in-process!
 	pubRsResp, err := http.Get(ts.URL + "/restate/discover")

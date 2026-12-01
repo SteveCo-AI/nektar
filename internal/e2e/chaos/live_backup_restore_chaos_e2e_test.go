@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -181,6 +183,15 @@ func TestLiveUnderLoadBackupAndCleanRoomRestoreContinuesWorkflowsE2E(t *testing.
 	_ = os.MkdirAll(filepath.Join(cleanRoomDir, "wallet"), 0o700)
 	_ = os.WriteFile(filepath.Join(cleanRoomDir, "wallet", "identity.json"), idJSON, 0o600)
 
+	sellerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(market.PurchaseResponse{
+			OK:     true,
+			Status: "awaiting_confirmation",
+		})
+	}))
+	defer sellerSrv.Close()
+
 	db2, port2, _, mem2 := openDiskNode(t, ctx, cleanRoomDir, shared)
 	defer func() {
 		_ = mem2.Close()
@@ -188,7 +199,7 @@ func TestLiveUnderLoadBackupAndCleanRoomRestoreContinuesWorkflowsE2E(t *testing.
 		_ = db2.Close()
 	}()
 	mkt2 := market.NewEngine(mem2, market.DefaultPolicy())
-	br2 := market.NewBroker(mem2, mkt2, nil, market.BrokerConfig{})
+	br2 := market.NewBroker(mem2, mkt2, nil, market.BrokerConfig{HTTPClient: sellerSrv.Client()})
 	defer br2.Stop()
 	wc2, err := mkt2.StartWorkflows(ctx, cleanRoomDir)
 	if err != nil {
@@ -261,6 +272,7 @@ func TestLiveUnderLoadBackupAndCleanRoomRestoreContinuesWorkflowsE2E(t *testing.
 		Domains:        []string{"bsv"},
 		PriceSats:      180,
 		PayIdentityKey: sPort.IdentityPubHex(),
+		SellerURL:      sellerSrv.URL,
 		Shard:          "bsv-intel",
 		Leaf:           sFrag.Leaf,
 		ChirpURL:       soChirp,

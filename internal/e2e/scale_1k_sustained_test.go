@@ -443,25 +443,26 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 
 	mockARC := newFastMockBroadcaster()
 
-	// 4 sharded Pebble Hubs splitting the 16 nibble lanes cleanly: 0-3, 4-7, 8-b, c-f.
+	// 4 sharded overlay replicas splitting the 16 BRC-87 [a..p] lanes cleanly: a-d, e-h, i-l, m-p.
 	laneGroups := [][]string{
-		{"0", "1", "2", "3"},
-		{"4", "5", "6", "7"},
-		{"8", "9", "a", "b"},
-		{"c", "d", "e", "f"},
+		{"a", "b", "c", "d"},
+		{"e", "f", "g", "h"},
+		{"i", "j", "k", "l"},
+		{"m", "n", "o", "p"},
 	}
 	hubs := make([]*hub.Node, 4)
 	hubURLs := make([]string, 4)
 	hubTopicMap := make(map[string][]string, 4)
 	for i, lanes := range laneGroups {
 		hNode, err := hub.NewNode(hub.Config{
-			Network:         "memory",
-			DBPath:          ":memory:",
-			Lanes:           lanes,
-			MaxAdmitsPerMin: 10_000_000,
-			PropagationOff:  true,
+			Network: "memory",
+			DBPath:  ":memory:",
+			Lanes:   lanes,
 		})
 		if err != nil {
+			if errors.Is(err, hub.ErrHubRequiresUnix) {
+				t.Skip(err)
+			}
 			t.Fatalf("hub[%d] NewNode: %v", i, err)
 		}
 		t.Cleanup(func() { _ = hNode.Close() })
@@ -471,25 +472,25 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 		hubURLs[i] = ts.URL
 		topics := make([]string, 0, len(lanes))
 		for _, nib := range lanes {
-			topics = append(topics, "tm_nektar_memory_"+nib)
+			topics = append(topics, "tm_nektar_reg_"+nib)
 		}
 		hubTopicMap[ts.URL] = topics
 	}
 
-	// Pick 16 domains (1 per hex nibble 0..f, 4 domains per Hub) so ALL 16 parallel Hub lanes run concurrently!
+	// Pick 16 domains (1 per BRC-87 letter a..p, 4 domains per Hub) so ALL 16 parallel Hub lanes run concurrently!
 	domains := make([]string, 0, 16)
 	for g, lanes := range laneGroups {
 		for _, wantNib := range lanes {
 			found := ""
 			for k := range 2000 {
 				cand := fmt.Sprintf("benchlane-%d-%s-%d", g, wantNib, k)
-				if bstack.LaneOf("memory", cand) == "tm_nektar_memory_"+wantNib {
+				if bstack.LaneOf("memory", cand) == "tm_nektar_reg_"+wantNib {
 					found = cand
 					break
 				}
 			}
 			if found == "" {
-				t.Fatalf("failed to find domain for nibble %s", wantNib)
+				t.Fatalf("failed to find domain for lane %s", wantNib)
 			}
 			domains = append(domains, found)
 		}

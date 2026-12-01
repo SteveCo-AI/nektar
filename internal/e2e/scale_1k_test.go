@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -116,7 +117,7 @@ func openScaleAgentNode(
 	}
 	if withPublicHTTP {
 		mux := http.NewServeMux()
-		mux.HandleFunc("GET /v1/chirp/{hash}", func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc("GET /chirp/v1/objects/{hash}", func(w http.ResponseWriter, r *http.Request) {
 			raw, dErr := hex.DecodeString(r.PathValue("hash"))
 			if dErr != nil || len(raw) != 32 {
 				http.Error(w, "bad hash", http.StatusBadRequest)
@@ -172,13 +173,6 @@ func countCommittedOutgoingTxs(ctx context.Context, nodes []*scaleAgentNode) int
 	return total
 }
 
-// TestScaleShardedHubsAndHighThroughputPaidSales validates the end-to-end 1k TPS architecture:
-//  1. 4 horizontally sharded Hub nodes mounting disjoint hex nibble subsets (0..3, 4..7, 8..b, c..f)
-//  2. 240 concurrent completed BRC-29 + BRC-369 paid sales across 4 Sellers & 8 Buyers (exceeding the old
-//     4-sale ZeroConfWatch cap, 200-sale pendingSales leak ceiling, and 27.3 req/s Hub nonce blackout)
-//  3. Strict 1.000 on-chain transaction per completed sale (zero on-chain ad/anchor overhead during burst)
-//  4. SpendGuard O(1) NDJSON append-only journal durability & exact satoshi conservation on reload
-//  5. Crash/retry idempotency: re-running a paid deal after PaymentTxID persistence settles with zero double-pay.
 func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping heavy 240-deal synthetic scale benchmark in -short mode")
@@ -189,12 +183,12 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	shared := chain.NewSharedMemoryChain()
 
-	// 1. Launch 4 horizontally sharded Hub nodes, each owning 4 disjoint hex nibble lanes!
+	// 1. Launch 4 horizontally sharded overlay replicas, each owning 4 disjoint BRC-87 [a..p] lanes!
 	laneGroups := [][]string{
-		{"0", "1", "2", "3"},
-		{"4", "5", "6", "7"},
-		{"8", "9", "a", "b"},
-		{"c", "d", "e", "f"},
+		{"a", "b", "c", "d"},
+		{"e", "f", "g", "h"},
+		{"i", "j", "k", "l"},
+		{"m", "n", "o", "p"},
 	}
 	hubNodes := make([]*hub.Node, len(laneGroups))
 	hubServers := make([]*httptest.Server, len(laneGroups))
@@ -206,6 +200,9 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 			Lanes:   lg,
 		})
 		if err != nil {
+			if errors.Is(err, hub.ErrHubRequiresUnix) {
+				t.Skip(err)
+			}
 			t.Fatalf("hub.NewNode(%v): %v", lg, err)
 		}
 		hubNodes[i] = hn
@@ -215,9 +212,6 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 	}
 	defer func() {
 		cancel()
-		for _, hn := range hubNodes {
-			hn.CloseSSE()
-		}
 		for _, ts := range hubServers {
 			ts.CloseClientConnections()
 			ts.Close()
@@ -397,7 +391,8 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 	hubSeqs := make([]int64, len(hubNodes))
 	activeShards := 0
 	for i, hn := range hubNodes {
-		seq := hn.Store().LatestSeq()
+		tot, _, _, _ := hn.MarketLookup().Counts()
+		seq := int64(tot)
 		hubSeqs[i] = seq
 		sumHubSeq += seq
 		if seq > 0 {

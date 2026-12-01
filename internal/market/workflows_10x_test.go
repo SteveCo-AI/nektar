@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +16,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
-	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -920,73 +917,6 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 	capRes, err := rc.AttachBuyerDeal(ctx, capWantID)
 	if err != nil || capRes.Status != "settled" || !strings.Contains(capRes.DeliveredTxt, "Cheaper Seller #2") {
 		t.Fatalf("expected cap failover deal settled with Seller #2, got res=%+v err=%v", capRes, err)
-	}
-}
-
-// TestStandingOrderKindAnnounceTriggersWantAd verifies that a verified KindAnnounce from a newly
-// arrived seller with matching SellDomains triggers a rate-limited WantAd broadcast for watching StandingOrders.
-func TestStandingOrderKindAnnounceTriggersWantAd(t *testing.T) {
-	mem := newTestMemory(t)
-	eng := NewEngine(mem, DefaultPolicy())
-
-	var mu sync.Mutex
-	var submits int
-	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/submit") {
-			mu.Lock()
-			submits++
-			mu.Unlock()
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"status":"success"}`))
-	}))
-	defer hubSrv.Close()
-
-	disc := discovery.New(mem, []string{hubSrv.URL}, hubSrv.Client())
-	br := NewBroker(mem, eng, disc, BrokerConfig{HTTPClient: hubSrv.Client()})
-
-	now := time.Now().Unix()
-	if err := eng.upsertStandingOrderIndex(StandingOrderState{
-		OrderID:       "so-announce-1",
-		Status:        "watching",
-		Domains:       []string{"bsv"},
-		Query:         "need live bsv fees",
-		MaxSats:       250,
-		ExpiresAtUnix: now + 3600,
-		UpdatedAt:     now,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	sellerKey, _ := ec.NewPrivateKey()
-	ann := bstack.AnnounceAd{
-		Pub:         hex.EncodeToString(sellerKey.PubKey().Compressed()),
-		Net:         "memory",
-		SellDomains: []string{"bsv", "ops"},
-		Hosts:       []string{hubSrv.URL},
-		Exp:         time.Now().Add(30 * time.Minute).UnixMilli(),
-	}
-	// Trigger twice rapidly — first must submit a WantAd, second must be rate-limited (5m)!
-	br.dispatchAnnounceToStandingOrders(ann)
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := submits
-		mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	br.dispatchAnnounceToStandingOrders(ann)
-	time.Sleep(150 * time.Millisecond)
-
-	mu.Lock()
-	got := submits
-	mu.Unlock()
-	if got != 1 {
-		t.Fatalf("expected exactly 1 WantAd broadcast (rate-limited on duplicate announce), got %d", got)
 	}
 }
 

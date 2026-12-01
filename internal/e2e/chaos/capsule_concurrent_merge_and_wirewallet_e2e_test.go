@@ -39,7 +39,7 @@ func openDiskNode(t *testing.T, ctx context.Context, dir string, shared *chain.S
 		DataDir:           dir,
 		SharedMemoryChain: shared,
 		SpendGuard: core.SpendGuardOpts{
-			MaxFeeSatsPerTx: 50_000,
+			MaxFeeSatsPerTx: 250_000,
 			MaxSpendSatsDay: 5_000_000,
 			StatePath:       filepath.Join(dir, "spend-guard.json"),
 		},

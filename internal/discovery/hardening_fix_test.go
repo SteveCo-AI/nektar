@@ -10,12 +10,10 @@ import (
 	"testing"
 	"time"
 
-	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
-	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
 func TestHubTermsCacheEnforcesHardCap(t *testing.T) {
@@ -68,13 +66,9 @@ func TestBuildAndSubmitMarketAdPlaneSingleAndUnicastSet(t *testing.T) {
 	h3 := makeHub()
 	defer h3.Close()
 
-	svc := New(nil, nil, h1.Client())
-	svc.network = "memory"
+	mem := newNodeMem(t)
+	svc := New(mem, nil, h1.Client())
 
-	priv, err := ec.NewPrivateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
 	want := bstack.WantAd{
 		WantID:  "w-plane-1",
 		Pub:     svc.AnnouncePubHex(),
@@ -84,7 +78,7 @@ func TestBuildAndSubmitMarketAdPlaneSingleAndUnicastSet(t *testing.T) {
 		MaxSats: 100,
 		Exp:     time.Now().Add(10 * time.Minute).UnixMilli(),
 	}
-	sig, err := bstack.SignArtifact(priv, want)
+	sig, err := bstack.SignArtifactWithSigner(svc.signer, want)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +90,7 @@ func TestBuildAndSubmitMarketAdPlaneSingleAndUnicastSet(t *testing.T) {
 
 	// 1. Default RFC-004 "plane" mode: publish ONCE (single submission, zero O(N) fanout).
 	t.Setenv("NEKTAR_HUB_TRANSPORT", "plane")
-	submitted, err := svc.BuildAndSubmitMarketAd(ctx, nwallet.NewMarketSigner(priv), wantPayload, []string{h1.URL, h2.URL, h3.URL}, topics)
+	submitted, err := svc.BuildAndSubmitMarketAd(ctx, svc.signer, wantPayload, []string{h1.URL, h2.URL, h3.URL}, topics)
 	if err != nil {
 		t.Fatalf("BuildAndSubmitMarketAd(plane): %v", err)
 	}
@@ -107,7 +101,7 @@ func TestBuildAndSubmitMarketAdPlaneSingleAndUnicastSet(t *testing.T) {
 	// 2. Explicit "unicast" mode: fans out concurrently via bcommon/unicast.Set to all 3 hosts.
 	submitCount.Store(0)
 	t.Setenv("NEKTAR_HUB_TRANSPORT", "unicast")
-	submitted, err = svc.BuildAndSubmitMarketAd(ctx, nwallet.NewMarketSigner(priv), wantPayload, []string{h1.URL, h2.URL, h3.URL}, topics)
+	submitted, err = svc.BuildAndSubmitMarketAd(ctx, svc.signer, wantPayload, []string{h1.URL, h2.URL, h3.URL}, topics)
 	if err != nil {
 		t.Fatalf("BuildAndSubmitMarketAd(unicast): %v", err)
 	}

@@ -458,14 +458,14 @@ func TestAdversarialEscrowDeferredConfirmVolumetricFraudAndGear2OnChainE2E(t *te
 			PayeePKH:      fundPKH,
 			DepositorPKH:  fundPKH,
 			RefundAfter:   uint64(time.Now().Add(time.Hour).Unix()),
-			MaxFee:        5000,
+			MaxFee:        100_000,
 		}
 		claimLock, err := contracts.EncodeNektarGrothClaimLockingScript(claimParams)
 		if err != nil {
 			t.Fatal(err)
 		}
 		claimFundTx, _, claimFee, claimSpend, err := port.BuildFundedTxWithBasket(ctx, []*transaction.TransactionOutput{{
-			Satoshis: 5000, LockingScript: claimLock,
+			Satoshis: 100_000, LockingScript: claimLock,
 		}}, "gear2 groth16 claim", []string{"zk-claim"}, nil)
 		if err != nil {
 			t.Fatalf("BuildFundedTx claim: %v", err)

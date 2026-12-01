@@ -271,7 +271,7 @@ func TestHubUpDefaultsToZeroDockerNativeMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(envRaw), "NEKTAR_UPSTREAM_SPINES=https://testnet.nektar.run/hub") {
-		t.Fatalf("expected automatic upstream Spine peering in .env, got:\n%s", string(envRaw))
+	if !strings.Contains(string(envRaw), "OVERLAY_GASP_PEERS=https://testnet-overlay.nektar.run") {
+		t.Fatalf("expected automatic bare-origin GASP peering in .env, got:\n%s", string(envRaw))
 	}
 }

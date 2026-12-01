@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -150,12 +151,25 @@ func TestSystemShardsDealsAndPoliciesSingletonAnchoringE2E(t *testing.T) {
 	ctx := context.Background()
 	mem, _, _ := newTestNodeForEscrow(t, nil)
 
+	// 1. Isolation: external callers CANNOT target reserved Memory-as-Law shards directly!
+	for _, sys := range []string{memory.PoliciesShard, memory.OntologyShard, memory.ReceiptsShard} {
+		if err := memory.ValidateShardName(sys, false); err == nil {
+			t.Fatalf("expected ValidateShardName(%q, false) to fail", sys)
+		}
+		if _, err := mem.Remember(ctx, memory.RememberInput{Shard: sys, Text: "spoofed law entry"}); err == nil {
+			t.Fatalf("expected Remember(%q) to fail", sys)
+		}
+	}
+
 	hubNode, err := hub.NewNode(hub.Config{
 		Network:      "memory",
 		EnableBlogs:  true,
 		ChainTracker: mem.Chain().Tracker(),
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skip(err)
+		}
 		t.Fatalf("hub.NewNode(EnableBlogs): %v", err)
 	}
 	t.Cleanup(func() { _ = hubNode.Close() })
@@ -179,16 +193,6 @@ func TestSystemShardsDealsAndPoliciesSingletonAnchoringE2E(t *testing.T) {
 		}
 		return nil
 	})
-
-	// 1. Isolation: external callers CANNOT target reserved Memory-as-Law shards directly!
-	for _, sys := range []string{memory.PoliciesShard, memory.OntologyShard, memory.ReceiptsShard} {
-		if err := memory.ValidateShardName(sys, false); err == nil {
-			t.Fatalf("expected ValidateShardName(%q, false) to fail", sys)
-		}
-		if _, err := mem.Remember(ctx, memory.RememberInput{Shard: sys, Text: "spoofed law entry"}); err == nil {
-			t.Fatalf("expected Remember(%q) to fail", sys)
-		}
-	}
 
 	// 2. Emit 2 signed OperatorPolicyRecords onto LightBSV `blogs` (batch 1 unanchored + batch 2 flushing Interval 1)!
 	opKey, _ := ec.NewPrivateKey()

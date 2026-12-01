@@ -208,6 +208,9 @@ func Mount(host bmodule.Host, c *Config, overlayTopics []string, journal Journal
 			Now:             now,
 		})
 		if err != nil {
+			if out.ledger != nil {
+				_ = out.ledger.Close()
+			}
 			_ = journal.Close()
 			return nil, err
 		}
@@ -347,12 +350,23 @@ func New(host bmodule.Host, getenv func(string) string) (*Mounted, error) {
 	return Mount(host, c, topics, nil, nil, nil)
 }
 
-// Close flushes and closes the rows journal.
+// Close flushes and closes the payment ledger and rows journal.
 func (m *Mounted) Close() error {
-	if m == nil || m.journal == nil {
+	if m == nil {
 		return nil
 	}
-	return m.journal.Close()
+	var firstErr error
+	if m.ledger != nil {
+		if err := m.ledger.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if m.journal != nil {
+		if err := m.journal.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // Start serves the terms route (when configured) until ctx ends, running the 30s payment-watch tick

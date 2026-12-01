@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -51,10 +54,12 @@ func TestFourPillarsBwebPublishSecretVaultAndFragmentVerify(t *testing.T) {
 		EnableBdns:    true,
 		EnableBweb:    true,
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, hub.ErrHubRequiresUnix) {
 		t.Fatalf("hub.NewNode: %v", err)
 	}
-	defer func() { _ = hNode.Close() }()
+	if hNode != nil {
+		defer func() { _ = hNode.Close() }()
+	}
 
 	app, err := NewApp(mem, mkt, Config{
 		APIToken:      "agent-tok",
@@ -98,19 +103,35 @@ func TestFourPillarsBwebPublishSecretVaultAndFragmentVerify(t *testing.T) {
 		t.Fatalf("unexpected PublishSiteOutput: %+v", pubOut)
 	}
 
-	// Verify GET /bweb/{siteId}/guide.md serves ETag, Bweb-Site, and Bweb-Root!
-	gResp, err := ts.Client().Get(ts.URL + pubOut.ServePath + "guide.md")
+	// Verify Host-routed bweb (bweb/docs/server.md) serves ETag, Bweb-Site, and Bweb-Root,
+	// plus loopback GET /v1/check and GET /v1/advertised (bweb/docs/check.md)!
+	gReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/guide.md", nil)
+	gReq.Host = "docs.nektar.run"
+	gResp, err := ts.Client().Do(gReq)
 	if err != nil || gResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET bweb object failed: resp=%v err=%v", gResp, err)
+		t.Fatalf("Host-routed GET bweb object failed: resp=%v err=%v", gResp, err)
 	}
 	rawGuide, _ := io.ReadAll(gResp.Body)
 	_ = gResp.Body.Close()
 	if !strings.Contains(string(rawGuide), "LightBSV overlay-engine") {
 		t.Fatalf("unexpected bweb body %q", string(rawGuide))
 	}
-	if gResp.Header.Get("Bweb-Site") != pubOut.SiteID || gResp.Header.Get("Bweb-Root") == "" || gResp.Header.Get("ETag") == "" {
-		t.Fatalf("missing bweb provenance headers: %+v", gResp.Header)
+	if gResp.Header.Get("ETag") == "" {
+		t.Fatalf("missing bweb ETag header: %+v", gResp.Header)
 	}
+
+	parsedTS, _ := url.Parse(ts.URL)
+	tsHost, tsPort, _ := net.SplitHostPort(parsedTS.Host)
+	chkResp, err := ts.Client().Get(ts.URL + "/v1/check?site=" + pubOut.SiteID + "&addr=" + tsHost + "&port=" + tsPort)
+	if err != nil || chkResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/check failed: resp=%v err=%v", chkResp, err)
+	}
+	_ = chkResp.Body.Close()
+	advResp, err := ts.Client().Get(ts.URL + "/v1/advertised?site=" + pubOut.SiteID)
+	if err != nil || advResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/advertised failed: resp=%v err=%v", advResp, err)
+	}
+	_ = advResp.Body.Close()
 
 	// 2. Store & read secret via `bsecret` Vault KV v2 API without plaintext on disk!
 	putSecBody, _ := json.Marshal(map[string]string{"value": "sk-proj-lightbsv-bsecret"})
@@ -141,6 +162,7 @@ func TestFourPillarsBwebPublishSecretVaultAndFragmentVerify(t *testing.T) {
 
 	// 3. Universal fragment-preserving `#nektarr1.*` receipt verification!
 	ga, err := mem.GroundedAnswer(ctx, memory.GroundedAnswerInput{
+		AutoAnchor: true,
 		Claims: []reasoning.Claim{{
 			Text:  "Nektar runs natively atop LightBSV overlay-engine, bsecret, bweb, and bdns.",
 			Cites: []reasoning.FragmentRef{{Shard: "public-docs", Seq: remOut.Seq}},

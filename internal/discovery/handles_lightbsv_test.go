@@ -53,6 +53,9 @@ func TestTier1WellKnownHandleAndTOFUPinFailClosed(t *testing.T) {
 		EnableBbox:   true,
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skip(err)
+		}
 		t.Fatalf("hub.NewNode: %v", err)
 	}
 	defer hubNode.Close()
@@ -154,9 +157,12 @@ func TestTier2SovereignDomainDocsAndManifestJoin(t *testing.T) {
 		t.Fatalf("unexpected Handles/Trust in generated manifest: %+v %+v", mf.Handles, mf.Trust)
 	}
 
-	// Verify JoinHost discovers a Hub mounted at /hub via BRC-180 /manifest.json!
+	// Verify JoinHost discovers a Hub via BRC-180 /manifest.json!
 	hubNode, err := hub.NewNode(hub.Config{Network: "memory", EnableBbox: true})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skip(err)
+		}
 		t.Fatal(err)
 	}
 	defer hubNode.Close()
@@ -210,6 +216,9 @@ func TestPublishAndLookupBfingerProfileOverEmbeddedHub(t *testing.T) {
 		ChainTracker: shared,
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skip(err)
+		}
 		t.Fatal(err)
 	}
 	defer hubNode.Close()

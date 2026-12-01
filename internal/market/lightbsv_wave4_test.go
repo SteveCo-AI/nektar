@@ -2,6 +2,7 @@ package market_test
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -109,12 +110,14 @@ func TestNativeBboxBoxrecEnvelopeAndZeroPollWake(t *testing.T) {
 		EnableFabric: true,
 	})
 	if err != nil {
+		if errors.Is(err, hub.ErrHubRequiresUnix) {
+			t.Skip(err)
+		}
 		t.Fatalf("hub.NewNode: %v", err)
 	}
 	t.Cleanup(func() { _ = hubNode.Close() })
 	ts := httptest.NewServer(hubNode.Handler())
 	t.Cleanup(func() {
-		hubNode.CloseSSE()
 		ts.CloseClientConnections()
 		ts.Close()
 	})

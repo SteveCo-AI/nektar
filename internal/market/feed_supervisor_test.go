@@ -192,7 +192,7 @@ func TestSubscriptionSupervisorSurvivesRestartAndSlashesDeadFeed(t *testing.T) {
 	if len(gotSince) < 2 || gotSince[1] != 2 {
 		t.Fatalf("expected reconnect after restart to send sinceSeq=2, got %v", gotSince)
 	}
-	recalled, err := mem2.Recall(context.Background(), memory.RecallInput{Shard: "sub-ops"})
+	recalled, err := mem2.Recall(context.Background(), memory.RecallInput{Shard: "sub-ops", AllowUnanchoredDraft: true})
 	if err != nil {
 		t.Fatalf("Recall sub-ops: %v", err)
 	}

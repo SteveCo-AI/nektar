@@ -157,17 +157,17 @@ func (a *App) attachMemoryEventBridge(mem *memory.Service) {
 	if bus == nil {
 		return
 	}
+	sub := bus.Subscribe([]string{
+		"shard:*",
+		"deal:*",
+		"hub:*",
+		"fabric:*",
+		"chain:*",
+		"anchor:*",
+		"wallet:*",
+		"system:*",
+	}, 64)
 	a.goBackground(func(bCtx context.Context) {
-		sub := bus.Subscribe([]string{
-			"shard:*",
-			"deal:*",
-			"hub:*",
-			"fabric:*",
-			"chain:*",
-			"anchor:*",
-			"wallet:*",
-			"system:*",
-		}, 64)
 		defer sub.Close()
 		for {
 			select {

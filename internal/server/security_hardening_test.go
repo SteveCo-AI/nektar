@@ -212,7 +212,7 @@ func TestXRayHandoffsAndClaimPreview(t *testing.T) {
 	defer app.Close()
 
 	// 1. Write via Claude Code User-Agent -> recall via Cursor User-Agent -> verify X-Ray & ShardHandoff!
-	remReq := httptest.NewRequest(http.MethodPost, "/v1/tools/remember", strings.NewReader(`{"shard":"ops-playbook","text":"Caddy reverse proxy uses TLS 1.3 and admin off on Hetzner nodes for Alice alice@example.com."}`))
+	remReq := httptest.NewRequest(http.MethodPost, "/v1/tools/remember", strings.NewReader(`{"shard":"ops-playbook","text":"Caddy reverse proxy uses TLS 1.3 and admin off on Hetzner nodes for Alice alice@example.com.","autoAnchor":true}`))
 	remReq.RemoteAddr = "127.0.0.1:54321"
 	remReq.Header.Set("User-Agent", "Claude-Code/1.0")
 	remRec := httptest.NewRecorder()

@@ -478,6 +478,7 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 	hubs := make([]*hub.Node, 4)
 	hubURLs := make([]string, 4)
 	hubTopicMap := make(map[string][]string, 4)
+	var fabricUpstreams []string
 	for i := range 4 {
 		hubDir := filepath.Join(t.TempDir(), fmt.Sprintf("hub-%d", i))
 		pebbleURL := "pebble://" + filepath.ToSlash(filepath.Join(hubDir, "pebble"))
@@ -506,6 +507,12 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 		hubs[i] = hNode
 		hubURLs[i] = ts.URL
 		hubTopicMap[ts.URL] = append([]string(nil), allNibbleTopics...)
+		if fs := hNode.FabricServer(); fs != nil {
+			fabricUpstreams = append(fabricUpstreams, fs.UDPAddr().String())
+		}
+	}
+	if len(fabricUpstreams) > 0 {
+		t.Setenv("NEKTAR_FABRIC_UPSTREAM", strings.Join(fabricUpstreams, ","))
 	}
 
 	sellers := make([]*fastScaleNode, numSellers)

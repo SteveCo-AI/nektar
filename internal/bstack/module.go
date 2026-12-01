@@ -494,12 +494,24 @@ type parsedMarketTx struct {
 }
 
 // WithParsedMarketTx attaches an already-parsed subject transaction to ctx so MarketTopicManager.Precheck
-// can run stateless CBOR + ECDSA verification outside the topic lock without re-parsing BEEF bytes.
+// and MarketLookupService.OutputAdmittedByTopic can reuse it without re-parsing BEEF bytes.
 func WithParsedMarketTx(ctx context.Context, tx *transaction.Transaction, txid *chainhash.Hash) context.Context {
 	if tx == nil || txid == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, parsedMarketTxKey{}, parsedMarketTx{tx: tx, txid: txid.String()})
+}
+
+// ParsedMarketTxFrom retrieves an already-parsed subject transaction attached via WithParsedMarketTx.
+func ParsedMarketTxFrom(ctx context.Context) (*transaction.Transaction, string, bool) {
+	if ctx == nil {
+		return nil, "", false
+	}
+	p, ok := ctx.Value(parsedMarketTxKey{}).(parsedMarketTx)
+	if !ok || p.tx == nil || p.txid == "" {
+		return nil, "", false
+	}
+	return p.tx, p.txid, true
 }
 
 type marketPrecheckKey struct{ m *MarketTopicManager }

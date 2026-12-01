@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lightwebinc/bcommon/guard"
@@ -413,22 +414,51 @@ func (b *Broker) approveAwakeableDeal(ctx context.Context, existing store.Approv
 }
 
 func (b *Broker) lookupOffers(ctx context.Context, hosts []string, wantID string) []bstack.OfferAd {
+	if len(hosts) == 0 {
+		return nil
+	}
 	qBytes, _ := json.Marshal(map[string]any{
 		"service": bstack.LookupService,
 		"query":   bstack.MarketQuery{Kind: bstack.KindOffer, WantID: wantID, Limit: 50},
 	})
 	myNet := b.mem.Chain().Network()
 	myPub := b.PubHex()
-	var out []bstack.OfferAd
-	for _, h := range hosts {
+	if len(hosts) == 1 {
 		nowMs := time.Now().UnixMilli()
 		maxExpMs := nowMs + bstack.MaxLifetime.Milliseconds() + 60_000
-		for _, ev := range b.fetchHubLookupEvents(ctx, h, qBytes) {
+		var out []bstack.OfferAd
+		for _, ev := range b.fetchHubLookupEvents(ctx, hosts[0], qBytes) {
 			if off, ok := b.decodeVerifiedOfferEvent(ctx, ev, myNet, myPub, nowMs, maxExpMs); ok {
 				out = append(out, off)
 			}
 		}
+		return out
 	}
+	var (
+		mu  sync.Mutex
+		wg  sync.WaitGroup
+		out []bstack.OfferAd
+	)
+	for _, h := range hosts {
+		wg.Add(1)
+		go func(hubURL string) {
+			defer wg.Done()
+			nowMs := time.Now().UnixMilli()
+			maxExpMs := nowMs + bstack.MaxLifetime.Milliseconds() + 60_000
+			var local []bstack.OfferAd
+			for _, ev := range b.fetchHubLookupEvents(ctx, hubURL, qBytes) {
+				if off, ok := b.decodeVerifiedOfferEvent(ctx, ev, myNet, myPub, nowMs, maxExpMs); ok {
+					local = append(local, off)
+				}
+			}
+			if len(local) > 0 {
+				mu.Lock()
+				out = append(out, local...)
+				mu.Unlock()
+			}
+		}(h)
+	}
+	wg.Wait()
 	return out
 }
 

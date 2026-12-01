@@ -269,18 +269,24 @@ func (s *MarketLookupService) SetBEEFLoader(fn func(ctx context.Context, op tran
 
 func (s *MarketLookupService) indexOutput(ctx context.Context, op transaction.Outpoint, topic string, lock *script.Script, beef []byte) error {
 	var fundingOutpoint string
-	if len(beef) > 0 {
-		if _, parsedTx, err := ParseCarrierBEEF(beef); err == nil && parsedTx != nil {
-			if swept, isSweep := IsMarketFundingSweep(parsedTx); isSweep {
-				s.applyFundingSweep(ctx, swept)
-				return nil
-			}
-			if lock == nil && int(op.Index) < len(parsedTx.Outputs) && parsedTx.Outputs[op.Index] != nil {
-				lock = parsedTx.Outputs[op.Index].LockingScript
-			}
-			if len(parsedTx.Inputs) > 0 && parsedTx.Inputs[0].SourceTXID != nil {
-				fundingOutpoint = fmt.Sprintf("%s.%d", parsedTx.Inputs[0].SourceTXID.String(), parsedTx.Inputs[0].SourceTxOutIndex)
-			}
+	var parsedTx *transaction.Transaction
+	if pt, ptID, ok := ParsedMarketTxFrom(ctx); ok && ptID == op.Txid.String() {
+		parsedTx = pt
+	} else if len(beef) > 0 {
+		if _, pt, err := ParseCarrierBEEF(beef); err == nil && pt != nil {
+			parsedTx = pt
+		}
+	}
+	if parsedTx != nil {
+		if swept, isSweep := IsMarketFundingSweep(parsedTx); isSweep {
+			s.applyFundingSweep(ctx, swept)
+			return nil
+		}
+		if lock == nil && int(op.Index) < len(parsedTx.Outputs) && parsedTx.Outputs[op.Index] != nil {
+			lock = parsedTx.Outputs[op.Index].LockingScript
+		}
+		if len(parsedTx.Inputs) > 0 && parsedTx.Inputs[0].SourceTXID != nil {
+			fundingOutpoint = fmt.Sprintf("%s.%d", parsedTx.Inputs[0].SourceTXID.String(), parsedTx.Inputs[0].SourceTxOutIndex)
 		}
 	}
 	p, ok, _ := ExtractMarketPayload(lock)

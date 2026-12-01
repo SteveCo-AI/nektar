@@ -882,6 +882,11 @@ func (n *Node) loadMarketRecordBEEF(ctx context.Context, op transaction.Outpoint
 	if n.oeStore == nil {
 		return nil, nil
 	}
+	if n.oeStore.Blobs != nil {
+		if raw, err := n.oeStore.Blobs.Get(ctx, op.Txid); err == nil && len(raw) > 0 {
+			return raw, nil
+		}
+	}
 	var tp *string
 	if topic != "" {
 		tp = &topic

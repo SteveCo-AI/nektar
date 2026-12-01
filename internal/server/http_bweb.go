@@ -1,42 +1,143 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/lightwebinc/bweb/challenge"
+	"github.com/lightwebinc/bweb/siterec"
+
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/discovery"
 )
 
 func (a *App) registerBwebAndVerifyPortalRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /verify", a.handleFragmentVerifyPortal)
 	mux.HandleFunc("HEAD /verify", a.handleFragmentVerifyPortal)
 	mux.Handle("POST /v1/bweb/publish", a.withOperatorAuth(http.HandlerFunc(a.handleBwebPublish)))
+	mux.Handle("POST /v1/bweb/terms", a.withOperatorAuth(http.HandlerFunc(a.handleBwebTerms)))
+	mux.Handle("POST /v1/bweb/advertise", a.withOperatorAuth(http.HandlerFunc(a.handleBwebAdvertise)))
+	mux.Handle("POST /v1/bweb/race", a.withOperatorAuth(http.HandlerFunc(a.handleBwebRace)))
 	mux.HandleFunc("/v1/check", a.handleBwebLoopbackCheck)
 	mux.HandleFunc("/v1/advertised", a.handleBwebLoopbackAdvertised)
 }
 
+func (a *App) getBwebVerifiedStore() (*bstack.BwebVerifiedStore, error) {
+	if a == nil || a.toolbox == nil || a.mem == nil || a.mem.Chain() == nil {
+		return nil, errors.New("bweb store: runtime unavailable")
+	}
+	a.bwebMu.Lock()
+	defer a.bwebMu.Unlock()
+	if a.bwebStore != nil {
+		return a.bwebStore, nil
+	}
+	lookupFn, err := a.toolbox.bwebOverlayLookupFunc()
+	if err != nil {
+		return nil, err
+	}
+	a.bwebStore = bstack.NewBwebVerifiedStore(a.toolbox.bstoreSiteObjects(), a.mem.Chain().Tracker(), lookupFn, a.httpClient)
+	return a.bwebStore, nil
+}
+
+func (a *App) getBwebHostRoutes() http.Handler {
+	if a == nil || a.toolbox == nil || a.mem == nil || a.mem.Chain() == nil {
+		return nil
+	}
+	a.bwebMu.Lock()
+	defer a.bwebMu.Unlock()
+	if a.bwebHostRoutes != nil {
+		return a.bwebHostRoutes
+	}
+	termsCfg := bstack.BwebHostTermsConfig{
+		Minimum:     10,
+		PerGiBDay:   100,
+		LargestSite: 64 << 20,
+		MinDepth:    1,
+	}
+	if a.cfg.BwebHostTerms != nil {
+		termsCfg = *a.cfg.BwebHostTerms
+	}
+	lookupFn, _ := a.toolbox.bwebOverlayLookupFunc()
+	a.bwebHostRoutes = bstack.NewBwebServingHostHandler(discovery.NewChainPortMinter(a.mem.Chain()), lookupFn, termsCfg)
+	return a.bwebHostRoutes
+}
+
+func (a *App) resolveVerifiedSitesByHost(ctx context.Context, host string) ([]*siterec.Site, error) {
+	if a == nil || a.disc == nil {
+		return nil, errors.New("bweb: discovery service unavailable")
+	}
+	a.bwebMu.Lock()
+	if a.bwebHostSitesCache == nil {
+		a.bwebHostSitesCache = newTTLCache[string, []*discovery.VerifiedBwebSite](256)
+	}
+	cache := a.bwebHostSitesCache
+	a.bwebMu.Unlock()
+
+	if hit, ok := cache.Get(host); ok {
+		sites := make([]*siterec.Site, len(hit))
+		for i, v := range hit {
+			sites[i] = v.Site
+		}
+		return sites, nil
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	verified, err := a.disc.LookupBwebSitesByHost(qCtx, a.disc.ActiveHosts(), host)
+	if err != nil {
+		return nil, err
+	}
+	cache.Set(host, verified, 15*time.Second)
+	sites := make([]*siterec.Site, len(verified))
+	for i, v := range verified {
+		sites[i] = v.Site
+	}
+	return sites, nil
+}
+
+// serveHostBwebIfMatched routes LightBSV bweb requests strictly from SPV-verified ls_bweb tokens
+// and BwebVerifiedStore (zero local KV fallback).
 func (a *App) serveHostBwebIfMatched(w http.ResponseWriter, r *http.Request) bool {
 	if a == nil || a.toolbox == nil {
 		return false
 	}
-	bundles := a.toolbox.loadPublishedBwebBundles()
-	if len(bundles) == 0 && r.URL.Path != "/.well-known/bweb/health" {
+	if r.URL.Path == bstack.BwebHealthPath || r.URL.Path == bstack.BwebTermsPath || r.URL.Path == bstack.BwebSettlePath {
+		return bstack.ServeBwebHostHTTP(w, r, nil, nil, a.cfg.BwebDenyList, a.getBwebHostRoutes())
+	}
+	host := strings.ToLower(strings.TrimSpace(r.Host))
+	if h, _, ok := strings.Cut(host, ":"); ok {
+		host = h
+	}
+	// Never intercept IP literals or single-label localhost dashboard requests.
+	if !siterec.ValidHost(host) {
 		return false
 	}
-	ref := &bstack.BwebStoreReference{
-		Objects: a.toolbox.bstoreSiteObjects(),
-		Bundles: bundles,
+	sites, err := a.resolveVerifiedSitesByHost(r.Context(), host)
+	if err != nil || len(sites) == 0 {
+		return false
 	}
-	return bstack.ServeBwebHostHTTP(w, r, ref, bundles, nil)
+	store, err := a.getBwebVerifiedStore()
+	if err != nil {
+		return false
+	}
+	for _, s := range sites {
+		store.BindSite(s)
+	}
+	return bstack.ServeBwebHostHTTP(w, r, store, sites, a.cfg.BwebDenyList, a.getBwebHostRoutes())
 }
 
 func (a *App) handleBwebPublish(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +147,48 @@ func (a *App) handleBwebPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := a.toolbox.ExecPublishSite(r.Context(), in)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (a *App) handleBwebTerms(w http.ResponseWriter, r *http.Request) {
+	var in BwebTermsInput
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := a.toolbox.ExecBwebTerms(r.Context(), in)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (a *App) handleBwebAdvertise(w http.ResponseWriter, r *http.Request) {
+	var in BwebAdvertiseInput
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := a.toolbox.ExecBwebAdvertise(r.Context(), in)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (a *App) handleBwebRace(w http.ResponseWriter, r *http.Request) {
+	var in BwebRaceInput
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := a.toolbox.ExecBwebRace(r.Context(), in)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -72,24 +215,12 @@ func isLoopbackOrAuthorized(a *App, r *http.Request) bool {
 	return false
 }
 
-func isValidLowerHex64(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
-}
-
 func canonicalAddrString(ip netip.Addr) string {
 	ip = ip.Unmap()
 	return ip.String()
 }
 
+// bwebCheckVerdict matches bweb/docs/check.md §2 JSON contract verbatim.
 type bwebCheckVerdict struct {
 	Address  string `json:"address"`
 	Port     int    `json:"port"`
@@ -100,6 +231,265 @@ type bwebCheckVerdict struct {
 	Samples  int    `json:"samples"`
 	Passed   int    `json:"passed"`
 	Reason   string `json:"reason"`
+}
+
+const (
+	bwebCheckAnswerWithin    = 25 * time.Second
+	bwebCheckEntryWithin     = 20 * time.Second
+	bwebCheckChallengeBudget = 15 * time.Second
+	bwebCheckVerifyWithin    = 5 * time.Second
+	bwebCheckMaxCache        = 60 * time.Second
+	bwebCheckMaxChecks       = 8
+	bwebCheckMaxAddrs        = 16
+	bwebCheckMaxServers      = 64
+	bwebCheckResolvers       = 8
+)
+
+type bwebCachedVerdict struct {
+	srv bwebCheckVerdict
+	at  time.Time
+}
+
+type bwebCheckFlight struct {
+	done chan struct{}
+	srv  bwebCheckVerdict
+}
+
+type bwebCachedResolution struct {
+	ips []net.IP
+	at  time.Time
+}
+
+type bwebLoopbackChecker struct {
+	cacheTTL  time.Duration
+	samples   int
+	firstByte time.Duration
+	private   []*net.IPNet
+	slots     chan struct{}
+
+	mu       sync.Mutex
+	cache    map[string]bwebCachedVerdict
+	flights  map[string]*bwebCheckFlight
+	resolved map[string]bwebCachedResolution
+}
+
+func (a *App) getBwebChecker() *bwebLoopbackChecker {
+	a.bwebMu.Lock()
+	defer a.bwebMu.Unlock()
+	if a.bwebChecker != nil {
+		return a.bwebChecker
+	}
+	ttl := bwebCheckMaxCache
+	if raw := strings.TrimSpace(os.Getenv("NEKTAR_BWEB_CHECK_CACHE_SECONDS")); raw != "" {
+		if sec, err := strconv.Atoi(raw); err == nil && sec >= 1 && sec <= 60 {
+			ttl = time.Duration(sec) * time.Second
+		}
+	}
+	var cidrs []string
+	cidrs = append(cidrs, a.cfg.BwebCheckPrivate...)
+	if envPriv := strings.TrimSpace(os.Getenv("NEKTAR_BWEB_CHECK_PRIVATE")); envPriv != "" {
+		for _, part := range strings.Split(envPriv, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				cidrs = append(cidrs, p)
+			}
+		}
+	}
+	var privNets []*net.IPNet
+	for _, c := range cidrs {
+		if _, ipNet, err := net.ParseCIDR(c); err == nil {
+			privNets = append(privNets, ipNet)
+		}
+	}
+	a.bwebChecker = &bwebLoopbackChecker{
+		cacheTTL:  ttl,
+		samples:   3,
+		firstByte: 2 * time.Second,
+		private:   privNets,
+		slots:     make(chan struct{}, bwebCheckMaxChecks),
+		cache:     make(map[string]bwebCachedVerdict),
+		flights:   make(map[string]*bwebCheckFlight),
+		resolved:  make(map[string]bwebCachedResolution),
+	}
+	return a.bwebChecker
+}
+
+func (c *bwebLoopbackChecker) allowed(ip net.IP) bool {
+	if challenge.PublicAddr(ip) {
+		return true
+	}
+	for _, n := range c.private {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func pinnedBwebChallengeClient(hostPort string) *http.Client {
+	base := challenge.NewClient(false)
+	tr := base.Transport.(*http.Transport).Clone()
+	d := &net.Dialer{Timeout: 10 * time.Second}
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return d.DialContext(ctx, network, hostPort)
+	}
+	return &http.Client{Transport: tr, CheckRedirect: base.CheckRedirect}
+}
+
+func (c *bwebLoopbackChecker) judge(ctx context.Context, deadline time.Time, fresh bool, key string, srv bwebCheckVerdict, do func(context.Context) bwebCheckVerdict) bwebCheckVerdict {
+	now := time.Now()
+	c.mu.Lock()
+	if v, ok := c.cache[key]; ok && !fresh && now.Sub(v.at) < c.cacheTTL {
+		c.mu.Unlock()
+		return v.srv
+	}
+	f := c.flights[key]
+	if f == nil || fresh {
+		f = &bwebCheckFlight{done: make(chan struct{})}
+		c.flights[key] = f
+		c.mu.Unlock()
+		go func() {
+			d := time.Now().Add(bwebCheckEntryWithin)
+			if deadline.Before(d) {
+				d = deadline
+			}
+			fctx, cancel := context.WithDeadline(context.Background(), d)
+			f.srv = do(fctx)
+			cancel()
+			c.mu.Lock()
+			if c.flights[key] == f {
+				delete(c.flights, key)
+			}
+			if !f.srv.Unjudged {
+				c.cache[key] = bwebCachedVerdict{srv: f.srv, at: time.Now()}
+			}
+			c.mu.Unlock()
+			close(f.done)
+		}()
+	} else {
+		c.mu.Unlock()
+	}
+	select {
+	case <-f.done:
+		return f.srv
+	case <-ctx.Done():
+		return bwebCheckVerdict{
+			Address:  srv.Address,
+			Port:     srv.Port,
+			URL:      srv.URL,
+			Pass:     false,
+			Unjudged: true,
+			Checked:  time.Now().UTC().Format(time.RFC3339),
+			Reason:   "no verdict within the answer's time: " + ctx.Err().Error(),
+		}
+	}
+}
+
+func (c *bwebLoopbackChecker) runChallenge(ctx context.Context, ref challenge.Reference, site *siterec.Site, srv bwebCheckVerdict, ip net.IP, pinURL string) bwebCheckVerdict {
+	srv.Checked = time.Now().UTC().Format(time.RFC3339)
+	if !c.allowed(ip) {
+		srv.Reason = fmt.Sprintf("the address %s is loopback, private, link-local or reserved, and no range in NEKTAR_BWEB_CHECK_PRIVATE allows it", ip)
+		return srv
+	}
+	ch, err := challenge.New(ref, site, c.samples, c.firstByte)
+	if err != nil {
+		srv.Unjudged = true
+		srv.Reason = "the checker could not judge: " + err.Error()
+		return srv
+	}
+	ch.Budget = bwebCheckChallengeBudget
+	if pinURL != "" {
+		hp := net.JoinHostPort(ip.String(), strconv.Itoa(srv.Port))
+		ch.Client = pinnedBwebChallengeClient(hp)
+	} else if !challenge.PublicAddr(ip) {
+		ch.Private = true
+	}
+	if err := ch.Prepare(ctx); err != nil {
+		srv.Unjudged = true
+		srv.Reason = "the checker could not judge: " + err.Error()
+		return srv
+	}
+	select {
+	case c.slots <- struct{}{}:
+	case <-ctx.Done():
+		srv.Unjudged = true
+		srv.Reason = "no challenge slot came free in time"
+		return srv
+	}
+	defer func() { <-c.slots }()
+
+	target := pinURL
+	if target == "" {
+		target = srv.URL
+	}
+	res, err := ch.Run(ctx, target)
+	if err != nil {
+		srv.Unjudged = true
+		srv.Reason = "the checker could not judge: " + err.Error()
+		return srv
+	}
+	srv.Samples = res.Samples
+	srv.Passed = res.Passed
+	srv.Pass = res.Pass()
+	srv.Checked = time.Now().UTC().Format(time.RFC3339)
+	if !srv.Pass && len(res.Failures) > 0 {
+		srv.Reason = res.Failures[0]
+	}
+	return srv
+}
+
+func (c *bwebLoopbackChecker) resolveHost(ctx context.Context, fresh bool, host string) []net.IP {
+	c.mu.Lock()
+	r, ok := c.resolved[host]
+	c.mu.Unlock()
+	if ok && !fresh && time.Since(r.at) < c.cacheTTL {
+		return r.ips
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(rCtx, host)
+	if err != nil || len(addrs) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var ips []net.IP
+	for _, a := range addrs {
+		ip := a.IP
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
+		if !seen[ip.String()] {
+			seen[ip.String()] = true
+			ips = append(ips, ip)
+		}
+	}
+	sort.Slice(ips, func(i, j int) bool {
+		return string(ips[i].To16()) < string(ips[j].To16())
+	})
+	c.mu.Lock()
+	c.resolved[host] = bwebCachedResolution{ips: ips, at: time.Now()}
+	c.mu.Unlock()
+	return ips
+}
+
+func (a *App) loadVerifiedSiteForChecker(ctx context.Context, siteID [32]byte) (*siterec.Site, *bstack.BwebVerifiedStore, int, string) {
+	if a == nil || a.disc == nil {
+		return nil, nil, http.StatusServiceUnavailable, "overlay discovery unavailable"
+	}
+	store, err := a.getBwebVerifiedStore()
+	if err != nil {
+		return nil, nil, http.StatusServiceUnavailable, err.Error()
+	}
+	vCtx, cancel := context.WithTimeout(ctx, bwebCheckVerifyWithin)
+	defer cancel()
+	vs, err := a.disc.LookupBwebSite(vCtx, a.disc.ActiveHosts(), siteID)
+	if err != nil {
+		return nil, nil, http.StatusServiceUnavailable, "ls_bweb lookup failed: " + err.Error()
+	}
+	if vs == nil || vs.Site == nil {
+		return nil, nil, http.StatusNotFound, "the engine holds no token of the site whose proof holds"
+	}
+	store.BindSite(vs.Site)
+	return vs.Site, store, 0, ""
 }
 
 // handleBwebLoopbackCheck implements LightBSV `bweb check`'s loopback contract (`bweb/docs/check.md`):
@@ -116,93 +506,82 @@ func (a *App) handleBwebLoopbackCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	siteHex := q.Get("site")
-	if !isValidLowerHex64(siteHex) {
+	siteID, ok := siterec.ParseSiteID(siteHex)
+	if !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "site must be 64 lower-case hex digits"})
 		return
 	}
-	if fresh := q.Get("fresh"); fresh != "" && fresh != "1" {
+	freshParam := q.Get("fresh")
+	if freshParam != "" && freshParam != "1" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "fresh must be 1 when set"})
 		return
 	}
+	fresh := freshParam == "1"
 	port, pErr := strconv.Atoi(q.Get("port"))
 	if pErr != nil || port < 1 || port > 65535 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "port must be 1 to 65535"})
 		return
 	}
 	rawAddrs := q["addr"]
-	if len(rawAddrs) == 0 || len(rawAddrs) > 16 {
+	if len(rawAddrs) == 0 || len(rawAddrs) > bwebCheckMaxAddrs {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "1 to 16 addr parameters required"})
 		return
 	}
-	var addrs []string
+	var addrs []net.IP
 	seenAddr := make(map[string]bool, len(rawAddrs))
 	for _, raw := range rawAddrs {
-		ip, err := netip.ParseAddr(raw)
+		parsed, err := netip.ParseAddr(raw)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid ip addr %q", raw)})
 			return
 		}
-		canon := canonicalAddrString(ip)
+		canon := canonicalAddrString(parsed)
 		if !seenAddr[canon] {
 			seenAddr[canon] = true
-			addrs = append(addrs, canon)
+			ip := net.ParseIP(canon)
+			if v4 := ip.To4(); v4 != nil {
+				ip = v4
+			}
+			addrs = append(addrs, ip)
 		}
 	}
 
-	bundle, ok := a.toolbox.findPublishedBwebBundle(siteHex)
-	if !ok || bundle == nil || bundle.Site == nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "site token not found"})
+	deadline := time.Now().Add(bwebCheckAnswerWithin)
+	cCtx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
+
+	site, store, errCode, errMsg := a.loadVerifiedSiteForChecker(cCtx, siteID)
+	if errCode != 0 {
+		writeJSON(w, errCode, map[string]string{"error": errMsg})
 		return
 	}
-	ref := &bstack.BwebStoreReference{
-		Objects: a.toolbox.bstoreSiteObjects(),
-		Bundles: []*bstack.BwebSiteBundle{bundle},
-	}
-
-	servers := make([]bwebCheckVerdict, 0, len(addrs))
-	for _, addr := range addrs {
-		hostPort := fmt.Sprintf("%s:%d", addr, port)
-		if strings.Contains(addr, ":") {
-			hostPort = fmt.Sprintf("[%s]:%d", addr, port)
+	checker := a.getBwebChecker()
+	servers := make([]bwebCheckVerdict, len(addrs))
+	var wg sync.WaitGroup
+	for i, ip := range addrs {
+		addrStr := ip.String()
+		hp := net.JoinHostPort(addrStr, strconv.Itoa(port))
+		srv := bwebCheckVerdict{
+			Address: addrStr,
+			Port:    port,
+			URL:     "http://" + hp,
 		}
-		targetURL := "http://" + hostPort
-		checkedAt := time.Now().UTC().Format(time.RFC3339)
-		chRes, err := bstack.RunBwebChallenge(r.Context(), ref, bundle.Site, targetURL, 3, 2*time.Second, true)
-		if err != nil {
-			servers = append(servers, bwebCheckVerdict{
-				Address:  addr,
-				Port:     port,
-				URL:      targetURL,
-				Pass:     false,
-				Unjudged: true,
-				Checked:  checkedAt,
-				Reason:   err.Error(),
+		wg.Add(1)
+		go func(idx int, targetIP net.IP, base bwebCheckVerdict, key string) {
+			defer wg.Done()
+			servers[idx] = checker.judge(cCtx, deadline, fresh, key, base, func(fctx context.Context) bwebCheckVerdict {
+				return checker.runChallenge(fctx, store, site, base, targetIP, "")
 			})
-			continue
-		}
-		reason := ""
-		if len(chRes.Failures) > 0 {
-			reason = fmt.Sprint(chRes.Failures[0])
-		}
-		servers = append(servers, bwebCheckVerdict{
-			Address:  addr,
-			Port:     port,
-			URL:      targetURL,
-			Pass:     chRes.Pass(),
-			Unjudged: false,
-			Checked:  checkedAt,
-			Samples:  chRes.Samples,
-			Passed:   chRes.Passed,
-			Reason:   reason,
-		})
+		}(i, ip, srv, "check "+siteHex+" "+hp)
 	}
+	wg.Wait()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"site":    siteHex,
 		"servers": servers,
 	})
 }
 
-// handleBwebLoopbackAdvertised implements LightBSV `bweb check`'s advertised-server endpoint (`bweb/docs/check.md`):
+// handleBwebLoopbackAdvertised implements LightBSV `bweb check`'s advertised-server endpoint (`bweb/docs/check.md` §2–3):
 // `GET /v1/advertised?site=<64 hex>[&fresh=1]`.
 func (a *App) handleBwebLoopbackAdvertised(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -216,21 +595,115 @@ func (a *App) handleBwebLoopbackAdvertised(w http.ResponseWriter, r *http.Reques
 	}
 	q := r.URL.Query()
 	siteHex := q.Get("site")
-	if !isValidLowerHex64(siteHex) {
+	siteID, ok := siterec.ParseSiteID(siteHex)
+	if !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "site must be 64 lower-case hex digits"})
 		return
 	}
-	if fresh := q.Get("fresh"); fresh != "" && fresh != "1" {
+	freshParam := q.Get("fresh")
+	if freshParam != "" && freshParam != "1" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "fresh must be 1 when set"})
 		return
 	}
-	if _, ok := a.toolbox.findPublishedBwebBundle(siteHex); !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "site token not found"})
+	fresh := freshParam == "1"
+
+	deadline := time.Now().Add(bwebCheckAnswerWithin)
+	cCtx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
+
+	site, store, errCode, errMsg := a.loadVerifiedSiteForChecker(cCtx, siteID)
+	if errCode != 0 {
+		writeJSON(w, errCode, map[string]string{"error": errMsg})
 		return
 	}
+
+	adCtx, adCancel := context.WithTimeout(cCtx, bwebCheckVerifyWithin)
+	ads, err := a.disc.LookupBwebAds(adCtx, a.disc.ActiveHosts(), siteID)
+	adCancel()
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "ls_bweb ads lookup failed: " + err.Error()})
+		return
+	}
+
+	checker := a.getBwebChecker()
+	addrs := make([][]net.IP, len(ads))
+	ports := make([]int, len(ads))
+	sem := make(chan struct{}, bwebCheckResolvers)
+	var wg sync.WaitGroup
+	for i, ad := range ads {
+		u, uErr := url.Parse(ad.Ad.URL)
+		if uErr != nil || u.Hostname() == "" {
+			continue
+		}
+		pNum, _ := strconv.Atoi(u.Port())
+		if pNum == 0 {
+			if strings.EqualFold(u.Scheme, "https") {
+				pNum = 443
+			} else {
+				pNum = 80
+			}
+		}
+		ports[i] = pNum
+		if ip := net.ParseIP(u.Hostname()); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				ip = v4
+			}
+			addrs[i] = []net.IP{ip}
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, hostName string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-cCtx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			addrs[idx] = checker.resolveHost(cCtx, fresh, hostName)
+		}(i, u.Hostname())
+	}
+	wg.Wait()
+
+	type advTarget struct {
+		url  string
+		ip   net.IP
+		port int
+	}
+	var targets []advTarget
+	for i, ad := range ads {
+		for _, ip := range addrs[i] {
+			targets = append(targets, advTarget{url: ad.Ad.URL, ip: ip, port: ports[i]})
+		}
+	}
+
+	servers := make([]bwebCheckVerdict, len(targets))
+	for i, t := range targets {
+		srv := bwebCheckVerdict{
+			Address: t.ip.String(),
+			Port:    t.port,
+			URL:     t.url,
+		}
+		if i >= bwebCheckMaxServers {
+			srv.Checked = time.Now().UTC().Format(time.RFC3339)
+			srv.Reason = fmt.Sprintf("not challenged: more than %d advertised addresses", bwebCheckMaxServers)
+			servers[i] = srv
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, tgt advTarget, base bwebCheckVerdict) {
+			defer wg.Done()
+			hp := net.JoinHostPort(tgt.ip.String(), strconv.Itoa(tgt.port))
+			key := "advertised " + siteHex + " " + tgt.url + " " + hp
+			servers[idx] = checker.judge(cCtx, deadline, fresh, key, base, func(fctx context.Context) bwebCheckVerdict {
+				return checker.runChallenge(fctx, store, site, base, tgt.ip, tgt.url)
+			})
+		}(i, t, srv)
+	}
+	wg.Wait()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"site":    siteHex,
-		"servers": []bwebCheckVerdict{},
+		"servers": servers,
 	})
 }
 

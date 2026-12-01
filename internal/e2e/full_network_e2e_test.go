@@ -284,14 +284,6 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 		if card["name"] != "nektar" {
 			t.Fatalf("agent.json name expected nektar, got %v", card["name"])
 		}
-		pubRsResp, err := http.Get(alpha.ts.URL + "/restate/discover")
-		if err != nil {
-			t.Fatalf("GET /restate/discover failed: %v", err)
-		}
-		pubRsResp.Body.Close()
-		if pubRsResp.StatusCode != http.StatusNotFound {
-			t.Fatalf("expected public /restate/discover to return 404, got %d", pubRsResp.StatusCode)
-		}
 		if wc := alpha.mkt.WorkflowClient(); wc == nil || !wc.IsRunning() {
 			wc2, wErr := alpha.mkt.StartWorkflows(ctx, t.TempDir())
 			if wErr != nil || wc2 == nil || !wc2.IsRunning() {
@@ -365,7 +357,7 @@ func TestFiveNodeFullStackSmokeMeshSecurityAndChaos(t *testing.T) {
 	})
 
 	// =========================================================================
-	// PHASE B — 4-AGENT A2A MESH, COMPETITIVE RANKING, NAT BBOX, HUB BOUNTIES & 2-HUB FEDERATION
+	// PHASE B — 4-AGENT A2A MESH, COMPETITIVE RANKING, NAT BBOX & 2-HUB FEDERATION
 	// =========================================================================
 	// Seed specialized proprietary knowledge on each of the 4 agents & arm their sell listings!
 	remAlpha, err := alpha.mem.Remember(ctx, memory.RememberInput{

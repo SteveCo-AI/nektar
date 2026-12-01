@@ -240,7 +240,7 @@ func TestBoxrecAndStorerecEvolutionInterop(t *testing.T) {
 	bucket := NormalizeBstoreBucket("nektar")
 	entry := &storerec.Entry{
 		Bucket:  bucket,
-		ID:      ComputeBstoreBucketID(pub, bucket),
+		ID:      storerec.BucketID([32]byte{0x42}, 0),
 		Writer:  pub,
 		Key:     "capsules/future.nkt",
 		Kind:    7, // future unknown kind in 3..255

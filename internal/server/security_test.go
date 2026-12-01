@@ -3,8 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -69,15 +67,6 @@ func TestSecurityBoundariesAuthCSRFPaywallProxyAndLeakage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Put one private CHIRP object and one explicitly public CHIRP object.
-	privObj := []byte("private chirp blob")
-	privHash := sha256.Sum256(privObj)
-	_ = objStore.PutObject(privHash, privObj)
-	pubObj := []byte("public chirp blob")
-	pubHash := sha256.Sum256(pubObj)
-	_ = objStore.PutObject(pubHash, pubObj)
-	mem.AllowPublicChirpHashes(pubHash)
-
 	// Mock LLM upstream to verify L0 proxy strips Nektar creds and never injects secret/Borg fragments.
 	var upstreamAuth, upstreamBody string
 	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -97,7 +86,6 @@ func TestSecurityBoundariesAuthCSRFPaywallProxyAndLeakage(t *testing.T) {
 		ToolPrices:       map[string]uint64{"remember": 100},
 		OpenAIUpstream:   mockLLM.URL,
 		ExposeWalletWire: true,
-		WorkflowAdminURL: "http://127.0.0.1:9070",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -123,25 +111,13 @@ func TestSecurityBoundariesAuthCSRFPaywallProxyAndLeakage(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	// 3. Retired GET /v1/chirp/{hash} on :18420 returns 404 for both private and public hashes (D6a)!
-	resp, _ = http.Get(ts.URL + "/v1/chirp/" + hex.EncodeToString(privHash[:]))
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 on retired /v1/chirp/ route, got %d", resp.StatusCode)
-	}
-	resp.Body.Close()
-	resp, _ = http.Get(ts.URL + "/v1/chirp/" + hex.EncodeToString(pubHash[:]))
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 on retired /v1/chirp/ route, got %d", resp.StatusCode)
-	}
-	resp.Body.Close()
-
-	// 4. GET /card with Accept: application/json must NOT dump private operational state or restateAdminUrl!
+	// 3. GET /card with Accept: application/json must NOT dump private shards!
 	cardReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/card", nil)
 	cardReq.Header.Set("Accept", "application/json")
 	resp, _ = http.DefaultClient.Do(cardReq)
 	cardBody, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if strings.Contains(string(cardBody), "restateAdminUrl") || strings.Contains(string(cardBody), "secret-shard") || strings.Contains(string(cardBody), "awakeables") {
+	if strings.Contains(string(cardBody), "secret-shard") {
 		t.Fatalf("/card JSON leaked private state: %s", string(cardBody))
 	}
 

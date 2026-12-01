@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
-	"github.com/kryptokrates/nektar/internal/core"
-	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/fabric"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
@@ -23,12 +21,11 @@ import (
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
 )
 
-// TestCrossHubSixHubFederationE2E validates a full 6-Hub (1 Spine + 5 Leaf Hubs) federated
-// topology with 5 distinct agents (1 per Leaf Hub, including a NAT-only agent on Hub 5):
-//   - Cross-hub gossip propagation across Spine + Hub 1..5 via /hub/events and /hub/sync
+// TestCrossHubSixHubFederationE2E validates a full 6-Hub (1 primary + 5 sibling overlay replicas)
+// federated topology with 5 distinct agents (1 per sibling replica, including a NAT-only agent on Hub 5):
+//   - Cross-hub overlay replication across Spine + Hub 1..5
 //   - Competitive policy-filtered cross-hub trade (Hub 1 seller 110s beats Hub 2 seller 220s for Hub 3 buyer <=150s)
-//   - Cross-hub NAT-only trade via Hub /bbox store-and-forward relay (Hub 4 <-> Hub 5)
-//   - Hub bounty fulfillment + duplicate HDP replay rejection
+//   - Cross-hub NAT-only trade via native LightBSV tm_bbox store-and-forward relay (Hub 4 <-> Hub 5)
 //   - Full protocol surface (MCP stdio bridge, REST, online & offline receipt verification)
 //   - Adversarial fail-closed checks (tampered receipt, 401 auth gate, SpendGuard cap)
 func TestCrossHubSixHubFederationE2E(t *testing.T) {
@@ -348,7 +345,5 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected SpendGuard daily cap breach to fail closed")
 		}
-		var _ = discovery.PeerInfo{}
-		var _ = core.SpendGuardOpts{}
 	})
 }

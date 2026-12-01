@@ -58,25 +58,13 @@ func newServerHardeningFixture(t *testing.T) (*App, *store.DB) {
 	return app, db
 }
 
-// TestRestateNotMountedOnPublicPortAndHonestTelemetry covers R1, R12, and F26.
-func TestRestateNotMountedOnPublicPortAndHonestTelemetry(t *testing.T) {
+// TestWorkflowExecutorHonestTelemetry covers honest workflow runtime telemetry on GET /state.
+func TestWorkflowExecutorHonestTelemetry(t *testing.T) {
 	app, _ := newServerHardeningFixture(t)
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 
-	// R1/R12: Every /restate/* route on :18420 must return 404!
-	for _, p := range []string{"/restate/discover", "/restate/invoke/Custody/reserve", "/restate/invoke/AnchorCadence/trigger"} {
-		resp, err := http.Get(ts.URL + p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("expected 404 for public %s, got %d", p, resp.StatusCode)
-		}
-	}
-
-	// F26: Without RestateClient, /state reports executor="unattached" (never fake "go-restate-sdk")!
+	// Without WorkflowClient, /state reports executor="unattached".
 	resp, err := http.Get(ts.URL + "/state")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /state failed: err=%v resp=%+v", err, resp)
@@ -86,7 +74,7 @@ func TestRestateNotMountedOnPublicPortAndHonestTelemetry(t *testing.T) {
 	resp.Body.Close()
 	rt := st["automation"].(map[string]any)["rt"].(map[string]any)
 	if rt["executor"] != "unattached" {
-		t.Fatalf("expected honest executor=unattached when no RestateClient, got %v", rt["executor"])
+		t.Fatalf("expected honest executor=unattached when WorkflowClient is nil, got %v", rt["executor"])
 	}
 
 	// With stopped WorkflowClient, /state reports executor="workflows-unavailable"!

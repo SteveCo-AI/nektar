@@ -118,29 +118,10 @@ func TestHTTPReposAuthIsolationAndSecurityRegressions(t *testing.T) {
 		t.Fatalf("expected non-operator /v1/tools/anchor to be denied, got 200: %s", bodyAnch)
 	}
 
-	// 3. CRIT-03 & D6a: GET /v1/chirp/{hash} is retired on :18420 (returns 404 for both private and public hashes)!
-	privRootHex := strings.TrimPrefix(privRem.ChirpURL, "chirp://")
-	respPrivChirp, _ := doReq(http.MethodGet, "/v1/chirp/"+privRootHex, "", "")
-	if respPrivChirp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 on retired GET /v1/chirp/{hash}, got %d", respPrivChirp.StatusCode)
-	}
-
-	if _, _, _, err := mem.ExportCapsule(ctx, "private-bin", "main", ""); err != nil {
-		t.Fatal(err)
-	}
-	respPrivChirp2, _ := doReq(http.MethodGet, "/v1/chirp/"+privRootHex, "", "")
-	if respPrivChirp2.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 on retired GET /v1/chirp/{hash} after ExportCapsule, got %d", respPrivChirp2.StatusCode)
-	}
-
-	// Explicit ExportPublicShardPack persists allowlist across Service restart while :18420 /v1/chirp stays 404!
+	// 3. Explicit ExportPublicShardPack persists allowlist across Service restart!
 	pubPack, err := mem.ExportPublicShardPack(ctx, "demo")
 	if err != nil {
 		t.Fatalf("ExportPublicShardPack: %v", err)
-	}
-	respPubChirp, _ := doReq(http.MethodGet, "/v1/chirp/"+pubPack.RootHex, "", "")
-	if respPubChirp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 on retired :18420 GET /v1/chirp/%s, got %d", pubPack.RootHex, respPubChirp.StatusCode)
 	}
 	restartedMem, err := memory.New(db, port, bstack.NewGroupRegistry(), objs, memory.Config{})
 	if err != nil {

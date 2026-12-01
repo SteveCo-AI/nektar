@@ -23,7 +23,7 @@ func TestRFC005_HeldPayTapAndFundingRoundTrip(t *testing.T) {
 	defer srv.Close()
 
 	cli, tap := NewHeldPayClient(srv.Client())
-	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/credits/topup", nil)
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/lookup", nil)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}

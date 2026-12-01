@@ -200,6 +200,7 @@ func TestTwoTierBstoreEntryAndRCA1DirectSaleGate(t *testing.T) {
 	chirpURL, entry, entryCBOR, hashes, err := bstack.BuildBstoreEntryForData(
 		sellerMem.Objects(),
 		"nektar",
+		storerec.BucketID([32]byte{0x24}, 0),
 		sellerEng.Signer().PubCompressed(),
 		"capsules/volumetric.nkt",
 		"application/vnd.nektar.capsule",

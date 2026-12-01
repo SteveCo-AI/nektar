@@ -356,7 +356,7 @@ func (s *Service) resolveTier12Handle(ctx context.Context, target parsedHandleTa
 	if errors.Is(rErr, ErrHandleKeyChanged) || errors.Is(rErr, resolve.ErrRevoked) {
 		return PeerInfo{}, false, rErr
 	}
-	// 3. Fallback to overlay `ls_finger` (`bfinger`) + verified `dir` peers, enforcing TOFU handle pinning!
+	// 3. Overlay `ls_finger` (`bfinger`) lookup with TOFU handle pinning!
 	if peer, ok := s.lookupFingerOrCachedPeer(ctx, target.acctStr); ok {
 		if pinErr := s.VerifyOrPinHandle(target.acctStr, peer.Pub, peer.BboxOffice); pinErr != nil {
 			return PeerInfo{}, false, pinErr

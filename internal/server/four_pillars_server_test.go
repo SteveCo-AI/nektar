@@ -57,15 +57,21 @@ func TestFourPillarsBwebPublishSecretVaultAndFragmentVerify(t *testing.T) {
 	if err != nil && !errors.Is(err, hub.ErrHubRequiresUnix) {
 		t.Fatalf("hub.NewNode: %v", err)
 	}
+	var overlayHosts []string
 	if hNode != nil {
 		defer func() { _ = hNode.Close() }()
+	} else {
+		ov := newTestRealLightBSVOverlay(t, port.Tracker())
+		overlayHosts = []string{ov.URL()}
+		disc = discovery.New(mem, overlayHosts, nil)
 	}
 
 	app, err := NewApp(mem, mkt, Config{
-		APIToken:      "agent-tok",
-		OperatorToken: "op-tok",
-		Hub:           hNode,
-		Discovery:     disc,
+		APIToken:         "agent-tok",
+		OperatorToken:    "op-tok",
+		Hub:              hNode,
+		Discovery:        disc,
+		BwebCheckPrivate: []string{"127.0.0.0/8"},
 	})
 	if err != nil {
 		t.Fatalf("NewApp: %v", err)

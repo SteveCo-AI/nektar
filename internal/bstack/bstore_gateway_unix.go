@@ -5,11 +5,14 @@ package bstack
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 
 	"github.com/lightwebinc/bstore/gateway"
+	"github.com/lightwebinc/bweb/challenge"
 )
 
 // BstoreGatewayClient embeds Lightweb's in-process `bstore/gateway.Gateway` so Nektar agents
@@ -79,6 +82,33 @@ func (c *BstoreGatewayClient) ReadVerified(ctx context.Context, bucket, key stri
 		return nil, [32]byte{}, fmt.Errorf("bstore gateway: stream %s/%s: %w", bucket, key, err)
 	}
 	return buf.Bytes(), ans.Root, nil
+}
+
+// ReadAnswer adapts gateway.Gateway.Read directly to bweb/challenge.Answer (preserving Range & conditional headers).
+func (c *BstoreGatewayClient) ReadAnswer(ctx context.Context, bucket, key string, head bool, cond http.Header) (*challenge.Answer, error) {
+	if c == nil || c.gw == nil {
+		return nil, errors.New("bstore gateway: not open")
+	}
+	ans, err := c.gw.Read(ctx, bucket, key, head, cond)
+	if err != nil {
+		return nil, err
+	}
+	if ans == nil {
+		return nil, ErrChirpObjectMissing
+	}
+	defer func() { _ = ans.Close() }()
+	var buf bytes.Buffer
+	if !head && (ans.Status == http.StatusOK || ans.Status == http.StatusPartialContent) {
+		if _, err := ans.WriteTo(&buf); err != nil {
+			return nil, err
+		}
+	}
+	return &challenge.Answer{
+		Status: ans.Status,
+		Header: ans.Header.Clone(),
+		Root:   hex.EncodeToString(ans.Root[:]),
+		Body:   io.NopCloser(bytes.NewReader(buf.Bytes())),
+	}, nil
 }
 
 // Close shuts down the embedded bstore gateway cleanly.

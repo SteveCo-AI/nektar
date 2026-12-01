@@ -158,11 +158,6 @@ func buildServiceConfig(opts serviceInstallOpts) (*service.Config, error) {
 		"NEKTAR_BACKUP_INDEX_PATH",
 		"NEKTAR_BACKUP_INTERVAL",
 		"NEKTAR_BACKUP_KEEP",
-		"NEKTAR_BACKUP_S3_BUCKET",
-		"NEKTAR_BACKUP_S3_ENDPOINT",
-		"NEKTAR_BACKUP_S3_REGION",
-		"NEKTAR_BACKUP_S3_PREFIX",
-		"NEKTAR_BACKUP_S3_ACCESS_KEY",
 		"NEKTAR_MAX_MTP_DRIFT_MIN",
 		"NEKTAR_ZK_SRS_PATH",
 		"NEKTAR_ZK_SRS_SHA256",
@@ -173,11 +168,6 @@ func buildServiceConfig(opts serviceInstallOpts) (*service.Config, error) {
 		if v := strings.TrimSpace(os.Getenv(passthrough)); v != "" {
 			envVars[passthrough] = v
 		}
-	}
-	// Never embed NEKTAR_BACKUP_S3_SECRET_KEY directly in OS service unit files (systemd units are
-	// often 0644 world-readable). Instead, reference a dedicated 0600 service.env file in dataDir.
-	if strings.TrimSpace(os.Getenv("NEKTAR_BACKUP_S3_SECRET_KEY")) != "" {
-		envVars["NEKTAR_SERVICE_ENV_FILE"] = filepath.Join(dataDir, "service.env")
 	}
 
 	svcOpts := service.KeyValue{
@@ -310,13 +300,6 @@ func resolveServiceConfig(action string, opts serviceInstallOpts) (*service.Conf
 }
 
 func cmdServiceInstall(svc service.Service, cfg *service.Config) error {
-	var secretsEnvFile string
-	if envPath := strings.TrimSpace(cfg.EnvVars["NEKTAR_SERVICE_ENV_FILE"]); envPath != "" {
-		if err := writeServiceSecretsEnvFile(envPath); err != nil {
-			return fmt.Errorf("write service secrets env file: %w", err)
-		}
-		secretsEnvFile = envPath
-	}
 	if err := svc.Install(); err != nil {
 		return err
 	}
@@ -328,15 +311,6 @@ func cmdServiceInstall(svc service.Service, cfg *service.Config) error {
 		"executable": cfg.Executable,
 		"arguments":  cfg.Arguments,
 		"nextStep":   fmt.Sprintf("Run `nektar service start --name %s` to launch the supervised daemon.", cfg.Name),
-	}
-	if secretsEnvFile != "" {
-		resp["secretsEnvFile"] = secretsEnvFile
-		resp["securityNote"] = fmt.Sprintf(
-			"NEKTAR_BACKUP_S3_SECRET_KEY was written to %s (mode 0600) instead of the OS service unit file. Keep %s restricted to the service user (chmod 600 on Linux/macOS).",
-			secretsEnvFile, secretsEnvFile,
-		)
-	} else if runtime.GOOS == "linux" {
-		resp["securityNote"] = "systemd unit files are often 0644 (world-readable); store backup S3 secrets in a 0600 EnvironmentFile rather than the unit file."
 	}
 	out, _ := json.MarshalIndent(resp, "", "  ")
 	fmt.Println(string(out))
@@ -376,27 +350,6 @@ Usage:
   nektar service restart   [--name nektar] [--system]
   nektar service status    [--name nektar] [--system]
   nektar service uninstall [--name nektar] [--system]`)
-}
-
-// writeServiceSecretsEnvFile persists sensitive S3 backup credentials into a dedicated 0600 file
-// so secrets are never written into potentially world-readable (0644) systemd unit files.
-func writeServiceSecretsEnvFile(path string) error {
-	var lines []string
-	for _, key := range []string{"NEKTAR_BACKUP_S3_SECRET_KEY"} {
-		v := strings.TrimSpace(os.Getenv(key))
-		if v == "" {
-			continue
-		}
-		if strings.ContainsAny(v, "\r\n") {
-			return fmt.Errorf("%s contains invalid newline character", key)
-		}
-		lines = append(lines, key+"="+v)
-	}
-	if len(lines) == 0 {
-		return nil
-	}
-	payload := []byte(strings.Join(lines, "\n") + "\n")
-	return restoreFileAtomic(path, payload, false)
 }
 
 // loadServiceEnvFile loads KEY=VALUE pairs from a 0600 secrets env file into the process

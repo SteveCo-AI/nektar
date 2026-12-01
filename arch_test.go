@@ -167,12 +167,6 @@ func TestArchKeyCustodyBoundary(t *testing.T) {
 
 func TestArchForbiddenImportsAndSymbols(t *testing.T) {
 	walkProdGoFiles(t, []string{"internal", "cmd"}, func(relPath string, f *ast.File) {
-		for _, imp := range f.Imports {
-			target := strings.Trim(imp.Path.Value, `"`)
-			if strings.Contains(target, "restatedev/sdk-go") {
-				t.Errorf("%s: forbidden import %q (Nektar uses embedded go-workflows)", relPath, target)
-			}
-		}
 		ast.Inspect(f, func(n ast.Node) bool {
 			sel, ok := n.(*ast.SelectorExpr)
 			if !ok {

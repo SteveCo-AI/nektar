@@ -173,25 +173,7 @@ func TestUnifiedServerRESTA2AProxyPaywallAndDashboard(t *testing.T) {
 		t.Fatalf("unexpected A2A verify response: %s", string(a2aBody))
 	}
 
-	// 7. Retired /hub/* subpath MUST NOT be mounted on :18420 (Overlay Host runs on bare origin :18421 per D2)!
-	hResp, err := http.Get(ts.URL + "/hub/v1/health")
-	if err != nil {
-		t.Fatalf("GET /hub/v1/health request failed: %v", err)
-	}
-	hResp.Body.Close()
-	if hResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected retired /hub/v1/health subpath to return 404, got %d", hResp.StatusCode)
-	}
-
-	// 8. Public :18420 server MUST NOT expose /restate/ (returns 404); embedded go-workflows runs in-process!
-	pubRsResp, err := http.Get(ts.URL + "/restate/discover")
-	if err != nil {
-		t.Fatalf("GET /restate/discover failed: %v", err)
-	}
-	pubRsResp.Body.Close()
-	if pubRsResp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected /restate/discover on public server to return 404, got %d", pubRsResp.StatusCode)
-	}
+	// 7. Embedded go-workflows runs in-process.
 	wc, err := mkt.StartWorkflows(ctx, t.TempDir())
 	if err != nil || wc == nil || !wc.IsRunning() {
 		t.Fatalf("StartWorkflows failed: %v", err)

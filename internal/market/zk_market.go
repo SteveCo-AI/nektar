@@ -370,22 +370,7 @@ func (e *Engine) stageSaleCiphertextBytes(shard string, seq int64, ctBytes []byt
 	if fj != nil && !isNATSeller && len(offer.CiphertextHex) > 0 && len(offer.CiphertextHex) <= bstack.InlineOfferMaxHexLen {
 		return "", nil
 	}
-	var chirpURL string
-	var hashes [][32]byte
-	var err error
-	if bstack.ClassifyDeliveryTier(len(ctBytes)) == bstack.DeliveryTierBstore {
-		chirpURL, _, _, hashes, err = bstack.BuildBstoreEntryForData(
-			e.mem.Objects(),
-			"nektar",
-			e.signer.PubCompressed(),
-			fmt.Sprintf("sales/%s/%d.zk.enc", shard, seq),
-			"application/vnd.nektar.zk+poseidon2",
-			ctBytes,
-			uint64(time.Now().UnixMilli()),
-		)
-	} else {
-		chirpURL, _, hashes, err = bstack.StoreChirpWithHashes(e.mem.Objects(), ctBytes)
-	}
+	chirpURL, _, hashes, err := bstack.StoreChirpWithHashes(e.mem.Objects(), ctBytes)
 	if err != nil {
 		return "", err
 	}

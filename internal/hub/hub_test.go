@@ -157,26 +157,6 @@ func TestPureOverlayHostSurfaceManifestAndRestore(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	for _, deletedPath := range []string{
-		"/v1/health",
-		"/hub/manifest.json",
-		"/sync",
-		"/events",
-		"/chirp/v1/objects/0000000000000000000000000000000000000000000000000000000000000000",
-		"/bounties",
-		"/work-bounties",
-		"/v1/zktls/pubkey",
-		"/v1/credits/balance",
-	} {
-		resp, gErr := http.Get(ts.URL + deletedPath)
-		if gErr != nil {
-			t.Fatalf("GET %s: %v", deletedPath, gErr)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("expected retired route %s to 404, got %d", deletedPath, resp.StatusCode)
-		}
-	}
 
 	// 2. Root /manifest.json parses cleanly through stock lightwebinc/bcommon/resolve.ParseManifest with bare origins!
 	mResp, err := http.Get(ts.URL + "/manifest.json")

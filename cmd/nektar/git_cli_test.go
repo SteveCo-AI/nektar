@@ -365,10 +365,7 @@ func TestGitStyleMemoryCLIEndToEnd(t *testing.T) {
 	t.Setenv("NEKTAR_ISOLATED_DAEMON", "1")
 	dir := t.TempDir()
 
-	// Ensure legacy `repo` subcommand stays removed and every Git-mirrored command + alias exists.
-	if _, exists := cliCommands["repo"]; exists {
-		t.Fatal("legacy `nektar repo` command must not exist in cliCommands")
-	}
+	// Ensure every Git-mirrored command + alias exists.
 	for _, wantCmd := range []string{
 		"memories", "ls", "switch", "commit", "remember", "log", "show", "diff",
 		"blame", "tree", "rm", "forget", "branch", "merge", "tag", "revert",

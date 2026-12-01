@@ -80,7 +80,7 @@ func TestDockProbePropagatesCallerPrincipal(t *testing.T) {
 	}
 }
 
-func TestRestateClientConcurrencyAndLivenessCheck(t *testing.T) {
+func TestWorkflowClientConcurrencyAndLivenessCheck(t *testing.T) {
 	ctx := context.Background()
 	db, err := store.Open(":memory:")
 	if err != nil {

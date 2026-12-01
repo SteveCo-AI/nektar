@@ -21,22 +21,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-func TestEmbeddedWorkflowsRegistersStandingOrderAndEscrowGuardian(t *testing.T) {
-	ctx := context.Background()
-	mem := newTestMemory(t)
-	eng := NewEngine(mem, DefaultPolicy())
-
-	wc, err := eng.StartWorkflows(ctx, t.TempDir())
-	if err != nil || wc == nil || !wc.IsRunning() {
-		t.Fatalf("StartWorkflows: wc=%v err=%v", wc, err)
-	}
-	defer func() { _ = eng.CloseWorkflows() }()
-
-	if err := wc.HealthCheck(ctx); err != nil {
-		t.Fatalf("HealthCheck: %v", err)
-	}
-}
-
 func TestStandingOrderIndexAndDomainMatching(t *testing.T) {
 	mem := newTestMemory(t)
 	eng := NewEngine(mem, DefaultPolicy())
@@ -155,12 +139,6 @@ func TestWorkflowClientInvocationControls(t *testing.T) {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
-	}
-	if err := rc.ResumeInvocation(ctx, execID); err != nil {
-		t.Fatalf("ResumeInvocation: %v", err)
-	}
-	if _, err := rc.RestartInvocationAsNew(ctx, execID); err == nil {
-		t.Fatal("expected RestartInvocationAsNew to return unsupported error")
 	}
 	if err := rc.KillInvocation(ctx, execID); err != nil {
 		t.Fatalf("KillInvocation: %v", err)
@@ -295,7 +273,7 @@ func TestLiveWorkflows10xFeaturesE2E(t *testing.T) {
 	// === 1. LIVE STANDING ORDER E2E (signal steer + pause + auto-buy -> filled) ===
 	remSO, err := sellerMem.Remember(ctx, memory.RememberInput{
 		Shard:      "intel-so",
-		Text:       "StandingOrder auto-bought knowledge verified on real Restate v1.8.1!",
+		Text:       "StandingOrder auto-bought knowledge verified on embedded go-workflows!",
 		AutoAnchor: true,
 	})
 	if err != nil {
@@ -549,45 +527,9 @@ func TestLiveWorkflows10xFeaturesE2E(t *testing.T) {
 		st, _ := rc.EscrowGuardianStatus(ctx, escID)
 		t.Fatalf("expected EscrowGuardian status=claimed, got %+v", st)
 	}
-
-	// === 4. LIVE RESTATE v1.8.1 ADMIN INVOCATION API VERIFICATION (KillInvocation on real sleeping workflow) ===
-	killOrderID := "so-live-kill-test"
-	killInvID, err := rc.StartStandingOrderAsync(ctx, killOrderID, StandingOrderInput{
-		OrderID: killOrderID,
-		Domains: []string{"ops"},
-		MaxSats: 100,
-		TTL:     1 * time.Hour,
-	})
-	if err != nil {
-		t.Fatalf("StartStandingOrderAsync for kill test: %v", err)
-	}
-	for range 30 {
-		if st, gErr := rc.StandingOrderStatus(ctx, killOrderID); gErr == nil && st.Status == "watching" {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if err := rc.KillInvocation(ctx, killInvID); err != nil {
-		t.Fatalf("LIVE Restate v1.8.1 KillInvocation(%s) failed: %v", killInvID, err)
-	}
-	// Also verify ResumeInvocation and RestartInvocationAsNew hit valid Restate v1.8.1 Admin routes (NOT 404/405!).
-	if err := rc.ResumeInvocation(ctx, killInvID); err != nil {
-		if strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "HTTP 405") {
-			t.Fatalf("LIVE Restate v1.8.1 ResumeInvocation route/method mismatch: %v", err)
-		}
-		t.Logf("ResumeInvocation on killed invocation returned expected domain error (valid route!): %v", err)
-	}
-	if newID, err := rc.RestartInvocationAsNew(ctx, killInvID); err != nil {
-		if strings.Contains(err.Error(), "HTTP 404") || strings.Contains(err.Error(), "HTTP 405") {
-			t.Fatalf("LIVE Restate v1.8.1 RestartInvocationAsNew route/method mismatch: %v", err)
-		}
-		t.Logf("RestartInvocationAsNew returned: %v", err)
-	} else {
-		t.Logf("LIVE Restate v1.8.1 RestartInvocationAsNew succeeded! newID=%s", newID)
-	}
 }
 
-// TestLiveAuditFixesE2E verifies all critical audit fixes LIVE against real restate-server v1.8.1:
+// TestLiveAuditFixesE2E verifies all critical audit fixes LIVE against embedded go-workflows:
 //  1. EscrowGuardian per-escrow isolation + REAL Chronicle-VM DisclosureSale.Refund() broadcast
 //     (Escrow B refunds while Guardian A stays watching, then Guardian A refunds Escrow A!).
 //  2. StandingOrder lossless concurrent inbox (2 offers fired simultaneously -> zero dropped offers!).

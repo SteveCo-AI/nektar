@@ -97,8 +97,8 @@ func TestDockDetectProbeWalletQRAndHubBundle(t *testing.T) {
 		t.Fatalf("expected walletMode=embedded and custody patterns from /v1/wallet/desktop, got %+v", dt)
 	}
 
-	// 4. GET /v1/onboard/hub-bundle with Mainnet + role + feePreset
-	bunResp, err := http.Get(ts.URL + "/v1/onboard/hub-bundle?mode=auto-ip&network=main&role=leaf&feePreset=hybrid")
+	// 4. GET /v1/onboard/hub-bundle on Mainnet
+	bunResp, err := http.Get(ts.URL + "/v1/onboard/hub-bundle?mode=auto-ip&network=main")
 	if err != nil || bunResp.StatusCode != http.StatusOK {
 		t.Fatalf("hub bundle failed: resp=%v err=%v", bunResp, err)
 	}

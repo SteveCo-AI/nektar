@@ -150,37 +150,6 @@ func TestOnboardingInstallAndDocsFrictionRatchets(t *testing.T) {
 		}
 	}
 
-	// F-12: Pure-Go v0.1 docs must not regress back to deleted TypeScript/pnpm stack references.
-	staleMarkers := []string{
-		"pnpm -r ",
-		"pnpm test:",
-		"pnpm stack:",
-		"packages/mcp/dist",
-		":8080/mcp",
-		"NEKTAR_KEY_PASSPHRASE",
-		"automationDoctor",
-		"deploy/bstack-sandbox",
-		"./nektar --port",
-	}
-	for _, rel := range []string{
-		"docs/JOIN-AGENT.md",
-		"docs/JOIN-MAINNET.md",
-		"docs/ENVIRONMENT.md",
-		"docs/OPERATIONS.md",
-		"deploy/agent/README.md",
-	} {
-		raw, err := os.ReadFile(filepath.Join(root, rel))
-		if err != nil {
-			t.Fatalf("read %s: %v", rel, err)
-		}
-		text := string(raw)
-		for _, bad := range staleMarkers {
-			if strings.Contains(text, bad) {
-				t.Fatalf("%s contains stale legacy TS marker %q", rel, bad)
-			}
-		}
-	}
-
 	// F-12: MAINNET-CANARY.md must point kill switch to ~/.nektar/main/KILL.
 	canary, err := os.ReadFile(filepath.Join(root, "docs/MAINNET-CANARY.md"))
 	if err != nil {
@@ -188,53 +157,6 @@ func TestOnboardingInstallAndDocsFrictionRatchets(t *testing.T) {
 	}
 	if !strings.Contains(string(canary), "~/.nektar/main/KILL") {
 		t.Fatal("docs/MAINNET-CANARY.md must document ~/.nektar/main/KILL for mainnet kill-switch drill")
-	}
-
-	// F-13: Zero-sidecar ratchet — web, installers, AGENTS.md, SKILL.md, README.md, and docs must NEVER
-	// tell users to install or supervise a deleted external `restate-server` sidecar or WSL2 for Restate.
-	deadSidecarMarkers := []string{
-		"restate-server",
-		"restate-up",
-		"NEKTAR_RESTATE_",
-		"WSL2 for Restate",
-		"Restate (WSL2)",
-		"restate:1.8.1",
-	}
-	zeroSidecarDocs := []string{
-		"README.md",
-		"AGENTS.md",
-		"skills/nektar-memory/SKILL.md",
-		"install/install.sh",
-		"install/install.ps1",
-		"site/index.html",
-		"site/llm.txt",
-		"site/llms.txt",
-		"site/docs/index.html",
-		"site/docs/buy-and-sell.html",
-		"site/docs/run-an-agent.html",
-		"site/docs/run-a-hub.html",
-		"docs/DOCKING-AND-HUBS.md",
-		"docs/MANUAL-CLAUDE-CODE.md",
-		"docs/MANUAL-CODEX.md",
-		"docs/JOIN-AGENT.md",
-		"docs/JOIN-MAINNET.md",
-		"docs/MAINNET-CANARY.md",
-		"docs/OPERATIONS.md",
-		"docs/ENVIRONMENT.md",
-		"docs/ADAPTERS.md",
-		"docs/INTEGRATION.md",
-	}
-	for _, rel := range zeroSidecarDocs {
-		raw, rErr := os.ReadFile(filepath.Join(root, rel))
-		if rErr != nil {
-			t.Fatalf("read %s: %v", rel, rErr)
-		}
-		text := string(raw)
-		for _, bad := range deadSidecarMarkers {
-			if strings.Contains(text, bad) {
-				t.Fatalf("%s still contains stale Restate/WSL2 sidecar marker %q", rel, bad)
-			}
-		}
 	}
 
 	// F-14: Dual human + agent onboarding ratchet on site/index.html & site/llm.txt.

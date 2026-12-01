@@ -24,9 +24,6 @@ func (s stubGraphEval) Evaluate(ctx context.Context, req jev.Request) (*jev.Resp
 	return s.fn(ctx, req)
 }
 
-//go:fix inline
-func f64p(v float64) *float64 { return new(v) }
-
 const testCorpOntologyYAML = `
 version: 1
 name: corp

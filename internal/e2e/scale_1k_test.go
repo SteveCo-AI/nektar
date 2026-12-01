@@ -177,7 +177,6 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping heavy 240-deal synthetic scale benchmark in -short mode")
 	}
-	t.Setenv("NEKTAR_OFFCHAIN_ADS", "1")
 	t.Setenv("NEKTAR_FAST_DEALS", "1")
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -439,7 +439,6 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 	t.Cleanup(func() { debug.SetGCPercent(oldGC) })
 	t.Setenv("NEKTAR_FAST_DEALS", "1")
 	t.Setenv("NEKTAR_FAST_WALLET", "1")
-	t.Setenv("NEKTAR_FAST_HUB", "1")
 
 	mockARC := newFastMockBroadcaster()
 

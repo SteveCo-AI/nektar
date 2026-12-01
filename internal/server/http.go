@@ -17,6 +17,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/autonomy"
 	"github.com/kryptokrates/nektar/internal/backup"
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
@@ -50,6 +51,9 @@ type Config struct {
 	WorkflowClient    *market.WorkflowClient // active embedded go-workflows durable execution client
 	WorkflowAdminURL  string
 	ExposeWalletWire  bool // opt-in loopback-only BRC-100 wire at /v1/wallet/wire/
+	BwebCheckPrivate  []string
+	BwebHostTerms     *bstack.BwebHostTermsConfig
+	BwebDenyList      map[string]string
 	HTTPClient        *http.Client
 }
 
@@ -133,6 +137,12 @@ type App struct {
 
 	workflowMu      sync.RWMutex
 	workflowAliveFn func() bool
+
+	bwebMu             sync.Mutex
+	bwebStore          *bstack.BwebVerifiedStore
+	bwebChecker        *bwebLoopbackChecker
+	bwebHostRoutes     *bstack.BwebServingHostHandler
+	bwebHostSitesCache *ttlCache[string, []*discovery.VerifiedBwebSite]
 }
 
 func resolveAppHTTPClient(mem *memory.Service, cfg Config) *http.Client {

@@ -4,6 +4,7 @@ package hub
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,6 +36,7 @@ import (
 	blogsmod "github.com/lightwebinc/blogs/module"
 	borgmod "github.com/lightwebinc/borg/module"
 	bsecretmod "github.com/lightwebinc/bsecret/module"
+	"github.com/lightwebinc/bstore/storerec"
 	bstoremod "github.com/lightwebinc/bstore/module"
 	bwebmod "github.com/lightwebinc/bweb/module"
 	"github.com/lightwebinc/bweb/siterec"
@@ -151,6 +153,10 @@ type Node struct {
 	handleResolver      http.HandlerFunc
 	nektarMounted       *nektarmod.Mounted
 	marketLS            *bstack.MarketLookupService
+	bstoreMounted       *bstoremod.Mounted
+	bstoreStateDir      string
+	bstoreBuckets       []string
+	bstoreServed        []string
 	bdnsMounted         *bdnsmod.Mounted
 	bwebMounted         *bwebmod.Mounted
 	bwebSites           [][32]byte
@@ -555,6 +561,10 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 		if mErr != nil {
 			return fmt.Errorf("hub: mount bstore: %w", mErr)
 		}
+		n.bstoreMounted = m
+		n.bstoreStateDir = stDir
+		n.bstoreBuckets = append([]string(nil), bsCfg.Buckets...)
+		n.bstoreServed = append([]string(nil), bsCfg.Served...)
 		n.mountModule(m.Module)
 		n.modClosers = append(n.modClosers, m)
 		n.startModuleBackground(m)
@@ -605,6 +615,9 @@ func (n *Node) mountBdnsModule(getenv func(string) string) error {
 }
 
 func (n *Node) mountBwebModule(getenv func(string) string) error {
+	if err := bwebmod.CheckNoSync(getenv("OVERLAY_SYNC_PEERS")); err != nil {
+		return fmt.Errorf("hub: %w", err)
+	}
 	var sites [][32]byte
 	seen := make(map[[32]byte]bool)
 	for entry := range strings.SplitSeq(getenv("BWEB_SITES"), ",") {
@@ -624,6 +637,9 @@ func (n *Node) mountBwebModule(getenv func(string) string) error {
 	m, err := bwebmod.Mount(n.host, &bwebmod.Config{Sites: sites, MaxBEEF: siterec.DefaultMaxBEEF}, n.tracker, nil)
 	if err != nil {
 		return fmt.Errorf("hub: mount bweb: %w", err)
+	}
+	if m.LS != nil && n.tracker != nil {
+		m.LS.Tip = n.tracker.CurrentHeight
 	}
 	n.bwebMounted = m
 	n.bwebSites = sites
@@ -1153,6 +1169,9 @@ func (n *Node) RegisterBwebSite(ctx context.Context, site [32]byte) (string, err
 		return "", err
 	}
 	n.bwebMounted = m
+	if m.LS != nil && n.tracker != nil {
+		m.LS.Tip = n.tracker.CurrentHeight
+	}
 	n.bwebSites = nextSites
 	n.mountModule(m.Module)
 	for t, tm := range m.Module.Topics {
@@ -1175,6 +1194,101 @@ func (n *Node) RegisterBwebSite(ctx context.Context, site [32]byte) (string, err
 		_, _ = ls.Restore(ctx, rows, &oeRestoreSeam{st: n.oeStore})
 	}
 	return topic, nil
+}
+
+// RegisterBstoreBucket dynamically mounts a bstore bucket and served chain (<bucket>|<owner>|<id>)
+// onto tm_bstore_<bucket>, ls_bstore, and Engine so object/list queries return verifiable proofs.
+func (n *Node) RegisterBstoreBucket(ctx context.Context, bucket string, ownerPub []byte, bucketID [32]byte) error {
+	if n == nil {
+		return errors.New("hub: nil node")
+	}
+	bucket = strings.TrimSpace(bucket)
+	if err := storerec.CheckBucket(bucket); err != nil {
+		return fmt.Errorf("hub: invalid bstore bucket %q: %w", bucket, err)
+	}
+	if len(ownerPub) != 33 {
+		return errors.New("hub: RegisterBstoreBucket requires 33-byte compressed owner pubkey")
+	}
+	servedKey := bucket + "|" + hex.EncodeToString(ownerPub) + "|" + hex.EncodeToString(bucketID[:])
+
+	n.mu.Lock()
+	hasBucket := false
+	for _, b := range n.bstoreBuckets {
+		if b == bucket {
+			hasBucket = true
+			break
+		}
+	}
+	hasServed := false
+	for _, s := range n.bstoreServed {
+		if s == servedKey {
+			hasServed = true
+			break
+		}
+	}
+	if hasBucket && hasServed {
+		n.mu.Unlock()
+		return nil
+	}
+	nextBuckets := append([]string(nil), n.bstoreBuckets...)
+	if !hasBucket {
+		nextBuckets = append(nextBuckets, bucket)
+	}
+	nextServed := append([]string(nil), n.bstoreServed...)
+	if !hasServed {
+		nextServed = append(nextServed, servedKey)
+	}
+	stDir := n.bstoreStateDir
+	if stDir == "" {
+		stDir = filepath.Join(n.dataDir, "state", "bstore")
+		_ = os.MkdirAll(stDir, 0o700)
+		n.bstoreStateDir = stDir
+	}
+	oldMod := n.bstoreMounted
+	if oldMod != nil {
+		_ = oldMod.Close()
+	}
+	bsCfg := &bstoremod.Config{
+		Buckets:        nextBuckets,
+		Served:         nextServed,
+		StateDir:       stDir,
+		KeepDays:       bstoremod.FloorKeepDays,
+		PendingDays:    bstoremod.FloorPendingDays,
+		OtherHours:     bstoremod.FloorOtherHours,
+		MaxBEEF:        storerec.DefaultMaxBEEF,
+		MaxSweepInputs: storerec.DefaultMaxSweepInputs,
+		JournalSync:    bstoremod.DefaultJournalSyncMs * time.Millisecond,
+	}
+	m, err := bstoremod.Mount(n.host, bsCfg, nil, nil, n.tracker, nil)
+	if err != nil {
+		n.mu.Unlock()
+		return fmt.Errorf("hub: remount bstore for %s: %w", bucket, err)
+	}
+	n.bstoreMounted = m
+	n.bstoreBuckets = nextBuckets
+	n.bstoreServed = nextServed
+	n.mountModule(m.Module)
+	n.modClosers = append(n.modClosers, m)
+	for t, tm := range m.Module.Topics {
+		n.oeEngine.RegisterTopicManager(t, oemodule.TopicManager(tm))
+	}
+	for name, ls := range m.Module.Lookups {
+		n.oeEngine.RegisterLookupService(name, oemodule.LookupService(ls))
+	}
+	topicsToRestore := append([]string(nil), n.restoreTopics[storerec.LookupService]...)
+	ls := m.LS
+	n.mu.Unlock()
+
+	var rows []bmodule.Output
+	for _, tp := range topicsToRestore {
+		if tpRows, rErr := n.loadOverlayTopicRows(ctx, tp); rErr == nil {
+			rows = append(rows, tpRows...)
+		}
+	}
+	if len(rows) > 0 && ls != nil {
+		_, _ = ls.Restore(ctx, rows, &oeRestoreSeam{st: n.oeStore})
+	}
+	return nil
 }
 
 func (n *Node) initFabricServer(cfg Config, getenv func(string) string) error {

@@ -17,7 +17,7 @@ import (
 )
 
 func TestAnchorEncodeDecodeAndSaleBRC369(t *testing.T) {
-	// 1. Verify all 9 active compiled Rúnar artifacts load cleanly from go:embed (NektarAnchorV3 deleted).
+	// 1. Verify all 7 active compiled Rúnar artifacts load cleanly from go:embed.
 	for _, name := range ListArtifacts() {
 		a, err := LoadArtifact(name)
 		if err != nil || a.Script == "" {
@@ -63,20 +63,35 @@ func TestAnchorEncodeDecodeAndSaleBRC369(t *testing.T) {
 		!core.EqualBytes(dec.StateHash, q0) || !core.EqualBytes(dec.MmrRoot, mmr0.Root()) {
 		t.Fatalf("decoded state mismatch: %+v", dec)
 	}
-	// Non-Metanet and legacy TagAnchorTag scripts MUST fail closed.
+	// Non-Metanet and legacy anchor tags MUST fail closed at both encode and decode boundaries.
 	legacySt := st
 	legacySt.Metanet = false
-	if badScript, err := EncodeAnchorLockingScript(legacySt); err == nil {
-		if _, dErr := DecodeNektarAnchor(*badScript); dErr == nil {
-			t.Fatal("expected DecodeNektarAnchor to reject non-Metanet script")
-		}
+	if _, err := EncodeAnchorLockingScript(legacySt); err == nil {
+		t.Fatal("expected EncodeAnchorLockingScript to reject Metanet=false")
 	}
 	legacyTagSt := st
 	legacyTagSt.Tag = []byte("nektar-rprime")
-	if badScript, err := EncodeAnchorLockingScript(legacyTagSt); err == nil {
-		if _, dErr := DecodeNektarAnchor(*badScript); dErr == nil {
-			t.Fatal("expected DecodeNektarAnchor to reject legacy nektar-rprime tag")
-		}
+	if _, err := EncodeAnchorLockingScript(legacyTagSt); err == nil {
+		t.Fatal("expected EncodeAnchorLockingScript to reject legacy nektar-rprime tag")
+	}
+	// Mutate raw encoded script bytes to verify DecodeNektarAnchor rejects corrupted META prefix and non-canonical tags.
+	badMeta := append([]byte(nil), (*lockScript)...)
+	metaIdx := bytes.Index(badMeta, core.MetaFlag)
+	if metaIdx < 0 {
+		t.Fatal("expected META flag in encoded anchor script")
+	}
+	badMeta[metaIdx] ^= 0xff
+	if _, err := DecodeNektarAnchor(badMeta); err == nil {
+		t.Fatal("expected DecodeNektarAnchor to reject corrupted META flag")
+	}
+	badTag := append([]byte(nil), (*lockScript)...)
+	tagIdx := bytes.Index(badTag, core.TagRPrime)
+	if tagIdx < 0 {
+		t.Fatal("expected TagRPrime in encoded anchor script")
+	}
+	badTag[tagIdx] ^= 0xff
+	if _, err := DecodeNektarAnchor(badTag); err == nil {
+		t.Fatal("expected DecodeNektarAnchor to reject non-canonical anchor tag")
 	}
 
 	// 3. BRC-369 Keyed DisclosureSale offer -> verify -> conditional key claim!

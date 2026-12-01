@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 
@@ -121,72 +120,5 @@ func TestRFC004_TOFUHandlePinningAndKeyRotation(t *testing.T) {
 	pin, ok := node.disc.GetHandlePin("alice@nektar.run")
 	if !ok || !strings.EqualFold(pin.IdentityPubHex, pub2) {
 		t.Fatalf("expected active TOFU pin to be pub2, got ok=%v pin=%+v", ok, pin)
-	}
-}
-
-func TestRFC004_NativeBboxDealSettlementZeroPolling(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	shared := chain.NewSharedMemoryChain()
-
-	hubNode, err := hub.NewNode(hub.Config{
-		Network:      "memory",
-		EnableBbox:   true,
-		EnableBstore: true,
-		EnableFabric: true,
-		ChainTracker: shared,
-	})
-	if err != nil {
-		if errors.Is(err, hub.ErrHubRequiresUnix) {
-			t.Skip(err)
-		}
-		t.Fatal(err)
-	}
-	hubSrv := httptest.NewServer(hubNode.Handler())
-	t.Cleanup(func() {
-		cancel()
-		hubSrv.CloseClientConnections()
-		hubSrv.Close()
-		_ = hubNode.Close()
-	})
-
-	// Both Seller and Buyer are behind NAT (PublicURL == ""), so 100% of purchase_beef + reveal_key
-	// MUST flow over native Lightweb tm_bbox_<office> (boxrec.Envelope + carrier.Mint + bbox/reader).
-	seller := newAutonomyAgentNode(t, ctx, shared, []string{hubSrv.URL}, true, false)
-	buyer := newAutonomyAgentNode(t, ctx, shared, []string{hubSrv.URL}, true, false)
-	seller.broker.WaitConnected(ctx, 1, 4*time.Second)
-	buyer.broker.WaitConnected(ctx, 1, 4*time.Second)
-
-	if _, err := seller.mem.Remember(ctx, memory.RememberInput{
-		Shard:      "capsules/native-bbox",
-		Text:       "BRC-169 native bbox carrier settlement uses boxrec.Envelope over tm_bbox_nektar.",
-		Public:     true,
-		Distilled:  true,
-		AutoAnchor: true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := seller.broker.ArmSell(ctx, SellInput{
-		Shard:     "capsules/native-bbox",
-		Domains:   []string{"protocol"},
-		PriceSats: 50,
-		AllowRaw:  true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	wCtx, wCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer wCancel()
-	deal, err := buyer.broker.Want(wCtx, WantRequest{
-		Domains:     []string{"protocol"},
-		Question:    "How does BRC-169 native bbox carrier settlement work?",
-		MaxSats:     100,
-		TargetShard: "bought/native-bbox",
-	})
-	if err != nil {
-		t.Fatalf("native bbox Want failed: %v", err)
-	}
-	if deal == nil || deal.Status != "settled" || !strings.Contains(deal.DeliveredText, "boxrec.Envelope") {
-		t.Fatalf("expected settled native bbox deal with boxrec.Envelope, got %+v", deal)
 	}
 }

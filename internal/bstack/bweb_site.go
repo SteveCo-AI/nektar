@@ -3,7 +3,6 @@ package bstack
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,38 +24,25 @@ import (
 	"github.com/lightwebinc/bweb/siterec"
 )
 
-// BwebObjectEntry describes one content-addressed BRC-167 CHIRP object inside a published `bweb` site.
+// BwebHealthPath, BwebTermsPath, and BwebSettlePath are the canonical LightBSV bweb well-known paths (docs/server.md).
+const (
+	BwebHealthPath = "/.well-known/bweb/health"
+	BwebTermsPath  = "/.well-known/bweb/terms"
+	BwebSettlePath = "/.well-known/bweb/settle"
+)
+
+// BwebObjectEntry holds verified metadata for a single bstore object entry used to build HTTP answers.
 type BwebObjectEntry struct {
 	Key         string `json:"key"`
 	SHA256      string `json:"sha256"`
 	RootHex     string `json:"rootHex"`
-	ChirpURL    string `json:"chirpUrl"`
-	EntryHex    string `json:"entryHex"`
 	Size        uint64 `json:"size"`
 	ContentType string `json:"contentType"`
 	CreatedMs   uint64 `json:"createdMs"`
 }
 
-// BwebSiteBundle represents a published LightBSV `bweb` site (`bws\x01`) backed by `bstore` (`ste\x01` + CHIRP).
-type BwebSiteBundle struct {
-	SiteIDHex      string                     `json:"siteId"`
-	Topic          string                     `json:"topic"`
-	BdnsTXT        string                     `json:"bdnsTxt"`
-	Bucket         string                     `json:"bucket"`
-	BucketS3Name   string                     `json:"bucketS3Name"`
-	Hosts          []string                   `json:"hosts"`
-	Index          string                     `json:"index"`
-	ErrorDoc       string                     `json:"error,omitempty"`
-	Public         bool                       `json:"public"`
-	Seq            uint64                     `json:"seq"`
-	Created        uint64                     `json:"created"`
-	SiteRecordCBOR string                     `json:"siteRecordHex"`
-	TokenScriptHex string                     `json:"tokenScriptHex,omitempty"`
-	Objects        map[string]BwebObjectEntry `json:"objects"`
-	Site           *siterec.Site              `json:"-"`
-}
-
-// BwebPublishInput configures publishing a static site, `.nkt` capsule bundle, or Memory tree onto `bstore` + `bweb`.
+// BwebPublishInput configures a real on-chain LightBSV `bweb` site (`bws\x01`) bound to a mined
+// `bstore` bucket chain (`BucketID`) and a mined `site-chain` outpoint (`OriginTxid`, `OriginVout`).
 type BwebPublishInput struct {
 	Bucket     string
 	BucketID   [32]byte
@@ -68,9 +54,9 @@ type BwebPublishInput struct {
 	Hosts      []string
 	Index      string
 	ErrorDoc   string
+	Public     bool
 	Headers    []siterec.Rule
 	Created    uint64
-	Files      map[string][]byte // object key -> raw bytes
 }
 
 // BdnsBindingTXT returns the canonical `_bweb.<name> TXT` binding string for `bdns` (`v=bweb1 site=<64-hex>`).
@@ -96,7 +82,7 @@ func NormalizeBwebHosts(rawHosts []string) ([]string, error) {
 		}
 	}
 	if len(out) == 0 {
-		out = []string{"site.nektar.local"}
+		return nil, errors.New("bweb: at least one valid lower-case FQDN host is required")
 	}
 	sort.Strings(out)
 	if len(out) > siterec.MaxHosts {
@@ -106,12 +92,20 @@ func NormalizeBwebHosts(rawHosts []string) ([]string, error) {
 }
 
 // BuildBwebSiteRecord constructs and canonically encodes a frozen `siterec.Site` (`bws\x01`).
+// Fails closed unless real mined OriginTxid and BucketID are supplied (zero synthetic fallbacks).
 func BuildBwebSiteRecord(in BwebPublishInput) (*siterec.Site, []byte, error) {
+	if in.OriginTxid == ([32]byte{}) {
+		return nil, nil, errors.New("bweb: real mined site-chain OriginTxid is required (no synthetic origin fallback)")
+	}
+	if in.BucketID == ([32]byte{}) {
+		return nil, nil, errors.New("bweb: real mined bstore BucketID is required (no synthetic bucket fallback)")
+	}
 	bucket := strings.TrimSpace(in.Bucket)
-	if bucket == "" {
-		bucket = NormalizeBstoreBucket("nektar")
-	} else if storerec.CheckBucket(bucket) != nil {
-		bucket = NormalizeBstoreBucket(bucket)
+	if err := storerec.CheckBucket(bucket); err != nil {
+		return nil, nil, fmt.Errorf("bweb: invalid bstore bucket %q: %w", bucket, err)
+	}
+	if _, ok := storerec.S3Name(bucket); !ok {
+		return nil, nil, fmt.Errorf("bweb: bucket %q has no valid S3 name", bucket)
 	}
 	hosts, err := NormalizeBwebHosts(in.Hosts)
 	if err != nil {
@@ -125,32 +119,21 @@ func BuildBwebSiteRecord(in BwebPublishInput) (*siterec.Site, []byte, error) {
 	if created == 0 {
 		created = uint64(time.Now().Unix())
 	}
-	originTxid := in.OriginTxid
-	if originTxid == ([32]byte{}) {
-		originTxid = sha256.Sum256([]byte("nektar:bweb:origin:" + bucket + ":" + strings.Join(hosts, ",")))
-	}
-	bucketID := in.BucketID
-	if bucketID == ([32]byte{}) && len(in.OwnerPub) == 33 {
-		bucketID = ComputeBstoreBucketID(in.OwnerPub, bucket)
-	}
-	if bucketID == ([32]byte{}) {
-		bucketID = sha256.Sum256([]byte("nektar:bstore:bucket:" + bucket))
-	}
-	siteID := siterec.SiteID(in.OwnerPub, originTxid, in.OriginVout)
+	siteID := siterec.SiteID(in.OwnerPub, in.OriginTxid, in.OriginVout)
 	site := &siterec.Site{
 		Site:       siteID,
 		Bucket:     bucket,
 		Owner:      append([]byte(nil), in.OwnerPub...),
-		BucketID:   bucketID,
+		BucketID:   in.BucketID,
 		Seq:        in.Seq,
 		Prev:       in.Prev,
 		Hosts:      hosts,
 		Index:      idxDoc,
 		Error:      strings.TrimSpace(in.ErrorDoc),
-		Public:     true,
+		Public:     in.Public,
 		Headers:    in.Headers,
 		Created:    created,
-		OriginTxid: originTxid,
+		OriginTxid: in.OriginTxid,
 		OriginVout: in.OriginVout,
 	}
 	raw, err := site.Encode()
@@ -176,7 +159,7 @@ func BuildBwebSiteTokenBEEF(siteTx, parentTx *transaction.Transaction) ([]byte, 
 }
 
 // BuildBwebHostingTerms constructs and encodes a `siterec.Terms` (`bwt\x01`) hosting race contract.
-func BuildBwebHostingTerms(siteID [32]byte, ownerPub []byte, vout uint32, sats, minPassT, paidK, termSec, deadlineBlocks uint64) (*siterec.Terms, []byte, error) {
+func BuildBwebHostingTerms(siteID [32]byte, ownerPub []byte, vout uint32, sats, minPassT, paidK, termSec, deadlineBlocks, checkC, firstByteMs uint64) (*siterec.Terms, []byte, error) {
 	if minPassT == 0 {
 		minPassT = 1
 	}
@@ -189,6 +172,12 @@ func BuildBwebHostingTerms(siteID [32]byte, ownerPub []byte, vout uint32, sats, 
 	if deadlineBlocks == 0 {
 		deadlineBlocks = 144
 	}
+	if checkC == 0 {
+		checkC = 3
+	}
+	if firstByteMs == 0 {
+		firstByteMs = 2000
+	}
 	terms := &siterec.Terms{
 		Site:      siteID,
 		Vout:      vout,
@@ -197,8 +186,8 @@ func BuildBwebHostingTerms(siteID [32]byte, ownerPub []byte, vout uint32, sats, 
 		K:         paidK,
 		Term:      termSec,
 		Deadline:  deadlineBlocks,
-		CheckC:    8,
-		FirstByte: 2500,
+		CheckC:    checkC,
+		FirstByte: firstByteMs,
 		Created:   uint64(time.Now().Unix()),
 		Owner:     append([]byte(nil), ownerPub...),
 	}
@@ -243,173 +232,6 @@ func detectBwebContentType(objKey string, data []byte) string {
 		return "application/octet-stream"
 	}
 	return ct
-}
-
-// StageBwebSiteToBstore writes every site file as a verified BRC-167 CHIRP closure + `storerec.Entry` (`ste\x01`)
-// into `objects` (`bstore/backend.Native` or `ObjectStore`) and signs the `siterec.Site` (`bws\x01`).
-func StageBwebSiteToBstore(ctx context.Context, objects ObjectStore, signer sdkwallet.Interface, in BwebPublishInput) (*BwebSiteBundle, error) {
-	if objects == nil {
-		return nil, errors.New("bweb: bstore ObjectStore required")
-	}
-	if len(in.Files) == 0 {
-		return nil, errors.New("bweb: at least one object is required to publish a site")
-	}
-	site, recBytes, err := BuildBwebSiteRecord(in)
-	if err != nil {
-		return nil, err
-	}
-	createdMs := site.Created * 1000
-	objs := make(map[string]BwebObjectEntry, len(in.Files))
-	for rawKey, content := range in.Files {
-		cleanKey := strings.TrimPrefix(path.Clean("/"+strings.TrimSpace(rawKey)), "/")
-		if !siterec.ValidKey(cleanKey) {
-			return nil, fmt.Errorf("bweb: invalid object key %q", rawKey)
-		}
-		ct := detectBwebContentType(cleanKey, content)
-		chirpURL, entry, entryCBOR, _, bErr := BuildBstoreEntryForData(objects, site.Bucket, site.Owner, cleanKey, ct, content, createdMs)
-		if bErr != nil {
-			return nil, fmt.Errorf("bweb: stage bstore entry %q: %w", cleanKey, bErr)
-		}
-		objs[cleanKey] = BwebObjectEntry{
-			Key:         cleanKey,
-			SHA256:      hex.EncodeToString(entry.ContentHash[:]),
-			RootHex:     hex.EncodeToString(entry.Root[:]),
-			ChirpURL:    chirpURL,
-			EntryHex:    hex.EncodeToString(entryCBOR),
-			Size:        entry.Size,
-			ContentType: ct,
-			CreatedMs:   createdMs,
-		}
-	}
-	var tokScriptHex string
-	if signer != nil {
-		lock, sErr := SignBwebSiteTokenScript(ctx, signer, recBytes)
-		if sErr != nil {
-			return nil, sErr
-		}
-		tokScriptHex = hex.EncodeToString(*lock)
-	}
-	s3Name, _ := storerec.S3Name(site.Bucket)
-	siteHex := hex.EncodeToString(site.Site[:])
-	return &BwebSiteBundle{
-		SiteIDHex:      siteHex,
-		Topic:          siterec.Topic(site.Site),
-		BdnsTXT:        BdnsBindingTXT(site.Site),
-		Bucket:         site.Bucket,
-		BucketS3Name:   s3Name,
-		Hosts:          append([]string(nil), site.Hosts...),
-		Index:          site.Index,
-		ErrorDoc:       site.Error,
-		Public:         site.Public,
-		Seq:            site.Seq,
-		Created:        site.Created,
-		SiteRecordCBOR: hex.EncodeToString(recBytes),
-		TokenScriptHex: tokScriptHex,
-		Objects:        objs,
-		Site:           site,
-	}, nil
-}
-
-// BwebStoreReference adapts a `bstore` CHIRP ObjectStore + published `BwebSiteBundle` (or embedded `BstoreGatewayClient`)
-// to `github.com/lightwebinc/bweb/challenge.Reference`, verifying every CHIRP closure on read before returning a byte.
-type BwebStoreReference struct {
-	Objects ObjectStore
-	Gateway *BstoreGatewayClient
-	Bundles []*BwebSiteBundle
-}
-
-func (r *BwebStoreReference) findBundle(bucket string) *BwebSiteBundle {
-	if r == nil {
-		return nil
-	}
-	for _, b := range r.Bundles {
-		if b != nil && (b.BucketS3Name == bucket || b.Bucket == bucket) {
-			return b
-		}
-	}
-	return nil
-}
-
-// List implements `github.com/lightwebinc/bweb/challenge.Reference`.
-func (r *BwebStoreReference) List(ctx context.Context, bucket, after string) ([]challenge.Object, bool, error) {
-	if r != nil && r.Gateway != nil {
-		if objs, more, err := r.Gateway.List(ctx, bucket, after); err == nil {
-			out := make([]challenge.Object, len(objs))
-			for i, o := range objs {
-				out[i] = challenge.Object{Key: o.Key, ETag: o.ETag, Size: uint64(o.Size)}
-			}
-			return out, more, nil
-		}
-	}
-	bundle := r.findBundle(bucket)
-	if bundle == nil {
-		return nil, false, fmt.Errorf("bweb: unknown bucket %q", bucket)
-	}
-	keys := make([]string, 0, len(bundle.Objects))
-	for k := range bundle.Objects {
-		if k > after {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-	const pageLimit = 1000
-	more := false
-	if len(keys) > pageLimit {
-		keys = keys[:pageLimit]
-		more = true
-	}
-	out := make([]challenge.Object, len(keys))
-	for i, k := range keys {
-		ent := bundle.Objects[k]
-		out[i] = challenge.Object{
-			Key:  ent.Key,
-			ETag: `"` + ent.SHA256 + `"`,
-			Size: ent.Size,
-		}
-	}
-	return out, more, nil
-}
-
-// Read implements `github.com/lightwebinc/bweb/challenge.Reference`.
-func (r *BwebStoreReference) Read(ctx context.Context, bucket, key string, head bool, cond http.Header) (*challenge.Answer, error) {
-	bundle := r.findBundle(bucket)
-	if bundle == nil {
-		return &challenge.Answer{Status: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(nil))}, nil
-	}
-	ent, ok := bundle.Objects[key]
-	if !ok {
-		return &challenge.Answer{Status: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(nil))}, nil
-	}
-	var data []byte
-	if ent.Size > 0 {
-		if r.Gateway != nil {
-			if gwBytes, _, gwErr := r.Gateway.ReadVerified(ctx, bucket, key); gwErr == nil {
-				data = gwBytes
-			}
-		}
-		if data == nil {
-			if r.Objects == nil {
-				return nil, errors.New("bweb: bstore objects unavailable")
-			}
-			var err error
-			if ent.ChirpURL != "" {
-				data, err = ResolveChirp(r.Objects, ent.ChirpURL)
-			} else {
-				rawSum, _ := hex.DecodeString(ent.SHA256)
-				var sum [32]byte
-				copy(sum[:], rawSum)
-				data, err = r.Objects.GetObject(sum)
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
-		gotSum := sha256.Sum256(data)
-		if hex.EncodeToString(gotSum[:]) != ent.SHA256 {
-			return nil, fmt.Errorf("bweb: content hash mismatch for %q", key)
-		}
-	}
-	return buildBwebObjectAnswer(ent, data, head, cond), nil
 }
 
 func buildBwebObjectAnswer(ent BwebObjectEntry, data []byte, head bool, cond http.Header) *challenge.Answer {
@@ -496,16 +318,31 @@ func parseSingleByteRange(raw string, size int) (int, int, bool) {
 }
 
 // ServeBwebHostHTTP implements LightBSV `bweb` `Host`-routed HTTP origin behavior (docs/server.md):
-// maps `Host` (lowercased, port stripped) to a published `BwebSiteBundle`, enforces `451` deny lists,
-// answers `/.well-known/bweb/health`, and serves verified `bstore` objects on `GET` / `HEAD`.
-func ServeBwebHostHTTP(w http.ResponseWriter, req *http.Request, ref challenge.Reference, bundles []*BwebSiteBundle, deny map[string]string) bool {
-	if req.URL.Path == "/.well-known/bweb/health" {
+//   - Answers `/.well-known/bweb/health` on any host (`200 ok\n`, `Cache-Control: no-store`).
+//   - Delegates `/.well-known/bweb/terms` and `/.well-known/bweb/settle` to `hostRoutes` when attached.
+//   - Maps `Host` (lowercased, port stripped) to an SPV-verified `*siterec.Site` from `ls_bweb`,
+//     emits `Bweb-Site: <siteHex>`, enforces `451` deny lists (`site`, `root`, `sha256`), and
+//     serves verified `bstore` objects from `ref` (`BwebVerifiedStore`) on `GET` / `HEAD`.
+func ServeBwebHostHTTP(
+	w http.ResponseWriter,
+	req *http.Request,
+	ref challenge.Reference,
+	sites []*siterec.Site,
+	deny map[string]string,
+	hostRoutes http.Handler,
+) bool {
+	if req.URL.Path == BwebHealthPath {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "ok\n")
 		return true
 	}
+	if hostRoutes != nil && (req.URL.Path == BwebTermsPath || req.URL.Path == BwebSettlePath) {
+		hostRoutes.ServeHTTP(w, req)
+		return true
+	}
+
 	host := strings.ToLower(strings.TrimSpace(req.Host))
 	if h, _, ok := strings.Cut(host, ":"); ok {
 		host = h
@@ -513,22 +350,22 @@ func ServeBwebHostHTTP(w http.ResponseWriter, req *http.Request, ref challenge.R
 	if host == "" {
 		return false
 	}
-	var bundle *BwebSiteBundle
-	for _, b := range bundles {
-		if b == nil || !b.Public {
+	var site *siterec.Site
+	for _, s := range sites {
+		if s == nil || !s.Public {
 			continue
 		}
-		for _, h := range b.Hosts {
+		for _, h := range s.Hosts {
 			if strings.EqualFold(h, host) {
-				bundle = b
+				site = s
 				break
 			}
 		}
-		if bundle != nil {
+		if site != nil {
 			break
 		}
 	}
-	if bundle == nil {
+	if site == nil {
 		return false
 	}
 	if req.Method != http.MethodGet && req.Method != http.MethodHead {
@@ -536,12 +373,19 @@ func ServeBwebHostHTTP(w http.ResponseWriter, req *http.Request, ref challenge.R
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return true
 	}
+	siteHex := hex.EncodeToString(site.Site[:])
+	w.Header().Set("Bweb-Site", siteHex)
 	if len(req.URL.Path) > 1100 {
 		http.Error(w, "uri too long", http.StatusRequestURITooLong)
 		return true
 	}
-	if reason, blocked := deny[strings.ToLower(bundle.SiteIDHex)]; blocked {
+	if reason, blocked := deny[siteHex]; blocked {
 		http.Error(w, reason, http.StatusUnavailableForLegalReasons)
+		return true
+	}
+	if ref == nil {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "store unavailable", http.StatusServiceUnavailable)
 		return true
 	}
 
@@ -549,22 +393,20 @@ func ServeBwebHostHTTP(w http.ResponseWriter, req *http.Request, ref challenge.R
 	if reqPath == "" {
 		reqPath = "/"
 	}
-	var objKey string
-	if strings.HasSuffix(reqPath, "/") {
-		objKey = strings.TrimPrefix(path.Clean(reqPath), "/")
+	dir := strings.HasSuffix(reqPath, "/")
+	cleanPath := path.Clean(reqPath)
+	objKey := strings.TrimPrefix(cleanPath, "/")
+	if dir || objKey == "" {
 		if objKey != "" {
-			objKey += "/" + bundle.Index
-		} else {
-			objKey = bundle.Index
+			objKey += "/"
 		}
-	} else {
-		objKey = strings.TrimPrefix(path.Clean(reqPath), "/")
+		objKey += site.Index
 	}
 
 	head := req.Method == http.MethodHead
-	bucket := bundle.BucketS3Name
-	if bucket == "" {
-		bucket = bundle.Bucket
+	bucket, ok := storerec.S3Name(site.Bucket)
+	if !ok {
+		bucket = site.Bucket
 	}
 	ans, err := ref.Read(req.Context(), bucket, objKey, head, req.Header)
 	if err != nil {
@@ -574,21 +416,23 @@ func ServeBwebHostHTTP(w http.ResponseWriter, req *http.Request, ref challenge.R
 	}
 	defer ans.Body.Close()
 
-	if ans.Status == http.StatusNotFound && !strings.HasSuffix(reqPath, "/") {
-		dirIdx := objKey + "/" + bundle.Index
-		if _, hasDir := bundle.Objects[dirIdx]; hasDir {
-			target := reqPath + "/"
-			if req.URL.RawQuery != "" {
-				target += "?" + req.URL.RawQuery
+	if ans.Status == http.StatusNotFound && !dir && objKey != "" {
+		if dirAns, dErr := ref.Read(req.Context(), bucket, objKey+"/"+site.Index, true, nil); dErr == nil {
+			_ = dirAns.Body.Close()
+			if dirAns.Status == http.StatusOK {
+				target := cleanPath + "/"
+				if req.URL.RawQuery != "" {
+					target += "?" + req.URL.RawQuery
+				}
+				http.Redirect(w, req, target, http.StatusMovedPermanently)
+				return true
 			}
-			http.Redirect(w, req, target, http.StatusMovedPermanently)
-			return true
 		}
 	}
-	if ans.Status == http.StatusNotFound && bundle.ErrorDoc != "" {
-		if _, errBlocked := deny[strings.ToLower(bundle.Objects[bundle.ErrorDoc].SHA256)]; !errBlocked {
-			if errAns, eErr := ref.Read(req.Context(), bucket, bundle.ErrorDoc, head, nil); eErr == nil && errAns.Status == http.StatusOK {
-				defer errAns.Body.Close()
+	if ans.Status == http.StatusNotFound && site.Error != "" {
+		if errAns, eErr := ref.Read(req.Context(), bucket, site.Error, head, nil); eErr == nil {
+			defer errAns.Body.Close()
+			if errAns.Status == http.StatusOK && !isAnswerDenied(errAns, deny) {
 				if ct := errAns.Header.Get("Content-Type"); ct != "" {
 					w.Header().Set("Content-Type", ct)
 				}
@@ -600,31 +444,26 @@ func ServeBwebHostHTTP(w http.ResponseWriter, req *http.Request, ref challenge.R
 			}
 		}
 	}
-	if ent, ok := bundle.Objects[objKey]; ok {
-		if reason, blocked := deny[strings.ToLower(ent.RootHex)]; blocked {
-			http.Error(w, reason, http.StatusUnavailableForLegalReasons)
-			return true
-		}
-		if reason, blocked := deny[strings.ToLower(ent.SHA256)]; blocked {
-			http.Error(w, reason, http.StatusUnavailableForLegalReasons)
-			return true
-		}
+	if reason, blocked := deniedAnswerReason(ans, deny); blocked {
+		http.Error(w, reason, http.StatusUnavailableForLegalReasons)
+		return true
 	}
 
-	for k, vals := range ans.Header {
-		for _, v := range vals {
-			w.Header().Set(k, v)
+	for _, name := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+		if v := ans.Header.Get(name); v != "" {
+			w.Header().Set(name, v)
 		}
 	}
-	if bundle.Site != nil {
-		servedPath := "/" + objKey
-		for _, rule := range bundle.Site.Headers {
-			if (rule.Prefix == "" || strings.HasPrefix(servedPath, rule.Prefix)) &&
-				(rule.Suffix == "" || strings.HasSuffix(servedPath, rule.Suffix)) {
-				for _, h := range rule.Set {
-					if siterec.Settable(h.Name) {
-						w.Header().Set(h.Name, h.Value)
-					}
+	servedPath := "/" + objKey
+	applied := make(map[string]bool)
+	for _, rule := range site.Headers {
+		if (rule.Prefix == "" || strings.HasPrefix(servedPath, rule.Prefix)) &&
+			(rule.Suffix == "" || strings.HasSuffix(servedPath, rule.Suffix)) {
+			for _, h := range rule.Set {
+				lk := strings.ToLower(h.Name)
+				if !applied[lk] && siterec.Settable(h.Name) {
+					w.Header().Set(h.Name, h.Value)
+					applied[lk] = true
 				}
 			}
 		}
@@ -634,6 +473,28 @@ func ServeBwebHostHTTP(w http.ResponseWriter, req *http.Request, ref challenge.R
 		_, _ = io.Copy(w, ans.Body)
 	}
 	return true
+}
+
+func isAnswerDenied(ans *challenge.Answer, deny map[string]string) bool {
+	_, blocked := deniedAnswerReason(ans, deny)
+	return blocked
+}
+
+func deniedAnswerReason(ans *challenge.Answer, deny map[string]string) (string, bool) {
+	if ans == nil || len(deny) == 0 {
+		return "", false
+	}
+	if ans.Root != "" {
+		if reason, ok := deny[strings.ToLower(ans.Root)]; ok {
+			return reason, true
+		}
+	}
+	if etag := strings.Trim(strings.TrimSpace(ans.Header.Get("ETag")), `"`); etag != "" {
+		if reason, ok := deny[strings.ToLower(etag)]; ok {
+			return reason, true
+		}
+	}
+	return "", false
 }
 
 // RunBwebChallenge runs LightBSV `bweb/challenge` against serverURL using ref & site.

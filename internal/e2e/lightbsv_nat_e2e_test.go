@@ -99,30 +99,9 @@ func TestLightBSVMultiHubNATHandleDiscoveryAndZeroPollBboxTradeE2E(t *testing.T)
 		spineTS.Close()
 	})
 
-	leaf, err := hub.NewNode(hub.Config{
-		Network:       "memory",
-		DBPath:        filepath.Join(t.TempDir(), "leaf.sqlite"),
-		ChainTracker:  shared,
-		EnableFinger:  true,
-		EnableBbox:    true,
-		EnableBstore:  true,
-		EnableFabric:  true,
-		TransportMode: hub.TransportPlane,
-		GASPPeers:     []string{spineTS.URL},
-	})
-	if err != nil {
-		t.Fatalf("leaf hub.NewNode: %v", err)
-	}
-	t.Cleanup(func() { _ = leaf.Close() })
-	leafTS := httptest.NewServer(leaf.Handler())
-	t.Cleanup(func() {
-		leafTS.CloseClientConnections()
-		leafTS.Close()
-	})
-
 	office := spine.DefaultBboxOffice()
 
-	// Seller ("alice") behind NAT connected to Leaf (which forwards UP to Spine) + Spine bbox office.
+	// Seller ("alice") behind NAT connected to Spine overlay + Spine bbox office.
 	aliceMem, aliceEng, aliceDisc, aliceBroker := openNATTestAgent(t, ctx, shared, []string{spineTS.URL}, "alice", office)
 	spine.SetHandleResolver(aliceDisc.WellKnownHandleHandler("", office))
 	aliceDisc.SetLocalHandle("alice", "", office)

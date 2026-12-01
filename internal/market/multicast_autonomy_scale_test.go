@@ -182,10 +182,9 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 }
 
 // TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade verifies end-to-end under RFC-004:
-//  1. Free-at-the-Edge fee presets (`PresetSpineWholesale` & `PresetLightBSVEgress`: 0 ingress, metered egress).
-//  2. Hub with embedded BRC-223 fabric + Lightweb `interest-relay/relay` (`StartLanRelayServer`) attached upstream.
-//  3. Unified BRC-100 identity across Chain, Discovery, and Market (`IdentityPubHex == AnnouncePubHex == Broker.PubHex`).
-//  4. NAT Seller <-> NAT Buyer settling an offloaded >20 KiB BRC-369 .nkt capsule over native Lightweb
+//  1. Hub with embedded BRC-223 fabric + Lightweb `interest-relay/relay` (`StartLanRelayServer`) attached upstream.
+//  2. Unified BRC-100 identity across Chain, Discovery, and Market (`IdentityPubHex == AnnouncePubHex == Broker.PubHex`).
+//  3. NAT Seller <-> NAT Buyer settling an offloaded >20 KiB BRC-369 .nkt capsule over native Lightweb
 //     `tm_bbox_<office>` (`boxrec.Envelope` + `carrier.Mint` + `bbox/reader.Client`) + Hub CHIRP bstore!
 func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

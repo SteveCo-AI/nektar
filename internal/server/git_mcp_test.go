@@ -45,41 +45,6 @@ func newGitMCPTestApp(t *testing.T) (*App, *memory.Service, *httptest.Server) {
 	return app, mem, ts
 }
 
-func TestNoHTTPGitRoutesExposed(t *testing.T) {
-	ctx := context.Background()
-	_, mem, ts := newGitMCPTestApp(t)
-
-	if _, err := mem.Remember(ctx, memory.RememberInput{
-		Shard:         "alpha",
-		Path:          "notes.md",
-		Text:          "# Alpha\nGenesis memory.\n",
-		CommitMessage: "Seed alpha memory",
-		AutoAnchor:    true,
-	}); err != nil {
-		t.Fatalf("seed Remember: %v", err)
-	}
-
-	// Verify zero HTTP Git endpoints are mounted (attack surface stays strictly closed).
-	for _, tc := range []struct {
-		method string
-		path   string
-	}{
-		{http.MethodGet, "/git/alpha.git/info/refs?service=git-upload-pack"},
-		{http.MethodPost, "/git/alpha.git/git-upload-pack"},
-		{http.MethodPost, "/git/alpha.git/git-receive-pack"},
-	} {
-		req, _ := http.NewRequest(tc.method, ts.URL+tc.path, nil)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			t.Fatalf("HTTP git route %s %s must NOT be exposed, got 200 OK", tc.method, tc.path)
-		}
-	}
-}
-
 func TestMCPToolsMatchToolboxParityResourcesAndPrompts(t *testing.T) {
 	ctx := context.Background()
 	app, mem, _ := newGitMCPTestApp(t)

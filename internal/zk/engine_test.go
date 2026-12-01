@@ -5,8 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
@@ -201,24 +199,4 @@ func TestEngineBlindSaleAndCachingAndMainnetGuards(t *testing.T) {
 		t.Fatalf("warm ProveOnChainVerdict: %v", err)
 	}
 	t.Logf("Gear 2 warm Groth16 proveMs=%d", g2Warm.ProveDurationMs)
-}
-
-func TestDeterministicDevGroth16VK(t *testing.T) {
-	eng1 := NewEngine(EngineConfig{DataDir: t.TempDir(), Network: "testnet"})
-	vk1, obj1, err := eng1.ExportOnChainVerdictVKJSON("dev-deterministic-v1")
-	if err != nil {
-		t.Fatalf("ExportOnChainVerdictVKJSON(1): %v", err)
-	}
-	if obj1.NumPubInputs != 5 || len(obj1.IC) != 6 || obj1.Curve != "bn254" {
-		t.Fatalf("unexpected exported VK shape: %+v", obj1)
-	}
-	if outPath := os.Getenv("NEKTAR_WRITE_DEV_VK"); outPath != "" {
-		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-			t.Fatalf("mkdir: %v", err)
-		}
-		if err := os.WriteFile(outPath, vk1, 0o644); err != nil {
-			t.Fatalf("write dev VK: %v", err)
-		}
-		t.Logf("wrote deterministic dev VK to %s (%d bytes)", outPath, len(vk1))
-	}
 }

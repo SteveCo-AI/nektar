@@ -59,6 +59,7 @@ var cliCommands = map[string]func([]string) error{
 	"checkout":      cmdCheckout,
 	"export":        cmdExport,
 	"publish":       cmdPublish,
+	"bweb":          cmdBweb,
 	"ingest":        cmdIngest,
 	"watch":         cmdWatch,
 	"unwatch":       cmdUnwatch,
@@ -163,6 +164,8 @@ Recall, Ingestion & Capsule Market:
 
 Hub & Node Operations:
   nektar hub            Deploy/manage a LightBSV Overlay Host (up [--domain|--auto-ip|--tunnel|--native] | status | logs | down | run)
+  nektar publish        Publish a Memory tree or directory onto real mined bstore + bweb token chains
+  nektar bweb           Manage LightBSV bweb hosting races & checker (terms | advertise | race | check | advertised)
   nektar peers          Discover verified peers, bfinger handles, and LightBSV Overlay Hosts
   nektar domain-docs    Print LightBSV custom-domain bdns TXT + BRC-169 handle resolver setup instructions
   nektar policy         Manage operator trading policies (approve --preset buyer|seller|both | list | revoke)

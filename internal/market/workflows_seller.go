@@ -452,21 +452,7 @@ func (e *Engine) PrepareDirectSaleWithFragment(ctx context.Context, target memor
 		return offer, offer.ContentKey(), "", nil
 	}
 	ctBytes, _ := hex.DecodeString(offer.CiphertextHex)
-	var chirpURL string
-	var hashes [][32]byte
-	if bstack.ClassifyDeliveryTier(len(ctBytes)) == bstack.DeliveryTierBstore {
-		chirpURL, _, _, hashes, err = bstack.BuildBstoreEntryForData(
-			e.mem.Objects(),
-			"nektar",
-			e.signer.PubCompressed(),
-			fmt.Sprintf("sales/%s/%d.nkt.enc", shard, seq),
-			"application/vnd.nektar.capsule+brc369",
-			ctBytes,
-			uint64(time.Now().UnixMilli()),
-		)
-	} else {
-		chirpURL, _, hashes, err = bstack.StoreChirpWithHashes(e.mem.Objects(), ctBytes)
-	}
+	chirpURL, _, hashes, err := bstack.StoreChirpWithHashes(e.mem.Objects(), ctBytes)
 	if err != nil {
 		return nil, [32]byte{}, "", err
 	}

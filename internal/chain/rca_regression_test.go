@@ -125,9 +125,6 @@ func buildTrivialCovenantFixture(t *testing.T, outSats uint64) (*transaction.Tra
 	return parent, spend, &opTrue
 }
 
-//go:fix inline
-func boolPtr(b bool) *bool { return new(b) }
-
 // TestRCA_S1_ClientModeCovenantSpendGuardAndUnknown verifies Mode B (client mode) in BuildCovenantSpendTx:
 //  1. SpendGuard cap rejects BEFORE p.wallet.CreateAction is ever called.
 //  2. Successful SignAction commits SpendGuard reservation so spentToday reflects the spend.

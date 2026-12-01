@@ -27,6 +27,10 @@ const (
 	DeliveryTierBstore = "bstore"
 )
 
+// ErrBstoreGatewayUnsupportedOnWindows is returned on Windows because upstream
+// lightwebinc/bstore/internal/publish uses POSIX syscall.Flock.
+var ErrBstoreGatewayUnsupportedOnWindows = errors.New("bstore gateway: embedded gateway requires Linux/macOS (upstream uses POSIX flock)")
+
 // ClassifyDeliveryTier returns "inline" for <= 16 KiB payloads (`boxrec.MaxContent`) and "bstore"
 // for > 16 KiB capsules/blobs offloaded to `bstore` + CHIRP (BRC-167).
 func ClassifyDeliveryTier(payloadBytes int) string {
@@ -47,24 +51,15 @@ func NormalizeBstoreBucket(bucket string) string {
 	return prefix + "_" + deterministicLetters10("bstore:"+s)
 }
 
-// ComputeBstoreBucketID computes Lightweb's deterministic 32-byte `bstore` bucket ID (`storerec.DomainBucketID`).
-func ComputeBstoreBucketID(ownerPub []byte, bucket string) [32]byte {
-	h := sha256.New()
-	h.Write([]byte(storerec.DomainBucketID))
-	h.Write(ownerPub)
-	h.Write([]byte(NormalizeBstoreBucket(bucket)))
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
-}
-
 // BuildBstoreEntryForData stores `data` into a content-addressed BRC-167 CHIRP store and constructs
-// a spec-validated Lightweb `storerec.Entry` (`ste\x01` canonical CBOR record) describing the object.
+// a spec-validated Lightweb `storerec.Entry` (`ste\x01` canonical CBOR record) bound to a real
+// mined `bstore` `bucketID` (`storerec.BucketID(chainTxid, chainVout)`). Zero bucketID fails closed.
 //
 //nolint:revive // exported API signature
 func BuildBstoreEntryForData(
 	store ObjectStore,
 	bucket string,
+	bucketID [32]byte,
 	writerPub []byte,
 	objectKey string,
 	contentType string,
@@ -74,20 +69,23 @@ func BuildBstoreEntryForData(
 	if store == nil {
 		return "", nil, nil, nil, errors.New("bstore tier: object store required")
 	}
+	if bucketID == ([32]byte{}) {
+		return "", nil, nil, nil, errors.New("bstore tier: real mined bucketID (storerec.BucketID) required")
+	}
 	if len(writerPub) != 33 {
 		return "", nil, nil, nil, storerec.ErrIdentity
 	}
 	normBucket := NormalizeBstoreBucket(bucket)
 	cleanKey := strings.TrimLeft(strings.TrimSpace(objectKey), "/")
 	if cleanKey == "" {
-		cleanKey = "capsules/default.nkt"
+		return "", nil, nil, nil, errors.New("bstore tier: non-empty object key required")
 	}
 	if base, _, ok := strings.Cut(contentType, ";"); ok {
 		contentType = base
 	}
 	contentType = strings.ToLower(strings.TrimSpace(contentType))
 	if storerec.CheckContentType(contentType) != nil {
-		contentType = "application/octet-stream"
+		return "", nil, nil, nil, fmt.Errorf("bstore tier: invalid content type %q", contentType)
 	}
 	if createdMs == 0 {
 		createdMs = uint64(time.Now().UnixMilli())
@@ -115,7 +113,7 @@ func BuildBstoreEntryForData(
 
 	e := &storerec.Entry{
 		Bucket:       normBucket,
-		ID:           ComputeBstoreBucketID(writerPub, normBucket),
+		ID:           bucketID,
 		Writer:       append([]byte(nil), writerPub...),
 		Key:          cleanKey,
 		Kind:         storerec.KindPut,

@@ -60,6 +60,9 @@ func (n *Node) RegisterBdnsZone(_ context.Context, _ [32]byte) (string, error) {
 func (n *Node) RegisterBwebSite(_ context.Context, _ [32]byte) (string, error) {
 	return "", ErrHubRequiresUnix
 }
+func (n *Node) RegisterBstoreBucket(_ context.Context, _ string, _ []byte, _ [32]byte) error {
+	return ErrHubRequiresUnix
+}
 func (n *Node) ReconcileMerkleRoot(_ context.Context, _ uint32, _ *chainhash.Hash) error {
 	return nil
 }

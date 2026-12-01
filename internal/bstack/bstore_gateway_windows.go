@@ -4,12 +4,10 @@ package bstack
 
 import (
 	"context"
-	"errors"
-)
+	"net/http"
 
-// ErrBstoreGatewayUnsupportedOnWindows is returned on Windows because upstream
-// lightwebinc/bstore/internal/publish uses POSIX syscall.Flock.
-var ErrBstoreGatewayUnsupportedOnWindows = errors.New("bstore gateway: embedded gateway requires Linux/macOS (upstream uses POSIX flock)")
+	"github.com/lightwebinc/bweb/challenge"
+)
 
 // BstoreGatewayObject mirrors bstore/gateway.Object on Windows where embedded gateway is unavailable.
 type BstoreGatewayObject struct {
@@ -29,6 +27,11 @@ func (c *BstoreGatewayClient) List(_ context.Context, _, _ string) ([]BstoreGate
 // ReadVerified fails closed on Windows.
 func (c *BstoreGatewayClient) ReadVerified(_ context.Context, _, _ string) ([]byte, [32]byte, error) {
 	return nil, [32]byte{}, ErrBstoreGatewayUnsupportedOnWindows
+}
+
+// ReadAnswer fails closed on Windows.
+func (c *BstoreGatewayClient) ReadAnswer(_ context.Context, _, _ string, _ bool, _ http.Header) (*challenge.Answer, error) {
+	return nil, ErrBstoreGatewayUnsupportedOnWindows
 }
 
 // Close is a no-op on Windows.

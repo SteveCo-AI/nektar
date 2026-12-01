@@ -270,7 +270,7 @@ func (m *Manager) Status() Status {
 // writes to the configured Sink, and enforces retention pruning.
 func (m *Manager) BackupNow(ctx context.Context) (*Result, error) {
 	if m == nil || m.cfg.Sink == nil {
-		return nil, errors.New("backup: no backup sink configured (set NEKTAR_BACKUP_DIR or NEKTAR_BACKUP_S3_BUCKET)")
+		return nil, errors.New("backup: no backup sink configured (set NEKTAR_BACKUP_DIR or NEKTAR_BACKUP_BSTORE_URL)")
 	}
 	res, err := m.BackupToSink(ctx, m.cfg.Sink, m.cfg.Keep)
 	m.mu.Lock()

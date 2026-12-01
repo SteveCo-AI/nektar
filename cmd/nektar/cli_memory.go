@@ -608,8 +608,8 @@ func cmdCheckMainnet(args []string) error {
 	if strings.TrimSpace(os.Getenv("NEKTAR_OPERATOR_PUBKEY")) == "" {
 		fmt.Println("advisory: NEKTAR_OPERATOR_PUBKEY is unset (recommended: pin off-box cold operator pubkey before funding)")
 	}
-	if strings.TrimSpace(os.Getenv("NEKTAR_BACKUP_DIR")) == "" && strings.TrimSpace(os.Getenv("NEKTAR_BACKUP_S3_BUCKET")) == "" {
-		fmt.Println("advisory: neither NEKTAR_BACKUP_DIR nor NEKTAR_BACKUP_S3_BUCKET is set (recommended: enable encrypted WAL backups)")
+	if strings.TrimSpace(os.Getenv("NEKTAR_BACKUP_DIR")) == "" && strings.TrimSpace(os.Getenv("NEKTAR_BACKUP_BSTORE_URL")) == "" {
+		fmt.Println("advisory: neither NEKTAR_BACKUP_DIR nor NEKTAR_BACKUP_BSTORE_URL is set (recommended: enable encrypted WAL backups)")
 	}
 	return nil
 }

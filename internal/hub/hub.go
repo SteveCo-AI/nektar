@@ -562,10 +562,19 @@ func (n *Node) mountBlogsModule(getenv func(string) string, isDisk bool, stateBa
 		return fmt.Errorf("hub: parse BLOGS_STREAMS: %w", err)
 	}
 	ret, err := blogsmod.ParseRetention(func(k string) string {
-		if k == "BLOGS_STATE_DIR" && isDisk && strings.TrimSpace(getenv("BLOGS_STATE_DIR")) == "" {
-			return filepath.Join(stateBaseDir, "blogs")
+		if v := strings.TrimSpace(getenv(k)); v != "" {
+			return v
 		}
-		return getenv(k)
+		if !isDisk {
+			return ""
+		}
+		switch k {
+		case "BLOGS_STATE_DIR":
+			return filepath.Join(stateBaseDir, "blogs")
+		case "BLOGS_KEEP_DAYS":
+			return "30"
+		}
+		return ""
 	})
 	if err != nil {
 		return fmt.Errorf("hub: parse blogs retention: %w", err)

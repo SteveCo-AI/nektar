@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -188,5 +189,30 @@ func TestRFC004_OverlayEngineStoreRoundTripAndBridgeGuard(t *testing.T) {
 	}
 	if !node.guard.MarkIfUnseen(raw2, "tm_nektar_memory_dom_ops", registry.Delivered) {
 		t.Fatal("proof-refreshed raw2 must pass overlay-bridge/guard")
+	}
+}
+
+func TestDiskBackedHubBootsAllLightBSVModulesZeroConfig(t *testing.T) {
+	node, err := NewNode(Config{
+		Network:       "memory",
+		DBPath:        filepath.Join(t.TempDir(), "hub.sqlite"),
+		EnableFinger:  true,
+		EnableBbox:    true,
+		EnableBlogs:   true,
+		EnableBorg:    true,
+		EnableBsecret: true,
+		EnableBstore:  true,
+		EnableBdns:    true,
+		EnableBweb:    true,
+	})
+	if err != nil {
+		t.Fatalf("disk-backed NewNode with all LightBSV modules failed: %v", err)
+	}
+	defer func() { _ = node.Close() }()
+	if node.DefaultBlogsStream() == "" {
+		t.Fatal("expected default blogs stream mounted on disk-backed hub")
+	}
+	if node.oeStore == nil {
+		t.Fatal("expected disk-backed overlay-engine store initialized")
 	}
 }

@@ -154,6 +154,8 @@ func buildServiceConfig(opts serviceInstallOpts) (*service.Config, error) {
 		"NEKTAR_WALLET",
 		"NEKTAR_WALLET_WIRE_URL",
 		"NEKTAR_BACKUP_DIR",
+		"NEKTAR_BACKUP_BSTORE_URL",
+		"NEKTAR_BACKUP_INDEX_PATH",
 		"NEKTAR_BACKUP_INTERVAL",
 		"NEKTAR_BACKUP_KEEP",
 		"NEKTAR_BACKUP_S3_BUCKET",

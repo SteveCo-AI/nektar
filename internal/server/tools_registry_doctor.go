@@ -315,9 +315,9 @@ func (tb *Toolbox) doctorRuntimeAndBackupChecks() ([]DoctorCheck, []string) {
 		case !bst.Configured:
 			if tb.mem.Chain().Network() == "main" {
 				st = "amber"
-				nextSteps = append(nextSteps, "Set NEKTAR_BACKUP_DIR or NEKTAR_BACKUP_S3_BUCKET to enable scheduled BRC-42 encrypted SQLite state backups.")
+				nextSteps = append(nextSteps, "Set NEKTAR_BACKUP_DIR or NEKTAR_BACKUP_BSTORE_URL to enable scheduled BRC-42 encrypted SQLite state backups.")
 			}
-			detail = "disabled (set NEKTAR_BACKUP_DIR or NEKTAR_BACKUP_S3_BUCKET)"
+			detail = "disabled (set NEKTAR_BACKUP_DIR or NEKTAR_BACKUP_BSTORE_URL)"
 		case bst.LastError != "":
 			st = "red"
 			detail += " lastError=" + bst.LastError

@@ -51,7 +51,12 @@ func (a *App) buildMux() http.Handler {
 
 	// 7. Embedded Overlay Hub & Svelte 5 Dashboard routes.
 	if a.cfg.Hub != nil {
-		mux.Handle("/hub/", http.StripPrefix("/hub", a.cfg.Hub.Handler()))
+		hubH := http.StripPrefix("/hub", a.cfg.Hub.Handler())
+		mux.Handle("/hub/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r2 := r.Clone(r.Context())
+			r2.Header.Set("X-Nektar-Hub-Prefix", "/hub")
+			hubH.ServeHTTP(w, r2)
+		}))
 	}
 	a.registerDashboardUIRoutes(mux)
 

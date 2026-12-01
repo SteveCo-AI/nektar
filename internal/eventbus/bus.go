@@ -37,6 +37,7 @@ type Subscription struct {
 	wake     chan struct{}
 	gap      atomic.Bool
 	closed   atomic.Bool
+	mu       sync.RWMutex
 	once     sync.Once
 }
 
@@ -55,12 +56,14 @@ func (s *Subscription) Close() {
 		return
 	}
 	s.once.Do(func() {
-		s.closed.Store(true)
 		if s.bus != nil {
 			s.bus.remove(s.id)
 		}
+		s.mu.Lock()
+		s.closed.Store(true)
 		close(s.ch)
 		close(s.wake)
+		s.mu.Unlock()
 	})
 }
 
@@ -80,6 +83,8 @@ func (s *Subscription) matches(topic string) bool {
 }
 
 func (s *Subscription) deliver(ev Event) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.closed.Load() {
 		return
 	}

@@ -12,7 +12,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/testchain"
 )
 
@@ -223,5 +225,58 @@ func TestRatchet_WalletSingleTBActionChokepoint(t *testing.T) {
 		if name != "engine_brc100.go" && name != "schema.go" && strings.Contains(src, ".Broadcaster.Broadcast(") {
 			t.Errorf("RCA-S3 ratchet violated: %s calls Broadcaster.Broadcast directly instead of broadcastGuarded chokepoint", name)
 		}
+	}
+}
+
+// TestCreateActionAccountsForLargeLockingScriptFee reproduces the live-testnet bug where a wallet
+// holds both a small UTXO (131 sats) and a larger UTXO (2000 sats) and creates a transaction with
+// a ~2.7 KiB covenant/PushDrop locking script. Coin selection must include the actual output script
+// bytes rather than assuming 34 bytes per output, so it selects enough sats to cover the real fee.
+func TestCreateActionAccountsForLargeLockingScriptFee(t *testing.T) {
+	ctx := context.Background()
+	tc := testchain.New(1)
+	var tcMu sync.Mutex
+
+	funder := newTestEngine(t, tc, &tcMu, t.TempDir(), nil)
+	defer funder.Close()
+	seedTestEngine(t, tc, &tcMu, funder, 2)
+
+	eng := newTestEngine(t, tc, &tcMu, t.TempDir(), nil)
+	defer eng.Close()
+
+	// Seed a small 131-sat UTXO and a larger 2000-sat UTXO into the wallet.
+	targetAddr := eng.FundAddress()
+	for _, sats := range []uint64{131, 2000} {
+		sent, err := funder.Send(ctx, SendArgs{ToAddress: targetAddr, Satoshis: sats})
+		if err != nil {
+			t.Fatalf("funder.Send %d sats: %v", sats, err)
+		}
+		if _, err := eng.ImportBEEF(ctx, sent.BEEF); err != nil {
+			t.Fatalf("ImportBEEF %d sats: %v", sats, err)
+		}
+	}
+
+	// Build a ~2.7 KiB OP_FALSE OP_RETURN data script (mirroring a large Rúnar covenant/carrier).
+	bigPayload := make([]byte, 2700)
+	for i := range bigPayload {
+		bigPayload[i] = byte(i)
+	}
+	bigScript := &script.Script{}
+	_ = bigScript.AppendOpcodes(script.OpFALSE, script.OpRETURN)
+	_ = bigScript.AppendPushData(bigPayload)
+
+	res, err := eng.CreateAction(ctx, sdkwallet.CreateActionArgs{
+		Description: "large covenant locking script test",
+		Outputs: []sdkwallet.CreateActionOutput{{
+			Satoshis:          1,
+			LockingScript:     *bigScript,
+			OutputDescription: "large covenant",
+		}},
+	}, "test")
+	if err != nil {
+		t.Fatalf("CreateAction with large locking script failed despite 2131 spendable sats: %v", err)
+	}
+	if len(res.Tx) == 0 {
+		t.Fatal("expected non-empty AtomicBEEF from CreateAction")
 	}
 }

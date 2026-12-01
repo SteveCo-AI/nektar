@@ -465,10 +465,15 @@ func (tb *Toolbox) requestFaucet(ctx context.Context, address, hubURL string) (s
 	if tb.mem.Chain().Mainnet() {
 		return "", 0, errors.New("faucet is disabled on mainnet")
 	}
-	// If this node hosts an embedded hub in memory/testnet mode, drip locally!
+	// If this node hosts an embedded hub for another recipient with local funds, drip locally;
+	// a 0-sat node hosting its own testnet hub falls through to upstream testnet faucets.
 	if tb.hubNode != nil {
-		txid, _, sats, err := hub.DripFaucetBEEF(ctx, tb.mem, address, 2000, 10_000)
-		return txid, sats, err
+		myAddr, _ := tb.mem.Chain().FundAddress()
+		if !strings.EqualFold(strings.TrimSpace(address), strings.TrimSpace(myAddr)) {
+			if txid, _, sats, err := hub.DripFaucetBEEF(ctx, tb.mem, address, 2000, 10_000); err == nil {
+				return txid, sats, nil
+			}
+		}
 	}
 	// Otherwise call connected Hub /v1/faucet and verify carried AtomicBEEF immediately (Finding #12, #20)!
 	body, _ := json.Marshal(map[string]any{"address": address})

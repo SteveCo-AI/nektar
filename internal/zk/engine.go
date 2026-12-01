@@ -160,15 +160,22 @@ type compiledGroth16 struct {
 	production bool
 }
 
+type plonkCompileCall struct {
+	done chan struct{}
+	cp   *compiledPLONK
+	err  error
+}
+
 // Engine manages lazy compilation, caching, bounded proving, and instant verification for all 4 Nektar circuits.
 type Engine struct {
 	cfg      EngineConfig
 	srs      *srsManager
 	proveSem chan struct{}
 
-	mu      sync.Mutex
-	plonks  map[string]*compiledPLONK
-	groth16 *compiledGroth16
+	mu           sync.Mutex
+	plonks       map[string]*compiledPLONK
+	plonkPending map[string]*plonkCompileCall
+	groth16      *compiledGroth16
 }
 
 // NewEngine constructs a goroutine-safe pure-Go gnark ZK engine.
@@ -186,10 +193,11 @@ func NewEngine(cfg EngineConfig) *Engine {
 		cfg.SRS.AllowSynthetic = true
 	}
 	return &Engine{
-		cfg:      cfg,
-		srs:      newSRSManager(cfg.SRS),
-		proveSem: make(chan struct{}, cfg.MaxConcurrentProves),
-		plonks:   make(map[string]*compiledPLONK),
+		cfg:          cfg,
+		srs:          newSRSManager(cfg.SRS),
+		proveSem:     make(chan struct{}, cfg.MaxConcurrentProves),
+		plonks:       make(map[string]*compiledPLONK),
+		plonkPending: make(map[string]*plonkCompileCall),
 	}
 }
 
@@ -249,8 +257,34 @@ func (e *Engine) ensurePLONK(ctx context.Context, circuitID string) (*compiledPL
 		e.mu.Unlock()
 		return cp, nil
 	}
+	if call, waiting := e.plonkPending[circuitID]; waiting {
+		e.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.cp, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &plonkCompileCall{done: make(chan struct{})}
+	e.plonkPending[circuitID] = call
 	e.mu.Unlock()
 
+	cp, err := e.compilePLONK(ctx, circuitID)
+
+	e.mu.Lock()
+	if err == nil && cp != nil {
+		e.plonks[circuitID] = cp
+	}
+	delete(e.plonkPending, circuitID)
+	call.cp = cp
+	call.err = err
+	close(call.done)
+	e.mu.Unlock()
+	return cp, err
+}
+
+func (e *Engine) compilePLONK(ctx context.Context, circuitID string) (*compiledPLONK, error) {
 	circ, err := newCircuitInstance(circuitID)
 	if err != nil {
 		return nil, err
@@ -274,21 +308,13 @@ func (e *Engine) ensurePLONK(ctx context.Context, circuitID string) (*compiledPL
 		e.savePLONKCache(circuitID, loadedSRS.SHA256Hex, pk, vk)
 	}
 
-	cp := &compiledPLONK{
+	return &compiledPLONK{
 		ccs:       ccs,
 		pk:        pk,
 		vk:        vk,
 		srsHash:   loadedSRS.SHA256Hex,
 		synthetic: loadedSRS.Synthetic,
-	}
-	e.mu.Lock()
-	if existing, ok := e.plonks[circuitID]; ok {
-		e.mu.Unlock()
-		return existing, nil
-	}
-	e.plonks[circuitID] = cp
-	e.mu.Unlock()
-	return cp, nil
+	}, nil
 }
 
 func (e *Engine) tryLoadPLONKCache(circuitID, srsHash string) (plonk.ProvingKey, plonk.VerifyingKey, bool) {

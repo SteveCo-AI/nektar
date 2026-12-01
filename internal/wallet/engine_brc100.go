@@ -560,13 +560,14 @@ func (e *Engine) CreateAction(ctx context.Context, args sdkwallet.CreateActionAr
 	}
 
 	plannedOuts, outSum, extOutSum := buildPlannedOutputs(args.Outputs, e.fundScript)
+	plannedOutBytes := plannedOutputsWireBytes(plannedOuts)
 	fees := e.activeFees(ctx)
 
 	estWalletIns := 1
 	if extSum > outSum {
 		estWalletIns = 0
 	}
-	estBytes := 12 + extraScriptBytes + estWalletIns*149 + (len(plannedOuts)+1)*34
+	estBytes := 12 + extraScriptBytes + estWalletIns*149 + plannedOutBytes + 34
 	estFee, fErr := fees.For(estBytes)
 	if fErr != nil {
 		return nil, fErr
@@ -584,18 +585,20 @@ func (e *Engine) CreateAction(ctx context.Context, args sdkwallet.CreateActionAr
 	}
 	rollback := func() { e.releaseTxReservation(ctx, txRowID) }
 
-	// Check multi-input fee bump: if many small UTXOs were combined, ensure total inputs cover multi-input fee!
-	actualEstBytes := 12 + extraScriptBytes + len(walletIns)*149 + (len(plannedOuts)+1)*34
-	actualEstFee, fErr := fees.For(actualEstBytes)
-	if fErr != nil {
-		rollback()
-		return nil, fErr
-	}
-	if extSum+walletSum < outSum+actualEstFee {
-		// Re-reserve with full multi-input fee estimate.
+	// Re-check multi-input fee bump up to 3 times if combining multiple small UTXOs raises fee above reserved sum.
+	for range 3 {
+		actualEstBytes := 12 + extraScriptBytes + len(walletIns)*149 + plannedOutBytes + 34
+		actualEstFee, fErr := fees.For(actualEstBytes)
+		if fErr != nil {
+			rollback()
+			return nil, fErr
+		}
+		if extSum+walletSum >= outSum+actualEstFee {
+			break
+		}
 		rollback()
 		need2 := (outSum + actualEstFee) - extSum
-		txRowID, walletIns, _, err = e.reserveWalletUTXOsWithWait(ctx, ref, args.Description, args.Labels, need2, nil)
+		txRowID, walletIns, walletSum, err = e.reserveWalletUTXOsWithWait(ctx, ref, args.Description, args.Labels, need2, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -706,6 +709,27 @@ func buildPlannedOutputs(outs []sdkwallet.CreateActionOutput, fundScript *script
 	return planned, outSum, extOutSum
 }
 
+func varIntWireLen(n int) int {
+	switch {
+	case n < 0xfd:
+		return 1
+	case n <= 0xffff:
+		return 3
+	case n <= 0xffffffff:
+		return 5
+	default:
+		return 9
+	}
+}
+
+func plannedOutputsWireBytes(outs []pendingPlannedOutput) int {
+	total := 0
+	for _, po := range outs {
+		total += 8 + varIntWireLen(len(po.LockingScript)) + len(po.LockingScript)
+	}
+	return total
+}
+
 func (e *Engine) buildTwoPhaseUnsignedAction(
 	ctx context.Context,
 	txRowID int64,
@@ -732,7 +756,7 @@ func (e *Engine) buildTwoPhaseUnsignedAction(
 	}
 
 	dust := DefaultNetworkFees.Dust
-	estSizeWithChange := 10 + extBytes + len(walletIns)*149 + (len(plannedOuts)+1)*34
+	estSizeWithChange := 10 + extBytes + len(walletIns)*149 + plannedOutputsWireBytes(plannedOuts) + 34
 	feeSats, err := fees.For(estSizeWithChange)
 	if err != nil {
 		e.releaseTxReservation(ctx, txRowID)

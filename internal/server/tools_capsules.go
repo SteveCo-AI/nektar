@@ -247,9 +247,9 @@ func (tb *Toolbox) ExecBuyCapsule(ctx context.Context, in BuyCapsuleInput) (any,
 
 	collectTimeout := time.Duration(0)
 	if postBounty && tb.mem != nil && tb.mem.Chain() != nil && (tb.mem.Chain().Network() == "main" || tb.mem.Chain().Network() == "testnet") {
-		// Fast initial spot probe (4s) before posting a durable 0%-CPU StandingOrder bounty so interactive
-		// Claude/Hermes/Codex sessions never block 45s on an empty topic!
-		collectTimeout = 4 * time.Second
+		// Fast initial spot probe (8s) before posting a durable 0%-CPU StandingOrder bounty so interactive
+		// Claude/Hermes/Codex sessions reliably catch live testnet/mainnet offers without blocking 45s on an empty topic.
+		collectTimeout = 8 * time.Second
 	}
 
 	deal, err := tb.broker.Want(ctx, market.WantRequest{

@@ -95,10 +95,7 @@ func (e *Engine) shouldUseZKForQuote(want bstack.WantAd, fj *FastMarketJournal) 
 	if fj != nil {
 		return false
 	}
-	if e.policy != nil && e.policy.AutonomyConfig().RequireZK {
-		return true
-	}
-	return e.HasZKEngine()
+	return e.policy != nil && e.policy.AutonomyConfig().RequireZK
 }
 
 // BlindSaleOfferArtifacts bundles a V3-signed KeyedSaleOffer and its Gear 1 / Gear 2 ZK attachments.

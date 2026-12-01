@@ -52,17 +52,55 @@ type CarrierPostageConfig struct {
 }
 
 type postageTreeState struct {
-	cur     *funding.Tree
-	history []funding.Tree
-	save    func()
+	cur        *funding.Tree
+	history    []funding.Tree
+	activeLock *script.Script
+	save       func()
 }
 
 func (s *postageTreeState) Current() *funding.Tree {
 	return s.cur
 }
 
+func countLeadingMatchingOutputs(tx *transaction.Transaction, lock *script.Script) uint32 {
+	if tx == nil || lock == nil || len(*lock) == 0 {
+		return 0
+	}
+	want := []byte(*lock)
+	var n uint32
+	for _, out := range tx.Outputs {
+		if out == nil || out.LockingScript == nil || !bytes.Equal(*out.LockingScript, want) {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+func clampTreeCountToLock(t *funding.Tree, lock *script.Script) bool {
+	if t == nil || lock == nil || len(*lock) == 0 || t.RawHex == "" {
+		return false
+	}
+	tx, err := funding.Rebuild(t.RawHex, t.BumpHex, t.BeefHex)
+	if err != nil || tx == nil {
+		return false
+	}
+	actual := countLeadingMatchingOutputs(tx, lock)
+	changed := false
+	if actual < t.Count {
+		t.Count = actual
+		changed = true
+	}
+	if t.Next > t.Count {
+		t.Next = t.Count
+		changed = true
+	}
+	return changed
+}
+
 func (s *postageTreeState) Adopt(t funding.Tree) error {
 	cp := t
+	clampTreeCountToLock(&cp, s.activeLock)
 	s.cur = &cp
 	s.history = producer.Index(s.history, &cp)
 	if len(s.history) > maxCarrierTreeHistory {
@@ -209,6 +247,17 @@ func (p *CarrierPostage) SpendSlot(ctx context.Context, protoWallet sdkwallet.In
 		return nil, 0, errors.New("bstack: carrier postage closed")
 	}
 
+	p.state.activeLock = fundLock
+	// Self-heal any persisted funding.Tree whose Count exceeds its actual leading fundLock outputs
+	// (e.g. when a low-balance Fund callback downsized M=64 -> M=16 plus a trailing P2PKH change output).
+	if p.state.cur != nil && clampTreeCountToLock(p.state.cur, fundLock) {
+		p.state.history = producer.Index(p.state.history, p.state.cur)
+		p.persistLocked()
+	}
+	if p.state.cur != nil && p.state.cur.Count > 0 && p.trees.Ahead >= p.state.cur.Count {
+		p.trees.Ahead = max(uint32(1), p.state.cur.Count/4)
+	}
+
 	p.trees.Fund = func(fCtx context.Context, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
 		if p.cfg.Fund == nil {
 			return nil, nil, 0, errors.New("bstack: carrier postage Fund callback not configured")
@@ -224,6 +273,9 @@ func (p *CarrierPostage) SpendSlot(ctx context.Context, protoWallet sdkwallet.In
 				tx.MerklePath = nil
 			}
 		}
+		if actual := countLeadingMatchingOutputs(tx, fundLock); actual > 0 && p.trees.Ahead >= actual {
+			p.trees.Ahead = max(uint32(1), actual/4)
+		}
 		return tx, mp, h, nil
 	}
 
@@ -231,8 +283,14 @@ func (p *CarrierPostage) SpendSlot(ctx context.Context, protoWallet sdkwallet.In
 	if err != nil {
 		return nil, 0, err
 	}
+	if int(vout) >= len(treeTx.Outputs) || treeTx.Outputs[vout] == nil || treeTx.Outputs[vout].LockingScript == nil || !bytes.Equal(*treeTx.Outputs[vout].LockingScript, *fundLock) {
+		return nil, 0, fmt.Errorf("bstack: carrier slot %s.%d locking script mismatch (refusing to spend non-carrier output)", treeTx.TxID().String(), vout)
+	}
 	if cur := p.state.Current(); cur != nil {
 		cur.Next = vout + 1
+		if cur.Count > 0 && p.trees.Ahead >= cur.Count {
+			p.trees.Ahead = max(uint32(1), cur.Count/4)
+		}
 		p.state.history = producer.Index(p.state.history, cur)
 	}
 	snap := PersistedCarrierTrees{

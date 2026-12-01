@@ -152,7 +152,7 @@ func TestBstoreChirpSinkPutGetListAndPrune(t *testing.T) {
 	objects := make(map[string][]byte)
 
 	bstoreSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hx := strings.TrimPrefix(r.URL.Path, "/v1/bstore/object/")
+		hx := strings.TrimPrefix(r.URL.Path, "/chirp/v1/objects/")
 		switch r.Method {
 		case http.MethodPut:
 			body, _ := io.ReadAll(r.Body)

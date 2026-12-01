@@ -196,7 +196,7 @@ func (s *LocalDirSink) Prune(ctx context.Context, keep int) (int, error) {
 
 // BstoreSinkConfig configures content-addressed remote/local backup storage over LightBSV `bstore` + `bcommon/chirp`.
 type BstoreSinkConfig struct {
-	HubURL     string             // LightBSV Hub URL serving /v1/bstore/object/{sha256}
+	HubURL     string             // LightBSV Hub URL serving /chirp/v1/objects/{sha256}
 	Store      bstack.ObjectStore // optional in-process ObjectStore (when HubURL is empty)
 	IndexPath  string             // local JSON index tracking archive key -> CHIRP root hash & metadata
 	HTTPClient *http.Client
@@ -294,7 +294,7 @@ func (s *BstoreSink) putChunk(ctx context.Context, hash [32]byte, data []byte) e
 		return s.cfg.Store.PutObject(hash, data)
 	}
 	hx := hex.EncodeToString(hash[:])
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.cfg.HubURL+"/v1/bstore/object/"+hx, bytes.NewReader(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.cfg.HubURL+"/chirp/v1/objects/"+hx, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
@@ -316,7 +316,7 @@ func (s *BstoreSink) getChunk(ctx context.Context, hash [32]byte) ([]byte, error
 		return s.cfg.Store.GetObject(hash)
 	}
 	hx := hex.EncodeToString(hash[:])
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.HubURL+"/v1/bstore/object/"+hx, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.HubURL+"/chirp/v1/objects/"+hx, nil)
 	if err != nil {
 		return nil, err
 	}

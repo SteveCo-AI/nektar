@@ -1,8 +1,10 @@
 package bstack
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +13,11 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bcommon/funding"
 )
 
 func TestLookupSinceSeqSortsAscendingBeforeLimit(t *testing.T) {
@@ -133,5 +139,121 @@ func TestFileObjectStoreTracksUsedBytesQuota(t *testing.T) {
 	}
 	if fs.usedBytes != 60 {
 		t.Fatalf("expected usedBytes unchanged at 60 after rejected put, got %d", fs.usedBytes)
+	}
+}
+
+func TestCarrierPostageClampsDownsizedTreeAndNeverSpendsChangeOutput(t *testing.T) {
+	ctx := context.Background()
+	priv, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatalf("NewPrivateKey: %v", err)
+	}
+	pw, err := sdkwallet.NewCompletedProtoWallet(priv)
+	if err != nil {
+		t.Fatalf("NewCompletedProtoWallet: %v", err)
+	}
+	idPubHex := hex.EncodeToString(priv.PubKey().Compressed())
+
+	// Different locking script representing a trailing P2PKH change output.
+	changeLock := script.Script([]byte{script.OpDUP, script.OpHASH160, 20, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, script.OpEQUALVERIFY, script.OpCHECKSIG})
+
+	makeMinedTree := func(fundLock *script.Script, lockTime uint32, slots int) (*transaction.Transaction, *transaction.MerklePath, uint32) {
+		parent := transaction.NewTransaction()
+		parent.LockTime = lockTime
+		parent.AddOutput(&transaction.TransactionOutput{Satoshis: 5000, LockingScript: &changeLock})
+		tTrue := true
+		parentMP := transaction.NewMerklePath(90+lockTime, [][]*transaction.PathElement{{{Offset: 0, Hash: parent.TxID(), Txid: &tTrue}}})
+		parent.MerklePath = parentMP
+
+		tx := transaction.NewTransaction()
+		tx.LockTime = lockTime
+		tx.AddInput(&transaction.TransactionInput{
+			SourceTXID:        parent.TxID(),
+			SourceTxOutIndex:  0,
+			SourceTransaction: parent,
+		})
+		for range slots {
+			tx.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: fundLock})
+		}
+		tx.AddOutput(&transaction.TransactionOutput{Satoshis: 999, LockingScript: &changeLock})
+		mp := transaction.NewMerklePath(100+lockTime, [][]*transaction.PathElement{{{Offset: 0, Hash: tx.TxID(), Txid: &tTrue}}})
+		tx.MerklePath = mp
+		return tx, mp, 100 + lockTime
+	}
+
+	var fundCalls int
+	var persisted PersistedCarrierTrees
+	p := NewCarrierPostage(CarrierPostageConfig{
+		IdentityPubHex: idPubHex,
+		Params:         MarketCarrierParams,
+		Topic:          "tm_nektar",
+		Width:          64,
+		Ahead:          16,
+		Fund: func(_ context.Context, fundLock *script.Script, _ int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+			fundCalls++
+			// Simulate low-balance downsize: caller requested 64, we mint only 4 carrier outputs + 1 trailing change output.
+			tx, mp, h := makeMinedTree(fundLock, uint32(fundCalls), 4)
+			return tx, mp, h, nil
+		},
+		SaveState: func(st PersistedCarrierTrees) error {
+			persisted = st
+			return nil
+		},
+	})
+	defer p.Close(ctx)
+
+	fundLock, err := DeriveCarrierFundingLock(ctx, pw, MarketCarrierParams)
+	if err != nil {
+		t.Fatalf("DeriveCarrierFundingLock: %v", err)
+	}
+
+	// Spend 5 slots: slots 0..3 must come from tree #1, and slot #5 must rotate to tree #2 (never vout 4 change!).
+	for i := range 5 {
+		tx, vout, err := p.SpendSlot(ctx, pw)
+		if err != nil {
+			t.Fatalf("SpendSlot #%d: %v", i, err)
+		}
+		if vout >= 4 {
+			t.Fatalf("SpendSlot #%d returned vout=%d (attempted to spend trailing change output!)", i, vout)
+		}
+		if !bytes.Equal(*tx.Outputs[vout].LockingScript, *fundLock) {
+			t.Fatalf("SpendSlot #%d returned non-carrier locking script", i)
+		}
+	}
+	if fundCalls < 2 {
+		t.Fatalf("expected rotation to second funding tree after 4 slots, got fundCalls=%d", fundCalls)
+	}
+
+	// Also verify self-healing of an already-corrupted persisted tree (Count=64, Next=5 on a 4-slot tx).
+	corrupt := persisted
+	corrupt.Current = &funding.Tree{
+		IdentityKeyHex: idPubHex,
+		Txid:           persisted.Current.Txid,
+		RawHex:         persisted.Current.RawHex,
+		BumpHex:        persisted.Current.BumpHex,
+		Height:         persisted.Current.Height,
+		Count:          64,
+		Next:           5,
+	}
+	p2 := NewCarrierPostage(CarrierPostageConfig{
+		IdentityPubHex: idPubHex,
+		Params:         MarketCarrierParams,
+		Topic:          "tm_nektar",
+		Width:          64,
+		Ahead:          16,
+		Fund: func(_ context.Context, fundLock *script.Script, _ int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+			tx, mp, h := makeMinedTree(fundLock, 999, 4)
+			return tx, mp, h, nil
+		},
+		LoadState: func() (PersistedCarrierTrees, bool) { return corrupt, true },
+	})
+	defer p2.Close(ctx)
+
+	tx, vout, err := p2.SpendSlot(ctx, pw)
+	if err != nil {
+		t.Fatalf("self-heal SpendSlot failed: %v", err)
+	}
+	if vout != 0 || !bytes.Equal(*tx.Outputs[vout].LockingScript, *fundLock) {
+		t.Fatalf("self-heal SpendSlot returned unexpected tx=%s vout=%d", tx.TxID(), vout)
 	}
 }

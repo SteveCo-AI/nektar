@@ -172,7 +172,7 @@ func prepareHubEnvFile(cfg hubUpConfig) (envPath, envText string, profiles []str
 		envText = upsertEnvKV(envText, "NEKTAR_LISTEN", cfg.termsListen)
 	}
 
-	seedPeer := "https://testnet-overlay.nektar.run"
+	seedPeer := "https://testnet.nektar.run"
 	if cfg.net == "main" {
 		seedPeer = "https://overlay.nektar.run"
 		envText = upsertEnvKV(envText, "NEKTAR_MAINNET_CONFIRM", "I_UNDERSTAND")

@@ -215,7 +215,7 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 
 	ctx := context.Background()
-	oes, err := OpenOverlayStore(ctx, filepath.Join(dataDir, "overlay", "index.sqlite"), filepath.Join(dataDir, "overlay", "blobs"))
+	oes, err := OpenOverlayStoreWithEnv(ctx, filepath.Join(dataDir, "overlay", "index.sqlite"), filepath.Join(dataDir, "overlay", "blobs"), cfg.Getenv)
 	if err != nil {
 		return cleanOnErr(err)
 	}

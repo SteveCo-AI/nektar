@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/lightwebinc/overlay-bridge/pkg/secpverify"
+
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/fabric"
@@ -79,19 +81,99 @@ type hubRunOpts struct {
 	fabricUDP     string
 	fabricPublish string
 	transportMode hub.TransportMode
+	sigVerifier   string
+	getenv        func(string) string
+}
+
+// loadOverlayEnvGetter implements LightBSV overlay-engine's OVERLAY_ENV_FILE layering:
+// KEY=VALUE lines from OVERLAY_ENV_FILE override process env (comments and blank lines ignored).
+func loadOverlayEnvGetter(base func(string) string) func(string) string {
+	if base == nil {
+		base = os.Getenv
+	}
+	envFile := strings.TrimSpace(base("OVERLAY_ENV_FILE"))
+	if envFile == "" {
+		return base
+	}
+	raw, err := os.ReadFile(envFile)
+	if err != nil {
+		log.Printf("hub: OVERLAY_ENV_FILE=%q unreadable: %v", envFile, err)
+		return base
+	}
+	overrides := make(map[string]string)
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			v = v[1 : len(v)-1]
+		}
+		if k != "" {
+			overrides[k] = v
+		}
+	}
+	return func(key string) string {
+		if v, ok := overrides[key]; ok {
+			return v
+		}
+		return base(key)
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func normalizeOverlayNetwork(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "test", "testnet":
+		return "testnet"
+	case "main", "mainnet":
+		return "main"
+	case "all", "regtest":
+		return "regtest"
+	case "memory":
+		return "memory"
+	default:
+		return strings.TrimSpace(raw)
+	}
 }
 
 func parseHubRunOpts(args []string) hubRunOpts {
+	return parseHubRunOptsWithEnv(args, loadOverlayEnvGetter(os.Getenv))
+}
+
+func parseHubRunOptsWithEnv(args []string, getenv func(string) string) hubRunOpts {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	listenHost := strings.TrimSpace(getenv("OVERLAY_LISTEN"))
+	listenPort := firstNonEmpty(getenv("NEKTAR_HUB_PORT"), getenv("OVERLAY_PORT"), getenv("PORT"), "18421")
+	defaultAddr := net.JoinHostPort(listenHost, listenPort)
+	defaultNet := normalizeOverlayNetwork(firstNonEmpty(getenv("NEKTAR_NETWORK"), getenv("OVERLAY_CHAIN_NETWORK"), "testnet"))
+
 	fs := flag.NewFlagSet("hub run", flag.ExitOnError)
-	addr := fs.String("listen", ":"+envOr("NEKTAR_HUB_PORT", "18421"), "Bare-origin overlay host HTTP listen address")
-	netName := fs.String("network", envOr("NEKTAR_NETWORK", "testnet"), "Network name (memory|regtest|testnet|main)")
+	addr := fs.String("listen", defaultAddr, "Bare-origin overlay host HTTP listen address")
+	netName := fs.String("network", defaultNet, "Network name (memory|regtest|testnet|main)")
 	dataDir := fs.String("data-dir", "", "Host data directory (overlay/index.sqlite, overlay/blobs, state/*)")
-	gaspPeersFlag := fs.String("gasp-peers", os.Getenv("OVERLAY_GASP_PEERS"), "Comma-separated sibling bare origins for GASP + Replayer catch-up")
-	lanesFlag := fs.String("lanes", os.Getenv("NEKTAR_LANES"), "Optional comma-separated market shard letters (a..p; default all a..p)")
-	hallsFlag := fs.String("halls", os.Getenv("NEKTAR_HALLS"), "Optional comma-separated <name>_<10letters> market halls")
-	fabricUDPFlag := fs.String("brc223-udp", os.Getenv("NEKTAR_HUB_BRC223_UDP"), "UDP listen address for BRC-223 topic interest datagrams")
-	fabricPubFlag := fs.String("brc223-publish", os.Getenv("NEKTAR_HUB_BRC223_PUBLISH"), "TCP listen address for LAN relay BRC-223 record publish")
-	transportFlag := fs.String("transport", os.Getenv("NEKTAR_HUB_TRANSPORT"), "External propagation mode (plane|lan-relay|unicast; default plane)")
+	gaspPeersFlag := fs.String("gasp-peers", getenv("OVERLAY_GASP_PEERS"), "Comma-separated sibling bare origins for GASP + Replayer catch-up")
+	lanesFlag := fs.String("lanes", getenv("NEKTAR_LANES"), "Optional comma-separated market shard letters (a..p; default all a..p)")
+	hallsFlag := fs.String("halls", getenv("NEKTAR_HALLS"), "Optional comma-separated <name>_<10letters> market halls")
+	fabricUDPFlag := fs.String("brc223-udp", getenv("NEKTAR_HUB_BRC223_UDP"), "UDP listen address for BRC-223 topic interest datagrams")
+	fabricPubFlag := fs.String("brc223-publish", getenv("NEKTAR_HUB_BRC223_PUBLISH"), "TCP listen address for LAN relay BRC-223 record publish")
+	transportFlag := fs.String("transport", getenv("NEKTAR_HUB_TRANSPORT"), "External propagation mode (plane|lan-relay|unicast; default plane)")
 	_ = fs.Parse(args)
 
 	var tMode hub.TransportMode
@@ -103,10 +185,14 @@ func parseHubRunOpts(args []string) hubRunOpts {
 	default:
 		tMode = hub.TransportPlane
 	}
+	sigVerifier := strings.ToLower(strings.TrimSpace(getenv("OVERLAY_SIG_VERIFIER")))
+	if sigVerifier == "" {
+		sigVerifier = "decred"
+	}
 
 	return hubRunOpts{
 		addr:          *addr,
-		netName:       *netName,
+		netName:       normalizeOverlayNetwork(*netName),
 		dataDir:       *dataDir,
 		gaspPeers:     splitCSV(*gaspPeersFlag),
 		lanes:         splitCSV(*lanesFlag),
@@ -114,6 +200,8 @@ func parseHubRunOpts(args []string) hubRunOpts {
 		fabricUDP:     strings.TrimSpace(*fabricUDPFlag),
 		fabricPublish: strings.TrimSpace(*fabricPubFlag),
 		transportMode: tMode,
+		sigVerifier:   sigVerifier,
+		getenv:        getenv,
 	}
 }
 
@@ -144,6 +232,9 @@ func attachStandaloneHubTracker(hCfg *hub.Config, netName string) error {
 
 func cmdHubRun(args []string) error {
 	opts := parseHubRunOpts(args)
+	if opts.sigVerifier != "sdk" {
+		secpverify.Install()
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -176,7 +267,7 @@ func cmdHubRun(args []string) error {
 		FabricUDPListen: opts.fabricUDP,
 		TransportMode:   opts.transportMode,
 		GASPPeers:       opts.gaspPeers,
-		Getenv:          os.Getenv,
+		Getenv:          opts.getenv,
 	}
 	if opts.transportMode == hub.TransportLanRelay && opts.fabricPublish != "" {
 		hCfg.LanRelayConfig = &fabric.LanRelayConfig{

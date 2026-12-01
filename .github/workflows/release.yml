@@ -3,6 +3,12 @@ on:
   push:
     branches: [master, main]
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional extra image tag (e.g. 0.1.0)'
+        required: false
+        default: ''
 permissions:
   contents: read
 
@@ -112,6 +118,58 @@ jobs:
           name: image-digest
           path: image-digest.txt
 
+  hub-image:
+    needs: [test, test-zk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/nektar-hub
+          tags: |
+            type=raw,value=edge,enable=${{ github.ref_type == 'branch' }}
+            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' }}
+          labels: |
+            org.opencontainers.image.title=nektar-hub
+            org.opencontainers.image.description=LightBSV bare-origin Nektar Overlay Host (distroless nonroot, pure-Go)
+            org.opencontainers.image.licenses=MIT
+      - uses: docker/setup-qemu-action@29109295f81e9208d7d86ff1c6c12d2833863392 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ./Dockerfile.hub
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: write immutable hub image digest artifact
+        run: printf '%s\n' '${{ steps.build.outputs.digest }}' > hub-image-digest.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hub-image-digest
+          path: hub-image-digest.txt
+
   binaries:
     needs: [test, ui]
     runs-on: ubuntu-latest
@@ -155,7 +213,7 @@ jobs:
 
   release-assets:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [image, binaries]
+    needs: [image, hub-image, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write

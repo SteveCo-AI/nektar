@@ -36,7 +36,7 @@ func DefaultSeedSpecs(network string) []SeedHubSpec {
 	switch network {
 	case "testnet":
 		return []SeedHubSpec{
-			{URL: "https://testnet-overlay.nektar.run", Name: "testnet-overlay.nektar.run", Topics: []string{"general", "ops", "bsv"}},
+			{URL: "https://testnet.nektar.run", Name: "testnet.nektar.run", Topics: []string{"general", "ops", "bsv"}},
 		}
 	case "main":
 		return []SeedHubSpec{

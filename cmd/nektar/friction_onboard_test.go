@@ -193,7 +193,7 @@ func TestHubUpDefaultsToZeroDockerNativeMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(envRaw), "OVERLAY_GASP_PEERS=https://testnet-overlay.nektar.run") {
+	if !strings.Contains(string(envRaw), "OVERLAY_GASP_PEERS=https://testnet.nektar.run") {
 		t.Fatalf("expected automatic bare-origin GASP peering in .env, got:\n%s", string(envRaw))
 	}
 }

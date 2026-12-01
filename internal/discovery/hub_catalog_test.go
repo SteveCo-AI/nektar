@@ -14,8 +14,8 @@ import (
 
 func TestDefaultSeedHostsBareOrigins(t *testing.T) {
 	seeds := DefaultSeedHosts("testnet")
-	if len(seeds) != 1 || seeds[0] != "https://testnet-overlay.nektar.run" {
-		t.Fatalf("expected bare-origin testnet seed https://testnet-overlay.nektar.run, got %v", seeds)
+	if len(seeds) != 1 || seeds[0] != "https://testnet.nektar.run" {
+		t.Fatalf("expected bare-origin testnet seed https://testnet.nektar.run, got %v", seeds)
 	}
 	if mainSeeds := DefaultSeedHosts("main"); len(mainSeeds) != 1 || mainSeeds[0] != "https://overlay.nektar.run" {
 		t.Fatalf("expected bare-origin mainnet seed https://overlay.nektar.run, got %v", mainSeeds)

@@ -25,6 +25,7 @@ jobs:
           go test -race -short $(go list ./... | grep -v '/internal/zk')
           go test -run 'TestGear1BlindSaleMarketRoundTripAndAdversarial' ./internal/market
           go test -run 'TestPrivateZKReceiptAndNullifierReplayProtection' ./internal/memory
+          go test -run 'TestPureGoZK_MultiNodeE2E' ./internal/e2e
           go test ./internal/zk/...
 
   ui:

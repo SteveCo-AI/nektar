@@ -33,6 +33,9 @@ import (
 )
 
 func TestPureGoZK_MultiNodeE2E(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy BN254 PLONK/Groth16 KZG FFT E2E under -short (run separately without -race)")
+	}
 	ctx := context.Background()
 	sharedZKDir := t.TempDir()
 	sharedZK := zk.NewEngine(zk.EngineConfig{

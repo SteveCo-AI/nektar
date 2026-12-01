@@ -58,13 +58,13 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 
 	fedTopics := []string{
 		bstack.BfingerTopic,
-		bstack.LaneOf("memory", "directory"),
 		bstack.DomainTopic("memory", "directory"),
-		bstack.LaneOf("memory", "travel"),
 		bstack.DomainTopic("memory", "travel"),
-		bstack.LaneOf("memory", "prosumer"),
 		bstack.DomainTopic("memory", "prosumer"),
 		"tm_bbox_" + spine.hubNode.DefaultBboxOffice(),
+	}
+	for _, ch := range "abcdefghijklmnop" {
+		fedTopics = append(fedTopics, bstack.TopicPrefix+"reg_"+string(ch))
 	}
 	leafAddrs := make([]netip.AddrPort, 5)
 	for i := range 5 {

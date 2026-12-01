@@ -15,8 +15,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/chain"
+	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/store"
 )
 
 type wanRootReg struct {
@@ -279,5 +284,153 @@ func TestWANBench_Buyer(t *testing.T) {
 
 	if totalFail > 0 {
 		t.Fatalf("WAN Direct-Buy had %d failed sales (first: %v)", totalFail, firstErr.Load())
+	}
+}
+
+// TestLiveTestnet_DirectBuyBurst executes real live BSV Testnet DirectBuy trades using an
+// existing funded Testnet data directory (NEKTAR_DATA_DIR) against a real remote Testnet seller
+// (NEKTAR_TESTNET_SELLER, default https://testnet.nektar.run). Skipped unless NEKTAR_LIVE_TESTNET_BURST=1.
+func TestLiveTestnet_DirectBuyBurst(t *testing.T) {
+	if os.Getenv("NEKTAR_LIVE_TESTNET_BURST") != "1" {
+		t.Skip("set NEKTAR_LIVE_TESTNET_BURST=1 to run live BSV Testnet burst")
+	}
+	dataDir := strings.TrimSpace(os.Getenv("NEKTAR_DATA_DIR"))
+	if dataDir == "" {
+		t.Fatal("NEKTAR_DATA_DIR is required")
+	}
+	sellerURL := strings.TrimRight(strings.TrimSpace(os.Getenv("NEKTAR_TESTNET_SELLER")), "/")
+	if sellerURL == "" {
+		sellerURL = "https://testnet.nektar.run"
+	}
+	domain := strings.TrimSpace(os.Getenv("NEKTAR_TESTNET_DOMAIN"))
+	if domain == "" {
+		domain = "wan-testnet-burst"
+	}
+	count := 10
+	if raw := strings.TrimSpace(os.Getenv("NEKTAR_TESTNET_COUNT")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 50 {
+			count = n
+		}
+	}
+	conc := 5
+	if raw := strings.TrimSpace(os.Getenv("NEKTAR_TESTNET_CONCURRENCY")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 16 {
+			conc = n
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	db, err := store.Open(dataDir + "/nektar.sqlite")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	port, err := chain.Open(ctx, chain.Config{
+		Network:         "testnet",
+		DataDir:         dataDir,
+		WalletProfile:   "throughput",
+		ZeroConfMaxSats: 100_000,
+		SpendGuard: core.SpendGuardOpts{
+			MaxFeeSatsPerTx: 10_000,
+			MaxSpendSatsDay: 200_000,
+		},
+	})
+	if err != nil {
+		t.Fatalf("chain.Open testnet: %v", err)
+	}
+	defer func() { _ = port.Close() }()
+
+	objStore, err := bstack.NewFileObjectStore(dataDir)
+	if err != nil {
+		t.Fatalf("NewFileObjectStore: %v", err)
+	}
+	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), objStore, memory.Config{})
+	if err != nil {
+		t.Fatalf("memory.New: %v", err)
+	}
+	disc := discovery.New(mem, []string{sellerURL + "/hub"}, nil)
+	pol := market.DefaultPolicy()
+	eng := market.NewEngine(mem, pol)
+	broker := market.NewBroker(mem, eng, disc, market.BrokerConfig{
+		Handle:         "cloudshell@nektar.run",
+		BboxOffice:     "default",
+		CollectTimeout: 10 * time.Second,
+		GraceTimeout:   100 * time.Millisecond,
+	})
+
+	balBefore, _ := port.Balance(ctx)
+	addr, _ := port.FundAddress()
+	t.Logf("LIVE TESTNET BURST START: buyer=%s balance=%d sats -> seller=%s domain=%s count=%d concurrency=%d",
+		addr, balBefore, sellerURL, domain, count, conc)
+
+	questionBase := strings.TrimSpace(os.Getenv("NEKTAR_TESTNET_QUESTION"))
+	if questionBase == "" {
+		questionBase = "Cloud Shell to Hetzner live Testnet WAN verification capsule"
+	}
+
+	jobs := make(chan int, count)
+	for i := range count {
+		jobs <- i
+	}
+	close(jobs)
+
+	var (
+		completed atomic.Int64
+		failed    atomic.Int64
+		mu        sync.Mutex
+		txids     []string
+		latencies []time.Duration
+		errs      []string
+	)
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range conc {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				t0 := time.Now()
+				rec, bErr := broker.BuyDirect(ctx, market.DirectBuyRequest{
+					SellerURL: sellerURL,
+					Domains:   []string{domain},
+					Question:  questionBase,
+					MaxSats:   100,
+				})
+				dt := time.Since(t0)
+				mu.Lock()
+				if bErr != nil || rec == nil || rec.Status != "settled" {
+					failed.Add(1)
+					errStr := fmt.Sprintf("trade#%d err=%v", idx+1, bErr)
+					if rec != nil {
+						errStr = fmt.Sprintf("trade#%d status=%s err=%s (%v)", idx+1, rec.Status, rec.Error, bErr)
+					}
+					errs = append(errs, errStr)
+				} else {
+					completed.Add(1)
+					txids = append(txids, rec.PaymentTxID)
+					latencies = append(latencies, dt)
+					t.Logf("SETTLED trade#%d txid=%s price=%d sats latency=%v", idx+1, rec.PaymentTxID, rec.PriceSats, dt.Round(time.Millisecond))
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	balAfter, _ := port.Balance(ctx)
+	p50, p95, p99 := computePercentiles(latencies)
+	tps := float64(completed.Load()) / elapsed.Seconds()
+
+	t.Logf("MEASURED LIVE BSV TESTNET BURST (Google Cloud Shell -> Hetzner testnet.nektar.run): completed=%d/%d failed=%d elapsed=%v TPS=%.2f sales/sec p50=%v p95=%v p99=%v balance=%d->%d sats",
+		completed.Load(), count, failed.Load(), elapsed.Round(time.Millisecond), tps, p50.Round(time.Millisecond), p95.Round(time.Millisecond), p99.Round(time.Millisecond), balBefore, balAfter)
+	for _, e := range errs {
+		t.Logf("FAILURE: %s", e)
+	}
+	if completed.Load() == 0 {
+		t.Fatalf("all %d live Testnet trades failed", count)
 	}
 }

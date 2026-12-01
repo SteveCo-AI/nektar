@@ -66,9 +66,7 @@ func (c *BstoreGatewayClient) ReadVerified(ctx context.Context, bucket, key stri
 		return nil, [32]byte{}, ErrChirpObjectMissing
 	}
 	defer func() {
-		if ans.Close != nil {
-			_ = ans.Close()
-		}
+		_ = ans.Close()
 	}()
 	if ans.Status == http.StatusNotFound {
 		return nil, [32]byte{}, ErrChirpObjectMissing
@@ -77,10 +75,8 @@ func (c *BstoreGatewayClient) ReadVerified(ctx context.Context, bucket, key stri
 		return nil, [32]byte{}, fmt.Errorf("bstore gateway: read %s/%s returned status %d", bucket, key, ans.Status)
 	}
 	var buf bytes.Buffer
-	if ans.WriteTo != nil {
-		if _, err := ans.WriteTo(&buf); err != nil {
-			return nil, [32]byte{}, fmt.Errorf("bstore gateway: stream %s/%s: %w", bucket, key, err)
-		}
+	if _, err := ans.WriteTo(&buf); err != nil {
+		return nil, [32]byte{}, fmt.Errorf("bstore gateway: stream %s/%s: %w", bucket, key, err)
 	}
 	return buf.Bytes(), ans.Root, nil
 }

@@ -4,7 +4,7 @@
 name: nektar-fleet
 
 x-hub-common: &hub-common
-  image: ghcr.io/kryptokrates/nektar:${NEKTAR_IMAGE_TAG:-edge}
+  image: ghcr.io/kryptokrates/nektar:${NEKTAR_IMAGE_TAG:-edge}${NEKTAR_IMAGE_DIGEST:+@${NEKTAR_IMAGE_DIGEST}}
   restart: unless-stopped
   command: ['serve', '-listen', ':18420', '-hub']
   mem_limit: 512m
@@ -16,11 +16,11 @@ x-hub-common: &hub-common
     NEKTAR_EMBED_HUB: '1'
     NEKTAR_TRUST_PROXY: '1'
     NEKTAR_HUB_ROLE: leaf
-    NEKTAR_HUB_TRANSPORT: relay
+    NEKTAR_HUB_TRANSPORT: plane
     NEKTAR_HUB_FEE_PRESET: hybrid
-    NEKTAR_UPSTREAM_SPINES: https://nektar.run/hub
-    NEKTAR_CATCHUP_PEERS: https://nektar.run/hub
-    NEKTAR_HEADERS_SOURCE: anchor:https://nektar.run/hub
+    NEKTAR_UPSTREAM_SPINES: https://testnet.nektar.run/hub
+    NEKTAR_CATCHUP_PEERS: https://testnet.nektar.run/hub
+    NEKTAR_HEADERS_SOURCE: anchor:https://testnet.nektar.run/hub
     NEKTAR_SETTLE_SPEC: broadcaster:testnet
     NEKTAR_MAX_FEE_PER_TX: '2000'
     NEKTAR_MAX_SPEND_PER_DAY: '100000'

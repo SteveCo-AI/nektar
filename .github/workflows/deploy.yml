@@ -145,12 +145,11 @@ jobs:
               ENV_ARGS+=(--env-file /opt/nektar/.env)
             fi
 
-            docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml pull hub
-            docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml up -d
-
-            check_health() {
+            check_port_health() {
+              local port="$1"
               for i in $(seq 1 30); do
-                if curl -sf -m 5 http://127.0.0.1:18420/v1/health >/dev/null; then
+                if curl -sf -m 5 "http://127.0.0.1:${port}/v1/health" >/dev/null && \
+                   curl -sf -m 5 "http://127.0.0.1:${port}/hub/manifest.json" >/dev/null; then
                   return 0
                 fi
                 sleep 2
@@ -158,31 +157,66 @@ jobs:
               return 1
             }
 
-            if check_health; then
-              if [ -n "$DEPLOY_DIGEST" ]; then
-                printf '%s\n' "$DEPLOY_DIGEST" > .last_good_digest
+            # 1. Roll out Testnet Spine Hub (:18420, testnet.nektar.run)
+            docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml pull hub
+            docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml up -d
+
+            if ! check_port_health 18420; then
+              echo "ERROR: Testnet Spine (:18420) health check failed for sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge}"
+              docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml logs --tail 40 || true
+              if [ -n "$PREV_DIGEST" ] && [ -n "$PREV_SHA" ]; then
+                echo "Rolling back Testnet Spine to previous healthy sha=$PREV_SHA digest=$PREV_DIGEST..."
+                git reset --hard "$PREV_SHA" || true
+                sync_site || true
+                export NEKTAR_IMAGE_TAG=edge
+                export NEKTAR_IMAGE_DIGEST="$PREV_DIGEST"
+                docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml pull hub || true
+                docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml up -d
               fi
-              printf '%s\n' "$DEPLOY_SHA" > .last_good_sha
-              echo "v0.1 hub OK (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
-              exit 0
+              exit 1
+            fi
+            echo "Testnet Spine (:18420) OK (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
+
+            # 2. Roll out Mainnet Spine Hub (:18430, nektar.run) when /opt/nektar/.env.mainnet is present
+            if [ -f /opt/nektar/.env.mainnet ]; then
+              MAIN_ARGS=(--env-file deploy/hetzner/nektar-mainnet.env --env-file /opt/nektar/.env.mainnet)
+              docker compose "${MAIN_ARGS[@]}" -f deploy/hetzner/compose.mainnet.yaml pull hub
+              docker compose "${MAIN_ARGS[@]}" -f deploy/hetzner/compose.mainnet.yaml up -d
+              if ! check_port_health 18430; then
+                echo "ERROR: Mainnet Spine (:18430) health check failed for sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge}"
+                docker compose "${MAIN_ARGS[@]}" -f deploy/hetzner/compose.mainnet.yaml logs --tail 40 || true
+                if [ -n "$PREV_DIGEST" ]; then
+                  echo "Rolling back Mainnet Spine to previous healthy digest=$PREV_DIGEST..."
+                  NEKTAR_IMAGE_TAG=edge NEKTAR_IMAGE_DIGEST="$PREV_DIGEST" \
+                    docker compose "${MAIN_ARGS[@]}" -f deploy/hetzner/compose.mainnet.yaml up -d || true
+                fi
+                exit 1
+              fi
+              echo "Mainnet Spine (:18430) OK (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
             fi
 
-            echo "ERROR: health check failed for sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge}"
-            docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml logs --tail 40 || true
-
-            if [ -n "$PREV_DIGEST" ] && [ -n "$PREV_SHA" ]; then
-              echo "Rolling back to previous healthy sha=$PREV_SHA digest=$PREV_DIGEST..."
-              git reset --hard "$PREV_SHA" || true
-              sync_site || true
-              export NEKTAR_IMAGE_TAG=edge
-              export NEKTAR_IMAGE_DIGEST="$PREV_DIGEST"
-              docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml pull hub || true
-              docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml up -d
-              if check_health; then
-                echo "Rollback succeeded — previous healthy hub restored."
-              else
-                echo "CRITICAL: rollback health check also failed!"
+            # 3. Roll out 5-Hub Testnet Fleet (:18421..:18425, hub1..hub5.nektar.run) when active
+            if [ -n "$(docker compose -f deploy/hetzner/hubs-fleet.compose.yaml ps -q 2>/dev/null || true)" ]; then
+              FLEET_ENV=()
+              if [ -f /opt/nektar/.env ]; then
+                FLEET_ENV+=(--env-file /opt/nektar/.env)
               fi
+              docker compose "${FLEET_ENV[@]}" -f deploy/hetzner/hubs-fleet.compose.yaml pull
+              docker compose "${FLEET_ENV[@]}" -f deploy/hetzner/hubs-fleet.compose.yaml up -d
+              for p in 18421 18422 18423 18424 18425; do
+                if ! check_port_health "$p"; then
+                  echo "ERROR: Fleet hub (:$p) health check failed"
+                  docker compose "${FLEET_ENV[@]}" -f deploy/hetzner/hubs-fleet.compose.yaml logs --tail 30 || true
+                  exit 1
+                fi
+              done
+              echo "5-Hub Fleet (:18421..:18425) OK (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
             fi
-            exit 1
+
+            if [ -n "$DEPLOY_DIGEST" ]; then
+              printf '%s\n' "$DEPLOY_DIGEST" > .last_good_digest
+            fi
+            printf '%s\n' "$DEPLOY_SHA" > .last_good_sha
+            echo "All active nektar.run Hubs deployed cleanly (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
+            exit 0
           REMOTE_SCRIPT

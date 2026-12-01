@@ -17,6 +17,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/testkit"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
@@ -27,6 +28,7 @@ func openNATTestAgent(
 	hubURLs []string,
 	handle string,
 	bboxOffice string,
+	objs bstack.ObjectStore,
 ) (*memory.Service, *market.Engine, *discovery.Service, *market.Broker) {
 	t.Helper()
 	dir := t.TempDir()
@@ -49,7 +51,10 @@ func openNATTestAgent(
 	// Use a shared local disk FileObjectStore or per-agent MemoryObjectStore?
 	// On NAT trades, Tier-2 capsules (>16 KiB) are fetched via CHIRP/Hub bstore OR carried inline up to 16 KiB;
 	// sharing a CHIRP store across Hub + agents mirrors a Hub hosting BRC-167 /v1/chirp/{hash} / bstore blobs!
-	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
+	if objs == nil {
+		objs = bstack.NewMemoryObjectStore()
+	}
+	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), objs, memory.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,24 +91,36 @@ func TestLightBSVMultiHubNATHandleDiscoveryAndZeroPollBboxTradeE2E(t *testing.T)
 		EnableFabric:  true,
 		TransportMode: hub.TransportPlane,
 	})
-	if err != nil {
-		if errors.Is(err, hub.ErrHubRequiresUnix) {
-			t.Skip("LightBSV overlay-engine hub requires Unix")
-		}
+	if err != nil && !errors.Is(err, hub.ErrHubRequiresUnix) {
 		t.Fatalf("spine hub.NewNode: %v", err)
 	}
-	t.Cleanup(func() { _ = spine.Close() })
-	spineTS := httptest.NewServer(spine.Handler())
-	t.Cleanup(func() {
-		spineTS.CloseClientConnections()
-		spineTS.Close()
-	})
-
-	office := spine.DefaultBboxOffice()
+	var spineURL, office string
+	var testOv *testkit.LightBSVOverlay
+	var sharedObjs bstack.ObjectStore
+	if spine != nil {
+		t.Cleanup(func() { _ = spine.Close() })
+		spineTS := httptest.NewServer(spine.Handler())
+		t.Cleanup(func() {
+			spineTS.CloseClientConnections()
+			spineTS.Close()
+		})
+		spineURL = spineTS.URL
+		office = spine.DefaultBboxOffice()
+		sharedObjs = bstack.NewMemoryObjectStore()
+	} else {
+		testOv = testkit.NewLightBSVOverlay(t, shared)
+		spineURL = testOv.URL()
+		office = testOv.BboxOffice()
+		sharedObjs = testOv.Objects()
+	}
 
 	// Seller ("alice") behind NAT connected to Spine overlay + Spine bbox office.
-	aliceMem, aliceEng, aliceDisc, aliceBroker := openNATTestAgent(t, ctx, shared, []string{spineTS.URL}, "alice", office)
-	spine.SetHandleResolver(aliceDisc.WellKnownHandleHandler("", office))
+	aliceMem, aliceEng, aliceDisc, aliceBroker := openNATTestAgent(t, ctx, shared, []string{spineURL}, "alice", office, sharedObjs)
+	if spine != nil {
+		spine.SetHandleResolver(aliceDisc.WellKnownHandleHandler("", office))
+	} else if testOv != nil {
+		testOv.SetHandleResolver(aliceDisc.WellKnownHandleHandler("", office))
+	}
 	aliceDisc.SetLocalHandle("alice", "", office)
 
 	if _, err := spendpolicy.ApprovePolicyPreset(aliceMem.DB(), aliceEng.Policy(), "both", nil, "test"); err != nil {
@@ -134,7 +151,7 @@ func TestLightBSVMultiHubNATHandleDiscoveryAndZeroPollBboxTradeE2E(t *testing.T)
 	}
 
 	// Buyer ("bob") behind NAT on the same Hub mesh.
-	bobMem, bobEng, bobDisc, bobBroker := openNATTestAgent(t, ctx, shared, []string{spineTS.URL}, "bob", office)
+	bobMem, bobEng, bobDisc, bobBroker := openNATTestAgent(t, ctx, shared, []string{spineURL}, "bob", office, sharedObjs)
 	t.Cleanup(cancel)
 
 	if _, err := spendpolicy.ApprovePolicyPreset(bobMem.DB(), bobEng.Policy(), "buyer", nil, "test"); err != nil {
@@ -150,7 +167,7 @@ func TestLightBSVMultiHubNATHandleDiscoveryAndZeroPollBboxTradeE2E(t *testing.T)
 	}
 
 	// 1. Verify BRC-180 + BRC-169 handle resolution (`alice@<host>`) + TOFU key pinning!
-	spineHost := strings.TrimPrefix(spineTS.URL, "http://")
+	spineHost := strings.TrimPrefix(spineURL, "http://")
 	resolvedAlice, err := bobDisc.ResolveAgentCtx(ctx, "alice@"+spineHost)
 	if err != nil {
 		t.Fatalf("ResolveAgentCtx(alice@%s): %v", spineHost, err)

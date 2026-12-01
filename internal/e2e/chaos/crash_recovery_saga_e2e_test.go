@@ -23,6 +23,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/server"
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
@@ -81,8 +82,18 @@ func TestMidDealDaemonCrashRestartZeroDoubleSpendAndUncertainBroadcastE2E(t *tes
 			t.Fatalf("seller Prove: vr=%+v err=%v", vr, err)
 		}
 
-		// Seller HTTP purchase endpoint records incoming buyer payment txids, then simulates a network/NAT
-		// drop BEFORE returning the reveal key so Buyer crashes in `paid_awaiting_reveal`!
+		// Mount a real Seller server.App + market.Broker, wrapped with a fault-injection interceptor on
+		// POST /v1/market/purchase that withholds key reveal (`awaiting_confirmation`) so Buyer crashes
+		// in `paid_awaiting_reveal`.
+		sellerBroker := market.NewBroker(sellerMem, sellerMkt, nil, market.BrokerConfig{})
+		defer sellerBroker.Stop()
+		sellerApp, err := server.NewApp(sellerMem, sellerMkt, server.Config{
+			Broker: sellerBroker,
+		})
+		if err != nil {
+			t.Fatalf("seller NewApp: %v", err)
+		}
+		defer sellerApp.Close()
 		var purchaseCalls atomic.Int32
 		var observedPaymentTxID atomic.Value
 		sellerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -102,7 +113,7 @@ func TestMidDealDaemonCrashRestartZeroDoubleSpendAndUncertainBroadcastE2E(t *tes
 				})
 				return
 			}
-			http.NotFound(w, r)
+			sellerApp.Handler().ServeHTTP(w, r)
 		}))
 		defer sellerSrv.Close()
 

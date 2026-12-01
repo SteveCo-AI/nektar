@@ -110,9 +110,11 @@ type LightBSVOverlay struct {
 	bdnsZones     [][32]byte
 	bdnsMod       *bdnsmod.Mounted
 
-	topicOutputs map[string]map[transaction.Outpoint][]byte
-	topicOrder   map[string][]storedOutput
-	srv          *httptest.Server
+	topicOutputs   map[string]map[transaction.Outpoint][]byte
+	topicOrder     map[string][]storedOutput
+	handleResolver http.HandlerFunc
+	objects        bstack.ObjectStore
+	srv            *httptest.Server
 }
 
 // NewLightBSVOverlay starts a pure-Go LightBSV overlay HTTP server backed by real
@@ -138,6 +140,7 @@ func NewLightBSVOverlay(tb testing.TB, tracker chaintracker.ChainTracker, opts .
 		bboxOffice:   opt.BboxOffice,
 		topicOutputs: make(map[string]map[transaction.Outpoint][]byte),
 		topicOrder:   make(map[string][]storedOutput),
+		objects:      bstack.NewMemoryObjectStore(),
 	}
 
 	nmCfg, err := nektarmod.ParseConfig(func(k string) string {
@@ -202,6 +205,7 @@ func NewLightBSVOverlay(tb testing.TB, tracker chaintracker.ChainTracker, opts .
 	mux.HandleFunc("GET /manifest.json", ov.handleManifest)
 	mux.HandleFunc("GET /listTopicManagers", ov.handleListTopics)
 	mux.HandleFunc("GET /.well-known/metanet-handles/resolve", ov.handleResolveHandle)
+	mux.HandleFunc("GET /chirp/v1/objects/{hash}", ov.handleGetChirpObject)
 	mux.HandleFunc("POST /submit", ov.handleSubmit)
 	mux.HandleFunc("POST /lookup", ov.handleLookup)
 	ov.srv = httptest.NewServer(mux)
@@ -231,6 +235,33 @@ func (ov *LightBSVOverlay) BboxOffice() string { return ov.bboxOffice }
 
 // Client returns an HTTP client configured for this test server.
 func (ov *LightBSVOverlay) Client() *http.Client { return ov.srv.Client() }
+
+// Objects returns the overlay's shared CHIRP object store (served at /chirp/v1/objects/{hash}).
+func (ov *LightBSVOverlay) Objects() bstack.ObjectStore { return ov.objects }
+
+func (ov *LightBSVOverlay) handleGetChirpObject(w http.ResponseWriter, r *http.Request) {
+	raw, err := hex.DecodeString(strings.TrimSpace(r.PathValue("hash")))
+	if err != nil || len(raw) != 32 {
+		http.Error(w, "invalid object hash", http.StatusBadRequest)
+		return
+	}
+	var h [32]byte
+	copy(h[:], raw)
+	b, err := ov.objects.GetObject(h)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	_, _ = w.Write(b)
+}
+
+// SetHandleResolver configures a BRC-169 /.well-known/metanet-handles/resolve handler.
+func (ov *LightBSVOverlay) SetHandleResolver(fn http.HandlerFunc) {
+	ov.mu.Lock()
+	ov.handleResolver = fn
+	ov.mu.Unlock()
+}
 
 func (ov *LightBSVOverlay) allTopicsLocked() []string {
 	var topics []string
@@ -300,6 +331,13 @@ func (ov *LightBSVOverlay) handleListTopics(w http.ResponseWriter, _ *http.Reque
 }
 
 func (ov *LightBSVOverlay) handleResolveHandle(w http.ResponseWriter, r *http.Request) {
+	ov.mu.Lock()
+	custom := ov.handleResolver
+	ov.mu.Unlock()
+	if custom != nil {
+		custom(w, r)
+		return
+	}
 	handle := strings.TrimSpace(r.URL.Query().Get("handle"))
 	if handle == "" {
 		http.Error(w, "missing handle", http.StatusBadRequest)
@@ -729,7 +767,7 @@ func (ov *LightBSVOverlay) handleLookup(w http.ResponseWriter, r *http.Request) 
 		OutputIndex uint32 `json:"outputIndex"`
 		Context     []byte `json:"context,omitempty"`
 	}
-	if ans.Type == lookup.AnswerTypeOutputList {
+	if ans.Type == lookup.AnswerTypeOutputList || ans.Type == lookup.AnswerTypeFormula {
 		if hydrated, ok := ans.Result.([]bmodule.HydratedOutput); ok {
 			outs := make([]outItem, 0, len(hydrated))
 			for _, h := range hydrated {
@@ -746,8 +784,8 @@ func (ov *LightBSVOverlay) handleLookup(w http.ResponseWriter, r *http.Request) 
 			})
 			return
 		}
-		if len(ans.Outputs) == 0 && len(ans.Formulas) > 0 {
-			var outs []outItem
+		if len(ans.Outputs) == 0 {
+			outs := make([]outItem, 0, len(ans.Formulas))
 			ov.host.mu.RLock()
 			for _, f := range ans.Formulas {
 				if f.Outpoint == nil {

@@ -245,7 +245,7 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 	if impMap["ok"] != true || impMap["joinedHub"] != hubURL {
 		t.Fatalf("expected importCapsule to SPV-import and join creator Hub %q via BRC-180 /manifest.json, got %+v", hubURL, impMap)
 	}
-	if items, _ := soloMem.Recall(ctx, memory.RecallInput{Shard: "imported/sqlite-wal"}); len(items) == 0 {
+	if items, _ := soloMem.Recall(ctx, memory.RecallInput{Shard: "imported/sqlite-wal", AllowUnanchoredDraft: true}); len(items) == 0 {
 		t.Fatal("expected imported .nkt capsule content in solo agent's imported/sqlite-wal repo")
 	}
 

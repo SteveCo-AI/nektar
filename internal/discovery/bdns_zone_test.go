@@ -21,7 +21,9 @@ import (
 	"github.com/lightwebinc/bdns/zonerec"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/hub"
+	"github.com/kryptokrates/nektar/internal/testkit"
 )
 
 func makeDNSTXTData(t *testing.T, s string) zonerec.Data {
@@ -77,23 +79,27 @@ func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
 		EnableBbox:   true,
 		EnableBstore: true,
 	})
-	if err != nil {
-		if errors.Is(err, hub.ErrHubRequiresUnix) {
-			t.Skip(err)
-		}
+	if err != nil && !errors.Is(err, hub.ErrHubRequiresUnix) {
 		t.Fatalf("NewNode: %v", err)
 	}
-	defer hNode.Close()
-	hubSrv := httptest.NewServer(hNode.Handler())
-	defer hubSrv.Close()
+	var hubURL string
+	if hNode != nil {
+		defer hNode.Close()
+		hubSrv := httptest.NewServer(hNode.Handler())
+		defer hubSrv.Close()
+		hubURL = hubSrv.URL
+	} else {
+		ov := testkit.NewLightBSVOverlay(t, chain.NewSharedMemoryChain())
+		hubURL = ov.URL()
+	}
 
 	// 1. Alice legitimately claims alice@nektar.run first via bfinger + ls_nektar.
 	aliceMem := newNodeMem(t)
-	aliceDisc := New(aliceMem, []string{hubSrv.URL}, nil)
-	publishTestPeerWithFinger(t, ctx, aliceDisc, hubSrv.URL, "alice@nektar.run", "http://127.0.0.1:19001")
+	aliceDisc := New(aliceMem, []string{hubURL}, nil)
+	publishTestPeerWithFinger(t, ctx, aliceDisc, hubURL, "alice@nektar.run", "http://127.0.0.1:19001")
 
 	buyerMem := newNodeMem(t)
-	buyerDisc := New(buyerMem, []string{hubSrv.URL}, nil)
+	buyerDisc := New(buyerMem, []string{hubURL}, nil)
 	if _, err := buyerDisc.DiscoverPeers(ctx, nil); err != nil {
 		t.Fatalf("initial DiscoverPeers: %v", err)
 	}
@@ -104,8 +110,8 @@ func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
 
 	// 2. Mallory attempts to spoof alice@nektar.run after Alice is TOFU-pinned!
 	malloryMem := newNodeMem(t)
-	malloryDisc := New(malloryMem, []string{hubSrv.URL}, nil)
-	publishTestPeerWithFinger(t, ctx, malloryDisc, hubSrv.URL, "alice@nektar.run", "http://127.0.0.1:6666")
+	malloryDisc := New(malloryMem, []string{hubURL}, nil)
+	publishTestPeerWithFinger(t, ctx, malloryDisc, hubURL, "alice@nektar.run", "http://127.0.0.1:6666")
 
 	if _, err := buyerDisc.DiscoverPeers(ctx, nil); err != nil {
 		t.Fatalf("post-spoof DiscoverPeers: %v", err)
@@ -118,12 +124,12 @@ func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
 	}
 
 	// 3. Two simultaneous unpinned claimants for contested@nektar.run MUST fail closed for both.
-	eve1 := New(newNodeMem(t), []string{hubSrv.URL}, nil)
-	eve2 := New(newNodeMem(t), []string{hubSrv.URL}, nil)
-	publishTestPeerWithFinger(t, ctx, eve1, hubSrv.URL, "contested@nektar.run", "")
-	publishTestPeerWithFinger(t, ctx, eve2, hubSrv.URL, "contested@nektar.run", "")
+	eve1 := New(newNodeMem(t), []string{hubURL}, nil)
+	eve2 := New(newNodeMem(t), []string{hubURL}, nil)
+	publishTestPeerWithFinger(t, ctx, eve1, hubURL, "contested@nektar.run", "")
+	publishTestPeerWithFinger(t, ctx, eve2, hubURL, "contested@nektar.run", "")
 
-	freshObserver := New(newNodeMem(t), []string{hubSrv.URL}, nil)
+	freshObserver := New(newNodeMem(t), []string{hubURL}, nil)
 	if _, err := freshObserver.DiscoverPeers(ctx, nil); err != nil {
 		t.Fatalf("freshObserver DiscoverPeers: %v", err)
 	}

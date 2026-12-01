@@ -754,13 +754,42 @@ func (s *MarketLookupService) collectMatchedLocked(f *compiledMarketFilter, need
 	candidateSet, hasCandidateFilter := s.selectCandidateSetLocked(f)
 	var matched []indexedRecord
 	if hasCandidateFilter {
-		for k := range candidateSet {
+		// When the candidate set is small enough or we need full sorting (SinceSeq > 0),
+		// scan the candidate set directly; otherwise walk s.order newest-first in O(limit).
+		if needSort || len(candidateSet) <= limit*4 || len(s.order) <= s.orderHead {
+			for k := range candidateSet {
+				rec, ok := s.records[k]
+				if !ok || !f.matches(rec) {
+					continue
+				}
+				matched = append(matched, rec)
+			}
+			return matched
+		}
+		for i := len(s.order) - 1; i >= s.orderHead; i-- {
+			k := s.order[i]
+			if _, ok := candidateSet[k]; !ok {
+				continue
+			}
 			rec, ok := s.records[k]
 			if !ok || !f.matches(rec) {
 				continue
 			}
 			matched = append(matched, rec)
-			if !needSort && len(matched) >= limit {
+			if len(matched) >= limit {
+				break
+			}
+		}
+		return matched
+	}
+	if !needSort && len(s.order) > s.orderHead {
+		for i := len(s.order) - 1; i >= s.orderHead; i-- {
+			rec, ok := s.records[s.order[i]]
+			if !ok || !f.matches(rec) {
+				continue
+			}
+			matched = append(matched, rec)
+			if len(matched) >= limit {
 				break
 			}
 		}
@@ -789,7 +818,14 @@ func sortMatchedRecords(matched []indexedRecord, q MarketQuery) {
 			}
 			return matched[i].outpoint.String() < matched[j].outpoint.String()
 		})
+		return
 	}
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].seq != matched[j].seq {
+			return matched[i].seq > matched[j].seq
+		}
+		return matched[i].outpoint.String() > matched[j].outpoint.String()
+	})
 }
 
 // Lookup class names for bcommon/termsroute (`live` is always free; `history`, `export`, and `search` may be priced).

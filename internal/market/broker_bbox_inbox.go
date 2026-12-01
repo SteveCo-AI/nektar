@@ -220,12 +220,23 @@ func (b *Broker) drainBboxHostsOnce(ctx context.Context) bool {
 	if len(hosts) == 0 {
 		return false
 	}
+	bboxHosts := make([]string, 0, len(hosts))
+	tCtx, tCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	for _, h := range hosts {
+		if len(b.disc.CarriedTopicsWithPrefix(tCtx, []string{h}, "tm_bbox_")) > 0 {
+			bboxHosts = append(bboxHosts, h)
+		}
+	}
+	tCancel()
+	if len(bboxHosts) == 0 {
+		return false
+	}
 	myPub, ok := b.myPubBytes()
 	if !ok {
 		return false
 	}
 	rc := &reader.Client{
-		Hosts:    hosts,
+		Hosts:    bboxHosts,
 		Headers:  b.bboxChainTracker(),
 		Timeout:  10 * time.Second,
 		HTTP:     b.httpClient,

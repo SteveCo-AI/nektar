@@ -240,7 +240,11 @@ func (b *Broker) awaitCollectedOffers(
 ) ([]bstack.OfferAd, int64, error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	lookupTick := time.NewTimer(300 * time.Millisecond)
+	lookupInterval := 300 * time.Millisecond
+	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().Network() == "memory" {
+		lookupInterval = 150 * time.Millisecond
+	}
+	lookupTick := time.NewTimer(lookupInterval)
 	defer lookupTick.Stop()
 
 	seenOffers := make(map[string]bstack.OfferAd)
@@ -279,7 +283,11 @@ collectLoop:
 			for _, o := range b.lookupOffers(ctx, hosts, wantID) {
 				collectOffers(o)
 			}
-			armGrace(150 * time.Millisecond)
+			if len(seenOffers) == 0 {
+				lookupTick.Reset(lookupInterval)
+			} else {
+				armGrace(150 * time.Millisecond)
+			}
 		case <-graceCh:
 			break collectLoop
 		case <-timer.C:

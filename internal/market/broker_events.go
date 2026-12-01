@@ -500,7 +500,7 @@ func (b *Broker) buildLiveLookupQueries() []bstack.MarketQuery {
 		addDom(d)
 	}
 	if hasWildcard || len(doms) == 0 || len(doms) > 4 {
-		return []bstack.MarketQuery{{Limit: 150}}
+		return []bstack.MarketQuery{{Limit: 100}}
 	}
 	out := make([]bstack.MarketQuery, 0, len(doms))
 	for _, d := range doms {

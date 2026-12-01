@@ -270,6 +270,9 @@ func (e *Engine) reserveBasketBatch(
 			_ = rows.Close()
 			return nil, 0, sErr
 		}
+		if e.isInFlightLocked(u.ID) {
+			continue
+		}
 		if !slices.Contains(baskets, u.Basket) {
 			continue
 		}
@@ -313,6 +316,9 @@ func (e *Engine) reserveBasketBatch(
 	}
 	if err := dbTx.Commit(); err != nil {
 		return nil, 0, err
+	}
+	for _, u := range picked {
+		e.deletePoolCoinByIDLocked(u.ID)
 	}
 	return out, sum, nil
 }

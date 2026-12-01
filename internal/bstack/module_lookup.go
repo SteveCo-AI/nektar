@@ -268,6 +268,14 @@ func (s *MarketLookupService) SetBEEFLoader(fn func(ctx context.Context, op tran
 }
 
 func (s *MarketLookupService) indexOutput(ctx context.Context, op transaction.Outpoint, topic string, lock *script.Script, beef []byte) error {
+	key := op.String()
+	s.mu.RLock()
+	_, alreadyIndexed := s.records[key]
+	s.mu.RUnlock()
+	if alreadyIndexed {
+		return nil
+	}
+
 	var fundingOutpoint string
 	var parsedTx *transaction.Transaction
 	if pt, ptID, ok := ParsedMarketTxFrom(ctx); ok && ptID == op.Txid.String() {
@@ -308,8 +316,11 @@ func (s *MarketLookupService) indexOutput(ctx context.Context, op transaction.Ou
 	if err := populateIndexedRecord(&rec, p); err != nil {
 		return err
 	}
-	key := op.String()
 	s.mu.Lock()
+	if _, exists := s.records[key]; exists {
+		s.mu.Unlock()
+		return nil
+	}
 	if fundingOutpoint != "" && s.retractedFunding[fundingOutpoint] {
 		s.mu.Unlock()
 		return nil

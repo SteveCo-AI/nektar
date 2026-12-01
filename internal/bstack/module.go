@@ -514,6 +514,17 @@ func ParsedMarketTxFrom(ctx context.Context) (*transaction.Transaction, string, 
 	return p.tx, p.txid, true
 }
 
+type sharedMarketPrecheckKey struct{}
+
+type sharedMarketPrecheck struct {
+	txid    string
+	net     string
+	isSweep bool
+	vout    uint32
+	payload MarketPayload
+	err     error
+}
+
 type marketPrecheckKey struct{ m *MarketTopicManager }
 
 type marketPrecheckVerdict struct {
@@ -525,7 +536,8 @@ type marketPrecheckVerdict struct {
 
 // Precheck implements LightBSV overlay-engine's module.Prechecker contract:
 // runs stateless CBOR decoding, carrier framing, and ECDSA field signature verification
-// BEFORE the host acquires the per-topic lock, allowing multi-core parallel admission.
+// ONCE per transaction BEFORE the host acquires the per-topic lock, then checks TopicMatchesPayload
+// for each target topic without re-running ECDSA.
 func (m *MarketTopicManager) Precheck(ctx context.Context) context.Context {
 	var tx *transaction.Transaction
 	var txidHex string
@@ -546,11 +558,32 @@ func (m *MarketTopicManager) Precheck(ctx context.Context) context.Context {
 	} else {
 		return ctx
 	}
-	if _, isSweep := IsMarketFundingSweep(tx); isSweep {
+
+	shared, ok := ctx.Value(sharedMarketPrecheckKey{}).(*sharedMarketPrecheck)
+	if !ok || shared == nil || shared.txid != txidHex || !netsCompatible(m.Net, shared.net) {
+		if _, isSweep := IsMarketFundingSweep(tx); isSweep {
+			shared = &sharedMarketPrecheck{txid: txidHex, net: m.Net, isSweep: true}
+		} else {
+			vout, payload, err := VerifyMarketCarrier(tx, m.Net, "", m.now())
+			shared = &sharedMarketPrecheck{
+				txid:    txidHex,
+				net:     m.Net,
+				vout:    vout,
+				payload: payload,
+				err:     err,
+			}
+		}
+		ctx = context.WithValue(ctx, sharedMarketPrecheckKey{}, shared)
+	}
+
+	if shared.isSweep {
 		return context.WithValue(ctx, marketPrecheckKey{m}, &marketPrecheckVerdict{txid: txidHex, isSweep: true})
 	}
-	vout, _, err := VerifyMarketCarrier(tx, m.Net, m.Topic, m.now())
-	return context.WithValue(ctx, marketPrecheckKey{m}, &marketPrecheckVerdict{txid: txidHex, vout: vout, err: err})
+	err := shared.err
+	if err == nil && !TopicMatchesPayload(m.Net, m.Topic, shared.payload) {
+		err = errors.New("market payload domain or ontology does not match topic lane")
+	}
+	return context.WithValue(ctx, marketPrecheckKey{m}, &marketPrecheckVerdict{txid: txidHex, vout: shared.vout, err: err})
 }
 
 func (m *MarketTopicManager) IdentifyAdmissibleOutputs(ctx context.Context, beef *transaction.Beef, txid *chainhash.Hash, _ []uint32) (overlay.AdmittanceInstructions, error) {

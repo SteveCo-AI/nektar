@@ -200,6 +200,7 @@ func (m *Monitor) failConflictingSubmissionUnknown(ctx context.Context, dbTxID i
 			ci.txid, ci.vout,
 		)
 	}
+	m.engine.invalidatePoolLocked()
 	m.engine.utxoMu.Unlock()
 	return true
 }
@@ -410,6 +411,7 @@ func (m *Monitor) pruneExternallySpentFunding(ctx context.Context, liveOutpoints
 		}
 		m.engine.utxoMu.Lock()
 		res, uErr := m.engine.sqlDB.ExecContext(ctx, `UPDATE wallet_outputs SET spendable = 0 WHERE id = ?`, o.id)
+		m.engine.deletePoolCoinByIDLocked(o.id)
 		m.engine.utxoMu.Unlock()
 		if uErr == nil {
 			if n, _ := res.RowsAffected(); n > 0 {

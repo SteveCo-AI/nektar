@@ -12,8 +12,24 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	oestore "github.com/lightwebinc/overlay-engine/pkg/store"
 )
+
+type prestagedBlobKey struct{}
+
+type prestagedBlobs struct {
+	oestore.Blobs
+}
+
+func (p *prestagedBlobs) Put(ctx context.Context, txid chainhash.Hash, data []byte) error {
+	if ctx != nil {
+		if done, ok := ctx.Value(prestagedBlobKey{}).(chainhash.Hash); ok && done == txid {
+			return nil
+		}
+	}
+	return p.Blobs.Put(ctx, txid, data)
+}
 
 // OverlayStore wraps Lightweb's stock `overlay-engine/pkg/store.Store` (SQLite/Pebble outpoint index +
 // atomic fileblobs), satisfying `go-overlay-services/pkg/core/engine.Storage` and `DeleteAppliedTransaction`
@@ -21,6 +37,23 @@ import (
 type OverlayStore struct {
 	*oestore.Store
 	Blobs BlobStore
+}
+
+// PrestageBlob writes the immutable `<txid>.beef` blob once BEFORE acquiring per-topic locks
+// (honoring LightBSV's "blob written BEFORE index rows" invariant) and marks ctx so subsequent
+// per-topic InsertOutputs calls skip redundant CreateTemp+Write+Chmod+Rename syscalls.
+func (s *OverlayStore) PrestageBlob(ctx context.Context, txid chainhash.Hash, atomicBytes []byte) (context.Context, error) {
+	if s == nil || s.Store == nil || s.Store.Blobs == nil || len(atomicBytes) == 0 {
+		return ctx, nil
+	}
+	rawBlobs := s.Store.Blobs
+	if pb, ok := rawBlobs.(*prestagedBlobs); ok {
+		rawBlobs = pb.Blobs
+	}
+	if err := rawBlobs.Put(ctx, txid, atomicBytes); err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, prestagedBlobKey{}, txid), nil
 }
 
 var _ engine.Storage = (*OverlayStore)(nil)
@@ -110,8 +143,10 @@ func OpenOverlayStoreWithEnv(ctx context.Context, defaultIdxPath, defaultBlobsDi
 	if err != nil {
 		return nil, fmt.Errorf("hub overlay store: open overlay-engine store: %w", err)
 	}
+	pb := &prestagedBlobs{Blobs: st.Blobs}
+	st.Blobs = pb
 	return &OverlayStore{
 		Store: st,
-		Blobs: st.Blobs,
+		Blobs: pb,
 	}, nil
 }

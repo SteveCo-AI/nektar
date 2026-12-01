@@ -77,6 +77,7 @@ type Engine struct {
 	fundKey    *ec.PrivateKey
 	fundScript *script.Script
 	fundAddr   string
+	fastCrypto *fastCryptoState
 	signer     *bwallet.Signer
 
 	sqlDB   *sql.DB
@@ -87,6 +88,7 @@ type Engine struct {
 	monitor *Monitor
 
 	utxoMu       sync.Mutex
+	pool         spendablePool
 	closeMu      sync.Mutex
 	brc29Backoff *core.KeyBackoff[int64]
 	bgCancel     context.CancelFunc
@@ -103,6 +105,7 @@ func Open(cfg Config) (*Engine, error) {
 
 // OpenContext is like Open but honors ctx during SQLite and fee initialization.
 func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
+	InstallFastSecpVerify()
 	normalizeEngineConfig(&cfg)
 
 	rootKey, err := LoadOrCreateIdentity(cfg.Dir)
@@ -122,6 +125,12 @@ func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
 		zeroECKey(rootKey)
 		return nil, err
 	}
+	fastCrypto, err := newFastCryptoState(rootKey, fundKey)
+	if err != nil {
+		zeroECKey(rootKey)
+		zeroECKey(fundKey)
+		return nil, err
+	}
 
 	var dbPath string
 	if cfg.Dir != "" && !cfg.InMemoryStore {
@@ -129,6 +138,7 @@ func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 	sqlDB, readDB, err := openPureGoSQLite(ctx, dbPath, cfg.InMemoryStore || dbPath == "")
 	if err != nil {
+		fastCrypto.zero()
 		zeroECKey(rootKey)
 		zeroECKey(fundKey)
 		return nil, err
@@ -159,6 +169,7 @@ func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
 		fundKey:     fundKey,
 		fundScript:  fundScript,
 		fundAddr:    fundAddr,
+		fastCrypto:  fastCrypto,
 		sqlDB:       sqlDB,
 		readDB:      readDB,
 		txCache:     cache,
@@ -369,10 +380,12 @@ func (e *Engine) CloseContext(ctx context.Context) error {
 	if e.sqlDB != nil {
 		_, _ = e.sqlDB.ExecContext(stopCtx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 		err := e.sqlDB.Close()
+		e.fastCrypto.zero()
 		zeroECKey(e.rootKey)
 		zeroECKey(e.fundKey)
 		return err
 	}
+	e.fastCrypto.zero()
 	zeroECKey(e.rootKey)
 	zeroECKey(e.fundKey)
 	return nil
@@ -402,6 +415,9 @@ func (e *Engine) SignIdentityHash(digest []byte) ([]byte, error) {
 	if len(digest) != 32 {
 		return nil, errors.New("wallet: SignIdentityHash requires 32-byte digest")
 	}
+	if e.fastCrypto != nil && e.fastCrypto.rootPriv != nil {
+		return core.FastSignWithPriv(e.fastCrypto.rootPriv, digest)
+	}
 	sig, err := e.rootKey.Sign(digest)
 	if err != nil {
 		return nil, err
@@ -414,6 +430,9 @@ func (e *Engine) SignIdentityHash(digest []byte) ([]byte, error) {
 func (e *Engine) SignFundHash(digest []byte) ([]byte, error) {
 	if len(digest) != 32 {
 		return nil, errors.New("wallet: SignFundHash requires 32-byte digest")
+	}
+	if e.fastCrypto != nil && e.fastCrypto.fundPriv != nil {
+		return core.FastSignWithPriv(e.fastCrypto.fundPriv, digest)
 	}
 	sig, err := e.fundKey.Sign(digest)
 	if err != nil {

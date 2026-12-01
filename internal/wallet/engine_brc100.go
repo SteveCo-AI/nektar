@@ -352,6 +352,9 @@ func (e *Engine) reserveWalletUTXOs(
 			_ = rows.Close()
 			return 0, nil, 0, sErr
 		}
+		if e.isInFlightLocked(u.ID) {
+			continue
+		}
 		if !slices.Contains(baskets, u.Basket) && !(u.Basket == BasketFundingLegacy && slices.Contains(baskets, BasketFunding)) {
 			continue
 		}
@@ -377,6 +380,9 @@ func (e *Engine) reserveWalletUTXOs(
 	}
 	if err := dbTx.Commit(); err != nil {
 		return 0, nil, 0, err
+	}
+	for _, u := range selected {
+		e.deletePoolCoinByIDLocked(u.ID)
 	}
 	return txRowID, selected, selSum, nil
 }
@@ -417,6 +423,12 @@ func (e *Engine) reserveWalletUTXOsWithWait(
 }
 
 func (e *Engine) reservedSpendingPoolSats(ctx context.Context) uint64 {
+	e.utxoMu.Lock()
+	memSum := e.pool.inFlightSum
+	e.utxoMu.Unlock()
+	if memSum > 0 {
+		return memSum
+	}
 	if e.readDB == nil {
 		return 0
 	}
@@ -536,6 +548,7 @@ func (e *Engine) releaseTxReservation(ctx context.Context, txRowID int64) {
 	_, _ = e.sqlDB.ExecContext(ctx, `UPDATE wallet_outputs SET reserved_by_tx_id = 0 WHERE reserved_by_tx_id = ?`, txRowID)
 	_, _ = e.sqlDB.ExecContext(ctx, `DELETE FROM wallet_outputs WHERE tx_row_id = ?`, txRowID)
 	_, _ = e.sqlDB.ExecContext(ctx, `DELETE FROM wallet_txs WHERE id = ?`, txRowID)
+	e.invalidatePoolLocked()
 }
 
 // -----------------------------------------------------------------------------
@@ -583,11 +596,25 @@ func (e *Engine) CreateAction(ctx context.Context, args sdkwallet.CreateActionAr
 	}
 
 	ref := randomActionRef()
-	txRowID, walletIns, walletSum, err := e.reserveWalletUTXOsWithWait(ctx, ref, args.Description, args.Labels, needFromWallet, nil)
+	var txRowID int64
+	var walletIns []reservedUTXO
+	var walletSum uint64
+	rollback := func() {
+		if txRowID > 0 {
+			e.releaseTxReservation(ctx, txRowID)
+		} else {
+			e.releaseMemoryUTXOs(walletIns)
+		}
+	}
+
+	if signAndProc {
+		walletIns, walletSum, err = e.reserveMemoryUTXOsWithWait(ctx, needFromWallet, nil)
+	} else {
+		txRowID, walletIns, walletSum, err = e.reserveWalletUTXOsWithWait(ctx, ref, args.Description, args.Labels, needFromWallet, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
-	rollback := func() { e.releaseTxReservation(ctx, txRowID) }
 
 	// Re-check multi-input fee bump up to 3 times if combining multiple small UTXOs raises fee above reserved sum.
 	for range 3 {
@@ -602,14 +629,18 @@ func (e *Engine) CreateAction(ctx context.Context, args sdkwallet.CreateActionAr
 		}
 		rollback()
 		need2 := (outSum + actualEstFee) - extSum
-		txRowID, walletIns, walletSum, err = e.reserveWalletUTXOsWithWait(ctx, ref, args.Description, args.Labels, need2, nil)
+		if signAndProc {
+			walletIns, walletSum, err = e.reserveMemoryUTXOsWithWait(ctx, need2, nil)
+		} else {
+			txRowID, walletIns, walletSum, err = e.reserveWalletUTXOsWithWait(ctx, ref, args.Description, args.Labels, need2, nil)
+		}
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	if err := e.attachReservedParents(ctx, walletIns); err != nil {
-		e.releaseTxReservation(ctx, txRowID)
+		rollback()
 		return nil, err
 	}
 
@@ -634,7 +665,7 @@ func (e *Engine) CreateAction(ctx context.Context, args sdkwallet.CreateActionAr
 		return e.buildTwoPhaseUnsignedAction(ctx, txRowID, ref, extInputs, inBeef, walletIns, plannedOuts, version, lockTime, extSpend, fees)
 	}
 
-	return e.finishSignedAction(ctx, txRowID, ref, extInputs, inBeef, walletIns, plannedOuts, version, lockTime, extSpend, fees, noSend, acceptDelayed)
+	return e.finishSignedAction(ctx, txRowID, ref, args.Description, args.Labels, extInputs, inBeef, walletIns, plannedOuts, version, lockTime, extSpend, fees, noSend, acceptDelayed)
 }
 
 func (e *Engine) parseExternalActionInputs(args sdkwallet.CreateActionArgs) ([]pendingExternalInput, *transaction.Beef, uint64, int, error) {
@@ -879,7 +910,8 @@ func (e *Engine) assembleUnsignedSkeleton(
 func (e *Engine) finishSignedAction(
 	ctx context.Context,
 	txRowID int64,
-	ref string,
+	ref, desc string,
+	labels []string,
 	extInputs []pendingExternalInput,
 	inBeef *transaction.Beef,
 	walletIns []reservedUTXO,
@@ -889,13 +921,27 @@ func (e *Engine) finishSignedAction(
 	fees interface{ For(int) (uint64, error) },
 	noSend, acceptDelayed bool,
 ) (*sdkwallet.CreateActionResult, error) {
+	release := func() {
+		if txRowID > 0 {
+			e.releaseTxReservation(ctx, txRowID)
+		} else {
+			e.releaseMemoryUTXOs(walletIns)
+		}
+	}
+	commitFn := func(tx *transaction.Transaction, storedBeef []byte, finalOuts []pendingPlannedOutput, st string, feeSats uint64, mp *transaction.MerklePath, height uint32) error {
+		if txRowID > 0 {
+			return e.commitActionTx(ctx, txRowID, tx, storedBeef, walletIns, finalOuts, st, feeSats, extSpend, mp, height)
+		}
+		return e.commitSinglePassActionTx(ctx, ref, desc, labels, extInputs, tx, storedBeef, walletIns, finalOuts, st, feeSats, extSpend, mp, height)
+	}
+
 	tx, finalOuts, feeSats, err := e.buildAndSignIterative(extInputs, inBeef, walletIns, plannedOuts, version, lockTime, fees)
 	if err != nil {
-		e.releaseTxReservation(ctx, txRowID)
+		release()
 		return nil, err
 	}
 	if err := chronicleVerifyAllInputs(tx); err != nil {
-		e.releaseTxReservation(ctx, txRowID)
+		release()
 		return nil, err
 	}
 
@@ -903,13 +949,13 @@ func (e *Engine) finishSignedAction(
 	txid := txidHash.String()
 	beef, bErr := SafeAtomicBEEF(tx)
 	if bErr != nil {
-		e.releaseTxReservation(ctx, txRowID)
+		release()
 		return nil, bErr
 	}
 
 	if noSend {
-		if err := e.commitActionTx(ctx, txRowID, tx, beef, walletIns, finalOuts, StatusNoSend, feeSats, extSpend, nil, 0); err != nil {
-			e.releaseTxReservation(ctx, txRowID)
+		if err := commitFn(tx, beef, finalOuts, StatusNoSend, feeSats, nil, 0); err != nil {
+			release()
 			return nil, err
 		}
 		e.txCache.Put(txid, tx)
@@ -917,8 +963,8 @@ func (e *Engine) finishSignedAction(
 	}
 
 	if acceptDelayed {
-		if err := e.commitActionTx(ctx, txRowID, tx, beef, walletIns, finalOuts, StatusSending, feeSats, extSpend, nil, 0); err != nil {
-			e.releaseTxReservation(ctx, txRowID)
+		if err := commitFn(tx, beef, finalOuts, StatusSending, feeSats, nil, 0); err != nil {
+			release()
 			return nil, err
 		}
 		e.txCache.Put(txid, tx)
@@ -928,11 +974,13 @@ func (e *Engine) finishSignedAction(
 	mp, height, sendErr := e.broadcastGuarded(ctx, tx, feeSats, extSpend)
 	if sendErr != nil {
 		if errors.Is(sendErr, ErrSpendRejected) {
-			e.releaseTxReservation(ctx, txRowID)
+			release()
 			return nil, sendErr
 		}
 		// Broadcast outcome uncertain or post-submit error: persist as submission_unknown so inputs stay locked!
-		_ = e.commitActionTx(ctx, txRowID, tx, beef, walletIns, finalOuts, StatusSubmissionUnknown, feeSats, extSpend, nil, 0)
+		if cErr := commitFn(tx, beef, finalOuts, StatusSubmissionUnknown, feeSats, nil, 0); cErr != nil {
+			release()
+		}
 		e.txCache.Put(txid, tx)
 		return nil, sendErr
 	}
@@ -946,12 +994,12 @@ func (e *Engine) finishSignedAction(
 			storedBeef = mb
 		}
 	}
-	if err := e.commitActionTx(ctx, txRowID, tx, storedBeef, walletIns, finalOuts, st, feeSats, extSpend, mp, height); err != nil {
+	if err := commitFn(tx, storedBeef, finalOuts, st, feeSats, mp, height); err != nil {
+		release()
 		return nil, err
 	}
 	e.txCache.Put(txid, tx)
 	e.fuel.Wake()
-	_ = ref
 	return &sdkwallet.CreateActionResult{Txid: *txidHash, Tx: beef}, nil
 }
 
@@ -1182,7 +1230,11 @@ func (e *Engine) commitActionTx(
 		}
 	}
 
-	return dbTx.Commit()
+	if err := dbTx.Commit(); err != nil {
+		return err
+	}
+	e.invalidatePoolLocked()
+	return nil
 }
 
 func (e *Engine) SignAction(ctx context.Context, args sdkwallet.SignActionArgs, _ string) (*sdkwallet.SignActionResult, error) {
@@ -1347,6 +1399,7 @@ func (e *Engine) AbortAction(ctx context.Context, args sdkwallet.AbortActionArgs
 	if err := dbTx.Commit(); err != nil {
 		return nil, err
 	}
+	e.invalidatePoolLocked()
 	return &sdkwallet.AbortActionResult{Aborted: true}, nil
 }
 
@@ -1512,9 +1565,11 @@ func (e *Engine) InternalizeAction(ctx context.Context, args sdkwallet.Internali
 		txRowID, _ = res.LastInsertId()
 	}
 
+	var addedInternalized []memPoolCoin
+	needPoolInvalidate := false
 	for _, vo := range verifiedOuts {
 		tagsJSON, _ := json.Marshal(vo.tags)
-		if _, oErr := dbTx.ExecContext(ctx, `
+		oRes, oErr := dbTx.ExecContext(ctx, `
 			INSERT INTO wallet_outputs (
 				tx_row_id, txid, vout, satoshis, locking_script, basket, spendable,
 				utxo_status, key_kind, derivation_prefix, derivation_suffix, sender_identity_key,
@@ -1528,12 +1583,45 @@ func (e *Engine) InternalizeAction(ctx context.Context, args sdkwallet.Internali
 			txRowID, txid, vo.vout, vo.satoshis, vo.lockingScript, vo.basket,
 			utxoSt, vo.keyKind, vo.prefixB64, vo.suffixB64, vo.senderHex,
 			string(tagsJSON), vo.customInstructions, args.Description, height, unprovenDepth, now,
-		); oErr != nil {
+		)
+		if oErr != nil {
 			return nil, oErr
+		}
+		if IsSpendingBasket(vo.basket) && e.pool.loaded {
+			if _, existed := e.pool.byOutpoint[poolOutpointKey(txid, vo.vout)]; existed {
+				needPoolInvalidate = true
+			} else if outID, idErr := oRes.LastInsertId(); idErr == nil && outID > 0 {
+				addedInternalized = append(addedInternalized, memPoolCoin{
+					reservedUTXO: reservedUTXO{
+						ID:                outID,
+						TxID:              txid,
+						Vout:              vo.vout,
+						Satoshis:          vo.satoshis,
+						LockingScript:     append([]byte(nil), vo.lockingScript...),
+						Basket:            vo.basket,
+						KeyKind:           vo.keyKind,
+						DerivationPrefix:  vo.prefixB64,
+						DerivationSuffix:  vo.suffixB64,
+						SenderIdentityKey: vo.senderHex,
+						UnprovenDepth:     unprovenDepth,
+						UTXOStatus:        utxoSt,
+					},
+					blockHeight: height,
+				})
+			} else {
+				needPoolInvalidate = true
+			}
 		}
 	}
 	if err := dbTx.Commit(); err != nil {
 		return nil, err
+	}
+	if needPoolInvalidate {
+		e.invalidatePoolLocked()
+	} else {
+		for _, c := range addedInternalized {
+			e.putPoolCoinLocked(c)
+		}
 	}
 	e.txCache.Put(txid, tx)
 	return &sdkwallet.InternalizeActionResult{Accepted: true}, nil
@@ -1718,6 +1806,9 @@ func (e *Engine) RelinquishOutput(ctx context.Context, args sdkwallet.Relinquish
 		return nil, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		e.invalidatePoolLocked()
+	}
 	return &sdkwallet.RelinquishOutputResult{Relinquished: n > 0}, nil
 }
 

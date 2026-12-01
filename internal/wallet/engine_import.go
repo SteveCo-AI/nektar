@@ -167,6 +167,9 @@ func (e *Engine) importTxToFundingBasket(ctx context.Context, tx *transaction.Tr
 	if err := dbTx.Commit(); err != nil {
 		return nil, err
 	}
+	if added > 0 {
+		e.invalidatePoolLocked()
+	}
 	e.txCache.Put(txid, tx)
 	return &ImportResult{
 		TxID:    txid,

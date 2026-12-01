@@ -207,6 +207,7 @@ func (m *Monitor) AbortAbandoned(ctx context.Context) (int, error) {
 				m.engine.utxoMu.Unlock()
 				return aborted, fmt.Errorf("wallet: commit stale reservation cleanup: %w", cErr)
 			}
+			m.engine.invalidatePoolLocked()
 		}
 		m.engine.utxoMu.Unlock()
 	}

@@ -263,7 +263,11 @@ func (e *Engine) SeedCoinbaseOutputsBatch(ctx context.Context, items []SeedCoinb
 		}
 		e.txCache.Put(txid, &cp)
 	}
-	return dbTx.Commit()
+	if err := dbTx.Commit(); err != nil {
+		return err
+	}
+	e.invalidatePoolLocked()
+	return nil
 }
 
 func (e *Engine) importPoolOutput(ctx context.Context, o bwallet.Output, tx *transaction.Transaction) error {
@@ -315,6 +319,7 @@ func (e *Engine) importPoolOutput(ctx context.Context, o bwallet.Output, tx *tra
 	)
 	if err == nil {
 		e.txCache.Put(o.TxID, tx)
+		e.invalidatePoolLocked()
 	}
 	return err
 }
@@ -354,7 +359,11 @@ func (e *Engine) PruneUnrecognizedTxs(ctx context.Context, keep func(txid string
 		_, _ = dbTx.ExecContext(ctx, `DELETE FROM wallet_outputs WHERE tx_row_id = ?`, id)
 		_, _ = dbTx.ExecContext(ctx, `DELETE FROM wallet_txs WHERE id = ?`, id)
 	}
-	return dbTx.Commit()
+	if err := dbTx.Commit(); err != nil {
+		return err
+	}
+	e.invalidatePoolLocked()
+	return nil
 }
 
 // HandleReorg resets mined transactions and UTXOs at or above forkHeight (or matching orphanedHashes) back to unproven.
@@ -400,7 +409,11 @@ func (e *Engine) HandleReorg(ctx context.Context, forkHeight uint32, orphanedHas
 			return err
 		}
 	}
-	return dbTx.Commit()
+	if err := dbTx.Commit(); err != nil {
+		return err
+	}
+	e.invalidatePoolLocked()
+	return nil
 }
 
 type promoteTxRequest struct {
@@ -498,7 +511,11 @@ func (e *Engine) promoteTxStatusAtomic(ctx context.Context, req promoteTxRequest
 		return err
 	}
 
-	return dbTx.Commit()
+	if err := dbTx.Commit(); err != nil {
+		return err
+	}
+	e.invalidatePoolLocked()
+	return nil
 }
 
 // MarkSubmissionUnknown transitions a transaction whose broadcast outcome was ambiguous into submission_unknown,
@@ -525,7 +542,11 @@ func (e *Engine) MarkSubmissionUnknown(ctx context.Context, txid string) error {
 	_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_outputs SET spendable = 0, reserved_by_tx_id = 0, spent_by_tx_id = ? WHERE reserved_by_tx_id = ?`,
 		rowID, rowID)
 	_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_outputs SET spendable = 0 WHERE tx_row_id = ?`, rowID)
-	return dbTx.Commit()
+	if err := dbTx.Commit(); err != nil {
+		return err
+	}
+	e.invalidatePoolLocked()
+	return nil
 }
 
 // AbortNoSendByTxID aborts an unbroadcast nosend/unsigned transaction and releases its reserved inputs.
@@ -555,7 +576,11 @@ func (e *Engine) AbortNoSendByTxID(ctx context.Context, txid string) error {
 	_, _ = dbTx.ExecContext(ctx, `DELETE FROM wallet_outputs WHERE tx_row_id = ?`, rowID)
 	_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_txs SET status = ?, updated_at = ? WHERE id = ?`, StatusAborted, time.Now().Unix(), rowID)
 	e.txCache.Delete(txid)
-	return dbTx.Commit()
+	if err := dbTx.Commit(); err != nil {
+		return err
+	}
+	e.invalidatePoolLocked()
+	return nil
 }
 
 // SendNoSendTx broadcasts a previously prepared NoSend transaction through the single SpendGuard chokepoint.

@@ -984,16 +984,36 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 	ectx = bmodule.WithSubmission(ectx, rawBEEF)
 	ectx = bstack.WithParsedMarketTx(ectx, linked, txid)
 
+	var pcs [4]oemodule.Prechecker
+	pcSlice := pcs[:0]
 	n.mu.RLock()
 	for _, t := range cleanTopics {
 		if pc := n.prechecks[t]; pc != nil {
-			ectx = pc.Precheck(ectx)
+			pcSlice = append(pcSlice, pc)
 		}
 	}
 	n.mu.RUnlock()
+	for _, pc := range pcSlice {
+		ectx = pc.Precheck(ectx)
+	}
+
+	atomicBytes := rawBEEF
+	if !isAtomicBEEF(rawBEEF) {
+		atomicBytes, err = beef.AtomicBytes(txid)
+		if err != nil {
+			return nil, fmt.Errorf("%w: atomic BEEF: %w", ErrHubRefused, err)
+		}
+	}
 
 	n.holdGate.RLock()
 	defer n.holdGate.RUnlock()
+
+	if n.oeStore != nil {
+		if preCtx, pErr := n.oeStore.PrestageBlob(ectx, *txid, atomicBytes); pErr == nil {
+			ectx = preCtx
+		}
+	}
+
 	unlock := n.lockTopics(cleanTopics)
 	defer unlock()
 
@@ -1004,14 +1024,6 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 		if aErr == nil {
 			applied[t] = ok
 			oestore.RememberApplied(ectx, *txid, t, ok)
-		}
-	}
-
-	atomicBytes := rawBEEF
-	if !isAtomicBEEF(rawBEEF) {
-		atomicBytes, err = beef.AtomicBytes(txid)
-		if err != nil {
-			return nil, fmt.Errorf("%w: atomic BEEF: %w", ErrHubRefused, err)
 		}
 	}
 
@@ -1122,6 +1134,7 @@ func (n *Node) resolveTopicManager(topic string) (bmodule.TopicManager, bool) {
 	dyn.Outpoints = n.marketLS
 	if len(n.topics) < maxDynamicMarketTopics {
 		n.topics[topic] = dyn
+		n.prechecks[topic] = dyn
 		if n.oeEngine != nil {
 			n.oeEngine.RegisterTopicManager(topic, oemodule.TopicManager(dyn))
 		}

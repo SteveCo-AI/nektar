@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/lightwebinc/overlay-bridge/pkg/secpverify"
+
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/core"
@@ -92,6 +94,7 @@ var cliCommands = map[string]func([]string) error{
 }
 
 func main() {
+	secpverify.Install()
 	if len(os.Args) < 2 {
 		printUsage()
 		os.Exit(0)

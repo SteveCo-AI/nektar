@@ -399,11 +399,37 @@ func (b *Broker) markLookupOutpointSeen(hubURL, txid string, vout uint32, now in
 	b.mu.Unlock()
 }
 
+func (b *Broker) getLastPollSeq(hubURL, qKey string) int64 {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.lastPollSeq == nil {
+		return 0
+	}
+	return b.lastPollSeq[hubURL+"|"+qKey]
+}
+
+func (b *Broker) advanceLastPollSeq(hubURL, qKey string, seq int64) {
+	if seq <= 0 {
+		return
+	}
+	key := hubURL + "|" + qKey
+	b.mu.Lock()
+	if b.lastPollSeq == nil {
+		b.lastPollSeq = make(map[string]int64, 32)
+	}
+	if seq > b.lastPollSeq[key] {
+		b.lastPollSeq[key] = seq
+	}
+	b.mu.Unlock()
+}
+
 func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) bool {
 	queries := b.buildLiveLookupQueries()
 	reached := false
 	now := time.Now().Unix()
 	for _, q := range queries {
+		qKey := string(q.Kind) + "|" + q.Domain
+		q.AfterSeq = b.getLastPollSeq(hubURL, qKey)
 		qRaw, err := json.Marshal(map[string]any{
 			"service": bstack.LookupService,
 			"query":   q,
@@ -439,15 +465,25 @@ func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) bool {
 		if dErr != nil || len(ans.Result) == 0 {
 			continue
 		}
+		var maxSeq int64
+		hadRetryable := false
 		for _, ev := range ans.Result {
+			if ev.Seq > maxSeq {
+				maxSeq = ev.Seq
+			}
 			if b.hasSeenLookupOutpoint(hubURL, ev.TxID, ev.Vout) {
 				continue
 			}
 			b.pollWakes.Add(1)
 			retryable := b.handleMarketEvent(ctx, ev)
-			if !retryable {
+			if retryable {
+				hadRetryable = true
+			} else {
 				b.markLookupOutpointSeen(hubURL, ev.TxID, ev.Vout, now)
 			}
+		}
+		if !hadRetryable && maxSeq > 0 {
+			b.advanceLastPollSeq(hubURL, qKey, maxSeq)
 		}
 	}
 	return reached

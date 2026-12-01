@@ -624,6 +624,7 @@ type MarketQuery struct {
 	SubjectPub        string       `json:"subjectPub,omitempty"`
 	SinceMs           int64        `json:"sinceMs,omitempty"`
 	SinceSeq          int64        `json:"sinceSeq,omitempty"`
+	AfterSeq          int64        `json:"afterSeq,omitempty"`
 	Limit             int          `json:"limit,omitempty"`
 }
 
@@ -690,6 +691,9 @@ func (f *compiledMarketFilter) matchesIdentity(rec indexedRecord) bool {
 		return false
 	}
 	if q.SinceSeq > 0 && rec.seq <= q.SinceSeq {
+		return false
+	}
+	if q.AfterSeq > 0 && rec.seq <= q.AfterSeq {
 		return false
 	}
 	return true
@@ -768,11 +772,14 @@ func (s *MarketLookupService) collectMatchedLocked(f *compiledMarketFilter, need
 		}
 		for i := len(s.order) - 1; i >= s.orderHead; i-- {
 			k := s.order[i]
-			if _, ok := candidateSet[k]; !ok {
+			rec, ok := s.records[k]
+			if !ok {
 				continue
 			}
-			rec, ok := s.records[k]
-			if !ok || !f.matches(rec) {
+			if f.q.AfterSeq > 0 && rec.seq <= f.q.AfterSeq {
+				break
+			}
+			if _, inSet := candidateSet[k]; !inSet || !f.matches(rec) {
 				continue
 			}
 			matched = append(matched, rec)
@@ -785,7 +792,13 @@ func (s *MarketLookupService) collectMatchedLocked(f *compiledMarketFilter, need
 	if !needSort && len(s.order) > s.orderHead {
 		for i := len(s.order) - 1; i >= s.orderHead; i-- {
 			rec, ok := s.records[s.order[i]]
-			if !ok || !f.matches(rec) {
+			if !ok {
+				continue
+			}
+			if f.q.AfterSeq > 0 && rec.seq <= f.q.AfterSeq {
+				break
+			}
+			if !f.matches(rec) {
 				continue
 			}
 			matched = append(matched, rec)

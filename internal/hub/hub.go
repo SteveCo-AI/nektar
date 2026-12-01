@@ -40,6 +40,7 @@ import (
 	bstoremod "github.com/lightwebinc/bstore/module"
 	bwebmod "github.com/lightwebinc/bweb/module"
 	"github.com/lightwebinc/bweb/siterec"
+	"github.com/lightwebinc/overlay-bridge/pkg/secpverify"
 	oespv "github.com/lightwebinc/overlay-bridge/pkg/spv"
 	oemodule "github.com/lightwebinc/overlay-engine/pkg/module"
 	oestore "github.com/lightwebinc/overlay-engine/pkg/store"
@@ -190,6 +191,8 @@ type Node struct {
 
 type verifiedBeefKey struct{}
 
+var hubSecpVerifyOnce sync.Once
+
 // NewNode constructs and restores a pure LightBSV overlay host replica.
 func NewNode(cfg Config) (*Node, error) {
 	netName := strings.ToLower(strings.TrimSpace(cfg.Network))
@@ -202,6 +205,9 @@ func NewNode(cfg Config) (*Node, error) {
 	getenv := cfg.Getenv
 	if getenv == nil {
 		getenv = func(string) string { return "" }
+	}
+	if !strings.EqualFold(strings.TrimSpace(getenv("OVERLAY_SIG_VERIFIER")), "sdk") {
+		hubSecpVerifyOnce.Do(secpverify.Install)
 	}
 	dataDir, ephemeralDir, err := resolveNodeDataDir(cfg)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"os"
@@ -124,9 +125,20 @@ func (s *Service) resolveLanRelayPublishAddr(ctx context.Context, hosts []string
 
 // submitSinglePrimary emits at most ONE successful submission (trying secondary hosts only as failover
 // if the primary is unreachable, never fanning out O(N) writes on the plane).
+// Primary selection is deterministically topic-hashed so equal-replica hubs share shard-lane write load evenly.
 func (s *Service) submitSinglePrimary(ctx context.Context, eligibleHosts []string, beef []byte, topics []string) (int, error) {
+	if len(eligibleHosts) == 0 {
+		return 0, nil
+	}
+	start := 0
+	if len(eligibleHosts) > 1 && len(topics) > 0 {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(topics[0]))
+		start = int(h.Sum32() % uint32(len(eligibleHosts)))
+	}
 	var lastErr error
-	for _, hu := range eligibleHosts {
+	for i := range eligibleHosts {
+		hu := eligibleHosts[(start+i)%len(eligibleHosts)]
 		if err := s.SubmitBEEF(ctx, hu, beef, topics); err == nil {
 			return 1, nil
 		} else {

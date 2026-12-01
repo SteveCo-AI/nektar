@@ -479,10 +479,19 @@ func setupSustained1kCluster(t *testing.T, ctx context.Context, numSellers, numB
 	hubURLs := make([]string, 4)
 	hubTopicMap := make(map[string][]string, 4)
 	for i := range 4 {
+		hubDir := filepath.Join(t.TempDir(), fmt.Sprintf("hub-%d", i))
+		pebbleURL := "pebble://" + filepath.ToSlash(filepath.Join(hubDir, "pebble"))
+		blobsURL := "file://" + filepath.ToSlash(filepath.Join(hubDir, "blobs"))
+		hubEnv := map[string]string{
+			"OVERLAY_STORE_INDEX":       pebbleURL,
+			"OVERLAY_STORE_BLOBS":       blobsURL,
+			"OVERLAY_STORE_WAL_SYNC_MS": "100",
+		}
 		hNode, err := hub.NewNode(hub.Config{
 			Network:       "memory",
-			DBPath:        ":memory:",
+			DataDir:       hubDir,
 			DynamicTopics: dynTopics,
+			Getenv:        func(k string) string { return hubEnv[k] },
 		})
 		if err != nil {
 			if errors.Is(err, hub.ErrHubRequiresUnix) {

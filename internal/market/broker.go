@@ -102,6 +102,7 @@ type Broker struct {
 	sseWakes     atomic.Int64
 	pollWakes    atomic.Int64
 	bboxWakes    atomic.Int64
+	lastPollSeq  map[string]int64
 }
 
 // NewBroker constructs a live Broker attached to mem, engine, and disc, syncing persisted operator policies.

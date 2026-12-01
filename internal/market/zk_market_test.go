@@ -17,6 +17,9 @@ import (
 )
 
 func TestGear1BlindSaleMarketRoundTripAndAdversarial(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping heavy BN254 PLONK KZG FFT under -short (run separately without -race)")
+	}
 	ctx := context.Background()
 	sharedZK := zk.NewEngine(zk.EngineConfig{
 		DataDir: t.TempDir(),

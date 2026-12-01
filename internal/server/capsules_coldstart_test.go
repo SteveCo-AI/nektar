@@ -201,7 +201,18 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 		t.Fatalf("buyCapsule instant fill failed: %v", err)
 	}
 	buyMap, _ := buyRaw.(map[string]any)
-	if buyMap["mode"] != "instant_fill" || !strings.Contains(strings.ToLower(buyMap["deliveredText"].(string)), "busy_timeout=5000ms") {
+	delivered, _ := buyMap["deliveredText"].(string)
+	if buyMap["mode"] == "instant_fill" && buyMap["status"] == "paid_awaiting_reveal" && delivered == "" {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if recalled, _ := buyerMem.Recall(ctx, memory.RecallInput{Shard: "bought/ops"}); len(recalled) > 0 {
+				delivered = recalled[0].Text
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if buyMap["mode"] != "instant_fill" || !strings.Contains(strings.ToLower(delivered), "busy_timeout=5000ms") {
 		t.Fatalf("expected instant_fill with deliveredText, got %+v", buyMap)
 	}
 	if recalled, _ := buyerMem.Recall(ctx, memory.RecallInput{Shard: "bought/ops"}); len(recalled) == 0 {

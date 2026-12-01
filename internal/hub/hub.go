@@ -430,6 +430,11 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 	n.marketLS.SetStorageEvictor(func(eCtx context.Context, op transaction.Outpoint, topic string) {
 		if n.oeStore != nil {
 			_ = n.oeStore.DeleteOutput(eCtx, &op, topic)
+			if d, ok := any(n.oeStore).(interface {
+				DeleteAppliedTransaction(context.Context, *chainhash.Hash, string) error
+			}); ok {
+				_ = d.DeleteAppliedTransaction(eCtx, &op.Txid, topic)
+			}
 		}
 	})
 	n.mountModule(nmMounted.Module)
@@ -446,13 +451,22 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 		n.startModuleBackground(m)
 	}
 
+	modHdrURL := "http://127.0.0.1:8080"
+	switch strings.ToLower(strings.TrimSpace(cfg.Network)) {
+	case "main", "mainnet":
+		modHdrURL = "https://arcade-v2-us-1.bsvblockchain.tech"
+	case "testnet", "test":
+		modHdrURL = "https://arcade-testnet-us-1.bsvblockchain.tech"
+	}
+
 	// 3. bbox (tm_bbox_<office>, ls_bbox + BBOX_LISTEN termsroute).
 	if cfg.EnableBbox || strings.TrimSpace(getenv("BBOX_OFFICES")) != "" {
 		stDir := filepath.Join(stateBase, "bbox")
 		_ = os.MkdirAll(stDir, 0o700)
 		bCfg, bErr := bboxmod.ParseConfig(withModuleDefaults(getenv, map[string]string{
-			"BBOX_OFFICES":   defs.BboxOffice,
-			"BBOX_STATE_DIR": stDir,
+			"BBOX_OFFICES":     defs.BboxOffice,
+			"BBOX_STATE_DIR":   stDir,
+			"BBOX_HEADERS_URL": modHdrURL,
 		}))
 		if bErr != nil {
 			return fmt.Errorf("hub: bbox config: %w", bErr)
@@ -505,8 +519,9 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 		stDir := filepath.Join(stateBase, "borg")
 		_ = os.MkdirAll(stDir, 0o700)
 		oCfg, oErr := borgmod.ParseConfig(withModuleDefaults(getenv, map[string]string{
-			"BORG_HALLS":     defs.BorgHall,
-			"BORG_STATE_DIR": stDir,
+			"BORG_HALLS":       defs.BorgHall,
+			"BORG_STATE_DIR":   stDir,
+			"BORG_HEADERS_URL": modHdrURL,
 		}))
 		if oErr != nil {
 			return fmt.Errorf("hub: borg config: %w", oErr)
@@ -528,8 +543,9 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 		stDir := filepath.Join(stateBase, "bsecret")
 		_ = os.MkdirAll(stDir, 0o700)
 		sCfg, sErr := bsecretmod.ParseConfig(withModuleDefaults(getenv, map[string]string{
-			"BSECRET_CRYPTS":    defs.BsecretCrypt,
-			"BSECRET_STATE_DIR": stDir,
+			"BSECRET_CRYPTS":      defs.BsecretCrypt,
+			"BSECRET_STATE_DIR":   stDir,
+			"BSECRET_HEADERS_URL": modHdrURL,
 		}))
 		if sErr != nil {
 			return fmt.Errorf("hub: bsecret config: %w", sErr)
@@ -551,8 +567,9 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 		stDir := filepath.Join(stateBase, "bstore")
 		_ = os.MkdirAll(stDir, 0o700)
 		bsCfg, bsErr := bstoremod.ParseConfig(withModuleDefaults(getenv, map[string]string{
-			"BSTORE_BUCKETS":   defs.BstoreBucket,
-			"BSTORE_STATE_DIR": stDir,
+			"BSTORE_BUCKETS":     defs.BstoreBucket,
+			"BSTORE_STATE_DIR":   stDir,
+			"BSTORE_HEADERS_URL": modHdrURL,
 		}))
 		if bsErr != nil {
 			return fmt.Errorf("hub: bstore config: %w", bsErr)

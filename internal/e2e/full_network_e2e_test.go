@@ -101,15 +101,18 @@ func spawnAgent(t *testing.T, ctx context.Context, opts agentOpts) *testAgent {
 	var hubTS *httptest.Server
 	bboxOffice := bstack.NewBboxOffice("nektar")
 	if opts.isHub {
-		hubNode, err = hub.NewNode(hub.Config{
+		hCfg := hub.Config{
 			Network:      "memory",
 			DBPath:       opts.hubDBPath,
-			ChainTracker: opts.sharedChain,
 			EnableFinger: true,
 			EnableBbox:   true,
 			EnableBstore: true,
 			EnableFabric: true,
-		})
+		}
+		if opts.sharedChain != nil {
+			hCfg.ChainTracker = opts.sharedChain
+		}
+		hubNode, err = hub.NewNode(hCfg)
 		if err != nil {
 			if errors.Is(err, hub.ErrHubRequiresUnix) {
 				t.Skip(err)

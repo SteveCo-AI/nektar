@@ -87,12 +87,18 @@ func NewSharedMemoryChain() *SharedMemoryChain {
 }
 
 func (s *SharedMemoryChain) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, height uint32) (bool, error) {
+	if s == nil {
+		return true, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.chain.IsValidRootForHeight(ctx, root, height)
 }
 
 func (s *SharedMemoryChain) CurrentHeight(ctx context.Context) (uint32, error) {
+	if s == nil {
+		return 1, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.chain.CurrentHeight(ctx)

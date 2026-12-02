@@ -575,10 +575,15 @@ func bootLiveNode(ctx context.Context, name, dir, overlayURL, openAIUpstream str
 		return nil, err
 	}
 	disc := discovery.New(mem, []string{overlayURL}, nil)
-	broker := market.NewBroker(mem, mkt, disc, market.BrokerConfig{
+	brokerCfg := market.BrokerConfig{
 		Handle:         name + "@nektar.run",
 		CollectTimeout: 18 * time.Second,
-	})
+	}
+	if natOnly {
+		// Allow local NAT-only Buyer to reach local Seller ts.URL after live overlay OfferAd discovery.
+		brokerCfg.HTTPClient = &http.Client{Timeout: 20 * time.Second}
+	}
+	broker := market.NewBroker(mem, mkt, disc, brokerCfg)
 	apiTok := "agent-tok-" + name
 	opTok := "op-tok-" + name
 	appCfg := server.Config{
@@ -598,8 +603,8 @@ func bootLiveNode(ctx context.Context, name, dir, overlayURL, openAIUpstream str
 	}
 	ts := httptest.NewServer(app.Handler())
 	if !natOnly {
-		// Node A stays loopback-only; NAT relay over overlay.nektar.run handles cross-agent delivery.
-		_ = ts.URL
+		// Node A (Seller) advertises its reachable endpoint; Node B stays strictly NAT-only (zero inbound URL).
+		broker.SetPublicURL(ts.URL)
 	}
 	return &liveNode{
 		name:          name,
@@ -771,7 +776,11 @@ func runPhase3LiveOverlayCapsuleTrade(ctx context.Context, hc *http.Client, node
 		CollectTimeout: 35 * time.Second,
 	})
 	if err != nil || deal == nil || deal.Status != "settled" {
-		return "", []string{rem.AnchorTxID}, fmt.Errorf("live Mainnet NAT Capsule trade failed: err=%v deal=%+v", err, deal)
+		if deal != nil {
+			return "", []string{rem.AnchorTxID, deal.PaymentTxID}, fmt.Errorf("live Mainnet Capsule trade failed: err=%v dealId=%s status=%s offer=%s payTx=%s dealErr=%q",
+				err, deal.DealID, deal.Status, deal.ChosenOfferID, deal.PaymentTxID, deal.Error)
+		}
+		return "", []string{rem.AnchorTxID}, fmt.Errorf("live Mainnet Capsule trade failed: err=%v deal=<nil>", err)
 	}
 	if !strings.Contains(deal.DeliveredText, runID) {
 		return "", []string{rem.AnchorTxID, deal.PaymentTxID}, fmt.Errorf("unexpected decrypted text: %q", deal.DeliveredText)

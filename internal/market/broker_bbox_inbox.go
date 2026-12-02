@@ -2,9 +2,11 @@ package market
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"log"
 	"strings"
 	"time"
@@ -455,6 +457,17 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 	if decErr != nil {
 		log.Printf("market: OpenNativeBboxContent tx=%s box=%s: %v", it.Txid, normBox, decErr)
 		return nil
+	}
+
+	// Transparently decompress inline gzip-compressed bbox payloads (bounded to 4 MiB).
+	if len(plainRaw) >= 2 && plainRaw[0] == 0x1f && plainRaw[1] == 0x8b {
+		if zr, zErr := gzip.NewReader(bytes.NewReader(plainRaw)); zErr == nil {
+			decomp, rErr := io.ReadAll(io.LimitReader(zr, 4<<20))
+			_ = zr.Close()
+			if rErr == nil && len(decomp) > 0 {
+				plainRaw = decomp
+			}
+		}
 	}
 
 	// Transparently unwrap CHIRP-offloaded oversized bbox payloads (authenticated via BRC-169 + BRC-78!).

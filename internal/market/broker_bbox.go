@@ -2,6 +2,7 @@ package market
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	crand "crypto/rand"
 	"encoding/hex"
@@ -23,10 +24,29 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
+	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
-const bboxFundingTreeWidth = 16
+const (
+	bboxFundingTreeWidth  = 16
+	bboxCarrierTreesKVKey = "bbox_carrier_trees_v1"
+)
+
+func gzipBytesIfSmaller(raw []byte) []byte {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		return raw
+	}
+	if err := zw.Close(); err != nil {
+		return raw
+	}
+	if buf.Len() > 0 && buf.Len() < len(raw) {
+		return buf.Bytes()
+	}
+	return raw
+}
 
 func (b *Broker) signPurchaseRequest(req *PurchaseRequest) {
 	if req == nil || b.engine == nil || b.engine.signer == nil {
@@ -216,10 +236,15 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 		return err
 	}
 	toSeal := innerRaw
+	// Compress large envelopes first so typical BEEF purchase payloads fit inline within
+	// Lightweb's 16 KiB boxrec.MaxContent ceiling without needing external Hub CHIRP staging.
+	if len(toSeal) > 8<<10 {
+		toSeal = gzipBytesIfSmaller(toSeal)
+	}
 	// Keep plaintext comfortably under Lightweb's 16 KiB boxrec.MaxContent ceiling by staging
 	// oversized payloads locally in CHIRP / bstore (single primary Hub PUT when behind NAT; zero O(N) fanout).
 	if len(toSeal) > 10<<10 && b.mem != nil && b.mem.Objects() != nil {
-		if chirpURL, _, hashes, cErr := bstack.StoreChirpWithHashes(b.mem.Objects(), toSeal); cErr == nil && chirpURL != "" {
+		if chirpURL, _, hashes, cErr := bstack.StoreChirpWithHashes(b.mem.Objects(), innerRaw); cErr == nil && chirpURL != "" {
 			b.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
 			if b.PublicURL() == "" && b.disc != nil {
 				if uErr := b.disc.UploadChirpObjects(ctx, in.Hosts, b.mem.Objects(), hashes); uErr != nil {
@@ -269,6 +294,10 @@ func (b *Broker) ensureBboxPostage() *bstack.CarrierPostage {
 	if topic == "" {
 		topic = "tm_bbox_nektar_nektarbbox"
 	}
+	var db *store.DB
+	if b.mem != nil {
+		db = b.mem.DB()
+	}
 	b.bboxPostage = bstack.NewCarrierPostage(bstack.CarrierPostageConfig{
 		IdentityPubHex: b.PubHex(),
 		Params:         boxrec.Params(),
@@ -276,6 +305,27 @@ func (b *Broker) ensureBboxPostage() *bstack.CarrierPostage {
 		Width:          bboxFundingTreeWidth,
 		Ahead:          bboxFundingTreeWidth / 4,
 		Fund:           b.fundBboxCarrierTree,
+		VerifyRoot: func(ctx context.Context, root *chainhash.Hash, height uint32) bool {
+			if b.mem == nil || b.mem.Chain() == nil || b.mem.Chain().Tracker() == nil {
+				return true
+			}
+			ok, err := b.mem.Chain().Tracker().IsValidRootForHeight(ctx, root, height)
+			return err == nil && ok
+		},
+		LoadState: func() (bstack.PersistedCarrierTrees, bool) {
+			var st bstack.PersistedCarrierTrees
+			if db == nil {
+				return st, false
+			}
+			ok, err := db.GetJSON(bboxCarrierTreesKVKey, &st)
+			return st, err == nil && ok
+		},
+		SaveState: func(st bstack.PersistedCarrierTrees) error {
+			if db == nil {
+				return nil
+			}
+			return db.SetJSON(bboxCarrierTreesKVKey, st)
+		},
 	})
 	return b.bboxPostage
 }
@@ -420,7 +470,7 @@ func (b *Broker) deliverPurchaseViaBbox(ctx context.Context, chosen bstack.Offer
 		pReq.PaymentBEEFHex = hex.EncodeToString(pReq.PaymentBEEFRaw)
 	}
 	bodyRaw, _ := json.Marshal(pReq)
-	if err := b.sendBboxCarrierMessage(ctx, bboxSendInput{
+	bboxErr := b.sendBboxCarrierMessage(ctx, bboxSendInput{
 		Hosts:        hosts,
 		Office:       normOffice,
 		RecipientPub: chosen.Pub,
@@ -428,14 +478,15 @@ func (b *Broker) deliverPurchaseViaBbox(ctx context.Context, chosen bstack.Offer
 		Kind:         "purchase_beef",
 		NowTS:        nowTS,
 		BodyRaw:      bodyRaw,
-	}); err == nil {
+	})
+	if bboxErr == nil {
 		b.WakeBbox()
 		return nil, nil
 	}
 	if directErr != nil {
-		return nil, directErr
+		return nil, fmt.Errorf("direct HTTP (%w) and native tm_bbox carrier (%w) both failed", directErr, bboxErr)
 	}
-	return nil, errors.New("failed to deliver purchase via direct HTTP or native tm_bbox carrier")
+	return nil, fmt.Errorf("failed to deliver purchase via native tm_bbox carrier: %w", bboxErr)
 }
 
 func (b *Broker) sendDirectPurchase(ctx context.Context, sellerURL string, req PurchaseRequest) (*PurchaseResponse, error) {

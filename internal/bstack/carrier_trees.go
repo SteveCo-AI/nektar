@@ -195,14 +195,32 @@ func NewCarrierPostage(cfg CarrierPostageConfig) *CarrierPostage {
 
 	if cfg.LoadState != nil {
 		if loaded, ok := cfg.LoadState(); ok {
-			p.state.cur = loaded.Current
+			if treeMeetsMinSats(loaded.Current, sats) {
+				p.state.cur = loaded.Current
+			}
 			p.state.history = loaded.History
 			for _, h := range loaded.Held {
-				_ = p.trees.Hold(h)
+				if treeMeetsMinSats(&h, sats) {
+					_ = p.trees.Hold(h)
+				}
 			}
 		}
 	}
 	return p
+}
+
+func treeMeetsMinSats(t *funding.Tree, minSats uint64) bool {
+	if t == nil {
+		return false
+	}
+	if minSats <= 1 {
+		return true
+	}
+	tx, err := funding.Rebuild(t.RawHex, t.BumpHex, t.BeefHex)
+	if err != nil || tx == nil || len(tx.Outputs) == 0 || tx.Outputs[0] == nil {
+		return false
+	}
+	return tx.Outputs[0].Satoshis >= minSats
 }
 
 func (p *CarrierPostage) loadTreeTxLocked(txid string) (*transaction.Transaction, error) {

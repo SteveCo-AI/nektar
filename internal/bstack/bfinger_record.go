@@ -46,7 +46,8 @@ const (
 	bfingerMaxTransitionBody = 16 << 10
 	bfingerMaxStoreBody      = 64 << 10
 	bfingerMaxRecordBytes    = bfingerMaxStoreBody + 4096
-	DefaultBfingerFundSats   = uint64(1) // Paper 009 & bfinger@v0.9.2 canonical 1-sat funding tree outputs
+	DefaultBfingerFundSats   = uint64(100) // Covers ~40-60 sat miner fee for mined bf\x01 state tokens (100 sat/KB policy)
+	DefaultBfingerTreeWidth  = 4           // 4 × 100 = 400 sats total tree lockup (10x cheaper than legacy 16 × 250 = 4,000 sats)
 )
 
 var (
@@ -570,7 +571,7 @@ func NewBfingerProducer(cfg BfingerProducerConfig) (*BfingerProducer, error) {
 		IdentityPubHex: cfg.IdentityPubHex,
 		Params:         BfingerCarrierParams,
 		Topic:          BfingerTopic,
-		Width:          16,
+		Width:          DefaultBfingerTreeWidth,
 		OutputSats:     DefaultBfingerFundSats,
 		Fund:           cfg.FundTree,
 		VerifyRoot:     cfg.VerifyRoot,

@@ -3,6 +3,7 @@ package chain
 import (
 	"bytes"
 	"encoding/binary"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -163,6 +164,8 @@ func (t *WitnessedTracker) persistDeepHeadersIfNeeded(stored []cachedHeader) {
 	}
 	go func() {
 		defer t.diskFlushing.Store(false)
-		_ = t.PersistDeepHeaders()
+		if pErr := t.PersistDeepHeaders(); pErr != nil {
+			log.Printf("chain: persist deep header cache: %v", pErr)
+		}
 	}()
 }

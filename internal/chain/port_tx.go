@@ -349,16 +349,56 @@ func (p *Port) RelayExternalTx(ctx context.Context, tx *transaction.Transaction)
 	if p.broadcaster == nil {
 		return fmt.Errorf("%w: no live broadcaster configured to broadcast zero-conf buyer payment", nwallet.ErrBroadcastUnknown)
 	}
-	for _, anc := range purse.Unmined(tx) {
-		if anc == nil {
-			continue
+	needAnc := p.collectUnbroadcastAncestors(ctx, tx)
+	if len(needAnc) == 0 {
+		if err := p.broadcaster.Broadcast(ctx, tx); err != nil && !nwallet.IsAlreadyKnownBroadcastError(err) {
+			return err
 		}
+		return nil
+	}
+	if b, ok := p.broadcaster.(*BSVBroadcaster); ok && b != nil {
+		return relayBatchExternalTx(ctx, b, needAnc, tx)
+	}
+	for _, anc := range needAnc {
 		if err := p.broadcaster.Broadcast(ctx, anc); err != nil && !nwallet.IsAlreadyKnownBroadcastError(err) {
 			return fmt.Errorf("chain: broadcast unmined payment ancestor %s: %w", anc.TxID().String(), err)
 		}
 	}
 	if err := p.broadcaster.Broadcast(ctx, tx); err != nil && !nwallet.IsAlreadyKnownBroadcastError(err) {
 		return err
+	}
+	return nil
+}
+
+func (p *Port) collectUnbroadcastAncestors(ctx context.Context, tx *transaction.Transaction) []*transaction.Transaction {
+	var needAnc []*transaction.Transaction
+	for _, anc := range purse.Unmined(tx) {
+		if anc == nil {
+			continue
+		}
+		if p.engine != nil {
+			if st, ok := p.engine.TxStatus(ctx, anc.TxID().String()); ok && (st == "unproven" || st == "completed") {
+				continue
+			}
+		}
+		needAnc = append(needAnc, anc)
+	}
+	return needAnc
+}
+
+func relayBatchExternalTx(ctx context.Context, b *BSVBroadcaster, ancs []*transaction.Transaction, tx *transaction.Transaction) error {
+	batch := make([]*transaction.Transaction, 0, len(ancs)+1)
+	batch = append(batch, ancs...)
+	batch = append(batch, tx)
+	errs := b.BroadcastBatch(ctx, batch)
+	for i, bErr := range errs {
+		if bErr == nil || nwallet.IsAlreadyKnownBroadcastError(bErr) {
+			continue
+		}
+		if i < len(batch)-1 {
+			return fmt.Errorf("chain: broadcast unmined payment ancestor %s: %w", batch[i].TxID().String(), bErr)
+		}
+		return bErr
 	}
 	return nil
 }

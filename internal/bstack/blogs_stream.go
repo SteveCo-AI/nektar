@@ -45,8 +45,8 @@ const (
 	blogsMaxIntervalBatches  = 1 << 16
 	BlogsEncodingLines       = uint64(1)
 	BlogsProfileFull         = uint64(1)
-	DefaultBlogsFundingSats  = uint64(1) // Paper 009/016 & blogs@v0.7.2 canonical 1-sat funding tree outputs
-	DefaultBlogsTreeWidth    = 16        // Paper 009 M=16 default funding tree width (avoids 64k-sat lockup)
+	DefaultBlogsFundingSats  = uint64(200) // Covers miner fee for mined bla\x01 interval anchors (100 sat/KB policy)
+	DefaultBlogsTreeWidth    = 4           // 4 × 200 = 800 sats total tree lockup (80x cheaper than legacy 256 × 250 = 64,000 sats)
 )
 
 var (

@@ -487,12 +487,24 @@ func (b *Broker) callHostedSkillHTTP402(
 	}
 
 	// 4. Retry POST /v1/boxes/invoke with X-BSV-Payment header.
-	parsed, err := postHostedSkillWithPayment(ctx, hc, invokeURL, reqBody, payHdrJSON)
+	parsed, statusCode, err := postHostedSkillWithPayment(ctx, hc, invokeURL, reqBody, payHdrJSON)
 	if err != nil {
-		_ = b.mem.Chain().AbortNoSend(ctx, sendRes.TxID)
+		// Only release inputs on definite pre-broadcast 4xx refusals; on 5xx/transport uncertainty,
+		// mark submission_unknown so Monitor.UnFail reconciles without risking a double-spend.
+		if statusCode >= 400 && statusCode < 500 {
+			if aErr := b.mem.Chain().AbortNoSend(ctx, sendRes.TxID); aErr != nil {
+				log.Printf("market: abort nosend hosted box payment tx=%s: %v", sendRes.TxID, aErr)
+			}
+		} else if eng := b.mem.Chain().Engine(); eng != nil {
+			if uErr := eng.MarkSubmissionUnknown(ctx, sendRes.TxID); uErr != nil {
+				log.Printf("market: mark uncertain hosted box payment tx=%s: %v", sendRes.TxID, uErr)
+			}
+		}
 		return nil, err
 	}
-	_ = b.mem.Chain().MarkNoSendSubmitted(ctx, sendRes.TxID)
+	if mErr := b.mem.Chain().MarkNoSendSubmitted(ctx, sendRes.TxID); mErr != nil {
+		log.Printf("market: mark nosend hosted box payment submitted tx=%s: %v", sendRes.TxID, mErr)
+	}
 
 	// 5. Offline-verify the Seller's signed nektarx1.* Receipt v2 against our input, output, WASM hash & payment tx!
 	verRec, err := verifyHostedInvokeReceipt(man, commitHash, req.Input, sendRes.TxID, priceSats, parsed)
@@ -636,27 +648,27 @@ func postHostedSkillWithPayment(
 	invokeURL string,
 	reqBody []byte,
 	payHdrJSON string,
-) (*hostedSkillInvokeResp, error) {
+) (*hostedSkillInvokeResp, int, error) {
 	paidReq, err := http.NewRequestWithContext(ctx, http.MethodPost, invokeURL, bytes.NewReader(reqBody))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	paidReq.Header.Set("Content-Type", "application/json")
 	paidReq.Header.Set("X-BSV-Payment", payHdrJSON)
 	paidResp, err := hc.Do(paidReq)
 	if err != nil {
-		return nil, fmt.Errorf("market: paid POST /v1/skills/invoke: %w", err)
+		return nil, 0, fmt.Errorf("market: paid POST /v1/skills/invoke: %w", err)
 	}
 	defer paidResp.Body.Close()
 	rawResp, _ := io.ReadAll(io.LimitReader(paidResp.Body, 2<<20))
 	if paidResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("market: paid /v1/skills/invoke HTTP %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp)))
+		return nil, paidResp.StatusCode, fmt.Errorf("market: paid /v1/skills/invoke HTTP %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp)))
 	}
 	var parsed hostedSkillInvokeResp
 	if err := json.Unmarshal(rawResp, &parsed); err != nil || !parsed.OK {
-		return nil, fmt.Errorf("market: decode /v1/skills/invoke response: %w", err)
+		return nil, paidResp.StatusCode, fmt.Errorf("market: decode /v1/skills/invoke response: %w", err)
 	}
-	return &parsed, nil
+	return &parsed, paidResp.StatusCode, nil
 }
 
 func verifyHostedInvokeReceipt(

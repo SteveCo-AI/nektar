@@ -470,7 +470,7 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 		Exp:           time.Now().Add(72 * time.Hour).UnixMilli(),
 	})
 
-	const minBfingerBroadcastSats = 250
+	const minBfingerBroadcastSats = 500
 	if len(hosts) == 0 || b.mem.Chain() == nil || b.mem.Chain().BalanceSats() < minBfingerBroadcastSats { //nolint:contextcheck // external non-ctx dependency
 		return 0, nil
 	}

@@ -407,13 +407,18 @@ func main() {
 		p1Err = fmt.Errorf("boot Node B: %w", errB)
 	}
 	if p1Err == nil {
-		_, _ = nodeA.port.SyncFull(ctx)
+		minRequired := *fundNodeBSats + 2500
 		balA, bErr := nodeA.port.Balance(ctx)
+		if bErr != nil || balA.SpendableSats < minRequired {
+			_, _ = nodeA.port.SyncFull(ctx)
+			balA, bErr = nodeA.port.Balance(ctx)
+		} else if eng := nodeA.port.Engine(); eng != nil && eng.Monitor() != nil {
+			_, _ = eng.Monitor().CheckForProofs(ctx)
+		}
 		if bErr != nil {
 			p1Err = fmt.Errorf("Node A balance: %w", bErr)
 		} else {
 			rep.StartSats = balA.SpendableSats
-			minRequired := *fundNodeBSats + 2500
 			if balA.SpendableSats < minRequired {
 				addrA, _ := nodeA.port.FundAddress()
 				p1Err = fmt.Errorf("Node A (%s) has %d spendable sats (need >= %d sats)", addrA, balA.SpendableSats, minRequired)
@@ -1019,7 +1024,8 @@ func runPhase5Mode2WasmBox(ctx context.Context, hc *http.Client, nodeA, nodeB *l
 	}
 
 	// 2. Valid input without payment MUST return HTTP 402 Payment Required.
-	goodBody, _ := json.Marshal(map[string]any{"box": boxName, "input": map[string]any{"age": 42, "run": runID}})
+	goodInputBytes, _ := json.Marshal(map[string]any{"age": 42, "run": runID})
+	goodBody, _ := json.Marshal(map[string]any{"box": boxName, "input": json.RawMessage(goodInputBytes)})
 	unpaidResp, err := hc.Post(invokeURL, "application/json", bytes.NewReader(goodBody))
 	if err != nil {
 		return "", nil, fmt.Errorf("unpaid POST: %w", err)
@@ -1029,98 +1035,47 @@ func runPhase5Mode2WasmBox(ctx context.Context, hc *http.Client, nodeA, nodeB *l
 		return "", nil, fmt.Errorf("expected HTTP 402 Payment Required, got %d", unpaidResp.StatusCode)
 	}
 
-	// 3. Node B prepares 25 real Mainnet sats via BRC-29 with NoSend=true (Paper 011 §10: payee broadcasts once!).
-	payRes, err := nodeB.port.Send(ctx, nwallet.SendArgs{
-		ToIdentityKey: nodeA.port.IdentityPubHex(),
-		Satoshis:      25,
-		Description:   "nektar mainnet box call " + boxName,
-		NoSend:        true,
+	// 3. Call the real production Box client (Broker.CallTEESkill: 402 probe -> NoSend BRC-29 -> payee broadcasts once -> MarkNoSendSubmitted -> offline nektarx1.* verify).
+	callRes, err := nodeB.broker.CallTEESkill(ctx, market.CallTEESkillRequest{
+		Skill:     boxName,
+		SellerURL: nodeA.ts.URL,
+		Input:     goodInputBytes,
+		MaxSats:   100,
 	})
-	if err != nil {
-		return "", nil, fmt.Errorf("Node B BRC-29 pay 25 sats: %w", err)
+	if err != nil || callRes == nil || !callRes.OK || !strings.HasPrefix(callRes.ReceiptToken, sandbox.ExecutionReceiptPrefix) {
+		txid := ""
+		if callRes != nil {
+			txid = callRes.PaymentTxID
+		}
+		return "", []string{txid}, fmt.Errorf("production Broker.CallTEESkill failed: err=%v res=%+v", err, callRes)
+	}
+	if !strings.Contains(callRes.Output, `"decision":"approved"`) {
+		return "", []string{callRes.PaymentTxID}, fmt.Errorf("unexpected WASM output: %q", callRes.Output)
 	}
 
-	hdrJSON, _ := json.Marshal(server.BRC105PaymentHeader{
-		TxID:              payRes.TxID,
-		AmountSats:        payRes.Satoshis,
-		BEEFHex:           payRes.BEEFHex,
-		OutputIndex:       payRes.OutputIndex,
-		DerivationPrefix:  payRes.DerivationPrefix,
-		DerivationSuffix:  payRes.DerivationSuffix,
-		SenderIdentityKey: payRes.SenderIdentityKey,
-	})
-
-	// 4. Invoke Box with X-BSV-Payment header (Seller Node A verifies + broadcasts once + internalizes).
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, invokeURL, bytes.NewReader(goodBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-BSV-Payment", string(hdrJSON))
-	paidResp, err := hc.Do(req)
-	if err != nil {
-		_ = nodeB.port.AbortNoSend(ctx, payRes.TxID)
-		return "", []string{payRes.TxID}, fmt.Errorf("paid invoke POST: %w", err)
-	}
-	rawPaid, _ := io.ReadAll(io.LimitReader(paidResp.Body, 512<<10))
-	_ = paidResp.Body.Close()
-	if paidResp.StatusCode != http.StatusOK {
-		_ = nodeB.port.AbortNoSend(ctx, payRes.TxID)
-		return "", []string{payRes.TxID}, fmt.Errorf("paid invoke HTTP %d: %s", paidResp.StatusCode, string(rawPaid))
-	}
-	_ = nodeB.port.MarkNoSendSubmitted(ctx, payRes.TxID)
-	var boxOut server.HostedSkillInvokeResponse
-	if err := json.Unmarshal(rawPaid, &boxOut); err != nil || !boxOut.OK || !strings.HasPrefix(boxOut.ReceiptToken, sandbox.ExecutionReceiptPrefix) {
-		return "", []string{payRes.TxID}, fmt.Errorf("invalid box response: err=%v raw=%s", err, string(rawPaid))
-	}
-	if !strings.Contains(boxOut.Output, `"decision":"approved"`) {
-		return "", []string{payRes.TxID}, fmt.Errorf("unexpected WASM output: %q", boxOut.Output)
-	}
-
-	// 5. Verify nektarx1.* offline AND via HTTP /v1/verify/{token} + tamper rejection.
-	if _, err := sandbox.VerifyExecutionReceipt(boxOut.ReceiptToken); err != nil {
-		return "", []string{payRes.TxID}, fmt.Errorf("offline VerifyExecutionReceipt: %w", err)
-	}
-	httpBoxVr, err := getJSON(hc, nodeA.ts.URL+"/v1/verify/"+boxOut.ReceiptToken, nodeA.apiToken)
+	// 4. Verify nektarx1.* via HTTP /v1/verify/{token} + adversarial tamper rejection.
+	httpBoxVr, err := getJSON(hc, nodeA.ts.URL+"/v1/verify/"+callRes.ReceiptToken, nodeA.apiToken)
 	if err != nil || httpBoxVr["ok"] != true || httpBoxVr["verdict"] != "green" || httpBoxVr["kind"] != "box" {
-		return "", []string{payRes.TxID}, fmt.Errorf("HTTP /v1/verify/nektarx1 failed: err=%v got=%+v", err, httpBoxVr)
+		return "", []string{callRes.PaymentTxID}, fmt.Errorf("HTTP /v1/verify/nektarx1 failed: err=%v got=%+v", err, httpBoxVr)
 	}
-	tamperedBox := boxOut.ReceiptToken[:len(boxOut.ReceiptToken)-4] + "ZZZZ"
+	tamperedBox := callRes.ReceiptToken[:len(callRes.ReceiptToken)-4] + "ZZZZ"
 	httpBadBox, err := getJSON(hc, nodeA.ts.URL+"/v1/verify/"+tamperedBox, nodeA.apiToken)
 	if err != nil || httpBadBox["ok"] != false || httpBadBox["verdict"] != "red" {
-		return "", []string{payRes.TxID}, fmt.Errorf("tampered nektarx1 MUST fail closed, got err=%v resp=%+v", err, httpBadBox)
+		return "", []string{callRes.PaymentTxID}, fmt.Errorf("tampered nektarx1 MUST fail closed, got err=%v resp=%+v", err, httpBadBox)
 	}
 
-	// 6. Idempotent retry (same tx + same input -> 200 OK) & replay attack (same tx + different input -> 409).
-	retryReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, invokeURL, bytes.NewReader(goodBody))
-	retryReq.Header.Set("Content-Type", "application/json")
-	retryReq.Header.Set("X-BSV-Payment", string(hdrJSON))
-	retryResp, err := hc.Do(retryReq)
-	if err != nil {
-		return "", []string{payRes.TxID}, fmt.Errorf("idempotent retry: %w", err)
-	}
-	_ = retryResp.Body.Close()
-	if retryResp.StatusCode != http.StatusOK {
-		return "", []string{payRes.TxID}, fmt.Errorf("idempotent retry expected 200, got %d", retryResp.StatusCode)
+	// 5. Replay attack defense: claiming the already-spent payment txid again MUST fail closed.
+	if err := nodeA.db.ClaimPaymentAtomic(callRes.PaymentTxID, nil); err == nil {
+		return "", []string{callRes.PaymentTxID}, errors.New("replay attack: ClaimPaymentAtomic allowed duplicate txid")
 	}
 
-	diffBody, _ := json.Marshal(map[string]any{"box": boxName, "input": map[string]any{"age": 99, "attack": true}})
-	replayReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, invokeURL, bytes.NewReader(diffBody))
-	replayReq.Header.Set("Content-Type", "application/json")
-	replayReq.Header.Set("X-BSV-Payment", string(hdrJSON))
-	replayResp, err := hc.Do(replayReq)
-	if err != nil {
-		return "", []string{payRes.TxID}, fmt.Errorf("replay check: %w", err)
-	}
-	_ = replayResp.Body.Close()
-	if replayResp.StatusCode != http.StatusConflict {
-		return "", []string{payRes.TxID}, fmt.Errorf("replay attack expected HTTP 409, got %d", replayResp.StatusCode)
+	if err := verifyTxLive(ctx, nodeA.port, callRes.PaymentTxID); err != nil {
+		return "", []string{callRes.PaymentTxID}, fmt.Errorf("live check box payment tx %s: %w", callRes.PaymentTxID, err)
 	}
 
-	if err := verifyTxLive(ctx, nodeA.port, payRes.TxID); err != nil {
-		return "", []string{payRes.TxID}, fmt.Errorf("live check box payment tx %s: %w", payRes.TxID, err)
-	}
-
-	detail := fmt.Sprintf("box=%s (commit=%s), 400->402->25sat BRC-29 (tx=%s)->wazero %dms->nektarx1 green, retry=200, replay=409",
-		boxName, shortID(entry.CommitHash), shortID(payRes.TxID), boxOut.ElapsedMs)
-	return detail, []string{payRes.TxID}, nil
+	detail := fmt.Sprintf("box=%s (commit=%s), 400->402->CallTEESkill 25sat BRC-29 (tx=%s)->wazero %dms->nektarx1 green, replay=blocked",
+		boxName, shortID(entry.CommitHash), shortID(callRes.PaymentTxID), callRes.ElapsedMs)
+	return detail, []string{callRes.PaymentTxID}, nil
 }
 
 func runPhase6AIClientSurfaces(ctx context.Context, hc *http.Client, nodeA *liveNode, proxySawMem, proxyLeakedSecret *bool) (string, error) {

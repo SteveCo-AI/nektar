@@ -11,7 +11,6 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
-	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
@@ -91,15 +90,6 @@ func (s *Service) AuditStream() (*bstack.BlogsStreamProducer, error) {
 				h = mp.BlockHeight
 			}
 			return tx, mp, h, nil
-		},
-		FundAndSettleAnchor: func(
-			ctx context.Context,
-			prevTx *transaction.Transaction,
-			prevVout uint32,
-			anchorLock *script.Script,
-			unlocker transaction.UnlockingScriptTemplate,
-		) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
-			return s.fundAndSettleBlogsAnchor(ctx, prevTx, prevVout, anchorLock, unlocker)
 		},
 		SettleAnchor: func(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error) {
 			var inSats uint64
@@ -268,64 +258,4 @@ func (s *Service) CommitSystemAuditRecord(
 		}
 	}
 	return &stored, batch, nil
-}
-
-func (s *Service) fundAndSettleBlogsAnchor(
-	ctx context.Context,
-	prevTx *transaction.Transaction,
-	prevVout uint32,
-	anchorLock *script.Script,
-	unlocker transaction.UnlockingScriptTemplate,
-) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
-	anchOut := []*transaction.TransactionOutput{{Satoshis: 1, LockingScript: anchorLock}}
-	tx, err := s.broadcastBlogsAnchorTx(ctx, prevTx, prevVout, anchOut, unlocker)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	if tx.MerklePath == nil {
-		return tx, nil, 0, errors.New("memory: blogs interval anchor awaits mined MerklePath")
-	}
-	return tx, tx.MerklePath, tx.MerklePath.BlockHeight, nil
-}
-
-func (s *Service) broadcastBlogsAnchorTx(
-	ctx context.Context,
-	prevTx *transaction.Transaction,
-	prevVout uint32,
-	anchOut []*transaction.TransactionOutput,
-	unlocker transaction.UnlockingScriptTemplate,
-) (*transaction.Transaction, error) {
-	if prevTx == nil {
-		tx, _, feeSats, spendSats, bErr := s.port.BuildFundedTxWithBasket(ctx, anchOut, "nektar blogs interval anchor", []string{"blogs", "audit"}, nil)
-		if bErr != nil {
-			return nil, bErr
-		}
-		if _, brErr := s.port.Broadcast(ctx, tx, feeSats, spendSats); brErr != nil {
-			return nil, brErr
-		}
-		return tx, nil
-	}
-	prevBEEF, _ := prevTx.AtomicBEEF(false)
-	cRes, cErr := s.port.BuildCovenantSpendTx(ctx, chain.CovenantSpendRequest{
-		InputTx:               prevTx,
-		InputBEEF:             prevBEEF,
-		InputVout:             prevVout,
-		Outputs:               anchOut,
-		UnlockingScriptLength: 108,
-		FuelFromWallet:        true,
-		Description:           "nektar blogs interval anchor update",
-		Labels:                []string{"blogs", "audit"},
-		BuildUnlock: func(t *transaction.Transaction, _ []byte, _ uint64) (*script.Script, error) {
-			return unlocker.Sign(t, 0)
-		},
-	})
-	if cErr != nil {
-		return nil, cErr
-	}
-	if !cRes.AlreadyBroadcast {
-		if _, brErr := s.port.Broadcast(ctx, cRes.Tx, cRes.FeeSats, cRes.SpendSats); brErr != nil {
-			return nil, brErr
-		}
-	}
-	return cRes.Tx, nil
 }

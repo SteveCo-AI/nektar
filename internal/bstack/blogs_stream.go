@@ -45,8 +45,11 @@ const (
 	blogsMaxIntervalBatches  = 1 << 16
 	BlogsEncodingLines       = uint64(1)
 	BlogsProfileFull         = uint64(1)
-	DefaultBlogsFundingSats  = uint64(1) // Paper 009/016 & blogs@v0.7.2: 1-sat unmineable carrier slots
-	DefaultBlogsTreeWidth    = 8         // 8 × 1 = 8 sats total tree lockup (bla\x01 anchors funded by wallet with change)
+	// LightBSV blogs@v0.7.1 logrec.Admit Rule 7 requires interval anchor tokens (bla\x01)
+	// to spend a producer bl\x02 funding slot. 4 × 50 = 200 sats total (4x cheaper than 800 sats)
+	// satisfies Rule 7 and covers anchor fees cleanly.
+	DefaultBlogsFundingSats  = uint64(50)
+	DefaultBlogsTreeWidth    = 4
 )
 
 var (

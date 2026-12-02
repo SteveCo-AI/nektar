@@ -475,9 +475,9 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 		Exp:           time.Now().Add(72 * time.Hour).UnixMilli(),
 	})
 
-	// Paper 009/013: only discoverable nodes (reachable PublicURL, active SellListings, or Hub)
-	// need an on-chain bfinger directory profile transition; pure NAT-only buyers skip on-chain bfinger.
-	if pubURL == "" && len(sellDoms) == 0 && !isHub {
+	// Paper 009/013: skip on-chain bfinger directory transitions for anonymous NAT-only buyers
+	// with no handle, PublicURL, active SellListings, or Hub role.
+	if handle == "" && pubURL == "" && len(sellDoms) == 0 && !isHub {
 		return 0, nil
 	}
 	const minBfingerBroadcastSats = 100

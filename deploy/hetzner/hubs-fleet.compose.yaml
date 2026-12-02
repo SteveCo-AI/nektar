@@ -5,6 +5,12 @@ x-hub-common: &hub-common
   image: ghcr.io/kryptokrates/nektar:${NEKTAR_IMAGE_TAG:-edge}${NEKTAR_IMAGE_DIGEST:+@${NEKTAR_IMAGE_DIGEST}}
   restart: unless-stopped
   command: ['hub', 'run', '-listen', ':18421']
+  healthcheck:
+    test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:18421/healthz || exit 1']
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 10s
   mem_limit: 512m
   environment: &hub-env
     NEKTAR_NETWORK: testnet

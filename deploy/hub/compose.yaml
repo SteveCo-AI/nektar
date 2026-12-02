@@ -11,6 +11,12 @@ services:
     image: ghcr.io/kryptokrates/nektar:${NEKTAR_IMAGE_TAG:-v0.1.1}${NEKTAR_IMAGE_DIGEST:+@${NEKTAR_IMAGE_DIGEST}}
     restart: unless-stopped
     command: ['hub', 'run', '-listen', ':18421']
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:18421/healthz || exit 1']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     ports:
       - '${NEKTAR_HTTP_BIND:-127.0.0.1}:${NEKTAR_HTTP_PORT:-18421}:18421'
     environment:

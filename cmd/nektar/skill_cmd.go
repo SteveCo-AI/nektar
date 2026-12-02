@@ -45,7 +45,8 @@ func cmdSkillPublish(args []string) error {
 	name := fs.String("name", "", "box name (defaults to decision-box with --demo)")
 	version := fs.String("version", "1.0.0", "box version")
 	desc := fs.String("desc", "", "box description")
-	shard := fs.String("shard", "skills", "target Memory Repo shard")
+	memFlag := fs.String("memory", "", "target Memory name (default: skills)")
+	shard := fs.String("shard", "", "legacy alias for --memory")
 	price := fs.Uint64("price", 10, "Pay-Per-Call price in satoshis")
 	zeroConfMax := fs.Uint64("zero-conf-max", 0, "optional 0-conf ceiling in sats before mined confirmation")
 	textMode := fs.Bool("text", false, "use printable UTF-8 text schema instead of strict JSON object default")
@@ -93,9 +94,12 @@ func cmdSkillPublish(args []string) error {
 		return fmt.Errorf("--output-schema: %w", err)
 	}
 
+	targetMem := resolveMemoryFlag(*memFlag, *shard, "skills")
+
 	if info, ok := detectDaemon(*dataDirFlag, *netFlag); ok {
 		out, err := callLiveTool(info, "publishBox", server.PublishSkillToolInput{
-			Shard:                  *shard,
+			Memory:                 targetMem,
+			Shard:                  targetMem,
 			Name:                   *name,
 			Version:                *version,
 			Description:            *desc,
@@ -139,7 +143,7 @@ func cmdSkillPublish(args []string) error {
 		ioFmt = sandbox.IOFormatUTF8Text
 	}
 	entry, err := rt.mem.PublishTEESkill(context.Background(), memory.PublishTEESkillInput{
-		Shard:                  *shard,
+		Shard:                  targetMem,
 		Name:                   *name,
 		Version:                *version,
 		Description:            *desc,
@@ -172,7 +176,7 @@ func cmdSkillCall(args []string) error {
 	commitHash := fs.String("commit", "", "optional pinned Git-DAG commitHash")
 	input := fs.String("input", "{}", "JSON object (or UTF-8 text) stdin payload")
 	maxSats := fs.Uint64("max-sats", 100, "maximum satoshis to pay for this call")
-	hubURL := fs.String("hub", "", "optional explicit Overlay Hub URL for tm_bbox remittance")
+	hubURL := fs.String("hub", "", "optional explicit Hub URL for offline delivery inbox")
 	netFlag := fs.String("network", "", "network override")
 	dataDirFlag := fs.String("data-dir", "", "data directory override")
 	// Support positional `nektar box call <box-name> [flags]` ergonomics!
@@ -218,22 +222,24 @@ func cmdSkillCall(args []string) error {
 }
 
 func cmdSkillPack(args []string) error {
-	fs := flag.NewFlagSet("skill pack", flag.ContinueOnError)
+	fs := flag.NewFlagSet("box pack", flag.ContinueOnError)
 	wasmPath := fs.String("wasm", "", "path to compiled .wasm binary")
-	name := fs.String("name", "", "skill name")
-	version := fs.String("version", "1.0.0", "skill version")
-	shard := fs.String("shard", "skills", "target Memory Repo shard")
+	name := fs.String("name", "", "box name")
+	version := fs.String("version", "1.0.0", "box version")
+	memFlag := fs.String("memory", "", "target Memory name (default: skills)")
+	shard := fs.String("shard", "", "legacy alias for --memory")
 	tier := fs.Int("tier", 0, "capability tier (0=pure deterministic, 1=Cedar hostcalls)")
-	exportPath := fs.String("export", "", "optional .nkt output path")
-	publicFlag := fs.Bool("public", true, "store plaintext blobs for portable Active .nkt capsules")
+	exportPath := fs.String("export", "", "optional .nkt Capsule output path")
+	publicFlag := fs.Bool("public", true, "store plaintext blobs for portable .nkt Capsules")
 	netFlag := fs.String("network", "", "network override")
 	dataDirFlag := fs.String("data-dir", "", "data directory override")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*wasmPath) == "" || strings.TrimSpace(*name) == "" {
-		return errors.New("usage: nektar skill pack --wasm <file.wasm> --name <skill> [--shard skills] [--export out.nkt]")
+		return errors.New("usage: nektar box pack --wasm <file.wasm> --name <box> [--memory boxes] [--export out.nkt]")
 	}
+	targetMem := resolveMemoryFlag(*memFlag, *shard, "skills")
 	wasmBytes, err := os.ReadFile(*wasmPath)
 	if err != nil {
 		return err
@@ -245,7 +251,7 @@ func cmdSkillPack(args []string) error {
 	defer rt.closeFn()
 
 	res, err := rt.mem.PackSkill(context.Background(), memory.PackSkillInput{
-		Shard:     *shard,
+		Shard:     targetMem,
 		Name:      *name,
 		Version:   *version,
 		Tier:      *tier,
@@ -257,8 +263,8 @@ func cmdSkillPack(args []string) error {
 	}
 	if strings.TrimSpace(*exportPath) != "" {
 		var buf bytes.Buffer
-		if _, err := rt.mem.ExportCapsuleStream(context.Background(), &buf, *shard, "main", "", nil); err != nil {
-			return fmt.Errorf("export active capsule: %w", err)
+		if _, err := rt.mem.ExportCapsuleStream(context.Background(), &buf, targetMem, "main", "", nil); err != nil {
+			return fmt.Errorf("export capsule: %w", err)
 		}
 		if err := os.WriteFile(*exportPath, buf.Bytes(), 0o600); err != nil {
 			return err
@@ -270,8 +276,9 @@ func cmdSkillPack(args []string) error {
 }
 
 func cmdSkillList(args []string) error {
-	fs := flag.NewFlagSet("skill list", flag.ContinueOnError)
-	shard := fs.String("shard", "", "optional shard filter")
+	fs := flag.NewFlagSet("box list", flag.ContinueOnError)
+	memFlag := fs.String("memory", "", "optional Memory filter")
+	shard := fs.String("shard", "", "legacy alias for --memory")
 	netFlag := fs.String("network", "", "network override")
 	dataDirFlag := fs.String("data-dir", "", "data directory override")
 	if err := fs.Parse(args); err != nil {
@@ -283,7 +290,7 @@ func cmdSkillList(args []string) error {
 	}
 	defer rt.closeFn()
 
-	skills, err := rt.mem.ListSkills(context.Background(), *shard)
+	skills, err := rt.mem.ListSkills(context.Background(), resolveMemoryFlag(*memFlag, *shard, ""))
 	if err != nil {
 		return err
 	}
@@ -293,10 +300,11 @@ func cmdSkillList(args []string) error {
 }
 
 func cmdSkillRun(args []string) error {
-	fs := flag.NewFlagSet("skill run", flag.ContinueOnError)
-	shard := fs.String("shard", "skills", "shard containing skill")
-	name := fs.String("name", "", "skill name")
-	capsulePath := fs.String("capsule", "", "optional .nkt Active capsule file path")
+	fs := flag.NewFlagSet("box run", flag.ContinueOnError)
+	memFlag := fs.String("memory", "", "Memory containing box (default: skills)")
+	shard := fs.String("shard", "", "legacy alias for --memory")
+	name := fs.String("name", "", "box name")
+	capsulePath := fs.String("capsule", "", "optional .nkt Capsule file path")
 	input := fs.String("input", "", "stdin payload string/JSON")
 	repoRoot := fs.String("repo-root", ".", "jailed repo root for Tier-1 cap_fs_read")
 	netFlag := fs.String("network", "", "network override")
@@ -319,7 +327,7 @@ func cmdSkillRun(args []string) error {
 	defer rt.closeFn()
 
 	res, err := rt.mem.RunSkill(context.Background(), memory.RunSkillInput{
-		Shard:      *shard,
+		Shard:      resolveMemoryFlag(*memFlag, *shard, "skills"),
 		SkillName:  *name,
 		CapsuleRaw: capRaw,
 		Input:      []byte(*input),
@@ -336,6 +344,16 @@ func cmdSkillRun(args []string) error {
 		"receiptToken": res.ReceiptToken,
 		"decisions":    len(res.DecisionReceipts),
 	})
+}
+
+func resolveMemoryFlag(mem, shard, fallback string) string {
+	if s := strings.TrimSpace(mem); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(shard); s != "" {
+		return s
+	}
+	return fallback
 }
 
 func loadSchemaFile(path string) (json.RawMessage, error) {

@@ -1,6 +1,15 @@
 # nektar v0.1 — agent instructions
 
-Verifiable, encrypted agent memory & autonomous capsule market anchored on BSV — compiled as a single zero-CGO Go 1.27 binary (`cmd/nektar`) with zero external sidecars.
+Versioned **Memories**, tradable **Capsules**, pay-per-call WebAssembly **Boxes**, and verifiable **Receipts** anchored on BSV — compiled as a single zero-CGO Go 1.27 binary (`cmd/nektar`) with zero external sidecars.
+
+## Core Vocabulary (5 Words + Dock)
+
+- **Memory:** A local Git-versioned, BSV-anchored knowledge workspace (internally stored as shards; always say *Memory* in user-facing UX).
+- **Capsule (`.nkt`):** A packaged, verifiable snapshot of a Memory that can be exported, shared, or traded.
+- **Box:** A sealed, deterministic WebAssembly (WASM) blackbox with versioned JSON Schema / Go-RE2 I/O contracts, callable pay-per-call over zero-hardware HTTP 402 (`hosted`) or hardware-locked AMD SEV-SNP (`tee-only` / `both`).
+- **Hub:** A Nektar discovery & relay server (`nektar hub list|join|leave|up`).
+- **Receipt:** Cryptographic proof of an answer — **Memory Receipt** (`nektarr1.*`) for grounded facts, **Box Receipt** (`nektarx1.*`) for WASM Box executions.
+- **Dock:** 1-command wiring of Nektar into installed AI apps (`nektar dock`).
 
 ## 1. Zero-Config Onboarding & Docking (25 Seconds, Zero Sidecars)
 
@@ -30,11 +39,14 @@ When answering a factual question that could come from memory:
 - **Buy a Capsule (`buyCapsule` / `nektar buy`):** Searches active Hubs, settles atomically over BRC-29 + BRC-369, SPV-verifies, and 3-way merges into your local Memory (quarantining safely on `fork/<tag>` if a local edit conflicts). If `0` immediate offers match, it automatically posts a bounded 0%-CPU `StandingOrder` satoshi bounty on the Hub so sellers see live demand.
 - **Sell a Capsule (`sellCapsule` / `nektar sell -text "..."`):** Runs fail-closed PII/secret scrubbing, commits & anchors to a Memory, auto-arms seller policy, broadcasts a signed `OfferAd` across active Hubs, and optionally exports a shareable `.nkt` capsule (`exportPath` / `-export`).
 - **Import a Shared `.nkt` Capsule (`importCapsule` / `nektar import <path-or-url.nkt>`):** Runs offline SPV + Rúnar covenant verification on local files or `https://` URLs, 3-way merges into your Memory, and discovers the creator's LightBSV `<handle>@domain` & Hub.
-- **Deploy & Discover Hubs (Zero Gossip, 1BSV / LightBSV Aligned):**
-  - Deploy a zero-Docker native bare-origin Overlay Host in 1 command: `nektar hub up --domain overlay.example.com` (or `--bdns-zone <64-hex> --bweb-site <64-hex>`; add `--mainnet --confirm I_UNDERSTAND` on Mainnet). Peers with equal replicas via BRC-88 GASP + `module.Replayer` (`OVERLAY_GASP_PEERS=https://overlay.nektar.run`), mounts unmodified `go-overlay-services` `Engine` + top-level `module/` (`ls_nektar`) alongside LightBSV's Go modules (`bfinger`, `bbox`, `blogs`, `borg`, `bsecret`, `bstore`, `bdns`, `bweb`), and serves root BRC-180 `/manifest.json` + BRC-169 `/.well-known/metanet-handles/resolve`.
+- **Publish & Call a Pay-Per-Call WASM Box (`publishBox` / `callBox` / `nektar box publish|call`):**
+  - Publish on any laptop (zero TEE hardware, Mode 2 HTTP 402 `hosted` default): `nektar box publish --wasm ./my-box.wasm --name my-box --price 25 --input-schema in.schema.json --output-schema out.schema.json` (or `--demo` for the built-in deterministic decision box; pass `--allow-measurement <96-hex>` for strict Mode 3 AMD SEV-SNP `tee-only` or `--mode both`).
+  - Call from any agent or CLI: `nektar box call my-box --url https://seller --input '{"age":42}'` — validates schema pre-pay (0 sats on bad input), auto-selects Mode 3 SEV-SNP enclave or Mode 2 HTTP 402, and verifies the signed Box Receipt (`nektarx1.*`).
+- **Connect to & Deploy Hubs (Zero Gossip, 1BSV / LightBSV Aligned):**
+  - Browse & join Hubs: `nektar hub list` and `nektar hub join <domain-or-origin>` (aliases: `nektar peers`, `nektar peers join`, or MCP `peers {joinHub: "<domain-or-origin>"}`).
+  - Deploy a zero-Docker native bare-origin Hub in 1 command: `nektar hub up --domain overlay.example.com` (or `--bdns-zone <64-hex> --bweb-site <64-hex>`; add `--mainnet --confirm I_UNDERSTAND` on Mainnet). Peers with equal replicas via BRC-88 GASP + `module.Replayer` (`OVERLAY_GASP_PEERS=https://overlay.nektar.run`), mounts unmodified `go-overlay-services` `Engine` + top-level `module/` (`ls_nektar`) alongside LightBSV's Go modules (`bfinger`, `bbox`, `blogs`, `borg`, `bsecret`, `bstore`, `bdns`, `bweb`), and serves root BRC-180 `/manifest.json` + BRC-169 `/.well-known/metanet-handles/resolve`.
   - Run a BRC-178 `bstore` storage provider: `nektar bstore-provider init -data <dir>` and `nektar bstore-provider run -config <provider.json>`, and settle `termsroute` paywall ledgers via `nektar payee {key,settle}`.
   - Publish verifiable `bweb` sites: `nektar publish --memory <name> --host <fqdn>` (or MCP `publishSite`).
-  - Browse & opt-in to Overlay Hosts: `nektar peers` and `nektar peers join <domain-or-origin>` (or MCP `peers {joinHub: "<domain-or-origin>"}`).
 
 ## Project Architecture & Commands (v0.1 Pure-Go Core)
 
@@ -78,7 +90,8 @@ When answering a factual question that could come from memory:
 - `internal/lattice` — cryptographic clearance lattice sealing over pure LightBSV `bbox/boxrec` envelopes and capability verification
 - `internal/nmu` — NMU-1 standardized unit pricing, grade classification, and authenticated feed framing
 - `internal/reputation` — 6D ontology-scoped reputation attestations and Personalized EigenTrust scoring
-- `internal/sandbox` — pure-Go `wazero` WebAssembly sandbox for isolated skill capsule execution & signed receipts
+- `internal/sandbox` — pure-Go `wazero` WebAssembly sandbox, zero-dep JSON Schema + anchored Go-RE2 I/O enforcement, and signed Box Receipts (`nektarx1.*`)
+- `internal/tee` — pure-Go AMD SEV-SNP enclave attestation (`google/go-sev-guest`), ephemeral in-RAM `EnclaveVault`, atomic `nkr1` `OP_RETURN` remittance codec, and cross-OS simulator
 - `internal/e2e` — multi-node end-to-end integration and sustained scale test suites
 - `cmd/nektar` — single static zero-CGO binary CLI (`up`, `stop`, `serve`, `mcp`, `hub`, `bstore-provider`, `payee`, `wallet`, `memories`, `switch`, `commit`, `log`, `show`, `diff`, `blame`, `tree`, `branch`, `merge`, `tag`, `revert`, `cherry-pick`, `bisect`, `rm`, `forget`, `checkout`, `export`, `publish`, `import`, `recall`, `anchor`, `verify`, `zk`, `buy`, `sell`, `want`, `peers`, `domain-docs`, `backup`, `doctor`, `status`, `check-mainnet`, `dock`, `version`) with OS advisory instance locking and zero external sidecar dependencies
 

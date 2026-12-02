@@ -118,7 +118,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`nektar v0.1 — Verifiable, Git-native AI agent memory & autonomous capsule market on BSV
+	fmt.Println(`nektar v0.1 — Versioned Memories, tradable Capsules, pay-per-call WASM Boxes & verifiable Receipts
 
 Get Started (25 seconds, zero Docker):
   nektar up             Start background daemon + auto-dock Claude/Codex/Hermes/OpenClaw/Cursor + live receipt check
@@ -127,59 +127,59 @@ Get Started (25 seconds, zero Docker):
   nektar stop           Gracefully stop the background Nektar daemon
   nektar serve          Run foreground daemon + Dashboard + MCP + L0 Proxy + Market (default testnet :18420)
   nektar open           Open the Nektar Dashboard in your browser
-  nektar dock           Auto-detect & wire AI apps (Claude, Cursor, Codex, VS Code, Hermes, OpenClaw…)
-  nektar wallet         Manage BRC-100 wallet (status | address [--qr] | sync | fund | send | sweep | fuel)
+  nektar dock           Auto-detect & dock AI apps (Claude, Cursor, Codex, VS Code, Hermes, OpenClaw…)
+  nektar wallet         Manage wallet (status | address [--qr] | sync | fund | send | sweep | fuel)
 
-Git-Style Memory Lifecycle (operates on Memories; defaults to active HEAD memory):
-  nektar memories       List all Memories with branches, commit counts, and BSV anchor/<N> UTXOs (alias: ls)
-  nektar switch         Switch active HEAD memory/branch (` + "`nektar switch ops [working/s1] [-c]`" + `)
+Memories & Capsules (Git-style versioned knowledge; defaults to active HEAD Memory):
+  nektar memories       List all Memories with branches, commit counts, and BSV anchor/<N> tags (alias: ls)
+  nektar switch         Switch active HEAD Memory/branch (` + "`nektar switch ops [working/s1] [-c]`" + `)
   nektar commit         Commit a text fact or file to a Memory (-m, -text, -file, -path, -branch, -anchor)
-  nektar log            Show signed commit DAG & BSV NektarAnchor UTXOs ([memory] [-branch B] [-n 25])
-  nektar show           Show commit metadata, BSV anchor note, and Myers unified diff ([memory] [ref])
-  nektar diff           Show Myers unified diff between refs/anchors (` + "`nektar diff anchor/0..HEAD`" + `)
+  nektar log            Show signed commit history & BSV anchors ([memory] [-branch B] [-n 25])
+  nektar show           Show commit metadata, BSV anchor note, and unified diff ([memory] [ref])
+  nektar diff           Show unified diff between refs/anchors (` + "`nektar diff anchor/0..HEAD`" + `)
   nektar blame          Line-by-line blame with AuthorPub, ModelID, and BSV anchor/<N> ([memory] <path>)
-  nektar tree           List encrypted/public entries and CHIRP refs in Memory tree ([memory] [-at ref])
+  nektar tree           List encrypted/public entries in a Memory tree ([memory] [-at ref])
   nektar branch         List or create Memory branches ([memory] [new-branch] [-from ref])
-  nektar merge          LCA 3-way merge preserving encrypted blobs & parent UTXOs ([memory] <src-branch>)
+  nektar merge          3-way merge preserving encrypted blobs & lineage ([memory] <src-branch>)
   nektar tag            List or create signed immutable checkpoint tags ([memory] [tag] [-at ref])
   nektar revert         Append a non-destructive inverse commit ([memory] <ref>)
   nektar cherry-pick    Apply a commit across Memory branches via 3-way merge ([memory] <ref>)
-  nektar bisect         O(log N) epistemic bisect to pinpoint when a claim entered history (-query "...")
+  nektar bisect         O(log N) bisect to pinpoint when a claim entered history (-query "...")
   nektar rm             Non-destructively remove a path from HEAD tree ([memory] <path>)
   nektar forget         Crypto-shred a fragment's historical keys + write tombstone ([memory] <seq>)
   nektar checkout       Materialize a Memory as a standard .git workspace on disk ([memory] [-dir ./out])
-  nektar anchor         Anchor unanchored commits onto BSV via NektarAnchor (auto-tags anchor/<N>)
-  nektar export         Export a self-verifying .nkt Memory Capsule ([memory] [-since anchor/0] [-out f.nkt])
-  nektar import         SPV-verify and 3-way merge a .nkt Capsule (<path-or-url.nkt> [-memory name])
-  nektar verify         Verify a nektarr1.* receipt token, .nkt Capsule file, or local Memory chain
+  nektar anchor         Anchor unanchored commits onto BSV (auto-tags anchor/<N>)
+  nektar export         Export a self-verifying .nkt Capsule ([memory] [-since anchor/0] [-out f.nkt])
+  nektar import         Verify and 3-way merge a .nkt Capsule (<path-or-url.nkt> [-memory name])
+  nektar verify         Verify a Memory Receipt (nektarr1.*), Box Receipt (nektarx1.*), .nkt Capsule, or Memory chain
 
-Recall, Ingestion & Capsule Market:
-  nektar recall         Recall Cedar-authorized, decrypted fragments (-memory, -at anchor/0, -query, -spv)
+Recall, Capsules & Pay-Per-Call WASM Boxes:
+  nektar recall         Recall authorized, decrypted facts (-memory, -at anchor/0, -query, -spv)
   nektar ingest         Ingest a folder, vault, file, or https:// URL (--dry-run, -memory, --sell, -export)
   nektar watch          Index & watch a local codebase into a private code-* Memory for AST drift
-  nektar ontology       Manage domain TBox ontologies, Bridge Shards & JevGraph extraction
-  nektar buy            Buy a verified .nkt Capsule from active Hubs (auto-posts bounty on 0 immediate hits)
-  nektar sell           Publish & sell a scrubbed Capsule (-memory, -text, -file, -price, -export)
+  nektar ontology       Manage domain ontologies & knowledge-graph extraction
+  nektar buy            Buy a verified .nkt Capsule from active Hubs (auto-posts bounty if none exists)
+  nektar sell           Publish & sell a scrubbed .nkt Capsule (-memory, -text, -file, -price, -export)
   nektar want           Low-level market buy query (-domains, -question, -max, -zk, -zk-onchain)
-  nektar ticker         Show standardized NMU-1 Commodity Ticker (sats/triple by ontology and grade)
-  nektar payee          Manage LightBSV termsroute payee keys & batch-settle payments.jsonl
-  nektar box            Publish, inspect & call pay-per-call WebAssembly blackboxes (publish | call | pack | list | run)
+  nektar box            Publish, inspect & call pay-per-call WebAssembly Boxes (publish | call | pack | list | run)
+  nektar ticker         Show standardized NMU-1 price ticker (sats/triple by ontology and grade)
+  nektar payee          Manage paywall payee keys & batch-settle payments.jsonl
   nektar zk             Pure-Go gnark BN254 ZK tools (status | init | prove | verify | export-vk | ceremony)
 
-Hub & Node Operations:
-  nektar hub            Deploy/manage a LightBSV Overlay Host (up [--domain|--auto-ip|--tunnel|--native] | status | logs | down | run)
-  nektar publish        Publish a Memory tree or directory onto real mined bstore + bweb token chains
-  nektar bweb           Manage LightBSV bweb hosting races & checker (terms | advertise | race | check | advertised)
-  nektar peers          Discover verified peers, bfinger handles, and LightBSV Overlay Hosts
-  nektar domain-docs    Print LightBSV custom-domain bdns TXT + BRC-169 handle resolver setup instructions
-  nektar policy         Manage operator trading policies (approve --preset buyer|seller|both | list | revoke)
-  nektar mcp            Stdio MCP bridge (auto-connects & auto-starts shared daemon; zero lock contention)
-  nektar hook           Native zero-Node Claude Code / Codex hooks (session-start | prefetch | verify-receipt)
-  nektar doctor         Run full node health diagnosis (wallet, durable workflows, peers, cohort density & next steps)
+Hubs & Node Operations:
+  nektar hub            Connect to or deploy a Nektar Hub (list | join | leave | up | status | logs | down | run)
+  nektar peers          Alias for discovering peers, handles, and Hubs (` + "`nektar hub list`" + `)
+  nektar publish        Publish a Memory tree or directory onto a verifiable bweb site
+  nektar bweb           Manage bweb site hosting races & verification (terms | advertise | race | check | advertised)
+  nektar domain-docs    Print custom-domain DNS + handle resolver setup instructions
+  nektar policy         Manage operator spending policies (approve --preset buyer|seller|both | list | revoke)
+  nektar mcp            Stdio MCP bridge (auto-connects & auto-starts shared daemon)
+  nektar hook           Native Claude Code / Codex hooks (session-start | prefetch | verify-receipt)
+  nektar doctor         Run full node health diagnosis (wallet, workflows, Hubs, peers & next steps)
   nektar check-mainnet  Verify Mainnet confirmation, dual-witness PoW headers, broadcaster & SpendGuard
-  nektar status         Print node identity, wallet balance, memories, policy hash & SpendGuard state
-  nektar vault / bond   Manage on-chain NektarAgentVault & NektarCheckpointBond covenants
-  nektar backup         BRC-42 encrypted WAL-safe SQLite backups (now | verify | restore | status)
+  nektar status         Print node identity, wallet balance, Memories, policy hash & SpendGuard state
+  nektar vault / bond   Manage on-chain agent vault & checkpoint bond covenants
+  nektar backup         Encrypted WAL-safe backups (now | verify | restore | status)
   nektar service        Cross-platform OS daemon supervision (install | start | stop | restart | status | uninstall)
   nektar version        Print build version`)
 }

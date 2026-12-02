@@ -1136,33 +1136,48 @@ func (tb *Toolbox) ExecPinMemoryToSymbol(ctx context.Context, in PinMemoryToSymb
 	return map[string]any{"ok": true, "pin": pin}, nil
 }
 
-// ListSkillsInput filters verified Active .nkt WASM skills by shard.
+// ListSkillsInput filters verified local WASM boxes by Memory.
 type ListSkillsInput struct {
-	Shard string `json:"shard,omitempty"`
+	Memory string `json:"memory,omitempty"`
+	Shard  string `json:"shard,omitempty"`
 }
 
-// RunSkillToolInput invokes a verified Active .nkt WASM skill via MCP/REST.
+// RunSkillToolInput invokes a verified local WASM box via MCP/REST.
 type RunSkillToolInput struct {
+	Memory    string `json:"memory,omitempty"`
 	Shard     string `json:"shard,omitempty"`
-	SkillName string `json:"skillName"`
+	Box       string `json:"box,omitempty"`
+	SkillName string `json:"skillName,omitempty"`
 	Input     string `json:"input,omitempty"`
 }
 
-// ExecListSkills returns all verified Active .nkt skills stored locally.
+// ExecListSkills returns all verified local WASM boxes stored in Memories.
 func (tb *Toolbox) ExecListSkills(ctx context.Context, in ListSkillsInput) (any, error) {
-	skills, err := tb.mem.ListSkills(ctx, strings.TrimSpace(in.Shard))
+	memName := strings.TrimSpace(in.Memory)
+	if memName == "" {
+		memName = strings.TrimSpace(in.Shard)
+	}
+	skills, err := tb.mem.ListSkills(ctx, memName)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true, "skills": skills}, nil
+	return map[string]any{"ok": true, "boxes": skills, "skills": skills}, nil
 }
 
-// ExecRunSkill executes a verified Active .nkt WASM skill under Cedar policy.
+// ExecRunSkill executes a verified local WASM box under Cedar policy.
 func (tb *Toolbox) ExecRunSkill(ctx context.Context, in RunSkillToolInput) (any, error) {
 	cc := CallerContextFor(ctx, policy.Principal{})
+	memName := strings.TrimSpace(in.Memory)
+	if memName == "" {
+		memName = strings.TrimSpace(in.Shard)
+	}
+	boxName := strings.TrimSpace(in.Box)
+	if boxName == "" {
+		boxName = strings.TrimSpace(in.SkillName)
+	}
 	res, err := tb.mem.RunSkill(ctx, memory.RunSkillInput{
-		Shard:     strings.TrimSpace(in.Shard),
-		SkillName: strings.TrimSpace(in.SkillName),
+		Shard:     memName,
+		SkillName: boxName,
 		Input:     []byte(in.Input),
 		Principal: cc.Principal,
 	})

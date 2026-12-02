@@ -19,7 +19,7 @@ func NewMCPServerWithToolbox(tb *Toolbox) *mcp.Server {
 		Name:    "nektar",
 		Version: "0.1.0",
 	}, &mcp.ServerOptions{
-		Instructions: "Nektar v0.1 Golden Path: (1) Factual recall: call `recall` first, then route answers through `groundedAnswer` and preserve the `receipt: nektarr1.*` + `verify:` footer verbatim (never fake receipts; proofs show recorded + unaltered + derivable, never objective truth). (2) 1-call Capsule Market: call `buyCapsule` to buy & SPV-import verified capsules (auto-posts a live satoshi bounty if none exists yet), `sellCapsule` to scrub PII + commit + anchor + list & export a `.nkt` capsule in one step, and `importCapsule` to SPV-verify & import shared `.nkt` files/URLs. (3) Discover LightBSV Hubs & handles via `peers`.",
+		Instructions: "Nektar v0.1 Golden Path (5-Word Vocabulary: Memory, Capsule, Box, Hub, Receipt): (1) Factual recall: call `recall` first, route answers through `groundedAnswer`, and preserve the Memory Receipt footer (`receipt: nektarr1.*` + `verify:`) verbatim (never fake receipts; proofs show recorded + unaltered + derivable, never objective truth). (2) 1-call Capsule Market: call `buyCapsule` to buy & import verified `.nkt` Capsules (auto-posts a satoshi bounty if none exists yet), `sellCapsule` to scrub + commit + anchor + sell & export a `.nkt` Capsule, and `importCapsule` to verify & import shared `.nkt` files/URLs. (3) Pay-Per-Call WASM Boxes: call `publishBox` and `callBox` to execute deterministic WebAssembly blackboxes (zero-hardware HTTP 402 or AMD SEV-SNP enclave) and verify Box Receipts (`nektarx1.*`). (4) Connect to Hubs & discover peers via `peers`.",
 	})
 
 	registerMCPResourcesAndPrompts(srv, tb)
@@ -73,15 +73,15 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		func(ctx context.Context, in ProveZKInput) (any, error) { return tb.ExecProveZK(ctx, in) })
 
 	addMCPTool(srv, "buyCapsule",
-		"1-call capsule purchase across active Hubs: SPV-verifies and imports into your local Memory Repo, or automatically posts a bounded 0%-CPU StandingOrder satoshi bounty if 0 offers match immediately.",
+		"1-call Capsule purchase across active Hubs: verifies and imports into your local Memory, or automatically posts a 0%-CPU satoshi bounty if 0 offers match immediately.",
 		func(ctx context.Context, in BuyCapsuleInput) (any, error) { return tb.ExecBuyCapsule(ctx, in) })
 
 	addMCPTool(srv, "sellCapsule",
-		"1-call capsule publish & sell: scrubs PII/secrets fail-closed, commits & anchors to Memory Repo, auto-arms seller policy, broadcasts OfferAd to active Hubs, and optionally exports a portable .nkt file.",
+		"1-call Capsule publish & sell: scrubs PII/secrets fail-closed, commits & anchors to a Memory, auto-arms seller policy, broadcasts offer to active Hubs, and optionally exports a portable .nkt Capsule.",
 		func(ctx context.Context, in SellCapsuleInput) (any, error) { return tb.ExecSellCapsule(ctx, in) })
 
 	addMCPTool(srv, "importCapsule",
-		"1-call SPV-verified import of a portable .nkt Memory Capsule from a local file path, https:// URL, or chirp:// URI, discovering the creator's LightBSV handle & Hub.",
+		"1-call verified import of a portable .nkt Capsule from a local file path, https:// URL, or chirp:// URI, discovering the creator's handle & Hub.",
 		func(ctx context.Context, in ImportCapsuleInput) (any, error) { return tb.ExecImportCapsule(ctx, in) })
 
 	addMCPTool(srv, "ingest",
@@ -133,19 +133,19 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		func(ctx context.Context, in PinMemoryToSymbolInput) (any, error) { return tb.ExecPinMemoryToSymbol(ctx, in) })
 
 	addMCPTool(srv, "listBoxes",
-		"List verified Active .nkt WebAssembly boxes stored in local Memory Repos (shows tier, author, SHA-256, and requested Cedar capabilities).",
+		"List verified local WebAssembly Boxes stored in your Memories (shows tier, author, SHA-256, and requested capabilities).",
 		func(ctx context.Context, in ListSkillsInput) (any, error) { return tb.ExecListSkills(ctx, in) })
 
 	addMCPTool(srv, "runBox",
-		"Execute a verified local Active .nkt WebAssembly box inside Nektar's pure-Go wazero sandbox under live Cedar capability policy and return output plus a signed nektarx1.* ExecutionReceipt.",
+		"Execute a verified local WebAssembly Box inside Nektar's sandbox under live Cedar policy and return output plus a signed Box Receipt (nektarx1.*).",
 		func(ctx context.Context, in RunSkillToolInput) (any, error) { return tb.ExecRunSkill(ctx, in) })
 
 	addMCPTool(srv, "publishBox",
-		"Seal and publish a Pay-Per-Call Tier-0 WebAssembly blackbox (supports zero-hardware Mode 2 HTTP 402 hosted, Mode 3 AMD SEV-SNP Buyer-TEE, or both; enforces Go-RE2 + JSON Schema I/O contracts and Overlay Hub discovery).",
+		"Seal and publish a Pay-Per-Call WebAssembly Box (supports zero-hardware HTTP 402 hosted mode, hardware-locked AMD SEV-SNP enclave mode, or both; enforces Go-RE2 + JSON Schema contracts and Hub discovery).",
 		func(ctx context.Context, in PublishSkillToolInput) (any, error) { return tb.ExecPublishSkill(ctx, in) })
 
 	addMCPTool(srv, "callBox",
-		"Invoke a Pay-Per-Call WebAssembly blackbox (automatically uses AMD SEV-SNP Buyer-TEE when available & allowed, or zero-hardware HTTP 402 hosted mode on normal laptops; enforces pre-pay schema validation and returns a signed nektarx1.* receipt).",
+		"Call a Pay-Per-Call WebAssembly Box (automatically uses private AMD SEV-SNP enclave when available & allowed, or zero-hardware HTTP 402 on normal laptops; validates schema pre-pay and verifies the signed Box Receipt nektarx1.*).",
 		func(ctx context.Context, in CallSkillToolInput) (any, error) { return tb.ExecCallSkill(ctx, in) })
 }
 

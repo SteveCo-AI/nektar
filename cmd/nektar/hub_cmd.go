@@ -23,14 +23,17 @@ import (
 	"github.com/kryptokrates/nektar/internal/hub"
 )
 
-const hubUsage = `nektar hub — 1-command LightBSV bare-origin Overlay Host (Linux / macOS / Container)
+const hubUsage = `nektar hub — Connect to or deploy a Nektar Hub (Linux / macOS / Container)
 
-  nektar hub up [options]               start native bare-origin LightBSV Overlay Host
-  nektar hub status [--dir <path>]      inspect overlay host process/service, /readyz, and /admin/stats
-  nektar hub logs [--dir <path>]        show overlay host logs
-  nektar hub down [--dir <path>]        stop overlay host cleanly (store & journals preserved)
+  nektar hub list                       list connected Hubs, verified peers, and available Capsules/Boxes (alias: ls)
+  nektar hub join <domain-or-url>       connect your node to a community Hub
+  nektar hub leave <domain-or-url>      disconnect your node from a Hub
+  nektar hub up [options]               deploy a zero-Docker Nektar Hub on this machine
+  nektar hub status [--dir <path>]      inspect Hub process/service, /readyz, and /admin/stats
+  nektar hub logs [--dir <path>]        show Hub logs
+  nektar hub down [--dir <path>]        stop Hub cleanly (store & journals preserved)
   nektar hub template <kind> [options]  print a 1-click template (coolify|dokploy|cloud-init|railway|render|fly|umbrel|casaos)
-  nektar hub run [flags]                run foreground bare-origin LightBSV Overlay Host directly in this process
+  nektar hub run [flags]                run foreground Nektar Hub directly in this process
 
 Options for 'up':
   --domain <fqdn>          Public bare domain (serves BRC-180 /manifest.json + /submit + /lookup + GASP)
@@ -58,6 +61,10 @@ func cmdHub(args []string) error {
 		case "-h", "--help", "help":
 			fmt.Print(hubUsage)
 			return nil
+		case "list", "ls":
+			return cmdPeers(args[1:])
+		case "join", "leave":
+			return cmdPeersJoinLeave(args[0], args[1:])
 		case "up":
 			return cmdHubUp(args[1:])
 		case "status", "logs", "down":

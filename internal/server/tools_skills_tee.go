@@ -15,8 +15,9 @@ import (
 	"github.com/kryptokrates/nektar/internal/sandbox"
 )
 
-// PublishSkillToolInput drives `publishSkill` across MCP, REST `/v1/tools/publishSkill`, and `nektar skill publish`.
+// PublishSkillToolInput drives `publishBox` across MCP, REST `/v1/tools/publishBox`, and `nektar box publish`.
 type PublishSkillToolInput struct {
+	Memory                 string   `json:"memory,omitempty"`
 	Shard                  string   `json:"shard,omitempty"`
 	Name                   string   `json:"name,omitempty"`
 	Version                string   `json:"version,omitempty"`
@@ -94,8 +95,12 @@ func (tb *Toolbox) ExecPublishSkill(ctx context.Context, in PublishSkillToolInpu
 		outSchema = json.RawMessage(`{"type":"object","required":["ok","decision","engine","inputBytes"],"properties":{"ok":{"type":"boolean"},"decision":{"type":"string"},"engine":{"type":"string"},"inputBytes":{"type":"integer","minimum":0}}}`)
 	}
 
+	targetMem := strings.TrimSpace(in.Memory)
+	if targetMem == "" {
+		targetMem = strings.TrimSpace(in.Shard)
+	}
 	entry, err := tb.mem.PublishTEESkill(ctx, memory.PublishTEESkillInput{
-		Shard:                  in.Shard,
+		Shard:                  targetMem,
 		Name:                   name,
 		Version:                in.Version,
 		Description:            desc,

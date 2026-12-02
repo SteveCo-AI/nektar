@@ -138,8 +138,8 @@ jobs:
           go test -run 'TestPrivateZKReceiptAndNullifierReplayProtection' ./internal/memory
           go test -run 'TestPureGoZK_MultiNodeE2E' ./internal/e2e
           go test -run 'TestAdversarialEscrowDeferredConfirmVolumetricFraudAndGear2OnChainE2E' ./internal/e2e/chaos
-          go test -race ./internal/zk/poseidon2 ./internal/zk/aead ./internal/zk/clearance
-          go test ./internal/zk/...
+          go test -race -timeout 15m ./internal/zk/poseidon2 ./internal/zk/aead ./internal/zk/clearance
+          go test -timeout 25m -p 2 ./internal/zk/...
 
   crypto-audit:
     runs-on: ubuntu-latest

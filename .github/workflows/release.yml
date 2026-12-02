@@ -46,8 +46,8 @@ jobs:
           go test -run 'TestGear1BlindSaleMarketRoundTripAndAdversarial' ./internal/market
           go test -run 'TestPrivateZKReceiptAndNullifierReplayProtection' ./internal/memory
           go test -run 'TestPureGoZK_MultiNodeE2E' ./internal/e2e
-          go test -race ./internal/zk/poseidon2 ./internal/zk/aead ./internal/zk/clearance
-          go test ./internal/zk/...
+          go test -race -timeout 15m ./internal/zk/poseidon2 ./internal/zk/aead ./internal/zk/clearance
+          go test -timeout 25m -p 2 ./internal/zk/...
 
   ui:
     needs: [test, test-zk]

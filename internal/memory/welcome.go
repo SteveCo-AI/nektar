@@ -133,7 +133,7 @@ func (s *Service) RecallAllShards(ctx context.Context, in RecallInput) ([]string
 			}
 		}
 	}
-	return visibleShards, combined, nil
+	return visibleShards, combined, nil //nolint:nilerr // intentional best-effort partial recall when ctx budget expires
 }
 
 func hasExcludedShardPrefix(shard string, prefixes []string) bool {

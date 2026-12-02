@@ -656,7 +656,7 @@ func bootLiveNode(ctx context.Context, name, dir, overlayURL, openAIUpstream str
 		WalletMode:     "embedded",
 		SpendGuard: core.SpendGuardOpts{
 			MaxFeeSatsPerTx: 5000,
-			MaxSpendSatsDay: 50000,
+			MaxSpendSatsDay: 100000,
 		},
 	})
 	if err != nil {
@@ -1259,7 +1259,7 @@ func runPhase8SecurityAndBackupRestore(ctx context.Context, hc *http.Client, nod
 		return "", fmt.Errorf("expected HTTP 401 on unauthenticated vault read, got %d", unauthResp.StatusCode)
 	}
 
-	// 2. SpendGuard MUST block an over-cap send (999,999 sats > 50,000 daily cap) BEFORE broadcast.
+	// 2. SpendGuard MUST block an over-cap send (999,999 sats > 100,000 daily cap) BEFORE broadcast.
 	if _, sgErr := nodeA.port.Send(ctx, nwallet.SendArgs{
 		ToAddress:   "1N4DevjkraLveKYb4czQgm5nbvdgfT4HAR",
 		Satoshis:    999999,

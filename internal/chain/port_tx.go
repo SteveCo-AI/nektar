@@ -193,6 +193,34 @@ func (p *Port) BuildBRC29Tx(ctx context.Context, toIdentityKey string, sats uint
 	}, false, nil
 }
 
+// MarkNoSendSubmitted records that a counterparty verified & broadcast a NoSend transaction
+// (Paper 011 §10 / BRC-105 payee-broadcasts-once) so the embedded wallet promotes it to unproven.
+func (p *Port) MarkNoSendSubmitted(ctx context.Context, txid string) error {
+	if p == nil || p.engine == nil || txid == "" {
+		return nil
+	}
+	return p.engine.MarkNoSendSubmitted(ctx, txid)
+}
+
+// AbortNoSend cancels an unbroadcast NoSend transaction and releases its reserved inputs.
+func (p *Port) AbortNoSend(ctx context.Context, txid string) error {
+	if p == nil || p.engine == nil || txid == "" {
+		return nil
+	}
+	return p.engine.AbortNoSendByTxID(ctx, txid)
+}
+
+// BroadcastStatus queries the configured BSV Broadcaster for immediate network acceptance status.
+func (p *Port) BroadcastStatus(ctx context.Context, txid string) (accepted bool, txStatus string, err error) {
+	if p == nil || txid == "" {
+		return false, "", nil
+	}
+	if b, ok := p.broadcaster.(*BSVBroadcaster); ok && b != nil {
+		return b.Status(ctx, txid)
+	}
+	return false, "", nil
+}
+
 // Broadcast enforces SpendGuard caps, then broadcasts tx on testchain or configured live settler.
 // On ANY failure before broadcast succeeds, reserved UTXOs are atomically rolled back via go-wallet-toolbox AbortAction!
 func (p *Port) Broadcast(ctx context.Context, tx *transaction.Transaction, feeSats, spendSats uint64) (string, error) {

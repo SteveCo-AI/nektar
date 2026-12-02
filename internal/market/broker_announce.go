@@ -3,12 +3,15 @@ package market
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,6 +101,7 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 	if b.engine != nil && b.engine.FastJournal() != nil {
 		b.engine.FastJournal().InvalidateListings()
 	}
+	b.TouchSellActivity()
 	b.ReconnectStreams() //nolint:contextcheck // external non-ctx dependency
 	if b.mem.Chain().BalanceSats() >= 250 { //nolint:contextcheck // external non-ctx dependency
 		if _, aErr := b.mem.AnchorShard(ctx, listing.Shard); aErr != nil {
@@ -466,7 +470,8 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 		Exp:           time.Now().Add(72 * time.Hour).UnixMilli(),
 	})
 
-	if len(hosts) == 0 || b.mem.Chain() == nil || b.mem.Chain().BalanceSats() < bstack.DefaultBfingerFundSats { //nolint:contextcheck // external non-ctx dependency
+	const minBfingerBroadcastSats = 250
+	if len(hosts) == 0 || b.mem.Chain() == nil || b.mem.Chain().BalanceSats() < minBfingerBroadcastSats { //nolint:contextcheck // external non-ctx dependency
 		return 0, nil
 	}
 	carriedFinger := b.disc.CarriedTopicsWithPrefix(ctx, hosts, bstack.BfingerTopic)
@@ -485,10 +490,31 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 	if len(sellDoms) > 0 {
 		fields["sellDomains"] = strings.Join(sellDoms, ",")
 	}
+	fp := computeFingerAnnounceFingerprint(hosts, fields)
+	b.mu.RLock()
+	prevFP := b.lastPublishedFingerFP
+	b.mu.RUnlock()
+	if prevFP != "" && prevFP == fp {
+		return len(hosts), nil
+	}
 	if _, err := b.disc.PublishFingerProfileCtx(ctx, fields); err != nil {
 		return 0, err
 	}
+	b.mu.Lock()
+	b.lastPublishedFingerFP = fp
+	b.mu.Unlock()
 	return len(hosts), nil
+}
+
+func computeFingerAnnounceFingerprint(hosts []string, fields map[string]string) string {
+	sortedHosts := slices.Clone(hosts)
+	slices.Sort(sortedHosts)
+	raw, _ := json.Marshal(struct {
+		Hosts  []string          `json:"h"`
+		Fields map[string]string `json:"f"`
+	}{Hosts: sortedHosts, Fields: fields})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func (b *Broker) summarizeListingNMU(ctx context.Context, l store.SellListing, hasActiveBond bool, feedEP string) (bestGrade nmu.Grade, avgUnits uint32, count int, ontID string) {

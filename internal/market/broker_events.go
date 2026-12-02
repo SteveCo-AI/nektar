@@ -30,6 +30,26 @@ func (b *Broker) setPlaneConnected(hubURL string, live bool) {
 	b.mu.Unlock()
 }
 
+// TouchSellActivity records recent seller-side activity (ArmSell, incoming WantAd, or quote)
+// so live-network ls_nektar lookup cadence runs at a responsive sub-second burst window before
+// decaying smoothly back to idle polling.
+func (b *Broker) TouchSellActivity() {
+	if b == nil {
+		return
+	}
+	b.lastSellActivityUnix.Store(time.Now().Unix())
+}
+
+const activeSellBurstWindow = 60 * time.Second
+
+func (b *Broker) isRecentSellActivity(now time.Time) bool {
+	if b == nil {
+		return false
+	}
+	ts := b.lastSellActivityUnix.Load()
+	return ts > 0 && now.Sub(time.Unix(ts, 0)) < activeSellBurstWindow
+}
+
 // WakeLookup triggers an immediate non-blocking adaptive POST /lookup sweep across active overlay hosts.
 func (b *Broker) WakeLookup() {
 	if b == nil || b.lookupWakeCh == nil {
@@ -355,13 +375,16 @@ func (b *Broker) nextLookupInterval(lastOK bool) time.Duration {
 		case "regtest":
 			return 150 * time.Millisecond
 		default:
-			return 750 * time.Millisecond
+			return 500 * time.Millisecond
 		}
 	}
 	if netName == "memory" || netName == "regtest" {
 		return 500 * time.Millisecond
 	}
 	if len(b.activeListingDomains()) > 0 {
+		if b.isRecentSellActivity(time.Now()) {
+			return 500 * time.Millisecond
+		}
 		return 4 * time.Second
 	}
 	return 15 * time.Second

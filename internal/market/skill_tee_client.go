@@ -479,17 +479,20 @@ func (b *Broker) callHostedSkillHTTP402(
 		return nil, err
 	}
 
-	// 3. Build & sign BRC-29 payment (serialized locally across bursts to chain single-UTXO change cleanly).
+	// 3. Build & sign BRC-29 payment locally with NoSend=true (Paper 011 §10 / BRC-105 payee-broadcasts-once:
+	// avoids double-broadcast latency and lets Buyer cleanly abort UTXO reservations if Seller fails).
 	payHdrJSON, sendRes, err := b.buildHostedSkillBRC29Header(ctx, man, sellerPub, priceSats)
 	if err != nil {
 		return nil, err
 	}
 
-	// 4. Retry POST /v1/skills/invoke with X-BSV-Payment header.
+	// 4. Retry POST /v1/boxes/invoke with X-BSV-Payment header.
 	parsed, err := postHostedSkillWithPayment(ctx, hc, invokeURL, reqBody, payHdrJSON)
 	if err != nil {
+		_ = b.mem.Chain().AbortNoSend(ctx, sendRes.TxID)
 		return nil, err
 	}
+	_ = b.mem.Chain().MarkNoSendSubmitted(ctx, sendRes.TxID)
 
 	// 5. Offline-verify the Seller's signed nektarx1.* Receipt v2 against our input, output, WASM hash & payment tx!
 	verRec, err := verifyHostedInvokeReceipt(man, commitHash, req.Input, sendRes.TxID, priceSats, parsed)
@@ -595,6 +598,7 @@ func (b *Broker) buildHostedSkillBRC29Header(
 		DerivationPrefix: prefixB64,
 		DerivationSuffix: suffixB64,
 		Satoshis:         priceSats,
+		NoSend:           true,
 		Description:      "Hosted skill call: " + man.Name,
 		Labels:           []string{"skill", "hosted-call", man.Name},
 	})

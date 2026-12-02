@@ -80,8 +80,10 @@ type Broker struct {
 	marketTape           []MarketTapeEvent
 	tapeListeners        []func(event string, ev MarketTapeEvent)
 
-	hubCursors   map[string]int64
-	dirtyCursors map[string]int64
+	hubCursors            map[string]int64
+	dirtyCursors          map[string]int64
+	lastPublishedFingerFP string
+	lastSellActivityUnix  atomic.Int64
 
 	repMu        sync.Mutex
 	dirtyRepOnts map[string]struct{}

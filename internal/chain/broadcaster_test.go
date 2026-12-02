@@ -335,7 +335,70 @@ func TestBSVBroadcasterAcceptsSeenMultipleNodesViaStatusLookup(t *testing.T) {
 	if err := bcast.Broadcast(ctx, tx); err != nil {
 		t.Fatalf("expected SEEN_MULTIPLE_NODES to be accepted as broadcast success, got %v", err)
 	}
-	if postHits.Load() != 1 || getHits.Load() != 1 {
-		t.Fatalf("expected 1 POST + 1 GET fallback status lookup, got post=%d get=%d", postHits.Load(), getHits.Load())
+	if postHits.Load() != 1 || getHits.Load() != 0 {
+		t.Fatalf("expected single-RTT POST with 0 GET fallbacks for SEEN_MULTIPLE_NODES, got post=%d get=%d", postHits.Load(), getHits.Load())
+	}
+}
+
+func TestBSVBroadcasterEmitsEFAndPrefersFastestEndpoint(t *testing.T) {
+	ctx := context.Background()
+	parent := makeDummyTx(t)
+	tx := transaction.NewTransaction()
+	tx.AddInput(&transaction.TransactionInput{
+		SourceTXID:        parent.TxID(),
+		SourceTxOutIndex:  0,
+		SourceTransaction: parent,
+		SequenceNumber:    transaction.DefaultSequenceNumber,
+	})
+	s, _ := script.NewFromHex("006a046e656b74")
+	tx.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: s})
+	txid := tx.TxID().String()
+	wantEF, err := tx.EFHex()
+	if err != nil {
+		t.Fatalf("tx.EFHex: %v", err)
+	}
+
+	var slowHits, fastHits atomic.Int32
+	var gotEF atomic.Bool
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowHits.Add(1)
+		time.Sleep(60 * time.Millisecond)
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["rawTx"] == wantEF {
+			gotEF.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"txid": txid, "txStatus": "SEEN_MULTIPLE_NODES"})
+	}))
+	defer slowSrv.Close()
+
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fastHits.Add(1)
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["rawTx"] == wantEF {
+			gotEF.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"txid": txid, "txStatus": "ACCEPTED_BY_NETWORK"})
+	}))
+	defer fastSrv.Close()
+
+	bcast, _, err := ParseBroadcaster("broadcaster:"+slowSrv.URL+",broadcaster:"+fastSrv.URL, BroadcasterOptions{Client: slowSrv.Client()})
+	if err != nil {
+		t.Fatalf("ParseBroadcaster: %v", err)
+	}
+	// First two broadcasts measure both endpoints; subsequent broadcasts must prefer fastSrv.
+	for range 6 {
+		if err := bcast.Broadcast(ctx, tx); err != nil {
+			t.Fatalf("Broadcast: %v", err)
+		}
+	}
+	if !gotEF.Load() {
+		t.Fatal("expected broadcaster to emit BRC-30 Extended Format (EF) hex")
+	}
+	if fastHits.Load() < 4 || slowHits.Load() > 2 {
+		t.Fatalf("expected EWMA routing to prefer fast endpoint, got fast=%d slow=%d", fastHits.Load(), slowHits.Load())
 	}
 }

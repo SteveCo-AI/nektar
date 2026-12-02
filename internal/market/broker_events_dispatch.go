@@ -81,6 +81,7 @@ func (b *Broker) dispatchVerifiedMarketEvent(ctx context.Context, payload bstack
 	myNet := b.mem.Chain().Network()
 	switch payload.Kind {
 	case bstack.KindWant:
+		b.TouchSellActivity()
 		b.dispatchVerifiedWant(ctx, payload.Body, myNet, nowMs, maxExpMs)
 	case bstack.KindOffer:
 		b.dispatchVerifiedOffer(ctx, payload.Body, myNet, nowMs, maxExpMs)

@@ -32,12 +32,15 @@ type BroadcasterOptions struct {
 }
 
 // BSVBroadcaster is Nektar's single streamlined transaction broadcasting skeleton,
-// backed strictly by the official github.com/bsv-blockchain/go-sdk/transaction/broadcaster
-// client with per-endpoint gobreaker circuit breakers and ARC /txs batch support.
+// sending BRC-30 Extended Format (EF) directly to Arcade v2 / ARC endpoints in a single HTTP RTT
+// (Paper 007 §9), with EWMA fastest-healthy endpoint selection, per-endpoint gobreaker circuit
+// breakers, and ARC /txs batch support.
 type BSVBroadcaster struct {
 	endpoints []*broadcaster.Arc
 	breakers  []*gobreaker.CircuitBreaker[any]
 	urls      []string
+	ewmaNs    []atomic.Int64 // smoothed RTT in nanoseconds (0 = unmeasured)
+	failUntil []atomic.Int64 // unix nanos until failed endpoint is de-prioritized
 	nextIdx   atomic.Uint64
 }
 
@@ -143,6 +146,8 @@ func ParseBroadcaster(spec string, opts BroadcasterOptions) (nwallet.Broadcaster
 		endpoints: endpoints,
 		breakers:  breakers,
 		urls:      urls,
+		ewmaNs:    make([]atomic.Int64, len(endpoints)),
+		failUntil: make([]atomic.Int64, len(endpoints)),
 	}, urls, nil
 }
 
@@ -192,9 +197,89 @@ func (b *BSVBroadcaster) Name() string {
 	return fmt.Sprintf("broadcaster:%s(+%d)", b.urls[0], len(b.urls)-1)
 }
 
-// Broadcast submits tx using the official go-sdk broadcaster.Arc client across configured
-// endpoints (round-robin start + automatic failover on transport/timeout/429/5xx errors).
-// Returns immediately once the BSV Broadcaster accepts the transaction (no blocking 15s poll).
+// encodeTxForArcade returns BRC-30 Extended Format hex whenever all inputs have hydrated
+// SourceTransaction outputs (Paper 007 §9: never strip EF back to raw hex when parent outputs
+// are in hand), falling back to standard BRC-12 raw hex otherwise.
+func encodeTxForArcade(tx *transaction.Transaction) string {
+	if tx == nil {
+		return ""
+	}
+	if len(tx.Inputs) > 0 {
+		if efHex, err := tx.EFHex(); err == nil && efHex != "" {
+			return efHex
+		}
+	}
+	return tx.Hex()
+}
+
+// endpointOrder ranks healthy broadcaster endpoints by lowest EWMA RTT first, de-prioritizing
+// recently failed or circuit-open endpoints while probing unmeasured endpoints once on startup.
+func (b *BSVBroadcaster) endpointOrder() []int {
+	n := len(b.endpoints)
+	order := make([]int, n)
+	for i := range n {
+		order[i] = i
+	}
+	if n <= 1 {
+		return order
+	}
+	nowNs := time.Now().UnixNano()
+	seq := b.nextIdx.Add(1) - 1
+	score := func(idx int) int64 {
+		if idx < len(b.breakers) && b.breakers[idx].State() == gobreaker.StateOpen {
+			return 1<<62 + int64(idx)
+		}
+		if idx < len(b.failUntil) && b.failUntil[idx].Load() > nowNs {
+			return 1<<61 + int64(idx)
+		}
+		ewma := int64(0)
+		if idx < len(b.ewmaNs) {
+			ewma = b.ewmaNs[idx].Load()
+		}
+		if ewma == 0 {
+			// Probe unmeasured endpoints in order during cold start (respecting round-robin tie-break).
+			return int64((uint64(idx) + seq) % uint64(n))
+		}
+		return ewma + 1000
+	}
+	// Insertion sort (n is typically 2-4).
+	for i := 1; i < n; i++ {
+		cur := order[i]
+		curS := score(cur)
+		j := i - 1
+		for j >= 0 && score(order[j]) > curS {
+			order[j+1] = order[j]
+			j--
+		}
+		order[j+1] = cur
+	}
+	return order
+}
+
+func (b *BSVBroadcaster) recordEndpointRTT(idx int, d time.Duration) {
+	if idx < 0 || idx >= len(b.ewmaNs) {
+		return
+	}
+	ns := max(d.Nanoseconds(), int64(time.Microsecond))
+	prev := b.ewmaNs[idx].Load()
+	if prev == 0 {
+		b.ewmaNs[idx].Store(ns)
+		return
+	}
+	// EWMA alpha = 0.25
+	b.ewmaNs[idx].Store((prev*3 + ns) / 4)
+}
+
+func (b *BSVBroadcaster) markEndpointTransientFail(idx int) {
+	if idx < 0 || idx >= len(b.failUntil) {
+		return
+	}
+	b.failUntil[idx].Store(time.Now().Add(30 * time.Second).UnixNano())
+}
+
+// Broadcast submits tx in BRC-30 Extended Format (EF) directly to Arcade v2 / ARC endpoints
+// in a single HTTP RTT, preferring the fastest healthy endpoint (EWMA RTT) with automatic
+// failover on transport/timeout/429/5xx errors.
 func (b *BSVBroadcaster) Broadcast(ctx context.Context, tx *transaction.Transaction) error {
 	if tx == nil {
 		return errors.New("chain: nil transaction")
@@ -203,27 +288,29 @@ func (b *BSVBroadcaster) Broadcast(ctx context.Context, tx *transaction.Transact
 	if n == 0 {
 		return errors.New("chain: no BSV Broadcaster endpoints configured")
 	}
-	start := int((b.nextIdx.Add(1) - 1) % uint64(n))
+	order := b.endpointOrder()
 
 	var lastTransportErr error
-	for i := range n {
+	for _, idx := range order {
 		if ctx.Err() != nil {
 			return fmt.Errorf("%w: %w", nwallet.ErrBroadcastUnknown, ctx.Err())
 		}
-		idx := (start + i) % n
 		ep := b.endpoints[idx]
 		var cb *gobreaker.CircuitBreaker[any]
 		if idx < len(b.breakers) {
 			cb = b.breakers[idx]
 		}
+		t0 := time.Now()
 		done, retryErr, fatalErr := b.broadcastOnEndpoint(ctx, ep, cb, tx)
 		if done {
+			b.recordEndpointRTT(idx, time.Since(t0))
 			return nil
 		}
 		if fatalErr != nil {
 			return fatalErr
 		}
 		if retryErr != nil {
+			b.markEndpointTransientFail(idx)
 			lastTransportErr = retryErr
 		}
 	}
@@ -233,64 +320,141 @@ func (b *BSVBroadcaster) Broadcast(ctx context.Context, tx *transaction.Transact
 	return fmt.Errorf("%w: broadcast failed", nwallet.ErrBroadcastUnknown)
 }
 
+type arcSingleResp struct {
+	Status      int    `json:"status"`
+	TxID        string `json:"txid"`
+	TxStatus    string `json:"txStatus"`
+	Title       string `json:"title"`
+	Detail      string `json:"detail"`
+	ExtraInfo   string `json:"extraInfo"`
+	Description string `json:"description"`
+}
+
+func isAcceptedArcadeStatus(st string) bool {
+	switch strings.ToUpper(strings.TrimSpace(st)) {
+	case "SEEN_MULTIPLE_NODES", "SEEN_ON_NETWORK", "ACCEPTED_BY_NETWORK", "STUMP_PROCESSING",
+		"MINED", "CONFIRMED", "IMMUTABLE", "SUCCESS",
+		"RECEIVED", "STORED", "QUEUED", "ANNOUNCED_TO_NETWORK", "REQUESTED_BY_NETWORK", "SENT_TO_NETWORK":
+		return true
+	}
+	return false
+}
+
+func isRefusedArcadeStatus(st string) bool {
+	switch strings.ToUpper(strings.TrimSpace(st)) {
+	case "REJECTED", "DOUBLE_SPEND_ATTEMPTED", "INVALID", "MALFORMED":
+		return true
+	}
+	return false
+}
+
 func (b *BSVBroadcaster) broadcastOnEndpoint(ctx context.Context, ep *broadcaster.Arc, cb *gobreaker.CircuitBreaker[any], tx *transaction.Transaction) (bool, error, error) {
 	if cb != nil && cb.State() == gobreaker.StateOpen {
 		return false, fmt.Errorf("%s: circuit breaker open", ep.ApiUrl), nil
 	}
-	success, failure, cbErr := executeEndpointBroadcast(ctx, ep, cb, tx)
-	if errors.Is(cbErr, gobreaker.ErrOpenState) || errors.Is(cbErr, gobreaker.ErrTooManyRequests) {
-		return false, fmt.Errorf("%s: %w", ep.ApiUrl, cbErr), nil
+	rawTx := encodeTxForArcade(tx)
+	txid := tx.TxID().String()
+	statusCode, respBody, reqErr := postSingleTxWithBreaker(ctx, ep, cb, rawTx)
+	if errors.Is(reqErr, gobreaker.ErrOpenState) || errors.Is(reqErr, gobreaker.ErrTooManyRequests) {
+		return false, fmt.Errorf("%s: %w", ep.ApiUrl, reqErr), nil
 	}
-	if success != nil {
-		return true, nil, nil
+	if reqErr != nil {
+		return false, fmt.Errorf("%s: %w", ep.ApiUrl, reqErr), nil
 	}
-	if failure == nil {
-		return false, fmt.Errorf("%s: empty broadcaster response", ep.ApiUrl), nil
-	}
-	// Treat idempotent "already known" responses as broadcast success.
-	if nwallet.IsAlreadyKnownBroadcastError(errors.New(failure.Description)) {
-		return true, nil, nil
-	}
-	// Teranode/BSV Association Arcade emits newer statuses (notably SEEN_MULTIPLE_NODES)
-	// that go-sdk's ArcStatus switch maps to ERR_INVALID_RESPONSE ("unknown transaction status").
-	// Resolve the authoritative status directly from GET /tx/{txid} on the same endpoint so
-	// propagated transactions (especially incoming BRC-29 re-broadcasts) never stall in "sending".
-	if strings.TrimSpace(failure.Code) == "ERR_INVALID_RESPONSE" {
-		if accepted, refusedErr := b.resolveInvalidResponseStatus(ctx, ep, tx.TxID().String(), failure.Description); accepted || refusedErr != nil {
-			return accepted, nil, refusedErr
-		}
-	}
-	if isRetryableBroadcasterFailure(failure) {
-		return false, fmt.Errorf("%s [%s]: %s", ep.ApiUrl, failure.Code, failure.Description), nil
-	}
-	// Deterministic tx-level refusal (4xx / REJECTED / DOUBLE_SPEND_ATTEMPTED / mismatch):
-	// stop immediately without spamming failover endpoints.
-	return false, nil, fmt.Errorf("broadcaster %s refused tx %s [%s]: %s", ep.ApiUrl, tx.TxID().String(), failure.Code, failure.Description)
+	return b.interpretSingleTxResponse(ctx, ep, txid, statusCode, respBody)
 }
 
-func executeEndpointBroadcast(ctx context.Context, ep *broadcaster.Arc, cb *gobreaker.CircuitBreaker[any], tx *transaction.Transaction) (*transaction.BroadcastSuccess, *transaction.BroadcastFailure, error) {
+func postSingleTxWithBreaker(ctx context.Context, ep *broadcaster.Arc, cb *gobreaker.CircuitBreaker[any], rawTx string) (int, []byte, error) {
+	doPost := func() (int, []byte, error) {
+		payload, err := json.Marshal(arcBatchReq{RawTx: rawTx})
+		if err != nil {
+			return 0, nil, err
+		}
+		reqURL := strings.TrimRight(ep.ApiUrl, "/") + "/tx"
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, reqURL, bytes.NewReader(payload))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if ep.ApiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+ep.ApiKey)
+		}
+		cli := ep.Client
+		if cli == nil {
+			cli = defaultBroadcasterHTTPClient
+		}
+		resp, err := cli.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		body, rErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if rErr != nil {
+			return resp.StatusCode, nil, rErr
+		}
+		return resp.StatusCode, body, nil
+	}
 	if cb == nil {
-		success, failure := ep.BroadcastCtx(ctx, tx)
-		return success, failure, nil
+		return doPost()
 	}
 	var (
-		success *transaction.BroadcastSuccess
-		failure *transaction.BroadcastFailure
+		code int
+		body []byte
 	)
 	_, cbErr := cb.Execute(func() (any, error) {
-		success, failure = ep.BroadcastCtx(ctx, tx)
-		if success != nil {
-			return nil, nil
+		var err error
+		code, body, err = doPost()
+		if err != nil {
+			return nil, err
 		}
-		if failure == nil {
-			return nil, errors.New("empty broadcaster response")
-		}
-		if isRetryableBroadcasterFailure(failure) && strings.TrimSpace(failure.Code) != "ERR_INVALID_RESPONSE" {
-			return nil, fmt.Errorf("%s: %s", failure.Code, failure.Description)
+		if code == http.StatusTooManyRequests || code >= 500 {
+			return nil, fmt.Errorf("HTTP %d", code)
 		}
 		return nil, nil
 	})
-	return success, failure, cbErr
+	if cbErr != nil && code == 0 {
+		return 0, nil, cbErr
+	}
+	return code, body, nil
+}
+
+func (b *BSVBroadcaster) interpretSingleTxResponse(ctx context.Context, ep *broadcaster.Arc, txid string, statusCode int, body []byte) (bool, error, error) {
+	var parsed arcSingleResp
+	_ = json.Unmarshal(body, &parsed)
+	detail := strings.TrimSpace(strings.Join([]string{parsed.Title, parsed.Detail, parsed.ExtraInfo, parsed.Description}, " "))
+	if detail == "" {
+		detail = strings.TrimSpace(string(body))
+	}
+	if nwallet.IsAlreadyKnownBroadcastError(errors.New(detail)) {
+		return true, nil, nil
+	}
+	if isRefusedArcadeStatus(parsed.TxStatus) {
+		return false, nil, fmt.Errorf("broadcaster %s refused tx %s [%s]: %s", ep.ApiUrl, txid, parsed.TxStatus, detail)
+	}
+	if statusCode >= 200 && statusCode < 300 {
+		if parsed.TxID != "" && !strings.EqualFold(strings.TrimSpace(parsed.TxID), txid) {
+			return false, nil, fmt.Errorf("broadcaster %s acknowledged %s, expected %s", ep.ApiUrl, parsed.TxID, txid)
+		}
+		if parsed.TxStatus == "" || isAcceptedArcadeStatus(parsed.TxStatus) {
+			return true, nil, nil
+		}
+		if accepted, refusedErr := b.resolveInvalidResponseStatus(ctx, ep, txid, detail); accepted || refusedErr != nil {
+			return accepted, nil, refusedErr
+		}
+		return false, fmt.Errorf("%s [%s]: %s", ep.ApiUrl, parsed.TxStatus, detail), nil
+	}
+	if statusCode == http.StatusTooManyRequests || statusCode >= 500 {
+		return false, fmt.Errorf("%s [HTTP %d]: %s", ep.ApiUrl, statusCode, detail), nil
+	}
+	f := &transaction.BroadcastFailure{
+		Code:        fmt.Sprintf("%d", statusCode),
+		Description: detail,
+	}
+	if isRetryableBroadcasterFailure(f) {
+		return false, fmt.Errorf("%s [HTTP %d]: %s", ep.ApiUrl, statusCode, detail), nil
+	}
+	return false, nil, fmt.Errorf("broadcaster %s refused tx %s [HTTP %d]: %s", ep.ApiUrl, txid, statusCode, detail)
 }
 
 func (b *BSVBroadcaster) resolveInvalidResponseStatus(ctx context.Context, ep *broadcaster.Arc, txid, fallbackDesc string) (bool, error) {
@@ -298,19 +462,41 @@ func (b *BSVBroadcaster) resolveInvalidResponseStatus(ctx context.Context, ep *b
 	if !ok {
 		return false, nil
 	}
-	switch strings.ToUpper(st) {
-	case "SEEN_MULTIPLE_NODES", "SEEN_ON_NETWORK", "ACCEPTED_BY_NETWORK",
-		"MINED", "CONFIRMED", "IMMUTABLE", "SUCCESS",
-		"RECEIVED", "STORED", "QUEUED", "ANNOUNCED_TO_NETWORK", "REQUESTED_BY_NETWORK", "SENT_TO_NETWORK":
+	if isAcceptedArcadeStatus(st) {
 		return true, nil
-	case "REJECTED", "DOUBLE_SPEND_ATTEMPTED", "INVALID", "MALFORMED":
+	}
+	if isRefusedArcadeStatus(st) {
 		if extra == "" {
 			extra = fallbackDesc
 		}
 		return false, fmt.Errorf("broadcaster %s refused tx %s [%s]: %s", ep.ApiUrl, txid, st, extra)
-	default:
-		return false, nil
 	}
+	return false, nil
+}
+
+// Status queries configured BSV Broadcaster endpoints (fastest healthy first) for immediate
+// network propagation status of txid without sleeping for third-party block explorers.
+func (b *BSVBroadcaster) Status(ctx context.Context, txid string) (accepted bool, txStatus string, err error) {
+	if ctx.Err() != nil {
+		return false, "", ctx.Err()
+	}
+	for _, idx := range b.endpointOrder() {
+		ep := b.endpoints[idx]
+		if ep == nil {
+			continue
+		}
+		st, extra, ok := b.queryEndpointStatus(ctx, ep, txid)
+		if !ok {
+			continue
+		}
+		if isAcceptedArcadeStatus(st) {
+			return true, st, nil
+		}
+		if isRefusedArcadeStatus(st) {
+			return false, st, fmt.Errorf("broadcaster %s refused tx %s [%s]: %s", ep.ApiUrl, txid, st, extra)
+		}
+	}
+	return false, "", nil
 }
 
 type arcBatchReq struct {
@@ -354,23 +540,22 @@ func (b *BSVBroadcaster) tryBroadcastBatchHTTP(ctx context.Context, txs []*trans
 	reqItems := make([]arcBatchReq, len(txs))
 	for i, tx := range txs {
 		if tx != nil {
-			reqItems[i] = arcBatchReq{RawTx: tx.Hex()}
+			reqItems[i] = arcBatchReq{RawTx: encodeTxForArcade(tx)}
 		}
 	}
 	payload, mErr := json.Marshal(reqItems)
 	if mErr != nil {
 		return nil, false
 	}
-	n := len(b.endpoints)
-	start := int((b.nextIdx.Add(1) - 1) % uint64(n))
-	for attempt := range n {
-		idx := (start + attempt) % n
+	for _, idx := range b.endpointOrder() {
 		if idx < len(b.breakers) && b.breakers[idx].State() == gobreaker.StateOpen {
 			continue
 		}
 		ep := b.endpoints[idx]
+		t0 := time.Now()
 		body, statusCode, err := postBatchToEndpoint(ctx, ep, payload)
 		if err != nil {
+			b.markEndpointTransientFail(idx)
 			continue
 		}
 		if statusCode == http.StatusNotFound || statusCode == http.StatusMethodNotAllowed {
@@ -378,12 +563,16 @@ func (b *BSVBroadcaster) tryBroadcastBatchHTTP(ctx context.Context, txs []*trans
 			return nil, false
 		}
 		if statusCode < 200 || statusCode >= 300 {
+			if statusCode == http.StatusTooManyRequests || statusCode >= 500 {
+				b.markEndpointTransientFail(idx)
+			}
 			continue
 		}
 		var items []arcBatchItemResp
 		if json.Unmarshal(body, &items) != nil || len(items) != len(txs) {
 			continue
 		}
+		b.recordEndpointRTT(idx, time.Since(t0))
 		errs := make([]error, len(txs))
 		for i, it := range items {
 			errs[i] = classifyBatchItemStatus(ep.ApiUrl, i, it)

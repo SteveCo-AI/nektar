@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -81,17 +82,53 @@ func (t *WitnessedTracker) fetchAndLinkHeader(ctx context.Context, height uint32
 	if t.linkWindow > 1 && height >= t.linkWindow-1 {
 		start = height - (t.linkWindow - 1)
 	}
+	winLen := int(height-start) + 1
+	type slotRes struct {
+		entry   cachedHeader
+		fetched bool
+		err     error
+	}
+	slots := make([]slotRes, winLen)
+	wCtx, wCancel := context.WithCancel(ctx)
+	defer wCancel()
 
-	window := make([]cachedHeader, 0, int(height-start)+1)
+	// Resolve all uncached heights in the linkWindow concurrently (6x RTT -> 1x RTT on cold heights)
+	// while preserving strict sequential Prev-hash linkage and cumulative PoW validation below.
+	var wg sync.WaitGroup
+	for i := range winLen {
+		h := start + uint32(i)
+		allowCache := useCache && h < height
+		if allowCache {
+			if entry, ok := t.getCachedHeader(h); ok {
+				slots[i] = slotRes{entry: entry, fetched: false}
+				continue
+			}
+		}
+		wg.Add(1)
+		go func(idx int, wantH uint32) {
+			defer wg.Done()
+			entry, err := t.fetchConsensusHeader(wCtx, wantH)
+			if err != nil {
+				slots[idx].err = err
+				wCancel()
+				return
+			}
+			slots[idx] = slotRes{entry: entry, fetched: true}
+		}(i, h)
+	}
+	wg.Wait()
+
+	window := make([]cachedHeader, 0, winLen)
 	var toStore []cachedHeader
 	cumWork := new(big.Int)
 
-	for h := start; h <= height; h++ {
-		entry, fetched, err := t.resolveWindowHeader(ctx, h, useCache && h < height)
-		if err != nil {
-			return cachedHeader{}, false, err
+	for i := range winLen {
+		if slots[i].err != nil {
+			return cachedHeader{}, false, slots[i].err
 		}
-		if fetched {
+		h := start + uint32(i)
+		entry := slots[i].entry
+		if slots[i].fetched {
 			toStore = append(toStore, entry)
 		}
 		if len(window) > 0 && entry.hdr.Prev != window[len(window)-1].hdr.Hash {
@@ -118,20 +155,8 @@ func (t *WitnessedTracker) fetchAndLinkHeader(ctx context.Context, height uint32
 	targetEntry := window[len(window)-1]
 	reorgHandled := t.detectWindowReorg(ctx, height, toStore, targetEntry)
 	t.putCachedHeaders(toStore)
+	t.persistDeepHeadersIfNeeded(toStore)
 	return targetEntry, reorgHandled, nil
-}
-
-func (t *WitnessedTracker) resolveWindowHeader(ctx context.Context, h uint32, allowCache bool) (cachedHeader, bool, error) {
-	if allowCache {
-		if entry, ok := t.getCachedHeader(h); ok {
-			return entry, false, nil
-		}
-	}
-	entry, err := t.fetchConsensusHeader(ctx, h)
-	if err != nil {
-		return cachedHeader{}, false, err
-	}
-	return entry, true, nil
 }
 
 func (t *WitnessedTracker) checkWindowWorkFloor(start, height uint32, count int, cumWork *big.Int) error {

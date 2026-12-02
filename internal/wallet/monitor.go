@@ -9,18 +9,23 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/kryptokrates/nektar/internal/core"
 )
 
+const monitorProofConcurrency = 8
+
 // Monitor runs wallet lifecycle tasks (AbortAbandoned, SendWaiting, CheckForProofs, UnFail)
 // alongside rate-limited WhatsOnChain scanning for external deposits to FundAddress().
 type Monitor struct {
-	engine   *Engine
-	httpCli  *http.Client
-	mu       sync.Mutex
-	lastScan time.Time
-	backoff  *core.KeyBackoff[string]
+	engine          *Engine
+	httpCli         *http.Client
+	mu              sync.Mutex
+	lastScan        time.Time
+	lastObservedTip uint32
+	lastProofTip    map[string]uint32 // txid -> highest chain tip where tx was verified still unmined
+	backoff         *core.KeyBackoff[string]
 }
 
 func newMonitor(e *Engine) *Monitor {
@@ -33,10 +38,60 @@ func newMonitor(e *Engine) *Monitor {
 		}
 	}
 	return &Monitor{
-		engine:  e,
-		httpCli: core.SafeHTTPClientForNetwork(netName, 15*time.Second),
-		backoff: core.NewKeyBackoff[string](16384, 30*time.Second, 30*time.Minute),
+		engine:       e,
+		httpCli:      core.SafeHTTPClientForNetwork(netName, 15*time.Second),
+		lastProofTip: make(map[string]uint32, 64),
+		backoff:      core.NewKeyBackoff[string](16384, 30*time.Second, 30*time.Minute),
 	}
+}
+
+func (m *Monitor) currentTipForProofGate(ctx context.Context) (uint32, bool) {
+	if m == nil || m.engine == nil || m.engine.cfg.InMemoryStore || m.engine.svc == nil {
+		return 0, false
+	}
+	tip, err := m.engine.svc.CurrentHeight(ctx)
+	if err != nil || tip == 0 {
+		return 0, false
+	}
+	m.mu.Lock()
+	if m.lastObservedTip > 0 && tip < m.lastObservedTip {
+		// Reorg/tip regression: invalidate cached unmined checks.
+		clear(m.lastProofTip)
+	}
+	m.lastObservedTip = tip
+	m.mu.Unlock()
+	return tip, true
+}
+
+func (m *Monitor) shouldSkipProofAtTip(txid string, tip uint32) bool {
+	if tip == 0 || txid == "" {
+		return false
+	}
+	m.mu.Lock()
+	checked, ok := m.lastProofTip[txid]
+	m.mu.Unlock()
+	return ok && checked >= tip
+}
+
+func (m *Monitor) markUnminedAtTip(txid string, tip uint32) {
+	if tip == 0 || txid == "" {
+		return
+	}
+	m.mu.Lock()
+	if len(m.lastProofTip) > 4096 {
+		clear(m.lastProofTip)
+	}
+	m.lastProofTip[txid] = tip
+	m.mu.Unlock()
+}
+
+func (m *Monitor) clearProofTip(txid string) {
+	if txid == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.lastProofTip, txid)
+	m.mu.Unlock()
 }
 
 func (m *Monitor) run(ctx context.Context) {
@@ -258,23 +313,64 @@ func (m *Monitor) SendWaiting(ctx context.Context) (int, error) {
 	return sent, firstErr
 }
 
+type unprovRow struct {
+	id   int64
+	txid string
+}
+
+type proofLookupResult struct {
+	row        unprovRow
+	mp         *transaction.MerklePath
+	height     uint32
+	blockHash  string
+	merkleRoot string
+	found      bool
+	err        error
+}
+
 // CheckForProofs polls Broadcaster/Chain for MerklePaths on unproven transactions, verifies roots
 // against Tracker, promotes completed rows, notifies OnTxMined listeners, and wakes FuelKeeper.
 func (m *Monitor) CheckForProofs(ctx context.Context) (int, error) {
 	if m.engine == nil || m.engine.readDB == nil || m.engine.cfg.Tracker == nil {
 		return 0, nil
 	}
+	cands, err := m.loadUnprovenCandidates(ctx)
+	if err != nil || len(cands) == 0 {
+		return 0, err
+	}
+	tip, useTipGate := m.currentTipForProofGate(ctx)
+	pending := m.filterPendingAtTip(cands, tip, useTipGate)
+	if len(pending) == 0 {
+		return 0, nil
+	}
+
+	results := m.lookupProofsConcurrent(ctx, pending)
+
+	proved := 0
+	var firstErr error
+	for _, res := range results {
+		didProve, applyErr := m.applyProofLookupResult(ctx, res, tip, useTipGate)
+		if applyErr != nil && firstErr == nil {
+			firstErr = applyErr
+		}
+		if didProve {
+			proved++
+		}
+	}
+	if proved > 0 {
+		m.engine.fuel.Wake()
+	}
+	return proved, firstErr
+}
+
+func (m *Monitor) loadUnprovenCandidates(ctx context.Context) ([]unprovRow, error) {
 	rows, err := m.engine.readDB.QueryContext(ctx,
 		`SELECT id, txid FROM wallet_txs WHERE status = 'unproven' AND txid != '' ORDER BY id ASC LIMIT 250`,
 	)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	type unprovRow struct {
-		id   int64
-		txid string
-	}
 	var cands []unprovRow
 	for rows.Next() {
 		var r unprovRow
@@ -282,81 +378,113 @@ func (m *Monitor) CheckForProofs(ctx context.Context) (int, error) {
 			cands = append(cands, r)
 		}
 	}
-	if rErr := rows.Err(); rErr != nil {
-		return 0, rErr
-	}
-	_ = rows.Close()
+	return cands, rows.Err()
+}
 
-	proved := 0
-	var firstErr error
+func (m *Monitor) filterPendingAtTip(cands []unprovRow, tip uint32, useTipGate bool) []unprovRow {
+	pending := make([]unprovRow, 0, len(cands))
 	for _, c := range cands {
-		mp, h, ok, pErr := m.engine.svc.lookupProof(ctx, c.txid)
-		if pErr != nil {
-			if firstErr == nil {
-				firstErr = pErr
-			}
+		if useTipGate && m.shouldSkipProofAtTip(c.txid, tip) {
 			continue
 		}
-		if !ok || mp == nil {
-			continue
-		}
-		if h == 0 {
-			h = mp.BlockHeight
-		}
-		txHash, hErr := chainhash.NewHashFromHex(c.txid)
-		if hErr != nil {
-			continue
-		}
-		root, rErr := mp.ComputeRoot(txHash)
-		if rErr != nil || root == nil {
-			continue
-		}
-		rootHex := root.String()
-		hdr, hdrErr := m.engine.svc.ChainHeaderByHeight(ctx, h)
-		if hdrErr != nil && !m.engine.cfg.InMemoryStore {
-			if firstErr == nil {
-				firstErr = hdrErr
-			}
-			continue
-		}
-		if !rootsAgree(hdr, rootHex, m.engine.cfg.InMemoryStore) {
-			continue
-		}
-		blockHash, bErr := normalizeHeaderBlockHash(hdr, h, m.engine.cfg.InMemoryStore)
-		if bErr != nil {
-			continue
-		}
+		pending = append(pending, c)
+	}
+	return pending
+}
 
-		m.engine.txCache.Delete(c.txid)
-		txObj, _ := m.engine.LoadParsedTx(ctx, c.txid)
-		if txObj != nil {
-			txObj.MerklePath = mp
-		}
-		if err := m.engine.promoteTxStatusAtomic(ctx, promoteTxRequest{
-			dbTxRowID:  c.id,
-			txid:       c.txid,
-			newStatus:  StatusCompleted,
-			txObj:      txObj,
-			mp:         mp,
-			height:     h,
-			blockHash:  blockHash,
-			merkleRoot: rootHex,
-		}); err != nil {
-			if firstErr == nil {
-				firstErr = err
+func (m *Monitor) lookupProofsConcurrent(ctx context.Context, pending []unprovRow) []proofLookupResult {
+	results := make([]proofLookupResult, len(pending))
+	sem := make(chan struct{}, monitorProofConcurrency)
+	var wg sync.WaitGroup
+	for i, c := range pending {
+		wg.Add(1)
+		go func(idx int, cand unprovRow) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = proofLookupResult{row: cand, err: ctx.Err()}
+				return
 			}
-			continue
-		}
-		if txObj != nil {
-			m.engine.txCache.Put(c.txid, txObj)
-		}
-		proved++
-		if m.engine.cfg.OnTxMined != nil {
-			m.engine.cfg.OnTxMined(c.txid, h, mp)
-		}
+			results[idx] = m.verifyProofForCandidate(ctx, cand)
+		}(i, c)
 	}
-	if proved > 0 {
-		m.engine.fuel.Wake()
+	wg.Wait()
+	return results
+}
+
+func (m *Monitor) verifyProofForCandidate(ctx context.Context, cand unprovRow) proofLookupResult {
+	mp, h, ok, pErr := m.engine.svc.lookupProof(ctx, cand.txid)
+	if pErr != nil || !ok || mp == nil {
+		return proofLookupResult{row: cand, err: pErr}
 	}
-	return proved, firstErr
+	if h == 0 {
+		h = mp.BlockHeight
+	}
+	txHash, hErr := chainhash.NewHashFromHex(cand.txid)
+	if hErr != nil {
+		return proofLookupResult{row: cand}
+	}
+	root, rErr := mp.ComputeRoot(txHash)
+	if rErr != nil || root == nil {
+		return proofLookupResult{row: cand}
+	}
+	rootHex := root.String()
+	hdr, hdrErr := m.engine.svc.ChainHeaderByHeight(ctx, h)
+	if hdrErr != nil && !m.engine.cfg.InMemoryStore {
+		return proofLookupResult{row: cand, err: hdrErr}
+	}
+	if !rootsAgree(hdr, rootHex, m.engine.cfg.InMemoryStore) {
+		return proofLookupResult{row: cand}
+	}
+	blockHash, bErr := normalizeHeaderBlockHash(hdr, h, m.engine.cfg.InMemoryStore)
+	if bErr != nil {
+		return proofLookupResult{row: cand}
+	}
+	return proofLookupResult{
+		row:        cand,
+		mp:         mp,
+		height:     h,
+		blockHash:  blockHash,
+		merkleRoot: rootHex,
+		found:      true,
+	}
+}
+
+func (m *Monitor) applyProofLookupResult(ctx context.Context, res proofLookupResult, tip uint32, useTipGate bool) (bool, error) {
+	if res.err != nil {
+		return false, res.err
+	}
+	if !res.found || res.mp == nil {
+		if useTipGate {
+			m.markUnminedAtTip(res.row.txid, tip)
+		}
+		return false, nil
+	}
+	m.clearProofTip(res.row.txid)
+	m.engine.txCache.Delete(res.row.txid)
+	txObj, _ := m.engine.LoadParsedTx(ctx, res.row.txid)
+	if txObj != nil {
+		txObj.MerklePath = res.mp
+	}
+	if err := m.engine.promoteTxStatusAtomic(ctx, promoteTxRequest{
+		dbTxRowID:  res.row.id,
+		txid:       res.row.txid,
+		newStatus:  StatusCompleted,
+		txObj:      txObj,
+		mp:         res.mp,
+		height:     res.height,
+		blockHash:  res.blockHash,
+		merkleRoot: res.merkleRoot,
+	}); err != nil {
+		return false, err
+	}
+	if txObj != nil {
+		m.engine.txCache.Put(res.row.txid, txObj)
+	}
+	if m.engine.cfg.OnTxMined != nil {
+		m.engine.cfg.OnTxMined(res.row.txid, res.height, res.mp)
+	}
+	return true, nil
 }

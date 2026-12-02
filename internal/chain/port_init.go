@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -68,6 +69,9 @@ func (p *Port) initLiveNetwork(cfg Config) error {
 		wt, err := NewWitnessedTrackerFromSpec(netName, spec, chainSpec, settleSpec, p.httpClient)
 		if err != nil {
 			return fmt.Errorf("chain: witnessed header tracker: %w", err)
+		}
+		if strings.TrimSpace(cfg.DataDir) != "" && (netName == "main" || netName == "testnet") {
+			wt.AttachDiskCache(filepath.Join(cfg.DataDir, "headers-pow-cache.bin"))
 		}
 		p.witnessed = wt
 		p.tracker = wt

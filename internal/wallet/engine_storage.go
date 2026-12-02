@@ -641,6 +641,50 @@ func (e *Engine) SendNoSendTx(ctx context.Context, txid string) error {
 	return nil
 }
 
+// MarkNoSendSubmitted promotes a previously prepared NoSend transaction to StatusUnproven
+// after the counterparty has verified and broadcast it (Paper 011 §10 / BRC-105 payee-broadcasts-once),
+// preventing ReconcileOrphanedNoSend from aborting it while keeping its change UTXO spendable.
+func (e *Engine) MarkNoSendSubmitted(ctx context.Context, txid string) error {
+	if e.sqlDB == nil || txid == "" {
+		return nil
+	}
+	var rowID int64
+	var status string
+	var extSpend, feeSats int64
+	if err := e.readDB.QueryRowContext(ctx,
+		`SELECT id, status, external_spend, fee_sats FROM wallet_txs WHERE txid = ? ORDER BY id DESC LIMIT 1`,
+		txid,
+	).Scan(&rowID, &status, &extSpend, &feeSats); err != nil {
+		return fmt.Errorf("wallet: nosend tx %s not found: %w", txid, err)
+	}
+	if status == StatusCompleted || status == StatusUnproven {
+		return nil
+	}
+	if status != StatusNoSend {
+		return nil
+	}
+	txObj, _ := e.LoadParsedTx(ctx, txid)
+	if e.cfg.SpendGuardCheck != nil && !isOverrideGuard(ctx) {
+		if feeSats <= 0 && txObj != nil {
+			feeSats = int64(ComputeTxFee(txObj))
+		}
+		_ = e.cfg.SpendGuardCheck(uint64(max(feeSats, 0)), uint64(max(extSpend, 0)))
+	}
+	if err := e.promoteTxStatusAtomic(ctx, promoteTxRequest{
+		dbTxRowID: rowID,
+		txid:      txid,
+		newStatus: StatusUnproven,
+		txObj:     txObj,
+	}); err != nil {
+		return err
+	}
+	if txObj != nil {
+		e.txCache.Put(txid, txObj)
+	}
+	e.fuel.Wake()
+	return nil
+}
+
 // ReconcileOrphanedNoSend reclaims nosend transactions abandoned past ReservationTTL.
 func (e *Engine) ReconcileOrphanedNoSend(ctx context.Context) (int, error) {
 	if e.sqlDB == nil {

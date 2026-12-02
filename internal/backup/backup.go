@@ -18,6 +18,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -416,12 +417,11 @@ func CreateEncryptedArchiveToFile(
 
 	var members []stagedMember
 	addStaged := func(arcName, diskPath string) error {
-		cs, cErr := hashFileStream(diskPath)
-		if cErr != nil {
-			return cErr
+		fi, sErr := os.Stat(diskPath)
+		if sErr != nil {
+			return sErr
 		}
-		manifest.Files[arcName] = cs
-		members = append(members, stagedMember{name: arcName, path: diskPath, size: cs.Size})
+		members = append(members, stagedMember{name: arcName, path: diskPath, size: fi.Size()})
 		return nil
 	}
 
@@ -450,16 +450,8 @@ func CreateEncryptedArchiveToFile(
 		return nil, 0, "", err
 	}
 
-	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return nil, 0, "", err
-	}
-	manifestPath := filepath.Join(tmpDir, "manifest.json")
-	if err := os.WriteFile(manifestPath, manifestBytes, 0o600); err != nil {
-		return nil, 0, "", err
-	}
-	members = append(members, stagedMember{name: "manifest.json", path: manifestPath, size: int64(len(manifestBytes))})
-
+	// Stream all staged members once through inline SHA-256 -> tar -> parallel zstd -> chunked AES-256-GCM,
+	// emitting manifest.json as the final tar entry so large SQLite snapshots are never read twice.
 	outSize, outHash, err := writeEncryptedArchiveFile(ctx, port.WalletInterface(), manifest, members, now, dstPath)
 	if err != nil {
 		return nil, 0, "", err
@@ -668,7 +660,7 @@ func writeEncryptedArchiveFile(
 		_ = outFile.Close()
 		return 0, "", err
 	}
-	if err := streamTarMembersEncrypted(outWriter, gcm, baseNonce, hdrJSON, members, now); err != nil {
+	if err := streamTarMembersEncrypted(outWriter, gcm, baseNonce, hdrJSON, manifest, members, now); err != nil {
 		_ = outFile.Close()
 		return 0, "", err
 	}
@@ -699,22 +691,40 @@ func streamTarMembersEncrypted(
 	outWriter io.Writer,
 	gcm cipher.AEAD,
 	baseNonce, hdrJSON []byte,
+	manifest *Manifest,
 	members []stagedMember,
 	now int64,
 ) error {
 	encWriter := newChunkedGCMWriter(outWriter, gcm, baseNonce, hdrJSON)
-	zw, err := zstd.NewWriter(encWriter, zstd.WithEncoderLevel(zstd.SpeedDefault))
+	zw, err := zstd.NewWriter(
+		encWriter,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(runtime.NumCPU()),
+	)
 	if err != nil {
 		return fmt.Errorf("backup: zstd writer: %w", err)
 	}
 	tw := tar.NewWriter(zw)
-	copyBuf := make([]byte, 64<<10)
+	copyBuf := make([]byte, 256<<10)
 	for _, m := range members {
-		if err := writeTarMember(tw, m, now, copyBuf); err != nil {
+		cs, err := writeTarMemberAndHash(tw, m, now, copyBuf)
+		if err != nil {
 			_ = tw.Close()
 			_ = zw.Close()
 			return err
 		}
+		manifest.Files[m.name] = cs
+	}
+	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		_ = tw.Close()
+		_ = zw.Close()
+		return err
+	}
+	if err := writeTarBytes(tw, "manifest.json", manifestBytes, now); err != nil {
+		_ = tw.Close()
+		_ = zw.Close()
+		return err
 	}
 	if err := tw.Close(); err != nil {
 		_ = zw.Close()
@@ -726,7 +736,7 @@ func streamTarMembersEncrypted(
 	return encWriter.Close()
 }
 
-func writeTarMember(tw *tar.Writer, m stagedMember, now int64, copyBuf []byte) error {
+func writeTarMemberAndHash(tw *tar.Writer, m stagedMember, now int64, copyBuf []byte) (FileChecksum, error) {
 	hdr := &tar.Header{
 		Name:    m.name,
 		Mode:    0o600,
@@ -734,14 +744,38 @@ func writeTarMember(tw *tar.Writer, m stagedMember, now int64, copyBuf []byte) e
 		ModTime: time.Unix(now, 0).UTC(),
 	}
 	if err := tw.WriteHeader(hdr); err != nil {
-		return err
+		return FileChecksum{}, err
 	}
 	f, err := os.Open(m.path)
 	if err != nil {
-		return err
+		return FileChecksum{}, err
 	}
 	defer f.Close()
-	_, err = io.CopyBuffer(tw, io.LimitReader(f, m.size), copyBuf)
+	h := sha256.New()
+	written, err := io.CopyBuffer(io.MultiWriter(tw, h), io.LimitReader(f, m.size), copyBuf)
+	if err != nil {
+		return FileChecksum{}, err
+	}
+	if written != m.size {
+		return FileChecksum{}, fmt.Errorf("backup: short read staging %s (%d/%d bytes)", m.name, written, m.size)
+	}
+	return FileChecksum{
+		Size:   written,
+		SHA256: hex.EncodeToString(h.Sum(nil)),
+	}, nil
+}
+
+func writeTarBytes(tw *tar.Writer, name string, data []byte, now int64) error {
+	hdr := &tar.Header{
+		Name:    name,
+		Mode:    0o600,
+		Size:    int64(len(data)),
+		ModTime: time.Unix(now, 0).UTC(),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		return err
+	}
+	_, err := tw.Write(data)
 	return err
 }
 
@@ -1248,24 +1282,6 @@ func vacuumSQLiteFileInto(ctx context.Context, srcPath, dstPath string) error {
 	escaped := strings.ReplaceAll(dstPath, "'", "''")
 	_, err = db.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped))
 	return err
-}
-
-func hashFileStream(path string) (FileChecksum, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return FileChecksum{}, err
-	}
-	defer f.Close()
-	h := sha256.New()
-	buf := make([]byte, 64<<10)
-	n, err := io.CopyBuffer(h, f, buf)
-	if err != nil {
-		return FileChecksum{}, err
-	}
-	return FileChecksum{
-		Size:   n,
-		SHA256: hex.EncodeToString(h.Sum(nil)),
-	}, nil
 }
 
 func copyFileStream(src, dst string) error {

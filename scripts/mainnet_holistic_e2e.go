@@ -38,6 +38,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/backup"
@@ -128,7 +129,7 @@ func main() {
 	overlayURL := flag.String("overlay", "https://overlay.nektar.run", "Live Mainnet Overlay Hub URL")
 	nodeADir := flag.String("node-a-dir", defaultDirA, "Persistent funded Mainnet Node A data directory")
 	returnTo := flag.String("return-to", "", "Required BSV Mainnet P2PKH address to sweep remaining sats back to")
-	fundNodeBSats := flag.Uint64("fund-b-sats", 6000, "Satoshis transferred from Node A to NAT-only Node B")
+	fundNodeBSats := flag.Uint64("fund-b-sats", 2000, "Satoshis transferred from Node A to NAT-only Node B via direct BRC-29 AtomicBEEF")
 	reportPath := flag.String("report", "", "Optional path to write JSON acceptance report")
 	waitBweb := flag.Bool("wait-bweb", false, "Wait for 1 Mainnet block to publish a live bweb site (adds ~10 min)")
 	sweepOnlyOnPass := flag.Bool("sweep-only-on-pass", false, "Only sweep Node A back to -return-to when all prior phases pass (always recovers ephemeral Node B back to Node A on failure)")
@@ -247,25 +248,34 @@ func main() {
 		}
 		sweepExecuted = true
 		t9 := time.Now()
+		var sweepMu sync.Mutex
 		var sweepErrs []string
 		var sweepTxs []string
 		var totalSwept uint64
+
+		stopBroker := func(n *liveNode) {
+			if n != nil && n.broker != nil {
+				n.broker.Stop()
+				n.broker = nil
+			}
+		}
+		var stopWG sync.WaitGroup
+		stopWG.Add(2)
+		go func() { defer stopWG.Done(); stopBroker(nodeB) }()
+		go func() { defer stopWG.Done(); stopBroker(nodeA) }()
+		stopWG.Wait()
 
 		sweepNode := func(label string, n *liveNode, destAddr string) {
 			if n == nil || n.port == nil || destAddr == "" {
 				return
 			}
-			// Stop broker first so no background worker reserves UTXOs during sweep.
-			if n.broker != nil {
-				n.broker.Stop()
-				n.broker = nil
-			}
 			sCtx, sCancel := context.WithTimeout(context.Background(), 90*time.Second)
 			defer sCancel()
-			_, _ = n.port.SyncFull(sCtx)
 			bal, bErr := n.port.Balance(sCtx)
 			if bErr != nil {
+				sweepMu.Lock()
 				sweepErrs = append(sweepErrs, fmt.Sprintf("%s balance: %v", label, bErr))
+				sweepMu.Unlock()
 				return
 			}
 			if bal.SpendableSats < 150 {
@@ -277,11 +287,15 @@ func main() {
 				OverrideGuard: true,
 			})
 			if sErr != nil {
+				sweepMu.Lock()
 				sweepErrs = append(sweepErrs, fmt.Sprintf("%s sweep (%d sats): %v", label, bal.SpendableSats, sErr))
+				sweepMu.Unlock()
 				return
 			}
+			sweepMu.Lock()
 			totalSwept += res.SweptSats
 			sweepTxs = append(sweepTxs, res.TxIDs...)
+			sweepMu.Unlock()
 		}
 
 		priorAllPassed := len(rep.Phases) > 0 && rep.PassedCount == len(rep.Phases)
@@ -297,22 +311,35 @@ func main() {
 				sweepTarget = nodeAAddr
 			}
 		} else {
-			sweepNode("NodeB", nodeB, retAddr)
-			sweepNode("NodeA", nodeA, retAddr)
+			var sweepWG sync.WaitGroup
+			sweepWG.Add(2)
+			go func() { defer sweepWG.Done(); sweepNode("NodeB", nodeB, retAddr) }()
+			go func() { defer sweepWG.Done(); sweepNode("NodeA", nodeA, retAddr) }()
+			sweepWG.Wait()
 		}
 
-		// Close both nodes cleanly after sweep.
-		nodeB.closeAll()
-		nodeA.closeAll()
+		// Close both nodes concurrently after sweep.
+		var closeWG sync.WaitGroup
+		closeWG.Add(2)
+		go func() { defer closeWG.Done(); nodeB.closeAll() }()
+		go func() { defer closeWG.Done(); nodeA.closeAll() }()
+		closeWG.Wait()
 
-		// Confirm sweep txids live on WhatsOnChain Mainnet.
+		// Confirm sweep txids live on WhatsOnChain Mainnet concurrently (fast backoff, no blind sleep).
 		if len(sweepTxs) > 0 {
-			time.Sleep(2 * time.Second)
+			var wocWG sync.WaitGroup
 			for _, txid := range sweepTxs {
-				if err := verifyTxOnWoC(context.Background(), txid); err != nil {
-					sweepErrs = append(sweepErrs, fmt.Sprintf("WoC check %s: %v", txid, err))
-				}
+				wocWG.Add(1)
+				go func(id string) {
+					defer wocWG.Done()
+					if err := verifyTxOnWoC(context.Background(), id); err != nil {
+						sweepMu.Lock()
+						sweepErrs = append(sweepErrs, fmt.Sprintf("WoC check %s: %v", id, err))
+						sweepMu.Unlock()
+					}
+				}(txid)
 			}
+			wocWG.Wait()
 		}
 
 		rep.SweptBackSats = totalSwept
@@ -361,61 +388,71 @@ func main() {
 	var fundTxID string
 	var p1Detail string
 	var p1Err error
-	nodeA, err = bootLiveNode(ctx, "nodeA", *nodeADir, overlay, mockOpenAI.URL, false)
-	if err != nil {
-		p1Err = fmt.Errorf("boot Node A: %w", err)
-	} else {
+	dirB := filepath.Join(tmpRoot, "nodeB")
+	var errA, errB error
+	var bootWG sync.WaitGroup
+	bootWG.Add(2)
+	go func() {
+		defer bootWG.Done()
+		nodeA, errA = bootLiveNode(ctx, "nodeA", *nodeADir, overlay, mockOpenAI.URL, false)
+	}()
+	go func() {
+		defer bootWG.Done()
+		nodeB, errB = bootLiveNode(ctx, "nodeB", dirB, overlay, "", true)
+	}()
+	bootWG.Wait()
+	if errA != nil {
+		p1Err = fmt.Errorf("boot Node A: %w", errA)
+	} else if errB != nil {
+		p1Err = fmt.Errorf("boot Node B: %w", errB)
+	}
+	if p1Err == nil {
 		_, _ = nodeA.port.SyncFull(ctx)
 		balA, bErr := nodeA.port.Balance(ctx)
 		if bErr != nil {
 			p1Err = fmt.Errorf("Node A balance: %w", bErr)
 		} else {
 			rep.StartSats = balA.SpendableSats
-			if balA.SpendableSats < (*fundNodeBSats + 4000) {
+			minRequired := *fundNodeBSats + 2500
+			if balA.SpendableSats < minRequired {
 				addrA, _ := nodeA.port.FundAddress()
-				p1Err = fmt.Errorf("Node A (%s) has %d spendable sats (need >= %d sats)", addrA, balA.SpendableSats, *fundNodeBSats+4000)
+				p1Err = fmt.Errorf("Node A (%s) has %d spendable sats (need >= %d sats)", addrA, balA.SpendableSats, minRequired)
 			}
 		}
 	}
 	if p1Err == nil {
-		dirB := filepath.Join(tmpRoot, "nodeB")
-		nodeB, err = bootLiveNode(ctx, "nodeB", dirB, overlay, "", true)
-		if err != nil {
-			p1Err = fmt.Errorf("boot Node B: %w", err)
-		}
-	}
-	if p1Err == nil {
-		addrB, aErr := nodeB.port.FundAddress()
-		if aErr != nil {
-			p1Err = fmt.Errorf("Node B address: %w", aErr)
+		// LightBSV Paper 006/011: direct BRC-29 payment with immediate local AtomicBEEF SPV handoff
+		// into Node B (zero WoC address-index polling!).
+		sendRes, sErr := nodeA.port.Send(ctx, nwallet.SendArgs{
+			ToIdentityKey: nodeB.port.IdentityPubHex(),
+			Satoshis:      *fundNodeBSats,
+			Description:   fmt.Sprintf("nektar mainnet holistic fund NodeB (%s)", runID),
+		})
+		if sErr != nil {
+			p1Err = fmt.Errorf("fund Node B (%d sats): %w", *fundNodeBSats, sErr)
 		} else {
-			sendRes, sErr := nodeA.port.Send(ctx, nwallet.SendArgs{
-				ToAddress:   addrB,
-				Satoshis:    *fundNodeBSats,
-				Description: fmt.Sprintf("nektar mainnet holistic fund NodeB (%s)", runID),
-			})
-			if sErr != nil {
-				p1Err = fmt.Errorf("fund Node B (%d sats): %w", *fundNodeBSats, sErr)
+			fundTxID = sendRes.TxID
+			var credited uint64
+			var iErr error
+			if len(sendRes.BEEF) > 0 {
+				credited, iErr = nodeB.port.InternalizeBRC29(
+					ctx,
+					sendRes.BEEF,
+					sendRes.OutputIndex,
+					sendRes.DerivationPrefix,
+					sendRes.DerivationSuffix,
+					sendRes.SenderIdentityKey,
+					fmt.Sprintf("nektar mainnet holistic fund (%s)", runID),
+					[]string{"fund", "brc29"},
+				)
 			} else {
-				fundTxID = sendRes.TxID
-				// Wait briefly for WoC/indexer sync, falling back to direct live txid import if WoC address index lags.
-				var balB nwallet.BalanceBreakdown
-				for attempt := 0; attempt < 6; attempt++ {
-					time.Sleep(2 * time.Second)
-					_, _ = nodeB.port.SyncFull(ctx)
-					balB, _ = nodeB.port.Balance(ctx)
-					if balB.SpendableSats >= *fundNodeBSats-100 {
-						break
-					}
-					if attempt == 2 {
-						_, _ = nodeB.port.ImportTxID(ctx, fundTxID)
-					}
-				}
-				if balB.SpendableSats == 0 {
-					p1Err = fmt.Errorf("Node B balance still 0 after fund tx %s", fundTxID)
-				} else {
-					p1Detail = fmt.Sprintf("NodeA=%d sats -> funded NAT-only NodeB=%d sats (tx=%s)", rep.StartSats, balB.SpendableSats, fundTxID)
-				}
+				iErr = errors.New("Node A Send returned empty AtomicBEEF")
+			}
+			balB, _ := nodeB.port.Balance(ctx)
+			if iErr != nil || (balB.SpendableSats == 0 && credited == 0) {
+				p1Err = fmt.Errorf("Node B BRC-29 InternalizeBRC29 failed for fund tx %s: err=%v bal=%d", fundTxID, iErr, balB.SpendableSats)
+			} else {
+				p1Detail = fmt.Sprintf("NodeA=%d sats -> BRC-29 AtomicBEEF funded NAT-only NodeB=%d sats (tx=%s)", rep.StartSats, balB.SpendableSats, fundTxID)
 			}
 		}
 	}
@@ -485,69 +522,123 @@ func main() {
 }
 
 func runPhase0Preflight(ctx context.Context, hc *http.Client, spine, overlay string) (uint32, error) {
+	var (
+		tip      uint32
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
+
 	// 1. Live 2-of-3 Mainnet PoW header witness quorum (> 800,000).
-	hdrSpec := chain.DefaultHeaderSources("main")
-	settleSpec := chain.DefaultSettleSpec("main")
-	wt, err := chain.NewWitnessedTrackerFromSpec("main", hdrSpec, "woc:main", settleSpec, nil)
-	if err != nil {
-		return 0, fmt.Errorf("witnessed tracker: %w", err)
-	}
-	tip, err := wt.CurrentHeight(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("CurrentHeight: %w", err)
-	}
-	if tip < 800_000 {
-		return 0, fmt.Errorf("implausible mainnet tip %d", tip)
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		hdrSpec := chain.DefaultHeaderSources("main")
+		settleSpec := chain.DefaultSettleSpec("main")
+		wt, err := chain.NewWitnessedTrackerFromSpec("main", hdrSpec, "woc:main", settleSpec, nil)
+		if err != nil {
+			recordErr(fmt.Errorf("witnessed tracker: %w", err))
+			return
+		}
+		h, err := wt.CurrentHeight(ctx)
+		if err != nil {
+			recordErr(fmt.Errorf("CurrentHeight: %w", err))
+			return
+		}
+		if h < 800_000 {
+			recordErr(fmt.Errorf("implausible mainnet tip %d", h))
+			return
+		}
+		mu.Lock()
+		tip = h
+		mu.Unlock()
+	}()
 
-	// 2. Live Spine https://nektar.run checks.
-	resp, err := hc.Get(spine + "/v1/health")
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return tip, fmt.Errorf("%s/v1/health err=%v resp=%v", spine, err, resp)
-	}
-	var h struct {
-		OK      bool   `json:"ok"`
-		Network string `json:"network"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&h)
-	_ = resp.Body.Close()
-	if !h.OK || h.Network != "main" {
-		return tip, fmt.Errorf("unexpected spine health: %+v", h)
-	}
+	// 2. Live Spine https://nektar.run checks in parallel.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		resp, err := hc.Get(spine + "/v1/health")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			recordErr(fmt.Errorf("%s/v1/health err=%v resp=%v", spine, err, resp))
+			return
+		}
+		var h struct {
+			OK      bool   `json:"ok"`
+			Network string `json:"network"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&h)
+		_ = resp.Body.Close()
+		if !h.OK || h.Network != "main" {
+			recordErr(fmt.Errorf("unexpected spine health: %+v", h))
+		}
+	}()
 	for _, docPath := range []string{"/docs/", "/llm.txt"} {
-		r, err := hc.Get(spine + docPath)
-		if err != nil || r.StatusCode != http.StatusOK {
-			return tip, fmt.Errorf("%s%s failed: err=%v resp=%v", spine, docPath, err, r)
-		}
-		_ = r.Body.Close()
+		wg.Add(1)
+		go func(dp string) {
+			defer wg.Done()
+			r, err := hc.Get(spine + dp)
+			if err != nil || r.StatusCode != http.StatusOK {
+				recordErr(fmt.Errorf("%s%s failed: err=%v resp=%v", spine, dp, err, r))
+				return
+			}
+			_ = r.Body.Close()
+		}(docPath)
 	}
 
-	// 3. Live Overlay https://overlay.nektar.run checks (/healthz, /readyz, /manifest.json, POST /lookup).
+	// 3. Live Overlay https://overlay.nektar.run checks in parallel.
 	for _, path := range []string{"/healthz", "/readyz"} {
-		r, err := hc.Get(overlay + path)
-		if err != nil || r.StatusCode != http.StatusOK {
-			return tip, fmt.Errorf("%s%s failed: err=%v resp=%v", overlay, path, err, r)
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			r, err := hc.Get(overlay + p)
+			if err != nil || r.StatusCode != http.StatusOK {
+				recordErr(fmt.Errorf("%s%s failed: err=%v resp=%v", overlay, p, err, r))
+				return
+			}
+			_ = r.Body.Close()
+		}(path)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		mResp, err := hc.Get(overlay + "/manifest.json")
+		if err != nil || mResp.StatusCode != http.StatusOK {
+			recordErr(fmt.Errorf("%s/manifest.json failed: err=%v resp=%v", overlay, err, mResp))
+			return
 		}
-		_ = r.Body.Close()
-	}
-	mResp, err := hc.Get(overlay + "/manifest.json")
-	if err != nil || mResp.StatusCode != http.StatusOK {
-		return tip, fmt.Errorf("%s/manifest.json failed: err=%v resp=%v", overlay, err, mResp)
-	}
-	rawMan, _ := io.ReadAll(io.LimitReader(mResp.Body, 256<<10))
-	_ = mResp.Body.Close()
-	for _, mod := range []string{"ls_nektar", "ls_bbox", "ls_bstore", "ls_bweb", "ls_finger", "tm_nektar_main_a"} {
-		if !strings.Contains(string(rawMan), mod) {
-			return tip, fmt.Errorf("%s/manifest.json missing %q", overlay, mod)
+		rawMan, _ := io.ReadAll(io.LimitReader(mResp.Body, 256<<10))
+		_ = mResp.Body.Close()
+		for _, mod := range []string{"ls_nektar", "ls_bbox", "ls_bstore", "ls_bweb", "ls_finger", "tm_nektar_main_a"} {
+			if !strings.Contains(string(rawMan), mod) {
+				recordErr(fmt.Errorf("%s/manifest.json missing %q", overlay, mod))
+				return
+			}
 		}
-	}
-	lResp, err := hc.Post(overlay+"/lookup", "application/json", strings.NewReader(`{"service":"ls_nektar","query":{"class":"live","limit":5}}`))
-	if err != nil || lResp.StatusCode != http.StatusOK {
-		return tip, fmt.Errorf("POST %s/lookup failed: err=%v resp=%v", overlay, err, lResp)
-	}
-	_ = lResp.Body.Close()
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		lResp, err := hc.Post(overlay+"/lookup", "application/json", strings.NewReader(`{"service":"ls_nektar","query":{"class":"live","limit":5}}`))
+		if err != nil || lResp.StatusCode != http.StatusOK {
+			recordErr(fmt.Errorf("POST %s/lookup failed: err=%v resp=%v", overlay, err, lResp))
+			return
+		}
+		_ = lResp.Body.Close()
+	}()
 
-	return tip, nil
+	wg.Wait()
+	return tip, firstErr
 }
 
 func bootLiveNode(ctx context.Context, name, dir, overlayURL, openAIUpstream string, natOnly bool) (*liveNode, error) {
@@ -657,9 +748,8 @@ func runPhase2MemoryReceiptsAndCapsule(ctx context.Context, hc *http.Client, nod
 	if rem.AnchorTxID == "" {
 		return "", "", errors.New("Remember(AutoAnchor=true) returned empty AnchorTxID")
 	}
-	time.Sleep(2 * time.Second)
-	if err := verifyTxOnWoC(ctx, rem.AnchorTxID); err != nil {
-		return "", rem.AnchorTxID, fmt.Errorf("WoC check anchor tx %s: %w", rem.AnchorTxID, err)
+	if err := verifyTxLive(ctx, nodeA.port, rem.AnchorTxID); err != nil {
+		return "", rem.AnchorTxID, fmt.Errorf("live check anchor tx %s: %w", rem.AnchorTxID, err)
 	}
 
 	// Verify fail-closed Unsettled check before block inclusion.
@@ -736,47 +826,74 @@ func runPhase3LiveOverlayCapsuleTrade(ctx context.Context, hc *http.Client, node
 	sellShard := "market-" + runID
 	secretFact := fmt.Sprintf("Live Mainnet Capsule secret payload (%s): atomic BRC-29 + BRC-369 delivery via overlay.nektar.run.", runID)
 
-	rem, err := nodeA.mem.Remember(ctx, memory.RememberInput{
-		Shard:      sellShard,
-		Path:       "playbook.md",
-		Text:       secretFact,
-		Public:     true,
-		Distilled:  true,
-		AutoAnchor: true,
-	})
-	if err != nil {
-		return "", nil, fmt.Errorf("seller Remember: %w", err)
+	// Run Node A (Remember + ArmSell, which publishes bfinger once) concurrently with Node B's AnnounceSelf!
+	var (
+		rem      *memory.RememberResult
+		armRes   market.ArmSellResult
+		errNodeA error
+		errNodeB error
+		prepWG   sync.WaitGroup
+	)
+	prepWG.Add(2)
+	go func() {
+		defer prepWG.Done()
+		var rErr error
+		rem, rErr = nodeA.mem.Remember(ctx, memory.RememberInput{
+			Shard:      sellShard,
+			Path:       "playbook.md",
+			Text:       secretFact,
+			Public:     true,
+			Distilled:  true,
+			AutoAnchor: true,
+		})
+		if rErr != nil {
+			errNodeA = fmt.Errorf("seller Remember: %w", rErr)
+			return
+		}
+		var aErr error
+		armRes, aErr = nodeA.broker.ArmSell(ctx, market.SellInput{
+			Shard:       sellShard,
+			Domains:     []string{domain},
+			PriceSats:   50,
+			Description: "Live Mainnet holistic acceptance Capsule (" + runID + ")",
+			AllowRaw:    true,
+		})
+		if aErr != nil {
+			errNodeA = fmt.Errorf("ArmSell onto %s: %w", overlay, aErr)
+			return
+		}
+		if !armRes.QuotingReady {
+			errNodeA = fmt.Errorf("ArmSell not quotingReady: blocked=%v", armRes.BlockedReasons)
+		}
+	}()
+	go func() {
+		defer prepWG.Done()
+		if _, aErr := nodeB.broker.AnnounceSelf(ctx); aErr != nil {
+			errNodeB = fmt.Errorf("Node B AnnounceSelf on %s: %w", overlay, aErr)
+		}
+	}()
+	prepWG.Wait()
+	anchorTxID := ""
+	if rem != nil {
+		anchorTxID = rem.AnchorTxID
 	}
-
-	if _, err := nodeA.broker.AnnounceSelf(ctx); err != nil {
-		return "", []string{rem.AnchorTxID}, fmt.Errorf("Node A AnnounceSelf on %s: %w", overlay, err)
+	if errNodeA != nil {
+		return "", []string{anchorTxID}, errNodeA
 	}
-	if _, err := nodeB.broker.AnnounceSelf(ctx); err != nil {
-		return "", []string{rem.AnchorTxID}, fmt.Errorf("Node B AnnounceSelf on %s: %w", overlay, err)
-	}
-
-	armRes, err := nodeA.broker.ArmSell(ctx, market.SellInput{
-		Shard:       sellShard,
-		Domains:     []string{domain},
-		PriceSats:   50,
-		Description: "Live Mainnet holistic acceptance Capsule (" + runID + ")",
-		AllowRaw:    true,
-	})
-	if err != nil {
-		return "", []string{rem.AnchorTxID}, fmt.Errorf("ArmSell onto %s: %w", overlay, err)
-	}
-	if !armRes.QuotingReady {
-		return "", []string{rem.AnchorTxID}, fmt.Errorf("ArmSell not quotingReady: blocked=%v", armRes.BlockedReasons)
+	if errNodeB != nil {
+		return "", []string{anchorTxID}, errNodeB
 	}
 
 	// Verify Node A's LightBSV bfinger profile (tm_finger -> ls_finger) is live & cryptographically verified on overlay.nektar.run.
 	var fingerVerified bool
-	for attempt := 0; attempt < 6; attempt++ {
+	for attempt, wait := range []time.Duration{0, 150 * time.Millisecond, 300 * time.Millisecond, 600 * time.Millisecond, 1200 * time.Millisecond, 1500 * time.Millisecond} {
+		if attempt > 0 {
+			time.Sleep(wait)
+		}
 		if prof, _, fErr := nodeB.disc.LookupFingerProfileOnHostsCtx(ctx, []string{overlay}, nodeA.port.IdentityPubHex()); fErr == nil && prof != nil {
 			fingerVerified = true
 			break
 		}
-		time.Sleep(1500 * time.Millisecond)
 	}
 	if !fingerVerified {
 		return "", []string{rem.AnchorTxID}, fmt.Errorf("Node A bfinger profile (%s) not verified via %s ls_finger", shortID(nodeA.port.IdentityPubHex()), overlay)
@@ -806,7 +923,10 @@ func runPhase3LiveOverlayCapsuleTrade(ctx context.Context, hc *http.Client, node
 	// Confirm the signed OfferAd was indexed live on https://overlay.nektar.run via POST /lookup (ls_nektar).
 	offerLookupBody := fmt.Sprintf(`{"service":"ls_nektar","query":{"kind":"offer","domain":%q,"limit":10}}`, domain)
 	var foundLiveOffer bool
-	for attempt := 0; attempt < 4; attempt++ {
+	for attempt, wait := range []time.Duration{0, 150 * time.Millisecond, 300 * time.Millisecond, 600 * time.Millisecond, 1200 * time.Millisecond} {
+		if attempt > 0 {
+			time.Sleep(wait)
+		}
 		lResp, lErr := hc.Post(overlay+"/lookup", "application/json", strings.NewReader(offerLookupBody))
 		if lErr == nil && lResp.StatusCode == http.StatusOK {
 			raw, _ := io.ReadAll(io.LimitReader(lResp.Body, 512<<10))
@@ -818,15 +938,13 @@ func runPhase3LiveOverlayCapsuleTrade(ctx context.Context, hc *http.Client, node
 		} else if lResp != nil && lResp.Body != nil {
 			_ = lResp.Body.Close()
 		}
-		time.Sleep(1 * time.Second)
 	}
 	if !foundLiveOffer {
 		return "", []string{rem.AnchorTxID, deal.PaymentTxID}, fmt.Errorf("live OfferAd for domain %q not returned by %s/lookup after settlement", domain, overlay)
 	}
 	if deal.PaymentTxID != "" {
-		time.Sleep(2 * time.Second)
-		if err := verifyTxOnWoC(ctx, deal.PaymentTxID); err != nil {
-			return "", []string{rem.AnchorTxID, deal.PaymentTxID}, fmt.Errorf("WoC check payment tx %s: %w", deal.PaymentTxID, err)
+		if err := verifyTxLive(ctx, nodeA.port, deal.PaymentTxID); err != nil {
+			return "", []string{rem.AnchorTxID, deal.PaymentTxID}, fmt.Errorf("live check payment tx %s: %w", deal.PaymentTxID, err)
 		}
 	}
 
@@ -850,7 +968,10 @@ func runPhase4StandingOrderBounty(ctx context.Context, hc *http.Client, nodeB *l
 
 	lookupBody := fmt.Sprintf(`{"service":"ls_nektar","query":{"class":"live","domain":%q,"limit":10}}`, bountyDomain)
 	var indexed bool
-	for attempt := 0; attempt < 6; attempt++ {
+	for attempt, wait := range []time.Duration{0, 150 * time.Millisecond, 300 * time.Millisecond, 600 * time.Millisecond, 1200 * time.Millisecond, 1500 * time.Millisecond} {
+		if attempt > 0 {
+			time.Sleep(wait)
+		}
 		resp, err := hc.Post(overlay+"/lookup", "application/json", strings.NewReader(lookupBody))
 		if err == nil && resp.StatusCode == http.StatusOK {
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
@@ -862,7 +983,6 @@ func runPhase4StandingOrderBounty(ctx context.Context, hc *http.Client, nodeB *l
 		} else if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		time.Sleep(1500 * time.Millisecond)
 	}
 	if !indexed {
 		return "", fmt.Errorf("StandingOrder %s not indexed on %s/lookup for domain %s", so.OrderID, overlay, bountyDomain)
@@ -909,11 +1029,12 @@ func runPhase5Mode2WasmBox(ctx context.Context, hc *http.Client, nodeA, nodeB *l
 		return "", nil, fmt.Errorf("expected HTTP 402 Payment Required, got %d", unpaidResp.StatusCode)
 	}
 
-	// 3. Node B pays 25 real Mainnet sats via BRC-29 to Node A's identity pubkey.
+	// 3. Node B prepares 25 real Mainnet sats via BRC-29 with NoSend=true (Paper 011 §10: payee broadcasts once!).
 	payRes, err := nodeB.port.Send(ctx, nwallet.SendArgs{
 		ToIdentityKey: nodeA.port.IdentityPubHex(),
 		Satoshis:      25,
 		Description:   "nektar mainnet box call " + boxName,
+		NoSend:        true,
 	})
 	if err != nil {
 		return "", nil, fmt.Errorf("Node B BRC-29 pay 25 sats: %w", err)
@@ -929,19 +1050,22 @@ func runPhase5Mode2WasmBox(ctx context.Context, hc *http.Client, nodeA, nodeB *l
 		SenderIdentityKey: payRes.SenderIdentityKey,
 	})
 
-	// 4. Invoke Box with X-BSV-Payment header.
+	// 4. Invoke Box with X-BSV-Payment header (Seller Node A verifies + broadcasts once + internalizes).
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, invokeURL, bytes.NewReader(goodBody))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-BSV-Payment", string(hdrJSON))
 	paidResp, err := hc.Do(req)
 	if err != nil {
+		_ = nodeB.port.AbortNoSend(ctx, payRes.TxID)
 		return "", []string{payRes.TxID}, fmt.Errorf("paid invoke POST: %w", err)
 	}
 	rawPaid, _ := io.ReadAll(io.LimitReader(paidResp.Body, 512<<10))
 	_ = paidResp.Body.Close()
 	if paidResp.StatusCode != http.StatusOK {
+		_ = nodeB.port.AbortNoSend(ctx, payRes.TxID)
 		return "", []string{payRes.TxID}, fmt.Errorf("paid invoke HTTP %d: %s", paidResp.StatusCode, string(rawPaid))
 	}
+	_ = nodeB.port.MarkNoSendSubmitted(ctx, payRes.TxID)
 	var boxOut server.HostedSkillInvokeResponse
 	if err := json.Unmarshal(rawPaid, &boxOut); err != nil || !boxOut.OK || !strings.HasPrefix(boxOut.ReceiptToken, sandbox.ExecutionReceiptPrefix) {
 		return "", []string{payRes.TxID}, fmt.Errorf("invalid box response: err=%v raw=%s", err, string(rawPaid))
@@ -990,9 +1114,8 @@ func runPhase5Mode2WasmBox(ctx context.Context, hc *http.Client, nodeA, nodeB *l
 		return "", []string{payRes.TxID}, fmt.Errorf("replay attack expected HTTP 409, got %d", replayResp.StatusCode)
 	}
 
-	time.Sleep(2 * time.Second)
-	if err := verifyTxOnWoC(ctx, payRes.TxID); err != nil {
-		return "", []string{payRes.TxID}, fmt.Errorf("WoC check box payment tx %s: %w", payRes.TxID, err)
+	if err := verifyTxLive(ctx, nodeA.port, payRes.TxID); err != nil {
+		return "", []string{payRes.TxID}, fmt.Errorf("live check box payment tx %s: %w", payRes.TxID, err)
 	}
 
 	detail := fmt.Sprintf("box=%s (commit=%s), 400->402->25sat BRC-29 (tx=%s)->wazero %dms->nektarx1 green, retry=200, replay=409",
@@ -1194,11 +1317,25 @@ func getJSON(hc *http.Client, url, bearer string) (map[string]any, error) {
 	return out, nil
 }
 
+// verifyTxLive verifies live Mainnet network acceptance via the node's BSV broadcaster (Arcade)
+// immediately (~150ms), falling back to fast-backoff WhatsOnChain lookup if Arcade status is unavailable.
+func verifyTxLive(ctx context.Context, port *chain.Port, txid string) error {
+	if port != nil {
+		if ok, _, err := port.BroadcastStatus(ctx, txid); err == nil && ok {
+			return nil
+		}
+	}
+	return verifyTxOnWoC(ctx, txid)
+}
+
 func verifyTxOnWoC(ctx context.Context, txid string) error {
 	hc := &http.Client{Timeout: 12 * time.Second}
 	url := "https://api.whatsonchain.com/v1/bsv/main/tx/" + strings.TrimSpace(txid)
 	var lastErr error
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt, wait := range []time.Duration{0, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1500 * time.Millisecond, 2000 * time.Millisecond} {
+		if attempt > 0 {
+			time.Sleep(wait)
+		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		resp, err := hc.Do(req)
 		if err == nil && resp.StatusCode == http.StatusOK {
@@ -1211,7 +1348,6 @@ func verifyTxOnWoC(ctx context.Context, txid string) error {
 		} else {
 			lastErr = err
 		}
-		time.Sleep(1500 * time.Millisecond)
 	}
 	return lastErr
 }

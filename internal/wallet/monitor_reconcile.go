@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -33,17 +35,45 @@ func (m *Monitor) UnFail(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
-	revived := 0
+	tip, useTipGate := m.currentTipForProofGate(ctx)
 	now := time.Now()
+	eligible := make([]unfailCandidate, 0, len(cands))
 	for _, c := range cands {
 		if !m.shouldAttemptUnfail(c.txid, now) {
 			continue
 		}
-		if m.reconcileUnfailCandidate(ctx, c, now) {
-			revived++
+		if useTipGate && c.status != StatusSubmissionUnknown && m.shouldSkipProofAtTip(c.txid, tip) {
+			continue
 		}
+		eligible = append(eligible, c)
 	}
-	return revived, nil
+	if len(eligible) == 0 {
+		return 0, nil
+	}
+
+	var revived atomic.Int64
+	sem := make(chan struct{}, monitorProofConcurrency)
+	var wg sync.WaitGroup
+	for _, c := range eligible {
+		wg.Add(1)
+		go func(cand unfailCandidate) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if m.reconcileUnfailCandidate(ctx, cand, now) {
+				m.clearProofTip(cand.txid)
+				revived.Add(1)
+			} else if useTipGate && cand.status != StatusSubmissionUnknown {
+				m.markUnminedAtTip(cand.txid, tip)
+			}
+		}(c)
+	}
+	wg.Wait()
+	return int(revived.Load()), nil
 }
 
 func (m *Monitor) listUnfailCandidates(ctx context.Context) ([]unfailCandidate, error) {

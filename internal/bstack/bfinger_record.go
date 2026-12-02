@@ -46,7 +46,7 @@ const (
 	bfingerMaxTransitionBody = 16 << 10
 	bfingerMaxStoreBody      = 64 << 10
 	bfingerMaxRecordBytes    = bfingerMaxStoreBody + 4096
-	DefaultBfingerFundSats   = uint64(250)
+	DefaultBfingerFundSats   = uint64(1) // Paper 009 & bfinger@v0.9.2 canonical 1-sat funding tree outputs
 )
 
 var (

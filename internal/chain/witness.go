@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -96,6 +97,10 @@ type WitnessedTracker struct {
 
 	reorgMu    sync.RWMutex
 	reorgHooks []ReorgHandler
+
+	diskMu       sync.Mutex
+	diskPath     string
+	diskFlushing atomic.Bool
 }
 
 var (

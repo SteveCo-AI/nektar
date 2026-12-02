@@ -45,7 +45,8 @@ const (
 	blogsMaxIntervalBatches  = 1 << 16
 	BlogsEncodingLines       = uint64(1)
 	BlogsProfileFull         = uint64(1)
-	DefaultBlogsFundingSats  = uint64(250)
+	DefaultBlogsFundingSats  = uint64(1) // Paper 009/016 & blogs@v0.7.2 canonical 1-sat funding tree outputs
+	DefaultBlogsTreeWidth    = 16        // Paper 009 M=16 default funding tree width (avoids 64k-sat lockup)
 )
 
 var (
@@ -514,7 +515,7 @@ func NewBlogsStreamProducer(cfg BlogsStreamConfig) (*BlogsStreamProducer, error)
 		IdentityPubHex: cfg.IdentityPubHex,
 		Params:         BlogsCarrierParams,
 		Topic:          topic,
-		Width:          256,
+		Width:          DefaultBlogsTreeWidth,
 		OutputSats:     DefaultBlogsFundingSats,
 		Fund:           cfg.FundTree,
 		VerifyRoot:     cfg.VerifyRoot,

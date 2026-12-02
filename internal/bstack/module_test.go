@@ -170,3 +170,58 @@ func TestMarketOverlayModuleAdmitLookupAndRetirement(t *testing.T) {
 		t.Fatalf("expected want-001 retired, got %+v", ansAfter.Result)
 	}
 }
+
+func TestVerifyMarketCarrierRejectsMineableLocktimeAndSequence(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	buyerKey, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	buyerPub := hex.EncodeToString(buyerKey.PubKey().Compressed())
+	want := WantAd{
+		WantID:   "want-unmineable-check",
+		Pub:      buyerPub,
+		Net:      "regtest",
+		Domains:  []string{"finance"},
+		Query:    "Paper 011 Step 5 check",
+		MaxSats:  100,
+		Revision: 1,
+		Exp:      now.Add(time.Hour).UnixMilli(),
+	}
+	sig, err := SignArtifact(buyerKey, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadWant, err := NewWantPayload(SignedWant{Want: want, Sig: sig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	carrierTx, _, err := BuildMarketCarrierTx(ctx, buyerKey, payloadWant, nil, 0)
+	if err != nil {
+		t.Fatalf("BuildMarketCarrierTx: %v", err)
+	}
+	lane := LaneOf("regtest", "finance")
+	if _, _, err := VerifyMarketCarrier(carrierTx, "regtest", lane, now); err != nil {
+		t.Fatalf("valid carrier rejected: %v", err)
+	}
+
+	// Paper 011 Step 5: a carrier with LockTime == 0 is mineable and MUST be rejected locally.
+	badLock := *carrierTx
+	badLock.LockTime = 0
+	if _, _, err := VerifyMarketCarrier(&badLock, "regtest", lane, now); err == nil {
+		t.Fatal("expected VerifyMarketCarrier to reject carrier with LockTime=0")
+	}
+
+	// Paper 011 Step 5: a carrier whose input sequence is final (0xffffffff) ignores nLockTime and MUST be rejected.
+	badSeq := *carrierTx
+	badSeq.Inputs = make([]*transaction.TransactionInput, len(carrierTx.Inputs))
+	for i, in := range carrierTx.Inputs {
+		cp := *in
+		cp.SequenceNumber = transaction.MaxTxInSequenceNum
+		badSeq.Inputs[i] = &cp
+	}
+	if _, _, err := VerifyMarketCarrier(&badSeq, "regtest", lane, now); err == nil {
+		t.Fatal("expected VerifyMarketCarrier to reject carrier with final input sequence 0xffffffff")
+	}
+}

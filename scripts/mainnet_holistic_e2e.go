@@ -131,6 +131,7 @@ func main() {
 	fundNodeBSats := flag.Uint64("fund-b-sats", 6000, "Satoshis transferred from Node A to NAT-only Node B")
 	reportPath := flag.String("report", "", "Optional path to write JSON acceptance report")
 	waitBweb := flag.Bool("wait-bweb", false, "Wait for 1 Mainnet block to publish a live bweb site (adds ~10 min)")
+	sweepOnlyOnPass := flag.Bool("sweep-only-on-pass", false, "Only sweep Node A back to -return-to when all prior phases pass (always recovers ephemeral Node B back to Node A on failure)")
 	flag.Parse()
 
 	if strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM")) != "I_UNDERSTAND" {
@@ -250,8 +251,8 @@ func main() {
 		var sweepTxs []string
 		var totalSwept uint64
 
-		sweepNode := func(label string, n *liveNode) {
-			if n == nil || n.port == nil {
+		sweepNode := func(label string, n *liveNode, destAddr string) {
+			if n == nil || n.port == nil || destAddr == "" {
 				return
 			}
 			// Stop broker first so no background worker reserves UTXOs during sweep.
@@ -271,7 +272,7 @@ func main() {
 				return
 			}
 			res, sErr := n.port.Sweep(sCtx, nwallet.SweepArgs{
-				ToAddress:     retAddr,
+				ToAddress:     destAddr,
 				Description:   fmt.Sprintf("nektar mainnet holistic sweep (%s %s)", runID, label),
 				OverrideGuard: true,
 			})
@@ -283,8 +284,22 @@ func main() {
 			sweepTxs = append(sweepTxs, res.TxIDs...)
 		}
 
-		sweepNode("NodeB", nodeB)
-		sweepNode("NodeA", nodeA)
+		priorAllPassed := len(rep.Phases) > 0 && rep.PassedCount == len(rep.Phases)
+		sweepTarget := retAddr
+		if *sweepOnlyOnPass && !priorAllPassed {
+			// Preserve funds on persistent Node A for immediate retry; always recover ephemeral Node B back into Node A.
+			nodeAAddr := ""
+			if nodeA != nil && nodeA.port != nil {
+				nodeAAddr, _ = nodeA.port.FundAddress()
+			}
+			if nodeAAddr != "" {
+				sweepNode("NodeB->NodeA", nodeB, nodeAAddr)
+				sweepTarget = nodeAAddr
+			}
+		} else {
+			sweepNode("NodeB", nodeB, retAddr)
+			sweepNode("NodeA", nodeA, retAddr)
+		}
 
 		// Close both nodes cleanly after sweep.
 		nodeB.closeAll()
@@ -306,9 +321,11 @@ func main() {
 		if len(sweepErrs) > 0 {
 			err9 = errors.New(strings.Join(sweepErrs, "; "))
 		}
-		record("Phase9_GuaranteedReturnSweep", t9, err9,
-			fmt.Sprintf("swept %d sats across %d tx(s) -> %s", totalSwept, len(sweepTxs), retAddr),
-			sweepTxs...)
+		sweepDetail := fmt.Sprintf("swept %d sats across %d tx(s) -> %s", totalSwept, len(sweepTxs), sweepTarget)
+		if *sweepOnlyOnPass && !priorAllPassed {
+			sweepDetail = fmt.Sprintf("held NodeA funds for retry (recovered %d sats from ephemeral NodeB -> %s)", totalSwept, sweepTarget)
+		}
+		record("Phase9_GuaranteedReturnSweep", t9, err9, sweepDetail, sweepTxs...)
 
 		rep.TotalPhases = len(rep.Phases)
 		rep.AllPassed = rep.TotalPhases > 0 && rep.PassedCount == rep.TotalPhases

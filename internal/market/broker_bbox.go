@@ -237,13 +237,13 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	}
 	toSeal := innerRaw
 	// Compress large envelopes first so typical BEEF purchase payloads fit inline within
-	// Lightweb's 16 KiB boxrec.MaxContent ceiling without needing external Hub CHIRP staging.
-	if len(toSeal) > 8<<10 {
+	// Lightweb's 16 KiB boxrec.MaxContent ceiling (accounting for ~1.8x base64+JSON+AEAD overhead).
+	if len(toSeal) > 6<<10 {
 		toSeal = gzipBytesIfSmaller(toSeal)
 	}
-	// Keep plaintext comfortably under Lightweb's 16 KiB boxrec.MaxContent ceiling by staging
-	// oversized payloads locally in CHIRP / bstore (single primary Hub PUT when behind NAT; zero O(N) fanout).
-	if len(toSeal) > 10<<10 && b.mem != nil && b.mem.Objects() != nil {
+	// Keep sealed content safely under Lightweb's 16 KiB boxrec.MaxContent ceiling (~7 KiB plaintext -> ~12.8 KiB sealed)
+	// by staging oversized payloads locally in CHIRP / bstore (single primary Hub PUT when behind NAT; zero O(N) fanout).
+	if len(toSeal) > 7<<10 && b.mem != nil && b.mem.Objects() != nil {
 		if chirpURL, _, hashes, cErr := bstack.StoreChirpWithHashes(b.mem.Objects(), innerRaw); cErr == nil && chirpURL != "" {
 			b.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
 			if b.PublicURL() == "" && b.disc != nil {

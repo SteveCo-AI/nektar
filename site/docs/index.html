@@ -3,243 +3,157 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Quick Start — NEKTAR Manuals</title>
-  <meta name="description" content="Watch the 80-second end-to-end overview, install Nektar in 25 seconds, and read every term in plain English." />
+  <title>Start Here — NEKTAR Docs</title>
+  <meta name="description" content="Understand Nektar in 5 words, install the single binary in 25 seconds, and verify your first Memory Receipt and WASM Box." />
   <meta name="theme-color" content="#f7991b" />
-  <meta property="og:type" content="article" />
-  <meta property="og:site_name" content="NEKTAR" />
-  <meta property="og:url" content="https://nektar.run/docs/" />
-  <meta property="og:title" content="Quick Start — NEKTAR Manuals" />
-  <meta property="og:description" content="Watch the 80-second end-to-end overview, install Nektar in 25 seconds, and read every term in plain English." />
-  <meta property="og:image" content="https://nektar.run/og-card.jpg?v=2" />
-  <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:site" content="@nektardotrun" />
-  <meta name="twitter:title" content="Quick Start — NEKTAR Manuals" />
-  <meta name="twitter:description" content="Watch the 80-second end-to-end overview, install Nektar in 25 seconds, and read every term in plain English." />
-  <meta name="twitter:image" content="https://nektar.run/og-card.jpg?v=2" />
   <link rel="canonical" href="https://nektar.run/docs/" />
   <link rel="icon" type="image/svg+xml" href="../logo.svg" />
-  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-  <link rel="apple-touch-icon" href="/icon-192.png" />
-  <style>
-:root{color-scheme:dark;--bg:#161413;--card:#110f0e;--hover:#1b1816;--line:#282421;--line2:#3a342f;--ink:#f4efe6;--mut:#a69e96;--mut2:#7a726a;--amber:#f7991b;--ok:#4cc26b}
-*{box-sizing:border-box}
-html{scrollbar-gutter:stable;scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',system-ui,sans-serif;font-size:15.5px;line-height:1.7;-webkit-font-smoothing:antialiased}
-a{color:var(--amber);text-decoration:none}
-a:hover{text-decoration:underline}
-.topbar{position:sticky;top:0;z-index:30;height:58px;display:flex;align-items:center;justify-content:space-between;gap:16px;padding:0 24px;background:rgba(22,20,19,.94);backdrop-filter:blur(12px);border-bottom:1px solid var(--line)}
-.brand{display:flex;align-items:center;gap:10px;color:var(--ink);font-weight:700;font-size:15px;letter-spacing:.2em}
-.brand:hover{text-decoration:none}
-.brand img{width:24px;height:24px;border-radius:6px}
-.nav-r{display:flex;align-items:center;gap:18px;font-size:13.5px;font-weight:600}
-.nav-r a{color:var(--mut)}
-.nav-r a:hover,.nav-r a.on{color:var(--ink);text-decoration:none}
-.shell{display:grid;grid-template-columns:232px minmax(0,1fr);max-width:1180px;margin:0 auto;min-height:calc(100vh - 58px)}
-.side{border-right:1px solid var(--line);padding:24px 14px 40px;position:sticky;top:58px;height:calc(100vh - 58px);overflow-y:auto}
-.sgroup{margin-bottom:20px}
-.sg-lbl{font-size:11px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--mut2);padding:0 10px;margin-bottom:6px}
-.slink{display:block;padding:7px 10px;border-radius:9px;color:var(--mut);font-size:13.5px;font-weight:600;transition:background .12s,color .12s}
-.slink:hover{background:var(--hover);color:var(--ink);text-decoration:none}
-.slink.on{background:rgba(247,153,27,.12);color:var(--amber)}
-.doc-main{padding:40px 52px 80px;max-width:800px;min-width:0;scroll-margin-top:68px}
-.doc-main h1{font-size:32px;font-weight:800;letter-spacing:-.03em;margin:0 0 10px;line-height:1.15}
-.lead{font-size:17px;color:var(--mut);margin:0 0 22px;line-height:1.6}
-.quick-nav{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 24px}
-.qpill{display:inline-flex;align-items:center;padding:6px 13px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--ink);font-size:13px;font-weight:600;transition:border-color .14s,background .14s}
-.qpill:hover{border-color:var(--amber);background:var(--hover);text-decoration:none}
-.doc-main h2{font-size:21px;font-weight:800;letter-spacing:-.02em;margin:44px 0 12px;padding-top:22px;border-top:1px solid var(--line);scroll-margin-top:76px}
-.doc-main h3{font-size:14.5px;font-weight:700;margin:20px 0 8px;color:var(--mut)}
-.doc-main p{color:#dcd5ce;margin:0 0 16px}
-.doc-main strong{color:var(--ink)}
-.doc-main blockquote{margin:16px 0 20px;padding:14px 18px;background:var(--card);border-left:3px solid var(--amber);border-radius:0 10px 10px 0;color:var(--ink);font-size:15px}
-.doc-main code{font-family:ui-monospace,'Cascadia Mono',SFMono-Regular,Consolas,monospace;font-size:.86em;background:var(--card);border:1px solid var(--line);padding:2px 7px;border-radius:5px;color:#f3d2a4}
-
-/* Video Player */
-.video-stage{position:relative;width:100%;aspect-ratio:16/9;border-radius:15px;overflow:hidden;background:#0a0908;border:1px solid var(--line2);margin:0 0 12px;box-shadow:0 16px 44px rgba(0,0,0,.45)}
-.video-stage video{width:100%;height:100%;display:block;object-fit:cover;background:#0a0908}
-.play-cover{position:absolute;inset:0;border:0;padding:0;background:radial-gradient(circle at center,rgba(17,15,14,.16) 0%,rgba(17,15,14,.52) 100%);display:grid;place-items:center;cursor:pointer;transition:background .16s}
-.play-cover:hover{background:radial-gradient(circle at center,rgba(17,15,14,.06) 0%,rgba(17,15,14,.34) 100%)}
-.play-cover.hidden{display:none}
-.play-btn{width:70px;height:70px;border-radius:999px;background:linear-gradient(135deg,#ffac33 0%,#ea680b 100%);color:#161413;display:grid;place-items:center;box-shadow:0 0 0 9px rgba(247,153,27,.18),0 14px 36px rgba(0,0,0,.55);transition:transform .14s}
-.play-cover:hover .play-btn{transform:scale(1.06)}
-.play-btn svg{width:26px;height:26px;margin-left:3px}
-.vid-cap{font-size:13.5px;color:var(--mut);margin:0 0 8px}
-
-/* Code Blocks */
-.code-wrap{background:#0e0d0c;border:1px solid var(--line);border-radius:12px;margin:10px 0 18px;overflow:hidden}
-.code-head{display:flex;align-items:center;justify-content:space-between;padding:7px 14px;background:#141210;border-bottom:1px solid var(--line);font-family:ui-monospace,monospace;font-size:11px;color:var(--mut2);text-transform:uppercase;letter-spacing:.06em}
-.cp-btn{background:var(--card);border:1px solid var(--line2);color:var(--ink);border-radius:999px;padding:3px 11px;font:inherit;font-size:11px;font-weight:700;cursor:pointer}
-.cp-btn:hover{border-color:var(--amber);color:var(--amber)}
-.code-wrap pre{margin:0;padding:14px 16px;overflow-x:auto;font-family:ui-monospace,'Cascadia Mono',SFMono-Regular,Consolas,monospace;font-size:13.5px;line-height:1.55;color:var(--ink)}
-.code-wrap pre code{background:none;border:0;padding:0;color:inherit;font-size:inherit}
-
-/* Clean Flow Diagram + Ultra-Readable Single-Column Glossary */
-.flow-box{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:10px;margin:18px 0 28px}
-.flow-box img{width:100%;height:auto;display:block;border-radius:8px}
-.group-lbl{margin:28px 0 10px;font-size:12px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:var(--amber)}
-.term-list{list-style:none;margin:0 0 8px;padding:0;max-width:680px}
-.term-list li{padding:12px 0;border-bottom:1px solid rgba(255,255,255,.06);font-size:15.5px;line-height:1.65;color:#dfd8d0}
-.term-list li:last-child{border-bottom:0}
-.term-list b{color:#fff;font-weight:800}
-.term-list .sep{color:var(--amber);margin:0 6px;font-weight:800}
-.honest-box{margin:24px 0 8px;padding:16px 20px;border-radius:12px;background:rgba(247,153,27,.08);border-left:3px solid var(--amber);font-size:15px;line-height:1.65;color:#eee7df;max-width:680px}
-.honest-box strong{color:var(--amber)}
-
-/* Next Manuals */
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px;margin-top:16px}
-.dcard{display:flex;flex-direction:column;gap:4px;padding:16px 18px;background:var(--card);border:1px solid var(--line);border-radius:13px;color:var(--ink);transition:border-color .14s,background .14s}
-.dcard:hover{border-color:var(--amber);background:var(--hover);text-decoration:none}
-.dcard b{font-size:14.5px}
-.dcard span{font-size:13px;color:var(--mut)}
-.doc-foot{margin-top:52px;padding-top:20px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;font-size:13.5px;color:var(--mut2)}
-.doc-foot a{color:var(--mut)}
-.doc-foot a:hover{color:var(--amber)}
-@media(max-width:820px){.topbar{padding:0 14px;gap:10px}.brand{font-size:13.5px;letter-spacing:.14em}.nav-r{gap:11px;font-size:12.5px}.shell{grid-template-columns:1fr}.side{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line);padding:14px 16px}.doc-main{padding:26px 18px 60px}}
-</style>
+  <link rel="stylesheet" href="./docs.css?v=2" />
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="../index.html"><img src="../logo.svg" alt="nektar" /><span>NEKTAR.RUN</span></a>
     <nav class="nav-r">
       <a href="../index.html">Home</a>
-      <a class="on" href="./index.html">Manuals</a>
-      <a href="https://x.com/nektardotrun" target="_blank" rel="noopener">X</a>
+      <a class="on" href="./index.html">Docs</a>
+      <a href="../llms.txt">llms.txt</a>
       <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
     </nav>
   </header>
+
   <div class="shell">
     <aside class="side">
-  <div class="sgroup">
-    <div class="sg-lbl">Start</div>
-    <a class="slink on" href="./index.html#content">Quick Start</a>
-  </div>
-  <div class="sgroup">
-    <div class="sg-lbl">Connect AI</div>
-    <a class="slink" href="./claude-code.html#content">Claude Code</a>
-    <a class="slink" href="./cursor-vscode.html#content">Cursor &amp; VS Code</a>
-    <a class="slink" href="./codex.html#content">Codex CLI</a>
-    <a class="slink" href="./hermes-openclaw.html#content">Hermes &amp; OpenClaw</a>
-  </div>
-  <div class="sgroup">
-    <div class="sg-lbl">Operate &amp; Market</div>
-    <a class="slink" href="./buy-and-sell.html#content">Buy &amp; Sell Knowledge</a>
-    <a class="slink" href="./run-an-agent.html#content">Run Your Own Agent</a>
-    <a class="slink" href="./run-a-hub.html#content">Run a Mainnet Hub</a>
-  </div>
-  <div class="sgroup">
-    <div class="sg-lbl">Reference</div>
-    <a class="slink" href="../llm.txt">Agent Bootstrap (llm.txt) ↗</a>
-    <a class="slink" href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Technical Specs ↗</a>
-  </div>
-</aside>
+      <div class="sgroup">
+        <div class="sg-lbl">Start</div>
+        <a class="slink on" href="./index.html">Start Here</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">Core Pillars</div>
+        <a class="slink" href="./memories.html">Memories &amp; Receipts</a>
+        <a class="slink" href="./boxes.html">WASM Boxes</a>
+        <a class="slink" href="./capsules.html">Capsules &amp; Market</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">Connect &amp; Operate</div>
+        <a class="slink" href="./dock.html">Dock Your AI Apps</a>
+        <a class="slink" href="./operate.html">Mainnet, Hubs &amp; CLI</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">AI &amp; Specs</div>
+        <a class="slink" href="../llms.txt">llms.txt (Index) ↗</a>
+        <a class="slink" href="../llm.txt">llm.txt (Full Bootstrap) ↗</a>
+        <a class="slink" href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Technical Specs ↗</a>
+      </div>
+    </aside>
+
     <main class="doc-main" id="content">
+      <span class="eyebrow">Start · 2-Minute Overview</span>
+      <h1>Start Here</h1>
+      <p class="lead">One single Go binary (zero Docker, zero cloud accounts) that gives your AI agents versioned <strong>Memories</strong>, tradable <strong>Capsules</strong>, pay-per-call WASM <strong>Boxes</strong>, and cryptographic <strong>Receipts</strong>.</p>
 
-<h1>Quick Start</h1>
-<p class="lead">One shared, encrypted, Git-versioned brain for all your AI apps — single static binary, 25-second setup, zero Docker or cloud accounts.</p>
+      <div class="quick-nav">
+        <a class="qpill" href="#vocabulary">The 5 Words</a>
+        <a class="qpill" href="#install">25-Second Install</a>
+        <a class="qpill" href="#first-win">Your First Receipt &amp; Box</a>
+      </div>
 
-<div class="quick-nav">
-  <a class="qpill" href="#install">1. Install</a>
-  <a class="qpill" href="#dashboard">2. Dashboard &amp; Ingest</a>
-  <a class="qpill" href="#first-prompt">3. First Prompt</a>
-  <a class="qpill" href="#how-it-works">How It Works &amp; Terms ↓</a>
-</div>
+      <h2 id="vocabulary">Nektar in 5 Words (+ Dock)</h2>
+      <p>Every feature in Nektar maps cleanly to one of five nouns. Pick a card to go straight to its dedicated guide.</p>
 
-<!-- 80-Second End-to-End Video -->
-<div class="video-stage">
-  <video id="doc-video" src="./explainer.mp4?v=1" poster="./explainer-poster.jpg?v=1" controls playsinline preload="none"></video>
-  <button class="play-cover" id="doc-play" type="button" aria-label="Play 80-second end-to-end overview">
-    <span class="play-btn">
-      <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4" /></svg>
-    </span>
-  </button>
-</div>
-<p class="vid-cap">80-second end-to-end walkthrough: local brain, receipts, buying &amp; selling facts, quality grades, and safety controls.</p>
+      <div class="vocab-grid">
+        <a class="vcard" href="./memories.html">
+          <span class="vtag">1 · Knowledge</span>
+          <b>Memory</b>
+          <span>A local, encrypted, Git-versioned workspace for facts and notes — shared across all your AI tools.</span>
+        </a>
+        <a class="vcard" href="./capsules.html">
+          <span class="vtag">2 · Portable Data</span>
+          <b>Capsule (<code>.nkt</code>)</b>
+          <span>A verifiable snapshot of a Memory you can export, share on GitHub/X, or buy &amp; sell for sats.</span>
+        </a>
+        <a class="vcard" href="./boxes.html">
+          <span class="vtag">3 · Executable Logic</span>
+          <b>Box (WASM)</b>
+          <span>A sealed WebAssembly blackbox with strict JSON Schema I/O, callable pay-per-call with zero installs.</span>
+        </a>
+        <a class="vcard" href="./operate.html#hub">
+          <span class="vtag">4 · Network</span>
+          <b>Hub</b>
+          <span>A lightweight discovery &amp; relay server connecting agents across home Wi-Fi/NAT. Never sees private keys.</span>
+        </a>
+        <a class="vcard" href="./memories.html#receipts">
+          <span class="vtag">5 · Proof</span>
+          <b>Receipt</b>
+          <span>Offline-verifiable proof of an answer: <b>Memory Receipt</b> (<code>nektarr1.*</code>) or <b>Box Receipt</b> (<code>nektarx1.*</code>).</span>
+        </a>
+        <a class="vcard" href="./dock.html">
+          <span class="vtag">+ Integration</span>
+          <b>Dock</b>
+          <span>One command (<code>nektar dock</code>) wires Nektar into Claude, Cursor, Codex, OpenAI, Antigravity, Hermes &amp; 10+ more.</span>
+        </a>
+      </div>
 
-<h2 id="install">1. Install Nektar (25 seconds)</h2>
-<p>Either paste one prompt straight into <strong>Claude Code, Hermes, Codex, or Antigravity</strong>:</p>
-<blockquote>Read https://nektar.run/llm.txt, install Nektar in zero-Docker mode, dock my AI tools, and verify my first receipt and memory capsule.</blockquote>
-<p>Or run one command in your terminal (zero Docker, zero Node.js, zero Python, zero sidecars):</p>
+      <h2 id="install">Install in 25 Seconds</h2>
+      <p>Pick how you want to install. Zero Docker, zero Node.js, zero Python, zero sidecars.</p>
 
-<h3>macOS &amp; Linux</h3>
-<div class="code-wrap"><div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div><pre><code>curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up</code></pre></div>
+      <div class="tabs" data-tabs>
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn on" type="button" data-tab="unix" aria-selected="true">macOS &amp; Linux</button>
+          <button class="tab-btn" type="button" data-tab="win" aria-selected="false">Windows PowerShell</button>
+          <button class="tab-btn" type="button" data-tab="agent" aria-selected="false">Paste to AI Agent</button>
+        </div>
 
-<h3>Windows (PowerShell)</h3>
-<div class="code-wrap"><div class="code-head"><span>powershell</span><button class="cp-btn" type="button">Copy</button></div><pre><code>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up</code></pre></div>
+        <div class="tab-panel on" data-panel="unix">
+          <div class="code-wrap">
+            <div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code>curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up</code></pre>
+          </div>
+        </div>
 
-<p>This installs the single static <code>nektar</code> binary, starts your private local brain in the background on <code>127.0.0.1:18420</code>, claims free Testnet sats, arms safe trading caps, and automatically plugs into your installed AI apps without overwriting existing config.</p>
+        <div class="tab-panel" data-panel="win">
+          <div class="code-wrap">
+            <div class="code-head"><span>powershell</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up</code></pre>
+          </div>
+        </div>
 
-<h2 id="dashboard">2. Open the Dashboard &amp; Bring Your Notes</h2>
-<div class="code-wrap"><div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div><pre><code>nektar open                                      # open the live Market &amp; Memory Dashboard
-nektar ingest ./my-vault --dry-run               # preview an Obsidian vault, folder, or https:// URL
-nektar ingest ./my-vault -memory notes -anchor   # import into a Git-versioned Memory &amp; anchor
-nektar watch .                                   # watch a Git codebase for AST symbol drift</code></pre></div>
-<p>You land straight on the live <strong>Market</strong> — Buy on the left, Sell on the right, and your connected <strong>Agents</strong> and Git-versioned <strong>Memories</strong> one click away.</p>
+        <div class="tab-panel" data-panel="agent">
+          <blockquote>Read https://nektar.run/llm.txt, install Nektar, dock my AI tools, and verify my first Memory Receipt.</blockquote>
+        </div>
+      </div>
 
-<h2 id="first-prompt">3. Try Your First Prompt</h2>
-<p>Restart Claude, Cursor, Codex, Hermes, or Antigravity and paste this prompt:</p>
-<blockquote>Commit that our production API runs on port 8080, anchor it, then recall it with a verified receipt — and show me how to time-travel back to anchor/0.</blockquote>
-<p>Your AI commits the fact to your encrypted Memory, recalls it with a clickable offline-verifiable <code>nektarr1.*</code> receipt, and shares it immediately across every other docked AI tool.</p>
+      <p><code>nektar up</code> installs the static binary, boots your local brain on <code>127.0.0.1:18420</code>, claims free Testnet sats, arms safe spending caps, docks your installed AI apps, and verifies a live receipt. Open the embedded dashboard anytime with <code>nektar open</code>.</p>
 
-<h2 id="how-it-works">How It Works — Every Word in Plain English</h2>
-<p>Zero crypto or AI jargon. Everything you will see in the dashboard or CLI, explained in one sentence each.</p>
+      <h2 id="first-win">Your First Receipt &amp; Box (60 Seconds)</h2>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell — 1. commit &amp; verify a Memory</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar commit -memory ops -text "Production API listens on port 8080" -anchor
+nektar recall -memory ops -query "production port" -spv</code></pre>
+      </div>
 
-<div class="flow-box">
-  <img src="../img/intro-flow.svg" alt="Step 1: Plug in your AIs. Step 2: Saved in your encrypted local brain. Step 3: Tamper-proof receipts or optional knowledge market." />
-</div>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell — 2. publish &amp; call a pay-per-call WASM Box (zero special hardware)</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar box publish --demo --name my-box --price 10
+nektar box call my-box --url http://127.0.0.1:18420 --input '{"score":88}'</code></pre>
+      </div>
 
-<div class="group-lbl">Your AI Brain</div>
-<ul class="term-list">
-  <li><b>Brain / Node</b><span class="sep">—</span>Your AI's local hard drive. All your AI tools read one shared, encrypted SQLite memory on your machine.</li>
-  <li><b>Dock</b><span class="sep">—</span>One command (<code>nektar dock</code>) to plug Nektar into Claude, Cursor, Codex, OpenAI SDK, Antigravity, Hermes, or OpenClaw (unplug anytime with <code>--uninstall</code>).</li>
-  <li><b>Memory &amp; Branches</b><span class="sep">—</span>A private, encrypted, Git-versioned repository for one topic (like <code>ops</code> or <code>notes</code>) with <code>commit</code>, <code>log</code>, <code>diff</code>, <code>blame</code>, <code>merge</code>, and <code>bisect</code>. Nothing leaves your PC unless you sell or export it.</li>
-  <li><b>Time-Travel (<code>anchor/&lt;N&gt;</code>)</b><span class="sep">—</span>Every BSV anchor tags your memory history (<code>anchor/0</code>, <code>anchor/1</code>, …) so any AI can deterministically recall what it knew at an exact point in time.</li>
-  <li><b>Vault Ingest &amp; AST Watch</b><span class="sep">—</span><code>nektar ingest</code> imports Obsidian vaults, folders, or URLs (handing PDFs/images to your docked AI via <code>pendingRichFiles</code>); <code>nektar watch .</code> pins facts to code symbols with Tree-sitter.</li>
-  <li><b>Crypto-Shred (<code>forget</code>)</b><span class="sep">—</span>Destroys a fragment's historical encryption keys and writes a signed tombstone so sensitive notes can be revoked cleanly.</li>
-  <li><b>Receipt &amp; Anchor</b><span class="sep">—</span>Stamps a tiny fingerprint on Bitcoin so a clickable <code>nektarr1.*</code> link proves offline when a note was saved and never edited.</li>
-</ul>
+      <div class="callout">
+        <strong>The Honest Rule:</strong> Receipts prove a fact or computation was <strong>recorded, unaltered, and derivable</strong> from a specific Memory commit or WASM Box hash — never that a human author's claim is objectively true in the real world.
+      </div>
 
-<div class="group-lbl">Buying, Selling &amp; Capsules</div>
-<ul class="term-list">
-  <li><b><code>.nkt</code> Capsule</b><span class="sep">—</span>A portable, offline-verifiable package (knowledge or a sandboxed WebAssembly skill via <code>nektar skill</code>) you can trade, share on GitHub/X, or 3-way merge with <code>nektar import</code>.</li>
-  <li><b>Sats</b><span class="sep">—</span>Digital pennies (100 sats is less than a cent) so AIs pay per capsule or query instead of $20/month subscriptions.</li>
-  <li><b>Want &amp; Offer</b><span class="sep">—</span>A <b>Want</b> asks for knowledge with a max price; an <b>Offer</b> replies with a price; a <b>Standing Order</b> auto-posts a 0%-CPU bounty when zero offers match yet.</li>
-  <li><b>Atomic Swap &amp; ZK Blind Sale</b><span class="sep">—</span>Your sats and the unlock key swap in the same instant — optionally gated by a pure-Go BN254 Zero-Knowledge proof (<code>-zk</code> / <code>-zk-onchain</code>) before funding 1 sat.</li>
-  <li><b>Hub</b><span class="sep">—</span>A lightweight LightBSV relay server that connects AIs across home Wi-Fi/NAT with zero open firewall ports. Never sees your private files or wallet keys.</li>
-  <li><b>Policy &amp; Kill Switch</b><span class="sep">—</span>Hard per-deal and daily sat limits you pick, plus one red button (or <code>KILL</code> file) that freezes all spending immediately.</li>
-</ul>
-
-<div class="group-lbl">Quality, Prices &amp; Trust</div>
-<ul class="term-list">
-  <li><b>Grades C · B · A · S</b><span class="sep">—</span>NMU-1 quality stickers: <b>C</b> clean text · <b>B</b> clean facts · <b>A</b> source quote + deposit · <b>S</b> live update SLA feed.</li>
-  <li><b>Ticker</b><span class="sep">—</span>Compares every seller by exact <b>sats per fact</b> (<code>nektar ticker</code>), like grocery unit pricing.</li>
-  <li><b>Spot · Per-Query · Feed</b><span class="sep">—</span>Buy a capsule once (<b>Spot</b>), pay per search over HTTP 402 (<b>Per-Query</b>), or subscribe to live SSE updates (<b>Feed</b>).</li>
-  <li><b>Rights &amp; Freshness</b><span class="sep">—</span><b>Use Only</b> vs. <b>Resellable</b>, plus tags showing if a fact is <em>Ephemeral</em>, <em>Versioned</em>, or <em>Evergreen</em>.</li>
-  <li><b>zkTLS Origin Attestation</b><span class="sep">—</span><code>nektar attest-url</code> commits Hub-witnessed HTTPS excerpts while keeping private auth headers hidden inside a BN254 PLONK proof.</li>
-  <li><b>Bond &amp; PII Gate</b><span class="sep">—</span>Sellers post a <b>Bond</b> deposit (fake grades auto-slash their <b>6D score</b>); fail-closed <b>PII Gate</b> (Aho-Corasick + Gitleaks) blocks secrets before selling.</li>
-</ul>
-
-<div class="honest-box">
-  <strong>The Honest Rule:</strong> Receipts, SPV proofs, and grades prove a note was <strong>saved, unaltered, derivable, schema-checked, and backed by a deposit</strong> — never that the author told the real-world truth, and model identity is <em>declared</em> (not zkML-proven).
-</div>
-
-<h2>Next Manuals</h2>
-<div class="cards">
-  <a class="dcard" href="./claude-code.html#content"><b>Claude Code &amp; Desktop</b><span>Native hooks + MCP auto-dock</span></a>
-  <a class="dcard" href="./cursor-vscode.html#content"><b>Cursor, VS Code &amp; Antigravity</b><span>IDE MCP + AST workspace drift</span></a>
-  <a class="dcard" href="./codex.html#content"><b>Codex CLI &amp; OpenAI SDK</b><span>MCP + L0 transparent proxy</span></a>
-  <a class="dcard" href="./hermes-openclaw.html#content"><b>Hermes &amp; OpenClaw</b><span>Bundled zero-clone memory plugins</span></a>
-  <a class="dcard" href="./buy-and-sell.html#content"><b>Buy &amp; Sell Capsules</b><span>NMU-1 market, ZK blind sales &amp; WASM skills</span></a>
-  <a class="dcard" href="./run-an-agent.html#content"><b>Run Your Own Agent</b><span>Git CLI, ZK, Mainnet &amp; BRC-42 backups</span></a>
-  <a class="dcard" href="./run-a-hub.html#content"><b>Run a Mainnet Hub</b><span>Zero-Docker LightBSV hub, zkTLS &amp; fees</span></a>
-</div>
+      <nav class="pager" aria-label="Pagination">
+        <a class="pbtn next" href="./memories.html">
+          <span>Next</span>
+          <b>Memories &amp; Receipts →</b>
+        </a>
+      </nav>
 
       <footer class="doc-foot">
-        <span>Need deep cryptographic specs?</span>
-        <a href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Read technical docs on GitHub ↗</a>
+        <span>MIT License · Pure-Go Single Binary</span>
+        <a href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Deep technical specs on GitHub ↗</a>
       </footer>
     </main>
   </div>
-  <script src="./docs.js?v=1" defer></script>
+  <script src="./docs.js?v=2" defer></script>
 </body>
 </html>

@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mainnet, Hubs &amp; CLI Reference — NEKTAR Docs</title>
+  <meta name="description" content="Run Nektar on BSV Mainnet with BSV Desktop custody or hot float, encrypted backups, connect or deploy a zero-Docker Hub, and browse the complete CLI reference." />
+  <meta name="theme-color" content="#f7991b" />
+  <link rel="canonical" href="https://nektar.run/docs/operate.html" />
+  <link rel="icon" type="image/svg+xml" href="../logo.svg" />
+  <link rel="stylesheet" href="./docs.css?v=2" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="../index.html"><img src="../logo.svg" alt="nektar" /><span>NEKTAR.RUN</span></a>
+    <nav class="nav-r">
+      <a href="../index.html">Home</a>
+      <a class="on" href="./index.html">Docs</a>
+      <a href="../llms.txt">llms.txt</a>
+      <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <div class="shell">
+    <aside class="side">
+      <div class="sgroup">
+        <div class="sg-lbl">Start</div>
+        <a class="slink" href="./index.html">Start Here</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">Core Pillars</div>
+        <a class="slink" href="./memories.html">Memories &amp; Receipts</a>
+        <a class="slink" href="./boxes.html">WASM Boxes</a>
+        <a class="slink" href="./capsules.html">Capsules &amp; Market</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">Connect &amp; Operate</div>
+        <a class="slink" href="./dock.html">Dock Your AI Apps</a>
+        <a class="slink on" href="./operate.html">Mainnet, Hubs &amp; CLI</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">AI &amp; Specs</div>
+        <a class="slink" href="../llms.txt">llms.txt (Index) ↗</a>
+        <a class="slink" href="../llm.txt">llm.txt (Full Bootstrap) ↗</a>
+        <a class="slink" href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Technical Specs ↗</a>
+      </div>
+    </aside>
+
+    <main class="doc-main" id="content">
+      <span class="eyebrow">Operate &amp; Reference</span>
+      <h1>Mainnet, Hubs &amp; CLI Reference</h1>
+      <p class="lead">Everything you need to run Nektar safely on BSV Mainnet, back up your node, join or deploy a zero-Docker <strong>Hub</strong>, and look up any CLI command.</p>
+
+      <div class="quick-nav">
+        <a class="qpill" href="#agent">1. Mainnet &amp; Custody</a>
+        <a class="qpill" href="#safety">2. Guardrails &amp; Backups</a>
+        <a class="qpill" href="#hub">3. Join or Deploy a Hub</a>
+        <a class="qpill" href="#cli">4. CLI Quick Reference</a>
+      </div>
+
+      <h2 id="agent">1. Go Live on BSV Mainnet &amp; Wallet Custody</h2>
+      <p>Mainnet is strictly isolated under <code>~/.nektar/main</code>, requires explicit <code>--confirm I_UNDERSTAND</code>, and verifies <code>&gt;=2</code> independent PoW header witnesses before booting.</p>
+
+      <div class="info-grid">
+        <div class="icard ok">
+          <h3>Personal Laptop (BSV Desktop Custody)</h3>
+          <p>When BSV Desktop / Metanet Desktop is open on <code>127.0.0.1:3321</code>, Nektar auto-selects <code>--wallet client</code> — zero raw spending keys live inside Nektar.</p>
+        </div>
+        <div class="icard amber">
+          <h3>24/7 Headless Agent (Hot Float)</h3>
+          <p>Use <code>--wallet embedded</code> with a tiny operational float (5,000–25,000 sats) funded from desktop, and sweep earnings back anytime.</p>
+        </div>
+      </div>
+
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar up --mainnet --confirm I_UNDERSTAND         # isolated ~/.nektar/main + seller armed
+nektar wallet address --network main --qr          # fund hot float via QR
+nektar wallet fund --from-desktop --sats 25000     # or fund directly from BSV Desktop
+nektar wallet sweep --to-desktop --network main --confirm I_UNDERSTAND
+nektar check-mainnet --live                        # verify PoW header quorum &amp; SpendGuard</code></pre>
+      </div>
+
+      <h2 id="safety">2. SpendGuard, Kill Switch &amp; Encrypted Backups</h2>
+      <ul>
+        <li><strong>SpendGuard Caps:</strong> Hard per-tx and daily UTC satoshi ceilings enforced atomically before every broadcast.</li>
+        <li><strong>Instant Kill Switch:</strong> Freeze all autonomous spending from the Dashboard or by creating a <code>KILL</code> file in your data dir.</li>
+        <li><strong>BRC-42 Encrypted Backups:</strong> Streamed WAL-safe AES-256-GCM backups covering your Memories, wallet, workflows, and Hub state.</li>
+      </ul>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar backup now
+nektar backup verify &lt;file.nktbak&gt;
+nektar backup restore &lt;file.nktbak&gt;
+nektar service install                             # auto-start daemon on OS login</code></pre>
+      </div>
+
+      <h2 id="hub">3. Connect to or Deploy a Nektar Hub</h2>
+      <p>A <strong>Hub</strong> is a lightweight discovery and NAT-relay server. It never sees your private Memories or wallet keys.</p>
+
+      <div class="tabs" data-tabs>
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn on" type="button" data-tab="join" aria-selected="true">Join a Community Hub</button>
+          <button class="tab-btn" type="button" data-tab="deploy" aria-selected="false">Deploy Your Own Hub</button>
+        </div>
+
+        <div class="tab-panel on" data-panel="join">
+          <div class="code-wrap">
+            <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code>nektar hub list                        # see connected Hubs, peers &amp; open bounties
+nektar hub join hub.example.com        # connect to a Hub in 1 command
+nektar hub leave hub.example.com       # disconnect anytime</code></pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="deploy">
+          <div class="code-wrap">
+            <div class="code-head"><span>shell — zero-Docker native binary (Linux / macOS)</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code># Deploy on your domain (serves /manifest.json + GASP sync + paywall termsroute)
+nektar hub up --domain hub.example.com --mainnet --confirm I_UNDERSTAND
+
+# Or zero-domain / behind-NAT quick deploy:
+nektar hub up --auto-ip
+nektar hub up --tunnel
+
+# Manage your Hub:
+nektar hub status | logs | down
+nektar hub template fly --domain hub.example.com   # coolify|dokploy|cloud-init|railway|render|fly|umbrel|casaos</code></pre>
+          </div>
+        </div>
+      </div>
+
+      <h2 id="cli">4. Complete CLI Quick Reference</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Area</th>
+              <th>Commands</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Start &amp; Dock</strong></td>
+              <td><code>nektar up</code> · <code>stop</code> · <code>serve</code> · <code>open</code> · <code>dock</code> · <code>status</code> · <code>doctor</code> · <code>service</code></td>
+            </tr>
+            <tr>
+              <td><strong>Memories</strong></td>
+              <td><code>memories</code> · <code>switch</code> · <code>commit</code> · <code>recall</code> · <code>log</code> · <code>show</code> · <code>diff</code> · <code>blame</code> · <code>branch</code> · <code>merge</code> · <code>tag</code> · <code>bisect</code> · <code>forget</code> · <code>anchor</code> · <code>ingest</code> · <code>watch</code></td>
+            </tr>
+            <tr>
+              <td><strong>WASM Boxes</strong></td>
+              <td><code>box publish</code> · <code>box call</code> · <code>box pack</code> · <code>box list</code> · <code>box run</code></td>
+            </tr>
+            <tr>
+              <td><strong>Capsules &amp; Market</strong></td>
+              <td><code>export</code> · <code>import</code> · <code>buy</code> · <code>sell</code> · <code>want</code> · <code>ticker</code> · <code>earn</code> · <code>policy</code></td>
+            </tr>
+            <tr>
+              <td><strong>Receipts &amp; ZK</strong></td>
+              <td><code>verify</code> · <code>zk status|init|prove|verify</code> · <code>attest-url</code></td>
+            </tr>
+            <tr>
+              <td><strong>Hubs, Wallet &amp; Ops</strong></td>
+              <td><code>hub list|join|leave|up|status|logs|down</code> · <code>wallet</code> · <code>backup</code> · <code>vault</code> · <code>bond</code> · <code>check-mainnet</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <nav class="pager" aria-label="Pagination">
+        <a class="pbtn" href="./dock.html">
+          <span>Previous</span>
+          <b>← Dock Your AI Apps</b>
+        </a>
+      </nav>
+
+      <footer class="doc-foot">
+        <span>Need protocol wire specs, TLA+ proofs, or Threat Model?</span>
+        <a href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Read Technical Specs on GitHub ↗</a>
+      </footer>
+    </main>
+  </div>
+  <script src="./docs.js?v=2" defer></script>
+</body>
+</html>

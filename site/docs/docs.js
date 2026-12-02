@@ -1,4 +1,5 @@
 (function () {
+  // 1. Copy buttons on all code blocks
   for (const btn of document.querySelectorAll('.cp-btn')) {
     btn.addEventListener('click', async () => {
       const code = btn.closest('.code-wrap')?.querySelector('pre code')?.textContent || '';
@@ -8,57 +9,57 @@
     });
   }
 
-  const vid = document.getElementById('doc-video');
-  const cov = document.getElementById('doc-play');
-  if (vid && cov) {
-    cov.addEventListener('click', () => {
-      cov.classList.add('hidden');
-      vid.play().catch(() => {});
-    });
-    vid.addEventListener('play', () => cov.classList.add('hidden'));
+  // 2. Interactive progressive-disclosure tabs (with URL #hash deep-linking)
+  function activateTab(group, key) {
+    if (!group || !key) return;
+    const btns = group.querySelectorAll('.tab-btn[data-tab]');
+    const panels = group.querySelectorAll('.tab-panel[data-panel]');
+    let matched = false;
+    for (const b of btns) {
+      const on = b.getAttribute('data-tab') === key;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+      if (on) matched = true;
+    }
+    if (!matched) return;
+    for (const p of panels) {
+      p.classList.toggle('on', p.getAttribute('data-panel') === key);
+    }
   }
 
-  function normPath(p) {
-    return (p || '/').replace(/\/index\.html$/i, '/').replace(/\/+$/, '') || '/';
+  for (const group of document.querySelectorAll('[data-tabs]')) {
+    for (const btn of group.querySelectorAll('.tab-btn[data-tab]')) {
+      btn.addEventListener('click', () => {
+        const key = btn.getAttribute('data-tab');
+        activateTab(group, key);
+        if (group.hasAttribute('data-hash-tabs') && key) {
+          try { history.replaceState(null, '', '#' + key); } catch (_) {}
+        }
+      });
+    }
   }
 
+  function syncHashTabs() {
+    const h = (location.hash || '').replace(/^#/, '').trim();
+    if (!h) return;
+    for (const group of document.querySelectorAll('[data-tabs]')) {
+      activateTab(group, h);
+    }
+  }
+  syncHashTabs();
+  window.addEventListener('hashchange', syncHashTabs);
+
+  // 3. Mobile scroll-to-content polish
   function scrollToContent(smooth) {
     const target = document.getElementById('content');
     if (!target) return;
     const top = Math.max(0, Math.round(target.getBoundingClientRect().top + window.scrollY - 64));
-    if (smooth) {
-      window.scrollTo({ top, behavior: 'smooth' });
-    } else {
-      window.scrollTo(0, top);
-    }
+    window.scrollTo({ top, behavior: smooth ? 'smooth' : 'auto' });
   }
-
-  // On mobile stacked layout (where #content sits below .side), ensure #content lands cleanly under the sticky topbar.
   if (location.hash === '#content') {
     const target = document.getElementById('content');
     if (target && target.getBoundingClientRect().top > 120) {
       requestAnimationFrame(() => scrollToContent(false));
     }
   }
-
-  // Clicking a sidebar link to the current page (especially on mobile) must always scroll down to #content.
-  // Deferring to requestAnimationFrame prevents Chromium's click-focus handling from cancelling the smooth scroll.
-  document.addEventListener('click', (e) => {
-    const link = e.target && e.target.closest ? e.target.closest('.side a.slink[href*="#content"]') : null;
-    if (!link) return;
-    let samePage = link.classList.contains('on');
-    if (!samePage) {
-      try {
-        const url = new URL(link.href, location.href);
-        samePage = url.origin === location.origin && normPath(url.pathname) === normPath(location.pathname);
-      } catch (_) {}
-    }
-    if (!samePage) return;
-    e.preventDefault();
-    if (location.hash !== '#content') {
-      try { history.replaceState(null, '', '#content'); } catch (_) {}
-    }
-    if (typeof link.blur === 'function') link.blur();
-    requestAnimationFrame(() => requestAnimationFrame(() => scrollToContent(true)));
-  });
 })();

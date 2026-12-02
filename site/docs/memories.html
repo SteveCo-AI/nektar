@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Memories &amp; Receipts — NEKTAR Docs</title>
+  <meta name="description" content="Git-versioned encrypted Memories, anchor time-travel, Obsidian vault ingest, AST code watching, and offline-verifiable nektarr1.* Memory Receipts." />
+  <meta name="theme-color" content="#f7991b" />
+  <link rel="canonical" href="https://nektar.run/docs/memories.html" />
+  <link rel="icon" type="image/svg+xml" href="../logo.svg" />
+  <link rel="stylesheet" href="./docs.css?v=2" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="../index.html"><img src="../logo.svg" alt="nektar" /><span>NEKTAR.RUN</span></a>
+    <nav class="nav-r">
+      <a href="../index.html">Home</a>
+      <a class="on" href="./index.html">Docs</a>
+      <a href="../llms.txt">llms.txt</a>
+      <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <div class="shell">
+    <aside class="side">
+      <div class="sgroup">
+        <div class="sg-lbl">Start</div>
+        <a class="slink" href="./index.html">Start Here</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">Core Pillars</div>
+        <a class="slink on" href="./memories.html">Memories &amp; Receipts</a>
+        <a class="slink" href="./boxes.html">WASM Boxes</a>
+        <a class="slink" href="./capsules.html">Capsules &amp; Market</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">Connect &amp; Operate</div>
+        <a class="slink" href="./dock.html">Dock Your AI Apps</a>
+        <a class="slink" href="./operate.html">Mainnet, Hubs &amp; CLI</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">AI &amp; Specs</div>
+        <a class="slink" href="../llms.txt">llms.txt (Index) ↗</a>
+        <a class="slink" href="../llm.txt">llm.txt (Full Bootstrap) ↗</a>
+        <a class="slink" href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Technical Specs ↗</a>
+      </div>
+    </aside>
+
+    <main class="doc-main" id="content">
+      <span class="eyebrow">Core Pillar 1</span>
+      <h1>Memories &amp; Receipts</h1>
+      <p class="lead">Every <strong>Memory</strong> is a private, encrypted, Git-versioned workspace stored locally in SQLite and optionally anchored on BSV. Nothing leaves your machine unless you explicitly export or sell it.</p>
+
+      <div class="quick-nav">
+        <a class="qpill" href="#git-workflow">Git-Style Commands</a>
+        <a class="qpill" href="#ingest">Vault Ingest &amp; Code Watch</a>
+        <a class="qpill" href="#receipts">Memory Receipts</a>
+        <a class="qpill" href="#forget">Crypto-Shredding</a>
+      </div>
+
+      <h2 id="git-workflow">Git-Style Memory Lifecycle</h2>
+      <p>Memories behave like Git repositories with signed commits, branches, 3-way merges, diffs, blame, and deterministic time-travel at every BSV anchor (<code>anchor/0</code>, <code>anchor/1</code>, …).</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar memories                                        # list all Memories
+nektar switch ops -c                                   # create/switch active HEAD Memory
+nektar commit -text "Redis maxmemory=4gb" -anchor      # commit + anchor on BSV (tags anchor/0)
+nektar log                                             # inspect signed commit history
+nektar diff anchor/0..HEAD                             # unified diff between checkpoints
+nektar blame notes/runbook.md                          # line-by-line author + anchor blame
+nektar bisect -query "maxmemory"                       # pinpoint when a claim entered history
+nektar recall -memory ops -at anchor/0 -spv            # exact time-travel recall at anchor/0</code></pre>
+      </div>
+
+      <h2 id="ingest">Bring Existing Notes &amp; Codebases</h2>
+      <div class="info-grid">
+        <div class="icard ok">
+          <h3>Obsidian Vaults, Folders &amp; URLs</h3>
+          <p><code>nektar ingest</code> chunks Markdown, code, and web pages into 1:1 Git paths with a built-in blast-radius preview (<code>--dry-run</code>). PDFs and images are handed to your docked AI via <code>pendingRichFiles</code>.</p>
+        </div>
+        <div class="icard amber">
+          <h3>Live Codebase AST Drift</h3>
+          <p><code>nektar watch .</code> indexes a Git repo with pure-Go Tree-sitter into a private <code>repo-*</code> Memory so agents detect stale documentation the moment a function changes.</p>
+        </div>
+      </div>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar ingest ./my-obsidian-vault --dry-run            # preview file count &amp; size first
+nektar ingest ./my-obsidian-vault -memory notes -anchor
+nektar watch .                                         # track AST symbol drift locally</code></pre>
+      </div>
+
+      <h2 id="receipts">Memory Receipts (<code>nektarr1.*</code>)</h2>
+      <p>When your AI answers a factual question using Nektar, it follows a strict two-step loop:</p>
+      <ol>
+        <li>Call <code>recall</code> to fetch Cedar-authorized fragments from your Memories.</li>
+        <li>Route the answer through <code>groundedAnswer</code> — Google Mangle Datalog + quote checks strip any claim not backed by a real fragment, then sign a compact <code>nektarr1.*</code> token.</li>
+      </ol>
+      <div class="code-wrap">
+        <div class="code-head"><span>output — grounded answer + offline verification</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>Production API listens on port 8080 behind the edge proxy.
+
+receipt: nektarr1.&lt;signed-token&gt;
+verify: http://127.0.0.1:18420/v1/verify/nektarr1.&lt;signed-token&gt;</code></pre>
+      </div>
+      <p>Anyone can verify a receipt completely offline in <code>0.041 ms</code>:</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar verify -token "nektarr1.&lt;signed-token&gt;"</code></pre>
+      </div>
+
+      <h2 id="forget">Cryptographic Forgetting (<code>forget</code>)</h2>
+      <p>Need to revoke a sensitive fragment while keeping your Merkle audit log intact? <code>nektar forget</code> shreds the fragment's encryption keys and appends a signed tombstone:</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar forget ops 1</code></pre>
+      </div>
+
+      <div class="callout">
+        <strong>Honest Boundary:</strong> A Memory Receipt proves a record was <strong>committed, unaltered, and existed by its block time</strong>. It never proves that the committed statement is objectively true, and model identity is <em>declared</em> (not zkML-proven).
+      </div>
+
+      <nav class="pager" aria-label="Pagination">
+        <a class="pbtn" href="./index.html">
+          <span>Previous</span>
+          <b>← Start Here</b>
+        </a>
+        <a class="pbtn next" href="./boxes.html">
+          <span>Next</span>
+          <b>WASM Boxes →</b>
+        </a>
+      </nav>
+    </main>
+  </div>
+  <script src="./docs.js?v=2" defer></script>
+</body>
+</html>

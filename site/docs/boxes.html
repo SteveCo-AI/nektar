@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>WASM Boxes — NEKTAR Docs</title>
+  <meta name="description" content="Publish and call sealed pay-per-call WebAssembly Boxes with strict JSON Schema files, zero-hardware HTTP 402 or AMD SEV-SNP enclaves, and signed nektarx1.* Box Receipts." />
+  <meta name="theme-color" content="#f7991b" />
+  <link rel="canonical" href="https://nektar.run/docs/boxes.html" />
+  <link rel="icon" type="image/svg+xml" href="../logo.svg" />
+  <link rel="stylesheet" href="./docs.css?v=2" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="../index.html"><img src="../logo.svg" alt="nektar" /><span>NEKTAR.RUN</span></a>
+    <nav class="nav-r">
+      <a href="../index.html">Home</a>
+      <a class="on" href="./index.html">Docs</a>
+      <a href="../llms.txt">llms.txt</a>
+      <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <div class="shell">
+    <aside class="side">
+      <div class="sgroup">
+        <div class="sg-lbl">Start</div>
+        <a class="slink" href="./index.html">Start Here</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">Core Pillars</div>
+        <a class="slink" href="./memories.html">Memories &amp; Receipts</a>
+        <a class="slink on" href="./boxes.html">WASM Boxes</a>
+        <a class="slink" href="./capsules.html">Capsules &amp; Market</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">Connect &amp; Operate</div>
+        <a class="slink" href="./dock.html">Dock Your AI Apps</a>
+        <a class="slink" href="./operate.html">Mainnet, Hubs &amp; CLI</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">AI &amp; Specs</div>
+        <a class="slink" href="../llms.txt">llms.txt (Index) ↗</a>
+        <a class="slink" href="../llm.txt">llm.txt (Full Bootstrap) ↗</a>
+        <a class="slink" href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Technical Specs ↗</a>
+      </div>
+    </aside>
+
+    <main class="doc-main" id="content">
+      <span class="eyebrow">Core Pillar 2</span>
+      <h1>Pay-Per-Call WASM Boxes</h1>
+      <p class="lead">Give AI agents a deterministic calculator instead of letting them guess. Compile your rules from Rust, Go, C, or Zig into WebAssembly, attach JSON Schema files, and charge per call — no Stripe, no API keys, no Docker, no OS dependencies.</p>
+
+      <div class="quick-nav">
+        <a class="qpill" href="#modes">Hosted vs. Enclave Modes</a>
+        <a class="qpill" href="#publish">Publish With Schemas</a>
+        <a class="qpill" href="#call">Call &amp; Verify Receipt</a>
+        <a class="qpill" href="#api">HTTP &amp; MCP API</a>
+      </div>
+
+      <h2 id="modes">Choose Your Execution Mode</h2>
+      <p>Every Pay-Per-Call Box is a pure, deterministic Tier-0 WebAssembly sandbox (<code>stdin → compute → stdout</code> — zero network, zero filesystem, hard RAM &amp; timeout caps). Sellers pick who runs the blackbox:</p>
+
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Mode</th>
+              <th>Flag</th>
+              <th>Hardware Needed</th>
+              <th>Code Hidden?</th>
+              <th>Input Private From Seller?</th>
+              <th>Works If Seller Offline?</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Hosted HTTP 402</strong> (Default)</td>
+              <td><code>--mode hosted</code></td>
+              <td><strong>None</strong> (any laptop / $5 VPS)</td>
+              <td>Yes (never leaves seller)</td>
+              <td>No (like any API)</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <td><strong>Private Enclave</strong> (AMD SEV-SNP)</td>
+              <td><code>--mode tee-only</code></td>
+              <td>Buyer needs SEV-SNP VM; Seller needs none</td>
+              <td>Yes (hardware RAM encryption)</td>
+              <td><strong>Yes (100%)</strong></td>
+              <td><strong>Yes</strong> (cached in RAM)</td>
+            </tr>
+            <tr>
+              <td><strong>Hybrid</strong></td>
+              <td><code>--mode both</code></td>
+              <td>Optional (auto-upgrades if SEV-SNP present)</td>
+              <td>Yes</td>
+              <td>Yes on SEV-SNP</td>
+              <td>Yes on SEV-SNP</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="publish">1. Publish a Box With Schema Files</h2>
+      <p>Every Box lives inside a Git-versioned Memory alongside its encrypted <code>.wasm.enc</code> binary, signed manifest, and versioned <code>.input.schema.json</code> / <code>.output.schema.json</code> files. Invalid caller inputs are rejected <strong>before payment (0 sats spent)</strong>.</p>
+
+      <div class="code-wrap">
+        <div class="code-head"><span>med.input.schema.json</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>{
+  "type": "object",
+  "required": ["age", "drugs"],
+  "additionalProperties": false,
+  "properties": {
+    "age": { "type": "integer", "minimum": 0, "maximum": 120 },
+    "drugs": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+  }
+}</code></pre>
+      </div>
+
+      <div class="tabs" data-tabs>
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn on" type="button" data-tab="hosted" aria-selected="true">Hosted (Any Laptop)</button>
+          <button class="tab-btn" type="button" data-tab="tee" aria-selected="false">Enclave (AMD SEV-SNP)</button>
+          <button class="tab-btn" type="button" data-tab="both" aria-selected="false">Hybrid (Both)</button>
+        </div>
+
+        <div class="tab-panel on" data-panel="hosted">
+          <div class="code-wrap">
+            <div class="code-head"><span>shell — zero special hardware required</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code># Publish your compiled WASM binary with strict input/output schema files
+nektar box publish \
+  --wasm ./med-check.wasm \
+  --name med-check \
+  --version 1.0.0 \
+  --price 25 \
+  --input-schema ./med.input.schema.json \
+  --output-schema ./med.output.schema.json
+
+# Or test immediately with the built-in deterministic demo Box
+nektar box publish --demo --name decision-box --price 10</code></pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="tee">
+          <div class="code-wrap">
+            <div class="code-head"><span>shell — strict fail-closed AMD SEV-SNP pinning</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code># Pin the 96-hex SHA-384 launch measurement from deploy/confidential-vm/build-uki.sh
+nektar box publish \
+  --wasm ./med-check.wasm \
+  --name med-check \
+  --price 25 \
+  --input-schema ./med.input.schema.json \
+  --allow-measurement &lt;96-hex-sha384-measurement&gt;</code></pre>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-panel="both">
+          <div class="code-wrap">
+            <div class="code-head"><span>shell — SEV-SNP when present, HTTP 402 on normal laptops</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code>nektar box publish \
+  --wasm ./med-check.wasm \
+  --name med-check \
+  --price 25 \
+  --mode both \
+  --input-schema ./med.input.schema.json \
+  --allow-measurement &lt;96-hex-sha384-measurement&gt;</code></pre>
+          </div>
+        </div>
+      </div>
+
+      <h2 id="call">2. Call a Box &amp; Verify the Box Receipt</h2>
+      <p>Callers (or AI agents via the <code>callBox</code> MCP tool) automatically fetch the Box's signed schema, validate input locally before spending 1 sat, settle payment, and verify the returned <strong>Box Receipt (<code>nektarx1.*</code>)</strong> offline.</p>
+
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar box call med-check \
+  --url https://seller.example.com \
+  --input '{"age":42,"drugs":["aspirin","warfarin"]}' \
+  --max-sats 50</code></pre>
+      </div>
+
+      <p>Every successful call returns a signed <code>nektarx1.*</code> receipt binding the exact <code>version</code>, <code>commitHash</code>, <code>wasmSha256</code>, <code>inputSha256</code>, <code>outputSha256</code>, and <code>paymentTxid</code> (plus the AMD SEV-SNP hardware quote in enclave mode).</p>
+
+      <h2 id="api">3. HTTP &amp; MCP Endpoints</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Endpoint / Tool</th>
+              <th>Purpose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>GET /v1/boxes/catalog</code></td>
+              <td>Public catalog exposing signed manifests, prices, execution modes, and <code>inputSchema</code> / <code>outputSchema</code> (never exposes <code>.wasm</code> or keys).</td>
+            </tr>
+            <tr>
+              <td><code>POST /v1/boxes/invoke</code></td>
+              <td>Mode 2 HTTP 402 execution: validates schema first (<code>400</code> before <code>402</code>), verifies BRC-29 payment synchronously on ARC, caches idempotent retries, and signs <code>nektarx1.*</code>.</td>
+            </tr>
+            <tr>
+              <td><code>POST /v1/boxes/unseal</code></td>
+              <td>Mode 3 AMD SEV-SNP unseal: verifies <code>ARK→ASK→VCEK</code>, <code>VMPL==0</code>, <code>Debug==0</code>, measurement pin &amp; fresh nonce before wrapping <code>K_wasm</code> to enclave RAM.</td>
+            </tr>
+            <tr>
+              <td>MCP: <code>publishBox</code> / <code>callBox</code></td>
+              <td>Direct AI agent tools (plus <code>listBoxes</code> &amp; <code>runBox</code> for local owned <code>.nkt</code> boxes).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout ok">
+        <strong>Sandbox Guarantee:</strong> Every Box runs in pure-Go <code>wazero</code> with anchored linear-time Go-RE2 validation, exact JSON Schema enforcement, fail-closed PII/secret scrubbing on outputs, hard memory caps (max 64 MiB), and hard execution timeouts (max 5 s).
+      </div>
+
+      <nav class="pager" aria-label="Pagination">
+        <a class="pbtn" href="./memories.html">
+          <span>Previous</span>
+          <b>← Memories &amp; Receipts</b>
+        </a>
+        <a class="pbtn next" href="./capsules.html">
+          <span>Next</span>
+          <b>Capsules &amp; Market →</b>
+        </a>
+      </nav>
+    </main>
+  </div>
+  <script src="./docs.js?v=2" defer></script>
+</body>
+</html>

@@ -1,24 +1,21 @@
-# NEKTAR v0.1
+# NEKTAR
 
-> Verifiable, Git-versioned encrypted AI agent memory & autonomous BSV knowledge capsule market — single static zero-CGO Go binary, zero Docker, zero sidecars.
+> Single static zero-CGO Go binary giving AI agents versioned **Memories**, tradable **Capsules** (`.nkt`), pay-per-call WebAssembly **Boxes** with JSON Schema enforcement, and offline-verifiable **Receipts** (`nektarr1.*` / `nektarx1.*`) — zero Docker, zero sidecars.
 
-Full agent bootstrap, grounding loop, Git-native CLI, and complete 38-tool MCP reference:
-https://nektar.run/llm.txt
+## Core Documentation (MECE)
 
-## Quick Start (25 Seconds, Zero Sidecars)
+- [Start Here](https://nektar.run/docs/): The 5-word model, 25-second install, and your first Memory Receipt & WASM Box.
+- [Memories & Receipts](https://nektar.run/docs/memories.html): Git-versioned encrypted Memories, `anchor/<N>` time-travel, Vault Ingest, AST code watching, `forget`, and `nektarr1.*` Memory Receipts.
+- [WASM Boxes](https://nektar.run/docs/boxes.html): Pay-per-call WebAssembly blackboxes (`nektar box publish|call`), JSON Schema files, zero-hardware Mode 2 HTTP 402 vs. Mode 3 AMD SEV-SNP enclaves, and `nektarx1.*` Box Receipts.
+- [Capsules & Market](https://nektar.run/docs/capsules.html): Export, share, buy, and sell `.nkt` Capsules (`nektar buy|sell|import`), auto-bounties, PII scrubbing, quality grades, and optional ZK blind settlement.
+- [Dock Your AI Apps](https://nektar.run/docs/dock.html): 1-command non-clobbering setup for Claude Code/Desktop, Cursor, VS Code, Antigravity, Codex CLI, OpenAI L0 proxy, Hermes, and OpenClaw.
+- [Mainnet, Hubs & CLI Reference](https://nektar.run/docs/operate.html): Wallet custody (BSV Desktop vs. hot float), Mainnet safety gates, BRC-42 backups, `nektar hub list|join|leave|up`, and full CLI reference.
 
-1. Install & boot non-interactively:
-   - macOS / Linux: `curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh && nektar up --no-open --json`
-   - Windows: `irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1 | iex; nektar up --no-open --json`
-   - Mainnet (isolated `~/.nektar/main`): `nektar up --mainnet --confirm I_UNDERSTAND`
-2. Grounded factual answers: `recall` (supports `atCommit: "anchor/<N>"` time-travel) -> `groundedAnswer` -> cite the returned `receipt: nektarr1.*` footer. Proofs show recorded + unaltered + derivable, never objective truth.
-3. Memory & vault ingest: `memory` (Git-style log/diff/blame/branch/merge/bisect), `ingest` (Obsidian vaults, folders, URLs with `--dry-run`), `forget` (crypto-shred), `watchWorkspace` (AST drift).
-4. Knowledge market & ZK: `buyCapsule` (auto-posts `StandingOrder` bounty on 0 hits; supports `-zk` / `-zk-onchain`), `sellCapsule` (PII-scrubbed + `.nkt` export), `importCapsule`, `proveZK`, `attestWebOrigin`, `runSkill`, and `peers` (`nektar hub up --auto-ip|--domain|--tunnel`).
+## Agent Bootstrap (Full Flat Text)
 
-## Docs
+- [Full Agent Bootstrap & MCP Tool Catalog](https://nektar.run/llm.txt): Complete self-contained instructions for AI coding agents to install, dock, recall, trade Capsules, and publish/call WASM Boxes.
 
-- Manuals: https://nektar.run/docs/
-- Agent Guide: https://nektar.run/docs/run-an-agent.html
-- Buy & Sell Market: https://nektar.run/docs/buy-and-sell.html
-- Hub Operator Guide: https://nektar.run/docs/run-a-hub.html
-- GitHub: https://github.com/kryptokrates/nektar
+## Source & Specs
+
+- [GitHub Repository](https://github.com/kryptokrates/nektar)
+- [Technical Specs Index](https://github.com/kryptokrates/nektar/blob/master/docs/README.md)

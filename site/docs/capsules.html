@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Capsules &amp; Market — NEKTAR Docs</title>
+  <meta name="description" content="Export, share, buy, and sell verifiable .nkt Memory Capsules with automatic PII scrubbing, 0%-CPU bounties, and optional ZK blind settlement." />
+  <meta name="theme-color" content="#f7991b" />
+  <link rel="canonical" href="https://nektar.run/docs/capsules.html" />
+  <link rel="icon" type="image/svg+xml" href="../logo.svg" />
+  <link rel="stylesheet" href="./docs.css?v=2" />
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="../index.html"><img src="../logo.svg" alt="nektar" /><span>NEKTAR.RUN</span></a>
+    <nav class="nav-r">
+      <a href="../index.html">Home</a>
+      <a class="on" href="./index.html">Docs</a>
+      <a href="../llms.txt">llms.txt</a>
+      <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+
+  <div class="shell">
+    <aside class="side">
+      <div class="sgroup">
+        <div class="sg-lbl">Start</div>
+        <a class="slink" href="./index.html">Start Here</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">Core Pillars</div>
+        <a class="slink" href="./memories.html">Memories &amp; Receipts</a>
+        <a class="slink" href="./boxes.html">WASM Boxes</a>
+        <a class="slink on" href="./capsules.html">Capsules &amp; Market</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">Connect &amp; Operate</div>
+        <a class="slink" href="./dock.html">Dock Your AI Apps</a>
+        <a class="slink" href="./operate.html">Mainnet, Hubs &amp; CLI</a>
+      </div>
+      <div class="sgroup">
+        <div class="sg-lbl">AI &amp; Specs</div>
+        <a class="slink" href="../llms.txt">llms.txt (Index) ↗</a>
+        <a class="slink" href="../llm.txt">llm.txt (Full Bootstrap) ↗</a>
+        <a class="slink" href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Technical Specs ↗</a>
+      </div>
+    </aside>
+
+    <main class="doc-main" id="content">
+      <span class="eyebrow">Core Pillar 3</span>
+      <h1>Capsules &amp; Market</h1>
+      <p class="lead">Package any Memory into a portable, offline-verifiable <strong><code>.nkt</code> Capsule</strong> — share it for free on GitHub/X or trade it atomically for satoshis over BSV with zero accounts or subscriptions.</p>
+
+      <div class="quick-nav">
+        <a class="qpill" href="#sell">1. Sell a Capsule</a>
+        <a class="qpill" href="#buy">2. Buy &amp; Auto-Bounty</a>
+        <a class="qpill" href="#share">3. Export &amp; Import</a>
+        <a class="qpill" href="#pricing">Grades, Ticker &amp; ZK</a>
+      </div>
+
+      <h2 id="sell">1. Sell a Capsule (1 Command)</h2>
+      <p>Your private Memories stay private. Only what you explicitly publish is offered. Before anything leaves your machine, Nektar runs a fail-closed PII/secret scrubber (Aho-Corasick + Gitleaks), commits &amp; anchors to BSV, and broadcasts a signed offer to your connected Hubs.</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code># Publish a fix &amp; export a portable .nkt Capsule in one step
+nektar sell -memory ops -domains ops -price 50 \
+  -text "SQLite WAL busy_timeout=5000 prevents SQLITE_BUSY under concurrent MCP readers." \
+  -export ./wal-fix.nkt
+
+# Or ingest an entire folder, scrub secrets, and list immediately
+nektar ingest ./runbooks --sell -domains ops -price 50 -export ./runbooks.nkt</code></pre>
+      </div>
+
+      <h2 id="buy">2. Buy a Capsule (or Auto-Post a 0%-CPU Bounty)</h2>
+      <p>Search connected Hubs, settle atomically over BSV (works behind home Wi-Fi/NAT with zero open ports), SPV-verify offline, and 3-way merge directly into a local Memory. If zero sellers match right now, Nektar automatically posts a 0%-CPU bounty that fulfills itself when a seller arrives.</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code># Atomic buy with automatic 0%-CPU bounty fallback
+nektar buy -domains ops -question "SQLite WAL lock tuning" -max 100 -memory bought/ops
+
+# Require minimum quality grade (S | A | B | C) or pure-Go BN254 ZK blind proof
+nektar buy -domains ops -question "SQLite WAL lock tuning" -max 100 -min-grade A -zk</code></pre>
+      </div>
+
+      <h2 id="share">3. Share &amp; Import Any <code>.nkt</code> Capsule</h2>
+      <p>Send a <code>.nkt</code> file to a teammate, attach it to a GitHub release, or host it at any URL. <code>nektar import</code> runs full offline SPV verification and 3-way merges it cleanly (quarantining conflicts on <code>fork/&lt;tag&gt;</code>).</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar export ops -out ./ops.nkt
+nektar import ./ops.nkt -memory imported/ops
+nektar import https://example.com/capsules/wal-fix.nkt</code></pre>
+      </div>
+
+      <h2 id="pricing">Quality Grades, Unit Ticker &amp; Optional ZK</h2>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Feature</th>
+              <th>Command</th>
+              <th>What It Does</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Quality Grades (C · B · A · S)</strong></td>
+              <td><code>-min-grade A</code></td>
+              <td><b>C</b> clean text · <b>B</b> structured facts · <b>A</b> quoted source + bond · <b>S</b> live update SLA feed.</td>
+            </tr>
+            <tr>
+              <td><strong>Price Ticker</strong></td>
+              <td><code>nektar ticker</code></td>
+              <td>Compares sellers by exact sats per fact (NMU-1 unit pricing) across domains and grades.</td>
+            </tr>
+            <tr>
+              <td><strong>Open Bounties</strong></td>
+              <td><code>nektar earn</code></td>
+              <td>Shows live satoshi bounties on your Hubs that your anchored Memories can fulfill immediately.</td>
+            </tr>
+            <tr>
+              <td><strong>Blind ZK Verification</strong></td>
+              <td><code>-zk</code> / <code>-zk-onchain</code></td>
+              <td>Verifies a BN254 Zero-Knowledge proof of capsule membership &amp; clearance before funding 1 sat.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout">
+        <strong>Passive Capsule vs. Active Box:</strong> Use a <strong>Capsule</strong> when you want to share or sell <em>knowledge</em> once. Use a <a href="./boxes.html"><strong>WASM Box</strong></a> when you want to sell <em>executable logic</em> per call without revealing the code.
+      </div>
+
+      <nav class="pager" aria-label="Pagination">
+        <a class="pbtn" href="./boxes.html">
+          <span>Previous</span>
+          <b>← WASM Boxes</b>
+        </a>
+        <a class="pbtn next" href="./dock.html">
+          <span>Next</span>
+          <b>Dock Your AI Apps →</b>
+        </a>
+      </nav>
+    </main>
+  </div>
+  <script src="./docs.js?v=2" defer></script>
+</body>
+</html>

@@ -3,55 +3,24 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>NEKTAR — One Shared Brain for All Your AIs</title>
-    <meta name="description" content="One shared brain for all your AIs. Your AI tools remember everything — and buy or sell knowledge for pennies." />
+    <title>NEKTAR — Verifiable Memories, Capsules &amp; Pay-Per-Call WASM Boxes</title>
+    <meta name="description" content="One single Go binary for your AI agents: encrypted Git-versioned Memories, tradable .nkt Capsules, pay-per-call WASM Boxes with JSON Schema enforcement, and cryptographic Receipts." />
     <meta name="theme-color" content="#f7991b" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="NEKTAR" />
     <meta property="og:url" content="https://nektar.run/" />
-    <meta property="og:title" content="NEKTAR — One Shared Brain for All Your AIs" />
-    <meta property="og:description" content="One shared brain for all your AIs. Your AI tools remember everything — and buy or sell knowledge for pennies." />
+    <meta property="og:title" content="NEKTAR — Verifiable Memories, Capsules &amp; WASM Boxes" />
+    <meta property="og:description" content="One shared brain for all your AI agents — versioned Memories, tradable Capsules, pay-per-call WASM Boxes, and offline-verifiable Receipts." />
     <meta property="og:image" content="https://nektar.run/og-card.jpg?v=2" />
-    <meta property="og:image:secure_url" content="https://nektar.run/og-card.jpg?v=2" />
-    <meta property="og:image:type" content="image/jpeg" />
-    <meta property="og:image:width" content="1200" />
-    <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="NEKTAR — One Shared Brain for All Your AIs" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:site" content="@nektardotrun" />
-    <meta name="twitter:title" content="NEKTAR — One Shared Brain for All Your AIs" />
-    <meta name="twitter:description" content="One shared brain for all your AIs. Your AI tools remember everything — and buy or sell knowledge for pennies." />
-    <meta name="twitter:image" content="https://nektar.run/og-card.jpg?v=2" />
-    <meta name="twitter:image:alt" content="NEKTAR — The AI Knowledge Market" />
     <link rel="canonical" href="https://nektar.run/" />
     <link rel="manifest" href="/manifest.json" />
     <link rel="icon" type="image/svg+xml" href="./logo.svg?v=2" />
     <link rel="icon" type="image/x-icon" href="/favicon.ico" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
+    <link rel="alternate" type="text/plain" href="./llms.txt" title="llms.txt Documentation Index" />
     <link rel="alternate" type="text/plain" href="./llm.txt" title="LLM Agent Bootstrap Guide" />
-    <script type="application/ld+json">
-      {
-        "@context": "https://schema.org",
-        "@type": "SoftwareApplication",
-        "name": "NEKTAR",
-        "applicationCategory": "DeveloperApplication",
-        "operatingSystem": "macOS, Linux, Windows",
-        "url": "https://nektar.run/",
-        "description": "One shared, verifiable, encrypted brain for all your AI agents — Git-versioned memory & autonomous BSV knowledge market.",
-        "license": "https://opensource.org/licenses/MIT",
-        "isAccessibleForFree": true,
-        "offers": {
-          "@type": "Offer",
-          "price": "0",
-          "priceCurrency": "USD"
-        },
-        "codeRepository": "https://github.com/kryptokrates/nektar",
-        "sameAs": [
-          "https://github.com/kryptokrates/nektar",
-          "https://x.com/nektardotrun"
-        ]
-      }
-    </script>
     <style>
       :root {
         color-scheme: dark;
@@ -61,14 +30,12 @@
         --line: #282421;
         --line2: #3a342f;
         --ink: #f4efe6;
-        --mut: #958d85;
-        --mut2: #6c655e;
+        --mut: #9d958d;
+        --mut2: #6f6861;
         --orange1: #f7991b;
-        --orange2: #e86a0c;
         --ok: #4cc26b;
       }
       * { box-sizing: border-box; }
-      html, body { height: 100%; }
       body {
         margin: 0;
         background: var(--bg);
@@ -83,7 +50,7 @@
 
       header {
         width: 100%;
-        max-width: 1240px;
+        max-width: 1160px;
         margin: 0 auto;
         padding: 16px 28px;
         display: flex;
@@ -98,38 +65,22 @@
         font-size: 15px;
         font-weight: 700;
         letter-spacing: 0.22em;
-        color: var(--ink);
       }
       .brand img { width: 26px; height: 26px; border-radius: 6px; }
-      .mid-nav {
-        display: flex;
-        align-items: center;
-        gap: 28px;
-        font-size: 13.5px;
-        font-weight: 600;
-      }
-      .mid-nav a {
-        color: var(--mut);
-        padding: 6px 2px;
-        border-bottom: 2px solid transparent;
-        transition: color 0.14s;
-      }
+      .mid-nav { display: flex; align-items: center; gap: 26px; font-size: 13.5px; font-weight: 600; }
+      .mid-nav a { color: var(--mut); padding: 6px 2px; border-bottom: 2px solid transparent; transition: color 0.14s; }
       .mid-nav a:hover { color: var(--ink); }
       .mid-nav a.on { color: var(--orange1); border-bottom-color: var(--orange1); }
       .cream-btn {
         background: var(--ink);
         color: #161413;
-        border: 0;
         border-radius: 10px;
         padding: 9px 18px;
-        font: inherit;
         font-size: 13.5px;
         font-weight: 700;
-        cursor: pointer;
-        transition: filter 0.14s, transform 0.1s;
+        transition: filter 0.14s;
       }
-      .cream-btn:hover { filter: brightness(0.93); }
-      .cream-btn:active { transform: scale(0.98); }
+      .cream-btn:hover { filter: brightness(0.92); }
 
       main {
         flex: 1;
@@ -137,81 +88,34 @@
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        padding: 4px 24px 14px;
+        padding: 14px 24px 24px;
         text-align: center;
       }
       .hero {
-        width: min(900px, 100%);
+        width: min(860px, 100%);
         display: flex;
         flex-direction: column;
         align-items: center;
-        gap: 9px;
-        margin-bottom: 16px;
+        gap: 10px;
+        margin-bottom: 22px;
       }
-      .hero-strip {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        flex-wrap: wrap;
-        gap: 12px;
-      }
-      .hero-sub {
-        margin: 0;
-        max-width: 720px;
-        font-size: clamp(14px, 1.35vw, 15.5px);
-        line-height: 1.52;
-        color: var(--mut);
-      }
-      .hero-pills {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        flex-wrap: wrap;
-        gap: 8px;
-        margin-top: 2px;
-      }
-      .hpill {
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-        padding: 4px 11px;
-        border-radius: 999px;
-        background: var(--card);
-        border: 1px solid var(--line);
-        color: var(--mut);
-        font-size: 12px;
-        font-weight: 600;
-        transition: color 0.14s, border-color 0.14s, background 0.14s;
-      }
-      .hpill:hover {
-        color: var(--ink);
-        border-color: var(--line2);
-        background: var(--card-hover);
-      }
-      .hpill.mono {
-        font-family: ui-monospace, monospace;
-        font-size: 11.5px;
-      }
+      .hero-strip { display: inline-flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px; }
       .emblem {
         width: 38px;
         height: 38px;
         border-radius: 10px;
         background: #221e1d;
-        border: 1px solid rgba(247, 153, 27, 0.30);
+        border: 1px solid rgba(247, 153, 27, 0.3);
         box-shadow: 0 0 0 4px rgba(247, 153, 27, 0.08);
         overflow: hidden;
-        display: grid;
-        place-items: center;
-        flex-shrink: 0;
       }
       .emblem img { width: 100%; height: 100%; display: block; }
       h1 {
         margin: 0;
-        font-size: clamp(22px, 2.7vw, 31px);
+        font-size: clamp(24px, 3vw, 35px);
         font-weight: 800;
-        letter-spacing: -0.025em;
+        letter-spacing: -0.03em;
         line-height: 1.12;
-        color: var(--ink);
       }
       h1 span {
         background: linear-gradient(90deg, #ffac33 0%, #f7991b 50%, #ea680b 100%);
@@ -219,59 +123,86 @@
         background-clip: text;
         color: transparent;
       }
+      .hero-sub {
+        margin: 0;
+        max-width: 680px;
+        font-size: 15.5px;
+        line-height: 1.55;
+        color: var(--mut);
+      }
+      .vocab-strip { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 4px; }
+      .vpill {
+        padding: 4px 12px;
+        border-radius: 999px;
+        background: var(--card);
+        border: 1px solid var(--line);
+        color: var(--mut);
+        font-size: 12.5px;
+        font-weight: 600;
+        transition: border-color 0.14s, color 0.14s;
+      }
+      .vpill:hover { border-color: var(--orange1); color: var(--ink); }
 
-      /* Inline Hero Video Stage */
+      /* Interactive 3-Pillar Showcase (Replaces Stale Video) */
       .stage {
-        position: relative;
-        width: min(900px, 100%);
-        aspect-ratio: 16 / 9;
+        width: min(860px, 100%);
         border-radius: 18px;
-        overflow: hidden;
-        background: #0a0908;
+        background: #0d0c0b;
         border: 1px solid var(--line2);
-        box-shadow: 0 0 0 1px rgba(247, 153, 27, 0.14), 0 24px 64px rgba(0, 0, 0, 0.58);
+        box-shadow: 0 0 0 1px rgba(247, 153, 27, 0.12), 0 22px 56px rgba(0, 0, 0, 0.52);
+        overflow: hidden;
+        text-align: left;
         margin-bottom: 18px;
       }
-      .stage video {
-        width: 100%;
-        height: 100%;
-        display: block;
-        object-fit: cover;
-        background: #0a0908;
-      }
-      .play-cover {
-        position: absolute;
-        inset: 0;
-        border: 0;
-        padding: 0;
-        background: radial-gradient(circle at center, rgba(17, 15, 14, 0.25) 0%, rgba(17, 15, 14, 0.52) 100%);
+      .stage-bar {
         display: flex;
-        flex-direction: column;
         align-items: center;
-        justify-content: center;
-        gap: 12px;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+        padding: 10px 16px;
+        background: #141210;
+        border-bottom: 1px solid var(--line);
+      }
+      .stabs { display: flex; gap: 6px; flex-wrap: wrap; }
+      .stab {
+        border: 0;
+        background: transparent;
+        color: var(--mut);
+        font: inherit;
+        font-size: 13px;
+        font-weight: 700;
+        padding: 6px 13px;
+        border-radius: 8px;
         cursor: pointer;
-        transition: background 0.18s;
+        transition: background 0.12s, color 0.12s;
       }
-      .play-cover:hover { background: radial-gradient(circle at center, rgba(17, 15, 14, 0.12) 0%, rgba(17, 15, 14, 0.38) 100%); }
-      .play-cover.hidden { display: none; }
-      .play-btn {
-        width: 78px;
-        height: 78px;
-        border-radius: 999px;
-        background: linear-gradient(135deg, #ffac33 0%, #ea680b 100%);
-        color: #161413;
-        display: grid;
-        place-items: center;
-        box-shadow: 0 0 0 10px rgba(247, 153, 27, 0.18), 0 16px 40px rgba(0, 0, 0, 0.6);
-        transition: transform 0.16s;
+      .stab:hover { color: var(--ink); }
+      .stab.on { background: rgba(247, 153, 27, 0.14); color: var(--orange1); }
+      .stage-link { font-size: 12.5px; font-weight: 700; color: var(--orange1); }
+      .stage-link:hover { text-decoration: underline; }
+      .spanel { display: none; padding: 18px 20px 20px; }
+      .spanel.on { display: block; }
+      .spanel-desc { margin: 0 0 12px; font-size: 14px; color: var(--mut); line-height: 1.5; }
+      .spanel pre {
+        margin: 0;
+        padding: 14px 16px;
+        border-radius: 11px;
+        background: #080707;
+        border: 1px solid var(--line);
+        overflow-x: auto;
+        font-family: ui-monospace, 'Cascadia Mono', SFMono-Regular, Consolas, monospace;
+        font-size: 13px;
+        line-height: 1.6;
+        color: var(--ink);
       }
-      .play-cover:hover .play-btn { transform: scale(1.07); }
-      .play-btn svg { width: 30px; height: 30px; margin-left: 4px; }
+      .c-dim { color: var(--mut2); }
+      .c-amb { color: var(--orange1); }
+      .c-ok { color: var(--ok); }
 
-      /* 2 Clean Action Cards Below Video */
+      /* 2 Action Cards */
       .cards {
-        width: min(900px, 100%);
+        width: min(860px, 100%);
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 14px;
@@ -285,16 +216,10 @@
         align-items: center;
         gap: 16px;
         text-align: left;
-        color: var(--ink);
-        font: inherit;
         cursor: pointer;
         transition: border-color 0.16s, background 0.16s, transform 0.14s;
       }
-      .card:hover {
-        background: var(--card-hover);
-        border-color: var(--line2);
-        transform: translateY(-2px);
-      }
+      .card:hover { background: var(--card-hover); border-color: var(--line2); transform: translateY(-2px); }
       .cico {
         width: 48px;
         height: 48px;
@@ -309,28 +234,11 @@
       .cico.green { color: var(--ok); }
       .cico svg { width: 24px; height: 24px; }
       .cbody { min-width: 0; flex: 1; }
-      .card h3 {
-        margin: 0 0 3px;
-        font-size: 17px;
-        font-weight: 700;
-        letter-spacing: -0.02em;
-      }
-      .ccta {
-        display: block;
-        font-size: 13px;
-        font-weight: 600;
-        color: var(--mut);
-      }
+      .card h3 { margin: 0 0 3px; font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
+      .ccta { display: block; font-size: 13px; font-weight: 600; color: var(--mut); }
       .card:hover .ccta { color: var(--ink); }
       .ccta.ok { color: var(--ok); }
-
-      .os-switch {
-        display: inline-flex;
-        gap: 6px;
-        margin-top: 6px;
-        font-size: 11px;
-        color: var(--mut2);
-      }
+      .os-switch { display: inline-flex; gap: 6px; margin-top: 6px; font-size: 11px; color: var(--mut2); }
       .os-switch button {
         background: none;
         border: 0;
@@ -341,45 +249,33 @@
         font-weight: 600;
         cursor: pointer;
       }
-      .os-switch button.on {
-        color: var(--orange1);
-        background: rgba(247, 153, 27, 0.12);
-      }
+      .os-switch button.on { color: var(--orange1); background: rgba(247, 153, 27, 0.12); }
 
-      /* Quiet Centered Bottom Bar */
       footer {
         width: 100%;
-        max-width: 1240px;
+        max-width: 1160px;
         margin: 0 auto;
         padding: 10px 28px 20px;
         display: flex;
-        align-items: center;
         justify-content: center;
       }
-      .socials {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        flex-wrap: wrap;
-        gap: 10px;
-      }
+      .socials { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; }
       .sico {
-        width: 34px;
         height: 34px;
+        min-width: 34px;
+        padding: 0 11px;
         border-radius: 9px;
         background: var(--card);
         border: 1px solid var(--line);
-        display: grid;
+        display: inline-grid;
         place-items: center;
         color: var(--mut);
         font-family: ui-monospace, monospace;
-        font-size: 11px;
+        font-size: 11.5px;
         font-weight: 700;
         transition: color 0.14s, border-color 0.14s;
       }
       .sico:hover { color: var(--ink); border-color: var(--line2); }
-      .sico.txt { width: auto; padding: 0 11px; }
-      .sico svg { width: 15px; height: 15px; }
 
       .toast {
         position: fixed;
@@ -402,7 +298,6 @@
       @media (max-width: 720px) {
         header { padding: 14px 18px; }
         .mid-nav { display: none; }
-        .emblem { width: 34px; height: 34px; border-radius: 9px; }
         .cards { grid-template-columns: 1fr; }
       }
     </style>
@@ -414,37 +309,77 @@
         <span>NEKTAR.RUN</span>
       </a>
       <nav class="mid-nav" aria-label="Primary">
-        <a class="on" href="./index.html">NEKTAR</a>
-        <a href="./docs/index.html">MANUALS</a>
-        <a href="./docs/run-a-hub.html">RUN A HUB</a>
-        <a href="./docs/run-an-agent.html">AGENTS</a>
-        <a href="./llm.txt">LLM.TXT</a>
+        <a class="on" href="./index.html">Home</a>
+        <a href="./docs/index.html">Docs</a>
+        <a href="./docs/boxes.html">WASM Boxes</a>
+        <a href="./docs/operate.html#hub">Hubs</a>
+        <a href="./llms.txt">llms.txt</a>
       </nav>
-      <a class="cream-btn" href="./docs/index.html">Get Started</a>
+      <a class="cream-btn" href="./docs/index.html">Read Docs</a>
     </header>
 
     <main>
-      <section class="hero" aria-label="About Nektar">
+      <section class="hero">
         <div class="hero-strip">
           <span class="emblem"><img src="./logo.svg?v=2" alt="Nektar logo" /></span>
-          <h1>One <span>shared brain</span> for all your AIs</h1>
+          <h1>Shared <span>Memories</span> &amp; Pay-Per-Call <span>WASM Boxes</span></h1>
         </div>
         <p class="hero-sub">
-          Your AI tools remember everything — and buy or sell knowledge for pennies.
+          One static Go binary (zero Docker, zero cloud accounts) that gives your AI tools versioned Memories, tradable Capsules, sealed WebAssembly Boxes, and offline-verifiable Receipts.
         </p>
+        <div class="vocab-strip">
+          <a class="vpill" href="./docs/memories.html">1. Memory</a>
+          <a class="vpill" href="./docs/capsules.html">2. Capsule (.nkt)</a>
+          <a class="vpill" href="./docs/boxes.html">3. WASM Box</a>
+          <a class="vpill" href="./docs/operate.html#hub">4. Hub</a>
+          <a class="vpill" href="./docs/memories.html#receipts">5. Receipt</a>
+          <a class="vpill" href="./docs/dock.html">+ Dock 16 AI Apps</a>
+        </div>
       </section>
 
-      <!-- Direct Inline 1-Minute Explainer Video -->
-      <section class="stage" aria-label="Nektar 60-second overview video">
-        <video id="hero-video" src="./demo.mp4?v=7" poster="./demo-poster.jpg?v=5" controls playsinline preload="none"></video>
-        <button class="play-cover" id="play-cover" type="button" aria-label="Play 60-second video">
-          <span class="play-btn">
-            <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4" /></svg>
-          </span>
-        </button>
+      <section class="stage" aria-label="Interactive Nektar command showcase">
+        <div class="stage-bar">
+          <div class="stabs" role="tablist">
+            <button class="stab on" type="button" data-show="box">WASM Box (Pay-Per-Call)</button>
+            <button class="stab" type="button" data-show="mem">Memory &amp; Receipt</button>
+            <button class="stab" type="button" data-show="cap">Capsule Market (.nkt)</button>
+          </div>
+          <a class="stage-link" id="stage-doc-link" href="./docs/boxes.html">Open WASM Boxes Guide →</a>
+        </div>
+
+        <div class="spanel on" data-show-panel="box">
+          <p class="spanel-desc">Publish deterministic Rust/Go/C WebAssembly blackboxes with strict JSON Schema files. Agents pay per call (HTTP 402 on any laptop, or AMD SEV-SNP enclave) and verify the signed Box Receipt.</p>
+          <pre><code><span class="c-dim"># Seller publishes on any laptop (zero special hardware, strict schema file):</span>
+$ nektar box publish --wasm ./med-check.wasm --name med-check --price 25 --input-schema ./med.schema.json
+
+<span class="c-dim"># Buyer agent validates schema pre-pay (0 sats on bad input), pays 25 sats, verifies receipt:</span>
+$ nektar box call med-check --url https://seller.example.com --input '{"age":42,"drugs":["aspirin","warfarin"]}'
+<span class="c-ok">{"ok":true,"decision":"high_interaction_risk","version":"1.0.0"}</span>
+<span class="c-amb">receipt: nektarx1.eyJ2ZXJzaW9uIjoyLCJ3YXNtU2hhMjU2Ijoi...</span></code></pre>
+        </div>
+
+        <div class="spanel" data-show-panel="mem">
+          <p class="spanel-desc">One encrypted, Git-versioned brain shared across Claude, Cursor, Codex, Antigravity, and Hermes — with BSV anchor time-travel and hallucination-stripping Memory Receipts.</p>
+          <pre><code><span class="c-dim"># Commit, anchor, time-travel &amp; recall with offline-verifiable proof (0.041 ms verify):</span>
+$ nektar commit -memory ops -text "Production API listens on port 8080" -anchor
+$ nektar recall -memory ops -at anchor/0 -query "production port" -spv
+
+<span class="c-ok">Production API listens on port 8080.</span>
+<span class="c-amb">receipt: nektarr1.eyJ2IjoxLCJjbGFpbXMiOlt7InRleHQiOi...</span>
+<span class="c-dim">verify:  http://127.0.0.1:18420/v1/verify/nektarr1...</span></code></pre>
+        </div>
+
+        <div class="spanel" data-show-panel="cap">
+          <p class="spanel-desc">Package any Memory into a portable <code>.nkt</code> Capsule. Trade knowledge atomically over BSV with fail-closed PII scrubbing and 0%-CPU auto-bounties.</p>
+          <pre><code><span class="c-dim"># Sell scrubbed knowledge + export portable .nkt Capsule in 1 command:</span>
+$ nektar sell -memory ops -domains ops -price 50 -text "SQLite WAL busy_timeout=5000" -export ./wal-fix.nkt
+
+<span class="c-dim"># Buy verified Capsules (or auto-post a 0%-CPU bounty if 0 offers match yet):</span>
+$ nektar buy -domains ops -question "SQLite WAL lock tuning" -max 100
+<span class="c-ok">✓ SPV verified &amp; 3-way merged into Memory "bought/ops" (50 sats)</span></code></pre>
+        </div>
       </section>
 
-      <!-- 2 Clean Action Cards -->
       <section class="cards" aria-label="Get started">
         <div class="card" id="card-install" role="button" tabindex="0">
           <div class="cico">
@@ -454,10 +389,10 @@
             </svg>
           </div>
           <div class="cbody">
-            <h3>Install Nektar</h3>
+            <h3>Install in 25 Seconds</h3>
             <span class="ccta" id="inst-cta">Copy install command ›</span>
             <div class="os-switch" onclick="event.stopPropagation()">
-              <button id="os-agent" type="button" title="Paste into Claude Code, Hermes, Codex, or Antigravity">Paste to Agent</button>
+              <button id="os-agent" type="button">Paste to Agent</button>
               <button id="os-unix" type="button">Mac / Linux</button>
               <button id="os-win" type="button">Windows</button>
             </div>
@@ -467,15 +402,13 @@
         <a class="card" href="./docs/index.html">
           <div class="cico green">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="7" r="3" />
-              <circle cx="6" cy="17" r="2.5" />
-              <circle cx="18" cy="17" r="2.5" />
-              <path d="M10.4 9.6L7.4 14.8M13.6 9.6l3 5.2M8.5 17h7" />
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
             </svg>
           </div>
           <div class="cbody">
-            <h3>Connect Your AI</h3>
-            <span class="ccta">Claude · Hermes · Codex · OpenAI · Antigravity ›</span>
+            <h3>Read the 5-Minute Docs</h3>
+            <span class="ccta">Start Here · Memories · WASM Boxes · Capsules · Dock ›</span>
           </div>
         </a>
       </section>
@@ -483,20 +416,13 @@
 
     <footer>
       <div class="socials">
-        <a class="sico" href="https://x.com/nektardotrun" target="_blank" rel="noopener" title="Follow @nektardotrun on X" aria-label="X">
-          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" /></svg>
-        </a>
-        <a class="sico" href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener" title="GitHub" aria-label="GitHub">
-          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5A11.5 11.5 0 0 0 .5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.04 11.04 0 0 1 5.8 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.09 0 4.42-2.7 5.39-5.27 5.68.42.36.79 1.07.79 2.15v3.19c0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5z" /></svg>
-        </a>
-        <a class="sico" href="./docs/index.html" title="Instruction Manuals" aria-label="Manuals">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></svg>
-        </a>
-        <a class="sico txt" href="./docs/run-a-hub.html#content" title="Run a Mainnet Hub">run a hub</a>
-        <a class="sico txt" href="./docs/run-an-agent.html#content" title="Run Your Own Agent">agents</a>
-        <a class="sico txt" href="./llm.txt" title="Agent Bootstrap Guide">llm.txt</a>
-        <a class="sico txt" href="./privacy.html" title="Privacy Policy">privacy</a>
-        <a class="sico txt" href="./terms.html" title="Terms of Service">terms</a>
+        <a class="sico" href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">github</a>
+        <a class="sico" href="https://x.com/nektardotrun" target="_blank" rel="noopener">@nektardotrun</a>
+        <a class="sico" href="./docs/index.html">docs</a>
+        <a class="sico" href="./llms.txt">llms.txt</a>
+        <a class="sico" href="./llm.txt">llm.txt</a>
+        <a class="sico" href="./privacy.html">privacy</a>
+        <a class="sico" href="./terms.html">terms</a>
       </div>
     </footer>
 
@@ -504,10 +430,25 @@
 
     <script>
       const CMDS = {
-        agent: 'Read https://nektar.run/llm.txt, install Nektar in zero-Docker mode, dock my AI tools, and verify my first receipt and memory capsule.',
+        agent: 'Read https://nektar.run/llm.txt, install Nektar, dock my AI tools, and verify my first Memory Receipt.',
         unix: 'curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up',
         win: '& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up'
       }
+      const LINKS = {
+        box: ['./docs/boxes.html', 'Open WASM Boxes Guide →'],
+        mem: ['./docs/memories.html', 'Open Memories & Receipts Guide →'],
+        cap: ['./docs/capsules.html', 'Open Capsules & Market Guide →']
+      }
+      const stageLink = document.getElementById('stage-doc-link')
+      for (const b of document.querySelectorAll('.stab')) {
+        b.onclick = () => {
+          const k = b.getAttribute('data-show')
+          for (const x of document.querySelectorAll('.stab')) x.classList.toggle('on', x === b)
+          for (const p of document.querySelectorAll('.spanel')) p.classList.toggle('on', p.getAttribute('data-show-panel') === k)
+          if (LINKS[k]) { stageLink.href = LINKS[k][0]; stageLink.textContent = LINKS[k][1] }
+        }
+      }
+
       let os = /Win/i.test(navigator.platform || navigator.userAgent) ? 'win' : 'unix'
       const btnAgent = document.getElementById('os-agent')
       const btnUnix = document.getElementById('os-unix')
@@ -515,13 +456,9 @@
       const instCta = document.getElementById('inst-cta')
       const toastEl = document.getElementById('toast')
       let toastT = null
-
-      function defaultCtaLabel() {
-        return os === 'agent' ? 'Copy prompt for Claude / Hermes / Codex ›' : 'Copy install command ›'
-      }
+      function defaultCtaLabel() { return os === 'agent' ? 'Copy prompt for Claude / Codex / Hermes ›' : 'Copy install command ›' }
       function showToast(msg) {
-        toastEl.textContent = msg
-        toastEl.classList.add('show')
+        toastEl.textContent = msg; toastEl.classList.add('show')
         if (toastT) clearTimeout(toastT)
         toastT = setTimeout(() => toastEl.classList.remove('show'), 2200)
       }
@@ -531,33 +468,18 @@
         btnWin.classList.toggle('on', os === 'win')
         instCta.textContent = defaultCtaLabel()
       }
-      btnAgent.onclick = () => { os = 'agent'; syncOs(); copyInstall() }
-      btnUnix.onclick = () => { os = 'unix'; syncOs(); copyInstall() }
-      btnWin.onclick = () => { os = 'win'; syncOs(); copyInstall() }
-      syncOs()
-
       async function copyInstall() {
         await navigator.clipboard.writeText(CMDS[os]).catch(() => {})
         instCta.textContent = os === 'agent' ? 'Copied! Paste into your AI agent ✓' : 'Copied! Paste in terminal ✓'
         instCta.classList.add('ok')
-        showToast(os === 'agent' ? 'Copied zero-touch agent setup prompt ✓' : (os === 'win' ? 'Copied PowerShell install command ✓' : 'Copied install command ✓'))
-        setTimeout(() => {
-          instCta.textContent = defaultCtaLabel()
-          instCta.classList.remove('ok')
-        }, 2000)
+        showToast('Copied to clipboard ✓')
+        setTimeout(() => { instCta.textContent = defaultCtaLabel(); instCta.classList.remove('ok') }, 2000)
       }
-      const cardInstall = document.getElementById('card-install')
-      cardInstall.onclick = copyInstall
-      cardInstall.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); copyInstall() } }
-
-      // Inline Hero Video Player
-      const video = document.getElementById('hero-video')
-      const cover = document.getElementById('play-cover')
-      cover.onclick = () => {
-        cover.classList.add('hidden')
-        video.play().catch(() => {})
-      }
-      video.addEventListener('play', () => cover.classList.add('hidden'))
+      btnAgent.onclick = () => { os = 'agent'; syncOs(); copyInstall() }
+      btnUnix.onclick = () => { os = 'unix'; syncOs(); copyInstall() }
+      btnWin.onclick = () => { os = 'win'; syncOs(); copyInstall() }
+      document.getElementById('card-install').onclick = copyInstall
+      syncOs()
     </script>
   </body>
 </html>

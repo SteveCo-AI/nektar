@@ -167,3 +167,87 @@ func TestBfingerProducerCreateUpdateAndUpstreamModuleLookup(t *testing.T) {
 		t.Fatalf("unexpected verified profile: %+v", ver)
 	}
 }
+
+func TestBfingerProducerUnminedSeq2AndRestartPreservesBEEFAncestry(t *testing.T) {
+	ctx := context.Background()
+	priv, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := hex.EncodeToString(priv.PubKey().Compressed())
+	pw, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypePrivateKey, PrivateKey: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wal := &bwallet.Embedded{ProtoWallet: pw}
+
+	var height uint32 = 978065
+	var fundTree CarrierFundFunc = func(_ context.Context, fundLock *script.Script, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+		tx := transaction.NewTransaction()
+		height++
+		var genesisHash chainhash.Hash
+		genesisHash[0] = byte(height)
+		tx.AddInput(&transaction.TransactionInput{
+			SourceTXID:       &genesisHash,
+			SourceTxOutIndex: 0,
+			SequenceNumber:   transaction.MaxTxInSequenceNum,
+			UnlockingScript:  &script.Script{script.OpTRUE},
+		})
+		for _, out := range BuildCarrierTreeOutputs(fundLock, count, DefaultBfingerFundSats) {
+			tx.AddOutput(out)
+		}
+		mp := fakeMineTx(tx, height)
+		return tx, mp, height, nil
+	}
+	// Real Mainnet SettleToken broadcasts 0-conf (returns nil MerklePath until mined).
+	unminedSettle := func(_ context.Context, _ *transaction.Transaction) (*transaction.MerklePath, uint32, error) {
+		return nil, 0, nil
+	}
+
+	var savedState PersistedBfingerState
+	var savedPostage PersistedCarrierTrees
+	var hasPostage bool
+	newProd := func(resolve func(context.Context, *transaction.Transaction) error) *BfingerProducer {
+		p, pErr := NewBfingerProducer(BfingerProducerConfig{
+			IdentityPubHex: pubHex,
+			Wallet:         wal,
+			FundTree:       fundTree,
+			SettleToken:    unminedSettle,
+			ResolvePrevTx:  resolve,
+			LoadState:      func() (PersistedBfingerState, bool) { return savedState, savedState.Seq > 0 },
+			SaveState:      func(st PersistedBfingerState) error { savedState = st; return nil },
+			LoadPostage:    func() (PersistedCarrierTrees, bool) { return savedPostage, hasPostage },
+			SavePostage:    func(pt PersistedCarrierTrees) error { savedPostage = pt; hasPostage = true; return nil },
+		})
+		if pErr != nil {
+			t.Fatalf("NewBfingerProducer: %v", pErr)
+		}
+		return p
+	}
+
+	// 1. seq=1 (unmined 0-conf) persists PrevTokenBEEFHex.
+	p1 := newProd(nil)
+	r1, err := p1.PublishProfile(ctx, map[string]string{"handle": "bob@nektar.run", "status": "v1"})
+	if err != nil || r1.Seq != 1 || savedState.PrevTokenBEEFHex == "" {
+		t.Fatalf("seq=1 failed or missing PrevTokenBEEFHex: err=%v r1=%+v", err, r1)
+	}
+
+	// 2. Restart producer and publish seq=2 (still 0-conf) — must preserve BEEF ancestry without error.
+	p2 := newProd(nil)
+	r2, err := p2.PublishProfile(ctx, map[string]string{"handle": "bob@nektar.run", "status": "v2"})
+	if err != nil || r2.Seq != 2 || len(r2.TokenBEEF) == 0 {
+		t.Fatalf("seq=2 after restart failed: err=%v r2=%+v", err, r2)
+	}
+
+	// 3. Simulate legacy node state with PrevTokenBEEFHex stripped (only PrevTokenRawHex) hydrated via ResolvePrevTx.
+	savedState.PrevTokenBEEFHex = ""
+	p3 := newProd(func(_ context.Context, prevTx *transaction.Transaction) error {
+		height++
+		prevTx.MerklePath = fakeMineTx(prevTx, height)
+		return nil
+	})
+	r3, err := p3.PublishProfile(ctx, map[string]string{"handle": "bob@nektar.run", "status": "v3"})
+	if err != nil || r3.Seq != 3 || len(r3.TokenBEEF) == 0 {
+		t.Fatalf("seq=3 legacy upgrade failed: err=%v r3=%+v", err, r3)
+	}
+}

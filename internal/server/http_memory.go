@@ -12,6 +12,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
+	"github.com/kryptokrates/nektar/internal/sandbox"
 )
 
 func (a *App) handleToolCall(w http.ResponseWriter, r *http.Request) {
@@ -262,6 +263,27 @@ func (a *App) handleConsistencyProof(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func writeBoxReceiptVerification(w http.ResponseWriter, tok string) {
+	rcp, err := sandbox.VerifyExecutionReceipt(tok)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":           false,
+			"verdict":      "red",
+			"kind":         "box",
+			"reason":       err.Error(),
+			"receiptToken": tok,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"verdict":      "green",
+		"kind":         "box",
+		"receipt":      rcp,
+		"receiptToken": tok,
+	})
+}
+
 func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 	a.verifyViews.Add(1)
 	tok := strings.TrimSpace(r.PathValue("token"))
@@ -275,6 +297,10 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		if json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&body) == nil {
 			tok = strings.TrimSpace(body.Token)
 		}
+	}
+	if strings.HasPrefix(tok, sandbox.ExecutionReceiptPrefix) {
+		writeBoxReceiptVerification(w, tok)
+		return
 	}
 	ver, err := a.mem.VerifyReceipt(r.Context(), tok)
 	if err != nil {

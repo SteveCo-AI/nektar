@@ -730,6 +730,28 @@ func (s *Service) ensureFingerProducer() (*bstack.BfingerProducer, error) {
 			}
 			return tx.MerklePath, height, nil
 		},
+		ResolvePrevTx: func(ctx context.Context, prevTx *transaction.Transaction) error {
+			if prevTx == nil {
+				return nil
+			}
+			txid := prevTx.TxID().String()
+			if _, _, mp, _, sErr := port.TxBroadcastStatus(ctx, txid); sErr == nil && mp != nil {
+				prevTx.MerklePath = mp
+				return nil
+			}
+			if wTx := port.Tx(txid); wTx != nil {
+				if wTx.MerklePath != nil {
+					prevTx.MerklePath = wTx.MerklePath
+					return nil
+				}
+				for i := range prevTx.Inputs {
+					if i < len(wTx.Inputs) && prevTx.Inputs[i].SourceTransaction == nil {
+						prevTx.Inputs[i].SourceTransaction = wTx.Inputs[i].SourceTransaction
+					}
+				}
+			}
+			return nil
+		},
 		VerifyRoot: func(ctx context.Context, root *chainhash.Hash, height uint32) bool {
 			if port.Tracker() == nil || root == nil {
 				return true

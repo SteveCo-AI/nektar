@@ -22,6 +22,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/memrepo"
+	"github.com/kryptokrates/nektar/internal/sandbox"
 	"github.com/kryptokrates/nektar/internal/server"
 	"github.com/kryptokrates/nektar/internal/zk"
 	"github.com/kryptokrates/nektar/internal/zk/ceremony"
@@ -283,7 +284,7 @@ func cmdAnchor(args []string) error {
 
 func cmdVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ExitOnError)
-	token := fs.String("token", "", "Receipt token (nektarr1.... or nektardr1....)")
+	token := fs.String("token", "", "Receipt token (nektarr1...., nektarx1...., or nektardr1....)")
 	bundlePath := fs.String("bundle", "", "Verify a standalone offline §16 AuditBundle JSON file (zero SQLite required)")
 	exportBundle := fs.String("export-bundle", "", "Export a self-contained §16 AuditBundle JSON file for -token")
 	trustedDAGRoot := fs.String("policy-dag-root", "", "Optional pinned 64-hex PolicyDAG Merkle root for -bundle")
@@ -308,7 +309,11 @@ func cmdVerify(args []string) error {
 		return exportAuditBundleFileCLI(target, outPath, *dataDir)
 	}
 
-	// 1. Deal receipt token (nektardr1.*)
+	// 1. Box execution receipt token (nektarx1.*)
+	if strings.HasPrefix(target, sandbox.ExecutionReceiptPrefix) {
+		return verifyBoxReceiptCLI(target)
+	}
+	// 2. Deal receipt token (nektardr1.*)
 	if strings.HasPrefix(target, market.DealReceiptTokenPrefix) {
 		rcp, dErr := market.DecodeDealReceiptToken(target)
 		if dErr != nil {
@@ -317,7 +322,7 @@ func cmdVerify(args []string) error {
 		vr := market.VerifyDealReceipt(*rcp, false)
 		return printJSON(map[string]any{"verification": vr, "receipt": rcp})
 	}
-	// 2. Grounding receipt token (nektarr1.* or explicit -token)
+	// 3. Grounding receipt token (nektarr1.* or explicit -token)
 	if strings.TrimSpace(*token) != "" || strings.HasPrefix(target, "nektarr1.") {
 		return verifyReceiptCLI(target, *dataDir)
 	}
@@ -346,6 +351,26 @@ func cmdVerify(args []string) error {
 		return err
 	}
 	return printJSON(rep)
+}
+
+func verifyBoxReceiptCLI(token string) error {
+	rcp, err := sandbox.VerifyExecutionReceipt(token)
+	if err != nil {
+		return printJSON(map[string]any{
+			"ok":           false,
+			"verdict":      "red",
+			"kind":         "box",
+			"reason":       err.Error(),
+			"receiptToken": token,
+		})
+	}
+	return printJSON(map[string]any{
+		"ok":           true,
+		"verdict":      "green",
+		"kind":         "box",
+		"receipt":      rcp,
+		"receiptToken": token,
+	})
 }
 
 func isCapsuleFileOnDisk(p string) bool {

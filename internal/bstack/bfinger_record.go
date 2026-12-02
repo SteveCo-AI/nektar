@@ -503,11 +503,12 @@ func VerifyBfingerLookupOutputs(identityPubHex string, rawBEEFs [][]byte) (*Bfin
 
 // PersistedBfingerState stores durable producer state across daemon restarts.
 type PersistedBfingerState struct {
-	Seq             uint64 `json:"seq"`
-	CommitmentHex   string `json:"commitmentHex,omitempty"`
-	WitnessHex      string `json:"witnessHex,omitempty"`
-	PrevTokenRawHex string `json:"prevTokenRawHex,omitempty"`
-	PrevTokenVout   uint32 `json:"prevTokenVout,omitempty"`
+	Seq              uint64 `json:"seq"`
+	CommitmentHex    string `json:"commitmentHex,omitempty"`
+	WitnessHex       string `json:"witnessHex,omitempty"`
+	PrevTokenRawHex  string `json:"prevTokenRawHex,omitempty"`
+	PrevTokenBEEFHex string `json:"prevTokenBeefHex,omitempty"`
+	PrevTokenVout    uint32 `json:"prevTokenVout,omitempty"`
 }
 
 // BfingerProducerConfig configures a LightBSV `bfinger` state-token + carrier publisher.
@@ -516,6 +517,7 @@ type BfingerProducerConfig struct {
 	Wallet         sdkwallet.Interface
 	FundTree       CarrierFundFunc
 	SettleToken    func(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error)
+	ResolvePrevTx  func(ctx context.Context, prevTx *transaction.Transaction) error
 	VerifyRoot     func(ctx context.Context, root *chainhash.Hash, height uint32) bool
 	PublishTopic   func(ctx context.Context, topic string, rawBEEF []byte) error
 	LoadState      func() (PersistedBfingerState, bool)
@@ -538,15 +540,16 @@ type BfingerPublishResult struct {
 // BfingerProducer publishes genuine LightBSV `bfinger` profile transitions (`bfr\x01` carrier + `bf\x01` state token)
 // to `tm_finger` backed by `CarrierPostage` (`bcommon/producer.Trees`).
 type BfingerProducer struct {
-	mu          sync.Mutex
-	cfg         BfingerProducerConfig
-	idKey       [33]byte
-	postage     *CarrierPostage
-	seq         uint64
-	commitment  [32]byte
-	witness     [32]byte
-	tokenRawHex string
-	tokenVout   uint32
+	mu           sync.Mutex
+	cfg          BfingerProducerConfig
+	idKey        [33]byte
+	postage      *CarrierPostage
+	seq          uint64
+	commitment   [32]byte
+	witness      [32]byte
+	tokenRawHex  string
+	tokenBEEFHex string
+	tokenVout    uint32
 }
 
 // NewBfingerProducer constructs a LightBSV `bfinger` profile producer.
@@ -589,6 +592,7 @@ func NewBfingerProducer(cfg BfingerProducerConfig) (*BfingerProducer, error) {
 				copy(p.witness[:], b)
 			}
 			p.tokenRawHex = st.PrevTokenRawHex
+			p.tokenBEEFHex = st.PrevTokenBEEFHex
 			p.tokenVout = st.PrevTokenVout
 		}
 	}
@@ -600,12 +604,33 @@ func (p *BfingerProducer) saveLocked() error {
 		return nil
 	}
 	return p.cfg.SaveState(PersistedBfingerState{
-		Seq:             p.seq,
-		CommitmentHex:   hex.EncodeToString(p.commitment[:]),
-		WitnessHex:      hex.EncodeToString(p.witness[:]),
-		PrevTokenRawHex: p.tokenRawHex,
-		PrevTokenVout:   p.tokenVout,
+		Seq:              p.seq,
+		CommitmentHex:    hex.EncodeToString(p.commitment[:]),
+		WitnessHex:       hex.EncodeToString(p.witness[:]),
+		PrevTokenRawHex:  p.tokenRawHex,
+		PrevTokenBEEFHex: p.tokenBEEFHex,
+		PrevTokenVout:    p.tokenVout,
 	})
+}
+
+func (p *BfingerProducer) loadPrevTokenTx(ctx context.Context) (*transaction.Transaction, error) {
+	var prevTokTx *transaction.Transaction
+	if beefHex := strings.TrimSpace(p.tokenBEEFHex); beefHex != "" {
+		if tx, err := transaction.NewTransactionFromBEEFHex(beefHex); err == nil && tx != nil {
+			prevTokTx = tx
+		}
+	}
+	if prevTokTx == nil {
+		tx, err := transaction.NewTransactionFromHex(p.tokenRawHex)
+		if err != nil {
+			return nil, fmt.Errorf("bfinger producer: rebuild previous token tx: %w", err)
+		}
+		prevTokTx = tx
+	}
+	if prevTokTx.MerklePath == nil && p.cfg.ResolvePrevTx != nil {
+		_ = p.cfg.ResolvePrevTx(ctx, prevTokTx)
+	}
+	return prevTokTx, nil
 }
 
 // PublishProfile mints and publishes a `KindCreate` (`seq=1`) or `KindUpdate` (`seq=n+1`) `bfinger`
@@ -681,9 +706,9 @@ func (p *BfingerProducer) PublishProfile(ctx context.Context, fields map[string]
 
 	tokTx := transaction.NewTransaction()
 	if nextSeq >= 2 {
-		prevTokTx, rErr := transaction.NewTransactionFromHex(p.tokenRawHex)
+		prevTokTx, rErr := p.loadPrevTokenTx(ctx)
 		if rErr != nil {
-			return nil, fmt.Errorf("bfinger producer: rebuild previous token tx: %w", rErr)
+			return nil, rErr
 		}
 		tokTx.AddInputFromTx(prevTokTx, p.tokenVout, BfingerProfileDerivation.Unlocker(ctx, p.cfg.Wallet, Originator))
 		tokTx.Inputs[len(tokTx.Inputs)-1].SequenceNumber = transaction.MaxTxInSequenceNum
@@ -705,16 +730,6 @@ func (p *BfingerProducer) PublishProfile(ctx context.Context, fields map[string]
 	if mp != nil {
 		tokTx.MerklePath = mp
 	}
-	// Persist settled state token and nextWitness BEFORE network topic publishing so a transient
-	// Hub publish failure or crash after on-chain settlement can never strand the witness chain.
-	p.seq = nextSeq
-	p.commitment = c
-	p.witness = nextWitness
-	p.tokenRawHex = tokTx.Hex()
-	p.tokenVout = 0
-	if err := p.saveLocked(); err != nil {
-		return nil, err
-	}
 	var tokenBEEF []byte
 	if tokTx.MerklePath != nil {
 		tokenBEEF, err = funding.BEEF(tokTx)
@@ -723,6 +738,17 @@ func (p *BfingerProducer) PublishProfile(ctx context.Context, fields map[string]
 	}
 	if err != nil {
 		return nil, fmt.Errorf("bfinger producer: encode state token BEEF: %w", err)
+	}
+	// Persist settled state token (with full BEEF ancestry) and nextWitness BEFORE network topic
+	// publishing so restarts or transient Hub failures can never strand the witness/BEEF chain.
+	p.seq = nextSeq
+	p.commitment = c
+	p.witness = nextWitness
+	p.tokenRawHex = tokTx.Hex()
+	p.tokenBEEFHex = hex.EncodeToString(tokenBEEF)
+	p.tokenVout = 0
+	if err := p.saveLocked(); err != nil {
+		return nil, err
 	}
 
 	if p.cfg.PublishTopic != nil {

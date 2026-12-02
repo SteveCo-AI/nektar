@@ -64,8 +64,12 @@ func (s *Service) ListUserShards() ([]string, error) {
 // RecallAllShards recalls across every readable non-system shard when RecallInput.Shard is omitted,
 // returning ONLY shard names visible to the caller's Principal (never leaking private shard names).
 func (s *Service) RecallAllShards(ctx context.Context, in RecallInput) ([]string, []RecalledFragment, error) {
-	if in.Shard == "" && strings.TrimSpace(in.Repo) != "" {
-		in.Shard = strings.TrimSpace(in.Repo)
+	if strings.TrimSpace(in.Shard) == "" {
+		if m := strings.TrimSpace(in.Memory); m != "" {
+			in.Shard = m
+		} else if r := strings.TrimSpace(in.Repo); r != "" {
+			in.Shard = r
+		}
 	}
 	if strings.TrimSpace(in.Shard) != "" {
 		items, err := s.Recall(ctx, in)

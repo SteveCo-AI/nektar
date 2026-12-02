@@ -132,20 +132,20 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		"Bind an existing memory fragment (shard, seq) to a repository AST symbol hash so future git commits that change that symbol emit signed supersession transitions.",
 		func(ctx context.Context, in PinMemoryToSymbolInput) (any, error) { return tb.ExecPinMemoryToSymbol(ctx, in) })
 
-	addMCPTool(srv, "listSkills",
-		"List verified Active .nkt WebAssembly skills stored in local Memory Repos (shows tier, author, SHA-256, and requested Cedar capabilities).",
+	addMCPTool(srv, "listBoxes",
+		"List verified Active .nkt WebAssembly boxes stored in local Memory Repos (shows tier, author, SHA-256, and requested Cedar capabilities).",
 		func(ctx context.Context, in ListSkillsInput) (any, error) { return tb.ExecListSkills(ctx, in) })
 
-	addMCPTool(srv, "runSkill",
-		"Execute a verified Active .nkt WebAssembly skill inside Nektar's pure-Go wazero sandbox under live Cedar capability policy and return output plus a signed nektarx1.* ExecutionReceipt.",
+	addMCPTool(srv, "runBox",
+		"Execute a verified local Active .nkt WebAssembly box inside Nektar's pure-Go wazero sandbox under live Cedar capability policy and return output plus a signed nektarx1.* ExecutionReceipt.",
 		func(ctx context.Context, in RunSkillToolInput) (any, error) { return tb.ExecRunSkill(ctx, in) })
 
-	addMCPTool(srv, "publishSkill",
-		"Seal and publish an AES-256-GCM encrypted Tier-0 WebAssembly skill for Pay-Per-Call Buyer-TEE execution (anchored Go-RE2 strict JSON-object schema by default, SHA-384 SEV-SNP measurement pinning, and Overlay Hub discovery).",
+	addMCPTool(srv, "publishBox",
+		"Seal and publish a Pay-Per-Call Tier-0 WebAssembly blackbox (supports zero-hardware Mode 2 HTTP 402 hosted, Mode 3 AMD SEV-SNP Buyer-TEE, or both; enforces Go-RE2 + JSON Schema I/O contracts and Overlay Hub discovery).",
 		func(ctx context.Context, in PublishSkillToolInput) (any, error) { return tb.ExecPublishSkill(ctx, in) })
 
-	addMCPTool(srv, "callSkill",
-		"Execute an encrypted Pay-Per-Call WebAssembly skill inside this Buyer's AMD SEV-SNP enclave (fail-closed without /dev/sev-guest, atomic BRC-29 + nkr1 OP_RETURN + tm_bbox settlement before wazero, and hardware-quoted nektarx1.* receipt).",
+	addMCPTool(srv, "callBox",
+		"Invoke a Pay-Per-Call WebAssembly blackbox (automatically uses AMD SEV-SNP Buyer-TEE when available & allowed, or zero-hardware HTTP 402 hosted mode on normal laptops; enforces pre-pay schema validation and returns a signed nektarx1.* receipt).",
 		func(ctx context.Context, in CallSkillToolInput) (any, error) { return tb.ExecCallSkill(ctx, in) })
 }
 

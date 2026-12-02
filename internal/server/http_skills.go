@@ -45,18 +45,27 @@ type PublicSkillCatalogItem struct {
 	UpdatedAt     int64           `json:"updatedAt"`
 }
 
-// HostedSkillInvokeRequest is the request body for Mode 2 `POST /v1/skills/invoke`.
+// HostedSkillInvokeRequest is the request body for Mode 2 `POST /v1/boxes/invoke`.
 type HostedSkillInvokeRequest struct {
-	Skill      string          `json:"skill"`
+	Box        string          `json:"box,omitempty"`
+	Skill      string          `json:"skill,omitempty"`
 	Version    string          `json:"version,omitempty"`
 	CommitHash string          `json:"commitHash,omitempty"`
 	Input      json.RawMessage `json:"input"`
 }
 
-// HostedSkillInvokeResponse is returned by Mode 2 `POST /v1/skills/invoke`.
+func (r HostedSkillInvokeRequest) targetName() string {
+	if s := strings.TrimSpace(r.Box); s != "" {
+		return s
+	}
+	return strings.TrimSpace(r.Skill)
+}
+
+// HostedSkillInvokeResponse is returned by Mode 2 `POST /v1/boxes/invoke`.
 type HostedSkillInvokeResponse struct {
 	OK            bool                      `json:"ok"`
-	Skill         string                    `json:"skill"`
+	Box           string                    `json:"box"`
+	Skill         string                    `json:"skill,omitempty"`
 	Version       string                    `json:"version"`
 	CommitHash    string                    `json:"commitHash"`
 	ExecutionMode string                    `json:"executionMode"`
@@ -75,6 +84,11 @@ type cachedSkillExecEntry struct {
 }
 
 func (a *App) registerSkillRoutes(mux *http.ServeMux) {
+	// Primary Nektar Box routes
+	mux.HandleFunc("GET /v1/boxes/catalog", a.handleSkillsCatalog)
+	mux.HandleFunc("POST /v1/boxes/unseal", a.handleSkillsUnseal)
+	mux.HandleFunc("POST /v1/boxes/invoke", a.handleSkillsInvoke)
+	// Backwards-compatible legacy aliases
 	mux.HandleFunc("GET /v1/skills/catalog", a.handleSkillsCatalog)
 	mux.HandleFunc("POST /v1/skills/unseal", a.handleSkillsUnseal)
 	mux.HandleFunc("POST /v1/skills/invoke", a.handleSkillsInvoke)
@@ -110,11 +124,11 @@ func (a *App) handleSkillsCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	base := a.resolvedSkillBaseURL(r)
-	unsealURL := "/v1/skills/unseal"
-	invokeURL := "/v1/skills/invoke"
+	unsealURL := "/v1/boxes/unseal"
+	invokeURL := "/v1/boxes/invoke"
 	if base != "" {
-		unsealURL = base + "/v1/skills/unseal"
-		invokeURL = base + "/v1/skills/invoke"
+		unsealURL = base + "/v1/boxes/unseal"
+		invokeURL = base + "/v1/boxes/invoke"
 	}
 	defOffice := a.sellerDefaultBboxOffice()
 	sellerPub := a.sellerMarketPub()
@@ -152,6 +166,7 @@ func (a *App) handleSkillsCatalog(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
+		"boxes":  items,
 		"skills": items,
 		"count":  len(items),
 	})
@@ -166,10 +181,10 @@ func (a *App) handleSkillsUnseal(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if strings.TrimSpace(req.Skill) == "" || strings.TrimSpace(req.EnclavePubHex) == "" || strings.TrimSpace(req.SEVReportB64) == "" {
+	if req.TargetName() == "" || strings.TrimSpace(req.EnclavePubHex) == "" || strings.TrimSpace(req.SEVReportB64) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error":  "invalid_request",
-			"reason": "skill, enclavePubHex, nonce, and sevReportB64 are required",
+			"reason": "box, enclavePubHex, nonce, and sevReportB64 are required",
 		})
 		return
 	}
@@ -312,15 +327,16 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if strings.TrimSpace(req.Skill) == "" {
+	boxName := req.targetName()
+	if boxName == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error":  "invalid_request",
-			"reason": "skill name is required",
+			"reason": "box name is required",
 		})
 		return
 	}
 
-	entry, wasmBytes, err := a.mem.LoadPublishedSkillForHostedInvoke(r.Context(), req.Skill, req.Version, req.CommitHash)
+	entry, wasmBytes, err := a.mem.LoadPublishedSkillForHostedInvoke(r.Context(), boxName, req.Version, req.CommitHash)
 	if err != nil {
 		a.writeHostedSkillLoadError(w, err)
 		return
@@ -455,6 +471,7 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 	}
 	resp := HostedSkillInvokeResponse{
 		OK:            true,
+		Box:           entry.Name,
 		Skill:         entry.Name,
 		Version:       entry.Version,
 		CommitHash:    entry.CommitHash,

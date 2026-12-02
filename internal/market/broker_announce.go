@@ -357,7 +357,7 @@ func (b *Broker) appendPublishedSkillPackRefs(packs []bstack.PackRef, baseURL st
 	}
 	unsealEP := ""
 	if baseURL != "" {
-		unsealEP = baseURL + "/v1/skills/unseal"
+		unsealEP = baseURL + "/v1/boxes/unseal"
 	}
 	for _, sk := range skills {
 		if len(packs) >= 16 {

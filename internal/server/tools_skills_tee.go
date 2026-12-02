@@ -38,10 +38,11 @@ type PublishSkillToolInput struct {
 	Domains                []string        `json:"domains,omitempty"`
 }
 
-// CallSkillToolInput drives `callSkill` across MCP, REST `/v1/tools/callSkill`, and `nektar skill call`.
+// CallSkillToolInput drives `callBox` across MCP, REST `/v1/tools/callBox`, and `nektar box call`.
 type CallSkillToolInput struct {
 	SellerURL   string   `json:"sellerUrl,omitempty"`
-	Skill       string   `json:"skill"`
+	Box         string   `json:"box,omitempty"`
+	Skill       string   `json:"skill,omitempty"`
 	Version     string   `json:"version,omitempty"`
 	CommitHash  string   `json:"commitHash,omitempty"`
 	Input       string   `json:"input,omitempty"`
@@ -170,9 +171,13 @@ func (tb *Toolbox) ExecCallSkill(ctx context.Context, in CallSkillToolInput) (*m
 	} else {
 		payload = []byte(in.Input)
 	}
+	targetBox := strings.TrimSpace(in.Box)
+	if targetBox == "" {
+		targetBox = strings.TrimSpace(in.Skill)
+	}
 	return tb.broker.CallTEESkill(ctx, market.CallTEESkillRequest{
 		SellerURL:  in.SellerURL,
-		Skill:      in.Skill,
+		Skill:      targetBox,
 		Version:    in.Version,
 		CommitHash: in.CommitHash,
 		Input:      payload,

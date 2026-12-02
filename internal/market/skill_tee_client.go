@@ -266,6 +266,7 @@ func (b *Broker) unsealSkillIntoEnclave(
 	}
 
 	unsealReqBody, err := json.Marshal(memory.UnsealTEESkillRequest{
+		Box:           req.Skill,
 		Skill:         req.Skill,
 		Version:       req.Version,
 		CommitHash:    req.CommitHash,
@@ -276,7 +277,7 @@ func (b *Broker) unsealSkillIntoEnclave(
 	if err != nil {
 		return sandbox.SkillManifest{}, "", nil, err
 	}
-	uReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/skills/unseal", bytes.NewReader(unsealReqBody))
+	uReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/boxes/unseal", bytes.NewReader(unsealReqBody))
 	if err != nil {
 		return sandbox.SkillManifest{}, "", nil, err
 	}
@@ -342,32 +343,38 @@ func fetchVerifiedCatalogEntry(
 	hc *http.Client,
 	baseURL, skillName, wantVer, wantCommit string,
 ) (sandbox.SkillManifest, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/skills/catalog", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/boxes/catalog", nil)
 	if err != nil {
 		return sandbox.SkillManifest{}, "", err
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return sandbox.SkillManifest{}, "", fmt.Errorf("market: fetch /v1/skills/catalog: %w", err)
+		return sandbox.SkillManifest{}, "", fmt.Errorf("market: fetch /v1/boxes/catalog: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if resp.StatusCode != http.StatusOK {
-		return sandbox.SkillManifest{}, "", fmt.Errorf("market: /v1/skills/catalog HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return sandbox.SkillManifest{}, "", fmt.Errorf("market: /v1/boxes/catalog HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	type catalogEntry struct {
+		Name       string                `json:"name"`
+		Version    string                `json:"version"`
+		CommitHash string                `json:"commitHash"`
+		BboxOffice string                `json:"bboxOffice"`
+		Manifest   sandbox.SkillManifest `json:"manifest"`
 	}
 	var cat struct {
-		Skills []struct {
-			Name       string                `json:"name"`
-			Version    string                `json:"version"`
-			CommitHash string                `json:"commitHash"`
-			BboxOffice string                `json:"bboxOffice"`
-			Manifest   sandbox.SkillManifest `json:"manifest"`
-		} `json:"skills"`
+		Boxes  []catalogEntry `json:"boxes"`
+		Skills []catalogEntry `json:"skills"`
 	}
 	if err := json.Unmarshal(raw, &cat); err != nil {
 		return sandbox.SkillManifest{}, "", err
 	}
-	for _, item := range cat.Skills {
+	entries := cat.Boxes
+	if len(entries) == 0 {
+		entries = cat.Skills
+	}
+	for _, item := range entries {
 		if !strings.EqualFold(item.Name, skillName) {
 			continue
 		}
@@ -395,7 +402,8 @@ func fetchVerifiedCatalogEntry(
 }
 
 type hostedSkillInvokePayload struct {
-	Skill      string          `json:"skill"`
+	Box        string          `json:"box"`
+	Skill      string          `json:"skill,omitempty"`
 	Version    string          `json:"version,omitempty"`
 	CommitHash string          `json:"commitHash,omitempty"`
 	Input      json.RawMessage `json:"input"`
@@ -453,6 +461,7 @@ func (b *Broker) callHostedSkillHTTP402(
 	}
 
 	reqBody, err := json.Marshal(hostedSkillInvokePayload{
+		Box:        man.Name,
 		Skill:      man.Name,
 		Version:    man.Version,
 		CommitHash: commitHash,
@@ -462,8 +471,8 @@ func (b *Broker) callHostedSkillHTTP402(
 		return nil, err
 	}
 
-	// 2. Probe POST /v1/skills/invoke -> expect HTTP 402 with BRC-105 challenge headers.
-	invokeURL := baseURL + "/v1/skills/invoke"
+	// 2. Probe POST /v1/boxes/invoke -> expect HTTP 402 with BRC-105 challenge headers.
+	invokeURL := baseURL + "/v1/boxes/invoke"
 	sellerPub, priceSats, err := probeHostedSkill402(ctx, hc, invokeURL, reqBody, man)
 	if err != nil {
 		return nil, err
@@ -684,10 +693,16 @@ func verifyHostedInvokeReceipt(
 	return rec, nil
 }
 
+func trimBoxEndpointSuffix(u string) string {
+	for _, suf := range []string{"/v1/boxes/unseal", "/v1/boxes/invoke", "/v1/skills/unseal", "/v1/skills/invoke"} {
+		u = strings.TrimSuffix(u, suf)
+	}
+	return u
+}
+
 func (b *Broker) resolveSkillSellerBaseURL(req CallTEESkillRequest) (string, error) {
 	if u := strings.TrimRight(strings.TrimSpace(req.SellerURL), "/"); u != "" {
-		u = strings.TrimSuffix(u, "/v1/skills/unseal")
-		return strings.TrimSuffix(u, "/v1/skills/invoke"), nil
+		return trimBoxEndpointSuffix(u), nil
 	}
 	if b.disc != nil {
 		for _, peer := range b.disc.Peers() {
@@ -696,12 +711,12 @@ func (b *Broker) resolveSkillSellerBaseURL(req CallTEESkillRequest) (string, err
 					if req.Version != "" && pk.SkillVersion != "" && !strings.EqualFold(pk.SkillVersion, req.Version) {
 						continue
 					}
-					return strings.TrimSuffix(strings.TrimRight(pk.SkillUnsealURL, "/"), "/v1/skills/unseal"), nil
+					return trimBoxEndpointSuffix(strings.TrimRight(pk.SkillUnsealURL, "/")), nil
 				}
 			}
 		}
 	}
-	return "", fmt.Errorf("market: sellerUrl not provided and skill %q not discovered on active Overlay Hubs", req.Skill)
+	return "", fmt.Errorf("market: sellerUrl not provided and box %q not discovered on active Overlay Hubs", req.Skill)
 }
 
 func randomBRC29PairB64() (string, string, error) {

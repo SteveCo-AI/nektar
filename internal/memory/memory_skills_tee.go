@@ -74,14 +74,23 @@ type publishedSkillBook struct {
 	Versions []PublishedSkillEntry `json:"versions"`
 }
 
-// UnsealTEESkillRequest is sent by a Buyer's AMD SEV-SNP enclave to `/v1/skills/unseal`.
+// UnsealTEESkillRequest is sent by a Buyer's AMD SEV-SNP enclave to `/v1/boxes/unseal`.
 type UnsealTEESkillRequest struct {
-	Skill         string `json:"skill"`
+	Box           string `json:"box,omitempty"`
+	Skill         string `json:"skill,omitempty"`
 	Version       string `json:"version,omitempty"`
 	CommitHash    string `json:"commitHash,omitempty"`
 	EnclavePubHex string `json:"enclavePubHex"`
 	Nonce         string `json:"nonce"`
 	SEVReportB64  string `json:"sevReportB64"`
+}
+
+// TargetName returns the requested box name (preferring Box with Skill fallback).
+func (r UnsealTEESkillRequest) TargetName() string {
+	if s := strings.TrimSpace(r.Box); s != "" {
+		return s
+	}
+	return strings.TrimSpace(r.Skill)
 }
 
 // UnsealTEESkillResponse carries the ECIES-wrapped K_wasm and encrypted .wasm blob to a verified SEV-SNP enclave.
@@ -590,7 +599,7 @@ func (s *Service) claimUnsealNonce(enclavePubHex, nonce string, now int64) bool 
 // (VMPL==0, Debug==0, MigrateMA==0, Measurement ∈ AllowedMeasurementsHex, fresh nonce, bound EnclavePubHex),
 // re-derives K_wasm via wallet HMAC, and wraps K_wasm to EnclavePubHex alongside the AES-256-GCM ciphertext.
 func (s *Service) UnsealTEESkillForEnclave(ctx context.Context, req UnsealTEESkillRequest) (*UnsealTEESkillResponse, error) {
-	entry, err := s.ResolvePublishedTEESkill(req.Skill, req.Version, req.CommitHash)
+	entry, err := s.ResolvePublishedTEESkill(req.TargetName(), req.Version, req.CommitHash)
 	if err != nil {
 		return nil, err
 	}

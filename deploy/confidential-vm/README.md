@@ -16,7 +16,7 @@ Output (`dist/confidential-vm/measurement.json`):
 - `initramfs.cpio.gz` — deterministic cpio archive (`SOURCE_DATE_EPOCH` pinned, zero shell/SSH daemon).
 - `measurementHex` — exact 96-hex SHA-384 digest passed to:
   ```bash
-  nektar skill publish --wasm ./my-skill.wasm --name my-skill --price 10 --allow-measurement <96-hex>
+  nektar box publish --wasm ./my-box.wasm --name my-box --price 10 --allow-measurement <96-hex>
   ```
 
 ## Security Properties Enforced by `internal/tee.VerifyQuote`

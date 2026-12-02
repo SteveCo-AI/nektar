@@ -68,18 +68,18 @@ func TestHosted402_ZeroHardwareLaptop_EndToEnd_PrePayGate_And_IdempotentRetry(t 
 	require.ErrorIs(t, err, sandbox.ErrInputValidation)
 	require.Equal(t, buyerBalBeforeBad, buyer.mem.Chain().BalanceSats(), "invalid input must spend 0 sats")
 
-	badReq, err := http.NewRequestWithContext(ctx, http.MethodPost, seller.ts.URL+"/v1/skills/invoke",
-		bytes.NewReader([]byte(`{"skill":"laptop-decision","input":"not-a-json-object"}`)))
+	badReq, err := http.NewRequestWithContext(ctx, http.MethodPost, seller.ts.URL+"/v1/boxes/invoke",
+		bytes.NewReader([]byte(`{"box":"laptop-decision","input":"not-a-json-object"}`)))
 	require.NoError(t, err)
 	badResp, err := http.DefaultClient.Do(badReq)
 	require.NoError(t, err)
 	_ = badResp.Body.Close()
 	require.Equal(t, http.StatusBadRequest, badResp.StatusCode, "server must reject bad input with 400 BEFORE 402")
 
-	// 3. Normal Buyer on a normal laptop calls the skill -> pays 50 sats over HTTP 402 -> gets signed nektarx1.* receipt!
+	// 3. Normal Buyer on a normal laptop calls the box -> pays 50 sats over HTTP 402 -> gets signed nektarx1.* receipt!
 	res, err := buyer.app.Toolbox().ExecCallSkill(ctx, server.CallSkillToolInput{
 		SellerURL: seller.ts.URL,
-		Skill:     "laptop-decision",
+		Box:       "laptop-decision",
 		Input:     `{"claim":"hospital-triage","severity":9}`,
 		MaxSats:   100,
 	})
@@ -129,9 +129,9 @@ func TestHosted402_ZeroHardwareLaptop_EndToEnd_PrePayGate_And_IdempotentRetry(t 
 	})
 	require.NoError(t, err)
 
-	sameBody := []byte(`{"skill":"laptop-decision","input":{"idempotent":1}}`)
+	sameBody := []byte(`{"box":"laptop-decision","input":{"idempotent":1}}`)
 	doInvoke := func(body []byte) (int, []byte) {
-		r, rErr := http.NewRequestWithContext(ctx, http.MethodPost, seller.ts.URL+"/v1/skills/invoke", bytes.NewReader(body))
+		r, rErr := http.NewRequestWithContext(ctx, http.MethodPost, seller.ts.URL+"/v1/boxes/invoke", bytes.NewReader(body))
 		require.NoError(t, rErr)
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-BSV-Payment", string(hdrBytes))
@@ -151,7 +151,7 @@ func TestHosted402_ZeroHardwareLaptop_EndToEnd_PrePayGate_And_IdempotentRetry(t 
 	require.NoError(t, json.Unmarshal(body2, &r2))
 	require.Equal(t, r1.ReceiptToken, r2.ReceiptToken, "cached retry must return identical signed receipt")
 
-	diffBody := []byte(`{"skill":"laptop-decision","input":{"tampered":2}}`)
+	diffBody := []byte(`{"box":"laptop-decision","input":{"tampered":2}}`)
 	code3, body3 := doInvoke(diffBody)
 	require.Equal(t, http.StatusConflict, code3, "reusing txid with different input must fail 409: %s", string(body3))
 }
@@ -190,9 +190,9 @@ func TestHybridMode_BothTEEAndHosted402_AndStrictTEEOnlyEnforcement(t *testing.T
 	})
 	require.NoError(t, err)
 
-	// 1. Direct HTTP POST /v1/skills/invoke against strict tee-only skill MUST return 403 tee_only_skill!
-	reqStrict, err := http.NewRequestWithContext(ctx, http.MethodPost, seller.ts.URL+"/v1/skills/invoke",
-		bytes.NewReader([]byte(`{"skill":"strict-vault-box","input":{"x":1}}`)))
+	// 1. Direct HTTP POST /v1/boxes/invoke against strict tee-only box MUST return 403 tee_only_skill!
+	reqStrict, err := http.NewRequestWithContext(ctx, http.MethodPost, seller.ts.URL+"/v1/boxes/invoke",
+		bytes.NewReader([]byte(`{"box":"strict-vault-box","input":{"x":1}}`)))
 	require.NoError(t, err)
 	respStrict, err := http.DefaultClient.Do(reqStrict)
 	require.NoError(t, err)
@@ -296,12 +296,13 @@ func TestSkillSchema_EnforcedPrePayAndExposedInCatalog(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// 1. Verify GET /v1/skills/catalog exposes inputSchema & outputSchema directly to AI agents!
-	catResp, err := http.Get(seller.ts.URL + "/v1/skills/catalog")
+	// 1. Verify GET /v1/boxes/catalog exposes inputSchema & outputSchema directly to AI agents!
+	catResp, err := http.Get(seller.ts.URL + "/v1/boxes/catalog")
 	require.NoError(t, err)
 	catBody, _ := io.ReadAll(catResp.Body)
 	_ = catResp.Body.Close()
 	require.Equal(t, http.StatusOK, catResp.StatusCode)
+	require.Contains(t, string(catBody), `"boxes"`)
 	require.Contains(t, string(catBody), `"patientAge"`)
 	require.Contains(t, string(catBody), `"approved"`)
 
@@ -317,8 +318,8 @@ func TestSkillSchema_EnforcedPrePayAndExposedInCatalog(t *testing.T) {
 	require.Equal(t, balBefore, buyer.mem.Chain().BalanceSats(), "schema-invalid input must spend 0 sats")
 
 	// Also verify direct HTTP POST to Seller rejects schema-invalid input with 400 BEFORE 402!
-	badReq, err := http.NewRequestWithContext(ctx, http.MethodPost, seller.ts.URL+"/v1/skills/invoke",
-		bytes.NewReader([]byte(`{"skill":"med-schema-box","input":{"patientAge":42,"drugs":["aspirin"],"extra":"nope"}}`)))
+	badReq, err := http.NewRequestWithContext(ctx, http.MethodPost, seller.ts.URL+"/v1/boxes/invoke",
+		bytes.NewReader([]byte(`{"box":"med-schema-box","input":{"patientAge":42,"drugs":["aspirin"],"extra":"nope"}}`)))
 	require.NoError(t, err)
 	badResp, err := http.DefaultClient.Do(badReq)
 	require.NoError(t, err)

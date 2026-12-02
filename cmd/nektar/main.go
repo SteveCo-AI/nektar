@@ -65,7 +65,8 @@ var cliCommands = map[string]func([]string) error{
 	"ingest":        cmdIngest,
 	"watch":         cmdWatch,
 	"unwatch":       cmdUnwatch,
-	"skill":         cmdSkill,
+	"box":           cmdSkill,
+	"skill":         cmdSkill, // legacy alias for box
 	"ontology":      cmdOntology,
 	"recall":        cmdRecall,
 	"anchor":        cmdAnchor,
@@ -162,7 +163,7 @@ Recall, Ingestion & Capsule Market:
   nektar want           Low-level market buy query (-domains, -question, -max, -zk, -zk-onchain)
   nektar ticker         Show standardized NMU-1 Commodity Ticker (sats/triple by ontology and grade)
   nektar payee          Manage LightBSV termsroute payee keys & batch-settle payments.jsonl
-  nektar skill          Inspect & execute sandboxed Active .nkt WebAssembly skills (list | run)
+  nektar box            Publish, inspect & call pay-per-call WebAssembly blackboxes (publish | call | pack | list | run)
   nektar zk             Pure-Go gnark BN254 ZK tools (status | init | prove | verify | export-vk | ceremony)
 
 Hub & Node Operations:

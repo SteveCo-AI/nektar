@@ -1,0 +1,170 @@
+package server
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/kryptokrates/nektar/internal/market"
+	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/sandbox"
+)
+
+// PublishSkillToolInput drives `publishSkill` across MCP, REST `/v1/tools/publishSkill`, and `nektar skill publish`.
+type PublishSkillToolInput struct {
+	Shard                  string   `json:"shard,omitempty"`
+	Name                   string   `json:"name,omitempty"`
+	Version                string   `json:"version,omitempty"`
+	Description            string   `json:"description,omitempty"`
+	WasmPath               string   `json:"wasmPath,omitempty"`
+	WasmBase64             string   `json:"wasmBase64,omitempty"`
+	Demo                   bool     `json:"demo,omitempty"`
+	PriceSats              uint64   `json:"priceSats"`
+	ZeroConfMaxSats        uint64   `json:"zeroConfMaxSats,omitempty"`
+	TextMode               bool     `json:"text,omitempty"`
+	InputRegex             string   `json:"inputRegex,omitempty"`
+	OutputRegex            string   `json:"outputRegex,omitempty"`
+	MaxInputBytes          uint32   `json:"maxInputBytes,omitempty"`
+	MaxOutputBytes         uint32   `json:"maxOutputBytes,omitempty"`
+	AllowedMeasurementsHex []string `json:"allowedMeasurementsHex,omitempty"`
+	Domains                []string `json:"domains,omitempty"`
+}
+
+// CallSkillToolInput drives `callSkill` across MCP, REST `/v1/tools/callSkill`, and `nektar skill call`.
+type CallSkillToolInput struct {
+	SellerURL   string   `json:"sellerUrl,omitempty"`
+	Skill       string   `json:"skill"`
+	Version     string   `json:"version,omitempty"`
+	CommitHash  string   `json:"commitHash,omitempty"`
+	Input       string   `json:"input,omitempty"`
+	InputBase64 string   `json:"inputBase64,omitempty"`
+	MaxSats     uint64   `json:"maxSats,omitempty"`
+	Domains     []string `json:"domains,omitempty"`
+	HubHosts    []string `json:"hubHosts,omitempty"`
+}
+
+// ExecPublishSkill encrypts and publishes a Buyer-TEE Pay-Per-Call WASM skill in 1 call.
+func (tb *Toolbox) ExecPublishSkill(ctx context.Context, in PublishSkillToolInput) (*memory.PublishedSkillEntry, error) {
+	if tb == nil || tb.mem == nil {
+		return nil, errors.New("server: memory service unavailable")
+	}
+	cc := CallerContextFor(ctx, policy.Principal{})
+	if cc.FromHTTP && !cc.IsOperator {
+		return nil, errors.New("operator token required to publish encrypted TEE skills")
+	}
+
+	wasmBytes, name, desc, err := resolvePublishWasmBytes(in, !cc.FromHTTP || cc.IsOperator)
+	if err != nil {
+		return nil, err
+	}
+	allowed := in.AllowedMeasurementsHex
+	if len(allowed) == 0 {
+		if prov := tb.mem.TEEProvider(); prov != nil && prov.Available() {
+			var zeroRD [64]byte
+			if _, measHex, qErr := prov.GetRawQuote(zeroRD); qErr == nil && measHex != "" {
+				allowed = []string{measHex}
+			}
+		}
+	}
+	ioFormat := ""
+	if in.TextMode {
+		ioFormat = sandbox.IOFormatUTF8Text
+	}
+	bboxOffice := ""
+	bboxPub := ""
+	if tb.broker != nil {
+		bboxOffice = tb.broker.PrimaryBboxOffice()
+		bboxPub = tb.broker.PubHex()
+	} else if tb.mkt != nil {
+		bboxPub = tb.mkt.SalePubHex()
+	}
+
+	entry, err := tb.mem.PublishTEESkill(ctx, memory.PublishTEESkillInput{
+		Shard:                  in.Shard,
+		Name:                   name,
+		Version:                in.Version,
+		Description:            desc,
+		WasmBytes:              wasmBytes,
+		IOFormat:               ioFormat,
+		MaxInputBytes:          in.MaxInputBytes,
+		MaxOutputBytes:         in.MaxOutputBytes,
+		InputRegex:             in.InputRegex,
+		OutputRegex:            in.OutputRegex,
+		CallPriceSats:          in.PriceSats,
+		ZeroConfMaxSats:        in.ZeroConfMaxSats,
+		SellerBboxPubHex:       bboxPub,
+		SellerBboxOffice:       bboxOffice,
+		AllowedMeasurementsHex: allowed,
+		Domains:                normalizeCapsuleDomains(in.Domains, ""),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if tb.broker != nil {
+		_, _ = tb.broker.AnnounceSelf(ctx)
+	}
+	return entry, nil
+}
+
+func resolvePublishWasmBytes(in PublishSkillToolInput, allowLocalFile bool) ([]byte, string, string, error) {
+	name := strings.TrimSpace(in.Name)
+	desc := strings.TrimSpace(in.Description)
+	switch {
+	case in.Demo:
+		if name == "" {
+			name = sandbox.DemoSkillDefaultName
+		}
+		if desc == "" {
+			desc = sandbox.DemoSkillDefaultDescription
+		}
+		return sandbox.DemoDecisionSkillWasm(), name, desc, nil
+	case strings.TrimSpace(in.WasmBase64) != "":
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in.WasmBase64))
+		if err != nil {
+			return nil, "", "", fmt.Errorf("invalid wasmBase64: %w", err)
+		}
+		return raw, name, desc, nil
+	case strings.TrimSpace(in.WasmPath) != "":
+		if !allowLocalFile {
+			return nil, "", "", errors.New("wasmPath requires local/operator execution; pass wasmBase64 instead")
+		}
+		raw, err := os.ReadFile(strings.TrimSpace(in.WasmPath))
+		if err != nil {
+			return nil, "", "", err
+		}
+		return raw, name, desc, nil
+	default:
+		return nil, "", "", errors.New("specify wasmBase64, wasmPath, or demo:true")
+	}
+}
+
+// ExecCallSkill invokes an encrypted Pay-Per-Call WASM skill inside this Buyer's AMD SEV-SNP enclave.
+func (tb *Toolbox) ExecCallSkill(ctx context.Context, in CallSkillToolInput) (*market.CallTEESkillResult, error) {
+	if tb == nil || tb.broker == nil {
+		return nil, errors.New("server: market broker required for callSkill")
+	}
+	var payload []byte
+	if strings.TrimSpace(in.InputBase64) != "" {
+		dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(in.InputBase64))
+		if err != nil {
+			return nil, fmt.Errorf("invalid inputBase64: %w", err)
+		}
+		payload = dec
+	} else {
+		payload = []byte(in.Input)
+	}
+	return tb.broker.CallTEESkill(ctx, market.CallTEESkillRequest{
+		SellerURL:  in.SellerURL,
+		Skill:      in.Skill,
+		Version:    in.Version,
+		CommitHash: in.CommitHash,
+		Input:      payload,
+		MaxSats:    in.MaxSats,
+		Domains:    in.Domains,
+		HubHosts:   in.HubHosts,
+	})
+}

@@ -363,6 +363,32 @@ func (a *App) releasePaymentClaimLogged(txid, reason string) {
 	}
 }
 
+func (a *App) relayUnconfirmedBRC105Payment(w http.ResponseWriter, r *http.Request, tx *transaction.Transaction, txid string) bool {
+	rErr := a.mem.Chain().RelayExternalTx(r.Context(), tx)
+	if rErr == nil {
+		return true
+	}
+	a.releasePaymentClaimLogged(txid, "relay error") //nolint:contextcheck // ReleasePaymentClaim has no ctx
+	if nwallet.IsUncertainBroadcastError(rErr) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error":  "settlement_unavailable",
+			"reason": "unconfirmed payment broadcast temporarily unavailable: " + rErr.Error(),
+		})
+		return false
+	}
+	low := strings.ToLower(rErr.Error())
+	if strings.Contains(low, "double") || strings.Contains(low, "conflict") ||
+		strings.Contains(low, "missing inputs") || strings.Contains(low, "missingorspent") {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":  "payment_conflict",
+			"reason": "unconfirmed payment rejected by network: " + rErr.Error(),
+		})
+		return false
+	}
+	writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "unconfirmed payment broadcast failed: " + rErr.Error()})
+	return false
+}
+
 func (a *App) verifyBRC29PaymentOutput(
 	ctx context.Context,
 	pay BRC105PaymentHeader,
@@ -454,10 +480,8 @@ func (a *App) verifyBRC105Payment(
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "payment_rejected", "reason": err.Error()})
 		return "", 0, "", false
 	}
-	if a.mem.Chain().Network() != "memory" && !settledAtDepth && a.mem.Chain().WalletMode() != "embedded" {
-		if rErr := a.mem.Chain().RelayExternalTx(r.Context(), tx); rErr != nil {
-			a.releasePaymentClaimLogged(txid, "relay error") //nolint:contextcheck // ReleasePaymentClaim has no ctx
-			writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "unconfirmed payment broadcast failed: " + rErr.Error()})
+	if a.mem.Chain().Network() != "memory" && !settledAtDepth {
+		if !a.relayUnconfirmedBRC105Payment(w, r, tx, txid) {
 			return "", 0, "", false
 		}
 	}

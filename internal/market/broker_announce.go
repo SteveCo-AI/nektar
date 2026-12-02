@@ -344,6 +344,40 @@ func (b *Broker) enrichAnnouncePacks(ctx context.Context, listings []store.SellL
 			packs = append(packs, ref)
 		}
 	}
+	return b.appendPublishedSkillPackRefs(packs, baseURL)
+}
+
+func (b *Broker) appendPublishedSkillPackRefs(packs []bstack.PackRef, baseURL string) []bstack.PackRef {
+	if b.mem == nil {
+		return packs
+	}
+	skills, err := b.mem.ListPublishedTEESkills()
+	if err != nil || len(skills) == 0 {
+		return packs
+	}
+	unsealEP := ""
+	if baseURL != "" {
+		unsealEP = baseURL + "/v1/skills/unseal"
+	}
+	for _, sk := range skills {
+		if len(packs) >= 16 {
+			break
+		}
+		doms := sk.Domains
+		if len(doms) == 0 {
+			doms = []string{"skills"}
+		}
+		packs = append(packs, bstack.PackRef{
+			Shard:          sk.Shard,
+			Domains:        doms,
+			PricingMode:    "per_call",
+			SkillName:      sk.Name,
+			SkillVersion:   sk.Version,
+			WasmSHA256:     sk.Manifest.WasmSHA256,
+			CallPriceSats:  sk.Manifest.CallPriceSats,
+			SkillUnsealURL: unsealEP,
+		})
+	}
 	return packs
 }
 

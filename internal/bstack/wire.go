@@ -176,7 +176,13 @@ type PackRef struct {
 	UsageRights           string      `json:"usageRights,omitempty"`
 	QueryEndpoint         string      `json:"queryEndpoint,omitempty"` // POST /v1/market/query URL
 	FeedEndpoint          string      `json:"feedEndpoint,omitempty"`  // GET /v1/market/feeds/{shard} SSE URL
-	Extra                 []cbor.Pair `json:"-"`                       // preserved non-critical odd CBOR extension keys
+	// Non-critical odd CBOR extension keys (101..109): Pay-Per-Call Buyer-TEE WASM Skill discovery.
+	SkillName      string      `json:"skillName,omitempty"`
+	SkillVersion   string      `json:"skillVersion,omitempty"`
+	WasmSHA256     string      `json:"wasmSha256,omitempty"`
+	CallPriceSats  uint64      `json:"callPriceSats,omitempty"`
+	SkillUnsealURL string      `json:"skillUnsealUrl,omitempty"`
+	Extra          []cbor.Pair `json:"-"` // preserved non-critical odd CBOR extension keys
 }
 
 // SignedAttestation advertises a signed bilateral reputation attestation (`nektarrep1.*`) on the overlay.

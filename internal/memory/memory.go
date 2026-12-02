@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/go-sev-guest/verify/trust"
+
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/codeindex"
@@ -25,7 +27,9 @@ import (
 	"github.com/kryptokrates/nektar/internal/memrepo"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
+	"github.com/kryptokrates/nektar/internal/sandbox"
 	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/tee"
 	"github.com/kryptokrates/nektar/internal/zk"
 )
 
@@ -186,6 +190,13 @@ type Service struct {
 	auditMu          sync.RWMutex
 	auditStream      *bstack.BlogsStreamProducer
 	auditPublish     func(ctx context.Context, topic string, beef []byte) error
+	sandboxOnce      sync.Once
+	sandboxEng       *sandbox.Engine
+	teeMu            sync.RWMutex
+	teeProvider      tee.Provider
+	teeVault         *tee.EnclaveVault
+	teeTrustedRoots  map[string][]*trust.AMDRootCerts
+	unsealNonces     map[string]int64
 }
 
 func resolveInitialPolicy(db *store.DB, cfgPolicy string) (string, string) {
@@ -622,12 +633,13 @@ func (s *Service) notifyRemember(shard string) {
 	}
 }
 
-// Close waits for all in-flight asynchronous hooks to finish draining.
+// Close waits for all in-flight asynchronous hooks to finish draining and zeroes in-RAM enclave keys/modules.
 func (s *Service) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.closeCodeWatcher()
+	s.closeTEEEnclave()
 	s.hookWG.Wait()
 	return nil
 }

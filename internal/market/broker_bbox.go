@@ -161,7 +161,20 @@ type bboxSendInput struct {
 	DealID       string
 	Kind         string
 	NowTS        int64
+	TTLSeconds   uint64
 	BodyRaw      []byte
+}
+
+// PrimaryBboxOffice returns this Broker's normalized primary LightBSV tm_bbox office name.
+func (b *Broker) PrimaryBboxOffice() string {
+	if b == nil {
+		return bstack.NormalizeBboxOffice("nektar")
+	}
+	offs := b.bboxOffices()
+	if len(offs) > 0 {
+		return offs[0]
+	}
+	return bstack.NormalizeBboxOffice("nektar")
 }
 
 func (b *Broker) resolveSendBboxOffice(ctx context.Context, office string, hosts []string) string {
@@ -223,7 +236,11 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	}
 
 	created := uint64(max(in.NowTS, 1))
-	expires := created + 3600
+	ttl := in.TTLSeconds
+	if ttl == 0 {
+		ttl = 3600
+	}
+	expires := created + ttl
 	aad := bstack.BboxAAD(normOffice, b.PubHex(), in.RecipientPub, "", normBox)
 	_, envCBOR, err := bstack.SealNativeBboxEnvelope(
 		ctx, protoWallet, normOffice, normBox, b.PubHex(), in.RecipientPub, aad, toSeal, created, expires,

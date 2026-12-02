@@ -139,6 +139,14 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 	addMCPTool(srv, "runSkill",
 		"Execute a verified Active .nkt WebAssembly skill inside Nektar's pure-Go wazero sandbox under live Cedar capability policy and return output plus a signed nektarx1.* ExecutionReceipt.",
 		func(ctx context.Context, in RunSkillToolInput) (any, error) { return tb.ExecRunSkill(ctx, in) })
+
+	addMCPTool(srv, "publishSkill",
+		"Seal and publish an AES-256-GCM encrypted Tier-0 WebAssembly skill for Pay-Per-Call Buyer-TEE execution (anchored Go-RE2 strict JSON-object schema by default, SHA-384 SEV-SNP measurement pinning, and Overlay Hub discovery).",
+		func(ctx context.Context, in PublishSkillToolInput) (any, error) { return tb.ExecPublishSkill(ctx, in) })
+
+	addMCPTool(srv, "callSkill",
+		"Execute an encrypted Pay-Per-Call WebAssembly skill inside this Buyer's AMD SEV-SNP enclave (fail-closed without /dev/sev-guest, atomic BRC-29 + nkr1 OP_RETURN + tm_bbox settlement before wazero, and hardware-quoted nektarx1.* receipt).",
+		func(ctx context.Context, in CallSkillToolInput) (any, error) { return tb.ExecCallSkill(ctx, in) })
 }
 
 func registerMCPOperatorTools(srv *mcp.Server, tb *Toolbox) {

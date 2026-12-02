@@ -17,19 +17,33 @@ const (
 	ExecutionReceiptPrefix = "nektarx1."
 )
 
-var tagExecReceiptV1 = []byte("nektar/exec-receipt/v1")
+var (
+	tagExecReceiptV1 = []byte("nektar/exec-receipt/v1")
+	tagExecReceiptV2 = []byte("nektar/exec-receipt/v2")
+)
 
 // ExecutionReceipt cryptographically attests to one Cedar-gated wazero skill invocation.
+// Version 2 additionally binds version lineage (SkillVersion, CommitHash), real BSV settlement
+// (PaymentTxID, PaidSats, PaymentMined, SellerPubHex), and optional hardware TEE attestation fields.
 type ExecutionReceipt struct {
 	Version             int      `json:"v"`
 	CapsuleHash         string   `json:"capsuleHash,omitempty"`
 	SkillName           string   `json:"skillName"`
+	SkillVersion        string   `json:"skillVersion,omitempty"`
+	CommitHash          string   `json:"commitHash,omitempty"`
 	WasmSHA256          string   `json:"wasmSha256"`
 	ManifestSHA256      string   `json:"manifestSha256"`
 	InputSHA256         string   `json:"inputSha256"`
 	OutputSHA256        string   `json:"outputSha256"`
 	Tier                int      `json:"tier"`
 	CedarDecisionHashes []string `json:"cedarDecisionHashes,omitempty"`
+	PaymentTxID         string   `json:"paymentTxid,omitempty"`
+	PaidSats            uint64   `json:"paidSats,omitempty"`
+	PaymentMined        bool     `json:"paymentMined,omitempty"`
+	SellerPubHex        string   `json:"sellerPubHex,omitempty"`
+	TEEScheme           string   `json:"teeScheme,omitempty"`         // Reserved for PR 2 ("amd-sev-snp-v1")
+	TEEMeasurementHex   string   `json:"teeMeasurementHex,omitempty"` // Reserved for PR 2
+	TEEReportB64        string   `json:"teeReportB64,omitempty"`      // Reserved for PR 2
 	ElapsedMs           int64    `json:"elapsedMs"`
 	Timestamp           int64    `json:"timestamp"`
 	ExecutorPubHex      string   `json:"executorPubHex"`
@@ -44,7 +58,11 @@ func (r ExecutionReceipt) SignableDigest() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return core.DSHA256(core.Concat(tagExecReceiptV1, canon)), nil
+	tag := tagExecReceiptV1
+	if r.Version >= 2 {
+		tag = tagExecReceiptV2
+	}
+	return core.DSHA256(core.Concat(tag, canon)), nil
 }
 
 // EncodeToken serializes a signed ExecutionReceipt into a portable `nektarx1.<b64url>` token.
@@ -70,8 +88,11 @@ func VerifyExecutionReceipt(token string) (*ExecutionReceipt, error) {
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return nil, fmt.Errorf("sandbox: parse execution receipt: %w", err)
 	}
-	if r.Version != 1 || r.WasmSHA256 == "" || r.ExecutorPubHex == "" || r.SignatureDERHex == "" {
-		return nil, errors.New("sandbox: incomplete execution receipt")
+	if (r.Version != 1 && r.Version != 2) || r.WasmSHA256 == "" || r.ExecutorPubHex == "" || r.SignatureDERHex == "" {
+		return nil, errors.New("sandbox: incomplete or unsupported execution receipt")
+	}
+	if r.InputSHA256 == "" || r.OutputSHA256 == "" {
+		return nil, errors.New("sandbox: execution receipt missing input/output sha256")
 	}
 	digest, err := r.SignableDigest()
 	if err != nil {

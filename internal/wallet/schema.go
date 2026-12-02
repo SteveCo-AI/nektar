@@ -344,16 +344,17 @@ type BalanceBreakdown struct {
 
 // SendArgs sends BSV to either a P2PKH address OR a BRC-100 identity public key (BRC-29).
 type SendArgs struct {
-	ToAddress        string   `json:"toAddress,omitempty"`
-	ToIdentityKey    string   `json:"toIdentityKey,omitempty"`
-	DerivationPrefix string   `json:"derivationPrefix,omitempty"`
-	DerivationSuffix string   `json:"derivationSuffix,omitempty"`
-	Satoshis         uint64   `json:"satoshis"`
-	Description      string   `json:"description,omitempty"`
-	Labels           []string `json:"labels,omitempty"`
-	AcceptDelayed    bool     `json:"acceptDelayed,omitempty"`
-	NoSend           bool     `json:"noSend,omitempty"`
-	OverrideGuard    bool     `json:"overrideGuard,omitempty"`
+	ToAddress        string                           `json:"toAddress,omitempty"`
+	ToIdentityKey    string                           `json:"toIdentityKey,omitempty"`
+	DerivationPrefix string                           `json:"derivationPrefix,omitempty"`
+	DerivationSuffix string                           `json:"derivationSuffix,omitempty"`
+	Satoshis         uint64                           `json:"satoshis"`
+	Description      string                           `json:"description,omitempty"`
+	Labels           []string                         `json:"labels,omitempty"`
+	ExtraOutputs     []*transaction.TransactionOutput `json:"-"`
+	AcceptDelayed    bool                             `json:"acceptDelayed,omitempty"`
+	NoSend           bool                             `json:"noSend,omitempty"`
+	OverrideGuard    bool                             `json:"overrideGuard,omitempty"`
 }
 
 // SendResult returns the signed tx, AtomicBEEF, and BRC-29 remittance.

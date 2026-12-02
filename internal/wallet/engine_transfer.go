@@ -49,14 +49,26 @@ func (e *Engine) Send(ctx context.Context, args SendArgs) (*SendResult, error) {
 	noSend := args.NoSend
 	acceptDelayed := args.AcceptDelayed
 	randomize := false
+	actionOutputs := make([]sdkwallet.CreateActionOutput, 0, 1+len(args.ExtraOutputs))
+	actionOutputs = append(actionOutputs, sdkwallet.CreateActionOutput{
+		LockingScript:     *dest.lockScript,
+		Satoshis:          args.Satoshis,
+		OutputDescription: desc,
+	})
+	for _, eo := range args.ExtraOutputs {
+		if eo == nil || eo.LockingScript == nil {
+			continue
+		}
+		actionOutputs = append(actionOutputs, sdkwallet.CreateActionOutput{
+			LockingScript:     *eo.LockingScript,
+			Satoshis:          eo.Satoshis,
+			OutputDescription: desc + " (meta)",
+		})
+	}
 	caRes, err := e.CreateAction(ctx, sdkwallet.CreateActionArgs{
 		Description: desc,
 		Labels:      args.Labels,
-		Outputs: []sdkwallet.CreateActionOutput{{
-			LockingScript:     *dest.lockScript,
-			Satoshis:          args.Satoshis,
-			OutputDescription: desc,
-		}},
+		Outputs:     actionOutputs,
 		Options: &sdkwallet.CreateActionOptions{
 			NoSend:                 &noSend,
 			AcceptDelayedBroadcast: &acceptDelayed,

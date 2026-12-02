@@ -17,6 +17,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/eventbus"
+	"github.com/kryptokrates/nektar/internal/store"
 )
 
 type bboxWorkItem struct {
@@ -207,7 +208,20 @@ func (b *Broker) bboxOffices() []string {
 	return out
 }
 
+// DrainBboxInboxNow synchronously drains and processes all configured LightBSV tm_bbox_<office>
+// inboxes once (used on Offline-Seller wakeups and deterministic E2E recovery tests).
+func (b *Broker) DrainBboxInboxNow(ctx context.Context) bool {
+	if b == nil {
+		return false
+	}
+	return b.drainBboxHostsWithMode(ctx, true)
+}
+
 func (b *Broker) drainBboxHostsOnce(ctx context.Context) bool {
+	return b.drainBboxHostsWithMode(ctx, false)
+}
+
+func (b *Broker) drainBboxHostsWithMode(ctx context.Context, syncDirect bool) bool {
 	now := time.Now().Unix()
 	b.mu.Lock()
 	b.pruneBboxExpectedLocked(now)
@@ -245,32 +259,51 @@ func (b *Broker) drainBboxHostsOnce(ctx context.Context) bool {
 
 	gotAny := false
 	for _, office := range b.bboxOffices() {
-		listing, err := rc.List(ctx, reader.BoxQuery(office, myPub, ""), myPub)
-		if err != nil || listing == nil {
-			if err != nil && ctx.Err() == nil {
-				log.Printf("market: bbox List office=%s: %v", office, err)
-			}
-			continue
-		}
-		if !listing.Agree() && len(hosts) > 1 {
-			if missing := listing.Missing(); len(missing) > 0 {
-				log.Printf("market: bbox quorum withholding notice office=%s missing_txs=%d", office, len(missing))
-			}
-		}
-		for _, it := range listing.Items {
-			if it == nil || b.hasSeenBboxTx(it.Txid) {
-				continue
-			}
+		if b.drainSingleBboxOffice(ctx, rc, office, myPub, len(hosts), syncDirect) {
 			gotAny = true
-			hubURL := ""
-			if by := listing.By[it.Txid]; len(by) > 0 {
-				hubURL = by[0]
-			}
-			b.bboxWakes.Add(1)
-			_ = b.enqueueBboxItem(ctx, hubURL, it, false)
 		}
 		if ctx.Err() != nil {
 			return gotAny
+		}
+	}
+	return gotAny
+}
+
+func (b *Broker) drainSingleBboxOffice(
+	ctx context.Context,
+	rc *reader.Client,
+	office string,
+	myPub []byte,
+	hostCount int,
+	syncDirect bool,
+) bool {
+	listing, err := rc.List(ctx, reader.BoxQuery(office, myPub, ""), myPub)
+	if err != nil || listing == nil {
+		if err != nil && ctx.Err() == nil {
+			log.Printf("market: bbox List office=%s: %v", office, err)
+		}
+		return false
+	}
+	if !listing.Agree() && hostCount > 1 {
+		if missing := listing.Missing(); len(missing) > 0 {
+			log.Printf("market: bbox quorum withholding notice office=%s missing_txs=%d", office, len(missing))
+		}
+	}
+	gotAny := false
+	for _, it := range listing.Items {
+		if it == nil || b.hasSeenBboxTx(it.Txid) {
+			continue
+		}
+		gotAny = true
+		hubURL := ""
+		if by := listing.By[it.Txid]; len(by) > 0 {
+			hubURL = by[0]
+		}
+		b.bboxWakes.Add(1)
+		if syncDirect {
+			_ = b.handleBboxItem(ctx, hubURL, it)
+		} else {
+			_ = b.enqueueBboxItem(ctx, hubURL, it, false)
 		}
 	}
 	return gotAny
@@ -381,14 +414,16 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 	if env.Expires > 0 && uint64(now) > env.Expires {
 		return nil
 	}
-	if int64(env.Created) < now-300 || int64(env.Created) > now+300 {
+	normOffice := bstack.NormalizeBboxOffice(env.Office)
+	normBox := bstack.NormalizeBboxBox(env.Box)
+	// Interactive deal envelopes enforce a tight 5-minute clock skew window; offline-seller
+	// `skill_remit` remittances remain valid up to their signed 7-day env.Expires horizon!
+	if int64(env.Created) > now+300 || (normBox != "skill_remit" && int64(env.Created) < now-300) {
 		return nil
 	}
 
 	fromPubHex := strings.ToLower(hex.EncodeToString(env.From))
 	myPubHex := strings.ToLower(b.PubHex())
-	normOffice := bstack.NormalizeBboxOffice(env.Office)
-	normBox := bstack.NormalizeBboxBox(env.Box)
 
 	if b.engine == nil || b.engine.signer == nil {
 		return nil
@@ -436,6 +471,8 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 		handleErr = b.handleBboxPurchaseBeef(ctx, hubURL, normOffice, fromPubHex, inner.DealID, inner.Payload)
 	case "reveal_key":
 		handleErr = b.handleBboxRevealKey(ctx, fromPubHex, inner.DealID, inner.Payload)
+	case "skill_remit":
+		handleErr = b.handleBboxSkillRemit(ctx, inner.Payload)
 	default:
 		b.markSeenBboxTx(it.Txid, now)
 		return nil
@@ -447,6 +484,65 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 	b.markSeenBboxTx(it.Txid, now)
 	b.publishBboxReceiptAsync(hubURL, normOffice, it.Txid, uint64(max(now, 1)))
 	return nil
+}
+
+func (b *Broker) handleBboxSkillRemit(ctx context.Context, plainBody []byte) error {
+	msg, ok := unmarshalSkillRemitPayload(plainBody)
+	if !ok {
+		return nil
+	}
+	r := msg.Remittance
+	if r.DerivationPrefix == "" || r.DerivationSuffix == "" || r.SenderPubHex == "" {
+		return nil
+	}
+	beefBytes, ok := decodeNonEmptyHex(msg.AtomicBEEFHex)
+	if !ok {
+		return nil
+	}
+	if b.mem == nil || b.mem.Chain() == nil {
+		return nil
+	}
+	sats, err := b.mem.Chain().InternalizeBRC29(
+		ctx,
+		beefBytes,
+		r.OutputIndex,
+		r.DerivationPrefix,
+		r.DerivationSuffix,
+		r.SenderPubHex,
+		"TEE skill payment: "+r.SkillName,
+		[]string{"skill", "tee-remit", r.SkillName},
+	)
+	if err != nil {
+		return err
+	}
+	if b.mem.DB() != nil && r.PaymentTxID != "" {
+		if cErr := b.mem.DB().ClaimPaymentAtomic(r.PaymentTxID, nil); cErr == nil && sats > 0 {
+			_ = b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+				Kind:      "skill_sell",
+				SatsDelta: int64(sats),
+				Shard:     "skills",
+				DealID:    "skill:" + r.PaymentTxID,
+				CreatedAt: time.Now().Unix(),
+			})
+		}
+	}
+	return nil
+}
+
+func unmarshalSkillRemitPayload(raw []byte) (skillRemittanceBboxPayload, bool) {
+	var msg skillRemittanceBboxPayload
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return skillRemittanceBboxPayload{}, false
+	}
+	return msg, true
+}
+
+func decodeNonEmptyHex(raw string) ([]byte, bool) {
+	b, err := hex.DecodeString(strings.TrimSpace(raw))
+	if err != nil || len(b) == 0 {
+		return nil, false
+	}
+	return b, true
 }
 
 func (b *Broker) handleBboxPurchaseBeef(ctx context.Context, hubURL, normOffice, senderPub, dealID string, plainBody []byte) error {

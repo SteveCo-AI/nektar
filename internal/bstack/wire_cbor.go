@@ -465,7 +465,13 @@ func decodeOfferDeliveryFields(m map[uint64]cbor.Value, o *OfferAd) error {
 
 // --- PackRef CBOR ---
 
-var packRefKnownKeys = core.KnownKeyRange(1, 20)
+var packRefKnownKeys = func() map[uint64]struct{} {
+	k := core.KnownKeyRange(1, 20)
+	for _, ext := range []uint64{101, 103, 105, 107, 109} {
+		k[ext] = struct{}{}
+	}
+	return k
+}()
 
 func packRefToCBOR(pk PackRef) cbor.Map {
 	m := cbor.Map{
@@ -525,6 +531,21 @@ func packRefToCBOR(pk PackRef) cbor.Map {
 	}
 	if pk.FeedEndpoint != "" {
 		m = append(m, cbor.Pair{Key: uint64(20), Val: pk.FeedEndpoint})
+	}
+	if pk.SkillName != "" {
+		m = append(m, cbor.Pair{Key: uint64(101), Val: pk.SkillName})
+	}
+	if pk.SkillVersion != "" {
+		m = append(m, cbor.Pair{Key: uint64(103), Val: pk.SkillVersion})
+	}
+	if pk.WasmSHA256 != "" {
+		m = append(m, cbor.Pair{Key: uint64(105), Val: pk.WasmSHA256})
+	}
+	if pk.CallPriceSats > 0 {
+		m = append(m, cbor.Pair{Key: uint64(107), Val: pk.CallPriceSats})
+	}
+	if pk.SkillUnsealURL != "" {
+		m = append(m, cbor.Pair{Key: uint64(109), Val: pk.SkillUnsealURL})
 	}
 	if len(pk.Extra) > 0 {
 		if m2, err := core.AppendExtraPairs(m, packRefKnownKeys, pk.Extra); err == nil {
@@ -605,7 +626,28 @@ func decodePackRefCBOR(v cbor.Value) (PackRef, error) {
 	if pk.FeedEndpoint, err = core.CBORText(m, 20); err != nil {
 		return PackRef{}, err
 	}
+	if err := decodePackRefSkillExt(m, &pk); err != nil {
+		return PackRef{}, err
+	}
 	return pk, nil
+}
+
+func decodePackRefSkillExt(m map[uint64]cbor.Value, pk *PackRef) error {
+	var err error
+	if pk.SkillName, err = core.CBORText(m, 101); err != nil {
+		return err
+	}
+	if pk.SkillVersion, err = core.CBORText(m, 103); err != nil {
+		return err
+	}
+	if pk.WasmSHA256, err = core.CBORText(m, 105); err != nil {
+		return err
+	}
+	if pk.CallPriceSats, err = core.CBORUint(m, 107); err != nil {
+		return err
+	}
+	pk.SkillUnsealURL, err = core.CBORText(m, 109)
+	return err
 }
 
 // --- AttestationAd CBOR ---

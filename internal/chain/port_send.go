@@ -63,7 +63,10 @@ func (p *Port) Send(ctx context.Context, args nwallet.SendArgs) (*nwallet.SendRe
 		// Persist BRC-29 derivation nonces BEFORE remote wirewallet CreateAction so a crash or HTTP
 		// timeout after BSV Desktop broadcasts never strands the buyer's remittance derivation keys.
 		journalPath := p.persistClientPendingBRC29(strings.TrimSpace(args.ToIdentityKey), args.Satoshis, args.Description, preB64, sufB64, hex.EncodeToString(*lockScript))
-		res, sErr := p.clientCreateActionWithLabels(ctx, []*transaction.TransactionOutput{{Satoshis: args.Satoshis, LockingScript: lockScript}}, args.Description, append([]string{"brc29"}, args.Labels...), args.OverrideGuard)
+		txOutputs := make([]*transaction.TransactionOutput, 0, 1+len(args.ExtraOutputs))
+		txOutputs = append(txOutputs, &transaction.TransactionOutput{Satoshis: args.Satoshis, LockingScript: lockScript})
+		txOutputs = append(txOutputs, args.ExtraOutputs...)
+		res, sErr := p.clientCreateActionWithLabels(ctx, txOutputs, args.Description, append([]string{"brc29"}, args.Labels...), args.OverrideGuard)
 		if sErr != nil {
 			if journalPath != "" && !nwallet.IsUncertainBroadcastError(sErr) {
 				_ = os.Remove(journalPath)

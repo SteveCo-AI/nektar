@@ -287,8 +287,7 @@ func (s *Service) RunSkill(ctx context.Context, in RunSkillInput) (*sandbox.Exec
 	polCommit := s.policyCommit
 	s.mu.RUnlock()
 
-	eng := sandbox.NewEngine()
-	return eng.Execute(ctx, sandbox.ExecuteRequest{
+	return s.sandboxEngine().Execute(ctx, sandbox.ExecuteRequest{
 		CapsuleHash:  capsuleHash,
 		Manifest:     man,
 		WasmBytes:    wasmBytes,

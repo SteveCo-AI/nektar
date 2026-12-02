@@ -10,6 +10,7 @@ import (
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/guard"
 
+	"github.com/kryptokrates/nektar/internal/tee"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
@@ -96,6 +97,37 @@ func (p *Port) InternalizeBRC29(ctx context.Context, beef []byte, outputIndex ui
 		return 0, errors.New("chain: wallet rejected BRC-29 payment internalization")
 	}
 	return tx.Outputs[outputIndex].Satoshis, nil
+}
+
+// RecoverAndInternalizeSkillRemittanceBEEF recovers an atomic `OP_FALSE OP_RETURN "nkr1"` BRC-42-encrypted
+// SkillRemittance directly from a raw AtomicBEEF transaction and internalizes the BRC-29 output into this
+// seller's wallet (enabling 100% on-chain recovery even if tm_bbox was unreachable during Buyer-TEE execution).
+func (p *Port) RecoverAndInternalizeSkillRemittanceBEEF(ctx context.Context, beefBytes []byte) (*tee.SkillRemittance, uint64, error) {
+	if p == nil || p.wallet == nil {
+		return nil, 0, errors.New("chain: wallet not initialized")
+	}
+	_, tx, _, err := guard.ParseBEEF(beefBytes, guard.DefaultBound)
+	if err != nil || tx == nil {
+		return nil, 0, fmt.Errorf("chain: parse skill remittance BEEF: %w", err)
+	}
+	remit, ok := tee.RecoverRemittanceFromTx(ctx, p.wallet, tx)
+	if !ok || remit == nil {
+		return nil, 0, errors.New("chain: no decryptable nkr1 skill remittance output found in transaction")
+	}
+	sats, err := p.InternalizeBRC29(
+		ctx,
+		beefBytes,
+		remit.OutputIndex,
+		remit.DerivationPrefix,
+		remit.DerivationSuffix,
+		remit.SenderPubHex,
+		"TEE skill payment: "+remit.SkillName,
+		[]string{"skill", "tee-remit", remit.SkillName},
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	return remit, sats, nil
 }
 
 // SyncFull returns the complete SyncReport from Monitor.

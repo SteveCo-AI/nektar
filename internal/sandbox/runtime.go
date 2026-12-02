@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,7 @@ type HostBridge interface {
 // ExecuteRequest configures one Cedar-gated WASM skill invocation inside wazero.
 type ExecuteRequest struct {
 	CapsuleHash  string
+	CommitHash   string
 	Manifest     SkillManifest
 	WasmBytes    []byte
 	Input        []byte
@@ -42,8 +44,15 @@ type ExecuteRequest struct {
 	PolicyText   string
 	PolicyCommit *policy.PolicyCommitment
 	Host         HostBridge
-	ExecutorPub  string
-	SignDigest   func(digest []byte) ([]byte, error)
+	ExecutorPub       string
+	SellerPubHex      string
+	PaymentTxID       string
+	PaidSats          uint64
+	PaymentMined      bool
+	TEEScheme         string
+	TEEMeasurementHex string
+	TEEReportB64      string
+	SignDigest        func(digest []byte) ([]byte, error)
 }
 
 // ExecuteResult holds the skill output, Cedar audit trail, and optional signed nektarx1.* receipt.
@@ -65,20 +74,23 @@ func (deterministicZeroReader) Read(p []byte) (int, error) {
 }
 
 // Engine executes verified Active .nkt WASM skills inside pure-Go wazero sandboxes with
-// hard memory/timeout caps, signed RequestedCaps enforcement, and live Cedar authorization.
+// hard memory/timeout caps, bounded concurrency, RE2 I/O gates, and live Cedar authorization.
 type Engine struct {
 	httpCli   *http.Client
 	compCache wazero.CompilationCache
+	execSem   chan struct{}
 }
 
-// NewEngine constructs a pure-Go wazero sandbox engine.
+// NewEngine constructs a pure-Go wazero sandbox engine with a persistent CompilationCache.
 func NewEngine() *Engine {
+	maxConc := max(4, runtime.GOMAXPROCS(0)*2)
 	return &Engine{
 		httpCli: core.SafeHTTPClient(core.SafeHTTPOpts{
 			Timeout:      5 * time.Second,
 			RequireHTTPS: true,
 		}),
 		compCache: wazero.NewCompilationCache(),
+		execSem:   make(chan struct{}, maxConc),
 	}
 }
 
@@ -103,17 +115,30 @@ func resolveSkillPolicyAndPrincipal(req ExecuteRequest) (string, *policy.PolicyC
 	return polText, pc, principal, nil
 }
 
-// Execute verifies the skill manifest & WASM digest, evaluates Cedar execute_skill authorization,
-// runs the module inside an isolated wazero Runtime, and emits a signed nektarx1.* ExecutionReceipt.
+// Execute verifies the skill manifest & WASM digest, enforces declarative RE2 input limits,
+// evaluates Cedar execute_skill authorization, runs the module inside an isolated wazero Runtime,
+// validates output + PII scrub, and emits a signed nektarx1.* ExecutionReceipt.
 func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
 	start := time.Now()
 	req.Manifest.Normalize()
 	if err := VerifyManifest(req.Manifest, req.WasmBytes); err != nil {
 		return nil, err
 	}
+	if err := ValidateSkillInput(req.Manifest, req.Input); err != nil {
+		return nil, err
+	}
 	polText, pc, principal, err := resolveSkillPolicyAndPrincipal(req)
 	if err != nil {
 		return nil, err
+	}
+
+	if e.execSem != nil {
+		select {
+		case e.execSem <- struct{}{}:
+			defer func() { <-e.execSem }()
+		case <-parentCtx.Done():
+			return nil, parentCtx.Err()
+		}
 	}
 
 	maxMemBytes := int64(req.Manifest.MaxMemoryPages) * 65536
@@ -163,6 +188,9 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateSkillOutput(req.Manifest, outBytes); err != nil {
+		return nil, err
+	}
 
 	elapsed := time.Since(start).Milliseconds()
 	res := &ExecuteResult{
@@ -198,7 +226,8 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 	}
 
 	var stdoutBuf, stderrBuf limitedBuffer
-	stdoutBuf.limit = MaxSkillOutputBytes
+	stdoutBuf.limit = int(req.Manifest.EffectiveMaxOutputBytes())
+	stdoutBuf.overflowErr = ErrOutputTooLarge
 	stderrBuf.limit = 16 << 10
 
 	modCfg := wazero.NewModuleConfig().
@@ -241,6 +270,12 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 			return nil, fmt.Errorf("sandbox: call %s: %w", req.Manifest.Entrypoint, err)
 		}
 	}
+	if stdoutBuf.overflowed {
+		if stdoutBuf.overflowErr != nil {
+			return nil, stdoutBuf.overflowErr
+		}
+		return nil, ErrOutputTooLarge
+	}
 	return append([]byte(nil), stdoutBuf.buf.Bytes()...), nil
 }
 
@@ -253,8 +288,20 @@ func attachExecutionReceipt(res *ExecuteResult, req ExecuteRequest, decisions []
 	for _, dr := range decisions {
 		decHashes = append(decHashes, hex.EncodeToString(policy.DecisionReceiptDigest(dr)))
 	}
+	recVer := 1
+	if req.Manifest.SchemaVersion == SkillSchemaVersionV2 || req.PaymentTxID != "" {
+		recVer = 2
+	}
+	commitHash := strings.ToLower(strings.TrimSpace(req.CommitHash))
+	if commitHash == "" {
+		commitHash = req.Manifest.CommitHash
+	}
+	sellerPub := strings.ToLower(strings.TrimSpace(req.SellerPubHex))
+	if sellerPub == "" && recVer >= 2 {
+		sellerPub = req.Manifest.SellerPubHex
+	}
 	rec := ExecutionReceipt{
-		Version:             1,
+		Version:             recVer,
 		CapsuleHash:         req.CapsuleHash,
 		SkillName:           req.Manifest.Name,
 		WasmSHA256:          req.Manifest.WasmSHA256,
@@ -263,9 +310,20 @@ func attachExecutionReceipt(res *ExecuteResult, req ExecuteRequest, decisions []
 		OutputSHA256:        sha256Hex(outBytes),
 		Tier:                req.Manifest.Tier,
 		CedarDecisionHashes: decHashes,
+		PaymentTxID:         strings.ToLower(strings.TrimSpace(req.PaymentTxID)),
+		PaidSats:            req.PaidSats,
+		PaymentMined:        req.PaymentMined,
+		SellerPubHex:        sellerPub,
 		ElapsedMs:           elapsed,
 		Timestamp:           time.Now().Unix(),
 		ExecutorPubHex:      strings.ToLower(strings.TrimSpace(req.ExecutorPub)),
+	}
+	if recVer >= 2 {
+		rec.SkillVersion = req.Manifest.Version
+		rec.CommitHash = commitHash
+		rec.TEEScheme = strings.TrimSpace(req.TEEScheme)
+		rec.TEEMeasurementHex = strings.ToLower(strings.TrimSpace(req.TEEMeasurementHex))
+		rec.TEEReportB64 = strings.TrimSpace(req.TEEReportB64)
 	}
 	digest, dErr := rec.SignableDigest()
 	if dErr != nil {
@@ -518,12 +576,18 @@ func writeGuestBytes(m api.Module, ptr, capacity uint32, data []byte) int32 {
 }
 
 type limitedBuffer struct {
-	buf   bytes.Buffer
-	limit int
+	buf         bytes.Buffer
+	limit       int
+	overflowed  bool
+	overflowErr error
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
 	if l.buf.Len()+len(p) > l.limit {
+		l.overflowed = true
+		if l.overflowErr != nil {
+			return 0, l.overflowErr
+		}
 		return 0, errors.New("sandbox: output exceeded maximum byte cap")
 	}
 	return l.buf.Write(p)

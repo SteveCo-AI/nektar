@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -11,15 +12,21 @@ import (
 	"strings"
 
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/sandbox"
+	"github.com/kryptokrates/nektar/internal/server"
 )
 
 func cmdSkill(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: nektar skill <pack|list|run> [flags]")
+		return errors.New("usage: nektar skill <publish|call|pack|list|run> [flags]")
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	rest := args[1:]
 	switch sub {
+	case "publish":
+		return cmdSkillPublish(rest)
+	case "call":
+		return cmdSkillCall(rest)
 	case "pack":
 		return cmdSkillPack(rest)
 	case "list":
@@ -27,8 +34,165 @@ func cmdSkill(args []string) error {
 	case "run":
 		return cmdSkillRun(rest)
 	default:
-		return fmt.Errorf("unknown skill subcommand %q (expected pack|list|run)", sub)
+		return fmt.Errorf("unknown skill subcommand %q (expected publish|call|pack|list|run)", sub)
 	}
+}
+
+func cmdSkillPublish(args []string) error {
+	fs := flag.NewFlagSet("skill publish", flag.ContinueOnError)
+	wasmPath := fs.String("wasm", "", "path to compiled Tier-0 .wasm binary")
+	demo := fs.Bool("demo", false, "publish built-in deterministic Tier-0 decision-box demo WASM")
+	name := fs.String("name", "", "skill name (defaults to decision-box with --demo)")
+	version := fs.String("version", "1.0.0", "skill version")
+	desc := fs.String("desc", "", "skill description")
+	shard := fs.String("shard", "skills", "target Memory Repo shard")
+	price := fs.Uint64("price", 10, "Pay-Per-Call price in satoshis")
+	zeroConfMax := fs.Uint64("zero-conf-max", 0, "optional 0-conf ceiling in sats before mined confirmation")
+	textMode := fs.Bool("text", false, "use printable UTF-8 text schema instead of strict JSON object default")
+	inRegex := fs.String("input-regex", "", "optional anchored Go-RE2 input pattern")
+	outRegex := fs.String("output-regex", "", "optional anchored Go-RE2 output pattern")
+	maxIn := fs.Uint("max-input-bytes", 0, "max input bytes (default 65536, max 262144)")
+	maxOut := fs.Uint("max-output-bytes", 0, "max output bytes (default 65536, max 1048576)")
+	allowMeas := fs.String("allow-measurement", "", "comma-separated 96-hex SHA-384 AMD SEV-SNP launch measurements")
+	domains := fs.String("domains", "skills", "comma-separated discovery domains")
+	netFlag := fs.String("network", "", "network override")
+	dataDirFlag := fs.String("data-dir", "", "data directory override")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !*demo && strings.TrimSpace(*wasmPath) == "" {
+		return errors.New("usage: nektar skill publish (--wasm <file.wasm> --name <skill> | --demo) --price <sats> --allow-measurement <96-hex>")
+	}
+	var wasmB64 string
+	var wasmBytes []byte
+	if !*demo {
+		raw, err := os.ReadFile(*wasmPath)
+		if err != nil {
+			return err
+		}
+		wasmBytes = raw
+		wasmB64 = base64.StdEncoding.EncodeToString(raw)
+	}
+	var measList []string
+	if strings.TrimSpace(*allowMeas) != "" {
+		measList = strings.Split(*allowMeas, ",")
+	}
+	var domList []string
+	if strings.TrimSpace(*domains) != "" {
+		domList = strings.Split(*domains, ",")
+	}
+
+	if info, ok := detectDaemon(*dataDirFlag, *netFlag); ok {
+		out, err := callLiveTool(info, "publishSkill", server.PublishSkillToolInput{
+			Shard:                  *shard,
+			Name:                   *name,
+			Version:                *version,
+			Description:            *desc,
+			WasmBase64:             wasmB64,
+			Demo:                   *demo,
+			PriceSats:              *price,
+			ZeroConfMaxSats:        *zeroConfMax,
+			TextMode:               *textMode,
+			InputRegex:             *inRegex,
+			OutputRegex:            *outRegex,
+			MaxInputBytes:          uint32(*maxIn),
+			MaxOutputBytes:         uint32(*maxOut),
+			AllowedMeasurementsHex: measList,
+			Domains:                domList,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(out)
+	}
+
+	rt, err := openRuntime(context.Background(), *netFlag, *dataDirFlag, "")
+	if err != nil {
+		return err
+	}
+	defer rt.closeFn()
+	if *demo {
+		wasmBytes = sandbox.DemoDecisionSkillWasm()
+		if strings.TrimSpace(*name) == "" {
+			*name = sandbox.DemoSkillDefaultName
+		}
+		if strings.TrimSpace(*desc) == "" {
+			*desc = sandbox.DemoSkillDefaultDescription
+		}
+	}
+	ioFmt := ""
+	if *textMode {
+		ioFmt = sandbox.IOFormatUTF8Text
+	}
+	entry, err := rt.mem.PublishTEESkill(context.Background(), memory.PublishTEESkillInput{
+		Shard:                  *shard,
+		Name:                   *name,
+		Version:                *version,
+		Description:            *desc,
+		WasmBytes:              wasmBytes,
+		IOFormat:               ioFmt,
+		MaxInputBytes:          uint32(*maxIn),
+		MaxOutputBytes:         uint32(*maxOut),
+		InputRegex:             *inRegex,
+		OutputRegex:            *outRegex,
+		CallPriceSats:          *price,
+		ZeroConfMaxSats:        *zeroConfMax,
+		AllowedMeasurementsHex: measList,
+		Domains:                domList,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(entry)
+}
+
+func cmdSkillCall(args []string) error {
+	fs := flag.NewFlagSet("skill call", flag.ContinueOnError)
+	sellerURL := fs.String("url", "", "seller or hub catalog base URL")
+	skillName := fs.String("skill", "", "skill name")
+	version := fs.String("version", "", "optional pinned skill version")
+	commitHash := fs.String("commit", "", "optional pinned Git-DAG commitHash")
+	input := fs.String("input", "{}", "JSON object (or UTF-8 text) stdin payload")
+	maxSats := fs.Uint64("max-sats", 100, "maximum satoshis to pay for this call")
+	hubURL := fs.String("hub", "", "optional explicit Overlay Hub URL for tm_bbox remittance")
+	netFlag := fs.String("network", "", "network override")
+	dataDirFlag := fs.String("data-dir", "", "data directory override")
+	// Support positional `nektar skill call <skill-name> [flags]` ergonomics!
+	var posSkill string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		posSkill = args[0]
+		args = args[1:]
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *skillName == "" && posSkill != "" {
+		*skillName = posSkill
+	}
+	if strings.TrimSpace(*skillName) == "" {
+		return errors.New("usage: nektar skill call <skill> [--url https://seller] --input '{...}' [--max-sats 20]")
+	}
+	var hubs []string
+	if strings.TrimSpace(*hubURL) != "" {
+		hubs = []string{strings.TrimSpace(*hubURL)}
+	}
+	info, ok := detectDaemon(*dataDirFlag, *netFlag)
+	if !ok {
+		return errors.New("nektar daemon is not running; start 'nektar up' inside your AMD SEV-SNP enclave first")
+	}
+	out, err := callLiveTool(info, "callSkill", server.CallSkillToolInput{
+		SellerURL:  *sellerURL,
+		Skill:      *skillName,
+		Version:    *version,
+		CommitHash: *commitHash,
+		Input:      *input,
+		MaxSats:    *maxSats,
+		HubHosts:   hubs,
+	})
+	if err != nil {
+		return err
+	}
+	return printJSON(out)
 }
 
 func cmdSkillPack(args []string) error {

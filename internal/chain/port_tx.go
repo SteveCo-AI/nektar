@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/guard"
+	"github.com/lightwebinc/bcommon/purse"
 
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -307,19 +308,31 @@ func (p *Port) broadcastLiveTx(ctx context.Context, tx *transaction.Transaction,
 	return txid, nil
 }
 
-// RelayExternalTx broadcasts an incoming third-party (buyer) transaction to the configured live settler
-// before releasing paid goods under zero-conf policy (does not consume the receiver's SpendGuard budget).
+// RelayExternalTx synchronously broadcasts an incoming third-party (buyer) transaction and any
+// unmined ancestors in topological order to the configured live settler before releasing paid goods
+// under zero-conf policy (does not consume the receiver's SpendGuard budget).
 func (p *Port) RelayExternalTx(ctx context.Context, tx *transaction.Transaction) error {
 	if tx == nil {
 		return errors.New("chain: nil external transaction")
 	}
-	if p.testChain != nil || p.network == "memory" {
+	if p.network == "memory" || (p.testChain != nil && p.broadcaster == nil) {
 		return nil
 	}
 	if p.broadcaster == nil {
-		return errors.New("chain: no live broadcaster configured to broadcast zero-conf buyer payment")
+		return fmt.Errorf("%w: no live broadcaster configured to broadcast zero-conf buyer payment", nwallet.ErrBroadcastUnknown)
 	}
-	return p.broadcaster.Broadcast(ctx, tx)
+	for _, anc := range purse.Unmined(tx) {
+		if anc == nil {
+			continue
+		}
+		if err := p.broadcaster.Broadcast(ctx, anc); err != nil && !nwallet.IsAlreadyKnownBroadcastError(err) {
+			return fmt.Errorf("chain: broadcast unmined payment ancestor %s: %w", anc.TxID().String(), err)
+		}
+	}
+	if err := p.broadcaster.Broadcast(ctx, tx); err != nil && !nwallet.IsAlreadyKnownBroadcastError(err) {
+		return err
+	}
+	return nil
 }
 
 // AnchorOutput helper creates a 1-sat output locked to a NektarAnchor script.

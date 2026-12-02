@@ -37,8 +37,9 @@ func (a *App) buildMux() http.Handler {
 	a.registerRepoRoutes(mux)
 	a.registerWalletRoutes(mux)
 
-	// 5. Market, Policy, Autonomy & Standing Order routes.
+	// 5. Market, Policy, Autonomy, Buyer-TEE Skills & Standing Order routes.
 	a.registerMarketAndAutonomyRoutes(mux)
+	a.registerSkillRoutes(mux)
 
 	// 6. L0 Transparent LLM Memory Proxy, MCP OAuth 2.1, OpenAPI, Bundled Adapters & Prometheus Metrics.
 	a.registerProxyRoutes(mux)

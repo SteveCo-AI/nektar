@@ -300,15 +300,19 @@ func (b *Broker) creditLivePurchasePayment(ctx context.Context, in purchaseCredi
 	if b.mem.Chain().Network() == "memory" {
 		return nil
 	}
-	needRelay := !in.confirmed && (in.isEscrow || !in.isBRC29 || b.mem.Chain().WalletMode() != "embedded")
-	if needRelay {
+	intCtx := ctx
+	if !in.confirmed {
+		// Paper 011 §10 (Payee-Broadcasts-Once): broadcast unconfirmed buyer payment once
+		// synchronously on Seller before releasing goods (catches 0-conf double-spends and
+		// supports NoSend direct HTTP buyers), then suppress duplicate async relay in InternalizeAction.
 		if rErr := b.mem.Chain().RelayExternalTx(ctx, in.tx); rErr != nil {
 			return fmt.Errorf("market: broadcast buyer payment failed: %w", rErr)
 		}
+		intCtx = nwallet.WithAlreadyRelayed(ctx)
 	}
 	if in.isBRC29 {
 		if _, iErr := b.mem.Chain().InternalizeBRC29(
-			ctx, in.beefBytes, in.req.OutputIndex,
+			intCtx, in.beefBytes, in.req.OutputIndex,
 			in.req.DerivationPrefix, in.req.DerivationSuffix, in.req.SenderIdentityKey,
 			"market sale "+in.offerID, []string{"market", "sale"},
 		); iErr != nil {

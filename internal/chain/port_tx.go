@@ -210,6 +210,24 @@ func (p *Port) AbortNoSend(ctx context.Context, txid string) error {
 	return p.engine.AbortNoSendByTxID(ctx, txid)
 }
 
+// CheckAndRecordSpendGuard enforces and records SpendGuard caps before handing a NoSend
+// payee-broadcasts-once transaction to a counterparty (Paper 011 §10).
+func (p *Port) CheckAndRecordSpendGuard(txid string, feeSats, spendSats uint64) error {
+	if p == nil || p.guard == nil {
+		return nil
+	}
+	return p.guard.CheckAndRecord(txid, feeSats, spendSats)
+}
+
+// RefundSpendGuard refunds a SpendGuard reservation when a NoSend counterparty call is
+// deterministically refused before broadcast (HTTP 4xx).
+func (p *Port) RefundSpendGuard(txid string) error {
+	if p == nil || p.guard == nil || txid == "" {
+		return nil
+	}
+	return p.guard.Refund(txid)
+}
+
 // BroadcastStatus queries the configured BSV Broadcaster for immediate network acceptance status.
 func (p *Port) BroadcastStatus(ctx context.Context, txid string) (accepted bool, txStatus string, err error) {
 	if p == nil || txid == "" {
@@ -343,7 +361,10 @@ func (p *Port) RelayExternalTx(ctx context.Context, tx *transaction.Transaction)
 	if tx == nil {
 		return errors.New("chain: nil external transaction")
 	}
-	if p.network == "memory" || (p.testChain != nil && p.broadcaster == nil) {
+	if p.testChain != nil && p.broadcaster == nil {
+		return p.relayExternalTestChainTx(tx)
+	}
+	if p.network == "memory" {
 		return nil
 	}
 	if p.broadcaster == nil {
@@ -366,6 +387,29 @@ func (p *Port) RelayExternalTx(ctx context.Context, tx *transaction.Transaction)
 	}
 	if err := p.broadcaster.Broadcast(ctx, tx); err != nil && !nwallet.IsAlreadyKnownBroadcastError(err) {
 		return err
+	}
+	return nil
+}
+
+func (p *Port) relayExternalTestChainTx(tx *transaction.Transaction) error {
+	p.tcMu.Lock()
+	defer p.tcMu.Unlock()
+	for _, anc := range purse.Unmined(tx) {
+		if anc == nil || p.testChain.Tx(anc.TxID().String()) != nil {
+			continue
+		}
+		if err := p.testChain.Send(anc); err != nil && !nwallet.IsAlreadyKnownBroadcastError(err) {
+			return fmt.Errorf("chain: testchain relay ancestor %s: %w", anc.TxID().String(), err)
+		}
+	}
+	txid := tx.TxID().String()
+	if p.testChain.Tx(txid) == nil {
+		if err := p.testChain.Send(tx); err != nil && !nwallet.IsAlreadyKnownBroadcastError(err) {
+			return err
+		}
+	}
+	if mp, _, ok := p.testChain.Proof(txid); ok && mp != nil {
+		tx.MerklePath = mp
 	}
 	return nil
 }

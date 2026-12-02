@@ -67,6 +67,48 @@ func RotatedAnchorState(prev AnchorState, newOwnerPKH []byte) (AnchorState, erro
 	return next, nil
 }
 
+// BuildCompactAnchorUnlock constructs the ~107-byte P2PKH unlocking script (<sig> <pub>)
+// spending a compact LightBSV `nk\x01` state-token anchor UTXO (Paper 009 / Paper 016).
+func BuildCompactAnchorUnlock(
+	ctx context.Context,
+	tx *transaction.Transaction,
+	inputIdx int,
+	prevOut *transaction.TransactionOutput,
+	signer CovenantSighashSigner,
+) (*script.Script, error) {
+	if prevOut == nil || prevOut.LockingScript == nil {
+		return nil, errors.New("contracts: compact anchor unlock requires prevOut locking script")
+	}
+	if signer == nil {
+		return nil, errors.New("contracts: compact anchor unlock requires signer")
+	}
+	prevScript := []byte(*prevOut.LockingScript)
+	prevState, err := DecodeCompactAnchor(prevScript)
+	if err != nil {
+		return nil, err
+	}
+	preimage, err := ComputeOpPushTxPreimage(tx, inputIdx, prevScript, prevOut.Satoshis, -1, sighash.AllForkID)
+	if err != nil {
+		return nil, err
+	}
+	sigHash := core.DSHA256(preimage)
+	sigWithFlag, pubCompressed, err := signer(ctx, prevState.OwnerPKH, sigHash)
+	if err != nil {
+		return nil, fmt.Errorf("contracts: sign compact anchor unlock: %w", err)
+	}
+	if len(pubCompressed) != 33 || !bytes.Equal(core.Hash160(pubCompressed), prevState.OwnerPKH) {
+		return nil, errors.New("contracts: compact anchor signer pubkey does not match prevState.OwnerPKH")
+	}
+	unlock := &script.Script{}
+	if err := unlock.AppendPushData(sigWithFlag); err != nil {
+		return nil, err
+	}
+	if err := unlock.AppendPushData(pubCompressed); err != nil {
+		return nil, err
+	}
+	return unlock, nil
+}
+
 // BuildAnchorAppendUnlock constructs the OP_PUSH_TX + ECDSA unlocking script for NektarAnchor.Append()
 // on tx.Inputs[inputIdx], spending prevOut (whose LockingScript must be a spendable NektarAnchor).
 // changePKH must be 20 bytes (zeroed when changeAmount == 0).
@@ -301,7 +343,13 @@ func ExtractAnchorAuthorship(spendTx *transaction.Transaction, inputIdx int, pre
 		return nil, err
 	}
 	pushes, err := ExtractUnlockPushes([]byte(*spendTx.Inputs[inputIdx].UnlockingScript))
-	if err != nil || len(pushes) < 6 {
+	if err != nil {
+		return nil, errors.New("contracts: invalid NektarAnchor unlocking script pushes")
+	}
+	if IsCompactAnchorScript(prevScript) {
+		return extractCompactAnchorAuthorship(spendTx, inputIdx, prevOut, prevState, nextState, pushes)
+	}
+	if len(pushes) < 6 {
 		return nil, errors.New("contracts: invalid NektarAnchor unlocking script pushes")
 	}
 	sigWithFlag := pushes[1]
@@ -345,6 +393,52 @@ func ExtractAnchorAuthorship(spendTx *transaction.Transaction, inputIdx int, pre
 		N:            nextState.N,
 		OwnerPubHex:  pubHex,
 		SigDERHex:    derHex,
+		SigHashFlag:  byte(flag),
+		PreimageHex:  hex.EncodeToString(preimage),
+		RHex:         hex.EncodeToString(nextState.R),
+		RpHex:        hex.EncodeToString(nextState.Rp),
+		StateHashHex: hex.EncodeToString(nextState.StateHash),
+	}
+	if err := VerifyAnchorAuthorship(*auth); err != nil {
+		return nil, err
+	}
+	return auth, nil
+}
+
+func extractCompactAnchorAuthorship(
+	spendTx *transaction.Transaction,
+	inputIdx int,
+	prevOut *transaction.TransactionOutput,
+	prevState, nextState *AnchorState,
+	pushes [][]byte,
+) (*AnchorAuthorship, error) {
+	if len(pushes) != 2 {
+		return nil, errors.New("contracts: invalid compact nk01 anchor unlocking script pushes")
+	}
+	prevScript := []byte(*prevOut.LockingScript)
+	sigWithFlag, pubCompressed := pushes[0], pushes[1]
+	if len(sigWithFlag) < 9 || len(pubCompressed) != 33 {
+		return nil, errors.New("contracts: malformed sig or pubkey push in compact nk01 anchor unlock")
+	}
+	if !bytes.Equal(core.Hash160(pubCompressed), prevState.OwnerPKH) {
+		return nil, errors.New("contracts: anchor authorship pubkey does not match prevState.OwnerPKH")
+	}
+	methodName := "append"
+	if nextState.N == prevState.N {
+		methodName = "rotate"
+	}
+	flag := sighash.Flag(sigWithFlag[len(sigWithFlag)-1])
+	preimage, err := ComputeOpPushTxPreimage(spendTx, inputIdx, prevScript, prevOut.Satoshis, -1, flag)
+	if err != nil {
+		return nil, err
+	}
+	auth := &AnchorAuthorship{
+		SpendTxID:    spendTx.TxID().String(),
+		Method:       methodName,
+		Shard:        nextState.Shard,
+		N:            nextState.N,
+		OwnerPubHex:  hex.EncodeToString(pubCompressed),
+		SigDERHex:    hex.EncodeToString(sigWithFlag[:len(sigWithFlag)-1]),
 		SigHashFlag:  byte(flag),
 		PreimageHex:  hex.EncodeToString(preimage),
 		RHex:         hex.EncodeToString(nextState.R),

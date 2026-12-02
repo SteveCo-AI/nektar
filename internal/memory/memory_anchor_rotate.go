@@ -82,21 +82,34 @@ func (s *Service) RotateShardOwner(ctx context.Context, shard string, newOwnerPu
 	if err != nil {
 		return nil, err
 	}
-	rotLock, err := contracts.EncodeAnchorLockingScript(rotSt)
+	isCompact := contracts.IsCompactAnchorScript(*prevTx.Outputs[0].LockingScript)
+	var rotLock *script.Script
+	if isCompact {
+		rotLock, err = contracts.EncodeCompactAnchorLockingScript(rotSt)
+	} else {
+		rotLock, err = contracts.EncodeAnchorLockingScript(rotSt)
+	}
 	if err != nil {
 		return nil, err
 	}
 
+	unlockLen := uint32(5200)
+	if isCompact {
+		unlockLen = 108
+	}
 	cRes, err := s.port.BuildCovenantSpendTx(ctx, chain.CovenantSpendRequest{
 		InputTx:               prevTx,
 		InputBEEF:             last.Beef,
 		InputVout:             0,
 		Outputs:               []*transaction.TransactionOutput{chain.AnchorOutput(rotLock)},
-		UnlockingScriptLength: 5200,
+		UnlockingScriptLength: unlockLen,
 		FuelFromWallet:        true,
 		Description:           fmt.Sprintf("nektar anchor rotate %s#%d", shard, last.N),
 		Labels:                []string{"anchor", "rotate"},
 		BuildUnlock: func(spendTx *transaction.Transaction, changePKH []byte, changeSats uint64) (*script.Script, error) {
+			if isCompact {
+				return contracts.BuildCompactAnchorUnlock(ctx, spendTx, 0, prevTx.Outputs[0], s.port.SignCovenantSighash)
+			}
 			return contracts.BuildAnchorRotateUnlock(
 				ctx, spendTx, 0, prevTx.Outputs[0], newOwnerPKH,
 				changePKH, changeSats, s.port.SignCovenantSighash,

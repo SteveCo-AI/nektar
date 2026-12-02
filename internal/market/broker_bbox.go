@@ -303,7 +303,7 @@ func (b *Broker) ensureBboxPostage() *bstack.CarrierPostage {
 		Params:         boxrec.Params(),
 		Topic:          topic,
 		Width:          bboxFundingTreeWidth,
-		Ahead:          bboxFundingTreeWidth / 4,
+		Ahead:          1,
 		Fund:           b.fundBboxCarrierTree,
 		VerifyRoot: func(ctx context.Context, root *chainhash.Hash, height uint32) bool {
 			if b.mem == nil || b.mem.Chain() == nil || b.mem.Chain().Tracker() == nil {
@@ -447,6 +447,9 @@ func (b *Broker) DeliverPurchaseAsync(ctx context.Context, chosen bstack.OfferAd
 		}
 		directErr = err
 		if pResp != nil && !pResp.OK && pResp.Error != "" && chosen.BboxOffice == "" {
+			if directErr != nil {
+				return pResp, directErr
+			}
 			return pResp, errors.New(pResp.Error)
 		}
 	}
@@ -488,6 +491,13 @@ func (b *Broker) deliverPurchaseViaBbox(ctx context.Context, chosen bstack.Offer
 	}
 	return nil, fmt.Errorf("failed to deliver purchase via native tm_bbox carrier: %w", bboxErr)
 }
+
+type directPurchaseStatusError struct {
+	statusCode int
+	msg        string
+}
+
+func (e directPurchaseStatusError) Error() string { return e.msg }
 
 func (b *Broker) sendDirectPurchase(ctx context.Context, sellerURL string, req PurchaseRequest) (*PurchaseResponse, error) {
 	target := strings.TrimRight(sellerURL, "/") + "/v1/market/purchase"
@@ -541,7 +551,7 @@ func (b *Broker) sendDirectPurchase(ctx context.Context, sellerURL string, req P
 		if out.Error == "" {
 			out.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
-		return &out, errors.New(out.Error)
+		return &out, directPurchaseStatusError{statusCode: resp.StatusCode, msg: out.Error}
 	}
 	return &out, nil
 }

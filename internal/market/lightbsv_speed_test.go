@@ -16,6 +16,9 @@ func TestBrokerRecentSellActivityWindow(t *testing.T) {
 	if !b.isRecentSellActivity(time.Now()) {
 		t.Fatal("expected recent sell activity immediately after TouchSellActivity")
 	}
+	if age, ok := b.sellActivityAge(time.Now()); !ok || age >= activeSellHotWindow {
+		t.Fatalf("expected immediate sell activity age < %v, got ok=%v age=%v", activeSellHotWindow, ok, age)
+	}
 	if b.isRecentSellActivity(time.Now().Add(activeSellBurstWindow + time.Second)) {
 		t.Fatal("expected recent sell activity to expire after burst window")
 	}

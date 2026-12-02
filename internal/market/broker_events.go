@@ -37,17 +37,32 @@ func (b *Broker) TouchSellActivity() {
 	if b == nil {
 		return
 	}
-	b.lastSellActivityUnix.Store(time.Now().Unix())
+	b.lastSellActivityUnix.Store(time.Now().UnixMilli())
 }
 
-const activeSellBurstWindow = 60 * time.Second
+const (
+	activeSellHotWindow   = 10 * time.Second
+	activeSellBurstWindow = 60 * time.Second
+)
+
+func (b *Broker) sellActivityAge(now time.Time) (time.Duration, bool) {
+	if b == nil {
+		return 0, false
+	}
+	tsMs := b.lastSellActivityUnix.Load()
+	if tsMs <= 0 {
+		return 0, false
+	}
+	age := now.Sub(time.UnixMilli(tsMs))
+	if age < 0 {
+		age = 0
+	}
+	return age, true
+}
 
 func (b *Broker) isRecentSellActivity(now time.Time) bool {
-	if b == nil {
-		return false
-	}
-	ts := b.lastSellActivityUnix.Load()
-	return ts > 0 && now.Sub(time.Unix(ts, 0)) < activeSellBurstWindow
+	age, ok := b.sellActivityAge(now)
+	return ok && age < activeSellBurstWindow
 }
 
 // WakeLookup triggers an immediate non-blocking adaptive POST /lookup sweep across active overlay hosts.
@@ -382,8 +397,13 @@ func (b *Broker) nextLookupInterval(lastOK bool) time.Duration {
 		return 500 * time.Millisecond
 	}
 	if len(b.activeListingDomains()) > 0 {
-		if b.isRecentSellActivity(time.Now()) {
-			return 500 * time.Millisecond
+		if age, ok := b.sellActivityAge(time.Now()); ok {
+			if age < activeSellHotWindow {
+				return 150 * time.Millisecond
+			}
+			if age < activeSellBurstWindow {
+				return 500 * time.Millisecond
+			}
 		}
 		return 4 * time.Second
 	}

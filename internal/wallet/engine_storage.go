@@ -670,11 +670,26 @@ func (e *Engine) MarkNoSendSubmitted(ctx context.Context, txid string) error {
 		}
 		_ = e.cfg.SpendGuardCheck(uint64(max(feeSats, 0)), uint64(max(extSpend, 0)))
 	}
+	newStatus := StatusUnproven
+	var mp *transaction.MerklePath
+	var height uint32
+	if e.cfg.ProofLookup != nil {
+		if gotMP, gotH, ok, pErr := e.cfg.ProofLookup(ctx, txid); pErr == nil && ok && gotMP != nil {
+			mp = gotMP
+			height = gotH
+			if height == 0 {
+				height = gotMP.BlockHeight
+			}
+			newStatus = StatusCompleted
+		}
+	}
 	if err := e.promoteTxStatusAtomic(ctx, promoteTxRequest{
 		dbTxRowID: rowID,
 		txid:      txid,
-		newStatus: StatusUnproven,
+		newStatus: newStatus,
 		txObj:     txObj,
+		mp:        mp,
+		height:    height,
 	}); err != nil {
 		return err
 	}

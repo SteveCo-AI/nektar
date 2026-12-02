@@ -169,3 +169,48 @@ func (t *WitnessedTracker) persistDeepHeadersIfNeeded(stored []cachedHeader) {
 		}
 	}()
 }
+
+// SeedFromTracker copies PoW-verified 80-byte headers (and fresh tip metadata) from src into t,
+// independently re-verifying local PoW on every copied record before inserting into t's cache.
+func (t *WitnessedTracker) SeedFromTracker(src *WitnessedTracker) int {
+	if t == nil || src == nil || t == src {
+		return 0
+	}
+	src.mu.RLock()
+	snap := make([]cachedHeader, 0, len(src.cache))
+	for _, e := range src.cache {
+		snap = append(snap, e)
+	}
+	srcTip := src.cachedTip
+	srcTipAt := src.cachedTipAt
+	src.mu.RUnlock()
+	if len(snap) == 0 {
+		return 0
+	}
+	verified := make([]cachedHeader, 0, len(snap))
+	for _, e := range snap {
+		hdr := e.hdr
+		verRaw, work, pErr := verifyHeaderLocalPoW(&hdr, hdr.Height, t.minDifficulty)
+		if pErr != nil {
+			continue
+		}
+		verified = append(verified, cachedHeader{
+			hdr:       hdr,
+			raw:       verRaw,
+			work:      work,
+			fetchedAt: e.fetchedAt,
+		})
+	}
+	if len(verified) > 0 {
+		t.putCachedHeaders(verified)
+	}
+	if srcTip > 0 && time.Since(srcTipAt) < t.tipCacheTTL {
+		t.mu.Lock()
+		if srcTip > t.cachedTip {
+			t.cachedTip = srcTip
+			t.cachedTipAt = srcTipAt
+		}
+		t.mu.Unlock()
+	}
+	return len(verified)
+}

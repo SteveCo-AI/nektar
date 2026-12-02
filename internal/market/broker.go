@@ -429,15 +429,25 @@ func (b *Broker) Start(ctx context.Context) {
 	b.stopCancel = cancel
 	b.startMu.Unlock()
 
-	elected := b.electedPlaneTopics()
 	b.ensureHostLoops(runCtx)
-	b.syncLocalEngineAskers(runCtx, elected)
 	if b.subSup != nil {
 		if err := b.subSup.Start(runCtx); err != nil {
 			log.Printf("market: start subscription supervisor: %v", err)
 		}
 	}
-	b.startFabricSubscriber(runCtx, elected)
+	if b.cfg.Hub != nil {
+		elected := b.electedPlaneTopics()
+		b.syncLocalEngineAskers(runCtx, elected)
+		b.wg.Go(func() {
+			b.startFabricSubscriber(runCtx, elected)
+		})
+	} else {
+		// Never block Broker.Start on HTTP /manifest.json or DiscoverFabricAddrs network timeouts.
+		b.wg.Go(func() {
+			elected := b.electedPlaneTopics()
+			b.startFabricSubscriber(runCtx, elected)
+		})
+	}
 	for range bboxWorkerPoolSize {
 		b.wg.Go(func() {
 			b.runBboxWorker(runCtx)

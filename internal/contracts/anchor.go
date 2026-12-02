@@ -80,14 +80,29 @@ func loadPatchedAnchorCode() ([]byte, error) {
 	return code, nil
 }
 
-// IsSpendableNektarAnchorScript reports whether scriptBytes carries the codeSepIndex-patched
-// NektarAnchor v4 code prefix that can be spent on-chain via Append() / Rotate().
-func IsSpendableNektarAnchorScript(scriptBytes []byte) bool {
+// CompactAnchorTag marks Nektar's compact LightBSV PushDrop state-token anchor (`nk\x01`):
+// `<0x03 "nk\x01"> <statePayload> OP_2DROP OP_DUP OP_HASH160 <ownerPKH20> OP_EQUALVERIFY OP_CHECKSIG`
+// (~222 bytes vs 2,612 bytes for full Rúnar OP_PUSH_TX NektarAnchor — ~7x cheaper genesis, ~14x cheaper append).
+var CompactAnchorTag = []byte{'n', 'k', 0x01}
+
+func isRunarNektarAnchorScript(scriptBytes []byte) bool {
 	patched, err := loadPatchedAnchorCode()
 	if err != nil || len(patched) == 0 {
 		return false
 	}
 	return len(scriptBytes) > len(patched) && core.EqualBytes(scriptBytes[:len(patched)], patched) && scriptBytes[len(patched)] == 0x6a
+}
+
+// IsCompactAnchorScript reports whether scriptBytes is a canonical compact LightBSV `nk\x01` PushDrop anchor.
+func IsCompactAnchorScript(scriptBytes []byte) bool {
+	_, err := DecodeCompactAnchor(scriptBytes)
+	return err == nil
+}
+
+// IsSpendableNektarAnchorScript reports whether scriptBytes carries either a compact LightBSV
+// `nk\x01` state-token anchor or a codeSepIndex-patched Rúnar NektarAnchor v4 covenant script.
+func IsSpendableNektarAnchorScript(scriptBytes []byte) bool {
+	return IsCompactAnchorScript(scriptBytes) || isRunarNektarAnchorScript(scriptBytes)
 }
 
 // LoadArtifact reads and caches an embedded Rúnar JSON artifact by contract name (e.g. "NektarAnchor").
@@ -150,13 +165,7 @@ type AnchorState struct {
 	Metanet   bool   `json:"metanet"`
 }
 
-// EncodeAnchorLockingScript builds the L1-spendable NektarAnchor locking script:
-// <patched NektarAnchor code> OP_RETURN [0x04 "META"] <genesisOwner33> <n_le8> <size_le8> <R32> <Rp32> <StateHash32> <MmrRoot32> <len(tag)><tag> <len(pkh)><pkh>
-func EncodeAnchorLockingScript(st AnchorState) (*script.Script, error) {
-	codeBytes, err := loadPatchedAnchorCode()
-	if err != nil {
-		return nil, err
-	}
+func encodeAnchorStatePayload(st AnchorState) ([]byte, error) {
 	ownerPubBytes, err := hex.DecodeString(st.OwnerPub)
 	if err != nil || len(ownerPubBytes) != 33 {
 		return nil, errors.New("contracts: ownerPub must be 33-byte compressed hex")
@@ -188,26 +197,10 @@ func EncodeAnchorLockingScript(st AnchorState) (*script.Script, error) {
 	state = append(state, tag...)
 	state = append(state, byte(len(st.OwnerPKH)))
 	state = append(state, st.OwnerPKH...)
-
-	full := make([]byte, 0, len(codeBytes)+1+len(state))
-	full = append(full, codeBytes...)
-	full = append(full, 0x6a) // OP_RETURN state separator
-	full = append(full, state...)
-	s := script.Script(full)
-	return &s, nil
+	return state, nil
 }
 
-// DecodeNektarAnchor decodes and validates a canonical L1-spendable META NektarAnchor locking script.
-func DecodeNektarAnchor(scriptBytes []byte) (*AnchorState, error) {
-	codePatched, err := loadPatchedAnchorCode()
-	if err != nil {
-		return nil, err
-	}
-	if len(scriptBytes) <= len(codePatched) || !core.EqualBytes(scriptBytes[:len(codePatched)], codePatched) || scriptBytes[len(codePatched)] != 0x6a {
-		return nil, errors.New("contracts: locking script is not a spendable META NektarAnchor covenant")
-	}
-	suffix := scriptBytes[len(codePatched)+1:]
-
+func decodeAnchorStatePayload(suffix []byte) (*AnchorState, error) {
 	if len(suffix) < 5 || suffix[0] != 0x04 || !core.EqualBytes(suffix[1:5], core.MetaFlag) {
 		return nil, errors.New("contracts: NektarAnchor requires canonical META flag prefix")
 	}
@@ -240,7 +233,6 @@ func DecodeNektarAnchor(scriptBytes []byte) (*AnchorState, error) {
 	if !core.EqualBytes(tag, core.TagRPrime) {
 		return nil, errors.New("contracts: unexpected anchor domain tag (TagRPrime required)")
 	}
-
 	return &AnchorState{
 		Shard:     core.ShardIDFromPubkey(ownerPub),
 		OwnerPub:  hex.EncodeToString(ownerPub),
@@ -254,6 +246,103 @@ func DecodeNektarAnchor(scriptBytes []byte) (*AnchorState, error) {
 		Tag:       tag,
 		Metanet:   true,
 	}, nil
+}
+
+// EncodeCompactAnchorLockingScript builds Nektar's compact LightBSV `nk\x01` PushDrop state-token
+// locking script (~222 bytes, ~42 sat genesis fee @ 100 sat/kB, Paper 009 & Paper 016):
+// `<0x03 "nk\x01"> <statePayload> OP_2DROP OP_DUP OP_HASH160 <ownerPKH20> OP_EQUALVERIFY OP_CHECKSIG`.
+func EncodeCompactAnchorLockingScript(st AnchorState) (*script.Script, error) {
+	state, err := encodeAnchorStatePayload(st)
+	if err != nil {
+		return nil, err
+	}
+	s := &script.Script{}
+	if err := s.AppendPushData(CompactAnchorTag); err != nil {
+		return nil, err
+	}
+	if err := s.AppendPushData(state); err != nil {
+		return nil, err
+	}
+	if err := s.AppendOpcodes(script.Op2DROP, script.OpDUP, script.OpHASH160); err != nil {
+		return nil, err
+	}
+	if err := s.AppendPushData(st.OwnerPKH); err != nil {
+		return nil, err
+	}
+	if err := s.AppendOpcodes(script.OpEQUALVERIFY, script.OpCHECKSIG); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// DecodeCompactAnchor decodes and validates a canonical compact LightBSV `nk\x01` PushDrop anchor script.
+func DecodeCompactAnchor(scriptBytes []byte) (*AnchorState, error) {
+	// Expected exact structure:
+	// 0x03 "nk\x01" | pushdata(state) | OP_2DROP(0x6d) OP_DUP(0x76) OP_HASH160(0xa9) 0x14 <pkh20> OP_EQUALVERIFY(0x88) OP_CHECKSIG(0xac)
+	const p2pkhTailLen = 26 // 1 (OP_2DROP) + 25 (P2PKH)
+	if len(scriptBytes) < 4+184+p2pkhTailLen {
+		return nil, errors.New("contracts: script too short for compact nk01 anchor")
+	}
+	if scriptBytes[0] != 0x03 || !core.EqualBytes(scriptBytes[1:4], CompactAnchorTag) {
+		return nil, errors.New("contracts: missing compact nk01 anchor tag")
+	}
+	sc := script.Script(scriptBytes)
+	ops, err := sc.ParseOps()
+	if err != nil || len(ops) != 8 {
+		return nil, errors.New("contracts: invalid compact nk01 anchor opcode layout")
+	}
+	if !core.EqualBytes(ops[0].Data, CompactAnchorTag) ||
+		ops[2].Op != script.Op2DROP ||
+		ops[3].Op != script.OpDUP ||
+		ops[4].Op != script.OpHASH160 ||
+		len(ops[5].Data) != 20 ||
+		ops[6].Op != script.OpEQUALVERIFY ||
+		ops[7].Op != script.OpCHECKSIG {
+		return nil, errors.New("contracts: non-canonical compact nk01 PushDrop+P2PKH script")
+	}
+	st, err := decodeAnchorStatePayload(ops[1].Data)
+	if err != nil {
+		return nil, err
+	}
+	if !core.EqualBytes(ops[5].Data, st.OwnerPKH) {
+		return nil, errors.New("contracts: compact nk01 P2PKH lock does not match state ownerPkh")
+	}
+	return st, nil
+}
+
+// EncodeAnchorLockingScript builds the L1-spendable Rúnar OP_PUSH_TX NektarAnchor locking script:
+// <patched NektarAnchor code> OP_RETURN [0x04 "META"] <genesisOwner33> <n_le8> <size_le8> <R32> <Rp32> <StateHash32> <MmrRoot32> <len(tag)><tag> <len(pkh)><pkh>
+func EncodeAnchorLockingScript(st AnchorState) (*script.Script, error) {
+	codeBytes, err := loadPatchedAnchorCode()
+	if err != nil {
+		return nil, err
+	}
+	state, err := encodeAnchorStatePayload(st)
+	if err != nil {
+		return nil, err
+	}
+	full := make([]byte, 0, len(codeBytes)+1+len(state))
+	full = append(full, codeBytes...)
+	full = append(full, 0x6a) // OP_RETURN state separator
+	full = append(full, state...)
+	s := script.Script(full)
+	return &s, nil
+}
+
+// DecodeNektarAnchor decodes and validates either a compact LightBSV `nk\x01` PushDrop state-token
+// anchor or a canonical L1-spendable META Rúnar NektarAnchor locking script.
+func DecodeNektarAnchor(scriptBytes []byte) (*AnchorState, error) {
+	if len(scriptBytes) >= 4 && scriptBytes[0] == 0x03 && core.EqualBytes(scriptBytes[1:4], CompactAnchorTag) {
+		return DecodeCompactAnchor(scriptBytes)
+	}
+	codePatched, err := loadPatchedAnchorCode()
+	if err != nil {
+		return nil, err
+	}
+	if len(scriptBytes) <= len(codePatched) || !core.EqualBytes(scriptBytes[:len(codePatched)], codePatched) || scriptBytes[len(codePatched)] != 0x6a {
+		return nil, errors.New("contracts: locking script is not a spendable META NektarAnchor covenant")
+	}
+	return decodeAnchorStatePayload(scriptBytes[len(codePatched)+1:])
 }
 
 // AnchorLink summarizes one anchor UTXO in a repo's consensus-linearized singleton chain.

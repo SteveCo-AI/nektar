@@ -219,9 +219,10 @@ func (e *Engine) reserveMemoryUTXOsWithWait(
 	preferredBaskets []string,
 ) ([]reservedUTXO, uint64, error) {
 	wait := 4 * time.Millisecond
-	for attempt := range 8 {
+	const maxAttempts = 24
+	for attempt := range maxAttempts {
 		ins, sum, err := e.reserveMemoryUTXOs(ctx, targetSats, preferredBaskets)
-		if err == nil || !errors.Is(err, ErrInsufficient) || attempt == 7 {
+		if err == nil || !errors.Is(err, ErrInsufficient) || attempt == maxAttempts-1 {
 			return ins, sum, err
 		}
 		if e.reservedSpendingPoolSats(ctx) == 0 {
@@ -234,7 +235,7 @@ func (e *Engine) reserveMemoryUTXOsWithWait(
 			return nil, 0, ctx.Err()
 		case <-timer.C:
 		}
-		if wait < 64*time.Millisecond {
+		if wait < 80*time.Millisecond {
 			wait *= 2
 		}
 	}

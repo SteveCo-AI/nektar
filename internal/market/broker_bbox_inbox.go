@@ -662,19 +662,8 @@ func (b *Broker) handleBboxRevealKey(ctx context.Context, senderPub, dealID stri
 	if expSeller == "" || !strings.EqualFold(senderPub, expSeller) {
 		return nil // reject spoofed reveal_key from unknown or non-seller pubkey
 	}
-	if rc != nil && wantID != "" && pResp.OK {
-		dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, kErr := rc.DeliverBuyerKey(dCtx, wantID, ClaimSignal{
-			ClaimTxID:      pResp.ClaimTxID,
-			ClaimTxBEEFHex: pResp.ClaimTxBEEFHex,
-			ContentKeyHex:  pResp.ContentKeyHex,
-			CiphertextHex:  pResp.CiphertextHex,
-			ChirpURL:       pResp.ChirpURL,
-			ProofBundle:    pResp.ProofBundle,
-			DealReceipt:    pResp.DealReceipt,
-		})
-		cancel()
-		if kErr != nil {
+	if wantID != "" && pResp.OK {
+		if kErr := b.deliverBboxBuyerKey(ctx, rc, wantID, pResp); kErr != nil {
 			return kErr
 		}
 		b.mu.Lock()
@@ -690,4 +679,31 @@ func (b *Broker) handleBboxRevealKey(ctx context.Context, senderPub, dealID stri
 		}
 	}
 	return nil
+}
+
+func (b *Broker) deliverBboxBuyerKey(ctx context.Context, rc *WorkflowClient, wantID string, pResp PurchaseResponse) error {
+	sig := ClaimSignal{
+		ClaimTxID:      pResp.ClaimTxID,
+		ClaimTxBEEFHex: pResp.ClaimTxBEEFHex,
+		ContentKeyHex:  pResp.ContentKeyHex,
+		CiphertextHex:  pResp.CiphertextHex,
+		ChirpURL:       pResp.ChirpURL,
+		ProofBundle:    pResp.ProofBundle,
+		DealReceipt:    pResp.DealReceipt,
+	}
+	dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if rc != nil {
+		_, err := rc.DeliverBuyerKey(dCtx, wantID, sig)
+		return err
+	}
+	if b.engine == nil || b.mem == nil || b.mem.DB() == nil {
+		return nil
+	}
+	rec, gErr := b.mem.DB().GetDeal(wantID) //nolint:contextcheck // external non-ctx dependency
+	if gErr != nil || rec.Status == "settled" || rec.PaymentTxID == "" {
+		return nil
+	}
+	_, err := b.engine.recoverLateBuyerClaim(dCtx, rec, sig)
+	return err
 }

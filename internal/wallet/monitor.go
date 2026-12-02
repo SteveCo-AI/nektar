@@ -54,12 +54,18 @@ func (m *Monitor) currentTipForProofGate(ctx context.Context) (uint32, bool) {
 		return 0, false
 	}
 	m.mu.Lock()
-	if m.lastObservedTip > 0 && tip < m.lastObservedTip {
+	reorged := m.lastObservedTip > 0 && tip < m.lastObservedTip
+	if reorged {
 		// Reorg/tip regression: invalidate cached unmined checks.
 		clear(m.lastProofTip)
 	}
 	m.lastObservedTip = tip
 	m.mu.Unlock()
+	if reorged && m.engine.sqlDB != nil {
+		if _, err := m.engine.sqlDB.ExecContext(ctx, `UPDATE wallet_txs SET last_checked_tip = 0 WHERE status = 'unproven'`); err != nil {
+			m.engine.logf("wallet monitor: reset last_checked_tip on reorg: %v", err)
+		}
+	}
 	return tip, true
 }
 
@@ -207,7 +213,8 @@ func (m *Monitor) SyncAll(ctx context.Context) (SyncReport, error) {
 		firstErr = err
 	}
 
-	if absorbed, aErr := m.engine.AbsorbFundingBasket(ctx); aErr == nil && absorbed > 0 {
+	if added > 0 {
+		// spendablePool spends directly from BasketFunding ("nektar fund"); no self-transfer needed.
 		m.engine.fuel.Wake()
 	}
 
@@ -314,8 +321,9 @@ func (m *Monitor) SendWaiting(ctx context.Context) (int, error) {
 }
 
 type unprovRow struct {
-	id   int64
-	txid string
+	id             int64
+	txid           string
+	lastCheckedTip uint32
 }
 
 type proofLookupResult struct {
@@ -348,14 +356,20 @@ func (m *Monitor) CheckForProofs(ctx context.Context) (int, error) {
 
 	proved := 0
 	var firstErr error
+	var unminedIDs []int64
 	for _, res := range results {
-		didProve, applyErr := m.applyProofLookupResult(ctx, res, tip, useTipGate)
+		didProve, stillUnmined, applyErr := m.applyProofLookupResult(ctx, res, tip, useTipGate)
 		if applyErr != nil && firstErr == nil {
 			firstErr = applyErr
 		}
 		if didProve {
 			proved++
+		} else if stillUnmined && useTipGate {
+			unminedIDs = append(unminedIDs, res.row.id)
 		}
+	}
+	if len(unminedIDs) > 0 {
+		m.persistCheckedTipBatch(ctx, unminedIDs, tip)
 	}
 	if proved > 0 {
 		m.engine.fuel.Wake()
@@ -363,9 +377,34 @@ func (m *Monitor) CheckForProofs(ctx context.Context) (int, error) {
 	return proved, firstErr
 }
 
+func (m *Monitor) persistCheckedTipBatch(ctx context.Context, rowIDs []int64, tip uint32) {
+	if m.engine == nil || m.engine.sqlDB == nil || tip == 0 || len(rowIDs) == 0 {
+		return
+	}
+	dbTx, err := m.engine.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = dbTx.Rollback() }()
+	stmt, err := dbTx.PrepareContext(ctx, `UPDATE wallet_txs SET last_checked_tip = ? WHERE id = ? AND status = 'unproven' AND last_checked_tip < ?`)
+	if err != nil {
+		return
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, id := range rowIDs {
+		if _, err := stmt.ExecContext(ctx, tip, id, tip); err != nil {
+			m.engine.logf("wallet monitor: persist last_checked_tip row=%d: %v", id, err)
+			return
+		}
+	}
+	if err := dbTx.Commit(); err != nil {
+		m.engine.logf("wallet monitor: commit last_checked_tip batch: %v", err)
+	}
+}
+
 func (m *Monitor) loadUnprovenCandidates(ctx context.Context) ([]unprovRow, error) {
 	rows, err := m.engine.readDB.QueryContext(ctx,
-		`SELECT id, txid FROM wallet_txs WHERE status = 'unproven' AND txid != '' ORDER BY id ASC LIMIT 250`,
+		`SELECT id, txid, last_checked_tip FROM wallet_txs WHERE status = 'unproven' AND txid != '' ORDER BY id ASC LIMIT 250`,
 	)
 	if err != nil {
 		return nil, err
@@ -374,7 +413,7 @@ func (m *Monitor) loadUnprovenCandidates(ctx context.Context) ([]unprovRow, erro
 	var cands []unprovRow
 	for rows.Next() {
 		var r unprovRow
-		if rows.Scan(&r.id, &r.txid) == nil {
+		if rows.Scan(&r.id, &r.txid, &r.lastCheckedTip) == nil {
 			cands = append(cands, r)
 		}
 	}
@@ -384,7 +423,7 @@ func (m *Monitor) loadUnprovenCandidates(ctx context.Context) ([]unprovRow, erro
 func (m *Monitor) filterPendingAtTip(cands []unprovRow, tip uint32, useTipGate bool) []unprovRow {
 	pending := make([]unprovRow, 0, len(cands))
 	for _, c := range cands {
-		if useTipGate && m.shouldSkipProofAtTip(c.txid, tip) {
+		if useTipGate && (c.lastCheckedTip >= tip || m.shouldSkipProofAtTip(c.txid, tip)) {
 			continue
 		}
 		pending = append(pending, c)
@@ -452,15 +491,15 @@ func (m *Monitor) verifyProofForCandidate(ctx context.Context, cand unprovRow) p
 	}
 }
 
-func (m *Monitor) applyProofLookupResult(ctx context.Context, res proofLookupResult, tip uint32, useTipGate bool) (bool, error) {
+func (m *Monitor) applyProofLookupResult(ctx context.Context, res proofLookupResult, tip uint32, useTipGate bool) (proved, stillUnmined bool, err error) {
 	if res.err != nil {
-		return false, res.err
+		return false, false, res.err
 	}
 	if !res.found || res.mp == nil {
 		if useTipGate {
 			m.markUnminedAtTip(res.row.txid, tip)
 		}
-		return false, nil
+		return false, true, nil
 	}
 	m.clearProofTip(res.row.txid)
 	m.engine.txCache.Delete(res.row.txid)
@@ -478,7 +517,7 @@ func (m *Monitor) applyProofLookupResult(ctx context.Context, res proofLookupRes
 		blockHash:  res.blockHash,
 		merkleRoot: res.merkleRoot,
 	}); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if txObj != nil {
 		m.engine.txCache.Put(res.row.txid, txObj)
@@ -486,5 +525,5 @@ func (m *Monitor) applyProofLookupResult(ctx context.Context, res proofLookupRes
 	if m.engine.cfg.OnTxMined != nil {
 		m.engine.cfg.OnTxMined(res.row.txid, res.height, res.mp)
 	}
-	return true, nil
+	return true, false, nil
 }

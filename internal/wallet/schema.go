@@ -81,6 +81,22 @@ type ctxKeyExternalSpend struct{}
 type ctxKeyIncomingInternalize struct{}
 type ctxKeyPreverifiedTx struct{}
 type ctxKeyAsyncBroadcast struct{}
+type ctxKeyAlreadyRelayed struct{}
+
+// WithAlreadyRelayed marks a context as carrying an incoming transaction already synchronously
+// relayed to the BSV network (e.g., via Payee-Broadcasts-Once RelayExternalTx), so InternalizeAction
+// skips firing a duplicate asynchronous Arcade POST.
+func WithAlreadyRelayed(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ctxKeyAlreadyRelayed{}, true)
+}
+
+func isAlreadyRelayed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(ctxKeyAlreadyRelayed{}).(bool)
+	return v
+}
 
 type externalSpendHint struct {
 	set      bool
@@ -163,12 +179,15 @@ func externalSpendFromCtx(ctx context.Context) externalSpendHint {
 	return h
 }
 
-// DefaultNetworkFees matches BSV's 100 sat/kB rate with 1 sat floor and 100 sat dust threshold.
+// DefaultNetworkFees matches BSV 100 sat/kB economics: 1 sat floor, 20 sat change dust
+// (break-even above 148 B P2PKH spend cost + 34 B output creation so zombie <20-sat change
+// outputs are never created, while saving up to 80 sats vs the legacy 100-sat threshold),
+// and 100 sat/kB max cap. Explicit 1-sat protocol/carrier outputs are unaffected.
 var DefaultNetworkFees = mint.Fees{
 	Rate:    mint.Rate{Sats: 100, Bytes: 1000},
 	Floor:   1,
-	Dust:    100,
-	MaxRate: mint.Rate{Sats: 500, Bytes: 1000},
+	Dust:    20,
+	MaxRate: mint.Rate{Sats: 100, Bytes: 1000},
 }
 
 // FuelProfile tunes UTXO fan-out and dust consolidation thresholds.
@@ -372,14 +391,17 @@ type SendResult struct {
 	OutputIndex       uint32                   `json:"outputIndex"`
 }
 
-// SweepArgs sweeps 100% of spendable UTXOs across default, reserve, fuel, and funding baskets.
+// SweepArgs sweeps spendable UTXOs across default, reserve, fuel, and funding baskets
+// (and optionally unspent PushDrop carrier funding slots in BasketCarriers per Paper 009 §3).
 type SweepArgs struct {
-	ToAddress     string `json:"toAddress,omitempty"`
-	ToIdentityKey string `json:"toIdentityKey,omitempty"`
-	WireURL       string `json:"wireUrl,omitempty"`
-	Description   string `json:"description,omitempty"`
-	MaxPerTx      int    `json:"maxPerTx,omitempty"`
-	OverrideGuard bool   `json:"overrideGuard,omitempty"`
+	ToAddress       string `json:"toAddress,omitempty"`
+	ToIdentityKey   string `json:"toIdentityKey,omitempty"`
+	WireURL         string `json:"wireUrl,omitempty"`
+	Description     string `json:"description,omitempty"`
+	MaxPerTx        int    `json:"maxPerTx,omitempty"`
+	OverrideGuard   bool   `json:"overrideGuard,omitempty"`
+	IncludeCarriers bool   `json:"includeCarriers,omitempty"` // recover net-positive (>20 sat) BasketCarriers slots
+	RevokeCarriers  bool   `json:"revokeCarriers,omitempty"`  // Paper 009 §3 kill-switch: also spend 1-sat carrier slots
 }
 
 // PendingBRC29Record durably persists BRC-29 derivation nonces before broadcasting desktop fund/sweep txs.
@@ -585,10 +607,11 @@ CREATE TABLE IF NOT EXISTS wallet_txs (
 	atomic_beef    BLOB,
 	pending_json   TEXT NOT NULL DEFAULT '',
 	bump           BLOB,
-	block_height   INTEGER NOT NULL DEFAULT 0,
-	block_hash     TEXT NOT NULL DEFAULT '',
-	merkle_root    TEXT NOT NULL DEFAULT '',
-	version        INTEGER NOT NULL DEFAULT 1,
+	block_height     INTEGER NOT NULL DEFAULT 0,
+	block_hash       TEXT NOT NULL DEFAULT '',
+	merkle_root      TEXT NOT NULL DEFAULT '',
+	last_checked_tip INTEGER NOT NULL DEFAULT 0,
+	version          INTEGER NOT NULL DEFAULT 1,
 	lock_time      INTEGER NOT NULL DEFAULT 0,
 	created_at     INTEGER NOT NULL,
 	updated_at     INTEGER NOT NULL

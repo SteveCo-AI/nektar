@@ -331,11 +331,8 @@ func (m *Monitor) SyncFundAddress(ctx context.Context) (added int, pruned int, e
 	}
 
 	if added > 0 {
-		if _, aErr := m.engine.AbsorbFundingBasket(ctx); aErr != nil {
-			m.engine.logf("wallet sync: post-deposit absorb warning: %v", aErr)
-		} else {
-			m.engine.fuel.Wake()
-		}
+		// spendablePool spends directly from BasketFunding ("nektar fund"); no self-transfer needed.
+		m.engine.fuel.Wake()
 	}
 
 	pruned = m.pruneExternallySpentFunding(ctx, liveOutpoints, haveLiveSet)

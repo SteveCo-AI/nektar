@@ -41,26 +41,24 @@ func isWoCHost(host string) bool {
 }
 
 func (t *wocPacingTransport) waitSlot(req *http.Request) error {
-	t.mu.Lock()
-	now := time.Now()
-	wait := time.Duration(0)
-	if now.Before(t.nextAt) {
-		wait = t.nextAt.Sub(now)
-		t.nextAt = t.nextAt.Add(t.minSpacing)
-	} else {
-		t.nextAt = now.Add(t.minSpacing)
-	}
-	t.mu.Unlock()
-	if wait <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-req.Context().Done():
-		return req.Context().Err()
-	case <-timer.C:
-		return nil
+	for {
+		t.mu.Lock()
+		now := time.Now()
+		if !now.Before(t.nextAt) {
+			t.nextAt = now.Add(t.minSpacing)
+			t.mu.Unlock()
+			return nil
+		}
+		wait := t.nextAt.Sub(now)
+		t.mu.Unlock()
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-req.Context().Done():
+			timer.Stop()
+			return req.Context().Err()
+		case <-timer.C:
+		}
 	}
 }
 

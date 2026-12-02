@@ -59,6 +59,7 @@ type buyerPayResult struct {
 	EscrowRefundAfter uint64                   `json:"escrowRefundAfter,omitempty"`
 	EscrowPayload     *EscrowObligationPayload `json:"escrowPayload,omitempty"`
 	PreBroadcastErr   string                   `json:"preBroadcastErr,omitempty"`
+	DeferredNoSend    bool                     `json:"deferredNoSend,omitempty"`
 }
 
 type buyerDeliverResult struct {

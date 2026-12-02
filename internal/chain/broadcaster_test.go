@@ -402,3 +402,54 @@ func TestBSVBroadcasterEmitsEFAndPrefersFastestEndpoint(t *testing.T) {
 		t.Fatalf("expected EWMA routing to prefer fast endpoint, got fast=%d slow=%d", fastHits.Load(), slowHits.Load())
 	}
 }
+
+func TestBSVBroadcasterProofWithMempoolSkipsSecondEndpointAndDistinguishes404(t *testing.T) {
+	ctx := context.Background()
+	mempoolTxID := "1111111111111111111111111111111111111111111111111111111111111111"
+	unknownTxID := "2222222222222222222222222222222222222222222222222222222222222222"
+
+	var srv1Hits, srv2Hits atomic.Int32
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv1Hits.Add(1)
+		if r.URL.Path == "/tx/"+mempoolTxID {
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{"txid": mempoolTxID, "txStatus": "SEEN_MULTIPLE_NODES"})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv1.Close()
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv2Hits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv2.Close()
+
+	bcastIface, _, err := ParseBroadcaster("broadcaster:"+srv1.URL+",broadcaster:"+srv2.URL, BroadcasterOptions{Client: srv1.Client()})
+	if err != nil {
+		t.Fatalf("ParseBroadcaster: %v", err)
+	}
+	bcast, ok := bcastIface.(*BSVBroadcaster)
+	if !ok {
+		t.Fatalf("expected *BSVBroadcaster, got %T", bcastIface)
+	}
+
+	// Mempool tx: srv1 returns SEEN_MULTIPLE_NODES -> proofStateKnownUnmined immediately, srv2 NOT hit!
+	mp, h, st, err := bcast.ProofWithMempool(ctx, mempoolTxID)
+	if err != nil || mp != nil || h != 0 || st != proofStateKnownUnmined {
+		t.Fatalf("expected mempool ProofWithMempool=(nil,0,knownUnmined,nil), got (%v,%d,%d,%v)", mp, h, st, err)
+	}
+	if srv1Hits.Load() != 1 || srv2Hits.Load() != 0 {
+		t.Fatalf("expected short-circuit on authoritative mempool status (1/0), got %d/%d", srv1Hits.Load(), srv2Hits.Load())
+	}
+
+	// Unknown tx (HTTP 404 on all endpoints): proofStateUnknown so caller may fall back to WoC.
+	mp, h, st, err = bcast.ProofWithMempool(ctx, unknownTxID)
+	if err != nil || mp != nil || h != 0 || st != proofStateUnknown {
+		t.Fatalf("expected 404 ProofWithMempool=(nil,0,unknown,nil), got (%v,%d,%d,%v)", mp, h, st, err)
+	}
+	if srv2Hits.Load() != 1 {
+		t.Fatalf("expected 404 to query secondary endpoint too, got srv2Hits=%d", srv2Hits.Load())
+	}
+}

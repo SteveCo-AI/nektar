@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"maps"
 	"strings"
 	"time"
@@ -405,12 +406,17 @@ func (s *Service) backfillSingleLegacyRepo(ctx context.Context, repo string) err
 	})
 }
 
+const legacyReposBackfilledKVKey = "legacy_repos_backfilled_v1"
+
 // backfillLegacyRepos performs a one-time startup migration synthesizing mem_commits for any
-// legacy fragments that predate the Memory Repo tables. Runs once in New() instead of mutating
-// SQLite lazily inside read paths.
+// legacy fragments that predate the Memory Repo tables. Runs once per database (gated via KV)
+// so restarts on large workspaces do not re-scan every shard.
 func (s *Service) backfillLegacyRepos(ctx context.Context) error {
+	if ok, err := s.db.HasKV(legacyReposBackfilledKVKey); err == nil && ok {
+		return nil
+	}
 	repos, err := s.db.ListAllMemRepos()
-	if err != nil || len(repos) == 0 {
+	if err != nil {
 		return err
 	}
 	for _, repo := range repos {
@@ -420,6 +426,9 @@ func (s *Service) backfillLegacyRepos(ctx context.Context) error {
 		if err := s.backfillSingleLegacyRepo(ctx, repo); err != nil {
 			return err
 		}
+	}
+	if err := s.db.SetKV(legacyReposBackfilledKVKey, "1"); err != nil {
+		log.Printf("memory: persist %s marker: %v", legacyReposBackfilledKVKey, err)
 	}
 	return nil
 }

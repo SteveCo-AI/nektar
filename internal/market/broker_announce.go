@@ -102,10 +102,15 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 		b.engine.FastJournal().InvalidateListings()
 	}
 	b.TouchSellActivity()
-	b.ReconnectStreams() //nolint:contextcheck // external non-ctx dependency
-	if b.mem.Chain().BalanceSats() >= 250 { //nolint:contextcheck // external non-ctx dependency
-		if _, aErr := b.mem.AnchorShard(ctx, listing.Shard); aErr != nil {
-			log.Printf("market: auto-anchor armed shard %s: %v", listing.Shard, aErr)
+	b.spawnTracked(10*time.Second, func(_ context.Context) {
+		b.ReconnectStreams() //nolint:contextcheck // external non-ctx dependency
+	})
+	if b.mem.Chain().BalanceSats() >= 100 { //nolint:contextcheck // external non-ctx dependency
+		unanch, uErr := b.mem.DB().ListUnanchored(listing.Shard) //nolint:contextcheck // external non-ctx dependency
+		if uErr != nil || len(unanch) > 0 {
+			if _, aErr := b.mem.AnchorShard(ctx, listing.Shard); aErr != nil {
+				log.Printf("market: auto-anchor armed shard %s: %v", listing.Shard, aErr)
+			}
 		}
 	}
 	if _, annErr := b.AnnounceSelf(ctx); annErr != nil {
@@ -470,7 +475,12 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 		Exp:           time.Now().Add(72 * time.Hour).UnixMilli(),
 	})
 
-	const minBfingerBroadcastSats = 500
+	// Paper 009/013: only discoverable nodes (reachable PublicURL, active SellListings, or Hub)
+	// need an on-chain bfinger directory profile transition; pure NAT-only buyers skip on-chain bfinger.
+	if pubURL == "" && len(sellDoms) == 0 && !isHub {
+		return 0, nil
+	}
+	const minBfingerBroadcastSats = 100
 	if len(hosts) == 0 || b.mem.Chain() == nil || b.mem.Chain().BalanceSats() < minBfingerBroadcastSats { //nolint:contextcheck // external non-ctx dependency
 		return 0, nil
 	}

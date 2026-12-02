@@ -509,18 +509,38 @@ func (e *Engine) buyerBroadcastBRC29Payment(rctx context.Context, dealID string,
 	} else if err := db.SaveDealWithObligations(mergeDealOrNew(db, preRec), buildRevealObligationRecord(dealID, chosen.Pub, payTxID, chosen.PriceSats, now, nil)); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return buyerPayResult{}, err
 	}
+	deferredNoSend := false
 	if !alreadyBroadcast {
-		bcastCtx := rctx
-		if netName := e.mem.Chain().Network(); netName != "memory" && netName != "regtest" &&
-			chosen.PriceSats <= e.mem.Chain().ZeroConfMaxSats() {
-			bcastCtx = nwallet.WithAsyncBroadcast(rctx)
-		}
-		if _, brErr := e.mem.Chain().Broadcast(bcastCtx, builtTx, fee, spend); brErr != nil {
-			if errors.Is(brErr, nwallet.ErrSpendRejected) {
+		netName := e.mem.Chain().Network()
+		canPayeeBroadcast := strings.TrimSpace(chosen.SellerURL) != "" &&
+			e.mem.Chain().WalletMode() == "embedded" &&
+			netName != "memory" && netName != "regtest" &&
+			chosen.PriceSats <= e.mem.Chain().ZeroConfMaxSats()
+		if canPayeeBroadcast {
+			// Paper 011 §10 (Payee-Broadcasts-Once): enforce SpendGuard upfront and defer
+			// broadcast to Seller's HandlePurchase -> RelayExternalTx (eliminates double-broadcast
+			// and lets Buyer abort UTXO reservation cleanly on deterministic HTTP 4xx refusal).
+			if sgErr := e.mem.Chain().CheckAndRecordSpendGuard(payTxID, fee, spend); sgErr != nil {
+				if aErr := e.mem.Chain().AbortNoSend(rctx, payTxID); aErr != nil {
+					log.Printf("market: abort spend-rejected nosend tx %s: %v", payTxID, aErr)
+				}
 				e.rollbackRejectedPreBroadcastPayment(dealID, fj) //nolint:contextcheck // external non-ctx dependency
-				return buyerPayResult{NowUnix: now, PreBroadcastErr: brErr.Error()}, nil
+				return buyerPayResult{NowUnix: now, PreBroadcastErr: sgErr.Error()}, nil
 			}
-			return buyerPayResult{}, brErr
+			deferredNoSend = true
+		} else {
+			bcastCtx := rctx
+			if netName != "memory" && netName != "regtest" &&
+				chosen.PriceSats <= e.mem.Chain().ZeroConfMaxSats() {
+				bcastCtx = nwallet.WithAsyncBroadcast(rctx)
+			}
+			if _, brErr := e.mem.Chain().Broadcast(bcastCtx, builtTx, fee, spend); brErr != nil {
+				if errors.Is(brErr, nwallet.ErrSpendRejected) {
+					e.rollbackRejectedPreBroadcastPayment(dealID, fj) //nolint:contextcheck // external non-ctx dependency
+					return buyerPayResult{NowUnix: now, PreBroadcastErr: brErr.Error()}, nil
+				}
+				return buyerPayResult{}, brErr
+			}
 		}
 	}
 	if fj == nil || strings.TrimSpace(chosen.SellerURL) == "" {
@@ -545,13 +565,14 @@ func (e *Engine) buyerBroadcastBRC29Payment(rctx context.Context, dealID string,
 		}
 	}
 	return buyerPayResult{
-		NowUnix:     now,
-		TxID:        payTxID,
-		PayBEEFRaw:  payBEEF,
-		OutputIndex: outIdx,
-		DerivPrefix: sendRes.DerivationPrefix,
-		DerivSuffix: sendRes.DerivationSuffix,
-		SenderKey:   sendRes.SenderIdentityKey,
+		NowUnix:        now,
+		TxID:           payTxID,
+		PayBEEFRaw:     payBEEF,
+		OutputIndex:    outIdx,
+		DerivPrefix:    sendRes.DerivationPrefix,
+		DerivSuffix:    sendRes.DerivationSuffix,
+		SenderKey:      sendRes.SenderIdentityKey,
+		DeferredNoSend: deferredNoSend,
 	}, nil
 }
 
@@ -585,6 +606,9 @@ func (e *Engine) buyerDeliverPurchase(rctx context.Context, dealID string, chose
 	br.signPurchaseRequest(&pReq)
 
 	pResp, dErr := br.DeliverPurchaseAsync(rctx, chosen, dealID, pReq)
+	if payRes.DeferredNoSend && payRes.TxID != "" {
+		e.reconcileDeferredNoSendDelivery(rctx, payRes.TxID, pResp, dErr)
+	}
 	if dErr != nil {
 		// Propagate error so go-workflows retries transient HTTP/hub delivery hiccups cleanly (RT-3)!
 		return buyerDeliverResult{NowUnix: now, DeliveryErr: dErr.Error()}, dErr
@@ -617,6 +641,40 @@ func (e *Engine) buyerDeliverPurchase(rctx context.Context, dealID string, chose
 		}
 	}
 	return out, nil
+}
+
+func (e *Engine) reconcileDeferredNoSendDelivery(ctx context.Context, txid string, pResp *PurchaseResponse, dErr error) {
+	if dErr == nil && pResp != nil && pResp.OK {
+		if mErr := e.mem.Chain().MarkNoSendSubmitted(ctx, txid); mErr != nil {
+			log.Printf("market: mark payee-broadcast buyer deal tx %s submitted: %v", txid, mErr)
+		}
+		return
+	}
+	if dErr == nil && pResp == nil {
+		// Direct HTTP failed over to NAT tm_bbox: broadcast asynchronously on buyer too so
+		// the payment tx is live on the network even if the NAT seller is temporarily offline.
+		if eng := e.mem.Chain().Engine(); eng != nil {
+			if sErr := eng.SendNoSendTx(nwallet.WithAsyncBroadcast(ctx), txid); sErr != nil {
+				log.Printf("market: async broadcast bbox-fallback buyer deal tx %s: %v", txid, sErr)
+			}
+		}
+		return
+	}
+	var stErr directPurchaseStatusError
+	if errors.As(dErr, &stErr) && stErr.statusCode >= 400 && stErr.statusCode < 500 {
+		if aErr := e.mem.Chain().AbortNoSend(ctx, txid); aErr != nil {
+			log.Printf("market: abort rejected nosend buyer deal tx %s: %v", txid, aErr)
+		}
+		if rErr := e.mem.Chain().RefundSpendGuard(txid); rErr != nil {
+			log.Printf("market: refund spendguard for rejected buyer deal tx %s: %v", txid, rErr)
+		}
+		return
+	}
+	if eng := e.mem.Chain().Engine(); eng != nil {
+		if uErr := eng.MarkSubmissionUnknown(ctx, txid); uErr != nil {
+			log.Printf("market: mark uncertain nosend buyer deal tx %s: %v", txid, uErr)
+		}
+	}
 }
 
 func mergeDealOrNew(db *store.DB, rec store.DealRecord) store.DealRecord {

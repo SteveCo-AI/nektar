@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -146,7 +147,9 @@ func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 
 	prof := resolveFuelProfile(cfg.FuelProfile)
-	feeRate := initialFeeRateSatPerKB(ctx, cfg.FeeSource)
+	// Paper 005/007: zero blocking network I/O during wallet.Open; start with DefaultNetworkFees
+	// (100 sat/kB) and resolve live FeeSource policy lazily on first tx build.
+	feeRate := initialFeeRateLocal(cfg.FeeSource)
 	minFloor := (148*feeRate + 999) / 1000
 	denom := prof.FuelSats
 	if denom <= minFloor {
@@ -305,13 +308,15 @@ func (e *Engine) activeFees(ctx context.Context) mint.Fees {
 	return DefaultNetworkFees
 }
 
-func initialFeeRateSatPerKB(ctx context.Context, src feepolicy.Source) uint64 {
+func initialFeeRateLocal(src feepolicy.Source) uint64 {
 	if src == nil {
 		return 100
 	}
-	fCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	f, err := src.Fees(fCtx)
+	if _, isARC := src.(*feepolicy.ARC); isARC {
+		// Never block wallet.Open on remote HTTP /policy; activeFees refreshes lazily on first tx.
+		return 100
+	}
+	f, err := src.Fees(context.Background())
 	if err == nil && !f.Rate.IsZero() && f.Rate.Bytes > 0 {
 		rate := (f.Rate.Sats*1000 + f.Rate.Bytes - 1) / f.Rate.Bytes
 		if rate >= 1 {
@@ -483,8 +488,43 @@ func (e *Engine) SnapshotTo(ctx context.Context, dstPath string) error {
 		return err
 	}
 	_ = os.Remove(dstPath)
+	if !e.cfg.InMemoryStore && e.cfg.Dir != "" {
+		if e.tryFastCheckpointSnapshot(ctx, db, filepath.Join(e.cfg.Dir, "wallet.sqlite"), dstPath) {
+			return hardenFileACL(dstPath)
+		}
+	}
 	if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, dstPath); err != nil {
 		return fmt.Errorf("wallet: vacuum into %s: %w", dstPath, err)
 	}
 	return hardenFileACL(dstPath)
+}
+
+func (e *Engine) tryFastCheckpointSnapshot(ctx context.Context, db *sql.DB, srcPath, dstPath string) bool {
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+
+	var busy, logFrames, checkpointed int
+	if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return false
+	}
+	if busy != 0 || (logFrames != 0 && logFrames != checkpointed) {
+		return false
+	}
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return false
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false
+	}
+	buf := make([]byte, 256<<10)
+	_, cpErr := io.CopyBuffer(out, in, buf)
+	clErr := out.Close()
+	if cpErr != nil || clErr != nil {
+		_ = os.Remove(dstPath)
+		return false
+	}
+	return true
 }

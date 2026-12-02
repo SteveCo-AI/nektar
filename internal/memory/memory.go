@@ -124,9 +124,10 @@ type Config struct {
 	DatalogRules         []string
 	TrustedZKAuthorities []string // pinned BabyJubjub EdDSA authority pubkey hexes (§13)
 	VerifyBaseURL        string   // e.g. http://127.0.0.1:8080/v1/verify
-	ModelID              reasoning.ModelIdentity
-	JevEvaluator         jev.Evaluator
-	EventBus             *eventbus.Bus
+	ModelID                reasoning.ModelIdentity
+	JevEvaluator           jev.Evaluator
+	EventBus               *eventbus.Bus
+	RequireCovenantAnchors bool // opt-in full Rúnar OP_PUSH_TX NektarAnchor covenants (default: compact LightBSV nk\x01 state tokens)
 }
 
 // OntologyCommitResult summarizes a batch of DL-Lite / OWL 2 RL / deontic axioms committed to __ontology__.
@@ -197,7 +198,8 @@ type Service struct {
 	teeProvider      tee.Provider
 	teeVault         *tee.EnclaveVault
 	teeTrustedRoots  map[string][]*trust.AMDRootCerts
-	unsealNonces     map[string]int64
+	unsealNonces           map[string]int64
+	requireCovenantAnchors bool
 }
 
 func resolveInitialPolicy(db *store.DB, cfgPolicy string) (string, string) {
@@ -337,8 +339,9 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 		ontCache:       make(map[string]*cachedOntologyEntry),
 		bridgeCache:    make(map[string]*cachedBridgeEntry),
 		manifestCache:  make(map[string]*cachedManifestEntry),
-		trustedZKAuths: make(map[string]bool),
-		revocationSMT:  hydrateRevocationSMT(db),
+		trustedZKAuths:         make(map[string]bool),
+		revocationSMT:          hydrateRevocationSMT(db),
+		requireCovenantAnchors: cfg.RequireCovenantAnchors,
 	}
 	for _, ap := range cfg.TrustedZKAuthorities {
 		_ = svc.RegisterTrustedZKAuthority(ap)

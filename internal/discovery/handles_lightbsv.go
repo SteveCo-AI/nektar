@@ -23,6 +23,7 @@ import (
 	fingermod "github.com/lightwebinc/bfinger/module"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/core"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -680,10 +681,7 @@ func (s *Service) ensureFingerProducer() (*bstack.BfingerProducer, error) {
 		Wallet:         port.WalletInterface(),
 		FundTree: func(ctx context.Context, fundLock *script.Script, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
 			if count <= 0 {
-				count = 16
-			}
-			if bal, bErr := port.BalanceChecked(ctx); bErr == nil && bal > 0 && bal < 5000 && count > 4 {
-				count = 4
+				count = bstack.DefaultBfingerTreeWidth
 			}
 			outs := bstack.BuildCarrierTreeOutputs(fundLock, count, bstack.DefaultBfingerFundSats)
 			spec := &nwallet.OutputTagSpec{
@@ -704,6 +702,56 @@ func (s *Service) ensureFingerProducer() (*bstack.BfingerProducer, error) {
 				height = tx.MerklePath.BlockHeight
 			}
 			return tx, tx.MerklePath, height, nil
+		},
+		FundAndSettleToken: func(
+			ctx context.Context,
+			prevTx *transaction.Transaction,
+			prevVout uint32,
+			tokenLock *script.Script,
+			unlocker transaction.UnlockingScriptTemplate,
+		) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+			tokOut := []*transaction.TransactionOutput{{Satoshis: 1, LockingScript: tokenLock}}
+			if prevTx == nil {
+				tx, _, feeSats, spendSats, bErr := port.BuildFundedTxWithBasket(ctx, tokOut, "nektar bfinger profile token", []string{"bfinger", "profile"}, nil)
+				if bErr != nil {
+					return nil, nil, 0, bErr
+				}
+				if _, brErr := port.Broadcast(ctx, tx, feeSats, spendSats); brErr != nil {
+					return nil, nil, 0, brErr
+				}
+				var height uint32
+				if tx.MerklePath != nil {
+					height = tx.MerklePath.BlockHeight
+				}
+				return tx, tx.MerklePath, height, nil
+			}
+			prevBEEF, _ := prevTx.AtomicBEEF(false)
+			cRes, cErr := port.BuildCovenantSpendTx(ctx, chain.CovenantSpendRequest{
+				InputTx:               prevTx,
+				InputBEEF:             prevBEEF,
+				InputVout:             prevVout,
+				Outputs:               tokOut,
+				UnlockingScriptLength: 108,
+				FuelFromWallet:        true,
+				Description:           "nektar bfinger profile update",
+				Labels:                []string{"bfinger", "profile"},
+				BuildUnlock: func(tx *transaction.Transaction, _ []byte, _ uint64) (*script.Script, error) {
+					return unlocker.Sign(tx, 0)
+				},
+			})
+			if cErr != nil {
+				return nil, nil, 0, cErr
+			}
+			if !cRes.AlreadyBroadcast {
+				if _, brErr := port.Broadcast(ctx, cRes.Tx, cRes.FeeSats, cRes.SpendSats); brErr != nil {
+					return nil, nil, 0, brErr
+				}
+			}
+			var height uint32
+			if cRes.Tx.MerklePath != nil {
+				height = cRes.Tx.MerklePath.BlockHeight
+			}
+			return cRes.Tx, cRes.Tx.MerklePath, height, nil
 		},
 		SettleToken: func(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error) {
 			var inSats, outSats uint64

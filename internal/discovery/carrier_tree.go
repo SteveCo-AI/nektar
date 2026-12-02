@@ -20,9 +20,11 @@ import (
 )
 
 const (
-	// DefaultFundingTreeWidth pre-mints 64 equal-valued 1-sat outputs per funding.Tree.
-	DefaultFundingTreeWidth = 64
-	// DefaultFundingTreeAheadThreshold pre-mints the next funding.Tree at <=25% remaining slots (16 outputs).
+	// DefaultFundingTreeWidth pre-mints 8 equal-valued 1-sat outputs per funding.Tree
+	// (Paper 009 + bcommon/mint guidance: compact trees keep carrier BEEFs small and avoid
+	// wasting ~350+ sats minting 64 outputs on light/ephemeral agent nodes).
+	DefaultFundingTreeWidth = 8
+	// DefaultFundingTreeAheadThreshold pre-mints the next funding.Tree at <=25% remaining slots (2 outputs).
 	DefaultFundingTreeAheadThreshold = DefaultFundingTreeWidth / 4
 	carrierTreeKVKey                 = "carrier_funding_tree_bcommon_v2"
 )

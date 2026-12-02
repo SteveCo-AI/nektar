@@ -480,13 +480,14 @@ func (a *App) verifyBRC105Payment(
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "payment_rejected", "reason": err.Error()})
 		return "", 0, "", false
 	}
-	if a.mem.Chain().Network() != "memory" && !settledAtDepth {
+	intCtx := nwallet.WithPreverifiedTx(r.Context(), tx)
+	if !settledAtDepth {
 		if !a.relayUnconfirmedBRC105Payment(w, r, tx, txid) {
 			return "", 0, "", false
 		}
+		intCtx = nwallet.WithAlreadyRelayed(intCtx)
 	}
 
-	intCtx := nwallet.WithPreverifiedTx(r.Context(), tx)
 	paid, err = a.mem.Chain().InternalizeBRC29(
 		intCtx, rawBeef, pay.OutputIndex,
 		pay.DerivationPrefix, pay.DerivationSuffix, pay.SenderIdentityKey,

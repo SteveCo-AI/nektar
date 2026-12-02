@@ -20,6 +20,7 @@ import (
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/guard"
+	bcpushdrop "github.com/lightwebinc/bcommon/pushdrop"
 	"github.com/lightwebinc/bcommon/purse"
 )
 
@@ -260,7 +261,33 @@ func (e *Engine) relayIncomingAsync(tx *transaction.Transaction) {
 // UTXO Selection, Reservation & Signing via lightwebinc/bcommon/bwallet.Signer
 // -----------------------------------------------------------------------------
 
+func carrierFundingDerivationForScript(rawScript []byte) (bcpushdrop.Derivation, bool) {
+	if len(rawScript) == 0 {
+		return bcpushdrop.Derivation{}, false
+	}
+	sc := script.Script(rawScript)
+	for _, entry := range []struct {
+		tag   []byte
+		deriv bcpushdrop.Derivation
+	}{
+		{[]byte{'n', 'k', 0x02}, bcpushdrop.Derivation{Protocol: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar"}, KeyID: "record"}},
+		{[]byte{'b', 'f', 0x02}, bcpushdrop.Derivation{Protocol: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "bfinger"}, KeyID: "record"}},
+		{[]byte{'b', 'l', 0x02}, bcpushdrop.Derivation{Protocol: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "blogs"}, KeyID: "batch"}},
+		{[]byte{'b', 'b', 0x02}, bcpushdrop.Derivation{Protocol: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "bbox message"}, KeyID: "envelope"}},
+	} {
+		if _, err := bcpushdrop.DecodeTagged(&sc, entry.tag, 1); err == nil {
+			return entry.deriv, true
+		}
+	}
+	return bcpushdrop.Derivation{}, false
+}
+
 func (e *Engine) unlockerForUTXO(u reservedUTXO) (transaction.UnlockingScriptTemplate, error) {
+	if u.Basket == BasketCarriers {
+		if deriv, ok := carrierFundingDerivationForScript(u.LockingScript); ok {
+			return deriv.Unlocker(context.Background(), e, e.cfg.Originator), nil
+		}
+	}
 	if u.KeyKind == KeyKindBRC29 {
 		d := &bwallet.Derivation{
 			SecurityLevel:   int(bwallet.PaymentProtocol.SecurityLevel),
@@ -403,9 +430,10 @@ func (e *Engine) reserveWalletUTXOsWithWait(
 	preferredBaskets []string,
 ) (int64, []reservedUTXO, uint64, error) {
 	wait := 4 * time.Millisecond
-	for attempt := range 8 {
+	const maxAttempts = 16
+	for attempt := range maxAttempts {
 		txRowID, ins, sum, err := e.reserveWalletUTXOs(ctx, ref, desc, labels, targetSats, preferredBaskets)
-		if err == nil || !errors.Is(err, ErrInsufficient) || attempt == 7 {
+		if err == nil || !errors.Is(err, ErrInsufficient) || attempt == maxAttempts-1 {
 			return txRowID, ins, sum, err
 		}
 		if e.reservedSpendingPoolSats(ctx) == 0 {
@@ -418,7 +446,7 @@ func (e *Engine) reserveWalletUTXOsWithWait(
 			return 0, nil, 0, ctx.Err()
 		case <-timer.C:
 		}
-		if wait < 64*time.Millisecond {
+		if wait < 80*time.Millisecond {
 			wait *= 2
 		}
 	}
@@ -437,12 +465,13 @@ func (e *Engine) reservedSpendingPoolSats(ctx context.Context) uint64 {
 	}
 	var sum int64
 	_ = e.readDB.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(satoshis), 0)
-		FROM wallet_outputs
-		WHERE spendable = 1
-		  AND reserved_by_tx_id != 0
-		  AND spent_by_tx_id = 0
-		  AND basket IN ('fuel','reserve','default','nektar fund','nektar funding')`,
+		SELECT COALESCE(SUM(o.satoshis), 0)
+		FROM wallet_outputs o
+		LEFT JOIN wallet_txs owner ON owner.id = o.tx_row_id
+		WHERE o.spendable = 1
+		  AND o.spent_by_tx_id = 0
+		  AND o.basket IN ('fuel','reserve','default','nektar fund','nektar funding')
+		  AND (o.reserved_by_tx_id != 0 OR owner.status = 'nosend')`,
 	).Scan(&sum)
 	if sum <= 0 {
 		return 0
@@ -1516,11 +1545,18 @@ func (e *Engine) InternalizeAction(ctx context.Context, args sdkwallet.Internali
 
 	txid := tx.TxID().String()
 	if tx.MerklePath == nil && e.cfg.Tracker != nil {
-		if mp, _, ok, _ := e.svc.lookupProof(ctx, txid); ok && mp != nil {
-			tx.MerklePath = mp
+		// Paper 006 / 011: never stall synchronous 0-conf payment internalization on remote
+		// Arcade/WoC proof queries; only attach an already-local verified proof here and let
+		// background Monitor.CheckForProofs promote once mined.
+		if txHash, hErr := chainhash.NewHashFromHex(txid); hErr == nil {
+			if mp, _, ok, _ := e.svc.lookupProofLocal(ctx, txid, txHash); ok && mp != nil {
+				tx.MerklePath = mp
+			}
 		}
 	}
-	e.relayIncomingAsync(tx)
+	if !isAlreadyRelayed(ctx) {
+		e.relayIncomingAsync(tx)
+	}
 
 	unprovenDepth := 0
 	if tx.MerklePath == nil {

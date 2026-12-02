@@ -348,8 +348,30 @@ func (s *Service) DiscoverPeers(ctx context.Context, hosts []string) ([]PeerInfo
 	}
 	s.mu.RUnlock()
 
-	for _, p := range byPub {
-		s.enrichPeerFromFingerOverlay(ctx, p)
+	if len(byPub) > 0 && ctx.Err() == nil {
+		const maxFingerConc = 8
+		sem := make(chan struct{}, maxFingerConc)
+		var enrichWG sync.WaitGroup
+		for _, peer := range byPub {
+			if ctx.Err() != nil {
+				break
+			}
+			enrichWG.Add(1)
+			go func(p *PeerInfo) {
+				defer enrichWG.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				s.enrichPeerFromFingerOverlay(ctx, p)
+			}(peer)
+		}
+		enrichWG.Wait()
 	}
 	s.reconcileAnnouncedPeerHandles(ctx, byPub, win.isLive)
 

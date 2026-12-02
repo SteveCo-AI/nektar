@@ -308,7 +308,13 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 `
 
+const latestStoreUserVersion = 12
+
 func (d *DB) migrate() error {
+	var userVer int
+	if err := d.sql.QueryRowContext(context.Background(), `PRAGMA user_version`).Scan(&userVer); err == nil && userVer >= latestStoreUserVersion {
+		return nil
+	}
 	_, err := d.sql.ExecContext(context.Background(), coreDBSchema)
 	if err != nil {
 		return err
@@ -344,7 +350,13 @@ func (d *DB) migrate() error {
 	if err := d.migrateASTPins(); err != nil {
 		return err
 	}
-	return d.migrateMarket()
+	if err := d.migrateMarket(); err != nil {
+		return err
+	}
+	if _, err := d.sql.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA user_version = %d`, latestStoreUserVersion)); err != nil {
+		return fmt.Errorf("store: set user_version=%d: %w", latestStoreUserVersion, err)
+	}
+	return nil
 }
 
 // ensureCoreColumns idempotently backfills every evolved column on the core tables

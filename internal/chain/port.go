@@ -351,6 +351,7 @@ func (p *Port) Network() string                      { return p.network }
 func (p *Port) Mainnet() bool                        { return p.mainnet }
 func (p *Port) WalletMode() string                   { return p.walletMode }
 func (p *Port) Tracker() chaintracker.ChainTracker   { return p.tracker }
+func (p *Port) WitnessedTracker() *WitnessedTracker  { return p.witnessed }
 func (p *Port) SettleDepth() int                     { return p.settleDepth }
 func (p *Port) ZeroConfWatch() *ZeroConfWatch        { return p.zeroConfWatch }
 func (p *Port) ZeroConfMaxSats() uint64              { return p.zeroConfMax }

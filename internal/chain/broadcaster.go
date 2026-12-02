@@ -695,44 +695,70 @@ func (b *BSVBroadcaster) queryEndpointStatus(ctx context.Context, ep *broadcaste
 	return status, strings.TrimSpace(st.ExtraInfo), true
 }
 
-// Proof queries configured BSV Broadcaster endpoints (ctx-aware GET /tx/{txid}) for a mined
-// BUMP MerklePath. HTTP 404 or a valid JSON status with empty merklePath counts as an
-// authoritative not-mined answer so fallback Chain.Proof is never poisoned by lastErr.
+const (
+	proofStateUnknown      uint8 = 0
+	proofStateFound        uint8 = 1
+	proofStateKnownUnmined uint8 = 2
+	proofStateAnswered404  uint8 = 3
+)
+
+// Proof queries configured BSV Broadcaster endpoints (EWMA fastest-healthy first, ctx-aware
+// GET /tx/{txid}) for a mined BUMP MerklePath. HTTP 404 or a valid JSON status with empty
+// merklePath returns (nil, 0, false, nil) cleanly.
 func (b *BSVBroadcaster) Proof(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool, error) {
+	mp, h, state, err := b.ProofWithMempool(ctx, txid)
+	return mp, h, state == proofStateFound, err
+}
+
+// ProofWithMempool is like Proof but encodes the lookup outcome in state (0=unknown, 1=found,
+// 2=authoritatively known unmined in mempool) so callers can skip rate-limited WoC fallbacks.
+func (b *BSVBroadcaster) ProofWithMempool(ctx context.Context, txid string) (*transaction.MerklePath, uint32, uint8, error) {
 	if ctx.Err() != nil {
-		return nil, 0, false, ctx.Err()
+		return nil, 0, proofStateUnknown, ctx.Err()
 	}
 	var lastErr error
 	answered := false
-	for _, ep := range b.endpoints {
+	for _, idx := range b.endpointOrder() {
+		ep := b.endpoints[idx]
 		if ep == nil {
 			continue
 		}
 		if ctx.Err() != nil {
-			return nil, 0, false, ctx.Err()
+			return nil, 0, proofStateUnknown, ctx.Err()
 		}
-		mp, h, epAnswered, err := queryEndpointProof(ctx, ep, txid)
-		if mp != nil {
-			return mp, h, true, nil
-		}
-		if epAnswered {
+		gotMP, h, st, qErr := queryEndpointProof(ctx, ep, txid)
+		switch st {
+		case proofStateFound:
+			return gotMP, h, proofStateFound, nil
+		case proofStateKnownUnmined:
+			return nil, 0, proofStateKnownUnmined, nil
+		case proofStateAnswered404:
 			answered = true
 		}
-		if err != nil {
-			lastErr = err
+		if qErr != nil {
+			lastErr = qErr
 		}
 	}
 	if answered {
-		return nil, 0, false, nil
+		return nil, 0, proofStateUnknown, nil
 	}
-	return nil, 0, false, lastErr
+	return nil, 0, proofStateUnknown, lastErr
 }
 
-func queryEndpointProof(ctx context.Context, ep *broadcaster.Arc, txid string) (*transaction.MerklePath, uint32, bool, error) {
+func isUnminedMempoolStatus(st string) bool {
+	switch strings.ToUpper(strings.TrimSpace(st)) {
+	case "SEEN_MULTIPLE_NODES", "SEEN_ON_NETWORK", "ACCEPTED_BY_NETWORK", "STUMP_PROCESSING",
+		"RECEIVED", "STORED", "QUEUED", "ANNOUNCED_TO_NETWORK", "REQUESTED_BY_NETWORK", "SENT_TO_NETWORK":
+		return true
+	}
+	return false
+}
+
+func queryEndpointProof(ctx context.Context, ep *broadcaster.Arc, txid string) (*transaction.MerklePath, uint32, uint8, error) {
 	reqURL := strings.TrimRight(ep.ApiUrl, "/") + "/tx/" + url.PathEscape(txid)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, proofStateUnknown, err
 	}
 	req.Header.Set("Accept", "application/json")
 	if ep.ApiKey != "" {
@@ -744,35 +770,38 @@ func queryEndpointProof(ctx context.Context, ep *broadcaster.Arc, txid string) (
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, proofStateUnknown, err
 	}
 	body, rErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	_ = resp.Body.Close()
 	if rErr != nil {
-		return nil, 0, false, rErr
+		return nil, 0, proofStateUnknown, rErr
 	}
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, 0, true, nil
+		return nil, 0, proofStateAnswered404, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, 0, false, fmt.Errorf("broadcaster %s status HTTP %d for %s", ep.ApiUrl, resp.StatusCode, txid)
+		return nil, 0, proofStateUnknown, fmt.Errorf("broadcaster %s status HTTP %d for %s", ep.ApiUrl, resp.StatusCode, txid)
 	}
 	var st arcStatusPayload
 	if jErr := json.Unmarshal(body, &st); jErr != nil {
-		return nil, 0, false, fmt.Errorf("broadcaster %s decode status for %s: %w", ep.ApiUrl, txid, jErr)
+		return nil, 0, proofStateUnknown, fmt.Errorf("broadcaster %s decode status for %s: %w", ep.ApiUrl, txid, jErr)
 	}
 	if strings.TrimSpace(st.MerklePath) == "" {
-		return nil, 0, true, nil
+		if isUnminedMempoolStatus(st.TxStatus) {
+			return nil, 0, proofStateKnownUnmined, nil
+		}
+		return nil, 0, proofStateAnswered404, nil
 	}
 	mp, pErr := transaction.NewMerklePathFromHex(st.MerklePath)
 	if pErr != nil {
-		return nil, 0, true, fmt.Errorf("broadcaster %s invalid merklePath for %s: %w", ep.ApiUrl, txid, pErr)
+		return nil, 0, proofStateAnswered404, fmt.Errorf("broadcaster %s invalid merklePath for %s: %w", ep.ApiUrl, txid, pErr)
 	}
 	h := st.BlockHeight
 	if h == 0 {
 		h = mp.BlockHeight
 	}
-	return mp, h, true, nil
+	return mp, h, proofStateFound, nil
 }
 
 // ClassifyBroadcastRefusal delegates to Lightweb's stock bcommon/chainview.RefusedAnswer

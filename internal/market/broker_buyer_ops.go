@@ -241,9 +241,11 @@ func (b *Broker) awaitCollectedOffers(
 ) ([]bstack.OfferAd, int64, error) {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	lookupInterval := 300 * time.Millisecond
+	lookupInterval := 100 * time.Millisecond
+	maxLookupInterval := 250 * time.Millisecond
 	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().Network() == "memory" {
-		lookupInterval = 150 * time.Millisecond
+		lookupInterval = 60 * time.Millisecond
+		maxLookupInterval = 120 * time.Millisecond
 	}
 	lookupTick := time.NewTimer(lookupInterval)
 	defer lookupTick.Stop()
@@ -285,9 +287,19 @@ collectLoop:
 				collectOffers(o)
 			}
 			if len(seenOffers) == 0 {
+				if lookupInterval < maxLookupInterval {
+					lookupInterval = min(lookupInterval+50*time.Millisecond, maxLookupInterval)
+				}
 				lookupTick.Reset(lookupInterval)
 			} else {
-				armGrace(150 * time.Millisecond)
+				if graceTimer == nil && b.shouldStopCollectingImmediately() {
+					break collectLoop
+				}
+				postLookupGrace := 100 * time.Millisecond
+				if b.cfg.GraceTimeout > 0 && b.cfg.GraceTimeout < postLookupGrace {
+					postLookupGrace = b.cfg.GraceTimeout
+				}
+				armGrace(postLookupGrace)
 			}
 		case <-graceCh:
 			break collectLoop

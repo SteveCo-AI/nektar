@@ -76,9 +76,9 @@ func DefaultSettleDepth(network string) int {
 func DefaultHeaderSources(network string) string {
 	switch strings.ToLower(strings.TrimSpace(network)) {
 	case "main", "mainnet":
-		return "woc:main,arcade:" + DefaultBroadcasterMainnet + ",arcade:" + DefaultBroadcasterMainnetEU
+		return "arcade:" + DefaultBroadcasterMainnetEU + ",arcade:" + DefaultBroadcasterMainnet + ",woc:main"
 	case "testnet", "test":
-		return "woc:test,arcade:" + DefaultBroadcasterTestnet
+		return "arcade:" + DefaultBroadcasterTestnet + ",woc:test"
 	case "regtest":
 		return "native:http://127.0.0.1:8080"
 	default:

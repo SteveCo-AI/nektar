@@ -125,7 +125,14 @@ func (s *Service) buildAppendAnchorTx(ctx context.Context, last store.BatchAncho
 	if nErr != nil {
 		return nil, nErr
 	}
-	lockScript, eErr := contracts.EncodeAnchorLockingScript(nextSt)
+	isCompact := contracts.IsCompactAnchorScript(*prevTx.Outputs[0].LockingScript)
+	var lockScript *script.Script
+	var eErr error
+	if isCompact {
+		lockScript, eErr = contracts.EncodeCompactAnchorLockingScript(nextSt)
+	} else {
+		lockScript, eErr = contracts.EncodeAnchorLockingScript(nextSt)
+	}
 	if eErr != nil {
 		return nil, eErr
 	}
@@ -136,17 +143,24 @@ func (s *Service) buildAppendAnchorTx(ctx context.Context, last store.BatchAncho
 			p.shard, p.shardID, p.nextN, p.leafCount, hex.EncodeToString(p.root), hex.EncodeToString(p.rp), hex.EncodeToString(nextSt.StateHash), hex.EncodeToString(p.mmrRoot)),
 	}
 	meta := nwallet.ActionAnchorAppend(p.shard, p.nextN, p.leafCount)
+	unlockLen := uint32(5600)
+	if isCompact {
+		unlockLen = 108
+	}
 	cRes, cErr := s.port.BuildCovenantSpendTx(ctx, chain.CovenantSpendRequest{
 		InputTx:               prevTx,
 		InputBEEF:             last.Beef,
 		InputVout:             0,
 		Outputs:               []*transaction.TransactionOutput{chain.AnchorOutput(lockScript)},
-		UnlockingScriptLength: 5600,
+		UnlockingScriptLength: unlockLen,
 		FuelFromWallet:        true,
 		Description:           meta.Description,
 		Labels:                meta.Labels,
 		OutputSpec:            anchorSpec,
 		BuildUnlock: func(spendTx *transaction.Transaction, changePKH []byte, changeSats uint64) (*script.Script, error) {
+			if isCompact {
+				return contracts.BuildCompactAnchorUnlock(ctx, spendTx, 0, prevTx.Outputs[0], s.port.SignCovenantSighash)
+			}
 			return contracts.BuildAnchorAppendUnlock(
 				ctx, spendTx, 0, prevTx.Outputs[0], p.root, uint64(p.leafCount),
 				p.batchMetaHash, p.mmrRoot,
@@ -180,7 +194,13 @@ func (s *Service) buildGenesisAnchorTx(ctx context.Context, p anchorTxParams) (*
 		Tag:       core.TagRPrime,
 		Metanet:   true,
 	}
-	lockScript, err := contracts.EncodeAnchorLockingScript(state)
+	var lockScript *script.Script
+	var err error
+	if s.requireCovenantAnchors {
+		lockScript, err = contracts.EncodeAnchorLockingScript(state)
+	} else {
+		lockScript, err = contracts.EncodeCompactAnchorLockingScript(state)
+	}
 	if err != nil {
 		return nil, err
 	}

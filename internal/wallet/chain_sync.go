@@ -288,8 +288,8 @@ func (s *chainSync) lookupProof(ctx context.Context, txid string) (*transaction.
 
 	var lastErr error
 	if s.cfg.Broadcaster != nil {
-		mp, h, ok, bErr, trackerErr := s.lookupProofBroadcaster(ctx, txid, txHash)
-		if ok || trackerErr {
+		mp, h, ok, bErr, stopFallback := s.lookupProofBroadcaster(ctx, txid, txHash)
+		if ok || stopFallback {
 			return mp, h, ok, bErr
 		}
 		if bErr != nil {
@@ -339,12 +339,35 @@ func (s *chainSync) lookupProofLocal(ctx context.Context, txid string, txHash *c
 	return nil, 0, false, nil
 }
 
-//nolint:revive // internal helper separating tracker errors from broadcaster errors
+type mempoolAwareProofBroadcaster interface {
+	ProofWithMempool(ctx context.Context, txid string) (mp *transaction.MerklePath, height uint32, state uint8, err error)
+}
+
+//nolint:revive // internal helper separating tracker/not-mined answers from fallback errors
 func (s *chainSync) lookupProofBroadcaster(ctx context.Context, txid string, txHash *chainhash.Hash) (*transaction.MerklePath, uint32, bool, error, bool) {
-	mp, h, found, err := s.cfg.Broadcaster.Proof(ctx, txid)
+	var (
+		mp           *transaction.MerklePath
+		h            uint32
+		found        bool
+		knownUnmined bool
+		err          error
+	)
+	if mb, ok := s.cfg.Broadcaster.(mempoolAwareProofBroadcaster); ok {
+		var st uint8
+		mp, h, st, err = mb.ProofWithMempool(ctx, txid)
+		found = st == 1
+		knownUnmined = st == 2
+	} else {
+		mp, h, found, err = s.cfg.Broadcaster.Proof(ctx, txid)
+	}
+	if knownUnmined {
+		// Broadcaster authoritatively confirmed the tx is live in mempool (not mined):
+		// skip rate-limited WoC Chain.Proof fallback.
+		return nil, 0, false, nil, true
+	}
 	if err != nil {
 		if errors.Is(err, nodeapi.ErrNotMined) {
-			return nil, 0, false, nil, false
+			return nil, 0, false, nil, true
 		}
 		return nil, 0, false, err, false
 	}

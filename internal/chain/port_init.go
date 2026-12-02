@@ -138,7 +138,7 @@ func (p *Port) initFeeSource(cfg Config) {
 			Key:  cfg.ArcadeKey,
 			Base: baseFees,
 			Min:  mint.Rate{Sats: 100, Bytes: 1000},
-			Max:  mint.Rate{Sats: 500, Bytes: 1000},
+			Max:  mint.Rate{Sats: 100, Bytes: 1000},
 		}
 	default:
 		p.feeSource = feepolicy.Static(baseFees)

@@ -159,7 +159,7 @@ func (e *Engine) executeBuyerCandidateDirect(ctx context.Context, a buyerDirectA
 	chosenCopy := a.chosen
 	a.st.ChosenOffer = &chosenCopy
 	a.st.ChirpURL = a.chosen.ChirpURL
-	if err := e.persistBuyerDirectOffer(ctx, a.acts, a.dealID, a.want, a.chosen); err != nil {
+	if err := e.persistBuyerDirectOffer(ctx, a.acts, a.dealID, a.in.TargetShard, a.want, a.chosen); err != nil {
 		return true, a.st, err
 	}
 	if a.chosen.PriceSats > 0 {
@@ -189,7 +189,7 @@ func (e *Engine) executeBuyerCandidateDirect(ctx context.Context, a buyerDirectA
 	return e.verifyAndCommitBuyerDirect(ctx, a, *immediateClaim)
 }
 
-func (e *Engine) persistBuyerDirectOffer(ctx context.Context, acts *workflowActivities, dealID string, want bstack.WantAd, chosen bstack.OfferAd) error {
+func (e *Engine) persistBuyerDirectOffer(ctx context.Context, acts *workflowActivities, dealID, targetShard string, want bstack.WantAd, chosen bstack.OfferAd) error {
 	if e.FastJournal() != nil && strings.TrimSpace(chosen.SellerURL) != "" {
 		return nil
 	}
@@ -202,6 +202,7 @@ func (e *Engine) persistBuyerDirectOffer(ctx context.Context, acts *workflowActi
 		DealID:          dealID,
 		Role:            "buyer",
 		Status:          "offered",
+		Shard:           targetShard,
 		WantJSON:        wantRaw,
 		ChosenOfferJSON: chosenRaw,
 		CounterpartyPub: chosen.Pub,
@@ -489,7 +490,15 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 		StandingTTL:        time.Duration(req.StandingTTLSeconds) * time.Second,
 		ApprovedOverrideID: req.ApprovedOverrideID,
 	}
-	if (os.Getenv("NEKTAR_FAST_DEALS") == "1" || fj != nil) && b.engine != nil {
+	// LightBSV minimalist interactive deal path (Decision 2): run synchronous non-escrow deals
+	// directly in-process against nektar.sqlite + wallet.sqlite without cold-booting go-workflows,
+	// falling back seamlessly to go-workflows for StandingOrders, approval gates, escalations, and ZK.
+	useDirect := os.Getenv("NEKTAR_FAST_DEALS") != "0" &&
+		b.engine != nil &&
+		dealInput.StandingTTL <= 0 &&
+		!want.RequireZK &&
+		!want.ZKOnChain
+	if (useDirect || os.Getenv("NEKTAR_FAST_DEALS") == "1" || fj != nil) && b.engine != nil {
 		if rec, handled, dErr := b.tryDirectBuyerDeal(ctx, fj, wantID, dealInput); handled {
 			return rec, dErr
 		}

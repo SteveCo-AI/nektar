@@ -46,8 +46,8 @@ const (
 	bfingerMaxTransitionBody = 16 << 10
 	bfingerMaxStoreBody      = 64 << 10
 	bfingerMaxRecordBytes    = bfingerMaxStoreBody + 4096
-	DefaultBfingerFundSats   = uint64(100) // Covers ~40-60 sat miner fee for mined bf\x01 state tokens (100 sat/KB policy)
-	DefaultBfingerTreeWidth  = 4           // 4 × 100 = 400 sats total tree lockup (10x cheaper than legacy 16 × 250 = 4,000 sats)
+	DefaultBfingerFundSats   = uint64(1) // Paper 009/011 & upstream bfinger@v0.9.2: 1-sat unmineable carrier slots
+	DefaultBfingerTreeWidth  = 8         // 8 × 1 = 8 sats total tree lockup (bf\x01 token funded by wallet with change)
 )
 
 var (
@@ -514,17 +514,18 @@ type PersistedBfingerState struct {
 
 // BfingerProducerConfig configures a LightBSV `bfinger` state-token + carrier publisher.
 type BfingerProducerConfig struct {
-	IdentityPubHex string
-	Wallet         sdkwallet.Interface
-	FundTree       CarrierFundFunc
-	SettleToken    func(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error)
-	ResolvePrevTx  func(ctx context.Context, prevTx *transaction.Transaction) error
-	VerifyRoot     func(ctx context.Context, root *chainhash.Hash, height uint32) bool
-	PublishTopic   func(ctx context.Context, topic string, rawBEEF []byte) error
-	LoadState      func() (PersistedBfingerState, bool)
-	SaveState      func(PersistedBfingerState) error
-	LoadPostage    func() (PersistedCarrierTrees, bool)
-	SavePostage    func(PersistedCarrierTrees) error
+	IdentityPubHex     string
+	Wallet             sdkwallet.Interface
+	FundTree           CarrierFundFunc
+	SettleToken        func(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error)
+	FundAndSettleToken func(ctx context.Context, prevTx *transaction.Transaction, prevVout uint32, tokenLock *script.Script, unlocker transaction.UnlockingScriptTemplate) (*transaction.Transaction, *transaction.MerklePath, uint32, error)
+	ResolvePrevTx      func(ctx context.Context, prevTx *transaction.Transaction) error
+	VerifyRoot         func(ctx context.Context, root *chainhash.Hash, height uint32) bool
+	PublishTopic       func(ctx context.Context, topic string, rawBEEF []byte) error
+	LoadState          func() (PersistedBfingerState, bool)
+	SaveState          func(PersistedBfingerState) error
+	LoadPostage        func() (PersistedCarrierTrees, bool)
+	SavePostage        func(PersistedCarrierTrees) error
 }
 
 // BfingerPublishResult summarizes a published `bfinger` profile transition (`K_n` + `O_n`).
@@ -562,8 +563,8 @@ func NewBfingerProducer(cfg BfingerProducerConfig) (*BfingerProducer, error) {
 	if cfg.Wallet == nil {
 		return nil, errors.New("bfinger producer: wallet required")
 	}
-	if cfg.SettleToken == nil {
-		return nil, errors.New("bfinger producer: SettleToken callback required")
+	if cfg.SettleToken == nil && cfg.FundAndSettleToken == nil {
+		return nil, errors.New("bfinger producer: SettleToken or FundAndSettleToken callback required")
 	}
 	p := &BfingerProducer{cfg: cfg}
 	copy(p.idKey[:], pubBytes)
@@ -695,38 +696,15 @@ func (p *BfingerProducer) PublishProfile(ctx context.Context, fields map[string]
 	c := carrier.Commitment(carrierTx)
 
 	// 2. Mint 1-sat state token O_n committing C = txid(K_n) under [1, "bfinger"]/"profile",
-	// spending O_{n-1} (when seq >= 2) plus a dedicated bf\x02 fee slot.
+	// spending O_{n-1} (when seq >= 2) and funding miner fee from the wallet with change back
+	// (upstream bfinger@v0.9.2 / Paper 009), or via a carrier fee slot in unit tests.
 	tokenLock, err := BfingerProfileDerivation.Lock(ctx, p.cfg.Wallet, Originator, [][]byte{BfingerTokenTag, c[:]}, true)
 	if err != nil {
 		return nil, fmt.Errorf("bfinger producer: lock state token: %w", err)
 	}
-	feeSlotTx, feeSlotVout, err := p.postage.SpendSlot(ctx, p.cfg.Wallet)
+	tokTx, mp, err := p.settleProfileToken(ctx, nextSeq, tokenLock)
 	if err != nil {
-		return nil, fmt.Errorf("bfinger producer: spend fee slot for token: %w", err)
-	}
-
-	tokTx := transaction.NewTransaction()
-	if nextSeq >= 2 {
-		prevTokTx, rErr := p.loadPrevTokenTx(ctx)
-		if rErr != nil {
-			return nil, rErr
-		}
-		tokTx.AddInputFromTx(prevTokTx, p.tokenVout, BfingerProfileDerivation.Unlocker(ctx, p.cfg.Wallet, Originator))
-		tokTx.Inputs[len(tokTx.Inputs)-1].SequenceNumber = transaction.MaxTxInSequenceNum
-	}
-	tokTx.AddInputFromTx(feeSlotTx, feeSlotVout, BfingerRecordDerivation.Unlocker(ctx, p.cfg.Wallet, Originator))
-	tokTx.Inputs[len(tokTx.Inputs)-1].SequenceNumber = transaction.MaxTxInSequenceNum
-	tokTx.AddOutput(&transaction.TransactionOutput{
-		Satoshis:      1,
-		LockingScript: tokenLock,
-	})
-	if err := tokTx.Sign(); err != nil {
-		return nil, fmt.Errorf("bfinger producer: sign state token: %w", err)
-	}
-
-	mp, _, err := p.cfg.SettleToken(ctx, tokTx)
-	if err != nil {
-		return nil, fmt.Errorf("bfinger producer: settle state token: %w", err)
+		return nil, err
 	}
 	if mp != nil {
 		tokTx.MerklePath = mp
@@ -770,4 +748,55 @@ func (p *BfingerProducer) PublishProfile(ctx context.Context, fields map[string]
 		CarrierBEEF:   carrierBEEF,
 		TokenBEEF:     tokenBEEF,
 	}, nil
+}
+
+func (p *BfingerProducer) settleProfileToken(ctx context.Context, nextSeq uint64, tokenLock *script.Script) (*transaction.Transaction, *transaction.MerklePath, error) {
+	if p.cfg.FundAndSettleToken != nil {
+		return p.settleProfileTokenWalletFunded(ctx, nextSeq, tokenLock)
+	}
+	feeSlotTx, feeSlotVout, sErr := p.postage.SpendSlot(ctx, p.cfg.Wallet)
+	if sErr != nil {
+		return nil, nil, fmt.Errorf("bfinger producer: spend fee slot for token: %w", sErr)
+	}
+	tokTx := transaction.NewTransaction()
+	if nextSeq >= 2 {
+		prevTokTx, rErr := p.loadPrevTokenTx(ctx)
+		if rErr != nil {
+			return nil, nil, rErr
+		}
+		tokTx.AddInputFromTx(prevTokTx, p.tokenVout, BfingerProfileDerivation.Unlocker(ctx, p.cfg.Wallet, Originator))
+		tokTx.Inputs[len(tokTx.Inputs)-1].SequenceNumber = transaction.MaxTxInSequenceNum
+	}
+	tokTx.AddInputFromTx(feeSlotTx, feeSlotVout, BfingerRecordDerivation.Unlocker(ctx, p.cfg.Wallet, Originator))
+	tokTx.Inputs[len(tokTx.Inputs)-1].SequenceNumber = transaction.MaxTxInSequenceNum
+	tokTx.AddOutput(&transaction.TransactionOutput{
+		Satoshis:      1,
+		LockingScript: tokenLock,
+	})
+	if err := tokTx.Sign(); err != nil {
+		return nil, nil, fmt.Errorf("bfinger producer: sign state token: %w", err)
+	}
+	mp, _, err := p.cfg.SettleToken(ctx, tokTx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bfinger producer: settle state token: %w", err)
+	}
+	return tokTx, mp, nil
+}
+
+func (p *BfingerProducer) settleProfileTokenWalletFunded(ctx context.Context, nextSeq uint64, tokenLock *script.Script) (*transaction.Transaction, *transaction.MerklePath, error) {
+	var prevTokTx *transaction.Transaction
+	var unlocker transaction.UnlockingScriptTemplate
+	if nextSeq >= 2 {
+		var err error
+		prevTokTx, err = p.loadPrevTokenTx(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		unlocker = BfingerProfileDerivation.Unlocker(ctx, p.cfg.Wallet, Originator)
+	}
+	tokTx, mp, _, err := p.cfg.FundAndSettleToken(ctx, prevTokTx, p.tokenVout, tokenLock, unlocker)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bfinger producer: settle state token: %w", err)
+	}
+	return tokTx, mp, nil
 }

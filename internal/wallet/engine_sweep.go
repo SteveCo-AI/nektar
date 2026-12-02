@@ -46,7 +46,7 @@ func (e *Engine) Sweep(ctx context.Context, args SweepArgs) (*SweepResult, error
 	if err != nil {
 		return nil, err
 	}
-	if bal.SpendableCount == 0 || bal.SpendableSats == 0 {
+	if !args.IncludeCarriers && !args.RevokeCarriers && (bal.SpendableCount == 0 || bal.SpendableSats == 0) {
 		return nil, ErrInsufficient
 	}
 	if e.cfg.SpendGuardCheck != nil && !args.OverrideGuard {
@@ -79,8 +79,22 @@ func (e *Engine) Sweep(ctx context.Context, args SweepArgs) (*SweepResult, error
 	}
 
 	allSpending := []string{BasketFuel, BasketReserve, BasketDefault, BasketFunding}
+	if args.IncludeCarriers || args.RevokeCarriers {
+		allSpending = append(allSpending, BasketCarriers)
+	}
+	minCarrierSats := uint64(21) // Skip net-negative 1-sat carrier slots unless RevokeCarriers kill-switch is explicit
+	if args.RevokeCarriers {
+		minCarrierSats = 1
+	}
 	for {
-		batch, _, bErr := e.reserveBasketBatch(ctx, "sweep-"+randomActionRef()[4:], sess.desc, []string{"nektar", "sweep"}, allSpending, 0, sess.maxPerTx)
+		batch, _, bErr := e.reserveBasketBatchFiltered(ctx, basketReserveReq{
+			ref:            "sweep-" + randomActionRef()[4:],
+			desc:           sess.desc,
+			labels:         []string{"nektar", "sweep"},
+			baskets:        allSpending,
+			minCarrierSats: minCarrierSats,
+			maxIn:          sess.maxPerTx,
+		})
 		if bErr != nil {
 			return out, bErr
 		}

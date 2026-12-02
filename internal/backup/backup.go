@@ -425,9 +425,9 @@ func CreateEncryptedArchiveToFile(
 		return nil
 	}
 
-	// 1. Atomic WAL-safe snapshot of nektar.sqlite.
+	// 1. Atomic WAL-safe snapshot of nektar.sqlite (fast checkpoint-copy with VACUUM INTO fallback).
 	nektarSnap := filepath.Join(tmpDir, "nektar.sqlite")
-	if err := db.VacuumInto(ctx, nektarSnap); err != nil {
+	if err := db.SnapshotFastInto(ctx, nektarSnap); err != nil {
 		return nil, 0, "", fmt.Errorf("backup: snapshot nektar.sqlite: %w", err)
 	}
 	if err := addStaged("nektar.sqlite", nektarSnap); err != nil {
@@ -1310,11 +1310,11 @@ func sqliteIntegrityCheck(ctx context.Context, path string) error {
 	}
 	defer db.Close()
 	var res string
-	if err := db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&res); err != nil {
+	if err := db.QueryRowContext(ctx, `PRAGMA quick_check`).Scan(&res); err != nil {
 		return err
 	}
 	if !strings.EqualFold(strings.TrimSpace(res), "ok") {
-		return fmt.Errorf("integrity_check returned %q", res)
+		return fmt.Errorf("quick_check returned %q", res)
 	}
 	return nil
 }

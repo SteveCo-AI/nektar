@@ -45,8 +45,8 @@ const (
 	blogsMaxIntervalBatches  = 1 << 16
 	BlogsEncodingLines       = uint64(1)
 	BlogsProfileFull         = uint64(1)
-	DefaultBlogsFundingSats  = uint64(200) // Covers miner fee for mined bla\x01 interval anchors (100 sat/KB policy)
-	DefaultBlogsTreeWidth    = 4           // 4 × 200 = 800 sats total tree lockup (80x cheaper than legacy 256 × 250 = 64,000 sats)
+	DefaultBlogsFundingSats  = uint64(1) // Paper 009/016 & blogs@v0.7.2: 1-sat unmineable carrier slots
+	DefaultBlogsTreeWidth    = 8         // 8 × 1 = 8 sats total tree lockup (bla\x01 anchors funded by wallet with change)
 )
 
 var (
@@ -459,17 +459,18 @@ type BlogsAnchorResult struct {
 
 // BlogsStreamConfig configures a stateful LightBSV `blogs` stream producer.
 type BlogsStreamConfig struct {
-	Stream         string
-	IdentityPubHex string
-	Wallet         sdkwallet.Interface
-	FundTree       CarrierFundFunc
-	SettleAnchor   func(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error)
-	VerifyRoot     func(ctx context.Context, root *chainhash.Hash, height uint32) bool
-	PublishTopic   func(ctx context.Context, topic string, beef []byte) error
-	LoadState      func() (PersistedBlogsStreamState, bool)
-	SaveState      func(PersistedBlogsStreamState) error
-	LoadPostage    func() (PersistedCarrierTrees, bool)
-	SavePostage    func(PersistedCarrierTrees) error
+	Stream              string
+	IdentityPubHex      string
+	Wallet              sdkwallet.Interface
+	FundTree            CarrierFundFunc
+	SettleAnchor        func(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error)
+	FundAndSettleAnchor func(ctx context.Context, prevTx *transaction.Transaction, prevVout uint32, anchorLock *script.Script, unlocker transaction.UnlockingScriptTemplate) (*transaction.Transaction, *transaction.MerklePath, uint32, error)
+	VerifyRoot          func(ctx context.Context, root *chainhash.Hash, height uint32) bool
+	PublishTopic        func(ctx context.Context, topic string, beef []byte) error
+	LoadState           func() (PersistedBlogsStreamState, bool)
+	SaveState           func(PersistedBlogsStreamState) error
+	LoadPostage         func() (PersistedCarrierTrees, bool)
+	SavePostage         func(PersistedCarrierTrees) error
 }
 
 // BlogsStreamProducer emits `blb\x01` carrier batches and `bla\x01` RFC 6962 interval anchors onto `tm_log_<stream>`.
@@ -662,8 +663,8 @@ func (p *BlogsStreamProducer) FlushAnchor(ctx context.Context) (*BlogsAnchorResu
 	if len(p.pendingCommits) == 0 {
 		return nil, nil
 	}
-	if p.cfg.SettleAnchor == nil {
-		return nil, errors.New("blogs producer: SettleAnchor callback required to mine interval anchor")
+	if p.cfg.SettleAnchor == nil && p.cfg.FundAndSettleAnchor == nil {
+		return nil, errors.New("blogs producer: SettleAnchor or FundAndSettleAnchor callback required to mine interval anchor")
 	}
 
 	nextInterval := p.interval + 1
@@ -690,34 +691,9 @@ func (p *BlogsStreamProducer) FlushAnchor(ctx context.Context) (*BlogsAnchorResu
 	if err != nil {
 		return nil, fmt.Errorf("blogs producer: lock anchor token: %w", err)
 	}
-
-	fundTx, fundVout, err := p.postage.SpendSlot(ctx, p.cfg.Wallet)
+	tx, mp, err := p.settleIntervalAnchorToken(ctx, nextInterval, lock)
 	if err != nil {
-		return nil, fmt.Errorf("blogs producer: spend funding slot for anchor: %w", err)
-	}
-
-	tx := transaction.NewTransaction()
-	if nextInterval > 1 {
-		prevTx, rErr := transaction.NewTransactionFromHex(p.prevAnchorRawHex)
-		if rErr != nil {
-			return nil, fmt.Errorf("blogs producer: rebuild previous anchor tx: %w", rErr)
-		}
-		tx.AddInputFromTx(prevTx, p.prevAnchorVout, BlogsAnchorDerivation.Unlocker(ctx, p.cfg.Wallet, Originator))
-		tx.Inputs[len(tx.Inputs)-1].SequenceNumber = transaction.MaxTxInSequenceNum
-	}
-	tx.AddInputFromTx(fundTx, fundVout, BlogsBatchDerivation.Unlocker(ctx, p.cfg.Wallet, Originator))
-	tx.Inputs[len(tx.Inputs)-1].SequenceNumber = transaction.MaxTxInSequenceNum
-	tx.AddOutput(&transaction.TransactionOutput{
-		Satoshis:      1,
-		LockingScript: lock,
-	})
-	if err := tx.Sign(); err != nil {
-		return nil, fmt.Errorf("blogs producer: sign anchor token tx: %w", err)
-	}
-
-	mp, _, err := p.cfg.SettleAnchor(ctx, tx)
-	if err != nil {
-		return nil, fmt.Errorf("blogs producer: settle anchor token tx: %w", err)
+		return nil, err
 	}
 	if mp != nil {
 		tx.MerklePath = mp
@@ -756,6 +732,57 @@ func (p *BlogsStreamProducer) FlushAnchor(ctx context.Context) (*BlogsAnchorResu
 		Anchor:      anchor,
 		Commitments: commits,
 	}, nil
+}
+
+func (p *BlogsStreamProducer) settleIntervalAnchorToken(ctx context.Context, nextInterval uint64, lock *script.Script) (*transaction.Transaction, *transaction.MerklePath, error) {
+	if p.cfg.FundAndSettleAnchor != nil {
+		return p.settleIntervalAnchorWalletFunded(ctx, nextInterval, lock)
+	}
+	fundTx, fundVout, sErr := p.postage.SpendSlot(ctx, p.cfg.Wallet)
+	if sErr != nil {
+		return nil, nil, fmt.Errorf("blogs producer: spend funding slot for anchor: %w", sErr)
+	}
+	tx := transaction.NewTransaction()
+	if nextInterval > 1 {
+		prevTx, rErr := transaction.NewTransactionFromHex(p.prevAnchorRawHex)
+		if rErr != nil {
+			return nil, nil, fmt.Errorf("blogs producer: rebuild previous anchor tx: %w", rErr)
+		}
+		tx.AddInputFromTx(prevTx, p.prevAnchorVout, BlogsAnchorDerivation.Unlocker(ctx, p.cfg.Wallet, Originator))
+		tx.Inputs[len(tx.Inputs)-1].SequenceNumber = transaction.MaxTxInSequenceNum
+	}
+	tx.AddInputFromTx(fundTx, fundVout, BlogsBatchDerivation.Unlocker(ctx, p.cfg.Wallet, Originator))
+	tx.Inputs[len(tx.Inputs)-1].SequenceNumber = transaction.MaxTxInSequenceNum
+	tx.AddOutput(&transaction.TransactionOutput{
+		Satoshis:      1,
+		LockingScript: lock,
+	})
+	if err := tx.Sign(); err != nil {
+		return nil, nil, fmt.Errorf("blogs producer: sign anchor token tx: %w", err)
+	}
+	mp, _, err := p.cfg.SettleAnchor(ctx, tx)
+	if err != nil {
+		return nil, nil, fmt.Errorf("blogs producer: settle anchor token tx: %w", err)
+	}
+	return tx, mp, nil
+}
+
+func (p *BlogsStreamProducer) settleIntervalAnchorWalletFunded(ctx context.Context, nextInterval uint64, lock *script.Script) (*transaction.Transaction, *transaction.MerklePath, error) {
+	var prevTx *transaction.Transaction
+	var unlocker transaction.UnlockingScriptTemplate
+	if nextInterval > 1 {
+		var err error
+		prevTx, err = transaction.NewTransactionFromHex(p.prevAnchorRawHex)
+		if err != nil {
+			return nil, nil, fmt.Errorf("blogs producer: rebuild previous anchor tx: %w", err)
+		}
+		unlocker = BlogsAnchorDerivation.Unlocker(ctx, p.cfg.Wallet, Originator)
+	}
+	tx, mp, _, err := p.cfg.FundAndSettleAnchor(ctx, prevTx, p.prevAnchorVout, lock, unlocker)
+	if err != nil {
+		return nil, nil, fmt.Errorf("blogs producer: settle anchor token tx: %w", err)
+	}
+	return tx, mp, nil
 }
 
 // FundCarrierTreeFromOutputs is a convenience helper building outputs for CarrierFundFunc.

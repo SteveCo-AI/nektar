@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
@@ -147,6 +148,10 @@ func openPureGoSQLite(ctx context.Context, dbPath string, inMemory bool) (*sql.D
 		_ = sqlDB.Close()
 		return nil, nil, fmt.Errorf("wallet: apply schema: %w", err)
 	}
+	if err := migrateWalletSchema(ctx, sqlDB); err != nil {
+		_ = sqlDB.Close()
+		return nil, nil, err
+	}
 
 	readDB := sqlDB
 	if !isMem {
@@ -165,6 +170,29 @@ func openPureGoSQLite(ctx context.Context, dbPath string, inMemory bool) (*sql.D
 		}
 	}
 	return sqlDB, readDB, nil
+}
+
+const latestWalletSchemaVersion = 2
+
+func migrateWalletSchema(ctx context.Context, sqlDB *sql.DB) error {
+	var ver int
+	if err := sqlDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil {
+		return fmt.Errorf("wallet: read user_version: %w", err)
+	}
+	if ver >= latestWalletSchemaVersion {
+		return nil
+	}
+	if ver < 2 {
+		// Idempotently add last_checked_tip to existing wallet.sqlite databases (fresh DBs already have it).
+		if _, err := sqlDB.ExecContext(ctx, `ALTER TABLE wallet_txs ADD COLUMN last_checked_tip INTEGER NOT NULL DEFAULT 0`); err != nil &&
+			!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+			return fmt.Errorf("wallet: migrate last_checked_tip: %w", err)
+		}
+	}
+	if _, err := sqlDB.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, latestWalletSchemaVersion)); err != nil {
+		return fmt.Errorf("wallet: set user_version: %w", err)
+	}
+	return nil
 }
 
 const numTxLRUShards = 64

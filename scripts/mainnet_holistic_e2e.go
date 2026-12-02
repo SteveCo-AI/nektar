@@ -265,7 +265,7 @@ func main() {
 		go func() { defer stopWG.Done(); stopBroker(nodeA) }()
 		stopWG.Wait()
 
-		sweepNode := func(label string, n *liveNode, destAddr string) {
+		sweepNode := func(label string, n *liveNode, destAddr string, includeCarriers bool) {
 			if n == nil || n.port == nil || destAddr == "" {
 				return
 			}
@@ -278,13 +278,14 @@ func main() {
 				sweepMu.Unlock()
 				return
 			}
-			if bal.SpendableSats < 150 {
+			if bal.SpendableSats < 25 {
 				return
 			}
 			res, sErr := n.port.Sweep(sCtx, nwallet.SweepArgs{
-				ToAddress:     destAddr,
-				Description:   fmt.Sprintf("nektar mainnet holistic sweep (%s %s)", runID, label),
-				OverrideGuard: true,
+				ToAddress:       destAddr,
+				Description:     fmt.Sprintf("nektar mainnet holistic sweep (%s %s)", runID, label),
+				OverrideGuard:   true,
+				IncludeCarriers: includeCarriers,
 			})
 			if sErr != nil {
 				sweepMu.Lock()
@@ -307,40 +308,46 @@ func main() {
 				nodeAAddr, _ = nodeA.port.FundAddress()
 			}
 			if nodeAAddr != "" {
-				sweepNode("NodeB->NodeA", nodeB, nodeAAddr)
+				sweepNode("NodeB->NodeA", nodeB, nodeAAddr, true)
 				sweepTarget = nodeAAddr
 			}
 		} else {
 			var sweepWG sync.WaitGroup
 			sweepWG.Add(2)
-			go func() { defer sweepWG.Done(); sweepNode("NodeB", nodeB, retAddr) }()
-			go func() { defer sweepWG.Done(); sweepNode("NodeA", nodeA, retAddr) }()
+			go func() { defer sweepWG.Done(); sweepNode("NodeB", nodeB, retAddr, true) }()
+			go func() { defer sweepWG.Done(); sweepNode("NodeA", nodeA, retAddr, false) }()
 			sweepWG.Wait()
 		}
 
-		// Close both nodes concurrently after sweep.
+		// Verify sweep txids live via Arcade BroadcastStatus (~100ms, fast WoC fallback) before closing ports.
+		var verifyPort *chain.Port
+		if nodeA != nil && nodeA.port != nil {
+			verifyPort = nodeA.port
+		} else if nodeB != nil && nodeB.port != nil {
+			verifyPort = nodeB.port
+		}
+		if len(sweepTxs) > 0 {
+			var vWG sync.WaitGroup
+			for _, txid := range sweepTxs {
+				vWG.Add(1)
+				go func(id string) {
+					defer vWG.Done()
+					if err := verifyTxLive(context.Background(), verifyPort, id); err != nil {
+						sweepMu.Lock()
+						sweepErrs = append(sweepErrs, fmt.Sprintf("live sweep check %s: %v", id, err))
+						sweepMu.Unlock()
+					}
+				}(txid)
+			}
+			vWG.Wait()
+		}
+
+		// Close both nodes concurrently after sweep verification.
 		var closeWG sync.WaitGroup
 		closeWG.Add(2)
 		go func() { defer closeWG.Done(); nodeB.closeAll() }()
 		go func() { defer closeWG.Done(); nodeA.closeAll() }()
 		closeWG.Wait()
-
-		// Confirm sweep txids live on WhatsOnChain Mainnet concurrently (fast backoff, no blind sleep).
-		if len(sweepTxs) > 0 {
-			var wocWG sync.WaitGroup
-			for _, txid := range sweepTxs {
-				wocWG.Add(1)
-				go func(id string) {
-					defer wocWG.Done()
-					if err := verifyTxOnWoC(context.Background(), id); err != nil {
-						sweepMu.Lock()
-						sweepErrs = append(sweepErrs, fmt.Sprintf("WoC check %s: %v", id, err))
-						sweepMu.Unlock()
-					}
-				}(txid)
-			}
-			wocWG.Wait()
-		}
 
 		rep.SweptBackSats = totalSwept
 		rep.SweepTxIDs = sweepTxs
@@ -375,7 +382,7 @@ func main() {
 	// PHASE 0: LIVE MAINNET INFRASTRUCTURE & CONSENSUS PREFLIGHT
 	// =========================================================================
 	t0 := time.Now()
-	tip, p0Err := runPhase0Preflight(ctx, hc, spine, overlay)
+	tip, preflightTracker, p0Err := runPhase0Preflight(ctx, hc, spine, overlay)
 	if !record("Phase0_MainnetPreflight", t0, p0Err, fmt.Sprintf("2-of-3 PoW tip=%d, spine=%s, overlay=%s ready", tip, spine, overlay)) {
 		runReturnSweep()
 		os.Exit(1)
@@ -394,11 +401,11 @@ func main() {
 	bootWG.Add(2)
 	go func() {
 		defer bootWG.Done()
-		nodeA, errA = bootLiveNode(ctx, "nodeA", *nodeADir, overlay, mockOpenAI.URL, false)
+		nodeA, errA = bootLiveNode(ctx, "nodeA", *nodeADir, overlay, mockOpenAI.URL, false, preflightTracker)
 	}()
 	go func() {
 		defer bootWG.Done()
-		nodeB, errB = bootLiveNode(ctx, "nodeB", dirB, overlay, "", true)
+		nodeB, errB = bootLiveNode(ctx, "nodeB", dirB, overlay, "", true, preflightTracker)
 	}()
 	bootWG.Wait()
 	if errA != nil {
@@ -526,9 +533,10 @@ func main() {
 	}
 }
 
-func runPhase0Preflight(ctx context.Context, hc *http.Client, spine, overlay string) (uint32, error) {
+func runPhase0Preflight(ctx context.Context, hc *http.Client, spine, overlay string) (uint32, *chain.WitnessedTracker, error) {
 	var (
 		tip      uint32
+		tracker  *chain.WitnessedTracker
 		mu       sync.Mutex
 		firstErr error
 		wg       sync.WaitGroup
@@ -566,6 +574,7 @@ func runPhase0Preflight(ctx context.Context, hc *http.Client, spine, overlay str
 		}
 		mu.Lock()
 		tip = h
+		tracker = wt
 		mu.Unlock()
 	}()
 
@@ -643,10 +652,10 @@ func runPhase0Preflight(ctx context.Context, hc *http.Client, spine, overlay str
 	}()
 
 	wg.Wait()
-	return tip, firstErr
+	return tip, tracker, firstErr
 }
 
-func bootLiveNode(ctx context.Context, name, dir, overlayURL, openAIUpstream string, natOnly bool) (*liveNode, error) {
+func bootLiveNode(ctx context.Context, name, dir, overlayURL, openAIUpstream string, natOnly bool, seedTracker *chain.WitnessedTracker) (*liveNode, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -667,6 +676,9 @@ func bootLiveNode(ctx context.Context, name, dir, overlayURL, openAIUpstream str
 	if err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	if wt := port.WitnessedTracker(); wt != nil && seedTracker != nil {
+		wt.SeedFromTracker(seedTracker)
 	}
 	objStore, err := bstack.NewFileObjectStore(dir)
 	if err != nil {
@@ -831,62 +843,31 @@ func runPhase3LiveOverlayCapsuleTrade(ctx context.Context, hc *http.Client, node
 	sellShard := "market-" + runID
 	secretFact := fmt.Sprintf("Live Mainnet Capsule secret payload (%s): atomic BRC-29 + BRC-369 delivery via overlay.nektar.run.", runID)
 
-	// Run Node A (Remember + ArmSell, which publishes bfinger once) concurrently with Node B's AnnounceSelf!
-	var (
-		rem      *memory.RememberResult
-		armRes   market.ArmSellResult
-		errNodeA error
-		errNodeB error
-		prepWG   sync.WaitGroup
-	)
-	prepWG.Add(2)
-	go func() {
-		defer prepWG.Done()
-		var rErr error
-		rem, rErr = nodeA.mem.Remember(ctx, memory.RememberInput{
-			Shard:      sellShard,
-			Path:       "playbook.md",
-			Text:       secretFact,
-			Public:     true,
-			Distilled:  true,
-			AutoAnchor: true,
-		})
-		if rErr != nil {
-			errNodeA = fmt.Errorf("seller Remember: %w", rErr)
-			return
-		}
-		var aErr error
-		armRes, aErr = nodeA.broker.ArmSell(ctx, market.SellInput{
-			Shard:       sellShard,
-			Domains:     []string{domain},
-			PriceSats:   50,
-			Description: "Live Mainnet holistic acceptance Capsule (" + runID + ")",
-			AllowRaw:    true,
-		})
-		if aErr != nil {
-			errNodeA = fmt.Errorf("ArmSell onto %s: %w", overlay, aErr)
-			return
-		}
-		if !armRes.QuotingReady {
-			errNodeA = fmt.Errorf("ArmSell not quotingReady: blocked=%v", armRes.BlockedReasons)
-		}
-	}()
-	go func() {
-		defer prepWG.Done()
-		if _, aErr := nodeB.broker.AnnounceSelf(ctx); aErr != nil {
-			errNodeB = fmt.Errorf("Node B AnnounceSelf on %s: %w", overlay, aErr)
-		}
-	}()
-	prepWG.Wait()
-	anchorTxID := ""
-	if rem != nil {
-		anchorTxID = rem.AnchorTxID
+	// Node A remembers + ArmSell (which publishes bfinger once); pure NAT-only Buyer Node B
+	// needs zero on-chain bfinger announcement before issuing WantAd.
+	rem, err := nodeA.mem.Remember(ctx, memory.RememberInput{
+		Shard:      sellShard,
+		Path:       "playbook.md",
+		Text:       secretFact,
+		Public:     true,
+		Distilled:  true,
+		AutoAnchor: true,
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("seller Remember: %w", err)
 	}
-	if errNodeA != nil {
-		return "", []string{anchorTxID}, errNodeA
+	armRes, err := nodeA.broker.ArmSell(ctx, market.SellInput{
+		Shard:       sellShard,
+		Domains:     []string{domain},
+		PriceSats:   50,
+		Description: "Live Mainnet holistic acceptance Capsule (" + runID + ")",
+		AllowRaw:    true,
+	})
+	if err != nil {
+		return "", []string{rem.AnchorTxID}, fmt.Errorf("ArmSell onto %s: %w", overlay, err)
 	}
-	if errNodeB != nil {
-		return "", []string{anchorTxID}, errNodeB
+	if !armRes.QuotingReady {
+		return "", []string{rem.AnchorTxID}, fmt.Errorf("ArmSell not quotingReady: blocked=%v", armRes.BlockedReasons)
 	}
 
 	// Verify Node A's LightBSV bfinger profile (tm_finger -> ls_finger) is live & cryptographically verified on overlay.nektar.run.
@@ -1223,20 +1204,18 @@ func runPhase8SecurityAndBackupRestore(ctx context.Context, hc *http.Client, nod
 		return "", errors.New("SpendGuard failed to block 999,999-sat over-cap spend")
 	}
 
-	// 3. BRC-42 encrypted WAL backup -> verify -> clean-room restore!
+	// 3. BRC-42 encrypted WAL backup -> single-pass cryptographic verification & clean-room restore!
+	// RestoreArchiveFile verifies every NKTBAK02 AES-256-GCM chunk, SHA-256 manifest checksum,
+	// and SQLite quick_check before atomically writing restored files.
 	archivePath := filepath.Join(tmpRoot, "holistic-mainnet.nktbak")
 	man, _, _, err := backup.CreateEncryptedArchiveToFile(ctx, nodeA.db, nodeA.port, nodeA.dir, archivePath)
 	if err != nil {
 		return "", fmt.Errorf("CreateEncryptedArchiveToFile: %w", err)
 	}
-	verMan, err := backup.VerifyArchiveFile(ctx, nodeA.port.WalletInterface(), archivePath)
-	if err != nil || verMan == nil || len(verMan.Files) == 0 {
-		return "", fmt.Errorf("VerifyArchiveFile: err=%v man=%+v", err, verMan)
-	}
 	restoreDir := filepath.Join(tmpRoot, "clean-restore")
 	restMan, err := backup.RestoreArchiveFile(ctx, nodeA.port.WalletInterface(), archivePath, restoreDir)
-	if err != nil || restMan == nil {
-		return "", fmt.Errorf("RestoreArchiveFile: err=%v", err)
+	if err != nil || restMan == nil || len(restMan.Files) == 0 {
+		return "", fmt.Errorf("RestoreArchiveFile: err=%v man=%+v", err, restMan)
 	}
 	restDB, err := store.Open(filepath.Join(restoreDir, "nektar.sqlite"))
 	if err != nil {

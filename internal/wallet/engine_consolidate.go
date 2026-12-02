@@ -220,6 +220,16 @@ func toReservedSlice(items []reservedBatchItem) []reservedUTXO {
 	return out
 }
 
+type basketReserveReq struct {
+	ref            string
+	desc           string
+	labels         []string
+	baskets        []string
+	belowSats      uint64
+	minCarrierSats uint64
+	maxIn          int
+}
+
 func (e *Engine) reserveBasketBatch(
 	ctx context.Context,
 	ref, desc string,
@@ -228,6 +238,33 @@ func (e *Engine) reserveBasketBatch(
 	belowSats uint64,
 	maxIn int,
 ) ([]reservedBatchItem, uint64, error) {
+	return e.reserveBasketBatchFiltered(ctx, basketReserveReq{
+		ref: ref, desc: desc, labels: labels, baskets: baskets, belowSats: belowSats, maxIn: maxIn,
+	})
+}
+
+func (e *Engine) isEligibleBasketUTXO(u reservedUTXO, isCB int, blkH, tip uint32, maxDepth int, req basketReserveReq) bool {
+	if e.isInFlightLocked(u.ID) || !slices.Contains(req.baskets, u.Basket) {
+		return false
+	}
+	if u.Basket == BasketCarriers {
+		if req.minCarrierSats > 0 && u.Satoshis < req.minCarrierSats {
+			return false
+		}
+		if _, ok := carrierFundingDerivationForScript(u.LockingScript); !ok {
+			return false
+		}
+	}
+	if req.belowSats > 0 && u.Satoshis >= req.belowSats {
+		return false
+	}
+	if isCB != 0 && tip > 0 && uint64(blkH)+bwallet.CoinbaseMaturity > uint64(tip) {
+		return false
+	}
+	return u.UTXOStatus == "mined" || u.UnprovenDepth < maxDepth
+}
+
+func (e *Engine) reserveBasketBatchFiltered(ctx context.Context, req basketReserveReq) ([]reservedBatchItem, uint64, error) {
 	tip := e.currentTipBestEffort(ctx)
 	maxDepth := e.svc.maxDepth()
 
@@ -270,24 +307,12 @@ func (e *Engine) reserveBasketBatch(
 		); sErr != nil {
 			return nil, 0, sErr
 		}
-		if e.isInFlightLocked(u.ID) {
-			continue
-		}
-		if !slices.Contains(baskets, u.Basket) {
-			continue
-		}
-		if belowSats > 0 && u.Satoshis >= belowSats {
-			continue
-		}
-		if isCB != 0 && tip > 0 && uint64(blkH)+bwallet.CoinbaseMaturity > uint64(tip) {
-			continue
-		}
-		if u.UTXOStatus != "mined" && u.UnprovenDepth >= maxDepth {
+		if !e.isEligibleBasketUTXO(u, isCB, blkH, tip, maxDepth, req) {
 			continue
 		}
 		picked = append(picked, u)
 		sum += u.Satoshis
-		if maxIn > 0 && len(picked) >= maxIn {
+		if req.maxIn > 0 && len(picked) >= req.maxIn {
 			break
 		}
 	}
@@ -298,6 +323,7 @@ func (e *Engine) reserveBasketBatch(
 	if len(picked) == 0 {
 		return nil, 0, nil
 	}
+	ref, desc, labels := req.ref, req.desc, req.labels
 
 	now := time.Now().Unix()
 	txRes, err := dbTx.ExecContext(ctx, `

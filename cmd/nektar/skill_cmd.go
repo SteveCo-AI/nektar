@@ -51,8 +51,8 @@ func cmdSkillPublish(args []string) error {
 	textMode := fs.Bool("text", false, "use printable UTF-8 text schema instead of strict JSON object default")
 	inRegex := fs.String("input-regex", "", "optional anchored Go-RE2 input pattern")
 	outRegex := fs.String("output-regex", "", "optional anchored Go-RE2 output pattern")
-	inSchemaFlag := fs.String("input-schema", "", "optional JSON Schema for input (inline JSON or @file.json)")
-	outSchemaFlag := fs.String("output-schema", "", "optional JSON Schema for output (inline JSON or @file.json)")
+	inSchemaFlag := fs.String("input-schema", "", "path to JSON Schema file for skill input")
+	outSchemaFlag := fs.String("output-schema", "", "path to JSON Schema file for skill output")
 	maxIn := fs.Uint("max-input-bytes", 0, "max input bytes (default 65536, max 262144)")
 	maxOut := fs.Uint("max-output-bytes", 0, "max output bytes (default 65536, max 1048576)")
 	mode := fs.String("mode", "", "execution mode: hosted (HTTP 402, zero TEE hardware), tee-only (AMD SEV-SNP), or both")
@@ -84,11 +84,11 @@ func cmdSkillPublish(args []string) error {
 	if strings.TrimSpace(*domains) != "" {
 		domList = strings.Split(*domains, ",")
 	}
-	inSchema, err := loadInlineOrFileJSON(*inSchemaFlag)
+	inSchema, err := loadSchemaFile(*inSchemaFlag)
 	if err != nil {
 		return fmt.Errorf("--input-schema: %w", err)
 	}
-	outSchema, err := loadInlineOrFileJSON(*outSchemaFlag)
+	outSchema, err := loadSchemaFile(*outSchemaFlag)
 	if err != nil {
 		return fmt.Errorf("--output-schema: %w", err)
 	}
@@ -333,24 +333,19 @@ func cmdSkillRun(args []string) error {
 	})
 }
 
-func loadInlineOrFileJSON(spec string) (json.RawMessage, error) {
-	spec = strings.TrimSpace(spec)
-	if spec == "" {
+func loadSchemaFile(path string) (json.RawMessage, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
 		return nil, nil
 	}
-	var raw []byte
-	if path, isFile := strings.CutPrefix(spec, "@"); isFile {
-		b, err := os.ReadFile(strings.TrimSpace(path))
-		if err != nil {
-			return nil, err
-		}
-		raw = b
-	} else {
-		raw = []byte(spec)
+	path = strings.TrimPrefix(path, "@")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
 	raw = bytes.TrimSpace(raw)
-	if !json.Valid(raw) {
-		return nil, errors.New("must be valid JSON")
+	if err := sandbox.ValidateJSONSchemaDefinition(json.RawMessage(raw)); err != nil {
+		return nil, err
 	}
 	return json.RawMessage(raw), nil
 }

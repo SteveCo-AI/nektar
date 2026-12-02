@@ -281,6 +281,17 @@ func (s *Service) PublishTEESkill(ctx context.Context, in PublishTEESkillInput) 
 	if err != nil {
 		return nil, fmt.Errorf("memory: commit encrypted skill wasm: %w", err)
 	}
+	if err := s.commitSkillSchemaFiles(ctx, skillSchemaFileParams{
+		shard:        shard,
+		safeName:     safeName,
+		safeVer:      safeVer,
+		name:         name,
+		version:      version,
+		inputSchema:  in.InputSchema,
+		outputSchema: in.OutputSchema,
+	}); err != nil {
+		return nil, err
+	}
 
 	man, err := s.buildAndSignTEESkillManifest(ctx, manifestBuildParams{
 		in:               in,
@@ -330,6 +341,46 @@ func (s *Service) PublishTEESkill(ctx context.Context, in PublishTEESkillInput) 
 		return nil, err
 	}
 	return &entry, nil
+}
+
+type skillSchemaFileParams struct {
+	shard        string
+	safeName     string
+	safeVer      string
+	name         string
+	version      string
+	inputSchema  json.RawMessage
+	outputSchema json.RawMessage
+}
+
+func (s *Service) commitSkillSchemaFiles(ctx context.Context, p skillSchemaFileParams) error {
+	commitOne := func(kind string, raw json.RawMessage) error {
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" || trimmed == "null" {
+			return nil
+		}
+		if err := sandbox.ValidateJSONSchemaDefinition(raw); err != nil {
+			return fmt.Errorf("memory: invalid %s schema: %w", kind, err)
+		}
+		schemaPath := fmt.Sprintf("skills/%s/%s-%s.%s.schema.json", p.safeName, p.safeName, p.safeVer, kind)
+		if _, err := s.Remember(ctx, RememberInput{
+			Shard:         p.shard,
+			Path:          schemaPath,
+			MediaType:     "application/schema+json",
+			Text:          trimmed,
+			Blob:          []byte(trimmed),
+			Class:         "active_skill_schema",
+			Public:        true,
+			CommitMessage: fmt.Sprintf("skill: commit %s schema %s@%s", kind, p.name, p.version),
+		}); err != nil {
+			return fmt.Errorf("memory: commit %s schema file: %w", kind, err)
+		}
+		return nil
+	}
+	if err := commitOne("input", p.inputSchema); err != nil {
+		return err
+	}
+	return commitOne("output", p.outputSchema)
 }
 
 type manifestBuildParams struct {

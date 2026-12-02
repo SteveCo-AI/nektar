@@ -428,26 +428,29 @@ func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string
 	defer cancel()
 	// External LLM disclosure: strictly Level 0 + Cedar "disclose" + never Borg secrets + never tainted external market text.
 	proxyPrincipal := policy.Principal{Type: "Agent", ID: "llm-proxy", Level: 0}
+	excludeCode := []string{"repo-", "code-"}
 	_, frags, err := a.mem.RecallAllShards(rCtx, memory.RecallInput{
-		Shard:           shard,
-		Query:           prompt,
-		Principal:       proxyPrincipal,
-		Action:          "disclose",
-		DisallowBorg:    true,
-		DisallowPrivate: publicOnly,
-		Limit:           8,
+		Shard:                shard,
+		Query:                prompt,
+		Principal:            proxyPrincipal,
+		Action:               "disclose",
+		DisallowBorg:         true,
+		DisallowPrivate:      publicOnly,
+		ExcludeShardPrefixes: excludeCode,
+		Limit:                8,
 	})
 	if err != nil {
 		return "", 0
 	}
 	if len(frags) == 0 && strings.TrimSpace(prompt) != "" {
 		_, frags, _ = a.mem.RecallAllShards(rCtx, memory.RecallInput{
-			Shard:           shard,
-			Principal:       proxyPrincipal,
-			Action:          "disclose",
-			DisallowBorg:    true,
-			DisallowPrivate: publicOnly,
-			Limit:           4,
+			Shard:                shard,
+			Principal:            proxyPrincipal,
+			Action:               "disclose",
+			DisallowBorg:         true,
+			DisallowPrivate:      publicOnly,
+			ExcludeShardPrefixes: excludeCode,
+			Limit:                4,
 		})
 	}
 	var kept []memory.RecalledFragment

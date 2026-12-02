@@ -37,9 +37,10 @@ type RecallInput struct {
 	Principal           policy.Principal   `json:"principal,omitempty"`
 	Clearance           *lattice.Clearance `json:"clearance,omitempty"`
 	CallerPub           string             `json:"callerPub,omitempty"`
-	Action              string             `json:"-"` // internal Cedar action ("read" default, or "disclose")
-	DisallowBorg        bool               `json:"-"` // internal: when true, Borg-encrypted fragments are skipped
-	DisallowPrivate     bool               `json:"-"` // internal: when true, CLKA-encrypted fragments are skipped
+	Action               string             `json:"-"` // internal Cedar action ("read" default, or "disclose")
+	DisallowBorg         bool               `json:"-"` // internal: when true, Borg-encrypted fragments are skipped
+	DisallowPrivate      bool               `json:"-"` // internal: when true, CLKA-encrypted fragments are skipped
+	ExcludeShardPrefixes []string           `json:"-"` // internal: skip matching shard prefixes before scanning in RecallAllShards
 	IncludeSuperseded    bool               `json:"includeSuperseded,omitempty"`
 	VerifySPV            bool               `json:"verifySpv,omitempty"`
 	AllowUnanchoredDraft bool               `json:"allowUnanchoredDraft,omitempty"` // explicit opt-in to inspect unanchored BatchN<0 staging drafts
@@ -379,6 +380,9 @@ func (s *Service) normalizeRecallDefaults(in *RecallInput) (policy.Principal, st
 // When AtCommit (or a non-main Branch) is specified, performs epistemic time-travel recall
 // against the exact immutable TreeObject at that commit/branch.
 func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragment, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.TouchActivity()
 	principal, action, callerPub := s.normalizeRecallDefaults(&in)
 	if err := ValidateShardName(in.Shard, false); err != nil {
@@ -430,7 +434,10 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 	}
 
 	var out []RecalledFragment
-	for _, r := range records {
+	for i, r := range records {
+		if i&31 == 0 && ctx.Err() != nil {
+			return out, ctx.Err()
+		}
 		if r.Forgotten || (!in.IncludeSuperseded && superseded[r.Seq] > 0) {
 			continue
 		}
@@ -663,7 +670,10 @@ func scoreBM25Batch(query string, texts []string) []float64 {
 
 func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx recallQueryCtx) []RecalledFragment {
 	var matched []authorizedRecallRecord
-	for _, r := range qctx.records {
+	for i, r := range qctx.records {
+		if i&31 == 0 && ctx.Err() != nil {
+			break
+		}
 		if r.Forgotten || (!in.IncludeSuperseded && qctx.superseded[r.Seq] > 0) {
 			continue
 		}

@@ -743,43 +743,59 @@ func runPhase3LiveOverlayCapsuleTrade(ctx context.Context, hc *http.Client, node
 	if err != nil {
 		return "", []string{rem.AnchorTxID}, fmt.Errorf("ArmSell onto %s: %w", overlay, err)
 	}
+	if !armRes.QuotingReady {
+		return "", []string{rem.AnchorTxID}, fmt.Errorf("ArmSell not quotingReady: blocked=%v", armRes.BlockedReasons)
+	}
 
-	// Verify live OfferAd is indexed on https://overlay.nektar.run via POST /lookup (ls_nektar).
-	lookupBody := fmt.Sprintf(`{"service":"ls_nektar","query":{"class":"live","domain":%q,"limit":10}}`, domain)
-	var foundLiveOffer bool
+	// Verify Node A's LightBSV bfinger profile (tm_finger -> ls_finger) is live & cryptographically verified on overlay.nektar.run.
+	var fingerVerified bool
 	for attempt := 0; attempt < 6; attempt++ {
-		lResp, lErr := hc.Post(overlay+"/lookup", "application/json", strings.NewReader(lookupBody))
-		if lErr == nil && lResp.StatusCode == http.StatusOK {
-			raw, _ := io.ReadAll(io.LimitReader(lResp.Body, 512<<10))
-			_ = lResp.Body.Close()
-			if strings.Contains(string(raw), `"outputs":[{`) || strings.Contains(string(raw), `"type":"output-list"`) {
-				if strings.Contains(string(raw), `"beef"`) {
-					foundLiveOffer = true
-					break
-				}
-			}
-		} else if lResp != nil && lResp.Body != nil {
-			_ = lResp.Body.Close()
+		if prof, _, fErr := nodeB.disc.LookupFingerProfileOnHostsCtx(ctx, []string{overlay}, nodeA.port.IdentityPubHex()); fErr == nil && prof != nil {
+			fingerVerified = true
+			break
 		}
 		time.Sleep(1500 * time.Millisecond)
 	}
-	if !foundLiveOffer {
-		return "", []string{rem.AnchorTxID}, fmt.Errorf("live OfferAd for domain %q not returned by %s/lookup (armRes=%+v)", domain, overlay, armRes)
+	if !fingerVerified {
+		return "", []string{rem.AnchorTxID}, fmt.Errorf("Node A bfinger profile (%s) not verified via %s ls_finger", shortID(nodeA.port.IdentityPubHex()), overlay)
 	}
 
-	// Node B (NAT-only, zero inbound HTTP) buys Node A's Capsule through live overlay.nektar.run!
+	// Wake Node A's overlay listener and let NAT-only Node B buy Node A's Capsule through live overlay.nektar.run!
+	// Flow: Node B broadcasts WantAd -> overlay ls_nektar -> Node A auto-quotes OfferAd -> NAT bbox BRC-29 + BRC-369 settlement.
+	nodeA.broker.WakeLookup()
 	deal, err := nodeB.broker.Want(ctx, market.WantRequest{
 		Domains:        []string{domain},
 		Question:       "Live Mainnet holistic acceptance Capsule " + runID,
 		MaxSats:        100,
 		TargetShard:    "bought/" + runID,
-		CollectTimeout: 20 * time.Second,
+		CollectTimeout: 35 * time.Second,
 	})
 	if err != nil || deal == nil || deal.Status != "settled" {
 		return "", []string{rem.AnchorTxID}, fmt.Errorf("live Mainnet NAT Capsule trade failed: err=%v deal=%+v", err, deal)
 	}
 	if !strings.Contains(deal.DeliveredText, runID) {
 		return "", []string{rem.AnchorTxID, deal.PaymentTxID}, fmt.Errorf("unexpected decrypted text: %q", deal.DeliveredText)
+	}
+
+	// Confirm the signed OfferAd was indexed live on https://overlay.nektar.run via POST /lookup (ls_nektar).
+	offerLookupBody := fmt.Sprintf(`{"service":"ls_nektar","query":{"kind":"offer","domain":%q,"limit":10}}`, domain)
+	var foundLiveOffer bool
+	for attempt := 0; attempt < 4; attempt++ {
+		lResp, lErr := hc.Post(overlay+"/lookup", "application/json", strings.NewReader(offerLookupBody))
+		if lErr == nil && lResp.StatusCode == http.StatusOK {
+			raw, _ := io.ReadAll(io.LimitReader(lResp.Body, 512<<10))
+			_ = lResp.Body.Close()
+			if strings.Contains(string(raw), `"kind":"offer"`) && strings.Contains(string(raw), `"beef"`) {
+				foundLiveOffer = true
+				break
+			}
+		} else if lResp != nil && lResp.Body != nil {
+			_ = lResp.Body.Close()
+		}
+		time.Sleep(1 * time.Second)
+	}
+	if !foundLiveOffer {
+		return "", []string{rem.AnchorTxID, deal.PaymentTxID}, fmt.Errorf("live OfferAd for domain %q not returned by %s/lookup after settlement", domain, overlay)
 	}
 	if deal.PaymentTxID != "" {
 		time.Sleep(2 * time.Second)
@@ -789,7 +805,7 @@ func runPhase3LiveOverlayCapsuleTrade(ctx context.Context, hc *http.Client, node
 	}
 
 	txs := []string{rem.AnchorTxID, deal.PaymentTxID}
-	detail := fmt.Sprintf("domain=%s, overlay OfferAd live, NAT-only NodeB settled %d sats (tx=%s) & decrypted Capsule",
+	detail := fmt.Sprintf("domain=%s, ls_finger+OfferAd live on overlay, NAT-only NodeB settled %d sats (tx=%s) & decrypted Capsule",
 		domain, deal.PriceSats, shortID(deal.PaymentTxID))
 	return detail, txs, nil
 }

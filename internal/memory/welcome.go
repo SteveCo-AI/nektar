@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -86,6 +87,15 @@ func (s *Service) RecallAllShards(ctx context.Context, in RecallInput) ([]string
 	if err != nil {
 		return nil, nil, err
 	}
+	if len(in.ExcludeShardPrefixes) > 0 {
+		filtered := make([]string, 0, len(shards))
+		for _, sh := range shards {
+			if !hasExcludedShardPrefix(sh, in.ExcludeShardPrefixes) {
+				filtered = append(filtered, sh)
+			}
+		}
+		shards = filtered
+	}
 	if strings.TrimSpace(in.Query) != "" {
 		return s.recallAllShardsRanked(ctx, shards, in)
 	}
@@ -93,6 +103,9 @@ func (s *Service) RecallAllShards(ctx context.Context, in RecallInput) ([]string
 	var visibleShards []string
 	remaining := in.Limit
 	for _, sh := range shards {
+		if ctx.Err() != nil {
+			break
+		}
 		sub := in
 		sub.Shard = sh
 		if remaining > 0 {
@@ -100,6 +113,13 @@ func (s *Service) RecallAllShards(ctx context.Context, in RecallInput) ([]string
 		}
 		items, err := s.Recall(ctx, sub)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				if len(items) > 0 {
+					visibleShards = append(visibleShards, sh)
+					combined = append(combined, items...)
+				}
+				break
+			}
 			return visibleShards, nil, err
 		}
 		if len(items) > 0 {
@@ -116,16 +136,34 @@ func (s *Service) RecallAllShards(ctx context.Context, in RecallInput) ([]string
 	return visibleShards, combined, nil
 }
 
+func hasExcludedShardPrefix(shard string, prefixes []string) bool {
+	lower := strings.ToLower(strings.TrimSpace(shard))
+	for _, p := range prefixes {
+		pl := strings.ToLower(strings.TrimSpace(p))
+		if pl != "" && strings.HasPrefix(lower, pl) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) recallAllShardsRanked(ctx context.Context, shards []string, in RecallInput) ([]string, []RecalledFragment, error) {
 	perShardLimit := max(in.Limit, 20)
 	var combined []RecalledFragment
 	for _, sh := range shards {
+		if ctx.Err() != nil {
+			break
+		}
 		sub := in
 		sub.Shard = sh
 		sub.VerifySPV = in.VerifySPV
 		sub.Limit = perShardLimit
 		items, err := s.Recall(ctx, sub)
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				combined = append(combined, items...)
+				break
+			}
 			return nil, nil, err
 		}
 		combined = append(combined, items...)

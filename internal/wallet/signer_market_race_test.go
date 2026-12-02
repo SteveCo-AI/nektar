@@ -50,13 +50,14 @@ func TestMarketSignerProtoWalletIsolatedFromEngineClose(t *testing.T) {
 				return
 			}
 			for range 10 {
+				ctCopy := append([]byte(nil), enc.Ciphertext...)
 				dec, dErr := pw.Decrypt(ctx, sdkwallet.DecryptArgs{
 					EncryptionArgs: sdkwallet.EncryptionArgs{
 						ProtocolID:   proto,
 						KeyID:        "race-1",
 						Counterparty: cpSelf,
 					},
-					Ciphertext: enc.Ciphertext,
+					Ciphertext: ctCopy,
 				}, "nektar.run")
 				if dErr != nil {
 					errCh <- dErr

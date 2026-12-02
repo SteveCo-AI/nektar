@@ -1259,8 +1259,10 @@ func (n *Node) RegisterBwebSite(ctx context.Context, site [32]byte) (string, err
 			rows = append(rows, tpRows...)
 		}
 	}
-	if len(rows) > 0 {
-		_, _ = ls.Restore(ctx, rows, &oeRestoreSeam{st: n.oeStore})
+	if ls != nil {
+		if _, rErr := ls.Restore(ctx, rows, &oeRestoreSeam{st: n.oeStore}); rErr != nil {
+			log.Printf("hub: restore ls_bweb after RegisterBwebSite: %v", rErr)
+		}
 	}
 	return topic, nil
 }
@@ -1354,8 +1356,10 @@ func (n *Node) RegisterBstoreBucket(ctx context.Context, bucket string, ownerPub
 			rows = append(rows, tpRows...)
 		}
 	}
-	if len(rows) > 0 && ls != nil {
-		_, _ = ls.Restore(ctx, rows, &oeRestoreSeam{st: n.oeStore})
+	if ls != nil {
+		if _, rErr := ls.Restore(ctx, rows, &oeRestoreSeam{st: n.oeStore}); rErr != nil {
+			log.Printf("hub: restore ls_bstore after RegisterBstoreBucket(%s): %v", bucket, rErr)
+		}
 	}
 	return nil
 }

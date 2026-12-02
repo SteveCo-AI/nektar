@@ -18,7 +18,7 @@ services:
     command: ['serve', '-listen', ':18420', '-hub', '-hub-listen', ':18421']
     ports:
       - '${NEKTAR_HTTP_BIND:-127.0.0.1}:${NEKTAR_HTTP_PORT:-18430}:18420'
-      - '${NEKTAR_HTTP_BIND:-127.0.0.1}:${NEKTAR_OVERLAY_PORT:-18431}:18421'
+      - '${NEKTAR_HTTP_BIND:-127.0.0.1}:${NEKTAR_OVERLAY_PORT:-18432}:18421'
     environment:
       NEKTAR_NETWORK: ${NEKTAR_NETWORK:-main}
       NEKTAR_MAINNET_CONFIRM: ${NEKTAR_MAINNET_CONFIRM:-}

@@ -178,13 +178,13 @@ jobs:
             fi
             echo "Testnet Spine (:18420) OK (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
 
-            # 2. Roll out Mainnet Spine Hub (:18430 agent API + :18431 LightBSV Overlay Hub) when /opt/nektar/.env.mainnet is present
+            # 2. Roll out Mainnet Spine Hub (:18430 agent API + embedded LightBSV Overlay Hub on :18432, leaving dedicated :18431 overlay.nektar.run intact)
             if [ -f /opt/nektar/.env.mainnet ]; then
               MAIN_ARGS=(--env-file deploy/hetzner/nektar-mainnet.env --env-file /opt/nektar/.env.mainnet)
               docker compose "${MAIN_ARGS[@]}" -f deploy/hetzner/compose.mainnet.yaml pull hub
               docker compose "${MAIN_ARGS[@]}" -f deploy/hetzner/compose.mainnet.yaml up -d
-              if ! check_port_health 18430 /v1/health || ! check_port_health 18431 /healthz; then
-                echo "ERROR: Mainnet Spine (:18430/:18431) health check failed for sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge}"
+              if ! check_port_health 18430 /v1/health; then
+                echo "ERROR: Mainnet Spine (:18430) health check failed for sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge}"
                 docker compose "${MAIN_ARGS[@]}" -f deploy/hetzner/compose.mainnet.yaml logs --tail 40 || true
                 if [ -n "$PREV_DIGEST" ]; then
                   echo "Rolling back Mainnet Spine to previous healthy digest=$PREV_DIGEST..."
@@ -193,7 +193,7 @@ jobs:
                 fi
                 exit 1
               fi
-              echo "Mainnet Spine (:18430/:18431) OK (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
+              echo "Mainnet Spine (:18430) OK (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
             fi
 
             # 3. Roll out 5-Hub Testnet Fleet (:18421..:18425, hub1..hub5.nektar.run) when active

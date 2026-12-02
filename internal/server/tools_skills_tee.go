@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -26,13 +27,15 @@ type PublishSkillToolInput struct {
 	PriceSats              uint64   `json:"priceSats"`
 	ZeroConfMaxSats        uint64   `json:"zeroConfMaxSats,omitempty"`
 	TextMode               bool     `json:"text,omitempty"`
-	InputRegex             string   `json:"inputRegex,omitempty"`
-	OutputRegex            string   `json:"outputRegex,omitempty"`
-	MaxInputBytes          uint32   `json:"maxInputBytes,omitempty"`
-	MaxOutputBytes         uint32   `json:"maxOutputBytes,omitempty"`
-	ExecutionMode          string   `json:"executionMode,omitempty"` // hosted | tee-only | both
-	AllowedMeasurementsHex []string `json:"allowedMeasurementsHex,omitempty"`
-	Domains                []string `json:"domains,omitempty"`
+	InputRegex             string          `json:"inputRegex,omitempty"`
+	OutputRegex            string          `json:"outputRegex,omitempty"`
+	InputSchema            json.RawMessage `json:"inputSchema,omitempty"`
+	OutputSchema           json.RawMessage `json:"outputSchema,omitempty"`
+	MaxInputBytes          uint32          `json:"maxInputBytes,omitempty"`
+	MaxOutputBytes         uint32          `json:"maxOutputBytes,omitempty"`
+	ExecutionMode          string          `json:"executionMode,omitempty"` // hosted | tee-only | both
+	AllowedMeasurementsHex []string        `json:"allowedMeasurementsHex,omitempty"`
+	Domains                []string        `json:"domains,omitempty"`
 }
 
 // CallSkillToolInput drives `callSkill` across MCP, REST `/v1/tools/callSkill`, and `nektar skill call`.
@@ -85,6 +88,11 @@ func (tb *Toolbox) ExecPublishSkill(ctx context.Context, in PublishSkillToolInpu
 		bboxPub = tb.mkt.SalePubHex()
 	}
 
+	outSchema := in.OutputSchema
+	if in.Demo && len(outSchema) == 0 {
+		outSchema = json.RawMessage(`{"type":"object","required":["ok","decision","engine","inputBytes"],"properties":{"ok":{"type":"boolean"},"decision":{"type":"string"},"engine":{"type":"string"},"inputBytes":{"type":"integer","minimum":0}}}`)
+	}
+
 	entry, err := tb.mem.PublishTEESkill(ctx, memory.PublishTEESkillInput{
 		Shard:                  in.Shard,
 		Name:                   name,
@@ -96,6 +104,8 @@ func (tb *Toolbox) ExecPublishSkill(ctx context.Context, in PublishSkillToolInpu
 		MaxOutputBytes:         in.MaxOutputBytes,
 		InputRegex:             in.InputRegex,
 		OutputRegex:            in.OutputRegex,
+		InputSchema:            in.InputSchema,
+		OutputSchema:           outSchema,
 		CallPriceSats:          in.PriceSats,
 		ZeroConfMaxSats:        in.ZeroConfMaxSats,
 		SellerBboxPubHex:       bboxPub,

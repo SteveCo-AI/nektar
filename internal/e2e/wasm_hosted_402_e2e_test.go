@@ -250,3 +250,90 @@ func TestHybridMode_BothTEEAndHosted402_AndStrictTEEOnlyEnforcement(t *testing.T
 		require.Equal(t, sandbox.ExecutionModeHosted, modes[i])
 	}
 }
+
+func TestSkillSchema_EnforcedPrePayAndExposedInCatalog(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	shared := chain.NewSharedMemoryChain()
+	overlay := testkit.NewLightBSVOverlay(t, shared)
+	office := overlay.BboxOffice()
+
+	seller := openTEETestNode(t, ctx, shared, []string{overlay.URL()}, "schema-seller", office, overlay.Objects(), true)
+	buyer := openTEETestNode(t, ctx, shared, []string{overlay.URL()}, "schema-buyer", office, overlay.Objects(), true)
+	seller.mem.SetTEEProvider(&unavailableTestTEEProvider{})
+	buyer.mem.SetTEEProvider(&unavailableTestTEEProvider{})
+	_, err := spendpolicy.ApprovePolicyPreset(buyer.mem.DB(), buyer.eng.Policy(), "buyer", nil, "test")
+	require.NoError(t, err)
+
+	strictInSchema := json.RawMessage(`{
+		"type": "object",
+		"required": ["patientAge", "drugs"],
+		"additionalProperties": false,
+		"properties": {
+			"patientAge": {"type": "integer", "minimum": 0, "maximum": 120},
+			"drugs": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 2}}
+		}
+	}`)
+	strictOutSchema := json.RawMessage(`{
+		"type": "object",
+		"required": ["ok", "decision", "engine", "inputBytes"],
+		"properties": {
+			"ok": {"type": "boolean"},
+			"decision": {"type": "string", "enum": ["approved", "rejected"]},
+			"engine": {"type": "string"},
+			"inputBytes": {"type": "integer", "minimum": 1}
+		}
+	}`)
+
+	_, err = seller.app.Toolbox().ExecPublishSkill(ctx, server.PublishSkillToolInput{
+		Name:         "med-schema-box",
+		Version:      "1.0.0",
+		Demo:         true,
+		PriceSats:    40,
+		InputSchema:  strictInSchema,
+		OutputSchema: strictOutSchema,
+	})
+	require.NoError(t, err)
+
+	// 1. Verify GET /v1/skills/catalog exposes inputSchema & outputSchema directly to AI agents!
+	catResp, err := http.Get(seller.ts.URL + "/v1/skills/catalog")
+	require.NoError(t, err)
+	catBody, _ := io.ReadAll(catResp.Body)
+	_ = catResp.Body.Close()
+	require.Equal(t, http.StatusOK, catResp.StatusCode)
+	require.Contains(t, string(catBody), `"patientAge"`)
+	require.Contains(t, string(catBody), `"approved"`)
+
+	// 2. Invalid schema payload (wrong type + missing required field) fails BEFORE payment (0 sats spent)!
+	balBefore := buyer.mem.Chain().BalanceSats()
+	_, err = buyer.broker.CallTEESkill(ctx, market.CallTEESkillRequest{
+		SellerURL: seller.ts.URL,
+		Skill:     "med-schema-box",
+		Input:     []byte(`{"patientAge":"forty-two"}`),
+		MaxSats:   100,
+	})
+	require.ErrorIs(t, err, sandbox.ErrInputValidation)
+	require.Equal(t, balBefore, buyer.mem.Chain().BalanceSats(), "schema-invalid input must spend 0 sats")
+
+	// Also verify direct HTTP POST to Seller rejects schema-invalid input with 400 BEFORE 402!
+	badReq, err := http.NewRequestWithContext(ctx, http.MethodPost, seller.ts.URL+"/v1/skills/invoke",
+		bytes.NewReader([]byte(`{"skill":"med-schema-box","input":{"patientAge":42,"drugs":["aspirin"],"extra":"nope"}}`)))
+	require.NoError(t, err)
+	badResp, err := http.DefaultClient.Do(badReq)
+	require.NoError(t, err)
+	_ = badResp.Body.Close()
+	require.Equal(t, http.StatusBadRequest, badResp.StatusCode)
+
+	// 3. Schema-compliant payload succeeds, pays 40 sats, validates outputSchema, and returns signed nektarx1.* receipt!
+	okRes, err := buyer.broker.CallTEESkill(ctx, market.CallTEESkillRequest{
+		SellerURL: seller.ts.URL,
+		Skill:     "med-schema-box",
+		Input:     []byte(`{"patientAge":42,"drugs":["aspirin","warfarin"]}`),
+		MaxSats:   100,
+	})
+	require.NoError(t, err)
+	require.True(t, okRes.OK)
+	require.Equal(t, uint64(40), okRes.PaidSats)
+	require.NotEmpty(t, okRes.ReceiptToken)
+}

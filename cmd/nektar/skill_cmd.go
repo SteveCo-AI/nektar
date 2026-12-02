@@ -51,6 +51,8 @@ func cmdSkillPublish(args []string) error {
 	textMode := fs.Bool("text", false, "use printable UTF-8 text schema instead of strict JSON object default")
 	inRegex := fs.String("input-regex", "", "optional anchored Go-RE2 input pattern")
 	outRegex := fs.String("output-regex", "", "optional anchored Go-RE2 output pattern")
+	inSchemaFlag := fs.String("input-schema", "", "optional JSON Schema for input (inline JSON or @file.json)")
+	outSchemaFlag := fs.String("output-schema", "", "optional JSON Schema for output (inline JSON or @file.json)")
 	maxIn := fs.Uint("max-input-bytes", 0, "max input bytes (default 65536, max 262144)")
 	maxOut := fs.Uint("max-output-bytes", 0, "max output bytes (default 65536, max 1048576)")
 	mode := fs.String("mode", "", "execution mode: hosted (HTTP 402, zero TEE hardware), tee-only (AMD SEV-SNP), or both")
@@ -82,6 +84,14 @@ func cmdSkillPublish(args []string) error {
 	if strings.TrimSpace(*domains) != "" {
 		domList = strings.Split(*domains, ",")
 	}
+	inSchema, err := loadInlineOrFileJSON(*inSchemaFlag)
+	if err != nil {
+		return fmt.Errorf("--input-schema: %w", err)
+	}
+	outSchema, err := loadInlineOrFileJSON(*outSchemaFlag)
+	if err != nil {
+		return fmt.Errorf("--output-schema: %w", err)
+	}
 
 	if info, ok := detectDaemon(*dataDirFlag, *netFlag); ok {
 		out, err := callLiveTool(info, "publishSkill", server.PublishSkillToolInput{
@@ -96,6 +106,8 @@ func cmdSkillPublish(args []string) error {
 			TextMode:               *textMode,
 			InputRegex:             *inRegex,
 			OutputRegex:            *outRegex,
+			InputSchema:            inSchema,
+			OutputSchema:           outSchema,
 			MaxInputBytes:          uint32(*maxIn),
 			MaxOutputBytes:         uint32(*maxOut),
 			ExecutionMode:          *mode,
@@ -137,6 +149,8 @@ func cmdSkillPublish(args []string) error {
 		MaxOutputBytes:         uint32(*maxOut),
 		InputRegex:             *inRegex,
 		OutputRegex:            *outRegex,
+		InputSchema:            inSchema,
+		OutputSchema:           outSchema,
 		CallPriceSats:          *price,
 		ZeroConfMaxSats:        *zeroConfMax,
 		ExecutionMode:          *mode,
@@ -317,4 +331,26 @@ func cmdSkillRun(args []string) error {
 		"receiptToken": res.ReceiptToken,
 		"decisions":    len(res.DecisionReceipts),
 	})
+}
+
+func loadInlineOrFileJSON(spec string) (json.RawMessage, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil, nil
+	}
+	var raw []byte
+	if path, isFile := strings.CutPrefix(spec, "@"); isFile {
+		b, err := os.ReadFile(strings.TrimSpace(path))
+		if err != nil {
+			return nil, err
+		}
+		raw = b
+	} else {
+		raw = []byte(spec)
+	}
+	raw = bytes.TrimSpace(raw)
+	if !json.Valid(raw) {
+		return nil, errors.New("must be valid JSON")
+	}
+	return json.RawMessage(raw), nil
 }

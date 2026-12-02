@@ -341,27 +341,37 @@ func (m SkillManifest) validateV2AndIOBounds() error {
 			return fmt.Errorf("outputRegex: %w", err)
 		}
 	}
+	if err := ValidateJSONSchemaDefinition(m.InputSchema); err != nil {
+		return fmt.Errorf("inputSchema: %w", err)
+	}
+	if err := ValidateJSONSchemaDefinition(m.OutputSchema); err != nil {
+		return fmt.Errorf("outputSchema: %w", err)
+	}
 	return nil
 }
 
 // ValidateSkillInput enforces byte limits, UTF-8/NUL hygiene, JSON-object syntax (when configured),
-// and anchored linear-time Go-RE2 validation BEFORE payment or WASM execution.
+// anchored linear-time Go-RE2 validation, and optional JSON Schema validation BEFORE payment or WASM execution.
 func ValidateSkillInput(m SkillManifest, input []byte) error {
 	maxIn := m.EffectiveMaxInputBytes()
 	if uint32(len(input)) > maxIn {
 		return fmt.Errorf("%w (%d > %d bytes)", ErrInputTooLarge, len(input), maxIn)
 	}
-	if m.IOFormat == "" && m.InputRegex == "" {
-		return nil
+	if m.IOFormat != "" || m.InputRegex != "" {
+		if err := validatePayloadFormatAndRegex(input, m.IOFormat, m.InputRegex); err != nil {
+			return fmt.Errorf("%w: %w", ErrInputValidation, err)
+		}
 	}
-	if err := validatePayloadFormatAndRegex(input, m.IOFormat, m.InputRegex); err != nil {
-		return fmt.Errorf("%w: %w", ErrInputValidation, err)
+	if len(bytes.TrimSpace(m.InputSchema)) > 0 {
+		if err := ValidateAgainstJSONSchema(m.InputSchema, input); err != nil {
+			return fmt.Errorf("%w: %w", ErrInputValidation, err)
+		}
 	}
 	return nil
 }
 
 // ValidateSkillOutput enforces byte limits, UTF-8/NUL hygiene, JSON-object syntax, anchored Go-RE2,
-// and fail-closed PII/secret scrubbing BEFORE returning output or signing an ExecutionReceipt.
+// optional JSON Schema validation, and fail-closed PII/secret scrubbing BEFORE returning output or signing an ExecutionReceipt.
 func ValidateSkillOutput(m SkillManifest, output []byte) error {
 	maxOut := m.EffectiveMaxOutputBytes()
 	if uint32(len(output)) > maxOut {
@@ -369,6 +379,11 @@ func ValidateSkillOutput(m SkillManifest, output []byte) error {
 	}
 	if m.IOFormat != "" || m.OutputRegex != "" {
 		if err := validatePayloadFormatAndRegex(output, m.IOFormat, m.OutputRegex); err != nil {
+			return fmt.Errorf("%w: %w", ErrOutputValidation, err)
+		}
+	}
+	if len(bytes.TrimSpace(m.OutputSchema)) > 0 {
+		if err := ValidateAgainstJSONSchema(m.OutputSchema, output); err != nil {
 			return fmt.Errorf("%w: %w", ErrOutputValidation, err)
 		}
 	}

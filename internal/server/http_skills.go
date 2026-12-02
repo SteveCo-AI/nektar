@@ -28,19 +28,21 @@ const (
 // PublicSkillCatalogItem summarizes one active Pay-Per-Call WASM skill in `GET /v1/skills/catalog`.
 // Plaintext .wasm bytes and encryption keys are NEVER exposed here.
 type PublicSkillCatalogItem struct {
-	Shard         string   `json:"shard"`
-	Name          string   `json:"name"`
-	Version       string   `json:"version"`
-	CommitHash    string   `json:"commitHash"`
-	ExecutionMode string   `json:"executionMode"`
-	CallPriceSats uint64   `json:"callPriceSats"`
-	SellerPub     string   `json:"sellerPub"`
-	BboxOffice    string   `json:"bboxOffice"`
-	InvokeURL     string   `json:"invokeUrl,omitempty"`
-	UnsealURL     string   `json:"unsealUrl,omitempty"`
-	Manifest      any      `json:"manifest"`
-	Domains       []string `json:"domains,omitempty"`
-	UpdatedAt     int64    `json:"updatedAt"`
+	Shard         string          `json:"shard"`
+	Name          string          `json:"name"`
+	Version       string          `json:"version"`
+	CommitHash    string          `json:"commitHash"`
+	ExecutionMode string          `json:"executionMode"`
+	CallPriceSats uint64          `json:"callPriceSats"`
+	SellerPub     string          `json:"sellerPub"`
+	BboxOffice    string          `json:"bboxOffice"`
+	InvokeURL     string          `json:"invokeUrl,omitempty"`
+	UnsealURL     string          `json:"unsealUrl,omitempty"`
+	InputSchema   json.RawMessage `json:"inputSchema,omitempty"`
+	OutputSchema  json.RawMessage `json:"outputSchema,omitempty"`
+	Manifest      any             `json:"manifest"`
+	Domains       []string        `json:"domains,omitempty"`
+	UpdatedAt     int64           `json:"updatedAt"`
 }
 
 // HostedSkillInvokeRequest is the request body for Mode 2 `POST /v1/skills/invoke`.
@@ -134,6 +136,8 @@ func (a *App) handleSkillsCatalog(w http.ResponseWriter, r *http.Request) {
 			CallPriceSats: man.CallPriceSats,
 			SellerPub:     man.SellerPubHex,
 			BboxOffice:    man.SellerBboxOffice,
+			InputSchema:   man.InputSchema,
+			OutputSchema:  man.OutputSchema,
 			Manifest:      man,
 			Domains:       e.Domains,
 			UpdatedAt:     e.UpdatedAt,

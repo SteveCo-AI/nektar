@@ -42,9 +42,11 @@ type PublishTEESkillInput struct {
 	IOFormat               string   `json:"ioFormat,omitempty"`
 	MaxInputBytes          uint32   `json:"maxInputBytes,omitempty"`
 	MaxOutputBytes         uint32   `json:"maxOutputBytes,omitempty"`
-	InputRegex             string   `json:"inputRegex,omitempty"`
-	OutputRegex            string   `json:"outputRegex,omitempty"`
-	CallPriceSats          uint64   `json:"callPriceSats"`
+	InputRegex             string          `json:"inputRegex,omitempty"`
+	OutputRegex            string          `json:"outputRegex,omitempty"`
+	InputSchema            json.RawMessage `json:"inputSchema,omitempty"`
+	OutputSchema           json.RawMessage `json:"outputSchema,omitempty"`
+	CallPriceSats          uint64          `json:"callPriceSats"`
 	ZeroConfMaxSats        uint64   `json:"zeroConfMaxSats,omitempty"`
 	SellerBboxPubHex       string   `json:"sellerBboxPubHex,omitempty"`
 	SellerBboxOffice       string   `json:"sellerBboxOffice,omitempty"`
@@ -370,6 +372,8 @@ func (s *Service) buildAndSignTEESkillManifest(ctx context.Context, p manifestBu
 		MaxOutputBytes:         p.in.MaxOutputBytes,
 		InputRegex:             p.in.InputRegex,
 		OutputRegex:            p.in.OutputRegex,
+		InputSchema:            p.in.InputSchema,
+		OutputSchema:           p.in.OutputSchema,
 		CallPriceSats:          p.in.CallPriceSats,
 		ZeroConfMaxSats:        zeroConfMax,
 		SellerPubHex:           sellerIdentityPub,

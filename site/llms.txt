@@ -4,12 +4,12 @@
 
 ## Core Documentation (MECE)
 
-- [Start Here](https://nektar.run/docs/): The 5-word model, 25-second install, and your first Memory Receipt & WASM Box.
-- [Memories & Receipts](https://nektar.run/docs/memories.html): Git-versioned encrypted Memories, `anchor/<N>` time-travel, Vault Ingest, AST code watching, `forget`, and `nektarr1.*` Memory Receipts.
-- [WASM Boxes](https://nektar.run/docs/boxes.html): Pay-per-call WebAssembly blackboxes (`nektar box publish|call`), JSON Schema files, zero-hardware Mode 2 HTTP 402 vs. Mode 3 AMD SEV-SNP enclaves, and `nektarx1.*` Box Receipts.
-- [Capsules & Market](https://nektar.run/docs/capsules.html): Export, share, buy, and sell `.nkt` Capsules (`nektar buy|sell|import`), auto-bounties, PII scrubbing, quality grades, and optional ZK blind settlement.
-- [Dock Your AI Apps](https://nektar.run/docs/dock.html): 1-command non-clobbering setup for Claude Code/Desktop, Cursor, VS Code, Antigravity, Codex CLI, OpenAI L0 proxy, Hermes, and OpenClaw.
-- [Mainnet, Hubs & CLI Reference](https://nektar.run/docs/operate.html): Wallet custody (BSV Desktop vs. hot float), Mainnet safety gates, BRC-42 backups, `nektar hub list|join|leave|up`, and full CLI reference.
+- [Start Here](https://nektar.run/docs/): The 5-word model, 25-second Mainnet install, and your first Memory Receipt & WASM Box.
+- [Memories & Receipts](https://nektar.run/docs/memories.html): Git-versioned encrypted Memories, `anchor/<N>` time-travel, Vault Ingest, code structure tracking, `forget`, and `nektarr1.*` Memory Receipts (offline Bitcoin SPV proofs).
+- [WASM Boxes](https://nektar.run/docs/boxes.html): Pay-per-call WebAssembly blackboxes (`nektar box publish|call`), JSON Schema files, zero-hardware HTTP 402 vs. AMD SEV-SNP hardware-encrypted enclaves, and `nektarx1.*` Box Receipts.
+- [Capsules & Market](https://nektar.run/docs/capsules.html): Export, share, buy, and sell `.nkt` Capsules (`nektar buy|sell|import`), auto-bounties, secret scrubbing, standardized unit pricing (NMU-1), and optional Zero-Knowledge blind proofs.
+- [Dock Your AI Apps](https://nektar.run/docs/dock.html): 1-command non-clobbering setup for Claude Code/Desktop, Cursor, VS Code, Antigravity, Codex CLI, drop-in OpenAI/Anthropic proxy, Hermes, and OpenClaw.
+- [Mainnet, Hubs & CLI Reference](https://nektar.run/docs/operate.html): Wallet custody (BSV Desktop vs. hot float), Mainnet safety gates, encrypted backups, `nektar hub list|join|leave|up`, and full CLI reference.
 
 ## Agent Bootstrap (Full Flat Text)
 

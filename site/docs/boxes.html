@@ -59,7 +59,7 @@
       </div>
 
       <h2 id="modes">Choose Your Execution Mode</h2>
-      <p>Every Pay-Per-Call Box is a pure, deterministic Tier-0 WebAssembly sandbox (<code>stdin → compute → stdout</code> — zero network, zero filesystem, hard RAM &amp; timeout caps). Sellers pick who runs the blackbox:</p>
+      <p>Every Pay-Per-Call Box runs inside a locked-down WebAssembly sandbox (<code>stdin → compute → stdout</code> — zero internet access, zero disk access, hard RAM &amp; time caps). Payment uses native <strong>HTTP 402 (Payment Required)</strong> settled directly in Bitcoin satoshis, and optional <strong>Private Enclaves</strong> use <strong>AMD SEV-SNP</strong> (CPU-level encrypted RAM where even the machine owner cannot inspect running memory). Sellers choose who runs the blackbox:</p>
 
       <div class="tbl-wrap">
         <table>
@@ -198,11 +198,11 @@ nektar box publish \
             </tr>
             <tr>
               <td><code>POST /v1/boxes/invoke</code></td>
-              <td>Mode 2 HTTP 402 execution: validates schema first (<code>400</code> before <code>402</code>), verifies BRC-29 payment synchronously on ARC, caches idempotent retries, and signs <code>nektarx1.*</code>.</td>
+              <td>Hosted HTTP 402 execution: validates the JSON Schema first (returns <code>400</code> before asking for payment), confirms real Bitcoin settlement synchronously, caches safe retries, and signs a <code>nektarx1.*</code> Box Receipt.</td>
             </tr>
             <tr>
               <td><code>POST /v1/boxes/unseal</code></td>
-              <td>Mode 3 AMD SEV-SNP unseal: verifies <code>ARK→ASK→VCEK</code>, <code>VMPL==0</code>, <code>Debug==0</code>, measurement pin &amp; fresh nonce before wrapping <code>K_wasm</code> to enclave RAM.</td>
+              <td>Private Enclave unseal: verifies the buyer VM's official AMD hardware certificate chain, non-debug state, pinned software hash, and one-time nonce before sending the decryption key into encrypted enclave RAM.</td>
             </tr>
             <tr>
               <td>MCP: <code>publishBox</code> / <code>callBox</code></td>
@@ -213,7 +213,7 @@ nektar box publish \
       </div>
 
       <div class="callout ok">
-        <strong>Sandbox Guarantee:</strong> Every Box runs in pure-Go <code>wazero</code> with anchored linear-time Go-RE2 validation, exact JSON Schema enforcement, fail-closed PII/secret scrubbing on outputs, hard memory caps (max 64 MiB), and hard execution timeouts (max 5 s).
+        <strong>Sandbox Guarantee:</strong> Every Box runs in a pure-Go WebAssembly engine (<code>wazero</code>) with strict JSON Schema validation, safe linear-time pattern matching (Go-RE2, immune to regex freezes), automatic secret &amp; personal-data scrubbing on outputs, hard RAM caps (max 64 MiB), and hard timeouts (max 5 s).
       </div>
 
       <nav class="pager" aria-label="Pagination">

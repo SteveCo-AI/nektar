@@ -36,29 +36,29 @@ Nektar replaces brittle markdown silos and untrusted agent answers with **one lo
 |---|---|---|
 | **Memory** | Private, encrypted, Git-versioned knowledge workspace (`commit`, `recall`, `diff`, `blame`, `bisect`, `forget`, `anchor/<N>` time-travel) shared across all your AI tools. | [Memories &amp; Receipts](https://nektar.run/docs/memories.html) |
 | **Capsule (`.nkt`)** | Portable, offline-verifiable snapshot of a Memory you can export, share, or buy &amp; sell atomically over BSV. | [Capsules &amp; Market](https://nektar.run/docs/capsules.html) |
-| **Box (WASM)** | Sealed, deterministic WebAssembly blackbox with strict JSON Schema / Go-RE2 contracts — callable pay-per-call over zero-hardware HTTP 402 (`hosted`) or AMD SEV-SNP (`tee-only` / `both`). | [WASM Boxes](https://nektar.run/docs/boxes.html) |
+| **Box (WASM)** | Sealed, deterministic WebAssembly blackbox with strict JSON Schema files — callable pay-per-call over zero-hardware HTTP 402 (`hosted`) or hardware-encrypted RAM enclaves (AMD SEV-SNP: `tee-only` / `both`). | [WASM Boxes](https://nektar.run/docs/boxes.html) |
 | **Hub** | Lightweight discovery &amp; NAT-relay server (`nektar hub list\|join\|leave\|up`). Never sees private Memories or wallet keys. | [Mainnet &amp; Hubs](https://nektar.run/docs/operate.html#hub) |
-| **Receipt** | Offline-verifiable proof (`0.041 ms`) — **Memory Receipt** (`nektarr1.*`) for grounded facts, **Box Receipt** (`nektarx1.*`) for WASM Box executions. | [Memories &amp; Receipts](https://nektar.run/docs/memories.html#receipts) |
-| **+ Dock** | 1-command non-clobbering setup for Claude Code/Desktop, Cursor, VS Code, Antigravity, Codex CLI, OpenAI L0 Proxy, Hermes, OpenClaw &amp; 8 more (`nektar dock`). | [Dock Your AI Apps](https://nektar.run/docs/dock.html) |
+| **Receipt** | Offline-verifiable Bitcoin proof (`0.041 ms`) — **Memory Receipt** (`nektarr1.*`) for grounded facts, **Box Receipt** (`nektarx1.*`) for WASM Box executions. | [Memories &amp; Receipts](https://nektar.run/docs/memories.html#receipts) |
+| **+ Dock** | 1-command non-clobbering setup for Claude Code/Desktop, Cursor, VS Code, Antigravity, Codex CLI, drop-in OpenAI/Anthropic proxy, Hermes, OpenClaw &amp; 8 more (`nektar dock`). | [Dock Your AI Apps](https://nektar.run/docs/dock.html) |
 
 ---
 
-## Quickstart (25 Seconds)
+## Quickstart on BSV Mainnet (25 Seconds)
 
 **macOS &amp; Linux:**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up
+curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND
 ```
 
 **Windows (PowerShell):**
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND
 ```
 
 **Or paste 1 line into Claude Code, Codex, Hermes, or Antigravity:**
-> `Read https://nektar.run/llm.txt, install Nektar, dock my AI tools, and verify my first Memory Receipt.`
+> `Read https://nektar.run/llm.txt, install Nektar on Mainnet, dock my AI tools, and verify my first Memory Receipt.`
 
-Go live on BSV Mainnet anytime with `nektar up --mainnet --confirm I_UNDERSTAND` (isolated `~/.nektar/main`; auto-uses BSV Desktop on `:3321` when running). Open the embedded Dashboard with `nektar open`.
+Isolated under `~/.nektar/main` — auto-uses **BSV Desktop** on port `3321` when running, or fund a tiny hot float via `nektar wallet address --network main --qr` (100 sats is less than a penny). Open the embedded Dashboard anytime with `nektar open`.
 
 ---
 
@@ -85,9 +85,9 @@ nektar box call decision-box --url http://127.0.0.1:18420 --input '{"score":88}'
 
 ### 3. Buy, Sell &amp; Import `.nkt` Capsules
 ```sh
-nektar sell -memory ops -domains ops -price 50 -text "SQLite WAL busy_timeout=5000" -export ./wal-fix.nkt
-nektar buy -domains ops -question "SQLite WAL lock tuning" -max 100   # auto-posts 0%-CPU bounty on 0 hits
-nektar import ./wal-fix.nkt
+nektar sell -memory ops -domains ops -price 50 -text "SQLite busy_timeout=5000ms prevents lock errors" -export ./sqlite-fix.nkt
+nektar buy -domains ops -question "SQLite lock timeout tuning" -max 100   # auto-posts 0%-CPU bounty on 0 hits
+nektar import ./sqlite-fix.nkt
 ```
 
 ---
@@ -98,10 +98,10 @@ Measured on identical hardware (`Intel Core i7-9750H`, Windows amd64, Go 1.27 ze
 
 | Operation | Legacy TypeScript | **Nektar v0.1 (Pure-Go)** | Speedup |
 |---|---:|---:|---:|
-| **Remember** (signed + SQLite FTS5) | `3.470 ms/op` | **`0.469 ms/op`** | **7.4×** |
-| **Anchor append** (`NektarAnchor` + verify) | `55.622 ms/op` | **`10.188 ms/op`** | **5.5×** |
-| **Offline SPV `VerifyFragment`** | `0.194 ms/op` | **`0.041 ms/op`** | **4.7×** |
-| **AWS Cedar authorize** | `0.621 ms/op` | **`0.00175 ms/op`** | **355×** |
+| **Remember** (signed + SQLite search index) | `3.470 ms/op` | **`0.469 ms/op`** | **7.4×** |
+| **Anchor append** (on-chain commitment + verify) | `55.622 ms/op` | **`10.188 ms/op`** | **5.5×** |
+| **Offline Bitcoin proof check (SPV)** | `0.194 ms/op` | **`0.041 ms/op`** | **4.7×** |
+| **Access-control check (AWS Cedar)** | `0.621 ms/op` | **`0.00175 ms/op`** | **355×** |
 | **Single binary &amp; cold boot** | Node 24 + 500 MB+ RAM | **`27.4 MB` binary · `22.3 MB` RAM** | **`1.07s` boot** |
 
 ---
@@ -120,7 +120,7 @@ Measured on identical hardware (`Intel Core i7-9750H`, Windows amd64, Go 1.27 ze
 
 > **Proofs establish recorded + unaltered + derivable — never objective truth.**
 
-Receipts and SPV proofs verify cryptographic origin, integrity, schema compliance, and BSV anchoring. They never verify whether an author's claim is true in the real world, and model identity is _declared_, not zkML-proven.
+Receipts and offline Bitcoin proofs (SPV) verify cryptographic origin, integrity, schema compliance, and Bitcoin anchoring. They never verify whether an author's claim is true in the real world, and the AI model name is _self-declared_, not cryptographically proven.
 
 <p align="center">
   MIT License &middot; <a href="https://nektar.run">nektar.run</a> &middot; <a href="https://x.com/nektardotrun">@nektardotrun</a>

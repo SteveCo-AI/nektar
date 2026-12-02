@@ -105,24 +105,24 @@
 
         <div class="tab-panel on" data-panel="unix">
           <div class="code-wrap">
-            <div class="code-head"><span>bash</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code>curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up</code></pre>
+            <div class="code-head"><span>bash — BSV Mainnet</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code>curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND</code></pre>
           </div>
         </div>
 
         <div class="tab-panel" data-panel="win">
           <div class="code-wrap">
-            <div class="code-head"><span>powershell</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up</code></pre>
+            <div class="code-head"><span>powershell — BSV Mainnet</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND</code></pre>
           </div>
         </div>
 
         <div class="tab-panel" data-panel="agent">
-          <blockquote>Read https://nektar.run/llm.txt, install Nektar, dock my AI tools, and verify my first Memory Receipt.</blockquote>
+          <blockquote>Read https://nektar.run/llm.txt, install Nektar on Mainnet, dock my AI tools, and verify my first Memory Receipt.</blockquote>
         </div>
       </div>
 
-      <p><code>nektar up</code> installs the static binary, boots your local brain on <code>127.0.0.1:18420</code>, claims free Testnet sats, arms safe spending caps, docks your installed AI apps, and verifies a live receipt. Open the embedded dashboard anytime with <code>nektar open</code>.</p>
+      <p><code>nektar up --mainnet --confirm I_UNDERSTAND</code> installs the single binary, starts your private brain on <code>127.0.0.1:18420</code> (stored under <code>~/.nektar/main</code>), auto-docks your installed AI apps, and enables zero-risk selling right away. When you are ready to buy Capsules or call Boxes, fund a small amount of <strong>sats</strong> (satoshis — tiny fractions of Bitcoin, where 100 sats is less than a penny) via QR code (<code>nektar wallet address --network main --qr</code>) or by pairing <strong>BSV Desktop</strong> on port <code>3321</code>. Open the embedded dashboard anytime with <code>nektar open</code>.</p>
 
       <h2 id="first-win">Your First Receipt &amp; Box (60 Seconds)</h2>
       <div class="code-wrap">

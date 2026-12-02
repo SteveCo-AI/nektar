@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Memories &amp; Receipts — NEKTAR Docs</title>
-  <meta name="description" content="Git-versioned encrypted Memories, anchor time-travel, Obsidian vault ingest, AST code watching, and offline-verifiable nektarr1.* Memory Receipts." />
+  <meta name="description" content="Git-versioned encrypted Memories, anchor time-travel, Obsidian vault ingest, code structure tracking, and offline-verifiable nektarr1.* Memory Receipts." />
   <meta name="theme-color" content="#f7991b" />
   <link rel="canonical" href="https://nektar.run/docs/memories.html" />
   <link rel="icon" type="image/svg+xml" href="../logo.svg" />
@@ -79,22 +79,22 @@ nektar recall -memory ops -at anchor/0 -spv            # exact time-travel recal
           <p><code>nektar ingest</code> chunks Markdown, code, and web pages into 1:1 Git paths with a built-in blast-radius preview (<code>--dry-run</code>). PDFs and images are handed to your docked AI via <code>pendingRichFiles</code>.</p>
         </div>
         <div class="icard amber">
-          <h3>Live Codebase AST Drift</h3>
-          <p><code>nektar watch .</code> indexes a Git repo with pure-Go Tree-sitter into a private <code>repo-*</code> Memory so agents detect stale documentation the moment a function changes.</p>
+          <h3>Live Code Structure Tracking</h3>
+          <p><code>nektar watch .</code> parses your Git codebase's functions and classes (using a local syntax tree parser) into a private <code>repo-*</code> Memory so agents detect stale notes the moment a function changes.</p>
         </div>
       </div>
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
         <pre><code>nektar ingest ./my-obsidian-vault --dry-run            # preview file count &amp; size first
 nektar ingest ./my-obsidian-vault -memory notes -anchor
-nektar watch .                                         # track AST symbol drift locally</code></pre>
+nektar watch .                                         # track code changes against your notes</code></pre>
       </div>
 
       <h2 id="receipts">Memory Receipts (<code>nektarr1.*</code>)</h2>
       <p>When your AI answers a factual question using Nektar, it follows a strict two-step loop:</p>
       <ol>
-        <li>Call <code>recall</code> to fetch Cedar-authorized fragments from your Memories.</li>
-        <li>Route the answer through <code>groundedAnswer</code> — Google Mangle Datalog + quote checks strip any claim not backed by a real fragment, then sign a compact <code>nektarr1.*</code> token.</li>
+        <li>Call <code>recall</code> to fetch permission-checked fragments from your Memories (enforced by built-in access-control rules via AWS Cedar).</li>
+        <li>Route the answer through <code>groundedAnswer</code> — a deterministic logic engine (Google Mangle) plus verbatim quote checks strip any claim not backed by a real fragment, then sign a compact <code>nektarr1.*</code> token.</li>
       </ol>
       <div class="code-wrap">
         <div class="code-head"><span>output — grounded answer + offline verification</span><button class="cp-btn" type="button">Copy</button></div>
@@ -103,21 +103,21 @@ nektar watch .                                         # track AST symbol drift 
 receipt: nektarr1.&lt;signed-token&gt;
 verify: http://127.0.0.1:18420/v1/verify/nektarr1.&lt;signed-token&gt;</code></pre>
       </div>
-      <p>Anyone can verify a receipt completely offline in <code>0.041 ms</code>:</p>
+      <p>Anyone can verify a receipt completely offline in <code>0.041 ms</code> using <strong>SPV (Simplified Payment Verification)</strong> — a lightweight cryptographic proof that checks the Bitcoin block header without downloading the blockchain:</p>
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
         <pre><code>nektar verify -token "nektarr1.&lt;signed-token&gt;"</code></pre>
       </div>
 
       <h2 id="forget">Cryptographic Forgetting (<code>forget</code>)</h2>
-      <p>Need to revoke a sensitive fragment while keeping your Merkle audit log intact? <code>nektar forget</code> shreds the fragment's encryption keys and appends a signed tombstone:</p>
+      <p>Need to revoke a sensitive fragment while keeping your tamper-evident audit log intact? <code>nektar forget</code> destroys the fragment's encryption keys and appends a signed tombstone:</p>
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
         <pre><code>nektar forget ops 1</code></pre>
       </div>
 
       <div class="callout">
-        <strong>Honest Boundary:</strong> A Memory Receipt proves a record was <strong>committed, unaltered, and existed by its block time</strong>. It never proves that the committed statement is objectively true, and model identity is <em>declared</em> (not zkML-proven).
+        <strong>Honest Boundary:</strong> A Memory Receipt proves a record was <strong>committed, unaltered, and existed by its block time</strong>. It never proves that the committed statement is objectively true, and the AI model name in the receipt is <em>self-declared</em> (not cryptographically proven).
       </div>
 
       <nav class="pager" aria-label="Pagination">

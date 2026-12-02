@@ -70,10 +70,10 @@ nektar dock           # auto-detect &amp; wire all installed AI apps safely</cod
         </div>
 
         <div class="tab-panel on" data-panel="claude">
-          <p><strong>L3 Integration:</strong> Merges MCP into <code>~/.claude.json</code> (and Claude Desktop) plus native zero-Node lifecycle hooks (<code>session-start</code>, <code>prefetch</code>, <code>verify-receipt</code>) and <code>SKILL.md</code>.</p>
+          <p><strong>Deep Integration:</strong> Merges Nektar's MCP tools into <code>~/.claude.json</code> (and Claude Desktop) plus automatic lifecycle hooks (prefetches relevant Memories on prompt start and verifies Memory Receipts on every reply).</p>
           <div class="code-wrap">
             <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code>nektar up --dock claude,claude-desktop
+            <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock claude,claude-desktop
 # Undo anytime:
 nektar dock --uninstall claude</code></pre>
           </div>
@@ -81,24 +81,24 @@ nektar dock --uninstall claude</code></pre>
         </div>
 
         <div class="tab-panel" data-panel="ide">
-          <p><strong>L2 / L1 Integration:</strong> Non-clobbering MCP wiring for Cursor, VS Code, Antigravity, Windsurf, Zed, Cline, Continue, OpenCode, Gemini CLI, and Goose.</p>
+          <p><strong>Editor MCP Wiring:</strong> Non-clobbering setup for Cursor, VS Code, Antigravity, Windsurf, Zed, Cline, Continue, OpenCode, Gemini CLI, and Goose.</p>
           <div class="code-wrap">
             <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code>nektar up --dock cursor,vscode,antigravity,windsurf,zed,cline
-nektar watch .          # optional: track codebase AST symbol drift locally
+            <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock cursor,vscode,antigravity,windsurf,zed,cline
+nektar watch .          # optional: track codebase structure against your notes
 # Undo anytime:
 nektar dock --uninstall cursor</code></pre>
           </div>
-          <blockquote>Reload your editor and try: "Pin our auth invariant to the verifySession symbol, or call a pay-per-call WASM Box with callBox."</blockquote>
+          <blockquote>Reload your editor and try: "Pin our auth rule to the verifySession function, or call a pay-per-call WASM Box with callBox."</blockquote>
         </div>
 
         <div class="tab-panel" data-panel="codex">
-          <p><strong>L2 MCP + L0 Transparent Proxy:</strong> Wires <code>[mcp_servers.nektar]</code> in <code>~/.codex/config.toml</code> or routes any OpenAI/Anthropic SDK through Nektar's local L0 proxy with zero code changes.</p>
+          <p><strong>MCP + Drop-In API Proxy:</strong> Wires <code>[mcp_servers.nektar]</code> in <code>~/.codex/config.toml</code> — or routes any OpenAI/Anthropic SDK app through Nektar's local proxy simply by changing the base URL (zero code changes).</p>
           <div class="code-wrap">
             <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code>nektar up --dock codex
+            <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock codex
 
-# Or point any OpenAI / Anthropic SDK app at Nektar's L0 proxy:
+# Or point any OpenAI / Anthropic SDK app at Nektar's local drop-in proxy:
 nektar dock openai
 source ~/.nektar/openai.env   # sets OPENAI_BASE_URL=http://127.0.0.1:18420/v1/proxy/openai/v1
 # Anthropic base URL: http://127.0.0.1:18420/v1/proxy/anthropic</code></pre>
@@ -107,11 +107,11 @@ source ~/.nektar/openai.env   # sets OPENAI_BASE_URL=http://127.0.0.1:18420/v1/p
         </div>
 
         <div class="tab-panel" data-panel="hermes">
-          <p><strong>L3 Native Memory Plugins:</strong> Both plugins are bundled directly inside the single static <code>nektar</code> binary — zero git clone, zero Node.js, zero external dependencies.</p>
+          <p><strong>Native Memory Plugins:</strong> Both plugins are bundled directly inside the single static <code>nektar</code> binary — zero git clone, zero Node.js, zero external dependencies.</p>
           <div class="code-wrap">
             <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code>nektar up --dock hermes
-nektar up --dock openclaw
+            <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock hermes
+nektar up --mainnet --confirm I_UNDERSTAND --dock openclaw
 # Undo anytime:
 nektar dock --uninstall hermes</code></pre>
           </div>

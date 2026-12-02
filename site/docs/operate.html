@@ -58,8 +58,8 @@
         <a class="qpill" href="#cli">4. CLI Quick Reference</a>
       </div>
 
-      <h2 id="agent">1. Go Live on BSV Mainnet &amp; Wallet Custody</h2>
-      <p>Mainnet is strictly isolated under <code>~/.nektar/main</code>, requires explicit <code>--confirm I_UNDERSTAND</code>, and verifies <code>&gt;=2</code> independent PoW header witnesses before booting.</p>
+      <h2 id="agent">1. BSV Mainnet &amp; Wallet Custody</h2>
+      <p>Mainnet data lives under <code>~/.nektar/main</code>, requires explicit <code>--confirm I_UNDERSTAND</code>, and cross-checks at least 2 independent Bitcoin block-header sources before booting.</p>
 
       <div class="info-grid">
         <div class="icard ok">
@@ -74,18 +74,18 @@
 
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-        <pre><code>nektar up --mainnet --confirm I_UNDERSTAND         # isolated ~/.nektar/main + seller armed
+        <pre><code>nektar up --mainnet --confirm I_UNDERSTAND         # boot on Mainnet + arm zero-risk seller mode
 nektar wallet address --network main --qr          # fund hot float via QR
 nektar wallet fund --from-desktop --sats 25000     # or fund directly from BSV Desktop
 nektar wallet sweep --to-desktop --network main --confirm I_UNDERSTAND
-nektar check-mainnet --live                        # verify PoW header quorum &amp; SpendGuard</code></pre>
+nektar check-mainnet --live                        # verify block-header quorum &amp; SpendGuard</code></pre>
       </div>
 
       <h2 id="safety">2. SpendGuard, Kill Switch &amp; Encrypted Backups</h2>
       <ul>
-        <li><strong>SpendGuard Caps:</strong> Hard per-tx and daily UTC satoshi ceilings enforced atomically before every broadcast.</li>
+        <li><strong>SpendGuard Caps:</strong> Hard per-transaction and daily satoshi ceilings enforced automatically before every broadcast.</li>
         <li><strong>Instant Kill Switch:</strong> Freeze all autonomous spending from the Dashboard or by creating a <code>KILL</code> file in your data dir.</li>
-        <li><strong>BRC-42 Encrypted Backups:</strong> Streamed WAL-safe AES-256-GCM backups covering your Memories, wallet, workflows, and Hub state.</li>
+        <li><strong>Encrypted Backups:</strong> Crash-safe AES-256-GCM backups derived from your wallet key, covering your Memories, wallet, workflows, and Hub state.</li>
       </ul>
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
@@ -116,12 +116,12 @@ nektar hub leave hub.example.com       # disconnect anytime</code></pre>
         <div class="tab-panel" data-panel="deploy">
           <div class="code-wrap">
             <div class="code-head"><span>shell — zero-Docker native binary (Linux / macOS)</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code># Deploy on your domain (serves /manifest.json + GASP sync + paywall termsroute)
+            <pre><code># Deploy on your domain (serves /manifest.json, automatic Hub-to-Hub sync &amp; built-in paywall)
 nektar hub up --domain hub.example.com --mainnet --confirm I_UNDERSTAND
 
 # Or zero-domain / behind-NAT quick deploy:
-nektar hub up --auto-ip
-nektar hub up --tunnel
+nektar hub up --auto-ip --mainnet --confirm I_UNDERSTAND
+nektar hub up --tunnel --mainnet --confirm I_UNDERSTAND
 
 # Manage your Hub:
 nektar hub status | logs | down

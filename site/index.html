@@ -370,13 +370,13 @@ $ nektar recall -memory ops -at anchor/0 -query "production port" -spv
         </div>
 
         <div class="spanel" data-show-panel="cap">
-          <p class="spanel-desc">Package any Memory into a portable <code>.nkt</code> Capsule. Trade knowledge atomically over BSV with fail-closed PII scrubbing and 0%-CPU auto-bounties.</p>
+          <p class="spanel-desc">Package any Memory into a portable <code>.nkt</code> Capsule. Trade knowledge atomically on Bitcoin with built-in secret scrubbing and 0%-CPU auto-bounties.</p>
           <pre><code><span class="c-dim"># Sell scrubbed knowledge + export portable .nkt Capsule in 1 command:</span>
-$ nektar sell -memory ops -domains ops -price 50 -text "SQLite WAL busy_timeout=5000" -export ./wal-fix.nkt
+$ nektar sell -memory ops -domains ops -price 50 -text "SQLite busy_timeout=5000ms prevents lock errors" -export ./sqlite-fix.nkt
 
 <span class="c-dim"># Buy verified Capsules (or auto-post a 0%-CPU bounty if 0 offers match yet):</span>
-$ nektar buy -domains ops -question "SQLite WAL lock tuning" -max 100
-<span class="c-ok">✓ SPV verified &amp; 3-way merged into Memory "bought/ops" (50 sats)</span></code></pre>
+$ nektar buy -domains ops -question "SQLite lock timeout tuning" -max 100
+<span class="c-ok">✓ Bitcoin proof verified &amp; 3-way merged into Memory "bought/ops" (50 sats)</span></code></pre>
         </div>
       </section>
 
@@ -430,9 +430,9 @@ $ nektar buy -domains ops -question "SQLite WAL lock tuning" -max 100
 
     <script>
       const CMDS = {
-        agent: 'Read https://nektar.run/llm.txt, install Nektar, dock my AI tools, and verify my first Memory Receipt.',
-        unix: 'curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up',
-        win: '& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up'
+        agent: 'Read https://nektar.run/llm.txt, install Nektar on Mainnet, dock my AI tools, and verify my first Memory Receipt.',
+        unix: 'curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND',
+        win: '& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND'
       }
       const LINKS = {
         box: ['./docs/boxes.html', 'Open WASM Boxes Guide →'],

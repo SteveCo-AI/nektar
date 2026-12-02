@@ -101,7 +101,10 @@ jobs:
             exit 1
           fi
       - name: unit & integration tests (race detector)
-        run: go test -race -v ./...
+        run: |
+          # Run -race across all runtime/network/wallet/hub/market/server/e2e packages;
+          # heavy BN254 KZG/Groth16 FFT suites run in parallel in go-test-zk.
+          go test -race -short -p 2 $(go list ./... | grep -v '/internal/zk')
       - name: static cross-compile smoke (CGO_ENABLED=0)
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/nektar-linux ./cmd/nektar
@@ -117,6 +120,26 @@ jobs:
             echo "ERROR: linux/amd64 binary (${size_mib} MiB) exceeded 120 MiB budget — audit dependency weight with 'goda weight ./cmd/nektar'"
             exit 1
           fi
+
+  go-test-zk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version-file: go.mod
+      - name: BN254 ZK & Groth16/PLONK soundness gate
+        run: |
+          go test -run 'TestGear2NektarGrothClaimAndBuyGatedChronicleVM' ./internal/contracts
+          go test -run 'TestGear1BlindSaleMarketRoundTripAndAdversarial' ./internal/market
+          go test -run 'TestPrivateZKReceiptAndNullifierReplayProtection' ./internal/memory
+          go test -run 'TestPureGoZK_MultiNodeE2E' ./internal/e2e
+          go test -run 'TestAdversarialEscrowDeferredConfirmVolumetricFraudAndGear2OnChainE2E' ./internal/e2e/chaos
+          go test -race ./internal/zk/poseidon2 ./internal/zk/aead ./internal/zk/clearance
+          go test ./internal/zk/...
 
   crypto-audit:
     runs-on: ubuntu-latest

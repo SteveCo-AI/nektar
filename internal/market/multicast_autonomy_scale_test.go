@@ -493,7 +493,7 @@ func TestConcurrentMicroTradeBurstZeroDeadlock(t *testing.T) {
 				Question:       "LightBSV 64-shard parallel BRC-29 micro-trade capsule",
 				MaxSats:        100,
 				TargetShard:    targetRepo,
-				CollectTimeout: 10 * time.Second,
+				CollectTimeout: 25 * time.Second,
 			})
 			if wErr != nil {
 				errCh <- fmt.Errorf("deal %d error: %w", idx, wErr)

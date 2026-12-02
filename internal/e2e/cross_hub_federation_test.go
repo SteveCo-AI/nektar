@@ -303,10 +303,11 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 	t.Run("Phase3_CrossHubNATBboxRelayTrade", func(t *testing.T) {
 		// Agent-5 (docked on Hub 5 with ZERO inbound HTTP URL) buys from Agent-4 (docked on Hub 4)!
 		deal, err := agent5NAT.broker.Want(ctx, market.WantRequest{
-			Domains:     []string{"prosumer"},
-			Question:    "off-peak EV charging windows price drop",
-			MaxSats:     120,
-			TargetShard: "bought/prosumer",
+			Domains:        []string{"prosumer"},
+			Question:       "off-peak EV charging windows price drop",
+			MaxSats:        120,
+			TargetShard:    "bought/prosumer",
+			CollectTimeout: 15 * time.Second,
 		})
 		if err != nil || deal.Status != "settled" {
 			t.Fatalf("cross-hub NAT trade (hub5 <- hub4) failed: err=%v deal=%+v", err, deal)

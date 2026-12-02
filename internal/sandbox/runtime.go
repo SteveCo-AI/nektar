@@ -205,8 +205,9 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 
 func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st hostCallState) ([]byte, error) {
 	timeout := time.Duration(req.Manifest.MaxTimeoutMs) * time.Millisecond
-	ctx, cancel := context.WithTimeout(parentCtx, timeout)
-	defer cancel()
+	compileTimeout := max(30*time.Second, timeout)
+	compileCtx, compileCancel := context.WithTimeout(parentCtx, compileTimeout)
+	defer compileCancel()
 
 	rtCfg := wazero.NewRuntimeConfig().
 		WithMemoryLimitPages(req.Manifest.MaxMemoryPages).
@@ -214,14 +215,14 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 	if e.compCache != nil {
 		rtCfg = rtCfg.WithCompilationCache(e.compCache)
 	}
-	rt := wazero.NewRuntimeWithConfig(ctx, rtCfg)
+	rt := wazero.NewRuntimeWithConfig(parentCtx, rtCfg)
 	defer func() { _ = rt.Close(context.Background()) }()
 
-	if _, err := wasi_snapshot_preview1.Instantiate(ctx, rt); err != nil {
+	if _, err := wasi_snapshot_preview1.Instantiate(compileCtx, rt); err != nil {
 		return nil, fmt.Errorf("sandbox: instantiate wasi: %w", err)
 	}
 	if req.Manifest.Tier == 1 {
-		if err := e.instantiateHostModule(ctx, rt, st); err != nil {
+		if err := e.instantiateHostModule(compileCtx, rt, st); err != nil {
 			return nil, fmt.Errorf("sandbox: instantiate nektar_v1 host module: %w", err)
 		}
 	}
@@ -248,16 +249,22 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 		modCfg = modCfg.WithSysWalltime().WithSysNanotime()
 	}
 
-	compiled, err := rt.CompileModule(ctx, req.WasmBytes)
+	compiled, err := rt.CompileModule(compileCtx, req.WasmBytes)
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: compile wasm: %w", err)
 	}
 	if req.Manifest.Entrypoint != "_start" {
 		modCfg = modCfg.WithStartFunctions()
 	}
-	mod, err := rt.InstantiateModule(ctx, compiled, modCfg)
+
+	// Start the strict guest-execution timeout only after host compilation finishes
+	// so MaxTimeoutMs meters guest CPU time rather than cold WASM compilation under load.
+	execCtx, execCancel := context.WithTimeout(parentCtx, timeout)
+	defer execCancel()
+
+	mod, err := rt.InstantiateModule(execCtx, compiled, modCfg)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 			return nil, fmt.Errorf("sandbox: skill %q exceeded timeout (%dms)", req.Manifest.Name, req.Manifest.MaxTimeoutMs)
 		}
 		return nil, fmt.Errorf("sandbox: run wasm: %w (stderr=%s)", err, strings.TrimSpace(stderrBuf.buf.String()))
@@ -267,8 +274,8 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 		if fn == nil {
 			return nil, fmt.Errorf("sandbox: exported entrypoint %q not found", req.Manifest.Entrypoint)
 		}
-		if _, err := fn.Call(ctx); err != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if _, err := fn.Call(execCtx); err != nil {
+			if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 				return nil, fmt.Errorf("sandbox: skill %q exceeded timeout (%dms)", req.Manifest.Name, req.Manifest.MaxTimeoutMs)
 			}
 			return nil, fmt.Errorf("sandbox: call %s: %w", req.Manifest.Entrypoint, err)

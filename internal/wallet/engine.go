@@ -88,6 +88,7 @@ type Engine struct {
 	monitor *Monitor
 
 	utxoMu       sync.Mutex
+	keyMu        sync.RWMutex
 	pool         spendablePool
 	closeMu      sync.Mutex
 	brc29Backoff *core.KeyBackoff[int64]
@@ -320,10 +321,15 @@ func initialFeeRateSatPerKB(ctx context.Context, src feepolicy.Source) uint64 {
 	return 100
 }
 
-// MarketSigner returns a MarketSigner backed by this Engine's BRC-100 root identity key
+// MarketSigner returns a MarketSigner backed by an isolated clone of this Engine's BRC-100 root identity key
 // without exposing raw *ec.PrivateKey outside internal/wallet.
 func (e *Engine) MarketSigner() *MarketSigner {
-	if e == nil || e.rootKey == nil {
+	if e == nil {
+		return nil
+	}
+	e.keyMu.RLock()
+	defer e.keyMu.RUnlock()
+	if e.rootKey == nil || e.rootKey.D == nil || e.rootKey.D.Sign() == 0 {
 		return nil
 	}
 	return NewMarketSigner(e.rootKey)
@@ -380,14 +386,18 @@ func (e *Engine) CloseContext(ctx context.Context) error {
 	if e.sqlDB != nil {
 		_, _ = e.sqlDB.ExecContext(stopCtx, `PRAGMA wal_checkpoint(TRUNCATE)`)
 		err := e.sqlDB.Close()
+		e.keyMu.Lock()
 		e.fastCrypto.zero()
 		zeroECKey(e.rootKey)
 		zeroECKey(e.fundKey)
+		e.keyMu.Unlock()
 		return err
 	}
+	e.keyMu.Lock()
 	e.fastCrypto.zero()
 	zeroECKey(e.rootKey)
 	zeroECKey(e.fundKey)
+	e.keyMu.Unlock()
 	return nil
 }
 

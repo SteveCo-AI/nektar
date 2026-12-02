@@ -38,18 +38,39 @@ func makeFastPriv(priv *ec.PrivateKey) *dsecp.PrivateKey {
 	return fp
 }
 
+func cloneECPrivateKey(priv *ec.PrivateKey) *ec.PrivateKey {
+	if priv == nil || priv.D == nil {
+		return nil
+	}
+	raw := priv.Serialize()
+	var buf [32]byte
+	if len(raw) <= 32 {
+		copy(buf[32-len(raw):], raw)
+	}
+	core.ZeroBytes(raw)
+	cloned, _ := ec.PrivateKeyFromBytes(buf[:])
+	core.Zero32Array(&buf)
+	return cloned
+}
+
 // NewMarketSigner wraps an existing *ec.PrivateKey inside a MarketSigner (used by tests and wallet boundaries).
+// It clones the private key bytes so caller-side zeroization (e.g. Engine.Close) cannot race with or corrupt
+// in-flight MarketSigner / ProtoWallet cryptographic derivations.
 func NewMarketSigner(priv *ec.PrivateKey) *MarketSigner {
 	if priv == nil {
 		return nil
 	}
-	pub := priv.PubKey()
+	cloned := cloneECPrivateKey(priv)
+	if cloned == nil {
+		return nil
+	}
+	pub := cloned.PubKey()
 	if pub == nil {
 		return nil
 	}
 	return &MarketSigner{
-		priv:     priv,
-		fastPriv: makeFastPriv(priv),
+		priv:     cloned,
+		fastPriv: makeFastPriv(cloned),
 		pub:      pub,
 		pubHex:   hex.EncodeToString(pub.Compressed()),
 	}
@@ -151,13 +172,17 @@ func (s *MarketSigner) PubCompressed() []byte {
 	return append([]byte(nil), s.pub.Compressed()...)
 }
 
-// ProtoWallet returns a BRC-100 / BRC-42 / BRC-78 sdkwallet.Interface backed by this signer's key
-// without exposing raw *ec.PrivateKey outside internal/wallet.
+// ProtoWallet returns a BRC-100 / BRC-42 / BRC-78 sdkwallet.Interface backed by an isolated clone of
+// this signer's key without exposing raw *ec.PrivateKey outside internal/wallet.
 func (s *MarketSigner) ProtoWallet() (sdkwallet.Interface, error) {
 	if s == nil || s.priv == nil {
 		return nil, errors.New("wallet: market signer not initialized")
 	}
-	return sdkwallet.NewCompletedProtoWallet(s.priv)
+	cloned := cloneECPrivateKey(s.priv)
+	if cloned == nil {
+		return nil, errors.New("wallet: failed to clone market signer key")
+	}
+	return sdkwallet.NewCompletedProtoWallet(cloned)
 }
 
 // ECDHSharedCompressed returns the 33-byte compressed ECDH shared point (caller must zeroize after KDF).

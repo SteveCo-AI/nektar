@@ -47,6 +47,7 @@ func TestFourPillarsBwebPublishSecretVaultAndFragmentVerify(t *testing.T) {
 	hNode, err := hub.NewNode(hub.Config{
 		Network:       "memory",
 		DBPath:        ":memory:",
+		ChainTracker:  port.Tracker(),
 		EnableFinger:  true,
 		EnableBbox:    true,
 		EnableBstore:  true,
@@ -101,7 +102,12 @@ func TestFourPillarsBwebPublishSecretVaultAndFragmentVerify(t *testing.T) {
 	pubReq.Header.Set("Authorization", "Bearer op-tok")
 	pubResp, err := ts.Client().Do(pubReq)
 	if err != nil || pubResp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /v1/bweb/publish failed: resp=%v err=%v", pubResp, err)
+		var body []byte
+		if pubResp != nil && pubResp.Body != nil {
+			body, _ = io.ReadAll(pubResp.Body)
+			_ = pubResp.Body.Close()
+		}
+		t.Fatalf("POST /v1/bweb/publish failed: status=%v body=%s err=%v", pubResp, string(body), err)
 	}
 	var pubOut PublishSiteOutput
 	_ = json.NewDecoder(pubResp.Body).Decode(&pubOut)

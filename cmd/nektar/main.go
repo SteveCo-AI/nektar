@@ -378,9 +378,6 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		releaseLock()
 		return nil, err
 	}
-	if listenPort == "" {
-		listenPort = envOr("NEKTAR_HTTP_PORT", DefaultLocalPort)
-	}
 	rawPublicURL := strings.TrimRight(strings.TrimSpace(os.Getenv("NEKTAR_PUBLIC_URL")), "/")
 	rawVerifyBase := strings.TrimSpace(os.Getenv("NEKTAR_VERIFY_BASE"))
 	verifyBase := memory.DefaultUniversalVerifyBaseURL

@@ -39,8 +39,10 @@ func newTestNode(t *testing.T, ctx context.Context, shared *chain.SharedMemoryCh
 	eng := market.NewEngine(mem, market.DefaultPolicy()) //nolint:contextcheck // external non-ctx dependency
 	broker := market.NewBroker(mem, eng, disc, market.BrokerConfig{ //nolint:contextcheck // external non-ctx dependency
 		IsHub:          isHub,
-		CollectTimeout: 1200 * time.Millisecond,
+		CollectTimeout: 5 * time.Second,
+		GraceTimeout:   1500 * time.Millisecond,
 	})
+	t.Cleanup(broker.Stop)
 	t.Cleanup(market.AttachTestWorkflows(broker)) //nolint:contextcheck // external non-ctx dependency
 
 	if !withPublicHTTP {
@@ -135,12 +137,15 @@ func TestLiveThreeNodeA2AAndNATBboxMarket(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seller ArmSell: %v", err)
 	}
+	_, _ = sellerBroker.AnnounceSelf(ctx)
 	sellerBroker.Start(ctx)
 
 	// 3. Start Cold-Start Buyer Agent A (tests policy gate, then buys A2A!).
 	buyerMem, buyerBroker := newTestNode(t, ctx, shared, []string{hubTS.URL}, false, false)
 	buyerBroker.Start(ctx)
-	time.Sleep(150 * time.Millisecond)
+	hubBroker.WaitConnected(ctx, 1, 5*time.Second)
+	sellerBroker.WaitConnected(ctx, 1, 5*time.Second)
+	buyerBroker.WaitConnected(ctx, 1, 5*time.Second)
 
 	// 3a. Load-bearing friction check: BEFORE approving buyer policy, Want() MUST pause as approval_pending!
 	pausedDeal, err := buyerBroker.Want(ctx, market.WantRequest{

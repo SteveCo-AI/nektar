@@ -176,6 +176,9 @@ func TestSystemShardsDealsAndPoliciesSingletonAnchoringE2E(t *testing.T) {
 	ts := httptest.NewServer(hubNode.Handler())
 	t.Cleanup(ts.Close)
 
+	if stream := hubNode.DefaultBlogsStream(); stream != "" {
+		mem.SetAuditStream(stream)
+	}
 	mem.SetAuditPublish(func(pCtx context.Context, topic string, beef []byte) error {
 		req, rErr := http.NewRequestWithContext(pCtx, http.MethodPost, ts.URL+"/submit", bytes.NewReader(beef))
 		if rErr != nil {

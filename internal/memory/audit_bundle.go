@@ -648,7 +648,7 @@ func verifyAuditDerivationsOffline(
 	}
 	for i := range rcp.Derivations {
 		if err := reasoning.VerifyDerivationProofWithNegation(&rcp.Derivations[i], factVer, ruleVer, negVer); err != nil {
-			return fmt.Errorf("derivation %d invalid: %v", i, err)
+			return fmt.Errorf("derivation %d invalid: %w", i, err)
 		}
 		out.DerivationsVerified++
 	}

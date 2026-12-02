@@ -384,6 +384,7 @@ func (m *Monitor) pruneExternallySpentFunding(ctx context.Context, liveOutpoints
 	if err != nil {
 		return 0
 	}
+	defer func() { _ = rows.Close() }()
 	type cand struct {
 		id   int64
 		txid string
@@ -397,6 +398,9 @@ func (m *Monitor) pruneExternallySpentFunding(ctx context.Context, liveOutpoints
 		if rows.Scan(&c.id, &c.txid, &c.vout, &c.sats, &c.ls) == nil && c.txid != "" {
 			outs = append(outs, c)
 		}
+	}
+	if rows.Err() != nil {
+		return 0
 	}
 	_ = rows.Close()
 

@@ -235,10 +235,20 @@ func (b *Broker) drainBboxHostsWithMode(ctx context.Context, syncDirect bool) bo
 		return false
 	}
 	bboxHosts := make([]string, 0, len(hosts))
+	carriedOffices := make([]string, 0, 4)
+	seenOff := make(map[string]bool, 4)
 	tCtx, tCancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	for _, h := range hosts {
-		if len(b.disc.CarriedTopicsWithPrefix(tCtx, []string{h}, "tm_bbox_")) > 0 {
+		tps := b.disc.CarriedTopicsWithPrefix(tCtx, []string{h}, "tm_bbox_")
+		if len(tps) > 0 {
 			bboxHosts = append(bboxHosts, h)
+			for _, tp := range tps {
+				off := bstack.NormalizeBboxOffice(strings.TrimPrefix(tp, "tm_bbox_"))
+				if off != "" && !seenOff[off] {
+					seenOff[off] = true
+					carriedOffices = append(carriedOffices, off)
+				}
+			}
 		}
 	}
 	tCancel()
@@ -257,8 +267,12 @@ func (b *Broker) drainBboxHostsWithMode(ctx context.Context, syncDirect bool) bo
 		MaxPages: 8,
 	}
 
+	offices := carriedOffices
+	if len(offices) == 0 {
+		offices = b.bboxOffices()
+	}
 	gotAny := false
-	for _, office := range b.bboxOffices() {
+	for _, office := range offices {
 		if b.drainSingleBboxOffice(ctx, rc, office, myPub, len(hosts), syncDirect) {
 			gotAny = true
 		}
@@ -519,13 +533,15 @@ func (b *Broker) handleBboxSkillRemit(ctx context.Context, plainBody []byte) err
 	}
 	if b.mem.DB() != nil && r.PaymentTxID != "" {
 		if cErr := b.mem.DB().ClaimPaymentAtomic(r.PaymentTxID, nil); cErr == nil && sats > 0 {
-			_ = b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+			if eErr := b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 				Kind:      "skill_sell",
 				SatsDelta: int64(sats),
 				Shard:     "skills",
 				DealID:    "skill:" + r.PaymentTxID,
 				CreatedAt: time.Now().Unix(),
-			})
+			}); eErr != nil {
+				log.Printf("market: record tee box sell economics tx=%s: %v", r.PaymentTxID, eErr)
+			}
 		}
 	}
 	return nil

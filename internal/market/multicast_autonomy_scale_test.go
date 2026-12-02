@@ -172,6 +172,7 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 	}
 	eng.SetBroker(brk)
 	brk.Start(runCtx)
+	t.Cleanup(brk.Stop)
 	return &testAutonomyNode{
 		mem:    mem,
 		eng:    eng,
@@ -502,7 +503,10 @@ func TestConcurrentMicroTradeBurstZeroDeadlock(t *testing.T) {
 				errCh <- fmt.Errorf("deal %d not settled: %+v", idx, deal)
 				return
 			}
-			frags, rErr := buyer.mem.Recall(ctx, memory.RecallInput{Shard: targetRepo})
+			frags, rErr := buyer.mem.Recall(ctx, memory.RecallInput{
+				Shard:                targetRepo,
+				AllowUnanchoredDraft: true, // FastJournal skips buyer re-anchoring; verified capsule is immediately recallable
+			})
 			if rErr != nil || len(frags) == 0 {
 				errCh <- fmt.Errorf("deal %d Recall immediately after FastJournal settle returned %d frags (err=%w)", idx, len(frags), rErr)
 				return

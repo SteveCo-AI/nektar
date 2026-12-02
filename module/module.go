@@ -397,7 +397,7 @@ func (m *Mounted) Start(ctx context.Context) error {
 		<-ctx.Done()
 		return nil
 	}
-	return m.Front.Front.Listen(ctx, m.Front.Addr)
+	return m.Front.Listen(ctx, m.Front.Addr)
 }
 
 // RouteAnswerer adapts bstack.MarketLookupService to bcommon/termsroute.Answerer.

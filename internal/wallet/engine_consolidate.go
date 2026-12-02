@@ -255,6 +255,7 @@ func (e *Engine) reserveBasketBatch(
 	if err != nil {
 		return nil, 0, err
 	}
+	defer func() { _ = rows.Close() }()
 
 	var picked []reservedUTXO
 	var sum uint64
@@ -267,7 +268,6 @@ func (e *Engine) reserveBasketBatch(
 			&u.DerivationPrefix, &u.DerivationSuffix, &u.SenderIdentityKey,
 			&u.UTXOStatus, &isCB, &blkH, &u.UnprovenDepth,
 		); sErr != nil {
-			_ = rows.Close()
 			return nil, 0, sErr
 		}
 		if e.isInFlightLocked(u.ID) {
@@ -290,6 +290,9 @@ func (e *Engine) reserveBasketBatch(
 		if maxIn > 0 && len(picked) >= maxIn {
 			break
 		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return nil, 0, rErr
 	}
 	_ = rows.Close()
 	if len(picked) == 0 {

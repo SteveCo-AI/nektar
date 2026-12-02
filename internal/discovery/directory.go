@@ -98,7 +98,6 @@ type Service struct {
 	termsCache         *HubTermsCache
 	laneRouter         *hubLaneRouter
 	catalogCache       hubCatalogCache
-	topupMu            sync.Mutex
 	topupLocks         map[string]*sync.Mutex
 	feeApprover        HubFeeApprover
 	feeRecorder        HubFeeRecorder

@@ -39,6 +39,8 @@ func (n *Node) Handler() http.Handler {
 
 	mux.HandleFunc("GET /manifest.json", n.handleManifestJSON)
 	mux.HandleFunc("GET /.well-known/metanet-handles/resolve", n.handleWellKnownResolve)
+	mux.HandleFunc("GET /chirp/v1/objects/{hash}", n.handleGetChirpObject)
+	mux.HandleFunc("PUT /chirp/v1/objects/{hash}", n.handlePutChirpObject)
 
 	mux.HandleFunc("GET /listTopicManagers", n.handleListTopicManagers)
 	mux.HandleFunc("GET /listLookupServiceProviders", n.handleListLookupServiceProviders)

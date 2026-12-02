@@ -212,7 +212,7 @@ func (s *BwebVerifiedStore) Read(ctx context.Context, bucket, key string, head b
 		return nil, errors.New("bweb store: overlay lookup and header tracker required for verified Read")
 	}
 	if err := storerec.CheckObjectKey(key); err != nil {
-		return &challenge.Answer{Status: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(nil))}, nil
+		return &challenge.Answer{Status: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(nil))}, nil //nolint:nilerr // invalid object key maps to HTTP 404 answer
 	}
 
 	outs, err := s.Lookup(ctx, storerec.LookupService, map[string]string{

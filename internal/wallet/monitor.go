@@ -172,6 +172,7 @@ func (m *Monitor) AbortAbandoned(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer func() { _ = rows.Close() }()
 	type staleRow struct {
 		id   int64
 		txid string
@@ -182,6 +183,9 @@ func (m *Monitor) AbortAbandoned(ctx context.Context) (int, error) {
 		if rows.Scan(&r.id, &r.txid) == nil {
 			stale = append(stale, r)
 		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return 0, rErr
 	}
 	_ = rows.Close()
 
@@ -227,12 +231,16 @@ func (m *Monitor) SendWaiting(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer func() { _ = rows.Close() }()
 	var txids []string
 	for rows.Next() {
 		var id string
 		if rows.Scan(&id) == nil && id != "" {
 			txids = append(txids, id)
 		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return 0, rErr
 	}
 	_ = rows.Close()
 
@@ -262,6 +270,7 @@ func (m *Monitor) CheckForProofs(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer func() { _ = rows.Close() }()
 	type unprovRow struct {
 		id   int64
 		txid string
@@ -272,6 +281,9 @@ func (m *Monitor) CheckForProofs(ctx context.Context) (int, error) {
 		if rows.Scan(&r.id, &r.txid) == nil {
 			cands = append(cands, r)
 		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return 0, rErr
 	}
 	_ = rows.Close()
 

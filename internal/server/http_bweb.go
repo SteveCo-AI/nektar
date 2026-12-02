@@ -97,7 +97,7 @@ func (a *App) resolveVerifiedSitesByHost(ctx context.Context, host string) ([]*s
 	}
 	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	verified, err := a.disc.LookupBwebSitesByHost(qCtx, a.disc.ActiveHosts(), host)
+	verified, err := a.lookupVerifiedBwebSitesByHost(qCtx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -107,6 +107,28 @@ func (a *App) resolveVerifiedSitesByHost(ctx context.Context, host string) ([]*s
 		sites[i] = v.Site
 	}
 	return sites, nil
+}
+
+func (a *App) lookupVerifiedBwebSitesByHost(ctx context.Context, host string) ([]*discovery.VerifiedBwebSite, error) {
+	if hosts := a.disc.ActiveHosts(); len(hosts) > 0 {
+		return a.disc.LookupBwebSitesByHost(ctx, hosts, host)
+	}
+	if a.toolbox == nil {
+		return nil, nil
+	}
+	lookupFn, err := a.toolbox.bwebOverlayLookupFunc()
+	if err != nil {
+		return nil, err
+	}
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	outs, err := lookupFn(ctx, siterec.LookupService, map[string]string{
+		"kind": "host",
+		"host": h,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return a.disc.VerifyBwebSitesByHostOutputs(ctx, h, outs)
 }
 
 // serveHostBwebIfMatched routes LightBSV bweb requests strictly from SPV-verified ls_bweb tokens

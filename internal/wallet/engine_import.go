@@ -74,7 +74,7 @@ func (e *Engine) importTxToFundingBasket(ctx context.Context, tx *transaction.Tr
 		}
 		ok, err := spv.Verify(ctx, tx, e.cfg.Tracker, nil)
 		if err != nil || !ok {
-			return nil, fmt.Errorf("wallet: SPV verification failed: %v", err)
+			return nil, fmt.Errorf("wallet: SPV verification failed: %w", err)
 		}
 	}
 

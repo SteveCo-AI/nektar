@@ -385,7 +385,7 @@ func (tb *Toolbox) ExecPublishSite(ctx context.Context, in PublishSiteInput) (*P
 			"kind": "site",
 			"site": siteRes.SiteIDHex,
 		}); qErr != nil || len(outs) == 0 {
-			return nil, fmt.Errorf("publishSite: ls_bweb read-back verification failed for %s: %v", siteRes.SiteIDHex, qErr)
+			return nil, fmt.Errorf("publishSite: ls_bweb read-back verification failed for %s: %w", siteRes.SiteIDHex, qErr)
 		}
 	}
 
@@ -502,11 +502,11 @@ func (tb *Toolbox) ExecBwebRace(ctx context.Context, in BwebRaceInput) (*bstack.
 	}
 	verifiedSite, err := tb.disc.LookupBwebSite(ctx, tb.disc.ActiveHosts(), siteID)
 	if err != nil || verifiedSite == nil {
-		return nil, fmt.Errorf("bweb race: verified site token not found on ls_bweb: %v", err)
+		return nil, fmt.Errorf("bweb race: verified site token not found on ls_bweb: %w", err)
 	}
 	termsList, err := tb.disc.LookupBwebTerms(ctx, tb.disc.ActiveHosts(), siteID)
 	if err != nil || len(termsList) == 0 {
-		return nil, fmt.Errorf("bweb race: no open hosting terms on ls_bweb: %v", err)
+		return nil, fmt.Errorf("bweb race: no open hosting terms on ls_bweb: %w", err)
 	}
 	selected := termsList[0]
 	if targetRace := strings.TrimSpace(in.RaceTxID); targetRace != "" {

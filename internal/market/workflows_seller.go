@@ -457,6 +457,10 @@ func (e *Engine) PrepareDirectSaleWithFragment(ctx context.Context, target memor
 		return nil, [32]byte{}, "", err
 	}
 	e.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
-	_ = br
+	if isNATSeller && br != nil && br.disc != nil {
+		if uErr := br.disc.UploadChirpObjects(ctx, br.disc.ActiveHosts(), e.mem.Objects(), hashes); uErr != nil {
+			log.Printf("market: stage NAT seller capsule chirp on hub: %v", uErr)
+		}
+	}
 	return offer, offer.ContentKey(), chirpURL, nil
 }

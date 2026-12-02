@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -500,13 +501,15 @@ func (b *Broker) callHostedSkillHTTP402(
 		b.engine.Policy().RecordSpend(priceSats)
 	}
 	if b.mem.DB() != nil {
-		_ = b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+		if eErr := b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 			Kind:      "skill_buy",
 			SatsDelta: -int64(priceSats),
 			Shard:     "skills",
 			DealID:    "skill:" + sendRes.TxID,
 			CreatedAt: time.Now().Unix(),
-		})
+		}); eErr != nil {
+			log.Printf("market: record hosted box buy economics tx=%s: %v", sendRes.TxID, eErr)
+		}
 	}
 
 	outBytes := []byte(parsed.Output)
@@ -811,13 +814,15 @@ func (b *Broker) settleAtomicSkillPaymentBeforeExec(
 		b.engine.Policy().RecordSpend(man.CallPriceSats)
 	}
 	if b.mem.DB() != nil {
-		_ = b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+		if eErr := b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 			Kind:      "skill_buy",
 			SatsDelta: -int64(man.CallPriceSats),
 			Shard:     "skills",
 			DealID:    "skill:" + sendRes.TxID,
 			CreatedAt: time.Now().Unix(),
-		})
+		}); eErr != nil {
+			log.Printf("market: record tee box buy economics tx=%s: %v", sendRes.TxID, eErr)
+		}
 	}
 	return sendRes, paymentMined, nil
 }

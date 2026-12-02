@@ -1197,7 +1197,7 @@ func (s *Service) OnRevision(ctx context.Context, shard string, seq int64) ([]st
 
 // ReconcileRevisedReceipts walks the full OnRevision closure for (shard, seq) and commits signed
 // receipt:withdrawal vertices in __receipts__ for every receipt whose claims no longer ground at tip.
-func (s *Service) ReconcileRevisedReceipts(ctx context.Context, shard string, seq int64) ([]string, error) {
+func (s *Service) ReconcileRevisedReceipts(ctx context.Context, shard string, seq int64) ([]string, error) { //nolint:contextcheck // defensive nil-ctx fallback
 	if ctx == nil {
 		ctx = context.Background()
 	}

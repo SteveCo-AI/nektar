@@ -50,7 +50,7 @@ func dripTestnetFaucetBEEF(ctx context.Context, mem *memory.Service, recipientAd
 	}
 	beef, err := tx.AtomicBEEF(false)
 	if err != nil {
-		return txid, "", dripSats, nil
+		return txid, "", dripSats, nil //nolint:nilerr // tx already broadcast; optional BEEF encoding omitted
 	}
 	return txid, hex.EncodeToString(beef), dripSats, nil
 }

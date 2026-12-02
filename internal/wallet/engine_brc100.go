@@ -339,6 +339,7 @@ func (e *Engine) reserveWalletUTXOs(
 	if err != nil {
 		return 0, nil, 0, err
 	}
+	defer func() { _ = rows.Close() }()
 	var cands []reservedUTXO
 	for rows.Next() {
 		var u reservedUTXO
@@ -349,13 +350,12 @@ func (e *Engine) reserveWalletUTXOs(
 			&u.DerivationPrefix, &u.DerivationSuffix, &u.SenderIdentityKey,
 			&u.UTXOStatus, &isCB, &blkH, &u.UnprovenDepth,
 		); sErr != nil {
-			_ = rows.Close()
 			return 0, nil, 0, sErr
 		}
 		if e.isInFlightLocked(u.ID) {
 			continue
 		}
-		if !slices.Contains(baskets, u.Basket) && !(u.Basket == BasketFundingLegacy && slices.Contains(baskets, BasketFunding)) {
+		if !slices.Contains(baskets, u.Basket) && (u.Basket != BasketFundingLegacy || !slices.Contains(baskets, BasketFunding)) {
 			continue
 		}
 		if isCB != 0 && tip > 0 && uint64(blkH)+bwallet.CoinbaseMaturity > uint64(tip) {
@@ -365,6 +365,9 @@ func (e *Engine) reserveWalletUTXOs(
 			continue
 		}
 		cands = append(cands, u)
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return 0, nil, 0, rErr
 	}
 	_ = rows.Close()
 
@@ -677,7 +680,7 @@ func (e *Engine) parseExternalActionInputs(args sdkwallet.CreateActionArgs) ([]p
 	}
 	inBeef, _, _, err := guard.ParseBEEF(args.InputBEEF, guard.DefaultBound)
 	if err != nil || inBeef == nil {
-		return nil, nil, 0, 0, fmt.Errorf("%w: invalid InputBEEF: %v", ErrInvalidArgs, err)
+		return nil, nil, 0, 0, fmt.Errorf("%w: invalid InputBEEF: %w", ErrInvalidArgs, err)
 	}
 	out := make([]pendingExternalInput, 0, len(args.Inputs))
 	var sum uint64
@@ -1436,7 +1439,7 @@ func (e *Engine) InternalizeAction(ctx context.Context, args sdkwallet.Internali
 		}
 		ok, vErr := spv.Verify(ctx, tx, e.cfg.Tracker, nil)
 		if vErr != nil || !ok {
-			return nil, fmt.Errorf("wallet: InternalizeAction SPV verification failed: %v", vErr)
+			return nil, fmt.Errorf("wallet: InternalizeAction SPV verification failed: %w", vErr)
 		}
 	}
 
@@ -1625,15 +1628,6 @@ func (e *Engine) InternalizeAction(ctx context.Context, args sdkwallet.Internali
 	}
 	e.txCache.Put(txid, tx)
 	return &sdkwallet.InternalizeActionResult{Accepted: true}, nil
-}
-
-type chronicleSPVVerifier struct{}
-
-func (*chronicleSPVVerifier) VerifyScripts(_ context.Context, tx *transaction.Transaction) (bool, error) {
-	if err := chronicleVerifyAllInputs(tx); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 func countTxAncestryDepth(tx *transaction.Transaction, cur int) int {

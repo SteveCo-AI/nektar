@@ -635,7 +635,8 @@ func StartLanRelayServer(parentCtx context.Context, cfg LanRelayConfig) (*LanRel
 	// Reserve an ephemeral TCP port if :0 was requested so relay.Config.Advertise carries the exact port.
 	var advAP netip.AddrPort
 	if host, port, sErr := net.SplitHostPort(distListen); sErr == nil && port == "0" {
-		probe, pErr := net.Listen("tcp", distListen)
+		var lc net.ListenConfig
+		probe, pErr := lc.Listen(parentCtx, "tcp", distListen)
 		if pErr != nil {
 			_ = downUDP.Close()
 			_ = upUDP.Close()

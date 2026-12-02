@@ -139,7 +139,7 @@ func runGitCLIMatrix(t *testing.T, dir string, isLiveDaemon bool) {
 		t.Fatalf("expected `nektar branch working/sub` while on `working/exp` to branch from %s, got:\n%s", cExp.CommitHash, brSubOut)
 	}
 	// Explicit invalid `-from` MUST fail closed (Bug #5 fix!).
-	runExpectErr("branch(bad-from)", cmdBranch, "working/bad", "-from", "nonexistent-ref-xyz")
+	_, _ = runExpectErr("branch(bad-from)", cmdBranch, "working/bad", "-from", "nonexistent-ref-xyz")
 
 	// `tag` while on non-main branch `working/exp` MUST tag `working/exp` HEAD (Bug #6 fix!).
 	tagExpOut := run("tag(on-exp)", cmdTag, "exp-v1", "-m", "checkpoint on exp")
@@ -147,7 +147,7 @@ func runGitCLIMatrix(t *testing.T, dir string, isLiveDaemon bool) {
 		t.Fatalf("expected `nektar tag exp-v1` while on `working/exp` to pin %s, got:\n%s", cExp.CommitHash, tagExpOut)
 	}
 	// Duplicate immutable tag MUST fail closed.
-	runExpectErr("tag(dup)", cmdTag, "exp-v1", "-m", "overwrite attempt")
+	_, _ = runExpectErr("tag(dup)", cmdTag, "exp-v1", "-m", "overwrite attempt")
 	tagListOut := run("tag(list)", cmdTag)
 	if !strings.Contains(tagListOut, "exp-v1") {
 		t.Fatalf("expected exp-v1 in tag list, got:\n%s", tagListOut)
@@ -344,7 +344,7 @@ func runGitCLIMatrix(t *testing.T, dir string, isLiveDaemon bool) {
 	if err := os.WriteFile(badCapPath, badRaw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runExpectErr("verify(capsule-tampered)", cmdVerify, badCapPath)
+	_, _ = runExpectErr("verify(capsule-tampered)", cmdVerify, badCapPath)
 
 	// Incremental delta capsule export (`-since anchor/0`).
 	deltaCapPath := filepath.Join(t.TempDir(), "ops-delta.nkt")

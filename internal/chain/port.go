@@ -379,7 +379,7 @@ func (p *Port) ConsensusTipTime(ctx context.Context) (tipUnix uint32, mtpUnix ui
 	}
 	mtp, err := p.witnessed.MedianTimePastAt(ctx, tip)
 	if err != nil {
-		return hdr.Time, hdr.Time, nil
+		return hdr.Time, hdr.Time, nil //nolint:nilerr // fall back to tip block timestamp when MTP unavailable
 	}
 	return hdr.Time, mtp, nil
 }

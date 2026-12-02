@@ -3,7 +3,6 @@ package wallet
 import (
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -333,6 +332,7 @@ func (e *Engine) PruneUnrecognizedTxs(ctx context.Context, keep func(txid string
 	if err != nil {
 		return err
 	}
+	defer func() { _ = rows.Close() }()
 	var dropIDs []int64
 	var dropTxIDs []string
 	for rows.Next() {
@@ -342,6 +342,9 @@ func (e *Engine) PruneUnrecognizedTxs(ctx context.Context, keep func(txid string
 			dropIDs = append(dropIDs, id)
 			dropTxIDs = append(dropTxIDs, txid)
 		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return rErr
 	}
 	_ = rows.Close()
 	if len(dropIDs) == 0 {
@@ -651,12 +654,16 @@ func (e *Engine) ReconcileOrphanedNoSend(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer func() { _ = rows.Close() }()
 	var stale []string
 	for rows.Next() {
 		var txid string
 		if rows.Scan(&txid) == nil && txid != "" {
 			stale = append(stale, txid)
 		}
+	}
+	if rErr := rows.Err(); rErr != nil {
+		return 0, rErr
 	}
 	_ = rows.Close()
 	aborted := 0
@@ -817,12 +824,4 @@ func (e *Engine) findTxByLockingScript(ctx context.Context, lockScriptHex string
 	}
 	beef, _ := SafeAtomicBEEF(tx)
 	return txid, vout, beef
-}
-
-func decodeB64Bytes(s string) []byte {
-	b, err := base64.StdEncoding.DecodeString(s)
-	if err != nil {
-		return nil
-	}
-	return b
 }

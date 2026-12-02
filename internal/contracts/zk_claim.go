@@ -54,7 +54,7 @@ func loadNektarGrothClaimArtifact(network string) (*FullArtifact, error) {
 	art, err := LoadFullArtifact(name)
 	if err != nil {
 		if isMainnetNetwork(network) {
-			return nil, fmt.Errorf("%w: %v", ErrMainnetGrothClaimUnavailable, err)
+			return nil, fmt.Errorf("%w: %w", ErrMainnetGrothClaimUnavailable, err)
 		}
 		return nil, err
 	}

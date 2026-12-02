@@ -217,14 +217,14 @@ func ensurePremisePredDecls(unit *parse.SourceUnit) {
 		}
 		known[key] = true
 		if p.Arity == 0 {
-			extra.WriteString(fmt.Sprintf("Decl %s().\n", p.Symbol))
+			fmt.Fprintf(&extra, "Decl %s().\n", p.Symbol)
 			return
 		}
 		args := make([]string, p.Arity)
 		for i := range args {
 			args[i] = fmt.Sprintf("A%d", i)
 		}
-		extra.WriteString(fmt.Sprintf("Decl %s(%s).\n", p.Symbol, strings.Join(args, ", ")))
+		fmt.Fprintf(&extra, "Decl %s(%s).\n", p.Symbol, strings.Join(args, ", "))
 	}
 	for _, cl := range unit.Clauses {
 		for _, pr := range cl.Premises {

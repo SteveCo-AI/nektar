@@ -319,15 +319,31 @@ func (s *Service) DiscoverPeers(ctx context.Context, hosts []string) ([]PeerInfo
 
 	warnings := collectWithholdingWarnings(byPub, perHostSeen)
 
-	// Carry forward non-expired cached peers and enrich discovered identities from `ls_finger`.
+	// Carry forward non-expired cached peers (and locally attached CHIRP pack manifests
+	// when a fresh Hub announcement omits them) and enrich discovered identities from `ls_finger`.
 	s.mu.RLock()
 	for pub, existing := range s.peers {
 		if existing.Exp > 0 && existing.Exp < nowMsCheck {
 			continue
 		}
-		if _, seen := byPub[pub]; !seen {
+		cur, seen := byPub[pub]
+		if !seen {
 			cp := existing
 			byPub[pub] = &cp
+			continue
+		}
+		if len(existing.Packs) > 0 {
+			seenPack := make(map[string]struct{}, len(cur.Packs))
+			for _, pk := range cur.Packs {
+				seenPack[pk.Shard+"|"+pk.RootHex+"|"+pk.ChirpURL] = struct{}{}
+			}
+			for _, pk := range existing.Packs {
+				key := pk.Shard + "|" + pk.RootHex + "|" + pk.ChirpURL
+				if _, ok := seenPack[key]; !ok {
+					cur.Packs = append(cur.Packs, pk)
+					seenPack[key] = struct{}{}
+				}
+			}
 		}
 	}
 	s.mu.RUnlock()
@@ -744,6 +760,60 @@ func (s *Service) fetchRemoteChirpObjectOnce(ctx context.Context, base, path str
 		return nil, errors.New("discovery: bstore object hash mismatch")
 	}
 	return b, nil
+}
+
+// UploadChirpObjects stages content-addressed CHIRP closure objects onto the first reachable
+// Hub's `/chirp/v1/objects/{hash}` endpoint (single primary Hub PUT; zero O(N) fanout) so
+// NAT-ed sellers and buyers can exchange large (>10 KiB) BRC-369 capsules and bbox envelopes.
+func (s *Service) UploadChirpObjects(ctx context.Context, hosts []string, objStore bstack.ObjectStore, hashes [][32]byte) error {
+	if s == nil || objStore == nil || len(hashes) == 0 {
+		return nil
+	}
+	if len(hosts) == 0 {
+		hosts = s.ActiveHosts()
+	}
+	validBases := s.filterValidChirpBases(hosts)
+	if len(validBases) == 0 {
+		return errors.New("discovery: no valid hub base URL to stage CHIRP objects")
+	}
+	var lastErr error
+	for _, base := range validBases {
+		allOK := true
+		for _, h := range hashes {
+			raw, err := objStore.GetObject(h)
+			if err != nil {
+				return fmt.Errorf("discovery: load local chirp object %x: %w", h[:8], err)
+			}
+			hx := hex.EncodeToString(h[:])
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/chirp/v1/objects/"+hx, bytes.NewReader(raw))
+			if err != nil {
+				lastErr = err
+				allOK = false
+				break
+			}
+			req.Header.Set("Content-Type", "application/octet-stream")
+			resp, err := s.httpClient.Do(req)
+			if err != nil {
+				lastErr = err
+				allOK = false
+				break
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				lastErr = fmt.Errorf("discovery: hub CHIRP PUT HTTP %d at %s", resp.StatusCode, base)
+				allOK = false
+				break
+			}
+		}
+		if allOK {
+			return nil
+		}
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return errors.New("discovery: failed to stage CHIRP objects on any hub")
 }
 
 // FetchRemoteChirp resolves a chirp:// URL from a remote BRC-167 `bstore/provider` (`/chirp/v1/objects/{hash}`),

@@ -126,7 +126,7 @@ func validateBRC42InvoiceNumber(protocol sdkwallet.Protocol, keyID string) (stri
 	}
 	for i := 0; i < len(protocolName); i++ {
 		c := protocolName[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ' ') {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != ' ' {
 			return "", errors.New("protocol names can only contain letters, numbers and spaces")
 		}
 	}

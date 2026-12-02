@@ -190,7 +190,7 @@ func (e *Engine) reserveMemoryUTXOs(
 		if _, busy := e.pool.inFlight[id]; busy {
 			continue
 		}
-		if !slices.Contains(baskets, c.Basket) && !(c.Basket == BasketFundingLegacy && slices.Contains(baskets, BasketFunding)) {
+		if !slices.Contains(baskets, c.Basket) && (c.Basket != BasketFundingLegacy || !slices.Contains(baskets, BasketFunding)) {
 			continue
 		}
 		if c.isCoinbase && tip > 0 && uint64(c.blockHeight)+bwallet.CoinbaseMaturity > uint64(tip) {

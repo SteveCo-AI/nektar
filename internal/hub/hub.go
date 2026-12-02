@@ -181,6 +181,7 @@ type Node struct {
 	gaspConcurrency     int
 	gaspBudget          *termsroute.HandshakeBudget
 	httpClient          *http.Client
+	chirpRelay          *chirpRelayStore
 	poisonSkipped       atomic.Uint64
 	ready               atomic.Bool
 	modCtx              context.Context
@@ -308,6 +309,7 @@ func NewNode(cfg Config) (*Node, error) {
 		gaspConcurrency:  gaspConc,
 		gaspBudget:       budget,
 		httpClient:       core.SafeHTTPClientForNetwork(netName, 30*time.Second),
+		chirpRelay:       newChirpRelayStore(),
 		modCtx:           modCtx,
 		modCancel:        modCancel,
 		stopCh:           make(chan struct{}),
@@ -1076,10 +1078,10 @@ func (n *Node) normalizeAndResolveTopics(topics []string) ([]string, error) {
 		if t == "" || seen[t] {
 			continue
 		}
-		if err := bstack.CheckBRC87Topic(t); err != nil {
-			return nil, fmt.Errorf("%w: %q: %w", ErrHubRefused, t, err)
-		}
 		if _, ok := n.resolveTopicManager(t); !ok {
+			if err := bstack.CheckBRC87Topic(t); err != nil {
+				return nil, fmt.Errorf("%w: %q: %w", ErrHubRefused, t, err)
+			}
 			return nil, fmt.Errorf("%w: topic %q is not carried on this host", ErrHubRefused, t)
 		}
 		seen[t] = true

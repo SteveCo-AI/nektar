@@ -207,7 +207,7 @@ func (s *Service) openEncryptedBlob(ctx context.Context, b memrepo.BlobObject, o
 		if jErr := json.Unmarshal(b.KeyedMeta, &env); jErr != nil || env.GroupID != b.BorgGroup || env.Epoch != b.BorgEpoch {
 			return nil, false
 		}
-		epochSym, _, kErr := s.groups.AuthorizeEpochKey(context.Background(), b.BorgGroup, opts.callerPub, "read", b.BorgEpoch)
+		epochSym, _, kErr := s.groups.AuthorizeEpochKey(ctx, b.BorgGroup, opts.callerPub, "read", b.BorgEpoch)
 		if kErr != nil {
 			return nil, false
 		}
@@ -590,11 +590,6 @@ func (s *Service) authorizeRecallRecord(_ string, principal policy.Principal, ac
 		Distilled: r.Distilled,
 	})
 	return err == nil && dec.Allow
-}
-
-type recallFragKey struct {
-	Shard string
-	Seq   int64
 }
 
 func tokenizeBM25(s string) []string {

@@ -251,7 +251,7 @@ func (s *chainSync) verifyProofCandidate(ctx context.Context, txid string, txHas
 	}
 	root, err := mp.ComputeRoot(txHash)
 	if err != nil || root == nil {
-		return nil, 0, false, nil
+		return nil, 0, false, nil //nolint:nilerr // malformed proof treated as unverified
 	}
 	valid, vErr := s.IsValidRootForHeight(ctx, root, h)
 	if vErr != nil {

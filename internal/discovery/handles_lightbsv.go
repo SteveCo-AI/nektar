@@ -600,8 +600,20 @@ func (s *Service) lookupFingerOrCachedPeer(ctx context.Context, acctStr string) 
 // LookupFingerProfileCtx queries `ls_finger` across active Hubs and cryptographically verifies
 // the returned `bf\x01` state token, `bfr\x01` carrier record, and witness chain.
 func (s *Service) LookupFingerProfileCtx(ctx context.Context, identityPubHex string) (*bstack.BfingerVerifiedProfile, string, error) {
+	if s == nil {
+		return nil, "", errors.New("discovery: service unavailable")
+	}
+	return s.LookupFingerProfileOnHostsCtx(ctx, s.ActiveHosts(), identityPubHex)
+}
+
+// LookupFingerProfileOnHostsCtx queries `ls_finger` on the specified Hub host URLs and
+// cryptographically verifies the returned `bf\x01` state token and `bfr\x01` carrier record.
+func (s *Service) LookupFingerProfileOnHostsCtx(ctx context.Context, hosts []string, identityPubHex string) (*bstack.BfingerVerifiedProfile, string, error) {
 	if s == nil || len(strings.TrimSpace(identityPubHex)) != 66 {
 		return nil, "", errors.New("discovery: valid 66-hex identityPubHex required for ls_finger lookup")
+	}
+	if len(hosts) == 0 {
+		hosts = s.ActiveHosts()
 	}
 	hs := &hostset.Client{
 		HTTP:    s.httpClient,
@@ -613,7 +625,7 @@ func (s *Service) LookupFingerProfileCtx(ctx context.Context, identityPubHex str
 		Query:   map[string]string{"identityKey": strings.ToLower(strings.TrimSpace(identityPubHex))},
 	}
 	var lastErr error
-	for _, h := range s.ActiveHosts() {
+	for _, h := range hosts {
 		fCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		answers, err := bclookup.Query(fCtx, hs, h, q)
 		cancel()

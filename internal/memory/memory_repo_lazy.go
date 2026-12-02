@@ -65,7 +65,7 @@ func (l *sqliteLazyObjectSource) LoadCommit(commitHash string) (memrepo.CommitOb
 	}
 	row, err := l.svc.db.GetMemCommit(commitHash)
 	if err != nil {
-		return memrepo.CommitObject{}, false, nil
+		return memrepo.CommitObject{}, false, nil //nolint:nilerr // cache miss signals not-found via bool
 	}
 	return commitFromRow(row), true, nil
 }
@@ -84,7 +84,7 @@ func (l *sqliteLazyObjectSource) LoadTreeEntries(treeHash string) ([]memrepo.Tre
 	}
 	tr, err := l.svc.loadTreeObject(treeHash)
 	if err != nil || tr == nil {
-		return nil, nil
+		return nil, nil //nolint:nilerr // missing tree yields empty entries
 	}
 	return tr.Entries, nil
 }
@@ -102,7 +102,7 @@ func (l *sqliteLazyObjectSource) loadBlob(blobHash string) (*memrepo.BlobObject,
 func (l *sqliteLazyObjectSource) ResolveAuthorizedBlob(commitHash string, entry memrepo.TreeEntry) ([]byte, bool, error) {
 	b, err := l.loadBlob(entry.BlobHash)
 	if err != nil || b == nil {
-		return nil, false, nil
+		return nil, false, nil //nolint:nilerr // missing blob signals unauthorized/unavailable via bool
 	}
 	if b.Forgotten || b.Redacted || l.redactedMap[b.BlobHash] {
 		return nil, false, nil
@@ -123,7 +123,7 @@ func (l *sqliteLazyObjectSource) ResolveAuthorizedBlob(commitHash string, entry 
 		Class: cls,
 	})
 	if aErr != nil || !dec.Allow {
-		return nil, false, nil
+		return nil, false, nil //nolint:nilerr // policy error fails closed by returning ok=false
 	}
 	if b.Encrypted {
 		if pt, opened := l.svc.openBlobPlaintext(l.ctx, *b, openPlaintextOpts{

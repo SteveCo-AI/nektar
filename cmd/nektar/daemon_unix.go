@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,7 +11,14 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 )
+
+func runServiceCmd(name string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Run()
+}
 
 func detachCmd(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -62,8 +70,8 @@ func installUserAutostart(exePath string, serveArgs []string, dataDir string) (s
 		if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
 			return "", false, err
 		}
-		_ = exec.Command("launchctl", "unload", plistPath).Run()
-		started := exec.Command("launchctl", "load", "-w", plistPath).Run() == nil
+		_ = runServiceCmd("launchctl", "unload", plistPath)
+		started := runServiceCmd("launchctl", "load", "-w", plistPath) == nil
 		return plistPath, started, nil
 	}
 
@@ -93,8 +101,8 @@ WantedBy=default.target
 	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
 		return "", false, err
 	}
-	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
-	started := exec.Command("systemctl", "--user", "enable", "--now", "nektar.service").Run() == nil
+	_ = runServiceCmd("systemctl", "--user", "daemon-reload")
+	started := runServiceCmd("systemctl", "--user", "enable", "--now", "nektar.service") == nil
 	return unitPath, started, nil
 }
 
@@ -108,13 +116,13 @@ func stopUserAutostart() {
 	if runtime.GOOS == "darwin" {
 		plistPath := filepath.Join(home, "Library", "LaunchAgents", "run.nektar.agent.plist")
 		if _, err := os.Stat(plistPath); err == nil {
-			_ = exec.Command("launchctl", "unload", plistPath).Run()
+			_ = runServiceCmd("launchctl", "unload", plistPath)
 		}
 		return
 	}
 	unitPath := filepath.Join(home, ".config", "systemd", "user", "nektar.service")
 	if _, err := os.Stat(unitPath); err == nil {
-		_ = exec.Command("systemctl", "--user", "stop", "nektar.service").Run()
+		_ = runServiceCmd("systemctl", "--user", "stop", "nektar.service")
 	}
 }
 
@@ -129,7 +137,7 @@ func uninstallUserAutostart() (string, error) {
 		if _, err := os.Stat(plistPath); os.IsNotExist(err) {
 			return "", nil
 		}
-		_ = exec.Command("launchctl", "unload", "-w", plistPath).Run()
+		_ = runServiceCmd("launchctl", "unload", "-w", plistPath)
 		if err := os.Remove(plistPath); err != nil && !os.IsNotExist(err) {
 			return plistPath, err
 		}
@@ -139,11 +147,11 @@ func uninstallUserAutostart() (string, error) {
 	if _, err := os.Stat(unitPath); os.IsNotExist(err) {
 		return "", nil
 	}
-	_ = exec.Command("systemctl", "--user", "disable", "--now", "nektar.service").Run()
+	_ = runServiceCmd("systemctl", "--user", "disable", "--now", "nektar.service")
 	if err := os.Remove(unitPath); err != nil && !os.IsNotExist(err) {
 		return unitPath, err
 	}
-	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+	_ = runServiceCmd("systemctl", "--user", "daemon-reload")
 	return unitPath, nil
 }
 

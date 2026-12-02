@@ -802,8 +802,11 @@ func normalizeAdOriginKey(rawURL string) string {
 		}
 	}
 	host := strings.ToLower(u.Hostname())
-	if ips, err := net.LookupIP(host); err == nil && len(ips) > 0 {
-		host = ips[0].String()
+	dnsCtx, dnsCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ips, err := net.DefaultResolver.LookupIPAddr(dnsCtx, host)
+	dnsCancel()
+	if err == nil && len(ips) > 0 {
+		host = ips[0].IP.String()
 	}
 	return net.JoinHostPort(host, port)
 }

@@ -50,7 +50,7 @@ func ensureHubDefaultSellerPolicy(rt *runtimeBundle) {
 
 func initEmbeddedHub(rt *runtimeBundle, opts serveOptions) (*hub.Node, error) {
 	hostDir := ""
-	if !(rt.mem.Chain().Network() == "memory" && opts.dataDir == "" && os.Getenv("NEKTAR_DATA_DIR") == "") && !opts.ephemeral {
+	if (rt.mem.Chain().Network() != "memory" || opts.dataDir != "" || os.Getenv("NEKTAR_DATA_DIR") != "") && !opts.ephemeral {
 		hostDir = filepath.Join(rt.dataDir, "hub_host")
 	}
 	hubNode, err := hub.NewNode(hub.Config{

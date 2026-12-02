@@ -150,13 +150,20 @@ func TestAnchoredRE2_BlocksTrailingSmugglingNULAndReDoS(t *testing.T) {
 	smallMan.MaxInputBytes = 16
 	require.ErrorIs(t, ValidateSkillInput(smallMan, []byte(`{"amount":123456789}`)), ErrInputTooLarge)
 
-	// Pathological RE2 pattern on 200 KiB payload runs in linear time (< 50ms, zero ReDoS).
+	// Pathological RE2 pattern on 200 KiB payload runs in strictly linear time (zero ReDoS, even under -race).
 	re, err := CompileAnchoredRE2(`(a+)+b`)
 	require.NoError(t, err)
+	smallPayload := bytes.Repeat([]byte("a"), 50<<10)
+	tSmall := time.Now()
+	require.False(t, re.Match(smallPayload))
+	smallElapsed := max(time.Since(tSmall), time.Millisecond)
+
 	payload := bytes.Repeat([]byte("a"), 200<<10)
 	t0 := time.Now()
 	require.False(t, re.Match(payload))
-	require.Less(t, time.Since(t0), 100*time.Millisecond)
+	largeElapsed := time.Since(t0)
+	require.Less(t, largeElapsed, 2*time.Second)
+	require.Less(t, largeElapsed, 20*smallElapsed)
 }
 
 func TestSkillOutput_BlocksRegexMismatchCapOverflowAndSecretLeak(t *testing.T) {

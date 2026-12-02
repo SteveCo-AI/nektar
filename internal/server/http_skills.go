@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -387,13 +388,15 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.mem.DB() != nil && paidSats > 0 {
-		_ = a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+		if eErr := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 			Kind:      "skill_sell",
 			SatsDelta: int64(paidSats),
 			Shard:     entry.Shard,
 			DealID:    "skill:" + txid,
 			CreatedAt: time.Now().Unix(),
-		})
+		}); eErr != nil {
+			log.Printf("server: record hosted box sell economics tx=%s: %v", txid, eErr)
+		}
 	}
 
 	// Step 4: Execute inside pure-Go wazero sandbox, scrub/validate output, and sign nektarx1.* Receipt v2.

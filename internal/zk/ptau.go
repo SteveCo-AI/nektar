@@ -310,7 +310,7 @@ func openAndIndexPTau(path, expectedSHA256 string) (*os.File, *ptauLayout, error
 
 	var hdr [12]byte
 	if _, err := io.ReadFull(f, hdr[:]); err != nil {
-		return nil, nil, fmt.Errorf("%w: read header: %v", ErrInvalidPTau, err)
+		return nil, nil, fmt.Errorf("%w: read header: %w", ErrInvalidPTau, err)
 	}
 	if string(hdr[0:4]) != ptauMagic {
 		return nil, nil, fmt.Errorf("%w: bad magic %q (want %q)", ErrInvalidPTau, string(hdr[0:4]), ptauMagic)
@@ -329,7 +329,7 @@ func openAndIndexPTau(path, expectedSHA256 string) (*os.File, *ptauLayout, error
 	for i := uint32(0); i < nSec; i++ {
 		var sh [12]byte
 		if _, err := io.ReadFull(f, sh[:]); err != nil {
-			return nil, nil, fmt.Errorf("%w: read section %d header: %v", ErrInvalidPTau, i, err)
+			return nil, nil, fmt.Errorf("%w: read section %d header: %w", ErrInvalidPTau, i, err)
 		}
 		secID := binary.LittleEndian.Uint32(sh[0:4])
 		secSize := binary.LittleEndian.Uint64(sh[4:12])
@@ -342,7 +342,7 @@ func openAndIndexPTau(path, expectedSHA256 string) (*os.File, *ptauLayout, error
 		}
 		pos += int64(secSize)
 		if _, err := f.Seek(pos, io.SeekStart); err != nil {
-			return nil, nil, fmt.Errorf("%w: seek past section %d: %v", ErrInvalidPTau, secID, err)
+			return nil, nil, fmt.Errorf("%w: seek past section %d: %w", ErrInvalidPTau, secID, err)
 		}
 	}
 
@@ -352,7 +352,7 @@ func openAndIndexPTau(path, expectedSHA256 string) (*os.File, *ptauLayout, error
 	}
 	hdrBody := make([]byte, secHdr.size)
 	if _, err := f.ReadAt(hdrBody, secHdr.offset); err != nil {
-		return nil, nil, fmt.Errorf("%w: read header section: %v", ErrInvalidPTau, err)
+		return nil, nil, fmt.Errorf("%w: read header section: %w", ErrInvalidPTau, err)
 	}
 	n8 := binary.LittleEndian.Uint32(hdrBody[0:4])
 	if n8 != ptauFpBytes {
@@ -387,7 +387,7 @@ func openAndIndexPTau(path, expectedSHA256 string) (*os.File, *ptauLayout, error
 	// Auto-detect Montgomery vs canonical LE encoding strictly against the BN254 G1 generator.
 	var firstG1 [ptauG1Bytes]byte
 	if _, err := f.ReadAt(firstG1[:], secG1.offset); err != nil {
-		return nil, nil, fmt.Errorf("%w: read tauG1[0]: %v", ErrInvalidPTau, err)
+		return nil, nil, fmt.Errorf("%w: read tauG1[0]: %w", ErrInvalidPTau, err)
 	}
 	_, _, g1Gen, g2Gen := bn254.Generators()
 	mont := false
@@ -402,7 +402,7 @@ func openAndIndexPTau(path, expectedSHA256 string) (*os.File, *ptauLayout, error
 	// Confirm tauG2[0] matches BN254 G2 generator under the same Fp representation and Fp2 (A0, A1) limb order.
 	var firstG2 [ptauG2Bytes]byte
 	if _, err := f.ReadAt(firstG2[:], secG2.offset); err != nil {
-		return nil, nil, fmt.Errorf("%w: read tauG2[0]: %v", ErrInvalidPTau, err)
+		return nil, nil, fmt.Errorf("%w: read tauG2[0]: %w", ErrInvalidPTau, err)
 	}
 	pG2, err := decodeG2Point(firstG2[:], mont)
 	if err != nil || !pG2.Equal(&g2Gen) {
@@ -440,7 +440,7 @@ func readPTauG1Slice(f *os.File, sec ptauSection, count uint64, montgomery bool)
 		}
 		slice := buf[:batch*ptauG1Bytes]
 		if _, err := f.ReadAt(slice, sec.offset+int64(done*ptauG1Bytes)); err != nil {
-			return nil, fmt.Errorf("%w: read G1 at index %d: %v", ErrInvalidPTau, done, err)
+			return nil, fmt.Errorf("%w: read G1 at index %d: %w", ErrInvalidPTau, done, err)
 		}
 		for i := uint64(0); i < batch; i++ {
 			p, err := decodeG1Point(slice[i*ptauG1Bytes:(i+1)*ptauG1Bytes], montgomery)
@@ -470,7 +470,7 @@ func readPTauG2Slice(f *os.File, sec ptauSection, count uint64, montgomery bool)
 		}
 		slice := buf[:batch*ptauG2Bytes]
 		if _, err := f.ReadAt(slice, sec.offset+int64(done*ptauG2Bytes)); err != nil {
-			return nil, fmt.Errorf("%w: read G2 at index %d: %v", ErrInvalidPTau, done, err)
+			return nil, fmt.Errorf("%w: read G2 at index %d: %w", ErrInvalidPTau, done, err)
 		}
 		for i := uint64(0); i < batch; i++ {
 			p, err := decodeG2Point(slice[i*ptauG2Bytes:(i+1)*ptauG2Bytes], montgomery)
@@ -524,7 +524,7 @@ func decodeFpLE(b []byte, montgomery bool) (fp.Element, error) {
 	}
 	be := reverse32(b)
 	if err := e.SetBytesCanonical(be[:]); err != nil {
-		return e, fmt.Errorf("%w: canonical Fp decode: %v", ErrInvalidPTau, err)
+		return e, fmt.Errorf("%w: canonical Fp decode: %w", ErrInvalidPTau, err)
 	}
 	return e, nil
 }

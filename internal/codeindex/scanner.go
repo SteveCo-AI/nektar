@@ -166,11 +166,11 @@ func ScanRepoFiles(rootPath string, maxFiles int) ([]ScannedFile, int, error) {
 	)
 	err := filepath.WalkDir(rootPath, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return nil
+			return nil //nolint:nilerr // skip unreadable paths while walking repo
 		}
 		rel, rErr := filepath.Rel(rootPath, path)
 		if rErr != nil || rel == "." {
-			return nil
+			return nil //nolint:nilerr // skip paths outside root
 		}
 		relSlash := filepath.ToSlash(rel)
 		parts := strings.Split(relSlash, "/")
@@ -195,11 +195,11 @@ func ScanRepoFiles(rootPath string, maxFiles int) ([]ScannedFile, int, error) {
 		}
 		info, iErr := d.Info()
 		if iErr != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > MaxIndexedFileBytes {
-			return nil
+			return nil //nolint:nilerr // skip vanished or oversized files
 		}
 		raw, readErr := os.ReadFile(path)
 		if readErr != nil || isLikelyBinary(raw) {
-			return nil
+			return nil //nolint:nilerr // skip unreadable or binary files
 		}
 		// Fail-closed secret gate on file content before parsing/indexing.
 		scrub := policy.Scrub(string(raw))
@@ -210,7 +210,7 @@ func ScanRepoFiles(rootPath string, maxFiles int) ([]ScannedFile, int, error) {
 		scannedFile++
 		syms, lang, pErr := ParseFile(relSlash, raw)
 		if pErr != nil || len(syms) == 0 {
-			return nil
+			return nil //nolint:nilerr // skip unparseable files without aborting scan
 		}
 		out = append(out, ScannedFile{
 			RelPath:  relSlash,

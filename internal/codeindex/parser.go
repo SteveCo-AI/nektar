@@ -55,7 +55,7 @@ func ParseFile(relPath string, source []byte) ([]Symbol, string, error) {
 	parser := gotreesitter.NewParser(lang)
 	tree, err := parser.Parse(source)
 	if err != nil || tree == nil || tree.RootNode() == nil {
-		return parseFallbackChunks(relPath, source), langName, nil
+		return parseFallbackChunks(relPath, source), langName, nil //nolint:nilerr // fall back to chunking on AST parse error
 	}
 
 	syms := extractASTSymbols(relPath, langName, lang, tree.RootNode(), source)

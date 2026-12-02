@@ -144,7 +144,7 @@ func (n *Node) pullTopicGASP(ctx context.Context, peer, topic string, res *SyncR
 		return nil
 	}
 
-	var nextCursor float64 = since
+	nextCursor := since
 	seenTx := make(map[chainhash.Hash]bool, len(initResp.UTXOList))
 	for _, item := range initResp.UTXOList {
 		if item == nil {

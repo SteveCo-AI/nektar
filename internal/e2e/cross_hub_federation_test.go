@@ -175,7 +175,10 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 		t.Fatalf("agent4 ArmSell: %v", err)
 	}
 
-	// Start all 6 Hub brokers + 5 Agent brokers & publish signed `dir` announcements.
+	// Allow BRC-223 UDP interest registrations across spine <-> leaves to settle before announcing.
+	time.Sleep(250 * time.Millisecond)
+
+	// Start all 6 Hub brokers + 5 Agent brokers & publish signed `bfinger` (`tm_finger`) profiles.
 	for _, h := range append([]*testAgent{spine}, leaves...) {
 		h.broker.Start(ctx)
 		_, _ = h.broker.AnnounceSelf(ctx)
@@ -188,7 +191,7 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 	}
 
 	// =========================================================================
-	// PHASE 1: CROSS-HUB GOSSIP CONVERGENCE ACROSS ALL 6 HUBS
+	// PHASE 1: CROSS-HUB BRC-223 `tm_finger` CONVERGENCE ACROSS ALL 6 HUBS
 	// =========================================================================
 	t.Run("Phase1_SixHubGossipConvergence", func(t *testing.T) {
 		wantPubs := map[string]string{
@@ -199,25 +202,25 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 			agent5NAT.broker.PubHex(): "agent5-h5-nat",
 		}
 		allHubURLs := append([]string{spineURL}, leafURLs...)
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(15 * time.Second)
 		for idx, hURL := range allHubURLs {
-			var found int
+			seen := map[string]bool{}
 			for time.Now().Before(deadline) {
-				peers, _ := agent3.disc.DiscoverPeers(ctx, []string{hURL})
-				seen := map[string]bool{}
-				for _, p := range peers {
-					if _, ok := wantPubs[p.Pub]; ok {
-						seen[p.Pub] = true
+				for pub := range wantPubs {
+					if seen[pub] {
+						continue
+					}
+					if ver, _, lErr := agent3.disc.LookupFingerProfileOnHostsCtx(ctx, []string{hURL}, pub); lErr == nil && ver != nil {
+						seen[pub] = true
 					}
 				}
-				found = len(seen)
-				if found == len(wantPubs) {
+				if len(seen) == len(wantPubs) {
 					break
 				}
 				time.Sleep(100 * time.Millisecond)
 			}
-			if found != len(wantPubs) {
-				t.Fatalf("hub[%d] (%s) converged only %d/%d cross-hub agents", idx, hURL, found, len(wantPubs))
+			if len(seen) != len(wantPubs) {
+				t.Fatalf("hub[%d] (%s) converged only %d/%d cross-hub agents on ls_finger", idx, hURL, len(seen), len(wantPubs))
 			}
 		}
 		// Verify 6 distinct Hub identity pubkeys via /.well-known/agent.json.

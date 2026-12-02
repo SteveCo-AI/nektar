@@ -32,6 +32,21 @@ func (s *Service) SetAuditPublish(fn func(ctx context.Context, topic string, bee
 	s.auditMu.Unlock()
 }
 
+// SetAuditStream overrides the LightBSV `blogs` stream name used by AuditStream
+// (for example, aligning with a Hub's advertised `DefaultBlogsStream()`).
+func (s *Service) SetAuditStream(stream string) {
+	if s == nil {
+		return
+	}
+	norm := bstack.NormalizeBlogsStream(stream)
+	s.auditMu.Lock()
+	if s.auditStreamName != norm {
+		s.auditStreamName = norm
+		s.auditStream = nil
+	}
+	s.auditMu.Unlock()
+}
+
 // AuditStream lazily opens and returns the node's LightBSV `blogs` audit stream producer.
 func (s *Service) AuditStream() (*bstack.BlogsStreamProducer, error) {
 	if s == nil || s.port == nil || s.db == nil {
@@ -42,8 +57,12 @@ func (s *Service) AuditStream() (*bstack.BlogsStreamProducer, error) {
 	if s.auditStream != nil {
 		return s.auditStream, nil
 	}
+	streamName := s.auditStreamName
+	if streamName == "" {
+		streamName = bstack.NormalizeBlogsStream("nektar")
+	}
 	prod, err := bstack.NewBlogsStreamProducer(bstack.BlogsStreamConfig{
-		Stream:         bstack.NormalizeBlogsStream("nektar"),
+		Stream:         streamName,
 		IdentityPubHex: s.port.IdentityPubHex(),
 		Wallet:         s.port.WalletInterface(),
 		FundTree: func(ctx context.Context, fundLock *script.Script, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {

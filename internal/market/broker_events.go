@@ -17,12 +17,6 @@ import (
 
 const maxSeenLookupOutpoints = 65536
 
-func (b *Broker) isPlaneConnected(hubURL string) bool {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.planeHosts[hubURL]
-}
-
 func (b *Broker) setPlaneConnected(hubURL string, live bool) {
 	b.mu.Lock()
 	if b.planeHosts == nil {

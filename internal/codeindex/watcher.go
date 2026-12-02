@@ -468,14 +468,14 @@ func (w *Watcher) addRepoWatches(r store.WatchedRepo) error {
 	const maxWatchedDirs = 256
 	_ = filepath.WalkDir(r.RootPath, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
-			return nil
+			return nil //nolint:nilerr // skip unreadable paths while registering watches
 		}
 		if added >= maxWatchedDirs {
 			return filepath.SkipAll
 		}
 		rel, rErr := filepath.Rel(r.RootPath, path)
 		if rErr != nil {
-			return nil
+			return nil //nolint:nilerr // skip unresolvable relative path
 		}
 		if rel != "." {
 			if defaultExcludedDirs[d.Name()] || strings.HasPrefix(d.Name(), ".") {

@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -412,12 +410,4 @@ func upsertEnvKV(content, key, val string) string {
 		content += "\n"
 	}
 	return content + key + "=" + val + "\n"
-}
-
-func randomHex32() string {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic("hub: crypto/rand failed: " + err.Error())
-	}
-	return hex.EncodeToString(b[:])
 }

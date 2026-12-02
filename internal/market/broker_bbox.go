@@ -9,8 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -39,14 +39,6 @@ func (b *Broker) signPurchaseRequest(req *PurchaseRequest) {
 	if sig, err := bstack.SignArtifactWithSigner(b.engine.signer, req.Signable()); err == nil {
 		req.BuyerSig = sig
 	}
-}
-
-func hubAudience(hubURL string) string {
-	u, err := url.Parse(strings.TrimSpace(hubURL))
-	if err != nil || u.Host == "" {
-		return strings.ToLower(strings.TrimSpace(hubURL))
-	}
-	return strings.ToLower(u.Host)
 }
 
 func randNonceHex() string {
@@ -229,6 +221,11 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	if len(toSeal) > 10<<10 && b.mem != nil && b.mem.Objects() != nil {
 		if chirpURL, _, hashes, cErr := bstack.StoreChirpWithHashes(b.mem.Objects(), toSeal); cErr == nil && chirpURL != "" {
 			b.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
+			if b.PublicURL() == "" && b.disc != nil {
+				if uErr := b.disc.UploadChirpObjects(ctx, in.Hosts, b.mem.Objects(), hashes); uErr != nil {
+					log.Printf("market: stage bbox chirp closure on hub: %v", uErr)
+				}
+			}
 			if wrapped, mErr := json.Marshal(bboxChirpEnvelope{EnvelopeChirpURL: chirpURL}); mErr == nil {
 				toSeal = wrapped
 			}

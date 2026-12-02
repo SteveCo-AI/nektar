@@ -291,10 +291,6 @@ func (s *Service) LookupBwebSite(ctx context.Context, hosts []string, siteID [32
 
 // LookupBwebSitesByHost queries ls_bweb `kind: "host"` and SPV-verifies every public site claiming hostName.
 func (s *Service) LookupBwebSitesByHost(ctx context.Context, hosts []string, hostName string) ([]*VerifiedBwebSite, error) {
-	tracker := s.chainTracker()
-	if tracker == nil {
-		return nil, errors.New("bweb lookup: header tracker unavailable")
-	}
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostName), "."))
 	if !siterec.ValidHost(h) {
 		return nil, nil
@@ -305,6 +301,19 @@ func (s *Service) LookupBwebSitesByHost(ctx context.Context, hosts []string, hos
 	})
 	if err != nil {
 		return nil, err
+	}
+	return s.VerifyBwebSitesByHostOutputs(ctx, h, outs)
+}
+
+// VerifyBwebSitesByHostOutputs SPV-verifies ls_bweb `kind: "host"` outputs against this node's ChainTracker.
+func (s *Service) VerifyBwebSitesByHostOutputs(ctx context.Context, hostName string, outs []bstack.OverlayOutput) ([]*VerifiedBwebSite, error) {
+	tracker := s.chainTracker()
+	if tracker == nil {
+		return nil, errors.New("bweb lookup: header tracker unavailable")
+	}
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostName), "."))
+	if !siterec.ValidHost(h) {
+		return nil, nil
 	}
 	bestBySite := make(map[[32]byte]*VerifiedBwebSite)
 	for _, o := range outs {

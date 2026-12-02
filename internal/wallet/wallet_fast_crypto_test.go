@@ -110,7 +110,7 @@ func TestEngineFastCrypto_BitForBitEquivalenceWithProtoWallet(t *testing.T) {
 				verifyCP = sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeAnyone}
 			}
 			forSelfTrue := true
-			vRes, err := eng.ProtoWallet.VerifySignature(ctx, sdkwallet.VerifySignatureArgs{
+			vRes, err := eng.ProtoWallet.VerifySignature(ctx, sdkwallet.VerifySignatureArgs{ //nolint:staticcheck // intentionally cross-verify fast signature against embedded ProtoWallet
 				EncryptionArgs: sdkwallet.EncryptionArgs{
 					ProtocolID:   tc.proto,
 					KeyID:        tc.keyID,

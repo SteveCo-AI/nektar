@@ -188,6 +188,7 @@ type Service struct {
 	codeMu           sync.RWMutex
 	codeWatcher      *codeindex.Watcher
 	auditMu          sync.RWMutex
+	auditStreamName  string
 	auditStream      *bstack.BlogsStreamProducer
 	auditPublish     func(ctx context.Context, topic string, beef []byte) error
 	sandboxOnce      sync.Once

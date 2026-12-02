@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tetratelabs/wazero"
@@ -236,9 +237,12 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 		WithStdout(&stdoutBuf).
 		WithStderr(&stderrBuf)
 	if req.Manifest.Tier == 0 {
+		// Deterministic monotonic clock starting at 1ms (non-zero so Go wasip1
+		// runtime.main's `nanotime() == 0` check succeeds without leaking host time).
+		var monoNs int64 = 1_000_000
 		modCfg = modCfg.
 			WithWalltime(func() (int64, int32) { return 0, 0 }, 1).
-			WithNanotime(func() int64 { return 0 }, 1).
+			WithNanotime(func() int64 { return atomic.AddInt64(&monoNs, 1) }, 1).
 			WithRandSource(deterministicZeroReader{})
 	} else {
 		modCfg = modCfg.WithSysWalltime().WithSysNanotime()

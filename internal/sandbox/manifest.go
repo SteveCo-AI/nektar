@@ -32,6 +32,13 @@ const (
 	// IOFormatCustomRE2 enforces caller-supplied anchored Go-RE2 input/output patterns.
 	IOFormatCustomRE2 = "custom_re2"
 
+	// ExecutionModeHosted runs the blackbox WASM on the seller's node via HTTP 402 (zero TEE hardware needed).
+	ExecutionModeHosted = "hosted"
+	// ExecutionModeTEEOnly requires an attested AMD SEV-SNP buyer enclave (fails closed without /dev/sev-guest).
+	ExecutionModeTEEOnly = "tee-only"
+	// ExecutionModeBoth supports Buyer-TEE when SEV-SNP hardware is present and Seller-Hosted HTTP 402 otherwise.
+	ExecutionModeBoth = "both"
+
 	// DefaultMaxMemoryPages = 256 pages (16 MiB).
 	DefaultMaxMemoryPages uint32 = 256
 	// HardMaxMemoryPages = 1024 pages (64 MiB).
@@ -107,7 +114,8 @@ type SkillManifest struct {
 	SellerPubHex           string          `json:"sellerPubHex,omitempty"`           // BRC-29 payee identity pubkey
 	SellerBboxPubHex       string          `json:"sellerBboxPubHex,omitempty"`       // tm_bbox recipient pubkey (MarketSigner)
 	SellerBboxOffice       string          `json:"sellerBboxOffice,omitempty"`       // tm_bbox office name
-	AllowedMeasurementsHex []string        `json:"allowedMeasurementsHex,omitempty"` // Reserved for PR 2 SEV-SNP SHA-384 pinning
+	ExecutionMode          string          `json:"executionMode,omitempty"`          // hosted | tee-only | both
+	AllowedMeasurementsHex []string        `json:"allowedMeasurementsHex,omitempty"` // AMD SEV-SNP SHA-384 pinning
 	RequestedCaps          []CapabilityReq `json:"requestedCaps,omitempty"`
 	InputSchema            json.RawMessage `json:"inputSchema,omitempty"`
 	OutputSchema           json.RawMessage `json:"outputSchema,omitempty"`
@@ -157,6 +165,32 @@ func (m SkillManifest) EffectiveMaxOutputBytes() uint32 {
 	return MaxSkillOutputBytes
 }
 
+// EffectiveExecutionMode resolves the skill's execution policy:
+// explicit ExecutionMode wins; otherwise measurements-pinned skills default to tee-only,
+// and skills without pinned measurements default to hosted (zero-hardware HTTP 402).
+func (m SkillManifest) EffectiveExecutionMode() string {
+	switch strings.ToLower(strings.TrimSpace(m.ExecutionMode)) {
+	case ExecutionModeHosted, ExecutionModeTEEOnly, ExecutionModeBoth:
+		return strings.ToLower(strings.TrimSpace(m.ExecutionMode))
+	}
+	if len(m.AllowedMeasurementsHex) > 0 {
+		return ExecutionModeTEEOnly
+	}
+	return ExecutionModeHosted
+}
+
+// AllowsHostedInvoke reports whether the seller permits Mode 2 (Seller-Hosted HTTP 402) calls.
+func (m SkillManifest) AllowsHostedInvoke() bool {
+	mode := m.EffectiveExecutionMode()
+	return mode == ExecutionModeHosted || mode == ExecutionModeBoth
+}
+
+// AllowsTEEUnseal reports whether the seller permits Mode 3 (Buyer-TEE AMD SEV-SNP) unsealing.
+func (m SkillManifest) AllowsTEEUnseal() bool {
+	mode := m.EffectiveExecutionMode()
+	return (mode == ExecutionModeTEEOnly || mode == ExecutionModeBoth) && len(m.AllowedMeasurementsHex) > 0
+}
+
 // Normalize applies safe defaults for omitted limits.
 func (m *SkillManifest) Normalize() {
 	if m.SchemaVersion == "" {
@@ -178,6 +212,7 @@ func (m *SkillManifest) Normalize() {
 	m.SellerBboxPubHex = strings.ToLower(strings.TrimSpace(m.SellerBboxPubHex))
 	m.KeyCommitHex = strings.ToLower(strings.TrimSpace(m.KeyCommitHex))
 	m.SellerBboxOffice = strings.ToLower(strings.TrimSpace(m.SellerBboxOffice))
+	m.ExecutionMode = strings.ToLower(strings.TrimSpace(m.ExecutionMode))
 
 	if m.SchemaVersion == SkillSchemaVersionV2 {
 		m.normalizeV2Defaults()
@@ -276,6 +311,14 @@ func (m SkillManifest) validateV2AndIOBounds() error {
 		return fmt.Errorf("sandbox: maxOutputBytes %d exceeds hard cap %d", m.MaxOutputBytes, MaxSkillOutputBytes)
 	}
 	if m.SchemaVersion == SkillSchemaVersionV2 {
+		switch m.ExecutionMode {
+		case "", ExecutionModeHosted, ExecutionModeTEEOnly, ExecutionModeBoth:
+		default:
+			return fmt.Errorf("sandbox: unsupported executionMode %q (want hosted, tee-only, or both)", m.ExecutionMode)
+		}
+		if (m.ExecutionMode == ExecutionModeTEEOnly || m.ExecutionMode == ExecutionModeBoth) && len(m.AllowedMeasurementsHex) == 0 {
+			return fmt.Errorf("sandbox: executionMode %q requires at least one allowedMeasurementsHex", m.ExecutionMode)
+		}
 		switch m.IOFormat {
 		case IOFormatJSONObject, IOFormatUTF8Text, IOFormatCustomRE2:
 		default:

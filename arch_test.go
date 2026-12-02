@@ -39,6 +39,7 @@ var packageLayer = map[string]int{
 	"fabric":      1,
 	"zk":          1,
 	"sandbox":     1,
+	"tee":         1,
 	"codeindex":   1,
 
 	// Layer 2: chain, storage repositories, backup, shared testkit.
@@ -70,6 +71,7 @@ var allowedPrivateKeyPkgs = map[string]bool{
 	"bstack":    true,
 	"contracts": true,
 	"nmu":       true,
+	"tee":       true, // ephemeral in-RAM enclave ECDH key only (never wallet/funding keys)
 }
 
 func walkProdGoFiles(t *testing.T, roots []string, fn func(relPath string, f *ast.File)) {

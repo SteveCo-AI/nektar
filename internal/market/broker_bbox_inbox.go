@@ -301,7 +301,9 @@ func (b *Broker) drainSingleBboxOffice(
 		}
 		b.bboxWakes.Add(1)
 		if syncDirect {
-			_ = b.handleBboxItem(ctx, hubURL, it)
+			if hErr := b.handleBboxItem(ctx, hubURL, it); hErr != nil {
+				log.Printf("market: sync handleBboxItem tx=%s: %v", it.Txid, hErr)
+			}
 		} else {
 			_ = b.enqueueBboxItem(ctx, hubURL, it, false)
 		}

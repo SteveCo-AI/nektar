@@ -53,7 +53,8 @@ func cmdSkillPublish(args []string) error {
 	outRegex := fs.String("output-regex", "", "optional anchored Go-RE2 output pattern")
 	maxIn := fs.Uint("max-input-bytes", 0, "max input bytes (default 65536, max 262144)")
 	maxOut := fs.Uint("max-output-bytes", 0, "max output bytes (default 65536, max 1048576)")
-	allowMeas := fs.String("allow-measurement", "", "comma-separated 96-hex SHA-384 AMD SEV-SNP launch measurements")
+	mode := fs.String("mode", "", "execution mode: hosted (HTTP 402, zero TEE hardware), tee-only (AMD SEV-SNP), or both")
+	allowMeas := fs.String("allow-measurement", "", "comma-separated 96-hex SHA-384 AMD SEV-SNP launch measurements (required for tee-only/both)")
 	domains := fs.String("domains", "skills", "comma-separated discovery domains")
 	netFlag := fs.String("network", "", "network override")
 	dataDirFlag := fs.String("data-dir", "", "data directory override")
@@ -61,7 +62,7 @@ func cmdSkillPublish(args []string) error {
 		return err
 	}
 	if !*demo && strings.TrimSpace(*wasmPath) == "" {
-		return errors.New("usage: nektar skill publish (--wasm <file.wasm> --name <skill> | --demo) --price <sats> --allow-measurement <96-hex>")
+		return errors.New("usage: nektar skill publish (--wasm <file.wasm> --name <skill> | --demo) --price <sats> [--mode hosted|tee-only|both] [--allow-measurement <96-hex>]")
 	}
 	var wasmB64 string
 	var wasmBytes []byte
@@ -97,6 +98,7 @@ func cmdSkillPublish(args []string) error {
 			OutputRegex:            *outRegex,
 			MaxInputBytes:          uint32(*maxIn),
 			MaxOutputBytes:         uint32(*maxOut),
+			ExecutionMode:          *mode,
 			AllowedMeasurementsHex: measList,
 			Domains:                domList,
 		})
@@ -137,6 +139,7 @@ func cmdSkillPublish(args []string) error {
 		OutputRegex:            *outRegex,
 		CallPriceSats:          *price,
 		ZeroConfMaxSats:        *zeroConfMax,
+		ExecutionMode:          *mode,
 		AllowedMeasurementsHex: measList,
 		Domains:                domList,
 	})

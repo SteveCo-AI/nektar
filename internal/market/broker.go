@@ -90,6 +90,7 @@ type Broker struct {
 	repWakeCh    chan struct{}
 
 	startMu    sync.Mutex
+	skillPayMu sync.Mutex
 	started    bool
 	runCtx     context.Context
 	stopCancel context.CancelFunc

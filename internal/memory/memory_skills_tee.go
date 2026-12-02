@@ -48,7 +48,8 @@ type PublishTEESkillInput struct {
 	ZeroConfMaxSats        uint64   `json:"zeroConfMaxSats,omitempty"`
 	SellerBboxPubHex       string   `json:"sellerBboxPubHex,omitempty"`
 	SellerBboxOffice       string   `json:"sellerBboxOffice,omitempty"`
-	AllowedMeasurementsHex []string `json:"allowedMeasurementsHex"`
+	ExecutionMode          string   `json:"executionMode,omitempty"` // hosted | tee-only | both
+	AllowedMeasurementsHex []string `json:"allowedMeasurementsHex,omitempty"`
 	Domains                []string `json:"domains,omitempty"`
 }
 
@@ -215,10 +216,28 @@ func (s *Service) PublishTEESkill(ctx context.Context, in PublishTEESkillInput) 
 	if len(in.WasmBytes) < 4 || string(in.WasmBytes[:4]) != "\x00asm" {
 		return nil, errors.New("memory: invalid WebAssembly magic header")
 	}
-	normMeasurements, err := normalizeAllowedMeasurements(in.AllowedMeasurementsHex)
-	if err != nil {
-		return nil, err
+	execMode := strings.ToLower(strings.TrimSpace(in.ExecutionMode))
+	if execMode == "" {
+		if len(in.AllowedMeasurementsHex) > 0 {
+			execMode = sandbox.ExecutionModeTEEOnly
+		} else {
+			execMode = sandbox.ExecutionModeHosted
+		}
 	}
+	switch execMode {
+	case sandbox.ExecutionModeHosted, sandbox.ExecutionModeTEEOnly, sandbox.ExecutionModeBoth:
+	default:
+		return nil, fmt.Errorf("memory: invalid executionMode %q (want hosted, tee-only, or both)", execMode)
+	}
+	var normMeasurements []string
+	if execMode != sandbox.ExecutionModeHosted || len(in.AllowedMeasurementsHex) > 0 {
+		var mErr error
+		normMeasurements, mErr = normalizeAllowedMeasurements(in.AllowedMeasurementsHex)
+		if mErr != nil {
+			return nil, mErr
+		}
+	}
+	in.ExecutionMode = execMode
 
 	shard := strings.TrimSpace(in.Shard)
 	if shard == "" {
@@ -356,6 +375,7 @@ func (s *Service) buildAndSignTEESkillManifest(ctx context.Context, p manifestBu
 		SellerPubHex:           sellerIdentityPub,
 		SellerBboxPubHex:       strings.ToLower(strings.TrimSpace(p.in.SellerBboxPubHex)),
 		SellerBboxOffice:       strings.TrimSpace(p.in.SellerBboxOffice),
+		ExecutionMode:          p.in.ExecutionMode,
 		AllowedMeasurementsHex: p.normMeasurements,
 	}
 	if err := man.Sign(authorSigningPub, func(digest []byte) ([]byte, error) {
@@ -519,6 +539,9 @@ func (s *Service) UnsealTEESkillForEnclave(ctx context.Context, req UnsealTEESki
 	if err != nil {
 		return nil, err
 	}
+	if !entry.Manifest.AllowsTEEUnseal() {
+		return nil, fmt.Errorf("%w: skill %q is hosted-only and does not permit TEE unsealing", tee.ErrAttestationRejected, entry.Name)
+	}
 	if !s.claimUnsealNonce(req.EnclavePubHex, req.Nonce, time.Now().Unix()) {
 		return nil, fmt.Errorf("%w: invalid or replayed unseal nonce", tee.ErrAttestationRejected)
 	}
@@ -580,4 +603,48 @@ func (s *Service) loadEncryptedSkillBlob(ctx context.Context, shard, wasmPath st
 		}
 	}
 	return nil, fmt.Errorf("memory: encrypted wasm blob %q not found in %q", wasmPath, shard)
+}
+
+// ErrSkillHostedInvokeDenied is returned when a caller requests Mode 2 hosted execution on a tee-only skill.
+var ErrSkillHostedInvokeDenied = errors.New("memory: skill is tee-only and does not permit hosted execution")
+
+// LoadPublishedSkillForHostedInvoke loads a published skill for Mode 2 (Seller-Hosted HTTP 402) execution,
+// decrypting the sealed .wasm.enc blob in seller RAM with the seller's wallet HMAC key and verifying its manifest.
+func (s *Service) LoadPublishedSkillForHostedInvoke(ctx context.Context, name, version, commitHash string) (*PublishedSkillEntry, []byte, error) {
+	entry, err := s.ResolvePublishedTEESkill(name, version, commitHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !entry.Manifest.AllowsHostedInvoke() {
+		return nil, nil, fmt.Errorf("%w: %s@%s", ErrSkillHostedInvokeDenied, entry.Name, entry.Version)
+	}
+	encWasm, err := s.loadEncryptedSkillBlob(ctx, entry.Shard, entry.WasmPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	kWasm, err := s.deriveTEESkillWasmKey(ctx, entry.Name, entry.Manifest.WasmSHA256)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(kWasm[:])
+
+	plainWasm, err := tee.DecryptWasmAESGCM(kWasm[:], entry.Manifest.WasmSHA256, encWasm)
+	if err != nil {
+		return nil, nil, fmt.Errorf("memory: decrypt hosted skill wasm: %w", err)
+	}
+	if err := sandbox.VerifyManifest(entry.Manifest, plainWasm); err != nil {
+		clear(plainWasm)
+		return nil, nil, err
+	}
+	return entry, plainWasm, nil
+}
+
+// SkillSignDigest signs a digest using the node's manifest/receipt signing key (matching commitAuthorPubHex).
+func (s *Service) SkillSignDigest(ctx context.Context, digest []byte) (string, []byte, error) {
+	if s == nil || s.port == nil {
+		return "", nil, errors.New("memory: chain port unavailable for skill signing")
+	}
+	pub := s.commitAuthorPubHex(ctx)
+	sig, err := s.port.SignDigest(ctx, digest)
+	return pub, sig, err
 }

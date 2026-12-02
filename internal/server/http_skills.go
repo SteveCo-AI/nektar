@@ -1,36 +1,81 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/sandbox"
+	"github.com/kryptokrates/nektar/internal/store"
 	"github.com/kryptokrates/nektar/internal/tee"
+	"github.com/lightwebinc/bcommon/guard"
 )
 
-// PublicSkillCatalogItem summarizes one active Buyer-TEE WASM skill in `GET /v1/skills/catalog`.
+const (
+	skillExecCachePrefix     = "skill_exec:"
+	skillExecCacheTTLSeconds = 24 * 3600
+	skillExecCacheMaxEntries = 10000
+)
+
+// PublicSkillCatalogItem summarizes one active Pay-Per-Call WASM skill in `GET /v1/skills/catalog`.
 // Plaintext .wasm bytes and encryption keys are NEVER exposed here.
 type PublicSkillCatalogItem struct {
-	Shard        string         `json:"shard"`
-	Name         string         `json:"name"`
-	Version      string         `json:"version"`
-	CommitHash   string         `json:"commitHash"`
-	CallPriceSats uint64        `json:"callPriceSats"`
-	SellerPub    string         `json:"sellerPub"`
-	BboxOffice   string         `json:"bboxOffice"`
-	UnsealURL    string         `json:"unsealUrl"`
-	Manifest     any            `json:"manifest"`
-	Domains      []string       `json:"domains,omitempty"`
-	UpdatedAt    int64          `json:"updatedAt"`
+	Shard         string   `json:"shard"`
+	Name          string   `json:"name"`
+	Version       string   `json:"version"`
+	CommitHash    string   `json:"commitHash"`
+	ExecutionMode string   `json:"executionMode"`
+	CallPriceSats uint64   `json:"callPriceSats"`
+	SellerPub     string   `json:"sellerPub"`
+	BboxOffice    string   `json:"bboxOffice"`
+	InvokeURL     string   `json:"invokeUrl,omitempty"`
+	UnsealURL     string   `json:"unsealUrl,omitempty"`
+	Manifest      any      `json:"manifest"`
+	Domains       []string `json:"domains,omitempty"`
+	UpdatedAt     int64    `json:"updatedAt"`
+}
+
+// HostedSkillInvokeRequest is the request body for Mode 2 `POST /v1/skills/invoke`.
+type HostedSkillInvokeRequest struct {
+	Skill      string          `json:"skill"`
+	Version    string          `json:"version,omitempty"`
+	CommitHash string          `json:"commitHash,omitempty"`
+	Input      json.RawMessage `json:"input"`
+}
+
+// HostedSkillInvokeResponse is returned by Mode 2 `POST /v1/skills/invoke`.
+type HostedSkillInvokeResponse struct {
+	OK            bool                      `json:"ok"`
+	Skill         string                    `json:"skill"`
+	Version       string                    `json:"version"`
+	CommitHash    string                    `json:"commitHash"`
+	ExecutionMode string                    `json:"executionMode"`
+	PaymentTxID   string                    `json:"paymentTxId"`
+	PaidSats      uint64                    `json:"paidSats"`
+	Output        string                    `json:"output"`
+	ReceiptToken  string                    `json:"receiptToken"`
+	Receipt       *sandbox.ExecutionReceipt `json:"receipt,omitempty"`
+	ElapsedMs     int64                     `json:"elapsedMs"`
+}
+
+type cachedSkillExecEntry struct {
+	InputSHA256 string                    `json:"inputSha256"`
+	CachedAt    int64                     `json:"cachedAt"`
+	Response    HostedSkillInvokeResponse `json:"response"`
 }
 
 func (a *App) registerSkillRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/skills/catalog", a.handleSkillsCatalog)
 	mux.HandleFunc("POST /v1/skills/unseal", a.handleSkillsUnseal)
+	mux.HandleFunc("POST /v1/skills/invoke", a.handleSkillsInvoke)
 }
 
 func (a *App) resolvedSkillBaseURL(r *http.Request) string {
@@ -64,8 +109,10 @@ func (a *App) handleSkillsCatalog(w http.ResponseWriter, r *http.Request) {
 	}
 	base := a.resolvedSkillBaseURL(r)
 	unsealURL := "/v1/skills/unseal"
+	invokeURL := "/v1/skills/invoke"
 	if base != "" {
 		unsealURL = base + "/v1/skills/unseal"
+		invokeURL = base + "/v1/skills/invoke"
 	}
 	defOffice := a.sellerDefaultBboxOffice()
 	sellerPub := a.sellerMarketPub()
@@ -78,19 +125,26 @@ func (a *App) handleSkillsCatalog(w http.ResponseWriter, r *http.Request) {
 		if man.SellerPubHex == "" {
 			man.SellerPubHex = sellerPub
 		}
-		items = append(items, PublicSkillCatalogItem{
+		item := PublicSkillCatalogItem{
 			Shard:         e.Shard,
 			Name:          e.Name,
 			Version:       e.Version,
 			CommitHash:    e.CommitHash,
+			ExecutionMode: man.EffectiveExecutionMode(),
 			CallPriceSats: man.CallPriceSats,
 			SellerPub:     man.SellerPubHex,
 			BboxOffice:    man.SellerBboxOffice,
-			UnsealURL:     unsealURL,
 			Manifest:      man,
 			Domains:       e.Domains,
 			UpdatedAt:     e.UpdatedAt,
-		})
+		}
+		if man.AllowsHostedInvoke() {
+			item.InvokeURL = invokeURL
+		}
+		if man.AllowsTEEUnseal() {
+			item.UnsealURL = unsealURL
+		}
+		items = append(items, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
@@ -139,5 +193,275 @@ func (a *App) handleSkillsUnseal(w http.ResponseWriter, r *http.Request) {
 	if resp.Manifest.SellerBboxOffice == "" {
 		resp.Manifest.SellerBboxOffice = a.sellerDefaultBboxOffice()
 	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func extractInvokeInputBytes(raw json.RawMessage) []byte {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	// If the caller passed a JSON string (e.g. for utf8_text skills), unwrap it;
+	// if they passed a JSON object/value, forward the raw JSON bytes directly.
+	if len(trimmed) >= 2 && trimmed[0] == '"' {
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return []byte(s)
+		}
+	}
+	return []byte(trimmed)
+}
+
+func peekBRC105PaymentTxID(r *http.Request) string {
+	hdr := strings.TrimSpace(r.Header.Get("X-BSV-Payment"))
+	if hdr == "" || len(hdr) > 64<<10 {
+		return ""
+	}
+	var pay BRC105PaymentHeader
+	if json.Unmarshal([]byte(hdr), &pay) != nil {
+		return ""
+	}
+	if pay.BEEFHex != "" {
+		if rawBeef, err := hex.DecodeString(strings.TrimSpace(pay.BEEFHex)); err == nil {
+			if _, _, txHash, pErr := guard.ParseBEEF(rawBeef, guard.DefaultBound); pErr == nil && txHash != nil {
+				return strings.ToLower(txHash.String())
+			}
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(pay.TxID))
+}
+
+func (a *App) loadCachedSkillExec(txid string) (*cachedSkillExecEntry, bool) {
+	if txid == "" || a.mem == nil || a.mem.DB() == nil {
+		return nil, false
+	}
+	raw, ok, err := a.mem.DB().GetKV(skillExecCachePrefix + txid)
+	if err != nil || !ok || raw == "" {
+		return nil, false
+	}
+	var entry cachedSkillExecEntry
+	if json.Unmarshal([]byte(raw), &entry) != nil {
+		return nil, false
+	}
+	if time.Now().Unix()-entry.CachedAt > skillExecCacheTTLSeconds {
+		return nil, false
+	}
+	return &entry, true
+}
+
+func (a *App) storeCachedSkillExec(txid, inputHash string, resp HostedSkillInvokeResponse) {
+	if txid == "" || a.mem == nil || a.mem.DB() == nil {
+		return
+	}
+	now := time.Now().Unix()
+	raw, err := json.Marshal(cachedSkillExecEntry{
+		InputSHA256: inputHash,
+		CachedAt:    now,
+		Response:    resp,
+	})
+	if err != nil {
+		return
+	}
+	_ = a.mem.DB().SetKV(skillExecCachePrefix+txid, string(raw))
+	a.pruneSkillExecCache(now)
+}
+
+func (a *App) pruneSkillExecCache(now int64) {
+	if a.mem == nil || a.mem.DB() == nil {
+		return
+	}
+	raws, err := a.mem.DB().ListKVPrefixRaw(skillExecCachePrefix, skillExecCacheMaxEntries+256)
+	if err != nil || len(raws) <= skillExecCacheMaxEntries {
+		return
+	}
+	cutoff := now - skillExecCacheTTLSeconds
+	remaining := len(raws)
+	var liveTxIDs []string
+	for _, raw := range raws {
+		var entry cachedSkillExecEntry
+		if json.Unmarshal(raw, &entry) != nil || entry.Response.PaymentTxID == "" {
+			continue
+		}
+		if entry.CachedAt < cutoff {
+			_ = a.mem.DB().DeleteKV(skillExecCachePrefix + entry.Response.PaymentTxID)
+			remaining--
+		} else {
+			liveTxIDs = append(liveTxIDs, entry.Response.PaymentTxID)
+		}
+	}
+	for _, id := range liveTxIDs {
+		if remaining <= skillExecCacheMaxEntries {
+			break
+		}
+		_ = a.mem.DB().DeleteKV(skillExecCachePrefix + id)
+		remaining--
+	}
+}
+
+func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
+	maxBody := int64(sandbox.HardMaxSkillInputBytes) + (32 << 10)
+	var req HostedSkillInvokeRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":  "invalid_request",
+			"reason": err.Error(),
+		})
+		return
+	}
+	if strings.TrimSpace(req.Skill) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error":  "invalid_request",
+			"reason": "skill name is required",
+		})
+		return
+	}
+
+	entry, wasmBytes, err := a.mem.LoadPublishedSkillForHostedInvoke(r.Context(), req.Skill, req.Version, req.CommitHash)
+	if err != nil {
+		a.writeHostedSkillLoadError(w, err)
+		return
+	}
+	defer clear(wasmBytes)
+
+	// Step 1: Pre-pay input validation (RE2 + byte cap) BEFORE issuing HTTP 402!
+	inputBytes := extractInvokeInputBytes(req.Input)
+	if err := sandbox.ValidateSkillInput(entry.Manifest, inputBytes); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, sandbox.ErrInputTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeJSON(w, status, map[string]string{
+			"error":  "invalid_input",
+			"reason": err.Error(),
+		})
+		return
+	}
+
+	inSum := sha256.Sum256(inputBytes)
+	inputHash := hex.EncodeToString(inSum[:])
+
+	// Step 2: Idempotent retry cache check (before ClaimPaymentAtomic rejects a genuine retry).
+	if peekTxID := peekBRC105PaymentTxID(r); peekTxID != "" {
+		if cached, ok := a.loadCachedSkillExec(peekTxID); ok {
+			if cached.InputSHA256 == inputHash && cached.Response.Skill == entry.Name && cached.Response.CommitHash == entry.CommitHash {
+				writeJSON(w, http.StatusOK, cached.Response)
+				return
+			}
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error":  "payment_replay",
+				"reason": "payment txid already consumed for a different skill invocation",
+			})
+			return
+		}
+	}
+
+	// Step 3: Real-money HTTP 402 BRC-105 + synchronous ARC broadcast + BRC-29 internalization.
+	challenge := map[string]any{
+		"skill":         entry.Name,
+		"version":       entry.Version,
+		"commitHash":    entry.CommitHash,
+		"executionMode": entry.Manifest.EffectiveExecutionMode(),
+	}
+	txid, paidSats, _, ok := a.verifyBRC105Payment(w, r, "skill:"+entry.Name, entry.Manifest.CallPriceSats, challenge)
+	if !ok {
+		return
+	}
+	if a.mem.DB() != nil && paidSats > 0 {
+		_ = a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+			Kind:      "skill_sell",
+			SatsDelta: int64(paidSats),
+			Shard:     entry.Shard,
+			DealID:    "skill:" + txid,
+			CreatedAt: time.Now().Unix(),
+		})
+	}
+
+	// Step 4: Execute inside pure-Go wazero sandbox, scrub/validate output, and sign nektarx1.* Receipt v2.
+	a.executeAndRespondHostedSkill(w, r, hostedExecParams{
+		entry:      entry,
+		wasmBytes:  wasmBytes,
+		inputBytes: inputBytes,
+		inputHash:  inputHash,
+		txid:       txid,
+		paidSats:   paidSats,
+	})
+}
+
+type hostedExecParams struct {
+	entry      *memory.PublishedSkillEntry
+	wasmBytes  []byte
+	inputBytes []byte
+	inputHash  string
+	txid       string
+	paidSats   uint64
+}
+
+func (a *App) writeHostedSkillLoadError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, memory.ErrSkillHostedInvokeDenied):
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":  "tee_only_skill",
+			"reason": err.Error(),
+		})
+	case strings.Contains(strings.ToLower(err.Error()), "not found"):
+		writeJSON(w, http.StatusNotFound, map[string]string{
+			"error":  "skill_not_found",
+			"reason": err.Error(),
+		})
+	default:
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":  "skill_load_failed",
+			"reason": err.Error(),
+		})
+	}
+}
+
+func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Request, p hostedExecParams) {
+	entry, wasmBytes, inputBytes, inputHash, txid, paidSats := p.entry, p.wasmBytes, p.inputBytes, p.inputHash, p.txid, p.paidSats
+	signPub, _, sErr := a.mem.SkillSignDigest(r.Context(), make([]byte, 32))
+	if sErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{
+			"error":  "receipt_sign_failed",
+			"reason": sErr.Error(),
+		})
+		return
+	}
+	execRes, err := a.mem.SandboxEngine().Execute(r.Context(), sandbox.ExecuteRequest{
+		CapsuleHash:  entry.CommitHash,
+		CommitHash:   entry.CommitHash,
+		Manifest:     entry.Manifest,
+		WasmBytes:    wasmBytes,
+		Input:        inputBytes,
+		Principal:    policy.Principal{Type: "Agent", ID: "hosted-skill:" + entry.Name, Level: 0},
+		ExecutorPub:  signPub,
+		SellerPubHex: entry.Manifest.SellerPubHex,
+		PaymentTxID:  txid,
+		PaidSats:     paidSats,
+		SignDigest: func(digest []byte) ([]byte, error) {
+			_, sig, err := a.mem.SkillSignDigest(r.Context(), digest)
+			return sig, err
+		},
+	})
+	if err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+			"error":  "skill_execution_failed",
+			"reason": err.Error(),
+		})
+		return
+	}
+	resp := HostedSkillInvokeResponse{
+		OK:            true,
+		Skill:         entry.Name,
+		Version:       entry.Version,
+		CommitHash:    entry.CommitHash,
+		ExecutionMode: sandbox.ExecutionModeHosted,
+		PaymentTxID:   txid,
+		PaidSats:      paidSats,
+		Output:        string(execRes.Output),
+		ReceiptToken:  execRes.ReceiptToken,
+		Receipt:       execRes.Receipt,
+		ElapsedMs:     execRes.ElapsedMs,
+	}
+	a.storeCachedSkillExec(txid, inputHash, resp)
 	writeJSON(w, http.StatusOK, resp)
 }

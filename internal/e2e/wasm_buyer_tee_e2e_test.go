@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -416,6 +417,112 @@ func TestBuyerTEE_Chaos_SeveredBboxAbortsWasm_AndAtomicOPReturnRecoversFunds(t *
 	// Confirm the recovered 150 sats are genuinely spendable on-chain!
 	var buf bytes.Buffer
 	require.NoError(t, json.NewEncoder(&buf).Encode(remit))
+	_, spendTxID, err := seller.mem.Chain().SendToAddress(ctx, burnAddr, 50)
+	require.NoError(t, err)
+	require.NotEmpty(t, spendTxID)
+}
+
+func TestBuyerTEE_ConcurrentBurstOfflineSeller(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	shared := chain.NewSharedMemoryChain()
+	overlay := testkit.NewLightBSVOverlay(t, shared)
+	sim := newPinnedSEVSimulator(t, 0x77)
+
+	seller := openTEETestNode(t, ctx, shared, []string{overlay.URL()}, "burst-seller", overlay.BboxOffice(), overlay.Objects(), true)
+	buyer := openTEETestNode(t, ctx, shared, []string{overlay.URL()}, "burst-buyer", overlay.BboxOffice(), overlay.Objects(), false)
+
+	seller.mem.SetTEETrustedRoots(sim.TrustedRoots())
+	buyer.mem.SetTEEProvider(sim)
+	_, err := spendpolicy.ApprovePolicyPreset(buyer.mem.DB(), buyer.eng.Policy(), "buyer", nil, "test")
+	require.NoError(t, err)
+
+	// Seller publishes encrypted WASM skill (25 sats/call)
+	_, err = seller.app.Toolbox().ExecPublishSkill(ctx, server.PublishSkillToolInput{
+		Name:                   "burst-scorer",
+		Version:                "1.0.0",
+		Demo:                   true,
+		PriceSats:              25,
+		AllowedMeasurementsHex: []string{sim.MeasurementHex()},
+	})
+	require.NoError(t, err)
+
+	// Sweep seller to exact 0 sats after publish so earned skill sats are exact to the satoshi.
+	burnNode := openTEETestNode(t, ctx, shared, nil, "burst-burn", overlay.BboxOffice(), nil, false)
+	burnAddr, err := burnNode.mem.Chain().FundAddress()
+	require.NoError(t, err)
+	_, err = seller.mem.Chain().Sweep(ctx, nwallet.SweepArgs{ToAddress: burnAddr, OverrideGuard: true})
+	require.NoError(t, err)
+	require.Equal(t, uint64(0), seller.mem.Chain().BalanceSats())
+
+	// 1st call warms EnclaveVault (unseals encrypted .wasm.enc once while seller is online).
+	firstRes, err := buyer.broker.CallTEESkill(ctx, market.CallTEESkillRequest{
+		SellerURL: seller.ts.URL,
+		Skill:     "burst-scorer",
+		Input:     []byte(`{"warmup":true}`),
+		MaxSats:   50,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(25), firstRes.PaidSats)
+
+	// Shut seller completely down before the concurrent burst.
+	seller.ts.CloseClientConnections()
+	seller.ts.Close()
+	seller.broker.Stop()
+
+	// Fire 16 concurrent Buyer-TEE calls against the OFFLINE seller simultaneously!
+	const burstN = 16
+	type callOut struct {
+		txID  string
+		token string
+		err   error
+	}
+	results := make([]callOut, burstN)
+	var wg sync.WaitGroup
+	wg.Add(burstN)
+	for i := range burstN {
+		go func(idx int) {
+			defer wg.Done()
+			payload, _ := json.Marshal(map[string]any{"burstIdx": idx, "amount": 100 + idx})
+			res, callErr := buyer.broker.CallTEESkill(ctx, market.CallTEESkillRequest{
+				SellerURL: seller.ts.URL,
+				Skill:     "burst-scorer",
+				Input:     payload,
+				MaxSats:   50,
+			})
+			if callErr != nil {
+				results[idx] = callOut{err: callErr}
+				return
+			}
+			results[idx] = callOut{txID: res.PaymentTxID, token: res.ReceiptToken}
+		}(i)
+	}
+	wg.Wait()
+
+	seenTx := make(map[string]bool, burstN)
+	for i, r := range results {
+		require.NoError(t, r.err, "concurrent call %d failed", i)
+		require.NotEmpty(t, r.txID, "concurrent call %d missing txID", i)
+		require.NotEmpty(t, r.token, "concurrent call %d missing receipt", i)
+		require.False(t, seenTx[r.txID], "duplicate payment txID %s", r.txID)
+		seenTx[r.txID] = true
+		verRec, verErr := sandbox.VerifyExecutionReceipt(r.token)
+		require.NoError(t, verErr)
+		require.Equal(t, uint64(25), verRec.PaidSats)
+	}
+
+	// Seller wakes back up and drains tm_bbox -> must internalize ALL (1 + 16) * 25 = 425 sats!
+	seller.broker.DrainBboxInboxNow(ctx)
+	wantDelta := uint64((1 + burstN) * 25)
+	econ, err := seller.mem.DB().SummarizeEconomics(0)
+	require.NoError(t, err)
+	require.Equal(t, wantDelta, econ.EarnedSats, "offline seller must earn exact 425 sats across warmup + 16-way burst")
+	// Note: async bbr\x01 bbox receipt retirement may self-fund a 16-slot carrier tree from earned sats,
+	// so remaining spendable balance is >= 100 sats and immediately spendable on-chain!
+	require.GreaterOrEqual(t, seller.mem.Chain().BalanceSats(), uint64(100))
+
+	// Prove the burst-earned sats are genuinely spendable on-chain!
 	_, spendTxID, err := seller.mem.Chain().SendToAddress(ctx, burnAddr, 50)
 	require.NoError(t, err)
 	require.NotEmpty(t, spendTxID)

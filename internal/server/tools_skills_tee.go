@@ -30,6 +30,7 @@ type PublishSkillToolInput struct {
 	OutputRegex            string   `json:"outputRegex,omitempty"`
 	MaxInputBytes          uint32   `json:"maxInputBytes,omitempty"`
 	MaxOutputBytes         uint32   `json:"maxOutputBytes,omitempty"`
+	ExecutionMode          string   `json:"executionMode,omitempty"` // hosted | tee-only | both
 	AllowedMeasurementsHex []string `json:"allowedMeasurementsHex,omitempty"`
 	Domains                []string `json:"domains,omitempty"`
 }
@@ -62,7 +63,8 @@ func (tb *Toolbox) ExecPublishSkill(ctx context.Context, in PublishSkillToolInpu
 		return nil, err
 	}
 	allowed := in.AllowedMeasurementsHex
-	if len(allowed) == 0 {
+	execMode := strings.ToLower(strings.TrimSpace(in.ExecutionMode))
+	if len(allowed) == 0 && execMode != sandbox.ExecutionModeHosted {
 		if prov := tb.mem.TEEProvider(); prov != nil && prov.Available() {
 			var zeroRD [64]byte
 			if _, measHex, qErr := prov.GetRawQuote(zeroRD); qErr == nil && measHex != "" {
@@ -98,6 +100,7 @@ func (tb *Toolbox) ExecPublishSkill(ctx context.Context, in PublishSkillToolInpu
 		ZeroConfMaxSats:        in.ZeroConfMaxSats,
 		SellerBboxPubHex:       bboxPub,
 		SellerBboxOffice:       bboxOffice,
+		ExecutionMode:          execMode,
 		AllowedMeasurementsHex: allowed,
 		Domains:                normalizeCapsuleDomains(in.Domains, ""),
 	})

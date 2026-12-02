@@ -135,12 +135,16 @@ func (a *App) handleSkillsCatalog(w http.ResponseWriter, r *http.Request) {
 	sellerPub := a.sellerMarketPub()
 	items := make([]PublicSkillCatalogItem, 0, len(entries))
 	for _, e := range entries {
+		// Never mutate e.Manifest before emitting it in the catalog — mutating fields like
+		// SellerBboxOffice breaks the author's ECDSA signature verified by Broker.CallTEESkill.
 		man := e.Manifest
-		if man.SellerBboxOffice == "" {
-			man.SellerBboxOffice = defOffice
+		itemOffice := man.SellerBboxOffice
+		if itemOffice == "" {
+			itemOffice = defOffice
 		}
-		if man.SellerPubHex == "" {
-			man.SellerPubHex = sellerPub
+		itemSellerPub := man.SellerPubHex
+		if itemSellerPub == "" {
+			itemSellerPub = sellerPub
 		}
 		item := PublicSkillCatalogItem{
 			Shard:         e.Shard,
@@ -149,8 +153,8 @@ func (a *App) handleSkillsCatalog(w http.ResponseWriter, r *http.Request) {
 			CommitHash:    e.CommitHash,
 			ExecutionMode: man.EffectiveExecutionMode(),
 			CallPriceSats: man.CallPriceSats,
-			SellerPub:     man.SellerPubHex,
-			BboxOffice:    man.SellerBboxOffice,
+			SellerPub:     itemSellerPub,
+			BboxOffice:    itemOffice,
 			InputSchema:   man.InputSchema,
 			OutputSchema:  man.OutputSchema,
 			Manifest:      man,

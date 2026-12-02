@@ -386,13 +386,13 @@ func fetchVerifiedCatalogEntry(
 			continue
 		}
 		man := item.Manifest
+		if err := sandbox.VerifyManifestSignatureOnly(man); err != nil {
+			return sandbox.SkillManifest{}, "", fmt.Errorf("market: catalog manifest signature invalid: %w", err)
+		}
 		if man.SellerBboxOffice == "" && item.BboxOffice != "" {
 			man.SellerBboxOffice = item.BboxOffice
 		}
 		man.Normalize()
-		if err := sandbox.VerifyManifestSignatureOnly(man); err != nil {
-			return sandbox.SkillManifest{}, "", fmt.Errorf("market: catalog manifest signature invalid: %w", err)
-		}
 		commit := item.CommitHash
 		if commit == "" {
 			commit = man.CommitHash

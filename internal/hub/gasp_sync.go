@@ -112,18 +112,40 @@ func (n *Node) SyncFromPeer(ctx context.Context, peerOrigin string) (SyncResult,
 	}
 
 	topics := n.Topics()
+	var firstErr error
 	for _, topic := range topics {
 		if isReplayOnlyTopic(topic) {
 			continue
 		}
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
 		if err := n.pullTopicGASP(ctx, peer, topic, &res); err != nil {
-			return res, err
+			if isTopicNotCarriedErr(err) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	if err := n.replayChainModulesFromPeer(ctx, peer, 64, 512, &res); err != nil {
-		return res, err
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
-	return res, nil
+	return res, firstErr
+}
+
+func isTopicNotCarriedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "topic not carried") ||
+		strings.Contains(low, "unknown-topic") ||
+		strings.Contains(low, "unknown topic") ||
+		strings.Contains(low, "404-server error")
 }
 
 func (n *Node) pullTopicGASP(ctx context.Context, peer, topic string, res *SyncResult) error {
@@ -288,7 +310,11 @@ func (n *Node) replayChainModulesFromPeer(ctx context.Context, peer string, maxQ
 	sort.Strings(topics)
 
 	ask := n.peerLookupAsker(peer)
+	var firstErr error
 	for _, topic := range topics {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		r := replayers[topic]
 		cursorKey := topic + "@" + peer
 		n.replayWalkMu.Lock()
@@ -309,10 +335,13 @@ func (n *Node) replayChainModulesFromPeer(ctx context.Context, peer string, maxQ
 			Applied:      isApplied,
 		})
 		if err != nil {
-			if errors.Is(err, bmodule.ErrNoReplay) {
+			if errors.Is(err, bmodule.ErrNoReplay) || isTopicNotCarriedErr(err) {
 				continue
 			}
-			return err
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		admittedSet := make(map[chainhash.Hash]bool, len(ans.Objects))
 		for _, obj := range ans.Objects {
@@ -344,7 +373,7 @@ func (n *Node) replayChainModulesFromPeer(ctx context.Context, peer string, maxQ
 		}
 		n.replayWalkMu.Unlock()
 	}
-	return nil
+	return firstErr
 }
 
 func (n *Node) peerLookupAsker(peer string) bmodule.Ask {

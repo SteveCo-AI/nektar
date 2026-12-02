@@ -9,15 +9,14 @@ x-hub-common: &hub-common
   environment: &hub-env
     NEKTAR_NETWORK: testnet
     NEKTAR_DATA_DIR: /data
-    OVERLAY_GASP_PEERS: https://testnet-overlay.nektar.run
-    NEKTAR_HEADERS_SOURCE: anchor:https://testnet-overlay.nektar.run
+    OVERLAY_GASP_PEERS: https://testnet.nektar.run
     NEKTAR_SETTLE_SPEC: broadcaster:testnet
 
 services:
   hub1:
     <<: *hub-common
     ports:
-      - '127.0.0.1:18421:18420'
+      - '127.0.0.1:18421:18421'
     environment:
       <<: *hub-env
       NEKTAR_PUBLIC_URL: https://hub1.nektar.run
@@ -28,7 +27,7 @@ services:
   hub2:
     <<: *hub-common
     ports:
-      - '127.0.0.1:18422:18420'
+      - '127.0.0.1:18422:18421'
     environment:
       <<: *hub-env
       NEKTAR_PUBLIC_URL: https://hub2.nektar.run
@@ -39,7 +38,7 @@ services:
   hub3:
     <<: *hub-common
     ports:
-      - '127.0.0.1:18423:18420'
+      - '127.0.0.1:18423:18421'
     environment:
       <<: *hub-env
       NEKTAR_PUBLIC_URL: https://hub3.nektar.run
@@ -50,7 +49,7 @@ services:
   hub4:
     <<: *hub-common
     ports:
-      - '127.0.0.1:18424:18420'
+      - '127.0.0.1:18424:18421'
     environment:
       <<: *hub-env
       NEKTAR_PUBLIC_URL: https://hub4.nektar.run
@@ -61,7 +60,7 @@ services:
   hub5:
     <<: *hub-common
     ports:
-      - '127.0.0.1:18425:18420'
+      - '127.0.0.1:18425:18421'
     environment:
       <<: *hub-env
       NEKTAR_PUBLIC_URL: https://hub5.nektar.run

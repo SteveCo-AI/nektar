@@ -164,6 +164,50 @@ func (tb *Toolbox) bwebOverlaySubmitFunc() (bstack.OverlaySubmitFunc, error) {
 	}, nil
 }
 
+func (tb *Toolbox) localHubOverlayLookupFunc() bstack.OverlayLookupFunc {
+	if tb == nil || tb.hubNode == nil {
+		return nil
+	}
+	return func(ctx context.Context, service string, query any) ([]bstack.OverlayOutput, error) {
+		if tb.hubNode == nil || !tb.hubNode.Ready() {
+			return nil, errors.New("bweb: co-hosted hub unavailable")
+		}
+		qRaw, err := json.Marshal(query)
+		if err != nil {
+			return nil, err
+		}
+		ans, err := tb.hubNode.Lookup(ctx, &lookup.LookupQuestion{
+			Service: service,
+			Query:   qRaw,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if ans == nil {
+			return nil, nil
+		}
+		if hydrated, ok := ans.Result.([]bmodule.HydratedOutput); ok {
+			out := make([]bstack.OverlayOutput, len(hydrated))
+			for i, h := range hydrated {
+				out[i] = bstack.OverlayOutput{
+					Beef:        h.Beef,
+					OutputIndex: h.OutputIndex,
+					Context:     h.Context,
+				}
+			}
+			return out, nil
+		}
+		out := make([]bstack.OverlayOutput, len(ans.Outputs))
+		for i, o := range ans.Outputs {
+			out[i] = bstack.OverlayOutput{
+				Beef:        o.Beef,
+				OutputIndex: o.OutputIndex,
+			}
+		}
+		return out, nil
+	}
+}
+
 func (tb *Toolbox) bwebOverlayLookupFunc() (bstack.OverlayLookupFunc, error) {
 	if tb == nil {
 		return nil, errors.New("bweb: toolbox unavailable")

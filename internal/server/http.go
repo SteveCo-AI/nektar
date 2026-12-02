@@ -223,6 +223,11 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	tb := NewToolbox(mem, mkt, cfg.Broker, disc, cfg.Hub, cfg.ToolProfile)
+	if cfg.Hub != nil {
+		if localLookup := tb.localHubOverlayLookupFunc(); localLookup != nil {
+			disc.SetLocalOverlayLookup(localLookup)
+		}
+	}
 	wd := cfg.Watchdog
 	if wd == nil && cfg.Broker != nil {
 		wd = cfg.Broker.Watchdog()

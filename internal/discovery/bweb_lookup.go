@@ -158,6 +158,17 @@ func (m *ChainPortMinter) InternalizeBRC29(ctx context.Context, beef []byte, out
 	return m.Port.InternalizeBRC29(ctx, beef, outputIndex, prefix, suffix, senderPubHex, desc, []string{"bweb", "hosting-settle"})
 }
 
+// SetLocalOverlayLookup registers a co-hosted local Hub overlay lookup callback used
+// by LookupOverlayOutputs whenever no remote overlay hosts are configured.
+func (s *Service) SetLocalOverlayLookup(fn bstack.OverlayLookupFunc) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.localOverlayLookup = fn
+	s.mu.Unlock()
+}
+
 // LookupOverlayOutputs queries a named lookup service (e.g. "ls_bweb" or "ls_bstore") across active
 // overlay hosts (bare-origin POST /lookup, honoring BRC-104/105 termsroute automatically if priced).
 func (s *Service) LookupOverlayOutputs(ctx context.Context, hosts []string, service string, query any) ([]bstack.OverlayOutput, error) {
@@ -169,6 +180,12 @@ func (s *Service) LookupOverlayOutputs(ctx context.Context, hosts []string, serv
 	}
 	hosts = normalizeHosts(hosts)
 	if len(hosts) == 0 {
+		s.mu.RLock()
+		localFn := s.localOverlayLookup
+		s.mu.RUnlock()
+		if localFn != nil {
+			return localFn(ctx, service, query)
+		}
 		return nil, errors.New("discovery: no active overlay hosts configured")
 	}
 	body, err := json.Marshal(bclookup.Question{

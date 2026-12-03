@@ -97,8 +97,11 @@ func TestVerifyInspectorHTMLAndXSSAndAuthRedaction(t *testing.T) {
 	if !strings.Contains(htmlStr, `class="v-word"`) || !strings.Contains(htmlStr, `id="cite-1"`) {
 		t.Fatalf("expected dotted v-word span and #cite-1 card in verify HTML")
 	}
-	if !strings.Contains(htmlStr, `Dim AI phrasing`) || !strings.Contains(htmlStr, `toggleHistory(`) {
-		t.Fatalf("expected Dim AI phrasing toggle and History button in verify HTML")
+	if !strings.Contains(htmlStr, `Dim AI phrasing`) || !strings.Contains(htmlStr, `class="btn-link js-hist-toggle"`) {
+		t.Fatalf("expected Dim AI phrasing toggle and clean data-* History button in verify HTML")
+	}
+	if strings.Contains(htmlStr, `onclick="toggleHistory(`) || strings.Contains(htmlStr, `onclick="saveEdit(`) {
+		t.Fatalf("broken nested-quote onclick attribute found in verify HTML")
 	}
 	if strings.Contains(htmlStr, "<script>alert(1)</script>") {
 		t.Fatalf("XSS VULNERABILITY: unescaped <script> tag found in verify HTML!")

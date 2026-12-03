@@ -169,7 +169,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 		editBtn := ""
 		editBox := ""
 		if canEdit && src.Snippet != "" {
-			editBtn = fmt.Sprintf(`<button class="btn-link muted" onclick="toggleEdit(%d)">Edit</button>`, src.Index)
+			editBtn = fmt.Sprintf(`<button class="btn-link muted js-edit-toggle" data-idx="%d">Edit</button>`, src.Index)
 			editBox = fmt.Sprintf(`<div class="edit-box" id="edit-%d">
 				<textarea id="ta-%d" rows="2">%s</textarea>
 				<div class="row">
@@ -177,19 +177,19 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 						<input type="checkbox" id="br-%d"> Save on new feedback branch
 					</label>
 					<div style="display:flex;gap:.5rem">
-						<button class="btn-sec" onclick="toggleEdit(%d)">Cancel</button>
-						<button class="btn-pri" onclick="saveEdit(%d,%q,%d)">Save new version</button>
+						<button class="btn-sec js-edit-toggle" data-idx="%d">Cancel</button>
+						<button class="btn-pri js-edit-save" data-idx="%d" data-shard="%s" data-seq="%d">Save new version</button>
 					</div>
 				</div>
 				<div class="toast" id="toast-%d"></div>
-			</div>`, src.Index, src.Index, html.EscapeString(src.Snippet), src.Index, src.Index, src.Index, src.Shard, src.Seq, src.Index)
+			</div>`, src.Index, src.Index, html.EscapeString(src.Snippet), src.Index, src.Index, src.Index, html.EscapeString(src.Shard), src.Seq, src.Index)
 		}
 		fmt.Fprintf(&sourcesHTML, `<div class="src" id="cite-%d" data-shard="%s" data-seq="%d">
 			<div class="src-top">
 				<div><strong>%s</strong> <span class="mono mut">%s#%d</span>%s</div>
 				<div style="display:flex;align-items:center;gap:.75rem">
 					%s%s
-					<button class="btn-link" onclick="toggleHistory(%d,%q,%d)">%s</button>
+					<button class="btn-link js-hist-toggle" data-idx="%d" data-shard="%s" data-seq="%d">%s</button>
 					%s
 				</div>
 			</div>
@@ -200,7 +200,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 			src.Index, html.EscapeString(src.Shard), src.Seq,
 			html.EscapeString(src.Label), html.EscapeString(src.Shard), src.Seq, supTag,
 			commitMeta, txLink,
-			src.Index, src.Shard, src.Seq, html.EscapeString(histLabel),
+			src.Index, html.EscapeString(src.Shard), src.Seq, html.EscapeString(histLabel),
 			editBtn,
 			highlightMatchedHTML(src.Snippet, src.MatchedText),
 			editBox,
@@ -490,5 +490,14 @@ const verifyInspectorJS = `
       toast.textContent = 'Save failed (HTTP '+res.status+').';
     }
   };
+  document.querySelectorAll('.js-hist-toggle').forEach(btn=>{
+    btn.addEventListener('click', ()=>window.toggleHistory(parseInt(btn.dataset.idx,10), btn.dataset.shard, parseInt(btn.dataset.seq,10)));
+  });
+  document.querySelectorAll('.js-edit-toggle').forEach(btn=>{
+    btn.addEventListener('click', ()=>window.toggleEdit(parseInt(btn.dataset.idx,10)));
+  });
+  document.querySelectorAll('.js-edit-save').forEach(btn=>{
+    btn.addEventListener('click', ()=>window.saveEdit(parseInt(btn.dataset.idx,10), btn.dataset.shard, parseInt(btn.dataset.seq,10)));
+  });
 })();
 `

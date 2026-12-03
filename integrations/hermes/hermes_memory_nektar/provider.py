@@ -33,10 +33,8 @@ except Exception:  # pragma: no cover - standalone fallback
     class _BaseMemoryProvider:  # type: ignore[no-redef]
         name: str = ""
 
-    def _spawn_context_thread(target: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None, **_: Any) -> threading.Thread:
-        t = threading.Thread(target=target, args=args, kwargs=kwargs or {}, daemon=True)
-        t.start()
-        return t
+    def _spawn_context_thread(target: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None, name: str = "nektar-bg", **_: Any) -> threading.Thread:
+        return threading.Thread(target=target, args=args, kwargs=kwargs or {}, name=name, daemon=True)
 
 
 _RECEIPT_RE = re.compile(r"nektarr1\.[A-Za-z0-9_-]{40,}")
@@ -93,10 +91,18 @@ class NektarMemoryProvider(_BaseMemoryProvider):
         self.last_receipt_checks: list[dict[str, Any]] = []
 
     def _track_thread(self, target: Any, *args: Any) -> None:
-        t = _spawn_context_thread(target=target, args=args)
+        t = _spawn_context_thread(target=target, args=args, name="nektar-bg")
+        try:
+            t.start()
+        except RuntimeError:
+            pass
         with self._lock:
             self._threads = [th for th in self._threads if th.is_alive()]
             self._threads.append(t)
+
+    def is_available(self) -> bool:
+        """Return True — pure stdlib HTTP client, zero external dependencies required."""
+        return True
 
     def initialize(self, session_id: str = "", hermes_home: str | None = None, **_: Any) -> None:
         self.session_id = session_id
@@ -518,4 +524,7 @@ class NektarMemoryProvider(_BaseMemoryProvider):
 
 def register(ctx: Any) -> None:
     """Hermes plugin entry point (`hermes_agent.plugins`)."""
-    ctx.register_memory_provider("nektar", NektarMemoryProvider)
+    try:
+        ctx.register_memory_provider(NektarMemoryProvider())
+    except TypeError:
+        ctx.register_memory_provider("nektar", NektarMemoryProvider)

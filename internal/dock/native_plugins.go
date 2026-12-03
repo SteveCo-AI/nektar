@@ -13,8 +13,11 @@ import (
 
 var (
 	reHermesManagedBlock = regexp.MustCompile(`(?ms)^([ \t]*)# BEGIN NEKTAR MEMORY\r?\n(.*?)^[ \t]*# END NEKTAR MEMORY[ \t]*\r?\n?`)
+	reHermesMcpBlock     = regexp.MustCompile(`(?ms)^([ \t]*)# BEGIN NEKTAR MCP\r?\n(.*?)^[ \t]*# END NEKTAR MCP[ \t]*\r?\n?`)
 	reHermesPrevProvider = regexp.MustCompile(`(?m)^[ \t]*# nektar-prev-provider:\s*(.+?)\s*$`)
 	reHermesMemoryKey    = regexp.MustCompile(`(?m)^memory:\s*(?:#.*)?$`)
+	reHermesMcpKey       = regexp.MustCompile(`(?m)^mcp_servers:\s*(?:#.*)?$`)
+	reHermesNektarMcpKey = regexp.MustCompile(`(?m)^[ \t]+nektar:\s*(?:#.*)?$`)
 )
 
 func isHermesProviderNektar(trimmed string) bool {
@@ -48,7 +51,7 @@ func stripInlineHermesNektarProvider(content string) string {
 	return strings.Join(out, "\n")
 }
 
-func wireHermesConfigYaml(cfgPath string, dry, uninstall bool) (bool, error) {
+func wireHermesConfigYaml(cfgPath, liveURL string, dry, uninstall bool) (bool, error) {
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
@@ -57,11 +60,13 @@ func wireHermesConfigYaml(cfgPath string, dry, uninstall bool) (bool, error) {
 	if uninstall {
 		return uninstallHermesConfigYaml(cfgPath, content, dry)
 	}
-	// If already configured for nektar, idempotent no-op.
-	if strings.Contains(content, "provider: nektar") || strings.Contains(content, `provider: "nektar"`) {
-		return false, nil
+	next := content
+	if !strings.Contains(next, "provider: nektar") && !strings.Contains(next, `provider: "nektar"`) {
+		next = buildHermesConfigContent(next)
 	}
-	next := buildHermesConfigContent(content)
+	if !reHermesMcpBlock.MatchString(next) && !reHermesNektarMcpKey.MatchString(next) {
+		next = buildHermesMcpContent(next, liveURL)
+	}
 	if next == content {
 		return false, nil
 	}
@@ -81,7 +86,7 @@ func uninstallHermesConfigYaml(cfgPath, content string, dry bool) (bool, error) 
 	if strings.TrimSpace(content) == "" {
 		return false, nil
 	}
-	// 1. Remove any managed block (top-level or indented), restoring prior provider if recorded.
+	// 1. Remove any managed memory block (top-level or indented), restoring prior provider if recorded.
 	next := reHermesManagedBlock.ReplaceAllStringFunc(content, func(match string) string {
 		sub := reHermesManagedBlock.FindStringSubmatch(match)
 		if len(sub) < 3 {
@@ -92,7 +97,9 @@ func uninstallHermesConfigYaml(cfgPath, content string, dry bool) (bool, error) 
 		}
 		return ""
 	})
-	// 2. Fallback for legacy unmarked inline `provider: nektar` inside `memory:`.
+	// 2. Remove managed MCP block if present.
+	next = reHermesMcpBlock.ReplaceAllString(next, "")
+	// 3. Fallback for legacy unmarked inline `provider: nektar` inside `memory:`.
 	next = stripInlineHermesNektarProvider(next)
 	if next == content {
 		return false, nil
@@ -101,6 +108,41 @@ func uninstallHermesConfigYaml(cfgPath, content string, dry bool) (bool, error) 
 		return true, nil
 	}
 	return true, writeFileAtomic(cfgPath, []byte(next), 0o600)
+}
+
+func buildHermesMcpContent(content, liveURL string) string {
+	mcpURL := strings.TrimRight(strings.TrimSpace(liveURL), "/")
+	if mcpURL == "" {
+		mcpURL = "http://127.0.0.1:18420"
+	}
+	if !strings.HasSuffix(mcpURL, "/mcp") {
+		mcpURL += "/mcp"
+	}
+	if !reHermesMcpKey.MatchString(content) {
+		block := "# BEGIN NEKTAR MCP\nmcp_servers:\n  nektar:\n    url: " + mcpURL + "\n    enabled: true\n# END NEKTAR MCP\n"
+		if strings.TrimSpace(content) == "" {
+			return block
+		}
+		return strings.TrimRight(content, "\n") + "\n\n" + block
+	}
+	lines := strings.Split(content, "\n")
+	out := make([]string, 0, len(lines)+6)
+	inserted := false
+	for _, ln := range lines {
+		out = append(out, ln)
+		trimmed := strings.TrimSpace(ln)
+		if !inserted && (trimmed == "mcp_servers:" || strings.HasPrefix(trimmed, "mcp_servers: #")) {
+			out = append(out,
+				"  # BEGIN NEKTAR MCP",
+				"  nektar:",
+				"    url: "+mcpURL,
+				"    enabled: true",
+				"  # END NEKTAR MCP",
+			)
+			inserted = true
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func buildHermesConfigContent(content string) string {
@@ -157,8 +199,11 @@ func isTopLevelYAMLKey(ln, trimmed string) bool {
 	return len(ln) > 0 && ln[0] != ' ' && ln[0] != '\t' && !strings.HasPrefix(trimmed, "#")
 }
 
-func dockHermes(hermesDir string, dry, uninstall bool) ApplyResult {
-	plugDir := filepath.Join(hermesDir, "plugins", "hermes-memory-nektar")
+func dockHermes(hermesDir, liveURL string, dry, uninstall bool) ApplyResult {
+	// Hermes >=0.23 discovers user memory providers at $HERMES_HOME/plugins/<name>/
+	// matching memory.provider=nektar. Also migrate/clean any legacy plugins/hermes-memory-nektar dir.
+	plugDir := filepath.Join(hermesDir, "plugins", "nektar")
+	legacyPlugDir := filepath.Join(hermesDir, "plugins", "hermes-memory-nektar")
 	skillDst := filepath.Join(hermesDir, "skills", "nektar-memory", "SKILL.md")
 	cfgPath := filepath.Join(hermesDir, "config.yaml")
 	res := ApplyResult{
@@ -166,6 +211,9 @@ func dockHermes(hermesDir string, dry, uninstall bool) ApplyResult {
 		Label:  "Hermes Agent",
 		Level:  "L3",
 		Files:  []string{plugDir, skillDst, cfgPath},
+	}
+	if dirExists(legacyPlugDir) && !dry {
+		_ = os.RemoveAll(legacyPlugDir)
 	}
 	changed, count, err := installEmbeddedBundle("hermes", plugDir, dry, uninstall)
 	if err != nil {
@@ -187,11 +235,11 @@ func dockHermes(hermesDir string, dry, uninstall bool) ApplyResult {
 		res.Changed = true
 		res.Notes = append(res.Notes, "skill -> "+skillDst)
 	}
-	if cChanged, cErr := wireHermesConfigYaml(cfgPath, dry, uninstall); cErr != nil {
+	if cChanged, cErr := wireHermesConfigYaml(cfgPath, liveURL, dry, uninstall); cErr != nil {
 		res.Notes = append(res.Notes, "config.yaml note: "+cErr.Error())
 	} else if cChanged {
 		res.Changed = true
-		res.Notes = append(res.Notes, "memory.provider=nektar -> "+cfgPath)
+		res.Notes = append(res.Notes, "memory.provider=nektar + mcp_servers.nektar -> "+cfgPath)
 	}
 	return res
 }

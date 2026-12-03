@@ -141,15 +141,15 @@ func TestDockAllFlagshipClientsInstallIdempotentAndUninstall(t *testing.T) {
 		t.Fatal("missing Codex/universal SKILL.md")
 	}
 
-	// Verify Hermes L3: embedded plugin + SKILL.md + config.yaml memory.provider: nektar + sibling preserved + backup!
-	if !fileExists(filepath.Join(home, ".hermes", "plugins", "hermes-memory-nektar", "plugin.yaml")) {
+	// Verify Hermes L3: embedded plugin + SKILL.md + config.yaml memory.provider: nektar + mcp_servers.nektar + sibling preserved + backup!
+	if !fileExists(filepath.Join(home, ".hermes", "plugins", "nektar", "plugin.yaml")) {
 		t.Fatal("missing Hermes plugin.yaml")
 	}
 	if !fileExists(filepath.Join(home, ".hermes", "skills", "nektar-memory", "SKILL.md")) {
 		t.Fatal("missing Hermes SKILL.md")
 	}
 	hermesCfg, _ := os.ReadFile(filepath.Join(home, ".hermes", "config.yaml"))
-	if !strings.Contains(string(hermesCfg), "provider: nektar") || !strings.Contains(string(hermesCfg), "name: claude") {
+	if !strings.Contains(string(hermesCfg), "provider: nektar") || !strings.Contains(string(hermesCfg), "mcp_servers:") || !strings.Contains(string(hermesCfg), "name: claude") {
 		t.Fatalf("unexpected Hermes config.yaml:\n%s", string(hermesCfg))
 	}
 	if !fileExists(filepath.Join(home, ".hermes", "config.yaml.nektar.bak")) {

@@ -51,18 +51,18 @@
       <p class="lead">Think of a Box like a vending machine for code: compile your rules from Rust, Go, C, or Zig into WebAssembly, attach a JSON Schema, and earn pennies per call — no Stripe, no API keys, no source code leaked.</p>
 
       <h2 id="try">60-Second Demo</h2>
-      <p>Try the built-in deterministic demo Box right on your laptop. Notice how bad input (<code>{}</code>) is rejected <strong>before payment (0 sats spent)</strong>:</p>
+      <p>Publish the built-in deterministic demo Box right on your laptop and see how bad input (<code>{}</code>) is rejected with <strong>HTTP 400 before payment (0 sats)</strong> while valid input returns <strong>HTTP 402 Payment Required</strong>:</p>
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
         <pre><code># 1. Publish the built-in demo Box
 nektar box publish --demo --name my-box --price 10
 
-# 2. Call with valid JSON → returns output + signed nektarx1.* Box Receipt
-nektar box call my-box --url http://127.0.0.1:18420 --input '{"score":88}'
-# → {"output":"{\"ok\":true,\"decision\":\"approved\",\"engine\":\"nektar-blackbox-v2\",\"inputBytes\":12}","receipt":"nektarx1.&lt;token&gt;"}
+# 2. Empty JSON → rejected pre-pay with HTTP 400 (0 sats spent)
+curl -i -s -X POST http://127.0.0.1:18420/v1/boxes/invoke \
+  -H "Content-Type: application/json" -d '{"box":"my-box","input":"{}"}'
 
-# 3. Call with empty JSON → blocked pre-pay with HTTP 400 (0 sats spent)
-nektar box call my-box --url http://127.0.0.1:18420 --input '{}'</code></pre>
+# 3. Valid JSON → returns HTTP 402 Payment Required (10 sats); remote callers pay &amp; verify automatically:
+nektar box call my-box --url https://seller.example.com --input '{"score":88}'</code></pre>
       </div>
 
       <h2 id="modes">Execution Modes</h2>

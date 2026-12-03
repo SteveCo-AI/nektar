@@ -380,7 +380,11 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 	}
 	rawPublicURL := strings.TrimRight(strings.TrimSpace(os.Getenv("NEKTAR_PUBLIC_URL")), "/")
 	rawVerifyBase := strings.TrimSpace(os.Getenv("NEKTAR_VERIFY_BASE"))
-	verifyBase := memory.DefaultUniversalVerifyBaseURL
+	localListen := strings.TrimSpace(envOr("NEKTAR_LISTEN", "127.0.0.1:18420"))
+	if strings.HasPrefix(localListen, ":") {
+		localListen = "127.0.0.1" + localListen
+	}
+	verifyBase := "http://" + localListen + "/v1/verify"
 	switch {
 	case rawVerifyBase != "":
 		verifyBase = rawVerifyBase

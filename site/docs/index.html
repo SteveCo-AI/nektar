@@ -99,14 +99,14 @@ nektar recall -memory ops -query "production port" -spv
 # verify:  http://127.0.0.1:18420/v1/verify/nektarr1.&lt;signed-token&gt;</code></pre>
       </div>
 
-      <p>Next, test the built-in pay-per-call WebAssembly Box right on your laptop (no special hardware):</p>
+      <p>Next, publish the built-in pay-per-call WebAssembly Box right on your laptop (no special hardware) and verify its catalog &amp; HTTP 402 gate:</p>
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
         <pre><code>nektar box publish --demo --name my-box --price 10
-nektar box call my-box --url http://127.0.0.1:18420 --input '{"score":88}'
+curl -s http://127.0.0.1:18420/v1/boxes/catalog
 
-# Output:
-# {"output":"{\"ok\":true,\"decision\":\"approved\",\"engine\":\"nektar-blackbox-v2\",\"inputBytes\":12}","receipt":"nektarx1.&lt;token&gt;"}</code></pre>
+# Remote callers (or AI agents via callBox) call your public HTTPS endpoint:
+nektar box call my-box --url https://seller.example.com --input '{"score":88}'</code></pre>
       </div>
 
       <h2 id="vocabulary">3. Nektar in 5 Words</h2>

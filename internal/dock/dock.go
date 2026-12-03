@@ -154,15 +154,15 @@ func DetectAll(home string) []ClientStatus {
 		OneClick:   true,
 	})
 
-	hermesDir := filepath.Join(home, ".hermes")
-	hermesPlug := filepath.Join(hermesDir, "plugins", "hermes-memory-nektar", "plugin.yaml")
+	hermesDir := resolveHermesDir(home)
+	hermesPlug := filepath.Join(hermesDir, "plugins", "nektar", "plugin.yaml")
 	out = append(out, ClientStatus{
 		ID:         "hermes",
 		Label:      "Hermes Agent",
 		Tier:       "L3",
-		TierLabel:  "Native MemoryProvider + Skill",
-		Summary:    "Installs the embedded Python MemoryProvider plugin, SKILL.md, and enables memory.provider=nektar.",
-		ConfigPath: filepath.Join(hermesDir, "plugins", "hermes-memory-nektar"),
+		TierLabel:  "Native MemoryProvider + MCP + Skill",
+		Summary:    "Installs the embedded Python MemoryProvider plugin, SKILL.md, memory.provider=nektar, and mcp_servers.nektar.",
+		ConfigPath: filepath.Join(hermesDir, "plugins", "nektar"),
 		Detected:   dirExists(hermesDir),
 		Docked:     fileExists(hermesPlug),
 		OneClick:   true,
@@ -307,10 +307,10 @@ func Apply(opts Options, targets []string) []ApplyResult {
 		wantUniversalSkill = true
 	}
 
-	// Hermes Agent (~/.hermes/plugins/hermes-memory-nektar + skill + config.yaml)
-	hermesDir := filepath.Join(home, ".hermes")
+	// Hermes Agent (HERMES_HOME, Windows %LOCALAPPDATA%\hermes, or ~/.hermes)
+	hermesDir := resolveHermesDir(home)
 	if (explicit && selected["hermes"]) || (!explicit && dirExists(hermesDir)) {
-		results = append(results, dockHermes(hermesDir, opts.Dry, opts.Uninstall))
+		results = append(results, dockHermes(hermesDir, liveURL, opts.Dry, opts.Uninstall))
 	}
 
 	// OpenClaw (~/.openclaw/plugins/nektar + openclaw.json slot merge)
@@ -426,4 +426,27 @@ func applyGooseTarget(gooseDir, exePath string, opts Options) ApplyResult {
 		r.Notes = append(r.Notes, cfg)
 	}
 	return r
+}
+
+func resolveHermesDir(home string) string {
+	if envHome := strings.TrimSpace(os.Getenv("HERMES_HOME")); envHome != "" {
+		if realHome, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == filepath.Clean(realHome) {
+			return envHome
+		}
+	}
+	if runtime.GOOS == "windows" {
+		localHermes := filepath.Join(home, "AppData", "Local", "hermes")
+		if dirExists(localHermes) {
+			return localHermes
+		}
+		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
+			if realHome, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == filepath.Clean(realHome) {
+				cand := filepath.Join(localApp, "hermes")
+				if dirExists(cand) {
+					return cand
+				}
+			}
+		}
+	}
+	return filepath.Join(home, ".hermes")
 }

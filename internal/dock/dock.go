@@ -155,16 +155,17 @@ func DetectAll(home string) []ClientStatus {
 	})
 
 	hermesDir := resolveHermesDir(home)
-	hermesPlug := filepath.Join(hermesDir, "plugins", "nektar", "plugin.yaml")
+	hermesCfg := filepath.Join(hermesDir, "config.yaml")
+	hermesRaw, _ := os.ReadFile(hermesCfg)
 	out = append(out, ClientStatus{
 		ID:         "hermes",
 		Label:      "Hermes Agent",
-		Tier:       "L3",
-		TierLabel:  "Native MemoryProvider + MCP + Skill",
-		Summary:    "Installs the embedded Python MemoryProvider plugin, SKILL.md, memory.provider=nektar, and mcp_servers.nektar.",
-		ConfigPath: filepath.Join(hermesDir, "plugins", "nektar"),
+		Tier:       "L1",
+		TierLabel:  "MCP + Skill",
+		Summary:    "Adds mcp_servers.nektar (Streamable HTTP MCP) and SKILL.md to Hermes Agent.",
+		ConfigPath: hermesCfg,
 		Detected:   dirExists(hermesDir),
-		Docked:     fileExists(hermesPlug),
+		Docked:     isHermesMCPDocked(string(hermesRaw)),
 		OneClick:   true,
 	})
 

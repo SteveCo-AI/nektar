@@ -13,23 +13,6 @@ func TestEmbeddedAdaptersPresent(t *testing.T) {
 	if len(skill) == 0 || !strings.Contains(string(skill), "nektar-memory") {
 		t.Fatalf("expected embedded SKILL.md, got %q", string(skill))
 	}
-	hermes := BundleFiles("hermes")
-	if len(hermes) < 5 {
-		t.Fatalf("expected >=5 embedded hermes files, got %d", len(hermes))
-	}
-	hasClient := false
-	for _, f := range hermes {
-		if f.Path == "hermes_memory_nektar/client.py" {
-			hasClient = true
-			if !strings.Contains(f.Content, "active-daemon.json") {
-				t.Fatalf("expected embedded hermes client.py to include active-daemon.json discovery")
-			}
-		}
-	}
-	if !hasClient {
-		t.Fatal("missing hermes_memory_nektar/client.py in embedded bundle")
-	}
-
 	oc := BundleFiles("openclaw")
 	if len(oc) < 3 {
 		t.Fatalf("expected >=3 embedded openclaw files, got %d", len(oc))
@@ -141,15 +124,12 @@ func TestDockAllFlagshipClientsInstallIdempotentAndUninstall(t *testing.T) {
 		t.Fatal("missing Codex/universal SKILL.md")
 	}
 
-	// Verify Hermes L3: embedded plugin + SKILL.md + config.yaml memory.provider: nektar + mcp_servers.nektar + sibling preserved + backup!
-	if !fileExists(filepath.Join(home, ".hermes", "plugins", "nektar", "plugin.yaml")) {
-		t.Fatal("missing Hermes plugin.yaml")
-	}
+	// Verify Hermes MCP + Skill: SKILL.md + config.yaml mcp_servers.nektar + sibling preserved + backup!
 	if !fileExists(filepath.Join(home, ".hermes", "skills", "nektar-memory", "SKILL.md")) {
 		t.Fatal("missing Hermes SKILL.md")
 	}
 	hermesCfg, _ := os.ReadFile(filepath.Join(home, ".hermes", "config.yaml"))
-	if !strings.Contains(string(hermesCfg), "provider: nektar") || !strings.Contains(string(hermesCfg), "mcp_servers:") || !strings.Contains(string(hermesCfg), "name: claude") {
+	if !strings.Contains(string(hermesCfg), "mcp_servers:") || !strings.Contains(string(hermesCfg), "http://127.0.0.1:18420/mcp") || !strings.Contains(string(hermesCfg), "name: claude") {
 		t.Fatalf("unexpected Hermes config.yaml:\n%s", string(hermesCfg))
 	}
 	if !fileExists(filepath.Join(home, ".hermes", "config.yaml.nektar.bak")) {
@@ -290,14 +270,15 @@ func TestDockGooseMergesExistingExtensionsWithoutDuplicateKey(t *testing.T) {
 	}
 }
 
-func TestDockHermesExistingMemoryUninstallAndRestore(t *testing.T) {
+func TestDockHermesPureMCPPreservesMemoryAndCleansLegacyPlugin(t *testing.T) {
 	home := t.TempDir()
 	hermesDir := filepath.Join(home, ".hermes")
-	if err := os.MkdirAll(hermesDir, 0o750); err != nil {
+	legacyPlug := filepath.Join(hermesDir, "plugins", "nektar")
+	if err := os.MkdirAll(legacyPlug, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	cfgPath := filepath.Join(hermesDir, "config.yaml")
-	initial := "model:\n  name: claude\nmemory:\n  provider: sqlite\n  max_tokens: 2048\n"
+	initial := "model:\n  name: claude\nmemory:\n  # BEGIN NEKTAR MEMORY\n  # nektar-prev-provider: sqlite\n  provider: nektar\n  # END NEKTAR MEMORY\n  max_tokens: 2048\n"
 	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -307,23 +288,29 @@ func TestDockHermesExistingMemoryUninstallAndRestore(t *testing.T) {
 	if len(res) != 1 || res[0].Error != "" || !res[0].Changed {
 		t.Fatalf("unexpected hermes dock result: %+v", res)
 	}
+	if dirExists(legacyPlug) {
+		t.Fatal("expected legacy plugins/nektar dir to be cleaned up")
+	}
 	installed, _ := os.ReadFile(cfgPath)
-	if !strings.Contains(string(installed), "provider: nektar") || !strings.Contains(string(installed), "max_tokens: 2048") {
+	if strings.Contains(string(installed), "provider: nektar") {
+		t.Fatalf("expected legacy provider: nektar to be stripped:\n%s", string(installed))
+	}
+	if !strings.Contains(string(installed), "provider: sqlite") || !strings.Contains(string(installed), "max_tokens: 2048") || !strings.Contains(string(installed), "http://127.0.0.1:18420/mcp") {
 		t.Fatalf("unexpected hermes config after dock:\n%s", string(installed))
 	}
 
-	// Uninstall must remove provider: nektar and restore prior provider: sqlite!
+	// Uninstall must remove mcp_servers.nektar while preserving provider: sqlite and sibling keys!
 	opts.Uninstall = true
 	resUn := Apply(opts, []string{"hermes"})
 	if !resUn[0].Changed {
 		t.Fatalf("expected hermes uninstall Changed=true")
 	}
 	afterUn, _ := os.ReadFile(cfgPath)
-	if strings.Contains(string(afterUn), "provider: nektar") {
-		t.Fatalf("hermes uninstall left broken provider: nektar:\n%s", string(afterUn))
+	if strings.Contains(string(afterUn), "http://127.0.0.1:18420/mcp") {
+		t.Fatalf("hermes uninstall left mcp_servers.nektar:\n%s", string(afterUn))
 	}
 	if !strings.Contains(string(afterUn), "provider: sqlite") || !strings.Contains(string(afterUn), "max_tokens: 2048") {
-		t.Fatalf("hermes uninstall did not restore prior provider and sibling keys:\n%s", string(afterUn))
+		t.Fatalf("hermes uninstall did not preserve prior provider and sibling keys:\n%s", string(afterUn))
 	}
 }
 

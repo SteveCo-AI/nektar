@@ -25,10 +25,10 @@ func SkillMarkdown() []byte {
 	return []byte("# nektar-memory\nCall recall first, route factual answers through groundedAnswer, and preserve the nektarr1.* receipt footer verbatim.\n")
 }
 
-// BundleFiles returns the embedded plugin files for "hermes" or "openclaw".
+// BundleFiles returns the embedded plugin files for "openclaw".
 func BundleFiles(name string) []BundleFile {
 	name = strings.ToLower(strings.TrimSpace(name))
-	if name != "hermes" && name != "openclaw" {
+	if name != "openclaw" {
 		return nil
 	}
 	root := path.Join("integrations", name)

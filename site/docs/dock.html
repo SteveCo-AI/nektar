@@ -107,7 +107,7 @@ source ~/.nektar/openai.env
         </div>
 
         <div class="tab-panel" data-panel="hermes">
-          <p>Both native memory plugins are bundled directly inside the single static <code>nektar</code> binary — zero git clone, zero Node.js, zero external dependencies.</p>
+          <p><strong>Hermes Agent</strong> connects via standard Streamable HTTP MCP (<code>mcp_servers.nektar</code> → <code>http://127.0.0.1:18420/mcp</code>) plus <code>SKILL.md</code> — zero Python plugin coupling across Hermes upgrades. <strong>OpenClaw</strong> uses the bundled native memory-slot plugin.</p>
           <div class="code-wrap">
             <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
             <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock hermes

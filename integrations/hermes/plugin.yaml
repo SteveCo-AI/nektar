@@ -1,9 +1,0 @@
-name: nektar
-version: '0.1.0'
-description: 'Verifiable, encrypted agent memory anchored on BSV with checkable receipts and policy-controlled knowledge trading.'
-requires_hermes: '>=0.20.0'
-requires_env: []
-optional_env:
-  - NEKTAR_URL
-  - NEKTAR_HTTP_TOKEN
-  - NEKTAR_SHARD

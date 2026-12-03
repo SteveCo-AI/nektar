@@ -85,18 +85,7 @@ func TestDockAntigravityAndOpenAISDKIdempotentAndUninstall(t *testing.T) {
 		t.Fatalf("unexpected openai-mcp.json:\n%s", string(openaiMCPRaw))
 	}
 
-	// Verify Hermes & OpenClaw embedded bundles also include 1-call capsule tools.
-	foundHermes := false
-	for _, f := range BundleFiles("hermes") {
-		if f.Path == "hermes_memory_nektar/provider.py" {
-			foundHermes = strings.Contains(f.Content, "nektar_buy_capsule") &&
-				strings.Contains(f.Content, "nektar_sell_capsule") &&
-				strings.Contains(f.Content, "nektar_import_capsule")
-		}
-	}
-	if !foundHermes {
-		t.Fatal("embedded Hermes provider.py missing 1-call capsule tools")
-	}
+	// Verify OpenClaw embedded bundle also includes 1-call capsule tools.
 	foundOC := false
 	for _, f := range BundleFiles("openclaw") {
 		if f.Path == "index.mjs" {

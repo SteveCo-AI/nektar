@@ -15,7 +15,6 @@ var (
 	reHermesManagedBlock = regexp.MustCompile(`(?ms)^([ \t]*)# BEGIN NEKTAR MEMORY\r?\n(.*?)^[ \t]*# END NEKTAR MEMORY[ \t]*\r?\n?`)
 	reHermesMcpBlock     = regexp.MustCompile(`(?ms)^([ \t]*)# BEGIN NEKTAR MCP\r?\n(.*?)^[ \t]*# END NEKTAR MCP[ \t]*\r?\n?`)
 	reHermesPrevProvider = regexp.MustCompile(`(?m)^[ \t]*# nektar-prev-provider:\s*(.+?)\s*$`)
-	reHermesMemoryKey    = regexp.MustCompile(`(?m)^memory:\s*(?:#.*)?$`)
 	reHermesMcpKey       = regexp.MustCompile(`(?m)^mcp_servers:\s*(?:#.*)?$`)
 	reHermesNektarMcpKey = regexp.MustCompile(`(?m)^[ \t]+nektar:\s*(?:#.*)?$`)
 )
@@ -51,6 +50,24 @@ func stripInlineHermesNektarProvider(content string) string {
 	return strings.Join(out, "\n")
 }
 
+func isHermesMCPDocked(content string) bool {
+	return reHermesMcpBlock.MatchString(content) || reHermesNektarMcpKey.MatchString(content)
+}
+
+func stripLegacyHermesMemoryBlock(content string) string {
+	next := reHermesManagedBlock.ReplaceAllStringFunc(content, func(match string) string {
+		sub := reHermesManagedBlock.FindStringSubmatch(match)
+		if len(sub) < 3 {
+			return ""
+		}
+		if prev := reHermesPrevProvider.FindStringSubmatch(sub[2]); len(prev) >= 2 && strings.TrimSpace(prev[1]) != "" {
+			return sub[1] + "provider: " + strings.TrimSpace(prev[1]) + "\n"
+		}
+		return ""
+	})
+	return stripInlineHermesNektarProvider(next)
+}
+
 func wireHermesConfigYaml(cfgPath, liveURL string, dry, uninstall bool) (bool, error) {
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil && !os.IsNotExist(err) {
@@ -60,11 +77,10 @@ func wireHermesConfigYaml(cfgPath, liveURL string, dry, uninstall bool) (bool, e
 	if uninstall {
 		return uninstallHermesConfigYaml(cfgPath, content, dry)
 	}
-	next := content
-	if !strings.Contains(next, "provider: nektar") && !strings.Contains(next, `provider: "nektar"`) {
-		next = buildHermesConfigContent(next)
-	}
-	if !reHermesMcpBlock.MatchString(next) && !reHermesNektarMcpKey.MatchString(next) {
+	// Pure MCP + Skill: automatically strip any legacy Python memory.provider=nektar block
+	// (restoring prior provider if recorded) and wire mcp_servers.nektar cleanly.
+	next := stripLegacyHermesMemoryBlock(content)
+	if !isHermesMCPDocked(next) {
 		next = buildHermesMcpContent(next, liveURL)
 	}
 	if next == content {
@@ -86,21 +102,8 @@ func uninstallHermesConfigYaml(cfgPath, content string, dry bool) (bool, error) 
 	if strings.TrimSpace(content) == "" {
 		return false, nil
 	}
-	// 1. Remove any managed memory block (top-level or indented), restoring prior provider if recorded.
-	next := reHermesManagedBlock.ReplaceAllStringFunc(content, func(match string) string {
-		sub := reHermesManagedBlock.FindStringSubmatch(match)
-		if len(sub) < 3 {
-			return ""
-		}
-		if prev := reHermesPrevProvider.FindStringSubmatch(sub[2]); len(prev) >= 2 && strings.TrimSpace(prev[1]) != "" {
-			return sub[1] + "provider: " + strings.TrimSpace(prev[1]) + "\n"
-		}
-		return ""
-	})
-	// 2. Remove managed MCP block if present.
+	next := stripLegacyHermesMemoryBlock(content)
 	next = reHermesMcpBlock.ReplaceAllString(next, "")
-	// 3. Fallback for legacy unmarked inline `provider: nektar` inside `memory:`.
-	next = stripInlineHermesNektarProvider(next)
 	if next == content {
 		return false, nil
 	}
@@ -145,101 +148,46 @@ func buildHermesMcpContent(content, liveURL string) string {
 	return strings.Join(out, "\n")
 }
 
-func buildHermesConfigContent(content string) string {
-	if !reHermesMemoryKey.MatchString(content) {
-		block := "# BEGIN NEKTAR MEMORY\nmemory:\n  provider: nektar\n# END NEKTAR MEMORY\n"
-		if strings.TrimSpace(content) == "" {
-			return block
-		}
-		return strings.TrimRight(content, "\n") + "\n\n" + block
-	}
-	// Insert or replace `provider: nektar` inside existing `memory:` section with reversible markers.
-	lines := strings.Split(content, "\n")
-	out := make([]string, 0, len(lines)+4)
-	inMemory := false
-	replaced := false
-	emitManaged := func(indent, prevVal string) {
-		out = append(out, indent+"# BEGIN NEKTAR MEMORY")
-		if prevVal != "" {
-			out = append(out, indent+"# nektar-prev-provider: "+prevVal)
-		}
-		out = append(out, indent+"provider: nektar", indent+"# END NEKTAR MEMORY")
-	}
-	for i, ln := range lines {
-		trimmed := strings.TrimSpace(ln)
-		if inMemory && isTopLevelYAMLKey(ln, trimmed) {
-			if !replaced {
-				emitManaged("  ", "")
-				replaced = true
-			}
-			inMemory = false
-		}
-		if !inMemory && (trimmed == "memory:" || strings.HasPrefix(trimmed, "memory: #")) {
-			inMemory = true
-			out = append(out, ln)
-			continue
-		}
-		if inMemory && strings.HasPrefix(trimmed, "provider:") {
-			indent := ln[:len(ln)-len(strings.TrimLeft(ln, " \t"))]
-			prevVal := strings.TrimSpace(strings.TrimPrefix(trimmed, "provider:"))
-			emitManaged(indent, prevVal)
-			replaced = true
-			continue
-		}
-		out = append(out, ln)
-		if i == len(lines)-1 && inMemory && !replaced {
-			emitManaged("  ", "")
-			replaced = true
-		}
-	}
-	return strings.Join(out, "\n")
-}
-
-func isTopLevelYAMLKey(ln, trimmed string) bool {
-	return len(ln) > 0 && ln[0] != ' ' && ln[0] != '\t' && !strings.HasPrefix(trimmed, "#")
-}
-
 func dockHermes(hermesDir, liveURL string, dry, uninstall bool) ApplyResult {
-	// Hermes >=0.23 discovers user memory providers at $HERMES_HOME/plugins/<name>/
-	// matching memory.provider=nektar. Also migrate/clean any legacy plugins/hermes-memory-nektar dir.
-	plugDir := filepath.Join(hermesDir, "plugins", "nektar")
-	legacyPlugDir := filepath.Join(hermesDir, "plugins", "hermes-memory-nektar")
+	// Pure MCP + Skill integration (zero Python plugin API coupling across Hermes upgrades).
+	// Also cleans up any legacy Python plugin directories left by earlier Nektar builds.
 	skillDst := filepath.Join(hermesDir, "skills", "nektar-memory", "SKILL.md")
 	cfgPath := filepath.Join(hermesDir, "config.yaml")
 	res := ApplyResult{
 		Client: "hermes",
 		Label:  "Hermes Agent",
-		Level:  "L3",
-		Files:  []string{plugDir, skillDst, cfgPath},
+		Level:  "L1",
+		Files:  []string{cfgPath, skillDst},
 	}
-	if dirExists(legacyPlugDir) && !dry {
-		_ = os.RemoveAll(legacyPlugDir)
+	for _, legacy := range []string{
+		filepath.Join(hermesDir, "plugins", "nektar"),
+		filepath.Join(hermesDir, "plugins", "hermes-memory-nektar"),
+	} {
+		if dirExists(legacy) {
+			if !dry {
+				_ = os.RemoveAll(legacy)
+			}
+			res.Changed = true
+			res.Notes = append(res.Notes, "cleaned legacy plugin -> "+legacy)
+		}
 	}
-	changed, count, err := installEmbeddedBundle("hermes", plugDir, dry, uninstall)
-	if err != nil {
-		res.Error = err.Error()
-		res.Notes = append(res.Notes, "plugin error: "+err.Error())
+	if cChanged, cErr := wireHermesConfigYaml(cfgPath, liveURL, dry, uninstall); cErr != nil {
+		res.Error = cErr.Error()
+		res.Notes = append(res.Notes, "config.yaml error: "+cErr.Error())
 		return res
-	}
-	if changed {
+	} else if cChanged {
 		res.Changed = true
 		if uninstall {
-			res.Notes = append(res.Notes, "removed "+plugDir)
+			res.Notes = append(res.Notes, "removed mcp_servers.nektar from "+cfgPath)
 		} else {
-			res.Notes = append(res.Notes, fmt.Sprintf("plugin (%d files) -> %s", count, plugDir))
+			res.Notes = append(res.Notes, "mcp_servers.nektar -> "+cfgPath)
 		}
 	} else if !uninstall {
-		res.Notes = append(res.Notes, plugDir)
+		res.Notes = append(res.Notes, cfgPath)
 	}
 	if sChanged, sErr := installEmbeddedSkill(skillDst, dry, uninstall); sErr == nil && sChanged {
 		res.Changed = true
 		res.Notes = append(res.Notes, "skill -> "+skillDst)
-	}
-	if cChanged, cErr := wireHermesConfigYaml(cfgPath, liveURL, dry, uninstall); cErr != nil {
-		res.Notes = append(res.Notes, "config.yaml note: "+cErr.Error())
-	} else if cChanged {
-		res.Changed = true
-		res.Notes = append(res.Notes, "memory.provider=nektar + mcp_servers.nektar -> "+cfgPath)
 	}
 	return res
 }

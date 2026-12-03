@@ -76,6 +76,7 @@ func (b *Broker) StartStandingOrder(ctx context.Context, in StandingOrderInput) 
 		log.Printf("market: save standing order invocation id %s: %v", st.OrderID, err)
 	}
 	b.notify("standing_order_created", map[string]any{"orderId": st.OrderID, "domains": st.Domains, "maxSats": st.MaxSats})
+	b.WakeLookup()
 	return &st, nil
 }
 

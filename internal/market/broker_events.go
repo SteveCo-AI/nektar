@@ -179,6 +179,9 @@ func (b *Broker) electedPlaneTopics() []string {
 	for _, d := range b.activeListingDomains() {
 		addDomain(d)
 	}
+	for _, d := range b.activeStandingOrderDomains() {
+		addDomain(d)
+	}
 	for _, d := range wantDoms {
 		addDomain(d)
 	}
@@ -545,9 +548,10 @@ func (b *Broker) buildLiveLookupQueries() []bstack.MarketQuery {
 		}
 	}
 	b.mu.RUnlock()
+	soDoms := b.activeStandingOrderDomains()
 
-	if len(listings) == 0 && !hasOpenWants && len(wantDoms) == 0 {
-		// DEV-05 (Paper 009 §4.3): an idle node with 0 listings and 0 wants stays completely silent.
+	if len(listings) == 0 && !hasOpenWants && len(wantDoms) == 0 && len(soDoms) == 0 {
+		// DEV-05 (Paper 009 §4.3): an idle node with 0 listings, 0 wants, and 0 active standing orders stays completely silent.
 		return nil
 	}
 	domSeen := make(map[string]bool, 8)
@@ -574,12 +578,33 @@ func (b *Broker) buildLiveLookupQueries() []bstack.MarketQuery {
 	for _, d := range wantDoms {
 		addDom(d)
 	}
+	for _, d := range soDoms {
+		addDom(d)
+	}
 	if hasWildcard || len(doms) == 0 || len(doms) > 4 {
 		return []bstack.MarketQuery{{Limit: 100}}
 	}
 	out := make([]bstack.MarketQuery, 0, len(doms))
 	for _, d := range doms {
 		out = append(out, bstack.MarketQuery{Domain: d, Limit: 100})
+	}
+	return out
+}
+
+func (b *Broker) activeStandingOrderDomains() []string {
+	if b.mem == nil || b.mem.DB() == nil {
+		return nil
+	}
+	now := time.Now().Unix()
+	var out []string
+	for _, e := range LoadStandingOrderIndex(b.mem.DB()) {
+		if e.Status != "watching" && e.Status != "" {
+			continue
+		}
+		if e.ExpiresAtUnix > 0 && e.ExpiresAtUnix < now {
+			continue
+		}
+		out = append(out, e.Domains...)
 	}
 	return out
 }

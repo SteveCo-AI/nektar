@@ -87,6 +87,8 @@ func (b *Broker) dispatchVerifiedMarketEvent(ctx context.Context, payload bstack
 		b.dispatchVerifiedOffer(ctx, payload.Body, myNet, nowMs, maxExpMs)
 	case bstack.KindAttestation:
 		b.dispatchVerifiedAttestation(payload.Body, myNet, nowMs, maxExpMs) //nolint:contextcheck // external non-ctx dependency
+	case bstack.KindFeedUpdate:
+		b.dispatchVerifiedFeedUpdate(payload.Body, myNet, nowMs, maxExpMs)
 	}
 }
 

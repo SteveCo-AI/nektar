@@ -5,9 +5,9 @@
 #
 # Architecture (Paper 008 §2–5, §12.1 & Paper 017):
 #   - Nektar Hub runs with NEKTAR_HUB_TRANSPORT=plane & NEKTAR_HUB_PROPAGATION=off
-#     and exposes a bare-origin loopback engine on 127.0.0.1:18429 (/submit, /lookup, /listTopicManagers).
+#     and exposes a bare-origin loopback engine on 127.0.0.1:18421 (/submit, /lookup, /listTopicManagers).
 #   - Stock Apache-2.0 overlay-bridge terminates the 1BSV BRC-149 BEEF Object Lane & BRC-135 Header Lane:
-#       * Feed (down):     object lane -> POST http://127.0.0.1:18429/submit (X-Topics; propagation is OFF on engine)
+#       * Feed (down):     object lane -> POST http://127.0.0.1:18421/submit (X-Topics; propagation is OFF on engine)
 #       * Headers:         header lane -> serves http://127.0.0.1:9178 (/v1/tip, /v1/root/{h}, /v1/header/{hash})
 #       * Facade (up):     clients publish once to :9175/submit -> local engine first -> 1BSV multicast fabric!
 #       * Interest (BRC-223): optional -interest-upstream announces mounted engine topics dynamically to the 1BSV edge or interest-relay.
@@ -15,8 +15,15 @@
 services:
   hub:
     environment:
-      NEKTAR_HEADERS_SOURCE: "${NEKTAR_HEADERS_SOURCE:-anchor:http://127.0.0.1:9178}"
+      NEKTAR_HEADERS_SOURCE: "${NEKTAR_HEADERS_SOURCE:-lane:http://127.0.0.1:9178}"
+      NEKTAR_HUB_BRC223_UDP: "${NEKTAR_HUB_BRC223_UDP:-127.0.0.1:18423}"
+      NEKTAR_FABRIC_ALLOW_CIDRS: "${NEKTAR_FABRIC_ALLOW_CIDRS:-127.0.0.0/8,::1/128}"
+      OVERLAY_TRUST_BRIDGE_VERIFY: "${OVERLAY_TRUST_BRIDGE_VERIFY:-true}"
+      OVERLAY_BRIDGE_MARKER_KEY_FILE: "${OVERLAY_BRIDGE_MARKER_KEY_FILE:-/run/nektar-bridge/marker.key}"
       OVERLAY_GASP_PEERS: "${OVERLAY_GASP_PEERS:-https://overlay.nektar.run}"
+      OVERLAY_GASP_INTERVAL_SECONDS: "${OVERLAY_GASP_INTERVAL_SECONDS:-0}"
+    volumes:
+      - bridge_trust:/run/nektar-bridge
 
   overlay-bridge:
     image: ${OVERLAY_BRIDGE_IMAGE:-ghcr.io/lightwebinc/overlay-bridge:v0.18.2}
@@ -24,14 +31,18 @@ services:
     network_mode: "service:hub"
     depends_on:
       - hub
+    volumes:
+      - bridge_trust:/run/nektar-bridge
     command:
       - "-mode=all"
       - "-engine=http://127.0.0.1:18421"
       - "-topics-from=engine"
       - "-topics-every=10s"
       - "-facade-listen=${OVERLAY_BRIDGE_FACADE_LISTEN:-[::]:9175}"
+      - "-edge-ingress=${OVERLAY_BRIDGE_EDGE_INGRESS:-}"
       - "-header-anchor=${OVERLAY_BRIDGE_HEADER_ANCHOR:-https://overlay.nektar.run}"
       - "-verify=enforce"
+      - "-verify-marker-key=${OVERLAY_BRIDGE_MARKER_KEY_FILE:-/run/nektar-bridge/marker.key}"
       - "-beef-lane=${OVERLAY_BRIDGE_BEEF_LANE:-[::]:9171}"
       - "-header-lane=${OVERLAY_BRIDGE_HEADER_LANE:-[::]:9172}"
       - "-interest-upstream=${OVERLAY_BRIDGE_INTEREST_UPSTREAM:-}"
@@ -39,3 +50,6 @@ services:
       - "-interest-label=${OVERLAY_BRIDGE_INTEREST_LABEL:-nektar-hub}"
       - "-interest-deliver-to=${OVERLAY_BRIDGE_INTEREST_DELIVER_TO:-}"
       - "-metrics-addr=[::]:9179"
+
+volumes:
+  bridge_trust:

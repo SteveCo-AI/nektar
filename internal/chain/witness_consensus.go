@@ -197,7 +197,14 @@ type headerVoteBucket struct {
 }
 
 func (t *WitnessedTracker) queryWitnessHeader(ctx context.Context, witness NamedWitness, height uint32) witnessHeaderRes {
-	hdr, err := witness.Source.HeaderAt(ctx, height)
+	var hdr *headers.Header
+	var src string
+	var err error
+	if ps, ok := witness.Source.(HeaderProvenanceSource); ok {
+		hdr, src, err = ps.HeaderAtWithSource(ctx, height)
+	} else {
+		hdr, err = witness.Source.HeaderAt(ctx, height)
+	}
 	if err != nil {
 		return witnessHeaderRes{err: fmt.Errorf("%s: %w", witness.Name, err)}
 	}
@@ -208,11 +215,24 @@ func (t *WitnessedTracker) queryWitnessHeader(ctx context.Context, witness Named
 	if pErr != nil {
 		return witnessHeaderRes{err: fmt.Errorf("%s: %w", witness.Name, pErr)}
 	}
+	if src != "lane" && src != "anchor" {
+		if witness.SovereignLane {
+			src = "lane"
+		} else {
+			src = "anchor"
+		}
+	}
+	if src == "lane" {
+		t.laneHits.Add(1)
+	} else {
+		t.anchorHits.Add(1)
+	}
 	return witnessHeaderRes{
 		entry: cachedHeader{
 			hdr:       *hdr,
 			raw:       raw,
 			work:      work,
+			source:    src,
 			fetchedAt: time.Now(),
 		},
 	}
@@ -274,6 +294,8 @@ func recordHeaderVote(byRaw map[[80]byte]*headerVoteBucket, best *headerVoteBuck
 	if b == nil {
 		b = &headerVoteBucket{entry: entry}
 		byRaw[entry.raw] = b
+	} else if entry.source == "lane" {
+		b.entry.source = "lane"
 	}
 	b.count++
 	if best == nil || b.count > best.count {

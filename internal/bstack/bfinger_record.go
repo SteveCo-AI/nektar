@@ -21,6 +21,7 @@ import (
 	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/cbor"
 	"github.com/lightwebinc/bcommon/funding"
+	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/pushdrop"
 	"github.com/lightwebinc/bcommon/record"
 	fingermod "github.com/lightwebinc/bfinger/module"
@@ -432,9 +433,7 @@ func VerifyBfingerLookupOutputs(identityPubHex string, rawBEEFs [][]byte) (*Bfin
 			continue
 		}
 		var tx *transaction.Transaction
-		if b, h, aErr := transaction.NewBeefFromAtomicBytes(raw); aErr == nil && h != nil {
-			tx = b.FindTransactionByHash(h)
-		} else if _, pTx, _, pErr := transaction.ParseBeef(raw); pErr == nil {
+		if _, pTx, _, pErr := guard.ParseBEEF(raw, guard.DefaultBound); pErr == nil {
 			tx = pTx
 		}
 		if tx == nil {
@@ -618,8 +617,10 @@ func (p *BfingerProducer) saveLocked() error {
 func (p *BfingerProducer) loadPrevTokenTx(ctx context.Context) (*transaction.Transaction, error) {
 	var prevTokTx *transaction.Transaction
 	if beefHex := strings.TrimSpace(p.tokenBEEFHex); beefHex != "" {
-		if tx, err := transaction.NewTransactionFromBEEFHex(beefHex); err == nil && tx != nil {
-			prevTokTx = tx
+		if rawBeef, hErr := hex.DecodeString(beefHex); hErr == nil {
+			if _, tx, _, err := guard.ParseBEEF(rawBeef, guard.DefaultBound); err == nil && tx != nil {
+				prevTokTx = tx
+			}
 		}
 	}
 	if prevTokTx == nil {

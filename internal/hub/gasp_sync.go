@@ -24,6 +24,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/overlay"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/lightwebinc/bcommon/guard"
 	bmodule "github.com/lightwebinc/bcommon/module"
 )
 
@@ -66,15 +67,41 @@ func isReplayOnlyTopic(topic string) bool {
 	return false
 }
 
+// TriggerGASPCatchup wakes the event-driven GASP + Replayer catch-up worker (e.g. after bridge
+// reconnect or sequence gap detection) without running a steady-state 60s polling loop (DEV-06).
+func (n *Node) TriggerGASPCatchup() {
+	if n == nil || n.gaspWakeCh == nil {
+		return
+	}
+	select {
+	case n.gaspWakeCh <- struct{}{}:
+	default:
+	}
+}
+
 func (n *Node) gaspSyncLoop() {
-	// Initial catch-up pass once ready, then every gaspInterval (overlay-engine/docs/catch-up.md).
+	// Initial offline catch-up pass once ready (Paper 006 §4.3 & Paper 008 §6).
 	n.runGASPRound()
+	// When gaspInterval <= 0 (default in plane mode), GASP is strictly event-driven (startup + gap/reconnect
+	// triggers via TriggerGASPCatchup), eliminating steady-state O(N) origin polling (DEV-06).
+	if n.gaspInterval <= 0 {
+		for {
+			select {
+			case <-n.stopCh:
+				return
+			case <-n.gaspWakeCh:
+				n.runGASPRound()
+			}
+		}
+	}
 	t := time.NewTicker(n.gaspInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-n.stopCh:
 			return
+		case <-n.gaspWakeCh:
+			n.runGASPRound()
 		case <-t.C:
 			n.runGASPRound()
 		}
@@ -335,7 +362,7 @@ func (n *Node) fetchGASPTransactionGraph(
 	// Reuse locally held BEEF blob if we already store this ancestor under any topic!
 	if n.oeStore != nil {
 		if rawBlob, bErr := n.oeStore.Blobs.Get(ctx, targetOp.Txid); bErr == nil && len(rawBlob) > 0 {
-			if tx, tErr := transaction.NewTransactionFromBEEF(rawBlob); tErr == nil && tx != nil {
+			if _, tx, _, tErr := guard.ParseBEEF(rawBlob, guard.DefaultBound); tErr == nil && tx != nil {
 				memo[targetOp.Txid] = tx
 				return tx, nil
 			}

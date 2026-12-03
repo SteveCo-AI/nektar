@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/lightwebinc/bcommon/resolve"
+
+	"github.com/kryptokrates/nektar/internal/bstack"
 )
 
 type hubTopicCacheEntry struct {
@@ -81,7 +83,7 @@ func (r *hubLaneRouter) FilterHostsForTopics(ctx context.Context, client *http.C
 		}
 		hit := false
 		for _, t := range topics {
-			if ent.topics[t] {
+			if hostCarriesTopic(ent.topics, t) {
 				hit = true
 				break
 			}
@@ -94,6 +96,35 @@ func (r *hubLaneRouter) FilterHostsForTopics(ctx context.Context, client *http.C
 		return append(matched, unknown...)
 	}
 	return hosts
+}
+
+// hostCarriesTopic checks direct topic membership and dynamic semantic market topic ownership
+// (`tm_nektar_<net>_dom_<slug>` and `tm_nektar_<net>_ont_<alpha16>` map onto the Hub's owning lane).
+func hostCarriesTopic(hostTopics map[string]bool, topic string) bool {
+	if hostTopics[topic] {
+		return true
+	}
+	for _, tok := range []string{"main", "test", "reg"} {
+		domPrefix := "tm_nektar_" + tok + "_dom_"
+		if slug, ok := strings.CutPrefix(topic, domPrefix); ok && slug != "" {
+			ownerLane := "tm_nektar_" + tok + "_" + bstack.LaneNibble(slug)
+			if hostTopics[ownerLane] {
+				return true
+			}
+		}
+		for _, alphaPfx := range []string{
+			"tm_nektar_" + tok + "_ont_",
+			"tm_nektar_" + tok + "_feed_",
+		} {
+			if alpha, ok := strings.CutPrefix(topic, alphaPfx); ok && len(alpha) > 0 {
+				ownerLane := "tm_nektar_" + tok + "_" + alpha[:1]
+				if hostTopics[ownerLane] {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // DiscoverFabricEndpoints inspects each Hub's BRC-180 /manifest.json (cached) and returns all

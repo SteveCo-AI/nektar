@@ -28,6 +28,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	bboxmod "github.com/lightwebinc/bbox/module"
+	"github.com/lightwebinc/bcommon/guard"
 	bmodule "github.com/lightwebinc/bcommon/module"
 	"github.com/lightwebinc/bcommon/termsroute"
 	bdnsmod "github.com/lightwebinc/bdns/module"
@@ -45,6 +46,7 @@ import (
 	oemodule "github.com/lightwebinc/overlay-engine/pkg/module"
 	oestore "github.com/lightwebinc/overlay-engine/pkg/store"
 	"github.com/lightwebinc/shard-common/interest"
+	"github.com/lightwebinc/teranode-bridge/registry"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -144,6 +146,7 @@ type Node struct {
 	spvVerifier         *oespv.Verifier
 	spvSkipScripts      *oespv.Verifier
 	bridgeTrust         *bridgeTrustVerifier
+	submitLimiter       *submitRateLimiter
 	minFeeSatPerKB      uint64
 	tracker             chaintracker.ChainTracker
 	headerHandler       http.Handler
@@ -180,10 +183,10 @@ type Node struct {
 	gaspPeers           []string
 	gaspInterval        time.Duration
 	gaspConcurrency     int
+	gaspWakeCh          chan struct{}
 	gaspBudget          *termsroute.HandshakeBudget
 	gaspSkipped         *gaspSkipTracker
 	httpClient          *http.Client
-	chirpRelay          *chirpRelayStore
 	poisonSkipped       atomic.Uint64
 	ready               atomic.Bool
 	modCtx              context.Context
@@ -255,12 +258,16 @@ func NewNode(cfg Config) (*Node, error) {
 	gaspInterval := cfg.GASPInterval
 	if gaspInterval <= 0 {
 		if s := strings.TrimSpace(getenv("OVERLAY_GASP_INTERVAL_SECONDS")); s != "" {
-			if sec, pErr := strconv.Atoi(s); pErr == nil && sec >= 5 {
-				gaspInterval = time.Duration(sec) * time.Second
+			if sec, pErr := strconv.Atoi(s); pErr == nil {
+				if sec <= 0 {
+					gaspInterval = 0 // startup + event-triggered gap catch-up only (DEV-06)
+				} else if sec >= 5 {
+					gaspInterval = time.Duration(sec) * time.Second
+				}
 			}
-		}
-		if gaspInterval <= 0 {
-			gaspInterval = 60 * time.Second
+		} else if tMode == TransportUnicast {
+			// Periodic GASP repair is only enabled by default when running without a BRC-149 plane.
+			gaspInterval = 5 * time.Minute
 		}
 	}
 	gaspConc := cfg.GASPConcurrency
@@ -309,10 +316,11 @@ func NewNode(cfg Config) (*Node, error) {
 		gaspPeers:        gaspPeers,
 		gaspInterval:     gaspInterval,
 		gaspConcurrency:  gaspConc,
+		gaspWakeCh:       make(chan struct{}, 1),
 		gaspBudget:       budget,
 		gaspSkipped:      newGASPSkipTracker(),
+		submitLimiter:    newSubmitRateLimiter(getenv),
 		httpClient:       core.SafeHTTPClientForNetwork(netName, 30*time.Second),
-		chirpRelay:       newChirpRelayStore(),
 		modCtx:           modCtx,
 		modCancel:        modCancel,
 		stopCh:           make(chan struct{}),
@@ -423,6 +431,50 @@ func withModuleDefaults(base func(string) string, defaults map[string]string) fu
 	}
 }
 
+// resolveModuleHeadersURL selects the headers URL passed to mounted LightBSV modules (DEV-09, Paper 008 §4):
+//   1. Explicit NEKTAR_LOCAL_HEADERS_URL (sovereign local header bridge / lane server)
+//   2. First `lane:<url>` or `anchor:<url>` entry in NEKTAR_HEADERS_SOURCE
+//   3. Fallback per network (loopback on local/regtest, Arcade only when no sovereign source is configured)
+func resolveModuleHeadersURL(network string, getenv func(string) string) string {
+	if u := lookupEnvModuleHeadersURL(getenv); u != "" {
+		return u
+	}
+	switch strings.ToLower(strings.TrimSpace(network)) {
+	case "main", "mainnet":
+		return "https://arcade-v2-us-1.bsvblockchain.tech"
+	case "testnet", "test":
+		return "https://arcade-testnet-us-1.bsvblockchain.tech"
+	default:
+		return "http://127.0.0.1:8080"
+	}
+}
+
+func lookupEnvModuleHeadersURL(getenv func(string) string) string {
+	if getenv == nil {
+		return ""
+	}
+	if u := strings.TrimRight(strings.TrimSpace(getenv("NEKTAR_LOCAL_HEADERS_URL")), "/"); u != "" {
+		return u
+	}
+	spec := strings.TrimSpace(getenv("NEKTAR_HEADERS_SOURCE"))
+	if spec == "" {
+		return ""
+	}
+	var fallbackAnchor string
+	for part := range strings.SplitSeq(spec, ",") {
+		p := strings.TrimSpace(part)
+		if u, ok := strings.CutPrefix(p, "lane:"); ok {
+			if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" {
+				return u
+			}
+		}
+		if u, ok := strings.CutPrefix(p, "anchor:"); ok && fallbackAnchor == "" {
+			fallbackAnchor = strings.TrimRight(strings.TrimSpace(u), "/")
+		}
+	}
+	return fallbackAnchor
+}
+
 func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase string, defs persistedDefaultTopics) error {
 	// 1. Nektar market module (top-level `module/` package — exact bcommon/module + bcommon/termsroute contract).
 	nektarStateDir := filepath.Join(stateBase, "nektar")
@@ -474,13 +526,7 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 		n.startModuleBackground(m)
 	}
 
-	modHdrURL := "http://127.0.0.1:8080"
-	switch strings.ToLower(strings.TrimSpace(cfg.Network)) {
-	case "main", "mainnet":
-		modHdrURL = "https://arcade-v2-us-1.bsvblockchain.tech"
-	case "testnet", "test":
-		modHdrURL = "https://arcade-testnet-us-1.bsvblockchain.tech"
-	}
+	modHdrURL := resolveModuleHeadersURL(cfg.Network, getenv)
 
 	// 3. bbox (tm_bbox_<office>, ls_bbox + BBOX_LISTEN termsroute).
 	if cfg.EnableBbox || strings.TrimSpace(getenv("BBOX_OFFICES")) != "" {
@@ -949,7 +995,7 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 	if len(rawBEEF) == 0 {
 		return nil, fmt.Errorf("%w: empty BEEF", ErrHubRefused)
 	}
-	beef, tx, txid, err := transaction.ParseBeef(rawBEEF)
+	beef, tx, txid, err := guard.ParseBEEF(rawBEEF, guard.DefaultBound)
 	if err != nil || tx == nil || txid == nil {
 		return nil, fmt.Errorf("%w: malformed BEEF: %w", ErrHubRefused, err)
 	}
@@ -1020,6 +1066,15 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 		}
 	}
 
+	dir := registry.Submitted
+	if skipScripts {
+		dir = registry.Delivered
+	}
+	unseenBytes := make(map[string]bool, len(cleanTopics))
+	for _, t := range cleanTopics {
+		unseenBytes[t] = n.guard == nil || !n.guard.Seen(atomicBytes, t)
+	}
+
 	unlock := n.lockTopics(cleanTopics)
 	defer unlock()
 
@@ -1048,9 +1103,28 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 		}
 	}
 
+	// DEV-04 & DEV-10 (Paper 006 §4.1, Paper 008 §3):
+	//  - Suppress byte-identical echo loops via overlay-bridge/guard (keyed on SHA-256d(atomicBytes), TopicID).
+	//  - Accept and fan out proof-refreshed BEEFs (same txid, new atomicBytes carrying a verified mined MerklePath).
+	hasMinedProof := linked.MerklePath != nil
 	var admittedTopics []string
-	for t, ai := range steak {
-		if ai != nil && len(ai.OutputsToAdmit) > 0 && !applied[t] {
+	for _, t := range cleanTopics {
+		ai := steak[t]
+		firstSight := ai != nil && len(ai.OutputsToAdmit) > 0 && !applied[t]
+		proofUpgrade := applied[t] && unseenBytes[t] && hasMinedProof
+		if proofUpgrade && n.oeStore != nil && n.oeStore.Store != nil && n.oeStore.Store.Blobs != nil {
+			if pb, ok := n.oeStore.Store.Blobs.(*prestagedBlobs); ok {
+				_ = pb.Blobs.Put(ectx, *txid, atomicBytes)
+			} else {
+				_ = n.oeStore.Store.Blobs.Put(ectx, *txid, atomicBytes)
+			}
+			if n.marketLS != nil {
+				for vout := range linked.Outputs {
+					_ = n.marketLS.RefreshProof(transaction.Outpoint{Txid: *txid, Index: uint32(vout)}, t, atomicBytes)
+				}
+			}
+		}
+		if (firstSight || proofUpgrade) && (n.guard == nil || n.guard.MarkIfUnseen(atomicBytes, t, dir)) {
 			admittedTopics = append(admittedTopics, t)
 		}
 	}
@@ -1109,10 +1183,13 @@ func (n *Node) resolveTopicManager(topic string) (bmodule.TopicManager, bool) {
 	netTok := bstack.NetTopicToken(n.net)
 	domPrefix := "tm_nektar_" + netTok + "_dom_"
 	ontPrefix := "tm_nektar_" + netTok + "_ont_"
+	feedPrefix := "tm_nektar_" + netTok + "_feed_"
 	var ownerLane string
 	if after, ok := strings.CutPrefix(topic, domPrefix); ok {
 		ownerLane = bstack.LaneOf(n.net, after)
 	} else if after, ok := strings.CutPrefix(topic, ontPrefix); ok && len(after) > 0 {
+		ownerLane = "tm_nektar_" + netTok + "_" + after[:1]
+	} else if after, ok := strings.CutPrefix(topic, feedPrefix); ok && len(after) > 0 {
 		ownerLane = "tm_nektar_" + netTok + "_" + after[:1]
 	}
 	if ownerLane != "" {
@@ -1369,8 +1446,22 @@ func (n *Node) RegisterBstoreBucket(ctx context.Context, bucket string, ownerPub
 }
 
 func (n *Node) initFabricServer(cfg Config, getenv func(string) string) error {
+	allowCIDRs := cfg.FabricAllowCIDRs
+	if len(allowCIDRs) == 0 {
+		if raw := strings.TrimSpace(getenv("NEKTAR_FABRIC_ALLOW_CIDRS")); raw != "" {
+			parsed, err := fabric.ParseAllowPrefixes(raw)
+			if err != nil {
+				return fmt.Errorf("hub: NEKTAR_FABRIC_ALLOW_CIDRS: %w", err)
+			}
+			allowCIDRs = parsed
+		}
+	}
 	if cfg.LanRelayConfig != nil {
-		lr, err := fabric.StartLanRelayServer(context.Background(), *cfg.LanRelayConfig)
+		lrCfg := *cfg.LanRelayConfig
+		if len(lrCfg.AllowPrefixes) == 0 && len(allowCIDRs) > 0 {
+			lrCfg.AllowPrefixes = allowCIDRs
+		}
+		lr, err := fabric.StartLanRelayServer(context.Background(), lrCfg)
 		if err != nil {
 			return fmt.Errorf("hub: start lan-relay: %w", err)
 		}
@@ -1385,6 +1476,7 @@ func (n *Node) initFabricServer(cfg Config, getenv func(string) string) error {
 	}
 	fSrv, fErr := fabric.StartHubInterestServer(context.Background(), fabric.HubConfig{
 		UDPListen:       udpListen,
+		AllowPrefixes:   allowCIDRs,
 		OnTopicInterest: func(_ interest.TopicID, _ bool) {},
 	})
 	if fErr != nil {

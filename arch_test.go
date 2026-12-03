@@ -183,3 +183,32 @@ func TestArchForbiddenImportsAndSymbols(t *testing.T) {
 		})
 	})
 }
+
+// TestArchGuardedBEEFParsing enforces 1BSV Paper 008 §3 (Gate G1): every production wire BEEF parser
+// must route through github.com/lightwebinc/bcommon/guard.ParseBEEF so malicious Merkle paths cannot
+// trigger unbounded allocations / OOM process kills.
+func TestArchGuardedBEEFParsing(t *testing.T) {
+	forbidden := map[string]bool{
+		"ParseBeef":                 true,
+		"NewBeefFromBytes":          true,
+		"NewBeefFromAtomicBytes":    true,
+		"NewTransactionFromBEEF":    true,
+		"NewTransactionFromBEEFHex": true,
+	}
+	walkProdGoFiles(t, []string{"internal", "cmd", "module"}, func(relPath string, f *ast.File) {
+		if internalPkgName(relPath) == "testkit" {
+			return
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			id, ok := sel.X.(*ast.Ident)
+			if ok && id.Name == "transaction" && forbidden[sel.Sel.Name] {
+				t.Errorf("%s: unguarded transaction.%s violates 1BSV Paper 008 §3 (use guard.ParseBEEF)", relPath, sel.Sel.Name)
+			}
+			return true
+		})
+	})
+}

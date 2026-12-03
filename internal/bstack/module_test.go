@@ -225,3 +225,27 @@ func TestVerifyMarketCarrierRejectsMineableLocktimeAndSequence(t *testing.T) {
 		t.Fatal("expected VerifyMarketCarrier to reject carrier with final input sequence 0xffffffff")
 	}
 }
+
+// TestDEV11_ClassifyMarketQueryStrictAndAfterSeqHistory verifies Gate G6 / DEV-11 (Paper 012 §4.3):
+//   - Unknown query fields fail closed instead of silently falling into the free "live" class.
+//   - Trailing JSON garbage fails closed.
+//   - `afterSeq > 0` classifies as `history` (closing the free-class bypass alias for `sinceSeq`).
+func TestDEV11_ClassifyMarketQueryStrictAndAfterSeqHistory(t *testing.T) {
+	if cls, _, err := ClassifyMarketQuery(json.RawMessage(`{"unknownField":1}`)); err == nil {
+		t.Fatalf("expected unknownField to fail closed, got class=%q", cls)
+	}
+	if cls, _, err := ClassifyMarketQuery(json.RawMessage(`{"domain":"ops"}{"extra":true}`)); err == nil {
+		t.Fatalf("expected trailing JSON token to fail closed, got class=%q", cls)
+	}
+	cls, q, err := ClassifyMarketQuery(json.RawMessage(`{"afterSeq":10,"limit":50}`))
+	if err != nil {
+		t.Fatalf("ClassifyMarketQuery(afterSeq) failed: %v", err)
+	}
+	if cls != LookupClassHistory || q.AfterSeq != 10 {
+		t.Fatalf("expected afterSeq=10 to classify as %q, got %q (%+v)", LookupClassHistory, cls, q)
+	}
+	liveCls, _, err := ClassifyMarketQuery(json.RawMessage(`{"domain":"ops","limit":50}`))
+	if err != nil || liveCls != LookupClassLive {
+		t.Fatalf("expected {domain:ops,limit:50} to classify as %q, got %q err=%v", LookupClassLive, liveCls, err)
+	}
+}

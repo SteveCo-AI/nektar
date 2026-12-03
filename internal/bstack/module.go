@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkpushdrop "github.com/bsv-blockchain/go-sdk/transaction/template/pushdrop"
 	"github.com/lightwebinc/bcommon/carrier"
+	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/module"
 
 	"github.com/kryptokrates/nektar/internal/nmu"
@@ -130,6 +131,12 @@ func TopicMatchesPayload(expectedNet, expectedTopic string, p MarketPayload) boo
 			return true
 		}
 		return topicMatchesAd(expectedNet, expectedTopic, doms, "")
+	case KindFeedUpdate:
+		sf, err := DecodeFeedUpdatePayload(p.Body)
+		if err != nil {
+			return false
+		}
+		return FeedTopic(expectedNet, sf.Feed.Pub, sf.Feed.Shard) == expectedTopic
 	default:
 		return false
 	}
@@ -148,6 +155,8 @@ func ValidateMarketPayload(p MarketPayload, expectedNet, expectedTopic string, n
 		return validateAttestationPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	case KindRetirement:
 		return validateRetirementPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
+	case KindFeedUpdate:
+		return validateFeedUpdatePayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	default:
 		return fmt.Errorf("unsupported market kind %q", p.Kind)
 	}
@@ -425,6 +434,12 @@ func ExtractPayloadIdentity(p MarketPayload) ([]byte, error) {
 			return nil, fmt.Errorf("invalid retirement CBOR: %w", err)
 		}
 		pubHex = sr.Retirement.Pub
+	case KindFeedUpdate:
+		sf, err := DecodeFeedUpdatePayload(p.Body)
+		if err != nil {
+			return nil, fmt.Errorf("invalid feed_update CBOR: %w", err)
+		}
+		pubHex = sf.Feed.Pub
 	default:
 		return nil, fmt.Errorf("unsupported market kind %q", p.Kind)
 	}
@@ -545,7 +560,7 @@ func (m *MarketTopicManager) Precheck(ctx context.Context) context.Context {
 		tx = p.tx
 		txidHex = p.txid
 	} else if raw, ok := module.Submission(ctx); ok && len(raw) > 0 {
-		beef, subject, txid, err := transaction.ParseBeef(raw)
+		beef, subject, txid, err := guard.ParseBEEF(raw, guard.DefaultBound)
 		if err != nil || subject == nil || txid == nil {
 			return ctx
 		}

@@ -260,18 +260,42 @@ func (b *Broker) sweepOpenWantsForListing(ctx context.Context, listing store.Sel
 			"service": bstack.LookupService,
 			"query":   q,
 		})
-		for _, h := range hosts {
-			for _, ev := range b.fetchHubLookupEvents(ctx, h, qBytes) {
-				b.quoteSweptWantEvent(ctx, ev, myNet, myPub, nowMs, maxExpMs)
+		// DEV-13: in plane/lan-relay mode, query 1 deterministic HRW primary replica with failover
+		// on transport error (zero O(N) multi-host lookup fan-out); keep fan-out strictly for explicit unicast mode.
+		if discovery.TransportMode() != "unicast" && len(hosts) > 1 {
+			hrwKey := bstack.DomainTopic(myNet, q.Domain)
+			if hrwKey == "" {
+				hrwKey = q.Domain
+			}
+			for _, h := range discovery.OrderHostsRendezvous(hosts, hrwKey) {
+				evs, ok := b.fetchHubLookupEventsChecked(ctx, h, qBytes)
+				if !ok || len(evs) == 0 {
+					continue
+				}
+				for _, ev := range evs {
+					b.quoteSweptWantEvent(ctx, ev, myNet, myPub, nowMs, maxExpMs)
+				}
+				break
+			}
+		} else {
+			for _, h := range hosts {
+				for _, ev := range b.fetchHubLookupEvents(ctx, h, qBytes) {
+					b.quoteSweptWantEvent(ctx, ev, myNet, myPub, nowMs, maxExpMs)
+				}
 			}
 		}
 	}
 }
 
 func (b *Broker) fetchHubLookupEvents(ctx context.Context, host string, qBytes []byte) []bstack.MarketEvent {
+	evs, _ := b.fetchHubLookupEventsChecked(ctx, host, qBytes)
+	return evs
+}
+
+func (b *Broker) fetchHubLookupEventsChecked(ctx context.Context, host string, qBytes []byte) ([]bstack.MarketEvent, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(host, "/")+"/lookup", bytes.NewReader(qBytes))
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := b.httpClient.Do(req)
@@ -279,14 +303,16 @@ func (b *Broker) fetchHubLookupEvents(ctx context.Context, host string, qBytes [
 		if resp != nil {
 			resp.Body.Close()
 		}
-		return nil
+		return nil, false
 	}
 	defer resp.Body.Close()
 	var ans struct {
 		Result []bstack.MarketEvent `json:"result"`
 	}
-	_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&ans)
-	return ans.Result
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&ans); err != nil {
+		return nil, false
+	}
+	return ans.Result, true
 }
 
 func (b *Broker) quoteSweptWantEvent(ctx context.Context, ev bstack.MarketEvent, myNet, myPub string, nowMs, maxExpMs int64) {

@@ -308,8 +308,8 @@ func (p *Port) createCovenantAction(ctx context.Context, req CovenantSpendReques
 }
 
 func prepareAndVerifyCovenantUnlock(ctx context.Context, req CovenantSpendRequest, prevOut *transaction.TransactionOutput, signableBEEF []byte) (*script.Script, []byte, uint64, error) {
-	signableTx, err := transaction.NewTransactionFromBEEF(signableBEEF)
-	if err != nil {
+	_, signableTx, _, err := guard.ParseBEEF(signableBEEF, guard.DefaultBound)
+	if err != nil || signableTx == nil {
 		return nil, nil, 0, fmt.Errorf("chain: parse signable covenant tx: %w", err)
 	}
 	if len(signableTx.Inputs) == 0 {

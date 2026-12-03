@@ -402,6 +402,10 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	feedURL := strings.TrimRight(requestBaseURL(r), "/") + "/v1/market/feeds/" + shard
+	feedTopic := ""
+	if a.mem != nil && a.mem.Chain() != nil {
+		feedTopic = bstack.FeedTopic(a.mem.Chain().Network(), sellerPub, shard)
+	}
 	dr, drTok := a.signMarketDealReceipt(r.Context(), market.DealReceipt{
 		Version:       1,
 		DealID:        subID,
@@ -440,6 +444,7 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 		"subId":            subID,
 		"shard":            shard,
 		"feedUrl":          feedURL,
+		"feedTopic":        feedTopic,
 		"startedAt":        sub.StartedAt,
 		"expiresAt":        sub.ExpiresAt,
 		"usageRights":      sub.UsageRights,

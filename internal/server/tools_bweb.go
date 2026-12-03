@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
-	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/lightwebinc/bcommon/guard"
 	bmodule "github.com/lightwebinc/bcommon/module"
 	"github.com/lightwebinc/bstore/storerec"
 	"github.com/lightwebinc/bweb/siterec"
@@ -582,7 +582,7 @@ func (tb *Toolbox) ExecBwebRace(ctx context.Context, in BwebRaceInput) (*bstack.
 			"id":     hex.EncodeToString(verifiedSite.Site.BucketID[:]),
 		})
 		if len(bOuts) > 0 {
-			if btx, pErr := transaction.NewTransactionFromBEEF(bOuts[0].Beef); pErr == nil {
+			if _, btx, _, pErr := guard.ParseBEEF(bOuts[0].Beef, guard.DefaultBound); pErr == nil && btx != nil {
 				bucketTokHash = [32]byte(*btx.TxID())
 			}
 		}

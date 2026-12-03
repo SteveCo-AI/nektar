@@ -71,7 +71,8 @@ type Broker struct {
 	bboxWantByOffer      map[string]string // offerID -> wantID (for BuyerDeal/deliverKey wakeup)
 	bboxExpectedAt       map[string]int64  // offerID -> registered unix timestamp (bounded TTL eviction)
 	activeLoops          map[string]context.CancelFunc
-	seenWants            *seenRing        // wantID O(1) FIFO ring (bounded)
+	feedSubs             map[string]*planeFeedSub // tm_nektar_<net>_feed_<alpha16> -> Grade S multicast key
+	seenWants            *seenRing                // wantID O(1) FIFO ring (bounded)
 	seenBboxNonces       map[string]int64 // sender:nonce -> seenUnix (bounded replay guard)
 	seenLookupOutpoints  *seenRing        // host|txid.vout O(1) FIFO ring (bounded lookup dedup)
 	inFlightBboxTxs      map[string]bool  // txid -> worker currently processing handleBboxItem
@@ -103,7 +104,6 @@ type Broker struct {
 	sseWakes     atomic.Int64
 	pollWakes    atomic.Int64
 	bboxWakes    atomic.Int64
-	lastPollSeq  map[string]int64
 }
 
 // NewBroker constructs a live Broker attached to mem, engine, and disc, syncing persisted operator policies.
@@ -175,6 +175,7 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 		bboxWantByOffer:      make(map[string]string),
 		bboxExpectedAt:       make(map[string]int64),
 		activeLoops:          make(map[string]context.CancelFunc),
+		feedSubs:             make(map[string]*planeFeedSub),
 		seenWants:            newSeenRing(4096),
 		seenBboxNonces:       make(map[string]int64),
 		seenLookupOutpoints:  newSeenRing(maxSeenLookupOutpoints),
@@ -519,6 +520,7 @@ func (b *Broker) startFabricSubscriber(runCtx context.Context, elected []string)
 	b.mu.Lock()
 	b.fabricSub = sub
 	b.mu.Unlock()
+	b.WakeLookup()
 }
 
 func isLoopbackURL(rawURL string) bool {
@@ -709,25 +711,16 @@ func lanesForDomains(net string, domains []string) []string {
 	return out
 }
 
+// topicsForMarketAd returns strictly semantic BRC-87/BRC-223 market topics (`dom_*`, `ont_*`)
+// with the primary semantic domain topic at index 0 (1BSV Paper 006 §4.1 & Paper 008 §5.1:
+// open edge doors route only topics[0], authenticated doors route at most 3). Coarse a..p
+// nibble firehose lanes are intentionally excluded.
 func topicsForMarketAd(net string, domains []string, ontologyID string) []string {
-	base := lanesForDomains(net, domains)
-	seen := make(map[string]bool, len(base)+len(domains)+1)
-	out := make([]string, 0, len(base)+len(domains)+1)
-	for _, t := range base {
-		seen[t] = true
-		out = append(out, t)
-	}
 	doms := domains
 	if len(doms) == 0 {
 		doms = []string{"general"}
 	}
-	for _, dt := range bstack.TopicsForMarketAd(net, doms, ontologyID) {
-		if !seen[dt] {
-			seen[dt] = true
-			out = append(out, dt)
-		}
-	}
-	return out
+	return bstack.TopicsForMarketAd(net, doms, ontologyID)
 }
 
 func shortPub(s string) string {

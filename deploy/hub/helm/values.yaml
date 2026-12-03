@@ -16,6 +16,36 @@ trustProxy: true
 # Optional extra peer market hosts (comma-separated).
 marketHosts: ''
 
+# Replica count (must stay 1 when RWO SQLite PVC or local overlay-bridge sidecar is enabled;
+# scale horizontally via independent bare-origin Helm releases on distinct hostnames).
+replicas: 1
+
+# Bare-origin LightBSV hub settings (DEV-14).
+hub:
+  # standalone runs `nektar hub run` (bare-origin overlay-engine); embedded runs `nektar serve -hub`.
+  mode: standalone
+  transport: plane
+  brc223Udp: '127.0.0.1:18423'
+  fabricAllowCidrs: '127.0.0.0/8,::1/128'
+  gaspIntervalSeconds: '0'
+  trustBridgeVerify: false
+
+# Optional co-located 1BSV overlay-bridge sidecar (Paper 008 / DEV-04 / DEV-14).
+overlayBridge:
+  enabled: false
+  image: ghcr.io/lightwebinc/overlay-bridge:latest
+  edgeIngress: ''
+  planeSub: ''
+  planePub: ''
+  port: 18421
+  headersPort: 9178
+
+# Optional WireGuard mesh sidecar for encrypted 1BSV multicast tunnel termination.
+wireguard:
+  enabled: false
+  image: lscr.io/linuxserver/wireguard:latest
+  configSecretName: ''
+
 agent:
   modelId: unspecified
   seedDomains: '*'

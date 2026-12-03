@@ -1,10 +1,12 @@
 package bstack
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sort"
 	"strconv"
@@ -18,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/module"
 	"github.com/lightwebinc/bcommon/replay"
 
@@ -267,12 +270,62 @@ func (s *MarketLookupService) SetBEEFLoader(fn func(ctx context.Context, op tran
 	s.mu.Unlock()
 }
 
+// RefreshProof upgrades an already-indexed outpoint's inline BEEF bytes and emits a refreshed
+// MarketEvent when a republished transaction arrives with a verified mined BUMP (Paper 006 §4.1,
+// Paper 008 §3, DEV-10). Returns true when the proof was upgraded.
+func (s *MarketLookupService) RefreshProof(op transaction.Outpoint, topic string, atomicBytes []byte) bool {
+	if s == nil || len(atomicBytes) == 0 {
+		return false
+	}
+	_, tx, _, err := guard.ParseBEEF(atomicBytes, guard.DefaultBound)
+	if err != nil || tx == nil || tx.MerklePath == nil {
+		return false
+	}
+	key := op.String()
+	s.mu.Lock()
+	rec, exists := s.records[key]
+	if !exists {
+		s.mu.Unlock()
+		return false
+	}
+	if s.beefLoader == nil && slices.Equal(rec.beef, atomicBytes) {
+		s.mu.Unlock()
+		return false
+	}
+	if s.beefLoader == nil {
+		rec.beef = append([]byte(nil), atomicBytes...)
+	}
+	rec.seq = s.nextSeq.Add(1)
+	if topic != "" {
+		rec.topic = topic
+	}
+	s.records[key] = rec
+	onAdmit := s.onAdmit
+	s.mu.Unlock()
+
+	if onAdmit != nil {
+		onAdmit(MarketEvent{
+			Seq:        rec.seq,
+			Topic:      rec.topic,
+			TxID:       op.Txid.String(),
+			Vout:       op.Index,
+			AdmittedAt: rec.admittedAt,
+			Payload:    rec.payload,
+			BEEF:       append([]byte(nil), atomicBytes...),
+		})
+	}
+	return true
+}
+
 func (s *MarketLookupService) indexOutput(ctx context.Context, op transaction.Outpoint, topic string, lock *script.Script, beef []byte) error {
 	key := op.String()
 	s.mu.RLock()
 	_, alreadyIndexed := s.records[key]
 	s.mu.RUnlock()
 	if alreadyIndexed {
+		if len(beef) > 0 {
+			s.RefreshProof(op, topic, beef)
+		}
 		return nil
 	}
 
@@ -471,9 +524,21 @@ func populateIndexedRecord(rec *indexedRecord, p MarketPayload) error {
 		return populateOfferRecord(rec, p.Body)
 	case KindAttestation:
 		return populateAttestationRecord(rec, p.Body)
+	case KindFeedUpdate:
+		return populateFeedUpdateRecord(rec, p.Body)
 	default:
 		return nil
 	}
+}
+
+func populateFeedUpdateRecord(rec *indexedRecord, body []byte) error {
+	sf, err := DecodeFeedUpdatePayload(body)
+	if err != nil {
+		return err
+	}
+	rec.pub = sf.Feed.Pub
+	rec.exp = sf.Feed.Exp
+	return nil
 }
 
 func populateWantRecord(rec *indexedRecord, body []byte) error {
@@ -892,17 +957,24 @@ const (
 	LookupClassSearch  = "search"
 )
 
-// ClassifyMarketQuery parses raw JSON query bytes and classifies the lookup question into one of
-// Nektar's four classes ("live", "history", "export", "search") per bcommon/docs/host-module.md.
+// ClassifyMarketQuery parses raw JSON query bytes strictly (rejecting unknown fields & trailing tokens)
+// and classifies the lookup question into one of Nektar's four classes ("live", "history", "export", "search")
+// per bcommon/docs/host-module.md and 1BSV Paper 012 §4.3 (DEV-11).
 func ClassifyMarketQuery(raw json.RawMessage) (string, MarketQuery, error) {
 	var q MarketQuery
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &q); err != nil {
+	if len(bytes.TrimSpace(raw)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&q); err != nil {
 			return "", MarketQuery{}, fmt.Errorf("ls_nektar: invalid query: %w", err)
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return "", MarketQuery{}, errors.New("ls_nektar: invalid query: unexpected trailing tokens")
 		}
 	}
 	switch {
-	case q.SinceMs > 0 || q.SinceSeq > 0:
+	case q.SinceMs > 0 || q.SinceSeq > 0 || q.AfterSeq > 0:
 		return LookupClassHistory, q, nil
 	case q.Limit > 100:
 		return LookupClassExport, q, nil
@@ -1120,7 +1192,7 @@ func (s *MarketLookupService) Replay(ctx context.Context, req *module.ReplayRequ
 					}
 				}
 				if txidHash == (chainhash.Hash{}) {
-					if tx, tErr := transaction.NewTransactionFromBEEF(ev.BEEF); tErr == nil && tx != nil {
+					if _, tx, _, tErr := guard.ParseBEEF(ev.BEEF, guard.DefaultBound); tErr == nil && tx != nil {
 						txidHash = *tx.TxID()
 					} else {
 						// Still emit corrupt BEEF with synthetic hash so host ARCH-F5 poison skip counts & skips it cleanly.

@@ -31,7 +31,9 @@ import (
 const (
 	bboxFundingTreeWidth  = 16
 	bboxCarrierTreesKVKey = "bbox_carrier_trees_v1"
-	bboxChirpOffloadBytes = 4 << 10 // LightBSV: keep tm_bbox strictly for small signaling envelopes; stage >=4 KiB payloads in CHIRP/bstore
+	// Keep compressed envelopes <=15 KiB strictly inline inside Lightweb's 16 KiB boxrec.MaxContent
+	// ceiling so delivery stays single-hop O(1) push with zero HTTP announce-then-pull (Paper 002, DEV-07).
+	bboxChirpOffloadBytes = 15 << 10
 )
 
 // ErrBboxTreeAwaitingBlock indicates the node's bbox carrier funding tree was broadcast 0-conf
@@ -162,7 +164,8 @@ func (b *Broker) peerBboxHosts(ctx context.Context, peerPub string, fallbackHost
 }
 
 type bboxChirpEnvelope struct {
-	EnvelopeChirpURL string `json:"envelopeChirpUrl"`
+	EnvelopeChirpURL string   `json:"envelopeChirpUrl"`
+	Providers        []string `json:"providers,omitempty"` // explicit BRC-178 bstore provider bases (DEV-07)
 }
 
 type bboxInnerPayload struct {
@@ -282,7 +285,7 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	return nil
 }
 
-func (b *Broker) maybeOffloadBboxPayloadToChirp(ctx context.Context, hosts []string, innerRaw, fallback []byte) []byte {
+func (b *Broker) maybeOffloadBboxPayloadToChirp(ctx context.Context, _ []string, innerRaw, fallback []byte) []byte {
 	if b.mem == nil || b.mem.Objects() == nil {
 		return fallback
 	}
@@ -291,12 +294,20 @@ func (b *Broker) maybeOffloadBboxPayloadToChirp(ctx context.Context, hosts []str
 		return fallback
 	}
 	b.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
-	if b.PublicURL() == "" && b.disc != nil {
-		if uErr := b.disc.UploadChirpObjects(ctx, hosts, b.mem.Objects(), hashes); uErr != nil {
-			log.Printf("market: stage bbox chirp closure on hub: %v", uErr)
+	var providers []string
+	if b.disc != nil {
+		if cfgProviders := b.disc.ConfiguredBstoreProviders(); len(cfgProviders) > 0 {
+			if uErr := b.disc.UploadChirpObjects(ctx, cfgProviders, b.mem.Objects(), hashes); uErr != nil {
+				log.Printf("market: stage bbox chirp closure on bstore provider: %v", uErr)
+			} else {
+				providers = cfgProviders
+			}
 		}
 	}
-	wrapped, mErr := json.Marshal(bboxChirpEnvelope{EnvelopeChirpURL: chirpURL})
+	wrapped, mErr := json.Marshal(bboxChirpEnvelope{
+		EnvelopeChirpURL: chirpURL,
+		Providers:        providers,
+	})
 	if mErr != nil {
 		return fallback
 	}
@@ -472,6 +483,7 @@ func (b *Broker) DeliverPurchaseAsync(ctx context.Context, chosen bstack.OfferAd
 				b.mu.Lock()
 				b.registerBboxExpectationLocked(pReq.OfferID, chosen.Pub, dealID, time.Now().Unix())
 				b.mu.Unlock()
+				b.WakeLookup()
 				return pResp, nil
 			}
 			return pResp, nil
@@ -515,6 +527,7 @@ func (b *Broker) deliverPurchaseViaBbox(ctx context.Context, chosen bstack.Offer
 	})
 	if bboxErr == nil {
 		b.WakeBbox()
+		b.WakeLookup()
 		return nil, nil
 	}
 	if directErr != nil {

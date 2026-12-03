@@ -3,6 +3,7 @@ package chain
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -126,6 +127,8 @@ func NormalizeSpecOrigin(spec string) (string, error) {
 		rawURL = strings.TrimPrefix(s, "native:")
 	case strings.HasPrefix(s, "anchor:"):
 		rawURL = strings.TrimPrefix(s, "anchor:")
+	case strings.HasPrefix(s, "lane:"):
+		rawURL = strings.TrimPrefix(s, "lane:")
 	case strings.HasPrefix(s, "tcp:"):
 		addr := strings.TrimPrefix(s, "tcp:")
 		if addr == "" {
@@ -146,7 +149,10 @@ func NormalizeSpecOrigin(spec string) (string, error) {
 		port = ""
 	}
 	if port != "" {
-		return scheme + "://" + host + ":" + port, nil
+		return scheme + "://" + net.JoinHostPort(host, port), nil
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]", nil
 	}
 	return scheme + "://" + host, nil
 }
@@ -238,7 +244,7 @@ func ValidateHeaderIndependence(network, headerSpec, chainSpec, settleSpec strin
 	}
 
 	// Live network (main / testnet): require distinct-origin PoW sources, zero Native sources.
-	headerOrigins, err := collectLiveHeaderOrigins(netNorm, headerSpec, parts)
+	headerOrigins, hasLoopbackLane, err := collectLiveHeaderOrigins(netNorm, headerSpec, parts)
 	if err != nil {
 		return err
 	}
@@ -246,8 +252,13 @@ func ValidateHeaderIndependence(network, headerSpec, chainSpec, settleSpec strin
 		return nil
 	}
 	if len(headerOrigins) < 2 {
-		return fmt.Errorf("%w: live network %q requires >=2 independent distinct-origin PoW header witnesses (got %d from %q)",
-			ErrCircularHeaderAnchor, netNorm, len(headerOrigins), headerSpec)
+		// 1BSV Paper 008 §4: a single co-located loopback BRC-135 overlay-bridge header lane
+		// (`lane:http://127.0.0.1:9178`) is sovereign once locally verified against the network PoW floor.
+		// Remote single-origin anchors/lanes MUST still fail closed with >=2 distinct witnesses.
+		if len(headerOrigins) != 1 || !hasLoopbackLane {
+			return fmt.Errorf("%w: live network %q requires >=2 independent distinct-origin PoW header witnesses (got %d from %q)",
+				ErrCircularHeaderAnchor, netNorm, len(headerOrigins), headerSpec)
+		}
 	}
 	// Verify every proof/settler origin has at least one strictly disjoint header witness on live networks.
 	if err := checkDisjointWitnesses(headerOrigins, headerSpec, "chainSpec", chainSpec); err != nil {
@@ -256,9 +267,22 @@ func ValidateHeaderIndependence(network, headerSpec, chainSpec, settleSpec strin
 	return checkDisjointWitnesses(headerOrigins, headerSpec, "settleSpec", settleSpec)
 }
 
+func isLoopbackOrigin(origin string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	host := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func validateRegtestHeaderSpecs(netNorm string, parts []string) error {
 	for _, p := range parts {
-		if strings.HasPrefix(p, "anchor:") {
+		if strings.HasPrefix(p, "anchor:") || strings.HasPrefix(p, "lane:") {
 			if _, err := NormalizeSpecOrigin(p); err != nil {
 				return fmt.Errorf("chain: header source %q: %w", p, err)
 			}
@@ -271,37 +295,48 @@ func validateRegtestHeaderSpecs(netNorm string, parts []string) error {
 	return nil
 }
 
-func collectLiveHeaderOrigins(netNorm, headerSpec string, parts []string) (map[string]bool, error) {
+func collectLiveHeaderOrigins(netNorm, headerSpec string, parts []string) (map[string]bool, bool, error) {
 	headerOrigins := make(map[string]bool, len(parts))
+	hasLoopbackLane := false
 	for _, p := range parts {
-		origin, err := resolveLiveHeaderOrigin(netNorm, p)
+		origin, isLoopLane, err := resolveLiveHeaderOrigin(netNorm, p)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if headerOrigins[origin] {
-			return nil, fmt.Errorf("%w: duplicate header witness origin %q in %q", ErrCircularHeaderAnchor, origin, headerSpec)
+			return nil, false, fmt.Errorf("%w: duplicate header witness origin %q in %q", ErrCircularHeaderAnchor, origin, headerSpec)
 		}
 		headerOrigins[origin] = true
+		if isLoopLane {
+			hasLoopbackLane = true
+		}
 	}
-	return headerOrigins, nil
+	return headerOrigins, hasLoopbackLane, nil
 }
 
-func resolveLiveHeaderOrigin(netNorm, spec string) (string, error) {
+func resolveLiveHeaderOrigin(netNorm, spec string) (string, bool, error) {
+	if strings.HasPrefix(spec, "lane:") {
+		origin, err := NormalizeSpecOrigin(spec)
+		if err != nil {
+			return "", false, fmt.Errorf("chain: header source %q: %w", spec, err)
+		}
+		return origin, isLoopbackOrigin(origin), nil
+	}
 	if strings.HasPrefix(spec, "anchor:") {
 		origin, err := NormalizeSpecOrigin(spec)
 		if err != nil {
-			return "", fmt.Errorf("chain: header source %q: %w", spec, err)
+			return "", false, fmt.Errorf("chain: header source %q: %w", spec, err)
 		}
-		return origin, nil
+		return origin, false, nil
 	}
 	hc, origin, err := ParseHeaderClient(netNorm, spec, nil)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if hc.Kind == headers.Native {
-		return "", fmt.Errorf("%w: Native header source %q forbidden on %s", ErrCircularHeaderAnchor, spec, netNorm)
+		return "", false, fmt.Errorf("%w: Native header source %q forbidden on %s", ErrCircularHeaderAnchor, spec, netNorm)
 	}
-	return origin, nil
+	return origin, false, nil
 }
 
 func checkDisjointWitnesses(headerOrigins map[string]bool, headerSpec, label, spec string) error {

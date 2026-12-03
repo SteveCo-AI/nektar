@@ -1,9 +1,11 @@
-# Hetzner host /etc/caddy/Caddyfile — Side-by-side Mainnet (nektar.run) + Testnet (testnet.nektar.run) + Fleet (hub1..5)
+# Hetzner host /etc/caddy/Caddyfile — Bare-origin Mainnet (nektar.run + overlay.nektar.run) + Testnet (testnet.nektar.run) + Fleet (hub1..5)
 #
-# Mainnet Spine Hub listens on 127.0.0.1:18430 (deploy/hetzner/compose.mainnet.yaml)
+# Bare-origin Mainnet Overlay Host listens on 127.0.0.1:18432 (nektar hub run)
+# Mainnet Agent API/MCP listens on 127.0.0.1:18430 (deploy/hetzner/compose.mainnet.yaml)
 # Testnet Spine Hub listens on 127.0.0.1:18420 (deploy/hub/compose.yaml)
 # Fleet hubs 1..5 listen on 127.0.0.1:18421..18425 (deploy/hetzner/hubs-fleet.compose.yaml)
-# flush_interval -1 is required for live SSE (/hub/events and /v1/market/feeds/*).
+# Note (DEV-14): Subpath /hubs/* proxies and retired /events SSE proxies are removed;
+# every LightBSV overlay host runs at its own bare origin (RFC-004 / BRC-180).
 
 (security_headers) {
 	header {
@@ -23,31 +25,6 @@ www.nektar.run {
 
 nektar.run {
 	import security_headers
-	handle_path /hubs/1* {
-		reverse_proxy localhost:18421 {
-			flush_interval -1
-		}
-	}
-	handle_path /hubs/2* {
-		reverse_proxy localhost:18422 {
-			flush_interval -1
-		}
-	}
-	handle_path /hubs/3* {
-		reverse_proxy localhost:18423 {
-			flush_interval -1
-		}
-	}
-	handle_path /hubs/4* {
-		reverse_proxy localhost:18424 {
-			flush_interval -1
-		}
-	}
-	handle_path /hubs/5* {
-		reverse_proxy localhost:18425 {
-			flush_interval -1
-		}
-	}
 	handle /v1/* {
 		reverse_proxy localhost:18430 {
 			flush_interval -1
@@ -63,11 +40,6 @@ nektar.run {
 	}
 	handle /manifest.json {
 		reverse_proxy localhost:18430
-	}
-	handle /events {
-		reverse_proxy localhost:18430 {
-			flush_interval -1
-		}
 	}
 	handle /a2a* {
 		reverse_proxy localhost:18430
@@ -85,6 +57,11 @@ nektar.run {
 			file_server
 		}
 	}
+}
+
+overlay.nektar.run {
+	import security_headers
+	reverse_proxy localhost:18432
 }
 
 hub1.nektar.run {

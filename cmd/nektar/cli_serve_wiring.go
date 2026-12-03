@@ -16,6 +16,7 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
+	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
@@ -373,20 +374,34 @@ func startAnchorProofRefresher(ctx context.Context, mem *memory.Service) func() 
 	rCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		ticker := time.NewTicker(45 * time.Second)
-		defer ticker.Stop()
+		// DEV-10 (Paper 008 §3): wake immediately on pushed block/tx-mined/admit events;
+		// keep a wide 5-minute safety floor (RefreshAnchorProofs is a zero-network no-op when 0 anchors are unsettled).
+		var evCh <-chan eventbus.Event
+		if bus := mem.EventBus(); bus != nil {
+			if sub := bus.Subscribe([]string{"chain:block", "chain:tx_mined", "hub:admit"}, 16); sub != nil {
+				evCh = sub.Events()
+				defer sub.Close()
+			}
+		}
+		floor := time.NewTicker(5 * time.Minute)
+		defer floor.Stop()
+		refresh := func() {
+			if n, rErr := mem.RefreshAnchorProofs(rCtx); rErr != nil && rCtx.Err() == nil {
+				log.Printf("serve: RefreshAnchorProofs warning: %v", rErr)
+			} else if n > 0 {
+				if bus := mem.EventBus(); bus != nil {
+					bus.Publish("anchor:settled", "anchor_settled", n)
+				}
+			}
+		}
 		for {
 			select {
 			case <-rCtx.Done():
 				return
-			case <-ticker.C:
-				if n, rErr := mem.RefreshAnchorProofs(rCtx); rErr != nil && rCtx.Err() == nil {
-					log.Printf("serve: RefreshAnchorProofs warning: %v", rErr)
-				} else if n > 0 {
-					if bus := mem.EventBus(); bus != nil {
-						bus.Publish("anchor:settled", "anchor_settled", n)
-					}
-				}
+			case <-evCh:
+				refresh()
+			case <-floor.C:
+				refresh()
 			}
 		}
 	})
@@ -407,13 +422,22 @@ func startPeriodicReconciliationFloor(
 	rCtx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		ticker := time.NewTicker(2 * time.Minute)
-		defer ticker.Stop()
+		var evCh <-chan eventbus.Event
+		if bus := rt.mem.EventBus(); bus != nil {
+			if sub := bus.Subscribe([]string{"chain:block", "chain:tx_mined", "anchor:settled"}, 16); sub != nil {
+				evCh = sub.Events()
+				defer sub.Close()
+			}
+		}
+		floor := time.NewTicker(5 * time.Minute)
+		defer floor.Stop()
 		for {
 			select {
 			case <-rCtx.Done():
 				return
-			case <-ticker.C:
+			case <-evCh:
+				runReconciliationFloorTick(rCtx, rt, isTxSettled)
+			case <-floor.C:
 				runReconciliationFloorTick(rCtx, rt, isTxSettled)
 			}
 		}

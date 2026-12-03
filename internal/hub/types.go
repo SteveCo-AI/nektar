@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -52,9 +53,10 @@ type Config struct {
 	EnableBstore    bool
 	EnableBdns      bool
 	EnableBweb      bool
-	EnableFabric    bool
-	FabricUDPListen string
-	LanRelayConfig  *fabric.LanRelayConfig
+	EnableFabric     bool
+	FabricUDPListen  string
+	FabricAllowCIDRs []netip.Prefix
+	LanRelayConfig   *fabric.LanRelayConfig
 	EventBus        *eventbus.Bus
 	HandleResolver  http.HandlerFunc
 	Getenv          func(string) string

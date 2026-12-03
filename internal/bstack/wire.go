@@ -18,12 +18,24 @@ import (
 )
 
 const (
-	MaxPayload    = 16384
-	MaxDomains    = 3
-	MaxLifetime   = 7 * 24 * time.Hour
-	LookupService = "ls_nektar"
-	Originator    = "nektar"
+	MaxPayload = 16384
+	// SingleDatagramPayloadTarget (Paper 013 §2.2, DEV-15) is the recommended CBOR payload ceiling
+	// so the complete PushDrop carrier + AtomicBEEF fits in a single 1308 B WireGuard UDP datagram
+	// without IP fragmentation or multi-frame reassembly overhead.
+	SingleDatagramPayloadTarget = 1024
+	// SingleDatagramBEEFCeiling is the 1BSV Paper 013 §2.2 single-datagram WireGuard MTU ceiling (1308 bytes).
+	SingleDatagramBEEFCeiling = 1308
+	MaxDomains                = 3
+	MaxLifetime               = 7 * 24 * time.Hour
+	LookupService             = "ls_nektar"
+	Originator                = "nektar"
 )
+
+// ExceedsSingleDatagramBudget reports whether an encoded market carrier exceeds the Paper 013
+// 1308 B WireGuard single-datagram budget (advisory telemetry for keeping public ads compact).
+func ExceedsSingleDatagramBudget(beefLen int) bool {
+	return beefLen > SingleDatagramBEEFCeiling
+}
 
 var (
 	MarketMagic = MagicMarket
@@ -48,6 +60,9 @@ const (
 	KindOffer       ArtifactKind = "offer"
 	KindAttestation ArtifactKind = "attestation"
 	KindRetirement  ArtifactKind = "retirement"
+	// KindFeedUpdate (odd non-critical RFC 6709 kind 9) carries an encrypted Grade S live feed frame
+	// broadcast ONCE onto tm_nektar_<net>_feed_<alpha16> (1BSV Paper 006 §6, DEV-08).
+	KindFeedUpdate ArtifactKind = "feed_update"
 )
 
 // ErrUnknownCriticalKind is returned when an nkt1 payload carries an unknown EVEN kind >= 6 (RFC 6709 / RFC-003).
@@ -61,9 +76,17 @@ type MarketPayload struct {
 	Extra   []cbor.Pair  `json:"extra,omitempty"`   // preserved non-critical odd extension keys
 }
 
-// IsUnknownExtensionKind reports whether p carries a forward-compatible non-critical odd extension kind (>= 5).
+// IsUnknownExtensionKind reports whether p carries an unrecognized forward-compatible non-critical odd extension kind.
 func (p MarketPayload) IsUnknownExtensionKind() bool {
-	return (p.KindNum >= 5 && p.KindNum%2 == 1) || strings.HasPrefix(string(p.Kind), "ext:")
+	if strings.HasPrefix(string(p.Kind), "ext:") {
+		return true
+	}
+	switch p.Kind {
+	case KindWant, KindOffer, KindAttestation, KindRetirement, KindFeedUpdate:
+		return false
+	default:
+		return p.KindNum >= 5 && p.KindNum%2 == 1
+	}
 }
 
 // SignedWant advertises a buyer's knowledge request on the market lanes.
@@ -193,7 +216,7 @@ type SignedAttestation struct {
 	Extra       []cbor.Pair   `json:"-"` // preserved non-critical odd envelope extension keys
 }
 
-// AttestationAd wraps a signed canonical CBOR `nektarrep1.*` token for overlay gossip & ls_nektar lookup.
+// AttestationAd wraps a signed canonical CBOR `nektarrep1.*` token for overlay broadcast & ls_nektar lookup.
 type AttestationAd struct {
 	AttestHash      string      `json:"attestHash"`
 	Role            string      `json:"role"` // buyer_rates_seller | seller_rates_buyer
@@ -247,6 +270,9 @@ func EncodePayload(p MarketPayload) ([]byte, error) {
 	case KindRetirement:
 		kindNum = 8
 		magic = MagicRetirement
+	case KindFeedUpdate:
+		kindNum = KindNumFeedUpdate
+		magic = MagicMarket
 	default:
 		if p.KindNum >= 5 && p.KindNum <= 255 {
 			kindNum = p.KindNum
@@ -353,6 +379,11 @@ func DecodePayload(b []byte) (MarketPayload, error) {
 			return MarketPayload{}, record.ErrMagic
 		}
 		kind = KindRetirement
+	case KindNumFeedUpdate:
+		if string(matchedMagic) != string(MagicMarket) {
+			return MarketPayload{}, record.ErrMagic
+		}
+		kind = KindFeedUpdate
 	default:
 		if kindNum%2 == 0 {
 			return MarketPayload{}, fmt.Errorf("%w: %d", ErrUnknownCriticalKind, kindNum)
@@ -401,6 +432,22 @@ func OntologyTopic(net, ontologyID string) string {
 	return fmt.Sprintf("tm_nektar_%s_ont_%s", NetTopicToken(net), alpha16)
 }
 
+// FeedTopic returns the BRC-87/BRC-148/149 encrypted broadcast topic `tm_nektar_<net>_feed_<alpha16>`
+// for a seller's live Grade S shard feed (1BSV Paper 006 §6, DEV-08: O(1) emit-once broadcast instead of O(N) SSE).
+func FeedTopic(net, sellerPubHex, shard string) string {
+	seller := strings.ToLower(strings.TrimSpace(sellerPubHex))
+	sh := strings.TrimSpace(shard)
+	if seller == "" || sh == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("nektar:feed:v1:" + seller + ":" + sh))
+	alpha16, ok := encodeHexToAlpha16(hex.EncodeToString(sum[:8]))
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("tm_nektar_%s_feed_%s", NetTopicToken(net), alpha16)
+}
+
 // TopicsForMarketAd returns deduplicated dynamic semantic & ontology topics for a market artifact.
 func TopicsForMarketAd(net string, domains []string, ontologyID string) []string {
 	seen := make(map[string]bool, len(domains)+1)
@@ -420,7 +467,7 @@ func TopicsForMarketAd(net string, domains []string, ontologyID string) []string
 }
 
 // IsValidDynamicMarketTopic validates whether topic is a BRC-87 compliant `tm_nektar_<net>_dom_<slug>`,
-// `tm_nektar_<net>_ont_<alpha16>`, or `tm_nektar_<name>_<10letters>` hall topic.
+// `tm_nektar_<net>_ont_<alpha16>`, `tm_nektar_<net>_feed_<alpha16>`, or `tm_nektar_<name>_<10letters>` hall topic.
 func IsValidDynamicMarketTopic(net, topic string) bool {
 	if CheckBRC87Topic(topic) != nil {
 		return false
@@ -430,17 +477,21 @@ func IsValidDynamicMarketTopic(net, topic string) bool {
 	if slug, ok := strings.CutPrefix(topic, domPfx); ok {
 		return len(slug) >= 1 && len(slug) <= MaxDomainSlug
 	}
-	ontPfx := "tm_nektar_" + tok + "_ont_"
-	if alpha16, ok := strings.CutPrefix(topic, ontPfx); ok {
-		if len(alpha16) != OntologyAlpha16 {
-			return false
-		}
-		for i := 0; i < len(alpha16); i++ {
-			if !isAlpha16Byte(alpha16[i]) {
+	for _, alphaPfx := range []string{
+		"tm_nektar_" + tok + "_ont_",
+		"tm_nektar_" + tok + "_feed_",
+	} {
+		if alpha16, ok := strings.CutPrefix(topic, alphaPfx); ok {
+			if len(alpha16) != OntologyAlpha16 {
 				return false
 			}
+			for i := 0; i < len(alpha16); i++ {
+				if !isAlpha16Byte(alpha16[i]) {
+					return false
+				}
+			}
+			return true
 		}
-		return true
 	}
 	if hall, ok := strings.CutPrefix(topic, TopicPrefix); ok {
 		return CheckMarketHall(hall) == nil

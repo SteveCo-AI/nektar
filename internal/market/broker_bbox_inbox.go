@@ -472,8 +472,10 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 
 	// Transparently unwrap CHIRP-offloaded oversized bbox payloads (authenticated via BRC-169 + BRC-78!).
 	var envWrap bboxChirpEnvelope
-	if len(plainRaw) < 512 && json.Unmarshal(plainRaw, &envWrap) == nil && envWrap.EnvelopeChirpURL != "" && b.disc != nil {
+	if len(plainRaw) < 1024 && json.Unmarshal(plainRaw, &envWrap) == nil && envWrap.EnvelopeChirpURL != "" && b.disc != nil {
 		var candidates []string
+		candidates = append(candidates, envWrap.Providers...)
+		candidates = append(candidates, b.disc.ConfiguredBstoreProviders()...)
 		if hubURL != "" {
 			candidates = append(candidates, hubURL)
 		}

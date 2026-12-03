@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -79,17 +80,23 @@ func cmdHub(args []string) error {
 }
 
 type hubRunOpts struct {
-	addr          string
-	netName       string
-	dataDir       string
-	gaspPeers     []string
-	lanes         []string
-	halls         []string
-	fabricUDP     string
-	fabricPublish string
-	transportMode hub.TransportMode
-	sigVerifier   string
-	getenv        func(string) string
+	addr                 string
+	netName              string
+	dataDir              string
+	gaspPeers            []string
+	lanes                []string
+	halls                []string
+	fabricUDP            string
+	fabricAllowCIDRs     string
+	fabricUpstreams      []string
+	fabricDistributeAddr string
+	fabricAdvertiseAddr  string
+	fabricPublish        string
+	fabricPublishIngress []string
+	fabricPublishSource  string
+	transportMode        hub.TransportMode
+	sigVerifier          string
+	getenv               func(string) string
 }
 
 // loadOverlayEnvGetter implements LightBSV overlay-engine's OVERLAY_ENV_FILE layering:
@@ -178,8 +185,18 @@ func parseHubRunOptsWithEnv(args []string, getenv func(string) string) hubRunOpt
 	gaspPeersFlag := fs.String("gasp-peers", getenv("OVERLAY_GASP_PEERS"), "Comma-separated sibling bare origins for GASP + Replayer catch-up")
 	lanesFlag := fs.String("lanes", getenv("NEKTAR_LANES"), "Optional comma-separated market shard letters (a..p; default all a..p)")
 	hallsFlag := fs.String("halls", getenv("NEKTAR_HALLS"), "Optional comma-separated <name>_<10letters> market halls")
-	fabricUDPFlag := fs.String("brc223-udp", getenv("NEKTAR_HUB_BRC223_UDP"), "UDP listen address for BRC-223 topic interest datagrams")
+	fabricUDPDefault := getenv("NEKTAR_HUB_BRC223_UDP")
+	if strings.TrimSpace(fabricUDPDefault) == "" {
+		fabricUDPDefault = "127.0.0.1:0"
+	}
+	fabricUDPFlag := fs.String("brc223-udp", fabricUDPDefault, "UDP listen address for BRC-223 topic interest datagrams (set 'off' to disable)")
+	fabricAllowFlag := fs.String("brc223-allow", getenv("NEKTAR_FABRIC_ALLOW_CIDRS"), "Comma-separated CIDR prefixes allowed on BRC-223 UDP (default loopback 127.0.0.0/8,::1/128)")
+	fabricUpstreamsFlag := fs.String("brc223-upstreams", getenv("NEKTAR_FABRIC_UPSTREAMS"), "Comma-separated upstream BRC-223 AddrPorts required for --transport lan-relay")
+	fabricDistFlag := fs.String("brc223-distribute", getenv("NEKTAR_FABRIC_DISTRIBUTE_ADDR"), "Optional TCP listen address for LAN relay distributor")
+	fabricAdvFlag := fs.String("brc223-advertise", getenv("NEKTAR_FABRIC_ADVERTISE_ADDR"), "Optional advertise IP for LAN relay downstream delivery")
 	fabricPubFlag := fs.String("brc223-publish", getenv("NEKTAR_HUB_BRC223_PUBLISH"), "TCP listen address for LAN relay BRC-223 record publish")
+	fabricPubIngressFlag := fs.String("brc223-publish-ingress", getenv("NEKTAR_FABRIC_PUBLISH_INGRESS"), "Comma-separated upstream edge ingress TCP addresses for LAN relay publish")
+	fabricPubSourceFlag := fs.String("brc223-publish-source", getenv("NEKTAR_FABRIC_PUBLISH_SOURCE"), "Consumer inner tunnel IP excluded from LAN relay self-echo")
 	transportFlag := fs.String("transport", getenv("NEKTAR_HUB_TRANSPORT"), "External propagation mode (plane|lan-relay|unicast; default plane)")
 	_ = fs.Parse(args)
 
@@ -197,30 +214,85 @@ func parseHubRunOptsWithEnv(args []string, getenv func(string) string) hubRunOpt
 		sigVerifier = "decred"
 	}
 
+	fabUDP := strings.TrimSpace(*fabricUDPFlag)
+	switch strings.ToLower(fabUDP) {
+	case "off", "none", "disabled", "false", "0":
+		fabUDP = ""
+	}
 	return hubRunOpts{
-		addr:          *addr,
-		netName:       normalizeOverlayNetwork(*netName),
-		dataDir:       *dataDir,
-		gaspPeers:     splitCSV(*gaspPeersFlag),
-		lanes:         splitCSV(*lanesFlag),
-		halls:         splitCSV(*hallsFlag),
-		fabricUDP:     strings.TrimSpace(*fabricUDPFlag),
-		fabricPublish: strings.TrimSpace(*fabricPubFlag),
-		transportMode: tMode,
-		sigVerifier:   sigVerifier,
-		getenv:        getenv,
+		addr:                 *addr,
+		netName:              normalizeOverlayNetwork(*netName),
+		dataDir:              *dataDir,
+		gaspPeers:            splitCSV(*gaspPeersFlag),
+		lanes:                splitCSV(*lanesFlag),
+		halls:                splitCSV(*hallsFlag),
+		fabricUDP:            fabUDP,
+		fabricAllowCIDRs:     strings.TrimSpace(*fabricAllowFlag),
+		fabricUpstreams:      splitCSV(*fabricUpstreamsFlag),
+		fabricDistributeAddr: strings.TrimSpace(*fabricDistFlag),
+		fabricAdvertiseAddr:  strings.TrimSpace(*fabricAdvFlag),
+		fabricPublish:        strings.TrimSpace(*fabricPubFlag),
+		fabricPublishIngress: splitCSV(*fabricPubIngressFlag),
+		fabricPublishSource:  strings.TrimSpace(*fabricPubSourceFlag),
+		transportMode:        tMode,
+		sigVerifier:          sigVerifier,
+		getenv:               getenv,
 	}
 }
 
-func attachStandaloneHubTracker(hCfg *hub.Config, netName string) error {
+func buildLanRelayConfigFromOpts(opts hubRunOpts, allowCIDRs []netip.Prefix) (*fabric.LanRelayConfig, error) {
+	if opts.transportMode != hub.TransportLanRelay {
+		return nil, nil
+	}
+	upstreams := make([]netip.AddrPort, 0, len(opts.fabricUpstreams))
+	for _, raw := range opts.fabricUpstreams {
+		ap, err := netip.ParseAddrPort(strings.TrimSpace(raw))
+		if err != nil {
+			return nil, fmt.Errorf("hub: invalid --brc223-upstreams address %q: %w", raw, err)
+		}
+		upstreams = append(upstreams, ap)
+	}
+	if len(upstreams) == 0 {
+		return nil, errors.New("hub: --transport lan-relay requires --brc223-upstreams (or NEKTAR_FABRIC_UPSTREAMS)")
+	}
+	cfg := &fabric.LanRelayConfig{
+		DownUDPListen:  opts.fabricUDP,
+		Upstreams:      upstreams,
+		AllowPrefixes:  allowCIDRs,
+		DistributeAddr: opts.fabricDistributeAddr,
+		PublishListen:  opts.fabricPublish,
+		PublishIngress: opts.fabricPublishIngress,
+		WithdrawOnExit: true,
+	}
+	if opts.fabricAdvertiseAddr != "" {
+		adv, err := netip.ParseAddr(opts.fabricAdvertiseAddr)
+		if err != nil {
+			return nil, fmt.Errorf("hub: invalid --brc223-advertise IP %q: %w", opts.fabricAdvertiseAddr, err)
+		}
+		cfg.AdvertiseAddr = adv
+	}
+	if opts.fabricPublishSource != "" {
+		src, err := netip.ParseAddr(opts.fabricPublishSource)
+		if err != nil {
+			return nil, fmt.Errorf("hub: invalid --brc223-publish-source IP %q: %w", opts.fabricPublishSource, err)
+		}
+		cfg.PublishSource = src
+	}
+	return cfg, nil
+}
+
+func attachStandaloneHubTracker(hCfg *hub.Config, netName string, getenv func(string) string) error {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	if netName != "main" && netName != "testnet" {
 		return nil
 	}
-	headerSpec := strings.TrimSpace(os.Getenv("NEKTAR_HEADERS_SOURCE"))
+	headerSpec := strings.TrimSpace(getenv("NEKTAR_HEADERS_SOURCE"))
 	if headerSpec == "" {
 		headerSpec = chain.DefaultHeaderSources(netName)
 	}
-	chainSpec := strings.TrimSpace(os.Getenv("NEKTAR_CHAIN_SPEC"))
+	chainSpec := strings.TrimSpace(getenv("NEKTAR_CHAIN_SPEC"))
 	if chainSpec == "" {
 		if netName == "main" {
 			chainSpec = "woc:main"
@@ -228,12 +300,13 @@ func attachStandaloneHubTracker(hCfg *hub.Config, netName string) error {
 			chainSpec = "woc:test"
 		}
 	}
-	settleSpec := strings.TrimSpace(os.Getenv("NEKTAR_SETTLE_SPEC"))
+	settleSpec := strings.TrimSpace(getenv("NEKTAR_SETTLE_SPEC"))
 	wt, wErr := chain.NewWitnessedTrackerFromSpec(netName, headerSpec, chainSpec, settleSpec, core.SafeHTTPClientForNetwork(netName, 15*time.Second))
 	if wErr != nil {
 		return fmt.Errorf("hub: live network %q requires independent witnessed ChainTracker: %w", netName, wErr)
 	}
 	hCfg.ChainTracker = wt
+	hCfg.HeaderHandler = chain.NewHeaderStoreHandler(wt, wt.CurrentHeight)
 	return nil
 }
 
@@ -257,32 +330,41 @@ func cmdHubRun(args []string) error {
 		defer releaseLock()
 	}
 
-	hCfg := hub.Config{
-		Network:         opts.netName,
-		DataDir:         dir,
-		Lanes:           opts.lanes,
-		Halls:           opts.halls,
-		EnableFinger:    true,
-		EnableBbox:      true,
-		EnableBlogs:     true,
-		EnableBorg:      true,
-		EnableBsecret:   true,
-		EnableBstore:    true,
-		EnableBdns:      true,
-		EnableBweb:      true,
-		EnableFabric:    opts.fabricUDP != "",
-		FabricUDPListen: opts.fabricUDP,
-		TransportMode:   opts.transportMode,
-		GASPPeers:       opts.gaspPeers,
-		Getenv:          opts.getenv,
-	}
-	if opts.transportMode == hub.TransportLanRelay && opts.fabricPublish != "" {
-		hCfg.LanRelayConfig = &fabric.LanRelayConfig{
-			DownUDPListen: opts.fabricUDP,
-			PublishListen: opts.fabricPublish,
+	var allowCIDRs []netip.Prefix
+	if opts.fabricAllowCIDRs != "" {
+		parsed, aErr := fabric.ParseAllowPrefixes(opts.fabricAllowCIDRs)
+		if aErr != nil {
+			return fmt.Errorf("hub: invalid --brc223-allow: %w", aErr)
 		}
+		allowCIDRs = parsed
 	}
-	if err := attachStandaloneHubTracker(&hCfg, opts.netName); err != nil {
+	lanCfg, lErr := buildLanRelayConfigFromOpts(opts, allowCIDRs)
+	if lErr != nil {
+		return lErr
+	}
+
+	hCfg := hub.Config{
+		Network:          opts.netName,
+		DataDir:          dir,
+		Lanes:            opts.lanes,
+		Halls:            opts.halls,
+		EnableFinger:     true,
+		EnableBbox:       true,
+		EnableBlogs:      true,
+		EnableBorg:       true,
+		EnableBsecret:    true,
+		EnableBstore:     true,
+		EnableBdns:       true,
+		EnableBweb:       true,
+		EnableFabric:     opts.fabricUDP != "",
+		FabricUDPListen:  opts.fabricUDP,
+		FabricAllowCIDRs: allowCIDRs,
+		LanRelayConfig:   lanCfg,
+		TransportMode:    opts.transportMode,
+		GASPPeers:        opts.gaspPeers,
+		Getenv:           opts.getenv,
+	}
+	if err := attachStandaloneHubTracker(&hCfg, opts.netName, opts.getenv); err != nil {
 		return err
 	}
 	node, err := hub.NewNode(hCfg)

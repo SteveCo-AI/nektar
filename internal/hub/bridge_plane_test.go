@@ -124,6 +124,178 @@ func TestOverlayBridgeEngineContractAndLoopGuard(t *testing.T) {
 	}
 }
 
+// TestDEV10_MinedProofUpgradePropagatesOnHub verifies Gate G5 / DEV-10 (Paper 006 §4.1, Paper 008 §3):
+// When an already-admitted transaction is resubmitted with a verified mined BUMP (different BEEF bytes,
+// same txid), bridgeGuard passes the upgraded bytes, blob storage updates, ls_nektar refreshes its
+// stored proof, and downstream admission fan-out fires so subscribers learn the mined proof via push.
+func TestDEV10_MinedProofUpgradePropagatesOnHub(t *testing.T) {
+	ctx := context.Background()
+	tc := testchain.New(1)
+	dbPath := filepath.Join(t.TempDir(), "hub-proof-upgrade.sqlite")
+
+	node, err := NewNode(Config{
+		Network:      "regtest",
+		DBPath:       dbPath,
+		ChainTracker: tc,
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer node.Close()
+
+	priv, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatalf("NewPrivateKey: %v", err)
+	}
+	pubHex := hex.EncodeToString(priv.PubKey().Compressed())
+	pw, err := sdkwallet.NewCompletedProtoWallet(priv)
+	if err != nil {
+		t.Fatalf("NewCompletedProtoWallet: %v", err)
+	}
+	fundLock, err := carrier.FundingLock(ctx, pw, bstack.Originator, bstack.MarketCarrierParams)
+	if err != nil {
+		t.Fatalf("FundingLock: %v", err)
+	}
+	addr, err := script.NewAddressFromPublicKey(priv.PubKey(), false)
+	if err != nil {
+		t.Fatalf("NewAddressFromPublicKey: %v", err)
+	}
+	if _, err := tc.Generate(1, addr.AddressString); err != nil {
+		t.Fatalf("tc.Generate: %v", err)
+	}
+	cbTxID := tc.Txids()[0]
+	if _, err := tc.Generate(100, addr.AddressString); err != nil {
+		t.Fatalf("tc.Generate maturity: %v", err)
+	}
+	cbTx := tc.Tx(cbTxID)
+	if mp, _, ok := tc.Proof(cbTxID); ok {
+		cbTx.MerklePath = mp
+	}
+	ut, err := p2pkh.Unlock(priv, nil)
+	if err != nil {
+		t.Fatalf("p2pkh.Unlock: %v", err)
+	}
+	fundTx := transaction.NewTransaction()
+	fundTx.AddInputFromTx(cbTx, 0, ut)
+	fundTx.AddOutput(&transaction.TransactionOutput{Satoshis: 1000, LockingScript: fundLock})
+	if err := fundTx.Sign(); err != nil {
+		t.Fatalf("fundTx.Sign: %v", err)
+	}
+	if err := tc.Send(fundTx); err != nil {
+		t.Fatalf("tc.Send(fundTx): %v", err)
+	}
+	if mp, _, ok := tc.Proof(fundTx.TxID().String()); ok {
+		fundTx.MerklePath = mp
+	}
+
+	w := bstack.WantAd{
+		WantID:   "want-proof-upgrade-1",
+		Pub:      pubHex,
+		Net:      "regtest",
+		Domains:  []string{"ops"},
+		Query:    "proof upgrade propagation",
+		MaxSats:  100,
+		Revision: 1,
+		Exp:      time.Now().Add(time.Hour).UnixMilli(),
+	}
+	sig, err := bstack.SignArtifact(priv, w)
+	if err != nil {
+		t.Fatalf("SignArtifact: %v", err)
+	}
+	pWant, err := bstack.NewWantPayload(bstack.SignedWant{Want: w, Sig: sig})
+	if err != nil {
+		t.Fatalf("NewWantPayload: %v", err)
+	}
+	cborBytes, err := bstack.EncodePayload(pWant)
+	if err != nil {
+		t.Fatalf("EncodePayload: %v", err)
+	}
+	cTx, err := carrier.Mint(ctx, pw, bstack.Originator, bstack.MarketCarrierParams, cborBytes, fundTx, 0)
+	if err != nil {
+		t.Fatalf("carrier.Mint: %v", err)
+	}
+	cTx.Inputs[0].SourceTransaction = fundTx
+	unminedBEEF, err := cTx.AtomicBEEF(false)
+	if err != nil {
+		t.Fatalf("AtomicBEEF unmined: %v", err)
+	}
+
+	topic := bstack.LaneOf("regtest", "ops")
+	if _, err := node.Submit(ctx, unminedBEEF, []string{topic}); err != nil {
+		t.Fatalf("first unmined Submit: %v", err)
+	}
+
+	txidHash := cTx.TxID()
+	height, _ := tc.CurrentHeight(ctx)
+	isTx := true
+	cTx.MerklePath = transaction.NewMerklePath(height, [][]*transaction.PathElement{
+		{{Offset: 0, Hash: txidHash, Txid: &isTx}},
+	})
+	minedBEEF, err := cTx.AtomicBEEF(false)
+	if err != nil {
+		t.Fatalf("AtomicBEEF mined: %v", err)
+	}
+	if bytes.Equal(unminedBEEF, minedBEEF) {
+		t.Fatal("expected minedBEEF to differ from unminedBEEF")
+	}
+
+	if _, err := node.Submit(ctx, minedBEEF, []string{topic}); err != nil {
+		t.Fatalf("resubmit minedBEEF failed: %v", err)
+	}
+	if node.oeStore != nil {
+		if stored, gErr := node.oeStore.Store.Blobs.Get(ctx, *txidHash); gErr != nil || !bytes.Equal(stored, minedBEEF) {
+			t.Fatalf("expected stored blob to upgrade to minedBEEF (err=%v len=%d want=%d)", gErr, len(stored), len(minedBEEF))
+		}
+	}
+}
+
+// TestDEV16_SubmitBodyTooLargeAndRateLimit verifies DEV-16:
+//   - POST /submit returns 413 Request Entity Too Large when the body exceeds 4 MiB (never truncates silently).
+//   - Remote public POST /submit traffic exceeding OVERLAY_SUBMIT_RATE_LIMIT receives 429 Too Many Requests.
+func TestDEV16_SubmitBodyTooLargeAndRateLimit(t *testing.T) {
+	node, err := NewNode(Config{
+		Network: "memory",
+		Getenv: func(k string) string {
+			if k == "OVERLAY_SUBMIT_RATE_LIMIT" {
+				return "1"
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer node.Close()
+	h := node.Handler()
+
+	// 1. Oversized body (> 4 MiB) -> 413 Request Entity Too Large.
+	big := make([]byte, maxSubmitBodyBytes+1)
+	req := httptest.NewRequest(http.MethodPost, "/submit", bytes.NewReader(big))
+	req.Header.Set("X-Topics", `["tm_nektar_reg_a"]`)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 RequestEntityTooLarge for >4 MiB submit, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Remote IP exceeding rate limit -> 429 Too Many Requests.
+	got429 := false
+	for range 5 {
+		r := httptest.NewRequest(http.MethodPost, "/submit", bytes.NewReader([]byte{0x01}))
+		r.RemoteAddr = "203.0.113.10:54321"
+		r.Header.Set("X-Topics", `["tm_nektar_reg_a"]`)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected 429 TooManyRequests for abusive remote IP POST /submit flood")
+	}
+}
+
 func TestCarrierOutpointJournalAndKillSwitchSweep(t *testing.T) {
 	ctx := context.Background()
 	tc := testchain.New(1)

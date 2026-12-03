@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -53,7 +54,11 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 		return st, true, err
 	}
 	if collectRes.NoOffers && len(in.Offers) == 0 && len(collectRes.ActiveHosts) > 1 {
-		if out := fanoutLookupOffersDirect(ctx, acts, collectRes.ActiveHosts, dealID, want.Pub); len(out) > 0 {
+		hrwKey := dealID
+		if ts := topicsForMarketAd(want.Net, want.Domains, want.OntologyID); len(ts) > 0 {
+			hrwKey = ts[0]
+		}
+		if out := fanoutLookupOffersDirect(ctx, acts, collectRes.ActiveHosts, hrwKey, dealID, want.Pub); len(out) > 0 {
 			collectRes.Offers = out
 			collectRes.NoOffers = false
 			collectRes.Error = ""
@@ -111,7 +116,20 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 	return st, true, nil
 }
 
-func fanoutLookupOffersDirect(ctx context.Context, acts *workflowActivities, hosts []string, dealID, buyerPub string) []bstack.OfferAd {
+func fanoutLookupOffersDirect(ctx context.Context, acts *workflowActivities, hosts []string, hrwKey, dealID, buyerPub string) []bstack.OfferAd {
+	// DEV-13: in plane/lan-relay mode, query 1 deterministic HRW primary replica with failover
+	// on transport error or empty result (O(1) on synced plane, resilient across unbridged/catching-up replicas);
+	// keep parallel multi-host fan-out only in unicast mode.
+	if discovery.TransportMode() != "unicast" && len(hosts) > 1 {
+		for _, hostURL := range discovery.OrderHostsRendezvous(hosts, hrwKey) {
+			batch, lErr := acts.LookupOffersSingleHost(ctx, hostURL, dealID, buyerPub)
+			if lErr != nil || len(batch) == 0 {
+				continue
+			}
+			return batch
+		}
+		return nil
+	}
 	var (
 		mu   sync.Mutex
 		seen = make(map[string]bool)
@@ -333,8 +351,14 @@ func (e *Engine) awaitBuyerDirectClaim(ctx context.Context, a buyerDirectAttempt
 	}
 	deadline := time.NewTimer(waitDur)
 	defer deadline.Stop()
-	poll := time.NewTicker(25 * time.Millisecond)
-	defer poll.Stop()
+	// DEV-13: wait purely on EventBus "deal:<id>" wakeups when subscribed (zero 25ms spin ticker);
+	// only allocate a 100ms fallback ticker when EventBus is unavailable.
+	var fallbackCh <-chan time.Time
+	if evCh == nil {
+		fb := time.NewTicker(100 * time.Millisecond)
+		defer fb.Stop()
+		fallbackCh = fb.C
+	}
 	for {
 		if ds, settled := e.checkBuyerDealSettled(a.dealID); settled { //nolint:contextcheck // external non-ctx dependency
 			return ds, nil
@@ -352,7 +376,7 @@ func (e *Engine) awaitBuyerDirectClaim(ctx context.Context, a buyerDirectAttempt
 			a.st.UpdatedAt = expNow
 			return a.st, nil
 		case <-evCh:
-		case <-poll.C:
+		case <-fallbackCh:
 		}
 	}
 }

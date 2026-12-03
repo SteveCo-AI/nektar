@@ -143,7 +143,15 @@ func (b *Broker) electedPlaneTopics() []string {
 			wantDoms = append(wantDoms, d)
 		}
 	}
+	feedTopics := make([]string, 0, len(b.feedSubs))
+	for ft := range b.feedSubs {
+		feedTopics = append(feedTopics, ft)
+	}
 	b.mu.RUnlock()
+
+	for _, ft := range feedTopics {
+		add(ft)
+	}
 
 	normOffice := bstack.NormalizeBboxOffice(office)
 	add("tm_bbox_" + normOffice)
@@ -166,9 +174,6 @@ func (b *Broker) electedPlaneTopics() []string {
 		}
 		if dt := bstack.DomainTopic(netName, d); dt != "" {
 			add(dt)
-		}
-		if lane := bstack.LaneOf(netName, d); lane != "" {
-			add(lane)
 		}
 	}
 	for _, d := range b.activeListingDomains() {
@@ -317,10 +322,33 @@ func (b *Broker) lookupHostLoop(ctx context.Context, hubURL string) {
 		if ctx.Err() != nil {
 			return
 		}
-		ok := b.pollHostOnce(ctx, hubURL)
+		queries := b.buildLiveLookupQueries()
+		var ok bool
+		if len(queries) == 0 {
+			if connected {
+				ok = true
+			} else {
+				ok = b.probeHostReady(ctx, hubURL)
+			}
+		} else {
+			ok = b.pollHostQueries(ctx, hubURL, queries)
+		}
 		markUp(ok)
-		if b.hasPendingBboxActivity() {
+		hasBbox := b.hasPendingBboxActivity()
+		if hasBbox {
 			b.WakeBbox()
+		}
+
+		// DEV-05 (Paper 006 §5, Paper 009 §4.3): "polling becomes silence until there is something to say."
+		// When connected AND either BRC-223 push delivery (fabricSub) is live OR the node has zero active
+		// listings/wants/pending-bbox deals, block strictly on explicit wakeups with ZERO periodic POST /lookup timer!
+		if ok && (b.hasActiveFabricSub() || (len(queries) == 0 && !hasBbox)) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-b.lookupWakeCh:
+			}
+			continue
 		}
 
 		wait := b.nextLookupInterval(ok)
@@ -334,6 +362,27 @@ func (b *Broker) lookupHostLoop(ctx context.Context, hubURL string) {
 		case <-timer.C:
 		}
 	}
+}
+
+func (b *Broker) probeHostReady(ctx context.Context, hubURL string) bool {
+	pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	for _, path := range []string{"/readyz", "/healthz", "/listTopicManagers"} {
+		req, err := http.NewRequestWithContext(pCtx, http.MethodGet, strings.TrimRight(hubURL, "/")+path, nil)
+		if err != nil {
+			continue
+		}
+		resp, doErr := b.httpClient.Do(req)
+		if doErr != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Broker) hasPendingBboxActivity() bool {
@@ -424,37 +473,12 @@ func (b *Broker) markLookupOutpointSeen(hubURL, txid string, vout uint32, _ int6
 	b.seenLookupOutpoints.MarkOnce(fmt.Sprintf("%s|%s.%d", hubURL, txid, vout))
 }
 
-func (b *Broker) getLastPollSeq(hubURL, qKey string) int64 {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	if b.lastPollSeq == nil {
-		return 0
-	}
-	return b.lastPollSeq[hubURL+"|"+qKey]
-}
-
-func (b *Broker) advanceLastPollSeq(hubURL, qKey string, seq int64) {
-	if seq <= 0 {
-		return
-	}
-	key := hubURL + "|" + qKey
-	b.mu.Lock()
-	if b.lastPollSeq == nil {
-		b.lastPollSeq = make(map[string]int64, 32)
-	}
-	if seq > b.lastPollSeq[key] {
-		b.lastPollSeq[key] = seq
-	}
-	b.mu.Unlock()
-}
-
-func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) bool {
-	queries := b.buildLiveLookupQueries()
+func (b *Broker) pollHostQueries(ctx context.Context, hubURL string, queries []bstack.MarketQuery) bool {
 	reached := false
 	now := time.Now().Unix()
 	for _, q := range queries {
-		qKey := string(q.Kind) + "|" + q.Domain
-		q.AfterSeq = b.getLastPollSeq(hubURL, qKey)
+		// DEV-11: omit AfterSeq on free live fallback queries (AfterSeq classifies as priced "history");
+		// duplicate outpoints are deduplicated client-side via b.seenLookupOutpoints.
 		qRaw, err := json.Marshal(map[string]any{
 			"service": bstack.LookupService,
 			"query":   q,
@@ -490,25 +514,14 @@ func (b *Broker) pollHostOnce(ctx context.Context, hubURL string) bool {
 		if dErr != nil || len(ans.Result) == 0 {
 			continue
 		}
-		var maxSeq int64
-		hadRetryable := false
 		for _, ev := range ans.Result {
-			if ev.Seq > maxSeq {
-				maxSeq = ev.Seq
-			}
 			if b.hasSeenLookupOutpoint(hubURL, ev.TxID, ev.Vout) {
 				continue
 			}
 			b.pollWakes.Add(1)
-			retryable := b.handleMarketEvent(ctx, ev)
-			if retryable {
-				hadRetryable = true
-			} else {
+			if retryable := b.handleMarketEvent(ctx, ev); !retryable {
 				b.markLookupOutpointSeen(hubURL, ev.TxID, ev.Vout, now)
 			}
-		}
-		if !hadRetryable && maxSeq > 0 {
-			b.advanceLastPollSeq(hubURL, qKey, maxSeq)
 		}
 	}
 	return reached
@@ -534,7 +547,8 @@ func (b *Broker) buildLiveLookupQueries() []bstack.MarketQuery {
 	b.mu.RUnlock()
 
 	if len(listings) == 0 && !hasOpenWants && len(wantDoms) == 0 {
-		return []bstack.MarketQuery{{Kind: bstack.KindOffer, Limit: 50}}
+		// DEV-05 (Paper 009 §4.3): an idle node with 0 listings and 0 wants stays completely silent.
+		return nil
 	}
 	domSeen := make(map[string]bool, 8)
 	var doms []string

@@ -41,133 +41,183 @@ type SovereignHeaderJSON struct {
 // (/v1/tip, /v1/root/{height}, /v1/header/{heightOrHash}) and the Chaintracks v2 read surface
 // (/chaintracks/v2/height, /chaintracks/v2/header/height/{height}) matching overlay-bridge/headers.API.
 func (p *Port) HeaderStoreHandler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/tip", func(w http.ResponseWriter, r *http.Request) {
-		h, err := p.Height(r.Context())
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
-		}
-		out := SovereignHeaderJSON{Height: h, Source: "sovereign", Known: true}
-		if p.witnessed != nil {
-			if hdr, hErr := p.witnessed.HeaderAt(r.Context(), h); hErr == nil && hdr != nil {
-				out.Hash = hdr.Hash.String()
-				out.PrevHash = hdr.Prev.String()
-				out.MerkleRoot = hdr.MerkleRoot.String()
-				out.Version = hdr.Version
-				out.Time = hdr.Time
-				out.Bits = hdr.Bits
-				out.Nonce = hdr.Nonce
+	return NewHeaderStoreHandler(p.witnessed, p.Height, func(height uint32) (SovereignHeaderJSON, int, error) {
+		if p.testChain != nil {
+			p.tcMu.Lock()
+			tip := p.testChain.Height()
+			p.tcMu.Unlock()
+			if height > tip {
+				return SovereignHeaderJSON{}, http.StatusNotFound, errors.New("height above tip")
 			}
+			return SovereignHeaderJSON{Height: height, Source: "memory", Known: true}, http.StatusOK, nil
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(out)
+		return SovereignHeaderJSON{}, http.StatusServiceUnavailable, errors.New("no header store attached")
 	})
-	mux.HandleFunc("GET "+obheaders.DefaultChaintracksPrefix+"/height", func(w http.ResponseWriter, r *http.Request) {
-		h, err := p.Height(r.Context())
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"height": h})
-	})
-	mux.HandleFunc("GET "+obheaders.DefaultChaintracksPrefix+"/header/height/{height}", func(w http.ResponseWriter, r *http.Request) {
-		h64, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("height")), 10, 32)
-		if err != nil {
-			http.Error(w, "invalid height", http.StatusBadRequest)
-			return
-		}
-		out, code, hErr := p.resolveSovereignHeader(r.Context(), uint32(h64))
-		if hErr != nil || out.Hash == "" || out.MerkleRoot == "" {
-			if code == 0 || code == http.StatusOK {
-				code = http.StatusNotFound
-			}
-			w.WriteHeader(code)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"height":     out.Height,
-			"hash":       out.Hash,
-			"merkleRoot": out.MerkleRoot,
-		})
-	})
-	mux.HandleFunc("GET /v1/root/{height}", func(w http.ResponseWriter, r *http.Request) {
-		h64, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("height")), 10, 32)
-		if err != nil {
-			http.Error(w, "invalid height", http.StatusBadRequest)
-			return
-		}
-		height := uint32(h64)
-		out, code, hErr := p.resolveSovereignHeader(r.Context(), height)
-		if hErr != nil {
-			http.Error(w, hErr.Error(), code)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(out)
-	})
-	mux.HandleFunc("GET /v1/header/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id := strings.TrimSpace(r.PathValue("id"))
-		if id == "" {
-			http.Error(w, "height or hash required", http.StatusBadRequest)
-			return
-		}
-		if h64, err := strconv.ParseUint(id, 10, 32); err == nil {
-			out, code, hErr := p.resolveSovereignHeader(r.Context(), uint32(h64))
-			if hErr != nil {
-				http.Error(w, hErr.Error(), code)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(out)
-			return
-		}
-		// Lookup by block hash inside WitnessedTracker cache.
-		if p.witnessed != nil {
-			p.witnessed.mu.RLock()
-			for _, ce := range p.witnessed.cache {
-				if strings.EqualFold(ce.hdr.Hash.String(), id) {
-					out := sovereignJSONFromHeader(&ce.hdr, ce.raw[:])
-					p.witnessed.mu.RUnlock()
-					w.Header().Set("Content-Type", "application/json")
-					_ = json.NewEncoder(w).Encode(out)
-					return
-				}
-			}
-			p.witnessed.mu.RUnlock()
-		}
-		http.Error(w, "header not held", http.StatusNotFound)
-	})
-	return mux
 }
 
-func (p *Port) resolveSovereignHeader(ctx context.Context, height uint32) (SovereignHeaderJSON, int, error) {
-	if p.witnessed != nil {
-		hdr, err := p.witnessed.HeaderAt(ctx, height)
+type headerStoreServer struct {
+	wt              *WitnessedTracker
+	heightFn        func(context.Context) (uint32, error)
+	fallbackResolve func(height uint32) (SovereignHeaderJSON, int, error)
+}
+
+func (s *headerStoreServer) resolveHeight(ctx context.Context, height uint32) (SovereignHeaderJSON, int, error) {
+	if s.wt != nil {
+		hdr, raw, src, err := s.wt.HeaderWithSourceAt(ctx, height)
 		if err != nil {
 			if errors.Is(err, headers.ErrUnknownHeight) {
 				return SovereignHeaderJSON{}, http.StatusNotFound, err
 			}
 			return SovereignHeaderJSON{}, http.StatusBadGateway, err
 		}
-		raw, _ := p.witnessed.HeaderBytes(ctx, height)
-		return sovereignJSONFromHeader(hdr, raw), http.StatusOK, nil
+		return sovereignJSONFromHeader(hdr, raw, src), http.StatusOK, nil
 	}
-	if p.testChain != nil {
-		p.tcMu.Lock()
-		tip := p.testChain.Height()
-		p.tcMu.Unlock()
-		if height > tip {
-			return SovereignHeaderJSON{}, http.StatusNotFound, errors.New("height above tip")
-		}
-		return SovereignHeaderJSON{Height: height, Source: "memory", Known: true}, http.StatusOK, nil
+	if s.fallbackResolve != nil {
+		return s.fallbackResolve(height)
 	}
 	return SovereignHeaderJSON{}, http.StatusServiceUnavailable, errors.New("no header store attached")
 }
 
-func sovereignJSONFromHeader(hdr *headers.Header, raw []byte) SovereignHeaderJSON {
+func (s *headerStoreServer) handleTip(w http.ResponseWriter, r *http.Request) {
+	if s.heightFn == nil {
+		http.Error(w, "no header store attached", http.StatusServiceUnavailable)
+		return
+	}
+	h, err := s.heightFn(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	out := SovereignHeaderJSON{Height: h, Source: "anchor", Known: true}
+	if s.wt != nil {
+		if hdr, raw, src, hErr := s.wt.HeaderWithSourceAt(r.Context(), h); hErr == nil && hdr != nil {
+			out = sovereignJSONFromHeader(hdr, raw, src)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (s *headerStoreServer) handleChaintracksHeight(w http.ResponseWriter, r *http.Request) {
+	if s.heightFn == nil {
+		http.Error(w, "no header store attached", http.StatusServiceUnavailable)
+		return
+	}
+	h, err := s.heightFn(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"height": h})
+}
+
+func (s *headerStoreServer) handleChaintracksHeaderByHeight(w http.ResponseWriter, r *http.Request) {
+	h64, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("height")), 10, 32)
+	if err != nil {
+		http.Error(w, "invalid height", http.StatusBadRequest)
+		return
+	}
+	out, code, hErr := s.resolveHeight(r.Context(), uint32(h64))
+	if hErr != nil || out.Hash == "" || out.MerkleRoot == "" {
+		if code == 0 || code == http.StatusOK {
+			code = http.StatusNotFound
+		}
+		w.WriteHeader(code)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"height":     out.Height,
+		"hash":       out.Hash,
+		"merkleRoot": out.MerkleRoot,
+		"source":     out.Source,
+	})
+}
+
+func (s *headerStoreServer) handleRootByHeight(w http.ResponseWriter, r *http.Request) {
+	h64, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("height")), 10, 32)
+	if err != nil {
+		http.Error(w, "invalid height", http.StatusBadRequest)
+		return
+	}
+	out, code, hErr := s.resolveHeight(r.Context(), uint32(h64))
+	if hErr != nil {
+		http.Error(w, hErr.Error(), code)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (s *headerStoreServer) handleHeaderByID(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		http.Error(w, "height or hash required", http.StatusBadRequest)
+		return
+	}
+	if h64, err := strconv.ParseUint(id, 10, 32); err == nil {
+		out, code, hErr := s.resolveHeight(r.Context(), uint32(h64))
+		if hErr != nil {
+			http.Error(w, hErr.Error(), code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
+	if out, ok := s.lookupCachedHash(id); ok {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(out)
+		return
+	}
+	http.Error(w, "header not held", http.StatusNotFound)
+}
+
+func (s *headerStoreServer) lookupCachedHash(hashHex string) (SovereignHeaderJSON, bool) {
+	if s.wt == nil {
+		return SovereignHeaderJSON{}, false
+	}
+	s.wt.mu.RLock()
+	defer s.wt.mu.RUnlock()
+	for _, ce := range s.wt.cache {
+		if strings.EqualFold(ce.hdr.Hash.String(), hashHex) {
+			return sovereignJSONFromHeader(&ce.hdr, ce.raw[:], ce.source), true
+		}
+	}
+	return SovereignHeaderJSON{}, false
+}
+
+// NewHeaderStoreHandler constructs a standalone LightBSV Sovereign Header Store HTTP handler backed
+// directly by a WitnessedTracker (used by both Port.HeaderStoreHandler and standalone `nektar hub run`
+// so `overlay-bridge -header-anchor=...` always receives PoW-verified headers and accurate "lane" vs "anchor" provenance).
+func NewHeaderStoreHandler(
+	wt *WitnessedTracker,
+	heightFn func(context.Context) (uint32, error),
+	fallbackResolve ...func(height uint32) (SovereignHeaderJSON, int, error),
+) http.Handler {
+	if heightFn == nil && wt != nil {
+		heightFn = wt.CurrentHeight
+	}
+	var fb func(height uint32) (SovereignHeaderJSON, int, error)
+	if len(fallbackResolve) > 0 {
+		fb = fallbackResolve[0]
+	}
+	srv := &headerStoreServer{wt: wt, heightFn: heightFn, fallbackResolve: fb}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/tip", srv.handleTip)
+	mux.HandleFunc("GET "+obheaders.DefaultChaintracksPrefix+"/height", srv.handleChaintracksHeight)
+	mux.HandleFunc("GET "+obheaders.DefaultChaintracksPrefix+"/header/height/{height}", srv.handleChaintracksHeaderByHeight)
+	mux.HandleFunc("GET /v1/root/{height}", srv.handleRootByHeight)
+	mux.HandleFunc("GET /v1/header/{id}", srv.handleHeaderByID)
+	return mux
+}
+
+func sovereignJSONFromHeader(hdr *headers.Header, raw []byte, source string) SovereignHeaderJSON {
+	src := strings.TrimSpace(source)
+	if src != "lane" && src != "anchor" {
+		src = "anchor"
+	}
 	out := SovereignHeaderJSON{
 		Height:     hdr.Height,
 		Hash:       hdr.Hash.String(),
@@ -177,7 +227,7 @@ func sovereignJSONFromHeader(hdr *headers.Header, raw []byte) SovereignHeaderJSO
 		Time:       hdr.Time,
 		Bits:       hdr.Bits,
 		Nonce:      hdr.Nonce,
-		Source:     "anchor",
+		Source:     src,
 		Known:      true,
 	}
 	if len(raw) == 80 {
@@ -195,14 +245,16 @@ type HeaderAnchorClient struct {
 	BaseURL       string
 	Client        *http.Client
 	MinDifficulty float64
+	IsLane        bool // true when pointed at a co-located BRC-135 overlay-bridge header store
 }
 
 var (
 	_ HeaderWitnessSource       = (*HeaderAnchorClient)(nil)
+	_ HeaderProvenanceSource    = (*HeaderAnchorClient)(nil)
 	_ chaintracker.ChainTracker = (*HeaderAnchorClient)(nil)
 )
 
-// NewHeaderAnchorClient creates a HeaderAnchorClient pointed at baseURL (e.g. https://nektar.run/hub
+// NewHeaderAnchorClient creates a HeaderAnchorClient pointed at baseURL (e.g. https://overlay.nektar.run
 // or http://127.0.0.1:9178 for overlay-bridge).
 func NewHeaderAnchorClient(baseURL string, cli *http.Client) *HeaderAnchorClient {
 	if cli == nil {
@@ -228,31 +280,38 @@ func (c *HeaderAnchorClient) CurrentHeight(ctx context.Context) (uint32, error) 
 }
 
 func (c *HeaderAnchorClient) HeaderAt(ctx context.Context, height uint32) (*headers.Header, error) {
+	hdr, _, err := c.HeaderAtWithSource(ctx, height)
+	return hdr, err
+}
+
+// HeaderAtWithSource fetches and PoW-verifies the header at height and preserves whether the
+// upstream bridge/store reported it from the pushed BRC-135 "lane" or fallback "anchor" (Paper 008 §4).
+func (c *HeaderAnchorClient) HeaderAtWithSource(ctx context.Context, height uint32) (*headers.Header, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/v1/root/%d", c.BaseURL, height), nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	resp, err := c.Client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, headers.ErrUnknownHeight
+		return nil, "", headers.ErrUnknownHeight
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("header anchor %s/v1/root/%d: HTTP %d", c.BaseURL, height, resp.StatusCode)
+		return nil, "", fmt.Errorf("header anchor %s/v1/root/%d: HTTP %d", c.BaseURL, height, resp.StatusCode)
 	}
 	var out SovereignHeaderJSON
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if out.MerkleRoot == "" {
-		return nil, fmt.Errorf("header anchor %s/v1/root/%d: missing merkleRoot", c.BaseURL, height)
+		return nil, "", fmt.Errorf("header anchor %s/v1/root/%d: missing merkleRoot", c.BaseURL, height)
 	}
 	rootH, err := chainhash.NewHashFromHex(out.MerkleRoot)
 	if err != nil || rootH == nil {
-		return nil, fmt.Errorf("header anchor: invalid merkleRoot %q", out.MerkleRoot)
+		return nil, "", fmt.Errorf("header anchor: invalid merkleRoot %q", out.MerkleRoot)
 	}
 	hdr := headers.Header{
 		Height:     height,
@@ -274,17 +333,27 @@ func (c *HeaderAnchorClient) HeaderAt(ctx context.Context, height uint32) (*head
 	}
 	// Always compute and verify local 80-byte PoW before accepting any remote header JSON.
 	if out.Bits == 0 && out.RawHex == "" && c.MinDifficulty <= 0 {
-		return nil, fmt.Errorf("header anchor %s/v1/root/%d missing PoW header fields (bits/rawHex)", c.BaseURL, height)
+		return nil, "", fmt.Errorf("header anchor %s/v1/root/%d missing PoW header fields (bits/rawHex)", c.BaseURL, height)
 	}
 	raw80, _, pErr := verifyHeaderLocalPoW(&hdr, height, c.MinDifficulty)
 	if pErr != nil {
-		return nil, fmt.Errorf("header anchor %s/v1/root/%d failed local PoW check: %w", c.BaseURL, height, pErr)
+		return nil, "", fmt.Errorf("header anchor %s/v1/root/%d failed local PoW check: %w", c.BaseURL, height, pErr)
 	}
 	if out.RawHex != "" && !strings.EqualFold(strings.TrimSpace(out.RawHex), hex.EncodeToString(raw80[:])) {
-		return nil, fmt.Errorf("header anchor %s/v1/root/%d rawHex mismatch", c.BaseURL, height)
+		return nil, "", fmt.Errorf("header anchor %s/v1/root/%d rawHex mismatch", c.BaseURL, height)
+	}
+	src := strings.ToLower(strings.TrimSpace(out.Source))
+	switch src {
+	case "lane", "anchor":
+	default:
+		if c.IsLane {
+			src = "lane"
+		} else {
+			src = "anchor"
+		}
 	}
 	cp := hdr
-	return &cp, nil
+	return &cp, src, nil
 }
 
 func (c *HeaderAnchorClient) IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, height uint32) (bool, error) {

@@ -57,12 +57,20 @@ type HeaderWitnessSource interface {
 	IsValidRootForHeight(ctx context.Context, root *chainhash.Hash, height uint32) (bool, error)
 }
 
+// HeaderProvenanceSource is an optional extension to HeaderWitnessSource that reports
+// whether a verified header came from a pushed BRC-135 header lane ("lane") or an HTTP anchor ("anchor")
+// per 1BSV Paper 008 §4.
+type HeaderProvenanceSource interface {
+	HeaderAtWithSource(ctx context.Context, height uint32) (*headers.Header, string, error)
+}
+
 // NamedWitness binds an independent HeaderWitnessSource to its canonical origin and label.
 type NamedWitness struct {
-	Name   string
-	Origin string
-	Kind   headers.Kind
-	Source HeaderWitnessSource
+	Name          string
+	Origin        string
+	Kind          headers.Kind
+	Source        HeaderWitnessSource
+	SovereignLane bool // true for co-located loopback BRC-135 overlay-bridge header lane (Paper 008 §4)
 }
 
 // ReorgHandler receives fork notifications when a cached block header changes on the witnessed chain.
@@ -72,6 +80,7 @@ type cachedHeader struct {
 	hdr       headers.Header
 	raw       [80]byte
 	work      *big.Int
+	source    string // "lane" | "anchor" (1BSV Paper 008 §4)
 	fetchedAt time.Time
 }
 
@@ -91,6 +100,9 @@ type WitnessedTracker struct {
 	cache       map[uint32]cachedHeader
 	cachedTip   uint32
 	cachedTipAt time.Time
+
+	laneHits   atomic.Uint64
+	anchorHits atomic.Uint64
 
 	tipSF singleflight.Group
 	hdrSF singleflight.Group
@@ -116,29 +128,57 @@ func NewWitnessedTrackerFromSpec(network, headerSpec, chainSpec, settleSpec stri
 		return nil, err
 	}
 	netNorm := normalizeNetworkName(network)
+	minDiff := 0.0
+	switch netNorm {
+	case "main":
+		minDiff = headers.MainnetMinDifficulty
+	case "testnet":
+		minDiff = TestnetMinDifficulty
+	}
 	parts := splitSpecs(headerSpec)
 	witnesses := make([]NamedWitness, 0, len(parts))
 	for _, p := range parts {
-		if after, ok := strings.CutPrefix(strings.TrimSpace(p), "anchor:"); ok {
+		trimmed := strings.TrimSpace(p)
+		if after, isLane := strings.CutPrefix(trimmed, "lane:"); isLane {
 			rawURL := strings.TrimSpace(after)
-			orig, oErr := NormalizeSpecOrigin(p)
+			orig, oErr := NormalizeSpecOrigin(trimmed)
 			if oErr != nil {
 				return nil, fmt.Errorf("chain: header source %q: %w", p, oErr)
 			}
+			cli := NewHeaderAnchorClient(rawURL, httpClient)
+			cli.MinDifficulty = minDiff
+			cli.IsLane = true
 			witnesses = append(witnesses, NamedWitness{
-				Name:   p,
-				Origin: orig,
-				Kind:   headers.BlockHeadersService,
-				Source: NewHeaderAnchorClient(rawURL, httpClient),
+				Name:          trimmed,
+				Origin:        orig,
+				Kind:          headers.BlockHeadersService,
+				Source:        cli,
+				SovereignLane: isLoopbackOrigin(orig),
 			})
 			continue
 		}
-		hc, origin, err := ParseHeaderClient(netNorm, p, httpClient)
+		if after, ok := strings.CutPrefix(trimmed, "anchor:"); ok {
+			rawURL := strings.TrimSpace(after)
+			orig, oErr := NormalizeSpecOrigin(trimmed)
+			if oErr != nil {
+				return nil, fmt.Errorf("chain: header source %q: %w", p, oErr)
+			}
+			cli := NewHeaderAnchorClient(rawURL, httpClient)
+			cli.MinDifficulty = minDiff
+			witnesses = append(witnesses, NamedWitness{
+				Name:   trimmed,
+				Origin: orig,
+				Kind:   headers.BlockHeadersService,
+				Source: cli,
+			})
+			continue
+		}
+		hc, origin, err := ParseHeaderClient(netNorm, trimmed, httpClient)
 		if err != nil {
 			return nil, err
 		}
 		witnesses = append(witnesses, NamedWitness{
-			Name:   p,
+			Name:   trimmed,
 			Origin: origin,
 			Kind:   hc.Kind,
 			Source: hc,
@@ -148,7 +188,8 @@ func NewWitnessedTrackerFromSpec(network, headerSpec, chainSpec, settleSpec stri
 }
 
 // NewWitnessedTracker constructs a WitnessedTracker over explicit NamedWitness instances.
-// Live networks ("main", "testnet") require >=2 distinct-origin non-Native witnesses.
+// Live networks ("main", "testnet") require >=2 distinct-origin non-Native witnesses, OR a single
+// co-located loopback BRC-135 SovereignLane witness verified locally against the network PoW floor.
 func NewWitnessedTracker(network string, witnesses []NamedWitness) (*WitnessedTracker, error) {
 	netNorm := normalizeNetworkName(network)
 	if len(witnesses) == 0 {
@@ -176,9 +217,13 @@ func NewWitnessedTracker(network string, witnesses []NamedWitness) (*WitnessedTr
 	switch netNorm {
 	case "main", "testnet":
 		if len(witnesses) < 2 {
-			return nil, fmt.Errorf("%w: live network %q requires >=2 distinct-origin header witnesses", ErrCircularHeaderAnchor, netNorm)
+			if len(witnesses) != 1 || !witnesses[0].SovereignLane {
+				return nil, fmt.Errorf("%w: live network %q requires >=2 distinct-origin header witnesses (or a loopback BRC-135 lane: source)", ErrCircularHeaderAnchor, netNorm)
+			}
+			quorum = 1
+		} else {
+			quorum = max(len(witnesses)/2+1, 2)
 		}
-		quorum = max(len(witnesses)/2+1, 2)
 		if netNorm == "main" {
 			minDiff = headers.MainnetMinDifficulty
 		} else {
@@ -201,6 +246,40 @@ func NewWitnessedTracker(network string, witnesses []NamedWitness) (*WitnessedTr
 		tipCacheTTL:   defaultTipCacheTTL,
 		cache:         make(map[uint32]cachedHeader, 256),
 	}, nil
+}
+
+// HeaderWithSourceAt returns the verified header, raw 80 bytes, and provenance ("lane" vs "anchor")
+// per 1BSV Paper 008 §4 so operators can observe sovereign lane delivery vs anchor fallback.
+func (t *WitnessedTracker) HeaderWithSourceAt(ctx context.Context, height uint32) (*headers.Header, []byte, string, error) {
+	if t.isNativeOnly() {
+		return nil, nil, "anchor", errors.New("chain: regtest Native header source does not provide full 80-byte headers")
+	}
+	var entry cachedHeader
+	if hit, ok := t.getCachedHeader(height); ok {
+		entry = hit
+	} else {
+		var err error
+		entry, err = t.fetchAndLinkHeaderShared(ctx, height)
+		if err != nil {
+			return nil, nil, "", err
+		}
+	}
+	hdr := entry.hdr
+	raw := make([]byte, 80)
+	copy(raw, entry.raw[:])
+	src := entry.source
+	if src == "" {
+		src = "anchor"
+	}
+	return &hdr, raw, src, nil
+}
+
+// SourceCounts returns cumulative counts of verified headers sourced from a pushed BRC-135 lane vs HTTP anchor.
+func (t *WitnessedTracker) SourceCounts() (lane uint64, anchor uint64) {
+	if t == nil {
+		return 0, 0
+	}
+	return t.laneHits.Load(), t.anchorHits.Load()
 }
 
 // Network returns the normalized network name ("main", "testnet", "regtest", "memory").

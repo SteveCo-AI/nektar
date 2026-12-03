@@ -22,7 +22,10 @@ import (
 	oestore "github.com/lightwebinc/overlay-engine/pkg/store"
 )
 
-const maxSubmitTopics = 15
+const (
+	maxSubmitTopics    = 15
+	maxSubmitBodyBytes = 4 << 20
+)
 
 // Handler returns the pure bare-origin LightBSV overlay-engine HTTP surface:
 //   - POST /submit, POST /lookup
@@ -39,8 +42,6 @@ func (n *Node) Handler() http.Handler {
 
 	mux.HandleFunc("GET /manifest.json", n.handleManifestJSON)
 	mux.HandleFunc("GET /.well-known/metanet-handles/resolve", n.handleWellKnownResolve)
-	mux.HandleFunc("GET /chirp/v1/objects/{hash}", n.handleGetChirpObject)
-	mux.HandleFunc("PUT /chirp/v1/objects/{hash}", n.handlePutChirpObject)
 
 	mux.HandleFunc("GET /listTopicManagers", n.handleListTopicManagers)
 	mux.HandleFunc("GET /listLookupServiceProviders", n.handleListLookupServiceProviders)
@@ -87,6 +88,11 @@ func (n *Node) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "overlay_go_ready %d\n", boolToInt(n.Ready()))
 	fmt.Fprintf(&b, "overlay_go_poison_skipped_total %d\n", n.PoisonFramesSkipped())
+	if sc, ok := any(n.tracker).(interface{ SourceCounts() (uint64, uint64) }); ok {
+		laneHits, anchorHits := sc.SourceCounts()
+		fmt.Fprintf(&b, "nektar_headers_source_total{source=\"lane\"} %d\n", laneHits)
+		fmt.Fprintf(&b, "nektar_headers_source_total{source=\"anchor\"} %d\n", anchorHits)
+	}
 	if n.host != nil {
 		n.host.metricsMu.Lock()
 		keys := make([]string, 0, len(n.host.counters))
@@ -204,9 +210,15 @@ func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "overlay host starting"})
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxSubmitBodyBytes+1))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(raw) > maxSubmitBodyBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+			"error": fmt.Sprintf("submission exceeds max %d bytes", maxSubmitBodyBytes),
+		})
 		return
 	}
 	var topics []string
@@ -227,6 +239,10 @@ func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if n.bridgeTrust != nil && n.bridgeTrust.Verify(r, raw) {
 		steak, err = n.SubmitBridgeVerified(r.Context(), raw, topics)
 	} else {
+		if n.submitLimiter != nil && !n.submitLimiter.AllowRequest(r) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": ErrRateLimited.Error()})
+			return
+		}
 		steak, err = n.Submit(r.Context(), raw, topics)
 	}
 	if err != nil {

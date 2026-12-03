@@ -185,6 +185,16 @@ func prepareHubEnvFile(cfg hubUpConfig) (envPath, envText string, profiles []str
 	} else if !hasEnvKey(envText, "OVERLAY_GASP_PEERS") {
 		envText = upsertEnvKV(envText, "OVERLAY_GASP_PEERS", seedPeer)
 	}
+	if !hasEnvKey(envText, "OVERLAY_GASP_INTERVAL_SECONDS") {
+		// DEV-06 (Paper 006 §4.3 & Paper 008 §6): GASP is for boot/offline gap catch-up, not 60s steady-state polling.
+		envText = upsertEnvKV(envText, "OVERLAY_GASP_INTERVAL_SECONDS", "0")
+	}
+	if !hasEnvKey(envText, "NEKTAR_HUB_BRC223_UDP") {
+		envText = upsertEnvKV(envText, "NEKTAR_HUB_BRC223_UDP", "127.0.0.1:18423")
+	}
+	if !hasEnvKey(envText, "NEKTAR_FABRIC_ALLOW_CIDRS") {
+		envText = upsertEnvKV(envText, "NEKTAR_FABRIC_ALLOW_CIDRS", "127.0.0.0/8,::1/128")
+	}
 	if cfg.domain != "" {
 		envText = upsertEnvKV(envText, "NEKTAR_DOMAIN", cfg.domain)
 		profiles = append(profiles, "tls")

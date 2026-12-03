@@ -15,7 +15,11 @@ x-hub-common: &hub-common
   environment: &hub-env
     NEKTAR_NETWORK: testnet
     NEKTAR_DATA_DIR: /data
+    NEKTAR_HUB_TRANSPORT: plane
+    NEKTAR_HUB_BRC223_UDP: 127.0.0.1:18423
+    NEKTAR_FABRIC_ALLOW_CIDRS: 127.0.0.0/8,::1/128
     OVERLAY_GASP_PEERS: https://testnet.nektar.run
+    OVERLAY_GASP_INTERVAL_SECONDS: 0
     NEKTAR_SETTLE_SPEC: broadcaster:testnet
 
 services:

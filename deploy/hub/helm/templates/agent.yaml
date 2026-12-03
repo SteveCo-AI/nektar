@@ -1,3 +1,7 @@
+{{- $replicas := int (.Values.replicas | default 1) -}}
+{{- if and (gt $replicas 1) (or .Values.overlayBridge.enabled (ne (.Values.persistence.agentSize | default "") "")) -}}
+{{- fail "nektar-hub: replicas > 1 is forbidden on a single RWO SQLite StatefulSet or local overlay-bridge pod; deploy independent bare-origin releases instead (DEV-14)" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -7,7 +11,7 @@ metadata:
     app.kubernetes.io/component: hub
 spec:
   serviceName: {{ include "nektar-hub.fullname" . }}-hub
-  replicas: 1
+  replicas: {{ $replicas }}
   selector:
     matchLabels:
       {{- include "nektar-hub.labels" . | nindent 6 }}
@@ -27,7 +31,11 @@ spec:
         - name: hub
           image: {{ include "nektar-hub.image" (dict "root" . "component" "agent") }}
           imagePullPolicy: {{ .Values.images.pullPolicy }}
+          {{- if eq (.Values.hub.mode | default "standalone") "standalone" }}
+          args: ["hub", "run", "-listen", ":18420"]
+          {{- else }}
           args: ["serve", "-listen", ":18420", "-hub"]
+          {{- end }}
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -43,8 +51,22 @@ spec:
               value: /data
             - name: NEKTAR_HTTP_PORT
               value: "18420"
+            - name: NEKTAR_HUB_TRANSPORT
+              value: {{ .Values.hub.transport | default "plane" | quote }}
+            - name: NEKTAR_HUB_BRC223_UDP
+              value: {{ .Values.hub.brc223Udp | default "127.0.0.1:18423" | quote }}
+            - name: NEKTAR_FABRIC_ALLOW_CIDRS
+              value: {{ .Values.hub.fabricAllowCidrs | default "127.0.0.0/8,::1/128" | quote }}
+            - name: OVERLAY_GASP_INTERVAL_SECONDS
+              value: {{ .Values.hub.gaspIntervalSeconds | default "0" | quote }}
+            {{- if or .Values.hub.trustBridgeVerify .Values.overlayBridge.enabled }}
+            - name: OVERLAY_TRUST_BRIDGE_VERIFY
+              value: "true"
+            - name: OVERLAY_VERIFY_MARKER_KEY_FILE
+              value: /run/nektar-bridge/marker.key
+            {{- end }}
             - name: NEKTAR_EMBED_HUB
-              value: "1"
+              value: {{ ternary "0" "1" (eq (.Values.hub.mode | default "standalone") "standalone") | quote }}
             - name: NEKTAR_MODEL_ID
               value: {{ .Values.agent.modelId | quote }}
             - name: NEKTAR_PUBLIC_URL
@@ -58,7 +80,7 @@ spec:
             - name: NEKTAR_SEED_DOMAINS
               value: {{ .Values.agent.seedDomains | quote }}
             - name: NEKTAR_HEADERS_SOURCE
-              value: {{ .Values.agent.headersSource | quote }}
+              value: {{ .Values.agent.headersSource | default (ternary (printf "lane:http://127.0.0.1:%d" (int (.Values.overlayBridge.headersPort | default 9178))) "" .Values.overlayBridge.enabled) | quote }}
             - name: NEKTAR_SETTLE_SPEC
               value: {{ .Values.agent.settleSpec | quote }}
             - name: NEKTAR_MAX_FEE_PER_TX
@@ -82,19 +104,19 @@ spec:
               containerPort: 18420
           startupProbe:
             httpGet:
-              path: /v1/health
+              path: {{ ternary "/readyz" "/v1/health" (eq (.Values.hub.mode | default "standalone") "standalone") }}
               port: http
             failureThreshold: 30
             periodSeconds: 5
           livenessProbe:
             httpGet:
-              path: /v1/health
+              path: {{ ternary "/healthz" "/v1/health" (eq (.Values.hub.mode | default "standalone") "standalone") }}
               port: http
             periodSeconds: 30
             failureThreshold: 3
           readinessProbe:
             httpGet:
-              path: /v1/health
+              path: {{ ternary "/readyz" "/v1/health" (eq (.Values.hub.mode | default "standalone") "standalone") }}
               port: http
             periodSeconds: 10
             failureThreshold: 2
@@ -105,9 +127,58 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            {{- if or .Values.hub.trustBridgeVerify .Values.overlayBridge.enabled }}
+            - name: bridge-trust
+              mountPath: /run/nektar-bridge
+            {{- end }}
+        {{- if .Values.overlayBridge.enabled }}
+        - name: overlay-bridge
+          image: {{ .Values.overlayBridge.image | quote }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          args:
+            - "-engine=http://127.0.0.1:18420"
+            - "-listen=127.0.0.1:{{ .Values.overlayBridge.port | default 18421 }}"
+            - "-headers-listen=127.0.0.1:{{ .Values.overlayBridge.headersPort | default 9178 }}"
+            - "-verify-marker-key=/run/nektar-bridge/marker.key"
+            {{- if .Values.overlayBridge.edgeIngress }}
+            - "-edge-ingress={{ .Values.overlayBridge.edgeIngress }}"
+            {{- end }}
+            {{- if .Values.overlayBridge.planeSub }}
+            - "-plane-sub={{ .Values.overlayBridge.planeSub }}"
+            {{- end }}
+            {{- if .Values.overlayBridge.planePub }}
+            - "-plane-pub={{ .Values.overlayBridge.planePub }}"
+            {{- end }}
+          volumeMounts:
+            - name: bridge-trust
+              mountPath: /run/nektar-bridge
+        {{- end }}
+        {{- if .Values.wireguard.enabled }}
+        - name: wireguard
+          image: {{ .Values.wireguard.image | quote }}
+          securityContext:
+            capabilities:
+              add: ["NET_ADMIN"]
+          {{- if .Values.wireguard.configSecretName }}
+          volumeMounts:
+            - name: wg-config
+              mountPath: /config/wg_confs
+              readOnly: true
+          {{- end }}
+        {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if or .Values.hub.trustBridgeVerify .Values.overlayBridge.enabled }}
+        - name: bridge-trust
+          emptyDir:
+            medium: Memory
+        {{- end }}
+        {{- if and .Values.wireguard.enabled .Values.wireguard.configSecretName }}
+        - name: wg-config
+          secret:
+            secretName: {{ .Values.wireguard.configSecretName | quote }}
+        {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: data

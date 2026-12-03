@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -616,16 +617,19 @@ func (s *Service) SeedFromNetwork(ctx context.Context, seedDomains []string) (in
 
 func (s *Service) importPeerPacks(ctx context.Context, peer PeerInfo, wantAll bool, wantDom map[string]bool) int {
 	imported := 0
+	// DEV-07 (Paper 002): prefer distributed BRC-178 bstore providers before falling back to
+	// peer.PublicURL so booting agents avoid O(N) origin pull stampedes on publishers.
+	bases := append(s.ConfiguredBstoreProviders(), peer.PublicURL)
 	for _, pk := range peer.Packs {
 		if !wantAll && !packMatches(pk.Domains, wantDom) {
 			continue
 		}
-		raw, err := s.FetchRemoteChirp(ctx, peer.PublicURL, pk.ChirpURL)
+		raw, err := s.FetchRemoteChirpMulti(ctx, bases, pk.ChirpURL)
 		if err != nil {
 			continue
 		}
 		if memrepo.IsCapsuleBytes(raw) {
-			s.chaseMissingCapsuleBlobs(ctx, peer.PublicURL, raw)
+			s.chaseMissingCapsuleBlobs(ctx, bases, raw)
 		}
 		n, _, err := s.mem.ImportShardPackBytesCtx(ctx, raw, pk.Shard)
 		if err == nil {
@@ -635,7 +639,7 @@ func (s *Service) importPeerPacks(ctx context.Context, peer PeerInfo, wantAll bo
 	return imported
 }
 
-func (s *Service) chaseMissingCapsuleBlobs(ctx context.Context, peerURL string, raw []byte) {
+func (s *Service) chaseMissingCapsuleBlobs(ctx context.Context, candidateBases []string, raw []byte) {
 	capPeek, pErr := memrepo.DecodeCapsule(raw)
 	if pErr != nil || capPeek == nil {
 		return
@@ -666,7 +670,7 @@ func (s *Service) chaseMissingCapsuleBlobs(ctx context.Context, peerURL string, 
 			case <-ctx.Done():
 				return
 			}
-			_, _ = s.FetchRemoteChirp(ctx, peerURL, u)
+			_, _ = s.FetchRemoteChirpMulti(ctx, candidateBases, u)
 		}(cu)
 	}
 	bwg.Wait()
@@ -784,19 +788,39 @@ func (s *Service) fetchRemoteChirpObjectOnce(ctx context.Context, base, path str
 	return b, nil
 }
 
-// UploadChirpObjects stages content-addressed CHIRP closure objects onto the first reachable
-// Hub's `/chirp/v1/objects/{hash}` endpoint (single primary Hub PUT; zero O(N) fanout) so
-// NAT-ed sellers and buyers can exchange large (>10 KiB) BRC-369 capsules and bbox envelopes.
-func (s *Service) UploadChirpObjects(ctx context.Context, hosts []string, objStore bstack.ObjectStore, hashes [][32]byte) error {
+// ConfiguredBstoreProviders returns normalized BRC-178 bstore-provider base URLs from
+// NEKTAR_BSTORE_PROVIDERS (comma-separated) for distributed CHIRP object staging and retrieval
+// without relying on unauthenticated Hub RAM caches or O(N) publisher-origin pulls (DEV-07, Paper 002).
+func (s *Service) ConfiguredBstoreProviders() []string {
+	raw := strings.TrimSpace(os.Getenv("NEKTAR_BSTORE_PROVIDERS"))
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for part := range strings.SplitSeq(raw, ",") {
+		if norm := normalizeHostURL(part); norm != "" {
+			out = append(out, norm)
+		}
+	}
+	if s != nil {
+		return s.filterValidChirpBases(out)
+	}
+	return out
+}
+
+// UploadChirpObjects stages content-addressed CHIRP closure objects onto configured BRC-178
+// bstore providers (`/chirp/v1/objects/{hash}`). Bare-origin overlay Hubs no longer expose an
+// unauthenticated RAM CHIRP cache (DEV-07, Paper 002 & Paper 004 §4).
+func (s *Service) UploadChirpObjects(ctx context.Context, providers []string, objStore bstack.ObjectStore, hashes [][32]byte) error {
 	if s == nil || objStore == nil || len(hashes) == 0 {
 		return nil
 	}
-	if len(hosts) == 0 {
-		hosts = s.ActiveHosts()
+	if len(providers) == 0 {
+		providers = s.ConfiguredBstoreProviders()
 	}
-	validBases := s.filterValidChirpBases(hosts)
+	validBases := s.filterValidChirpBases(providers)
 	if len(validBases) == 0 {
-		return errors.New("discovery: no valid hub base URL to stage CHIRP objects")
+		return errors.New("discovery: no configured BRC-178 bstore provider URL (set NEKTAR_BSTORE_PROVIDERS)")
 	}
 	var lastErr error
 	for _, base := range validBases {
@@ -823,7 +847,7 @@ func (s *Service) UploadChirpObjects(ctx context.Context, hosts []string, objSto
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				lastErr = fmt.Errorf("discovery: hub CHIRP PUT HTTP %d at %s", resp.StatusCode, base)
+				lastErr = fmt.Errorf("discovery: bstore provider CHIRP PUT HTTP %d at %s", resp.StatusCode, base)
 				allOK = false
 				break
 			}
@@ -835,7 +859,7 @@ func (s *Service) UploadChirpObjects(ctx context.Context, hosts []string, objSto
 	if lastErr != nil {
 		return lastErr
 	}
-	return errors.New("discovery: failed to stage CHIRP objects on any hub")
+	return errors.New("discovery: failed to stage CHIRP objects on any BRC-178 bstore provider")
 }
 
 // FetchRemoteChirp resolves a chirp:// URL from a remote BRC-167 `bstore/provider` (`/chirp/v1/objects/{hash}`),

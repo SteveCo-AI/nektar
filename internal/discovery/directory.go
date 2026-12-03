@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lightwebinc/bcommon/hostset"
@@ -112,7 +113,17 @@ type Service struct {
 	localOverlayLookup bstack.OverlayLookupFunc
 	localBboxOffice    string
 	activeHostsCache   []string
-	activeHostsCacheAt time.Time
+	activeHostsCacheAt       time.Time
+	singleDatagramOverBudget atomic.Uint64
+}
+
+// SingleDatagramOverBudgetCount returns how many submitted market carriers exceeded the
+// 1BSV Paper 013 §2.2 1308 B single-datagram WireGuard MTU budget (DEV-15).
+func (s *Service) SingleDatagramOverBudgetCount() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.singleDatagramOverBudget.Load()
 }
 
 // New constructs a discovery Service bound to mem's SQLite store & network.

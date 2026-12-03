@@ -120,12 +120,52 @@ func DecodeDeliveryRecord(r io.Reader, maxRecord int) (interest.TopicID, []strin
 
 // HubConfig configures an embedded BRC-223 Topic Interest Receiver + BRC-149 Unicast Distributor on a Hub.
 type HubConfig struct {
-	UDPListen          string         // UDP address for BRC-223 interest datagrams (e.g. "127.0.0.1:0")
-	AllowPrefixes      []netip.Prefix // allowed sender CIDR prefixes (defaults to 0.0.0.0/0 + ::/0 when empty)
-	MaxTopicsPerSender int            // default 512
-	MaxSenders         int            // default 4096
+	UDPListen          string          // UDP address for BRC-223 interest datagrams (e.g. "127.0.0.1:0")
+	AllowPrefixes      []netip.Prefix  // allowed sender CIDR prefixes (defaults to loopback 127.0.0.0/8 + ::1/128 when empty)
+	Scope              *interest.Scope // optional explicit BRC-148 scope; defaults to AllScope(0x01, 0, ...)
+	MaxTopicsPerSender int             // default 512
+	MaxSenders         int             // default 4096
 	Logger             *slog.Logger
 	OnTopicInterest    func(topic interest.TopicID, live bool)
+}
+
+// DefaultLoopbackAllowPrefixes returns the fail-closed loopback CIDR allowlist
+// used when no explicit WireGuard/private tunnel CIDRs are configured (Paper 017 §9).
+func DefaultLoopbackAllowPrefixes() []netip.Prefix {
+	return []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("::1/128"),
+	}
+}
+
+// ParseAllowPrefixes parses a comma-separated list of CIDR prefixes (e.g. "127.0.0.0/8,10.42.0.0/16,fd00::/48").
+func ParseAllowPrefixes(csv string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for part := range strings.SplitSeq(csv, ",") {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			continue
+		}
+		pfx, err := netip.ParsePrefix(s)
+		if err != nil {
+			return nil, fmt.Errorf("fabric: invalid CIDR prefix %q: %w", s, err)
+		}
+		out = append(out, pfx.Masked())
+	}
+	return out, nil
+}
+
+// isAllowedThirdPartyPrefix enforces Paper 017 §9: wildcard or overly broad prefixes
+// (IPv4 < /8, IPv6 < /16, including 0.0.0.0/0 and ::/0) can NEVER authorize pointing
+// outbound TCP streams at a third-party IP (to != from).
+func isAllowedThirdPartyPrefix(pfx netip.Prefix) bool {
+	if !pfx.IsValid() {
+		return false
+	}
+	if pfx.Addr().Is4() {
+		return pfx.Bits() >= 8
+	}
+	return pfx.Bits() >= 16
 }
 
 // HubInterestServer embeds Lightweb's BRC-223 `shard-common/interest.Receiver` and
@@ -135,6 +175,7 @@ type HubInterestServer struct {
 	cfg      HubConfig
 	log      *slog.Logger
 	allow    []netip.Prefix
+	pol      *hubInterestPolicy
 	rcv      *interest.Receiver
 	dist     *distributor.Distributor
 	udpConn  *net.UDPConn
@@ -146,10 +187,15 @@ type HubInterestServer struct {
 
 type hubInterestPolicy struct {
 	allow []netip.Prefix
+	scope *interest.Scope
+	quota int
 }
 
 func (p *hubInterestPolicy) Identify(src netip.AddrPort) (string, bool) {
 	a := src.Addr().Unmap()
+	if !a.IsValid() {
+		return "", false
+	}
 	for _, pfx := range p.allow {
 		if pfx.Contains(a) {
 			return a.String(), true
@@ -158,21 +204,37 @@ func (p *hubInterestPolicy) Identify(src netip.AddrPort) (string, bool) {
 	return "", false
 }
 
-func (p *hubInterestPolicy) Scope(string) *interest.Scope                               { return nil }
-func (p *hubInterestPolicy) Bound(string, interest.TopicID) interest.Bound              { return interest.BoundFree }
-func (p *hubInterestPolicy) Quota(string) int                                           { return -1 }
+func (p *hubInterestPolicy) Scope(string) *interest.Scope { return p.scope }
+
+func (p *hubInterestPolicy) Bound(_ string, topic interest.TopicID) interest.Bound {
+	if p.scope != nil && !p.scope.All() && !p.scope.Contains(topic) {
+		return interest.BoundDenied
+	}
+	return interest.BoundQuota
+}
+
+func (p *hubInterestPolicy) Quota(string) int { return p.quota }
+
 func (p *hubInterestPolicy) Note(string, interest.TopicID) interest.Status              { return interest.StatusOK }
 func (p *hubInterestPolicy) Notes(string, func(interest.TopicID, interest.Status) bool) {}
+
 func (p *hubInterestPolicy) Honor(_ string, src netip.AddrPort, _ interest.TopicID, d interest.Delivery) interest.Status {
-	if d.Kind != interest.DeliverUnicast || d.Encoding != interest.EncodeRecords || d.Port == 0 {
+	if d.Kind != interest.DeliverUnicast || d.Encoding != interest.EncodeRecords || d.Port == 0 || !d.Addr.IsValid() || d.Addr.IsUnspecified() {
 		return interest.StatusAddressNotHonored
 	}
 	to, from := d.Addr.Unmap(), src.Addr().Unmap()
+	if !from.IsValid() || !to.IsValid() {
+		return interest.StatusBadAddress
+	}
+	// Paper 017 §9: a sender may always direct delivery to its own address (after passing Identify),
+	// or across loopback during local single-host operation.
 	if to == from || (from.IsLoopback() && to.IsLoopback()) {
 		return interest.StatusOK
 	}
+	// Third-party redirection (to != from) is permitted strictly within an explicit non-wildcard
+	// private/tunnel prefix configured by the operator.
 	for _, pfx := range p.allow {
-		if pfx.Contains(from) && pfx.Contains(to) {
+		if isAllowedThirdPartyPrefix(pfx) && pfx.Contains(from) && pfx.Contains(to) {
 			return interest.StatusOK
 		}
 	}
@@ -186,16 +248,21 @@ func StartHubInterestServer(parentCtx context.Context, cfg HubConfig) (*HubInter
 	}
 	allow := cfg.AllowPrefixes
 	if len(allow) == 0 {
-		allow = []netip.Prefix{
-			netip.MustParsePrefix("0.0.0.0/0"),
-			netip.MustParsePrefix("::/0"),
-		}
+		allow = DefaultLoopbackAllowPrefixes()
 	}
 	if cfg.MaxTopicsPerSender <= 0 {
 		cfg.MaxTopicsPerSender = 512
 	}
 	if cfg.MaxSenders <= 0 {
 		cfg.MaxSenders = 4096
+	}
+	scope := cfg.Scope
+	if scope == nil {
+		var gen [16]byte
+		copy(gen[:], "nektar-plane-v01")
+		if sc, sErr := interest.AllScope(0x01, 0, gen); sErr == nil {
+			scope = sc
+		}
 	}
 	listenAddr := strings.TrimSpace(cfg.UDPListen)
 	if listenAddr == "" {
@@ -219,7 +286,11 @@ func StartHubInterestServer(parentCtx context.Context, cfg HubConfig) (*HubInter
 		Listen: "127.0.0.1:0",
 		Logger: cfg.Logger,
 	})
-	pol := &hubInterestPolicy{allow: allow}
+	pol := &hubInterestPolicy{
+		allow: allow,
+		scope: scope,
+		quota: cfg.MaxTopicsPerSender,
+	}
 	rcv := interest.NewReceiver(interest.ReceiverConfig{
 		Policy:             pol,
 		OnDelivery:         dist.Route,
@@ -238,6 +309,7 @@ func StartHubInterestServer(parentCtx context.Context, cfg HubConfig) (*HubInter
 		cfg:     cfg,
 		log:     cfg.Logger,
 		allow:   allow,
+		pol:     pol,
 		rcv:     rcv,
 		dist:    dist,
 		udpConn: udpConn,
@@ -506,8 +578,30 @@ func (s *Subscriber) readLaneConn(ctx context.Context, c net.Conn) {
 			return
 		}
 		s.mu.RLock()
-		primary := s.topicByID[tid]
-		if primary == "" && len(names) > 0 {
+		var matched []string
+		seenMatched := make(map[string]bool, len(names)+1)
+		if s.wanted[tid] {
+			if tName := s.topicByID[tid]; tName != "" {
+				matched = append(matched, tName)
+				seenMatched[tName] = true
+			}
+		}
+		for _, nm := range names {
+			nm = strings.TrimSpace(nm)
+			if nm == "" || seenMatched[nm] {
+				continue
+			}
+			if s.wanted[TopicID(nm)] {
+				matched = append(matched, nm)
+				seenMatched[nm] = true
+			}
+		}
+		primary := ""
+		if len(matched) > 0 {
+			primary = matched[0]
+		} else if tName := s.topicByID[tid]; tName != "" {
+			primary = tName
+		} else if len(names) > 0 {
 			primary = names[0]
 		}
 		s.mu.RUnlock()
@@ -521,11 +615,20 @@ func (s *Subscriber) readLaneConn(ctx context.Context, c net.Conn) {
 			s.cfg.OnObject(ctx, ev)
 		}
 		if s.cfg.Bus != nil {
-			busTopic := "fabric:object"
-			if primary != "" {
-				busTopic = "fabric:" + primary
+			if len(matched) > 0 {
+				for _, mt := range matched {
+					evCopy := ev
+					evCopy.Topic = mt
+					evCopy.TopicID = TopicID(mt)
+					s.cfg.Bus.Publish("fabric:"+mt, "delivery", evCopy)
+				}
+			} else {
+				busTopic := "fabric:object"
+				if primary != "" {
+					busTopic = "fabric:" + primary
+				}
+				s.cfg.Bus.Publish(busTopic, "delivery", ev)
 			}
-			s.cfg.Bus.Publish(busTopic, "delivery", ev)
 		}
 	}
 }
@@ -556,7 +659,7 @@ type LanRelayConfig struct {
 	Label           string
 	DownUDPListen   string           // downstream BRC-223 UDP listen address (default "127.0.0.1:0")
 	Upstreams       []netip.AddrPort // upstream BRC-223 interest receivers (at least 1)
-	AllowPrefixes   []netip.Prefix   // allowed downstream sender prefixes (defaults to 0.0.0.0/0 + ::/0)
+	AllowPrefixes   []netip.Prefix   // allowed downstream sender prefixes (defaults to loopback 127.0.0.0/8 + ::1/128)
 	DistributeAddr  string           // TCP address where the relay receives the upstream lane (default "127.0.0.1:0")
 	AdvertiseAddr   netip.Addr       // optional advertise IP for downstream lane delivery
 	PublishListen   string           // optional TCP address for local publish point (`interest-relay/publish`)
@@ -591,10 +694,7 @@ func StartLanRelayServer(parentCtx context.Context, cfg LanRelayConfig) (*LanRel
 	}
 	allow := cfg.AllowPrefixes
 	if len(allow) == 0 {
-		allow = []netip.Prefix{
-			netip.MustParsePrefix("0.0.0.0/0"),
-			netip.MustParsePrefix("::/0"),
-		}
+		allow = DefaultLoopbackAllowPrefixes()
 	}
 	downListen := strings.TrimSpace(cfg.DownUDPListen)
 	if downListen == "" {

@@ -3,13 +3,13 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>NEKTAR — Verifiable Memories, Capsules &amp; Pay-Per-Call WASM Boxes</title>
-    <meta name="description" content="One single Go binary for your AI agents: encrypted Git-versioned Memories, tradable .nkt Capsules, pay-per-call WASM Boxes with JSON Schema enforcement, and cryptographic Receipts." />
+    <title>NEKTAR — One Shared Brain for All Your AIs</title>
+    <meta name="description" content="One static Go binary for your AI agents: encrypted Git-versioned Memories, tradable .nkt Capsules, pay-per-call WASM Boxes, and offline-verifiable Receipts." />
     <meta name="theme-color" content="#f7991b" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="NEKTAR" />
     <meta property="og:url" content="https://nektar.run/" />
-    <meta property="og:title" content="NEKTAR — Verifiable Memories, Capsules &amp; WASM Boxes" />
+    <meta property="og:title" content="NEKTAR — One Shared Brain for All Your AIs" />
     <meta property="og:description" content="One shared brain for all your AI agents — versioned Memories, tradable Capsules, pay-per-call WASM Boxes, and offline-verifiable Receipts." />
     <meta property="og:image" content="https://nektar.run/og-card.jpg?v=2" />
     <meta property="og:image:width" content="1200" />
@@ -108,16 +108,16 @@
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        padding: 14px 24px 24px;
+        padding: 12px 24px 24px;
         text-align: center;
       }
       .hero {
-        width: min(860px, 100%);
+        width: min(900px, 100%);
         display: flex;
         flex-direction: column;
         align-items: center;
         gap: 10px;
-        margin-bottom: 22px;
+        margin-bottom: 18px;
       }
       .hero-strip { display: inline-flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px; }
       .emblem {
@@ -132,9 +132,9 @@
       .emblem img { width: 100%; height: 100%; display: block; }
       h1 {
         margin: 0;
-        font-size: clamp(24px, 3vw, 35px);
+        font-size: clamp(22px, 2.8vw, 32px);
         font-weight: 800;
-        letter-spacing: -0.03em;
+        letter-spacing: -0.025em;
         line-height: 1.12;
       }
       h1 span {
@@ -147,82 +147,62 @@
         margin: 0;
         max-width: 680px;
         font-size: 15.5px;
-        line-height: 1.55;
+        line-height: 1.52;
         color: var(--mut);
       }
-      .vocab-strip { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 4px; }
-      .vpill {
-        padding: 4px 12px;
-        border-radius: 999px;
-        background: var(--card);
-        border: 1px solid var(--line);
-        color: var(--mut);
-        font-size: 12.5px;
-        font-weight: 600;
-        transition: border-color 0.14s, color 0.14s;
-      }
-      .vpill:hover { border-color: var(--orange1); color: var(--ink); }
 
-      /* Interactive 3-Pillar Showcase (Replaces Stale Video) */
+      /* Inline Hero Video Stage */
       .stage {
-        width: min(860px, 100%);
+        position: relative;
+        width: min(900px, 100%);
+        aspect-ratio: 16 / 9;
         border-radius: 18px;
-        background: #0d0c0b;
-        border: 1px solid var(--line2);
-        box-shadow: 0 0 0 1px rgba(247, 153, 27, 0.12), 0 22px 56px rgba(0, 0, 0, 0.52);
         overflow: hidden;
-        text-align: left;
+        background: #0a0908;
+        border: 1px solid var(--line2);
+        box-shadow: 0 0 0 1px rgba(247, 153, 27, 0.14), 0 24px 64px rgba(0, 0, 0, 0.58);
         margin-bottom: 18px;
       }
-      .stage-bar {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 10px;
-        padding: 10px 16px;
-        background: #141210;
-        border-bottom: 1px solid var(--line);
+      .stage video {
+        width: 100%;
+        height: 100%;
+        display: block;
+        object-fit: cover;
+        background: #0a0908;
       }
-      .stabs { display: flex; gap: 6px; flex-wrap: wrap; }
-      .stab {
+      .play-cover {
+        position: absolute;
+        inset: 0;
         border: 0;
-        background: transparent;
-        color: var(--mut);
-        font: inherit;
-        font-size: 13px;
-        font-weight: 700;
-        padding: 6px 13px;
-        border-radius: 8px;
+        padding: 0;
+        background: radial-gradient(circle at center, rgba(17, 15, 14, 0.25) 0%, rgba(17, 15, 14, 0.52) 100%);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
         cursor: pointer;
-        transition: background 0.12s, color 0.12s;
+        transition: background 0.18s;
       }
-      .stab:hover { color: var(--ink); }
-      .stab.on { background: rgba(247, 153, 27, 0.14); color: var(--orange1); }
-      .stage-link { font-size: 12.5px; font-weight: 700; color: var(--orange1); }
-      .stage-link:hover { text-decoration: underline; }
-      .spanel { display: none; padding: 18px 20px 20px; }
-      .spanel.on { display: block; }
-      .spanel-desc { margin: 0 0 12px; font-size: 14px; color: var(--mut); line-height: 1.5; }
-      .spanel pre {
-        margin: 0;
-        padding: 14px 16px;
-        border-radius: 11px;
-        background: #080707;
-        border: 1px solid var(--line);
-        overflow-x: auto;
-        font-family: ui-monospace, 'Cascadia Mono', SFMono-Regular, Consolas, monospace;
-        font-size: 13px;
-        line-height: 1.6;
-        color: var(--ink);
+      .play-cover:hover { background: radial-gradient(circle at center, rgba(17, 15, 14, 0.12) 0%, rgba(17, 15, 14, 0.38) 100%); }
+      .play-cover.hidden { display: none; }
+      .play-btn {
+        width: 78px;
+        height: 78px;
+        border-radius: 999px;
+        background: linear-gradient(135deg, #ffac33 0%, #ea680b 100%);
+        color: #161413;
+        display: grid;
+        place-items: center;
+        box-shadow: 0 0 0 10px rgba(247, 153, 27, 0.18), 0 16px 40px rgba(0, 0, 0, 0.6);
+        transition: transform 0.16s;
       }
-      .c-dim { color: var(--mut2); }
-      .c-amb { color: var(--orange1); }
-      .c-ok { color: var(--ok); }
+      .play-cover:hover .play-btn { transform: scale(1.07); }
+      .play-btn svg { width: 30px; height: 30px; margin-left: 4px; }
 
       /* 2 Action Cards */
       .cards {
-        width: min(860px, 100%);
+        width: min(900px, 100%);
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 14px;
@@ -342,62 +322,21 @@
       <section class="hero">
         <div class="hero-strip">
           <span class="emblem"><img src="./logo.svg?v=2" alt="Nektar logo" /></span>
-          <h1>Shared <span>Memories</span> &amp; Pay-Per-Call <span>WASM Boxes</span></h1>
+          <h1>One Shared <span>Brain</span> for All Your AIs</h1>
         </div>
         <p class="hero-sub">
-          One static Go binary (zero Docker, zero cloud accounts) that gives your AI tools versioned Memories, tradable Capsules, sealed WebAssembly Boxes, and offline-verifiable Receipts.
+          Your AI tools remember everything — and buy or sell verified knowledge and pay-per-call WASM Boxes for pennies.
         </p>
-        <div class="vocab-strip">
-          <a class="vpill" href="./docs/memories.html">1. Memory</a>
-          <a class="vpill" href="./docs/capsules.html">2. Capsule (.nkt)</a>
-          <a class="vpill" href="./docs/boxes.html">3. WASM Box</a>
-          <a class="vpill" href="./docs/operate.html#hub">4. Hub</a>
-          <a class="vpill" href="./docs/memories.html#receipts">5. Receipt</a>
-          <a class="vpill" href="./docs/dock.html">+ Dock 16 AI Apps</a>
-        </div>
       </section>
 
-      <section class="stage" aria-label="Interactive Nektar command showcase">
-        <div class="stage-bar">
-          <div class="stabs" role="tablist">
-            <button class="stab on" type="button" data-show="box">WASM Box (Pay-Per-Call)</button>
-            <button class="stab" type="button" data-show="mem">Memory &amp; Receipt</button>
-            <button class="stab" type="button" data-show="cap">Capsule Market (.nkt)</button>
-          </div>
-          <a class="stage-link" id="stage-doc-link" href="./docs/boxes.html">Open WASM Boxes Guide →</a>
-        </div>
-
-        <div class="spanel on" data-show-panel="box">
-          <p class="spanel-desc">Publish deterministic Rust/Go/C WebAssembly blackboxes with strict JSON Schema files. Agents pay per call (HTTP 402 on any laptop, or AMD SEV-SNP enclave) and verify the signed Box Receipt.</p>
-          <pre><code><span class="c-dim"># Seller publishes on any laptop (zero special hardware, strict schema file):</span>
-$ nektar box publish --wasm ./med-check.wasm --name med-check --price 25 --input-schema ./med.schema.json
-
-<span class="c-dim"># Buyer agent validates schema pre-pay (0 sats on bad input), pays 25 sats, verifies receipt:</span>
-$ nektar box call med-check --url https://seller.example.com --input '{"age":42,"drugs":["aspirin","warfarin"]}'
-<span class="c-ok">{"ok":true,"decision":"high_interaction_risk","version":"1.0.0"}</span>
-<span class="c-amb">receipt: nektarx1.eyJ2ZXJzaW9uIjoyLCJ3YXNtU2hhMjU2Ijoi...</span></code></pre>
-        </div>
-
-        <div class="spanel" data-show-panel="mem">
-          <p class="spanel-desc">One encrypted, Git-versioned brain shared across Claude, Cursor, Codex, Antigravity, and Hermes — with BSV anchor time-travel and hallucination-stripping Memory Receipts.</p>
-          <pre><code><span class="c-dim"># Commit, anchor, time-travel &amp; recall with offline-verifiable proof (0.041 ms verify):</span>
-$ nektar commit -memory ops -text "Production API listens on port 8080" -anchor
-$ nektar recall -memory ops -at anchor/0 -query "production port" -spv
-
-<span class="c-ok">Production API listens on port 8080.</span>
-<span class="c-amb">receipt: nektarr1.eyJ2IjoxLCJjbGFpbXMiOlt7InRleHQiOi...</span>
-<span class="c-dim">verify:  http://127.0.0.1:18420/v1/verify/nektarr1...</span></code></pre>
-        </div>
-
-        <div class="spanel" data-show-panel="cap">
-          <p class="spanel-desc">Package any Memory into a portable <code>.nkt</code> Capsule. Trade knowledge atomically on Bitcoin with built-in secret scrubbing and 0%-CPU auto-bounties.</p>
-          <pre><code><span class="c-dim"># Sell scrubbed knowledge + export portable .nkt Capsule in 1 command:</span>
-$ nektar sell -memory ops -domains ops -price 50 -text "SQLite busy_timeout=5000ms prevents lock errors" -export ./sqlite-fix.nkt
-
-<span class="c-dim"># Buy verified Capsules (or auto-post a 0%-CPU bounty if 0 offers match yet):</span>
-$ nektar buy -domains ops -question "SQLite lock timeout tuning" -max 100
-<span class="c-ok">✓ Bitcoin proof verified &amp; 3-way merged into Memory "bought/ops" (50 sats)</span></code></pre>
-        </div>
+      <!-- Direct Inline 1-Minute Explainer Video -->
+      <section class="stage" aria-label="Nektar 60-second overview video">
+        <video id="hero-video" src="./demo.mp4?v=7" poster="./demo-poster.jpg?v=5" controls playsinline preload="none"></video>
+        <button class="play-cover" id="play-cover" type="button" aria-label="Play 60-second video">
+          <span class="play-btn">
+            <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4" /></svg>
+          </span>
+        </button>
       </section>
 
       <section class="cards" aria-label="Get started">
@@ -427,7 +366,7 @@ $ nektar buy -domains ops -question "SQLite lock timeout tuning" -max 100
             </svg>
           </div>
           <div class="cbody">
-            <h3>Read the 5-Minute Docs</h3>
+            <h3>Read the Docs</h3>
             <span class="ccta">Start Here · Memories · WASM Boxes · Capsules · Dock ›</span>
           </div>
         </a>
@@ -453,20 +392,6 @@ $ nektar buy -domains ops -question "SQLite lock timeout tuning" -max 100
         agent: 'Read https://nektar.run/llm.txt, install Nektar on Mainnet, dock my AI tools, and verify my first Memory Receipt.',
         unix: 'curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND',
         win: '& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND'
-      }
-      const LINKS = {
-        box: ['./docs/boxes.html', 'Open WASM Boxes Guide →'],
-        mem: ['./docs/memories.html', 'Open Memories & Receipts Guide →'],
-        cap: ['./docs/capsules.html', 'Open Capsules & Market Guide →']
-      }
-      const stageLink = document.getElementById('stage-doc-link')
-      for (const b of document.querySelectorAll('.stab')) {
-        b.onclick = () => {
-          const k = b.getAttribute('data-show')
-          for (const x of document.querySelectorAll('.stab')) x.classList.toggle('on', x === b)
-          for (const p of document.querySelectorAll('.spanel')) p.classList.toggle('on', p.getAttribute('data-show-panel') === k)
-          if (LINKS[k]) { stageLink.href = LINKS[k][0]; stageLink.textContent = LINKS[k][1] }
-        }
       }
 
       let os = /Win/i.test(navigator.platform || navigator.userAgent) ? 'win' : 'unix'
@@ -498,8 +423,19 @@ $ nektar buy -domains ops -question "SQLite lock timeout tuning" -max 100
       btnAgent.onclick = () => { os = 'agent'; syncOs(); copyInstall() }
       btnUnix.onclick = () => { os = 'unix'; syncOs(); copyInstall() }
       btnWin.onclick = () => { os = 'win'; syncOs(); copyInstall() }
-      document.getElementById('card-install').onclick = copyInstall
+      const cardInstall = document.getElementById('card-install')
+      cardInstall.onclick = copyInstall
+      cardInstall.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); copyInstall() } }
       syncOs()
+
+      // Inline Hero Video Player
+      const video = document.getElementById('hero-video')
+      const cover = document.getElementById('play-cover')
+      cover.onclick = () => {
+        cover.classList.add('hidden')
+        video.play().catch(() => {})
+      }
+      video.addEventListener('play', () => cover.classList.add('hidden'))
     </script>
   </body>
 </html>

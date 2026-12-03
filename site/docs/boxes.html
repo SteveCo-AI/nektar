@@ -8,114 +8,65 @@
   <meta name="theme-color" content="#f7991b" />
   <link rel="canonical" href="https://nektar.run/docs/boxes.html" />
   <link rel="icon" type="image/svg+xml" href="../logo.svg" />
-  <link rel="stylesheet" href="./docs.css?v=3" />
+  <link rel="stylesheet" href="./docs.css?v=4" />
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="../index.html"><img src="../logo.svg" alt="nektar" /><span>NEKTAR.RUN</span></a>
+    <a class="brand" href="../index.html"><img src="../logo.svg" alt="nektar" /><span>NEKTAR</span></a>
     <nav class="nav-r">
       <a href="../index.html">Home</a>
       <a class="on" href="./index.html">Docs</a>
-      <a href="../llms.txt">llms.txt</a>
+      <a href="../llm.txt">llm.txt</a>
       <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
-      <a class="ai-pill" href="../llm.txt" title="Machine-readable setup guide for AI coding agents">AI Guide (llm.txt) ↗</a>
     </nav>
   </header>
 
   <div class="shell">
     <aside class="side">
       <div class="sgroup">
-        <div class="sg-lbl">Start</div>
+        <div class="sg-lbl">Getting Started</div>
         <a class="slink" href="./index.html">Start Here</a>
       </div>
       <div class="sgroup">
-        <div class="sg-lbl">Core Pillars</div>
+        <div class="sg-lbl">Core Concepts</div>
         <a class="slink" href="./memories.html">Memories &amp; Receipts</a>
         <a class="slink on" href="./boxes.html">WASM Boxes</a>
         <a class="slink" href="./capsules.html">Capsules &amp; Market</a>
       </div>
       <div class="sgroup">
-        <div class="sg-lbl">Connect &amp; Operate</div>
+        <div class="sg-lbl">Guides</div>
         <a class="slink" href="./dock.html">Dock Your AI Apps</a>
         <a class="slink" href="./operate.html">Mainnet, Hubs &amp; CLI</a>
       </div>
       <div class="sgroup">
-        <div class="sg-lbl">AI &amp; Specs</div>
-        <a class="slink" href="../llms.txt">llms.txt (Index) ↗</a>
-        <a class="slink" href="../llm.txt">llm.txt (Full Bootstrap) ↗</a>
+        <div class="sg-lbl">Resources</div>
+        <a class="slink" href="../llms.txt">llms.txt</a>
+        <a class="slink" href="../llm.txt">llm.txt</a>
         <a class="slink" href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Technical Specs ↗</a>
       </div>
     </aside>
 
     <main class="doc-main" id="content">
-      <span class="eyebrow">Core Pillar 2 · Pay-Per-Call Code</span>
       <h1>Pay-Per-Call WASM Boxes</h1>
-      <p class="lead">Give AI agents a deterministic calculator instead of letting them guess. Compile your rules from Rust, Go, C, or Zig into WebAssembly, attach a JSON Schema, and earn pennies per call — no Stripe, no API keys, no Docker.</p>
+      <p class="lead">Think of a Box like a vending machine for code: compile your rules from Rust, Go, C, or Zig into WebAssembly, attach a JSON Schema, and earn pennies per call — no Stripe, no API keys, no source code leaked.</p>
 
-      <div class="analogy">
-        <b>Think of a Box like a vending machine for code:</b> callers put JSON in, pay a few sats (pennies), and get a cryptographically signed answer — without ever seeing your source code or installing anything.
+      <h2 id="try">60-Second Demo</h2>
+      <p>Try the built-in deterministic demo Box right on your laptop. Notice how bad input (<code>{}</code>) is rejected <strong>before payment (0 sats spent)</strong>:</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code># 1. Publish the built-in demo Box
+nektar box publish --demo --name my-box --price 10
+
+# 2. Call with valid JSON → returns output + signed nektarx1.* Box Receipt
+nektar box call my-box --url http://127.0.0.1:18420 --input '{"score":88}'
+# → {"output":"{\"ok\":true,\"decision\":\"approved\",\"engine\":\"nektar-blackbox-v2\",\"inputBytes\":12}","receipt":"nektarx1.&lt;token&gt;"}
+
+# 3. Call with empty JSON → blocked pre-pay with HTTP 400 (0 sats spent)
+nektar box call my-box --url http://127.0.0.1:18420 --input '{}'</code></pre>
       </div>
 
-      <div class="quick-nav">
-        <a class="qpill" href="#try">60-Second Demo</a>
-        <a class="qpill" href="#modes">Hosted vs. Enclave</a>
-        <a class="qpill" href="#publish">Publish Your Own</a>
-        <a class="qpill" href="#call">Call &amp; Verify</a>
-        <a class="qpill" href="#api">HTTP &amp; MCP API</a>
-      </div>
-
-      <h2 id="try">Try a Box Right Now (60 Seconds, Any Laptop)</h2>
-      <p>No compiler needed for your first test — Nektar ships with a built-in deterministic demo Box (<code>--demo</code>) and a strict input schema.</p>
-
-      <div class="steps">
-        <div class="step">
-          <div class="step-num">1</div>
-          <div class="step-body">
-            <div class="step-title">Publish the built-in demo Box</div>
-            <div class="code-wrap">
-              <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-              <pre><code>nektar box publish --demo --name my-box --price 10</code></pre>
-            </div>
-          </div>
-        </div>
-
-        <div class="step">
-          <div class="step-num">2</div>
-          <div class="step-body">
-            <div class="step-title">Call it with valid JSON &amp; inspect the signed receipt</div>
-            <div class="code-wrap">
-              <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-              <pre><code>nektar box call my-box --url http://127.0.0.1:18420 --input '{"score":88}'</code></pre>
-            </div>
-            <div class="out-wrap">
-              <div class="out-head">✓ Expected JSON output</div>
-              <pre><code>{
-  "output": "{\"ok\":true,\"decision\":\"approved\",\"engine\":\"nektar-blackbox-v2\",\"inputBytes\":12}",
-  "receipt": "nektarx1.&lt;signed-box-receipt&gt;"
-}</code></pre>
-            </div>
-          </div>
-        </div>
-
-        <div class="step">
-          <div class="step-num">3</div>
-          <div class="step-body">
-            <div class="step-title">Watch bad input get blocked BEFORE payment (0 sats spent)</div>
-            <p>The demo schema requires a non-empty JSON object (<code>minProperties: 1</code>). Send <code>{}</code> and Nektar refuses it before spending a single sat:</p>
-            <div class="code-wrap">
-              <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-              <pre><code>nektar box call my-box --url http://127.0.0.1:18420 --input '{}'</code></pre>
-            </div>
-            <div class="out-wrap err">
-              <div class="out-head">✗ Rejected pre-pay (HTTP 400 · 0 sats spent)</div>
-              <pre><code>error: input failed box JSON Schema validation (object requires at least 1 property)</code></pre>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <h2 id="modes">Choose Your Execution Mode</h2>
-      <p>Every Box runs inside a locked-down WebAssembly sandbox with zero internet access, zero disk access, and hard RAM &amp; time limits. Most sellers start with <strong>Hosted HTTP 402</strong> on a normal laptop or $5 VPS; sensitive workloads can upgrade to hardware-encrypted <strong>AMD SEV-SNP Private Enclaves</strong>.</p>
+      <h2 id="modes">Execution Modes</h2>
+      <p>Every Box runs inside a locked-down pure-Go WebAssembly sandbox (<code>wazero</code>) with zero internet access, zero disk access, max 64 MiB RAM, and max 5 s runtime. Most sellers use <strong>Hosted HTTP 402</strong> on any laptop or $5 VPS; privacy-critical workloads can opt into hardware-encrypted <strong>AMD SEV-SNP Enclaves</strong>.</p>
 
       <div class="tbl-wrap">
         <table>
@@ -123,43 +74,43 @@
             <tr>
               <th>Mode</th>
               <th>Flag</th>
-              <th>Hardware Needed</th>
-              <th>Code Hidden?</th>
-              <th>Input Private From Seller?</th>
-              <th>Works If Seller Offline?</th>
+              <th>Hardware</th>
+              <th>Code Hidden</th>
+              <th>Input Private</th>
+              <th>Offline Caller</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td><strong>Hosted HTTP 402</strong> (Default)</td>
               <td><code>--mode hosted</code></td>
-              <td><strong>None</strong> (any laptop / $5 VPS)</td>
-              <td>Yes (never leaves seller)</td>
-              <td>No (like any API)</td>
+              <td>None (any laptop / $5 VPS)</td>
+              <td>Yes</td>
+              <td>No</td>
               <td>No</td>
             </tr>
             <tr>
-              <td><strong>Private Enclave</strong> (AMD SEV-SNP)</td>
+              <td><strong>Private Enclave</strong> (SEV-SNP)</td>
               <td><code>--mode tee-only</code></td>
-              <td>Buyer needs SEV-SNP VM; Seller needs none</td>
-              <td>Yes (encrypted CPU RAM)</td>
-              <td><strong>Yes (100%)</strong></td>
-              <td><strong>Yes</strong> (cached in RAM)</td>
+              <td>Buyer SEV-SNP VM</td>
+              <td>Yes</td>
+              <td>Yes (100%)</td>
+              <td>Yes (cached)</td>
             </tr>
             <tr>
               <td><strong>Hybrid</strong></td>
               <td><code>--mode both</code></td>
-              <td>Optional (auto-upgrades if SEV-SNP present)</td>
+              <td>Optional auto-upgrade</td>
               <td>Yes</td>
-              <td>Yes on SEV-SNP</td>
-              <td>Yes on SEV-SNP</td>
+              <td>On SEV-SNP</td>
+              <td>On SEV-SNP</td>
             </tr>
           </tbody>
         </table>
       </div>
 
-      <h2 id="publish">Publish Your Own WASM Box</h2>
-      <p>Compile any pure function (pricing engine, tax calculator, drug-interaction check, risk scorer) to WebAssembly (<code>stdin → stdout</code>), write a small JSON Schema file, and publish. For safety, custom <code>--wasm</code> binaries <strong>require</strong> <code>--input-schema</code> (or <code>--input-regex</code>) so callers can never waste sats on malformed requests.</p>
+      <h2 id="publish">Publish Your Own Box</h2>
+      <p>Compile any pure <code>stdin → stdout</code> function to WASI WebAssembly (<code>wasm32-wasip1</code>). Custom <code>--wasm</code> binaries require <code>--input-schema</code> (or <code>--input-regex</code>) so callers never waste sats on malformed inputs.</p>
 
       <div class="code-wrap">
         <div class="code-head"><span>med.input.schema.json</span><button class="cp-btn" type="button">Copy</button></div>
@@ -183,7 +134,7 @@
 
         <div class="tab-panel on" data-panel="hosted">
           <div class="code-wrap">
-            <div class="code-head"><span>shell — zero special hardware required</span><button class="cp-btn" type="button">Copy</button></div>
+            <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
             <pre><code>nektar box publish \
   --wasm ./med-check.wasm \
   --name med-check \
@@ -196,9 +147,8 @@
 
         <div class="tab-panel" data-panel="tee">
           <div class="code-wrap">
-            <div class="code-head"><span>shell — strict fail-closed AMD SEV-SNP pinning</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code># Pin the 96-hex SHA-384 launch measurement from deploy/confidential-vm/build-uki.sh
-nektar box publish \
+            <div class="code-head"><span>shell — pin SHA-384 launch measurement</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code>nektar box publish \
   --wasm ./med-check.wasm \
   --name med-check \
   --price 25 \
@@ -209,7 +159,7 @@ nektar box publish \
 
         <div class="tab-panel" data-panel="both">
           <div class="code-wrap">
-            <div class="code-head"><span>shell — SEV-SNP when present, HTTP 402 on normal laptops</span><button class="cp-btn" type="button">Copy</button></div>
+            <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
             <pre><code>nektar box publish \
   --wasm ./med-check.wasm \
   --name med-check \
@@ -221,67 +171,51 @@ nektar box publish \
         </div>
       </div>
 
-      <h2 id="call">Call a Remote Box &amp; Verify the Receipt</h2>
-      <p>Callers (or AI agents via the <code>callBox</code> MCP tool) automatically fetch the Box's signed schema, validate input locally before paying, settle atomically, and verify the returned <strong>Box Receipt (<code>nektarx1.*</code>)</strong> offline.</p>
-
+      <h2 id="call">Call &amp; Verify Receipt</h2>
+      <p><code>nektar box call</code> (or the <code>callBox</code> MCP tool) fetches the signed schema, validates input locally before paying, settles atomically, and verifies the signed <code>nektarx1.*</code> receipt offline.</p>
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
         <pre><code>nektar box call med-check \
   --url https://seller.example.com \
   --input '{"age":42,"drugs":["aspirin","warfarin"]}' \
-  --max-sats 50</code></pre>
+  --max-sats 50
+
+# Verify any Box Receipt offline:
+nektar verify -token "nektarx1.&lt;token&gt;"</code></pre>
       </div>
 
-      <p>Every Box Receipt cryptographically binds the exact <code>version</code>, <code>commitHash</code>, <code>wasmSha256</code>, <code>inputSha256</code>, <code>outputSha256</code>, and <code>paymentTxid</code> — verify any receipt offline with <code>nektar verify -token "nektarx1.&lt;token&gt;"</code>.</p>
-
-      <h2 id="api">HTTP &amp; MCP Endpoints</h2>
+      <h2 id="api">HTTP &amp; MCP API</h2>
       <div class="tbl-wrap">
         <table>
           <thead>
             <tr>
               <th>Endpoint / Tool</th>
-              <th>Purpose</th>
+              <th>Behavior</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td><code>GET /v1/boxes/catalog</code></td>
-              <td>Public catalog exposing signed manifests, prices, execution modes, and <code>inputSchema</code> / <code>outputSchema</code> (never exposes <code>.wasm</code> or keys).</td>
+              <td>Returns signed manifests, prices, modes, and JSON Schemas (never exposes <code>.wasm</code> or keys).</td>
             </tr>
             <tr>
               <td><code>POST /v1/boxes/invoke</code></td>
-              <td>Hosted HTTP 402 execution: validates JSON Schema first (returns <code>400</code> pre-pay), confirms Bitcoin settlement synchronously, caches safe retries, and signs a <code>nektarx1.*</code> Box Receipt.</td>
+              <td>Hosted HTTP 402 execution: validates schema pre-pay (<code>400</code> on bad input), settles payment synchronously, signs <code>nektarx1.*</code> receipt.</td>
             </tr>
             <tr>
               <td><code>POST /v1/boxes/unseal</code></td>
-              <td>Private Enclave unseal: verifies the buyer VM's AMD certificate chain, non-debug state, pinned software hash, and one-time nonce before releasing the decryption key into encrypted RAM.</td>
+              <td>Verifies AMD SEV-SNP hardware attestation, non-debug state, pinned measurement, and nonce before releasing the key into encrypted RAM.</td>
             </tr>
             <tr>
-              <td>MCP: <code>publishBox</code> / <code>callBox</code></td>
-              <td>Direct AI agent tools (plus <code>listBoxes</code> &amp; <code>runBox</code> for local owned <code>.nkt</code> boxes).</td>
+              <td>MCP Tools</td>
+              <td><code>publishBox</code>, <code>callBox</code>, <code>listBoxes</code>, and <code>runBox</code>.</td>
             </tr>
           </tbody>
         </table>
       </div>
 
-      <h2>Common Questions</h2>
-      <div class="faq-list">
-        <details class="faq">
-          <summary>Which programming languages can I compile into a WASM Box?</summary>
-          <div class="faq-body">
-            <p>Any language that compiles to standard WASI WebAssembly (<code>wasm32-wasip1</code>) — including <strong>Rust</strong>, <strong>Go / TinyGo</strong>, <strong>C / C++</strong>, <strong>Zig</strong>, and <strong>AssemblyScript</strong>. Your program simply reads JSON from <code>stdin</code> and prints JSON to <code>stdout</code>.</p>
-          </div>
-        </details>
-        <details class="faq">
-          <summary>Can a buggy or untrusted Box crash my machine or read my files?</summary>
-          <div class="faq-body">
-            <p><strong>No.</strong> Every Box runs inside a pure-Go <code>wazero</code> sandbox with zero network access, zero filesystem access, hard RAM caps (max 64 MiB), hard timeouts (max 5 s), safe linear-time regex (Go-RE2), and automatic secret/PII scrubbing on outputs.</p>
-          </div>
-        </details>
-      </div>
-
-      <div class="callout ok">
-        <strong>Sandbox Guarantee:</strong> Pure-Go <code>wazero</code> engine · strict JSON Schema + Go-RE2 · automatic secret/PII output scrubbing · hard 64 MiB RAM &amp; 5 s execution caps.
+      <div class="hint ok">
+        <strong>Sandbox Guarantee:</strong> Pure-Go <code>wazero</code> · JSON Schema + Go-RE2 linear-time regex · automatic secret/PII scrubbing on outputs · 64 MiB RAM and 5 s timeout caps.
       </div>
 
       <nav class="pager" aria-label="Pagination">
@@ -296,6 +230,6 @@ nektar box publish \
       </nav>
     </main>
   </div>
-  <script src="./docs.js?v=3" defer></script>
+  <script src="./docs.js?v=4" defer></script>
 </body>
 </html>

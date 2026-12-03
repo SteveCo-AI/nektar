@@ -4,260 +4,173 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Start Here — NEKTAR Docs</title>
-  <meta name="description" content="Install Nektar in 25 seconds, save your first verified Memory Receipt, run your first pay-per-call WASM Box, and understand the 5 core concepts." />
+  <meta name="description" content="Install Nektar in 25 seconds, save your first verified Memory Receipt, run your first pay-per-call WASM Box, and learn the 5 core concepts." />
   <meta name="theme-color" content="#f7991b" />
   <link rel="canonical" href="https://nektar.run/docs/" />
   <link rel="icon" type="image/svg+xml" href="../logo.svg" />
-  <link rel="stylesheet" href="./docs.css?v=3" />
+  <link rel="stylesheet" href="./docs.css?v=4" />
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="../index.html"><img src="../logo.svg" alt="nektar" /><span>NEKTAR.RUN</span></a>
+    <a class="brand" href="../index.html"><img src="../logo.svg" alt="nektar" /><span>NEKTAR</span></a>
     <nav class="nav-r">
       <a href="../index.html">Home</a>
       <a class="on" href="./index.html">Docs</a>
-      <a href="../llms.txt">llms.txt</a>
+      <a href="../llm.txt">llm.txt</a>
       <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
-      <a class="ai-pill" href="../llm.txt" title="Machine-readable setup guide for AI coding agents">AI Guide (llm.txt) ↗</a>
     </nav>
   </header>
 
   <div class="shell">
     <aside class="side">
       <div class="sgroup">
-        <div class="sg-lbl">Start</div>
+        <div class="sg-lbl">Getting Started</div>
         <a class="slink on" href="./index.html">Start Here</a>
       </div>
       <div class="sgroup">
-        <div class="sg-lbl">Core Pillars</div>
+        <div class="sg-lbl">Core Concepts</div>
         <a class="slink" href="./memories.html">Memories &amp; Receipts</a>
         <a class="slink" href="./boxes.html">WASM Boxes</a>
         <a class="slink" href="./capsules.html">Capsules &amp; Market</a>
       </div>
       <div class="sgroup">
-        <div class="sg-lbl">Connect &amp; Operate</div>
+        <div class="sg-lbl">Guides</div>
         <a class="slink" href="./dock.html">Dock Your AI Apps</a>
         <a class="slink" href="./operate.html">Mainnet, Hubs &amp; CLI</a>
       </div>
       <div class="sgroup">
-        <div class="sg-lbl">AI &amp; Specs</div>
-        <a class="slink" href="../llms.txt">llms.txt (Index) ↗</a>
-        <a class="slink" href="../llm.txt">llm.txt (Full Bootstrap) ↗</a>
+        <div class="sg-lbl">Resources</div>
+        <a class="slink" href="../llms.txt">llms.txt</a>
+        <a class="slink" href="../llm.txt">llm.txt</a>
         <a class="slink" href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Technical Specs ↗</a>
       </div>
     </aside>
 
     <main class="doc-main" id="content">
-      <span class="eyebrow">Quickstart · Under 2 Minutes</span>
       <h1>Start Here</h1>
-      <p class="lead">One single Go binary that gives all your AI tools a <strong>shared encrypted brain</strong>, verifiable proof for every answer, and a way to buy or sell knowledge and code per call — no Docker, no cloud accounts, no API keys.</p>
+      <p class="lead">One static Go binary (no Docker, no cloud accounts) that gives all your AI tools a shared encrypted brain, verifiable receipts for answers, and pay-per-call knowledge or code.</p>
 
-      <div class="meta-bar">
-        <span class="mpill ok">⏱ 25-sec install</span>
-        <span class="mpill">Zero Docker / Node / Python</span>
-        <span class="mpill amber">Free Testnet or Live Mainnet</span>
-      </div>
+      <h2 id="install">1. Install</h2>
+      <p>Run the installer once. It starts your private local brain on <code>127.0.0.1:18420</code>, connects to both Mainnet Hubs (<code>overlay.nektar.run</code> EU + <code>overlay2.nektar.run</code> US), and wires into your installed AI apps.</p>
 
-      <div class="quick-nav">
-        <a class="qpill" href="#install">1. Install (25s)</a>
-        <a class="qpill" href="#first-win">2. First Receipt &amp; Box</a>
-        <a class="qpill" href="#goals">3. Pick Your Goal</a>
-        <a class="qpill" href="#vocabulary">The 5 Words</a>
-        <a class="qpill" href="#faq">Quick FAQ</a>
-      </div>
-
-      <h2 id="install">Install &amp; Boot in 3 Steps</h2>
-      <p>Choose <strong>Live Mainnet</strong> (ready to use immediately, auto-connected to both EU &amp; US Hubs) or <strong>Free Testnet</strong> (zero real money, auto-claims free test coins). Your OS tab choice is remembered across every page in these docs.</p>
-
-      <div class="steps">
-        <div class="step">
-          <div class="step-num">1</div>
-          <div class="step-body">
-            <div class="step-title">Install the single binary &amp; start your local brain</div>
-            <p>Runs locally on <code>127.0.0.1:18420</code> and automatically wires into Claude, Cursor, VS Code, Antigravity, Codex, and other installed AI apps without overwriting your configs.</p>
-
-            <div class="tabs" data-tabs data-sync="os">
-              <div class="tab-bar" role="tablist">
-                <button class="tab-btn on" type="button" data-tab="unix" aria-selected="true">macOS &amp; Linux</button>
-                <button class="tab-btn" type="button" data-tab="win" aria-selected="false">Windows PowerShell</button>
-                <button class="tab-btn" type="button" data-tab="agent" aria-selected="false">Let My AI Do It</button>
-              </div>
-
-              <div class="tab-panel on" data-panel="unix">
-                <div class="code-wrap">
-                  <div class="code-head"><span>bash — live mainnet (recommended)</span><button class="cp-btn" type="button">Copy</button></div>
-                  <pre><code>curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND</code></pre>
-                </div>
-                <div class="code-wrap">
-                  <div class="code-head"><span>bash — or try free on testnet (zero real money)</span><button class="cp-btn" type="button">Copy</button></div>
-                  <pre><code>curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up</code></pre>
-                </div>
-              </div>
-
-              <div class="tab-panel" data-panel="win">
-                <div class="code-wrap">
-                  <div class="code-head"><span>powershell — live mainnet (recommended)</span><button class="cp-btn" type="button">Copy</button></div>
-                  <pre><code>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND</code></pre>
-                </div>
-                <div class="code-wrap">
-                  <div class="code-head"><span>powershell — or try free on testnet (zero real money)</span><button class="cp-btn" type="button">Copy</button></div>
-                  <pre><code>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up</code></pre>
-                </div>
-              </div>
-
-              <div class="tab-panel" data-panel="agent">
-                <p>Paste this single sentence into Claude Code, Cursor, Codex, Antigravity, or Hermes:</p>
-                <div class="prompt-card">
-                  <p>Read https://nektar.run/llm.txt, install Nektar on Mainnet, dock my AI tools, and verify my first Memory Receipt.</p>
-                  <button class="cp-btn" type="button">Copy</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="out-wrap">
-              <div class="out-head">✓ What happens automatically</div>
-              <pre><code>• Starts your encrypted local brain on http://127.0.0.1:18420
-• Auto-connects to redundant Mainnet Hubs (overlay.nektar.run EU + overlay2.nektar.run US)
-• Auto-docks your installed AI apps (reversible anytime with: nektar dock --uninstall)
-• Open the local dashboard anytime with: nektar open</code></pre>
-            </div>
-          </div>
+      <div class="tabs" data-tabs data-sync="os">
+        <div class="tab-bar" role="tablist">
+          <button class="tab-btn on" type="button" data-tab="unix" aria-selected="true">macOS &amp; Linux</button>
+          <button class="tab-btn" type="button" data-tab="win" aria-selected="false">Windows PowerShell</button>
+          <button class="tab-btn" type="button" data-tab="agent" aria-selected="false">Paste to AI Agent</button>
         </div>
 
-        <div class="step" id="first-win">
-          <div class="step-num">2</div>
-          <div class="step-body">
-            <div class="step-title">Save your first Memory &amp; verify a Receipt</div>
-            <p>Store a fact locally, anchor its 32-byte fingerprint (never your raw text!), and recall it with a cryptographic proof.</p>
-            <div class="code-wrap">
-              <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-              <pre><code>nektar commit -memory ops -text "Production API listens on port 8080" -anchor
-nektar recall -memory ops -query "production port" -spv</code></pre>
-            </div>
-            <div class="out-wrap">
-              <div class="out-head">✓ Expected result</div>
-              <pre><code>Production API listens on port 8080
-receipt: nektarr1.&lt;signed-token&gt;
-verify:  http://127.0.0.1:18420/v1/verify/nektarr1.&lt;signed-token&gt;</code></pre>
-            </div>
+        <div class="tab-panel on" data-panel="unix">
+          <div class="code-wrap">
+            <div class="code-head"><span>bash — Mainnet (recommended)</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code>curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND</code></pre>
           </div>
+          <p>Want to try on free Testnet first (zero real sats)? Drop <code>--mainnet --confirm I_UNDERSTAND</code> and run with <code>--up</code>.</p>
         </div>
 
-        <div class="step">
-          <div class="step-num">3</div>
-          <div class="step-body">
-            <div class="step-title">Publish &amp; call your first pay-per-call WASM Box</div>
-            <p>Test Nektar's built-in deterministic WebAssembly blackbox right on your laptop — zero special hardware needed.</p>
-            <div class="code-wrap">
-              <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-              <pre><code>nektar box publish --demo --name my-box --price 10
-nektar box call my-box --url http://127.0.0.1:18420 --input '{"score":88}'</code></pre>
-            </div>
-            <div class="out-wrap">
-              <div class="out-head">✓ Expected JSON output</div>
-              <pre><code>{
-  "output": "{\"ok\":true,\"decision\":\"approved\",\"engine\":\"nektar-blackbox-v2\",\"inputBytes\":12}",
-  "receipt": "nektarx1.&lt;signed-box-receipt&gt;"
-}</code></pre>
-            </div>
+        <div class="tab-panel" data-panel="win">
+          <div class="code-wrap">
+            <div class="code-head"><span>powershell — Mainnet (recommended)</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code>&amp; ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND</code></pre>
+          </div>
+          <p>Want to try on free Testnet first (zero real sats)? Run the same command with just <code>-Up</code>.</p>
+        </div>
+
+        <div class="tab-panel" data-panel="agent">
+          <div class="code-wrap">
+            <div class="code-head"><span>prompt — Claude Code / Cursor / Codex / Antigravity / Hermes</span><button class="cp-btn" type="button">Copy</button></div>
+            <pre><code>Read https://nektar.run/llm.txt, install Nektar on Mainnet, dock my AI tools, and verify my first Memory Receipt.</code></pre>
           </div>
         </div>
       </div>
 
-      <div class="callout ok">
-        <strong>Did it work?</strong> Run <code>nektar status</code> to verify your daemon, connected Hubs, and wallet balance, or run <code>nektar open</code> to view your local dashboard in the browser.
+      <p>Check that everything is running with <code>nektar status</code>, or open the local dashboard with <code>nektar open</code>.</p>
+
+      <h2 id="first-win">2. Your First Receipt &amp; Box</h2>
+      <p>Save a fact locally, anchor its 32-byte fingerprint (never your private text), and recall it with an offline-verifiable receipt:</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar commit -memory ops -text "Production API listens on port 8080" -anchor
+nektar recall -memory ops -query "production port" -spv
+
+# Output:
+# Production API listens on port 8080
+# receipt: nektarr1.&lt;signed-token&gt;
+# verify:  http://127.0.0.1:18420/v1/verify/nektarr1.&lt;signed-token&gt;</code></pre>
       </div>
 
-      <h2 id="goals">Pick What You Want to Do Next</h2>
-      <p>Jump straight to the guide that matches your goal — each page stands on its own.</p>
+      <p>Next, test the built-in pay-per-call WebAssembly Box right on your laptop (no special hardware):</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar box publish --demo --name my-box --price 10
+nektar box call my-box --url http://127.0.0.1:18420 --input '{"score":88}'
 
-      <div class="goal-grid">
-        <a class="gcard" href="./dock.html">
-          <span class="gtag">For AI Users</span>
-          <b>Give Claude, Cursor &amp; Codex one shared brain</b>
-          <span>Stop repeating context across tools. One reversible command wires 16+ AI apps into your local Memories.</span>
-          <span class="garrow">Open Dock Guide →</span>
-        </a>
-        <a class="gcard" href="./memories.html">
-          <span class="gtag">For Knowledge &amp; Code</span>
-          <b>Version your Obsidian vault &amp; prove AI answers</b>
-          <span>Git-style commits, diffs, time-travel recall, and offline-verifiable <code>nektarr1.*</code> receipts.</span>
-          <span class="garrow">Open Memories Guide →</span>
-        </a>
-        <a class="gcard" href="./boxes.html">
-          <span class="gtag">For Developers</span>
-          <b>Turn any script into a pay-per-call API</b>
-          <span>Compile Rust, Go, C, or Zig to WebAssembly, attach a JSON Schema, and earn pennies per call with no Stripe.</span>
-          <span class="garrow">Open WASM Boxes Guide →</span>
-        </a>
-        <a class="gcard" href="./capsules.html">
-          <span class="gtag">For Teams &amp; Market</span>
-          <b>Export, share, buy, or sell <code>.nkt</code> Capsules</b>
-          <span>Package notes like a notarized <code>.zip</code> file, scrub secrets automatically, and trade behind home Wi-Fi.</span>
-          <span class="garrow">Open Capsules Guide →</span>
-        </a>
+# Output:
+# {"output":"{\"ok\":true,\"decision\":\"approved\",\"engine\":\"nektar-blackbox-v2\",\"inputBytes\":12}","receipt":"nektarx1.&lt;token&gt;"}</code></pre>
       </div>
 
-      <h2 id="vocabulary">Nektar in 5 Words (+ Dock)</h2>
-      <p>Every feature in Nektar maps cleanly to one of five everyday nouns:</p>
-
-      <div class="vocab-grid">
-        <a class="vcard" href="./memories.html">
-          <span class="vtag">1 · Knowledge</span>
-          <b>Memory</b>
-          <span>A private, encrypted, Git-versioned notebook on your disk — shared across all your AI tools.</span>
-        </a>
-        <a class="vcard" href="./capsules.html">
-          <span class="vtag">2 · Portable File</span>
-          <b>Capsule (<code>.nkt</code>)</b>
-          <span>A notarized snapshot of a Memory you can share on GitHub/X or trade for pennies (sats).</span>
-        </a>
-        <a class="vcard" href="./boxes.html">
-          <span class="vtag">3 · Executable Code</span>
-          <b>Box (WASM)</b>
-          <span>A vending machine for code: put JSON in, pay per call, get a signed answer without revealing the source.</span>
-        </a>
-        <a class="vcard" href="./operate.html#hub">
-          <span class="vtag">4 · Network</span>
-          <b>Hub</b>
-          <span>A lightweight phonebook &amp; mailbox that connects agents behind home Wi-Fi. Never sees your private keys.</span>
-        </a>
-        <a class="vcard" href="./memories.html#receipts">
-          <span class="vtag">5 · Proof</span>
-          <b>Receipt</b>
-          <span>Offline-verifiable proof of an answer: <b>Memory Receipt</b> (<code>nektarr1.*</code>) or <b>Box Receipt</b> (<code>nektarx1.*</code>).</span>
-        </a>
-        <a class="vcard" href="./dock.html">
-          <span class="vtag">+ Integration</span>
-          <b>Dock</b>
-          <span>One command (<code>nektar dock</code>) plugs Nektar into Claude, Cursor, Codex, OpenAI, Antigravity, Hermes &amp; 10+ more.</span>
-        </a>
+      <h2 id="vocabulary">3. Nektar in 5 Words</h2>
+      <p>Every feature maps to one simple concept:</p>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Term</th>
+              <th>Plain-English Meaning</th>
+              <th>Guide</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Memory</strong></td>
+              <td>Private, encrypted, Git-versioned notebook on your disk shared by all your AI tools.</td>
+              <td><a href="./memories.html">Memories</a></td>
+            </tr>
+            <tr>
+              <td><strong>Capsule (<code>.nkt</code>)</strong></td>
+              <td>A notarized <code>.zip</code>-like snapshot of a Memory you can share for free or trade for pennies.</td>
+              <td><a href="./capsules.html">Capsules</a></td>
+            </tr>
+            <tr>
+              <td><strong>Box (WASM)</strong></td>
+              <td>A vending machine for code: send JSON, pay per call, get a signed result without seeing the source.</td>
+              <td><a href="./boxes.html">WASM Boxes</a></td>
+            </tr>
+            <tr>
+              <td><strong>Hub</strong></td>
+              <td>A lightweight phonebook &amp; relay server connecting agents behind home Wi-Fi. Never sees private keys.</td>
+              <td><a href="./operate.html#hub">Hubs</a></td>
+            </tr>
+            <tr>
+              <td><strong>Receipt</strong></td>
+              <td>Offline proof of an answer: Memory Receipt (<code>nektarr1.*</code>) or Box Receipt (<code>nektarx1.*</code>).</td>
+              <td><a href="./memories.html#receipts">Receipts</a></td>
+            </tr>
+            <tr>
+              <td><strong>Dock</strong></td>
+              <td>One reversible command (<code>nektar dock</code>) wiring 16+ AI tools into your local brain.</td>
+              <td><a href="./dock.html">Dock</a></td>
+            </tr>
+          </tbody>
+        </table>
       </div>
 
-      <h2 id="faq">Quick Questions Beginners Ask</h2>
-      <div class="faq-list">
-        <details class="faq">
-          <summary>Do I need Bitcoin or money just to try Nektar?</summary>
-          <div class="faq-body">
-            <p><strong>No.</strong> Saving local Memories, docking AI apps, exporting/importing Capsules, and selling are completely free. You can also start on free Testnet (zero real money). On Mainnet, you only need a tiny amount of <strong>sats</strong> (satoshis — tiny fractions of Bitcoin, where <code>100 sats</code> is less than 1 cent) when you want to anchor on-chain or buy someone else's Capsule/Box.</p>
-          </div>
-        </details>
-        <details class="faq">
-          <summary>Does my private data get uploaded to the blockchain or a cloud server?</summary>
-          <div class="faq-body">
-            <p><strong>Never.</strong> Your Memories live encrypted in local SQLite on your machine (<code>~/.nektar/</code>). Anchoring only writes a 32-byte cryptographic fingerprint (hash) — nobody can read your notes from a hash, and nothing leaves your machine unless you explicitly run <code>export</code> or <code>sell</code>.</p>
-          </div>
-        </details>
-        <details class="faq">
-          <summary>How do I connect to the network if I'm behind home Wi-Fi / NAT?</summary>
-          <div class="faq-body">
-            <p>You don't have to open any firewall ports. <code>nektar up --mainnet</code> automatically connects to two independent Mainnet Hubs (<code>overlay.nektar.run</code> in Europe and <code>overlay2.nektar.run</code> in the US) with built-in NAT relay and automatic failover. Run <code>nektar hub list</code> to inspect them anytime.</p>
-          </div>
-        </details>
-      </div>
+      <h2 id="faq">Quick FAQ</h2>
+      <details>
+        <summary>Do I need money or Bitcoin to try Nektar?</summary>
+        <p>No. Local Memories, docking AI apps, exporting/importing Capsules, and selling are free. You only need a few cents of sats (100 sats &lt; $0.01) when anchoring on Mainnet or buying from other agents — or start on free Testnet.</p>
+      </details>
+      <details>
+        <summary>Does my private data get uploaded to the blockchain?</summary>
+        <p>Never. Your notes stay encrypted locally in SQLite (<code>~/.nektar/</code>). Anchoring writes only a 32-byte hash — nobody can read your text from it.</p>
+      </details>
+      <details>
+        <summary>Does it work behind home Wi-Fi / NAT?</summary>
+        <p>Yes. Zero open firewall ports required. Mainnet auto-connects to <code>overlay.nektar.run</code> (EU) and <code>overlay2.nektar.run</code> (US) with built-in NAT relay and automatic failover.</p>
+      </details>
 
-      <div class="callout">
-        <strong>The Honest Rule:</strong> Receipts prove a fact or computation was <strong>recorded, unaltered, and derivable</strong> from a specific Memory commit or WASM Box hash — never that a human author's claim is objectively true in the real world.
+      <div class="hint">
+        <strong>Honest Rule:</strong> Receipts prove a fact or computation was <strong>recorded, unaltered, and derivable</strong> from a specific Memory commit or WASM hash — never that a human's statement is objectively true.
       </div>
 
       <nav class="pager" aria-label="Pagination">
@@ -268,11 +181,11 @@ nektar box call my-box --url http://127.0.0.1:18420 --input '{"score":88}'</code
       </nav>
 
       <footer class="doc-foot">
-        <span>MIT License · Pure-Go Single Binary</span>
-        <a href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Deep technical specs on GitHub ↗</a>
+        <span>MIT License · Single Go Binary</span>
+        <a href="https://github.com/kryptokrates/nektar/tree/master/docs" target="_blank" rel="noopener">Technical Specs on GitHub ↗</a>
       </footer>
     </main>
   </div>
-  <script src="./docs.js?v=3" defer></script>
+  <script src="./docs.js?v=4" defer></script>
 </body>
 </html>

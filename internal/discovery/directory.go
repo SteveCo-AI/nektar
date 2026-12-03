@@ -42,6 +42,7 @@ func DefaultSeedSpecs(network string) []SeedHubSpec {
 	case "main":
 		return []SeedHubSpec{
 			{URL: "https://overlay.nektar.run", Name: "overlay.nektar.run", Topics: []string{"general", "bsv", "agents"}},
+			{URL: "https://overlay2.nektar.run", Name: "overlay2.nektar.run", Topics: []string{"general", "bsv", "agents"}},
 		}
 	default:
 		return nil

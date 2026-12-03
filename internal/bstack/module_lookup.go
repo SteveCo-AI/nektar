@@ -559,18 +559,37 @@ func (s *MarketLookupService) SetSeq(outpointKey string, seq int64) {
 	s.mu.Unlock()
 }
 
-// PruneExpired evicts all expired records from the in-memory lookup index to bound RAM usage.
+// PruneExpired evicts all expired records from the in-memory lookup index, rows journal,
+// and underlying durable overlay storage so fresh BRC-88 GASP peers never pull dead offers.
 func (s *MarketLookupService) PruneExpired(nowMs int64) int {
+	type expiredItem struct {
+		op    transaction.Outpoint
+		topic string
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	pruned := 0
+	var expired []expiredItem
 	for k, rec := range s.records {
 		if rec.exp > 0 && rec.exp < nowMs {
+			expired = append(expired, expiredItem{op: rec.outpoint, topic: rec.topic})
 			s.removeRecordLocked(k)
-			pruned++
 		}
 	}
-	return pruned
+	jDel := s.onJournalDel
+	evictFn := s.onStorageEvict
+	s.mu.Unlock()
+
+	if len(expired) > 0 && (jDel != nil || evictFn != nil) {
+		ctx := context.Background()
+		for _, item := range expired {
+			if jDel != nil {
+				jDel(item.op)
+			}
+			if evictFn != nil {
+				evictFn(ctx, item.op, item.topic)
+			}
+		}
+	}
+	return len(expired)
 }
 
 func (s *MarketLookupService) OutputAdmittedByTopic(ctx context.Context, payload *module.OutputAdmittedByTopic) error {
@@ -619,6 +638,13 @@ func (s *MarketLookupService) Restore(ctx context.Context, outputs []module.Outp
 		}
 	}
 	s.restored.Store(true)
+	// Immediately evict already-expired offers/wants restored from SQLite so fresh GASP peers never re-pull them.
+	if pruned := s.PruneExpired(time.Now().UnixMilli()); pruned > 0 {
+		n -= pruned
+		if n < 0 {
+			n = 0
+		}
+	}
 	return n, nil
 }
 

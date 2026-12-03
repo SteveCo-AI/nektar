@@ -45,8 +45,9 @@ type CarrierPostageConfig struct {
 	Width          int
 	OutputSats     uint64
 	Ahead          uint32
-	Fund           CarrierFundFunc
-	VerifyRoot     func(ctx context.Context, root *chainhash.Hash, height uint32) bool
+	Fund        CarrierFundFunc
+	LookupProof func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool)
+	VerifyRoot  func(ctx context.Context, root *chainhash.Hash, height uint32) bool
 	LoadState      func() (PersistedCarrierTrees, bool)
 	SaveState      func(PersistedCarrierTrees) error
 	PublishTree    func(ctx context.Context, topic string, treeBEEF []byte)
@@ -337,17 +338,57 @@ func (p *CarrierPostage) SpendSlot(ctx context.Context, protoWallet sdkwallet.In
 	return treeTx, vout, nil
 }
 
+// stripMinedFundAncestors returns a shallow clone of a mined funding-tree tx whose
+// MerklePath is minimized to its single txid and whose inputs carry nil SourceTransactions,
+// guaranteeing AtomicBEEF encodes strictly 1 BUMP + 2 transactions (LightBSV boxrec Rule 2).
+func stripMinedFundAncestors(fundTx *transaction.Transaction) *transaction.Transaction {
+	if fundTx == nil || fundTx.MerklePath == nil {
+		return fundTx
+	}
+	mp := fundTx.MerklePath
+	if txHash := fundTx.TxID(); txHash != nil && !chaintoken.MinimalPath(mp, *txHash) {
+		if m, err := chaintoken.Minimal(mp, *txHash); err == nil && m != nil {
+			mp = m
+		}
+	}
+	cp := *fundTx
+	cp.MerklePath = mp
+	if len(fundTx.Inputs) > 0 {
+		cleanIns := make([]*transaction.TransactionInput, len(fundTx.Inputs))
+		for i, in := range fundTx.Inputs {
+			if in == nil {
+				continue
+			}
+			ic := *in
+			ic.SourceTransaction = nil
+			cleanIns[i] = &ic
+		}
+		cp.Inputs = cleanIns
+	}
+	return &cp
+}
+
 // MintCarrier allocates the next funding slot and mints an unmineable bcommon/carrier PushDrop transaction.
 func (p *CarrierPostage) MintCarrier(ctx context.Context, protoWallet sdkwallet.Interface, payload []byte) (beef []byte, fundingOutpoint string, carrierTxID string, err error) {
 	fundTx, vout, err := p.SpendSlot(ctx, protoWallet)
 	if err != nil {
 		return nil, "", "", err
 	}
+	if fundTx.MerklePath == nil && p.cfg.LookupProof != nil {
+		txid := fundTx.TxID().String()
+		if mp, h, ok := p.cfg.LookupProof(ctx, txid); ok && mp != nil {
+			p.OnTxMined(txid, h, mp)
+			cp := *fundTx
+			cp.MerklePath = mp
+			fundTx = &cp
+		}
+	}
+	fundTx = stripMinedFundAncestors(fundTx)
 	carrierTx, err := carrier.Mint(ctx, protoWallet, Originator, p.cfg.Params, payload, fundTx, vout)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("bstack: carrier.Mint: %w", err)
 	}
-	if len(carrierTx.Inputs) > 0 && carrierTx.Inputs[0].SourceTransaction == nil {
+	if len(carrierTx.Inputs) > 0 {
 		carrierTx.Inputs[0].SourceTransaction = fundTx
 	}
 	beef, err = carrierTx.AtomicBEEF(false)

@@ -25,6 +25,14 @@ import (
 )
 
 // Send pays to a P2PKH address or BRC-100 identity key (BRC-29) in either embedded or client mode.
+// SendMany sends BSV to multiple P2PKH or BRC-29 recipients in ONE atomic transaction (embedded mode).
+func (p *Port) SendMany(ctx context.Context, recipients []nwallet.SendArgs, desc string, labels []string, overrideGuard bool) (*nwallet.SendManyResult, error) {
+	if p.engine == nil {
+		return nil, errors.New("chain: SendMany requires embedded wallet engine")
+	}
+	return p.engine.SendMany(ctx, recipients, desc, labels, overrideGuard)
+}
+
 func (p *Port) Send(ctx context.Context, args nwallet.SendArgs) (*nwallet.SendResult, error) {
 	if p.engine != nil {
 		return p.engine.Send(ctx, args)

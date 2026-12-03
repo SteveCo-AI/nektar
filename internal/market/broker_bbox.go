@@ -31,7 +31,12 @@ import (
 const (
 	bboxFundingTreeWidth  = 16
 	bboxCarrierTreesKVKey = "bbox_carrier_trees_v1"
+	bboxChirpOffloadBytes = 4 << 10 // LightBSV: keep tm_bbox strictly for small signaling envelopes; stage >=4 KiB payloads in CHIRP/bstore
 )
+
+// ErrBboxTreeAwaitingBlock indicates the node's bbox carrier funding tree was broadcast 0-conf
+// and has not yet been included in a mined block (Lightweb boxrec Rule 2 requires 1 BUMP + 2 txs).
+var ErrBboxTreeAwaitingBlock = errors.New("market: bbox funding tree awaiting first block confirmation (LightBSV boxrec requires 1 mined BUMP)")
 
 func gzipBytesIfSmaller(raw []byte) []byte {
 	var buf bytes.Buffer
@@ -241,20 +246,10 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	if len(toSeal) > 6<<10 {
 		toSeal = gzipBytesIfSmaller(toSeal)
 	}
-	// Keep sealed content safely under Lightweb's 16 KiB boxrec.MaxContent ceiling (~7 KiB plaintext -> ~12.8 KiB sealed)
-	// by staging oversized payloads locally in CHIRP / bstore (single primary Hub PUT when behind NAT; zero O(N) fanout).
-	if len(toSeal) > 7<<10 && b.mem != nil && b.mem.Objects() != nil {
-		if chirpURL, _, hashes, cErr := bstack.StoreChirpWithHashes(b.mem.Objects(), innerRaw); cErr == nil && chirpURL != "" {
-			b.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
-			if b.PublicURL() == "" && b.disc != nil {
-				if uErr := b.disc.UploadChirpObjects(ctx, in.Hosts, b.mem.Objects(), hashes); uErr != nil {
-					log.Printf("market: stage bbox chirp closure on hub: %v", uErr)
-				}
-			}
-			if wrapped, mErr := json.Marshal(bboxChirpEnvelope{EnvelopeChirpURL: chirpURL}); mErr == nil {
-				toSeal = wrapped
-			}
-		}
+	// Keep sealed content lean and well under Lightweb's 16 KiB boxrec.MaxContent ceiling by
+	// staging bulk payloads (>= 4 KiB) in content-addressed CHIRP/bstore so tm_bbox carries only a tiny pointer.
+	if len(toSeal) > bboxChirpOffloadBytes {
+		toSeal = b.maybeOffloadBboxPayloadToChirp(ctx, in.Hosts, innerRaw, toSeal)
 	}
 
 	created := uint64(max(in.NowTS, 1))
@@ -276,12 +271,36 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	}
 	n, err := b.disc.SubmitTopicBEEF(ctx, "bbox:"+normBox, in.Hosts, carrierBEEF, []string{topic})
 	if err != nil {
+		if strings.Contains(err.Error(), "not exactly the carrier and its proven funding tree") {
+			return fmt.Errorf("%w: %w", ErrBboxTreeAwaitingBlock, err)
+		}
 		return err
 	}
 	if n == 0 {
 		return fmt.Errorf("bbox %s send failed: no reachable hubs for %s", normBox, topic)
 	}
 	return nil
+}
+
+func (b *Broker) maybeOffloadBboxPayloadToChirp(ctx context.Context, hosts []string, innerRaw, fallback []byte) []byte {
+	if b.mem == nil || b.mem.Objects() == nil {
+		return fallback
+	}
+	chirpURL, _, hashes, cErr := bstack.StoreChirpWithHashes(b.mem.Objects(), innerRaw)
+	if cErr != nil || chirpURL == "" {
+		return fallback
+	}
+	b.mem.AllowPublicChirpHashes(hashes...) //nolint:contextcheck // external non-ctx dependency
+	if b.PublicURL() == "" && b.disc != nil {
+		if uErr := b.disc.UploadChirpObjects(ctx, hosts, b.mem.Objects(), hashes); uErr != nil {
+			log.Printf("market: stage bbox chirp closure on hub: %v", uErr)
+		}
+	}
+	wrapped, mErr := json.Marshal(bboxChirpEnvelope{EnvelopeChirpURL: chirpURL})
+	if mErr != nil {
+		return fallback
+	}
+	return wrapped
 }
 
 func (b *Broker) ensureBboxPostage() *bstack.CarrierPostage {
@@ -298,13 +317,19 @@ func (b *Broker) ensureBboxPostage() *bstack.CarrierPostage {
 	if b.mem != nil {
 		db = b.mem.DB()
 	}
-	b.bboxPostage = bstack.NewCarrierPostage(bstack.CarrierPostageConfig{
+	postage := bstack.NewCarrierPostage(bstack.CarrierPostageConfig{
 		IdentityPubHex: b.PubHex(),
 		Params:         boxrec.Params(),
 		Topic:          topic,
 		Width:          bboxFundingTreeWidth,
 		Ahead:          1,
 		Fund:           b.fundBboxCarrierTree,
+		LookupProof: func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool) {
+			if b.mem == nil || b.mem.Chain() == nil {
+				return nil, 0, false
+			}
+			return b.mem.Chain().Proof(ctx, txid)
+		},
 		VerifyRoot: func(ctx context.Context, root *chainhash.Hash, height uint32) bool {
 			if b.mem == nil || b.mem.Chain() == nil || b.mem.Chain().Tracker() == nil {
 				return true
@@ -327,6 +352,12 @@ func (b *Broker) ensureBboxPostage() *bstack.CarrierPostage {
 			return db.SetJSON(bboxCarrierTreesKVKey, st)
 		},
 	})
+	b.bboxPostage = postage
+	if b.mem != nil && b.mem.Chain() != nil {
+		b.mem.Chain().OnTxMined(func(txid string, height uint32, mp *transaction.MerklePath) {
+			postage.OnTxMined(txid, height, mp)
+		})
+	}
 	return b.bboxPostage
 }
 

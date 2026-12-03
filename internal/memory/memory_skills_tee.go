@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -226,6 +227,18 @@ func (s *Service) PublishTEESkill(ctx context.Context, in PublishTEESkillInput) 
 	}
 	if len(in.WasmBytes) < 4 || string(in.WasmBytes[:4]) != "\x00asm" {
 		return nil, errors.New("memory: invalid WebAssembly magic header")
+	}
+	inTrim := bytes.TrimSpace(in.InputSchema)
+	if len(inTrim) == 0 || string(inTrim) == "null" {
+		if bytes.Equal(in.WasmBytes, sandbox.DemoDecisionSkillWasm()) {
+			in.InputSchema = sandbox.DemoDecisionSkillInputSchema()
+			outTrim := bytes.TrimSpace(in.OutputSchema)
+			if len(outTrim) == 0 || string(outTrim) == "null" {
+				in.OutputSchema = sandbox.DemoDecisionSkillOutputSchema()
+			}
+		} else if strings.TrimSpace(in.InputRegex) == "" {
+			return nil, errors.New("memory: inputSchema or inputRegex is required for custom WASM boxes (fail-closed pre-pay validation)")
+		}
 	}
 	execMode := strings.ToLower(strings.TrimSpace(in.ExecutionMode))
 	if execMode == "" {

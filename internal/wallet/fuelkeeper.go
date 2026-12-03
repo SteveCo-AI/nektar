@@ -134,11 +134,14 @@ func (f *FuelKeeper) consolidateIdleDust(ctx context.Context, prof FuelProfile) 
 }
 
 // WarmFuel synchronously mints exact-denomination fuel UTXOs until at least targetCount fuel UTXOs exist.
-func (f *FuelKeeper) WarmFuel(ctx context.Context, targetCount int, _ uint64) (int, error) {
+func (f *FuelKeeper) WarmFuel(ctx context.Context, targetCount int, overrideFuelSats uint64) (int, error) {
 	if targetCount <= 0 {
 		targetCount = f.engine.profile.FuelTarget
 	}
-	fuelSats := f.engine.fuelDenom
+	fuelSats := overrideFuelSats
+	if fuelSats == 0 {
+		fuelSats = f.engine.fuelDenom
+	}
 	if fuelSats == 0 {
 		fuelSats = f.engine.profile.FuelSats
 	}

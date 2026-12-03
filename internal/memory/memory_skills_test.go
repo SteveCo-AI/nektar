@@ -10,6 +10,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/memrepo"
+	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/sandbox"
 	"github.com/kryptokrates/nektar/internal/store"
 )
@@ -91,4 +92,73 @@ func TestActiveCapsulePackExportVerifyAndRunSkill(t *testing.T) {
 	vr, err := sandbox.VerifyExecutionReceipt(runRes.ReceiptToken)
 	require.NoError(t, err)
 	require.Equal(t, "audit-check", vr.SkillName)
+}
+
+func TestWasmBoxPrePaySchemaFailClosedAndGroundingStatus(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(":memory:")
+	require.NoError(t, err)
+	defer db.Close()
+	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir()})
+	require.NoError(t, err)
+	svc, err := New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), Config{})
+	require.NoError(t, err)
+	defer svc.Close()
+
+	// P1-1a: Custom WASM box without InputSchema or InputRegex must fail closed.
+	_, err = svc.PublishTEESkill(ctx, PublishTEESkillInput{
+		Name:          "custom-no-schema",
+		WasmBytes:     minimalTier0SkillWasm(),
+		CallPriceSats: 25,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "inputSchema")
+
+	// P1-1b: Built-in DemoDecisionSkillWasm auto-applies strict non-empty object schema.
+	demoEntry, err := svc.PublishTEESkill(ctx, PublishTEESkillInput{
+		Name:          "demo-default-schema",
+		WasmBytes:     sandbox.DemoDecisionSkillWasm(),
+		CallPriceSats: 25,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, demoEntry.Manifest.InputSchema)
+	require.NotEmpty(t, demoEntry.Manifest.OutputSchema)
+	// Empty object `{}` must fail pre-pay validation!
+	require.Error(t, sandbox.ValidateAgainstJSONSchema(demoEntry.Manifest.InputSchema, []byte(`{}`)))
+	require.NoError(t, sandbox.ValidateAgainstJSONSchema(demoEntry.Manifest.InputSchema, []byte(`{"age":42}`)))
+
+	// P1-2: GroundedAnswer reports clear ReceiptStatus / UngroundedReason when unanchored or ungrounded.
+	rem, err := svc.Remember(ctx, RememberInput{
+		Shard:  "diag",
+		Text:   "Nektar anchors facts on BSV.",
+		Public: true,
+	})
+	require.NoError(t, err)
+
+	// Citing unanchored fragment without AllowUnanchoredDraft -> explicit "unanchored_draft" status!
+	gaDraft, err := svc.GroundedAnswer(ctx, GroundedAnswerInput{
+		Claims: []reasoning.Claim{{
+			Text:  "Nektar anchors facts on BSV.",
+			Cites: []reasoning.FragmentRef{{Shard: "diag", Seq: rem.Seq}},
+		}},
+	})
+	require.NoError(t, err)
+	require.True(t, gaDraft.Ungrounded)
+	require.Empty(t, gaDraft.ReceiptToken)
+	require.Equal(t, "unanchored_draft", gaDraft.ReceiptStatus)
+	require.NotEmpty(t, gaDraft.UngroundedReason)
+
+	// Anchor it and verify green receipt returns ReceiptStatus == "ok".
+	_, err = svc.AnchorShard(ctx, "diag")
+	require.NoError(t, err)
+	gaOK, err := svc.GroundedAnswer(ctx, GroundedAnswerInput{
+		Claims: []reasoning.Claim{{
+			Text:  "Nektar anchors facts on BSV.",
+			Cites: []reasoning.FragmentRef{{Shard: "diag", Seq: rem.Seq}},
+		}},
+	})
+	require.NoError(t, err)
+	require.False(t, gaOK.Ungrounded)
+	require.Equal(t, "ok", gaOK.ReceiptStatus)
+	require.NotEmpty(t, gaOK.ReceiptToken)
 }

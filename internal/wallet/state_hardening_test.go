@@ -486,9 +486,14 @@ func TestCheckForProofsResetsUnprovenDepthAndPrunesMinedAncestry(t *testing.T) {
 	// Fund Alice with a mined coinbase output.
 	seedTestEngine(t, tc, &tcMu, alice, 1)
 
-	// Build a 4-deep unconfirmed chain (depths 1, 2, 3, 4) while mined == false.
+	// Build an unconfirmed chain until every spendable UTXO reaches MaxUnprovenDepth (4),
+	// accounting for auto-change-splitting creating parallel sibling UTXOs on early hops.
 	var unminedTxs []*transaction.Transaction
-	for i := range 4 {
+	for i := range 32 {
+		bal, _ := alice.Balance(ctx)
+		if bal.SpendableSats == 0 {
+			break
+		}
 		res, err := alice.Send(ctx, SendArgs{ToAddress: sinkAddr, Satoshis: 100, Description: fmt.Sprintf("hop-%d", i+1)})
 		if err != nil {
 			t.Fatalf("hop %d send: %v", i+1, err)
@@ -509,10 +514,10 @@ func TestCheckForProofsResetsUnprovenDepthAndPrunesMinedAncestry(t *testing.T) {
 		t.Fatal("expected TotalSats > 0 for depth-capped UTXOs")
 	}
 
-	// Mine the first 3 unconfirmed hops on testchain, leaving hop 4 still unconfirmed!
+	// Mine all but the final unconfirmed tx on testchain so the final tx's parent is now mined!
 	mined.Store(true)
 	tcMu.Lock()
-	for _, tx := range unminedTxs[:3] {
+	for _, tx := range unminedTxs[:len(unminedTxs)-1] {
 		if err := tc.Send(tx); err != nil {
 			tcMu.Unlock()
 			t.Fatalf("mine ancestor: %v", err)
@@ -521,8 +526,8 @@ func TestCheckForProofsResetsUnprovenDepthAndPrunesMinedAncestry(t *testing.T) {
 	tcMu.Unlock()
 
 	proved, err := alice.Monitor().CheckForProofs(ctx)
-	if err != nil || proved < 3 {
-		t.Fatalf("CheckForProofs: proved=%d err=%v", proved, err)
+	if err != nil || proved < len(unminedTxs)-1 {
+		t.Fatalf("CheckForProofs: proved=%d want>=%d err=%v", proved, len(unminedTxs)-1, err)
 	}
 
 	// Hop 4's parent (hop 3) is now mined, so hop 4's unproven_depth MUST drop from 4 -> 1!
@@ -564,5 +569,103 @@ func TestCheckForProofsResetsUnprovenDepthAndPrunesMinedAncestry(t *testing.T) {
 	}
 	if _, err := bob.Send(ctx, SendArgs{ToAddress: sinkAddr, Satoshis: 1000, Description: "bob spend"}); err != nil {
 		t.Fatalf("Bob immediate spend failed: %v", err)
+	}
+}
+
+// TestAutoChangeSplittingAnd16WayParallelBurst verifies P0-1 from the cross-cloud chaos plan:
+// 1. A single-UTXO wallet auto-splits generous change into parallel UTXOs on normal spends.
+// 2. 16 concurrent goroutines calling Send simultaneously all succeed without ErrInsufficient
+//    thanks to channel-based pool wakeups + WarmFuel honoring caller fuelSats.
+// 3. SendMany funds multiple BRC-29 recipients in ONE atomic transaction.
+func TestAutoChangeSplittingAnd16WayParallelBurst(t *testing.T) {
+	ctx := context.Background()
+	tc := testchain.New(1)
+	var tcMu sync.Mutex
+
+	sender := newTestEngine(t, tc, &tcMu, t.TempDir(), nil)
+	defer sender.Close()
+	seedTestEngine(t, tc, &tcMu, sender, 1) // 1 single UTXO!
+
+	sinkAddr, _ := randomTestAddress(t)
+	// First normal spend must auto-split generous change into multiple parallel UTXOs!
+	if _, err := sender.Send(ctx, SendArgs{ToAddress: sinkAddr, Satoshis: 100, Description: "auto-split-1"}); err != nil {
+		t.Fatalf("initial send: %v", err)
+	}
+	balAfter1, err := sender.Balance(ctx)
+	if err != nil {
+		t.Fatalf("Balance: %v", err)
+	}
+	if balAfter1.SpendableCount < 2 {
+		t.Fatalf("expected auto-change-splitting to produce >=2 parallel UTXOs from 1 UTXO, got %d", balAfter1.SpendableCount)
+	}
+
+	// WarmFuel must honor explicit overrideFuelSats (e.g. 200 sats instead of 2000).
+	if minted, err := sender.FuelKeeper().WarmFuel(ctx, 8, 200); err != nil || minted < 8 {
+		t.Fatalf("WarmFuel(8, 200): minted=%d err=%v", minted, err)
+	}
+
+	// 16-way concurrent burst: ALL 16 must pass with zero ErrInsufficient!
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var errs []error
+	for i := range 16 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if _, sErr := sender.Send(ctx, SendArgs{
+				ToAddress:   sinkAddr,
+				Satoshis:    50,
+				Description: fmt.Sprintf("burst-%d", idx),
+			}); sErr != nil {
+				errMu.Lock()
+				errs = append(errs, fmt.Errorf("goroutine %d: %w", idx, sErr))
+				errMu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if len(errs) > 0 {
+		t.Fatalf("expected 16/16 concurrent burst sends to pass, got %d errors: %v", len(errs), errs[0])
+	}
+
+	// SendMany: fund 3 distinct BRC-29 recipients in 1 atomic TX!
+	recips := make([]*Engine, 3)
+	args := make([]SendArgs, 3)
+	for i := range 3 {
+		recips[i] = newTestEngine(t, tc, &tcMu, t.TempDir(), nil)
+		defer recips[i].Close()
+		args[i] = SendArgs{ToIdentityKey: recips[i].IdentityPubHex(), Satoshis: 1000 + uint64(i)*100}
+	}
+	batchRes, err := sender.SendMany(ctx, args, "batch 3 recipients", []string{"batch"}, true)
+	if err != nil {
+		t.Fatalf("SendMany: %v", err)
+	}
+	if len(batchRes.Outputs) != 3 || batchRes.TxID == "" {
+		t.Fatalf("unexpected SendMany result: %+v", batchRes)
+	}
+	for i, r := range recips {
+		o := batchRes.Outputs[i]
+		pref, _ := base64.StdEncoding.DecodeString(o.DerivationPrefix)
+		suf, _ := base64.StdEncoding.DecodeString(o.DerivationSuffix)
+		senderPub, _ := ec.PublicKeyFromString(o.SenderIdentityKey)
+		if _, iErr := r.InternalizeAction(ctx, sdkwallet.InternalizeActionArgs{
+			Tx:          batchRes.BEEF,
+			Description: "receive batch",
+			Outputs: []sdkwallet.InternalizeOutput{{
+				OutputIndex: o.OutputIndex,
+				Protocol:    sdkwallet.InternalizeProtocolWalletPayment,
+				PaymentRemittance: &sdkwallet.Payment{
+					DerivationPrefix:  pref,
+					DerivationSuffix:  suf,
+					SenderIdentityKey: senderPub,
+				},
+			}},
+		}, ""); iErr != nil {
+			t.Fatalf("recipient %d InternalizeAction: %v", i, iErr)
+		}
+		rb, _ := r.Balance(ctx)
+		if rb.SpendableSats != o.Satoshis {
+			t.Fatalf("recipient %d expected %d sats, got %d", i, o.Satoshis, rb.SpendableSats)
+		}
 	}
 }

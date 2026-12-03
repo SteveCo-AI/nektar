@@ -28,14 +28,85 @@ type spendablePool struct {
 	byOutpoint  map[string]int64
 	inFlight    map[int64]uint64 // id -> satoshis transiently reserved in RAM
 	inFlightSum uint64
+	notifyCh    chan struct{} // closed and replaced whenever coins are added or released
 }
 
 func poolOutpointKey(txid string, vout uint32) string {
 	return txid + ":" + strconv.FormatUint(uint64(vout), 10)
 }
 
+func (e *Engine) poolNotifyChLocked() <-chan struct{} {
+	if e.pool.notifyCh == nil {
+		e.pool.notifyCh = make(chan struct{})
+	}
+	return e.pool.notifyCh
+}
+
+func (e *Engine) signalPoolLocked() {
+	if e.pool.notifyCh != nil {
+		close(e.pool.notifyCh)
+		e.pool.notifyCh = nil
+	}
+}
+
 func (e *Engine) invalidatePoolLocked() {
 	e.pool.loaded = false
+	e.signalPoolLocked()
+}
+
+func (e *Engine) freeSpendableCoinCount() int {
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+	if !e.pool.loaded {
+		return 0
+	}
+	free := 0
+	for id := range e.pool.byID {
+		if _, busy := e.pool.inFlight[id]; !busy {
+			free++
+		}
+	}
+	return free
+}
+
+// planSplitChangeOutputs implements LightBSV bcommon/purse-style zero-extra-TX change splitting:
+// when a wallet has few free parallel UTXOs (<8) and generous change (>= 2000 sats), split the
+// change into 2-4 equal default outputs so concurrent goroutines never starve on 1 serial UTXO.
+func (e *Engine) planSplitChangeOutputs(rest, dust uint64, freePoolCoins, plannedOutCount int) []pendingPlannedOutput {
+	split := 1
+	if freePoolCoins < 8 && plannedOutCount < 8 && rest >= 2000 {
+		if rest >= 4000 && freePoolCoins < 4 {
+			split = 4
+		} else {
+			split = 2
+		}
+	}
+	if split == 1 || rest/uint64(split) < dust {
+		return []pendingPlannedOutput{{
+			LockingScript: append([]byte(nil), (*e.fundScript)...),
+			Satoshis:      rest,
+			Basket:        BasketDefault,
+			KeyKind:       KeyKindFund,
+			IsChange:      true,
+		}}
+	}
+	each := rest / uint64(split)
+	rem := rest - each*uint64(split)
+	outs := make([]pendingPlannedOutput, 0, split)
+	for i := range split {
+		sats := each
+		if i == 0 {
+			sats += rem
+		}
+		outs = append(outs, pendingPlannedOutput{
+			LockingScript: append([]byte(nil), (*e.fundScript)...),
+			Satoshis:      sats,
+			Basket:        BasketDefault,
+			KeyKind:       KeyKindFund,
+			IsChange:      true,
+		})
+	}
+	return outs
 }
 
 func (e *Engine) isInFlightLocked(id int64) bool {
@@ -112,6 +183,7 @@ func (e *Engine) putPoolCoinLocked(c memPoolCoin) {
 	if c.TxID != "" {
 		e.pool.byOutpoint[poolOutpointKey(c.TxID, c.Vout)] = c.ID
 	}
+	e.signalPoolLocked()
 }
 
 func (e *Engine) deletePoolCoinByIDLocked(id int64) {
@@ -150,6 +222,9 @@ func (e *Engine) releaseInFlightLocked(ins []reservedUTXO) {
 				e.pool.inFlightSum = 0
 			}
 		}
+	}
+	if len(ins) > 0 {
+		e.signalPoolLocked()
 	}
 }
 
@@ -218,28 +293,36 @@ func (e *Engine) reserveMemoryUTXOsWithWait(
 	targetSats uint64,
 	preferredBaskets []string,
 ) ([]reservedUTXO, uint64, error) {
-	wait := 4 * time.Millisecond
-	const maxAttempts = 24
-	for attempt := range maxAttempts {
+	deadline := time.Now().Add(8 * time.Second)
+	for {
 		ins, sum, err := e.reserveMemoryUTXOs(ctx, targetSats, preferredBaskets)
-		if err == nil || !errors.Is(err, ErrInsufficient) || attempt == maxAttempts-1 {
+		if err == nil || !errors.Is(err, ErrInsufficient) {
 			return ins, sum, err
 		}
-		if e.reservedSpendingPoolSats(ctx) == 0 {
+		if time.Now().After(deadline) {
 			return nil, 0, err
 		}
-		timer := time.NewTimer(wait)
+		e.utxoMu.Lock()
+		inFlight := e.pool.inFlightSum
+		waitCh := e.poolNotifyChLocked()
+		e.utxoMu.Unlock()
+		if inFlight == 0 && e.reservedSpendingPoolSats(ctx) == 0 {
+			return nil, 0, err
+		}
+		rem := time.Until(deadline)
+		if rem > 150*time.Millisecond {
+			rem = 150 * time.Millisecond
+		}
+		timer := time.NewTimer(rem)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return nil, 0, ctx.Err()
+		case <-waitCh:
+			timer.Stop()
 		case <-timer.C:
 		}
-		if wait < 80*time.Millisecond {
-			wait *= 2
-		}
 	}
-	return e.reserveMemoryUTXOs(ctx, targetSats, preferredBaskets)
 }
 
 func (e *Engine) commitSinglePassActionTx(

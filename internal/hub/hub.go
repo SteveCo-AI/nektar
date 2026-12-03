@@ -156,6 +156,7 @@ type Node struct {
 	handleResolver      http.HandlerFunc
 	nektarMounted       *nektarmod.Mounted
 	marketLS            *bstack.MarketLookupService
+	fingerLS            *bfingermod.Service
 	bstoreMounted       *bstoremod.Mounted
 	bstoreStateDir      string
 	bstoreBuckets       []string
@@ -180,6 +181,7 @@ type Node struct {
 	gaspInterval        time.Duration
 	gaspConcurrency     int
 	gaspBudget          *termsroute.HandshakeBudget
+	gaspSkipped         *gaspSkipTracker
 	httpClient          *http.Client
 	chirpRelay          *chirpRelayStore
 	poisonSkipped       atomic.Uint64
@@ -308,6 +310,7 @@ func NewNode(cfg Config) (*Node, error) {
 		gaspInterval:     gaspInterval,
 		gaspConcurrency:  gaspConc,
 		gaspBudget:       budget,
+		gaspSkipped:      newGASPSkipTracker(),
 		httpClient:       core.SafeHTTPClientForNetwork(netName, 30*time.Second),
 		chirpRelay:       newChirpRelayStore(),
 		modCtx:           modCtx,
@@ -466,6 +469,7 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 		if fErr != nil {
 			return fmt.Errorf("hub: mount bfinger: %w", fErr)
 		}
+		n.fingerLS = m.LS
 		n.mountModule(m.Module)
 		n.startModuleBackground(m)
 	}
@@ -723,7 +727,7 @@ func (n *Node) buildEngineAndAssert() error {
 	}
 	lsvcs := make(map[string]engine.LookupService, len(n.lookups))
 	for name, ls := range n.lookups {
-		lsvcs[name] = oemodule.LookupService(ls)
+		lsvcs[name] = wrapTopicScopedLookup(name, oemodule.LookupService(ls))
 	}
 	eng := engine.NewEngine(&engine.Config{
 		Managers:          mgrs,
@@ -1247,7 +1251,7 @@ func (n *Node) RegisterBwebSite(ctx context.Context, site [32]byte) (string, err
 		n.oeEngine.RegisterTopicManager(t, oemodule.TopicManager(tm))
 	}
 	for name, ls := range m.Module.Lookups {
-		n.oeEngine.RegisterLookupService(name, oemodule.LookupService(ls))
+		n.oeEngine.RegisterLookupService(name, wrapTopicScopedLookup(name, oemodule.LookupService(ls)))
 	}
 	topicsToRestore := append([]string(nil), n.restoreTopics[siterec.LookupService]...)
 	ls := m.LS
@@ -1344,7 +1348,7 @@ func (n *Node) RegisterBstoreBucket(ctx context.Context, bucket string, ownerPub
 		n.oeEngine.RegisterTopicManager(t, oemodule.TopicManager(tm))
 	}
 	for name, ls := range m.Module.Lookups {
-		n.oeEngine.RegisterLookupService(name, oemodule.LookupService(ls))
+		n.oeEngine.RegisterLookupService(name, wrapTopicScopedLookup(name, oemodule.LookupService(ls)))
 	}
 	topicsToRestore := append([]string(nil), n.restoreTopics[storerec.LookupService]...)
 	ls := m.LS

@@ -21,7 +21,7 @@ import (
 
 const (
 	// PruneEvery is how often expired market carrier eviction runs; TickEvery is the payment-watch tick.
-	PruneEvery = time.Hour
+	PruneEvery = 5 * time.Minute
 	TickEvery  = 30 * time.Second
 )
 

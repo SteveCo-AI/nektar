@@ -169,58 +169,50 @@ func (n *Node) pullTopicGASP(ctx context.Context, peer, topic string, res *SyncR
 	}
 
 	nextCursor := since
+	if topic == "tm_finger" {
+		nextCursor, err = n.pullFingerGASPBatch(ctx, remote, topic, initResp.UTXOList, since, res)
+		if nextCursor > since {
+			_ = n.oeStore.UpdateLastInteraction(ctx, peer, topic, nextCursor)
+		}
+		return err
+	}
+
 	seenTx := make(map[chainhash.Hash]bool, len(initResp.UTXOList))
 	for _, item := range initResp.UTXOList {
 		if item == nil {
 			continue
 		}
+		scoreNext := nextAfterScore(item.Score)
 		if seenTx[item.Txid] {
-			if item.Score > nextCursor {
-				nextCursor = item.Score
-			}
+			nextCursor = max(nextCursor, scoreNext)
 			continue
 		}
 		seenTx[item.Txid] = true
 
-		applied, aErr := n.oeStore.DoesAppliedTransactionExist(ctx, &overlay.AppliedTransaction{
-			Txid:  &item.Txid,
-			Topic: topic,
-		})
-		if aErr == nil && applied {
+		if n.shouldSkipGASPItem(ctx, topic, item.Txid) {
 			res.Skipped++
-			if item.Score > nextCursor {
-				nextCursor = item.Score
-			}
+			nextCursor = max(nextCursor, scoreNext)
 			continue
 		}
 
 		op := &transaction.Outpoint{Txid: item.Txid, Index: item.OutputIndex}
-		rawBEEF, fErr := n.assembleGASPObjectBEEF(ctx, remote, op)
+		rawBEEF, _, fErr := n.assembleGASPObjectBEEF(ctx, remote, op)
 		if fErr != nil {
+			if nextCursor > since {
+				_ = n.oeStore.UpdateLastInteraction(ctx, peer, topic, nextCursor)
+			}
 			return fmt.Errorf("GASP fetch %s %s: %w", topic, op.String(), fErr)
 		}
 		res.Fetched++
 
-		_, sErr := n.Submit(ctx, rawBEEF, []string{topic})
-		switch {
-		case sErr == nil:
-			res.Admitted++
-			if item.Score > nextCursor {
-				nextCursor = item.Score
-			}
-		case errors.Is(sErr, ErrHubRefused):
-			n.poisonSkipped.Add(1)
-			res.Skipped++
-			if item.Score > nextCursor {
-				nextCursor = item.Score
-			}
-		default:
+		if sErr := n.submitGASPItem(ctx, topic, item.Txid, rawBEEF, res); sErr != nil {
 			// Transient error: hold cursor before this object so next round retries it (docs/catch-up.md §5).
 			if nextCursor > since {
 				_ = n.oeStore.UpdateLastInteraction(ctx, peer, topic, nextCursor)
 			}
 			return sErr
 		}
+		nextCursor = max(nextCursor, scoreNext)
 	}
 
 	if nextCursor > since {
@@ -229,12 +221,101 @@ func (n *Node) pullTopicGASP(ctx context.Context, peer, topic string, res *SyncR
 	return nil
 }
 
-func (n *Node) assembleGASPObjectBEEF(ctx context.Context, remote *engine.OverlayGASPRemote, rootOp *transaction.Outpoint) ([]byte, error) {
+func (n *Node) shouldSkipGASPItem(ctx context.Context, topic string, txid chainhash.Hash) bool {
+	if n.gaspSkipped != nil && n.gaspSkipped.Has(topic, txid) {
+		return true
+	}
+	applied, aErr := n.oeStore.DoesAppliedTransactionExist(ctx, &overlay.AppliedTransaction{
+		Txid:  &txid,
+		Topic: topic,
+	})
+	return aErr == nil && applied
+}
+
+func (n *Node) submitGASPItem(ctx context.Context, topic string, txid chainhash.Hash, rawBEEF []byte, res *SyncResult) error {
+	_, sErr := n.Submit(ctx, rawBEEF, []string{topic})
+	switch {
+	case sErr == nil:
+		res.Admitted++
+		return nil
+	case errors.Is(sErr, ErrHubRefused):
+		// Permanent refusal (e.g. expired OfferAd still sitting on remote peer): tombstone so GASP
+		// advances its cursor and never re-fetches this tx in an infinite 60s loop.
+		if n.gaspSkipped != nil {
+			n.gaspSkipped.Mark(topic, txid)
+		}
+		n.poisonSkipped.Add(1)
+		res.Skipped++
+		return nil
+	default:
+		return sErr
+	}
+}
+
+func (n *Node) pullFingerGASPBatch(
+	ctx context.Context,
+	remote *engine.OverlayGASPRemote,
+	topic string,
+	utxos []*gasp.Output,
+	since float64,
+	res *SyncResult,
+) (float64, error) {
+	nextCursor := since
+	seenTx := make(map[chainhash.Hash]bool, len(utxos))
+	pending := make([]gaspBatchEntry, 0, len(utxos))
+
+	for _, item := range utxos {
+		if item == nil {
+			continue
+		}
+		scoreNext := nextAfterScore(item.Score)
+		if seenTx[item.Txid] {
+			nextCursor = max(nextCursor, scoreNext)
+			continue
+		}
+		seenTx[item.Txid] = true
+		if n.shouldSkipGASPItem(ctx, topic, item.Txid) {
+			res.Skipped++
+			nextCursor = max(nextCursor, scoreNext)
+			continue
+		}
+		op := &transaction.Outpoint{Txid: item.Txid, Index: item.OutputIndex}
+		rawBEEF, tx, fErr := n.assembleGASPObjectBEEF(ctx, remote, op)
+		if fErr != nil {
+			return nextCursor, fmt.Errorf("GASP fetch %s %s: %w", topic, op.String(), fErr)
+		}
+		res.Fetched++
+		pending = append(pending, gaspBatchEntry{
+			txid:    item.Txid,
+			score:   item.Score,
+			rawBEEF: rawBEEF,
+			tx:      tx,
+		})
+	}
+
+	admittedBefore := res.Admitted
+	for _, entry := range orderGASPFingerBatch(pending) {
+		if sErr := n.submitGASPItem(ctx, topic, entry.txid, entry.rawBEEF, res); sErr != nil {
+			return nextCursor, sErr
+		}
+		nextCursor = max(nextCursor, nextAfterScore(entry.score))
+	}
+	if res.Admitted > admittedBefore && n.fingerLS != nil {
+		n.fingerLS.RebuildChains()
+	}
+	return nextCursor, nil
+}
+
+func (n *Node) assembleGASPObjectBEEF(ctx context.Context, remote *engine.OverlayGASPRemote, rootOp *transaction.Outpoint) ([]byte, *transaction.Transaction, error) {
 	tx, err := n.fetchGASPTransactionGraph(ctx, remote, rootOp, rootOp, 0, map[chainhash.Hash]*transaction.Transaction{})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return tx.AtomicBEEF(false)
+	raw, err := tx.AtomicBEEF(false)
+	if err != nil {
+		return nil, nil, err
+	}
+	return raw, tx, nil
 }
 
 func (n *Node) fetchGASPTransactionGraph(

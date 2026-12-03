@@ -100,6 +100,113 @@ func (e *Engine) Send(ctx context.Context, args SendArgs) (*SendResult, error) {
 	}, nil
 }
 
+// SendManyOutput describes one resolved recipient output inside a batched SendMany transaction.
+type SendManyOutput struct {
+	Satoshis          uint64 `json:"satoshis"`
+	OutputIndex       uint32 `json:"outputIndex"`
+	DerivationPrefix  string `json:"derivationPrefix,omitempty"`
+	DerivationSuffix  string `json:"derivationSuffix,omitempty"`
+	SenderIdentityKey string `json:"senderIdentityKey,omitempty"`
+}
+
+// SendManyResult summarizes a single atomic multi-output payment transaction.
+type SendManyResult struct {
+	TxID       string                   `json:"txid"`
+	TotalSats  uint64                   `json:"totalSats"`
+	FeeSats    uint64                   `json:"feeSats"`
+	InputCount int                      `json:"inputCount"`
+	BEEF       []byte                   `json:"-"`
+	BEEFHex    string                   `json:"beefHex,omitempty"`
+	Tx         *transaction.Transaction `json:"-"`
+	Outputs    []SendManyOutput         `json:"outputs"`
+}
+
+// SendMany sends BSV to multiple P2PKH or BRC-29 recipients in ONE atomic CreateAction transaction,
+// eliminating N-1 serial broadcasts, fees, and UTXO depth increments during multi-node funding.
+func (e *Engine) SendMany(ctx context.Context, recipients []SendArgs, desc string, labels []string, overrideGuard bool) (*SendManyResult, error) {
+	if len(recipients) == 0 {
+		return nil, fmt.Errorf("%w: at least one recipient is required", ErrInvalidArgs)
+	}
+	actionOutputs := make([]sdkwallet.CreateActionOutput, 0, len(recipients))
+	dests := make([]*sendDestination, len(recipients))
+	var totalSats uint64
+	for i, r := range recipients {
+		if r.Satoshis == 0 {
+			return nil, fmt.Errorf("%w: recipient %d satoshis must be > 0", ErrInvalidArgs, i)
+		}
+		if (r.ToAddress == "" && r.ToIdentityKey == "") || (r.ToAddress != "" && r.ToIdentityKey != "") {
+			return nil, fmt.Errorf("%w: recipient %d must specify exactly one of toAddress or toIdentityKey", ErrInvalidArgs, i)
+		}
+		d, err := e.resolveSendDestination(ctx, r)
+		if err != nil {
+			return nil, fmt.Errorf("recipient %d: %w", i, err)
+		}
+		dests[i] = d
+		totalSats += r.Satoshis
+		outDesc := strings.TrimSpace(r.Description)
+		if outDesc == "" {
+			outDesc = "nektar batch send"
+		}
+		actionOutputs = append(actionOutputs, sdkwallet.CreateActionOutput{
+			LockingScript:     *d.lockScript,
+			Satoshis:          r.Satoshis,
+			OutputDescription: outDesc,
+		})
+	}
+	if strings.TrimSpace(desc) == "" {
+		desc = fmt.Sprintf("nektar batch send (%d outputs)", len(recipients))
+	}
+	if overrideGuard {
+		ctx = WithOverrideGuard(ctx)
+	} else {
+		ctx = withExternalSpend(ctx, totalSats)
+	}
+	noSend := false
+	randomize := false
+	caRes, err := e.CreateAction(ctx, sdkwallet.CreateActionArgs{
+		Description: desc,
+		Labels:      labels,
+		Outputs:     actionOutputs,
+		Options: &sdkwallet.CreateActionOptions{
+			NoSend:           &noSend,
+			RandomizeOutputs: &randomize,
+		},
+	}, e.cfg.Originator)
+	if err != nil {
+		return nil, err
+	}
+	txid := caRes.Txid.String()
+	parsed := e.parseOrLoadSendTx(ctx, txid, caRes.Tx)
+	feeSats := e.TxFeeSats(ctx, txid)
+	inCount := 0
+	if parsed != nil {
+		inCount = len(parsed.Inputs)
+		if feeSats == 0 {
+			feeSats = ComputeTxFee(parsed)
+		}
+	}
+	outs := make([]SendManyOutput, len(recipients))
+	for i, r := range recipients {
+		outs[i] = SendManyOutput{
+			Satoshis:          r.Satoshis,
+			OutputIndex:       uint32(i),
+			DerivationPrefix:  dests[i].prefixB64,
+			DerivationSuffix:  dests[i].suffixB64,
+			SenderIdentityKey: dests[i].senderHex,
+		}
+	}
+	return &SendManyResult{
+		TxID:       txid,
+		TotalSats:  totalSats,
+		FeeSats:    feeSats,
+		InputCount: inCount,
+		BEEF:       caRes.Tx,
+		BEEFHex:    hex.EncodeToString(caRes.Tx),
+		Tx:         parsed,
+		Outputs:    outs,
+	}, nil
+}
+
 func (e *Engine) resolveSendDestination(ctx context.Context, args SendArgs) (*sendDestination, error) {
 	if args.ToAddress != "" {
 		addr, aErr := script.NewAddressFromString(strings.TrimSpace(args.ToAddress))

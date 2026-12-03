@@ -39,15 +39,17 @@ type GroundedAnswerInput struct {
 
 // GroundedAnswerResult carries the grounded answer text and auditable receipt footer.
 type GroundedAnswerResult struct {
-	Answer       string                     `json:"answer"`
-	Ungrounded   bool                       `json:"ungrounded"`
-	ReceiptHash  string                     `json:"receiptHash,omitempty"`
-	ReceiptToken string                     `json:"receiptToken,omitempty"`
-	VerifyURL    string                     `json:"verifyUrl,omitempty"`
-	Footer       string                     `json:"footer,omitempty"`
-	Report       *reasoning.GroundingReport `json:"report"`
-	Receipt      *reasoning.Receipt         `json:"receipt,omitempty"`
-	AnchorTxID   string                     `json:"anchorTxid,omitempty"`
+	Answer           string                     `json:"answer"`
+	Ungrounded       bool                       `json:"ungrounded"`
+	ReceiptStatus    string                     `json:"receiptStatus,omitempty"`
+	UngroundedReason string                     `json:"ungroundedReason,omitempty"`
+	ReceiptHash      string                     `json:"receiptHash,omitempty"`
+	ReceiptToken     string                     `json:"receiptToken,omitempty"`
+	VerifyURL        string                     `json:"verifyUrl,omitempty"`
+	Footer           string                     `json:"footer,omitempty"`
+	Report           *reasoning.GroundingReport `json:"report"`
+	Receipt          *reasoning.Receipt         `json:"receipt,omitempty"`
+	AnchorTxID       string                     `json:"anchorTxid,omitempty"`
 }
 
 // verifyStoredFragmentLeaf checks that r's stored Leaf cryptographically matches unified core.ComputeLeaf.
@@ -308,6 +310,10 @@ type groundingFetcher struct {
 	fetchedTexts         map[reasoning.FragmentRef]string
 	maxConsensusTime     int64
 	hasPrivateCite       bool
+	unanchoredRejected   int
+	unsettledRejected    int
+	spvFailedRejected    int
+	authzRejected        int
 }
 
 func (s *Service) resolveFragmentConsensusTime(shard string, batchN int64) (blockHeight, consensusUnix int64) {
@@ -344,7 +350,12 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 		Shard: r.Shard,
 		Class: r.Class,
 	})
-	if err != nil || !dec.Allow || !verifyStoredFragmentLeaf(r) {
+	if err != nil || !dec.Allow {
+		gf.authzRejected++
+		return false, "", ""
+	}
+	if !verifyStoredFragmentLeaf(r) {
+		gf.spvFailedRejected++
 		return false, "", ""
 	}
 	// Paper §6 & §13 Verify-before-decrypt: unanchored references are void ab initio unless
@@ -352,6 +363,7 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 	// ALWAYS verify SPV settlement BEFORE opening encrypted payloads.
 	if r.BatchN < 0 {
 		if gf.requireSettledSPV || !gf.allowUnanchoredDraft {
+			gf.unanchoredRejected++
 			return false, "", ""
 		}
 	} else if !gf.verifySettledSPV(ctx, r) {
@@ -388,12 +400,29 @@ func (gf *groundingFetcher) verifySettledSPV(ctx context.Context, r store.Fragme
 		gf.spvMemos[bk] = nextMemo
 	}
 	if pErr != nil || vr == nil || !vr.OK {
+		gf.spvFailedRejected++
 		return false
 	}
-	if gf.requireSettledSPV {
-		return vr.Settled
+	if gf.requireSettledSPV && !vr.Settled {
+		gf.unsettledRejected++
+		return false
 	}
 	return true
+}
+
+func (gf *groundingFetcher) diagnoseUngrounded() (status, reason string) {
+	switch {
+	case gf.unsettledRejected > 0:
+		return "unsettled_anchor_pending_block", "cited anchor is broadcast (0-conf) and awaiting its first mined block for settled SPV"
+	case gf.unanchoredRejected > 0:
+		return "unanchored_draft", "cited fragment is not yet anchored on-chain"
+	case gf.spvFailedRejected > 0:
+		return "spv_verification_failed", "cited fragment failed SPV anchor verification"
+	case gf.authzRejected > 0:
+		return "unauthorized_citation", "caller is not authorized to read cited fragment"
+	default:
+		return "no_grounded_claims", "no claims could be grounded against verified memory fragments"
+	}
 }
 
 func (s *Service) autoAnchorCitedShards(ctx context.Context, claims []reasoning.Claim) {
@@ -485,10 +514,13 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 	}
 	// Honesty rule: if nothing grounded, never emit a receipt footer!
 	if len(parts) == 0 {
+		status, reason := gf.diagnoseUngrounded()
 		return &GroundedAnswerResult{
-			Answer:     "",
-			Ungrounded: true,
-			Report:     report,
+			Answer:           "",
+			Ungrounded:       true,
+			ReceiptStatus:    status,
+			UngroundedReason: reason,
+			Report:           report,
 		}, nil
 	}
 
@@ -532,15 +564,16 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 	footer := fmt.Sprintf("receipt: %s\nverify: %s", tok, verifyURL)
 
 	return &GroundedAnswerResult{
-		Answer:       answer,
-		Ungrounded:   false,
-		ReceiptHash:  rcpHash,
-		ReceiptToken: tok,
-		VerifyURL:    verifyURL,
-		Footer:       footer,
-		Report:       report,
-		Receipt:      &rcp,
-		AnchorTxID:   anchorTxID,
+		Answer:        answer,
+		Ungrounded:    false,
+		ReceiptStatus: "ok",
+		ReceiptHash:   rcpHash,
+		ReceiptToken:  tok,
+		VerifyURL:     verifyURL,
+		Footer:        footer,
+		Report:        report,
+		Receipt:       &rcp,
+		AnchorTxID:    anchorTxID,
 	}, nil
 }
 

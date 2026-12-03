@@ -1,6 +1,9 @@
 package sandbox
 
-import "sync"
+import (
+	"encoding/json"
+	"sync"
+)
 
 const (
 	// DemoSkillDefaultName is the canonical name used by `nektar skill publish --demo`.
@@ -8,6 +11,18 @@ const (
 	// DemoSkillDefaultDescription describes the built-in zero-setup Tier-0 WASM demo module.
 	DemoSkillDefaultDescription = "Deterministic Tier-0 WebAssembly JSON decision blackbox"
 )
+
+// DemoDecisionSkillInputSchema returns the default fail-closed JSON Schema for the built-in
+// DemoDecisionSkillWasm box: requires a non-empty JSON object (rejects primitives, arrays,
+// null, and `{}` pre-pay with HTTP 400 and 0 sats spent).
+func DemoDecisionSkillInputSchema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","minProperties":1}`)
+}
+
+// DemoDecisionSkillOutputSchema returns the canonical output JSON Schema for DemoDecisionSkillWasm.
+func DemoDecisionSkillOutputSchema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","required":["ok","decision","engine","inputBytes"],"properties":{"ok":{"type":"boolean"},"decision":{"type":"string"},"engine":{"type":"string"},"inputBytes":{"type":"integer"}}}`)
+}
 
 var (
 	demoWasmOnce  sync.Once

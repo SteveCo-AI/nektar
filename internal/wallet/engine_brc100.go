@@ -1070,19 +1070,14 @@ func (e *Engine) buildAndSignIterative(
 	}
 	dust := DefaultNetworkFees.Dust
 
+	freePoolCoins := e.freeSpendableCoinCount()
 	for pass := 0; pass < 6; pass++ {
 		if inSum < outSum+fee {
 			return nil, nil, 0, fmt.Errorf("%w: inputs %d < outputs %d + fee %d", ErrInsufficient, inSum, outSum, fee)
 		}
 		outs := slices.Clone(plannedOuts)
 		if rest := inSum - outSum - fee; rest >= dust {
-			outs = append(outs, pendingPlannedOutput{
-				LockingScript: append([]byte(nil), (*e.fundScript)...),
-				Satoshis:      rest,
-				Basket:        BasketDefault,
-				KeyKind:       KeyKindFund,
-				IsChange:      true,
-			})
+			outs = append(outs, e.planSplitChangeOutputs(rest, dust, freePoolCoins, len(plannedOuts))...)
 		}
 		tx := transaction.NewTransaction()
 		tx.Version = version

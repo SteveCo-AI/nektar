@@ -298,6 +298,12 @@ func jsonValuesEqual(a, b any) bool {
 }
 
 func checkJSONObject(schema, obj map[string]any, path string, depth int) error {
+	if minP, ok := schemaIntBound(schema, "minProperties"); ok && len(obj) < minP {
+		return fmt.Errorf("%s: object has %d properties, minimum is %d", path, len(obj), minP)
+	}
+	if maxP, ok := schemaIntBound(schema, "maxProperties"); ok && len(obj) > maxP {
+		return fmt.Errorf("%s: object has %d properties, maximum is %d", path, len(obj), maxP)
+	}
 	if err := checkJSONObjectRequired(schema, obj, path); err != nil {
 		return err
 	}

@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/reasoning"
 )
 
 const verifyInspectorCSS = `
@@ -18,7 +21,15 @@ a{color:var(--amber);text-decoration:none}a:hover{text-decoration:underline}
 .top{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;margin-bottom:1.25rem}
 .title{font-size:1.15rem;font-weight:700;margin:0}
 .pill{display:inline-flex;align-items:center;gap:.4rem;padding:.25rem .7rem;border-radius:999px;font-size:.75rem;font-weight:700;font-family:ui-monospace,Consolas,monospace;text-transform:uppercase;border:1px solid currentColor}
-.pill.green{color:var(--green)}.pill.amber{color:var(--amber)}.pill.red{color:var(--red)}
+.pill.green{color:var(--green)}.pill.amber{color:var(--amber)}.pill.red{color:var(--red)}.pill.zk{color:var(--cyan)}
+.err-banner{background:rgba(239,95,95,.14);border:1px solid var(--red);border-radius:10px;padding:.75rem 1rem;margin-bottom:1rem;font-size:.85rem;color:#ffb4b4}
+.kv{display:grid;grid-template-columns:150px 1fr;gap:.35rem .75rem;font-size:.8rem;margin:.6rem 0}
+.kv dt{color:var(--mut)}.kv dd{margin:0;word-break:break-all}
+.tree{list-style:none;margin:.35rem 0 0 .9rem;padding-left:.75rem;border-left:1px solid var(--border)}
+.tree li{margin:.3rem 0;font-size:.78rem}
+.frag-tbl{width:100%;border-collapse:collapse;font-size:.76rem;margin-top:.5rem}
+.frag-tbl th,.frag-tbl td{text-align:left;padding:.35rem .45rem;border-bottom:1px solid var(--border);vertical-align:top}
+.frag-tbl th{color:var(--mut);font-weight:600}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.15rem 1.25rem;margin-bottom:1rem}
 .sec-hdr{display:flex;align-items:center;justify-content:space-between;gap:.75rem;margin-bottom:.6rem;font-size:.78rem;color:var(--mut)}
 .answer{font-size:1.02rem;line-height:1.7;margin:0}
@@ -130,6 +141,199 @@ func (a *App) explorerTxURL(txid string) string {
 	}
 }
 
+func shortHex16(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 16 {
+		return s[:16] + "…"
+	}
+	return s
+}
+
+func formatModelIdentity(m reasoning.ModelIdentity) string {
+	var parts []string
+	for _, p := range []string{m.Provider, m.Name, m.Release} {
+		if t := strings.TrimSpace(p); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	if len(parts) == 0 {
+		if m.Kind != "" {
+			return m.Kind
+		}
+		return "undeclared"
+	}
+	return strings.Join(parts, " / ")
+}
+
+func renderDerivationTreeHTML(step *reasoning.DerivationStep, depth int) string {
+	if step == nil || depth > 8 {
+		return ""
+	}
+	var sb strings.Builder
+	ruleLabel := step.RuleText
+	if ruleLabel == "" {
+		ruleLabel = step.RuleHash
+	}
+	fmt.Fprintf(&sb, `<li><code>%s</code>`, html.EscapeString(step.DerivedAtom))
+	if ruleLabel != "" {
+		fmt.Fprintf(&sb, ` <span class="mut">← %s</span>`, html.EscapeString(ruleLabel))
+	}
+	if len(step.Premises) > 0 {
+		sb.WriteString(`<ul class="tree">`)
+		for i := range step.Premises {
+			p := step.Premises[i]
+			if p.Step != nil {
+				sb.WriteString(renderDerivationTreeHTML(p.Step, depth+1))
+				continue
+			}
+			neg := ""
+			if p.Negated {
+				neg = `<span style="color:var(--amber)">NOT </span>`
+			}
+			refMeta := ""
+			if p.FactRef != nil {
+				refMeta = fmt.Sprintf(` <span class="mono mut">[%s#%d]</span>`, html.EscapeString(p.FactRef.Shard), p.FactRef.Seq)
+			}
+			hdpMeta := ""
+			if p.FactHDP != "" {
+				hdpMeta = fmt.Sprintf(` <span class="mono mut">hdp:%s</span>`, html.EscapeString(shortHex16(p.FactHDP)))
+			}
+			fmt.Fprintf(&sb, `<li>%s<code>%s</code>%s%s</li>`, neg, html.EscapeString(p.Atom), refMeta, hdpMeta)
+		}
+		sb.WriteString(`</ul>`)
+	}
+	sb.WriteString(`</li>`)
+	return sb.String()
+}
+
+func (a *App) renderPaperProofDrawerHTML(ver *memory.ReceiptVerification, badgeURL string) string {
+	var sb strings.Builder
+	sb.WriteString(`<dl class="kv">`)
+	addKV := func(k, vHTML string) {
+		fmt.Fprintf(&sb, `<dt>%s</dt><dd>%s</dd>`, html.EscapeString(k), vHTML)
+	}
+	addKV("Status", html.EscapeString(ver.Reason))
+	addKV("Receipt Token", `<code>`+html.EscapeString(ver.ReceiptToken)+`</code>`)
+	if ver.ReceiptHash != "" {
+		anc := "local"
+		if ver.ReceiptAnchored {
+			anc = "BSV anchored"
+		}
+		addKV("Receipt Hash", fmt.Sprintf(`<code>%s</code> <span class="mut">(%s)</span>`, html.EscapeString(ver.ReceiptHash), anc))
+	}
+	if rcp := ver.Receipt; rcp != nil {
+		if rcp.GroundingTier != "" {
+			tierVal := `<code>` + html.EscapeString(rcp.GroundingTier) + `</code>`
+			if rcp.GroundingReportHash != "" {
+				tierVal += fmt.Sprintf(` <span class="mut">· report %s</span>`, html.EscapeString(shortHex16(rcp.GroundingReportHash)))
+			}
+			addKV("Automaton Gate", tierVal)
+		}
+		if rcp.IssuerPub != "" {
+			sigState := "signed"
+			if rcp.IssuerSig != "" {
+				sigState = "sig " + shortHex16(rcp.IssuerSig)
+			}
+			addKV("Issuer Identity", fmt.Sprintf(`<code>%s</code> <span class="mut">(%s)</span>`, html.EscapeString(shortHex16(rcp.IssuerPub)), html.EscapeString(sigState)))
+		}
+		modelStr := formatModelIdentity(rcp.ModelID)
+		addKV("Model Identity", fmt.Sprintf(`%s <span class="mut">(declared, not zkML-proven)</span>`, html.EscapeString(modelStr)))
+		if rcp.Timestamp > 0 || rcp.ConsensusTime > 0 {
+			var tParts []string
+			if rcp.Timestamp > 0 {
+				tParts = append(tParts, "issued "+time.Unix(rcp.Timestamp, 0).UTC().Format(time.RFC3339))
+			}
+			if rcp.ConsensusTime > 0 {
+				tParts = append(tParts, "consensus "+time.Unix(rcp.ConsensusTime, 0).UTC().Format(time.RFC3339))
+			}
+			addKV("Timestamps", `<span class="mono">`+html.EscapeString(strings.Join(tParts, " · "))+`</span>`)
+		}
+		if rcp.PolicyCommitHash != "" || rcp.PolicyRef != nil {
+			polStr := `<code>` + html.EscapeString(shortHex16(rcp.PolicyCommitHash)) + `</code>`
+			if rcp.PolicyRef != nil {
+				polStr += fmt.Sprintf(` <span class="mono mut">(%s#%d)</span>`, html.EscapeString(rcp.PolicyRef.Shard), rcp.PolicyRef.Seq)
+			}
+			if ver.PolicyAnchored {
+				polStr += ` <span style="color:var(--green)">· anchored</span>`
+			}
+			if rcp.PrivateCitations {
+				polStr += ` <span class="mut">· private lattice citations</span>`
+			}
+			addKV("Access Policy", polStr)
+		}
+		if rcp.OntologyCommitHash != "" || len(rcp.RuleRefs) > 0 {
+			ontStr := `<code>` + html.EscapeString(shortHex16(rcp.OntologyCommitHash)) + `</code>`
+			if ver.OntologyAnchored {
+				ontStr += ` <span style="color:var(--green)">· anchored</span>`
+			}
+			if len(rcp.RuleRefs) > 0 {
+				ontStr += fmt.Sprintf(` <span class="mut">· %d rule ref(s)</span>`, len(rcp.RuleRefs))
+			}
+			addKV("Ontology TBox", ontStr)
+		}
+		if ver.ZKVerified || rcp.ZKAttestation != nil {
+			var zkParts []string
+			if ver.ZKCircuitID != "" {
+				zkParts = append(zkParts, ver.ZKCircuitID)
+			}
+			if ver.ZKTier != "" {
+				zkParts = append(zkParts, ver.ZKTier)
+			}
+			zkHTML := `<span style="color:var(--cyan)">` + html.EscapeString(strings.Join(zkParts, " · ")) + `</span>`
+			if rcp.ZKAttestation != nil && rcp.ZKAttestation.ProofCommit != "" {
+				c := rcp.ZKAttestation.ProofCommit
+				zkHTML += fmt.Sprintf(` · <a class="mono" href="/v1/zkproof/%s" target="_blank">proof %s ↗</a>`, url.PathEscape(c), html.EscapeString(shortHex16(c)))
+			}
+			addKV("ZK Attestation", zkHTML)
+		}
+		if len(rcp.Delegations) > 0 {
+			var dels []string
+			for _, d := range rcp.Delegations {
+				dels = append(dels, fmt.Sprintf("%s: %s", shortHex16(d.Delegator), d.Decision))
+			}
+			addKV("Delegations (§16)", html.EscapeString(strings.Join(dels, "; ")))
+		}
+		if rcp.Payment != nil && rcp.Payment.AmountSats > 0 {
+			addKV("BSV Settlement", fmt.Sprintf(`<span class="mono">%d sats · tx %s</span>`, rcp.Payment.AmountSats, html.EscapeString(shortHex16(rcp.Payment.TxID))))
+		}
+	}
+	addKV("Quick Links", fmt.Sprintf(`<a href="/card">Agent Card ↗</a> · <a href="%s">SVG Badge ↗</a> · <a href="/verify">Offline Verifier ↗</a>`, html.EscapeString(badgeURL)))
+	sb.WriteString(`</dl>`)
+
+	if ver.Receipt != nil && len(ver.Receipt.Derivations) > 0 {
+		sb.WriteString(`<div style="margin-top:.7rem"><div class="mut" style="font-size:.78rem;margin-bottom:.25rem"><strong>Mangle Derivation Proof Tree (§8):</strong></div><ul class="tree">`)
+		for i := range ver.Receipt.Derivations {
+			sb.WriteString(renderDerivationTreeHTML(&ver.Receipt.Derivations[i], 0))
+		}
+		sb.WriteString(`</ul></div>`)
+	}
+
+	if len(ver.Sources) > 0 {
+		sb.WriteString(`<div style="margin-top:.75rem"><div class="mut" style="font-size:.78rem"><strong>Merkle Automaton Fragment Commitments (arXiv:2506.13246):</strong></div>`)
+		sb.WriteString(`<table class="frag-tbl"><thead><tr><th>Fragment</th><th>Clearance</th><th>HDP / Leaf</th><th>Transition</th><th>SPV Proof</th></tr></thead><tbody>`)
+		for _, src := range ver.Sources {
+			cls := src.Class
+			if cls == "" {
+				cls = "note"
+			}
+			spvHref := fmt.Sprintf("/v1/prove/compact/%s/%d", url.PathEscape(src.Shard), src.Seq)
+			trans := src.TransitionHash
+			if trans == "" {
+				trans = "—"
+			}
+			fmt.Fprintf(&sb, `<tr><td class="mono">%s#%d</td><td class="mono">L%d · %s</td><td class="mono">hdp:%s<br>leaf:%s</td><td class="mono">%s</td><td><a class="mono" href="%s" target="_blank">SPV JSON ↗</a></td></tr>`,
+				html.EscapeString(src.Shard), src.Seq,
+				src.Level, html.EscapeString(cls),
+				html.EscapeString(shortHex16(src.HDP)), html.EscapeString(shortHex16(src.Leaf)),
+				html.EscapeString(trans),
+				html.EscapeString(spvHref),
+			)
+		}
+		sb.WriteString(`</tbody></table></div>`)
+	}
+	return sb.String()
+}
+
 func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, ver *memory.ReceiptVerification, canEdit bool) {
 	verdict := strings.ToLower(strings.TrimSpace(ver.Verdict))
 	if verdict != "green" && verdict != "amber" {
@@ -142,10 +346,18 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 	base := requestBaseURL(r)
 	badgeURL := base + "/v1/badge/" + ver.ReceiptToken
 
-	var supBanner string
+	var banners strings.Builder
 	if ver.CitationsSuperseded > 0 {
-		supBanner = fmt.Sprintf(`<div class="warn"><strong>Superseded citation notice:</strong> %d cited note(s) now have newer revisions (%s). Click <strong>History</strong> on a note below to compare or rewind.</div>`,
+		fmt.Fprintf(&banners, `<div class="warn"><strong>Superseded citation notice:</strong> %d cited note(s) now have newer revisions (%s). Click <strong>History</strong> on a note below to compare or rewind.</div>`,
 			ver.CitationsSuperseded, html.EscapeString(strings.Join(ver.SupersededRefs, ", ")))
+	}
+	if ver.CitationsContradicted > 0 {
+		fmt.Fprintf(&banners, `<div class="err-banner"><strong>Unresolved contradiction (§15):</strong> %d cited note(s) have active contradiction edges (%s).</div>`,
+			ver.CitationsContradicted, html.EscapeString(strings.Join(ver.ContradictedRefs, "; ")))
+	}
+	zkPill := ""
+	if ver.ZKVerified {
+		zkPill = fmt.Sprintf(` <span class="pill zk">ZK Verified · %s</span>`, html.EscapeString(ver.ZKTier))
 	}
 
 	var sourcesHTML strings.Builder
@@ -211,15 +423,6 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 		sourcesHTML.WriteString(`<div class="mut" style="font-size:.85rem">No plaintext source snippets available for this receipt (private or ZK-redacted).</div>`)
 	}
 
-	var derivHTML strings.Builder
-	if ver.Receipt != nil && len(ver.Receipt.Derivations) > 0 {
-		derivHTML.WriteString(`<div style="margin-top:.6rem"><strong>Mangle derivations:</strong><ul>`)
-		for _, d := range ver.Receipt.Derivations {
-			fmt.Fprintf(&derivHTML, `<li><code>%s</code> via <code>%s</code></li>`, html.EscapeString(d.DerivedAtom), html.EscapeString(d.RuleText))
-		}
-		derivHTML.WriteString(`</ul></div>`)
-	}
-
 	bootstrapJSON := safeJSONForScript(map[string]any{
 		"sources": ver.Sources,
 		"canEdit": canEdit,
@@ -235,7 +438,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 <style>%s</style></head><body>
 <div class="top">
   <h1 class="title">Nektar Provenance Inspector</h1>
-  <span class="pill %s">%s</span>
+  <div><span class="pill %s">%s</span>%s</div>
 </div>
 %s
 <div class="card" id="ans-card">
@@ -253,13 +456,10 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 </div>
 <div class="card">
   <details>
-    <summary>▸ Cryptographic proof &amp; blockchain anchor</summary>
+    <summary>▸ Cryptographic proof &amp; blockchain anchor (arXiv:2506.13246)</summary>
     <div style="margin-top:.75rem;font-size:.82rem">
-      <p><strong>Status:</strong> %s</p>
-      <p><strong>Receipt:</strong> <code>%s</code></p>
-      <p><strong>Links:</strong> <a href="/card">Agent Card ↗</a> · <a href="%s">SVG Badge ↗</a> · <a href="/verify">Offline Verifier ↗</a></p>
       %s
-      <p class="mut" style="margin-top:.6rem"><strong>Honest boundary:</strong> %s</p>
+      <p class="mut" style="margin-top:.7rem"><strong>Honest boundary:</strong> %s</p>
       <p class="mut" style="margin-top:.5rem">Verify locally in 25s: <code>curl -fsSL https://nektar.run/install.sh | sh -s -- --up</code></p>
     </div>
   </details>
@@ -272,15 +472,12 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 		html.EscapeString(verdict),
 		html.EscapeString(ver.Reason),
 		verifyInspectorCSS,
-		html.EscapeString(verdict), html.EscapeString(verdict),
-		supBanner,
+		html.EscapeString(verdict), html.EscapeString(verdict), zkPill,
+		banners.String(),
 		renderDottedAnswerHTML(answer, ver.VerifiedSpans),
 		len(ver.Sources), ver.CitationsChecked, ver.CitationsMined,
 		sourcesHTML.String(),
-		html.EscapeString(ver.Reason),
-		html.EscapeString(ver.ReceiptToken),
-		html.EscapeString(badgeURL),
-		derivHTML.String(),
+		a.renderPaperProofDrawerHTML(ver, badgeURL),
 		html.EscapeString(ver.TruthNote),
 		bootstrapJSON,
 		verifyInspectorJS,
@@ -399,8 +596,9 @@ const verifyInspectorJS = `
           const px = padX + (i-1)*stepX;
           const ed = edgeByFrom[n.shard+'#'+n.seq];
           const lbl = ed ? ed.kind : 'revision';
-          edgesSVG += '<line x1="'+(px+13)+'" y1="'+cy+'" x2="'+(x-13)+'" y2="'+cy+'" stroke="#322d28" stroke-width="2.2"/>';
-          edgesSVG += '<text x="'+((px+x)/2)+'" y="'+(cy-10)+'" text-anchor="middle" fill="#9d948b" font-size="10" font-family="monospace">'+esc(lbl)+'</text>';
+          const edgeCol = lbl==='contradicts' ? '#ef5f5f' : (lbl==='refines' ? '#56b6e6' : (lbl==='qualifies' ? '#4cc26b' : '#f7991b'));
+          edgesSVG += '<line x1="'+(px+13)+'" y1="'+cy+'" x2="'+(x-13)+'" y2="'+cy+'" stroke="'+edgeCol+'" stroke-opacity=".7" stroke-width="2.4"/>';
+          edgesSVG += '<text x="'+((px+x)/2)+'" y="'+(cy-10)+'" text-anchor="middle" fill="'+edgeCol+'" font-size="10" font-family="monospace">'+esc(lbl)+'</text>';
         }
         const isSel = i===selIdx, isCited = n.seq===citedSeq && n.shard===shard;
         const stroke = isSel ? '#f7991b' : (n.settled ? '#4cc26b' : '#f7991b');

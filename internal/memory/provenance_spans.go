@@ -23,19 +23,24 @@ type VerifiedSpan struct {
 
 // CitedSource carries human-readable provenance for one cited memory fragment.
 type CitedSource struct {
-	Index        int    `json:"index"`
-	Shard        string `json:"shard"`
-	Seq          int64  `json:"seq"`
-	Label        string `json:"label,omitempty"`
-	Path         string `json:"path,omitempty"`
-	Snippet      string `json:"snippet,omitempty"`
-	MatchedText  string `json:"matchedText,omitempty"`
-	CommitHash   string `json:"commitHash,omitempty"`
-	AnchorTxID   string `json:"anchorTxid,omitempty"`
-	Settled      bool   `json:"settled,omitempty"`
-	SupersededBy int64  `json:"supersededBy,omitempty"`
-	HistoryCount int    `json:"historyCount,omitempty"`
-	VerifyAnchor string `json:"verifyAnchor,omitempty"`
+	Index          int    `json:"index"`
+	Shard          string `json:"shard"`
+	Seq            int64  `json:"seq"`
+	Label          string `json:"label,omitempty"`
+	Path           string `json:"path,omitempty"`
+	Snippet        string `json:"snippet,omitempty"`
+	MatchedText    string `json:"matchedText,omitempty"`
+	HDP            string `json:"hdp,omitempty"`
+	Leaf           string `json:"leaf,omitempty"`
+	CommitHash     string `json:"commitHash,omitempty"`
+	TransitionHash string `json:"transitionHash,omitempty"`
+	Level          int    `json:"level,omitempty"`
+	Class          string `json:"class,omitempty"`
+	AnchorTxID     string `json:"anchorTxid,omitempty"`
+	Settled        bool   `json:"settled,omitempty"`
+	SupersededBy   int64  `json:"supersededBy,omitempty"`
+	HistoryCount   int    `json:"historyCount,omitempty"`
+	VerifyAnchor   string `json:"verifyAnchor,omitempty"`
 }
 
 type wordToken struct {
@@ -535,7 +540,12 @@ func (s *Service) buildCitedSources(
 		if f, err := s.db.GetFragment(ref.Shard, ref.Seq); err == nil {
 			cs.Path = f.Path
 			cs.Label = friendlySourceLabel(ref.Shard, ref.Seq, f.Path)
+			cs.HDP = f.HDP
+			cs.Leaf = f.Leaf
 			cs.CommitHash = shortCommitSHA(f.CommitHash)
+			cs.TransitionHash = shortCommitSHA(f.TransitionHash)
+			cs.Level = f.Level
+			cs.Class = f.Class
 			cs.AnchorTxID = f.AnchorTxID
 			if settledByRef != nil {
 				cs.Settled = settledByRef[ref]

@@ -103,6 +103,12 @@ func TestVerifyInspectorHTMLAndXSSAndAuthRedaction(t *testing.T) {
 	if strings.Contains(htmlStr, `onclick="toggleHistory(`) || strings.Contains(htmlStr, `onclick="saveEdit(`) {
 		t.Fatalf("broken nested-quote onclick attribute found in verify HTML")
 	}
+	// Verify arXiv:2506.13246 cryptographic proof drawer fields (HDP, Leaf, SPV JSON link, declared model honesty).
+	for _, want := range []string{"arXiv:2506.13246", "declared, not zkML-proven", "/v1/prove/compact/sec/", "hdp:", "leaf:"} {
+		if !strings.Contains(htmlStr, want) {
+			t.Fatalf("expected paper proof drawer field %q in verify HTML", want)
+		}
+	}
 	if strings.Contains(htmlStr, "<script>alert(1)</script>") {
 		t.Fatalf("XSS VULNERABILITY: unescaped <script> tag found in verify HTML!")
 	}

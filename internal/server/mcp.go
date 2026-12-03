@@ -50,12 +50,15 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		func(ctx context.Context, in OntologyToolInput) (any, error) { return tb.ExecOntology(ctx, in) })
 
 	type forgetArgs struct {
-		Shard string `json:"shard"`
-		Seq   int64  `json:"seq"`
+		Memory string `json:"memory,omitempty"`
+		Shard  string `json:"shard,omitempty"`
+		Seq    int64  `json:"seq"`
 	}
 	addMCPTool(srv, "forget",
 		"Shred local plaintext/ciphertext of a fragment while preserving its on-chain Merkle commitment.",
-		func(ctx context.Context, in forgetArgs) (any, error) { return tb.ExecForget(ctx, in.Shard, in.Seq) })
+		func(ctx context.Context, in forgetArgs) (any, error) {
+			return tb.ExecForget(ctx, firstNonEmpty(in.Memory, in.Shard), in.Seq)
+		})
 
 	addMCPTool(srv, "groundedAnswer",
 		"Verify claims against cited memory fragments (quote + Google Mangle Datalog), strip hallucinations, commit a receipt (supports privateMode: true for redacted BN254 PLONK ZK receipts), and return the nektarr1.* verification footer.",

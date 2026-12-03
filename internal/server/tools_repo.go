@@ -271,7 +271,11 @@ func (tb *Toolbox) execRepoBranchOps(ctx context.Context, action, repo string, i
 	case "branch":
 		return tb.mem.CreateBranchAuthorized(ctx, repo, in.Branch, in.From, principalPtr)
 	case "fork":
-		return tb.mem.ForkRepo(ctx, repo, in.Branch, firstNonEmpty(in.NewMemory, in.NewRepo), in.AutoAnchor, principalPtr)
+		dst := firstNonEmpty(in.NewMemory, in.NewRepo)
+		if dst == "" {
+			return nil, errors.New("fork requires newMemory (name of the new forked Memory)")
+		}
+		return tb.mem.ForkRepo(ctx, repo, in.Branch, dst, in.AutoAnchor, principalPtr)
 	case "merge":
 		res, err := tb.mem.MergeBranchWithOptions(ctx, memory.MergeBranchInput{
 			Repo:         repo,

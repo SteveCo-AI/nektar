@@ -327,13 +327,14 @@ func (tb *Toolbox) ExecForget(ctx context.Context, shard string, seq int64) (map
 
 func (tb *Toolbox) callForgetTool(ctx context.Context, rawArgs json.RawMessage) (any, error) {
 	var in struct {
-		Shard string `json:"shard"`
-		Seq   int64  `json:"seq"`
+		Memory string `json:"memory,omitempty"`
+		Shard  string `json:"shard,omitempty"`
+		Seq    int64  `json:"seq"`
 	}
 	if err := json.Unmarshal(rawArgs, &in); err != nil {
 		return nil, err
 	}
-	return tb.ExecForget(ctx, in.Shard, in.Seq)
+	return tb.ExecForget(ctx, firstNonEmpty(in.Memory, in.Shard), in.Seq)
 }
 
 // ExecGroundedAnswer verifies claims against Cedar-authorized fragments and emits a receipt.

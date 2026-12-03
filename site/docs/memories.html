@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#f7991b" />
   <link rel="canonical" href="https://nektar.run/docs/memories.html" />
   <link rel="icon" type="image/svg+xml" href="../logo.svg" />
-  <link rel="stylesheet" href="./docs.css?v=2" />
+  <link rel="stylesheet" href="./docs.css?v=3" />
 </head>
 <body>
   <header class="topbar">
@@ -18,6 +18,7 @@
       <a class="on" href="./index.html">Docs</a>
       <a href="../llms.txt">llms.txt</a>
       <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+      <a class="ai-pill" href="../llm.txt" title="Machine-readable setup guide for AI coding agents">AI Guide (llm.txt) ↗</a>
     </nav>
   </header>
 
@@ -47,77 +48,133 @@
     </aside>
 
     <main class="doc-main" id="content">
-      <span class="eyebrow">Core Pillar 1</span>
+      <span class="eyebrow">Core Pillar 1 · Local-First Knowledge</span>
       <h1>Memories &amp; Receipts</h1>
-      <p class="lead">Every <strong>Memory</strong> is a private, encrypted, Git-versioned workspace stored locally in SQLite and optionally anchored on BSV. Nothing leaves your machine unless you explicitly export or sell it.</p>
+      <p class="lead">Give your AI agents a private, versioned workspace where every answer comes with an offline-verifiable proof — instead of silent hallucinations or forgotten chat history.</p>
+
+      <div class="analogy">
+        <b>Think of it like Git for your AI's brain:</b> every note is encrypted locally in SQLite, versioned with commits and diffs, and optionally timestamped on Bitcoin with a 32-byte fingerprint (your raw text never leaves your laptop).
+      </div>
 
       <div class="quick-nav">
-        <a class="qpill" href="#git-workflow">Git-Style Commands</a>
-        <a class="qpill" href="#ingest">Vault Ingest &amp; Code Watch</a>
+        <a class="qpill" href="#quickstart">60-Second Try</a>
+        <a class="qpill" href="#git-workflow">Git Commands</a>
+        <a class="qpill" href="#ingest">Obsidian &amp; Code Watch</a>
         <a class="qpill" href="#receipts">Memory Receipts</a>
         <a class="qpill" href="#forget">Crypto-Shredding</a>
       </div>
 
-      <h2 id="git-workflow">Git-Style Memory Lifecycle</h2>
-      <p>Memories behave like Git repositories with signed commits, branches, 3-way merges, diffs, blame, and deterministic time-travel at every BSV anchor (<code>anchor/0</code>, <code>anchor/1</code>, …).</p>
-      <div class="code-wrap">
-        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-        <pre><code>nektar memories                                        # list all Memories
-nektar switch ops -c                                   # create/switch active HEAD Memory
-nektar commit -text "Redis maxmemory=4gb" -anchor      # commit + anchor on BSV (tags anchor/0)
-nektar log                                             # inspect signed commit history
-nektar diff anchor/0..HEAD                             # unified diff between checkpoints
-nektar blame notes/runbook.md                          # line-by-line author + anchor blame
-nektar bisect -query "maxmemory"                       # pinpoint when a claim entered history
-nektar recall -memory ops -at anchor/0 -spv            # exact time-travel recall at anchor/0</code></pre>
+      <h2 id="quickstart">Try It in 60 Seconds</h2>
+      <div class="steps">
+        <div class="step">
+          <div class="step-num">1</div>
+          <div class="step-body">
+            <div class="step-title">Create a Memory &amp; save a fact</div>
+            <p>Each Memory is an isolated notebook (like a Git repo). Adding <code>-anchor</code> creates a tamper-evident checkpoint (<code>anchor/0</code>).</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+              <pre><code>nektar switch ops -c
+nektar commit -text "Redis maxmemory is set to 4gb in production" -anchor</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="step">
+          <div class="step-num">2</div>
+          <div class="step-body">
+            <div class="step-title">Recall with proof (including time-travel)</div>
+            <p>Search your Memory or rewind to any exact historical checkpoint with <code>-at anchor/0</code>.</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+              <pre><code>nektar recall -memory ops -query "Redis maxmemory" -spv
+nektar recall -memory ops -at anchor/0 -spv</code></pre>
+            </div>
+            <div class="out-wrap">
+              <div class="out-head">✓ Expected grounded output</div>
+              <pre><code>Redis maxmemory is set to 4gb in production.
+
+receipt: nektarr1.&lt;signed-token&gt;
+verify:  http://127.0.0.1:18420/v1/verify/nektarr1.&lt;signed-token&gt;</code></pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="step">
+          <div class="step-num">3</div>
+          <div class="step-body">
+            <div class="step-title">Verify any receipt completely offline</div>
+            <p>Checks the signature and lightweight Bitcoin block-header proof (SPV) in <code>0.041 ms</code> — no full node, no internet required.</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+              <pre><code>nektar verify -token "nektarr1.&lt;signed-token&gt;"</code></pre>
+            </div>
+          </div>
+        </div>
       </div>
 
-      <h2 id="ingest">Bring Existing Notes &amp; Codebases</h2>
+      <h2 id="git-workflow">Git-Style Commands You Already Know</h2>
+      <p>If you've ever used Git, you already know how to drive Nektar Memories — branches, diffs, line-by-line blame, and bisect all work out of the box.</p>
+      <div class="code-wrap">
+        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code>nektar memories                       # list all local Memories
+nektar log                            # inspect signed commit history
+nektar diff anchor/0..HEAD            # see exactly what changed since anchor/0
+nektar blame notes/runbook.md         # line-by-line author + anchor blame
+nektar bisect -query "maxmemory"      # pinpoint the exact commit that added a claim</code></pre>
+      </div>
+
+      <h2 id="ingest">Bring Your Existing Notes &amp; Codebases</h2>
+      <p>Don't start from an empty notebook. Import an Obsidian vault, folder, or webpage — or let Nektar watch your code so stale docs get flagged automatically.</p>
       <div class="info-grid">
         <div class="icard ok">
           <h3>Obsidian Vaults, Folders &amp; URLs</h3>
-          <p><code>nektar ingest</code> chunks Markdown, code, and web pages into 1:1 Git paths with a built-in blast-radius preview (<code>--dry-run</code>). PDFs and images are handed to your docked AI via <code>pendingRichFiles</code>.</p>
+          <p><code>nektar ingest</code> splits Markdown, code, and web pages into clean 1:1 Git paths. Always preview file count &amp; size first with <code>--dry-run</code>. PDFs and images are handed to your docked AI automatically.</p>
         </div>
         <div class="icard amber">
           <h3>Live Code Structure Tracking</h3>
-          <p><code>nektar watch .</code> parses your Git codebase's functions and classes (using a local syntax tree parser) into a private <code>repo-*</code> Memory so agents detect stale notes the moment a function changes.</p>
+          <p><code>nektar watch .</code> indexes your repository's functions and classes into a private <code>repo-*</code> Memory so your AI notices stale notes the instant a function signature changes.</p>
         </div>
       </div>
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-        <pre><code>nektar ingest ./my-obsidian-vault --dry-run            # preview file count &amp; size first
+        <pre><code>nektar ingest ./my-obsidian-vault --dry-run            # safe preview first
 nektar ingest ./my-obsidian-vault -memory notes -anchor
-nektar watch .                                         # track code changes against your notes</code></pre>
+nektar watch .                                         # track code changes live</code></pre>
       </div>
 
-      <h2 id="receipts">Memory Receipts (<code>nektarr1.*</code>)</h2>
-      <p>When your AI answers a factual question using Nektar, it follows a strict two-step loop:</p>
+      <h2 id="receipts">How Memory Receipts (<code>nektarr1.*</code>) Stop Hallucinations</h2>
+      <p>When a docked AI answers a factual question from Nektar, it cannot just invent a citation. It runs a strict two-step loop:</p>
       <ol>
-        <li>Call <code>recall</code> to fetch permission-checked fragments from your Memories (enforced by built-in access-control rules via AWS Cedar).</li>
-        <li>Route the answer through <code>groundedAnswer</code> — a deterministic logic engine (Google Mangle) plus verbatim quote checks strip any claim not backed by a real fragment, then sign a compact <code>nektarr1.*</code> token.</li>
+        <li><strong>Fetch only allowed facts (<code>recall</code>):</strong> Built-in access rules (powered by AWS Cedar) ensure the agent only sees fragments it has permission to read.</li>
+        <li><strong>Strip unbacked claims (<code>groundedAnswer</code>):</strong> A deterministic logic checker (Google Mangle) plus verbatim quote checks automatically remove any sentence not backed by a real fragment, then sign a compact <code>nektarr1.*</code> token.</li>
       </ol>
-      <div class="code-wrap">
-        <div class="code-head"><span>output — grounded answer + offline verification</span><button class="cp-btn" type="button">Copy</button></div>
-        <pre><code>Production API listens on port 8080 behind the edge proxy.
-
-receipt: nektarr1.&lt;signed-token&gt;
-verify: http://127.0.0.1:18420/v1/verify/nektarr1.&lt;signed-token&gt;</code></pre>
-      </div>
-      <p>Anyone can verify a receipt completely offline in <code>0.041 ms</code> using <strong>SPV (Simplified Payment Verification)</strong> — a lightweight cryptographic proof that checks the Bitcoin block header without downloading the blockchain:</p>
-      <div class="code-wrap">
-        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-        <pre><code>nektar verify -token "nektarr1.&lt;signed-token&gt;"</code></pre>
-      </div>
+      <p>If a reply has no <code>receipt: nektarr1.*</code> footer, you immediately know the AI is guessing from general training data rather than your verified Memory.</p>
 
       <h2 id="forget">Cryptographic Forgetting (<code>forget</code>)</h2>
-      <p>Need to revoke a sensitive fragment while keeping your tamper-evident audit log intact? <code>nektar forget</code> destroys the fragment's encryption keys and appends a signed tombstone:</p>
+      <p>Accidentally saved a secret or need to comply with a deletion request? <code>nektar forget</code> permanently shreds the fragment's encryption keys and appends a signed tombstone so the audit trail stays intact while the content becomes mathematically unrecoverable:</p>
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
         <pre><code>nektar forget ops 1</code></pre>
       </div>
 
+      <h2>Common Questions</h2>
+      <div class="faq-list">
+        <details class="faq">
+          <summary>Does anchoring put my private notes on the public blockchain?</summary>
+          <div class="faq-body">
+            <p><strong>Never.</strong> Anchoring writes only a 32-byte cryptographic fingerprint (Merkle root) of your encrypted Memory. Nobody can reverse a hash back into text, and your database stays strictly on your local disk.</p>
+          </div>
+        </details>
+        <details class="faq">
+          <summary>Can Claude, Cursor, and Codex all read &amp; write the same Memory at once?</summary>
+          <div class="faq-body">
+            <p><strong>Yes.</strong> Every docked app talks to your single local daemon at <code>127.0.0.1:18420</code> over SQLite WAL mode — zero database lock errors and instant shared context across all your AI tools.</p>
+          </div>
+        </details>
+      </div>
+
       <div class="callout">
-        <strong>Honest Boundary:</strong> A Memory Receipt proves a record was <strong>committed, unaltered, and existed by its block time</strong>. It never proves that the committed statement is objectively true, and the AI model name in the receipt is <em>self-declared</em> (not cryptographically proven).
+        <strong>Honest Boundary:</strong> A Memory Receipt proves a record was <strong>committed, unaltered, and existed by its block time</strong>. It never proves that the committed statement is objectively true in the real world, and the AI model name in the receipt is <em>self-declared</em> (not cryptographically proven).
       </div>
 
       <nav class="pager" aria-label="Pagination">
@@ -132,6 +189,6 @@ verify: http://127.0.0.1:18420/v1/verify/nektarr1.&lt;signed-token&gt;</code></p
       </nav>
     </main>
   </div>
-  <script src="./docs.js?v=2" defer></script>
+  <script src="./docs.js?v=3" defer></script>
 </body>
 </html>

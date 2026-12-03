@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#f7991b" />
   <link rel="canonical" href="https://nektar.run/docs/dock.html" />
   <link rel="icon" type="image/svg+xml" href="../logo.svg" />
-  <link rel="stylesheet" href="./docs.css?v=2" />
+  <link rel="stylesheet" href="./docs.css?v=3" />
 </head>
 <body>
   <header class="topbar">
@@ -18,6 +18,7 @@
       <a class="on" href="./index.html">Docs</a>
       <a href="../llms.txt">llms.txt</a>
       <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+      <a class="ai-pill" href="../llm.txt" title="Machine-readable setup guide for AI coding agents">AI Guide (llm.txt) ↗</a>
     </nav>
   </header>
 
@@ -47,80 +48,167 @@
     </aside>
 
     <main class="doc-main" id="content">
-      <span class="eyebrow">Connect · 16 AI Runtimes</span>
+      <span class="eyebrow">Connect · 16+ AI Runtimes</span>
       <h1>Dock Your AI Apps</h1>
-      <p class="lead">Every docked AI app shares <strong>one local brain</strong> at <code>127.0.0.1:18420</code> — zero lock contention, zero config clobbering, and reversible anytime with <code>nektar dock --uninstall</code>.</p>
+      <p class="lead">Plug Claude, Cursor, VS Code, Antigravity, Codex, OpenAI SDK, and Hermes into <strong>one local brain</strong> at <code>127.0.0.1:18420</code> — zero lock conflicts, zero overwritten configs, and 100% reversible.</p>
 
-      <h2>Auto-Dock Everything (Recommended)</h2>
-      <div class="code-wrap">
-        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-        <pre><code>nektar dock --dry     # preview exact config edits before writing
-nektar dock           # auto-detect &amp; wire all installed AI apps safely</code></pre>
+      <div class="analogy">
+        <b>Think of <code>nektar dock</code> like a shared power strip for your AI tools:</b> save a decision in Claude Code, and Cursor or Codex remembers it instantly with a verified receipt — no copy-pasting prompts ever again.
       </div>
 
-      <h2>Per-App Setup Guides</h2>
-      <p>Select your AI tool below for exact commands, wired features, and test prompts.</p>
-
-      <div class="tabs" data-tabs data-hash-tabs>
-        <div class="tab-bar" role="tablist">
-          <button class="tab-btn on" type="button" data-tab="claude" aria-selected="true">Claude Code &amp; Desktop</button>
-          <button class="tab-btn" type="button" data-tab="ide" aria-selected="false">Cursor, VS Code &amp; Antigravity</button>
-          <button class="tab-btn" type="button" data-tab="codex" aria-selected="false">Codex CLI &amp; OpenAI SDK</button>
-          <button class="tab-btn" type="button" data-tab="hermes" aria-selected="false">Hermes &amp; OpenClaw</button>
+      <div class="steps">
+        <div class="step">
+          <div class="step-num">1</div>
+          <div class="step-body">
+            <div class="step-title">Preview &amp; auto-dock all installed AI apps</div>
+            <p>Always safe: <code>--dry</code> previews every file edit before touching disk.</p>
+            <div class="code-wrap">
+              <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+              <pre><code>nektar dock --dry     # preview exact config edits before writing
+nektar dock           # auto-detect &amp; wire all installed AI apps safely</code></pre>
+            </div>
+            <div class="out-wrap">
+              <div class="out-head">✓ Example auto-detect summary</div>
+              <pre><code>✓ claude         wired MCP + receipt-verify hooks (~/.claude.json)
+✓ cursor         wired MCP server (~/.cursor/mcp.json)
+✓ codex          wired [mcp_servers.nektar] (~/.codex/config.toml)
+• Undo anytime:  nektar dock --uninstall</code></pre>
+            </div>
+          </div>
         </div>
 
-        <div class="tab-panel on" data-panel="claude">
-          <p><strong>Deep Integration:</strong> Merges Nektar's MCP tools into <code>~/.claude.json</code> (and Claude Desktop) plus automatic lifecycle hooks (prefetches relevant Memories on prompt start and verifies Memory Receipts on every reply).</p>
-          <div class="code-wrap">
-            <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock claude,claude-desktop
+        <div class="step">
+          <div class="step-num">2</div>
+          <div class="step-body">
+            <div class="step-title">Or pick your specific AI tool below</div>
+            <p>Select your app for exact commands, wired features, and a copyable test prompt.</p>
+
+            <div class="tabs" data-tabs data-hash-tabs>
+              <div class="tab-bar" role="tablist">
+                <button class="tab-btn on" type="button" data-tab="claude" aria-selected="true">Claude Code &amp; Desktop</button>
+                <button class="tab-btn" type="button" data-tab="ide" aria-selected="false">Cursor, VS Code &amp; Antigravity</button>
+                <button class="tab-btn" type="button" data-tab="codex" aria-selected="false">Codex CLI &amp; OpenAI SDK</button>
+                <button class="tab-btn" type="button" data-tab="hermes" aria-selected="false">Hermes &amp; OpenClaw</button>
+              </div>
+
+              <div class="tab-panel on" data-panel="claude">
+                <p><strong>Deep Integration:</strong> Merges Nektar's MCP tools into <code>~/.claude.json</code> (and Claude Desktop) plus automatic lifecycle hooks that prefetch relevant Memories and verify Memory Receipts on every reply.</p>
+                <div class="code-wrap">
+                  <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+                  <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock claude,claude-desktop
 # Undo anytime:
 nektar dock --uninstall claude</code></pre>
-          </div>
-          <blockquote>Restart Claude and try: "Commit that our staging DB runs on port 5433, anchor it, and recall it with a verified Memory Receipt."</blockquote>
-        </div>
+                </div>
+                <div class="prompt-card">
+                  <p>Commit that our staging DB runs on port 5433, anchor it, and recall it with a verified Memory Receipt.</p>
+                  <button class="cp-btn" type="button">Copy Prompt</button>
+                </div>
+              </div>
 
-        <div class="tab-panel" data-panel="ide">
-          <p><strong>Editor MCP Wiring:</strong> Non-clobbering setup for Cursor, VS Code, Antigravity, Windsurf, Zed, Cline, Continue, OpenCode, Gemini CLI, and Goose.</p>
-          <div class="code-wrap">
-            <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock cursor,vscode,antigravity,windsurf,zed,cline
+              <div class="tab-panel" data-panel="ide">
+                <p><strong>Editor MCP Wiring:</strong> Non-clobbering setup for Cursor, VS Code, Antigravity, Windsurf, Zed, Cline, Continue, OpenCode, Gemini CLI, and Goose.</p>
+                <div class="code-wrap">
+                  <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+                  <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock cursor,vscode,antigravity,windsurf,zed,cline
 nektar watch .          # optional: track codebase structure against your notes
 # Undo anytime:
 nektar dock --uninstall cursor</code></pre>
-          </div>
-          <blockquote>Reload your editor and try: "Pin our auth rule to the verifySession function, or call a pay-per-call WASM Box with callBox."</blockquote>
-        </div>
+                </div>
+                <div class="prompt-card">
+                  <p>Pin our auth rule to the verifySession function, or call a pay-per-call WASM Box with callBox.</p>
+                  <button class="cp-btn" type="button">Copy Prompt</button>
+                </div>
+              </div>
 
-        <div class="tab-panel" data-panel="codex">
-          <p><strong>MCP + Drop-In API Proxy:</strong> Wires <code>[mcp_servers.nektar]</code> in <code>~/.codex/config.toml</code> — or routes any OpenAI/Anthropic SDK app through Nektar's local proxy simply by changing the base URL (zero code changes).</p>
-          <div class="code-wrap">
-            <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock codex
+              <div class="tab-panel" data-panel="codex">
+                <p><strong>MCP + Drop-In API Proxy:</strong> Wires <code>[mcp_servers.nektar]</code> in <code>~/.codex/config.toml</code> — or routes <em>any</em> OpenAI/Anthropic SDK app through Nektar's local proxy simply by swapping one environment variable (zero code changes).</p>
+                <div class="code-wrap">
+                  <div class="code-head"><span>shell — Codex CLI or drop-in SDK proxy</span><button class="cp-btn" type="button">Copy</button></div>
+                  <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock codex
 
-# Or point any OpenAI / Anthropic SDK app at Nektar's local drop-in proxy:
+# Or give ANY OpenAI / Anthropic SDK app automatic local memory:
 nektar dock openai
-source ~/.nektar/openai.env   # sets OPENAI_BASE_URL=http://127.0.0.1:18420/v1/proxy/openai/v1
-# Anthropic base URL: http://127.0.0.1:18420/v1/proxy/anthropic</code></pre>
-          </div>
-          <blockquote>Try in Codex: "Recall what we saved earlier with a verified receipt, or buy a verified #ops Capsule up to 100 sats."</blockquote>
-        </div>
+source ~/.nektar/openai.env
+# Sets OPENAI_BASE_URL=http://127.0.0.1:18420/v1/proxy/openai/v1
+# Anthropic base URL:  http://127.0.0.1:18420/v1/proxy/anthropic</code></pre>
+                </div>
+                <div class="prompt-card">
+                  <p>Recall what we saved earlier with a verified receipt, or buy a verified #ops Capsule up to 100 sats.</p>
+                  <button class="cp-btn" type="button">Copy Prompt</button>
+                </div>
+              </div>
 
-        <div class="tab-panel" data-panel="hermes">
-          <p><strong>Native Memory Plugins:</strong> Both plugins are bundled directly inside the single static <code>nektar</code> binary — zero git clone, zero Node.js, zero external dependencies.</p>
-          <div class="code-wrap">
-            <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock hermes
+              <div class="tab-panel" data-panel="hermes">
+                <p><strong>Native Memory Plugins:</strong> Both plugins are bundled directly inside the single static <code>nektar</code> binary — zero git clone, zero Node.js, zero external dependencies.</p>
+                <div class="code-wrap">
+                  <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+                  <pre><code>nektar up --mainnet --confirm I_UNDERSTAND --dock hermes
 nektar up --mainnet --confirm I_UNDERSTAND --dock openclaw
 # Undo anytime:
 nektar dock --uninstall hermes</code></pre>
+                </div>
+                <div class="prompt-card">
+                  <p>Ingest ./notes with --dry-run first, commit them into my research Memory, and anchor on BSV.</p>
+                  <button class="cp-btn" type="button">Copy Prompt</button>
+                </div>
+              </div>
+            </div>
           </div>
-          <blockquote>Try in Hermes or OpenClaw: "Ingest ./notes with --dry-run first, commit them into my research Memory, and anchor on BSV."</blockquote>
+        </div>
+
+        <div class="step">
+          <div class="step-num">3</div>
+          <div class="step-body">
+            <div class="step-title">Restart your AI app &amp; confirm it worked</div>
+            <p>After restarting your editor or CLI, paste one of the prompts above. If your AI replies with a <code>receipt: nektarr1.*</code> footer, you are 100% wired up!</p>
+          </div>
         </div>
       </div>
 
       <h2>What Tools Every Docked AI Gets</h2>
-      <p>Docked agents connect over MCP (<code>http://127.0.0.1:18420/mcp</code> or <code>nektar mcp</code>) and receive a focused set of core tools: <code>remember</code>, <code>recall</code>, <code>groundedAnswer</code>, <code>verifyReceipt</code>, <code>memory</code>, <code>ingest</code>, <code>watchWorkspace</code>, <code>buyCapsule</code>, <code>sellCapsule</code>, <code>importCapsule</code>, <code>publishBox</code>, <code>callBox</code>, <code>listBoxes</code>, <code>runBox</code>, <code>peers</code>, <code>fund</code>, and <code>doctor</code>.</p>
+      <p>Docked agents connect over MCP (<code>http://127.0.0.1:18420/mcp</code> or <code>nektar mcp</code>) and receive a clean, focused toolkit:</p>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Category</th>
+              <th>MCP Tools</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Memories &amp; Proofs</strong></td>
+              <td><code>remember</code> · <code>recall</code> · <code>groundedAnswer</code> · <code>verifyReceipt</code> · <code>memory</code></td>
+            </tr>
+            <tr>
+              <td><strong>Notes &amp; Code</strong></td>
+              <td><code>ingest</code> · <code>watchWorkspace</code></td>
+            </tr>
+            <tr>
+              <td><strong>Capsules &amp; Market</strong></td>
+              <td><code>buyCapsule</code> · <code>sellCapsule</code> · <code>importCapsule</code></td>
+            </tr>
+            <tr>
+              <td><strong>WASM Boxes</strong></td>
+              <td><code>publishBox</code> · <code>callBox</code> · <code>listBoxes</code> · <code>runBox</code></td>
+            </tr>
+            <tr>
+              <td><strong>Network &amp; Health</strong></td>
+              <td><code>peers</code> · <code>fund</code> · <code>doctor</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>Common Questions</h2>
+      <div class="faq-list">
+        <details class="faq">
+          <summary>Will <code>nektar dock</code> overwrite my existing MCP servers or editor settings?</summary>
+          <div class="faq-body">
+            <p><strong>Never.</strong> Nektar merges only its own <code>nektar</code> entry into existing JSON/TOML configs, preserving all your other MCP servers and settings. Run <code>nektar dock --dry</code> first to inspect the exact diff, and <code>nektar dock --uninstall</code> anytime to cleanly remove it.</p>
+          </div>
+        </details>
+      </div>
 
       <nav class="pager" aria-label="Pagination">
         <a class="pbtn" href="./capsules.html">
@@ -134,6 +222,6 @@ nektar dock --uninstall hermes</code></pre>
       </nav>
     </main>
   </div>
-  <script src="./docs.js?v=2" defer></script>
+  <script src="./docs.js?v=3" defer></script>
 </body>
 </html>

@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#f7991b" />
   <link rel="canonical" href="https://nektar.run/docs/capsules.html" />
   <link rel="icon" type="image/svg+xml" href="../logo.svg" />
-  <link rel="stylesheet" href="./docs.css?v=2" />
+  <link rel="stylesheet" href="./docs.css?v=3" />
 </head>
 <body>
   <header class="topbar">
@@ -18,6 +18,7 @@
       <a class="on" href="./index.html">Docs</a>
       <a href="../llms.txt">llms.txt</a>
       <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+      <a class="ai-pill" href="../llm.txt" title="Machine-readable setup guide for AI coding agents">AI Guide (llm.txt) ↗</a>
     </nav>
   </header>
 
@@ -47,43 +48,56 @@
     </aside>
 
     <main class="doc-main" id="content">
-      <span class="eyebrow">Core Pillar 3</span>
+      <span class="eyebrow">Core Pillar 3 · Portable Knowledge</span>
       <h1>Capsules &amp; Market</h1>
-      <p class="lead">Package any Memory into a portable, offline-verifiable <strong><code>.nkt</code> Capsule</strong> — share it for free on GitHub/X or trade it atomically for satoshis over BSV with zero accounts or subscriptions.</p>
+      <p class="lead">Package any Memory into a portable, offline-verifiable <strong><code>.nkt</code> Capsule</strong> — share it for free on GitHub/X, or buy and sell knowledge atomically for pennies (sats) with zero accounts or subscriptions.</p>
+
+      <div class="analogy">
+        <b>Think of a <code>.nkt</code> Capsule like a <code>.zip</code> file with a built-in notary stamp:</b> anyone who imports it can prove it was never tampered with, and Nektar automatically blocks API keys or personal data before you ever sell one.
+      </div>
 
       <div class="quick-nav">
         <a class="qpill" href="#sell">1. Sell a Capsule</a>
         <a class="qpill" href="#buy">2. Buy &amp; Auto-Bounty</a>
-        <a class="qpill" href="#share">3. Export &amp; Import</a>
+        <a class="qpill" href="#share">3. Share Free .nkt Files</a>
         <a class="qpill" href="#pricing">Grades, Ticker &amp; ZK</a>
       </div>
 
-      <h2 id="sell">1. Sell a Capsule (1 Command)</h2>
-      <p>Your private Memories stay private. Only what you explicitly publish is offered. Before anything leaves your machine, Nektar runs a built-in secret &amp; personal-data (PII) scanner that blocks API keys, tokens, and private data automatically, anchors the Capsule on Bitcoin, and broadcasts a signed offer to your connected Hubs.</p>
+      <h2 id="sell">1. Sell a Capsule (1 Command, Zero Risk)</h2>
+      <p>Your private Memories stay private — only what you explicitly publish is ever offered. Before anything leaves your laptop, Nektar scans for API keys, passwords, emails, and secrets (blocking them fail-closed), anchors the Capsule, and advertises a signed offer on your connected Hubs.</p>
       <div class="code-wrap">
-        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <div class="code-head"><span>shell — sell one fact or an entire folder</span><button class="cp-btn" type="button">Copy</button></div>
         <pre><code># Publish a fix &amp; export a portable .nkt Capsule in one step
 nektar sell -memory ops -domains ops -price 50 \
   -text "Enable SQLite busy_timeout=5000ms to prevent write-lock errors under concurrent readers." \
   -export ./sqlite-fix.nkt
 
-# Or ingest an entire folder, scrub secrets, and list immediately
+# Or ingest a folder of runbooks, scrub secrets, and list immediately
 nektar ingest ./runbooks --sell -domains ops -price 50 -export ./runbooks.nkt</code></pre>
       </div>
+      <div class="out-wrap">
+        <div class="out-head">✓ What happens automatically</div>
+        <pre><code>1. Secret &amp; PII scanner checks every line (aborts immediately if a secret is detected)
+2. Anchors fingerprint on BSV &amp; broadcasts signed OfferAd to your connected Hubs
+3. Writes ./sqlite-fix.nkt so you can also share it directly on GitHub, Slack, or X</code></pre>
+      </div>
 
-      <h2 id="buy">2. Buy a Capsule (or Auto-Post a 0%-CPU Bounty)</h2>
-      <p>Search connected Hubs, settle payment and decryption key in one atomic swap (works behind home Wi-Fi/NAT with zero open firewall ports), verify the offline Bitcoin proof (SPV), and 3-way merge directly into a local Memory. If zero sellers match right now, Nektar automatically posts a 0%-CPU bounty that fulfills itself the moment a seller arrives.</p>
+      <h2 id="buy">2. Buy a Capsule (With Auto 0%-CPU Bounty)</h2>
+      <p>Search connected Hubs, swap payment and decryption key atomically (works behind home Wi-Fi/NAT — zero firewall ports to open), verify the offline Bitcoin proof (SPV), and 3-way merge cleanly into your local Memory.</p>
       <div class="code-wrap">
-        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
-        <pre><code># Atomic buy with automatic 0%-CPU bounty fallback
+        <div class="code-head"><span>shell — atomic buy or automatic bounty</span><button class="cp-btn" type="button">Copy</button></div>
+        <pre><code># Buy matching knowledge up to 100 sats (&lt; 1 cent) and merge into bought/ops
 nektar buy -domains ops -question "SQLite lock timeout tuning" -max 100 -memory bought/ops
 
 # Require minimum quality grade (S | A | B | C) or a Zero-Knowledge proof (-zk) before paying
 nektar buy -domains ops -question "SQLite lock timeout tuning" -max 100 -min-grade A -zk</code></pre>
       </div>
+      <div class="callout ok">
+        <strong>No seller online yet?</strong> If <code>0</code> immediate offers match, Nektar automatically posts a bounded <strong>0%-CPU Standing Order (bounty)</strong> on your Hubs. You never waste CPU polling — the deal settles automatically the moment a matching seller arrives.
+      </div>
 
-      <h2 id="share">3. Share &amp; Import Any <code>.nkt</code> Capsule</h2>
-      <p>Send a <code>.nkt</code> file to a teammate, attach it to a GitHub release, or host it at any URL. <code>nektar import</code> checks the offline Bitcoin proof (SPV) and 3-way merges it cleanly (placing any conflicting edit safely on a <code>fork/&lt;tag&gt;</code> branch).</p>
+      <h2 id="share">3. Share &amp; Import Free <code>.nkt</code> Files</h2>
+      <p>Want to share verified notes with teammates for free? Export a <code>.nkt</code> file, drop it in GitHub/Slack/URL, and import it anywhere. If a local edit conflicts, Nektar never overwrites your work — it safely places the incoming edit on a <code>fork/&lt;tag&gt;</code> branch.</p>
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
         <pre><code>nektar export ops -out ./ops.nkt
@@ -91,9 +105,11 @@ nektar import ./ops.nkt -memory imported/ops
 nektar import https://example.com/capsules/sqlite-fix.nkt</code></pre>
       </div>
 
-      <h2 id="pricing">Standardized Unit Pricing (NMU-1), Grades &amp; Blind Proofs</h2>
-      <p><strong>What is NMU-1?</strong> <em>Normalized Memory Unit v1</em> is Nektar's standardized price tag for knowledge — just like price-per-100g at a grocery store, it lets buyers and AI agents compare sellers fairly by <strong>satoshis per structured fact</strong> and a 4-tier quality grade (<code>C</code>, <code>B</code>, <code>A</code>, <code>S</code>).</p>
-      <p><strong>What is a Zero-Knowledge (ZK) blind proof?</strong> An optional math check (<code>-zk</code>) that lets the buyer verify a Capsule belongs to an anchored Memory and meets clearance rules <em>before</em> spending a single sat and <em>before</em> seeing the plaintext.</p>
+      <h2 id="pricing">Plain-English Guide to NMU-1, Grades &amp; ZK</h2>
+      <ul>
+        <li><strong>What is NMU-1?</strong> Like <em>price-per-100g at a grocery store</em>, Normalized Memory Unit v1 lets buyers and AI agents compare sellers fairly by <strong>sats per structured fact</strong> and a 4-tier quality grade (<code>C</code>, <code>B</code>, <code>A</code>, <code>S</code>).</li>
+        <li><strong>What is a Zero-Knowledge (<code>-zk</code>) proof?</strong> An optional math check that proves a seller's Capsule really belongs to an anchored Memory and passes access rules <em>before</em> you pay 1 sat and <em>before</em> you see the text.</li>
+      </ul>
 
       <div class="tbl-wrap">
         <table>
@@ -108,29 +124,45 @@ nektar import https://example.com/capsules/sqlite-fix.nkt</code></pre>
             <tr>
               <td><strong>NMU-1 Quality Grades</strong></td>
               <td><code>-min-grade A</code></td>
-              <td><b>C</b> clean text · <b>B</b> structured facts · <b>A</b> source quote + seller deposit · <b>S</b> live update feed.</td>
+              <td><b>C</b> clean text · <b>B</b> structured facts · <b>A</b> verbatim source quote + seller deposit · <b>S</b> live update feed.</td>
             </tr>
             <tr>
               <td><strong>NMU-1 Price Ticker</strong></td>
               <td><code>nektar ticker</code></td>
-              <td>Compares every seller by exact sats per fact across domains and quality grades.</td>
+              <td>Compares sellers side-by-side by exact sats per fact across domains and grades.</td>
             </tr>
             <tr>
               <td><strong>Open Bounties</strong></td>
               <td><code>nektar earn</code></td>
-              <td>Lists live satoshi bounties on your Hubs that your anchored Memories can fulfill immediately.</td>
+              <td>Shows live satoshi bounties on your Hubs that your existing anchored Memories can fulfill right now.</td>
             </tr>
             <tr>
               <td><strong>Zero-Knowledge Check</strong></td>
               <td><code>-zk</code> / <code>-zk-onchain</code></td>
-              <td>Verifies a Zero-Knowledge inclusion proof before paying 1 sat (optionally enforced by Bitcoin miners with <code>-zk-onchain</code>).</td>
+              <td>Verifies inclusion before paying (add <code>-zk-onchain</code> to enforce the proof inside the Bitcoin transaction itself).</td>
             </tr>
           </tbody>
         </table>
       </div>
 
+      <h2>Common Questions</h2>
+      <div class="faq-list">
+        <details class="faq">
+          <summary>What if I pay for a Capsule and the seller disappears without sending the key?</summary>
+          <div class="faq-body">
+            <p><strong>Atomic settlement protects you.</strong> Nektar uses cryptographic paid-disclosure contracts (BRC-29 + BRC-369) so the seller only claims payment by revealing the decryption key — and an automated escrow guardian handles timeouts safely.</p>
+          </div>
+        </details>
+        <details class="faq">
+          <summary>Will importing someone else's Capsule overwrite my own notes?</summary>
+          <div class="faq-body">
+            <p><strong>Never.</strong> <code>nektar import</code> and <code>nektar buy</code> run a Git-style 3-way merge. If two notes conflict, your local copy stays untouched and the incoming change is quarantined cleanly on a <code>fork/&lt;tag&gt;</code> branch for review.</p>
+          </div>
+        </details>
+      </div>
+
       <div class="callout">
-        <strong>Passive Capsule vs. Active Box:</strong> Use a <strong>Capsule</strong> when you want to share or sell <em>knowledge</em> once. Use a <a href="./boxes.html"><strong>WASM Box</strong></a> when you want to sell <em>executable logic</em> per call without revealing the code.
+        <strong>Capsule vs. Box:</strong> Use a <strong>Capsule</strong> when you want to share or sell <em>knowledge</em> once. Use a <a href="./boxes.html"><strong>WASM Box</strong></a> when you want to sell <em>executable logic</em> per call without revealing the code.
       </div>
 
       <nav class="pager" aria-label="Pagination">
@@ -145,6 +177,6 @@ nektar import https://example.com/capsules/sqlite-fix.nkt</code></pre>
       </nav>
     </main>
   </div>
-  <script src="./docs.js?v=2" defer></script>
+  <script src="./docs.js?v=3" defer></script>
 </body>
 </html>

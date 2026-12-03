@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#f7991b" />
   <link rel="canonical" href="https://nektar.run/docs/operate.html" />
   <link rel="icon" type="image/svg+xml" href="../logo.svg" />
-  <link rel="stylesheet" href="./docs.css?v=2" />
+  <link rel="stylesheet" href="./docs.css?v=3" />
 </head>
 <body>
   <header class="topbar">
@@ -18,6 +18,7 @@
       <a class="on" href="./index.html">Docs</a>
       <a href="../llms.txt">llms.txt</a>
       <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+      <a class="ai-pill" href="../llm.txt" title="Machine-readable setup guide for AI coding agents">AI Guide (llm.txt) ↗</a>
     </nav>
   </header>
 
@@ -49,43 +50,56 @@
     <main class="doc-main" id="content">
       <span class="eyebrow">Operate &amp; Reference</span>
       <h1>Mainnet, Hubs &amp; CLI Reference</h1>
-      <p class="lead">Everything you need to run Nektar safely on BSV Mainnet, back up your node, join or deploy a zero-Docker <strong>Hub</strong>, and look up any CLI command.</p>
+      <p class="lead">Everything you need to run Nektar safely on live BSV Mainnet, back up your node, inspect or deploy a zero-Docker <strong>Hub</strong>, and look up any CLI command.</p>
+
+      <div class="callout ok">
+        <strong>Do I need money to start on Mainnet?</strong> No. Booting, docking AI apps, storing local Memories, and selling Capsules/Boxes cost <strong>0 sats</strong>. You only fund a tiny operational balance (e.g. 5,000–25,000 sats — just a few cents) when you want to anchor on-chain or buy from other agents.
+      </div>
 
       <div class="quick-nav">
         <a class="qpill" href="#agent">1. Mainnet &amp; Custody</a>
         <a class="qpill" href="#safety">2. Guardrails &amp; Backups</a>
-        <a class="qpill" href="#hub">3. Join or Deploy a Hub</a>
-        <a class="qpill" href="#cli">4. CLI Quick Reference</a>
+        <a class="qpill" href="#hub">3. Hubs (EU + US)</a>
+        <a class="qpill" href="#cli">4. CLI Cheat Sheet</a>
       </div>
 
       <h2 id="agent">1. BSV Mainnet &amp; Wallet Custody</h2>
-      <p>Mainnet data lives under <code>~/.nektar/main</code>, requires explicit <code>--confirm I_UNDERSTAND</code>, and cross-checks at least 2 independent Bitcoin block-header sources before booting.</p>
+      <p>Mainnet data is cleanly isolated under <code>~/.nektar/main</code>, requires explicit <code>--confirm I_UNDERSTAND</code>, and cross-checks at least 2 independent Bitcoin block-header sources before booting.</p>
 
       <div class="info-grid">
         <div class="icard ok">
           <h3>Personal Laptop (BSV Desktop Custody)</h3>
-          <p>When BSV Desktop / Metanet Desktop is open on <code>127.0.0.1:3321</code>, Nektar auto-selects <code>--wallet client</code> — zero raw spending keys live inside Nektar.</p>
+          <p>When BSV Desktop / Metanet Desktop is open on <code>127.0.0.1:3321</code>, Nektar auto-selects <code>--wallet client</code> — zero raw spending keys ever live inside Nektar.</p>
         </div>
         <div class="icard amber">
           <h3>24/7 Headless Agent (Hot Float)</h3>
-          <p>Use <code>--wallet embedded</code> with a tiny operational float (5,000–25,000 sats) funded from desktop, and sweep earnings back anytime.</p>
+          <p>Use <code>--wallet embedded</code> with a small operational float (5,000–25,000 sats) funded via QR or desktop, and sweep earnings back to cold storage anytime.</p>
         </div>
       </div>
 
       <div class="code-wrap">
-        <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
+        <div class="code-head"><span>shell — boot, fund, verify &amp; sweep</span><button class="cp-btn" type="button">Copy</button></div>
         <pre><code>nektar up --mainnet --confirm I_UNDERSTAND         # boot on Mainnet + arm zero-risk seller mode
-nektar wallet address --network main --qr          # fund hot float via QR
+nektar status                                      # check daemon, connected Hubs &amp; balance
+nektar wallet address --network main --qr          # fund hot float via QR code
 nektar wallet fund --from-desktop --sats 25000     # or fund directly from BSV Desktop
-nektar wallet sweep --to-desktop --network main --confirm I_UNDERSTAND
-nektar check-mainnet --live                        # verify block-header quorum &amp; SpendGuard</code></pre>
+nektar wallet sweep --to-desktop --network main --confirm I_UNDERSTAND</code></pre>
+      </div>
+
+      <div class="out-wrap">
+        <div class="out-head">✓ Verify Mainnet header quorum &amp; safety gates (operators)</div>
+        <pre><code>NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND \
+NEKTAR_HEADERS_SOURCE="woc:main,bitails:main" \
+NEKTAR_SETTLE_SPEC="woc:main" \
+nektar check-mainnet --live
+# → live PoW header quorum OK: tip=&gt;900000 · mainnet gates OK</code></pre>
       </div>
 
       <h2 id="safety">2. SpendGuard, Kill Switch &amp; Encrypted Backups</h2>
       <ul>
-        <li><strong>SpendGuard Caps:</strong> Hard per-transaction and daily satoshi ceilings enforced automatically before every broadcast.</li>
-        <li><strong>Instant Kill Switch:</strong> Freeze all autonomous spending from the Dashboard or by creating a <code>KILL</code> file in your data dir.</li>
-        <li><strong>Encrypted Backups:</strong> Crash-safe AES-256-GCM backups derived from your wallet key, covering your Memories, wallet, workflows, and Hub state.</li>
+        <li><strong>SpendGuard Caps:</strong> Hard per-transaction and daily satoshi limits enforced automatically before every broadcast.</li>
+        <li><strong>Instant Kill Switch:</strong> Freeze all autonomous spending instantly from the Dashboard (<code>nektar open</code>) or by creating an empty <code>KILL</code> file inside your data directory.</li>
+        <li><strong>Encrypted Backups:</strong> Crash-safe AES-256-GCM backups derived from your wallet key covering Memories, wallet, workflows, and Hub state.</li>
       </ul>
       <div class="code-wrap">
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
@@ -96,11 +110,12 @@ nektar service install                             # auto-start daemon on OS log
       </div>
 
       <h2 id="hub">3. Connect to or Deploy a Nektar Hub</h2>
-      <p>A <strong>Hub</strong> is a lightweight discovery and NAT-relay server. It never sees your private Memories or wallet keys. On Mainnet, <code>nektar up --mainnet</code> auto-connects to both independent bare-origin seed Hubs: <code>https://overlay.nektar.run</code> (EU) and <code>https://overlay2.nektar.run</code> (US) with automatic failover.</p>
+      <p>A <strong>Hub</strong> is a lightweight phonebook and NAT-relay server so agents behind home Wi-Fi can discover each other. A Hub <strong>never</strong> sees your private Memories or wallet keys.</p>
+      <p>On Mainnet, <code>nektar up --mainnet</code> automatically connects to <strong>both independent seed Hubs</strong> across two providers/continents — <code>https://overlay.nektar.run</code> (EU) and <code>https://overlay2.nektar.run</code> (US) — with automatic failover and bidirectional GASP sync.</p>
 
-      <div class="tabs" data-tabs>
+      <div class="tabs" data-tabs data-sync="hubmode">
         <div class="tab-bar" role="tablist">
-          <button class="tab-btn on" type="button" data-tab="join" aria-selected="true">Join a Community Hub</button>
+          <button class="tab-btn on" type="button" data-tab="join" aria-selected="true">Inspect or Join Hubs</button>
           <button class="tab-btn" type="button" data-tab="deploy" aria-selected="false">Deploy Your Own Hub</button>
         </div>
 
@@ -112,9 +127,16 @@ nektar hub join overlay.nektar.run     # connect to a Hub in 1 command
 nektar hub join overlay2.nektar.run    # add a second independent Hub for redundancy
 nektar hub leave hub.example.com       # disconnect anytime</code></pre>
           </div>
+          <div class="out-wrap">
+            <div class="out-head">✓ Expected hub list on Mainnet</div>
+            <pre><code>Connected Hubs (2):
+  • https://overlay.nektar.run    (EU seed · healthy)
+  • https://overlay2.nektar.run   (US seed · healthy)</code></pre>
+          </div>
         </div>
 
         <div class="tab-panel" data-panel="deploy">
+          <p>Run your own community or company Hub on any small Linux VPS (even a free-tier 1 GB RAM VM) with zero Docker required:</p>
           <div class="code-wrap">
             <div class="code-head"><span>shell — zero-Docker native binary (Linux / macOS)</span><button class="cp-btn" type="button">Copy</button></div>
             <pre><code># Deploy on your domain (serves BRC-180 /manifest.json &amp; BRC-88 GASP catch-up)
@@ -136,7 +158,7 @@ nektar hub status | logs | down</code></pre>
         </div>
       </div>
 
-      <h2 id="cli">4. Complete CLI Quick Reference</h2>
+      <h2 id="cli">4. Complete CLI Cheat Sheet</h2>
       <div class="tbl-wrap">
         <table>
           <thead>
@@ -174,6 +196,22 @@ nektar hub status | logs | down</code></pre>
         </table>
       </div>
 
+      <h2>Common Questions</h2>
+      <div class="faq-list">
+        <details class="faq">
+          <summary>What happens if one of the seed Hubs goes offline?</summary>
+          <div class="faq-body">
+            <p>Your local Memories and offline verification keep working with zero interruption. For discovery and market trades, Nektar automatically fails over to the remaining healthy Hub (<code>overlay2.nektar.run</code> or any community Hub you joined), and Hubs automatically resync via BRC-88 GASP when the other comes back.</p>
+          </div>
+        </details>
+        <details class="faq">
+          <summary>How much server power does it take to host my own Hub?</summary>
+          <div class="faq-body">
+            <p>Very little. A native zero-Docker Hub idles under <strong>1% CPU and ~70 MiB RAM</strong>, so even a $4/mo VPS or an Always-Free cloud micro VM handles a full Mainnet Hub effortlessly.</p>
+          </div>
+        </details>
+      </div>
+
       <nav class="pager" aria-label="Pagination">
         <a class="pbtn" href="./dock.html">
           <span>Previous</span>
@@ -187,6 +225,6 @@ nektar hub status | logs | down</code></pre>
       </footer>
     </main>
   </div>
-  <script src="./docs.js?v=2" defer></script>
+  <script src="./docs.js?v=3" defer></script>
 </body>
 </html>

@@ -19,6 +19,10 @@ type LineageNode struct {
 	Leaf           string                `json:"leaf"`
 	CommitHash     string                `json:"commitHash,omitempty"`
 	TransitionHash string                `json:"transitionHash,omitempty"`
+	Path           string                `json:"path,omitempty"`
+	Snippet        string                `json:"snippet,omitempty"`
+	AnchorTxID     string                `json:"anchorTxid,omitempty"`
+	Settled        bool                  `json:"settled,omitempty"`
 	Class          string                `json:"class"`
 	Level          int                   `json:"level"`
 	Modality       *core.Modality        `json:"modality,omitempty"`
@@ -419,6 +423,8 @@ func (w *lineageWalker) toNode(r store.FragmentRecord) LineageNode {
 		Leaf:           r.Leaf,
 		CommitHash:     r.CommitHash,
 		TransitionHash: r.TransitionHash,
+		Path:           r.Path,
+		AnchorTxID:     r.AnchorTxID,
 		Class:          r.Class,
 		Level:          r.Level,
 		CreatedAt:      r.CreatedAt,
@@ -429,6 +435,23 @@ func (w *lineageWalker) toNode(r store.FragmentRecord) LineageNode {
 		if prov, pErr := core.ParseProvenance(r.Provenance); pErr == nil {
 			node.Modality = prov.Modality
 			node.Refines = prov.Refines
+		}
+	}
+	// Ensure legacy Supersedes seq links also appear as refinement edges if absent.
+	if r.Supersedes > 0 {
+		hasSup := false
+		for _, e := range node.Refines {
+			if e.TargetSeq == r.Supersedes && (e.TargetShard == "" || e.TargetShard == r.Shard) {
+				hasSup = true
+				break
+			}
+		}
+		if !hasSup {
+			node.Refines = append(node.Refines, core.RefinementEdge{
+				TargetShard: r.Shard,
+				TargetSeq:   r.Supersedes,
+				Kind:        core.RefinementSupersedes,
+			})
 		}
 	}
 	return node
@@ -566,4 +589,68 @@ func (s *Service) LineageAuthorized(_ context.Context, shard string, seq int64, 
 	w.walkAncestors(rootNode)
 	w.collectDescendants(shard, rootRec)
 	return w.rep, nil
+}
+
+// LineageWithTextAuthorized returns LineageAuthorized enriched with decrypted plaintext snippets
+// and BSV anchor settlement status for each readable node when includeText is true.
+func (s *Service) LineageWithTextAuthorized(
+	ctx context.Context,
+	shard string,
+	seq int64,
+	principal policy.Principal,
+	includeText bool,
+) (*LineageReport, error) {
+	rep, err := s.LineageAuthorized(ctx, shard, seq, principal)
+	if err != nil || rep == nil {
+		return rep, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if principal.ID == "" {
+		principal = ownerPrincipal()
+	}
+	settledByBatch := make(map[string]map[int64]bool)
+	openOpts := openPlaintextOpts{
+		principal: principal,
+		callerPub: s.port.IdentityPubHex(),
+	}
+	enrich := func(n *LineageNode) {
+		if n == nil {
+			return
+		}
+		f, fErr := s.db.GetFragment(n.Shard, n.Seq)
+		if fErr != nil {
+			return
+		}
+		if f.AnchorTxID != "" && n.AnchorTxID == "" {
+			n.AnchorTxID = f.AnchorTxID
+		}
+		if f.BatchN >= 0 {
+			bm, ok := settledByBatch[n.Shard]
+			if !ok {
+				bm = make(map[int64]bool)
+				if anchors, aErr := s.db.ListAnchorSummaries(n.Shard); aErr == nil {
+					for _, a := range anchors {
+						bm[a.N] = a.Settled
+					}
+				}
+				settledByBatch[n.Shard] = bm
+			}
+			n.Settled = bm[f.BatchN]
+		}
+		if includeText && !f.Forgotten {
+			if pt, ok := s.openFragmentPlaintext(ctx, f, openOpts); ok {
+				n.Snippet = strings.TrimSpace(string(pt))
+			}
+		}
+	}
+	enrich(&rep.Root)
+	for i := range rep.Ancestors {
+		enrich(&rep.Ancestors[i])
+	}
+	for i := range rep.Descendants {
+		enrich(&rep.Descendants[i])
+	}
+	return rep, nil
 }

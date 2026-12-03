@@ -125,6 +125,23 @@ func registerMCPMemoryResourceTemplates(srv *mcp.Server, tb *Toolbox) {
 			}},
 		}, nil
 	})
+
+	srv.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "nektar://receipt/{token}",
+		Name:        "Verified Receipt Provenance",
+		Description: "Verify a nektarr1.* receipt token and return its cited source fragments, strict verified-word spans, and SPV status.",
+		MIMEType:    "application/json",
+	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		tok := strings.TrimSpace(strings.TrimPrefix(req.Params.URI, "nektar://receipt/"))
+		if tok == "" {
+			return nil, fmt.Errorf("invalid receipt URI %q", req.Params.URI)
+		}
+		ver, err := tb.ExecVerifyReceipt(ctx, tok)
+		if err != nil {
+			return nil, err
+		}
+		return jsonResourceResult(req.Params.URI, ver), nil
+	})
 }
 
 func registerMCPWorkflowPrompts(srv *mcp.Server) {

@@ -40,6 +40,10 @@ type GroundedAnswerInput struct {
 // GroundedAnswerResult carries the grounded answer text and auditable receipt footer.
 type GroundedAnswerResult struct {
 	Answer           string                     `json:"answer"`
+	LinkedAnswer     string                     `json:"linkedAnswer,omitempty"`
+	TraceText        string                     `json:"traceText,omitempty"`
+	Sources          []CitedSource              `json:"sources,omitempty"`
+	VerifiedSpans    []VerifiedSpan             `json:"verifiedSpans,omitempty"`
 	Ungrounded       bool                       `json:"ungrounded"`
 	ReceiptStatus    string                     `json:"receiptStatus,omitempty"`
 	UngroundedReason string                     `json:"ungroundedReason,omitempty"`
@@ -578,8 +582,18 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 	verifyURL := formatVerifyURL(s.verifyBaseURL, tok)
 	footer := fmt.Sprintf("receipt: %s\nverify: %s", tok, verifyURL)
 
+	sources := s.buildCitedSources(ctx, rcp.FragmentRefs, gf.fetchedTexts, verifyURL, in.PrivateMode, gf.supCache, nil)
+	spans := ComputeVerifiedSpans(answer, report.Kept, sources, in.PrivateMode)
+	attachMatchedTextToSources(sources, spans)
+	linkedAnswer := BuildLinkedAnswer(answer, spans, verifyURL)
+	traceText := BuildReasoningTraceText(report, sources, verifyURL, in.PrivateMode)
+
 	return &GroundedAnswerResult{
 		Answer:        answer,
+		LinkedAnswer:  linkedAnswer,
+		TraceText:     traceText,
+		Sources:       sources,
+		VerifiedSpans: spans,
 		Ungrounded:    false,
 		ReceiptStatus: "ok",
 		ReceiptHash:   rcpHash,
@@ -624,6 +638,8 @@ type ReceiptVerification struct {
 	ZKVerified            bool               `json:"zkVerified,omitempty"`
 	ZKCircuitID          string             `json:"zkCircuitId,omitempty"`
 	ZKTier               string             `json:"zkTier,omitempty"`
+	Sources              []CitedSource      `json:"sources,omitempty"`
+	VerifiedSpans        []VerifiedSpan     `json:"verifiedSpans,omitempty"`
 	TruthNote            string             `json:"truthNote"`
 }
 
@@ -845,6 +861,8 @@ func (s *Service) verifyReceiptCitationsAtHeight(ctx context.Context, rcp *reaso
 	supCache := make(map[string]map[int64]int64)
 	heightCache := make(map[string]map[int64]int64)
 	factPlaintextByRef := make(map[reasoning.FragmentRef]verifiedFactInfo)
+	settledByRef := make(map[reasoning.FragmentRef]bool)
+	plaintexts := make(map[reasoning.FragmentRef]string)
 	openOpts := openPlaintextOpts{
 		principal: ownerPrincipal(),
 		callerPub: s.port.IdentityPubHex(),
@@ -873,7 +891,9 @@ func (s *Service) verifyReceiptCitationsAtHeight(ctx context.Context, rcp *reaso
 			continue
 		}
 		if pt, ok := s.openFragmentPlaintext(ctx, f, openOpts); ok {
-			txt := string(pt)
+			rawTxt := string(pt)
+			plaintexts[ref] = rawTxt
+			txt := rawTxt
 			if bh, tc := s.resolveFragmentConsensusTime(ref.Shard, f.BatchN); bh > 0 {
 				txt = reasoning.AppendConsensusTimeAtoms(ref, bh, tc, txt)
 			}
@@ -905,6 +925,7 @@ func (s *Service) verifyReceiptCitationsAtHeight(ctx context.Context, rcp *reaso
 			out.CitationsInvalid++
 		case vr.OK && vr.Settled:
 			out.CitationsMined++
+			settledByRef[ref] = true
 		case !vr.OK:
 			switch vr.Reason {
 			case "Unsettled", "InsufficientDepth":
@@ -915,6 +936,12 @@ func (s *Service) verifyReceiptCitationsAtHeight(ctx context.Context, rcp *reaso
 			}
 		}
 	}
+	verifyURL := formatVerifyURL(s.verifyBaseURL, out.ReceiptToken)
+	sources := s.buildCitedSources(ctx, rcp.FragmentRefs, plaintexts, verifyURL, rcp.ZKAttestation != nil, supCache, settledByRef)
+	spans := ComputeVerifiedSpans(rcp.Answer, rcp.GroundedClaims, sources, rcp.ZKAttestation != nil)
+	attachMatchedTextToSources(sources, spans)
+	out.Sources = sources
+	out.VerifiedSpans = spans
 	return factPlaintextByRef
 }
 

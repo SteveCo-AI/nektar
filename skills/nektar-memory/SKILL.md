@@ -16,7 +16,8 @@ Shared lock-free across Claude Code, Hermes Agent, Codex CLI, OpenAI SDKs, Antig
 
 1. **Recall first:** Before answering a factual question that may live in memory, call `recall`
    (`query`, optional `memory`, `branch`, or `atCommit` such as `"anchor/0"` for time-travel). Omit `memory` to search all readable memories including `welcome`.
-2. **Ground every claim:** Route factual answers through `groundedAnswer` using citations (`cites: [{shard, seq}]`), verbatim `quotes`, or Google Mangle Datalog entailment. Unsupported claims are stripped automatically.
+2. **Ground every claim & highlight strict verified words:** Route factual answers through `groundedAnswer` using citations (`cites: [{shard, seq}]`), verbatim `quotes`, or Google Mangle Datalog entailment. Unsupported claims are stripped automatically.
+   - Prefer `linkedAnswer` returned by `groundedAnswer` — it keeps the prose clean (no `[1]` bracket clutter) while turning **only the exact words deterministically verified in committed memory** into clickable links (`[exact words](verifyUrl#cite-N)`) so users immediately distinguish verified memory from AI phrasing and can click straight into the source note's visual revision history & 1-click edit view.
 3. **Preserve the receipt footer verbatim:**
 
    ```

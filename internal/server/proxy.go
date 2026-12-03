@@ -409,10 +409,13 @@ func (a *App) handleProxyGroundedResponse(w http.ResponseWriter, r *http.Request
 		}
 		bodyBytes, _ = json.Marshal(synth)
 	}
-	rewritten, rcpTok, grounded := a.applyProxyGroundingGate(r.Context(), turn.provider, bodyBytes, groundingMode, requireSPV)
+	rewritten, rcpTok, verifyURL, grounded := a.applyProxyGroundingGate(r.Context(), turn.provider, bodyBytes, groundingMode, requireSPV, strings.ToLower(strings.TrimSpace(r.Header.Get("X-Nektar-Trace"))))
 	w.Header().Set("X-Nektar-Grounded", strconv.FormatBool(grounded))
 	if rcpTok != "" {
 		w.Header().Set("X-Nektar-Receipt", rcpTok)
+	}
+	if verifyURL != "" {
+		w.Header().Set("X-Nektar-Verify-Url", verifyURL)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
@@ -746,7 +749,8 @@ func (a *App) applyProxyGroundingGate(
 	rawBody []byte,
 	groundingMode string,
 	requireSPV bool,
-) ([]byte, string, bool) {
+	traceMode string,
+) ([]byte, string, string, bool) {
 	assistantText := extractAssistantText(provider, string(rawBody), false)
 	claims := extractProxyClaims(assistantText)
 	mode := "remove"
@@ -766,9 +770,12 @@ func (a *App) applyProxyGroundingGate(
 		if mode == "flag" && strings.TrimSpace(assistantText) != "" {
 			ungroundedMsg = "[ungrounded] " + strings.TrimSpace(assistantText)
 		}
-		return rewriteProxyAssistantText(provider, rawBody, ungroundedMsg), "", false
+		return rewriteProxyAssistantResponse(provider, rawBody, ungroundedMsg, ""), "", "", false
 	}
 	finalText := ga.Answer
+	if traceMode != "off" && ga.LinkedAnswer != "" {
+		finalText = ga.LinkedAnswer
+	}
 	if mode == "flag" && ga.Report != nil && len(ga.Report.Flagged) > 0 {
 		var flagged []string
 		for _, fc := range ga.Report.Flagged {
@@ -779,7 +786,11 @@ func (a *App) applyProxyGroundingGate(
 	if ga.Footer != "" {
 		finalText = finalText + "\n\n" + ga.Footer
 	}
-	return rewriteProxyAssistantText(provider, rawBody, finalText), ga.ReceiptToken, true
+	reasoningTrace := ""
+	if traceMode != "off" && provider != "anthropic" {
+		reasoningTrace = ga.TraceText
+	}
+	return rewriteProxyAssistantResponse(provider, rawBody, finalText, reasoningTrace), ga.ReceiptToken, ga.VerifyURL, true
 }
 
 func extractProxyClaims(text string) []reasoning.Claim {
@@ -831,12 +842,12 @@ func extractProxyClaims(text string) []reasoning.Claim {
 	return claims
 }
 
-func rewriteProxyAssistantText(provider string, rawBody []byte, newText string) []byte {
+func rewriteProxyAssistantResponse(provider string, rawBody []byte, newText, reasoningTrace string) []byte {
 	var obj map[string]any
 	if json.Unmarshal(rawBody, &obj) != nil {
 		return rawBody
 	}
-	setProxyAssistantText(provider, obj, newText)
+	setProxyAssistantResponse(provider, obj, newText, reasoningTrace)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return rawBody
@@ -844,8 +855,9 @@ func rewriteProxyAssistantText(provider string, rawBody []byte, newText string) 
 	return out
 }
 
-func setProxyAssistantText(provider string, obj map[string]any, newText string) {
+func setProxyAssistantResponse(provider string, obj map[string]any, newText, reasoningTrace string) {
 	if provider == "anthropic" {
+		// Never forge unsigned Anthropic thinking blocks (multi-turn replay requires upstream signatures).
 		obj["content"] = []map[string]any{{"type": "text", "text": newText}}
 		return
 	}
@@ -853,6 +865,13 @@ func setProxyAssistantText(provider string, obj map[string]any, newText string) 
 		if c0, ok := choices[0].(map[string]any); ok {
 			if msg, ok := c0["message"].(map[string]any); ok {
 				msg["content"] = newText
+				if reasoningTrace != "" {
+					if prev, _ := msg["reasoning_content"].(string); strings.TrimSpace(prev) != "" {
+						msg["reasoning_content"] = reasoningTrace + "\n\n" + prev
+					} else {
+						msg["reasoning_content"] = reasoningTrace
+					}
+				}
 				c0["message"] = msg
 				choices[0] = c0
 				obj["choices"] = choices

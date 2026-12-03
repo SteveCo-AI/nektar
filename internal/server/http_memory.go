@@ -192,9 +192,23 @@ func (a *App) handleLineage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid seq"})
 		return
 	}
-	res, err := a.toolbox.ExecLineage(r.Context(), LineageToolInput{Shard: shard, Seq: seq})
+	wantsHTML := strings.Contains(r.Header.Get("Accept"), "text/html") && !strings.Contains(r.Header.Get("Accept"), "application/json")
+	includeText := wantsHTML || r.URL.Query().Get("includeText") == "1" || strings.EqualFold(r.URL.Query().Get("includeText"), "true")
+	cc := CallerContextFor(r.Context(), policy.Principal{})
+	var res *memory.LineageReport
+	if includeText {
+		res, err = a.mem.LineageWithTextAuthorized(r.Context(), shard, seq, cc.Principal, true)
+	} else {
+		res, err = a.toolbox.ExecLineage(r.Context(), LineageToolInput{Shard: shard, Seq: seq})
+	}
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if wantsHTML {
+		authRequired := a.cfg.APIToken != "" || a.cfg.OperatorToken != ""
+		canEdit := !authRequired || cc.IsOperator
+		a.renderLineageHistoryHTML(w, res, canEdit)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -308,7 +322,8 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	authRequired := a.cfg.APIToken != "" || a.cfg.OperatorToken != ""
-	if ver != nil && ver.Receipt != nil && ver.Receipt.PrivateCitations && authRequired && !a.tokenMatches(a.extractToken(r), false) {
+	isAuthed := !authRequired || a.tokenMatches(a.extractToken(r), false)
+	if ver != nil && ver.Receipt != nil && ver.Receipt.PrivateCitations && !isAuthed {
 		redacted := *ver.Receipt
 		redacted.Answer = "[redacted private receipt — authenticate to view plaintext]"
 		redacted.FragmentRefs = nil
@@ -316,66 +331,13 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		redacted.GroundedClaims = nil
 		verCp := *ver
 		verCp.Receipt = &redacted
+		verCp.Sources = nil
+		verCp.VerifiedSpans = nil
 		ver = &verCp
 	}
 	if strings.Contains(r.Header.Get("Accept"), "text/html") && !strings.Contains(r.Header.Get("Accept"), "application/json") {
-		color := "#dc2626"
-		switch ver.Verdict {
-		case "green":
-			color = "#16a34a"
-		case "amber":
-			color = "#d97706"
-		}
-		answer := ""
-		if ver.Receipt != nil {
-			answer = ver.Receipt.Answer
-		}
-		supWarn := ""
-		if ver.CitationsSuperseded > 0 {
-			supWarn = fmt.Sprintf(`<div class="warn"><strong>Superseded citation notice:</strong> %d cited fragment(s) have newer revisions (%s).</div>`,
-				ver.CitationsSuperseded, html.EscapeString(strings.Join(ver.SupersededRefs, ", ")))
-		}
-		base := requestBaseURL(r)
-		badgeURL := base + "/v1/badge/" + html.EscapeString(ver.ReceiptToken)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Nektar Receipt Verification — %s</title>
-<meta property="og:type" content="website">
-<meta property="og:site_name" content="Nektar">
-<meta property="og:title" content="Nektar Receipt (%s) — Verifiable AI Answer">
-<meta property="og:description" content="%s — Verified by Nektar: one shared, verifiable brain for all your AI agents.">
-<meta name="twitter:card" content="summary">
-<meta name="twitter:title" content="Nektar Receipt (%s) — Verifiable AI Answer">
-<meta name="twitter:description" content="%s — Verified by Nektar: one shared, verifiable brain for all your AI agents.">
-<style>body{font-family:system-ui,sans-serif;max-width:740px;margin:2rem auto;padding:1rem;background:#120e0c;color:#ece7e4}
-.badge{display:inline-block;padding:.35rem .8rem;border-radius:999px;font-weight:700;text-transform:uppercase;background:%s;color:#fff}
-.card{background:#211b17;border:1px solid #3a2f28;border-radius:12px;padding:1.25rem;margin-top:1rem}
-.warn{background:rgba(217,119,6,.16);border:1px solid #d97706;border-radius:8px;padding:.75rem;margin-top:.75rem;color:#fcd34d}
-code{color:#f7991b;word-break:break-all}a{color:#f7991b}
-pre{background:#120e0c;border:1px solid #3a2f28;border-radius:8px;padding:.65rem;overflow-x:auto;font-size:.8rem}</style></head><body>
-<h1>Nektar Receipt Verifier</h1><span class="badge">%s</span>
-%s
-<div class="card"><p><strong>Status:</strong> %s</p><p><strong>Token:</strong> <code>%s</code></p>
-<p><strong>Answer:</strong> %s</p><p><strong>Citations:</strong> %d checked / %d mined</p>
-<p><strong>Agent:</strong> <a href="/card">View Agent Card ↗</a> · <a href="/v1/badge/%s">SVG Badge ↗</a></p>
-<p><small>%s</small></p></div>
-<div class="card"><h3>Verify locally or dock your AI agents in 25 seconds</h3>
-<p>One shared, verifiable brain for Claude Code, Cursor, Codex, Hermes, OpenClaw, and 9 more AI clients — encrypted, Git-versioned memory &amp; cryptographic receipts in 1 command:</p>
-<pre>curl -fsSL https://nektar.run/install.sh | sh -s -- --up</pre>
-<p><small>Embeddable badge: <code>![nektar receipt](%s)</code> · <a href="/verify">Fragment Verifier (#nektarr1.*) ↗</a></small></p></div></body></html>`,
-			html.EscapeString(ver.Verdict),
-			html.EscapeString(ver.Verdict),
-			html.EscapeString(ver.Reason),
-			html.EscapeString(ver.Verdict),
-			html.EscapeString(ver.Reason),
-			color, html.EscapeString(ver.Verdict), supWarn,
-			html.EscapeString(ver.Reason),
-			html.EscapeString(ver.ReceiptToken), html.EscapeString(answer),
-			ver.CitationsChecked, ver.CitationsMined,
-			html.EscapeString(ver.ReceiptToken),
-			html.EscapeString(ver.TruthNote),
-			html.EscapeString(badgeURL),
-		)
+		canEdit := !authRequired || a.tokenMatches(a.extractToken(r), true)
+		a.renderVerifyInspectorHTML(w, r, ver, canEdit)
 		return
 	}
 	writeJSON(w, http.StatusOK, ver)

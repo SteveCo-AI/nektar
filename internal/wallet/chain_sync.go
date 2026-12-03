@@ -595,6 +595,42 @@ func (s *chainSync) statusForSingleTxID(ctx context.Context, tip uint32, txID st
 	return TxChainStatus{}, false, fmt.Errorf("wallet: status lookup %s returned empty raw tx", txID)
 }
 
+func findMinedParentTx(pid string, cache *txLRU, loader func(string) *transaction.Transaction) *transaction.Transaction {
+	if cache != nil {
+		if ctx, ok := cache.Get(pid); ok && ctx != nil && ctx.MerklePath != nil {
+			return ctx
+		}
+	}
+	if loader == nil {
+		return nil
+	}
+	ltx := loader(pid)
+	if ltx == nil || ltx.MerklePath == nil {
+		return nil
+	}
+	if cache != nil {
+		cache.Put(pid, ltx)
+	}
+	return ltx
+}
+
+func resolveParentTx(pid string, beef *transaction.Beef, cache *txLRU, loader func(string) *transaction.Transaction) *transaction.Transaction {
+	if beef != nil {
+		if ptx := beef.FindTransaction(pid); ptx != nil {
+			return ptx
+		}
+	}
+	if cache != nil {
+		if ptx, ok := cache.Get(pid); ok && ptx != nil {
+			return ptx
+		}
+	}
+	if loader != nil {
+		return loader(pid)
+	}
+	return nil
+}
+
 func hydrateInputs(tx *transaction.Transaction, beef *transaction.Beef, cache *txLRU, loader func(string) *transaction.Transaction, depth, maxDepth int) {
 	if maxDepth <= 0 {
 		maxDepth = DefaultMaxUnprovenDepth
@@ -603,25 +639,30 @@ func hydrateInputs(tx *transaction.Transaction, beef *transaction.Beef, cache *t
 		return
 	}
 	for _, in := range tx.Inputs {
-		if in == nil || in.SourceTXID == nil || in.SourceTransaction != nil {
+		if in == nil || in.SourceTXID == nil {
 			continue
 		}
 		pid := in.SourceTXID.String()
-		var ptx *transaction.Transaction
-		if beef != nil {
-			ptx = beef.FindTransaction(pid)
-		}
-		if ptx == nil && cache != nil {
-			ptx, _ = cache.Get(pid)
-		}
-		if ptx == nil && loader != nil {
-			ptx = loader(pid)
-		}
-		if ptx != nil {
-			in.SourceTransaction = ptx
-			if ptx.MerklePath == nil {
-				hydrateInputs(ptx, beef, cache, loader, depth+1, maxDepth)
+		if in.SourceTransaction != nil {
+			if in.SourceTransaction.MerklePath != nil {
+				continue
 			}
+			// Replace stale unmined parent pointer if a newly mined copy (with MerklePath)
+			// now exists in cache or DB so AtomicBEEF prunes confirmed ancestry and resets depth.
+			if fresh := findMinedParentTx(pid, cache, loader); fresh != nil {
+				in.SourceTransaction = fresh
+				continue
+			}
+			hydrateInputs(in.SourceTransaction, beef, cache, loader, depth+1, maxDepth)
+			continue
+		}
+		ptx := resolveParentTx(pid, beef, cache, loader)
+		if ptx == nil {
+			continue
+		}
+		in.SourceTransaction = ptx
+		if ptx.MerklePath == nil {
+			hydrateInputs(ptx, beef, cache, loader, depth+1, maxDepth)
 		}
 	}
 }

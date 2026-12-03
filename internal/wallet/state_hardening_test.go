@@ -2,9 +2,11 @@ package wallet
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/nodeapi"
@@ -427,5 +430,139 @@ func TestReconcilePendingBRC29WoCScriptHashRecovery(t *testing.T) {
 	}
 	if time.Since(t0) > 2*time.Second {
 		t.Fatalf("expected fast TCP probe failure, took %v", time.Since(t0))
+	}
+}
+
+// TestCheckForProofsResetsUnprovenDepthAndPrunesMinedAncestry verifies the exact multi-block
+// Testnet soak failure mode:
+//  1. A wallet builds an unconfirmed chain up to MaxUnprovenDepth; Balance().SpendableSats
+//     must drop to 0 (matching CreateAction) rather than over-reporting depth-capped outputs.
+//  2. Once the chain mines and Monitor.CheckForProofs runs, unproven_depth resets to 0 and
+//     subsequent BRC-29 sends prune mined ancestry so the recipient receives depth=1 and can
+//     immediately spend the received output.
+func TestCheckForProofsResetsUnprovenDepthAndPrunesMinedAncestry(t *testing.T) {
+	ctx := context.Background()
+	tc := testchain.New(1)
+	var tcMu sync.Mutex
+	var mined atomic.Bool
+
+	mkEngine := func(dir string, maxDepth int) *Engine {
+		t.Helper()
+		eng, err := Open(Config{
+			Dir:              dir,
+			MaxUnprovenDepth: maxDepth,
+			InMemoryStore:    true,
+			Tracker:          tc,
+			Broadcast: func(_ context.Context, tx *transaction.Transaction) error {
+				// Simulate 0-conf mempool relay until mined flips true.
+				if !mined.Load() {
+					return nil
+				}
+				tcMu.Lock()
+				defer tcMu.Unlock()
+				return tc.Send(tx)
+			},
+			ProofLookup: func(_ context.Context, txid string) (*transaction.MerklePath, uint32, bool, error) {
+				if !mined.Load() {
+					return nil, 0, false, nil
+				}
+				tcMu.Lock()
+				defer tcMu.Unlock()
+				mp, h, ok := tc.Proof(txid)
+				return mp, h, ok, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open(%s): %v", dir, err)
+		}
+		t.Cleanup(func() { _ = eng.Close() })
+		return eng
+	}
+
+	alice := mkEngine(t.TempDir(), 4)
+	bob := mkEngine(t.TempDir(), 4)
+	sinkAddr, _ := randomTestAddress(t)
+
+	// Fund Alice with a mined coinbase output.
+	seedTestEngine(t, tc, &tcMu, alice, 1)
+
+	// Build a 4-deep unconfirmed chain (depths 1, 2, 3, 4) while mined == false.
+	var unminedTxs []*transaction.Transaction
+	for i := range 4 {
+		res, err := alice.Send(ctx, SendArgs{ToAddress: sinkAddr, Satoshis: 100, Description: fmt.Sprintf("hop-%d", i+1)})
+		if err != nil {
+			t.Fatalf("hop %d send: %v", i+1, err)
+		}
+		unminedTxs = append(unminedTxs, res.Tx)
+	}
+
+	// At depth == MaxUnprovenDepth (4), Balance().SpendableSats MUST match CreateAction (0 spendable).
+	balCapped, err := alice.Balance(ctx)
+	if err != nil {
+		t.Fatalf("Balance capped: %v", err)
+	}
+	if balCapped.SpendableSats != 0 {
+		t.Fatalf("expected SpendableSats=0 when all UTXOs hit MaxUnprovenDepth, got %d (total=%d maxDepth=%d)",
+			balCapped.SpendableSats, balCapped.TotalSats, balCapped.MaxUnprovenDepth)
+	}
+	if balCapped.TotalSats == 0 {
+		t.Fatal("expected TotalSats > 0 for depth-capped UTXOs")
+	}
+
+	// Mine the first 3 unconfirmed hops on testchain, leaving hop 4 still unconfirmed!
+	mined.Store(true)
+	tcMu.Lock()
+	for _, tx := range unminedTxs[:3] {
+		if err := tc.Send(tx); err != nil {
+			tcMu.Unlock()
+			t.Fatalf("mine ancestor: %v", err)
+		}
+	}
+	tcMu.Unlock()
+
+	proved, err := alice.Monitor().CheckForProofs(ctx)
+	if err != nil || proved < 3 {
+		t.Fatalf("CheckForProofs: proved=%d err=%v", proved, err)
+	}
+
+	// Hop 4's parent (hop 3) is now mined, so hop 4's unproven_depth MUST drop from 4 -> 1!
+	balUnblocked, err := alice.Balance(ctx)
+	if err != nil {
+		t.Fatalf("Balance unblocked: %v", err)
+	}
+	if balUnblocked.SpendableSats == 0 || balUnblocked.MaxUnprovenDepth != 1 {
+		t.Fatalf("expected hop 4 unblocked with SpendableSats>0 and MaxUnprovenDepth=1, got %+v", balUnblocked)
+	}
+
+	// Alice now sends BRC-29 payment to Bob (on 0-conf); Bob MUST receive depth <= 2 and spend immediately!
+	mined.Store(false)
+	payBob, err := alice.Send(ctx, SendArgs{ToIdentityKey: bob.IdentityPubHex(), Satoshis: 5000, Description: "pay bob"})
+	if err != nil {
+		t.Fatalf("Alice send to Bob after ancestor mined: %v", err)
+	}
+	pref, _ := base64.StdEncoding.DecodeString(payBob.DerivationPrefix)
+	suf, _ := base64.StdEncoding.DecodeString(payBob.DerivationSuffix)
+	senderPub, _ := ec.PublicKeyFromString(payBob.SenderIdentityKey)
+	if _, err := bob.InternalizeAction(ctx, sdkwallet.InternalizeActionArgs{
+		Tx:          payBob.BEEF,
+		Description: "bob receive",
+		Outputs: []sdkwallet.InternalizeOutput{{
+			OutputIndex: payBob.OutputIndex,
+			Protocol:    sdkwallet.InternalizeProtocolWalletPayment,
+			PaymentRemittance: &sdkwallet.Payment{
+				DerivationPrefix: pref,
+				DerivationSuffix: suf,
+				SenderIdentityKey: senderPub,
+			},
+		}},
+	}, ""); err != nil {
+		t.Fatalf("Bob InternalizeAction: %v", err)
+	}
+	bobBal, _ := bob.Balance(ctx)
+	if bobBal.SpendableSats != 5000 || bobBal.MaxUnprovenDepth > 2 {
+		t.Fatalf("expected Bob SpendableSats=5000 and MaxUnprovenDepth<=2, got %+v", bobBal)
+	}
+	if _, err := bob.Send(ctx, SendArgs{ToAddress: sinkAddr, Satoshis: 1000, Description: "bob spend"}); err != nil {
+		t.Fatalf("Bob immediate spend failed: %v", err)
 	}
 }

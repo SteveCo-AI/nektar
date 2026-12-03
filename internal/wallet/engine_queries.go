@@ -15,11 +15,13 @@ import (
 // over the dedicated read-only WAL pool (zero writer contention).
 func (e *Engine) Balance(ctx context.Context) (BalanceBreakdown, error) {
 	var b BalanceBreakdown
+	maxDepth := e.svc.maxDepth()
 	rows, err := e.readDB.QueryContext(ctx, `
 		SELECT
 			o.basket,
 			CASE WHEN o.reserved_by_tx_id != 0 THEN 1 ELSE 0 END AS is_reserved,
 			CASE WHEN o.utxo_status = 'mined' OR owner.status = 'completed' THEN 1 ELSE 0 END AS is_confirmed,
+			CASE WHEN o.utxo_status != 'mined' AND (owner.status IS NULL OR owner.status != 'completed') AND o.unproven_depth >= ? THEN 1 ELSE 0 END AS is_depth_capped,
 			COUNT(1) AS cnt,
 			COALESCE(SUM(o.satoshis), 0) AS total_sats,
 			COALESCE(MAX(o.unproven_depth), 0) AS max_depth
@@ -29,7 +31,7 @@ func (e *Engine) Balance(ctx context.Context) (BalanceBreakdown, error) {
 		  AND o.spent_by_tx_id = 0
 		  AND o.satoshis > 0
 		  AND (o.tx_row_id = 0 OR owner.status NOT IN (`+sqlNonSpendableParentStatuses+`))
-		GROUP BY o.basket, is_reserved, is_confirmed`)
+		GROUP BY o.basket, is_reserved, is_confirmed, is_depth_capped`, maxDepth)
 	if err != nil {
 		return b, err
 	}
@@ -37,9 +39,9 @@ func (e *Engine) Balance(ctx context.Context) (BalanceBreakdown, error) {
 
 	for rows.Next() {
 		var basket string
-		var isReserved, isConfirmed, cnt, maxD int
+		var isReserved, isConfirmed, isDepthCapped, cnt, maxD int
 		var sumSats int64
-		if err := rows.Scan(&basket, &isReserved, &isConfirmed, &cnt, &sumSats, &maxD); err != nil {
+		if err := rows.Scan(&basket, &isReserved, &isConfirmed, &isDepthCapped, &cnt, &sumSats, &maxD); err != nil {
 			return b, err
 		}
 		if sumSats <= 0 || cnt <= 0 {
@@ -58,8 +60,10 @@ func (e *Engine) Balance(ctx context.Context) (BalanceBreakdown, error) {
 			b.ReservedSats += sats
 			continue
 		}
-		b.SpendableSats += sats
-		b.SpendableCount += cnt
+		if isDepthCapped == 0 {
+			b.SpendableSats += sats
+			b.SpendableCount += cnt
+		}
 		if isConfirmed != 0 {
 			b.ConfirmedSats += sats
 		} else {

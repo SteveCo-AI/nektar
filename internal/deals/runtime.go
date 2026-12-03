@@ -156,8 +156,18 @@ func NewRuntime(dataDir string) (*Runtime, error) {
 	}
 
 	opts := worker.DefaultOptions
-	opts.WorkflowPollingInterval = 2 * time.Millisecond
-	opts.ActivityPollingInterval = 2 * time.Millisecond
+	opts.SingleWorkerMode = true
+	opts.WorkflowPollers = 1
+	opts.ActivityPollers = 1
+	if inMem {
+		opts.WorkflowPollingInterval = 5 * time.Millisecond
+		opts.ActivityPollingInterval = 5 * time.Millisecond
+	} else {
+		// Embedded single-node SQLite: 100ms with 1 poller each keeps idle CPU <1%
+		// (vs 2ms * 4 pollers = 2,000 SQLite polls/sec) while keeping saga latency low.
+		opts.WorkflowPollingInterval = 100 * time.Millisecond
+		opts.ActivityPollingInterval = 100 * time.Millisecond
+	}
 	opts.MaxParallelWorkflowTasks = 512
 	opts.MaxParallelActivityTasks = 512
 

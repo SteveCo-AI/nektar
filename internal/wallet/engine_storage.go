@@ -507,9 +507,10 @@ func (e *Engine) promoteTxStatusAtomic(ctx context.Context, req promoteTxRequest
 		UPDATE wallet_outputs
 		SET spendable = CASE WHEN satoshis > 0 THEN 1 ELSE 0 END,
 		    utxo_status = ?,
-		    block_height = CASE WHEN ? > 0 THEN ? ELSE block_height END
+		    block_height = CASE WHEN ? > 0 THEN ? ELSE block_height END,
+		    unproven_depth = CASE WHEN ? = 'mined' THEN 0 ELSE unproven_depth END
 		WHERE tx_row_id = ? AND spent_by_tx_id = 0`,
-		utxoStatus, req.height, req.height, rowID,
+		utxoStatus, req.height, req.height, utxoStatus, rowID,
 	); err != nil {
 		return err
 	}

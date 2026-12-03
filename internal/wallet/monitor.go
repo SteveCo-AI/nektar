@@ -372,9 +372,97 @@ func (m *Monitor) CheckForProofs(ctx context.Context) (int, error) {
 		m.persistCheckedTipBatch(ctx, unminedIDs, tip)
 	}
 	if proved > 0 {
+		m.engine.refreshUnprovenOutputDepths(ctx)
 		m.engine.fuel.Wake()
 	}
 	return proved, firstErr
+}
+
+type unprovenDepthCandidate struct {
+	txid  string
+	depth int
+}
+
+func (e *Engine) listDeepUnminedOutputs(ctx context.Context) []unprovenDepthCandidate {
+	rows, err := e.readDB.QueryContext(ctx, `
+		SELECT DISTINCT txid, unproven_depth
+		FROM wallet_outputs
+		WHERE spendable = 1 AND spent_by_tx_id = 0 AND utxo_status != 'mined' AND unproven_depth > 1`)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = rows.Close() }()
+	var items []unprovenDepthCandidate
+	for rows.Next() {
+		var it unprovenDepthCandidate
+		if rows.Scan(&it.txid, &it.depth) == nil && it.txid != "" {
+			items = append(items, it)
+		}
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return items
+}
+
+// refreshUnprovenOutputDepths recomputes unproven_depth on any still-unmined spendable outputs
+// after one or more ancestor transactions mine, pruning mined ancestry from cached transactions
+// and immediately unblocking previously depth-capped child UTXOs in the spendable pool.
+func (e *Engine) refreshUnprovenOutputDepths(ctx context.Context) {
+	if e == nil || e.sqlDB == nil || e.readDB == nil {
+		return
+	}
+	items := e.listDeepUnminedOutputs(ctx)
+	if len(items) == 0 {
+		return
+	}
+	loader := e.svc.dbLoader(ctx)
+	maxDepth := e.svc.maxDepth()
+	type upd struct {
+		txid     string
+		newDepth int
+		beef     []byte
+	}
+	var updates []upd
+	for _, it := range items {
+		tx, lErr := e.LoadParsedTx(ctx, it.txid)
+		if lErr != nil || tx == nil {
+			continue
+		}
+		hydrateInputs(tx, nil, e.txCache, loader, 0, maxDepth)
+		newDepth := 0
+		if tx.MerklePath == nil {
+			newDepth = countTxAncestryDepth(tx, 1)
+		}
+		if newDepth < it.depth {
+			beef, _ := SafeAtomicBEEF(tx)
+			e.txCache.Put(it.txid, tx)
+			updates = append(updates, upd{txid: it.txid, newDepth: newDepth, beef: beef})
+		}
+	}
+	if len(updates) == 0 {
+		return
+	}
+	e.utxoMu.Lock()
+	defer e.utxoMu.Unlock()
+	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer func() { _ = dbTx.Rollback() }()
+	for _, u := range updates {
+		_, _ = dbTx.ExecContext(ctx, `
+			UPDATE wallet_outputs SET unproven_depth = ?
+			WHERE txid = ? AND spendable = 1 AND spent_by_tx_id = 0 AND utxo_status != 'mined'`,
+			u.newDepth, u.txid,
+		)
+		if len(u.beef) > 0 {
+			_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_txs SET atomic_beef = ? WHERE txid = ? AND status = 'unproven'`, u.beef, u.txid)
+		}
+	}
+	if dbTx.Commit() == nil {
+		e.invalidatePoolLocked()
+	}
 }
 
 func (m *Monitor) persistCheckedTipBatch(ctx context.Context, rowIDs []int64, tip uint32) {

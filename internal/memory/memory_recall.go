@@ -560,10 +560,11 @@ func (s *Service) verifyRecallRecordSPV(ctx context.Context, r store.FragmentRec
 	if vr.OK {
 		return vr, true
 	}
-	// When 0-conf/draft inspection is enabled, broadcast-but-unmined batches whose Merkle leaf->R_n,
-	// NektarAnchor script, R'/Q_n/MMR, and UTXO Script VM lineage all passed (Reason=="Unsettled")
-	// are allowed with SPV verification attached; any ChainInconsistent/LeafPathMismatch/BadBundle still fails closed!
-	if st.allowUnanchoredDraft && vr.Reason == "Unsettled" {
+	// When 0-conf/draft inspection is enabled, both broadcast-but-unmined batches (Reason=="Unsettled")
+	// and mined batches below the full settleDepth (Reason=="InsufficientDepth") — whose Merkle leaf->R_n,
+	// NektarAnchor script, R'/Q_n/MMR, UTXO Script VM lineage, and (when mined) block header BUMP all
+	// passed — are immediately recallable! Any ChainInconsistent/LeafPathMismatch/BadBundle/BEEFInvalid still fails closed.
+	if st.allowUnanchoredDraft && (vr.Reason == "Unsettled" || vr.Reason == "InsufficientDepth") {
 		return vr, true
 	}
 	return nil, false

@@ -69,16 +69,16 @@ func TestProvenanceSpansStrictWordsOnly(t *testing.T) {
 	ga, err := svc.GroundedAnswer(ctx, GroundedAnswerInput{
 		Claims: []reasoning.Claim{
 			{
-				Text: "Try a ramen spot in Tokyo on May 10 that avoids peanuts and stays under $2,000 (around $45).",
+				Text: "In Tokyo on May 10, avoid peanuts for Mom and stay under the Japan trip budget $2,000 (around $45).",
 				Cites: []reasoning.FragmentRef{
 					{Shard: "trip", Seq: f1.Seq},
 					{Shard: "trip", Seq: f2.Seq},
 					{Shard: "trip", Seq: f3.Seq},
 				},
 				Quotes: []reasoning.QuoteCite{
-					{Quote: "peanuts", Shard: "trip", Seq: f1.Seq},
-					{Quote: "$2,000", Shard: "trip", Seq: f2.Seq},
-					{Quote: "Tokyo on May 10", Shard: "trip", Seq: f3.Seq},
+					{Quote: "Mom is strictly allergic to peanuts", Shard: "trip", Seq: f1.Seq},
+					{Quote: "Total budget for the Japan trip is $2,000", Shard: "trip", Seq: f2.Seq},
+					{Quote: "lands in Tokyo on May 10", Shard: "trip", Seq: f3.Seq},
 				},
 			},
 		},
@@ -106,11 +106,14 @@ func TestProvenanceSpansStrictWordsOnly(t *testing.T) {
 	if !strings.Contains(ga.LinkedAnswer, "[peanuts]("+ga.VerifyURL+"#cite-1)") {
 		t.Fatalf("expected peanuts linked to #cite-1, got: %s", ga.LinkedAnswer)
 	}
-	if !strings.Contains(ga.LinkedAnswer, "[$2,000]("+ga.VerifyURL+"#cite-2)") {
-		t.Fatalf("expected $2,000 linked to #cite-2, got: %s", ga.LinkedAnswer)
+	if !strings.Contains(ga.LinkedAnswer, "$2,000]("+ga.VerifyURL+"#cite-2)") {
+		t.Fatalf("expected $2,000 phrase linked to #cite-2, got: %s", ga.LinkedAnswer)
 	}
-	if !strings.Contains(ga.LinkedAnswer, "Tokyo") || !strings.Contains(ga.LinkedAnswer, "#cite-3)") {
-		t.Fatalf("expected Tokyo/May 10 linked to #cite-3, got: %s", ga.LinkedAnswer)
+	if !strings.Contains(ga.LinkedAnswer, "[Tokyo on May 10]("+ga.VerifyURL+"#cite-3)") {
+		t.Fatalf("expected Tokyo on May 10 linked to #cite-3, got: %s", ga.LinkedAnswer)
+	}
+	if strings.Contains(ga.Sources[0].Snippet, "consensus_time(") {
+		t.Fatalf("internal consensus_time atom leaked into Snippet: %q", ga.Sources[0].Snippet)
 	}
 	if strings.Contains(ga.LinkedAnswer, "[$45]") || strings.Contains(ga.LinkedAnswer, "[around $45]") {
 		t.Fatalf("unverified AI guess '$45' MUST NOT be hyperlinked: %s", ga.LinkedAnswer)

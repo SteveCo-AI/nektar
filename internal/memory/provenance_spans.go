@@ -558,14 +558,16 @@ func (s *Service) buildCitedSources(
 }
 
 func stripConsensusTimeAtoms(txt string) string {
-	if !strings.Contains(txt, "committed_at(") && !strings.Contains(txt, "committed_height(") {
+	if !strings.Contains(txt, "consensus_time(") && !strings.Contains(txt, "consensus_height(") &&
+		!strings.Contains(txt, "committed_at(") && !strings.Contains(txt, "committed_height(") {
 		return txt
 	}
 	lines := strings.Split(txt, "\n")
 	kept := make([]string, 0, len(lines))
 	for _, ln := range lines {
 		t := strings.TrimSpace(ln)
-		if strings.HasPrefix(t, "committed_at(") || strings.HasPrefix(t, "committed_height(") {
+		if strings.HasPrefix(t, "consensus_time(") || strings.HasPrefix(t, "consensus_height(") ||
+			strings.HasPrefix(t, "committed_at(") || strings.HasPrefix(t, "committed_height(") {
 			continue
 		}
 		kept = append(kept, ln)

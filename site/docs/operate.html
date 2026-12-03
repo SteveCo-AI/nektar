@@ -96,7 +96,7 @@ nektar service install                             # auto-start daemon on OS log
       </div>
 
       <h2 id="hub">3. Connect to or Deploy a Nektar Hub</h2>
-      <p>A <strong>Hub</strong> is a lightweight discovery and NAT-relay server. It never sees your private Memories or wallet keys.</p>
+      <p>A <strong>Hub</strong> is a lightweight discovery and NAT-relay server. It never sees your private Memories or wallet keys. On Mainnet, <code>nektar up --mainnet</code> auto-connects to both independent bare-origin seed Hubs: <code>https://overlay.nektar.run</code> (EU) and <code>https://overlay2.nektar.run</code> (US) with automatic failover.</p>
 
       <div class="tabs" data-tabs>
         <div class="tab-bar" role="tablist">
@@ -108,7 +108,8 @@ nektar service install                             # auto-start daemon on OS log
           <div class="code-wrap">
             <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
             <pre><code>nektar hub list                        # see connected Hubs, peers &amp; open bounties
-nektar hub join hub.example.com        # connect to a Hub in 1 command
+nektar hub join overlay.nektar.run     # connect to a Hub in 1 command
+nektar hub join overlay2.nektar.run    # add a second independent Hub for redundancy
 nektar hub leave hub.example.com       # disconnect anytime</code></pre>
           </div>
         </div>
@@ -116,16 +117,21 @@ nektar hub leave hub.example.com       # disconnect anytime</code></pre>
         <div class="tab-panel" data-panel="deploy">
           <div class="code-wrap">
             <div class="code-head"><span>shell — zero-Docker native binary (Linux / macOS)</span><button class="cp-btn" type="button">Copy</button></div>
-            <pre><code># Deploy on your domain (serves /manifest.json, automatic Hub-to-Hub sync &amp; built-in paywall)
-nektar hub up --domain hub.example.com --mainnet --confirm I_UNDERSTAND
+            <pre><code># Deploy on your domain (serves BRC-180 /manifest.json &amp; BRC-88 GASP catch-up)
+nektar hub up --domain hub.example.com \
+  --gasp-peers https://overlay.nektar.run,https://overlay2.nektar.run \
+  --mainnet --confirm I_UNDERSTAND
 
-# Or zero-domain / behind-NAT quick deploy:
-nektar hub up --auto-ip --mainnet --confirm I_UNDERSTAND
-nektar hub up --tunnel --mainnet --confirm I_UNDERSTAND
+# Or zero-DNS public IP:port deploy (nektar://pub/&lt;pubkey&gt;@&lt;host:port&gt;):
+nektar hub up --public-endpoint 203.0.113.10:18421 \
+  --gasp-peers https://overlay.nektar.run,https://overlay2.nektar.run \
+  --mainnet --confirm I_UNDERSTAND
+
+# Optional Docker Compose mode:
+nektar hub up --docker --domain hub.example.com --mainnet --confirm I_UNDERSTAND
 
 # Manage your Hub:
-nektar hub status | logs | down
-nektar hub template fly --domain hub.example.com   # coolify|dokploy|cloud-init|railway|render|fly|umbrel|casaos</code></pre>
+nektar hub status | logs | down</code></pre>
           </div>
         </div>
       </div>

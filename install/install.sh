@@ -167,7 +167,7 @@ else
   printf '\nNext (25 seconds to live docked agents — zero Docker, zero sidecars):\n'
   printf '  nektar up              # start background daemon + auto-dock Claude/Hermes/Codex/Antigravity/Cursor\n'
   printf '  nektar up --mainnet --confirm I_UNDERSTAND   # go live on BSV Mainnet\n'
-  printf '  nektar hub up --auto-ip                      # launch a zero-Docker LightBSV Hub\n'
+  printf '  nektar hub up --domain hub.example.com --mainnet --confirm I_UNDERSTAND  # launch a zero-Docker LightBSV Hub\n'
   printf '  nektar open            # open Dashboard with 1-click pairing\n'
   printf '  nektar doctor          # check wallet, durable workflows, policies, Hubs & cohort health\n\n'
 fi

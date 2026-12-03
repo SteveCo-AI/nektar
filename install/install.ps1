@@ -97,7 +97,7 @@ if ($Up) {
   Write-Output "`nNext (25 seconds to live docked agents — zero Docker, zero sidecars):"
   Write-Output "  nektar up              # start background daemon + auto-dock Claude/Hermes/Codex/Antigravity/Cursor"
   Write-Output "  nektar up --mainnet --confirm I_UNDERSTAND   # go live on BSV Mainnet"
-  Write-Output "  nektar hub up --auto-ip                      # launch a zero-Docker LightBSV Hub"
+  Write-Output "  nektar hub up --domain hub.example.com --mainnet --confirm I_UNDERSTAND  # launch a zero-Docker LightBSV Hub"
   Write-Output "  nektar open            # open Dashboard (1-click recall, capsules, wallet & Hubs)"
   Write-Output "  nektar doctor          # check wallet, durable workflows, policies, Hubs & cohort health`n"
 }

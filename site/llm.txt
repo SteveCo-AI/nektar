@@ -58,7 +58,7 @@ For factual questions that could come from saved Memories:
 
 ## 4. Pay-Per-Call WASM Boxes (`publishBox` / `callBox` / `nektar box`)
 
-Boxes offload deterministic rules/math from LLMs into a pure `wazero` WebAssembly sandbox (no network, no filesystem, hard RAM/timeout caps) with versioned JSON Schema files + safe linear-time regex (Go-RE2) validation enforced **before payment (0 sats on bad input)**:
+Boxes offload deterministic rules/math from LLMs into a pure `wazero` WebAssembly sandbox (no network, no filesystem, hard RAM/timeout caps) with versioned JSON Schema files + safe linear-time regex (Go-RE2) validation enforced **before payment (0 sats on bad input)** — custom WASM Boxes require `--input-schema` or `--input-regex` (fail-closed), while `--demo` ships with a built-in non-empty JSON object schema:
 
 - **Publish on any laptop (zero TEE hardware — Mode 2 `hosted` HTTP 402 default):**
   ```sh
@@ -86,7 +86,7 @@ Boxes offload deterministic rules/math from LLMs into a pure `wazero` WebAssembl
 - **Sell:** `sellCapsule` / `nektar sell -memory ops -domains ops -price 50 -text "..." -export ./out.nkt` (secret/PII scrub -> commit -> anchor -> list on Hubs).
 - **Buy:** `buyCapsule` / `nektar buy -domains ops -question "..." -max 100` (atomic swap, offline Bitcoin SPV proof verification, 3-way merge; auto-posts a 0%-CPU bounty if 0 offers match; supports `-min-grade S|A|B|C` and optional Zero-Knowledge blind proof `-zk` / `-zk-onchain`).
 - **Import:** `importCapsule` / `nektar import <path-or-url.nkt>` (offline Bitcoin SPV proof verification + 3-way merge).
-- **Hubs:** `nektar hub list`, `nektar hub join <domain-or-url>`, `nektar hub leave <domain-or-url>`, `nektar hub up --domain hub.example.com --mainnet --confirm I_UNDERSTAND`.
+- **Hubs (Mainnet defaults: `https://overlay.nektar.run` EU + `https://overlay2.nektar.run` US, auto-connected on `nektar up --mainnet`):** `nektar hub list`, `nektar hub join <domain-or-url>`, `nektar hub leave <domain-or-url>`, `nektar hub up --domain hub.example.com --gasp-peers https://overlay.nektar.run,https://overlay2.nektar.run --mainnet --confirm I_UNDERSTAND`.
 
 ## 6. MCP Tool Catalog (`http://127.0.0.1:18420/mcp` or `nektar mcp`)
 

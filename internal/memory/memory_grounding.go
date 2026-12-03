@@ -399,15 +399,30 @@ func (gf *groundingFetcher) verifySettledSPV(ctx context.Context, r store.Fragme
 	if nextMemo != nil {
 		gf.spvMemos[bk] = nextMemo
 	}
-	if pErr != nil || vr == nil || !vr.OK {
+	if pErr != nil || vr == nil {
 		gf.spvFailedRejected++
 		return false
 	}
-	if gf.requireSettledSPV && !vr.Settled {
+	if vr.OK {
+		if gf.requireSettledSPV && !vr.Settled {
+			gf.unsettledRejected++
+			return false
+		}
+		return true
+	}
+	if vr.Reason == "Unsettled" || vr.Reason == "InsufficientDepth" {
+		// On live networks, a freshly broadcast 0-conf anchor with cryptographically verified
+		// SPV ancestry (Leaf -> R_n -> NektarAnchor -> funded BEEF) is eligible for default
+		// grounding (VerifyReceipt reports amber until mined); callers requiring mined finality
+		// set RequireSettledSPV: true.
+		if !gf.requireSettledSPV && vr.AncestryVerified {
+			return true
+		}
 		gf.unsettledRejected++
 		return false
 	}
-	return true
+	gf.spvFailedRejected++
+	return false
 }
 
 func (gf *groundingFetcher) diagnoseUngrounded() (status, reason string) {

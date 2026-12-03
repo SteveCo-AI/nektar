@@ -293,7 +293,7 @@ func (e *Engine) reserveMemoryUTXOsWithWait(
 	targetSats uint64,
 	preferredBaskets []string,
 ) ([]reservedUTXO, uint64, error) {
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(25 * time.Second)
 	for {
 		ins, sum, err := e.reserveMemoryUTXOs(ctx, targetSats, preferredBaskets)
 		if err == nil || !errors.Is(err, ErrInsufficient) {

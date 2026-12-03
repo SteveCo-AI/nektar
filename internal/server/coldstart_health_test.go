@@ -68,20 +68,18 @@ func TestColdStartHealthEndpointAndEmbeddedAdapters(t *testing.T) {
 		t.Fatalf("expected bars, bountyTaper, domains, truthNote in /v1/coldstart/health: %+v", cs)
 	}
 
-	// 2. Embedded Hermes & OpenClaw bundles MUST serve 200 OK directly from binary (zero 404!).
-	for _, name := range []string{"hermes", "openclaw"} {
-		bResp, err := http.Get(ts.URL + "/v1/adapters/bundle/" + name)
-		if err != nil || bResp.StatusCode != http.StatusOK {
-			t.Fatalf("GET /v1/adapters/bundle/%s failed: resp=%v err=%v", name, bResp, err)
-		}
-		var body struct {
-			Files []struct{ Path string } `json:"files"`
-		}
-		_ = json.NewDecoder(bResp.Body).Decode(&body)
-		bResp.Body.Close()
-		if len(body.Files) < 3 {
-			t.Fatalf("expected >=3 embedded files for %s, got %d", name, len(body.Files))
-		}
+	// 2. Embedded OpenClaw bundle MUST serve 200 OK directly from binary (Hermes connects via pure MCP).
+	bResp, err := http.Get(ts.URL + "/v1/adapters/bundle/openclaw")
+	if err != nil || bResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/adapters/bundle/openclaw failed: resp=%v err=%v", bResp, err)
+	}
+	var body struct {
+		Files []struct{ Path string } `json:"files"`
+	}
+	_ = json.NewDecoder(bResp.Body).Decode(&body)
+	bResp.Body.Close()
+	if len(body.Files) < 3 {
+		t.Fatalf("expected >=3 embedded files for openclaw, got %d", len(body.Files))
 	}
 
 	// 3. POST /v1/dock/probe returns a REAL verified nektarr1.* receipt on welcome shard!

@@ -56,8 +56,8 @@
         <div class="code-head"><span>shell</span><button class="cp-btn" type="button">Copy</button></div>
         <pre><code>nektar switch ops -c                                   # create or switch active Memory
 nektar commit -text "Redis maxmemory=4gb" -anchor      # commit + anchor (tags anchor/0)
-nektar recall -memory ops -query "maxmemory" -spv      # recall with offline SPV proof
-nektar recall -memory ops -at anchor/0 -spv            # exact time-travel at anchor/0
+nektar recall -memory ops -query "maxmemory"           # recall with automatic SPV verification
+nektar recall -memory ops -at anchor/0                 # exact time-travel at anchor/0
 
 nektar memories                                        # list all local Memories
 nektar log                                             # view signed commit history

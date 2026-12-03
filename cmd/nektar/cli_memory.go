@@ -155,7 +155,7 @@ func cmdRecall(args []string) error {
 	branch := fs.String("branch", "", "Optional branch name (defaults to main)")
 	atRef := fs.String("at", "", "Optional commit hash/prefix or tag (e.g. anchor/0) for deterministic time-travel recall")
 	query := fs.String("query", "", "Filter query")
-	spv := fs.Bool("spv", false, "Verify SPV proofs offline")
+	spv := fs.Bool("spv", true, "Verify SPV proofs offline (always on by default)")
 	netName := fs.String("network", "", "Network override (testnet|main|memory)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	pos, err := parseMemoryArgs(fs, args)
@@ -201,9 +201,10 @@ func cmdRecall(args []string) error {
 		Memory:    targetMem,
 		Shard:     targetMem,
 		Branch:    strings.TrimSpace(*branch),
-		AtCommit:  strings.TrimSpace(*atRef),
-		Query:     q,
-		VerifySPV: *spv,
+		AtCommit:             strings.TrimSpace(*atRef),
+		Query:                q,
+		VerifySPV:            *spv,
+		AllowUnanchoredDraft: true,
 	})
 	if err != nil {
 		return err

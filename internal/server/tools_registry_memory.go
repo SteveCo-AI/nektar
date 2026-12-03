@@ -344,6 +344,9 @@ func (tb *Toolbox) ExecGroundedAnswer(ctx context.Context, in memory.GroundedAns
 		in.CallerPub = ""
 		in.DisallowBorg = cc.DisallowBorg
 	}
+	if !in.RequireSettledSPV {
+		in.AllowUnanchoredDraft = true
+	}
 	t0 := time.Now()
 	res, err := tb.mem.GroundedAnswer(ctx, in)
 	if err == nil && res != nil && tb.xray != nil {
@@ -629,6 +632,10 @@ func (tb *Toolbox) ExecRecall(ctx context.Context, in memory.RecallInput) (map[s
 		in.CallerPub = ""
 		in.DisallowBorg = cc.DisallowBorg
 	}
+	// SPV is always verified by default; 0-conf broadcast & local drafts remain instantly
+	// recallable (honestly marked broadcast/unanchored until mined), while any SPV tamper fails closed.
+	in.VerifySPV = true
+	in.AllowUnanchoredDraft = true
 	shards, items, err := tb.mem.RecallAllShards(ctx, in)
 	if err != nil {
 		return nil, err

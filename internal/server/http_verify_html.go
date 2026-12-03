@@ -260,6 +260,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
       <p><strong>Links:</strong> <a href="/card">Agent Card ↗</a> · <a href="%s">SVG Badge ↗</a> · <a href="/verify">Offline Verifier ↗</a></p>
       %s
       <p class="mut" style="margin-top:.6rem"><strong>Honest boundary:</strong> %s</p>
+      <p class="mut" style="margin-top:.5rem">Verify locally in 25s: <code>curl -fsSL https://nektar.run/install.sh | sh -s -- --up</code></p>
     </div>
   </details>
 </div>
@@ -439,7 +440,7 @@ const verifyInspectorJS = `
       if(rwb){
         rwb.addEventListener('click', async ()=>{
           rwb.disabled = true;
-          const res = await fetch('/v1/remember', {method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({memory:cur.shard,text:cur.snippet,supersedes:latest.seq,commitMessage:'rewind to '+cur.shard+'#'+cur.seq})});
+          const res = await fetch('/v1/remember', {method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({shard:cur.shard,text:cur.snippet,supersedes:latest.seq,commitMessage:'rewind to '+cur.shard+'#'+cur.seq})});
           if(res.ok){
             const j = await res.json();
             box.querySelector('#rw-toast').textContent = 'Rewound cleanly -> saved '+cur.shard+'#'+j.seq+'. Refreshing timeline…';
@@ -477,7 +478,7 @@ const verifyInspectorJS = `
     const br = document.getElementById('br-'+idx);
     const toast = document.getElementById('toast-'+idx);
     if(!ta || !ta.value.trim()) return;
-    const payload = { memory: shard, text: ta.value.trim(), supersedes: seq, commitMessage: 'feedback correction for '+shard+'#'+seq };
+    const payload = { shard: shard, text: ta.value.trim(), supersedes: seq, commitMessage: 'feedback correction for '+shard+'#'+seq };
     if(br && br.checked){ payload.branch = 'feedback/'+Date.now(); }
     const res = await fetch('/v1/remember', {method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     if(res.ok){

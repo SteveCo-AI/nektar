@@ -604,8 +604,8 @@ func (s *Service) LineageWithTextAuthorized(
 	if err != nil || rep == nil {
 		return rep, err
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if rep == nil {
+		return nil, nil
 	}
 	if principal.ID == "" {
 		principal = ownerPrincipal()

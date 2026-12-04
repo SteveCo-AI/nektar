@@ -526,9 +526,6 @@ func (s *Service) buildCitedSources(
 	if len(refs) == 0 {
 		return nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	out := make([]CitedSource, 0, len(refs))
 	for i, ref := range refs {
 		idx := i + 1

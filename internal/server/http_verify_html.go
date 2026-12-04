@@ -140,21 +140,6 @@ func highlightMatchedHTML(snippet, match string) string {
 	return html.EscapeString(snippet[:idx]) + `<mark class="q">` + html.EscapeString(snippet[idx:end]) + `</mark>` + html.EscapeString(snippet[end:])
 }
 
-func (a *App) explorerTxURL(txid string) string {
-	txid = strings.TrimSpace(txid)
-	if len(txid) != 64 {
-		return ""
-	}
-	switch strings.ToLower(a.mem.Chain().Network()) {
-	case "mainnet", "main":
-		return "https://whatsonchain.com/tx/" + txid
-	case "testnet", "test":
-		return "https://test.whatsonchain.com/tx/" + txid
-	default:
-		return ""
-	}
-}
-
 func shortHex16(s string) string {
 	s = strings.TrimSpace(s)
 	if len(s) > 16 {

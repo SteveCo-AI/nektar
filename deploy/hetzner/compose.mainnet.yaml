@@ -15,7 +15,7 @@ services:
   hub:
     image: ghcr.io/kryptokrates/nektar:${NEKTAR_IMAGE_TAG:-latest}${NEKTAR_IMAGE_DIGEST:+@${NEKTAR_IMAGE_DIGEST}}
     restart: unless-stopped
-    command: ['serve', '-listen', ':18420', '-hub', '-hub-listen', ':18421']
+    command: ['serve', '-listen', '0.0.0.0:18420', '-hub', '-hub-listen', '0.0.0.0:18421']
     ports:
       - '${NEKTAR_HTTP_BIND:-127.0.0.1}:${NEKTAR_HTTP_PORT:-18430}:18420'
       - '${NEKTAR_HTTP_BIND:-127.0.0.1}:${NEKTAR_OVERLAY_PORT:-18432}:18421'

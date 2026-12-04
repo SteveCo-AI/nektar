@@ -282,7 +282,9 @@ func (s *Service) ReconcilePendingAnchors(ctx context.Context) (int, error) {
 			}
 		}
 		if alreadyRecorded != nil && p.Kind != "rotate" {
-			_ = s.db.DeletePendingAnchor(p.Shard, p.N)
+			if delErr := s.db.DeletePendingAnchor(p.Shard, p.N); delErr != nil {
+				errs = append(errs, fmt.Errorf("shard %s n=%d cleanup pending: %w", p.Shard, p.N, delErr))
+			}
 			unlock()
 			continue
 		}

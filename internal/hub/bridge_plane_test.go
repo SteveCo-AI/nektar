@@ -181,12 +181,8 @@ func TestDEV10_MinedProofUpgradePropagatesOnHub(t *testing.T) {
 	if err := fundTx.Sign(); err != nil {
 		t.Fatalf("fundTx.Sign: %v", err)
 	}
-	if err := tc.Send(fundTx); err != nil {
-		t.Fatalf("tc.Send(fundTx): %v", err)
-	}
-	if mp, _, ok := tc.Proof(fundTx.TxID().String()); ok {
-		fundTx.MerklePath = mp
-	}
+	// Keep fundTx unmined on the first submission (its input cbTx carries a mined MerklePath, so
+	// unminedBEEF is valid SPV); then mine fundTx on testchain and resubmit the upgraded BEEF.
 
 	w := bstack.WantAd{
 		WantID:   "want-proof-upgrade-1",
@@ -226,14 +222,14 @@ func TestDEV10_MinedProofUpgradePropagatesOnHub(t *testing.T) {
 	}
 
 	txidHash := cTx.TxID()
-	if err := tc.Send(cTx); err != nil {
-		t.Fatalf("tc.Send(cTx): %v", err)
+	if err := tc.Send(fundTx); err != nil {
+		t.Fatalf("tc.Send(fundTx): %v", err)
 	}
-	mp, _, ok := tc.Proof(txidHash.String())
+	mp, _, ok := tc.Proof(fundTx.TxID().String())
 	if !ok || mp == nil {
-		t.Fatalf("tc.Proof(%s): expected mined merkle path", txidHash.String())
+		t.Fatalf("tc.Proof(%s): expected mined merkle path for fundTx", fundTx.TxID().String())
 	}
-	cTx.MerklePath = mp
+	fundTx.MerklePath = mp
 	minedBEEF, err := cTx.AtomicBEEF(false)
 	if err != nil {
 		t.Fatalf("AtomicBEEF mined: %v", err)

@@ -108,11 +108,6 @@ export async function decideApprovalAction(id: string, approve: boolean, deps: A
   }
 }
 
-export async function shareUrlAction(url: string, showToast: (msg: string, isErr?: boolean) => void): Promise<void> {
-  await navigator.clipboard.writeText(url).catch(() => {})
-  showToast('Verification link copied')
-}
-
 export function buildAppCommands(ctx: {
   s: State | null
   focusMarket: (mode: 'buy' | 'sell' | 'box') => void

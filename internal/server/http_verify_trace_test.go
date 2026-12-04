@@ -67,6 +67,7 @@ func TestVerifyInspectorHTMLAndXSSAndAuthRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer app.Close()
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 
@@ -196,6 +197,7 @@ func TestProxyReasoningContentAndAnthropicNoForge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer app.Close()
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 
@@ -308,6 +310,7 @@ func TestVerifyHTMLAuthorAttributionAndCleanSurface(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer app.Close()
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 

@@ -31,9 +31,10 @@ import (
 const (
 	bboxFundingTreeWidth  = 16
 	bboxCarrierTreesKVKey = "bbox_carrier_trees_v1"
-	// Keep compressed envelopes <=15 KiB strictly inline inside Lightweb's 16 KiB boxrec.MaxContent
-	// ceiling so delivery stays single-hop O(1) push with zero HTTP announce-then-pull (Paper 002, DEV-07).
-	bboxChirpOffloadBytes = 15 << 10
+	// Keep compressed envelopes <=7 KiB strictly inline inside Lightweb's 16 KiB boxrec.MaxContent
+	// ceiling (accounting for ~1.78x double-base64 + BRC-78 AEAD overhead) so typical single-hop
+	// BEEF purchases stay O(1) push while bulk payloads offload cleanly to CHIRP/bstore (Paper 002, DEV-07).
+	bboxChirpOffloadBytes = 7 << 10
 )
 
 // ErrBboxTreeAwaitingBlock indicates the node's bbox carrier funding tree was broadcast 0-conf

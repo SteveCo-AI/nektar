@@ -30,7 +30,7 @@ export type RepoAnchorSummary = {
   createdAt: number
 }
 
-export type RepoTag = {
+type RepoTag = {
   repo: string
   tag: string
   commitHash: string
@@ -56,7 +56,7 @@ export type UnifiedFileDiff = {
   lines?: UnifiedDiffLine[]
 }
 
-export type BlameLine = {
+type BlameLine = {
   lineNo: number
   text: string
   commitHash: string
@@ -67,7 +67,7 @@ export type BlameLine = {
   anchorN: number
 }
 
-export type MergeConflict = {
+type MergeConflict = {
   path: string
   baseText?: string
   oursText?: string
@@ -89,7 +89,7 @@ type CapsuleVerifyReport = {
   reason?: string
 }
 
-export type TreeDiffEntry = {
+type TreeDiffEntry = {
   kind: 'added' | 'modified' | 'deleted' | string
   path: string
   oldBlobHash?: string
@@ -207,7 +207,7 @@ type Host = {
   saved?: boolean
 }
 
-export type PendingApproval = {
+type PendingApproval = {
   id: string
   reason: string
   maxExtraSats: number
@@ -287,7 +287,7 @@ type WorkflowRuntime = {
   journal: Array<{ op: string; at: number; to: string; cause: string }>
 }
 
-export type StandingOrderSummary = {
+type StandingOrderSummary = {
   orderId: string
   invocationId?: string
   status: string
@@ -301,7 +301,7 @@ export type StandingOrderSummary = {
   agentId?: string
 }
 
-export type ListedShard = {
+type ListedShard = {
   shard: string
   domains: string[]
   records: number
@@ -320,7 +320,7 @@ export type ListedShard = {
   usageRights?: string
 }
 
-export type CommodityTickerRow = {
+type CommodityTickerRow = {
   ontologyId: string
   grade: 'S' | 'A' | 'B' | 'C' | string
   pricingMode: 'spot' | 'per_query' | 'subscription' | string
@@ -337,7 +337,7 @@ export type CommodityTickerRow = {
   sampleShards?: string[]
 }
 
-export type CommodityTickerResponse = {
+type CommodityTickerResponse = {
   rows: CommodityTickerRow[]
   updatedAt: number
   advisoryNote: string
@@ -353,7 +353,7 @@ export type PeerInfo = {
   isHub?: boolean
 }
 
-export type BountyInfo = {
+type BountyInfo = {
   id: string
   domain: string
   question: string
@@ -362,7 +362,7 @@ export type BountyInfo = {
   maxFills: number
 }
 
-export type UnmatchedWant = {
+type UnmatchedWant = {
   wantId: string
   domain: string
   query: string
@@ -411,7 +411,7 @@ type AssetBasketItem = {
   meta?: Record<string, unknown>
 }
 
-export type AssetBasketSummary = {
+type AssetBasketSummary = {
   basket: string
   title: string
   description: string
@@ -439,7 +439,7 @@ type EconomicsState = {
   allTime: EconomicsSummary
 }
 
-export type ReputationVector6D = {
+type ReputationVector6D = {
   subjectPub: string
   ontologyId: string
   accBp: number
@@ -484,7 +484,7 @@ type DealOutcome = {
   recordedAt: number
 }
 
-export type ReputationState = {
+type ReputationState = {
   ontologyId: string
   ontologies: string[]
   vectors: ReputationVector6D[]
@@ -517,7 +517,7 @@ type SleepCycleState = {
   lastError?: string
 }
 
-export type DistillState = {
+type DistillState = {
   distilledCount: number
   quarantinedCount: number
   quarantined: DistillQuarantine[]
@@ -756,7 +756,7 @@ export type DockClient = {
   note?: string
 }
 
-export type HubFeeSummary = {
+type HubFeeSummary = {
   prices?: Record<string, number>
 }
 
@@ -794,7 +794,7 @@ export type BoxCatalogItem = {
   updatedAt?: number
 }
 
-export type VerifiedSpan = {
+type VerifiedSpan = {
   start: number
   end: number
   sourceIndex: number

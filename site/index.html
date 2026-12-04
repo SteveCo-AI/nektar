@@ -390,6 +390,8 @@ https://overlay2.nektar.run</pre>
         tabReceipt.addEventListener('click', () => {
           tabReceipt.classList.add('on');
           tabBox.classList.remove('on');
+          tabReceipt.setAttribute('aria-selected', 'true');
+          tabBox.setAttribute('aria-selected', 'false');
           paneReceipt.hidden = false;
           paneBox.hidden = true;
           wbHint.textContent = 'Hover or click any dotted phrase to inspect its source';
@@ -397,6 +399,8 @@ https://overlay2.nektar.run</pre>
         tabBox.addEventListener('click', () => {
           tabBox.classList.add('on');
           tabReceipt.classList.remove('on');
+          tabBox.setAttribute('aria-selected', 'true');
+          tabReceipt.setAttribute('aria-selected', 'false');
           paneBox.hidden = false;
           paneReceipt.hidden = true;
           wbHint.textContent = 'Schema errors reject before any sats are spent';
@@ -408,6 +412,7 @@ https://overlay2.nektar.run</pre>
 
         const spans = document.querySelectorAll('.v-span');
         const srcs = [document.getElementById('demo-src-0'), document.getElementById('demo-src-1')];
+        let pinnedSrc = -1;
         function highlightSrc(idx) {
           spans.forEach((el) => el.classList.toggle('active', Number(el.dataset.src) === idx));
           srcs.forEach((el, i) => el.classList.toggle('glow', i === idx));
@@ -415,8 +420,11 @@ https://overlay2.nektar.run</pre>
         spans.forEach((el) => {
           const idx = Number(el.dataset.src);
           el.addEventListener('mouseenter', () => highlightSrc(idx));
-          el.addEventListener('mouseleave', () => highlightSrc(-1));
-          el.addEventListener('click', () => highlightSrc(el.classList.contains('active') ? -1 : idx));
+          el.addEventListener('mouseleave', () => highlightSrc(pinnedSrc));
+          el.addEventListener('click', () => {
+            pinnedSrc = pinnedSrc === idx ? -1 : idx;
+            highlightSrc(pinnedSrc);
+          });
         });
 
         // Box toggle

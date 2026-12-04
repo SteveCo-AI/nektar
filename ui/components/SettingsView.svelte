@@ -450,6 +450,7 @@
   }
   .row-btn.pri { border-color: var(--amber-line); color: var(--amber); }
   .row-btn:hover:not(:disabled) { border-color: var(--amber); color: var(--ink); }
+  .row-btn:disabled { opacity: 0.35; cursor: default; border-color: var(--line); color: var(--mut2); }
   .sm { padding: 0.36rem 0.75rem; font-size: var(--text-sm); }
   .sm-txt { font-size: var(--text-sm); margin: 0; }
   .mut { color: var(--mut); }

@@ -348,6 +348,10 @@ pre,
   gap: 18px;
 }
 
+.wb-body[hidden] {
+  display: none !important;
+}
+
 .wb-meta {
   display: flex;
   align-items: center;
@@ -860,6 +864,19 @@ pre,
   }
   .demo-answer {
     font-size: 16px;
+  }
+  .inst-cmd-row {
+    align-items: flex-start;
+  }
+  .inst-cmd-row code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .snippet,
+  .code-pane pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 }
 

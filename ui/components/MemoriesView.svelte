@@ -112,6 +112,11 @@
       if (m.active && (m.priceSats ?? 0) > 0) priceByShard.set(m.shard, m.priceSats ?? 0)
     }
 
+    function isInternalCommitMsg(msg: string): boolean {
+      const m = msg.trim().toLowerCase()
+      return !m || m.startsWith('lattice: encrypted commit') || m.startsWith('auto-commit')
+    }
+
     for (const r of s.repos ?? []) {
       map.set(r.repo, {
         id: r.repo,
@@ -127,11 +132,12 @@
 
     for (const f of s.feed ?? []) {
       const existing = map.get(f.shard)
+      const fragPreview = firstLine(f.text, 130)
       if (!existing) {
         map.set(f.shard, {
           id: f.shard,
           name: prettyMemoryName(f.shard),
-          preview: firstLine(f.text, 130),
+          preview: fragPreview,
           count: 1,
           anchored: Boolean(f.anchorTxid || f.settled),
           updatedAt: f.createdAt || 0,
@@ -140,8 +146,15 @@
           latestFrag: f
         })
       } else {
-        if (!existing.preview && f.text) existing.preview = firstLine(f.text, 130)
-        if (!existing.latestFrag || f.seq > existing.latestFrag.seq) existing.latestFrag = f
+        const prevFragPreview = existing.latestFrag ? firstLine(existing.latestFrag.text, 130) : ''
+        const isNewer = !existing.latestFrag || f.seq > existing.latestFrag.seq
+        if (isNewer) {
+          existing.latestFrag = f
+          if (fragPreview && (isInternalCommitMsg(existing.preview) || existing.preview === prevFragPreview)) {
+            existing.preview = fragPreview
+          }
+        }
+        if (fragPreview && isInternalCommitMsg(existing.preview)) existing.preview = fragPreview
         if (f.anchorTxid || f.settled) existing.anchored = true
         if ((f.createdAt || 0) > existing.updatedAt) existing.updatedAt = f.createdAt || 0
       }
@@ -346,7 +359,7 @@
           type="text"
           class="main-in"
           bind:value={askQuery}
-          placeholder="Ask your Memories a question to get a verified Receipt, or paste nektarr1.* / nektarx1.*"
+          placeholder="Ask your Memories, or paste a receipt token…"
           disabled={busy}
         />
         <button type="submit" class="btn-pri" disabled={busy || !askQuery.trim()}>

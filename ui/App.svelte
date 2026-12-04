@@ -360,6 +360,28 @@
     />
 
     <main class="center">
+      <!-- Compact Mobile Top Header (exposes Role Focus Switch + Jump on <= 720px) -->
+      <header class="mob-bar" aria-label="Mobile navigation header">
+        <button type="button" class="mob-brand" onclick={() => selectTab('overview')}>
+          <svg viewBox="0 0 400 400" width="22" height="22" aria-hidden="true">
+            <rect width="400" height="400" fill="#221e1d" rx="88" />
+            <path fill="#f7991b" d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z" />
+            <circle cx="307" cy="78" r="38" fill="#f7991b" />
+            <ellipse cx="163" cy="190" rx="20" ry="21" fill="#221e1d" />
+            <ellipse cx="231" cy="190" rx="20" ry="21" fill="#221e1d" />
+            <path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#221e1d" stroke-width="24" stroke-linecap="round" />
+          </svg>
+          <span>nektar</span>
+        </button>
+        <div class="mob-right">
+          <div class="mob-seg" role="tablist" aria-label="Workspace focus">
+            <button type="button" class:on={roleMode === 'ai'} onclick={() => setRoleMode('ai')}>AI</button>
+            <button type="button" class:on={roleMode === 'operator'} onclick={() => setRoleMode('operator')}>Operator</button>
+          </div>
+          <button type="button" class="mob-jump" onclick={() => (paletteOpen = true)} aria-label="Quick jump">⌘K</button>
+        </div>
+      </header>
+
       {#if killSwitchOn || watchdogPaused}
         <div class="global-alert bad" role="alert">
           <span>
@@ -554,10 +576,70 @@
   }
   .mut { color: var(--mut); }
 
+  .mob-bar {
+    display: none;
+  }
+
   @media (max-width: 960px) and (min-width: 721px) {
     .shell { grid-template-columns: 64px minmax(0, 1fr); }
   }
   @media (max-width: 720px) {
     .shell { grid-template-columns: 1fr; padding-bottom: 64px; }
+    .mob-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      padding: 0.65rem 1rem;
+      background: var(--bg-deep);
+      border-bottom: 1px solid var(--line);
+      position: sticky;
+      top: 0;
+      z-index: 35;
+    }
+    .mob-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      background: none;
+      border: 0;
+      padding: 0;
+      color: var(--ink);
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      cursor: pointer;
+    }
+    .mob-brand svg { border-radius: 6px; border: 1px solid var(--line); }
+    .mob-right { display: flex; align-items: center; gap: 0.5rem; }
+    .mob-seg {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .mob-seg button {
+      background: transparent;
+      border: 0;
+      color: var(--mut);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 0.24rem 0.55rem;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+    .mob-seg button.on { background: var(--surf); color: var(--ink); font-weight: 600; }
+    .mob-jump {
+      background: var(--surf);
+      border: 1px solid var(--line2);
+      border-radius: 7px;
+      color: var(--mut);
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      font-size: 11.5px;
+      padding: 0.28rem 0.5rem;
+      cursor: pointer;
+    }
   }
 </style>

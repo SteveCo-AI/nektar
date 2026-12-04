@@ -588,7 +588,7 @@
       {#if importSub !== 'watch'}
         <div class="save-foot">
           <div class="opts">
-            <input type="text" class="sm-in" bind:value={targetRepo} placeholder="Target memory (auto if blank)" />
+            <input type="text" class="sm-in" bind:value={targetRepo} placeholder="Target memory (optional)" />
             <label class="chk">
               <input type="checkbox" bind:checked={scrubPrivate} />
               <span>Scrub PII &amp; block secrets</span>
@@ -1035,7 +1035,7 @@
     color: var(--ink);
     padding: 0.42rem 0.68rem;
     font-size: var(--text-sm);
-    min-width: 180px;
+    min-width: 224px;
   }
   .main-in:focus, .save-ta:focus, .sm-in:focus, .filter-in:focus {
     outline: none;

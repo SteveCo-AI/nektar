@@ -255,7 +255,7 @@
 
     <!-- Right: Reactive Living Nektar Core (logo.svg drop & orb + real signal paths) -->
     <div class="deck-visual" aria-label="Live node flow visualization">
-      <svg viewBox="0 0 420 260" class="core-svg" role="img" aria-label="Connected AI apps flowing through Nektar Core to Memories and Proofs">
+      <svg viewBox="0 0 460 260" class="core-svg" role="img" aria-label="Connected AI apps flowing through Nektar Core to Memories and Proofs">
         <defs>
           <radialGradient id="honeyAura" cx="50%" cy="50%" r="50%">
             <stop offset="0%" stop-color="#f7991b" stop-opacity="0.28" />
@@ -265,15 +265,15 @@
         </defs>
 
         <!-- Ambient warm honey glow behind logo core -->
-        <circle cx="210" cy="126" r="88" fill="url(#honeyAura)" class="aura" />
-        <circle cx="210" cy="126" r="56" fill="none" stroke="rgba(246,241,231,0.09)" stroke-width="1" />
-        <circle cx="210" cy="126" r="72" fill="none" stroke="rgba(247,153,27,0.18)" stroke-width="1" stroke-dasharray="3 6" class="ring-spin" />
+        <circle cx="230" cy="126" r="88" fill="url(#honeyAura)" class="aura" />
+        <circle cx="230" cy="126" r="56" fill="none" stroke="rgba(246,241,231,0.09)" stroke-width="1" />
+        <circle cx="230" cy="126" r="72" fill="none" stroke="rgba(247,153,27,0.18)" stroke-width="1" stroke-dasharray="3 6" class="ring-spin" />
 
         <!-- Left conduits (AI Apps -> Core) -->
         {#each visualApps as app, i}
           {@const y = visualApps.length === 1 ? 126 : visualApps.length === 2 ? (i === 0 ? 84 : 168) : (58 + i * 68)}
           <path
-            d="M 102 {y} C 138 {y}, 148 126, 174 126"
+            d="M 124 {y} C 158 {y}, 168 126, 194 126"
             fill="none"
             stroke={app.active ? 'rgba(247,153,27,0.45)' : 'rgba(246,241,231,0.14)'}
             stroke-width="1.5"
@@ -281,29 +281,29 @@
             class:lit={pulseFlash && app.active}
           />
           <g class="svg-node" role="button" tabindex="0" onclick={() => onNavigate('apps')} onkeydown={(e) => e.key === 'Enter' && onNavigate('apps')}>
-            <rect x="10" y={y - 16} width="94" height="32" rx="8" fill="#161312" stroke={app.active ? 'rgba(247,153,27,0.42)' : 'rgba(246,241,231,0.14)'} />
-            <circle cx="24" cy={y} r="3.5" fill={app.active ? '#4ade80' : '#a3998d'} />
-            <text x="34" y={y + 4} fill="#f6f1e7" font-size="11.5" font-weight="500">{firstLine(app.label, 11)}</text>
+            <rect x="8" y={y - 16} width="116" height="32" rx="8" fill="#161312" stroke={app.active ? 'rgba(247,153,27,0.42)' : 'rgba(246,241,231,0.14)'} />
+            <circle cx="22" cy={y} r="3.5" fill={app.active ? '#4ade80' : '#a3998d'} />
+            <text x="32" y={y + 4} fill="#f6f1e7" font-size="11.5" font-weight="500">{firstLine(app.label, 14)}</text>
           </g>
         {/each}
 
         <!-- Right conduits (Core -> Memories / BSV Proofs / Market) -->
-        <path d="M 246 126 C 276 126, 286 72, 314 72" fill="none" stroke="rgba(246,241,231,0.22)" stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
-        <path d="M 246 126 C 276 126, 286 126, 314 126" fill="none" stroke={anchoredCount > 0 ? 'rgba(74,222,128,0.45)' : 'rgba(246,241,231,0.16)'} stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
-        <path d="M 246 126 C 276 126, 286 180, 314 180" fill="none" stroke={roleMode === 'operator' ? 'rgba(247,153,27,0.42)' : 'rgba(246,241,231,0.14)'} stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
+        <path d="M 266 126 C 296 126, 306 72, 336 72" fill="none" stroke="rgba(246,241,231,0.22)" stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
+        <path d="M 266 126 C 296 126, 306 126, 336 126" fill="none" stroke={anchoredCount > 0 ? 'rgba(74,222,128,0.45)' : 'rgba(246,241,231,0.16)'} stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
+        <path d="M 266 126 C 296 126, 306 180, 336 180" fill="none" stroke={roleMode === 'operator' ? 'rgba(247,153,27,0.42)' : 'rgba(246,241,231,0.14)'} stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
 
         <!-- Right output nodes -->
         <g class="svg-node" role="button" tabindex="0" onclick={() => onNavigate('memories')} onkeydown={(e) => e.key === 'Enter' && onNavigate('memories')}>
-          <rect x="314" y="56" width="96" height="32" rx="8" fill="#161312" stroke="rgba(246,241,231,0.15)" />
-          <text x="326" y="76" fill="#f6f1e7" font-size="11.5" font-weight="600">Memories</text>
-          <text x="398" y="76" fill="#a3998d" font-size="11" text-anchor="end">{memoryCount}</text>
+          <rect x="336" y="56" width="116" height="32" rx="8" fill="#161312" stroke="rgba(246,241,231,0.15)" />
+          <text x="348" y="76" fill="#f6f1e7" font-size="11.5" font-weight="600">Memories</text>
+          <text x="440" y="76" fill="#a3998d" font-size="11" text-anchor="end">{memoryCount}</text>
         </g>
 
         <g class="svg-node" role="button" tabindex="0" onclick={() => onNavigate('memories')} onkeydown={(e) => e.key === 'Enter' && onNavigate('memories')}>
-          <rect x="314" y="110" width="96" height="32" rx="8" fill="#161312" stroke={anchoredCount > 0 ? 'rgba(74,222,128,0.38)' : 'rgba(246,241,231,0.14)'} />
-          <circle cx="326" cy="126" r="3.5" fill={anchoredCount > 0 ? '#4ade80' : '#7e756b'} />
-          <text x="336" y="130" fill="#f6f1e7" font-size="11.5" font-weight="600">Proofs</text>
-          <text x="398" y="130" fill="#4ade80" font-size="11" text-anchor="end">{anchoredCount}</text>
+          <rect x="336" y="110" width="116" height="32" rx="8" fill="#161312" stroke={anchoredCount > 0 ? 'rgba(74,222,128,0.38)' : 'rgba(246,241,231,0.14)'} />
+          <circle cx="348" cy="126" r="3.5" fill={anchoredCount > 0 ? '#4ade80' : '#7e756b'} />
+          <text x="358" y="130" fill="#f6f1e7" font-size="11.5" font-weight="600">Proofs</text>
+          <text x="440" y="130" fill="#4ade80" font-size="11" text-anchor="end">{anchoredCount}</text>
         </g>
 
         <g
@@ -313,13 +313,13 @@
           onclick={() => (roleMode === 'operator' ? onNavigate('market') : onNavigate('commands'))}
           onkeydown={(e) => e.key === 'Enter' && (roleMode === 'operator' ? onNavigate('market') : onNavigate('commands'))}
         >
-          <rect x="314" y="164" width="96" height="32" rx="8" fill="#161312" stroke={roleMode === 'operator' ? 'rgba(247,153,27,0.38)' : 'rgba(246,241,231,0.14)'} />
-          <text x="326" y="184" fill="#f6f1e7" font-size="11.5" font-weight="600">{roleMode === 'operator' ? 'Market' : 'CLI / MCP'}</text>
-          <text x="398" y="184" fill="#f7991b" font-size="11" text-anchor="end">{roleMode === 'operator' ? dealList.length : '50+'}</text>
+          <rect x="336" y="164" width="116" height="32" rx="8" fill="#161312" stroke={roleMode === 'operator' ? 'rgba(247,153,27,0.38)' : 'rgba(246,241,231,0.14)'} />
+          <text x="348" y="184" fill="#f6f1e7" font-size="11.5" font-weight="600">{roleMode === 'operator' ? 'Market' : 'Commands'}</text>
+          <text x="440" y="184" fill="#f7991b" font-size="11" text-anchor="end">{roleMode === 'operator' ? dealList.length : '50+'}</text>
         </g>
 
         <!-- Sculptural logo.svg Nektar Core Centerpiece -->
-        <g transform="translate(174, 90)">
+        <g transform="translate(194, 90)">
           <rect width="72" height="72" rx="18" fill="#221e1d" stroke="rgba(247,153,27,0.45)" stroke-width="1.4" />
           <svg viewBox="0 0 400 400" x="6" y="6" width="60" height="60">
             <path
@@ -334,7 +334,7 @@
         </g>
 
         <!-- Real-event status caption -->
-        <text x="210" y="236" text-anchor="middle" fill={pulseFlash ? '#f7991b' : '#a3998d'} font-size="12">
+        <text x="230" y="236" text-anchor="middle" fill={pulseFlash ? '#f7991b' : '#a3998d'} font-size="12">
           {lastEventLabel}
         </text>
       </svg>
@@ -348,7 +348,7 @@
         type="text"
         class="main-in"
         bind:value={query}
-        placeholder="Ask your Memories for a grounded answer, or paste nektarr1.* / nektarx1.* to verify…"
+        placeholder="Ask Memories or paste receipt…"
         disabled={busy}
       />
       <button type="submit" class="btn-pri" disabled={busy || !query.trim()}>
@@ -621,7 +621,7 @@
     animation: orbBreath 5.5s var(--ease) infinite;
   }
   .ring-spin {
-    transform-origin: 210px 126px;
+    transform-origin: 230px 126px;
     animation: slowOrbit 36s linear infinite;
   }
   @keyframes orbBreath {

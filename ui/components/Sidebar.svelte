@@ -156,7 +156,8 @@
           <rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8" />
           <path d="M7 10l3 2.5L7 15M12 15h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
-        <span class="lbl">Commands</span>
+        <span class="lbl lbl-desk">Commands</span>
+        <span class="lbl lbl-mob">CLI</span>
       </button>
 
       {#if roleMode === 'operator'}
@@ -165,7 +166,7 @@
             <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8" />
             <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
           </svg>
-          <span class="lbl">System &amp; infra</span>
+          <span class="lbl">System</span>
           {#if connectedHubs > 0}<span class="cnt num">{connectedHubs}</span>{/if}
         </button>
       {/if}
@@ -413,6 +414,10 @@
     color: var(--mut2);
   }
 
+  .lbl-mob {
+    display: none;
+  }
+
   @media (max-width: 960px) and (min-width: 721px) {
     .rail {
       align-items: center;
@@ -449,18 +454,23 @@
       z-index: 40;
       flex-direction: row;
       align-items: center;
-      justify-content: space-around;
-      padding: 0 0.4rem;
+      padding: 0 0.2rem;
       border-right: 0;
       border-top: 1px solid var(--line);
-      background: rgb(22 19 18 / 95%);
+      background: rgb(22 19 18 / 96%);
       backdrop-filter: blur(12px);
-      overflow: hidden;
+      overflow-x: auto;
+      overflow-y: hidden;
+      scrollbar-width: none;
+    }
+    .rail::-webkit-scrollbar {
+      display: none;
     }
     .top {
       flex-direction: row;
       flex: 1;
       gap: 0;
+      min-width: 0;
     }
     .brand-wrap,
     .role-seg,
@@ -473,13 +483,34 @@
     .nav {
       flex-direction: row;
       width: 100%;
-      justify-content: space-around;
+      justify-content: space-between;
+      gap: 0;
     }
     .ni {
+      flex: 1 1 0;
+      min-width: 0;
       flex-direction: column;
+      align-items: center;
+      justify-content: center;
       gap: 2px;
-      padding: 0.35rem 0.5rem;
-      font-size: 11px;
+      padding: 0.3rem 0.15rem;
+      font-size: 10px;
+      white-space: nowrap;
+      border: 0;
+    }
+    .ni .lbl {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 100%;
+    }
+    .ni .lbl-desk {
+      display: none;
+    }
+    .ni .lbl-mob {
+      display: inline;
+    }
+    .ni .badge {
+      display: none;
     }
   }
 </style>

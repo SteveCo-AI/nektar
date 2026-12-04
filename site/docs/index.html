@@ -999,9 +999,11 @@
           GROUPS.forEach((g) => {
             const sec = document.getElementById(g.id);
             const grp = railNav.querySelector('.rail-group[data-group="' + g.id + '"]');
+            const tocLink = docsToc.querySelector('a[href="#' + g.id + '"]');
             const any = sec && sec.querySelector('.cmd-spec:not([hidden])');
             if (sec) sec.hidden = !any;
             if (grp) grp.hidden = !any;
+            if (tocLink) tocLink.hidden = !any;
           });
 
           emptyBox.hidden = totalVisible > 0;

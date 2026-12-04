@@ -765,7 +765,7 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
 </div>
 <p class="sub">Verify any <code>nektarr1.*</code> Memory Receipt or <code>nektarx1.*</code> Box Receipt. Hash links keep your token out of URL paths and Referer headers.</p>
 <div class="bar">
-  <input id="tok" placeholder="Paste nektarr1.<token> or nektarx1.<token>" />
+  <input id="tok" placeholder="Paste nektarr1.* or nektarx1.*" />
   <button id="btn" type="button">Verify</button>
 </div>
 <div id="out" class="card" style="display:none"></div>

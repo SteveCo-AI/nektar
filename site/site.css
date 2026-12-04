@@ -1074,25 +1074,28 @@ pre,
 
 .cmd-flags {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: var(--text-sm);
 }
 
 .cmd-flags td {
-  padding: 6px 10px 6px 0;
+  padding: 7px 12px 7px 0;
   border-top: 1px solid var(--line);
   vertical-align: top;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .cmd-flags td:first-child {
-  white-space: nowrap;
+  width: 39%;
   color: var(--amber);
   font-family: 'JetBrains Mono', ui-monospace, monospace;
-  width: 220px;
 }
 
 .cmd-flags td:last-child {
   color: var(--mut);
+  padding-right: 0;
 }
 
 .cmd-example {
@@ -1312,8 +1315,25 @@ pre,
     display: flex;
     flex-direction: column;
   }
+  .cmd-flags,
+  .cmd-flags tbody {
+    display: block;
+    width: 100%;
+  }
+  .cmd-flags tr {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 0;
+    border-top: 1px solid var(--line);
+  }
+  .cmd-flags td,
   .cmd-flags td:first-child {
-    width: auto;
+    display: block;
+    width: 100%;
+    padding: 0;
+    border-top: 0;
+    white-space: normal;
   }
 }
 

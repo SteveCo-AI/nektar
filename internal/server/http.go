@@ -404,7 +404,7 @@ func (a *App) BroadcastDashboardPayload(kind string, tape *market.MarketTapeEven
 func BuildStatus(ctx context.Context, mem *memory.Service, mkt *market.Engine) map[string]any {
 	shards, _ := mem.ListUserShards() //nolint:contextcheck // memory.Service.ListUserShards has no context parameter
 	addr, _ := mem.Chain().FundAddress()
-	h, _ := mem.Chain().Height(ctx)
+	h, _ := mem.Chain().HeightCached(ctx)
 	deals, _ := mem.DB().ListDeals(50) //nolint:contextcheck // store.DB.ListDeals has no context parameter
 	var engDeals []market.DealState
 	if mkt != nil {

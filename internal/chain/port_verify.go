@@ -48,6 +48,20 @@ func (p *Port) Height(ctx context.Context) (uint32, error) {
 	return p.tracker.CurrentHeight(ctx)
 }
 
+// HeightCached returns the latest PoW-verified chain tip height without blocking status/UI callers
+// on upstream witness refreshes; falls back to Height(ctx) when no tip has been cached yet.
+func (p *Port) HeightCached(ctx context.Context) (uint32, error) {
+	if p.testChain != nil {
+		p.tcMu.Lock()
+		defer p.tcMu.Unlock()
+		return p.testChain.Height(), nil
+	}
+	if p.witnessed != nil {
+		return p.witnessed.CachedHeight(ctx)
+	}
+	return p.Height(ctx)
+}
+
 // ProofChecked returns the witnessed-header-verified MerklePath + height if txid is mined,
 // returning explicit errors on tracker/upstream outages instead of collapsing outages to false.
 func (p *Port) ProofChecked(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool, error) {

@@ -276,6 +276,21 @@ func (c *HeaderAnchorClient) ChainClient() *obchainclient.Client {
 }
 
 func (c *HeaderAnchorClient) CurrentHeight(ctx context.Context) (uint32, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/v1/tip", nil)
+	if err == nil {
+		resp, doErr := c.Client.Do(req)
+		if doErr == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var out SovereignHeaderJSON
+				if dErr := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); dErr == nil && out.Height > 0 {
+					return out.Height, nil
+				}
+			} else if resp.StatusCode != http.StatusNotFound {
+				return 0, fmt.Errorf("header anchor %s/v1/tip: HTTP %d", c.BaseURL, resp.StatusCode)
+			}
+		}
+	}
 	return c.ChainClient().CurrentHeight(ctx)
 }
 

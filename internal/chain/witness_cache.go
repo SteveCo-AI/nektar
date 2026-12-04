@@ -3,6 +3,7 @@ package chain
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -36,10 +37,10 @@ func decodeRawHeader80(height uint32, raw [80]byte) headers.Header {
 	}
 }
 
-// AttachDiskCache binds a sovereign PoW-verified on-disk cache of deep immutable headers
-// (Paper 008 §4 / Paper 011 Step 11). Every loaded 80-byte header is independently PoW-verified
-// via verifyHeaderLocalPoW before entering memory (zero trust in disk contents).
-func (t *WitnessedTracker) AttachDiskCache(path string) int {
+// LoadExtraDiskCache reads and locally PoW-verifies deep headers from an additional
+// (e.g. host-shared ~/.nektar/<net>/headers-pow-cache.bin) cache without changing diskPath.
+// Zero trust is placed in disk contents: every 80-byte header must pass verifyHeaderLocalPoW.
+func (t *WitnessedTracker) LoadExtraDiskCache(path string) int {
 	if t == nil {
 		return 0
 	}
@@ -47,11 +48,15 @@ func (t *WitnessedTracker) AttachDiskCache(path string) int {
 	if clean == "" {
 		return 0
 	}
-	t.diskMu.Lock()
-	t.diskPath = clean
 	raw, err := os.ReadFile(clean)
-	t.diskMu.Unlock()
-	if err != nil || len(raw) < len(diskHeaderCacheMagic) || !bytes.Equal(raw[:len(diskHeaderCacheMagic)], []byte(diskHeaderCacheMagic)) {
+	if err != nil {
+		return 0
+	}
+	return t.loadRawDiskCacheBytes(raw)
+}
+
+func (t *WitnessedTracker) loadRawDiskCacheBytes(raw []byte) int {
+	if len(raw) < len(diskHeaderCacheMagic) || !bytes.Equal(raw[:len(diskHeaderCacheMagic)], []byte(diskHeaderCacheMagic)) {
 		return 0
 	}
 	body := raw[len(diskHeaderCacheMagic):]
@@ -81,9 +86,30 @@ func (t *WitnessedTracker) AttachDiskCache(path string) int {
 	return len(loaded)
 }
 
+// AttachDiskCache binds a sovereign PoW-verified on-disk cache of deep immutable headers
+// (Paper 008 §4 / Paper 011 Step 11). Every loaded 80-byte header is independently PoW-verified
+// via verifyHeaderLocalPoW before entering memory (zero trust in disk contents).
+func (t *WitnessedTracker) AttachDiskCache(path string) int {
+	if t == nil {
+		return 0
+	}
+	clean := strings.TrimSpace(path)
+	if clean == "" {
+		return 0
+	}
+	t.diskMu.Lock()
+	t.diskPath = clean
+	raw, err := os.ReadFile(clean)
+	t.diskMu.Unlock()
+	if err != nil {
+		return 0
+	}
+	return t.loadRawDiskCacheBytes(raw)
+}
+
 // PersistDeepHeaders atomically flushes verified deep headers (height + reorgWindow < cachedTip)
-// to the attached disk cache. Near-tip headers are intentionally never persisted so reorgs are
-// always verified freshly against witnesses.
+// to the attached disk cache, merging any valid existing on-disk deep headers from peer processes
+// sharing the same cache path and using a PID-scoped temp file for atomic replacement.
 func (t *WitnessedTracker) PersistDeepHeaders() error {
 	if t == nil {
 		return nil
@@ -100,35 +126,67 @@ func (t *WitnessedTracker) PersistDeepHeaders() error {
 		return nil
 	}
 	cutoff := tip - t.reorgWindow
-	entries := make([]cachedHeader, 0, len(t.cache))
+	merged := make(map[uint32][80]byte, len(t.cache))
 	for h, e := range t.cache {
 		if h < cutoff {
-			entries = append(entries, e)
+			merged[h] = e.raw
 		}
 	}
 	t.mu.RUnlock()
-	if len(entries) == 0 {
+	if len(merged) == 0 {
 		return nil
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].hdr.Height < entries[j].hdr.Height })
-	if len(entries) > maxDiskHeaderCacheRecs {
-		entries = entries[len(entries)-maxDiskHeaderCacheRecs:]
+	// Union any valid deep headers written by sibling processes sharing the same disk cache.
+	if existing, rErr := os.ReadFile(t.diskPath); rErr == nil &&
+		len(existing) >= len(diskHeaderCacheMagic) &&
+		bytes.Equal(existing[:len(diskHeaderCacheMagic)], []byte(diskHeaderCacheMagic)) {
+		body := existing[len(diskHeaderCacheMagic):]
+		count := min(len(body)/diskHeaderRecordBytes, maxDiskHeaderCacheRecs)
+		for i := range count {
+			off := i * diskHeaderRecordBytes
+			h := binary.BigEndian.Uint32(body[off : off+4])
+			if h >= cutoff {
+				continue
+			}
+			if _, exists := merged[h]; exists {
+				continue
+			}
+			var hdrRaw [80]byte
+			copy(hdrRaw[:], body[off+4:off+diskHeaderRecordBytes])
+			hdr := decodeRawHeader80(h, hdrRaw)
+			if verRaw, _, pErr := verifyHeaderLocalPoW(&hdr, h, t.minDifficulty); pErr == nil {
+				merged[h] = verRaw
+			}
+		}
 	}
-	buf := make([]byte, len(diskHeaderCacheMagic)+len(entries)*diskHeaderRecordBytes)
+	heights := make([]uint32, 0, len(merged))
+	for h := range merged {
+		heights = append(heights, h)
+	}
+	sort.Slice(heights, func(i, j int) bool { return heights[i] < heights[j] })
+	if len(heights) > maxDiskHeaderCacheRecs {
+		heights = heights[len(heights)-maxDiskHeaderCacheRecs:]
+	}
+	buf := make([]byte, len(diskHeaderCacheMagic)+len(heights)*diskHeaderRecordBytes)
 	copy(buf, diskHeaderCacheMagic)
-	for i, e := range entries {
+	for i, h := range heights {
 		off := len(diskHeaderCacheMagic) + i*diskHeaderRecordBytes
-		binary.BigEndian.PutUint32(buf[off:off+4], e.hdr.Height)
-		copy(buf[off+4:off+diskHeaderRecordBytes], e.raw[:])
+		binary.BigEndian.PutUint32(buf[off:off+4], h)
+		raw := merged[h]
+		copy(buf[off+4:off+diskHeaderRecordBytes], raw[:])
 	}
 	if err := os.MkdirAll(filepath.Dir(t.diskPath), 0o700); err != nil {
 		return err
 	}
-	tmpPath := t.diskPath + ".tmp"
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%d", t.diskPath, os.Getpid(), time.Now().UnixNano())
 	if err := os.WriteFile(tmpPath, buf, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, t.diskPath)
+	if err := os.Rename(tmpPath, t.diskPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func (t *WitnessedTracker) persistDeepHeadersIfNeeded(stored []cachedHeader) {

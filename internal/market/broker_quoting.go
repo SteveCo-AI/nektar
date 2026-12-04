@@ -411,8 +411,17 @@ func (b *Broker) evalSellerCandidateFragment(ctx context.Context, cfg sellerCand
 		}
 	}
 	lexScore := lexicalFragmentScore(f.Text, cfg.tokens)
-	if !cfg.useAI && len(cfg.tokens) > 0 && lexScore == 0 && !HasExactUserDomainOverlap(qctx.want.Domains, listing.Domains) {
-		return SellerCandidate{}, false
+	exactOverlap := HasExactUserDomainOverlap(qctx.want.Domains, listing.Domains)
+	if !cfg.useAI && len(cfg.tokens) > 0 && !exactOverlap {
+		// Cluster-only fallback requires stronger lexical relevance (>=2 matching tokens when
+		// the query has >=2 tokens) so unrelated peers sharing a single generic keyword do not hijack wants.
+		minClusterLex := 1
+		if len(cfg.tokens) >= 2 {
+			minClusterLex = 2
+		}
+		if lexScore < minClusterLex {
+			return SellerCandidate{}, false
+		}
 	}
 	return SellerCandidate{Listing: listing, Fragment: f, LexicalScore: lexScore}, true
 }

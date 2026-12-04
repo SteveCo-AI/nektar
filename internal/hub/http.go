@@ -58,10 +58,15 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/checkpoint", n.handleAdminCheckpoint)
 	mux.HandleFunc("GET /admin/stats", n.handleAdminStats)
 
+	if n.sseTopics != nil {
+		mux.Handle("GET /v1/events/topics", n.sseTopics)
+	}
 	if n.headerHandler != nil {
 		mux.Handle("GET /v1/tip", n.headerHandler)
 		mux.Handle("GET /v1/root/{height}", n.headerHandler)
 		mux.Handle("GET /v1/header/{hash}", n.headerHandler)
+		mux.Handle("GET /chaintracks/v2/height", n.headerHandler)
+		mux.Handle("GET /chaintracks/v2/header/height/{height}", n.headerHandler)
 	}
 	return mux
 }
@@ -469,7 +474,11 @@ func (n *Node) handleAdminGC(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "result": res})
+	prunedTopics := 0
+	if r.URL.Query().Get("dry_run") != "1" {
+		prunedTopics = n.PruneIdleDynamicTopics(defaultDynTopicIdleTTL)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "result": res, "prunedDynamicTopics": prunedTopics})
 }
 
 func (n *Node) handleAdminCheckpoint(w http.ResponseWriter, r *http.Request) {
@@ -533,6 +542,11 @@ func (n *Node) ManifestObject(domainOrigin, overlayOrigin string) map[string]any
 	n.mu.RLock()
 	overlays := make(map[string]string, len(n.topics)+len(n.lookups))
 	for name := range n.topics {
+		// Omit ephemeral dynamic dom_*/ont_*/feed_* topics from manifest.json so the manifest
+		// stays O(1) constant size (dynamic topics route on-demand via the 16 fixed a..p lanes).
+		if isDynamicEphemeralMarketTopic(n.net, name) {
+			continue
+		}
 		overlays[name] = overlayOrigin
 	}
 	for name := range n.lookups {
@@ -603,6 +617,12 @@ func (n *Node) handleManifestJSON(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(brc223) > 0 && metanet != nil {
 		metanet["brc223"] = brc223
+	}
+	if n.headerHandler != nil && metanet != nil {
+		metanet["headers"] = bareOrigin
+	}
+	if n.sseTopics != nil && metanet != nil {
+		metanet["events"] = bareOrigin + "/v1/events/topics"
 	}
 	writeJSONWithETag(w, r, doc)
 }

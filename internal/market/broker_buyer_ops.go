@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -228,13 +229,14 @@ func (b *Broker) CollectOffersForWant(ctx context.Context, want bstack.WantAd, c
 	if timeout <= 0 {
 		timeout = b.cfg.CollectTimeout
 	}
-	return b.awaitCollectedOffers(ctx, hosts, wantID, inbox, startTime, timeout)
+	return b.awaitCollectedOffers(ctx, hosts, wantID, want.Domains, inbox, startTime, timeout)
 }
 
 func (b *Broker) awaitCollectedOffers(
 	ctx context.Context,
 	hosts []string,
 	wantID string,
+	wantDomains []string,
 	inbox <-chan bstack.OfferAd,
 	startTime time.Time,
 	timeout time.Duration,
@@ -252,12 +254,16 @@ func (b *Broker) awaitCollectedOffers(
 
 	seenOffers := make(map[string]bstack.OfferAd)
 	var firstOfferMs int64
+	hasExactDomainOffer := false
 	collectOffers := func(o bstack.OfferAd) {
 		if !b.isValidOfferForWant(o, wantID, seenOffers) {
 			return
 		}
 		if firstOfferMs == 0 {
 			firstOfferMs = max(time.Since(startTime).Milliseconds(), 1)
+		}
+		if HasExactUserDomainOverlap(wantDomains, o.Domains) {
+			hasExactDomainOffer = true
 		}
 		seenOffers[o.OfferID] = o
 	}
@@ -278,7 +284,7 @@ collectLoop:
 			break collectLoop
 		case o := <-inbox:
 			collectOffers(o)
-			if len(seenOffers) > 0 && graceTimer == nil && b.shouldStopCollectingImmediately() {
+			if len(seenOffers) > 0 && graceTimer == nil && hasExactDomainOffer && b.shouldStopCollectingImmediately() {
 				break collectLoop
 			}
 			armGrace(b.cfg.GraceTimeout)
@@ -290,6 +296,12 @@ collectLoop:
 				if lookupInterval < maxLookupInterval {
 					lookupInterval = min(lookupInterval+50*time.Millisecond, maxLookupInterval)
 				}
+				lookupTick.Reset(lookupInterval)
+			} else if !hasExactDomainOffer {
+				// Only cluster-expanded offers have arrived so far: wait the full GraceTimeout
+				// and keep polling lookupTick so exact-domain sellers are never cut off early.
+				fallbackGrace := max(b.cfg.GraceTimeout, 500*time.Millisecond)
+				armGrace(fallbackGrace)
 				lookupTick.Reset(lookupInterval)
 			} else {
 				if graceTimer == nil && b.shouldStopCollectingImmediately() {
@@ -475,7 +487,23 @@ func (b *Broker) lookupOffers(ctx context.Context, hosts []string, wantID string
 }
 
 func (b *Broker) decodeVerifiedOfferEvent(ctx context.Context, ev bstack.MarketEvent, myNet, myPub string, nowMs, maxExpMs int64) (bstack.OfferAd, bool) {
-	payload, ok, _ := b.verifyMarketEventBEEF(ctx, ev)
+	payload, ok, transportErr := b.verifyMarketEventBEEF(ctx, ev)
+	if !ok && transportErr && ctx.Err() == nil {
+		b.offerVerifyTransportDrops.Add(1)
+		// Transient header-witness outage (e.g. HTTP 429): retry once after a short backoff
+		// instead of silently dropping a valid seller offer.
+		timer := time.NewTimer(300 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return bstack.OfferAd{}, false
+		case <-timer.C:
+		}
+		payload, ok, transportErr = b.verifyMarketEventBEEF(ctx, ev)
+		if !ok && transportErr {
+			log.Printf("market: offer carrier %s dropped after transient witness transport error (retries exhausted)", ev.TxID)
+		}
+	}
 	if !ok || payload.Kind != bstack.KindOffer {
 		return bstack.OfferAd{}, false
 	}

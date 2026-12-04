@@ -110,9 +110,10 @@ func (b *Broker) LiquidityMetrics() map[string]any {
 		"zeroRate":       zeroRate,
 		"hubSupplyShare": 0.0,
 		"activePeers":    activePeers,
-		"sseWakes":       b.sseWakes.Load(),
-		"pollWakes":      b.pollWakes.Load(),
-		"bboxWakes":      b.bboxWakes.Load(),
+		"sseWakes":                  b.sseWakes.Load(),
+		"pollWakes":                 b.pollWakes.Load(),
+		"bboxWakes":                 b.bboxWakes.Load(),
+		"offerVerifyTransportDrops": b.offerVerifyTransportDrops.Load(),
 	}
 }
 
@@ -252,6 +253,7 @@ func (b *Broker) ReconnectStreams() {
 	}
 	if started && runCtx != nil && runCtx.Err() == nil {
 		b.ensureHostLoops(runCtx)
+		b.syncHostSSEPush(runCtx, elected)
 		b.syncLocalEngineAskers(runCtx, elected)
 		b.WakeLookup()
 	}
@@ -345,7 +347,7 @@ func (b *Broker) lookupHostLoop(ctx context.Context, hubURL string) {
 		// DEV-05 (Paper 006 §5, Paper 009 §4.3): "polling becomes silence until there is something to say."
 		// When connected AND either BRC-223 push delivery (fabricSub) is live OR the node has zero active
 		// listings/wants/pending-bbox deals, block strictly on explicit wakeups with ZERO periodic POST /lookup timer!
-		if ok && (b.hasActiveFabricSub() || (len(queries) == 0 && !hasBbox)) {
+		if ok && (b.hasActivePushForHost(hubURL) || (len(queries) == 0 && !hasBbox)) {
 			select {
 			case <-ctx.Done():
 				return

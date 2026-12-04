@@ -290,7 +290,7 @@ func attachStandaloneHubTracker(hCfg *hub.Config, netName string, getenv func(st
 	}
 	headerSpec := strings.TrimSpace(getenv("NEKTAR_HEADERS_SOURCE"))
 	if headerSpec == "" {
-		headerSpec = chain.DefaultHeaderSources(netName)
+		headerSpec = chain.DefaultHubHeaderSources(netName)
 	}
 	chainSpec := strings.TrimSpace(getenv("NEKTAR_CHAIN_SPEC"))
 	if chainSpec == "" {

@@ -174,10 +174,10 @@ func prepareHubEnvFile(cfg hubUpConfig) (envPath, envText string, profiles []str
 	if cfg.net == "main" {
 		seedPeer = "https://overlay.nektar.run"
 		envText = upsertEnvKV(envText, "NEKTAR_MAINNET_CONFIRM", "I_UNDERSTAND")
-		envText = upsertEnvKV(envText, "NEKTAR_HEADERS_SOURCE", chain.DefaultHeaderSources("main"))
+		envText = upsertEnvKV(envText, "NEKTAR_HEADERS_SOURCE", chain.DefaultHubHeaderSources("main"))
 		envText = upsertEnvKV(envText, "NEKTAR_SETTLE_SPEC", chain.DefaultSettleSpec("main"))
 	} else {
-		envText = upsertEnvKV(envText, "NEKTAR_HEADERS_SOURCE", chain.DefaultHeaderSources("testnet"))
+		envText = upsertEnvKV(envText, "NEKTAR_HEADERS_SOURCE", chain.DefaultHubHeaderSources("testnet"))
 		envText = upsertEnvKV(envText, "NEKTAR_SETTLE_SPEC", chain.DefaultSettleSpec("testnet"))
 	}
 	if cfg.gaspPeers != "" {

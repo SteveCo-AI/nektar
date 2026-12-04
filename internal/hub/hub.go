@@ -155,6 +155,8 @@ type Node struct {
 	guard               *bridgeGuard
 	fabricSrv           *fabric.HubInterestServer
 	lanRelay            *fabric.LanRelayServer
+	sseTopics           *sseTopicHub
+	dynTopicSeen        map[string]time.Time
 	eventBus            *eventbus.Bus
 	handleResolver      http.HandlerFunc
 	nektarMounted       *nektarmod.Mounted
@@ -309,6 +311,8 @@ func NewNode(cfg Config) (*Node, error) {
 		topics:           make(map[string]bmodule.TopicManager),
 		prechecks:        make(map[string]oemodule.Prechecker),
 		lookups:          make(map[string]bmodule.LookupService),
+		sseTopics:        newSSETopicHub(),
+		dynTopicSeen:     make(map[string]time.Time),
 		restoreTopics:    make(map[string][]string),
 		replayers:        make(map[string]bmodule.Replayer),
 		replayCursors:    make(map[string]any),
@@ -1138,9 +1142,18 @@ func (n *Node) notifyLocalAdmissions(admittedTopics []string, atomicBytes []byte
 	if n.fabricSrv != nil {
 		n.fabricSrv.Fanout(admittedTopics, atomicBytes, netip.Addr{})
 	}
-	n.mu.RLock()
+	if n.sseTopics != nil {
+		n.sseTopics.Publish(admittedTopics, atomicBytes)
+	}
+	now := time.Now()
+	n.mu.Lock()
+	for _, t := range admittedTopics {
+		if isDynamicEphemeralMarketTopic(n.net, t) {
+			n.dynTopicSeen[t] = now
+		}
+	}
 	bus := n.eventBus
-	n.mu.RUnlock()
+	n.mu.Unlock()
 	if bus != nil {
 		for _, t := range admittedTopics {
 			bus.Publish("hub:admit", t, nil)
@@ -1218,6 +1231,9 @@ func (n *Node) resolveTopicManager(topic string) (bmodule.TopicManager, bool) {
 	if len(n.topics) < maxDynamicMarketTopics {
 		n.topics[topic] = dyn
 		n.prechecks[topic] = dyn
+		if n.dynTopicSeen != nil {
+			n.dynTopicSeen[topic] = time.Now()
+		}
 		if n.oeEngine != nil {
 			n.oeEngine.RegisterTopicManager(topic, oemodule.TopicManager(dyn))
 		}

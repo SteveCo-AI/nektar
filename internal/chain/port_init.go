@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -71,7 +72,16 @@ func (p *Port) initLiveNetwork(cfg Config) error {
 			return fmt.Errorf("chain: witnessed header tracker: %w", err)
 		}
 		if strings.TrimSpace(cfg.DataDir) != "" && (netName == "main" || netName == "testnet") {
-			wt.AttachDiskCache(filepath.Join(cfg.DataDir, "headers-pow-cache.bin"))
+			localCache := filepath.Join(cfg.DataDir, "headers-pow-cache.bin")
+			wt.AttachDiskCache(localCache)
+			if os.Getenv("NEKTAR_SHARED_HEADER_CACHE") != "0" {
+				if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
+					sharedCache := filepath.Join(home, ".nektar", netName, "headers-pow-cache.bin")
+					if filepath.Clean(sharedCache) != filepath.Clean(localCache) {
+						wt.LoadExtraDiskCache(sharedCache)
+					}
+				}
+			}
 		}
 		p.witnessed = wt
 		p.tracker = wt

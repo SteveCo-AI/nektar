@@ -60,6 +60,10 @@ type Broker struct {
 	watchdog             *autonomy.Watchdog
 	subSup               *SubscriptionSupervisor
 	fabricSub            *fabric.Subscriber
+	ssePushCancels       map[string]context.CancelFunc
+	ssePushTopics        map[string]string
+	ssePushLive          map[string]bool
+	ssePushUnsupported   map[string]bool
 	engineAskCancels     map[string]context.CancelFunc
 	planeHosts           map[string]bool
 	wantDomains          map[string]int
@@ -101,9 +105,10 @@ type Broker struct {
 	sseConnCh    chan struct{}
 	lookupWakeCh chan struct{}
 	bboxWakeCh   chan struct{}
-	sseWakes     atomic.Int64
-	pollWakes    atomic.Int64
-	bboxWakes    atomic.Int64
+	sseWakes                  atomic.Int64
+	pollWakes                 atomic.Int64
+	bboxWakes                 atomic.Int64
+	offerVerifyTransportDrops atomic.Int64
 }
 
 // NewBroker constructs a live Broker attached to mem, engine, and disc, syncing persisted operator policies.
@@ -441,12 +446,14 @@ func (b *Broker) Start(ctx context.Context) {
 		b.syncLocalEngineAskers(runCtx, elected)
 		b.wg.Go(func() {
 			b.startFabricSubscriber(runCtx, elected)
+			b.syncHostSSEPush(runCtx, b.electedPlaneTopics())
 		})
 	} else {
 		// Never block Broker.Start on HTTP /manifest.json or DiscoverFabricAddrs network timeouts.
 		b.wg.Go(func() {
 			elected := b.electedPlaneTopics()
 			b.startFabricSubscriber(runCtx, elected)
+			b.syncHostSSEPush(runCtx, b.electedPlaneTopics())
 		})
 	}
 	for range bboxWorkerPoolSize {
@@ -656,6 +663,7 @@ func (b *Broker) Stop() {
 		delete(b.engineAskCancels, h)
 	}
 	b.mu.Unlock()
+	b.stopAllSSEPushStreams()
 	if fSub != nil {
 		_ = fSub.Close()
 	}

@@ -69,12 +69,31 @@ func DefaultSettleDepth(network string) int {
 	}
 }
 
+// DefaultTestnetHeaderAnchor is Nektar's live public Testnet Hub Sovereign Header Store
+// serving PoW-verifiable 80-byte headers over /v1/tip and /v1/root/{height} (~80ms, zero rate limit).
+const DefaultTestnetHeaderAnchor = "https://testnet.nektar.run"
+
 // DefaultHeaderSources returns the default comma-separated PoW header witnesses for network.
-// Mainnet pairs 3 distinct-origin public PoW header services (WhatsOnChain + BSV Association
-// US Arcade Chaintracks v2 + BSV Association EU Arcade Chaintracks v2) for automatic 2-of-3
-// quorum with early slow-straggler cancellation and zero Babbage dependency; testnet pairs
-// 2 distinct-origin witnesses (WhatsOnChain + Arcade Testnet).
+// Mainnet pairs 3 distinct-origin public PoW header services (BSV Association EU + US Arcade
+// Chaintracks v2 + WhatsOnChain) for automatic 2-of-3 quorum with early slow-straggler
+// cancellation; testnet pairs 3 distinct-origin witnesses (Arcade Testnet + Nektar Testnet
+// Hub Sovereign Header Store + WhatsOnChain tie-breaker) so multi-agent hosts never hit WoC 429s.
 func DefaultHeaderSources(network string) string {
+	switch strings.ToLower(strings.TrimSpace(network)) {
+	case "main", "mainnet":
+		return "arcade:" + DefaultBroadcasterMainnetEU + ",arcade:" + DefaultBroadcasterMainnet + ",woc:main"
+	case "testnet", "test":
+		return "arcade:" + DefaultBroadcasterTestnet + ",anchor:" + DefaultTestnetHeaderAnchor + ",woc:test"
+	case "regtest":
+		return "native:http://127.0.0.1:8080"
+	default:
+		return ""
+	}
+}
+
+// DefaultHubHeaderSources returns upstream-only PoW header witnesses for standalone Nektar Hubs
+// so a Hub hosting its own HeaderStoreHandler never queries itself as an anchor witness.
+func DefaultHubHeaderSources(network string) string {
 	switch strings.ToLower(strings.TrimSpace(network)) {
 	case "main", "mainnet":
 		return "arcade:" + DefaultBroadcasterMainnetEU + ",arcade:" + DefaultBroadcasterMainnet + ",woc:main"

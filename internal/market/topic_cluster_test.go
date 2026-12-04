@@ -106,8 +106,27 @@ func TestTopicClusterExactMatchBonusAndPolicySafety(t *testing.T) {
 	if len(ranked) != 2 || ranked[0].Offer.OfferID != "o-exact" {
 		t.Fatalf("expected exact-domain offer ranked first, got %+v", ranked)
 	}
-	if ranked[0].ScoreBP-ranked[1].ScoreBP != 250 {
-		t.Fatalf("expected +250 bp exact-topic tiebreak bonus, got diff=%d", ranked[0].ScoreBP-ranked[1].ScoreBP)
+	if ranked[0].ScoreBP-ranked[1].ScoreBP != 4500 {
+		t.Fatalf("expected +4500 bp exact-topic priority bonus, got diff=%d", ranked[0].ScoreBP-ranked[1].ScoreBP)
+	}
+	// Exact user-domain offer at 45 sats must still beat a cheaper cluster-only underbidder at 34 sats.
+	exactHigher := bstack.OfferAd{
+		OfferID:   "o-exact-run",
+		WantID:    "w1",
+		Pub:       "seller-run",
+		Domains:   []string{"calisthenics", "cluster:sports-fitness"},
+		PriceSats: 45,
+	}
+	clusterCheaper := bstack.OfferAd{
+		OfferID:   "o-cluster-swim",
+		WantID:    "w1",
+		Pub:       "seller-swim",
+		Domains:   []string{"sports", "cluster:sports-fitness"},
+		PriceSats: 34,
+	}
+	rankedAntiHijack := RankOffersWithRepAndBonds(want, []bstack.OfferAd{clusterCheaper, exactHigher}, nil, nil, nil)
+	if len(rankedAntiHijack) != 2 || rankedAntiHijack[0].Offer.OfferID != "o-exact-run" {
+		t.Fatalf("expected exact-domain offer to beat cheaper cluster-only underbidder, got %+v", rankedAntiHijack)
 	}
 
 	// Policy AllowedDomains cannot be bypassed by cluster expansion.

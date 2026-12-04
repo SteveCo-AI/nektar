@@ -37,6 +37,7 @@ const (
 	defaultNearTipTTL    = 30 * time.Second
 	defaultDeepHeaderTTL = 24 * time.Hour
 	defaultTipCacheTTL   = 30 * time.Second
+	defaultTipStaleMax   = 5 * time.Minute
 	defaultMaxTipSkew    = 6
 	maxHeaderCacheSize   = 20_000
 )
@@ -472,6 +473,31 @@ func (t *WitnessedTracker) CurrentHeight(ctx context.Context) (uint32, error) {
 	}
 }
 
+// CachedHeight returns the most recently PoW-verified chain tip height immediately (<1ms)
+// while triggering an asynchronous singleflight refresh if the tip cache TTL has expired.
+// If no tip has ever been cached yet, it performs a bounded synchronous fetch.
+func (t *WitnessedTracker) CachedHeight(ctx context.Context) (uint32, error) {
+	if t.isNativeOnly() {
+		return t.CurrentHeight(ctx)
+	}
+	t.mu.RLock()
+	tip := t.cachedTip
+	age := time.Since(t.cachedTipAt)
+	ttl := t.tipCacheTTL
+	t.mu.RUnlock()
+	if tip > 0 {
+		if age >= ttl {
+			t.tipSF.DoChan("tip", func() (any, error) {
+				sfCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				return t.fetchCurrentHeightUncached(sfCtx)
+			})
+		}
+		return tip, nil
+	}
+	return t.CurrentHeight(ctx)
+}
+
 func (t *WitnessedTracker) fetchCurrentHeightUncached(ctx context.Context) (uint32, error) {
 	t.mu.RLock()
 	if t.cachedTip > 0 && time.Since(t.cachedTipAt) < t.tipCacheTTL {
@@ -480,10 +506,16 @@ func (t *WitnessedTracker) fetchCurrentHeightUncached(ctx context.Context) (uint
 		return tip, nil
 	}
 	prevTip := t.cachedTip
+	prevTipAt := t.cachedTipAt
 	t.mu.RUnlock()
 
 	tip, err := t.collectQuorumTipHeight(ctx)
 	if err != nil {
+		// Stale-while-revalidate on transient quorum outages (e.g. upstream HTTP 429):
+		// NEVER mask ErrHeaderDisagreement, and never serve a tip older than defaultTipStaleMax.
+		if prevTip > 0 && time.Since(prevTipAt) < defaultTipStaleMax && errors.Is(err, ErrHeaderQuorumUnavailable) {
+			return prevTip, nil
+		}
 		return 0, err
 	}
 

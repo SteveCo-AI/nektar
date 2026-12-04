@@ -211,7 +211,9 @@ func scoreCandidateOffer(c offerCand, sc offerScoreContext) int64 {
 		score += 250
 	}
 	if HasExactUserDomainOverlap(sc.want.Domains, o.Domains) {
-		score += 250
+		// Exact user-domain matches strictly outrank cluster-only fallback offers
+		// so off-domain auto-discounts cannot hijack explicit domain requests.
+		score += 4500
 	}
 	if sc.pol != nil && sc.pol.IsPreferredSeller(o.Pub) {
 		score += 1000

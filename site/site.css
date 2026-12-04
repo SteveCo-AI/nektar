@@ -187,18 +187,23 @@ pre,
   color: var(--ink2);
 }
 
-/* Screen 1: Sculptural Hero (bleeds seamlessly to y = 0) */
-.hero-bleed {
-  position: relative;
-  margin-top: -64px;
-  padding: 112px 24px 56px;
+/* Serene Single-Screen Home Stage (bamk.fi restraint, zero scroll bloat) */
+.home-body {
   background:
-    radial-gradient(60% 42% at 50% 0%, rgba(247, 153, 27, 0.14) 0%, rgba(22, 19, 18, 0) 70%),
+    radial-gradient(58% 42% at 50% 0%, rgba(247, 153, 27, 0.14) 0%, rgba(22, 19, 18, 0) 68%),
     var(--bg);
 }
 
+.home-stage {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 28px 24px 44px;
+}
+
 .hero-wrap {
-  max-width: 920px;
+  max-width: 780px;
+  width: 100%;
   margin: 0 auto;
   text-align: center;
   display: flex;
@@ -207,14 +212,14 @@ pre,
 }
 
 .hero-emblem {
-  width: 72px;
-  height: 72px;
-  border-radius: 20px;
-  padding: 5px;
+  width: 68px;
+  height: 68px;
+  border-radius: 19px;
+  padding: 4px;
   background: var(--surf);
   border: 1px solid var(--line2);
-  margin-bottom: 24px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42);
+  margin-bottom: 22px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.4);
 }
 
 .hero-emblem svg {
@@ -242,7 +247,7 @@ pre,
 .hero-h1 {
   margin: 0;
   max-width: 14ch;
-  font-size: clamp(2.85rem, 6.8vw, 5.25rem);
+  font-size: clamp(2.6rem, 6.2vw, 4.75rem);
   font-weight: 700;
   letter-spacing: -0.045em;
   line-height: 0.96;
@@ -254,60 +259,59 @@ pre,
 }
 
 .hero-sub {
-  margin: 20px 0 0;
-  max-width: 52ch;
-  font-size: 16.5px;
-  line-height: 1.55;
+  margin: 16px 0 0;
+  max-width: 48ch;
+  font-size: 16px;
+  line-height: 1.52;
   color: var(--mut);
 }
 
-/* 2 First-Principles Role Cards (bamk.fi restraint, zero decorative badges) */
+/* 2 Clean Role Cards */
 .role-grid {
-  margin-top: 34px;
-  width: min(820px, 100%);
+  margin-top: 30px;
+  width: 100%;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
+  gap: 14px;
 }
 
 .role-card {
-  position: relative;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   text-align: left;
-  gap: 10px;
-  padding: 24px 24px 22px;
+  gap: 8px;
+  padding: 20px 22px;
   background: var(--surf);
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   color: var(--ink);
   font-family: inherit;
   cursor: pointer;
-  transition: border-color 180ms var(--ease), background-color 180ms var(--ease), transform 180ms var(--ease);
+  transition: border-color 160ms var(--ease), background-color 160ms var(--ease), transform 160ms var(--ease);
 }
 
 .role-card:hover {
   border-color: var(--line2);
   background: var(--surf2);
-  transform: translateY(-2px);
+  transform: translateY(-1px);
 }
 
 .role-card.active {
   border-color: var(--amber);
-  background: linear-gradient(180deg, rgba(247, 153, 27, 0.08) 0%, var(--surf) 100%);
+  background: linear-gradient(180deg, rgba(247, 153, 27, 0.09) 0%, var(--surf) 100%);
 }
 
 .role-icon {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
   background: var(--bg);
   border: 1px solid var(--line);
   display: grid;
   place-items: center;
   color: var(--mut);
-  transition: color 160ms var(--ease), border-color 160ms var(--ease);
+  transition: color 150ms var(--ease), border-color 150ms var(--ease);
 }
 
 .role-card.active .role-icon {
@@ -316,50 +320,52 @@ pre,
 }
 
 .role-card h2 {
-  margin: 4px 0 0;
-  font-size: 19px;
+  margin: 2px 0 0;
+  font-size: 17px;
   font-weight: 700;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.02em;
   color: var(--ink);
 }
 
 .role-card p {
   margin: 0;
-  font-size: var(--text-body);
-  line-height: 1.52;
-  color: var(--mut);
-}
-
-.role-cue {
-  margin-top: auto;
-  padding-top: 6px;
   font-size: var(--text-sm);
-  font-weight: 600;
+  line-height: 1.5;
   color: var(--mut);
-  transition: color 160ms var(--ease);
 }
 
-.role-card.active .role-cue,
-.role-card:hover .role-cue {
-  color: var(--amber);
+/* Single Clean Install Bar */
+.install-bar {
+  margin-top: 16px;
+  width: 100%;
+  background: var(--surf);
+  border: 1px solid var(--line2);
+  border-radius: var(--radius-lg);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
 }
 
-.infra-footnote {
-  margin: 22px 0 0;
+.home-links {
+  margin-top: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  flex-wrap: wrap;
   font-size: var(--text-sm);
   color: var(--mut2);
 }
 
-.infra-footnote a {
+.home-links a {
   color: var(--ink2);
-  border-bottom: 1px solid var(--line2);
-  padding-bottom: 1px;
-  transition: color 140ms var(--ease), border-color 140ms var(--ease);
+  transition: color 140ms var(--ease);
 }
 
-.infra-footnote a:hover {
+.home-links a:hover {
   color: var(--amber);
-  border-bottom-color: var(--amber);
 }
 
 /* Screen 2: Active Role Workbench */
@@ -401,6 +407,10 @@ pre,
   border-radius: 8px;
   padding: 2px;
   gap: 2px;
+}
+
+.seg[hidden] {
+  display: none !important;
 }
 
 .seg button {

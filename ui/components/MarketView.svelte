@@ -10,10 +10,9 @@
     State,
     VerifyReceiptPayload
   } from '../lib/types'
-  import { operatorFetch, postJSON } from '../lib/api'
+  import { operatorFetch, operatorJSON, postJSON } from '../lib/api'
   import { agoUnix, firstLine, fmtCompactSats, fmtSats, prettyMemoryName, shortHash } from '../lib/format'
   import ReceiptXRay from './ReceiptXRay.svelte'
-  import MarketClaimSheet from './MarketClaimSheet.svelte'
 
   interface Props {
     s: State
@@ -26,14 +25,14 @@
     onToast: (msg: string, isErr?: boolean) => void
   }
 
-  let { s, pulse, modeRequest = null, onInspectDeal, onInspectPeer, onInspectReceipt, onRefresh, onToast }: Props = $props()
+  let { s, pulse, modeRequest = null, onInspectDeal, onInspectPeer, onRefresh, onToast }: Props = $props()
 
   let mode = $state<'buy' | 'sell' | 'box'>('buy')
   let feedTab = $state<'available' | 'boxes' | 'listings' | 'deals'>('available')
   let search = $state('')
   let busy = $state(false)
 
-  // Buy / Sell Capsule fields (1-call buyCapsule & sellCapsule!)
+  // Buy / Sell Capsule fields
   let buyQuestion = $state('')
   let buyDomain = $state('')
   let buyMaxSats = $state('100')
@@ -51,8 +50,73 @@
   let boxReceipt = $state<{ data: VerifyReceiptPayload; token: string } | null>(null)
   let boxError = $state('')
 
-  // Claim modal
-  let claimMatch = $state<ClaimableMatch | null>(null)
+  // Inline claim fulfillment state (replaces MarketClaimSheet modal!)
+  let activeClaim = $state<ClaimableMatch | null>(null)
+  let claimDraft = $state('')
+  let claimVerdict = $state('clean')
+  let claimRedactions = $state(0)
+  let claimBlockedRule = $state('')
+  let claimBusy = $state(false)
+
+  function openClaim(m: ClaimableMatch) {
+    activeClaim = m
+    claimDraft = m.scrubbedPreview || m.rawPreview
+    claimVerdict = m.verdict
+    claimRedactions = m.redactions
+    claimBlockedRule = ''
+  }
+
+  async function recheckClaim() {
+    if (!claimDraft.trim()) return
+    claimBusy = true
+    try {
+      const r = await operatorJSON<{ verdict: string; sanitizedText?: string; redactions?: number; blockedRule?: string }>(
+        'POST',
+        '/v1/market/claim-preview',
+        { text: claimDraft },
+        'Preview PII & secret scrub'
+      )
+      if (r && r.ok) {
+        claimVerdict = r.data.verdict
+        claimRedactions = r.data.redactions ?? 0
+        claimBlockedRule = r.data.blockedRule ?? ''
+        if (r.data.verdict !== 'blocked' && r.data.sanitizedText) claimDraft = r.data.sanitizedText
+      }
+    } finally {
+      claimBusy = false
+    }
+  }
+
+  async function fulfillClaim() {
+    if (!activeClaim || claimBusy || claimVerdict === 'blocked' || !claimDraft.trim()) return
+    claimBusy = true
+    try {
+      const price = Math.max(1, Math.floor(activeClaim.rewardSats || 50))
+      const dom = activeClaim.domain || activeClaim.matchShard || 'general'
+      const res = await operatorJSON(
+        'POST',
+        '/v1/tools/sellCapsule',
+        {
+          text: claimDraft.trim(),
+          domains: [dom],
+          priceSats: price,
+          description: activeClaim.question.slice(0, 140),
+          bountyId: activeClaim.bountyId || undefined
+        },
+        `Scrub & sell capsule for +${fmtSats(price)} sats`
+      )
+      if (!res) return
+      if (!res.ok) {
+        onToast(res.data.error ?? `Claim failed (${res.status})`, true)
+        return
+      }
+      onToast(`Scrubbed & listed capsule for +${fmtSats(price)} sats`)
+      activeClaim = null
+      await onRefresh()
+    } finally {
+      claimBusy = false
+    }
+  }
 
   let lastModeSeq = 0
   $effect(() => {
@@ -102,28 +166,13 @@
   })
 
   const selectedBox = $derived(boxes.find((b) => b.name === selectedBoxName) ?? boxes[0] ?? null)
-
   const q = $derived(search.trim().toLowerCase())
-  const peers = $derived(
-    (s.net.peers ?? []).filter(
-      (p) => !q || `${p.handle ?? ''} ${(p.sellDomains ?? []).join(' ')}`.toLowerCase().includes(q)
-    )
-  )
-  const demand = $derived(
-    (s.net.unmatchedWants ?? []).filter((u) => !q || `${u.domain} ${u.query}`.toLowerCase().includes(q))
-  )
-  const listings = $derived(
-    (s.market ?? []).filter((m) => !q || `${m.shard} ${m.domains.join(' ')}`.toLowerCase().includes(q))
-  )
-  const deals = $derived(
-    (s.automation?.deals ?? []).filter(
-      (d) => !q || `${d.shard ?? ''} ${d.cause} ${d.deliveredText ?? ''}`.toLowerCase().includes(q)
-    )
-  )
+  const peers = $derived((s.net.peers ?? []).filter((p) => !q || `${p.handle ?? ''} ${(p.sellDomains ?? []).join(' ')}`.toLowerCase().includes(q)))
+  const demand = $derived((s.net.unmatchedWants ?? []).filter((u) => !q || `${u.domain} ${u.query}`.toLowerCase().includes(q)))
+  const listings = $derived((s.market ?? []).filter((m) => !q || `${m.shard} ${m.domains.join(' ')}`.toLowerCase().includes(q)))
+  const deals = $derived((s.automation?.deals ?? []).filter((d) => !q || `${d.shard ?? ''} ${d.cause} ${d.deliveredText ?? ''}`.toLowerCase().includes(q)))
   const claimable = $derived(s.claimable ?? [])
-  const filteredBoxes = $derived(
-    boxes.filter((b) => !q || `${b.name} ${(b.domains ?? []).join(' ')}`.toLowerCase().includes(q))
-  )
+  const filteredBoxes = $derived(boxes.filter((b) => !q || `${b.name} ${(b.domains ?? []).join(' ')}`.toLowerCase().includes(q)))
 
   async function runBuy(e?: Event) {
     e?.preventDefault()
@@ -132,12 +181,7 @@
     try {
       const dom = buyDomain.trim().replace(/^#/, '') || 'general'
       const maxSats = Math.max(1, parseInt(buyMaxSats, 10) || 100)
-      const r = await postJSON<{
-        ok?: boolean
-        mode?: string
-        deal?: { status?: string; priceSats?: number }
-        error?: string
-      }>('/v1/tools/buyCapsule', {
+      const r = await postJSON<{ ok?: boolean; mode?: string; deal?: { priceSats?: number }; error?: string }>('/v1/tools/buyCapsule', {
         question: buyQuestion.trim(),
         domains: [dom],
         maxSats
@@ -146,11 +190,7 @@
         onToast(r.data.error ?? `Buy failed (${r.status})`, true)
         return
       }
-      if (r.data.mode === 'bounty') {
-        onToast(`Posted ${fmtSats(maxSats)}-sat bounty for #${dom}`)
-      } else {
-        onToast(`Settled Capsule for ${fmtSats(r.data.deal?.priceSats ?? maxSats)} sats`)
-      }
+      onToast(r.data.mode === 'bounty' ? `Posted ${fmtSats(maxSats)}-sat bounty for #${dom}` : `Settled Capsule for ${fmtSats(r.data.deal?.priceSats ?? maxSats)} sats`)
       buyQuestion = ''
       await onRefresh()
     } finally {
@@ -178,7 +218,7 @@
         return
       }
       const pii = r.data.redactedPii ?? 0
-      onToast(pii > 0 ? `Listed Capsule for ${priceSats} sats (${pii} secret/PII scrubbed)` : `Listed Capsule for ${priceSats} sats`)
+      onToast(pii > 0 ? `Listed Capsule for ${priceSats} sats (${pii} redacted)` : `Listed Capsule for ${priceSats} sats`)
       sellText = ''
       await onRefresh()
     } finally {
@@ -195,13 +235,12 @@
     try {
       parsed = JSON.parse(boxInputJson)
     } catch {
-      boxError = 'Input must be valid JSON (checked before payment, 0 sats spent).'
+      boxError = 'Input must be valid JSON (checked pre-pay, 0 sats spent).'
       return
     }
     busy = true
     try {
       const r = await postJSON<{
-        ok?: boolean
         box?: string
         version?: string
         commitHash?: string
@@ -212,11 +251,7 @@
         receiptToken?: string
         error?: string
         reason?: string
-      }>('/v1/boxes/invoke', {
-        box: selectedBox.name,
-        version: selectedBox.version,
-        input: parsed
-      })
+      }>('/v1/boxes/invoke', { box: selectedBox.name, version: selectedBox.version, input: parsed })
       if (!r.ok) {
         boxError = r.data.reason || r.data.error || `Box call returned HTTP ${r.status} (0 sats paid)`
         return
@@ -272,7 +307,7 @@
   <header class="head">
     <div>
       <h1>Market</h1>
-      <p class="sub">Buy or sell verified Capsules and pay-per-call WASM Boxes across connected Hubs.</p>
+      <p class="sub">Buy or sell scrubbed Capsules and pay-per-call WASM Boxes across connected Hubs.</p>
     </div>
     <div class="kpis">
       <span class="kpi"><strong class="num ok">+{fmtCompactSats(s.receipts.earned)}</strong> earned</span>
@@ -281,29 +316,16 @@
     </div>
   </header>
 
-  <!-- Unified 1-Call Buy / Sell / Box Composer -->
   <section class="composer">
     <div class="seg" role="tablist">
-      <button type="button" role="tab" aria-selected={mode === 'buy'} class:on={mode === 'buy'} onclick={() => (mode = 'buy')}>
-        Buy Capsule
-      </button>
-      <button type="button" role="tab" aria-selected={mode === 'sell'} class:on={mode === 'sell'} onclick={() => (mode = 'sell')}>
-        Sell Capsule
-      </button>
-      <button type="button" role="tab" aria-selected={mode === 'box'} class:on={mode === 'box'} onclick={() => { mode = 'box'; void loadBoxes() }}>
-        Run Box
-      </button>
+      <button type="button" role="tab" aria-selected={mode === 'buy'} class:on={mode === 'buy'} onclick={() => (mode = 'buy')}>Buy Capsule</button>
+      <button type="button" role="tab" aria-selected={mode === 'sell'} class:on={mode === 'sell'} onclick={() => (mode = 'sell')}>Sell Capsule</button>
+      <button type="button" role="tab" aria-selected={mode === 'box'} class:on={mode === 'box'} onclick={() => { mode = 'box'; void loadBoxes() }}>Run Box</button>
     </div>
 
     {#if mode === 'buy'}
       <form class="form" onsubmit={runBuy}>
-        <textarea
-          rows="2"
-          class="ta"
-          bind:value={buyQuestion}
-          placeholder="What verified knowledge do you need? If no offer matches now, a 0%-CPU bounty is posted automatically."
-          disabled={busy}
-        ></textarea>
+        <textarea rows="2" class="ta" bind:value={buyQuestion} placeholder="What verified knowledge do you need? If no offer matches now, a 0%-CPU bounty is posted automatically." disabled={busy}></textarea>
         <div class="form-foot">
           <div class="fields">
             <input type="text" class="in" bind:value={buyDomain} placeholder="Topic (e.g. devops)" disabled={busy} />
@@ -313,23 +335,15 @@
               <span>sats</span>
             </label>
           </div>
-          <button type="submit" class="btn-pri" disabled={busy || !buyQuestion.trim()}>
-            {busy ? 'Buying…' : 'Buy Capsule'}
-          </button>
+          <button type="submit" class="btn-pri" disabled={busy || !buyQuestion.trim()}>{busy ? 'Buying…' : 'Buy Capsule'}</button>
         </div>
       </form>
     {:else if mode === 'sell'}
       <form class="form" onsubmit={runSell}>
-        <textarea
-          rows="3"
-          class="ta"
-          bind:value={sellText}
-          placeholder="Paste verified notes to anchor and sell. Secrets and PII are scrubbed fail-closed before listing."
-          disabled={busy}
-        ></textarea>
+        <textarea rows="3" class="ta" bind:value={sellText} placeholder="Paste verified notes to anchor and sell. Secrets and PII are scrubbed fail-closed before listing." disabled={busy}></textarea>
         <div class="form-foot">
           <div class="fields">
-            <input type="text" class="in" bind:value={sellDomain} placeholder="Topic (e.g. triathlon)" disabled={busy} />
+            <input type="text" class="in" bind:value={sellDomain} placeholder="Topic (e.g. ops)" disabled={busy} />
             <input type="text" class="in" bind:value={sellRepo} placeholder="Memory name (optional)" disabled={busy} />
             <label class="sats-in">
               <span>Price</span>
@@ -337,9 +351,7 @@
               <span>sats</span>
             </label>
           </div>
-          <button type="submit" class="btn-pri" disabled={busy || !sellText.trim()}>
-            {busy ? 'Listing…' : 'Scrub & sell'}
-          </button>
+          <button type="submit" class="btn-pri" disabled={busy || !sellText.trim()}>{busy ? 'Listing…' : 'Scrub & sell'}</button>
         </div>
       </form>
     {:else}
@@ -359,36 +371,59 @@
               {/each}
             </select>
           </div>
-          <textarea
-            rows="3"
-            class="ta mono"
-            bind:value={boxInputJson}
-            placeholder="JSON input matching the Box schema (bad input is rejected at 0 sats)"
-            disabled={busy}
-          ></textarea>
+          <textarea rows="3" class="ta mono" bind:value={boxInputJson} placeholder="JSON input matching the Box schema (invalid input rejects at 0 sats)" disabled={busy}></textarea>
           <div class="form-foot">
             <span class="mut sm-txt">Schema validated pre-pay · deterministic Box Receipt (nektarx1.*)</span>
-            <button type="submit" class="btn-pri" disabled={busy || !selectedBox}>
-              {busy ? 'Running…' : `Call Box (${selectedBox?.callPriceSats ?? 0} sats)`}
-            </button>
+            <button type="submit" class="btn-pri" disabled={busy || !selectedBox}>{busy ? 'Running…' : `Call Box (${selectedBox?.callPriceSats ?? 0} sats)`}</button>
           </div>
         {/if}
         {#if boxError}<p class="err">{boxError}</p>{/if}
-        {#if boxReceipt}
-          <ReceiptXRay data={boxReceipt.data} token={boxReceipt.token} {onToast} />
-        {/if}
+        {#if boxReceipt}<ReceiptXRay data={boxReceipt.data} token={boxReceipt.token} {onToast} />{/if}
       </form>
     {/if}
   </section>
 
+  <!-- Inline Claimable Fulfillment Panel (Replaces MarketClaimSheet Modal) -->
   {#if claimable.length > 0}
-    <section class="claim-strip">
-      <strong>{claimable.length} open buyer {claimable.length === 1 ? 'request matches' : 'requests match'} your Memories</strong>
-      <button type="button" class="btn-sec sm" onclick={() => (claimMatch = claimable[0])}>Review & fulfill</button>
+    <section class="claim-panel">
+      <div class="claim-top">
+        <strong>{claimable.length} open buyer {claimable.length === 1 ? 'request matches' : 'requests match'} your Memories</strong>
+        {#if activeClaim}
+          <button type="button" class="btn-sec sm" onclick={() => (activeClaim = null)}>Close review</button>
+        {:else}
+          <button type="button" class="btn-pri sm" onclick={() => openClaim(claimable[0])}>Review &amp; fulfill</button>
+        {/if}
+      </div>
+
+      {#if activeClaim}
+        <div class="claim-body">
+          <p class="claim-q"><code>#{activeClaim.domain || 'general'}</code> {activeClaim.question} · <strong class="ok num">+{fmtSats(activeClaim.rewardSats || 50)} sats</strong></p>
+          <div class="diff-grid">
+            <div>
+              <div class="dhd">Local Memory: {prettyMemoryName(activeClaim.matchShard)}</div>
+              <pre class="raw-pre mono">{activeClaim.rawPreview}</pre>
+            </div>
+            <div>
+              <div class="dhd">
+                <span>Scrubbed Capsule</span>
+                <span class:ok={claimVerdict === 'clean'} class:amber={claimRedactions > 0} class:bad={claimVerdict === 'blocked'}>
+                  {claimVerdict === 'blocked' ? `Blocked: ${claimBlockedRule}` : claimRedactions > 0 ? `${claimRedactions} redacted` : 'Clean ✓'}
+                </span>
+              </div>
+              <textarea class="ta mono" rows="4" bind:value={claimDraft} onblur={() => void recheckClaim()}></textarea>
+            </div>
+          </div>
+          <div class="form-foot">
+            <button type="button" class="btn-sec sm" disabled={claimBusy} onclick={() => void recheckClaim()}>Re-check privacy</button>
+            <button type="button" class="btn-pri sm" disabled={claimBusy || claimVerdict === 'blocked' || !claimDraft.trim()} onclick={() => void fulfillClaim()}>
+              {claimBusy ? 'Listing…' : `Scrub & sell +${fmtSats(activeClaim.rewardSats || 50)} sats`}
+            </button>
+          </div>
+        </div>
+      {/if}
     </section>
   {/if}
 
-  <!-- Clean Filterable Activity Stream -->
   <section class="list-sec">
     <div class="list-head">
       <div class="tabs" role="tablist">
@@ -412,7 +447,7 @@
       {#if peers.length === 0 && demand.length === 0}
         <div class="empty">
           <p>Quiet market right now.</p>
-          <span>Post a Buy request or Sell a verified Capsule above — offers propagate over connected Hubs in real time.</span>
+          <span>Post a Buy request or Sell a verified Capsule above. Offers propagate over connected Hubs in real time.</span>
         </div>
       {:else}
         <div class="rows">
@@ -424,9 +459,7 @@
                   <span class="row-meta"><span class="amber num">Up to {fmtSats(u.maxSats)} sats</span> · #{u.domain}</span>
                 </div>
               </div>
-              <button type="button" class="row-btn" onclick={() => { mode = 'sell'; sellDomain = u.domain; sellPrice = String(Math.max(1, Math.min(u.maxSats, 50))) }}>
-                Offer
-              </button>
+              <button type="button" class="row-btn" onclick={() => { mode = 'sell'; sellDomain = u.domain; sellPrice = String(Math.max(1, Math.min(u.maxSats, 50))) }}>Offer</button>
             </div>
           {/each}
           {#each peers as p (p.pub)}
@@ -441,9 +474,7 @@
                 </div>
               </button>
               {#if p.sellDomains?.length}
-                <button type="button" class="row-btn" onclick={() => { mode = 'buy'; buyDomain = p.sellDomains![0]; buyMaxSats = '100'; buyQuestion = `Latest verified #${p.sellDomains![0]} notes` }}>
-                  Buy
-                </button>
+                <button type="button" class="row-btn" onclick={() => { mode = 'buy'; buyDomain = p.sellDomains![0]; buyMaxSats = '100'; buyQuestion = `Latest verified #${p.sellDomains![0]} notes` }}>Buy</button>
               {/if}
             </div>
           {/each}
@@ -462,9 +493,7 @@
               <div class="row-main">
                 <div class="row-top">
                   <span class="row-title">{b.name} <span class="mut">v{b.version}</span></span>
-                  <span class="row-meta">
-                    <span class="amber num">{fmtSats(b.callPriceSats)} sats/call</span> · {b.executionMode}
-                  </span>
+                  <span class="row-meta"><span class="amber num">{fmtSats(b.callPriceSats)} sats/call</span> · {b.executionMode}</span>
                 </div>
               </div>
               <button type="button" class="row-btn" onclick={() => { mode = 'box'; selectedBoxName = b.name }}>Run</button>
@@ -476,7 +505,7 @@
       {#if listings.length === 0}
         <div class="empty">
           <p>You are not selling any Capsules yet.</p>
-          <span>Switch to "Sell Capsule" above or click Sell on any Memory.</span>
+          <span>Switch to Sell Capsule above or click Sell on any Memory.</span>
         </div>
       {:else}
         <div class="rows">
@@ -493,9 +522,7 @@
                 </div>
               </div>
               <div class="row-acts">
-                <button type="button" class="row-btn" onclick={() => void toggleListing(l.shard, !l.active)}>
-                  {l.active ? 'Pause' : 'Resume'}
-                </button>
+                <button type="button" class="row-btn" onclick={() => void toggleListing(l.shard, !l.active)}>{l.active ? 'Pause' : 'Resume'}</button>
                 <button type="button" class="row-btn danger" onclick={() => void removeListing(l.shard)}>Remove</button>
               </div>
             </div>
@@ -521,9 +548,7 @@
                     {#if d.at}<span>· {agoUnix(Math.floor(d.at / 1000))}</span>{/if}
                   </span>
                 </div>
-                {#if d.deliveredText}
-                  <p class="row-preview">{firstLine(d.deliveredText, 120)}</p>
-                {/if}
+                {#if d.deliveredText}<p class="row-preview">{firstLine(d.deliveredText, 120)}</p>{/if}
               </div>
             </button>
           {/each}
@@ -533,50 +558,21 @@
   </section>
 </div>
 
-<MarketClaimSheet
-  match={claimMatch}
-  onClose={() => (claimMatch = null)}
-  {onRefresh}
-  {onToast}
-/>
-
 <style>
   .page {
     padding: 1.5rem 2rem 3rem;
-    max-width: 960px;
+    max-width: 980px;
     width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 1.5rem;
+    gap: 1.35rem;
   }
-  .head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 1rem;
-    flex-wrap: wrap;
-  }
-  h1 {
-    margin: 0;
-    font-size: var(--text-heading);
-    font-weight: 700;
-    letter-spacing: -0.025em;
-  }
-  .sub {
-    margin: 0.25rem 0 0;
-    color: var(--mut);
-    font-size: var(--text-body);
-  }
-  .kpis {
-    display: flex;
-    align-items: center;
-    gap: 1rem;
-    font-size: var(--text-sm);
-    color: var(--mut);
-  }
+  .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: var(--text-heading); font-weight: 700; letter-spacing: -0.025em; }
+  .sub { margin: 0.25rem 0 0; color: var(--mut); }
+  .kpis { display: flex; align-items: center; gap: 1rem; font-size: var(--text-sm); color: var(--mut); }
   .kpi strong { color: var(--ink); font-weight: 600; }
   .kpi strong.ok { color: var(--ok); }
-
   .composer {
     padding: 1rem 1.15rem;
     background: var(--surf);
@@ -586,254 +582,77 @@
     flex-direction: column;
     gap: 0.8rem;
   }
-  .seg {
-    display: inline-flex;
-    width: fit-content;
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 2px;
-    gap: 2px;
-  }
-  .seg button {
-    background: none;
-    border: 0;
-    color: var(--mut);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    padding: 0.34rem 0.78rem;
-    border-radius: 6px;
-    cursor: pointer;
-  }
-  .seg button.on {
-    background: var(--surf2);
-    color: var(--ink);
-    font-weight: 600;
-  }
-  .form {
-    display: flex;
-    flex-direction: column;
-    gap: 0.65rem;
-  }
-  .ta {
-    width: 100%;
-    background: var(--bg);
-    border: 1px solid var(--line2);
-    border-radius: 8px;
-    color: var(--ink);
-    padding: 0.62rem 0.82rem;
-    font-size: var(--text-body);
-    resize: vertical;
-  }
-  .ta:focus,
-  .in:focus,
-  .filter-in:focus {
-    outline: none;
-    border-color: var(--amber);
-  }
-  .form-foot {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    flex-wrap: wrap;
-  }
-  .fields {
-    display: flex;
-    align-items: center;
-    gap: 0.55rem;
-    flex-wrap: wrap;
-  }
-  .in {
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 7px;
-    color: var(--ink);
-    padding: 0.42rem 0.68rem;
-    font-size: var(--text-sm);
-  }
-  .sats-in {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 7px;
-    padding: 0.35rem 0.6rem;
-    font-size: var(--text-sm);
-    color: var(--mut);
-  }
-  .sats-in input {
-    width: 64px;
-    background: none;
-    border: 0;
-    color: var(--ink);
-    font-size: var(--text-sm);
-    font-weight: 600;
-    text-align: right;
-  }
+  .seg { display: inline-flex; width: fit-content; background: var(--bg-deep); border: 1px solid var(--line); border-radius: 8px; padding: 2px; gap: 2px; }
+  .seg button { background: transparent; border: 0; color: var(--mut); font-size: var(--text-sm); font-weight: 500; padding: 0.34rem 0.78rem; border-radius: 6px; cursor: pointer; }
+  .seg button.on { background: var(--surf2); color: var(--ink); font-weight: 600; }
+  .form { display: flex; flex-direction: column; gap: 0.65rem; }
+  .ta { width: 100%; background: var(--bg); border: 1px solid var(--line2); border-radius: 8px; color: var(--ink); padding: 0.62rem 0.82rem; font-size: var(--text-body); resize: vertical; }
+  .ta:focus, .in:focus, .filter-in:focus { outline: none; border-color: var(--amber); }
+  .form-foot { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+  .fields { display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap; }
+  .in { background: var(--bg); border: 1px solid var(--line); border-radius: 7px; color: var(--ink); padding: 0.42rem 0.68rem; font-size: var(--text-sm); }
+  .sats-in { display: inline-flex; align-items: center; gap: 0.35rem; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 0.35rem 0.6rem; font-size: var(--text-sm); color: var(--mut); }
+  .sats-in input { width: 64px; background: none; border: 0; color: var(--ink); font-size: var(--text-sm); font-weight: 600; text-align: right; }
   .sats-in input:focus { outline: none; }
-  .box-empty {
-    padding: 0.75rem;
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    font-size: var(--text-sm);
-    color: var(--mut);
-  }
+  .box-empty { padding: 0.75rem; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; font-size: var(--text-sm); color: var(--mut); }
   .box-empty p { margin: 0 0 0.35rem; color: var(--ink2); }
   .box-empty code { color: var(--amber); font-size: 12.5px; }
   .err { margin: 0; color: var(--bad); font-size: var(--text-sm); }
-  .sm-txt { font-size: 12px; }
+  .sm-txt { font-size: 12.5px; }
 
-  .claim-strip {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    padding: 0.7rem 1rem;
-    background: var(--amber-soft);
+  .claim-panel {
+    padding: 0.9rem 1.1rem;
+    background: var(--surf);
     border: 1px solid var(--amber-line);
-    border-radius: var(--radius);
-    font-size: var(--text-sm);
-  }
-
-  .btn-pri {
-    background: var(--amber);
-    color: #09090b;
-    border: 0;
-    border-radius: 8px;
-    padding: 0.5rem 1rem;
-    font-size: var(--text-body);
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .btn-pri:disabled { opacity: 0.45; cursor: default; }
-  .btn-sec {
-    background: transparent;
-    color: var(--ink2);
-    border: 1px solid var(--line2);
-    border-radius: 8px;
-    padding: 0.35rem 0.75rem;
-    font-size: var(--text-sm);
-    cursor: pointer;
-  }
-  .btn-sec:hover { border-color: var(--amber); color: var(--ink); }
-
-  .list-sec {
+    border-radius: var(--radius-lg);
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
+    gap: 0.85rem;
   }
-  .list-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    flex-wrap: wrap;
-    border-bottom: 1px solid var(--line);
-    padding-bottom: 0.6rem;
-  }
+  .claim-top { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; font-size: var(--text-sm); }
+  .claim-body { display: flex; flex-direction: column; gap: 0.75rem; padding-top: 0.65rem; border-top: 1px solid var(--line); }
+  .claim-q { margin: 0; font-size: var(--text-sm); color: var(--ink2); }
+  .claim-q code { color: var(--amber); }
+  .diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
+  .dhd { display: flex; justify-content: space-between; font-size: 12px; color: var(--mut); margin-bottom: 0.35rem; }
+  .raw-pre { margin: 0; padding: 0.62rem 0.75rem; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; font-size: 12.5px; color: var(--mut); white-space: pre-wrap; min-height: 92px; }
+
+  .btn-pri { background: var(--amber); color: #161312; border: 0; border-radius: 8px; padding: 0.5rem 1rem; font-size: var(--text-sm); font-weight: 600; cursor: pointer; }
+  .btn-pri:hover:not(:disabled) { background: var(--amber-hi); }
+  .btn-pri:disabled { opacity: 0.45; cursor: default; }
+  .btn-sec { background: transparent; color: var(--ink2); border: 1px solid var(--line2); border-radius: 8px; padding: 0.36rem 0.75rem; font-size: var(--text-sm); cursor: pointer; }
+  .btn-sec:hover { border-color: var(--amber); color: var(--ink); }
+  .sm { padding: 0.36rem 0.78rem; }
+
+  .list-sec { display: flex; flex-direction: column; gap: 0.75rem; }
+  .list-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; border-bottom: 1px solid var(--line); padding-bottom: 0.6rem; }
   .tabs { display: flex; gap: 1.2rem; flex-wrap: wrap; }
-  .tabs button {
-    background: none;
-    border: 0;
-    border-bottom: 2px solid transparent;
-    margin-bottom: -0.66rem;
-    padding: 0.2rem 0 0.55rem;
-    color: var(--mut);
-    font-size: var(--text-body);
-    font-weight: 500;
-    cursor: pointer;
-    display: inline-flex;
-    gap: 0.35rem;
-  }
-  .tabs button.on {
-    color: var(--ink);
-    font-weight: 600;
-    border-bottom-color: var(--amber);
-  }
+  .tabs button { background: none; border: 0; border-bottom: 2px solid transparent; margin-bottom: -0.66rem; padding: 0.2rem 0 0.55rem; color: var(--mut); font-size: var(--text-body); font-weight: 500; cursor: pointer; display: inline-flex; gap: 0.35rem; }
+  .tabs button.on { color: var(--ink); font-weight: 600; border-bottom-color: var(--amber); }
   .cnt { font-size: 12px; color: var(--mut2); }
-  .filter-in {
-    background: var(--surf);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    color: var(--ink);
-    padding: 0.38rem 0.7rem;
-    font-size: var(--text-sm);
-    width: 210px;
-  }
+  .filter-in { background: var(--surf); border: 1px solid var(--line); border-radius: 8px; color: var(--ink); padding: 0.38rem 0.7rem; font-size: var(--text-sm); width: 210px; }
   .rows { display: flex; flex-direction: column; }
-  .row-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    padding: 0.8rem 0.6rem;
-    border: 0;
-    border-bottom: 1px solid var(--line);
-    background: none;
-    width: 100%;
-    text-align: left;
-  }
+  .row-item { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.8rem 0.6rem; border: 0; border-bottom: 1px solid var(--line); background: none; width: 100%; text-align: left; }
   .row-item:hover { background: var(--surf); }
   .row-item.clickable { cursor: pointer; }
-  .row-main {
-    flex: 1;
-    min-width: 0;
-    background: none;
-    border: 0;
-    padding: 0;
-    text-align: left;
-    color: inherit;
-    display: flex;
-    flex-direction: column;
-    gap: 0.2rem;
-    cursor: pointer;
-  }
-  .row-top {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 0.75rem;
-    flex-wrap: wrap;
-  }
+  .row-main { flex: 1; min-width: 0; background: none; border: 0; padding: 0; text-align: left; color: inherit; display: flex; flex-direction: column; gap: 0.2rem; cursor: pointer; }
+  .row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
   .row-title { font-weight: 600; color: var(--ink); }
-  .row-meta { font-size: var(--text-sm); color: var(--mut2); }
-  .row-preview {
-    margin: 0;
-    font-size: var(--text-sm);
-    color: var(--mut);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .row-acts { display: flex; gap: 0.35rem; }
-  .row-btn {
-    background: transparent;
-    border: 1px solid var(--line);
-    border-radius: 7px;
-    color: var(--mut);
-    font-size: 12px;
-    font-weight: 500;
-    padding: 0.28rem 0.62rem;
-    cursor: pointer;
-  }
+  .row-meta { font-size: var(--text-sm); color: var(--mut); }
+  .row-preview { margin: 0; font-size: var(--text-sm); color: var(--mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-acts { display: flex; gap: 0.4rem; }
+  .row-btn { background: transparent; border: 1px solid var(--line); border-radius: 7px; color: var(--mut); font-size: 12px; padding: 0.26rem 0.6rem; cursor: pointer; }
   .row-btn:hover { border-color: var(--amber); color: var(--ink); }
   .row-btn.danger:hover { border-color: var(--bad); color: var(--bad); }
-  .empty {
-    padding: 2.5rem 1rem;
-    text-align: center;
-    color: var(--mut);
-  }
-  .empty p { margin: 0 0 0.3rem; color: var(--ink2); font-weight: 600; }
-  .empty span { font-size: var(--text-sm); }
-  .mut { color: var(--mut); }
+  .empty { padding: 2.2rem 1rem; text-align: center; color: var(--mut); font-size: var(--text-sm); }
+  .empty p { margin: 0 0 0.25rem; color: var(--ink); font-weight: 600; font-size: var(--text-body); }
   .ok { color: var(--ok); }
   .amber { color: var(--amber); }
+  .bad { color: var(--bad); }
+  .mut { color: var(--mut); }
 
   @media (max-width: 720px) {
-    .page { padding: 1rem 1rem 2rem; }
-    .filter-in { width: 100%; }
+    .page { padding: 1.1rem 1rem 2rem; }
+    .diff-grid { grid-template-columns: 1fr; }
   }
 </style>

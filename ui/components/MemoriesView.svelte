@@ -1,30 +1,48 @@
 <script lang="ts">
   import type {
+    CapsuleInspectResult,
     FeedFragment,
     PulseSignal,
     Receipt,
-    RepoSummary,
+    RepoTreeEntry,
     State,
     VerifyReceiptPayload
   } from '../lib/types'
-  import { postJSON } from '../lib/api'
-  import { agoUnix, firstLine, fmtSats, prettyMemoryName } from '../lib/format'
+  import { operatorJSON, postJSON } from '../lib/api'
+  import { agoUnix, bytesToBase64, decodeInline, firstLine, fmtBytes, fmtSats, prettyMemoryName, shortSha } from '../lib/format'
   import ReceiptXRay from './ReceiptXRay.svelte'
   import MemoryDrawer from './MemoryDrawer.svelte'
+
+  interface IngestPreviewFile {
+    path: string
+    size: number
+    estimatedChunks: number
+  }
+  interface IngestBlockedFile {
+    path: string
+    reason: string
+  }
+  interface IngestResult {
+    ok: boolean
+    repo: string
+    scannedFiles: number
+    totalBytes: number
+    createdFragments: number
+    redactedPii?: number
+    previews?: IngestPreviewFile[]
+    blockedFiles?: IngestBlockedFile[]
+    truthNote?: string
+  }
 
   interface Props {
     s: State
     pulse: PulseSignal | null
-    dockedCount: number
-    detectedUndocked: number
-    faucetBusy: boolean
     initialVerifyToken?: string
     openRepoRequest?: { repo: string; seq: number } | null
+    incomingFiles?: File[]
+    incomingCapsule?: File | null
     onClearVerifyToken: () => void
-    onOpenDock: () => void
-    onOpenIngest: () => void
-    onOpenCapsulePicker: () => void
-    onRequestFaucet: () => void
+    onClearIncoming: () => void
     onSellMemory: (repo: string) => void
     onInspectMemory: (m: FeedFragment) => void
     onInspectReceipt: (r: Receipt) => void
@@ -36,16 +54,12 @@
   let {
     s,
     pulse,
-    dockedCount,
-    detectedUndocked,
-    faucetBusy,
     initialVerifyToken = '',
     openRepoRequest = null,
+    incomingFiles = [],
+    incomingCapsule = null,
     onClearVerifyToken,
-    onOpenDock,
-    onOpenIngest,
-    onOpenCapsulePicker,
-    onRequestFaucet,
+    onClearIncoming,
     onSellMemory,
     onInspectMemory,
     onInspectReceipt,
@@ -55,22 +69,42 @@
   }: Props = $props()
 
   let barMode = $state<'ask' | 'save' | 'verify'>('ask')
+  let inlineTool = $state<'none' | 'import' | 'capsule'>('none')
   let listTab = $state<'memories' | 'receipts'>('memories')
   let filterText = $state('')
 
-  // Ask state
+  // Ask / Save / Verify state
   let askQuery = $state('')
   let askScope = $state('')
   let busy = $state(false)
   let verifyResult = $state<{ data: VerifyReceiptPayload; token: string; url: string } | null>(null)
   let barError = $state('')
-
-  // Save state
   let saveText = $state('')
   let saveMemory = $state('notes')
-
-  // Verify token input
   let verifyInput = $state('')
+
+  // Inline Import state (replaces IngestModal!)
+  let importSub = $state<'files' | 'source' | 'watch'>('files')
+  let pickedFiles = $state<File[]>([])
+  let sourceInput = $state('')
+  let targetRepo = $state('')
+  let scrubPrivate = $state(true)
+  let watchDir = $state('.')
+  let importBusy = $state(false)
+  let importErr = $state('')
+  let importPreview = $state<IngestResult | null>(null)
+  let filePickerEl = $state<HTMLInputElement | null>(null)
+
+  // Inline .nkt Capsule Inspector state (replaces CapsuleModal!)
+  let capFile = $state<File | null>(null)
+  let capLoading = $state(false)
+  let capBusy = $state(false)
+  let capErr = $state('')
+  let capResult = $state<CapsuleInspectResult | null>(null)
+  let capBase64 = $state('')
+  let capTarget = $state('')
+  let capSelectedEntry = $state<RepoTreeEntry | null>(null)
+  let capsulePickerEl = $state<HTMLInputElement | null>(null)
 
   // Memory drawer state
   let inspectRepo = $state<string | null>(null)
@@ -92,7 +126,26 @@
     }
   })
 
-  // Merge repos + feed shards into one complete list of Memories (zero truncation!)
+  $effect(() => {
+    if (incomingFiles.length > 0) {
+      inlineTool = 'import'
+      importSub = 'files'
+      pickedFiles = [...incomingFiles]
+      importPreview = null
+      importErr = ''
+      onClearIncoming()
+    }
+  })
+
+  $effect(() => {
+    if (incomingCapsule) {
+      const f = incomingCapsule
+      onClearIncoming()
+      inlineTool = 'capsule'
+      void inspectCapsule(f)
+    }
+  })
+
   type MemoryItem = {
     id: string
     name: string
@@ -173,9 +226,9 @@
     )
   })
 
-  const showSetupHint = $derived(
-    (dockedCount === 0 && detectedUndocked > 0) || (!s.treasury.funded && s.network === 'testnet')
-  )
+  const watchedRepos = $derived(s.watchedRepos ?? [])
+  const capEntries = $derived(capResult?.tree?.entries ?? [])
+  const capActiveBlob = $derived(capSelectedEntry && capResult?.blobs ? capResult.blobs[capSelectedEntry.blobHash] : null)
 
   async function runAsk(e?: Event) {
     e?.preventDefault()
@@ -203,7 +256,7 @@
       }
       const hits = (rec.data.items ?? rec.data.results ?? []).filter((h) => h && h.text)
       if (!hits.length) {
-        barError = 'No matching facts found in your Memories yet. Save a note or buy a Capsule in Market.'
+        barError = 'No matching facts in your Memories yet. Save a note or import files above.'
         return
       }
       const claims = hits.slice(0, 2).map((h) => {
@@ -214,22 +267,12 @@
           quotes: [{ quote: snippet, shard: h.shard, seq: h.seq }]
         }
       })
-      const ga = await postJSON<{
-        receiptToken?: string
-        verifyUrl?: string
-        answer?: string
-        ungrounded?: boolean
-      }>('/v1/tools/groundedAnswer', { claims })
-      if (!ga.ok) {
-        barError = ga.data.error ?? `Grounding failed (${ga.status})`
+      const ga = await postJSON<{ receiptToken?: string; verifyUrl?: string }>('/v1/tools/groundedAnswer', { claims })
+      if (!ga.ok || !ga.data.receiptToken) {
+        barError = ga.data.error ?? 'Answer could not be cryptographically grounded.'
         return
       }
-      const tok = ga.data.receiptToken ?? ''
-      if (!tok) {
-        barError = 'Answer could not be cryptographically grounded to your Memories.'
-        return
-      }
-      await runVerify(tok, ga.data.verifyUrl ?? '')
+      await runVerify(ga.data.receiptToken, ga.data.verifyUrl ?? '')
       await onRefresh()
     } finally {
       busy = false
@@ -285,47 +328,344 @@
     }
   }
 
-  function openMemoryItem(m: MemoryItem) {
-    if (m.hasRepo) {
-      inspectRepo = m.id
-    } else if (m.latestFrag) {
-      onInspectMemory(m.latestFrag)
+  // Inline Import actions
+  async function sha256Hex(buf: ArrayBuffer): Promise<string> {
+    if (!crypto?.subtle) return ''
+    const dig = await crypto.subtle.digest('SHA-256', buf)
+    return Array.from(new Uint8Array(dig)).map((b) => b.toString(16).padStart(2, '0')).join('')
+  }
+
+  async function runIngest(dryRun: boolean) {
+    importBusy = true
+    importErr = ''
+    try {
+      const payload: Record<string, unknown> = {
+        dryRun,
+        scrubPrivate,
+        autoAnchor: !dryRun && s.treasury.funded
+      }
+      if (targetRepo.trim()) payload.repo = targetRepo.trim()
+
+      if (importSub === 'files') {
+        if (pickedFiles.length === 0) {
+          importErr = 'Select or drop at least one Markdown, text, JSON, or code file.'
+          return
+        }
+        const docs: Array<{ path: string; sourceSha256?: string; markdown: string; mediaType?: string }> = []
+        for (const f of pickedFiles.slice(0, 32)) {
+          const buf = await f.arrayBuffer()
+          const txt = new TextDecoder('utf-8', { fatal: false }).decode(buf)
+          if (!txt.trim()) continue
+          docs.push({ path: f.name, sourceSha256: (await sha256Hex(buf)) || undefined, markdown: txt, mediaType: f.type || 'text/plain' })
+        }
+        if (docs.length === 0) {
+          importErr = 'Selected files appear empty or non-UTF-8.'
+          return
+        }
+        payload.extractedDocs = docs
+      } else {
+        if (!sourceInput.trim()) {
+          importErr = 'Enter an https:// URL or local folder path.'
+          return
+        }
+        payload.source = sourceInput.trim()
+      }
+
+      const res = await operatorJSON<IngestResult>('POST', '/v1/tools/ingest', payload, 'Import into Memory')
+      if (!res) return
+      if (!res.ok) {
+        importErr = res.data.error ?? `Import failed (${res.status})`
+        return
+      }
+      if (dryRun) {
+        importPreview = res.data
+      } else {
+        const repo = res.data.repo
+        onToast(`Imported ${res.data.createdFragments} chunks into ${repo}`)
+        inlineTool = 'none'
+        pickedFiles = []
+        importPreview = null
+        await onRefresh()
+        if (repo) inspectRepo = repo
+      }
+    } finally {
+      importBusy = false
     }
   }
+
+  async function runWatch(dir: string, unwatch = false) {
+    importBusy = true
+    importErr = ''
+    try {
+      const res = await operatorJSON<{ stats?: { shard: string; filesIndexed: number; symbolsIndexed: number } }>(
+        'POST',
+        '/v1/tools/watchWorkspace',
+        { dir: dir.trim() || '.', unwatch },
+        unwatch ? 'Unwatch Git repository' : 'Index & watch Git repository'
+      )
+      if (!res) return
+      if (!res.ok) {
+        importErr = res.data.error ?? `Workspace action failed (${res.status})`
+        return
+      }
+      onToast(unwatch ? `Unwatched ${dir}` : `Watching ${res.data.stats?.shard ?? dir}`)
+      await onRefresh()
+      if (!unwatch && res.data.stats?.shard) {
+        inlineTool = 'none'
+        inspectRepo = res.data.stats.shard
+      }
+    } finally {
+      importBusy = false
+    }
+  }
+
+  // Inline .nkt Capsule Verification actions
+  async function inspectCapsule(f: File) {
+    capFile = f
+    capLoading = true
+    capErr = ''
+    capResult = null
+    capSelectedEntry = null
+    try {
+      const bytes = new Uint8Array(await f.arrayBuffer())
+      capBase64 = bytesToBase64(bytes)
+      const r = await fetch('/v1/repos/inspect-capsule', {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: bytes
+      })
+      const data = (await r.json().catch(() => ({}))) as CapsuleInspectResult & { error?: string }
+      if (!r.ok) {
+        capErr = data.error ?? `Could not decode capsule (${r.status})`
+        return
+      }
+      capResult = data
+      capTarget = data.repo || 'imported-capsule'
+    } catch (e) {
+      capErr = String(e)
+    } finally {
+      capLoading = false
+    }
+  }
+
+  async function importCapsule(mergeIntoMain: boolean) {
+    if (!capResult?.verification?.ok || !capBase64 || capBusy || !capTarget.trim()) return
+    capBusy = true
+    try {
+      const clean = capTarget.trim()
+      const r = await operatorJSON(
+        'POST',
+        '/v1/repos/import',
+        { capsuleBase64: capBase64, targetRepo: clean, targetBranch: capResult.branch || 'main', mergeIntoMain },
+        `Import capsule into ${clean}`
+      )
+      if (!r) return
+      if (!r.ok) {
+        onToast(r.data.error ?? `Import failed (${r.status})`, true)
+        return
+      }
+      onToast(`Imported capsule into ${clean}`)
+      inlineTool = 'none'
+      capFile = null
+      capResult = null
+      await onRefresh()
+      inspectRepo = clean
+    } finally {
+      capBusy = false
+    }
+  }
+
+  function openMemoryItem(m: MemoryItem) {
+    if (m.hasRepo) inspectRepo = m.id
+    else if (m.latestFrag) onInspectMemory(m.latestFrag)
+  }
 </script>
+
+<input
+  bind:this={capsulePickerEl}
+  type="file"
+  accept=".nkt,application/octet-stream"
+  class="hidden"
+  onchange={(e) => {
+    const inp = e.currentTarget as HTMLInputElement
+    const f = inp.files?.[0] ?? null
+    inp.value = ''
+    if (f) {
+      inlineTool = 'capsule'
+      void inspectCapsule(f)
+    }
+  }}
+/>
 
 <div class="page">
   <header class="head">
     <div>
       <h1>Memories</h1>
-      <p class="sub">One provable brain shared across your AI tools. Every factual answer carries a verifiable Receipt.</p>
+      <p class="sub">Git-versioned local knowledge shared across all connected AI tools. Drop files or .nkt capsules anywhere to import inline.</p>
     </div>
     <div class="head-acts">
-      <button type="button" class="btn-sec" onclick={onOpenIngest}>Import files</button>
-      <button type="button" class="btn-sec" onclick={onOpenCapsulePicker}>Open .nkt</button>
+      <button type="button" class="btn-sec" class:on={inlineTool === 'import'} onclick={() => (inlineTool = inlineTool === 'import' ? 'none' : 'import')}>
+        Import files / repo
+      </button>
+      <button type="button" class="btn-sec" class:on={inlineTool === 'capsule'} onclick={() => capsulePickerEl?.click()}>
+        Inspect .nkt
+      </button>
     </div>
   </header>
 
-  {#if showSetupHint}
-    <div class="setup-bar">
-      <span class="setup-txt">
-        {#if dockedCount === 0 && detectedUndocked > 0}
-          Found {detectedUndocked} AI {detectedUndocked === 1 ? 'app' : 'apps'} ready to share these Memories.
-        {:else}
-          Claim free Testnet sats to anchor Memories and trade Capsules automatically.
-        {/if}
-      </span>
-      <div class="setup-acts">
-        {#if dockedCount === 0 && detectedUndocked > 0}
-          <button type="button" class="btn-pri sm" onclick={onOpenDock}>Connect AI</button>
-        {/if}
-        {#if !s.treasury.funded && s.network === 'testnet'}
-          <button type="button" class="btn-sec sm" disabled={faucetBusy} onclick={onRequestFaucet}>
-            {faucetBusy ? 'Claiming…' : 'Get free test sats'}
+  <!-- Inline Import Panel (Zero Modal Bloat) -->
+  {#if inlineTool === 'import'}
+    <section class="inline-panel" aria-label="Import into Memory">
+      <div class="ip-head">
+        <div class="seg" role="tablist">
+          <button type="button" class:on={importSub === 'files'} onclick={() => { importSub = 'files'; importPreview = null }}>
+            Files ({pickedFiles.length})
           </button>
-        {/if}
+          <button type="button" class:on={importSub === 'source'} onclick={() => { importSub = 'source'; importPreview = null }}>
+            URL / Folder
+          </button>
+          <button type="button" class:on={importSub === 'watch'} onclick={() => { importSub = 'watch'; importPreview = null }}>
+            Watch Git repo ({watchedRepos.length})
+          </button>
+        </div>
+        <button type="button" class="close-txt" onclick={() => (inlineTool = 'none')}>Close</button>
       </div>
-    </div>
+
+      {#if importSub === 'files'}
+        <input
+          bind:this={filePickerEl}
+          type="file"
+          multiple
+          accept=".md,.txt,.json,.yaml,.yml,.csv,.ts,.js,.go,.py,.rs,.svelte,.html,.sql"
+          class="hidden"
+          onchange={(e) => {
+            const list = Array.from((e.currentTarget as HTMLInputElement).files ?? [])
+            if (list.length > 0) {
+              pickedFiles = list
+              importPreview = null
+            }
+          }}
+        />
+        <button type="button" class="drop-box" onclick={() => filePickerEl?.click()}>
+          {#if pickedFiles.length === 0}
+            <strong>Choose Markdown, JSON, Notes, or Code files</strong>
+            <span>Structural ~400-word chunking with fail-closed secret scrubbing</span>
+          {:else}
+            <strong>{pickedFiles.length} file{pickedFiles.length === 1 ? '' : 's'} ready</strong>
+            <span>{pickedFiles.map((f) => f.name).slice(0, 4).join(', ')}{pickedFiles.length > 4 ? '…' : ''}</span>
+          {/if}
+        </button>
+      {:else if importSub === 'source'}
+        <input
+          type="text"
+          class="main-in"
+          bind:value={sourceInput}
+          placeholder="https://docs.example.com/guide  or  ~/Documents/notes"
+          oninput={() => (importPreview = null)}
+        />
+      {:else}
+        <div class="ask-form">
+          <input type="text" class="main-in" bind:value={watchDir} placeholder=". or /path/to/git-repo" />
+          <button type="button" class="btn-pri" disabled={importBusy} onclick={() => void runWatch(watchDir, false)}>
+            {importBusy ? 'Indexing…' : 'Index & watch'}
+          </button>
+        </div>
+        {#if watchedRepos.length > 0}
+          <div class="wlist">
+            {#each watchedRepos as wr (wr.rootPath)}
+              <div class="witem">
+                <button type="button" class="wjump" onclick={() => (inspectRepo = wr.shard)}>
+                  <code class="mono">{wr.shard}</code>
+                  <span class="mut sm-txt">{wr.rootPath} · {shortSha(wr.headCommit)}</span>
+                </button>
+                <button type="button" class="row-btn" disabled={importBusy} onclick={() => void runWatch(wr.rootPath, true)}>Unwatch</button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      {/if}
+
+      {#if importSub !== 'watch'}
+        <div class="save-foot">
+          <div class="opts">
+            <input type="text" class="sm-in" bind:value={targetRepo} placeholder="Target memory (auto if blank)" />
+            <label class="chk">
+              <input type="checkbox" bind:checked={scrubPrivate} />
+              <span>Scrub PII &amp; block secrets</span>
+            </label>
+          </div>
+          <div class="head-acts">
+            <button type="button" class="btn-sec" disabled={importBusy} onclick={() => void runIngest(true)}>
+              {importBusy ? 'Scanning…' : 'Dry-run preview'}
+            </button>
+            <button type="button" class="btn-pri" disabled={importBusy} onclick={() => void runIngest(false)}>
+              {importBusy ? 'Importing…' : 'Import'}
+            </button>
+          </div>
+        </div>
+        {#if importPreview}
+          <div class="prev-box">
+            <span><strong>{importPreview.scannedFiles}</strong> files · <strong>{Math.max(1, Math.round(importPreview.totalBytes / 1024))} KB</strong> · <strong>{importPreview.createdFragments || importPreview.previews?.reduce((a, p) => a + (p.estimatedChunks || 1), 0) || 0}</strong> chunks</span>
+            {#if importPreview.redactedPii}<span class="amber">{importPreview.redactedPii} PII redacted</span>{/if}
+            {#if importPreview.blockedFiles?.length}
+              <span class="bad">Blocked {importPreview.blockedFiles.length} secret-bearing file(s)</span>
+            {/if}
+          </div>
+        {/if}
+      {/if}
+      {#if importErr}<p class="bar-err">{importErr}</p>{/if}
+    </section>
+  {/if}
+
+  <!-- Inline .nkt Capsule Inspector (Zero Modal Bloat) -->
+  {#if inlineTool === 'capsule' && capFile}
+    <section class="inline-panel" aria-label="Offline .nkt Capsule verification">
+      <div class="ip-head">
+        <div>
+          <strong>{capFile.name}</strong>
+          {#if capResult}
+            <span class="sm-txt" class:ok={capResult.verification?.ok} class:bad={!capResult.verification?.ok}>
+              · {capResult.verification?.ok
+                ? `Verified offline (${capResult.verification.commitsVerified} rev, ${capResult.verification.anchorsVerified} anchors)`
+                : capResult.verification?.reason || 'Verification failed'}
+            </span>
+          {/if}
+        </div>
+        <button type="button" class="close-txt" onclick={() => { inlineTool = 'none'; capFile = null }}>Close</button>
+      </div>
+
+      {#if capLoading}
+        <p class="mut sm-txt">Verifying Capsule signatures and Merkle proofs offline…</p>
+      {:else if capErr}
+        <p class="bar-err">{capErr}</p>
+      {:else if capResult}
+        {#if capSelectedEntry}
+          <button type="button" class="close-txt" onclick={() => (capSelectedEntry = null)}>← Back to {capEntries.length} files</button>
+          <pre class="cap-pre mono">{capActiveBlob ? decodeInline(capActiveBlob.inline) : '(Binary blob)'}</pre>
+        {:else}
+          <div class="cap-files">
+            {#each capEntries.slice(0, 8) as e (e.path)}
+              <button type="button" class="cap-row" onclick={() => (capSelectedEntry = e)}>
+                <span class="mono">{e.path}</span>
+                <span class="mut num">{fmtBytes(e.size)}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if capResult.verification?.ok}
+          <div class="save-foot">
+            <input type="text" class="sm-in" bind:value={capTarget} placeholder="Target memory name" />
+            <div class="head-acts">
+              <button type="button" class="btn-sec" disabled={capBusy} onclick={() => void importCapsule(false)}>Import as copy</button>
+              <button type="button" class="btn-pri" disabled={capBusy} onclick={() => void importCapsule(true)}>
+                {capBusy ? 'Importing…' : 'Import & merge'}
+              </button>
+            </div>
+          </div>
+        {/if}
+      {/if}
+    </section>
   {/if}
 
   <!-- Unified Ask / Save / Verify Workspace -->
@@ -363,7 +703,7 @@
           disabled={busy}
         />
         <button type="submit" class="btn-pri" disabled={busy || !askQuery.trim()}>
-          {busy ? 'Verifying…' : 'Ask'}
+          {busy ? 'Proving…' : 'Ask'}
         </button>
       </form>
     {:else if barMode === 'save'}
@@ -372,13 +712,13 @@
           class="save-ta"
           rows="3"
           bind:value={saveText}
-          placeholder="Write a fact, decision, or runbook note for all your AI tools to share…"
+          placeholder="Write a fact, decision, or runbook note for all connected AI tools to share…"
           disabled={busy}
         ></textarea>
         <div class="save-foot">
           <label class="mem-field">
             <span>Memory</span>
-            <input type="text" bind:value={saveMemory} placeholder="notes" disabled={busy} />
+            <input type="text" class="sm-in" bind:value={saveMemory} placeholder="notes" disabled={busy} />
           </label>
           <button type="submit" class="btn-pri" disabled={busy || !saveText.trim()}>
             {busy ? 'Saving…' : s.treasury.funded ? 'Save & anchor' : 'Save locally'}
@@ -400,19 +740,10 @@
       </form>
     {/if}
 
-    {#if barError}
-      <p class="bar-err">{barError}</p>
-    {/if}
+    {#if barError}<p class="bar-err">{barError}</p>{/if}
 
     {#if verifyResult}
-      <div class="result-wrap">
-        <ReceiptXRay
-          data={verifyResult.data}
-          token={verifyResult.token}
-          verifyUrl={verifyResult.url}
-          {onToast}
-        />
-      </div>
+      <ReceiptXRay data={verifyResult.data} token={verifyResult.token} verifyUrl={verifyResult.url} {onToast} />
     {/if}
   </section>
 
@@ -439,7 +770,7 @@
       {#if memories.length === 0}
         <div class="empty">
           <p>No Memories yet.</p>
-          <span>Save a note above, drop Markdown or code files anywhere on this window, or connect an AI app.</span>
+          <span>Save a note above, click Import files / repo, or drop Markdown files directly onto this window.</span>
         </div>
       {:else}
         <div class="rows">
@@ -520,13 +851,14 @@
 />
 
 <style>
+  .hidden { display: none; }
   .page {
     padding: 1.5rem 2rem 3rem;
-    max-width: 960px;
+    max-width: 980px;
     width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 1.5rem;
+    gap: 1.35rem;
   }
   .head {
     display: flex;
@@ -544,29 +876,99 @@
   .sub {
     margin: 0.25rem 0 0;
     color: var(--mut);
-    font-size: var(--text-body);
-    max-width: 60ch;
+    max-width: 62ch;
   }
   .head-acts {
     display: flex;
     align-items: center;
     gap: 0.5rem;
+    flex-wrap: wrap;
   }
-  .setup-bar {
+  .inline-panel {
+    background: var(--surf);
+    border: 1px solid var(--amber-line);
+    border-radius: var(--radius-lg);
+    padding: 1rem 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+  .ip-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .close-txt {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--mut);
+    font-size: var(--text-sm);
+    cursor: pointer;
+    text-align: left;
+  }
+  .close-txt:hover { color: var(--amber); }
+  .drop-box {
+    border: 1.5px dashed var(--line2);
+    border-radius: 10px;
+    background: var(--bg);
+    padding: 1.1rem 1rem;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.2rem;
+    color: var(--ink);
+    cursor: pointer;
+    transition: border-color 140ms var(--ease);
+  }
+  .drop-box:hover { border-color: var(--amber); }
+  .drop-box span { font-size: var(--text-sm); color: var(--mut); }
+  .opts { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+  .chk { display: inline-flex; align-items: center; gap: 0.4rem; font-size: var(--text-sm); color: var(--ink2); cursor: pointer; }
+  .chk input { accent-color: var(--amber); }
+  .prev-box {
+    display: flex;
     gap: 0.85rem;
     flex-wrap: wrap;
-    padding: 0.7rem 1rem;
-    background: var(--surf);
-    border: 1px solid var(--amber-line);
-    border-radius: var(--radius);
+    padding: 0.65rem 0.85rem;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
     font-size: var(--text-sm);
+    color: var(--ink2);
   }
-  .setup-txt { color: var(--ink2); }
-  .setup-acts { display: flex; gap: 0.5rem; }
-
+  .wlist, .cap-files { display: flex; flex-direction: column; }
+  .witem, .cap-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.52rem 0.4rem;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    background: none;
+    color: var(--ink);
+    font-size: var(--text-sm);
+    text-align: left;
+  }
+  .cap-row { cursor: pointer; }
+  .cap-row:hover { background: var(--surf2); }
+  .wjump { background: none; border: 0; padding: 0; color: var(--ink); display: flex; gap: 0.5rem; align-items: baseline; cursor: pointer; }
+  .wjump code { color: var(--ok); }
+  .cap-pre {
+    margin: 0;
+    padding: 0.75rem;
+    max-height: 220px;
+    overflow: auto;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: 12.5px;
+    color: var(--ink2);
+    white-space: pre-wrap;
+  }
   .workspace {
     display: flex;
     flex-direction: column;
@@ -585,14 +987,14 @@
   }
   .seg {
     display: inline-flex;
-    background: var(--bg);
+    background: var(--bg-deep);
     border: 1px solid var(--line);
     border-radius: 8px;
     padding: 2px;
     gap: 2px;
   }
   .seg button {
-    background: none;
+    background: transparent;
     border: 0;
     color: var(--mut);
     font-size: var(--text-sm);
@@ -615,10 +1017,7 @@
     font-size: var(--text-sm);
     padding: 0.34rem 0.65rem;
   }
-  .ask-form {
-    display: flex;
-    gap: 0.55rem;
-  }
+  .ask-form { display: flex; gap: 0.55rem; }
   .main-in {
     flex: 1;
     min-width: 0;
@@ -626,21 +1025,23 @@
     border: 1px solid var(--line2);
     border-radius: 8px;
     color: var(--ink);
-    padding: 0.62rem 0.85rem;
+    padding: 0.6rem 0.85rem;
     font-size: var(--text-body);
   }
-  .main-in:focus,
-  .save-ta:focus,
-  .mem-field input:focus,
-  .filter-in:focus {
+  .sm-in {
+    background: var(--bg);
+    border: 1px solid var(--line2);
+    border-radius: 7px;
+    color: var(--ink);
+    padding: 0.42rem 0.68rem;
+    font-size: var(--text-sm);
+    min-width: 180px;
+  }
+  .main-in:focus, .save-ta:focus, .sm-in:focus, .filter-in:focus {
     outline: none;
     border-color: var(--amber);
   }
-  .save-form {
-    display: flex;
-    flex-direction: column;
-    gap: 0.6rem;
-  }
+  .save-form { display: flex; flex-direction: column; gap: 0.6rem; }
   .save-ta {
     width: 100%;
     background: var(--bg);
@@ -658,67 +1059,34 @@
     gap: 0.75rem;
     flex-wrap: wrap;
   }
-  .mem-field {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: var(--text-sm);
-    color: var(--mut);
-  }
-  .mem-field input {
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 7px;
-    color: var(--ink);
-    padding: 0.38rem 0.65rem;
-    font-size: var(--text-sm);
-    width: 170px;
-  }
-  .bar-err {
-    margin: 0;
-    color: var(--bad);
-    font-size: var(--text-sm);
-  }
-  .result-wrap {
-    margin-top: 0.25rem;
-  }
-
+  .mem-field { display: inline-flex; align-items: center; gap: 0.5rem; font-size: var(--text-sm); color: var(--mut); }
+  .bar-err { margin: 0; color: var(--bad); font-size: var(--text-sm); }
   .btn-pri {
     background: var(--amber);
-    color: #09090b;
+    color: #161312;
     border: 0;
     border-radius: 8px;
-    padding: 0.55rem 1.05rem;
-    font-size: var(--text-body);
+    padding: 0.52rem 1rem;
+    font-size: var(--text-sm);
     font-weight: 600;
     cursor: pointer;
     flex-shrink: 0;
-    transition: filter 140ms var(--ease);
   }
-  .btn-pri:hover:not(:disabled) { filter: brightness(1.06); }
+  .btn-pri:hover:not(:disabled) { background: var(--amber-hi); }
   .btn-pri:disabled { opacity: 0.45; cursor: default; }
   .btn-sec {
     background: transparent;
     color: var(--ink2);
     border: 1px solid var(--line2);
     border-radius: 8px;
-    padding: 0.46rem 0.82rem;
+    padding: 0.44rem 0.82rem;
     font-size: var(--text-sm);
     font-weight: 500;
     cursor: pointer;
-    transition: border-color 140ms var(--ease), color 140ms var(--ease);
   }
-  .btn-sec:hover:not(:disabled) {
-    border-color: var(--amber);
-    color: var(--ink);
-  }
-  .sm { padding: 0.34rem 0.72rem; font-size: var(--text-sm); }
+  .btn-sec.on, .btn-sec:hover:not(:disabled) { border-color: var(--amber); color: var(--ink); }
 
-  .list-sec {
-    display: flex;
-    flex-direction: column;
-    gap: 0.75rem;
-  }
+  .list-sec { display: flex; flex-direction: column; gap: 0.75rem; }
   .list-head {
     display: flex;
     align-items: center;
@@ -728,14 +1096,12 @@
     border-bottom: 1px solid var(--line);
     padding-bottom: 0.6rem;
   }
-  .tabs {
-    display: flex;
-    gap: 1.25rem;
-  }
+  .tabs { display: flex; gap: 1.25rem; }
   .tabs button {
     background: none;
     border: 0;
-    padding: 0.2rem 0;
+    padding: 0.2rem 0 0.55rem;
+    margin-bottom: -0.66rem;
     color: var(--mut);
     font-size: var(--text-body);
     font-weight: 500;
@@ -744,18 +1110,9 @@
     align-items: center;
     gap: 0.4rem;
     border-bottom: 2px solid transparent;
-    margin-bottom: -0.66rem;
-    padding-bottom: 0.55rem;
   }
-  .tabs button.on {
-    color: var(--ink);
-    font-weight: 600;
-    border-bottom-color: var(--amber);
-  }
-  .cnt {
-    font-size: 12px;
-    color: var(--mut2);
-  }
+  .tabs button.on { color: var(--ink); font-weight: 600; border-bottom-color: var(--amber); }
+  .cnt { font-size: 12px; color: var(--mut2); }
   .filter-in {
     background: var(--surf);
     border: 1px solid var(--line);
@@ -765,21 +1122,16 @@
     font-size: var(--text-sm);
     width: 220px;
   }
-  .rows {
-    display: flex;
-    flex-direction: column;
-  }
+  .rows { display: flex; flex-direction: column; }
   .row-item {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
     padding: 0.85rem 0.65rem;
+    border: 0;
     border-bottom: 1px solid var(--line);
     background: none;
-    border-left: 0;
-    border-right: 0;
-    border-top: 0;
     width: 100%;
     text-align: left;
     transition: background-color 140ms var(--ease);
@@ -799,81 +1151,34 @@
     flex-direction: column;
     gap: 0.2rem;
   }
-  .row-top {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 0.75rem;
-    flex-wrap: wrap;
-  }
-  .row-title {
-    font-weight: 600;
-    color: var(--ink);
-    display: inline-flex;
-    align-items: center;
-    gap: 0.45rem;
-  }
-  .row-meta {
-    font-size: var(--text-sm);
-    color: var(--mut2);
-    display: inline-flex;
-    align-items: center;
-    gap: 0.38rem;
-    flex-wrap: wrap;
-  }
-  .row-preview {
-    margin: 0;
-    font-size: var(--text-sm);
-    color: var(--mut);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .row-acts {
-    display: flex;
-    align-items: center;
-    gap: 0.35rem;
-    flex-shrink: 0;
-  }
+  .row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+  .row-title { font-weight: 600; color: var(--ink); display: inline-flex; align-items: center; gap: 0.45rem; }
+  .row-meta { font-size: var(--text-sm); color: var(--mut); display: inline-flex; gap: 0.4rem; flex-wrap: wrap; }
+  .row-preview { margin: 0; font-size: var(--text-sm); color: var(--mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row-acts { display: flex; gap: 0.4rem; flex-shrink: 0; }
   .row-btn {
     background: transparent;
     border: 1px solid var(--line);
     border-radius: 7px;
     color: var(--mut);
     font-size: 12px;
-    font-weight: 500;
-    padding: 0.28rem 0.6rem;
+    padding: 0.26rem 0.6rem;
     cursor: pointer;
-    transition: border-color 140ms var(--ease), color 140ms var(--ease);
   }
   .row-btn:hover { border-color: var(--amber); color: var(--ink); }
   .row-btn.danger:hover { border-color: var(--bad); color: var(--bad); }
-  .rdot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--amber);
-    flex-shrink: 0;
-  }
+  .rdot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); display: inline-block; flex-shrink: 0; }
   .rdot.ok { background: var(--ok); }
   .rdot.bad { background: var(--bad); }
+  .empty { padding: 2.2rem 1rem; text-align: center; color: var(--mut); font-size: var(--text-sm); }
+  .empty p { margin: 0 0 0.25rem; color: var(--ink); font-weight: 600; font-size: var(--text-body); }
+  .sm-txt { font-size: var(--text-sm); }
   .ok { color: var(--ok); }
   .amber { color: var(--amber); }
-  .empty {
-    padding: 2.5rem 1rem;
-    text-align: center;
-    color: var(--mut);
-  }
-  .empty p {
-    margin: 0 0 0.3rem;
-    color: var(--ink2);
-    font-weight: 600;
-  }
-  .empty span { font-size: var(--text-sm); }
+  .bad { color: var(--bad); }
+  .mut { color: var(--mut); }
 
   @media (max-width: 720px) {
-    .page { padding: 1rem 1rem 2rem; }
-    .ask-form { flex-direction: column; }
-    .filter-in { width: 100%; }
+    .page { padding: 1.1rem 1rem 2rem; }
   }
 </style>

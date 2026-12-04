@@ -244,7 +244,7 @@ const mcpAppProvenanceJS = `(function(){
         + '<label style="cursor:pointer;color:var(--ink)"><input type="checkbox" id="xray"> Dim AI phrasing</label></div>'
         + '<p class="answer">' + renderSpansHTML(ans, spans) + '</p></div>' : '')
       + '<div class="card"><div class="sec-hdr"><span>Verified Memory Notes (' + sources.length + ')</span></div>' + srcHTML + '</div>'
-      + '<div class="card"><details id="proof-det"><summary>▸ Cryptographic proof &amp; blockchain anchor (arXiv:2506.13246)</summary>'
+      + '<div class="card"><details id="proof-det"><summary>Cryptographic proof &amp; blockchain anchor (arXiv:2506.13246)</summary>'
       + '<dl class="kv" style="margin-top:.55rem">'
       + (tok ? '<dt>Receipt</dt><dd><code>' + esc(tok) + '</code></dd>' : '')
       + (rcp.issuerPub ? '<dt>Issuer</dt><dd><code>' + esc(rcp.issuerPub.slice(0,18)) + '…</code></dd>' : '')

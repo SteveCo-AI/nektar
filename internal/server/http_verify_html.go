@@ -459,7 +459,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 </div>
 <div class="card">
   <details>
-    <summary>▸ Cryptographic proof &amp; blockchain anchor (arXiv:2506.13246)</summary>
+    <summary>Cryptographic proof &amp; blockchain anchor (arXiv:2506.13246)</summary>
     <div style="margin-top:.75rem;font-size:.82rem">
       %s
       <p class="mut" style="margin-top:.7rem"><strong>Honest boundary:</strong> %s</p>

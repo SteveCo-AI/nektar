@@ -158,7 +158,7 @@ const nektarProvenanceEmbedJS = `(function(){
         + '<div>' + renderSpansHTML(ans, ver.verifiedSpans) + '</div></div>'
         + '<div class="box"><div class="row"><strong style="font-size:12.5px">Verified Notes (' + sources.length + ')</strong><span class="mut" style="font-size:11.5px">' + (ver.citationsChecked||0) + ' checked · ' + (ver.citationsMined||0) + ' mined</span></div>' + srcHTML + '</div>'
         + '<div class="row"><a class="btn btn-pri" href="' + esc(fullURL) + '" target="_blank" rel="noopener">Open Full Inspector · History &amp; Edit ↗</a></div>'
-        + '<details class="box"><summary>▸ Cryptographic proof (arXiv:2506.13246)</summary>'
+        + '<details class="box"><summary>Cryptographic proof (arXiv:2506.13246)</summary>'
         + '<div class="mono mut" style="margin-top:8px;word-break:break-all">Receipt: ' + esc(ver.receiptToken) + '<br>Status: ' + esc(ver.reason) + '</div>'
         + '<div class="mut" style="margin-top:6px;font-size:11.5px">' + esc(ver.truthNote || '') + '</div></details>'
         + '</div>';

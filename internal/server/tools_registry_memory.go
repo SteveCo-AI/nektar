@@ -65,8 +65,9 @@ type CommitOntologyInput struct {
 
 // LineageToolInput queries the verified cryptographic Knowledge DAG rooted at (shard, seq).
 type LineageToolInput struct {
-	Shard string `json:"shard"`
-	Seq   int64  `json:"seq"`
+	Shard       string `json:"shard"`
+	Seq         int64  `json:"seq"`
+	IncludeText bool   `json:"includeText,omitempty"`
 }
 
 // ProvisionClearanceInput derives a downward-only CLKA clearance bundle for (shard, maxLevel, domains).
@@ -862,8 +863,15 @@ func (tb *Toolbox) ExecCommitOntology(ctx context.Context, in CommitOntologyInpu
 // ExecLineage returns the verified cryptographic Knowledge DAG for (shard, seq).
 func (tb *Toolbox) ExecLineage(ctx context.Context, in LineageToolInput) (*memory.LineageReport, error) {
 	cc := CallerContextFor(ctx, policy.Principal{})
+	p := cc.Principal
+	if !cc.FromHTTP {
+		p = policy.Principal{Type: "Agent", ID: "owner", Level: 100}
+	}
+	if in.IncludeText {
+		return tb.mem.LineageWithTextAuthorized(ctx, in.Shard, in.Seq, p, true)
+	}
 	if cc.FromHTTP {
-		return tb.mem.LineageAuthorized(ctx, in.Shard, in.Seq, cc.Principal)
+		return tb.mem.LineageAuthorized(ctx, in.Shard, in.Seq, p)
 	}
 	return tb.mem.Lineage(ctx, in.Shard, in.Seq)
 }

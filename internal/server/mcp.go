@@ -60,15 +60,21 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 			return tb.ExecForget(ctx, firstNonEmpty(in.Memory, in.Shard), in.Seq)
 		})
 
-	addMCPTool(srv, "groundedAnswer",
+	provenanceAppMeta := mcp.Meta{
+		"ui": map[string]any{"resourceUri": MCPAppProvenanceURI},
+	}
+
+	addMCPToolWithMeta(srv, "groundedAnswer",
 		"Verify claims against cited memory fragments (quote + Google Mangle Datalog), strip hallucinations, commit a receipt (supports privateMode: true for redacted BN254 PLONK ZK receipts), and return the nektarr1.* verification footer.",
+		provenanceAppMeta,
 		func(ctx context.Context, in memory.GroundedAnswerInput) (any, error) { return tb.ExecGroundedAnswer(ctx, in) })
 
 	type verifyArgs struct {
 		Token string `json:"token"`
 	}
-	addMCPTool(srv, "verifyReceipt",
+	addMCPToolWithMeta(srv, "verifyReceipt",
 		"Verify a nektarr1.* receipt token, its §16 delegations, any BN254 PLONK ZKAttestation (zkVerified/zkCircuitId/zkTier), and the SPV settlement status of every cited fragment.",
+		provenanceAppMeta,
 		func(ctx context.Context, in verifyArgs) (any, error) { return tb.ExecVerifyReceipt(ctx, in.Token) })
 
 	addMCPTool(srv, "proveZK",
@@ -214,9 +220,14 @@ func registerMCPOperatorTools(srv *mcp.Server, tb *Toolbox) {
 }
 
 func addMCPTool[In any](srv *mcp.Server, name, desc string, fn func(context.Context, In) (any, error)) {
+	addMCPToolWithMeta(srv, name, desc, nil, fn)
+}
+
+func addMCPToolWithMeta[In any](srv *mcp.Server, name, desc string, meta mcp.Meta, fn func(context.Context, In) (any, error)) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        name,
 		Description: desc,
+		Meta:        meta,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
 		res, err := fn(ctx, in)
 		if err != nil {

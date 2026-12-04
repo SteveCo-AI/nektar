@@ -206,7 +206,7 @@ func renderDerivationTreeHTML(step *reasoning.DerivationStep, depth int) string 
 	return sb.String()
 }
 
-func (a *App) renderPaperProofDrawerHTML(ver *memory.ReceiptVerification, badgeURL string) string {
+func (a *App) renderPaperProofDrawerHTML(r *http.Request, ver *memory.ReceiptVerification, badgeURL string) string {
 	var sb strings.Builder
 	sb.WriteString(`<dl class="kv">`)
 	addKV := func(k, vHTML string) {
@@ -297,6 +297,9 @@ func (a *App) renderPaperProofDrawerHTML(ver *memory.ReceiptVerification, badgeU
 			addKV("BSV Settlement", fmt.Sprintf(`<span class="mono">%d sats · tx %s</span>`, rcp.Payment.AmountSats, html.EscapeString(shortHex16(rcp.Payment.TxID))))
 		}
 	}
+	embedURL := strings.TrimRight(requestBaseURL(r), "/") + "/v1/embed/provenance.js"
+	bookmarklet := fmt.Sprintf("javascript:(function(){var s=document.createElement('script');s.src='%s';document.head.appendChild(s);})();", embedURL)
+	addKV("Universal Embed", fmt.Sprintf(`<code>&lt;script src="%s" defer&gt;&lt;/script&gt;</code> · <a href="%s" title="Drag to bookmarks bar to enable dotted provenance on any site">Drag Bookmarklet ↗</a>`, html.EscapeString(embedURL), html.EscapeString(bookmarklet)))
 	addKV("Quick Links", fmt.Sprintf(`<a href="/card">Agent Card ↗</a> · <a href="%s">SVG Badge ↗</a> · <a href="/verify">Offline Verifier ↗</a>`, html.EscapeString(badgeURL)))
 	sb.WriteString(`</dl>`)
 
@@ -477,7 +480,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 		renderDottedAnswerHTML(answer, ver.VerifiedSpans),
 		len(ver.Sources), ver.CitationsChecked, ver.CitationsMined,
 		sourcesHTML.String(),
-		a.renderPaperProofDrawerHTML(ver, badgeURL),
+		a.renderPaperProofDrawerHTML(r, ver, badgeURL),
 		html.EscapeString(ver.TruthNote),
 		bootstrapJSON,
 		verifyInspectorJS,

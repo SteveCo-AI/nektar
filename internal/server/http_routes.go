@@ -123,6 +123,10 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/verify", a.handleVerifyReceipt)
 	mux.HandleFunc("POST /v1/verify", a.handleVerifyReceipt)
 	mux.HandleFunc("GET /v1/verify/{token}", a.handleVerifyReceipt)
+	mux.HandleFunc("OPTIONS /v1/verify/{token}", a.handleVerifyReceipt)
+	mux.HandleFunc("GET /v1/embed/provenance.js", a.handleProvenanceEmbedJS)
+	mux.HandleFunc("HEAD /v1/embed/provenance.js", a.handleProvenanceEmbedJS)
+	mux.HandleFunc("OPTIONS /v1/embed/provenance.js", a.handleProvenanceEmbedJS)
 	mux.HandleFunc("GET /v1/zkproof/{commit}", a.handleGetZKProof)
 	mux.Handle("GET /v1/pack/{shard}", a.withOperatorAuth(http.HandlerFunc(a.handleShardPack)))
 }

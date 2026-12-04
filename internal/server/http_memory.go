@@ -299,6 +299,15 @@ func writeBoxReceiptVerification(w http.ResponseWriter, tok string) {
 }
 
 func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
+	// Safe read-only CORS so /v1/embed/provenance.js can fetch public/redacted receipt JSON on any web page.
+	// Private receipts on authenticated nodes remain strictly redacted below unless authorized.
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Accept")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	a.verifyViews.Add(1)
 	tok := strings.TrimSpace(r.PathValue("token"))
 	if tok == "" {

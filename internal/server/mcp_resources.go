@@ -45,6 +45,24 @@ func registerMCPStaticResources(srv *mcp.Server, tb *Toolbox) {
 		}
 		return jsonResourceResult(req.Params.URI, map[string]any{"memories": repos, "repos": repos, "count": len(repos)}), nil
 	})
+
+	srv.AddResource(&mcp.Resource{
+		URI:         MCPAppProvenanceURI,
+		Name:        "Nektar Provenance Inspector (MCP App)",
+		Description: "Interactive SEP-1865 MCP App displaying strict verified-word underlines, Dim AI phrasing, visual fragment history SVG + word diff, 1-click edit/rewind, and arXiv:2506.13246 cryptographic proofs.",
+		MIMEType:    MCPAppMIMEType,
+		Meta: mcp.Meta{
+			"ui": map[string]any{"prefersBorder": false},
+		},
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      req.Params.URI,
+				MIMEType: MCPAppMIMEType,
+				Text:     buildMCPAppProvenanceHTML(),
+			}},
+		}, nil
+	})
 }
 
 func jsonResourceResult(uri string, payload any) *mcp.ReadResourceResult {

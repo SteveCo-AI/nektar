@@ -208,6 +208,43 @@ func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 	}
 	hubSrv := httptest.NewServer(hubNode.Handler())
 
+	// Spin up an in-memory BRC-178 bstore provider (`/chirp/v1/objects/{hash}`) per DEV-07 so >20 KiB
+	// capsule closures stage on dedicated storage providers rather than overlay Hub RAM.
+	var bstoreMu sync.RWMutex
+	bstoreObjs := make(map[string][]byte)
+	bstoreSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hashHex := strings.TrimPrefix(r.URL.Path, "/chirp/v1/objects/")
+		if hashHex == "" || hashHex == r.URL.Path {
+			http.NotFound(w, r)
+			return
+		}
+		switch r.Method {
+		case http.MethodPut:
+			body, rErr := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+			if rErr != nil {
+				http.Error(w, rErr.Error(), http.StatusBadRequest)
+				return
+			}
+			bstoreMu.Lock()
+			bstoreObjs[hashHex] = body
+			bstoreMu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+		case http.MethodGet:
+			bstoreMu.RLock()
+			body, ok := bstoreObjs[hashHex]
+			bstoreMu.RUnlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(body)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Setenv("NEKTAR_BSTORE_PROVIDERS", bstoreSrv.URL)
+
 	// Attach a real Lightweb distributing interest-relay upstream to the Hub's BRC-223 UDP fabric.
 	lanRelay, err := fabric.StartLanRelayServer(ctx, fabric.LanRelayConfig{
 		Label:          "test-lan-relay",
@@ -215,12 +252,14 @@ func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 		WithdrawOnExit: true,
 	})
 	if err != nil {
+		bstoreSrv.Close()
 		t.Fatalf("StartLanRelayServer: %v", err)
 	}
 
 	t.Cleanup(func() {
 		cancel()
 		_ = lanRelay.Close()
+		bstoreSrv.Close()
 		hubSrv.CloseClientConnections()
 		hubSrv.Close()
 		_ = hubNode.Close()

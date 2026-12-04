@@ -31,10 +31,11 @@ import (
 const (
 	bboxFundingTreeWidth  = 16
 	bboxCarrierTreesKVKey = "bbox_carrier_trees_v1"
-	// Keep compressed envelopes <=7 KiB strictly inline inside Lightweb's 16 KiB boxrec.MaxContent
-	// ceiling (accounting for ~1.78x double-base64 + BRC-78 AEAD overhead) so typical single-hop
-	// BEEF purchases stay O(1) push while bulk payloads offload cleanly to CHIRP/bstore (Paper 002, DEV-07).
-	bboxChirpOffloadBytes = 7 << 10
+	// Keep compressed envelopes <=8.5 KiB strictly inline inside Lightweb's 16 KiB boxrec.MaxContent
+	// ceiling (accounting for ~1.78x double-base64 + BRC-78 AEAD overhead: 700 + 1.78*8500 = 15,830 < 16,384)
+	// so typical single-hop BEEF purchases stay O(1) push while bulk payloads offload cleanly to
+	// BRC-178 CHIRP/bstore providers (Paper 002, DEV-07).
+	bboxChirpOffloadBytes = 8500
 )
 
 // ErrBboxTreeAwaitingBlock indicates the node's bbox carrier funding tree was broadcast 0-conf
@@ -245,13 +246,13 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 		return err
 	}
 	toSeal := innerRaw
-	// Compress large envelopes first so typical BEEF purchase payloads fit inline within
-	// Lightweb's 16 KiB boxrec.MaxContent ceiling (accounting for ~1.8x base64+JSON+AEAD overhead).
-	if len(toSeal) > 6<<10 {
+	// Compress envelopes >2 KiB first so typical BEEF purchase payloads shrink well below
+	// Lightweb's 16 KiB boxrec.MaxContent ceiling (accounting for ~1.78x base64+JSON+AEAD overhead).
+	if len(toSeal) > 2<<10 {
 		toSeal = gzipBytesIfSmaller(toSeal)
 	}
-	// Keep sealed content lean and well under Lightweb's 16 KiB boxrec.MaxContent ceiling by
-	// staging bulk payloads (>= 4 KiB) in content-addressed CHIRP/bstore so tm_bbox carries only a tiny pointer.
+	// Keep sealed content under Lightweb's 16 KiB boxrec.MaxContent ceiling by staging bulk
+	// payloads (>8.5 KiB compressed) on configured BRC-178 bstore providers so tm_bbox carries only a tiny pointer.
 	if len(toSeal) > bboxChirpOffloadBytes {
 		toSeal = b.maybeOffloadBboxPayloadToChirp(ctx, in.Hosts, innerRaw, toSeal)
 	}
@@ -304,6 +305,13 @@ func (b *Broker) maybeOffloadBboxPayloadToChirp(ctx context.Context, _ []string,
 				providers = cfgProviders
 			}
 		}
+	}
+	if len(providers) == 0 && b.cfg.PublicURL != "" {
+		providers = []string{b.cfg.PublicURL}
+	}
+	if len(providers) == 0 {
+		// Never emit a dangling chirp:// pointer with zero reachable providers behind NAT.
+		return fallback
 	}
 	wrapped, mErr := json.Marshal(bboxChirpEnvelope{
 		EnvelopeChirpURL: chirpURL,

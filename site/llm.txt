@@ -389,6 +389,11 @@ nektar box publish --wasm ./pricing.wasm --name pricing-v1 --price 25 \
   - US: `https://overlay2.nektar.run`
 - **Live Public Testnet Hub:**
   - EU: `https://testnet.nektar.run`
+- **Browse & Join Hubs:**
+  ```sh
+  nektar hub list
+  nektar hub join https://overlay.nektar.run
+  ```
 - **Deploy a Native Bare-Origin Hub (Zero Docker, Automatic TLS, BRC-88 GASP Peer Sync):**
   ```sh
   # Testnet Hub

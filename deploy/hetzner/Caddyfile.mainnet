@@ -38,9 +38,14 @@ nektar.run {
 	redir /docs/operate.html /docs/#operate permanent
 	redir /docs/run-a-hub.html /docs/#hub permanent
 	redir /docs/run-an-agent.html /docs/#operate permanent
-	# Canonical installer endpoints
-	redir /install.sh https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh temporary
-	redir /install.ps1 https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1 temporary
+	# Canonical installer endpoints served directly from /var/www/nektar (synced by deploy.yml)
+	@installers path /install.sh /install.ps1
+	handle @installers {
+		root * /var/www/nektar
+		header Content-Type "text/plain; charset=utf-8"
+		header Cache-Control "no-cache"
+		file_server
+	}
 	handle /verify* {
 		reverse_proxy localhost:18430
 	}

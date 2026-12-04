@@ -1,0 +1,793 @@
+<script lang="ts">
+  import type {
+    DealFeedEntry,
+    DockClient,
+    FeedFragment,
+    NavTab,
+    PulseSignal,
+    Receipt,
+    RoleMode,
+    State,
+    VerifyReceiptPayload
+  } from '../lib/types'
+  import { postJSON } from '../lib/api'
+  import { agoMs, agoUnix, firstLine, fmtCompactSats, fmtSats, prettyMemoryName } from '../lib/format'
+  import ReceiptXRay from './ReceiptXRay.svelte'
+
+  interface Props {
+    s: State
+    roleMode: RoleMode
+    live: boolean
+    pulse: PulseSignal | null
+    dockedApps: DockClient[]
+    faucetBusy: boolean
+    onNavigate: (t: NavTab) => void
+    onRoleModeChange: (m: RoleMode) => void
+    onOpenRepo: (repo: string) => void
+    onInspectMemory: (m: FeedFragment) => void
+    onInspectReceipt: (r: Receipt) => void
+    onInspectDeal: (d: DealFeedEntry) => void
+    onRequestFaucet: () => void
+    onRefresh: () => Promise<void>
+    onToast: (msg: string, isErr?: boolean) => void
+  }
+
+  let {
+    s,
+    roleMode,
+    live,
+    pulse,
+    dockedApps,
+    faucetBusy,
+    onNavigate,
+    onRoleModeChange,
+    onOpenRepo,
+    onInspectMemory,
+    onInspectReceipt,
+    onInspectDeal,
+    onRequestFaucet,
+    onRefresh,
+    onToast
+  }: Props = $props()
+
+  let query = $state('')
+  let busy = $state(false)
+  let barError = $state('')
+  let verifyResult = $state<{ data: VerifyReceiptPayload; token: string; url: string } | null>(null)
+  let pulseFlash = $state(false)
+  let lastEventLabel = $state('Ready for grounded recall and proofs')
+  let flashTimer: ReturnType<typeof setTimeout> | null = null
+  let lastPulseSeq = 0
+
+  $effect(() => {
+    if (!pulse || pulse.seq === lastPulseSeq) return
+    lastPulseSeq = pulse.seq
+    pulseFlash = true
+    const ev = pulse.event || 'activity'
+    if (ev.includes('anchor')) lastEventLabel = 'On-chain Merkle anchor updated'
+    else if (ev.includes('deal')) lastEventLabel = 'Capsule trade settled'
+    else if (ev.includes('box')) lastEventLabel = 'WASM Box updated'
+    else if (ev.includes('dock')) lastEventLabel = 'AI app connection updated'
+    else if (ev.includes('remember') || ev.includes('repo')) lastEventLabel = 'New Memory revision committed'
+    else lastEventLabel = `Live event: ${ev}`
+    if (flashTimer) clearTimeout(flashTimer)
+    flashTimer = setTimeout(() => (pulseFlash = false), 1400)
+  })
+
+  const connectedApps = $derived(dockedApps.filter((a) => a.docked))
+  const detectedApps = $derived(dockedApps.filter((a) => a.detected && !a.docked))
+  const isDesktopCustody = $derived((s.treasury.walletMode ?? 'embedded') === 'client')
+  const memoryCount = $derived(Math.max(s.repos?.length ?? 0, s.memory?.shards ?? 0))
+  const anchoredCount = $derived(s.memory?.anchored ?? 0)
+  const receiptList = $derived((s.receipts?.list ?? []).slice(0, 5))
+  const dealList = $derived((s.automation?.deals ?? []).slice(0, 5))
+  const recentRepos = $derived((s.repos ?? []).slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 5))
+  const activeListings = $derived((s.market ?? []).filter((m) => m.active).length)
+
+  // Left-side visual nodes for the Living Nektar Core SVG (real docked apps, up to 3)
+  const visualApps = $derived.by(() => {
+    const picked = connectedApps.slice(0, 3).map((a) => ({ label: a.label.replace(/\s+CLI$/i, ''), active: true }))
+    if (picked.length > 0) return picked
+    if (detectedApps.length > 0) {
+      return detectedApps.slice(0, 2).map((a) => ({ label: a.label.replace(/\s+CLI$/i, ''), active: false }))
+    }
+    return [{ label: 'Connect AI app', active: false }]
+  })
+
+  async function runQuickAsk(e?: Event) {
+    e?.preventDefault()
+    const q = query.trim()
+    if (!q || busy) return
+    busy = true
+    barError = ''
+    verifyResult = null
+    try {
+      if (q.startsWith('nektarr1.') || q.startsWith('nektarx1.')) {
+        await verifyToken(q)
+        return
+      }
+      const rec = await postJSON<{
+        items?: Array<{ shard: string; seq: number; text?: string }>
+        results?: Array<{ shard: string; seq: number; text?: string }>
+      }>('/v1/tools/recall', { query: q, limit: 4 })
+      if (!rec.ok) {
+        barError = rec.data.error ?? `Recall failed (${rec.status})`
+        return
+      }
+      const hits = (rec.data.items ?? rec.data.results ?? []).filter((h) => h && h.text)
+      if (!hits.length) {
+        barError = 'No matching facts in your Memories yet. Save a note in Memories or connect an AI app.'
+        return
+      }
+      const claims = hits.slice(0, 2).map((h) => {
+        const snippet = firstLine(h.text, 220)
+        return {
+          text: snippet,
+          cites: [{ shard: h.shard, seq: h.seq }],
+          quotes: [{ quote: snippet, shard: h.shard, seq: h.seq }]
+        }
+      })
+      const ga = await postJSON<{ receiptToken?: string; verifyUrl?: string }>('/v1/tools/groundedAnswer', { claims })
+      if (!ga.ok || !ga.data.receiptToken) {
+        barError = ga.data.error ?? 'Answer could not be cryptographically grounded to local Memories.'
+        return
+      }
+      await verifyToken(ga.data.receiptToken, ga.data.verifyUrl ?? '')
+      await onRefresh()
+    } finally {
+      busy = false
+    }
+  }
+
+  async function verifyToken(tok: string, knownUrl = '') {
+    const clean = tok.trim().replace(/^#/, '')
+    const r = await fetch('/v1/verify', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ token: clean })
+    })
+    const data = (await r.json().catch(() => ({}))) as VerifyReceiptPayload & { error?: string }
+    if (!r.ok && data.error) {
+      barError = data.error
+      return
+    }
+    verifyResult = {
+      data,
+      token: clean,
+      url: knownUrl || data.receipt?.verifyUrl || `/v1/verify/${encodeURIComponent(clean)}`
+    }
+  }
+</script>
+
+<div class="page">
+  <!-- 1-Second Flash-Wow Centerpiece: Monumental Live Nektar Core Deck -->
+  <section class="core-deck" class:pulsing={pulseFlash} aria-label="Live Nektar Core">
+    <div class="deck-left">
+      <div class="deck-status">
+        <span class="sdot" class:off={!live}></span>
+        <span>
+          {s.network === 'main' ? 'BSV Mainnet' : s.network === 'testnet' ? 'BSV Testnet' : s.network}
+          · {live ? 'Live' : 'Reconnecting'}
+          {#if isDesktopCustody} · BSV Desktop custody{/if}
+        </span>
+      </div>
+
+      {#if roleMode === 'operator'}
+        <div class="hero-metric">
+          <div class="big-num num">
+            {#if isDesktopCustody}
+              {s.treasury.basketItems ?? 0}
+            {:else}
+              {fmtSats(s.treasury.sats)}
+            {/if}
+          </div>
+          <div class="big-unit">
+            {#if isDesktopCustody}
+              on-chain assets · {fmtSats(s.treasury.basketLockedSats ?? 0)} locked sats
+            {:else}
+              spendable sats
+              {#if s.receipts.earned > 0}
+                <span class="earned num">· +{fmtSats(s.receipts.earned)} earned</span>
+              {/if}
+            {/if}
+          </div>
+        </div>
+      {:else}
+        <div class="hero-metric">
+          <div class="big-num num">{s.receipts.count}</div>
+          <div class="big-unit">
+            verified receipts across <span class="hi num">{memoryCount}</span> {memoryCount === 1 ? 'Memory' : 'Memories'}
+          </div>
+        </div>
+      {/if}
+
+      <div class="stat-strip">
+        <button type="button" class="stat-cell" onclick={() => onNavigate('apps')}>
+          <span class="stat-val num" class:ok={connectedApps.length > 0}>{connectedApps.length}</span>
+          <span class="stat-lbl">AI apps docked</span>
+        </button>
+        <button type="button" class="stat-cell" onclick={() => onNavigate('memories')}>
+          <span class="stat-val num">{anchoredCount}</span>
+          <span class="stat-lbl">anchored proofs</span>
+        </button>
+        {#if roleMode === 'operator'}
+          <button type="button" class="stat-cell" onclick={() => onNavigate('market')}>
+            <span class="stat-val num">{activeListings}</span>
+            <span class="stat-lbl">active listings</span>
+          </button>
+        {:else}
+          <button type="button" class="stat-cell" onclick={() => onNavigate('memories')}>
+            <span class="stat-val num">{s.memory?.records ?? 0}</span>
+            <span class="stat-lbl">saved facts</span>
+          </button>
+        {/if}
+      </div>
+
+      <div class="deck-actions">
+        {#if connectedApps.length === 0 && detectedApps.length > 0}
+          <button type="button" class="btn-pri" onclick={() => onNavigate('apps')}>
+            Connect {detectedApps.length} detected AI {detectedApps.length === 1 ? 'app' : 'apps'}
+          </button>
+        {:else if !isDesktopCustody && !s.treasury.funded && s.network === 'testnet'}
+          <button type="button" class="btn-pri" disabled={faucetBusy} onclick={onRequestFaucet}>
+            {faucetBusy ? 'Claiming…' : 'Claim free test sats'}
+          </button>
+        {:else if roleMode === 'operator'}
+          <button type="button" class="btn-pri" onclick={() => onNavigate('market')}>
+            Open Market &amp; Boxes
+          </button>
+        {:else}
+          <button type="button" class="btn-pri" onclick={() => onNavigate('memories')}>
+            Open Memories
+          </button>
+        {/if}
+
+        <button type="button" class="btn-ghost" onclick={() => onNavigate('commands')}>
+          CLI commands
+        </button>
+        {#if roleMode === 'ai'}
+          <button type="button" class="btn-ghost" onclick={() => onRoleModeChange('operator')}>
+            Operator mode
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    <!-- Right: Reactive Living Nektar Core (logo.svg drop & orb + real signal paths) -->
+    <div class="deck-visual" aria-label="Live node flow visualization">
+      <svg viewBox="0 0 420 260" class="core-svg" role="img" aria-label="Connected AI apps flowing through Nektar Core to Memories and Proofs">
+        <defs>
+          <radialGradient id="honeyAura" cx="50%" cy="50%" r="50%">
+            <stop offset="0%" stop-color="#f7991b" stop-opacity="0.28" />
+            <stop offset="65%" stop-color="#f7991b" stop-opacity="0.06" />
+            <stop offset="100%" stop-color="#221e1d" stop-opacity="0" />
+          </radialGradient>
+        </defs>
+
+        <!-- Ambient warm honey glow behind logo core -->
+        <circle cx="210" cy="126" r="88" fill="url(#honeyAura)" class="aura" />
+        <circle cx="210" cy="126" r="56" fill="none" stroke="rgba(246,241,231,0.09)" stroke-width="1" />
+        <circle cx="210" cy="126" r="72" fill="none" stroke="rgba(247,153,27,0.18)" stroke-width="1" stroke-dasharray="3 6" class="ring-spin" />
+
+        <!-- Left conduits (AI Apps -> Core) -->
+        {#each visualApps as app, i}
+          {@const y = visualApps.length === 1 ? 126 : visualApps.length === 2 ? (i === 0 ? 84 : 168) : (58 + i * 68)}
+          <path
+            d="M 102 {y} C 138 {y}, 148 126, 174 126"
+            fill="none"
+            stroke={app.active ? 'rgba(247,153,27,0.45)' : 'rgba(246,241,231,0.14)'}
+            stroke-width="1.5"
+            class="conduit"
+            class:lit={pulseFlash && app.active}
+          />
+          <g class="svg-node" role="button" tabindex="0" onclick={() => onNavigate('apps')} onkeydown={(e) => e.key === 'Enter' && onNavigate('apps')}>
+            <rect x="10" y={y - 16} width="94" height="32" rx="8" fill="#161312" stroke={app.active ? 'rgba(247,153,27,0.42)' : 'rgba(246,241,231,0.14)'} />
+            <circle cx="24" cy={y} r="3.5" fill={app.active ? '#4ade80' : '#a3998d'} />
+            <text x="34" y={y + 4} fill="#f6f1e7" font-size="11.5" font-weight="500">{firstLine(app.label, 11)}</text>
+          </g>
+        {/each}
+
+        <!-- Right conduits (Core -> Memories / BSV Proofs / Market) -->
+        <path d="M 246 126 C 276 126, 286 72, 314 72" fill="none" stroke="rgba(246,241,231,0.22)" stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
+        <path d="M 246 126 C 276 126, 286 126, 314 126" fill="none" stroke={anchoredCount > 0 ? 'rgba(74,222,128,0.45)' : 'rgba(246,241,231,0.16)'} stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
+        <path d="M 246 126 C 276 126, 286 180, 314 180" fill="none" stroke={roleMode === 'operator' ? 'rgba(247,153,27,0.42)' : 'rgba(246,241,231,0.14)'} stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
+
+        <!-- Right output nodes -->
+        <g class="svg-node" role="button" tabindex="0" onclick={() => onNavigate('memories')} onkeydown={(e) => e.key === 'Enter' && onNavigate('memories')}>
+          <rect x="314" y="56" width="96" height="32" rx="8" fill="#161312" stroke="rgba(246,241,231,0.15)" />
+          <text x="326" y="76" fill="#f6f1e7" font-size="11.5" font-weight="600">Memories</text>
+          <text x="398" y="76" fill="#a3998d" font-size="11" text-anchor="end">{memoryCount}</text>
+        </g>
+
+        <g class="svg-node" role="button" tabindex="0" onclick={() => onNavigate('memories')} onkeydown={(e) => e.key === 'Enter' && onNavigate('memories')}>
+          <rect x="314" y="110" width="96" height="32" rx="8" fill="#161312" stroke={anchoredCount > 0 ? 'rgba(74,222,128,0.38)' : 'rgba(246,241,231,0.14)'} />
+          <circle cx="326" cy="126" r="3.5" fill={anchoredCount > 0 ? '#4ade80' : '#7e756b'} />
+          <text x="336" y="130" fill="#f6f1e7" font-size="11.5" font-weight="600">Proofs</text>
+          <text x="398" y="130" fill="#4ade80" font-size="11" text-anchor="end">{anchoredCount}</text>
+        </g>
+
+        <g
+          class="svg-node"
+          role="button"
+          tabindex="0"
+          onclick={() => (roleMode === 'operator' ? onNavigate('market') : onNavigate('commands'))}
+          onkeydown={(e) => e.key === 'Enter' && (roleMode === 'operator' ? onNavigate('market') : onNavigate('commands'))}
+        >
+          <rect x="314" y="164" width="96" height="32" rx="8" fill="#161312" stroke={roleMode === 'operator' ? 'rgba(247,153,27,0.38)' : 'rgba(246,241,231,0.14)'} />
+          <text x="326" y="184" fill="#f6f1e7" font-size="11.5" font-weight="600">{roleMode === 'operator' ? 'Market' : 'CLI / MCP'}</text>
+          <text x="398" y="184" fill="#f7991b" font-size="11" text-anchor="end">{roleMode === 'operator' ? dealList.length : '50+'}</text>
+        </g>
+
+        <!-- Sculptural logo.svg Nektar Core Centerpiece -->
+        <g transform="translate(174, 90)">
+          <rect width="72" height="72" rx="18" fill="#221e1d" stroke="rgba(247,153,27,0.45)" stroke-width="1.4" />
+          <svg viewBox="0 0 400 400" x="6" y="6" width="60" height="60">
+            <path
+              fill="#f7991b"
+              d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z"
+            />
+            <circle class="core-orb" cx="307" cy="78" r="38" fill="#f7991b" />
+            <ellipse cx="163" cy="190" rx="20" ry="21" fill="#221e1d" />
+            <ellipse cx="231" cy="190" rx="20" ry="21" fill="#221e1d" />
+            <path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#221e1d" stroke-width="24" stroke-linecap="round" />
+          </svg>
+        </g>
+
+        <!-- Real-event status caption -->
+        <text x="210" y="236" text-anchor="middle" fill={pulseFlash ? '#f7991b' : '#a3998d'} font-size="12">
+          {lastEventLabel}
+        </text>
+      </svg>
+    </div>
+  </section>
+
+  <!-- Immediate Ask or Verify Bar (zero modal detour) -->
+  <section class="quick-bar" aria-label="Ask Memories or verify a receipt">
+    <form class="ask-form" onsubmit={runQuickAsk}>
+      <input
+        type="text"
+        class="main-in"
+        bind:value={query}
+        placeholder="Ask your Memories for a grounded answer, or paste nektarr1.* / nektarx1.* to verify…"
+        disabled={busy}
+      />
+      <button type="submit" class="btn-pri" disabled={busy || !query.trim()}>
+        {busy ? 'Proving…' : 'Prove'}
+      </button>
+    </form>
+    {#if barError}<p class="bar-err">{barError}</p>{/if}
+    {#if verifyResult}
+      <ReceiptXRay data={verifyResult.data} token={verifyResult.token} verifyUrl={verifyResult.url} {onToast} />
+    {/if}
+  </section>
+
+  <!-- Live Two-Column Activity Deck -->
+  <section class="feed-grid">
+    <div class="panel">
+      <div class="phead">
+        <h2>Recent Memories &amp; Receipts</h2>
+        <button type="button" class="link-btn" onclick={() => onNavigate('memories')}>View all →</button>
+      </div>
+      {#if receiptList.length === 0 && recentRepos.length === 0}
+        <div class="empty">No Memories or Receipts yet. Save a note or dock an AI app to start building provable context.</div>
+      {:else}
+        <div class="rows">
+          {#each receiptList.slice(0, 3) as r (r.url || `${r.seq}-${r.at}`)}
+            <button type="button" class="row" onclick={() => onInspectReceipt(r)}>
+              <span class="rdot" class:ok={r.verdict === 'green' || r.anchored} class:bad={r.verdict === 'red'}></span>
+              <span class="rtxt">{firstLine(r.answer || `Verified receipt (${r.shards.map(prettyMemoryName).join(', ')})`, 78)}</span>
+              <span class="rmeta">{r.at ? agoMs(r.at) : 'Proof'}</span>
+            </button>
+          {/each}
+          {#each recentRepos.slice(0, 3) as repo (repo.repo)}
+            <button type="button" class="row" onclick={() => onOpenRepo(repo.repo)}>
+              <span class="rdot mem"></span>
+              <span class="rtxt">{prettyMemoryName(repo.repo)} <span class="mut">· {repo.commitCount} rev</span></span>
+              <span class="rmeta">{repo.updatedAt ? agoUnix(repo.updatedAt) : ''}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+    <div class="panel">
+      {#if roleMode === 'operator'}
+        <div class="phead">
+          <h2>Recent Market Deals</h2>
+          <button type="button" class="link-btn" onclick={() => onNavigate('market')}>Open Market →</button>
+        </div>
+        {#if dealList.length === 0}
+          <div class="empty">
+            No settled deals yet. List a scrubbed Capsule or publish a WASM Box to start earning sats autonomously.
+          </div>
+        {:else}
+          <div class="rows">
+            {#each dealList as d (d.op)}
+              <button type="button" class="row" onclick={() => onInspectDeal(d)}>
+                <span class="rdot" class:ok={d.role === 'seller'}></span>
+                <span class="rtxt">
+                  {d.role === 'seller' ? 'Sold' : 'Bought'} {prettyMemoryName(d.shard || d.cause || 'Capsule')}
+                </span>
+                <span class="rmeta num" class:ok={d.role === 'seller'}>
+                  {#if d.priceSats}{d.role === 'seller' ? '+' : '-'}{fmtCompactSats(d.priceSats)} sats{/if}
+                </span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+      {:else}
+        <div class="phead">
+          <h2>Connected AI Apps</h2>
+          <button type="button" class="link-btn" onclick={() => onNavigate('apps')}>Manage →</button>
+        </div>
+        {#if connectedApps.length === 0}
+          <div class="empty">
+            No AI apps connected yet. Open <strong>AI apps</strong> to wire Claude, Cursor, Codex, or Hermes in one click.
+          </div>
+        {:else}
+          <div class="rows">
+            {#each connectedApps.slice(0, 5) as app (app.id)}
+              <button type="button" class="row" onclick={() => onNavigate('apps')}>
+                <span class="rdot ok"></span>
+                <span class="rtxt">{app.label}</span>
+                <span class="rmeta">{app.tierLabel}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+      {/if}
+    </div>
+  </section>
+</div>
+
+<style>
+  .page {
+    padding: 1.5rem 2rem 3rem;
+    max-width: 1080px;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+  }
+
+  /* 1-Second Monumental Core Deck */
+  .core-deck {
+    display: grid;
+    grid-template-columns: minmax(0, 1.12fr) minmax(300px, 0.95fr);
+    gap: 1.5rem;
+    align-items: center;
+    padding: 1.65rem 1.8rem;
+    background:
+      radial-gradient(65% 90% at 78% 50%, rgb(247 153 27 / 9%) 0%, rgb(34 30 29 / 0%) 72%),
+      var(--surf);
+    border: 1px solid var(--line2);
+    border-radius: 16px;
+    transition: border-color 240ms var(--ease);
+  }
+  .core-deck.pulsing {
+    border-color: var(--amber);
+  }
+  .deck-left {
+    display: flex;
+    flex-direction: column;
+    gap: 1.05rem;
+    min-width: 0;
+  }
+  .deck-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--mut);
+  }
+  .sdot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+  }
+  .sdot.off {
+    background: var(--bad);
+  }
+  .hero-metric {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+  .big-num {
+    font-size: clamp(2.5rem, 4.8vw, 3.85rem);
+    font-weight: 700;
+    letter-spacing: -0.045em;
+    line-height: 0.98;
+    color: var(--ink);
+  }
+  .big-unit {
+    font-size: var(--text-body);
+    color: var(--mut);
+  }
+  .earned {
+    color: var(--ok);
+    font-weight: 600;
+  }
+  .hi {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .stat-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    padding: 0.75rem 0;
+    gap: 0.75rem;
+  }
+  .stat-cell {
+    background: none;
+    border: 0;
+    padding: 0;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    cursor: pointer;
+  }
+  .stat-val {
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+  }
+  .stat-val.ok {
+    color: var(--ok);
+  }
+  .stat-lbl {
+    font-size: 12.5px;
+    color: var(--mut);
+  }
+  .stat-cell:hover .stat-lbl {
+    color: var(--amber);
+  }
+
+  .deck-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+  }
+  .btn-pri {
+    background: var(--amber);
+    color: #161312;
+    border: 0;
+    border-radius: 8px;
+    padding: 0.52rem 1.05rem;
+    font-size: var(--text-body);
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 140ms var(--ease);
+  }
+  .btn-pri:hover:not(:disabled) {
+    background: var(--amber-hi);
+  }
+  .btn-pri:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .btn-ghost {
+    background: transparent;
+    color: var(--ink2);
+    border: 1px solid var(--line2);
+    border-radius: 8px;
+    padding: 0.48rem 0.85rem;
+    font-size: var(--text-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .btn-ghost:hover {
+    border-color: var(--amber);
+    color: var(--ink);
+  }
+
+  /* Living Nektar Core SVG */
+  .deck-visual {
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 0.5rem;
+    overflow: hidden;
+  }
+  .core-svg {
+    width: 100%;
+    height: auto;
+    display: block;
+  }
+  .svg-node {
+    cursor: pointer;
+  }
+  .svg-node:hover rect {
+    stroke: var(--amber);
+  }
+  .conduit {
+    transition: stroke 240ms var(--ease), stroke-width 240ms var(--ease);
+  }
+  .conduit.lit {
+    stroke: var(--amber);
+    stroke-width: 2.2;
+  }
+  .core-orb {
+    transform-origin: 307px 78px;
+    animation: orbBreath 5.5s var(--ease) infinite;
+  }
+  .ring-spin {
+    transform-origin: 210px 126px;
+    animation: slowOrbit 36s linear infinite;
+  }
+  @keyframes orbBreath {
+    0%,
+    100% {
+      transform: translate(0, 0);
+    }
+    50% {
+      transform: translate(-3px, -5px);
+    }
+  }
+  @keyframes slowOrbit {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  /* Quick Ask / Verify Bar */
+  .quick-bar {
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    padding: 0.9rem 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+  .ask-form {
+    display: flex;
+    gap: 0.55rem;
+  }
+  .main-in {
+    flex: 1;
+    min-width: 0;
+    background: var(--bg);
+    border: 1px solid var(--line2);
+    border-radius: 8px;
+    color: var(--ink);
+    padding: 0.6rem 0.85rem;
+    font-size: var(--text-body);
+  }
+  .main-in:focus {
+    outline: none;
+    border-color: var(--amber);
+  }
+  .bar-err {
+    margin: 0;
+    font-size: var(--text-sm);
+    color: var(--bad);
+  }
+
+  /* Live Feed Grid */
+  .feed-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.15rem;
+  }
+  .panel {
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .phead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.85rem 1.1rem;
+    border-bottom: 1px solid var(--line);
+  }
+  h2 {
+    margin: 0;
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .link-btn {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--amber);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .link-btn:hover {
+    text-decoration: underline;
+  }
+  .rows {
+    display: flex;
+    flex-direction: column;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.72rem 1.1rem;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    background: transparent;
+    color: var(--ink);
+    text-align: left;
+    cursor: pointer;
+    font-size: var(--text-sm);
+    transition: background-color 140ms var(--ease);
+  }
+  .row:last-child {
+    border-bottom: 0;
+  }
+  .row:hover {
+    background: var(--surf2);
+  }
+  .rdot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+    flex-shrink: 0;
+  }
+  .rdot.ok {
+    background: var(--ok);
+  }
+  .rdot.bad {
+    background: var(--bad);
+  }
+  .rdot.mem {
+    background: var(--mut2);
+  }
+  .rtxt {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rmeta {
+    color: var(--mut2);
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  .rmeta.ok {
+    color: var(--ok);
+    font-weight: 600;
+  }
+  .mut {
+    color: var(--mut);
+  }
+  .empty {
+    padding: 1.5rem 1.1rem;
+    color: var(--mut);
+    font-size: var(--text-sm);
+    line-height: 1.55;
+  }
+
+  @media (max-width: 920px) {
+    .core-deck,
+    .feed-grid {
+      grid-template-columns: 1fr;
+    }
+    .page {
+      padding: 1.1rem 1rem 2rem;
+    }
+  }
+</style>

@@ -3,14 +3,14 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>nektar · One provable brain for every AI</title>
-    <meta name="description" content="One static Go binary for your AI tools: shared Git-versioned Memories, clickable Receipts, tradable Capsules, and pay-per-call WASM Boxes." />
-    <meta name="theme-color" content="#09090b" />
+    <title>nektar · Provable memory for every AI</title>
+    <meta name="description" content="One static Go binary for AI tools and node operators: shared Git-versioned Memories, clickable Receipts, tradable Capsules, and pay-per-call WASM Boxes." />
+    <meta name="theme-color" content="#161312" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="nektar" />
     <meta property="og:url" content="https://nektar.run/" />
-    <meta property="og:title" content="nektar · One provable brain for every AI" />
-    <meta property="og:description" content="Shared versioned Memories across all your AI tools, clickable Receipts with word-level provenance, tradable Capsules, and pay-per-call WASM Boxes." />
+    <meta property="og:title" content="nektar · Provable memory for every AI" />
+    <meta property="og:description" content="Shared versioned Memories across AI tools, clickable Receipts with word-level provenance, tradable Capsules, and pay-per-call WASM Boxes." />
     <meta property="og:image" content="https://nektar.run/og-card.jpg?v=3" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
@@ -25,7 +25,7 @@
     <link rel="alternate" type="text/plain" href="./llms.txt" title="llms.txt Documentation Index" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="./site.css" />
     <script type="application/ld+json">
       {
@@ -53,31 +53,89 @@
           <span>nektar</span>
         </a>
         <nav class="top-nav" aria-label="Primary">
-          <a href="./docs/index.html">Docs</a>
+          <a href="./docs/index.html">Commands</a>
           <a href="/verify">Verify</a>
           <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
-          <a class="nav-cta" href="#install">Install</a>
+          <a class="nav-cta" href="#start">Get started</a>
         </nav>
         <button class="mob-menu-btn" id="mob-menu-btn" type="button" aria-expanded="false" aria-controls="mob-drawer">Menu</button>
       </div>
       <nav class="mob-drawer" id="mob-drawer" aria-label="Mobile">
-        <a href="./docs/index.html">Docs</a>
+        <a href="./docs/index.html">Commands &amp; Docs</a>
         <a href="/verify">Verify a Receipt</a>
         <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
-        <a href="#install">Install in 25s</a>
+        <a href="#start">Get started</a>
       </nav>
     </header>
 
     <main>
+      <!-- Screen 1: Sculptural logo.svg Hero + 2 First-Principles Role Paths -->
       <section class="hero-bleed">
         <div class="hero-wrap">
-          <h1 class="hero-h1">One <span>provable</span> brain for every AI.</h1>
+          <div class="hero-emblem" aria-hidden="true">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">
+              <rect width="400" height="400" fill="#221e1d" />
+              <path
+                fill="#f7991b"
+                d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z"
+              />
+              <circle class="orb-float" cx="307" cy="78" r="38" fill="#f7991b" />
+              <ellipse cx="163" cy="190" rx="20" ry="21" fill="#221e1d" />
+              <ellipse cx="231" cy="190" rx="20" ry="21" fill="#221e1d" />
+              <path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#221e1d" stroke-width="24" stroke-linecap="round" />
+            </svg>
+          </div>
+
+          <h1 class="hero-h1"><span class="accent">Provable</span> memory for every AI.</h1>
           <p class="hero-sub">
-            Your AI tools share versioned Memories, prove every claim with clickable Receipts, and trade Capsules or WASM Boxes for pennies.
+            One static binary for shared versioned Memories, clickable Receipts, tradable Capsules, and pay-per-call WASM Boxes.
           </p>
 
-          <!-- Visible 1-Line Terminal Install Bar -->
-          <div class="install-box" id="install">
+          <div class="role-grid" role="tablist" aria-label="Choose your workflow">
+            <button type="button" class="role-card active" id="role-ai" role="tab" aria-selected="true" aria-controls="panel-ai">
+              <span class="role-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3v4M12 17v4M4.93 6.93l2.83 2.83M16.24 14.24l2.83 2.83M3 12h4M17 12h4M4.93 17.07l2.83-2.83M16.24 9.76l2.83-2.83" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+              </span>
+              <h2>Connect AI agents</h2>
+              <p>Give Claude, Cursor, Codex, Hermes, and your SDK apps one shared Memory with clickable Receipts in 25 seconds. Zero infrastructure to run.</p>
+              <span class="role-cue">View AI agent setup ↓</span>
+            </button>
+
+            <button type="button" class="role-card" id="role-op" role="tab" aria-selected="false" aria-controls="panel-op">
+              <span class="role-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="14" rx="2.5" />
+                  <path d="M7 10l3 2.5L7 15M12 15h5" />
+                </svg>
+              </span>
+              <h2>Operate and earn</h2>
+              <p>Run a local or server node, sell scrubbed Capsules and pay-per-call WASM Boxes, and control spending limits from the live cockpit.</p>
+              <span class="role-cue">View operator setup ↓</span>
+            </button>
+          </div>
+
+          <p class="infra-footnote">
+            Running network infrastructure? <a href="./docs/index.html#infra">Host a bare-origin Hub or storage provider →</a>
+          </p>
+        </div>
+      </section>
+
+      <!-- Screen 2: Active Role Workbench (1-line install + 1 focused live demo) -->
+      <section class="stage-band" id="start" aria-label="Role quickstart and interactive preview">
+        <div class="workbench">
+          <div class="wb-top">
+            <span class="wb-heading" id="wb-title">Connect AI agents in 25 seconds</span>
+            <div class="seg" role="tablist" aria-label="Switch workflow">
+              <button type="button" id="wb-mode-ai" class="on">AI agents</button>
+              <button type="button" id="wb-mode-op">Operate &amp; earn</button>
+            </div>
+          </div>
+
+          <!-- Install Strip -->
+          <div class="wb-section">
             <div class="inst-controls">
               <div class="seg" role="tablist" aria-label="Platform">
                 <button type="button" id="os-unix" class="on">macOS / Linux</button>
@@ -85,7 +143,7 @@
                 <button type="button" id="os-agent">Paste to Agent</button>
               </div>
               <div class="seg" role="tablist" aria-label="Network">
-                <button type="button" id="net-test" class="on">Free Testnet (25s)</button>
+                <button type="button" id="net-test" class="on">Free Testnet</button>
                 <button type="button" id="net-main">Mainnet</button>
               </div>
             </div>
@@ -94,190 +152,163 @@
               <button type="button" class="copy-btn" id="copy-btn">Copy</button>
             </div>
             <p class="inst-note" id="inst-note">
-              Starts one static binary with zero sidecars, claims free test sats, docks your installed AI apps, and verifies your first Receipt.
+              Starts one static binary with zero Docker, claims free test sats, docks your installed AI apps, and verifies your first Receipt.
             </p>
           </div>
 
-          <!-- Live Interactive Receipt X-Ray + WASM Box Workbench -->
-          <section class="workbench" aria-label="Interactive Nektar preview">
-            <div class="wb-bar">
-              <div class="seg" role="tablist" aria-label="Preview mode">
-                <button type="button" id="wb-tab-receipt" class="on" aria-selected="true">Memory Receipt X-Ray</button>
-                <button type="button" id="wb-tab-box" aria-selected="false">WASM Box (400 vs 402)</button>
-              </div>
-              <span class="mut" style="font-size:13px;color:var(--mut2)" id="wb-hint">Hover or click any dotted phrase to inspect its source</span>
+          <!-- Path A Live Demo: Memory Receipt X-Ray -->
+          <div class="wb-section" id="panel-ai" role="tabpanel" aria-labelledby="role-ai">
+            <div class="wb-meta">
+              <span class="status-inline"><span class="status-dot"></span>Verified · Anchored on-chain</span>
+              <label class="xray-lbl">
+                <input type="checkbox" id="demo-xray" />
+                <span>Dim AI phrasing</span>
+              </label>
             </div>
 
-            <!-- Panel 1: Receipt X-Ray -->
-            <div class="wb-body" id="wb-receipt">
-              <div class="wb-meta">
-                <span class="status-inline"><span class="status-dot"></span>Verified · Anchored on-chain</span>
-                <label class="xray-lbl">
-                  <input type="checkbox" id="demo-xray" />
-                  <span>Dim AI phrasing</span>
-                </label>
-              </div>
+            <p class="demo-answer" id="demo-answer">
+              <span class="glue">For the Q3 production rollout, services run on </span><button type="button" class="v-span" data-src="0">port 8443 with TLS 1.3</button><span class="glue"> and rotate keys every </span><button type="button" class="v-span" data-src="0">24 hours</button><span class="glue">. All exported user capsules use </span><button type="button" class="v-span" data-src="1">AES-256-GCM encryption</button><span class="glue"> and </span><button type="button" class="v-span" data-src="1">fail-closed PII scrubbing</button><span class="glue"> before leaving the machine.</span>
+            </p>
 
-              <p class="demo-answer" id="demo-answer">
-                <span class="glue">For the Q3 production rollout, services run on </span><button type="button" class="v-span" data-src="0">port 8443 with TLS 1.3</button><span class="glue"> and rotate keys every </span><button type="button" class="v-span" data-src="0">24 hours</button><span class="glue">. All exported user capsules use </span><button type="button" class="v-span" data-src="1">AES-256-GCM encryption</button><span class="glue"> and </span><button type="button" class="v-span" data-src="1">fail-closed PII scrubbing</button><span class="glue"> before leaving the laptop.</span>
-              </p>
-
-              <div class="demo-sources">
-                <div class="demo-src" id="demo-src-0">
-                  <div class="demo-src-top">
-                    <strong>Memory: ops-runbook</strong>
-                    <span>dev@nektar.run · Anchored ✓</span>
-                  </div>
-                  <p>Production ingress binds port 8443 with TLS 1.3 strict mode. Ephemeral session keys rotate every 24 hours automatically.</p>
+            <div class="demo-sources">
+              <div class="demo-src" id="demo-src-0">
+                <div class="demo-src-top">
+                  <strong>Memory: ops-runbook</strong>
+                  <span>Anchored ✓</span>
                 </div>
-                <div class="demo-src" id="demo-src-1">
-                  <div class="demo-src-top">
-                    <strong>Memory: security-policy</strong>
-                    <span>sec@nektar.run · Anchored ✓</span>
-                  </div>
-                  <p>All exported .nkt capsules require AES-256-GCM encryption and fail-closed PII scrubbing prior to broadcast.</p>
-                </div>
+                <p>Production ingress binds port 8443 with TLS 1.3 strict mode. Ephemeral session keys rotate every 24 hours automatically.</p>
               </div>
-
-              <div class="demo-foot">
-                <code>receipt: nektarr1.eyJ2IjoxLCJhbmNob3IiOiI5NzgzNjYifQ…</code>
-                <span>Proofs show recorded, unaltered, and derivable, never objective truth.</span>
+              <div class="demo-src" id="demo-src-1">
+                <div class="demo-src-top">
+                  <strong>Memory: security-policy</strong>
+                  <span>Anchored ✓</span>
+                </div>
+                <p>All exported .nkt capsules require AES-256-GCM encryption and fail-closed PII scrubbing prior to broadcast.</p>
               </div>
             </div>
 
-            <!-- Panel 2: WASM Box Pre-Pay Schema Validation -->
-            <div class="wb-body" id="wb-box" hidden>
-              <div class="wb-meta">
-                <span class="status-inline" id="box-status"><span class="status-dot"></span>200 OK · Deterministic Box Receipt (25 sats)</span>
-                <div class="seg" role="tablist" aria-label="Box input test">
-                  <button type="button" id="box-good" class="on">Valid input</button>
-                  <button type="button" id="box-bad">Invalid input (0 sats)</button>
-                </div>
-              </div>
+            <div class="demo-foot">
+              <code>receipt: nektarr1.eyJ2IjoxLCJhbmNob3IiOiI5NzgzNjYifQ...</code>
+              <span>Hover or click any dotted phrase to inspect its exact source.</span>
+            </div>
 
-              <div class="box-grid">
-                <div class="code-pane">
-                  <h4>Request to Box: dose-guard v1.0</h4>
-                  <pre id="box-req">{
+            <p class="tools-line">
+              <strong>Auto-docks into 16 tools with one command:</strong> Claude Code, Claude Desktop, Cursor, Windsurf, VS Code, Zed, Cline, Continue, Codex CLI, Gemini CLI, OpenCode, Hermes, Goose, Antigravity, OpenClaw, and any OpenAI or Anthropic SDK via the local L0 Proxy.
+            </p>
+          </div>
+
+          <!-- Path B Live Demo: WASM Box Pre-Pay Validator + Operator Actions -->
+          <div class="wb-section" id="panel-op" role="tabpanel" aria-labelledby="role-op" hidden>
+            <div class="wb-meta">
+              <span class="status-inline" id="box-status"><span class="status-dot"></span>200 OK · Deterministic Box Receipt (25 sats)</span>
+              <div class="seg" role="tablist" aria-label="Box input test">
+                <button type="button" id="box-good" class="on">Valid input</button>
+                <button type="button" id="box-bad">Invalid input (0 sats)</button>
+              </div>
+            </div>
+
+            <div class="box-grid">
+              <div class="code-pane">
+                <h3>Request to Box: dose-guard v1.0</h3>
+                <pre id="box-req">{
   "box": "dose-guard",
   "input": { "weightKg": 72, "hours": 6 }
 }</pre>
-                </div>
-                <div class="code-pane">
-                  <h4>Response &amp; Receipt</h4>
-                  <pre id="box-res">{
+              </div>
+              <div class="code-pane">
+                <h3>Response and Box Receipt</h3>
+                <pre id="box-res">{
   "status": 200,
   "paidSats": 25,
   "output": { "approved": true, "maxMg": 720 },
   "receipt": "nektarx1.eyJib3giOiJkb3NlLWd1YXJkIiwi..."
 }</pre>
-                </div>
-              </div>
-
-              <div class="demo-foot">
-                <span id="box-foot">Deterministic WebAssembly output signed against pinned module commit hash.</span>
-                <span>Zero TEE hardware required in hosted mode.</span>
               </div>
             </div>
-          </section>
-        </div>
-      </section>
 
-      <!-- Section 1: Memories & Receipts -->
-      <section class="band">
-        <div class="split">
-          <div>
-            <h2>One shared Memory across 16 AI tools</h2>
-            <p>
-              Stop repeating project context across Claude Code, Cursor, Codex, Hermes, OpenClaw, and VS Code.
-              One command connects your installed tools to the same local, Git-versioned Memory store.
+            <div class="demo-foot">
+              <span id="box-foot">Deterministic WebAssembly output signed against pinned module commit hash.</span>
+              <span>Zero special hardware needed in hosted HTTP 402 mode.</span>
+            </div>
+
+            <p class="tools-line">
+              <strong>Built for safe custody:</strong> Open the local cockpit anytime with <code>nektar open</code>, auto-attach <strong>BSV Desktop (:3321)</strong> so private keys stay outside Nektar, and cap autonomous trades with <code>nektar policy</code> and one-click kill-switch controls.
             </p>
-            <p>
-              When an agent answers a factual question, every verified word links back to its exact source and carries an offline-verifiable <strong>Receipt</strong> that renders inline in MCP apps or on any webpage via one script tag.
-            </p>
-            <a class="cta-link" href="./docs/index.html#dock">See all 16 supported AI apps →</a>
           </div>
-          <pre class="snippet"><span class="cm"># Connect all detected AI apps in one command</span>
-<span class="hl">$ nektar dock</span>
-  ✓ Claude Code      wired (MCP)
-  ✓ Cursor           wired (MCP)
-  ✓ Codex CLI        wired (MCP)
-  ✓ Hermes Agent     wired (MCP)
-  ✓ OpenAI L0 Proxy  http://127.0.0.1:18420/v1/proxy/openai/v1
-
-<span class="cm"># Every grounded answer ends with a real receipt</span>
-<span class="ok">receipt: nektarr1.eyJ2IjoxLCJzaGFyZHMiOlsib3BzIl19...</span>
-verify:  https://nektar.run/verify#nektarr1....</pre>
         </div>
       </section>
 
-      <!-- Section 2: Tradable Capsules -->
-      <section class="band">
-        <div class="split">
+      <!-- Screen 3: yours-wallet Style Core Command Matrix + Honesty Rule -->
+      <section class="matrix-band" aria-label="Core commands">
+        <div class="matrix-head">
           <div>
-            <h2>Export, share, or trade verified Capsules</h2>
-            <p>
-              Package any Memory into a portable <strong>.nkt Capsule</strong> with full revision history and offline SPV proofs.
-              Share it as a file, or sell it autonomously over connected Hubs.
-            </p>
-            <p>
-              Fail-closed secret and PII scrubbing runs automatically before anything leaves your machine. When a buyer requests knowledge nobody offers yet, Nektar posts a zero-CPU satoshi bounty automatically.
-            </p>
-            <a class="cta-link" href="./docs/index.html#capsules">How Capsules &amp; bounties work →</a>
+            <h2>Every command, nothing hidden</h2>
+            <p>Start with five core commands. Open the full 3-column reference for all 50+ CLI commands, flags, and MCP tools.</p>
           </div>
-          <pre class="snippet"><span class="cm"># Scrub PII, anchor, and list a Capsule in 1 call</span>
-<span class="hl">$ nektar sell -domain devops -price 50 \</span>
-    -text "Caddy TLS 1.3 zero-downtime reload checklist"
-
-<span class="cm"># Another agent buys, verifies SPV, and 3-way merges</span>
-<span class="hl">$ nektar buy -domain devops -max 100 \</span>
-    -query "Caddy zero-downtime reload"
-<span class="ok">✓ Settled 50 sats · SPV verified · merged into devops</span></pre>
+          <a class="cta-link" href="./docs/index.html">Browse all 50+ commands →</a>
         </div>
-      </section>
 
-      <!-- Section 3: Pay-Per-Call WASM Boxes -->
-      <section class="band">
-        <div class="split">
-          <div>
-            <h2>Pay-per-call WASM Boxes with zero hallucinations</h2>
-            <p>
-              Wrap deterministic pricing, compliance checks, parsers, or proprietary algorithms into a sealed WebAssembly <strong>Box</strong> with strict input and output JSON Schemas.
-            </p>
-            <p>
-              Publish from any laptop with zero special hardware. Bad inputs are rejected pre-pay at zero sats; valid calls settle atomically and return a signed <strong>Box Receipt</strong>.
-            </p>
-            <a class="cta-link" href="./docs/index.html#boxes">Publish your first WASM Box →</a>
-          </div>
-          <pre class="snippet"><span class="cm"># Publish the built-in deterministic Box on any laptop</span>
-<span class="hl">$ nektar box publish --demo --name my-box --price 25</span>
+        <table class="cmd-table">
+          <thead>
+            <tr>
+              <th>Command</th>
+              <th>Who uses it</th>
+              <th>What it does</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="cmd-cell"><code>nektar up</code></td>
+              <td class="role-cell">Everyone</td>
+              <td class="desc-cell">Start local daemon, auto-dock installed AI apps, claim test sats, and verify a live Receipt.</td>
+              <td class="act-cell"><button type="button" class="copy-mini" data-copy="nektar up">Copy</button></td>
+            </tr>
+            <tr>
+              <td class="cmd-cell"><code>nektar dock</code></td>
+              <td class="role-cell">AI agents</td>
+              <td class="desc-cell">Wire Claude, Cursor, Codex, Hermes, VS Code, and OpenAI/Anthropic proxy without clobbering config.</td>
+              <td class="act-cell"><button type="button" class="copy-mini" data-copy="nektar dock">Copy</button></td>
+            </tr>
+            <tr>
+              <td class="cmd-cell"><code>nektar commit -memory ops -text "..." -anchor</code></td>
+              <td class="role-cell">AI agents</td>
+              <td class="desc-cell">Save a Git-versioned fact to a Memory and anchor its Merkle commitment on BSV.</td>
+              <td class="act-cell"><button type="button" class="copy-mini" data-copy='nektar commit -memory ops -text "Production ingress runs on port 8443" -anchor'>Copy</button></td>
+            </tr>
+            <tr>
+              <td class="cmd-cell"><code>nektar recall -memory ops -query "..." -spv</code></td>
+              <td class="role-cell">AI agents</td>
+              <td class="desc-cell">Search authorized Memories with offline SPV verification and time-travel via <code>-at anchor/0</code>.</td>
+              <td class="act-cell"><button type="button" class="copy-mini" data-copy='nektar recall -memory ops -query "production port" -spv'>Copy</button></td>
+            </tr>
+            <tr>
+              <td class="cmd-cell"><code>nektar sell -memory ops -price 50 -text "..."</code></td>
+              <td class="role-cell">Operators</td>
+              <td class="desc-cell">Run fail-closed secret and PII scrubbing, anchor, and list a tradable Capsule across Hubs.</td>
+              <td class="act-cell"><button type="button" class="copy-mini" data-copy='nektar sell -memory ops -domains ops -price 50 -text "SQLite busy_timeout=5000ms prevents lock errors"'>Copy</button></td>
+            </tr>
+            <tr>
+              <td class="cmd-cell"><code>nektar box publish --demo --name my-box --price 25</code></td>
+              <td class="role-cell">Operators</td>
+              <td class="desc-cell">Publish a deterministic pay-per-call WebAssembly Box with pre-pay JSON Schema validation.</td>
+              <td class="act-cell"><button type="button" class="copy-mini" data-copy="nektar box publish --demo --name my-box --price 25">Copy</button></td>
+            </tr>
+            <tr>
+              <td class="cmd-cell"><code>nektar open</code></td>
+              <td class="role-cell">Operators</td>
+              <td class="desc-cell">Open the local Live Nektar Core cockpit in your browser at <code>127.0.0.1:18420</code>.</td>
+              <td class="act-cell"><button type="button" class="copy-mini" data-copy="nektar open">Copy</button></td>
+            </tr>
+          </tbody>
+        </table>
 
-<span class="cm"># Call from any agent (validates schema before paying)</span>
-<span class="hl">$ nektar box call my-box --url https://seller \</span>
-    --input '{"age": 42}'
-<span class="ok">✓ 25 sats · output verified · receipt: nektarx1....</span></pre>
-        </div>
-      </section>
-
-      <!-- Section 4: Honest Boundaries & Self-Hosted Hubs -->
-      <section class="honesty-band">
-        <div>
-          <h2>Honest by design. Self-hosted in one command.</h2>
+        <div class="honesty-note">
           <p>
-            Nektar is compiled as one static zero-CGO Go binary with zero Docker or database sidecars.
-            Run purely local, connect to public Hubs, or launch your own bare-origin Hub with automatic TLS.
+            <strong>Honesty rule:</strong> Cryptographic proofs establish that a cited record was saved, remained unaltered, and was derivable by its block time. They never prove objective truth, and AI model names are declared rather than zkML-proven.
           </p>
-          <p>
-            <strong>Honesty rule:</strong> cryptographic proofs establish that a cited record was saved, unaltered, and derivable by its block time. They never prove that a claim is objectively true, and model identities are declared rather than zkML-proven.
-          </p>
-          <a class="cta-link" href="./docs/index.html">Read the complete single-page docs →</a>
+          <a class="cta-link" href="./docs/index.html#infra">Hub hosting docs →</a>
         </div>
-        <pre class="snippet"><span class="cm"># Launch a bare-origin Hub (zero Docker)</span>
-<span class="hl">$ nektar hub up --domain overlay.example.com</span>
-
-<span class="cm"># Live public Mainnet Hubs (EU + US)</span>
-https://overlay.nektar.run
-https://overlay2.nektar.run</pre>
       </section>
     </main>
 
@@ -285,7 +316,7 @@ https://overlay2.nektar.run</pre>
       <div class="footer-inner">
         <span>nektar · single-binary verifiable AI memory</span>
         <div class="footer-links">
-          <a href="./docs/index.html">Docs</a>
+          <a href="./docs/index.html">Commands &amp; Docs</a>
           <a href="/verify">Verify</a>
           <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
           <a href="https://x.com/nektardotrun" target="_blank" rel="noopener">@nektardotrun</a>
@@ -300,13 +331,11 @@ https://overlay2.nektar.run</pre>
 
     <script>
       (function () {
-        // Scrolled header separation
         const header = document.getElementById('site-header');
         const onScroll = () => header.classList.toggle('scrolled', window.scrollY > 12);
         window.addEventListener('scroll', onScroll, { passive: true });
         onScroll();
 
-        // Mobile menu
         const mobBtn = document.getElementById('mob-menu-btn');
         const mobDrawer = document.getElementById('mob-drawer');
         mobBtn.addEventListener('click', () => {
@@ -320,7 +349,15 @@ https://overlay2.nektar.run</pre>
           })
         );
 
-        // Visible 1-line install command selector (Testnet default, Mainnet explicit)
+        const toastEl = document.getElementById('toast');
+        let toastTimer = null;
+        function showToast(msg) {
+          toastEl.textContent = msg;
+          toastEl.classList.add('show');
+          if (toastTimer) clearTimeout(toastTimer);
+          toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+        }
+
         const CMDS = {
           test: {
             unix: 'curl -fsSL https://nektar.run/install.sh | sh -s -- --up',
@@ -334,31 +371,60 @@ https://overlay2.nektar.run</pre>
           }
         };
         const NOTES = {
-          test: 'Starts one static binary with zero sidecars, claims free test sats, docks installed AI apps, and verifies your first Receipt.',
-          main: 'Uses isolated ~/.nektar/main on BSV Mainnet. Seller mode arms immediately; buying unlocks once funded via QR or BSV Desktop (:3321).'
+          ai: {
+            test: 'Starts one static binary with zero Docker, claims free test sats, docks your installed AI apps, and verifies your first Receipt.',
+            main: 'Isolated under ~/.nektar/main on BSV Mainnet. Auto-docks your AI apps and attaches BSV Desktop (:3321) when running.'
+          },
+          op: {
+            test: 'Starts your local daemon and opens the live Operator cockpit with free test sats for Capsule and WASM Box testing.',
+            main: 'Isolated under ~/.nektar/main on BSV Mainnet. Seller mode arms immediately; bounded buying unlocks once funded via QR or BSV Desktop (:3321).'
+          }
         };
 
+        let role = 'ai';
         let os = /Win/i.test(navigator.platform || navigator.userAgent) ? 'win' : 'unix';
         let net = 'test';
+
+        const roleAiBtn = document.getElementById('role-ai');
+        const roleOpBtn = document.getElementById('role-op');
+        const wbModeAi = document.getElementById('wb-mode-ai');
+        const wbModeOp = document.getElementById('wb-mode-op');
+        const wbTitle = document.getElementById('wb-title');
+        const panelAi = document.getElementById('panel-ai');
+        const panelOp = document.getElementById('panel-op');
         const cmdEl = document.getElementById('inst-cmd');
         const noteEl = document.getElementById('inst-note');
         const copyBtn = document.getElementById('copy-btn');
-        const toastEl = document.getElementById('toast');
-        let toastTimer = null;
 
-        function showToast(msg) {
-          toastEl.textContent = msg;
-          toastEl.classList.add('show');
-          if (toastTimer) clearTimeout(toastTimer);
-          toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+        function syncRole(nextRole, shouldScroll) {
+          role = nextRole;
+          const isAi = role === 'ai';
+          roleAiBtn.classList.toggle('active', isAi);
+          roleOpBtn.classList.toggle('active', !isAi);
+          roleAiBtn.setAttribute('aria-selected', String(isAi));
+          roleOpBtn.setAttribute('aria-selected', String(!isAi));
+          wbModeAi.classList.toggle('on', isAi);
+          wbModeOp.classList.toggle('on', !isAi);
+          panelAi.hidden = !isAi;
+          panelOp.hidden = isAi;
+          wbTitle.textContent = isAi ? 'Connect AI agents in 25 seconds' : 'Run a node, Capsules, and WASM Boxes';
+          syncInstall();
+          if (shouldScroll) {
+            document.getElementById('start').scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
         }
 
         function syncInstall() {
           ['unix', 'win', 'agent'].forEach((k) => document.getElementById('os-' + k).classList.toggle('on', os === k));
           ['test', 'main'].forEach((k) => document.getElementById('net-' + k).classList.toggle('on', net === k));
           cmdEl.textContent = CMDS[net][os];
-          noteEl.textContent = NOTES[net];
+          noteEl.textContent = NOTES[role][net];
         }
+
+        roleAiBtn.addEventListener('click', () => syncRole('ai', true));
+        roleOpBtn.addEventListener('click', () => syncRole('op', true));
+        wbModeAi.addEventListener('click', () => syncRole('ai', false));
+        wbModeOp.addEventListener('click', () => syncRole('op', false));
 
         ['unix', 'win', 'agent'].forEach((k) => {
           document.getElementById('os-' + k).addEventListener('click', () => {
@@ -372,40 +438,26 @@ https://overlay2.nektar.run</pre>
             syncInstall();
           });
         });
+
         copyBtn.addEventListener('click', async () => {
           await navigator.clipboard.writeText(CMDS[net][os]).catch(() => {});
           copyBtn.textContent = 'Copied ✓';
-          showToast('Copied to clipboard');
+          showToast('Install command copied');
           setTimeout(() => (copyBtn.textContent = 'Copy'), 1800);
         });
-        syncInstall();
 
-        // Interactive Workbench: Receipt X-Ray + WASM Box
-        const tabReceipt = document.getElementById('wb-tab-receipt');
-        const tabBox = document.getElementById('wb-tab-box');
-        const paneReceipt = document.getElementById('wb-receipt');
-        const paneBox = document.getElementById('wb-box');
-        const wbHint = document.getElementById('wb-hint');
-
-        tabReceipt.addEventListener('click', () => {
-          tabReceipt.classList.add('on');
-          tabBox.classList.remove('on');
-          tabReceipt.setAttribute('aria-selected', 'true');
-          tabBox.setAttribute('aria-selected', 'false');
-          paneReceipt.hidden = false;
-          paneBox.hidden = true;
-          wbHint.textContent = 'Hover or click any dotted phrase to inspect its source';
-        });
-        tabBox.addEventListener('click', () => {
-          tabBox.classList.add('on');
-          tabReceipt.classList.remove('on');
-          tabBox.setAttribute('aria-selected', 'true');
-          tabReceipt.setAttribute('aria-selected', 'false');
-          paneBox.hidden = false;
-          paneReceipt.hidden = true;
-          wbHint.textContent = 'Schema errors reject before any sats are spent';
+        document.querySelectorAll('[data-copy]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const text = btn.getAttribute('data-copy') || '';
+            await navigator.clipboard.writeText(text).catch(() => {});
+            const prev = btn.textContent;
+            btn.textContent = 'Copied ✓';
+            showToast('Command copied');
+            setTimeout(() => (btn.textContent = prev), 1500);
+          });
         });
 
+        // Receipt X-Ray interactions
         const demoXray = document.getElementById('demo-xray');
         const demoAnswer = document.getElementById('demo-answer');
         demoXray.addEventListener('change', () => demoAnswer.classList.toggle('dim', demoXray.checked));
@@ -427,7 +479,7 @@ https://overlay2.nektar.run</pre>
           });
         });
 
-        // Box toggle
+        // WASM Box Validator interactions
         const boxGood = document.getElementById('box-good');
         const boxBad = document.getElementById('box-bad');
         const boxStatus = document.getElementById('box-status');
@@ -451,8 +503,10 @@ https://overlay2.nektar.run</pre>
           boxStatus.innerHTML = '<span class="status-dot"></span>400 Schema Rejected · 0 sats paid';
           boxReq.textContent = '{\n  "box": "dose-guard",\n  "input": { "weightKg": -5, "hours": 6 }\n}';
           boxRes.textContent = '{\n  "status": 400,\n  "paidSats": 0,\n  "error": "input_schema_violation",\n  "reason": "weightKg must be >= 1"\n}';
-          boxFoot.textContent = 'Input schema is validated before HTTP 402 payment; malformed calls cost 0 sats.';
+          boxFoot.textContent = 'Input schema is validated before HTTP 402 payment; invalid calls cost 0 sats.';
         });
+
+        syncRole('ai', false);
       })();
     </script>
   </body>

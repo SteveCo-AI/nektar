@@ -14,9 +14,9 @@ import (
 )
 
 const verifyInspectorCSS = `
-:root{color-scheme:dark;--bg:#09090b;--surface:#111114;--card:#111114;--card2:#18181c;--border:rgba(255,255,255,.08);--border2:rgba(255,255,255,.15);--ink:#f4f4f5;--ink2:#d4d4d8;--mut:#a1a1aa;--mut2:#71717a;--amber:#f7991b;--green:#34d399;--red:#f87171;--cyan:#60a5fa}
+:root{color-scheme:dark;--bg:#161312;--surface:#221e1d;--card:#221e1d;--card2:#2b2624;--border:rgba(246,241,231,.09);--border2:rgba(246,241,231,.17);--ink:#f6f1e7;--ink2:#d8cfc2;--mut:#a3998d;--mut2:#7e756b;--amber:#f7991b;--green:#4ade80;--red:#f87171;--cyan:#60a5fa}
 *{box-sizing:border-box}
-body{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;max-width:740px;margin:2.2rem auto;padding:0 1.4rem 4rem;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased}
+body{font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;max-width:740px;margin:2.2rem auto;padding:0 1.4rem 4rem;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased}
 a{color:var(--amber);text-decoration:none}a:hover{text-decoration:underline}
 .top{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding-bottom:1.05rem;border-bottom:1px solid var(--border);margin-bottom:1.6rem}
 .brand-row{display:inline-flex;align-items:center;gap:.6rem}
@@ -55,7 +55,7 @@ a{color:var(--amber);text-decoration:none}a:hover{text-decoration:underline}
 .btn-link{background:none;border:none;color:var(--mut);font:inherit;font-size:.82rem;font-weight:500;cursor:pointer;padding:0;transition:color .14s}
 .btn-link:hover{color:var(--amber);text-decoration:none}
 .btn-link.accent{color:var(--amber)}
-.btn-pri{background:var(--amber);color:#09090b;border:none;border-radius:7px;padding:.4rem .9rem;font-size:.82rem;font-weight:600;cursor:pointer}
+.btn-pri{background:var(--amber);color:#161312;border:none;border-radius:7px;padding:.4rem .9rem;font-size:.82rem;font-weight:600;cursor:pointer}
 .btn-pri:hover{opacity:.92}
 .btn-sec{background:transparent;color:var(--ink2);border:1px solid var(--border2);border-radius:7px;padding:.35rem .75rem;font-size:.8rem;cursor:pointer}
 .btn-sec:hover{border-color:var(--amber);color:var(--ink)}
@@ -89,7 +89,7 @@ pre.box-out{margin:0;padding:.85rem 1rem;background:var(--card);border:1px solid
 @media(prefers-reduced-motion:reduce){*{transition-duration:.01ms!important}}
 `
 
-const nektarBrandSVG = `<svg viewBox="0 0 400 400" width="24" height="24" aria-hidden="true"><rect width="400" height="400" fill="#18181c" rx="88"/><path fill="#f7991b" d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z"/><circle cx="307" cy="78" r="38" fill="#f7991b"/><ellipse cx="163" cy="190" rx="20" ry="21" fill="#09090b"/><ellipse cx="231" cy="190" rx="20" ry="21" fill="#09090b"/><path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#09090b" stroke-width="24" stroke-linecap="round"/></svg>`
+const nektarBrandSVG = `<svg viewBox="0 0 400 400" width="24" height="24" aria-hidden="true"><rect width="400" height="400" fill="#221e1d" rx="88"/><path fill="#f7991b" d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z"/><circle cx="307" cy="78" r="38" fill="#f7991b"/><ellipse cx="163" cy="190" rx="20" ry="21" fill="#221e1d"/><ellipse cx="231" cy="190" rx="20" ry="21" fill="#221e1d"/><path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#221e1d" stroke-width="24" stroke-linecap="round"/></svg>`
 
 func safeJSONForScript(v any) string {
 	b, err := json.Marshal(v)

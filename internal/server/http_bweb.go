@@ -733,16 +733,16 @@ const fragmentVerifyPortalHTML = `<!doctype html><html lang="en"><head><meta cha
 <title>Verify Receipt · nektar</title>
 <meta name="referrer" content="no-referrer">
 <style>
-:root{color-scheme:dark;--bg:#09090b;--surf:#111114;--surf2:#18181c;--line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.15);--ink:#f4f4f5;--ink2:#d4d4d8;--mut:#a1a1aa;--amber:#f7991b;--ok:#34d399;--bad:#f87171}
+:root{color-scheme:dark;--bg:#161312;--surf:#221e1d;--surf2:#2b2624;--line:rgba(246,241,231,.09);--line2:rgba(246,241,231,.17);--ink:#f6f1e7;--ink2:#d8cfc2;--mut:#a3998d;--amber:#f7991b;--ok:#4ade80;--bad:#f87171}
 *{box-sizing:border-box}
-body{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;max-width:740px;margin:2.2rem auto;padding:0 1.4rem 4rem;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.62;-webkit-font-smoothing:antialiased}
+body{font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;max-width:740px;margin:2.2rem auto;padding:0 1.4rem 4rem;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.62;-webkit-font-smoothing:antialiased}
 .top{display:flex;align-items:center;justify-content:space-between;padding-bottom:1rem;border-bottom:1px solid var(--line);margin-bottom:1.6rem}
 .brand{display:inline-flex;align-items:center;gap:.6rem;font-weight:700;font-size:1.1rem;letter-spacing:-.03em;color:var(--ink);text-decoration:none}
 .brand svg{border-radius:6px}
 .sub{color:var(--mut);font-size:.9rem;margin:0 0 1.2rem}
 .bar{display:flex;gap:.55rem;background:var(--surf);border:1px solid var(--line2);border-radius:12px;padding:.55rem}
 .bar input{flex:1;min-width:0;background:transparent;border:0;color:var(--ink);padding:.45rem .6rem;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.86rem;outline:none}
-.bar button{background:var(--amber);color:#09090b;border:0;border-radius:8px;padding:.5rem 1.05rem;font:inherit;font-size:.86rem;font-weight:600;cursor:pointer}
+.bar button{background:var(--amber);color:#161312;border:0;border-radius:8px;padding:.5rem 1.05rem;font:inherit;font-size:.86rem;font-weight:600;cursor:pointer}
 .card{background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:1.15rem 1.25rem;margin-top:1.15rem}
 .st{display:inline-flex;align-items:center;gap:.45rem;font-size:.86rem;font-weight:600}
 .st .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
@@ -758,10 +758,10 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
 </style></head><body>
 <div class="top">
   <a class="brand" href="/">
-    <svg viewBox="0 0 400 400" width="24" height="24" aria-hidden="true"><rect width="400" height="400" fill="#18181c" rx="88"/><path fill="#f7991b" d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z"/><circle cx="307" cy="78" r="38" fill="#f7991b"/><ellipse cx="163" cy="190" rx="20" ry="21" fill="#09090b"/><ellipse cx="231" cy="190" rx="20" ry="21" fill="#09090b"/><path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#09090b" stroke-width="24" stroke-linecap="round"/></svg>
+    <svg viewBox="0 0 400 400" width="24" height="24" aria-hidden="true"><rect width="400" height="400" fill="#221e1d" rx="88"/><path fill="#f7991b" d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z"/><circle cx="307" cy="78" r="38" fill="#f7991b"/><ellipse cx="163" cy="190" rx="20" ry="21" fill="#221e1d"/><ellipse cx="231" cy="190" rx="20" ry="21" fill="#221e1d"/><path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#221e1d" stroke-width="24" stroke-linecap="round"/></svg>
     <span>nektar Verify</span>
   </a>
-  <a href="/docs/" style="color:var(--mut);text-decoration:none;font-size:.86rem">Docs</a>
+  <a href="/docs/" style="color:var(--mut);text-decoration:none;font-size:.86rem">Commands &amp; Docs</a>
 </div>
 <p class="sub">Verify any <code>nektarr1.*</code> Memory Receipt or <code>nektarx1.*</code> Box Receipt. Hash links keep your token out of URL paths and Referer headers.</p>
 <div class="bar">

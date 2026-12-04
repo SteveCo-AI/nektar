@@ -1,39 +1,45 @@
-/* Nektar Obsidian Design System — Unified tokens across Desktop, nektar.run & Verify */
+/* Nektar Espresso & Honey — Unified Local Operator UI Tokens
+ * Derived directly from logo.svg (#221e1d ground + #f7991b honey amber)
+ */
 html {
   scrollbar-gutter: stable;
-  background: #09090b;
+  background: #161312;
 }
 
-* {
+*,
+*::before,
+*::after {
   box-sizing: border-box;
 }
 
 :root {
   color-scheme: dark;
-  --bg: #09090b;
-  --surf: #111114;
-  --surf2: #18181c;
-  --hover: #1b1b20;
-  --line: rgb(255 255 255 / 8%);
-  --line2: rgb(255 255 255 / 15%);
-  --ink: #f4f4f5;
-  --ink2: #d4d4d8;
-  --mut: #a1a1aa;
-  --mut2: #71717a;
+  --bg: #161312;
+  --bg-deep: #110e0d;
+  --surf: #221e1d;
+  --surf2: #2b2624;
+  --hover: #332d2b;
+  --line: rgb(246 241 231 / 9%);
+  --line2: rgb(246 241 231 / 17%);
+  --ink: #f6f1e7;
+  --ink2: #d8cfc2;
+  --mut: #a3998d;
+  --mut2: #7e756b;
   --amber: #f7991b;
+  --amber-hi: #ffa938;
   --amber-soft: rgb(247 153 27 / 12%);
-  --amber-line: rgb(247 153 27 / 34%);
-  --ok: #34d399;
-  --ok-soft: rgb(52 211 153 / 12%);
-  --ok-line: rgb(52 211 153 / 30%);
+  --amber-line: rgb(247 153 27 / 36%);
+  --ok: #4ade80;
+  --ok-soft: rgb(74 222 128 / 11%);
+  --ok-line: rgb(74 222 128 / 32%);
   --bad: #f87171;
   --bad-soft: rgb(248 113 113 / 12%);
-  --bad-line: rgb(248 113 113 / 32%);
+  --bad-line: rgb(248 113 113 / 34%);
 
   /* Strict 3-size body scale */
   --text-sm: 13px;
   --text-body: 14px;
-  --text-heading: 18px;
+  --text-heading: 20px;
   --radius: 10px;
   --radius-lg: 14px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -43,14 +49,15 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--ink);
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  font-family: 'Plus Jakarta Sans', 'Segoe UI Variable', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
   font-size: var(--text-body);
-  line-height: 1.5;
-  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  line-height: 1.52;
   -webkit-font-smoothing: antialiased;
 }
 
-.mono {
+.mono,
+code,
+pre {
   font-family: 'JetBrains Mono', ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
   font-variant-numeric: tabular-nums;
 }

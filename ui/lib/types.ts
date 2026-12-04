@@ -847,7 +847,9 @@ export type VerifyReceiptPayload = {
   }
 }
 
-export type NavTab = 'memories' | 'market' | 'wallet' | 'settings'
+export type NavTab = 'overview' | 'memories' | 'apps' | 'market' | 'wallet' | 'commands' | 'system'
+
+export type RoleMode = 'ai' | 'operator'
 
 export type DrawerTarget =
   | { kind: 'memory'; item: FeedFragment }

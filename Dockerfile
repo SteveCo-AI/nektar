@@ -17,7 +17,6 @@ RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY module/ ./module/
-COPY integrations/hermes ./integrations/hermes
 COPY integrations/openclaw ./integrations/openclaw
 COPY skills/nektar-memory ./skills/nektar-memory
 COPY --from=ui-build /ui/dist/ ./internal/server/ui_dist/

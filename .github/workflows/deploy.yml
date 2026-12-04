@@ -132,20 +132,35 @@ jobs:
                 echo "site/ ready at /opt/nektar/site (webroot=${WEBROOT:-same})"
               fi
               if [ -f /opt/nektar/deploy/hetzner/Caddyfile.mainnet ] && [ -f /etc/caddy/Caddyfile ] && grep -q 'nektar\.run' /etc/caddy/Caddyfile; then
-                if command -v caddy >/dev/null 2>&1 && caddy validate --config /opt/nektar/deploy/hetzner/Caddyfile.mainnet >/dev/null 2>&1; then
+                if command -v caddy >/dev/null 2>&1 && caddy validate --config /opt/nektar/deploy/hetzner/Caddyfile.mainnet --adapter caddyfile; then
                   if ! cmp -s /opt/nektar/deploy/hetzner/Caddyfile.mainnet /etc/caddy/Caddyfile; then
-                    cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak
-                    cp /opt/nektar/deploy/hetzner/Caddyfile.mainnet /etc/caddy/Caddyfile
-                    if systemctl reload caddy 2>/dev/null || caddy reload --config /etc/caddy/Caddyfile 2>/dev/null; then
-                      echo "Updated and reloaded /etc/caddy/Caddyfile"
+                    cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak
+                    install -m 644 /opt/nektar/deploy/hetzner/Caddyfile.mainnet /etc/caddy/Caddyfile
+                    if ! (systemctl reload caddy || systemctl restart caddy); then
+                      echo "WARNING: Caddy reload/restart failed with new Caddyfile; journal:"
+                      journalctl -u caddy -n 20 --no-pager || true
+                      echo "Restoring previous /etc/caddy/Caddyfile..."
+                      cp -p /etc/caddy/Caddyfile.bak /etc/caddy/Caddyfile
+                      chmod 644 /etc/caddy/Caddyfile
+                      systemctl restart caddy
                     else
-                      echo "WARNING: Caddy reload failed; restoring previous /etc/caddy/Caddyfile"
-                      cp /etc/caddy/Caddyfile.bak /etc/caddy/Caddyfile
-                      systemctl reload caddy 2>/dev/null || true
+                      echo "Updated and reloaded /etc/caddy/Caddyfile"
                     fi
                   fi
                 else
                   echo "Skipping Caddyfile sync (caddy validate failed or caddy CLI unavailable)"
+                fi
+                if ! systemctl is-active --quiet caddy; then
+                  echo "Caddy not active; ensuring /etc/caddy/Caddyfile is readable and starting caddy..."
+                  chmod 644 /etc/caddy/Caddyfile
+                  systemctl restart caddy || {
+                    journalctl -u caddy -n 20 --no-pager || true
+                    if [ -f /etc/caddy/Caddyfile.bak ]; then
+                      cp -p /etc/caddy/Caddyfile.bak /etc/caddy/Caddyfile
+                      chmod 644 /etc/caddy/Caddyfile
+                      systemctl restart caddy
+                    fi
+                  }
                 fi
               fi
             }

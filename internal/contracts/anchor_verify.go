@@ -370,7 +370,7 @@ func checkConfirmationDepth(ctx context.Context, tracker chaintracker.ChainTrack
 	}
 	tip, tErr := tracker.CurrentHeight(ctx)
 	if tErr != nil {
-		return 0, &VerifyResult{OK: false, Settled: false, AnchorState: "mined", BlockHeight: blockHeight, Reason: "TrackerUnavailable", Detail: "header tip height error: " + tErr.Error()}
+		return 0, &VerifyResult{OK: false, Settled: false, AncestryVerified: true, AnchorState: "mined", BlockHeight: blockHeight, Reason: "TrackerUnavailable", Detail: "header tip height error: " + tErr.Error()}
 	}
 	var depth int
 	if tip >= blockHeight {
@@ -378,13 +378,14 @@ func checkConfirmationDepth(ctx context.Context, tracker chaintracker.ChainTrack
 	}
 	if depth < minDepth {
 		return depth, &VerifyResult{
-			OK:          false,
-			Settled:     false,
-			AnchorState: "mined",
-			BlockHeight: blockHeight,
-			Depth:       depth,
-			Reason:      "InsufficientDepth",
-			Detail:      fmt.Sprintf("anchor confirmation depth %d < required settleDepth %d", depth, minDepth),
+			OK:               false,
+			Settled:          false,
+			AncestryVerified: true,
+			AnchorState:      "mined",
+			BlockHeight:      blockHeight,
+			Depth:            depth,
+			Reason:           "InsufficientDepth",
+			Detail:           fmt.Sprintf("anchor confirmation depth %d < required settleDepth %d", depth, minDepth),
 		}
 	}
 	return depth, nil

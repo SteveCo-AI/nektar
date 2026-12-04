@@ -572,25 +572,12 @@ type BackupStatus = {
 }
 
 type EmbeddedHubState = {
-  role: 'spine' | 'leaf' | string
-  preset?: string
-  payeeIdentityKey?: string
-  fees?: {
-    submitWantSats?: number
-    submitOfferSats?: number
-    bboxSendSats?: number
-    egressSatsPer100Events?: number
-    egressMinTopupSats?: number
-  }
-  earnings?: {
-    totalEarnedSats: number
-    earned24hSats: number
-    minedEarnedSats: number
-    unminedFastSats: number
-    totalPayments: number
-    totalEgressDelivered: number
-    activeCreditAccounts: number
-  }
+  ready?: boolean
+  overlayOrigin?: string
+  topics?: string[]
+  lookups?: string[]
+  defaultBboxOffice?: string
+  defaultBstoreBucket?: string
 }
 
 type WithholdingWarning = {
@@ -769,12 +756,8 @@ export type DockClient = {
   note?: string
 }
 
-type HubFeeSummary = {
-  wantSats: number
-  offerSats: number
-  bboxSats: number
-  egressSatsPer100: number
-  minTopupSats: number
+export type HubFeeSummary = {
+  prices?: Record<string, number>
 }
 
 export type HubCatalogEntry = {
@@ -786,16 +769,85 @@ export type HubCatalogEntry = {
   latencyMs: number
   network?: string
   networkMismatch?: boolean
-  role?: 'spine' | 'leaf' | string
-  feePreset?: string
+  feePreset?: 'free' | 'termsroute' | string
   fees?: HubFeeSummary | null
   topics?: string[]
-  linkedHubs?: string[]
+  replicas?: number
   peersCount?: number
   error?: string
 }
 
-export type NavTab = 'home' | 'agents' | 'wallet' | 'settings'
+export type BoxCatalogItem = {
+  shard: string
+  name: string
+  version: string
+  commitHash: string
+  executionMode: string
+  callPriceSats: number
+  sellerPub: string
+  bboxOffice?: string
+  invokeUrl?: string
+  unsealUrl?: string
+  inputSchema?: unknown
+  outputSchema?: unknown
+  domains?: string[]
+  updatedAt?: number
+}
+
+export type VerifiedSpan = {
+  start: number
+  end: number
+  sourceIndex: number
+  text?: string
+}
+
+export type CitedSource = {
+  index: number
+  shard: string
+  seq: number
+  snippet?: string
+  matchedQuote?: string
+  settled?: boolean
+  anchorTxid?: string
+  authorHandle?: string
+  authorPub?: string
+  modelId?: string
+  createdAt?: number
+}
+
+export type VerifyReceiptPayload = {
+  ok?: boolean
+  kind?: 'memory' | 'box' | string
+  verdict?: 'green' | 'amber' | 'red' | string
+  reason?: string
+  truthNote?: string
+  receiptToken?: string
+  citationsChecked?: number
+  citationsMined?: number
+  verifiedSpans?: VerifiedSpan[]
+  sources?: CitedSource[]
+  receipt?: {
+    answer?: string
+    token?: string
+    verifyUrl?: string
+    modelId?: { provider?: string; release?: string }
+    // Box receipt fields
+    box?: string
+    skill?: string
+    version?: string
+    commitHash?: string
+    executionMode?: string
+    inputSha256?: string
+    outputSha256?: string
+    output?: string
+    paymentTxId?: string
+    paidSats?: number
+    sellerPub?: string
+    timestamp?: number
+  }
+}
+
+export type NavTab = 'memories' | 'market' | 'wallet' | 'settings'
 
 export type DrawerTarget =
   | { kind: 'memory'; item: FeedFragment }

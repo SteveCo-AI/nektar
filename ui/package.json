@@ -2,7 +2,7 @@
   "name": "nektar-dashboard-ui",
   "private": true,
   "version": "0.1.0",
-  "description": "One shared, verifiable brain for all your AI agents — encrypted, Git-versioned memory & BSV knowledge market.",
+  "description": "Nektar local workspace for verifiable AI Memories, Capsules, WASM Boxes, Hubs, and Receipts.",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,8 +12,6 @@
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "7.3.1",
-    "@types/d3-force": "^3.0.10",
-    "d3-force": "^3.0.1",
     "knip": "^6.49.0",
     "svelte": "5.57.3",
     "svelte-check": "^4.7.8",

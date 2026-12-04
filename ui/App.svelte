@@ -1,8 +1,19 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import type { DealFeedEntry, DockClient, DrawerTarget, FeedFragment, MarketTapeEvent, NavTab, PeerInfo, PulseSignal, Receipt, State } from './lib/types'
+  import type {
+    DealFeedEntry,
+    DockClient,
+    DrawerTarget,
+    FeedFragment,
+    MarketTapeEvent,
+    NavTab,
+    PeerInfo,
+    PulseSignal,
+    Receipt,
+    State
+  } from './lib/types'
   import { fmtSats } from './lib/format'
-  import { registerOperatorPrompter } from './lib/api'
+  import { operatorFetch, registerOperatorPrompter } from './lib/api'
   import './lib/appTheme.css'
   import {
     approveStarterPolicyAction,
@@ -10,31 +21,28 @@
     createAppEventSource,
     decideApprovalAction,
     forgetMemoryAction,
-    requestFaucetAction,
-    runQuickRecallAction,
-    shareUrlAction
+    requestFaucetAction
   } from './lib/appActions'
   import AuthGate from './components/AuthGate.svelte'
   import Sidebar from './components/Sidebar.svelte'
-  import MarketHome from './components/MarketHome.svelte'
-  import AgentsView from './components/AgentsView.svelte'
+  import MemoriesView from './components/MemoriesView.svelte'
+  import MarketView from './components/MarketView.svelte'
   import WalletView from './components/WalletView.svelte'
-  import NodeView from './components/NodeView.svelte'
+  import SettingsView from './components/SettingsView.svelte'
   import AppOverlays from './components/AppOverlays.svelte'
 
   let s = $state<State | null>(null)
   let dockedApps = $state<DockClient[]>([])
   let needsAuth = $state(false)
   let live = $state(false)
-  let tab = $state<NavTab>('home')
-  let settingsSub = $state<'hubs' | 'policy' | 'system'>('hubs')
-  let searchQuery = $state('')
-  let sellInputEl = $state<HTMLTextAreaElement | null>(null)
-  let buyInputEl = $state<HTMLTextAreaElement | null>(null)
-  let prefillBuy = $state<{ domain: string; sats: number; seq: number } | null>(null)
-  let prefillSeq = 0
+  let tab = $state<NavTab>('memories')
+  let settingsSub = $state<'hubs' | 'system'>('hubs')
+  let marketModeReq = $state<{ mode: 'buy' | 'sell' | 'box'; domain?: string; sats?: number; seq: number } | null>(null)
+  let marketModeSeq = 0
+  let hashVerifyToken = $state<string>('')
   let drawer = $state<DrawerTarget>(null)
   let paletteOpen = $state(false)
+  let paletteInitialMode = $state<'cmd' | 'ask'>('cmd')
   let dockOpen = $state(false)
   let capsuleFile = $state<File | null>(null)
   let ingestOpen = $state(false)
@@ -47,7 +55,6 @@
   let toast = $state<{ msg: string; isErr: boolean } | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | null = null
 
-  // Real-time SSE market pulse signal for kinetic animations
   let pulse = $state<PulseSignal | null>(null)
   let pulseSeq = 0
   let loadDebounce: ReturnType<typeof setTimeout> | null = null
@@ -57,7 +64,6 @@
     pulse = { seq: pulseSeq, event, ts: Date.now(), tape }
   }
 
-  // In-app operator token & confirm modal state (zero window.prompt / window.confirm)
   let modalMode = $state<'none' | 'token' | 'confirm'>('none')
   let modalTitle = $state('')
   let modalDetail = $state('')
@@ -71,7 +77,7 @@
   }
 
   function promptOperator(reason: string): Promise<string | null> {
-    modalTitle = 'Operator Authorization'
+    modalTitle = 'Operator authorization'
     modalDetail = reason
     modalMode = 'token'
     return new Promise((resolve) => {
@@ -108,10 +114,7 @@
       if (!r.ok) throw new Error(`state ${r.status}`)
       needsAuth = false
       s = await r.json()
-      document.title =
-        s && s.receipts.earned > 0
-          ? `${fmtSats(s.receipts.earned)} sats · Nektar`
-          : 'Nektar — Verifiable AI Agent Memory & Knowledge Market'
+      document.title = s && s.treasury.sats > 0 ? `${fmtSats(s.treasury.sats)} sats · nektar` : 'nektar · Verifiable AI Memory'
     } catch (e) {
       showToast(String(e), true)
     }
@@ -127,20 +130,10 @@
 
   const actionDeps = { showToast, askConfirm, load }
 
-  function focusSell() {
-    tab = 'home'
-    setTimeout(() => sellInputEl?.focus(), 25)
-  }
-
-  function focusBuy() {
-    tab = 'home'
-    setTimeout(() => buyInputEl?.focus(), 25)
-  }
-
-  function quickBuyTopic(domain: string, sats: number) {
-    tab = 'home'
-    prefillSeq += 1
-    prefillBuy = { domain, sats, seq: prefillSeq }
+  function focusMarket(mode: 'buy' | 'sell' | 'box', domain?: string, sats?: number) {
+    tab = 'market'
+    marketModeSeq += 1
+    marketModeReq = { mode, domain, sats, seq: marketModeSeq }
   }
 
   async function requestFaucet() {
@@ -152,15 +145,41 @@
     }
   }
 
-  function openAbout() {
-    settingsSub = 'system'
-    tab = 'settings'
-  }
-
   function openMemoryRepo(repoName: string) {
-    tab = 'agents'
+    tab = 'memories'
     openRepoSeq += 1
     openRepoRequest = { repo: repoName, seq: openRepoSeq }
+  }
+
+  function openPalette(mode: 'cmd' | 'ask' = 'cmd') {
+    paletteInitialMode = mode
+    paletteOpen = true
+  }
+
+  function readHashToken() {
+    const raw = decodeURIComponent((window.location.hash || '').replace(/^#/, '').trim())
+    if (raw.startsWith('nektarr1.') || raw.startsWith('nektarx1.')) {
+      hashVerifyToken = raw
+      tab = 'memories'
+    }
+  }
+
+  async function resumeSpendGuard() {
+    if (s?.autonomy?.killSwitch) {
+      const r = await operatorFetch('POST', '/v1/automation/kill', { enabled: false }, 'Resume autonomous trading')
+      if (r && r.ok) {
+        showToast('Trading resumed')
+        await load()
+      }
+      return
+    }
+    if (s?.autonomy?.watchdog?.spendPaused) {
+      const r = await operatorFetch('POST', '/v1/autonomy/reset', {}, 'Reset safety watchdog')
+      if (r && r.ok) {
+        showToast('Safety watchdog reset')
+        await load()
+      }
+    }
   }
 
   function handleDragEnter(e: DragEvent) {
@@ -169,29 +188,23 @@
       dragDepth += 1
     }
   }
-
   function handleDragOver(e: DragEvent) {
-    if (e.dataTransfer?.types?.includes('Files')) {
-      e.preventDefault()
-    }
+    if (e.dataTransfer?.types?.includes('Files')) e.preventDefault()
   }
-
   function handleDragLeave(e: DragEvent) {
     if (e.dataTransfer?.types?.includes('Files')) {
       e.preventDefault()
       dragDepth = Math.max(0, dragDepth - 1)
     }
   }
-
   function handleDrop(e: DragEvent) {
     dragDepth = 0
     const list = Array.from(e.dataTransfer?.files ?? [])
     if (list.length === 0) return
     e.preventDefault()
     const nkt = list.find((f) => f.name.toLowerCase().endsWith('.nkt'))
-    if (nkt) {
-      capsuleFile = nkt
-    } else {
+    if (nkt) capsuleFile = nkt
+    else {
       ingestFiles = list
       ingestOpen = true
     }
@@ -200,14 +213,16 @@
   const commands = $derived(
     buildAppCommands({
       s,
-      focusBuy,
-      focusSell,
+      focusMarket: (m) => focusMarket(m),
       setTab: (t) => (tab = t),
       openHubs: () => {
         settingsSub = 'hubs'
         tab = 'settings'
       },
-      openAbout,
+      openSystem: () => {
+        settingsSub = 'system'
+        tab = 'settings'
+      },
       openDock: () => (dockOpen = true),
       openIngest: () => {
         ingestFiles = []
@@ -215,10 +230,8 @@
       },
       openCapsulePicker: () => overlaysRef?.openCapsulePicker(),
       openMemoryRepo,
-      runQuickRecall: () => void runQuickRecallAction(actionDeps),
       requestFaucet: () => void requestFaucet(),
-      approveStarterPolicy: () => void approveStarterPolicyAction(s?.network, actionDeps),
-      shareUrl: (u) => void shareUrlAction(u, showToast)
+      approveStarterPolicy: () => void approveStarterPolicyAction(s?.network, actionDeps)
     })
   )
 
@@ -237,37 +250,42 @@
     const cur = drawer
     if (!cur || !s) return cur
     if (cur.kind === 'memory') {
-      const target = cur.item
-      const fresh = (s.feed ?? []).find((f) => f.shard === target.shard && f.seq === target.seq)
+      const fresh = (s.feed ?? []).find((f) => f.shard === cur.item.shard && f.seq === cur.item.seq)
       return fresh ? { kind: 'memory', item: fresh } : cur
     }
     if (cur.kind === 'receipt') {
-      const target = cur.item
-      const fresh = (s.receipts?.list ?? []).find((r) => r.url === target.url || (r.seq === target.seq && r.at === target.at))
+      const fresh = (s.receipts?.list ?? []).find((r) => r.url === cur.item.url || (r.seq === cur.item.seq && r.at === cur.item.at))
       return fresh ? { kind: 'receipt', item: fresh } : cur
     }
     if (cur.kind === 'deal') {
-      const target = cur.item
-      const fresh = (s.automation?.deals ?? []).find((d) => d.op === target.op)
+      const fresh = (s.automation?.deals ?? []).find((d) => d.op === cur.item.op)
       return fresh ? { kind: 'deal', item: fresh } : cur
     }
     if (cur.kind === 'peer') {
-      const target = cur.item
-      const fresh = (s.net?.peers ?? []).find((p) => p.pub === target.pub)
+      const fresh = (s.net?.peers ?? []).find((p) => p.pub === cur.item.pub)
       return fresh ? { kind: 'peer', item: fresh } : cur
     }
     return cur
   })
 
+  const dockedCount = $derived(dockedApps.filter((c) => c.docked).length)
+  const detectedUndocked = $derived(dockedApps.filter((c) => c.detected && !c.docked).length)
+  const pendingApprovals = $derived(s?.automation?.pending ?? [])
+  const killSwitchOn = $derived(Boolean(s?.autonomy?.killSwitch))
+  const watchdogPaused = $derived(Boolean(s?.autonomy?.watchdog?.spendPaused))
+
   function onGlobalKey(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault()
-      paletteOpen = !paletteOpen
+      if (paletteOpen) paletteOpen = false
+      else openPalette('cmd')
     }
   }
 
   onMount(() => {
     registerOperatorPrompter(promptOperator)
+    readHashToken()
+    window.addEventListener('hashchange', readHashToken)
     const onVisibility = () => {
       if (document.visibilityState === 'visible' && !needsAuth) {
         scheduleLoad()
@@ -283,6 +301,7 @@
       }
     })()
     return () => {
+      window.removeEventListener('hashchange', readHashToken)
       document.removeEventListener('visibilitychange', onVisibility)
       es?.close()
       if (loadDebounce) clearTimeout(loadDebounce)
@@ -308,77 +327,100 @@
     }}
   />
 {:else if !s}
-  <div class="boot">loading nektar…</div>
+  <div class="boot">Starting nektar…</div>
 {:else}
   <div class="shell">
     <Sidebar
       {tab}
       {live}
-      aboutActive={tab === 'settings' && settingsSub === 'system'}
-      pendingApprovals={s.automation?.pending.length ?? 0}
+      network={s.network}
+      {dockedCount}
+      {detectedUndocked}
+      pendingApprovals={pendingApprovals.length}
       connectedHubs={s.net.hosts?.length ?? 0}
       onSelect={(t) => (tab = t)}
-      onOpenPalette={() => (paletteOpen = true)}
-      onOpenAbout={openAbout}
+      onOpenDock={() => (dockOpen = true)}
+      onOpenPalette={openPalette}
     />
 
     <main class="center">
-      {#if tab === 'home'}
-        <MarketHome
+      {#if killSwitchOn || watchdogPaused}
+        <div class="global-alert bad" role="alert">
+          <span>
+            <strong>{killSwitchOn ? 'Trading paused' : 'Safety pause active'}:</strong>
+            {killSwitchOn ? 'Autonomous buying and selling are turned off.' : (s.autonomy?.watchdog?.pausedReason || 'Safety breaker tripped.')}
+          </span>
+          <button class="alert-btn bad" onclick={() => void resumeSpendGuard()}>
+            {killSwitchOn ? 'Resume' : 'Reset'}
+          </button>
+        </div>
+      {/if}
+
+      {#if pendingApprovals.length > 0}
+        <div class="global-alert amber" role="status">
+          <div class="ap-info">
+            <strong>Approval needed:</strong>
+            <span>{pendingApprovals[0].reason || 'Pending trade request'}</span>
+            {#if pendingApprovals[0].maxExtraSats > 0}
+              <span class="num">({fmtSats(pendingApprovals[0].maxExtraSats)} sats)</span>
+            {/if}
+            {#if pendingApprovals.length > 1}
+              <span class="mut">+{pendingApprovals.length - 1} more</span>
+            {/if}
+          </div>
+          <div class="ap-acts">
+            <button class="alert-btn amber" onclick={() => void decideApprovalAction(pendingApprovals[0].id, true, actionDeps)}>Approve</button>
+            <button class="alert-btn ghost" onclick={() => void decideApprovalAction(pendingApprovals[0].id, false, actionDeps)}>Deny</button>
+          </div>
+        </div>
+      {/if}
+
+      {#if tab === 'memories'}
+        <MemoriesView
           {s}
-          {live}
           {pulse}
-          {dockedApps}
-          {searchQuery}
+          {dockedCount}
+          {detectedUndocked}
           {faucetBusy}
-          {prefillBuy}
-          bind:sellInputEl
-          bind:buyInputEl
-          onSearch={(q) => (searchQuery = q)}
-          onOpenPalette={() => (paletteOpen = true)}
+          initialVerifyToken={hashVerifyToken}
+          {openRepoRequest}
+          onClearVerifyToken={() => (hashVerifyToken = '')}
           onOpenDock={() => (dockOpen = true)}
-          onApproveStarter={() => void approveStarterPolicyAction(s?.network, actionDeps)}
-          onRefresh={load}
-          onToast={showToast}
-          onLocalPulse={emitPulse}
-          onNavigate={(t) => (tab = t)}
-          onRequestFaucet={() => void requestFaucet()}
-          onDecideApproval={(id, ok) => void decideApprovalAction(id, ok, actionDeps)}
-          onInspectDeal={(d: DealFeedEntry) => (drawer = { kind: 'deal', item: d })}
-          onInspectPeer={(p: PeerInfo) => (drawer = { kind: 'peer', item: p })}
-          onInspectReceipt={(r: Receipt) => (drawer = { kind: 'receipt', item: r })}
-        />
-      {:else if tab === 'agents'}
-        <AgentsView
-          {s}
-          {live}
-          {pulse}
-          {dockedApps}
-          {searchQuery}
-          onSearch={(q) => (searchQuery = q)}
-          onOpenDock={() => (dockOpen = true)}
-          onRefresh={load}
-          onRefreshDock={loadDock}
-          onToast={showToast}
-          onQuickBuyTopic={quickBuyTopic}
-          onInspectMemory={(m: FeedFragment) => (drawer = { kind: 'memory', item: m })}
-          onInspectReceipt={(r: Receipt) => (drawer = { kind: 'receipt', item: r })}
-          onInspectDeal={(d: DealFeedEntry) => (drawer = { kind: 'deal', item: d })}
-          onInspectPeer={(p: PeerInfo) => (drawer = { kind: 'peer', item: p })}
-          onForgetMemory={(sh, seq) => void forgetMemoryAction(sh, seq, actionDeps)}
-          onDecideApproval={(id, ok) => void decideApprovalAction(id, ok, actionDeps)}
-          onShareUrl={(u) => void shareUrlAction(u, showToast)}
-          onInspectCapsuleFile={(f) => (capsuleFile = f)}
           onOpenIngest={() => {
             ingestFiles = []
             ingestOpen = true
           }}
-          {openRepoRequest}
+          onOpenCapsulePicker={() => overlaysRef?.openCapsulePicker()}
+          onRequestFaucet={() => void requestFaucet()}
+          onSellMemory={(repo) => focusMarket('sell', repo)}
+          onInspectMemory={(m: FeedFragment) => (drawer = { kind: 'memory', item: m })}
+          onInspectReceipt={(r: Receipt) => (drawer = { kind: 'receipt', item: r })}
+          onForgetMemory={(sh, seq) => void forgetMemoryAction(sh, seq, actionDeps)}
+          onRefresh={load}
+          onToast={showToast}
+        />
+      {:else if tab === 'market'}
+        <MarketView
+          {s}
+          {pulse}
+          modeRequest={marketModeReq}
+          onInspectDeal={(d: DealFeedEntry) => (drawer = { kind: 'deal', item: d })}
+          onInspectPeer={(p: PeerInfo) => (drawer = { kind: 'peer', item: p })}
+          onInspectReceipt={(r: Receipt) => (drawer = { kind: 'receipt', item: r })}
+          onRefresh={load}
+          onToast={showToast}
         />
       {:else if tab === 'wallet'}
         <WalletView {s} {pulse} onRefresh={load} onToast={showToast} onConfirm={askConfirm} />
       {:else}
-        <NodeView {s} {live} {pulse} bind:sub={settingsSub} onRefresh={load} onToast={showToast} onConfirm={askConfirm} onOpenDock={() => (dockOpen = true)} />
+        <SettingsView
+          {s}
+          {live}
+          {pulse}
+          bind:sub={settingsSub}
+          onRefresh={load}
+          onToast={showToast}
+        />
       {/if}
     </main>
   </div>
@@ -388,8 +430,8 @@
     {dragDepth}
     drawer={liveDrawer}
     {pulse}
-    reputation={s.reputation}
     {paletteOpen}
+    initialPaletteMode={paletteInitialMode}
     {commands}
     repos={s.repos ?? []}
     watchedRepos={s.watchedRepos ?? []}
@@ -436,37 +478,73 @@
     place-items: center;
     min-height: 100vh;
     color: var(--mut);
-    font-size: 0.9rem;
+    font-size: var(--text-body);
   }
-  /* Unified Full-Width Geometry Across Market, Agents, Wallet & Settings */
   .shell {
     display: grid;
-    grid-template-columns: 204px minmax(0, 1fr);
+    grid-template-columns: 196px minmax(0, 1fr);
     min-height: 100vh;
-    max-width: 1420px;
+    max-width: 1280px;
     margin: 0 auto;
-    padding: 0 0.75rem;
   }
   .center {
     min-width: 0;
+    display: flex;
+    flex-direction: column;
     min-height: 100vh;
-    border-left: 1px solid var(--line);
-    border-right: 1px solid var(--line);
   }
-  @media (max-width: 1100px) and (min-width: 721px) {
-    .shell {
-      grid-template-columns: 68px minmax(0, 1fr);
-      padding: 0 0.5rem;
-    }
+  .global-alert {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    padding: 0.65rem 1.5rem;
+    font-size: var(--text-sm);
+    border-bottom: 1px solid var(--line);
+  }
+  .global-alert.bad {
+    background: var(--bad-soft);
+    border-bottom-color: var(--bad-line);
+    color: #fecaca;
+  }
+  .global-alert.amber {
+    background: var(--amber-soft);
+    border-bottom-color: var(--amber-line);
+    color: #fde68a;
+  }
+  .ap-info {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+  .ap-acts {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+  .alert-btn {
+    border: 0;
+    border-radius: 7px;
+    padding: 0.3rem 0.75rem;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .alert-btn.bad { background: var(--bad); color: #09090b; }
+  .alert-btn.amber { background: var(--amber); color: #09090b; }
+  .alert-btn.ghost {
+    background: transparent;
+    border: 1px solid var(--line2);
+    color: var(--ink);
+  }
+  .mut { color: var(--mut); }
+
+  @media (max-width: 960px) and (min-width: 721px) {
+    .shell { grid-template-columns: 64px minmax(0, 1fr); }
   }
   @media (max-width: 720px) {
-    .shell {
-      grid-template-columns: 1fr;
-      padding: 0 0 60px;
-    }
-    .center {
-      border-left: 0;
-      border-right: 0;
-    }
+    .shell { grid-template-columns: 1fr; padding-bottom: 64px; }
   }
 </style>

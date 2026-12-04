@@ -1,0 +1,401 @@
+<script lang="ts">
+  import type { CitedSource, VerifyReceiptPayload } from '../lib/types'
+  import { prettyMemoryName, shortHash } from '../lib/format'
+
+  interface Props {
+    data: VerifyReceiptPayload
+    token?: string
+    verifyUrl?: string
+    compact?: boolean
+    onToast?: (msg: string, isErr?: boolean) => void
+  }
+
+  let { data, token = '', verifyUrl = '', compact = false, onToast }: Props = $props()
+
+  let xray = $state(false)
+  let activeCite = $state<number | null>(null)
+  let showProof = $state(false)
+
+  const isBox = $derived(data.kind === 'box' || (token || data.receiptToken || '').startsWith('nektarx1.'))
+  const effectiveToken = $derived(token || data.receiptToken || data.receipt?.token || '')
+  const effectiveUrl = $derived(
+    verifyUrl || data.receipt?.verifyUrl || (effectiveToken ? `/v1/verify/${encodeURIComponent(effectiveToken)}` : '')
+  )
+
+  const verdictColor = $derived(
+    data.verdict === 'green' ? 'ok' : data.verdict === 'amber' ? 'amber' : 'bad'
+  )
+
+  const verdictLabel = $derived(
+    isBox
+      ? data.verdict === 'green'
+        ? 'Verified Box Receipt'
+        : 'Box Verification Failed'
+      : data.verdict === 'green'
+        ? 'Verified · Anchored'
+        : data.verdict === 'amber'
+          ? 'Verified · Local'
+          : 'Unverified'
+  )
+
+  type Segment = { verified: boolean; text: string; sourceIndex?: number }
+
+  const segments = $derived.by<Segment[]>(() => {
+    const answer = data.receipt?.answer ?? ''
+    if (!answer) return []
+    const spans = (data.verifiedSpans ?? []).slice().sort((a, b) => a.start - b.start)
+    if (!spans.length) return [{ verified: false, text: answer }]
+    const out: Segment[] = []
+    let pos = 0
+    for (const sp of spans) {
+      if (sp.start < pos || sp.end > answer.length) continue
+      if (sp.start > pos) out.push({ verified: false, text: answer.slice(pos, sp.start) })
+      out.push({ verified: true, text: answer.slice(sp.start, sp.end), sourceIndex: sp.sourceIndex })
+      pos = sp.end
+    }
+    if (pos < answer.length) out.push({ verified: false, text: answer.slice(pos) })
+    return out
+  })
+
+  const sources = $derived<CitedSource[]>(data.sources ?? [])
+
+  async function copy(val: string, label: string) {
+    if (!val) return
+    await navigator.clipboard.writeText(val).catch(() => {})
+    onToast?.(`${label} copied`)
+  }
+</script>
+
+<div class="xray-card" class:compact>
+  <div class="x-head">
+    <span class="status {verdictColor}">
+      <span class="sdot"></span>
+      {verdictLabel}
+    </span>
+    <div class="x-actions">
+      {#if !isBox && segments.some((s) => s.verified)}
+        <label class="xray-toggle">
+          <input type="checkbox" bind:checked={xray} />
+          <span>Dim AI phrasing</span>
+        </label>
+      {/if}
+      {#if effectiveToken}
+        <button type="button" class="link-btn" onclick={() => copy(effectiveToken, 'Receipt token')}>
+          Copy receipt
+        </button>
+      {/if}
+      {#if effectiveUrl}
+        <a class="link-btn accent" href={effectiveUrl} target="_blank" rel="noreferrer">Open verify ↗</a>
+      {/if}
+    </div>
+  </div>
+
+  {#if isBox}
+    <div class="box-summary">
+      <div class="box-title">
+        <strong>{data.receipt?.box || data.receipt?.skill || 'WASM Box'}</strong>
+        {#if data.receipt?.version}<span class="mut">v{data.receipt.version}</span>{/if}
+        {#if data.receipt?.executionMode}<span class="mut">· {data.receipt.executionMode}</span>{/if}
+        {#if data.receipt?.paidSats}<span class="num mut">· {data.receipt.paidSats} sats</span>{/if}
+      </div>
+      {#if data.receipt?.output}
+        <pre class="box-out mono">{data.receipt.output}</pre>
+      {/if}
+    </div>
+  {:else if data.receipt?.answer}
+    <p class="answer" class:xray-on={xray}>
+      {#each segments as seg}
+        {#if seg.verified}
+          <button
+            type="button"
+            class="v-word"
+            class:active={activeCite === seg.sourceIndex}
+            onmouseenter={() => (activeCite = seg.sourceIndex ?? null)}
+            onmouseleave={() => (activeCite = null)}
+            onclick={() => (activeCite = activeCite === seg.sourceIndex ? null : (seg.sourceIndex ?? null))}
+          >
+            {seg.text}
+          </button>
+        {:else}
+          <span class="ai-glue">{seg.text}</span>
+        {/if}
+      {/each}
+    </p>
+  {:else if data.reason}
+    <p class="reason">{data.reason}</p>
+  {/if}
+
+  {#if sources.length > 0}
+    <div class="sources">
+      {#each sources as src}
+        <div
+          class="src-row"
+          class:glow={activeCite === src.index}
+          onmouseenter={() => (activeCite = src.index)}
+          onmouseleave={() => (activeCite = null)}
+          role="listitem"
+        >
+          <div class="src-top">
+            <span class="src-mem">{prettyMemoryName(src.shard)}</span>
+            <span class="src-meta">
+              {#if src.authorHandle}{src.authorHandle} · {/if}
+              {src.settled ? 'Anchored ✓' : 'Recorded locally'}
+            </span>
+          </div>
+          {#if src.snippet}
+            <p class="src-snip">{src.snippet}</p>
+          {/if}
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  <div class="x-foot">
+    <p class="honesty">
+      {data.truthNote || 'Proofs establish recorded, unaltered, and derivable, never objective truth.'}
+    </p>
+    <button type="button" class="proof-toggle" onclick={() => (showProof = !showProof)}>
+      {showProof ? 'Hide cryptographic proof ▾' : 'Cryptographic proof ▸'}
+    </button>
+  </div>
+
+  {#if showProof}
+    <dl class="proof-kv mono">
+      {#if effectiveToken}
+        <dt>Receipt</dt>
+        <dd>{shortHash(effectiveToken, 24, 14)}</dd>
+      {/if}
+      {#if data.reason}
+        <dt>Check</dt>
+        <dd>{data.reason}</dd>
+      {/if}
+      {#if data.citationsChecked !== undefined}
+        <dt>Citations</dt>
+        <dd>{data.citationsChecked} checked · {data.citationsMined ?? 0} anchored</dd>
+      {/if}
+      {#if data.receipt?.inputSha256}
+        <dt>Input hash</dt>
+        <dd>{shortHash(data.receipt.inputSha256, 16, 10)}</dd>
+      {/if}
+      {#if data.receipt?.outputSha256}
+        <dt>Output hash</dt>
+        <dd>{shortHash(data.receipt.outputSha256, 16, 10)}</dd>
+      {/if}
+      {#if data.receipt?.paymentTxId}
+        <dt>Payment TX</dt>
+        <dd>{shortHash(data.receipt.paymentTxId, 16, 10)}</dd>
+      {/if}
+      {#if data.receipt?.commitHash}
+        <dt>Box commit</dt>
+        <dd>{shortHash(data.receipt.commitHash, 16, 10)}</dd>
+      {/if}
+    </dl>
+  {/if}
+</div>
+
+<style>
+  .xray-card {
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    padding: 1rem 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+  }
+  .xray-card.compact {
+    padding: 0.85rem 0.95rem;
+  }
+  .x-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.42rem;
+    font-size: var(--text-sm);
+    font-weight: 600;
+  }
+  .sdot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+  .status.ok { color: var(--ok); }
+  .status.amber { color: var(--amber); }
+  .status.bad { color: var(--bad); }
+  .x-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.9rem;
+    flex-wrap: wrap;
+  }
+  .xray-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: var(--text-sm);
+    color: var(--mut);
+    cursor: pointer;
+    user-select: none;
+  }
+  .xray-toggle input {
+    accent-color: var(--amber);
+    margin: 0;
+  }
+  .link-btn {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--mut);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    cursor: pointer;
+    text-decoration: none;
+    transition: color 140ms var(--ease);
+  }
+  .link-btn:hover { color: var(--ink); }
+  .link-btn.accent { color: var(--amber); }
+  .answer {
+    margin: 0;
+    font-size: 15px;
+    line-height: 1.72;
+    color: var(--ink);
+  }
+  .v-word {
+    background: none;
+    border: 0;
+    border-bottom: 1.5px dotted var(--amber);
+    color: var(--ink);
+    font: inherit;
+    padding: 0 1px 1px;
+    border-radius: 2px;
+    cursor: pointer;
+    transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+  }
+  .v-word:hover,
+  .v-word.active {
+    border-bottom-style: solid;
+    background: var(--amber-soft);
+  }
+  .ai-glue {
+    transition: opacity 180ms var(--ease);
+  }
+  .answer.xray-on .ai-glue {
+    opacity: 0.22;
+  }
+  .reason {
+    margin: 0;
+    color: var(--ink2);
+    font-size: var(--text-body);
+  }
+  .box-summary {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+  .box-title {
+    display: flex;
+    align-items: baseline;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+    font-size: var(--text-body);
+  }
+  .box-out {
+    margin: 0;
+    padding: 0.7rem 0.85rem;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: var(--text-sm);
+    color: var(--ink2);
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .sources {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--line);
+    padding-top: 0.55rem;
+  }
+  .src-row {
+    padding: 0.55rem 0.65rem;
+    border-left: 2px solid transparent;
+    border-radius: 0 6px 6px 0;
+    transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+  }
+  .src-row.glow {
+    border-left-color: var(--amber);
+    background: var(--amber-soft);
+  }
+  .src-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: var(--text-sm);
+  }
+  .src-mem {
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .src-meta {
+    color: var(--mut);
+    font-size: 12px;
+  }
+  .src-snip {
+    margin: 0.25rem 0 0;
+    font-size: var(--text-sm);
+    color: var(--mut);
+    line-height: 1.5;
+  }
+  .x-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    padding-top: 0.55rem;
+    border-top: 1px solid var(--line);
+  }
+  .honesty {
+    margin: 0;
+    font-size: 12px;
+    color: var(--mut2);
+    max-width: 56ch;
+  }
+  .proof-toggle {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--mut);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .proof-toggle:hover { color: var(--ink); }
+  .proof-kv {
+    margin: 0;
+    padding: 0.7rem 0.85rem;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    display: grid;
+    grid-template-columns: 110px minmax(0, 1fr);
+    gap: 0.3rem 0.75rem;
+    font-size: 12px;
+  }
+  .proof-kv dt { color: var(--mut2); }
+  .proof-kv dd {
+    margin: 0;
+    color: var(--ink2);
+    word-break: break-all;
+  }
+  .mut { color: var(--mut); }
+</style>

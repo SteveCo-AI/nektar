@@ -52,25 +52,6 @@ export interface AppCommandItem {
   run: () => void
 }
 
-export async function runQuickRecallAction(deps: AppActionDeps): Promise<void> {
-  const rec = await postJSON<{ items?: Array<{ shard: string; seq: number; text?: string }> }>('/v1/tools/recall', { limit: 5 })
-  if (!rec.ok) {
-    deps.showToast(rec.data.error ?? 'Recall failed', true)
-    return
-  }
-  const items = rec.data.items ?? []
-  if (items.length > 0 && items[0].text) {
-    const g = await postJSON('/v1/tools/groundedAnswer', {
-      claims: [{ text: items[0].text.slice(0, 140), cites: [{ shard: items[0].shard, seq: items[0].seq }] }]
-    })
-    if (g.ok) deps.showToast('Issued first verifiable receipt ✓')
-    else deps.showToast(g.data.error ?? 'Grounding failed', true)
-  } else {
-    deps.showToast('No memories yet — sell or save a fact first.', true)
-  }
-  await deps.load()
-}
-
 export async function requestFaucetAction(deps: AppActionDeps): Promise<void> {
   const r = await fetch('/v1/onboard/faucet', { method: 'POST' })
   const j = (await r.json().catch(() => ({}))) as { sats?: number; error?: string }
@@ -78,7 +59,7 @@ export async function requestFaucetAction(deps: AppActionDeps): Promise<void> {
     deps.showToast(j.error ?? `Faucet failed (${r.status})`, true)
     return
   }
-  deps.showToast(`Received +${fmtSats(j.sats ?? 2000)} test sats ✓`)
+  deps.showToast(`Received +${fmtSats(j.sats ?? 2000)} test sats`)
   await deps.load()
 }
 
@@ -89,23 +70,23 @@ export async function approveStarterPolicyAction(network: string | undefined, de
     if (!ok) return
     body.confirm = 'I_UNDERSTAND'
   }
-  const r = await operatorFetch('POST', '/v1/onboard/policy-preset', body, 'Approve starter Buyer + Seller policy')
+  const r = await operatorFetch('POST', '/v1/onboard/policy-preset', body, 'Approve starter trading policy')
   if (!r) return
   const j = (await r.json().catch(() => ({}))) as { policyId?: string; error?: string }
   if (!r.ok) deps.showToast(j.error ?? `Approval failed (${r.status})`, true)
   else {
-    deps.showToast(`Enabled ${j.policyId ?? 'starter'} policy ✓`)
+    deps.showToast('Trading policy enabled')
     await deps.load()
   }
 }
 
 export async function forgetMemoryAction(shard: string, seq: number, deps: AppActionDeps): Promise<void> {
-  const ok = await deps.askConfirm('Forget & Shred Memory', `Shred local plaintext of #${shard}:${seq}? On-chain hash stays intact.`)
+  const ok = await deps.askConfirm('Forget memory entry', `Erase local plaintext of ${shard} (#${seq})? Its on-chain hash stays intact.`)
   if (!ok) return
   const r = await postJSON('/v1/tools/forget', { shard, seq })
   if (!r.ok) deps.showToast(r.data.error ?? `Forget failed (${r.status})`, true)
   else {
-    deps.showToast(`Shredded #${shard}:${seq}`)
+    deps.showToast(`Removed local entry from ${shard}`)
     await deps.load()
   }
 }
@@ -122,58 +103,50 @@ export async function decideApprovalAction(id: string, approve: boolean, deps: A
     const j = (await r.json().catch(() => ({}))) as { error?: string }
     deps.showToast(j.error ?? `Decision rejected (${r.status})`, true)
   } else {
-    deps.showToast(approve ? 'Deal approved ✓' : 'Deal denied')
+    deps.showToast(approve ? 'Deal approved' : 'Deal denied')
     await deps.load()
   }
 }
 
 export async function shareUrlAction(url: string, showToast: (msg: string, isErr?: boolean) => void): Promise<void> {
   await navigator.clipboard.writeText(url).catch(() => {})
-  showToast('Verification link copied ✓')
+  showToast('Verification link copied')
 }
 
 export function buildAppCommands(ctx: {
   s: State | null
-  focusBuy: () => void
-  focusSell: () => void
+  focusMarket: (mode: 'buy' | 'sell' | 'box') => void
   setTab: (t: NavTab) => void
   openHubs: () => void
-  openAbout: () => void
+  openSystem: () => void
   openDock: () => void
   openIngest: () => void
   openCapsulePicker: () => void
   openMemoryRepo: (repo: string) => void
-  runQuickRecall: () => void
   requestFaucet: () => void
   approveStarterPolicy: () => void
-  shareUrl: (url: string) => void
 }): AppCommandItem[] {
   const { s } = ctx
   return [
-    { id: 'buy', label: 'Buy verified data', hint: 'Market · Left rail', run: ctx.focusBuy },
-    { id: 'sell', label: 'Anchor & sell knowledge', hint: 'Market · Right rail', run: ctx.focusSell },
-    { id: 'home', label: 'Go to Market', hint: 'Home · Live Feed', run: () => ctx.setTab('home') },
-    { id: 'agents', label: 'Go to Brain', hint: 'AI Apps & Memories', run: () => ctx.setTab('agents') },
-    { id: 'wallet', label: 'Go to Wallet', hint: 'Balance & Activity', run: () => ctx.setTab('wallet') },
-    { id: 'hubs', label: 'Manage Hubs & Mesh', hint: 'Settings · Hubs', run: ctx.openHubs },
-    { id: 'settings', label: 'Go to Settings', hint: 'Hubs · Policy · System', run: () => ctx.setTab('settings') },
-    { id: 'about', label: 'About Nektar', hint: 'Settings · System', run: ctx.openAbout },
-    { id: 'dock', label: 'Dock AI agent (Claude / Cursor / Proxy / MCP)', hint: 'Agents', run: ctx.openDock },
-    { id: 'ingest', label: 'Ingest files, URL, folder, or watch Git repo…', hint: 'Universal Ingest + AST', run: ctx.openIngest },
-    { id: 'inspect-nkt', label: 'Open / verify .nkt capsule…', hint: 'Offline Script VM', run: ctx.openCapsulePicker },
+    { id: 'memories', label: 'Go to Memories', hint: 'Ask, save & verify receipts', run: () => ctx.setTab('memories') },
+    { id: 'buy', label: 'Buy a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('buy') },
+    { id: 'sell', label: 'Sell a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('sell') },
+    { id: 'box', label: 'Call a pay-per-call WASM Box', hint: 'Market', run: () => ctx.focusMarket('box') },
+    { id: 'wallet', label: 'Go to Wallet & Limits', hint: 'Balance, limits & kill switch', run: () => ctx.setTab('wallet') },
+    { id: 'dock', label: 'Connect AI app (Claude, Cursor, Codex, Hermes…)', hint: 'Dock', run: ctx.openDock },
+    { id: 'ingest', label: 'Import files, folder, URL, or Git repo', hint: 'Ingest', run: ctx.openIngest },
+    { id: 'inspect-nkt', label: 'Open & verify .nkt Capsule file', hint: 'Offline verification', run: ctx.openCapsulePicker },
+    { id: 'hubs', label: 'Manage Hubs', hint: 'Settings', run: ctx.openHubs },
+    { id: 'system', label: 'Node health & backups', hint: 'Settings', run: ctx.openSystem },
     ...(s?.repos ?? []).map((r) => ({
       id: `repo:${r.repo}`,
-      label: `Jump to Memory: ${r.repo}`,
-      hint: `${r.commitCount} commits · ${r.branch || 'main'}`,
+      label: `Open Memory: ${r.repo}`,
+      hint: `${r.commitCount} revisions`,
       run: () => ctx.openMemoryRepo(r.repo)
     })),
-    { id: 'recall', label: 'Run verified recall + receipt', hint: 'Grounding check', run: ctx.runQuickRecall },
     ...(s?.network === 'testnet'
-      ? [{ id: 'faucet', label: 'Request Testnet Faucet sats', hint: 'Free test BSV', run: ctx.requestFaucet }]
+      ? [{ id: 'faucet', label: 'Claim free Testnet sats', hint: 'Faucet', run: ctx.requestFaucet }]
       : []),
-    { id: 'policy', label: 'Approve Starter Trading Policy', hint: 'Buyer + Seller', run: ctx.approveStarterPolicy },
-    ...(s?.share.enabled
-      ? [{ id: 'share', label: "Copy agent's public record link", hint: s.share.url, run: () => ctx.shareUrl(s.share.url) }]
-      : [])
+    { id: 'policy', label: 'Enable starter trading limits', hint: 'Wallet & Limits', run: ctx.approveStarterPolicy }
   ]
 }

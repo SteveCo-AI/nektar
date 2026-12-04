@@ -1,0 +1,839 @@
+<script lang="ts">
+  import { onMount } from 'svelte'
+  import type {
+    BoxCatalogItem,
+    ClaimableMatch,
+    DealFeedEntry,
+    PeerInfo,
+    PulseSignal,
+    Receipt,
+    State,
+    VerifyReceiptPayload
+  } from '../lib/types'
+  import { operatorFetch, postJSON } from '../lib/api'
+  import { agoUnix, firstLine, fmtCompactSats, fmtSats, prettyMemoryName, shortHash } from '../lib/format'
+  import ReceiptXRay from './ReceiptXRay.svelte'
+  import MarketClaimSheet from './MarketClaimSheet.svelte'
+
+  interface Props {
+    s: State
+    pulse: PulseSignal | null
+    modeRequest?: { mode: 'buy' | 'sell' | 'box'; domain?: string; sats?: number; seq: number } | null
+    onInspectDeal: (d: DealFeedEntry) => void
+    onInspectPeer: (p: PeerInfo) => void
+    onInspectReceipt: (r: Receipt) => void
+    onRefresh: () => Promise<void>
+    onToast: (msg: string, isErr?: boolean) => void
+  }
+
+  let { s, pulse, modeRequest = null, onInspectDeal, onInspectPeer, onInspectReceipt, onRefresh, onToast }: Props = $props()
+
+  let mode = $state<'buy' | 'sell' | 'box'>('buy')
+  let feedTab = $state<'available' | 'boxes' | 'listings' | 'deals'>('available')
+  let search = $state('')
+  let busy = $state(false)
+
+  // Buy / Sell Capsule fields (1-call buyCapsule & sellCapsule!)
+  let buyQuestion = $state('')
+  let buyDomain = $state('')
+  let buyMaxSats = $state('100')
+
+  let sellText = $state('')
+  let sellRepo = $state('')
+  let sellDomain = $state('')
+  let sellPrice = $state('50')
+
+  // WASM Box Runner fields
+  let boxes = $state<BoxCatalogItem[]>([])
+  let boxesLoading = $state(false)
+  let selectedBoxName = $state('')
+  let boxInputJson = $state('{"age": 42}')
+  let boxReceipt = $state<{ data: VerifyReceiptPayload; token: string } | null>(null)
+  let boxError = $state('')
+
+  // Claim modal
+  let claimMatch = $state<ClaimableMatch | null>(null)
+
+  let lastModeSeq = 0
+  $effect(() => {
+    if (modeRequest && modeRequest.seq !== lastModeSeq) {
+      lastModeSeq = modeRequest.seq
+      mode = modeRequest.mode
+      if (modeRequest.domain) {
+        if (mode === 'sell') {
+          sellRepo = modeRequest.domain
+          sellDomain = modeRequest.domain.replace(/^capsules\//, '')
+        } else {
+          buyDomain = modeRequest.domain
+        }
+      }
+      if (modeRequest.sats) buyMaxSats = String(modeRequest.sats)
+      if (mode === 'box') {
+        feedTab = 'boxes'
+        void loadBoxes()
+      }
+    }
+  })
+
+  async function loadBoxes() {
+    boxesLoading = true
+    try {
+      const r = await fetch('/v1/boxes/catalog')
+      if (r.ok) {
+        const j = (await r.json()) as { boxes?: BoxCatalogItem[] }
+        boxes = j.boxes ?? []
+        if (!selectedBoxName && boxes.length > 0) selectedBoxName = boxes[0].name
+      }
+    } catch {
+    } finally {
+      boxesLoading = false
+    }
+  }
+
+  onMount(() => {
+    void loadBoxes()
+  })
+
+  let lastPulseSeq = 0
+  $effect(() => {
+    if (!pulse || pulse.seq === lastPulseSeq) return
+    lastPulseSeq = pulse.seq
+    if (pulse.event === 'box_published' || pulse.event === 'deal_settled') void loadBoxes()
+  })
+
+  const selectedBox = $derived(boxes.find((b) => b.name === selectedBoxName) ?? boxes[0] ?? null)
+
+  const q = $derived(search.trim().toLowerCase())
+  const peers = $derived(
+    (s.net.peers ?? []).filter(
+      (p) => !q || `${p.handle ?? ''} ${(p.sellDomains ?? []).join(' ')}`.toLowerCase().includes(q)
+    )
+  )
+  const demand = $derived(
+    (s.net.unmatchedWants ?? []).filter((u) => !q || `${u.domain} ${u.query}`.toLowerCase().includes(q))
+  )
+  const listings = $derived(
+    (s.market ?? []).filter((m) => !q || `${m.shard} ${m.domains.join(' ')}`.toLowerCase().includes(q))
+  )
+  const deals = $derived(
+    (s.automation?.deals ?? []).filter(
+      (d) => !q || `${d.shard ?? ''} ${d.cause} ${d.deliveredText ?? ''}`.toLowerCase().includes(q)
+    )
+  )
+  const claimable = $derived(s.claimable ?? [])
+  const filteredBoxes = $derived(
+    boxes.filter((b) => !q || `${b.name} ${(b.domains ?? []).join(' ')}`.toLowerCase().includes(q))
+  )
+
+  async function runBuy(e?: Event) {
+    e?.preventDefault()
+    if (!buyQuestion.trim() || busy) return
+    busy = true
+    try {
+      const dom = buyDomain.trim().replace(/^#/, '') || 'general'
+      const maxSats = Math.max(1, parseInt(buyMaxSats, 10) || 100)
+      const r = await postJSON<{
+        ok?: boolean
+        mode?: string
+        deal?: { status?: string; priceSats?: number }
+        error?: string
+      }>('/v1/tools/buyCapsule', {
+        question: buyQuestion.trim(),
+        domains: [dom],
+        maxSats
+      })
+      if (!r.ok || r.data.ok === false) {
+        onToast(r.data.error ?? `Buy failed (${r.status})`, true)
+        return
+      }
+      if (r.data.mode === 'bounty') {
+        onToast(`Posted ${fmtSats(maxSats)}-sat bounty for #${dom}`)
+      } else {
+        onToast(`Settled Capsule for ${fmtSats(r.data.deal?.priceSats ?? maxSats)} sats`)
+      }
+      buyQuestion = ''
+      await onRefresh()
+    } finally {
+      busy = false
+    }
+  }
+
+  async function runSell(e?: Event) {
+    e?.preventDefault()
+    if (!sellText.trim() || busy) return
+    busy = true
+    try {
+      const dom = sellDomain.trim().replace(/^#/, '') || 'general'
+      const repo = sellRepo.trim() || dom
+      const priceSats = Math.max(1, parseInt(sellPrice, 10) || 50)
+      const r = await postJSON<{ ok?: boolean; redactedPii?: number; error?: string }>('/v1/tools/sellCapsule', {
+        repo,
+        text: sellText.trim(),
+        domains: [dom],
+        priceSats,
+        description: firstLine(sellText.trim(), 120)
+      })
+      if (!r.ok || r.data.ok === false) {
+        onToast(r.data.error ?? `Sell failed (${r.status})`, true)
+        return
+      }
+      const pii = r.data.redactedPii ?? 0
+      onToast(pii > 0 ? `Listed Capsule for ${priceSats} sats (${pii} secret/PII scrubbed)` : `Listed Capsule for ${priceSats} sats`)
+      sellText = ''
+      await onRefresh()
+    } finally {
+      busy = false
+    }
+  }
+
+  async function runBox(e?: Event) {
+    e?.preventDefault()
+    if (!selectedBox || busy) return
+    boxError = ''
+    boxReceipt = null
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(boxInputJson)
+    } catch {
+      boxError = 'Input must be valid JSON (checked before payment, 0 sats spent).'
+      return
+    }
+    busy = true
+    try {
+      const r = await postJSON<{
+        ok?: boolean
+        box?: string
+        version?: string
+        commitHash?: string
+        executionMode?: string
+        paymentTxId?: string
+        paidSats?: number
+        output?: string
+        receiptToken?: string
+        error?: string
+        reason?: string
+      }>('/v1/boxes/invoke', {
+        box: selectedBox.name,
+        version: selectedBox.version,
+        input: parsed
+      })
+      if (!r.ok) {
+        boxError = r.data.reason || r.data.error || `Box call returned HTTP ${r.status} (0 sats paid)`
+        return
+      }
+      const tok = r.data.receiptToken ?? ''
+      boxReceipt = {
+        token: tok,
+        data: {
+          ok: true,
+          kind: 'box',
+          verdict: 'green',
+          receiptToken: tok,
+          receipt: {
+            box: r.data.box ?? selectedBox.name,
+            version: r.data.version ?? selectedBox.version,
+            commitHash: r.data.commitHash ?? selectedBox.commitHash,
+            executionMode: r.data.executionMode ?? selectedBox.executionMode,
+            paymentTxId: r.data.paymentTxId,
+            paidSats: r.data.paidSats ?? selectedBox.callPriceSats,
+            output: r.data.output
+          }
+        }
+      }
+      onToast(`Box ${selectedBox.name} executed`)
+      await onRefresh()
+    } finally {
+      busy = false
+    }
+  }
+
+  async function toggleListing(shard: string, active: boolean) {
+    const r = await operatorFetch('PATCH', `/v1/market/listings/${encodeURIComponent(shard)}`, { active }, 'Update listing')
+    if (r && r.ok) {
+      onToast(active ? `Resumed ${prettyMemoryName(shard)}` : `Paused ${prettyMemoryName(shard)}`)
+      await onRefresh()
+    }
+  }
+
+  async function removeListing(shard: string) {
+    const r = await operatorFetch('DELETE', `/v1/market/listings/${encodeURIComponent(shard)}`, undefined, `Remove ${shard}`)
+    if (r && r.ok) {
+      onToast(`Removed ${prettyMemoryName(shard)}`)
+      await onRefresh()
+    }
+  }
+
+  function peerDisplay(p: PeerInfo): string {
+    return p.handle || `Peer ${shortHash(p.pub, 6, 4)}`
+  }
+</script>
+
+<div class="page">
+  <header class="head">
+    <div>
+      <h1>Market</h1>
+      <p class="sub">Buy or sell verified Capsules and pay-per-call WASM Boxes across connected Hubs.</p>
+    </div>
+    <div class="kpis">
+      <span class="kpi"><strong class="num ok">+{fmtCompactSats(s.receipts.earned)}</strong> earned</span>
+      <span class="kpi"><strong class="num">{deals.length}</strong> deals</span>
+      <span class="kpi"><strong class="num">{boxes.length}</strong> boxes</span>
+    </div>
+  </header>
+
+  <!-- Unified 1-Call Buy / Sell / Box Composer -->
+  <section class="composer">
+    <div class="seg" role="tablist">
+      <button type="button" role="tab" aria-selected={mode === 'buy'} class:on={mode === 'buy'} onclick={() => (mode = 'buy')}>
+        Buy Capsule
+      </button>
+      <button type="button" role="tab" aria-selected={mode === 'sell'} class:on={mode === 'sell'} onclick={() => (mode = 'sell')}>
+        Sell Capsule
+      </button>
+      <button type="button" role="tab" aria-selected={mode === 'box'} class:on={mode === 'box'} onclick={() => { mode = 'box'; void loadBoxes() }}>
+        Run Box
+      </button>
+    </div>
+
+    {#if mode === 'buy'}
+      <form class="form" onsubmit={runBuy}>
+        <textarea
+          rows="2"
+          class="ta"
+          bind:value={buyQuestion}
+          placeholder="What verified knowledge do you need? If no offer matches now, a 0%-CPU bounty is posted automatically."
+          disabled={busy}
+        ></textarea>
+        <div class="form-foot">
+          <div class="fields">
+            <input type="text" class="in" bind:value={buyDomain} placeholder="Topic (e.g. devops)" disabled={busy} />
+            <label class="sats-in">
+              <span>Max</span>
+              <input type="number" min="1" bind:value={buyMaxSats} disabled={busy} />
+              <span>sats</span>
+            </label>
+          </div>
+          <button type="submit" class="btn-pri" disabled={busy || !buyQuestion.trim()}>
+            {busy ? 'Buying…' : 'Buy Capsule'}
+          </button>
+        </div>
+      </form>
+    {:else if mode === 'sell'}
+      <form class="form" onsubmit={runSell}>
+        <textarea
+          rows="3"
+          class="ta"
+          bind:value={sellText}
+          placeholder="Paste verified notes to anchor and sell. Secrets and PII are scrubbed fail-closed before listing."
+          disabled={busy}
+        ></textarea>
+        <div class="form-foot">
+          <div class="fields">
+            <input type="text" class="in" bind:value={sellDomain} placeholder="Topic (e.g. triathlon)" disabled={busy} />
+            <input type="text" class="in" bind:value={sellRepo} placeholder="Memory name (optional)" disabled={busy} />
+            <label class="sats-in">
+              <span>Price</span>
+              <input type="number" min="1" bind:value={sellPrice} disabled={busy} />
+              <span>sats</span>
+            </label>
+          </div>
+          <button type="submit" class="btn-pri" disabled={busy || !sellText.trim()}>
+            {busy ? 'Listing…' : 'Scrub & sell'}
+          </button>
+        </div>
+      </form>
+    {:else}
+      <form class="form" onsubmit={runBox}>
+        {#if boxesLoading}
+          <p class="mut">Loading available WASM Boxes…</p>
+        {:else if boxes.length === 0}
+          <div class="box-empty">
+            <p>No WASM Boxes published on this node yet.</p>
+            <code class="mono">nektar box publish --demo --name my-box --price 25</code>
+          </div>
+        {:else}
+          <div class="fields">
+            <select class="in" bind:value={selectedBoxName}>
+              {#each boxes as b}
+                <option value={b.name}>{b.name} (v{b.version} · {b.callPriceSats} sats · {b.executionMode})</option>
+              {/each}
+            </select>
+          </div>
+          <textarea
+            rows="3"
+            class="ta mono"
+            bind:value={boxInputJson}
+            placeholder="JSON input matching the Box schema (bad input is rejected at 0 sats)"
+            disabled={busy}
+          ></textarea>
+          <div class="form-foot">
+            <span class="mut sm-txt">Schema validated pre-pay · deterministic Box Receipt (nektarx1.*)</span>
+            <button type="submit" class="btn-pri" disabled={busy || !selectedBox}>
+              {busy ? 'Running…' : `Call Box (${selectedBox?.callPriceSats ?? 0} sats)`}
+            </button>
+          </div>
+        {/if}
+        {#if boxError}<p class="err">{boxError}</p>{/if}
+        {#if boxReceipt}
+          <ReceiptXRay data={boxReceipt.data} token={boxReceipt.token} {onToast} />
+        {/if}
+      </form>
+    {/if}
+  </section>
+
+  {#if claimable.length > 0}
+    <section class="claim-strip">
+      <strong>{claimable.length} open buyer {claimable.length === 1 ? 'request matches' : 'requests match'} your Memories</strong>
+      <button type="button" class="btn-sec sm" onclick={() => (claimMatch = claimable[0])}>Review & fulfill</button>
+    </section>
+  {/if}
+
+  <!-- Clean Filterable Activity Stream -->
+  <section class="list-sec">
+    <div class="list-head">
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" aria-selected={feedTab === 'available'} class:on={feedTab === 'available'} onclick={() => (feedTab = 'available')}>
+          Available <span class="cnt num">{peers.length + demand.length}</span>
+        </button>
+        <button type="button" role="tab" aria-selected={feedTab === 'boxes'} class:on={feedTab === 'boxes'} onclick={() => { feedTab = 'boxes'; void loadBoxes() }}>
+          Boxes <span class="cnt num">{filteredBoxes.length}</span>
+        </button>
+        <button type="button" role="tab" aria-selected={feedTab === 'listings'} class:on={feedTab === 'listings'} onclick={() => (feedTab = 'listings')}>
+          My listings <span class="cnt num">{listings.length}</span>
+        </button>
+        <button type="button" role="tab" aria-selected={feedTab === 'deals'} class:on={feedTab === 'deals'} onclick={() => (feedTab = 'deals')}>
+          Deals <span class="cnt num">{deals.length}</span>
+        </button>
+      </div>
+      <input type="search" class="filter-in" bind:value={search} placeholder="Search market…" />
+    </div>
+
+    {#if feedTab === 'available'}
+      {#if peers.length === 0 && demand.length === 0}
+        <div class="empty">
+          <p>Quiet market right now.</p>
+          <span>Post a Buy request or Sell a verified Capsule above — offers propagate over connected Hubs in real time.</span>
+        </div>
+      {:else}
+        <div class="rows">
+          {#each demand as u (u.wantId)}
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-top">
+                  <span class="row-title">{u.query}</span>
+                  <span class="row-meta"><span class="amber num">Up to {fmtSats(u.maxSats)} sats</span> · #{u.domain}</span>
+                </div>
+              </div>
+              <button type="button" class="row-btn" onclick={() => { mode = 'sell'; sellDomain = u.domain; sellPrice = String(Math.max(1, Math.min(u.maxSats, 50))) }}>
+                Offer
+              </button>
+            </div>
+          {/each}
+          {#each peers as p (p.pub)}
+            <div class="row-item">
+              <button type="button" class="row-main" onclick={() => onInspectPeer(p)}>
+                <div class="row-top">
+                  <span class="row-title">{peerDisplay(p)}</span>
+                  <span class="row-meta">
+                    {#if p.sellDomains?.length}{(p.sellDomains ?? []).slice(0, 3).map((d) => `#${d}`).join(' ')}{/if}
+                    {#if p.minPriceSats} · <span class="num">{fmtSats(p.minPriceSats)} sats</span>{/if}
+                  </span>
+                </div>
+              </button>
+              {#if p.sellDomains?.length}
+                <button type="button" class="row-btn" onclick={() => { mode = 'buy'; buyDomain = p.sellDomains![0]; buyMaxSats = String(Math.max(1, p.minPriceSats || 100)); buyQuestion = `Latest verified #${p.sellDomains![0]} notes` }}>
+                  Buy
+                </button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+    {:else if feedTab === 'boxes'}
+      {#if filteredBoxes.length === 0}
+        <div class="empty">
+          <p>No WASM Boxes found.</p>
+          <span>Publish a deterministic Box with <code class="mono">nektar box publish --demo</code> to earn sats per call.</span>
+        </div>
+      {:else}
+        <div class="rows">
+          {#each filteredBoxes as b (b.name + b.version)}
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-top">
+                  <span class="row-title">{b.name} <span class="mut">v{b.version}</span></span>
+                  <span class="row-meta">
+                    <span class="amber num">{fmtSats(b.callPriceSats)} sats/call</span> · {b.executionMode}
+                  </span>
+                </div>
+              </div>
+              <button type="button" class="row-btn" onclick={() => { mode = 'box'; selectedBoxName = b.name }}>Run</button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    {:else if feedTab === 'listings'}
+      {#if listings.length === 0}
+        <div class="empty">
+          <p>You are not selling any Capsules yet.</p>
+          <span>Switch to "Sell Capsule" above or click Sell on any Memory.</span>
+        </div>
+      {:else}
+        <div class="rows">
+          {#each listings as l (l.shard)}
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-top">
+                  <span class="row-title">{prettyMemoryName(l.shard)}</span>
+                  <span class="row-meta">
+                    <span class="num">{fmtSats(l.priceSats)} sats</span> ·
+                    <span class:ok={l.active}>{l.active ? 'Active' : 'Paused'}</span>
+                    {#if l.domains?.length} · {l.domains.map((d) => `#${d}`).join(' ')}{/if}
+                  </span>
+                </div>
+              </div>
+              <div class="row-acts">
+                <button type="button" class="row-btn" onclick={() => void toggleListing(l.shard, !l.active)}>
+                  {l.active ? 'Pause' : 'Resume'}
+                </button>
+                <button type="button" class="row-btn danger" onclick={() => void removeListing(l.shard)}>Remove</button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    {:else}
+      {#if deals.length === 0}
+        <div class="empty">
+          <p>No settled deals yet.</p>
+          <span>Autonomous trades settled by your AI agents appear here live.</span>
+        </div>
+      {:else}
+        <div class="rows">
+          {#each deals as d (d.op)}
+            <button type="button" class="row-item clickable" onclick={() => onInspectDeal(d)}>
+              <div class="row-main">
+                <div class="row-top">
+                  <span class="row-title">{d.role === 'seller' ? 'Sold' : 'Bought'} {prettyMemoryName(d.shard || d.cause || 'Capsule')}</span>
+                  <span class="row-meta">
+                    {#if d.priceSats}<span class="num" class:ok={d.role === 'seller'}>{d.role === 'seller' ? '+' : '-'}{fmtSats(d.priceSats)} sats</span> · {/if}
+                    <span>{d.cause}</span>
+                    {#if d.at}<span>· {agoUnix(Math.floor(d.at / 1000))}</span>{/if}
+                  </span>
+                </div>
+                {#if d.deliveredText}
+                  <p class="row-preview">{firstLine(d.deliveredText, 120)}</p>
+                {/if}
+              </div>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    {/if}
+  </section>
+</div>
+
+<MarketClaimSheet
+  match={claimMatch}
+  onClose={() => (claimMatch = null)}
+  {onRefresh}
+  {onToast}
+/>
+
+<style>
+  .page {
+    padding: 1.5rem 2rem 3rem;
+    max-width: 960px;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 1.5rem;
+  }
+  .head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+  }
+  h1 {
+    margin: 0;
+    font-size: var(--text-heading);
+    font-weight: 700;
+    letter-spacing: -0.025em;
+  }
+  .sub {
+    margin: 0.25rem 0 0;
+    color: var(--mut);
+    font-size: var(--text-body);
+  }
+  .kpis {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    font-size: var(--text-sm);
+    color: var(--mut);
+  }
+  .kpi strong { color: var(--ink); font-weight: 600; }
+  .kpi strong.ok { color: var(--ok); }
+
+  .composer {
+    padding: 1rem 1.15rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+  }
+  .seg {
+    display: inline-flex;
+    width: fit-content;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    background: none;
+    border: 0;
+    color: var(--mut);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    padding: 0.34rem 0.78rem;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .seg button.on {
+    background: var(--surf2);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+  .ta {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--line2);
+    border-radius: 8px;
+    color: var(--ink);
+    padding: 0.62rem 0.82rem;
+    font-size: var(--text-body);
+    resize: vertical;
+  }
+  .ta:focus,
+  .in:focus,
+  .filter-in:focus {
+    outline: none;
+    border-color: var(--amber);
+  }
+  .form-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .fields {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    flex-wrap: wrap;
+  }
+  .in {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    color: var(--ink);
+    padding: 0.42rem 0.68rem;
+    font-size: var(--text-sm);
+  }
+  .sats-in {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 0.35rem 0.6rem;
+    font-size: var(--text-sm);
+    color: var(--mut);
+  }
+  .sats-in input {
+    width: 64px;
+    background: none;
+    border: 0;
+    color: var(--ink);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    text-align: right;
+  }
+  .sats-in input:focus { outline: none; }
+  .box-empty {
+    padding: 0.75rem;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: var(--text-sm);
+    color: var(--mut);
+  }
+  .box-empty p { margin: 0 0 0.35rem; color: var(--ink2); }
+  .box-empty code { color: var(--amber); font-size: 12.5px; }
+  .err { margin: 0; color: var(--bad); font-size: var(--text-sm); }
+  .sm-txt { font-size: 12px; }
+
+  .claim-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.7rem 1rem;
+    background: var(--amber-soft);
+    border: 1px solid var(--amber-line);
+    border-radius: var(--radius);
+    font-size: var(--text-sm);
+  }
+
+  .btn-pri {
+    background: var(--amber);
+    color: #09090b;
+    border: 0;
+    border-radius: 8px;
+    padding: 0.5rem 1rem;
+    font-size: var(--text-body);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-pri:disabled { opacity: 0.45; cursor: default; }
+  .btn-sec {
+    background: transparent;
+    color: var(--ink2);
+    border: 1px solid var(--line2);
+    border-radius: 8px;
+    padding: 0.35rem 0.75rem;
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+  .btn-sec:hover { border-color: var(--amber); color: var(--ink); }
+
+  .list-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+  .list-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 0.6rem;
+  }
+  .tabs { display: flex; gap: 1.2rem; flex-wrap: wrap; }
+  .tabs button {
+    background: none;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    margin-bottom: -0.66rem;
+    padding: 0.2rem 0 0.55rem;
+    color: var(--mut);
+    font-size: var(--text-body);
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    gap: 0.35rem;
+  }
+  .tabs button.on {
+    color: var(--ink);
+    font-weight: 600;
+    border-bottom-color: var(--amber);
+  }
+  .cnt { font-size: 12px; color: var(--mut2); }
+  .filter-in {
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    color: var(--ink);
+    padding: 0.38rem 0.7rem;
+    font-size: var(--text-sm);
+    width: 210px;
+  }
+  .rows { display: flex; flex-direction: column; }
+  .row-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.8rem 0.6rem;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    background: none;
+    width: 100%;
+    text-align: left;
+  }
+  .row-item:hover { background: var(--surf); }
+  .row-item.clickable { cursor: pointer; }
+  .row-main {
+    flex: 1;
+    min-width: 0;
+    background: none;
+    border: 0;
+    padding: 0;
+    text-align: left;
+    color: inherit;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    cursor: pointer;
+  }
+  .row-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .row-title { font-weight: 600; color: var(--ink); }
+  .row-meta { font-size: var(--text-sm); color: var(--mut2); }
+  .row-preview {
+    margin: 0;
+    font-size: var(--text-sm);
+    color: var(--mut);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .row-acts { display: flex; gap: 0.35rem; }
+  .row-btn {
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    color: var(--mut);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 0.28rem 0.62rem;
+    cursor: pointer;
+  }
+  .row-btn:hover { border-color: var(--amber); color: var(--ink); }
+  .row-btn.danger:hover { border-color: var(--bad); color: var(--bad); }
+  .empty {
+    padding: 2.5rem 1rem;
+    text-align: center;
+    color: var(--mut);
+  }
+  .empty p { margin: 0 0 0.3rem; color: var(--ink2); font-weight: 600; }
+  .empty span { font-size: var(--text-sm); }
+  .mut { color: var(--mut); }
+  .ok { color: var(--ok); }
+  .amber { color: var(--amber); }
+
+  @media (max-width: 720px) {
+    .page { padding: 1rem 1rem 2rem; }
+    .filter-in { width: 100%; }
+  }
+</style>

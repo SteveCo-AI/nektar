@@ -8,12 +8,13 @@
     s: State
     live: boolean
     pulse: PulseSignal | null
-    sub?: 'hubs' | 'system'
+    sub?: 'system' | 'hubs'
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
   }
 
-  let { s, live, pulse, sub = $bindable<'hubs' | 'system'>('hubs'), onRefresh, onToast }: Props = $props()
+  // Defaults to System health & backups — Hubs are intentionally secondary & optional!
+  let { s, live, pulse, sub = $bindable<'system' | 'hubs'>('system'), onRefresh, onToast }: Props = $props()
 
   let hubs = $state<HubCatalogEntry[]>([])
   let loadingHubs = $state(false)
@@ -55,7 +56,7 @@
     if (!vals.length) return 'Free'
     const minFee = Math.min(...vals)
     const maxFee = Math.max(...vals)
-    return minFee === maxFee ? `${minFee} sats` : `${minFee}–${maxFee} sats`
+    return minFee === maxFee ? `${minFee} sats` : `${minFee}-${maxFee} sats`
   }
 
   function cleanTopics(h: HubCatalogEntry): string[] {
@@ -130,89 +131,16 @@
 <div class="page">
   <header class="head">
     <div>
-      <h1>Settings</h1>
-      <p class="sub">Connected discovery Hubs, node health, and encrypted backups.</p>
+      <h1>System &amp; Infra</h1>
+      <p class="sub">Node health, custody status, encrypted backups, and optional discovery Hub connections.</p>
     </div>
     <div class="seg" role="tablist">
-      <button type="button" role="tab" aria-selected={sub === 'hubs'} class:on={sub === 'hubs'} onclick={() => (sub = 'hubs')}>Hubs</button>
       <button type="button" role="tab" aria-selected={sub === 'system'} class:on={sub === 'system'} onclick={() => (sub = 'system')}>System</button>
+      <button type="button" role="tab" aria-selected={sub === 'hubs'} class:on={sub === 'hubs'} onclick={() => (sub = 'hubs')}>Hubs (optional)</button>
     </div>
   </header>
 
-  {#if sub === 'hubs'}
-    <section class="card-block">
-      <div class="block-head">
-        <div>
-          <h2>Discovery Hubs</h2>
-          <p class="mut sm-txt">Bare-origin LightBSV overlay relays for real-time Capsule and Box discovery.</p>
-        </div>
-        <button type="button" class="btn-sec sm" disabled={loadingHubs} onclick={() => void loadHubs(true)}>
-          {loadingHubs ? 'Refreshing…' : 'Refresh'}
-        </button>
-      </div>
-
-      <form class="add-row" onsubmit={(e) => { e.preventDefault(); void joinHub(addUrl) }}>
-        <input type="url" class="in" bind:value={addUrl} placeholder="https://overlay.example.com" />
-        <button type="submit" class="btn-pri sm" disabled={!addUrl.trim() || Boolean(busyHub)}>Add Hub</button>
-      </form>
-
-      {#if hubs.length === 0 && !loadingHubs}
-        <p class="mut">No Hubs discovered yet. Add a Hub URL above.</p>
-      {:else}
-        <div class="tbl-wrap">
-          <table class="tbl">
-            <thead>
-              <tr>
-                <th>Hub</th>
-                <th>Status</th>
-                <th>Fees</th>
-                <th>Latency</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each hubs as h (h.url)}
-                <tr>
-                  <td>
-                    <div class="h-name">{shortHost(h.url)}</div>
-                    {#if cleanTopics(h).length > 0}
-                      <div class="h-sub">{cleanTopics(h).join(' · ')}</div>
-                    {/if}
-                  </td>
-                  <td>
-                    <span class="st" class:ok={h.reachable && h.connected} class:amber={h.reachable && !h.connected} class:bad={!h.reachable}>
-                      {!h.reachable ? 'Offline' : h.connected ? 'Connected' : 'Available'}
-                    </span>
-                    {#if h.replicas && h.replicas > 1}
-                      <span class="mut sm-txt"> · {h.replicas} replicas</span>
-                    {/if}
-                  </td>
-                  <td class="num">{formatHubFee(h)}</td>
-                  <td class="num mut">{h.reachable && h.latencyMs > 0 ? `${h.latencyMs}ms` : '—'}</td>
-                  <td class="tr">
-                    {#if h.connected}
-                      <button type="button" class="row-btn" disabled={busyHub === h.url} onclick={() => void leaveHub(h.url)}>Disconnect</button>
-                    {:else}
-                      <button type="button" class="row-btn pri" disabled={busyHub === h.url || !h.reachable} onclick={() => void joinHub(h.url)}>Connect</button>
-                    {/if}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
-    </section>
-
-    <section class="card-block">
-      <h2>Run your own Hub</h2>
-      <p class="mut sm-txt">Deploy a native, zero-Docker bare-origin Hub with automatic TLS and peer sync in one command.</p>
-      <div class="cmd-box">
-        <code class="mono">{selfHostCmd}</code>
-        <button type="button" class="btn-sec sm" onclick={() => void copyCmd(selfHostCmd)}>Copy</button>
-      </div>
-    </section>
-  {:else}
+  {#if sub === 'system'}
     <section class="card-block">
       <h2>Node status</h2>
       <dl class="kv">
@@ -221,9 +149,11 @@
         <dt>Live stream</dt>
         <dd class:ok={live} class:bad={!live}>{live ? 'Connected (SSE push active)' : 'Reconnecting…'}</dd>
         <dt>Custody</dt>
-        <dd>{s.treasury.walletMode === 'client' ? 'BSV Desktop (:3321)' : 'Embedded local wallet'}</dd>
+        <dd>{s.treasury.walletMode === 'client' ? 'BSV Desktop (:3321)' : 'Embedded local SQLite wallet'}</dd>
         <dt>Identity</dt>
         <dd class="mono">{shortHash(s.pub, 14, 10)}</dd>
+        <dt>Connected Hubs</dt>
+        <dd class="num">{s.net.hosts?.length ?? 0} active <button type="button" class="inline-link" onclick={() => (sub = 'hubs')}>Manage →</button></dd>
         {#if s.hub?.overlayOrigin}
           <dt>Embedded Hub</dt>
           <dd class="mono">{s.hub.overlayOrigin}</dd>
@@ -267,6 +197,79 @@
         {/if}
       </div>
     </section>
+  {:else}
+    <section class="card-block">
+      <div class="block-head">
+        <div>
+          <h2>Connected Discovery Hubs</h2>
+          <p class="mut sm-txt">Your node connects to public relay Hubs automatically. You never need to run your own Hub unless hosting network infrastructure.</p>
+        </div>
+        <button type="button" class="btn-sec sm" disabled={loadingHubs} onclick={() => void loadHubs(true)}>
+          {loadingHubs ? 'Refreshing…' : 'Refresh'}
+        </button>
+      </div>
+
+      <form class="add-row" onsubmit={(e) => { e.preventDefault(); void joinHub(addUrl) }}>
+        <input type="url" class="in" bind:value={addUrl} placeholder="https://overlay.example.com" />
+        <button type="submit" class="btn-pri sm" disabled={!addUrl.trim() || Boolean(busyHub)}>Add Hub</button>
+      </form>
+
+      {#if hubs.length === 0 && !loadingHubs}
+        <p class="mut sm-txt">No Hubs discovered yet. Add a Hub origin URL above.</p>
+      {:else}
+        <div class="tbl-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>Hub</th>
+                <th>Status</th>
+                <th>Fees</th>
+                <th>Latency</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each hubs as h (h.url)}
+                <tr>
+                  <td>
+                    <div class="h-name">{shortHost(h.url)}</div>
+                    {#if cleanTopics(h).length > 0}
+                      <div class="h-sub">{cleanTopics(h).join(' · ')}</div>
+                    {/if}
+                  </td>
+                  <td>
+                    <span class="st" class:ok={h.reachable && h.connected} class:amber={h.reachable && !h.connected} class:bad={!h.reachable}>
+                      {!h.reachable ? 'Offline' : h.connected ? 'Connected' : 'Available'}
+                    </span>
+                    {#if h.replicas && h.replicas > 1}
+                      <span class="mut sm-txt"> · {h.replicas} replicas</span>
+                    {/if}
+                  </td>
+                  <td class="num">{formatHubFee(h)}</td>
+                  <td class="num mut">{h.reachable && h.latencyMs > 0 ? `${h.latencyMs}ms` : 'n/a'}</td>
+                  <td class="tr">
+                    {#if h.connected}
+                      <button type="button" class="row-btn" disabled={busyHub === h.url} onclick={() => void leaveHub(h.url)}>Disconnect</button>
+                    {:else}
+                      <button type="button" class="row-btn pri" disabled={busyHub === h.url || !h.reachable} onclick={() => void joinHub(h.url)}>Connect</button>
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </section>
+
+    <section class="card-block">
+      <h2>Optional: Self-host a bare-origin Hub</h2>
+      <p class="mut sm-txt">Only for operators running public or private relay infrastructure. Deploys native Go with automatic TLS and peer sync in one command.</p>
+      <div class="cmd-box">
+        <code class="mono">{selfHostCmd}</code>
+        <button type="button" class="btn-sec sm" onclick={() => void copyCmd(selfHostCmd)}>Copy</button>
+      </div>
+    </section>
   {/if}
 </div>
 
@@ -277,177 +280,43 @@
     width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 1.5rem;
+    gap: 1.35rem;
   }
-  .head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 1rem;
-    flex-wrap: wrap;
-  }
-  h1 {
-    margin: 0;
-    font-size: var(--text-heading);
-    font-weight: 700;
-    letter-spacing: -0.025em;
-  }
-  h2 {
-    margin: 0 0 0.2rem;
-    font-size: 15px;
-    font-weight: 600;
-  }
-  .sub {
-    margin: 0.25rem 0 0;
-    color: var(--mut);
-  }
-  .seg {
-    display: inline-flex;
-    background: var(--surf);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 2px;
-    gap: 2px;
-  }
-  .seg button {
-    background: none;
-    border: 0;
-    color: var(--mut);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    padding: 0.34rem 0.85rem;
-    border-radius: 6px;
-    cursor: pointer;
-  }
-  .seg button.on {
-    background: var(--surf2);
-    color: var(--ink);
-    font-weight: 600;
-  }
-  .card-block {
-    padding: 1.15rem 1.25rem;
-    background: var(--surf);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-lg);
-    display: flex;
-    flex-direction: column;
-    gap: 0.85rem;
-  }
-  .block-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 0.75rem;
-    flex-wrap: wrap;
-  }
-  .add-row {
-    display: flex;
-    gap: 0.55rem;
-  }
-  .in {
-    flex: 1;
-    background: var(--bg);
-    border: 1px solid var(--line2);
-    border-radius: 8px;
-    color: var(--ink);
-    padding: 0.48rem 0.75rem;
-    font-size: var(--text-sm);
-  }
+  .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: var(--text-heading); font-weight: 700; letter-spacing: -0.025em; }
+  h2 { margin: 0 0 0.2rem; font-size: 14.5px; font-weight: 600; }
+  .sub { margin: 0.25rem 0 0; color: var(--mut); }
+  .seg { display: inline-flex; background: var(--bg-deep); border: 1px solid var(--line); border-radius: 8px; padding: 2px; gap: 2px; }
+  .seg button { background: transparent; border: 0; color: var(--mut); font-size: var(--text-sm); font-weight: 500; padding: 0.34rem 0.85rem; border-radius: 6px; cursor: pointer; }
+  .seg button.on { background: var(--surf); color: var(--ink); font-weight: 600; }
+  .card-block { padding: 1.15rem 1.25rem; background: var(--surf); border: 1px solid var(--line); border-radius: var(--radius-lg); display: flex; flex-direction: column; gap: 0.85rem; }
+  .block-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+  .add-row { display: flex; gap: 0.55rem; }
+  .in { flex: 1; background: var(--bg); border: 1px solid var(--line2); border-radius: 8px; color: var(--ink); padding: 0.48rem 0.75rem; font-size: var(--text-sm); }
   .in:focus { outline: none; border-color: var(--amber); }
   .tbl-wrap { overflow-x: auto; }
-  .tbl {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: var(--text-sm);
-  }
-  .tbl th,
-  .tbl td {
-    text-align: left;
-    padding: 0.65rem 0.5rem;
-    border-bottom: 1px solid var(--line);
-  }
-  .tbl th {
-    color: var(--mut2);
-    font-weight: 500;
-  }
+  .tbl { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+  .tbl th, .tbl td { text-align: left; padding: 0.65rem 0.5rem; border-bottom: 1px solid var(--line); }
+  .tbl th { color: var(--mut2); font-weight: 500; }
   .tr { text-align: right !important; }
   .h-name { font-weight: 600; color: var(--ink); }
   .h-sub { font-size: 12px; color: var(--mut2); margin-top: 2px; }
   .st { font-weight: 500; }
-  .cmd-box {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    padding: 0.65rem 0.85rem;
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-  }
-  .cmd-box code {
-    color: var(--amber);
-    font-size: 12.5px;
-    overflow-x: auto;
-  }
-  .kv {
-    margin: 0;
-    display: grid;
-    grid-template-columns: 140px minmax(0, 1fr);
-    gap: 0.45rem 1rem;
-    font-size: var(--text-sm);
-  }
+  .cmd-box { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.65rem 0.85rem; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+  .cmd-box code { color: var(--amber); font-size: 12.5px; overflow-x: auto; }
+  .kv { margin: 0; display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 0.45rem 1rem; font-size: var(--text-sm); }
   .kv dt { color: var(--mut); }
   .kv dd { margin: 0; color: var(--ink); word-break: break-all; }
-  .debug-wrap {
-    padding-top: 0.4rem;
-    border-top: 1px solid var(--line);
-  }
-  .link-btn {
-    background: none;
-    border: 0;
-    padding: 0;
-    color: var(--mut);
-    font-size: var(--text-sm);
-    cursor: pointer;
-  }
+  .inline-link { background: none; border: 0; padding: 0 0 0 0.5rem; color: var(--amber); font-size: var(--text-sm); cursor: pointer; }
+  .inline-link:hover { text-decoration: underline; }
+  .debug-wrap { padding-top: 0.4rem; border-top: 1px solid var(--line); }
+  .link-btn { background: none; border: 0; padding: 0; color: var(--mut); font-size: var(--text-sm); cursor: pointer; }
   .link-btn:hover { color: var(--ink); }
-  .raw-pre {
-    margin: 0.75rem 0 0;
-    padding: 0.85rem;
-    max-height: 360px;
-    overflow: auto;
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    font-size: 12px;
-    color: var(--ink2);
-  }
-  .btn-pri {
-    background: var(--amber);
-    color: #09090b;
-    border: 0;
-    border-radius: 8px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .btn-sec {
-    background: transparent;
-    color: var(--ink2);
-    border: 1px solid var(--line2);
-    border-radius: 8px;
-    font-weight: 500;
-    cursor: pointer;
-  }
+  .raw-pre { margin: 0.75rem 0 0; padding: 0.85rem; max-height: 360px; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; font-size: 12px; color: var(--ink2); }
+  .btn-pri { background: var(--amber); color: #161312; border: 0; border-radius: 8px; font-weight: 600; cursor: pointer; }
+  .btn-sec { background: transparent; color: var(--ink2); border: 1px solid var(--line2); border-radius: 8px; font-weight: 500; cursor: pointer; }
   .btn-sec:hover { border-color: var(--amber); color: var(--ink); }
-  .row-btn {
-    background: transparent;
-    border: 1px solid var(--line);
-    border-radius: 7px;
-    color: var(--mut);
-    font-size: 12px;
-    padding: 0.28rem 0.6rem;
-    cursor: pointer;
-  }
+  .row-btn { background: transparent; border: 1px solid var(--line); border-radius: 7px; color: var(--mut); font-size: 12px; padding: 0.28rem 0.6rem; cursor: pointer; }
   .row-btn.pri { border-color: var(--amber-line); color: var(--amber); }
   .row-btn:hover:not(:disabled) { border-color: var(--amber); color: var(--ink); }
   .row-btn:disabled { opacity: 0.35; cursor: default; border-color: var(--line); color: var(--mut2); }
@@ -459,6 +328,6 @@
   .bad { color: var(--bad); }
 
   @media (max-width: 720px) {
-    .page { padding: 1rem 1rem 2rem; }
+    .page { padding: 1.1rem 1rem 2rem; }
   }
 </style>

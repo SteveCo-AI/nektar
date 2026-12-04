@@ -1,4 +1,4 @@
-import type { MarketTapeEvent, NavTab, State } from './types'
+import type { MarketTapeEvent, NavTab, RoleMode, State } from './types'
 import { fmtSats } from './format'
 import { operatorFetch, postJSON } from './api'
 
@@ -110,38 +110,43 @@ export async function decideApprovalAction(id: string, approve: boolean, deps: A
 
 export function buildAppCommands(ctx: {
   s: State | null
+  roleMode: RoleMode
+  setRoleMode: (m: RoleMode) => void
   focusMarket: (mode: 'buy' | 'sell' | 'box') => void
   setTab: (t: NavTab) => void
   openHubs: () => void
   openSystem: () => void
-  openDock: () => void
-  openIngest: () => void
-  openCapsulePicker: () => void
   openMemoryRepo: (repo: string) => void
   requestFaucet: () => void
   approveStarterPolicy: () => void
 }): AppCommandItem[] {
-  const { s } = ctx
+  const { s, roleMode } = ctx
   return [
-    { id: 'memories', label: 'Go to Memories', hint: 'Ask, save & verify receipts', run: () => ctx.setTab('memories') },
+    { id: 'overview', label: 'Overview · Live Nektar Core', hint: 'Workspace', run: () => ctx.setTab('overview') },
+    { id: 'memories', label: 'Memories & Receipts', hint: 'Ask, save, import & verify', run: () => ctx.setTab('memories') },
+    { id: 'apps', label: 'AI Apps (Dock, Proxy, MCP)', hint: 'Connect Claude, Cursor, Codex…', run: () => ctx.setTab('apps') },
+    { id: 'commands', label: 'CLI Commands Reference', hint: 'Copy node-aware commands', run: () => ctx.setTab('commands') },
+    {
+      id: 'role-toggle',
+      label: roleMode === 'ai' ? 'Switch to Operator mode' : 'Switch to AI User mode',
+      hint: 'Workspace focus',
+      run: () => ctx.setRoleMode(roleMode === 'ai' ? 'operator' : 'ai')
+    },
     { id: 'buy', label: 'Buy a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('buy') },
     { id: 'sell', label: 'Sell a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('sell') },
-    { id: 'box', label: 'Call a pay-per-call WASM Box', hint: 'Market', run: () => ctx.focusMarket('box') },
-    { id: 'wallet', label: 'Go to Wallet & Limits', hint: 'Balance, limits & kill switch', run: () => ctx.setTab('wallet') },
-    { id: 'dock', label: 'Connect AI app (Claude, Cursor, Codex, Hermes…)', hint: 'Dock', run: ctx.openDock },
-    { id: 'ingest', label: 'Import files, folder, URL, or Git repo', hint: 'Ingest', run: ctx.openIngest },
-    { id: 'inspect-nkt', label: 'Open & verify .nkt Capsule file', hint: 'Offline verification', run: ctx.openCapsulePicker },
-    { id: 'hubs', label: 'Manage Hubs', hint: 'Settings', run: ctx.openHubs },
-    { id: 'system', label: 'Node health & backups', hint: 'Settings', run: ctx.openSystem },
+    { id: 'box', label: 'Run a pay-per-call WASM Box', hint: 'Market', run: () => ctx.focusMarket('box') },
+    { id: 'wallet', label: 'Wallet & Spending Limits', hint: 'Economy', run: () => ctx.setTab('wallet') },
+    { id: 'system', label: 'System health & encrypted backups', hint: 'System', run: ctx.openSystem },
+    { id: 'hubs', label: 'Discovery Hubs (optional)', hint: 'Infra', run: ctx.openHubs },
     ...(s?.repos ?? []).map((r) => ({
       id: `repo:${r.repo}`,
       label: `Open Memory: ${r.repo}`,
-      hint: `${r.commitCount} revisions`,
+      hint: `${r.commitCount} rev`,
       run: () => ctx.openMemoryRepo(r.repo)
     })),
     ...(s?.network === 'testnet'
       ? [{ id: 'faucet', label: 'Claim free Testnet sats', hint: 'Faucet', run: ctx.requestFaucet }]
       : []),
-    { id: 'policy', label: 'Enable starter trading limits', hint: 'Wallet & Limits', run: ctx.approveStarterPolicy }
+    { id: 'policy', label: 'Enable starter trading limits', hint: 'Wallet', run: ctx.approveStarterPolicy }
   ]
 }

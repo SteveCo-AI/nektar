@@ -222,7 +222,7 @@
   }
   .in:focus { border-color: var(--amber); }
   .pri-btn {
-    background: var(--amber); color: #09090b; border: 0; border-radius: 8px;
+    background: var(--amber); color: #161312; border: 0; border-radius: 8px;
     padding: 0.48rem 1rem; font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
   }
   .sweep-links { display: flex; gap: 0.5rem; align-items: center; font-size: 12.5px; color: var(--mut2); }

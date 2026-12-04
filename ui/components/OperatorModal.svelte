@@ -73,7 +73,7 @@
     border-radius: 8px; padding: 0.44rem 0.9rem; font: inherit; font-size: var(--text-sm); font-weight: 500; cursor: pointer;
   }
   .pri {
-    background: var(--amber); color: #09090b; border: 0; border-radius: 8px;
+    background: var(--amber); color: #161312; border: 0; border-radius: 8px;
     padding: 0.44rem 1rem; font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
   }
   .pri:disabled { opacity: 0.45; }

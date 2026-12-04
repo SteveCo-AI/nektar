@@ -113,7 +113,7 @@ export type CapsuleInspectResult = {
   diffVsLocal?: TreeDiffEntry[]
 }
 
-export type RepoSummary = {
+type RepoSummary = {
   repo: string
   branch: string
   branches: string[]
@@ -620,7 +620,7 @@ export type ClaimableMatch = {
   verdict: 'clean' | 'redacted' | string
 }
 
-export type WatchedRepoInfo = {
+type WatchedRepoInfo = {
   repoId: string
   rootPath: string
   shard: string

@@ -10,6 +10,7 @@
     PeerInfo,
     PulseSignal,
     Receipt,
+    RoleMode,
     State
   } from './lib/types'
   import { fmtSats } from './lib/format'
@@ -25,9 +26,12 @@
   } from './lib/appActions'
   import AuthGate from './components/AuthGate.svelte'
   import Sidebar from './components/Sidebar.svelte'
+  import OverviewView from './components/OverviewView.svelte'
   import MemoriesView from './components/MemoriesView.svelte'
+  import DockView from './components/DockView.svelte'
   import MarketView from './components/MarketView.svelte'
   import WalletView from './components/WalletView.svelte'
+  import CommandsView from './components/CommandsView.svelte'
   import SettingsView from './components/SettingsView.svelte'
   import AppOverlays from './components/AppOverlays.svelte'
 
@@ -35,19 +39,16 @@
   let dockedApps = $state<DockClient[]>([])
   let needsAuth = $state(false)
   let live = $state(false)
-  let tab = $state<NavTab>('memories')
-  let settingsSub = $state<'hubs' | 'system'>('hubs')
+  let tab = $state<NavTab>('overview')
+  let roleMode = $state<RoleMode>('operator')
+  let settingsSub = $state<'system' | 'hubs'>('system')
   let marketModeReq = $state<{ mode: 'buy' | 'sell' | 'box'; domain?: string; sats?: number; seq: number } | null>(null)
   let marketModeSeq = 0
   let hashVerifyToken = $state<string>('')
   let drawer = $state<DrawerTarget>(null)
   let paletteOpen = $state(false)
-  let paletteInitialMode = $state<'cmd' | 'ask'>('cmd')
-  let dockOpen = $state(false)
-  let capsuleFile = $state<File | null>(null)
-  let ingestOpen = $state(false)
-  let ingestFiles = $state<File[]>([])
-  let overlaysRef = $state<{ openCapsulePicker: () => void } | null>(null)
+  let incomingCapsule = $state<File | null>(null)
+  let incomingFiles = $state<File[]>([])
   let dragDepth = $state(0)
   let openRepoRequest = $state<{ repo: string; seq: number } | null>(null)
   let openRepoSeq = 0
@@ -94,6 +95,23 @@
     })
   }
 
+  function setRoleMode(next: RoleMode) {
+    roleMode = next
+    try {
+      localStorage.setItem('nektar-role-mode', next)
+    } catch {}
+    if (next === 'ai' && (tab === 'market' || tab === 'wallet' || tab === 'system')) {
+      tab = 'overview'
+    }
+  }
+
+  function selectTab(next: NavTab) {
+    if ((next === 'market' || next === 'wallet' || next === 'system') && roleMode === 'ai') {
+      setRoleMode('operator')
+    }
+    tab = next
+  }
+
   async function loadDock() {
     try {
       const r = await fetch('/v1/dock/detect')
@@ -114,7 +132,7 @@
       if (!r.ok) throw new Error(`state ${r.status}`)
       needsAuth = false
       s = await r.json()
-      document.title = s && s.treasury.sats > 0 ? `${fmtSats(s.treasury.sats)} sats · nektar` : 'nektar · Verifiable AI Memory'
+      document.title = s && s.treasury.sats > 0 ? `${fmtSats(s.treasury.sats)} sats · nektar` : 'nektar · Provable AI Memory'
     } catch (e) {
       showToast(String(e), true)
     }
@@ -131,7 +149,7 @@
   const actionDeps = { showToast, askConfirm, load }
 
   function focusMarket(mode: 'buy' | 'sell' | 'box', domain?: string, sats?: number) {
-    tab = 'market'
+    selectTab('market')
     marketModeSeq += 1
     marketModeReq = { mode, domain, sats, seq: marketModeSeq }
   }
@@ -149,11 +167,6 @@
     tab = 'memories'
     openRepoSeq += 1
     openRepoRequest = { repo: repoName, seq: openRepoSeq }
-  }
-
-  function openPalette(mode: 'cmd' | 'ask' = 'cmd') {
-    paletteInitialMode = mode
-    paletteOpen = true
   }
 
   function readHashToken() {
@@ -202,33 +215,27 @@
     const list = Array.from(e.dataTransfer?.files ?? [])
     if (list.length === 0) return
     e.preventDefault()
+    tab = 'memories'
     const nkt = list.find((f) => f.name.toLowerCase().endsWith('.nkt'))
-    if (nkt) capsuleFile = nkt
-    else {
-      ingestFiles = list
-      ingestOpen = true
-    }
+    if (nkt) incomingCapsule = nkt
+    else incomingFiles = list
   }
 
   const commands = $derived(
     buildAppCommands({
       s,
+      roleMode,
+      setRoleMode,
       focusMarket: (m) => focusMarket(m),
-      setTab: (t) => (tab = t),
+      setTab: selectTab,
       openHubs: () => {
         settingsSub = 'hubs'
-        tab = 'settings'
+        selectTab('system')
       },
       openSystem: () => {
         settingsSub = 'system'
-        tab = 'settings'
+        selectTab('system')
       },
-      openDock: () => (dockOpen = true),
-      openIngest: () => {
-        ingestFiles = []
-        ingestOpen = true
-      },
-      openCapsulePicker: () => overlaysRef?.openCapsulePicker(),
       openMemoryRepo,
       requestFaucet: () => void requestFaucet(),
       approveStarterPolicy: () => void approveStarterPolicyAction(s?.network, actionDeps)
@@ -273,16 +280,21 @@
   const pendingApprovals = $derived(s?.automation?.pending ?? [])
   const killSwitchOn = $derived(Boolean(s?.autonomy?.killSwitch))
   const watchdogPaused = $derived(Boolean(s?.autonomy?.watchdog?.spendPaused))
+  const memoryCount = $derived(Math.max(s?.repos?.length ?? 0, s?.memory?.shards ?? 0))
+  const isDesktopCustody = $derived((s?.treasury?.walletMode ?? 'embedded') === 'client')
 
   function onGlobalKey(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault()
-      if (paletteOpen) paletteOpen = false
-      else openPalette('cmd')
+      paletteOpen = !paletteOpen
     }
   }
 
   onMount(() => {
+    try {
+      const saved = localStorage.getItem('nektar-role-mode')
+      if (saved === 'ai' || saved === 'operator') roleMode = saved
+    } catch {}
     registerOperatorPrompter(promptOperator)
     readHashToken()
     window.addEventListener('hashchange', readHashToken)
@@ -332,15 +344,19 @@
   <div class="shell">
     <Sidebar
       {tab}
+      {roleMode}
       {live}
       network={s.network}
+      sats={s.treasury.sats}
+      {isDesktopCustody}
+      {memoryCount}
       {dockedCount}
       {detectedUndocked}
       pendingApprovals={pendingApprovals.length}
       connectedHubs={s.net.hosts?.length ?? 0}
-      onSelect={(t) => (tab = t)}
-      onOpenDock={() => (dockOpen = true)}
-      onOpenPalette={openPalette}
+      onSelect={selectTab}
+      onRoleModeChange={setRoleMode}
+      onOpenPalette={() => (paletteOpen = true)}
     />
 
     <main class="center">
@@ -350,7 +366,7 @@
             <strong>{killSwitchOn ? 'Trading paused' : 'Safety pause active'}:</strong>
             {killSwitchOn ? 'Autonomous buying and selling are turned off.' : (s.autonomy?.watchdog?.pausedReason || 'Safety breaker tripped.')}
           </span>
-          <button class="alert-btn bad" onclick={() => void resumeSpendGuard()}>
+          <button type="button" class="alert-btn bad" onclick={() => void resumeSpendGuard()}>
             {killSwitchOn ? 'Resume' : 'Reset'}
           </button>
         </div>
@@ -369,29 +385,43 @@
             {/if}
           </div>
           <div class="ap-acts">
-            <button class="alert-btn amber" onclick={() => void decideApprovalAction(pendingApprovals[0].id, true, actionDeps)}>Approve</button>
-            <button class="alert-btn ghost" onclick={() => void decideApprovalAction(pendingApprovals[0].id, false, actionDeps)}>Deny</button>
+            <button type="button" class="alert-btn amber" onclick={() => void decideApprovalAction(pendingApprovals[0].id, true, actionDeps)}>Approve</button>
+            <button type="button" class="alert-btn ghost" onclick={() => void decideApprovalAction(pendingApprovals[0].id, false, actionDeps)}>Deny</button>
           </div>
         </div>
       {/if}
 
-      {#if tab === 'memories'}
+      {#if tab === 'overview'}
+        <OverviewView
+          {s}
+          {roleMode}
+          {live}
+          {pulse}
+          {dockedApps}
+          {faucetBusy}
+          onNavigate={selectTab}
+          onRoleModeChange={setRoleMode}
+          onOpenRepo={openMemoryRepo}
+          onInspectMemory={(m: FeedFragment) => (drawer = { kind: 'memory', item: m })}
+          onInspectReceipt={(r: Receipt) => (drawer = { kind: 'receipt', item: r })}
+          onInspectDeal={(d: DealFeedEntry) => (drawer = { kind: 'deal', item: d })}
+          onRequestFaucet={() => void requestFaucet()}
+          onRefresh={load}
+          onToast={showToast}
+        />
+      {:else if tab === 'memories'}
         <MemoriesView
           {s}
           {pulse}
-          {dockedCount}
-          {detectedUndocked}
-          {faucetBusy}
           initialVerifyToken={hashVerifyToken}
           {openRepoRequest}
+          {incomingFiles}
+          {incomingCapsule}
           onClearVerifyToken={() => (hashVerifyToken = '')}
-          onOpenDock={() => (dockOpen = true)}
-          onOpenIngest={() => {
-            ingestFiles = []
-            ingestOpen = true
+          onClearIncoming={() => {
+            incomingFiles = []
+            incomingCapsule = null
           }}
-          onOpenCapsulePicker={() => overlaysRef?.openCapsulePicker()}
-          onRequestFaucet={() => void requestFaucet()}
           onSellMemory={(repo) => focusMarket('sell', repo)}
           onInspectMemory={(m: FeedFragment) => (drawer = { kind: 'memory', item: m })}
           onInspectReceipt={(r: Receipt) => (drawer = { kind: 'receipt', item: r })}
@@ -399,6 +429,8 @@
           onRefresh={load}
           onToast={showToast}
         />
+      {:else if tab === 'apps'}
+        <DockView onDockChanged={() => void loadDock()} onToast={showToast} />
       {:else if tab === 'market'}
         <MarketView
           {s}
@@ -412,6 +444,8 @@
         />
       {:else if tab === 'wallet'}
         <WalletView {s} {pulse} onRefresh={load} onToast={showToast} onConfirm={askConfirm} />
+      {:else if tab === 'commands'}
+        <CommandsView {s} {roleMode} onToast={showToast} />
       {:else}
         <SettingsView
           {s}
@@ -426,36 +460,17 @@
   </div>
 
   <AppOverlays
-    bind:this={overlaysRef}
     {dragDepth}
     drawer={liveDrawer}
     {pulse}
     {paletteOpen}
-    initialPaletteMode={paletteInitialMode}
     {commands}
-    repos={s.repos ?? []}
-    watchedRepos={s.watchedRepos ?? []}
-    treasuryFunded={s.treasury.funded}
-    {capsuleFile}
-    {ingestOpen}
-    {ingestFiles}
-    {dockOpen}
     {modalMode}
     {modalTitle}
     {modalDetail}
     {toast}
-    onPickCapsuleFile={(f) => (capsuleFile = f)}
     onCloseDrawer={() => (drawer = null)}
     onClosePalette={() => (paletteOpen = false)}
-    onCloseCapsule={() => (capsuleFile = null)}
-    onCloseIngest={() => {
-      ingestOpen = false
-      ingestFiles = []
-    }}
-    onCloseDock={() => {
-      dockOpen = false
-      void loadDock()
-    }}
     onResolveToken={(v) => {
       modalMode = 'none'
       tokenResolver?.(v)
@@ -467,8 +482,6 @@
       confirmResolver = null
     }}
     onToast={showToast}
-    onRefresh={load}
-    onImportedRepo={openMemoryRepo}
   />
 {/if}
 
@@ -482,9 +495,9 @@
   }
   .shell {
     display: grid;
-    grid-template-columns: 196px minmax(0, 1fr);
+    grid-template-columns: 224px minmax(0, 1fr);
     min-height: 100vh;
-    max-width: 1280px;
+    max-width: 1360px;
     margin: 0 auto;
   }
   .center {
@@ -532,8 +545,8 @@
     font-weight: 600;
     cursor: pointer;
   }
-  .alert-btn.bad { background: var(--bad); color: #09090b; }
-  .alert-btn.amber { background: var(--amber); color: #09090b; }
+  .alert-btn.bad { background: var(--bad); color: #161312; }
+  .alert-btn.amber { background: var(--amber); color: #161312; }
   .alert-btn.ghost {
     background: transparent;
     border: 1px solid var(--line2);

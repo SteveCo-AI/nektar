@@ -350,7 +350,7 @@
   }
   .kill-btn.paused {
     background: var(--bad);
-    color: #09090b;
+    color: #161312;
     border-color: var(--bad);
   }
   .grid {
@@ -509,7 +509,7 @@
   }
   .btn-pri {
     background: var(--amber);
-    color: #09090b;
+    color: #161312;
     border: 0;
     border-radius: 8px;
     font-weight: 600;

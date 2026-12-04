@@ -579,7 +579,7 @@
   .dl.del { color: var(--bad); }
   .btn-pri {
     background: var(--amber);
-    color: #09090b;
+    color: #161312;
     border: 0;
     border-radius: 7px;
     font-weight: 600;

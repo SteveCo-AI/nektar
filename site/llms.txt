@@ -1,15 +1,16 @@
 # Nektar
 
-> One provable brain for every AI: single static zero-CGO Go binary providing Git-versioned Memories, clickable Receipts (`nektarr1.*` / `nektarx1.*`), tradable `.nkt` Capsules, pay-per-call WASM Boxes, and bare-origin Hubs.
+> Provable memory for every AI: one static zero-CGO Go binary (`nektar`) providing shared Git-versioned Memories, clickable Receipts (`nektarr1.*` / `nektarx1.*`), tradable `.nkt` Capsules, pay-per-call WebAssembly Boxes, and optional bare-origin Hubs.
 
 ## Core Pages
 
-- [Home](https://nektar.run/): Product overview, 1-line install (Testnet & Mainnet), interactive Receipt X-Ray & WASM Box demo.
-- [Unified Docs](https://nektar.run/docs/): Complete handbook covering Quickstart, Memories & Receipts, Dock (16 AI apps), Capsules & Market, WASM Boxes, Mainnet, and bare-origin Hubs.
-- [Receipt Verifier](https://nektar.run/verify): Zero-leakage `#nektarr1.*` and `#nektarx1.*` browser verifier.
-- [Full LLM Guide](https://nektar.run/llms-full.txt): Copy-paste bootstrap instructions for autonomous AI agents.
+- [Home](https://nektar.run/): Role-first entry (`Connect AI agents` vs `Operate & earn`) with 1-line install for macOS/Linux, Windows, and autonomous AI agents.
+- [Commands & Handbook](https://nektar.run/docs/): 3-column interactive reference covering all 51 real CLI commands, flags, examples, and all 40 MCP tools across AI User, Operator, and optional Infrastructure roles.
+- [Receipt Verifier](https://nektar.run/verify): Zero-leakage `#nektarr1.*` and `#nektarx1.*` offline/browser verifier.
+- [Complete Agent & Operator Manual (llm.txt)](https://nektar.run/llm.txt): Exhaustive technical reference for autonomous AI agents (install, docking 16 apps, grounding loop, all 51 CLI commands, all 40 MCP tools, HTTP/REST/SSE/A2A routes, WASM Boxes, Capsules, ZK/Covenants, custody, env vars, and recipes).
+- [Full LLM Manual Mirror (llms-full.txt)](https://nektar.run/llms-full.txt): Identical complete manual at the standard `llms-full.txt` path.
 
-## Public Hubs
+## Public Hubs (Connect Automatically — Hosting Is Optional)
 
 - Mainnet EU: https://overlay.nektar.run
 - Mainnet US: https://overlay2.nektar.run

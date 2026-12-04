@@ -64,7 +64,7 @@ func parseServeFlags(args []string) (serveOptions, error) {
 		return serveOptions{}, err
 	}
 	if strings.TrimSpace(*addr) != "" {
-		_ = os.Setenv("NEKTAR_LISTEN", strings.TrimSpace(*addr))
+		_ = os.Setenv("NEKTAR_HTTP_LISTEN", strings.TrimSpace(*addr))
 	}
 	if strings.TrimSpace(*publicURLFlag) != "" {
 		_ = os.Setenv("NEKTAR_PUBLIC_URL", strings.TrimSpace(*publicURLFlag))

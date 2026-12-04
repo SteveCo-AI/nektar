@@ -226,11 +226,14 @@ func TestDEV10_MinedProofUpgradePropagatesOnHub(t *testing.T) {
 	}
 
 	txidHash := cTx.TxID()
-	height, _ := tc.CurrentHeight(ctx)
-	isTx := true
-	cTx.MerklePath = transaction.NewMerklePath(height, [][]*transaction.PathElement{
-		{{Offset: 0, Hash: txidHash, Txid: &isTx}},
-	})
+	if err := tc.Send(cTx); err != nil {
+		t.Fatalf("tc.Send(cTx): %v", err)
+	}
+	mp, _, ok := tc.Proof(txidHash.String())
+	if !ok || mp == nil {
+		t.Fatalf("tc.Proof(%s): expected mined merkle path", txidHash.String())
+	}
+	cTx.MerklePath = mp
 	minedBEEF, err := cTx.AtomicBEEF(false)
 	if err != nil {
 		t.Fatalf("AtomicBEEF mined: %v", err)

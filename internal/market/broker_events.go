@@ -345,9 +345,10 @@ func (b *Broker) lookupHostLoop(ctx context.Context, hubURL string) {
 		}
 
 		// DEV-05 (Paper 006 §5, Paper 009 §4.3): "polling becomes silence until there is something to say."
-		// When connected AND either BRC-223 push delivery (fabricSub) is live OR the node has zero active
-		// listings/wants/pending-bbox deals, block strictly on explicit wakeups with ZERO periodic POST /lookup timer!
-		if ok && (b.hasActivePushForHost(hubURL) || (len(queries) == 0 && !hasBbox)) {
+		// When connected AND either BRC-223 UDP fabric (which carries tm_bbox_*) is live, OR WAN SSE topic
+		// push is live with no pending NAT bbox work, OR the node has zero active listings/wants/bbox deals,
+		// block strictly on explicit wakeups with ZERO periodic POST /lookup timer!
+		if ok && (b.hasActiveFabricSub() || (!hasBbox && (b.hasActivePushForHost(hubURL) || len(queries) == 0))) {
 			select {
 			case <-ctx.Done():
 				return

@@ -36,7 +36,7 @@ const (
 	defaultReorgWindow   = 100
 	defaultNearTipTTL    = 30 * time.Second
 	defaultDeepHeaderTTL = 24 * time.Hour
-	defaultTipCacheTTL   = 5 * time.Second
+	defaultTipCacheTTL   = 30 * time.Second
 	defaultMaxTipSkew    = 6
 	maxHeaderCacheSize   = 20_000
 )

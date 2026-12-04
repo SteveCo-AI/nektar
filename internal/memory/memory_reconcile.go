@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -267,6 +268,23 @@ func (s *Service) ReconcilePendingAnchors(ctx context.Context) (int, error) {
 		if shardID == "" {
 			pubBytes := s.port.Signer().IdentityKey().Compressed()
 			shardID = core.ShardIDFromPubkey(pubBytes)
+		}
+		// Idempotent race guard: if a concurrent AnchorShard already recorded (p.Shard, p.N)
+		// with the same TxID before pending_anchors was cleared, clean up the stale pending row
+		// cleanly instead of failing with SQLite UNIQUE constraint failed: anchors.shard, anchors.n (1555).
+		var alreadyRecorded *store.BatchAnchor
+		for i := range existingAnchors {
+			a := existingAnchors[i]
+			if a.N == p.N && (p.Kind == "rotate" || strings.EqualFold(a.TxID, p.TxID)) {
+				cp := a
+				alreadyRecorded = &cp
+				break
+			}
+		}
+		if alreadyRecorded != nil && p.Kind != "rotate" {
+			_ = s.db.DeletePendingAnchor(p.Shard, p.N)
+			unlock()
+			continue
 		}
 		recBatch, _, _, rErr := s.reconcilePendingAnchorLocked(ctx, p, shardID)
 		unlock()

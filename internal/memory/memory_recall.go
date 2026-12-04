@@ -41,6 +41,7 @@ type RecallInput struct {
 	DisallowBorg         bool               `json:"-"` // internal: when true, Borg-encrypted fragments are skipped
 	DisallowPrivate      bool               `json:"-"` // internal: when true, CLKA-encrypted fragments are skipped
 	ExcludeShardPrefixes []string           `json:"-"` // internal: skip matching shard prefixes before scanning in RecallAllShards
+	IncludeCode          bool               `json:"includeCode,omitempty"`
 	IncludeSuperseded    bool               `json:"includeSuperseded,omitempty"`
 	VerifySPV            bool               `json:"verifySpv,omitempty"`
 	AllowUnanchoredDraft bool               `json:"allowUnanchoredDraft,omitempty"` // explicit opt-in to inspect unanchored BatchN<0 staging drafts

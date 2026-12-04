@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/kryptokrates/nektar/internal/codeindex"
@@ -196,4 +197,78 @@ func (s *Service) CommitCodeFragment(ctx context.Context, req codeindex.CodeFrag
 		}
 	}
 	return res.Seq, res.HDP, res.Leaf, nil
+}
+
+// CommitCodeFragmentsBatch implements codeindex.BatchMemoryWriter: prepares fragment payloads
+// lock-free in chunks of 64 and commits each chunk in a single SQLite RunRepoTx transaction,
+// yielding between chunks so concurrent user Remember/sellCapsule/buyCapsule writes never stall.
+func (s *Service) CommitCodeFragmentsBatch(ctx context.Context, shard string, reqs []codeindex.CodeFragmentRequest) ([]int64, error) {
+	if len(reqs) == 0 {
+		return nil, nil
+	}
+	const chunkSize = 64
+	seqs := make([]int64, len(reqs))
+	for start := 0; start < len(reqs); start += chunkSize {
+		if ctx.Err() != nil {
+			return seqs, ctx.Err()
+		}
+		end := min(start+chunkSize, len(reqs))
+		type preparedItem struct {
+			idx    int
+			params rememberTxParams
+		}
+		batch := make([]preparedItem, 0, end-start)
+		for i := start; i < end; i++ {
+			req := reqs[i]
+			in := RememberInput{
+				Shard:         req.Shard,
+				Path:          req.Path,
+				Text:          req.Text,
+				Class:         req.Class,
+				Source:        req.Source,
+				CommitMessage: req.CommitMessage,
+				Supersedes:    req.SupersedesSeq,
+				Refines:       req.Refines,
+				CodePins:      req.CodePins,
+				Level:         req.Level,
+			}
+			branch, normPath, vErr := s.validateAndAuthorizeRemember(&in)
+			if vErr != nil {
+				continue
+			}
+			resolvedRefines, rErr := s.resolveRememberRefinements(in)
+			if rErr != nil {
+				continue
+			}
+			if eErr := s.enforcePremiseLevelFloor(&in, resolvedRefines); eErr != nil {
+				continue
+			}
+			txParams, bErr := s.buildRememberTxParams(ctx, in, branch, normPath, resolvedRefines)
+			if bErr != nil {
+				continue
+			}
+			batch = append(batch, preparedItem{idx: i, params: txParams})
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		unlockShard := s.lockShard(shard)
+		txErr := s.db.RunRepoTx(func(rtx *store.RepoTx) error {
+			for _, item := range batch {
+				out, pErr := s.persistRememberTx(ctx, rtx, item.params)
+				if pErr != nil {
+					continue
+				}
+				seqs[item.idx] = out.stored.Seq
+			}
+			return nil
+		})
+		unlockShard()
+		if txErr != nil {
+			return seqs, txErr
+		}
+		// Yield between chunks so interactive user writes on nektar.sqlite acquire WAL promptly.
+		runtime.Gosched()
+	}
+	return seqs, nil
 }

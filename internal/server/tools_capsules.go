@@ -265,7 +265,7 @@ func (tb *Toolbox) ExecBuyCapsule(ctx context.Context, in BuyCapsuleInput) (any,
 		ZKMinUnits:     in.ZKMinUnits,
 	})
 	if err == nil && deal != nil && (deal.Status == "settled" || deal.Status == "awaiting_confirmation" || deal.Status == "paid_awaiting_reveal") {
-		return map[string]any{
+		resp := map[string]any{
 			"ok":            true,
 			"mode":          "instant_fill",
 			"dealId":        deal.DealID,
@@ -274,9 +274,12 @@ func (tb *Toolbox) ExecBuyCapsule(ctx context.Context, in BuyCapsuleInput) (any,
 			"priceSats":     deal.PriceSats,
 			"paymentTxid":   deal.PaymentTxID,
 			"deliveredText": deal.DeliveredText,
-			"deal":          deal,
 			"truthNote":     reasoning.TruthNote,
-		}, nil
+		}
+		if deal.CounterpartyPub != "" {
+			resp["sellerPub"] = deal.CounterpartyPub
+		}
+		return resp, nil
 	}
 
 	dealErr := ""

@@ -30,6 +30,12 @@ type MemoryWriter interface {
 	CommitCodeFragment(ctx context.Context, req CodeFragmentRequest) (seq int64, hdp string, leaf string, err error)
 }
 
+// BatchMemoryWriter is an optional fast-path implemented by memory.Service that commits a slice
+// of codeindex fragments in chunked SQLite WAL transactions (eliminating per-symbol fsync stalls).
+type BatchMemoryWriter interface {
+	CommitCodeFragmentsBatch(ctx context.Context, shard string, reqs []CodeFragmentRequest) ([]int64, error)
+}
+
 // IndexStats summarizes one repository indexing pass.
 type IndexStats struct {
 	RepoID          string `json:"repoId"`
@@ -86,7 +92,8 @@ func IndexRepo(ctx context.Context, db *store.DB, writer MemoryWriter, dir strin
 		SecretsBlocked: blocked,
 	}
 
-	var pinsToSave []store.FragmentASTPin
+	var symReqs []CodeFragmentRequest
+	var symPins []store.FragmentASTPin
 	for _, f := range files {
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
@@ -104,7 +111,7 @@ func IndexRepo(ctx context.Context, db *store.DB, writer MemoryWriter, dir strin
 				Language:  sym.Language,
 			}
 			text := formatSymbolFragmentText(sym, info.HeadCommit)
-			seq, _, _, cErr := writer.CommitCodeFragment(ctx, CodeFragmentRequest{
+			symReqs = append(symReqs, CodeFragmentRequest{
 				Shard:         info.Shard,
 				Path:          fmt.Sprintf("symbols/%s/%s.md", sym.RelPath, sanitizePathToken(sym.QualifiedName)),
 				Text:          text,
@@ -113,13 +120,8 @@ func IndexRepo(ctx context.Context, db *store.DB, writer MemoryWriter, dir strin
 				CommitMessage: fmt.Sprintf("codeindex: %s:%s", sym.RelPath, sym.QualifiedName),
 				CodePins:      []core.CodePinRef{pin},
 			})
-			if cErr != nil {
-				continue
-			}
-			stats.SymbolsIndexed++
-			pinsToSave = append(pinsToSave, store.FragmentASTPin{
+			symPins = append(symPins, store.FragmentASTPin{
 				Shard:     info.Shard,
-				Seq:       seq,
 				RepoID:    info.RepoID,
 				RelPath:   sym.RelPath,
 				SymbolID:  sym.QualifiedName,
@@ -131,27 +133,71 @@ func IndexRepo(ctx context.Context, db *store.DB, writer MemoryWriter, dir strin
 		}
 	}
 
+	var pinsToSave []store.FragmentASTPin
+	if bw, ok := writer.(BatchMemoryWriter); ok && len(symReqs) > 0 {
+		seqs, bErr := bw.CommitCodeFragmentsBatch(ctx, info.Shard, symReqs)
+		if bErr != nil && ctx.Err() != nil {
+			return stats, ctx.Err()
+		}
+		for i, seq := range seqs {
+			if seq <= 0 || i >= len(symPins) {
+				continue
+			}
+			stats.SymbolsIndexed++
+			p := symPins[i]
+			p.Seq = seq
+			pinsToSave = append(pinsToSave, p)
+		}
+	} else {
+		for i, req := range symReqs {
+			if ctx.Err() != nil {
+				return stats, ctx.Err()
+			}
+			seq, _, _, cErr := writer.CommitCodeFragment(ctx, req)
+			if cErr != nil {
+				continue
+			}
+			stats.SymbolsIndexed++
+			p := symPins[i]
+			p.Seq = seq
+			pinsToSave = append(pinsToSave, p)
+		}
+	}
+
 	if len(pinsToSave) > 0 {
 		if err := db.UpsertFragmentASTPins(pinsToSave); err != nil {
 			return stats, fmt.Errorf("codeindex: save ast pins: %w", err)
 		}
 	}
 
-	if commits, cErr := RecentCommits(info.RootPath, DefaultRecentCommits); cErr == nil {
+	if commits, cErr := RecentCommits(info.RootPath, DefaultRecentCommits); cErr == nil && len(commits) > 0 {
+		var cmReqs []CodeFragmentRequest
 		for _, cm := range commits {
-			if ctx.Err() != nil {
-				break
-			}
-			text := formatCommitSummaryText(cm)
-			if _, _, _, wErr := writer.CommitCodeFragment(ctx, CodeFragmentRequest{
+			cmReqs = append(cmReqs, CodeFragmentRequest{
 				Shard:         info.Shard,
 				Path:          fmt.Sprintf("commits/%s.md", cm.Hash[:min(12, len(cm.Hash))]),
-				Text:          text,
+				Text:          formatCommitSummaryText(cm),
 				Class:         "git_commit",
 				Source:        "codeindex:go-git",
 				CommitMessage: fmt.Sprintf("codeindex: commit %s", cm.Hash[:min(12, len(cm.Hash))]),
-			}); wErr == nil {
-				stats.CommitsIndexed++
+			})
+		}
+		if bw, ok := writer.(BatchMemoryWriter); ok {
+			if seqs, bErr := bw.CommitCodeFragmentsBatch(ctx, info.Shard, cmReqs); bErr == nil {
+				for _, seq := range seqs {
+					if seq > 0 {
+						stats.CommitsIndexed++
+					}
+				}
+			}
+		} else {
+			for _, req := range cmReqs {
+				if ctx.Err() != nil {
+					break
+				}
+				if _, _, _, wErr := writer.CommitCodeFragment(ctx, req); wErr == nil {
+					stats.CommitsIndexed++
+				}
 			}
 		}
 	}

@@ -564,7 +564,9 @@ func (tb *Toolbox) tryRecallMarketFallback(
 	if tb.broker == nil {
 		return shards, items, nil
 	}
-	fbRes, fbErr := tb.broker.QueryFallbackOnRecallMiss(ctx, market.FallbackRecallRequest{
+	fbCtx, fbCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer fbCancel()
+	fbRes, fbErr := tb.broker.QueryFallbackOnRecallMiss(fbCtx, market.FallbackRecallRequest{
 		Shard:       in.Shard,
 		Query:       in.Query,
 		MaxSats:     in.MaxFallbackSats,

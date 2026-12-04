@@ -87,10 +87,14 @@ func (s *Service) RecallAllShards(ctx context.Context, in RecallInput) ([]string
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(in.ExcludeShardPrefixes) > 0 {
+	excludePrefixes := in.ExcludeShardPrefixes
+	if !in.IncludeCode {
+		excludePrefixes = append(append([]string(nil), excludePrefixes...), "code-")
+	}
+	if len(excludePrefixes) > 0 {
 		filtered := make([]string, 0, len(shards))
 		for _, sh := range shards {
-			if !hasExcludedShardPrefix(sh, in.ExcludeShardPrefixes) {
+			if !hasExcludedShardPrefix(sh, excludePrefixes) {
 				filtered = append(filtered, sh)
 			}
 		}

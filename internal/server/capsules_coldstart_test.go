@@ -198,6 +198,12 @@ func TestOneCallCapsuleSellImportAutoBountyAndInstantBuy(t *testing.T) {
 		t.Fatalf("buyCapsule instant fill failed: %v", err)
 	}
 	buyMap, _ := buyRaw.(map[string]any)
+	if _, hasGiantDeal := buyMap["deal"]; hasGiantDeal {
+		t.Fatalf("buyCapsule must not embed redundant giant deal object (truncates paymentTxid in CLI MCP clients)")
+	}
+	if rawBuy, mErr := json.Marshal(buyMap); mErr == nil && len(rawBuy) > 2048 {
+		t.Fatalf("expected compact buyCapsule payload <= 2KB, got %d bytes", len(rawBuy))
+	}
 	delivered, _ := buyMap["deliveredText"].(string)
 	if buyMap["mode"] == "instant_fill" && buyMap["status"] == "paid_awaiting_reveal" && delivered == "" {
 		deadline := time.Now().Add(10 * time.Second)

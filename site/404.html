@@ -3,101 +3,28 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>404 — Page Not Found | NEKTAR</title>
-    <meta name="description" content="The page you requested could not be found on nektar.run." />
-    <meta name="robots" content="noindex" />
-    <meta name="theme-color" content="#f7991b" />
+    <title>Not found · nektar</title>
+    <meta name="theme-color" content="#09090b" />
     <link rel="icon" type="image/svg+xml" href="/logo.svg?v=2" />
-    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-    <link rel="apple-touch-icon" href="/icon-192.png" />
-    <style>
-      :root {
-        color-scheme: dark;
-        --bg: #161413;
-        --card: #110f0e;
-        --line: #282421;
-        --line2: #3a342f;
-        --ink: #f4efe6;
-        --mut: #958d85;
-        --orange1: #f7991b;
-      }
-      * { box-sizing: border-box; }
-      body {
-        margin: 0;
-        min-height: 100vh;
-        background: var(--bg);
-        color: var(--ink);
-        font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif;
-        display: grid;
-        place-items: center;
-        padding: 24px;
-        -webkit-font-smoothing: antialiased;
-      }
-      .box {
-        max-width: 480px;
-        width: 100%;
-        padding: 36px 32px;
-        background: var(--card);
-        border: 1px solid var(--line);
-        border-radius: 18px;
-        text-align: center;
-      }
-      .code {
-        font-family: ui-monospace, 'Cascadia Mono', SFMono-Regular, Consolas, monospace;
-        font-size: 13px;
-        font-weight: 700;
-        letter-spacing: 0.14em;
-        color: var(--orange1);
-        text-transform: uppercase;
-        margin-bottom: 10px;
-      }
-      h1 {
-        margin: 0 0 12px;
-        font-size: 28px;
-        font-weight: 800;
-        letter-spacing: -0.02em;
-      }
-      p {
-        margin: 0 0 24px;
-        color: var(--mut);
-        font-size: 15px;
-        line-height: 1.6;
-      }
-      .actions {
-        display: flex;
-        justify-content: center;
-        gap: 12px;
-        flex-wrap: wrap;
-      }
-      a {
-        display: inline-flex;
-        align-items: center;
-        padding: 10px 18px;
-        border-radius: 999px;
-        font-size: 14px;
-        font-weight: 700;
-        text-decoration: none;
-        border: 1px solid var(--line2);
-        color: var(--ink);
-        transition: border-color 0.14s, background 0.14s;
-      }
-      a.primary {
-        background: var(--orange1);
-        border-color: var(--orange1);
-        color: #161413;
-      }
-      a:hover { border-color: var(--orange1); }
-      a.primary:hover { filter: brightness(1.06); }
-    </style>
+    <link rel="stylesheet" href="/site.css" />
   </head>
   <body>
-    <main class="box">
-      <div class="code">HTTP 404</div>
+    <header class="site-header solid">
+      <div class="header-inner">
+        <a class="brand" href="/"><img src="/logo.svg?v=2" alt="" /><span>nektar</span></a>
+        <nav class="top-nav" aria-label="Primary">
+          <a href="/docs/">Docs</a>
+          <a href="/verify">Verify</a>
+          <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+        </nav>
+      </div>
+    </header>
+    <main class="prose-page" style="text-align:center;padding-top:96px">
       <h1>Page not found</h1>
-      <p>This link does not match any page or manual on nektar.run.</p>
-      <div class="actions">
-        <a class="primary" href="/">Back to Home</a>
-        <a href="/docs/index.html">Read Manuals</a>
+      <p style="color:var(--mut);margin:12px auto 24px">The link may have moved into the unified Nektar documentation.</p>
+      <div style="display:flex;gap:16px;justify-content:center;flex-wrap:wrap">
+        <a class="nav-cta" href="/docs/">Read Docs</a>
+        <a class="cta-link" href="/" style="margin:0">Back to Home →</a>
       </div>
     </main>
   </body>

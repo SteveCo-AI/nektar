@@ -1,9 +1,9 @@
 <script lang="ts">
-  import type { DrawerTarget, PulseSignal, RepoSummary, ReputationState, WatchedRepoInfo } from '../lib/types'
+  import type { DrawerTarget, PulseSignal, RepoSummary, WatchedRepoInfo } from '../lib/types'
   import type { AppCommandItem } from '../lib/appActions'
   import DetailDrawer from './DetailDrawer.svelte'
   import CommandPalette from './CommandPalette.svelte'
-  import CapsuleInspectorModal from './CapsuleInspectorModal.svelte'
+  import CapsuleModal from './CapsuleModal.svelte'
   import IngestModal from './IngestModal.svelte'
   import DockModal from './DockModal.svelte'
   import OperatorModal from './OperatorModal.svelte'
@@ -12,8 +12,8 @@
     dragDepth: number
     drawer: DrawerTarget
     pulse?: PulseSignal | null
-    reputation?: ReputationState
     paletteOpen: boolean
+    initialPaletteMode?: 'cmd' | 'ask'
     commands: AppCommandItem[]
     repos?: RepoSummary[]
     watchedRepos?: WatchedRepoInfo[]
@@ -43,8 +43,8 @@
     dragDepth,
     drawer,
     pulse = null,
-    reputation,
     paletteOpen,
+    initialPaletteMode = 'cmd',
     commands,
     repos = [],
     watchedRepos = [],
@@ -93,20 +93,14 @@
 {#if dragDepth > 0}
   <div class="drop-overlay" aria-hidden="true">
     <div class="drop-card">
-      <span>Drop <code>.nkt</code> Capsule to verify offline · or <code>.md / .json / code</code> files to ingest</span>
+      Drop <code>.nkt</code> Capsule to verify offline, or files to import into a Memory
     </div>
   </div>
 {/if}
 
-<DetailDrawer target={drawer} {pulse} {reputation} {onToast} onClose={onCloseDrawer} />
-<CommandPalette open={paletteOpen} {commands} {repos} onClose={onClosePalette} onOpenRepo={onImportedRepo} {onToast} />
-<CapsuleInspectorModal
-  file={capsuleFile}
-  onClose={onCloseCapsule}
-  {onToast}
-  {onRefresh}
-  onImported={onImportedRepo}
-/>
+<DetailDrawer target={drawer} {pulse} {onToast} onClose={onCloseDrawer} />
+<CommandPalette open={paletteOpen} initialMode={initialPaletteMode} {commands} {repos} onClose={onClosePalette} onOpenRepo={onImportedRepo} {onToast} />
+<CapsuleModal file={capsuleFile} onClose={onCloseCapsule} {onToast} {onRefresh} onImported={onImportedRepo} />
 <IngestModal
   open={ingestOpen}
   initialFiles={ingestFiles}
@@ -118,6 +112,7 @@
   onOpenRepo={onImportedRepo}
 />
 <DockModal open={dockOpen} onClose={onCloseDock} />
+
 <OperatorModal
   mode={modalMode}
   title={modalTitle}
@@ -132,53 +127,50 @@
 
 <style>
   .hidden-file {
-    display: none;
+    position: fixed;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
   }
   .drop-overlay {
     position: fixed;
     inset: 0;
-    z-index: 120;
-    background: rgba(9, 8, 7, 0.78);
-    backdrop-filter: blur(4px);
+    z-index: 95;
+    background: rgb(9 9 11 / 82%);
+    backdrop-filter: blur(8px);
     display: grid;
     place-items: center;
     pointer-events: none;
   }
   .drop-card {
-    padding: 24px 36px;
-    border: 1.5px dashed #f7991b;
-    border-radius: 14px;
-    background: #141210;
-    color: #f4f0eb;
-    font: 600 15px system-ui, sans-serif;
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
+    padding: 1.5rem 2.2rem;
+    border: 1.5px dashed var(--amber);
+    border-radius: var(--radius-lg);
+    background: var(--surf);
+    color: var(--ink);
+    font-size: var(--text-body);
+    font-weight: 500;
   }
   .drop-card code {
-    font-family: ui-monospace, monospace;
-    color: #f7991b;
+    color: var(--amber);
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
   }
   .toast {
     position: fixed;
-    left: 50%;
-    bottom: 1.5rem;
-    transform: translateX(-50%);
-    z-index: 100;
-    background: #1b1815;
-    border: 1px solid var(--line2);
-    color: var(--ink);
-    padding: 0.55rem 1.05rem;
-    border-radius: 999px;
-    font-size: 0.82rem;
+    right: 1.25rem;
+    bottom: 1.25rem;
+    z-index: 120;
+    background: var(--ink);
+    color: #09090b;
+    padding: 0.55rem 0.95rem;
+    border-radius: 9px;
+    font-size: var(--text-sm);
     font-weight: 600;
-    box-shadow: 0 12px 34px rgb(0 0 0 / 65%);
+    box-shadow: 0 12px 32px rgb(0 0 0 / 50%);
   }
   .toast.err {
-    border-color: var(--bad);
-    color: #ffd5d2;
-  }
-  @media (max-width: 720px) {
-    .toast {
-      bottom: 4.5rem;
-    }
+    background: var(--bad);
+    color: #09090b;
   }
 </style>

@@ -436,12 +436,12 @@
                   <span class="row-title">{peerDisplay(p)}</span>
                   <span class="row-meta">
                     {#if p.sellDomains?.length}{(p.sellDomains ?? []).slice(0, 3).map((d) => `#${d}`).join(' ')}{/if}
-                    {#if p.minPriceSats} · <span class="num">{fmtSats(p.minPriceSats)} sats</span>{/if}
+                    {p.publicUrl ? ' · direct' : ' · hub relay'}
                   </span>
                 </div>
               </button>
               {#if p.sellDomains?.length}
-                <button type="button" class="row-btn" onclick={() => { mode = 'buy'; buyDomain = p.sellDomains![0]; buyMaxSats = String(Math.max(1, p.minPriceSats || 100)); buyQuestion = `Latest verified #${p.sellDomains![0]} notes` }}>
+                <button type="button" class="row-btn" onclick={() => { mode = 'buy'; buyDomain = p.sellDomains![0]; buyMaxSats = '100'; buyQuestion = `Latest verified #${p.sellDomains![0]} notes` }}>
                   Buy
                 </button>
               {/if}
@@ -486,7 +486,7 @@
                 <div class="row-top">
                   <span class="row-title">{prettyMemoryName(l.shard)}</span>
                   <span class="row-meta">
-                    <span class="num">{fmtSats(l.priceSats)} sats</span> ·
+                    <span class="num">{fmtSats(l.priceSats ?? 0)} sats</span> ·
                     <span class:ok={l.active}>{l.active ? 'Active' : 'Paused'}</span>
                     {#if l.domains?.length} · {l.domains.map((d) => `#${d}`).join(' ')}{/if}
                   </span>

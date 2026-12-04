@@ -729,22 +729,44 @@ func (a *App) handleBwebLoopbackAdvertised(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-const fragmentVerifyPortalHTML = `<!doctype html><html><head><meta charset="utf-8"><title>Nektar Universal Receipt Verifier (#nektarr1.*)</title>
+const fragmentVerifyPortalHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Verify Receipt · nektar</title>
 <meta name="referrer" content="no-referrer">
 <style>
-body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:1rem;background:#120e0c;color:#ece7e4}
-.card{background:#211b17;border:1px solid #3a2f28;border-radius:12px;padding:1.25rem;margin-top:1rem}
-.badge{display:inline-block;padding:.35rem .8rem;border-radius:999px;font-weight:700;text-transform:uppercase;color:#fff;background:#57534e}
-input{width:100%;box-sizing:border-box;padding:.65rem;border-radius:8px;border:1px solid #3a2f28;background:#120e0c;color:#ece7e4;font-family:monospace}
-button{margin-top:.65rem;padding:.55rem 1.1rem;border-radius:8px;border:none;background:#f7991b;color:#120e0c;font-weight:700;cursor:pointer}
-code,pre{color:#f7991b;word-break:break-all}
-pre{background:#120e0c;border:1px solid #3a2f28;border-radius:8px;padding:.75rem;overflow-x:auto}
+:root{color-scheme:dark;--bg:#09090b;--surf:#111114;--surf2:#18181c;--line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.15);--ink:#f4f4f5;--ink2:#d4d4d8;--mut:#a1a1aa;--amber:#f7991b;--ok:#34d399;--bad:#f87171}
+*{box-sizing:border-box}
+body{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;max-width:740px;margin:2.2rem auto;padding:0 1.4rem 4rem;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.62;-webkit-font-smoothing:antialiased}
+.top{display:flex;align-items:center;justify-content:space-between;padding-bottom:1rem;border-bottom:1px solid var(--line);margin-bottom:1.6rem}
+.brand{display:inline-flex;align-items:center;gap:.6rem;font-weight:700;font-size:1.1rem;letter-spacing:-.03em;color:var(--ink);text-decoration:none}
+.brand svg{border-radius:6px}
+.sub{color:var(--mut);font-size:.9rem;margin:0 0 1.2rem}
+.bar{display:flex;gap:.55rem;background:var(--surf);border:1px solid var(--line2);border-radius:12px;padding:.55rem}
+.bar input{flex:1;min-width:0;background:transparent;border:0;color:var(--ink);padding:.45rem .6rem;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.86rem;outline:none}
+.bar button{background:var(--amber);color:#09090b;border:0;border-radius:8px;padding:.5rem 1.05rem;font:inherit;font-size:.86rem;font-weight:600;cursor:pointer}
+.card{background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:1.15rem 1.25rem;margin-top:1.15rem}
+.st{display:inline-flex;align-items:center;gap:.45rem;font-size:.86rem;font-weight:600}
+.st .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.st.green{color:var(--ok)}.st.amber{color:var(--amber)}.st.red{color:var(--bad)}
+.ans{margin:.9rem 0;font-size:1.08rem;line-height:1.72;color:var(--ink)}
+.vword{border-bottom:1.5px dotted var(--amber);padding-bottom:1px}
+.glue{transition:opacity .18s}.dim .glue{opacity:.22}
+.xray{float:right;font-size:.82rem;color:var(--mut);cursor:pointer;display:inline-flex;align-items:center;gap:.35rem}
+.xray input{accent-color:var(--amber);margin:0}
+.meta{font-size:.84rem;color:var(--mut);margin:.5rem 0 0}
+pre{margin:.75rem 0 0;padding:.8rem;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.82rem;color:var(--ink2);overflow-x:auto;white-space:pre-wrap}
+code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.84em}
 </style></head><body>
-<h1>Nektar Zero-Leakage Receipt Verifier</h1>
-<p><small>Fragment-preserving portal: your <code>#nektarr1.*</code> receipt stays in browser memory and is never sent in URL paths or Referer headers.</small></p>
-<div class="card">
-  <input id="tok" placeholder="Paste nektarr1.<token> or open /verify#nektarr1.<token>" />
-  <button id="btn">Verify Receipt</button>
+<div class="top">
+  <a class="brand" href="/">
+    <svg viewBox="0 0 400 400" width="24" height="24" aria-hidden="true"><rect width="400" height="400" fill="#18181c" rx="88"/><path fill="#f7991b" d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z"/><circle cx="307" cy="78" r="38" fill="#f7991b"/><ellipse cx="163" cy="190" rx="20" ry="21" fill="#09090b"/><ellipse cx="231" cy="190" rx="20" ry="21" fill="#09090b"/><path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#09090b" stroke-width="24" stroke-linecap="round"/></svg>
+    <span>nektar Verify</span>
+  </a>
+  <a href="/docs/" style="color:var(--mut);text-decoration:none;font-size:.86rem">Docs</a>
+</div>
+<p class="sub">Verify any <code>nektarr1.*</code> Memory Receipt or <code>nektarx1.*</code> Box Receipt. Hash links keep your token out of URL paths and Referer headers.</p>
+<div class="bar">
+  <input id="tok" placeholder="Paste nektarr1.<token> or nektarx1.<token>" />
+  <button id="btn" type="button">Verify</button>
 </div>
 <div id="out" class="card" style="display:none"></div>
 <script>
@@ -752,35 +774,57 @@ pre{background:#120e0c;border:1px solid #3a2f28;border-radius:8px;padding:.75rem
   const input = document.getElementById('tok');
   const out = document.getElementById('out');
   function esc(s){ const d = document.createElement('div'); d.textContent = String(s ?? ''); return d.innerHTML; }
+  function renderDotted(ans, spans){
+    if (!spans || !spans.length) return esc(ans);
+    spans = spans.slice().sort((a,b)=>a.start-b.start);
+    let html='', pos=0;
+    for (const sp of spans){
+      if (sp.start < pos || sp.end > ans.length) continue;
+      if (sp.start > pos) html += '<span class="glue">' + esc(ans.slice(pos, sp.start)) + '</span>';
+      html += '<span class="vword">' + esc(ans.slice(sp.start, sp.end)) + '</span>';
+      pos = sp.end;
+    }
+    if (pos < ans.length) html += '<span class="glue">' + esc(ans.slice(pos)) + '</span>';
+    return html;
+  }
   async function runVerify(){
     const tok = input.value.trim().replace(/^#/, '');
-    if (!tok.startsWith('nektarr1.')) {
+    if (!tok.startsWith('nektarr1.') && !tok.startsWith('nektarx1.')) {
       out.style.display = 'block';
-      out.innerHTML = '<strong>Invalid token:</strong> expected a <code>nektarr1.*</code> receipt token.';
+      out.innerHTML = '<span class="st red"><span class="dot"></span>Invalid token</span><p class="meta">Expected a <code>nektarr1.*</code> Memory Receipt or <code>nektarx1.*</code> Box Receipt.</p>';
       return;
     }
     out.style.display = 'block';
-    out.textContent = 'Verifying cryptographic receipt & SPV citations...';
+    out.innerHTML = '<p class="meta">Verifying receipt…</p>';
     try {
-      const resp = await fetch('/v1/verify', { headers: { 'Accept': 'application/json' }, method: 'POST', body: JSON.stringify({ token: tok }) });
-      let data;
-      if (resp.ok) {
-        data = await resp.json();
-      } else {
-        const g = await fetch('/v1/verify?r=' + encodeURIComponent(tok), { headers: { 'Accept': 'application/json' } });
-        data = await g.json();
+      const resp = await fetch('/v1/verify', { headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' }, method: 'POST', body: JSON.stringify({ token: tok }) });
+      const data = resp.ok ? await resp.json() : await (await fetch('/v1/verify?r=' + encodeURIComponent(tok), { headers: { 'Accept': 'application/json' } })).json();
+      const v = data.verdict === 'green' ? 'green' : (data.verdict === 'amber' ? 'amber' : 'red');
+      if (data.kind === 'box' || tok.startsWith('nektarx1.')) {
+        const r = data.receipt || {};
+        const lbl = v === 'green' ? 'Verified Box Receipt' : 'Box verification failed';
+        out.innerHTML = '<span class="st ' + v + '"><span class="dot"></span>' + esc(lbl) + '</span>' +
+          (r.skillName ? '<p class="meta"><strong>' + esc(r.skillName) + '</strong> v' + esc(r.skillVersion || '1.0') + ' · ' + esc(r.teeScheme || 'hosted') + (r.paidSats ? ' · ' + esc(r.paidSats) + ' sats' : '') + '</p>' : '') +
+          (r.outputSha256 ? '<pre>WASM SHA-256:   ' + esc(r.wasmSha256 || '') + '\nInput SHA-256:  ' + esc(r.inputSha256 || '') + '\nOutput SHA-256: ' + esc(r.outputSha256 || '') + '</pre>' : (data.reason ? '<p class="meta">' + esc(data.reason) + '</p>' : ''));
+        return;
       }
-      const col = data.verdict === 'green' ? '#16a34a' : (data.verdict === 'amber' ? '#d97706' : '#dc2626');
-      out.innerHTML = '<span class="badge" style="background:' + col + '">' + esc(data.verdict || 'unverified') + '</span>' +
-        '<p><strong>Reason:</strong> ' + esc(data.reason) + '</p>' +
-        '<p><strong>Citations:</strong> ' + esc(data.citationsChecked) + ' checked / ' + esc(data.citationsMined) + ' mined</p>' +
-        (data.receipt && data.receipt.answer ? '<p><strong>Answer:</strong> ' + esc(data.receipt.answer) + '</p>' : '') +
-        '<p><small>' + esc(data.truthNote || 'Proofs establish recorded + unaltered + derivable — never objective truth.') + '</small></p>';
+      const lbl = v === 'green' ? 'Verified · Anchored' : (v === 'amber' ? 'Verified · Local' : 'Unverified');
+      const ans = data.receipt && data.receipt.answer ? data.receipt.answer : '';
+      const hasSpans = Array.isArray(data.verifiedSpans) && data.verifiedSpans.length > 0;
+      out.innerHTML = (hasSpans ? '<label class="xray"><input type="checkbox" id="xr"> Dim AI phrasing</label>' : '') +
+        '<span class="st ' + v + '"><span class="dot"></span>' + esc(lbl) + '</span>' +
+        (ans ? '<p class="ans" id="ans">' + renderDotted(ans, data.verifiedSpans) + '</p>' : '') +
+        '<p class="meta">' + esc(data.citationsChecked || 0) + ' citations checked · ' + esc(data.citationsMined || 0) + ' anchored' + (data.reason ? ' · ' + esc(data.reason) : '') + '</p>' +
+        '<p class="meta">' + esc(data.truthNote || 'Proofs establish recorded, unaltered, and derivable, never objective truth.') + '</p>';
+      const xr = document.getElementById('xr');
+      const ansEl = document.getElementById('ans');
+      if (xr && ansEl) xr.addEventListener('change', () => ansEl.classList.toggle('dim', xr.checked));
     } catch (e) {
-      out.innerHTML = '<strong>Verification error:</strong> ' + esc(e.message || e);
+      out.innerHTML = '<span class="st red"><span class="dot"></span>Verification error</span><p class="meta">' + esc(e.message || e) + '</p>';
     }
   }
   document.getElementById('btn').addEventListener('click', runVerify);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') runVerify(); });
   if (window.location.hash && window.location.hash.length > 1) {
     input.value = decodeURIComponent(window.location.hash.slice(1));
     runVerify();

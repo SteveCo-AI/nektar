@@ -277,9 +277,14 @@ func (a *App) handleConsistencyProof(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func writeBoxReceiptVerification(w http.ResponseWriter, tok string) {
+func (a *App) writeBoxReceiptVerification(w http.ResponseWriter, r *http.Request, tok string) {
+	wantsHTML := strings.Contains(r.Header.Get("Accept"), "text/html") && !strings.Contains(r.Header.Get("Accept"), "application/json")
 	rcp, err := sandbox.VerifyExecutionReceipt(tok)
 	if err != nil {
+		if wantsHTML {
+			a.renderBoxReceiptHTML(w, tok, false, err.Error(), "", "", "", "", "", "", "", "", 0)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":           false,
 			"verdict":      "red",
@@ -287,6 +292,15 @@ func writeBoxReceiptVerification(w http.ResponseWriter, tok string) {
 			"reason":       err.Error(),
 			"receiptToken": tok,
 		})
+		return
+	}
+	if wantsHTML {
+		mode := rcp.TEEScheme
+		if mode == "" {
+			mode = "hosted"
+		}
+		summary := fmt.Sprintf("WASM SHA-256: %s\nInput SHA-256: %s\nOutput SHA-256: %s\nElapsed: %d ms", rcp.WasmSHA256, rcp.InputSHA256, rcp.OutputSHA256, rcp.ElapsedMs)
+		a.renderBoxReceiptHTML(w, tok, true, "", rcp.SkillName, rcp.SkillVersion, mode, rcp.CommitHash, rcp.InputSHA256, rcp.OutputSHA256, summary, rcp.PaymentTxID, rcp.PaidSats)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -322,7 +336,7 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if strings.HasPrefix(tok, sandbox.ExecutionReceiptPrefix) {
-		writeBoxReceiptVerification(w, tok)
+		a.writeBoxReceiptVerification(w, r, tok)
 		return
 	}
 	ver, err := a.mem.VerifyReceipt(r.Context(), tok)

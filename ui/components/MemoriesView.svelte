@@ -109,7 +109,7 @@
     const map = new Map<string, MemoryItem>()
     const priceByShard = new Map<string, number>()
     for (const m of s.market ?? []) {
-      if (m.active && m.priceSats > 0) priceByShard.set(m.shard, m.priceSats)
+      if (m.active && (m.priceSats ?? 0) > 0) priceByShard.set(m.shard, m.priceSats ?? 0)
     }
 
     for (const r of s.repos ?? []) {

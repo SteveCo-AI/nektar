@@ -238,7 +238,7 @@
           <button class="pri" onclick={() => copy('proxy', proxySnippet)}>{copied === 'proxy' ? 'Copied ✓' : 'Copy'}</button>
         </div>
         <p class="mut">
-          Every prompt automatically recalls verified local memories. Raw turn capture is off by default — send <code>X-Nektar-Capture: 1</code> to opt in, or <code>X-Nektar-Shard: my-project</code> to isolate shards. When daemon auth is enabled, pass <code>X-Nektar-Token: &lt;token&gt;</code> (or prefix your API key as <code>nkt:&lt;token&gt;:&lt;providerKey&gt;</code>).
+          Every prompt automatically recalls verified local Memories. Raw turn capture is off by default; send <code>X-Nektar-Capture: 1</code> to opt in, or <code>X-Nektar-Shard: my-project</code> to isolate a Memory. When daemon auth is enabled, pass <code>X-Nektar-Token: &lt;token&gt;</code>.
         </p>
       {:else}
         <div class="explain">
@@ -266,8 +266,8 @@
   }
   .modal {
     width: min(620px, 100%); max-height: 88vh; overflow-y: auto;
-    background: #141210; border: 1px solid var(--line2);
-    border-radius: 14px; padding: 1.25rem; display: grid; gap: 0.8rem;
+    background: var(--surf); border: 1px solid var(--line2);
+    border-radius: var(--radius-lg); padding: 1.25rem; display: grid; gap: 0.8rem;
     box-shadow: 0 24px 60px rgb(0 0 0 / 75%);
   }
   .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; }

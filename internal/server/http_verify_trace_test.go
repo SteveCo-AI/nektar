@@ -126,8 +126,8 @@ func TestVerifyInspectorHTMLAndXSSAndAuthRedaction(t *testing.T) {
 	}
 	defer respLin.Body.Close()
 	linHTML, _ := io.ReadAll(respLin.Body)
-	if respLin.StatusCode != http.StatusOK || !strings.Contains(string(linHTML), "Visual Fragment History") {
-		t.Fatalf("expected standalone Visual Fragment History HTML, status=%d", respLin.StatusCode)
+	if respLin.StatusCode != http.StatusOK || !strings.Contains(string(linHTML), "Memory History") {
+		t.Fatalf("expected standalone Memory History HTML, status=%d", respLin.StatusCode)
 	}
 	if strings.Contains(string(linHTML), "<script>alert(1)</script>") {
 		t.Fatalf("XSS VULNERABILITY: unescaped <script> in lineage HTML!")

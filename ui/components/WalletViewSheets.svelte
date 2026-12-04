@@ -175,43 +175,57 @@
 
 <style>
   .sheet {
-    padding: 1.1rem 1.25rem; border-bottom: 1px solid var(--line); background: var(--surf);
-    display: grid; gap: 0.65rem;
+    padding: 1rem 1.15rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--surf);
+    display: grid;
+    gap: 0.7rem;
   }
   .receive-sheet { display: grid; gap: 0.7rem; }
   .qr-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.6rem; flex-wrap: wrap; }
-  .qr-tip { font-size: 0.76rem; color: var(--mut); margin-top: 0.15rem; }
+  .qr-tip { font-size: 12.5px; color: var(--mut); margin-top: 0.15rem; }
   .qr-tip b { color: var(--ink); }
-  .qr-tabs { display: flex; gap: 0.35rem; }
+  .qr-tabs { display: inline-flex; gap: 2px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 2px; }
   .mini {
     flex-shrink: 0;
-    background: var(--amber); color: #120e0c; border: 0; border-radius: 999px;
-    padding: 0.28rem 0.75rem; font: inherit; font-size: 0.76rem; font-weight: 800; cursor: pointer;
+    background: transparent;
+    color: var(--mut);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 0.28rem 0.68rem;
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease), background-color 140ms var(--ease);
   }
-  .mini.on { border-color: var(--amber); color: var(--amber); background: rgb(247 153 27 / 12%); }
+  .qr-tabs .mini { border: 0; border-radius: 6px; }
+  .mini:hover { color: var(--ink); border-color: var(--line2); }
+  .mini.on { background: var(--surf2); color: var(--ink); font-weight: 600; border-color: var(--amber); }
   .qr-wrap { display: flex; justify-content: center; padding: 0.25rem 0; }
   .qr-box {
     width: 196px; height: 196px; background: #ffffff; padding: 8px;
-    border-radius: 12px; border: 1px solid var(--line2); box-shadow: 0 8px 24px rgb(0 0 0 / 45%);
+    border-radius: 10px; border: 1px solid var(--line2);
   }
   .qr-box :global(svg) { width: 100%; height: 100%; display: block; }
-  .slbl { font-size: 0.72rem; font-weight: 700; color: var(--mut2); text-transform: uppercase; letter-spacing: 0.09em; }
+  .slbl { font-size: var(--text-sm); font-weight: 600; color: var(--ink); }
   .addr-row {
     display: flex; align-items: center; gap: 0.5rem; min-width: 0;
-    background: var(--bg); border: 1px solid var(--line); border-radius: 11px; padding: 0.55rem 0.8rem;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 0.5rem 0.75rem;
   }
-  .addr-row code { flex: 1; min-width: 0; font-size: 0.82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .addr-row code { flex: 1; min-width: 0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .srow { display: flex; gap: 0.5rem; }
   .in {
-    flex: 1; min-width: 120px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
-    color: var(--ink); padding: 0.52rem 0.75rem; font: inherit; font-size: 0.84rem; outline: none;
+    flex: 1; min-width: 120px; background: var(--bg); border: 1px solid var(--line2); border-radius: 8px;
+    color: var(--ink); padding: 0.48rem 0.72rem; font: inherit; font-size: var(--text-sm); outline: none;
   }
   .in:focus { border-color: var(--amber); }
   .pri-btn {
-    background: var(--amber); color: #120e0c; border: 0; border-radius: 999px;
-    padding: 0.5rem 1.1rem; font: inherit; font-size: 0.82rem; font-weight: 800; cursor: pointer;
+    background: var(--amber); color: #09090b; border: 0; border-radius: 8px;
+    padding: 0.48rem 1rem; font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
   }
-  .sweep-links { display: flex; gap: 0.5rem; align-items: center; font-size: 0.76rem; color: var(--mut2); }
-  .txt-btn { background: none; border: 0; color: var(--mut); font: inherit; font-size: 0.76rem; cursor: pointer; padding: 0; }
+  .sweep-links { display: flex; gap: 0.5rem; align-items: center; font-size: 12.5px; color: var(--mut2); }
+  .txt-btn { background: none; border: 0; color: var(--mut); font: inherit; font-size: 12.5px; cursor: pointer; padding: 0; }
   .txt-btn:hover { color: var(--amber); }
 </style>

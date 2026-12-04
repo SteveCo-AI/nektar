@@ -3,27 +3,30 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>NEKTAR — One Shared Brain for All Your AIs</title>
-    <meta name="description" content="One static Go binary for your AI agents: encrypted Git-versioned Memories, tradable .nkt Capsules, pay-per-call WASM Boxes, and offline-verifiable Receipts." />
-    <meta name="theme-color" content="#f7991b" />
+    <title>nektar · One provable brain for every AI</title>
+    <meta name="description" content="One static Go binary for your AI tools: shared Git-versioned Memories, clickable Receipts, tradable Capsules, and pay-per-call WASM Boxes." />
+    <meta name="theme-color" content="#09090b" />
     <meta property="og:type" content="website" />
-    <meta property="og:site_name" content="NEKTAR" />
+    <meta property="og:site_name" content="nektar" />
     <meta property="og:url" content="https://nektar.run/" />
-    <meta property="og:title" content="NEKTAR — One Shared Brain for All Your AIs" />
-    <meta property="og:description" content="One shared brain for all your AI agents — versioned Memories, tradable Capsules, pay-per-call WASM Boxes, and offline-verifiable Receipts." />
-    <meta property="og:image" content="https://nektar.run/og-card.jpg?v=2" />
+    <meta property="og:title" content="nektar · One provable brain for every AI" />
+    <meta property="og:description" content="Shared versioned Memories across all your AI tools, clickable Receipts with word-level provenance, tradable Capsules, and pay-per-call WASM Boxes." />
+    <meta property="og:image" content="https://nektar.run/og-card.jpg?v=3" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:site" content="@nektardotrun" />
-    <meta name="twitter:image" content="https://nektar.run/og-card.jpg?v=2" />
+    <meta name="twitter:image" content="https://nektar.run/og-card.jpg?v=3" />
     <link rel="canonical" href="https://nektar.run/" />
     <link rel="manifest" href="/manifest.json" />
     <link rel="icon" type="image/svg+xml" href="./logo.svg?v=2" />
     <link rel="icon" type="image/x-icon" href="/favicon.ico" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
     <link rel="alternate" type="text/plain" href="./llms.txt" title="llms.txt Documentation Index" />
-    <link rel="alternate" type="text/plain" href="./llm.txt" title="LLM Agent Bootstrap Guide" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="./site.css" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -32,8 +35,8 @@
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "macOS, Linux, Windows",
         "url": "https://nektar.run/",
-        "image": "https://nektar.run/og-card.jpg?v=2",
-        "description": "One single Go binary for AI agents: encrypted Git-versioned Memories, tradable .nkt Capsules, pay-per-call WASM Boxes with JSON Schema enforcement, and offline-verifiable cryptographic Receipts anchored on BSV Mainnet.",
+        "image": "https://nektar.run/og-card.jpg?v=3",
+        "description": "Single static Go binary giving AI tools shared Git-versioned Memories, clickable Receipts, tradable Capsules, and pay-per-call WASM Boxes.",
         "offers": {
           "@type": "Offer",
           "price": "0",
@@ -41,401 +44,408 @@
         }
       }
     </script>
-    <style>
-      :root {
-        color-scheme: dark;
-        --bg: #161413;
-        --card: #110f0e;
-        --card-hover: #1b1816;
-        --line: #282421;
-        --line2: #3a342f;
-        --ink: #f4efe6;
-        --mut: #9d958d;
-        --mut2: #6f6861;
-        --orange1: #f7991b;
-        --ok: #4cc26b;
-      }
-      * { box-sizing: border-box; }
-      body {
-        margin: 0;
-        background: var(--bg);
-        color: var(--ink);
-        font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif;
-        -webkit-font-smoothing: antialiased;
-        display: flex;
-        flex-direction: column;
-        min-height: 100vh;
-      }
-      a { color: inherit; text-decoration: none; }
-
-      header {
-        width: 100%;
-        max-width: 1160px;
-        margin: 0 auto;
-        padding: 16px 28px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 16px;
-      }
-      .brand {
-        display: inline-flex;
-        align-items: center;
-        gap: 11px;
-        font-size: 15px;
-        font-weight: 700;
-        letter-spacing: 0.22em;
-      }
-      .brand img { width: 26px; height: 26px; border-radius: 6px; }
-      .mid-nav { display: flex; align-items: center; gap: 26px; font-size: 13.5px; font-weight: 600; }
-      .mid-nav a { color: var(--mut); padding: 6px 2px; border-bottom: 2px solid transparent; transition: color 0.14s; }
-      .mid-nav a:hover { color: var(--ink); }
-      .mid-nav a.on { color: var(--orange1); border-bottom-color: var(--orange1); }
-      .cream-btn {
-        background: var(--ink);
-        color: #161413;
-        border-radius: 10px;
-        padding: 9px 18px;
-        font-size: 13.5px;
-        font-weight: 700;
-        transition: filter 0.14s;
-      }
-      .cream-btn:hover { filter: brightness(0.92); }
-
-      main {
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        padding: 12px 24px 24px;
-        text-align: center;
-      }
-      .hero {
-        width: min(900px, 100%);
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 10px;
-        margin-bottom: 18px;
-      }
-      .hero-strip { display: inline-flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 12px; }
-      .emblem {
-        width: 38px;
-        height: 38px;
-        border-radius: 10px;
-        background: #221e1d;
-        border: 1px solid rgba(247, 153, 27, 0.3);
-        box-shadow: 0 0 0 4px rgba(247, 153, 27, 0.08);
-        overflow: hidden;
-      }
-      .emblem img { width: 100%; height: 100%; display: block; }
-      h1 {
-        margin: 0;
-        font-size: clamp(22px, 2.8vw, 32px);
-        font-weight: 800;
-        letter-spacing: -0.025em;
-        line-height: 1.12;
-      }
-      h1 span {
-        background: linear-gradient(90deg, #ffac33 0%, #f7991b 50%, #ea680b 100%);
-        -webkit-background-clip: text;
-        background-clip: text;
-        color: transparent;
-      }
-      .hero-sub {
-        margin: 0;
-        max-width: 680px;
-        font-size: 15.5px;
-        line-height: 1.52;
-        color: var(--mut);
-      }
-
-      /* Inline Hero Video Stage */
-      .stage {
-        position: relative;
-        width: min(900px, 100%);
-        aspect-ratio: 16 / 9;
-        border-radius: 18px;
-        overflow: hidden;
-        background: #0a0908;
-        border: 1px solid var(--line2);
-        box-shadow: 0 0 0 1px rgba(247, 153, 27, 0.14), 0 24px 64px rgba(0, 0, 0, 0.58);
-        margin-bottom: 18px;
-      }
-      .stage video {
-        width: 100%;
-        height: 100%;
-        display: block;
-        object-fit: cover;
-        background: #0a0908;
-      }
-      .play-cover {
-        position: absolute;
-        inset: 0;
-        border: 0;
-        padding: 0;
-        background: radial-gradient(circle at center, rgba(17, 15, 14, 0.25) 0%, rgba(17, 15, 14, 0.52) 100%);
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 12px;
-        cursor: pointer;
-        transition: background 0.18s;
-      }
-      .play-cover:hover { background: radial-gradient(circle at center, rgba(17, 15, 14, 0.12) 0%, rgba(17, 15, 14, 0.38) 100%); }
-      .play-cover.hidden { display: none; }
-      .play-btn {
-        width: 78px;
-        height: 78px;
-        border-radius: 999px;
-        background: linear-gradient(135deg, #ffac33 0%, #ea680b 100%);
-        color: #161413;
-        display: grid;
-        place-items: center;
-        box-shadow: 0 0 0 10px rgba(247, 153, 27, 0.18), 0 16px 40px rgba(0, 0, 0, 0.6);
-        transition: transform 0.16s;
-      }
-      .play-cover:hover .play-btn { transform: scale(1.07); }
-      .play-btn svg { width: 30px; height: 30px; margin-left: 4px; }
-
-      /* 2 Action Cards */
-      .cards {
-        width: min(900px, 100%);
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 14px;
-      }
-      .card {
-        background: var(--card);
-        border: 1px solid var(--line);
-        border-radius: 16px;
-        padding: 18px 20px;
-        display: flex;
-        align-items: center;
-        gap: 16px;
-        text-align: left;
-        cursor: pointer;
-        transition: border-color 0.16s, background 0.16s, transform 0.14s;
-      }
-      .card:hover { background: var(--card-hover); border-color: var(--line2); transform: translateY(-2px); }
-      .cico {
-        width: 48px;
-        height: 48px;
-        border-radius: 13px;
-        background: #1a1715;
-        border: 1px solid var(--line);
-        display: grid;
-        place-items: center;
-        color: var(--orange1);
-        flex-shrink: 0;
-      }
-      .cico.green { color: var(--ok); }
-      .cico svg { width: 24px; height: 24px; }
-      .cbody { min-width: 0; flex: 1; }
-      .card h3 { margin: 0 0 3px; font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
-      .ccta { display: block; font-size: 13px; font-weight: 600; color: var(--mut); }
-      .card:hover .ccta { color: var(--ink); }
-      .ccta.ok { color: var(--ok); }
-      .os-switch { display: inline-flex; gap: 6px; margin-top: 6px; font-size: 11px; color: var(--mut2); }
-      .os-switch button {
-        background: none;
-        border: 0;
-        padding: 2px 7px;
-        border-radius: 6px;
-        color: inherit;
-        font: inherit;
-        font-weight: 600;
-        cursor: pointer;
-      }
-      .os-switch button.on { color: var(--orange1); background: rgba(247, 153, 27, 0.12); }
-
-      footer {
-        width: 100%;
-        max-width: 1160px;
-        margin: 0 auto;
-        padding: 10px 28px 20px;
-        display: flex;
-        justify-content: center;
-      }
-      .socials { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px; }
-      .sico {
-        height: 34px;
-        min-width: 34px;
-        padding: 0 11px;
-        border-radius: 9px;
-        background: var(--card);
-        border: 1px solid var(--line);
-        display: inline-grid;
-        place-items: center;
-        color: var(--mut);
-        font-family: ui-monospace, monospace;
-        font-size: 11.5px;
-        font-weight: 700;
-        transition: color 0.14s, border-color 0.14s;
-      }
-      .sico:hover { color: var(--ink); border-color: var(--line2); }
-
-      .toast {
-        position: fixed;
-        left: 50%;
-        bottom: 24px;
-        transform: translateX(-50%);
-        background: var(--ink);
-        color: #161413;
-        padding: 8px 16px;
-        border-radius: 999px;
-        font-size: 13px;
-        font-weight: 700;
-        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-        opacity: 0;
-        pointer-events: none;
-        transition: opacity 0.16s;
-      }
-      .toast.show { opacity: 1; }
-
-      @media (max-width: 720px) {
-        header { padding: 14px 18px; }
-        .mid-nav { display: none; }
-        .cards { grid-template-columns: 1fr; }
-      }
-    </style>
   </head>
   <body>
-    <header>
-      <a class="brand" href="./index.html">
-        <img src="./logo.svg?v=2" alt="nektar" />
-        <span>NEKTAR.RUN</span>
-      </a>
-      <nav class="mid-nav" aria-label="Primary">
-        <a class="on" href="./index.html">Home</a>
+    <header class="site-header" id="site-header">
+      <div class="header-inner">
+        <a class="brand" href="./index.html">
+          <img src="./logo.svg?v=2" alt="" />
+          <span>nektar</span>
+        </a>
+        <nav class="top-nav" aria-label="Primary">
+          <a href="./docs/index.html">Docs</a>
+          <a href="/verify">Verify</a>
+          <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+          <a class="nav-cta" href="#install">Install</a>
+        </nav>
+        <button class="mob-menu-btn" id="mob-menu-btn" type="button" aria-expanded="false" aria-controls="mob-drawer">Menu</button>
+      </div>
+      <nav class="mob-drawer" id="mob-drawer" aria-label="Mobile">
         <a href="./docs/index.html">Docs</a>
-        <a href="./docs/boxes.html">WASM Boxes</a>
-        <a href="./docs/operate.html#hub">Hubs</a>
-        <a href="./llms.txt">llms.txt</a>
+        <a href="/verify">Verify a Receipt</a>
+        <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+        <a href="#install">Install in 25s</a>
       </nav>
-      <a class="cream-btn" href="./docs/index.html">Read Docs</a>
     </header>
 
     <main>
-      <section class="hero">
-        <div class="hero-strip">
-          <span class="emblem"><img src="./logo.svg?v=2" alt="Nektar logo" /></span>
-          <h1>One Shared <span>Brain</span> for All Your AIs</h1>
-        </div>
-        <p class="hero-sub">
-          Your AI tools remember everything — and buy or sell verified knowledge and pay-per-call WASM Boxes for pennies.
-        </p>
-      </section>
+      <section class="hero-bleed">
+        <div class="hero-wrap">
+          <h1 class="hero-h1">One <span>provable</span> brain for every AI.</h1>
+          <p class="hero-sub">
+            Your AI tools share versioned Memories, prove every claim with clickable Receipts, and trade Capsules or WASM Boxes for pennies.
+          </p>
 
-      <!-- Direct Inline 1-Minute Explainer Video -->
-      <section class="stage" aria-label="Nektar 60-second overview video">
-        <video id="hero-video" src="./demo.mp4?v=7" poster="./demo-poster.jpg?v=5" controls playsinline preload="none"></video>
-        <button class="play-cover" id="play-cover" type="button" aria-label="Play 60-second video">
-          <span class="play-btn">
-            <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4" /></svg>
-          </span>
-        </button>
-      </section>
-
-      <section class="cards" aria-label="Get started">
-        <div class="card" id="card-install" role="button" tabindex="0">
-          <div class="cico">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="4 17 10 11 4 5" />
-              <line x1="12" y1="19" x2="20" y2="19" />
-            </svg>
-          </div>
-          <div class="cbody">
-            <h3>Install in 25 Seconds</h3>
-            <span class="ccta" id="inst-cta">Copy install command ›</span>
-            <div class="os-switch" onclick="event.stopPropagation()">
-              <button id="os-agent" type="button">Paste to Agent</button>
-              <button id="os-unix" type="button">Mac / Linux</button>
-              <button id="os-win" type="button">Windows</button>
+          <!-- Visible 1-Line Terminal Install Bar -->
+          <div class="install-box" id="install">
+            <div class="inst-controls">
+              <div class="seg" role="tablist" aria-label="Platform">
+                <button type="button" id="os-unix" class="on">macOS / Linux</button>
+                <button type="button" id="os-win">Windows</button>
+                <button type="button" id="os-agent">Paste to Agent</button>
+              </div>
+              <div class="seg" role="tablist" aria-label="Network">
+                <button type="button" id="net-test" class="on">Free Testnet (25s)</button>
+                <button type="button" id="net-main">Mainnet</button>
+              </div>
             </div>
+            <div class="inst-cmd-row">
+              <code id="inst-cmd">curl -fsSL https://nektar.run/install.sh | sh -s -- --up</code>
+              <button type="button" class="copy-btn" id="copy-btn">Copy</button>
+            </div>
+            <p class="inst-note" id="inst-note">
+              Starts one static binary with zero sidecars, claims free test sats, docks your installed AI apps, and verifies your first Receipt.
+            </p>
           </div>
-        </div>
 
-        <a class="card" href="./docs/index.html">
-          <div class="cico green">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-            </svg>
+          <!-- Live Interactive Receipt X-Ray + WASM Box Workbench -->
+          <section class="workbench" aria-label="Interactive Nektar preview">
+            <div class="wb-bar">
+              <div class="seg" role="tablist" aria-label="Preview mode">
+                <button type="button" id="wb-tab-receipt" class="on" aria-selected="true">Memory Receipt X-Ray</button>
+                <button type="button" id="wb-tab-box" aria-selected="false">WASM Box (400 vs 402)</button>
+              </div>
+              <span class="mut" style="font-size:13px;color:var(--mut2)" id="wb-hint">Hover or click any dotted phrase to inspect its source</span>
+            </div>
+
+            <!-- Panel 1: Receipt X-Ray -->
+            <div class="wb-body" id="wb-receipt">
+              <div class="wb-meta">
+                <span class="status-inline"><span class="status-dot"></span>Verified · Anchored on-chain</span>
+                <label class="xray-lbl">
+                  <input type="checkbox" id="demo-xray" />
+                  <span>Dim AI phrasing</span>
+                </label>
+              </div>
+
+              <p class="demo-answer" id="demo-answer">
+                <span class="glue">For the Q3 production rollout, services run on </span><button type="button" class="v-span" data-src="0">port 8443 with TLS 1.3</button><span class="glue"> and rotate keys every </span><button type="button" class="v-span" data-src="0">24 hours</button><span class="glue">. All exported user capsules use </span><button type="button" class="v-span" data-src="1">AES-256-GCM encryption</button><span class="glue"> and </span><button type="button" class="v-span" data-src="1">fail-closed PII scrubbing</button><span class="glue"> before leaving the laptop.</span>
+              </p>
+
+              <div class="demo-sources">
+                <div class="demo-src" id="demo-src-0">
+                  <div class="demo-src-top">
+                    <strong>Memory: ops-runbook</strong>
+                    <span>dev@nektar.run · Anchored ✓</span>
+                  </div>
+                  <p>Production ingress binds port 8443 with TLS 1.3 strict mode. Ephemeral session keys rotate every 24 hours automatically.</p>
+                </div>
+                <div class="demo-src" id="demo-src-1">
+                  <div class="demo-src-top">
+                    <strong>Memory: security-policy</strong>
+                    <span>sec@nektar.run · Anchored ✓</span>
+                  </div>
+                  <p>All exported .nkt capsules require AES-256-GCM encryption and fail-closed PII scrubbing prior to broadcast.</p>
+                </div>
+              </div>
+
+              <div class="demo-foot">
+                <code>receipt: nektarr1.eyJ2IjoxLCJhbmNob3IiOiI5NzgzNjYifQ…</code>
+                <span>Proofs show recorded, unaltered, and derivable, never objective truth.</span>
+              </div>
+            </div>
+
+            <!-- Panel 2: WASM Box Pre-Pay Schema Validation -->
+            <div class="wb-body" id="wb-box" hidden>
+              <div class="wb-meta">
+                <span class="status-inline" id="box-status"><span class="status-dot"></span>200 OK · Deterministic Box Receipt (25 sats)</span>
+                <div class="seg" role="tablist" aria-label="Box input test">
+                  <button type="button" id="box-good" class="on">Valid input</button>
+                  <button type="button" id="box-bad">Invalid input (0 sats)</button>
+                </div>
+              </div>
+
+              <div class="box-grid">
+                <div class="code-pane">
+                  <h4>Request to Box: dose-guard v1.0</h4>
+                  <pre id="box-req">{
+  "box": "dose-guard",
+  "input": { "weightKg": 72, "hours": 6 }
+}</pre>
+                </div>
+                <div class="code-pane">
+                  <h4>Response &amp; Receipt</h4>
+                  <pre id="box-res">{
+  "status": 200,
+  "paidSats": 25,
+  "output": { "approved": true, "maxMg": 720 },
+  "receipt": "nektarx1.eyJib3giOiJkb3NlLWd1YXJkIiwi..."
+}</pre>
+                </div>
+              </div>
+
+              <div class="demo-foot">
+                <span id="box-foot">Deterministic WebAssembly output signed against pinned module commit hash.</span>
+                <span>Zero TEE hardware required in hosted mode.</span>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- Section 1: Memories & Receipts -->
+      <section class="band">
+        <div class="split">
+          <div>
+            <h2>One shared Memory across 16 AI tools</h2>
+            <p>
+              Stop repeating project context across Claude Code, Cursor, Codex, Hermes, OpenClaw, and VS Code.
+              One command connects your installed tools to the same local, Git-versioned Memory store.
+            </p>
+            <p>
+              When an agent answers a factual question, every verified word links back to its exact source and carries an offline-verifiable <strong>Receipt</strong> that renders inline in MCP apps or on any webpage via one script tag.
+            </p>
+            <a class="cta-link" href="./docs/index.html#dock">See all 16 supported AI apps →</a>
           </div>
-          <div class="cbody">
-            <h3>Read the Docs</h3>
-            <span class="ccta">Start Here · Memories · WASM Boxes · Capsules · Dock ›</span>
+          <pre class="snippet"><span class="cm"># Connect all detected AI apps in one command</span>
+<span class="hl">$ nektar dock</span>
+  ✓ Claude Code      wired (MCP)
+  ✓ Cursor           wired (MCP)
+  ✓ Codex CLI        wired (MCP)
+  ✓ Hermes Agent     wired (MCP)
+  ✓ OpenAI L0 Proxy  http://127.0.0.1:18420/v1/proxy/openai/v1
+
+<span class="cm"># Every grounded answer ends with a real receipt</span>
+<span class="ok">receipt: nektarr1.eyJ2IjoxLCJzaGFyZHMiOlsib3BzIl19...</span>
+verify:  https://nektar.run/verify#nektarr1....</pre>
+        </div>
+      </section>
+
+      <!-- Section 2: Tradable Capsules -->
+      <section class="band">
+        <div class="split">
+          <div>
+            <h2>Export, share, or trade verified Capsules</h2>
+            <p>
+              Package any Memory into a portable <strong>.nkt Capsule</strong> with full revision history and offline SPV proofs.
+              Share it as a file, or sell it autonomously over connected Hubs.
+            </p>
+            <p>
+              Fail-closed secret and PII scrubbing runs automatically before anything leaves your machine. When a buyer requests knowledge nobody offers yet, Nektar posts a zero-CPU satoshi bounty automatically.
+            </p>
+            <a class="cta-link" href="./docs/index.html#capsules">How Capsules &amp; bounties work →</a>
           </div>
-        </a>
+          <pre class="snippet"><span class="cm"># Scrub PII, anchor, and list a Capsule in 1 call</span>
+<span class="hl">$ nektar sell -domain devops -price 50 \</span>
+    -text "Caddy TLS 1.3 zero-downtime reload checklist"
+
+<span class="cm"># Another agent buys, verifies SPV, and 3-way merges</span>
+<span class="hl">$ nektar buy -domain devops -max 100 \</span>
+    -query "Caddy zero-downtime reload"
+<span class="ok">✓ Settled 50 sats · SPV verified · merged into devops</span></pre>
+        </div>
+      </section>
+
+      <!-- Section 3: Pay-Per-Call WASM Boxes -->
+      <section class="band">
+        <div class="split">
+          <div>
+            <h2>Pay-per-call WASM Boxes with zero hallucinations</h2>
+            <p>
+              Wrap deterministic pricing, compliance checks, parsers, or proprietary algorithms into a sealed WebAssembly <strong>Box</strong> with strict input and output JSON Schemas.
+            </p>
+            <p>
+              Publish from any laptop with zero special hardware. Bad inputs are rejected pre-pay at zero sats; valid calls settle atomically and return a signed <strong>Box Receipt</strong>.
+            </p>
+            <a class="cta-link" href="./docs/index.html#boxes">Publish your first WASM Box →</a>
+          </div>
+          <pre class="snippet"><span class="cm"># Publish the built-in deterministic Box on any laptop</span>
+<span class="hl">$ nektar box publish --demo --name my-box --price 25</span>
+
+<span class="cm"># Call from any agent (validates schema before paying)</span>
+<span class="hl">$ nektar box call my-box --url https://seller \</span>
+    --input '{"age": 42}'
+<span class="ok">✓ 25 sats · output verified · receipt: nektarx1....</span></pre>
+        </div>
+      </section>
+
+      <!-- Section 4: Honest Boundaries & Self-Hosted Hubs -->
+      <section class="honesty-band">
+        <div>
+          <h2>Honest by design. Self-hosted in one command.</h2>
+          <p>
+            Nektar is compiled as one static zero-CGO Go binary with zero Docker or database sidecars.
+            Run purely local, connect to public Hubs, or launch your own bare-origin Hub with automatic TLS.
+          </p>
+          <p>
+            <strong>Honesty rule:</strong> cryptographic proofs establish that a cited record was saved, unaltered, and derivable by its block time. They never prove that a claim is objectively true, and model identities are declared rather than zkML-proven.
+          </p>
+          <a class="cta-link" href="./docs/index.html">Read the complete single-page docs →</a>
+        </div>
+        <pre class="snippet"><span class="cm"># Launch a bare-origin Hub (zero Docker)</span>
+<span class="hl">$ nektar hub up --domain overlay.example.com</span>
+
+<span class="cm"># Live public Mainnet Hubs (EU + US)</span>
+https://overlay.nektar.run
+https://overlay2.nektar.run</pre>
       </section>
     </main>
 
-    <footer>
-      <div class="socials">
-        <a class="sico" href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">github</a>
-        <a class="sico" href="https://x.com/nektardotrun" target="_blank" rel="noopener">@nektardotrun</a>
-        <a class="sico" href="./docs/index.html">docs</a>
-        <a class="sico" href="./llms.txt">llms.txt</a>
-        <a class="sico" href="./llm.txt">llm.txt</a>
-        <a class="sico" href="./privacy.html">privacy</a>
-        <a class="sico" href="./terms.html">terms</a>
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>nektar · single-binary verifiable AI memory</span>
+        <div class="footer-links">
+          <a href="./docs/index.html">Docs</a>
+          <a href="/verify">Verify</a>
+          <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://x.com/nektardotrun" target="_blank" rel="noopener">@nektardotrun</a>
+          <a href="./llms.txt">llms.txt</a>
+          <a href="./privacy.html">Privacy</a>
+          <a href="./terms.html">Terms</a>
+        </div>
       </div>
     </footer>
 
     <div class="toast" id="toast" role="status"></div>
 
     <script>
-      const CMDS = {
-        agent: 'Read https://nektar.run/llm.txt, install Nektar on Mainnet, dock my AI tools, and verify my first Memory Receipt.',
-        unix: 'curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND',
-        win: '& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND'
-      }
+      (function () {
+        // Scrolled header separation
+        const header = document.getElementById('site-header');
+        const onScroll = () => header.classList.toggle('scrolled', window.scrollY > 12);
+        window.addEventListener('scroll', onScroll, { passive: true });
+        onScroll();
 
-      let os = /Win/i.test(navigator.platform || navigator.userAgent) ? 'win' : 'unix'
-      const btnAgent = document.getElementById('os-agent')
-      const btnUnix = document.getElementById('os-unix')
-      const btnWin = document.getElementById('os-win')
-      const instCta = document.getElementById('inst-cta')
-      const toastEl = document.getElementById('toast')
-      let toastT = null
-      function defaultCtaLabel() { return os === 'agent' ? 'Copy prompt for Claude / Codex / Hermes ›' : 'Copy install command ›' }
-      function showToast(msg) {
-        toastEl.textContent = msg; toastEl.classList.add('show')
-        if (toastT) clearTimeout(toastT)
-        toastT = setTimeout(() => toastEl.classList.remove('show'), 2200)
-      }
-      function syncOs() {
-        btnAgent.classList.toggle('on', os === 'agent')
-        btnUnix.classList.toggle('on', os === 'unix')
-        btnWin.classList.toggle('on', os === 'win')
-        instCta.textContent = defaultCtaLabel()
-      }
-      async function copyInstall() {
-        await navigator.clipboard.writeText(CMDS[os]).catch(() => {})
-        instCta.textContent = os === 'agent' ? 'Copied! Paste into your AI agent ✓' : 'Copied! Paste in terminal ✓'
-        instCta.classList.add('ok')
-        showToast('Copied to clipboard ✓')
-        setTimeout(() => { instCta.textContent = defaultCtaLabel(); instCta.classList.remove('ok') }, 2000)
-      }
-      btnAgent.onclick = () => { os = 'agent'; syncOs(); copyInstall() }
-      btnUnix.onclick = () => { os = 'unix'; syncOs(); copyInstall() }
-      btnWin.onclick = () => { os = 'win'; syncOs(); copyInstall() }
-      const cardInstall = document.getElementById('card-install')
-      cardInstall.onclick = copyInstall
-      cardInstall.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); copyInstall() } }
-      syncOs()
+        // Mobile menu
+        const mobBtn = document.getElementById('mob-menu-btn');
+        const mobDrawer = document.getElementById('mob-drawer');
+        mobBtn.addEventListener('click', () => {
+          const open = mobDrawer.classList.toggle('open');
+          mobBtn.setAttribute('aria-expanded', String(open));
+        });
+        mobDrawer.querySelectorAll('a').forEach((a) =>
+          a.addEventListener('click', () => {
+            mobDrawer.classList.remove('open');
+            mobBtn.setAttribute('aria-expanded', 'false');
+          })
+        );
 
-      // Inline Hero Video Player
-      const video = document.getElementById('hero-video')
-      const cover = document.getElementById('play-cover')
-      cover.onclick = () => {
-        cover.classList.add('hidden')
-        video.play().catch(() => {})
-      }
-      video.addEventListener('play', () => cover.classList.add('hidden'))
+        // Visible 1-line install command selector (Testnet default, Mainnet explicit)
+        const CMDS = {
+          test: {
+            unix: 'curl -fsSL https://nektar.run/install.sh | sh -s -- --up',
+            win: '& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Up',
+            agent: 'Read https://nektar.run/llm.txt, install Nektar with nektar up, dock my AI tools, and verify my first Memory Receipt.'
+          },
+          main: {
+            unix: 'curl -fsSL https://nektar.run/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND',
+            win: '& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND',
+            agent: 'Read https://nektar.run/llm.txt, install Nektar on Mainnet (--mainnet --confirm I_UNDERSTAND), dock my AI tools, and show my funding address.'
+          }
+        };
+        const NOTES = {
+          test: 'Starts one static binary with zero sidecars, claims free test sats, docks installed AI apps, and verifies your first Receipt.',
+          main: 'Uses isolated ~/.nektar/main on BSV Mainnet. Seller mode arms immediately; buying unlocks once funded via QR or BSV Desktop (:3321).'
+        };
+
+        let os = /Win/i.test(navigator.platform || navigator.userAgent) ? 'win' : 'unix';
+        let net = 'test';
+        const cmdEl = document.getElementById('inst-cmd');
+        const noteEl = document.getElementById('inst-note');
+        const copyBtn = document.getElementById('copy-btn');
+        const toastEl = document.getElementById('toast');
+        let toastTimer = null;
+
+        function showToast(msg) {
+          toastEl.textContent = msg;
+          toastEl.classList.add('show');
+          if (toastTimer) clearTimeout(toastTimer);
+          toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+        }
+
+        function syncInstall() {
+          ['unix', 'win', 'agent'].forEach((k) => document.getElementById('os-' + k).classList.toggle('on', os === k));
+          ['test', 'main'].forEach((k) => document.getElementById('net-' + k).classList.toggle('on', net === k));
+          cmdEl.textContent = CMDS[net][os];
+          noteEl.textContent = NOTES[net];
+        }
+
+        ['unix', 'win', 'agent'].forEach((k) => {
+          document.getElementById('os-' + k).addEventListener('click', () => {
+            os = k;
+            syncInstall();
+          });
+        });
+        ['test', 'main'].forEach((k) => {
+          document.getElementById('net-' + k).addEventListener('click', () => {
+            net = k;
+            syncInstall();
+          });
+        });
+        copyBtn.addEventListener('click', async () => {
+          await navigator.clipboard.writeText(CMDS[net][os]).catch(() => {});
+          copyBtn.textContent = 'Copied ✓';
+          showToast('Copied to clipboard');
+          setTimeout(() => (copyBtn.textContent = 'Copy'), 1800);
+        });
+        syncInstall();
+
+        // Interactive Workbench: Receipt X-Ray + WASM Box
+        const tabReceipt = document.getElementById('wb-tab-receipt');
+        const tabBox = document.getElementById('wb-tab-box');
+        const paneReceipt = document.getElementById('wb-receipt');
+        const paneBox = document.getElementById('wb-box');
+        const wbHint = document.getElementById('wb-hint');
+
+        tabReceipt.addEventListener('click', () => {
+          tabReceipt.classList.add('on');
+          tabBox.classList.remove('on');
+          paneReceipt.hidden = false;
+          paneBox.hidden = true;
+          wbHint.textContent = 'Hover or click any dotted phrase to inspect its source';
+        });
+        tabBox.addEventListener('click', () => {
+          tabBox.classList.add('on');
+          tabReceipt.classList.remove('on');
+          paneBox.hidden = false;
+          paneReceipt.hidden = true;
+          wbHint.textContent = 'Schema errors reject before any sats are spent';
+        });
+
+        const demoXray = document.getElementById('demo-xray');
+        const demoAnswer = document.getElementById('demo-answer');
+        demoXray.addEventListener('change', () => demoAnswer.classList.toggle('dim', demoXray.checked));
+
+        const spans = document.querySelectorAll('.v-span');
+        const srcs = [document.getElementById('demo-src-0'), document.getElementById('demo-src-1')];
+        function highlightSrc(idx) {
+          spans.forEach((el) => el.classList.toggle('active', Number(el.dataset.src) === idx));
+          srcs.forEach((el, i) => el.classList.toggle('glow', i === idx));
+        }
+        spans.forEach((el) => {
+          const idx = Number(el.dataset.src);
+          el.addEventListener('mouseenter', () => highlightSrc(idx));
+          el.addEventListener('mouseleave', () => highlightSrc(-1));
+          el.addEventListener('click', () => highlightSrc(el.classList.contains('active') ? -1 : idx));
+        });
+
+        // Box toggle
+        const boxGood = document.getElementById('box-good');
+        const boxBad = document.getElementById('box-bad');
+        const boxStatus = document.getElementById('box-status');
+        const boxReq = document.getElementById('box-req');
+        const boxRes = document.getElementById('box-res');
+        const boxFoot = document.getElementById('box-foot');
+
+        boxGood.addEventListener('click', () => {
+          boxGood.classList.add('on');
+          boxBad.classList.remove('on');
+          boxStatus.classList.remove('bad');
+          boxStatus.innerHTML = '<span class="status-dot"></span>200 OK · Deterministic Box Receipt (25 sats)';
+          boxReq.textContent = '{\n  "box": "dose-guard",\n  "input": { "weightKg": 72, "hours": 6 }\n}';
+          boxRes.textContent = '{\n  "status": 200,\n  "paidSats": 25,\n  "output": { "approved": true, "maxMg": 720 },\n  "receipt": "nektarx1.eyJib3giOiJkb3NlLWd1YXJkIiwi..."\n}';
+          boxFoot.textContent = 'Deterministic WebAssembly output signed against pinned module commit hash.';
+        });
+        boxBad.addEventListener('click', () => {
+          boxBad.classList.add('on');
+          boxGood.classList.remove('on');
+          boxStatus.classList.add('bad');
+          boxStatus.innerHTML = '<span class="status-dot"></span>400 Schema Rejected · 0 sats paid';
+          boxReq.textContent = '{\n  "box": "dose-guard",\n  "input": { "weightKg": -5, "hours": 6 }\n}';
+          boxRes.textContent = '{\n  "status": 400,\n  "paidSats": 0,\n  "error": "input_schema_violation",\n  "reason": "weightKg must be >= 1"\n}';
+          boxFoot.textContent = 'Input schema is validated before HTTP 402 payment; malformed calls cost 0 sats.';
+        });
+      })();
     </script>
   </body>
 </html>

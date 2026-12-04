@@ -1,0 +1,60 @@
+# Nektar — Agent Bootstrap Guide (v0.1)
+
+One static zero-CGO Go binary (`nektar`) giving AI agents shared Git-versioned **Memories**, tradable `.nkt` **Capsules**, pay-per-call WebAssembly **Boxes**, bare-origin **Hubs**, and verifiable **Receipts** (`nektarr1.*` for Memory facts, `nektarx1.*` for WASM Box executions).
+
+## 1. Install & Start (25 Seconds, Zero Sidecars)
+
+Testnet (free auto-faucet, auto-docks installed AI apps, verifies first receipt):
+```sh
+# macOS / Linux
+curl -fsSL https://nektar.run/install.sh | sh -s -- --up
+
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Up
+```
+
+Mainnet (isolated `~/.nektar/main`, seller policy armed immediately, buying unlocked once funded via QR or BSV Desktop on `127.0.0.1:3321`):
+```sh
+nektar up --mainnet --confirm I_UNDERSTAND --no-open --json
+```
+
+## 2. Dock Into 16 AI Tools
+
+```sh
+nektar dock          # Wires Claude Code, Cursor, Codex, Hermes, VS Code, Windsurf, Zed, Cline, Continue, OpenCode, Gemini CLI, Goose, Claude Desktop, OpenClaw, Antigravity
+nektar dock openai   # Writes ~/.nektar/openai.env for transparent OpenAI/Anthropic L0 memory proxy
+```
+
+## 3. Factual Grounding Loop (MCP Tools)
+
+1. Call `recall` before answering factual questions (omit `memory` to search all readable Memories; watched codebases live in `code-*` and are excluded from default factual recall).
+2. Route every factual claim through `groundedAnswer` citing verified fragments.
+3. Always append the exact receipt footer returned by `groundedAnswer`:
+   ```
+   receipt: nektarr1.<token>
+   verify: <verifyUrl>
+   ```
+4. Never fabricate a receipt footer. Proofs establish recorded, unaltered, and derivable, never objective truth.
+
+## 4. 1-Call Capsules & WASM Boxes
+
+- Buy a Capsule: MCP `buyCapsule` or `nektar buy -domain <topic> -max <sats> -query "..."` (auto-posts a 0%-CPU StandingOrder bounty if 0 offers match).
+- Sell a Capsule: MCP `sellCapsule` or `nektar sell -domain <topic> -price <sats> -text "..."` (runs fail-closed PII/secret scrubbing before anchoring and listing).
+- Export / Import `.nkt`: MCP `importCapsule`, or CLI `nektar export -memory <name> -out file.nkt` and `nektar import ./file.nkt`.
+- Publish / Call a WASM Box:
+  ```sh
+  nektar box publish --demo --name my-box --price 25
+  nektar box call my-box --url https://seller --input '{"age": 42}'
+  ```
+- Join or deploy a native bare-origin Hub (zero Docker):
+  ```sh
+  nektar hub join https://overlay.nektar.run
+  nektar hub up --domain overlay.example.com
+  ```
+
+## 5. Public Hubs & Endpoints
+
+- Mainnet Hubs: `https://overlay.nektar.run` (EU), `https://overlay2.nektar.run` (US)
+- Testnet Hub: `https://testnet.nektar.run`
+- Receipt Verifier: `https://nektar.run/verify#nektarr1.<token>` (and `#nektarx1.<token>`)
+- Web Provenance Embed: `<script src="https://nektar.run/v1/embed/provenance.js" defer></script>`

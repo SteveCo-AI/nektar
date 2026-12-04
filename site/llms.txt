@@ -1,21 +1,16 @@
-# NEKTAR
+# Nektar
 
-> Single static zero-CGO Go binary giving AI agents versioned **Memories**, tradable **Capsules** (`.nkt`), pay-per-call WebAssembly **Boxes** with JSON Schema enforcement, and offline-verifiable **Receipts** (`nektarr1.*` / `nektarx1.*`) — zero Docker, zero sidecars.
+> One provable brain for every AI: single static zero-CGO Go binary providing Git-versioned Memories, clickable Receipts (`nektarr1.*` / `nektarx1.*`), tradable `.nkt` Capsules, pay-per-call WASM Boxes, and bare-origin Hubs.
 
-## Core Documentation (MECE)
+## Core Pages
 
-- [Start Here](https://nektar.run/docs/): The 5-word model, 25-second Mainnet install, and your first Memory Receipt & WASM Box.
-- [Memories & Receipts](https://nektar.run/docs/memories.html): Git-versioned encrypted Memories, `anchor/<N>` time-travel, Vault Ingest, code structure tracking, `forget`, and `nektarr1.*` Memory Receipts (offline Bitcoin SPV proofs).
-- [WASM Boxes](https://nektar.run/docs/boxes.html): Pay-per-call WebAssembly blackboxes (`nektar box publish|call`), JSON Schema files, zero-hardware HTTP 402 vs. AMD SEV-SNP hardware-encrypted enclaves, and `nektarx1.*` Box Receipts.
-- [Capsules & Market](https://nektar.run/docs/capsules.html): Export, share, buy, and sell `.nkt` Capsules (`nektar buy|sell|import`), auto-bounties, secret scrubbing, standardized unit pricing (NMU-1), and optional Zero-Knowledge blind proofs.
-- [Dock Your AI Apps](https://nektar.run/docs/dock.html): 1-command non-clobbering setup for Claude Code/Desktop, Cursor, VS Code, Antigravity, Codex CLI, drop-in OpenAI/Anthropic proxy, Hermes, and OpenClaw.
-- [Mainnet, Hubs & CLI Reference](https://nektar.run/docs/operate.html): Wallet custody (BSV Desktop vs. hot float), Mainnet safety gates, encrypted backups, `nektar hub list|join|leave|up`, and full CLI reference.
+- [Home](https://nektar.run/): Product overview, 1-line install (Testnet & Mainnet), interactive Receipt X-Ray & WASM Box demo.
+- [Unified Docs](https://nektar.run/docs/): Complete handbook covering Quickstart, Memories & Receipts, Dock (16 AI apps), Capsules & Market, WASM Boxes, Mainnet, and bare-origin Hubs.
+- [Receipt Verifier](https://nektar.run/verify): Zero-leakage `#nektarr1.*` and `#nektarx1.*` browser verifier.
+- [Full LLM Guide](https://nektar.run/llms-full.txt): Copy-paste bootstrap instructions for autonomous AI agents.
 
-## Agent Bootstrap (Full Flat Text)
+## Public Hubs
 
-- [Full Agent Bootstrap & MCP Tool Catalog](https://nektar.run/llm.txt): Complete self-contained instructions for AI coding agents to install, dock, recall, trade Capsules, and publish/call WASM Boxes.
-
-## Source & Specs
-
-- [GitHub Repository](https://github.com/kryptokrates/nektar)
-- [Technical Specs Index](https://github.com/kryptokrates/nektar/blob/master/docs/README.md)
+- Mainnet EU: https://overlay.nektar.run
+- Mainnet US: https://overlay2.nektar.run
+- Testnet EU: https://testnet.nektar.run

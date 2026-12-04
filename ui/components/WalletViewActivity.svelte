@@ -129,34 +129,33 @@
     min-width: 0;
   }
   .section-lbl {
-    padding: 0.95rem 1.25rem 0.45rem; font-size: 0.7rem; font-weight: 700;
-    letter-spacing: 0.1em; text-transform: uppercase; color: var(--mut2);
+    padding: 0.95rem 1.15rem 0.55rem; font-size: 14px; font-weight: 600; color: var(--ink);
   }
   .txrow {
-    display: flex; align-items: center; gap: 0.85rem; padding: 0.85rem 1.25rem;
-    border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 0.8rem; padding: 0.8rem 1.15rem;
+    border-top: 1px solid var(--line);
   }
   .txico {
-    width: 34px; height: 34px; border-radius: 50%; flex-shrink: 0;
-    display: grid; place-items: center; font-size: 0.9rem; font-weight: 800;
-    background: rgb(76 194 107 / 12%); color: var(--ok);
+    width: 32px; height: 32px; border-radius: 50%; flex-shrink: 0;
+    display: grid; place-items: center; font-size: 13px; font-weight: 700;
+    background: var(--ok-soft); color: var(--ok);
   }
-  .txico.out { background: var(--surf); color: var(--mut); border: 1px solid var(--line); }
-  .txl { flex: 1; min-width: 0; display: grid; gap: 0.12rem; }
-  .txl b { font-size: 0.88rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .amt { font-weight: 800; font-size: 0.88rem; color: var(--ok); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .txico.out { background: var(--bg); color: var(--mut); border: 1px solid var(--line); }
+  .txl { flex: 1; min-width: 0; display: grid; gap: 2px; }
+  .txl b { font-size: var(--text-body); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .amt { font-weight: 600; font-size: var(--text-sm); color: var(--ok); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .amt.out { color: var(--ink); }
-  .mut { color: var(--mut); font-size: 0.76rem; }
-  .empty { padding: 3.5rem 1.5rem; text-align: center; color: var(--mut); }
-  .empty p { margin: 0 0 0.3rem; color: var(--ink); font-size: 0.96rem; font-weight: 600; }
+  .mut { color: var(--mut2); font-size: 12px; }
+  .empty { padding: 3rem 1.5rem; text-align: center; color: var(--mut); border-top: 1px solid var(--line); }
+  .empty p { margin: 0 0 0.3rem; color: var(--ink); font-size: var(--text-body); font-weight: 600; }
   .act-head { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; flex-wrap: wrap; padding-right: 1rem; }
-  .sync-tag { color: var(--ok); text-transform: none; letter-spacing: 0; font-weight: 600; }
-  .agent-pills { display: flex; gap: 0.3rem; padding-top: 0.45rem; }
+  .sync-tag { color: var(--ok); font-weight: 500; font-size: 12.5px; }
+  .agent-pills { display: flex; gap: 0.3rem; padding-top: 0.4rem; }
   .apill {
-    background: var(--surf); border: 1px solid var(--line); color: var(--mut);
-    border-radius: 999px; padding: 0.2rem 0.6rem; font: inherit; font-size: 0.72rem; font-weight: 700; cursor: pointer;
+    background: var(--bg); border: 1px solid var(--line); color: var(--mut);
+    border-radius: 7px; padding: 0.2rem 0.55rem; font: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
   }
-  .apill.on { border-color: var(--amber); color: var(--amber); background: rgb(247 153 27 / 12%); }
+  .apill.on { border-color: var(--amber); color: var(--amber); background: var(--amber-soft); }
   .txlink { color: var(--amber); text-decoration: none; }
   .txlink:hover { text-decoration: underline; }
 </style>

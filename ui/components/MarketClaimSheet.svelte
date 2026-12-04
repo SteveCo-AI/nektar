@@ -1,6 +1,6 @@
 <script lang="ts">
   import { operatorJSON } from '../lib/api'
-  import { fmtSats } from '../lib/format'
+  import { fmtSats, prettyMemoryName } from '../lib/format'
   import type { ClaimableMatch, MarketTapeEvent } from '../lib/types'
 
   interface ScrubResp {
@@ -15,7 +15,7 @@
     onClose: () => void
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
-    onLocalPulse: (event: string, tape?: MarketTapeEvent) => void
+    onLocalPulse?: (event: string, tape?: MarketTapeEvent) => void
   }
 
   let { match, onClose, onRefresh, onToast, onLocalPulse }: Props = $props()
@@ -82,7 +82,7 @@
         onToast(res.data.error ?? `Claim failed (${res.status})`, true)
         return
       }
-      onLocalPulse('tool:sell', {
+      onLocalPulse?.('tool:sell', {
         id: `claim-${Date.now()}`,
         kind: 'offer',
         side: 'sell',
@@ -111,10 +111,7 @@
   <div class="overlay" onclick={onClose}>
     <div class="sheet" onclick={(e) => e.stopPropagation()}>
       <div class="shead">
-        <div>
-          <span class="kicker">{match.kind === 'bounty' ? 'LIVE HUB BOUNTY MATCH' : 'LIVE BUYER WANT MATCH'}</span>
-          <h3>Your Brain Knows This · +{fmtSats(match.rewardSats || 50)} sats</h3>
-        </div>
+        <h3>Fulfill buyer request · +{fmtSats(match.rewardSats || 50)} sats</h3>
         <button class="x" onclick={onClose} aria-label="Close">×</button>
       </div>
 
@@ -127,7 +124,7 @@
         <div class="diff-grid">
           <div class="dcol">
             <div class="dhd">
-              <span>Local Memory <code>#{match.matchShard}:{match.matchSeq}</code></span>
+              <span>Memory: {prettyMemoryName(match.matchShard)}</span>
               <small>Never leaves un-scrubbed</small>
             </div>
             <pre class="raw-pre">{match.rawPreview}</pre>
@@ -135,13 +132,13 @@
 
           <div class="dcol">
             <div class="dhd">
-              <span>Fail-Closed Scrubbed Capsule</span>
+              <span>Scrubbed Capsule</span>
               {#if verdict === 'blocked'}
                 <span class="vpill bad">Blocked: {blockedRule}</span>
               {:else if redactions > 0}
-                <span class="vpill warn">{redactions} PII redacted</span>
+                <span class="vpill warn">{redactions} redacted</span>
               {:else}
-                <span class="vpill ok">Zero PII · Clean ✓</span>
+                <span class="vpill ok">Clean ✓</span>
               {/if}
             </div>
             <textarea
@@ -155,7 +152,7 @@
 
       <div class="sfoot">
         <button type="button" class="sec-btn" disabled={checking} onclick={() => void recheckScrub(draftText)}>
-          {checking ? 'Scrubbing…' : 'Re-Run PII Scrub'}
+          {checking ? 'Checking…' : 'Re-check privacy'}
         </button>
         <button
           type="button"
@@ -163,7 +160,7 @@
           disabled={selling || verdict === 'blocked' || !draftText.trim()}
           onclick={() => void claimAndSell()}
         >
-          {selling ? 'Anchoring & Listing…' : `Scrub & Claim +${fmtSats(match.rewardSats || 50)} sats`}
+          {selling ? 'Listing…' : `Scrub & sell +${fmtSats(match.rewardSats || 50)} sats`}
         </button>
       </div>
     </div>
@@ -177,56 +174,52 @@
     display: grid; place-items: center; padding: 1rem;
   }
   .sheet {
-    width: min(640px, 100%); background: #141210; border: 1px solid var(--line2);
-    border-radius: 14px; box-shadow: 0 24px 64px rgb(0 0 0 / 75%); overflow: hidden;
+    width: min(640px, 100%); background: var(--surf); border: 1px solid var(--line2);
+    border-radius: var(--radius-lg); box-shadow: 0 24px 64px rgb(0 0 0 / 75%); overflow: hidden;
   }
   .shead {
-    display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem;
+    display: flex; justify-content: space-between; align-items: center; gap: 1rem;
     padding: 0.95rem 1.15rem; border-bottom: 1px solid var(--line);
   }
-  .kicker {
-    font-size: 0.66rem; font-weight: 800; letter-spacing: 0.09em; color: var(--amber);
-  }
-  .shead h3 { margin: 0.2rem 0 0; font-size: 0.98rem; color: var(--ink); }
+  .shead h3 { margin: 0; font-size: 15px; color: var(--ink); }
   .x { background: none; border: 0; color: var(--mut); font-size: 1.25rem; cursor: pointer; }
   .sbody { padding: 1rem 1.15rem; display: grid; gap: 0.85rem; }
   .qbox {
     display: flex; align-items: baseline; gap: 0.55rem;
-    padding: 0.65rem 0.8rem; background: #0f0d0b; border: 1px solid var(--line); border-radius: 9px;
+    padding: 0.65rem 0.8rem; background: var(--bg); border: 1px solid var(--line); border-radius: 9px;
   }
   .qdom {
-    font-family: ui-monospace, monospace; font-size: 0.74rem; font-weight: 700; color: var(--amber);
+    font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; font-weight: 600; color: var(--amber);
   }
-  .qbox p { margin: 0; font-size: 0.83rem; color: var(--ink); }
+  .qbox p { margin: 0; font-size: var(--text-sm); color: var(--ink); }
   .diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; }
   @media (max-width: 640px) { .diff-grid { grid-template-columns: 1fr; } }
   .dcol { display: grid; gap: 0.38rem; align-content: start; }
-  .dhd { display: flex; justify-content: space-between; align-items: center; gap: 0.4rem; font-size: 0.73rem; color: var(--mut); }
-  .dhd code { color: var(--amber); font-family: ui-monospace, monospace; }
+  .dhd { display: flex; justify-content: space-between; align-items: center; gap: 0.4rem; font-size: 12px; color: var(--mut); }
   .raw-pre, textarea {
-    margin: 0; background: #0c0b09; border: 1px solid var(--line2); border-radius: 8px;
-    padding: 0.6rem 0.7rem; color: var(--ink); font: 400 0.78rem/1.45 ui-monospace, monospace;
+    margin: 0; background: var(--bg); border: 1px solid var(--line2); border-radius: 8px;
+    padding: 0.6rem 0.7rem; color: var(--ink); font: 400 12.5px/1.45 'JetBrains Mono', ui-monospace, monospace;
     white-space: pre-wrap; word-break: break-word; min-height: 112px; box-sizing: border-box;
   }
-  .raw-pre { color: #9e968d; }
-  textarea { width: 100%; resize: vertical; outline: none; border-color: rgba(76, 194, 107, 0.35); }
+  .raw-pre { color: var(--mut); }
+  textarea { width: 100%; resize: vertical; outline: none; border-color: var(--ok-line); }
   .vpill {
-    font-size: 0.67rem; font-weight: 700; padding: 0.1rem 0.45rem; border-radius: 999px;
+    font-size: 11.5px; font-weight: 600; padding: 1px 7px; border-radius: 999px;
   }
-  .vpill.ok { background: rgba(76, 194, 107, 0.14); color: var(--ok); }
-  .vpill.warn { background: rgba(247, 153, 27, 0.16); color: var(--amber); }
-  .vpill.bad { background: rgba(229, 83, 75, 0.16); color: #ff9b94; }
+  .vpill.ok { background: var(--ok-soft); color: var(--ok); }
+  .vpill.warn { background: var(--amber-soft); color: var(--amber); }
+  .vpill.bad { background: var(--bad-soft); color: var(--bad); }
   .sfoot {
     display: flex; justify-content: flex-end; gap: 0.55rem;
-    padding: 0.75rem 1.15rem; border-top: 1px solid var(--line); background: #100e0c;
+    padding: 0.75rem 1.15rem; border-top: 1px solid var(--line); background: var(--bg);
   }
   .sec-btn {
-    background: #1b1815; border: 1px solid var(--line2); color: var(--ink);
-    border-radius: 8px; padding: 0.42rem 0.8rem; font: inherit; font-size: 0.77rem; font-weight: 600; cursor: pointer;
+    background: transparent; border: 1px solid var(--line2); color: var(--ink2);
+    border-radius: 8px; padding: 0.42rem 0.8rem; font: inherit; font-size: var(--text-sm); font-weight: 500; cursor: pointer;
   }
   .pri-btn {
-    background: var(--amber); border: 0; color: #120d07;
-    border-radius: 8px; padding: 0.42rem 0.95rem; font: inherit; font-size: 0.78rem; font-weight: 800; cursor: pointer;
+    background: var(--amber); border: 0; color: #09090b;
+    border-radius: 8px; padding: 0.42rem 0.95rem; font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
   }
   .pri-btn:disabled, .sec-btn:disabled { opacity: 0.45; cursor: default; }
 </style>

@@ -319,10 +319,10 @@
       {#if sub !== 'watch'}
         <div class="mfoot">
           <button type="button" class="sec-btn" disabled={busy} onclick={() => void runIngest(true)}>
-            {busy ? 'Scanning…' : 'Preview Blast Radius'}
+            {busy ? 'Scanning…' : 'Dry-run preview'}
           </button>
           <button type="button" class="pri-btn" disabled={busy} onclick={() => void runIngest(false)}>
-            {busy ? 'Committing…' : 'Commit to Memory'}
+            {busy ? 'Saving…' : 'Import to Memory'}
           </button>
         </div>
       {/if}
@@ -338,86 +338,86 @@
     display: grid; place-items: center; padding: 1rem;
   }
   .modal {
-    width: min(560px, 100%); background: #141210; border: 1px solid var(--line2);
-    border-radius: 14px; box-shadow: 0 24px 64px rgb(0 0 0 / 75%); overflow: hidden;
+    width: min(560px, 100%); background: var(--surf); border: 1px solid var(--line2);
+    border-radius: var(--radius-lg); box-shadow: 0 24px 64px rgb(0 0 0 / 75%); overflow: hidden;
   }
   .mhead {
     display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem;
     padding: 1rem 1.15rem 0.75rem; border-bottom: 1px solid var(--line);
   }
-  .mhead h3 { margin: 0; font-size: 0.98rem; font-weight: 800; color: var(--ink); }
-  .mhead p { margin: 0.2rem 0 0; font-size: 0.76rem; color: var(--mut); }
+  .mhead h3 { margin: 0; font-size: 15px; font-weight: 700; color: var(--ink); }
+  .mhead p { margin: 0.2rem 0 0; font-size: 12.5px; color: var(--mut); }
   .xbtn {
     background: none; border: 0; color: var(--mut); font-size: 1.25rem; line-height: 1; cursor: pointer;
   }
   .tabs {
     display: flex; gap: 0.35rem; padding: 0.55rem 1.15rem;
-    background: #0e0c0a; border-bottom: 1px solid var(--line);
+    background: var(--bg); border-bottom: 1px solid var(--line);
   }
   .tabs button {
     background: transparent; border: 1px solid transparent; color: var(--mut);
-    border-radius: 999px; padding: 0.25rem 0.7rem; font: inherit; font-size: 0.74rem; font-weight: 700; cursor: pointer;
+    border-radius: 7px; padding: 0.25rem 0.7rem; font: inherit; font-size: 12.5px; font-weight: 500; cursor: pointer;
   }
   .tabs button.on {
-    background: rgb(247 153 27 / 12%); border-color: rgb(247 153 27 / 34%); color: var(--amber);
+    background: var(--surf2); border-color: var(--amber-line); color: var(--amber); font-weight: 600;
   }
   .mbody { padding: 1rem 1.15rem; display: grid; gap: 0.75rem; }
   .drop-box {
-    border: 1.5px dashed var(--line2); border-radius: 10px; background: #0f0d0b;
+    border: 1.5px dashed var(--line2); border-radius: 10px; background: var(--bg);
     padding: 1.25rem 1rem; display: grid; gap: 0.25rem; text-align: center;
     color: var(--ink); font: inherit; cursor: pointer;
   }
   .drop-box:hover { border-color: var(--amber); }
-  .drop-box strong { font-size: 0.84rem; }
-  .drop-box span { font-size: 0.74rem; color: var(--mut); }
-  .fld { display: grid; gap: 0.35rem; font-size: 0.75rem; color: var(--mut); font-weight: 600; }
+  .drop-box strong { font-size: var(--text-body); }
+  .drop-box span { font-size: 12.5px; color: var(--mut); }
+  .fld { display: grid; gap: 0.35rem; font-size: 12.5px; color: var(--mut); font-weight: 500; }
   .fld input, .repo-in {
-    background: #0f0d0b; border: 1px solid var(--line2); border-radius: 8px;
-    color: var(--ink); padding: 0.5rem 0.7rem; font: inherit; font-size: 0.82rem; outline: none;
+    background: var(--bg); border: 1px solid var(--line2); border-radius: 8px;
+    color: var(--ink); padding: 0.5rem 0.7rem; font: inherit; font-size: var(--text-sm); outline: none;
   }
   .fld input:focus, .repo-in:focus { border-color: var(--amber); }
   .watch-row { display: flex; gap: 0.5rem; }
   .watch-row input { flex: 1; }
   .opts-row { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
   .repo-in { flex: 1; min-width: 190px; }
-  .chk { display: inline-flex; align-items: center; gap: 0.38rem; font-size: 0.76rem; color: var(--ink); cursor: pointer; }
-  .hint { font-size: 0.73rem; color: var(--mut); line-height: 1.45; }
-  .hint code { color: var(--amber); font-family: ui-monospace, monospace; }
+  .chk { display: inline-flex; align-items: center; gap: 0.38rem; font-size: var(--text-sm); color: var(--ink); cursor: pointer; }
+  .hint { font-size: 12px; color: var(--mut); line-height: 1.45; }
+  .hint code { color: var(--amber); font-family: 'JetBrains Mono', ui-monospace, monospace; }
   .wlist { display: grid; gap: 0.35rem; max-height: 160px; overflow-y: auto; }
   .witem {
     display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
-    padding: 0.42rem 0.6rem; border: 1px solid var(--line); border-radius: 8px; background: #0f0d0b;
+    padding: 0.42rem 0.6rem; border: 1px solid var(--line); border-radius: 8px; background: var(--bg);
   }
   .wjump {
     background: none; border: 0; color: var(--ink); text-align: left; cursor: pointer;
     display: grid; gap: 0.1rem; font: inherit;
   }
-  .wjump code { color: var(--ok); font-size: 0.76rem; font-weight: 700; }
-  .wjump small { color: var(--mut); font-size: 0.7rem; }
+  .wjump code { color: var(--ok); font-size: 12.5px; font-weight: 600; }
+  .wjump small { color: var(--mut); font-size: 11.5px; }
   .unw-btn {
     background: none; border: 1px solid var(--line2); color: var(--mut);
-    border-radius: 6px; padding: 0.2rem 0.5rem; font: inherit; font-size: 0.71rem; cursor: pointer;
+    border-radius: 6px; padding: 0.2rem 0.5rem; font: inherit; font-size: 11.5px; cursor: pointer;
   }
   .prev-box {
-    border: 1px solid var(--line2); background: #0f0d0b; border-radius: 9px;
-    padding: 0.65rem 0.75rem; display: grid; gap: 0.38rem; font-size: 0.76rem;
+    border: 1px solid var(--line2); background: var(--bg); border-radius: 9px;
+    padding: 0.65rem 0.75rem; display: grid; gap: 0.38rem; font-size: 12.5px;
   }
   .prev-stats { display: flex; gap: 0.85rem; flex-wrap: wrap; color: var(--ink); }
-  .prev-stats .amber { color: var(--amber); font-weight: 700; }
-  .blocked-note { color: #ffb3ad; font-size: 0.73rem; }
-  .truth { font-size: 0.68rem; color: var(--mut); line-height: 1.35; }
-  .err { color: #ff9b94; font-size: 0.78rem; }
+  .prev-stats .amber { color: var(--amber); font-weight: 600; }
+  .blocked-note { color: var(--bad); font-size: 12px; }
+  .truth { font-size: 11.5px; color: var(--mut2); line-height: 1.35; }
+  .err { color: var(--bad); font-size: var(--text-sm); }
   .mfoot {
     display: flex; justify-content: flex-end; gap: 0.55rem;
-    padding: 0.75rem 1.15rem; border-top: 1px solid var(--line); background: #100e0c;
+    padding: 0.75rem 1.15rem; border-top: 1px solid var(--line); background: var(--bg);
   }
   .sec-btn {
-    background: #1b1815; border: 1px solid var(--line2); color: var(--ink);
-    border-radius: 8px; padding: 0.42rem 0.8rem; font: inherit; font-size: 0.78rem; font-weight: 600; cursor: pointer;
+    background: transparent; border: 1px solid var(--line2); color: var(--ink2);
+    border-radius: 8px; padding: 0.42rem 0.8rem; font: inherit; font-size: var(--text-sm); font-weight: 500; cursor: pointer;
   }
   .pri-btn {
-    background: var(--amber); border: 0; color: #120d07;
-    border-radius: 8px; padding: 0.42rem 0.9rem; font: inherit; font-size: 0.78rem; font-weight: 800; cursor: pointer;
+    background: var(--amber); border: 0; color: #09090b;
+    border-radius: 8px; padding: 0.42rem 0.9rem; font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
   }
   .pri-btn:disabled, .sec-btn:disabled { opacity: 0.45; cursor: default; }
 </style>

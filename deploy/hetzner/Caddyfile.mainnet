@@ -13,7 +13,7 @@
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		X-Frame-Options "SAMEORIGIN"
-		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self' https:; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; media-src 'self'; connect-src 'self' https:; font-src 'self' data: https://fonts.gstatic.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
 		-Server
 	}
 }
@@ -25,6 +25,28 @@ www.nektar.run {
 
 nektar.run {
 	import security_headers
+	# Clean HTTP 301 redirects for consolidated documentation pages
+	redir /docs/memories.html /docs/#memories permanent
+	redir /docs/boxes.html /docs/#boxes permanent
+	redir /docs/capsules.html /docs/#capsules permanent
+	redir /docs/buy-and-sell.html /docs/#capsules permanent
+	redir /docs/dock.html /docs/#dock permanent
+	redir /docs/claude-code.html /docs/#dock permanent
+	redir /docs/codex.html /docs/#dock permanent
+	redir /docs/cursor-vscode.html /docs/#dock permanent
+	redir /docs/hermes-openclaw.html /docs/#dock permanent
+	redir /docs/operate.html /docs/#operate permanent
+	redir /docs/run-a-hub.html /docs/#hub permanent
+	redir /docs/run-an-agent.html /docs/#operate permanent
+	# Canonical installer endpoints
+	redir /install.sh https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh temporary
+	redir /install.ps1 https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1 temporary
+	handle /verify* {
+		reverse_proxy localhost:18430
+	}
+	handle /card {
+		reverse_proxy localhost:18430
+	}
 	handle /v1/* {
 		reverse_proxy localhost:18430 {
 			flush_interval -1

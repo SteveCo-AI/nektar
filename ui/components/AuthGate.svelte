@@ -37,21 +37,21 @@
 <div class="gate-wrap">
   <form class="gate" onsubmit={submit}>
     <div class="gbrand">
-      <svg viewBox="0 0 400 400" width="34" height="34" style="border-radius:7px">
-        <rect width="400" height="400" fill="#221e1d" rx="60" />
+      <svg viewBox="0 0 400 400" width="34" height="34" style="border-radius:8px">
+        <rect width="400" height="400" fill="#18181c" rx="84" />
         <path
           fill="#f7991b"
           d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z"
         />
         <circle cx="307" cy="78" r="38" fill="#f7991b" />
-        <ellipse cx="163" cy="190" rx="20" ry="21" fill="#221e1d" />
-        <ellipse cx="231" cy="190" rx="20" ry="21" fill="#221e1d" />
-        <path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#221e1d" stroke-width="24" stroke-linecap="round" />
+        <ellipse cx="163" cy="190" rx="20" ry="21" fill="#09090b" />
+        <ellipse cx="231" cy="190" rx="20" ry="21" fill="#09090b" />
+        <path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#09090b" stroke-width="24" stroke-linecap="round" />
       </svg>
       <div>
         <h1>Unlock nektar</h1>
-        <p class="gtag">One shared, verifiable brain for all your AI agents — encrypted, Git-versioned memory &amp; BSV knowledge market.</p>
-        <p class="gmut">Enter your HTTP or operator token, or run <code>nektar open</code> for one-click pairing.</p>
+        <p class="gtag">One provable brain for every AI.</p>
+        <p class="gmut">Enter your token or run <code>nektar open</code> for one-click pairing.</p>
       </div>
     </div>
     <input
@@ -63,8 +63,8 @@
       disabled={busy}
     />
     {#if err}<p class="gerr">{err}</p>{/if}
-    <button class="gbtn" type="submit" disabled={busy || !token.trim()}>{busy ? 'verifying…' : 'Open Dashboard'}</button>
-    <p class="ghint">Tip: run <code>nektar open</code> for one-click pairing, <code>nektar status</code> for local info, or <code>docker logs nektar</code> inside Docker.</p>
+    <button class="gbtn" type="submit" disabled={busy || !token.trim()}>{busy ? 'Verifying…' : 'Open Nektar'}</button>
+    <p class="ghint">Tip: run <code>nektar open</code> for one-click pairing or <code>nektar status</code> for local info.</p>
   </form>
 </div>
 
@@ -77,10 +77,10 @@
     padding: 1.5rem;
   }
   .gate {
-    background: #11100e;
-    border: 1px solid #24201d;
-    border-radius: 16px;
-    padding: 1.8rem;
+    background: var(--surf);
+    border: 1px solid var(--line2);
+    border-radius: var(--radius-lg);
+    padding: 1.75rem;
     max-width: 420px;
     width: 100%;
     box-shadow: 0 24px 60px rgb(0 0 0 / 65%);
@@ -94,59 +94,61 @@
   }
   h1 {
     margin: 0;
-    font-size: 1.25rem;
-    color: #ece7e4;
+    font-size: 18px;
+    color: var(--ink);
   }
   .gtag {
-    margin: 0.25rem 0 0;
-    font-size: 0.83rem;
-    color: #d6ccc3;
+    margin: 0.2rem 0 0;
+    font-size: var(--text-sm);
+    color: var(--ink2);
     line-height: 1.4;
   }
   .gmut,
   .ghint {
-    margin: 0.32rem 0 0;
-    font-size: 0.8rem;
-    color: #a89a8e;
+    margin: 0.28rem 0 0;
+    font-size: 12.5px;
+    color: var(--mut);
     line-height: 1.45;
   }
   .gin {
     width: 100%;
-    padding: 0.7rem 0.9rem;
-    border-radius: 10px;
-    border: 1px solid #3a2f28;
-    background: #120e0c;
-    color: #ece7e4;
-    font-family: ui-monospace, monospace;
-    font-size: 0.85rem;
+    padding: 0.65rem 0.85rem;
+    border-radius: 8px;
+    border: 1px solid var(--line2);
+    background: var(--bg);
+    color: var(--ink);
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: var(--text-sm);
   }
   .gin:focus {
-    outline: 1px solid #f7991b;
-    border-color: #f7991b;
+    outline: none;
+    border-color: var(--amber);
   }
   .gbtn {
-    padding: 0.75rem 1rem;
+    padding: 0.65rem 1rem;
     border: 0;
-    border-radius: 10px;
-    background: #f7991b;
-    color: #221e1d;
-    font-weight: 700;
-    font-size: 0.95rem;
+    border-radius: 8px;
+    background: var(--amber);
+    color: #09090b;
+    font-weight: 600;
+    font-size: var(--text-body);
     cursor: pointer;
   }
   .gbtn:disabled {
-    opacity: 0.55;
+    opacity: 0.5;
     cursor: default;
   }
   .gerr {
     margin: 0;
-    color: #e5534b;
-    font-size: 0.82rem;
+    color: var(--bad);
+    font-size: var(--text-sm);
   }
   code {
-    background: #2e2620;
+    background: var(--bg);
+    border: 1px solid var(--line);
     padding: 1px 5px;
     border-radius: 4px;
-    font-size: 0.78rem;
+    font-size: 12px;
+    color: var(--amber);
   }
 </style>

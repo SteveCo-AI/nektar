@@ -28,6 +28,7 @@
 
   interface Props {
     open: boolean
+    initialMode?: 'cmd' | 'ask'
     commands: CommandItem[]
     repos?: RepoSummary[]
     onClose: () => void
@@ -35,7 +36,7 @@
     onToast?: (msg: string, isErr?: boolean) => void
   }
 
-  let { open, commands, repos = [], onClose, onOpenRepo, onToast }: Props = $props()
+  let { open, initialMode = 'cmd', commands, repos = [], onClose, onOpenRepo, onToast }: Props = $props()
   let q = $state('')
   let mode = $state<'cmd' | 'ask'>('cmd')
   let scopeRepo = $state('')
@@ -76,7 +77,7 @@
   $effect(() => {
     if (open) {
       q = ''
-      mode = 'cmd'
+      mode = initialMode
       askErr = ''
       hits = []
       headHits = []
@@ -344,7 +345,7 @@
   }
   .palette {
     width: min(620px, 100%);
-    background: #141210; border: 1px solid var(--line2); border-radius: 14px;
+    background: var(--surf); border: 1px solid var(--line2); border-radius: var(--radius-lg);
     box-shadow: 0 24px 60px rgb(0 0 0 / 72%); overflow: hidden;
   }
   .ptop {
@@ -356,78 +357,78 @@
     color: var(--ink); padding: 0.9rem 1.05rem; font: inherit; font-size: 0.93rem; outline: none;
   }
   .pmode {
-    display: inline-flex; background: #0c0b09; border: 1px solid var(--line);
+    display: inline-flex; background: var(--bg); border: 1px solid var(--line);
     border-radius: 8px; padding: 2px; gap: 2px; flex-shrink: 0;
   }
   .pmode button {
     background: transparent; border: 0; color: var(--mut); font: inherit;
-    font-size: 0.72rem; font-weight: 600; padding: 0.28rem 0.55rem; border-radius: 6px; cursor: pointer;
+    font-size: 12px; font-weight: 500; padding: 0.28rem 0.55rem; border-radius: 6px; cursor: pointer;
   }
-  .pmode button.on { background: #221d18; color: #f7991b; }
+  .pmode button.on { background: var(--surf2); color: var(--amber); font-weight: 600; }
   .scope-bar {
     display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem;
-    padding: 0.5rem 0.85rem; background: #0f0d0b; border-bottom: 1px solid var(--line);
+    padding: 0.5rem 0.85rem; background: var(--bg); border-bottom: 1px solid var(--line);
   }
   .scope-sel {
-    background: #181512; border: 1px solid var(--line2); color: var(--ink);
-    border-radius: 7px; padding: 0.28rem 0.5rem; font: inherit; font-size: 0.75rem;
+    background: var(--surf); border: 1px solid var(--line2); color: var(--ink);
+    border-radius: 7px; padding: 0.28rem 0.5rem; font: inherit; font-size: 12px;
   }
   .cmp-toggle {
     display: inline-flex; align-items: center; gap: 0.3rem;
-    font-size: 0.74rem; color: var(--mut); cursor: pointer;
+    font-size: 12px; color: var(--mut); cursor: pointer;
   }
   .ask-go {
-    margin-left: auto; background: #f7991b; color: #120d07; border: 0;
-    border-radius: 7px; padding: 0.3rem 0.7rem; font: inherit; font-size: 0.75rem; font-weight: 700; cursor: pointer;
+    margin-left: auto; background: var(--amber); color: #09090b; border: 0;
+    border-radius: 7px; padding: 0.3rem 0.7rem; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer;
   }
   .ask-go:disabled { opacity: 0.45; cursor: default; }
   .ask-body { max-height: 390px; overflow-y: auto; padding: 0.75rem 0.9rem; }
-  .ask-err { color: #ff9b94; font-size: 0.8rem; padding: 0.5rem; }
+  .ask-err { color: var(--bad); font-size: var(--text-sm); padding: 0.5rem; }
   .ungrounded-box {
-    border: 1px solid #483322; background: #19130e; border-radius: 10px;
-    padding: 0.75rem 0.85rem; font-size: 0.82rem; color: var(--ink);
+    border: 1px solid var(--amber-line); background: var(--amber-soft); border-radius: 10px;
+    padding: 0.75rem 0.85rem; font-size: var(--text-sm); color: var(--ink);
   }
   .ans-card {
-    border: 1px solid #2b251f; background: #100e0c; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--bg); border-radius: 10px;
     padding: 0.75rem 0.85rem; display: grid; gap: 0.55rem;
   }
   .ans-head { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
   .badge {
-    font-size: 0.69rem; font-weight: 700; padding: 0.16rem 0.48rem;
-    border-radius: 999px; letter-spacing: 0.02em;
+    font-size: 11.5px; font-weight: 600; padding: 2px 8px;
+    border-radius: 999px;
   }
-  .badge.ok { background: rgba(76, 194, 107, 0.14); color: #4cc26b; border: 1px solid rgba(76, 194, 107, 0.32); }
-  .badge.time { background: rgba(247, 153, 27, 0.15); color: #f7991b; border: 1px solid rgba(247, 153, 27, 0.35); }
-  .badge.spv { background: #1a1714; color: #c7bdb2; border: 1px solid var(--line2); font-family: ui-monospace, monospace; }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); border: 1px solid var(--ok-line); }
+  .badge.time { background: var(--amber-soft); color: var(--amber); border: 1px solid var(--amber-line); }
+  .badge.spv { background: var(--surf); color: var(--ink2); border: 1px solid var(--line2); font-family: 'JetBrains Mono', ui-monospace, monospace; }
   .ans-text {
-    font-size: 0.85rem; line-height: 1.5; color: var(--ink); white-space: pre-wrap;
+    font-size: var(--text-body); line-height: 1.55; color: var(--ink); white-space: pre-wrap;
     max-height: 190px; overflow-y: auto; padding-right: 0.25rem;
   }
   .cite-row { display: flex; flex-wrap: wrap; gap: 0.35rem; }
   .cite-pill {
-    background: #1b1713; border: 1px solid #382e24; color: #f7991b;
-    border-radius: 6px; padding: 0.18rem 0.48rem; font: 600 0.73rem ui-monospace, monospace; cursor: pointer;
+    background: var(--surf); border: 1px solid var(--amber-line); color: var(--amber);
+    border-radius: 6px; padding: 0.18rem 0.48rem; font: 600 12px 'JetBrains Mono', ui-monospace, monospace; cursor: pointer;
   }
-  .cite-pill:hover { border-color: #f7991b; }
+  .cite-pill:hover { border-color: var(--amber); }
   .drift-box {
-    border: 1px solid var(--line2); background: #151310; border-radius: 8px; padding: 0.5rem 0.65rem; font-size: 0.76rem;
+    border: 1px solid var(--line2); background: var(--surf); border-radius: 8px; padding: 0.5rem 0.65rem; font-size: 12.5px;
   }
-  .drift-box.changed { border-color: rgba(247, 153, 27, 0.45); background: rgba(247, 153, 27, 0.07); }
-  .drift-hd { display: flex; justify-content: space-between; gap: 0.5rem; color: #e7dfd6; }
+  .drift-box.changed { border-color: var(--amber-line); background: var(--amber-soft); }
+  .drift-hd { display: flex; justify-content: space-between; gap: 0.5rem; color: var(--ink); }
   .drift-body { margin-top: 0.3rem; color: var(--mut); line-height: 1.4; }
   .rcp-bar {
     display: flex; align-items: center; justify-content: space-between; gap: 0.5rem;
     padding-top: 0.45rem; border-top: 1px solid var(--line);
   }
-  .rcp-tok { font-family: ui-monospace, monospace; font-size: 0.72rem; color: #4cc26b; }
+  .rcp-tok { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 12px; color: var(--ok); }
   .rcp-acts { display: flex; align-items: center; gap: 0.45rem; }
   .rcp-btn {
-    background: #1e1a16; border: 1px solid var(--line2); color: var(--ink);
-    border-radius: 6px; padding: 0.24rem 0.55rem; font: inherit; font-size: 0.72rem; font-weight: 600; cursor: pointer;
+    background: var(--surf); border: 1px solid var(--line2); color: var(--ink);
+    border-radius: 6px; padding: 0.24rem 0.55rem; font: inherit; font-size: 12px; font-weight: 500; cursor: pointer;
   }
-  .rcp-btn:hover { border-color: #f7991b; color: #f7991b; }
-  .rcp-link { font-size: 0.73rem; color: #f7991b; text-decoration: none; font-weight: 600; }
-  .honesty { font-size: 0.69rem; color: var(--mut); }
+  .rcp-btn:hover { border-color: var(--amber); color: var(--amber); }
+  .rcp-link { font-size: 12px; color: var(--amber); text-decoration: none; font-weight: 600; }
+  .honesty { font-size: 11.5px; color: var(--mut2); }
   .plist { max-height: 320px; overflow-y: auto; padding: 0.4rem; display: grid; gap: 0.15rem; }
   .pitem {
     display: flex; align-items: center; justify-content: space-between; gap: 1rem;

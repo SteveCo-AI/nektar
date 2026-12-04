@@ -14,73 +14,82 @@ import (
 )
 
 const verifyInspectorCSS = `
-:root{color-scheme:dark;--bg:#0e0d0c;--surface:rgba(255,255,255,.025);--card:#161412;--card2:#1e1b18;--border:rgba(255,255,255,.085);--ink:#f5f0e8;--ink2:#d6cfc5;--mut:#8b8379;--amber:#f59e0b;--green:#4cc26b;--red:#ef5f5f;--cyan:#56b6e6}
+:root{color-scheme:dark;--bg:#09090b;--surface:#111114;--card:#111114;--card2:#18181c;--border:rgba(255,255,255,.08);--border2:rgba(255,255,255,.15);--ink:#f4f4f5;--ink2:#d4d4d8;--mut:#a1a1aa;--mut2:#71717a;--amber:#f7991b;--green:#34d399;--red:#f87171;--cyan:#60a5fa}
 *{box-sizing:border-box}
-body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:720px;margin:2.5rem auto;padding:0 1.5rem 4rem;background:var(--bg);color:var(--ink);line-height:1.65;-webkit-font-smoothing:antialiased}
+body{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;max-width:740px;margin:2.2rem auto;padding:0 1.4rem 4rem;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased}
 a{color:var(--amber);text-decoration:none}a:hover{text-decoration:underline}
-.top{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding-bottom:1.1rem;border-bottom:1px solid var(--border);margin-bottom:1.6rem}
-.title{font-size:1.05rem;font-weight:600;letter-spacing:-.01em;margin:0;color:var(--ink2)}
-.status{display:inline-flex;align-items:center;gap:.45rem;font-size:.82rem;font-weight:500;color:var(--mut)}
-.status .sdot{width:8px;height:8px;border-radius:50%;background:currentColor}
+.top{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding-bottom:1.05rem;border-bottom:1px solid var(--border);margin-bottom:1.6rem}
+.brand-row{display:inline-flex;align-items:center;gap:.6rem}
+.brand-row svg{border-radius:6px;flex-shrink:0}
+.title{font-size:1.08rem;font-weight:700;letter-spacing:-.025em;margin:0;color:var(--ink)}
+.status{display:inline-flex;align-items:center;gap:.45rem;font-size:.84rem;font-weight:600;color:var(--mut)}
+.status .sdot{width:7px;height:7px;border-radius:50%;background:currentColor}
 .status.green{color:var(--green)}.status.amber{color:var(--amber)}.status.red{color:var(--red)}
-.pill{display:inline-flex;align-items:center;gap:.35rem;padding:.15rem .55rem;border-radius:999px;font-size:.72rem;font-weight:600;border:1px solid currentColor}
-.pill.zk{color:var(--cyan)}
-.author-pill{display:inline-flex;align-items:center;gap:.3rem;padding:.12rem .55rem;border-radius:999px;font-size:.74rem;font-weight:500;color:var(--cyan);background:rgba(86,182,230,.1);border:1px solid rgba(86,182,230,.28);margin-left:.45rem}
-.tag-soft{display:inline-flex;align-items:center;padding:.1rem .45rem;border-radius:999px;font-size:.7rem;font-weight:500;color:var(--amber);background:rgba(245,158,11,.12);margin-left:.45rem}
-.err-banner{background:rgba(239,95,95,.1);border-left:2px solid var(--red);padding:.65rem 1rem;margin-bottom:1.25rem;font-size:.85rem;color:#ffb4b4}
-.warn{background:rgba(245,158,11,.08);border-left:2px solid var(--amber);padding:.65rem 1rem;margin-bottom:1.25rem;font-size:.85rem;color:#fcd38d}
-.section{margin-bottom:2rem}
-.sec-hdr{display:flex;align-items:center;justify-content:space-between;gap:.75rem;margin-bottom:.85rem;font-size:.74rem;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--mut)}
-.xray-toggle{display:inline-flex;align-items:center;gap:.4rem;cursor:pointer;color:var(--mut);font-size:.78rem;font-weight:500;letter-spacing:0;text-transform:none;transition:color .15s}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.1rem 1.25rem}
+.pill{display:inline-flex;align-items:center;gap:.35rem;padding:.15rem .55rem;border-radius:999px;font-size:.74rem;font-weight:600;border:1px solid var(--border2);color:var(--ink2)}
+.pill.green{color:var(--green);border-color:rgba(52,211,153,.35);background:rgba(52,211,153,.1)}
+.pill.zk{color:var(--cyan);border-color:rgba(96,165,250,.35)}
+.author-pill{display:inline-flex;align-items:center;gap:.3rem;font-size:.78rem;font-weight:500;color:var(--mut);margin-left:.5rem}
+.tag-soft{display:inline-flex;align-items:center;font-size:.75rem;font-weight:500;color:var(--amber);margin-left:.5rem}
+.err-banner{background:rgba(248,113,113,.1);border-left:2px solid var(--red);padding:.65rem 1rem;margin-bottom:1.25rem;font-size:.86rem;color:#fecaca}
+.warn{background:rgba(247,153,27,.08);border-left:2px solid var(--amber);padding:.65rem 1rem;margin-bottom:1.25rem;font-size:.86rem;color:#fde68a}
+.section{margin-bottom:1.9rem}
+.sec-hdr{display:flex;align-items:center;justify-content:space-between;gap:.75rem;margin-bottom:.8rem;font-size:.85rem;font-weight:600;color:var(--mut)}
+.xray-toggle{display:inline-flex;align-items:center;gap:.4rem;cursor:pointer;color:var(--mut);font-size:.82rem;font-weight:500;transition:color .14s}
+.xray-toggle input{accent-color:var(--amber);margin:0}
 .xray-toggle:hover{color:var(--ink)}
-.answer{font-size:1.16rem;line-height:1.78;margin:0;color:var(--ink);font-weight:400}
-.v-word{color:var(--ink);text-decoration:none;border-bottom:1.5px dotted var(--amber);padding-bottom:1px;border-radius:2px;cursor:pointer;transition:background .15s,border-color .15s}
-.v-word:hover,.v-word.active{border-bottom-style:solid;background:rgba(245,158,11,.16);text-decoration:none}
-.ai-glue{transition:opacity .2s}
+.answer{font-size:1.14rem;line-height:1.78;margin:0;color:var(--ink);font-weight:400}
+.v-word{color:var(--ink);text-decoration:none;border-bottom:1.5px dotted var(--amber);padding-bottom:1px;border-radius:2px;cursor:pointer;transition:background-color .14s,border-color .14s}
+.v-word:hover,.v-word.active{border-bottom-style:solid;background:rgba(247,153,27,.14);text-decoration:none}
+.ai-glue{transition:opacity .18s}
 .xray-on .ai-glue{opacity:.22}
 .sources-list{border-top:1px solid var(--border)}
-.src{padding:1.05rem .35rem 1.05rem .85rem;border-bottom:1px solid var(--border);border-left:2px solid transparent;transition:border-color .2s,background .2s}
-.src.glow{border-left-color:var(--amber);background:rgba(245,158,11,.045)}
-.src-top{display:flex;align-items:center;justify-content:space-between;gap:.65rem;flex-wrap:wrap;margin-bottom:.35rem}
-.src-title{font-size:.92rem;font-weight:600;color:var(--ink)}
-.src-body{font-size:.95rem;line-height:1.65;color:var(--ink2)}
+.src{padding:1rem .35rem 1rem .85rem;border-bottom:1px solid var(--border);border-left:2px solid transparent;transition:border-color .18s,background-color .18s}
+.src.glow{border-left-color:var(--amber);background:rgba(247,153,27,.06)}
+.src-top{display:flex;align-items:center;justify-content:space-between;gap:.65rem;flex-wrap:wrap;margin-bottom:.3rem}
+.src-title{font-size:.93rem;font-weight:600;color:var(--ink)}
+.src-body{font-size:.94rem;line-height:1.65;color:var(--ink2)}
 .src-actions{display:flex;align-items:center;gap:.9rem}
-.mono{font-family:ui-monospace,Consolas,monospace}
+.mono{font-family:'JetBrains Mono',ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums}
 .mut{color:var(--mut)}
-.btn-link{background:none;border:none;color:var(--mut);font:inherit;font-size:.8rem;font-weight:500;cursor:pointer;padding:0;transition:color .15s}
+.btn-link{background:none;border:none;color:var(--mut);font:inherit;font-size:.82rem;font-weight:500;cursor:pointer;padding:0;transition:color .14s}
 .btn-link:hover{color:var(--amber);text-decoration:none}
 .btn-link.accent{color:var(--amber)}
-.btn-pri{background:var(--amber);color:#120e0c;border:none;border-radius:7px;padding:.4rem .9rem;font-size:.8rem;font-weight:600;cursor:pointer}
+.btn-pri{background:var(--amber);color:#09090b;border:none;border-radius:7px;padding:.4rem .9rem;font-size:.82rem;font-weight:600;cursor:pointer}
 .btn-pri:hover{opacity:.92}
-.btn-sec{background:transparent;color:var(--ink2);border:1px solid var(--border);border-radius:7px;padding:.35rem .75rem;font-size:.78rem;cursor:pointer}
+.btn-sec{background:transparent;color:var(--ink2);border:1px solid var(--border2);border-radius:7px;padding:.35rem .75rem;font-size:.8rem;cursor:pointer}
 .btn-sec:hover{border-color:var(--amber);color:var(--ink)}
-mark.q{background:rgba(245,158,11,.18);color:var(--ink);padding:.05rem .24rem;border-radius:3px}
-.diff-del{background:rgba(239,95,95,.18);color:#ffa4a4;text-decoration:line-through;padding:.05rem .24rem;border-radius:3px}
-.diff-add{background:rgba(76,194,107,.18);color:#92f0ae;padding:.05rem .24rem;border-radius:3px}
+mark.q{background:rgba(247,153,27,.18);color:var(--ink);padding:.05rem .24rem;border-radius:3px}
+.diff-del{background:rgba(248,113,113,.16);color:#fecaca;text-decoration:line-through;padding:.05rem .24rem;border-radius:3px}
+.diff-add{background:rgba(52,211,153,.16);color:#a7f3d0;padding:.05rem .24rem;border-radius:3px}
 .hist-box{margin-top:.85rem;padding:.35rem 0 .2rem 1.05rem;border-left:2px solid var(--border);font-size:.86rem}
 .svg-wrap{padding:.15rem 0 .35rem;overflow-x:auto}
 .rev-detail{padding-top:.25rem}
-.rev-meta{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;font-size:.78rem;color:var(--mut);margin-bottom:.35rem}
+.rev-meta{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;font-size:.8rem;color:var(--mut);margin-bottom:.35rem}
 .rev-prose{font-size:.9rem;line-height:1.65;color:var(--ink2)}
 .edit-box{margin-top:.8rem;padding:.2rem 0 .1rem;display:none}
 .edit-box.open{display:block}
-textarea,input[type=text]{width:100%;background:var(--card);border:1px solid var(--border);border-radius:8px;color:var(--ink);padding:.65rem .8rem;font:inherit;font-size:.9rem;line-height:1.55;resize:vertical}
+textarea,input[type=text]{width:100%;background:var(--card);border:1px solid var(--border2);border-radius:8px;color:var(--ink);padding:.65rem .8rem;font:inherit;font-size:.9rem;line-height:1.55;resize:vertical}
 textarea:focus,input[type=text]:focus{outline:none;border-color:var(--amber)}
 .row{display:flex;align-items:center;justify-content:space-between;gap:.65rem;flex-wrap:wrap;margin-top:.55rem}
-.hover-tip{position:fixed;z-index:50;max-width:340px;background:var(--card2);border:1px solid rgba(245,158,11,.45);border-radius:10px;padding:.7rem .85rem;font-size:.82rem;box-shadow:0 12px 30px rgba(0,0,0,.55);pointer-events:none;display:none}
+.hover-tip{position:fixed;z-index:50;max-width:340px;background:var(--card2);border:1px solid rgba(247,153,27,.4);border-radius:10px;padding:.7rem .85rem;font-size:.82rem;box-shadow:0 12px 30px rgba(0,0,0,.6);pointer-events:none;display:none}
 .proof-wrap{padding-top:1.1rem;border-top:1px solid var(--border)}
-details summary{cursor:pointer;color:var(--mut);font-size:.82rem;user-select:none;transition:color .15s}
+details summary{cursor:pointer;color:var(--mut);font-size:.84rem;user-select:none;transition:color .14s}
 details summary:hover{color:var(--ink)}
-.kv{display:grid;grid-template-columns:145px 1fr;gap:.35rem .75rem;font-size:.78rem;margin:.75rem 0}
+.kv{display:grid;grid-template-columns:140px 1fr;gap:.35rem .75rem;font-size:.8rem;margin:.75rem 0}
 .kv dt{color:var(--mut)}.kv dd{margin:0;word-break:break-all;color:var(--ink2)}
 .tree{list-style:none;margin:.35rem 0 0 .9rem;padding-left:.75rem;border-left:1px solid var(--border)}
-.tree li{margin:.3rem 0;font-size:.76rem}
-.frag-tbl{width:100%;border-collapse:collapse;font-size:.75rem;margin-top:.6rem}
+.tree li{margin:.3rem 0;font-size:.78rem}
+.frag-tbl{width:100%;border-collapse:collapse;font-size:.76rem;margin-top:.6rem}
 .frag-tbl th,.frag-tbl td{text-align:left;padding:.4rem .45rem;border-bottom:1px solid var(--border);vertical-align:top}
 .frag-tbl th{color:var(--mut);font-weight:600}
-code{color:var(--amber);word-break:break-all;font-size:.8rem}
+code{color:var(--amber);word-break:break-all;font-size:.82rem}
+pre.box-out{margin:0;padding:.85rem 1rem;background:var(--card);border:1px solid var(--border);border-radius:10px;font-size:.85rem;color:var(--ink2);overflow-x:auto;white-space:pre-wrap;word-break:break-word}
 .toast{font-size:.8rem;color:var(--green);margin-top:.45rem}
+@media(prefers-reduced-motion:reduce){*{transition-duration:.01ms!important}}
 `
+
+const nektarBrandSVG = `<svg viewBox="0 0 400 400" width="24" height="24" aria-hidden="true"><rect width="400" height="400" fill="#18181c" rx="88"/><path fill="#f7991b" d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z"/><circle cx="307" cy="78" r="38" fill="#f7991b"/><ellipse cx="163" cy="190" rx="20" ry="21" fill="#09090b"/><ellipse cx="231" cy="190" rx="20" ry="21" fill="#09090b"/><path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#09090b" stroke-width="24" stroke-linecap="round"/></svg>`
 
 func safeJSONForScript(v any) string {
 	b, err := json.Marshal(v)
@@ -354,7 +363,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 			ver.CitationsSuperseded, html.EscapeString(strings.Join(ver.SupersededRefs, ", ")))
 	}
 	if ver.CitationsContradicted > 0 {
-		fmt.Fprintf(&banners, `<div class="err-banner"><strong>Unresolved contradiction (§15):</strong> %d cited note(s) have active contradiction edges (%s).</div>`,
+		fmt.Fprintf(&banners, `<div class="err-banner"><strong>Conflicting memory notes:</strong> %d cited note(s) have active contradiction edges (%s).</div>`,
 			ver.CitationsContradicted, html.EscapeString(strings.Join(ver.ContradictedRefs, "; ")))
 	}
 	zkPill := ""
@@ -440,21 +449,23 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 	})
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(http.StatusOK)
 	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nektar Provenance — %s</title>
-<meta property="og:type" content="website"><meta property="og:site_name" content="Nektar">
-<meta property="og:title" content="Nektar Receipt (%s) — Verifiable AI Answer">
+<meta name="referrer" content="no-referrer">
+<title>nektar Receipt · %s</title>
+<meta property="og:type" content="website"><meta property="og:site_name" content="nektar">
+<meta property="og:title" content="nektar Receipt (%s) · Verifiable AI Answer">
 <meta property="og:description" content="%s">
 <style>%s</style></head><body>
 <div class="top">
-  <h1 class="title">Nektar Provenance</h1>
+  <div class="brand-row">%s<h1 class="title">nektar Receipt</h1></div>
   <div style="display:flex;align-items:center;gap:.65rem"><span class="status %s"><span class="sdot"></span>%s</span>%s</div>
 </div>
 %s
 <div class="section" id="ans-card">
   <div class="sec-hdr">
-    <span>Answer</span>
+    <span>Verified answer</span>
     <label class="xray-toggle">
       <input type="checkbox" id="xray" onchange="document.getElementById('ans-card').classList.toggle('xray-on',this.checked)"> Dim AI phrasing
     </label>
@@ -462,13 +473,13 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
   <p class="answer">%s</p>
 </div>
 <div class="section">
-  <div class="sec-hdr"><span>Sources (%d)</span><span class="mut" style="text-transform:none;letter-spacing:0;font-weight:400">Underlined words match saved notes</span></div>
+  <div class="sec-hdr"><span>Sources (%d)</span><span class="mut" style="font-weight:400">Dotted words match saved Memories</span></div>
   <div class="sources-list">%s</div>
 </div>
 <div class="proof-wrap">
   <details>
-    <summary>Technical &amp; cryptographic proof (BSV anchor · arXiv:2506.13246)</summary>
-    <div style="margin-top:.75rem;font-size:.8rem">
+    <summary>Technical &amp; cryptographic proof</summary>
+    <div style="margin-top:.75rem;font-size:.82rem">
       %s
       <p class="mut" style="margin-top:.75rem"><strong>Honest boundary:</strong> %s</p>
       <p class="mut" style="margin-top:.45rem">Verify locally in 25s: <code>curl -fsSL https://nektar.run/install.sh | sh -s -- --up</code></p>
@@ -483,6 +494,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 		html.EscapeString(verdict),
 		html.EscapeString(ver.Reason),
 		verifyInspectorCSS,
+		nektarBrandSVG,
 		html.EscapeString(verdict), html.EscapeString(verdictLabel), zkPill,
 		banners.String(),
 		renderDottedAnswerHTML(answer, ver.VerifiedSpans),
@@ -495,18 +507,79 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 	)
 }
 
+func (a *App) renderBoxReceiptHTML(w http.ResponseWriter, tok string, ok bool, reason string, box, version, mode, commit, inputHash, outputHash, output, payTx string, paidSats uint64) {
+	verdict := "red"
+	label := "Box verification failed"
+	if ok {
+		verdict = "green"
+		label = "Verified Box Receipt"
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>nektar Box Receipt · %s</title>
+<style>%s</style></head><body>
+<div class="top">
+  <div class="brand-row">%s<h1 class="title">nektar Box Receipt</h1></div>
+  <span class="status %s"><span class="sdot"></span>%s</span>
+</div>
+%s
+<div class="section">
+  <div class="sec-hdr"><span>Execution summary</span><span class="mut mono">%s · %s · %d sats</span></div>
+  <pre class="box-out mono">%s</pre>
+</div>
+<div class="proof-wrap">
+  <details>
+    <summary>Technical &amp; cryptographic proof</summary>
+    <dl class="kv mono">
+      <dt>Receipt</dt><dd>%s</dd>
+      <dt>Box</dt><dd>%s v%s</dd>
+      <dt>Commit hash</dt><dd>%s</dd>
+      <dt>Input SHA-256</dt><dd>%s</dd>
+      <dt>Output SHA-256</dt><dd>%s</dd>
+      <dt>Payment TX</dt><dd>%s</dd>
+    </dl>
+    <p class="mut" style="font-size:.8rem">Proofs verify deterministic WebAssembly output against the pinned module commit hash and seller signature.</p>
+  </details>
+</div>
+</body></html>`,
+		html.EscapeString(label),
+		verifyInspectorCSS,
+		nektarBrandSVG,
+		verdict, html.EscapeString(label),
+		func() string {
+			if ok || reason == "" {
+				return ""
+			}
+			return `<div class="err-banner">` + html.EscapeString(reason) + `</div>`
+		}(),
+		html.EscapeString(box), html.EscapeString(mode), paidSats,
+		html.EscapeString(output),
+		html.EscapeString(shortHex16(tok)),
+		html.EscapeString(box), html.EscapeString(version),
+		html.EscapeString(shortHex16(commit)),
+		html.EscapeString(shortHex16(inputHash)),
+		html.EscapeString(shortHex16(outputHash)),
+		html.EscapeString(shortHex16(payTx)),
+	)
+}
+
 func (a *App) renderLineageHistoryHTML(w http.ResponseWriter, rep *memory.LineageReport, canEdit bool) {
 	bootstrapJSON := safeJSONForScript(map[string]any{
 		"report":  rep,
 		"canEdit": canEdit,
 	})
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.WriteHeader(http.StatusOK)
 	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Fragment History — %s#%d</title>
+<meta name="referrer" content="no-referrer">
+<title>Memory History · %s</title>
 <style>%s</style></head><body>
 <div class="top">
-  <h1 class="title">Visual Fragment History · <span class="mono">%s#%d</span></h1>
+  <div class="brand-row">%s<h1 class="title">Memory History · <span class="mono">%s</span></h1></div>
   <span class="pill green">%d versions</span>
 </div>
 <div class="card"><div id="standalone-hist"></div></div>
@@ -518,9 +591,10 @@ func (a *App) renderLineageHistoryHTML(w http.ResponseWriter, rep *memory.Lineag
   renderHistoryInto(document.getElementById('standalone-hist'), d.report, d.report.root.shard, d.report.root.seq, 0);
 })();
 </script></body></html>`,
-		html.EscapeString(rep.Root.Shard), rep.Root.Seq,
+		html.EscapeString(rep.Root.Shard),
 		verifyInspectorCSS,
-		html.EscapeString(rep.Root.Shard), rep.Root.Seq,
+		nektarBrandSVG,
+		html.EscapeString(rep.Root.Shard),
 		1+len(rep.Ancestors)+len(rep.Descendants),
 		bootstrapJSON,
 		verifyInspectorJS,
@@ -553,13 +627,13 @@ const verifyInspectorJS = `
       const authorTag = s.author ? ' <span style="color:var(--cyan)">· ' + (s.authorVerified ? '✓ ' : '') + esc(s.author) + '</span>' : '';
       tip.innerHTML = '<div style="font-weight:600;margin-bottom:.25rem;color:var(--ink)">' + esc(s.label || s.shard) + authorTag + '</div><div style="color:var(--ink2)">' + esc((s.snippet||'').slice(0,180)) + '</div>';
       tip.style.display = 'block';
-      tip.style.left = Math.min(window.innerWidth-360, e.clientX+12)+'px';
-      tip.style.top = (e.clientY+16)+'px';
+      tip.style.left = Math.max(12, Math.min(window.innerWidth-356, e.clientX+12))+'px';
+      tip.style.top = Math.max(12, Math.min(window.innerHeight-140, e.clientY+16))+'px';
     });
     a.addEventListener('mousemove', e=>{
       if(!tip || tip.style.display==='none') return;
-      tip.style.left = Math.min(window.innerWidth-360, e.clientX+12)+'px';
-      tip.style.top = (e.clientY+16)+'px';
+      tip.style.left = Math.max(12, Math.min(window.innerWidth-356, e.clientX+12))+'px';
+      tip.style.top = Math.max(12, Math.min(window.innerHeight-140, e.clientY+16))+'px';
     });
     a.addEventListener('mouseleave', ()=>{ if(tip) tip.style.display='none'; });
   });

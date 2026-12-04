@@ -1,325 +1,261 @@
 <script lang="ts">
-  import type { DrawerTarget, PulseSignal, ReputationState } from '../lib/types'
+  import type { DrawerTarget, PulseSignal, VerifyReceiptPayload } from '../lib/types'
   import { postJSON } from '../lib/api'
-  import { fmtBpPct, fmtSats, shortHash } from '../lib/format'
-  import { findPeerRepVector } from '../lib/reputationHex'
-  import MiniHexRep from './MiniHexRep.svelte'
+  import { agoMs, agoUnix, fmtSats, prettyMemoryName, shortHash } from '../lib/format'
+  import ReceiptXRay from './ReceiptXRay.svelte'
 
   interface Props {
     target: DrawerTarget
     pulse?: PulseSignal | null
-    reputation?: ReputationState
-    onToast?: (msg: string, isErr?: boolean) => void
+    onToast: (msg: string, isErr?: boolean) => void
     onClose: () => void
   }
 
-  let { target, pulse = null, reputation, onToast, onClose }: Props = $props()
+  let { target, pulse = null, onToast, onClose }: Props = $props()
 
-  function copyShareText(label: string, text: string) {
-    void navigator.clipboard?.writeText(text)
-    onToast?.(`Copied ${label} ✓`)
-  }
-
+  let proofData = $state<Record<string, unknown> | null>(null)
+  let verifyData = $state<VerifyReceiptPayload | null>(null)
+  let showProof = $state(false)
   let loading = $state(false)
-  let detail = $state<Record<string, unknown> | null>(null)
-  let err = $state('')
-  let lastTargetKey = ''
-  let lastPulseSeq = 0
 
-  function computeTargetKey(t: DrawerTarget): string {
-    if (!t) return ''
-    if (t.kind === 'memory') return `memory:${t.item.shard}:${t.item.seq}`
-    if (t.kind === 'receipt') return `receipt:${t.item.url}`
-    if (t.kind === 'deal') return `deal:${t.item.op}`
-    return `peer:${t.item.pub}`
-  }
-
-  function fetchTargetProof(t: DrawerTarget, silent: boolean) {
+  $effect(() => {
+    const t = target
+    proofData = null
+    verifyData = null
+    showProof = false
     if (!t) return
     if (t.kind === 'memory') {
-      const m = t.item
-      if (!silent) loading = true
-      void postJSON('/v1/tools/prove', { shard: m.shard, seq: m.seq })
-        .then((res) => {
-          if (res.ok) {
-            detail = res.data
-            err = ''
-          } else if (!silent) {
-            err = res.data.error ?? `Prove returned ${res.status}`
-          }
+      loading = true
+      void postJSON('/v1/tools/prove', { shard: t.item.shard, seq: t.item.seq })
+        .then((r) => {
+          if (r.ok) proofData = r.data
         })
-        .catch((e) => {
-          if (!silent) err = String(e)
-        })
-        .finally(() => {
-          if (!silent) loading = false
-        })
+        .finally(() => (loading = false))
     } else if (t.kind === 'receipt') {
-      const url = t.item.url
-      if (!silent) loading = true
-      void fetch(url, { headers: { accept: 'application/json' } })
-        .then(async (r) => {
-          const j = (await r.json().catch(() => ({}))) as Record<string, unknown>
-          if (r.ok) {
-            detail = j
-            err = ''
-          } else if (!silent) {
-            err = String(j.error ?? `Verify returned ${r.status}`)
-          }
-        })
-        .catch((e) => {
-          if (!silent) err = String(e)
-        })
-        .finally(() => {
-          if (!silent) loading = false
-        })
-    }
-  }
-
-  $effect(() => {
-    const key = computeTargetKey(target)
-    if (key === lastTargetKey) return
-    lastTargetKey = key
-    detail = null
-    err = ''
-    if (!target) return
-    fetchTargetProof(target, false)
-  })
-
-  $effect(() => {
-    if (!pulse || pulse.seq === lastPulseSeq) return
-    lastPulseSeq = pulse.seq
-    if (!target) return
-    const ev = pulse.event
-    if (ev === 'anchor' || ev === 'anchor_settled' || ev === 'tx_mined' || ev === 'deal_settled' || ev === 'receipt' || ev === 'reconciled') {
-      fetchTargetProof(target, true)
+      const url = t.item.url || (t.item.token ? `/v1/verify/${encodeURIComponent(t.item.token)}` : '')
+      if (url) {
+        loading = true
+        void fetch(url, { headers: { accept: 'application/json' } })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((j) => {
+            if (j) verifyData = j as VerifyReceiptPayload
+          })
+          .finally(() => (loading = false))
+      }
     }
   })
 
   function onKey(e: KeyboardEvent) {
     if (e.key === 'Escape' && target) onClose()
   }
+
+  async function copy(val: string, label: string) {
+    await navigator.clipboard.writeText(val).catch(() => {})
+    onToast(`${label} copied`)
+  }
 </script>
 
 <svelte:window onkeydown={onKey} />
 
 {#if target}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="backdrop" onclick={onClose}>
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <aside class="drawer" onclick={(e) => e.stopPropagation()} aria-label="Details">
-      <div class="dhead">
-        <b>
-          {#if target.kind === 'memory'}Memory #{target.item.shard}:{target.item.seq}
-          {:else if target.kind === 'receipt'}Receipt Verification
-          {:else if target.kind === 'deal'}Market Deal
-          {:else}Peer Details{/if}
-        </b>
-        <button class="x" onclick={onClose} aria-label="Close">✕</button>
-      </div>
-
-      <div class="dbody">
+  <div class="backdrop" role="presentation" onclick={onClose}></div>
+  <aside class="drawer" aria-label="Details">
+    <header class="dhead">
+      <h2>
         {#if target.kind === 'memory'}
-          {@const m = target.item}
-          <p class="quote">{m.text}</p>
-          <div class="kv">
-            <span>HDP</span><span class="mono">{shortHash(m.hdp, 14, 10)}</span>
-            <span>Clearance</span><span>Level {m.level}</span>
-            <span>Anchor</span><span>{m.batchN >= 0 ? `Batch #${m.batchN}` : 'Unanchored (local)'}</span>
-            {#if m.anchorTxid}<span>TxID</span><span class="mono">{shortHash(m.anchorTxid, 14, 10)}</span>{/if}
-          </div>
-          <div class="share-row">
-            <button
-              type="button"
-              class="share-pill"
-              onclick={() =>
-                copyShareText(
-                  'citation proof',
-                  `[#${m.shard}:${m.seq}] HDP:${m.hdp}${m.anchorTxid ? ` BSV:${m.anchorTxid}` : ''}`
-                )}
-            >
-              Copy Citation Proof
-            </button>
-          </div>
-          {#if loading}
-            <p class="mut">Verifying SPV Merkle proof…</p>
-          {:else if detail}
-            {@const vr = (detail.verify ?? {}) as { ok?: boolean; settled?: boolean; reason?: string; detail?: string }}
-            <div class="verdict" class:ok={vr.ok} class:warn={!vr.ok}>
-              <b>{vr.ok ? (vr.settled ? 'SPV Mined ✓' : 'Anchored (Pending Block)') : (vr.reason ?? 'Local Only')}</b>
-              {#if vr.detail}<p>{vr.detail}</p>{/if}
-            </div>
-            <details class="rawbox"><summary>ProofBundle JSON</summary><pre>{JSON.stringify(detail, null, 2)}</pre></details>
-          {:else if err}
-            <p class="mut">{err}</p>
-          {/if}
+          {prettyMemoryName(target.item.shard)}
         {:else if target.kind === 'receipt'}
-          {@const r = target.item}
-          {#if r.answer}<p class="quote">{r.answer}</p>{/if}
-          {#if loading}
-            <p class="mut">Checking receipt signature, delegations &amp; SPV citations…</p>
-          {:else if detail}
-            {@const verdict = String(detail.verdict ?? 'amber')}
-            <div class="verdict" class:ok={verdict === 'green'} class:warn={verdict === 'amber'} class:bad={verdict === 'red'}>
-              <b>Verdict: {verdict.toUpperCase()}</b>
-              <p>{String(detail.reason ?? '')}</p>
-            </div>
-            {#if detail.zkVerified || r.zkAttested}
-              <div class="verdict" class:ok={Boolean(detail.zkVerified)} class:warn={!detail.zkVerified}>
-                <b>{detail.zkVerified ? 'ZK Private Receipt ✓' : 'ZK Attestation Pending'}</b>
-                <p>
-                  Circuit: {String(detail.zkCircuitId ?? r.zkCircuitId ?? 'membership_clearance_v1')} · Tier: {String(detail.zkTier ?? r.zkTier ?? 'gear1_plonk')}
-                  {#if r.zkProofCommit}
-                    · <a href={`/v1/zkproof/${r.zkProofCommit}`} target="_blank" rel="noopener">Proof JSON ↗</a>
-                  {/if}
-                </p>
-              </div>
-            {/if}
-            <div class="kv">
-              <span>Citations</span><span>{String(detail.citationsChecked ?? 0)} checked · {String(detail.citationsMined ?? 0)} mined</span>
-              <span>Token</span><span class="mono">{shortHash(String(detail.receiptToken ?? ''), 16, 8)}</span>
-              <span>Link</span><a href={r.url} target="_blank" rel="noopener">Open verifier page ↗</a>
-            </div>
-            {#if detail.receiptToken}
-              {@const tok = String(detail.receiptToken)}
-              {@const citesChecked = String(detail.citationsChecked ?? 0)}
-              {@const fullUrl = r.url.startsWith('http') ? r.url : `${window.location.origin}${r.url}`}
-              <div class="share-row">
-                <button
-                  type="button"
-                  class="share-pill pri"
-                  onclick={() =>
-                    copyShareText(
-                      'PR Markdown proof',
-                      `> **Nektar Grounded Receipt (${verdict.toUpperCase()})** — ${citesChecked} verified citation(s)\n> \`${tok.slice(0, 32)}…\` · [Verify SPV Proof ↗](${fullUrl})\n> _Recorded + unaltered + derivable (not objective truth)_`
-                    )}
-                >
-                  Copy PR Markdown Proof
-                </button>
-                <button
-                  type="button"
-                  class="share-pill"
-                  onclick={() => copyShareText('receipt footer', `receipt: ${tok}\nverify: ${fullUrl}`)}
-                >
-                  Copy Receipt Footer
-                </button>
-              </div>
-            {/if}
-            {#if detail.truthNote}<p class="note">{String(detail.truthNote)}</p>{/if}
-            <details class="rawbox"><summary>Receipt JSON</summary><pre>{JSON.stringify(detail, null, 2)}</pre></details>
-          {:else if err}
-            <p class="badtxt">{err}</p>
-          {/if}
+          Receipt
         {:else if target.kind === 'deal'}
-          {@const d = target.item}
-          {#if d.deliveredText}<p class="quote">{d.deliveredText}</p>{/if}
-          <div class="kv">
-            <span>Deal ID</span><span class="mono">{d.op}</span>
-            {#if d.role}<span>Side</span><span>{d.role === 'seller' ? 'Sell' : 'Buy'}</span>{/if}
-            {#if d.shard}<span>Memory</span><span>#{d.shard}</span>{/if}
-            {#if d.priceSats}<span>Amount</span><span>{fmtSats(d.priceSats)} sats</span>{/if}
-            <span>Status</span><span>{d.to}</span>
-            {#if d.paymentTxid}<span>TxID</span><span class="mono">{shortHash(d.paymentTxid, 14, 10)}</span>{/if}
-            {#if d.verdictOutpoint}<span>L1 Verdict</span><span class="mono">{shortHash(d.verdictOutpoint, 16, 10)}</span>{/if}
-            {#if d.ciphertextMode}<span>AEAD Mode</span><span>{d.ciphertextMode}</span>{/if}
-            <span>Detail</span><span>{d.cause}</span>
-          </div>
-          {#if d.zkScheme}
-            <div class="verdict ok">
-              <b>{d.zkTier === 'gear2_groth16' ? 'L1 Consensus Groth16 ✓' : 'ZK Blind-Verified ✓'}</b>
-              <p>
-                {d.zkTier === 'gear2_groth16'
-                  ? 'BN254 Groth16 verified directly by BSV miners (NektarGrothClaim → ClaimVerdict → DisclosureSale.BuyGated).'
-                  : 'Seller proved anchored inclusion + Poseidon2-AEAD key binding (BN254 PLONK) before 1 sat was funded.'}
-                ({d.zkScheme})
-              </p>
-            </div>
-          {/if}
-          {#if d.matchAudit}
-            <div class="verdict ok">
-              <b>Jev Semantic Match Audit</b>
-              <p>Mode: {d.matchAudit.mode ?? 'gated'} · Action: {d.matchAudit.action ?? '—'}</p>
-            </div>
-            <pre class="pre">{JSON.stringify(d.matchAudit, null, 2)}</pre>
-          {/if}
+          Deal
         {:else}
-          {@const p = target.item}
-          {@const peerRep = findPeerRepVector(reputation, p.pub)}
-          <div style="display:flex;align-items:center;gap:1rem;">
-            <MiniHexRep size={112} vector={peerRep.vector} trusted={peerRep.trusted} untrusted={peerRep.untrusted} showLabels />
-            <div class="kv" style="flex:1;">
-              <span>6D Score</span><span>{peerRep.vector ? fmtBpPct(peerRep.vector.compositeBp) : 'No deals yet'}</span>
-              {#if peerRep.vector}
-                <span>EigenTrust</span><span>{fmtBpPct(peerRep.vector.eigenTrustBp)}</span>
-                <span>Deals</span><span>{peerRep.vector.directDeals} ({peerRep.vector.attestCount} attests)</span>
-              {/if}
-            </div>
-          </div>
-          <div class="kv">
-            <span>Handle</span><span>{p.handle || '—'}</span>
-            <span>Pubkey</span><span class="mono">{shortHash(p.pub, 14, 10)}</span>
-            <span>Transport</span><span>{p.publicUrl || p.bboxOffice || 'NAT bbox'}</span>
-            <span>Domains</span><span>{(p.sellDomains ?? []).join(', ') || '—'}</span>
-          </div>
-          <p class="note">Advisory 6D reputation derived from signed bilateral deal receipts — proves signed history, not objective truth.</p>
+          {target.item.handle || 'Network peer'}
         {/if}
-      </div>
-    </aside>
-  </div>
+      </h2>
+      <button type="button" class="close-btn" onclick={onClose} aria-label="Close">✕</button>
+    </header>
+
+    <div class="dbody">
+      {#if target.kind === 'receipt'}
+        {#if loading}
+          <p class="mut">Verifying receipt…</p>
+        {:else if verifyData}
+          <ReceiptXRay data={verifyData} token={target.item.token ?? ''} verifyUrl={target.item.url ?? ''} compact {onToast} />
+        {:else}
+          <p class="body-txt">{target.item.answer || 'Receipt details unavailable.'}</p>
+          {#if target.item.url}
+            <button type="button" class="btn-sec" onclick={() => void copy(target.item.url, 'Verify URL')}>Copy verify link</button>
+          {/if}
+        {/if}
+      {:else if target.kind === 'memory'}
+        <div class="meta-line">
+          <span class:ok={target.item.settled || Boolean(target.item.anchorTxid)}>
+            {target.item.settled ? 'Anchored on-chain ✓' : target.item.anchorTxid ? 'Broadcast ✓' : 'Stored locally'}
+          </span>
+          {#if target.item.createdAt}<span>· {agoUnix(target.item.createdAt)}</span>{/if}
+        </div>
+        <div class="prose">{target.item.text}</div>
+
+        <button type="button" class="proof-toggle" onclick={() => (showProof = !showProof)}>
+          {showProof ? 'Hide cryptographic proof ▾' : 'Cryptographic proof ▸'}
+        </button>
+        {#if showProof}
+          <dl class="kv mono">
+            <dt>Memory</dt><dd>{target.item.shard} #{target.item.seq}</dd>
+            {#if target.item.anchorTxid}<dt>Anchor TX</dt><dd>{shortHash(target.item.anchorTxid, 18, 10)}</dd>{/if}
+            {#if target.item.commitHash}<dt>Commit</dt><dd>{shortHash(target.item.commitHash, 18, 10)}</dd>{/if}
+            {#if target.item.hdp}<dt>Digest</dt><dd>{shortHash(target.item.hdp, 18, 10)}</dd>{/if}
+          </dl>
+          {#if proofData}
+            <pre class="pre mono">{JSON.stringify(proofData, null, 2)}</pre>
+          {/if}
+        {/if}
+      {:else if target.kind === 'deal'}
+        <div class="meta-line">
+          <strong>{target.item.role === 'seller' ? 'Sold Capsule' : 'Bought Capsule'}</strong>
+          {#if target.item.priceSats}
+            <span>· <strong class="num">{fmtSats(target.item.priceSats)} sats</strong></span>
+          {/if}
+          {#if target.item.at}<span>· {agoMs(target.item.at)}</span>{/if}
+        </div>
+        {#if target.item.deliveredText}
+          <div class="prose">{target.item.deliveredText}</div>
+        {/if}
+        <button type="button" class="proof-toggle" onclick={() => (showProof = !showProof)}>
+          {showProof ? 'Hide settlement proof ▾' : 'Settlement proof ▸'}
+        </button>
+        {#if showProof}
+          <dl class="kv mono">
+            <dt>Status</dt><dd>{target.item.cause}</dd>
+            {#if target.item.paymentTxid}<dt>Payment TX</dt><dd>{shortHash(target.item.paymentTxid, 18, 10)}</dd>{/if}
+            {#if target.item.shard}<dt>Memory</dt><dd>{target.item.shard}</dd>{/if}
+          </dl>
+        {/if}
+      {:else}
+        <div class="meta-line">
+          <span>{target.item.publicUrl ? 'Direct peer' : 'Hub-relayed peer'}</span>
+          {#if target.item.publicUrl}<span>· {target.item.publicUrl}</span>{/if}
+        </div>
+        {#if target.item.sellDomains?.length}
+          <p class="body-txt">Offers topics: {target.item.sellDomains.map((d) => `#${d}`).join(', ')}</p>
+        {/if}
+        <button type="button" class="proof-toggle" onclick={() => (showProof = !showProof)}>
+          {showProof ? 'Hide identity key ▾' : 'Peer identity key ▸'}
+        </button>
+        {#if showProof}
+          <dl class="kv mono">
+            <dt>Public key</dt><dd>{target.item.pub}</dd>
+          </dl>
+        {/if}
+      {/if}
+    </div>
+  </aside>
 {/if}
 
 <style>
   .backdrop {
-    position: fixed; inset: 0; z-index: 60;
-    background: rgb(0 0 0 / 55%); backdrop-filter: blur(4px);
-    display: flex; justify-content: flex-end;
+    position: fixed;
+    inset: 0;
+    background: rgb(0 0 0 / 55%);
+    z-index: 65;
   }
   .drawer {
-    width: min(440px, 100%); height: 100vh;
-    background: #100e0d; border-left: 1px solid var(--line2);
-    display: flex; flex-direction: column;
-    box-shadow: -12px 0 40px rgb(0 0 0 / 60%);
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(460px, 100vw);
+    background: var(--bg);
+    border-left: 1px solid var(--line);
+    z-index: 66;
+    display: flex;
+    flex-direction: column;
   }
   .dhead {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 1rem 1.2rem; border-bottom: 1px solid var(--line); font-size: 0.95rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 1rem 1.25rem;
+    border-bottom: 1px solid var(--line);
   }
-  .x { background: none; border: 0; color: var(--mut); cursor: pointer; font-size: 1rem; }
-  .x:hover { color: var(--ink); }
-  .dbody { padding: 1.1rem 1.2rem; overflow-y: auto; display: grid; gap: 1rem; align-content: start; }
-  .quote {
-    margin: 0; padding: 0.85rem 1rem; background: var(--surf); border: 1px solid var(--line);
-    border-radius: 12px; font-size: 0.9rem; line-height: 1.5; white-space: pre-wrap;
+  h2 { margin: 0; font-size: 16px; font-weight: 700; }
+  .close-btn {
+    background: none;
+    border: 0;
+    color: var(--mut);
+    font-size: 15px;
+    cursor: pointer;
   }
-  .kv { display: grid; grid-template-columns: 95px minmax(0, 1fr); gap: 0.45rem 0.75rem; font-size: 0.82rem; }
-  .kv > span:nth-child(odd) { color: var(--mut); }
-  .kv a { color: var(--amber); text-decoration: none; }
-  .share-row { display: flex; flex-wrap: wrap; gap: 0.45rem; }
-  .share-pill {
-    background: #191613; border: 1px solid var(--line2); color: var(--ink);
-    border-radius: 8px; padding: 0.34rem 0.7rem; font: inherit; font-size: 0.75rem; font-weight: 700; cursor: pointer;
+  .dbody {
+    flex: 1;
+    overflow-y: auto;
+    padding: 1.15rem 1.25rem 2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
   }
-  .share-pill:hover { border-color: var(--amber); color: var(--amber); }
-  .share-pill.pri {
-    background: rgb(247 153 27 / 13%); border-color: rgb(247 153 27 / 38%); color: var(--amber);
+  .meta-line {
+    font-size: var(--text-sm);
+    color: var(--mut);
+    display: flex;
+    gap: 0.4rem;
+    flex-wrap: wrap;
   }
-  .verdict {
-    padding: 0.8rem 0.95rem; border-radius: 10px; border: 1px solid var(--line); background: var(--surf); font-size: 0.82rem;
+  .prose {
+    padding: 0.9rem 1rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    font-size: var(--text-body);
+    line-height: 1.65;
+    white-space: pre-wrap;
+    color: var(--ink);
   }
-  .verdict p { margin: 0.25rem 0 0; color: var(--mut); }
-  .verdict.ok { border-color: rgb(76 194 107 / 35%); }
-  .verdict.ok b { color: var(--ok); }
-  .verdict.warn { border-color: rgb(247 153 27 / 35%); }
-  .verdict.warn b { color: var(--amber); }
-  .verdict.bad { border-color: rgb(229 83 75 / 45%); }
-  .verdict.bad b { color: var(--bad); }
-  .note { margin: 0; font-size: 0.76rem; color: var(--mut); line-height: 1.45; }
-  .rawbox summary { cursor: pointer; font-size: 0.78rem; color: var(--mut); }
-  .rawbox pre, .pre {
-    margin: 0.5rem 0 0; background: var(--bg); border: 1px solid var(--line);
-    border-radius: 8px; padding: 0.7rem; font-size: 0.72rem; overflow: auto; max-height: 280px;
+  .body-txt { margin: 0; color: var(--ink2); line-height: 1.55; }
+  .proof-toggle {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--mut);
+    font-size: 12.5px;
+    text-align: left;
+    cursor: pointer;
   }
-  .mut { color: var(--mut); font-size: 0.82rem; margin: 0; }
-  .badtxt { color: var(--bad); font-size: 0.82rem; margin: 0; }
+  .proof-toggle:hover { color: var(--ink); }
+  .kv {
+    margin: 0;
+    padding: 0.75rem 0.85rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    display: grid;
+    grid-template-columns: 95px minmax(0, 1fr);
+    gap: 0.35rem 0.75rem;
+    font-size: 12px;
+  }
+  .kv dt { color: var(--mut2); }
+  .kv dd { margin: 0; color: var(--ink2); word-break: break-all; }
+  .pre {
+    margin: 0;
+    padding: 0.75rem;
+    max-height: 260px;
+    overflow: auto;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: 11.5px;
+    color: var(--mut);
+  }
+  .btn-sec {
+    background: transparent;
+    color: var(--ink2);
+    border: 1px solid var(--line2);
+    border-radius: 8px;
+    padding: 0.42rem 0.8rem;
+    font-size: var(--text-sm);
+    width: fit-content;
+    cursor: pointer;
+  }
+  .ok { color: var(--ok); }
+  .mut { color: var(--mut); }
 </style>

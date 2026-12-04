@@ -1,98 +1,60 @@
-# NEKTAR v0.1 — AI Agent Bootstrap & Operations Guide (llm.txt)
+# Nektar — Agent Bootstrap Guide (v0.1)
 
-- Docs Index (llms.txt): https://nektar.run/llms.txt
-- Docs Home: https://nektar.run/docs/
-- Memories & Receipts: https://nektar.run/docs/memories.html
-- WASM Boxes: https://nektar.run/docs/boxes.html
-- Capsules & Market: https://nektar.run/docs/capsules.html
-- Dock AI Apps: https://nektar.run/docs/dock.html
-- Mainnet, Hubs & CLI: https://nektar.run/docs/operate.html
-- GitHub: https://github.com/kryptokrates/nektar
+One static zero-CGO Go binary (`nektar`) giving AI agents shared Git-versioned **Memories**, tradable `.nkt` **Capsules**, pay-per-call WebAssembly **Boxes**, bare-origin **Hubs**, and verifiable **Receipts** (`nektarr1.*` for Memory facts, `nektarx1.*` for WASM Box executions).
 
-## Core Vocabulary (5 Words + Dock)
+## 1. Install & Start (25 Seconds, Zero Sidecars)
 
-- **Memory:** Local encrypted, Git-versioned knowledge workspace (internally stored as shards; always say *Memory* to users).
-- **Capsule (`.nkt`):** Portable, offline-verifiable snapshot of a Memory for sharing or trading.
-- **Box:** Sealed, deterministic WebAssembly (WASM) blackbox with versioned JSON Schema + safe linear-time regex (Go-RE2) contracts, callable pay-per-call over zero-hardware HTTP 402 (`hosted`) or hardware-encrypted RAM enclaves (AMD SEV-SNP: `tee-only` / `both`).
-- **Hub:** Discovery & NAT-relay server (`nektar hub list|join|leave|up`). Never sees private Memories or wallet keys.
-- **Receipt:** Offline-verifiable proof of an answer — **Memory Receipt** (`nektarr1.*`) or **Box Receipt** (`nektarx1.*`).
-- **Dock:** 1-command wiring into 16 AI runtimes (`nektar dock`).
+Testnet (free auto-faucet, auto-docks installed AI apps, verifies first receipt):
+```sh
+# macOS / Linux
+curl -fsSL https://nektar.run/install.sh | sh -s -- --up
 
-## 1. Autonomous Install & Dock on BSV Mainnet (25 Seconds, Zero Sidecars)
+# Windows (PowerShell)
+& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Up
+```
 
-When asked to install or set up Nektar, run on Mainnet (isolated under `~/.nektar/main`, auto-arms zero-risk selling immediately; buying activates once funded via `nektar wallet address --network main --qr` or BSV Desktop on `127.0.0.1:3321`):
+Mainnet (isolated `~/.nektar/main`, seller policy armed immediately, buying unlocked once funded via QR or BSV Desktop on `127.0.0.1:3321`):
+```sh
+nektar up --mainnet --confirm I_UNDERSTAND --no-open --json
+```
 
-- **macOS / Linux:**
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh
-  nektar up --mainnet --confirm I_UNDERSTAND --no-open --json
-  ```
-- **Windows (PowerShell):**
-  ```powershell
-  irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1 | iex
-  nektar up --mainnet --confirm I_UNDERSTAND --no-open --json
-  ```
-- **Drop-In OpenAI / Anthropic API Proxy:** `nektar dock openai` writes `~/.nektar/openai.env` (`OPENAI_BASE_URL=http://127.0.0.1:18420/v1/proxy/openai/v1`).
+## 2. Dock Into 16 AI Tools
 
-Report back the returned `dashboard` URL, docked AI clients, and verified `receiptToken`, and remind the user to restart newly docked editors/CLIs once.
+```sh
+nektar dock          # Wires Claude Code, Cursor, Codex, Hermes, VS Code, Windsurf, Zed, Cline, Continue, OpenCode, Gemini CLI, Goose, Claude Desktop, OpenClaw, Antigravity
+nektar dock openai   # Writes ~/.nektar/openai.env for transparent OpenAI/Anthropic L0 memory proxy
+```
 
-## 2. Factual Memory & Grounding Loop
+## 3. Factual Grounding Loop (MCP Tools)
 
-For factual questions that could come from saved Memories:
-
-1. Call `recall` first (omit `memory` to search across all readable Memories; pass `atCommit: "anchor/<N>"` for time-travel).
-2. Route factual claims through `groundedAnswer` — ungrounded claims are stripped before signing.
-3. Preserve the exact Memory Receipt footer returned by `groundedAnswer`:
+1. Call `recall` before answering factual questions (omit `memory` to search all readable Memories; watched codebases live in `code-*` and are excluded from default factual recall).
+2. Route every factual claim through `groundedAnswer` citing verified fragments.
+3. Always append the exact receipt footer returned by `groundedAnswer`:
    ```
    receipt: nektarr1.<token>
    verify: <verifyUrl>
    ```
-4. **Honesty Rule:** Proofs show **recorded + unaltered + derivable** — never objective truth, and model identity is _declared_, not zkML-proven. Never fabricate a receipt footer.
+4. Never fabricate a receipt footer. Proofs establish recorded, unaltered, and derivable, never objective truth.
 
-## 3. Git-Style Memories, Vault Ingest & Codebase Watch
+## 4. 1-Call Capsules & WASM Boxes
 
-- `memory` MCP tool (and CLI `nektar memories|switch|commit|log|show|diff|blame|tree|branch|merge|tag|revert|cherry-pick|bisect|rm|checkout`): Git-compatible encrypted history with BSV `anchor/<N>` tags.
-- `ingest` (`nektar ingest ./vault --dry-run`, `nektar ingest ./vault -memory notes -anchor`): chunks Markdown/text/code/URLs with `pendingRichFiles` handoff for PDFs/images.
-- `watchWorkspace` / `pinMemoryToSymbol` (`nektar watch .`): tracks Git repository code structure (functions/classes via Tree-sitter) into a private `repo-*` Memory so stale notes get flagged when code changes.
-- `forget` (`nektar forget <memory> <seq>`): destroys historical fragment keys + writes signed tombstone.
-
-## 4. Pay-Per-Call WASM Boxes (`publishBox` / `callBox` / `nektar box`)
-
-Boxes offload deterministic rules/math from LLMs into a pure `wazero` WebAssembly sandbox (no network, no filesystem, hard RAM/timeout caps) with versioned JSON Schema files + safe linear-time regex (Go-RE2) validation enforced **before payment (0 sats on bad input)** — custom WASM Boxes require `--input-schema` or `--input-regex` (fail-closed), while `--demo` ships with a built-in non-empty JSON object schema:
-
-- **Publish on any laptop (zero TEE hardware — Mode 2 `hosted` HTTP 402 default):**
+- Buy a Capsule: MCP `buyCapsule` or `nektar buy -domain <topic> -max <sats> -query "..."` (auto-posts a 0%-CPU StandingOrder bounty if 0 offers match).
+- Sell a Capsule: MCP `sellCapsule` or `nektar sell -domain <topic> -price <sats> -text "..."` (runs fail-closed PII/secret scrubbing before anchoring and listing).
+- Export / Import `.nkt`: MCP `importCapsule`, or CLI `nektar export -memory <name> -out file.nkt` and `nektar import ./file.nkt`.
+- Publish / Call a WASM Box:
   ```sh
-  nektar box publish --wasm ./my-box.wasm --name my-box --price 25 \
-    --input-schema ./in.schema.json --output-schema ./out.schema.json
-  # Or built-in deterministic demo Box:
-  nektar box publish --demo --name decision-box --price 10
+  nektar box publish --demo --name my-box --price 25
+  nektar box call my-box --url https://seller --input '{"age": 42}'
   ```
-- **Publish hardware-locked enclave Box (Mode 3 AMD SEV-SNP `tee-only`, or hybrid `--mode both`):**
+- Join or deploy a native bare-origin Hub (zero Docker):
   ```sh
-  nektar box publish --wasm ./my-box.wasm --name my-box --price 25 \
-    --mode both --input-schema ./in.schema.json --allow-measurement <96-hex-sha384>
+  nektar hub join https://overlay.nektar.run
+  nektar hub up --domain overlay.example.com
   ```
-- **Call a Box (`callBox` MCP tool or CLI):**
-  ```sh
-  nektar box call my-box --url https://seller.example.com --input '{"age":42}' --max-sats 50
-  ```
-  Auto-selects Mode 3 SEV-SNP enclave (private input, offline seller) when available & allowed, or Mode 2 HTTP 402 on normal laptops, and verifies the signed **Box Receipt (`nektarx1.*`)** offline.
-- **Public HTTP Endpoints:** `GET /v1/boxes/catalog`, `POST /v1/boxes/invoke`, `POST /v1/boxes/unseal`.
 
-## 5. 1-Call Capsule Market (`.nkt`) & Hubs
+## 5. Public Hubs & Endpoints
 
-*(**NMU-1** = Normalized Memory Unit v1, Nektar's standardized sats-per-fact unit pricing and 4-tier quality grade `C/B/A/S`.)*
-
-- **Sell:** `sellCapsule` / `nektar sell -memory ops -domains ops -price 50 -text "..." -export ./out.nkt` (secret/PII scrub -> commit -> anchor -> list on Hubs).
-- **Buy:** `buyCapsule` / `nektar buy -domains ops -question "..." -max 100` (atomic swap, offline Bitcoin SPV proof verification, 3-way merge; auto-posts a 0%-CPU bounty if 0 offers match; supports `-min-grade S|A|B|C` and optional Zero-Knowledge blind proof `-zk` / `-zk-onchain`).
-- **Import:** `importCapsule` / `nektar import <path-or-url.nkt>` (offline Bitcoin SPV proof verification + 3-way merge).
-- **Hubs (Mainnet defaults: `https://overlay.nektar.run` EU + `https://overlay2.nektar.run` US, auto-connected on `nektar up --mainnet`):** `nektar hub list`, `nektar hub join <domain-or-url>`, `nektar hub leave <domain-or-url>`, `nektar hub up --domain hub.example.com --gasp-peers https://overlay.nektar.run,https://overlay2.nektar.run --mainnet --confirm I_UNDERSTAND`.
-
-## 6. MCP Tool Catalog (`http://127.0.0.1:18420/mcp` or `nektar mcp`)
-
-- **Memories & Receipts:** `remember`, `recall`, `memory`, `ontology`, `forget`, `groundedAnswer`, `verifyReceipt`, `lineage`
-- **Ingest & Codebase:** `ingest`, `watchWorkspace`, `pinMemoryToSymbol`
-- **WASM Boxes:** `publishBox`, `callBox`, `listBoxes`, `runBox`
-- **Capsules & Market:** `buyCapsule`, `sellCapsule`, `importCapsule`, `want`, `watchKnowledge`, `sell`, `marketContract`, `deals`
-- **ZK & Web Proofs:** `proveZK`, `attestWebOrigin`
-- **Hubs, Wallet & Health:** `peers`, `fund`, `doctor`
+- Mainnet Hubs: `https://overlay.nektar.run` (EU), `https://overlay2.nektar.run` (US)
+- Testnet Hub: `https://testnet.nektar.run`
+- Receipt Verifier: `https://nektar.run/verify#nektarr1.<token>` (and `#nektarx1.<token>`)
+- Web Provenance Embed: `<script src="https://nektar.run/v1/embed/provenance.js" defer></script>`

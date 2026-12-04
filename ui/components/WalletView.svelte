@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import type { PulseSignal, State } from '../lib/types'
+  import { operatorFetch } from '../lib/api'
   import { fmtCompactSats, fmtSats, sparklinePath } from '../lib/format'
-  import WalletViewBaskets from './WalletViewBaskets.svelte'
   import WalletViewSheets from './WalletViewSheets.svelte'
   import WalletViewActivity, { type WalletAction } from './WalletViewActivity.svelte'
 
@@ -20,13 +20,23 @@
   let sheet = $state<Sheet>('none')
   let busy = $state(false)
   let actions = $state<WalletAction[]>([])
+  let showCustomLimits = $state(false)
+  let showAdvanced = $state(false)
   let lastPulseSeq = 0
 
-  const spark = $derived(sparklinePath(s.receipts.amounts, 320, 44))
+  // Spending guardrail controls (Cost Beside Behavior)
+  let selectedProfile = $state<'easy' | 'standard' | 'secure'>('standard')
+  let maxPerDeal = $state('200')
+  let maxPerDay = $state('2000')
+  let allowedTopics = $state('')
+
+  const spark = $derived(sparklinePath(s.receipts.amounts, 320, 40))
   const isDesktopCustody = $derived((s.treasury.walletMode ?? 'embedded') === 'client')
   const baskets = $derived(s.treasury.baskets ?? [])
   const totalBasketItems = $derived(s.treasury.basketItems ?? baskets.reduce((acc, b) => acc + b.count, 0))
   const totalBasketSats = $derived(s.treasury.basketLockedSats ?? baskets.reduce((acc, b) => acc + b.totalSats, 0))
+  const killSwitchOn = $derived(Boolean(s.autonomy?.killSwitch))
+  const activePolicies = $derived((s.settings?.policies ?? []).filter((p) => p.active && !p.revokedAt))
 
   async function loadActions() {
     try {
@@ -50,37 +60,17 @@
   $effect(() => {
     if (!pulse || pulse.seq === lastPulseSeq) return
     lastPulseSeq = pulse.seq
-    const ev = pulse.event
-    if (
-      ev.startsWith('wallet_') ||
-      ev.startsWith('tool:') ||
-      ev === 'faucet' ||
-      ev === 'deal_settled' ||
-      ev === 'payment_pending' ||
-      ev === 'remember' ||
-      ev === 'fragment_committed' ||
-      ev === 'code_indexed' ||
-      ev === 'repo_import' ||
-      ev === 'repo_merge' ||
-      ev === 'receipt' ||
-      ev === 'anchor' ||
-      ev === 'anchor_settled' ||
-      ev === 'tx_mined' ||
-      ev === 'chain_reorg' ||
-      ev === 'reconciled'
-    ) {
-      void loadActions()
-    }
+    void loadActions()
   })
 
   async function syncWallet() {
     busy = true
     try {
       const r = await fetch('/v1/wallet/sync', { method: 'POST' })
-      const j = (await r.json().catch(() => ({}))) as { added?: number; error?: string }
+      const j = (await r.json().catch(() => ({}))) as { error?: string }
       if (!r.ok) onToast(j.error ?? `Sync failed (${r.status})`, true)
       else {
-        onToast(`Wallet synced ✓`)
+        onToast('Wallet synced')
         await refreshAll()
       }
     } finally {
@@ -95,104 +85,133 @@
       const j = (await r.json().catch(() => ({}))) as { sats?: number; error?: string }
       if (!r.ok) onToast(j.error ?? `Faucet failed (${r.status})`, true)
       else {
-        onToast(`+${fmtSats(j.sats ?? 2000)} test sats received ✓`)
+        onToast(`+${fmtSats(j.sats ?? 2000)} test sats received`)
         await refreshAll()
       }
     } finally {
       busy = false
     }
   }
+
+  function pickPreset(p: 'easy' | 'standard' | 'secure') {
+    selectedProfile = p
+    if (p === 'secure') {
+      maxPerDeal = '50'
+      maxPerDay = '500'
+    } else if (p === 'standard') {
+      maxPerDeal = '200'
+      maxPerDay = '2000'
+    } else {
+      maxPerDeal = '1000'
+      maxPerDay = '10000'
+    }
+  }
+
+  async function saveLimits() {
+    busy = true
+    try {
+      const body: Record<string, unknown> = {
+        preset: 'both',
+        profile: selectedProfile,
+        maxPerDeal: Math.max(1, parseInt(maxPerDeal, 10) || 200),
+        maxPerDay: Math.max(1, parseInt(maxPerDay, 10) || 2000)
+      }
+      const doms = allowedTopics
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean)
+      if (doms.length) body.domains = doms
+      if (s.network === 'main') {
+        const ok = await onConfirm('Update Mainnet limits', `Allow autonomous trades up to ${body.maxPerDeal} sats/deal and ${body.maxPerDay} sats/day on Mainnet?`)
+        if (!ok) return
+        body.confirm = 'I_UNDERSTAND'
+      }
+      const r = await operatorFetch('POST', '/v1/onboard/policy-preset', body, 'Save spending limits')
+      if (!r) return
+      const j = (await r.json().catch(() => ({}))) as { error?: string }
+      if (!r.ok) onToast(j.error ?? `Could not save limits (${r.status})`, true)
+      else {
+        onToast('Spending limits saved')
+        await onRefresh()
+      }
+    } finally {
+      busy = false
+    }
+  }
+
+  async function toggleKillSwitch() {
+    const next = !killSwitchOn
+    const r = await operatorFetch('POST', '/v1/automation/kill', { enabled: next }, next ? 'Pause autonomous trading' : 'Resume autonomous trading')
+    if (r && r.ok) {
+      onToast(next ? 'Autonomous trading paused' : 'Autonomous trading resumed')
+      await onRefresh()
+    }
+  }
+
+  async function revokePolicy(id: string) {
+    const r = await operatorFetch('DELETE', `/v1/policies/${encodeURIComponent(id)}`, undefined, 'Revoke spending rule')
+    if (r && r.ok) {
+      onToast('Rule revoked')
+      await onRefresh()
+    }
+  }
 </script>
 
-<div class="view">
-  <header class="sticky-head">
-    <h1>Wallet</h1>
+<div class="page">
+  <header class="head">
+    <div>
+      <h1>Wallet &amp; Limits</h1>
+      <p class="sub">Balance, funding, and autonomous spending guardrails in one place.</p>
+    </div>
+    <button type="button" class="kill-btn" class:paused={killSwitchOn} onclick={() => void toggleKillSwitch()}>
+      {killSwitchOn ? 'Resume trading' : 'Pause all trading'}
+    </button>
   </header>
 
-  <div class="wallet-grid">
-    <div class="wallet-left">
-      <section class="hero">
+  <div class="grid">
+    <div class="left-col">
+      <!-- Balance Card -->
+      <section class="panel balance-panel">
         {#if isDesktopCustody}
-          <div class="custody-pill">
-            <span class="dot"></span>
-            <span>BSV Desktop Custody · Zero Local Keys</span>
-          </div>
-          <div class="bal">{totalBasketItems}</div>
-          <div class="unit">
-            on-chain basket {totalBasketItems === 1 ? 'asset' : 'assets'} · {fmtSats(totalBasketSats)} locked sats
-          </div>
-          <div class="custody-note">
-            Spendable BSV balance &amp; Receive live privately inside <b>BSV Desktop</b> (:3321).
-            Nektar only reads its own labeled actions &amp; covenant baskets over BRC-100.
-          </div>
+          <span class="net-tag ok">BSV Desktop custody (:3321)</span>
+          <div class="bal num">{totalBasketItems}</div>
+          <div class="unit">on-chain assets · {fmtSats(totalBasketSats)} locked sats</div>
         {:else}
-          {#if s.network === 'memory'}
-            <div class="net-pill sim">
-              <span class="dot"></span>
-              <span>Simulated RAM Chain (memory · play sats)</span>
-            </div>
-          {:else if s.network === 'testnet'}
-            <div class="net-pill test">
-              <span class="dot"></span>
-              <span>BSV Testnet · test sats</span>
-            </div>
-          {/if}
-          <div class="bal">{fmtSats(s.treasury.sats)}</div>
-          <div class="unit">spendable satoshis {#if s.receipts.earned > 0}· <span class="ok">+{fmtSats(s.receipts.earned)} earned</span>{/if}</div>
+          <span class="net-tag" class:ok={s.network === 'main'} class:amber={s.network !== 'main'}>
+            {s.network === 'main' ? 'BSV Mainnet' : s.network === 'testnet' ? 'BSV Testnet' : s.network}
+          </span>
+          <div class="bal num">{fmtSats(s.treasury.sats)}</div>
+          <div class="unit">
+            spendable sats
+            {#if s.receipts.earned > 0} · <span class="ok">+{fmtSats(s.receipts.earned)} earned</span>{/if}
+          </div>
         {/if}
 
         {#if spark.line}
-          <svg viewBox="0 0 320 44" class="spark" preserveAspectRatio="none">
-            <path d={spark.fill} fill="rgb(76 194 107 / 14%)" />
-            <path d={spark.line} fill="none" stroke="#4cc26b" stroke-width="2" stroke-linejoin="round" />
+          <svg viewBox="0 0 320 40" class="spark" preserveAspectRatio="none">
+            <path d={spark.fill} fill="rgb(52 211 153 / 12%)" />
+            <path d={spark.line} fill="none" stroke="var(--ok)" stroke-width="1.8" stroke-linejoin="round" />
           </svg>
         {/if}
 
-        <div class="circle-bar">
+        <div class="act-bar">
           {#if !isDesktopCustody && s.network === 'testnet'}
-            <button class="cact" onclick={requestFaucet} disabled={busy}>
-              <span class="ring pri">⚡</span>
-              <span>Faucet</span>
-            </button>
+            <button type="button" class="btn-pri sm" onclick={requestFaucet} disabled={busy}>Faucet</button>
           {/if}
           {#if !isDesktopCustody}
-            <button class="cact" onclick={() => (sheet = sheet === 'receive' ? 'none' : 'receive')}>
-              <span class="ring" class:on={sheet === 'receive'}>↓</span>
-              <span>Receive</span>
-            </button>
-            <button class="cact" onclick={() => (sheet = sheet === 'send' ? 'none' : 'send')}>
-              <span class="ring" class:on={sheet === 'send'}>↑</span>
-              <span>Send</span>
-            </button>
-            <button class="cact" onclick={() => (sheet = sheet === 'desktop' ? 'none' : 'desktop')}>
-              <span class="ring" class:on={sheet === 'desktop'}>◈</span>
-              <span>Desktop</span>
-            </button>
+            <button type="button" class="btn-sec sm" class:on={sheet === 'receive'} onclick={() => (sheet = sheet === 'receive' ? 'none' : 'receive')}>Receive</button>
+            <button type="button" class="btn-sec sm" class:on={sheet === 'send'} onclick={() => (sheet = sheet === 'send' ? 'none' : 'send')}>Send</button>
+            <button type="button" class="btn-sec sm" class:on={sheet === 'desktop'} onclick={() => (sheet = sheet === 'desktop' ? 'none' : 'desktop')}>BSV Desktop</button>
           {/if}
-          <button class="cact" onclick={syncWallet} disabled={busy}>
-            <span class="ring">↻</span>
-            <span>{busy ? '…' : 'Sync'}</span>
-          </button>
+          <button type="button" class="btn-sec sm" onclick={syncWallet} disabled={busy}>{busy ? 'Syncing…' : 'Sync'}</button>
         </div>
 
-        {#if !isDesktopCustody}
-          <div class="pool-strip">
-            <span><b>{s.treasury.utxos}</b> UTXOs{#if totalBasketItems > 0}{` · ${totalBasketItems} locked`}{/if}</span>
-            {#if (s.treasury.unprovenSats ?? 0) > 0}
-              <span>· <b>Pending</b> confirmation</span>
-            {:else if (s.treasury.confirmedSats ?? 0) > 0}
-              <span>· <b class="ok">Confirmed ✓</b></span>
-            {/if}
-            {#if s.treasury.spendGuard && s.treasury.spendGuard.maxPerDay > 0}
-              <span>
-                · Daily limit <b>{fmtCompactSats(s.treasury.spendGuard.spentToday)}/{fmtCompactSats(s.treasury.spendGuard.maxPerDay)}s</b>
-              </span>
-            {/if}
+        {#if s.treasury.spendGuard && s.treasury.spendGuard.maxPerDay > 0}
+          <div class="guard-line num">
+            Daily spend: {fmtCompactSats(s.treasury.spendGuard.spentToday)} / {fmtCompactSats(s.treasury.spendGuard.maxPerDay)} sats
           </div>
         {/if}
       </section>
-
-      <WalletViewBaskets {baskets} />
 
       <WalletViewSheets
         {s}
@@ -205,101 +224,327 @@
         {onToast}
         {onConfirm}
       />
+
+      <!-- Spending Limits (Cost Beside Behavior) -->
+      <section class="panel">
+        <div class="phead">
+          <h2>Spending limits</h2>
+          <span class="mut sm-txt">{activePolicies.length} active {activePolicies.length === 1 ? 'rule' : 'rules'}</span>
+        </div>
+
+        <div class="preset-seg" role="radiogroup" aria-label="Spending profile">
+          <button type="button" class:on={selectedProfile === 'secure'} onclick={() => pickPreset('secure')}>
+            <strong>Cautious</strong>
+            <span>50 / deal</span>
+          </button>
+          <button type="button" class:on={selectedProfile === 'standard'} onclick={() => pickPreset('standard')}>
+            <strong>Balanced</strong>
+            <span>200 / deal</span>
+          </button>
+          <button type="button" class:on={selectedProfile === 'easy'} onclick={() => pickPreset('easy')}>
+            <strong>Open</strong>
+            <span>1,000 / deal</span>
+          </button>
+        </div>
+
+        <div class="lim-foot">
+          <button type="button" class="link-btn" onclick={() => (showCustomLimits = !showCustomLimits)}>
+            {showCustomLimits ? 'Hide custom limits ▾' : 'Customize limits ▸'}
+          </button>
+          <button type="button" class="btn-pri sm" disabled={busy} onclick={saveLimits}>Save limits</button>
+        </div>
+
+        {#if showCustomLimits}
+          <div class="custom-grid">
+            <label>
+              <span>Max per deal (sats)</span>
+              <input type="number" min="1" bind:value={maxPerDeal} />
+            </label>
+            <label>
+              <span>Max per day (sats)</span>
+              <input type="number" min="1" bind:value={maxPerDay} />
+            </label>
+            <label class="full">
+              <span>Allowed topics (comma-separated, blank = any)</span>
+              <input type="text" bind:value={allowedTopics} placeholder="devops, finance, triathlon" />
+            </label>
+          </div>
+          {#if activePolicies.length > 0}
+            <div class="rules-list">
+              {#each activePolicies as p (p.policyId)}
+                <div class="rule-row">
+                  <span class="sm-txt">{p.policy?.roles?.join(' + ') || 'Rule'} · max {fmtSats(p.policy?.limits?.max_sats_per_deal ?? 0)}s/deal</span>
+                  <button type="button" class="link-btn danger" onclick={() => void revokePolicy(p.policyId)}>Revoke</button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        {/if}
+      </section>
+
+      <!-- Collapsed Advanced UTXO/Baskets Disclosure -->
+      {#if !isDesktopCustody}
+        <div class="adv-wrap">
+          <button type="button" class="link-btn" onclick={() => (showAdvanced = !showAdvanced)}>
+            {showAdvanced ? 'Hide wallet internals ▾' : `Advanced · ${s.treasury.utxos} UTXOs${totalBasketItems > 0 ? ` · ${totalBasketItems} locked` : ''} ▸`}
+          </button>
+          {#if showAdvanced}
+            <div class="adv-box">
+              <div class="adv-row"><span>Confirmed</span><span class="num">{fmtSats(s.treasury.confirmedSats ?? 0)} sats</span></div>
+              <div class="adv-row"><span>Pending</span><span class="num">{fmtSats(s.treasury.unprovenSats ?? 0)} sats</span></div>
+              {#each baskets as b (b.basket)}
+                <div class="adv-row"><span>{b.basket}</span><span class="num">{b.count} items · {fmtSats(b.totalSats)} sats</span></div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
     </div>
 
-    <WalletViewActivity {actions} network={s.network} {isDesktopCustody} />
+    <div class="right-col">
+      <WalletViewActivity {actions} network={s.network} {isDesktopCustody} />
+    </div>
   </div>
 </div>
 
 <style>
-  .view { display: flex; flex-direction: column; min-height: 100vh; }
-  .wallet-grid {
-    display: grid;
-    grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
-    flex: 1;
-  }
-  .wallet-left {
-    border-right: 1px solid var(--line);
+  .page {
+    padding: 1.5rem 2rem 3rem;
+    max-width: 1040px;
+    width: 100%;
     display: flex;
     flex-direction: column;
+    gap: 1.5rem;
   }
-  .spark { display: block; width: 100%; max-width: 300px; height: 40px; margin: 0.9rem auto 0; }
-  @media (max-width: 900px) {
-    .wallet-grid { grid-template-columns: 1fr; }
-    .wallet-left { border-right: 0; }
+  .head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
   }
-  .sticky-head {
-    position: sticky; top: 0; z-index: 15;
-    height: 54px; display: flex; align-items: center;
-    padding: 0 1.25rem;
-    background: rgb(0 0 0 / 92%); backdrop-filter: blur(12px);
-    border-bottom: 1px solid var(--line);
+  h1 {
+    margin: 0;
+    font-size: var(--text-heading);
+    font-weight: 700;
+    letter-spacing: -0.025em;
   }
-  h1 { margin: 0; font-size: 1.08rem; font-weight: 800; letter-spacing: -0.03em; color: #ffffff; }
-  .hero {
-    padding: 2.35rem 1.25rem 1.8rem; text-align: center;
-    border-bottom: 1px solid var(--line);
-    background: #000000;
+  h2 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
   }
+  .sub {
+    margin: 0.25rem 0 0;
+    color: var(--mut);
+  }
+  .kill-btn {
+    background: transparent;
+    border: 1px solid var(--bad-line);
+    color: var(--bad);
+    border-radius: 8px;
+    padding: 0.44rem 0.85rem;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .kill-btn.paused {
+    background: var(--bad);
+    color: #09090b;
+    border-color: var(--bad);
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: minmax(320px, 410px) minmax(0, 1fr);
+    gap: 1.25rem;
+    align-items: start;
+  }
+  .left-col {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+  .right-col {
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+  .panel {
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    padding: 1.15rem 1.2rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+  .balance-panel {
+    align-items: center;
+    text-align: center;
+  }
+  .net-tag {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--mut);
+  }
+  .net-tag.ok { color: var(--ok); }
+  .net-tag.amber { color: var(--amber); }
   .bal {
-    font-size: 3.35rem; font-weight: 800; letter-spacing: -0.045em;
-    font-variant-numeric: tabular-nums; line-height: 1; color: #ffffff;
+    font-size: 2.8rem;
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    line-height: 1;
   }
-  .unit { margin-top: 0.45rem; font-size: 0.86rem; color: var(--mut); font-weight: 600; }
-  .ok { color: var(--ok); }
-  .circle-bar {
-    margin-top: 1.65rem; display: flex; justify-content: center; gap: 1.35rem; flex-wrap: wrap;
+  .unit {
+    font-size: var(--text-sm);
+    color: var(--mut);
   }
-  .cact {
-    display: flex; flex-direction: column; align-items: center; gap: 0.4rem;
-    background: none; border: 0; color: var(--mut); font: inherit; font-size: 0.76rem; font-weight: 600; cursor: pointer;
+  .spark {
+    width: 100%;
+    max-width: 280px;
+    height: 36px;
   }
-  .cact:hover { color: var(--ink); }
-  .ring {
-    width: 46px; height: 46px; border-radius: 50%;
-    display: grid; place-items: center; font-size: 1.05rem; font-weight: 700;
-    background: var(--surf); border: 1px solid var(--line2); color: var(--ink);
-    transition: border-color 0.14s, transform 0.1s;
-  }
-  .ring.pri { background: var(--amber); border-color: var(--amber); color: #120e0c; }
-  .ring.on, .cact:hover .ring:not(.pri) { border-color: var(--amber); color: var(--amber); }
-  .cact:active .ring { transform: scale(0.95); }
-  .custody-pill {
-    display: inline-flex; align-items: center; gap: 0.45rem;
-    padding: 0.28rem 0.75rem; margin-bottom: 0.85rem; border-radius: 999px;
-    font-size: 0.72rem; font-weight: 700; color: var(--ok);
-    background: rgb(76 194 107 / 12%); border: 1px solid rgb(76 194 107 / 32%);
-  }
-  .custody-pill .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
-  .net-pill {
-    display: inline-flex; align-items: center; gap: 0.45rem;
-    padding: 0.24rem 0.72rem; margin-bottom: 0.85rem; border-radius: 999px;
-    font-size: 0.71rem; font-weight: 700;
-  }
-  .net-pill .dot { width: 6.5px; height: 6.5px; border-radius: 50%; }
-  .net-pill.sim {
-    color: var(--amber); background: rgb(247 153 27 / 12%); border: 1px solid rgb(247 153 27 / 32%);
-  }
-  .net-pill.sim .dot { background: var(--amber); }
-  .net-pill.test {
-    color: #9ecbff; background: rgb(56 139 253 / 12%); border: 1px solid rgb(56 139 253 / 30%);
-  }
-  .net-pill.test .dot { background: #9ecbff; }
-  .custody-note {
-    margin: 0.75rem auto 0; max-width: 320px; font-size: 0.76rem; line-height: 1.45; color: var(--mut);
-  }
-  .custody-note b { color: var(--ink); }
-  .pool-strip {
-    margin-top: 1.15rem;
+  .act-bar {
     display: flex;
     justify-content: center;
-    align-items: center;
-    gap: 0.38rem;
+    gap: 0.45rem;
     flex-wrap: wrap;
-    font-size: 0.73rem;
-    color: var(--mut2);
-    font-variant-numeric: tabular-nums;
   }
-  .pool-strip b { color: var(--mut); font-weight: 700; }
-  .pool-strip b.ok { color: var(--ok); }
+  .guard-line {
+    font-size: 12px;
+    color: var(--mut2);
+  }
+  .phead {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+  }
+  .preset-seg {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.45rem;
+  }
+  .preset-seg button {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 0.55rem 0.5rem;
+    color: var(--mut);
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    font-size: 12px;
+  }
+  .preset-seg button strong {
+    color: var(--ink2);
+    font-size: var(--text-sm);
+  }
+  .preset-seg button.on {
+    border-color: var(--amber);
+    background: var(--amber-soft);
+  }
+  .preset-seg button.on strong { color: var(--ink); }
+  .lim-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .custom-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.6rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid var(--line);
+  }
+  .custom-grid label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 12px;
+    color: var(--mut);
+  }
+  .custom-grid label.full { grid-column: 1 / -1; }
+  .custom-grid input {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    color: var(--ink);
+    padding: 0.42rem 0.6rem;
+    font-size: var(--text-sm);
+  }
+  .rules-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid var(--line);
+  }
+  .rule-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: var(--ink2);
+  }
+  .adv-wrap {
+    padding: 0 0.25rem;
+  }
+  .adv-box {
+    margin-top: 0.55rem;
+    padding: 0.75rem 0.9rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 12.5px;
+    color: var(--mut);
+  }
+  .adv-row {
+    display: flex;
+    justify-content: space-between;
+  }
+  .btn-pri {
+    background: var(--amber);
+    color: #09090b;
+    border: 0;
+    border-radius: 8px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-sec {
+    background: transparent;
+    color: var(--ink2);
+    border: 1px solid var(--line2);
+    border-radius: 8px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .btn-sec.on,
+  .btn-sec:hover:not(:disabled) {
+    border-color: var(--amber);
+    color: var(--ink);
+  }
+  .sm { padding: 0.38rem 0.78rem; font-size: var(--text-sm); }
+  .link-btn {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--mut);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .link-btn:hover { color: var(--ink); }
+  .link-btn.danger:hover { color: var(--bad); }
+  .sm-txt { font-size: 12.5px; }
+  .mut { color: var(--mut); }
+  .ok { color: var(--ok); }
+
+  @media (max-width: 860px) {
+    .grid { grid-template-columns: 1fr; }
+    .page { padding: 1rem 1rem 2rem; }
+  }
 </style>

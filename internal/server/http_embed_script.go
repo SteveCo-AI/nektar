@@ -53,29 +53,37 @@ const nektarProvenanceEmbedJS = `(function(){
   host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483640;';
   var shadow = host.attachShadow({ mode: 'open' });
   shadow.innerHTML = '<style>'
-    + ':host{--bg:#131110;--card:#1b1815;--border:#352f29;--ink:#f4efe6;--mut:#a3998f;--amber:#f7991b;--green:#4cc26b;--red:#ef5f5f;--cyan:#56b6e6}'
-    + '@media (prefers-color-scheme:light){:host{--bg:#fbf9f6;--card:#ffffff;--border:#e2dbd2;--ink:#1b1714;--mut:#6b6259;--amber:#c97306;--green:#1c8a3e;--red:#c93636;--cyan:#0c7bb3}}'
-    + '.tip{position:fixed;display:none;max-width:340px;background:var(--card);color:var(--ink);border:1px solid var(--amber);border-radius:10px;padding:10px 12px;font:12.5px/1.5 system-ui,-apple-system,Segoe UI,sans-serif;box-shadow:0 12px 30px rgba(0,0,0,.35);pointer-events:none}'
+    + ':host{--bg:#0e0d0c;--card:#161412;--border:rgba(255,255,255,.09);--ink:#f5f0e8;--ink2:#d6cfc5;--mut:#8b8379;--amber:#f59e0b;--green:#4cc26b;--red:#ef5f5f;--cyan:#56b6e6}'
+    + '@media (prefers-color-scheme:light){:host{--bg:#fbf9f6;--card:#ffffff;--border:rgba(0,0,0,.09);--ink:#1b1714;--ink2:#3e3731;--mut:#6b6259;--amber:#c97306;--green:#1c8a3e;--red:#c93636;--cyan:#0c7bb3}}'
+    + '.tip{position:fixed;display:none;max-width:340px;background:var(--card);color:var(--ink);border:1px solid rgba(245,158,11,.45);border-radius:10px;padding:10px 13px;font:13px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;box-shadow:0 12px 30px rgba(0,0,0,.38);pointer-events:none}'
     + '.mono{font-family:ui-monospace,Consolas,monospace;font-size:11.5px}'
     + '.mut{color:var(--mut)}'
-    + '.backdrop{position:fixed;inset:0;background:rgba(0,0,0,.42);display:none;pointer-events:auto}'
-    + '.drawer{position:fixed;top:0;right:0;bottom:0;width:min(460px,94vw);background:var(--bg);color:var(--ink);border-left:1px solid var(--border);display:none;flex-direction:column;pointer-events:auto;font:13.5px/1.6 system-ui,-apple-system,Segoe UI,sans-serif;box-shadow:-12px 0 36px rgba(0,0,0,.4)}'
+    + '.backdrop{position:fixed;inset:0;background:rgba(0,0,0,.46);display:none;pointer-events:auto}'
+    + '.drawer{position:fixed;top:0;right:0;bottom:0;width:min(460px,94vw);background:var(--bg);color:var(--ink);border-left:1px solid var(--border);display:none;flex-direction:column;pointer-events:auto;font:14px/1.65 system-ui,-apple-system,Segoe UI,sans-serif;box-shadow:-14px 0 40px rgba(0,0,0,.45)}'
     + '.drawer.open,.backdrop.open{display:flex}'
-    + '.hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 16px;border-bottom:1px solid var(--border);background:var(--card)}'
-    + '.pill{padding:2px 9px;border-radius:999px;font:700 11px ui-monospace,Consolas,monospace;text-transform:uppercase;border:1px solid currentColor}'
-    + '.pill.green{color:var(--green)}.pill.amber{color:var(--amber)}.pill.red{color:var(--red)}'
-    + '.body{padding:16px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:14px}'
-    + '.box{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px 14px}'
+    + '.hdr{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:16px 20px;border-bottom:1px solid var(--border)}'
+    + '.status{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:500}'
+    + '.sdot{width:7px;height:7px;border-radius:50%;background:currentColor}'
+    + '.status.green{color:var(--green)}.status.amber{color:var(--amber)}.status.red{color:var(--red)}'
+    + '.author{display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border-radius:999px;font-size:11.5px;font-weight:500;color:var(--cyan);background:rgba(86,182,230,.11);border:1px solid rgba(86,182,230,.28);margin-left:6px}'
+    + '.tag{display:inline-flex;padding:1px 7px;border-radius:999px;font-size:11px;color:var(--amber);background:rgba(245,158,11,.12);margin-left:6px}'
+    + '.body{padding:20px;overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:20px}'
+    + '.sec-lbl{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--mut)}'
     + '.v-word{border-bottom:1.5px dotted var(--amber);padding-bottom:1px;cursor:pointer;border-radius:2px}'
-    + '.v-word:hover{border-bottom-style:solid;background:rgba(247,153,27,.16)}'
-    + '.xray .ai-glue{opacity:.26}'
-    + '.src{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-top:8px}'
-    + '.src.hl{border-color:var(--amber);box-shadow:0 0 0 2px rgba(247,153,27,.22)}'
-    + 'mark{background:rgba(247,153,27,.22);color:inherit;padding:1px 3px;border-radius:3px}'
-    + '.btn{background:var(--card);color:var(--ink);border:1px solid var(--border);border-radius:7px;padding:5px 10px;font:600 12px system-ui,sans-serif;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:5px}'
-    + '.btn:hover{border-color:var(--amber)}'
-    + '.btn-pri{background:var(--amber);color:#14100d;border-color:var(--amber)}'
+    + '.v-word:hover{border-bottom-style:solid;background:rgba(245,158,11,.16)}'
+    + '.xray .ai-glue{opacity:.22}'
+    + '.src-list{border-top:1px solid var(--border)}'
+    + '.src{padding:13px 4px 13px 10px;border-bottom:1px solid var(--border);border-left:2px solid transparent;transition:border-color .15s,background .15s}'
+    + '.src.hl{border-left-color:var(--amber);background:rgba(245,158,11,.05)}'
+    + 'mark{background:rgba(245,158,11,.18);color:inherit;padding:1px 3px;border-radius:3px}'
+    + '.btn{background:transparent;color:var(--mut);border:1px solid var(--border);border-radius:7px;padding:5px 11px;font:500 12px system-ui,sans-serif;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:5px}'
+    + '.btn:hover{border-color:var(--amber);color:var(--ink)}'
+    + '.btn-pri{background:var(--amber);color:#14100d;border-color:var(--amber);font-weight:600}'
+    + '.btn-pri:hover{color:#14100d;opacity:.92}'
+    + '.link{color:var(--mut);font-size:12px;text-decoration:none}'
+    + '.link:hover{color:var(--amber)}'
     + '.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}'
+    + 'details{padding-top:12px;border-top:1px solid var(--border)}'
     + 'details summary{cursor:pointer;color:var(--mut);font-size:12px}'
     + '</style>'
     + '<div class="tip" id="tip"></div>'
@@ -134,6 +142,7 @@ const nektarProvenanceEmbedJS = `(function(){
         return;
       }
       var v = (ver.verdict === 'green' || ver.verdict === 'amber') ? ver.verdict : 'red';
+      var vLbl = v === 'green' ? 'Verified on BSV' : (v === 'amber' ? 'Verified locally' : 'Unverified');
       var ans = (ver.receipt && ver.receipt.answer) || '';
       var sources = ver.sources || [];
       var fullURL = origin + '/v1/verify/' + encodeURIComponent(token) + (citeIdx ? '#cite-' + citeIdx : '');
@@ -141,24 +150,25 @@ const nektarProvenanceEmbedJS = `(function(){
       var srcHTML = sources.map(function(s){
         var isHL = citeIdx && String(s.index) === String(citeIdx);
         var histURL = origin + '/v1/lineage/' + encodeURIComponent(s.shard) + '/' + s.seq;
+        var aTag = s.author ? '<span class="author">' + (s.authorVerified ? '✓ ' : '') + esc(s.author) + '</span>' : '';
+        var supTag = s.supersededBy ? '<span class="tag">updated</span>' : '';
         return '<div class="src' + (isHL ? ' hl' : '') + '" id="d-cite-' + s.index + '">'
-          + '<div class="row"><strong>' + esc(s.label || (s.shard + '#' + s.seq)) + ' <span class="mono mut">' + esc(s.shard) + '#' + s.seq + '</span></strong>'
-          + '<a class="btn" href="' + esc(histURL) + '" target="_blank" rel="noopener">History' + (s.historyCount ? ' (' + s.historyCount + ')' : '') + ' ↗</a></div>'
-          + '<div style="margin-top:6px;font-size:12.5px">' + hlMatch(s.snippet, s.matchedText) + '</div>'
-          + (s.commitHash ? '<div class="mono mut" style="margin-top:4px">commit ' + esc(s.commitHash) + (s.supersededBy ? ' · superseded → #' + s.supersededBy : '') + '</div>' : '')
+          + '<div class="row"><div><strong>' + esc(s.label || s.shard) + '</strong>' + aTag + supTag + '</div>'
+          + '<a class="link" href="' + esc(histURL) + '" target="_blank" rel="noopener">History' + (s.historyCount > 1 ? ' (' + s.historyCount + ')' : '') + ' ↗</a></div>'
+          + '<div style="margin-top:5px;color:var(--ink2)">' + hlMatch(s.snippet, s.matchedText) + '</div>'
           + '</div>';
-      }).join('') || '<div class="mut">Private or ZK-redacted receipt.</div>';
+      }).join('') || '<div class="mut" style="padding:10px 0">Private or ZK-redacted receipt.</div>';
 
       dr.innerHTML = '<div class="hdr">'
-        + '<div class="row"><strong style="font-size:14px">Nektar Provenance</strong><span class="pill ' + v + '">' + esc(v) + '</span></div>'
+        + '<div class="row" style="gap:10px"><strong style="font-size:14px">Nektar Provenance</strong><span class="status ' + v + '"><span class="sdot"></span>' + esc(vLbl) + '</span></div>'
         + '<button class="btn" id="xbtn">✕</button></div>'
         + '<div class="body">'
-        + '<div class="box" id="d-ans"><div class="row" style="margin-bottom:6px"><span class="mut" style="font-size:11.5px">Dotted = strict verified memory</span>'
-        + '<label style="font-size:11.5px;cursor:pointer"><input type="checkbox" id="d-xray"> Dim AI phrasing</label></div>'
-        + '<div>' + renderSpansHTML(ans, ver.verifiedSpans) + '</div></div>'
-        + '<div class="box"><div class="row"><strong style="font-size:12.5px">Verified Notes (' + sources.length + ')</strong><span class="mut" style="font-size:11.5px">' + (ver.citationsChecked||0) + ' checked · ' + (ver.citationsMined||0) + ' mined</span></div>' + srcHTML + '</div>'
+        + '<div id="d-ans"><div class="row" style="margin-bottom:8px"><span class="sec-lbl">Answer</span>'
+        + '<label style="font-size:12px;cursor:pointer;color:var(--mut)"><input type="checkbox" id="d-xray"> Dim AI phrasing</label></div>'
+        + '<div style="font-size:15px;line-height:1.7">' + renderSpansHTML(ans, ver.verifiedSpans) + '</div></div>'
+        + '<div><div class="row" style="margin-bottom:8px"><span class="sec-lbl">Sources (' + sources.length + ')</span></div><div class="src-list">' + srcHTML + '</div></div>'
         + '<div class="row"><a class="btn btn-pri" href="' + esc(fullURL) + '" target="_blank" rel="noopener">Open Full Inspector · History &amp; Edit ↗</a></div>'
-        + '<details class="box"><summary>Cryptographic proof (arXiv:2506.13246)</summary>'
+        + '<details><summary>Technical &amp; cryptographic proof (arXiv:2506.13246)</summary>'
         + '<div class="mono mut" style="margin-top:8px;word-break:break-all">Receipt: ' + esc(ver.receiptToken) + '<br>Status: ' + esc(ver.reason) + '</div>'
         + '<div class="mut" style="margin-top:6px;font-size:11.5px">' + esc(ver.truthNote || '') + '</div></details>'
         + '</div>';
@@ -201,9 +211,10 @@ const nektarProvenanceEmbedJS = `(function(){
         var srcs = ver.sources || [];
         var src = srcs.find(function(s){ return String(s.index) === String(citeIdx); }) || srcs[0];
         if (!src) return;
-        tip.innerHTML = '<div class="mono" style="color:var(--amber);margin-bottom:3px">"' + esc(a.textContent) + '" ← ' + esc(src.shard) + '#' + src.seq + '</div>'
-          + '<div>' + esc((src.snippet || '[private note]').slice(0, 180)) + '</div>'
-          + '<div class="mut" style="margin-top:4px;font-size:11px">Click to inspect · Shift+Click for new tab</div>';
+        var aTag = src.author ? ' <span style="color:var(--cyan)">· ' + (src.authorVerified ? '✓ ' : '') + esc(src.author) + '</span>' : '';
+        tip.innerHTML = '<div style="font-weight:600;margin-bottom:4px">' + esc(src.label || src.shard) + aTag + '</div>'
+          + '<div style="color:var(--ink2)">' + esc((src.snippet || '[private note]').slice(0, 180)) + '</div>'
+          + '<div class="mut" style="margin-top:5px;font-size:11px">Click to inspect source</div>';
         tip.style.display = 'block';
         tip.style.left = Math.min(window.innerWidth - 360, e.clientX + 12) + 'px';
         tip.style.top = Math.min(window.innerHeight - 120, e.clientY + 16) + 'px';

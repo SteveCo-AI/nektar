@@ -262,3 +262,69 @@ func TestProxyReasoningContentAndAnthropicNoForge(t *testing.T) {
 		t.Fatalf("expected clean linked answer on Anthropic proxy, got: %+v", anthOut.Content)
 	}
 }
+
+func TestVerifyHTMLAuthorAttributionAndCleanSurface(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer port.Close()
+	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{
+		VerifyBaseURL: "http://127.0.0.1:18420/v1/verify",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f1, err := mem.Remember(ctx, memory.RememberInput{
+		Shard:      "sport",
+		Path:       "notes/berlin-taper.md",
+		Text:       "Cut weekly mileage 40% two weeks before Berlin Marathon; replace downhills with flat strides.",
+		Source:     "coach:elena@runlab.bsv",
+		AutoAnchor: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ga, err := mem.GroundedAnswer(ctx, memory.GroundedAnswerInput{
+		Claims: []reasoning.Claim{{
+			Text:  "Cut weekly mileage 40% two weeks before Berlin Marathon; replace downhills with flat strides.",
+			Cites: []reasoning.FragmentRef{{Shard: "sport", Seq: f1.Seq}},
+		}},
+	})
+	if err != nil || ga.Ungrounded {
+		t.Fatalf("GroundedAnswer failed: err=%v res=%+v", err, ga)
+	}
+	if len(ga.Sources) != 1 || ga.Sources[0].Author != "elena@runlab.bsv" || !ga.Sources[0].AuthorVerified {
+		t.Fatalf("expected verified author elena@runlab.bsv on CitedSource, got %+v", ga.Sources)
+	}
+
+	app, err := NewApp(mem, nil, Config{OperatorToken: "op-tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(app.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/verify/"+ga.ReceiptToken, nil)
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Authorization", "Bearer op-tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	s := string(body)
+	if !strings.Contains(s, `class="author-pill"`) || !strings.Contains(s, "✓ elena@runlab.bsv") {
+		t.Fatalf("expected calm verified author pill in verify HTML")
+	}
+	if strings.Contains(s, "0-conf / local") || strings.Contains(s, "Current HEAD") {
+		t.Fatalf("unexpected technical clutter found on calm verify surface")
+	}
+}

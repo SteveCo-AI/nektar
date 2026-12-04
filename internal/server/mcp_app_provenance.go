@@ -218,19 +218,21 @@ const mcpAppProvenanceJS = `(function(){
     var srcByIdx = {};
     sources.forEach(function(s){ srcByIdx[s.index] = s; });
 
+    var verdictLabel = verdict === 'green' ? 'Verified on BSV' : (verdict === 'amber' ? 'Verified locally' : 'Unverified');
     var srcHTML = sources.map(function(s){
+      var aTag = s.author ? '<span class="author-pill">' + (s.authorVerified ? '✓ ' : '') + esc(s.author) + '</span>' : '';
       return '<div class="src" id="cite-' + s.index + '">'
-        + '<div class="src-top"><div><strong>' + esc(s.label || (s.shard + '#' + s.seq)) + '</strong> <span class="mono mut">' + esc(s.shard) + '#' + s.seq + '</span></div>'
-        + '<div style="display:flex;gap:.7rem;align-items:center">'
-        + (s.commitHash ? '<span class="mono mut">' + esc(s.commitHash) + '</span>' : '')
-        + '<button class="btn-link js-hist" data-idx="' + s.index + '" data-shard="' + esc(s.shard) + '" data-seq="' + s.seq + '">History' + (s.historyCount ? ' (' + s.historyCount + ')' : '') + '</button>'
-        + (s.snippet ? '<button class="btn-link muted js-edit" data-idx="' + s.index + '">Edit</button>' : '')
+        + '<div class="src-top"><div><span class="src-title">' + esc(s.label || s.shard) + '</span>' + aTag + '</div>'
+        + '<div class="src-actions">'
+        + '<button class="btn-link js-hist" data-idx="' + s.index + '" data-shard="' + esc(s.shard) + '" data-seq="' + s.seq + '">History' + (s.historyCount > 1 ? ' (' + s.historyCount + ')' : '') + '</button>'
+        + (s.snippet ? '<button class="btn-link js-edit" data-idx="' + s.index + '">Edit</button>' : '')
         + '</div></div>'
-        + '<div style="font-size:.86rem">' + hlMatch(s.snippet, s.matchedText) + '</div>'
-        + (s.snippet ? '<div class="edit-box" id="edit-' + s.index + '"><textarea id="ta-' + s.index + '" rows="2">' + esc(s.snippet) + '</textarea>'
-          + '<div class="row"><span class="mut" style="font-size:.75rem">Commits a new superseding Git revision</span>'
+        + '<div class="src-body">' + hlMatch(s.snippet, s.matchedText) + '</div>'
+        + (s.snippet ? '<div class="edit-box" id="edit-' + s.index + '"><textarea id="ta-' + s.index + '" rows="2" spellcheck="false">' + esc(s.snippet) + '</textarea>'
+          + '<div class="row"><span class="mut" style="font-size:.75rem">Preserves previous versions</span>'
           + '<div style="display:flex;gap:.4rem"><button class="btn-sec js-edit" data-idx="' + s.index + '">Cancel</button>'
-          + '<button class="btn-pri js-save" data-idx="' + s.index + '" data-shard="' + esc(s.shard) + '" data-seq="' + s.seq + '">Save</button></div></div><div class="toast" id="toast-' + s.index + '"></div></div>' : '')
+          + '<button class="btn-pri js-save" data-idx="' + s.index + '" data-shard="' + esc(s.shard) + '" data-seq="' + s.seq + '">Save</button></div></div></div>' : '')
+        + '<div class="toast" id="toast-' + s.index + '"></div>'
         + '<div class="hist-box" id="hist-' + s.index + '" style="display:none"></div></div>';
     }).join('') || '<div class="mut" style="font-size:.82rem">Private or ungrounded result.</div>';
 
@@ -238,13 +240,13 @@ const mcpAppProvenanceJS = `(function(){
       return '<tr><td class="mono">' + esc(s.shard) + '#' + s.seq + '</td><td class="mono">L' + (s.level||0) + '</td><td class="mono">' + esc((s.hdp||'').slice(0,14)) + '…</td><td class="mono">' + esc((s.leaf||'').slice(0,14)) + '…</td></tr>';
     }).join('');
 
-    root.innerHTML = '<div class="top" style="margin-bottom:.75rem"><h1 class="title">Nektar Provenance</h1>'
-      + '<div><span class="pill ' + verdict + '">' + esc(verdict) + '</span>' + (data.zkVerified ? ' <span class="pill zk">ZK Verified</span>' : '') + '</div></div>'
-      + (ans ? '<div class="card" id="ans-card"><div class="sec-hdr"><span>Dotted = strict verified memory</span>'
-        + '<label style="cursor:pointer;color:var(--ink)"><input type="checkbox" id="xray"> Dim AI phrasing</label></div>'
+    root.innerHTML = '<div class="top" style="margin-bottom:1rem"><h1 class="title">Nektar Provenance</h1>'
+      + '<div style="display:flex;align-items:center;gap:.5rem"><span class="status ' + verdict + '"><span class="sdot"></span>' + esc(verdictLabel) + '</span>' + (data.zkVerified ? ' <span class="pill zk">ZK Verified</span>' : '') + '</div></div>'
+      + (ans ? '<div class="section" id="ans-card"><div class="sec-hdr"><span>Answer</span>'
+        + '<label class="xray-toggle"><input type="checkbox" id="xray"> Dim AI phrasing</label></div>'
         + '<p class="answer">' + renderSpansHTML(ans, spans) + '</p></div>' : '')
-      + '<div class="card"><div class="sec-hdr"><span>Verified Memory Notes (' + sources.length + ')</span></div>' + srcHTML + '</div>'
-      + '<div class="card"><details id="proof-det"><summary>Cryptographic proof &amp; blockchain anchor (arXiv:2506.13246)</summary>'
+      + '<div class="section"><div class="sec-hdr"><span>Sources (' + sources.length + ')</span></div><div class="sources-list">' + srcHTML + '</div></div>'
+      + '<div class="proof-wrap"><details id="proof-det"><summary>Technical &amp; cryptographic proof (arXiv:2506.13246)</summary>'
       + '<dl class="kv" style="margin-top:.55rem">'
       + (tok ? '<dt>Receipt</dt><dd><code>' + esc(tok) + '</code></dd>' : '')
       + (rcp.issuerPub ? '<dt>Issuer</dt><dd><code>' + esc(rcp.issuerPub.slice(0,18)) + '…</code></dd>' : '')

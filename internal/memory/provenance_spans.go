@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 )
 
@@ -30,6 +31,9 @@ type CitedSource struct {
 	Path           string `json:"path,omitempty"`
 	Snippet        string `json:"snippet,omitempty"`
 	MatchedText    string `json:"matchedText,omitempty"`
+	Author         string `json:"author,omitempty"`
+	AuthorPub      string `json:"authorPub,omitempty"`
+	AuthorVerified bool   `json:"authorVerified,omitempty"`
 	HDP            string `json:"hdp,omitempty"`
 	Leaf           string `json:"leaf,omitempty"`
 	CommitHash     string `json:"commitHash,omitempty"`
@@ -547,6 +551,27 @@ func (s *Service) buildCitedSources(
 			cs.Level = f.Level
 			cs.Class = f.Class
 			cs.AnchorTxID = f.AnchorTxID
+			if len(f.Provenance) > 0 {
+				if prov, pErr := core.ParseProvenance(f.Provenance); pErr == nil {
+					localIDPub := ""
+					if s.port != nil {
+						localIDPub = strings.ToLower(strings.TrimSpace(s.port.IdentityPubHex()))
+					}
+					localCommitPub := strings.ToLower(strings.TrimSpace(s.commitAuthorPubHex(ctx)))
+					signerPub := strings.ToLower(strings.TrimSpace(prov.SignerPub))
+					srcHandle := extractAuthorHandle(prov.Source)
+					isSelfSigner := signerPub != "" && (signerPub == localIDPub || signerPub == localCommitPub)
+					isExternalSigner := signerPub != "" && !isSelfSigner && (localIDPub != "" || localCommitPub != "")
+					if srcHandle != "" || isExternalSigner {
+						cs.Author = srcHandle
+						if cs.Author == "" && len(signerPub) >= 12 {
+							cs.Author = signerPub[:12] + "…"
+						}
+						cs.AuthorPub = prov.SignerPub
+						cs.AuthorVerified = len(prov.Signature) > 0 && signerPub != ""
+					}
+				}
+			}
 			if settledByRef != nil {
 				cs.Settled = settledByRef[ref]
 			}
@@ -565,6 +590,27 @@ func (s *Service) buildCitedSources(
 		out = append(out, cs)
 	}
 	return out
+}
+
+func extractAuthorHandle(source string) string {
+	s := strings.TrimSpace(source)
+	if s == "" {
+		return ""
+	}
+	for _, pref := range []string{"capsule:", "market:", "coach:", "author:", "handle:"} {
+		if strings.HasPrefix(strings.ToLower(s), pref) {
+			s = strings.TrimSpace(s[len(pref):])
+			break
+		}
+	}
+	if at := strings.IndexByte(s, '@'); at > 0 && at < len(s)-1 {
+		// Return clean LightBSV handle token (e.g. "elena@runlab.bsv")
+		if f := strings.Fields(s); len(f) > 0 && strings.Contains(f[0], "@") {
+			return strings.Trim(f[0], "()<>.,;\"'")
+		}
+		return s
+	}
+	return ""
 }
 
 func stripConsensusTimeAtoms(txt string) string {

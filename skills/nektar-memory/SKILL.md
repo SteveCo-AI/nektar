@@ -18,12 +18,9 @@ Shared lock-free across Claude Code, Hermes Agent, Codex CLI, OpenAI SDKs, Antig
    (`query`, optional `memory`, `branch`, or `atCommit` such as `"anchor/0"` for time-travel). Omit `memory` to search all readable memories including `welcome`.
 2. **Ground every claim & highlight strict verified words:** Route factual answers through `groundedAnswer` using citations (`cites: [{shard, seq}]`), verbatim `quotes`, or Google Mangle Datalog entailment. Unsupported claims are stripped automatically.
    - Prefer `linkedAnswer` returned by `groundedAnswer` — it keeps the prose clean (no `[1]` bracket clutter) while turning **only the exact words deterministically verified in committed memory** into clickable links (`[exact words](verifyUrl#cite-N)`) so users immediately distinguish verified memory from AI phrasing and can click straight into the source note's visual revision history & 1-click edit view.
-3. **Preserve the receipt footer verbatim:**
+3. **Include the clickable receipt footer (NOT inside a fenced code block):**
 
-   ```
-   receipt: nektarr1.<token>
-   verify: <verifyUrl>
-   ```
+   `receipt: nektarr1.<token>` · [Verify receipt & history ↗](<verifyUrl>)
 
    Never fabricate a receipt token. If nothing grounded, state honestly that the answer is ungrounded.
 4. **Save durable notes:** Call `remember {memory, text, path?, commitMessage?, public?}` (private CLKA-encrypted by default unless `public: true`). Call `forget {shard, seq}` to shred local plaintext while preserving Merkle lineage.

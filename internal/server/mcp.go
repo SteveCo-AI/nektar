@@ -65,7 +65,7 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 	}
 
 	addMCPToolWithMeta(srv, "groundedAnswer",
-		"Verify claims against cited memory fragments (quote + Google Mangle Datalog), strip hallucinations, commit a receipt (supports privateMode: true for redacted BN254 PLONK ZK receipts), and return the nektarr1.* verification footer.",
+		"Verify claims against cited memory fragments (quote + Google Mangle Datalog), strip hallucinations, and commit a nektarr1.* receipt. Pass `claims: [{text, cites: [{shard, seq}], quotes: [{quote, shard, seq}]}]` (note: match negation polarity between claim text and quote). Return `linkedAnswer` (clickable strict-verified words) plus a clickable Markdown link `[Verify receipt](verifyUrl)` outside code blocks.",
 		provenanceAppMeta,
 		func(ctx context.Context, in memory.GroundedAnswerInput) (any, error) { return tb.ExecGroundedAnswer(ctx, in) })
 
@@ -82,11 +82,11 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		func(ctx context.Context, in ProveZKInput) (any, error) { return tb.ExecProveZK(ctx, in) })
 
 	addMCPTool(srv, "buyCapsule",
-		"1-call Capsule purchase across active Hubs: verifies and imports into your local Memory, or automatically posts a 0%-CPU satoshi bounty if 0 offers match immediately.",
+		"1-call Capsule purchase across active Hubs: pass `{question, domains: [\"...\"], maxSats, targetShard?}` to discover, atomically settle over BRC-29 + BRC-369, SPV-verify, and import into your local Memory (auto-posts a 0%-CPU satoshi bounty if 0 offers match immediately).",
 		func(ctx context.Context, in BuyCapsuleInput) (any, error) { return tb.ExecBuyCapsule(ctx, in) })
 
 	addMCPTool(srv, "sellCapsule",
-		"1-call Capsule publish & sell: scrubs PII/secrets fail-closed, commits & anchors to a Memory, auto-arms seller policy, broadcasts offer to active Hubs, and optionally exports a portable .nkt Capsule.",
+		"1-call Capsule publish & sell: pass `{text, repo, path?, domains: [\"...\"], priceSats, description?, exportPath?}` to scrub PII/secrets fail-closed, commit & anchor to a Memory, auto-arm seller policy, broadcast a signed OfferAd to active Hubs, and optionally export a portable .nkt Capsule.",
 		func(ctx context.Context, in SellCapsuleInput) (any, error) { return tb.ExecSellCapsule(ctx, in) })
 
 	addMCPTool(srv, "importCapsule",

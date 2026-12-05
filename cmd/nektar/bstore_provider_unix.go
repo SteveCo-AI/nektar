@@ -181,7 +181,7 @@ func runBstoreProvider(ctx context.Context, cfgPath string) error {
 	}()
 	select {
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 		return nil

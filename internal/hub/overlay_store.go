@@ -83,10 +83,10 @@ func (s *OverlayStore) CheckpointTo(ctx context.Context, destDir string, include
 	if s == nil || s.Store == nil {
 		return nil
 	}
-	if err := s.Store.Index.Flush(); err != nil {
+	if err := s.Index.Flush(); err != nil {
 		return err
 	}
-	if err := s.Store.Index.Checkpoint(ctx, filepath.Join(destDir, "index")); err != nil {
+	if err := s.Index.Checkpoint(ctx, filepath.Join(destDir, "index")); err != nil {
 		return err
 	}
 	if includeBlobs {
@@ -110,7 +110,7 @@ func (s *OverlayStore) StatsJSON(ctx context.Context, includeFiles bool) (any, e
 	if s == nil || s.Store == nil {
 		return map[string]any{}, nil
 	}
-	return s.Store.Stats(ctx, includeFiles)
+	return s.Stats(ctx, includeFiles)
 }
 
 // TombstoneTx removes all indexed topic outpoints for txid and unlinks `<txid>.beef` from disk
@@ -125,7 +125,7 @@ func (s *OverlayStore) TombstoneTx(ctx context.Context, txid chainhash.Hash, top
 			_ = s.DeleteOutput(ctx, op, topic)
 		}
 	}
-	_ = s.Store.Index.SetTxBlob(ctx, txid, false, 0)
+	_ = s.Index.SetTxBlob(ctx, txid, false, 0)
 	if s.Blobs != nil {
 		_ = s.Blobs.Delete(ctx, txid)
 	}

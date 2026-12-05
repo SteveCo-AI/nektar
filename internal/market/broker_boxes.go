@@ -831,7 +831,7 @@ func (b *Broker) handleBboxBoxCallItem(ctx context.Context, hubURL, normOffice s
 	msg := reader.Open(ctx, w, bstack.Originator, it, b.bboxChainTracker(), time.Now())
 	if msg.Err != nil || msg.Plain == nil {
 		log.Printf("market: bbox box_call open tx=%s: %v", it.Txid, msg.Err)
-		return nil
+		return nil //nolint:nilerr // undecryptable/corrupt peer box_call envelope is dropped cleanly
 	}
 	callSpec, err := bstack.ParseBboxBoxCallExtension(msg.Plain)
 	if err != nil {
@@ -1101,7 +1101,7 @@ func (b *Broker) handleBboxBoxResultItem(ctx context.Context, it *reader.Item) e
 	msg := reader.Open(ctx, b.mem.Chain().WalletInterface(), bstack.Originator, it, b.bboxChainTracker(), time.Now())
 	if msg.Err != nil || msg.Plain == nil {
 		log.Printf("market: bbox box_result open tx=%s: %v", it.Txid, msg.Err)
-		return nil
+		return nil //nolint:nilerr // undecryptable/corrupt peer box_result envelope is dropped cleanly
 	}
 	resSpec, err := bstack.ParseBboxBoxResultExtension(msg.Plain)
 	if err != nil {

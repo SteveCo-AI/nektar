@@ -541,10 +541,6 @@ func (b *BSVBroadcaster) interpretSingleTxResponse(ctx context.Context, ep *broa
 		return false, &orphanMempoolError{msg: fmt.Sprintf("%s [%s]: %s", ep.ApiUrl, parsed.TxStatus, detail)}, nil
 	}
 	if isRefusedArcadeStatus(parsed.TxStatus) {
-		lowDet := strings.ToLower(detail)
-		if strings.Contains(lowDet, "orphan") || strings.Contains(lowDet, "missing inputs") {
-			// Allow ancestor rebroadcast if missing parent, else definitive refusal if no parents help.
-		}
 		return false, nil, fmt.Errorf("arcade refused (%s) tx %s [%s]: %s", ep.ApiUrl, txid, parsed.TxStatus, detail)
 	}
 	if statusCode >= 200 && statusCode < 300 {

@@ -325,7 +325,7 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 		}
 		got, iErr := pn.port.InternalizeBRC29(ctx, splitSend.BEEF, uint32(i), prefix, rs, buyer.port.IdentityPubHex(), "split", []string{"split"})
 		if iErr != nil || got != shares[i].Satoshis {
-			return 2, "", fmt.Errorf("payee %d internalize expected %d sats, got %d (err=%v)", i, shares[i].Satoshis, got, iErr)
+			return 2, "", fmt.Errorf("payee %d internalize expected %d sats, got %d (err=%w)", i, shares[i].Satoshis, got, iErr)
 		}
 	}
 
@@ -546,7 +546,7 @@ func runScenarioS5ProxyAndMCPApps(ctx context.Context, dir string, lr *latencyRe
 	csrfReq.Header.Set("Sec-Fetch-Site", "same-site")
 	cResp, err := hc.Do(csrfReq)
 	if err != nil || cResp.StatusCode != http.StatusForbidden {
-		return 3, "", fmt.Errorf("expected 403 on Sec-Fetch-Site: same-site, got %v %v", cResp, err)
+		return 3, "", fmt.Errorf("expected 403 on Sec-Fetch-Site: same-site, got %v %w", cResp, err)
 	}
 	cResp.Body.Close()
 
@@ -555,7 +555,7 @@ func runScenarioS5ProxyAndMCPApps(ctx context.Context, dir string, lr *latencyRe
 	noHdrReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	nhResp, err := hc.Do(noHdrReq)
 	if err != nil || nhResp.StatusCode != http.StatusForbidden {
-		return 4, "", fmt.Errorf("expected 403 on browser mutation missing X-Nektar-CSRF: 1, got %v %v", nhResp, err)
+		return 4, "", fmt.Errorf("expected 403 on browser mutation missing X-Nektar-CSRF: 1, got %v %w", nhResp, err)
 	}
 	nhResp.Body.Close()
 
@@ -607,7 +607,7 @@ func runScenarioS5ProxyAndMCPApps(ctx context.Context, dir string, lr *latencyRe
 	}
 	lin, err := app.Toolbox().ExecLineage(ctx, server.LineageToolInput{Shard: "sec", Seq: rem.Seq})
 	if err != nil || len(lin.Edges) == 0 {
-		return 8, "", fmt.Errorf("expected RefinementContradicts edge in lineage, got %+v err=%v", lin, err)
+		return 8, "", fmt.Errorf("expected RefinementContradicts edge in lineage, got %+v err=%w", lin, err)
 	}
 	return 9, fmt.Sprintf("SSE TTFT=%dms, hallucination stripped, CSRF blocked, 3 SEP-1865 ui:// apps & RefinementContradicts verified", ttft.Milliseconds()), nil
 }
@@ -667,7 +667,7 @@ func runScenarioS6ChaosAndRecovery(ctx context.Context, dir string, lr *latencyR
 	failoverDur := time.Since(f0)
 	lr.Record(failoverDur)
 	if err != nil || buyRes == nil || buyRes.Status != "settled" {
-		return 2, "", fmt.Errorf("multi-hub failover Want failed: %v %+v", err, buyRes)
+		return 2, "", fmt.Errorf("multi-hub failover Want failed: %w %+v", err, buyRes)
 	}
 
 	// Restart a fresh Hub 1 replica and run BRC-88 GASP catch-up from Hub 2!
@@ -761,7 +761,7 @@ func runCrashAfterBroadcastSimulation(
 	}, 4*time.Second)
 	if err != nil || len(offers) == 0 {
 		b1.Close()
-		return fmt.Errorf("discover seller offer for crash test: len=%d err=%v", len(offers), err)
+		return fmt.Errorf("discover seller offer for crash test: len=%d err=%w", len(offers), err)
 	}
 	chosen := offers[0]
 	chosen.SellerURL = sellerHTTPURL
@@ -829,7 +829,7 @@ func runCrashAfterBroadcastSimulation(
 	recovered := b2.eng.RetryPendingPurchaseDeliveries(ctx)
 	obAfter, err := b2.db.GetObligation(market.ObligationID(dealID, market.ObligationDeliverPurchase))
 	if err != nil || (obAfter.Status != "fulfilled" && recovered == 0) {
-		return fmt.Errorf("expected deliver_purchase obligation fulfilled on restart, got status=%q recovered=%d err=%v", obAfter.Status, recovered, err)
+		return fmt.Errorf("expected deliver_purchase obligation fulfilled on restart, got status=%q recovered=%d err=%w", obAfter.Status, recovered, err)
 	}
 	return nil
 }

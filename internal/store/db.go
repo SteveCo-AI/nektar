@@ -227,7 +227,7 @@ func (d *DB) WALSizeBytes() int64 {
 
 // CheckpointWAL runs a non-blocking PASSIVE WAL checkpoint and escalates to RESTART only
 // if nektar.sqlite-wal exceeds 64 MiB (preventing unbounded WAL growth on small VPS disks).
-func (d *DB) CheckpointWAL(ctx context.Context) (int64, error) {
+func (d *DB) CheckpointWAL(ctx context.Context) (int64, error) { //nolint:contextcheck // accepts nil ctx for best-effort WAL checkpoint
 	if d == nil || d.path == "" || d.path == ":memory:" || d.closed.Load() {
 		return 0, nil
 	}

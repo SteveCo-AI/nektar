@@ -91,7 +91,7 @@ func NewWorkflowClient(eng *Engine, _ ...any) *WorkflowClient {
 	}
 }
 
-func (c *WorkflowClient) start(ctx context.Context) {
+func (c *WorkflowClient) start(ctx context.Context) { //nolint:contextcheck // start accepts nil ctx for daemon default
 	if c == nil || c.eng == nil {
 		return
 	}

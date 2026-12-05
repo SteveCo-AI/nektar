@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
@@ -286,11 +285,6 @@ func buildJevMatcherFromEnv(network string) market.Matcher {
 	})
 }
 
-const (
-	maxCapsuleFileBytes = 128 << 20 // 128 MiB pre-stat bound on .nkt capsules & AuditBundles
-	maxWasmFileBytes    = 32 << 20  // 32 MiB pre-stat bound on .wasm Box binaries
-)
-
 // registerNetworkFlags attaches consistent --network and --mainnet flags to fs.
 func registerNetworkFlags(fs *flag.FlagSet, defaultNet string) func() string {
 	netFlag := fs.String("network", defaultNet, "Network override (testnet|main|regtest|memory)")
@@ -309,47 +303,6 @@ func registerNetworkFlags(fs *flag.FlagSet, defaultNet string) func() string {
 		}
 		return strings.TrimSpace(*netFlag)
 	}
-}
-
-func readBoundedFile(path string, maxBytes int64, kind string) ([]byte, error) {
-	st, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if st.IsDir() {
-		return nil, fmt.Errorf("%s %q is a directory", kind, path)
-	}
-	if st.Size() > maxBytes {
-		return nil, fmt.Errorf("%s %q size %d bytes exceeds maximum %d bytes (%d MiB)", kind, path, st.Size(), maxBytes, maxBytes>>20)
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(raw)) > maxBytes {
-		return nil, fmt.Errorf("%s %q exceeds maximum %d bytes (%d MiB)", kind, path, maxBytes, maxBytes>>20)
-	}
-	return raw, nil
-}
-
-func checkCapsulePathBounded(src string) error {
-	s := strings.TrimSpace(src)
-	if s == "" || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "chirp://") {
-		return nil
-	}
-	st, err := os.Stat(s)
-	if err != nil || st.IsDir() {
-		return nil
-	}
-	if st.Size() > maxCapsuleFileBytes {
-		return fmt.Errorf(".nkt capsule %q size %d bytes exceeds maximum %d bytes (%d MiB)", s, st.Size(), maxCapsuleFileBytes, maxCapsuleFileBytes>>20)
-	}
-	return nil
 }
 
 func defaultDataDir() string {

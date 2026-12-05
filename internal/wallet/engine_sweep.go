@@ -174,6 +174,7 @@ func (e *Engine) inspectSweepDustAndCovenants(ctx context.Context, minSats uint6
 			skipSats += sats
 		}
 	}
+	_ = rows.Err()
 	return skipCnt, skipSats, lockCnt, lockSats
 }
 
@@ -194,8 +195,10 @@ func (e *Engine) previewSweep(
 		maxIn:          sess.maxPerTx,
 		anchorFirst:    true,
 	}
-	e.utxoMu.Lock()
-	rows, err := e.readDB.QueryContext(ctx, `
+	eligible, err := func() ([]reservedUTXO, error) {
+		e.utxoMu.Lock()
+		defer e.utxoMu.Unlock()
+		rows, qErr := e.readDB.QueryContext(ctx, `
 		SELECT o.id, o.txid, o.vout, o.satoshis, o.locking_script, o.basket, o.key_kind,
 		       o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
 		       o.utxo_status, o.is_coinbase, o.block_height, o.unproven_depth
@@ -207,30 +210,34 @@ func (e *Engine) previewSweep(
 		  AND o.satoshis > 0
 		  AND (o.tx_row_id = 0 OR owner.status NOT IN (`+sqlNonSpendableParentStatuses+`))
 		ORDER BY o.satoshis ASC, o.id ASC`)
+		if qErr != nil {
+			return nil, qErr
+		}
+		defer func() { _ = rows.Close() }()
+		var list []reservedUTXO
+		for rows.Next() {
+			var u reservedUTXO
+			var isCB int
+			var blkH uint32
+			if sErr := rows.Scan(
+				&u.ID, &u.TxID, &u.Vout, &u.Satoshis, &u.LockingScript, &u.Basket, &u.KeyKind,
+				&u.DerivationPrefix, &u.DerivationSuffix, &u.SenderIdentityKey,
+				&u.UTXOStatus, &isCB, &blkH, &u.UnprovenDepth,
+			); sErr != nil {
+				return nil, sErr
+			}
+			if e.isEligibleBasketUTXO(u, isCB, blkH, tip, maxDepth, req) {
+				list = append(list, u)
+			}
+		}
+		if rErr := rows.Err(); rErr != nil {
+			return nil, rErr
+		}
+		return list, nil
+	}()
 	if err != nil {
-		e.utxoMu.Unlock()
 		return nil, err
 	}
-	var eligible []reservedUTXO
-	for rows.Next() {
-		var u reservedUTXO
-		var isCB int
-		var blkH uint32
-		if sErr := rows.Scan(
-			&u.ID, &u.TxID, &u.Vout, &u.Satoshis, &u.LockingScript, &u.Basket, &u.KeyKind,
-			&u.DerivationPrefix, &u.DerivationSuffix, &u.SenderIdentityKey,
-			&u.UTXOStatus, &isCB, &blkH, &u.UnprovenDepth,
-		); sErr != nil {
-			_ = rows.Close()
-			e.utxoMu.Unlock()
-			return nil, sErr
-		}
-		if e.isEligibleBasketUTXO(u, isCB, blkH, tip, maxDepth, req) {
-			eligible = append(eligible, u)
-		}
-	}
-	_ = rows.Close()
-	e.utxoMu.Unlock()
 
 	if len(eligible) == 0 {
 		return nil, ErrInsufficient

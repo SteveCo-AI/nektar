@@ -239,23 +239,6 @@ func (ov *LightBSVOverlay) Client() *http.Client { return ov.srv.Client() }
 // Objects returns the overlay's shared CHIRP object store (served at /chirp/v1/objects/{hash}).
 func (ov *LightBSVOverlay) Objects() bstack.ObjectStore { return ov.objects }
 
-func (ov *LightBSVOverlay) handleGetChirpObject(w http.ResponseWriter, r *http.Request) {
-	raw, err := hex.DecodeString(strings.TrimSpace(r.PathValue("hash")))
-	if err != nil || len(raw) != 32 {
-		http.Error(w, "invalid object hash", http.StatusBadRequest)
-		return
-	}
-	var h [32]byte
-	copy(h[:], raw)
-	b, err := ov.objects.GetObject(h)
-	if err != nil {
-		http.Error(w, "not found", http.StatusNotFound)
-		return
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	_, _ = w.Write(b)
-}
-
 // SetHandleResolver configures a BRC-169 /.well-known/metanet-handles/resolve handler.
 func (ov *LightBSVOverlay) SetHandleResolver(fn http.HandlerFunc) {
 	ov.mu.Lock()

@@ -317,9 +317,10 @@ func cmdSwitchNetwork(args []string) error {
 		})
 	}
 	badge := "TESTNET (Amber)"
-	if targetNet == "main" {
+	switch targetNet {
+	case "main":
 		badge = "MAINNET (Emerald)"
-	} else if targetNet == "regtest" {
+	case "regtest":
 		badge = "REGTEST"
 	}
 	fmt.Printf("✓ Active Nektar profile switched -> %s\n", badge)

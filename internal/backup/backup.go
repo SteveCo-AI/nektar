@@ -1239,7 +1239,7 @@ func extractTarStreamToDir(
 		if th.Typeflag == tar.TypeDir {
 			continue
 		}
-		if th.Typeflag != tar.TypeReg && th.Typeflag != tar.TypeRegA {
+		if th.Typeflag != tar.TypeReg {
 			return nil, nil, fmt.Errorf("backup: forbidden tar entry type 0x%02x for %q (symlinks/hardlinks/devices rejected)", th.Typeflag, th.Name)
 		}
 		fileCount++

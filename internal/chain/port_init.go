@@ -119,18 +119,13 @@ func (p *Port) initLiveNetwork(cfg Config) error {
 func redactSpecSecrets(msg string) error {
 	// Redact inline `://user:pass@` credentials and `?apikey=` / `?token=` query values from spec errors.
 	out := msg
-	for {
-		idx := strings.Index(out, "://")
-		if idx < 0 {
-			break
-		}
+	if idx := strings.Index(out, "://"); idx >= 0 {
 		rest := out[idx+3:]
 		at := strings.IndexByte(rest, '@')
 		slash := strings.IndexAny(rest, "/ ?\"'")
 		if at > 0 && (slash < 0 || at < slash) && strings.Contains(rest[:at], ":") {
 			out = out[:idx+3] + "***:***" + rest[at:]
 		}
-		break
 	}
 	return errors.New(out)
 }

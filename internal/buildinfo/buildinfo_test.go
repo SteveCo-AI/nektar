@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"testing"
 )
 
@@ -25,7 +26,7 @@ func TestVerifyChecksumsWithKey(t *testing.T) {
 	if err := VerifyChecksumsWithKey(pub, append([]byte("tampered"), payload...), sigHex); err == nil {
 		t.Fatal("expected tampered payload to fail signature verification")
 	}
-	if err := VerifyChecksumsWithKey(pub, payload, nil); err != ErrMissingReleaseSignature {
+	if err := VerifyChecksumsWithKey(pub, payload, nil); !errors.Is(err, ErrMissingReleaseSignature) {
 		t.Fatalf("expected ErrMissingReleaseSignature, got %v", err)
 	}
 }

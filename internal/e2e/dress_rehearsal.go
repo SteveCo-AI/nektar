@@ -374,7 +374,7 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 	checks := 0
 	// 1. Sentinel cross-check: opening testDir as "main" MUST fail closed with ErrCrossNetworkDataDir.
 	if sErr := core.VerifyOrInitDataDirSentinel(testDir, "main"); !errors.Is(sErr, core.ErrCrossNetworkDataDir) {
-		return checks, "", fmt.Errorf("expected ErrCrossNetworkDataDir on sentinel mismatch, got %v", sErr)
+		return checks, "", fmt.Errorf("expected ErrCrossNetworkDataDir on sentinel mismatch, got %w", sErr)
 	}
 	checks++
 
@@ -446,7 +446,7 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 	// Attack 2: Testnet nektarr1.* receipt -> Mainnet verifier (DB isolation + portable AuditBundle network guard)
 	rvMain, err := mainNode.mem.VerifyReceipt(ctx, ga.ReceiptToken)
 	if err != nil || rvMain == nil || rvMain.OK || rvMain.Verdict != "red" {
-		return checks, "", fmt.Errorf("attack 2a (nektarr1 DB isolation) expected red/!OK on Mainnet, got %+v err=%v", rvMain, err)
+		return checks, "", fmt.Errorf("attack 2a (nektarr1 DB isolation) expected red/!OK on Mainnet, got %+v err=%w", rvMain, err)
 	}
 	ab := memory.AuditBundle{
 		Version:      1,
@@ -458,39 +458,39 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 	ab.BundleHash = core.ToHex(core.DSHA256(core.Concat(core.TagAuditBundleV1, abCanon)))
 	avMain, err := memory.VerifyAuditBundle(ctx, &ab, memory.AuditVerifyOptions{ExpectedNetwork: "main", OfflineStructural: true})
 	if err != nil || avMain == nil || avMain.OK || !strings.Contains(avMain.Reason, core.ErrCrossNetworkArtifact.Error()) {
-		return checks, "", fmt.Errorf("attack 2b (nektarr1 cross-net AuditBundle) expected ErrCrossNetworkArtifact, got %+v err=%v", avMain, err)
+		return checks, "", fmt.Errorf("attack 2b (nektarr1 cross-net AuditBundle) expected ErrCrossNetworkArtifact, got %+v err=%w", avMain, err)
 	}
 	checks++
 
 	// Attack 3: Testnet nektarx1.* box receipt -> Mainnet verifier
 	if _, err = sandbox.VerifyExecutionReceiptForNetwork(boxOut.ReceiptToken, "main"); !errors.Is(err, core.ErrCrossNetworkArtifact) {
-		return checks, "", fmt.Errorf("attack 3 (nektarx1 cross-net) expected ErrCrossNetworkArtifact, got %v", err)
+		return checks, "", fmt.Errorf("attack 3 (nektarx1 cross-net) expected ErrCrossNetworkArtifact, got %w", err)
 	}
 	checks++
 
 	// Attack 4: Testnet WIF ('c...') -> Mainnet wallet parser
 	testIDRaw, _ := os.ReadFile(filepath.Join(testDir, "wallet", "identity.json"))
 	if _, err = nwallet.ValidateAndNormalizeIdentityJSON(testIDRaw, true, true); !errors.Is(err, core.ErrCrossNetworkWIF) {
-		return checks, "", fmt.Errorf("attack 4 (testnet WIF -> main) expected ErrCrossNetworkWIF, got %v", err)
+		return checks, "", fmt.Errorf("attack 4 (testnet WIF -> main) expected ErrCrossNetworkWIF, got %w", err)
 	}
 	checks++
 
 	// Attack 5: Testnet P2PKH address -> Mainnet address guard
 	testAddr, _ := testNode.port.FundAddress()
 	if err = core.ValidateAddressForNetwork(testAddr, true); !errors.Is(err, core.ErrCrossNetworkAddress) {
-		return checks, "", fmt.Errorf("attack 5 (testnet addr %s -> main) expected ErrCrossNetworkAddress, got %v", testAddr, err)
+		return checks, "", fmt.Errorf("attack 5 (testnet addr %s -> main) expected ErrCrossNetworkAddress, got %w", testAddr, err)
 	}
 	checks++
 
 	// Attack 6: Testnet .nkt Capsule -> Mainnet ImportCapsule
 	if _, err = mainNode.mem.ImportCapsule(ctx, capBytes, "", "iso-imported", "main", true); !errors.Is(err, core.ErrCrossNetworkArtifact) {
-		return checks, "", fmt.Errorf("attack 6 (testnet .nkt -> main) expected ErrCrossNetworkArtifact, got %v", err)
+		return checks, "", fmt.Errorf("attack 6 (testnet .nkt -> main) expected ErrCrossNetworkArtifact, got %w", err)
 	}
 	checks++
 
 	// Attack 7: Testnet .nktbak -> Mainnet Restore
 	if _, err = backup.RestoreArchiveFileWithPassphrase(ctx, bakPath, filepath.Join(dir, "main-restore"), "main", "dress-pass-123"); !errors.Is(err, core.ErrCrossNetworkBackup) {
-		return checks, "", fmt.Errorf("attack 7 (testnet .nktbak -> main) expected ErrCrossNetworkBackup, got %v", err)
+		return checks, "", fmt.Errorf("attack 7 (testnet .nktbak -> main) expected ErrCrossNetworkBackup, got %w", err)
 	}
 	checks++
 
@@ -510,11 +510,11 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 	defer testHub.Close()
 	mainLoopbackDisc := discovery.New(mainNode.mem, nil, testHub.Client())
 	if _, _, err = mainLoopbackDisc.JoinHost(ctx, testHub.URL); !errors.Is(err, core.ErrCrossNetworkHub) {
-		return checks, "", fmt.Errorf("attack 8a (testnet hub -> main JoinHost) expected ErrCrossNetworkHub, got %v", err)
+		return checks, "", fmt.Errorf("attack 8a (testnet hub -> main JoinHost) expected ErrCrossNetworkHub, got %w", err)
 	}
 	var outBuf bytes.Buffer
 	if err = server.RunStdioBridgeForNetwork(ctx, testNode.ts.URL, "ag-dress-tok", "main", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"), &outBuf); !errors.Is(err, core.ErrCrossNetworkArtifact) {
-		return checks, "", fmt.Errorf("attack 8b (mcp bridge cross-net) expected ErrCrossNetworkArtifact, got %v", err)
+		return checks, "", fmt.Errorf("attack 8b (mcp bridge cross-net) expected ErrCrossNetworkArtifact, got %w", err)
 	}
 	checks += 2
 

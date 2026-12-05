@@ -776,7 +776,7 @@ func runCrashAfterBroadcastSimulation(
 	}
 	dealID := "deal-crash-137"
 	chosenJSON, _ := json.Marshal(chosen)
-	_ = b1.db.SaveDeal(store.DealRecord{
+	if err := b1.db.SaveDeal(store.DealRecord{
 		DealID:             dealID,
 		Role:               "buyer",
 		Status:             "paid_awaiting_reveal",
@@ -789,7 +789,10 @@ func runCrashAfterBroadcastSimulation(
 		PaymentDerivPrefix: paySend.DerivationPrefix,
 		PaymentDerivSuffix: paySend.DerivationSuffix,
 		PaymentSenderKey:   paySend.SenderIdentityKey,
-	})
+	}); err != nil {
+		b1.Close()
+		return err
+	}
 	obPayload, _ := json.Marshal(market.PurchaseDeliveryObligationPayload{
 		DealID:      dealID,
 		Offer:       chosen,
@@ -800,7 +803,7 @@ func runCrashAfterBroadcastSimulation(
 		DerivSuffix: paySend.DerivationSuffix,
 		SenderKey:   paySend.SenderIdentityKey,
 	})
-	_ = b1.db.UpsertObligation(store.ObligationRecord{
+	if err := b1.db.UpsertObligation(store.ObligationRecord{
 		ID:           market.ObligationID(dealID, market.ObligationDeliverPurchase),
 		DealID:       dealID,
 		Role:         "buyer",
@@ -811,7 +814,10 @@ func runCrashAfterBroadcastSimulation(
 		DeadlineUnix: time.Now().Unix() + 7200,
 		Status:       "open",
 		PayloadJSON:  obPayload,
-	})
+	}); err != nil {
+		b1.Close()
+		return err
+	}
 	b1.Close() // Abruptly close Buyer BEFORE Seller ever receives /v1/market/purchase!
 
 	// 2. Restart Buyer on the SAME buyerDir -> RetryPendingPurchaseDeliveries replays /v1/market/purchase & settles!

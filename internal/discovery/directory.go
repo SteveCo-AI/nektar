@@ -331,6 +331,7 @@ func (s *Service) JoinHost(ctx context.Context, rawURL string) (hubURL string, d
 	}
 
 	readyOK := false
+	readyNetwork := ""
 	hs := &hostset.Client{
 		Source:  hostset.DNS{},
 		HTTP:    s.httpClient,
@@ -343,8 +344,19 @@ func (s *Service) JoinHost(ctx context.Context, rawURL string) (hubURL string, d
 		for _, rep := range reps {
 			if rep.Status == http.StatusOK {
 				readyOK = true
+				var rz struct {
+					Network string `json:"network"`
+				}
+				if len(rep.Body) > 0 && json.Unmarshal(rep.Body, &rz) == nil && strings.TrimSpace(rz.Network) != "" {
+					readyNetwork = strings.TrimSpace(rz.Network)
+				}
 				break
 			}
+		}
+	}
+	if localNet := core.NormalizeNetwork(s.network); localNet != "" && localNet != "memory" && readyNetwork != "" {
+		if core.NormalizeNetwork(readyNetwork) != "memory" && !core.NetworksCompatible(readyNetwork, localNet) {
+			return "", nil, fmt.Errorf("%w: hub %s reports network %q, local node is on %q", core.ErrCrossNetworkHub, probeURL, readyNetwork, localNet)
 		}
 	}
 	topicsOK := false
@@ -652,7 +664,7 @@ func checkManifestNektarCompatibility(base string, body []byte) error {
 		} `json:"metanet"`
 	}
 	if json.Unmarshal(body, &ext) != nil || ext.Metanet.Nektar == nil {
-		return nil
+		return nil //nolint:nilerr // non-nektar or older manifests omit metanet.nektar cleanly
 	}
 	nk := ext.Metanet.Nektar
 	if nk.MinSupportedVersion > buildinfo.APIProtocolVersion {

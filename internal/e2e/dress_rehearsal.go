@@ -494,11 +494,11 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 	}
 	checks++
 
-	// Attack 8: Mainnet JoinHost against Testnet Hub + MCP Bridge reboot mismatch
+	// Attack 8: Mainnet JoinHost against Testnet Hub (/readyz + /listTopicManagers) + MCP Bridge reboot mismatch
 	testHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/readyz":
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "network": "testnet"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		case "/listTopicManagers":
 			_ = json.NewEncoder(w).Encode(map[string]any{"tm_nektar_test_a": map[string]any{"name": "Nektar Testnet"}})
 		case "/manifest.json":
@@ -508,7 +508,8 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 		}
 	}))
 	defer testHub.Close()
-	if _, _, err = mainNode.disc.JoinHost(ctx, testHub.URL); !errors.Is(err, core.ErrCrossNetworkHub) {
+	mainLoopbackDisc := discovery.New(mainNode.mem, nil, testHub.Client())
+	if _, _, err = mainLoopbackDisc.JoinHost(ctx, testHub.URL); !errors.Is(err, core.ErrCrossNetworkHub) {
 		return checks, "", fmt.Errorf("attack 8a (testnet hub -> main JoinHost) expected ErrCrossNetworkHub, got %v", err)
 	}
 	var outBuf bytes.Buffer

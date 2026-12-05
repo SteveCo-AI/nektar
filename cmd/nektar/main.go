@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -144,6 +145,9 @@ func main() {
 		os.Exit(2)
 	}
 	if err := fn(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		fmt.Fprintf(os.Stderr, "nektar %s: %v\n", cmd, err)
 		os.Exit(1)
 	}

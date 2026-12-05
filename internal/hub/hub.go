@@ -1651,7 +1651,9 @@ func (n *Node) ReconcileMerkleRoot(ctx context.Context, height uint32, root *cha
 	if n.oeStore != nil && height > 0 {
 		if root != nil {
 			for _, t := range topics {
-				_ = n.oeStore.ReconcileMerkleRoot(ctx, t, height, root)
+				if rErr := n.oeStore.ReconcileMerkleRoot(ctx, t, height, root); rErr != nil {
+					log.Printf("hub: ReconcileMerkleRoot(%s, %d): %v", t, height, rErr)
+				}
 			}
 		} else if ht, ok := n.tracker.(canonicalHeaderTracker); ok && ht != nil {
 			tip, err := ht.CurrentHeight(ctx)
@@ -1661,7 +1663,9 @@ func (n *Node) ReconcileMerkleRoot(ctx context.Context, height uint32, root *cha
 					if hdr, hErr := ht.HeaderAt(ctx, h); hErr == nil && hdr != nil {
 						mr := hdr.MerkleRoot
 						for _, t := range topics {
-							_ = n.oeStore.ReconcileMerkleRoot(ctx, t, h, &mr)
+							if rErr := n.oeStore.ReconcileMerkleRoot(ctx, t, h, &mr); rErr != nil {
+								log.Printf("hub: ReconcileMerkleRoot(%s, %d): %v", t, h, rErr)
+							}
 						}
 					}
 				}

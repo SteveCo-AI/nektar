@@ -488,6 +488,10 @@ func (s *Service) ClaimHandleCtx(ctx context.Context, rawHandle string, opts Cla
 			resp, _, rErr = FetchWithBRC104And105Detailed(ctx, port, s.httpClient, approver, nil, "handle_register", http.MethodPost, regURL, map[string]string{
 				"Content-Type": "application/json",
 			}, payload)
+			if rErr != nil && resp != nil {
+				_ = resp.Body.Close()
+				resp = nil
+			}
 		}
 		if rErr != nil || resp == nil {
 			httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, regURL, bytes.NewReader(payload))
@@ -500,8 +504,8 @@ func (s *Service) ClaimHandleCtx(ctx context.Context, rawHandle string, opts Cla
 				return nil, fmt.Errorf("discovery: POST %s: %w", regURL, rErr)
 			}
 		}
+		defer resp.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("discovery: handle register HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}

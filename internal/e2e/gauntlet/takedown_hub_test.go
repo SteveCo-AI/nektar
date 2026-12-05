@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
-	"github.com/lightwebinc/bcommon/guard"
 	"github.com/stretchr/testify/require"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -106,13 +105,9 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 		Domains:   []string{"science"},
 	})
 	require.NoError(t, err)
-	nPub, err := sellerGood.broker.PublishBoxAds(ctx)
-	t.Logf("PublishBoxAds(good): n=%d err=%v hosts=%v", nPub, err, sellerGood.disc.ActiveHosts())
-	require.NoError(t, err)
-	allAns, allErr := hub1.hubNode.Lookup(ctx, &lookup.LookupQuestion{Service: bstack.LookupService, Query: []byte(`{}`)})
-	t.Logf("hub1 Lookup({}): err=%v outputs=%d", allErr, len(allAns.Outputs))
-	goodTxID := firstHubBoxTxID(t, ctx, hub1, "clean-science-box")
-	require.NotEmpty(t, goodTxID)
+	goodEvs := lookupHubBoxesByName(t, ctx, hub1, "clean-science-box")
+	require.NotEmpty(t, goodEvs)
+	goodCount := len(goodEvs)
 
 	_, err = sellerBad.app.Toolbox().ExecPublishSkill(ctx, server.PublishSkillToolInput{
 		Name:      "abusive-contraband-box",
@@ -122,31 +117,38 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 		Domains:   []string{"contraband"},
 	})
 	require.NoError(t, err)
-	_, err = sellerBad.broker.PublishBoxAds(ctx)
-	require.NoError(t, err)
-	badTxID := firstHubBoxTxID(t, ctx, hub1, "abusive-contraband-box")
-	require.NotEmpty(t, badTxID)
+	badEvs := lookupHubBoxesByName(t, ctx, hub1, "abusive-contraband-box")
+	require.NotEmpty(t, badEvs)
+	badTxIDs := make([]string, 0, len(badEvs))
+	seenBad := map[string]bool{}
+	for _, ev := range badEvs {
+		if !seenBad[ev.TxID] {
+			seenBad[ev.TxID] = true
+			badTxIDs = append(badTxIDs, ev.TxID)
+		}
+	}
 
 	// 1. Sync Hub 2 from Hub 1 via BRC-88 GASP -> both ads replicate cleanly to Hub 2!
 	syncRes1, err := hub2.hubNode.SyncFromPeer(ctx, hub1.hubTS.URL)
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, syncRes1.Admitted, 2)
-	require.Equal(t, 1, countHubBoxesByName(t, ctx, hub2, "clean-science-box"))
-	require.Equal(t, 1, countHubBoxesByName(t, ctx, hub2, "abusive-contraband-box"))
+	require.Equal(t, goodCount, countHubBoxesByName(t, ctx, hub2, "clean-science-box"))
+	require.Equal(t, len(badEvs), countHubBoxesByName(t, ctx, hub2, "abusive-contraband-box"))
 
 	// 2. Execute EU Takedown on Hub 1 (`Tombstone("txid:<badTxID>")` + `sha256:<badSHA>`) BEFORE Hub 2 tombstones!
-	_, err = hub1.hubNode.Tombstone(ctx, "txid:"+badTxID, "DSA Takedown #2026-99", false)
-	require.NoError(t, err)
+	for _, badTxID := range badTxIDs {
+		_, err = hub1.hubNode.Tombstone(ctx, "txid:"+badTxID, "DSA Takedown #2026-99", false)
+		require.NoError(t, err)
+		// Verify `.beef` file on Hub 1 disk was physically removed!
+		badBeefGlob, _ := filepath.Glob(filepath.Join(hub1.hubNode.DataDir(), "overlay", "blobs", "*", badTxID+".beef"))
+		require.Empty(t, badBeefGlob, "tombstoned .beef file must be deleted from Hub 1 disk")
+	}
 	_, err = dl1.AddRule("sha256:"+badSHA, "DSA Takedown #2026-99", false)
 	require.NoError(t, err)
 
-	// Verify `.beef` file on Hub 1 disk was physically removed!
-	badBeefGlob, _ := filepath.Glob(filepath.Join(hub1.hubNode.DataDir(), "overlay", "blobs", "*", badTxID+".beef"))
-	require.Empty(t, badBeefGlob, "tombstoned .beef file must be deleted from Hub 1 disk")
-
 	// Verify Hub 1 immediately hides `abusive-contraband-box` while preserving `clean-science-box`!
 	require.Equal(t, 0, countHubBoxesByName(t, ctx, hub1, "abusive-contraband-box"))
-	require.Equal(t, 1, countHubBoxesByName(t, ctx, hub1, "clean-science-box"))
+	require.Equal(t, goodCount, countHubBoxesByName(t, ctx, hub1, "clean-science-box"))
 
 	// Verify ChirpHost returns HTTP 451 + RFC 7725 Link header on blocked blob while serving good blob 200 OK!
 	badObjURL := bstack.ChirpObjectURL(chirpTS.URL, badRoot, badSum)
@@ -162,48 +164,42 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 	_ = goodResp.Body.Close()
 	require.Equal(t, http.StatusOK, goodResp.StatusCode)
 
-	// 3. Run 3 GASP sync rounds from Hub 2 (which STILL has `badTxID`!) back into Hub 1 ->
+	// 3. Run 3 GASP sync rounds from Hub 2 (which STILL has `badTxIDs`!) back into Hub 1 ->
 	//    Hub 1's blobless tombstone + DenyList MUST prevent GASP resurrection!
 	for round := range 3 {
 		res, sErr := hub1.hubNode.SyncFromPeer(ctx, hub2.hubTS.URL)
 		require.NoError(t, sErr, "GASP round %d", round+1)
 		require.Equal(t, 0, countHubBoxesByName(t, ctx, hub1, "abusive-contraband-box"),
 			"tombstoned txid must NEVER be resurrected by GASP from sibling Hub (round=%d, res=%+v)", round+1, res)
-		require.Equal(t, 1, countHubBoxesByName(t, ctx, hub1, "clean-science-box"))
+		require.Equal(t, goodCount, countHubBoxesByName(t, ctx, hub1, "clean-science-box"))
 	}
 
-	// 4. Tombstone on Hub 2 as well -> both replicas return 0 for `abusive-contraband-box` and 1 for `clean-science-box`!
-	_, err = hub2.hubNode.Tombstone(ctx, "txid:"+badTxID, "DSA Takedown #2026-99", false)
-	require.NoError(t, err)
+	// 4. Tombstone on Hub 2 as well -> both replicas return 0 for `abusive-contraband-box` and keep `clean-science-box`!
+	for _, badTxID := range badTxIDs {
+		_, err = hub2.hubNode.Tombstone(ctx, "txid:"+badTxID, "DSA Takedown #2026-99", false)
+		require.NoError(t, err)
+	}
 	require.Equal(t, 0, countHubBoxesByName(t, ctx, hub2, "abusive-contraband-box"))
-	require.Equal(t, 1, countHubBoxesByName(t, ctx, hub2, "clean-science-box"))
-}
-
-func firstHubBoxTxID(t *testing.T, ctx context.Context, h *gauntletNode, boxName string) string {
-	t.Helper()
-	qBytes, _ := json.Marshal(map[string]any{"kind": bstack.KindBox, "boxName": boxName})
-	ans, err := h.hubNode.Lookup(ctx, &lookup.LookupQuestion{
-		Service: bstack.LookupService,
-		Query:   qBytes,
-	})
-	require.NoError(t, err)
-	require.NotNil(t, ans)
-	require.NotEmpty(t, ans.Outputs)
-	_, _, txHash, pErr := guard.ParseBEEF(ans.Outputs[0].Beef, guard.DefaultBound)
-	require.NoError(t, pErr)
-	return txHash.String()
+	require.Equal(t, goodCount, countHubBoxesByName(t, ctx, hub2, "clean-science-box"))
 }
 
 func countHubBoxesByName(t *testing.T, ctx context.Context, h *gauntletNode, boxName string) int {
 	t.Helper()
+	return len(lookupHubBoxesByName(t, ctx, h, boxName))
+}
+
+func lookupHubBoxesByName(t *testing.T, ctx context.Context, h *gauntletNode, boxName string) []bstack.MarketEvent {
+	t.Helper()
 	qBytes, _ := json.Marshal(map[string]any{"kind": bstack.KindBox, "boxName": boxName})
 	ans, err := h.hubNode.Lookup(ctx, &lookup.LookupQuestion{
 		Service: bstack.LookupService,
-		Query:   qBytes,
+		Query:   json.RawMessage(qBytes),
 	})
 	require.NoError(t, err)
-	if ans == nil {
-		return 0
+	if ans == nil || ans.Result == nil {
+		return nil
 	}
-	return len(ans.Outputs)
+	evs, ok := ans.Result.([]bstack.MarketEvent)
+	require.True(t, ok, "expected []bstack.MarketEvent in LookupAnswer.Result, got %T", ans.Result)
+	return evs
 }

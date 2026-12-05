@@ -188,9 +188,9 @@ func (b *Broker) electedPlaneTopics() []string {
 	for _, d := range wantDoms {
 		addDomain(d)
 	}
-	// RFC-004: keep idle nodes off all 16 nibble lanes; subscribe to the 0-conf KindBboxRelay
-	// lane only once the node hosts a published Box, sells/buys actively, or awaits a NAT reply.
-	if b.hasPublishedBoxes() || b.hasPendingBboxActivity() || len(listingDoms) > 0 || len(standingDoms) > 0 || len(wantDoms) > 0 {
+	// RFC-004: keep idle & listing-only nodes strictly on their elected domain lanes; subscribe
+	// to the 0-conf KindBboxRelay lane only when hosting a published Box or awaiting a NAT deal.
+	if b.hasPublishedBoxes() || b.hasPendingBboxActivity() {
 		for _, t := range bstack.TopicsForBboxRelay(netName) {
 			add(t)
 		}

@@ -808,11 +808,10 @@ func lockOrNil(s *script.Script) *script.Script { return s }
 // SessionAuditWriter accumulates structured agent/L0-proxy/SpendGuard session events in RAM and seals them
 // into LightBSV RFC-6962 `bcommon/commit` Merkle batches (`blb\x01`) for tamper-evident session auditing.
 type SessionAuditWriter struct {
-	mu      sync.Mutex
-	stream  string
-	lines   [][]byte
-	batches uint64
-	lastC   [32]byte
+	mu     sync.Mutex
+	stream string
+	lines  [][]byte
+	lastC  [32]byte
 }
 
 // NewSessionAuditWriter creates a verifiable `blogs` session audit buffer for stream.

@@ -102,7 +102,7 @@ func ExtractMarketPayload(s *script.Script) (MarketPayload, bool, error) {
 		return MarketPayload{}, false, nil
 	}
 	if pushdrop.CheckCanonical(s) != nil {
-		return MarketPayload{}, false, nil
+		return MarketPayload{}, false, nil //nolint:nilerr // non-canonical PushDrop scripts are simply not market records
 	}
 	if fields, ok := pushdrop.Fields(*s); ok && len(fields) > 0 {
 		p, decErr := DecodePayload(fields[0])

@@ -318,19 +318,22 @@ func (s *OverlayStore) TryGC(ctx context.Context, dryRun, rowless bool) (any, bo
 	if err != nil {
 		return nil, false, err
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var txh string
 		if rows.Scan(&txh) == nil && txh != "" {
 			liveTxids[strings.ToLower(txh)] = true
 		}
 	}
-	_ = rows.Close()
+	if rErr := rows.Err(); rErr != nil {
+		return nil, false, rErr
+	}
 
 	deleted := 0
 	var reclaimedBytes int64
 	_ = filepath.WalkDir(s.blobsDir, func(p string, d fs.DirEntry, wErr error) error {
 		if wErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".beef") {
-			return nil
+			return nil //nolint:nilerr // best-effort GC skips unreadable or non-beef entries
 		}
 		txh := strings.ToLower(strings.TrimSuffix(d.Name(), ".beef"))
 		if liveTxids[txh] {
@@ -369,6 +372,7 @@ func (s *OverlayStore) StatsJSON(ctx context.Context, _ bool) (any, error) {
 					topics[tp] = map[string]uint64{"outputs": total, "unspent": unspent}
 				}
 			}
+			_ = rows.Err()
 		}
 	}
 	return map[string]any{"index": "sqlite", "topics": topics}, nil

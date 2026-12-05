@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/fabric"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
@@ -31,6 +32,7 @@ import (
 func TestCrossHubSixHubFederationE2E(t *testing.T) {
 	t.Setenv("NEKTAR_ALLOW_LOCAL_PEERS", "1")
 	ctx, cancel := context.WithCancel(context.Background())
+	shared := chain.NewSharedMemoryChain()
 
 	// 1. Spawn primary overlay replica + 5 sibling overlay replicas (hub1..hub5), all on bare origins!
 	spine := spawnAgent(t, ctx, agentOpts{
@@ -39,6 +41,7 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 		hubDBPath:     filepath.Join(t.TempDir(), "spine.sqlite"),
 		apiToken:      "spine-tok",
 		operatorToken: "spine-op",
+		sharedChain:   shared,
 	})
 	spineURL := spine.hubTS.URL
 
@@ -52,6 +55,7 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 			hubDBPath:     filepath.Join(t.TempDir(), name+".sqlite"),
 			apiToken:      name + "-tok",
 			operatorToken: name + "-op",
+			sharedChain:   shared,
 		})
 		leafURLs[i] = leaves[i].hubTS.URL
 	}
@@ -110,11 +114,11 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 	//    - agent3 on hub3: Policy Buyer ("travel" <= 150 sats)
 	//    - agent4 on hub4: Seller ("prosumer" @ 85 sats)
 	//    - agent5 on hub5: NAT-Only Buyer (ZERO inbound HTTP URL -> Hub /bbox relay)
-	agent1 := spawnAgent(t, ctx, agentOpts{name: "agent1-h1", hubURLs: []string{leafURLs[0]}})
-	agent2 := spawnAgent(t, ctx, agentOpts{name: "agent2-h2", hubURLs: []string{leafURLs[1]}})
-	agent3 := spawnAgent(t, ctx, agentOpts{name: "agent3-h3", hubURLs: []string{leafURLs[2]}})
-	agent4 := spawnAgent(t, ctx, agentOpts{name: "agent4-h4", hubURLs: []string{leafURLs[3]}})
-	agent5NAT := spawnAgent(t, ctx, agentOpts{name: "agent5-h5-nat", hubURLs: []string{leafURLs[4]}, natOnly: true})
+	agent1 := spawnAgent(t, ctx, agentOpts{name: "agent1-h1", hubURLs: []string{leafURLs[0]}, sharedChain: shared})
+	agent2 := spawnAgent(t, ctx, agentOpts{name: "agent2-h2", hubURLs: []string{leafURLs[1]}, sharedChain: shared})
+	agent3 := spawnAgent(t, ctx, agentOpts{name: "agent3-h3", hubURLs: []string{leafURLs[2]}, sharedChain: shared})
+	agent4 := spawnAgent(t, ctx, agentOpts{name: "agent4-h4", hubURLs: []string{leafURLs[3]}, sharedChain: shared})
+	agent5NAT := spawnAgent(t, ctx, agentOpts{name: "agent5-h5-nat", hubURLs: []string{leafURLs[4]}, natOnly: true, sharedChain: shared})
 
 	// Cancel federation goroutines BEFORE httptest servers tear down (t.Cleanup is LIFO).
 	t.Cleanup(func() {

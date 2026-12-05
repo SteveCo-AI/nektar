@@ -373,6 +373,10 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 		return 3, "", fmt.Errorf("parallel swarm failure: %w", e)
 	}
 
+	// Drain background broker goroutines (post-box attestations/postage warmup) before exact satoshi accounting.
+	buyer.broker.Stop()
+	seller.broker.Stop()
+
 	// Verify exact payee credits to the single satoshi!
 	wantSellerDelta := uint64(60) + uint64(swarmWidth)*40
 	if got := seller.port.BalanceSats() - sellerStart; got != wantSellerDelta {

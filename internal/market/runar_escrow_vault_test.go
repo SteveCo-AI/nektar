@@ -85,7 +85,9 @@ func TestVaultComposedDisclosureSaleEscrowBuyAndGhostExtractE2E(t *testing.T) {
 	defer sharedPort.Close()
 
 	buyerMem, _, buyerBroker := newTestNodeForEscrow(t, sharedPort)
+	defer buyerBroker.Stop()
 	sellerMem, sellerEng, sellerBroker := newTestNodeForEscrow(t, sharedPort)
+	defer sellerBroker.Stop()
 
 	// Seller commits a secret knowledge fragment and prepares a signed KeyedSaleOffer.
 	secretText := "Confidential BSV L1 covenant settlement invariant #42"

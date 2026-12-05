@@ -29,6 +29,8 @@ func InstallFastSecpVerify() {
 }
 
 type fastCryptoState struct {
+	mu             sync.RWMutex
+	zeroed         bool
 	rootPriv       *dsecp.PrivateKey
 	fundPriv       *dsecp.PrivateKey
 	anyonePub      *dsecp.PublicKey
@@ -86,6 +88,12 @@ func (fc *fastCryptoState) zero() {
 	if fc == nil {
 		return
 	}
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if fc.zeroed {
+		return
+	}
+	fc.zeroed = true
 	if fc.rootPriv != nil {
 		fc.rootPriv.Zero()
 	}
@@ -185,6 +193,11 @@ func (e *Engine) GetPublicKey(ctx context.Context, args sdkwallet.GetPublicKeyAr
 	if e.fastCrypto == nil {
 		return e.ProtoWallet.GetPublicKey(ctx, args, originator)
 	}
+	e.fastCrypto.mu.RLock()
+	defer e.fastCrypto.mu.RUnlock()
+	if e.fastCrypto.zeroed {
+		return nil, errors.New("wallet: engine closed")
+	}
 	if args.ProtocolID.Protocol == "" || args.KeyID == "" {
 		return nil, errors.New("protocolID and keyID are required if identityKey is false")
 	}
@@ -263,6 +276,11 @@ func (e *Engine) CreateSignature(ctx context.Context, args sdkwallet.CreateSigna
 	if e.fastCrypto == nil {
 		return e.ProtoWallet.CreateSignature(ctx, args, originator)
 	}
+	e.fastCrypto.mu.RLock()
+	defer e.fastCrypto.mu.RUnlock()
+	if e.fastCrypto.zeroed {
+		return nil, errors.New("wallet: engine closed")
+	}
 	var dataHash []byte
 	if len(args.HashToDirectlySign) > 0 {
 		dataHash = args.HashToDirectlySign
@@ -323,6 +341,11 @@ func (e *Engine) CreateSignature(ctx context.Context, args sdkwallet.CreateSigna
 }
 
 func (e *Engine) fastDeriveSymmetricKey(protocol sdkwallet.Protocol, keyID string, cp sdkwallet.Counterparty) (*ec.SymmetricKey, error) {
+	e.fastCrypto.mu.RLock()
+	defer e.fastCrypto.mu.RUnlock()
+	if e.fastCrypto.zeroed {
+		return nil, errors.New("wallet: engine closed")
+	}
 	if cp.Type == sdkwallet.CounterpartyUninitialized {
 		cp = sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf}
 	}

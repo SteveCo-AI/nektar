@@ -60,6 +60,14 @@ curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/
 
 Isolated under `~/.nektar/main` — auto-uses **BSV Desktop** on port `3321` when running, or fund a tiny hot float via `nektar wallet address --network main --qr` (100 sats is less than a penny). Open the embedded Dashboard anytime with `nektar open`.
 
+**Local Private-Safe Multilingual Semantic Recall (`bge-m3`):**
+- **Native (zero Docker):** Nektar auto-detects running local Ollama (`:11434`), LM Studio (`:1234`), or llama.cpp (`:8080`) with 60s hot-upgrade — or run `nektar embed setup` (or pass `--embed` / `-Embed` to the installer) to pull `bge-m3` into Ollama. Private memories stay local and are stored AES-256-GCM sealed (`VE\x01\x00`) inside SQLite.
+- **All-in-One Docker Compose Default Kit (Nektar + Ollama `bge-m3`):**
+  ```sh
+  docker compose up -d
+  ```
+  Boots Nektar + an internal-only Ollama container with `bge-m3` pre-pulled and wired over the private Compose bridge.
+
 ---
 
 ## Three 1-Liners

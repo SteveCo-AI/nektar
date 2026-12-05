@@ -151,11 +151,18 @@ type probeTarget struct {
 }
 
 func defaultLocalProbeTargets() []probeTarget {
-	return []probeTarget{
+	targets := []probeTarget{
 		{provider: "ollama", baseURL: DefaultOllamaURL},
 		{provider: "lmstudio", baseURL: DefaultLMStudioURL},
 		{provider: "llamacpp", baseURL: DefaultLlamaCppURL},
 	}
+	if os.Getenv("NEKTAR_CONTAINER") == "1" {
+		targets = append([]probeTarget{
+			{provider: "ollama", baseURL: "http://ollama:11434"},
+			{provider: "ollama", baseURL: "http://host.docker.internal:11434"},
+		}, targets...)
+	}
+	return targets
 }
 
 // DetectLocalEngines probes loopback Ollama (:11434), LM Studio (:1234), and llama.cpp (:8080)

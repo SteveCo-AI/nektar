@@ -186,3 +186,31 @@ func TestEmbedConfigAtomicRoundTrip(t *testing.T) {
 		t.Fatalf("config mismatch: got %+v want %+v", got, want)
 	}
 }
+
+func TestContainerComposeSidecarHostRecognizedAsLocalPrivateSafe(t *testing.T) {
+	// Outside container: single-label service host must NOT be treated as local (strict SSRF protection).
+	t.Setenv("NEKTAR_CONTAINER", "")
+	if isLocalEmbedHost("ollama") {
+		t.Fatal("expected ollama not to be treated as local outside container")
+	}
+	// Inside Docker Compose (NEKTAR_CONTAINER=1): co-located `ollama` and `host.docker.internal` are local private-safe!
+	t.Setenv("NEKTAR_CONTAINER", "1")
+	emb, err := NewOpenAICompatEmbedder(OpenAICompatConfig{
+		Provider: "ollama",
+		BaseURL:  "http://ollama:11434",
+		Model:    "bge-m3",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAICompatEmbedder(http://ollama:11434): %v", err)
+	}
+	if !emb.IsLocal() || !EmbedderAllowsPrivate(emb) {
+		t.Fatal("expected Docker Compose sidecar http://ollama:11434 to be local & private-safe")
+	}
+	if emb.Endpoint() != "http://ollama:11434/api/embed" {
+		t.Fatalf("unexpected ollama endpoint: %q", emb.Endpoint())
+	}
+	// External dotted domain MUST STILL remain non-local even inside container!
+	if isLocalEmbedHost("api.openai.com") {
+		t.Fatal("expected external domain api.openai.com never to be local")
+	}
+}

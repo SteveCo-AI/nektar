@@ -4,6 +4,7 @@
 #   irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1 | iex
 param(
   [switch]$Up,
+  [switch]$Embed,
   [switch]$Mainnet,
   [string]$Confirm = '',
   [string]$Wallet = '',
@@ -103,6 +104,11 @@ if ($Up) {
     $upArgs += '--install-service'
   }
   & $exe @upArgs
+  if ($Embed) {
+    & $exe embed setup
+  }
+} elseif ($Embed) {
+  & $exe embed setup
 } elseif ($Dock) {
   & $exe dock auto
 } else {
@@ -110,6 +116,7 @@ if ($Up) {
   Write-Output "  nektar init            # < 3s zero-daemon onboarding + auto-dock AI apps + offline receipt check"
   Write-Output "  nektar up              # start background Testnet daemon (:18430) + auto-dock AI apps"
   Write-Output "  nektar up --mainnet --confirm I_UNDERSTAND   # go live on BSV Mainnet (:18420, isolated ~/.nektar/main)"
+  Write-Output "  nektar embed setup     # enable local private-safe multilingual bge-m3 semantic recall (via Ollama)"
   Write-Output "  nektar hub up --domain hub.example.com --mainnet --confirm I_UNDERSTAND  # launch a zero-Docker LightBSV Hub"
   Write-Output "  nektar open            # open Dashboard (1-click recall, capsules, wallet & Hubs)"
   Write-Output "  nektar doctor          # check wallet, obligations, policies, Hubs & cohort health`n"

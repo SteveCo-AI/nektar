@@ -286,14 +286,14 @@ func NewOpenAICompatEmbedder(cfg OpenAICompatConfig) (*OpenAICompatEmbedder, err
 		return nil, fmt.Errorf("vector: invalid embedding URL %q", cfg.BaseURL)
 	}
 	host := strings.ToLower(u.Hostname())
-	isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+	isLocal := isLocalEmbedHost(host)
 	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
 	if provider == "" {
-		if isLoopback && u.Port() == "11434" {
+		if isLocal && u.Port() == "11434" {
 			provider = "ollama"
-		} else if isLoopback && u.Port() == "1234" {
+		} else if isLocal && u.Port() == "1234" {
 			provider = "lmstudio"
-		} else if isLoopback {
+		} else if isLocal {
 			provider = "local"
 		} else {
 			provider = "custom"
@@ -321,8 +321,8 @@ func NewOpenAICompatEmbedder(cfg OpenAICompatConfig) (*OpenAICompatEmbedder, err
 	if client == nil {
 		client = core.SafeHTTPClient(core.SafeHTTPOpts{
 			Timeout:      timeout,
-			AllowPrivate: isLoopback,
-			RequireHTTPS: !isLoopback,
+			AllowPrivate: isLocal,
+			RequireHTTPS: !isLocal,
 			MaxRedirects: -1,
 		})
 	}
@@ -331,11 +331,30 @@ func NewOpenAICompatEmbedder(cfg OpenAICompatConfig) (*OpenAICompatEmbedder, err
 		endpoint:           endpoint,
 		model:              model,
 		apiKey:             strings.TrimSpace(cfg.APIKey),
-		isLocal:            isLoopback,
+		isLocal:            isLocal,
 		allowRemotePrivate: cfg.AllowRemotePrivate,
 		dims:               cfg.Dims,
 		client:             client,
 	}, nil
+}
+
+// isLocalEmbedHost returns true for loopback hosts and, inside a container (NEKTAR_CONTAINER=1),
+// co-located Docker Compose service hosts (e.g. `ollama`, `host.docker.internal`) on the private bridge.
+func isLocalEmbedHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+		return true
+	}
+	if os.Getenv("NEKTAR_CONTAINER") == "1" {
+		if h == "host.docker.internal" {
+			return true
+		}
+		// Single-label internal Compose service hostname (e.g. "ollama", "lmstudio", "llamacpp").
+		if h != "" && !strings.Contains(h, ".") && !strings.Contains(h, ":") {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *OpenAICompatEmbedder) ModelID() string { return "http:" + e.model }

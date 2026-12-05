@@ -56,11 +56,14 @@ Before running commands, determine which role matches the user's goal so you nev
 
 ### 3.1 One-Line Install & Start (Testnet — 25 Seconds)
 ```sh
-# macOS / Linux
+# macOS / Linux (add --embed to also pull local private-safe bge-m3 via Ollama)
 curl -fsSL https://nektar.run/install.sh | sh -s -- --up
 
-# Windows (PowerShell)
+# Windows (PowerShell; add -Embed for local bge-m3 via Ollama)
 & ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Up
+
+# Optional all-in-one Docker Compose default kit (Nektar + internal-only Ollama bge-m3)
+docker compose up -d
 ```
 
 Headless / AI-agent friendly onboarding (starts detached daemon on `127.0.0.1:18420`, claims free Testnet sats, arms bounded starter buyer+seller policy, auto-docks installed AI apps, verifies a live `nektarr1.*` receipt, prints structured JSON):

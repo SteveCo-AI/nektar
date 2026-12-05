@@ -8,6 +8,7 @@ set -eu
 BIN_DIR="${NEKTAR_BIN_DIR:-$HOME/.local/bin}"
 DO_UP=0
 DO_DOCK=0
+DO_EMBED=0
 USE_MAINNET=0
 MAINNET_CONFIRM="${NEKTAR_MAINNET_CONFIRM:-}"
 WALLET_MODE="${NEKTAR_WALLET:-}"
@@ -17,6 +18,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --up|--start) DO_UP=1 ;;
     --dock) DO_DOCK=1 ;;
+    --embed) DO_EMBED=1 ;;
     --native) ;;
     --mainnet|--main) USE_MAINNET=1 ;;
     --wallet)
@@ -35,9 +37,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --install-service) INSTALL_SERVICE=1 ;;
     -h|--help)
-      printf 'Usage: install.sh [--up] [--mainnet --confirm I_UNDERSTAND] [--install-service] [--dock]\n'
+      printf 'Usage: install.sh [--up] [--embed] [--mainnet --confirm I_UNDERSTAND] [--install-service] [--dock]\n'
       printf '  default:           downloads the single zero-CGO static Go binary (~27 MB, zero Docker, zero sidecars)\n'
       printf '  --up:              start background daemon + auto-arm sandbox policy + auto-dock AI apps + live receipt check\n'
+      printf '  --embed:           also pull & activate local private-safe multilingual bge-m3 embeddings (via Ollama)\n'
       printf '  --mainnet:         boot on BSV Mainnet (isolated ~/.nektar/main; requires --confirm I_UNDERSTAND)\n'
       printf '  --install-service: also install login autostart service (launchd / systemd --user)\n'
       printf '  --dock:            auto-detect & wire AI apps without starting the daemon\n'
@@ -151,6 +154,11 @@ if [ "$DO_UP" = "1" ]; then
     set -- "$@" --install-service
   fi
   "$BIN_DIR/nektar" "$@"
+  if [ "$DO_EMBED" = "1" ]; then
+    "$BIN_DIR/nektar" embed setup || true
+  fi
+elif [ "$DO_EMBED" = "1" ]; then
+  "$BIN_DIR/nektar" embed setup
 elif [ "$DO_DOCK" = "1" ]; then
   "$BIN_DIR/nektar" dock auto
 else
@@ -158,6 +166,7 @@ else
   printf '  nektar init            # < 3s zero-daemon onboarding + auto-dock AI apps + offline receipt check\n'
   printf '  nektar up              # start background Testnet daemon (:18430) + auto-dock AI apps\n'
   printf '  nektar up --mainnet --confirm I_UNDERSTAND   # go live on BSV Mainnet (:18420, isolated ~/.nektar/main)\n'
+  printf '  nektar embed setup     # enable local private-safe multilingual bge-m3 semantic recall (via Ollama)\n'
   printf '  nektar hub up --domain hub.example.com --mainnet --confirm I_UNDERSTAND  # launch a zero-Docker LightBSV Hub\n'
   printf '  nektar open            # open Dashboard with 1-click pairing\n'
   printf '  nektar doctor          # check wallet, obligations, policies, Hubs & cohort health\n\n'

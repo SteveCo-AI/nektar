@@ -1,0 +1,74 @@
+# Nektar v0.1 Default Kit — Pure-Go Nektar Node + Local Private-Safe Multilingual bge-m3 (Ollama)
+#
+# Quickstart (Testnet default on http://127.0.0.1:18430):
+#   docker compose up -d
+#
+# Mainnet (isolated volume on http://127.0.0.1:18420):
+#   NEKTAR_NETWORK=main NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND NEKTAR_PORT=18420 docker compose up -d
+#
+# Privacy:
+#   - `ollama` stays strictly on the internal Docker bridge (never exposed on 0.0.0.0).
+#   - Private CLKA/Borg memories are embedded locally inside this Compose stack and stored
+#     AES-256-GCM sealed (`VE\x01\x00`) inside SQLite — plaintext never leaves your machine.
+#   - Prefer zero-Docker native install? Use `install/install.sh` or `install/install.ps1` + `nektar embed setup`.
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  ollama-bge-m3-init:
+    image: ollama/ollama:latest
+    restart: "no"
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      NEKTAR_EMBED_MODEL: ${NEKTAR_EMBED_MODEL:-bge-m3}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        echo "Ensuring local multilingual embedding model ($${NEKTAR_EMBED_MODEL}) is installed in Ollama..."
+        ollama pull "$${NEKTAR_EMBED_MODEL}"
+        echo "Ready: $${NEKTAR_EMBED_MODEL}"
+
+  nektar:
+    image: ghcr.io/kryptokrates/nektar:edge
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      ollama:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${NEKTAR_PORT:-18430}:18420"
+    environment:
+      NEKTAR_CONTAINER: "1"
+      NEKTAR_DATA_DIR: /data
+      NEKTAR_NETWORK: ${NEKTAR_NETWORK:-testnet}
+      NEKTAR_MAINNET_CONFIRM: ${NEKTAR_MAINNET_CONFIRM:-}
+      NEKTAR_HTTP_LISTEN: 0.0.0.0:18420
+      NEKTAR_EMBED_PROVIDER: ${NEKTAR_EMBED_PROVIDER:-ollama}
+      NEKTAR_EMBED_URL: ${NEKTAR_EMBED_URL:-http://ollama:11434}
+      NEKTAR_EMBED_MODEL: ${NEKTAR_EMBED_MODEL:-bge-m3}
+    volumes:
+      - nektar_data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18420/v1/health"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 5
+
+volumes:
+  nektar_data:
+  ollama_models:

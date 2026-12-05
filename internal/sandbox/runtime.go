@@ -79,10 +79,13 @@ func (deterministicZeroReader) Read(p []byte) (int, error) {
 // Engine executes verified Active .nkt WASM skills inside pure-Go wazero sandboxes with
 // hard memory/timeout caps, bounded concurrency, RE2 I/O gates, and live Cedar authorization.
 type Engine struct {
-	httpCli    *http.Client
-	compCache  wazero.CompilationCache
-	compileSem chan struct{}
-	execSem    chan struct{}
+	httpCli      *http.Client
+	compCache    wazero.CompilationCache
+	compileSem   chan struct{}
+	execSem      chan struct{}
+	compMu       sync.Mutex
+	compiledKeys map[[32]byte]bool
+	inflightComp map[[32]byte]chan struct{}
 }
 
 // NewEngine constructs a pure-Go wazero sandbox engine with a persistent CompilationCache.
@@ -107,9 +110,11 @@ func NewEngineWithCacheDir(cacheDir string) *Engine {
 			Timeout:      5 * time.Second,
 			RequireHTTPS: true,
 		}),
-		compCache:  cc,
-		compileSem: make(chan struct{}, 2),
-		execSem:    make(chan struct{}, maxConc),
+		compCache:    cc,
+		compileSem:   make(chan struct{}, 2),
+		execSem:      make(chan struct{}, maxConc),
+		compiledKeys: make(map[[32]byte]bool),
+		inflightComp: make(map[[32]byte]chan struct{}),
 	}
 }
 
@@ -119,6 +124,86 @@ func (e *Engine) Close() error {
 		return nil
 	}
 	return e.compCache.Close(context.Background())
+}
+
+// compileModuleCached compiles wasmBytes with singleflight cold-compile deduplication and
+// cache-hit bypass of compileSem so cold WASM compiles can never starve already-cached Boxes.
+func (e *Engine) compileModuleCached(ctx context.Context, rt wazero.Runtime, wasmBytes []byte) (wazero.CompiledModule, error) {
+	if e.compCache == nil {
+		return e.compileWithSem(ctx, rt, wasmBytes)
+	}
+	var key [32]byte
+	copy(key[:], core.SHA256(wasmBytes))
+
+	doneCh, isLeader, cached := e.claimCompileSlot(key)
+	if cached {
+		return compileModuleDirect(ctx, rt, wasmBytes)
+	}
+	if isLeader {
+		return e.compileColdLeader(ctx, rt, wasmBytes, key, doneCh)
+	}
+	select {
+	case <-doneCh:
+	case <-ctx.Done():
+		return nil, fmt.Errorf("sandbox: compile queue timeout: %w", ctx.Err())
+	}
+	return compileModuleDirect(ctx, rt, wasmBytes)
+}
+
+func compileModuleDirect(ctx context.Context, rt wazero.Runtime, wasmBytes []byte) (wazero.CompiledModule, error) {
+	compiled, err := rt.CompileModule(ctx, wasmBytes)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: compile wasm: %w", err)
+	}
+	return compiled, nil
+}
+
+func (e *Engine) claimCompileSlot(key [32]byte) (doneCh chan struct{}, isLeader, cached bool) {
+	e.compMu.Lock()
+	defer e.compMu.Unlock()
+	if e.compiledKeys[key] {
+		return nil, false, true
+	}
+	if ch, ok := e.inflightComp[key]; ok {
+		return ch, false, false
+	}
+	if e.compiledKeys == nil {
+		e.compiledKeys = make(map[[32]byte]bool)
+	}
+	if e.inflightComp == nil {
+		e.inflightComp = make(map[[32]byte]chan struct{})
+	}
+	ch := make(chan struct{})
+	e.inflightComp[key] = ch
+	return ch, true, false
+}
+
+func (e *Engine) compileColdLeader(ctx context.Context, rt wazero.Runtime, wasmBytes []byte, key [32]byte, doneCh chan struct{}) (wazero.CompiledModule, error) {
+	compiled, err := e.compileWithSem(ctx, rt, wasmBytes)
+	e.compMu.Lock()
+	if err == nil {
+		e.compiledKeys[key] = true
+	}
+	delete(e.inflightComp, key)
+	close(doneCh)
+	e.compMu.Unlock()
+	return compiled, err
+}
+
+func (e *Engine) compileWithSem(ctx context.Context, rt wazero.Runtime, wasmBytes []byte) (wazero.CompiledModule, error) {
+	if e.compileSem != nil {
+		select {
+		case e.compileSem <- struct{}{}:
+			defer func() { <-e.compileSem }()
+		case <-ctx.Done():
+			return nil, fmt.Errorf("sandbox: compile queue timeout: %w", ctx.Err())
+		}
+	}
+	compiled, err := rt.CompileModule(ctx, wasmBytes)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: compile wasm: %w", err)
+	}
+	return compiled, nil
 }
 
 func resolveSkillPolicyAndPrincipal(req ExecuteRequest) (string, *policy.PolicyCommitment, policy.Principal, error) {
@@ -235,34 +320,17 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 	rt := wazero.NewRuntimeWithConfig(parentCtx, rtCfg)
 	defer func() { _ = rt.Close(context.Background()) }()
 
-	// Compile under dedicated `compileSem` OUTSIDE `execSem` so cold compilation never starves warm executions.
-	if e.compileSem != nil {
-		select {
-		case e.compileSem <- struct{}{}:
-		case <-compileCtx.Done():
-			return nil, fmt.Errorf("sandbox: compile queue timeout: %w", compileCtx.Err())
-		}
-	}
 	if _, err := wasi_snapshot_preview1.Instantiate(compileCtx, rt); err != nil {
-		if e.compileSem != nil {
-			<-e.compileSem
-		}
 		return nil, fmt.Errorf("sandbox: instantiate wasi: %w", err)
 	}
 	if req.Manifest.Tier == 1 {
 		if err := e.instantiateHostModule(compileCtx, rt, st); err != nil {
-			if e.compileSem != nil {
-				<-e.compileSem
-			}
 			return nil, fmt.Errorf("sandbox: instantiate nektar_v1 host module: %w", err)
 		}
 	}
-	compiled, err := rt.CompileModule(compileCtx, req.WasmBytes)
-	if e.compileSem != nil {
-		<-e.compileSem
-	}
+	compiled, err := e.compileModuleCached(compileCtx, rt, req.WasmBytes)
 	if err != nil {
-		return nil, fmt.Errorf("sandbox: compile wasm: %w", err)
+		return nil, err
 	}
 
 	if e.execSem != nil {

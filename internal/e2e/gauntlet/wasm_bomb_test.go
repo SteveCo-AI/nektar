@@ -214,6 +214,10 @@ func TestGauntlet2_OneSatWASMBombTortureAndPre402Shield(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.True(t, warmRes.OK)
+	// Also pre-warm torture-bomb-box via its benign escape probe so the 5s bomb deadline below
+	// measures deterministic sandbox termination rather than cold Go-WASM JIT compilation under -race.
+	warmBombCode, warmBombBody, _ := invokePaidBomb(0, "escape")
+	require.Equal(t, http.StatusOK, warmBombCode, "bomb warmup body=%s", string(warmBombBody))
 
 	// 2. Run 3 adversarial resource bombs (`infinite`, `alloc1gb`, `flood10mb`) + 1 `escape` probe
 	//    CONCURRENTLY with 12 honest calls to `honest-fast-box`!

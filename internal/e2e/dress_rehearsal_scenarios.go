@@ -28,15 +28,9 @@ import (
 	"github.com/kryptokrates/nektar/internal/sandbox"
 	"github.com/kryptokrates/nektar/internal/server"
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
+	"github.com/kryptokrates/nektar/internal/store"
+	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
-
-type noopTestingTB struct{}
-
-func (noopTestingTB) Helper()                   {}
-func (noopTestingTB) TempDir() string           { d, _ := os.MkdirTemp("", "nektar-tb-*"); return d }
-func (noopTestingTB) Cleanup(func())            {}
-func (noopTestingTB) Errorf(string, ...any)     {}
-func (noopTestingTB) Fatalf(f string, a ...any) { panic(fmt.Sprintf(f, a...)) }
 
 func startDressHubReplica(dir string, shared *chain.SharedMemoryChain, office string) (*hub.Node, *httptest.Server, error) {
 	n, err := hub.NewNode(hub.Config{
@@ -57,7 +51,6 @@ func startDressHubReplica(dir string, shared *chain.SharedMemoryChain, office st
 }
 
 func runScenarioS2ColdStartNAT(ctx context.Context, dir string, lr *latencyRecorder, _ *SatoshiConservation) (int, string, error) {
-	t0 := time.Now()
 	shared := chain.NewSharedMemoryChain()
 	office := bstack.NewBboxOffice("dress")
 	hubNode, hubTS, err := startDressHubReplica(filepath.Join(dir, "hub"), shared, office)
@@ -250,9 +243,9 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 
 	// Publish Hosted HTTP-402 Box with 3-way RoyaltySplits (60% Seller, 25% Author, 15% Curator = 10000 bps in 1 tx!)
 	splits := []core.PayeeShare{
-		{PayeePubHex: seller.port.IdentityPubHex(), BPS: 6000, Role: "box-host"},
-		{PayeePubHex: author.port.IdentityPubHex(), BPS: 2500, Role: "capsule-author"},
-		{PayeePubHex: curator.port.IdentityPubHex(), BPS: 1500, Role: "curating-hub"},
+		{RecipientPubHex: seller.port.IdentityPubHex(), Bps: 6000, Role: "box-host"},
+		{RecipientPubHex: author.port.IdentityPubHex(), Bps: 2500, Role: "capsule-author"},
+		{RecipientPubHex: curator.port.IdentityPubHex(), Bps: 1500, Role: "curating-hub"},
 	}
 	sellerTB := seller.app.Toolbox()
 	pubSplit, err := sellerTB.ExecPublishSkill(ctx, server.PublishSkillToolInput{
@@ -261,7 +254,7 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 	if err != nil {
 		return 0, "", err
 	}
-	//Also test atomic 3-way RoyaltySplits directly via ComputePayeeOutputs + SendMany + verify!
+	// Also test atomic 3-way RoyaltySplits directly via ComputePayeeOutputs + SendMany + verify!
 	_ = pubSplit
 
 	// Snapshot exact starting balances across ALL 4 participants for 0-satoshi conservation proof!
@@ -270,7 +263,7 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 	var txMu sync.Mutex
 
 	// Execute 1 explicit 3-way atomic BRC-29 RoyaltySplits SendMany (100 sats -> 60 / 25 / 15) and internalize on all 3 payees!
-	shares, err := core.ComputePayeeOutputs(100, splits)
+	shares, err := core.ComputePayeeOutputs(100, seller.port.IdentityPubHex(), splits)
 	if err != nil {
 		return 1, "", err
 	}
@@ -278,8 +271,11 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 	baseSuf := "ZHJlc3Mtc3BsaXQtc3Vm"
 	recips := make([]nwallet.SendArgs, len(shares))
 	for i, sh := range shares {
-		rs, _ := core.RankDerivationSuffixB64(baseSuf, i)
-		recips[i] = nwallet.SendArgs{ToIdentityKey: sh.PayeePubHex, Satoshis: sh.Satoshis, DerivationPrefix: prefix, DerivationSuffix: rs}
+		rs := baseSuf
+		if sh.Rank > 0 {
+			rs = core.RankDerivationSuffixB64(baseSuf, sh.Rank)
+		}
+		recips[i] = nwallet.SendArgs{ToIdentityKey: sh.RecipientPubHex, Satoshis: sh.Satoshis, DerivationPrefix: prefix, DerivationSuffix: rs}
 	}
 	splitSend, err := buyer.port.SendMany(ctx, recips, "3-way-royalty-split", []string{"split"}, false)
 	if err != nil {
@@ -288,7 +284,10 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 	txSeen[splitSend.TxID] = splitSend.FeeSats
 	payees := []*dressNode{seller, author, curator}
 	for i, pn := range payees {
-		rs, _ := core.RankDerivationSuffixB64(baseSuf, i)
+		rs := baseSuf
+		if shares[i].Rank > 0 {
+			rs = core.RankDerivationSuffixB64(baseSuf, shares[i].Rank)
+		}
 		got, iErr := pn.port.InternalizeBRC29(ctx, splitSend.BEEF, uint32(i), prefix, rs, buyer.port.IdentityPubHex(), "split", []string{"split"})
 		if iErr != nil || got != shares[i].Satoshis {
 			return 2, "", fmt.Errorf("payee %d internalize expected %d sats, got %d (err=%v)", i, shares[i].Satoshis, got, iErr)
@@ -658,7 +657,16 @@ func runCrashAfterBroadcastSimulation(
 		return err
 	}
 	_, _ = spendpolicy.ApprovePolicyPreset(b1.db, b1.eng.Policy(), "buyer", nil, "ops")
-	offers, err := b1.broker.DiscoverOffersForTest(ctx, bstack.WantAd{Domains: []string{"ops"}, MaxSats: 200})
+	offers, _, err := b1.broker.CollectOffersForWant(ctx, bstack.WantAd{
+		WantID:   "want-crash-137",
+		Pub:      b1.port.IdentityPubHex(),
+		Net:      "memory",
+		Domains:  []string{"ops"},
+		Query:    "failover runbook",
+		MaxSats:  200,
+		Revision: 1,
+		Exp:      time.Now().Add(5 * time.Minute).UnixMilli(),
+	}, 4*time.Second)
 	if err != nil || len(offers) == 0 {
 		b1.Close()
 		return fmt.Errorf("discover seller offer for crash test: len=%d err=%v", len(offers), err)

@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/feepolicy"
+	"github.com/lightwebinc/bcommon/mint"
 	"github.com/stretchr/testify/require"
 
 	"github.com/kryptokrates/nektar/internal/chain"
@@ -24,6 +25,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/store"
+	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
 // TestGauntlet4_MultiARCBlackoutSimulatedReorgAndLiveSQLiteUpgrade executes Scenario 4 of the Mainnet Chaos Gauntlet:
@@ -83,13 +85,13 @@ func TestGauntlet4_MultiARCBlackoutSimulatedReorgAndLiveSQLiteUpgrade(t *testing
 	require.True(t, eps[0].Degraded, "primary ARC after 503 must be marked degraded")
 	require.False(t, eps[1].Degraded, "secondary ARC must remain healthy")
 
-	lo, hi := uint64(100), uint64(1000)
-	feeSrc := feepolicy.New(feepolicy.Config{
-		URLs:    urls,
-		Client:  secondaryARC.Client(),
-		MinRate: &lo,
-		MaxRate: &hi,
-	})
+	feeSrc := &feepolicy.ARC{
+		URLs:   urls,
+		Client: secondaryARC.Client(),
+		Base:   nwallet.DefaultNetworkFees,
+		Min:    mint.Rate{Sats: 100, Bytes: 1000},
+		Max:    mint.Rate{Sats: 1000, Bytes: 1000},
+	}
 	fees := feeSrc.Current(ctx)
 	require.Equal(t, uint64(350), fees.Rate.Sats*1000/fees.Rate.Bytes, "dynamic 350 sat/kB quote must be honored without 100 sat/kB clamp")
 
@@ -108,16 +110,13 @@ func TestGauntlet4_MultiARCBlackoutSimulatedReorgAndLiveSQLiteUpgrade(t *testing
 		AutoAnchor: true,
 	})
 	require.NoError(t, err)
-	require.NotEmpty(t, rem.AnchorTxID)
+	require.Greater(t, rem.Seq, int64(0))
 
 	// Issue grounded receipt against the anchored fragment!
 	ga, err := node.mem.GroundedAnswer(ctx, memory.GroundedAnswerInput{
-		Question: "How does Nektar handle 2-block BSV reorgs?",
-		Draft:    "Nektar survives 2-block BSV reorgs without corrupting SQLite or losing receipts.",
-		Citations: []reasoning.Citation{{
-			Shard: rem.Fragment.Shard,
-			Seq:   rem.Fragment.Seq,
-			Quote: "Nektar survives 2-block BSV reorgs without corrupting SQLite or losing receipts.",
+		Claims: []reasoning.Claim{{
+			Text:  "Nektar survives 2-block BSV reorgs without corrupting SQLite or losing receipts.",
+			Cites: []reasoning.FragmentRef{{Shard: rem.Shard, Seq: rem.Seq}},
 		}},
 	})
 	require.NoError(t, err)

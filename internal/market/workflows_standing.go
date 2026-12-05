@@ -506,11 +506,12 @@ func (a *workflowActivities) StandingOrderEvalOffer(ctx context.Context, st Stan
 		evalOnt = off.OntologyID
 	}
 	hasZK := off.ZKScheme != "" && len(off.ZKProofCBOR) > 0
-	accepted := e.evalStandingOrderOfferTrust(evalOnt, off.Pub, off.PriceSats, st.RequireTrustedOrBonded, bonds, hasZK) //nolint:contextcheck // external non-ctx dependency
+	sandboxCap := max(reputation.DefaultMaxSandboxDealSats, st.MaxSats)
+	accepted := e.evalStandingOrderOfferTrust(evalOnt, off.Pub, off.PriceSats, sandboxCap, st.RequireTrustedOrBonded, bonds, hasZK) //nolint:contextcheck // external non-ctx dependency
 	return standingOfferEvalResult{Accepted: accepted, BuyerPub: buyerPub}, nil
 }
 
-func (e *Engine) evalStandingOrderOfferTrust(evalOnt, sellerPub string, priceSats uint64, requireTrustedOrBonded bool, bonds []reputation.PeerBondInfo, hasZK bool) bool {
+func (e *Engine) evalStandingOrderOfferTrust(evalOnt, sellerPub string, priceSats, sandboxCap uint64, requireTrustedOrBonded bool, bonds []reputation.PeerBondInfo, hasZK bool) bool {
 	contradictions := e.loadPersistedContradictions()
 	tEval, _, err := EvaluateTrustForOntology(e.mem.DB(), e.salePubHex(), evalOnt, e.policy, bonds, contradictions)
 	if err != nil || tEval == nil {
@@ -523,6 +524,6 @@ func (e *Engine) evalStandingOrderOfferTrust(evalOnt, sellerPub string, priceSat
 	if requireTrustedOrBonded {
 		return tEval.TrustedSellers[pubLower]
 	}
-	_, allowed, _ := tEval.EvaluateSellerAccess(pubLower, priceSats, len(bonds) > 0 || hasZK, reputation.DefaultMaxSandboxDealSats)
+	_, allowed, _ := tEval.EvaluateSellerAccess(pubLower, priceSats, len(bonds) > 0 || hasZK, sandboxCap)
 	return allowed
 }

@@ -107,8 +107,8 @@ func (tb *Toolbox) BuildNetworkProfile(_ context.Context) map[string]any {
 	spec := core.SpecForNetwork(curNet)
 	sibNet := siblingNetworkName(curNet)
 	sibSpec := core.SpecForNetwork(sibNet)
-	sibURL := fmt.Sprintf("http://127.0.0.1:%d", sibSpec.HTTPPort)
-	curURL := fmt.Sprintf("http://127.0.0.1:%d", spec.HTTPPort)
+	sibURL := fmt.Sprintf("http://127.0.0.1:%d", sibSpec.DefaultHTTPPort)
+	curURL := fmt.Sprintf("http://127.0.0.1:%d", spec.DefaultHTTPPort)
 
 	activeProf, _ := core.ReadActiveProfile("")
 	var sgMap map[string]any
@@ -135,10 +135,10 @@ func (tb *Toolbox) BuildNetworkProfile(_ context.Context) map[string]any {
 		"network":       curNet,
 		"label":         networkDisplayLabel(curNet),
 		"badgeColor":    networkBadgeColor(curNet),
-		"port":          spec.HTTPPort,
-		"hubPort":       spec.HubPort,
+		"port":          spec.DefaultHTTPPort,
+		"hubPort":       spec.DefaultHTTPPort + 1,
 		"url":           curURL,
-		"explorerUrl":   spec.ExplorerBaseURL,
+		"explorerUrl":   spec.WoCBaseURL,
 		"activeProfile": activeProf.Network,
 		"spendGuard":    sgMap,
 		"sessionAudit": map[string]any{
@@ -149,10 +149,10 @@ func (tb *Toolbox) BuildNetworkProfile(_ context.Context) map[string]any {
 			"network":    sibNet,
 			"label":      networkDisplayLabel(sibNet),
 			"badgeColor": networkBadgeColor(sibNet),
-			"port":       sibSpec.HTTPPort,
+			"port":       sibSpec.DefaultHTTPPort,
 			"url":        sibURL,
 			"dataDir":    core.ProfileDataDir("", sibNet),
-			"live":       probeLocalSiblingHealth(sibSpec.HTTPPort, sibNet),
+			"live":       probeLocalSiblingHealth(sibSpec.DefaultHTTPPort, sibNet),
 		},
 	}
 }
@@ -173,20 +173,21 @@ func (tb *Toolbox) ExecSwitchNetwork(_ context.Context, in SwitchNetworkInput) (
 		return nil, errors.New("switching to BSV Mainnet requires confirm: \"I_UNDERSTAND\"")
 	}
 	spec := core.SpecForNetwork(raw)
-	targetURL := fmt.Sprintf("http://127.0.0.1:%d", spec.HTTPPort)
+	targetURL := fmt.Sprintf("http://127.0.0.1:%d", spec.DefaultHTTPPort)
 	targetDir := core.ProfileDataDir("", raw)
+	profRec := core.ActiveProfile{Network: raw, MainnetConfirm: raw == "main"}
 	if os.Getenv("NEKTAR_ISOLATED_DAEMON") != "1" && !strings.HasPrefix(tb.dataDir, os.TempDir()) {
-		if err := core.WriteActiveProfile("", raw); err != nil {
+		if err := core.WriteActiveProfile("", profRec); err != nil {
 			return nil, err
 		}
 	} else if tb.dataDir != "" {
 		// Isolated test harness: persist active-profile.json inside parent of dataDir so tests never touch ~/.nektar.
-		_ = core.WriteActiveProfile(filepath.Dir(tb.dataDir), raw)
+		_ = core.WriteActiveProfile(filepath.Dir(tb.dataDir), profRec)
 	}
 	if tb.sessionAudit != nil {
 		_, _ = tb.sessionAudit.AppendEvent("network_switch", map[string]any{
 			"targetNetwork": raw,
-			"targetPort":    spec.HTTPPort,
+			"targetPort":    spec.DefaultHTTPPort,
 		})
 	}
 	return map[string]any{
@@ -195,12 +196,12 @@ func (tb *Toolbox) ExecSwitchNetwork(_ context.Context, in SwitchNetworkInput) (
 		"network":     raw,
 		"label":       networkDisplayLabel(raw),
 		"badgeColor":  networkBadgeColor(raw),
-		"port":        spec.HTTPPort,
-		"hubPort":     spec.HubPort,
+		"port":        spec.DefaultHTTPPort,
+		"hubPort":     spec.DefaultHTTPPort + 1,
 		"url":         targetURL,
 		"dataDir":     targetDir,
-		"daemonLive":  probeLocalSiblingHealth(spec.HTTPPort, raw),
-		"explorerUrl": spec.ExplorerBaseURL,
+		"daemonLive":  probeLocalSiblingHealth(spec.DefaultHTTPPort, raw),
+		"explorerUrl": spec.WoCBaseURL,
 	}, nil
 }
 
@@ -249,10 +250,11 @@ func (tb *Toolbox) ExecFeedbackContradicts(ctx context.Context, in FeedbackContr
 		Shard:         shard,
 		Text:          reason,
 		CommitMessage: fmt.Sprintf("contradicts %s#%d", shard, in.Seq),
-		Refines: []RefinementEdgeInput{{
-			Shard: shard,
-			Seq:   in.Seq,
-			Kind:  "contradicts",
+		Refines: []core.RefinementEdge{{
+			TargetShard: shard,
+			TargetSeq:   in.Seq,
+			Kind:        "contradicts",
+			Reason:      reason,
 		}},
 	})
 	if err != nil {

@@ -26,6 +26,10 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.resolve.outputs.digest }}
+      hub_digest: ${{ steps.resolve.outputs.hub_digest }}
+      sha: ${{ steps.resolve.outputs.sha }}
     steps:
       - name: resolve verified immutable image digest & commit SHA
         id: resolve
@@ -62,14 +66,20 @@ jobs:
             fi
             gh run download "$RUN_ID" --repo "$REPO" --name image-digest --dir /tmp/digest
             DIGEST="$(tr -d '[:space:]' < /tmp/digest/image-digest.txt)"
+            HUB_DIGEST=""
+            if gh run download "$RUN_ID" --repo "$REPO" --name hub-image-digest --dir /tmp/hub-digest 2>/dev/null; then
+              HUB_DIGEST="$(tr -d '[:space:]' < /tmp/hub-digest/hub-image-digest.txt)"
+            fi
           else
             DIGEST="$(printf '%s' "$INPUT_DIGEST" | tr -d '[:space:]')"
+            HUB_DIGEST=""
           fi
           if [ -n "$DIGEST" ] && ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
             echo "ERROR: invalid image digest '$DIGEST'"
             exit 1
           fi
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "hub_digest=$HUB_DIGEST" >> "$GITHUB_OUTPUT"
           echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
 
       - name: deploy immutable digest to Hetzner with automatic health rollback
@@ -255,3 +265,65 @@ jobs:
             echo "All active nektar.run Hubs deployed cleanly (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
             exit 0
           REMOTE_SCRIPT
+
+  gcp-overlay2:
+    needs: [hetzner]
+    if: ${{ (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success') && inputs.site_only != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: deploy immutable nektar-hub digest to GCP overlay2.nektar.run with automatic rollback
+        env:
+          KEY: ${{ secrets.GCP_OVERLAY2_SSH_KEY }}
+          HOST: ${{ secrets.GCP_OVERLAY2_HOST }}
+          USER: ${{ secrets.GCP_OVERLAY2_SSH_USER }}
+          HOSTKEY: ${{ secrets.GCP_OVERLAY2_HOST_KEY }}
+          HUB_DIGEST: ${{ needs.hetzner.outputs.hub_digest }}
+          DEPLOY_SHA: ${{ needs.hetzner.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HOST" ] || [ -z "$KEY" ]; then
+            echo "GCP_OVERLAY2_HOST / GCP_OVERLAY2_SSH_KEY not configured yet — skipping overlay2 rollout"
+            exit 0
+          fi
+          SSH_USER="${USER:-nektarops}"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/gcp_key
+          chmod 600 ~/.ssh/gcp_key
+          printf '%s\n' "$HOSTKEY" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/gcp_key -o BatchMode=yes -o StrictHostKeyChecking=yes "${SSH_USER}@${HOST}" \
+            "HUB_DIGEST='$HUB_DIGEST' DEPLOY_SHA='$DEPLOY_SHA' sudo bash -s" <<'GCP_REMOTE'
+            set -euo pipefail
+            cd /opt/nektar
+            PREV_DIGEST=""
+            [ -f .last_good_hub_digest ] && PREV_DIGEST="$(tr -d '[:space:]' < .last_good_hub_digest)"
+            git fetch https://github.com/kryptokrates/nektar.git "$DEPLOY_SHA"
+            git reset --hard "$DEPLOY_SHA"
+            if command -v caddy >/dev/null 2>&1 && caddy validate --config deploy/gcp/Caddyfile.overlay2 --adapter caddyfile; then
+              install -m 644 deploy/gcp/Caddyfile.overlay2 /etc/caddy/Caddyfile
+              systemctl reload caddy || systemctl restart caddy
+            fi
+            export NEKTAR_IMAGE_TAG=edge
+            export NEKTAR_IMAGE_DIGEST="$HUB_DIGEST"
+            docker compose --env-file /opt/nektar/.env.overlay2 -f deploy/gcp/compose.overlay2.yaml pull overlay2
+            docker compose --env-file /opt/nektar/.env.overlay2 -f deploy/gcp/compose.overlay2.yaml up -d
+            ok=0
+            for _ in $(seq 1 30); do
+              if curl -sf -m 5 http://127.0.0.1:18432/readyz >/dev/null && \
+                 curl -sf -m 5 http://127.0.0.1:18432/manifest.json >/dev/null; then
+                ok=1
+                break
+              fi
+              sleep 2
+            done
+            if [ "$ok" != "1" ]; then
+              echo "ERROR: GCP overlay2.nektar.run (:18432) /readyz failed — rolling back to $PREV_DIGEST"
+              if [ -n "$PREV_DIGEST" ]; then
+                NEKTAR_IMAGE_TAG=edge NEKTAR_IMAGE_DIGEST="$PREV_DIGEST" \
+                  docker compose --env-file /opt/nektar/.env.overlay2 -f deploy/gcp/compose.overlay2.yaml up -d || true
+              fi
+              exit 1
+            fi
+            [ -n "$HUB_DIGEST" ] && printf '%s\n' "$HUB_DIGEST" > .last_good_hub_digest
+            echo "GCP overlay2.nektar.run (:18432) OK (sha=$DEPLOY_SHA digest=${HUB_DIGEST:-edge})"
+          GCP_REMOTE

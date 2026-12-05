@@ -22,9 +22,10 @@ const (
 	// SaturationHalfMassKM is the Michaelis-Menten half-saturation mass for EigenTrustBP calibration.
 	SaturationHalfMassKM int64 = 2_000
 
-	// BayesianPriorWeightBP shrinks upside 6D averages toward NeutralPriorBP (5000) until backed by real volume,
-	// while never smoothing verified slashes (< 5000 BP) upward.
-	BayesianPriorWeightBP int64 = 10_000
+	// BayesianPriorWeightBP shrinks upside 6D averages toward NeutralPriorBP (5000) so 1-sat wash deals
+	// (w=500 -> shrunk < 6000 BP) fail Mangle cutoffs, while clean >=50-sat deals pass and verified slashes
+	// (< 5000 BP) are NEVER smoothed upward.
+	BayesianPriorWeightBP int64 = 2_500
 	NeutralPriorBP        int64 = 5_000
 
 	// MaxPositiveDealsPerPair caps pairwise ping-pong wash-trading between any two identity lineages.

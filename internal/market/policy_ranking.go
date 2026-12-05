@@ -169,12 +169,6 @@ func (f offerRankFilter) evalOffer(o bstack.OfferAd) (offerCand, bool, bool) {
 		return offerCand{}, false, false
 	}
 	pubLower := strings.ToLower(strings.TrimSpace(o.Pub))
-	// Hard-block slashed or contradicted sellers across all networks.
-	if f.rep6D != nil {
-		if v, ok := f.rep6D[pubLower]; ok && v.AttestCount > 0 && v.CompositeBP > 0 && v.DispBP < reputation.DefaultSlashDisputeBP {
-			return offerCand{}, false, false
-		}
-	}
 	trustTier := "unestablished"
 	hasBondOrZK := (f.verifiedBondSats != nil && f.verifiedBondSats[o.OfferID] >= reputation.DefaultMinBondSats) ||
 		(o.ZKScheme != "" && len(o.ZKProofCBOR) > 0)
@@ -266,13 +260,8 @@ func scoreCandidateOffer(c offerCand, sc offerScoreContext) int64 {
 	score += bondBonus
 	if sc.trustEval != nil {
 		pubLower := strings.ToLower(strings.TrimSpace(o.Pub))
-		switch {
-		case sc.trustEval.TrustedSellers[pubLower]:
+		if sc.trustEval.TrustedSellers[pubLower] {
 			score += 1600
-		case o.PriceSats > reputation.DefaultMaxSandboxDealSats && !hasActiveBond && !hasZK && !o.IsHub:
-			// Unestablished high-value sellers receive a deterministic risk discount so 1-sat wash-traders
-			// can never undercut established enterprise TrustedSellers on price alone.
-			score -= 2000
 		}
 	}
 	score += scoreOfferGrade(c.grade, o.FeedURL, hasActiveBond, feedPenalized)

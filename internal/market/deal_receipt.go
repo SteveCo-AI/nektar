@@ -78,10 +78,16 @@ type DealReceiptVerification struct {
 }
 
 func (r *DealReceipt) normalizeDefaults() {
-	if r.Version == 0 {
+	if r.Version < DealReceiptVersion {
 		r.Version = DealReceiptVersion
 	}
-	r.Net = core.NormalizeNetworkDefault(r.Net)
+	if n := core.NormalizeNetwork(r.Net); n != "" {
+		r.Net = n
+	} else {
+		// Unset network defaults to local "memory" testchain, which is strictly rejected on both
+		// Testnet and Mainnet (ERR_CROSS_NETWORK_ARTIFACT) while preserving ergonomics in unit tests.
+		r.Net = "memory"
+	}
 }
 
 // CanonicalFields returns the deterministic named-field map committed into FieldsRoot (MPE).

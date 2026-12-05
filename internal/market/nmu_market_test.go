@@ -63,7 +63,7 @@ func TestNMURankingUnitNormalizationAndGradeSDeadFeedGuard(t *testing.T) {
 	offExpired.ValidUntilUnix = now - 10
 
 	bonds := map[string]uint64{offA.OfferID: 10000}
-	ranked := RankOffersWith6DReputationAt(want, []bstack.OfferAd{offC, offA, offExpired}, nil, nil, nil, bonds, now)
+	ranked := RankOffersWith6DReputationAt(want, []bstack.OfferAd{offC, offA, offExpired}, nil, nil, bonds, now)
 	if len(ranked) != 2 {
 		t.Fatalf("expected 2 non-expired offers, got %d", len(ranked))
 	}
@@ -88,7 +88,7 @@ func TestNMURankingUnitNormalizationAndGradeSDeadFeedGuard(t *testing.T) {
 		honestS.Pub: {SubjectPub: honestS.Pub, AttestCount: 3, AccBP: 9000, DispBP: 9500, CollabBP: 9000, CompositeBP: 9000, EigenTrustBP: 8000},
 		deadS.Pub:   {SubjectPub: deadS.Pub, AttestCount: 3, AccBP: 8000, DispBP: 2500, CollabBP: 3000, CompositeBP: 6000, EigenTrustBP: 5000},
 	}
-	rankedS := RankOffersWith6DReputationAt(want, []bstack.OfferAd{deadS, honestS}, nil, nil, rep6D, bondsS, now)
+	rankedS := RankOffersWith6DReputationAt(want, []bstack.OfferAd{deadS, honestS}, nil, rep6D, bondsS, now)
 	if len(rankedS) != 2 || rankedS[0].Offer.OfferID != honestS.OfferID {
 		t.Fatalf("expected honest Grade S seller to outrank dead-feed penalized seller, got %+v", rankedS)
 	}

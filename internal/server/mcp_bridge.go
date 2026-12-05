@@ -196,8 +196,8 @@ func DetectAnyLiveDaemonInHome(home, preferredDir string) (*DaemonInfo, bool) {
 		add(DaemonInfoPath(preferredDir))
 	}
 	if strings.TrimSpace(home) != "" {
-		if prof, err := core.ReadActiveProfile(filepath.Join(home, ".nektar")); err == nil && prof.Network != "" {
-			add(DaemonInfoPath(core.ProfileDataDir(home, prof.Network)))
+		if prof, ok := core.ReadActiveProfile(filepath.Join(home, ".nektar")); ok && prof.Network != "" {
+			add(DaemonInfoPath(core.ProfileDataDir(filepath.Join(home, ".nektar"), prof.Network)))
 		}
 		add(ActiveDaemonPointerPath(home))
 		add(filepath.Join(home, ".nektar", "test", "daemon.json"))

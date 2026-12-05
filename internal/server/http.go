@@ -248,13 +248,13 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 	if mem != nil && mem.Chain() != nil && mem.Chain().SpendGuard() != nil {
 		mem.Chain().SpendGuard().SetAuditHook(func(ev core.SpendAuditEvent) {
 			_, _ = sessionAudit.AppendEvent("spendguard", map[string]any{
-				"kind":          ev.Kind,
-				"opId":          ev.OpID,
-				"sats":          ev.Sats,
-				"feeSats":       ev.FeeSats,
-				"spentToday":    ev.SpentToday,
-				"reservedToday": ev.ReservedToday,
-				"reason":        ev.Reason,
+				"op":           ev.Op,
+				"resId":        ev.ResID,
+				"txid":         ev.TxID,
+				"spendSats":    ev.SpendSats,
+				"feeSats":      ev.FeeSats,
+				"spentToday":   ev.SpentToday,
+				"reservedSats": ev.ReservedSats,
 			})
 		})
 	}

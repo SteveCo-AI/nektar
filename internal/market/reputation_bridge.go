@@ -196,7 +196,7 @@ func verifySellerCommitmentBytes(fb *reputation.UnilateralFaultBundle) error {
 		if fb.PriceSats < saleOff.Config.Price {
 			return errors.New("fault bundle paid sats below KeyedSaleOffer price")
 		}
-		return contracts.VerifyKeyedSaleOffer(saleOff)
+		return contracts.VerifySaleOffer(&saleOff, fb.BuyerPub, strings.TrimSpace(fb.SellerCommitSig))
 	}
 	return errors.New("fault bundle carries unrecognized sellerCommitment format")
 }
@@ -320,6 +320,9 @@ func rowsToAttestations(rows []store.ReputationAttestationRow) []reputation.Atte
 func detectActiveStoreNet(db *store.DB) string {
 	if rows, err := db.ListReputationAttestations("", 1); err == nil && len(rows) > 0 && rows[0].Net != "" {
 		return core.NormalizeNetworkDefault(rows[0].Net)
+	}
+	if rows6d, err := db.ListReputation6D("", 1); err == nil && len(rows6d) > 0 && rows6d[0].Net != "" {
+		return core.NormalizeNetworkDefault(rows6d[0].Net)
 	}
 	return "testnet"
 }

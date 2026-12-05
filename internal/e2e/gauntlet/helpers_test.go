@@ -165,7 +165,7 @@ func openGauntletNode(t *testing.T, ctx context.Context, opts gauntletNodeOpts) 
 		t.Cleanup(func() {
 			ts.CloseClientConnections()
 			ts.Close()
-			_ = app.Close()
+			app.Close()
 		})
 		gn.app = app
 		gn.ts = ts

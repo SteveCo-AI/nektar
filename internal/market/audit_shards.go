@@ -134,7 +134,7 @@ func CommitAttestationAudit(ctx context.Context, mem *memory.Service, entry Atte
 		_ = db.SetKV("rep_blogs_prev_hash", entry.AttestHash) //nolint:contextcheck // KV has no ctx
 	}
 	if batchRes != nil {
-		return batchRes.EndSeq, nil
+		return batchRes.Seq, nil
 	}
 	return 0, nil
 }

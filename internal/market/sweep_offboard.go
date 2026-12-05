@@ -162,6 +162,18 @@ func ExecuteSafeWalletSweep(
 		swArgs.ToAddress = rawTarget
 	}
 
+	// Pre-warm `bb\x02` bbox carrier postage BEFORE sweeping the wallet to 0 sats so the mandatory
+	// BRC-29 `wallet_remit` delivery right after broadcast never fails with `spendable 0 sats`!
+	if remitPeer != nil && !req.DryRun && broker != nil {
+		if postage := broker.ensureBboxPostage(); postage != nil {
+			if wErr := postage.WarmStock(ctx, port.ProtoWallet()); wErr != nil {
+				return nil, fmt.Errorf("sweep: pre-warm bbox remittance postage before BRC-29 sweep: %w", wErr)
+			}
+		}
+		// Never burn the freshly warmed 1-sat `bb\x02` carrier slot before `sendBboxCarrierMessage` consumes it.
+		swArgs.RevokeCarriers = false
+	}
+
 	res, err := port.Sweep(ctx, swArgs)
 	if err != nil || res == nil || req.DryRun || remitPeer == nil {
 		return res, err

@@ -12,6 +12,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
@@ -174,9 +175,10 @@ func TestGauntlet3_UTXOFragmentationConsolidationAnd100PercentCashOutSweep(t *te
 		"external destination wallet must hold exact SweptSats")
 
 	// 4. Verify `<handle>@domain` BRC-29 sweep with mandatory `tm_bbox` `wallet_remit` delivery!
-	hubHostBare := strings.TrimPrefix(strings.TrimPrefix(hubHost.hubTS.URL, "http://"), "https://")
+	// Register `alice@<hubHTTPBare>` via BRC-169 well-known handle registry + bfinger AnnounceSelf.
+	hubHTTPBare := strings.TrimPrefix(strings.TrimPrefix(hubHost.ts.URL, "http://"), "https://")
 	handleRecipient := openGauntletNode(t, ctx, gauntletNodeOpts{
-		name:       "alice@" + hubHostBare,
+		name:       "alice@" + hubHTTPBare,
 		shared:     shared,
 		hubURLs:    []string{hubHost.hubTS.URL},
 		bboxOffice: office,
@@ -202,12 +204,19 @@ func TestGauntlet3_UTXOFragmentationConsolidationAnd100PercentCashOutSweep(t *te
 		payer.mem.Chain().IdentityPubHex(), "seed", nil)
 	require.NoError(t, err)
 
-	// Register `alice@<hubHostBare>` on bfinger via AnnounceSelf!
+	// Register `alice@<hubHTTPBare>` on BRC-169 resolver + bfinger via AnnounceSelf!
+	_, err = hubHost.disc.RegisterHandleRecord(discovery.RegisteredHandle{
+		Handle:         "alice",
+		Domain:         hubHTTPBare,
+		IdentityPubHex: handleRecipient.mem.Chain().IdentityPubHex(),
+		Messagebox:     office,
+	})
+	require.NoError(t, err)
 	_, err = handleRecipient.broker.AnnounceSelf(ctx)
 	require.NoError(t, err)
 	recipBalBefore := handleRecipient.mem.Chain().BalanceSats()
 
-	// Sweep a fresh wallet (`offboarder`) directly to `alice@<hubHostBare>`!
+	// Sweep a fresh wallet (`offboarder`) directly to `alice@<hubHTTPBare>`!
 	offboarder := openGauntletNode(t, ctx, gauntletNodeOpts{
 		name:       "offboarder",
 		shared:     shared,
@@ -216,7 +225,7 @@ func TestGauntlet3_UTXOFragmentationConsolidationAnd100PercentCashOutSweep(t *te
 		withHTTP:   true,
 	})
 	hSweepRes, err := market.ExecuteSafeWalletSweep(ctx, offboarder.mem.Chain(), offboarder.disc, offboarder.broker, market.SweepOffboardRequest{
-		Target: "alice@" + hubHostBare,
+		Target: "alice@" + hubHTTPBare,
 	})
 	require.NoError(t, err)
 	require.Equal(t, uint64(0), offboarder.mem.Chain().BalanceSats())

@@ -124,19 +124,15 @@ func runScenarioS2ColdStartNAT(ctx context.Context, dir string, lr *latencyRecor
 	sellerTB := server.NewToolbox(seller.mem, seller.eng, seller.broker, seller.disc, nil, "operator")
 	buyerTB := server.NewToolbox(buyer.mem, buyer.eng, buyer.broker, buyer.disc, nil, "operator")
 
-	// NAT Seller publishes WASM Box @ 500 sats & Buyer calls it over zero-URL NAT bbox!
-	pubEntry, err := sellerTB.ExecPublishSkill(ctx, server.PublishSkillToolInput{
-		Name: "cold-nat-box", Version: "1.0.0", Demo: true, PriceSats: 500, ExecutionMode: sandbox.ExecutionModeHosted,
-	})
-	if err != nil {
+	// NAT Seller publishes WASM Box @ 1,000 sats & Buyer calls it over zero-URL NAT bbox!
+	if _, err = sellerTB.ExecPublishSkill(ctx, server.PublishSkillToolInput{
+		Name: "cold-nat-box", Version: "1.0.0", Demo: true, PriceSats: 1000, ExecutionMode: sandbox.ExecutionModeHosted,
+	}); err != nil {
 		return 1, "", fmt.Errorf("NAT seller publishBox: %w", err)
-	}
-	if err = seller.broker.PublishBoxAd(ctx, *pubEntry); err != nil {
-		return 1, "", fmt.Errorf("NAT seller PublishBoxAd: %w", err)
 	}
 	callStart := time.Now()
 	callRes, err := buyerTB.ExecCallSkill(ctx, server.CallSkillToolInput{
-		Box: "cold-nat-box", Input: `{"x":7}`, MaxSats: 600,
+		Box: "cold-nat-box", Input: `{"x":7}`, MaxSats: 1200,
 	})
 	lr.Record(time.Since(callStart))
 	if err != nil || !callRes.OK {
@@ -144,7 +140,7 @@ func runScenarioS2ColdStartNAT(ctx context.Context, dir string, lr *latencyRecor
 	}
 	sellerEarnedBal := seller.port.BalanceSats()
 	if sellerEarnedBal <= balAfterSponsor {
-		return 3, "", fmt.Errorf("expected NAT seller balance > %d after 500-sat sale, got %d", balAfterSponsor, sellerEarnedBal)
+		return 3, "", fmt.Errorf("expected NAT seller balance > %d after 1000-sat sale, got %d", balAfterSponsor, sellerEarnedBal)
 	}
 
 	// Prove Seller's earned BRC-29 sats are genuinely spendable on-chain!
@@ -157,7 +153,7 @@ func runScenarioS2ColdStartNAT(ctx context.Context, dir string, lr *latencyRecor
 	if err != nil || spendRes.TxID == "" {
 		return 4, "", fmt.Errorf("spend earned BRC-29 sats failed: %w", err)
 	}
-	return 5, fmt.Sprintf("0-sat NAT seller onboarded, sold WASM Box over bbox (+500 sats), and spent earned UTXO (tx=%s…)", spendRes.TxID[:12]), nil
+	return 5, fmt.Sprintf("0-sat NAT seller onboarded, sold WASM Box over bbox (+1000 sats), and spent earned UTXO (tx=%s…)", spendRes.TxID[:12]), nil
 }
 
 func runScenarioS3VolumetricDedup(ctx context.Context, dir string, lr *latencyRecorder, _ *SatoshiConservation) (int, string, error) {

@@ -18,9 +18,14 @@ func (e *Engine) ImportBEEF(ctx context.Context, beefBytes []byte) (*ImportResul
 	if len(beefBytes) == 0 {
 		return nil, fmt.Errorf("%w: empty BEEF bytes", ErrInvalidArgs)
 	}
-	_, tx, _, err := guard.ParseBEEF(beefBytes, guard.DefaultBound)
+	beef, tx, txHash, err := guard.ParseBEEF(beefBytes, guard.DefaultBound)
 	if err != nil {
 		return nil, fmt.Errorf("wallet: parse BEEF: %w", err)
+	}
+	if beef != nil && txHash != nil {
+		if linked := beef.FindAtomicTransactionByHash(txHash); linked != nil {
+			tx = linked
+		}
 	}
 	if tx == nil {
 		return nil, errors.New("wallet: parse BEEF: nil transaction")

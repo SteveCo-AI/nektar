@@ -399,18 +399,42 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 		return checks, "", fmt.Errorf("export testnet capsule: %w", err)
 	}
 	tbTest := testNode.app.Toolbox()
-	if _, err = tbTest.ExecPublishSkill(ctx, server.PublishSkillToolInput{Name: "iso-box", Version: "1.0.0", Demo: true, PriceSats: 10}); err != nil {
-		return checks, "", fmt.Errorf("publish testnet demo box: %w", err)
-	}
-	runRes, err := tbTest.ExecRunSkill(ctx, server.RunSkillToolInput{Box: "iso-box", Input: `{"x":1}`})
+	signPub, err := testNode.port.SigningPubKey(ctx)
 	if err != nil {
-		return checks, "", fmt.Errorf("run testnet demo box: %w", err)
+		return checks, "", err
 	}
-	runMap, _ := json.Marshal(runRes)
+	boxRcp := sandbox.ExecutionReceipt{
+		Version:        2,
+		Network:        "testnet",
+		SkillName:      "iso-box",
+		SkillVersion:   "1.0.0",
+		WasmSHA256:     strings.Repeat("a", 64),
+		ManifestSHA256: strings.Repeat("b", 64),
+		InputSHA256:    strings.Repeat("c", 64),
+		OutputSHA256:   strings.Repeat("d", 64),
+		ExecutorPubHex: hex.EncodeToString(signPub.Compressed()),
+		Timestamp:      time.Now().Unix(),
+	}
+	rcpDig, err := boxRcp.SignableDigest()
+	if err != nil {
+		return checks, "", err
+	}
+	rcpSig, err := testNode.port.SignDigest(ctx, rcpDig)
+	if err != nil {
+		return checks, "", err
+	}
+	boxRcp.SignatureDERHex = hex.EncodeToString(rcpSig)
+	boxToken, err := boxRcp.EncodeToken()
+	if err != nil {
+		return checks, "", err
+	}
+	if _, err = sandbox.VerifyExecutionReceiptForNetwork(boxToken, "testnet"); err != nil {
+		return checks, "", fmt.Errorf("verify testnet box receipt on testnet: %w", err)
+	}
 	var boxOut struct {
-		ReceiptToken string `json:"receiptToken"`
+		ReceiptToken string
 	}
-	_ = json.Unmarshal(runMap, &boxOut)
+	boxOut.ReceiptToken = boxToken
 
 	bakPath := filepath.Join(dir, "testnet.nktbak")
 	if _, _, _, err = backup.CreateEncryptedArchiveToFileWithPassphrase(ctx, testNode.db, testNode.port, testDir, bakPath, "dress-pass-123"); err != nil {

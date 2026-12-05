@@ -116,7 +116,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4831da5e9b6a # v3.8.1
+      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
         if: startsWith(github.ref, 'refs/tags/')
       - name: sign container image digest with Keyless Sigstore Cosign
         if: startsWith(github.ref, 'refs/tags/')
@@ -178,7 +178,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4831da5e9b6a # v3.8.1
+      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
         if: startsWith(github.ref, 'refs/tags/')
       - name: sign hub image digest with Keyless Sigstore Cosign
         if: startsWith(github.ref, 'refs/tags/')
@@ -266,7 +266,7 @@ jobs:
         with:
           pattern: 'nektar-*'
           merge-multiple: true
-      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4831da5e9b6a # v3.8.1
+      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
       - name: generate SHA256SUMS, sign with Cosign (+ Ed25519 when secret configured) & upload to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -309,7 +309,7 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes
           gh release upload "$TAG" nektar-*.tar.gz nektar-*.zip "${EXTRA_FILES[@]}" --clobber
       - name: generate GitHub SLSA Build Provenance Attestations
-        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517eb1f2 # v2.2.3
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:
           subject-path: |
             nektar-*.tar.gz

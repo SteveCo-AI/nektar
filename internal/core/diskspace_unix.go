@@ -9,10 +9,7 @@ func diskUsageOS(path string) (DiskStats, error) {
 	if err := unix.Statfs(path, &st); err != nil {
 		return DiskStats{}, err
 	}
-	bsize := uint64(st.Frsize)
-	if bsize == 0 {
-		bsize = uint64(st.Bsize)
-	}
+	bsize := uint64(st.Bsize)
 	return DiskStats{
 		FreeBytes:   uint64(st.Bavail) * bsize,
 		TotalBytes:  uint64(st.Blocks) * bsize,

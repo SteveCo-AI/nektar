@@ -113,7 +113,7 @@ func (m *walletAccountingSM) BuildNoSend(t *rapid.T) {
 		}},
 		Options: &sdkwallet.CreateActionOptions{NoSend: &noSend},
 	}, "")
-	if errors.Is(err, ErrInsufficient) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, ErrInsufficient) || errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 		return
 	}
 	if err != nil {

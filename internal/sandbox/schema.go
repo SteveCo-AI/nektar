@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -17,7 +19,126 @@ const (
 	MaxSkillSchemaBytes = 32 << 10
 	// MaxSkillSchemaDepth caps recursive schema/payload nesting depth to prevent stack exhaustion.
 	MaxSkillSchemaDepth = 16
+	// MaxDefaultObjectKeys caps object property fan-out per JSON object before heap materialization.
+	MaxDefaultObjectKeys = 512
+	// MaxDefaultArrayItems caps array element fan-out per JSON array before heap materialization.
+	MaxDefaultArrayItems = 4096
 )
+
+var (
+	compiledPatternMu    sync.RWMutex
+	compiledPatternCache = make(map[string]*regexp.Regexp, 64)
+)
+
+func cachedCompileRE2(pat string) (*regexp.Regexp, error) {
+	compiledPatternMu.RLock()
+	re, ok := compiledPatternCache[pat]
+	compiledPatternMu.RUnlock()
+	if ok {
+		return re, nil
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, err
+	}
+	compiledPatternMu.Lock()
+	if len(compiledPatternCache) >= 512 {
+		clear(compiledPatternCache)
+	}
+	compiledPatternCache[pat] = re
+	compiledPatternMu.Unlock()
+	return re, nil
+}
+
+// scanJSONBounds validates nesting depth (<= MaxSkillSchemaDepth), object key count (<= MaxDefaultObjectKeys),
+// and array element count (<= MaxDefaultArrayItems) in streaming O(N) token pass BEFORE Decode allocates AST maps/slices.
+func scanJSONBounds(payload []byte) error {
+	type frame struct {
+		isArray   bool
+		expectKey bool
+		count     int
+	}
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	stack := make([]frame, 0, MaxSkillSchemaDepth+1)
+	sawRoot := false
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("invalid json payload: %w", err)
+		}
+		if len(stack) == 0 && sawRoot {
+			return errors.New("unexpected trailing tokens after JSON value")
+		}
+		if d, isDelim := tok.(json.Delim); isDelim {
+			switch d {
+			case '{':
+				if len(stack) > 0 {
+					top := &stack[len(stack)-1]
+					if top.isArray {
+						top.count++
+						if top.count > MaxDefaultArrayItems {
+							return fmt.Errorf("json array exceeds %d-item safety cap", MaxDefaultArrayItems)
+						}
+					} else {
+						top.expectKey = true
+					}
+				}
+				if len(stack)+1 > MaxSkillSchemaDepth {
+					return fmt.Errorf("json nesting depth exceeds %d", MaxSkillSchemaDepth)
+				}
+				stack = append(stack, frame{isArray: false, expectKey: true})
+			case '[':
+				if len(stack) > 0 {
+					top := &stack[len(stack)-1]
+					if top.isArray {
+						top.count++
+						if top.count > MaxDefaultArrayItems {
+							return fmt.Errorf("json array exceeds %d-item safety cap", MaxDefaultArrayItems)
+						}
+					} else {
+						top.expectKey = true
+					}
+				}
+				if len(stack)+1 > MaxSkillSchemaDepth {
+					return fmt.Errorf("json nesting depth exceeds %d", MaxSkillSchemaDepth)
+				}
+				stack = append(stack, frame{isArray: true})
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				if len(stack) == 0 {
+					sawRoot = true
+				}
+			}
+			continue
+		}
+		if len(stack) == 0 {
+			sawRoot = true
+			continue
+		}
+		top := &stack[len(stack)-1]
+		if top.isArray {
+			top.count++
+			if top.count > MaxDefaultArrayItems {
+				return fmt.Errorf("json array exceeds %d-item safety cap", MaxDefaultArrayItems)
+			}
+		} else if top.expectKey {
+			top.count++
+			if top.count > MaxDefaultObjectKeys {
+				return fmt.Errorf("json object exceeds %d-property safety cap", MaxDefaultObjectKeys)
+			}
+			top.expectKey = false
+		} else {
+			top.expectKey = true
+		}
+	}
+	return nil
+}
 
 // ValidateJSONSchemaDefinition checks that a skill's declarative JSON Schema is well-formed,
 // bounded in size and depth, free of remote `$ref` lookups, and uses only valid linear-time RE2 patterns.
@@ -47,6 +168,9 @@ func ValidateAgainstJSONSchema(schemaRaw json.RawMessage, payload []byte) error 
 	trimmedSchema := bytes.TrimSpace(schemaRaw)
 	if len(trimmedSchema) == 0 || bytes.Equal(trimmedSchema, []byte("null")) {
 		return nil
+	}
+	if err := scanJSONBounds(payload); err != nil {
+		return err
 	}
 	var schema map[string]any
 	sDec := json.NewDecoder(bytes.NewReader(trimmedSchema))
@@ -381,7 +505,7 @@ func checkJSONString(schema map[string]any, s, path string) error {
 		return fmt.Errorf("%s: string length %d > maxLength %d", path, n, maxL)
 	}
 	if pat, ok := schema["pattern"].(string); ok && pat != "" {
-		re, err := regexp.Compile(pat)
+		re, err := cachedCompileRE2(pat)
 		if err != nil {
 			return fmt.Errorf("%s: invalid pattern: %w", path, err)
 		}

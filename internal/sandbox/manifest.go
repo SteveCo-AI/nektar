@@ -111,8 +111,9 @@ type SkillManifest struct {
 	OutputRegex            string          `json:"outputRegex,omitempty"`            // linear-time Go-RE2 pattern
 	CallPriceSats          uint64          `json:"callPriceSats,omitempty"`          // Pay-Per-Call price in sats
 	ZeroConfMaxSats        uint64          `json:"zeroConfMaxSats,omitempty"`        // max 0-conf price before mined escalation
-	SellerPubHex           string          `json:"sellerPubHex,omitempty"`           // BRC-29 payee identity pubkey
-	SellerBboxPubHex       string          `json:"sellerBboxPubHex,omitempty"`       // tm_bbox recipient pubkey (MarketSigner)
+	SellerPubHex           string            `json:"sellerPubHex,omitempty"`           // BRC-29 payee identity pubkey
+	RoyaltySplits          []core.PayeeShare `json:"royaltySplits,omitempty"`          // optional multi-payee basis-point revenue splits
+	SellerBboxPubHex       string            `json:"sellerBboxPubHex,omitempty"`       // tm_bbox recipient pubkey (MarketSigner)
 	SellerBboxOffice       string          `json:"sellerBboxOffice,omitempty"`       // tm_bbox office name
 	ExecutionMode          string          `json:"executionMode,omitempty"`          // hosted | tee-only | both
 	AllowedMeasurementsHex []string        `json:"allowedMeasurementsHex,omitempty"` // AMD SEV-SNP SHA-384 pinning

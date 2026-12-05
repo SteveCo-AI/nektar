@@ -174,6 +174,22 @@
   const claimable = $derived(s.claimable ?? [])
   const filteredBoxes = $derived(boxes.filter((b) => !q || `${b.name} ${(b.domains ?? []).join(' ')}`.toLowerCase().includes(q)))
 
+  function sellerBadge(pubHex?: string): { label: string; tone: 'green' | 'amber' | 'red' } {
+    const p = (pubHex ?? '').trim().toLowerCase()
+    const rep = s.reputation
+    if (!p || !rep) return { label: 'Sandbox ≤50 sats', tone: 'amber' }
+    if ((rep.sybilOrSlashed ?? []).includes(p)) return { label: 'Slashed', tone: 'red' }
+    const v = (rep.vectors ?? []).find((r) => r.subjectPub?.toLowerCase() === p)
+    if ((rep.trustedSellers ?? []).includes(p)) {
+      const bp = v?.eigenTrustBp ? ` · ${Math.round(v.eigenTrustBp / 100)}%` : ''
+      return { label: `Trusted${bp}`, tone: 'green' }
+    }
+    if (v && v.settledVolumeSats && v.settledVolumeSats > 0) {
+      return { label: `${fmtCompactSats(v.settledVolumeSats)} sats vol`, tone: 'amber' }
+    }
+    return { label: 'Sandbox ≤50 sats', tone: 'amber' }
+  }
+
   async function runBuy(e?: Event) {
     e?.preventDefault()
     if (!buyQuestion.trim() || busy) return
@@ -463,10 +479,11 @@
             </div>
           {/each}
           {#each peers as p (p.pub)}
+            {@const badge = sellerBadge(p.pub)}
             <div class="row-item">
               <button type="button" class="row-main" onclick={() => onInspectPeer(p)}>
                 <div class="row-top">
-                  <span class="row-title">{peerDisplay(p)}</span>
+                  <span class="row-title">{peerDisplay(p)} <span class={`pill-trust ${badge.tone}`} title={s.reputation?.advisoryNote ?? 'Settlement-bound peer reputation (advisory, never objective truth)'}>{badge.label}</span></span>
                   <span class="row-meta">
                     {#if p.sellDomains?.length}{(p.sellDomains ?? []).slice(0, 3).map((d) => `#${d}`).join(' ')}{/if}
                     {p.publicUrl ? ' · direct' : ' · hub relay'}
@@ -489,10 +506,11 @@
       {:else}
         <div class="rows">
           {#each filteredBoxes as b (b.name + b.version)}
+            {@const badge = sellerBadge(b.sellerPub)}
             <div class="row-item">
               <div class="row-main">
                 <div class="row-top">
-                  <span class="row-title">{b.name} <span class="mut">v{b.version}</span></span>
+                  <span class="row-title">{b.name} <span class="mut">v{b.version}</span> <span class={`pill-trust ${badge.tone}`} title={s.reputation?.advisoryNote ?? 'Settlement-bound peer reputation (advisory, never objective truth)'}>{badge.label}</span></span>
                   <span class="row-meta"><span class="amber num">{fmtSats(b.callPriceSats)} sats/call</span> · {b.executionMode}</span>
                 </div>
               </div>
@@ -650,6 +668,10 @@
   .amber { color: var(--amber); }
   .bad { color: var(--bad); }
   .mut { color: var(--mut); }
+  .pill-trust { display: inline-block; margin-left: 0.4rem; padding: 0.08rem 0.42rem; border-radius: 999px; font-size: 11px; font-weight: 500; border: 1px solid var(--line2); vertical-align: middle; }
+  .pill-trust.green { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
+  .pill-trust.amber { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 45%, transparent); }
+  .pill-trust.red { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 55%, transparent); }
 
   @media (max-width: 720px) {
     .page { padding: 1.1rem 1rem 2rem; }

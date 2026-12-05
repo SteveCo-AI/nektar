@@ -124,6 +124,10 @@ func (tb *Toolbox) ExecPublishSkill(ctx context.Context, in PublishSkillToolInpu
 		return nil, err
 	}
 	if tb.broker != nil {
+		if bErr := tb.broker.PublishBoxAd(ctx, *entry); bErr != nil {
+			// Non-fatal when postage is warming up; AnnounceSelf will republish on next tick.
+			_ = bErr
+		}
 		_, _ = tb.broker.AnnounceSelf(ctx)
 	}
 	return entry, nil

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/contracts"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -111,7 +113,37 @@ func (e *Engine) buyerBroadcastPayment(rctx context.Context, dealID string, chos
 	if err != nil || res.PreBroadcastErr != "" {
 		return res, err
 	}
-	return e.finalizeBuyerPayResult(rctx, dealID, now, res), nil
+	res = e.finalizeBuyerPayResult(rctx, dealID, now, res)
+	if res.TxID != "" && e.mem != nil && e.mem.DB() != nil {
+		outboxBytes, _ := json.Marshal(PurchaseDeliveryObligationPayload{
+			DealID:         dealID,
+			Offer:          chosen,
+			PayTxID:        res.TxID,
+			PayBEEFHex:     res.PayBEEFHex,
+			OutputIndex:    res.OutputIndex,
+			DerivPrefix:    res.DerivPrefix,
+			DerivSuffix:    res.DerivSuffix,
+			SenderKey:      res.SenderKey,
+			DeferredNoSend: res.DeferredNoSend,
+		})
+		_ = e.mem.DB().UpsertObligation(store.ObligationRecord{ //nolint:contextcheck // store.DB has no ctx
+			ID:           ObligationID(dealID, ObligationDeliverPurchase),
+			DealID:       dealID,
+			Role:         "buyer",
+			Kind:         ObligationDeliverPurchase,
+			Counterparty: chosen.Pub,
+			AmountSats:   chosen.PriceSats,
+			TxID:         res.TxID,
+			DeadlineUnix: now + 7200,
+			Status:       "open",
+			PayloadJSON:  outboxBytes,
+		})
+		if os.Getenv("NEKTAR_CRASH_AFTER_BUYER_BROADCAST") == "1" {
+			_ = e.mem.DB().Close()
+			os.Exit(137)
+		}
+	}
+	return res, nil
 }
 
 func (e *Engine) finalizeBuyerPayResult(rctx context.Context, dealID string, now int64, res buyerPayResult) buyerPayResult {
@@ -461,6 +493,9 @@ func (e *Engine) fundEscrowFromWallet(rctx context.Context, dctx buyerEscrowDeal
 func (e *Engine) buyerBroadcastBRC29Payment(rctx context.Context, dealID string, chosen bstack.OfferAd, chosenJSON []byte, now int64) (buyerPayResult, error) {
 	db := e.mem.DB()
 	buyMeta := nwallet.ActionBuyKnowledge(chosen.OfferID, chosen.PriceSats)
+	if len(chosen.RoyaltySplits) > 0 && e.mem.Chain().Engine() != nil {
+		return e.buyerBroadcastMultiPayeeBRC29(rctx, dealID, chosen, chosenJSON, buyMeta.Description, now)
+	}
 	builtTx, fee, spend, sendRes, alreadyBroadcast, bErr := e.mem.Chain().BuildBRC29Tx(rctx, chosen.PayIdentityKey, chosen.PriceSats, buyMeta.Description)
 	if bErr != nil {
 		if errors.Is(bErr, nwallet.ErrBroadcastUnknown) {
@@ -588,8 +623,19 @@ func (e *Engine) buyerDeliverPurchase(rctx context.Context, dealID string, chose
 		e.reconcileDeferredNoSendDelivery(rctx, payRes.TxID, pResp, dErr)
 	}
 	if dErr != nil {
-		// Propagate error so go-workflows retries transient HTTP/hub delivery hiccups cleanly (RT-3)!
+		var stErr directPurchaseStatusError
+		if payRes.DeferredNoSend && errors.As(dErr, &stErr) && stErr.statusCode >= 400 && stErr.statusCode < 500 {
+			if e.mem != nil && e.mem.DB() != nil {
+				_ = e.mem.DB().FulfillObligation(ObligationID(dealID, ObligationDeliverPurchase)) //nolint:contextcheck // store.DB has no ctx
+			}
+		} else if e.mem != nil && e.mem.DB() != nil {
+			_ = e.mem.DB().UpdateObligationStatus(ObligationID(dealID, ObligationDeliverPurchase), "open", dErr.Error(), true) //nolint:contextcheck // store.DB has no ctx
+		}
+		// Propagate error so outbox recovery retries transient HTTP/hub delivery hiccups cleanly (RT-3)!
 		return buyerDeliverResult{NowUnix: now, DeliveryErr: dErr.Error()}, dErr
+	}
+	if e.mem != nil && e.mem.DB() != nil {
+		_ = e.mem.DB().FulfillObligation(ObligationID(dealID, ObligationDeliverPurchase)) //nolint:contextcheck // store.DB has no ctx
 	}
 	out := buyerDeliverResult{NowUnix: now}
 	if pResp == nil {
@@ -663,4 +709,150 @@ func mergeDealOrNew(db *store.DB, rec store.DealRecord) store.DealRecord {
 		return mergeExistingDealFields(rec, existing)
 	}
 	return rec
+}
+
+func (e *Engine) buyerBroadcastMultiPayeeBRC29(rctx context.Context, dealID string, chosen bstack.OfferAd, chosenJSON []byte, desc string, now int64) (buyerPayResult, error) {
+	resolved, err := core.ComputePayeeOutputs(chosen.PriceSats, chosen.PayIdentityKey, chosen.RoyaltySplits)
+	if err != nil {
+		return buyerPayResult{NowUnix: now, PreBroadcastErr: err.Error()}, nil
+	}
+	prefixB64, suffixB64, nErr := randomBRC29PairB64()
+	if nErr != nil {
+		return buyerPayResult{}, nErr
+	}
+	recipients := make([]nwallet.SendArgs, len(resolved))
+	for i, ro := range resolved {
+		sfx := suffixB64
+		if ro.Rank > 0 {
+			sfx = core.RankDerivationSuffixB64(suffixB64, ro.Rank)
+		}
+		recipients[i] = nwallet.SendArgs{
+			ToIdentityKey:    ro.RecipientPubHex,
+			DerivationPrefix: prefixB64,
+			DerivationSuffix: sfx,
+			Satoshis:         ro.Satoshis,
+			Description:      desc,
+		}
+	}
+	manyRes, sErr := e.mem.Chain().SendMany(rctx, recipients, desc, []string{"market", "multi-payee", "deal:" + dealID}, false)
+	if sErr != nil {
+		if errors.Is(sErr, nwallet.ErrBroadcastUnknown) {
+			return buyerPayResult{}, sErr
+		}
+		return buyerPayResult{NowUnix: now, PreBroadcastErr: sErr.Error()}, nil
+	}
+	senderPub := e.mem.Chain().IdentityPubHex()
+	outIdx := uint32(0)
+	if len(manyRes.Outputs) > 0 {
+		outIdx = manyRes.Outputs[0].OutputIndex
+	}
+	db := e.mem.DB()
+	if err := db.SaveDealWithObligations(mergeDealOrNew(db, store.DealRecord{ //nolint:contextcheck // store.DB has no ctx
+		DealID:             dealID,
+		Role:               "buyer",
+		Status:             "paid_awaiting_reveal",
+		ChosenOfferJSON:    chosenJSON,
+		CounterpartyPub:    chosen.Pub,
+		PriceSats:          chosen.PriceSats,
+		PaymentTxID:        manyRes.TxID,
+		PaymentBEEF:        manyRes.BEEF,
+		PaymentOutputIndex: outIdx,
+		PaymentDerivPrefix: prefixB64,
+		PaymentDerivSuffix: suffixB64,
+		PaymentSenderKey:   senderPub,
+		UpdatedAt:          now,
+	}), buildRevealObligationRecord(dealID, chosen.Pub, manyRes.TxID, chosen.PriceSats, now, nil)); err != nil {
+		return buyerPayResult{}, err
+	}
+	return buyerPayResult{
+		NowUnix:     now,
+		TxID:        manyRes.TxID,
+		PayBEEFRaw:  manyRes.BEEF,
+		OutputIndex: outIdx,
+		DerivPrefix: prefixB64,
+		DerivSuffix: suffixB64,
+		SenderKey:   senderPub,
+	}, nil
+}
+
+// RetryPendingPurchaseDeliveries drains open `deliver_purchase` outbox obligations persisted after
+// BuyerBroadcastPayment so crashes, restarts, or transient Hub 502s complete settlement with zero lost sats.
+func (e *Engine) RetryPendingPurchaseDeliveries(ctx context.Context) int {
+	if e == nil || e.mem == nil || e.mem.DB() == nil || e.getBroker() == nil {
+		return 0
+	}
+	db := e.mem.DB()
+	openObs, err := db.ListOpenObligations()
+	if err != nil || len(openObs) == 0 {
+		return 0
+	}
+	recovered := 0
+	acts := &workflowActivities{eng: e}
+	for _, ob := range openObs {
+		if ctx.Err() != nil {
+			break
+		}
+		if ob.Kind != ObligationDeliverPurchase || len(ob.PayloadJSON) == 0 {
+			continue
+		}
+		if existing, gErr := db.GetDeal(ob.DealID); gErr == nil && existing.Status == "settled" {
+			_ = db.FulfillObligation(ob.ID)
+			continue
+		}
+		var p PurchaseDeliveryObligationPayload
+		if json.Unmarshal(ob.PayloadJSON, &p) != nil || p.PayTxID == "" {
+			continue
+		}
+		rawBEEF, _ := hex.DecodeString(p.PayBEEFHex)
+		if len(rawBEEF) == 0 {
+			if existing, gErr := db.GetDeal(ob.DealID); gErr == nil {
+				rawBEEF = existing.PaymentBEEF
+				if p.PayBEEFHex == "" && len(rawBEEF) > 0 {
+					p.PayBEEFHex = hex.EncodeToString(rawBEEF)
+				}
+			}
+		}
+		var ep *EscrowObligationPayload
+		if escOb, eErr := db.GetObligation(ObligationID(ob.DealID, ObligationRevealOwed)); eErr == nil && len(escOb.PayloadJSON) > 0 {
+			var parsedEP EscrowObligationPayload
+			if json.Unmarshal(escOb.PayloadJSON, &parsedEP) == nil && parsedEP.EscrowTxID != "" {
+				ep = &parsedEP
+			}
+		}
+		delivRes, dErr := e.buyerDeliverPurchase(ctx, ob.DealID, p.Offer, buyerPayResult{
+			NowUnix:        time.Now().Unix(),
+			TxID:           p.PayTxID,
+			PayBEEFHex:     p.PayBEEFHex,
+			PayBEEFRaw:     rawBEEF,
+			OutputIndex:    p.OutputIndex,
+			DerivPrefix:    p.DerivPrefix,
+			DerivSuffix:    p.DerivSuffix,
+			SenderKey:      p.SenderKey,
+			EscrowPayload:  ep,
+			DeferredNoSend: p.DeferredNoSend,
+		})
+		if dErr != nil {
+			continue
+		}
+		recovered++
+		if delivRes.ImmediateClaim != nil {
+			var want bstack.WantAd
+			var targetShard string
+			if dealRec, gErr := db.GetDeal(ob.DealID); gErr == nil {
+				targetShard = dealRec.Shard
+				if len(dealRec.WantJSON) > 0 {
+					_ = json.Unmarshal(dealRec.WantJSON, &want)
+				}
+			}
+			_, _ = acts.BuyerVerifyAndCommit(ctx, buyerVerifyInput{
+				DealID:      ob.DealID,
+				Want:        want,
+				TargetShard: targetShard,
+				Chosen:      p.Offer,
+				PaymentTxID: p.PayTxID,
+				Sig:         *delivRes.ImmediateClaim,
+			})
+		}
+	}
+	return recovered
 }

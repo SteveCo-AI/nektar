@@ -37,7 +37,7 @@ func TestKindAttestationWireAndLookup(t *testing.T) {
 		OntologyID:      hex.EncodeToString(ont[:]),
 		DealID:          "deal-42",
 		DealReceiptHash: hex.EncodeToString(h2[:]),
-		Token:           "nektarrep1.AQIDBAUGBwgJCgsMDQ4PEBESExQ",
+		Token:           "nektarrep2.AQIDBAUGBwgJCgsMDQ4PEBESExQ",
 		CompositeBP:     9100,
 		Exp:             now.Add(24 * time.Hour).UnixMilli(),
 	}

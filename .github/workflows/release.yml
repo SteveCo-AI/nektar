@@ -75,6 +75,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -107,10 +108,19 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            VERSION=${{ github.ref_type == 'tag' && github.ref_name || '0.1.0' }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || 'unknown' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4831da5e9b6a # v3.8.1
+        if: startsWith(github.ref, 'refs/tags/')
+      - name: sign container image digest with Keyless Sigstore Cosign
+        if: startsWith(github.ref, 'refs/tags/')
+        run: cosign sign --yes "ghcr.io/${{ github.repository_owner }}/nektar@${{ steps.build.outputs.digest }}"
       - name: write immutable image digest artifact
         run: printf '%s\n' '${{ steps.build.outputs.digest }}' > image-digest.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -125,6 +135,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -159,10 +170,19 @@ jobs:
           file: ./Dockerfile.hub
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            VERSION=${{ github.ref_type == 'tag' && github.ref_name || '0.1.0' }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ github.event.head_commit.timestamp || 'unknown' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4831da5e9b6a # v3.8.1
+        if: startsWith(github.ref, 'refs/tags/')
+      - name: sign hub image digest with Keyless Sigstore Cosign
+        if: startsWith(github.ref, 'refs/tags/')
+        run: cosign sign --yes "ghcr.io/${{ github.repository_owner }}/nektar-hub@${{ steps.build.outputs.digest }}"
       - name: write immutable hub image digest artifact
         run: printf '%s\n' '${{ steps.build.outputs.digest }}' > hub-image-digest.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -185,6 +205,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 1
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -193,18 +214,33 @@ jobs:
       - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
         with:
           go-version-file: go.mod
-      - name: build static binary (CGO_ENABLED=0)
+      - name: build reproducible static binary (CGO_ENABLED=0, SOURCE_DATE_EPOCH)
         env:
           CGO_ENABLED: '0'
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          RAW_REF_NAME: ${{ github.ref_name }}
+          RAW_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          BUILD_DATE="$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ)"
+          VERSION="${RAW_REF_NAME#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+ ]]; then
+            VERSION="0.1.0"
+          fi
+          COMMIT="${RAW_SHA::12}"
           mkdir -p dist
-          go build -trimpath -ldflags="-s -w" -o "dist/nektar${{ matrix.ext }}" ./cmd/nektar
+          go build -trimpath -buildvcs=false \
+            -ldflags="-s -w -buildid= -X github.com/kryptokrates/nektar/internal/buildinfo.Version=${VERSION} -X github.com/kryptokrates/nektar/internal/buildinfo.Commit=${COMMIT} -X github.com/kryptokrates/nektar/internal/buildinfo.Date=${BUILD_DATE}" \
+            -o "dist/nektar${{ matrix.ext }}" ./cmd/nektar
+          touch -d "@$SOURCE_DATE_EPOCH" "dist/nektar${{ matrix.ext }}"
           if [ "${{ matrix.goos }}" = "windows" ]; then
-            (cd dist && zip -q "../${{ matrix.archive }}" "nektar${{ matrix.ext }}")
+            (cd dist && TZ=UTC zip -X -q "../${{ matrix.archive }}" "nektar${{ matrix.ext }}")
           else
-            tar -czf "${{ matrix.archive }}" -C dist "nektar${{ matrix.ext }}"
+            tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
+              -cf - -C dist "nektar${{ matrix.ext }}" | gzip -n > "${{ matrix.archive }}"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -217,16 +253,65 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@0aaccfd150d50ccaeb58ebd88d36e91967a5f35b # v5.4.0
+        with:
+          go-version-file: go.mod
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: 'nektar-*'
           merge-multiple: true
-      - name: generate SHA256SUMS & upload static binaries to GitHub Release
+      - uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4831da5e9b6a # v3.8.1
+      - name: generate SHA256SUMS, sign with Cosign (+ Ed25519 when secret configured) & upload to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
+          ED25519_PRIV_HEX: ${{ secrets.NEKTAR_RELEASE_ED25519_PRIV_HEX }}
         run: |
-          sha256sum nektar-*.tar.gz nektar-*.zip > SHA256SUMS
+          set -euo pipefail
+          LC_ALL=C sha256sum nektar-*.tar.gz nektar-*.zip | sort -k2 > SHA256SUMS
+          cp SHA256SUMS checksums.txt
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          EXTRA_FILES=(SHA256SUMS checksums.txt SHA256SUMS.sigstore.json)
+          if [ -n "$ED25519_PRIV_HEX" ]; then
+            go run -e - <<'EOF'
+          package main
+          import (
+            "crypto/ed25519"
+            "encoding/hex"
+            "os"
+          )
+          func main() {
+            seedOrPriv, err := hex.DecodeString(os.Getenv("ED25519_PRIV_HEX"))
+            if err != nil { panic(err) }
+            var priv ed25519.PrivateKey
+            if len(seedOrPriv) == ed25519.SeedSize {
+              priv = ed25519.NewKeyFromSeed(seedOrPriv)
+            } else {
+              priv = ed25519.PrivateKey(seedOrPriv)
+            }
+            sums, err := os.ReadFile("SHA256SUMS")
+            if err != nil { panic(err) }
+            sig := ed25519.Sign(priv, sums)
+            if err := os.WriteFile("SHA256SUMS.ed25519", []byte(hex.EncodeToString(sig)+"\n"), 0644); err != nil { panic(err) }
+          }
+          EOF
+            tar -xzf nektar-linux-amd64.tar.gz nektar
+            ./nektar version --verify-sums SHA256SUMS SHA256SUMS.ed25519
+            rm -f nektar
+            EXTRA_FILES+=(SHA256SUMS.ed25519)
+          fi
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes
-          gh release upload "$TAG" nektar-*.tar.gz nektar-*.zip SHA256SUMS --clobber
+          gh release upload "$TAG" nektar-*.tar.gz nektar-*.zip "${EXTRA_FILES[@]}" --clobber
+      - name: generate GitHub SLSA Build Provenance Attestations
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517eb1f2 # v2.2.3
+        with:
+          subject-path: |
+            nektar-*.tar.gz
+            nektar-*.zip
+            SHA256SUMS

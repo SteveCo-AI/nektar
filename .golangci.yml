@@ -71,8 +71,6 @@ linters:
         - (*crypto/hmac.digest).Write
         - binary.Write
         - (net/http.ResponseWriter).Write
-        - (*github.com/cockroachdb/pebble.Batch).Set
-        - (*github.com/cockroachdb/pebble.Batch).Delete
     unparam:
       check-exported: false
     revive:

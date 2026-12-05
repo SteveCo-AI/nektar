@@ -2,6 +2,7 @@ package module
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"strings"
@@ -11,7 +12,11 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bcommon/bwallet"
+	"github.com/lightwebinc/bcommon/carrier"
 	bmodule "github.com/lightwebinc/bcommon/module"
 	"github.com/lightwebinc/bcommon/termsroute"
 
@@ -99,9 +104,9 @@ func TestNektarModuleMountCarrierAdmitAndPricedClassGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	carrierTx, rawBEEF, err := bstack.BuildMarketCarrierTx(ctx, buyerPriv, wp, nil, 0)
+	carrierTx, rawBEEF, err := buildTestMarketCarrierTx(ctx, buyerPriv, wp)
 	if err != nil {
-		t.Fatalf("BuildMarketCarrierTx: %v", err)
+		t.Fatalf("buildTestMarketCarrierTx: %v", err)
 	}
 	beef, _, err := bstack.ParseCarrierBEEF(rawBEEF)
 	if err != nil {
@@ -152,4 +157,63 @@ func TestNektarModuleMountCarrierAdmitAndPricedClassGate(t *testing.T) {
 	if err != nil || paidAns == nil {
 		t.Fatalf("RouteAnswerer.Answer failed: %v", err)
 	}
+}
+
+func buildTestMarketCarrierTx(ctx context.Context, priv *ec.PrivateKey, p bstack.MarketPayload) (*transaction.Transaction, []byte, error) {
+	payloadBytes, err := bstack.EncodePayload(p)
+	if err != nil {
+		return nil, nil, err
+	}
+	pw, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+		PrivateKey: priv,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	w := &bwallet.Embedded{ProtoWallet: pw}
+	fundLock, err := carrier.FundingLock(ctx, w, bstack.Originator, bstack.MarketCarrierParams)
+	if err != nil {
+		return nil, nil, err
+	}
+	fundTx := transaction.NewTransaction()
+	var anchorHash chainhash.Hash
+	_, _ = rand.Read(anchorHash[:])
+	emptyUnlock := &script.Script{}
+	_ = emptyUnlock.AppendOpcodes(script.OpTRUE)
+	fundTx.AddInput(&transaction.TransactionInput{
+		SourceTXID:       &anchorHash,
+		SourceTxOutIndex: 0,
+		UnlockingScript:  emptyUnlock,
+		SequenceNumber:   transaction.DefaultSequenceNumber,
+	})
+	fundTx.AddOutput(&transaction.TransactionOutput{
+		Satoshis:      1,
+		LockingScript: fundLock,
+	})
+	ftxid := fundTx.TxID()
+	isTx := true
+	sibling := *ftxid
+	sibling[0] ^= 0xff
+	fundTx.MerklePath = &transaction.MerklePath{
+		BlockHeight: 1,
+		Path: [][]*transaction.PathElement{{{
+			Offset: 0,
+			Hash:   ftxid,
+			Txid:   &isTx,
+		}, {
+			Offset: 1,
+			Hash:   &sibling,
+		}}},
+	}
+	carrierTx, err := carrier.Mint(ctx, w, bstack.Originator, bstack.MarketCarrierParams, payloadBytes, fundTx, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	carrierTx.Inputs[0].SourceTransaction = fundTx
+	beef, err := carrierTx.AtomicBEEF(false)
+	if err != nil {
+		return nil, nil, err
+	}
+	return carrierTx, beef, nil
 }

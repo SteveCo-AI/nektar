@@ -221,7 +221,18 @@ func TestObligationsLifecycleAndBookReconciliation(t *testing.T) {
 		PriceSats:       150,
 	})
 	_, _ = cleanMem.DB().AddDailySpend("market_daily_spend", 150)
-	_ = cleanMem.DB().RecordReputation(sellerPub, true, 150)
+	_ = cleanMem.DB().UpsertReputation6D(store.Reputation6DRow{
+		Net:               "memory",
+		SubjectPub:        sellerPub,
+		OntologyID:        "global",
+		SubjectRole:       store.RepSubjectSeller,
+		AccBP:             8500,
+		DispBP:            10000,
+		CompositeBP:       8500,
+		DirectDeals:       1,
+		AttestCount:       1,
+		SettledVolumeSats: 150,
+	})
 
 	cleanRep, err := ReconcileBooks(cleanMem.DB(), nil, time.Now())
 	if err != nil {

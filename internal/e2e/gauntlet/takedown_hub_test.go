@@ -1,0 +1,188 @@
+package gauntlet_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+
+	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/stretchr/testify/require"
+
+	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/chain"
+	"github.com/kryptokrates/nektar/internal/market"
+	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/policy"
+)
+
+// TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection executes Scenario 5 of the Mainnet Chaos Gauntlet:
+//  1. Spins up Hub 1 ("Hetzner") + Hub 2 ("GCP") with BRC-88 GASP peer sync + ChirpHost object serving.
+//  2. Two independent Sellers publish `good/capsule` and `illegal/capsule` onto Hub 1 -> Hub 2 syncs both via GASP!
+//  3. Operator executes an EU DSA takedown (`HTTP 451`) on Hub 1 for `illegal/capsule` (both `txid:` tombstone on
+//     Hub 1 and `sha256:` CHIRP blob block) while Hub 2 STILL temporarily holds `illegal/capsule`!
+//  4. Runs 3 bidirectional GASP sync rounds (`Hub 1 <-> Hub 2`) -> proves:
+//     - Hub 1 `.beef` file for the illegal tx is physically purged from disk
+//     - Hub 1 NEVER resurrects `illegal/capsule` from Hub 2 across repeated GASP rounds
+//     - Fetching the blocked CHIRP blob returns `HTTP 451 Unavailable For Legal Reasons` + RFC 7725 `Link` header
+//     - `good/capsule` remains 100% queryable and intact on both Hub 1 and Hub 2!
+func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T) {
+	t.Setenv("NEKTAR_ALLOW_LOCAL_PEERS", "1")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	shared := chain.NewSharedMemoryChain()
+	dl1 := policy.NewDenyList(filepath.Join(t.TempDir(), "hetzner-deny.txt"), "https://nektar.run/legal/takedown", "abuse@nektar.run")
+	dl2 := policy.NewDenyList(filepath.Join(t.TempDir(), "gcp-deny.txt"), "https://nektar.run/legal/takedown", "abuse@nektar.run")
+
+	hub1 := openGauntletNode(t, ctx, gauntletNodeOpts{
+		name:     "overlay1-hetzner",
+		shared:   shared,
+		withHub:  true,
+		denyList: dl1,
+		withHTTP: true,
+	})
+	hub2 := openGauntletNode(t, ctx, gauntletNodeOpts{
+		name:      "overlay2-gcp",
+		shared:    shared,
+		withHub:   true,
+		gaspPeers: []string{hub1.hubTS.URL},
+		denyList:  dl2,
+		withHTTP:  true,
+	})
+
+	// Also mount ChirpHost with dl1 to verify HTTP 451 + RFC 7725 Link header on blocked sha256 blobs!
+	chirp1, err := bstack.NewChirpHost(ctx, t.TempDir(), "", nil)
+	require.NoError(t, err)
+	chirp1.SetDenyList(dl1)
+	chirpMux := http.NewServeMux()
+	chirp1.RegisterRoutes(chirpMux)
+	chirpTS := httptest.NewServer(chirpMux)
+	defer chirpTS.Close()
+
+	goodBlob := []byte("clean verifiable European energy grid research capsule")
+	badBlob := []byte("compromised abusive payload subject to EU DSA takedown notice #2026-99")
+	goodRoot, _, err := bstack.StoreChirpWithHashes(ctx, chirpTS.URL, bstack.NewMemoryObjectStore(), [][]byte{goodBlob})
+	require.NoError(t, err)
+	badRoot, _, err := bstack.StoreChirpWithHashes(ctx, chirpTS.URL, bstack.NewMemoryObjectStore(), [][]byte{badBlob})
+	require.NoError(t, err)
+	goodSum := sha256.Sum256(goodBlob)
+	badSum := sha256.Sum256(badBlob)
+	goodSHA := hex.EncodeToString(goodSum[:])
+	badSHA := hex.EncodeToString(badSum[:])
+
+	// Two independent Sellers publish OfferAds onto Hub 1 (`domains: ["science"]` and `["contraband"]`).
+	sellerGood := openGauntletNode(t, ctx, gauntletNodeOpts{
+		name:     "seller-good",
+		shared:   shared,
+		hubURLs:  []string{hub1.hubTS.URL},
+		withHTTP: true,
+	})
+	sellerBad := openGauntletNode(t, ctx, gauntletNodeOpts{
+		name:     "seller-bad",
+		shared:   shared,
+		hubURLs:  []string{hub1.hubTS.URL},
+		withHTTP: true,
+	})
+
+	_, err = sellerGood.mem.Remember(ctx, memory.RememberInput{
+		Shard:      "good/capsule",
+		Text:       "Clean European energy research.",
+		Source:     "good",
+		AutoAnchor: true,
+	})
+	require.NoError(t, err)
+	goodArm, err := sellerGood.broker.ArmSell(ctx, market.SellInput{
+		Shard:     "good/capsule",
+		Domains:   []string{"science"},
+		PriceSats: 120,
+		AllowRaw:  true,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, goodArm.OfferTxID)
+
+	_, err = sellerBad.mem.Remember(ctx, memory.RememberInput{
+		Shard:      "bad/capsule",
+		Text:       "Abusive contraband listing.",
+		Source:     "bad",
+		AutoAnchor: true,
+	})
+	require.NoError(t, err)
+	badArm, err := sellerBad.broker.ArmSell(ctx, market.SellInput{
+		Shard:     "bad/capsule",
+		Domains:   []string{"contraband"},
+		PriceSats: 120,
+		AllowRaw:  true,
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, badArm.OfferTxID)
+
+	// 1. Sync Hub 2 from Hub 1 via BRC-88 GASP -> both ads replicate cleanly to Hub 2!
+	syncRes1, err := hub2.hubNode.SyncFromPeer(ctx, hub1.hubTS.URL)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, syncRes1.Admitted, 2)
+	require.Equal(t, 1, countHubOffersForDomain(t, ctx, hub2, "science"))
+	require.Equal(t, 1, countHubOffersForDomain(t, ctx, hub2, "contraband"))
+
+	// 2. Execute EU Takedown on Hub 1 (`Tombstone("txid:<badOfferTxID>")` + `sha256:<badSHA>`) BEFORE Hub 2 tombstones!
+	_, err = hub1.hubNode.Tombstone(ctx, "txid:"+badArm.OfferTxID, "DSA Takedown #2026-99", false)
+	require.NoError(t, err)
+	_, err = dl1.AddRule("sha256:"+badSHA, "DSA Takedown #2026-99", false)
+	require.NoError(t, err)
+
+	// Verify `.beef` file on Hub 1 disk was physically removed!
+	badBeefGlob, _ := filepath.Glob(filepath.Join(hub1.hubNode.DataDir(), "overlay", "blobs", "*", badArm.OfferTxID+".beef"))
+	require.Empty(t, badBeefGlob, "tombstoned .beef file must be deleted from Hub 1 disk")
+
+	// Verify Hub 1 immediately hides `contraband` while preserving `science`!
+	require.Equal(t, 0, countHubOffersForDomain(t, ctx, hub1, "contraband"))
+	require.Equal(t, 1, countHubOffersForDomain(t, ctx, hub1, "science"))
+
+	// Verify ChirpHost returns HTTP 451 + RFC 7725 Link header on blocked blob while serving good blob 200 OK!
+	badObjURL := chirpTS.URL + "/chirp/v1/" + hex.EncodeToString(badRoot[:]) + "/objects/" + badSHA
+	badResp, err := http.Get(badObjURL)
+	require.NoError(t, err)
+	_ = badResp.Body.Close()
+	require.Equal(t, http.StatusUnavailableForLegalReasons, badResp.StatusCode)
+	require.Contains(t, badResp.Header.Get("Link"), `rel="blocked-by"`)
+
+	goodObjURL := chirpTS.URL + "/chirp/v1/" + hex.EncodeToString(goodRoot[:]) + "/objects/" + goodSHA
+	goodResp, err := http.Get(goodObjURL)
+	require.NoError(t, err)
+	_ = goodResp.Body.Close()
+	require.Equal(t, http.StatusOK, goodResp.StatusCode)
+
+	// 3. Run 3 GASP sync rounds from Hub 2 (which STILL has `badArm.OfferTxID`!) back into Hub 1 ->
+	//    Hub 1's blobless tombstone + DenyList MUST prevent GASP resurrection!
+	for round := range 3 {
+		res, sErr := hub1.hubNode.SyncFromPeer(ctx, hub2.hubTS.URL)
+		require.NoError(t, sErr, "GASP round %d", round+1)
+		require.Equal(t, 0, countHubOffersForDomain(t, ctx, hub1, "contraband"),
+			"tombstoned txid must NEVER be resurrected by GASP from sibling Hub (round=%d, res=%+v)", round+1, res)
+		require.Equal(t, 1, countHubOffersForDomain(t, ctx, hub1, "science"))
+	}
+
+	// 4. Tombstone on Hub 2 as well -> both replicas return 0 for `contraband` and 1 for `science`!
+	_, err = hub2.hubNode.Tombstone(ctx, "txid:"+badArm.OfferTxID, "DSA Takedown #2026-99", false)
+	require.NoError(t, err)
+	require.Equal(t, 0, countHubOffersForDomain(t, ctx, hub2, "contraband"))
+	require.Equal(t, 1, countHubOffersForDomain(t, ctx, hub2, "science"))
+}
+
+func countHubOffersForDomain(t *testing.T, ctx context.Context, h *gauntletNode, domain string) int {
+	t.Helper()
+	qBytes, _ := json.Marshal(map[string]any{"kind": "offers", "domain": domain})
+	ans, err := h.hubNode.Lookup(ctx, &lookup.LookupQuestion{
+		Service: bstack.LookupService,
+		Query:   qBytes,
+	})
+	require.NoError(t, err)
+	if ans == nil {
+		return 0
+	}
+	return len(ans.Outputs)
+}

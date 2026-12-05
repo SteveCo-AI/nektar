@@ -14,7 +14,7 @@ import (
 
 func TestDefaultSeedHostsBareOrigins(t *testing.T) {
 	seeds := DefaultSeedHosts("testnet")
-	if len(seeds) != 1 || seeds[0] != "https://testnet.nektar.run" {
+	if len(seeds) != 2 || seeds[0] != "https://testnet.nektar.run" || seeds[1] != "https://testnet2.nektar.run" {
 		t.Fatalf("expected bare-origin testnet seed https://testnet.nektar.run, got %v", seeds)
 	}
 	mainSeeds := DefaultSeedHosts("main")

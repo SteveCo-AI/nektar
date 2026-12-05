@@ -70,16 +70,19 @@ func jsonTargets(home string) []jsonTarget {
 	vscodeMCP := filepath.Join(home, ".config", "Code", "User", "mcp.json")
 	zedSettings := filepath.Join(home, ".config", "zed", "settings.json")
 	clineMCP := filepath.Join(home, ".config", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json")
+	rooMCP := filepath.Join(home, ".config", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json")
 	switch runtime.GOOS {
 	case "darwin":
 		claudeDesktop = filepath.Join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
 		vscodeMCP = filepath.Join(home, "Library", "Application Support", "Code", "User", "mcp.json")
 		clineMCP = filepath.Join(home, "Library", "Application Support", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json")
+		rooMCP = filepath.Join(home, "Library", "Application Support", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json")
 	case "windows":
 		claudeDesktop = filepath.Join(appData, "Claude", "claude_desktop_config.json")
 		vscodeMCP = filepath.Join(appData, "Code", "User", "mcp.json")
 		zedSettings = filepath.Join(appData, "Zed", "settings.json")
 		clineMCP = filepath.Join(appData, "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json")
+		rooMCP = filepath.Join(appData, "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json")
 	}
 	return []jsonTarget{
 		{ID: "claude", Label: "Claude Code", Tier: "L3", TierLabel: "MCP + Hooks + Skill", Summary: "Adds Nektar MCP tools, auto-recall hooks, Stop receipt verifier, and SKILL.md.", Path: filepath.Join(home, ".claude.json"), RootKey: "mcpServers", Mode: "stdio"},
@@ -89,10 +92,13 @@ func jsonTargets(home string) []jsonTarget {
 		{ID: "windsurf", Label: "Windsurf", Tier: "L1", TierLabel: "MCP Tools", Summary: "Adds Nektar MCP tools to Windsurf.", Path: filepath.Join(home, ".codeium", "windsurf", "mcp_config.json"), RootKey: "mcpServers", Mode: "stdio"},
 		{ID: "zed", Label: "Zed", Tier: "L1", TierLabel: "MCP Context Server", Summary: "Adds Nektar as a Zed context server.", Path: zedSettings, RootKey: "context_servers", Mode: "stdio"},
 		{ID: "cline", Label: "Cline", Tier: "L1", TierLabel: "MCP Tools", Summary: "Adds Nektar MCP server to Cline.", Path: clineMCP, RootKey: "mcpServers", Mode: "stdio"},
+		{ID: "roo-code", Label: "Roo Code", Tier: "L1", TierLabel: "MCP Tools", Summary: "Adds Nektar MCP server and SEP-1865 MCP Apps to Roo Code.", Path: rooMCP, RootKey: "mcpServers", Mode: "stdio"},
 		{ID: "continue", Label: "Continue", Tier: "L1", TierLabel: "MCP Tools", Summary: "Adds Nektar MCP server to Continue.", Path: filepath.Join(home, ".continue", "mcpServers", "nektar.json"), RootKey: "mcpServers", Mode: "stdio"},
 		{ID: "opencode", Label: "OpenCode", Tier: "L1", TierLabel: "MCP Tools", Summary: "Connects OpenCode via nektar stdio bridge (auto-discovers live daemon).", Path: filepath.Join(home, ".config", "opencode", "opencode.json"), RootKey: "mcp", Mode: "opencode"},
 		{ID: "gemini", Label: "Gemini CLI", Tier: "L1", TierLabel: "MCP Tools", Summary: "Connects Gemini CLI via nektar stdio bridge (auto-discovers live daemon).", Path: filepath.Join(home, ".gemini", "settings.json"), RootKey: "mcpServers", Mode: "stdio"},
 		{ID: "antigravity", Label: "Antigravity", Tier: "L2", TierLabel: "MCP + Skill", Summary: "Wires Nektar stdio MCP server and installs nektar-memory SKILL.md into Antigravity.", Path: filepath.Join(home, ".gemini", "antigravity", "mcp_config.json"), RootKey: "mcpServers", Mode: "stdio"},
+		{ID: "open-webui", Label: "Open WebUI", Tier: "L2", TierLabel: "Streamable HTTP MCP + Apps", Summary: "Connects Open WebUI to Nektar Streamable HTTP /mcp + SEP-1865 ui:// apps.", Path: filepath.Join(home, ".open-webui", "mcp.json"), RootKey: "mcpServers", Mode: "http"},
+		{ID: "postman", Label: "Postman", Tier: "L1", TierLabel: "MCP Client + Apps", Summary: "Registers Nektar MCP server in Postman for interactive tool & SEP-1865 ui:// testing.", Path: filepath.Join(home, ".postman", "mcp.json"), RootKey: "mcpServers", Mode: "stdio"},
 	}
 }
 

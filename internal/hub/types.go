@@ -12,6 +12,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/fabric"
+	"github.com/kryptokrates/nektar/internal/policy"
 )
 
 // TransportMode selects how external live propagation is deployed beside this replica.
@@ -33,6 +34,8 @@ var (
 	ErrHubTransient = errors.New("hub: transient verification error")
 	// ErrRateLimited classifies admission / GASP rate limiting (HTTP 429).
 	ErrRateLimited = errors.New("hub: rate limit exceeded")
+	// ErrHubTakedown classifies operator takedown / tombstoned items (HTTP 451).
+	ErrHubTakedown = errors.New("hub: blocked by operator takedown policy")
 	// ErrHubRequiresUnix is returned on Windows when starting an overlay-engine host replica (D7).
 	ErrHubRequiresUnix = errors.New("hub: LightBSV overlay-engine host requires Linux or macOS (use WSL2 or Docker on Windows)")
 )
@@ -67,6 +70,7 @@ type Config struct {
 	GASPInterval    time.Duration
 	GASPConcurrency int
 	MinFeeSatPerKB  uint64
+	DenyList        *policy.DenyList
 }
 
 // SyncResult summarizes one GASP + ordered Replayer catch-up round from a sibling replica.

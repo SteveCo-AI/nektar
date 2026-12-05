@@ -179,16 +179,26 @@ func (a *App) buildReputationPayload(ontologyID string) map[string]any {
 		}
 	}
 
-	var trusted, priority, untrusted []string
+	var trusted, sandbox, priority, slashed, untrusted []string
 	if eval != nil {
 		for p, ok := range eval.TrustedSellers {
 			if ok {
 				trusted = append(trusted, p)
 			}
 		}
+		for p, ok := range eval.SandboxSellers {
+			if ok {
+				sandbox = append(sandbox, p)
+			}
+		}
 		for p, ok := range eval.PriorityBuyers {
 			if ok {
 				priority = append(priority, p)
+			}
+		}
+		for p, ok := range eval.SybilOrSlashed {
+			if ok {
+				slashed = append(slashed, p)
 			}
 		}
 		for p, ok := range eval.SybilOrUntrusted {
@@ -204,7 +214,9 @@ func (a *App) buildReputationPayload(ontologyID string) map[string]any {
 		"attestations":     atts,
 		"outcomes":         outcomes,
 		"trustedSellers":   trusted,
+		"sandboxSellers":   sandbox,
 		"priorityBuyers":   priority,
+		"sybilOrSlashed":   slashed,
 		"sybilOrUntrusted": untrusted,
 		"advisoryNote":     reputation.AdvisoryReputationNote,
 	}

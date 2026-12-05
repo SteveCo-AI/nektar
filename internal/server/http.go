@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/lightwebinc/bcommon/payee"
+	"github.com/lightwebinc/bstore/auth104"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/sync/singleflight"
 
@@ -25,6 +27,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/nmu"
+	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 )
 
@@ -54,6 +57,7 @@ type Config struct {
 	BwebCheckPrivate  []string
 	BwebHostTerms     *bstack.BwebHostTermsConfig
 	BwebDenyList      map[string]string
+	DenyList          *policy.DenyList
 	HTTPClient        *http.Client
 }
 
@@ -68,10 +72,11 @@ type cachedReceiptVerdict struct {
 }
 
 type stateCacheKey struct {
-	baseURL string
-	busSeq  int64
-	dashGen int64
-	hasWF   bool
+	baseURL    string
+	busSeq     int64
+	dashGen    int64
+	hasWF      bool
+	isOperator bool
 }
 
 // App bundles all Nektar v0.1 HTTP interfaces into one net/http Handler.
@@ -88,6 +93,8 @@ type App struct {
 	startedAt      time.Time
 	httpClient     *http.Client
 	proxyTransport *http.Transport
+	denyList       *policy.DenyList
+	sponsor        *sponsorBreaker
 	handler        http.Handler
 
 	evMu   sync.Mutex
@@ -143,6 +150,11 @@ type App struct {
 	bwebChecker        *bwebLoopbackChecker
 	bwebHostRoutes     *bstack.BwebServingHostHandler
 	bwebHostSitesCache *ttlCache[string, []*discovery.VerifiedBwebSite]
+
+	auth104      *auth104.Server
+	payMu        sync.Mutex
+	payeeClaims  *payee.Claims
+	sessionAudit *bstack.SessionAuditWriter
 }
 
 func appNetworkName(mem *memory.Service) string {
@@ -194,6 +206,10 @@ func (a *App) attachMemoryEventBridge(mem *memory.Service) {
 				if kind == "" {
 					kind = "memory_updated"
 				}
+				if kind == "chain_reorg" || ev.Topic == "chain:reorg" {
+					a.rcpVerdictCache.Clear()
+					a.stateCache.Clear()
+				}
 				a.BroadcastDashboardEvent(kind)
 			case _, ok := <-sub.Wake():
 				if !ok {
@@ -225,7 +241,23 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		disc = discovery.New(mem, nil, nil)
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	sessionAudit := bstack.NewSessionAuditWriter("session")
 	tb := NewToolbox(mem, mkt, cfg.Broker, disc, cfg.Hub, cfg.ToolProfile)
+	tb.SetDataDir(cfg.DataDir)
+	tb.SetSessionAudit(sessionAudit)
+	if mem != nil && mem.Chain() != nil && mem.Chain().SpendGuard() != nil {
+		mem.Chain().SpendGuard().SetAuditHook(func(ev core.SpendAuditEvent) {
+			_, _ = sessionAudit.AppendEvent("spendguard", map[string]any{
+				"kind":          ev.Kind,
+				"opId":          ev.OpID,
+				"sats":          ev.Sats,
+				"feeSats":       ev.FeeSats,
+				"spentToday":    ev.SpentToday,
+				"reservedToday": ev.ReservedToday,
+				"reason":        ev.Reason,
+			})
+		})
+	}
 	if cfg.Hub != nil {
 		if localLookup := tb.localHubOverlayLookupFunc(); localLookup != nil {
 			disc.SetLocalOverlayLookup(localLookup)
@@ -241,6 +273,13 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 	if cfg.Backup != nil {
 		tb.SetBackup(cfg.Backup)
 	}
+	dl := cfg.DenyList
+	if dl == nil && cfg.Hub != nil {
+		dl = cfg.Hub.DenyList()
+	}
+	if dl == nil {
+		dl = policy.NewDenyListFromEnv(cfg.DataDir)
+	}
 	app := &App{
 		mem:        mem,
 		mkt:        mkt,
@@ -253,6 +292,8 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		cfg:        cfg,
 		startedAt:  time.Now(),
 		httpClient: hc,
+		denyList:   dl,
+		sponsor:    newSponsorBreaker(),
 		proxyTransport: func() *http.Transport {
 			tr := core.SafeTransport(core.SafeHTTPOpts{
 				AllowPrivate: core.AllowPrivateOutboundForNetwork(appNetworkName(mem)),
@@ -277,12 +318,32 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		stopCh:          make(chan struct{}),
 		bgCtx:           bgCtx,
 		bgCancel:        bgCancel,
+		payeeClaims:     &payee.Claims{},
+		sessionAudit:    sessionAudit,
+	}
+	if mem != nil && mem.Chain() != nil && mem.Chain().WalletInterface() != nil {
+		if aSrv, aErr := auth104.New(bgCtx, auth104.Config{
+			Wallet:     mem.Chain().WalletInterface(),
+			Handshakes: auth104.Budget{Rate: 100, Burst: 200},
+			PerAddress: auth104.Budget{Rate: 50, Burst: 100},
+			Responses:  auth104.Budget{Rate: 250, Burst: 500},
+		}); aErr == nil {
+			app.auth104 = aSrv
+		}
 	}
 	if cfg.Broker != nil {
 		cfg.Broker.OnMarketTape(func(event string, ev market.MarketTapeEvent) {
 			evCopy := ev
 			app.BroadcastDashboardPayload(event, &evCopy)
 		})
+	}
+	if mem != nil && mem.Chain() != nil && mem.Chain().WalletInterface() != nil {
+		if a104, aErr := auth104.New(bgCtx, auth104.Config{
+			Wallet:     mem.Chain().WalletInterface(),
+			ClientAddr: extractClientIP,
+		}); aErr == nil {
+			app.auth104 = a104
+		}
 	}
 	app.loadOAuthState()
 	app.attachMemoryEventBridge(mem)

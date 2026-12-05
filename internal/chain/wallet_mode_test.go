@@ -122,8 +122,16 @@ func TestWalletModeAutoStickyAndFallback(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(legacyDir, "wallet", "identity.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mode, sticky, err := resolveWalletMode(ctx, legacyDir, "testnet", "auto", desktopSrv2.URL)
-	if err != nil || mode != "embedded" || !sticky {
-		t.Fatalf("legacy embedded dir resolution = (%q, %v, %v), want (embedded, true, nil)", mode, sticky, err)
+	mode, sticky, skipPersist, err := resolveWalletMode(ctx, legacyDir, "testnet", "auto", desktopSrv2.URL)
+	if err != nil || mode != "embedded" || !sticky || skipPersist {
+		t.Fatalf("legacy embedded dir resolution = (%q, %v, %v, %v), want (embedded, true, false, nil)", mode, sticky, skipPersist, err)
+	}
+
+	// 6. Transient cross-network BSV Desktop (:3321 on main while opening testnet) -> falls back to embedded WITHOUT poisoning wallet-mode.json!
+	desktopMain, _ := startMockDesktopWallet(t, "main")
+	freshTestDir := t.TempDir()
+	modeCross, stickyCross, skipCross, errCross := resolveWalletMode(ctx, freshTestDir, "testnet", "auto", desktopMain.URL)
+	if errCross != nil || modeCross != "embedded" || stickyCross || !skipCross {
+		t.Fatalf("cross-network desktop resolution = (%q, %v, %v, %v), want (embedded, false, true, nil)", modeCross, stickyCross, skipCross, errCross)
 	}
 }

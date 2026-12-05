@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/dock"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/server"
@@ -42,7 +43,9 @@ func cmdDock(args []string) error {
 		targets = []string{strings.ToLower(strings.TrimSpace(*target))}
 	}
 
-	liveURL := "http://127.0.0.1:" + envOr("NEKTAR_HTTP_PORT", DefaultLocalPort)
+	effNet := core.ResolveEffectiveNetwork(*netName, "")
+	defPort := envOr("NEKTAR_HTTP_PORT", core.DefaultPortForNetwork(effNet))
+	liveURL := "http://127.0.0.1:" + defPort
 	var liveInfo *server.DaemonInfo
 	tok := strings.TrimSpace(*tokFlag)
 	if info, ok := detectDaemon(*dataDir, *netName); ok {

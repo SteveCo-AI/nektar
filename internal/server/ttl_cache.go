@@ -65,3 +65,12 @@ func (c *ttlCache[K, V]) Set(key K, val V, ttl time.Duration) {
 	c.items[key] = ttlEntry[V]{val: val, expiresAt: now.Add(ttl)}
 	c.mu.Unlock()
 }
+
+func (c *ttlCache[K, V]) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.items)
+	c.mu.Unlock()
+}

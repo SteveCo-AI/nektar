@@ -26,6 +26,12 @@ import (
 )
 
 func callLiveAPI(info *server.DaemonInfo, method, path string, body any) (any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return callLiveAPIWithContext(ctx, info, method, path, body)
+}
+
+func callLiveAPIWithContext(ctx context.Context, info *server.DaemonInfo, method, path string, body any) (any, error) {
 	if info == nil || !core.IsLoopbackEndpointURL(info.URL) {
 		return nil, fmt.Errorf("refusing non-loopback daemon URL in daemon.json")
 	}
@@ -34,7 +40,7 @@ func callLiveAPI(info *server.DaemonInfo, method, path string, body any) (any, e
 		b, _ := json.Marshal(body)
 		rdr = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(context.Background(), method, strings.TrimRight(info.URL, "/")+path, rdr)
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(info.URL, "/")+path, rdr)
 	if err != nil {
 		return nil, err
 	}
@@ -83,19 +89,47 @@ func cmdDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override (testnet|main|memory)")
+	mainnetFlag := fs.Bool("mainnet", false, "Run strict Mainnet pre-flight checks (ACLs, disk, backups, SpendGuard, SPV, ARC)")
+	hubFlag := fs.Bool("hub", false, "Include public LightBSV Overlay Hub pre-flight checks (TLS origin, GASP lag, disk)")
+	strictFlag := fs.Bool("strict", false, "Fail with exit code 1 on any WARN (amber) in addition to FAIL (red)")
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
 	_ = fs.Parse(args)
+
+	if *mainnetFlag && strings.TrimSpace(*netName) == "" {
+		*netName = "main"
+	}
+	toolIn := server.DoctorToolInput{
+		Mainnet: *mainnetFlag,
+		Hub:     *hubFlag,
+		Strict:  *strictFlag,
+	}
+	checkDoctorExit := func(raw any) error {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return nil
+		}
+		verdict, _ := m["verdict"].(string)
+		if verdict == "red" {
+			return fmt.Errorf("doctor pre-flight FAIL (verdict=red)")
+		}
+		if *strictFlag && verdict != "green" {
+			return fmt.Errorf("doctor strict pre-flight WARN (verdict=%s)", verdict)
+		}
+		return nil
+	}
+
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
-		out, err := callLiveTool(info, "doctor", map[string]any{})
+		out, err := callLiveTool(info, "doctor", toolIn)
 		if err == nil {
 			redacted := *info
 			redacted.AuthToken = ""
 			redacted.Token = ""
 			if *asJSON {
-				return printJSON(map[string]any{"daemon": &redacted, "diagnosis": out})
+				_ = printJSON(map[string]any{"daemon": &redacted, "diagnosis": out})
+			} else {
+				printDoctorHuman(&redacted, out)
 			}
-			printDoctorHuman(&redacted, out)
-			return nil
+			return checkDoctorExit(out)
 		}
 	}
 	effectiveNet := strings.TrimSpace(*netName)
@@ -109,20 +143,28 @@ func cmdDoctor(args []string) error {
 	dbPath := filepath.Join(dir, "nektar.sqlite")
 	if effectiveNet != "memory" {
 		if _, err := os.Stat(dbPath); os.IsNotExist(err) {
+			v := "amber"
+			tl := "WARN"
+			if *mainnetFlag {
+				v = "red"
+				tl = "FAIL"
+			}
 			uninit := map[string]any{
-				"ok":        false,
-				"verdict":   "amber",
-				"running":   false,
-				"network":   effectiveNet,
-				"dataDir":   dir,
-				"checks":    []map[string]string{{"name": "daemon", "status": "amber", "detail": fmt.Sprintf("no running daemon and no database yet at %s", dir)}},
-				"nextSteps": []string{"Start your node with `nektar up` (or `nektar up --network main --confirm I_UNDERSTAND`)"},
+				"ok":           false,
+				"verdict":      v,
+				"trafficLight": tl,
+				"running":      false,
+				"network":      effectiveNet,
+				"dataDir":      dir,
+				"checks":       []map[string]string{{"name": "daemon", "status": v, "detail": fmt.Sprintf("no running daemon and no database yet at %s", dir)}},
+				"nextSteps":    []string{"Start your node with `nektar up` (or `nektar up --mainnet --confirm I_UNDERSTAND`)"},
 			}
 			if *asJSON {
-				return printJSON(uninit)
+				_ = printJSON(uninit)
+			} else {
+				printDoctorHuman(nil, uninit)
 			}
-			printDoctorHuman(nil, uninit)
-			return nil
+			return checkDoctorExit(uninit)
 		}
 	}
 	ctx := context.Background()
@@ -132,12 +174,29 @@ func cmdDoctor(args []string) error {
 	}
 	defer rt.closeFn()
 	tb := server.NewToolbox(rt.mem, rt.mkt, nil, rt.disc, nil, "operator")
-	diag := tb.ExecDoctor(ctx)
-	if *asJSON {
-		return printJSON(diag)
+	diag, err := tb.ExecDoctorWithInput(ctx, toolIn)
+	if err != nil {
+		return err
 	}
-	printDoctorHuman(nil, diag)
-	return nil
+	if *asJSON {
+		_ = printJSON(diag)
+	} else {
+		printDoctorHuman(nil, diag)
+	}
+	return checkDoctorExit(diag)
+}
+
+func doctorStatusLabel(st string) string {
+	switch strings.ToLower(strings.TrimSpace(st)) {
+	case "green":
+		return "PASS"
+	case "amber":
+		return "WARN"
+	case "red":
+		return "FAIL"
+	default:
+		return strings.ToUpper(st)
+	}
 }
 
 func printDoctorHuman(daemon *server.DaemonInfo, raw any) {
@@ -150,26 +209,27 @@ func printDoctorHuman(daemon *server.DaemonInfo, raw any) {
 	if verdict == "" {
 		verdict = "unknown"
 	}
+	tl := doctorStatusLabel(verdict)
 	netName, _ := m["network"].(string)
 	var b strings.Builder
 	if daemon != nil {
-		fmt.Fprintf(&b, "nektar doctor [%s] — daemon UP at %s (%s · pid %d)\n", strings.ToUpper(verdict), daemon.URL, daemon.Network, daemon.PID)
+		fmt.Fprintf(&b, "nektar doctor [%s/%s] — daemon UP at %s (%s · pid %d)\n", tl, strings.ToUpper(verdict), daemon.URL, daemon.Network, daemon.PID)
 	} else {
-		fmt.Fprintf(&b, "nektar doctor [%s] — daemon STOPPED (offline check · %s)\n", strings.ToUpper(verdict), netName)
+		fmt.Fprintf(&b, "nektar doctor [%s/%s] — daemon STOPPED (offline check · %s)\n", tl, strings.ToUpper(verdict), netName)
 	}
 	if checks, ok := m["checks"].([]any); ok {
 		for _, c := range checks {
 			cm, _ := c.(map[string]any)
-			st := strings.ToUpper(fmt.Sprint(cm["status"]))
-			fmt.Fprintf(&b, "  [%-5s] %-20s %s\n", st, fmt.Sprint(cm["name"]), fmt.Sprint(cm["detail"]))
+			st := doctorStatusLabel(fmt.Sprint(cm["status"]))
+			fmt.Fprintf(&b, "  [%-4s] %-22s %s\n", st, fmt.Sprint(cm["name"]), fmt.Sprint(cm["detail"]))
 		}
 	} else if checks, ok := m["checks"].([]server.DoctorCheck); ok {
 		for _, c := range checks {
-			fmt.Fprintf(&b, "  [%-5s] %-20s %s\n", strings.ToUpper(c.Status), c.Name, c.Detail)
+			fmt.Fprintf(&b, "  [%-4s] %-22s %s\n", doctorStatusLabel(c.Status), c.Name, c.Detail)
 		}
 	} else if checks, ok := m["checks"].([]map[string]string); ok {
 		for _, c := range checks {
-			fmt.Fprintf(&b, "  [%-5s] %-20s %s\n", strings.ToUpper(c["status"]), c["name"], c["detail"])
+			fmt.Fprintf(&b, "  [%-4s] %-22s %s\n", doctorStatusLabel(c["status"]), c["name"], c["detail"])
 		}
 	}
 	if steps, ok := m["nextSteps"].([]any); ok && len(steps) > 0 {

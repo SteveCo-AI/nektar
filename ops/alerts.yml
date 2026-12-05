@@ -47,3 +47,33 @@ groups:
         for: 1m
         labels: { severity: critical }
         annotations: { summary: 'nektar daemon restarted repeatedly within 15m' }
+      - alert: NektarGASPSyncLagHigh
+        expr: nektar_hub_gasp_lag_seconds > 300
+        for: 5m
+        labels: { severity: warning }
+        annotations: { summary: 'BRC-88 GASP replica synchronization lag exceeds 5m between peer hubs' }
+      - alert: NektarGASPSyncErrorsRising
+        expr: delta(nektar_hub_gasp_errors_total[15m]) >= 3
+        for: 2m
+        labels: { severity: warning }
+        annotations: { summary: 'Repeated BRC-88 GASP or Replayer synchronization failures against peer hubs' }
+      - alert: NektarSPVHeaderStale
+        expr: nektar_spv_tip_age_seconds > 7200
+        for: 5m
+        labels: { severity: critical }
+        annotations: { summary: 'Witnessed BSV PoW block header tip is older than 2h — inspect header witnesses' }
+      - alert: NektarSponsorReserveLow
+        expr: nektar_sponsor_reserve_floor_sats > 0 and nektar_sponsor_balance_sats < (nektar_sponsor_reserve_floor_sats * 1.15)
+        for: 10m
+        labels: { severity: warning }
+        annotations: { summary: 'Hub treasury wallet is within 15% of the protected sponsor reserve floor' }
+      - alert: NektarDiskSpaceLow
+        expr: (nektar_disk_free_bytes > 0 and nektar_disk_free_bytes < 5368709120) or (nektar_disk_free_ratio > 0 and nektar_disk_free_ratio < 0.08)
+        for: 5m
+        labels: { severity: critical }
+        annotations: { summary: 'Free disk capacity below 5 GiB or 8% — SQLite WAL and bstore circuit breakers will engage' }
+      - alert: NektarARCBreakersOpen
+        expr: nektar_arc_endpoints_total > 0 and nektar_arc_endpoints_healthy == 0
+        for: 3m
+        labels: { severity: critical }
+        annotations: { summary: 'Zero healthy BSV ARC broadcaster endpoints available (nektar_arc_endpoints_open_breaker tripped)' }

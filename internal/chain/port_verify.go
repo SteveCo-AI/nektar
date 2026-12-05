@@ -17,7 +17,7 @@ import (
 )
 
 // VerifyPaymentBEEF verifies an incoming counterparty payment BEEF against this Port's witnessed
-// ChainTracker, settleDepth, and ZeroConfWatch policy.
+// ChainTracker, settleDepth, and LightBSV `bcommon/acceptance.Exposure` + `bcommon/payee.Claims` policy.
 func (p *Port) VerifyPaymentBEEF(ctx context.Context, beefBytes []byte, opts PaymentVerifyOpts) (*PaymentVerifyResult, error) {
 	tracker := p.tracker
 	if tracker == nil && p.engine != nil {
@@ -29,8 +29,11 @@ func (p *Port) VerifyPaymentBEEF(ctx context.Context, beefBytes []byte, opts Pay
 	if opts.MaxUnconfirmedAncestors <= 0 {
 		opts.MaxUnconfirmedAncestors = p.maxUnconfAnc
 	}
-	if opts.ConflictWatch == nil {
-		opts.ConflictWatch = p.zeroConfWatch
+	if opts.Exposure == nil {
+		opts.Exposure = p.exposure
+	}
+	if opts.ClaimInputsFn == nil {
+		opts.ClaimInputsFn = p.ClaimZeroConfInputs
 	}
 	return VerifyCounterpartyPaymentBEEF(ctx, beefBytes, tracker, opts)
 }

@@ -10,7 +10,9 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/lightwebinc/bcommon/acceptance"
 	"github.com/lightwebinc/bcommon/headers"
+	"github.com/lightwebinc/bcommon/payee"
 
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -87,9 +89,12 @@ func mineStubHeader(height uint32, prev, merkleRoot chainhash.Hash, ts uint32) *
 }
 
 func TestWitnessedTrackerHeaderIndependenceAndCircularRejection(t *testing.T) {
-	// 0. DefaultSettleSpec and NormalizeSettleSpec must resolve to official BSV Association Broadcaster endpoints (never GorillaPool).
-	wantMain := "broadcaster:" + DefaultBroadcasterMainnet + ",broadcaster:" + DefaultBroadcasterMainnetEU
-	if got := DefaultSettleSpec("main"); got != wantMain || strings.Contains(strings.ToLower(got), "gorillapool") {
+	// 0. DefaultSettleSpec and NormalizeSettleSpec must resolve to multi-vendor Mainnet ARC endpoints (BSVA US + BSVA EU + GorillaPool + TAAL).
+	wantMain := "broadcaster:" + DefaultBroadcasterMainnet +
+		",broadcaster:" + DefaultBroadcasterMainnetEU +
+		",arc:" + DefaultBroadcasterGorillaPool +
+		",arc:" + DefaultBroadcasterTAAL
+	if got := DefaultSettleSpec("main"); got != wantMain {
 		t.Fatalf("unexpected DefaultSettleSpec(main): %q (want %q)", got, wantMain)
 	}
 	wantTest := "broadcaster:" + DefaultBroadcasterTestnet
@@ -392,23 +397,28 @@ func TestVerifyCounterpartyPaymentBEEFStrictSPVCapsAndConflictWatch(t *testing.T
 		t.Fatalf("expected ErrTrackerUnavailable on tracker outage, got %v", err)
 	}
 
-	// 4. ZeroConfWatch enforces aggregate exposure cap AND outpoint conflict detection (#7).
-	watch := NewZeroConfWatch()
-	if err := watch.CheckAndTrack("tx-a", 600, []string{"prev1:0"}, 1000); err != nil {
-		t.Fatalf("first 0-conf track should pass: %v", err)
+	// 4. acceptance.Exposure + payee.Claims enforce aggregate exposure cap AND outpoint conflict detection (#7).
+	exp := acceptance.NewExposure()
+	claims := &payee.Claims{}
+	pol := acceptance.Policy{
+		ThresholdSats: 1000,
+		Window:        acceptance.DefaultWindow,
+		PayerLimit:    1000,
+		TotalLimit:    1000,
 	}
-	if err := watch.CheckAndTrack("tx-b", 600, []string{"prev2:0"}, 1000); !errors.Is(err, ErrZeroConfCapExceeded) {
-		t.Fatalf("expected ErrZeroConfCapExceeded on aggregate cap breach, got %v", err)
+	if v := pol.Decide(ctx, exp, acceptance.Request{Payer: "peer", Txid: "tx-a", Sats: 600}); v.Decision != acceptance.Fast {
+		t.Fatalf("first 0-conf charge should pass: %v", v)
 	}
-	if err := watch.CheckAndTrack("tx-conflict", 200, []string{"prev1:0"}, 1000); !errors.Is(err, ErrConflictDetected) {
-		t.Fatalf("expected ErrConflictDetected on competing outpoint spend, got %v", err)
+	claims.Take("tx-a", []string{"prev1:0"})
+	if v := pol.Decide(ctx, exp, acceptance.Request{Payer: "peer", Txid: "tx-b", Sats: 600}); v.Decision != acceptance.Hold {
+		t.Fatalf("expected Hold on aggregate cap breach, got %v", v)
 	}
-	if !watch.HasConflict("tx-a") {
-		t.Fatal("expected tx-a to be flagged as conflicted")
+	if claims.Refusal("tx-conflict", []string{"prev1:0"}) != payee.Conflict {
+		t.Fatal("expected payee.Conflict on competing outpoint spend")
 	}
-	watch.MarkSettled("tx-a")
-	exp, cnt := watch.Exposure()
-	if exp != 0 || cnt != 0 {
-		t.Fatalf("expected exposure=0 count=0 after MarkSettled, got %d/%d", exp, cnt)
+	exp.Release("tx-a")
+	_, rem := exp.Unmined("", acceptance.DefaultWindow)
+	if rem != 0 {
+		t.Fatalf("expected exposure=0 after Release, got %d", rem)
 	}
 }

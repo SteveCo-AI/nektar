@@ -395,6 +395,46 @@ func TestHubRestartPreservesLsNektarMarketAndBoxes(t *testing.T) {
 		t.Fatalf("submit OfferAd via TopicsForMarketAd(%v): %v", offTopics, err)
 	}
 
+	boxAd := bstack.BoxAd{
+		BoxID:          pubHex + ":photonics-scorer:1.0.0",
+		Pub:            pubHex,
+		Net:            "regtest",
+		Domains:        []string{"photonics"},
+		BoxName:        "photonics-scorer",
+		Version:        "1.0.0",
+		WasmSHA256:     strings.Repeat("cd", 32),
+		ExecutionMode:  "hosted",
+		PriceSats:      25,
+		PayIdentityKey: pubHex,
+		BboxOffice:     "nektar_abcdefghij",
+		Exp:            time.Now().Add(time.Hour).UnixMilli(),
+	}
+	boxSig, err := bstack.SignArtifact(priv, boxAd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxPayload, err := bstack.NewBoxPayload(bstack.SignedBox{Box: boxAd, Sig: boxSig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxCBOR, err := bstack.EncodePayload(boxPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxTx, err := carrier.Mint(ctx, pw, bstack.Originator, bstack.MarketCarrierParams, boxCBOR, fundTx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxTx.Inputs[0].SourceTransaction = fundTx
+	boxBEEF, err := boxTx.AtomicBEEF(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boxTopics := bstack.TopicsForBoxAd("regtest", boxAd.BoxName, boxAd.Domains)
+	if _, err := node1.Submit(ctx, boxBEEF, boxTopics[:1]); err != nil {
+		t.Fatalf("submit BoxAd via TopicsForBoxAd(%v): %v", boxTopics[:1], err)
+	}
+
 	// Submitting an OfferAd to the WRONG shard lane MUST return HTTP 400 Refusal (not 500).
 	srv1 := httptest.NewServer(node1.Handler())
 	wrongLane := "tm_nektar_reg_a"
@@ -429,7 +469,7 @@ func TestHubRestartPreservesLsNektarMarketAndBoxes(t *testing.T) {
 	}
 	defer node2.Close()
 
-	for _, kind := range []bstack.ArtifactKind{bstack.KindWant, bstack.KindOffer} {
+	for _, kind := range []bstack.ArtifactKind{bstack.KindWant, bstack.KindOffer, bstack.KindBox} {
 		qRaw, _ := json.Marshal(bstack.MarketQuery{Domain: "photonics", Kind: kind})
 		ans, lErr := node2.Lookup(ctx, &lookup.LookupQuestion{Service: bstack.LookupService, Query: qRaw})
 		if lErr != nil {
@@ -439,5 +479,13 @@ func TestHubRestartPreservesLsNektarMarketAndBoxes(t *testing.T) {
 		if len(evs) != 1 {
 			t.Fatalf("expected 1 restored %s record after Hub restart, got %d", kind, len(evs))
 		}
+	}
+	boxQRaw, _ := json.Marshal(bstack.MarketQuery{Kind: bstack.KindBox, BoxName: "photonics-scorer"})
+	boxAns, err := node2.Lookup(ctx, &lookup.LookupQuestion{Service: bstack.LookupService, Query: boxQRaw})
+	if err != nil {
+		t.Fatalf("node2.Lookup(BoxName=photonics-scorer): %v", err)
+	}
+	if boxEvs, _ := boxAns.Result.([]bstack.MarketEvent); len(boxEvs) != 1 {
+		t.Fatalf("expected 1 restored BoxAd by BoxName after Hub restart, got %d", len(boxEvs))
 	}
 }

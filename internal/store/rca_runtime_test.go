@@ -95,13 +95,6 @@ func TestRCA_CorruptKVCountersFailClosed(t *testing.T) {
 	if _, err := db.ReserveSpendAtomic("op1", 1, 10, 100, 1000); err == nil || !strings.Contains(err.Error(), "corrupt") {
 		t.Fatalf("expected ReserveSpendAtomic to fail closed on corrupt KV JSON, got err=%v", err)
 	}
-
-	if _, err := db.sql.Exec(`INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)`, "faucet_global_daily:"+today, []byte("not-a-uint64")); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.ReserveFaucetDrip("1AddrTest", 100, 1000, 10000); err == nil || !strings.Contains(err.Error(), "corrupt") {
-		t.Fatalf("expected ReserveFaucetDrip to fail closed on corrupt KV JSON, got err=%v", err)
-	}
 }
 
 func TestRCA_ForgetFragmentShredsMemObjects(t *testing.T) {

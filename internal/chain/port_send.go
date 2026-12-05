@@ -21,6 +21,7 @@ import (
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/guard"
 
+	"github.com/kryptokrates/nektar/internal/core"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
@@ -51,6 +52,9 @@ func (p *Port) Send(ctx context.Context, args nwallet.SendArgs) (*nwallet.SendRe
 		addr, aErr := script.NewAddressFromString(strings.TrimSpace(args.ToAddress))
 		if aErr != nil {
 			return nil, fmt.Errorf("chain: invalid address %q: %w", args.ToAddress, aErr)
+		}
+		if cErr := core.ValidateAddressForNetwork(args.ToAddress, p.mainnet); cErr != nil {
+			return nil, cErr
 		}
 		lockScript, err = p2pkh.Lock(addr)
 		if err != nil {

@@ -250,7 +250,6 @@ func (e *Engine) buyerRankAndMatch(rctx context.Context, dealID string, want bst
 			return buyerRankResult{}, err
 		}
 	}
-	reps := e.loadLegacyReputationMap() //nolint:contextcheck // external non-ctx dependency
 	var rankPol *Policy
 	if !bypassPolicy {
 		rankPol = e.policy
@@ -261,12 +260,27 @@ func (e *Engine) buyerRankAndMatch(rctx context.Context, dealID string, want bst
 		return e.persistPolicyRejectedRank(dealID, wantJSON, now) //nolint:contextcheck // external non-ctx dependency
 	}
 	verifiedBonds := e.verifyCandidateOfferBonds(rctx, eligibleOffers)
+	var peerBonds []reputation.PeerBondInfo
+	for _, off := range eligibleOffers {
+		if bSats := verifiedBonds[off.OfferID]; bSats > 0 {
+			peerBonds = append(peerBonds, reputation.PeerBondInfo{
+				Pub:      off.Pub,
+				BondSats: bSats,
+				Status:   "active",
+			})
+		}
+	}
+	var trustEval *reputation.TrustEvaluation
 	var rep6D map[string]reputation.Vector6D
 	if e.mem != nil && e.mem.DB() != nil {
-		_, vecs, _ := EvaluateTrustForOntology(e.mem.DB(), e.salePubHex(), want.OntologyID, e.policy, nil, nil) //nolint:contextcheck // external non-ctx dependency
+		contradictions := e.loadPersistedContradictions() //nolint:contextcheck // external non-ctx dependency
+		tEval, vecs, _ := EvaluateTrustForOntology(e.mem.DB(), e.salePubHex(), want.OntologyID, e.policy, peerBonds, contradictions) //nolint:contextcheck // external non-ctx dependency
+		if !bypassPolicy {
+			trustEval = tEval
+		}
 		rep6D = vecs
 	}
-	ranked := RankOffersWith6DReputation(want, eligibleOffers, rankPol, reps, rep6D, verifiedBonds) //nolint:contextcheck // external non-ctx dependency
+	ranked := RankOffersWithTrustAnd6DAt(want, eligibleOffers, rankPol, trustEval, rep6D, verifiedBonds, now) //nolint:contextcheck // external non-ctx dependency
 	if len(ranked) == 0 {
 		return e.persistPolicyRejectedRank(dealID, wantJSON, now) //nolint:contextcheck // external non-ctx dependency
 	}
@@ -277,7 +291,7 @@ func (e *Engine) buyerRankAndMatch(rctx context.Context, dealID string, want bst
 	if m := e.Matcher(); m != nil {
 		semOut, mErr := e.applyBuyerSemanticMatch(rctx, buyerMatchEvalCtx{
 			dealID: dealID, want: want, wantJSON: wantJSON,
-			ranked: ranked, reps: reps, firstOfferMs: collectRes.FirstOfferMs, now: now,
+			ranked: ranked, rep6D: rep6D, firstOfferMs: collectRes.FirstOfferMs, now: now,
 		}, m)
 		if semOut.handled || mErr != nil {
 			return semOut.earlyRes, mErr
@@ -313,17 +327,23 @@ func (e *Engine) buyerRankAndMatch(rctx context.Context, dealID string, want bst
 	}, nil
 }
 
-func (e *Engine) loadLegacyReputationMap() map[string]store.SellerReputation {
-	reps := make(map[string]store.SellerReputation)
+func (e *Engine) loadPersistedContradictions() []reputation.ContradictionRecord {
 	if e.mem == nil || e.mem.DB() == nil {
-		return reps
+		return nil
 	}
-	if list, lErr := e.mem.DB().ListReputations(); lErr == nil {
-		for _, r := range list {
-			reps[r.SellerPub] = r
+	netName := activeMarketNet(e.mem.Chain())
+	raws, err := e.mem.DB().ListKVPrefixRaw("rep_contradiction:"+netName+":", 256)
+	if err != nil || len(raws) == 0 {
+		return nil
+	}
+	out := make([]reputation.ContradictionRecord, 0, len(raws))
+	for _, r := range raws {
+		var rec reputation.ContradictionRecord
+		if json.Unmarshal(r, &rec) == nil && rec.PeerPub != "" {
+			out = append(out, rec)
 		}
 	}
-	return reps
+	return out
 }
 
 func filterOffersByApprovedCap(offers []bstack.OfferAd, bypassPolicy bool, approvedCapSats uint64) []bstack.OfferAd {
@@ -374,7 +394,7 @@ type buyerMatchEvalCtx struct {
 	want         bstack.WantAd
 	wantJSON     []byte
 	ranked       []ScoredOffer
-	reps         map[string]store.SellerReputation
+	rep6D        map[string]reputation.Vector6D
 	firstOfferMs int64
 	now          int64
 }
@@ -388,7 +408,7 @@ type buyerSemanticOutcome struct {
 }
 
 func (e *Engine) applyBuyerSemanticMatch(rctx context.Context, mc buyerMatchEvalCtx, m Matcher) (buyerSemanticOutcome, error) {
-	mDec := m.MatchOffersForBuyer(rctx, mc.want, mc.ranked, mc.reps, e.policy)
+	mDec := m.MatchOffersForBuyer(rctx, mc.want, mc.ranked, mc.rep6D, e.policy)
 	maCopy := mDec.Audit
 	matchAudit := &maCopy
 	matchAuditJSON, _ := json.Marshal(maCopy)

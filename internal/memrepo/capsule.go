@@ -38,6 +38,7 @@ const (
 	HeaderExtSkillTier      uint64 = 107
 	HeaderExtWasmSHA256     uint64 = 109
 	HeaderExtOriginAttest   uint64 = 111
+	HeaderExtNetwork        uint64 = 113
 )
 
 // CapsuleEnvelopeHeader is the authenticated plaintext CBOR header (AAD) of an encrypted (mode 0x01) .nkt capsule.
@@ -77,12 +78,14 @@ type CapsuleHeader struct {
 	BaseMmrRoot    []byte      `json:"baseMmrRoot,omitempty"` // 32B MMR root at BaseAnchorN for MMRConsistencyProof
 	ExportedAt     int64       `json:"exportedAt"`
 	SelfContained  bool        `json:"selfContained,omitempty"`
+	Network        string      `json:"network,omitempty"`
 	Extra          []cbor.Pair `json:"-"` // preserved non-critical odd CBOR extension keys
 }
 
 // MemoryCapsule is the in-memory view of a portable, self-verifying .nkt Memory Capsule.
 type MemoryCapsule struct {
 	Format            string                           `json:"format"`
+	Network           string                           `json:"network,omitempty"`
 	Repo              string                           `json:"repo"`
 	Branch            string                           `json:"branch"`
 	GenesisPub        string                           `json:"genesisPub,omitempty"`

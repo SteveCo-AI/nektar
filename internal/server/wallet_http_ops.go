@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/kryptokrates/nektar/internal/market"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
@@ -169,19 +170,24 @@ func (a *App) handleWalletSend(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleWalletSweep(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		ToAddress     string `json:"toAddress,omitempty"`
-		ToIdentityKey string `json:"toIdentityKey,omitempty"`
-		To            string `json:"to,omitempty"`
-		ToDesktop     bool   `json:"toDesktop,omitempty"`
-		WireURL       string `json:"wireUrl,omitempty"`
-		Confirm       string `json:"confirm,omitempty"`
+		ToAddress       string `json:"toAddress,omitempty"`
+		ToIdentityKey   string `json:"toIdentityKey,omitempty"`
+		To              string `json:"to,omitempty"`
+		ToDesktop       bool   `json:"toDesktop,omitempty"`
+		WireURL         string `json:"wireUrl,omitempty"`
+		Confirm         string `json:"confirm,omitempty"`
+		DryRun          bool   `json:"dryRun,omitempty"`
+		IncludeCarriers bool   `json:"includeCarriers,omitempty"`
+		RevokeCarriers  bool   `json:"revokeCarriers,omitempty"`
+		MaxPerTx        int    `json:"maxPerTx,omitempty"`
+		Paymail         bool   `json:"paymail,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if a.mem.Chain().Mainnet() && in.Confirm != "I_UNDERSTAND" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mainnet sweep requires confirm=\"I_UNDERSTAND\""})
+	if a.mem.Chain().Mainnet() && !in.DryRun && in.Confirm != "I_UNDERSTAND" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mainnet sweep requires confirm=\"I_UNDERSTAND\" (or pass dryRun=true)"})
 		return
 	}
 	if in.ToDesktop {
@@ -194,18 +200,28 @@ func (a *App) handleWalletSweep(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 		return
 	}
-	toAddr, toID := resolveSendTarget(in.To, in.ToAddress, in.ToIdentityKey)
-	res, err := a.mem.Chain().Sweep(r.Context(), nwallet.SweepArgs{
-		ToAddress:     toAddr,
-		ToIdentityKey: toID,
-		Description:   "operator wallet sweep",
-		OverrideGuard: true, // operator retrieving own treasury funds
+	target := strings.TrimSpace(in.To)
+	if target == "" {
+		target = strings.TrimSpace(in.ToAddress)
+	}
+	if target == "" {
+		target = strings.TrimSpace(in.ToIdentityKey)
+	}
+	res, err := market.ExecuteSafeWalletSweep(r.Context(), a.mem.Chain(), a.disc, a.broker, market.SweepOffboardRequest{
+		Target:          target,
+		IncludeCarriers: in.IncludeCarriers,
+		RevokeCarriers:  in.RevokeCarriers,
+		DryRun:          in.DryRun,
+		MaxPerTx:        in.MaxPerTx,
+		ForcePaymail:    in.Paymail,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	a.BroadcastDashboardEvent("wallet_sweep")
+	if !in.DryRun {
+		a.BroadcastDashboardEvent("wallet_sweep")
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 

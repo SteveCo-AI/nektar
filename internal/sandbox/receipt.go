@@ -27,6 +27,7 @@ var (
 // (PaymentTxID, PaidSats, PaymentMined, SellerPubHex), and optional hardware TEE attestation fields.
 type ExecutionReceipt struct {
 	Version             int      `json:"v"`
+	Network             string   `json:"network,omitempty"`
 	CapsuleHash         string   `json:"capsuleHash,omitempty"`
 	SkillName           string   `json:"skillName"`
 	SkillVersion        string   `json:"skillVersion,omitempty"`
@@ -38,8 +39,10 @@ type ExecutionReceipt struct {
 	Tier                int      `json:"tier"`
 	CedarDecisionHashes []string `json:"cedarDecisionHashes,omitempty"`
 	PaymentTxID         string   `json:"paymentTxid,omitempty"`
+	PaymentVout         uint32   `json:"paymentVout,omitempty"`
 	PaidSats            uint64   `json:"paidSats,omitempty"`
 	PaymentMined        bool     `json:"paymentMined,omitempty"`
+	BuyerPubHex         string   `json:"buyerPubHex,omitempty"`
 	SellerPubHex        string   `json:"sellerPubHex,omitempty"`
 	TEEScheme           string   `json:"teeScheme,omitempty"`         // Reserved for PR 2 ("amd-sev-snp-v1")
 	TEEMeasurementHex   string   `json:"teeMeasurementHex,omitempty"` // Reserved for PR 2
@@ -102,6 +105,24 @@ func VerifyExecutionReceipt(token string) (*ExecutionReceipt, error) {
 		return nil, fmt.Errorf("sandbox: execution receipt signature invalid: %w", err)
 	}
 	return &r, nil
+}
+
+// VerifyExecutionReceiptForNetwork verifies a `nektarx1.*` receipt token and hard-rejects receipts
+// minted on another BSV network (including missing network on mainnet/testnet) with core.ErrCrossNetworkArtifact.
+func VerifyExecutionReceiptForNetwork(token, expectedNetwork string) (*ExecutionReceipt, error) {
+	rec, err := VerifyExecutionReceipt(token)
+	if err != nil {
+		return nil, err
+	}
+	want := core.NormalizeNetwork(expectedNetwork)
+	got := core.NormalizeNetwork(rec.Network)
+	if (want == "main" || want == "testnet") && got != want {
+		return nil, fmt.Errorf("%w: box receipt network %q does not match verifier network %q", core.ErrCrossNetworkArtifact, got, want)
+	}
+	if want != "" && want != "memory" && got != "" && got != "memory" && want != got {
+		return nil, fmt.Errorf("%w: box receipt network %q does not match verifier network %q", core.ErrCrossNetworkArtifact, got, want)
+	}
+	return rec, nil
 }
 
 // AuthorOrExecutorPub returns the normalized hex public key of the executing node.

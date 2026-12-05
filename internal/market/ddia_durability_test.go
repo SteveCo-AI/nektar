@@ -60,7 +60,7 @@ func TestDealRevisionFencingAndTerminalMonotonicity(t *testing.T) {
 		t.Fatalf("settled deal regressed to %q", cur.Status)
 	}
 
-	// ProjectSettledDealsBatch MUST be idempotent for already-settled deals (no double-counted reputation).
+	// ProjectSettledDealsBatch MUST be idempotent for already-settled deals without regressing status.
 	if err := db.ProjectSettledDealsBatch([]store.DealRecord{{
 		DealID:          "d-fence",
 		Role:            "buyer",
@@ -70,9 +70,9 @@ func TestDealRevisionFencingAndTerminalMonotonicity(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("ProjectSettledDealsBatch: %v", err)
 	}
-	rep, _ := db.GetReputation(r2.CounterpartyPub)
-	if rep.SettledDeals != 0 {
-		t.Fatalf("expected already-settled deal not to double-increment reputation, got %+v", rep)
+	afterBatch, _ := db.GetDeal("d-fence")
+	if afterBatch.Status != "settled" {
+		t.Fatalf("expected settled status preserved after ProjectSettledDealsBatch, got %+v", afterBatch)
 	}
 }
 

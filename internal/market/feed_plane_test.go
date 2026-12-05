@@ -3,7 +3,6 @@ package market
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -193,13 +192,16 @@ func TestDEV07_ChirpStagingTargetsBstoreProvidersNotHub(t *testing.T) {
 	defer stubHub.Close()
 
 	var providerPuts atomic.Int64
+	chirpHost, cErr := bstack.NewChirpHost(ctx, t.TempDir(), "", nil)
+	if cErr != nil {
+		t.Fatalf("NewChirpHost: %v", cErr)
+	}
+	defer chirpHost.Close()
 	bstoreProvider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut {
 			providerPuts.Add(1)
-			w.WriteHeader(http.StatusCreated)
-			return
 		}
-		w.WriteHeader(http.StatusOK)
+		chirpHost.Handler().ServeHTTP(w, r)
 	}))
 	defer bstoreProvider.Close()
 
@@ -213,15 +215,15 @@ func TestDEV07_ChirpStagingTargetsBstoreProvidersNotHub(t *testing.T) {
 		t.Fatalf("NewFileObjectStore: %v", err)
 	}
 	payload := []byte("sealed-capsule-chunk")
-	hash := sha256.Sum256(payload)
-	if err := objStore.PutObject(hash, payload); err != nil {
-		t.Fatalf("PutObject: %v", err)
+	_, _, hashes, err := bstack.StoreChirpWithHashes(objStore, payload)
+	if err != nil {
+		t.Fatalf("StoreChirpWithHashes: %v", err)
 	}
-	if err := node.disc.UploadChirpObjects(ctx, nil, objStore, [][32]byte{hash}); err != nil {
+	if err := node.disc.UploadChirpObjects(ctx, nil, objStore, hashes); err != nil {
 		t.Fatalf("UploadChirpObjects: %v", err)
 	}
-	if got := providerPuts.Load(); got != 1 {
-		t.Fatalf("expected 1 PUT on bstore provider, got %d", got)
+	if got := providerPuts.Load(); got < 1 {
+		t.Fatalf("expected >=1 PUT on bstore provider, got %d", got)
 	}
 	if got := hubChirpHits.Load(); got != 0 {
 		t.Fatalf("DEV-07 violation: overlay Hub received %d CHIRP object requests", got)

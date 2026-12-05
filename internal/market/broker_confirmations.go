@@ -139,7 +139,7 @@ func (b *Broker) OnPaymentTxMined(ctx context.Context, txid string, blockHeight 
 	if !b.verifyMinedPaymentDepth(ctx, txid, entry, mp) {
 		return
 	}
-	b.mem.Chain().ZeroConfWatch().MarkSettled(txid)
+	b.mem.Chain().ReleaseZeroConfPayment(txid)
 
 	sale := b.loadPendingSaleForConfirm(ctx, entry.OfferID)
 	if sale == nil {
@@ -334,7 +334,8 @@ func (b *Broker) buildSignedSellerConfirmReceipt(ctx context.Context, entry *pen
 		receiptDealID = sale.WantID
 	}
 	dr := DealReceipt{
-		Version:            1,
+		Version:            DealReceiptVersion,
+		Net:                activeMarketNet(b.mem.Chain()),
 		DealID:             receiptDealID,
 		OfferID:            sale.OfferID,
 		BuyerPub:           buyerPub,
@@ -346,6 +347,9 @@ func (b *Broker) buildSignedSellerConfirmReceipt(ctx context.Context, entry *pen
 		KeyCommitment:      sale.SaleOffer.KeyCommitment,
 		NMU:                sale.OfferNMU,
 		SettledAt:          time.Now().Unix(),
+	}
+	if entry != nil && entry.EscrowBEEFHex != "" {
+		dr.PaymentBEEF, _ = hex.DecodeString(strings.TrimSpace(entry.EscrowBEEFHex))
 	}
 	if sale.ProofBundle != nil {
 		dr.FragmentLeaf = sale.ProofBundle.Leaf
@@ -447,7 +451,13 @@ func (b *Broker) OnTipAdvanced(ctx context.Context, tip uint32) {
 // HandleReorg rolls back deals confirmed at or above forkHeight in SQLite, invalidates cached
 // ProofBundles & pendingConfirmEntry mined heights, and notifies durable Tx coordinators.
 func (b *Broker) HandleReorg(_ context.Context, forkHeight uint32) {
-	if b == nil || forkHeight == 0 || b.mem == nil || b.mem.DB() == nil {
+	if b == nil || forkHeight == 0 {
+		return
+	}
+	if b.bboxPostage != nil {
+		b.bboxPostage.HandleReorg(forkHeight)
+	}
+	if b.mem == nil || b.mem.DB() == nil {
 		return
 	}
 	b.clearReorgedPendingState(forkHeight) //nolint:contextcheck // external non-ctx dependency

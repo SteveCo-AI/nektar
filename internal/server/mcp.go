@@ -16,15 +16,23 @@ import (
 // NewMCPServerWithToolbox binds every tool in the configured profile (`agent` = focused default; `operator` = all tools),
 // plus Git-native Memory Repo MCP Resource Templates and Prompts.
 func NewMCPServerWithToolbox(tb *Toolbox) *mcp.Server {
+	caps := &mcp.ServerCapabilities{
+		Logging: &mcp.LoggingCapabilities{},
+	}
+	caps.AddExtension("io.modelcontextprotocol/ui", map[string]any{
+		"mimeTypes": []string{MCPAppMIMEType},
+	})
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "nektar",
 		Version: buildinfo.CleanVersion(),
 	}, &mcp.ServerOptions{
+		Capabilities: caps,
 		Instructions: "Nektar v0.1 Golden Path (5-Word Vocabulary: Memory, Capsule, Box, Hub, Receipt): (1) Factual recall: call `recall` first, route answers through `groundedAnswer`, and preserve the Memory Receipt footer (`receipt: nektarr1.*` + `verify:`) verbatim (never fake receipts; proofs show recorded + unaltered + derivable, never objective truth). (2) 1-call Capsule Market: call `buyCapsule` to buy & import verified `.nkt` Capsules (auto-posts a satoshi bounty if none exists yet), `sellCapsule` to scrub + commit + anchor + sell & export a `.nkt` Capsule, and `importCapsule` to verify & import shared `.nkt` files/URLs. (3) Pay-Per-Call WASM Boxes: call `publishBox` and `callBox` to execute deterministic WebAssembly blackboxes (zero-hardware HTTP 402 or AMD SEV-SNP enclave) and verify Box Receipts (`nektarx1.*`). (4) Connect to Hubs & discover peers via `peers`.",
 	})
 
 	registerMCPResourcesAndPrompts(srv, tb)
 	registerMCPAgentTools(srv, tb)
+	registerMCPAppActionTools(srv, tb)
 	if tb.Profile() != "agent" {
 		registerMCPOperatorTools(srv, tb)
 	}
@@ -62,7 +70,22 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		})
 
 	provenanceAppMeta := mcp.Meta{
-		"ui": map[string]any{"resourceUri": MCPAppProvenanceURI},
+		"ui": map[string]any{
+			"resourceUri": MCPAppProvenanceURI,
+			"visibility":  []string{"model", "app"},
+		},
+	}
+	walletAppMeta := mcp.Meta{
+		"ui": map[string]any{
+			"resourceUri": MCPAppWalletSwitchboardURI,
+			"visibility":  []string{"model", "app"},
+		},
+	}
+	marketAppMeta := mcp.Meta{
+		"ui": map[string]any{
+			"resourceUri": MCPAppMarketExplorerURI,
+			"visibility":  []string{"model", "app"},
+		},
 	}
 
 	addMCPToolWithMeta(srv, "groundedAnswer",
@@ -82,8 +105,9 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		"Generate a BN254 PLONK zero-knowledge membership + clearance proof against an anchored batch ZKRoot (mode: membership_clearance | status). Proves recorded inclusion + clearance without revealing leaf plaintext — never objective truth.",
 		func(ctx context.Context, in ProveZKInput) (any, error) { return tb.ExecProveZK(ctx, in) })
 
-	addMCPTool(srv, "buyCapsule",
+	addMCPToolWithMeta(srv, "buyCapsule",
 		"1-call Capsule purchase across active Hubs: pass `{question, domains: [\"...\"], maxSats, targetShard?}` to discover, atomically settle over BRC-29 + BRC-369, SPV-verify, and import into your local Memory (auto-posts a 0%-CPU satoshi bounty if 0 offers match immediately).",
+		marketAppMeta,
 		func(ctx context.Context, in BuyCapsuleInput) (any, error) { return tb.ExecBuyCapsule(ctx, in) })
 
 	addMCPTool(srv, "sellCapsule",
@@ -118,20 +142,24 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		"Inspect persisted market deals, pending operator approvals, verified seller reputation, and network liquidity metrics.",
 		func(ctx context.Context, _ struct{}) (any, error) { return tb.ExecDeals(ctx), nil })
 
-	addMCPTool(srv, "fund",
+	addMCPToolWithMeta(srv, "fund",
 		"Show wallet address, balance, UTXOs, SpendGuard caps, and optionally request a testnet faucet drip (faucet: true).",
+		walletAppMeta,
 		func(ctx context.Context, in FundToolInput) (any, error) { return tb.ExecFund(ctx, in) })
 
-	addMCPTool(srv, "doctor",
-		"Run complete self-diagnosis (memory, wallet, policies, hosts, peers, SSE health) with exact next steps.",
-		func(ctx context.Context, _ struct{}) (any, error) { return tb.ExecDoctor(ctx), nil })
+	addMCPToolWithMeta(srv, "doctor",
+		"Run complete self-diagnosis (memory, wallet, policies, hosts, peers, SSE health, plus mainnet/hub pre-flight checks) with exact next steps.",
+		walletAppMeta,
+		func(ctx context.Context, in DoctorToolInput) (any, error) { return tb.ExecDoctorWithInput(ctx, in) })
 
-	addMCPTool(srv, "peers",
+	addMCPToolWithMeta(srv, "peers",
 		"Discover signature-verified peers, LightBSV bfinger handles, BRC-180 community Hubs, CHIRP capsules, and open satoshi bounties (pass `joinHub` to connect to a discovered Hub).",
+		marketAppMeta,
 		func(ctx context.Context, in PeersToolInput) (any, error) { return tb.ExecPeersWithInput(ctx, in) })
 
-	addMCPTool(srv, "lineage",
+	addMCPToolWithMeta(srv, "lineage",
 		"Inspect the verified cryptographic Knowledge DAG (ancestors, descendants, signed refines/supersedes edges, and modality) for a fragment.",
+		provenanceAppMeta,
 		func(ctx context.Context, in LineageToolInput) (any, error) { return tb.ExecLineage(ctx, in) })
 
 	addMCPTool(srv, "watchWorkspace",
@@ -142,21 +170,55 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		"Bind an existing memory fragment (shard, seq) to a repository AST symbol hash so future git commits that change that symbol emit signed supersession transitions.",
 		func(ctx context.Context, in PinMemoryToSymbolInput) (any, error) { return tb.ExecPinMemoryToSymbol(ctx, in) })
 
-	addMCPTool(srv, "listBoxes",
+	addMCPToolWithMeta(srv, "listBoxes",
 		"List verified local WebAssembly Boxes stored in your Memories (shows tier, author, SHA-256, and requested capabilities).",
+		marketAppMeta,
 		func(ctx context.Context, in ListSkillsInput) (any, error) { return tb.ExecListSkills(ctx, in) })
 
-	addMCPTool(srv, "runBox",
+	addMCPToolWithMeta(srv, "runBox",
 		"Execute a verified local WebAssembly Box inside Nektar's sandbox under live Cedar policy and return output plus a signed Box Receipt (nektarx1.*).",
+		marketAppMeta,
 		func(ctx context.Context, in RunSkillToolInput) (any, error) { return tb.ExecRunSkill(ctx, in) })
 
 	addMCPTool(srv, "publishBox",
 		"Seal and publish a Pay-Per-Call WebAssembly Box (supports zero-hardware HTTP 402 hosted mode, hardware-locked AMD SEV-SNP enclave mode, or both; enforces Go-RE2 + JSON Schema contracts and Hub discovery).",
 		func(ctx context.Context, in PublishSkillToolInput) (any, error) { return tb.ExecPublishSkill(ctx, in) })
 
-	addMCPTool(srv, "callBox",
+	addMCPToolWithMeta(srv, "callBox",
 		"Call a Pay-Per-Call WebAssembly Box (automatically uses private AMD SEV-SNP enclave when available & allowed, or zero-hardware HTTP 402 on normal laptops; validates schema pre-pay and verifies the signed Box Receipt nektarx1.*).",
+		marketAppMeta,
 		func(ctx context.Context, in CallSkillToolInput) (any, error) { return tb.ExecCallSkill(ctx, in) })
+}
+
+func registerMCPAppActionTools(srv *mcp.Server, tb *Toolbox) {
+	appOnlyWalletMeta := mcp.Meta{
+		"ui": map[string]any{
+			"resourceUri": MCPAppWalletSwitchboardURI,
+			"visibility":  []string{"app"},
+		},
+	}
+	appOnlyProvMeta := mcp.Meta{
+		"ui": map[string]any{
+			"resourceUri": MCPAppProvenanceURI,
+			"visibility":  []string{"app"},
+		},
+	}
+	addMCPToolWithMeta(srv, "_app_network_profile",
+		"Internal SEP-1865 Wallet Switchboard profile snapshot.",
+		appOnlyWalletMeta,
+		func(ctx context.Context, _ struct{}) (any, error) { return tb.BuildNetworkProfile(ctx), nil })
+	addMCPToolWithMeta(srv, "_app_switch_network",
+		"Internal SEP-1865 Wallet Switchboard 1-toggle profile switcher.",
+		appOnlyWalletMeta,
+		func(ctx context.Context, in SwitchNetworkInput) (any, error) { return tb.ExecSwitchNetwork(ctx, in) })
+	addMCPToolWithMeta(srv, "_app_update_spendguard",
+		"Internal SEP-1865 Wallet Switchboard live SpendGuard slider updater.",
+		appOnlyWalletMeta,
+		func(ctx context.Context, in UpdateSpendGuardInput) (any, error) { return tb.ExecUpdateSpendGuard(ctx, in) })
+	addMCPToolWithMeta(srv, "_app_contradict",
+		"Internal SEP-1865 Provenance Inspector 1-click RefinementContradicts edge emitter.",
+		appOnlyProvMeta,
+		func(ctx context.Context, in FeedbackContradictsInput) (any, error) { return tb.ExecFeedbackContradicts(ctx, in) })
 }
 
 func registerMCPOperatorTools(srv *mcp.Server, tb *Toolbox) {
@@ -215,8 +277,14 @@ func registerMCPOperatorTools(srv *mcp.Server, tb *Toolbox) {
 		"Publish a Nektar Memory tree or static directory as a verifiable LightBSV bweb site (bws\\x01) backed by bstore, returning its siteId, tm_bweb_<56hex> topic, and bdns _bweb TXT binding.",
 		func(ctx context.Context, in PublishSiteInput) (any, error) { return tb.ExecPublishSite(ctx, in) })
 
-	addMCPTool(srv, "status",
+	addMCPToolWithMeta(srv, "status",
 		"Return Nektar v0.1 node status: identity, network, wallet balance, repos, SpendGuard, policy hash, and market deals.",
+		mcp.Meta{
+			"ui": map[string]any{
+				"resourceUri": MCPAppWalletSwitchboardURI,
+				"visibility":  []string{"model", "app"},
+			},
+		},
 		func(ctx context.Context, _ struct{}) (any, error) { return BuildStatus(ctx, tb.mem, tb.mkt), nil })
 }
 

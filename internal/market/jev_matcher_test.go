@@ -17,6 +17,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/jev"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/reputation"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -316,8 +317,8 @@ when { context.relevanceBp >= 6000 && context.settledDeals >= 1 };
 	if cedarDenied.Verdict != "reject" || cedarDenied.Audit.CedarAllowed == nil || *cedarDenied.Audit.CedarAllowed {
 		t.Fatalf("expected Cedar post-match policy to deny 0-deal seller, got %+v", cedarDenied)
 	}
-	cedarAllowed := NewJevMatcher(stubHighConf, JevMatcherOptions{DefaultMode: AIModeGated}).MatchOffersForBuyer(ctx, want, highPriceRanked, map[string]store.SellerReputation{
-		"s-exp": {SellerPub: "s-exp", SettledDeals: 3},
+	cedarAllowed := NewJevMatcher(stubHighConf, JevMatcherOptions{DefaultMode: AIModeGated}).MatchOffersForBuyer(ctx, want, highPriceRanked, map[string]reputation.Vector6D{
+		"s-exp": {SubjectPub: "s-exp", DirectDeals: 3, AttestCount: 3, DispBP: 9500, CompositeBP: 8800, EigenTrustBP: 7000},
 	}, pol)
 	if cedarAllowed.Verdict != "allow" || cedarAllowed.Audit.CedarAllowed == nil || !*cedarAllowed.Audit.CedarAllowed {
 		t.Fatalf("expected Cedar post-match policy to allow proven seller, got %+v", cedarAllowed)

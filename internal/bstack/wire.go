@@ -63,6 +63,8 @@ const (
 	// KindFeedUpdate (odd non-critical RFC 6709 kind 9) carries an encrypted Grade S live feed frame
 	// broadcast ONCE onto tm_nektar_<net>_feed_<alpha16> (1BSV Paper 006 §6, DEV-08).
 	KindFeedUpdate ArtifactKind = "feed_update"
+	// KindBox (odd non-critical RFC 6709 kind 11) advertises a Pay-Per-Call WASM Box on ls_nektar.
+	KindBox ArtifactKind = "box"
 )
 
 // ErrUnknownCriticalKind is returned when an nkt1 payload carries an unknown EVEN kind >= 6 (RFC 6709 / RFC-003).
@@ -82,7 +84,7 @@ func (p MarketPayload) IsUnknownExtensionKind() bool {
 		return true
 	}
 	switch p.Kind {
-	case KindWant, KindOffer, KindAttestation, KindRetirement, KindFeedUpdate:
+	case KindWant, KindOffer, KindAttestation, KindRetirement, KindFeedUpdate, KindBox:
 		return false
 	default:
 		return p.KindNum >= 5 && p.KindNum%2 == 1
@@ -172,9 +174,10 @@ type OfferAd struct {
 	CiphertextMode   string      `json:"ciphertextMode,omitempty"`   // "brc369" | "poseidon2-aead-v1" | "poseidon2-chunk-v1"
 	VerdictOutpoint  string      `json:"verdictOutpoint,omitempty"`  // Gear 2 ClaimVerdict "<txid>:<vout>"
 	VerdictBEEF      []byte      `json:"verdictBeef,omitempty"`      // Gear 2 ClaimVerdict BEEF bytes
-	ZKAnchorMetaJSON string      `json:"zkAnchorMetaJson,omitempty"` // JSON store.BatchAnchorZKMeta for pre-pay VerifyAnchorMetaV2
-	ZKNonce          string      `json:"zkNonce,omitempty"`          // 16-byte hex anti-replay offer nonce bound into OfferBindHash
-	Extra            []cbor.Pair `json:"-"`                          // preserved non-critical odd CBOR extension keys
+	ZKAnchorMetaJSON string            `json:"zkAnchorMetaJson,omitempty"` // JSON store.BatchAnchorZKMeta for pre-pay VerifyAnchorMetaV2
+	ZKNonce          string            `json:"zkNonce,omitempty"`          // 16-byte hex anti-replay offer nonce bound into OfferBindHash
+	RoyaltySplits    []core.PayeeShare `json:"royaltySplits,omitempty"`    // optional multi-payee basis-point splits settled atomically in 1 BRC-29 tx
+	Extra            []cbor.Pair       `json:"-"`                          // preserved non-critical odd CBOR extension keys
 }
 
 // PackRef advertises a content-addressed CHIRP shard pack (or ontology/bridge repo) in a signed AnnounceAd.
@@ -272,6 +275,9 @@ func EncodePayload(p MarketPayload) ([]byte, error) {
 		magic = MagicRetirement
 	case KindFeedUpdate:
 		kindNum = KindNumFeedUpdate
+		magic = MagicMarket
+	case KindBox:
+		kindNum = KindNumBox
 		magic = MagicMarket
 	default:
 		if p.KindNum >= 5 && p.KindNum <= 255 {
@@ -387,6 +393,11 @@ func DecodePayload(b []byte) (MarketPayload, error) {
 			return MarketPayload{}, record.ErrMagic
 		}
 		kind = KindFeedUpdate
+	case KindNumBox:
+		if string(matchedMagic) != string(MagicMarket) && string(matchedMagic) != string(MagicBox) {
+			return MarketPayload{}, record.ErrMagic
+		}
+		kind = KindBox
 	default:
 		if kindNum%2 == 0 {
 			return MarketPayload{}, fmt.Errorf("%w: %d", ErrUnknownCriticalKind, kindNum)

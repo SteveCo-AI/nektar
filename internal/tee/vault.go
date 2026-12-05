@@ -245,6 +245,11 @@ func (v *EnclaveVault) GetWasm(wasmSHA256 string) ([]byte, bool) {
 	return append([]byte(nil), raw...), true
 }
 
+const (
+	maxEnclaveVaultModules     = 32
+	maxEnclaveVaultModuleBytes = 128 << 20 // 128 MiB total in-RAM unsealed WASM cap
+)
+
 // UnsealAndCache unwraps wrappedKey via the enclave's ephemeral RAM key, decrypts encryptedWasm,
 // verifies its SHA-256, zeroes the transient AES key, and caches the .wasm in enclave RAM.
 func (v *EnclaveVault) UnsealAndCache(wasmSHA256 string, wrappedKey, encryptedWasm []byte) ([]byte, error) {
@@ -265,8 +270,30 @@ func (v *EnclaveVault) UnsealAndCache(wasmSHA256 string, wrappedKey, encryptedWa
 	if err != nil {
 		return nil, err
 	}
+	if len(plainWasm) > maxEnclaveVaultModuleBytes {
+		clear(plainWasm)
+		return nil, fmt.Errorf("tee: unsealed wasm exceeds %d-byte enclave vault cap", maxEnclaveVaultModuleBytes)
+	}
 	if old, existed := v.modules[normHash]; existed {
 		clear(old)
+		delete(v.modules, normHash)
+	}
+	var totalBytes int
+	for _, m := range v.modules {
+		totalBytes += len(m)
+	}
+	for len(v.modules) >= maxEnclaveVaultModules || totalBytes+len(plainWasm) > maxEnclaveVaultModuleBytes {
+		var victim string
+		for k := range v.modules {
+			victim = k
+			break
+		}
+		if victim == "" {
+			break
+		}
+		totalBytes -= len(v.modules[victim])
+		clear(v.modules[victim])
+		delete(v.modules, victim)
 	}
 	v.modules[normHash] = plainWasm
 	return append([]byte(nil), plainWasm...), nil

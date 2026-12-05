@@ -1,8 +1,0 @@
-apiVersion: v2
-name: nektar-hub
-description: >-
-  An independent Nektar v0.1 Pure-Go Hub — single-binary agent + embedded
-  16-lane SQLite Overlay Hub + liquidity/bounty engine + Svelte dashboard.
-type: application
-version: 0.1.0
-appVersion: "0.1.0"

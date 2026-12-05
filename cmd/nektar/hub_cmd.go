@@ -33,7 +33,6 @@ const hubUsage = `nektar hub — Connect to or deploy a Nektar Hub (Linux / macO
   nektar hub status [--dir <path>]      inspect Hub process/service, /readyz, and /admin/stats
   nektar hub logs [--dir <path>]        show Hub logs
   nektar hub down [--dir <path>]        stop Hub cleanly (store & journals preserved)
-  nektar hub template <kind> [options]  print a 1-click template (coolify|dokploy|cloud-init|railway|render|fly|umbrel|casaos)
   nektar hub run [flags]                run foreground Nektar Hub directly in this process
 
 Options for 'up':
@@ -70,8 +69,6 @@ func cmdHub(args []string) error {
 			return cmdHubUp(args[1:])
 		case "status", "logs", "down":
 			return cmdHubLifecycle(args[0], args[1:])
-		case "template":
-			return cmdHubTemplate(args[1:])
 		case "run":
 			return cmdHubRun(args[1:])
 		}
@@ -372,6 +369,16 @@ func cmdHubRun(args []string) error {
 		return err
 	}
 	defer node.Close()
+	if wt, ok := hCfg.ChainTracker.(*chain.WitnessedTracker); ok && wt != nil {
+		wt.OnReorg(func(forkHeight uint32, _ []string) {
+			rCtx, rCancel := context.WithTimeout(ctx, 15*time.Second)
+			defer rCancel()
+			if rErr := node.HandleReorg(rCtx, forkHeight); rErr != nil {
+				log.Printf("hub: HandleReorg height=%d: %v", forkHeight, rErr)
+			}
+		})
+		wt.StartBackground(ctx, 30*time.Second)
+	}
 
 	drainCtx, cancelDrain := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelDrain()
@@ -379,6 +386,7 @@ func cmdHubRun(args []string) error {
 		Addr:              opts.addr,
 		Handler:           node.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 		BaseContext: func(net.Listener) context.Context {

@@ -1,0 +1,59 @@
+# Nektar v0.1 — GCP Mainnet Replica Overlay Host (`overlay2.nektar.run`)
+#
+# Pure bare-origin LightBSV Go Overlay Host (`nektar hub run`) peering symmetrically with
+# Hetzner (`https://overlay.nektar.run`) via BRC-88 GASP + ordered `bcommon/module.Replayer`.
+# Holds ZERO spending private keys (`0` spend exposure) and enforces read-only container rootfs.
+#
+# Usage (from /opt/nektar on GCP instance):
+#   docker compose --env-file /opt/nektar/.env.overlay2 -f deploy/gcp/compose.overlay2.yaml up -d
+
+name: nektar-overlay2
+
+services:
+  overlay2:
+    image: ghcr.io/kryptokrates/nektar-hub:${NEKTAR_IMAGE_TAG:-latest}${NEKTAR_IMAGE_DIGEST:+@${NEKTAR_IMAGE_DIGEST}}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command:
+      - hub
+      - run
+      - -listen
+      - 0.0.0.0:18432
+      - -network
+      - main
+      - -data-dir
+      - /data
+    ports:
+      - '127.0.0.1:${NEKTAR_OVERLAY_PORT:-18432}:18432'
+    environment:
+      NEKTAR_NETWORK: main
+      NEKTAR_OVERLAY_ORIGIN: ${NEKTAR_OVERLAY_ORIGIN:-https://overlay2.nektar.run}
+      OVERLAY_GASP_PEERS: ${OVERLAY_GASP_PEERS:-https://overlay.nektar.run}
+      OVERLAY_GASP_INTERVAL_SECONDS: ${OVERLAY_GASP_INTERVAL_SECONDS:-30}
+      OVERLAY_METRICS_TOKEN: ${OVERLAY_METRICS_TOKEN:?set OVERLAY_METRICS_TOKEN in .env.overlay2}
+      NEKTAR_HUB_TRANSPORT: unicast
+      NEKTAR_HEADERS_SOURCE: ${NEKTAR_HEADERS_SOURCE:-woc:main,arcade:https://arcade-v2-us-1.bsvblockchain.tech,arcade:https://arcade-eu-1.bsvblockchain.tech}
+      NEKTAR_SETTLE_SPEC: ${NEKTAR_SETTLE_SPEC:-broadcaster:main}
+      NEKTAR_DENY_FILE: /data/denylist.json
+      NEKTAR_TAKEDOWN_POLICY_URL: ${NEKTAR_TAKEDOWN_POLICY_URL:-https://nektar.run/legal/takedown}
+      NEKTAR_ABUSE_CONTACT: ${NEKTAR_ABUSE_CONTACT:-abuse@nektar.run}
+      OVERLAY_SUBMIT_RPS: ${OVERLAY_SUBMIT_RPS:-10}
+      OVERLAY_SUBMIT_BURST: ${OVERLAY_SUBMIT_BURST:-30}
+      OVERLAY_LOOKUP_RPS: ${OVERLAY_LOOKUP_RPS:-40}
+      OVERLAY_LOOKUP_BURST: ${OVERLAY_LOOKUP_BURST:-80}
+    healthcheck:
+      test: ['CMD', '/usr/local/bin/nektar', 'version']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    volumes:
+      - overlay2-data:/data
+
+volumes:
+  overlay2-data: {}

@@ -27,10 +27,13 @@ import (
 
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/crypto/argon2"
 	_ "modernc.org/sqlite"
 
 	"github.com/kryptokrates/nektar/internal/chain"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/store"
+	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
 const (
@@ -53,17 +56,20 @@ var (
 
 // EnvelopeHeader is the authenticated plaintext header (AAD) of every .nktbak encrypted archive.
 type EnvelopeHeader struct {
-	Version       int    `json:"version"`
-	Network       string `json:"network"`
-	IdentityPub   string `json:"identityPub"`
-	WalletMode    string `json:"walletMode"`
-	SchemaVersion int    `json:"schemaVersion"`
-	CreatedAt     int64  `json:"createdAt"`
-	KDF           string `json:"kdf"`
-	Cipher        string `json:"cipher"`
-	Compression   string `json:"compression"`
-	WrappedDEKB64 string `json:"wrappedDekB64"`
-	NonceB64      string `json:"nonceB64"`
+	Version              int    `json:"version"`
+	Network              string `json:"network"`
+	IdentityPub          string `json:"identityPub"`
+	WalletMode           string `json:"walletMode"`
+	SchemaVersion        int    `json:"schemaVersion"`
+	CreatedAt            int64  `json:"createdAt"`
+	KDF                  string `json:"kdf"`
+	Cipher               string `json:"cipher"`
+	Compression          string `json:"compression"`
+	WrappedDEKB64        string `json:"wrappedDekB64"`
+	NonceB64             string `json:"nonceB64"`
+	EncryptedIdentityB64 string `json:"encryptedIdentityB64,omitempty"`
+	IdentitySaltB64      string `json:"identitySaltB64,omitempty"`
+	IdentityNonceB64     string `json:"identityNonceB64,omitempty"`
 }
 
 // FileChecksum records expected byte length and SHA-256 digest of an archived state file.
@@ -307,6 +313,14 @@ func (m *Manager) BackupToSink(ctx context.Context, sink Sink, keep int) (*Resul
 	if sink == nil {
 		return nil, errors.New("backup: sink is required")
 	}
+	if err := core.CheckDiskCircuitBreaker(os.TempDir(), 256<<20, 0); err != nil {
+		return nil, fmt.Errorf("backup: temp disk check: %w", err)
+	}
+	if localSink, ok := sink.(*LocalDirSink); ok && localSink.Dir != "" {
+		if err := core.CheckDiskCircuitBreaker(localSink.Dir, 256<<20, 0); err != nil {
+			return nil, fmt.Errorf("backup: target disk check: %w", err)
+		}
+	}
 	tmpOut, err := os.CreateTemp("", "nektar-bak-out-*.nktbak")
 	if err != nil {
 		return nil, err
@@ -445,14 +459,83 @@ func CreateEncryptedArchiveToFile(
 		}
 	}
 
-	// 3. Optional workflows.sqlite, hub.sqlite, spend-guard.json, chirp/*, and client-txs/* in dataDir.
+	// 3. Optional NETWORK sentinel, wallet-mode.json, headers-pow-cache.bin, spend-guard.json, bstore/*, chirp/*, hub_host/*, and client-txs/*.
 	if err := stageOptionalDataDirFiles(ctx, dataDir, tmpDir, addStaged); err != nil {
 		return nil, 0, "", err
 	}
 
 	// Stream all staged members once through inline SHA-256 -> tar -> parallel zstd -> chunked AES-256-GCM,
 	// emitting manifest.json as the final tar entry so large SQLite snapshots are never read twice.
-	outSize, outHash, err := writeEncryptedArchiveFile(ctx, port.WalletInterface(), manifest, members, now, dstPath)
+	outSize, outHash, err := writeEncryptedArchiveFile(ctx, port.WalletInterface(), manifest, members, now, dstPath, dataDir, "")
+	if err != nil {
+		return nil, 0, "", err
+	}
+	return manifest, outSize, outHash, nil
+}
+
+// CreateEncryptedArchiveToFileWithPassphrase creates a .nktbak archive that additionally seals
+// wallet/identity.json in an Argon2id-derived AES-256-GCM slot bound to manifest.Network, enabling
+// single-command bare-metal disaster recovery onto a fresh machine without pre-copying identity.json.
+func CreateEncryptedArchiveToFileWithPassphrase(
+	ctx context.Context,
+	db *store.DB,
+	port *chain.Port,
+	dataDir string,
+	dstPath string,
+	passphrase string,
+) (*Manifest, int64, string, error) {
+	if strings.TrimSpace(passphrase) == "" {
+		return CreateEncryptedArchiveToFile(ctx, db, port, dataDir, dstPath)
+	}
+	if db == nil || port == nil || port.WalletInterface() == nil {
+		return nil, 0, "", errors.New("backup: db, chain port, and wallet interface are required")
+	}
+	tmpDir, err := os.MkdirTemp("", "nektar-bak-stage-*")
+	if err != nil {
+		return nil, 0, "", fmt.Errorf("backup: create temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	now := time.Now().UTC().Unix()
+	schemaVer, _ := db.UserVersion() //nolint:contextcheck // store.DB.UserVersion does not accept context.Context
+	manifest := &Manifest{
+		Version:       archiveVersion,
+		Network:       port.Network(),
+		IdentityPub:   port.IdentityPubHex(),
+		WalletMode:    port.WalletMode(),
+		SchemaVersion: schemaVer,
+		CreatedAt:     now,
+		Files:         make(map[string]FileChecksum),
+	}
+	var members []stagedMember
+	addStaged := func(arcName, diskPath string) error {
+		fi, sErr := os.Stat(diskPath)
+		if sErr != nil {
+			return sErr
+		}
+		members = append(members, stagedMember{name: arcName, path: diskPath, size: fi.Size()})
+		return nil
+	}
+	nektarSnap := filepath.Join(tmpDir, "nektar.sqlite")
+	if err := db.SnapshotFastInto(ctx, nektarSnap); err != nil {
+		return nil, 0, "", fmt.Errorf("backup: snapshot nektar.sqlite: %w", err)
+	}
+	if err := addStaged("nektar.sqlite", nektarSnap); err != nil {
+		return nil, 0, "", err
+	}
+	if eng := port.Engine(); eng != nil {
+		walletSnap := filepath.Join(tmpDir, "wallet.sqlite")
+		if err := eng.SnapshotTo(ctx, walletSnap); err != nil {
+			return nil, 0, "", fmt.Errorf("backup: snapshot wallet.sqlite: %w", err)
+		}
+		if err := addStaged("wallet/wallet.sqlite", walletSnap); err != nil {
+			return nil, 0, "", err
+		}
+	}
+	if err := stageOptionalDataDirFiles(ctx, dataDir, tmpDir, addStaged); err != nil {
+		return nil, 0, "", err
+	}
+	outSize, outHash, err := writeEncryptedArchiveFile(ctx, port.WalletInterface(), manifest, members, now, dstPath, dataDir, passphrase)
 	if err != nil {
 		return nil, 0, "", err
 	}
@@ -474,6 +557,7 @@ func stageOptionalDataDirFiles(
 		return err
 	}
 	return stageSubdirFiles(ctx, dataDir, tmpDir, []string{
+		"bstore",
 		"chirp",
 		"client-txs",
 		"hub_host/overlay/blobs",
@@ -506,7 +590,7 @@ func stageAuxSQLiteDBs(ctx context.Context, dataDir, tmpDir string, addStaged fu
 }
 
 func stageSpendGuardFile(dataDir, tmpDir string, addStaged func(arcName, diskPath string) error) error {
-	for _, name := range []string{"spend-guard.json", "topics.json", "hub_host/topics.json"} {
+	for _, name := range []string{"NETWORK", "wallet-mode.json", "headers-pow-cache.bin", "spend-guard.json", "topics.json", "hub_host/topics.json"} {
 		srcPath := filepath.Join(dataDir, filepath.FromSlash(name))
 		if fi, sErr := os.Stat(srcPath); sErr == nil && !fi.IsDir() && fi.Size() > 0 {
 			dstCopy := filepath.Join(tmpDir, filepath.FromSlash(name))
@@ -598,6 +682,8 @@ func writeEncryptedArchiveFile(
 	members []stagedMember,
 	now int64,
 	dstPath string,
+	dataDir string,
+	passphrase string,
 ) (int64, string, error) {
 	// Envelope encryption: random 32-byte AES-256-GCM DEK wrapped with BRC-42 wallet.Encrypt (self).
 	dek := make([]byte, 32)
@@ -633,6 +719,45 @@ func writeEncryptedArchiveFile(
 		Compression:   "zstd",
 		WrappedDEKB64: base64.StdEncoding.EncodeToString(wrapRes.Ciphertext),
 		NonceB64:      base64.StdEncoding.EncodeToString(baseNonce),
+	}
+	if strings.TrimSpace(passphrase) != "" {
+		if strings.TrimSpace(dataDir) == "" {
+			return 0, "", errors.New("backup: dataDir is required when sealing identity with passphrase")
+		}
+		idPath := filepath.Join(dataDir, "wallet", "identity.json")
+		rawID, rErr := os.ReadFile(idPath)
+		if rErr != nil {
+			return 0, "", fmt.Errorf("backup: read %s for bare-metal passphrase slot: %w", idPath, rErr)
+		}
+		defer clear(rawID)
+		normID, vErr := nwallet.ValidateAndNormalizeIdentityJSON(rawID, core.NormalizeNetwork(manifest.Network) == "main", false)
+		if vErr != nil {
+			return 0, "", vErr
+		}
+		defer clear(normID)
+		salt := make([]byte, 16)
+		idNonce := make([]byte, 12)
+		if _, err := crand.Read(salt); err != nil {
+			return 0, "", err
+		}
+		if _, err := crand.Read(idNonce); err != nil {
+			return 0, "", err
+		}
+		kek := argon2.IDKey([]byte(passphrase), salt, 3, 64*1024, 4, 32)
+		defer clear(kek)
+		idBlk, cErr := aes.NewCipher(kek)
+		if cErr != nil {
+			return 0, "", cErr
+		}
+		idGCM, gErr := cipher.NewGCM(idBlk)
+		if gErr != nil {
+			return 0, "", gErr
+		}
+		aad := []byte("nektar-bak-id-v1|" + core.NormalizeNetworkDefault(manifest.Network) + "|" + manifest.IdentityPub)
+		ctID := idGCM.Seal(nil, idNonce, normID, aad)
+		envHdr.EncryptedIdentityB64 = base64.StdEncoding.EncodeToString(ctID)
+		envHdr.IdentitySaltB64 = base64.StdEncoding.EncodeToString(salt)
+		envHdr.IdentityNonceB64 = base64.StdEncoding.EncodeToString(idNonce)
 	}
 	hdrJSON, err := json.Marshal(envHdr)
 	if err != nil {
@@ -940,12 +1065,15 @@ func (r *chunkedGCMReader) Read(p []byte) (int, error) {
 
 // unpackToDir streams decryption + zstd decompression + tar extraction directly onto disk inside outDir
 // in O(1 MiB) constant memory while verifying every manifest SHA-256 checksum.
-func unpackToDir(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, outDir string) (*Manifest, map[string]string, error) {
+func unpackToDir(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, outDir, expectedNetwork string) (*Manifest, map[string]string, error) {
 	if wallet == nil {
 		return nil, nil, errors.New("backup: wallet interface required to decrypt archive")
 	}
 	hdr, hdrJSON, err := readArchiveEnvelopeHeader(r)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkBackupNetworkMatch(hdr.Network, expectedNetwork); err != nil {
 		return nil, nil, err
 	}
 	gcm, nonce, err := unwrapBackupAEAD(ctx, wallet, hdr)
@@ -961,7 +1089,25 @@ func unpackToDir(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, o
 	if err != nil {
 		return nil, nil, err
 	}
+	if hdr.Network != "" && manifest.Network != "" && !core.NetworksCompatible(hdr.Network, manifest.Network) {
+		return nil, nil, fmt.Errorf("%w: header network %q mismatches manifest network %q", core.ErrCrossNetworkBackup, hdr.Network, manifest.Network)
+	}
+	if err := checkBackupNetworkMatch(manifest.Network, expectedNetwork); err != nil {
+		return nil, nil, err
+	}
 	return manifest, extractedPaths, nil
+}
+
+func checkBackupNetworkMatch(archiveNet, expectedNet string) error {
+	want := core.NormalizeNetwork(expectedNet)
+	got := core.NormalizeNetwork(archiveNet)
+	if want == "" || want == "memory" || got == "" || got == "memory" {
+		return nil
+	}
+	if want != got {
+		return fmt.Errorf("%w: archive network %q cannot be restored/verified on target network %q", core.ErrCrossNetworkBackup, got, want)
+	}
+	return nil
 }
 
 func readArchiveEnvelopeHeader(r io.Reader) (*EnvelopeHeader, []byte, error) {
@@ -1043,6 +1189,11 @@ func extractTarStreamToDir(
 	extractedPaths := make(map[string]string)
 	copyBuf := make([]byte, 64<<10)
 
+	const (
+		maxArchiveFiles           = 16_384
+		maxSingleArchiveFileBytes = 8 << 30 // 8 GiB hard per-file tar decompression cap
+	)
+	fileCount := 0
 	for {
 		th, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -1051,7 +1202,17 @@ func extractTarStreamToDir(
 		if err != nil {
 			return nil, nil, fmt.Errorf("backup: read tar entry: %w", err)
 		}
-		cleanName, dst, cs, err := extractTarEntry(tr, th.Name, outDir, copyBuf)
+		if th.Typeflag == tar.TypeDir {
+			continue
+		}
+		if th.Typeflag != tar.TypeReg && th.Typeflag != tar.TypeRegA {
+			return nil, nil, fmt.Errorf("backup: forbidden tar entry type 0x%02x for %q (symlinks/hardlinks/devices rejected)", th.Typeflag, th.Name)
+		}
+		fileCount++
+		if fileCount > maxArchiveFiles {
+			return nil, nil, fmt.Errorf("backup: archive exceeds %d-file safety cap", maxArchiveFiles)
+		}
+		cleanName, dst, cs, err := extractTarEntry(io.LimitReader(tr, maxSingleArchiveFileBytes+1), th.Name, outDir, copyBuf, maxSingleArchiveFileBytes)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1067,7 +1228,7 @@ func extractTarStreamToDir(
 	return actualSums, extractedPaths, nil
 }
 
-func extractTarEntry(tr *tar.Reader, rawName, outDir string, copyBuf []byte) (string, string, FileChecksum, error) {
+func extractTarEntry(tr io.Reader, rawName, outDir string, copyBuf []byte, maxBytes int64) (string, string, FileChecksum, error) {
 	cleanName := filepath.ToSlash(filepath.Clean(rawName))
 	if cleanName == "" || cleanName == "." || strings.HasPrefix(cleanName, "..") || strings.HasPrefix(cleanName, "/") || strings.Contains(cleanName, "../") {
 		return "", "", FileChecksum{}, fmt.Errorf("backup: illegal archive entry path %q", rawName)
@@ -1085,6 +1246,9 @@ func extractTarEntry(tr *tar.Reader, rawName, outDir string, copyBuf []byte) (st
 	closeErr := f.Close()
 	if wErr != nil {
 		return "", "", FileChecksum{}, wErr
+	}
+	if maxBytes > 0 && n > maxBytes {
+		return "", "", FileChecksum{}, fmt.Errorf("backup: archive entry %q exceeds %d-byte cap", cleanName, maxBytes)
 	}
 	if closeErr != nil {
 		return "", "", FileChecksum{}, closeErr
@@ -1126,7 +1290,6 @@ func loadAndVerifyArchiveManifest(extractedPaths map[string]string, actualSums m
 var archivedSQLiteDBNames = []string{
 	"nektar.sqlite",
 	"wallet/wallet.sqlite",
-	"workflows.sqlite",
 	"hub_host/overlay/index.sqlite",
 	"overlay/index.sqlite",
 }
@@ -1134,18 +1297,23 @@ var archivedSQLiteDBNames = []string{
 // VerifyArchive stream-decrypts, checks chunked GCM authentication & SHA-256 checksums, and runs SQLite
 // PRAGMA integrity_check on every archived database inside a temporary sandbox directory.
 func VerifyArchive(ctx context.Context, wallet sdkwallet.Interface, archiveBytes []byte) (*Manifest, error) {
-	return VerifyArchiveReader(ctx, wallet, bytes.NewReader(archiveBytes))
+	return VerifyArchiveReaderForNetwork(ctx, wallet, bytes.NewReader(archiveBytes), "")
 }
 
 // VerifyArchiveReader verifies an encrypted .nktbak stream in O(1 MiB) RAM.
 func VerifyArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.Reader) (*Manifest, error) {
+	return VerifyArchiveReaderForNetwork(ctx, wallet, r, "")
+}
+
+// VerifyArchiveReaderForNetwork verifies an encrypted .nktbak stream and enforces expectedNetwork fail-closed.
+func VerifyArchiveReaderForNetwork(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, expectedNetwork string) (*Manifest, error) {
 	tmpDir, err := os.MkdirTemp("", "nektar-bak-verify-*")
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(tmpDir)
 
-	manifest, extracted, err := unpackToDir(ctx, wallet, r, tmpDir)
+	manifest, extracted, err := unpackToDir(ctx, wallet, r, tmpDir, expectedNetwork)
 	if err != nil {
 		return nil, err
 	}
@@ -1163,34 +1331,155 @@ func VerifyArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.R
 
 // VerifyArchiveFile stream-verifies an encrypted .nktbak archive file on disk in O(1 MiB) RAM.
 func VerifyArchiveFile(ctx context.Context, wallet sdkwallet.Interface, archivePath string) (*Manifest, error) {
+	return VerifyArchiveFileForNetwork(ctx, wallet, archivePath, "")
+}
+
+// VerifyArchiveFileForNetwork stream-verifies an encrypted .nktbak archive file and enforces expectedNetwork.
+func VerifyArchiveFileForNetwork(ctx context.Context, wallet sdkwallet.Interface, archivePath, expectedNetwork string) (*Manifest, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return VerifyArchiveReader(ctx, wallet, f)
+	return VerifyArchiveReaderForNetwork(ctx, wallet, f, expectedNetwork)
 }
 
 // RestoreArchiveFile stream-restores an encrypted .nktbak archive file on disk into targetDataDir in O(1 MiB) RAM.
 func RestoreArchiveFile(ctx context.Context, wallet sdkwallet.Interface, archivePath, targetDataDir string) (*Manifest, error) {
+	return RestoreArchiveFileForNetwork(ctx, wallet, archivePath, targetDataDir, "")
+}
+
+// RestoreArchiveFileForNetwork stream-restores an encrypted .nktbak archive file on disk while enforcing expectedNetwork.
+func RestoreArchiveFileForNetwork(ctx context.Context, wallet sdkwallet.Interface, archivePath, targetDataDir, expectedNetwork string) (*Manifest, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return RestoreArchiveReader(ctx, wallet, f, targetDataDir)
+	return RestoreArchiveReaderForNetwork(ctx, wallet, f, targetDataDir, expectedNetwork)
+}
+
+// RestoreArchiveFileWithPassphrase decrypts the embedded Argon2id identity slot onto <targetDataDir>/wallet/identity.json
+// (verifying network match first!) and restores the full node state onto a bare-metal machine in one step.
+func RestoreArchiveFileWithPassphrase(ctx context.Context, archivePath, targetDataDir, expectedNetwork, passphrase string) (*Manifest, error) {
+	if strings.TrimSpace(passphrase) == "" {
+		return nil, errors.New("backup: passphrase is required for bare-metal identity restore")
+	}
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	hdr, _, hErr := readArchiveEnvelopeHeader(f)
+	_ = f.Close()
+	if hErr != nil {
+		return nil, hErr
+	}
+	if err := checkBackupNetworkMatch(hdr.Network, expectedNetwork); err != nil {
+		return nil, err
+	}
+	if sentinelNet, hasSentinel, sErr := core.ReadDataDirSentinel(targetDataDir); sErr != nil {
+		return nil, sErr
+	} else if hasSentinel {
+		if err := checkBackupNetworkMatch(hdr.Network, sentinelNet); err != nil {
+			return nil, err
+		}
+	}
+	if hdr.EncryptedIdentityB64 == "" || hdr.IdentitySaltB64 == "" || hdr.IdentityNonceB64 == "" {
+		return nil, errors.New("backup: archive does not contain an encrypted identity slot (create with --include-identity)")
+	}
+	ct, err := base64.StdEncoding.DecodeString(hdr.EncryptedIdentityB64)
+	if err != nil {
+		return nil, fmt.Errorf("backup: decode encrypted identity: %w", err)
+	}
+	salt, err := base64.StdEncoding.DecodeString(hdr.IdentitySaltB64)
+	if err != nil || len(salt) != 16 {
+		return nil, errors.New("backup: invalid identity salt")
+	}
+	idNonce, err := base64.StdEncoding.DecodeString(hdr.IdentityNonceB64)
+	if err != nil || len(idNonce) != 12 {
+		return nil, errors.New("backup: invalid identity nonce")
+	}
+	kek := argon2.IDKey([]byte(passphrase), salt, 3, 64*1024, 4, 32)
+	defer clear(kek)
+	blk, err := aes.NewCipher(kek)
+	if err != nil {
+		return nil, err
+	}
+	idGCM, err := cipher.NewGCM(blk)
+	if err != nil {
+		return nil, err
+	}
+	aad := []byte("nektar-bak-id-v1|" + core.NormalizeNetworkDefault(hdr.Network) + "|" + hdr.IdentityPub)
+	plainID, err := idGCM.Open(nil, idNonce, ct, aad)
+	if err != nil {
+		return nil, fmt.Errorf("backup: wrong passphrase or tampered identity slot: %w", err)
+	}
+	defer clear(plainID)
+	targetNet := expectedNetwork
+	if strings.TrimSpace(targetNet) == "" {
+		targetNet = hdr.Network
+	}
+	normID, err := nwallet.ValidateAndNormalizeIdentityJSON(plainID, core.NormalizeNetwork(targetNet) == "main", true)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(normID)
+	walletDir := filepath.Join(targetDataDir, "wallet")
+	if err := os.MkdirAll(walletDir, 0o700); err != nil {
+		return nil, err
+	}
+	idPath := filepath.Join(walletDir, "identity.json")
+	if err := os.WriteFile(idPath, normID, 0o600); err != nil {
+		return nil, err
+	}
+	confirm := ""
+	if core.NormalizeNetwork(targetNet) == "main" {
+		confirm = "I_UNDERSTAND"
+	}
+	port, err := chain.Open(ctx, chain.Config{
+		Network:        core.NormalizeNetworkDefault(targetNet),
+		DataDir:        targetDataDir,
+		WalletMode:     "embedded",
+		MainnetConfirm: confirm,
+		TestTracker:    &chain.SharedMemoryChain{},
+	})
+	if err != nil {
+		return nil, err
+	}
+	wIface := port.WalletInterface()
+	manifest, rErr := RestoreArchiveFileForNetwork(ctx, wIface, archivePath, targetDataDir, targetNet)
+	_ = port.Close()
+	if rErr != nil {
+		return nil, rErr
+	}
+	return manifest, nil
 }
 
 // RestoreArchive verifies an encrypted .nktbak archive end-to-end and atomically restores its SQLite
-// databases, spend-guard state, CHIRP objects, and client-txs into targetDataDir.
+// databases, spend-guard state, CHIRP/bstore objects, and client-txs into targetDataDir.
 func RestoreArchive(ctx context.Context, wallet sdkwallet.Interface, archiveBytes []byte, targetDataDir string) (*Manifest, error) {
-	return RestoreArchiveReader(ctx, wallet, bytes.NewReader(archiveBytes), targetDataDir)
+	return RestoreArchiveReaderForNetwork(ctx, wallet, bytes.NewReader(archiveBytes), targetDataDir, "")
 }
 
 // RestoreArchiveReader stream-restores an encrypted .nktbak archive in O(1 MiB) constant memory.
 func RestoreArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, targetDataDir string) (*Manifest, error) {
+	return RestoreArchiveReaderForNetwork(ctx, wallet, r, targetDataDir, "")
+}
+
+// RestoreArchiveReaderForNetwork stream-restores an encrypted .nktbak archive while enforcing expectedNetwork
+// AND any existing <targetDataDir>/NETWORK sentinel before writing a single byte to targetDataDir.
+func RestoreArchiveReaderForNetwork(ctx context.Context, wallet sdkwallet.Interface, r io.Reader, targetDataDir, expectedNetwork string) (*Manifest, error) {
 	if strings.TrimSpace(targetDataDir) == "" {
 		return nil, errors.New("backup: target data directory is required")
+	}
+	if sentinelNet, hasSentinel, sErr := core.ReadDataDirSentinel(targetDataDir); sErr != nil {
+		return nil, sErr
+	} else if hasSentinel {
+		if expectedNetwork == "" {
+			expectedNetwork = sentinelNet
+		} else if !core.NetworksCompatible(expectedNetwork, sentinelNet) {
+			return nil, fmt.Errorf("%w: target directory %q is bound to %q, requested %q", core.ErrCrossNetworkDataDir, targetDataDir, sentinelNet, expectedNetwork)
+		}
 	}
 	tmpDir, err := os.MkdirTemp("", "nektar-bak-restore-*")
 	if err != nil {
@@ -1198,7 +1487,7 @@ func RestoreArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.
 	}
 	defer os.RemoveAll(tmpDir)
 
-	manifest, extracted, err := unpackToDir(ctx, wallet, r, tmpDir)
+	manifest, extracted, err := unpackToDir(ctx, wallet, r, tmpDir, expectedNetwork)
 	if err != nil {
 		return nil, err
 	}
@@ -1215,11 +1504,17 @@ func RestoreArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.
 	if err := os.MkdirAll(targetDataDir, 0o700); err != nil {
 		return nil, err
 	}
+	if mNet := core.NormalizeNetwork(manifest.Network); mNet == "main" || mNet == "testnet" {
+		if err := core.VerifyOrInitDataDirSentinel(targetDataDir, mNet); err != nil {
+			return nil, err
+		}
+	}
 	allowedTargets := []string{
 		"nektar.sqlite",
 		"wallet/wallet.sqlite",
-		"workflows.sqlite",
-		"workflows.key",
+		"NETWORK",
+		"wallet-mode.json",
+		"headers-pow-cache.bin",
 		"topics.json",
 		"hub_host/topics.json",
 		"hub_host/overlay/index.sqlite",
@@ -1228,7 +1523,8 @@ func RestoreArchiveReader(ctx context.Context, wallet sdkwallet.Interface, r io.
 	}
 	var dynamicTargets []string
 	for rel := range extracted {
-		if (strings.HasPrefix(rel, "chirp/") ||
+		if (strings.HasPrefix(rel, "bstore/") ||
+			strings.HasPrefix(rel, "chirp/") ||
 			strings.HasPrefix(rel, "client-txs/") ||
 			strings.HasPrefix(rel, "hub_host/overlay/blobs/") ||
 			strings.HasPrefix(rel, "hub_host/state/") ||

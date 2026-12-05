@@ -383,7 +383,15 @@ func (s *Service) RefreshAnchorProofs(ctx context.Context) (int, error) {
 	upgraded := 0
 	for _, a := range unsettled {
 		mp, height, ok, pErr := s.port.ProofChecked(ctx, a.TxID)
-		if pErr != nil || !ok || mp == nil {
+		if pErr != nil {
+			continue
+		}
+		if !ok || mp == nil {
+			if len(a.Beef) > 0 {
+				if _, parsedTx, _, bErr := guard.ParseBEEF(a.Beef, guard.DefaultBound); bErr == nil && parsedTx != nil {
+					_ = s.port.RelayExternalTx(ctx, parsedTx)
+				}
+			}
 			continue
 		}
 		newBeef, settled, blockHeight := s.embedVerifiedAnchorBUMP(ctx, a.TxID, a.Beef, nil, mp, height)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/lightwebinc/bcommon/hostset"
 	"github.com/lightwebinc/bcommon/resolve"
+	"github.com/sony/gobreaker/v2"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/buildinfo"
@@ -39,6 +40,7 @@ func DefaultSeedSpecs(network string) []SeedHubSpec {
 	case "testnet":
 		return []SeedHubSpec{
 			{URL: "https://testnet.nektar.run", Name: "testnet.nektar.run", Topics: []string{"general", "ops", "bsv"}},
+			{URL: "https://testnet2.nektar.run", Name: "testnet2.nektar.run", Topics: []string{"general", "ops", "bsv"}},
 		}
 	case "main":
 		return []SeedHubSpec{
@@ -99,9 +101,10 @@ type Service struct {
 	keyInitErr         error
 	httpClient         *http.Client
 	termsCache         *HubTermsCache
-	laneRouter         *hubLaneRouter
-	catalogCache       hubCatalogCache
-	topupLocks         map[string]*sync.Mutex
+	laneRouter               *hubLaneRouter
+	catalogCache             hubCatalogCache
+	topupLocks               map[string]*sync.Mutex
+	breakers                 map[string]*gobreaker.CircuitBreaker[[]byte]
 	feeApprover        HubFeeApprover
 	feeRecorder        HubFeeRecorder
 	carrierTree        *CarrierTreeManager
@@ -147,8 +150,9 @@ func New(mem *memory.Service, envHosts []string, hc *http.Client) *Service {
 		keyInitErr: keyErr,
 		httpClient: hc,
 		termsCache: NewHubTermsCache(),
-		laneRouter: newHubLaneRouter(),
+		laneRouter:  newHubLaneRouter(),
 		topupLocks:  make(map[string]*sync.Mutex),
+		breakers:    make(map[string]*gobreaker.CircuitBreaker[[]byte]),
 		peers:       make(map[string]PeerInfo),
 		handleBoxes: make(map[string]string),
 		bdnsPins:    DefaultPinnedZones(netName),
@@ -335,6 +339,9 @@ func (s *Service) JoinHost(ctx context.Context, rawURL string) (hubURL string, d
 	if !readyOK && !topicsOK {
 		return "", nil, fmt.Errorf("discovery: overlay host %s failed /readyz and /listTopicManagers probe", probeURL)
 	}
+	if err := s.verifyRemoteHubNetwork(ctx, base, probeURL); err != nil {
+		return "", nil, err
+	}
 	if err := s.mem.DB().UpsertHost(store.HostRecord{
 		URL:      probeURL,
 		State:    "up",
@@ -426,6 +433,195 @@ func (s *Service) fetchManifestFromBaseURL(ctx context.Context, base string) (*r
 		return nil, err
 	}
 	return resolve.ParseManifest(body)
+}
+
+func (s *Service) verifyRemoteHubNetwork(ctx context.Context, rawBase, probeURL string) error {
+	localNet := core.NormalizeNetwork(s.network)
+	if localNet == "" || localNet == "memory" {
+		return nil
+	}
+	// 1. Check mounted topic names from /listTopicManagers if available (`tm_nektar_main_*` vs `tm_nektar_test_*`).
+	if s.laneRouter != nil {
+		if ent, ok := s.laneRouter.ensureEntry(ctx, s.httpClient, probeURL, time.Now(), 0); ok {
+			wantTok := "tm_nektar_" + bstack.NetTopicToken(localNet) + "_"
+			sawOtherNet := ""
+			sawWantNet := false
+			for tp := range ent.topics {
+				if strings.HasPrefix(tp, wantTok) {
+					sawWantNet = true
+					break
+				}
+				for _, cand := range []string{"main", "test", "reg"} {
+					if strings.HasPrefix(tp, "tm_nektar_"+cand+"_") {
+						sawOtherNet = cand
+					}
+				}
+			}
+			if !sawWantNet && sawOtherNet != "" {
+				return fmt.Errorf("%w: hub %s carries %q topics, local node is on %q", core.ErrCrossNetworkHub, probeURL, sawOtherNet, localNet)
+			}
+		}
+	}
+	// 2. Also inspect /.well-known/nektar or /v1/health if exposed on rawBase or probeURL.
+	for _, u := range []string{rawBase, probeURL} {
+		if u == "" {
+			continue
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		req, rErr := http.NewRequestWithContext(pCtx, http.MethodGet, strings.TrimRight(u, "/")+"/.well-known/nektar", nil)
+		if rErr == nil {
+			if resp, dErr := s.httpClient.Do(req); dErr == nil {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					var wk struct {
+						Network string `json:"network"`
+					}
+					if json.Unmarshal(raw, &wk) == nil && wk.Network != "" && core.NormalizeNetwork(wk.Network) != "memory" && !core.NetworksCompatible(wk.Network, localNet) {
+						cancel()
+						return fmt.Errorf("%w: hub %s reports network %q, local node is on %q", core.ErrCrossNetworkHub, u, wk.Network, localNet)
+					}
+				}
+			}
+		}
+		cancel()
+	}
+	return nil
+}
+
+// HostBreaker returns (or lazily creates) the per-Hub `sony/gobreaker/v2` circuit breaker
+// (trips after 2 consecutive transport/5xx failures, 15s cooldown -> instant <1ms failover).
+func (s *Service) HostBreaker(hostURL string) *gobreaker.CircuitBreaker[[]byte] {
+	norm := normalizeHostURL(hostURL)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cb, ok := s.breakers[norm]; ok {
+		return cb
+	}
+	cb := gobreaker.NewCircuitBreaker[[]byte](gobreaker.Settings{
+		Name:        "hub:" + norm,
+		MaxRequests: 2,
+		Interval:    30 * time.Second,
+		Timeout:     15 * time.Second,
+		ReadyToTrip: func(counts gobreaker.Counts) bool {
+			return counts.ConsecutiveFailures >= 2
+		},
+	})
+	s.breakers[norm] = cb
+	return cb
+}
+
+// HedgedLookupRendezvous orders candidate Hubs by HRW (`OrderHostsRendezvous`), skips open circuit breakers,
+// starts the primary Hub immediately, and launches a hedged request on the secondary Hub if the primary fails
+// OR takes longer than `hedgeAfter` (default 180ms) — guaranteeing < 200ms lossless multi-Hub failover!
+func HedgedLookupRendezvous[T any](
+	ctx context.Context,
+	s *Service,
+	hosts []string,
+	hrwKey string,
+	hedgeAfter time.Duration,
+	lookupFn func(ctx context.Context, hostURL string) ([]T, error),
+) []T {
+	ordered := OrderHostsRendezvous(hosts, hrwKey)
+	if len(ordered) == 0 {
+		return nil
+	}
+	if hedgeAfter <= 0 {
+		hedgeAfter = 180 * time.Millisecond
+	}
+	// Partition into healthy/half-open hosts first, keeping open-breaker hosts only as last-resort fallback.
+	healthy := make([]string, 0, len(ordered))
+	tripped := make([]string, 0, len(ordered))
+	for _, h := range ordered {
+		if s != nil && s.HostBreaker(h).State() == gobreaker.StateOpen {
+			tripped = append(tripped, h)
+		} else {
+			healthy = append(healthy, h)
+		}
+	}
+	candidates := append(healthy, tripped...)
+	if len(candidates) == 1 {
+		res, err := lookupFn(ctx, candidates[0])
+		if err != nil {
+			return nil
+		}
+		return res
+	}
+
+	hCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type outcome struct {
+		items []T
+		err   error
+	}
+	ch := make(chan outcome, 2)
+	runOne := func(hostURL string) {
+		if s != nil {
+			cb := s.HostBreaker(hostURL)
+			var got []T
+			_, cErr := cb.Execute(func() ([]byte, error) {
+				items, lErr := lookupFn(hCtx, hostURL)
+				if lErr != nil {
+					return nil, lErr
+				}
+				got = items
+				return nil, nil
+			})
+			ch <- outcome{items: got, err: cErr}
+			return
+		}
+		items, lErr := lookupFn(hCtx, hostURL)
+		ch <- outcome{items: items, err: lErr}
+	}
+
+	go runOne(candidates[0])
+	timer := time.NewTimer(hedgeAfter)
+	defer timer.Stop()
+
+	launchedSecond := false
+	launchSecondary := func() {
+		if !launchedSecond && len(candidates) > 1 {
+			launchedSecond = true
+			go runOne(candidates[1])
+		}
+	}
+
+	select {
+	case first := <-ch:
+		if first.err == nil && len(first.items) > 0 {
+			return first.items
+		}
+		launchSecondary()
+	case <-timer.C:
+		launchSecondary()
+	case <-ctx.Done():
+		return nil
+	}
+
+	expectedRemaining := 0
+	if launchedSecond {
+		expectedRemaining = 1
+	}
+	for range expectedRemaining + 1 {
+		select {
+		case next := <-ch:
+			if next.err == nil && len(next.items) > 0 {
+				return next.items
+			}
+		case <-ctx.Done():
+			return nil
+		}
+		if !launchedSecond {
+			break
+		}
+	}
+	// Fallback past top-2 if cluster has >2 hosts.
+	for _, h := range candidates[2:] {
+		if items, err := lookupFn(ctx, h); err == nil && len(items) > 0 {
+			return items
+		}
+	}
+	return nil
 }
 
 func checkManifestNektarCompatibility(base string, body []byte) error {

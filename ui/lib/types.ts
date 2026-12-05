@@ -440,8 +440,10 @@ type EconomicsState = {
 }
 
 type ReputationVector6D = {
+  net?: string
   subjectPub: string
   ontologyId: string
+  subjectRole?: 'seller' | 'buyer' | string
   accBp: number
   consBp: number
   dispBp: number
@@ -452,6 +454,8 @@ type ReputationVector6D = {
   compositeBp: number
   directDeals: number
   attestCount: number
+  uniqueCounterparties?: number
+  settledVolumeSats?: number
   updatedAt: number
 }
 
@@ -491,7 +495,9 @@ type ReputationState = {
   attestations: ReputationAttestation[]
   outcomes: DealOutcome[]
   trustedSellers?: string[] | null
+  sandboxSellers?: string[] | null
   priorityBuyers?: string[] | null
+  sybilOrSlashed?: string[] | null
   sybilOrUntrusted?: string[] | null
   advisoryNote: string
 }

@@ -23,6 +23,7 @@ import (
 	"github.com/lightwebinc/bweb/siterec"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
 )
 
@@ -131,14 +132,36 @@ func (a *App) lookupVerifiedBwebSitesByHost(ctx context.Context, host string) ([
 	return a.disc.VerifyBwebSitesByHostOutputs(ctx, h, outs)
 }
 
+func (a *App) effectiveBwebDenyMap() map[string]string {
+	var base map[string]string
+	if a != nil && a.denyList != nil {
+		base = a.denyList.SnapshotFlatMap()
+	}
+	if len(base) == 0 && len(a.cfg.BwebDenyList) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(a.cfg.BwebDenyList)+1)
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range a.cfg.BwebDenyList {
+		out[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	if a != nil && a.denyList != nil {
+		out["__policy_url__"] = a.denyList.PolicyURL()
+	}
+	return out
+}
+
 // serveHostBwebIfMatched routes LightBSV bweb requests strictly from SPV-verified ls_bweb tokens
 // and BwebVerifiedStore (zero local KV fallback).
 func (a *App) serveHostBwebIfMatched(w http.ResponseWriter, r *http.Request) bool {
 	if a == nil || a.toolbox == nil {
 		return false
 	}
+	deny := a.effectiveBwebDenyMap()
 	if r.URL.Path == bstack.BwebHealthPath || r.URL.Path == bstack.BwebTermsPath || r.URL.Path == bstack.BwebSettlePath {
-		return bstack.ServeBwebHostHTTP(w, r, nil, nil, a.cfg.BwebDenyList, a.getBwebHostRoutes())
+		return bstack.ServeBwebHostHTTP(w, r, nil, nil, deny, a.getBwebHostRoutes())
 	}
 	host := strings.ToLower(strings.TrimSpace(r.Host))
 	if h, _, ok := strings.Cut(host, ":"); ok {
@@ -159,7 +182,7 @@ func (a *App) serveHostBwebIfMatched(w http.ResponseWriter, r *http.Request) boo
 	for _, s := range sites {
 		store.BindSite(s)
 	}
-	return bstack.ServeBwebHostHTTP(w, r, store, sites, a.cfg.BwebDenyList, a.getBwebHostRoutes())
+	return bstack.ServeBwebHostHTTP(w, r, store, sites, deny, a.getBwebHostRoutes())
 }
 
 func (a *App) handleBwebPublish(w http.ResponseWriter, r *http.Request) {
@@ -228,7 +251,7 @@ func isLoopbackRemote(remoteAddr string) bool {
 }
 
 func isLoopbackOrAuthorized(a *App, r *http.Request) bool {
-	if isLoopbackRemote(r.RemoteAddr) {
+	if core.IsStrictDirectLoopback(r) {
 		return true
 	}
 	if a != nil && (a.cfg.APIToken != "" || a.cfg.OperatorToken != "") {

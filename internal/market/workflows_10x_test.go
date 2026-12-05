@@ -17,6 +17,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/reputation"
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
 )
@@ -791,10 +792,24 @@ func TestLiveAuditFixesE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Boost Seller #1 reputation so deterministic ranking puts Seller #1 (250 sats) at index 0 above Seller #2 (100 sats)!
-	for range 10 {
-		_ = buyerMem.DB().RecordReputation(cOffer1.SellerPub, true, 50)
-	}
+	// Boost Seller #1 6D reputation so deterministic ranking puts Seller #1 (250 sats) at index 0 above Seller #2 (100 sats)!
+	_ = buyerMem.DB().UpsertReputation6D(store.Reputation6DRow{
+		Net:               "memory",
+		SubjectPub:        cOffer1.SellerPub,
+		OntologyID:        "global",
+		SubjectRole:       store.RepSubjectSeller,
+		AccBP:             9500,
+		ConsBP:            9500,
+		DispBP:            10000,
+		PredBP:            9000,
+		CollabBP:          9000,
+		ProvBP:            9500,
+		EigenTrustBP:      9000,
+		CompositeBP:       9500,
+		DirectDeals:       5,
+		AttestCount:       5,
+		SettledVolumeSats: 500_000,
+	})
 	cJSON1, _ := json.Marshal(cOffer1)
 	cJSON2, _ := json.Marshal(cOffer2)
 	capWantID := "want-custody-cap-failover-1"
@@ -867,7 +882,7 @@ type capRaceTestMatcher struct {
 }
 
 func (m *capRaceTestMatcher) DefaultMode() string { return "gated" }
-func (m *capRaceTestMatcher) MatchOffersForBuyer(_ context.Context, _ bstack.WantAd, ranked []ScoredOffer, _ map[string]store.SellerReputation, _ *Policy) BuyerMatchDecision {
+func (m *capRaceTestMatcher) MatchOffersForBuyer(_ context.Context, _ bstack.WantAd, ranked []ScoredOffer, _ map[string]reputation.Vector6D, _ *Policy) BuyerMatchDecision {
 	if m.onMatch != nil {
 		m.onMatch()
 	}

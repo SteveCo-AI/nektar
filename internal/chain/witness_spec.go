@@ -11,20 +11,25 @@ import (
 	"github.com/lightwebinc/bcommon/headers"
 )
 
-// Canonical official BSV Association BSV Broadcaster (Teranode-native, formerly Arcade) public endpoints.
+// Canonical multi-vendor BSV Broadcaster / ARC public endpoints for Mainnet & Testnet failover.
 const (
-	DefaultBroadcasterMainnet   = "https://arcade-v2-us-1.bsvblockchain.tech"
-	DefaultBroadcasterMainnetEU = "https://arcade-eu-1.bsvblockchain.tech"
-	DefaultBroadcasterTestnet   = "https://arcade-testnet-us-1.bsvblockchain.tech"
+	DefaultBroadcasterMainnet     = "https://arcade-v2-us-1.bsvblockchain.tech"
+	DefaultBroadcasterMainnetEU   = "https://arcade-eu-1.bsvblockchain.tech"
+	DefaultBroadcasterGorillaPool = "https://arc.gorillapool.io"
+	DefaultBroadcasterTAAL        = "https://arc.taal.com"
+	DefaultBroadcasterTestnet     = "https://arcade-testnet-us-1.bsvblockchain.tech"
 )
 
 // DefaultSettleSpec returns the default BSV Broadcaster settlement spec for network.
-// Mainnet defaults to both US + EU official BSV Association BSV Broadcaster regions for
-// automatic round-robin + failover (zero GorillaPool dependency).
+// Mainnet defaults to 4 independent multi-vendor ARC settlers (BSVA US + BSVA EU + GorillaPool ARC + TAAL ARC)
+// for zero-single-vendor outage failover and dynamic fee-quote consensus.
 func DefaultSettleSpec(network string) string {
 	switch strings.ToLower(strings.TrimSpace(network)) {
 	case "main", "mainnet":
-		return "broadcaster:" + DefaultBroadcasterMainnet + ",broadcaster:" + DefaultBroadcasterMainnetEU
+		return "broadcaster:" + DefaultBroadcasterMainnet +
+			",broadcaster:" + DefaultBroadcasterMainnetEU +
+			",arc:" + DefaultBroadcasterGorillaPool +
+			",arc:" + DefaultBroadcasterTAAL
 	case "testnet", "test":
 		return "broadcaster:" + DefaultBroadcasterTestnet
 	default:
@@ -33,7 +38,7 @@ func DefaultSettleSpec(network string) string {
 }
 
 // NormalizeSettleSpec expands single or comma-separated broadcaster:/arcade: shorthands to the
-// official BSV Association BSV Broadcaster endpoints (never GorillaPool).
+// multi-vendor ARC failover set on Mainnet and BSVA Testnet Broadcaster on Testnet.
 func NormalizeSettleSpec(spec string) string {
 	parts := splitSpecs(spec)
 	if len(parts) == 0 {
@@ -43,7 +48,12 @@ func NormalizeSettleSpec(spec string) string {
 	for _, s := range parts {
 		switch {
 		case s == "arcade:main", s == "broadcaster:main", s == "broadcaster:mainnet":
-			out = append(out, "broadcaster:"+DefaultBroadcasterMainnet, "broadcaster:"+DefaultBroadcasterMainnetEU)
+			out = append(out,
+				"broadcaster:"+DefaultBroadcasterMainnet,
+				"broadcaster:"+DefaultBroadcasterMainnetEU,
+				"arc:"+DefaultBroadcasterGorillaPool,
+				"arc:"+DefaultBroadcasterTAAL,
+			)
 		case s == "arcade:test", s == "arcade:testnet", s == "broadcaster:test", s == "broadcaster:testnet":
 			out = append(out, "broadcaster:"+DefaultBroadcasterTestnet)
 		case strings.HasPrefix(s, "arcade:"):

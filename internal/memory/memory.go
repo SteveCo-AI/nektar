@@ -194,6 +194,7 @@ type Service struct {
 	auditPublish     func(ctx context.Context, topic string, beef []byte) error
 	sandboxOnce      sync.Once
 	sandboxEng       *sandbox.Engine
+	wasmDecryptCount atomic.Int64
 	teeMu            sync.RWMutex
 	teeProvider      tee.Provider
 	teeVault         *tee.EnclaveVault
@@ -644,6 +645,9 @@ func (s *Service) Close() error {
 	}
 	s.closeCodeWatcher()
 	s.closeTEEEnclave()
+	if s.sandboxEng != nil {
+		_ = s.sandboxEng.Close()
+	}
 	s.hookWG.Wait()
 	return nil
 }

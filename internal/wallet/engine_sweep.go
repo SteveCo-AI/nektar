@@ -13,6 +13,8 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/template/p2pkh"
 	"github.com/lightwebinc/bcommon/guard"
+
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 type mintTxAlias = transaction.Transaction
@@ -78,22 +80,39 @@ func (e *Engine) Sweep(ctx context.Context, args SweepArgs) (*SweepResult, error
 		out.SenderIdentityKey = e.IdentityPubHex()
 	}
 
-	allSpending := []string{BasketFuel, BasketReserve, BasketDefault, BasketFunding}
+	allSpending := []string{BasketFuel, BasketReserve, BasketDefault, BasketFunding, BasketFundingLegacy}
 	if args.IncludeCarriers || args.RevokeCarriers {
 		allSpending = append(allSpending, BasketCarriers)
 	}
-	minCarrierSats := uint64(21) // Skip net-negative 1-sat carrier slots unless RevokeCarriers kill-switch is explicit
+	fees := e.activeFees(ctx)
+	marginalInputFee, _ := fees.For(149)
+	minSats := marginalInputFee + 1
+	minCarrierSats := max(uint64(21), minSats) // Skip net-negative 1-sat carrier slots unless RevokeCarriers kill-switch is explicit
 	if args.RevokeCarriers {
+		minSats = 1
 		minCarrierSats = 1
 	}
+
+	skipCnt, skipSats, lockCnt, lockSats := e.inspectSweepDustAndCovenants(ctx, minSats, args.IncludeCarriers, args.RevokeCarriers)
+	out.SkippedDustCount = skipCnt
+	out.SkippedDustSats = skipSats
+	out.LockedCovenantCount = lockCnt
+	out.LockedCovenantSats = lockSats
+
+	if args.DryRun {
+		return e.previewSweep(ctx, sess, allSpending, minSats, minCarrierSats, out)
+	}
+
 	for {
 		batch, _, bErr := e.reserveBasketBatchFiltered(ctx, basketReserveReq{
 			ref:            "sweep-" + randomActionRef()[4:],
 			desc:           sess.desc,
 			labels:         []string{"nektar", "sweep"},
 			baskets:        allSpending,
+			minSats:        minSats,
 			minCarrierSats: minCarrierSats,
 			maxIn:          sess.maxPerTx,
+			anchorFirst:    true,
 		})
 		if bErr != nil {
 			return out, bErr
@@ -105,8 +124,144 @@ func (e *Engine) Sweep(ctx context.Context, args SweepArgs) (*SweepResult, error
 			return out, err
 		}
 	}
+	out.ChunkCount = len(out.TxIDs)
 	if len(out.TxIDs) == 0 {
 		return nil, ErrInsufficient
+	}
+	return out, nil
+}
+
+func (e *Engine) inspectSweepDustAndCovenants(ctx context.Context, minSats uint64, includeCarriers, revokeCarriers bool) (skipCnt int, skipSats uint64, lockCnt int, lockSats uint64) {
+	if e.readDB == nil {
+		return 0, 0, 0, 0
+	}
+	rows, err := e.readDB.QueryContext(ctx, `
+		SELECT o.satoshis, o.basket, o.spendable
+		FROM wallet_outputs o
+		LEFT JOIN wallet_txs owner ON owner.id = o.tx_row_id
+		WHERE o.reserved_by_tx_id = 0
+		  AND o.spent_by_tx_id = 0
+		  AND o.satoshis > 0
+		  AND (o.tx_row_id = 0 OR owner.status NOT IN (`+sqlNonSpendableParentStatuses+`))`)
+	if err != nil {
+		return 0, 0, 0, 0
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var sats uint64
+		var basket string
+		var spendable int
+		if rows.Scan(&sats, &basket, &spendable) != nil {
+			continue
+		}
+		if basket != BasketCarriers && (!IsSpendingBasket(basket) || spendable == 0) {
+			lockCnt++
+			lockSats += sats
+			continue
+		}
+		if basket == BasketCarriers {
+			if !includeCarriers && !revokeCarriers {
+				lockCnt++
+				lockSats += sats
+			} else if !revokeCarriers && sats < max(uint64(21), minSats) {
+				skipCnt++
+				skipSats += sats
+			}
+			continue
+		}
+		if minSats > 1 && sats < minSats {
+			skipCnt++
+			skipSats += sats
+		}
+	}
+	return skipCnt, skipSats, lockCnt, lockSats
+}
+
+func (e *Engine) previewSweep(
+	ctx context.Context,
+	sess *sweepSession,
+	allSpending []string,
+	minSats, minCarrierSats uint64,
+	out *SweepResult,
+) (*SweepResult, error) {
+	out.DryRun = true
+	tip := e.currentTipBestEffort(ctx)
+	maxDepth := e.svc.maxDepth()
+	req := basketReserveReq{
+		baskets:        allSpending,
+		minSats:        minSats,
+		minCarrierSats: minCarrierSats,
+		maxIn:          sess.maxPerTx,
+		anchorFirst:    true,
+	}
+	e.utxoMu.Lock()
+	rows, err := e.readDB.QueryContext(ctx, `
+		SELECT o.id, o.txid, o.vout, o.satoshis, o.locking_script, o.basket, o.key_kind,
+		       o.derivation_prefix, o.derivation_suffix, o.sender_identity_key,
+		       o.utxo_status, o.is_coinbase, o.block_height, o.unproven_depth
+		FROM wallet_outputs o
+		LEFT JOIN wallet_txs owner ON owner.id = o.tx_row_id
+		WHERE o.spendable = 1
+		  AND o.reserved_by_tx_id = 0
+		  AND o.spent_by_tx_id = 0
+		  AND o.satoshis > 0
+		  AND (o.tx_row_id = 0 OR owner.status NOT IN (`+sqlNonSpendableParentStatuses+`))
+		ORDER BY o.satoshis ASC, o.id ASC`)
+	if err != nil {
+		e.utxoMu.Unlock()
+		return nil, err
+	}
+	var eligible []reservedUTXO
+	for rows.Next() {
+		var u reservedUTXO
+		var isCB int
+		var blkH uint32
+		if sErr := rows.Scan(
+			&u.ID, &u.TxID, &u.Vout, &u.Satoshis, &u.LockingScript, &u.Basket, &u.KeyKind,
+			&u.DerivationPrefix, &u.DerivationSuffix, &u.SenderIdentityKey,
+			&u.UTXOStatus, &isCB, &blkH, &u.UnprovenDepth,
+		); sErr != nil {
+			_ = rows.Close()
+			e.utxoMu.Unlock()
+			return nil, sErr
+		}
+		if e.isEligibleBasketUTXO(u, isCB, blkH, tip, maxDepth, req) {
+			eligible = append(eligible, u)
+		}
+	}
+	_ = rows.Close()
+	e.utxoMu.Unlock()
+
+	if len(eligible) == 0 {
+		return nil, ErrInsufficient
+	}
+	fees := e.activeFees(ctx)
+	destLock, _, _, err := e.makeSweepDestLock(ctx, sess)
+	if err != nil {
+		return nil, err
+	}
+	for len(eligible) > 0 {
+		var chunk []reservedUTXO
+		if sess.maxPerTx > 0 && len(eligible) > sess.maxPerTx {
+			chunk = make([]reservedUTXO, 0, sess.maxPerTx)
+			chunk = append(chunk, eligible[len(eligible)-1])
+			chunk = append(chunk, eligible[:sess.maxPerTx-1]...)
+			eligible = eligible[sess.maxPerTx-1 : len(eligible)-1]
+		} else {
+			chunk = eligible
+			eligible = nil
+		}
+		if err := e.attachReservedParents(ctx, chunk); err != nil {
+			return nil, err
+		}
+		_, finalOuts, feeSats, bErr := e.buildExactSingleOutputSweep(chunk, destLock, "", KeyKindCustom, fees)
+		if bErr != nil {
+			return nil, bErr
+		}
+		out.ChunkCount++
+		out.InputsSwept += len(chunk)
+		out.SweptSats += finalOuts[0].Satoshis
+		out.TotalFeeSats += feeSats
 	}
 	return out, nil
 }
@@ -116,6 +271,9 @@ func (e *Engine) resolveSweepDestination(args SweepArgs) (string, *script.Script
 		addr, aErr := script.NewAddressFromString(strings.TrimSpace(args.ToAddress))
 		if aErr != nil {
 			return "", nil, fmt.Errorf("%w: invalid address %q: %w", ErrInvalidArgs, args.ToAddress, aErr)
+		}
+		if cErr := core.ValidateAddressForNetwork(args.ToAddress, e.cfg.Mainnet); cErr != nil {
+			return "", nil, cErr
 		}
 		staticLock, err := p2pkh.Lock(addr)
 		if err != nil {

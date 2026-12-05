@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
@@ -149,8 +152,10 @@ func (s *Service) RotateHandlePin(acct, newPubHex, messagebox string) error {
 	defer s.mu.Unlock()
 	recs := s.loadKnownKeysLocked()
 	var nextSeq uint64 = 1
+	var prevPub string
 	if active, ok := knownkeys.ActiveFor(recs, acct); ok {
 		nextSeq = active.Seq + 1
+		prevPub = strings.ToLower(strings.TrimSpace(active.KeyHex))
 	}
 	updatedRecs, rErr := knownkeys.Rotate(recs, acct, newPubHex, nextSeq, fp, nowTime)
 	if rErr != nil {
@@ -162,7 +167,25 @@ func (s *Service) RotateHandlePin(acct, newPubHex, messagebox string) error {
 		}
 		s.handleBoxes[acct] = messagebox
 	}
-	return s.saveKnownKeysLocked(updatedRecs)
+	if err := s.saveKnownKeysLocked(updatedRecs); err != nil {
+		return err
+	}
+	if prevPub != "" && prevPub != newPubHex {
+		netName := ""
+		if s.mem.Chain() != nil {
+			netName = s.mem.Chain().Network()
+		}
+		if lErr := s.mem.DB().SaveIdentityLineage(store.IdentityLineageRow{
+			Net:       netName,
+			ChildPub:  newPubHex,
+			ParentPub: prevPub,
+			Handle:    acct,
+			Seq:       nextSeq,
+		}); lErr != nil {
+			return lErr
+		}
+	}
+	return nil
 }
 
 // GetHandlePin returns the persisted TOFU pin for acct from bcommon/knownkeys.
@@ -657,7 +680,8 @@ func (s *Service) LookupFingerProfileOnHostsCtx(ctx context.Context, hosts []str
 }
 
 // PublishFingerProfileCtx mints and publishes a genuine LightBSV `bfinger` profile transition
-// (`bfr\x01` unmined carrier + `bf\x01` mined state token) to `tm_finger` on active Hubs.
+// (`bfr\x01` unmined carrier + `bf\x01` mined state token) to `tm_finger` on active Hubs,
+// and persists `<dataDir>/handle-recovery.json` (mode 0600) for emergency rotation/retirement.
 func (s *Service) PublishFingerProfileCtx(ctx context.Context, fields map[string]string) (*bstack.BfingerPublishResult, error) {
 	if s == nil || s.mem == nil || s.mem.Chain() == nil || s.mem.Chain().WalletInterface() == nil {
 		return nil, errors.New("discovery: chain wallet required to publish bfinger profile")
@@ -666,7 +690,127 @@ func (s *Service) PublishFingerProfileCtx(ctx context.Context, fields map[string
 	if err != nil {
 		return nil, err
 	}
-	return prod.PublishProfile(ctx, fields)
+	res, err := prod.PublishProfile(ctx, fields)
+	if err != nil {
+		return nil, err
+	}
+	s.persistHandleRecoveryKitBestEffort(prod)
+	return res, nil
+}
+
+func (s *Service) persistHandleRecoveryKitBestEffort(prod *bstack.BfingerProducer) {
+	if s == nil || s.mem == nil || s.mem.Chain() == nil || prod == nil {
+		return
+	}
+	dir := strings.TrimSpace(s.mem.Chain().DataDir())
+	if dir == "" {
+		return
+	}
+	kit, err := prod.ExportRecoveryKit()
+	if err != nil || kit == nil {
+		return
+	}
+	raw, err := json.MarshalIndent(kit, "", "  ")
+	if err != nil {
+		return
+	}
+	p := filepath.Join(dir, "handle-recovery.json")
+	if os.WriteFile(p, raw, 0o600) == nil {
+		_ = core.HardenSecretFileACL(p)
+	}
+}
+
+// ExportHandleRecoveryKit returns the emergency `bfinger` witness & state-token recovery bundle.
+func (s *Service) ExportHandleRecoveryKit() (*bstack.BfingerRecoveryKit, error) {
+	if s == nil || s.mem == nil || s.mem.Chain() == nil {
+		return nil, errors.New("discovery: chain port unavailable")
+	}
+	prod, err := s.ensureFingerProducer()
+	if err != nil {
+		return nil, err
+	}
+	kit, err := prod.ExportRecoveryKit()
+	if err == nil {
+		s.persistHandleRecoveryKitBestEffort(prod)
+	}
+	return kit, err
+}
+
+// RotateHandleIdentityCtx publishes a signed `BfingerKindRotate` (`Kind=3`) transition binding `successorPubHex`
+// on `tm_finger` and updates the local `knownkeys` TOFU pin if applicable.
+func (s *Service) RotateHandleIdentityCtx(ctx context.Context, successorPubHex string, fields map[string]string) (*bstack.BfingerPublishResult, error) {
+	if s == nil || s.mem == nil || s.mem.Chain() == nil {
+		return nil, errors.New("discovery: chain port unavailable")
+	}
+	prod, err := s.ensureFingerProducer()
+	if err != nil {
+		return nil, err
+	}
+	res, err := prod.RotateIdentity(ctx, successorPubHex, fields)
+	if err != nil {
+		return nil, err
+	}
+	s.persistHandleRecoveryKitBestEffort(prod)
+	s.mu.RLock()
+	lh := s.localHandle
+	loff := s.localBboxOffice
+	s.mu.RUnlock()
+	if lh != "" {
+		_ = s.RotateHandlePin(lh, successorPubHex, loff)
+	}
+	return res, nil
+}
+
+// RetireHandleCtx publishes a terminal `BfingerKindRetire` (`Kind=4`) transition on `tm_finger`.
+func (s *Service) RetireHandleCtx(ctx context.Context, reason string) (*bstack.BfingerPublishResult, error) {
+	if s == nil || s.mem == nil || s.mem.Chain() == nil {
+		return nil, errors.New("discovery: chain port unavailable")
+	}
+	prod, err := s.ensureFingerProducer()
+	if err != nil {
+		return nil, err
+	}
+	res, err := prod.RetireProfile(ctx, reason)
+	if err == nil {
+		s.persistHandleRecoveryKitBestEffort(prod)
+	}
+	return res, err
+}
+
+// KillHandleCarriersCtx executes the L1 `bf\x02` / `nk\x02` carrier kill-switch by sweeping all unspent
+// carrier funding slots back to the wallet's own `FundAddress()`, invalidating unmined carriers on L1.
+func (s *Service) KillHandleCarriersCtx(ctx context.Context) (*nwallet.SweepResult, error) {
+	if s == nil || s.mem == nil || s.mem.Chain() == nil {
+		return nil, errors.New("discovery: chain port unavailable")
+	}
+	selfAddr, err := s.mem.Chain().FundAddress()
+	if err != nil || selfAddr == "" {
+		return nil, fmt.Errorf("discovery: resolve self FundAddress: %w", err)
+	}
+	return s.mem.Chain().Sweep(ctx, nwallet.SweepArgs{
+		ToAddress:       selfAddr,
+		Description:     "emergency L1 carrier slot revocation (bf\\x02 / nk\\x02 kill-switch)",
+		OverrideGuard:   true,
+		IncludeCarriers: true,
+		RevokeCarriers:  true,
+	})
+}
+
+// RotateHandlePinVerified verifies on `ls_finger` that `oldPubHex` published a valid `BfingerKindRotate`
+// naming `newPubHex` as `Successor` before rotating the `bcommon/knownkeys` TOFU pin.
+func (s *Service) RotateHandlePinVerified(ctx context.Context, acct, oldPubHex, newPubHex, messagebox string) error {
+	ver, _, err := s.LookupFingerProfileCtx(ctx, oldPubHex)
+	if err != nil || ver == nil || ver.Record == nil {
+		return fmt.Errorf("discovery: cannot verify bfinger KindRotate for %s: %w", oldPubHex, err)
+	}
+	if ver.Record.Kind != bstack.BfingerKindRotate || ver.Record.Successor == nil {
+		return fmt.Errorf("discovery: bfinger profile for %s is kind=%d, not KindRotate", oldPubHex, ver.Record.Kind)
+	}
+	gotSucc := strings.ToLower(hex.EncodeToString(ver.Record.Successor[:]))
+	if !strings.EqualFold(gotSucc, strings.TrimSpace(newPubHex)) {
+		return fmt.Errorf("discovery: bfinger KindRotate successor %s != requested %s", gotSucc, newPubHex)
+	}
+	return s.RotateHandlePin(acct, newPubHex, messagebox)
 }
 
 func (s *Service) ensureFingerProducer() (*bstack.BfingerProducer, error) {

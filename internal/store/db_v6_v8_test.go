@@ -63,34 +63,111 @@ func TestStoreMigrationsV6V7V8(t *testing.T) {
 		t.Fatalf("ListSellListings mismatch: %+v err=%v", listings, err)
 	}
 
-	// v7: 6D reputation attestations, vectors, and outcomes.
+	// v13: network- & role-scoped 6D reputation attestations, monotonic seq, txid anti-reuse, and lineage.
 	if err := db.SaveReputationAttestation(ReputationAttestationRow{
+		Net:             "testnet",
 		AttestHash:      "1111",
+		Seq:             1,
 		Role:            "buyer_rates_seller",
 		IssuerPub:       "02aa",
 		SubjectPub:      "02bb",
 		OntologyID:      "ont-ops-1",
 		DealID:          "deal-1",
 		DealReceiptHash: "2222",
-		Token:           "nektarrep1.abc",
+		PaymentTxID:     "abcd1234",
+		PaymentVout:     0,
+		SettledSats:     50000,
+		Token:           "nektarrep2.abc",
 		AccBP:           9000,
 		CompositeBP:     8800,
 	}); err != nil {
-		t.Fatalf("SaveReputationAttestation: %v", err)
+		t.Fatalf("SaveReputationAttestation seq=1: %v", err)
+	}
+	// Upgrade seq=2 succeeds, whereas stale seq=1 rollback is rejected!
+	if err := db.SaveReputationAttestation(ReputationAttestationRow{
+		Net:             "testnet",
+		AttestHash:      "1112",
+		Seq:             2,
+		Role:            "buyer_rates_seller",
+		IssuerPub:       "02aa",
+		SubjectPub:      "02bb",
+		OntologyID:      "ont-ops-1",
+		DealID:          "deal-1",
+		DealReceiptHash: "2222",
+		PaymentTxID:     "abcd1234",
+		PaymentVout:     0,
+		SettledSats:     50000,
+		Token:           "nektarrep2.def",
+		AccBP:           9000,
+		PredBP:          2000,
+		CompositeBP:     6000,
+	}); err != nil {
+		t.Fatalf("SaveReputationAttestation seq=2: %v", err)
+	}
+	if err := db.SaveReputationAttestation(ReputationAttestationRow{
+		Net:             "testnet",
+		AttestHash:      "1111",
+		Seq:             1,
+		Role:            "buyer_rates_seller",
+		IssuerPub:       "02aa",
+		SubjectPub:      "02bb",
+		OntologyID:      "ont-ops-1",
+		DealID:          "deal-1",
+		DealReceiptHash: "2222",
+		Token:           "nektarrep2.abc",
+		CompositeBP:     8800,
+	}); err == nil {
+		t.Fatal("expected ErrStaleOrConflictingAttestation on seq=1 rollback")
+	}
+	// Payment outpoint reuse across a second fake DealReceiptHash must fail closed.
+	if err := db.SaveReputationAttestation(ReputationAttestationRow{
+		Net:             "testnet",
+		AttestHash:      "1113",
+		Seq:             1,
+		Role:            "buyer_rates_seller",
+		IssuerPub:       "02aa",
+		SubjectPub:      "02bb",
+		OntologyID:      "ont-ops-1",
+		DealID:          "deal-fake-2",
+		DealReceiptHash: "3333",
+		PaymentTxID:     "abcd1234",
+		PaymentVout:     0,
+		SettledSats:     50000,
+		Token:           "nektarrep2.fake",
+		CompositeBP:     9500,
+	}); err == nil {
+		t.Fatal("expected ErrDuplicatePaymentAttestation on recycled payment outpoint")
+	}
+	// Buyer-role vector never leaks into Seller-role GetReputation6D!
+	if err := db.UpsertReputation6D(Reputation6DRow{
+		Net:          "testnet",
+		SubjectPub:   "02buyeronly",
+		OntologyID:   "ont-ops-1",
+		SubjectRole:  RepSubjectBuyer,
+		CompositeBP:  9100,
+		EigenTrustBP: 8000,
+	}); err != nil {
+		t.Fatalf("UpsertReputation6D buyer: %v", err)
+	}
+	if _, err := db.GetReputation6D("02buyeronly", "ont-ops-1"); err == nil {
+		t.Fatal("expected Buyer-only 6D row NOT to appear in Seller GetReputation6D")
 	}
 	if err := db.UpsertReputation6D(Reputation6DRow{
-		SubjectPub:   "02bb",
-		OntologyID:   "ont-ops-1",
-		AccBP:        9000,
-		EigenTrustBP: 8500,
-		CompositeBP:  8800,
-		DirectDeals:  1,
-		AttestCount:  1,
+		Net:               "testnet",
+		SubjectPub:        "02bb",
+		OntologyID:        "ont-ops-1",
+		SubjectRole:       RepSubjectSeller,
+		AccBP:             9000,
+		EigenTrustBP:      8500,
+		CompositeBP:       8800,
+		DirectDeals:       1,
+		AttestCount:       1,
+		SettledVolumeSats: 50000,
 	}); err != nil {
 		t.Fatalf("UpsertReputation6D: %v", err)
 	}
 	v, err := db.GetReputation6D("02bb", "ont-ops-1")
-	if err != nil || v.CompositeBP != 8800 || v.EigenTrustBP != 8500 {
+	if err != nil || v.CompositeBP != 8800 || v.EigenTrustBP != 8500 || v.SettledVolumeSats != 50000 {
 		t.Fatalf("GetReputation6D mismatch: %+v err=%v", v, err)
 	}
 	if err := db.RecordDealOutcome(DealOutcomeRow{DealID: "deal-1", SubjectPub: "02bb", OntologyID: "ont-ops-1", ExitCode: 0}); err != nil {

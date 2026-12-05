@@ -1,8 +1,6 @@
 package bstack
 
 import (
-	"bytes"
-	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,14 +8,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bsv-blockchain/go-sdk/chainhash"
-	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
-	"github.com/bsv-blockchain/go-sdk/script"
-	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bbox/boxrec"
-	"github.com/lightwebinc/bcommon/bwallet"
-	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/pushdrop"
 	"github.com/lightwebinc/bcommon/record"
 	"github.com/lightwebinc/bstore/storerec"
@@ -66,6 +58,7 @@ var (
 	MagicAttestation = []byte{'n', 'k', 'a', 0x01}
 	MagicRetirement  = []byte{'n', 'k', 'r', 0x01}
 	MagicMarket      = []byte{'n', 'k', 'm', 0x01}
+	MagicBox         = []byte{'n', 'k', 'b', 0x01}
 
 	Protocol         = sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: ProtocolName}
 	RecordDerivation = pushdrop.Derivation{Protocol: Protocol, KeyID: KeyRecord}
@@ -84,7 +77,7 @@ var (
 // ClaimsMarketMagic reports whether payload begins with one of Nektar's registered 4-byte record magics,
 // returning the matched magic slice.
 func ClaimsMarketMagic(payload []byte) ([]byte, bool) {
-	for _, m := range [][]byte{MagicWant, MagicOffer, MagicAttestation, MagicRetirement, MagicMarket} {
+	for _, m := range [][]byte{MagicWant, MagicOffer, MagicAttestation, MagicRetirement, MagicMarket, MagicBox} {
 		if record.Claims(payload, m) {
 			return m, true
 		}
@@ -318,81 +311,4 @@ func encodeHexToAlpha16(hex16 string) (string, bool) {
 
 func isAlpha16Byte(c byte) bool {
 	return c >= 'a' && c <= 'p'
-}
-
-// BuildMarketCarrierTx constructs a canonical LightBSV PushDrop carrier (`[1, "nektar"]`, key `"record"`,
-// spending output `vout` of `fundTx` locked to `nk\x02`) and returns both the carrier transaction and its AtomicBEEF.
-func BuildMarketCarrierTx(ctx context.Context, priv *ec.PrivateKey, p MarketPayload, fundTx *transaction.Transaction, vout uint32) (*transaction.Transaction, []byte, error) {
-	if priv == nil {
-		return nil, nil, errors.New("bstack: private key required to mint market carrier")
-	}
-	payloadBytes, err := EncodePayload(p)
-	if err != nil {
-		return nil, nil, err
-	}
-	pw, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
-		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
-		PrivateKey: priv,
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	w := &bwallet.Embedded{ProtoWallet: pw}
-	if fundTx == nil {
-		fundLock, lErr := carrier.FundingLock(ctx, w, Originator, MarketCarrierParams)
-		if lErr != nil {
-			return nil, nil, lErr
-		}
-		fundTx = transaction.NewTransaction()
-		var anchorHash chainhash.Hash
-		_, _ = rand.Read(anchorHash[:])
-		emptyUnlock := &script.Script{}
-		_ = emptyUnlock.AppendOpcodes(script.OpTRUE)
-		fundTx.AddInput(&transaction.TransactionInput{
-			SourceTXID:       &anchorHash,
-			SourceTxOutIndex: 0,
-			UnlockingScript:  emptyUnlock,
-			SequenceNumber:   transaction.DefaultSequenceNumber,
-		})
-		fundTx.AddOutput(&transaction.TransactionOutput{
-			Satoshis:      1,
-			LockingScript: fundLock,
-		})
-		ftxid := fundTx.TxID()
-		isTx := true
-		sibling := *ftxid
-		sibling[0] ^= 0xff
-		fundTx.MerklePath = &transaction.MerklePath{
-			BlockHeight: 1,
-			Path: [][]*transaction.PathElement{{{
-				Offset: 0,
-				Hash:   ftxid,
-				Txid:   &isTx,
-			}, {
-				Offset: 1,
-				Hash:   &sibling,
-			}}},
-		}
-		vout = 0
-	} else {
-		fundLock, lErr := carrier.FundingLock(ctx, w, Originator, MarketCarrierParams)
-		if lErr != nil {
-			return nil, nil, lErr
-		}
-		if int(vout) >= len(fundTx.Outputs) || fundTx.Outputs[vout] == nil || fundTx.Outputs[vout].LockingScript == nil || !bytes.Equal(*fundTx.Outputs[vout].LockingScript, *fundLock) {
-			return nil, nil, errors.New("bstack: fundTx output does not match [1, \"nektar\"] nk\\x02 funding lock")
-		}
-	}
-	carrierTx, err := carrier.Mint(ctx, w, Originator, MarketCarrierParams, payloadBytes, fundTx, vout)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(carrierTx.Inputs) > 0 && carrierTx.Inputs[0].SourceTransaction == nil {
-		carrierTx.Inputs[0].SourceTransaction = fundTx
-	}
-	beef, err := carrierTx.AtomicBEEF(false)
-	if err != nil {
-		return nil, nil, err
-	}
-	return carrierTx, beef, nil
 }

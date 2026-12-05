@@ -18,6 +18,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/autonomy"
 	"github.com/kryptokrates/nektar/internal/backup"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
@@ -41,18 +42,10 @@ type serveOptions struct {
 
 func parseServeFlags(args []string) (serveOptions, error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	defaultListen := "127.0.0.1:" + envOr("NEKTAR_HTTP_PORT", DefaultLocalPort)
-	defaultHubListen := envOr("NEKTAR_HUB_ENGINE_LISTEN", "127.0.0.1:"+envOr("NEKTAR_HUB_PORT", "18421"))
-	if server.IsContainerEnv() {
-		defaultListen = ":" + envOr("NEKTAR_HTTP_PORT", DefaultLocalPort)
-		if os.Getenv("NEKTAR_HUB_ENGINE_LISTEN") == "" {
-			defaultHubListen = ":" + envOr("NEKTAR_HUB_PORT", "18421")
-		}
-	}
-	addr := fs.String("listen", defaultListen, "HTTP listen address")
+	addr := fs.String("listen", "", "HTTP listen address (default 127.0.0.1:18420 main | 127.0.0.1:18430 testnet)")
 	withHub := fs.Bool("hub", os.Getenv("NEKTAR_EMBED_HUB") == "1", "Also start co-process bare-origin LightBSV Overlay Host")
-	hubListen := fs.String("hub-listen", defaultHubListen, "Bare-origin listen address for co-process LightBSV Overlay Host")
-	netName := fs.String("network", "", "Network override (memory|regtest|testnet|main)")
+	hubListen := fs.String("hub-listen", "", "Bare-origin listen address for co-process LightBSV Overlay Host")
+	getNet := registerNetworkFlags(fs, "")
 	confirmFlag := fs.String("confirm", "", "Mainnet acknowledgement (pass I_UNDERSTAND with --network main)")
 	walletModeFlag := fs.String("wallet", os.Getenv("NEKTAR_WALLET"), "Wallet custody mode: auto (default: BSV Desktop if running on :3321, else embedded) | client | embedded")
 	walletWireFlag := fs.String("wallet-wire-url", os.Getenv("NEKTAR_WALLET_WIRE_URL"), "BSV Desktop / BRC-100 wire URL (default http://127.0.0.1:3321)")
@@ -63,8 +56,38 @@ func parseServeFlags(args []string) (serveOptions, error) {
 	if err := fs.Parse(args); err != nil {
 		return serveOptions{}, err
 	}
-	if strings.TrimSpace(*addr) != "" {
-		_ = os.Setenv("NEKTAR_HTTP_LISTEN", strings.TrimSpace(*addr))
+	netOverride := getNet()
+	effectiveNet := core.ResolveEffectiveNetwork(netOverride, "")
+	spec := core.SpecForNetwork(effectiveNet)
+
+	resolvedAddr := strings.TrimSpace(*addr)
+	if resolvedAddr == "" {
+		resolvedAddr = strings.TrimSpace(os.Getenv("NEKTAR_HTTP_LISTEN"))
+	}
+	if resolvedAddr == "" {
+		portStr := envOr("NEKTAR_HTTP_PORT", fmt.Sprintf("%d", spec.DefaultHTTPPort))
+		if server.IsContainerEnv() {
+			resolvedAddr = ":" + portStr
+		} else {
+			resolvedAddr = "127.0.0.1:" + portStr
+		}
+	}
+
+	resolvedHubListen := strings.TrimSpace(*hubListen)
+	if resolvedHubListen == "" {
+		resolvedHubListen = strings.TrimSpace(os.Getenv("NEKTAR_HUB_ENGINE_LISTEN"))
+	}
+	if resolvedHubListen == "" {
+		hubPortStr := envOr("NEKTAR_HUB_PORT", fmt.Sprintf("%d", spec.DefaultHTTPPort+1))
+		if server.IsContainerEnv() {
+			resolvedHubListen = ":" + hubPortStr
+		} else {
+			resolvedHubListen = "127.0.0.1:" + hubPortStr
+		}
+	}
+
+	if resolvedAddr != "" {
+		_ = os.Setenv("NEKTAR_HTTP_LISTEN", resolvedAddr)
 	}
 	if strings.TrimSpace(*publicURLFlag) != "" {
 		_ = os.Setenv("NEKTAR_PUBLIC_URL", strings.TrimSpace(*publicURLFlag))
@@ -82,10 +105,10 @@ func parseServeFlags(args []string) (serveOptions, error) {
 		_ = os.Setenv("NEKTAR_EPHEMERAL", "1")
 	}
 	return serveOptions{
-		addr:      *addr,
+		addr:      resolvedAddr,
 		withHub:   *withHub,
-		hubListen: strings.TrimSpace(*hubListen),
-		netName:   *netName,
+		hubListen: resolvedHubListen,
+		netName:   netOverride,
 		dataDir:   *dataDir,
 		ephemeral: *ephemeral,
 		publicURL: *publicURLFlag,
@@ -220,25 +243,27 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 	}
 	var subWG sync.WaitGroup
 	subCtx, cancelSub := context.WithCancel(ctx)
-	if err := rt.mem.StartCodeWatcher(ctx); err != nil {
-		log.Printf("code watcher startup warning: %v", err)
-	} else if strings.TrimSpace(os.Getenv("NEKTAR_NO_AUTO_INDEX")) != "1" {
-		if cwd, cErr := os.Getwd(); cErr == nil && cwd != "" {
-			subWG.Add(1)
-			go func(dir string) {
-				defer subWG.Done()
+	subWG.Add(1)
+	go func() {
+		defer subWG.Done()
+		if err := rt.mem.StartCodeWatcher(subCtx); err != nil {
+			log.Printf("code watcher startup warning: %v", err)
+			return
+		}
+		if strings.TrimSpace(os.Getenv("NEKTAR_NO_AUTO_INDEX")) != "1" {
+			if cwd, cErr := os.Getwd(); cErr == nil && cwd != "" {
 				iCtx, cancel := context.WithTimeout(subCtx, 45*time.Second)
 				defer cancel()
-				if stats, wErr := rt.mem.WatchWorkspace(iCtx, dir); wErr == nil && stats != nil && stats.SymbolsIndexed > 0 {
+				if stats, wErr := rt.mem.WatchWorkspace(iCtx, cwd); wErr == nil && stats != nil && stats.SymbolsIndexed > 0 {
 					log.Printf("auto-indexed workspace %s -> shard %s (%d files, %d symbols, %dms)",
 						stats.RootPath, stats.Shard, stats.FilesIndexed, stats.SymbolsIndexed, stats.ElapsedMs)
 					if a := appRef.Load(); a != nil {
 						a.BroadcastDashboardEvent("code_indexed")
 					}
 				}
-			}(cwd)
+			}
 		}
-	}
+	}()
 	return watchdog, backupMgr, func() {
 		cancelSub()
 		subWG.Wait()
@@ -253,10 +278,7 @@ func acquireServeLock(opts serveOptions) (func(), error) {
 	if opts.ephemeral {
 		return func() {}, nil
 	}
-	effectiveNet := opts.netName
-	if effectiveNet == "" {
-		effectiveNet = envOr("NEKTAR_NETWORK", "testnet")
-	}
+	effectiveNet := core.ResolveEffectiveNetwork(opts.netName, "")
 	lockDir := opts.dataDir
 	if lockDir == "" {
 		lockDir = defaultDataDirForNetwork(effectiveNet)
@@ -427,9 +449,14 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 		return err
 	}
 	defer rt.closeFn()
+	if !opts.ephemeral && shouldPersistActiveProfile(opts.dataDir, rt.mem.Chain().Network()) {
+		_ = persistActiveNetworkProfile(rt.mem.Chain().Network(), os.Getenv("NEKTAR_MAINNET_CONFIRM"))
+	}
 
-	if nRec, rErr := rt.mem.ReconcilePendingAnchors(ctx); rErr == nil && nRec > 0 {
-		log.Printf("reconciled %d pending shard anchor(s) from crash journal", nRec)
+	if rt.mem.Chain().Network() == "memory" {
+		if nRec, rErr := rt.mem.ReconcilePendingAnchors(ctx); rErr == nil && nRec > 0 {
+			log.Printf("reconciled %d pending shard anchor(s) from crash journal", nRec)
+		}
 	}
 	isTxSettled := buildTxSettledChecker(ctx, rt)
 
@@ -444,6 +471,15 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 		cancelBG()
 		postBootWG.Wait()
 	}()
+	if rt.mem.Chain().Network() != "memory" {
+		postBootWG.Go(func() {
+			rCtx, rCancel := context.WithTimeout(bgCtx, 10*time.Second)
+			defer rCancel()
+			if nRec, rErr := rt.mem.ReconcilePendingAnchors(rCtx); rErr == nil && nRec > 0 {
+				log.Printf("reconciled %d pending shard anchor(s) from crash journal", nRec)
+			}
+		})
+	}
 	schedulePostBootSync(ctx, bgCtx, rt, isTxSettled, &postBootWG)
 	defer startAnchorProofRefresher(ctx, rt.mem)()
 
@@ -510,6 +546,7 @@ func startServeHTTPServer(ctx context.Context, ln net.Listener, app *server.App)
 	httpSrv := &http.Server{
 		Handler:           app.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 		BaseContext: func(net.Listener) context.Context {
@@ -533,9 +570,17 @@ func startServeHTTPServer(ctx context.Context, ln net.Listener, app *server.App)
 	return serveErrCh, shutdownDone, cancelDrain
 }
 
+func isStderrInteractiveTTY() bool {
+	fi, err := os.Stderr.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
 func printServeBanner(rt *runtimeBundle, app *server.App, b bannerArgs) {
 	pairCode := ""
-	if b.apiTok != "" || b.opTok != "" {
+	if (b.apiTok != "" || b.opTok != "") && isStderrInteractiveTTY() {
 		pairCode = app.CreatePairCode()
 	}
 	feeAddr, _ := rt.mem.Chain().FundAddress()

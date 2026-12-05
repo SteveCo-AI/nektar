@@ -1,125 +1,206 @@
 package reputation
 
 import (
+	"math/bits"
 	"sort"
 	"strings"
 )
 
 const (
-	eigenIterations = 16
-	eigenScale      = int64(1_000_000)
-	eigenAlphaBP    = int64(8500) // 0.85 damping toward local trust graph; 0.15 return to self pre-trust
+	eigenScale     int64 = 1_000_000 // fixed-point 1e6 probability scale (zero floats)
+	eigenAlphaBP   int64 = 8500      // 0.85 transitive damping, 0.15 personalized pre-trust restart
+	eigenIterCount       = 20
+
+	// AnchorSelfPriorMass anchors personalized pre-trust at self (equivalent to 3 full-weight enterprise deals)
+	// so a single tiny 1-sat deal never captures 100% trust mass.
+	AnchorSelfPriorMass int64 = 18_000
+	// PinnedPeerSeedMass grants operator-pinned sellers baseline pre-trust mass.
+	PinnedPeerSeedMass int64 = 6_000
+	// PeerRowPriorMass applies Dirichlet row-damping on 1-hop peers so a peer with 1 tiny wash deal
+	// forwards only w/(w+6000) of its mass rather than 100%.
+	PeerRowPriorMass int64 = 6_000
+	// SaturationHalfMassKM is the Michaelis-Menten half-saturation mass for EigenTrustBP calibration.
+	SaturationHalfMassKM int64 = 2_000
+
+	// BayesianPriorWeightBP shrinks upside 6D averages toward NeutralPriorBP (5000) until backed by real volume,
+	// while never smoothing verified slashes (< 5000 BP) upward.
+	BayesianPriorWeightBP int64 = 10_000
+	NeutralPriorBP        int64 = 5_000
+
+	// MaxPositiveDealsPerPair caps pairwise ping-pong wash-trading between any two identity lineages.
+	MaxPositiveDealsPerPair = 16
 )
 
-// fracHalfLifeTableBP holds round(10000 * 2^(-i/16)) for i = 0..16.
-// Pure deterministic integer math — zero floating-point variance across architectures.
-var fracHalfLifeTableBP = [17]int64{
-	10000, 9576, 9170, 8781, 8409, 8052, 7711, 7384,
-	7071, 6771, 6484, 6209, 5946, 5694, 5453, 5221, 5000,
+var fracHalfLifeTable = [9]int64{
+	10000, 9170, 8409, 7711, 7071, 6484, 5946, 5453, 5000,
 }
 
-// DecayWeightBP computes a deterministic integer exponential decay weight in [0, 10000]
-// with half-life halfLifeSec: weight(age) = 10000 * 2^(-age / halfLifeSec).
-func DecayWeightBP(ageSeconds, halfLifeSec int64) int64 {
-	if ageSeconds <= 0 {
+// DecayWeightBP computes the deterministic integer basis-point exponential decay weight in [0, 10000]
+// with half-life halfLifeSec (zero floats).
+func DecayWeightBP(ageSec, halfLifeSec int64) int64 {
+	if ageSec <= 0 {
 		return MaxBP
 	}
 	if halfLifeSec <= 0 {
 		halfLifeSec = DefaultHalfLifeSeconds
 	}
-	fullHalves := ageSeconds / halfLifeSec
-	if fullHalves >= 14 {
-		// 10000 / 2^14 < 1 bp
+	periods := ageSec / halfLifeSec
+	if periods >= 14 {
 		return 0
 	}
-	rem := ageSeconds % halfLifeSec
-	// Bucket index in [0, 15] plus linear interpolation to next bucket for <1 bp precision.
-	pos16 := min((rem*16)/halfLifeSec, 15)
-	bucketStart := (pos16 * halfLifeSec) / 16
-	bucketLen := halfLifeSec / 16
-	if bucketLen <= 0 {
-		bucketLen = 1
-	}
-	hi := fracHalfLifeTableBP[pos16]
-	lo := fracHalfLifeTableBP[pos16+1]
-	fracWeight := hi - ((hi - lo) * (rem - bucketStart) / bucketLen)
-	w := fracWeight >> uint(fullHalves)
-	if w < 0 {
+	rem := ageSec % halfLifeSec
+	idx := min(max((rem*8)/halfLifeSec, 0), 8)
+	base := fracHalfLifeTable[idx]
+	return base >> uint(periods)
+}
+
+// VolumeWeightBP computes a pure-integer logarithmic settlement weight in [0, 10000] via bits.Len64:
+//   - 0 sats         -> 0 BP
+//   - 1 sat          -> 500 BP (0.05x)
+//   - 50 sats        -> 3141 BP (0.31x)
+//   - 1,000 sats     -> 5234 BP (0.52x)
+//   - 50,000 sats    -> 7874 BP (0.79x)
+//   - >= 1,048,576   -> 10000 BP (1.00x)
+func VolumeWeightBP(sats uint64) int64 {
+	if sats == 0 {
 		return 0
 	}
+	b := int64(bits.Len64(sats)) - 1
+	base := uint64(1) << uint(b)
+	var frac int64
+	if b <= 50 {
+		frac = int64(((sats - base) * 1000) >> uint(b))
+	} else {
+		frac = int64((((sats - base) >> uint(b-10)) * 1000) >> 10)
+	}
+	log2Milli := b*1000 + frac
+	w := 500 + (log2Milli*9500)/20000
 	if w > MaxBP {
 		return MaxBP
 	}
 	return w
 }
 
-// ComputeOntologyVectors computes deterministic Personalized EigenTrust weights and
-// trust-weighted 6D reputation vectors for every subject in ontologyID.
-//
-// Sybil Guarantee:
-//   - The pre-trust vector p is supported STRICTLY on peers that selfPub has directly
-//     rated positively in verified bilateral deals plus explicit operator-pinned peers.
-//   - Disconnected sockpuppet clusters (even 100+ peers rating each other 10,000 bps)
-//     are mathematically unreachable from p and receive EigenTrustBP == 0 AND contribute
-//     0 weight to any peer's 6D score.
+// PairDampBP applies quadratic counterparty-diversity diminishing returns `10000 / (1 + m^2)`
+// for the m-th (0-indexed) positive deal between the same (IssuerLineage, SubjectLineage) pair,
+// capping infinite ping-pong collusion at <= 2.015 effective deals.
+func PairDampBP(rankZeroBased int) int64 {
+	if rankZeroBased < 0 || rankZeroBased >= MaxPositiveDealsPerPair {
+		return 0
+	}
+	return MaxBP / int64(1+rankZeroBased*rankZeroBased)
+}
+
+type preparedEdge struct {
+	att         Attestation
+	issuerRoot  string
+	subjectRoot string
+	volBP       int64
+	decayBP     int64
+	pairDampBP  int64
+	isSlash     bool
+}
+
+// ComputeOntologyVectors computes Seller-role Personalized EigenTrust + 6D vectors for targetOntology.
 func ComputeOntologyVectors(
 	selfPub string,
-	ontologyID string,
+	targetOntology string,
 	attestations []Attestation,
 	pinnedPeers map[string]bool,
 	nowUnix int64,
 	halfLifeSec int64,
 ) map[string]Vector6D {
-	self := strings.ToLower(strings.TrimSpace(selfPub))
-	targetOnt := NormalizeOntologyID(ontologyID)
+	return ComputeRoleOntologyVectors(
+		selfPub, targetOntology, SubjectRoleSeller,
+		attestations, pinnedPeers, nil, nil, nowUnix, halfLifeSec,
+	)
+}
+
+// ComputeRoleOntologyVectors computes role-isolated (`seller` vs `buyer`), volume-weighted,
+// pair-damped, lineage-projected Personalized EigenTrust + Bayesian 6D reputation vectors.
+func ComputeRoleOntologyVectors(
+	selfPub string,
+	targetOntology string,
+	targetSubjectRole string,
+	attestations []Attestation,
+	pinnedPeers map[string]bool,
+	lineage *LineageGraph,
+	refutedDeals map[string]bool,
+	nowUnix int64,
+	halfLifeSec int64,
+) map[string]Vector6D {
+	selfRoot := strings.ToLower(strings.TrimSpace(selfPub))
+	if lineage != nil && selfRoot != "" {
+		selfRoot = lineage.RootOf(selfRoot)
+	}
+	targetOnt := NormalizeOntologyID(targetOntology)
+	sRole := SubjectRoleFor(targetSubjectRole)
 	if halfLifeSec <= 0 {
 		halfLifeSec = DefaultHalfLifeSeconds
 	}
 
-	rel, peers, idx := collectOntologyPeers(self, targetOnt, attestations, pinnedPeers)
-	if len(peers) == 0 {
+	edges, roots, idx := prepareRoleEdges(selfRoot, targetOnt, sRole, attestations, pinnedPeers, lineage, refutedDeals, nowUnix, halfLifeSec)
+	n := len(roots)
+	if n == 0 {
 		return map[string]Vector6D{}
 	}
 
-	rawPos := buildPositiveTrustMatrix(rel, idx, len(peers), nowUnix, halfLifeSec)
-	preTrust, preSum := buildPersonalizedPreTrust(self, pinnedPeers, idx, rawPos, len(peers))
-	cMat := rowNormalizeTrustMatrix(rawPos, len(peers))
-	tVec := powerIterateEigenTrust(preTrust, preSum, cMat, len(peers))
-	eigenBP := normalizeEigenTrustBP(self, peers, idx, tVec)
+	rawPos := buildPositiveTrustMatrix(edges, idx, n)
+	preTrust, preSum := buildPersonalizedPreTrust(selfRoot, pinnedPeers, lineage, idx, rawPos, n)
+	cMat := rowNormalizeTrustMatrix(selfRoot, idx, rawPos, n)
+	tVec := powerIterateEigenTrust(preTrust, preSum, cMat, n)
+	eigenBP := calibrateEigenTrustBP(selfRoot, roots, idx, tVec, preSum)
 
-	agg := &eigenTrustAggregator{
-		self:        self,
+	agg := eigenTrustAggregator{
+		selfRoot:    selfRoot,
 		targetOnt:   targetOnt,
+		subjectRole: sRole,
 		pinnedPeers: pinnedPeers,
+		lineage:     lineage,
 		idx:         idx,
 		eigenBP:     eigenBP,
-		nowUnix:     nowUnix,
-		halfLifeSec: halfLifeSec,
 	}
-	return agg.aggregate(rel)
+	return agg.aggregate(edges)
 }
 
-func collectOntologyPeers(
-	self, targetOnt string,
+func prepareRoleEdges(
+	selfRoot, targetOnt, sRole string,
 	attestations []Attestation,
 	pinnedPeers map[string]bool,
-) ([]Attestation, []string, map[string]int) {
-	var rel []Attestation
-	peerSet := make(map[string]bool)
-	if self != "" {
-		peerSet[self] = true
+	lineage *LineageGraph,
+	refutedDeals map[string]bool,
+	nowUnix, halfLifeSec int64,
+) ([]preparedEdge, []string, map[string]int) {
+	rootSet := make(map[string]struct{})
+	if selfRoot != "" {
+		rootSet[selfRoot] = struct{}{}
 	}
 	for p, ok := range pinnedPeers {
-		if !ok {
-			continue
-		}
-		lp := strings.ToLower(strings.TrimSpace(p))
-		if lp != "" && lp != self {
-			peerSet[lp] = true
+		if ok {
+			lp := strings.ToLower(strings.TrimSpace(p))
+			if lineage != nil {
+				lp = lineage.RootOf(lp)
+			}
+			if lp != "" {
+				rootSet[lp] = struct{}{}
+			}
 		}
 	}
+
+	var candidates []preparedEdge
 	for _, a := range attestations {
-		if targetOnt != GlobalOntologyID && NormalizeOntologyID(a.OntologyID) != targetOnt {
+		if SubjectRoleFor(a.Role) != sRole {
+			continue
+		}
+		if a.EvidenceKind == EvidenceUnilateralFault && refutedDeals[strings.TrimSpace(a.DealID)] {
+			continue
+		}
+		// Defense-in-depth future-timestamp guard inside compute loop.
+		if nowUnix > 0 && a.Timestamp > nowUnix+MaxClockSkewSec {
+			continue
+		}
+		ont := NormalizeOntologyID(a.OntologyID)
+		if targetOnt != GlobalOntologyID && ont != targetOnt && ont != GlobalOntologyID {
 			continue
 		}
 		iss := strings.ToLower(strings.TrimSpace(a.IssuerPub))
@@ -127,45 +208,100 @@ func collectOntologyPeers(
 		if iss == "" || sub == "" || iss == sub {
 			continue
 		}
-		a.IssuerPub = iss
-		a.SubjectPub = sub
-		a.OntologyID = NormalizeOntologyID(a.OntologyID)
+		issRoot, subRoot := iss, sub
+		if lineage != nil {
+			issRoot = lineage.RootOf(iss)
+			subRoot = lineage.RootOf(sub)
+		}
+		// Block self-rating across rotated keys of the same identity!
+		if issRoot == subRoot {
+			continue
+		}
+		volBP := VolumeWeightBP(a.SettledSats)
+		if volBP <= 0 {
+			continue
+		}
+		age := int64(0)
+		if nowUnix > a.Timestamp {
+			age = nowUnix - a.Timestamp
+		}
+		decayBP := DecayWeightBP(age, halfLifeSec)
+		if decayBP <= 0 {
+			continue
+		}
 		a.Scores.CompositeBP = ComputeComposite6D(
 			a.Scores.AccBP, a.Scores.ConsBP, a.Scores.DispBP,
 			a.Scores.PredBP, a.Scores.CollabBP, a.Scores.ProvBP,
 		)
-		rel = append(rel, a)
-		peerSet[iss] = true
-		peerSet[sub] = true
+		isSlash := a.Scores.CompositeBP < 4000 || a.Scores.DispBP < DefaultSlashDisputeBP || a.EvidenceKind == EvidenceUnilateralFault
+		candidates = append(candidates, preparedEdge{
+			att:         a,
+			issuerRoot:  issRoot,
+			subjectRoot: subRoot,
+			volBP:       volBP,
+			decayBP:     decayBP,
+			pairDampBP:  MaxBP,
+			isSlash:     isSlash,
+		})
+		rootSet[issRoot] = struct{}{}
+		rootSet[subRoot] = struct{}{}
 	}
 
-	peers := make([]string, 0, len(peerSet))
-	for p := range peerSet {
-		peers = append(peers, p)
-	}
-	sort.Strings(peers)
-	idx := make(map[string]int, len(peers))
-	for i, p := range peers {
-		idx[p] = i
-	}
-	return rel, peers, idx
-}
+	// Deterministic ordering for pairwise diminishing returns: highest settled volume first, then newest.
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].volBP != candidates[j].volBP {
+			return candidates[i].volBP > candidates[j].volBP
+		}
+		if candidates[i].att.Timestamp != candidates[j].att.Timestamp {
+			return candidates[i].att.Timestamp > candidates[j].att.Timestamp
+		}
+		return candidates[i].att.AttestHash < candidates[j].att.AttestHash
+	})
 
-func buildPositiveTrustMatrix(rel []Attestation, idx map[string]int, n int, nowUnix, halfLifeSec int64) []map[int]int64 {
-	// Only positive ratings above neutral floor (CompositeBP > 4000 and DispBP >= 4000) carry trust flow.
-	rawPos := make([]map[int]int64, n)
-	for _, a := range rel {
-		decay := DecayWeightBP(max(0, nowUnix-a.Timestamp), halfLifeSec)
-		pos := a.Scores.CompositeBP - 4000
-		if decay == 0 || pos <= 0 || a.Scores.DispBP < 4000 {
+	type pairKey struct{ iss, sub string }
+	posRank := make(map[pairKey]int, len(candidates))
+	for i := range candidates {
+		if candidates[i].isSlash {
+			// Never damp verified slashes/disputes after a bait deal!
+			candidates[i].pairDampBP = MaxBP
 			continue
 		}
-		w := (pos * decay) / MaxBP
+		pk := pairKey{iss: candidates[i].issuerRoot, sub: candidates[i].subjectRoot}
+		m := posRank[pk]
+		posRank[pk] = m + 1
+		candidates[i].pairDampBP = PairDampBP(m)
+	}
+
+	roots := make([]string, 0, len(rootSet))
+	for r := range rootSet {
+		roots = append(roots, r)
+	}
+	sort.Strings(roots)
+	idx := make(map[string]int, len(roots))
+	for i, r := range roots {
+		idx[r] = i
+	}
+	return candidates, roots, idx
+}
+
+func buildPositiveTrustMatrix(edges []preparedEdge, idx map[string]int, n int) []map[int]int64 {
+	rawPos := make([]map[int]int64, n)
+	for _, e := range edges {
+		if e.isSlash || e.pairDampBP <= 0 {
+			continue
+		}
+		pos := e.att.Scores.CompositeBP - 4000
+		if pos <= 0 || e.att.Scores.DispBP < DefaultSlashDisputeBP {
+			continue
+		}
+		w := (pos * e.decayBP) / MaxBP
+		w = (w * e.volBP) / MaxBP
+		w = (w * e.pairDampBP) / MaxBP
 		if w <= 0 {
 			continue
 		}
-		i := idx[a.IssuerPub]
-		j := idx[a.SubjectPub]
+		i := idx[e.issuerRoot]
+		j := idx[e.subjectRoot]
 		if rawPos[i] == nil {
 			rawPos[i] = make(map[int]int64)
 		}
@@ -174,10 +310,19 @@ func buildPositiveTrustMatrix(rel []Attestation, idx map[string]int, n int, nowU
 	return rawPos
 }
 
-func buildPersonalizedPreTrust(self string, pinnedPeers map[string]bool, idx map[string]int, rawPos []map[int]int64, n int) ([]int64, int64) {
+func buildPersonalizedPreTrust(
+	selfRoot string,
+	pinnedPeers map[string]bool,
+	lineage *LineageGraph,
+	idx map[string]int,
+	rawPos []map[int]int64,
+	n int,
+) ([]int64, int64) {
 	preRaw := make([]int64, n)
 	var preSum int64
-	if selfIdx, ok := idx[self]; ok {
+	if selfIdx, ok := idx[selfRoot]; ok && selfRoot != "" {
+		preRaw[selfIdx] = AnchorSelfPriorMass
+		preSum += AnchorSelfPriorMass
 		for j, w := range rawPos[selfIdx] {
 			if j != selfIdx && w > 0 {
 				preRaw[j] += w
@@ -185,33 +330,49 @@ func buildPersonalizedPreTrust(self string, pinnedPeers map[string]bool, idx map
 			}
 		}
 	}
+	pinnedAdded := make(map[int]bool)
 	for p, ok := range pinnedPeers {
 		if !ok {
 			continue
 		}
 		lp := strings.ToLower(strings.TrimSpace(p))
-		if j, exists := idx[lp]; exists && lp != self {
-			// Pinned operator peer receives anchor pre-trust mass equivalent to a fresh high-trust deal.
-			const pinnedSeed int64 = 6000
-			preRaw[j] += pinnedSeed
-			preSum += pinnedSeed
+		if lineage != nil {
+			lp = lineage.RootOf(lp)
+		}
+		if j, exists := idx[lp]; exists && lp != selfRoot && !pinnedAdded[j] {
+			pinnedAdded[j] = true
+			preRaw[j] += PinnedPeerSeedMass
+			preSum += PinnedPeerSeedMass
 		}
 	}
+
 	preTrust := make([]int64, n)
-	if preSum > 0 {
-		for i := range n {
-			if preRaw[i] > 0 {
-				preTrust[i] = (preRaw[i] * eigenScale) / preSum
-			}
+	// Require real non-self seed mass before walking transitive graph.
+	var peerSeed int64
+	for i := range n {
+		if selfIdx, ok := idx[selfRoot]; !ok || i != selfIdx {
+			peerSeed += preRaw[i]
+		}
+	}
+	if peerSeed <= 0 || preSum <= 0 {
+		return preTrust, 0
+	}
+	for i := range n {
+		if preRaw[i] > 0 {
+			preTrust[i] = (preRaw[i] * eigenScale) / preSum
 		}
 	}
 	return preTrust, preSum
 }
 
-func rowNormalizeTrustMatrix(rawPos []map[int]int64, n int) []map[int]int64 {
-	// Rows with zero outgoing positive edges stay empty (their mass returns to p, never to strangers).
+func rowNormalizeTrustMatrix(selfRoot string, idx map[string]int, rawPos []map[int]int64, n int) []map[int]int64 {
 	cMat := make([]map[int]int64, n)
+	selfIdx, hasSelf := idx[selfRoot]
 	for i := range n {
+		// Self is the absorbing pre-trust anchor; its direct experience is already in preTrust.
+		if hasSelf && i == selfIdx {
+			continue
+		}
 		if len(rawPos[i]) == 0 {
 			continue
 		}
@@ -222,9 +383,10 @@ func rowNormalizeTrustMatrix(rawPos []map[int]int64, n int) []map[int]int64 {
 		if rowSum <= 0 {
 			continue
 		}
+		denom := rowSum + PeerRowPriorMass
 		cMat[i] = make(map[int]int64, len(rawPos[i]))
 		for j, w := range rawPos[i] {
-			cMat[i][j] = (w * eigenScale) / rowSum
+			cMat[i][j] = (w * eigenScale) / denom
 		}
 	}
 	return cMat
@@ -236,9 +398,8 @@ func powerIterateEigenTrust(preTrust []int64, preSum int64, cMat []map[int]int64
 	if preSum <= 0 {
 		return tVec
 	}
-	for range eigenIterations {
+	for range eigenIterCount {
 		next, transferred := eigenTrustStep(tVec, cMat, n)
-		// Combine damped graph walk with personalized restart vector p (including dangling mass).
 		dangling := max(0, eigenScale-transferred)
 		for j := range n {
 			walk := (eigenAlphaBP * next[j]) / MaxBP
@@ -269,28 +430,27 @@ func eigenTrustStep(tVec []int64, cMat []map[int]int64, n int) ([]int64, int64) 
 	return next, transferred
 }
 
-func normalizeEigenTrustBP(self string, peers []string, idx map[string]int, tVec []int64) []int64 {
-	var maxT int64
-	for i := range peers {
-		if peers[i] != self && tVec[i] > maxT {
-			maxT = tVec[i]
-		}
+func calibrateEigenTrustBP(selfRoot string, roots []string, idx map[string]int, tVec []int64, preSum int64) []int64 {
+	eigenBP := make([]int64, len(roots))
+	if selfIdx, ok := idx[selfRoot]; ok && selfRoot != "" {
+		eigenBP[selfIdx] = MaxBP
 	}
-	eigenBP := make([]int64, len(peers))
-	if maxT <= 0 {
-		if selfIdx, ok := idx[self]; ok {
-			eigenBP[selfIdx] = MaxBP
-		}
+	if preSum <= 0 {
 		return eigenBP
 	}
-	for i := range peers {
-		if peers[i] == self {
+	for i, r := range roots {
+		if r == selfRoot {
 			eigenBP[i] = MaxBP
 			continue
 		}
-		if tVec[i] > 0 {
-			eigenBP[i] = ClampBP(max(1, (tVec[i]*MaxBP)/maxT))
+		if tVec[i] <= 0 {
+			continue
 		}
+		mass := (tVec[i] * preSum) / eigenScale
+		if mass <= 0 {
+			continue
+		}
+		eigenBP[i] = ClampBP((mass * MaxBP) / (mass + SaturationHalfMassKM))
 	}
 	return eigenBP
 }
@@ -300,116 +460,165 @@ type vectorAccum struct {
 	weightSum                                             int64
 	directDeals                                           int64
 	attestCount                                           int64
+	settledVolumeSats                                     uint64
+	uniqueIssuers                                         map[string]struct{}
 	latestTS                                              int64
 }
 
 type eigenTrustAggregator struct {
-	self        string
+	selfRoot    string
 	targetOnt   string
+	subjectRole string
 	pinnedPeers map[string]bool
+	lineage     *LineageGraph
 	idx         map[string]int
 	eigenBP     []int64
-	nowUnix     int64
-	halfLifeSec int64
 }
 
-func (e *eigenTrustAggregator) aggregate(rel []Attestation) map[string]Vector6D {
-	// Direct attestations from selfPub carry full weight 10000; third-party attestations carry
-	// weight == issuer's EigenTrustBP (so Sybil clusters with EigenTrustBP == 0 carry ZERO weight).
-	bySubject := make(map[string]*vectorAccum)
-	for _, a := range rel {
-		decay := DecayWeightBP(max(0, e.nowUnix-a.Timestamp), e.halfLifeSec)
-		if decay == 0 {
-			continue
-		}
-		ac := bySubject[a.SubjectPub]
+func (e *eigenTrustAggregator) aggregate(edges []preparedEdge) map[string]Vector6D {
+	bySubjectRoot := make(map[string]*vectorAccum)
+	for _, ed := range edges {
+		ac := bySubjectRoot[ed.subjectRoot]
 		if ac == nil {
-			ac = &vectorAccum{}
-			bySubject[a.SubjectPub] = ac
+			ac = &vectorAccum{uniqueIssuers: make(map[string]struct{}, 4)}
+			bySubjectRoot[ed.subjectRoot] = ac
 		}
 		ac.attestCount++
-		ac.latestTS = max(ac.latestTS, a.Timestamp)
-		issuerWeight := e.resolveIssuerWeight(a.IssuerPub, ac)
-		w := (issuerWeight * decay) / MaxBP
+		ac.latestTS = max(ac.latestTS, ed.att.Timestamp)
+
+		issuerWeight := e.resolveIssuerWeight(ed.issuerRoot, ac)
+		if issuerWeight <= 0 {
+			continue
+		}
+		w := (issuerWeight * ed.decayBP) / MaxBP
+		if ed.isSlash && ed.issuerRoot == e.selfRoot {
+			// Direct verified fraud/slash observed by self carries full MaxBP weight regardless of deal size.
+			w = ed.decayBP
+		} else {
+			w = (w * ed.volBP) / MaxBP
+			w = (w * ed.pairDampBP) / MaxBP
+		}
 		if w <= 0 {
 			continue
 		}
-		ac.accNum += a.Scores.AccBP * w
-		ac.consNum += a.Scores.ConsBP * w
-		ac.dispNum += a.Scores.DispBP * w
-		ac.predNum += a.Scores.PredBP * w
-		ac.collabNum += a.Scores.CollabBP * w
-		ac.provNum += a.Scores.ProvBP * w
+		ac.uniqueIssuers[ed.issuerRoot] = struct{}{}
+		ac.settledVolumeSats += ed.att.SettledSats
+		ac.accNum += ed.att.Scores.AccBP * w
+		ac.consNum += ed.att.Scores.ConsBP * w
+		ac.dispNum += ed.att.Scores.DispBP * w
+		ac.predNum += ed.att.Scores.PredBP * w
+		ac.collabNum += ed.att.Scores.CollabBP * w
+		ac.provNum += ed.att.Scores.ProvBP * w
 		ac.weightSum += w
 	}
 
-	out := e.finalizeSubjectVectors(bySubject)
-	e.addPinnedPeerPlaceholders(out)
+	out := e.finalizeVectors(bySubjectRoot)
+	e.addPinnedPlaceholders(out)
 	return out
 }
 
-func (e *eigenTrustAggregator) resolveIssuerWeight(issuer string, ac *vectorAccum) int64 {
-	if issuer == e.self {
+func (e *eigenTrustAggregator) resolveIssuerWeight(issuerRoot string, ac *vectorAccum) int64 {
+	if e.selfRoot != "" && issuerRoot == e.selfRoot {
 		ac.directDeals++
 		return MaxBP
 	}
-	if iIdx, ok := e.idx[issuer]; ok {
+	if iIdx, ok := e.idx[issuerRoot]; ok {
 		return e.eigenBP[iIdx]
 	}
 	return 0
 }
 
-func (e *eigenTrustAggregator) finalizeSubjectVectors(bySubject map[string]*vectorAccum) map[string]Vector6D {
-	out := make(map[string]Vector6D, len(bySubject))
-	for sub, ac := range bySubject {
+func shrinkUpsideBP(num, weightSum int64) int64 {
+	if weightSum <= 0 {
+		return 0
+	}
+	// Asymmetric Bayesian Dirichlet shrinkage: upside > 5000 BP shrinks toward 5000 BP until backed by
+	// substantial economic weight; downside/slashes <= 5000 BP are NEVER cushioned upward!
+	if num > NeutralPriorBP*weightSum {
+		return ClampBP((num + BayesianPriorWeightBP*NeutralPriorBP) / (weightSum + BayesianPriorWeightBP))
+	}
+	return ClampBP(num / weightSum)
+}
+
+func (e *eigenTrustAggregator) finalizeVectors(bySubjectRoot map[string]*vectorAccum) map[string]Vector6D {
+	out := make(map[string]Vector6D, len(bySubjectRoot))
+	for subRoot, ac := range bySubjectRoot {
 		var eBP int64
-		if j, ok := e.idx[sub]; ok {
+		if j, ok := e.idx[subRoot]; ok {
 			eBP = e.eigenBP[j]
 		}
-		v := Vector6D{
-			SubjectPub:   sub,
-			OntologyID:   e.targetOnt,
-			EigenTrustBP: eBP,
-			DirectDeals:  ac.directDeals,
-			AttestCount:  ac.attestCount,
-			UpdatedAt:    ac.latestTS,
+		base := Vector6D{
+			SubjectPub:           subRoot,
+			OntologyID:           e.targetOnt,
+			SubjectRole:          e.subjectRole,
+			EigenTrustBP:         eBP,
+			DirectDeals:          ac.directDeals,
+			AttestCount:          ac.attestCount,
+			UniqueCounterparties: int64(len(ac.uniqueIssuers)),
+			SettledVolumeSats:    ac.settledVolumeSats,
+			UpdatedAt:            ac.latestTS,
 		}
 		if ac.weightSum > 0 {
-			v.AccBP = ClampBP(ac.accNum / ac.weightSum)
-			v.ConsBP = ClampBP(ac.consNum / ac.weightSum)
-			v.DispBP = ClampBP(ac.dispNum / ac.weightSum)
-			v.PredBP = ClampBP(ac.predNum / ac.weightSum)
-			v.CollabBP = ClampBP(ac.collabNum / ac.weightSum)
-			v.ProvBP = ClampBP(ac.provNum / ac.weightSum)
-			v.CompositeBP = ComputeComposite6D(v.AccBP, v.ConsBP, v.DispBP, v.PredBP, v.CollabBP, v.ProvBP)
+			base.AccBP = shrinkUpsideBP(ac.accNum, ac.weightSum)
+			base.ConsBP = shrinkUpsideBP(ac.consNum, ac.weightSum)
+			base.DispBP = shrinkUpsideBP(ac.dispNum, ac.weightSum)
+			base.PredBP = shrinkUpsideBP(ac.predNum, ac.weightSum)
+			base.CollabBP = shrinkUpsideBP(ac.collabNum, ac.weightSum)
+			base.ProvBP = shrinkUpsideBP(ac.provNum, ac.weightSum)
+			base.CompositeBP = ComputeComposite6D(base.AccBP, base.ConsBP, base.DispBP, base.PredBP, base.CollabBP, base.ProvBP)
 		}
-		out[sub] = v
+		members := []string{subRoot}
+		if e.lineage != nil {
+			members = e.lineage.MembersOf(subRoot)
+		}
+		for _, m := range members {
+			cp := base
+			cp.SubjectPub = m
+			out[m] = cp
+		}
 	}
 	return out
 }
 
-func (e *eigenTrustAggregator) addPinnedPeerPlaceholders(out map[string]Vector6D) {
-	// Also emit entries for operator-pinned peers that have no attestations yet so EigenTrustBP is visible.
+func (e *eigenTrustAggregator) addPinnedPlaceholders(out map[string]Vector6D) {
+	if e.subjectRole != SubjectRoleSeller {
+		return
+	}
 	for p, ok := range e.pinnedPeers {
 		if !ok {
 			continue
 		}
 		lp := strings.ToLower(strings.TrimSpace(p))
-		if lp == "" || lp == e.self {
+		if lp == "" || lp == e.selfRoot {
 			continue
 		}
-		if _, exists := out[lp]; exists {
+		root := lp
+		if e.lineage != nil {
+			root = e.lineage.RootOf(lp)
+		}
+		j, exists := e.idx[root]
+		if !exists {
 			continue
 		}
-		var eBP int64
-		if j, existsIdx := e.idx[lp]; existsIdx {
-			eBP = e.eigenBP[j]
-		}
-		out[lp] = Vector6D{
-			SubjectPub:   lp,
-			OntologyID:   e.targetOnt,
-			EigenTrustBP: eBP,
-			UpdatedAt:    e.nowUnix,
+		for _, m := range e.membersOrSingle(root, lp) {
+			if _, already := out[m]; already {
+				continue
+			}
+			out[m] = Vector6D{
+				SubjectPub:   m,
+				OntologyID:   e.targetOnt,
+				SubjectRole:  e.subjectRole,
+				EigenTrustBP: e.eigenBP[j],
+			}
 		}
 	}
+}
+
+func (e *eigenTrustAggregator) membersOrSingle(root, raw string) []string {
+	if e.lineage != nil {
+		if ms := e.lineage.MembersOf(root); len(ms) > 0 {
+			return ms
+		}
+	}
+	return []string{raw}
 }

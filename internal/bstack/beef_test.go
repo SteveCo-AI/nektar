@@ -1,16 +1,22 @@
 package bstack
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/chainhash"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bcommon/bwallet"
+	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/chirp"
 	"github.com/lightwebinc/bcommon/guard"
 )
@@ -82,4 +88,79 @@ func TestDeleteChirpPropagatesDeleteErrors(t *testing.T) {
 		}
 	}
 	_ = chirp.ErrMissing
+}
+
+func BuildMarketCarrierTx(ctx context.Context, priv *ec.PrivateKey, p MarketPayload, fundTx *transaction.Transaction, vout uint32) (*transaction.Transaction, []byte, error) {
+	if priv == nil {
+		return nil, nil, errors.New("bstack: private key required to mint market carrier")
+	}
+	payloadBytes, err := EncodePayload(p)
+	if err != nil {
+		return nil, nil, err
+	}
+	pw, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+		PrivateKey: priv,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	w := &bwallet.Embedded{ProtoWallet: pw}
+	if fundTx == nil {
+		fundLock, lErr := carrier.FundingLock(ctx, w, Originator, MarketCarrierParams)
+		if lErr != nil {
+			return nil, nil, lErr
+		}
+		fundTx = transaction.NewTransaction()
+		var anchorHash chainhash.Hash
+		_, _ = rand.Read(anchorHash[:])
+		emptyUnlock := &script.Script{}
+		_ = emptyUnlock.AppendOpcodes(script.OpTRUE)
+		fundTx.AddInput(&transaction.TransactionInput{
+			SourceTXID:       &anchorHash,
+			SourceTxOutIndex: 0,
+			UnlockingScript:  emptyUnlock,
+			SequenceNumber:   transaction.DefaultSequenceNumber,
+		})
+		fundTx.AddOutput(&transaction.TransactionOutput{
+			Satoshis:      1,
+			LockingScript: fundLock,
+		})
+		ftxid := fundTx.TxID()
+		isTx := true
+		sibling := *ftxid
+		sibling[0] ^= 0xff
+		fundTx.MerklePath = &transaction.MerklePath{
+			BlockHeight: 1,
+			Path: [][]*transaction.PathElement{{{
+				Offset: 0,
+				Hash:   ftxid,
+				Txid:   &isTx,
+			}, {
+				Offset: 1,
+				Hash:   &sibling,
+			}}},
+		}
+		vout = 0
+	} else {
+		fundLock, lErr := carrier.FundingLock(ctx, w, Originator, MarketCarrierParams)
+		if lErr != nil {
+			return nil, nil, lErr
+		}
+		if int(vout) >= len(fundTx.Outputs) || fundTx.Outputs[vout] == nil || fundTx.Outputs[vout].LockingScript == nil || !bytes.Equal(*fundTx.Outputs[vout].LockingScript, *fundLock) {
+			return nil, nil, errors.New("bstack: fundTx output does not match [1, \"nektar\"] nk\\x02 funding lock")
+		}
+	}
+	carrierTx, err := carrier.Mint(ctx, w, Originator, MarketCarrierParams, payloadBytes, fundTx, vout)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(carrierTx.Inputs) > 0 && carrierTx.Inputs[0].SourceTransaction == nil {
+		carrierTx.Inputs[0].SourceTransaction = fundTx
+	}
+	beef, err := carrierTx.AtomicBEEF(false)
+	if err != nil {
+		return nil, nil, err
+	}
+	return carrierTx, beef, nil
 }

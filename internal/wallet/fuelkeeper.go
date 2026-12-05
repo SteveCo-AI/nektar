@@ -7,13 +7,17 @@ import (
 	"time"
 )
 
+const MaxConsolidationFeeSatsDay uint64 = 5_000
+
 // FuelKeeper maintains the two-tier UTXO hierarchy (default -> reserve -> fuel)
 // off the critical path using Engine.fanOutBasket over lightwebinc/bcommon/mint + bwallet.Signer.
 type FuelKeeper struct {
-	engine    *Engine
-	wakeCh    chan struct{}
-	mu        sync.Mutex
-	lastCheck time.Time
+	engine             *Engine
+	wakeCh             chan struct{}
+	mu                 sync.Mutex
+	lastCheck          time.Time
+	consolDayWindow    int64
+	consolDailyFeeSats uint64
 }
 
 func newFuelKeeper(e *Engine) *FuelKeeper {
@@ -118,17 +122,42 @@ func (f *FuelKeeper) consolidateIdleDust(ctx context.Context, prof FuelProfile) 
 	if prof.DustThresholdSats == 0 || prof.DustConsolidateTrigger <= 0 {
 		return nil
 	}
+	fees := f.engine.activeFees(ctx)
+	if fees.Rate.Bytes > 0 && (fees.Rate.Sats*1000+fees.Rate.Bytes-1)/fees.Rate.Bytes > 110 {
+		// Pause background consolidation during elevated fee spikes (>110 sat/kB).
+		return nil
+	}
+	curDay := time.Now().UTC().Unix() / 86400
+	f.mu.Lock()
+	if f.consolDayWindow != curDay {
+		f.consolDayWindow = curDay
+		f.consolDailyFeeSats = 0
+	}
+	usedToday := f.consolDailyFeeSats
+	f.mu.Unlock()
+	if usedToday >= MaxConsolidationFeeSatsDay {
+		return nil
+	}
 	if dustCount := f.engine.countDustUTXOs(ctx, prof.DustThresholdSats); dustCount < prof.DustConsolidateTrigger {
 		return nil
 	}
 	if err := f.waitSpendGuardInterval(ctx); err != nil {
 		return err
 	}
-	if _, cErr := f.engine.Consolidate(ctx, ConsolidateArgs{
-		BelowSats: prof.DustThresholdSats,
-		MaxInputs: 100,
-	}); cErr != nil {
+	res, cErr := f.engine.Consolidate(ctx, ConsolidateArgs{
+		BelowSats:     prof.DustThresholdSats,
+		MaxInputs:     100,
+		ExcludeFuel:   true,
+		OverrideGuard: true,
+	})
+	if cErr != nil {
 		f.engine.logf("wallet fuelkeeper: idle dust consolidation warning: %v", cErr)
+		return nil
+	}
+	if res != nil && res.FeeSats > 0 {
+		f.mu.Lock()
+		f.consolDailyFeeSats += res.FeeSats
+		f.mu.Unlock()
 	}
 	return nil
 }

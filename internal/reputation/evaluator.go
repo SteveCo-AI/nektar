@@ -1,5 +1,7 @@
 package reputation
 
+import "strings"
+
 // BuyerEvalInput captures deterministic post-purchase signals observed by a buyer after settling a deal.
 type BuyerEvalInput struct {
 	SellerPub             string
@@ -40,14 +42,114 @@ func EvaluatePurchasedFragment(in BuyerEvalInput) Vector6D {
 	}
 
 	return Vector6D{
-		SubjectPub:  in.SellerPub,
+		SubjectPub:  strings.ToLower(strings.TrimSpace(in.SellerPub)),
 		OntologyID:  NormalizeOntologyID(in.OntologyID),
+		SubjectRole: SubjectRoleSeller,
 		AccBP:       ClampBP(acc),
 		ConsBP:      ClampBP(cons),
 		DispBP:      ClampBP(disp),
 		PredBP:      ClampBP(pred),
 		CollabBP:    ClampBP(collab),
 		ProvBP:      ClampBP(prov),
+		CompositeBP: ComputeComposite6D(acc, cons, disp, pred, collab, prov),
+	}
+}
+
+// BoxEvalInput captures deterministic post-execution signals observed by a buyer calling a paid WASM Box (`nektarx1.*`).
+type BoxEvalInput struct {
+	SellerPub           string
+	OntologyID          string
+	ReceiptVerified     bool
+	SchemaValid         bool
+	DeterministicMatch  bool
+	ExecutionFailed     bool
+	TimedOut            bool
+	TEEAttested         bool // Mode 3 AMD SEV-SNP measurement verified
+	ElapsedMs           int64
+	PriorCleanCalls     int
+}
+
+// EvaluateBoxExecution deterministically scores a WASM Box seller across all 6 dimensions (`buyer_rates_box_seller`).
+func EvaluateBoxExecution(in BoxEvalInput) Vector6D {
+	acc := int64(9200)
+	if !in.SchemaValid || in.ExecutionFailed {
+		acc = 1000
+	} else if !in.ReceiptVerified {
+		acc = 3000
+	}
+
+	cons := int64(8800)
+	if in.PriorCleanCalls >= 5 {
+		cons = 9500
+	}
+	if !in.DeterministicMatch {
+		cons = 1000
+	}
+
+	disp := int64(10000)
+	if in.TimedOut || in.ExecutionFailed {
+		disp = 1500
+	} else if !in.ReceiptVerified {
+		disp = 2500
+	}
+
+	pred := int64(8500)
+	if in.ExecutionFailed || !in.SchemaValid || in.TimedOut {
+		pred = 1500
+	}
+
+	collab := int64(8500)
+	switch {
+	case in.TimedOut || in.ExecutionFailed:
+		collab = 1500
+	case in.ElapsedMs > 0 && in.ElapsedMs <= 1000:
+		collab = 9600
+	case in.ElapsedMs > 5000:
+		collab = 6000
+	}
+
+	prov := int64(7500)
+	if !in.ReceiptVerified {
+		prov = 2000
+	} else if in.TEEAttested {
+		prov = 10000
+	}
+
+	return Vector6D{
+		SubjectPub:  strings.ToLower(strings.TrimSpace(in.SellerPub)),
+		OntologyID:  NormalizeOntologyID(in.OntologyID),
+		SubjectRole: SubjectRoleSeller,
+		AccBP:       ClampBP(acc),
+		ConsBP:      ClampBP(cons),
+		DispBP:      ClampBP(disp),
+		PredBP:      ClampBP(pred),
+		CollabBP:    ClampBP(collab),
+		ProvBP:      ClampBP(prov),
+		CompositeBP: ComputeComposite6D(acc, cons, disp, pred, collab, prov),
+	}
+}
+
+// EvaluateUnilateralFault deterministically scores a unilateral SPV-proven seller non-delivery or corrupt payload.
+func EvaluateUnilateralFault(sellerPub, ontologyID, faultKind string) Vector6D {
+	acc := int64(1000)
+	if faultKind == FaultCorruptPayload {
+		acc = 500
+	}
+	cons := int64(1500)
+	disp := int64(500)
+	pred := int64(1000)
+	collab := int64(500)
+	prov := int64(1000)
+	return Vector6D{
+		SubjectPub:  strings.ToLower(strings.TrimSpace(sellerPub)),
+		OntologyID:  NormalizeOntologyID(ontologyID),
+		SubjectRole: SubjectRoleSeller,
+		AccBP:       acc,
+		ConsBP:      cons,
+		DispBP:      disp,
+		PredBP:      pred,
+		CollabBP:    collab,
+		ProvBP:      prov,
 		CompositeBP: ComputeComposite6D(acc, cons, disp, pred, collab, prov),
 	}
 }
@@ -133,7 +235,6 @@ func scoreProvenance(in BuyerEvalInput) int64 {
 	return ClampBP(prov)
 }
 
-// applyGradeMismatchSlash caps AccBP, DispBP, ProvBP, CollabBP, and PredBP for NMU-1 grade inflation.
 func applyGradeMismatchSlash(in BuyerEvalInput, acc, disp, prov, collab, pred *int64) {
 	if !in.GradeMismatch {
 		return
@@ -168,8 +269,7 @@ type SellerEvalInput struct {
 	MalformedWantQuery bool
 }
 
-// EvaluateBuyerCollaboration scores a buyer bilaterally (`seller_rates_buyer`), focusing on
-// r_collab (structured ontology-pinned queries & prompt BRC-29 settlement) and r_disp.
+// EvaluateBuyerCollaboration scores a buyer bilaterally (`seller_rates_buyer`), strictly scoped to SubjectRoleBuyer.
 func EvaluateBuyerCollaboration(in SellerEvalInput) Vector6D {
 	collab := int64(5500)
 	if in.HasPinnedOntology {
@@ -212,8 +312,9 @@ func EvaluateBuyerCollaboration(in SellerEvalInput) Vector6D {
 	}
 
 	return Vector6D{
-		SubjectPub:  in.BuyerPub,
+		SubjectPub:  strings.ToLower(strings.TrimSpace(in.BuyerPub)),
 		OntologyID:  NormalizeOntologyID(in.OntologyID),
+		SubjectRole: SubjectRoleBuyer,
 		AccBP:       ClampBP(acc),
 		ConsBP:      ClampBP(cons),
 		DispBP:      ClampBP(disp),
@@ -224,8 +325,7 @@ func EvaluateBuyerCollaboration(in SellerEvalInput) Vector6D {
 	}
 }
 
-// ApplyTaskOutcome updates r_pred (and recalculates CompositeBP) after a developer/agent
-// reports whether the purchased fragment helped a task succeed (`exitCode == 0`) or fail.
+// ApplyTaskOutcome updates r_pred (and recalculates CompositeBP) on a per-deal Vector6D.
 func ApplyTaskOutcome(prev Vector6D, exitCode int) Vector6D {
 	out := prev
 	if exitCode == 0 {

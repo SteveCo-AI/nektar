@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 const (
@@ -74,9 +76,93 @@ func (a *App) buildMetricsPayload(ctx context.Context) []byte {
 	a.writeMemoryMetrics(&b)      //nolint:contextcheck // store.DB count methods have no context parameter
 	a.writeWalletMetrics(ctx, &b) //nolint:contextcheck // store.DB.CountObligations has no context parameter
 	a.writeAutonomyMetrics(&b)
+	a.writeOperationalReadinessMetrics(&b)
 	a.writeBrokerMetrics(&b) //nolint:contextcheck // market.Broker.LiquidityMetrics has no context parameter
 	a.writeHubMetrics(&b)    //nolint:contextcheck // hub.Store methods have no context parameter
 	return []byte(b.String())
+}
+
+func (a *App) writeOperationalReadinessMetrics(b *strings.Builder) {
+	// 1. SPV Header freshness & height
+	var spvAgeSec float64
+	var spvHeight float64
+	if a.mem != nil && a.mem.Chain() != nil && a.mem.Chain().WitnessedTracker() != nil {
+		if age, h, ok := a.mem.Chain().WitnessedTracker().LatestHeaderAge(); ok {
+			spvAgeSec = age.Seconds()
+			spvHeight = float64(h)
+		}
+	}
+	writePromGauge(b, "nektar_spv_tip_height", "Highest witnessed PoW block header height.", spvHeight)
+	writePromGauge(b, "nektar_spv_tip_age_seconds", "Age in seconds of the highest witnessed PoW block header.", spvAgeSec)
+
+	// 2. Multi-ARC Broadcaster health & circuit breakers
+	var arcTotal, arcHealthy, arcOpen float64
+	if a.mem != nil && a.mem.Chain() != nil {
+		eps := a.mem.Chain().BroadcasterHealth()
+		arcTotal = float64(len(eps))
+		for _, ep := range eps {
+			if ep.BreakerState == "open" {
+				arcOpen++
+			} else if !ep.Degraded {
+				arcHealthy++
+			}
+		}
+	}
+	writePromGauge(b, "nektar_arc_endpoints_total", "Total configured BSV ARC broadcaster endpoints.", arcTotal)
+	writePromGauge(b, "nektar_arc_endpoints_healthy", "Healthy BSV ARC broadcaster endpoints with closed circuit breakers.", arcHealthy)
+	writePromGauge(b, "nektar_arc_endpoints_open_breaker", "BSV ARC broadcaster endpoints with open circuit breakers.", arcOpen)
+
+	// 3. Sponsor-Treasury & Faucet circuit breaker telemetry
+	var sponsorBal uint64
+	if a.mem != nil && a.mem.Chain() != nil {
+		sponsorBal = a.mem.Chain().BalanceSats()
+	}
+	spSt := a.SponsorStatusSnapshot()
+	sponsorTripped := 0.0
+	if spSt.CircuitTripped {
+		sponsorTripped = 1.0
+	}
+	writePromGauge(b, "nektar_sponsor_balance_sats", "Current Hub/node wallet balance backing sponsor outlays in satoshis.", float64(sponsorBal))
+	writePromGauge(b, "nektar_sponsor_reserve_floor_sats", "Protected Hub wallet reserve floor in satoshis below which sponsorship halts.", float64(spSt.ReserveFloorSats))
+	writePromGauge(b, "nektar_sponsor_remaining_budget_sats", "Remaining satoshis available for sponsorship above reserve floor.", float64(spSt.RemainingBudgetSats))
+	writePromGauge(b, "nektar_sponsor_dispensed_hourly_sats", "Satoshis dispensed by POST /v1/postage/sponsor in the active UTC hour.", float64(spSt.HourlySpentSats))
+	writePromGauge(b, "nektar_sponsor_dispensed_daily_sats", "Satoshis dispensed by POST /v1/postage/sponsor in the active UTC day.", float64(spSt.DailySpentSats))
+	writePromGauge(b, "nektar_sponsor_circuit_tripped", "1 if Sponsor-Treasury circuit breaker is tripped, 0 otherwise.", sponsorTripped)
+
+	// 4. Filesystem free capacity
+	dataDir := strings.TrimSpace(a.cfg.DataDir)
+	if dataDir == "" && a.mem != nil && a.mem.Chain() != nil {
+		dataDir = a.mem.Chain().DataDir()
+	}
+	if dataDir == "" {
+		dataDir = "."
+	}
+	var diskFreeBytes, diskFreeRatio float64
+	if ds, err := core.DiskUsage(dataDir); err == nil {
+		diskFreeBytes = float64(ds.FreeBytes)
+		diskFreeRatio = ds.AvailRatio
+	}
+	writePromGauge(b, "nektar_disk_free_bytes", "Free filesystem bytes on the Nektar data directory mount.", diskFreeBytes)
+	writePromGauge(b, "nektar_disk_free_ratio", "Fraction of free filesystem capacity (0.0..1.0) on the data mount.", diskFreeRatio)
+
+	// 5. Feed & Hub SSE subscribers + Dual-Hub GASP sync lag
+	a.feedMu.Lock()
+	feedSubs := a.feedSubCount
+	a.feedMu.Unlock()
+	writePromGauge(b, "nektar_feed_sse_subscribers", "Connected market shard feed SSE subscribers.", float64(feedSubs))
+
+	var gaspLastUnix, gaspLagSec, gaspErrs, hubSSESubs float64
+	if a.cfg.Hub != nil {
+		lastSync, lagSec, syncErrs, _ := a.cfg.Hub.GASPSyncMetrics()
+		gaspLastUnix = float64(lastSync)
+		gaspLagSec = lagSec
+		gaspErrs = float64(syncErrs)
+		hubSSESubs = float64(a.cfg.Hub.SSESubscriberCount())
+	}
+	writePromGauge(b, "nektar_hub_gasp_last_sync_unix", "Unix timestamp of last clean BRC-88 GASP peer sync round.", gaspLastUnix)
+	writePromGauge(b, "nektar_hub_gasp_lag_seconds", "Seconds elapsed since last clean BRC-88 GASP sync with configured peers.", gaspLagSec)
+	writePromCounter(b, "nektar_hub_gasp_errors_total", "Total failed BRC-88 GASP or Replayer sync rounds.", gaspErrs)
+	writePromGauge(b, "nektar_hub_sse_subscribers", "Connected WAN/NAT topic stream SSE subscribers on the embedded Hub.", hubSSESubs)
 }
 
 func (a *App) writeMemoryMetrics(b *strings.Builder) {
@@ -116,7 +202,7 @@ func (a *App) writeWalletMetrics(ctx context.Context, b *strings.Builder) {
 		if sg := a.mem.Chain().SpendGuard(); sg != nil {
 			spentTodaySats, dailyCapSats, _, spendTxCount = sg.Stats()
 		}
-		zeroConfExposure, _ = a.mem.Chain().ZeroConfWatch().Exposure()
+		zeroConfExposure, _ = a.mem.Chain().ZeroConfExposure()
 		settleDepth = a.mem.Chain().SettleDepth()
 	}
 	writePromGauge(b, "nektar_fee_balance_sats", "Spendable wallet balance in satoshis.", float64(feeBalanceSats))
@@ -175,6 +261,10 @@ func (a *App) writeAutonomyMetrics(b *strings.Builder) {
 	sseClients := len(a.evSubs)
 	a.evMu.Unlock()
 	writePromGauge(b, "nektar_sse_clients", "Connected dashboard SSE clients.", float64(sseClients))
+	if a.sessionAudit != nil {
+		_, auditEvents := a.sessionAudit.SnapshotRoot()
+		writePromCounter(b, "nektar_session_audit_events_total", "Total structured session audit events committed to the LightBSV blogs Merkle buffer.", float64(auditEvents))
+	}
 }
 
 func (a *App) writeBrokerMetrics(b *strings.Builder) {

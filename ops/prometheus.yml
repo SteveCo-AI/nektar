@@ -1,0 +1,41 @@
+# Prometheus scrape configuration for Nektar Dual-Hub Mainnet (`overlay.nektar.run` Hetzner + `overlay2.nektar.run` GCP)
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: nektar-mainnet-spine
+    metrics_path: /v1/metrics
+    scheme: http
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/nektar_http_token
+    static_configs:
+      - targets: ['127.0.0.1:18430']
+        labels:
+          hub: overlay.nektar.run
+          provider: hetzner
+
+  - job_name: nektar-overlay1-hetzner
+    metrics_path: /metrics
+    scheme: http
+    static_configs:
+      - targets: ['127.0.0.1:18432']
+        labels:
+          hub: overlay.nektar.run
+          provider: hetzner
+
+  - job_name: nektar-overlay2-gcp
+    metrics_path: /metrics
+    scheme: https
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/secrets/overlay2_metrics_token
+    static_configs:
+      - targets: ['overlay2.nektar.run']
+        labels:
+          hub: overlay2.nektar.run
+          provider: gcp

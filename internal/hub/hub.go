@@ -27,6 +27,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	bboxmod "github.com/lightwebinc/bbox/module"
 	"github.com/lightwebinc/bcommon/guard"
+	bheaders "github.com/lightwebinc/bcommon/headers"
 	bmodule "github.com/lightwebinc/bcommon/module"
 	"github.com/lightwebinc/bcommon/termsroute"
 	bdnsmod "github.com/lightwebinc/bdns/module"
@@ -50,6 +51,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/fabric"
+	"github.com/kryptokrates/nektar/internal/policy"
 	nektarmod "github.com/kryptokrates/nektar/module"
 )
 
@@ -144,6 +146,8 @@ type Node struct {
 	spvSkipScripts      *oespv.Verifier
 	bridgeTrust         *bridgeTrustVerifier
 	submitLimiter       *submitRateLimiter
+	lookupLimiter       *submitRateLimiter
+	denyList            *policy.DenyList
 	minFeeSatPerKB      uint64
 	tracker             chaintracker.ChainTracker
 	headerHandler       http.Handler
@@ -187,7 +191,10 @@ type Node struct {
 	gaspBudget          *termsroute.HandshakeBudget
 	gaspSkipped         *gaspSkipTracker
 	httpClient          *http.Client
+	metricsToken        string
 	poisonSkipped       atomic.Uint64
+	lastGASPSyncUnix    atomic.Int64
+	gaspSyncErrors      atomic.Uint64
 	ready               atomic.Bool
 	modCtx              context.Context
 	modCancel           context.CancelFunc
@@ -289,6 +296,14 @@ func NewNode(cfg Config) (*Node, error) {
 		gauges:   make(map[string]func() float64),
 		reg:      prometheus.NewRegistry(),
 	}
+	dl := cfg.DenyList
+	if dl == nil {
+		if envDeny := strings.TrimSpace(getenv("NEKTAR_DENY_FILE")); envDeny != "" {
+			dl = policy.NewDenyList(envDeny, getenv("NEKTAR_TAKEDOWN_POLICY_URL"), getenv("NEKTAR_ABUSE_CONTACT"))
+		} else {
+			dl = policy.NewDenyListFromEnv(dataDir)
+		}
+	}
 	n := &Node{
 		net:              netName,
 		dataDir:          dataDir,
@@ -298,6 +313,7 @@ func NewNode(cfg Config) (*Node, error) {
 		spvVerifier:      &oespv.Verifier{Tracker: trk, Network: spvNet, Finality: oespv.FinalityIgnore, Timeout: 10 * time.Second},
 		spvSkipScripts:   &oespv.Verifier{Tracker: trk, Network: spvNet, Finality: oespv.FinalityIgnore, Timeout: 10 * time.Second, SkipScripts: true},
 		bridgeTrust:      bridgeTrust,
+		denyList:         dl,
 		minFeeSatPerKB:   cfg.MinFeeSatPerKB,
 		tracker:          trk,
 		headerHandler:    cfg.HeaderHandler,
@@ -322,7 +338,9 @@ func NewNode(cfg Config) (*Node, error) {
 		gaspBudget:       budget,
 		gaspSkipped:      newGASPSkipTracker(),
 		submitLimiter:    newSubmitRateLimiter(getenv),
+		lookupLimiter:    newLookupRateLimiter(getenv),
 		httpClient:       core.SafeHTTPClientForNetwork(netName, 30*time.Second),
+		metricsToken:     strings.TrimSpace(getenv("OVERLAY_METRICS_TOKEN")),
 		modCtx:           modCtx,
 		modCancel:        modCancel,
 		stopCh:           make(chan struct{}),
@@ -334,6 +352,7 @@ func NewNode(cfg Config) (*Node, error) {
 		return nil, err
 	}
 	stateBase := filepath.Join(dataDir, "state")
+	n.loadReplayCursors(filepath.Join(stateBase, "gasp-cursors.json"))
 	if err := n.mountAllModules(cfg, getenv, stateBase, defs); err != nil {
 		_ = n.Close()
 		return nil, err
@@ -355,7 +374,70 @@ func NewNode(cfg Config) (*Node, error) {
 	if len(n.gaspPeers) > 0 {
 		n.wg.Go(func() { n.gaspSyncLoop() })
 	}
+	n.wg.Go(func() { n.blobGCLoop() })
 	return n, nil
+}
+
+func (n *Node) blobGCLoop() {
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case <-ticker.C:
+			if n.oeStore != nil {
+				gcCtx, cancel := context.WithTimeout(n.modCtx, 30*time.Second)
+				_, _, _ = n.oeStore.TryGC(gcCtx, false, true)
+				cancel()
+			}
+		}
+	}
+}
+
+// DenyList exposes the active operator takedown denylist.
+func (n *Node) DenyList() *policy.DenyList {
+	if n == nil {
+		return nil
+	}
+	return n.denyList
+}
+
+// Tombstone adds entry (`txid:<hex>`, `sha256:<hex>`, `root:<hex>`, `pubkey:<hex>`, `handle:<h>`)
+// to the Hub's persistent DenyList and purges matching indexed outputs and raw blobs from disk
+// without deleting `applied` markers (so GASP peers never resurrect tombstoned transactions).
+func (n *Node) Tombstone(ctx context.Context, rawEntry, reason string, blind bool) (string, error) {
+	if n == nil || n.denyList == nil {
+		return "", errors.New("hub: denylist unavailable")
+	}
+	kind, val, _, err := policy.NormalizeDenyEntry(rawEntry)
+	if err != nil {
+		return "", err
+	}
+	stored, err := n.denyList.AddRule(rawEntry, reason, blind)
+	if err != nil {
+		return "", err
+	}
+	switch kind {
+	case policy.DenyKindTxID:
+		if n.marketLS != nil {
+			n.marketLS.TombstoneEvict(ctx, val, "")
+		}
+		if h, hErr := chainhash.NewHashFromHex(val); hErr == nil && n.oeStore != nil {
+			_ = n.oeStore.TombstoneTx(ctx, *h, n.Topics())
+		}
+	case policy.DenyKindPubKey:
+		if n.marketLS != nil {
+			n.marketLS.TombstoneEvict(ctx, "", val)
+		}
+	case policy.DenyKindSHA256, policy.DenyKindRoot:
+		if hb, dErr := hex.DecodeString(val); dErr == nil && len(hb) == 32 && n.chirpHost != nil {
+			var h32 [32]byte
+			copy(h32[:], hb)
+			n.chirpHost.TombstoneHash(h32)
+		}
+	}
+	return stored, nil
 }
 
 func resolveNodeDataDir(cfg Config) (string, string, error) {
@@ -503,6 +585,12 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 	n.nektarMounted = nmMounted
 	n.marketLS = nmMounted.LS
 	n.marketLS.SetBEEFLoader(n.loadMarketRecordBEEF)
+	n.marketLS.SetDenyList(n.denyList)
+	for _, tm := range nmMounted.Module.Topics {
+		if mtm, ok := tm.(*bstack.MarketTopicManager); ok {
+			mtm.Deny = n.denyList
+		}
+	}
 	n.marketLS.SetStorageEvictor(func(eCtx context.Context, op transaction.Outpoint, topic string) {
 		if n.oeStore != nil {
 			_ = n.oeStore.DeleteOutput(eCtx, &op, topic)
@@ -667,6 +755,7 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 		if chErr != nil {
 			return fmt.Errorf("hub: init bstore chirp host: %w", chErr)
 		}
+		chHost.SetDenyList(n.denyList)
 		n.chirpHost = chHost
 		n.modClosers = append(n.modClosers, chHost)
 	}
@@ -1007,9 +1096,19 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 	if len(rawBEEF) == 0 {
 		return nil, fmt.Errorf("%w: empty BEEF", ErrHubRefused)
 	}
+	if n.dataDir != "" {
+		if dErr := core.CheckDiskCircuitBreaker(n.dataDir, 256<<20, 0.02); dErr != nil {
+			return nil, fmt.Errorf("%w: %w", ErrHubTransient, dErr)
+		}
+	}
 	beef, tx, txid, err := guard.ParseBEEF(rawBEEF, guard.DefaultBound)
 	if err != nil || tx == nil || txid == nil {
 		return nil, fmt.Errorf("%w: malformed BEEF: %w", ErrHubRefused, err)
+	}
+	if n.denyList != nil {
+		if reason, blocked := n.denyList.Check(policy.DenyKindTxID, txid.String()); blocked {
+			return nil, fmt.Errorf("%w: %s", ErrHubTakedown, reason)
+		}
 	}
 	linked := beef.FindAtomicTransactionByHash(txid)
 	if linked == nil {
@@ -1092,16 +1191,28 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 
 	ectx = n.oeStore.WithAppliedMemo(ectx)
 	applied := make(map[string]bool, len(cleanTopics))
+	anyAppliedBefore := false
 	for _, t := range cleanTopics {
 		ok, aErr := n.oeStore.DoesAppliedTransactionExist(ectx, &overlay.AppliedTransaction{Txid: txid, Topic: t})
 		if aErr == nil {
 			applied[t] = ok
+			if ok {
+				anyAppliedBefore = true
+			}
 			n.oeStore.RememberApplied(ectx, *txid, t, ok)
 		}
 	}
 
 	steak, err := n.oeEngine.SubmitParsedBeef(ectx, beef, txid, cleanTopics, atomicBytes, nil, engine.SubmitModeCurrent, nil)
 	if err != nil {
+		if !anyAppliedBefore && n.oeStore != nil && n.oeStore.Blobs != nil {
+			if existing, fErr := n.oeStore.FindOutputsForTransaction(ectx, txid, false); fErr == nil && len(existing) == 0 {
+				_ = n.oeStore.Blobs.Delete(ectx, *txid)
+			}
+		}
+		if errors.Is(err, bstack.ErrMarketTakedown) {
+			return nil, fmt.Errorf("%w: %w", ErrHubTakedown, err)
+		}
 		var rf oemodule.Refusal
 		switch {
 		case errors.Is(err, engine.ErrUnknownTopic):
@@ -1112,6 +1223,19 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 			return nil, fmt.Errorf("%w: %w", ErrHubRefused, err)
 		default:
 			return nil, fmt.Errorf("%w: %w", ErrHubRefused, err)
+		}
+	}
+	// If zero outputs were admitted across all topics, unlink the prestaged blob only when no other topic holds txid.
+	admittedAny := false
+	for _, instr := range steak {
+		if instr != nil && len(instr.OutputsToAdmit) > 0 {
+			admittedAny = true
+			break
+		}
+	}
+	if !admittedAny && !anyAppliedBefore && n.oeStore != nil && n.oeStore.Blobs != nil {
+		if existing, fErr := n.oeStore.FindOutputsForTransaction(ectx, txid, false); fErr == nil && len(existing) == 0 {
+			_ = n.oeStore.Blobs.Delete(ectx, *txid)
 		}
 	}
 
@@ -1231,6 +1355,7 @@ func (n *Node) resolveTopicManager(topic string) (bmodule.TopicManager, bool) {
 		}
 	}
 	dyn.Outpoints = n.marketLS
+	dyn.Deny = n.denyList
 	if len(n.topics) < maxDynamicMarketTopics {
 		n.topics[topic] = dyn
 		n.prechecks[topic] = dyn
@@ -1497,19 +1622,81 @@ func (n *Node) initFabricServer(cfg Config, getenv func(string) string) error {
 	return nil
 }
 
-// ReconcileMerkleRoot forwards chain tip/reorg reconciliation directly into go-overlay-services Engine.
+type canonicalHeaderTracker interface {
+	CurrentHeight(ctx context.Context) (uint32, error)
+	HeaderAt(ctx context.Context, height uint32) (*bheaders.Header, error)
+}
+
+// ReconcileMerkleRoot reconciles indexed outputs at height against root (or queries ChainTracker when root == nil),
+// strips orphaned MerklePaths from stored <txid>.beef blobs, and runs go-overlay-services Engine SyncInvalidatedOutputs.
 func (n *Node) ReconcileMerkleRoot(ctx context.Context, height uint32, root *chainhash.Hash) error {
 	if n == nil || n.oeEngine == nil {
 		return nil
 	}
-	for _, t := range n.Topics() {
+	topics := n.Topics()
+	if n.oeStore != nil && height > 0 {
+		if root != nil {
+			for _, t := range topics {
+				_ = n.oeStore.ReconcileMerkleRoot(ctx, t, height, root)
+			}
+		} else if ht, ok := n.tracker.(canonicalHeaderTracker); ok && ht != nil {
+			tip, err := ht.CurrentHeight(ctx)
+			if err == nil && tip >= height {
+				endH := min(tip, height+32)
+				for h := height; h <= endH; h++ {
+					if hdr, hErr := ht.HeaderAt(ctx, h); hErr == nil && hdr != nil {
+						mr := hdr.MerkleRoot
+						for _, t := range topics {
+							_ = n.oeStore.ReconcileMerkleRoot(ctx, t, h, &mr)
+						}
+					}
+				}
+			}
+		}
+		n.stripInvalidatedOverlayBUMPs(ctx, topics, height)
+	}
+	for _, t := range topics {
 		if err := n.oeEngine.SyncInvalidatedOutputs(ctx, t); err != nil {
 			log.Printf("hub: SyncInvalidatedOutputs(%s): %v", t, err)
 		}
 	}
-	_ = height
-	_ = root
 	return nil
+}
+
+func (n *Node) stripInvalidatedOverlayBUMPs(ctx context.Context, topics []string, forkHeight uint32) {
+	if n == nil || n.oeStore == nil || forkHeight == 0 {
+		return
+	}
+	seenTx := make(map[chainhash.Hash]bool)
+	for _, t := range topics {
+		ops, err := n.oeStore.FindOutpointsByMerkleState(ctx, t, engine.MerkleStateInvalidated, 1024)
+		if err != nil {
+			continue
+		}
+		for _, op := range ops {
+			if op == nil || seenTx[op.Txid] {
+				continue
+			}
+			seenTx[op.Txid] = true
+			out, fErr := n.oeStore.FindOutput(ctx, op, &t, nil, true)
+			if fErr != nil || out == nil || out.Beef == nil {
+				continue
+			}
+			changed := false
+			for _, btx := range out.Beef.Transactions {
+				if btx != nil && btx.Transaction != nil && btx.Transaction.MerklePath != nil && btx.Transaction.MerklePath.BlockHeight >= forkHeight {
+					btx.Transaction.MerklePath = nil
+					btx.DataFormat = transaction.RawTx
+					btx.BumpIndex = 0
+					changed = true
+				}
+			}
+			if changed {
+				out.Beef.BUMPs = nil
+				_ = n.oeStore.UpdateTransactionBEEF(ctx, &op.Txid, out.Beef)
+			}
+		}
+	}
 }
 
 // HandleReorg invalidates cached SPV proofs at or above forkHeight and runs Engine proof reconciliation.

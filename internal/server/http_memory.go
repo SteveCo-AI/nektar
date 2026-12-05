@@ -129,12 +129,17 @@ func (a *App) handleRemember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.toolbox != nil && a.toolbox.xray != nil {
+		sr := policy.Scrub(strings.TrimSpace(in.Text))
+		scrubbed := sr.SanitizedText
+		if len(sr.BlockedRules) > 0 {
+			scrubbed = "[redacted secret]"
+		}
 		a.toolbox.xray.Record(a.mem.EventBus(), XRayEvent{
 			Agent:   CallerLabelFromContext(r.Context()),
 			Action:  "remember",
 			Shard:   res.Shard,
 			Count:   1,
-			Summary: shortStr(strings.TrimSpace(in.Text), 64),
+			Summary: shortStr(scrubbed, 64),
 		})
 	}
 	a.BroadcastDashboardEvent("remember")
@@ -296,6 +301,21 @@ func (a *App) writeBoxReceiptVerification(w http.ResponseWriter, r *http.Request
 		})
 		return
 	}
+	if a.denyList != nil {
+		for _, pair := range [][2]string{
+			{policy.DenyKindSHA256, rcp.WasmSHA256},
+			{policy.DenyKindSHA256, rcp.InputSHA256},
+			{policy.DenyKindSHA256, rcp.OutputSHA256},
+			{policy.DenyKindTxID, rcp.PaymentTxID},
+		} {
+			if pair[1] != "" {
+				if reason, blocked := a.denyList.Check(pair[0], pair[1]); blocked {
+					a.denyList.WriteHTTP451(w, reason)
+					return
+				}
+			}
+		}
+	}
 	if wantsHTML {
 		mode := rcp.TEEScheme
 		if mode == "" {
@@ -346,6 +366,33 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if a.denyList != nil && ver != nil {
+		if reason, blocked := a.denyList.Check(policy.DenyKindSHA256, ver.ReceiptHash); blocked {
+			a.denyList.WriteHTTP451(w, reason)
+			return
+		}
+		if ver.Receipt != nil && ver.Receipt.IssuerPub != "" {
+			if reason, blocked := a.denyList.Check(policy.DenyKindPubKey, ver.Receipt.IssuerPub); blocked {
+				a.denyList.WriteHTTP451(w, reason)
+				return
+			}
+		}
+		for _, src := range ver.Sources {
+			for _, pair := range [][2]string{
+				{policy.DenyKindTxID, src.AnchorTxID},
+				{policy.DenyKindSHA256, src.Leaf},
+				{policy.DenyKindSHA256, src.CommitHash},
+				{policy.DenyKindPubKey, src.AuthorPub},
+			} {
+				if pair[1] != "" {
+					if reason, blocked := a.denyList.Check(pair[0], pair[1]); blocked {
+						a.denyList.WriteHTTP451(w, reason)
+						return
+					}
+				}
+			}
+		}
+	}
 	authRequired := a.cfg.APIToken != "" || a.cfg.OperatorToken != ""
 	isAuthed := !authRequired || a.tokenMatches(a.extractToken(r), false)
 	if ver != nil && ver.Receipt != nil && ver.Receipt.PrivateCitations && !isAuthed {
@@ -374,6 +421,16 @@ func (a *App) handleShardPack(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if a.denyList != nil && res != nil && res.RootHex != "" {
+		if reason, blocked := a.denyList.Check(policy.DenyKindRoot, res.RootHex); blocked {
+			a.denyList.WriteHTTP451(w, reason)
+			return
+		}
+		if reason, blocked := a.denyList.Check(policy.DenyKindSHA256, res.RootHex); blocked {
+			a.denyList.WriteHTTP451(w, reason)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, res)
 }

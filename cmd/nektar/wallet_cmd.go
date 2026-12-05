@@ -52,6 +52,8 @@ func cmdWallet(args []string) error {
 		return walletConsolidate(rest)
 	case "fuel":
 		return walletFuel(rest)
+	case "recovery":
+		return walletRecovery(rest)
 	default:
 		printWalletUsage()
 		return fmt.Errorf("unknown wallet subcommand %q", sub)
@@ -72,7 +74,8 @@ Subcommands:
   nektar wallet send --to <addr|identityPub> --sats <n>          Send sats to a P2PKH address or BRC-100 identity pubkey (BRC-29)
   nektar wallet sweep --to <addr|identityPub> | --to-desktop     Sweep 100% of spendable funds (default+reserve+fuel, fund+BRC-29 keys)
   nektar wallet consolidate [--below 10000] [--max 100]          Merge fragmented small UTXOs into clean reserve outputs
-  nektar wallet fuel [--target 24] [--sats 2000]                 Pre-warm exact-denomination fuel UTXOs for high-load bursts`)
+  nektar wallet fuel [--target 64] [--sats 2000]                 Pre-warm exact-denomination fuel UTXOs for high-load bursts
+  nektar wallet recovery split|combine [--threshold 2 --shares 3] Shamir GF(256) k-of-n root seed threshold recovery`)
 }
 
 func callLiveWallet(info *server.DaemonInfo, method, path string, body any) (any, error) {

@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	bboxFundingTreeWidth  = 16
+	bboxFundingTreeWidth  = 128
 	bboxCarrierTreesKVKey = "bbox_carrier_trees_v1"
 	// Keep compressed envelopes <=8.5 KiB strictly inline inside Lightweb's 16 KiB boxrec.MaxContent
 	// ceiling (accounting for ~1.78x double-base64 + BRC-78 AEAD overhead: 700 + 1.78*8500 = 15,830 < 16,384)
@@ -342,7 +342,7 @@ func (b *Broker) ensureBboxPostage() *bstack.CarrierPostage {
 		Params:         boxrec.Params(),
 		Topic:          topic,
 		Width:          bboxFundingTreeWidth,
-		Ahead:          1,
+		Ahead:          2,
 		Fund:           b.fundBboxCarrierTree,
 		LookupProof: func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool) {
 			if b.mem == nil || b.mem.Chain() == nil {

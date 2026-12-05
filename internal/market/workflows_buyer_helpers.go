@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/reputation"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -203,12 +203,10 @@ func (a *workflowActivities) BuyerConsumeResolvedApproval(_ context.Context, dea
 	return true, nil
 }
 
-func (a *workflowActivities) BuyerRecordDeliveryFailure(_ context.Context, dealID, sellerPub, errMsg string) (int64, error) {
+func (a *workflowActivities) BuyerRecordDeliveryFailure(ctx context.Context, dealID, sellerPub, errMsg string) (int64, error) {
 	now := time.Now().Unix()
-	if a.eng.mem != nil && a.eng.mem.DB() != nil && sellerPub != "" {
-		if err := a.eng.mem.DB().RecordReputation(sellerPub, false, 0); err != nil { //nolint:contextcheck // external non-ctx dependency
-			log.Printf("market: record delivery failure reputation %s: %v", sellerPub, err)
-		}
+	if sellerPub != "" {
+		_, _ = a.eng.EmitUnilateralFaultAttestation(ctx, dealID, reputation.FaultNonDeliveryTimeout, "purchase delivery failed: "+errMsg)
 	}
 	if err := a.eng.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 		DealID: dealID,
@@ -221,12 +219,10 @@ func (a *workflowActivities) BuyerRecordDeliveryFailure(_ context.Context, dealI
 	return now, nil
 }
 
-func (a *workflowActivities) BuyerRecordClaimExpired(_ context.Context, dealID, sellerPub string, hadPayment bool) (int64, error) {
+func (a *workflowActivities) BuyerRecordClaimExpired(ctx context.Context, dealID, sellerPub string, hadPayment bool) (int64, error) {
 	now := time.Now().Unix()
-	if hadPayment && a.eng.mem != nil && a.eng.mem.DB() != nil && sellerPub != "" {
-		if err := a.eng.mem.DB().RecordReputation(sellerPub, false, 0); err != nil { //nolint:contextcheck // external non-ctx dependency
-			log.Printf("market: record claim expiry reputation %s: %v", sellerPub, err)
-		}
+	if hadPayment && sellerPub != "" {
+		_, _ = a.eng.EmitUnilateralFaultAttestation(ctx, dealID, reputation.FaultNonDeliveryTimeout, "timed out waiting for seller claim reveal")
 	}
 	if err := a.eng.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 		DealID: dealID,
@@ -239,11 +235,9 @@ func (a *workflowActivities) BuyerRecordClaimExpired(_ context.Context, dealID, 
 	return now, nil
 }
 
-func (a *workflowActivities) BuyerRecordVerifyFailure(_ context.Context, dealID, sellerPub, failReason string) (bool, error) {
-	if a.eng.mem != nil && a.eng.mem.DB() != nil && sellerPub != "" {
-		if err := a.eng.mem.DB().RecordReputation(sellerPub, false, 0); err != nil { //nolint:contextcheck // external non-ctx dependency
-			log.Printf("market: record verify failure reputation %s: %v", sellerPub, err)
-		}
+func (a *workflowActivities) BuyerRecordVerifyFailure(ctx context.Context, dealID, sellerPub, failReason string) (bool, error) {
+	if sellerPub != "" {
+		_, _ = a.eng.EmitUnilateralFaultAttestation(ctx, dealID, reputation.FaultCorruptPayload, failReason)
 	}
 	if err := a.eng.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 		DealID: dealID,

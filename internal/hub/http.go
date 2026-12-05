@@ -2,6 +2,7 @@ package hub
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,8 @@ import (
 	"github.com/lightwebinc/bweb/siterec"
 
 	"github.com/kryptokrates/nektar/internal/buildinfo"
+	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/policy"
 )
 
 const (
@@ -41,6 +44,7 @@ func (n *Node) Handler() http.Handler {
 
 	mux.HandleFunc("GET /manifest.json", n.handleManifestJSON)
 	mux.HandleFunc("GET /.well-known/metanet-handles/resolve", n.handleWellKnownResolve)
+	mux.HandleFunc("GET /.well-known/nektar/operator", n.handleOperatorInfo)
 
 	mux.HandleFunc("GET /listTopicManagers", n.handleListTopicManagers)
 	mux.HandleFunc("GET /listLookupServiceProviders", n.handleListLookupServiceProviders)
@@ -55,6 +59,7 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("DELETE /admin/topics/{id}", n.handleAdminTopicsDelete)
 	mux.HandleFunc("POST /admin/gc", n.handleAdminGC)
 	mux.HandleFunc("POST /admin/checkpoint", n.handleAdminCheckpoint)
+	mux.HandleFunc("POST /admin/tombstone", n.handleAdminTombstone)
 	mux.HandleFunc("GET /admin/stats", n.handleAdminStats)
 
 	if n.sseTopics != nil {
@@ -70,11 +75,34 @@ func (n *Node) Handler() http.Handler {
 		mux.Handle("GET /chaintracks/v2/height", n.headerHandler)
 		mux.Handle("GET /chaintracks/v2/header/height/{height}", n.headerHandler)
 	}
-	return mux
+	return withHubMaxBodyGuard(mux)
+}
+
+func withHubMaxBodyGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if p == "/v1/events/topics" || strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+		}
+		if r.Body != nil && r.Body != http.NoBody {
+			maxBytes := int64(16 << 20) // 16 MiB default overlay/GASP ceiling
+			if strings.HasPrefix(p, "/chirp/v1/uploads/") {
+				maxBytes = 68 << 20 // 68 MiB for CHIRP object uploads
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (n *Node) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "network": n.net})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":          "ok",
+		"network":         n.net,
+		"version":         buildinfo.CleanVersion(),
+		"protocolVersion": buildinfo.APIProtocolVersion,
+		"wireVersion":     buildinfo.MarketWireVersion,
+	})
 }
 
 func (n *Node) handleReadyz(w http.ResponseWriter, _ *http.Request) {
@@ -82,19 +110,85 @@ func (n *Node) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "starting"})
 		return
 	}
+	if n.dataDir != "" {
+		if err := core.CheckDiskCircuitBreaker(n.dataDir, 512<<20, 0); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status": "degraded",
+				"reason": "disk_space_low",
+				"detail": err.Error(),
+			})
+			return
+		}
+	}
+	if n.net == "main" || n.net == "testnet" {
+		if age, height, ok := n.LatestHeaderAge(); ok && age > 2*time.Hour {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"status":       "degraded",
+				"reason":       "spv_headers_stale",
+				"tipHeight":    height,
+				"headerAgeSec": int64(age.Seconds()),
+			})
+			return
+		}
+	}
+	lastSync, lagSec, syncErrs, peerCnt := n.GASPSyncMetrics()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "ready",
-		"network": n.net,
-		"topics":  len(n.Topics()),
-		"lookups": len(n.Lookups()),
+		"status":           "ready",
+		"network":          n.net,
+		"version":          buildinfo.CleanVersion(),
+		"topics":           len(n.Topics()),
+		"lookups":          len(n.Lookups()),
+		"gaspPeers":        peerCnt,
+		"gaspLastSyncUnix": lastSync,
+		"gaspLagSeconds":   int64(lagSec),
+		"gaspSyncErrors":   syncErrs,
+		"sseSubscribers":   n.SSESubscriberCount(),
 	})
 }
 
-func (n *Node) handleMetrics(w http.ResponseWriter, _ *http.Request) {
+func (n *Node) isMetricsAuthorized(r *http.Request) bool {
+	if isLoopbackRemote(r) {
+		return true
+	}
+	if n.metricsToken == "" {
+		return false
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	bearer, ok := strings.CutPrefix(auth, "Bearer ")
+	if !ok {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(bearer)), []byte(n.metricsToken)) == 1
+}
+
+func (n *Node) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if !n.isMetricsAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "metrics requires direct loopback or Authorization: Bearer <OVERLAY_METRICS_TOKEN>"})
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	var b strings.Builder
 	fmt.Fprintf(&b, "overlay_go_ready %d\n", boolToInt(n.Ready()))
 	fmt.Fprintf(&b, "overlay_go_poison_skipped_total %d\n", n.PoisonFramesSkipped())
+	lastSync, lagSec, syncErrs, peerCnt := n.GASPSyncMetrics()
+	fmt.Fprintf(&b, "nektar_hub_gasp_peers %d\n", peerCnt)
+	fmt.Fprintf(&b, "nektar_hub_gasp_last_sync_unix %d\n", lastSync)
+	fmt.Fprintf(&b, "nektar_hub_gasp_lag_seconds %g\n", lagSec)
+	fmt.Fprintf(&b, "nektar_hub_gasp_errors_total %d\n", syncErrs)
+	fmt.Fprintf(&b, "nektar_hub_sse_subscribers %d\n", n.SSESubscriberCount())
+	if n.dataDir != "" {
+		if ds, err := core.DiskUsage(n.dataDir); err == nil {
+			fmt.Fprintf(&b, "nektar_hub_disk_free_bytes %d\n", ds.FreeBytes)
+			fmt.Fprintf(&b, "nektar_hub_disk_free_ratio %g\n", ds.AvailRatio)
+		}
+	}
+	if age, height, ok := n.LatestHeaderAge(); ok {
+		fmt.Fprintf(&b, "nektar_spv_tip_height %d\n", height)
+		fmt.Fprintf(&b, "nektar_spv_tip_age_seconds %g\n", age.Seconds())
+	} else {
+		fmt.Fprintf(&b, "nektar_spv_tip_height 0\n")
+		fmt.Fprintf(&b, "nektar_spv_tip_age_seconds 0\n")
+	}
 	if sc, ok := any(n.tracker).(interface{ SourceCounts() (uint64, uint64) }); ok {
 		laneHits, anchorHits := sc.SourceCounts()
 		fmt.Fprintf(&b, "nektar_headers_source_total{source=\"lane\"} %d\n", laneHits)
@@ -135,7 +229,7 @@ func formatOverlayMeta(name, defaultDesc string, md *overlay.MetaData) map[strin
 	meta := map[string]any{
 		"name":             name,
 		"shortDescription": defaultDesc,
-		"version":          "0.1.0",
+		"version":          buildinfo.CleanVersion(),
 	}
 	if md == nil {
 		return meta
@@ -253,6 +347,10 @@ func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		steak, err = n.Submit(r.Context(), raw, topics)
 	}
 	if err != nil {
+		if errors.Is(err, ErrHubTakedown) && n.denyList != nil {
+			n.denyList.WriteHTTP451(w, err.Error())
+			return
+		}
 		code := http.StatusBadRequest
 		switch {
 		case errors.Is(err, ErrRateLimited):
@@ -276,10 +374,32 @@ func (n *Node) handleLookup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "overlay host starting"})
 		return
 	}
+	if n.lookupLimiter != nil && !n.lookupLimiter.AllowRequest(r) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": ErrRateLimited.Error()})
+		return
+	}
 	var q lookup.LookupQuestion
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&q); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if n.denyList != nil && len(q.Query) > 0 {
+		var qm map[string]any
+		if json.Unmarshal(q.Query, &qm) == nil {
+			for _, field := range []struct{ key, kind string }{
+				{"txid", policy.DenyKindTxID},
+				{"pub", policy.DenyKindPubKey},
+				{"identityKey", policy.DenyKindPubKey},
+				{"handle", policy.DenyKindHandle},
+			} {
+				if v, _ := qm[field.key].(string); strings.TrimSpace(v) != "" {
+					if reason, blocked := n.denyList.Check(field.kind, v); blocked {
+						n.denyList.WriteHTTP451(w, reason)
+						return
+					}
+				}
+			}
+		}
 	}
 	ans, err := n.Lookup(r.Context(), &q)
 	if err != nil {
@@ -513,7 +633,47 @@ func (n *Node) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
+func (n *Node) handleOperatorInfo(w http.ResponseWriter, r *http.Request) {
+	if n.denyList != nil {
+		n.denyList.ServeOperatorInfo(w, r)
+		return
+	}
+	policy.NewDenyList("", "", "").ServeOperatorInfo(w, r)
+}
+
+func (n *Node) handleAdminTombstone(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackRemote(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/tombstone is loopback-only"})
+		return
+	}
+	var req struct {
+		Entry  string `json:"entry"`
+		Reason string `json:"reason"`
+		Blind  bool   `json:"blind"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	stored, err := n.Tombstone(r.Context(), req.Entry, req.Reason, req.Blind)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "entry": stored})
+}
+
 func (n *Node) handleWellKnownResolve(w http.ResponseWriter, r *http.Request) {
+	if n.denyList != nil {
+		for _, qk := range []string{"handle", "name", "subject"} {
+			if hv := strings.TrimSpace(r.URL.Query().Get(qk)); hv != "" {
+				if reason, blocked := n.denyList.Check(policy.DenyKindHandle, hv); blocked {
+					n.denyList.WriteHTTP451(w, reason)
+					return
+				}
+			}
+		}
+	}
 	n.mu.RLock()
 	fn := n.handleResolver
 	n.mu.RUnlock()

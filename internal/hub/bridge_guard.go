@@ -2,14 +2,14 @@ package hub
 
 import (
 	"crypto/sha256"
-	"net"
 	"net/http"
-	"strings"
 	"time"
 
 	obguard "github.com/lightwebinc/overlay-bridge/guard"
 	"github.com/lightwebinc/shard-common/objfmt"
 	"github.com/lightwebinc/teranode-bridge/registry"
+
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 const (
@@ -59,19 +59,8 @@ func (b *bridgeGuard) MarkIfUnseen(rawBEEF []byte, topic string, dir registry.Di
 	return !known
 }
 
-// isLoopbackRemote reports whether an HTTP request originated from a loopback interface.
+// isLoopbackRemote reports whether an HTTP request originated directly from a local loopback socket
+// WITHOUT passing through a reverse proxy (Caddy/Nginx/Cloudflare) or browser cross-site context.
 func isLoopbackRemote(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	host := strings.TrimSpace(r.RemoteAddr)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
-	if host == "" || strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return core.IsStrictDirectLoopback(r)
 }

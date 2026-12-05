@@ -111,6 +111,64 @@ func zeroECKey(k *ec.PrivateKey) {
 	}
 }
 
+// EncodeWIFForNetwork encodes priv with BSV Mainnet (0x80) or Testnet (0xef) WIF version prefix.
+func EncodeWIFForNetwork(priv *ec.PrivateKey, mainnet bool) string {
+	if priv == nil {
+		return ""
+	}
+	if mainnet {
+		return priv.Wif()
+	}
+	return priv.WifPrefix(0xef)
+}
+
+// ParseWIFForNetwork decodes wifStr and strictly verifies its network prefix byte against mainnet,
+// returning core.ErrCrossNetworkWIF if a Testnet WIF ('9'/'c', 0xef) is imported on Mainnet or vice versa.
+func ParseWIFForNetwork(wifStr string, mainnet bool) (*ec.PrivateKey, error) {
+	trimmed := strings.TrimSpace(wifStr)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: empty WIF", ErrInvalidArgs)
+	}
+	first := trimmed[0]
+	isMainWIF := first == '5' || first == 'K' || first == 'L'
+	isTestWIF := first == '9' || first == 'c'
+	if mainnet && isTestWIF {
+		return nil, fmt.Errorf("%w: testnet WIF cannot be imported onto mainnet", core.ErrCrossNetworkWIF)
+	}
+	if !mainnet && isMainWIF {
+		return nil, fmt.Errorf("%w: mainnet WIF cannot be imported onto testnet", core.ErrCrossNetworkWIF)
+	}
+	priv, err := ec.PrivateKeyFromWif(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("wallet: decode WIF: %w", err)
+	}
+	return priv, nil
+}
+
+// ValidateAndNormalizeIdentityJSON verifies a serialized identity.json payload against mainnet
+// and returns normalized JSON encoded with the target network's canonical WIF byte (0x80 vs 0xef).
+func ValidateAndNormalizeIdentityJSON(rawJSON []byte, mainnet bool, strictNetwork bool) ([]byte, error) {
+	var f identityFile
+	if err := json.Unmarshal(rawJSON, &f); err != nil {
+		return nil, fmt.Errorf("wallet: invalid identity.json: %w", err)
+	}
+	var priv *ec.PrivateKey
+	var err error
+	if strictNetwork {
+		priv, err = ParseWIFForNetwork(f.WIF, mainnet)
+	} else {
+		priv, err = ec.PrivateKeyFromWif(strings.TrimSpace(f.WIF))
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer zeroECKey(priv)
+	out := identityFile{
+		WIF: EncodeWIFForNetwork(priv, mainnet),
+	}
+	return json.MarshalIndent(out, "", "  ")
+}
+
 // openPureGoSQLite opens a pure-Go modernc.org/sqlite writer connection (MaxOpenConns=1 for
 // contention-free atomic SQLite writes) plus a dedicated read-only WAL reader pool (MaxOpenConns=16)
 // for lock-free concurrent Balance / ListUTXOs / ListRecentActions queries under heavy write load.

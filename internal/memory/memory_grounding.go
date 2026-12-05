@@ -207,6 +207,11 @@ func (s *Service) signAndCommitReceipt(
 		}
 		return "", "", "", fmt.Errorf("memory: load receipt signing key: %w", pErr)
 	}
+	if s.port != nil {
+		if n := core.NormalizeNetwork(s.port.Network()); n == "main" || n == "testnet" {
+			rcp.Network = n
+		}
+	}
 	rcp.IssuerPub = hex.EncodeToString(signPub.Compressed())
 	signDigest, dErr := reasoning.ReceiptSignDigest(*rcp)
 	if dErr != nil {
@@ -398,8 +403,14 @@ func (gf *groundingFetcher) verifySettledSPV(ctx context.Context, r store.Fragme
 	if r.BatchN < 0 {
 		return false
 	}
+	spvCtx := ctx
+	var cancel context.CancelFunc
+	if !gf.requireSettledSPV {
+		spvCtx, cancel = context.WithTimeout(ctx, 600*time.Millisecond)
+		defer cancel()
+	}
 	bk := recallBatchKey{shard: r.Shard, n: r.BatchN}
-	_, vr, nextMemo, pErr := gf.svc.proveWithMemo(ctx, r.Shard, r.Seq, ownerPrincipal(), gf.spvMemos[bk])
+	_, vr, nextMemo, pErr := gf.svc.proveWithMemo(spvCtx, r.Shard, r.Seq, ownerPrincipal(), gf.spvMemos[bk])
 	if nextMemo != nil {
 		gf.spvMemos[bk] = nextMemo
 	}
@@ -414,11 +425,11 @@ func (gf *groundingFetcher) verifySettledSPV(ctx context.Context, r store.Fragme
 		}
 		return true
 	}
-	if vr.Reason == "Unsettled" || vr.Reason == "InsufficientDepth" {
-		// On live networks, a freshly broadcast 0-conf anchor with cryptographically verified
-		// SPV ancestry (Leaf -> R_n -> NektarAnchor -> funded BEEF) — or when allowUnanchoredDraft
-		// is explicitly set — is eligible for default grounding (VerifyReceipt reports amber until
-		// mined); callers requiring mined finality set RequireSettledSPV: true.
+	if vr.Reason == "Unsettled" || vr.Reason == "InsufficientDepth" || vr.Reason == "TrackerUnavailable" {
+		// On live networks, a freshly broadcast 0-conf anchor or airplane-mode local anchor with
+		// cryptographically verified SPV ancestry (Leaf -> R_n -> NektarAnchor -> funded BEEF)
+		// is eligible for default grounding (VerifyReceipt reports amber until mined/online);
+		// callers requiring mined finality set RequireSettledSPV: true.
 		if !gf.requireSettledSPV && (vr.AncestryVerified || gf.allowUnanchoredDraft) {
 			return true
 		}
@@ -677,6 +688,20 @@ func (s *Service) loadAndCheckReceiptEnvelope(tokenOrHash string) (*store.Receip
 	}
 	if err := reasoning.VerifyReceiptSignature(rcp); err != nil {
 		return nil, nil, &ReceiptVerification{Verdict: "red", Reason: err.Error(), ReceiptHash: h, ReceiptToken: tok, Receipt: &rcp, TruthNote: reasoning.TruthNote}
+	}
+	if rcp.Network != "" && s.port != nil {
+		activeNet := core.NormalizeNetwork(s.port.Network())
+		rcpNet := core.NormalizeNetwork(rcp.Network)
+		if activeNet != "" && activeNet != "memory" && rcpNet != "" && rcpNet != "memory" && activeNet != rcpNet {
+			return nil, nil, &ReceiptVerification{
+				Verdict:      "red",
+				Reason:       fmt.Sprintf("%s: receipt network %q does not match verifier network %q", core.ErrCrossNetworkArtifact.Error(), rcpNet, activeNet),
+				ReceiptHash:  h,
+				ReceiptToken: tok,
+				Receipt:      &rcp,
+				TruthNote:    reasoning.TruthNote,
+			}
+		}
 	}
 	return &rec, &rcp, &ReceiptVerification{
 		ReceiptHash:  h,

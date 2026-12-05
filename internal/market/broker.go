@@ -50,8 +50,9 @@ type Broker struct {
 	bgSem      chan struct{}
 	bboxWorkCh chan bboxWorkItem
 
-	bboxPostageMu sync.Mutex
-	bboxPostage   *bstack.CarrierPostage
+	bboxPostageMu     sync.Mutex
+	bboxPostage       *bstack.CarrierPostage
+	walletBboxPostage *bstack.CarrierPostage
 
 	mu                   sync.RWMutex
 	workflows            *WorkflowClient
@@ -70,6 +71,8 @@ type Broker struct {
 	pendingConfirmations map[string]*pendingConfirmEntry // txid -> over-cap payment waiting for settleDepth
 	offerInbox           map[string]chan bstack.OfferAd
 	bboxReplies          map[string]chan PurchaseResponse
+	bboxBoxReplies       map[string]chan bstack.BboxBoxResultSpec
+	bboxBoxExpected      map[string]string
 	bboxExpected         map[string]string // offerID -> expected sellerPub
 	bboxWantByOffer      map[string]string // offerID -> wantID (for BuyerDeal/deliverKey wakeup)
 	bboxExpectedAt       map[string]int64  // offerID -> registered unix timestamp (bounded TTL eviction)
@@ -175,6 +178,8 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 		pendingConfirmations: make(map[string]*pendingConfirmEntry),
 		offerInbox:           make(map[string]chan bstack.OfferAd),
 		bboxReplies:          make(map[string]chan PurchaseResponse),
+		bboxBoxReplies:       make(map[string]chan bstack.BboxBoxResultSpec),
+		bboxBoxExpected:      make(map[string]string),
 		bboxExpected:         make(map[string]string),
 		bboxWantByOffer:      make(map[string]string),
 		bboxExpectedAt:       make(map[string]int64),
@@ -402,6 +407,24 @@ func (b *Broker) SetPublicURL(u string) {
 	b.cfg.PublicURL = strings.TrimRight(u, "/")
 	b.mu.Unlock()
 }
+
+func (b *Broker) runOutboxDeliveryRecoveryLoop(ctx context.Context) {
+	if b.engine == nil {
+		return
+	}
+	// Immediate boot drain so crashes right after BSV broadcast settle within milliseconds of restart.
+	b.engine.RetryPendingPurchaseDeliveries(ctx)
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			b.engine.RetryPendingPurchaseDeliveries(ctx)
+		}
+	}
+}
 func (b *Broker) SetAdvertisedPacks(packs []bstack.PackRef, bountyDomains []string) {
 	b.mu.Lock()
 	b.packs = append([]bstack.PackRef(nil), packs...)
@@ -457,6 +480,9 @@ func (b *Broker) Start(ctx context.Context) {
 			b.runBboxWorker(runCtx)
 		})
 	}
+	b.wg.Go(func() {
+		b.runOutboxDeliveryRecoveryLoop(runCtx)
+	})
 	b.wg.Add(4)
 	go func() {
 		defer b.wg.Done()

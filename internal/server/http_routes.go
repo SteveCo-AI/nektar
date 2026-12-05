@@ -7,11 +7,13 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/buildinfo"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/market"
 )
 
@@ -29,9 +31,11 @@ func (a *App) buildMux() http.Handler {
 	// 2. Auth session & 1-click pairing (/v1/auth/session, /pair).
 	mux.HandleFunc("POST /v1/auth/session", a.handleAuthSession)
 	mux.HandleFunc("GET /pair", a.handlePair)
+	mux.HandleFunc("POST /pair", a.handlePair)
 
-	// 3. Health, discovery, app manifest/icons, public card & A2A Agent Card.
+	// 3. Health, discovery, network switchboard, app manifest/icons, public card & A2A Agent Card.
 	a.registerDiscoveryAndToolRoutes(mux)
+	a.registerNetworkRoutes(mux)
 
 	// 4. Memory, Grounding, Ontology, CLKA Lattice, Bsecret Vault, Bweb Sites, BRC-167 CHIRP & Receipts REST API.
 	a.registerMemoryRESTRoutes(mux)
@@ -59,7 +63,29 @@ func (a *App) buildMux() http.Handler {
 	// 7. Svelte 5 Dashboard routes (overlay host runs on its own bare origin — never under /hub/).
 	a.registerDashboardUIRoutes(mux)
 
-	return a.withSecurityHeaders(a.withProtocolVersionGuard(a.withBrowserOriginGuard(mux)))
+	return a.withSecurityHeaders(a.withMaxBodyGuard(a.withProtocolVersionGuard(a.withBrowserOriginGuard(mux))))
+}
+
+func (a *App) withMaxBodyGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		// Long-lived SSE & streaming LLM proxy routes clear any server-level ReadTimeout deadline.
+		if p == "/events" || strings.HasPrefix(p, "/v1/feeds/") || strings.HasPrefix(p, "/v1/proxy/") || p == "/mcp" || strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+			if strings.HasPrefix(p, "/v1/proxy/") {
+				next.ServeHTTP(w, r)
+				return
+			}
+		}
+		if r.Body != nil && r.Body != http.NoBody {
+			maxBytes := int64(8 << 20) // 8 MiB default hard HTTP body ceiling
+			if p == "/v1/repos/inspect-capsule" || p == "/v1/repos/import-capsule" || strings.HasPrefix(p, "/chirp/v1/uploads/") {
+				maxBytes = 68 << 20 // 68 MiB for 64 MiB .nkt capsule / CHIRP uploads
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (a *App) withProtocolVersionGuard(next http.Handler) http.Handler {
@@ -85,9 +111,10 @@ func (a *App) withProtocolVersionGuard(next http.Handler) http.Handler {
 
 func (a *App) registerDiscoveryAndToolRoutes(mux *http.ServeMux) {
 	a.registerAppManifestRoutes(mux)
-	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
+	healthHandler := func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                  true,
+			"status":              "ok",
 			"version":             buildinfo.CleanVersion(),
 			"commit":              buildinfo.Commit,
 			"protocolVersion":     buildinfo.APIProtocolVersion,
@@ -95,11 +122,24 @@ func (a *App) registerDiscoveryAndToolRoutes(mux *http.ServeMux) {
 			"wireVersion":         buildinfo.MarketWireVersion,
 			"network":             a.mem.Chain().Network(),
 		})
-	})
+	}
+	mux.HandleFunc("GET /v1/health", healthHandler)
+	mux.HandleFunc("GET /healthz", healthHandler)
+	mux.HandleFunc("GET /health", healthHandler)
+	mux.HandleFunc("GET /readyz", a.handleReadyz)
+	mux.HandleFunc("GET /v1/readyz", a.handleReadyz)
 	mux.Handle("GET /v1/status", a.withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, BuildStatus(r.Context(), a.mem, a.mkt))
 	})))
 	mux.HandleFunc("GET /.well-known/nektar", a.handleWellKnownNektar)
+	mux.HandleFunc("POST /.well-known/auth", a.handleBRC104Handshake)
+	mux.HandleFunc("GET /.well-known/nektar/operator", func(w http.ResponseWriter, r *http.Request) {
+		if a.denyList != nil {
+			a.denyList.ServeOperatorInfo(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"httpStatus": http.StatusUnavailableForLegalReasons})
+	})
 	mux.HandleFunc("GET /.well-known/agent.json", a.handleAgentCard)
 	mux.Handle("POST /a2a", a.withAuth(http.HandlerFunc(a.handleA2A)))
 	mux.HandleFunc("GET /card", a.handlePublicCard)
@@ -107,6 +147,93 @@ func (a *App) registerDiscoveryAndToolRoutes(mux *http.ServeMux) {
 		writeJSON(w, http.StatusOK, map[string]any{"profile": a.toolbox.Profile(), "tools": a.toolbox.ListTools()})
 	})))
 	mux.Handle("POST /v1/tools/{name}", a.withAuth(http.HandlerFunc(a.handleToolCall)))
+}
+
+func (a *App) handleReadyz(w http.ResponseWriter, _ *http.Request) {
+	netName := "memory"
+	dataDir := strings.TrimSpace(a.cfg.DataDir)
+	if a.mem != nil && a.mem.Chain() != nil {
+		netName = a.mem.Chain().Network()
+		if dataDir == "" {
+			dataDir = a.mem.Chain().DataDir()
+		}
+	}
+	if dataDir != "" {
+		if err := core.CheckDiskCircuitBreaker(dataDir, 512<<20, 0); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"ok":      false,
+				"status":  "degraded",
+				"reason":  "disk_space_low",
+				"network": netName,
+				"detail":  err.Error(),
+			})
+			return
+		}
+	}
+	var tipHeight uint32
+	var tipAgeSec int64
+	if a.mem != nil && a.mem.Chain() != nil && a.mem.Chain().WitnessedTracker() != nil {
+		if age, h, ok := a.mem.Chain().WitnessedTracker().LatestHeaderAge(); ok {
+			tipHeight = h
+			tipAgeSec = int64(age.Seconds())
+			if (netName == "main" || netName == "testnet") && age > 2*time.Hour {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"ok":           false,
+					"status":       "degraded",
+					"reason":       "spv_headers_stale",
+					"network":      netName,
+					"tipHeight":    tipHeight,
+					"headerAgeSec": tipAgeSec,
+				})
+				return
+			}
+		}
+	}
+	var arcHealthy, arcOpen int
+	if a.mem != nil && a.mem.Chain() != nil {
+		for _, ep := range a.mem.Chain().BroadcasterHealth() {
+			if ep.BreakerState == "open" {
+				arcOpen++
+			} else if !ep.Degraded {
+				arcHealthy++
+			}
+		}
+	}
+	a.evMu.Lock()
+	sseClients := len(a.evSubs)
+	a.evMu.Unlock()
+	a.feedMu.Lock()
+	feedClients := a.feedSubCount
+	a.feedMu.Unlock()
+
+	resp := map[string]any{
+		"ok":                true,
+		"status":            "ready",
+		"version":           buildinfo.CleanVersion(),
+		"network":           netName,
+		"workflowsAttached": a.workflowClient() != nil && a.isWorkflowAlive(),
+		"tipHeight":         tipHeight,
+		"spvHeaderAgeSec":   tipAgeSec,
+		"arcHealthy":        arcHealthy,
+		"arcOpenBreakers":   arcOpen,
+		"sseClients":        sseClients + feedClients,
+		"sponsor":           a.SponsorStatusSnapshot(),
+	}
+	if a.cfg.Hub != nil {
+		lastSync, lagSec, syncErrs, peerCnt := a.cfg.Hub.GASPSyncMetrics()
+		resp["hubReady"] = a.cfg.Hub.Ready()
+		resp["gaspPeers"] = peerCnt
+		resp["gaspLastSyncUnix"] = lastSync
+		resp["gaspLagSeconds"] = int64(lagSec)
+		resp["gaspSyncErrors"] = syncErrs
+		if !a.cfg.Hub.Ready() {
+			resp["ok"] = false
+			resp["status"] = "starting"
+			writeJSON(w, http.StatusServiceUnavailable, resp)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (a *App) handleWellKnownNektar(w http.ResponseWriter, _ *http.Request) {
@@ -168,8 +295,9 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 
 func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/market/purchase", a.handleMarketPurchase)
-	mux.HandleFunc("POST /v1/market/query", a.handleMarketQuery)
-	mux.HandleFunc("POST /v1/market/subscriptions", a.handleMarketSubscribe)
+	mux.HandleFunc("POST /v1/market/receipt-countersig", a.handleMarketReceiptCountersig)
+	mux.Handle("POST /v1/market/query", a.withBRC104Optional(http.HandlerFunc(a.handleMarketQuery)))
+	mux.Handle("POST /v1/market/subscriptions", a.withBRC104Optional(http.HandlerFunc(a.handleMarketSubscribe)))
 	mux.HandleFunc("GET /v1/market/feeds/{shard}", a.handleMarketFeedSSE)
 	mux.HandleFunc("GET /v1/market/ticker", a.handleMarketTicker)
 	mux.Handle("POST /v1/market/claim-preview", a.withOperatorAuth(http.HandlerFunc(a.handleClaimPreview)))
@@ -178,6 +306,7 @@ func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.Handle("DELETE /v1/hosts", a.withOperatorAuth(http.HandlerFunc(a.handleLeaveHost)))
 	mux.Handle("POST /v1/onboard/faucet", a.withAuth(http.HandlerFunc(a.handleOnboardFaucet)))
 	mux.HandleFunc("POST /v1/faucet", a.handlePublicFaucet)
+	mux.HandleFunc("POST /v1/postage/sponsor", a.handlePostageSponsor)
 	mux.Handle("POST /v1/onboard/policy-preset", a.withOperatorAuth(http.HandlerFunc(a.handlePolicyPreset)))
 	mux.Handle("GET /v1/policies", a.withOperatorAuth(http.HandlerFunc(a.handleListPolicies)))
 	mux.Handle("DELETE /v1/policies/{id}", a.withOperatorAuth(http.HandlerFunc(a.handleRevokePolicy)))
@@ -345,12 +474,16 @@ func (a *App) handleDeleteSellListing(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "shard required"})
 		return
 	}
+	retiredOffers := 0
+	if a.broker != nil {
+		retiredOffers = a.broker.RetireSellListing(r.Context(), shard)
+	}
 	if err := a.mem.DB().DeleteSellListing(shard); err != nil { //nolint:contextcheck // store.DB.DeleteSellListing has no context parameter
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	a.BroadcastDashboardEvent("listing_deleted")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": shard})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": shard, "retiredOffers": retiredOffers})
 }
 
 func (a *App) handlePatchSellListing(w http.ResponseWriter, r *http.Request) {

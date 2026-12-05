@@ -550,8 +550,14 @@ func (s *Service) verifyRecallRecordSPV(ctx context.Context, r store.FragmentRec
 	if r.BatchN < 0 {
 		return nil, false
 	}
+	spvCtx := ctx
+	var cancel context.CancelFunc
+	if st.allowUnanchoredDraft {
+		spvCtx, cancel = context.WithTimeout(ctx, 600*time.Millisecond)
+		defer cancel()
+	}
 	bk := recallBatchKey{shard: r.Shard, n: r.BatchN}
-	_, vr, nextMemo, pErr := s.proveWithMemo(ctx, r.Shard, r.Seq, policy.Principal{Type: "Agent", ID: "owner", Level: 100}, st.spvMemos[bk])
+	_, vr, nextMemo, pErr := s.proveWithMemo(spvCtx, r.Shard, r.Seq, policy.Principal{Type: "Agent", ID: "owner", Level: 100}, st.spvMemos[bk])
 	if nextMemo != nil {
 		st.spvMemos[bk] = nextMemo
 	}
@@ -561,11 +567,12 @@ func (s *Service) verifyRecallRecordSPV(ctx context.Context, r store.FragmentRec
 	if vr.OK {
 		return vr, true
 	}
-	// When 0-conf/draft inspection is enabled, both broadcast-but-unmined batches (Reason=="Unsettled")
-	// and mined batches below the full settleDepth (Reason=="InsufficientDepth") — whose Merkle leaf->R_n,
-	// NektarAnchor script, R'/Q_n/MMR, UTXO Script VM lineage, and (when mined) block header BUMP all
-	// passed — are immediately recallable! Any ChainInconsistent/LeafPathMismatch/BadBundle/BEEFInvalid still fails closed.
-	if st.allowUnanchoredDraft && (vr.Reason == "Unsettled" || vr.Reason == "InsufficientDepth") {
+	// When 0-conf/draft inspection is enabled, broadcast-but-unmined batches (Reason=="Unsettled"),
+	// mined batches below full settleDepth (Reason=="InsufficientDepth"), AND airplane-mode local
+	// batches whose Merkle leaf->R_n, NektarAnchor script, R'/Q_n/MMR, and UTXO Script VM lineage
+	// passed while remote header witnesses are unreachable (Reason=="TrackerUnavailable" && AncestryVerified)
+	// remain immediately recallable! Any ChainInconsistent/LeafPathMismatch/BadBundle/BEEFInvalid still fails closed.
+	if st.allowUnanchoredDraft && (vr.Reason == "Unsettled" || vr.Reason == "InsufficientDepth" || (vr.Reason == "TrackerUnavailable" && vr.AncestryVerified)) {
 		return vr, true
 	}
 	return nil, false

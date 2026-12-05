@@ -17,6 +17,7 @@ import (
 	"github.com/lightwebinc/overlay-bridge/pkg/secpverify"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/buildinfo"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
@@ -28,10 +29,17 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-const (
-	Version          = "0.1.0"
-	DefaultLocalPort = "18420"
-)
+const DefaultLocalPort = "18420"
+
+// Version mirrors buildinfo.Version (and remains a `var` so legacy `-ldflags "-X main.Version=..."` also works).
+var Version = "0.1.0"
+
+func syncBuildVersion() {
+	if Version != "" && Version != "0.1.0" && buildinfo.Version == "0.1.0" {
+		buildinfo.Version = Version
+	}
+	Version = buildinfo.CleanVersion()
+}
 
 var cliCommands = map[string]func([]string) error{
 	"init":             cmdInit,
@@ -44,6 +52,7 @@ var cliCommands = map[string]func([]string) error{
 	"hub":              cmdHub,
 	"bstore-provider":  cmdBstoreProvider,
 	"payee":            cmdPayee,
+	"moderate":         cmdModerate,
 	"memories":         cmdMemories,
 	"ls":               cmdMemories,
 	"switch":           cmdSwitch,
@@ -78,6 +87,7 @@ var cliCommands = map[string]func([]string) error{
 	"status":           cmdStatus,
 	"doctor":           cmdDoctor,
 	"peers":            cmdPeers,
+	"handle":           cmdHandle,
 	"domain-docs":      cmdDomainDocs,
 	"buy":              cmdBuy,
 	"import":           cmdImport,
@@ -96,9 +106,12 @@ var cliCommands = map[string]func([]string) error{
 	"service":          cmdService,
 	"zk":               cmdZK,
 	"check-mainnet":    cmdCheckMainnet,
+	"version":          cmdVersion,
+	"upgrade":          cmdUpgrade,
 }
 
 func main() {
+	syncBuildVersion()
 	secpverify.Install()
 	if len(os.Args) < 2 {
 		printUsage()
@@ -107,7 +120,10 @@ func main() {
 	cmd := os.Args[1]
 	args := os.Args[2:]
 	if cmd == "version" || cmd == "-v" || cmd == "--version" {
-		fmt.Printf("nektar v%s (pure-Go single binary — LightBSV + Rúnar + Cedar + Mangle + SQLite + MCP)\n", Version)
+		if err := cmdVersion(args); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
 		return
 	}
 	fn, ok := cliCommands[cmd]

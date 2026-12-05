@@ -46,20 +46,65 @@ func registerMCPStaticResources(srv *mcp.Server, tb *Toolbox) {
 		return jsonResourceResult(req.Params.URI, map[string]any{"memories": repos, "repos": repos, "count": len(repos)}), nil
 	})
 
-	srv.AddResource(&mcp.Resource{
-		URI:         MCPAppProvenanceURI,
-		Name:        "Nektar Provenance Inspector (MCP App)",
-		Description: "Interactive SEP-1865 MCP App displaying strict verified-word underlines, Dim AI phrasing, visual fragment history SVG + word diff, 1-click edit/rewind, and arXiv:2506.13246 cryptographic proofs.",
-		MIMEType:    MCPAppMIMEType,
-		Meta: mcp.Meta{
-			"ui": map[string]any{"prefersBorder": false},
+	appResourceMeta := mcp.Meta{
+		"ui": map[string]any{
+			"prefersBorder": false,
+			"csp": map[string]any{
+				"connectDomains":  []string{},
+				"resourceDomains": []string{},
+			},
 		},
+	}
+
+	for _, provURI := range []string{MCPAppProvenanceURI, MCPAppProvenanceLegacyURI} {
+		srv.AddResource(&mcp.Resource{
+			URI:         provURI,
+			Name:        "Nektar Provenance Inspector (MCP App)",
+			Description: "Interactive SEP-1865 MCP App displaying strict verified-word underlines, Dim AI phrasing, Mangle proof tree, PrivateMode ZK badge, visual fragment history SVG + word diff, 1-click supersede/contradict, and arXiv:2506.13246 cryptographic proofs.",
+			MIMEType:    MCPAppMIMEType,
+			Meta:        appResourceMeta,
+		}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			return &mcp.ReadResourceResult{
+				Contents: []*mcp.ResourceContents{{
+					URI:      req.Params.URI,
+					MIMEType: MCPAppMIMEType,
+					Text:     buildMCPAppProvenanceHTML(),
+					Meta:     appResourceMeta,
+				}},
+			}, nil
+		})
+	}
+
+	srv.AddResource(&mcp.Resource{
+		URI:         MCPAppWalletSwitchboardURI,
+		Name:        "Nektar Wallet Switchboard (MCP App)",
+		Description: "Interactive SEP-1865 MCP App with 1-click Amber Testnet (:18430) <-> Emerald Mainnet (:18420) toggle, live sats & pre-split fuel UTXO pool, QR code, SpendGuard sliders, and 1-click Testnet faucet.",
+		MIMEType:    MCPAppMIMEType,
+		Meta:        appResourceMeta,
 	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{{
 				URI:      req.Params.URI,
 				MIMEType: MCPAppMIMEType,
-				Text:     buildMCPAppProvenanceHTML(),
+				Text:     buildMCPAppWalletSwitchboardHTML(),
+				Meta:     appResourceMeta,
+			}},
+		}, nil
+	})
+
+	srv.AddResource(&mcp.Resource{
+		URI:         MCPAppMarketExplorerURI,
+		Name:        "Nektar Market Explorer (MCP App)",
+		Description: "Interactive SEP-1865 MCP App for Capsule & Pay-Per-Call WASM Box discovery, atomic multi-payee basis-point split preview, and 1-click Box test execution.",
+		MIMEType:    MCPAppMIMEType,
+		Meta:        appResourceMeta,
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      req.Params.URI,
+				MIMEType: MCPAppMIMEType,
+				Text:     buildMCPAppMarketExplorerHTML(),
+				Meta:     appResourceMeta,
 			}},
 		}, nil
 	})

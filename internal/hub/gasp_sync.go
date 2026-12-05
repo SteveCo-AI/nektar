@@ -3,6 +3,7 @@ package hub
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -24,6 +27,8 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/guard"
 	bmodule "github.com/lightwebinc/bcommon/module"
+
+	"github.com/kryptokrates/nektar/internal/policy"
 )
 
 func parsePeersList(explicit []string, envCSV string) []string {
@@ -159,7 +164,85 @@ func (n *Node) SyncFromPeer(ctx context.Context, peerOrigin string) (SyncResult,
 			firstErr = err
 		}
 	}
+	if firstErr != nil {
+		n.gaspSyncErrors.Add(1)
+	} else {
+		n.lastGASPSyncUnix.Store(time.Now().Unix())
+	}
 	return res, firstErr
+}
+
+func (n *Node) loadReplayCursors(path string) {
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) == nil && len(m) > 0 {
+		n.replayWalkMu.Lock()
+		for k, v := range m {
+			n.replayCursors[k] = v
+		}
+		n.replayWalkMu.Unlock()
+	}
+}
+
+func (n *Node) saveReplayCursors() {
+	if n == nil || n.dataDir == "" {
+		return
+	}
+	n.replayWalkMu.Lock()
+	snap := make(map[string]any, len(n.replayCursors))
+	for k, v := range n.replayCursors {
+		snap[k] = v
+	}
+	n.replayWalkMu.Unlock()
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+	dir := filepath.Join(n.dataDir, "state")
+	_ = os.MkdirAll(dir, 0o700)
+	tmp := filepath.Join(dir, "gasp-cursors.json.tmp")
+	dst := filepath.Join(dir, "gasp-cursors.json")
+	if os.WriteFile(tmp, raw, 0o600) == nil {
+		_ = os.Rename(tmp, dst)
+	}
+}
+
+// GASPSyncMetrics returns live BRC-88 GASP + Replayer synchronization telemetry for Prometheus & doctor.
+func (n *Node) GASPSyncMetrics() (lastSyncUnix int64, lagSeconds float64, syncErrors uint64, peerCount int) {
+	if n == nil {
+		return 0, 0, 0, 0
+	}
+	lastSyncUnix = n.lastGASPSyncUnix.Load()
+	syncErrors = n.gaspSyncErrors.Load()
+	peerCount = len(n.gaspPeers)
+	if peerCount > 0 && lastSyncUnix > 0 {
+		lagSeconds = max(0, time.Since(time.Unix(lastSyncUnix, 0)).Seconds())
+	}
+	return lastSyncUnix, lagSeconds, syncErrors, peerCount
+}
+
+// SSESubscriberCount returns the number of active WAN/NAT topic stream SSE subscribers.
+func (n *Node) SSESubscriberCount() int {
+	if n == nil || n.sseTopics == nil {
+		return 0
+	}
+	return n.sseTopics.Count()
+}
+
+// LatestHeaderAge returns the wallclock age and height of the highest witnessed PoW block header when available.
+func (n *Node) LatestHeaderAge() (time.Duration, uint32, bool) {
+	if n == nil || n.tracker == nil {
+		return 0, 0, false
+	}
+	if ap, ok := any(n.tracker).(interface {
+		LatestHeaderAge() (time.Duration, uint32, bool)
+	}); ok {
+		return ap.LatestHeaderAge()
+	}
+	return 0, 0, false
 }
 
 func isTopicNotCarriedErr(err error) bool {
@@ -247,6 +330,11 @@ func (n *Node) pullTopicGASP(ctx context.Context, peer, topic string, res *SyncR
 }
 
 func (n *Node) shouldSkipGASPItem(ctx context.Context, topic string, txid chainhash.Hash) bool {
+	if n.denyList != nil {
+		if _, blocked := n.denyList.Check(policy.DenyKindTxID, txid.String()); blocked {
+			return true
+		}
+	}
 	if n.gaspSkipped != nil && n.gaspSkipped.Has(topic, txid) {
 		return true
 	}
@@ -263,7 +351,7 @@ func (n *Node) submitGASPItem(ctx context.Context, topic string, txid chainhash.
 	case sErr == nil:
 		res.Admitted++
 		return nil
-	case errors.Is(sErr, ErrHubRefused):
+	case errors.Is(sErr, ErrHubRefused), errors.Is(sErr, ErrHubTakedown):
 		// Permanent refusal (e.g. expired OfferAd still sitting on remote peer): tombstone so GASP
 		// advances its cursor and never re-fetches this tx in an infinite 60s loop.
 		if n.gaspSkipped != nil {
@@ -340,6 +428,9 @@ func (n *Node) assembleGASPObjectBEEF(ctx context.Context, remote *engine.Overla
 	if err != nil {
 		return nil, nil, err
 	}
+	if _, _, _, gErr := guard.ParseBEEF(raw, guard.DefaultBound); gErr != nil {
+		return nil, nil, fmt.Errorf("assembled GASP AtomicBEEF failed guard: %w", gErr)
+	}
 	return raw, tx, nil
 }
 
@@ -371,20 +462,18 @@ func (n *Node) fetchGASPTransactionGraph(
 	if err != nil || node == nil || len(node.RawTx) == 0 {
 		return nil, fmt.Errorf("request foreign GASP node %s: %w", targetOp.String(), err)
 	}
-	tx, err := transaction.NewTransactionFromBytes(node.RawTx)
+	if len(node.RawTx) > maxSubmitBodyBytes || len(node.Proof) > 1<<20 {
+		return nil, fmt.Errorf("foreign GASP node %s exceeds byte bound", targetOp.String())
+	}
+	tx, err := parseGuardedForeignGASPNode(node.RawTx, node.Proof)
 	if err != nil {
-		return nil, fmt.Errorf("parse GASP rawTx %s: %w", targetOp.String(), err)
+		return nil, fmt.Errorf("parse foreign GASP node %s: %w", targetOp.String(), err)
 	}
 	if !tx.TxID().Equal(targetOp.Txid) {
 		return nil, fmt.Errorf("peer returned mismatched txid %s for %s", tx.TxID().String(), targetOp.Txid.String())
 	}
 	memo[targetOp.Txid] = tx
-	if len(node.Proof) > 0 {
-		mp, pErr := transaction.NewMerklePathFromBinary(node.Proof)
-		if pErr != nil {
-			return nil, fmt.Errorf("parse GASP BUMP %s: %w", targetOp.String(), pErr)
-		}
-		tx.MerklePath = mp
+	if tx.MerklePath != nil {
 		return tx, nil
 	}
 	for _, in := range tx.Inputs {
@@ -397,6 +486,36 @@ func (n *Node) fetchGASPTransactionGraph(
 			return nil, fErr
 		}
 		in.SourceTransaction = parentTx
+	}
+	return tx, nil
+}
+
+// parseGuardedForeignGASPNode frames an untrusted GASP node's (rawTx, binaryBUMP) as a V1 BEEF
+// (`0100beef`) and validates it through `bcommon/guard.ParseBEEF` before go-sdk allocates structs.
+func parseGuardedForeignGASPNode(rawTx, rawProof []byte) (*transaction.Transaction, error) {
+	if len(rawProof) == 0 {
+		tx, err := transaction.NewTransactionFromBytes(rawTx)
+		if err != nil || tx == nil {
+			return nil, fmt.Errorf("guarded unmined GASP tx parse failed: %w", err)
+		}
+		if len(tx.Inputs) > 4096 || len(tx.Outputs) > 4096 {
+			return nil, errors.New("foreign GASP tx exceeds input/output count cap")
+		}
+		return tx, nil
+	}
+	buf := make([]byte, 0, 8+len(rawProof)+len(rawTx))
+	buf = binary.LittleEndian.AppendUint32(buf, transaction.BEEF_V1)
+	buf = append(buf, 0x01) // nBUMPs = 1
+	buf = append(buf, rawProof...)
+	buf = append(buf, 0x01) // nTransactions = 1
+	buf = append(buf, rawTx...)
+	buf = append(buf, 0x01, 0x00) // hasBump = true, bumpIndex = 0
+	beef, tx, txid, err := guard.ParseBEEF(buf, guard.DefaultBound)
+	if err != nil || tx == nil || txid == nil {
+		return nil, fmt.Errorf("guarded BEEF parse failed: %w", err)
+	}
+	if linked := beef.FindAtomicTransactionByHash(txid); linked != nil {
+		return linked, nil
 	}
 	return tx, nil
 }
@@ -480,6 +599,7 @@ func (n *Node) replayChainModulesFromPeer(ctx context.Context, peer string, maxQ
 			n.replayCursors[cursorKey] = ans.Cursor
 		}
 		n.replayWalkMu.Unlock()
+		n.saveReplayCursors()
 	}
 	return firstErr
 }

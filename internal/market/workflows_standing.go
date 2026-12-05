@@ -505,21 +505,24 @@ func (a *workflowActivities) StandingOrderEvalOffer(ctx context.Context, st Stan
 	if evalOnt == "" {
 		evalOnt = off.OntologyID
 	}
-	accepted := e.evalStandingOrderOfferTrust(evalOnt, off.Pub, st.RequireTrustedOrBonded, bonds) //nolint:contextcheck // external non-ctx dependency
+	hasZK := off.ZKScheme != "" && len(off.ZKProofCBOR) > 0
+	accepted := e.evalStandingOrderOfferTrust(evalOnt, off.Pub, off.PriceSats, st.RequireTrustedOrBonded, bonds, hasZK) //nolint:contextcheck // external non-ctx dependency
 	return standingOfferEvalResult{Accepted: accepted, BuyerPub: buyerPub}, nil
 }
 
-func (e *Engine) evalStandingOrderOfferTrust(evalOnt, sellerPub string, requireTrustedOrBonded bool, bonds []reputation.PeerBondInfo) bool {
-	tEval, _, err := EvaluateTrustForOntology(e.mem.DB(), e.salePubHex(), evalOnt, e.policy, bonds, nil)
+func (e *Engine) evalStandingOrderOfferTrust(evalOnt, sellerPub string, priceSats uint64, requireTrustedOrBonded bool, bonds []reputation.PeerBondInfo, hasZK bool) bool {
+	contradictions := e.loadPersistedContradictions()
+	tEval, _, err := EvaluateTrustForOntology(e.mem.DB(), e.salePubHex(), evalOnt, e.policy, bonds, contradictions)
 	if err != nil || tEval == nil {
 		return !requireTrustedOrBonded
 	}
 	pubLower := strings.ToLower(strings.TrimSpace(sellerPub))
-	if tEval.SybilOrUntrusted[pubLower] {
+	if tEval.SybilOrSlashed[pubLower] {
 		return false
 	}
-	if requireTrustedOrBonded && !tEval.TrustedSellers[pubLower] {
-		return false
+	if requireTrustedOrBonded {
+		return tEval.TrustedSellers[pubLower]
 	}
-	return true
+	_, allowed, _ := tEval.EvaluateSellerAccess(pubLower, priceSats, len(bonds) > 0 || hasZK, reputation.DefaultMaxSandboxDealSats)
+	return allowed
 }

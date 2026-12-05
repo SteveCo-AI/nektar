@@ -116,9 +116,9 @@ func (e *Engine) countDustUTXOs(ctx context.Context, belowSats uint64) int {
 		WHERE o.spendable = 1
 		  AND o.reserved_by_tx_id = 0
 		  AND o.spent_by_tx_id = 0
-		  AND o.satoshis > 0
+		  AND o.satoshis > 20
 		  AND o.satoshis < ?
-		  AND o.basket IN ('default','fuel')
+		  AND o.basket IN ('default','nektar fund','nektar funding','funding')
 		  AND (o.tx_row_id = 0 OR owner.status NOT IN (`+sqlNonSpendableParentStatuses+`))`,
 		belowSats,
 	).Scan(&cnt)

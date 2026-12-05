@@ -169,6 +169,14 @@ func (b *Broker) dispatchVerifiedOffer(ctx context.Context, body []byte, myNet s
 		Status:  "quoted",
 		At:      nowMs,
 	})
+	if b.mem != nil && b.mem.DB() != nil && so.Offer.OfferID != "" && so.Sig != "" {
+		b.mu.RLock()
+		watching := b.offerInbox[so.Offer.WantID] != nil
+		b.mu.RUnlock()
+		if watching {
+			_ = b.mem.DB().SetKV("offer_sig:"+so.Offer.OfferID, so.Sig) //nolint:contextcheck // KV has no ctx
+		}
+	}
 	b.mu.RLock()
 	ch := b.offerInbox[so.Offer.WantID]
 	b.mu.RUnlock()
@@ -201,7 +209,7 @@ func (b *Broker) dispatchVerifiedAttestation(body []byte, myNet string, nowMs, m
 		return
 	}
 	if b.mem != nil && b.mem.DB() != nil {
-		if ont, rErr := SaveVerifiedAttestation(b.mem.DB(), att, nil); rErr == nil {
+		if ont, rErr := SaveVerifiedAttestationWithChain(context.Background(), b.mem.DB(), b.mem.Chain(), myNet, att, nil); rErr == nil {
 			b.scheduleReputationRecompute(ont)
 			b.notify("reputation_attestation", map[string]any{
 				"attestHash":  att.AttestHash,

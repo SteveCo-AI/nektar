@@ -266,14 +266,13 @@ func fanoutLookupOffersDirect(ctx context.Context, acts *workflowActivities, hos
 	// on transport error or empty result (O(1) on synced plane, resilient across unbridged/catching-up replicas);
 	// keep parallel multi-host fan-out only in unicast mode.
 	if discovery.TransportMode() != "unicast" && len(hosts) > 1 {
-		for _, hostURL := range discovery.OrderHostsRendezvous(hosts, hrwKey) {
-			batch, lErr := acts.LookupOffersSingleHost(ctx, hostURL, dealID, buyerPub)
-			if lErr != nil || len(batch) == 0 {
-				continue
-			}
-			return batch
+		var disc *discovery.Service
+		if acts != nil && acts.eng != nil && acts.eng.getBroker() != nil {
+			disc = acts.eng.getBroker().Discovery()
 		}
-		return nil
+		return discovery.HedgedLookupRendezvous(ctx, disc, hosts, hrwKey, 180*time.Millisecond, func(hCtx context.Context, hostURL string) ([]bstack.OfferAd, error) {
+			return acts.LookupOffersSingleHost(hCtx, hostURL, dealID, buyerPub)
+		})
 	}
 	var (
 		mu   sync.Mutex
@@ -441,16 +440,29 @@ func (e *Engine) payAndDeliverBuyerDirect(ctx context.Context, a buyerDirectAtte
 	if dErr != nil && errMsg == "" {
 		errMsg = dErr.Error()
 	}
-	if a.st.EscrowTxID == "" {
-		failNow, rErr := a.acts.BuyerRecordDeliveryFailure(ctx, a.dealID, a.chosen.Pub, errMsg)
-		if rErr != nil {
-			log.Printf("market: record delivery failure for buyer deal %s: %v", a.dealID, rErr)
+	if a.st.EscrowTxID == "" && payRes.DeferredNoSend {
+		var stErr directPurchaseStatusError
+		if errors.As(dErr, &stErr) && stErr.statusCode >= 400 && stErr.statusCode < 500 {
+			failNow, rErr := a.acts.BuyerRecordDeliveryFailure(ctx, a.dealID, a.chosen.Pub, errMsg)
+			if rErr != nil {
+				log.Printf("market: record delivery failure for buyer deal %s: %v", a.dealID, rErr)
+			}
+			a.st.Status = "failed"
+			a.st.Error = "purchase delivery refused pre-broadcast: " + errMsg
+			a.st.UpdatedAt = failNow
+			return nil, true, nil
 		}
-		a.st.Status = "failed"
-		a.st.Error = "purchase delivery failed: " + errMsg
-		a.st.UpdatedAt = failNow
-		return nil, true, nil
 	}
+	// Payment tx was already broadcast (or outcome uncertain): NEVER mark deal "failed" or strand sats!
+	// Leave Status = "paid_awaiting_reveal" and let RetryPendingPurchaseDeliveries complete delivery.
+	a.st.Status = "paid_awaiting_reveal"
+	a.st.Error = "purchase delivery pending retry: " + errMsg
+	_, _ = a.acts.PersistDealState(ctx, store.DealRecord{
+		DealID: a.dealID,
+		Role:   "buyer",
+		Status: "paid_awaiting_reveal",
+		Error:  a.st.Error,
+	})
 	return nil, false, nil
 }
 

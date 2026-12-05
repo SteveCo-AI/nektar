@@ -253,7 +253,7 @@ func (tb *Toolbox) ExecDeals(_ context.Context) map[string]any {
 	deals, _ := tb.mem.DB().ListDeals(50)              //nolint:contextcheck // store.DB has no ctx
 	pending, _ := tb.mem.DB().ListPendingApprovals()   //nolint:contextcheck // store.DB has no ctx
 	listings, _ := tb.mem.DB().ListSellListings()      //nolint:contextcheck // store.DB has no ctx
-	reps, _ := tb.mem.DB().ListReputations()           //nolint:contextcheck // store.DB has no ctx
+	reps, _ := tb.mem.DB().ListReputation6D("", 100)   //nolint:contextcheck // store.DB has no ctx
 	var liq map[string]any
 	var matcherMetrics *market.MatcherMetrics
 	if tb.broker != nil {

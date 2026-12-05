@@ -13,14 +13,14 @@ import (
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/memrepo"
-	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/reputation"
 )
 
 // Test-only helpers relocated out of production files so the production binary
 // only compiles the live 6D ranking and broker/workflow trade paths.
 
-func RankOffersWithRepAndBonds(want bstack.WantAd, offers []bstack.OfferAd, pol *Policy, reps map[string]store.SellerReputation, verifiedBondSats map[string]uint64) []ScoredOffer {
-	return RankOffersWith6DReputation(want, offers, pol, reps, nil, verifiedBondSats)
+func RankOffersWithRepAndBonds(want bstack.WantAd, offers []bstack.OfferAd, pol *Policy, rep6D map[string]reputation.Vector6D, verifiedBondSats map[string]uint64) []ScoredOffer {
+	return RankOffersWith6DReputation(want, offers, pol, rep6D, verifiedBondSats)
 }
 
 func ExecuteAtomicKnowledgeTrade(

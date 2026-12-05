@@ -23,7 +23,11 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/guard"
 	_ "modernc.org/sqlite"
+
+	"github.com/kryptokrates/nektar/internal/core"
 )
+
+const latestWinOverlaySchemaVersion = 1
 
 type winBlobStore struct {
 	root string
@@ -49,6 +53,11 @@ func (b *winBlobStore) Put(_ context.Context, txid chainhash.Hash, data []byte) 
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return wErr
+	}
+	if sErr := tmp.Sync(); sErr != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return sErr
 	}
 	if cErr := tmp.Close(); cErr != nil {
 		_ = os.Remove(tmpName)
@@ -177,10 +186,21 @@ CREATE TABLE IF NOT EXISTS peer_interactions (
 	since REAL NOT NULL DEFAULT 0,
 	PRIMARY KEY (host, topic)
 );`
-	if _, err := db.ExecContext(ctx, schema); err != nil {
+	ver, _, err := core.GuardAndSnapshotSQLite(ctx, db, absIdx, "overlay/index.sqlite", latestWinOverlaySchemaVersion)
+	if err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	if ver < latestWinOverlaySchemaVersion {
+		if err := core.RunAtomicMigrationTx(ctx, db, "overlay/index.sqlite", latestWinOverlaySchemaVersion, func(tx *sql.Tx) error {
+			_, e := tx.ExecContext(ctx, schema)
+			return e
+		}); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
+	_ = core.HardenSecretFileACL(absIdx)
 	st := &OverlayStore{
 		db:       db,
 		blobsDir: absBlobs,
@@ -285,8 +305,55 @@ func (s *OverlayStore) CheckpointTo(ctx context.Context, destDir string, include
 	return nil
 }
 
-func (s *OverlayStore) TryGC(_ context.Context, dryRun, rowless bool) (any, bool, error) {
-	return map[string]any{"dry_run": dryRun, "with_rowless": rowless}, true, nil
+func (s *OverlayStore) TryGC(ctx context.Context, dryRun, rowless bool) (any, bool, error) {
+	if s == nil || s.db == nil || s.blobsDir == "" {
+		return map[string]any{"dry_run": dryRun, "deleted": 0}, true, nil
+	}
+	liveTxids := make(map[string]bool)
+	query := `SELECT DISTINCT txid FROM outputs WHERE spent = 0`
+	if !rowless {
+		query = `SELECT DISTINCT txid FROM outputs`
+	}
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, false, err
+	}
+	for rows.Next() {
+		var txh string
+		if rows.Scan(&txh) == nil && txh != "" {
+			liveTxids[strings.ToLower(txh)] = true
+		}
+	}
+	_ = rows.Close()
+
+	deleted := 0
+	var reclaimedBytes int64
+	_ = filepath.WalkDir(s.blobsDir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".beef") {
+			return nil
+		}
+		txh := strings.ToLower(strings.TrimSuffix(d.Name(), ".beef"))
+		if liveTxids[txh] {
+			return nil
+		}
+		if fi, sErr := d.Info(); sErr == nil {
+			reclaimedBytes += fi.Size()
+		}
+		if !dryRun {
+			if os.Remove(p) == nil {
+				deleted++
+			}
+		} else {
+			deleted++
+		}
+		return nil
+	})
+	return map[string]any{
+		"dry_run":      dryRun,
+		"with_rowless": rowless,
+		"deleted":      deleted,
+		"reclaimed":    reclaimedBytes,
+	}, true, nil
 }
 
 func (s *OverlayStore) StatsJSON(ctx context.Context, _ bool) (any, error) {
@@ -574,19 +641,32 @@ func (s *OverlayStore) DeleteOutput(ctx context.Context, outpoint *transaction.O
 }
 
 func (s *OverlayStore) MarkUTXOsAsSpent(ctx context.Context, outpoints []*transaction.Outpoint, topic string, spendTxid *chainhash.Hash) error {
+	if len(outpoints) == 0 {
+		return nil
+	}
 	spHex := ""
 	if spendTxid != nil {
 		spHex = spendTxid.String()
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, `UPDATE outputs SET spent = 1, spend_txid = ? WHERE topic = ? AND txid = ? AND vout = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
 	for _, op := range outpoints {
 		if op == nil {
 			continue
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE outputs SET spent = 1, spend_txid = ? WHERE topic = ? AND txid = ? AND vout = ?`, spHex, topic, op.Txid.String(), op.Index); err != nil {
+		if _, err := stmt.ExecContext(ctx, spHex, topic, op.Txid.String(), op.Index); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *OverlayStore) UpdateConsumedBy(ctx context.Context, outpoint *transaction.Outpoint, topic string, consumedBy []*transaction.Outpoint) error {
@@ -717,6 +797,19 @@ UPDATE outputs SET merkle_state = CASE
 END WHERE topic = ? AND block_height = ?`,
 		uint8(engine.MerkleStateUnmined), want, uint8(engine.MerkleStateValidated), uint8(engine.MerkleStateInvalidated), topic, blockHeight)
 	return err
+}
+
+// TombstoneTx deletes all indexed outputs and the raw `<txid>.beef` blob while keeping `applied_txs`
+// intact so BRC-88 GASP sync treats the transaction as already processed and never resurrects it.
+func (s *OverlayStore) TombstoneTx(ctx context.Context, txid chainhash.Hash, _ []string) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM outputs WHERE txid = ?`, txid.String())
+	if s.Blobs != nil {
+		_ = s.Blobs.Delete(ctx, txid)
+	}
+	return nil
 }
 
 func (s *OverlayStore) LoadAncillaryBeef(ctx context.Context, output *engine.Output) error {

@@ -26,11 +26,14 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 	if a.mem != nil && a.mem.EventBus() != nil {
 		busSeq = a.mem.EventBus().Seq()
 	}
+	cc, hasCaller := CallerAuthFromContext(ctx)
+	isOp := !hasCaller || cc.IsOperator || (a.cfg.APIToken == "" && a.cfg.OperatorToken == "")
 	sKey := stateCacheKey{
-		baseURL: baseURL,
-		busSeq:  busSeq,
-		dashGen: a.dashGen.Load(),
-		hasWF:   a.workflowClient() != nil,
+		baseURL:    baseURL,
+		busSeq:     busSeq,
+		dashGen:    a.dashGen.Load(),
+		hasWF:      a.workflowClient() != nil,
+		isOperator: isOp,
 	}
 	if cached, ok := a.stateCache.Get(sKey); ok {
 		return cached
@@ -95,7 +98,7 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 		},
 		"zk":          a.mem.ZKEngine().Status(),
 		"repos":       repos,
-		"feed":        a.buildDashboardFeed(), //nolint:contextcheck // store.DB has no context parameter
+		"feed":        a.buildDashboardFeedForCaller(isOp), //nolint:contextcheck // store.DB has no context parameter
 		"ai":          a.buildDashboardAIStatus(),
 		"economics":  econSec.economics,
 		"reputation": econSec.reputation,
@@ -175,6 +178,10 @@ func (a *App) buildDashboardTreasury(ctx context.Context, rcpSec dashboardReceip
 		"dailySpent":       dailySpent,
 		"dailyCapSats":     polSec.dailyCapSats,
 		"perDealCapSats":   polSec.perDealCapSats,
+		"limits": map[string]any{
+			"maxPerDay":  polSec.dailyCapSats,
+			"maxPerDeal": polSec.perDealCapSats,
+		},
 		"spendGuard":       spendGuard,
 		"vault":            activeVault,
 		"utxos":            balBreakdown.SpendableCount,
@@ -274,23 +281,31 @@ func (a *App) buildDashboardAutonomy() map[string]any {
 	return out
 }
 
-// buildDashboardFeed builds the recent memory stream for the live Home timeline with automatic SPV settlement state.
-func (a *App) buildDashboardFeed() []map[string]any {
+// buildDashboardFeed builds the recent memory stream for the live Home timeline with automatic SPV settlement state,
+// redacting higher-clearance (`Level > 0`), non-public, or private `repo-*`/`code-*` plaintext for non-operator callers.
+func (a *App) buildDashboardFeedForCaller(isOperator bool) []map[string]any {
 	unsettledList, uErr := a.mem.DB().ListUnsettledAnchors()
 	unsettledKeys := make(map[string]bool, len(unsettledList))
 	for _, ua := range unsettledList {
 		unsettledKeys[fmt.Sprintf("%s#%d", ua.Shard, ua.N)] = true
 	}
 	recentFrags, _ := a.mem.DB().ListRecentFragments(30)
-	feedRows := make([]map[string]any, 0, len(recentFrags))
+	feedRows := make(
+		[]map[string]any,
+		0,
+		len(recentFrags),
+	)
 	for _, f := range recentFrags {
 		encrypted := f.BorgGroup != "" || f.LatticeEpoch > 0
+		restricted := !isOperator && (f.Level > 0 || strings.HasPrefix(f.Shard, "repo-") || strings.HasPrefix(f.Shard, "code-"))
 		txt := ""
 		switch {
 		case f.BorgGroup != "":
 			txt = fmt.Sprintf("[encrypted · borg:%s · epoch %d]", f.BorgGroup, f.BorgEpoch)
 		case f.LatticeEpoch > 0:
 			txt = fmt.Sprintf("[encrypted · clka · L%d · epoch %d]", f.Level, f.LatticeEpoch)
+		case restricted:
+			txt = fmt.Sprintf("[redacted · operator clearance required · L%d]", f.Level)
 		default:
 			txt = shortStr(string(f.Data), 500)
 		}

@@ -17,9 +17,11 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/cbor"
+	"github.com/lightwebinc/bcommon/chaintoken"
 	"github.com/lightwebinc/bcommon/funding"
 	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/pushdrop"
@@ -407,10 +409,20 @@ type BfingerVerifiedProfile struct {
 	Record         *BfingerRecord    `json:"-"`
 }
 
-// VerifyBfingerLookupOutputs verifies the hydrated BEEF outputs returned by `ls_finger` for `identityPubHex`:
-// checks the `bf\x01` token signature & profile derivation, binds commitment `C` to the `bfr\x01` carrier,
-// verifies the carrier's record derivation & signature, and checks `prev` + `prevWitness` when `prevCarrier` is included.
+// VerifyBfingerLookupOutputs verifies the hydrated BEEF outputs returned by `ls_finger` for `identityPubHex`.
 func VerifyBfingerLookupOutputs(identityPubHex string, rawBEEFs [][]byte) (*BfingerVerifiedProfile, error) {
+	return VerifyBfingerLookupOutputsWithTracker(context.Background(), identityPubHex, rawBEEFs, nil)
+}
+
+// VerifyBfingerLookupOutputsWithTracker verifies the hydrated BEEF outputs returned by `ls_finger` for `identityPubHex`
+// AND, when tracker != nil, cryptographically verifies the state token's BUMP Merkle proof against witnessed PoW headers
+// via LightBSV `chaintoken.MinedCheck(ctx, tx, tracker)` so forged unverified MerklePaths can never fake `Mined: true`.
+func VerifyBfingerLookupOutputsWithTracker(
+	ctx context.Context,
+	identityPubHex string,
+	rawBEEFs [][]byte,
+	tracker chaintracker.ChainTracker,
+) (*BfingerVerifiedProfile, error) {
 	idPub, idBytes, err := core.ParseStrictCompressedPubKey(identityPubHex)
 	if err != nil {
 		return nil, fmt.Errorf("bfinger verify: invalid identityPubHex: %w", err)
@@ -445,10 +457,18 @@ func VerifyBfingerLookupOutputs(identityPubHex string, rawBEEFs [][]byte) (*Bfin
 					continue
 				}
 				if c, tErr := DecodeBfingerTokenScript(out.LockingScript, idPub); tErr == nil {
+					minedOK := tx.MerklePath != nil
+					if tracker != nil {
+						isMined, mErr := chaintoken.MinedCheck(ctx, tx, tracker)
+						if mErr != nil || (!isMined && tx.MerklePath != nil) {
+							return nil, fmt.Errorf("bfinger verify: state token SPV MinedCheck failed (mined=%v): %w", isMined, mErr)
+						}
+						minedOK = isMined
+					}
 					tok = &parsedToken{
 						txid:  tx.TxID().String(),
 						c:     c,
-						mined: tx.MerklePath != nil,
+						mined: minedOK,
 					}
 					break
 				}
@@ -636,9 +656,64 @@ func (p *BfingerProducer) loadPrevTokenTx(ctx context.Context) (*transaction.Tra
 	return prevTokTx, nil
 }
 
+// BfingerRecoveryKit captures the emergency witness & token state needed to rotate, retire,
+// or recover a `bfinger` handle profile (`handle-recovery.json`, mode 0600).
+type BfingerRecoveryKit struct {
+	IdentityPubHex string                `json:"identityPubHex"`
+	State          PersistedBfingerState `json:"state"`
+}
+
+// ExportRecoveryKit returns a snapshot of the current `bfinger` state chain witness and token BEEF.
+func (p *BfingerProducer) ExportRecoveryKit() (*BfingerRecoveryKit, error) {
+	if p == nil {
+		return nil, errors.New("bfinger producer: nil instance")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.seq == 0 {
+		return nil, errors.New("bfinger producer: no published profile state yet")
+	}
+	return &BfingerRecoveryKit{
+		IdentityPubHex: hex.EncodeToString(p.idKey[:]),
+		State: PersistedBfingerState{
+			Seq:              p.seq,
+			CommitmentHex:    hex.EncodeToString(p.commitment[:]),
+			WitnessHex:       hex.EncodeToString(p.witness[:]),
+			PrevTokenRawHex:  p.tokenRawHex,
+			PrevTokenBEEFHex: p.tokenBEEFHex,
+			PrevTokenVout:    p.tokenVout,
+		},
+	}, nil
+}
+
+// RotateIdentity mints and publishes a `BfingerKindRotate` (`Kind=3`) transition binding `successorPubHex`
+// via `PrevWitness` + mined `bf\x01` state token spend onto `tm_finger`.
+func (p *BfingerProducer) RotateIdentity(ctx context.Context, successorPubHex string, fields map[string]string) (*BfingerPublishResult, error) {
+	_, succBytes, err := core.ParseStrictCompressedPubKey(successorPubHex)
+	if err != nil {
+		return nil, fmt.Errorf("bfinger rotate: invalid successor pubkey: %w", err)
+	}
+	var succ33 [33]byte
+	copy(succ33[:], succBytes)
+	return p.publishTransition(ctx, BfingerKindRotate, &succ33, fields)
+}
+
+// RetireProfile mints and publishes a `BfingerKindRetire` (`Kind=4`) terminal transition onto `tm_finger`.
+func (p *BfingerProducer) RetireProfile(ctx context.Context, reason string) (*BfingerPublishResult, error) {
+	body := map[string]string{"retired": "true"}
+	if strings.TrimSpace(reason) != "" {
+		body["reason"] = strings.TrimSpace(reason)
+	}
+	return p.publishTransition(ctx, BfingerKindRetire, nil, body)
+}
+
 // PublishProfile mints and publishes a `KindCreate` (`seq=1`) or `KindUpdate` (`seq=n+1`) `bfinger`
 // profile transition (`bfr\x01` unmined carrier + `bf\x01` mined state token) to `tm_finger`.
 func (p *BfingerProducer) PublishProfile(ctx context.Context, fields map[string]string) (*BfingerPublishResult, error) {
+	return p.publishTransition(ctx, 0, nil, fields)
+}
+
+func (p *BfingerProducer) publishTransition(ctx context.Context, explicitKind uint64, successor *[33]byte, fields map[string]string) (*BfingerPublishResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -652,11 +727,19 @@ func (p *BfingerProducer) PublishProfile(ctx context.Context, fields map[string]
 	nextWC := sha256.Sum256(nextWitness[:])
 
 	nextSeq := p.seq + 1
-	kind := BfingerKindCreate
+	if (explicitKind == BfingerKindRotate || explicitKind == BfingerKindRetire) && p.seq == 0 {
+		return nil, errors.New("bfinger producer: cannot rotate or retire an uncreated profile (seq == 0)")
+	}
+	kind := explicitKind
+	if kind == 0 {
+		kind = BfingerKindCreate
+		if nextSeq >= 2 {
+			kind = BfingerKindUpdate
+		}
+	}
 	var prev [32]byte
 	var prevWitnessPtr *[32]byte
 	if nextSeq >= 2 {
-		kind = BfingerKindUpdate
 		prev = p.commitment
 		pw := p.witness
 		prevWitnessPtr = &pw
@@ -672,6 +755,7 @@ func (p *BfingerProducer) PublishProfile(ctx context.Context, fields map[string]
 		PrevWitness: prevWitnessPtr,
 		Body:        BfingerBodyFromMap(fields),
 		Refs:        []cbor.Value{},
+		Successor:   successor,
 	}
 	recCBOR, err := rec.Encode()
 	if err != nil {

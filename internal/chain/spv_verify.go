@@ -8,9 +8,27 @@ import (
 	"github.com/bsv-blockchain/go-sdk/spv"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+	"github.com/lightwebinc/bcommon/acceptance"
 	"github.com/lightwebinc/bcommon/guard"
+	"github.com/lightwebinc/bcommon/payee"
 
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
+)
+
+const (
+	// DefaultMaxUnconfirmedAncestors bounds counterparty 0-conf unmined ancestor chains.
+	DefaultMaxUnconfirmedAncestors = 15
+)
+
+var (
+	// ErrTrackerUnavailable indicates a header tracker transport/quorum outage (retryable, never 0-conf fallback).
+	ErrTrackerUnavailable = errors.New("chain: header tracker unavailable")
+	// ErrRefusedBUMP indicates a carried MerklePath failed verification against witnessed block headers.
+	ErrRefusedBUMP = errors.New("chain: REFUSED-BUMP merkle path invalid")
+	// ErrZeroConfCapExceeded indicates a 0-conf payment exceeded per-tx, aggregate, or ancestor policy caps.
+	ErrZeroConfCapExceeded = errors.New("chain: zero-conf policy cap exceeded")
+	// ErrConflictDetected indicates a competing spend was observed for a watched 0-conf input outpoint.
+	ErrConflictDetected = errors.New("chain: conflicting double-spend detected on watched input")
 )
 
 // PaymentVerifyOpts configures strict SPV verification of an incoming counterparty BEEF payment.
@@ -21,8 +39,11 @@ type PaymentVerifyOpts struct {
 	ZeroConfMaxAggregateSats uint64
 	SettleDepth              int
 	AllowZeroConf            bool
-	ConflictWatch            *ZeroConfWatch
-	// TrackOnZeroConf registers the tx in ConflictWatch when ZeroConfEligible is true.
+	Payer                    string
+	Exposure                 *acceptance.Exposure
+	Claims                   *payee.Claims
+	ClaimInputsFn            func(txid string, inputs []string) error
+	// TrackOnZeroConf charges the tx in Exposure / Claims when ZeroConfEligible is true.
 	TrackOnZeroConf bool
 }
 
@@ -131,14 +152,14 @@ func VerifyCounterpartyPaymentParsed(
 			res.NeedsConfirmation = true
 			res.EscalationReason = fmt.Sprintf("mined at depth %d/%d (awaiting settleDepth=%d)", res.Depth, opts.SettleDepth, opts.SettleDepth)
 		}
-		if res.SettledAtDepth && opts.ConflictWatch != nil {
-			opts.ConflictWatch.MarkSettled(txid)
+		if res.SettledAtDepth && opts.Exposure != nil {
+			opts.Exposure.Release(txid)
 		}
 		return res, nil
 	}
 
-	// Step 3: Evaluate bounded 0-conf policy (ancestor depth, conflict watch, per-tx & aggregate caps).
-	return evaluateZeroConfPolicy(ctx, tx, tracker, opts, res)
+	// Step 3: Evaluate bounded 0-conf policy via bcommon/acceptance.Policy + Exposure + payee.Claims.
+	return evaluateZeroConfPolicy(ctx, tx, opts, res)
 }
 
 func verifyMinedPaymentHeader(
@@ -178,13 +199,15 @@ func verifyMinedPaymentHeader(
 func evaluateZeroConfPolicy(
 	ctx context.Context,
 	tx *transaction.Transaction,
-	tracker chaintracker.ChainTracker,
 	opts PaymentVerifyOpts,
 	res *PaymentVerifyResult,
 ) (*PaymentVerifyResult, error) {
 	res.UnconfirmedAncestors = nwallet.CountUnminedAncestors(tx, opts.MaxUnconfirmedAncestors+2)
-	if opts.ConflictWatch != nil && opts.ConflictWatch.HasConflict(res.TxID) {
-		return nil, fmt.Errorf("%w: tx %s", ErrConflictDetected, res.TxID)
+	inputs := collectInputOutpoints(tx)
+	if opts.Claims != nil && len(inputs) > 0 {
+		if opts.Claims.Refusal(res.TxID, inputs) == payee.Conflict {
+			return nil, fmt.Errorf("%w: tx %s", ErrConflictDetected, res.TxID)
+		}
 	}
 	if !opts.AllowZeroConf || opts.ZeroConfMaxSats == 0 {
 		res.NeedsConfirmation = true
@@ -205,51 +228,57 @@ func evaluateZeroConfPolicy(
 	if maxAgg == 0 {
 		maxAgg = max(opts.ZeroConfMaxSats*1024, 10_000_000)
 	}
-	if opts.ConflictWatch != nil {
-		escalated, err := checkZeroConfConflictWatch(ctx, tx, tracker, opts, maxAgg, res)
-		if err != nil {
-			return nil, err
+	payer := opts.Payer
+	if payer == "" {
+		payer = "peer"
+	}
+	if opts.Exposure != nil {
+		if !opts.TrackOnZeroConf {
+			_, curExp := opts.Exposure.Unmined("", acceptance.DefaultWindow)
+			if curExp+opts.ExpectedAmountSats > maxAgg {
+				res.NeedsConfirmation = true
+				res.EscalationReason = fmt.Sprintf("aggregate unconfirmed exposure %d + %d exceeds cap %d sats", curExp, opts.ExpectedAmountSats, maxAgg)
+				return res, nil
+			}
+		} else {
+			pol := acceptance.Policy{
+				ThresholdSats: opts.ZeroConfMaxSats,
+				Window:        acceptance.DefaultWindow,
+				PayerLimit:    maxAgg,
+				TotalLimit:    maxAgg,
+			}
+			verdict := pol.Decide(ctx, opts.Exposure, acceptance.Request{
+				Payer: payer,
+				Txid:  res.TxID,
+				Sats:  opts.ExpectedAmountSats,
+			})
+			if verdict.Decision != acceptance.Fast && verdict.Reason != acceptance.ReasonAlreadyCharged {
+				res.NeedsConfirmation = true
+				res.EscalationReason = verdict.String()
+				return res, nil
+			}
 		}
-		if escalated {
-			return res, nil
+	}
+	if opts.TrackOnZeroConf {
+		if opts.ClaimInputsFn != nil {
+			if err := opts.ClaimInputsFn(res.TxID, inputs); err != nil {
+				if opts.Exposure != nil {
+					opts.Exposure.Release(res.TxID)
+				}
+				return nil, err
+			}
+		} else if opts.Claims != nil && len(inputs) > 0 {
+			if opts.Claims.Refusal(res.TxID, inputs) == payee.Conflict {
+				if opts.Exposure != nil {
+					opts.Exposure.Release(res.TxID)
+				}
+				return nil, fmt.Errorf("%w: tx %s", ErrConflictDetected, res.TxID)
+			}
+			opts.Claims.Take(res.TxID, inputs)
 		}
 	}
 	res.ZeroConfEligible = true
 	return res, nil
-}
-
-func checkZeroConfConflictWatch(
-	ctx context.Context,
-	tx *transaction.Transaction,
-	tracker chaintracker.ChainTracker,
-	opts PaymentVerifyOpts,
-	maxAgg uint64,
-	res *PaymentVerifyResult,
-) (bool, error) {
-	if opts.SettleDepth > 1 && tracker != nil {
-		if tip, tErr := tracker.CurrentHeight(ctx); tErr == nil && tip > 0 {
-			opts.ConflictWatch.SweepSettled(tip, opts.SettleDepth)
-		}
-	}
-	if opts.TrackOnZeroConf {
-		inputs := collectInputOutpoints(tx)
-		if cErr := opts.ConflictWatch.CheckAndTrack(res.TxID, opts.ExpectedAmountSats, inputs, maxAgg); cErr != nil {
-			if errors.Is(cErr, ErrConflictDetected) {
-				return false, cErr
-			}
-			res.NeedsConfirmation = true
-			res.EscalationReason = cErr.Error()
-			return true, nil
-		}
-		return false, nil
-	}
-	curExp, _ := opts.ConflictWatch.Exposure()
-	if curExp+opts.ExpectedAmountSats > maxAgg {
-		res.NeedsConfirmation = true
-		res.EscalationReason = fmt.Sprintf("aggregate unconfirmed exposure %d + %d exceeds cap %d sats", curExp, opts.ExpectedAmountSats, maxAgg)
-		return true, nil
-	}
-	return false, nil
 }
 
 // VerifyTransactionSPV runs full go-sdk/spv.Verify on a parsed transaction (used for Hub admission,

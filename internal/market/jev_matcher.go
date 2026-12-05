@@ -10,6 +10,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/jev"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/reputation"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -91,7 +92,7 @@ type BuyerMatchDecision struct {
 type Matcher interface {
 	DefaultMode() string
 	MatchWantForSeller(ctx context.Context, want bstack.WantAd, candidates []SellerCandidate, pol *Policy) SellerMatchDecision
-	MatchOffersForBuyer(ctx context.Context, want bstack.WantAd, baseRanked []ScoredOffer, reps map[string]store.SellerReputation, pol *Policy) BuyerMatchDecision
+	MatchOffersForBuyer(ctx context.Context, want bstack.WantAd, baseRanked []ScoredOffer, rep6D map[string]reputation.Vector6D, pol *Policy) BuyerMatchDecision
 	MetricsSnapshot() MatcherMetrics
 }
 

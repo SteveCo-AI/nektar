@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
@@ -62,19 +63,41 @@ func WaitPaymentMined(ctx context.Context, chainAPI nodeapi.Chain, tx *transacti
 	return heldpay.Mined(ctx, chainAPI, tx, wait, poll)
 }
 
+// BRC105PaymentMeta summarizes any BRC-29 payment created locally during `FetchWithBRC104And105Detailed`.
+type BRC105PaymentMeta struct {
+	TxID           string
+	PaidSats       uint64
+	ServerIdentity string
+}
+
 // gatedPaymentWallet wraps a BRC-100 wallet.Interface so go-sdk's AuthFetch enforces Nektar's
 // operator HubFeeApprover fail-closed BEFORE CreateAction builds or signs any BRC-105 payment.
 type gatedPaymentWallet struct {
 	sdkwallet.Interface
+	port     *chain.Port
 	action   string
 	approver HubFeeApprover
 	recorder HubFeeRecorder
+
+	mu             sync.Mutex
+	lastTxID       string
+	lastSats       uint64
+	serverIdentity string
 }
 
 func (g *gatedPaymentWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {
 	var totalOut uint64
+	var payeeHex string
 	for _, o := range args.Outputs {
 		totalOut += o.Satoshis
+		if o.CustomInstructions != "" && payeeHex == "" {
+			var ci struct {
+				Payee string `json:"payee"`
+			}
+			if json.Unmarshal([]byte(o.CustomInstructions), &ci) == nil && ci.Payee != "" {
+				payeeHex = strings.ToLower(strings.TrimSpace(ci.Payee))
+			}
+		}
 	}
 	if g.approver == nil {
 		return nil, errors.New("discovery: operator hub fee approver policy is required before paying BRC-105 termsroute")
@@ -82,20 +105,39 @@ func (g *gatedPaymentWallet) CreateAction(ctx context.Context, args sdkwallet.Cr
 	if err := g.approver(g.action, totalOut); err != nil {
 		return nil, err
 	}
+	if g.port != nil {
+		g.port.LockPaymentBuild()
+		defer g.port.UnlockPaymentBuild()
+	}
 	res, err := g.Interface.CreateAction(ctx, args, originator)
 	if err != nil {
 		return nil, err
 	}
+	g.mu.Lock()
+	g.lastTxID = res.Txid.String()
+	g.lastSats = totalOut
+	if payeeHex != "" {
+		g.serverIdentity = payeeHex
+	}
+	g.mu.Unlock()
 	if g.recorder != nil && totalOut > 0 {
 		g.recorder(totalOut)
 	}
 	return res, nil
 }
 
+func (g *gatedPaymentWallet) meta() BRC105PaymentMeta {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return BRC105PaymentMeta{
+		TxID:           g.lastTxID,
+		PaidSats:       g.lastSats,
+		ServerIdentity: g.serverIdentity,
+	}
+}
+
 // FetchWithBRC104And105 executes an authenticated BRC-104 + BRC-105 HTTP request against a LightBSV
-// `bcommon/termsroute.Front` endpoint using go-sdk's official `authhttp.AuthFetch` and `bcommon/heldpay.Tap`.
-// If the server holds an unmined payment (`202 ERR_PAYMENT_HELD`), it waits for confirmation (when a chain
-// source is available) and resends the exact held `x-bsv-payment` header without paying a second time.
+// endpoint using go-sdk's official `authhttp.AuthFetch` and `bcommon/heldpay.Tap`.
 func FetchWithBRC104And105(
 	ctx context.Context,
 	port *chain.Port,
@@ -108,16 +150,36 @@ func FetchWithBRC104And105(
 	headers map[string]string,
 	body []byte,
 ) (*http.Response, error) {
+	resp, _, err := FetchWithBRC104And105Detailed(ctx, port, baseHTTP, approver, recorder, action, method, targetURL, headers, body)
+	return resp, err
+}
+
+// FetchWithBRC104And105Detailed is like FetchWithBRC104And105 and also returns the locally created
+// BRC-29 payment metadata (`TxID`, `PaidSats`, `ServerIdentity`).
+func FetchWithBRC104And105Detailed(
+	ctx context.Context,
+	port *chain.Port,
+	baseHTTP *http.Client,
+	approver HubFeeApprover,
+	recorder HubFeeRecorder,
+	action string,
+	method string,
+	targetURL string,
+	headers map[string]string,
+	body []byte,
+) (*http.Response, BRC105PaymentMeta, error) {
 	if port == nil || port.WalletInterface() == nil {
-		return nil, errors.New("discovery: BRC-100 wallet required for BRC-104/105 request")
+		return nil, BRC105PaymentMeta{}, errors.New("discovery: BRC-100 wallet required for BRC-104/105 request")
 	}
 	hpClient, tap := NewHeldPayClient(baseHTTP)
-	af := authhttp.New(&gatedPaymentWallet{
+	gw := &gatedPaymentWallet{
 		Interface: port.WalletInterface(),
+		port:      port,
 		action:    action,
 		approver:  approver,
 		recorder:  recorder,
-	}, authhttp.WithHttpClient(hpClient), authhttp.WithoutLogging())
+	}
+	af := authhttp.New(gw, authhttp.WithHttpClient(hpClient), authhttp.WithoutLogging())
 
 	hdrCopy := make(map[string]string, len(headers))
 	for k, v := range headers {
@@ -129,32 +191,33 @@ func FetchWithBRC104And105(
 		Body:    body,
 	})
 	if err != nil {
-		return nil, err
+		return nil, gw.meta(), err
 	}
 	why, held := tap.Held()
 	if !held {
-		return resp, nil
+		return resp, gw.meta(), nil
 	}
 	heldPayHdr := tap.Payment()
 	if heldPayHdr == "" {
-		return resp, nil
+		return resp, gw.meta(), nil
 	}
 	// Attempt zero-double-pay resend if the payment mines within ctx deadline.
 	tx, ok := parseHeldPaymentTx(heldPayHdr)
 	if !ok {
-		return resp, fmt.Errorf("termsroute payment held for confirmation: %s", why)
+		return resp, gw.meta(), fmt.Errorf("termsroute payment held for confirmation: %s", why)
 	}
 	_ = resp.Body.Close()
 	if err := waitPortTxMined(ctx, port, tx); err != nil {
-		return nil, fmt.Errorf("termsroute payment %s held (%s) and not yet mined: %w", tx.TxID().String(), why, err)
+		return nil, gw.meta(), fmt.Errorf("termsroute payment %s held (%s) and not yet mined: %w", tx.TxID().String(), why, err)
 	}
 	tap.Reset()
 	hdrCopy["x-bsv-payment"] = heldPayHdr
-	return af.Fetch(ctx, targetURL, &authhttp.SimplifiedFetchRequestOptions{
+	resp2, err2 := af.Fetch(ctx, targetURL, &authhttp.SimplifiedFetchRequestOptions{
 		Method:  method,
 		Headers: hdrCopy,
 		Body:    body,
 	})
+	return resp2, gw.meta(), err2
 }
 
 func parseHeldPaymentTx(rawHdr string) (*transaction.Transaction, bool) {

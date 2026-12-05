@@ -13,13 +13,13 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 
 	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/sandbox"
@@ -103,24 +103,20 @@ func (b *Broker) CallTEESkill(ctx context.Context, req CallTEESkillRequest) (*Ca
 		}
 	}
 
-	baseURL, err := b.resolveSkillSellerBaseURL(req)
-	if err != nil {
-		if !teeOK {
-			return nil, tee.ErrTEENotAvailable
-		}
-		return nil, err
-	}
 	hc := b.httpClient
 	if hc == nil {
 		hc = core.SafeHTTPClientForNetwork(b.mem.Chain().Network(), 10*time.Second)
 	}
-	catMan, catCommit, err := fetchVerifiedCatalogEntry(ctx, hc, baseURL, req.Skill, req.Version, req.CommitHash)
+	target, err := b.resolveBoxTarget(ctx, hc, req)
 	if err != nil {
 		return nil, err
 	}
+	catMan := target.man
+	catCommit := target.commitHash
+	baseURL := target.publicURL
 
-	// Prefer Mode 3 (Buyer-TEE) when both Buyer hardware and Seller manifest support it.
-	if teeOK && catMan.AllowsTEEUnseal() {
+	// Prefer Mode 3 (Buyer-TEE) when Buyer hardware, Seller manifest, and Seller unseal endpoint support it.
+	if teeOK && catMan.AllowsTEEUnseal() && baseURL != "" {
 		vault, err := b.mem.EnclaveVault()
 		if err != nil {
 			return nil, err
@@ -139,9 +135,16 @@ func (b *Broker) CallTEESkill(ctx context.Context, req CallTEESkillRequest) (*Ca
 		return b.executeMode3TEESkill(ctx, prov, man, commitHash, wasmBytes, req)
 	}
 
-	// Mode 2 (Seller-Hosted HTTP 402): zero TEE hardware required, .wasm stays 100% blackbox on Seller.
+	// Mode 2 (Seller-Hosted): zero TEE hardware required, .wasm stays 100% blackbox on Seller.
+	// Uses HTTP 402 when Seller has a reachable publicURL, or native `tm_bbox_<office>` (`boxrec.PlainPayment`) behind NAT!
 	if catMan.AllowsHostedInvoke() {
-		return b.callHostedSkillHTTP402(ctx, hc, baseURL, catMan, catCommit, req)
+		if baseURL != "" {
+			res, httpErr := b.callHostedSkillHTTP402(ctx, hc, baseURL, catMan, catCommit, req)
+			if httpErr == nil || target.bboxOffice == "" || req.SellerURL != "" {
+				return res, httpErr
+			}
+		}
+		return b.callHostedSkillViaBbox(ctx, target, req)
 	}
 
 	// Strict tee-only skill on a node without AMD SEV-SNP hardware -> fail closed!
@@ -218,6 +221,30 @@ func (b *Broker) authorizeSkillPayment(man sandbox.SkillManifest, req CallTEESki
 		}
 	}
 	return nil
+}
+
+func (b *Broker) reserveSkillPaymentAtomic(man sandbox.SkillManifest, req CallTEESkillRequest) (string, error) {
+	if err := b.authorizeSkillPayment(man, req); err != nil {
+		return "", err
+	}
+	if b.mem == nil || b.mem.DB() == nil || b.engine == nil || b.engine.Policy() == nil {
+		return "", nil
+	}
+	kill, maxDeal, maxDay, _, _, _, _ := b.engine.Policy().Snapshot()
+	if kill {
+		return "", errors.New("market: operator kill switch is engaged")
+	}
+	opID := "box-call:" + man.Name + ":" + randNonceHex()
+	if _, err := b.mem.DB().ReserveSpendAtomic(opID, 1, man.CallPriceSats, maxDeal, maxDay); err != nil {
+		return "", fmt.Errorf("market: box call spend reservation denied: %w", err)
+	}
+	return opID, nil
+}
+
+func (b *Broker) releaseSkillPaymentReservation(opID string) {
+	if opID != "" && b.mem != nil && b.mem.DB() != nil {
+		_ = b.mem.DB().ReleaseSpendReservation(opID, 1)
+	}
 }
 
 type cachedEnclaveSkill struct {
@@ -424,16 +451,6 @@ type hostedSkillInvokeResp struct {
 	ElapsedMs     int64                     `json:"elapsedMs"`
 }
 
-type hostedBRC105Header struct {
-	TxID              string `json:"txid"`
-	AmountSats        uint64 `json:"amountSats"`
-	BEEFHex           string `json:"beefHex"`
-	OutputIndex       uint32 `json:"outputIndex"`
-	DerivationPrefix  string `json:"derivationPrefix"`
-	DerivationSuffix  string `json:"derivationSuffix"`
-	SenderIdentityKey string `json:"senderIdentityKey"`
-}
-
 func buildHostedInvokeInputJSON(raw []byte) json.RawMessage {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) > 0 && json.Valid(trimmed) && trimmed[0] == '{' {
@@ -443,7 +460,8 @@ func buildHostedInvokeInputJSON(raw []byte) json.RawMessage {
 	return json.RawMessage(quoted)
 }
 
-// callHostedSkillHTTP402 implements Mode 2 (Seller-Hosted HTTP 402):
+// callHostedSkillHTTP402 implements Mode 2 (Seller-Hosted HTTP 402) over standard LightBSV
+// BRC-104 + BRC-105 (`authhttp.AuthFetch` + `bcommon/heldpay.Tap`):
 // works on any normal laptop with zero TEE hardware while keeping the Seller's .wasm 100% blackbox.
 func (b *Broker) callHostedSkillHTTP402(
 	ctx context.Context,
@@ -453,11 +471,12 @@ func (b *Broker) callHostedSkillHTTP402(
 	commitHash string,
 	req CallTEESkillRequest,
 ) (*CallTEESkillResult, error) {
-	// 1. Pre-pay input validation locally (0 sats spent on invalid input).
+	// 1. Pre-pay input validation + atomic spendpolicy reservation locally (0 sats spent on invalid input).
 	if err := sandbox.ValidateSkillInput(man, req.Input); err != nil {
 		return nil, err
 	}
-	if err := b.authorizeSkillPayment(man, req); err != nil {
+	resOpID, err := b.reserveSkillPaymentAtomic(man, req)
+	if err != nil {
 		return nil, err
 	}
 
@@ -469,62 +488,90 @@ func (b *Broker) callHostedSkillHTTP402(
 		Input:      buildHostedInvokeInputJSON(req.Input),
 	})
 	if err != nil {
+		b.releaseSkillPaymentReservation(resOpID)
 		return nil, err
 	}
 
-	// 2. Probe POST /v1/boxes/invoke -> expect HTTP 402 with BRC-105 challenge headers.
+	wantSeller := strings.ToLower(strings.TrimSpace(man.SellerPubHex))
+	if wantSeller == "" {
+		wantSeller = strings.ToLower(strings.TrimSpace(man.AuthorPubHex))
+	}
+
 	invokeURL := baseURL + "/v1/boxes/invoke"
-	sellerPub, priceSats, err := probeHostedSkill402(ctx, hc, invokeURL, reqBody, man)
-	if err != nil {
-		return nil, err
+	if len(man.RoyaltySplits) > 0 {
+		return b.callHostedSkillMultiPayee402(ctx, hc, invokeURL, man, commitHash, req, reqBody, resOpID)
 	}
-
-	// 3. Build & sign BRC-29 payment locally with NoSend=true (Paper 011 §10 / BRC-105 payee-broadcasts-once:
-	// avoids double-broadcast latency and lets Buyer cleanly abort UTXO reservations if Seller fails).
-	payHdrJSON, sendRes, err := b.buildHostedSkillBRC29Header(ctx, man, sellerPub, priceSats)
-	if err != nil {
-		return nil, err
-	}
-
-	// 4. Retry POST /v1/boxes/invoke with X-BSV-Payment header.
-	parsed, statusCode, err := postHostedSkillWithPayment(ctx, hc, invokeURL, reqBody, payHdrJSON)
-	if err != nil {
-		// Only release inputs on definite pre-broadcast 4xx refusals; on 5xx/transport uncertainty,
-		// mark submission_unknown so Monitor.UnFail reconciles without risking a double-spend.
-		if statusCode >= 400 && statusCode < 500 {
-			if aErr := b.mem.Chain().AbortNoSend(ctx, sendRes.TxID); aErr != nil {
-				log.Printf("market: abort nosend hosted box payment tx=%s: %v", sendRes.TxID, aErr)
-			}
-		} else if eng := b.mem.Chain().Engine(); eng != nil {
-			if uErr := eng.MarkSubmissionUnknown(ctx, sendRes.TxID); uErr != nil {
-				log.Printf("market: mark uncertain hosted box payment tx=%s: %v", sendRes.TxID, uErr)
-			}
+	approver := func(_ string, sats uint64) error {
+		if sats == 0 || sats > man.CallPriceSats {
+			return fmt.Errorf("market: seller 402 demanded %d sats > signed manifest price %d sats", sats, man.CallPriceSats)
 		}
-		return nil, err
-	}
-	if mErr := b.mem.Chain().MarkNoSendSubmitted(ctx, sendRes.TxID); mErr != nil {
-		log.Printf("market: mark nosend hosted box payment submitted tx=%s: %v", sendRes.TxID, mErr)
+		if req.MaxSats > 0 && sats > req.MaxSats {
+			return fmt.Errorf("market: skill price %d sats exceeds maxSats cap %d sats", sats, req.MaxSats)
+		}
+		return nil
 	}
 
-	// 5. Offline-verify the Seller's signed nektarx1.* Receipt v2 against our input, output, WASM hash & payment tx!
-	verRec, err := verifyHostedInvokeReceipt(man, commitHash, req.Input, sendRes.TxID, priceSats, parsed)
+	paidResp, payMeta, err := discovery.FetchWithBRC104And105Detailed(
+		ctx,
+		b.mem.Chain(),
+		hc,
+		approver,
+		nil,
+		"box:"+man.Name,
+		http.MethodPost,
+		invokeURL,
+		map[string]string{"Content-Type": "application/json"},
+		reqBody,
+	)
+	if err != nil {
+		if payMeta.PaidSats == 0 && payMeta.TxID == "" {
+			b.releaseSkillPaymentReservation(resOpID)
+		}
+		return nil, fmt.Errorf("market: BRC-104/105 POST /v1/boxes/invoke: %w", err)
+	}
+	defer paidResp.Body.Close()
+	if payMeta.PaidSats == 0 && payMeta.TxID == "" && paidResp.StatusCode >= 400 {
+		b.releaseSkillPaymentReservation(resOpID)
+	}
+
+	if wantSeller != "" && payMeta.ServerIdentity != "" && !strings.EqualFold(payMeta.ServerIdentity, wantSeller) {
+		return nil, fmt.Errorf("market: 402 payee identity %s != signed manifest sellerPub %s", payMeta.ServerIdentity, wantSeller)
+	}
+
+	rawResp, _ := io.ReadAll(io.LimitReader(paidResp.Body, 2<<20))
+	if paidResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("market: paid /v1/boxes/invoke HTTP %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp)))
+	}
+	var parsed hostedSkillInvokeResp
+	if err := json.Unmarshal(rawResp, &parsed); err != nil || !parsed.OK {
+		return nil, fmt.Errorf("market: decode /v1/boxes/invoke response: %w", err)
+	}
+
+	wantTxID := strings.ToLower(strings.TrimSpace(payMeta.TxID))
+	if wantTxID == "" {
+		wantTxID = strings.ToLower(strings.TrimSpace(parsed.PaymentTxID))
+	}
+	paidSats := payMeta.PaidSats
+	if paidSats == 0 {
+		paidSats = parsed.PaidSats
+	}
+
+	// Offline-verify the Seller's signed nektarx1.* Receipt v2 against our input, output, WASM hash, network & payment tx!
+	verRec, err := verifyHostedInvokeReceipt(man, commitHash, req.Input, wantTxID, paidSats, b.mem.Chain().Network(), &parsed)
 	if err != nil {
 		return nil, err
 	}
 
-	if b.engine != nil && b.engine.Policy() != nil {
-		b.engine.Policy().RecordSpend(priceSats)
-	}
-	if b.mem.DB() != nil {
-		if eErr := b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
-			Kind:      "skill_buy",
-			SatsDelta: -int64(priceSats),
-			Shard:     "skills",
-			DealID:    "skill:" + sendRes.TxID,
-			CreatedAt: time.Now().Unix(),
-		}); eErr != nil {
-			log.Printf("market: record hosted box buy economics tx=%s: %v", sendRes.TxID, eErr)
-		}
+	b.recordBoxBuyerEconomics(paidSats, wantTxID)
+	if b.engine != nil && parsed.ReceiptToken != "" {
+		_, _ = b.engine.EmitPostBoxAttestation(ctx, parsed.ReceiptToken, reputation.BoxEvalInput{
+			SellerPub:          wantSeller,
+			ReceiptVerified:    true,
+			SchemaValid:        true,
+			DeterministicMatch: true,
+			TEEAttested:        verRec != nil && verRec.TEEScheme != "",
+			ElapsedMs:          parsed.ElapsedMs,
+		}, nil)
 	}
 
 	outBytes := []byte(parsed.Output)
@@ -537,138 +584,148 @@ func (b *Broker) callHostedSkillHTTP402(
 		ExecutionMode: sandbox.ExecutionModeHosted,
 		Output:        parsed.Output,
 		OutputBase64:  base64.StdEncoding.EncodeToString(outBytes),
-		PaidSats:      priceSats,
-		PaymentTxID:   sendRes.TxID,
-		SellerPub:     sellerPub,
+		PaidSats:      paidSats,
+		PaymentTxID:   wantTxID,
+		SellerPub:     wantSeller,
 		ElapsedMs:     parsed.ElapsedMs,
 		Receipt:       verRec,
 		ReceiptToken:  parsed.ReceiptToken,
 	}, nil
 }
 
-func probeHostedSkill402(
+func (b *Broker) callHostedSkillMultiPayee402(
 	ctx context.Context,
 	hc *http.Client,
 	invokeURL string,
+	man sandbox.SkillManifest,
+	commitHash string,
+	req CallTEESkillRequest,
 	reqBody []byte,
-	man sandbox.SkillManifest,
-) (sellerPub string, priceSats uint64, err error) {
-	probeReq, err := http.NewRequestWithContext(ctx, http.MethodPost, invokeURL, bytes.NewReader(reqBody))
+	resOpID string,
+) (*CallTEESkillResult, error) {
+	if req.MaxSats > 0 && man.CallPriceSats > req.MaxSats {
+		b.releaseSkillPaymentReservation(resOpID)
+		return nil, fmt.Errorf("market: skill price %d sats exceeds maxSats cap %d sats", man.CallPriceSats, req.MaxSats)
+	}
+	initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, invokeURL, bytes.NewReader(reqBody))
 	if err != nil {
-		return "", 0, err
+		b.releaseSkillPaymentReservation(resOpID)
+		return nil, err
 	}
-	probeReq.Header.Set("Content-Type", "application/json")
-	probeResp, err := hc.Do(probeReq)
+	initReq.Header.Set("Content-Type", "application/json")
+	initResp, err := hc.Do(initReq)
 	if err != nil {
-		return "", 0, fmt.Errorf("market: probe POST /v1/skills/invoke: %w", err)
+		b.releaseSkillPaymentReservation(resOpID)
+		return nil, fmt.Errorf("market: multi-payee 402 probe POST /v1/boxes/invoke: %w", err)
 	}
-	defer probeResp.Body.Close()
-	probeRaw, _ := io.ReadAll(io.LimitReader(probeResp.Body, 256<<10))
-	if probeResp.StatusCode != http.StatusPaymentRequired {
-		return "", 0, fmt.Errorf("market: expected HTTP 402 from /v1/skills/invoke, got %d: %s",
-			probeResp.StatusCode, strings.TrimSpace(string(probeRaw)))
+	probeBody, _ := io.ReadAll(io.LimitReader(initResp.Body, 64<<10))
+	initResp.Body.Close()
+	if initResp.StatusCode != http.StatusPaymentRequired {
+		b.releaseSkillPaymentReservation(resOpID)
+		return nil, fmt.Errorf("market: expected HTTP 402 challenge for multi-payee box, got %d: %s", initResp.StatusCode, strings.TrimSpace(string(probeBody)))
 	}
-	reqSatsStr := strings.TrimSpace(probeResp.Header.Get("X-BSV-Payment-Satoshis-Required"))
-	reqSats, pErr := strconv.ParseUint(reqSatsStr, 10, 64)
-	if pErr != nil || reqSats == 0 {
-		return "", 0, fmt.Errorf("market: invalid 402 X-BSV-Payment-Satoshis-Required %q", reqSatsStr)
+	prefixB64 := strings.TrimSpace(initResp.Header.Get("X-BSV-Payment-Derivation-Prefix"))
+	if prefixB64 == "" {
+		var ch struct {
+			DerivationPrefix string `json:"derivationPrefix"`
+		}
+		_ = json.Unmarshal(probeBody, &ch)
+		prefixB64 = strings.TrimSpace(ch.DerivationPrefix)
 	}
-	if reqSats > man.CallPriceSats {
-		return "", 0, fmt.Errorf("market: seller 402 demanded %d sats > signed manifest price %d sats", reqSats, man.CallPriceSats)
+	if prefixB64 == "" {
+		var rnd [16]byte
+		_, _ = rand.Read(rnd[:])
+		prefixB64 = base64.StdEncoding.EncodeToString(rnd[:])
 	}
-	wantSeller := strings.ToLower(strings.TrimSpace(man.SellerPubHex))
-	if wantSeller == "" {
-		wantSeller = strings.ToLower(strings.TrimSpace(man.AuthorPubHex))
-	}
-	hdrSeller := strings.ToLower(strings.TrimSpace(probeResp.Header.Get("X-BSV-Payment-Identity")))
-	if hdrSeller != "" && wantSeller != "" && hdrSeller != wantSeller {
-		return "", 0, fmt.Errorf("market: 402 payee identity %s != signed manifest sellerPub %s", hdrSeller, wantSeller)
-	}
-	return wantSeller, reqSats, nil
-}
+	var sufRnd [16]byte
+	_, _ = rand.Read(sufRnd[:])
+	baseSuffixB64 := base64.StdEncoding.EncodeToString(sufRnd[:])
 
-func (b *Broker) buildHostedSkillBRC29Header(
-	ctx context.Context,
-	man sandbox.SkillManifest,
-	sellerPub string,
-	priceSats uint64,
-) (string, *nwallet.SendResult, error) {
-	port := b.mem.Chain()
-	var prefRaw, suffRaw [12]byte
-	if _, err := rand.Read(prefRaw[:]); err != nil {
-		return "", nil, err
+	primaryPub := strings.TrimSpace(man.SellerPubHex)
+	if primaryPub == "" {
+		primaryPub = strings.TrimSpace(man.AuthorPubHex)
 	}
-	if _, err := rand.Read(suffRaw[:]); err != nil {
-		return "", nil, err
-	}
-	prefixB64 := base64.StdEncoding.EncodeToString(prefRaw[:])
-	suffixB64 := base64.StdEncoding.EncodeToString(suffRaw[:])
-
-	b.skillPayMu.Lock()
-	sendRes, err := port.Send(ctx, nwallet.SendArgs{
-		ToIdentityKey:    sellerPub,
-		DerivationPrefix: prefixB64,
-		DerivationSuffix: suffixB64,
-		Satoshis:         priceSats,
-		NoSend:           true,
-		Description:      "Hosted skill call: " + man.Name,
-		Labels:           []string{"skill", "hosted-call", man.Name},
-	})
-	b.skillPayMu.Unlock()
+	shares, err := core.ComputePayeeOutputs(man.CallPriceSats, primaryPub, man.RoyaltySplits)
 	if err != nil {
-		return "", nil, fmt.Errorf("market: build/send hosted skill BRC-29 payment: %w", err)
+		b.releaseSkillPaymentReservation(resOpID)
+		return nil, err
 	}
-	beefHex := sendRes.BEEFHex
-	if beefHex == "" && len(sendRes.BEEF) > 0 {
-		beefHex = hex.EncodeToString(sendRes.BEEF)
-	}
-	if beefHex == "" && sendRes.Tx != nil {
-		if ab, abErr := nwallet.SafeAtomicBEEF(sendRes.Tx); abErr == nil {
-			beefHex = hex.EncodeToString(ab)
+	recipients := make([]nwallet.SendArgs, len(shares))
+	sellerVout := uint32(0)
+	for i, sh := range shares {
+		rankSuf := baseSuffixB64
+		if sh.Rank > 0 {
+			rankSuf = core.RankDerivationSuffixB64(baseSuffixB64, sh.Rank)
+		}
+		recipients[i] = nwallet.SendArgs{
+			ToIdentityKey:    sh.RecipientPubHex,
+			Satoshis:         sh.Satoshis,
+			DerivationPrefix: prefixB64,
+			DerivationSuffix: rankSuf,
+			Description:      fmt.Sprintf("box:%s split %d", man.Name, i),
+		}
+		if strings.EqualFold(sh.RecipientPubHex, primaryPub) {
+			sellerVout = uint32(i)
 		}
 	}
-	hdrBytes, err := json.Marshal(hostedBRC105Header{
-		TxID:              sendRes.TxID,
-		AmountSats:        priceSats,
-		BEEFHex:           beefHex,
-		OutputIndex:       sendRes.OutputIndex,
-		DerivationPrefix:  prefixB64,
-		DerivationSuffix:  suffixB64,
-		SenderIdentityKey: port.IdentityPubHex(),
-	})
+	sendRes, err := b.mem.Chain().SendMany(ctx, recipients, "box:"+man.Name, []string{"box", "split", man.Name}, false)
 	if err != nil {
-		return "", nil, err
+		if !nwallet.IsUncertainBroadcastError(err) {
+			b.releaseSkillPaymentReservation(resOpID)
+		}
+		return nil, fmt.Errorf("market: multi-payee SendMany for box %s: %w", man.Name, err)
 	}
-	return string(hdrBytes), sendRes, nil
-}
-
-func postHostedSkillWithPayment(
-	ctx context.Context,
-	hc *http.Client,
-	invokeURL string,
-	reqBody []byte,
-	payHdrJSON string,
-) (*hostedSkillInvokeResp, int, error) {
+	payHdr, _ := json.Marshal(map[string]any{
+		"txid":              sendRes.TxID,
+		"amountSats":        man.CallPriceSats,
+		"beefHex":           sendRes.BEEFHex,
+		"outputIndex":       sellerVout,
+		"derivationPrefix":  prefixB64,
+		"derivationSuffix":  baseSuffixB64,
+		"senderIdentityKey": b.mem.Chain().IdentityPubHex(),
+	})
 	paidReq, err := http.NewRequestWithContext(ctx, http.MethodPost, invokeURL, bytes.NewReader(reqBody))
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	paidReq.Header.Set("Content-Type", "application/json")
-	paidReq.Header.Set("X-BSV-Payment", payHdrJSON)
+	paidReq.Header.Set("X-BSV-Payment", string(payHdr))
 	paidResp, err := hc.Do(paidReq)
 	if err != nil {
-		return nil, 0, fmt.Errorf("market: paid POST /v1/skills/invoke: %w", err)
+		return nil, fmt.Errorf("market: paid multi-payee POST /v1/boxes/invoke: %w", err)
 	}
 	defer paidResp.Body.Close()
 	rawResp, _ := io.ReadAll(io.LimitReader(paidResp.Body, 2<<20))
 	if paidResp.StatusCode != http.StatusOK {
-		return nil, paidResp.StatusCode, fmt.Errorf("market: paid /v1/skills/invoke HTTP %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp)))
+		return nil, fmt.Errorf("market: paid multi-payee /v1/boxes/invoke HTTP %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp)))
 	}
 	var parsed hostedSkillInvokeResp
 	if err := json.Unmarshal(rawResp, &parsed); err != nil || !parsed.OK {
-		return nil, paidResp.StatusCode, fmt.Errorf("market: decode /v1/skills/invoke response: %w", err)
+		return nil, fmt.Errorf("market: decode multi-payee /v1/boxes/invoke response: %w", err)
 	}
-	return &parsed, paidResp.StatusCode, nil
+	wantTxID := strings.ToLower(strings.TrimSpace(sendRes.TxID))
+	verRec, err := verifyHostedInvokeReceipt(man, commitHash, req.Input, wantTxID, man.CallPriceSats, b.mem.Chain().Network(), &parsed)
+	if err != nil {
+		return nil, err
+	}
+	b.recordBoxBuyerEconomics(man.CallPriceSats, wantTxID)
+	outBytes := []byte(parsed.Output)
+	return &CallTEESkillResult{
+		OK:            true,
+		Skill:         man.Name,
+		SkillVersion:  man.Version,
+		CommitHash:    commitHash,
+		WasmSHA256:    man.WasmSHA256,
+		ExecutionMode: sandbox.ExecutionModeHosted,
+		Output:        parsed.Output,
+		OutputBase64:  base64.StdEncoding.EncodeToString(outBytes),
+		PaidSats:      man.CallPriceSats,
+		PaymentTxID:   wantTxID,
+		SellerPub:     strings.ToLower(strings.TrimSpace(man.SellerPubHex)),
+		ElapsedMs:     parsed.ElapsedMs,
+		Receipt:       verRec,
+		ReceiptToken:  parsed.ReceiptToken,
+	}, nil
 }
 
 func verifyHostedInvokeReceipt(
@@ -677,12 +734,13 @@ func verifyHostedInvokeReceipt(
 	inputBytes []byte,
 	wantTxID string,
 	wantSats uint64,
+	expectedNet string,
 	parsed *hostedSkillInvokeResp,
 ) (*sandbox.ExecutionReceipt, error) {
 	if strings.TrimSpace(parsed.ReceiptToken) == "" {
 		return nil, errors.New("market: seller omitted signed nektarx1.* receipt")
 	}
-	rec, err := sandbox.VerifyExecutionReceipt(parsed.ReceiptToken)
+	rec, err := sandbox.VerifyExecutionReceiptForNetwork(parsed.ReceiptToken, expectedNet)
 	if err != nil {
 		return nil, fmt.Errorf("market: invalid seller nektarx1.* receipt: %w", err)
 	}
@@ -780,9 +838,12 @@ func (b *Broker) settleAtomicSkillPaymentBeforeExec(
 		return nil, false, err
 	}
 
-	// Serialize local UTXO coin-selection + change-write across concurrent CallTEESkill bursts
-	// so single-UTXO buyers chain change outputs cleanly while tm_bbox & wazero stay parallel.
-	b.skillPayMu.Lock()
+	resOpID, rsvErr := b.reserveSkillPaymentAtomic(man, req)
+	if rsvErr != nil {
+		return nil, false, rsvErr
+	}
+	// Embedded wallet Engine serializes UTXO pool coin-selection under e.utxoMu (<1ms across 64 fuel coins)
+	// so 50+ parallel CallTEESkill bursts execute concurrently without a global HTTP/ARC lock!
 	sendRes, err := port.Send(ctx, nwallet.SendArgs{
 		ToIdentityKey:    sellerPub,
 		DerivationPrefix: prefixB64,
@@ -792,8 +853,10 @@ func (b *Broker) settleAtomicSkillPaymentBeforeExec(
 		Labels:           []string{"skill", "tee-call", man.Name},
 		ExtraOutputs:     []*transaction.TransactionOutput{remitOut},
 	})
-	b.skillPayMu.Unlock()
 	if err != nil {
+		if !nwallet.IsUncertainBroadcastError(err) {
+			b.releaseSkillPaymentReservation(resOpID)
+		}
 		return nil, false, fmt.Errorf("market: build/send skill BRC-29 payment: %w", err)
 	}
 	remit.PaymentTxID = sendRes.TxID
@@ -826,9 +889,6 @@ func (b *Broker) settleAtomicSkillPaymentBeforeExec(
 		return nil, false, fmt.Errorf("market: mandatory tm_bbox remittance ACK failed before execution: %w", err)
 	}
 
-	if b.engine != nil && b.engine.Policy() != nil {
-		b.engine.Policy().RecordSpend(man.CallPriceSats)
-	}
 	if b.mem.DB() != nil {
 		if eErr := b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 			Kind:      "skill_buy",

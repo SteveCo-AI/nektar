@@ -82,6 +82,18 @@ func (t *WitnessedTracker) loadRawDiskCacheBytes(raw []byte) int {
 	}
 	if len(loaded) > 0 {
 		t.putCachedHeaders(loaded)
+		var maxH uint32
+		for _, ch := range loaded {
+			if ch.hdr.Height > maxH {
+				maxH = ch.hdr.Height
+			}
+		}
+		t.mu.Lock()
+		if t.cachedTip == 0 && maxH > 0 {
+			t.cachedTip = maxH
+			t.cachedTipAt = now
+		}
+		t.mu.Unlock()
 	}
 	return len(loaded)
 }

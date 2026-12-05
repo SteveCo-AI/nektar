@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/bwallet"
+	"github.com/lightwebinc/bcommon/chainview"
 	"github.com/lightwebinc/bcommon/guard"
 	bcpushdrop "github.com/lightwebinc/bcommon/pushdrop"
 	"github.com/lightwebinc/bcommon/purse"
@@ -1365,7 +1366,7 @@ func (e *Engine) SignAction(ctx context.Context, args sdkwallet.SignActionArgs, 
 
 	mp, height, bErr := e.broadcastGuarded(ctx, tx, feeSats, meta.ExternalSpend)
 	if bErr != nil {
-		if errors.Is(bErr, ErrSpendRejected) {
+		if _, refused := chainview.RefusedAnswer(bErr); errors.Is(bErr, ErrSpendRejected) || refused {
 			e.releaseTxReservation(ctx, txRowID)
 			return nil, bErr
 		}

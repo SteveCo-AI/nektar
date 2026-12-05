@@ -126,18 +126,18 @@ func cmdBondSeize(ctx context.Context, rest []string) error {
 	if err != nil || len(beef) == 0 {
 		return errors.New("bond seize: invalid -beef-hex")
 	}
-	var destPKH []byte
-	if strings.TrimSpace(*to) != "" {
-		destPKH, err = parseDestAddressOrPKH(*to)
-		if err != nil {
-			return err
-		}
-	}
 	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}
 	defer rt.closeFn()
+	var destPKH []byte
+	if strings.TrimSpace(*to) != "" {
+		destPKH, err = parseDestAddressOrPKH(*to, rt.mem.Chain().Mainnet())
+		if err != nil {
+			return err
+		}
+	}
 	txid, payoutSats, err := market.SeizePeerBond(ctx, rt.mem.Chain(), beef, uint32(*vout), destPKH)
 	if err != nil {
 		return err

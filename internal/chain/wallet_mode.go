@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+
+	"github.com/kryptokrates/nektar/internal/core"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
@@ -35,32 +37,37 @@ type walletModeMarker struct {
 //     2. If legacy embedded wallet files already exist in <dir>/wallet/, stick to "embedded".
 //     3. On a fresh data dir, fast-probe BSV Desktop on wireURL (<= 250ms when offline); if running,
 //     unlocked, and on the matching network, choose "client" (zero local wallet); else "embedded".
-func resolveWalletMode(ctx context.Context, dir, netName, requestedMode, wireURL string) (mode string, stickyFromDisk bool, err error) {
+func resolveWalletMode(ctx context.Context, dir, netName, requestedMode, wireURL string) (mode string, stickyFromDisk bool, skipPersist bool, err error) {
 	req := strings.ToLower(strings.TrimSpace(requestedMode))
 	if req == "" {
 		req = "embedded"
 	}
+	if m, ok := readWalletModeMarker(dir); ok {
+		if m.Network != "" && netName != "memory" && !core.NetworksCompatible(m.Network, netName) {
+			return "", false, false, fmt.Errorf("%w: wallet-mode.json in %q is bound to %q, refused open as %q", core.ErrCrossNetworkDataDir, dir, m.Network, netName)
+		}
+	}
 	if netName == "memory" || netName == "regtest" {
 		if req == "client" {
-			return "", false, errors.New("chain: client wallet custody is for testnet/main only")
+			return "", false, false, errors.New("chain: client wallet custody is for testnet/main only")
 		}
-		return "embedded", false, nil
+		return "embedded", false, false, nil
 	}
 	switch req {
 	case "embedded":
-		return "embedded", false, nil
+		return "embedded", false, false, nil
 	case "client":
-		return "client", false, nil
+		return "client", false, false, nil
 	case "auto":
 		// 1. Honor sticky marker from previous initialization.
 		if m, ok := readWalletModeMarker(dir); ok {
 			if m.Mode == "client" || m.Mode == "embedded" {
-				return m.Mode, true, nil
+				return m.Mode, true, false, nil
 			}
 		}
 		// 2. Preserve legacy embedded data directories (never switch an existing local wallet).
 		if hasLegacyEmbeddedWallet(dir) {
-			return "embedded", true, nil
+			return "embedded", true, false, nil
 		}
 		// 3. Fresh data dir: auto-prefer BSV Desktop when listening on matching network.
 		wantNet := string(sdkwallet.NetworkTestnet)
@@ -69,11 +76,16 @@ func resolveWalletMode(ctx context.Context, dir, netName, requestedMode, wireURL
 		}
 		probe := nwallet.ProbeDesktopWallet(ctx, wireURL)
 		if probe.Available && probe.Network == wantNet && probe.IdentityPub != "" {
-			return "client", false, nil
+			return "client", false, false, nil
 		}
-		return "embedded", false, nil
+		if probe.Available && probe.Network != "" && probe.Network != wantNet {
+			// BSV Desktop is running on the other network: fall back cleanly for this session WITHOUT
+			// writing a permanent sticky wallet-mode.json so switching BSV Desktop works next boot!
+			return "embedded", false, true, nil
+		}
+		return "embedded", false, false, nil
 	default:
-		return "", false, fmt.Errorf("chain: unknown wallet mode %q (want auto, client, or embedded)", requestedMode)
+		return "", false, false, fmt.Errorf("chain: unknown wallet mode %q (want auto, client, or embedded)", requestedMode)
 	}
 }
 

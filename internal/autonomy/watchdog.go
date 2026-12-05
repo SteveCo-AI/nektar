@@ -20,7 +20,7 @@ import (
 
 const (
 	DefaultPollInterval            = 5 * time.Minute
-	DefaultMaxMTPDrift             = 150 * time.Minute
+	DefaultMaxMTPDrift             = 120 * time.Minute
 	DefaultWarnSkew                = 15 * time.Second
 	DefaultTripSkew                = 25 * time.Second
 	DefaultRecoverSkew             = 10 * time.Second
@@ -308,7 +308,7 @@ func (w *Watchdog) probeConsensusTip(ctx context.Context) (time.Duration, string
 			return tipTime.Add(-maxAhead).Sub(now), "bsv-headers:tip", true, nil
 		}
 		// Conversely if local clock jumped far ahead of witnessed PoW tip, cross-check HTTPS Date or flag staleness!
-		maxBehind := max(6*time.Hour, maxAhead*2)
+		maxBehind := max(2*time.Hour, maxAhead)
 		if now.Sub(tipTime) > maxBehind {
 			if off, src, ok := w.probeHTTPDate(ctx); ok {
 				return off, src, true, nil

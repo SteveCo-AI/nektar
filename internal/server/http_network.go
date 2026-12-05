@@ -1,0 +1,302 @@
+package server
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/kryptokrates/nektar/internal/core"
+)
+
+// SwitchNetworkInput configures an atomic 1-toggle profile switch (`POST /v1/network/switch` or MCP `_app_switch_network`).
+type SwitchNetworkInput struct {
+	Network string `json:"network"`
+	Confirm string `json:"confirm,omitempty"`
+}
+
+// UpdateSpendGuardInput updates live SpendGuard caps (`POST /v1/wallet/spendguard` or MCP `_app_update_spendguard`).
+type UpdateSpendGuardInput struct {
+	MaxPerDaySats   uint64 `json:"maxPerDaySats"`
+	MaxFeePerTxSats uint64 `json:"maxFeePerTxSats"`
+}
+
+// FeedbackContradictsInput records a 1-click user contradiction edge (`RefinementContradicts`) via MCP `_app_contradict`.
+type FeedbackContradictsInput struct {
+	Shard  string `json:"shard"`
+	Seq    int64  `json:"seq"`
+	Reason string `json:"reason,omitempty"`
+}
+
+func (a *App) registerNetworkRoutes(mux *http.ServeMux) {
+	mux.Handle("GET /v1/network/profile", a.withAuth(http.HandlerFunc(a.handleNetworkProfile)))
+	mux.Handle("POST /v1/network/switch", a.withOperatorAuth(http.HandlerFunc(a.handleNetworkSwitch)))
+	mux.Handle("POST /v1/wallet/spendguard", a.withOperatorAuth(http.HandlerFunc(a.handleUpdateSpendGuard)))
+}
+
+func networkBadgeColor(net string) string {
+	switch core.NormalizeNetwork(net) {
+	case "main":
+		return "emerald"
+	case "testnet":
+		return "amber"
+	default:
+		return "cyan"
+	}
+}
+
+func networkDisplayLabel(net string) string {
+	switch core.NormalizeNetwork(net) {
+	case "main":
+		return "MAINNET"
+	case "testnet":
+		return "TESTNET"
+	case "regtest":
+		return "REGTEST"
+	default:
+		return "MEMORY"
+	}
+}
+
+func siblingNetworkName(net string) string {
+	if core.NormalizeNetwork(net) == "main" {
+		return "testnet"
+	}
+	return "main"
+}
+
+func probeLocalSiblingHealth(port int, wantNet string) bool {
+	if port <= 0 {
+		return false
+	}
+	hc := &http.Client{Timeout: 250 * time.Millisecond}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/v1/health", port), nil)
+	if err != nil {
+		return false
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var body struct {
+		OK      bool   `json:"ok"`
+		Network string `json:"network"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body) != nil || !body.OK {
+		return false
+	}
+	return core.NormalizeNetwork(body.Network) == core.NormalizeNetwork(wantNet)
+}
+
+func (tb *Toolbox) BuildNetworkProfile(_ context.Context) map[string]any {
+	curNet := "testnet"
+	if tb.mem != nil && tb.mem.Chain() != nil && tb.mem.Chain().Network() != "" {
+		curNet = core.NormalizeNetwork(tb.mem.Chain().Network())
+	}
+	spec := core.SpecForNetwork(curNet)
+	sibNet := siblingNetworkName(curNet)
+	sibSpec := core.SpecForNetwork(sibNet)
+	sibURL := fmt.Sprintf("http://127.0.0.1:%d", sibSpec.HTTPPort)
+	curURL := fmt.Sprintf("http://127.0.0.1:%d", spec.HTTPPort)
+
+	activeProf, _ := core.ReadActiveProfile("")
+	var sgMap map[string]any
+	if tb.mem != nil && tb.mem.Chain() != nil && tb.mem.Chain().SpendGuard() != nil {
+		sg := tb.mem.Chain().SpendGuard()
+		spent, maxDay, maxFee, txCnt := sg.Stats()
+		sgMap = map[string]any{
+			"spentToday":    spent,
+			"reservedToday": sg.ReservedToday(),
+			"maxPerDay":     maxDay,
+			"maxFee":        maxFee,
+			"txCount":       txCnt,
+		}
+	}
+	var auditRootHex string
+	var auditCount int
+	if tb.sessionAudit != nil {
+		r, c := tb.sessionAudit.SnapshotRoot()
+		auditRootHex = hex.EncodeToString(r[:])
+		auditCount = c
+	}
+	return map[string]any{
+		"ok":            true,
+		"network":       curNet,
+		"label":         networkDisplayLabel(curNet),
+		"badgeColor":    networkBadgeColor(curNet),
+		"port":          spec.HTTPPort,
+		"hubPort":       spec.HubPort,
+		"url":           curURL,
+		"explorerUrl":   spec.ExplorerBaseURL,
+		"activeProfile": activeProf.Network,
+		"spendGuard":    sgMap,
+		"sessionAudit": map[string]any{
+			"rootHex": auditRootHex,
+			"events":  auditCount,
+		},
+		"sibling": map[string]any{
+			"network":    sibNet,
+			"label":      networkDisplayLabel(sibNet),
+			"badgeColor": networkBadgeColor(sibNet),
+			"port":       sibSpec.HTTPPort,
+			"url":        sibURL,
+			"dataDir":    core.ProfileDataDir("", sibNet),
+			"live":       probeLocalSiblingHealth(sibSpec.HTTPPort, sibNet),
+		},
+	}
+}
+
+func (tb *Toolbox) ExecSwitchNetwork(_ context.Context, in SwitchNetworkInput) (map[string]any, error) {
+	raw := strings.ToLower(strings.TrimSpace(in.Network))
+	switch raw {
+	case "main", "mainnet":
+		raw = "main"
+	case "test", "testnet":
+		raw = "testnet"
+	case "regtest":
+		raw = "regtest"
+	default:
+		return nil, fmt.Errorf("network must be main|test|regtest, got %q", in.Network)
+	}
+	if raw == "main" && strings.TrimSpace(in.Confirm) != "I_UNDERSTAND" {
+		return nil, errors.New("switching to BSV Mainnet requires confirm: \"I_UNDERSTAND\"")
+	}
+	spec := core.SpecForNetwork(raw)
+	targetURL := fmt.Sprintf("http://127.0.0.1:%d", spec.HTTPPort)
+	targetDir := core.ProfileDataDir("", raw)
+	if os.Getenv("NEKTAR_ISOLATED_DAEMON") != "1" && !strings.HasPrefix(tb.dataDir, os.TempDir()) {
+		if err := core.WriteActiveProfile("", raw); err != nil {
+			return nil, err
+		}
+	} else if tb.dataDir != "" {
+		// Isolated test harness: persist active-profile.json inside parent of dataDir so tests never touch ~/.nektar.
+		_ = core.WriteActiveProfile(filepath.Dir(tb.dataDir), raw)
+	}
+	if tb.sessionAudit != nil {
+		_, _ = tb.sessionAudit.AppendEvent("network_switch", map[string]any{
+			"targetNetwork": raw,
+			"targetPort":    spec.HTTPPort,
+		})
+	}
+	return map[string]any{
+		"ok":          true,
+		"switched":    true,
+		"network":     raw,
+		"label":       networkDisplayLabel(raw),
+		"badgeColor":  networkBadgeColor(raw),
+		"port":        spec.HTTPPort,
+		"hubPort":     spec.HubPort,
+		"url":         targetURL,
+		"dataDir":     targetDir,
+		"daemonLive":  probeLocalSiblingHealth(spec.HTTPPort, raw),
+		"explorerUrl": spec.ExplorerBaseURL,
+	}, nil
+}
+
+func (tb *Toolbox) ExecUpdateSpendGuard(_ context.Context, in UpdateSpendGuardInput) (map[string]any, error) {
+	if tb.mem == nil || tb.mem.Chain() == nil || tb.mem.Chain().SpendGuard() == nil {
+		return nil, errors.New("spendguard unavailable")
+	}
+	sg := tb.mem.Chain().SpendGuard()
+	_, curDay, curFee, _ := sg.Stats()
+	maxDay := in.MaxPerDaySats
+	if maxDay == 0 {
+		maxDay = curDay
+	}
+	maxFee := in.MaxFeePerTxSats
+	if maxFee == 0 {
+		maxFee = curFee
+	}
+	sg.SetLimits(maxFee, maxDay)
+	spent, newDay, newFee, txCnt := sg.Stats()
+	if tb.sessionAudit != nil {
+		_, _ = tb.sessionAudit.AppendEvent("spendguard_updated", map[string]any{
+			"maxPerDaySats":   newDay,
+			"maxFeePerTxSats": newFee,
+		})
+	}
+	return map[string]any{
+		"ok":            true,
+		"spentToday":    spent,
+		"reservedToday": sg.ReservedToday(),
+		"maxPerDay":     newDay,
+		"maxFee":        newFee,
+		"txCount":       txCnt,
+	}, nil
+}
+
+func (tb *Toolbox) ExecFeedbackContradicts(ctx context.Context, in FeedbackContradictsInput) (any, error) {
+	shard := strings.TrimSpace(in.Shard)
+	if shard == "" || in.Seq <= 0 {
+		return nil, errors.New("shard and seq > 0 are required")
+	}
+	reason := strings.TrimSpace(in.Reason)
+	if reason == "" {
+		reason = fmt.Sprintf("Operator flagged %s#%d as contradicted", shard, in.Seq)
+	}
+	res, err := tb.ExecRemember(ctx, RememberToolInput{
+		Shard:         shard,
+		Text:          reason,
+		CommitMessage: fmt.Sprintf("contradicts %s#%d", shard, in.Seq),
+		Refines: []RefinementEdgeInput{{
+			Shard: shard,
+			Seq:   in.Seq,
+			Kind:  "contradicts",
+		}},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if tb.sessionAudit != nil {
+		_, _ = tb.sessionAudit.AppendEvent("fragment_contradicted", map[string]any{
+			"shard": shard,
+			"seq":   in.Seq,
+		})
+	}
+	return res, nil
+}
+
+func (a *App) handleNetworkProfile(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.toolbox.BuildNetworkProfile(r.Context()))
+}
+
+func (a *App) handleNetworkSwitch(w http.ResponseWriter, r *http.Request) {
+	var in SwitchNetworkInput
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := a.toolbox.ExecSwitchNetwork(r.Context(), in)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	a.BroadcastDashboardEvent("network_switched")
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (a *App) handleUpdateSpendGuard(w http.ResponseWriter, r *http.Request) {
+	var in UpdateSpendGuardInput
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	res, err := a.toolbox.ExecUpdateSpendGuard(r.Context(), in)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	a.BroadcastDashboardEvent("wallet_updated")
+	writeJSON(w, http.StatusOK, res)
+}

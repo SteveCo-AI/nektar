@@ -361,8 +361,21 @@ func (cw *StreamCapsuleWriter) WriteHeader(h CapsuleHeader) error {
 	if h.SelfContained {
 		m = append(m, cbor.Pair{Key: uint64(14), Val: true})
 	}
+	extra := h.Extra
+	if n := core.NormalizeNetwork(h.Network); n != "" && n != "memory" {
+		hasNet := false
+		for _, p := range extra {
+			if k, ok := p.Key.(uint64); ok && k == HeaderExtNetwork {
+				hasNet = true
+				break
+			}
+		}
+		if !hasNet {
+			extra = append(append([]cbor.Pair(nil), extra...), cbor.Pair{Key: HeaderExtNetwork, Val: n})
+		}
+	}
 	var err error
-	m, err = core.AppendExtraPairs(m, capHeaderKnownKeys, h.Extra)
+	m, err = core.AppendExtraPairs(m, capHeaderKnownKeys, extra)
 	if err != nil {
 		return err
 	}
@@ -712,6 +725,7 @@ func WriteCapsuleStream(w io.Writer, cap *MemoryCapsule, opts CapsuleEncodeOpts)
 	}
 	hdr := CapsuleHeader{
 		Format:         cap.Format,
+		Network:        cap.Network,
 		Repo:           cap.Repo,
 		Branch:         cap.Branch,
 		GenesisPub:     cap.GenesisPub,
@@ -875,6 +889,13 @@ func (d *capsuleStreamDecoder) applyHeader(m map[uint64]cbor.Value, recExtra []c
 	d.cap.BaseMmrRoot = h.BaseMmrRoot
 	d.cap.ExportedAt = h.ExportedAt
 	d.cap.SelfContained = h.SelfContained
+	for _, p := range recExtra {
+		if k, ok := p.Key.(uint64); ok && k == HeaderExtNetwork {
+			if s, okStr := p.Val.(string); okStr {
+				d.cap.Network = core.NormalizeNetwork(s)
+			}
+		}
+	}
 	d.cap.HeaderExtra = recExtra
 	d.gotHeader = true
 	return nil
@@ -1161,6 +1182,7 @@ func readCapsuleStreamInternal(r io.Reader, opts CapsuleVerifyOpts) (*MemoryCaps
 
 func (d *capsuleStreamDecoder) readAllRecords(sr *core.CBORSeqReader) error {
 	var totalBytes int64
+	var recordCount uint64
 	for {
 		rawItem, val, err := sr.Next()
 		if errors.Is(err, io.EOF) {
@@ -1172,8 +1194,12 @@ func (d *capsuleStreamDecoder) readAllRecords(sr *core.CBORSeqReader) error {
 		if d.gotTrailer {
 			return errors.New("memrepo: unexpected trailing record after capsule trailer")
 		}
+		recordCount++
+		if recordCount > 65_536 {
+			return errors.New("memrepo: capsule record count exceeds 65536 safety cap")
+		}
 		totalBytes += int64(len(rawItem))
-		if totalBytes > MaxCapsuleDecodedBytes*4 {
+		if totalBytes > MaxCapsuleDecodedBytes {
 			return errors.New("memrepo: capsule stream exceeds hard safety cap")
 		}
 		m, err := core.CBORMapToUintMap(val)

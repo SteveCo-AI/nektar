@@ -55,11 +55,7 @@ func cmdPublish(args []string) error {
 	}
 
 	var out *server.PublishSiteOutput
-	liveDir := *dataDir
-	if liveDir == "" {
-		liveDir = defaultDataDirForNetwork(envOr("NEKTAR_NETWORK", "testnet"))
-	}
-	if info, ok := server.DetectLiveDaemon(liveDir); ok && info != nil {
+	if info, ok := detectDaemon(*dataDir, *netFlag); ok && info != nil {
 		val, err := callLiveAPI(info, http.MethodPost, "/v1/bweb/publish", in)
 		if err != nil {
 			return err

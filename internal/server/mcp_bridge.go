@@ -150,9 +150,16 @@ func detectLiveDaemonAtFile(path string) (*DaemonInfo, bool) {
 	if err != nil {
 		return nil, false
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, false
+	}
+	var health struct {
+		OK      bool   `json:"ok"`
+		Network string `json:"network"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&health) == nil && health.Network != "" {
+		info.Network = health.Network
 	}
 	return &info, true
 }
@@ -189,7 +196,11 @@ func DetectAnyLiveDaemonInHome(home, preferredDir string) (*DaemonInfo, bool) {
 		add(DaemonInfoPath(preferredDir))
 	}
 	if strings.TrimSpace(home) != "" {
+		if prof, err := core.ReadActiveProfile(filepath.Join(home, ".nektar")); err == nil && prof.Network != "" {
+			add(DaemonInfoPath(core.ProfileDataDir(home, prof.Network)))
+		}
 		add(ActiveDaemonPointerPath(home))
+		add(filepath.Join(home, ".nektar", "test", "daemon.json"))
 		add(filepath.Join(home, ".nektar", "main", "daemon.json"))
 		add(filepath.Join(home, ".nektar", "daemon.json"))
 	}
@@ -335,14 +346,52 @@ func writeBridgeHTTPResponse(out io.Writer, reqID json.RawMessage, hasID bool, s
 	_, _ = fmt.Fprintln(out, string(trimmed))
 }
 
+func verifyDaemonNetworkMatch(hc *http.Client, daemonURL, expectedNet string) error {
+	want := strings.TrimSpace(expectedNet)
+	if want == "" {
+		return nil
+	}
+	want = core.NormalizeNetwork(want)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(daemonURL, "/")+"/v1/health", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var h struct {
+		Network string `json:"network"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&h) == nil && strings.TrimSpace(h.Network) != "" {
+		got := core.NormalizeNetwork(h.Network)
+		if got != want {
+			return fmt.Errorf("%w: mcp bridge expected network %q, live daemon at %s is on %q", core.ErrCrossNetworkArtifact, want, daemonURL, got)
+		}
+	}
+	return nil
+}
+
 // RunStdioBridge proxies newline-delimited JSON-RPC stdio (stdin -> stdout) to a live daemon's
 // Streamable HTTP `/mcp` endpoint so Claude Code, Cursor, Codex, and Hermes share one daemon seamlessly.
 func RunStdioBridge(ctx context.Context, daemonURL, bearerToken string, in io.Reader, out io.Writer) error {
+	return RunStdioBridgeForNetwork(ctx, daemonURL, bearerToken, os.Getenv("NEKTAR_NETWORK"), in, out)
+}
+
+// RunStdioBridgeForNetwork proxies stdio MCP JSON-RPC while strictly enforcing expectedNetwork against `/v1/health`.
+func RunStdioBridgeForNetwork(ctx context.Context, daemonURL, bearerToken, expectedNetwork string, in io.Reader, out io.Writer) error {
 	if !core.IsLoopbackEndpointURL(daemonURL) {
 		return fmt.Errorf("mcp bridge: refusing non-loopback daemon URL %q", daemonURL)
 	}
 	endpoint := strings.TrimRight(daemonURL, "/") + "/mcp"
 	hc := &http.Client{Timeout: 60 * time.Second}
+	if err := verifyDaemonNetworkMatch(hc, daemonURL, expectedNetwork); err != nil {
+		return err
+	}
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 
@@ -360,8 +409,14 @@ func RunStdioBridge(ctx context.Context, daemonURL, bearerToken string, in io.Re
 
 		resp, err := postBridgeLine(ctx, hc, endpoint, bearerToken, line)
 		if err != nil {
-			// On connection refused / daemon restart, re-discover the live daemon once and retry.
+			// On connection refused / daemon restart, re-discover the live daemon once and retry ONLY if network matches!
 			if info, ok := detectLiveDaemonFn(""); ok && info != nil && strings.TrimSpace(info.URL) != "" {
+				if mErr := verifyDaemonNetworkMatch(hc, info.URL, expectedNetwork); mErr != nil {
+					if hasID {
+						writeJSONRPCBridgeError(out, reqID, -32000, mErr.Error())
+					}
+					return mErr
+				}
 				endpoint = strings.TrimRight(info.URL, "/") + "/mcp"
 				if info.AuthToken != "" {
 					bearerToken = info.AuthToken

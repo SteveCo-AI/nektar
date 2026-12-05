@@ -22,6 +22,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/memrepo"
+	"github.com/kryptokrates/nektar/internal/reputation"
 	"github.com/kryptokrates/nektar/internal/sandbox"
 	"github.com/kryptokrates/nektar/internal/server"
 	"github.com/kryptokrates/nektar/internal/zk"
@@ -285,7 +286,7 @@ func cmdAnchor(args []string) error {
 
 func cmdVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ExitOnError)
-	token := fs.String("token", "", "Receipt token (nektarr1...., nektarx1...., or nektardr1....)")
+	token := fs.String("token", "", "Receipt token (nektarr1...., nektarx1...., nektardr2...., or nektarrep2....)")
 	bundlePath := fs.String("bundle", "", "Verify a standalone offline §16 AuditBundle JSON file (zero SQLite required)")
 	exportBundle := fs.String("export-bundle", "", "Export a self-contained §16 AuditBundle JSON file for -token")
 	trustedDAGRoot := fs.String("policy-dag-root", "", "Optional pinned 64-hex PolicyDAG Merkle root for -bundle")
@@ -314,14 +315,29 @@ func cmdVerify(args []string) error {
 	if strings.HasPrefix(target, sandbox.ExecutionReceiptPrefix) {
 		return verifyBoxReceiptCLI(target)
 	}
-	// 2. Deal receipt token (nektardr1.*)
+	// 2. Deal receipt token (nektardr2.*)
 	if strings.HasPrefix(target, market.DealReceiptTokenPrefix) {
 		rcp, dErr := market.DecodeDealReceiptToken(target)
 		if dErr != nil {
 			return dErr
 		}
-		vr := market.VerifyDealReceipt(*rcp, false)
+		vr := market.VerifyDealReceiptForNetwork(*rcp, *netName, false)
 		return printJSON(map[string]any{"verification": vr, "receipt": rcp})
+	}
+	// 2b. Reputation attestation token (nektarrep2.*)
+	if strings.HasPrefix(target, reputation.TokenPrefix) {
+		att, dErr := reputation.DecodeAttestationToken(target)
+		if dErr != nil {
+			return dErr
+		}
+		binding, vErr := reputation.VerifyAttestationAt(att, reputation.VerifyOpts{
+			ExpectedNet: *netName,
+			VerifyDeal:  market.VerifyDealReceiptForReputation,
+		})
+		if vErr != nil {
+			return vErr
+		}
+		return printJSON(map[string]any{"ok": true, "attestation": att, "settlementBinding": binding})
 	}
 	// 3. Grounding receipt token (nektarr1.* or explicit -token)
 	if strings.TrimSpace(*token) != "" || strings.HasPrefix(target, "nektarr1.") {
@@ -666,11 +682,11 @@ func cmdCheckMainnet(args []string) error {
 	}
 	headerSpec := strings.TrimSpace(os.Getenv("NEKTAR_HEADERS_SOURCE"))
 	if headerSpec == "" {
-		missing = append(missing, fmt.Sprintf("NEKTAR_HEADERS_SOURCE (>=2 distinct-origin PoW witnesses, e.g. %q)", chain.DefaultHeaderSources("main")))
+		headerSpec = chain.DefaultHeaderSources("main")
 	}
 	settleSpec := strings.TrimSpace(os.Getenv("NEKTAR_SETTLE_SPEC"))
 	if settleSpec == "" {
-		missing = append(missing, fmt.Sprintf("NEKTAR_SETTLE_SPEC (e.g. %s)", chain.DefaultSettleSpec("main")))
+		settleSpec = chain.DefaultSettleSpec("main")
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("mainnet gate incomplete — set: %s", strings.Join(missing, ", "))

@@ -134,8 +134,6 @@ func TestOnboardingInstallAndDocsFrictionRatchets(t *testing.T) {
 	for _, rel := range []string{
 		"deploy/hub/compose.yaml",
 		"deploy/agent/compose.yaml",
-		"deploy/hub/helm/values.yaml",
-		"deploy/agent/helm/values.yaml",
 		"deploy/agent/.env.example",
 	} {
 		raw, err := os.ReadFile(filepath.Join(root, rel))

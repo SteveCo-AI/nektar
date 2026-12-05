@@ -10,77 +10,298 @@ import (
 	"maps"
 	"sort"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/lightwebinc/bcommon/guard"
+
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/chain"
+	"github.com/kryptokrates/nektar/internal/contracts"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/reputation"
+	"github.com/kryptokrates/nektar/internal/sandbox"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
 type cachedTrustEvalEntry struct {
-	eval      *reputation.TrustEvaluation
-	vecs      map[string]reputation.Vector6D
-	epoch     uint64
-	expiresAt time.Time
+	eval *reputation.TrustEvaluation
+	vecs map[string]reputation.Vector6D
 }
 
-var (
-	trustCacheMu    sync.RWMutex
-	trustCacheEpoch atomic.Uint64
-	trustEvalCache  = make(map[string]cachedTrustEvalEntry, 64)
-)
+func activeMarketNet(port *chain.Port) string {
+	if port != nil {
+		if n := core.NormalizeNetwork(port.Network()); n != "" {
+			return n
+		}
+	}
+	return "testnet"
+}
 
-// VerifyDealReceiptForReputation bridges market.VerifyDealReceipt into internal/reputation
-// without introducing a circular import between internal/reputation and internal/market.
+// VerifyDealReceiptForReputation performs stateless structural + signature verification of a
+// nektardr2.*, nektarx1.*, or nektarfault1.* token (used when no chain.Port is attached).
 func VerifyDealReceiptForReputation(token string) (*reputation.DealReceiptBinding, error) {
+	return VerifyEvidenceForReputation(context.Background(), token, nil, "", false)
+}
+
+// VerifyEvidenceForReputation verifies a nektardr2.*, nektarx1.*, or nektarfault1.* token,
+// enforcing network isolation (`expectedNet`) and on-chain SPV payment proof when `requireSPV` or `port != nil`.
+func VerifyEvidenceForReputation(
+	ctx context.Context,
+	token string,
+	port *chain.Port,
+	expectedNet string,
+	requireSPV bool,
+) (*reputation.DealReceiptBinding, error) {
+	tok := strings.TrimSpace(token)
+	switch {
+	case strings.HasPrefix(tok, DealReceiptTokenPrefix):
+		return verifyBilateralDealEvidence(ctx, tok, port, expectedNet, requireSPV)
+	case strings.HasPrefix(tok, sandbox.ExecutionReceiptPrefix):
+		return verifyBoxReceiptEvidence(tok, expectedNet)
+	case strings.HasPrefix(tok, reputation.FaultTokenPrefix):
+		return verifyUnilateralFaultEvidence(ctx, tok, port, expectedNet)
+	default:
+		return nil, errors.New("market: unsupported reputation settlement evidence token prefix")
+	}
+}
+
+func verifyBilateralDealEvidence(
+	ctx context.Context,
+	token string,
+	port *chain.Port,
+	expectedNet string,
+	requireSPV bool,
+) (*reputation.DealReceiptBinding, error) {
 	dr, err := DecodeDealReceiptToken(token)
 	if err != nil {
 		return nil, err
 	}
-	vr := VerifyDealReceipt(*dr, true)
+	vr := VerifyDealReceiptForNetwork(*dr, expectedNet, true)
 	if !vr.OK || !vr.Bilateral {
 		return nil, fmt.Errorf("deal receipt not bilaterally verified: %s", vr.Error)
+	}
+	if dr.PriceSats == 0 {
+		return nil, errors.New("deal receipt has zero priceSats")
+	}
+	if requireSPV && len(dr.PaymentBEEF) == 0 {
+		return nil, errors.New("deal receipt missing SPV paymentBeef proof for third-party attestation")
+	}
+	if len(dr.PaymentBEEF) > 0 {
+		if err := verifySettlementPaymentBEEF(ctx, port, dr.PaymentBEEF, dr.PaymentTxID, dr.PaymentOutputIndex, dr.PriceSats, dr.PayeePub); err != nil {
+			return nil, err
+		}
 	}
 	digest, err := DealReceiptDigest(*dr)
 	if err != nil {
 		return nil, err
 	}
 	return &reputation.DealReceiptBinding{
-		DealID:      dr.DealID,
-		ReceiptHash: hex.EncodeToString(digest),
-		BuyerPub:    strings.ToLower(strings.TrimSpace(dr.BuyerPub)),
-		SellerPub:   strings.ToLower(strings.TrimSpace(dr.SellerPub)),
-		PriceSats:   dr.PriceSats,
-		SettledAt:   dr.SettledAt,
+		Net:          dr.Net,
+		EvidenceKind: reputation.EvidenceBilateralDeal,
+		DealID:       dr.DealID,
+		ReceiptHash:  hex.EncodeToString(digest),
+		BuyerPub:     strings.ToLower(strings.TrimSpace(dr.BuyerPub)),
+		SellerPub:    strings.ToLower(strings.TrimSpace(dr.SellerPub)),
+		PaymentTxID:  strings.ToLower(strings.TrimSpace(dr.PaymentTxID)),
+		PaymentVout:  dr.PaymentOutputIndex,
+		PriceSats:    dr.PriceSats,
+		SettledAt:    dr.SettledAt,
 	}, nil
 }
 
-// RecomputeReputationForOntology runs deterministic Personalized EigenTrust over all persisted
-// verified bilateral attestations for ontologyID and writes updated reputation_6d rows to SQLite.
-func RecomputeReputationForOntology(db *store.DB, selfPub, ontologyID string, pinnedPeers map[string]bool) (map[string]reputation.Vector6D, error) {
-	if db == nil {
-		return nil, errors.New("market: db required")
-	}
-	ont := reputation.NormalizeOntologyID(ontologyID)
-	rows, err := db.ListReputationAttestations(ont, 2000)
+func verifyBoxReceiptEvidence(token, expectedNet string) (*reputation.DealReceiptBinding, error) {
+	rec, err := sandbox.VerifyExecutionReceiptForNetwork(token, expectedNet)
 	if err != nil {
 		return nil, err
 	}
+	if rec.PaidSats == 0 || strings.TrimSpace(rec.PaymentTxID) == "" {
+		return nil, errors.New("box execution receipt missing paid on-chain settlement")
+	}
+	buyerPub := strings.ToLower(strings.TrimSpace(rec.BuyerPubHex))
+	sellerPub := strings.ToLower(strings.TrimSpace(rec.AuthorOrExecutorPub()))
+	if buyerPub == "" || sellerPub == "" || buyerPub == sellerPub {
+		return nil, errors.New("box execution receipt missing distinct buyerPubHex and sellerPubHex")
+	}
+	digest, err := rec.SignableDigest()
+	if err != nil {
+		return nil, err
+	}
+	return &reputation.DealReceiptBinding{
+		Net:          core.NormalizeNetworkDefault(rec.Network),
+		EvidenceKind: reputation.EvidenceBilateralBox,
+		DealID:       "box-" + strings.ToLower(strings.TrimSpace(rec.PaymentTxID)),
+		ReceiptHash:  hex.EncodeToString(digest),
+		BuyerPub:     buyerPub,
+		SellerPub:    sellerPub,
+		PaymentTxID:  strings.ToLower(strings.TrimSpace(rec.PaymentTxID)),
+		PaymentVout:  rec.PaymentVout,
+		PriceSats:    rec.PaidSats,
+		SettledAt:    rec.Timestamp,
+	}, nil
+}
+
+func verifyUnilateralFaultEvidence(
+	ctx context.Context,
+	token string,
+	port *chain.Port,
+	expectedNet string,
+) (*reputation.DealReceiptBinding, error) {
+	fb, digestHex, err := reputation.DecodeUnilateralFaultToken(token)
+	if err != nil {
+		return nil, err
+	}
+	if expectedNet != "" && !dealReceiptNetsMatch(expectedNet, fb.Net) {
+		return nil, fmt.Errorf("%w: fault bundle net %q != expected %q", core.ErrCrossNetworkArtifact, fb.Net, expectedNet)
+	}
+	if err := verifySellerCommitmentBytes(fb); err != nil {
+		return nil, err
+	}
+	if err := verifySettlementPaymentBEEF(ctx, port, fb.PaymentBEEF, fb.PaymentTxID, fb.PaymentVout, fb.PriceSats, ""); err != nil {
+		return nil, fmt.Errorf("fault bundle SPV payment verification failed: %w", err)
+	}
+	return &reputation.DealReceiptBinding{
+		Net:          fb.Net,
+		EvidenceKind: reputation.EvidenceUnilateralFault,
+		DealID:       fb.DealID,
+		ReceiptHash:  digestHex,
+		BuyerPub:     fb.BuyerPub,
+		SellerPub:    fb.SellerPub,
+		OntologyID:   fb.OntologyID,
+		PaymentTxID:  fb.PaymentTxID,
+		PaymentVout:  fb.PaymentVout,
+		PriceSats:    fb.PriceSats,
+		SettledAt:    fb.ObservedAt,
+	}, nil
+}
+
+func verifySellerCommitmentBytes(fb *reputation.UnilateralFaultBundle) error {
+	var off bstack.OfferAd
+	if json.Unmarshal(fb.SellerCommitment, &off) == nil && off.OfferID != "" && off.Pub != "" {
+		if !strings.EqualFold(off.Pub, fb.SellerPub) || off.OfferID != fb.OfferID {
+			return errors.New("fault bundle OfferAd sellerPub or offerId mismatch")
+		}
+		if fb.PriceSats < off.PriceSats {
+			return errors.New("fault bundle paid sats below seller OfferAd price")
+		}
+		if fb.SellerCommitSig == "" {
+			return errors.New("fault bundle missing seller OfferAd signature")
+		}
+		return bstack.VerifyArtifact(fb.SellerPub, fb.SellerCommitSig, off)
+	}
+	var saleOff contracts.KeyedSaleOffer
+	if json.Unmarshal(fb.SellerCommitment, &saleOff) == nil && saleOff.SellerPub != "" {
+		if !strings.EqualFold(saleOff.SellerPub, fb.SellerPub) {
+			return errors.New("fault bundle KeyedSaleOffer sellerPub mismatch")
+		}
+		if fb.PriceSats < saleOff.Config.Price {
+			return errors.New("fault bundle paid sats below KeyedSaleOffer price")
+		}
+		return contracts.VerifyKeyedSaleOffer(saleOff)
+	}
+	return errors.New("fault bundle carries unrecognized sellerCommitment format")
+}
+
+func verifySettlementPaymentBEEF(
+	ctx context.Context,
+	port *chain.Port,
+	beefBytes []byte,
+	wantTxID string,
+	vout uint32,
+	minSats uint64,
+	payeePubHex string,
+) error {
+	parsedBeef, tx, txHash, err := guard.ParseBEEF(beefBytes, guard.DefaultBound)
+	if err != nil || tx == nil || txHash == nil {
+		return fmt.Errorf("invalid settlement AtomicBEEF: %w", err)
+	}
+	if !strings.EqualFold(txHash.String(), strings.TrimSpace(wantTxID)) {
+		return fmt.Errorf("settlement txid mismatch (%s != %s)", txHash.String(), wantTxID)
+	}
+	if uint64(vout) >= uint64(len(tx.Outputs)) || tx.Outputs[vout] == nil {
+		return fmt.Errorf("settlement vout %d out of range", vout)
+	}
+	out := tx.Outputs[vout]
+	if out.Satoshis < minSats {
+		return fmt.Errorf("settlement output %d sats < required %d sats", out.Satoshis, minSats)
+	}
+	if payeePubHex != "" && out.LockingScript != nil {
+		if !verifyP2PKHOutputMatchesPayee(*out.LockingScript, payeePubHex) {
+			return errors.New("settlement output locking script does not match payeePub")
+		}
+	}
+	if len(tx.Inputs) == 0 || tx.Inputs[0] == nil || tx.Inputs[0].UnlockingScript == nil || len(*tx.Inputs[0].UnlockingScript) < 32 {
+		return errors.New("settlement transaction missing signed funding input")
+	}
+	if port == nil {
+		return nil
+	}
+	if port.Network() == "memory" {
+		if tx.MerklePath != nil {
+			if ok, mErr := tx.MerklePath.Verify(ctx, txHash, port.Tracker()); mErr != nil || !ok {
+				return errors.New("memory-chain settlement BUMP invalid")
+			}
+			return nil
+		}
+		if port.Tx(txHash.String()) == nil && len(*tx.Inputs[0].UnlockingScript) < 64 {
+			return errors.New("unverified memory-chain settlement transaction")
+		}
+		return nil
+	}
+	_, vErr := chain.VerifyCounterpartyPaymentParsed(ctx, parsedBeef, tx, port.Tracker(), chain.PaymentVerifyOpts{
+		ExpectedAmountSats:      minSats,
+		MaxUnconfirmedAncestors: 64,
+		ZeroConfMaxSats:         ^uint64(0),
+		SettleDepth:             1,
+		AllowZeroConf:           true,
+	})
+	if vErr != nil {
+		return fmt.Errorf("settlement SPV verification failed: %w", vErr)
+	}
+	return nil
+}
+
+func loadLineageAndCounterProofs(db *store.DB, net string) (*reputation.LineageGraph, map[string]bool) {
+	normNet := core.NormalizeNetworkDefault(net)
+	var links []reputation.LineageLink
+	if rows, err := db.ListIdentityLineage(normNet); err == nil {
+		links = make([]reputation.LineageLink, 0, len(rows))
+		for _, r := range rows {
+			links = append(links, reputation.LineageLink{
+				ChildPub:  r.ChildPub,
+				ParentPub: r.ParentPub,
+				RootPub:   r.RootPub,
+				Seq:       r.Seq,
+			})
+		}
+	}
+	refuted := make(map[string]bool)
+	if cps, err := db.ListUnilateralCounterProofs(normNet); err == nil {
+		for dealID := range cps {
+			refuted[dealID] = true
+		}
+	}
+	return reputation.NewLineageGraph(links), refuted
+}
+
+func rowsToAttestations(rows []store.ReputationAttestationRow) []reputation.Attestation {
 	atts := make([]reputation.Attestation, 0, len(rows))
 	for _, r := range rows {
 		atts = append(atts, reputation.Attestation{
-			Version:         1,
+			Version:         reputation.AttestationVersion,
+			Net:             r.Net,
+			Seq:             r.Seq,
+			EvidenceKind:    r.EvidenceKind,
 			Role:            r.Role,
 			IssuerPub:       r.IssuerPub,
 			SubjectPub:      r.SubjectPub,
 			OntologyID:      r.OntologyID,
 			DealID:          r.DealID,
 			DealReceiptHash: r.DealReceiptHash,
+			SettledSats:     r.SettledSats,
 			Scores: reputation.Vector6D{
 				SubjectPub:  r.SubjectPub,
 				OntologyID:  r.OntologyID,
+				SubjectRole: r.SubjectRole,
 				AccBP:       r.AccBP,
 				ConsBP:      r.ConsBP,
 				DispBP:      r.DispBP,
@@ -93,44 +314,121 @@ func RecomputeReputationForOntology(db *store.DB, selfPub, ontologyID string, pi
 			AttestHash: r.AttestHash,
 		})
 	}
-	now := time.Now().Unix()
-	vecs := reputation.ComputeOntologyVectors(selfPub, ont, atts, pinnedPeers, now, reputation.DefaultHalfLifeSeconds)
-	batch := make([]store.Reputation6DRow, 0, len(vecs))
-	for _, v := range vecs {
-		batch = append(batch, store.Reputation6DRow{
-			SubjectPub:   v.SubjectPub,
-			OntologyID:   ont,
-			AccBP:        v.AccBP,
-			ConsBP:       v.ConsBP,
-			DispBP:       v.DispBP,
-			PredBP:       v.PredBP,
-			CollabBP:     v.CollabBP,
-			ProvBP:       v.ProvBP,
-			EigenTrustBP: v.EigenTrustBP,
-			CompositeBP:  v.CompositeBP,
-			DirectDeals:  v.DirectDeals,
-			AttestCount:  v.AttestCount,
-			UpdatedAt:    now,
-		})
+	return atts
+}
+
+func detectActiveStoreNet(db *store.DB) string {
+	if rows, err := db.ListReputationAttestations("", 1); err == nil && len(rows) > 0 && rows[0].Net != "" {
+		return core.NormalizeNetworkDefault(rows[0].Net)
 	}
+	return "testnet"
+}
+
+// RecomputeReputationForOntology runs role-isolated, volume-weighted Personalized EigenTrust
+// separately for Seller and Buyer roles and persists updated reputation_6d rows in SQLite.
+func RecomputeReputationForOntology(db *store.DB, selfPub, ontologyID string, pinnedPeers map[string]bool) (map[string]reputation.Vector6D, error) {
+	return RecomputeReputationForNetOntology(db, detectActiveStoreNet(db), selfPub, ontologyID, pinnedPeers)
+}
+
+// RecomputeReputationForNetOntology computes role-isolated Seller & Buyer vectors for (net, ontologyID).
+func RecomputeReputationForNetOntology(
+	db *store.DB,
+	net, selfPub, ontologyID string,
+	pinnedPeers map[string]bool,
+) (map[string]reputation.Vector6D, error) {
+	if db == nil {
+		return nil, errors.New("market: db required")
+	}
+	normNet := core.NormalizeNetworkDefault(net)
+	ont := reputation.NormalizeOntologyID(ontologyID)
+	now := time.Now().Unix()
+	lineage, refuted := loadLineageAndCounterProofs(db, normNet)
+
+	sellerRows, err := db.ListReputationAttestationsForCompute(normNet, ont, store.RepSubjectSeller, selfPub, pinnedPeers, 2000)
+	if err != nil {
+		return nil, err
+	}
+	buyerRows, err := db.ListReputationAttestationsForCompute(normNet, ont, store.RepSubjectBuyer, selfPub, nil, 1000)
+	if err != nil {
+		return nil, err
+	}
+
+	sellerVecs := reputation.ComputeRoleOntologyVectors(
+		selfPub, ont, reputation.SubjectRoleSeller,
+		rowsToAttestations(sellerRows), pinnedPeers, lineage, refuted, now, reputation.DefaultHalfLifeSeconds,
+	)
+	buyerVecs := reputation.ComputeRoleOntologyVectors(
+		selfPub, ont, reputation.SubjectRoleBuyer,
+		rowsToAttestations(buyerRows), nil, lineage, nil, now, reputation.DefaultHalfLifeSeconds,
+	)
+
+	batch := make([]store.Reputation6DRow, 0, len(sellerVecs)+len(buyerVecs))
+	appendBatch := func(vecs map[string]reputation.Vector6D, sRole string) {
+		for _, v := range vecs {
+			batch = append(batch, store.Reputation6DRow{
+				Net:                  normNet,
+				SubjectPub:           v.SubjectPub,
+				OntologyID:           ont,
+				SubjectRole:          sRole,
+				AccBP:                v.AccBP,
+				ConsBP:               v.ConsBP,
+				DispBP:               v.DispBP,
+				PredBP:               v.PredBP,
+				CollabBP:             v.CollabBP,
+				ProvBP:               v.ProvBP,
+				EigenTrustBP:         v.EigenTrustBP,
+				CompositeBP:          v.CompositeBP,
+				DirectDeals:          v.DirectDeals,
+				AttestCount:          v.AttestCount,
+				UniqueCounterparties: v.UniqueCounterparties,
+				SettledVolumeSats:    v.SettledVolumeSats,
+				UpdatedAt:            now,
+			})
+		}
+	}
+	appendBatch(sellerVecs, store.RepSubjectSeller)
+	appendBatch(buyerVecs, store.RepSubjectBuyer)
 	if err := db.UpsertReputation6DBatch(batch); err != nil {
 		return nil, err
 	}
-	trustCacheEpoch.Add(1)
-	return vecs, nil
+	return sellerVecs, nil
 }
 
-// SaveVerifiedAttestation verifies and persists a signed nektarrep1.* attestation without running
-// synchronous EigenTrust recomputation (used by high-TPS SSE intake paired with coalesced recompute).
+// SaveVerifiedAttestation verifies and persists a signed nektarrep2.* attestation (used on SSE intake).
 func SaveVerifiedAttestation(
 	db *store.DB,
+	att *reputation.Attestation,
+	knownBinding *reputation.DealReceiptBinding,
+) (string, error) {
+	return SaveVerifiedAttestationWithChain(context.Background(), db, nil, "", att, knownBinding)
+}
+
+// SaveVerifiedAttestationWithChain verifies a signed nektarrep2.* attestation against live SPV chain state
+// and network boundaries before persisting to SQLite.
+func SaveVerifiedAttestationWithChain(
+	ctx context.Context,
+	db *store.DB,
+	port *chain.Port,
+	expectedNet string,
 	att *reputation.Attestation,
 	knownBinding *reputation.DealReceiptBinding,
 ) (string, error) {
 	if db == nil || att == nil {
 		return "", errors.New("market: db and attestation required")
 	}
-	if _, err := reputation.VerifyAttestation(att, VerifyDealReceiptForReputation, knownBinding); err != nil {
+	requireSPV := knownBinding == nil && port != nil
+	verFn := func(tok string) (*reputation.DealReceiptBinding, error) {
+		return VerifyEvidenceForReputation(ctx, tok, port, expectedNet, requireSPV)
+	}
+	binding, err := reputation.VerifyAttestationAt(att, reputation.VerifyOpts{
+		ExpectedNet:  expectedNet,
+		NowUnix:      time.Now().Unix(),
+		VerifyDeal:   verFn,
+		VerifyBox:    verFn,
+		VerifyFault:  verFn,
+		KnownBinding: knownBinding,
+	})
+	if err != nil {
 		return "", err
 	}
 	tok, err := reputation.EncodeAttestationToken(*att)
@@ -138,16 +436,27 @@ func SaveVerifiedAttestation(
 		return "", err
 	}
 	ont := reputation.NormalizeOntologyID(att.OntologyID)
+	lineage, _ := loadLineageAndCounterProofs(db, att.Net)
 	row := store.ReputationAttestationRow{
+		Net:             att.Net,
 		AttestHash:      att.AttestHash,
+		Seq:             att.Seq,
 		Role:            att.Role,
+		SubjectRole:     reputation.SubjectRoleFor(att.Role),
+		EvidenceKind:    att.EvidenceKind,
 		IssuerPub:       att.IssuerPub,
 		SubjectPub:      att.SubjectPub,
+		IssuerLineage:   lineage.RootOf(att.IssuerPub),
+		SubjectLineage:  lineage.RootOf(att.SubjectPub),
 		OntologyID:      ont,
 		DealID:          att.DealID,
 		DealReceiptHash: att.DealReceiptHash,
+		PaymentTxID:     binding.PaymentTxID,
+		PaymentVout:     binding.PaymentVout,
+		SettledSats:     att.SettledSats,
 		Token:           tok,
 		EvidenceHash:    att.EvidenceHash,
+		BlogsSeq:        att.BlogsSeq,
 		AccBP:           att.Scores.AccBP,
 		ConsBP:          att.Scores.ConsBP,
 		DispBP:          att.Scores.DispBP,
@@ -213,8 +522,9 @@ func (b *Broker) flushDirtyReputation() {
 	if b.engine != nil && b.engine.Policy() != nil {
 		pinned = b.engine.Policy().PreferredSellersMap()
 	}
+	netName := activeMarketNet(b.mem.Chain())
 	for _, ont := range onts {
-		if _, err := RecomputeReputationForOntology(b.mem.DB(), b.PubHex(), ont, pinned); err != nil {
+		if _, err := RecomputeReputationForNetOntology(b.mem.DB(), netName, b.PubHex(), ont, pinned); err != nil {
 			log.Printf("market: flush dirty reputation %s: %v", ont, err)
 		}
 	}
@@ -241,8 +551,7 @@ func (b *Broker) runStateFlusher(ctx context.Context) {
 	}
 }
 
-// RecordAndRecomputeAttestation verifies a signed nektarrep1.* attestation against its bilateral
-// nektardr1.* deal receipt, persists it in SQLite, and recomputes ontology-scoped EigenTrust + 6D vectors.
+// RecordAndRecomputeAttestation verifies a signed nektarrep2.* attestation, persists it, and recomputes role-scoped vectors.
 func RecordAndRecomputeAttestation(
 	db *store.DB,
 	selfPub string,
@@ -250,52 +559,24 @@ func RecordAndRecomputeAttestation(
 	knownBinding *reputation.DealReceiptBinding,
 	pinnedPeers map[string]bool,
 ) error {
-	if db == nil || att == nil {
-		return errors.New("market: db and attestation required")
-	}
-	if _, err := reputation.VerifyAttestation(att, VerifyDealReceiptForReputation, knownBinding); err != nil {
-		return err
-	}
-	tok, err := reputation.EncodeAttestationToken(*att)
+	ont, err := SaveVerifiedAttestation(db, att, knownBinding)
 	if err != nil {
 		return err
 	}
-	ont := reputation.NormalizeOntologyID(att.OntologyID)
-	row := store.ReputationAttestationRow{
-		AttestHash:      att.AttestHash,
-		Role:            att.Role,
-		IssuerPub:       att.IssuerPub,
-		SubjectPub:      att.SubjectPub,
-		OntologyID:      ont,
-		DealID:          att.DealID,
-		DealReceiptHash: att.DealReceiptHash,
-		Token:           tok,
-		EvidenceHash:    att.EvidenceHash,
-		AccBP:           att.Scores.AccBP,
-		ConsBP:          att.Scores.ConsBP,
-		DispBP:          att.Scores.DispBP,
-		PredBP:          att.Scores.PredBP,
-		CollabBP:        att.Scores.CollabBP,
-		ProvBP:          att.Scores.ProvBP,
-		CompositeBP:     att.Scores.CompositeBP,
-		CreatedAt:       att.Timestamp,
-	}
-	if err := db.SaveReputationAttestation(row); err != nil {
-		return err
-	}
-	if _, err := RecomputeReputationForOntology(db, selfPub, ont, pinnedPeers); err != nil {
+	if _, err := RecomputeReputationForNetOntology(db, att.Net, selfPub, ont, pinnedPeers); err != nil {
 		return err
 	}
 	if ont != reputation.GlobalOntologyID {
-		if _, err := RecomputeReputationForOntology(db, selfPub, reputation.GlobalOntologyID, pinnedPeers); err != nil {
+		if _, err := RecomputeReputationForNetOntology(db, att.Net, selfPub, reputation.GlobalOntologyID, pinnedPeers); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// EvaluateTrustForOntology runs Google Mangle stratified Datalog trust evaluation over local 6D vectors,
-// active checkpoint bonds, and operator pin/block preferences.
+// EvaluateTrustForOntology runs Google Mangle stratified Datalog trust evaluation over role-separated
+// Seller & Buyer 6D vectors, active checkpoint bonds, lineage-expanded contradictions, and operator overrides,
+// caching results strictly on the `*store.DB` instance (zero global pointer-keyed state).
 func EvaluateTrustForOntology(
 	db *store.DB,
 	selfPub string,
@@ -307,87 +588,91 @@ func EvaluateTrustForOntology(
 	ont := reputation.NormalizeOntologyID(ontologyID)
 	preferred, blocked, pinnedMap := pol.SellerLists()
 
-	// Fast-path cache when bonds & contradictions are empty (common quote/rank case) and reputation epoch is unchanged.
 	canCache := db != nil && len(bonds) == 0 && len(contradictions) == 0
 	var cacheKey string
-	curEpoch := trustCacheEpoch.Load()
+	var curEpoch uint64
+	nowMs := time.Now().UnixMilli()
 	if canCache {
+		curEpoch = db.TrustEpoch()
 		pSorted := append([]string(nil), preferred...)
 		bSorted := append([]string(nil), blocked...)
 		sort.Strings(pSorted)
 		sort.Strings(bSorted)
-		cacheKey = fmt.Sprintf("%p|%s|%s|%s|%s", db, selfPub, ont, strings.Join(pSorted, ","), strings.Join(bSorted, ","))
-		now := time.Now()
-		trustCacheMu.RLock()
-		if hit, ok := trustEvalCache[cacheKey]; ok && hit.epoch == curEpoch && now.Before(hit.expiresAt) {
-			vecsCopy := make(map[string]reputation.Vector6D, len(hit.vecs))
-			maps.Copy(vecsCopy, hit.vecs)
-			evalCopy := hit.eval
-			trustCacheMu.RUnlock()
-			return evalCopy, vecsCopy, nil
+		cacheKey = strings.Join([]string{selfPub, ont, strings.Join(pSorted, ","), strings.Join(bSorted, ",")}, "|")
+		if rawHit, ok := db.GetCachedTrust(cacheKey, nowMs); ok {
+			if hit, valid := rawHit.(cachedTrustEvalEntry); valid && hit.eval != nil {
+				vecsCopy := make(map[string]reputation.Vector6D, len(hit.vecs))
+				maps.Copy(vecsCopy, hit.vecs)
+				return hit.eval, vecsCopy, nil
+			}
 		}
-		trustCacheMu.RUnlock()
 	}
 
-	vecs := make(map[string]reputation.Vector6D)
+	sellerVecs := make(map[string]reputation.Vector6D)
+	var allRoleVecs []reputation.Vector6D
 	if db != nil {
-		rows, err := db.ListReputation6D(ont, 500)
-		if err == nil && len(rows) == 0 {
-			// Hydrate on demand from stored attestations if 6D table is not yet populated.
+		normNet := detectActiveStoreNet(db)
+		sRows, err := db.ListReputation6DForRole(normNet, ont, store.RepSubjectSeller, 500)
+		if err == nil && len(sRows) == 0 {
 			var rErr error
-			vecs, rErr = RecomputeReputationForOntology(db, selfPub, ont, pinnedMap)
+			sellerVecs, rErr = RecomputeReputationForNetOntology(db, normNet, selfPub, ont, pinnedMap)
 			if rErr != nil {
 				log.Printf("market: hydrate reputation %s: %v", ont, rErr)
 			}
-			curEpoch = trustCacheEpoch.Load()
+			curEpoch = db.TrustEpoch()
+			for _, v := range sellerVecs {
+				allRoleVecs = append(allRoleVecs, v)
+			}
 		} else if err == nil {
-			for _, r := range rows {
-				vecs[r.SubjectPub] = reputation.Vector6D{
-					SubjectPub:   r.SubjectPub,
-					OntologyID:   r.OntologyID,
-					AccBP:        r.AccBP,
-					ConsBP:       r.ConsBP,
-					DispBP:       r.DispBP,
-					PredBP:       r.PredBP,
-					CollabBP:     r.CollabBP,
-					ProvBP:       r.ProvBP,
-					EigenTrustBP: r.EigenTrustBP,
-					CompositeBP:  r.CompositeBP,
-					DirectDeals:  r.DirectDeals,
-					AttestCount:  r.AttestCount,
-					UpdatedAt:    r.UpdatedAt,
-				}
+			for _, r := range sRows {
+				v := rep6DRowToVector(r)
+				sellerVecs[r.SubjectPub] = v
+				allRoleVecs = append(allRoleVecs, v)
 			}
 		}
+		if bRows, bErr := db.ListReputation6DForRole(normNet, ont, store.RepSubjectBuyer, 500); bErr == nil {
+			for _, r := range bRows {
+				allRoleVecs = append(allRoleVecs, rep6DRowToVector(r))
+			}
+		}
+		lineage, _ := loadLineageAndCounterProofs(db, normNet)
+		contradictions = lineage.ExpandContradictions(contradictions)
 	}
 
-	vecSlice := make([]reputation.Vector6D, 0, len(vecs))
-	for _, v := range vecs {
-		vecSlice = append(vecSlice, v)
-	}
-	eval, err := reputation.EvaluateMangleTrust(ont, vecSlice, bonds, contradictions, preferred, blocked, reputation.TrustThresholds{})
+	eval, err := reputation.EvaluateMangleTrust(ont, allRoleVecs, bonds, contradictions, preferred, blocked, reputation.TrustThresholds{})
 	if err != nil {
-		return nil, vecs, err
+		return nil, sellerVecs, err
 	}
 	if canCache && eval != nil {
-		vecsSnap := make(map[string]reputation.Vector6D, len(vecs))
-		maps.Copy(vecsSnap, vecs)
-		trustCacheMu.Lock()
-		if len(trustEvalCache) >= 512 {
-			clear(trustEvalCache)
-		}
-		trustEvalCache[cacheKey] = cachedTrustEvalEntry{
-			eval:      eval,
-			vecs:      vecsSnap,
-			epoch:     curEpoch,
-			expiresAt: time.Now().Add(10 * time.Second),
-		}
-		trustCacheMu.Unlock()
+		vecsSnap := make(map[string]reputation.Vector6D, len(sellerVecs))
+		maps.Copy(vecsSnap, sellerVecs)
+		db.SetCachedTrust(cacheKey, cachedTrustEvalEntry{eval: eval, vecs: vecsSnap}, curEpoch, nowMs+10_000)
 	}
-	return eval, vecs, nil
+	return eval, sellerVecs, nil
 }
 
-// PublishAttestation broadcasts a signed `nektarrep1.*` attestation onto the 16-lane overlay (`nkt1` kind=4).
+func rep6DRowToVector(r store.Reputation6DRow) reputation.Vector6D {
+	return reputation.Vector6D{
+		SubjectPub:           r.SubjectPub,
+		OntologyID:           r.OntologyID,
+		SubjectRole:          r.SubjectRole,
+		AccBP:                r.AccBP,
+		ConsBP:               r.ConsBP,
+		DispBP:               r.DispBP,
+		PredBP:               r.PredBP,
+		CollabBP:             r.CollabBP,
+		ProvBP:               r.ProvBP,
+		EigenTrustBP:         r.EigenTrustBP,
+		CompositeBP:          r.CompositeBP,
+		DirectDeals:          r.DirectDeals,
+		AttestCount:          r.AttestCount,
+		UniqueCounterparties: r.UniqueCounterparties,
+		SettledVolumeSats:    r.SettledVolumeSats,
+		UpdatedAt:            r.UpdatedAt,
+	}
+}
+
+// PublishAttestation broadcasts a signed `nektarrep2.*` attestation onto the 16-lane overlay (`nkt1` kind=4).
 func (b *Broker) PublishAttestation(ctx context.Context, att reputation.Attestation, domains []string) error {
 	if b == nil || b.disc == nil || b.engine == nil || b.engine.signer == nil {
 		return nil
@@ -439,7 +724,7 @@ func (b *Broker) PublishAttestation(ctx context.Context, att reputation.Attestat
 	return err
 }
 
-// EmitPostDealAttestation signs, persists, recomputes EigenTrust, and publishes a bilateral nektarrep1.* attestation.
+// EmitPostDealAttestation signs, persists, logs to blogs, recomputes EigenTrust, and publishes a bilateral nektarrep2.* attestation.
 func (e *Engine) EmitPostDealAttestation(
 	ctx context.Context,
 	role string,
@@ -448,15 +733,39 @@ func (e *Engine) EmitPostDealAttestation(
 	scores reputation.Vector6D,
 	domains []string,
 ) (string, error) {
+	return e.EmitPostDealAttestationWithSeq(ctx, role, 1, dr, ontologyID, scores, domains)
+}
+
+// EmitPostDealAttestationWithSeq emits a bilateral nektarrep2.* attestation with an explicit monotonic Seq.
+func (e *Engine) EmitPostDealAttestationWithSeq(
+	ctx context.Context,
+	role string,
+	seq uint32,
+	dr DealReceipt,
+	ontologyID string,
+	scores reputation.Vector6D,
+	domains []string,
+) (string, error) {
 	if e == nil || e.mem == nil || e.mem.DB() == nil {
 		return "", errors.New("market: memory db unavailable")
+	}
+	netName := activeMarketNet(e.mem.Chain())
+	if dr.Net == "" {
+		dr.Net = netName
+	}
+	if dr.PriceSats == 0 {
+		return "", errors.New("market: zero-satoshi deal cannot emit reputation attestation")
 	}
 	digest, err := DealReceiptDigest(dr)
 	if err != nil {
 		return "", err
 	}
 	drHash := hex.EncodeToString(digest)
-	drTok, _ := EncodeDealReceiptToken(dr)
+	isBilateral := VerifyDealReceiptForNetwork(dr, netName, true).Bilateral
+	var drTok string
+	if isBilateral {
+		drTok, _ = EncodeDealReceiptToken(dr)
+	}
 
 	issuerPub := strings.ToLower(strings.TrimSpace(e.salePubHex()))
 	subjectPub := strings.ToLower(strings.TrimSpace(dr.SellerPub))
@@ -464,12 +773,17 @@ func (e *Engine) EmitPostDealAttestation(
 		subjectPub = strings.ToLower(strings.TrimSpace(dr.BuyerPub))
 	}
 	if issuerPub == "" || subjectPub == "" || issuerPub == subjectPub {
-		return "", errors.New("market: invalid bilateral issuer/subject for attestation")
+		return "", errors.New("market: invalid or self-referential attestation parties")
 	}
-
+	if seq == 0 {
+		seq = 1
+	}
 	ont := reputation.NormalizeOntologyID(ontologyID)
 	att := reputation.Attestation{
-		Version:          1,
+		Version:          reputation.AttestationVersion,
+		Net:              netName,
+		Seq:              seq,
+		EvidenceKind:     reputation.EvidenceBilateralDeal,
 		Role:             role,
 		IssuerPub:        issuerPub,
 		SubjectPub:       subjectPub,
@@ -477,6 +791,7 @@ func (e *Engine) EmitPostDealAttestation(
 		DealID:           dr.DealID,
 		DealReceiptHash:  drHash,
 		DealReceiptToken: drTok,
+		SettledSats:      dr.PriceSats,
 		Scores:           scores,
 		AdvisoryNote:     reputation.AdvisoryReputationNote,
 		Timestamp:        time.Now().Unix(),
@@ -486,14 +801,40 @@ func (e *Engine) EmitPostDealAttestation(
 	}); err != nil {
 		return "", err
 	}
+	if blogsSeq, aErr := CommitAttestationAudit(ctx, e.mem, AttestationAuditEntry{
+		Net:             netName,
+		AttestHash:      att.AttestHash,
+		Seq:             att.Seq,
+		EvidenceKind:    att.EvidenceKind,
+		Role:            att.Role,
+		IssuerPub:       att.IssuerPub,
+		SubjectPub:      att.SubjectPub,
+		OntologyID:      ont,
+		DealID:          att.DealID,
+		DealReceiptHash: drHash,
+		SettledSats:     att.SettledSats,
+		CompositeBP:     att.Scores.CompositeBP,
+		DispBP:          att.Scores.DispBP,
+		Timestamp:       att.Timestamp,
+	}); aErr == nil && blogsSeq > 0 {
+		att.BlogsSeq = blogsSeq
+		_ = reputation.SignAttestation(&att, issuerPub, func(d []byte) ([]byte, error) {
+			return e.signSaleDigest(ctx, d)
+		})
+	}
+
 	binding := &reputation.DealReceiptBinding{
-		DealID:      dr.DealID,
-		ReceiptHash: drHash,
-		BuyerPub:    strings.ToLower(strings.TrimSpace(dr.BuyerPub)),
-		SellerPub:   strings.ToLower(strings.TrimSpace(dr.SellerPub)),
-		OntologyID:  ont,
-		PriceSats:   dr.PriceSats,
-		SettledAt:   dr.SettledAt,
+		Net:          netName,
+		EvidenceKind: reputation.EvidenceBilateralDeal,
+		DealID:       dr.DealID,
+		ReceiptHash:  drHash,
+		BuyerPub:     strings.ToLower(strings.TrimSpace(dr.BuyerPub)),
+		SellerPub:    strings.ToLower(strings.TrimSpace(dr.SellerPub)),
+		OntologyID:   ont,
+		PaymentTxID:  strings.ToLower(strings.TrimSpace(dr.PaymentTxID)),
+		PaymentVout:  dr.PaymentOutputIndex,
+		PriceSats:    dr.PriceSats,
+		SettledAt:    dr.SettledAt,
 	}
 	var pinned map[string]bool
 	if e.policy != nil {
@@ -506,12 +847,15 @@ func (e *Engine) EmitPostDealAttestation(
 	if err != nil {
 		return "", err
 	}
-	if br := e.getBroker(); br != nil {
-		br.spawnTracked(10*time.Second, func(pCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
-			if err := br.PublishAttestation(pCtx, att, domains); err != nil {
-				log.Printf("market: publish attestation %s: %v", att.AttestHash, err)
-			}
-		})
+	// Only broadcast to the public overlay when backed by a genuinely bilateral receipt + SPV payment proof!
+	if isBilateral && len(dr.PaymentBEEF) > 0 {
+		if br := e.getBroker(); br != nil {
+			br.spawnTracked(10*time.Second, func(pCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
+				if err := br.PublishAttestation(pCtx, att, domains); err != nil {
+					log.Printf("market: publish attestation %s: %v", att.AttestHash, err)
+				}
+			})
+		}
 	}
 	return tok, nil
 }
@@ -537,7 +881,7 @@ func (e *Engine) resolveDealForTaskOutcome(dealID string) (store.DealRecord, err
 }
 
 // RecordTaskOutcomeAndReRate applies a downstream task pass/fail signal (`nektar hook outcome`) to
-// the latest (or specified) settled buyer deal, updates r_pred, persists the outcome, and emits an updated nektarrep1.* rating.
+// the specified settled buyer deal's OWN prior attestation (bumping Seq+1 rather than copying global multi-deal averages).
 func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, exitCode int, note string) (*store.Reputation6DRow, error) {
 	if e == nil || e.mem == nil || e.mem.DB() == nil {
 		return nil, errors.New("market: memory db unavailable")
@@ -550,6 +894,9 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 	var dr DealReceipt
 	if len(rec.DealReceiptJSON) > 0 {
 		_ = json.Unmarshal(rec.DealReceiptJSON, &dr)
+	}
+	if len(dr.PaymentBEEF) == 0 && len(rec.PaymentBEEF) > 0 {
+		dr.PaymentBEEF = rec.PaymentBEEF
 	}
 	var chosen bstack.OfferAd
 	if len(rec.ChosenOfferJSON) > 0 {
@@ -574,47 +921,56 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 		return nil, err
 	}
 
-	prevRow, _ := e.mem.DB().GetReputation6D(subjectPub, ontID) //nolint:contextcheck // external non-ctx dependency
-	prevVec := reputation.Vector6D{
-		SubjectPub: subjectPub,
-		OntologyID: ontID,
-		AccBP:      prevRow.AccBP,
-		ConsBP:     prevRow.ConsBP,
-		DispBP:     prevRow.DispBP,
-		PredBP:     prevRow.PredBP,
-		CollabBP:   prevRow.CollabBP,
-		ProvBP:     prevRow.ProvBP,
+	netName := activeMarketNet(e.mem.Chain())
+	issuerPub := strings.ToLower(strings.TrimSpace(e.salePubHex()))
+	nextSeq := uint32(2)
+	prevVec := reputation.EvaluatePurchasedFragment(reputation.BuyerEvalInput{
+		SellerPub: subjectPub, OntologyID: ontID, SPVVerified: true, MPEVerified: true,
+	})
+	if ownPrev, oErr := e.mem.DB().GetOwnAttestationForDeal(netName, issuerPub, rec.DealID, reputation.RoleBuyerRatesSeller); oErr == nil { //nolint:contextcheck // external non-ctx dependency
+		nextSeq = ownPrev.Seq + 1
+		prevVec = reputation.Vector6D{
+			SubjectPub:  subjectPub,
+			OntologyID:  ontID,
+			SubjectRole: reputation.SubjectRoleSeller,
+			AccBP:       ownPrev.AccBP,
+			ConsBP:      ownPrev.ConsBP,
+			DispBP:      ownPrev.DispBP,
+			PredBP:      ownPrev.PredBP,
+			CollabBP:    ownPrev.CollabBP,
+			ProvBP:      ownPrev.ProvBP,
+		}
 	}
-	if prevVec.AccBP == 0 && prevVec.DispBP == 0 {
-		prevVec = reputation.EvaluatePurchasedFragment(reputation.BuyerEvalInput{
-			SellerPub: subjectPub, OntologyID: ontID, SPVVerified: true, MPEVerified: true,
-		})
-	}
+
 	updated := reputation.ApplyTaskOutcome(prevVec, exitCode)
-	if dr.DealID != "" && dr.SellerPub != "" && dr.BuyerPub != "" {
-		if _, err := e.EmitPostDealAttestation(ctx, reputation.RoleBuyerRatesSeller, dr, ontID, updated, dr.Domains); err != nil {
+	if dr.DealID != "" && dr.SellerPub != "" && dr.BuyerPub != "" && dr.PriceSats > 0 {
+		if _, err := e.EmitPostDealAttestationWithSeq(ctx, reputation.RoleBuyerRatesSeller, nextSeq, dr, ontID, updated, dr.Domains); err != nil {
 			return nil, err
 		}
 	} else {
-		if err := e.mem.DB().UpsertReputation6D(store.Reputation6DRow{ //nolint:contextcheck // external non-ctx dependency
-			SubjectPub:   subjectPub,
-			OntologyID:   ontID,
-			AccBP:        updated.AccBP,
-			ConsBP:       updated.ConsBP,
-			DispBP:       updated.DispBP,
-			PredBP:       updated.PredBP,
-			CollabBP:     updated.CollabBP,
-			ProvBP:       updated.ProvBP,
-			EigenTrustBP: prevRow.EigenTrustBP,
-			CompositeBP:  updated.CompositeBP,
-			DirectDeals:  prevRow.DirectDeals,
-			AttestCount:  prevRow.AttestCount + 1,
-			UpdatedAt:    time.Now().Unix(),
+		prev6D, _ := e.mem.DB().GetReputation6DForRole(netName, subjectPub, ontID, store.RepSubjectSeller) //nolint:contextcheck // external non-ctx dependency
+		if err := e.mem.DB().UpsertReputation6D(store.Reputation6DRow{                                      //nolint:contextcheck // external non-ctx dependency
+			Net:               netName,
+			SubjectPub:        subjectPub,
+			OntologyID:        ontID,
+			SubjectRole:       store.RepSubjectSeller,
+			AccBP:             updated.AccBP,
+			ConsBP:            updated.ConsBP,
+			DispBP:            updated.DispBP,
+			PredBP:            updated.PredBP,
+			CollabBP:          updated.CollabBP,
+			ProvBP:            updated.ProvBP,
+			EigenTrustBP:      prev6D.EigenTrustBP,
+			CompositeBP:       updated.CompositeBP,
+			DirectDeals:       max(1, prev6D.DirectDeals),
+			AttestCount:       max(1, prev6D.AttestCount),
+			SettledVolumeSats: max(rec.PriceSats, prev6D.SettledVolumeSats),
+			UpdatedAt:         time.Now().Unix(),
 		}); err != nil {
 			return nil, err
 		}
 	}
-	row, err := e.mem.DB().GetReputation6D(subjectPub, ontID) //nolint:contextcheck // external non-ctx dependency
+	row, err := e.mem.DB().GetReputation6DForRole(netName, subjectPub, ontID, store.RepSubjectSeller) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
 		return nil, err
 	}

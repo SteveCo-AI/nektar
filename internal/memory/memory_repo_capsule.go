@@ -270,6 +270,7 @@ func (s *Service) buildMemoryCapsule(
 	}
 	return &memrepo.MemoryCapsule{
 		Format:            memrepo.CapsuleFormatVersion,
+		Network:           s.port.Network(),
 		Repo:              repo,
 		Branch:            brName,
 		GenesisPub:        genPub,
@@ -492,6 +493,7 @@ func (s *Service) buildSingleFragmentCapsule(ctx context.Context, shard string, 
 	commits := []memrepo.CommitObject{c}
 	return &memrepo.MemoryCapsule{
 		Format:         memrepo.CapsuleFormatVersion,
+		Network:        s.port.Network(),
 		Repo:           shard,
 		Branch:         memrepo.DefaultBranch,
 		GenesisPub:     genPub,
@@ -1140,6 +1142,13 @@ func (s *Service) verifyCapsuleForImport(
 	targetRepo, dstBranch string,
 	mergeIntoMain bool,
 ) (*memrepo.CapsuleVerifyReport, *CapsuleImportResult, error) {
+	if capObj != nil && capObj.Network != "" && s.port != nil {
+		activeNet := core.NormalizeNetwork(s.port.Network())
+		capNet := core.NormalizeNetwork(capObj.Network)
+		if activeNet != "" && activeNet != "memory" && capNet != "" && capNet != "memory" && activeNet != capNet {
+			return nil, nil, fmt.Errorf("%w: .nkt capsule network %q cannot be imported into %q node", core.ErrCrossNetworkArtifact, capNet, activeNet)
+		}
+	}
 	if preVer != nil && preVer.OK {
 		return preVer, nil, nil
 	}

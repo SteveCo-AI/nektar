@@ -2,7 +2,9 @@ package market
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/lightwebinc/bcommon/cbor"
 
@@ -11,16 +13,14 @@ import (
 	"github.com/kryptokrates/nektar/internal/policy"
 )
 
-// MaxDealReceiptTokenBytes caps incoming nektardr1.* tokens before base64/CBOR decoding.
-const MaxDealReceiptTokenBytes = 64 << 10
+// MaxDealReceiptTokenBytes caps incoming nektardr2.* tokens before base64/CBOR decoding (includes SPV PaymentBEEF).
+const MaxDealReceiptTokenBytes = 96 << 10
 
-var dealReceiptKnownKeys = core.KnownKeyRange(1, 22)
+var dealReceiptKnownKeys = core.KnownKeyRange(1, 26)
 
-// EncodeDealReceiptCBOR encodes r into pure RFC 8949 CDE CBOR (integer keys 1..22).
+// EncodeDealReceiptCBOR encodes r into pure RFC 8949 CDE CBOR (integer keys 1..26).
 func EncodeDealReceiptCBOR(r DealReceipt) ([]byte, error) {
-	if r.Version == 0 {
-		r.Version = 1
-	}
+	r.normalizeDefaults()
 	m := cbor.Map{
 		{Key: uint64(1), Val: uint64(r.Version)},
 		{Key: uint64(2), Val: r.DealID},
@@ -33,6 +33,7 @@ func EncodeDealReceiptCBOR(r DealReceipt) ([]byte, error) {
 		{Key: uint64(15), Val: r.KeyCommitment},
 		{Key: uint64(18), Val: r.FieldsRoot},
 		{Key: uint64(19), Val: r.SettledAt},
+		{Key: uint64(23), Val: r.Net},
 	}
 	if len(r.Domains) > 0 {
 		m = append(m, cbor.Pair{Key: uint64(6), Val: core.CBORStringsVal(r.Domains)})
@@ -70,6 +71,15 @@ func EncodeDealReceiptCBOR(r DealReceipt) ([]byte, error) {
 	}
 	if r.AdvisoryNote != "" {
 		m = append(m, cbor.Pair{Key: uint64(22), Val: r.AdvisoryNote})
+	}
+	if len(r.PaymentBEEF) > 0 {
+		m = append(m, cbor.Pair{Key: uint64(24), Val: r.PaymentBEEF})
+	}
+	if r.PayeePub != "" {
+		m = append(m, cbor.Pair{Key: uint64(25), Val: r.PayeePub})
+	}
+	if r.PayeeSig != "" {
+		m = append(m, cbor.Pair{Key: uint64(26), Val: r.PayeeSig})
 	}
 	return core.EncodeCBOR(m)
 }
@@ -173,7 +183,7 @@ func decodeNMUSpecCBOR(nv any) (*nmu.Spec, error) {
 	return sp, nil
 }
 
-// DecodeDealReceiptCBOR strictly decodes an RFC 8949 CDE CBOR DealReceipt.
+// DecodeDealReceiptCBOR strictly decodes an RFC 8949 CDE CBOR v2 DealReceipt.
 func DecodeDealReceiptCBOR(raw []byte) (*DealReceipt, error) {
 	v, err := core.DecodeCBOR(raw)
 	if err != nil {
@@ -188,7 +198,17 @@ func DecodeDealReceiptCBOR(raw []byte) (*DealReceipt, error) {
 	if err != nil {
 		return nil, err
 	}
+	if int(ver) != DealReceiptVersion {
+		return nil, fmt.Errorf("deal-receipt: unsupported version %d (want %d)", ver, DealReceiptVersion)
+	}
 	r.Version = int(ver)
+	if r.Net, err = core.CBORText(m, 23); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(r.Net) == "" {
+		return nil, errors.New("deal-receipt: missing net field")
+	}
+	r.Net = core.NormalizeNetwork(r.Net)
 	if r.DealID, err = core.CBORText(m, 2); err != nil {
 		return nil, err
 	}
@@ -262,6 +282,15 @@ func DecodeDealReceiptCBOR(raw []byte) (*DealReceipt, error) {
 		return nil, err
 	}
 	if r.AdvisoryNote, err = core.CBORText(m, 22); err != nil {
+		return nil, err
+	}
+	if r.PaymentBEEF, err = core.CBORBytes(m, 24); err != nil {
+		return nil, err
+	}
+	if r.PayeePub, err = core.CBORText(m, 25); err != nil {
+		return nil, err
+	}
+	if r.PayeeSig, err = core.CBORText(m, 26); err != nil {
 		return nil, err
 	}
 	return &r, nil

@@ -6,29 +6,56 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/lightwebinc/bcommon/cbor"
 
 	"github.com/kryptokrates/nektar/internal/core"
 )
 
-// Attestation is a canonical RFC 8949 CBOR bilateral reputation attestation (`nektarrep1.*`),
-// cryptographically bound to a verified bilateral deal receipt (`nektardr1.*`).
+// Attestation is a canonical RFC 8949 CBOR reputation attestation (`nektarrep2.*`),
+// cryptographically bound to verified on-chain BSV settlement (`nektardr2.*`, `nektarx1.*`, or `nektarfault1.*`).
 type Attestation struct {
 	Version          uint64   `json:"v"`
-	Role             string   `json:"role"` // buyer_rates_seller | seller_rates_buyer
+	Net              string   `json:"net"`
+	Seq              uint32   `json:"seq"`
+	EvidenceKind     uint8    `json:"evidenceKind"` // 1=bilateral_deal, 2=bilateral_box, 3=unilateral_fault
+	Role             string   `json:"role"`         // buyer_rates_seller | buyer_rates_box_seller | buyer_unilateral_fault | seller_rates_buyer
 	IssuerPub        string   `json:"issuerPub"`
 	SubjectPub       string   `json:"subjectPub"`
 	OntologyID       string   `json:"ontologyId"`
 	DealID           string   `json:"dealId"`
 	DealReceiptHash  string   `json:"dealReceiptHash"`
-	DealReceiptToken string   `json:"dealReceiptToken,omitempty"`
+	DealReceiptToken string   `json:"dealReceiptToken,omitempty"` // nektardr2.*, nektarx1.*, or nektarfault1.*
+	SettledSats      uint64   `json:"settledSats"`
 	Scores           Vector6D `json:"scores"`
 	EvidenceHash     string   `json:"evidenceHash,omitempty"`
+	BlogsSeq         uint64   `json:"blogsSeq,omitempty"`
 	AdvisoryNote     string   `json:"advisoryNote"`
 	Timestamp        int64    `json:"ts"`
 	SigHex           string   `json:"sig,omitempty"`
 	AttestHash       string   `json:"attestHash,omitempty"`
+}
+
+// VerifyOpts configures strict network, clock-skew, and evidence-verifier checks for VerifyAttestationAt.
+type VerifyOpts struct {
+	ExpectedNet  string
+	NowUnix      int64
+	VerifyDeal   DealReceiptVerifier
+	VerifyBox    DealReceiptVerifier
+	VerifyFault  DealReceiptVerifier
+	KnownBinding *DealReceiptBinding
+}
+
+func defaultEvidenceKindForRole(role string) uint8 {
+	switch role {
+	case RoleBuyerRatesBoxSeller:
+		return EvidenceBilateralBox
+	case RoleBuyerUnilateralFault:
+		return EvidenceUnilateralFault
+	default:
+		return EvidenceBilateralDeal
+	}
 }
 
 func validateAttestationBody(a *Attestation) error {
@@ -36,14 +63,38 @@ func validateAttestationBody(a *Attestation) error {
 		return errors.New("reputation: nil attestation")
 	}
 	if a.Version == 0 {
-		a.Version = 1
+		a.Version = AttestationVersion
 	}
-	if a.Version != 1 {
-		return fmt.Errorf("reputation: unsupported attestation version %d", a.Version)
+	if a.Version != AttestationVersion {
+		return fmt.Errorf("reputation: unsupported attestation version %d (want %d)", a.Version, AttestationVersion)
 	}
-	if a.Role != RoleBuyerRatesSeller && a.Role != RoleSellerRatesBuyer {
+	a.Net = core.NormalizeNetworkDefault(a.Net)
+	if a.Seq == 0 {
+		a.Seq = 1
+	}
+	if !IsValidRole(a.Role) {
 		return fmt.Errorf("reputation: invalid role %q", a.Role)
 	}
+	if a.EvidenceKind == 0 {
+		a.EvidenceKind = defaultEvidenceKindForRole(a.Role)
+	}
+	switch a.EvidenceKind {
+	case EvidenceBilateralDeal:
+		if a.Role != RoleBuyerRatesSeller && a.Role != RoleSellerRatesBuyer {
+			return fmt.Errorf("reputation: role %q incompatible with bilateral deal evidence", a.Role)
+		}
+	case EvidenceBilateralBox:
+		if a.Role != RoleBuyerRatesBoxSeller {
+			return fmt.Errorf("reputation: role %q incompatible with WASM box evidence", a.Role)
+		}
+	case EvidenceUnilateralFault:
+		if a.Role != RoleBuyerUnilateralFault {
+			return fmt.Errorf("reputation: role %q incompatible with unilateral fault evidence", a.Role)
+		}
+	default:
+		return fmt.Errorf("reputation: invalid evidenceKind %d", a.EvidenceKind)
+	}
+
 	a.IssuerPub = strings.ToLower(strings.TrimSpace(a.IssuerPub))
 	a.SubjectPub = strings.ToLower(strings.TrimSpace(a.SubjectPub))
 	if _, _, err := core.ParseStrictCompressedPubKey(a.IssuerPub); err != nil {
@@ -67,6 +118,10 @@ func validateAttestationBody(a *Attestation) error {
 	if _, err := hex.DecodeString(a.DealReceiptHash); err != nil {
 		return fmt.Errorf("reputation: invalid dealReceiptHash hex: %w", err)
 	}
+	if a.SettledSats == 0 {
+		return errors.New("reputation: zero-satoshi settlement cannot mint reputation (settledSats > 0 required)")
+	}
+
 	for name, val := range map[string]int64{
 		"accBp":    a.Scores.AccBP,
 		"consBp":   a.Scores.ConsBP,
@@ -83,8 +138,12 @@ func validateAttestationBody(a *Attestation) error {
 		a.Scores.AccBP, a.Scores.ConsBP, a.Scores.DispBP,
 		a.Scores.PredBP, a.Scores.CollabBP, a.Scores.ProvBP,
 	)
+	if a.EvidenceKind == EvidenceUnilateralFault && (a.Scores.CompositeBP > 3000 || a.Scores.DispBP > 2500) {
+		return errors.New("reputation: unilateral fault attestation cannot carry positive trust scores")
+	}
 	a.Scores.SubjectPub = a.SubjectPub
 	a.Scores.OntologyID = a.OntologyID
+	a.Scores.SubjectRole = SubjectRoleFor(a.Role)
 	if strings.TrimSpace(a.AdvisoryNote) == "" {
 		a.AdvisoryNote = AdvisoryReputationNote
 	}
@@ -104,7 +163,7 @@ func validateAttestationBody(a *Attestation) error {
 }
 
 func attestationBodyPairs(a Attestation) cbor.Map {
-	return cbor.Map{
+	m := cbor.Map{
 		{Key: uint64(1), Val: a.Version},
 		{Key: uint64(2), Val: a.Role},
 		{Key: uint64(3), Val: a.IssuerPub},
@@ -121,26 +180,32 @@ func attestationBodyPairs(a Attestation) cbor.Map {
 		{Key: uint64(14), Val: a.EvidenceHash},
 		{Key: uint64(15), Val: a.AdvisoryNote},
 		{Key: uint64(16), Val: uint64(a.Timestamp)},
+		{Key: uint64(19), Val: a.Net},
+		{Key: uint64(20), Val: uint64(a.Seq)},
+		{Key: uint64(21), Val: uint64(a.EvidenceKind)},
+		{Key: uint64(22), Val: a.SettledSats},
 	}
+	if a.BlogsSeq > 0 {
+		m = append(m, cbor.Pair{Key: uint64(23), Val: a.BlogsSeq})
+	}
+	return m
 }
 
-// EncodeAttestationBodyCBOR encodes the unsigned canonical RFC 8949 CBOR attestation body.
-
-// AttestationDigest returns DSHA256(TagRepAttestV1 || CanonicalCBOR(body)).
+// AttestationDigest returns DSHA256(TagRepAttestV2 || CanonicalCBOR(body)).
 func AttestationDigest(a Attestation) ([]byte, error) {
 	if err := validateAttestationBody(&a); err != nil {
 		return nil, err
 	}
-	return core.HashCBOR(core.TagRepAttestV1, attestationBodyPairs(a))
+	return core.HashCBOR(core.TagRepAttestV2, attestationBodyPairs(a))
 }
 
-// SignAttestation canonicalizes a, computes its CBOR digest, and signs it via the wallet digest signer.
+// SignAttestation canonicalizes a, computes its v2 CBOR digest, and signs it via the wallet digest signer.
 func SignAttestation(a *Attestation, issuerPubHex string, signDigest func(digest []byte) ([]byte, error)) error {
 	if a == nil || signDigest == nil {
 		return errors.New("reputation: attestation and signer are required")
 	}
 	if a.Version == 0 {
-		a.Version = 1
+		a.Version = AttestationVersion
 	}
 	if issuerPubHex != "" {
 		a.IssuerPub = issuerPubHex
@@ -164,7 +229,7 @@ func SignAttestation(a *Attestation, issuerPubHex string, signDigest func(digest
 	return nil
 }
 
-// EncodeAttestationToken serializes a signed Attestation into a compact `nektarrep1.<base64url>` canonical CBOR token.
+// EncodeAttestationToken serializes a signed Attestation into a compact `nektarrep2.<base64url>` canonical CBOR token.
 func EncodeAttestationToken(a Attestation) (string, error) {
 	if err := validateAttestationBody(&a); err != nil {
 		return "", err
@@ -185,10 +250,10 @@ func EncodeAttestationToken(a Attestation) (string, error) {
 	return TokenPrefix + base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
-// MaxAttestationTokenBytes caps incoming nektarrep1.* token length before base64/CBOR decoding.
-const MaxAttestationTokenBytes = 16 << 10
+// MaxAttestationTokenBytes caps incoming nektarrep2.* token length before base64/CBOR decoding (includes embedded SPV BEEF).
+const MaxAttestationTokenBytes = 64 << 10
 
-var attestationTokenKnownKeys = core.KnownKeyRange(1, 18)
+var attestationTokenKnownKeys = core.KnownKeyRange(1, 24)
 
 type cborMapReader struct {
 	m   map[uint64]cbor.Value
@@ -227,8 +292,7 @@ func (r *cborMapReader) u64(k uint64) uint64 {
 	return u
 }
 
-// DecodeAttestationToken strictly decodes a `nektarrep1.<base64url>` canonical CBOR token,
-// enforcing an upfront size cap and Nektar's critical (even) / non-critical (odd) unknown-key rule.
+// DecodeAttestationToken strictly decodes a `nektarrep2.<base64url>` canonical CBOR token.
 func DecodeAttestationToken(token string) (*Attestation, error) {
 	tok := strings.TrimSpace(token)
 	if len(tok) > MaxAttestationTokenBytes {
@@ -268,10 +332,17 @@ func DecodeAttestationToken(token string) (*Attestation, error) {
 	note := rd.str(15)
 	ts := rd.u64(16)
 	drTok := rd.str(18)
+	netName := rd.str(19)
+	seq := rd.u64(20)
+	evKind := rd.u64(21)
+	settledSats := rd.u64(22)
+	blogsSeq := rd.u64(23)
 	if rd.err != nil {
 		return nil, rd.err
 	}
-
+	if strings.TrimSpace(netName) == "" {
+		return nil, errors.New("reputation: attestation missing net field")
+	}
 	sigVal, ok := um[17]
 	if !ok {
 		return nil, errors.New("reputation: missing signature field")
@@ -283,6 +354,9 @@ func DecodeAttestationToken(token string) (*Attestation, error) {
 
 	a := &Attestation{
 		Version:          ver,
+		Net:              netName,
+		Seq:              uint32(seq),
+		EvidenceKind:     uint8(evKind),
 		Role:             role,
 		IssuerPub:        issuer,
 		SubjectPub:       subject,
@@ -290,18 +364,21 @@ func DecodeAttestationToken(token string) (*Attestation, error) {
 		DealID:           dealID,
 		DealReceiptHash:  drHash,
 		DealReceiptToken: drTok,
+		SettledSats:      settledSats,
 		Scores: Vector6D{
-			SubjectPub: subject,
-			OntologyID: ontID,
-			AccBP:      int64(acc),
-			ConsBP:     int64(cons),
-			DispBP:     int64(disp),
-			PredBP:     int64(pred),
-			CollabBP:   int64(collab),
-			ProvBP:     int64(prov),
-			UpdatedAt:  int64(ts),
+			SubjectPub:  subject,
+			OntologyID:  ontID,
+			SubjectRole: SubjectRoleFor(role),
+			AccBP:       int64(acc),
+			ConsBP:      int64(cons),
+			DispBP:      int64(disp),
+			PredBP:      int64(pred),
+			CollabBP:    int64(collab),
+			ProvBP:      int64(prov),
+			UpdatedAt:   int64(ts),
 		},
 		EvidenceHash: evHash,
+		BlogsSeq:     blogsSeq,
 		AdvisoryNote: note,
 		Timestamp:    int64(ts),
 		SigHex:       hex.EncodeToString(sigBytes),
@@ -317,17 +394,33 @@ func DecodeAttestationToken(token string) (*Attestation, error) {
 	return a, nil
 }
 
-// VerifyAttestation cryptographically verifies an attestation's signature, schema invariants,
-// anti-self-rating invariant, and bilateral deal receipt binding (fail-closed if unbound).
-// Callers may supply either knownBinding (from a locally verified settled deal) or verifyDeal
-// (to verify the embedded nektardr1.* token offline).
+// VerifyAttestation verifies a against wall-clock time and the supplied evidence verifier / binding.
 func VerifyAttestation(a *Attestation, verifyDeal DealReceiptVerifier, knownBinding *DealReceiptBinding) (*DealReceiptBinding, error) {
+	return VerifyAttestationAt(a, VerifyOpts{
+		NowUnix:      time.Now().Unix(),
+		VerifyDeal:   verifyDeal,
+		VerifyBox:    verifyDeal,
+		VerifyFault:  verifyDeal,
+		KnownBinding: knownBinding,
+	})
+}
+
+// VerifyAttestationAt cryptographically verifies an attestation's signature, strict clock-skew bounds,
+// cross-network isolation, and on-chain settlement binding (`nektardr2.*`, `nektarx1.*`, or `nektarfault1.*`).
+func VerifyAttestationAt(a *Attestation, opts VerifyOpts) (*DealReceiptBinding, error) {
 	if err := validateAttestationBody(a); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(a.AdvisoryNote) == "" {
 		return nil, errors.New("reputation: missing honesty advisory note")
 	}
+	if opts.ExpectedNet != "" && !netsMatchForRep(opts.ExpectedNet, a.Net) {
+		return nil, fmt.Errorf("%w: attestation net %q != expected %q", core.ErrCrossNetworkArtifact, a.Net, opts.ExpectedNet)
+	}
+	if opts.NowUnix > 0 && a.Timestamp > opts.NowUnix+MaxClockSkewSec {
+		return nil, fmt.Errorf("reputation: future attestation timestamp %d exceeds now %d + skew %ds", a.Timestamp, opts.NowUnix, MaxClockSkewSec)
+	}
+
 	pub, _, err := core.ParseStrictCompressedPubKey(a.IssuerPub)
 	if err != nil {
 		return nil, fmt.Errorf("reputation: invalid issuerPub: %w", err)
@@ -345,31 +438,33 @@ func VerifyAttestation(a *Attestation, verifyDeal DealReceiptVerifier, knownBind
 	}
 	a.AttestHash = hex.EncodeToString(digest)
 
-	var binding *DealReceiptBinding
-	switch {
-	case knownBinding != nil:
-		cp := *knownBinding
-		binding = &cp
-	case verifyDeal != nil && strings.TrimSpace(a.DealReceiptToken) != "":
-		b, bErr := verifyDeal(a.DealReceiptToken)
-		if bErr != nil {
-			return nil, fmt.Errorf("reputation: bilateral deal receipt invalid: %w", bErr)
-		}
-		binding = b
-	default:
-		return nil, errors.New("reputation: attestation rejected — no verified bilateral deal receipt (nektardr1.*) binding")
+	binding, err := resolveEvidenceBinding(a, opts)
+	if err != nil {
+		return nil, err
 	}
-
+	if binding.Net != "" && !netsMatchForRep(a.Net, binding.Net) {
+		return nil, fmt.Errorf("%w: attestation net %q != receipt net %q", core.ErrCrossNetworkArtifact, a.Net, binding.Net)
+	}
+	if binding.PriceSats == 0 {
+		return nil, errors.New("reputation: zero-satoshi receipt cannot anchor reputation")
+	}
+	if a.SettledSats > binding.PriceSats {
+		return nil, fmt.Errorf("reputation: claimed settledSats %d exceeds verified receipt priceSats %d", a.SettledSats, binding.PriceSats)
+	}
+	if binding.SettledAt > 0 && a.Timestamp < binding.SettledAt-MaxClockSkewSec {
+		return nil, fmt.Errorf("reputation: attestation timestamp %d predates settlement %d", a.Timestamp, binding.SettledAt)
+	}
 	if binding.DealID == "" || !strings.EqualFold(binding.DealID, a.DealID) {
 		return nil, fmt.Errorf("reputation: dealId mismatch (%q != %q)", a.DealID, binding.DealID)
 	}
 	if binding.ReceiptHash == "" || !strings.EqualFold(binding.ReceiptHash, a.DealReceiptHash) {
 		return nil, fmt.Errorf("reputation: dealReceiptHash mismatch (%s != %s)", a.DealReceiptHash, binding.ReceiptHash)
 	}
+
 	switch a.Role {
-	case RoleBuyerRatesSeller:
+	case RoleBuyerRatesSeller, RoleBuyerRatesBoxSeller, RoleBuyerUnilateralFault:
 		if !strings.EqualFold(a.IssuerPub, binding.BuyerPub) || !strings.EqualFold(a.SubjectPub, binding.SellerPub) {
-			return nil, errors.New("reputation: buyer_rates_seller issuer/subject do not match bilateral deal receipt")
+			return nil, fmt.Errorf("reputation: %s issuer/subject do not match verified evidence", a.Role)
 		}
 	case RoleSellerRatesBuyer:
 		if !strings.EqualFold(a.IssuerPub, binding.SellerPub) || !strings.EqualFold(a.SubjectPub, binding.BuyerPub) {
@@ -382,4 +477,54 @@ func VerifyAttestation(a *Attestation, verifyDeal DealReceiptVerifier, knownBind
 		return nil, fmt.Errorf("reputation: ontologyId mismatch (%s != %s)", a.OntologyID, bOnt)
 	}
 	return binding, nil
+}
+
+func resolveEvidenceBinding(a *Attestation, opts VerifyOpts) (*DealReceiptBinding, error) {
+	if opts.KnownBinding != nil {
+		cp := *opts.KnownBinding
+		return &cp, nil
+	}
+	tok := strings.TrimSpace(a.DealReceiptToken)
+	if tok == "" {
+		return nil, errors.New("reputation: attestation rejected — missing embedded settlement evidence token")
+	}
+	var fn DealReceiptVerifier
+	switch a.EvidenceKind {
+	case EvidenceBilateralBox:
+		fn = opts.VerifyBox
+		if fn == nil {
+			fn = opts.VerifyDeal
+		}
+	case EvidenceUnilateralFault:
+		fn = opts.VerifyFault
+		if fn == nil {
+			fn = opts.VerifyDeal
+		}
+	default:
+		fn = opts.VerifyDeal
+	}
+	if fn == nil {
+		return nil, errors.New("reputation: attestation rejected — no settlement verifier configured")
+	}
+	b, err := fn(tok)
+	if err != nil {
+		return nil, fmt.Errorf("reputation: settlement evidence verification failed: %w", err)
+	}
+	return b, nil
+}
+
+func netsMatchForRep(expected, actual string) bool {
+	ne := core.NormalizeNetwork(expected)
+	na := core.NormalizeNetwork(actual)
+	if ne == "" || na == "" {
+		return false
+	}
+	if ne == "main" || na == "main" {
+		return ne == "main" && na == "main"
+	}
+	if ne == "testnet" || na == "testnet" {
+		return ne == "testnet" && na == "testnet"
+	}
+	// Local test chains ("memory" and "regtest") are compatible strictly with each other, never with testnet or main.
+	return (ne == "memory" || ne == "regtest") && (na == "memory" || na == "regtest")
 }

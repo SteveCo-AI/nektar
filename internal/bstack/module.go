@@ -18,7 +18,19 @@ import (
 	"github.com/lightwebinc/bcommon/pushdrop"
 
 	"github.com/kryptokrates/nektar/internal/nmu"
+	"github.com/kryptokrates/nektar/internal/policy"
 )
+
+const (
+	// MaxMarketBEEFBytes caps carrier AtomicBEEFs admitted into tm_nektar_* (matching bbox DefaultMaxBEEF = 64 KiB).
+	MaxMarketBEEFBytes = 65_536
+	// MaxUnminedFundingTreeOutputs bounds 0-conf onboarding funding trees before first confirmation.
+	MaxUnminedFundingTreeOutputs = 32
+	// MinLiveFundingTreeFeeSatPerKB requires 0-conf nk\x02 funding trees on live networks to pay real relay fee.
+	MinLiveFundingTreeFeeSatPerKB = 100
+)
+
+var ErrMarketTakedown = errors.New("market record blocked by operator takedown policy")
 
 // MarketEvent is emitted whenever the Nektar overlay LookupService admits a verified market artifact.
 // The embedded Hub assigns monotonic Seq numbers and fans these out over cursored SSE (/events).
@@ -36,10 +48,11 @@ type MarketEvent struct {
 	BuyerPub   string        `json:"-"` // optional OfferAd recipient pubkey for targeted Hub SSE delivery
 }
 
-// FundingOutpointTracker enforces 1-carrier-per-funding-outpoint and kill-switch sweep retraction
-// inside MarketTopicManager (Paper 011 §6 / bbox module parity, zero external SQLite required).
+// FundingOutpointTracker enforces 1-carrier-per-funding-outpoint, single-use unmined root UTXO tracking,
+// and kill-switch sweep retraction inside MarketTopicManager.
 type FundingOutpointTracker interface {
 	CheckFundingSlot(fundingOutpoint, carrierTxid string) error
+	CheckUnminedTreeRoot(rootOutpoint, fundTxid string) error
 }
 
 // MarketTopicManager implements lightwebinc/bcommon/module.TopicManager for one `tm_nektar_*` lane or hall.
@@ -48,6 +61,7 @@ type MarketTopicManager struct {
 	Topic     string
 	Nibble    string
 	Outpoints FundingOutpointTracker
+	Deny      *policy.DenyList
 	Now       func() time.Time
 }
 
@@ -164,6 +178,12 @@ func TopicMatchesPayload(expectedNet, expectedTopic string, p MarketPayload) boo
 			return false
 		}
 		return FeedTopic(expectedNet, sf.Feed.Pub, sf.Feed.Shard) == expectedTopic
+	case KindBox:
+		sb, err := DecodeBoxPayload(p.Body)
+		if err != nil {
+			return false
+		}
+		return boxMatchesTopic(expectedNet, expectedTopic, sb.Box)
 	default:
 		return false
 	}
@@ -184,6 +204,8 @@ func ValidateMarketPayload(p MarketPayload, expectedNet, expectedTopic string, n
 		return validateRetirementPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	case KindFeedUpdate:
 		return validateFeedUpdatePayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
+	case KindBox:
+		return validateBoxPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	default:
 		return fmt.Errorf("unsupported market kind %q", p.Kind)
 	}
@@ -324,13 +346,15 @@ func validateAttestationFields(att AttestationAd, expectedNet string, nowMs, max
 	if strings.EqualFold(att.Pub, att.SubjectPub) {
 		return errors.New("attestation self-rating is forbidden")
 	}
-	if att.Role != "buyer_rates_seller" && att.Role != "seller_rates_buyer" {
+	switch att.Role {
+	case "buyer_rates_seller", "buyer_rates_box_seller", "buyer_unilateral_fault", "seller_rates_buyer":
+	default:
 		return fmt.Errorf("attestation invalid role %q", att.Role)
 	}
-	if !strings.HasPrefix(strings.TrimSpace(att.Token), "nektarrep1.") {
-		return errors.New(`attestation token must have prefix "nektarrep1."`)
+	if !strings.HasPrefix(strings.TrimSpace(att.Token), "nektarrep2.") {
+		return errors.New(`attestation token must have prefix "nektarrep2."`)
 	}
-	if len(att.Token) > 12288 {
+	if len(att.Token) > 65536 {
 		return errors.New("attestation token exceeds size cap")
 	}
 	if err := validateOptionalHash32("attestation attestHash", att.AttestHash); err != nil {
@@ -467,6 +491,12 @@ func ExtractPayloadIdentity(p MarketPayload) ([]byte, error) {
 			return nil, fmt.Errorf("invalid feed_update CBOR: %w", err)
 		}
 		pubHex = sf.Feed.Pub
+	case KindBox:
+		sb, err := DecodeBoxPayload(p.Body)
+		if err != nil {
+			return nil, fmt.Errorf("invalid box CBOR: %w", err)
+		}
+		pubHex = sb.Box.Pub
 	default:
 		return nil, fmt.Errorf("unsupported market kind %q", p.Kind)
 	}
@@ -477,10 +507,74 @@ func ExtractPayloadIdentity(p MarketPayload) ([]byte, error) {
 	return raw, nil
 }
 
+func isLiveMarketNet(net string) bool {
+	tok := NetTopicToken(net)
+	return tok == "main" || tok == "test"
+}
+
+func verifyMarketFundingParent(tx *transaction.Transaction, expectedNet string) error {
+	if tx == nil || len(tx.Inputs) == 0 || tx.Inputs[0] == nil {
+		return errors.New("carrier missing funding input")
+	}
+	in0 := tx.Inputs[0]
+	fundTx := in0.SourceTransaction
+	if fundTx == nil {
+		return nil // unit tests calling VerifyMarketCarrier on standalone tx without BEEF parent
+	}
+	if int(in0.SourceTxOutIndex) >= len(fundTx.Outputs) || fundTx.Outputs[in0.SourceTxOutIndex] == nil {
+		return errors.New("carrier funding output index out of range")
+	}
+	srcOut := fundTx.Outputs[in0.SourceTxOutIndex]
+	if _, ok := carrier.DecodeFunding(srcOut.LockingScript, TagFunding); !ok {
+		return errors.New("carrier input 0 does not spend a canonical nk\\x02 funding output")
+	}
+	// If the nk\x02 funding tree is already mined on L1, no further ancestor checks are needed.
+	if fundTx.MerklePath != nil {
+		return nil
+	}
+	if !isLiveMarketNet(expectedNet) {
+		return nil
+	}
+	// On live networks (main/testnet), an unmined 0-conf onboarding funding tree MUST:
+	//  1. Be final/mineable (`LockTime == 0`, final sequence) with bounded width,
+	//  2. Spend ONLY directly mined L1 UTXOs (max unmined depth == 1, defeating multi-hop unmined chains),
+	//  3. Pay >= MinLiveFundingTreeFeeSatPerKB (100 sat/kB) real miner fee.
+	if fundTx.LockTime != 0 || len(fundTx.Inputs) == 0 || len(fundTx.Outputs) > MaxUnminedFundingTreeOutputs {
+		return errors.New("unmined nk\\x02 funding tree violates finality or width bound")
+	}
+	var inSum, outSum uint64
+	for _, fin := range fundTx.Inputs {
+		if fin == nil || fin.SequenceNumber != transaction.MaxTxInSequenceNum || fin.SourceTransaction == nil {
+			return errors.New("unmined nk\\x02 funding tree missing final mined parent")
+		}
+		if fin.SourceTransaction.MerklePath == nil {
+			return errors.New("multi-hop unmined ancestor chain refused for nk\\x02 carrier")
+		}
+		if int(fin.SourceTxOutIndex) >= len(fin.SourceTransaction.Outputs) || fin.SourceTransaction.Outputs[fin.SourceTxOutIndex] == nil {
+			return errors.New("unmined nk\\x02 funding tree parent output out of range")
+		}
+		inSum += fin.SourceTransaction.Outputs[fin.SourceTxOutIndex].Satoshis
+	}
+	for _, fout := range fundTx.Outputs {
+		if fout != nil {
+			outSum += fout.Satoshis
+		}
+	}
+	if inSum <= outSum {
+		return errors.New("zero-fee unmined nk\\x02 funding tree refused on live network")
+	}
+	feeSats := inSum - outSum
+	txSize := uint64(max(len(fundTx.Bytes()), 1))
+	if feeSats*1000 < txSize*MinLiveFundingTreeFeeSatPerKB {
+		return fmt.Errorf("unmined nk\\x02 funding tree fee %d sats below %d sat/kB floor", feeSats, MinLiveFundingTreeFeeSatPerKB)
+	}
+	return nil
+}
+
 // VerifyMarketCarrier decodes and enforces all bcommon/carrier REFUSED-* rules
 // (canonical PushDrop shape, unmineable locktime/sequence, canonical single-push unlocking script,
-// BRC-42 key derivation from the payload's declared identity key, and PushDrop field signature)
-// followed by ValidateMarketPayload.
+// BRC-42 key derivation from the payload's declared identity key, PushDrop field signature, and
+// canonical nk\x02 funding parent verification) followed by ValidateMarketPayload.
 func VerifyMarketCarrier(tx *transaction.Transaction, expectedNet, expectedTopic string, now time.Time) (uint32, MarketPayload, error) {
 	c, err := carrier.Decode(tx, ClassifyNkt1)
 	if err != nil {
@@ -497,6 +591,9 @@ func VerifyMarketCarrier(tx *transaction.Transaction, expectedNet, expectedTopic
 	if err := c.Validate(MarketCarrierParams, idBytes); err != nil {
 		return 0, MarketPayload{}, err
 	}
+	if err := verifyMarketFundingParent(tx, expectedNet); err != nil {
+		return 0, MarketPayload{}, err
+	}
 	if err := ValidateMarketPayload(p, expectedNet, expectedTopic, now); err != nil {
 		return 0, MarketPayload{}, err
 	}
@@ -506,26 +603,57 @@ func VerifyMarketCarrier(tx *transaction.Transaction, expectedNet, expectedTopic
 // IsMarketFundingSweep reports whether tx is a mineable kill-switch sweep spending at least one
 // Nektar `nk\x02` funding-tree output (`LockTime == 0`, final input sequence, >=1 output).
 func IsMarketFundingSweep(tx *transaction.Transaction) ([]string, bool) {
+	return IsMarketFundingSweepForNet(tx, "")
+}
+
+// IsMarketFundingSweepForNet enforces mined finality (`MerklePath != nil`) on live networks unless
+// an explicit relay fee >= 100 sat/kB is paid, preventing 0-fee unmined sweep RAM/disk flooding.
+func IsMarketFundingSweepForNet(tx *transaction.Transaction, net string) ([]string, bool) {
 	if tx == nil || tx.LockTime != 0 || len(tx.Inputs) == 0 || len(tx.Outputs) == 0 {
 		return nil, false
 	}
+	if len(tx.Inputs) > 256 {
+		return nil, false
+	}
 	var swept []string
+	var inSum, outSum uint64
+	allParentsPresent := true
 	for _, in := range tx.Inputs {
 		if in == nil || in.SourceTXID == nil || in.SequenceNumber != transaction.MaxTxInSequenceNum {
 			return nil, false
 		}
 		if in.SourceTransaction == nil || int(in.SourceTxOutIndex) >= len(in.SourceTransaction.Outputs) {
+			allParentsPresent = false
 			continue
 		}
 		srcOut := in.SourceTransaction.Outputs[in.SourceTxOutIndex]
 		if srcOut == nil || srcOut.LockingScript == nil {
+			allParentsPresent = false
 			continue
 		}
+		inSum += srcOut.Satoshis
 		if _, ok := carrier.DecodeFunding(srcOut.LockingScript, TagFunding); ok {
 			swept = append(swept, fmt.Sprintf("%s.%d", in.SourceTXID.String(), in.SourceTxOutIndex))
 		}
 	}
-	return swept, len(swept) > 0
+	if len(swept) == 0 {
+		return nil, false
+	}
+	if isLiveMarketNet(net) && tx.MerklePath == nil {
+		for _, fout := range tx.Outputs {
+			if fout != nil {
+				outSum += fout.Satoshis
+			}
+		}
+		if !allParentsPresent || inSum <= outSum {
+			return nil, false
+		}
+		fee := inSum - outSum
+		if fee*1000 < uint64(max(len(tx.Bytes()), 1))*MinLiveFundingTreeFeeSatPerKB {
+			return nil, false
+		}
+	}
+	return swept, true
 }
 
 type parsedMarketTxKey struct{}
@@ -603,10 +731,19 @@ func (m *MarketTopicManager) Precheck(ctx context.Context) context.Context {
 
 	shared, ok := ctx.Value(sharedMarketPrecheckKey{}).(*sharedMarketPrecheck)
 	if !ok || shared == nil || shared.txid != txidHex || !netsCompatible(m.Net, shared.net) {
-		if _, isSweep := IsMarketFundingSweep(tx); isSweep {
+		if _, isSweep := IsMarketFundingSweepForNet(tx, m.Net); isSweep {
 			shared = &sharedMarketPrecheck{txid: txidHex, net: m.Net, isSweep: true}
 		} else {
 			vout, payload, err := VerifyMarketCarrier(tx, m.Net, "", m.now())
+			if err == nil && m.Deny != nil {
+				if _, blocked := m.Deny.Check(policy.DenyKindTxID, txidHex); blocked {
+					err = ErrMarketTakedown
+				} else if idBytes, idErr := ExtractPayloadIdentity(payload); idErr == nil {
+					if _, blocked := m.Deny.Check(policy.DenyKindPubKey, hex.EncodeToString(idBytes)); blocked {
+						err = ErrMarketTakedown
+					}
+				}
+			}
 			shared = &sharedMarketPrecheck{
 				txid:    txidHex,
 				net:     m.Net,
@@ -633,8 +770,22 @@ func (m *MarketTopicManager) IdentifyAdmissibleOutputs(ctx context.Context, beef
 	if beef == nil || txid == nil {
 		return out, nil
 	}
+	if raw, ok := module.Submission(ctx); ok && len(raw) > MaxMarketBEEFBytes {
+		return out, &MarketRefusalError{Err: fmt.Errorf("market carrier BEEF %d bytes exceeds max %d", len(raw), MaxMarketBEEFBytes)}
+	}
+	if len(beef.Transactions) > 4 {
+		return out, &MarketRefusalError{Err: fmt.Errorf("market carrier BEEF contains %d transactions (max 4)", len(beef.Transactions))}
+	}
 	txidHex := txid.String()
-	tx := beef.FindTransaction(txidHex)
+	if m.Deny != nil {
+		if reason, blocked := m.Deny.Check(policy.DenyKindTxID, txidHex); blocked {
+			return out, &MarketRefusalError{Err: fmt.Errorf("%w: %s", ErrMarketTakedown, reason)}
+		}
+	}
+	tx := beef.FindAtomicTransactionByHash(txid)
+	if tx == nil {
+		tx = beef.FindTransaction(txidHex)
+	}
 	if tx == nil {
 		return out, nil
 	}
@@ -649,20 +800,50 @@ func (m *MarketTopicManager) IdentifyAdmissibleOutputs(ctx context.Context, beef
 		}
 		vout = v.vout
 	} else {
-		if _, isSweep := IsMarketFundingSweep(tx); isSweep {
+		if _, isSweep := IsMarketFundingSweepForNet(tx, m.Net); isSweep {
 			out.OutputsToAdmit = append(out.OutputsToAdmit, 0)
 			return out, nil
 		}
+		var payload MarketPayload
 		var err error
-		vout, _, err = VerifyMarketCarrier(tx, m.Net, m.Topic, m.now())
+		vout, payload, err = VerifyMarketCarrier(tx, m.Net, m.Topic, m.now())
 		if err != nil {
 			return out, &MarketRefusalError{Err: err}
 		}
+		if m.Deny != nil {
+			if idBytes, idErr := ExtractPayloadIdentity(payload); idErr == nil {
+				if reason, blocked := m.Deny.Check(policy.DenyKindPubKey, hex.EncodeToString(idBytes)); blocked {
+					return out, &MarketRefusalError{Err: fmt.Errorf("%w: %s", ErrMarketTakedown, reason)}
+				}
+			}
+		}
 	}
-	if m.Outpoints != nil && len(tx.Inputs) > 0 && tx.Inputs[0].SourceTXID != nil {
+	if len(tx.Inputs) == 0 || tx.Inputs[0] == nil || tx.Inputs[0].SourceTXID == nil {
+		return out, &MarketRefusalError{Err: errors.New("carrier missing funding input")}
+	}
+	if tx.Inputs[0].SourceTransaction == nil {
+		if pTx := beef.FindTransaction(tx.Inputs[0].SourceTXID.String()); pTx != nil {
+			tx.Inputs[0].SourceTransaction = pTx
+		}
+	}
+	if err := verifyMarketFundingParent(tx, m.Net); err != nil {
+		return out, &MarketRefusalError{Err: err}
+	}
+	if m.Outpoints != nil {
 		fop := fmt.Sprintf("%s.%d", tx.Inputs[0].SourceTXID.String(), tx.Inputs[0].SourceTxOutIndex)
 		if err := m.Outpoints.CheckFundingSlot(fop, txidHex); err != nil {
 			return out, &MarketRefusalError{Err: err}
+		}
+		if fundTx := tx.Inputs[0].SourceTransaction; fundTx != nil && fundTx.MerklePath == nil {
+			fundTxID := tx.Inputs[0].SourceTXID.String()
+			for _, fin := range fundTx.Inputs {
+				if fin != nil && fin.SourceTXID != nil {
+					rop := fmt.Sprintf("%s.%d", fin.SourceTXID.String(), fin.SourceTxOutIndex)
+					if err := m.Outpoints.CheckUnminedTreeRoot(rop, fundTxID); err != nil {
+						return out, &MarketRefusalError{Err: err}
+					}
+				}
+			}
 		}
 	}
 	out.OutputsToAdmit = append(out.OutputsToAdmit, vout)

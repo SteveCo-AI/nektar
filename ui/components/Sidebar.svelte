@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { NavTab, RoleMode } from '../lib/types'
   import { fmtCompactSats } from '../lib/format'
+  import { switchNetworkProfile } from '../lib/api'
 
   interface Props {
     tab: NavTab
@@ -36,7 +37,34 @@
     onOpenPalette
   }: Props = $props()
 
-  const netLabel = $derived(network === 'main' ? 'Mainnet' : network === 'testnet' ? 'Testnet' : network)
+  const isMain = $derived(network === 'main' || network === 'mainnet')
+  const netPort = $derived(isMain ? 18420 : network === 'testnet' ? 18430 : 18440)
+  const netLabel = $derived(isMain ? 'MAINNET' : network === 'testnet' ? 'TESTNET' : network.toUpperCase())
+  let switchOpen = $state(false)
+  let confirmMain = $state(false)
+  let switchBusy = $state(false)
+  let switchMsg = $state('')
+
+  async function doSwitchNetwork(target: 'main' | 'test') {
+    if (target === 'main' && !confirmMain) {
+      switchMsg = 'Check I_UNDERSTAND first'
+      return
+    }
+    switchBusy = true
+    switchMsg = ''
+    const res = await switchNetworkProfile(target, target === 'main' ? 'I_UNDERSTAND' : undefined)
+    switchBusy = false
+    if (!res || !res.ok) {
+      switchMsg = res?.data?.error ?? 'Switch cancelled'
+      return
+    }
+    if (res.data.daemonLive && res.data.url) {
+      window.location.href = res.data.url
+      return
+    }
+    switchMsg = `Active profile set to ${res.data.network.toUpperCase()} (:${res.data.port})`
+    switchOpen = false
+  }
 </script>
 
 <aside class="rail">
@@ -56,11 +84,40 @@
         </svg>
         <span class="bname">nektar</span>
       </button>
-      <span class="live-chip" class:off={!live} title={live ? `Connected (${netLabel})` : 'Reconnecting'}>
+      <button
+        type="button"
+        class="live-chip"
+        class:emerald={isMain}
+        class:amber={!isMain}
+        class:off={!live}
+        onclick={() => (switchOpen = !switchOpen)}
+        title={live ? `${netLabel} :${netPort} — click to switch network` : 'Reconnecting'}
+      >
         <span class="dot"></span>
-        <span class="net-txt">{netLabel}</span>
-      </span>
+        <span class="net-txt">{netLabel} :{netPort}</span>
+      </button>
     </div>
+
+    {#if switchOpen}
+      <div class="net-popover">
+        <div class="np-title">Hermetic Profile Switchboard</div>
+        <div class="np-sub">Isolated DB, keys, TOFU pins &amp; dual-ports (:18420 / :18430)</div>
+        {#if isMain}
+          <button type="button" class="np-btn amber" disabled={switchBusy} onclick={() => doSwitchNetwork('test')}>
+            Switch to Testnet (:18430)
+          </button>
+        {:else}
+          <label class="np-chk">
+            <input type="checkbox" bind:checked={confirmMain} />
+            <span>I_UNDERSTAND (real BSV)</span>
+          </label>
+          <button type="button" class="np-btn emerald" disabled={switchBusy} onclick={() => doSwitchNetwork('main')}>
+            Switch to Mainnet (:18420)
+          </button>
+        {/if}
+        {#if switchMsg}<div class="np-msg">{switchMsg}</div>{/if}
+      </div>
+    {/if}
 
     <!-- Role Focus Switch (First-Principles: AI User vs Operator) -->
     <div class="role-seg" role="tablist" aria-label="Workspace focus">
@@ -243,9 +300,77 @@
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
-    font-size: 12px;
-    font-weight: 500;
+    font-size: 11px;
+    font-weight: 700;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    padding: 0.22rem 0.52rem;
+    border-radius: 999px;
+    cursor: pointer;
+    border: 1px solid var(--line);
+    background: var(--surf);
     color: var(--mut);
+  }
+  .live-chip.amber {
+    border-color: #f7991b;
+    background: rgba(247, 153, 27, 0.14);
+    color: #f7991b;
+  }
+  .live-chip.amber .dot {
+    background: #f7991b;
+  }
+  .live-chip.emerald {
+    border-color: #10b981;
+    background: rgba(16, 185, 129, 0.14);
+    color: #10b981;
+  }
+  .live-chip.emerald .dot {
+    background: #10b981;
+  }
+  .net-popover {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 0.6rem 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+  .np-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--ink);
+  }
+  .np-sub {
+    font-size: 11px;
+    color: var(--mut);
+  }
+  .np-chk {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 11px;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    color: var(--ink);
+  }
+  .np-btn {
+    border-radius: 6px;
+    padding: 0.35rem 0.55rem;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+    border: 1px solid transparent;
+  }
+  .np-btn.amber {
+    background: #f7991b;
+    color: #120e0c;
+  }
+  .np-btn.emerald {
+    background: #10b981;
+    color: #052218;
+  }
+  .np-msg {
+    font-size: 11px;
+    color: #f7991b;
   }
   .dot {
     width: 6.5px;

@@ -10,7 +10,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/jev"
 	"github.com/kryptokrates/nektar/internal/policy"
-	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/reputation"
 )
 
 type buyerOfferEvalMeta struct {
@@ -99,16 +99,18 @@ func checkBuyerHardRejections(offerID, bestChoice, globalRisk string, topMeta bu
 	return ""
 }
 
-func evalBuyerCedarPostMatch(cedarPolicy string, want bstack.WantAd, topOffer bstack.OfferAd, reps map[string]store.SellerReputation, audit MatchAudit) (bool, string) {
+func evalBuyerCedarPostMatch(cedarPolicy string, want bstack.WantAd, topOffer bstack.OfferAd, rep6D map[string]reputation.Vector6D, audit MatchAudit) (bool, string) {
 	dom := ""
 	if len(want.Domains) > 0 {
 		dom = want.Domains[0]
 	}
 	var settled, failed int64
-	if reps != nil {
-		if r, ok := reps[topOffer.Pub]; ok {
-			settled = r.SettledDeals
-			failed = r.FailedDeals
+	if rep6D != nil {
+		if v, ok := rep6D[strings.ToLower(strings.TrimSpace(topOffer.Pub))]; ok {
+			settled = max(v.DirectDeals, v.AttestCount)
+			if v.AttestCount > 0 && v.CompositeBP > 0 && v.DispBP < reputation.DefaultSlashDisputeBP {
+				failed = 1
+			}
 		}
 	}
 	mctx := policy.MatchContext{
@@ -145,7 +147,7 @@ func evalBuyerCedarPostMatch(cedarPolicy string, want bstack.WantAd, topOffer bs
 
 func buildBuyerJevOfferQuestions(
 	baseRanked []ScoredOffer,
-	reps map[string]store.SellerReputation,
+	rep6D map[string]reputation.Vector6D,
 	pol *Policy,
 	aiPol AIMatchingPolicy,
 ) ([]map[string]any, map[string]jev.Question) {
@@ -160,11 +162,15 @@ func buildBuyerJevOfferQuestions(
 		so := baseRanked[i]
 		o := so.Offer
 		oid := fmt.Sprintf("o%d", i)
-		var settled, failed int64
-		if reps != nil {
-			if r, ok := reps[o.Pub]; ok {
-				settled = r.SettledDeals
-				failed = r.FailedDeals
+		var settled, failed, eigenBP, compBP int64
+		if rep6D != nil {
+			if v, ok := rep6D[strings.ToLower(strings.TrimSpace(o.Pub))]; ok {
+				settled = max(v.DirectDeals, v.AttestCount)
+				eigenBP = v.EigenTrustBP
+				compBP = v.CompositeBP
+				if v.AttestCount > 0 && v.CompositeBP > 0 && v.DispBP < reputation.DefaultSlashDisputeBP {
+					failed = 1
+				}
 			}
 		}
 		offerStates = append(offerStates, map[string]any{
@@ -178,6 +184,8 @@ func buildBuyerJevOfferQuestions(
 			"isHub":        o.IsHub,
 			"settledDeals": settled,
 			"failedDeals":  failed,
+			"eigenTrustBp": eigenBP,
+			"compositeBp":  compBP,
 		})
 		bestCriteria[oid] = fmt.Sprintf("Offer %s: shard=%q price=%d sats", oid, o.Shard, o.PriceSats)
 		questions["rel_"+oid] = jev.Question{
@@ -309,7 +317,7 @@ func deterministicBuyerDecision(baseRanked []ScoredOffer) BuyerMatchDecision {
 // MatchOffersForBuyer evaluates policy-eligible, cryptographically verified offers in ONE parallel
 // Jev System One pass, fuses bounded integer-bps semantic scores with deterministic base bps,
 // and applies monotonic post-match rejection or durable approval escalation rules.
-func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd, baseRanked []ScoredOffer, reps map[string]store.SellerReputation, pol *Policy) BuyerMatchDecision {
+func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd, baseRanked []ScoredOffer, rep6D map[string]reputation.Vector6D, pol *Policy) BuyerMatchDecision {
 	if len(baseRanked) == 0 {
 		return BuyerMatchDecision{
 			Verdict: "reject",
@@ -329,7 +337,7 @@ func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd
 	m.syncAllowedHosts(aiPol)
 
 	evalCount := min(len(baseRanked), maxBuyerJevOffers)
-	offerStates, questions := buildBuyerJevOfferQuestions(baseRanked[:evalCount], reps, pol, aiPol)
+	offerStates, questions := buildBuyerJevOfferQuestions(baseRanked[:evalCount], rep6D, pol, aiPol)
 
 	req := jev.Request{
 		State: map[string]any{
@@ -403,7 +411,7 @@ func (m *JevMatcher) MatchOffersForBuyer(ctx context.Context, want bstack.WantAd
 
 	// 2. Optional operator-authored Cedar post-match policy (monotonic tightening only).
 	if strings.TrimSpace(aiPol.CedarMarketPolicy) != "" {
-		allowed, rejReason := evalBuyerCedarPostMatch(aiPol.CedarMarketPolicy, want, top.Offer, reps, audit)
+		allowed, rejReason := evalBuyerCedarPostMatch(aiPol.CedarMarketPolicy, want, top.Offer, rep6D, audit)
 		audit.CedarAllowed = &allowed
 		if !allowed {
 			m.rejections.Add(1)

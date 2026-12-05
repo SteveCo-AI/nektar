@@ -244,19 +244,19 @@ func (d *DenyList) ReloadForce() error {
 		}
 		entryPart := line
 		reason := "unavailable for legal or operator policy reasons"
-		if left, right, hasComment := strings.Cut(line, "#"); hasComment {
-			entryPart = strings.TrimSpace(left)
-			if r := strings.TrimSpace(right); r != "" {
-				reason = r
-			}
-		} else if fields := strings.SplitN(line, "\t", 2); len(fields) == 2 {
+		if fields := strings.SplitN(line, "\t", 2); len(fields) == 2 {
 			entryPart = strings.TrimSpace(fields[0])
-			if r := strings.TrimSpace(fields[1]); r != "" {
+			if r := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(fields[1]), "#")); r != "" {
 				reason = r
 			}
 		} else if spIdx := strings.IndexByte(line, ' '); spIdx > 0 {
 			entryPart = strings.TrimSpace(line[:spIdx])
-			if r := strings.TrimSpace(line[spIdx+1:]); r != "" {
+			if r := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[spIdx+1:]), "#")); r != "" {
+				reason = r
+			}
+		} else if left, right, hasComment := strings.Cut(line, "#"); hasComment {
+			entryPart = strings.TrimSpace(left)
+			if r := strings.TrimSpace(right); r != "" {
 				reason = r
 			}
 		}

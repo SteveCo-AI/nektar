@@ -44,7 +44,9 @@ type ExecuteRequest struct {
 	Principal    policy.Principal
 	PolicyText   string
 	PolicyCommit *policy.PolicyCommitment
-	Host         HostBridge
+	Host              HostBridge
+	Network           string
+	BuyerPubHex       string
 	ExecutorPub       string
 	SellerPubHex      string
 	PaymentTxID       string
@@ -77,22 +79,46 @@ func (deterministicZeroReader) Read(p []byte) (int, error) {
 // Engine executes verified Active .nkt WASM skills inside pure-Go wazero sandboxes with
 // hard memory/timeout caps, bounded concurrency, RE2 I/O gates, and live Cedar authorization.
 type Engine struct {
-	httpCli   *http.Client
-	compCache wazero.CompilationCache
-	execSem   chan struct{}
+	httpCli    *http.Client
+	compCache  wazero.CompilationCache
+	compileSem chan struct{}
+	execSem    chan struct{}
 }
 
 // NewEngine constructs a pure-Go wazero sandbox engine with a persistent CompilationCache.
 func NewEngine() *Engine {
+	return NewEngineWithCacheDir("")
+}
+
+// NewEngineWithCacheDir constructs a pure-Go wazero sandbox engine using cacheDir on disk when non-empty.
+func NewEngineWithCacheDir(cacheDir string) *Engine {
 	maxConc := max(4, runtime.GOMAXPROCS(0)*2)
+	var cc wazero.CompilationCache
+	if strings.TrimSpace(cacheDir) != "" {
+		if err := os.MkdirAll(cacheDir, 0o700); err == nil {
+			cc, _ = wazero.NewCompilationCacheWithDir(cacheDir)
+		}
+	}
+	if cc == nil {
+		cc = wazero.NewCompilationCache()
+	}
 	return &Engine{
 		httpCli: core.SafeHTTPClient(core.SafeHTTPOpts{
 			Timeout:      5 * time.Second,
 			RequireHTTPS: true,
 		}),
-		compCache: wazero.NewCompilationCache(),
-		execSem:   make(chan struct{}, maxConc),
+		compCache:  cc,
+		compileSem: make(chan struct{}, 2),
+		execSem:    make(chan struct{}, maxConc),
 	}
+}
+
+// Close releases the underlying wazero CompilationCache.
+func (e *Engine) Close() error {
+	if e == nil || e.compCache == nil {
+		return nil
+	}
+	return e.compCache.Close(context.Background())
 }
 
 func resolveSkillPolicyAndPrincipal(req ExecuteRequest) (string, *policy.PolicyCommitment, policy.Principal, error) {
@@ -131,15 +157,6 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 	polText, pc, principal, err := resolveSkillPolicyAndPrincipal(req)
 	if err != nil {
 		return nil, err
-	}
-
-	if e.execSem != nil {
-		select {
-		case e.execSem <- struct{}{}:
-			defer func() { <-e.execSem }()
-		case <-parentCtx.Done():
-			return nil, parentCtx.Err()
-		}
 	}
 
 	maxMemBytes := int64(req.Manifest.MaxMemoryPages) * 65536
@@ -205,7 +222,7 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 
 func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st hostCallState) ([]byte, error) {
 	timeout := time.Duration(req.Manifest.MaxTimeoutMs) * time.Millisecond
-	compileTimeout := max(30*time.Second, timeout)
+	compileTimeout := max(10*time.Second, timeout)
 	compileCtx, compileCancel := context.WithTimeout(parentCtx, compileTimeout)
 	defer compileCancel()
 
@@ -218,12 +235,42 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 	rt := wazero.NewRuntimeWithConfig(parentCtx, rtCfg)
 	defer func() { _ = rt.Close(context.Background()) }()
 
+	// Compile under dedicated `compileSem` OUTSIDE `execSem` so cold compilation never starves warm executions.
+	if e.compileSem != nil {
+		select {
+		case e.compileSem <- struct{}{}:
+		case <-compileCtx.Done():
+			return nil, fmt.Errorf("sandbox: compile queue timeout: %w", compileCtx.Err())
+		}
+	}
 	if _, err := wasi_snapshot_preview1.Instantiate(compileCtx, rt); err != nil {
+		if e.compileSem != nil {
+			<-e.compileSem
+		}
 		return nil, fmt.Errorf("sandbox: instantiate wasi: %w", err)
 	}
 	if req.Manifest.Tier == 1 {
 		if err := e.instantiateHostModule(compileCtx, rt, st); err != nil {
+			if e.compileSem != nil {
+				<-e.compileSem
+			}
 			return nil, fmt.Errorf("sandbox: instantiate nektar_v1 host module: %w", err)
+		}
+	}
+	compiled, err := rt.CompileModule(compileCtx, req.WasmBytes)
+	if e.compileSem != nil {
+		<-e.compileSem
+	}
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: compile wasm: %w", err)
+	}
+
+	if e.execSem != nil {
+		select {
+		case e.execSem <- struct{}{}:
+			defer func() { <-e.execSem }()
+		case <-parentCtx.Done():
+			return nil, parentCtx.Err()
 		}
 	}
 
@@ -248,11 +295,6 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 	} else {
 		modCfg = modCfg.WithSysWalltime().WithSysNanotime()
 	}
-
-	compiled, err := rt.CompileModule(compileCtx, req.WasmBytes)
-	if err != nil {
-		return nil, fmt.Errorf("sandbox: compile wasm: %w", err)
-	}
 	if req.Manifest.Entrypoint != "_start" {
 		modCfg = modCfg.WithStartFunctions()
 	}
@@ -267,7 +309,11 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 			return nil, fmt.Errorf("sandbox: skill %q exceeded timeout (%dms)", req.Manifest.Name, req.Manifest.MaxTimeoutMs)
 		}
-		return nil, fmt.Errorf("sandbox: run wasm: %w (stderr=%s)", err, strings.TrimSpace(stderrBuf.buf.String()))
+		errTxt := strings.TrimSpace(stderrBuf.buf.String())
+		if len(errTxt) > 512 {
+			errTxt = errTxt[:512] + "..."
+		}
+		return nil, fmt.Errorf("sandbox: run wasm: %w (stderr=%s)", err, errTxt)
 	}
 	if req.Manifest.Entrypoint != "_start" {
 		fn := mod.ExportedFunction(req.Manifest.Entrypoint)
@@ -313,6 +359,7 @@ func attachExecutionReceipt(res *ExecuteResult, req ExecuteRequest, decisions []
 	}
 	rec := ExecutionReceipt{
 		Version:             recVer,
+		Network:             strings.ToLower(strings.TrimSpace(req.Network)),
 		CapsuleHash:         req.CapsuleHash,
 		SkillName:           req.Manifest.Name,
 		WasmSHA256:          req.Manifest.WasmSHA256,
@@ -324,6 +371,7 @@ func attachExecutionReceipt(res *ExecuteResult, req ExecuteRequest, decisions []
 		PaymentTxID:         strings.ToLower(strings.TrimSpace(req.PaymentTxID)),
 		PaidSats:            req.PaidSats,
 		PaymentMined:        req.PaymentMined,
+		BuyerPubHex:         strings.ToLower(strings.TrimSpace(req.BuyerPubHex)),
 		SellerPubHex:        sellerPub,
 		ElapsedMs:           elapsed,
 		Timestamp:           time.Now().Unix(),

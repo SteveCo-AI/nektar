@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/script"
 
 	"github.com/kryptokrates/nektar/internal/contracts"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/market"
 )
 
@@ -161,23 +162,24 @@ func cmdVaultSweep(ctx context.Context, rest []string) error {
 	opWIF := fs.String("operator-wif", os.Getenv("NEKTAR_OPERATOR_WIF"), "Cold operator WIF private key")
 	opHex := fs.String("operator-key-hex", os.Getenv("NEKTAR_OPERATOR_KEY_HEX"), "Cold operator 32-byte private key hex")
 	dataDir := fs.String("data-dir", "", "Data directory override")
+	getNet := registerNetworkFlags(fs, "")
 	_ = fs.Parse(rest)
 	if strings.TrimSpace(*to) == "" {
 		return errors.New("vault sweep: -to <address|pkhHex> is required")
-	}
-	destPKH, err := parseDestAddressOrPKH(*to)
-	if err != nil {
-		return err
 	}
 	signer, err := contracts.NewOperatorKeySigner(*opWIF, *opHex)
 	if err != nil {
 		return err
 	}
-	rt, err := openRuntime(ctx, "", *dataDir, DefaultLocalPort)
+	rt, err := openRuntime(ctx, getNet(), *dataDir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}
 	defer rt.closeFn()
+	destPKH, err := parseDestAddressOrPKH(*to, rt.mem.Chain().Mainnet())
+	if err != nil {
+		return err
+	}
 	txid, sweptSats, err := market.SweepActiveVault(ctx, rt.mem.DB(), rt.mem.Chain(), destPKH, signer)
 	if err != nil {
 		return err
@@ -185,12 +187,15 @@ func cmdVaultSweep(ctx context.Context, rest []string) error {
 	return printJSON(map[string]any{"txid": txid, "sweptSats": sweptSats, "to": *to})
 }
 
-func parseDestAddressOrPKH(to string) ([]byte, error) {
+func parseDestAddressOrPKH(to string, wantMainnet bool) ([]byte, error) {
 	s := strings.TrimSpace(to)
 	if len(strings.TrimPrefix(s, "0x")) == 40 {
 		if raw, err := hex.DecodeString(strings.TrimPrefix(s, "0x")); err == nil && len(raw) == 20 {
 			return raw, nil
 		}
+	}
+	if err := core.ValidateAddressForNetwork(s, wantMainnet); err != nil {
+		return nil, fmt.Errorf("vault: %w", err)
 	}
 	addr, err := script.NewAddressFromString(s)
 	if err != nil {

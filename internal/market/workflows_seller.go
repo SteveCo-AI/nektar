@@ -315,6 +315,13 @@ func (e *Engine) emitSellerPostDealAttestation(ctx context.Context, dealID strin
 	if json.Unmarshal(dRec.DealReceiptJSON, &dr) != nil || dr.DealID == "" || dr.BuyerPub == "" {
 		return
 	}
+	// Wait for HandleDealCountersig when BuyerSig has not arrived yet so we never emit invalid unilateral deal receipts.
+	if dr.BuyerSig == "" {
+		return
+	}
+	if len(dr.PaymentBEEF) == 0 && len(dRec.PaymentBEEF) > 0 {
+		dr.PaymentBEEF = dRec.PaymentBEEF
+	}
 	bScores := reputation.EvaluateBuyerCollaboration(reputation.SellerEvalInput{
 		BuyerPub:          dr.BuyerPub,
 		OntologyID:        want.OntologyID,
@@ -406,13 +413,20 @@ func (e *Engine) PrepareDirectSaleWithFragment(ctx context.Context, target memor
 	}
 	capBytes := capBuf.Bytes()
 	expiresAt := uint64(time.Now().Add(time.Hour).Unix())
+	rateSatKB := uint64(100)
+	if e.mem != nil && e.mem.Chain() != nil {
+		if r := e.mem.Chain().FeeRateSatPerKB(ctx); r > rateSatKB {
+			rateSatKB = r
+		}
+	}
+	maxClaimFee := max(uint64(600), (1200*rateSatKB/1000)*3)
 	offer, err := contracts.CreateKeyedSaleOfferWithSigner(
 		e.signer.PubHex(),
 		e.signer.SignDigest,
 		capBytes,
 		priceSats,
 		expiresAt+3600,
-		150,
+		maxClaimFee,
 		expiresAt,
 		buyerPub,
 		target.Leaf,

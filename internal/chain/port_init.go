@@ -96,7 +96,7 @@ func (p *Port) initLiveNetwork(cfg Config) error {
 			Headers: p.tracker,
 		})
 		if err != nil {
-			return fmt.Errorf("chain: chain spec %q: %w", chainSpec, err)
+			return fmt.Errorf("chain: invalid chain spec: %w", redactSpecSecrets(err.Error()))
 		}
 		p.nodeChain = src
 	}
@@ -108,12 +108,31 @@ func (p *Port) initLiveNetwork(cfg Config) error {
 			Client:  p.httpClient,
 		})
 		if err != nil {
-			return fmt.Errorf("chain: settle spec %q: %w", settleSpec, err)
+			return fmt.Errorf("chain: invalid settle spec: %w", redactSpecSecrets(err.Error()))
 		}
 		p.broadcaster = bcast
 		p.broadcasterURLs = bcastURLs
 	}
 	return nil
+}
+
+func redactSpecSecrets(msg string) error {
+	// Redact inline `://user:pass@` credentials and `?apikey=` / `?token=` query values from spec errors.
+	out := msg
+	for {
+		idx := strings.Index(out, "://")
+		if idx < 0 {
+			break
+		}
+		rest := out[idx+3:]
+		at := strings.IndexByte(rest, '@')
+		slash := strings.IndexAny(rest, "/ ?\"'")
+		if at > 0 && (slash < 0 || at < slash) && strings.Contains(rest[:at], ":") {
+			out = out[:idx+3] + "***:***" + rest[at:]
+		}
+		break
+	}
+	return errors.New(out)
 }
 
 func (p *Port) initWoCClient(netName, wocKey string) {
@@ -133,8 +152,16 @@ func (p *Port) initWoCClient(netName, wocKey string) {
 }
 
 func (p *Port) initFeeSource(cfg Config) {
-	// Build fee policy: live BSV Broadcaster /policy (cached 5m, clamped [100, 500] sat/kB) or static fallback/override.
+	// Build fee policy: live multi-ARC /policy (cached 5m, dynamic [100, 1000] sat/kB corridor) or static override.
 	baseFees := nwallet.DefaultNetworkFees
+	maxFeeSatKB := uint64(1000)
+	if raw := strings.TrimSpace(os.Getenv("NEKTAR_MAX_FEE_RATE_SAT_KB")); raw != "" {
+		var parsed uint64
+		if _, err := fmt.Sscanf(raw, "%d", &parsed); err == nil && parsed >= 100 {
+			maxFeeSatKB = parsed
+		}
+	}
+	baseFees.MaxRate = mint.Rate{Sats: maxFeeSatKB, Bytes: 1000}
 	switch {
 	case cfg.FeeRateSatPerKB > 0:
 		baseFees.Rate = mint.Rate{Sats: cfg.FeeRateSatPerKB, Bytes: 1000}
@@ -144,11 +171,12 @@ func (p *Port) initFeeSource(cfg Config) {
 		p.feeSource = feepolicy.Static(baseFees)
 	case len(p.broadcasterURLs) > 0:
 		p.feeSource = &feepolicy.ARC{
-			URLs: p.broadcasterURLs,
-			Key:  cfg.ArcadeKey,
-			Base: baseFees,
-			Min:  mint.Rate{Sats: 100, Bytes: 1000},
-			Max:  mint.Rate{Sats: 100, Bytes: 1000},
+			URLs:   p.broadcasterURLs,
+			Key:    cfg.ArcadeKey,
+			Client: p.httpClient,
+			Base:   baseFees,
+			Min:    mint.Rate{Sats: 100, Bytes: 1000},
+			Max:    mint.Rate{Sats: maxFeeSatKB, Bytes: 1000},
 		}
 	default:
 		p.feeSource = feepolicy.Static(baseFees)
@@ -205,7 +233,7 @@ func (p *Port) openClientWallet(ctx context.Context, cfg Config, dir string, sti
 	return nil
 }
 
-func (p *Port) openEmbeddedWallet(ctx context.Context, cfg Config, dir, walletDir string) error {
+func (p *Port) openEmbeddedWallet(ctx context.Context, cfg Config, dir, walletDir string, skipPersistMarker bool) error {
 	prof := nwallet.FuelProfileByName(cfg.WalletProfile)
 	wCfg := nwallet.Config{
 		Dir:           walletDir,
@@ -266,7 +294,9 @@ func (p *Port) openEmbeddedWallet(ctx context.Context, cfg Config, dir, walletDi
 	p.engine = eng
 	p.wallet = eng
 	p.signer = eng.Signer()
-	persistWalletModeMarker(dir, "embedded", "", p.network)
+	if !skipPersistMarker {
+		persistWalletModeMarker(dir, "embedded", "", p.network)
+	}
 	return nil
 }
 

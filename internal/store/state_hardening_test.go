@@ -227,8 +227,8 @@ func TestForgetFragmentWipesKeyedMetaAndUpdateDealCAS(t *testing.T) {
 	}
 }
 
-// TestReserveFaucetDripConcurrentCap covers F15 atomic faucet caps.
-func TestReserveFaucetDripConcurrentCap(t *testing.T) {
+// TestReserveSpendAtomicConcurrentCap covers atomic daily spend reservation caps across 10 racing goroutines.
+func TestReserveSpendAtomicConcurrentCap(t *testing.T) {
 	db, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -239,17 +239,17 @@ func TestReserveFaucetDripConcurrentCap(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(10)
 	for i := range 10 {
-		addr := fmt.Sprintf("1Addr%d", i)
-		go func(a string) {
+		op := fmt.Sprintf("op-%d", i)
+		go func(opID string) {
 			defer wg.Done()
-			// Global cap 6000 sats, drip 2000 sats -> strictly 3 winners!
-			if err := db.ReserveFaucetDrip(a, 2000, 4000, 6000); err == nil {
+			// Daily cap 6000 sats, deal 2000 sats -> strictly 3 winners!
+			if _, err := db.ReserveSpendAtomic(opID, 1, 2000, 4000, 6000); err == nil {
 				wins.Add(1)
 			}
-		}(addr)
+		}(op)
 	}
 	wg.Wait()
 	if wins.Load() != 3 {
-		t.Fatalf("expected strictly 3 faucet drip winners under 6000-sat global cap, got %d", wins.Load())
+		t.Fatalf("expected strictly 3 spend reservation winners under 6000-sat daily cap, got %d", wins.Load())
 	}
 }

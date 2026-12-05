@@ -515,70 +515,6 @@ func (d *DB) PruneExpiredPendingSales(nowUnix int64) (int64, error) {
 	return res.RowsAffected()
 }
 
-// GetReputation fetches a seller's verified reputation row.
-func (d *DB) GetReputation(sellerPub string) (SellerReputation, error) {
-	rdb, release := d.rdb()
-	defer release()
-	var r SellerReputation
-	err := rdb.QueryRowContext(context.Background(), `SELECT seller_pub, settled_deals, failed_deals, total_sats, last_settled_at FROM reputation WHERE seller_pub = ?`, sellerPub).
-		Scan(&r.SellerPub, &r.SettledDeals, &r.FailedDeals, &r.TotalSats, &r.LastSettledAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return SellerReputation{SellerPub: sellerPub}, nil
-	}
-	return r, err
-}
-
-// ListReputations returns all known sellers ordered by settled deals desc.
-func (d *DB) ListReputations() ([]SellerReputation, error) {
-	rdb, release := d.rdb()
-	defer release()
-	rows, err := rdb.QueryContext(context.Background(), `SELECT seller_pub, settled_deals, failed_deals, total_sats, last_settled_at FROM reputation ORDER BY settled_deals DESC, total_sats DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []SellerReputation
-	for rows.Next() {
-		var r SellerReputation
-		if err := rows.Scan(&r.SellerPub, &r.SettledDeals, &r.FailedDeals, &r.TotalSats, &r.LastSettledAt); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-// RecordReputation updates verified trade counters for a seller pubkey.
-func (d *DB) RecordReputation(sellerPub string, settled bool, sats uint64) error {
-	if sellerPub == "" {
-		return nil
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	now := time.Now().Unix()
-	var sInc, fInc int64
-	if settled {
-		sInc = 1
-	} else {
-		fInc = 1
-	}
-	_, err := d.sql.ExecContext(context.Background(), `
-		INSERT INTO reputation (seller_pub, settled_deals, failed_deals, total_sats, last_settled_at)
-		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT(seller_pub) DO UPDATE SET
-			settled_deals = settled_deals + excluded.settled_deals,
-			failed_deals  = failed_deals  + excluded.failed_deals,
-			total_sats    = total_sats    + excluded.total_sats,
-			last_settled_at = CASE WHEN excluded.settled_deals > 0 THEN excluded.last_settled_at ELSE last_settled_at END`,
-		sellerPub, sInc, fInc, sats, now)
-	return err
-}
-
-type repBatchAgg struct {
-	count int64
-	sats  uint64
-}
-
 func normalizeBatchDealRecord(rec *DealRecord, now int64) int {
 	if rec.CreatedAt == 0 {
 		rec.CreatedAt = now
@@ -596,31 +532,8 @@ func normalizeBatchDealRecord(rec *DealRecord, now int64) int {
 	return fenced
 }
 
-func upsertBatchReputationTx(tx *sql.Tx, reps map[string]repBatchAgg, now int64) error {
-	if len(reps) == 0 {
-		return nil
-	}
-	repStmt, err := tx.PrepareContext(context.Background(), `
-		INSERT INTO reputation (seller_pub, settled_deals, failed_deals, total_sats, last_settled_at)
-		VALUES (?, ?, 0, ?, ?)
-		ON CONFLICT(seller_pub) DO UPDATE SET
-			settled_deals = settled_deals + excluded.settled_deals,
-			total_sats    = total_sats    + excluded.total_sats,
-			last_settled_at = excluded.last_settled_at`)
-	if err != nil {
-		return err
-	}
-	defer repStmt.Close()
-	for pub, a := range reps {
-		if _, err := repStmt.ExecContext(context.Background(), pub, a.count, a.sats, now); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// ProjectSettledDealsBatch persists a batch of settled deals and their aggregated seller reputation
-// counters inside ONE single SQLite transaction (eliminating per-deal autocommit NTFS WAL stalls).
+// ProjectSettledDealsBatch persists a batch of settled deals inside ONE single SQLite transaction
+// (eliminating per-deal autocommit NTFS WAL stalls).
 func (d *DB) ProjectSettledDealsBatch(recs []DealRecord) error {
 	if d == nil || len(recs) == 0 {
 		return nil
@@ -641,37 +554,19 @@ func (d *DB) ProjectSettledDealsBatch(recs []DealRecord) error {
 		return err
 	}
 	defer dealStmt.Close()
-	checkSettledStmt, err := tx.PrepareContext(context.Background(), `SELECT status FROM deals WHERE deal_id = ?`)
-	if err != nil {
-		return err
-	}
-	defer checkSettledStmt.Close()
 
 	now := time.Now().Unix()
-	reps := make(map[string]repBatchAgg, 8)
 	for _, rec := range recs {
 		if rec.DealID == "" {
 			continue
 		}
-		var prevStatus string
-		alreadySettled := checkSettledStmt.QueryRowContext(context.Background(), rec.DealID).Scan(&prevStatus) == nil && prevStatus == "settled"
 		fenced := normalizeBatchDealRecord(&rec, now)
-		res, err := dealStmt.ExecContext(context.Background(), rec.DealID, rec.Role, rec.Status, rec.Shard, rec.ChosenOfferID, rec.WantJSON, rec.ChosenOfferJSON, rec.MatchAuditJSON, rec.DealReceiptJSON, rec.PaymentTxID, rec.PaymentBEEF,
+		if _, err := dealStmt.ExecContext(context.Background(), rec.DealID, rec.Role, rec.Status, rec.Shard, rec.ChosenOfferID, rec.WantJSON, rec.ChosenOfferJSON, rec.MatchAuditJSON, rec.DealReceiptJSON, rec.PaymentTxID, rec.PaymentBEEF,
 			rec.PaymentOutputIndex, rec.PaymentDerivPrefix, rec.PaymentDerivSuffix, rec.PaymentSenderKey,
 			rec.ClaimKeyHex, rec.ChirpURL, rec.DeliveredText, rec.CounterpartyPub, rec.PriceSats,
-			boolToInt(rec.IsHubSeller), rec.FirstOfferMs, rec.ConfirmHeight, rec.Error, rec.Revision, rec.CreatedAt, rec.UpdatedAt, fenced)
-		if err != nil {
+			boolToInt(rec.IsHubSeller), rec.FirstOfferMs, rec.ConfirmHeight, rec.Error, rec.Revision, rec.CreatedAt, rec.UpdatedAt, fenced); err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n > 0 && !alreadySettled && rec.CounterpartyPub != "" && rec.PriceSats > 0 {
-			a := reps[rec.CounterpartyPub]
-			a.count++
-			a.sats += rec.PriceSats
-			reps[rec.CounterpartyPub] = a
-		}
-	}
-	if err := upsertBatchReputationTx(tx, reps, now); err != nil {
-		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err

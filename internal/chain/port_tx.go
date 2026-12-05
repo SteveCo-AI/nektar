@@ -44,7 +44,7 @@ func (p *Port) BuildFundedTxWithBasket(ctx context.Context, outputs []*transacti
 
 	// Client mode: delegate cleanly to remote BRC-100 wallet.CreateAction.
 	if p.engine == nil {
-		res, err := p.clientCreateActionWithSpec(ctx, outputs, normDesc, normLabels, spec, false)
+		res, err := p.clientCreateActionWithSpec(ctx, outputs, normDesc, normLabels, spec, nwallet.IsOverrideGuard(ctx))
 		if err != nil {
 			return nil, nil, 0, 0, err
 		}
@@ -260,8 +260,10 @@ func (p *Port) Broadcast(ctx context.Context, tx *transaction.Transaction, feeSa
 		}
 	}
 
-	if err := p.guard.CheckAndRecord(txid, feeSats, spendSats); err != nil {
-		return "", err
+	if !nwallet.IsOverrideGuard(ctx) {
+		if err := p.guard.CheckAndRecord(txid, feeSats, spendSats); err != nil {
+			return "", err
+		}
 	}
 	if p.testChain != nil {
 		return p.broadcastTestChainTx(tx, txid)

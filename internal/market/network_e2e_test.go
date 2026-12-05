@@ -169,9 +169,9 @@ func TestLiveThreeNodeA2AAndNATBboxMarket(t *testing.T) {
 	if deal.CounterpartyPub != sellerBroker.PubHex() {
 		t.Fatalf("expected organic seller B (%s) to beat 90-sat fallback seller, got %s", sellerBroker.PubHex(), deal.CounterpartyPub)
 	}
-	rep, _ := buyerMem.DB().GetReputation(sellerBroker.PubHex())
-	if rep.SettledDeals != 1 || rep.TotalSats != 60 {
-		t.Fatalf("expected seller reputation {settled:1, sats:60}, got %+v", rep)
+	rep6d, err := buyerMem.DB().GetReputation6D(sellerBroker.PubHex(), "global")
+	if err != nil || rep6d.DirectDeals != 1 || rep6d.SettledVolumeSats != 60 {
+		t.Fatalf("expected seller 6D reputation {directDeals:1, settledVolumeSats:60}, got %+v err=%v", rep6d, err)
 	}
 	bought, _ := buyerMem.Recall(ctx, memory.RecallInput{Shard: "bought/ops"})
 	if len(bought) != 1 || !strings.Contains(bought[0].Text, "26379") {

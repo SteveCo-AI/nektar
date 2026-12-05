@@ -310,7 +310,10 @@ func (b *BSVBroadcaster) Broadcast(ctx context.Context, tx *transaction.Transact
 			return fatalErr
 		}
 		if retryErr != nil {
-			b.markEndpointTransientFail(idx)
+			var oe *orphanMempoolError
+			if !errors.As(retryErr, &oe) {
+				b.markEndpointTransientFail(idx)
+			}
 			lastTransportErr = retryErr
 		}
 	}
@@ -348,6 +351,97 @@ func isRefusedArcadeStatus(st string) bool {
 	return false
 }
 
+func isOrphanArcadeStatus(st string) bool {
+	switch strings.ToUpper(strings.TrimSpace(st)) {
+	case "SEEN_IN_ORPHAN_MEMPOOL", "ORPHAN", "MINED_IN_STALE_BLOCK":
+		return true
+	}
+	return false
+}
+
+type orphanMempoolError struct {
+	msg string
+}
+
+func (e *orphanMempoolError) Error() string { return e.msg }
+
+func collectTopologicalSourceParents(tx *transaction.Transaction) []*transaction.Transaction {
+	if tx == nil {
+		return nil
+	}
+	visited := make(map[string]bool)
+	var out []*transaction.Transaction
+	var visit func(cur *transaction.Transaction, depth int)
+	visit = func(cur *transaction.Transaction, depth int) {
+		if cur == nil || depth > 64 {
+			return
+		}
+		for _, inp := range cur.Inputs {
+			if inp == nil || inp.SourceTransaction == nil {
+				continue
+			}
+			p := inp.SourceTransaction
+			pid := p.TxID().String()
+			if visited[pid] {
+				continue
+			}
+			visited[pid] = true
+			visit(p, depth+1)
+			out = append(out, p)
+		}
+	}
+	visit(tx, 0)
+	return out
+}
+
+// EndpointHealthSnapshot reports the live circuit-breaker and latency state of one ARC settler URL.
+type EndpointHealthSnapshot struct {
+	URL          string  `json:"url"`
+	BreakerState string  `json:"breakerState"` // closed | half-open | open
+	EWMARTTMs    float64 `json:"ewmaRttMs"`
+	Degraded     bool    `json:"degraded"`
+}
+
+// EndpointHealth returns live health telemetry across all configured ARC endpoints.
+func (b *BSVBroadcaster) EndpointHealth() []EndpointHealthSnapshot {
+	if b == nil {
+		return nil
+	}
+	now := time.Now().UnixNano()
+	out := make([]EndpointHealthSnapshot, 0, len(b.endpoints))
+	for i, ep := range b.endpoints {
+		if ep == nil {
+			continue
+		}
+		st := "closed"
+		degraded := false
+		if i < len(b.breakers) && b.breakers[i] != nil {
+			switch b.breakers[i].State() {
+			case gobreaker.StateOpen:
+				st = "open"
+				degraded = true
+			case gobreaker.StateHalfOpen:
+				st = "half-open"
+				degraded = true
+			}
+		}
+		if i < len(b.failUntil) && b.failUntil[i].Load() > now {
+			degraded = true
+		}
+		var rttMs float64
+		if i < len(b.ewmaNs) {
+			rttMs = float64(b.ewmaNs[i].Load()) / float64(time.Millisecond)
+		}
+		out = append(out, EndpointHealthSnapshot{
+			URL:          ep.ApiUrl,
+			BreakerState: st,
+			EWMARTTMs:    rttMs,
+			Degraded:     degraded,
+		})
+	}
+	return out
+}
+
 func (b *BSVBroadcaster) broadcastOnEndpoint(ctx context.Context, ep *broadcaster.Arc, cb *gobreaker.CircuitBreaker[any], tx *transaction.Transaction) (bool, error, error) {
 	if cb != nil && cb.State() == gobreaker.StateOpen {
 		return false, fmt.Errorf("%s: circuit breaker open", ep.ApiUrl), nil
@@ -361,7 +455,21 @@ func (b *BSVBroadcaster) broadcastOnEndpoint(ctx context.Context, ep *broadcaste
 	if reqErr != nil {
 		return false, fmt.Errorf("%s: %w", ep.ApiUrl, reqErr), nil
 	}
-	return b.interpretSingleTxResponse(ctx, ep, txid, statusCode, respBody)
+	done, retryErr, fatalErr := b.interpretSingleTxResponse(ctx, ep, txid, statusCode, respBody)
+	var oe *orphanMempoolError
+	if !done && fatalErr == nil && errors.As(retryErr, &oe) {
+		parents := collectTopologicalSourceParents(tx)
+		if len(parents) > 0 {
+			for _, anc := range parents {
+				_, _, _ = postSingleTxWithBreaker(ctx, ep, cb, anc.Hex())
+			}
+			statusCode2, respBody2, reqErr2 := postSingleTxWithBreaker(ctx, ep, cb, rawTx)
+			if reqErr2 == nil {
+				return b.interpretSingleTxResponse(ctx, ep, txid, statusCode2, respBody2)
+			}
+		}
+	}
+	return done, retryErr, fatalErr
 }
 
 func postSingleTxWithBreaker(ctx context.Context, ep *broadcaster.Arc, cb *gobreaker.CircuitBreaker[any], rawTx string) (int, []byte, error) {
@@ -429,8 +537,15 @@ func (b *BSVBroadcaster) interpretSingleTxResponse(ctx context.Context, ep *broa
 	if nwallet.IsAlreadyKnownBroadcastError(errors.New(detail)) {
 		return true, nil, nil
 	}
+	if isOrphanArcadeStatus(parsed.TxStatus) {
+		return false, &orphanMempoolError{msg: fmt.Sprintf("%s [%s]: %s", ep.ApiUrl, parsed.TxStatus, detail)}, nil
+	}
 	if isRefusedArcadeStatus(parsed.TxStatus) {
-		return false, nil, fmt.Errorf("broadcaster %s refused tx %s [%s]: %s", ep.ApiUrl, txid, parsed.TxStatus, detail)
+		lowDet := strings.ToLower(detail)
+		if strings.Contains(lowDet, "orphan") || strings.Contains(lowDet, "missing inputs") {
+			// Allow ancestor rebroadcast if missing parent, else definitive refusal if no parents help.
+		}
+		return false, nil, fmt.Errorf("arcade refused (%s) tx %s [%s]: %s", ep.ApiUrl, txid, parsed.TxStatus, detail)
 	}
 	if statusCode >= 200 && statusCode < 300 {
 		if parsed.TxID != "" && !strings.EqualFold(strings.TrimSpace(parsed.TxID), txid) {
@@ -454,7 +569,7 @@ func (b *BSVBroadcaster) interpretSingleTxResponse(ctx context.Context, ep *broa
 	if isRetryableBroadcasterFailure(f) {
 		return false, fmt.Errorf("%s [HTTP %d]: %s", ep.ApiUrl, statusCode, detail), nil
 	}
-	return false, nil, fmt.Errorf("broadcaster %s refused tx %s [HTTP %d]: %s", ep.ApiUrl, txid, statusCode, detail)
+	return false, nil, fmt.Errorf("arcade refused (%s) tx %s [HTTP %d]: %s", ep.ApiUrl, txid, statusCode, detail)
 }
 
 func (b *BSVBroadcaster) resolveInvalidResponseStatus(ctx context.Context, ep *broadcaster.Arc, txid, fallbackDesc string) (bool, error) {
@@ -469,7 +584,7 @@ func (b *BSVBroadcaster) resolveInvalidResponseStatus(ctx context.Context, ep *b
 		if extra == "" {
 			extra = fallbackDesc
 		}
-		return false, fmt.Errorf("broadcaster %s refused tx %s [%s]: %s", ep.ApiUrl, txid, st, extra)
+		return false, fmt.Errorf("arcade refused (%s) tx %s [%s]: %s", ep.ApiUrl, txid, st, extra)
 	}
 	return false, nil
 }
@@ -493,7 +608,7 @@ func (b *BSVBroadcaster) Status(ctx context.Context, txid string) (accepted bool
 			return true, st, nil
 		}
 		if isRefusedArcadeStatus(st) {
-			return false, st, fmt.Errorf("broadcaster %s refused tx %s [%s]: %s", ep.ApiUrl, txid, st, extra)
+			return false, st, fmt.Errorf("arcade refused (%s) tx %s [%s]: %s", ep.ApiUrl, txid, st, extra)
 		}
 	}
 	return false, "", nil

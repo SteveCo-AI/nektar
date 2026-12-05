@@ -467,9 +467,7 @@ func runReconciliationFloorTick(rCtx context.Context, rt *runtimeBundle, isTxSet
 			bus.Publish("system:reconcile", "reconciled", nil)
 		}
 	}
-	if tip, err := rt.mem.Chain().Height(rCtx); err == nil {
-		rt.mem.Chain().ZeroConfWatch().SweepSettled(tip, rt.mem.Chain().SettleDepth())
-	}
+	rt.mem.Chain().SweepZeroConf(rCtx)
 }
 
 func envInt64(key string, def int64) int64 {

@@ -293,6 +293,8 @@ func (h *ChirpHost) Close() error {
 }
 
 // ServeHTTP implements http.Handler for standalone test servers.
+func (h *ChirpHost) Handler() http.Handler { return h }
+
 func (h *ChirpHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }

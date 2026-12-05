@@ -210,5 +210,8 @@ func EncodeReceiptCBOR(r Receipt) ([]byte, error) {
 	if r.ConsensusTime > 0 {
 		m = append(m, cbor.Pair{Key: uint64(23), Val: r.ConsensusTime})
 	}
+	if r.Network != "" {
+		m = append(m, cbor.Pair{Key: uint64(24), Val: r.Network})
+	}
 	return core.EncodeCBOR(m)
 }

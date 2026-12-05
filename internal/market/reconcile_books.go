@@ -139,20 +139,20 @@ func accumulateSettledDealForBooks(rep *BookReconciliationReport, d store.DealRe
 }
 
 func checkReputationRollForward(db *store.DB, rep *BookReconciliationReport, bySeller map[string]sellerDealAgg) {
-	// Reputation roll-forward invariant: recorded SellerReputation.TotalSats should not be below
-	// observed settled buyer deals for that seller (catches lost reputation accounting).
-	reps, err := db.ListReputations()
+	// 6D Reputation roll-forward invariant: Seller-role Global 6D SettledVolumeSats should never
+	// under-report observed settled buyer deals once 6D vectors have been computed for that seller.
+	reps, err := db.ListReputation6D("global", 500)
 	if err != nil {
 		return
 	}
-	repByPub := make(map[string]store.SellerReputation, len(reps))
+	repByPub := make(map[string]store.Reputation6DRow, len(reps))
 	for _, r := range reps {
-		repByPub[r.SellerPub] = r
+		repByPub[strings.ToLower(r.SubjectPub)] = r
 	}
 	for pub, agg := range bySeller {
-		if r, ok := repByPub[pub]; ok && r.TotalSats < agg.sats {
-			rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("reputation roll-forward drift for seller %.12s: rep.totalSats=%d < settled buyer deals=%d",
-				pub, r.TotalSats, agg.sats))
+		if r, ok := repByPub[strings.ToLower(pub)]; ok && r.DirectDeals > 0 && r.SettledVolumeSats < agg.sats {
+			rep.Anomalies = append(rep.Anomalies, fmt.Sprintf("reputation roll-forward drift for seller %.12s: rep6d.settledVolumeSats=%d < settled buyer deals=%d",
+				pub, r.SettledVolumeSats, agg.sats))
 		}
 	}
 }

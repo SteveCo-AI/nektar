@@ -25,6 +25,7 @@ import (
 	"github.com/lightwebinc/bcommon/replay"
 
 	"github.com/kryptokrates/nektar/internal/nmu"
+	"github.com/kryptokrates/nektar/internal/policy"
 )
 
 // MarketLookupService implements lightwebinc/bcommon/module.LookupService + SpendListener + Restorer
@@ -37,12 +38,18 @@ type MarketLookupService struct {
 	orderHead  int
 	byWantID   map[string]map[string]struct{}
 	byOfferID  map[string]map[string]struct{}
+	byBoxID    map[string]map[string]struct{}
+	byBoxName  map[string]map[string]struct{}
 	byDomain   map[string]map[string]struct{}
 	byPub            map[string]map[string]struct{}
 	byKind           map[ArtifactKind]map[string]struct{}
-	fundingToCarrier map[string]string
-	retractedFunding map[string]bool
-	onAdmit          func(MarketEvent)
+	fundingToCarrier  map[string]string
+	fundingToTxid     map[string]string // persists retired/consumed slot locks even when not in s.records
+	unminedRootToTree map[string]string // mined root outpoint -> single allowed 0-conf funding tree txid
+	retractedFunding  map[string]bool
+	retractedOrder    []string
+	deny              *policy.DenyList
+	onAdmit           func(MarketEvent)
 	onJournalAdd     func(op transaction.Outpoint, topic string, admittedAt int64)
 	onJournalDel     func(op transaction.Outpoint)
 	onStorageEvict   func(ctx context.Context, op transaction.Outpoint, topic string)
@@ -55,8 +62,10 @@ type MarketLookupService struct {
 }
 
 const (
-	maxIndexedMarketRecords  = 262144
-	maxInlineFallbackRecords = 4096
+	maxIndexedMarketRecords    = 262144
+	maxInlineFallbackRecords   = 4096
+	MaxActiveRecordsPerPubkey  = 256
+	maxRetractedFundingEntries = 262144
 )
 
 type indexedRecord struct {
@@ -69,6 +78,8 @@ type indexedRecord struct {
 	admittedAt        int64
 	wantID            string
 	offerID           string
+	boxID             string
+	boxName           string
 	pub               string
 	buyerPub          string
 	subjectPub        string
@@ -89,12 +100,16 @@ func NewMarketLookupService(host module.Host, onAdmit func(MarketEvent)) *Market
 		records:          make(map[string]indexedRecord, 1024),
 		byWantID:         make(map[string]map[string]struct{}),
 		byOfferID:        make(map[string]map[string]struct{}),
+		byBoxID:          make(map[string]map[string]struct{}),
+		byBoxName:        make(map[string]map[string]struct{}),
 		byDomain:         make(map[string]map[string]struct{}),
 		byPub:            make(map[string]map[string]struct{}),
 		byKind:           make(map[ArtifactKind]map[string]struct{}),
-		fundingToCarrier: make(map[string]string),
-		retractedFunding: make(map[string]bool),
-		onAdmit:          onAdmit,
+		fundingToCarrier:  make(map[string]string),
+		fundingToTxid:     make(map[string]string),
+		unminedRootToTree: make(map[string]string),
+		retractedFunding:  make(map[string]bool),
+		onAdmit:           onAdmit,
 		host:             host,
 	}
 	s.restored.Store(true)
@@ -105,6 +120,13 @@ func NewMarketLookupService(host module.Host, onAdmit func(MarketEvent)) *Market
 func (s *MarketLookupService) SetStorageEvictor(fn func(ctx context.Context, op transaction.Outpoint, topic string)) {
 	s.mu.Lock()
 	s.onStorageEvict = fn
+	s.mu.Unlock()
+}
+
+// SetDenyList wires an operator takedown DenyList into ls_nektar.
+func (s *MarketLookupService) SetDenyList(dl *policy.DenyList) {
+	s.mu.Lock()
+	s.deny = dl
 	s.mu.Unlock()
 }
 
@@ -119,11 +141,32 @@ func (s *MarketLookupService) CheckFundingSlot(fundingOutpoint, carrierTxid stri
 	if s.retractedFunding[fundingOutpoint] {
 		return fmt.Errorf("funding outpoint %s is retracted", fundingOutpoint)
 	}
+	if prevTxid, locked := s.fundingToTxid[fundingOutpoint]; locked && prevTxid != carrierTxid {
+		return fmt.Errorf("funding outpoint %s already consumed by carrier %s", fundingOutpoint, prevTxid)
+	}
 	if opKey, exists := s.fundingToCarrier[fundingOutpoint]; exists {
 		if existing, ok := s.records[opKey]; ok && existing.outpoint.Txid.String() != carrierTxid {
 			return fmt.Errorf("funding outpoint %s already claimed by carrier %s", fundingOutpoint, existing.outpoint.Txid.String())
 		}
 	}
+	return nil
+}
+
+// CheckUnminedTreeRoot enforces that a single mined L1 UTXO can back at most ONE 0-conf nk\x02 funding tree,
+// completely closing the zero-satoshi double-spent intermediate-tx Sybil multiplication vector.
+func (s *MarketLookupService) CheckUnminedTreeRoot(rootOutpoint, fundTxid string) error {
+	if rootOutpoint == "" || fundTxid == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if prevTree, exists := s.unminedRootToTree[rootOutpoint]; exists && prevTree != fundTxid {
+		return fmt.Errorf("mined root outpoint %s already backs unmined funding tree %s", rootOutpoint, prevTree)
+	}
+	if len(s.unminedRootToTree) >= maxIndexedMarketRecords {
+		clear(s.unminedRootToTree)
+	}
+	s.unminedRootToTree[rootOutpoint] = fundTxid
 	return nil
 }
 
@@ -202,6 +245,12 @@ func (s *MarketLookupService) addSecondaryLocked(opKey string, rec *indexedRecor
 	if rec.offerID != "" {
 		addStrSet(s.byOfferID, rec.offerID, opKey)
 	}
+	if rec.boxID != "" {
+		addStrSet(s.byBoxID, rec.boxID, opKey)
+	}
+	if rec.boxName != "" {
+		addStrSet(s.byBoxName, strings.ToLower(strings.TrimSpace(rec.boxName)), opKey)
+	}
 	if rec.pub != "" {
 		addStrSet(s.byPub, rec.pub, opKey)
 	}
@@ -231,6 +280,10 @@ func (s *MarketLookupService) removeRecordLocked(opKey string) {
 	}
 	delStrSet(s.byWantID, rec.wantID, opKey)
 	delStrSet(s.byOfferID, rec.offerID, opKey)
+	delStrSet(s.byBoxID, rec.boxID, opKey)
+	if rec.boxName != "" {
+		delStrSet(s.byBoxName, strings.ToLower(strings.TrimSpace(rec.boxName)), opKey)
+	}
 	delStrSet(s.byPub, rec.pub, opKey)
 	for _, d := range rec.domains {
 		if dl := strings.ToLower(strings.TrimSpace(d)); dl != "" {
@@ -340,7 +393,7 @@ func (s *MarketLookupService) indexOutput(ctx context.Context, op transaction.Ou
 	}
 	if parsedTx != nil {
 		if swept, isSweep := IsMarketFundingSweep(parsedTx); isSweep {
-			s.applyFundingSweep(ctx, swept)
+			s.applyFundingSweep(ctx, op, topic, swept)
 			return nil
 		}
 		if lock == nil && int(op.Index) < len(parsedTx.Outputs) && parsedTx.Outputs[op.Index] != nil {
@@ -355,7 +408,7 @@ func (s *MarketLookupService) indexOutput(ctx context.Context, op transaction.Ou
 		return nil
 	}
 	if p.Kind == KindRetirement {
-		return s.applyRetirement(op, topic, p, beef)
+		return s.applyRetirement(ctx, op, topic, fundingOutpoint, p, beef)
 	}
 	admittedAt := time.Now().UnixMilli()
 	rec := indexedRecord{
@@ -370,6 +423,18 @@ func (s *MarketLookupService) indexOutput(ctx context.Context, op transaction.Ou
 		return err
 	}
 	s.mu.Lock()
+	if s.deny != nil {
+		if _, blocked := s.deny.Check(policy.DenyKindTxID, op.Txid.String()); blocked {
+			s.mu.Unlock()
+			return nil
+		}
+		if rec.pub != "" {
+			if _, blocked := s.deny.Check(policy.DenyKindPubKey, rec.pub); blocked {
+				s.mu.Unlock()
+				return nil
+			}
+		}
+	}
 	if _, exists := s.records[key]; exists {
 		s.mu.Unlock()
 		return nil
@@ -381,13 +446,25 @@ func (s *MarketLookupService) indexOutput(ctx context.Context, op transaction.Ou
 	if s.beefLoader == nil && len(beef) > 0 {
 		rec.beef = append([]byte(nil), beef...)
 	}
-	s.upsertRecordLocked(key, &rec)
+	fifoEvicted := s.upsertRecordLocked(key, &rec)
 	if fundingOutpoint != "" {
 		s.fundingToCarrier[fundingOutpoint] = key
+		s.fundingToTxid[fundingOutpoint] = op.Txid.String()
 	}
 	cb := s.onAdmit
 	jAdd := s.onJournalAdd
+	jDel := s.onJournalDel
+	evictFn := s.onStorageEvict
 	s.mu.Unlock()
+
+	for _, ev := range fifoEvicted {
+		if jDel != nil {
+			jDel(ev.op)
+		}
+		if evictFn != nil {
+			evictFn(ctx, ev.op, ev.topic)
+		}
+	}
 
 	if jAdd != nil {
 		jAdd(op, topic, admittedAt)
@@ -409,18 +486,33 @@ func (s *MarketLookupService) indexOutput(ctx context.Context, op transaction.Ou
 	return nil
 }
 
-func (s *MarketLookupService) applyFundingSweep(ctx context.Context, swept []string) {
-	type evictedItem struct {
-		op    transaction.Outpoint
-		topic string
+type evictedRecordItem struct {
+	op    transaction.Outpoint
+	topic string
+}
+
+func (s *MarketLookupService) markRetractedLocked(fop string) {
+	if s.retractedFunding[fop] {
+		return
 	}
-	var evicted []evictedItem
+	for len(s.retractedOrder) >= maxRetractedFundingEntries {
+		oldest := s.retractedOrder[0]
+		s.retractedOrder = s.retractedOrder[1:]
+		delete(s.retractedFunding, oldest)
+	}
+	s.retractedFunding[fop] = true
+	s.retractedOrder = append(s.retractedOrder, fop)
+}
+
+func (s *MarketLookupService) applyFundingSweep(ctx context.Context, sweepOp transaction.Outpoint, sweepTopic string, swept []string) {
+	var evicted []evictedRecordItem
+	evicted = append(evicted, evictedRecordItem{op: sweepOp, topic: sweepTopic})
 	s.mu.Lock()
 	for _, fop := range swept {
-		s.retractedFunding[fop] = true
+		s.markRetractedLocked(fop)
 		if opKey, exists := s.fundingToCarrier[fop]; exists {
 			if rec, ok := s.records[opKey]; ok {
-				evicted = append(evicted, evictedItem{op: rec.outpoint, topic: rec.topic})
+				evicted = append(evicted, evictedRecordItem{op: rec.outpoint, topic: rec.topic})
 			}
 			s.removeRecordLocked(opKey)
 		}
@@ -439,26 +531,35 @@ func (s *MarketLookupService) applyFundingSweep(ctx context.Context, swept []str
 	}
 }
 
-func (s *MarketLookupService) applyRetirement(op transaction.Outpoint, topic string, p MarketPayload, beef []byte) error {
+func (s *MarketLookupService) applyRetirement(ctx context.Context, op transaction.Outpoint, topic, fundingOutpoint string, p MarketPayload, beef []byte) error {
 	sr, err := DecodeRetirementPayload(p.Body)
 	if err != nil {
 		return err
 	}
 	ret := sr.Retirement
-	var retiredOps []transaction.Outpoint
+	var retiredItems []evictedRecordItem
+	retiredItems = append(retiredItems, evictedRecordItem{op: op, topic: topic})
 	s.mu.Lock()
+	if fundingOutpoint != "" {
+		s.fundingToTxid[fundingOutpoint] = op.Txid.String()
+	}
 	var candidates map[string]struct{}
 	switch ret.Target {
 	case string(KindWant):
 		candidates = s.byWantID[ret.TargetID]
 	case string(KindOffer):
 		candidates = s.byOfferID[ret.TargetID]
+	case string(KindBox):
+		candidates = s.byBoxID[ret.TargetID]
+		if len(candidates) == 0 {
+			candidates = s.byBoxName[strings.ToLower(strings.TrimSpace(ret.TargetID))]
+		}
 	}
 	var keys []string
 	for k := range candidates {
 		if existing, exists := s.records[k]; exists && strings.EqualFold(existing.pub, ret.Pub) {
 			keys = append(keys, k)
-			retiredOps = append(retiredOps, existing.outpoint)
+			retiredItems = append(retiredItems, evictedRecordItem{op: existing.outpoint, topic: existing.topic})
 		}
 	}
 	for _, k := range keys {
@@ -466,11 +567,15 @@ func (s *MarketLookupService) applyRetirement(op transaction.Outpoint, topic str
 	}
 	cb := s.onAdmit
 	jDel := s.onJournalDel
+	evictFn := s.onStorageEvict
 	s.mu.Unlock()
 
-	if jDel != nil {
-		for _, rop := range retiredOps {
-			jDel(rop)
+	for _, ev := range retiredItems {
+		if jDel != nil {
+			jDel(ev.op)
+		}
+		if evictFn != nil {
+			evictFn(ctx, ev.op, ev.topic)
 		}
 	}
 	if s.host != nil {
@@ -490,7 +595,38 @@ func (s *MarketLookupService) applyRetirement(op transaction.Outpoint, topic str
 	return nil
 }
 
-func (s *MarketLookupService) upsertRecordLocked(key string, rec *indexedRecord) {
+// TombstoneEvict removes all indexed market records matching txidHex or pubKeyHex and returns their outpoints.
+func (s *MarketLookupService) TombstoneEvict(ctx context.Context, txidHex, pubKeyHex string) int {
+	if s == nil {
+		return 0
+	}
+	txidHex = strings.ToLower(strings.TrimSpace(txidHex))
+	pubKeyHex = strings.ToLower(strings.TrimSpace(pubKeyHex))
+	var evicted []evictedRecordItem
+	s.mu.Lock()
+	for k, rec := range s.records {
+		if (txidHex != "" && strings.EqualFold(rec.outpoint.Txid.String(), txidHex)) ||
+			(pubKeyHex != "" && strings.EqualFold(rec.pub, pubKeyHex)) {
+			evicted = append(evicted, evictedRecordItem{op: rec.outpoint, topic: rec.topic})
+			s.removeRecordLocked(k)
+		}
+	}
+	jDel := s.onJournalDel
+	evictFn := s.onStorageEvict
+	s.mu.Unlock()
+	for _, ev := range evicted {
+		if jDel != nil {
+			jDel(ev.op)
+		}
+		if evictFn != nil {
+			evictFn(ctx, ev.op, ev.topic)
+		}
+	}
+	return len(evicted)
+}
+
+func (s *MarketLookupService) upsertRecordLocked(key string, rec *indexedRecord) []evictedRecordItem {
+	var evicted []evictedRecordItem
 	capLimit := maxIndexedMarketRecords
 	if s.beefLoader == nil {
 		capLimit = maxInlineFallbackRecords
@@ -499,10 +635,32 @@ func (s *MarketLookupService) upsertRecordLocked(key string, rec *indexedRecord)
 		rec.seq = existing.seq
 		s.removeRecordLocked(key)
 	} else {
+		// Enforce per-pubkey fairness quota (`MaxActiveRecordsPerPubkey`) so 1 identity cannot evict honest peers.
+		if pubKey := strings.ToLower(rec.pub); pubKey != "" {
+			if pubSet := s.byPub[pubKey]; len(pubSet) >= MaxActiveRecordsPerPubkey {
+				var oldestKey string
+				var oldestSeq int64 = 1<<62 - 1
+				for pk := range pubSet {
+					if r, ok := s.records[pk]; ok && r.seq < oldestSeq {
+						oldestSeq = r.seq
+						oldestKey = pk
+					}
+				}
+				if oldestKey != "" {
+					if r, ok := s.records[oldestKey]; ok {
+						evicted = append(evicted, evictedRecordItem{op: r.outpoint, topic: r.topic})
+					}
+					s.removeRecordLocked(oldestKey)
+				}
+			}
+		}
 		for len(s.records) >= capLimit && s.orderHead < len(s.order) {
 			oldKey := s.order[s.orderHead]
 			s.order[s.orderHead] = ""
 			s.orderHead++
+			if r, ok := s.records[oldKey]; ok {
+				evicted = append(evicted, evictedRecordItem{op: r.outpoint, topic: r.topic})
+			}
 			s.removeRecordLocked(oldKey)
 		}
 		if s.orderHead > 0 && s.orderHead*2 >= len(s.order) {
@@ -514,6 +672,7 @@ func (s *MarketLookupService) upsertRecordLocked(key string, rec *indexedRecord)
 	}
 	s.records[key] = *rec
 	s.addSecondaryLocked(key, rec)
+	return evicted
 }
 
 func populateIndexedRecord(rec *indexedRecord, p MarketPayload) error {
@@ -526,9 +685,28 @@ func populateIndexedRecord(rec *indexedRecord, p MarketPayload) error {
 		return populateAttestationRecord(rec, p.Body)
 	case KindFeedUpdate:
 		return populateFeedUpdateRecord(rec, p.Body)
+	case KindBox:
+		return populateBoxRecord(rec, p.Body)
 	default:
 		return nil
 	}
+}
+
+func populateBoxRecord(rec *indexedRecord, body []byte) error {
+	sb, err := DecodeBoxPayload(body)
+	if err != nil {
+		return err
+	}
+	rec.boxID = sb.Box.BoxID
+	rec.boxName = sb.Box.BoxName
+	rec.pub = sb.Box.Pub
+	if len(sb.Box.Domains) > 0 {
+		rec.domains = append([]string(nil), sb.Box.Domains...)
+	} else {
+		rec.domains = []string{"skills"}
+	}
+	rec.exp = sb.Box.Exp
+	return nil
 }
 
 func populateFeedUpdateRecord(rec *indexedRecord, body []byte) error {
@@ -719,6 +897,8 @@ type MarketQuery struct {
 	Topic             string       `json:"topic,omitempty"`
 	WantID            string       `json:"wantId,omitempty"`
 	OfferID           string       `json:"offerId,omitempty"`
+	BoxID             string       `json:"boxId,omitempty"`
+	BoxName           string       `json:"boxName,omitempty"`
 	Domain            string       `json:"domain,omitempty"`
 	OntologyID        string       `json:"ontologyId,omitempty"`
 	TargetOntologyID  string       `json:"targetOntologyId,omitempty"`
@@ -739,6 +919,7 @@ type MarketQuery struct {
 type compiledMarketFilter struct {
 	q           MarketQuery
 	nowMs       int64
+	boxLower    string
 	domLower    string
 	ontLower    string
 	tgtOntLower string
@@ -752,6 +933,7 @@ func compileMarketFilter(q MarketQuery, nowMs int64) compiledMarketFilter {
 	return compiledMarketFilter{
 		q:           q,
 		nowMs:       nowMs,
+		boxLower:    strings.ToLower(strings.TrimSpace(q.BoxName)),
 		domLower:    strings.ToLower(strings.TrimSpace(q.Domain)),
 		ontLower:    strings.ToLower(strings.TrimSpace(q.OntologyID)),
 		tgtOntLower: strings.ToLower(strings.TrimSpace(q.TargetOntologyID)),
@@ -784,6 +966,12 @@ func (f *compiledMarketFilter) matchesIdentity(rec indexedRecord) bool {
 		return false
 	}
 	if q.OfferID != "" && rec.offerID != q.OfferID {
+		return false
+	}
+	if q.BoxID != "" && rec.boxID != q.BoxID {
+		return false
+	}
+	if f.boxLower != "" && !strings.EqualFold(strings.TrimSpace(rec.boxName), f.boxLower) {
 		return false
 	}
 	if q.Pub != "" && rec.pub != q.Pub {
@@ -846,6 +1034,12 @@ func (s *MarketLookupService) selectCandidateSetLocked(f *compiledMarketFilter) 
 	}
 	if f.q.OfferID != "" {
 		considerSet(s.byOfferID[f.q.OfferID])
+	}
+	if f.q.BoxID != "" {
+		considerSet(s.byBoxID[f.q.BoxID])
+	}
+	if f.boxLower != "" {
+		considerSet(s.byBoxName[f.boxLower])
 	}
 	if f.q.WantID != "" {
 		considerSet(s.byWantID[f.q.WantID])

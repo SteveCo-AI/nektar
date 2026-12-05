@@ -58,10 +58,7 @@ func buildServeArgs(opts backgroundDaemonOpts) []string {
 // ensureBackgroundDaemon returns an already-running daemon or spawns a detached `nektar serve`
 // child process and waits until /v1/health responds (survives terminal close!).
 func ensureBackgroundDaemon(ctx context.Context, opts backgroundDaemonOpts) (*server.DaemonInfo, error) {
-	effectiveNet := strings.TrimSpace(opts.Network)
-	if effectiveNet == "" {
-		effectiveNet = envOr("NEKTAR_NETWORK", "testnet")
-	}
+	effectiveNet := core.ResolveEffectiveNetwork(opts.Network, "")
 	dir := strings.TrimSpace(opts.DataDir)
 	if dir == "" {
 		dir = defaultDataDirForNetwork(effectiveNet)
@@ -69,15 +66,22 @@ func ensureBackgroundDaemon(ctx context.Context, opts backgroundDaemonOpts) (*se
 	if info, ok := server.DetectLiveDaemon(dir); ok { //nolint:contextcheck // DetectLiveDaemon has no ctx
 		return info, nil
 	}
-	if strings.EqualFold(effectiveNet, "main") || strings.EqualFold(effectiveNet, "mainnet") {
+	if effectiveNet == "main" {
 		confirm := strings.TrimSpace(opts.Confirm)
 		if confirm == "" {
 			confirm = strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
 		}
+		if confirm == "" {
+			if prof, ok := core.ReadActiveProfile(""); ok && prof.Network == "main" && prof.MainnetConfirm {
+				confirm = "I_UNDERSTAND"
+			}
+		}
 		if confirm != "I_UNDERSTAND" {
 			return nil, errors.New("mainnet requires --confirm I_UNDERSTAND (e.g. `nektar up --network main --confirm I_UNDERSTAND`)")
 		}
+		opts.Confirm = confirm
 	}
+	opts.Network = effectiveNet
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, fmt.Errorf("create data dir %s: %w", dir, err)
 	}
@@ -86,10 +90,11 @@ func ensureBackgroundDaemon(ctx context.Context, opts backgroundDaemonOpts) (*se
 		return nil, fmt.Errorf("resolve executable: %w", err)
 	}
 	logPath := filepath.Join(dir, "daemon.log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open daemon log %s: %w", logPath, err)
 	}
+	_ = core.HardenSecretFileACL(logPath)
 
 	serveArgs := buildServeArgs(opts)
 	cmd := exec.CommandContext(context.WithoutCancel(ctx), exePath, serveArgs...)
@@ -148,7 +153,15 @@ func readTailText(path string, maxBytes int) string {
 	if len(b) > maxBytes {
 		b = b[len(b)-maxBytes:]
 	}
-	return strings.TrimSpace(string(b))
+	s := strings.TrimSpace(string(b))
+	if idx := strings.Index(s, "/pair?code="); idx >= 0 {
+		end := idx + len("/pair?code=")
+		for end < len(s) && s[end] != ' ' && s[end] != '\n' && s[end] != '\r' && s[end] != '\t' {
+			end++
+		}
+		s = s[:idx] + "/pair?code=[REDACTED]" + s[end:]
+	}
+	return s
 }
 
 type upFlags struct {
@@ -199,18 +212,20 @@ func parseUpFlags(args []string) upFlags {
 }
 
 func validateUpTargetDir(opts backgroundDaemonOpts) (string, error) {
-	effectiveNet := strings.TrimSpace(opts.Network)
-	if effectiveNet == "" {
-		effectiveNet = envOr("NEKTAR_NETWORK", "testnet")
-	}
+	effectiveNet := core.ResolveEffectiveNetwork(opts.Network, "")
 	targetDir := strings.TrimSpace(opts.DataDir)
 	if targetDir == "" {
 		targetDir = defaultDataDirForNetwork(effectiveNet)
 	}
-	if strings.EqualFold(effectiveNet, "main") || strings.EqualFold(effectiveNet, "mainnet") {
+	if effectiveNet == "main" {
 		confirm := strings.TrimSpace(opts.Confirm)
 		if confirm == "" {
 			confirm = strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
+		}
+		if confirm == "" {
+			if prof, ok := core.ReadActiveProfile(""); ok && prof.Network == "main" && prof.MainnetConfirm {
+				confirm = "I_UNDERSTAND"
+			}
 		}
 		if confirm != "I_UNDERSTAND" {
 			return "", errors.New("mainnet requires --confirm I_UNDERSTAND (e.g. `nektar up --network main --confirm I_UNDERSTAND`)")
@@ -252,6 +267,9 @@ func cmdUp(args []string) error {
 			return err
 		}
 	}
+	if shouldPersistActiveProfile(cfg.opts.DataDir, info.Network) {
+		_ = persistActiveNetworkProfile(info.Network, cfg.opts.Confirm)
+	}
 
 	home, _ := os.UserHomeDir()
 	dockResults := applyUpDock(home, exePath, info, cfg.dockTarget, cfg.noDock)
@@ -266,18 +284,21 @@ func cmdUp(args []string) error {
 	tradingPosture := ensureZeroConfigTradingPolicy(info, activeWalletMode, balanceSats, cfg.opts.Confirm)
 
 	var desktopProbe nwallet.DesktopProbeStatus
-	if info.Network != "memory" {
-		desktopProbe = nwallet.ProbeDesktopWallet(ctx, cfg.opts.WalletWireURL)
+	if info.Network != "memory" && !cfg.asJSON {
+		dCtx, dCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		desktopProbe = nwallet.ProbeDesktopWallet(dCtx, cfg.opts.WalletWireURL)
+		dCancel()
 	}
 	dashURL := resolvePairedDashURL(info)
 
 	elapsedMs := time.Since(t0).Milliseconds()
 	if cfg.asJSON {
+		safeDashURL := strings.TrimRight(info.URL, "/")
 		return printJSON(map[string]any{
 			"ok":             true,
 			"elapsedMs":      elapsedMs,
-			"daemon":         map[string]any{"pid": info.PID, "url": info.URL, "network": info.Network, "dataDir": info.DataDir},
-			"dashboard":      dashURL,
+			"daemon":         map[string]any{"pid": info.PID, "url": info.URL, "network": info.Network, "dataDir": info.DataDir, "version": info.Version},
+			"dashboard":      safeDashURL,
 			"runtime":        runtimeDesc,
 			"tradingPosture": tradingPosture,
 			"faucetDripSats": faucetDripSats,
@@ -398,7 +419,9 @@ func maybeDripTestnetFaucet(info *server.DaemonInfo, walletMode string, balanceS
 	if info.Network != "testnet" || *balanceSats != 0 || walletMode == "client" {
 		return 0
 	}
-	fOut, fErr := callLiveAPI(info, http.MethodPost, "/v1/onboard/faucet", map[string]any{})
+	fCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	fOut, fErr := callLiveAPIWithContext(fCtx, info, http.MethodPost, "/v1/onboard/faucet", map[string]any{})
 	if fErr != nil {
 		return 0
 	}

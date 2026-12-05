@@ -136,12 +136,6 @@ func (e *Engine) buyerVerifyAndCommit(rctx context.Context, in buyerVerifyInput)
 		return buyerVerifyResult{}, err
 	}
 
-	if e.mem != nil && e.mem.DB() != nil && in.Chosen.Pub != "" {
-		if err := e.mem.DB().RecordReputation(in.Chosen.Pub, true, in.Chosen.PriceSats); err != nil { //nolint:contextcheck // external non-ctx dependency
-			log.Printf("market: record buyer reputation %s: %v", in.Chosen.Pub, err)
-		}
-	}
-
 	dealReceipt, dealReceiptJSON, rcptFail := e.buildAndVerifyBuyerReceipt(rctx, in, gEval.claimedNMU, now)
 	if rcptFail != "" {
 		return buyerVerifyResult{NowUnix: now, FailedReason: rcptFail}, nil
@@ -440,10 +434,16 @@ func (e *Engine) buildAndVerifyBuyerReceipt(
 		}
 		return nil, nil, ""
 	}
+	if e.mem.DB() != nil && len(dr.PaymentBEEF) == 0 {
+		if prevRec, gErr := e.mem.DB().GetDeal(in.DealID); gErr == nil && len(prevRec.PaymentBEEF) > 0 { //nolint:contextcheck // external non-ctx dependency
+			dr.PaymentBEEF = prevRec.PaymentBEEF
+		}
+	}
 	if hasSellerReceipt {
-		if bvr := VerifyDealReceipt(dr, true); !bvr.OK || !bvr.Bilateral {
+		if bvr := VerifyDealReceiptForNetwork(dr, activeMarketNet(e.mem.Chain()), true); !bvr.OK || !bvr.Bilateral {
 			return nil, nil, "bilateral deal receipt verification failed: " + bvr.Error
 		}
+		e.DeliverBuyerCountersig(rctx, dr, in.Chosen.Endpoint)
 	}
 	dealReceiptJSON, _ := json.Marshal(dr)
 	if _, _, err := CommitDealAudit(rctx, e.mem, dr, false); err != nil {
@@ -473,7 +473,8 @@ func validateSellerDealReceipt(dr DealReceipt, dealID string, chosen bstack.Offe
 
 func (e *Engine) newBuyerOnlyDealReceipt(in buyerVerifyInput, buyerSignPub, expectedPayTxID string, claimedNMU nmu.Spec, now int64) DealReceipt {
 	dr := DealReceipt{
-		Version:       1,
+		Version:       DealReceiptVersion,
+		Net:           activeMarketNet(e.mem.Chain()),
 		DealID:        in.DealID,
 		OfferID:       in.Chosen.OfferID,
 		BuyerPub:      buyerSignPub,
@@ -559,6 +560,16 @@ func (e *Engine) recordBuyerPostSettlementTelemetry(rctx context.Context, db *st
 	ontID := p.in.Chosen.OntologyID
 	if ontID == "" {
 		ontID = p.in.Want.OntologyID
+	}
+	if !p.gEval.mangleConsistent {
+		netName := activeMarketNet(e.mem.Chain())
+		normOnt := reputation.NormalizeOntologyID(ontID)
+		_ = db.SetJSON("rep_contradiction:"+netName+":"+normOnt+":"+strings.ToLower(p.in.Chosen.Pub), reputation.ContradictionRecord{ //nolint:contextcheck // JSON KV has no ctx
+			PeerPub:    strings.ToLower(p.in.Chosen.Pub),
+			OntologyID: normOnt,
+			Seq:        p.now,
+		})
+		db.BumpTrustEpoch()
 	}
 	scores := reputation.EvaluatePurchasedFragment(reputation.BuyerEvalInput{
 		SellerPub:             p.in.Chosen.Pub,

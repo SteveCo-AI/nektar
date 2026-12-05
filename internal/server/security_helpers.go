@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/policy"
 )
 
@@ -185,25 +186,10 @@ func extractForwardedIP(r *http.Request) (ip string, isPublic bool) {
 	return ip, false
 }
 
-// extractClientIP safely parses the client IP, reading the rightmost untrusted hop from X-Forwarded-For
-// only when NEKTAR_TRUST_PROXY=1 and normalizing IPv4/IPv6 with netip.ParseAddr.
+// extractClientIP computes a GDPR-safe HMAC rate-limit bucket key (IPv4 /32, IPv6 /64) using
+// trusted-proxy CIDR validation and right-to-left X-Forwarded-For hop extraction.
 func extractClientIP(r *http.Request) string {
-	remoteHost := strings.TrimSpace(r.RemoteAddr)
-	if h, _, err := net.SplitHostPort(remoteHost); err == nil {
-		remoteHost = h
-	}
-	remoteHost = strings.Trim(remoteHost, "[]")
-	if os.Getenv("NEKTAR_TRUST_PROXY") == "1" {
-		if fwdIP, isPublic := extractForwardedIP(r); isPublic {
-			return fwdIP
-		} else if fwdIP != "" {
-			remoteHost = fwdIP
-		}
-	}
-	if addr, err := netip.ParseAddr(remoteHost); err == nil {
-		return addr.Unmap().String()
-	}
-	return remoteHost
+	return core.ClientRateKey(r, core.TrustedProxiesFromEnv(), core.ProcessHMACSalt())
 }
 
 const maxRateLimitKeys = 4096
@@ -327,16 +313,30 @@ func (a *App) checkBrowserMutationCSRF(w http.ResponseWriter, r *http.Request) b
 		return true
 	}
 	p := r.URL.Path
-	if p == "/v1/market/purchase" || p == "/v1/faucet" || strings.HasPrefix(p, "/hub/") {
+	if p == "/v1/market/purchase" || p == "/v1/faucet" || p == "/v1/postage/sponsor" || strings.HasPrefix(p, "/hub/") {
 		return true
 	}
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request blocked"})
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if sfs == "cross-site" || sfs == "same-site" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site or cross-port request blocked"})
 		return false
 	}
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !a.isAllowedOrigin(origin, r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request blocked"})
 		return false
+	}
+	// Require explicit custom header X-Nektar-CSRF: 1 on browser-initiated cookie/loopback mutations
+	// (when Sec-Fetch-Site is sent by a browser without an explicit Bearer/API/payment header).
+	if sfs != "" &&
+		r.Header.Get("Authorization") == "" &&
+		r.Header.Get("X-Nektar-Token") == "" &&
+		r.Header.Get("X-BSV-Payment") == "" &&
+		p != "/pair" && p != "/mcp" && p != "/a2a" &&
+		!strings.HasPrefix(p, "/v1/proxy/") && !strings.HasPrefix(p, "/oauth/") {
+		if strings.TrimSpace(r.Header.Get("X-Nektar-CSRF")) != "1" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing X-Nektar-CSRF: 1 header on browser mutation"})
+			return false
+		}
 	}
 	if isJSONMutationPath(p) && r.ContentLength != 0 {
 		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))

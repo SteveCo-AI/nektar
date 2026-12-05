@@ -69,6 +69,17 @@ func (m *Monitor) currentTipForProofGate(ctx context.Context) (uint32, bool) {
 	return tip, true
 }
 
+// ResetProofTips clears cached unmined proof heights immediately after an explicit chain reorg.
+func (m *Monitor) ResetProofTips() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	clear(m.lastProofTip)
+	m.lastObservedTip = 0
+	m.mu.Unlock()
+}
+
 func (m *Monitor) shouldSkipProofAtTip(txid string, tip uint32) bool {
 	if tip == 0 || txid == "" {
 		return false

@@ -13,8 +13,10 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/lightwebinc/bcommon/acceptance"
 	"github.com/lightwebinc/bcommon/headers"
 	"github.com/lightwebinc/bcommon/nodeapi"
+	"github.com/lightwebinc/bcommon/payee"
 
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -270,31 +272,36 @@ func TestWitnessedTrackerEarlyQuorumCancelsSlowStraggler(t *testing.T) {
 	}
 }
 
-func TestZeroConfWatchConflictEvictionAndCap(t *testing.T) {
-	w := NewZeroConfWatch()
-	w.defaultTTL = 50 * time.Millisecond
-
-	if err := w.CheckAndTrack("tx-1", 100, []string{"op:0"}, 1000); err != nil {
-		t.Fatalf("track tx-1: %v", err)
-	}
-	if err := w.CheckAndTrack("tx-2", 100, []string{"op:0"}, 1000); !errors.Is(err, ErrConflictDetected) {
-		t.Fatalf("expected ErrConflictDetected, got %v", err)
-	}
-	if !w.HasConflict("tx-1") || !w.HasConflict("tx-2") {
-		t.Fatal("expected both tx-1 and tx-2 flagged as conflicted")
-	}
-	// Settling tx-1 removes its conflict entry (and untracked competing entry).
-	w.MarkSettled("tx-1")
-	if w.HasConflict("tx-1") {
-		t.Fatal("expected MarkSettled to clear conflict entry for tx-1")
+func TestAcceptanceExposureAndClaimsConflictDetection(t *testing.T) {
+	ctx := context.Background()
+	exp := acceptance.NewExposure()
+	claims := &payee.Claims{}
+	pol := acceptance.Policy{
+		ThresholdSats: 1000,
+		Window:        acceptance.DefaultWindow,
+		PayerLimit:    1000,
+		TotalLimit:    1000,
 	}
 
-	// TTL expiry evicts stale conflicts.
-	w.mu.Lock()
-	w.recordConflictLocked("tx-old", "tx-comp", time.Now().Add(-time.Hour))
-	w.mu.Unlock()
-	if w.HasConflict("tx-old") {
-		t.Fatal("expected expired conflict entry to be evicted")
+	v1 := pol.Decide(ctx, exp, acceptance.Request{Payer: "alice", Txid: "tx-1", Sats: 100})
+	if v1.Decision != acceptance.Fast {
+		t.Fatalf("expected Fast for tx-1, got %v", v1)
+	}
+	if claims.Refusal("tx-1", []string{"op:0"}) != payee.Accepted {
+		t.Fatal("expected Accepted on fresh input")
+	}
+	claims.Take("tx-1", []string{"op:0"})
+
+	if claims.Refusal("tx-2", []string{"op:0"}) != payee.Conflict {
+		t.Fatal("expected payee.Conflict on double-spent input outpoint")
+	}
+	exp.Flag("alice", "double-spent: tx-2")
+	if _, flagged := exp.Flagged("alice"); !flagged {
+		t.Fatal("expected payer alice to be flagged after conflict")
+	}
+	exp.Release("tx-1")
+	if _, total := exp.Unmined("", acceptance.DefaultWindow); total != 0 {
+		t.Fatalf("expected unmined exposure=0 after Release, got %d", total)
 	}
 }
 

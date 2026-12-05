@@ -72,6 +72,36 @@ func (b *Broker) myPubBytes() ([]byte, bool) {
 	return pubBytes, true
 }
 
+func (b *Broker) localBboxRecipientPubs() [][]byte {
+	var out [][]byte
+	if p1, ok := b.myPubBytes(); ok {
+		out = append(out, p1)
+	}
+	if b.mem != nil && b.mem.Chain() != nil {
+		if idHex := b.mem.Chain().IdentityPubHex(); idHex != "" && !strings.EqualFold(idHex, b.PubHex()) {
+			if _, p2, err := core.ParseStrictCompressedPubKey(idHex); err == nil {
+				out = append(out, p2)
+			}
+		}
+	}
+	return out
+}
+
+func (b *Broker) matchesLocalBboxRecipient(to []byte) bool {
+	for _, p := range b.localBboxRecipientPubs() {
+		if bytes.Equal(to, p) {
+			return true
+		}
+	}
+	return false
+}
+
+var defaultBboxOverflowSem = make(chan struct{}, 8)
+
+func (b *Broker) bboxOverflowSem() chan struct{} {
+	return defaultBboxOverflowSem
+}
+
 func (b *Broker) runBboxWorker(ctx context.Context) {
 	for {
 		select {
@@ -111,11 +141,17 @@ func (b *Broker) enqueueBboxItem(ctx context.Context, hubURL string, it *reader.
 		return ctx.Err()
 	default:
 		if !wait {
-			b.spawnTracked(20*time.Second, func(wCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
-				if err := b.handleBboxItem(wCtx, hubURL, it); err != nil {
-					log.Printf("market: overflow handleBboxItem tx=%s: %v", it.Txid, err)
-				}
-			})
+			select {
+			case b.bboxOverflowSem() <- struct{}{}:
+				b.spawnTracked(20*time.Second, func(wCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
+					defer func() { <-b.bboxOverflowSem() }()
+					if err := b.handleBboxItem(wCtx, hubURL, it); err != nil {
+						log.Printf("market: overflow handleBboxItem tx=%s: %v", it.Txid, err)
+					}
+				})
+			default:
+				// Bounded overflow queue full: item stays unretired on Hub and will be picked up cleanly on next inbox poll!
+			}
 			return nil
 		}
 		return b.handleBboxItem(ctx, hubURL, it)
@@ -138,12 +174,15 @@ func (b *Broker) handleLiveBboxCarrier(ctx context.Context, hubURL, topic string
 	if office == "" {
 		return false
 	}
-	myPub, ok := b.myPubBytes()
-	if !ok {
-		return false
+	var it *reader.Item
+	for _, pub := range b.localBboxRecipientPubs() {
+		verified, err := reader.Verify(ctx, rawBEEF, office, boxrec.TxEnvelope, pub, b.bboxChainTracker())
+		if err == nil && verified != nil {
+			it = verified
+			break
+		}
 	}
-	it, err := reader.Verify(ctx, rawBEEF, office, boxrec.TxEnvelope, myPub, b.bboxChainTracker())
-	if err != nil || it == nil {
+	if it == nil {
 		return false
 	}
 	if b.hasSeenBboxTx(it.Txid) {
@@ -164,6 +203,11 @@ func (b *Broker) bboxLoop(ctx context.Context) {
 			"hub:bbox:" + strings.ToLower(b.PubHex()),
 			"hub:admit:tm_bbox_*",
 			"fabric:tm_bbox_*",
+		}
+		if b.mem.Chain() != nil {
+			if idHex := strings.ToLower(strings.TrimSpace(b.mem.Chain().IdentityPubHex())); idHex != "" && idHex != strings.ToLower(b.PubHex()) {
+				topics = append(topics, "hub:bbox:"+idHex)
+			}
 		}
 		if sub := b.mem.EventBus().Subscribe(topics, 32); sub != nil {
 			busSub = sub
@@ -257,8 +301,8 @@ func (b *Broker) drainBboxHostsWithMode(ctx context.Context, syncDirect bool) bo
 	if len(bboxHosts) == 0 {
 		return false
 	}
-	myPub, ok := b.myPubBytes()
-	if !ok {
+	pubs := b.localBboxRecipientPubs()
+	if len(pubs) == 0 {
 		return false
 	}
 	rc := &reader.Client{
@@ -275,11 +319,13 @@ func (b *Broker) drainBboxHostsWithMode(ctx context.Context, syncDirect bool) bo
 	}
 	gotAny := false
 	for _, office := range offices {
-		if b.drainSingleBboxOffice(ctx, rc, office, myPub, len(hosts), syncDirect) {
-			gotAny = true
-		}
-		if ctx.Err() != nil {
-			return gotAny
+		for _, pub := range pubs {
+			if b.drainSingleBboxOffice(ctx, rc, office, pub, len(hosts), syncDirect) {
+				gotAny = true
+			}
+			if ctx.Err() != nil {
+				return gotAny
+			}
 		}
 	}
 	return gotAny
@@ -425,18 +471,36 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 		return nil
 	}
 	defer b.releaseBboxTxInFlight(it.Txid)
-	myPub, ok := b.myPubBytes()
-	if !ok || !bytes.Equal(env.To, myPub) {
-		return nil
-	}
-	if env.Expires > 0 && uint64(now) > env.Expires {
+	if !b.matchesLocalBboxRecipient(env.To) {
 		return nil
 	}
 	normOffice := bstack.NormalizeBboxOffice(env.Office)
 	normBox := bstack.NormalizeBboxBox(env.Box)
-	// Interactive deal envelopes enforce a tight 5-minute clock skew window; offline-seller
-	// `skill_remit` remittances remain valid up to their signed 7-day env.Expires horizon!
-	if int64(env.Created) > now+300 || (normBox != "skill_remit" && int64(env.Created) < now-300) {
+	if env.Expires > 0 && uint64(now) > env.Expires {
+		b.markSeenBboxTx(it.Txid, now)
+		b.publishWalletBboxReceiptAsync(hubURL, normOffice, it.Txid, uint64(max(now, 1)))
+		return nil
+	}
+	// Interactive deal & box envelopes allow up to 2h queue/block-confirmation skew; offline-seller
+	// `skill_remit` / `wallet_remit` remittances remain valid up to their signed 7-day env.Expires horizon!
+	if int64(env.Created) > now+300 || (normBox != "skill_remit" && normBox != "wallet_remit" && int64(env.Created) < now-7200) {
+		return nil
+	}
+
+	if normBox == "box_call" {
+		if err := b.handleBboxBoxCallItem(ctx, hubURL, normOffice, it); err != nil {
+			return err
+		}
+		b.markSeenBboxTx(it.Txid, now)
+		b.publishWalletBboxReceiptAsync(hubURL, normOffice, it.Txid, uint64(max(now, 1)))
+		return nil
+	}
+	if normBox == "box_result" {
+		if err := b.handleBboxBoxResultItem(ctx, it); err != nil {
+			return err
+		}
+		b.markSeenBboxTx(it.Txid, now)
+		b.publishWalletBboxReceiptAsync(hubURL, normOffice, it.Txid, uint64(max(now, 1)))
 		return nil
 	}
 
@@ -459,14 +523,19 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 		return nil
 	}
 
-	// Transparently decompress inline gzip-compressed bbox payloads (bounded to 4 MiB).
+	// Transparently decompress inline gzip-compressed bbox payloads (strictly rejecting > 4 MiB bombs).
 	if len(plainRaw) >= 2 && plainRaw[0] == 0x1f && plainRaw[1] == 0x8b {
-		if zr, zErr := gzip.NewReader(bytes.NewReader(plainRaw)); zErr == nil {
-			decomp, rErr := io.ReadAll(io.LimitReader(zr, 4<<20))
-			_ = zr.Close()
-			if rErr == nil && len(decomp) > 0 {
-				plainRaw = decomp
-			}
+		zr, zErr := gzip.NewReader(bytes.NewReader(plainRaw))
+		if zErr != nil {
+			return nil
+		}
+		decomp, rErr := io.ReadAll(io.LimitReader(zr, (4<<20)+1))
+		_ = zr.Close()
+		if rErr != nil || len(decomp) > 4<<20 {
+			return nil
+		}
+		if len(decomp) > 0 {
+			plainRaw = decomp
 		}
 	}
 
@@ -504,6 +573,10 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 		handleErr = b.handleBboxRevealKey(ctx, fromPubHex, inner.DealID, inner.Payload)
 	case "skill_remit":
 		handleErr = b.handleBboxSkillRemit(ctx, inner.Payload)
+	case "wallet_remit":
+		handleErr = b.handleBboxWalletRemit(ctx, inner.Payload)
+	case "deal_countersig":
+		handleErr = b.handleBboxDealCountersig(ctx, fromPubHex, inner.DealID, inner.Payload)
 	default:
 		b.markSeenBboxTx(it.Txid, now)
 		return nil

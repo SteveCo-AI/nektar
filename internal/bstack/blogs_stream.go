@@ -797,8 +797,96 @@ func BuildCarrierTreeOutputs(fundLock *script.Script, count int, sats uint64) []
 	for i := range count {
 		outs[i] = &transaction.TransactionOutput{
 			Satoshis:      sats,
-			LockingScript: fundLock,
+			LockingScript: lockOrNil(fundLock),
 		}
 	}
 	return outs
+}
+
+func lockOrNil(s *script.Script) *script.Script { return s }
+
+// SessionAuditWriter accumulates structured agent/L0-proxy/SpendGuard session events in RAM and seals them
+// into LightBSV RFC-6962 `bcommon/commit` Merkle batches (`blb\x01`) for tamper-evident session auditing.
+type SessionAuditWriter struct {
+	mu      sync.Mutex
+	stream  string
+	lines   [][]byte
+	batches uint64
+	lastC   [32]byte
+}
+
+// NewSessionAuditWriter creates a verifiable `blogs` session audit buffer for stream.
+func NewSessionAuditWriter(stream string) *SessionAuditWriter {
+	return &SessionAuditWriter{
+		stream: NormalizeBlogsStream(stream),
+	}
+}
+
+// Stream returns the normalized `<name>_<10letters>` LightBSV blogs stream identifier.
+func (w *SessionAuditWriter) Stream() string {
+	if w == nil {
+		return ""
+	}
+	return w.stream
+}
+
+// AppendEvent appends one canonical JSON audit line and returns its RFC-6962 `commit.LeafHash`.
+func (w *SessionAuditWriter) AppendEvent(kind string, fields map[string]any) ([32]byte, error) {
+	if w == nil {
+		return [32]byte{}, errors.New("blogs: nil SessionAuditWriter")
+	}
+	doc := map[string]any{
+		"kind": kind,
+		"ts":   time.Now().UTC().UnixMilli(),
+	}
+	for k, v := range fields {
+		doc[k] = v
+	}
+	line, err := core.CanonicalJSON(doc)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	leaf := commit.HashLeaf(line)
+	w.mu.Lock()
+	w.lines = append(w.lines, line)
+	w.mu.Unlock()
+	return leaf, nil
+}
+
+// SnapshotRoot returns the current RFC-6962 `bcommon/commit.RootOfBytes` and line count without draining.
+func (w *SessionAuditWriter) SnapshotRoot() (root [32]byte, count int) {
+	if w == nil {
+		return [32]byte{}, 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.lines) == 0 {
+		return w.lastC, 0
+	}
+	return commit.RootOfBytes(w.lines), len(w.lines)
+}
+
+// ProveLine builds and verifies an RFC-6962 inclusion proof (`bcommon/commit.ProveBytes` + `commit.VerifyBytes`) for line idx.
+func (w *SessionAuditWriter) ProveLine(idx int) (root [32]byte, leaf [32]byte, path [][32]byte, err error) {
+	if w == nil {
+		return [32]byte{}, [32]byte{}, nil, errors.New("blogs: nil SessionAuditWriter")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if idx < 0 || idx >= len(w.lines) {
+		return [32]byte{}, [32]byte{}, nil, fmt.Errorf("blogs: audit line index %d out of range [0, %d)", idx, len(w.lines))
+	}
+	r := commit.RootOfBytes(w.lines)
+	proof, pErr := commit.ProveBytes(w.lines, idx)
+	if pErr != nil {
+		return [32]byte{}, [32]byte{}, nil, pErr
+	}
+	if !commit.VerifyBytes(w.lines[idx], proof, r) {
+		return [32]byte{}, [32]byte{}, nil, errors.New("blogs: internal commit.VerifyBytes failure")
+	}
+	siblings := make([][32]byte, len(proof))
+	for i := range proof {
+		siblings[i] = proof[i].Hash
+	}
+	return r, commit.HashLeaf(w.lines[idx]), siblings, nil
 }

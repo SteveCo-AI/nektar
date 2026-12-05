@@ -117,6 +117,9 @@ type DB struct {
 	readSQL     *sql.DB
 	path        string
 	policyEpoch atomic.Uint64
+	trustEpoch  atomic.Uint64
+	trustMu     sync.RWMutex
+	trustCache  map[string]cachedTrustItem
 	closed      atomic.Bool
 }
 
@@ -310,7 +313,7 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 `
 
-const latestStoreUserVersion = 12
+const latestStoreUserVersion = 13
 
 func (d *DB) migrate() error {
 	ctx := context.Background()

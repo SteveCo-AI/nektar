@@ -498,10 +498,12 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 		Exp:           time.Now().Add(72 * time.Hour).UnixMilli(),
 	})
 
+	boxCount, _ := b.PublishBoxAds(ctx)
+
 	// Paper 009/013: skip on-chain bfinger directory transitions for anonymous NAT-only buyers
 	// with no handle, PublicURL, active SellListings, or Hub role.
 	if handle == "" && pubURL == "" && len(sellDoms) == 0 && !isHub {
-		return 0, nil
+		return boxCount, nil
 	}
 	const minBfingerBroadcastSats = 100
 	if len(hosts) == 0 || b.mem.Chain() == nil || b.mem.Chain().BalanceSats() < minBfingerBroadcastSats { //nolint:contextcheck // external non-ctx dependency

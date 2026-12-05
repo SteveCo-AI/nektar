@@ -685,32 +685,67 @@ func (s *Service) loadEncryptedSkillBlob(ctx context.Context, shard, wasmPath st
 // ErrSkillHostedInvokeDenied is returned when a caller requests Mode 2 hosted execution on a tee-only skill.
 var ErrSkillHostedInvokeDenied = errors.New("memory: skill is tee-only and does not permit hosted execution")
 
-// LoadPublishedSkillForHostedInvoke loads a published skill for Mode 2 (Seller-Hosted HTTP 402) execution,
-// decrypting the sealed .wasm.enc blob in seller RAM with the seller's wallet HMAC key and verifying its manifest.
-func (s *Service) LoadPublishedSkillForHostedInvoke(ctx context.Context, name, version, commitHash string) (*PublishedSkillEntry, []byte, error) {
+// WasmDecryptCount returns the cumulative number of hosted `.wasm.enc` AES-GCM decryptions performed.
+func (s *Service) WasmDecryptCount() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.wasmDecryptCount.Load()
+}
+
+// ResolvePublishedSkillForHostedInvoke resolves and validates a published skill's manifest in RAM/KV
+// without touching `.wasm.enc` blobs or wallet HMAC keys (zero-decrypt pre-402 shield).
+func (s *Service) ResolvePublishedSkillForHostedInvoke(name, version, commitHash string) (*PublishedSkillEntry, error) {
 	entry, err := s.ResolvePublishedTEESkill(name, version, commitHash)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if !entry.Manifest.AllowsHostedInvoke() {
-		return nil, nil, fmt.Errorf("%w: %s@%s", ErrSkillHostedInvokeDenied, entry.Name, entry.Version)
+		return nil, fmt.Errorf("%w: %s@%s", ErrSkillHostedInvokeDenied, entry.Name, entry.Version)
+	}
+	return entry, nil
+}
+
+// DecryptPublishedSkillWasm loads and decrypts a resolved hosted skill's `.wasm.enc` blob ONLY after
+// input validation and HTTP 402 BRC-105 payment settlement have succeeded.
+func (s *Service) DecryptPublishedSkillWasm(ctx context.Context, entry *PublishedSkillEntry) ([]byte, error) {
+	if entry == nil {
+		return nil, errors.New("memory: nil skill entry")
+	}
+	if !entry.Manifest.AllowsHostedInvoke() {
+		return nil, fmt.Errorf("%w: %s@%s", ErrSkillHostedInvokeDenied, entry.Name, entry.Version)
 	}
 	encWasm, err := s.loadEncryptedSkillBlob(ctx, entry.Shard, entry.WasmPath)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	kWasm, err := s.deriveTEESkillWasmKey(ctx, entry.Name, entry.Manifest.WasmSHA256)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer clear(kWasm[:])
 
+	s.wasmDecryptCount.Add(1)
 	plainWasm, err := tee.DecryptWasmAESGCM(kWasm[:], entry.Manifest.WasmSHA256, encWasm)
 	if err != nil {
-		return nil, nil, fmt.Errorf("memory: decrypt hosted skill wasm: %w", err)
+		return nil, fmt.Errorf("memory: decrypt hosted skill wasm: %w", err)
 	}
 	if err := sandbox.VerifyManifest(entry.Manifest, plainWasm); err != nil {
 		clear(plainWasm)
+		return nil, err
+	}
+	return plainWasm, nil
+}
+
+// LoadPublishedSkillForHostedInvoke loads a published skill for Mode 2 (Seller-Hosted HTTP 402) execution,
+// decrypting the sealed .wasm.enc blob in seller RAM with the seller's wallet HMAC key and verifying its manifest.
+func (s *Service) LoadPublishedSkillForHostedInvoke(ctx context.Context, name, version, commitHash string) (*PublishedSkillEntry, []byte, error) {
+	entry, err := s.ResolvePublishedSkillForHostedInvoke(name, version, commitHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	plainWasm, err := s.DecryptPublishedSkillWasm(ctx, entry)
+	if err != nil {
 		return nil, nil, err
 	}
 	return entry, plainWasm, nil

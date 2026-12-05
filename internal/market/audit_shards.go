@@ -92,3 +92,50 @@ func CommitPolicyAudit(ctx context.Context, mem *memory.Service, rec store.Opera
 	}
 	return mem.AppendAuditEvent(ctx, entry, autoAnchor)
 }
+
+// AttestationAuditEntry records every locally issued nektarrep2.* rating onto LightBSV `blogs`
+// (`tm_log_nektar_nektarlogs`) as an append-only equivocation-evident hash chain.
+type AttestationAuditEntry struct {
+	Kind            string `json:"kind"`
+	Net             string `json:"net"`
+	AttestHash      string `json:"attestHash"`
+	PrevAttestHash  string `json:"prevAttestHash,omitempty"`
+	Seq             uint32 `json:"seq"`
+	EvidenceKind    uint8  `json:"evidenceKind"`
+	Role            string `json:"role"`
+	IssuerPub       string `json:"issuerPub"`
+	SubjectPub      string `json:"subjectPub"`
+	OntologyID      string `json:"ontologyId"`
+	DealID          string `json:"dealId"`
+	DealReceiptHash string `json:"dealReceiptHash"`
+	SettledSats     uint64 `json:"settledSats"`
+	CompositeBP     int64  `json:"compositeBp"`
+	DispBP          int64  `json:"dispBp"`
+	Timestamp       int64  `json:"ts"`
+}
+
+// CommitAttestationAudit appends a signed reputation attestation commitment onto the node's
+// LightBSV `blogs` audit stream, chaining `prev_rep_attest_hash` in SQLite KV for tamper evidence.
+func CommitAttestationAudit(ctx context.Context, mem *memory.Service, entry AttestationAuditEntry) (uint64, error) {
+	if mem == nil {
+		return 0, errors.New("market: nil memory service for CommitAttestationAudit")
+	}
+	entry.Kind = "rep_attest_v2"
+	if db := mem.DB(); db != nil {
+		if prev, ok, _ := db.GetKV("rep_blogs_prev_hash"); ok { //nolint:contextcheck // KV has no ctx
+			entry.PrevAttestHash = prev
+		}
+	}
+	batchRes, _, err := mem.AppendAuditEvent(ctx, entry, false)
+	if err != nil {
+		return 0, err
+	}
+	if db := mem.DB(); db != nil && entry.AttestHash != "" {
+		_ = db.SetKV("rep_blogs_prev_hash", entry.AttestHash) //nolint:contextcheck // KV has no ctx
+	}
+	if batchRes != nil {
+		return batchRes.EndSeq, nil
+	}
+	return 0, nil
+}
+

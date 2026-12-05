@@ -250,7 +250,20 @@ WantedBy=multi-user.target
 		fmt.Printf("\n✓ Zero-Docker LightBSV Overlay Host config ready in %s [dry]\n", cfg.hubDir)
 		fmt.Printf("  systemd VPS : sudo cp %q /etc/systemd/system/ && sudo systemctl enable --now nektar-hub\n", unitPath)
 		if cfg.domain != "" {
-			fmt.Printf("  TLS proxy   : caddy reverse-proxy --from %s --to 127.0.0.1:%s\n", cfg.domain, cfg.hubPort)
+			caddyPath := filepath.Join(cfg.hubDir, "Caddyfile")
+			caddyCfg := fmt.Sprintf(`%s {
+	log {
+		output discard
+	}
+	@admin path /admin/*
+	respond @admin 403
+	reverse_proxy 127.0.0.1:%s {
+		flush_interval -1
+	}
+}
+`, cfg.domain, cfg.hubPort)
+			_ = os.WriteFile(caddyPath, []byte(caddyCfg), 0o644)
+			fmt.Printf("  TLS proxy   : caddy run --config %q\n", caddyPath)
 		}
 		return true, nil
 	}

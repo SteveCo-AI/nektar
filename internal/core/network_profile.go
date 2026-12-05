@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	base58 "github.com/bsv-blockchain/go-sdk/compat/base58"
 )
 
 const (
@@ -98,6 +100,40 @@ func NetworksCompatible(a, b string) bool {
 	return na != "" && nb != "" && na == nb
 }
 
+// IsMainnetP2PKHAddress decodes a Base58Check P2PKH address, verifies its 25-byte length and
+// 4-byte DSHA256 checksum, and returns (true, nil) for Mainnet (0x00) or (false, nil) for Testnet/Regtest (0x6f).
+func IsMainnetP2PKHAddress(addrStr string) (bool, error) {
+	decoded, err := base58.Decode(strings.TrimSpace(addrStr))
+	if err != nil || len(decoded) != 25 {
+		return false, fmt.Errorf("invalid BSV P2PKH address %q", addrStr)
+	}
+	chk := DSHA256(decoded[:21])[:4]
+	if !EqualBytes(chk, decoded[21:25]) {
+		return false, fmt.Errorf("invalid BSV P2PKH address checksum %q", addrStr)
+	}
+	switch decoded[0] {
+	case 0x00:
+		return true, nil
+	case 0x6f:
+		return false, nil
+	default:
+		return false, fmt.Errorf("unsupported BSV address version byte 0x%02x in %q", decoded[0], addrStr)
+	}
+}
+
+// ValidateAddressForNetwork enforces that a Base58Check P2PKH address matches wantMainnet,
+// returning ErrCrossNetworkAddress when a Testnet address is used on Mainnet or vice versa.
+func ValidateAddressForNetwork(addrStr string, wantMainnet bool) error {
+	gotMain, err := IsMainnetP2PKHAddress(addrStr)
+	if err != nil {
+		return err
+	}
+	if gotMain != wantMainnet {
+		return fmt.Errorf("%w: address %q is mainnet=%v, active network mainnet=%v", ErrCrossNetworkAddress, addrStr, gotMain, wantMainnet)
+	}
+	return nil
+}
+
 // SpecForNetwork returns the deterministic NetworkSpec for net.
 func SpecForNetwork(net string) NetworkSpec {
 	switch NormalizeNetworkDefault(net) {
@@ -111,7 +147,7 @@ func SpecForNetwork(net string) NetworkSpec {
 			WIFPrefix:       0x80,
 			WoCBaseURL:      "https://whatsonchain.com",
 			MaxFeePerTx:     2_000,
-			MaxSpendDay:     10_000,
+			MaxSpendDay:     25_000,
 			BroadcastBurst:  32,
 			SeedHubs:        []string{"https://overlay.nektar.run", "https://overlay2.nektar.run"},
 		}

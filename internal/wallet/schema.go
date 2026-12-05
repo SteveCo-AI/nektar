@@ -51,8 +51,8 @@ const (
 )
 
 const (
-	// DefaultMaxUnprovenDepth caps reported/monitored 0-conf chain depth.
-	DefaultMaxUnprovenDepth = 15
+	// DefaultMaxUnprovenDepth caps reported/monitored 0-conf chain depth (aligned with Seller MaxUnconfirmedAncestors = 5).
+	DefaultMaxUnprovenDepth = 5
 	// DefaultSweepChunkInputs caps explicit inputs per sweep chunk transaction.
 	DefaultSweepChunkInputs = 300
 	// DefaultReservationTTL is how long an unsigned two-phase action lives before AbortAbandoned reclaims it.
@@ -107,6 +107,11 @@ type externalSpendHint struct {
 // WithOverrideGuard marks a context as an explicit operator treasury sweep allowed to bypass SpendGuard.
 func WithOverrideGuard(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ctxKeyOverrideGuard{}, true)
+}
+
+// IsOverrideGuard reports whether ctx carries an explicit SpendGuard override flag.
+func IsOverrideGuard(ctx context.Context) bool {
+	return isOverrideGuard(ctx)
 }
 
 func isOverrideGuard(ctx context.Context) bool {
@@ -187,7 +192,7 @@ var DefaultNetworkFees = mint.Fees{
 	Rate:    mint.Rate{Sats: 100, Bytes: 1000},
 	Floor:   1,
 	Dust:    20,
-	MaxRate: mint.Rate{Sats: 100, Bytes: 1000},
+	MaxRate: mint.Rate{Sats: 1000, Bytes: 1000},
 }
 
 // FuelProfile tunes UTXO fan-out and dust consolidation thresholds.
@@ -204,18 +209,18 @@ type FuelProfile struct {
 	DefaultAcceptDelayed   bool   // throughput hint when caller leaves AcceptDelayedBroadcast nil
 }
 
-// StandardFuelProfile is tuned for ordinary agent nodes.
+// StandardFuelProfile is tuned for ordinary agent nodes (64 pre-split coins handle 50x parallel bursts with 0 contention).
 func StandardFuelProfile() FuelProfile {
 	return FuelProfile{
 		Name:                   "standard",
-		FuelTarget:             24,
+		FuelTarget:             64,
 		FuelSats:               2000,
-		LowWaterPct:            30,
+		LowWaterPct:            35,
 		ReserveTarget:          4,
 		ReserveSats:            50_000,
 		MaxFanOutOutputs:       64,
-		DustThresholdSats:      500,
-		DustConsolidateTrigger: 20,
+		DustThresholdSats:      5000,
+		DustConsolidateTrigger: 200,
 		DefaultAcceptDelayed:   false,
 	}
 }
@@ -230,8 +235,8 @@ func ThroughputFuelProfile() FuelProfile {
 		ReserveTarget:          32,
 		ReserveSats:            500_000,
 		MaxFanOutOutputs:       512,
-		DustThresholdSats:      500,
-		DustConsolidateTrigger: 64,
+		DustThresholdSats:      5000,
+		DustConsolidateTrigger: 200,
 		DefaultAcceptDelayed:   false,
 	}
 }
@@ -402,6 +407,7 @@ type SweepArgs struct {
 	OverrideGuard   bool   `json:"overrideGuard,omitempty"`
 	IncludeCarriers bool   `json:"includeCarriers,omitempty"` // recover net-positive (>20 sat) BasketCarriers slots
 	RevokeCarriers  bool   `json:"revokeCarriers,omitempty"`  // Paper 009 §3 kill-switch: also spend 1-sat carrier slots
+	DryRun          bool   `json:"dryRun,omitempty"`          // read-only fee/chunk simulation with zero DB writes or broadcasts
 }
 
 // PendingBRC29Record durably persists BRC-29 derivation nonces before broadcasting desktop fund/sweep txs.
@@ -433,24 +439,32 @@ type PaymentRemittance struct {
 
 // SweepResult summarizes one or more sweep transactions.
 type SweepResult struct {
-	TxIDs             []string                   `json:"txids"`
-	SweptSats         uint64                     `json:"sweptSats"`
-	TotalFeeSats      uint64                     `json:"totalFeeSats"`
-	InputsSwept       int                        `json:"inputsSwept"`
-	BEEFs             [][]byte                   `json:"-"`
-	Txs               []*transaction.Transaction `json:"-"`
-	DerivationPrefix  string                     `json:"derivationPrefix,omitempty"`
-	DerivationSuffix  string                     `json:"derivationSuffix,omitempty"`
-	SenderIdentityKey string                     `json:"senderIdentityKey,omitempty"`
-	OutputIndices     []uint32                   `json:"outputIndices,omitempty"`
-	Remittances       []PaymentRemittance        `json:"remittances,omitempty"`
+	DryRun              bool                       `json:"dryRun,omitempty"`
+	ChunkCount          int                        `json:"chunkCount"`
+	TxIDs               []string                   `json:"txids"`
+	SweptSats           uint64                     `json:"sweptSats"`
+	TotalFeeSats        uint64                     `json:"totalFeeSats"`
+	InputsSwept         int                        `json:"inputsSwept"`
+	SkippedDustCount    int                        `json:"skippedDustCount,omitempty"`
+	SkippedDustSats     uint64                     `json:"skippedDustSats,omitempty"`
+	LockedCovenantCount int                        `json:"lockedCovenantCount,omitempty"`
+	LockedCovenantSats  uint64                     `json:"lockedCovenantSats,omitempty"`
+	BEEFs               [][]byte                   `json:"-"`
+	Txs                 []*transaction.Transaction `json:"-"`
+	DerivationPrefix    string                     `json:"derivationPrefix,omitempty"`
+	DerivationSuffix    string                     `json:"derivationSuffix,omitempty"`
+	SenderIdentityKey   string                     `json:"senderIdentityKey,omitempty"`
+	OutputIndices       []uint32                   `json:"outputIndices,omitempty"`
+	Remittances         []PaymentRemittance        `json:"remittances,omitempty"`
 }
 
 // ConsolidateArgs merges fragmented small UTXOs into clean reserve outputs.
 type ConsolidateArgs struct {
-	BelowSats    uint64 `json:"belowSats,omitempty"`
-	MaxInputs    int    `json:"maxInputs,omitempty"`
-	TargetBasket string `json:"targetBasket,omitempty"`
+	BelowSats     uint64 `json:"belowSats,omitempty"`
+	MaxInputs     int    `json:"maxInputs,omitempty"`
+	TargetBasket  string `json:"targetBasket,omitempty"`
+	ExcludeFuel   bool   `json:"excludeFuel,omitempty"`
+	OverrideGuard bool   `json:"overrideGuard,omitempty"`
 }
 
 // ConsolidateResult reports a UTXO consolidation pass.

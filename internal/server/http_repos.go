@@ -24,6 +24,7 @@ func (a *App) registerRepoRoutes(mux *http.ServeMux) {
 		mux.Handle("GET "+base+"/{repo}/diff", a.withAuth(http.HandlerFunc(a.handleRepoDiff)))
 		mux.Handle("GET "+base+"/{repo}/blame", a.withAuth(http.HandlerFunc(a.handleRepoBlame)))
 		mux.Handle("POST "+base+"/{repo}/commit", a.withAuth(http.HandlerFunc(a.handleRepoCommit)))
+		mux.Handle("PUT "+base+"/{repo}/file", a.withAuth(http.HandlerFunc(a.handleRepoCommit)))
 		mux.Handle("DELETE "+base+"/{repo}/file", a.withAuth(http.HandlerFunc(a.handleRepoDeleteFile)))
 		mux.Handle("POST "+base+"/{repo}/branches", a.withOperatorAuth(http.HandlerFunc(a.handleRepoBranch)))
 		mux.Handle("POST "+base+"/{repo}/merge", a.withOperatorAuth(http.HandlerFunc(a.handleRepoMerge)))
@@ -69,10 +70,12 @@ func (a *App) handleRepoInspect(w http.ResponseWriter, r *http.Request) {
 	}
 	_, tree, blobs, _ := a.mem.RepoTreeAuthorized(r.Context(), repo, branch, "", cc.Principal, cc.DisallowBorg)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"summary": sum,
-		"commits": commits,
-		"tree":    tree,
-		"blobs":   blobs,
+		"summary":  sum,
+		"branches": sum.Branches,
+		"anchors":  sum.Anchors,
+		"commits":  commits,
+		"tree":     tree,
+		"blobs":    blobs,
 	})
 }
 
@@ -109,8 +112,8 @@ func (a *App) handleRepoTree(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleRepoDiff(w http.ResponseWriter, r *http.Request) {
 	repo := strings.TrimSpace(r.PathValue("repo"))
-	fromC := strings.TrimSpace(r.URL.Query().Get("from"))
-	toC := strings.TrimSpace(r.URL.Query().Get("to"))
+	fromC := firstNonEmpty(strings.TrimSpace(r.URL.Query().Get("from")), strings.TrimSpace(r.URL.Query().Get("base")))
+	toC := firstNonEmpty(strings.TrimSpace(r.URL.Query().Get("to")), strings.TrimSpace(r.URL.Query().Get("head")))
 	cc := CallerContextFor(r.Context(), policy.Principal{})
 	diff, err := a.mem.RepoDiffAuthorized(r.Context(), repo, fromC, toC, cc.Principal, cc.DisallowBorg)
 	if err != nil {

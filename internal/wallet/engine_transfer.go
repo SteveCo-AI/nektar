@@ -13,6 +13,8 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction/template/p2pkh"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/guard"
+
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 type sendDestination struct {
@@ -212,6 +214,9 @@ func (e *Engine) resolveSendDestination(ctx context.Context, args SendArgs) (*se
 		addr, aErr := script.NewAddressFromString(strings.TrimSpace(args.ToAddress))
 		if aErr != nil {
 			return nil, fmt.Errorf("%w: invalid address %q: %w", ErrInvalidArgs, args.ToAddress, aErr)
+		}
+		if cErr := core.ValidateAddressForNetwork(args.ToAddress, e.cfg.Mainnet); cErr != nil {
+			return nil, cErr
 		}
 		lockScript, err := p2pkh.Lock(addr)
 		if err != nil {

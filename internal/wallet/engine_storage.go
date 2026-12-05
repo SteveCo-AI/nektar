@@ -372,6 +372,9 @@ func (e *Engine) PruneUnrecognizedTxs(ctx context.Context, keep func(txid string
 // HandleReorg resets mined transactions and UTXOs at or above forkHeight (or matching orphanedHashes) back to unproven.
 func (e *Engine) HandleReorg(ctx context.Context, forkHeight uint32, orphanedHashes []string) error {
 	e.txCache.EvictFromHeight(forkHeight)
+	if e.monitor != nil {
+		e.monitor.ResetProofTips()
+	}
 	if e.sqlDB == nil {
 		return nil
 	}
@@ -405,12 +408,13 @@ func (e *Engine) HandleReorg(ctx context.Context, forkHeight uint32, orphanedHas
 			return err
 		}
 		if _, err := dbTx.ExecContext(ctx, `
-			UPDATE wallet_txs SET status = 'unproven', bump = NULL, block_height = 0, block_hash = '', merkle_root = '', updated_at = ?
+			UPDATE wallet_txs SET status = 'unproven', bump = NULL, block_height = 0, block_hash = '', merkle_root = '', last_checked_tip = 0, updated_at = ?
 			WHERE block_height >= ? AND block_height > 0 AND status = 'completed'`,
 			now, forkHeight,
 		); err != nil {
 			return err
 		}
+		_, _ = dbTx.ExecContext(ctx, `UPDATE wallet_txs SET last_checked_tip = 0 WHERE status = 'unproven'`)
 	}
 	if err := dbTx.Commit(); err != nil {
 		return err
@@ -665,11 +669,21 @@ func (e *Engine) MarkNoSendSubmitted(ctx context.Context, txid string) error {
 		return nil
 	}
 	txObj, _ := e.LoadParsedTx(ctx, txid)
-	if e.cfg.SpendGuardCheck != nil && !isOverrideGuard(ctx) {
+	if !isOverrideGuard(ctx) {
 		if feeSats <= 0 && txObj != nil {
 			feeSats = int64(ComputeTxFee(txObj))
 		}
-		_ = e.cfg.SpendGuardCheck(uint64(max(feeSats, 0)), uint64(max(extSpend, 0)))
+		uFee := uint64(max(feeSats, 0))
+		uSpend := uint64(max(extSpend, 0))
+		if e.cfg.SpendGuard != nil {
+			if err := e.cfg.SpendGuard(txid, uFee, uSpend, false); err != nil {
+				return err
+			}
+		} else if e.cfg.SpendGuardCheck != nil {
+			if err := e.cfg.SpendGuardCheck(uFee, uSpend); err != nil {
+				return err
+			}
+		}
 	}
 	newStatus := StatusUnproven
 	var mp *transaction.MerklePath

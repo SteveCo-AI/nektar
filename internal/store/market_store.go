@@ -137,7 +137,6 @@ var (
 	ErrApprovalNotPending   = errors.New("store: approval is not pending or has expired")
 	ErrDealConflict         = errors.New("store: deal revision conflict")
 	ErrSpendCapExceeded     = errors.New("store: spend cap exceeded")
-	ErrFaucetCapExceeded    = errors.New("store: faucet cap exceeded")
 )
 
 // ApprovalRecord tracks an out-of-policy spend awaiting explicit operator consent.
@@ -150,15 +149,6 @@ type ApprovalRecord struct {
 	AwakeableID  string `json:"awakeableId,omitempty"`
 	ExpiresAt    int64  `json:"expiresAt"`
 	CreatedAt    int64  `json:"createdAt"`
-}
-
-// SellerReputation tracks verified completed trades per seller pubkey.
-type SellerReputation struct {
-	SellerPub     string `json:"sellerPub"`
-	SettledDeals  int64  `json:"settledDeals"`
-	FailedDeals   int64  `json:"failedDeals"`
-	TotalSats     uint64 `json:"totalSats"`
-	LastSettledAt int64  `json:"lastSettledAt"`
 }
 
 // BorgGroupRecord persists a Borg group and its epoch keys in SQLite.
@@ -279,20 +269,6 @@ CREATE TABLE IF NOT EXISTS approvals (
 	created_at     INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS reputation (
-	seller_pub      TEXT PRIMARY KEY,
-	settled_deals   INTEGER NOT NULL DEFAULT 0,
-	failed_deals    INTEGER NOT NULL DEFAULT 0,
-	total_sats      INTEGER NOT NULL DEFAULT 0,
-	last_settled_at INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS faucet_claims (
-	address       TEXT PRIMARY KEY,
-	total_sats    INTEGER NOT NULL DEFAULT 0,
-	last_claim_at INTEGER NOT NULL DEFAULT 0
-);
-
 CREATE TABLE IF NOT EXISTS borg_groups (
 	group_id           TEXT PRIMARY KEY,
 	name               TEXT NOT NULL,
@@ -381,6 +357,12 @@ func migrateMarketTx(tx *sql.Tx, userVer int) error {
 	if _, err := tx.ExecContext(context.Background(), marketBaseSchema); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(context.Background(), `DROP TABLE IF EXISTS faucet_claims`); err != nil {
+		return fmt.Errorf("store: drop legacy faucet_claims: %w", err)
+	}
+	if _, err := tx.ExecContext(context.Background(), `DROP TABLE IF EXISTS reputation`); err != nil {
+		return fmt.Errorf("store: drop legacy 1d reputation: %w", err)
+	}
 	steps := []struct {
 		target int
 		fn     func(tx *sql.Tx) error
@@ -397,6 +379,7 @@ func migrateMarketTx(tx *sql.Tx, userVer int) error {
 		{9, migrateNMUTx},
 		{10, migrateAutonomyTx},
 		{11, migrateMarketV11Tx},
+		{13, migrateReputationV13Tx},
 	}
 	for _, step := range steps {
 		if userVer < step.target {

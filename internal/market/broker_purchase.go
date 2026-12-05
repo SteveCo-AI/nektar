@@ -110,7 +110,7 @@ func (b *Broker) loadValidatedPendingSale(ctx context.Context, req PurchaseReque
 	if strings.TrimSpace(req.BuyerPub) == "" || strings.TrimSpace(req.BuyerSig) == "" {
 		return nil, errors.New("market: signed buyer purchase request (buyerPub + buyerSig) is required")
 	}
-	if req.TS < nowUnix-300 || req.TS > nowUnix+300 {
+	if req.TS < nowUnix-7200 || req.TS > nowUnix+300 {
 		return nil, errors.New("market: expired or missing purchase request timestamp")
 	}
 	if err := bstack.VerifyArtifact(req.BuyerPub, req.BuyerSig, req.Signable()); err != nil {
@@ -221,7 +221,8 @@ func (b *Broker) verifyPurchasePaymentSPV(ctx context.Context, parsedBeef *trans
 			ZeroConfMaxAggregateSats: zeroConfAggMax,
 			SettleDepth:              settleDepth,
 			AllowZeroConf:            zeroConfMax > 0,
-			ConflictWatch:            b.mem.Chain().ZeroConfWatch(),
+			Exposure:                 b.mem.Chain().AcceptanceExposure(),
+			ClaimInputsFn:            b.mem.Chain().ClaimZeroConfInputs,
 			TrackOnZeroConf:          true,
 		})
 		if vErr != nil {
@@ -449,7 +450,7 @@ func (b *Broker) finalizeImmediatePurchase(ctx context.Context, in purchaseFinal
 	delete(b.pendingSales, sale.OfferID)
 	b.mu.Unlock()
 
-	sellerReceipt, sellerReceiptJSON := b.buildSignedPurchaseReceipt(ctx, req, sale, txid, freshPB)
+	sellerReceipt, sellerReceiptJSON := b.buildSignedPurchaseReceipt(ctx, req, sale, txid, in.beefBytes, freshPB)
 	if err := b.persistSellerSettledStandard(ctx, in, revealKeyHex, sellerReceipt, sellerReceiptJSON); err != nil {
 		return nil, err
 	}
@@ -503,7 +504,7 @@ func (b *Broker) persistSellerSettledStandard(
 	return nil
 }
 
-func (b *Broker) buildSignedPurchaseReceipt(ctx context.Context, req PurchaseRequest, sale *pendingSale, txid string, freshPB *contracts.ProofBundle) (*DealReceipt, []byte) {
+func (b *Broker) buildSignedPurchaseReceipt(ctx context.Context, req PurchaseRequest, sale *pendingSale, txid string, beefBytes []byte, freshPB *contracts.ProofBundle) (*DealReceipt, []byte) {
 	sellerSignPub := b.engine.salePubHex()
 	if sellerSignPub == "" {
 		return nil, nil
@@ -520,7 +521,8 @@ func (b *Broker) buildSignedPurchaseReceipt(ctx context.Context, req PurchaseReq
 		receiptDealID = sale.WantID
 	}
 	dr := DealReceipt{
-		Version:            1,
+		Version:            DealReceiptVersion,
+		Net:                activeMarketNet(b.mem.Chain()),
 		DealID:             receiptDealID,
 		OfferID:            sale.OfferID,
 		BuyerPub:           req.BuyerPub,
@@ -529,6 +531,7 @@ func (b *Broker) buildSignedPurchaseReceipt(ctx context.Context, req PurchaseReq
 		OfferDigestHash:    offerDigestHex,
 		PaymentTxID:        txid,
 		PaymentOutputIndex: req.OutputIndex,
+		PaymentBEEF:        beefBytes,
 		KeyCommitment:      sale.SaleOffer.KeyCommitment,
 		NMU:                sale.OfferNMU,
 		SettledAt:          time.Now().Unix(),

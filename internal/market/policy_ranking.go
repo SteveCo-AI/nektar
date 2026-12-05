@@ -9,7 +9,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/reputation"
-	"github.com/kryptokrates/nektar/internal/store"
 )
 
 // ScoredOffer ranks a candidate OfferAd deterministically using integer basis points.
@@ -20,48 +19,61 @@ type ScoredOffer struct {
 	LocalSemanticBP int64          `json:"localSemanticBp,omitempty"`
 	SemanticScoreBP int64          `json:"semanticScoreBp,omitempty"`
 	ConfidenceBP    int64          `json:"confidenceBp,omitempty"`
+	TrustTier       string         `json:"trustTier,omitempty"` // trusted | sandbox | unestablished
 	RiskFlag        string         `json:"riskFlag,omitempty"`
 	Reason          string         `json:"reason"`
 }
 
 // RankOffersWith6DReputation scores and sorts offers using deterministic integer basis points,
-// incorporating NMU-1 unit-price normalization (satsPer1kUnits), machine-verifiable commodity grades
-// (with Grade S dead-feed anti-gaming guard), ontology-scoped 6D reputation, Personalized EigenTrust, and bonds.
+// incorporating NMU-1 unit-price normalization, commodity grades, ontology-scoped 6D reputation,
+// volume-weighted Personalized EigenTrust, and on-chain checkpoint bonds (zero legacy 1D double-counting).
 func RankOffersWith6DReputation(
 	want bstack.WantAd,
 	offers []bstack.OfferAd,
 	pol *Policy,
-	reps map[string]store.SellerReputation,
 	rep6D map[string]reputation.Vector6D,
 	verifiedBondSats map[string]uint64,
 ) []ScoredOffer {
-	return RankOffersWith6DReputationAt(want, offers, pol, reps, rep6D, verifiedBondSats, time.Now().Unix())
+	return RankOffersWithTrustAnd6DAt(want, offers, pol, nil, rep6D, verifiedBondSats, time.Now().Unix())
 }
 
 // RankOffersWith6DReputationAt is the deterministic clock-injected form of RankOffersWith6DReputation.
-//
-//nolint:revive // exported signature preserved for callers
 func RankOffersWith6DReputationAt(
 	want bstack.WantAd,
 	offers []bstack.OfferAd,
 	pol *Policy,
-	reps map[string]store.SellerReputation,
 	rep6D map[string]reputation.Vector6D,
 	verifiedBondSats map[string]uint64,
 	nowUnix int64,
 ) []ScoredOffer {
-	type eligible = offerCand
+	return RankOffersWithTrustAnd6DAt(want, offers, pol, nil, rep6D, verifiedBondSats, nowUnix)
+}
+
+// RankOffersWithTrustAnd6DAt enforces the Mangle TrustEvaluation gate (hard-dropping slashed/contradicted
+// sellers and enforcing the Mainnet sandbox ceiling) before deterministic integer-bps scoring.
+func RankOffersWithTrustAnd6DAt(
+	want bstack.WantAd,
+	offers []bstack.OfferAd,
+	pol *Policy,
+	trustEval *reputation.TrustEvaluation,
+	rep6D map[string]reputation.Vector6D,
+	verifiedBondSats map[string]uint64,
+	nowUnix int64,
+) []ScoredOffer {
 	f := offerRankFilter{
-		want:          want,
-		pol:           pol,
-		wantMinGrade:  nmu.NormalizeGrade(want.MinGrade),
-		wantFresh:     nmu.NormalizeFreshness(want.FreshnessClass),
-		wantRights:    nmu.NormalizeRights(want.RequiredRights),
-		wantMode:      nmu.NormalizePricingMode(want.PricingMode),
-		nowUnix:       nowUnix,
+		want:             want,
+		pol:              pol,
+		trustEval:        trustEval,
+		rep6D:            rep6D,
+		verifiedBondSats: verifiedBondSats,
+		wantMinGrade:     nmu.NormalizeGrade(want.MinGrade),
+		wantFresh:        nmu.NormalizeFreshness(want.FreshnessClass),
+		wantRights:       nmu.NormalizeRights(want.RequiredRights),
+		wantMode:         nmu.NormalizePricingMode(want.PricingMode),
+		nowUnix:          nowUnix,
 	}
 
-	var cands []eligible
+	var cands []offerCand
 	useUnitPricing := want.MaxSatsPer1kUnits > 0
 	var maxObservedRate uint64
 
@@ -96,7 +108,7 @@ func RankOffersWith6DReputationAt(
 	ctxScore := offerScoreContext{
 		want:             want,
 		pol:              pol,
-		reps:             reps,
+		trustEval:        trustEval,
 		rep6D:            rep6D,
 		verifiedBondSats: verifiedBondSats,
 		useUnitPricing:   useUnitPricing,
@@ -105,7 +117,13 @@ func RankOffersWith6DReputationAt(
 	ranked := make([]ScoredOffer, 0, len(cands))
 	for _, c := range cands {
 		score := scoreCandidateOffer(c, ctxScore)
-		ranked = append(ranked, ScoredOffer{Offer: c.offer, ScoreBP: score, BaseScoreBP: score, Reason: "eligible"})
+		ranked = append(ranked, ScoredOffer{
+			Offer:       c.offer,
+			ScoreBP:     score,
+			BaseScoreBP: score,
+			TrustTier:   c.trustTier,
+			Reason:      "eligible",
+		})
 	}
 	sort.SliceStable(ranked, func(i, j int) bool {
 		if ranked[i].ScoreBP != ranked[j].ScoreBP {
@@ -125,13 +143,16 @@ func RankOffersWith6DReputationAt(
 }
 
 type offerRankFilter struct {
-	want         bstack.WantAd
-	pol          *Policy
-	wantMinGrade nmu.Grade
-	wantFresh    nmu.FreshnessClass
-	wantRights   nmu.UsageRights
-	wantMode     nmu.PricingMode
-	nowUnix      int64
+	want             bstack.WantAd
+	pol              *Policy
+	trustEval        *reputation.TrustEvaluation
+	rep6D            map[string]reputation.Vector6D
+	verifiedBondSats map[string]uint64
+	wantMinGrade     nmu.Grade
+	wantFresh        nmu.FreshnessClass
+	wantRights       nmu.UsageRights
+	wantMode         nmu.PricingMode
+	nowUnix          int64
 }
 
 func (f offerRankFilter) evalOffer(o bstack.OfferAd) (offerCand, bool, bool) {
@@ -147,6 +168,28 @@ func (f offerRankFilter) evalOffer(o bstack.OfferAd) (offerCand, bool, bool) {
 	if f.pol != nil && f.pol.CanSpendForDomains(o.Pub, f.want.Domains, o.PriceSats) != nil {
 		return offerCand{}, false, false
 	}
+	pubLower := strings.ToLower(strings.TrimSpace(o.Pub))
+	// Hard-block slashed or contradicted sellers across all networks.
+	if f.rep6D != nil {
+		if v, ok := f.rep6D[pubLower]; ok && v.AttestCount > 0 && v.CompositeBP > 0 && v.DispBP < reputation.DefaultSlashDisputeBP {
+			return offerCand{}, false, false
+		}
+	}
+	trustTier := "unestablished"
+	hasBondOrZK := (f.verifiedBondSats != nil && f.verifiedBondSats[o.OfferID] >= reputation.DefaultMinBondSats) ||
+		(o.ZKScheme != "" && len(o.ZKProofCBOR) > 0)
+	if f.trustEval != nil {
+		if f.trustEval.SybilOrSlashed[pubLower] {
+			return offerCand{}, false, false
+		}
+		tier, allowed, _ := f.trustEval.EvaluateSellerAccess(pubLower, o.PriceSats, hasBondOrZK, reputation.DefaultMaxSandboxDealSats)
+		trustTier = tier
+		// On Mainnet when operator policy is active (not bypassed), strictly enforce the Mangle Sandbox ceiling!
+		if f.want.Net == "main" && f.pol != nil && !o.IsHub && !allowed {
+			return offerCand{}, false, false
+		}
+	}
+
 	if nmu.IsExpired(nmu.FreshnessClass(o.FreshnessClass), o.ValidUntilUnix, f.nowUnix) {
 		return offerCand{}, false, false
 	}
@@ -168,7 +211,7 @@ func (f offerRankFilter) evalOffer(o bstack.OfferAd) (offerCand, bool, bool) {
 		return offerCand{}, false, false
 	}
 	hasUnits := grade != "" || o.UnitCount > 0 || o.SatsPer1kUnits > 0
-	return offerCand{offer: o, unitRate: rate, grade: grade}, hasUnits, true
+	return offerCand{offer: o, unitRate: rate, grade: grade, trustTier: trustTier}, hasUnits, true
 }
 
 func effectiveOfferUnitRate(o bstack.OfferAd) uint64 {
@@ -179,15 +222,16 @@ func effectiveOfferUnitRate(o bstack.OfferAd) uint64 {
 }
 
 type offerCand struct {
-	offer    bstack.OfferAd
-	unitRate uint64
-	grade    nmu.Grade
+	offer     bstack.OfferAd
+	unitRate  uint64
+	grade     nmu.Grade
+	trustTier string
 }
 
 type offerScoreContext struct {
 	want             bstack.WantAd
 	pol              *Policy
-	reps             map[string]store.SellerReputation
+	trustEval        *reputation.TrustEvaluation
 	rep6D            map[string]reputation.Vector6D
 	verifiedBondSats map[string]uint64
 	useUnitPricing   bool
@@ -203,26 +247,34 @@ func scoreCandidateOffer(c offerCand, sc offerScoreContext) int64 {
 	if o.KeyCommitHex != "" && o.ChirpURL != "" {
 		score += 1500
 	}
-	// BlindCapsuleSale ZK proof bonus (forged/invalid proofs are already rejected pre-ranking).
-	if o.ZKScheme != "" && len(o.ZKProofCBOR) > 0 {
+	hasZK := o.ZKScheme != "" && len(o.ZKProofCBOR) > 0
+	if hasZK {
 		score += 1500
 	}
 	if !o.IsHub {
 		score += 250
 	}
 	if HasExactUserDomainOverlap(sc.want.Domains, o.Domains) {
-		// Exact user-domain matches strictly outrank cluster-only fallback offers
-		// so off-domain auto-discounts cannot hijack explicit domain requests.
 		score += 4500
 	}
 	if sc.pol != nil && sc.pol.IsPreferredSeller(o.Pub) {
 		score += 1000
 	}
-	score += scoreOfferLegacyRep(o.Pub, sc.reps)
 	rep6DBonus, feedPenalized := scoreOffer6DRep(o.Pub, sc.rep6D)
 	score += rep6DBonus
 	bondBonus, hasActiveBond := scoreOfferBond(o, sc.verifiedBondSats)
 	score += bondBonus
+	if sc.trustEval != nil {
+		pubLower := strings.ToLower(strings.TrimSpace(o.Pub))
+		switch {
+		case sc.trustEval.TrustedSellers[pubLower]:
+			score += 1600
+		case o.PriceSats > reputation.DefaultMaxSandboxDealSats && !hasActiveBond && !hasZK && !o.IsHub:
+			// Unestablished high-value sellers receive a deterministic risk discount so 1-sat wash-traders
+			// can never undercut established enterprise TrustedSellers on price alone.
+			score -= 2000
+		}
+	}
 	score += scoreOfferGrade(c.grade, o.FeedURL, hasActiveBond, feedPenalized)
 	return score
 }
@@ -239,25 +291,6 @@ func scoreOfferPrice(c offerCand, want bstack.WantAd, useUnitPricing bool, rateC
 	}
 }
 
-func scoreOfferLegacyRep(pub string, reps map[string]store.SellerReputation) int64 {
-	if reps == nil {
-		return 0
-	}
-	r, ok := reps[pub]
-	if !ok {
-		return 0
-	}
-	total := r.SettledDeals + r.FailedDeals
-	if total <= 0 {
-		return 0
-	}
-	repBonus := (r.SettledDeals * 1000) / total
-	if r.FailedDeals > 0 {
-		repBonus -= (r.FailedDeals * 500) / total
-	}
-	return repBonus
-}
-
 func scoreOffer6DRep(pub string, rep6D map[string]reputation.Vector6D) (int64, bool) {
 	if rep6D == nil {
 		return 0, false
@@ -269,12 +302,12 @@ func scoreOffer6DRep(pub string, rep6D map[string]reputation.Vector6D) (int64, b
 	var score int64
 	if v.EigenTrustBP > 0 && v.CompositeBP > 0 {
 		weighted := (v.CompositeBP * v.EigenTrustBP) / reputation.MaxBP
-		score += (weighted * 1200) / reputation.MaxBP
+		score += (weighted * 1500) / reputation.MaxBP
 	}
-	if v.AttestCount > 0 && (v.AccBP < 4000 || v.DispBP < 4000) {
-		score -= 1500
+	if v.AttestCount > 0 && v.CompositeBP > 0 && (v.AccBP < 4000 || v.DispBP < 4000) {
+		score -= 2000
 	}
-	feedPenalized := v.AttestCount > 0 && (v.DispBP < 5000 || v.CollabBP < 5000)
+	feedPenalized := v.AttestCount > 0 && v.CompositeBP > 0 && (v.DispBP < 5000 || v.CollabBP < 5000)
 	return score, feedPenalized
 }
 

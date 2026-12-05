@@ -35,6 +35,16 @@ func newSSETopicHub() *sseTopicHub {
 	return &sseTopicHub{subs: make(map[*sseTopicSub]struct{})}
 }
 
+func (h *sseTopicHub) Count() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.RLock()
+	n := len(h.subs)
+	h.mu.RUnlock()
+	return n
+}
+
 func (h *sseTopicHub) Publish(admittedTopics []string, atomicBEEF []byte) {
 	if h == nil || len(admittedTopics) == 0 || len(atomicBEEF) == 0 {
 		return

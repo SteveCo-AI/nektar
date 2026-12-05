@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -224,32 +223,4 @@ func printHubReadyzAndStats(dir string, isNative bool) {
 		}
 		resp.Body.Close()
 	}
-}
-
-func cmdHubTemplate(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: nektar hub template <coolify|dokploy|cloud-init|railway|render|fly|umbrel|casaos>")
-	}
-	kind := strings.ToLower(strings.TrimSpace(args[0]))
-	relMap := map[string]string{
-		"coolify":    "coolify.compose.yaml",
-		"dokploy":    "dokploy.compose.yaml",
-		"cloud-init": "cloud-init.yaml",
-		"railway":    "railway.json",
-		"render":     "render.yaml",
-		"fly":        "fly.toml",
-		"umbrel":     filepath.Join("umbrel", "docker-compose.yml"),
-		"casaos":     "casaos.yaml",
-	}
-	rel, ok := relMap[kind]
-	if !ok {
-		return fmt.Errorf("unknown template %q (use coolify|dokploy|cloud-init|railway|render|fly|umbrel|casaos)", kind)
-	}
-	if local := locateLocalHubDeployDir(); local != "" {
-		if raw, err := os.ReadFile(filepath.Join(local, "templates", rel)); err == nil {
-			fmt.Print(string(raw))
-			return nil
-		}
-	}
-	return fmt.Errorf("template %s not found locally (check deploy/hub/templates/%s)", kind, rel)
 }

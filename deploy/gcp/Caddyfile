@@ -1,0 +1,25 @@
+# GCP US Replica — Bare-origin Mainnet (`overlay2.nektar.run` on :18421) + Testnet (`testnet2.nektar.run` on :18431)
+# Peers bidirectionally via BRC-88 GASP + bcommon/module.Replayer with Hetzner EU (`overlay.nektar.run` / `testnet.nektar.run`).
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+overlay2.nektar.run {
+	import security_headers
+	reverse_proxy localhost:18421 {
+		flush_interval -1
+	}
+}
+
+testnet2.nektar.run {
+	import security_headers
+	reverse_proxy localhost:18431 {
+		flush_interval -1
+	}
+}

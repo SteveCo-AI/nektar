@@ -13,6 +13,7 @@ import (
 
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	oestore "github.com/lightwebinc/overlay-engine/pkg/store"
 
 	"github.com/kryptokrates/nektar/internal/core"
@@ -110,6 +111,25 @@ func (s *OverlayStore) StatsJSON(ctx context.Context, includeFiles bool) (any, e
 		return map[string]any{}, nil
 	}
 	return s.Store.Stats(ctx, includeFiles)
+}
+
+// TombstoneTx removes all indexed topic outpoints for txid and unlinks `<txid>.beef` from disk
+// while preserving the blobless `TxMeta` + `applied` markers so BRC-88 GASP never resurrects it.
+func (s *OverlayStore) TombstoneTx(ctx context.Context, txid chainhash.Hash, topics []string) error {
+	if s == nil || s.Store == nil {
+		return nil
+	}
+	for _, topic := range topics {
+		for vout := uint32(0); vout < 32; vout++ {
+			op := &transaction.Outpoint{Txid: txid, Index: vout}
+			_ = s.DeleteOutput(ctx, op, topic)
+		}
+	}
+	_ = s.Store.Index.SetTxBlob(ctx, txid, false, 0)
+	if s.Blobs != nil {
+		_ = s.Blobs.Delete(ctx, txid)
+	}
+	return nil
 }
 
 var _ engine.Storage = (*OverlayStore)(nil)

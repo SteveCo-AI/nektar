@@ -105,12 +105,14 @@ jobs:
           # Run -race across all runtime/network/wallet/hub/market/server/e2e packages;
           # heavy BN254 KZG/Groth16 FFT suites run in parallel in go-test-zk.
           go test -race -short -p 2 $(go list ./... | grep -v '/internal/zk')
+      - name: Mainnet Chaos, Adversarial & Lifecycle Gauntlet
+        run: go test -race -timeout 10m -v ./internal/e2e/gauntlet/...
       - name: static cross-compile smoke (CGO_ENABLED=0)
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/nektar-linux ./cmd/nektar
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/nektar-darwin ./cmd/nektar
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/nektar-win.exe ./cmd/nektar
-          /tmp/nektar-linux version
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -X github.com/kryptokrates/nektar/internal/buildinfo.Version=0.1.0-ci -X github.com/kryptokrates/nektar/internal/buildinfo.Commit=ci" -o /tmp/nektar-linux ./cmd/nektar
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /tmp/nektar-darwin ./cmd/nektar
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /tmp/nektar-win.exe ./cmd/nektar
+          /tmp/nektar-linux version | grep -q '0.1.0-ci'
           size_bytes="$(stat -c%s /tmp/nektar-linux)"
           max_bytes=$((120 * 1024 * 1024))
           size_mib="$(awk "BEGIN { printf \"%.2f\", $size_bytes / 1048576 }")"

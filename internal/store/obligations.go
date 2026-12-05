@@ -158,6 +158,11 @@ func (d *DB) ListObligations(status string, limit int) ([]ObligationRecord, erro
 	return out, rows.Err()
 }
 
+// ListOpenObligations returns up to 200 active open obligations ordered by deadline.
+func (d *DB) ListOpenObligations() ([]ObligationRecord, error) {
+	return d.ListObligations("open", 200)
+}
+
 // CountObligations returns counts of open and overdue obligations in O(1) for doctor & Prometheus metrics.
 func (d *DB) CountObligations() (open int, overdue int, err error) {
 	rdb, release := d.rdb()

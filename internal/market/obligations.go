@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/guard"
 
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -21,10 +22,26 @@ import (
 
 const (
 	ObligationRevealOwed       = "reveal_owed"
+	ObligationDeliverPurchase  = "deliver_purchase"
 	ObligationCountersigOwed   = "receipt_countersig_owed"
 	ObligationProofUpgradeOwed = "proof_upgrade_owed"
 	ObligationRefundClaimable  = "refund_claimable"
 )
+
+// PurchaseDeliveryObligationPayload persists the buyer's broadcast BRC-29/Escrow payment envelope
+// in SQLite BEFORE PurchaseRequest delivery so an OS crash / SIGKILL / Hub 502 right after broadcast
+// retries BuyerDeliverPurchase idempotently on restart with zero stranded satoshis.
+type PurchaseDeliveryObligationPayload struct {
+	DealID         string         `json:"dealId"`
+	Offer          bstack.OfferAd `json:"offer"`
+	PayTxID        string         `json:"payTxid"`
+	PayBEEFHex     string         `json:"payBeefHex"`
+	OutputIndex    uint32         `json:"outputIndex"`
+	DerivPrefix    string         `json:"derivPrefix,omitempty"`
+	DerivSuffix    string         `json:"derivSuffix,omitempty"`
+	SenderKey      string         `json:"senderKey,omitempty"`
+	DeferredNoSend bool           `json:"deferredNoSend,omitempty"`
+}
 
 // ObligationID returns the deterministic idempotency key for a deal obligation.
 func ObligationID(dealID, kind string) string {

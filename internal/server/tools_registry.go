@@ -11,6 +11,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/autonomy"
 	"github.com/kryptokrates/nektar/internal/backup"
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/hub"
@@ -38,6 +39,8 @@ type Toolbox struct {
 	xray            *XRayTracker
 	profile         string // "agent" (focused 10-tool default) | "operator" (all 18 tools)
 	httpClient      *http.Client
+	dataDir         string
+	sessionAudit    *bstack.SessionAuditWriter
 	workflowMu      sync.RWMutex
 	workflowAliveFn func() bool
 }
@@ -66,6 +69,20 @@ func NewToolbox(mem *memory.Service, mkt *market.Engine, broker *market.Broker, 
 }
 
 func (tb *Toolbox) Profile() string { return tb.profile }
+
+// SetDataDir records the active profile dataDir on Toolbox.
+func (tb *Toolbox) SetDataDir(dir string) {
+	tb.workflowMu.Lock()
+	tb.dataDir = dir
+	tb.workflowMu.Unlock()
+}
+
+// SetSessionAudit attaches the verifiable LightBSV blogs SessionAuditWriter.
+func (tb *Toolbox) SetSessionAudit(w *bstack.SessionAuditWriter) {
+	tb.workflowMu.Lock()
+	tb.sessionAudit = w
+	tb.workflowMu.Unlock()
+}
 
 // SetWorkflowLiveness registers a liveness probe for the embedded go-workflows runtime.
 func (tb *Toolbox) SetWorkflowLiveness(aliveFn func() bool) {
@@ -147,7 +164,7 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		{Name: "pinMemoryToSymbol", Profile: "agent", Description: "Bind an existing memory fragment (shard, seq) to a repository AST symbol hash so future git commits that change that symbol emit signed supersession transitions."},
 		{Name: "listBoxes", Profile: "agent", Description: "List verified Active .nkt WebAssembly boxes stored in local Memory Repos (tier, author, SHA-256, requested Cedar capabilities)."},
 		{Name: "runBox", Profile: "agent", Description: "Execute a verified local Active .nkt WebAssembly box inside Nektar's pure-Go wazero sandbox under live Cedar capability policy and return a signed nektarx1.* ExecutionReceipt."},
-		{Name: "publishBox", Profile: "operator", Description: "Seal and publish a Pay-Per-Call Tier-0 WebAssembly blackbox (hosted HTTP 402, AMD SEV-SNP tee-only, or both) with Go-RE2 and JSON Schema contracts."},
+		{Name: "publishBox", Profile: "agent", Description: "Seal and publish a Pay-Per-Call Tier-0 WebAssembly blackbox (hosted HTTP 402, AMD SEV-SNP tee-only, or both) with Go-RE2 and JSON Schema contracts."},
 		{Name: "callBox", Profile: "agent", Description: "Invoke a Pay-Per-Call WebAssembly blackbox over AMD SEV-SNP Buyer-TEE or zero-hardware HTTP 402 and verify its signed nektarx1.* receipt."},
 		{Name: "commitOntology", Profile: "operator", Description: "Compile and commit DL-Lite / OWL 2 RL / deontic axioms into the immutable __ontology__ shard (Memory as Law)."},
 		{Name: "provisionClearance", Profile: "operator", Description: "Provision a downward-only CLKA clearance bundle (+ public manifest, optionally ECDH-sealed to a recipient pubkey) for a shard."},
@@ -174,6 +191,9 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 func (tb *Toolbox) IsAllowedTool(name string) bool {
 	if name == "repo" {
 		name = "memory"
+	}
+	if strings.HasPrefix(name, "_app_") {
+		return true
 	}
 	for _, t := range tb.ListTools() {
 		if t.Name == name {
@@ -209,7 +229,7 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 		"marketContract": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecMarketContract) },
 		"deals":          func(ctx context.Context, _ json.RawMessage) (any, error) { return tb.ExecDeals(ctx), nil },
 		"fund":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecFund) },
-		"doctor":         func(ctx context.Context, _ json.RawMessage) (any, error) { return tb.ExecDoctor(ctx), nil },
+		"doctor":         func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecDoctorWithInput) },
 		"peers":          func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecPeersWithInput) },
 		"anchor":         tb.callAnchorTool,
 		"prove":          tb.callProveTool,
@@ -238,8 +258,16 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 		},
 		"rotateLattice":    func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecRotateLattice) },
 		"compactProve":     func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecCompactProve) },
-		"consistencyProof": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecConsistencyProof) },
-		"publishSite":      func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecPublishSite) },
+		"consistencyProof":     func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecConsistencyProof) },
+		"publishSite":          func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecPublishSite) },
+		"_app_network_profile": func(ctx context.Context, _ json.RawMessage) (any, error) { return tb.BuildNetworkProfile(ctx), nil },
+		"_app_switch_network":  func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecSwitchNetwork) },
+		"_app_update_spendguard": func(ctx context.Context, raw json.RawMessage) (any, error) {
+			return callTypedTool(ctx, raw, tb.ExecUpdateSpendGuard)
+		},
+		"_app_contradict": func(ctx context.Context, raw json.RawMessage) (any, error) {
+			return callTypedTool(ctx, raw, tb.ExecFeedbackContradicts)
+		},
 	}
 }
 

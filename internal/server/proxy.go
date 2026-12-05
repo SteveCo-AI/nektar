@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 var (
 	proxyReceiptRe = regexp.MustCompile(`nektarr1\.[a-zA-Z0-9_-]{20,}`)
 	proxyCiteRe    = regexp.MustCompile(`\[([a-zA-Z0-9_./-]+):(\d+)\]`)
+	proxyNumCiteRe = regexp.MustCompile(`\[\[(\d+)\]\]`)
 )
 
 func (a *App) registerProxyRoutes(mux *http.ServeMux) {
@@ -124,31 +126,25 @@ type proxyInferenceOpts struct {
 	publicOnly    bool
 }
 
-func (a *App) prepareProxyInferenceBody(ctx context.Context, opts proxyInferenceOpts, rawBody []byte) ([]byte, string, int) {
+func (a *App) prepareProxyInferenceBody(ctx context.Context, opts proxyInferenceOpts, rawBody []byte) ([]byte, string, int, []reasoning.FragmentRef, bool) {
 	if len(rawBody) == 0 {
-		return rawBody, "", 0
+		return rawBody, "", 0, nil, false
 	}
 	var payload map[string]any
 	if json.Unmarshal(rawBody, &payload) != nil {
-		return rawBody, "", 0
+		return rawBody, "", 0, nil, false
 	}
 	userPrompt := extractProxyUserPrompt(opts.provider, opts.subPath, payload)
+	clientStream, _ := payload["stream"].(bool)
 	mutated := false
-	// When Automaton Language Gate (strict/flag) is active, force non-streaming upstream JSON
-	// so unverified hallucinations can never stream past the grounding gate.
-	if opts.groundingMode == "strict" || opts.groundingMode == "flag" {
-		if st, hasStream := payload["stream"].(bool); hasStream && st {
-			payload["stream"] = false
-			mutated = true
-		}
-	}
 	var hits int
+	var refs []reasoning.FragmentRef
 	if !opts.skipRecall {
 		var memCtx string
-		memCtx, hits = a.buildPromptMemoryContext(ctx, opts.shard, userPrompt, opts.publicOnly)
+		memCtx, hits, refs = a.buildPromptMemoryContextWithRefs(ctx, opts.shard, userPrompt, opts.publicOnly)
 		if memCtx != "" {
 			if opts.groundingMode == "strict" || opts.groundingMode == "flag" {
-				memCtx += "\nCite [shard:seq] on every factual assertion so Nektar can verify and attach a nektarr1.* receipt.\n"
+				memCtx += "\nCite [shard:seq] or [[N]] on every factual assertion so Nektar can verify and attach a nektarr1.* receipt.\n"
 			}
 			injectProxyMemory(opts.provider, opts.subPath, payload, memCtx)
 			mutated = true
@@ -159,7 +155,7 @@ func (a *App) prepareProxyInferenceBody(ctx context.Context, opts proxyInference
 			rawBody = updated
 		}
 	}
-	return rawBody, userPrompt, hits
+	return rawBody, userPrompt, hits, refs, clientStream
 }
 
 func (a *App) resolveUpstreamSecretValue(ctx context.Context, raw string) string {
@@ -320,8 +316,10 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 	requireSPV := strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Nektar-SPV")), "required")
 	var userPrompt string
 	var memoryHits int
+	var recalledRefs []reasoning.FragmentRef
+	var clientStream bool
 	if isInferencePost {
-		rawBody, userPrompt, memoryHits = a.prepareProxyInferenceBody(r.Context(), proxyInferenceOpts{
+		rawBody, userPrompt, memoryHits, recalledRefs, clientStream = a.prepareProxyInferenceBody(r.Context(), proxyInferenceOpts{
 			provider:      provider,
 			subPath:       subPath,
 			shard:         shard,
@@ -366,7 +364,13 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 	}
 
 	if (groundingMode == "strict" || groundingMode == "flag") && isInferencePost && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		a.handleProxyGroundedResponse(w, r, resp, groundingMode, requireSPV, isStream, proxyTurnMeta{
+		if clientStream {
+			a.handleProxyGroundedSSEStream(w, r, resp, groundingMode, requireSPV, isStream, recalledRefs, proxyTurnMeta{
+				provider: provider, shard: shard, userPrompt: userPrompt, memoryHits: memoryHits, isStream: true,
+			})
+			return
+		}
+		a.handleProxyGroundedResponse(w, r, resp, groundingMode, requireSPV, isStream, recalledRefs, proxyTurnMeta{
 			provider: provider, shard: shard, userPrompt: userPrompt, memoryHits: memoryHits,
 		})
 		return
@@ -397,7 +401,7 @@ func copyUpstreamResponseHeaders(dst, src http.Header) {
 	}
 }
 
-func (a *App) handleProxyGroundedResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, groundingMode string, requireSPV, isStream bool, turn proxyTurnMeta) {
+func (a *App) handleProxyGroundedResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, groundingMode string, requireSPV, isStream bool, refs []reasoning.FragmentRef, turn proxyTurnMeta) {
 	bodyBytes, rErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if rErr != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": rErr.Error()})
@@ -405,15 +409,29 @@ func (a *App) handleProxyGroundedResponse(w http.ResponseWriter, r *http.Request
 	}
 	if isStream {
 		txt := extractAssistantText(turn.provider, string(bodyBytes), true)
+		rcTxt := extractAssistantReasoningText(string(bodyBytes))
+		msgMap := map[string]any{"role": "assistant", "content": txt}
+		if rcTxt != "" {
+			msgMap["reasoning_content"] = rcTxt
+		}
 		synth := map[string]any{
-			"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": txt}}},
+			"choices": []map[string]any{{"index": 0, "message": msgMap}},
 		}
 		if turn.provider == "anthropic" {
 			synth = map[string]any{"content": []map[string]any{{"type": "text", "text": txt}}}
 		}
 		bodyBytes, _ = json.Marshal(synth)
 	}
-	rewritten, rcpTok, verifyURL, grounded := a.applyProxyGroundingGate(r.Context(), turn.provider, bodyBytes, groundingMode, requireSPV, strings.ToLower(strings.TrimSpace(r.Header.Get("X-Nektar-Trace"))))
+	rewritten, rcpTok, verifyURL, grounded := a.applyProxyGroundingGateWithRefs(r.Context(), turn.provider, bodyBytes, groundingMode, requireSPV, strings.ToLower(strings.TrimSpace(r.Header.Get("X-Nektar-Trace"))), refs)
+	if a.sessionAudit != nil {
+		_, _ = a.sessionAudit.AppendEvent("proxy_grounding", map[string]any{
+			"provider": turn.provider,
+			"mode":     groundingMode,
+			"stream":   false,
+			"grounded": grounded,
+			"receipt":  rcpTok,
+		})
+	}
 	w.Header().Set("X-Nektar-Grounded", strconv.FormatBool(grounded))
 	if rcpTok != "" {
 		w.Header().Set("X-Nektar-Receipt", rcpTok)
@@ -430,7 +448,224 @@ func (a *App) handleProxyGroundedResponse(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func writeSSEDeltaChunk(w io.Writer, flusher http.Flusher, provider, contentDelta, reasoningDelta string) {
+	if contentDelta == "" && reasoningDelta == "" {
+		return
+	}
+	if provider == "anthropic" {
+		if contentDelta == "" {
+			return
+		}
+		ev, _ := json.Marshal(map[string]any{
+			"type":  "content_block_delta",
+			"index": 0,
+			"delta": map[string]any{"type": "text_delta", "text": contentDelta},
+		})
+		_, _ = fmt.Fprintf(w, "event: content_block_delta\ndata: %s\n\n", ev)
+	} else {
+		delta := map[string]any{}
+		if contentDelta != "" {
+			delta["content"] = contentDelta
+		}
+		if reasoningDelta != "" {
+			delta["reasoning_content"] = reasoningDelta
+		}
+		ev, _ := json.Marshal(map[string]any{
+			"id":      "chatcmpl-nektar",
+			"object":  "chat.completion.chunk",
+			"choices": []map[string]any{{"index": 0, "delta": delta}},
+		})
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", ev)
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
+func splitCompleteProxySentences(buf string) ([]string, string) {
+	var out []string
+	start := 0
+	for i := 0; i < len(buf); i++ {
+		ch := buf[i]
+		if ch == '\n' {
+			seg := buf[start : i+1]
+			if strings.TrimSpace(seg) != "" {
+				out = append(out, seg)
+			}
+			start = i + 1
+			continue
+		}
+		if (ch == '.' || ch == '!' || ch == '?') && i+1 < len(buf) && (buf[i+1] == ' ' || buf[i+1] == '\n') {
+			// Skip splitting inside `[shard:seq]` or `nektarr1.*` tokens.
+			seg := buf[start : i+2]
+			if strings.Count(seg, "[") == strings.Count(seg, "]") {
+				out = append(out, seg)
+				start = i + 2
+				i++
+			}
+		}
+	}
+	return out, buf[start:]
+}
+
+func (a *App) handleProxyGroundedSSEStream(
+	w http.ResponseWriter,
+	r *http.Request,
+	resp *http.Response,
+	groundingMode string,
+	requireSPV, upstreamIsStream bool,
+	refs []reasoning.FragmentRef,
+	turn proxyTurnMeta,
+) {
+	flusher, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(resp.StatusCode)
+
+	traceMode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Nektar-Trace")))
+	// Immediate <30ms TTFT reasoning preamble chunk on OpenAI/DeepSeek stream!
+	if turn.provider == "anthropic" {
+		_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_nektar\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	} else if traceMode != "off" {
+		writeSSEDeltaChunk(w, flusher, turn.provider, "", fmt.Sprintf("[Nektar Recall: %d fragments loaded]\n", turn.memoryHits))
+	}
+
+	proxyPrincipal := policy.Principal{Type: "Agent", ID: "llm-proxy", Level: 0}
+	var verifiedClaims []reasoning.Claim
+	var emittedAny bool
+
+	verifyAndFlushSentence := func(rawSeg string) {
+		claims := extractProxyClaimsWithRefs(rawSeg, refs)
+		if len(claims) == 0 {
+			return
+		}
+		numMatches := proxyNumCiteRe.FindAllString(rawSeg, -1)
+		for _, cl := range claims {
+			ga, gErr := a.mem.GroundedAnswer(r.Context(), memory.GroundedAnswerInput{
+				Claims:            []reasoning.Claim{cl},
+				Mode:              "remove",
+				Principal:         proxyPrincipal,
+				DisallowBorg:      true,
+				RequireSettledSPV: requireSPV,
+			})
+			if gErr == nil && ga != nil && !ga.Ungrounded && strings.TrimSpace(ga.Answer) != "" {
+				verifiedClaims = append(verifiedClaims, cl)
+				chunkTxt := ga.Answer
+				if traceMode != "off" && ga.LinkedAnswer != "" {
+					chunkTxt = ga.LinkedAnswer
+				}
+				if len(numMatches) > 0 && !strings.Contains(chunkTxt, "[[") {
+					chunkTxt = strings.TrimSpace(chunkTxt) + " " + strings.Join(numMatches, " ")
+				}
+				if emittedAny {
+					chunkTxt = " " + strings.TrimSpace(chunkTxt)
+				}
+				emittedAny = true
+				writeSSEDeltaChunk(w, flusher, turn.provider, chunkTxt, "")
+			} else if groundingMode == "flag" && strings.TrimSpace(cl.Text) != "" {
+				prefix := ""
+				if emittedAny {
+					prefix = " "
+				}
+				emittedAny = true
+				writeSSEDeltaChunk(w, flusher, turn.provider, prefix+"[ungrounded: "+strings.TrimSpace(cl.Text)+"]", "")
+			}
+		}
+	}
+
+	var sentenceBuf string
+	if upstreamIsStream {
+		sc := bufio.NewScanner(io.LimitReader(resp.Body, 8<<20))
+		sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" || data == "[DONE]" {
+				continue
+			}
+			var ev map[string]any
+			if json.Unmarshal([]byte(data), &ev) != nil {
+				continue
+			}
+			if rc := extractStreamDeltaReasoning(ev); rc != "" && turn.provider != "anthropic" {
+				writeSSEDeltaChunk(w, flusher, turn.provider, "", rc)
+			}
+			if cd := extractStreamDeltaText(ev); cd != "" {
+				sentenceBuf += cd
+				var ready []string
+				ready, sentenceBuf = splitCompleteProxySentences(sentenceBuf)
+				for _, seg := range ready {
+					verifyAndFlushSentence(seg)
+				}
+			}
+		}
+	} else {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		if rc := extractNonStreamReasoning(bodyBytes); rc != "" && turn.provider != "anthropic" {
+			writeSSEDeltaChunk(w, flusher, turn.provider, "", rc)
+		}
+		sentenceBuf = extractAssistantText(turn.provider, string(bodyBytes), false)
+		var ready []string
+		ready, sentenceBuf = splitCompleteProxySentences(sentenceBuf)
+		for _, seg := range ready {
+			verifyAndFlushSentence(seg)
+		}
+	}
+	if strings.TrimSpace(sentenceBuf) != "" {
+		verifyAndFlushSentence(sentenceBuf)
+	}
+
+	var rcpTok string
+	grounded := false
+	if len(verifiedClaims) > 0 {
+		if ga, gErr := a.mem.GroundedAnswer(r.Context(), memory.GroundedAnswerInput{
+			Claims:            verifiedClaims,
+			Mode:              "remove",
+			Principal:         proxyPrincipal,
+			DisallowBorg:      true,
+			RequireSettledSPV: requireSPV,
+		}); gErr == nil && ga != nil && !ga.Ungrounded && ga.Footer != "" {
+			rcpTok = ga.ReceiptToken
+			grounded = true
+			writeSSEDeltaChunk(w, flusher, turn.provider, "\n\n"+ga.Footer, "")
+		}
+	} else if !emittedAny {
+		writeSSEDeltaChunk(w, flusher, turn.provider, "[ungrounded: no assertions could be verified against committed memory]", "")
+	}
+
+	if turn.provider == "anthropic" {
+		_, _ = fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	} else {
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}
+	if flusher != nil {
+		flusher.Flush()
+	}
+	if a.sessionAudit != nil {
+		_, _ = a.sessionAudit.AppendEvent("proxy_grounding", map[string]any{
+			"provider": turn.provider,
+			"mode":     groundingMode,
+			"stream":   true,
+			"grounded": grounded,
+			"receipt":  rcpTok,
+		})
+	}
+}
+
 func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string, publicOnly bool) (string, int) {
+	ctxStr, hits, _ := a.buildPromptMemoryContextWithRefs(ctx, shard, prompt, publicOnly)
+	return ctxStr, hits
+}
+
+func (a *App) buildPromptMemoryContextWithRefs(ctx context.Context, shard, prompt string, publicOnly bool) (string, int, []reasoning.FragmentRef) {
 	rCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel()
 	// External LLM disclosure: strictly Level 0 + Cedar "disclose" + never Borg secrets + never tainted external market text.
@@ -447,7 +682,7 @@ func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string
 		Limit:                8,
 	})
 	if err != nil {
-		return "", 0
+		return "", 0, nil
 	}
 	if len(frags) == 0 && strings.TrimSpace(prompt) != "" {
 		_, frags, _ = a.mem.RecallAllShards(rCtx, memory.RecallInput{
@@ -476,7 +711,7 @@ func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string
 		kept = append(kept, f)
 	}
 	if len(kept) == 0 {
-		return "", 0
+		return "", 0, nil
 	}
 	var sb strings.Builder
 	label := shard
@@ -484,10 +719,12 @@ func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string
 		label = "all shards"
 	}
 	sb.WriteString("[Nektar Verified Memory — " + label + "]\n")
-	for _, f := range kept {
-		fmt.Fprintf(&sb, "- [%s:%d] %s\n", f.Shard, f.Seq, f.Text)
+	refs := make([]reasoning.FragmentRef, 0, len(kept))
+	for idx, f := range kept {
+		refs = append(refs, reasoning.FragmentRef{Shard: f.Shard, Seq: f.Seq})
+		fmt.Fprintf(&sb, "%d. [%s:%d] %s\n", idx+1, f.Shard, f.Seq, f.Text)
 	}
-	return sb.String(), len(kept)
+	return sb.String(), len(kept), refs
 }
 
 func extractProxyUserPrompt(provider, subPath string, payload map[string]any) string {
@@ -598,13 +835,18 @@ func (a *App) postProxyTurn(parentCtx context.Context, turn proxyTurnMeta) {
 			if turn.provider == "anthropic" {
 				ag = "Anthropic Proxy"
 			}
+			sr := policy.Scrub(strings.TrimSpace(turn.userPrompt))
+			scrubbedPrompt := sr.SanitizedText
+			if len(sr.BlockedRules) > 0 {
+				scrubbedPrompt = "[redacted secret]"
+			}
 			a.toolbox.xray.Record(a.mem.EventBus(), XRayEvent{
 				Agent:       ag,
 				Action:      "proxy",
 				Shard:       firstNonEmpty(turn.shard, "welcome"),
 				Count:       turn.memoryHits,
 				TokensSaved: saved,
-				Summary:     shortStr(strings.TrimSpace(turn.userPrompt), 64),
+				Summary:     shortStr(scrubbedPrompt, 64),
 			})
 		}
 	}
@@ -688,6 +930,44 @@ func extractProxyUsage(_ string, raw string, isStream bool) (int64, int64) {
 	return inTok, outTok
 }
 
+func extractStreamDeltaReasoning(ev map[string]any) string {
+	if choices, ok := ev["choices"].([]any); ok && len(choices) > 0 {
+		if c0, ok := choices[0].(map[string]any); ok {
+			if delta, ok := c0["delta"].(map[string]any); ok {
+				if txt, ok := delta["reasoning_content"].(string); ok {
+					return txt
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractAssistantReasoningText(raw string) string {
+	var sb strings.Builder
+	forEachSSEJSON(raw, func(ev map[string]any) {
+		sb.WriteString(extractStreamDeltaReasoning(ev))
+	})
+	return sb.String()
+}
+
+func extractNonStreamReasoning(rawBody []byte) string {
+	var obj map[string]any
+	if json.Unmarshal(rawBody, &obj) != nil {
+		return ""
+	}
+	if choices, ok := obj["choices"].([]any); ok && len(choices) > 0 {
+		if c0, ok := choices[0].(map[string]any); ok {
+			if msg, ok := c0["message"].(map[string]any); ok {
+				if rc, ok := msg["reasoning_content"].(string); ok {
+					return rc
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func extractStreamDeltaText(ev map[string]any) string {
 	if choices, ok := ev["choices"].([]any); ok && len(choices) > 0 {
 		if txt := extractChoiceDeltaContent(choices[0]); txt != "" {
@@ -755,8 +1035,20 @@ func (a *App) applyProxyGroundingGate(
 	requireSPV bool,
 	traceMode string,
 ) ([]byte, string, string, bool) {
+	return a.applyProxyGroundingGateWithRefs(ctx, provider, rawBody, groundingMode, requireSPV, traceMode, nil)
+}
+
+func (a *App) applyProxyGroundingGateWithRefs(
+	ctx context.Context,
+	provider string,
+	rawBody []byte,
+	groundingMode string,
+	requireSPV bool,
+	traceMode string,
+	refs []reasoning.FragmentRef,
+) ([]byte, string, string, bool) {
 	assistantText := extractAssistantText(provider, string(rawBody), false)
-	claims := extractProxyClaims(assistantText)
+	claims := extractProxyClaimsWithRefs(assistantText, refs)
 	mode := "remove"
 	if groundingMode == "flag" {
 		mode = "flag"
@@ -798,6 +1090,10 @@ func (a *App) applyProxyGroundingGate(
 }
 
 func extractProxyClaims(text string) []reasoning.Claim {
+	return extractProxyClaimsWithRefs(text, nil)
+}
+
+func extractProxyClaimsWithRefs(text string, refs []reasoning.FragmentRef) []reasoning.Claim {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
 		return nil
@@ -818,6 +1114,7 @@ func extractProxyClaims(text string) []reasoning.Claim {
 			continue
 		}
 		matches := proxyCiteRe.FindAllStringSubmatch(line, -1)
+		numMatches := proxyNumCiteRe.FindAllStringSubmatch(line, -1)
 		var cites []reasoning.FragmentRef
 		seen := make(map[reasoning.FragmentRef]bool)
 		for _, m := range matches {
@@ -834,7 +1131,21 @@ func extractProxyClaims(text string) []reasoning.Claim {
 				cites = append(cites, ref)
 			}
 		}
-		clean := strings.TrimSpace(proxyCiteRe.ReplaceAllString(line, ""))
+		for _, nm := range numMatches {
+			if len(nm) != 2 {
+				continue
+			}
+			idx, err := strconv.Atoi(nm[1])
+			if err != nil || idx <= 0 || idx > len(refs) {
+				continue
+			}
+			ref := refs[idx-1]
+			if !seen[ref] {
+				seen[ref] = true
+				cites = append(cites, ref)
+			}
+		}
+		clean := strings.TrimSpace(proxyNumCiteRe.ReplaceAllString(proxyCiteRe.ReplaceAllString(line, ""), ""))
 		if clean == "" {
 			continue
 		}

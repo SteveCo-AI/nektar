@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -88,11 +89,11 @@ func (a *App) registerSkillRoutes(mux *http.ServeMux) {
 	// Primary Nektar Box routes
 	mux.HandleFunc("GET /v1/boxes/catalog", a.handleSkillsCatalog)
 	mux.HandleFunc("POST /v1/boxes/unseal", a.handleSkillsUnseal)
-	mux.HandleFunc("POST /v1/boxes/invoke", a.handleSkillsInvoke)
+	mux.Handle("POST /v1/boxes/invoke", a.withBRC104Optional(http.HandlerFunc(a.handleSkillsInvoke)))
 	// Backwards-compatible legacy aliases
 	mux.HandleFunc("GET /v1/skills/catalog", a.handleSkillsCatalog)
 	mux.HandleFunc("POST /v1/skills/unseal", a.handleSkillsUnseal)
-	mux.HandleFunc("POST /v1/skills/invoke", a.handleSkillsInvoke)
+	mux.Handle("POST /v1/skills/invoke", a.withBRC104Optional(http.HandlerFunc(a.handleSkillsInvoke)))
 }
 
 func (a *App) resolvedSkillBaseURL(r *http.Request) string {
@@ -238,12 +239,23 @@ func extractInvokeInputBytes(raw json.RawMessage) []byte {
 
 func peekBRC105PaymentTxID(r *http.Request) string {
 	hdr := strings.TrimSpace(r.Header.Get("X-BSV-Payment"))
-	if hdr == "" || len(hdr) > 64<<10 {
+	if hdr == "" || len(hdr) > 256<<10 {
 		return ""
 	}
-	var pay BRC105PaymentHeader
+	var pay struct {
+		TxID        string `json:"txid"`
+		BEEFHex     string `json:"beefHex"`
+		Transaction string `json:"transaction"`
+	}
 	if json.Unmarshal([]byte(hdr), &pay) != nil {
 		return ""
+	}
+	if pay.Transaction != "" {
+		if rawBeef, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pay.Transaction)); err == nil {
+			if _, _, txHash, pErr := guard.ParseBEEF(rawBeef, guard.DefaultBound); pErr == nil && txHash != nil {
+				return strings.ToLower(txHash.String())
+			}
+		}
 	}
 	if pay.BEEFHex != "" {
 		if rawBeef, err := hex.DecodeString(strings.TrimSpace(pay.BEEFHex)); err == nil {
@@ -341,14 +353,14 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	entry, wasmBytes, err := a.mem.LoadPublishedSkillForHostedInvoke(r.Context(), boxName, req.Version, req.CommitHash)
+	entry, err := a.mem.ResolvePublishedSkillForHostedInvoke(boxName, req.Version, req.CommitHash)
 	if err != nil {
 		a.writeHostedSkillLoadError(w, err)
 		return
 	}
-	defer clear(wasmBytes)
 
-	// Step 1: Pre-pay input validation (RE2 + byte cap) BEFORE issuing HTTP 402!
+	// Step 1: Pre-pay input validation (streaming JSON depth/cardinality + RE2 + byte cap) BEFORE issuing HTTP 402
+	// with ZERO `.wasm.enc` SQLite blob reads and ZERO AES-GCM decrypts!
 	inputBytes := extractInvokeInputBytes(req.Input)
 	if err := sandbox.ValidateSkillInput(entry.Manifest, inputBytes); err != nil {
 		status := http.StatusBadRequest
@@ -380,17 +392,25 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Step 3: Real-money HTTP 402 BRC-105 + synchronous ARC broadcast + BRC-29 internalization.
+	// Step 3: Real-money HTTP 402 BRC-105 + synchronous ARC broadcast + BRC-29 internalization (including atomic multi-payee RoyaltySplits).
 	challenge := map[string]any{
 		"skill":         entry.Name,
 		"version":       entry.Version,
 		"commitHash":    entry.CommitHash,
 		"executionMode": entry.Manifest.EffectiveExecutionMode(),
 	}
-	txid, paidSats, _, ok := a.verifyBRC105Payment(w, r, "skill:"+entry.Name, entry.Manifest.CallPriceSats, challenge)
+	txid, paidSats, payerPubHex, ok := a.verifyBRC105PaymentWithSplits(w, r, "skill:"+entry.Name, entry.Manifest.CallPriceSats, entry.Manifest.RoyaltySplits, challenge)
 	if !ok {
 		return
 	}
+
+	// Step 3b: Decrypt `.wasm.enc` ONLY after payment is verified!
+	wasmBytes, err := a.mem.DecryptPublishedSkillWasm(r.Context(), entry)
+	if err != nil {
+		a.writeHostedSkillLoadError(w, err)
+		return
+	}
+	defer clear(wasmBytes)
 	if a.mem.DB() != nil && paidSats > 0 {
 		if eErr := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
 			Kind:      "skill_sell",
@@ -405,22 +425,24 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 
 	// Step 4: Execute inside pure-Go wazero sandbox, scrub/validate output, and sign nektarx1.* Receipt v2.
 	a.executeAndRespondHostedSkill(w, r, hostedExecParams{
-		entry:      entry,
-		wasmBytes:  wasmBytes,
-		inputBytes: inputBytes,
-		inputHash:  inputHash,
-		txid:       txid,
-		paidSats:   paidSats,
+		entry:       entry,
+		wasmBytes:   wasmBytes,
+		inputBytes:  inputBytes,
+		inputHash:   inputHash,
+		txid:        txid,
+		paidSats:    paidSats,
+		buyerPubHex: payerPubHex,
 	})
 }
 
 type hostedExecParams struct {
-	entry      *memory.PublishedSkillEntry
-	wasmBytes  []byte
-	inputBytes []byte
-	inputHash  string
-	txid       string
-	paidSats   uint64
+	entry       *memory.PublishedSkillEntry
+	wasmBytes   []byte
+	inputBytes  []byte
+	inputHash   string
+	txid        string
+	paidSats    uint64
+	buyerPubHex string
 }
 
 func (a *App) writeHostedSkillLoadError(w http.ResponseWriter, err error) {
@@ -460,6 +482,8 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 		WasmBytes:    wasmBytes,
 		Input:        inputBytes,
 		Principal:    policy.Principal{Type: "Agent", ID: "hosted-skill:" + entry.Name, Level: 0},
+		Network:      a.mem.Chain().Network(),
+		BuyerPubHex:  p.buyerPubHex,
 		ExecutorPub:  signPub,
 		SellerPubHex: entry.Manifest.SellerPubHex,
 		PaymentTxID:  txid,
@@ -470,9 +494,17 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 		},
 	})
 	if err != nil {
+		sr := policy.Scrub(err.Error())
+		reason := sr.SanitizedText
+		if len(sr.BlockedRules) > 0 || reason == "" {
+			reason = "skill execution failed"
+		}
+		if len(reason) > 512 {
+			reason = reason[:512] + "..."
+		}
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
 			"error":  "skill_execution_failed",
-			"reason": err.Error(),
+			"reason": reason,
 		})
 		return
 	}

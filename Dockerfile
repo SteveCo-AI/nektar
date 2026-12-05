@@ -11,6 +11,9 @@ RUN npm run build
 # Stage 2: Native Go 1.27 cross-compile for TARGETARCH (zero QEMU emulation slowdown)
 FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS go-build
 ARG TARGETARCH
+ARG VERSION=0.1.0
+ARG COMMIT=dev
+ARG BUILD_DATE=unknown
 WORKDIR /src
 COPY go.mod go.sum embed_adapters.go ./
 RUN go mod download
@@ -20,7 +23,10 @@ COPY module/ ./module/
 COPY integrations/openclaw ./integrations/openclaw
 COPY skills/nektar-memory ./skills/nektar-memory
 COPY --from=ui-build /ui/dist/ ./internal/server/ui_dist/
-RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/nektar ./cmd/nektar
+RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" \
+    go build -trimpath -buildvcs=false \
+      -ldflags="-s -w -buildid= -X github.com/kryptokrates/nektar/internal/buildinfo.Version=${VERSION} -X github.com/kryptokrates/nektar/internal/buildinfo.Commit=${COMMIT} -X github.com/kryptokrates/nektar/internal/buildinfo.Date=${BUILD_DATE}" \
+      -o /out/nektar ./cmd/nektar
 
 # Stage 3: Minimal Alpine runtime (~15 MB total, zero external sidecars; adapters are embedded in /usr/local/bin/nektar)
 FROM alpine:3.21

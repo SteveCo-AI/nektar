@@ -77,6 +77,7 @@ type AuditVerifyOptions struct {
 	Tracker              chaintracker.ChainTracker
 	MinDepth             int
 	OfflineStructural    bool
+	ExpectedNetwork      string // optional active BSV network ("main" | "testnet") enforced fail-closed
 	TrustedPolicyDAGRoot string // optional pinned PolicyDAG root required by the external verifier
 	ExpectedGenesisPub   string // optional pinned genesis issuer pubkey hex (verified via RotationChain -> Receipt.IssuerPub)
 }
@@ -423,6 +424,13 @@ func VerifyAuditBundle(ctx context.Context, bundle *AuditBundle, opts AuditVerif
 	}
 	if err := reasoning.VerifyReceiptSignature(bundle.Receipt); err != nil {
 		return fail(err.Error())
+	}
+	if opts.ExpectedNetwork != "" && bundle.Receipt.Network != "" {
+		wantNet := core.NormalizeNetwork(opts.ExpectedNetwork)
+		gotNet := core.NormalizeNetwork(bundle.Receipt.Network)
+		if wantNet != "" && wantNet != "memory" && gotNet != "" && gotNet != "memory" && wantNet != gotNet {
+			return fail(fmt.Sprintf("%s: receipt network %q mismatches %q", core.ErrCrossNetworkArtifact.Error(), gotNet, wantNet))
+		}
 	}
 	if okRot, reason := verifyAuditRotationAndRevocation(bundle, opts, out); !okRot {
 		return fail(reason)

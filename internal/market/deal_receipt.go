@@ -1,6 +1,7 @@
 package market
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -16,18 +17,22 @@ import (
 )
 
 const (
+	// DealReceiptVersion is the canonical schema version for network-bound triple-entry receipts.
+	DealReceiptVersion = 2
+
 	// DealReceiptTokenPrefix is the portable offline-verifiable prefix for bilaterally signed
 	// triple-entry commercial deal receipts (distinct from nektarr1.* epistemic answer receipts).
-	DealReceiptTokenPrefix = "nektardr1."
+	DealReceiptTokenPrefix = "nektardr2."
 
 	// DealReceiptAdvisoryNote preserves Nektar's Honesty Rule on commercial evidence.
-	DealReceiptAdvisoryNote = "Bilaterally signed third-entry commercial receipt binding offer, payment, BRC-369 key commitment, and delivery; proves agreed exchange terms, not factual truth of purchased text."
+	DealReceiptAdvisoryNote = "Bilaterally signed third-entry commercial receipt binding network, offer, SPV payment, BRC-369 key commitment, and delivery; proves agreed exchange terms, not factual truth of purchased text."
 )
 
 // DealReceipt is the shared, bilaterally countersigned third-entry commercial evidence
 // linking buyer and seller books without requiring a shared ledger operator (triple-entry-bsv-sql).
 type DealReceipt struct {
 	Version            int                     `json:"v"`
+	Net                string                  `json:"net"`
 	DealID             string                  `json:"dealId"`
 	OfferID            string                  `json:"offerId"`
 	BuyerPub           string                  `json:"buyerPub"`
@@ -41,22 +46,27 @@ type DealReceipt struct {
 	CedarDecision      *policy.DecisionReceipt `json:"cedarDecision,omitempty"`
 	PaymentTxID        string                  `json:"paymentTxid"`
 	PaymentOutputIndex uint32                  `json:"paymentOutputIndex,omitempty"`
+	PaymentBEEF        []byte                  `json:"paymentBeef,omitempty"` // SPV AtomicBEEF attachment proving on-chain settlement
+	PayeePub           string                  `json:"payeePub,omitempty"`    // 33-byte derived BRC-29 output pubkey matching Outputs[vout] PKH
+	PayeeSig           string                  `json:"payeeSig,omitempty"`    // low-S DER proof-of-control over DealReceiptDigest
 	KeyCommitment      string                  `json:"keyCommitment"`
 	FragmentLeaf       string                  `json:"fragmentLeaf,omitempty"`
-	NMU                *nmu.Spec               `json:"nmu,omitempty"` // non-repudiable NMU-1 commodity terms bound into FieldsRoot
-	FieldsRoot         string                  `json:"fieldsRoot"`    // MPE root over canonical receipt fields for selective audit disclosure
+	NMU                *nmu.Spec               `json:"nmu,omitempty"`
+	FieldsRoot         string                  `json:"fieldsRoot"`
 	SettledAt          int64                   `json:"settledAt"`
-	SellerSig          string                  `json:"sellerSig,omitempty"` // low-S DER signature by SellerPub over DealReceiptDigest
-	BuyerSig           string                  `json:"buyerSig,omitempty"`  // low-S DER countersignature by BuyerPub over DealReceiptDigest
+	SellerSig          string                  `json:"sellerSig,omitempty"`
+	BuyerSig           string                  `json:"buyerSig,omitempty"`
 	AdvisoryNote       string                  `json:"advisoryNote,omitempty"`
 }
 
 // DealReceiptVerification reports offline cryptographic validation of a triple-entry DealReceipt.
 type DealReceiptVerification struct {
 	OK              bool   `json:"ok"`
-	Bilateral       bool   `json:"bilateral"` // true iff BOTH SellerSig and BuyerSig verified
+	Net             string `json:"net,omitempty"`
+	Bilateral       bool   `json:"bilateral"`
 	SellerVerified  bool   `json:"sellerVerified"`
 	BuyerVerified   bool   `json:"buyerVerified"`
+	PayeeVerified   bool   `json:"payeeVerified,omitempty"`
 	FieldsRootValid bool   `json:"fieldsRootValid"`
 	CedarVerified   bool   `json:"cedarVerified,omitempty"`
 	DealID          string `json:"dealId,omitempty"`
@@ -67,12 +77,21 @@ type DealReceiptVerification struct {
 	AdvisoryNote    string `json:"advisoryNote,omitempty"`
 }
 
+func (r *DealReceipt) normalizeDefaults() {
+	if r.Version == 0 {
+		r.Version = DealReceiptVersion
+	}
+	r.Net = core.NormalizeNetworkDefault(r.Net)
+}
+
 // CanonicalFields returns the deterministic named-field map committed into FieldsRoot (MPE).
 func (r DealReceipt) CanonicalFields() map[string][]byte {
+	r.normalizeDefaults()
 	doms := append([]string(nil), r.Domains...)
 	sort.Strings(doms)
 	m := map[string][]byte{
 		"v":                  []byte(strconv.Itoa(r.Version)),
+		"net":                []byte(r.Net),
 		"dealId":             []byte(r.DealID),
 		"offerId":            []byte(r.OfferID),
 		"buyerPub":           []byte(r.BuyerPub),
@@ -137,17 +156,13 @@ func addNMUFieldsToMap(m map[string][]byte, spec *nmu.Spec) {
 
 // ComputeFieldsMPE builds the Merkle Proof Entity over r's canonical commercial fields.
 func (r DealReceipt) ComputeFieldsMPE() (*core.MPE, error) {
-	if r.Version == 0 {
-		r.Version = 1
-	}
+	r.normalizeDefaults()
 	return core.BuildMPE(r.CanonicalFields())
 }
 
-// DealReceiptDigest computes the domain-separated, length-framed digest signed by both Seller and Buyer.
+// DealReceiptDigest computes the domain-separated, network-bound digest signed by both Seller and Buyer.
 func DealReceiptDigest(r DealReceipt) ([]byte, error) {
-	if r.Version == 0 {
-		r.Version = 1
-	}
+	r.normalizeDefaults()
 	if r.FieldsRoot == "" {
 		mpe, err := r.ComputeFieldsMPE()
 		if err != nil {
@@ -160,8 +175,9 @@ func DealReceiptDigest(r DealReceipt) ([]byte, error) {
 		return nil, errors.New("deal-receipt: invalid 32-byte fieldsRoot hex")
 	}
 	return core.DSHA256(core.Concat(
-		[]byte("nektar:deal-receipt:v1"),
+		core.TagDealReceiptV2,
 		core.U64LE(uint64(r.Version)),
+		core.Field([]byte(r.Net)),
 		core.Field([]byte(r.DealID)),
 		core.Field([]byte(r.OfferID)),
 		core.Field([]byte(r.BuyerPub)),
@@ -176,14 +192,12 @@ func DealReceiptDigest(r DealReceipt) ([]byte, error) {
 	)), nil
 }
 
-// FinalizeFieldsRoot computes and binds r.FieldsRoot and default Version/AdvisoryNote.
+// FinalizeFieldsRoot computes and binds r.FieldsRoot and default Version/Net/AdvisoryNote.
 func (r *DealReceipt) FinalizeFieldsRoot() error {
 	if r == nil {
 		return errors.New("deal-receipt: nil receipt")
 	}
-	if r.Version == 0 {
-		r.Version = 1
-	}
+	r.normalizeDefaults()
 	if r.AdvisoryNote == "" {
 		r.AdvisoryNote = DealReceiptAdvisoryNote
 	}
@@ -195,7 +209,7 @@ func (r *DealReceipt) FinalizeFieldsRoot() error {
 	return nil
 }
 
-// SignSeller signs r using the seller's BRC-43 digest signer (preserving zero raw key exposure).
+// SignDealReceiptSeller signs r using the seller's BRC-43 digest signer (preserving zero raw key exposure).
 func SignDealReceiptSeller(ctx context.Context, sellerPub string, signDigest func(context.Context, []byte) ([]byte, error), r *DealReceipt) error {
 	if r == nil || sellerPub == "" || signDigest == nil {
 		return errors.New("deal-receipt: missing receipt, sellerPub, or signer")
@@ -220,8 +234,6 @@ func SignDealReceiptSeller(ctx context.Context, sellerPub string, signDigest fun
 }
 
 // SignDealReceiptBuyer countersigns r using the buyer's digest signer.
-// When r already carries SellerSig, BuyerPub MUST match the seller-signed BuyerPub so countersigning
-// never mutates BuyerPub/FieldsRoot and invalidates SellerSig.
 func SignDealReceiptBuyer(ctx context.Context, buyerPub string, signDigest func(context.Context, []byte) ([]byte, error), r *DealReceipt) error {
 	if r == nil || buyerPub == "" || signDigest == nil {
 		return errors.New("deal-receipt: missing receipt, buyerPub, or signer")
@@ -236,9 +248,7 @@ func SignDealReceiptBuyer(ctx context.Context, buyerPub string, signDigest func(
 		r.BuyerPub = buyerPub
 		r.FieldsRoot = ""
 	}
-	if r.Version == 0 {
-		r.Version = 1
-	}
+	r.normalizeDefaults()
 	if r.AdvisoryNote == "" {
 		r.AdvisoryNote = DealReceiptAdvisoryNote
 	}
@@ -259,8 +269,7 @@ func SignDealReceiptBuyer(ctx context.Context, buyerPub string, signDigest func(
 	return nil
 }
 
-// SelectiveDisclose produces an offline-verifiable MPE proof exposing ONLY the requested fields
-// (e.g. "priceSats", "paymentTxid", "buyerPolicyHash", "settledAt") to an external auditor.
+// SelectiveDisclose produces an offline-verifiable MPE proof exposing ONLY the requested fields.
 func (r DealReceipt) SelectiveDisclose(fields []string) (*core.SelectiveDisclosureProof, error) {
 	mpe, err := r.ComputeFieldsMPE()
 	if err != nil {
@@ -269,7 +278,7 @@ func (r DealReceipt) SelectiveDisclose(fields []string) (*core.SelectiveDisclosu
 	return mpe.ProveFields(fields)
 }
 
-// EncodeDealReceiptToken serializes r into a portable `nektardr1.<base64url>` canonical CBOR token.
+// EncodeDealReceiptToken serializes r into a portable `nektardr2.<base64url>` canonical CBOR token.
 func EncodeDealReceiptToken(r DealReceipt) (string, error) {
 	if err := r.FinalizeFieldsRoot(); err != nil {
 		return "", err
@@ -281,14 +290,14 @@ func EncodeDealReceiptToken(r DealReceipt) (string, error) {
 	return DealReceiptTokenPrefix + base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
-// DecodeDealReceiptToken parses a bounded `nektardr1.<base64url>` canonical CBOR token back into a DealReceipt.
+// DecodeDealReceiptToken parses a bounded `nektardr2.<base64url>` canonical CBOR token back into a DealReceipt.
 func DecodeDealReceiptToken(token string) (*DealReceipt, error) {
 	tok := strings.TrimSpace(token)
 	if len(tok) > MaxDealReceiptTokenBytes {
 		return nil, fmt.Errorf("deal-receipt: token exceeds max %d bytes", MaxDealReceiptTokenBytes)
 	}
 	if !strings.HasPrefix(tok, DealReceiptTokenPrefix) {
-		return nil, errors.New("deal-receipt: token must start with nektardr1 prefix")
+		return nil, errors.New("deal-receipt: token must start with nektardr2. prefix")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(tok, DealReceiptTokenPrefix))
 	if err != nil {
@@ -298,17 +307,31 @@ func DecodeDealReceiptToken(token string) (*DealReceipt, error) {
 }
 
 // VerifyDealReceipt verifies r's MPE FieldsRoot, optional signed CedarDecision, and Seller/Buyer low-S DER signatures.
-// If requireBilateral is true, both SellerSig and BuyerSig must be present and valid.
 func VerifyDealReceipt(r DealReceipt, requireBilateral bool) DealReceiptVerification {
+	return VerifyDealReceiptForNetwork(r, "", requireBilateral)
+}
+
+// VerifyDealReceiptForNetwork verifies r and additionally enforces that r.Net matches expectedNet when non-empty.
+func VerifyDealReceiptForNetwork(r DealReceipt, expectedNet string, requireBilateral bool) DealReceiptVerification {
+	r.normalizeDefaults()
 	res := DealReceiptVerification{
+		Net:          r.Net,
 		DealID:       r.DealID,
 		OfferID:      r.OfferID,
 		PriceSats:    r.PriceSats,
 		PaymentTxID:  r.PaymentTxID,
 		AdvisoryNote: DealReceiptAdvisoryNote,
 	}
+	if expectedNet != "" && !dealReceiptNetsMatch(expectedNet, r.Net) {
+		res.Error = fmt.Sprintf("%s: receipt net %q != expected %q", core.ErrCrossNetworkArtifact.Error(), r.Net, expectedNet)
+		return res
+	}
 	if r.DealID == "" || r.OfferID == "" || r.PaymentTxID == "" || r.KeyCommitment == "" {
 		res.Error = "missing required commercial fields (dealId, offerId, paymentTxid, keyCommitment)"
+		return res
+	}
+	if strings.EqualFold(strings.TrimSpace(r.BuyerPub), strings.TrimSpace(r.SellerPub)) && r.BuyerPub != "" {
+		res.Error = "self-dealing receipt rejected (buyerPub == sellerPub)"
 		return res
 	}
 	mpe, err := r.ComputeFieldsMPE()
@@ -350,6 +373,13 @@ func VerifyDealReceipt(r DealReceipt, requireBilateral bool) DealReceiptVerifica
 		}
 		res.BuyerVerified = true
 	}
+	if r.PayeePub != "" || r.PayeeSig != "" {
+		if errMsg := verifyReceiptPartySig("payee", r.PayeePub, r.PayeeSig, digest); errMsg != "" {
+			res.Error = errMsg
+			return res
+		}
+		res.PayeeVerified = true
+	}
 
 	res.Bilateral = res.SellerVerified && res.BuyerVerified
 	if requireBilateral && !res.Bilateral {
@@ -362,6 +392,35 @@ func VerifyDealReceipt(r DealReceipt, requireBilateral bool) DealReceiptVerifica
 	}
 	res.OK = true
 	return res
+}
+
+func dealReceiptNetsMatch(expected, actual string) bool {
+	ne := core.NormalizeNetwork(expected)
+	na := core.NormalizeNetwork(actual)
+	if ne == "" || na == "" {
+		return false
+	}
+	if ne == "main" || na == "main" {
+		return ne == "main" && na == "main"
+	}
+	if ne == "testnet" || na == "testnet" {
+		return ne == "testnet" && na == "testnet"
+	}
+	return (ne == "memory" || ne == "regtest") && (na == "memory" || na == "regtest")
+}
+
+func verifyP2PKHOutputMatchesPayee(lockingScript []byte, payeePubHex string) bool {
+	_, pubBytes, err := core.ParseStrictCompressedPubKey(payeePubHex)
+	if err != nil {
+		return false
+	}
+	pkh := core.Hash160(pubBytes)
+	if len(lockingScript) == 25 &&
+		lockingScript[0] == 0x76 && lockingScript[1] == 0xa9 && lockingScript[2] == 0x14 &&
+		lockingScript[23] == 0x88 && lockingScript[24] == 0xac {
+		return bytes.Equal(lockingScript[3:23], pkh)
+	}
+	return bytes.Contains(lockingScript, pkh)
 }
 
 func verifyReceiptPartySig(role, pubHex, sigHex string, digest []byte) string {

@@ -104,6 +104,8 @@ type WitnessedTracker struct {
 
 	laneHits   atomic.Uint64
 	anchorHits atomic.Uint64
+	// offlineUntilUnixNano prevents repeated 15s network timeouts on every fragment in airplane mode.
+	offlineUntilUnixNano atomic.Int64
 
 	tipSF singleflight.Group
 	hdrSF singleflight.Group
@@ -313,14 +315,28 @@ func (t *WitnessedTracker) fetchAndLinkHeaderShared(ctx context.Context, height 
 	if err := ctx.Err(); err != nil {
 		return cachedHeader{}, err
 	}
+	if until := t.offlineUntilUnixNano.Load(); until > 0 && time.Now().UnixNano() < until {
+		return cachedHeader{}, ErrHeaderQuorumUnavailable
+	}
 	key := strconv.FormatUint(uint64(height), 10)
 	ch := t.hdrSF.DoChan(key, func() (any, error) {
 		if hit, ok := t.getCachedHeader(height); ok {
 			return hit, nil
 		}
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		timeout := 15 * time.Second
+		if dl, hasDL := ctx.Deadline(); hasDL {
+			if rem := time.Until(dl); rem > 0 && rem < timeout {
+				timeout = rem
+			}
+		}
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
 		entry, _, err := t.fetchAndLinkHeader(sfCtx, height, true)
+		if err != nil && errors.Is(err, ErrHeaderQuorumUnavailable) {
+			t.offlineUntilUnixNano.Store(time.Now().Add(15 * time.Second).UnixNano())
+		} else if err == nil {
+			t.offlineUntilUnixNano.Store(0)
+		}
 		return entry, err
 	})
 	select {
@@ -457,10 +473,31 @@ func (t *WitnessedTracker) CurrentHeight(ctx context.Context) (uint32, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if until := t.offlineUntilUnixNano.Load(); until > 0 && time.Now().UnixNano() < until {
+		t.mu.RLock()
+		tip := t.cachedTip
+		t.mu.RUnlock()
+		if tip > 0 {
+			return tip, nil
+		}
+		return 0, ErrHeaderQuorumUnavailable
+	}
 	ch := t.tipSF.DoChan("tip", func() (any, error) {
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		timeout := 15 * time.Second
+		if dl, hasDL := ctx.Deadline(); hasDL {
+			if rem := time.Until(dl); rem > 0 && rem < timeout {
+				timeout = rem
+			}
+		}
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
-		return t.fetchCurrentHeightUncached(sfCtx)
+		h, err := t.fetchCurrentHeightUncached(sfCtx)
+		if err != nil && errors.Is(err, ErrHeaderQuorumUnavailable) {
+			t.offlineUntilUnixNano.Store(time.Now().Add(15 * time.Second).UnixNano())
+		} else if err == nil {
+			t.offlineUntilUnixNano.Store(0)
+		}
+		return h, err
 	})
 	select {
 	case <-ctx.Done():
@@ -642,4 +679,55 @@ func (t *WitnessedTracker) MedianTimePastAt(ctx context.Context, height uint32) 
 	}
 	slices.Sort(times)
 	return times[len(times)/2], nil
+}
+
+// StartBackground runs an active periodic tip & near-tip header poll so block reorganizations
+// (including equal-height tip replacements) are detected proactively within `interval` on idle nodes/Hubs.
+func (t *WitnessedTracker) StartBackground(ctx context.Context, interval time.Duration) {
+	if t == nil || t.isNativeOnly() {
+		return
+	}
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				pCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				_, _ = t.CurrentHeight(pCtx)
+				cancel()
+			}
+		}
+	}()
+}
+
+// LatestHeaderAge returns the wallclock age of the highest cached PoW header's block timestamp,
+// plus that tip height (or ok=false if no header has been verified yet).
+func (t *WitnessedTracker) LatestHeaderAge() (age time.Duration, height uint32, ok bool) {
+	if t == nil {
+		return 0, 0, false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var bestH uint32
+	var bestTime uint32
+	for h, e := range t.cache {
+		if h >= bestH && e.hdr.Time > 0 {
+			bestH = h
+			bestTime = e.hdr.Time
+		}
+	}
+	if bestTime == 0 {
+		return 0, 0, false
+	}
+	d := time.Since(time.Unix(int64(bestTime), 0))
+	if d < 0 {
+		d = 0
+	}
+	return d, bestH, true
 }

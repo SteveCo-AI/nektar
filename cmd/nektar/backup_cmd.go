@@ -14,6 +14,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/backup"
 	"github.com/kryptokrates/nektar/internal/chain"
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 func cmdBackup(args []string) error {
@@ -24,7 +25,7 @@ func cmdBackup(args []string) error {
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	subArgs := args[1:]
 	switch sub {
-	case "now":
+	case "now", "create":
 		return cmdBackupNow(subArgs)
 	case "verify":
 		return cmdBackupVerify(subArgs)
@@ -42,9 +43,10 @@ func printBackupUsage() {
 	fmt.Println(`nektar backup — BRC-42 envelope-encrypted, WAL-safe state backups
 
 Usage:
-  nektar backup now     [--out <dir>] [--keep 14] [--network testnet|main] [--data-dir <dir>]
+  nektar backup create  [--out <dir|file.nktbak>] [--include-identity] [--passphrase-env VAR] [--keep 14] [--network testnet|main] [--data-dir <dir>]
+  nektar backup now     [--out <dir|file.nktbak>] [--include-identity] [--passphrase-env VAR] [--keep 14] [--network testnet|main] [--data-dir <dir>]
   nektar backup verify  --file <archive.nktbak> [--network testnet|main] [--data-dir <dir>]
-  nektar backup restore --file <archive.nktbak> --data-dir <target-dir> [--network testnet|main]
+  nektar backup restore --file <archive.nktbak> --data-dir <target-dir> [--passphrase-env VAR] [--network testnet|main]
   nektar backup status  [--network testnet|main] [--data-dir <dir>]
 
 Environment variables (automated background backups in nektar serve):
@@ -56,10 +58,13 @@ Environment variables (automated background backups in nektar serve):
 }
 
 func cmdBackupNow(args []string) error {
-	fs := flag.NewFlagSet("backup now", flag.ContinueOnError)
-	outDir := fs.String("out", os.Getenv("NEKTAR_BACKUP_DIR"), "Local output directory (overrides NEKTAR_BACKUP_DIR / BSTORE)")
+	fs := flag.NewFlagSet("backup create", flag.ContinueOnError)
+	outDir := fs.String("out", os.Getenv("NEKTAR_BACKUP_DIR"), "Output directory or .nktbak file path (overrides NEKTAR_BACKUP_DIR / BSTORE)")
+	fileFlag := fs.String("file", "", "Explicit .nktbak file path to create")
+	includeID := fs.Bool("include-identity", false, "Seal wallet/identity.json inside an Argon2id passphrase slot for bare-metal restore")
+	passEnvFlag := fs.String("passphrase-env", "NEKTAR_BACKUP_PASSPHRASE", "Environment variable holding passphrase when --include-identity is set")
 	keep := fs.Int("keep", backup.ParseKeepEnv(os.Getenv("NEKTAR_BACKUP_KEEP")), "Number of archives to retain")
-	netFlag := fs.String("network", "", "Network override")
+	getNet := registerNetworkFlags(fs, "")
 	dataDirFlag := fs.String("data-dir", "", "Data directory override")
 	confirmFlag := fs.String("confirm", "", "Mainnet confirmation (I_UNDERSTAND)")
 	if err := fs.Parse(args); err != nil {
@@ -68,13 +73,55 @@ func cmdBackupNow(args []string) error {
 	if strings.TrimSpace(*confirmFlag) != "" {
 		_ = os.Setenv("NEKTAR_MAINNET_CONFIRM", strings.TrimSpace(*confirmFlag))
 	}
+	passphrase := ""
+	if *includeID {
+		passphrase = strings.TrimSpace(os.Getenv(strings.TrimSpace(*passEnvFlag)))
+		if passphrase == "" {
+			return fmt.Errorf("backup create --include-identity requires non-empty passphrase in $%s", strings.TrimSpace(*passEnvFlag))
+		}
+	}
 
 	ctx := context.Background()
-	rt, err := openRuntime(ctx, *netFlag, *dataDirFlag, "")
+	netOverride := getNet()
+	rt, err := openRuntime(ctx, netOverride, *dataDirFlag, "")
 	if err != nil {
 		return err
 	}
 	defer rt.closeFn()
+
+	explicitFile := strings.TrimSpace(*fileFlag)
+	if explicitFile == "" && strings.HasSuffix(strings.ToLower(strings.TrimSpace(*outDir)), ".nktbak") {
+		explicitFile = strings.TrimSpace(*outDir)
+	}
+	if explicitFile != "" || *includeID {
+		dstFile := explicitFile
+		if dstFile == "" {
+			baseOut := strings.TrimSpace(*outDir)
+			if baseOut == "" {
+				baseOut = filepath.Join(rt.dataDir, "backups")
+			}
+			if err := os.MkdirAll(baseOut, 0o700); err != nil {
+				return err
+			}
+			dstFile = filepath.Join(baseOut, fmt.Sprintf("nektar-%s-%d.nktbak", rt.mem.Chain().Network(), os.Getpid()))
+		} else if err := os.MkdirAll(filepath.Dir(dstFile), 0o700); err != nil {
+			return err
+		}
+		manifest, sizeBytes, shaHex, cErr := backup.CreateEncryptedArchiveToFileWithPassphrase(ctx, rt.mem.DB(), rt.mem.Chain(), rt.dataDir, dstFile, passphrase)
+		if cErr != nil {
+			return cErr
+		}
+		enc, _ := json.MarshalIndent(map[string]any{
+			"ok":              true,
+			"file":            dstFile,
+			"sizeBytes":       sizeBytes,
+			"sha256":          shaHex,
+			"includeIdentity": *includeID,
+			"manifest":        manifest,
+		}, "", "  ")
+		fmt.Println(string(enc))
+		return nil
+	}
 
 	var sink backup.Sink
 	if strings.TrimSpace(*outDir) != "" {
@@ -154,7 +201,7 @@ func cmdBackupVerify(args []string) error {
 	}
 	defer port.Close()
 
-	manifest, err := backup.VerifyArchiveFile(ctx, port.WalletInterface(), targetFile)
+	manifest, err := backup.VerifyArchiveFileForNetwork(ctx, port.WalletInterface(), targetFile, netName)
 	if err != nil {
 		return err
 	}
@@ -170,7 +217,9 @@ func cmdBackupVerify(args []string) error {
 func cmdBackupRestore(args []string) error {
 	fs := flag.NewFlagSet("backup restore", flag.ContinueOnError)
 	fileFlag := fs.String("file", "", "Path to .nktbak encrypted archive")
-	netFlag := fs.String("network", "", "Network override")
+	inFlag := fs.String("in", "", "Alias for --file")
+	passEnvFlag := fs.String("passphrase-env", "NEKTAR_BACKUP_PASSPHRASE", "Environment variable holding bare-metal passphrase (when restoring onto a machine without identity.json)")
+	getNet := registerNetworkFlags(fs, "")
 	dataDirFlag := fs.String("data-dir", "", "Target data directory to restore into (must not be running)")
 	walletDirFlag := fs.String("wallet-dir", "", "Optional directory holding wallet/identity.json if different from --data-dir")
 	confirmFlag := fs.String("confirm", "", "Mainnet confirmation (I_UNDERSTAND)")
@@ -178,6 +227,9 @@ func cmdBackupRestore(args []string) error {
 		return err
 	}
 	targetFile := strings.TrimSpace(*fileFlag)
+	if targetFile == "" {
+		targetFile = strings.TrimSpace(*inFlag)
+	}
 	if targetFile == "" && fs.NArg() > 0 {
 		targetFile = strings.TrimSpace(fs.Arg(0))
 	}
@@ -187,10 +239,7 @@ func cmdBackupRestore(args []string) error {
 	if strings.TrimSpace(*confirmFlag) != "" {
 		_ = os.Setenv("NEKTAR_MAINNET_CONFIRM", strings.TrimSpace(*confirmFlag))
 	}
-	netName := *netFlag
-	if netName == "" {
-		netName = envOr("NEKTAR_NETWORK", "testnet")
-	}
+	netName := core.ResolveEffectiveNetwork(getNet(), "")
 	targetDir := strings.TrimSpace(*dataDirFlag)
 	if targetDir == "" {
 		targetDir = defaultDataDirForNetwork(netName)
@@ -203,6 +252,22 @@ func cmdBackupRestore(args []string) error {
 	defer releaseLock()
 
 	ctx := context.Background()
+	if pass := strings.TrimSpace(os.Getenv(strings.TrimSpace(*passEnvFlag))); pass != "" {
+		if _, sErr := os.Stat(filepath.Join(targetDir, "wallet", "identity.json")); os.IsNotExist(sErr) {
+			manifest, rErr := backup.RestoreArchiveFileWithPassphrase(ctx, targetFile, targetDir, netName, pass)
+			if rErr != nil {
+				return rErr
+			}
+			enc, _ := json.MarshalIndent(map[string]any{
+				"ok":        true,
+				"restored":  targetDir,
+				"manifest":  manifest,
+				"nextSteps": "Start nektar serve/up normally to verify restored state.",
+			}, "", "  ")
+			fmt.Println(string(enc))
+			return nil
+		}
+	}
 	wDir := strings.TrimSpace(*walletDirFlag)
 	if wDir == "" {
 		wDir = targetDir
@@ -224,7 +289,7 @@ func cmdBackupRestore(args []string) error {
 	}
 	defer os.RemoveAll(stageDir)
 
-	manifest, err := backup.RestoreArchiveFile(ctx, port.WalletInterface(), targetFile, stageDir)
+	manifest, err := backup.RestoreArchiveFileForNetwork(ctx, port.WalletInterface(), targetFile, stageDir, netName)
 	_ = port.Close()
 	if err != nil {
 		return err

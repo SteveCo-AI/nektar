@@ -87,6 +87,23 @@ func (a *App) handleMarketPurchase(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, *resp)
 }
 
+func (a *App) handleMarketReceiptCountersig(w http.ResponseWriter, r *http.Request) {
+	if a.mkt == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "market engine not attached"})
+		return
+	}
+	var msg market.DealCountersigMessage
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&msg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if err := a.mkt.HandleDealCountersig(r.Context(), msg); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (a *App) handleJoinHost(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		URL string `json:"url"`
@@ -148,13 +165,19 @@ func (a *App) handlePublicFaucet(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Address string `json:"address"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	txid, beefHex, sats, err := dripTestnetFaucetBEEF(r.Context(), a.mem, in.Address, 2000, 10_000)
+	txid, beefHex, sats, err := a.dripGuardedTestnetFaucet(r.Context(), r, in.Address)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		status := http.StatusBadRequest
+		if strings.Contains(err.Error(), "rate limit") || strings.Contains(err.Error(), "cooldown") {
+			status = http.StatusTooManyRequests
+		} else if strings.Contains(err.Error(), "cap reached") || strings.Contains(err.Error(), "reserve floor") {
+			status = http.StatusServiceUnavailable
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "txid": txid, "beefHex": beefHex, "sats": sats})

@@ -6,25 +6,37 @@ import (
 )
 
 const (
-	// MCPAppProvenanceURI is the official SEP-1865 MCP App UI resource URI for Nektar Provenance.
-	MCPAppProvenanceURI = "ui://nektar/provenance.html"
+	// MCPAppProvenanceURI is the official SEP-1865 MCP App UI resource URI for Nektar Provenance Inspector.
+	MCPAppProvenanceURI = "ui://nektar/provenance-inspector"
+	// MCPAppProvenanceLegacyURI preserves backwards-compatible reads of ui://nektar/provenance.html.
+	MCPAppProvenanceLegacyURI = "ui://nektar/provenance.html"
+	// MCPAppWalletSwitchboardURI is the SEP-1865 MCP App UI resource URI for 1-Toggle Mainnet/Testnet & SpendGuard control.
+	MCPAppWalletSwitchboardURI = "ui://nektar/wallet-switchboard"
+	// MCPAppMarketExplorerURI is the SEP-1865 MCP App UI resource URI for Capsule & WASM Box discovery and 1-click invocation.
+	MCPAppMarketExplorerURI = "ui://nektar/market-explorer"
 	// MCPAppMIMEType is the SEP-1865 MIME type required by MCP App hosts.
 	MCPAppMIMEType = "text/html;profile=mcp-app"
 )
 
 // buildMCPAppProvenanceHTML returns a self-contained, zero-CDN HTML document implementing
-// SEP-1865 JSON-RPC over postMessage so any MCP App host (Antigravity, Claude Desktop, VS Code,
-// Goose, etc.) renders Nektar's Dotted-Underline Provenance, Dim AI Phrasing, Visual Fragment
-// History SVG + Word Diff, 1-Click Edit/Rewind, and arXiv:2506.13246 proof drawer inline.
+// SEP-1865 JSON-RPC over postMessage so any MCP App host renders Nektar's Dotted-Underline
+// Provenance, Dim AI Phrasing, Mangle Horn-clause proof tree, PrivateMode ZK badge,
+// Visual Fragment History SVG + Word Diff, 1-Click Supersede + Contradict, and arXiv:2506.13246 proof drawer inline.
 func buildMCPAppProvenanceHTML() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nektar Provenance</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
+<title>Nektar Provenance Inspector</title>
 <style>
 %s
 body{margin:0;max-width:none;padding:12px 14px 16px;background:var(--color-background-primary,var(--bg));color:var(--color-text-primary,var(--ink))}
 html.light{--bg:#fbf9f6;--card:#ffffff;--card2:#f4f0ea;--border:#e2dbd2;--ink:#1b1714;--mut:#6b6259;--amber:#c97306;--green:#1c8a3e;--red:#c93636;--cyan:#0c7bb3}
 .card{margin-bottom:.75rem;padding:.9rem 1rem}
+.mangle-tree{background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:.55rem .7rem;font-family:ui-monospace,monospace;font-size:.76rem;margin-top:.45rem}
+.mangle-rule{padding:.2rem 0;border-bottom:1px dashed var(--border)}
+.mangle-rule:last-child{border-bottom:none}
+.btn-danger{background:transparent;border:1px solid var(--red);color:var(--red);border-radius:6px;padding:2px 7px;font-size:.72rem;cursor:pointer}
+.zk-redacted{display:inline-flex;align-items:center;gap:.35rem;padding:2px 8px;border-radius:999px;background:rgba(86,182,230,.14);border:1px solid var(--cyan);color:var(--cyan);font-size:.74rem;font-family:ui-monospace,monospace}
 </style></head><body>
 <div id="root"><div class="mut" style="font-size:.82rem">Waiting for Nektar provenance result…</div></div>
 <div class="hover-tip" id="tip"></div>
@@ -39,7 +51,7 @@ const mcpAppProvenanceJS = `(function(){
   var currentData = null;
 
   function esc(s){
-    return String(s||'').replace(/[&<>"']/g,function(c){
+    return String(s == null ? '' : s).replace(/[&<>"']/g,function(c){
       return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
     });
   }
@@ -99,15 +111,18 @@ const mcpAppProvenanceJS = `(function(){
       var sp = spans[i];
       if (sp.start < pos || sp.end > ans.length) continue;
       if (sp.start > pos) out += '<span class="ai-glue">' + esc(ans.slice(pos, sp.start)) + '</span>';
-      out += '<a class="v-word" href="#cite-' + sp.sourceIndex + '" data-cite="' + sp.sourceIndex + '" data-word="' + esc(ans.slice(sp.start, sp.end)) + '">' + esc(ans.slice(sp.start, sp.end)) + '</a>';
+      out += '<a class="v-word" href="#cite-' + esc(sp.sourceIndex) + '" data-cite="' + esc(sp.sourceIndex) + '" data-word="' + esc(ans.slice(sp.start, sp.end)) + '">' + esc(ans.slice(sp.start, sp.end)) + '</a>';
       pos = sp.end;
     }
     if (pos < ans.length) out += '<span class="ai-glue">' + esc(ans.slice(pos)) + '</span>';
     return out;
   }
 
-  function hlMatch(snip, m){
-    if (!snip) return '<span class="mut">[private or redacted snippet]</span>';
+  function hlMatch(snip, m, zkMode){
+    if (!snip) {
+      if (zkMode) return '<span class="zk-redacted">ZK-Redacted Leaf · BN254 PLONK Inclusion Verified</span>';
+      return '<span class="mut">[private or redacted snippet]</span>';
+    }
     if (!m) return esc(snip);
     var idx = snip.toLowerCase().indexOf(m.toLowerCase());
     if (idx < 0) return esc(snip);
@@ -130,6 +145,25 @@ const mcpAppProvenanceJS = `(function(){
     while (ii < a.length) out.push('<span class="diff-del">' + esc(a[ii++]) + '</span>');
     while (jj < b.length) out.push('<span class="diff-add">' + esc(b[jj++]) + '</span>');
     return out.join(' ');
+  }
+
+  function buildMangleTreeHTML(data){
+    var rep = data.report || {};
+    var rules = [];
+    if (Array.isArray(rep.verified)) {
+      rep.verified.forEach(function(vc){
+        var cites = (vc.cites || []).map(function(c){ return esc(c.shard) + ':' + esc(c.seq); }).join(', ');
+        var method = vc.method || 'quote+mangle';
+        rules.push('<div class="mangle-rule"><span style="color:var(--green)">grounded_claim</span>(' + esc((vc.text||'').slice(0,80)) + ') :- <span style="color:var(--amber)">' + esc(method) + '</span>([' + cites + ']).</div>');
+      });
+    }
+    if (!rules.length && data.traceText) {
+      String(data.traceText).split('\n').slice(0, 6).forEach(function(ln){
+        if (ln.trim()) rules.push('<div class="mangle-rule">' + esc(ln.trim()) + '</div>');
+      });
+    }
+    if (!rules.length) return '';
+    return '<div class="section"><div class="sec-hdr"><span>Mangle Stratified Datalog Proof Tree</span></div><div class="mangle-tree">' + rules.join('') + '</div></div>';
   }
 
   function renderHistory(box, rep, shard, citedSeq, idx){
@@ -179,7 +213,7 @@ const mcpAppProvenanceJS = `(function(){
         : '<span style="color:var(--green)">Current HEAD</span>';
 
       box.innerHTML = '<div class="svg-wrap"><svg width="' + svgW + '" height="68" viewBox="0 0 ' + svgW + ' 68">' + edgesSVG + nodesSVG + '</svg></div>'
-        + '<div class="rev-detail"><div class="row" style="margin-top:0;margin-bottom:5px"><span class="mono"><strong>v' + (selIdx+1) + '</strong> · ' + esc(cur.shard) + '#' + cur.seq + '</span><span class="mono" style="color:' + (cur.settled ? 'var(--green)' : 'var(--amber)') + '">' + (cur.settled ? 'BSV mined' : '0-conf / local') + '</span></div>'
+        + '<div class="rev-detail"><div class="row" style="margin-top:0;margin-bottom:5px"><span class="mono"><strong>v' + (selIdx+1) + '</strong> · ' + esc(cur.shard) + '#' + esc(cur.seq) + '</span><span class="mono" style="color:' + (cur.settled ? 'var(--green)' : 'var(--amber)') + '">' + (cur.settled ? 'BSV mined' : '0-conf / local') + '</span></div>'
         + diffHTML + '<div class="row"><span class="mono mut">commit ' + esc((cur.commitHash||'').slice(0,7)||'-') + '</span>' + rwBtn + '</div><div class="toast" id="rw-toast"></div></div>';
 
       box.querySelectorAll('g[data-vidx]').forEach(function(g){
@@ -208,10 +242,17 @@ const mcpAppProvenanceJS = `(function(){
     var root = document.getElementById('root');
     if (!data) { root.innerHTML = '<div class="mut">No provenance data.</div>'; notifySize(); return; }
 
+    if (data.root && (data.ancestors || data.descendants)) {
+      root.innerHTML = '<div class="top" style="margin-bottom:.75rem"><h1 class="title">Knowledge Lineage DAG</h1></div><div id="lin-only"></div>';
+      renderHistory(document.getElementById('lin-only'), data, data.root.shard, data.root.seq, 0);
+      return;
+    }
+
     var rcp = data.receipt || {};
     var ans = data.answer || rcp.answer || '';
     var spans = data.verifiedSpans || [];
     var sources = data.sources || [];
+    var zkMode = Boolean(data.zkVerified || data.privateMode || (rcp && rcp.zkAttestation));
     var verdict = data.verdict || (data.ungrounded ? 'red' : 'amber');
     if (verdict !== 'green' && verdict !== 'amber') verdict = 'red';
     var tok = data.receiptToken || '';
@@ -221,34 +262,48 @@ const mcpAppProvenanceJS = `(function(){
     var verdictLabel = verdict === 'green' ? 'Verified on BSV' : (verdict === 'amber' ? 'Verified locally' : 'Unverified');
     var srcHTML = sources.map(function(s){
       var aTag = s.author ? '<span class="author-pill">' + (s.authorVerified ? '✓ ' : '') + esc(s.author) + '</span>' : '';
-      return '<div class="src" id="cite-' + s.index + '">'
-        + '<div class="src-top"><div><span class="src-title">' + esc(s.label || s.shard) + '</span>' + aTag + '</div>'
+      var tBadge = '';
+      if (s.trustTier || s.eigenTrustBp) {
+        var tier = s.trustTier || (s.eigenTrustBp >= 2000 ? 'trusted' : 'sandbox');
+        var tCol = tier === 'trusted' ? 'var(--green)' : (tier === 'blocked' || tier === 'slashed' ? '#ef4444' : 'var(--amber)');
+        var tLbl = tier === 'trusted' ? 'Trusted' : (tier === 'blocked' || tier === 'slashed' ? 'Slashed' : 'Sandbox');
+        if (s.eigenTrustBp > 0) tLbl += ' · ' + esc(s.eigenTrustBp) + ' BP';
+        tBadge = ' <span class="author-pill" style="border-color:' + tCol + ';color:' + tCol + '" title="Signed settlement-bound peer reputation (advisory — proves settlement linkage, never objective truth)">' + tLbl + '</span>';
+      }
+      return '<div class="src" id="cite-' + esc(s.index) + '">'
+        + '<div class="src-top"><div><span class="src-title">' + esc(s.label || s.shard) + '</span>' + aTag + tBadge + '</div>'
         + '<div class="src-actions">'
-        + '<button class="btn-link js-hist" data-idx="' + s.index + '" data-shard="' + esc(s.shard) + '" data-seq="' + s.seq + '">History' + (s.historyCount > 1 ? ' (' + s.historyCount + ')' : '') + '</button>'
-        + (s.snippet ? '<button class="btn-link js-edit" data-idx="' + s.index + '">Edit</button>' : '')
+        + '<button class="btn-link js-hist" data-idx="' + esc(s.index) + '" data-shard="' + esc(s.shard) + '" data-seq="' + esc(s.seq) + '">History' + (s.historyCount > 1 ? ' (' + esc(s.historyCount) + ')' : '') + '</button>'
+        + (s.snippet ? '<button class="btn-link js-edit" data-idx="' + esc(s.index) + '">Supersede</button>' : '')
+        + '<button class="btn-danger js-contra" data-idx="' + esc(s.index) + '" data-shard="' + esc(s.shard) + '" data-seq="' + esc(s.seq) + '" title="Mark fragment as contradicted">👎 Contradict</button>'
         + '</div></div>'
-        + '<div class="src-body">' + hlMatch(s.snippet, s.matchedText) + '</div>'
-        + (s.snippet ? '<div class="edit-box" id="edit-' + s.index + '"><textarea id="ta-' + s.index + '" rows="2" spellcheck="false">' + esc(s.snippet) + '</textarea>'
-          + '<div class="row"><span class="mut" style="font-size:.75rem">Preserves previous versions</span>'
-          + '<div style="display:flex;gap:.4rem"><button class="btn-sec js-edit" data-idx="' + s.index + '">Cancel</button>'
-          + '<button class="btn-pri js-save" data-idx="' + s.index + '" data-shard="' + esc(s.shard) + '" data-seq="' + s.seq + '">Save</button></div></div></div>' : '')
-        + '<div class="toast" id="toast-' + s.index + '"></div>'
-        + '<div class="hist-box" id="hist-' + s.index + '" style="display:none"></div></div>';
-    }).join('') || '<div class="mut" style="font-size:.82rem">Private or ungrounded result.</div>';
+        + '<div class="src-body">' + hlMatch(s.snippet, s.matchedText, zkMode) + '</div>'
+        + (s.snippet ? '<div class="edit-box" id="edit-' + esc(s.index) + '"><textarea id="ta-' + esc(s.index) + '" rows="2" spellcheck="false">' + esc(s.snippet) + '</textarea>'
+          + '<div class="row"><span class="mut" style="font-size:.75rem">Commits signed Supersedes edge via MCP JSON-RPC</span>'
+          + '<div style="display:flex;gap:.4rem"><button class="btn-sec js-edit" data-idx="' + esc(s.index) + '">Cancel</button>'
+          + '<button class="btn-pri js-save" data-idx="' + esc(s.index) + '" data-shard="' + esc(s.shard) + '" data-seq="' + esc(s.seq) + '">Supersede</button></div></div></div>' : '')
+        + '<div class="toast" id="toast-' + esc(s.index) + '"></div>'
+        + '<div class="hist-box" id="hist-' + esc(s.index) + '" style="display:none"></div></div>';
+    }).join('') || (zkMode
+      ? '<div class="zk-redacted">PrivateMode Active · BN254 PLONK ZK Inclusion &amp; Clearance Proven (0 plaintext leaked)</div>'
+      : '<div class="mut" style="font-size:.82rem">Private or ungrounded result.</div>');
 
     var fragRows = sources.map(function(s){
-      return '<tr><td class="mono">' + esc(s.shard) + '#' + s.seq + '</td><td class="mono">L' + (s.level||0) + '</td><td class="mono">' + esc((s.hdp||'').slice(0,14)) + '…</td><td class="mono">' + esc((s.leaf||'').slice(0,14)) + '…</td></tr>';
+      return '<tr><td class="mono">' + esc(s.shard) + '#' + esc(s.seq) + '</td><td class="mono">L' + esc(s.level||0) + '</td><td class="mono">' + esc((s.hdp||'').slice(0,14)) + '…</td><td class="mono">' + esc((s.leaf||'').slice(0,14)) + '…</td></tr>';
     }).join('');
 
     root.innerHTML = '<div class="top" style="margin-bottom:1rem"><h1 class="title">Nektar Provenance</h1>'
-      + '<div style="display:flex;align-items:center;gap:.5rem"><span class="status ' + verdict + '"><span class="sdot"></span>' + esc(verdictLabel) + '</span>' + (data.zkVerified ? ' <span class="pill zk">ZK Verified</span>' : '') + '</div></div>'
+      + '<div style="display:flex;align-items:center;gap:.5rem"><span class="status ' + esc(verdict) + '"><span class="sdot"></span>' + esc(verdictLabel) + '</span>'
+      + (zkMode ? ' <span class="pill zk">ZK Verified · BN254</span>' : '') + '</div></div>'
       + (ans ? '<div class="section" id="ans-card"><div class="sec-hdr"><span>Answer</span>'
         + '<label class="xray-toggle"><input type="checkbox" id="xray"> Dim AI phrasing</label></div>'
         + '<p class="answer">' + renderSpansHTML(ans, spans) + '</p></div>' : '')
+      + buildMangleTreeHTML(data)
       + '<div class="section"><div class="sec-hdr"><span>Sources (' + sources.length + ')</span></div><div class="sources-list">' + srcHTML + '</div></div>'
       + '<div class="proof-wrap"><details id="proof-det"><summary>Technical &amp; cryptographic proof (arXiv:2506.13246)</summary>'
       + '<dl class="kv" style="margin-top:.55rem">'
       + (tok ? '<dt>Receipt</dt><dd><code>' + esc(tok) + '</code></dd>' : '')
+      + (rcp.network ? '<dt>Network</dt><dd><code>' + esc(rcp.network) + '</code></dd>' : '')
       + (rcp.issuerPub ? '<dt>Issuer</dt><dd><code>' + esc(rcp.issuerPub.slice(0,18)) + '…</code></dd>' : '')
       + (rcp.policyCommitHash ? '<dt>Policy</dt><dd><code>' + esc(rcp.policyCommitHash.slice(0,18)) + '…</code></dd>' : '')
       + (rcp.ontologyCommitHash ? '<dt>Ontology</dt><dd><code>' + esc(rcp.ontologyCommitHash.slice(0,18)) + '…</code></dd>' : '')
@@ -273,7 +328,7 @@ const mcpAppProvenanceJS = `(function(){
       a.addEventListener('mouseenter', function(e){
         var s = srcByIdx[a.dataset.cite];
         if (!s || !tip) return;
-        tip.innerHTML = '<div class="mono" style="color:var(--amber)">"' + esc(a.dataset.word) + '" ← ' + esc(s.shard) + '#' + s.seq + '</div><div>' + esc((s.snippet||'').slice(0,160)) + '</div>';
+        tip.innerHTML = '<div class="mono" style="color:var(--amber)">"' + esc(a.dataset.word) + '" ← ' + esc(s.shard) + '#' + esc(s.seq) + '</div><div>' + esc((s.snippet||'').slice(0,160)) + '</div>';
         tip.style.display = 'block';
         tip.style.left = Math.min(window.innerWidth - 320, e.clientX + 10) + 'px';
         tip.style.top = (e.clientY + 14) + 'px';
@@ -310,11 +365,24 @@ const mcpAppProvenanceJS = `(function(){
         if (!ta || !ta.value.trim()) return;
         callTool('remember', { shard: sh, text: ta.value.trim(), supersedes: sq, commitMessage: 'feedback correction for ' + sh + '#' + sq })
           .then(function(res){
-            if (toast) toast.textContent = 'Saved ' + sh + '#' + (res && res.seq ? res.seq : 'new') + '!';
+            if (toast) toast.textContent = 'Superseded → saved ' + sh + '#' + (res && res.seq ? res.seq : 'new') + '!';
             var box = document.getElementById('hist-' + idx);
             if (box){ box.style.display = 'block'; return callTool('lineage', { shard: sh, seq: sq, includeText: true }).then(function(rep){ renderHistory(box, rep, sh, sq, idx); }); }
           })
-          .catch(function(err){ if (toast) toast.textContent = 'Save failed: ' + err; });
+          .catch(function(err){ if (toast) toast.textContent = 'Supersede failed: ' + err; });
+      });
+    });
+
+    root.querySelectorAll('.js-contra').forEach(function(btn){
+      btn.addEventListener('click', function(){
+        var idx = btn.dataset.idx, sh = btn.dataset.shard, sq = parseInt(btn.dataset.seq, 10);
+        var toast = document.getElementById('toast-' + idx);
+        btn.disabled = true;
+        callTool('_app_contradict', { shard: sh, seq: sq, reason: 'Operator flagged ' + sh + '#' + sq + ' as contradicted' })
+          .then(function(res){
+            if (toast) toast.textContent = 'Recorded RefinementContradicts edge (' + sh + '#' + (res && res.seq ? res.seq : 'new') + ')';
+          })
+          .catch(function(err){ btn.disabled = false; if (toast) toast.textContent = 'Contradict failed: ' + err; });
       });
     });
 
@@ -337,14 +405,19 @@ const mcpAppProvenanceJS = `(function(){
     }
     if (msg.method === 'ui/notifications/host-context-changed') {
       applyHostContext(msg.params);
+    } else if (msg.method === 'ui/notifications/tool-input') {
+      var args = msg.params && msg.params.arguments ? msg.params.arguments : {};
+      if (!currentData && args.token) {
+        document.getElementById('root').innerHTML = '<div class="mut">Verifying receipt <code>' + esc(String(args.token).slice(0,24)) + '…</code></div>';
+        notifySize();
+      }
     } else if (msg.method === 'ui/notifications/tool-result') {
       render(extractPayload(msg.params));
     }
   });
 
-  // SEP-1865 handshake
   rpcRequest('ui/initialize', {
-    appInfo: { name: 'Nektar Provenance', version: '0.1.0' },
+    appInfo: { name: 'Nektar Provenance Inspector', version: '0.1.0' },
     appCapabilities: {},
     protocolVersion: '2026-01-26'
   }).then(function(initRes){

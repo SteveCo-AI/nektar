@@ -98,7 +98,14 @@ func (e *Engine) Consolidate(ctx context.Context, args ConsolidateArgs) (*Consol
 		targetBasket = BasketReserve
 	}
 
-	utxos, totalIn, err := e.reserveBasketBatch(ctx, "cons-"+randomActionRef()[4:], "Consolidate small UTXOs", []string{"nektar", "consolidate"}, []string{BasketDefault, BasketFuel, BasketFunding}, below, maxIn)
+	if args.OverrideGuard {
+		ctx = WithOverrideGuard(ctx)
+	}
+	baskets := []string{BasketDefault, BasketFunding}
+	if !args.ExcludeFuel {
+		baskets = append(baskets, BasketFuel)
+	}
+	utxos, totalIn, err := e.reserveBasketBatch(ctx, "cons-"+randomActionRef()[4:], "Consolidate small UTXOs", []string{"nektar", "consolidate"}, baskets, below, maxIn)
 	if err != nil {
 		return nil, err
 	}
@@ -226,8 +233,10 @@ type basketReserveReq struct {
 	labels         []string
 	baskets        []string
 	belowSats      uint64
+	minSats        uint64
 	minCarrierSats uint64
 	maxIn          int
+	anchorFirst    bool
 }
 
 func (e *Engine) reserveBasketBatch(
@@ -254,8 +263,10 @@ func (e *Engine) isEligibleBasketUTXO(u reservedUTXO, isCB int, blkH, tip uint32
 		if _, ok := carrierFundingDerivationForScript(u.LockingScript); !ok {
 			return false
 		}
+	} else if req.minSats > 0 && u.Satoshis < req.minSats {
+		return false
 	}
-	if req.belowSats > 0 && u.Satoshis >= req.belowSats {
+	if req.belowSats > 0 && (u.Satoshis >= req.belowSats || u.Satoshis <= 20) {
 		return false
 	}
 	if isCB != 0 && tip > 0 && uint64(blkH)+bwallet.CoinbaseMaturity > uint64(tip) {
@@ -294,8 +305,7 @@ func (e *Engine) reserveBasketBatchFiltered(ctx context.Context, req basketReser
 	}
 	defer func() { _ = rows.Close() }()
 
-	var picked []reservedUTXO
-	var sum uint64
+	var eligible []reservedUTXO
 	for rows.Next() {
 		var u reservedUTXO
 		var isCB int
@@ -310,9 +320,8 @@ func (e *Engine) reserveBasketBatchFiltered(ctx context.Context, req basketReser
 		if !e.isEligibleBasketUTXO(u, isCB, blkH, tip, maxDepth, req) {
 			continue
 		}
-		picked = append(picked, u)
-		sum += u.Satoshis
-		if req.maxIn > 0 && len(picked) >= req.maxIn {
+		eligible = append(eligible, u)
+		if !req.anchorFirst && req.maxIn > 0 && len(eligible) >= req.maxIn {
 			break
 		}
 	}
@@ -320,8 +329,25 @@ func (e *Engine) reserveBasketBatchFiltered(ctx context.Context, req basketReser
 		return nil, 0, rErr
 	}
 	_ = rows.Close()
-	if len(picked) == 0 {
+	if len(eligible) == 0 {
 		return nil, 0, nil
+	}
+
+	var picked []reservedUTXO
+	if req.anchorFirst && req.maxIn > 0 && len(eligible) > req.maxIn {
+		// Pair the largest spendable UTXO as input 0 alongside `maxIn-1` smallest UTXOs so chunk #1
+		// ALWAYS has positive net fee headroom even when sweeping hundreds of 1-sat carrier slots!
+		picked = make([]reservedUTXO, 0, req.maxIn)
+		picked = append(picked, eligible[len(eligible)-1])
+		picked = append(picked, eligible[:req.maxIn-1]...)
+	} else if req.maxIn > 0 && len(eligible) > req.maxIn {
+		picked = eligible[:req.maxIn]
+	} else {
+		picked = eligible
+	}
+	var sum uint64
+	for _, u := range picked {
+		sum += u.Satoshis
 	}
 	ref, desc, labels := req.ref, req.desc, req.labels
 

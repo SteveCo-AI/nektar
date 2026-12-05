@@ -1,5 +1,3 @@
-//go:build !windows
-
 package hub
 
 import (
@@ -241,8 +239,8 @@ func TestDEV10_MinedProofUpgradePropagatesOnHub(t *testing.T) {
 	if _, err := node.Submit(ctx, minedBEEF, []string{topic}); err != nil {
 		t.Fatalf("resubmit minedBEEF failed: %v", err)
 	}
-	if node.oeStore != nil {
-		if stored, gErr := node.oeStore.Store.Blobs.Get(ctx, *txidHash); gErr != nil || !bytes.Equal(stored, minedBEEF) {
+	if node.oeStore != nil && node.oeStore.Blobs != nil {
+		if stored, gErr := node.oeStore.Blobs.Get(ctx, *txidHash); gErr != nil || !bytes.Equal(stored, minedBEEF) {
 			t.Fatalf("expected stored blob to upgrade to minedBEEF (err=%v len=%d want=%d)", gErr, len(stored), len(minedBEEF))
 		}
 	}

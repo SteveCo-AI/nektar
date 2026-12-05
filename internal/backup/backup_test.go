@@ -2,18 +2,14 @@ package backup
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
+	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -148,36 +144,12 @@ func TestEncryptedBackupRoundTripTamperAndRetention(t *testing.T) {
 }
 
 func TestBstoreChirpSinkPutGetListAndPrune(t *testing.T) {
-	var mu sync.Mutex
-	objects := make(map[string][]byte)
-
-	bstoreSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hx := strings.TrimPrefix(r.URL.Path, "/chirp/v1/objects/")
-		switch r.Method {
-		case http.MethodPut:
-			body, _ := io.ReadAll(r.Body)
-			sum := sha256.Sum256(body)
-			if hex.EncodeToString(sum[:]) != hx {
-				http.Error(w, "sha256 mismatch", http.StatusBadRequest)
-				return
-			}
-			mu.Lock()
-			objects[hx] = body
-			mu.Unlock()
-			w.WriteHeader(http.StatusCreated)
-		case http.MethodGet:
-			mu.Lock()
-			data, ok := objects[hx]
-			mu.Unlock()
-			if !ok {
-				http.NotFound(w, r)
-				return
-			}
-			_, _ = w.Write(data)
-		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		}
-	}))
+	chHost, err := bstack.NewChirpHost(context.Background(), t.TempDir(), "", nil)
+	if err != nil {
+		t.Fatalf("NewChirpHost: %v", err)
+	}
+	defer chHost.Close()
+	bstoreSrv := httptest.NewServer(chHost)
 	defer bstoreSrv.Close()
 
 	idxPath := filepath.Join(t.TempDir(), "backups-bstore-index.json")

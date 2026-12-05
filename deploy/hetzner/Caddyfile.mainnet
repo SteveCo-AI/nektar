@@ -71,6 +71,9 @@ nektar.run {
 	handle /a2a* {
 		reverse_proxy localhost:18430
 	}
+	handle /chirp/v1/* {
+		reverse_proxy localhost:18432
+	}
 	handle {
 		root * /var/www/nektar
 		header Cache-Control "no-cache"

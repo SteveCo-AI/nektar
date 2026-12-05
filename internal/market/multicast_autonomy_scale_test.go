@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -20,7 +19,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/fabric"
-	"github.com/kryptokrates/nektar/internal/faststore"
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -42,21 +40,10 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 	}
 	t.Cleanup(func() { _ = db.Close() }) //nolint:contextcheck // external non-ctx dependency
 
-	var fs *faststore.DB
-	if fastMode {
-		var fErr error
-		fs, fErr = faststore.Open(faststore.Options{InMemory: true})
-		if fErr != nil {
-			t.Fatal(fErr)
-		}
-		t.Cleanup(func() { _ = fs.Close() })
-	}
-
 	port, err := chain.Open(runCtx, chain.Config{
 		Network:           "memory",
 		DataDir:           t.TempDir(),
 		SharedMemoryChain: shared,
-		FastStore:         fs,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -87,11 +74,6 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 	}
 
 	eng := NewEngine(mem, pol) //nolint:contextcheck // external non-ctx dependency
-	if fastMode && fs != nil {
-		fj := NewFastMarketJournal(fs, false, mem) //nolint:contextcheck // external non-ctx dependency
-		t.Cleanup(func() { _ = fj.Close() })
-		eng.SetFastJournal(fj)
-	}
 	_, err = eng.StartWorkflows(runCtx, t.TempDir())
 	if err != nil {
 		t.Fatalf("StartWorkflows: %v", err)
@@ -120,45 +102,16 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 			GraceTimeout:   50 * time.Millisecond,
 		})
 		mux.HandleFunc("POST /v1/market/purchase", func(w http.ResponseWriter, r *http.Request) {
-			isCBOR := strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), ContentTypeCBOR)
 			var req PurchaseRequest
-			if isCBOR {
-				raw, rErr := io.ReadAll(io.LimitReader(r.Body, 4<<20))
-				if rErr != nil {
-					http.Error(w, rErr.Error(), http.StatusBadRequest)
-					return
-				}
-				var dErr error
-				req, dErr = DecodePurchaseRequestCBOR(raw)
-				if dErr != nil {
-					http.Error(w, dErr.Error(), http.StatusBadRequest)
-					return
-				}
-			} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			resp, err := brk.HandlePurchase(r.Context(), req)
 			if err != nil {
-				errResp := &PurchaseResponse{OK: false, Error: err.Error()}
-				if isCBOR {
-					if enc, eErr := EncodePurchaseResponseCBOR(errResp); eErr == nil {
-						w.Header().Set("Content-Type", ContentTypeCBOR)
-						w.WriteHeader(http.StatusBadRequest)
-						_, _ = w.Write(enc)
-						return
-					}
-				}
 				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(errResp)
+				_ = json.NewEncoder(w).Encode(&PurchaseResponse{OK: false, Error: err.Error()})
 				return
-			}
-			if isCBOR && strings.Contains(strings.ToLower(r.Header.Get("Accept")), ContentTypeCBOR) {
-				if enc, eErr := EncodePurchaseResponseCBOR(resp); eErr == nil {
-					w.Header().Set("Content-Type", ContentTypeCBOR)
-					_, _ = w.Write(enc)
-					return
-				}
 			}
 			_ = json.NewEncoder(w).Encode(resp)
 		})
@@ -208,41 +161,14 @@ func TestSpineLeafMulticastCrossHubNATAndLargeCapsuleTrade(t *testing.T) {
 	}
 	hubSrv := httptest.NewServer(hubNode.Handler())
 
-	// Spin up an in-memory BRC-178 bstore provider (`/chirp/v1/objects/{hash}`) per DEV-07 so >20 KiB
-	// capsule closures stage on dedicated storage providers rather than overlay Hub RAM.
-	var bstoreMu sync.RWMutex
-	bstoreObjs := make(map[string][]byte)
-	bstoreSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hashHex := strings.TrimPrefix(r.URL.Path, "/chirp/v1/objects/")
-		if hashHex == "" || hashHex == r.URL.Path {
-			http.NotFound(w, r)
-			return
-		}
-		switch r.Method {
-		case http.MethodPut:
-			body, rErr := io.ReadAll(io.LimitReader(r.Body, 4<<20))
-			if rErr != nil {
-				http.Error(w, rErr.Error(), http.StatusBadRequest)
-				return
-			}
-			bstoreMu.Lock()
-			bstoreObjs[hashHex] = body
-			bstoreMu.Unlock()
-			w.WriteHeader(http.StatusCreated)
-		case http.MethodGet:
-			bstoreMu.RLock()
-			body, ok := bstoreObjs[hashHex]
-			bstoreMu.RUnlock()
-			if !ok {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Type", "application/octet-stream")
-			_, _ = w.Write(body)
-		default:
-			w.WriteHeader(http.StatusMethodNotAllowed)
-		}
-	}))
+	// Spin up a BRC-104/167 bstore ChirpHost (`/chirp/v1/uploads` + `/chirp/v1/{root}/objects/{object}`)
+	// so >20 KiB capsule closures stage and verify over standard LightBSV BRC-167 routes.
+	chHost, chErr := bstack.NewChirpHost(ctx, t.TempDir(), "", nil)
+	if chErr != nil {
+		t.Fatalf("NewChirpHost: %v", chErr)
+	}
+	t.Cleanup(func() { _ = chHost.Close() })
+	bstoreSrv := httptest.NewServer(chHost)
 	t.Setenv("NEKTAR_BSTORE_PROVIDERS", bstoreSrv.URL)
 
 	// Attach a real Lightweb distributing interest-relay upstream to the Hub's BRC-223 UDP fabric.

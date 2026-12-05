@@ -43,7 +43,7 @@ type KnowledgeEdgeFilter struct {
 	Limit           int
 }
 
-func (d *DB) migrateGraph() error {
+func migrateGraphTx(tx *sql.Tx) error {
 	const ddl = `
 CREATE TABLE IF NOT EXISTS knowledge_edges (
 	shard          TEXT NOT NULL,
@@ -79,11 +79,10 @@ CREATE TABLE IF NOT EXISTS fragment_graph_meta (
 );
 CREATE INDEX IF NOT EXISTS idx_fragment_graph_meta_ont ON fragment_graph_meta(ontology_id);
 `
-	if _, err := d.sql.ExecContext(context.Background(), ddl); err != nil {
+	if _, err := tx.ExecContext(context.Background(), ddl); err != nil {
 		return fmt.Errorf("store: migrate knowledge_edges: %w", err)
 	}
-	// Crash-recovery hygiene: delete any orphaned graph edges belonging to forgotten fragments.
-	if _, err := d.sql.ExecContext(context.Background(), `
+	if _, err := tx.ExecContext(context.Background(), `
 		DELETE FROM knowledge_edges
 		WHERE EXISTS (
 			SELECT 1 FROM fragments f

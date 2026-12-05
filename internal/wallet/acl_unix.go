@@ -2,9 +2,8 @@
 
 package wallet
 
-import "os"
+import "github.com/kryptokrates/nektar/internal/core"
 
-// hardenFileACL enforces owner-only 0600 permissions on POSIX filesystems.
 func hardenFileACL(path string) error {
-	return os.Chmod(path, 0o600)
+	return core.HardenSecretFileACL(path)
 }

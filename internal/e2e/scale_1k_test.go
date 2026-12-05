@@ -2,14 +2,15 @@ package e2e_test
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,11 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
+
+func enforceStrictScaleSLA() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_STRICT_SCALE_SLA")))
+	return v == "1" || v == "true"
+}
 
 type scaleAgentNode struct {
 	name      string
@@ -117,21 +123,7 @@ func openScaleAgentNode(
 	}
 	if withPublicHTTP {
 		mux := http.NewServeMux()
-		mux.HandleFunc("GET /chirp/v1/objects/{hash}", func(w http.ResponseWriter, r *http.Request) {
-			raw, dErr := hex.DecodeString(r.PathValue("hash"))
-			if dErr != nil || len(raw) != 32 {
-				http.Error(w, "bad hash", http.StatusBadRequest)
-				return
-			}
-			var h [32]byte
-			copy(h[:], raw)
-			b, gErr := mem.Objects().GetObject(h)
-			if gErr != nil {
-				http.Error(w, "not found", http.StatusNotFound)
-				return
-			}
-			_, _ = w.Write(b)
-		})
+		mux.HandleFunc("/chirp/v1/", bstack.ServeChirpObjectsHandler(mem.Objects(), nil))
 		mux.HandleFunc("POST /v1/market/purchase", func(w http.ResponseWriter, r *http.Request) {
 			var req market.PurchaseRequest
 			if dErr := json.NewDecoder(r.Body).Decode(&req); dErr != nil {

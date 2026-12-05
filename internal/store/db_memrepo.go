@@ -65,7 +65,7 @@ type MemTagRow struct {
 	CreatedAt  int64
 }
 
-func (d *DB) migrateMemRepo() error {
+func migrateMemRepoTx(tx *sql.Tx) error {
 	const schema = `
 CREATE TABLE IF NOT EXISTS mem_objects (
 	hash       TEXT PRIMARY KEY,
@@ -134,15 +134,9 @@ CREATE TABLE IF NOT EXISTS mem_tags (
 	PRIMARY KEY (repo, tag)
 );
 `
-	_, err := d.sql.ExecContext(context.Background(), schema)
-	if err != nil {
+	if _, err := tx.ExecContext(context.Background(), schema); err != nil {
 		return err
 	}
-	tx, err := d.sql.BeginTx(context.Background(), nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 	if err := ensureColumnTx(tx, "mem_commits", "git_meta_json", "BLOB"); err != nil {
 		return fmt.Errorf("store: migrate mem_commits.git_meta_json: %w", err)
 	}
@@ -167,7 +161,7 @@ CREATE TABLE IF NOT EXISTS mem_tags (
 	if err := ensureColumnTx(tx, "mem_branches", "genesis_shard_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return fmt.Errorf("store: migrate mem_branches.genesis_shard_id: %w", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 const memCommitSelectCols = `commit_hash, repo, branch, origin_repo, origin_branch, COALESCE(origin_seq, 0), seq, COALESCE(commit_kind, 0), tree_hash, mpe_root, parents_json,

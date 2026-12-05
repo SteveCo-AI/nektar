@@ -210,14 +210,16 @@ func TestMidDealDaemonCrashRestartZeroDoubleSpendAndUncertainBroadcastE2E(t *tes
 		}
 		spentBeforeCrash, _, _, _ := bPort1.SpendGuard().Stats()
 
-		// Verify workflows.sqlite + workflows.key exist on disk and contain zero plaintext secrets.
-		if _, err := os.Stat(filepath.Join(buyerDir, "workflows.key")); err != nil {
-			t.Fatalf("missing workflows.key on disk: %v", err)
+		// Verify secondary workflows.sqlite / workflows.key are retired and nektar.sqlite contains zero plaintext secrets.
+		for _, legacyWF := range []string{"workflows.sqlite", "workflows.key"} {
+			if _, err := os.Stat(filepath.Join(buyerDir, legacyWF)); err == nil {
+				t.Fatalf("unexpected legacy %s created on disk", legacyWF)
+			}
 		}
-		for _, wfFile := range []string{"workflows.sqlite", "workflows.sqlite-wal"} {
-			if raw, rErr := os.ReadFile(filepath.Join(buyerDir, wfFile)); rErr == nil {
+		for _, dbFile := range []string{"nektar.sqlite", "nektar.sqlite-wal"} {
+			if raw, rErr := os.ReadFile(filepath.Join(buyerDir, dbFile)); rErr == nil {
 				if bytes.Contains(raw, []byte(hex.EncodeToString(revealKey[:]))) {
-					t.Fatalf("SECURITY FAILURE: plaintext revealKey found in %s", wfFile)
+					t.Fatalf("SECURITY FAILURE: plaintext revealKey found in %s", dbFile)
 				}
 			}
 		}

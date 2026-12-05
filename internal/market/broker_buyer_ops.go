@@ -122,6 +122,7 @@ func populateSaleCiphertextHex(ctx context.Context, disc *discovery.Service, cho
 			break
 		}
 	}
+	candidates = append(candidates, disc.ConfiguredBstoreProviders()...)
 	candidates = append(candidates, disc.ActiveHosts()...) //nolint:contextcheck // external non-ctx dependency
 	ct, cErr := disc.FetchRemoteChirpMulti(ctx, candidates, chosen.ChirpURL)
 	if cErr != nil {
@@ -198,14 +199,40 @@ func (b *Broker) CollectOffersForWant(ctx context.Context, want bstack.WantAd, c
 	}
 	wantID := want.WantID
 	inbox := make(chan bstack.OfferAd, 32)
+	trackedDoms := make([]string, 0, len(want.Domains))
+	for _, d := range want.Domains {
+		if dl := strings.ToLower(strings.TrimSpace(d)); dl != "" {
+			trackedDoms = append(trackedDoms, dl)
+		}
+	}
+	if len(trackedDoms) == 0 {
+		trackedDoms = []string{"general"}
+	}
 	b.mu.Lock()
 	b.offerInbox[wantID] = inbox
+	if b.wantDomains == nil {
+		b.wantDomains = make(map[string]int)
+	}
+	for _, dl := range trackedDoms {
+		b.wantDomains[dl]++
+	}
 	b.mu.Unlock()
 	defer func() {
 		b.mu.Lock()
 		delete(b.offerInbox, wantID)
+		for _, dl := range trackedDoms {
+			b.wantDomains[dl]--
+			if b.wantDomains[dl] <= 0 {
+				delete(b.wantDomains, dl)
+			}
+		}
 		b.mu.Unlock()
 	}()
+
+	// Subscribe buyer to the target static shard lane(s) BEFORE publishing WantAd so fast (< 5ms)
+	// Seller OfferAds never slip into an SSE reconnection window.
+	b.ReconnectStreams()
+	b.WaitConnected(ctx, 1, 250*time.Millisecond)
 
 	sig, err := bstack.SignArtifactWithSigner(b.engine.signer, want)
 	if err != nil {
@@ -307,13 +334,17 @@ collectLoop:
 				if graceTimer == nil && b.shouldStopCollectingImmediately() {
 					break collectLoop
 				}
-				postLookupGrace := 100 * time.Millisecond
-				if b.cfg.GraceTimeout > 0 && b.cfg.GraceTimeout < postLookupGrace {
-					postLookupGrace = b.cfg.GraceTimeout
+				postLookupGrace := b.cfg.GraceTimeout
+				if postLookupGrace <= 0 {
+					postLookupGrace = 100 * time.Millisecond
 				}
 				armGrace(postLookupGrace)
+				lookupTick.Reset(lookupInterval)
 			}
 		case <-graceCh:
+			for _, o := range b.lookupOffers(ctx, hosts, wantID) {
+				collectOffers(o)
+			}
 			break collectLoop
 		case <-timer.C:
 			for _, o := range b.lookupOffers(ctx, hosts, wantID) {
@@ -351,7 +382,7 @@ func (b *Broker) isValidOfferForWant(o bstack.OfferAd, wantID string, seenOffers
 }
 
 func (b *Broker) shouldStopCollectingImmediately() bool {
-	return b.cfg.GraceTimeout <= 0 || (b.engine != nil && b.engine.FastJournal() != nil && b.cfg.GraceTimeout <= 5*time.Millisecond)
+	return b.cfg.GraceTimeout <= 0
 }
 
 // ApproveAndExecute settles a pending operator approval with atomic SQLite CAS and signals the

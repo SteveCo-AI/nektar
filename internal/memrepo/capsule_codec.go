@@ -1098,6 +1098,9 @@ func readCapsuleStreamInternal(r io.Reader, opts CapsuleVerifyOpts) (*MemoryCaps
 		return nil, false, fmt.Errorf("memrepo: invalid capsule header (expected NKTCAP1 binary .nkt): %w", err)
 	}
 	if string(magic[:]) != CapsuleMagicHeader {
+		if bytes.HasPrefix(magic[:], []byte("NKTCAP")) {
+			return nil, false, fmt.Errorf("memrepo: %w: unsupported capsule header %q (supported NKTCAP1; run `nektar upgrade`)", core.ErrUpgradeRequired, strings.TrimSpace(string(magic[:])))
+		}
 		return nil, false, errors.New("memrepo: invalid capsule header (expected NKTCAP1 binary .nkt)")
 	}
 	modeByte, err := br.ReadByte()

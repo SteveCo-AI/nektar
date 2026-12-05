@@ -61,8 +61,8 @@ CREATE INDEX IF NOT EXISTS idx_ast_pins_repo_path ON fragment_ast_pins(repo_id, 
 CREATE INDEX IF NOT EXISTS idx_ast_pins_shard_seq ON fragment_ast_pins(shard, seq);
 `
 
-func (d *DB) migrateASTPins() error {
-	_, err := d.sql.ExecContext(context.Background(), astPinsSchema)
+func migrateASTPinsTx(tx *sql.Tx) error {
+	_, err := tx.ExecContext(context.Background(), astPinsSchema)
 	if err != nil {
 		return fmt.Errorf("store: migrate ast pins: %w", err)
 	}

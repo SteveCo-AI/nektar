@@ -92,40 +92,6 @@ func (b *Broker) dispatchVerifiedMarketEvent(ctx context.Context, payload bstack
 	}
 }
 
-func (b *Broker) fastJournalListingMatchesWant(wantDomains []string) bool {
-	fj := b.engine.FastJournal()
-	if fj == nil {
-		return true
-	}
-	listings, _ := fj.CachedListings(b.mem.DB())
-	if len(listings) == 0 {
-		return false
-	}
-	for i := range listings {
-		if !listings[i].Active {
-			continue
-		}
-		if listingDomainsMatchWant(listings[i].Domains, wantDomains) {
-			return true
-		}
-	}
-	return false
-}
-
-func listingDomainsMatchWant(listingDomains, wantDomains []string) bool {
-	for _, ld := range listingDomains {
-		if ld == "*" {
-			return true
-		}
-		for _, wd := range wantDomains {
-			if strings.EqualFold(ld, wd) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func (b *Broker) markSeenWantID(wantID string) bool {
 	return b.seenWants.MarkOnce(wantID)
 }
@@ -135,7 +101,7 @@ func (b *Broker) dispatchVerifiedWant(ctx context.Context, body []byte, myNet st
 	if err != nil || sw.Want.Net != myNet || sw.Want.Exp <= nowMs || sw.Want.Exp > maxExpMs {
 		return
 	}
-	if sw.Want.Pub == b.PubHex() || !b.fastJournalListingMatchesWant(sw.Want.Domains) { //nolint:contextcheck // external non-ctx dependency
+	if sw.Want.Pub == b.PubHex() {
 		return
 	}
 	if b.seenWants.Has(sw.Want.WantID) {
@@ -147,19 +113,17 @@ func (b *Broker) dispatchVerifiedWant(ctx context.Context, body []byte, myNet st
 	if !b.markSeenWantID(sw.Want.WantID) {
 		return
 	}
-	if b.engine.FastJournal() == nil {
-		b.RecordMarketTape("market_want", MarketTapeEvent{
-			ID:      sw.Want.WantID,
-			Kind:    "want",
-			Side:    "buy",
-			Domains: append([]string(nil), sw.Want.Domains...),
-			Summary: sw.Want.Query,
-			Sats:    sw.Want.MaxSats,
-			Pub:     shortPub(sw.Want.Pub),
-			Status:  "open",
-			At:      nowMs,
-		})
-	}
+	b.RecordMarketTape("market_want", MarketTapeEvent{
+		ID:      sw.Want.WantID,
+		Kind:    "want",
+		Side:    "buy",
+		Domains: append([]string(nil), sw.Want.Domains...),
+		Summary: sw.Want.Query,
+		Sats:    sw.Want.MaxSats,
+		Pub:     shortPub(sw.Want.Pub),
+		Status:  "open",
+		At:      nowMs,
+	})
 	b.wg.Add(1)
 	go func(w bstack.WantAd) {
 		defer b.wg.Done()
@@ -180,17 +144,6 @@ func (b *Broker) dispatchVerifiedOffer(ctx context.Context, body []byte, myNet s
 	if err != nil || so.Offer.Net != myNet || so.Offer.Exp <= nowMs || so.Offer.Exp > maxExpMs {
 		return
 	}
-	if fj := b.engine.FastJournal(); fj != nil {
-		if so.Offer.BuyerPub != "" && !strings.EqualFold(so.Offer.BuyerPub, b.PubHex()) {
-			return
-		}
-		b.mu.RLock()
-		_, hasInbox := b.offerInbox[so.Offer.WantID]
-		b.mu.RUnlock()
-		if !hasInbox && !fj.HasStandingOrders(b.mem.DB()) { //nolint:contextcheck // external non-ctx dependency
-			return
-		}
-	}
 	if leafRaw, lErr := hex.DecodeString(strings.TrimSpace(so.Offer.Leaf)); lErr != nil || len(leafRaw) != 32 {
 		return
 	}
@@ -200,24 +153,22 @@ func (b *Broker) dispatchVerifiedOffer(ctx context.Context, body []byte, myNet s
 	if so.Offer.BuyerPub != "" && so.Offer.BuyerPub != b.PubHex() {
 		return
 	}
-	if b.engine.FastJournal() == nil {
-		summary := strings.TrimSpace(so.Offer.Description)
-		if summary == "" {
-			summary = so.Offer.Shard
-		}
-		b.RecordMarketTape("market_offer", MarketTapeEvent{
-			ID:      so.Offer.OfferID,
-			Kind:    "offer",
-			Side:    "sell",
-			Domains: append([]string(nil), so.Offer.Domains...),
-			Summary: summary,
-			Sats:    so.Offer.PriceSats,
-			Pub:     shortPub(so.Offer.Pub),
-			Shard:   so.Offer.Shard,
-			Status:  "quoted",
-			At:      nowMs,
-		})
+	summary := strings.TrimSpace(so.Offer.Description)
+	if summary == "" {
+		summary = so.Offer.Shard
 	}
+	b.RecordMarketTape("market_offer", MarketTapeEvent{
+		ID:      so.Offer.OfferID,
+		Kind:    "offer",
+		Side:    "sell",
+		Domains: append([]string(nil), so.Offer.Domains...),
+		Summary: summary,
+		Sats:    so.Offer.PriceSats,
+		Pub:     shortPub(so.Offer.Pub),
+		Shard:   so.Offer.Shard,
+		Status:  "quoted",
+		At:      nowMs,
+	})
 	b.mu.RLock()
 	ch := b.offerInbox[so.Offer.WantID]
 	b.mu.RUnlock()

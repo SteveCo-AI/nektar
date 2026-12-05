@@ -36,7 +36,7 @@ type TransitionRow struct {
 	CreatedAt    int64  `json:"createdAt"`
 }
 
-func (d *DB) migrateEpistemic() error {
+func migrateEpistemicTx(tx *sql.Tx) error {
 	const ddl = `
 CREATE TABLE IF NOT EXISTS transitions (
 	shard         TEXT NOT NULL,
@@ -60,14 +60,9 @@ CREATE TABLE IF NOT EXISTS lattice_states (
 	edges_json BLOB NOT NULL
 );
 `
-	if _, err := d.sql.ExecContext(context.Background(), ddl); err != nil {
+	if _, err := tx.ExecContext(context.Background(), ddl); err != nil {
 		return fmt.Errorf("store: migrate epistemic tables: %w", err)
 	}
-	tx, err := d.sql.BeginTx(context.Background(), nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 	cols := []struct{ table, col, def string }{
 		{"fragments", "lattice_epoch", "INTEGER NOT NULL DEFAULT 0"},
 		{"fragments", "public_flag", "INTEGER NOT NULL DEFAULT 0"},
@@ -82,7 +77,7 @@ CREATE TABLE IF NOT EXISTS lattice_states (
 			return fmt.Errorf("store: ensure %s.%s: %w", c.table, c.col, err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // GetFragmentByHDP looks up a fragment by (shard, hdp) inside an active RepoTx.

@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -32,66 +34,68 @@ const (
 )
 
 var cliCommands = map[string]func([]string) error{
-	"up":            cmdUp,
-	"start":         cmdUp,
-	"stop":          cmdStop,
-	"serve":         cmdServe,
-	"mcp":           cmdMCP,
-	"hub":             cmdHub,
-	"bstore-provider": cmdBstoreProvider,
-	"payee":           cmdPayee,
-	"memories":      cmdMemories,
-	"ls":            cmdMemories,
-	"switch":        cmdSwitch,
-	"commit":        cmdCommit,
-	"remember":      cmdRemember,
-	"log":           cmdLog,
-	"show":          cmdShow,
-	"diff":          cmdDiff,
-	"blame":         cmdBlame,
-	"tree":          cmdTree,
-	"rm":            cmdRm,
-	"forget":        cmdForget,
-	"branch":        cmdBranch,
-	"merge":         cmdMerge,
-	"tag":           cmdTag,
-	"revert":        cmdRevert,
-	"cherry-pick":   cmdCherryPick,
-	"bisect":        cmdBisect,
-	"checkout":      cmdCheckout,
-	"export":        cmdExport,
-	"publish":       cmdPublish,
-	"bweb":          cmdBweb,
-	"ingest":        cmdIngest,
-	"watch":         cmdWatch,
-	"unwatch":       cmdUnwatch,
-	"box":           cmdSkill,
-	"skill":         cmdSkill, // legacy alias for box
-	"ontology":      cmdOntology,
-	"recall":        cmdRecall,
-	"anchor":        cmdAnchor,
-	"verify":        cmdVerify,
-	"status":        cmdStatus,
-	"doctor":        cmdDoctor,
-	"peers":         cmdPeers,
-	"domain-docs":   cmdDomainDocs,
-	"buy":           cmdBuy,
-	"import":        cmdImport,
-	"want":          cmdWant,
-	"sell":          cmdSell,
-	"ticker":        cmdTicker,
-	"distill":       cmdDistill,
-	"policy":        cmdPolicy,
-	"wallet":        cmdWallet,
-	"vault":         cmdVault,
-	"bond":          cmdBond,
-	"dock":          cmdDock,
-	"hook":          cmdHook,
-	"open":          cmdOpen,
-	"backup":        cmdBackup,
-	"service":       cmdService,
-	"zk":            cmdZK,
-	"check-mainnet": cmdCheckMainnet,
+	"init":             cmdInit,
+	"up":               cmdUp,
+	"start":            cmdUp,
+	"stop":             cmdStop,
+	"switch-network":   cmdSwitchNetwork,
+	"serve":            cmdServe,
+	"mcp":              cmdMCP,
+	"hub":              cmdHub,
+	"bstore-provider":  cmdBstoreProvider,
+	"payee":            cmdPayee,
+	"memories":         cmdMemories,
+	"ls":               cmdMemories,
+	"switch":           cmdSwitch,
+	"commit":           cmdCommit,
+	"remember":         cmdRemember,
+	"log":              cmdLog,
+	"show":             cmdShow,
+	"diff":             cmdDiff,
+	"blame":            cmdBlame,
+	"tree":             cmdTree,
+	"rm":               cmdRm,
+	"forget":           cmdForget,
+	"branch":           cmdBranch,
+	"merge":            cmdMerge,
+	"tag":              cmdTag,
+	"revert":           cmdRevert,
+	"cherry-pick":      cmdCherryPick,
+	"bisect":           cmdBisect,
+	"checkout":         cmdCheckout,
+	"export":           cmdExport,
+	"publish":          cmdPublish,
+	"bweb":             cmdBweb,
+	"ingest":           cmdIngest,
+	"watch":            cmdWatch,
+	"unwatch":          cmdUnwatch,
+	"box":              cmdSkill,
+	"skill":            cmdSkill, // legacy alias for box
+	"ontology":         cmdOntology,
+	"recall":           cmdRecall,
+	"anchor":           cmdAnchor,
+	"verify":           cmdVerify,
+	"status":           cmdStatus,
+	"doctor":           cmdDoctor,
+	"peers":            cmdPeers,
+	"domain-docs":      cmdDomainDocs,
+	"buy":              cmdBuy,
+	"import":           cmdImport,
+	"want":             cmdWant,
+	"sell":             cmdSell,
+	"ticker":           cmdTicker,
+	"distill":          cmdDistill,
+	"policy":           cmdPolicy,
+	"wallet":           cmdWallet,
+	"vault":            cmdVault,
+	"bond":             cmdBond,
+	"dock":             cmdDock,
+	"hook":             cmdHook,
+	"open":             cmdOpen,
+	"backup":           cmdBackup,
+	"service":          cmdService,
+	"zk":               cmdZK,
+	"check-mainnet":    cmdCheckMainnet,
 }
 
 func main() {
@@ -103,7 +107,7 @@ func main() {
 	cmd := os.Args[1]
 	args := os.Args[2:]
 	if cmd == "version" || cmd == "-v" || cmd == "--version" {
-		fmt.Printf("nektar v%s (pure-Go single binary — LightBSV + Rúnar + Cedar + Mangle + go-workflows + MCP)\n", Version)
+		fmt.Printf("nektar v%s (pure-Go single binary — LightBSV + Rúnar + Cedar + Mangle + SQLite + MCP)\n", Version)
 		return
 	}
 	fn, ok := cliCommands[cmd]
@@ -120,12 +124,14 @@ func main() {
 func printUsage() {
 	fmt.Println(`nektar v0.1 — Versioned Memories, tradable Capsules, pay-per-call WASM Boxes & verifiable Receipts
 
-Get Started (25 seconds, zero Docker):
+Get Started (< 3 seconds, zero Docker, Dual-Port Mainnet :18420 / Testnet :18430):
+  nektar init           Instant offline workspace + wallet + policy + AI dock + local nektarr1.* receipt check
   nektar up             Start background daemon + auto-dock Claude/Codex/Hermes/OpenClaw/Cursor + live receipt check
-                        Mainnet 1-liner:     nektar up --network main --confirm I_UNDERSTAND
+                        Mainnet 1-liner:     nektar up --mainnet --confirm I_UNDERSTAND  (isolated ~/.nektar/main :18420)
                         BSV Desktop custody: nektar up --wallet client  (zero spending keys in Nektar)
+  nektar switch-network Toggle active BSV network profile (main :18420 <-> test :18430) across CLI, MCP & reboots
   nektar stop           Gracefully stop the background Nektar daemon
-  nektar serve          Run foreground daemon + Dashboard + MCP + L0 Proxy + Market (default testnet :18420)
+  nektar serve          Run foreground daemon + Dashboard + MCP + L0 Proxy + Market (main :18420 | testnet :18430)
   nektar open           Open the Nektar Dashboard in your browser
   nektar dock           Auto-detect & dock AI apps (Claude, Cursor, Codex, VS Code, Hermes, OpenClaw…)
   nektar wallet         Manage wallet (status | address [--qr] | sync | fund | send | sweep | fuel)
@@ -167,19 +173,19 @@ Recall, Capsules & Pay-Per-Call WASM Boxes:
   nektar zk             Pure-Go gnark BN254 ZK tools (status | init | prove | verify | export-vk | ceremony)
 
 Hubs & Node Operations:
-  nektar hub            Connect to or deploy a Nektar Hub (list | join | leave | up | status | logs | down | run)
+  nektar hub            Connect to or deploy a Nektar Hub (list | join | leave | up | status | logs | down | template | run)
   nektar peers          Alias for discovering peers, handles, and Hubs (` + "`nektar hub list`" + `)
   nektar publish        Publish a Memory tree or directory onto a verifiable bweb site
   nektar bweb           Manage bweb site hosting races & verification (terms | advertise | race | check | advertised)
   nektar domain-docs    Print custom-domain DNS + handle resolver setup instructions
   nektar policy         Manage operator spending policies (approve --preset buyer|seller|both | list | revoke)
-  nektar mcp            Stdio MCP bridge (auto-connects & auto-starts shared daemon)
+  nektar mcp            Stdio MCP bridge (auto-connects & auto-starts shared daemon for active network)
   nektar hook           Native Claude Code / Codex hooks (session-start | prefetch | verify-receipt)
   nektar doctor         Run full node health diagnosis (wallet, workflows, Hubs, peers & next steps)
   nektar check-mainnet  Verify Mainnet confirmation, dual-witness PoW headers, broadcaster & SpendGuard
   nektar status         Print node identity, wallet balance, Memories, policy hash & SpendGuard state
   nektar vault / bond   Manage on-chain agent vault & checkpoint bond covenants
-  nektar backup         Encrypted WAL-safe backups (now | verify | restore | status)
+  nektar backup         Encrypted WAL-safe backups (create | now | verify | restore | status)
   nektar service        Cross-platform OS daemon supervision (install | start | stop | restart | status | uninstall)
   nektar version        Print build version`)
 }
@@ -248,27 +254,111 @@ func buildJevMatcherFromEnv(network string) market.Matcher {
 	})
 }
 
-func defaultDataDir() string {
-	return defaultDataDirForNetwork(os.Getenv("NEKTAR_NETWORK"))
+const (
+	maxCapsuleFileBytes = 128 << 20 // 128 MiB pre-stat bound on .nkt capsules & AuditBundles
+	maxWasmFileBytes    = 32 << 20  // 32 MiB pre-stat bound on .wasm Box binaries
+)
+
+// registerNetworkFlags attaches consistent --network and --mainnet flags to fs.
+func registerNetworkFlags(fs *flag.FlagSet, defaultNet string) func() string {
+	netFlag := fs.String("network", defaultNet, "Network override (testnet|main|regtest|memory)")
+	mainnetFlag := fs.Bool("mainnet", false, "Shorthand for --network main")
+	return func() string {
+		if *mainnetFlag {
+			visitedNet := false
+			fs.Visit(func(f *flag.Flag) {
+				if f.Name == "network" {
+					visitedNet = true
+				}
+			})
+			if !visitedNet || strings.TrimSpace(*netFlag) == "" {
+				return "main"
+			}
+		}
+		return strings.TrimSpace(*netFlag)
+	}
 }
 
-// defaultDataDirForNetwork isolates BSV Mainnet into ~/.nektar/main when no explicit
-// NEKTAR_DATA_DIR is configured so testnet and mainnet wallets/SQLite databases never collide.
+func readBoundedFile(path string, maxBytes int64, kind string) ([]byte, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if st.IsDir() {
+		return nil, fmt.Errorf("%s %q is a directory", kind, path)
+	}
+	if st.Size() > maxBytes {
+		return nil, fmt.Errorf("%s %q size %d bytes exceeds maximum %d bytes (%d MiB)", kind, path, st.Size(), maxBytes, maxBytes>>20)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("%s %q exceeds maximum %d bytes (%d MiB)", kind, path, maxBytes, maxBytes>>20)
+	}
+	return raw, nil
+}
+
+func checkCapsulePathBounded(src string) error {
+	s := strings.TrimSpace(src)
+	if s == "" || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "chirp://") {
+		return nil
+	}
+	st, err := os.Stat(s)
+	if err != nil || st.IsDir() {
+		return nil
+	}
+	if st.Size() > maxCapsuleFileBytes {
+		return fmt.Errorf(".nkt capsule %q size %d bytes exceeds maximum %d bytes (%d MiB)", s, st.Size(), maxCapsuleFileBytes, maxCapsuleFileBytes>>20)
+	}
+	return nil
+}
+
+func defaultDataDir() string {
+	return defaultDataDirForNetwork("")
+}
+
+// defaultDataDirForNetwork isolates every BSV network into its own subdirectory under ~/.nektar/
+// (~/.nektar/main, ~/.nektar/test, ~/.nektar/regtest) with automatic legacy root Testnet migration.
 func defaultDataDirForNetwork(network string) string {
 	if v := strings.TrimSpace(os.Getenv("NEKTAR_DATA_DIR")); v != "" {
 		return v
 	}
-	home, _ := os.UserHomeDir()
-	base := filepath.Join(home, ".nektar")
-	if strings.EqualFold(strings.TrimSpace(network), "main") || strings.EqualFold(strings.TrimSpace(network), "mainnet") {
-		return filepath.Join(base, "main")
+	effectiveNet := core.ResolveEffectiveNetwork(network, "")
+	if effectiveNet == "testnet" {
+		_, _ = core.MigrateLegacyRootTestnetDir("")
 	}
-	return base
+	return core.ProfileDataDir("", effectiveNet)
 }
 
-// detectDaemon resolves a live Nektar daemon across explicit overrides or any active network
-// (~/.nektar/active-daemon.json, ~/.nektar/main, ~/.nektar) so Mainnet daemons are always found
-// by zero-flag CLI commands, MCP stdio bridges, and hooks.
+func shouldPersistActiveProfile(dataDirFlag, effectiveNet string) bool {
+	if core.NormalizeNetwork(effectiveNet) == "memory" || os.Getenv("NEKTAR_EPHEMERAL") == "1" {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv("NEKTAR_HOME")) != "" {
+		return true
+	}
+	return strings.TrimSpace(dataDirFlag) == "" && strings.TrimSpace(os.Getenv("NEKTAR_DATA_DIR")) == ""
+}
+
+func persistActiveNetworkProfile(effectiveNet, confirm string) error {
+	norm := core.NormalizeNetworkDefault(effectiveNet)
+	prev, _ := core.ReadActiveProfile("")
+	confirmedMain := prev.MainnetConfirm || (norm == "main" && strings.TrimSpace(confirm) == "I_UNDERSTAND")
+	return core.WriteActiveProfile("", core.ActiveProfile{
+		Network:        norm,
+		MainnetConfirm: confirmedMain,
+	})
+}
+
+// detectDaemon resolves a live Nektar daemon honoring explicit flags/env first, then the persisted
+// ~/.nektar/active-profile.json selector so Mainnet (:18420) and Testnet (:18430) never cross-route.
 func detectDaemon(dataDirFlag, networkFlag string) (*server.DaemonInfo, bool) {
 	if d := strings.TrimSpace(dataDirFlag); d != "" {
 		return server.DetectLiveDaemon(d)
@@ -282,7 +372,16 @@ func detectDaemon(dataDirFlag, networkFlag string) (*server.DaemonInfo, bool) {
 	if n := strings.TrimSpace(os.Getenv("NEKTAR_NETWORK")); n != "" {
 		return server.DetectLiveDaemon(defaultDataDirForNetwork(n))
 	}
-	return server.DetectAnyLiveDaemon("")
+	if prof, ok := core.ReadActiveProfile(""); ok && prof.Network != "" {
+		return server.DetectLiveDaemon(defaultDataDirForNetwork(prof.Network))
+	}
+	if info, ok := server.DetectLiveDaemon(defaultDataDirForNetwork("testnet")); ok {
+		return info, true
+	}
+	if info, ok := server.DetectLiveDaemon(defaultDataDirForNetwork("main")); ok {
+		return info, true
+	}
+	return server.DetectAnyLiveDaemon(defaultDataDirForNetwork("testnet"))
 }
 
 type runtimeBundle struct {
@@ -293,11 +392,75 @@ type runtimeBundle struct {
 	closeFn func()
 }
 
-func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, listenPort string) (*runtimeBundle, error) {
-	net := networkOverride
-	if net == "" {
-		net = envOr("NEKTAR_NETWORK", "testnet")
+func buildChainConfigForRuntime(net, dir string) chain.Config {
+	spec := core.SpecForNetwork(net)
+	maxFee := envUint64("NEKTAR_MAX_FEE_PER_TX", 0)
+	if maxFee == 0 {
+		maxFee = envUint64("NEKTAR_MAX_FEE_SATS_PER_TX", spec.MaxFeePerTx)
 	}
+	maxDay := envUint64("NEKTAR_MAX_SPEND_PER_DAY", 0)
+	if maxDay == 0 {
+		maxDay = envUint64("NEKTAR_MAX_SPEND_SATS_DAY", 0)
+	}
+	if maxDay == 0 {
+		maxDay = envUint64("NEKTAR_MAX_SPEND_SATS_PER_DAY", spec.MaxSpendDay)
+	}
+	minIntervalMs := envUint64("NEKTAR_MIN_BROADCAST_INTERVAL_MS", 0)
+	mainnetConfirm := strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
+	if mainnetConfirm == "" && net == "main" {
+		if prof, ok := core.ReadActiveProfile(""); ok && prof.Network == "main" && prof.MainnetConfirm {
+			mainnetConfirm = "I_UNDERSTAND"
+		}
+	}
+	return chain.Config{
+		Network:         net,
+		DataDir:         dir,
+		WalletMode:      envOr("NEKTAR_WALLET", "auto"),
+		WalletWireURL:   envOr("NEKTAR_WALLET_WIRE_URL", "http://127.0.0.1:3321"),
+		WalletProfile:   envOr("NEKTAR_WALLET_PROFILE", "standard"),
+		FeeRateSatPerKB: envUint64("NEKTAR_FEE_RATE_SAT_KB", 0),
+		HeaderSource:    strings.TrimSpace(os.Getenv("NEKTAR_HEADERS_SOURCE")),
+		ChainSpec:       os.Getenv("NEKTAR_CHAIN_SPEC"),
+		SettleSpec:      os.Getenv("NEKTAR_SETTLE_SPEC"),
+		SettleDepth:     int(envInt64("NEKTAR_SETTLE_DEPTH", 0)),
+		ArcadeKey:       os.Getenv("NEKTAR_ARCADE_KEY"),
+		RPCUser:         os.Getenv("NEKTAR_RPC_USER"),
+		RPCPass:         os.Getenv("NEKTAR_RPC_PASS"),
+		WoCKey:          os.Getenv("NEKTAR_WOC_KEY"),
+		MainnetConfirm:  mainnetConfirm,
+		SpendGuard: core.SpendGuardOpts{
+			MaxFeeSatsPerTx: maxFee,
+			MaxSpendSatsDay: maxDay,
+			MinInterval:     time.Duration(minIntervalMs) * time.Millisecond,
+			Burst:           spec.BroadcastBurst,
+		},
+	}
+}
+
+func resolveVerifyBaseURL(net, listenPort, rawPublicURL string) string {
+	if rawVerifyBase := strings.TrimSpace(os.Getenv("NEKTAR_VERIFY_BASE")); rawVerifyBase != "" {
+		return rawVerifyBase
+	}
+	if rawPublicURL != "" && !strings.Contains(rawPublicURL, "127.0.0.1") && !strings.Contains(rawPublicURL, "localhost") {
+		cleanPub := strings.TrimSuffix(rawPublicURL, "/v1/verify")
+		return cleanPub + "/verify#"
+	}
+	if relay := strings.TrimSpace(os.Getenv("NEKTAR_PUBLIC_VERIFY_RELAY")); relay != "" && strings.ToLower(relay) != "off" {
+		return relay
+	}
+	defPort := strings.TrimSpace(listenPort)
+	if defPort == "" || defPort == "0" {
+		defPort = core.DefaultPortForNetwork(net)
+	}
+	localListen := strings.TrimSpace(envOr("NEKTAR_HTTP_LISTEN", "127.0.0.1:"+defPort))
+	if strings.HasPrefix(localListen, ":") {
+		localListen = "127.0.0.1" + localListen
+	}
+	return "http://" + localListen + "/v1/verify"
+}
+
+func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, listenPort string) (*runtimeBundle, error) {
+	net := core.ResolveEffectiveNetwork(networkOverride, "")
 	dir := dataDirOverride
 	isEphemeral := os.Getenv("NEKTAR_EPHEMERAL") == "1"
 	if dir == "" {
@@ -325,77 +488,31 @@ func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, l
 		if lockErr != nil {
 			return nil, lockErr
 		}
+		if sErr := core.VerifyOrInitDataDirSentinel(dir, net); sErr != nil {
+			releaseLock()
+			return nil, sErr
+		}
 	}
 	db, err := store.Open(dbPath) //nolint:contextcheck // store.Open has no context parameter
 	if err != nil {
 		releaseLock()
 		return nil, err
 	}
-	maxFee := envUint64("NEKTAR_MAX_FEE_PER_TX", 0)
-	if maxFee == 0 {
-		maxFee = envUint64("NEKTAR_MAX_FEE_SATS_PER_TX", core.DefaultMaxFeeSatsPerTx)
-	}
-	maxDay := envUint64("NEKTAR_MAX_SPEND_PER_DAY", 0)
-	if maxDay == 0 {
-		maxDay = envUint64("NEKTAR_MAX_SPEND_SATS_DAY", 0)
-	}
-	if maxDay == 0 {
-		maxDay = envUint64("NEKTAR_MAX_SPEND_SATS_PER_DAY", core.DefaultMaxSpendSatsDay)
-	}
-	minIntervalMs := envUint64("NEKTAR_MIN_BROADCAST_INTERVAL_MS", 0)
-	hdrSrc := strings.TrimSpace(os.Getenv("NEKTAR_HEADERS_SOURCE"))
-	port, err := chain.Open(ctx, chain.Config{
-		Network:         net,
-		DataDir:         dir,
-		WalletMode:      envOr("NEKTAR_WALLET", "auto"),
-		WalletWireURL:   envOr("NEKTAR_WALLET_WIRE_URL", "http://127.0.0.1:3321"),
-		WalletProfile:   envOr("NEKTAR_WALLET_PROFILE", "standard"),
-		FeeRateSatPerKB: envUint64("NEKTAR_FEE_RATE_SAT_KB", 0),
-		HeaderSource:    hdrSrc,
-		ChainSpec:       os.Getenv("NEKTAR_CHAIN_SPEC"),
-		SettleSpec:      os.Getenv("NEKTAR_SETTLE_SPEC"),
-		SettleDepth:     int(envInt64("NEKTAR_SETTLE_DEPTH", 0)),
-		ArcadeKey:       os.Getenv("NEKTAR_ARCADE_KEY"),
-		RPCUser:         os.Getenv("NEKTAR_RPC_USER"),
-		RPCPass:         os.Getenv("NEKTAR_RPC_PASS"),
-		WoCKey:          os.Getenv("NEKTAR_WOC_KEY"),
-		MainnetConfirm:  os.Getenv("NEKTAR_MAINNET_CONFIRM"),
-		SpendGuard: core.SpendGuardOpts{
-			MaxFeeSatsPerTx: maxFee,
-			MaxSpendSatsDay: maxDay,
-			MinInterval:     time.Duration(minIntervalMs) * time.Millisecond,
-		},
-	})
+	port, err := chain.Open(ctx, buildChainConfigForRuntime(net, dir))
 	if err != nil {
 		_ = db.Close() //nolint:contextcheck // store.DB.Close has no context parameter
 		releaseLock()
 		return nil, err
 	}
-	objStore, err := bstack.NewFileObjectStore(dir)
+	rawPublicURL := strings.TrimRight(strings.TrimSpace(os.Getenv("NEKTAR_PUBLIC_URL")), "/")
+	objStore, err := bstack.OpenNativeBackendStore(filepath.Join(dir, "chirp"), rawPublicURL)
 	if err != nil {
 		_ = port.Close() //nolint:contextcheck // chain.Port.Close has no context parameter
 		_ = db.Close()   //nolint:contextcheck // store.DB.Close has no context parameter
 		releaseLock()
 		return nil, err
 	}
-	rawPublicURL := strings.TrimRight(strings.TrimSpace(os.Getenv("NEKTAR_PUBLIC_URL")), "/")
-	rawVerifyBase := strings.TrimSpace(os.Getenv("NEKTAR_VERIFY_BASE"))
-	localListen := strings.TrimSpace(envOr("NEKTAR_HTTP_LISTEN", "127.0.0.1:18420"))
-	if strings.HasPrefix(localListen, ":") {
-		localListen = "127.0.0.1" + localListen
-	}
-	verifyBase := "http://" + localListen + "/v1/verify"
-	switch {
-	case rawVerifyBase != "":
-		verifyBase = rawVerifyBase
-	case rawPublicURL != "" && !strings.Contains(rawPublicURL, "127.0.0.1") && !strings.Contains(rawPublicURL, "localhost"):
-		cleanPub := strings.TrimSuffix(rawPublicURL, "/v1/verify")
-		verifyBase = cleanPub + "/verify#"
-	default:
-		if relay := strings.TrimSpace(os.Getenv("NEKTAR_PUBLIC_VERIFY_RELAY")); relay != "" && strings.ToLower(relay) != "off" {
-			verifyBase = relay
-		}
-	}
+	verifyBase := resolveVerifyBaseURL(net, listenPort, rawPublicURL)
 	modelRelease := envOr("NEKTAR_MODEL_RELEASE", envOr("NEKTAR_MODEL_ID", Version))
 	jevClient, _, _ := buildJevClientFromEnv(net)
 	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), objStore, memory.Config{ //nolint:contextcheck // memory.New has no context parameter
@@ -465,10 +582,12 @@ func killActive(dataDir string) bool {
 		if _, err := os.Stat(filepath.Join(dataDir, "KILL")); err == nil {
 			return true
 		}
-		// Global emergency stop: if running isolated Mainnet under ~/.nektar/main, also honor parent ~/.nektar/KILL.
+		// Global emergency stop: if running isolated profile under ~/.nektar/<main|test|regtest>, also honor parent ~/.nektar/KILL.
 		clean := filepath.Clean(dataDir)
 		parent := filepath.Dir(clean)
-		if strings.EqualFold(filepath.Base(clean), "main") && strings.EqualFold(filepath.Base(parent), ".nektar") {
+		sub := strings.ToLower(filepath.Base(clean))
+		if (sub == "main" || sub == "test" || sub == "regtest") &&
+			(strings.EqualFold(filepath.Base(parent), ".nektar") || strings.EqualFold(parent, filepath.Clean(core.NektarBaseDir()))) {
 			if _, err := os.Stat(filepath.Join(parent, "KILL")); err == nil {
 				return true
 			}

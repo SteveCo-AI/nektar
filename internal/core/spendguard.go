@@ -49,10 +49,23 @@ type SpendGuardOpts struct {
 	MaxFeeSatsPerTx uint64        // per-tx miner fee ceiling (0 = DefaultMaxFeeSatsPerTx)
 	MaxSpendSatsDay uint64        // UTC daily spend ceiling (0 = NEKTAR_MAX_SPEND_SATS_DAY or DefaultMaxSpendSatsDay)
 	MinInterval     time.Duration // minimum spacing between broadcasts
+	Burst           int           // optional token-bucket burst when MinInterval > 0 (<=1 = strict spacing)
 	ReservationTTL  time.Duration // optional TTL for uncertain pre-broadcast reservations (0 = 15m default)
 	StatePath       string        // optional persisted daily spend ledger (append-only NDJSON, legacy JSON compatible)
 	Journal         SpendJournal  // optional fast WAL journal (takes precedence over StatePath when set)
 	Now             func() time.Time
+}
+
+// SpendAuditEvent is emitted to an optional observer (e.g. blogs session audit stream) on SpendGuard mutations.
+type SpendAuditEvent struct {
+	Op           string `json:"op"`
+	ResID        string `json:"resId,omitempty"`
+	TxID         string `json:"txid,omitempty"`
+	FeeSats      uint64 `json:"feeSats"`
+	SpendSats    uint64 `json:"spendSats"`
+	SpentToday   uint64 `json:"spentToday"`
+	ReservedSats uint64 `json:"reservedSats"`
+	Timestamp    int64  `json:"timestamp"`
 }
 
 // SpendRecord logs one admitted spend for operational auditing.
@@ -113,6 +126,9 @@ type SpendGuard struct {
 	maxFeePerTx    uint64
 	maxSpendDay    uint64
 	minInterval    time.Duration
+	burst          int
+	burstTokens    float64
+	lastTokenFill  time.Time
 	reservationTTL time.Duration
 	statePath      string
 	journal        SpendJournal
@@ -130,6 +146,28 @@ type SpendGuard struct {
 	usesWallClock  bool
 	corruptErr     error
 	preCheck       atomic.Pointer[func() error]
+	auditHook      atomic.Pointer[func(SpendAuditEvent)]
+}
+
+// SetAuditHook registers an optional non-blocking observer (e.g. LightBSV blogs stream) for SpendGuard events.
+func (g *SpendGuard) SetAuditHook(fn func(SpendAuditEvent)) {
+	if g == nil {
+		return
+	}
+	if fn == nil {
+		g.auditHook.Store(nil)
+		return
+	}
+	g.auditHook.Store(&fn)
+}
+
+func (g *SpendGuard) emitAudit(ev SpendAuditEvent) {
+	if g == nil {
+		return
+	}
+	if p := g.auditHook.Load(); p != nil && *p != nil {
+		(*p)(ev)
+	}
 }
 
 // SetPreCheck registers an optional fail-closed external pre-spend gate (e.g. autonomy Watchdog
@@ -181,16 +219,24 @@ func NewSpendGuard(opts SpendGuardOpts) *SpendGuard {
 	if resTTL <= 0 {
 		resTTL = DefaultReservationTTL
 	}
+	nowTime := nowFn()
+	initBurst := opts.Burst
+	if initBurst < 0 {
+		initBurst = 0
+	}
 	g := &SpendGuard{
 		maxFeePerTx:    maxFee,
 		maxSpendDay:    maxDay,
 		minInterval:    opts.MinInterval,
+		burst:          initBurst,
+		burstTokens:    float64(max(initBurst, 1)),
+		lastTokenFill:  nowTime,
 		reservationTTL: resTTL,
 		statePath:      opts.StatePath,
 		journal:        opts.Journal,
 		now:            nowFn,
 		usesWallClock:  usesWall,
-		dayKey:         nowFn().UTC().Format("2006-01-02"),
+		dayKey:         nowTime.UTC().Format("2006-01-02"),
 		txSpend:        make(map[string]uint64, 256),
 		reservations:   make(map[string]spendReservation, 64),
 	}
@@ -648,22 +694,69 @@ func (g *SpendGuard) checkLocked(now time.Time, feeSats, spendSats uint64) (uint
 		return 0, fmt.Errorf("%w: (spent=%d + reserved=%d [%d active] + request=%d > cap=%d sats)", ErrDailyCapExceeded, g.spentToday, g.reservedToday, len(g.reservations), totalSpend, g.maxSpendDay)
 	}
 	if g.minInterval > 0 {
-		lastActivity := g.effectiveLastBroadcastLocked()
-		if !lastActivity.IsZero() {
-			// Guard against backward wall-clock steps (e.g. NTP adjustment after restoring a disk timestamp):
-			// negative elapsed duration MUST NOT deadlock broadcasts indefinitely (DDIA Ch. 8).
-			if elapsed := now.Sub(lastActivity); elapsed >= 0 && elapsed < g.minInterval {
-				rem := (g.minInterval - elapsed).Round(time.Millisecond)
+		if g.burst > 1 {
+			g.refillBurstTokensLocked(now)
+			if g.burstTokens < 1.0 {
+				need := (1.0 - g.burstTokens) * float64(g.minInterval)
+				rem := time.Duration(need).Round(time.Millisecond)
+				if rem <= 0 {
+					rem = time.Millisecond
+				}
 				return 0, fmt.Errorf("%w (retry after %s)", ErrMinInterval, rem)
+			}
+		} else {
+			lastActivity := g.effectiveLastBroadcastLocked()
+			if !lastActivity.IsZero() {
+				// Guard against backward wall-clock steps (e.g. NTP adjustment after restoring a disk timestamp):
+				// negative elapsed duration MUST NOT deadlock broadcasts indefinitely (DDIA Ch. 8).
+				if elapsed := now.Sub(lastActivity); elapsed >= 0 && elapsed < g.minInterval {
+					rem := (g.minInterval - elapsed).Round(time.Millisecond)
+					return 0, fmt.Errorf("%w (retry after %s)", ErrMinInterval, rem)
+				}
 			}
 		}
 	}
 	return totalSpend, nil
 }
 
+func (g *SpendGuard) refillBurstTokensLocked(now time.Time) {
+	if g.burst <= 1 || g.minInterval <= 0 {
+		return
+	}
+	if g.lastTokenFill.IsZero() || now.Before(g.lastTokenFill) {
+		g.lastTokenFill = now
+		return
+	}
+	elapsed := now.Sub(g.lastTokenFill)
+	if elapsed <= 0 {
+		return
+	}
+	add := float64(elapsed) / float64(g.minInterval)
+	g.burstTokens = min(float64(g.burst), g.burstTokens+add)
+	g.lastTokenFill = now
+}
+
+func (g *SpendGuard) consumeBurstTokenLocked(now time.Time) {
+	if g.burst <= 1 || g.minInterval <= 0 {
+		return
+	}
+	g.refillBurstTokensLocked(now)
+	if g.burstTokens >= 1.0 {
+		g.burstTokens -= 1.0
+	} else {
+		g.burstTokens = 0
+	}
+}
+
 func (g *SpendGuard) paceMinIntervalLocked(now *time.Time) {
 	if !g.usesWallClock || g.minInterval <= 0 || g.minInterval > 250*time.Millisecond {
 		return
+	}
+	if g.burst > 1 {
+		g.refillBurstTokensLocked(*now)
+		if g.burstTokens >= 1.0 {
+			return
+		}
 	}
 	for range 4 {
 		lastActivity := g.effectiveLastBroadcastLocked()
@@ -703,6 +796,7 @@ func (g *SpendGuard) Reserve(feeSats, spendSats uint64) (string, error) {
 	prevReserved := g.reservedToday
 	g.reservations[id] = spendReservation{amount: totalSpend, dayKey: g.dayKey, createdAt: now}
 	g.reservedToday = addSaturatingUint64(g.reservedToday, totalSpend)
+	g.consumeBurstTokenLocked(now)
 	if err := g.appendEntryLocked(spendLogEntry{
 		Op:        "res",
 		Day:       g.dayKey,
@@ -716,6 +810,10 @@ func (g *SpendGuard) Reserve(feeSats, spendSats uint64) (string, error) {
 		g.reservedToday = prevReserved
 		return "", err
 	}
+	g.emitAudit(SpendAuditEvent{
+		Op: "res", ResID: id, FeeSats: feeSats, SpendSats: totalSpend,
+		SpentToday: g.spentToday, ReservedSats: g.reservedToday, Timestamp: now.Unix(),
+	})
 	return id, nil
 }
 
@@ -770,7 +868,7 @@ func (g *SpendGuard) CommitReservation(resID, txid string, actualFee, actualSpen
 	if txid != "" {
 		g.txSpend[txid] = totalSpend
 	}
-	return g.appendEntryLocked(spendLogEntry{
+	if err := g.appendEntryLocked(spendLogEntry{
 		Op:        "commit",
 		Day:       g.dayKey,
 		ResID:     resID,
@@ -778,7 +876,14 @@ func (g *SpendGuard) CommitReservation(resID, txid string, actualFee, actualSpen
 		FeeSats:   actualFee,
 		SpendSats: totalSpend,
 		TS:        now.Unix(),
+	}); err != nil {
+		return err
+	}
+	g.emitAudit(SpendAuditEvent{
+		Op: "commit", ResID: resID, TxID: txid, FeeSats: actualFee, SpendSats: totalSpend,
+		SpentToday: g.spentToday, ReservedSats: g.reservedToday, Timestamp: now.Unix(),
 	})
+	return nil
 }
 
 // Check validates caps without mutating spentToday (safe for pre-build fast-fail checks).
@@ -833,6 +938,7 @@ func (g *SpendGuard) CheckAndRecord(txid string, feeSats, spendSats uint64) erro
 	if txid != "" {
 		g.txSpend[txid] = totalSpend
 	}
+	g.consumeBurstTokenLocked(now)
 	if err := g.appendEntryLocked(spendLogEntry{
 		Op:        "rec",
 		Day:       g.dayKey,
@@ -853,6 +959,10 @@ func (g *SpendGuard) CheckAndRecord(txid string, feeSats, spendSats uint64) erro
 		}
 		return err
 	}
+	g.emitAudit(SpendAuditEvent{
+		Op: "rec", TxID: txid, FeeSats: feeSats, SpendSats: totalSpend,
+		SpentToday: g.spentToday, ReservedSats: g.reservedToday, Timestamp: now.Unix(),
+	})
 	return nil
 }
 
@@ -907,11 +1017,23 @@ func (g *SpendGuard) MinInterval() time.Duration {
 func (g *SpendGuard) RemainingInterval() time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	lastActivity := g.effectiveLastBroadcastLocked()
-	if g.minInterval <= 0 || lastActivity.IsZero() {
+	if g.minInterval <= 0 {
 		return 0
 	}
-	if rem := g.minInterval - g.now().Sub(lastActivity); rem > 0 {
+	now := g.now()
+	if g.burst > 1 {
+		g.refillBurstTokensLocked(now)
+		if g.burstTokens >= 1.0 {
+			return 0
+		}
+		need := (1.0 - g.burstTokens) * float64(g.minInterval)
+		return time.Duration(need)
+	}
+	lastActivity := g.effectiveLastBroadcastLocked()
+	if lastActivity.IsZero() {
+		return 0
+	}
+	if rem := g.minInterval - now.Sub(lastActivity); rem > 0 {
 		return rem
 	}
 	return 0
@@ -923,4 +1045,37 @@ func (g *SpendGuard) Stats() (spentToday, maxDay, maxFee uint64, count int) {
 	defer g.mu.Unlock()
 	g.rollDayLocked(g.now())
 	return g.spentToday, g.maxSpendDay, g.maxFeePerTx, g.txCount
+}
+
+// ReservedToday returns currently active pre-broadcast reserved satoshis.
+func (g *SpendGuard) ReservedToday() uint64 {
+	if g == nil {
+		return 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.rollDayLocked(g.now())
+	return g.reservedToday
+}
+
+// SetLimits updates per-tx fee and UTC daily spend ceilings atomically at runtime.
+func (g *SpendGuard) SetLimits(maxFeePerTx, maxSpendDay uint64) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if maxFeePerTx > 0 {
+		g.maxFeePerTx = maxFeePerTx
+	}
+	if maxSpendDay > 0 {
+		g.maxSpendDay = maxSpendDay
+	}
+	spent := g.spentToday
+	res := g.reservedToday
+	now := g.now().Unix()
+	g.mu.Unlock()
+	g.emitAudit(SpendAuditEvent{
+		Op: "set_limits", FeeSats: maxFeePerTx, SpendSats: maxSpendDay,
+		SpentToday: spent, ReservedSats: res, Timestamp: now,
+	})
 }

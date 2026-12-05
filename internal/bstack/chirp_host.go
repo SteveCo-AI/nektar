@@ -1,0 +1,951 @@
+package bstack
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bcommon/chirp"
+	"github.com/lightwebinc/bcommon/heldpay"
+	"github.com/lightwebinc/bstore/auth104"
+	"github.com/lightwebinc/bstore/storerec"
+
+	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/policy"
+)
+
+const (
+	defaultUploadSessionLife     = 30 * time.Minute
+	maxUploadSessionsGlobal      = 64
+	maxUploadSessionsPerIdentity = 4
+	maxUploadSessionsPerSubnet   = 8
+	maxUploadObjectsSession      = 1 << 14
+	defaultMaxUnclaimedBytes     = 512 << 20 // 512 MiB staged pool cap on embedded hub
+	DefaultBstoreFreeTierBytes   = 64 << 10  // 64 KiB free tier for small capsules
+)
+
+// ChirpQuotaConfig configures disk, staging, PoW, and free-tier upload gates on ChirpHost.
+type ChirpQuotaConfig struct {
+	MinDiskFreeBytes     uint64
+	MinDiskFreeRatio     float64
+	MaxUnclaimedBytes    uint64
+	FreeTierMaxBytes     uint64 // when > 0, closures > FreeTierMaxBytes require X-BSV-Payment or X-Nektar-PoW
+	UploadPoWBits        int    // when > 0, requires stateless Hashcash X-Nektar-PoW on POST /chirp/v1/uploads
+	 EnforcePaidAboveFree bool
+}
+
+type chirpUploadSession struct {
+	id          string
+	owner       string
+	subnetKey   string
+	maxDeclared uint64
+	stagedBytes uint64
+	expires     time.Time
+	objects     map[[32]byte]uint64
+	committed   map[[32]byte]bool
+}
+
+// ChirpHost serves LightBSV's standard BRC-104 + BRC-167 CHIRP upload session and 3-segment
+// object endpoints (`POST /.well-known/auth`, `POST /chirp/v1/uploads`,
+// `PUT|HEAD /chirp/v1/uploads/{id}/objects/{object}`, `POST /chirp/v1/uploads/{id}/commit`,
+// and `GET|HEAD|OPTIONS /chirp/v1/{root}/objects/{object}`) backed by `bstore/backend.Native`.
+type ChirpHost struct {
+	dir         string
+	ownsTempDir bool
+	baseURL     string
+	store       *NativeBackendStore
+	auth        *auth104.Server
+	mux         *http.ServeMux
+
+	mu                sync.RWMutex
+	uploads           map[string]*chirpUploadSession
+	holdings          map[[32]byte]map[[32]byte]bool
+	totalUnclaimed    uint64
+	deny              *policy.DenyList
+	quotas            ChirpQuotaConfig
+}
+
+// NewChirpHost opens or creates a BRC-104/167 CHIRP host under dir (or a temporary directory if dir == "").
+func NewChirpHost(ctx context.Context, dir, baseURL string, walletIfc auth104.Wallet) (*ChirpHost, error) {
+	ownsTemp := false
+	if strings.TrimSpace(dir) == "" {
+		td, err := os.MkdirTemp("", "nektar-chirp-host-*")
+		if err != nil {
+			return nil, fmt.Errorf("chirp host: temp dir: %w", err)
+		}
+		dir = td
+		ownsTemp = true
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("chirp host: mkdir: %w", err)
+	}
+
+	if walletIfc == nil {
+		pw, err := loadOrCreateChirpHostWallet(filepath.Join(dir, "identity.hex"))
+		if err != nil {
+			if ownsTemp {
+				_ = os.RemoveAll(dir)
+			}
+			return nil, err
+		}
+		walletIfc = pw
+	}
+
+	store, err := OpenNativeBackendStore(filepath.Join(dir, "store"), strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+	if err != nil {
+		if ownsTemp {
+			_ = os.RemoveAll(dir)
+		}
+		return nil, err
+	}
+
+	authSrv, err := auth104.New(ctx, auth104.Config{
+		Wallet:     walletIfc,
+		Handshakes: auth104.Budget{Rate: 50, Burst: 100},
+		PerAddress: auth104.Budget{Rate: 50, Burst: 100},
+		Responses:  auth104.Budget{Rate: 250, Burst: 500},
+	})
+	if err != nil {
+		if ownsTemp {
+			_ = os.RemoveAll(dir)
+		}
+		return nil, fmt.Errorf("chirp host: auth104: %w", err)
+	}
+
+	h := &ChirpHost{
+		dir:         dir,
+		ownsTempDir: ownsTemp,
+		baseURL:     strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		store:       store,
+		auth:        authSrv,
+		uploads:     make(map[string]*chirpUploadSession),
+		holdings:    make(map[[32]byte]map[[32]byte]bool),
+		quotas: ChirpQuotaConfig{
+			MinDiskFreeBytes:  256 << 20,
+			MinDiskFreeRatio:  0.02,
+			MaxUnclaimedBytes: defaultMaxUnclaimedBytes,
+			FreeTierMaxBytes:  DefaultBstoreFreeTierBytes,
+		},
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "roots"), 0o700); err != nil {
+		if ownsTemp {
+			_ = os.RemoveAll(dir)
+		}
+		return nil, err
+	}
+	h.replayHeldRoots()
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	h.mux = mux
+	return h, nil
+}
+
+func loadOrCreateChirpHostWallet(keyPath string) (*sdkwallet.ProtoWallet, error) {
+	var priv *ec.PrivateKey
+	if raw, err := os.ReadFile(keyPath); err == nil {
+		if kb, dErr := hex.DecodeString(strings.TrimSpace(string(raw))); dErr == nil && len(kb) == 32 {
+			priv, _ = ec.PrivateKeyFromBytes(kb)
+		}
+	}
+	if priv == nil {
+		var err error
+		priv, err = ec.NewPrivateKey()
+		if err != nil {
+			return nil, fmt.Errorf("chirp host: generate key: %w", err)
+		}
+		_ = os.WriteFile(keyPath, []byte(hex.EncodeToString(priv.Serialize())), 0o600)
+		_ = core.HardenSecretFileACL(keyPath)
+	}
+	return sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+		PrivateKey: priv,
+	})
+}
+
+// SetDenyList wires a hot-reloaded operator takedown denylist (`HTTP 451`) onto ChirpHost.
+func (h *ChirpHost) SetDenyList(dl *policy.DenyList) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.deny = dl
+	h.mu.Unlock()
+}
+
+// SetQuotaConfig updates ChirpHost's disk circuit breaker, staging pool cap, PoW, and free-tier rules.
+func (h *ChirpHost) SetQuotaConfig(q ChirpQuotaConfig) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.quotas = q
+	h.mu.Unlock()
+}
+
+func (h *ChirpHost) sweepExpiredUploadsLocked(now time.Time) [][32]byte {
+	var orphanObjs [][32]byte
+	for id, old := range h.uploads {
+		if !now.After(old.expires) {
+			continue
+		}
+		if h.totalUnclaimed >= old.stagedBytes {
+			h.totalUnclaimed -= old.stagedBytes
+		} else {
+			h.totalUnclaimed = 0
+		}
+		if len(old.committed) == 0 {
+			for obj := range old.objects {
+				if !h.isHeldAnywhereLocked(obj) {
+					orphanObjs = append(orphanObjs, obj)
+				}
+			}
+		}
+		delete(h.uploads, id)
+	}
+	return orphanObjs
+}
+
+func (h *ChirpHost) replayHeldRoots() {
+	ents, err := os.ReadDir(filepath.Join(h.dir, "roots"))
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		rootHex := strings.TrimSuffix(e.Name(), ".json")
+		rb, dErr := hex.DecodeString(rootHex)
+		if dErr != nil || len(rb) != 32 {
+			continue
+		}
+		raw, rErr := os.ReadFile(filepath.Join(h.dir, "roots", e.Name()))
+		if rErr != nil {
+			continue
+		}
+		var objHexes []string
+		if json.Unmarshal(raw, &objHexes) != nil || len(objHexes) == 0 {
+			continue
+		}
+		var root [32]byte
+		copy(root[:], rb)
+		set := make(map[[32]byte]bool, len(objHexes))
+		for _, oh := range objHexes {
+			ob, oErr := hex.DecodeString(oh)
+			if oErr == nil && len(ob) == 32 {
+				var obj [32]byte
+				copy(obj[:], ob)
+				set[obj] = true
+			}
+		}
+		if len(set) > 0 {
+			h.holdings[root] = set
+		}
+	}
+}
+
+func (h *ChirpHost) persistHeldRoot(root [32]byte, set map[[32]byte]bool) error {
+	hexes := make([]string, 0, len(set))
+	for obj := range set {
+		hexes = append(hexes, hex.EncodeToString(obj[:]))
+	}
+	raw, err := json.Marshal(hexes)
+	if err != nil {
+		return err
+	}
+	p := filepath.Join(h.dir, "roots", hex.EncodeToString(root[:])+".json")
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, p)
+}
+
+// Store returns the underlying NativeBackendStore.
+func (h *ChirpHost) Store() *NativeBackendStore {
+	if h == nil {
+		return nil
+	}
+	return h.store
+}
+
+// Close releases temporary directory resources when owned by ChirpHost.
+func (h *ChirpHost) Close() error {
+	if h != nil && h.ownsTempDir && h.dir != "" {
+		return os.RemoveAll(h.dir)
+	}
+	return nil
+}
+
+// ServeHTTP implements http.Handler for standalone test servers.
+func (h *ChirpHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mux.ServeHTTP(w, r)
+}
+
+// RegisterRoutes mounts BRC-104 handshake, BRC-167 upload sessions, and 3-segment object reads onto mux.
+func (h *ChirpHost) RegisterRoutes(mux *http.ServeMux) {
+	if h == nil || mux == nil {
+		return
+	}
+	mux.HandleFunc(auth104.HandshakePath, h.auth.Handshake)
+	mux.HandleFunc("/chirp/v1/uploads", h.handleUploadCreate)
+	mux.HandleFunc("/chirp/v1/uploads/", h.handleUploadSession)
+	mux.HandleFunc("/chirp/v1/", h.handleGetObject)
+}
+
+func (h *ChirpHost) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		auth104.Write(w, auth104.Error(http.StatusMethodNotAllowed, "ERR_METHOD", "uploads is a POST"))
+		return
+	}
+	h.mu.RLock()
+	q := h.quotas
+	dl := h.deny
+	h.mu.RUnlock()
+	if err := core.CheckDiskCircuitBreaker(h.dir, q.MinDiskFreeBytes, q.MinDiskFreeRatio); err != nil {
+		auth104.Write(w, auth104.Error(http.StatusInsufficientStorage, "ERR_DISK_FULL", err.Error()))
+		return
+	}
+	if q.UploadPoWBits > 0 {
+		now := time.Now()
+		if pErr := core.VerifyPoWSolution(core.ProcessHMACSalt(), "chirp-upload", q.UploadPoWBits, r.Header.Get("X-Nektar-PoW"), now); pErr != nil {
+			chal := core.IssuePoWChallenge(core.ProcessHMACSalt(), "chirp-upload", q.UploadPoWBits, now)
+			w.Header().Set("X-Nektar-PoW-Challenge", chal)
+			auth104.Write(w, auth104.Error(http.StatusTooManyRequests, "ERR_POW_REQUIRED", "solve X-Nektar-PoW-Challenge in X-Nektar-PoW header"))
+			return
+		}
+	}
+	subnetKey := core.ClientSubnetSybilKey(r, core.TrustedProxiesFromEnv(), core.ProcessHMACSalt())
+	h.auth.Serve(w, r, 4<<10, func(_ context.Context, reqHTTP *http.Request, body []byte, who *auth104.Caller) auth104.Reply {
+		if who == nil {
+			return auth104.Error(http.StatusUnauthorized, "ERR_AUTH_REQUIRED", "an upload session is opened over BRC-104 authentication")
+		}
+		if dl != nil {
+			if reason, blocked := dl.Check(policy.DenyKindPubKey, who.Hex); blocked {
+				return auth104.Error(http.StatusUnavailableForLegalReasons, "ERR_BLOCKED", reason)
+			}
+		}
+		var req struct {
+			RetentionSeconds string  `json:"retentionSeconds"`
+			LogicalLength    *string `json:"logicalLength"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			return auth104.Error(http.StatusBadRequest, "ERR_BAD_REQUEST", "the body is not {retentionSeconds, logicalLength}")
+		}
+		if v, err := strconv.ParseUint(req.RetentionSeconds, 10, 64); err != nil || v == 0 {
+			return auth104.Error(http.StatusBadRequest, "ERR_BAD_REQUEST", "retentionSeconds is a positive decimal string")
+		}
+		var declared uint64
+		if req.LogicalLength != nil {
+			v, err := strconv.ParseUint(*req.LogicalLength, 10, 64)
+			if err != nil {
+				return auth104.Error(http.StatusBadRequest, "ERR_BAD_REQUEST", "logicalLength is null or a decimal string")
+			}
+			if v > MaxChirpTotalBytes {
+				return auth104.Error(http.StatusRequestEntityTooLarge, "ERR_TOO_LARGE", "the object exceeds maximum closure size")
+			}
+			declared = v
+		}
+		if q.EnforcePaidAboveFree && q.FreeTierMaxBytes > 0 && (declared == 0 || declared > q.FreeTierMaxBytes) {
+			if strings.TrimSpace(reqHTTP.Header.Get("X-BSV-Payment")) == "" {
+				return auth104.Error(http.StatusPaymentRequired, "ERR_PAYMENT_REQUIRED",
+					fmt.Sprintf("free bstore tier is capped at %d bytes; provide BRC-105 X-BSV-Payment for larger closures", q.FreeTierMaxBytes))
+			}
+		}
+		now := time.Now()
+		ownerLower := strings.ToLower(who.Hex)
+		var idBuf [16]byte
+		_, _ = rand.Read(idBuf[:])
+		sess := &chirpUploadSession{
+			id:          hex.EncodeToString(idBuf[:]),
+			owner:       ownerLower,
+			subnetKey:   subnetKey,
+			maxDeclared: declared,
+			expires:     now.Add(defaultUploadSessionLife),
+			objects:     make(map[[32]byte]uint64),
+			committed:   make(map[[32]byte]bool),
+		}
+		h.mu.Lock()
+		orphans := h.sweepExpiredUploadsLocked(now)
+		var ownerOpen, subnetOpen int
+		for _, active := range h.uploads {
+			if active.owner == ownerLower {
+				ownerOpen++
+			}
+			if subnetKey != "" && active.subnetKey == subnetKey {
+				subnetOpen++
+			}
+		}
+		if len(h.uploads) >= maxUploadSessionsGlobal || ownerOpen >= maxUploadSessionsPerIdentity || subnetOpen >= maxUploadSessionsPerSubnet {
+			h.mu.Unlock()
+			for _, obj := range orphans {
+				_ = h.store.DeleteObject(obj)
+			}
+			return auth104.Error(http.StatusTooManyRequests, "ERR_RATE_LIMITED", "upload session quota exceeded for identity or subnet")
+		}
+		if q.MaxUnclaimedBytes > 0 && h.totalUnclaimed >= q.MaxUnclaimedBytes {
+			h.mu.Unlock()
+			for _, obj := range orphans {
+				_ = h.store.DeleteObject(obj)
+			}
+			return auth104.Error(http.StatusTooManyRequests, "ERR_STAGING_FULL", "unclaimed upload staging pool is full")
+		}
+		h.uploads[sess.id] = sess
+		h.mu.Unlock()
+		for _, obj := range orphans {
+			_ = h.store.DeleteObject(obj)
+		}
+		return auth104.JSON(http.StatusCreated, map[string]string{
+			"uploadId":         sess.id,
+			"stagingExpiresAt": strconv.FormatInt(sess.expires.Unix(), 10),
+		})
+	})
+}
+
+func (h *ChirpHost) getSession(id, ownerHex string) *chirpUploadSession {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	sess := h.uploads[id]
+	if sess == nil || !strings.EqualFold(sess.owner, ownerHex) || time.Now().After(sess.expires) {
+		return nil
+	}
+	return sess
+}
+
+func (h *ChirpHost) handleUploadSession(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/chirp/v1/uploads/")
+	parts := strings.Split(rest, "/")
+	switch {
+	case len(parts) == 3 && parts[1] == "objects" && (r.Method == http.MethodPut || r.Method == http.MethodHead):
+		obj, err := chirp.ParseIdentifier(parts[2])
+		if err != nil {
+			auth104.Write(w, auth104.Error(http.StatusNotFound, "ERR_NOT_FOUND", "not an object identifier"))
+			return
+		}
+		h.auth.Serve(w, r, MaxChirpObjectBytes, func(_ context.Context, r *http.Request, body []byte, who *auth104.Caller) auth104.Reply {
+			return h.uploadObject(r.Method, parts[0], obj, body, who)
+		})
+	case len(parts) == 2 && parts[1] == "commit" && r.Method == http.MethodPost:
+		h.auth.Serve(w, r, 4<<10, func(_ context.Context, r *http.Request, body []byte, who *auth104.Caller) auth104.Reply {
+			return h.uploadCommit(r, parts[0], body, who)
+		})
+	default:
+		auth104.Write(w, auth104.Error(http.StatusNotFound, "ERR_NOT_FOUND", "no such upload route"))
+	}
+}
+
+func (h *ChirpHost) uploadObject(method, id string, obj [32]byte, body []byte, who *auth104.Caller) auth104.Reply {
+	if who == nil {
+		return auth104.Error(http.StatusUnauthorized, "ERR_AUTH_REQUIRED", "uploads are over BRC-104 authentication")
+	}
+	h.mu.RLock()
+	dl := h.deny
+	q := h.quotas
+	h.mu.RUnlock()
+	if dl != nil {
+		objHex := hex.EncodeToString(obj[:])
+		if reason, blocked := dl.Check(policy.DenyKindSHA256, objHex); blocked {
+			return auth104.Error(http.StatusUnavailableForLegalReasons, "ERR_BLOCKED", reason)
+		}
+		if reason, blocked := dl.Check(policy.DenyKindRoot, objHex); blocked {
+			return auth104.Error(http.StatusUnavailableForLegalReasons, "ERR_BLOCKED", reason)
+		}
+	}
+	sess := h.getSession(id, who.Hex)
+	if sess == nil {
+		return auth104.Error(http.StatusNotFound, "ERR_NOT_FOUND", "no such upload session for this identity")
+	}
+	if method == http.MethodHead {
+		h.mu.RLock()
+		_, has := sess.objects[obj]
+		h.mu.RUnlock()
+		if has && h.store.Has(obj) {
+			return auth104.Reply{Status: http.StatusOK}
+		}
+		return auth104.Reply{Status: http.StatusNotFound}
+	}
+	if err := core.CheckDiskCircuitBreaker(h.dir, q.MinDiskFreeBytes, q.MinDiskFreeRatio); err != nil {
+		return auth104.Error(http.StatusInsufficientStorage, "ERR_DISK_FULL", err.Error())
+	}
+	if sha256.Sum256(body) != obj {
+		return auth104.Error(http.StatusUnprocessableEntity, "ERR_DIGEST", "the body does not hash to the object identifier")
+	}
+	bodyLen := uint64(len(body))
+	h.mu.RLock()
+	full := len(sess.objects) >= maxUploadObjectsSession
+	_, had := sess.objects[obj]
+	nextSessBytes := sess.stagedBytes + bodyLen
+	nextGlobalBytes := h.totalUnclaimed + bodyLen
+	h.mu.RUnlock()
+	if full && !had {
+		return auth104.Error(http.StatusRequestEntityTooLarge, "ERR_TOO_LARGE", "session object limit reached")
+	}
+	if !had {
+		if nextSessBytes > MaxChirpTotalBytes {
+			return auth104.Error(http.StatusRequestEntityTooLarge, "ERR_TOO_LARGE", "session staged bytes exceed max closure size")
+		}
+		if q.EnforcePaidAboveFree && q.FreeTierMaxBytes > 0 && sess.maxDeclared <= q.FreeTierMaxBytes && nextSessBytes > q.FreeTierMaxBytes+4096 {
+			return auth104.Error(http.StatusPaymentRequired, "ERR_PAYMENT_REQUIRED", "staged bytes exceed unpaid free-tier quota")
+		}
+		if q.MaxUnclaimedBytes > 0 && nextGlobalBytes > q.MaxUnclaimedBytes {
+			return auth104.Error(http.StatusTooManyRequests, "ERR_STAGING_FULL", "unclaimed upload staging pool exhausted")
+		}
+	}
+	status := http.StatusCreated
+	if h.store.Has(obj) {
+		status = http.StatusNoContent
+	} else if err := h.store.PutObject(obj, body); err != nil {
+		if errors.Is(err, core.ErrInsufficientDiskSpace) {
+			return auth104.Error(http.StatusInsufficientStorage, "ERR_DISK_FULL", err.Error())
+		}
+		return auth104.Error(http.StatusInternalServerError, "ERR_STORE", err.Error())
+	}
+	h.mu.Lock()
+	if _, existed := sess.objects[obj]; !existed {
+		sess.objects[obj] = bodyLen
+		sess.stagedBytes += bodyLen
+		h.totalUnclaimed += bodyLen
+	}
+	h.mu.Unlock()
+	return auth104.Reply{Status: status}
+}
+
+func (h *ChirpHost) uploadCommit(r *http.Request, id string, body []byte, who *auth104.Caller) auth104.Reply {
+	if who == nil {
+		return auth104.Error(http.StatusUnauthorized, "ERR_AUTH_REQUIRED", "uploads are over BRC-104 authentication")
+	}
+	sess := h.getSession(id, who.Hex)
+	if sess == nil {
+		return auth104.Error(http.StatusNotFound, "ERR_NOT_FOUND", "no such upload session for this identity")
+	}
+	var req struct {
+		RootIdentifier string `json:"rootIdentifier"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return auth104.Error(http.StatusBadRequest, "ERR_BAD_REQUEST", "the body is not {rootIdentifier}")
+	}
+	root, err := chirp.ParseIdentifier(req.RootIdentifier)
+	if err != nil {
+		return auth104.Error(http.StatusBadRequest, "ERR_BAD_REQUEST", "rootIdentifier is not a UHRP identifier")
+	}
+	h.mu.RLock()
+	dl := h.deny
+	h.mu.RUnlock()
+	if dl != nil {
+		rootHex := hex.EncodeToString(root[:])
+		if reason, blocked := dl.Check(policy.DenyKindRoot, rootHex); blocked {
+			return auth104.Error(http.StatusUnavailableForLegalReasons, "ERR_BLOCKED", reason)
+		}
+		if reason, blocked := dl.Check(policy.DenyKindSHA256, rootHex); blocked {
+			return auth104.Error(http.StatusUnavailableForLegalReasons, "ERR_BLOCKED", reason)
+		}
+	}
+
+	closureSet := make(map[[32]byte]bool)
+	fetch := func(obj [32]byte) ([]byte, error) {
+		h.mu.RLock()
+		_, staged := sess.objects[obj]
+		held := h.isHeldAnywhereLocked(obj)
+		h.mu.RUnlock()
+		if !staged && !held {
+			return nil, errors.New("not staged in this session")
+		}
+		raw, gErr := h.store.GetObject(obj)
+		if gErr != nil {
+			return nil, gErr
+		}
+		closureSet[obj] = true
+		return raw, nil
+	}
+	if _, vErr := storerec.VerifyCHIRP(root, fetch); vErr != nil {
+		return auth104.Error(http.StatusUnprocessableEntity, "ERR_CLOSURE", vErr.Error())
+	}
+
+	h.mu.Lock()
+	if len(sess.committed) == 0 {
+		if h.totalUnclaimed >= sess.stagedBytes {
+			h.totalUnclaimed -= sess.stagedBytes
+		} else {
+			h.totalUnclaimed = 0
+		}
+		sess.stagedBytes = 0
+	}
+	sess.committed[root] = true
+	h.holdings[root] = closureSet
+	h.mu.Unlock()
+	_ = h.persistHeldRoot(root, closureSet)
+
+	locBase := h.baseURL
+	if locBase == "" && r != nil && r.Host != "" {
+		scheme := "http"
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		locBase = scheme + "://" + r.Host
+	}
+	return auth104.JSON(http.StatusCreated, map[string]any{
+		"chirpURL":           chirp.URL(root),
+		"uhrpURL":            "uhrp://" + req.RootIdentifier,
+		"hostedFileLocation": ChirpObjectURL(locBase, root, root),
+		"expiryTime":         uint64(time.Now().Add(30 * 24 * time.Hour).Unix()),
+	})
+}
+
+func (h *ChirpHost) isHeldAnywhereLocked(obj [32]byte) bool {
+	for _, set := range h.holdings {
+		if set[obj] {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *ChirpHost) handleGetObject(w http.ResponseWriter, r *http.Request) {
+	h.mu.RLock()
+	dl := h.deny
+	h.mu.RUnlock()
+	if dl != nil {
+		rest := strings.TrimPrefix(r.URL.Path, "/chirp/v1/")
+		parts := strings.Split(rest, "/")
+		for _, seg := range parts {
+			if seg == "" || seg == "objects" {
+				continue
+			}
+			if parsed, err := chirp.ParseIdentifier(seg); err == nil {
+				hx := hex.EncodeToString(parsed[:])
+				if reason, blocked := dl.Check(policy.DenyKindSHA256, hx); blocked {
+					dl.WriteHTTP451(w, reason)
+					return
+				}
+				if reason, blocked := dl.Check(policy.DenyKindRoot, hx); blocked {
+					dl.WriteHTTP451(w, reason)
+					return
+				}
+			}
+		}
+	}
+	serveChirpThreeSegment(w, r, h.store, func(root, obj [32]byte) bool {
+		h.mu.RLock()
+		set := h.holdings[root]
+		ok := set != nil && set[obj]
+		h.mu.RUnlock()
+		return ok
+	})
+}
+
+// TombstoneHash purges root or object hash from ChirpHost memory & disk when an operator issues a takedown.
+func (h *ChirpHost) TombstoneHash(hash [32]byte) {
+	if h == nil {
+		return
+	}
+	var toDelete [][32]byte
+	toDelete = append(toDelete, hash)
+	h.mu.Lock()
+	if set, ok := h.holdings[hash]; ok {
+		delete(h.holdings, hash)
+		for obj := range set {
+			if !h.isHeldAnywhereLocked(obj) {
+				toDelete = append(toDelete, obj)
+			}
+		}
+	}
+	for r, set := range h.holdings {
+		if set[hash] {
+			delete(set, hash)
+			if len(set) == 0 {
+				delete(h.holdings, r)
+			}
+		}
+	}
+	h.mu.Unlock()
+	_ = os.Remove(filepath.Join(h.dir, "roots", hex.EncodeToString(hash[:])+".json"))
+	for _, obj := range toDelete {
+		_ = h.store.DeleteObject(obj)
+	}
+}
+
+// ServeChirpObjectsHandler returns a standard BRC-167 3-segment HTTP handler (`GET|HEAD|OPTIONS /chirp/v1/{root}/objects/{object}`)
+// backed by store. When allowObj is non-nil, only objects approved by allowObj are served; closure membership of obj under root
+// is always verified via `bcommon/chirp.Verify` before serving.
+func ServeChirpObjectsHandler(store ObjectStore, allowObj func([32]byte) bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if store == nil {
+			http.NotFound(w, r)
+			return
+		}
+		serveChirpThreeSegment(w, r, store, func(root, obj [32]byte) bool {
+			if allowObj != nil && !allowObj(obj) {
+				return false
+			}
+			inClosure := false
+			_, err := chirp.Verify(root, func(h [32]byte) ([]byte, error) {
+				if h == obj {
+					inClosure = true
+				}
+				return store.GetObject(h)
+			}, DefaultChirpLimits())
+			return err == nil && inClosure
+		})
+	}
+}
+
+func serveChirpThreeSegment(
+	w http.ResponseWriter,
+	r *http.Request,
+	store ObjectStore,
+	authorize func(root, obj [32]byte) bool,
+) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		w.Header().Set("Allow", "GET, HEAD, OPTIONS")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Range")
+	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	idx := strings.Index(r.URL.Path, "/chirp/v1/")
+	if idx < 0 {
+		http.NotFound(w, r)
+		return
+	}
+	rest := r.URL.Path[idx+len("/chirp/v1/"):]
+	parts := strings.Split(rest, "/")
+	if len(parts) != 3 || parts[1] != "objects" {
+		http.NotFound(w, r)
+		return
+	}
+	root, err1 := chirp.ParseIdentifier(parts[0])
+	obj, err2 := chirp.ParseIdentifier(parts[2])
+	if err1 != nil || err2 != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if authorize != nil && !authorize(root, obj) {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := store.GetObject(obj)
+	if err != nil || len(data) > MaxChirpObjectBytes || sha256.Sum256(data) != obj {
+		http.NotFound(w, r)
+		return
+	}
+	ct := "application/octet-stream"
+	if obj == root || (len(data) >= len(chirp.Magic) && bytes.Equal(data[:len(chirp.Magic)], chirp.Magic[:])) {
+		ct = "application/vnd.bsv.chirp-node"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("ETag", `"`+hex.EncodeToString(obj[:])+`"`)
+	http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(data))
+}
+
+// ChirpOrigin strips any `/chirp/v1/...` path suffix from baseURL (such as `ad.URL` from `storerec.DecodeAdvertisement`)
+// and returns the clean base origin/prefix below which `/chirp/v1/` routes live.
+func ChirpOrigin(baseURL string) string {
+	u := strings.TrimSpace(baseURL)
+	if idx := strings.Index(u, "/chirp/v1/"); idx >= 0 {
+		u = u[:idx]
+	}
+	return strings.TrimRight(u, "/")
+}
+
+// ChirpObjectURL returns the canonical BRC-167 3-segment object URL:
+// `<origin>/chirp/v1/<chirp.Identifier(root)>/objects/<chirp.Identifier(obj)>`.
+func ChirpObjectURL(baseURL string, root, obj [32]byte) string {
+	return ChirpOrigin(baseURL) + "/chirp/v1/" + chirp.Identifier(root) + "/objects/" + chirp.Identifier(obj)
+}
+
+// FetchChirpObject fetches and SHA-256-verifies one object of root's closure over BRC-167's 3-segment GET route.
+func FetchChirpObject(ctx context.Context, hc *http.Client, baseURL string, root, obj [32]byte) ([]byte, error) {
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	target := ChirpObjectURL(baseURL, root, obj)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, ErrChirpObjectMissing
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("bstore: GET %s HTTP %d", target, resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxChirpObjectBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > MaxChirpObjectBytes {
+		return nil, fmt.Errorf("bstore: object exceeds max %d bytes", MaxChirpObjectBytes)
+	}
+	if sha256.Sum256(raw) != obj {
+		return nil, errors.New("bstore: object SHA-256 mismatch")
+	}
+	return raw, nil
+}
+
+// UploadChirpClosure stages and commits a complete CHIRP closure onto a LightBSV `bstore/provider`
+// (or `ChirpHost`) over authenticated BRC-104 upload sessions (`POST /chirp/v1/uploads` ->
+// `PUT /chirp/v1/uploads/{id}/objects/{id}` -> `POST /chirp/v1/uploads/{id}/commit`).
+func UploadChirpClosure(
+	ctx context.Context,
+	walletIfc sdkwallet.Interface,
+	baseHTTP *http.Client,
+	providerURL string,
+	rootHash [32]byte,
+	objStore ObjectStore,
+	hashes [][32]byte,
+	retentionSec uint64,
+) error {
+	if objStore == nil || len(hashes) == 0 {
+		return nil
+	}
+	origin := ChirpOrigin(providerURL)
+	if origin == "" {
+		return errors.New("bstore: provider URL is required")
+	}
+	if rootHash == ([32]byte{}) {
+		rootHash = detectChirpRootFromHashes(objStore, hashes)
+	}
+	if walletIfc == nil {
+		priv, err := ec.NewPrivateKey()
+		if err != nil {
+			return fmt.Errorf("bstore: ephemeral BRC-104 key: %w", err)
+		}
+		pw, err := sdkwallet.NewCompletedProtoWallet(priv)
+		if err != nil {
+			return fmt.Errorf("bstore: ephemeral BRC-104 wallet: %w", err)
+		}
+		walletIfc = pw
+	}
+
+	timeout := 60 * time.Second
+	var nextRT http.RoundTripper
+	var checkRedir func(*http.Request, []*http.Request) error
+	if baseHTTP != nil {
+		nextRT = baseHTTP.Transport
+		checkRedir = baseHTTP.CheckRedirect
+		if baseHTTP.Timeout > 0 {
+			timeout = baseHTTP.Timeout
+		}
+	}
+	tap := &heldpay.Tap{Next: nextRT}
+	hpClient := &http.Client{Transport: tap, Timeout: timeout, CheckRedirect: checkRedir}
+	af := authhttp.New(walletIfc, authhttp.WithHttpClient(hpClient), authhttp.WithoutLogging())
+
+	var logicalLen *string
+	if rb, err := objStore.GetObject(rootHash); err == nil {
+		if rNode, dErr := chirp.DecodeRoot(rb); dErr == nil {
+			s := strconv.FormatUint(rNode.Length, 10)
+			logicalLen = &s
+		}
+	}
+	if retentionSec == 0 {
+		retentionSec = 7 * 24 * 3600
+	}
+	openBody, _ := json.Marshal(map[string]any{
+		"retentionSeconds": strconv.FormatUint(retentionSec, 10),
+		"logicalLength":    logicalLen,
+	})
+	uploadsBase := origin + "/chirp/v1/uploads"
+	openResp, err := af.Fetch(ctx, uploadsBase, &authhttp.SimplifiedFetchRequestOptions{
+		Method:  http.MethodPost,
+		Headers: map[string]string{"content-type": "application/json"},
+		Body:    openBody,
+	})
+	if err != nil {
+		return fmt.Errorf("bstore: open upload session at %s: %w", origin, err)
+	}
+	openRaw, _ := io.ReadAll(io.LimitReader(openResp.Body, 64<<10))
+	_ = openResp.Body.Close()
+	if openResp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("bstore: open upload session HTTP %d at %s: %s", openResp.StatusCode, origin, strings.TrimSpace(string(openRaw)))
+	}
+	var opened struct {
+		UploadID string `json:"uploadId"`
+	}
+	if err := json.Unmarshal(openRaw, &opened); err != nil || opened.UploadID == "" || strings.ContainsAny(opened.UploadID, "/?#") {
+		return errors.New("bstore: invalid uploadId from provider")
+	}
+
+	sessBase := uploadsBase + "/" + opened.UploadID
+	seen := make(map[[32]byte]bool, len(hashes))
+	for _, h := range hashes {
+		if seen[h] {
+			continue
+		}
+		seen[h] = true
+		data, gErr := objStore.GetObject(h)
+		if gErr != nil {
+			return fmt.Errorf("bstore: load local object %x: %w", h[:8], gErr)
+		}
+		putURL := sessBase + "/objects/" + chirp.Identifier(h)
+		putResp, pErr := af.Fetch(ctx, putURL, &authhttp.SimplifiedFetchRequestOptions{
+			Method:  http.MethodPut,
+			Headers: map[string]string{"content-type": "application/octet-stream"},
+			Body:    data,
+		})
+		if pErr != nil {
+			return fmt.Errorf("bstore: PUT object %x: %w", h[:8], pErr)
+		}
+		putMsg, _ := io.ReadAll(io.LimitReader(putResp.Body, 16<<10))
+		_ = putResp.Body.Close()
+		if putResp.StatusCode != http.StatusCreated && putResp.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("bstore: PUT object %x HTTP %d: %s", h[:8], putResp.StatusCode, strings.TrimSpace(string(putMsg)))
+		}
+	}
+
+	commitBody, _ := json.Marshal(map[string]string{
+		"rootIdentifier": chirp.Identifier(rootHash),
+	})
+	commitResp, err := af.Fetch(ctx, sessBase+"/commit", &authhttp.SimplifiedFetchRequestOptions{
+		Method:  http.MethodPost,
+		Headers: map[string]string{"content-type": "application/json"},
+		Body:    commitBody,
+	})
+	if err != nil {
+		return fmt.Errorf("bstore: commit closure %x: %w", rootHash[:8], err)
+	}
+	commitMsg, _ := io.ReadAll(io.LimitReader(commitResp.Body, 64<<10))
+	_ = commitResp.Body.Close()
+	if commitResp.StatusCode != http.StatusCreated && commitResp.StatusCode != http.StatusAccepted {
+		return fmt.Errorf("bstore: commit closure %x HTTP %d: %s", rootHash[:8], commitResp.StatusCode, strings.TrimSpace(string(commitMsg)))
+	}
+	return nil
+}
+
+func detectChirpRootFromHashes(objStore ObjectStore, hashes [][32]byte) [32]byte {
+	for i := len(hashes) - 1; i >= 0; i-- {
+		if raw, err := objStore.GetObject(hashes[i]); err == nil {
+			if _, dErr := chirp.DecodeRoot(raw); dErr == nil {
+				return hashes[i]
+			}
+		}
+	}
+	return hashes[len(hashes)-1]
+}

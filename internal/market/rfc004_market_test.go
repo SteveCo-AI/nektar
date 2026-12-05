@@ -64,37 +64,41 @@ func TestRFC004_ElectedPlaneTopicsExcludes16NibbleFirehose(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := node.broker.ArmSell(ctx, SellInput{
+	armRes, err := node.broker.ArmSell(ctx, SellInput{
 		Shard:     "capsules/photonics",
 		Domains:   []string{"photonics"},
 		PriceSats: 40,
 		AllowRaw:  true,
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	after := node.broker.electedPlaneTopics()
-	wantDom := bstack.DomainTopic("memory", "photonics")
-	if !slices.Contains(after, wantDom) {
-		t.Fatalf("expected electedPlaneTopics() to include %s after ArmSell, got %v", wantDom, after)
+	wantLanes := make(map[string]bool, len(armRes.Domains))
+	for _, d := range armRes.Domains {
+		wantLanes[bstack.LaneOf("memory", d)] = true
+	}
+	wantLane := bstack.LaneOf("memory", "photonics")
+	if !slices.Contains(after, wantLane) {
+		t.Fatalf("expected electedPlaneTopics() to include owning static shard lane %s after ArmSell, got %v", wantLane, after)
 	}
 	for _, fh := range firehose {
-		if slices.Contains(after, fh) {
-			t.Fatalf("DEV-03 violation: electedPlaneTopics() subscribed to coarse nibble lane %q after ArmSell: %v", fh, after)
+		if !wantLanes[fh] && slices.Contains(after, fh) {
+			t.Fatalf("RFC-004 violation: electedPlaneTopics() subscribed to unrelated nibble lane %q after ArmSell: %v", fh, after)
 		}
 	}
 }
 
-// TestDEV03_PublicOneTopicDoorDeliversSemanticTopic verifies Gate G3 (Paper 006 §4.1 & Paper 008 §5.1):
-// topicsForMarketAd puts semantic dom_* topics at index 0 (zero coarse a..p nibbles), and SubmitTopicBEEF
-// emits per-topic chunks against a simulated 1-topic-ceiling open 1BSV door so every semantic topic is routed.
-func TestDEV03_PublicOneTopicDoorDeliversSemanticTopic(t *testing.T) {
+// TestDEV03_PublicOneTopicDoorDeliversStaticShardLanes verifies Gate G3 (Paper 006 §4.1 & Paper 008 §5.1):
+// topicsForMarketAd maps domains deterministically to static a..p shard lanes (with the primary domain's lane at index 0),
+// and SubmitTopicBEEF emits per-topic chunks against a simulated 1-topic-ceiling open 1BSV door so every shard lane is routed.
+func TestDEV03_PublicOneTopicDoorDeliversStaticShardLanes(t *testing.T) {
 	ontHex := strings.Repeat("ab", 32)
 	topics := topicsForMarketAd("main", []string{"photonics", "optics"}, ontHex)
-	wantDom1 := bstack.DomainTopic("main", "photonics")
-	wantDom2 := bstack.DomainTopic("main", "optics")
-	wantOnt := bstack.OntologyTopic("main", ontHex)
-	if len(topics) != 3 || topics[0] != wantDom1 || topics[1] != wantDom2 || topics[2] != wantOnt {
-		t.Fatalf("expected strictly semantic topics [%s %s %s], got %v", wantDom1, wantDom2, wantOnt, topics)
+	wantLane1 := bstack.LaneOf("main", "photonics")
+	wantLane2 := bstack.LaneOf("main", "optics")
+	if len(topics) == 0 || topics[0] != wantLane1 || !slices.Contains(topics, wantLane2) {
+		t.Fatalf("expected static shard lanes starting with %s and containing %s, got %v", wantLane1, wantLane2, topics)
 	}
 
 	// Simulate an open 1BSV bridge door that ONLY delivers topics[0] of each POST /submit!
@@ -130,9 +134,9 @@ func TestDEV03_PublicOneTopicDoorDeliversSemanticTopic(t *testing.T) {
 	mu.Lock()
 	got := append([]string(nil), delivered...)
 	mu.Unlock()
-	for _, want := range []string{wantDom1, wantDom2, wantOnt} {
+	for _, want := range topics {
 		if !slices.Contains(got, want) {
-			t.Fatalf("open 1-topic door missed semantic topic %q; delivered=%v", want, got)
+			t.Fatalf("open 1-topic door missed static shard topic %q; delivered=%v", want, got)
 		}
 	}
 }

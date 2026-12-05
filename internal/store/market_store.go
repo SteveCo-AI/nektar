@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 // DefaultSubscriptionDurationSec is the default 7-day Shard Feed subscription window.
@@ -367,27 +369,17 @@ CREATE INDEX IF NOT EXISTS idx_obligations_status ON obligations(status, deadlin
 `
 
 func (d *DB) migrateMarket() error {
-	_, err := d.sql.ExecContext(context.Background(), marketBaseSchema)
-	if err != nil {
-		return err
-	}
+	ctx := context.Background()
 	var userVer int
-	if err := d.sql.QueryRowContext(context.Background(), `PRAGMA user_version`).Scan(&userVer); err != nil {
-		return fmt.Errorf("store: read user_version: %w", err)
-	}
-	runVersionStep := func(target int, fn func(tx *sql.Tx) error) error {
-		tx, err := d.sql.BeginTx(context.Background(), nil)
-		if err != nil {
-			return fmt.Errorf("store: begin market migration v%d: %w", target, err)
-		}
-		defer func() { _ = tx.Rollback() }()
-		if err := fn(tx); err != nil {
-			return fmt.Errorf("store: market migration v%d: %w", target, err)
-		}
-		if _, err := tx.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA user_version = %d`, target)); err != nil {
-			return fmt.Errorf("store: set user_version=%d: %w", target, err)
-		}
-		return tx.Commit()
+	_ = d.sql.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVer)
+	return core.RunAtomicMigrationTx(ctx, d.sql, "nektar.sqlite", latestStoreUserVersion, func(tx *sql.Tx) error {
+		return migrateMarketTx(tx, userVer)
+	})
+}
+
+func migrateMarketTx(tx *sql.Tx, userVer int) error {
+	if _, err := tx.ExecContext(context.Background(), marketBaseSchema); err != nil {
+		return err
 	}
 	steps := []struct {
 		target int
@@ -408,8 +400,8 @@ func (d *DB) migrateMarket() error {
 	}
 	for _, step := range steps {
 		if userVer < step.target {
-			if err := runVersionStep(step.target, step.fn); err != nil {
-				return err
+			if err := step.fn(tx); err != nil {
+				return fmt.Errorf("store: market migration v%d: %w", step.target, err)
 			}
 		}
 	}

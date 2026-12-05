@@ -145,15 +145,18 @@ type App struct {
 	bwebHostSitesCache *ttlCache[string, []*discovery.VerifiedBwebSite]
 }
 
+func appNetworkName(mem *memory.Service) string {
+	if mem != nil && mem.Chain() != nil && mem.Chain().Network() != "" {
+		return mem.Chain().Network()
+	}
+	return "memory"
+}
+
 func resolveAppHTTPClient(mem *memory.Service, cfg Config) *http.Client {
 	if cfg.HTTPClient != nil {
 		return cfg.HTTPClient
 	}
-	netName := "memory"
-	if mem != nil && mem.Chain() != nil && mem.Chain().Network() != "" {
-		netName = mem.Chain().Network()
-	}
-	return core.SafeHTTPClientForNetwork(netName, 60*time.Second)
+	return core.SafeHTTPClientForNetwork(appNetworkName(mem), 60*time.Second)
 }
 
 func (a *App) attachMemoryEventBridge(mem *memory.Service) {
@@ -250,13 +253,15 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		cfg:        cfg,
 		startedAt:  time.Now(),
 		httpClient: hc,
-		proxyTransport: &http.Transport{
-			ForceAttemptHTTP2:     true,
-			ResponseHeaderTimeout: 30 * time.Second,
-			MaxIdleConns:          512,
-			MaxIdleConnsPerHost:   128,
-			IdleConnTimeout:       90 * time.Second,
-		},
+		proxyTransport: func() *http.Transport {
+			tr := core.SafeTransport(core.SafeHTTPOpts{
+				AllowPrivate: core.AllowPrivateOutboundForNetwork(appNetworkName(mem)),
+			})
+			tr.ResponseHeaderTimeout = 30 * time.Second
+			tr.MaxIdleConns = 512
+			tr.MaxIdleConnsPerHost = 128
+			return tr
+		}(),
 		evSubs:          make(map[chan []byte]struct{}),
 		feedSubs:        make(map[string]map[chan shardFeedFrame]struct{}),
 		rcpVerdictCache: newTTLCache[string, cachedReceiptVerdict](512),

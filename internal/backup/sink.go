@@ -1,9 +1,7 @@
 package backup
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -196,18 +194,17 @@ func (s *LocalDirSink) Prune(ctx context.Context, keep int) (int, error) {
 
 // BstoreSinkConfig configures content-addressed remote/local backup storage over LightBSV `bstore` + `bcommon/chirp`.
 type BstoreSinkConfig struct {
-	ProviderURL string                      // LightBSV bstore-provider URL serving BRC-167 /chirp/v1/objects/{sha256}
-	HubURL      string                      // Deprecated alias for ProviderURL
-	Gateway     *bstack.BstoreGatewayClient // Optional embedded bstore/gateway client for verified reads
-	Bucket      string                      // Optional S3 bucket name on Gateway
-	Store       bstack.ObjectStore          // Optional local bstore/backend.Native or ObjectStore
-	IndexPath   string                      // Local JSON index tracking archive key -> CHIRP root hash & metadata
+	ProviderURL string             // LightBSV bstore-provider URL serving BRC-167 /chirp/v1/{root}/objects/{sha256}
+	HubURL      string             // Deprecated alias for ProviderURL
+	Bucket      string             // Optional S3 bucket name
+	Store       bstack.ObjectStore // Optional local bstore/backend.Native or ObjectStore
+	IndexPath   string             // Local JSON index tracking archive key -> CHIRP root hash & metadata
 	HTTPClient  *http.Client
 	Now         func() time.Time
 }
 
 // BstoreSink stores encrypted `.nktbak` archives as verified `bcommon/chirp` (BRC-167) content-addressed closures
-// on LightBSV `bstore` (`bstore/gateway` + `bstore/backend.Native` + `bstore/provider`).
+// on LightBSV `bstore` (`bstore/backend.Native` + `bstore/provider`).
 type BstoreSink struct {
 	mu          sync.Mutex
 	cfg         BstoreSinkConfig
@@ -225,8 +222,8 @@ func NewBstoreSink(cfg BstoreSinkConfig, network string) (*BstoreSink, error) {
 	}
 	cfg.ProviderURL = provURL
 	cfg.IndexPath = strings.TrimSpace(cfg.IndexPath)
-	if provURL == "" && cfg.Store == nil && cfg.Gateway == nil {
-		return nil, errors.New("backup: bstore sink requires ProviderURL, Gateway, or ObjectStore")
+	if provURL == "" && cfg.Store == nil {
+		return nil, errors.New("backup: bstore sink requires ProviderURL or ObjectStore")
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
@@ -261,9 +258,6 @@ func NewBstoreSink(cfg BstoreSinkConfig, network string) (*BstoreSink, error) {
 func (s *BstoreSink) Name() string {
 	if s.providerURL != "" {
 		return "bstore:" + s.providerURL
-	}
-	if s.cfg.Gateway != nil {
-		return "bstore:gateway"
 	}
 	return "bstore:local"
 }
@@ -301,83 +295,37 @@ func (s *BstoreSink) sortedEntriesLocked() []ObjectInfo {
 	return out
 }
 
-func (s *BstoreSink) putChunk(ctx context.Context, hash [32]byte, data []byte) error {
-	if s.cfg.Store != nil {
-		return s.cfg.Store.PutObject(hash, data)
-	}
-	if s.providerURL == "" {
-		return errors.New("backup: bstore PUT requires ObjectStore or ProviderURL")
-	}
-	hx := hex.EncodeToString(hash[:])
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.providerURL+"/chirp/v1/objects/"+hx, bytes.NewReader(data))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := s.hc.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("backup: bstore PUT %s HTTP %d: %s", hx, resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	return nil
-}
-
-func (s *BstoreSink) getChunk(ctx context.Context, hash [32]byte) ([]byte, error) {
+func (s *BstoreSink) getChunk(ctx context.Context, root, hash [32]byte) ([]byte, error) {
 	if s.cfg.Store != nil {
 		return s.cfg.Store.GetObject(hash)
 	}
 	if s.providerURL == "" {
 		return nil, chirp.ErrMissing
 	}
-	hx := hex.EncodeToString(hash[:])
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.providerURL+"/chirp/v1/objects/"+hx, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := s.hc.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, chirp.ErrMissing
-	}
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("backup: bstore GET %s HTTP %d: %s", hx, resp.StatusCode, strings.TrimSpace(string(msg)))
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, bstack.MaxChirpObjectBytes+1024))
+	return bstack.FetchChirpObject(ctx, s.hc, s.providerURL, root, hash)
 }
 
-// Put builds a verified `bcommon/chirp` DAG closure, uploads every blob, branch, and root object to `bstore`,
-// and records the archive's root hash in the sink index.
+// Put builds a verified `bcommon/chirp` DAG closure, stages and commits it onto `bstore`
+// via BRC-104/167 upload sessions (`/chirp/v1/uploads`), and records the archive's root hash in the sink index.
 func (s *BstoreSink) Put(ctx context.Context, key string, data []byte) (string, error) {
 	base := filepath.Base(strings.TrimSpace(key))
 	if base == "" || base == "." || base == ".." {
 		return "", errors.New("backup: invalid backup key")
 	}
-	built, err := chirp.Build(data, nil)
+	memStore := s.cfg.Store
+	if memStore == nil {
+		memStore = bstack.NewMemoryObjectStore()
+	}
+	chirpURL, rootHash, hashes, err := bstack.StoreChirpWithHashes(memStore, data)
 	if err != nil {
 		return "", fmt.Errorf("backup: chirp build: %w", err)
 	}
-	for _, blob := range built.Blobs {
-		if err := s.putChunk(ctx, sha256.Sum256(blob), blob); err != nil {
-			return "", err
+	if s.providerURL != "" {
+		if uErr := bstack.UploadChirpClosure(ctx, nil, s.hc, s.providerURL, rootHash, memStore, hashes, 30*24*3600); uErr != nil {
+			return "", fmt.Errorf("backup: bstore upload: %w", uErr)
 		}
 	}
-	for _, br := range built.Branches {
-		if err := s.putChunk(ctx, sha256.Sum256(br), br); err != nil {
-			return "", err
-		}
-	}
-	if err := s.putChunk(ctx, built.RootHash, built.Root); err != nil {
-		return "", err
-	}
-	rootHex := hex.EncodeToString(built.RootHash[:])
+	rootHex := hex.EncodeToString(rootHash[:])
 	s.mu.Lock()
 	s.entries[base] = ObjectInfo{
 		Key:          base,
@@ -390,7 +338,7 @@ func (s *BstoreSink) Put(ctx context.Context, key string, data []byte) (string, 
 	if pErr != nil {
 		return "", pErr
 	}
-	return chirp.URL(built.RootHash), nil
+	return chirpURL, nil
 }
 
 // PutFile reads srcPath and uploads its CHIRP closure to `bstore`.
@@ -420,7 +368,7 @@ func (s *BstoreSink) Get(ctx context.Context, key string) ([]byte, error) {
 	maxLen := uint64(max(ent.Size+1024, int64(bstack.MaxChirpTotalBytes)))
 	held := make(map[[32]byte][]byte)
 	closure, err := chirp.Verify(root, func(h [32]byte) ([]byte, error) {
-		b, gErr := s.getChunk(ctx, h)
+		b, gErr := s.getChunk(ctx, root, h)
 		if gErr != nil {
 			return nil, gErr
 		}

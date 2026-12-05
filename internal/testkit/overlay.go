@@ -205,7 +205,7 @@ func NewLightBSVOverlay(tb testing.TB, tracker chaintracker.ChainTracker, opts .
 	mux.HandleFunc("GET /manifest.json", ov.handleManifest)
 	mux.HandleFunc("GET /listTopicManagers", ov.handleListTopics)
 	mux.HandleFunc("GET /.well-known/metanet-handles/resolve", ov.handleResolveHandle)
-	mux.HandleFunc("GET /chirp/v1/objects/{hash}", ov.handleGetChirpObject)
+	mux.HandleFunc("/chirp/v1/", bstack.ServeChirpObjectsHandler(ov.objects, nil))
 	mux.HandleFunc("POST /submit", ov.handleSubmit)
 	mux.HandleFunc("POST /lookup", ov.handleLookup)
 	ov.srv = httptest.NewServer(mux)

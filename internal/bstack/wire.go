@@ -326,6 +326,9 @@ func EncodePayload(p MarketPayload) ([]byte, error) {
 func DecodePayload(b []byte) (MarketPayload, error) {
 	matchedMagic, ok := ClaimsMarketMagic(b)
 	if !ok {
+		if len(b) >= 4 && b[0] == 'n' && b[1] == 'k' && b[3] > 0x01 {
+			return MarketPayload{}, fmt.Errorf("%w: market record version %d requires newer nektar binary (run `nektar upgrade`)", core.ErrUpgradeRequired, b[3])
+		}
 		return MarketPayload{}, errors.New("bstack: payload does not carry registered nk*\\x01 record magic")
 	}
 	f, err := record.Decode(b, MaxPayload, 2, matchedMagic)
@@ -353,7 +356,7 @@ func DecodePayload(b []byte) (MarketPayload, error) {
 			return MarketPayload{}, fmt.Errorf("bstack: non-uint extension key %T", p.Key)
 		}
 		if k%2 == 0 {
-			return MarketPayload{}, fmt.Errorf("bstack: %w: %d", core.ErrUnknownCriticalKey, k)
+			return MarketPayload{}, fmt.Errorf("bstack: %w (%w: key %d — run `nektar upgrade`)", core.ErrUnknownCriticalKey, core.ErrUpgradeRequired, k)
 		}
 		extra = append(extra, p)
 	}
@@ -448,20 +451,22 @@ func FeedTopic(net, sellerPubHex, shard string) string {
 	return fmt.Sprintf("tm_nektar_%s_feed_%s", NetTopicToken(net), alpha16)
 }
 
-// TopicsForMarketAd returns deduplicated dynamic semantic & ontology topics for a market artifact.
-func TopicsForMarketAd(net string, domains []string, ontologyID string) []string {
-	seen := make(map[string]bool, len(domains)+1)
-	out := make([]string, 0, len(domains)+1)
-	for _, d := range domains {
-		t := DomainTopic(net, d)
+// TopicsForMarketAd returns the deduplicated static 16-shard BRC-87 market topics
+// (`tm_nektar_<main|test|reg>_<a..p>`) for a market artifact, placing the primary domain's
+// shard lane at index 0 so Hub restarts restore 100% of ls_nektar state from the 16 static lanes.
+func TopicsForMarketAd(net string, domains []string, _ string) []string {
+	doms := domains
+	if len(doms) == 0 {
+		doms = []string{"general"}
+	}
+	seen := make(map[string]bool, len(doms))
+	out := make([]string, 0, len(doms))
+	for _, d := range doms {
+		t := LaneOf(net, d)
 		if !seen[t] {
 			seen[t] = true
 			out = append(out, t)
 		}
-	}
-	if ot := OntologyTopic(net, ontologyID); ot != "" && !seen[ot] {
-		seen[ot] = true
-		out = append(out, ot)
 	}
 	return out
 }

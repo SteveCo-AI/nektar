@@ -20,16 +20,17 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-// ExecuteBuyerDealDirect executes the zero-conf P2P BuyerDeal pipeline directly in-process
-// without workflows.sqlite history serialization whenever no interactive operator approval,
-// StandingOrder suspension, or async NAT claim wait is required. All crash-safety invariants
-// (CustodyReserve, pre-broadcast SaveDealWithObligations, SpendGuard, and SettleDealAndFulfillObligations)
-// execute identically against nektar.db and wallet.sqlite.
-// Returns (state, handled=true, err) when completed directly, or (nil, false, nil) to fall back to durable go-workflows.
+// ExecuteBuyerDealDirect executes the complete P2P BuyerDeal state machine over Nektar's single
+// SQLite database (`nektar.sqlite` + `wallet.sqlite`) — including operator approval suspension,
+// semantic Jev escalation, 0%-CPU StandingOrder spawning, CustodyReserve, pre-broadcast
+// SaveDealWithObligations, SpendGuard, and SettleDealAndFulfillObligations.
 func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in BuyerDealInput) (*DealState, bool, error) {
-	if e == nil || in.StandingTTL > 0 {
+	if e == nil {
 		return nil, false, nil
 	}
+	wc := e.WorkflowClient()
+	allowSuspend := wc != nil && wc.hasActiveBuyerRun(dealID)
+
 	acts := &workflowActivities{eng: e}
 	want := in.Want
 	if want.WantID == "" {
@@ -39,14 +40,29 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 	if err != nil {
 		return nil, true, err
 	}
-	if eval.NeedsApproval {
-		return nil, false, nil
-	}
 	st := &DealState{DealID: dealID, Role: "buyer", Status: "open", Want: want, UpdatedAt: eval.NowUnix}
 	if eval.KillSwitch {
 		st.Status = "failed"
 		st.Error = "market: operator kill switch is engaged"
 		return st, true, nil
+	}
+	if eval.NeedsApproval {
+		if !allowSuspend {
+			return nil, false, nil
+		}
+		approved, aErr := e.awaitBuyerApprovalDirect(ctx, acts, buyerApprovalReq{
+			DealID:          dealID,
+			Kind:            "policy",
+			Want:            want,
+			Reason:          eval.ApprovalReason,
+			MaxExtraSats:    want.MaxSats,
+			ApprovalTimeout: in.ApprovalTimeout,
+		}, st)
+		if aErr != nil || !approved {
+			return st, true, aErr
+		}
+		eval.BypassPolicy = true
+		eval.ApprovedCapSats = want.MaxSats
 	}
 
 	collectRes, err := acts.BuyerCollectOffers(ctx, dealID, want, in)
@@ -65,6 +81,24 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 		}
 	}
 	if collectRes.NoOffers {
+		if in.StandingTTL > 0 {
+			orderID := "so-" + dealID
+			if _, sErr := acts.BuyerSpawnStandingOrder(ctx, orderID, StandingOrderInput{
+				OrderID:         orderID,
+				Domains:         want.Domains,
+				Query:           want.Query,
+				OntologyID:      want.OntologyID,
+				MaxSats:         want.MaxSats,
+				TargetShard:     in.TargetShard,
+				TTL:             in.StandingTTL,
+				MaxFills:        1,
+				ApprovalTimeout: in.ApprovalTimeout,
+			}); sErr != nil {
+				log.Printf("market: spawn standing order %s: %v", orderID, sErr)
+			} else {
+				st.StandingOrderID = orderID
+			}
+		}
 		st.Status = "expired"
 		st.Error = collectRes.Error
 		st.UpdatedAt = collectRes.NowUnix
@@ -82,7 +116,27 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 		return st, true, err
 	}
 	if rankedRes.NeedsEscalation {
-		return nil, false, nil
+		if !allowSuspend || rankedRes.Chosen == nil {
+			return nil, false, nil
+		}
+		st.MatchAudit = rankedRes.MatchAudit
+		approved, aErr := e.awaitBuyerApprovalDirect(ctx, acts, buyerApprovalReq{
+			DealID:          dealID,
+			Kind:            "escalation",
+			Want:            want,
+			Chosen:          rankedRes.Chosen,
+			MatchAudit:      rankedRes.MatchAudit,
+			Reason:          rankedRes.EscalationReason,
+			MaxExtraSats:    rankedRes.Chosen.PriceSats,
+			ApprovalTimeout: in.ApprovalTimeout,
+		}, st)
+		if aErr != nil || !approved {
+			return st, true, aErr
+		}
+		eval.BypassPolicy = true
+		if rankedRes.Chosen.PriceSats > eval.ApprovedCapSats {
+			eval.ApprovedCapSats = rankedRes.Chosen.PriceSats
+		}
 	}
 	if rankedRes.NoOffers {
 		st.Status = "expired"
@@ -114,6 +168,97 @@ func (e *Engine) ExecuteBuyerDealDirect(ctx context.Context, dealID string, in B
 		}
 	}
 	return st, true, nil
+}
+
+func (e *Engine) awaitBuyerApprovalDirect(ctx context.Context, acts *workflowActivities, req buyerApprovalReq, st *DealState) (bool, error) {
+	wc := e.WorkflowClient()
+	if wc == nil {
+		return false, errors.New("workflows: approval coordinator unavailable")
+	}
+	kind := req.Kind
+	if kind == "" {
+		kind = "policy"
+	}
+	apprID := fmt.Sprintf("appr-%s-%s", req.DealID, kind)
+	sigToken := fmt.Sprintf("wf:%s:approval:%s", req.DealID, apprID)
+	waitDur := req.ApprovalTimeout
+	if waitDur <= 0 {
+		waitDur = 15 * time.Minute
+	}
+	req.ApprID = apprID
+	req.SigToken = sigToken
+	req.TimeoutSec = max(int64(waitDur.Seconds()), 1)
+
+	ch := wc.registerApprovalChannel(sigToken)
+	defer wc.unregisterApprovalChannel(sigToken)
+
+	nowUnix, err := acts.BuyerPersistApproval(ctx, req)
+	if err != nil {
+		return false, err
+	}
+	st.Status = "approval_pending"
+	st.ApprovalID = apprID
+	st.AwakeableID = sigToken
+	st.Error = req.Reason + " [approvalId=" + apprID + "]"
+	st.UpdatedAt = nowUnix
+	e.publishDealEvent(req.DealID, "approval_pending")
+
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-timer.C:
+		expNow, pErr := acts.PersistDealState(ctx, store.DealRecord{
+			DealID: req.DealID,
+			Role:   "buyer",
+			Status: "expired",
+			Error:  "operator approval timed out",
+		})
+		if pErr != nil {
+			log.Printf("market: persist approval timeout for %s: %v", req.DealID, pErr)
+		}
+		st.Status = "expired"
+		st.Error = "operator approval timed out"
+		st.UpdatedAt = expNow
+		return false, nil
+	case dec := <-ch:
+		if !dec.Approved {
+			if e.mem != nil && e.mem.DB() != nil {
+				if _, mErr := e.mem.DB().MarkApprovalResolvedAwakeable(apprID, false); mErr != nil && !errors.Is(mErr, store.ErrApprovalNotPending) { //nolint:contextcheck // external non-ctx dependency
+					log.Printf("market: mark approval %s denied: %v", apprID, mErr)
+				}
+			}
+			denyMsg := dec.Reason
+			if denyMsg == "" {
+				denyMsg = "operator denied deal approval"
+			}
+			failNow, pErr := acts.PersistDealState(ctx, store.DealRecord{
+				DealID: req.DealID,
+				Role:   "buyer",
+				Status: "failed",
+				Error:  denyMsg,
+			})
+			if pErr != nil {
+				log.Printf("market: persist approval denial for %s: %v", req.DealID, pErr)
+			}
+			st.Status = "failed"
+			st.Error = denyMsg
+			st.UpdatedAt = failNow
+			return false, nil
+		}
+		if _, cErr := acts.BuyerConsumeResolvedApproval(ctx, req.DealID, apprID, req.Chosen != nil); cErr != nil {
+			return false, cErr
+		}
+		if req.Chosen != nil {
+			st.Status = "offered"
+		} else {
+			st.Status = "open"
+		}
+		st.Error = ""
+		return true, nil
+	}
 }
 
 func fanoutLookupOffersDirect(ctx context.Context, acts *workflowActivities, hosts []string, hrwKey, dealID, buyerPub string) []bstack.OfferAd {
@@ -208,9 +353,6 @@ func (e *Engine) executeBuyerCandidateDirect(ctx context.Context, a buyerDirectA
 }
 
 func (e *Engine) persistBuyerDirectOffer(ctx context.Context, acts *workflowActivities, dealID, targetShard string, want bstack.WantAd, chosen bstack.OfferAd) error {
-	if e.FastJournal() != nil && strings.TrimSpace(chosen.SellerURL) != "" {
-		return nil
-	}
 	wantRaw, _ := json.Marshal(want)
 	chosenRaw, mErr := json.Marshal(chosen)
 	if mErr != nil {
@@ -342,6 +484,10 @@ func (e *Engine) awaitBuyerDirectClaim(ctx context.Context, a buyerDirectAttempt
 	if waitDur <= 0 {
 		waitDur = 30 * time.Second
 	}
+	var claimCh <-chan ClaimSignal
+	if wc := e.WorkflowClient(); wc != nil {
+		claimCh = wc.buyerClaimChannel(a.dealID)
+	}
 	var evCh <-chan eventbus.Event
 	if e.mem != nil && e.mem.EventBus() != nil {
 		if sub := e.mem.EventBus().Subscribe([]string{"deal:" + a.dealID}, 8); sub != nil {
@@ -351,7 +497,7 @@ func (e *Engine) awaitBuyerDirectClaim(ctx context.Context, a buyerDirectAttempt
 	}
 	deadline := time.NewTimer(waitDur)
 	defer deadline.Stop()
-	// DEV-13: wait purely on EventBus "deal:<id>" wakeups when subscribed (zero 25ms spin ticker);
+	// DEV-13: wait purely on EventBus "deal:<id>" or claimCh wakeups when subscribed (zero 25ms spin ticker);
 	// only allocate a 100ms fallback ticker when EventBus is unavailable.
 	var fallbackCh <-chan time.Time
 	if evCh == nil {
@@ -366,6 +512,9 @@ func (e *Engine) awaitBuyerDirectClaim(ctx context.Context, a buyerDirectAttempt
 		select {
 		case <-ctx.Done():
 			return a.st, ctx.Err()
+		case sig := <-claimCh:
+			_, ds, vErr := e.verifyAndCommitBuyerDirect(ctx, a, sig)
+			return ds, vErr
 		case <-deadline.C:
 			expNow, rErr := a.acts.BuyerRecordClaimExpired(ctx, a.dealID, a.chosen.Pub, a.st.PaymentTxID != "")
 			if rErr != nil {
@@ -382,12 +531,6 @@ func (e *Engine) awaitBuyerDirectClaim(ctx context.Context, a buyerDirectAttempt
 }
 
 func (e *Engine) checkBuyerDealSettled(dealID string) (*DealState, bool) {
-	if fj := e.FastJournal(); fj != nil {
-		if rec, ok := fj.GetDealWAL(dealID); ok && rec.Status == "settled" {
-			ds := dealStateFromRecord(rec)
-			return &ds, true
-		}
-	}
 	if e.mem != nil && e.mem.DB() != nil {
 		if rec, gErr := e.mem.DB().GetDeal(dealID); gErr == nil && rec.Status == "settled" {
 			ds := dealStateFromRecord(rec)
@@ -501,8 +644,7 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 		ZKNonce:           zkNonceHex,
 	}
 
-	fj := b.engine.FastJournal()
-	if err := b.syncAndCheckWantPolicy(fj); err != nil { //nolint:contextcheck // external non-ctx dependency
+	if err := b.syncAndCheckWantPolicy(); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return nil, err
 	}
 
@@ -514,16 +656,14 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 		StandingTTL:        time.Duration(req.StandingTTLSeconds) * time.Second,
 		ApprovedOverrideID: req.ApprovedOverrideID,
 	}
-	// LightBSV minimalist interactive deal path (Decision 2): run synchronous non-escrow deals
-	// directly in-process against nektar.sqlite + wallet.sqlite without cold-booting go-workflows,
-	// falling back seamlessly to go-workflows for StandingOrders, approval gates, escalations, and ZK.
 	useDirect := os.Getenv("NEKTAR_FAST_DEALS") != "0" &&
 		b.engine != nil &&
+		b.Matcher() == nil &&
 		dealInput.StandingTTL <= 0 &&
 		!want.RequireZK &&
 		!want.ZKOnChain
-	if (useDirect || os.Getenv("NEKTAR_FAST_DEALS") == "1" || fj != nil) && b.engine != nil {
-		if rec, handled, dErr := b.tryDirectBuyerDeal(ctx, fj, wantID, dealInput); handled {
+	if (useDirect || os.Getenv("NEKTAR_FAST_DEALS") == "1") && b.engine != nil && b.Matcher() == nil && dealInput.StandingTTL <= 0 {
+		if rec, handled, dErr := b.tryDirectBuyerDeal(ctx, wantID, dealInput); handled {
 			return rec, dErr
 		}
 	}
@@ -551,13 +691,11 @@ func (b *Broker) resolveWantAutoBidSats(req WantRequest) uint64 {
 	return bid.MaxBidSats
 }
 
-func (b *Broker) syncAndCheckWantPolicy(fj *FastMarketJournal) error {
+func (b *Broker) syncAndCheckWantPolicy() error {
 	if b.engine == nil || b.engine.Policy() == nil {
 		return nil
 	}
-	if fj != nil {
-		fj.CachedPolicySync(b.mem.DB(), b.engine.Policy())
-	} else if err := b.engine.Policy().Refresh(); err != nil {
+	if err := b.engine.Policy().Refresh(); err != nil {
 		return err
 	}
 	if kill, _, _, _, _, _, _ := b.engine.Policy().Snapshot(); kill {
@@ -566,7 +704,7 @@ func (b *Broker) syncAndCheckWantPolicy(fj *FastMarketJournal) error {
 	return nil
 }
 
-func (b *Broker) tryDirectBuyerDeal(ctx context.Context, fj *FastMarketJournal, wantID string, dealInput BuyerDealInput) (*store.DealRecord, bool, error) {
+func (b *Broker) tryDirectBuyerDeal(ctx context.Context, wantID string, dealInput BuyerDealInput) (*store.DealRecord, bool, error) {
 	st, handled, dErr := b.engine.ExecuteBuyerDealDirect(ctx, wantID, dealInput)
 	if !handled {
 		return nil, false, nil
@@ -574,11 +712,7 @@ func (b *Broker) tryDirectBuyerDeal(ctx context.Context, fj *FastMarketJournal, 
 	if st != nil && (st.Status == "failed" || st.Status == "expired") {
 		return dealStateToRecord(wantID, st), true, dErr
 	}
-	if fj != nil {
-		if rec, ok := fj.GetDealWAL(wantID); ok && rec.Status == "settled" {
-			return &rec, true, dErr
-		}
-	} else if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil { //nolint:contextcheck // external non-ctx dependency
+	if rec, gErr := b.mem.DB().GetDeal(wantID); gErr == nil { //nolint:contextcheck // external non-ctx dependency
 		return &rec, true, dErr
 	}
 	if dErr != nil {

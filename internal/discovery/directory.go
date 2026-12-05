@@ -18,6 +18,7 @@ import (
 	"github.com/lightwebinc/bcommon/resolve"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/buildinfo"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -303,7 +304,10 @@ func (s *Service) JoinHost(ctx context.Context, rawURL string) (hubURL string, d
 	if base == "" {
 		return "", nil, errors.New("discovery: invalid host URL")
 	}
-	probeURL, discovered := s.resolveJoinProbeURL(ctx, base)
+	probeURL, discovered, err := s.resolveJoinProbeURL(ctx, base)
+	if err != nil {
+		return "", nil, err
+	}
 
 	readyOK := false
 	hs := &hostset.Client{
@@ -346,11 +350,15 @@ func (s *Service) JoinHost(ctx context.Context, rawURL string) (hubURL string, d
 	return probeURL, discovered, nil
 }
 
-func (s *Service) resolveJoinProbeURL(ctx context.Context, base string) (string, []string) {
+func (s *Service) resolveJoinProbeURL(ctx context.Context, base string) (string, []string, error) {
 	probeURL := base
 	var discovered []string
 	// Probe BRC-180 /manifest.json first so pasting any LightBSV sovereign domain or overlay origin works seamlessly.
-	if mf, mErr := s.fetchManifestFromBaseURL(ctx, base); mErr == nil && mf != nil {
+	mf, mErr := s.fetchManifestFromBaseURL(ctx, base)
+	if errors.Is(mErr, core.ErrUpgradeRequired) {
+		return "", nil, mErr
+	}
+	if mErr == nil && mf != nil {
 		if lsURL, ok := mf.Overlay(bstack.LookupService); ok {
 			if cand := normalizeHostURL(lsURL); cand != "" {
 				probeURL = cand
@@ -362,7 +370,7 @@ func (s *Service) resolveJoinProbeURL(ctx context.Context, base string) (string,
 			}
 		}
 	}
-	return probeURL, discovered
+	return probeURL, discovered, nil
 }
 
 func (s *Service) crawlDiscoveredPeerHosts(ctx context.Context, probeURL string, discovered []string) []string {
@@ -414,7 +422,39 @@ func (s *Service) fetchManifestFromBaseURL(ctx context.Context, base string) (*r
 	if err != nil {
 		return nil, err
 	}
+	if err := checkManifestNektarCompatibility(base, body); err != nil {
+		return nil, err
+	}
 	return resolve.ParseManifest(body)
+}
+
+func checkManifestNektarCompatibility(base string, body []byte) error {
+	var ext struct {
+		Metanet struct {
+			Nektar *struct {
+				BuildVersion        string `json:"buildVersion"`
+				MinSupportedVersion int    `json:"minSupportedVersion"`
+				MinWireVersion      int    `json:"minWireVersion"`
+			} `json:"nektar"`
+		} `json:"metanet"`
+	}
+	if json.Unmarshal(body, &ext) != nil || ext.Metanet.Nektar == nil {
+		return nil
+	}
+	nk := ext.Metanet.Nektar
+	if nk.MinSupportedVersion > buildinfo.APIProtocolVersion {
+		return fmt.Errorf(
+			"%w: hub %s requires nektar protocol >= %d (local binary v%s speaks protocol %d) — run `nektar upgrade`",
+			core.ErrUpgradeRequired, base, nk.MinSupportedVersion, buildinfo.CleanVersion(), buildinfo.APIProtocolVersion,
+		)
+	}
+	if nk.MinWireVersion > buildinfo.MarketWireVersion {
+		return fmt.Errorf(
+			"%w: hub %s requires nektar market wire >= %d (local binary v%s speaks wire %d) — run `nektar upgrade`",
+			core.ErrUpgradeRequired, base, nk.MinWireVersion, buildinfo.CleanVersion(), buildinfo.MarketWireVersion,
+		)
+	}
+	return nil
 }
 
 func (s *Service) getJSON(ctx context.Context, u string, out any) (int, error) {

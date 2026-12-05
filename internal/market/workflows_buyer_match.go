@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cschleiden/go-workflows/workflow"
-
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/contracts"
@@ -32,11 +30,8 @@ func (a *workflowActivities) BuyerRankAndMatch(ctx context.Context, dealID strin
 
 func (e *Engine) buyerEvalPolicy(dealID string, want bstack.WantAd, approvedOverrideID string) (buyerPolicyEval, error) {
 	now := time.Now().Unix()
-	fj := e.FastJournal()
 	if e.policy != nil {
-		if fj != nil {
-			fj.CachedPolicySync(e.mem.DB(), e.policy)
-		} else if err := e.policy.Refresh(); err != nil {
+		if err := e.policy.Refresh(); err != nil {
 			return buyerPolicyEval{}, err
 		}
 	}
@@ -79,14 +74,14 @@ func (e *Engine) consumeBuyerApprovalOverride(dealID string, maxSats uint64, app
 	// STATE-7 fix: bind override consumption strictly to (dealID, MaxExtraSats) instead of infinite cap!
 	appr, err := e.mem.DB().GetApproval(approvedOverrideID)
 	if err != nil {
-		return false, 0, workflow.NewPermanentError(fmt.Errorf("market: invalid approval override %q: %w", approvedOverrideID, err))
+		return false, 0, fmt.Errorf("market: invalid approval override %q: %w", approvedOverrideID, err)
 	}
 	boundDealID := appr.DealID
 	if boundDealID == "" {
 		boundDealID = dealID
 	}
 	if cErr := e.mem.DB().ConsumeApprovalOverrideBounded(approvedOverrideID, boundDealID, maxSats, 0); cErr != nil {
-		return false, 0, workflow.NewPermanentError(fmt.Errorf("market: invalid or already consumed approval override %q: %w", approvedOverrideID, cErr))
+		return false, 0, fmt.Errorf("market: invalid or already consumed approval override %q: %w", approvedOverrideID, cErr)
 	}
 	approvedCap := appr.MaxExtraSats
 	if approvedCap == 0 {
@@ -187,15 +182,13 @@ func (e *Engine) collectLiveBuyerOffers(rctx context.Context, dealID string, wan
 		activeHosts = append([]string(nil), br.Discovery().ActiveHosts()...) //nolint:contextcheck // external non-ctx dependency
 		sort.Strings(activeHosts)
 	}
-	if e.FastJournal() == nil {
-		if err := e.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
-			DealID:   dealID,
-			Role:     "buyer",
-			Status:   "collecting",
-			WantJSON: wantJSON,
-		}); err != nil {
-			return buyerCollectResult{}, err
-		}
+	if err := e.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
+		DealID:   dealID,
+		Role:     "buyer",
+		Status:   "collecting",
+		WantJSON: wantJSON,
+	}); err != nil {
+		return buyerCollectResult{}, err
 	}
 	offers, firstOfferMs, cErr := br.CollectOffersForWant(rctx, want, collectTimeout)
 	if cErr != nil {
@@ -252,15 +245,12 @@ func (e *Engine) recordNoOffersResult(dealID string, want bstack.WantAd, wantJSO
 func (e *Engine) buyerRankAndMatch(rctx context.Context, dealID string, want bstack.WantAd, collectRes buyerCollectResult, bypassPolicy bool, approvedCapSats uint64) (buyerRankResult, error) {
 	now := time.Now().Unix()
 	wantJSON, _ := json.Marshal(want)
-	fj := e.FastJournal()
 	if e.policy != nil {
-		if fj != nil {
-			fj.CachedPolicySync(e.mem.DB(), e.policy) //nolint:contextcheck // external non-ctx dependency
-		} else if err := e.policy.Refresh(); err != nil { //nolint:contextcheck // external non-ctx dependency
+		if err := e.policy.Refresh(); err != nil { //nolint:contextcheck // external non-ctx dependency
 			return buyerRankResult{}, err
 		}
 	}
-	reps := e.loadLegacyReputationMap(fj) //nolint:contextcheck // external non-ctx dependency
+	reps := e.loadLegacyReputationMap() //nolint:contextcheck // external non-ctx dependency
 	var rankPol *Policy
 	if !bypassPolicy {
 		rankPol = e.policy
@@ -268,17 +258,17 @@ func (e *Engine) buyerRankAndMatch(rctx context.Context, dealID string, want bst
 	eligibleOffers := filterOffersByApprovedCap(collectRes.Offers, bypassPolicy, approvedCapSats)
 	eligibleOffers, _ = e.filterAndVerifyCandidateOffersZK(rctx, want, eligibleOffers)
 	if len(eligibleOffers) == 0 {
-		return e.persistPolicyRejectedRank(fj, dealID, wantJSON, now) //nolint:contextcheck // external non-ctx dependency
+		return e.persistPolicyRejectedRank(dealID, wantJSON, now) //nolint:contextcheck // external non-ctx dependency
 	}
 	verifiedBonds := e.verifyCandidateOfferBonds(rctx, eligibleOffers)
 	var rep6D map[string]reputation.Vector6D
-	if fj == nil && e.mem != nil && e.mem.DB() != nil {
+	if e.mem != nil && e.mem.DB() != nil {
 		_, vecs, _ := EvaluateTrustForOntology(e.mem.DB(), e.salePubHex(), want.OntologyID, e.policy, nil, nil) //nolint:contextcheck // external non-ctx dependency
 		rep6D = vecs
 	}
 	ranked := RankOffersWith6DReputation(want, eligibleOffers, rankPol, reps, rep6D, verifiedBonds) //nolint:contextcheck // external non-ctx dependency
 	if len(ranked) == 0 {
-		return e.persistPolicyRejectedRank(fj, dealID, wantJSON, now) //nolint:contextcheck // external non-ctx dependency
+		return e.persistPolicyRejectedRank(dealID, wantJSON, now) //nolint:contextcheck // external non-ctx dependency
 	}
 
 	chosen := ranked[0].Offer
@@ -286,7 +276,7 @@ func (e *Engine) buyerRankAndMatch(rctx context.Context, dealID string, want bst
 	var matchAuditJSON []byte
 	if m := e.Matcher(); m != nil {
 		semOut, mErr := e.applyBuyerSemanticMatch(rctx, buyerMatchEvalCtx{
-			fj: fj, dealID: dealID, want: want, wantJSON: wantJSON,
+			dealID: dealID, want: want, wantJSON: wantJSON,
 			ranked: ranked, reps: reps, firstOfferMs: collectRes.FirstOfferMs, now: now,
 		}, m)
 		if semOut.handled || mErr != nil {
@@ -298,23 +288,21 @@ func (e *Engine) buyerRankAndMatch(rctx context.Context, dealID string, want bst
 	}
 
 	candidates := buildTopKCandidates(chosen, ranked, 3)
-	if fj == nil {
-		chosenJSON, _ := json.Marshal(chosen)
-		if err := e.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
-			DealID:          dealID,
-			Role:            "buyer",
-			Status:          "offered",
-			WantJSON:        wantJSON,
-			ChosenOfferJSON: chosenJSON,
-			MatchAuditJSON:  matchAuditJSON,
-			CounterpartyPub: chosen.Pub,
-			PriceSats:       chosen.PriceSats,
-			ChirpURL:        chosen.ChirpURL,
-			IsHubSeller:     chosen.IsHub,
-			FirstOfferMs:    collectRes.FirstOfferMs,
-		}); err != nil {
-			return buyerRankResult{}, err
-		}
+	chosenJSON, _ := json.Marshal(chosen)
+	if err := e.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
+		DealID:          dealID,
+		Role:            "buyer",
+		Status:          "offered",
+		WantJSON:        wantJSON,
+		ChosenOfferJSON: chosenJSON,
+		MatchAuditJSON:  matchAuditJSON,
+		CounterpartyPub: chosen.Pub,
+		PriceSats:       chosen.PriceSats,
+		ChirpURL:        chosen.ChirpURL,
+		IsHubSeller:     chosen.IsHub,
+		FirstOfferMs:    collectRes.FirstOfferMs,
+	}); err != nil {
+		return buyerRankResult{}, err
 	}
 	return buyerRankResult{
 		NowUnix:      now,
@@ -325,9 +313,9 @@ func (e *Engine) buyerRankAndMatch(rctx context.Context, dealID string, want bst
 	}, nil
 }
 
-func (e *Engine) loadLegacyReputationMap(fj *FastMarketJournal) map[string]store.SellerReputation {
+func (e *Engine) loadLegacyReputationMap() map[string]store.SellerReputation {
 	reps := make(map[string]store.SellerReputation)
-	if fj != nil || e.mem == nil || e.mem.DB() == nil {
+	if e.mem == nil || e.mem.DB() == nil {
 		return reps
 	}
 	if list, lErr := e.mem.DB().ListReputations(); lErr == nil {
@@ -367,24 +355,21 @@ func (e *Engine) verifyCandidateOfferBonds(rctx context.Context, offers []bstack
 	return verifiedBonds
 }
 
-func (e *Engine) persistPolicyRejectedRank(fj *FastMarketJournal, dealID string, wantJSON []byte, now int64) (buyerRankResult, error) {
+func (e *Engine) persistPolicyRejectedRank(dealID string, wantJSON []byte, now int64) (buyerRankResult, error) {
 	msg := "no eligible offers under policy"
-	if fj == nil {
-		if err := e.persistDealRecordChecked(store.DealRecord{
-			DealID:   dealID,
-			Role:     "buyer",
-			Status:   "failed",
-			WantJSON: wantJSON,
-			Error:    msg,
-		}); err != nil {
-			return buyerRankResult{}, err
-		}
+	if err := e.persistDealRecordChecked(store.DealRecord{
+		DealID:   dealID,
+		Role:     "buyer",
+		Status:   "failed",
+		WantJSON: wantJSON,
+		Error:    msg,
+	}); err != nil {
+		return buyerRankResult{}, err
 	}
 	return buyerRankResult{NowUnix: now, PolicyRejected: true, Error: msg}, nil
 }
 
 type buyerMatchEvalCtx struct {
-	fj           *FastMarketJournal
 	dealID       string
 	want         bstack.WantAd
 	wantJSON     []byte
@@ -412,17 +397,15 @@ func (e *Engine) applyBuyerSemanticMatch(rctx context.Context, mc buyerMatchEval
 		if msg == "" {
 			msg = "no offers passed semantic matching policy"
 		}
-		if mc.fj == nil {
-			if err := e.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
-				DealID:         mc.dealID,
-				Role:           "buyer",
-				Status:         "failed",
-				WantJSON:       mc.wantJSON,
-				MatchAuditJSON: matchAuditJSON,
-				Error:          msg,
-			}); err != nil {
-				return buyerSemanticOutcome{}, err
-			}
+		if err := e.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
+			DealID:         mc.dealID,
+			Role:           "buyer",
+			Status:         "failed",
+			WantJSON:       mc.wantJSON,
+			MatchAuditJSON: matchAuditJSON,
+			Error:          msg,
+		}); err != nil {
+			return buyerSemanticOutcome{}, err
 		}
 		return buyerSemanticOutcome{
 			earlyRes: buyerRankResult{NowUnix: mc.now, PolicyRejected: true, Error: msg, MatchAudit: matchAudit},

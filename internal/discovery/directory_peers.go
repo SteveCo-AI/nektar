@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -17,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/chirp"
 	"github.com/lightwebinc/bcommon/hostset"
 	"github.com/lightwebinc/bcommon/verify"
@@ -694,7 +694,7 @@ func (s *Service) FetchRemoteChirpMulti(ctx context.Context, candidateBases []st
 	}
 	held := make(map[[32]byte][]byte)
 	closure, err := chirp.Verify(rootHash, func(h [32]byte) ([]byte, error) {
-		return s.fetchOrLoadChirpObject(ctx, validBases, h, held)
+		return s.fetchOrLoadChirpObject(ctx, validBases, rootHash, h, held)
 	}, bstack.DefaultChirpLimits())
 	if err != nil {
 		return nil, fmt.Errorf("discovery: verify remote chirp closure: %w", err)
@@ -733,17 +733,16 @@ func (s *Service) filterValidChirpBases(candidateBases []string) []string {
 	return validBases
 }
 
-func (s *Service) fetchOrLoadChirpObject(ctx context.Context, validBases []string, h [32]byte, held map[[32]byte][]byte) ([]byte, error) {
+func (s *Service) fetchOrLoadChirpObject(ctx context.Context, validBases []string, rootHash, h [32]byte, held map[[32]byte][]byte) ([]byte, error) {
 	if s.mem != nil && s.mem.Objects() != nil {
 		if b, gErr := s.mem.Objects().GetObject(h); gErr == nil {
 			held[h] = b
 			return b, nil
 		}
 	}
-	hx := hex.EncodeToString(h[:])
 	var lastErr error
 	for _, base := range validBases {
-		b, err := s.fetchRemoteChirpObjectOnce(ctx, base, "/chirp/v1/objects/"+hx, h)
+		b, err := bstack.FetchChirpObject(ctx, s.httpClient, base, rootHash, h)
 		if err != nil {
 			lastErr = err
 			continue
@@ -762,55 +761,30 @@ func (s *Service) fetchOrLoadChirpObject(ctx context.Context, validBases []strin
 	return nil, errors.New("discovery: chirp object not found on any candidate bstore provider")
 }
 
-func (s *Service) fetchRemoteChirpObjectOnce(ctx context.Context, base, path string, expectedHash [32]byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("discovery: bstore provider HTTP %d at %s", resp.StatusCode, base)
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, bstack.MaxChirpObjectBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(b) > bstack.MaxChirpObjectBytes {
-		return nil, fmt.Errorf("discovery: bstore object exceeds max %d bytes", bstack.MaxChirpObjectBytes)
-	}
-	if sha256.Sum256(b) != expectedHash {
-		return nil, errors.New("discovery: bstore object hash mismatch")
-	}
-	return b, nil
-}
-
 // ConfiguredBstoreProviders returns normalized BRC-178 bstore-provider base URLs from
-// NEKTAR_BSTORE_PROVIDERS (comma-separated) for distributed CHIRP object staging and retrieval
-// without relying on unauthenticated Hub RAM caches or O(N) publisher-origin pulls (DEV-07, Paper 002).
+// NEKTAR_BSTORE_PROVIDERS (comma-separated) plus any active Hub hosts advertising `metanet.bstore`
+// in BRC-180 `/manifest.json`.
 func (s *Service) ConfiguredBstoreProviders() []string {
-	raw := strings.TrimSpace(os.Getenv("NEKTAR_BSTORE_PROVIDERS"))
-	if raw == "" {
-		return nil
-	}
 	var out []string
-	for part := range strings.SplitSeq(raw, ",") {
-		if norm := normalizeHostURL(part); norm != "" {
-			out = append(out, norm)
+	if raw := strings.TrimSpace(os.Getenv("NEKTAR_BSTORE_PROVIDERS")); raw != "" {
+		for part := range strings.SplitSeq(raw, ",") {
+			if norm := normalizeHostURL(part); norm != "" {
+				out = append(out, norm)
+			}
 		}
 	}
 	if s != nil {
+		pCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		out = append(out, s.DiscoverBstoreProviders(pCtx, nil)...)
+		cancel()
 		return s.filterValidChirpBases(out)
 	}
 	return out
 }
 
-// UploadChirpObjects stages content-addressed CHIRP closure objects onto configured BRC-178
-// bstore providers (`/chirp/v1/objects/{hash}`). Bare-origin overlay Hubs no longer expose an
-// unauthenticated RAM CHIRP cache (DEV-07, Paper 002 & Paper 004 §4).
+// UploadChirpObjects stages and commits content-addressed CHIRP closure objects onto configured
+// BRC-178 `bstore` providers via authenticated BRC-104 upload sessions (`POST /chirp/v1/uploads` ->
+// `PUT /chirp/v1/uploads/{id}/objects/{id}` -> `POST /chirp/v1/uploads/{id}/commit`).
 func (s *Service) UploadChirpObjects(ctx context.Context, providers []string, objStore bstack.ObjectStore, hashes [][32]byte) error {
 	if s == nil || objStore == nil || len(hashes) == 0 {
 		return nil
@@ -820,41 +794,23 @@ func (s *Service) UploadChirpObjects(ctx context.Context, providers []string, ob
 	}
 	validBases := s.filterValidChirpBases(providers)
 	if len(validBases) == 0 {
-		return errors.New("discovery: no configured BRC-178 bstore provider URL (set NEKTAR_BSTORE_PROVIDERS)")
+		return errors.New("discovery: no configured BRC-178 bstore provider URL (set NEKTAR_BSTORE_PROVIDERS or join a bstore Hub)")
+	}
+	var walletIfc sdkwallet.Interface
+	if s.mem != nil && s.mem.Chain() != nil {
+		walletIfc = s.mem.Chain().WalletInterface()
 	}
 	var lastErr error
+	stagedAny := false
 	for _, base := range validBases {
-		allOK := true
-		for _, h := range hashes {
-			raw, err := objStore.GetObject(h)
-			if err != nil {
-				return fmt.Errorf("discovery: load local chirp object %x: %w", h[:8], err)
-			}
-			hx := hex.EncodeToString(h[:])
-			req, err := http.NewRequestWithContext(ctx, http.MethodPut, base+"/chirp/v1/objects/"+hx, bytes.NewReader(raw))
-			if err != nil {
-				lastErr = err
-				allOK = false
-				break
-			}
-			req.Header.Set("Content-Type", "application/octet-stream")
-			resp, err := s.httpClient.Do(req)
-			if err != nil {
-				lastErr = err
-				allOK = false
-				break
-			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				lastErr = fmt.Errorf("discovery: bstore provider CHIRP PUT HTTP %d at %s", resp.StatusCode, base)
-				allOK = false
-				break
-			}
+		if err := bstack.UploadChirpClosure(ctx, walletIfc, s.httpClient, base, [32]byte{}, objStore, hashes, 7*24*3600); err != nil {
+			lastErr = err
+			continue
 		}
-		if allOK {
-			return nil
-		}
+		stagedAny = true
+	}
+	if stagedAny {
+		return nil
 	}
 	if lastErr != nil {
 		return lastErr

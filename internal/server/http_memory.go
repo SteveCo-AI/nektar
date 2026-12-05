@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kryptokrates/nektar/internal/buildinfo"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
@@ -49,8 +50,9 @@ func (a *App) buildPublicCardSummary() map[string]any {
 		}
 	}
 	return map[string]any{
-		"version":      "0.1.0",
-		"identityPub":  a.mem.Chain().IdentityPubHex(),
+		"version":         buildinfo.CleanVersion(),
+		"protocolVersion": buildinfo.APIProtocolVersion,
+		"identityPub":     a.mem.Chain().IdentityPubHex(),
 		"network":      a.mem.Chain().Network(),
 		"receiptCount": len(receipts),
 		"earnedSats":   earned,
@@ -386,8 +388,10 @@ func (a *App) handleAgentCard(w http.ResponseWriter, r *http.Request) {
 		"name":        "nektar",
 		"displayName": "Nektar Verifiable Memory Agent",
 		"description": "One shared, verifiable brain for all your AI agents — encrypted, Git-compatible Memory Repos anchored on BSV with AWS Cedar policies, Google Mangle nektarr1.* receipts, 14 dockable AI clients, and autonomous BRC-369 knowledge trading.",
-		"version":     "0.1.0",
-		"homepage":    "https://nektar.run",
+		"version":             buildinfo.CleanVersion(),
+		"protocolVersion":     buildinfo.APIProtocolVersion,
+		"minSupportedVersion": buildinfo.MinSupportedAPIVersion,
+		"homepage":            "https://nektar.run",
 		"repository":  "https://github.com/kryptokrates/nektar",
 		"url":         base + "/a2a",
 		"identityPub": a.mem.Chain().IdentityPubHex(),

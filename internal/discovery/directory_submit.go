@@ -89,38 +89,20 @@ func PlaneDoorTopicLimit() int {
 	return 1
 }
 
-// isCoarseMarketNibbleTopic reports whether topic is a legacy 16-lane coarse nibble topic
-// (`tm_nektar_<net>_<a..p>`) rather than a semantic `dom_*` / `ont_*` or hall topic.
-func isCoarseMarketNibbleTopic(topic string) bool {
-	for _, pfx := range []string{"tm_nektar_main_", "tm_nektar_test_", "tm_nektar_reg_"} {
-		if suf, ok := strings.CutPrefix(topic, pfx); ok && len(suf) == 1 && suf[0] >= 'a' && suf[0] <= 'p' {
-			return true
-		}
-	}
-	return false
-}
-
-// orderAndFilterPlaneTopics ensures semantic topics (`dom_*`, `ont_*`) precede any legacy coarse
-// nibble topics, and drops redundant coarse nibbles whenever semantic topics are present.
+// orderAndFilterPlaneTopics deduplicates and trims topics in caller order, preserving index 0
+// as the primary routed topic for 1-topic edge doors while keeping all static tm_nektar_<net>_<a..p> lanes intact.
 func orderAndFilterPlaneTopics(topics []string) []string {
-	var semantic, coarse []string
 	seen := make(map[string]bool, len(topics))
+	out := make([]string, 0, len(topics))
 	for _, t := range topics {
 		t = strings.TrimSpace(t)
 		if t == "" || seen[t] {
 			continue
 		}
 		seen[t] = true
-		if isCoarseMarketNibbleTopic(t) {
-			coarse = append(coarse, t)
-		} else {
-			semantic = append(semantic, t)
-		}
+		out = append(out, t)
 	}
-	if len(semantic) > 0 {
-		return semantic
-	}
-	return coarse
+	return out
 }
 
 // chunkTopics splits topics into sequential batches of at most limit entries so every routed topic

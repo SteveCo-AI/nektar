@@ -12,20 +12,25 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/kryptokrates/nektar/internal/buildinfo"
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 // DaemonInfo is written atomically to <dataDir>/daemon.json while `nektar serve` is running,
 // enabling Hermes, `nektar open`, `nektar dock`, `nektar hook`, and `nektar mcp` (stdio->HTTP bridge)
 // to share one brain across many AI clients with zero SQLite/wallet contention.
 type DaemonInfo struct {
-	PID       int    `json:"pid"`
-	Port      int    `json:"port"`
-	URL       string `json:"url"`
-	Network   string `json:"network"`
-	DataDir   string `json:"dataDir"`
-	AuthToken string `json:"authToken,omitempty"`
-	Token     string `json:"token,omitempty"`
-	StartedAt int64  `json:"startedAt"`
+	PID             int    `json:"pid"`
+	Port            int    `json:"port"`
+	URL             string `json:"url"`
+	Network         string `json:"network"`
+	DataDir         string `json:"dataDir"`
+	Version         string `json:"version,omitempty"`
+	ProtocolVersion int    `json:"protocolVersion,omitempty"`
+	AuthToken       string `json:"authToken,omitempty"`
+	Token           string `json:"token,omitempty"`
+	StartedAt       int64  `json:"startedAt"`
 }
 
 func DaemonInfoPath(dataDir string) string {
@@ -46,6 +51,12 @@ func ActiveDaemonPointerPath(home string) string {
 }
 
 func writeDaemonFileAtomic(path string, info DaemonInfo) error {
+	if info.Version == "" {
+		info.Version = buildinfo.CleanVersion()
+	}
+	if info.ProtocolVersion == 0 {
+		info.ProtocolVersion = buildinfo.APIProtocolVersion
+	}
 	if info.AuthToken != "" && info.Token == "" {
 		info.Token = info.AuthToken
 	} else if info.Token != "" && info.AuthToken == "" {
@@ -120,6 +131,9 @@ func detectLiveDaemonAtFile(path string) (*DaemonInfo, bool) {
 	}
 	var info DaemonInfo
 	if err := json.Unmarshal(b, &info); err != nil || info.URL == "" {
+		return nil, false
+	}
+	if !core.IsLoopbackEndpointURL(info.URL) {
 		return nil, false
 	}
 	if info.AuthToken == "" && info.Token != "" {
@@ -324,6 +338,9 @@ func writeBridgeHTTPResponse(out io.Writer, reqID json.RawMessage, hasID bool, s
 // RunStdioBridge proxies newline-delimited JSON-RPC stdio (stdin -> stdout) to a live daemon's
 // Streamable HTTP `/mcp` endpoint so Claude Code, Cursor, Codex, and Hermes share one daemon seamlessly.
 func RunStdioBridge(ctx context.Context, daemonURL, bearerToken string, in io.Reader, out io.Writer) error {
+	if !core.IsLoopbackEndpointURL(daemonURL) {
+		return fmt.Errorf("mcp bridge: refusing non-loopback daemon URL %q", daemonURL)
+	}
 	endpoint := strings.TrimRight(daemonURL, "/") + "/mcp"
 	hc := &http.Client{Timeout: 60 * time.Second}
 	sc := bufio.NewScanner(in)

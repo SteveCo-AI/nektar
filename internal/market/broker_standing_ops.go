@@ -164,6 +164,10 @@ func (b *Broker) PublishWantForStandingOrderNMU(ctx context.Context, st Standing
 	if len(hosts) == 0 {
 		return nil
 	}
+	b.ReconnectStreams()
+	wCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	_ = b.WaitConnected(wCtx, 1, 250*time.Millisecond)
+	cancel()
 	domains := st.Domains
 	if len(domains) == 0 {
 		domains = []string{"ops"}

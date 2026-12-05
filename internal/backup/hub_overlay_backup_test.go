@@ -48,10 +48,10 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 	}
 	_ = hNode.Close()
 
-	// Seed workflows.key and a monotonic payments.jsonl file under hub_host/state/bsecret.
-	wfKeyBytes := bytes.Repeat([]byte{0x42}, 32)
-	if err := os.WriteFile(filepath.Join(dataDir, "workflows.key"), wfKeyBytes, 0o600); err != nil {
-		t.Fatalf("write workflows.key: %v", err)
+	// Seed spend-guard.json and a monotonic payments.jsonl file under hub_host/state/bsecret.
+	sgBytes := []byte(`{"day":"2026-12-05","spentSats":42}`)
+	if err := os.WriteFile(filepath.Join(dataDir, "spend-guard.json"), sgBytes, 0o600); err != nil {
+		t.Fatalf("write spend-guard.json: %v", err)
 	}
 	payPath := filepath.Join(dataDir, "hub_host", "state", "bsecret", "payments.jsonl")
 	if err := os.MkdirAll(filepath.Dir(payPath), 0o700); err != nil {
@@ -82,8 +82,8 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 	if res.Manifest.Files["hub_host/topics.json"].Size == 0 {
 		t.Fatalf("expected hub_host/topics.json in manifest, got %+v", res.Manifest.Files)
 	}
-	if res.Manifest.Files["workflows.key"].Size != 32 {
-		t.Fatalf("expected workflows.key in manifest, got %+v", res.Manifest.Files["workflows.key"])
+	if res.Manifest.Files["spend-guard.json"].Size == 0 {
+		t.Fatalf("expected spend-guard.json in manifest, got %+v", res.Manifest.Files["spend-guard.json"])
 	}
 
 	// Pre-populate a LARGER live payments.jsonl in restoreDir to verify monotonicity protection.
@@ -99,9 +99,9 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(restoreDir, "hub_host", "overlay", "index.sqlite")); err != nil {
 		t.Fatalf("expected restored hub_host/overlay/index.sqlite: %v", err)
 	}
-	gotWFKey, err := os.ReadFile(filepath.Join(restoreDir, "workflows.key"))
-	if err != nil || !bytes.Equal(gotWFKey, wfKeyBytes) {
-		t.Fatalf("workflows.key mismatch after restore: err=%v", err)
+	gotSG, err := os.ReadFile(filepath.Join(restoreDir, "spend-guard.json"))
+	if err != nil || !bytes.Equal(gotSG, sgBytes) {
+		t.Fatalf("spend-guard.json mismatch after restore: err=%v", err)
 	}
 	gotPay, err := os.ReadFile(livePayPath)
 	if err != nil || !bytes.Equal(gotPay, longerLiveLedger) {

@@ -3,15 +3,10 @@ package market
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/lightwebinc/bcommon/cbor"
-
 	"github.com/kryptokrates/nektar/internal/bstack"
-	"github.com/kryptokrates/nektar/internal/core"
-	"github.com/kryptokrates/nektar/internal/faststore"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -81,163 +76,90 @@ func TestDealRevisionFencingAndTerminalMonotonicity(t *testing.T) {
 	}
 }
 
-func TestFastMarketJournalSpendPersistenceAndStrictCBOR(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "pebble")
-	cur := time.Date(2026, 11, 29, 0, 5, 0, 0, time.UTC)
-
-	fs1, err := faststore.Open(faststore.Options{Dir: dir, SyncWrites: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fj1 := NewFastMarketJournal(fs1, true, nil)
-	fj1.nowFn = func() time.Time { return cur }
-	fj1.hydrateSpendWAL()
-
-	already, err := fj1.ReserveSpendAtomic("op-1", 1, 70, 100, 100)
-	if err != nil || already {
-		t.Fatalf("initial reserve failed: already=%v err=%v", already, err)
-	}
-	// Backward NTP step across UTC midnight MUST NOT reset spendToday.
-	cur = time.Date(2026, 11, 28, 23, 55, 0, 0, time.UTC)
-	if _, err := fj1.ReserveSpendAtomic("op-2", 1, 50, 100, 100); err == nil {
-		t.Fatalf("expected daily cap enforcement across backward midnight step")
-	}
-	_ = fj1.Close()
-
-	// Reopen from disk on same UTC day -> MUST hydrate 70 sats from Pebble WAL and reject +50 > 100!
-	cur = time.Date(2026, 11, 29, 0, 10, 0, 0, time.UTC)
-	fs2, err := faststore.Open(faststore.Options{Dir: dir, SyncWrites: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fj2 := NewFastMarketJournal(fs2, true, nil)
-	fj2.nowFn = func() time.Time { return cur }
-	fj2.hydrateSpendWAL()
-	defer fj2.Close()
-
-	if _, err := fj2.ReserveSpendAtomic("op-after-crash", 1, 50, 100, 100); err == nil {
-		t.Fatalf("expected crash-recovered FastMarketJournal to enforce 70+50 > 100 daily cap")
-	}
-	if already, err := fj2.ReserveSpendAtomic("op-1", 1, 70, 100, 100); err != nil || !already {
-		t.Fatalf("expected idempotent re-reservation for op-1:1 after restart, got already=%v err=%v", already, err)
-	}
-
-	// Strict CBOR decode MUST propagate field type mismatches fail-closed.
-	badReq, _ := core.EncodeCBOR(cbor.Map{{Key: uint64(1), Val: uint64(12345)}}) // key 1 expects text OfferID
-	if _, err := DecodePurchaseRequestCBOR(badReq); err == nil {
-		t.Fatalf("expected DecodePurchaseRequestCBOR to fail on wrong type for key 1")
-	}
-	badResp, _ := core.EncodeCBOR(cbor.Map{{Key: uint64(1), Val: "not-a-bool"}})
-	if _, err := DecodePurchaseResponseCBOR(badResp); err == nil {
-		t.Fatalf("expected DecodePurchaseResponseCBOR to fail on wrong type for key 1")
-	}
-	badWAL, _ := core.EncodeCBOR(cbor.Map{{Key: uint64(8), Val: "not-uint-sats"}})
-	if _, err := decodeDealWAL(badWAL); err == nil {
-		t.Fatalf("expected decodeDealWAL to fail on wrong type for key 8")
-	}
-}
-
-func TestWorkflowContinueAsNewRollover(t *testing.T) {
+func TestStandingOrderDedupsOffersAcrossRebootRecovery(t *testing.T) {
 	mem := newTestMemory(t)
-	eng := NewEngine(mem, DefaultPolicy())
-	wc, err := eng.StartWorkflows(context.Background(), "")
+	eng1 := NewEngine(mem, DefaultPolicy())
+	wc1, err := eng1.StartWorkflows(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = eng.CloseWorkflows() }()
 
-	// StandingOrderWorkflow with MaxIterationsBeforeRollover=2 exercises ContinueAsNew cleanly across 4 signals!
-	orderID := "so-rollover-1"
-	if _, err := wc.StartStandingOrderAsync(context.Background(), orderID, StandingOrderInput{
-		OrderID:                     orderID,
-		Domains:                     []string{"ops"},
-		Query:                       "continue-as-new test",
-		MaxSats:                     10,
-		TTL:                         time.Hour,
-		MaxIterationsBeforeRollover: 2,
+	orderID := "so-reboot-dedup-1"
+	if _, err := wc1.StartStandingOrderAsync(context.Background(), orderID, StandingOrderInput{
+		OrderID: orderID,
+		Domains: []string{"ops"},
+		Query:   "reboot dedup test",
+		MaxSats: 10,
+		TTL:     time.Hour,
 	}); err != nil {
 		t.Fatalf("StartStandingOrderAsync: %v", err)
 	}
 
-	// Wait for initial state and capture initial ExecutionID (InvocationID).
-	var initExecID string
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if st, err := wc.StandingOrderStatus(context.Background(), orderID); err == nil && st.InvocationID != "" {
-			initExecID = st.InvocationID
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if initExecID == "" {
-		t.Fatalf("standing order did not initialize")
-	}
-
-	// Send first 2 overpriced offers to trigger ContinueAsNew rollover when channel drains.
 	for i := 1; i <= 2; i++ {
 		off := bstack.OfferAd{
 			OfferID:   "off-high-" + string(rune('0'+i)),
 			Domains:   []string{"ops"},
 			PriceSats: 9999,
 		}
-		if _, err := wc.SignalStandingOrderOffer(context.Background(), orderID, off); err != nil {
+		if _, err := wc1.SignalStandingOrderOffer(context.Background(), orderID, off); err != nil {
 			t.Fatalf("signal offer %d: %v", i, err)
 		}
 	}
 
-	// Wait until ContinueAsNew rollover has created a fresh ExecutionID while preserving OffersSeen=2.
-	var rolloverExecID string
-	deadline = time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, err := wc.StandingOrderStatus(context.Background(), orderID); err == nil && st.OffersSeen == 2 && st.InvocationID != "" && st.InvocationID != initExecID {
-			rolloverExecID = st.InvocationID
+		if st, err := wc1.StandingOrderStatus(context.Background(), orderID); err == nil && st.OffersSeen == 2 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if rolloverExecID == "" {
-		st, _ := wc.StandingOrderStatus(context.Background(), orderID)
-		t.Fatalf("standing order did not roll over via ContinueAsNew (initExec=%q, state=%+v)", initExecID, st)
-	}
+	_ = eng1.CloseWorkflows()
 
-	// Post-rollover: send 3rd unique offer + duplicate off-high-1 (must be deduped via carried SeenOfferIDs).
-	if _, err := wc.SignalStandingOrderOffer(context.Background(), orderID, bstack.OfferAd{
+	// Reboot a fresh Engine on the same SQLite DB; watching StandingOrder resumes automatically!
+	eng2 := NewEngine(mem, DefaultPolicy())
+	wc2, err := eng2.StartWorkflows(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng2.CloseWorkflows() }()
+
+	if _, err := wc2.SignalStandingOrderOffer(context.Background(), orderID, bstack.OfferAd{
 		OfferID:   "off-high-3",
 		Domains:   []string{"ops"},
 		PriceSats: 9999,
 	}); err != nil {
 		t.Fatalf("signal offer 3: %v", err)
 	}
-	if _, err := wc.SignalStandingOrderOffer(context.Background(), orderID, bstack.OfferAd{
+	if _, err := wc2.SignalStandingOrderOffer(context.Background(), orderID, bstack.OfferAd{
 		OfferID:   "off-high-1",
 		Domains:   []string{"ops"},
 		PriceSats: 9999,
 	}); err != nil {
 		t.Fatalf("signal duplicate offer 1: %v", err)
 	}
-	// Wait for the 2nd rollover (triggered by the 2 post-rollover signals) to settle before sending cancel.
+
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if st, err := wc.StandingOrderStatus(context.Background(), orderID); err == nil && st.OffersSeen == 3 && st.InvocationID != "" && st.InvocationID != rolloverExecID {
+		if st, err := wc2.StandingOrderStatus(context.Background(), orderID); err == nil && st.OffersSeen == 3 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if _, err := wc.CancelStandingOrder(context.Background(), orderID, "done-rollover"); err != nil {
+	if _, err := wc2.CancelStandingOrder(context.Background(), orderID, "done-reboot"); err != nil {
 		t.Fatalf("CancelStandingOrder: %v", err)
 	}
 
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		st, err := wc.StandingOrderStatus(context.Background(), orderID)
+		st, err := wc2.StandingOrderStatus(context.Background(), orderID)
 		if err == nil && st.Status == "cancelled" {
 			if st.OffersSeen != 3 {
-				t.Fatalf("expected OffersSeen=3 (with duplicate off-high-1 deduped across ContinueAsNew), got %d", st.OffersSeen)
+				t.Fatalf("expected OffersSeen=3 (with duplicate off-high-1 deduped across reboot), got %d", st.OffersSeen)
 			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	st, _ := wc.StandingOrderStatus(context.Background(), orderID)
-	t.Fatalf("standing order did not reach cancelled after ContinueAsNew rollover; state=%+v", st)
+	st, _ := wc2.StandingOrderStatus(context.Background(), orderID)
+	t.Fatalf("standing order did not reach cancelled after reboot; state=%+v", st)
 }

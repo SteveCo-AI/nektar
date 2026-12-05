@@ -173,8 +173,8 @@ func (b *Broker) electedPlaneTopics() []string {
 		if d == "" || d == "*" {
 			return
 		}
-		if dt := bstack.DomainTopic(netName, d); dt != "" {
-			add(dt)
+		if lane := bstack.LaneOf(netName, d); lane != "" {
+			add(lane)
 		}
 	}
 	for _, d := range b.activeListingDomains() {
@@ -185,11 +185,6 @@ func (b *Broker) electedPlaneTopics() []string {
 	}
 	for _, d := range wantDoms {
 		addDomain(d)
-	}
-	for _, ont := range b.activeListingOntologies() {
-		if ot := bstack.OntologyTopic(netName, ont); ot != "" {
-			add(ot)
-		}
 	}
 	return out
 }
@@ -536,11 +531,7 @@ func (b *Broker) pollHostQueries(ctx context.Context, hubURL string, queries []b
 func (b *Broker) buildLiveLookupQueries() []bstack.MarketQuery {
 	var listings []store.SellListing
 	if b.mem != nil && b.mem.DB() != nil {
-		if fj := b.engine.FastJournal(); fj != nil {
-			listings, _ = fj.CachedListings(b.mem.DB())
-		} else {
-			listings, _ = b.mem.DB().ListSellListings()
-		}
+		listings, _ = b.mem.DB().ListSellListings()
 	}
 	b.mu.RLock()
 	hasOpenWants := len(b.offerInbox) > 0

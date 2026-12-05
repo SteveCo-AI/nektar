@@ -106,7 +106,7 @@ func RecomputeBatchMetaHashMust(m *BatchAnchorZKMeta) ([]byte, bool) {
 	return RecomputeBatchMetaHash(raw)
 }
 
-func (d *DB) migrateZK() error {
+func migrateZKTx(tx *sql.Tx) error {
 	const zkSchema = `
 CREATE TABLE IF NOT EXISTS zk_proofs (
 	commit_hex         TEXT PRIMARY KEY,
@@ -138,14 +138,9 @@ CREATE TABLE IF NOT EXISTS zk_credentials (
 );
 CREATE INDEX IF NOT EXISTS idx_zk_credentials_scope ON zk_credentials(shard_scope, level);
 `
-	if _, err := d.sql.ExecContext(context.Background(), zkSchema); err != nil {
+	if _, err := tx.ExecContext(context.Background(), zkSchema); err != nil {
 		return fmt.Errorf("store: migrate zk tables: %w", err)
 	}
-	tx, err := d.sql.BeginTx(context.Background(), nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
 	cols := []struct{ table, col, def string }{
 		{"fragments", "zk_leaf", "TEXT NOT NULL DEFAULT ''"},
 		{"fragments", "zk_index", "INTEGER NOT NULL DEFAULT -1"},
@@ -159,7 +154,7 @@ CREATE INDEX IF NOT EXISTS idx_zk_credentials_scope ON zk_credentials(shard_scop
 			return fmt.Errorf("store: ensure zk col %s.%s: %w", c.table, c.col, err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // SaveZKProof stores or updates a ZK proof artifact keyed by its 32-byte SHA-256 commit hex.

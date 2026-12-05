@@ -1,5 +1,3 @@
-//go:build !windows
-
 package hub
 
 import (
@@ -44,7 +42,6 @@ import (
 	"github.com/lightwebinc/overlay-bridge/pkg/secpverify"
 	oespv "github.com/lightwebinc/overlay-bridge/pkg/spv"
 	oemodule "github.com/lightwebinc/overlay-engine/pkg/module"
-	oestore "github.com/lightwebinc/overlay-engine/pkg/store"
 	"github.com/lightwebinc/shard-common/interest"
 	"github.com/lightwebinc/teranode-bridge/registry"
 	"github.com/prometheus/client_golang/prometheus"
@@ -166,6 +163,7 @@ type Node struct {
 	bstoreStateDir      string
 	bstoreBuckets       []string
 	bstoreServed        []string
+	chirpHost           *bstack.ChirpHost
 	bdnsMounted         *bdnsmod.Mounted
 	bwebMounted         *bwebmod.Mounted
 	bwebSites           [][32]byte
@@ -661,6 +659,16 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 		if len(bsCfg.Buckets) > 0 {
 			n.defaultBstoreBucket = bsCfg.Buckets[0]
 		}
+		var chirpDir string
+		if strings.TrimSpace(n.dataDir) != "" {
+			chirpDir = filepath.Join(n.dataDir, "bstore_chirp")
+		}
+		chHost, chErr := bstack.NewChirpHost(context.Background(), chirpDir, "", nil)
+		if chErr != nil {
+			return fmt.Errorf("hub: init bstore chirp host: %w", chErr)
+		}
+		n.chirpHost = chHost
+		n.modClosers = append(n.modClosers, chHost)
 	}
 
 	// 8. bdns & bweb.
@@ -1082,13 +1090,13 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 	unlock := n.lockTopics(cleanTopics)
 	defer unlock()
 
-	ectx = oestore.WithAppliedMemo(ectx)
+	ectx = n.oeStore.WithAppliedMemo(ectx)
 	applied := make(map[string]bool, len(cleanTopics))
 	for _, t := range cleanTopics {
 		ok, aErr := n.oeStore.DoesAppliedTransactionExist(ectx, &overlay.AppliedTransaction{Txid: txid, Topic: t})
 		if aErr == nil {
 			applied[t] = ok
-			oestore.RememberApplied(ectx, *txid, t, ok)
+			n.oeStore.RememberApplied(ectx, *txid, t, ok)
 		}
 	}
 
@@ -1116,12 +1124,8 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 		ai := steak[t]
 		firstSight := ai != nil && len(ai.OutputsToAdmit) > 0 && !applied[t]
 		proofUpgrade := applied[t] && unseenBytes[t] && hasMinedProof
-		if proofUpgrade && n.oeStore != nil && n.oeStore.Store != nil && n.oeStore.Store.Blobs != nil {
-			if pb, ok := n.oeStore.Store.Blobs.(*prestagedBlobs); ok {
-				_ = pb.Blobs.Put(ectx, *txid, atomicBytes)
-			} else {
-				_ = n.oeStore.Store.Blobs.Put(ectx, *txid, atomicBytes)
-			}
+		if proofUpgrade && n.oeStore != nil {
+			_ = n.oeStore.PutRawBlob(ectx, *txid, atomicBytes)
 			if n.marketLS != nil {
 				for vout := range linked.Outputs {
 					_ = n.marketLS.RefreshProof(transaction.Outpoint{Txid: *txid, Index: uint32(vout)}, t, atomicBytes)
@@ -1194,16 +1198,15 @@ func (n *Node) resolveTopicManager(topic string) (bmodule.TopicManager, bool) {
 		return tm, true
 	}
 	netTok := bstack.NetTopicToken(n.net)
-	domPrefix := "tm_nektar_" + netTok + "_dom_"
-	ontPrefix := "tm_nektar_" + netTok + "_ont_"
 	feedPrefix := "tm_nektar_" + netTok + "_feed_"
 	var ownerLane string
-	if after, ok := strings.CutPrefix(topic, domPrefix); ok {
-		ownerLane = bstack.LaneOf(n.net, after)
-	} else if after, ok := strings.CutPrefix(topic, ontPrefix); ok && len(after) > 0 {
+	if after, ok := strings.CutPrefix(topic, feedPrefix); ok && len(after) > 0 {
 		ownerLane = "tm_nektar_" + netTok + "_" + after[:1]
-	} else if after, ok := strings.CutPrefix(topic, feedPrefix); ok && len(after) > 0 {
-		ownerLane = "tm_nektar_" + netTok + "_" + after[:1]
+	} else if hall, ok := strings.CutPrefix(topic, bstack.TopicPrefix); ok && bstack.CheckMarketHall(hall) == nil {
+		ownerLane = bstack.LaneOf(n.net, hall)
+	} else {
+		n.mu.RUnlock()
+		return nil, false
 	}
 	if ownerLane != "" {
 		if _, owns := n.topics[ownerLane]; !owns {
@@ -1260,18 +1263,10 @@ func (n *Node) Hold() func() {
 func (n *Node) Checkpoint(ctx context.Context, destDir string, includeBlobs bool) error {
 	release := n.Hold()
 	defer release()
-	if err := n.oeStore.Index.Flush(); err != nil {
-		return err
+	if n.oeStore == nil {
+		return nil
 	}
-	if err := n.oeStore.Index.Checkpoint(ctx, filepath.Join(destDir, "index")); err != nil {
-		return err
-	}
-	if includeBlobs {
-		if _, err := n.oeStore.Store.Blobs.Snapshot(ctx, filepath.Join(destDir, "blobs")); err != nil {
-			return err
-		}
-	}
-	return nil
+	return n.oeStore.CheckpointTo(ctx, destDir, includeBlobs)
 }
 
 // RegisterBdnsZone dynamically mounts a 32-byte bdns zone onto ls_bdns and Engine.

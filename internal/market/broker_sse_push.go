@@ -33,6 +33,27 @@ func (b *Broker) setHostSSEPushLive(hubURL string, live bool) {
 		delete(b.ssePushLive, hubURL)
 	}
 	b.mu.Unlock()
+	if live {
+		b.signalSSEConnected()
+	}
+}
+
+func (b *Broker) isHostPushReady(minHosts int64) bool {
+	if minHosts <= 0 || b.hasActiveFabricSub() {
+		return true
+	}
+	if len(b.electedPlaneTopics()) == 0 {
+		return true
+	}
+	b.mu.RLock()
+	var ready int64
+	for h := range b.planeHosts {
+		if b.ssePushLive[h] || b.ssePushUnsupported[h] {
+			ready++
+		}
+	}
+	b.mu.RUnlock()
+	return ready >= minHosts
 }
 
 func (b *Broker) stopAllSSEPushStreams() {
@@ -120,6 +141,7 @@ func (b *Broker) ssePushHostLoop(ctx context.Context, hubURL, topicCSV string) {
 			}
 			b.ssePushUnsupported[hubURL] = true
 			b.mu.Unlock()
+			b.signalSSEConnected()
 			b.WakeLookup()
 			return
 		}

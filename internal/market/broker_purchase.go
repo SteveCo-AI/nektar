@@ -37,8 +37,7 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 		return nil, err
 	}
 
-	fj := b.engine.FastJournal()
-	if idempResp, handled, idempErr := b.checkIdempotentPurchase(ctx, fj, sale, parsed.txid); handled || idempErr != nil {
+	if idempResp, handled, idempErr := b.checkIdempotentPurchase(ctx, sale, parsed.txid); handled || idempErr != nil {
 		return idempResp, idempErr
 	}
 
@@ -53,10 +52,10 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 	}
 
 	inputs := collectTxInputOutpoints(parsed.tx)
-	if err := b.claimPaymentAtomic(fj, parsed.txid, inputs); err != nil { //nolint:contextcheck // external non-ctx dependency
+	if err := b.claimPaymentAtomic(parsed.txid, inputs); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return nil, err
 	}
-	releaseClaim := func() { b.releasePaymentClaim(fj, parsed.txid, inputs) } //nolint:contextcheck // external non-ctx dependency
+	releaseClaim := func() { b.releasePaymentClaim(parsed.txid) } //nolint:contextcheck // external non-ctx dependency
 
 	if err := b.creditLivePurchasePayment(ctx, purchaseCreditInput{
 		req: req, offerID: sale.OfferID, tx: parsed.tx, beefBytes: parsed.beefBytes,
@@ -84,7 +83,7 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 	}
 
 	return b.finalizeImmediatePurchase(ctx, purchaseFinalizeInput{
-		fj: fj, req: req, sale: sale, tx: parsed.tx, txid: parsed.txid, beefBytes: parsed.beefBytes,
+		req: req, sale: sale, tx: parsed.tx, txid: parsed.txid, beefBytes: parsed.beefBytes,
 		paidSats: payOut.paidSats, confirmed: spv.confirmed, confirmHeight: spv.confirmHeight,
 		claimTxID: claimTxID, claimTxBEEFHex: claimTxBEEFHex,
 	})
@@ -167,15 +166,9 @@ func parsePurchasePaymentBEEF(req PurchaseRequest) (parsedPurchaseBEEF, error) {
 	return parsedPurchaseBEEF{beefBytes: beefBytes, beef: parsedBeef, tx: tx, txid: txid}, nil
 }
 
-func (b *Broker) checkIdempotentPurchase(ctx context.Context, fj *FastMarketJournal, sale *pendingSale, txid string) (*PurchaseResponse, bool, error) {
-	var existing store.DealRecord
-	var found bool
-	if fj != nil {
-		existing, found = fj.GetDealWAL("sell-" + sale.OfferID)
-	} else if rec, gErr := b.mem.DB().GetDeal("sell-" + sale.OfferID); gErr == nil { //nolint:contextcheck // external non-ctx dependency
-		existing, found = rec, true
-	}
-	if !found {
+func (b *Broker) checkIdempotentPurchase(ctx context.Context, sale *pendingSale, txid string) (*PurchaseResponse, bool, error) {
+	existing, gErr := b.mem.DB().GetDeal("sell-" + sale.OfferID) //nolint:contextcheck // external non-ctx dependency
+	if gErr != nil {
 		return nil, false, nil
 	}
 	if existing.Status == "settled" {
@@ -183,13 +176,10 @@ func (b *Broker) checkIdempotentPurchase(ctx context.Context, fj *FastMarketJour
 			return nil, true, errors.New("market: offer already settled with a different payment txid")
 		}
 		keyHex := hex.EncodeToString(sale.RevealKey[:])
-		pb := sale.ProofBundle
-		if fj == nil {
-			if unwrapped := b.openKeyAtRest(ctx, existing.ClaimKeyHex); unwrapped != "" {
-				keyHex = unwrapped
-			}
-			pb = b.refreshPendingSaleProof(ctx, sale)
+		if unwrapped := b.openKeyAtRest(ctx, existing.ClaimKeyHex); unwrapped != "" {
+			keyHex = unwrapped
 		}
+		pb := b.refreshPendingSaleProof(ctx, sale)
 		return &PurchaseResponse{
 			OK:            true,
 			Status:        "settled",
@@ -263,24 +253,14 @@ func collectTxInputOutpoints(tx *transaction.Transaction) []string {
 	return inputs
 }
 
-func (b *Broker) claimPaymentAtomic(fj *FastMarketJournal, txid string, inputs []string) error {
-	if fj != nil {
-		if err := fj.ClaimPaymentAtomic(txid, inputs); err != nil {
-			return fmt.Errorf("market: payment claim rejected (%w)", err)
-		}
-		return nil
-	}
+func (b *Broker) claimPaymentAtomic(txid string, inputs []string) error {
 	if err := b.mem.DB().ClaimPaymentAtomic(txid, inputs); err != nil {
 		return fmt.Errorf("market: payment claim rejected (%w)", err)
 	}
 	return nil
 }
 
-func (b *Broker) releasePaymentClaim(fj *FastMarketJournal, txid string, inputs []string) {
-	if fj != nil {
-		fj.ReleasePaymentClaim(txid, inputs)
-		return
-	}
+func (b *Broker) releasePaymentClaim(txid string) {
 	if err := b.mem.DB().ReleasePaymentClaim(txid); err != nil {
 		log.Printf("market: release payment claim %s: %v", txid, err)
 	}
@@ -430,11 +410,8 @@ func (b *Broker) deferPurchaseAwaitingConfirm(ctx context.Context, in purchaseDe
 		return nil, err
 	}
 	if rc := b.WorkflowClient(); rc != nil {
-		oid, tid, sh, sats := sale.OfferID, txid, sale.Shard, in.paidSats
+		oid, tid, sh := sale.OfferID, txid, sale.Shard
 		b.spawnTracked(10*time.Second, func(sCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
-			if _, err := rc.DeliverSellerPaymentAsync(sCtx, oid, PaymentSignal{TxID: tid, AmountSats: sats, Confirmed: false}); err != nil {
-				log.Printf("market: DeliverSellerPaymentAsync pending %s: %v", oid, err)
-			}
 			if _, err := rc.EmitTxEvent(sCtx, tid, TxEventInput{Kind: "broadcast", Shard: sh, Detail: "seller-sale-pending:" + oid}); err != nil {
 				log.Printf("market: EmitTxEvent pending %s: %v", tid, err)
 			}
@@ -451,7 +428,6 @@ func (b *Broker) deferPurchaseAwaitingConfirm(ctx context.Context, in purchaseDe
 }
 
 type purchaseFinalizeInput struct {
-	fj             *FastMarketJournal
 	req            PurchaseRequest
 	sale           *pendingSale
 	tx             *transaction.Transaction
@@ -465,13 +441,8 @@ type purchaseFinalizeInput struct {
 }
 
 func (b *Broker) finalizeImmediatePurchase(ctx context.Context, in purchaseFinalizeInput) (*PurchaseResponse, error) {
-	fj, req, sale, txid := in.fj, in.req, in.sale, in.txid
-	var freshPB *contracts.ProofBundle
-	if fj != nil && sale.ProofBundle != nil {
-		freshPB = sale.ProofBundle
-	} else {
-		freshPB = b.refreshPendingSaleProof(ctx, sale)
-	}
+	req, sale, txid := in.req, in.sale, in.txid
+	freshPB := b.refreshPendingSaleProof(ctx, sale)
 	b.mu.Lock()
 	revealKeyHex := hex.EncodeToString(sale.RevealKey[:])
 	sale.Settled = true
@@ -479,25 +450,7 @@ func (b *Broker) finalizeImmediatePurchase(ctx context.Context, in purchaseFinal
 	b.mu.Unlock()
 
 	sellerReceipt, sellerReceiptJSON := b.buildSignedPurchaseReceipt(ctx, req, sale, txid, freshPB)
-
-	if fj != nil {
-		if err := fj.SaveDealWAL(store.DealRecord{
-			DealID:          "sell-" + sale.OfferID,
-			Role:            "seller",
-			Status:          "settled",
-			Shard:           sale.Shard,
-			DealReceiptJSON: sellerReceiptJSON,
-			PaymentTxID:     txid,
-			ChirpURL:        sale.ChirpURL,
-			CounterpartyPub: req.BuyerPub,
-			PriceSats:       sale.SaleOffer.Config.Price,
-			IsHubSeller:     b.cfg.IsHub,
-			ConfirmHeight:   int64(in.confirmHeight),
-			UpdatedAt:       time.Now().Unix(),
-		}); err != nil {
-			return nil, err
-		}
-	} else if err := b.persistSellerSettledStandard(ctx, in, revealKeyHex, sellerReceipt, sellerReceiptJSON); err != nil {
+	if err := b.persistSellerSettledStandard(ctx, in, revealKeyHex, sellerReceipt, sellerReceiptJSON); err != nil {
 		return nil, err
 	}
 	return &PurchaseResponse{
@@ -539,16 +492,9 @@ func (b *Broker) persistSellerSettledStandard(
 	}); err != nil {
 		return err
 	}
-	var mpHex string
-	if in.tx.MerklePath != nil {
-		mpHex = in.tx.MerklePath.Hex()
-	}
 	if rc := b.WorkflowClient(); rc != nil {
-		oid, tid, sh, mp, sats, conf, bh := in.sale.OfferID, in.txid, in.sale.Shard, mpHex, in.paidSats, in.confirmed, in.confirmHeight
+		oid, tid, sh := in.sale.OfferID, in.txid, in.sale.Shard
 		b.spawnTracked(10*time.Second, func(sCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
-			if _, err := rc.DeliverSellerPaymentAsync(sCtx, oid, PaymentSignal{TxID: tid, AmountSats: sats, Confirmed: conf, BlockHeight: bh, MerklePathHex: mp}); err != nil {
-				log.Printf("market: DeliverSellerPaymentAsync %s: %v", oid, err)
-			}
 			if _, err := rc.EmitTxEvent(sCtx, tid, TxEventInput{Kind: "broadcast", Shard: sh, Detail: "seller-sale:" + oid}); err != nil {
 				log.Printf("market: EmitTxEvent broadcast %s: %v", tid, err)
 			}

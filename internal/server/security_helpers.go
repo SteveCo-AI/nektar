@@ -327,7 +327,7 @@ func (a *App) checkBrowserMutationCSRF(w http.ResponseWriter, r *http.Request) b
 		return true
 	}
 	p := r.URL.Path
-	if p == "/v1/market/purchase" || p == "/v1/market/direct-quote" || p == "/v1/faucet" || strings.HasPrefix(p, "/hub/") {
+	if p == "/v1/market/purchase" || p == "/v1/faucet" || strings.HasPrefix(p, "/hub/") {
 		return true
 	}
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {

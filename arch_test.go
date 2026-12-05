@@ -16,10 +16,9 @@ const moduleInternalPrefix = "github.com/kryptokrates/nektar/internal/"
 // A package in layer L may only import internal/* packages in layers <= L.
 var packageLayer = map[string]int{
 	// Layer 0: foundational leaf packages (core must have zero internal/* imports).
+	"buildinfo": 0,
 	"core":      0,
 	"eventbus":  0,
-	"faststore": 0,
-	"deals":     0,
 	"store":     0,
 	"dock":      0,
 
@@ -194,6 +193,7 @@ func TestArchGuardedBEEFParsing(t *testing.T) {
 		"NewBeefFromAtomicBytes":    true,
 		"NewTransactionFromBEEF":    true,
 		"NewTransactionFromBEEFHex": true,
+		"NewMerklePathFromBinary":   true,
 	}
 	walkProdGoFiles(t, []string{"internal", "cmd", "module"}, func(relPath string, f *ast.File) {
 		if internalPkgName(relPath) == "testkit" {

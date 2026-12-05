@@ -58,9 +58,6 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 
 	fedTopics := []string{
 		bstack.BfingerTopic,
-		bstack.DomainTopic("memory", "directory"),
-		bstack.DomainTopic("memory", "travel"),
-		bstack.DomainTopic("memory", "prosumer"),
 		"tm_bbox_" + spine.hubNode.DefaultBboxOffice(),
 	}
 	for _, ch := range "abcdefghijklmnop" {

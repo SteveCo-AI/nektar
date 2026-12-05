@@ -36,16 +36,12 @@ type BwebStoreBucketBinding struct {
 
 // BwebVerifiedStore implements `github.com/lightwebinc/bweb/challenge.Reference` strictly per
 // bstore/docs/spec.md §15 & bweb/docs/architecture.md with ZERO unverified local fallbacks:
-//   - On Unix when an embedded `BstoreGatewayClient` (`bstore/gateway.Gateway`) is open, it delegates
-//     directly to the gateway.
-//   - Otherwise (pure Go across Windows & Linux), every `List` and `Read` proves the bucket token
-//     chain via `ls_bstore` + `Headers` (`chaintoken.MinedCheck` + `storerec.CheckWalk`), proves
-//     key inclusion/absence (`storerec.CheckHead` / `storerec.CheckPage`), reads CHIRP blobs from
-//     local `bstore/backend.Native` or fetches missing blobs from SPV-verified advertising
-//     `bstore/provider` nodes via `ls_bstore` (`ads`), checks SHA-256 + `ContentHash` + `ProofRoot`,
-//     and caches verified blobs locally (`keep_fetched`).
+// every `List` and `Read` proves the bucket token chain via `ls_bstore` + `Headers`
+// (`chaintoken.MinedCheck` + `storerec.CheckWalk`), proves key inclusion/absence
+// (`storerec.CheckHead` / `storerec.CheckPage`), reads CHIRP blobs from local `ObjectStore` or
+// fetches missing blobs from SPV-verified advertising `bstore/provider` nodes via `ls_bstore` (`ads`),
+// checks SHA-256 + `ContentHash` + `ProofRoot`, and caches verified blobs locally (`keep_fetched`).
 type BwebVerifiedStore struct {
-	Gateway    *BstoreGatewayClient
 	Objects    ObjectStore
 	Headers    chaintracker.ChainTracker
 	Lookup     OverlayLookupFunc
@@ -106,19 +102,6 @@ func (s *BwebVerifiedStore) bindingFor(bucket string) (BwebStoreBucketBinding, b
 func (s *BwebVerifiedStore) List(ctx context.Context, bucket, after string) ([]challenge.Object, bool, error) {
 	if s == nil {
 		return nil, false, errors.New("bweb store: nil reader")
-	}
-	if s.Gateway != nil {
-		objs, more, err := s.Gateway.List(ctx, bucket, after)
-		if err == nil {
-			out := make([]challenge.Object, len(objs))
-			for i, o := range objs {
-				out[i] = challenge.Object{Key: o.Key, ETag: o.ETag, Size: uint64(o.Size)}
-			}
-			return out, more, nil
-		}
-		if !errors.Is(err, ErrBstoreGatewayUnsupportedOnWindows) {
-			return nil, false, err
-		}
 	}
 	bind, ok := s.bindingFor(bucket)
 	if !ok {
@@ -196,13 +179,6 @@ func (s *BwebVerifiedStore) List(ctx context.Context, bucket, after string) ([]c
 func (s *BwebVerifiedStore) Read(ctx context.Context, bucket, key string, head bool, cond http.Header) (*challenge.Answer, error) {
 	if s == nil {
 		return nil, errors.New("bweb store: nil reader")
-	}
-	if s.Gateway != nil {
-		if gwAns, err := s.readViaGateway(ctx, bucket, key, head, cond); err == nil {
-			return gwAns, nil
-		} else if !errors.Is(err, ErrBstoreGatewayUnsupportedOnWindows) {
-			return nil, err
-		}
 	}
 	bind, ok := s.bindingFor(bucket)
 	if !ok {
@@ -289,13 +265,6 @@ func (s *BwebVerifiedStore) Read(ctx context.Context, bucket, key string, head b
 		}
 	}
 	return buildBwebObjectAnswer(ent, data, false, cond), nil
-}
-
-func (s *BwebVerifiedStore) readViaGateway(ctx context.Context, bucket, key string, head bool, cond http.Header) (*challenge.Answer, error) {
-	if s.Gateway == nil {
-		return nil, ErrBstoreGatewayUnsupportedOnWindows
-	}
-	return s.Gateway.ReadAnswer(ctx, bucket, key, head, cond)
 }
 
 func buildVerifiedHeadAnswer(ent BwebObjectEntry, cond http.Header) *challenge.Answer {
@@ -588,36 +557,9 @@ func (s *BwebVerifiedStore) fetchClosureFromProvider(ctx context.Context, baseUR
 				return local, nil
 			}
 		}
-		hx := hex.EncodeToString(h[:])
-		target := baseURL
-		if !strings.HasSuffix(target, "/chirp/v1/objects/"+hx) {
-			if idx := strings.Index(target, "/chirp/v1/objects/"); idx > 0 {
-				target = target[:idx] + "/chirp/v1/objects/" + hx
-			} else {
-				target = strings.TrimRight(target, "/") + "/chirp/v1/objects/" + hx
-			}
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		raw, err := FetchChirpObject(ctx, s.HTTPClient, baseURL, root, h)
 		if err != nil {
 			return nil, err
-		}
-		resp, err := s.HTTPClient.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("provider %s HTTP %d", target, resp.StatusCode)
-		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxChirpObjectBytes+1))
-		if err != nil {
-			return nil, err
-		}
-		if len(raw) > MaxChirpObjectBytes {
-			return nil, errors.New("provider object exceeds CHIRP max object size")
-		}
-		if sha256.Sum256(raw) != h {
-			return nil, fmt.Errorf("provider object SHA-256 mismatch for %x", h)
 		}
 		if s.Objects != nil {
 			_ = s.Objects.PutObject(h, raw) // keep_fetched verified blob locally

@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/buildinfo"
 	"github.com/kryptokrates/nektar/internal/market"
 )
 
@@ -30,10 +33,13 @@ func (a *App) buildMux() http.Handler {
 	// 3. Health, discovery, app manifest/icons, public card & A2A Agent Card.
 	a.registerDiscoveryAndToolRoutes(mux)
 
-	// 4. Memory, Grounding, Ontology, CLKA Lattice, Bsecret Vault, Bweb Sites & Receipts REST API.
+	// 4. Memory, Grounding, Ontology, CLKA Lattice, Bsecret Vault, Bweb Sites, BRC-167 CHIRP & Receipts REST API.
 	a.registerMemoryRESTRoutes(mux)
 	a.registerSecretVaultRoutes(mux)
 	a.registerBwebAndVerifyPortalRoutes(mux)
+	if a.mem != nil && a.mem.Objects() != nil {
+		mux.HandleFunc("/chirp/v1/", bstack.ServeChirpObjectsHandler(a.mem.Objects(), a.mem.IsPublicChirp))
+	}
 	a.registerRepoRoutes(mux)
 	a.registerWalletRoutes(mux)
 
@@ -53,16 +59,41 @@ func (a *App) buildMux() http.Handler {
 	// 7. Svelte 5 Dashboard routes (overlay host runs on its own bare origin — never under /hub/).
 	a.registerDashboardUIRoutes(mux)
 
-	return a.withSecurityHeaders(a.withBrowserOriginGuard(mux))
+	return a.withSecurityHeaders(a.withProtocolVersionGuard(a.withBrowserOriginGuard(mux)))
+}
+
+func (a *App) withProtocolVersionGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Nektar-Server-Version", buildinfo.CleanVersion())
+		w.Header().Set("X-Nektar-Protocol-Version", fmt.Sprintf("%d", buildinfo.APIProtocolVersion))
+		if raw := strings.TrimSpace(r.Header.Get("X-Nektar-Protocol-Version")); raw != "" {
+			var clientProto int
+			if _, err := fmt.Sscanf(raw, "%d", &clientProto); err == nil && clientProto > 0 && clientProto < buildinfo.MinSupportedAPIVersion {
+				writeJSON(w, http.StatusUpgradeRequired, map[string]any{
+					"error":               "upgrade_required",
+					"serverVersion":       buildinfo.CleanVersion(),
+					"protocolVersion":     buildinfo.APIProtocolVersion,
+					"minSupportedVersion": buildinfo.MinSupportedAPIVersion,
+					"hint":                "Client protocol version is older than minSupportedVersion — upgrade via `nektar upgrade`.",
+				})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (a *App) registerDiscoveryAndToolRoutes(mux *http.ServeMux) {
 	a.registerAppManifestRoutes(mux)
 	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":      true,
-			"version": "0.1.0",
-			"network": a.mem.Chain().Network(),
+			"ok":                  true,
+			"version":             buildinfo.CleanVersion(),
+			"commit":              buildinfo.Commit,
+			"protocolVersion":     buildinfo.APIProtocolVersion,
+			"minSupportedVersion": buildinfo.MinSupportedAPIVersion,
+			"wireVersion":         buildinfo.MarketWireVersion,
+			"network":             a.mem.Chain().Network(),
 		})
 	})
 	mux.Handle("GET /v1/status", a.withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -88,8 +119,12 @@ func (a *App) handleWellKnownNektar(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	resp := map[string]any{
-		"version":     "0.1.0",
-		"identityPub": a.mem.Chain().IdentityPubHex(),
+		"version":             buildinfo.CleanVersion(),
+		"commit":              buildinfo.Commit,
+		"protocolVersion":     buildinfo.APIProtocolVersion,
+		"minSupportedVersion": buildinfo.MinSupportedAPIVersion,
+		"wireVersion":         buildinfo.MarketWireVersion,
+		"identityPub":         a.mem.Chain().IdentityPubHex(),
 		"network":     a.mem.Chain().Network(),
 		"packBase":    "/v1/pack/",
 		"verifyBase":  "/v1/verify/",
@@ -133,7 +168,6 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 
 func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/market/purchase", a.handleMarketPurchase)
-	mux.HandleFunc("POST /v1/market/direct-quote", a.handleMarketDirectQuote)
 	mux.HandleFunc("POST /v1/market/query", a.handleMarketQuery)
 	mux.HandleFunc("POST /v1/market/subscriptions", a.handleMarketSubscribe)
 	mux.HandleFunc("GET /v1/market/feeds/{shard}", a.handleMarketFeedSSE)

@@ -1,5 +1,3 @@
-//go:build !windows
-
 package hub
 
 import (
@@ -10,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 )
 
@@ -42,7 +41,7 @@ func loadBridgeTrustFromEnv(getenv func(string) string) (*bridgeTrustVerifier, e
 	if err != nil {
 		return nil, fmt.Errorf("hub: stat OVERLAY_BRIDGE_MARKER_KEY_FILE: %w", err)
 	}
-	if info.Mode().Perm()&0o077 != 0 {
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("hub: OVERLAY_BRIDGE_MARKER_KEY_FILE %q must be mode 0600 (got %04o)", keyPath, info.Mode().Perm())
 	}
 	key, err := os.ReadFile(keyPath)

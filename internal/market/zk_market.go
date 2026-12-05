@@ -88,12 +88,9 @@ func (e *Engine) ZKEngine() *zk.Engine {
 }
 
 // shouldUseZKForQuote determines whether the seller should attach a Gear 1 BlindCapsuleSale ZK proof to this quote.
-func (e *Engine) shouldUseZKForQuote(want bstack.WantAd, fj *FastMarketJournal) bool {
+func (e *Engine) shouldUseZKForQuote(want bstack.WantAd) bool {
 	if want.RequireZK || want.ZKOnChain {
 		return true
-	}
-	if fj != nil {
-		return false
 	}
 	return e.policy != nil && e.policy.AutonomyConfig().RequireZK
 }
@@ -364,12 +361,6 @@ func (e *Engine) persistZKProofAudit(env *zk.ProofEnvelope, anchorTxID string, v
 }
 
 func (e *Engine) stageSaleCiphertextBytes(shard string, seq int64, ctBytes []byte, offer *contracts.KeyedSaleOffer) (string, error) {
-	fj := e.FastJournal()
-	br := e.getBroker()
-	isNATSeller := br != nil && br.PublicURL() == ""
-	if fj != nil && !isNATSeller && len(offer.CiphertextHex) > 0 && len(offer.CiphertextHex) <= bstack.InlineOfferMaxHexLen {
-		return "", nil
-	}
 	chirpURL, _, hashes, err := bstack.StoreChirpWithHashes(e.mem.Objects(), ctBytes)
 	if err != nil {
 		return "", err

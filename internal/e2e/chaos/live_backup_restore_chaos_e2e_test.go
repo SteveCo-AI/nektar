@@ -141,8 +141,8 @@ func TestLiveUnderLoadBackupAndCleanRoomRestoreContinuesWorkflowsE2E(t *testing.
 	if err != nil {
 		t.Fatalf("BackupNow under concurrent load failed: %v", err)
 	}
-	if bakRes.Manifest.Files["workflows.sqlite"].Size == 0 || bakRes.Manifest.Files["workflows.key"].Size == 0 {
-		t.Fatalf("expected workflows.sqlite AND workflows.key in backup manifest, got %+v", bakRes.Manifest.Files)
+	if bakRes.Manifest.Files["nektar.sqlite"].Size == 0 || bakRes.Manifest.Files["wallet/wallet.sqlite"].Size == 0 {
+		t.Fatalf("expected nektar.sqlite AND wallet/wallet.sqlite in backup manifest, got %+v", bakRes.Manifest.Files)
 	}
 
 	// VerifyArchive MUST succeed with zero T0-vs-T1 SHA-256 mismatch (`[F-11.2]`)!

@@ -485,7 +485,7 @@ func stageOptionalDataDirFiles(
 }
 
 func stageAuxSQLiteDBs(ctx context.Context, dataDir, tmpDir string, addStaged func(arcName, diskPath string) error) error {
-	for _, auxDB := range []string{"workflows.sqlite", "hub_host/overlay/index.sqlite", "overlay/index.sqlite"} {
+	for _, auxDB := range []string{"hub_host/overlay/index.sqlite", "overlay/index.sqlite"} {
 		srcDB := filepath.Join(dataDir, filepath.FromSlash(auxDB))
 		fi, sErr := os.Stat(srcDB)
 		if sErr != nil || fi.IsDir() || fi.Size() == 0 {
@@ -506,7 +506,7 @@ func stageAuxSQLiteDBs(ctx context.Context, dataDir, tmpDir string, addStaged fu
 }
 
 func stageSpendGuardFile(dataDir, tmpDir string, addStaged func(arcName, diskPath string) error) error {
-	for _, name := range []string{"spend-guard.json", "workflows.key", "topics.json", "hub_host/topics.json"} {
+	for _, name := range []string{"spend-guard.json", "topics.json", "hub_host/topics.json"} {
 		srcPath := filepath.Join(dataDir, filepath.FromSlash(name))
 		if fi, sErr := os.Stat(srcPath); sErr == nil && !fi.IsDir() && fi.Size() > 0 {
 			dstCopy := filepath.Join(tmpDir, filepath.FromSlash(name))

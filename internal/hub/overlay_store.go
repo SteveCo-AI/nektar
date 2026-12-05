@@ -14,7 +14,11 @@ import (
 	"github.com/bsv-blockchain/go-overlay-services/pkg/core/engine"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	oestore "github.com/lightwebinc/overlay-engine/pkg/store"
+
+	"github.com/kryptokrates/nektar/internal/core"
 )
+
+const latestOverlayStoreEpoch = 1
 
 type prestagedBlobKey struct{}
 
@@ -46,22 +50,72 @@ func (s *OverlayStore) PrestageBlob(ctx context.Context, txid chainhash.Hash, at
 	if s == nil || s.Store == nil || s.Store.Blobs == nil || len(atomicBytes) == 0 {
 		return ctx, nil
 	}
-	rawBlobs := s.Store.Blobs
-	if pb, ok := rawBlobs.(*prestagedBlobs); ok {
-		rawBlobs = pb.Blobs
-	}
-	if err := rawBlobs.Put(ctx, txid, atomicBytes); err != nil {
+	if err := s.PutRawBlob(ctx, txid, atomicBytes); err != nil {
 		return ctx, err
 	}
 	return context.WithValue(ctx, prestagedBlobKey{}, txid), nil
+}
+
+// PutRawBlob writes or overwrites `<txid>.beef` bypassing the per-request prestage memo.
+func (s *OverlayStore) PutRawBlob(ctx context.Context, txid chainhash.Hash, atomicBytes []byte) error {
+	if s == nil || s.Store == nil || s.Store.Blobs == nil {
+		return nil
+	}
+	if pb, ok := s.Store.Blobs.(*prestagedBlobs); ok {
+		return pb.Blobs.Put(ctx, txid, atomicBytes)
+	}
+	return s.Store.Blobs.Put(ctx, txid, atomicBytes)
+}
+
+// WithAppliedMemo attaches a request-scoped applied-tx cache to ctx.
+func (s *OverlayStore) WithAppliedMemo(ctx context.Context) context.Context {
+	return oestore.WithAppliedMemo(ctx)
+}
+
+// RememberApplied caches an applied-tx lookup result on ctx.
+func (s *OverlayStore) RememberApplied(ctx context.Context, txid chainhash.Hash, topic string, applied bool) {
+	oestore.RememberApplied(ctx, txid, topic, applied)
+}
+
+// CheckpointTo writes an atomic snapshot of the index and optionally BEEF blobs into destDir.
+func (s *OverlayStore) CheckpointTo(ctx context.Context, destDir string, includeBlobs bool) error {
+	if s == nil || s.Store == nil {
+		return nil
+	}
+	if err := s.Store.Index.Flush(); err != nil {
+		return err
+	}
+	if err := s.Store.Index.Checkpoint(ctx, filepath.Join(destDir, "index")); err != nil {
+		return err
+	}
+	if includeBlobs {
+		if _, err := s.Store.Blobs.Snapshot(ctx, filepath.Join(destDir, "blobs")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TryGC runs an online garbage-collection pass if no maintenance pass is active.
+func (s *OverlayStore) TryGC(ctx context.Context, dryRun, rowless bool) (any, bool, error) {
+	if s == nil || s.Store == nil {
+		return nil, false, nil
+	}
+	return s.Store.TryGC(ctx, oestore.GCOptions{DryRun: dryRun, Rowless: rowless})
+}
+
+// StatsJSON returns current index & blob storage statistics.
+func (s *OverlayStore) StatsJSON(ctx context.Context, includeFiles bool) (any, error) {
+	if s == nil || s.Store == nil {
+		return map[string]any{}, nil
+	}
+	return s.Store.Stats(ctx, includeFiles)
 }
 
 var _ engine.Storage = (*OverlayStore)(nil)
 
 func toOverlayStoreURL(scheme, absPath string) string {
 	slash := filepath.ToSlash(absPath)
-	// On Windows ("C:/path/to/file"), encode as "scheme://C://path/to/file" so overlay-engine/pkg/store.parseURL
-	// preserves the root slash in filepath.Join("C:", "/path/to/file") -> "C:\path\to\file".
 	if len(slash) >= 2 && slash[1] == ':' {
 		return scheme + "://" + slash[:2] + "/" + slash[2:]
 	}
@@ -75,8 +129,8 @@ func OpenOverlayStore(ctx context.Context, idxPath, blobsDir string) (*OverlaySt
 }
 
 // OpenOverlayStoreWithEnv opens Lightweb's stock `overlay-engine/pkg/store.Store`, honoring
-// LightBSV's OVERLAY_STORE_INDEX (pebble:///dir or sqlite:///file.db), OVERLAY_STORE_BLOBS (file:///dir),
-// OVERLAY_STORE_WAL_SYNC_MS, OVERLAY_STORE_BLOB_FSYNC, and OVERLAY_STORE_CACHE_MB when set.
+// LightBSV's OVERLAY_STORE_INDEX, OVERLAY_STORE_BLOBS, OVERLAY_STORE_WAL_SYNC_MS,
+// OVERLAY_STORE_BLOB_FSYNC, and OVERLAY_STORE_CACHE_MB when set.
 func OpenOverlayStoreWithEnv(ctx context.Context, defaultIdxPath, defaultBlobsDir string, getenv func(string) string) (*OverlayStore, error) {
 	get := func(k string) string {
 		if getenv == nil {
@@ -136,6 +190,19 @@ func OpenOverlayStoreWithEnv(ctx context.Context, defaultIdxPath, defaultBlobsDi
 	if raw := get("OVERLAY_STORE_CACHE_MB"); raw != "" {
 		if mb, err := strconv.Atoi(raw); err == nil && mb > 0 {
 			storeCfg.CacheMB = mb
+		}
+	}
+
+	if filePath, ok := strings.CutPrefix(idxURL, "sqlite://"); ok {
+		nativeIdx := filepath.FromSlash(filePath)
+		metaPath := filepath.Join(filepath.Dir(nativeIdx), "nektar-overlay-schema.json")
+		if err := core.GuardAndSnapshotDirEpoch(metaPath, nativeIdx, "overlay/index.sqlite", latestOverlayStoreEpoch); err != nil {
+			return nil, err
+		}
+	} else if dirPath, ok := strings.CutPrefix(idxURL, "pebble://"); ok {
+		metaPath := filepath.Join(filepath.FromSlash(dirPath), "nektar-overlay-schema.json")
+		if err := core.GuardAndSnapshotDirEpoch(metaPath, "", "overlay/pebble", latestOverlayStoreEpoch); err != nil {
+			return nil, err
 		}
 	}
 

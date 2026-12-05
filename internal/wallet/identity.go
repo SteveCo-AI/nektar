@@ -15,6 +15,8 @@ import (
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	_ "modernc.org/sqlite"
+
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 // identityFile mirrors bcommon/bwallet's identity.json schema ({"wif":"..."}) so existing
@@ -144,11 +146,7 @@ func openPureGoSQLite(ctx context.Context, dbPath string, inMemory bool) (*sql.D
 			return nil, nil, fmt.Errorf("wallet: harden ACL on %s: %w", dbPath, err)
 		}
 	}
-	if _, err := sqlDB.ExecContext(ctx, walletSchemaSQL); err != nil {
-		_ = sqlDB.Close()
-		return nil, nil, fmt.Errorf("wallet: apply schema: %w", err)
-	}
-	if err := migrateWalletSchema(ctx, sqlDB); err != nil {
+	if err := migrateWalletSchema(ctx, sqlDB, dbPath); err != nil {
 		_ = sqlDB.Close()
 		return nil, nil, err
 	}
@@ -174,25 +172,26 @@ func openPureGoSQLite(ctx context.Context, dbPath string, inMemory bool) (*sql.D
 
 const latestWalletSchemaVersion = 2
 
-func migrateWalletSchema(ctx context.Context, sqlDB *sql.DB) error {
-	var ver int
-	if err := sqlDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&ver); err != nil {
-		return fmt.Errorf("wallet: read user_version: %w", err)
+func migrateWalletSchema(ctx context.Context, sqlDB *sql.DB, dbPath string) error {
+	ver, _, err := core.GuardAndSnapshotSQLite(ctx, sqlDB, dbPath, "wallet.sqlite", latestWalletSchemaVersion)
+	if err != nil {
+		return err
 	}
-	if ver >= latestWalletSchemaVersion {
+	if ver == latestWalletSchemaVersion {
 		return nil
 	}
-	if ver < 2 {
-		// Idempotently add last_checked_tip to existing wallet.sqlite databases (fresh DBs already have it).
-		if _, err := sqlDB.ExecContext(ctx, `ALTER TABLE wallet_txs ADD COLUMN last_checked_tip INTEGER NOT NULL DEFAULT 0`); err != nil &&
-			!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
-			return fmt.Errorf("wallet: migrate last_checked_tip: %w", err)
+	return core.RunAtomicMigrationTx(ctx, sqlDB, "wallet.sqlite", latestWalletSchemaVersion, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, walletSchemaSQL); err != nil {
+			return fmt.Errorf("wallet: apply schema: %w", err)
 		}
-	}
-	if _, err := sqlDB.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, latestWalletSchemaVersion)); err != nil {
-		return fmt.Errorf("wallet: set user_version: %w", err)
-	}
-	return nil
+		if ver > 0 && ver < 2 {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE wallet_txs ADD COLUMN last_checked_tip INTEGER NOT NULL DEFAULT 0`); err != nil &&
+				!strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				return fmt.Errorf("wallet: migrate last_checked_tip: %w", err)
+			}
+		}
+		return nil
+	})
 }
 
 const numTxLRUShards = 64

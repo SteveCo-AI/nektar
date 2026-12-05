@@ -6,6 +6,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/kryptokrates/nektar/internal/buildinfo"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 )
@@ -17,7 +18,7 @@ import (
 func NewMCPServerWithToolbox(tb *Toolbox) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "nektar",
-		Version: "0.1.0",
+		Version: buildinfo.CleanVersion(),
 	}, &mcp.ServerOptions{
 		Instructions: "Nektar v0.1 Golden Path (5-Word Vocabulary: Memory, Capsule, Box, Hub, Receipt): (1) Factual recall: call `recall` first, route answers through `groundedAnswer`, and preserve the Memory Receipt footer (`receipt: nektarr1.*` + `verify:`) verbatim (never fake receipts; proofs show recorded + unaltered + derivable, never objective truth). (2) 1-call Capsule Market: call `buyCapsule` to buy & import verified `.nkt` Capsules (auto-posts a satoshi bounty if none exists yet), `sellCapsule` to scrub + commit + anchor + sell & export a `.nkt` Capsule, and `importCapsule` to verify & import shared `.nkt` files/URLs. (3) Pay-Per-Call WASM Boxes: call `publishBox` and `callBox` to execute deterministic WebAssembly blackboxes (zero-hardware HTTP 402 or AMD SEV-SNP enclave) and verify Box Receipts (`nektarx1.*`). (4) Connect to Hubs & discover peers via `peers`.",
 	})

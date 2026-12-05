@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/lightwebinc/bcommon/chirp"
 	"github.com/lightwebinc/bstore/storerec"
 	"github.com/lightwebinc/bweb/siterec"
 
@@ -422,28 +423,17 @@ func TestBwebVerifiedStoreRemoteProviderCHIRPFetchAndTamperReject(t *testing.T) 
 		t.Fatalf("ExecPublishSite: %v", err)
 	}
 
-	// Build a real remote CHIRP provider HTTPS server (BRC-26 requires https://) backed by publisher's object store,
+	// Build a real remote CHIRP provider HTTPS server (BRC-26 requires https://) speaking 3-segment `/chirp/v1/{root}/objects/{object}`,
 	// with a toggle to return tampered bytes for a specific root.
 	var tamperHash [32]byte
+	baseChirp := bstack.ServeChirpObjectsHandler(pubMem.Objects(), nil)
 	providerSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hx, ok := strings.CutPrefix(r.URL.Path, "/chirp/v1/objects/")
-		if !ok || len(hx) != 64 {
-			http.NotFound(w, r)
-			return
-		}
-		hb, err := hex.DecodeString(hx)
-		if err != nil || len(hb) != 32 {
-			http.NotFound(w, r)
-			return
-		}
-		var h [32]byte
-		copy(h[:], hb)
-		raw, err := pubMem.Objects().GetObject(h)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		if h == tamperHash {
+		if tamperHash != ([32]byte{}) && strings.HasSuffix(r.URL.Path, "/objects/"+chirp.Identifier(tamperHash)) {
+			raw, err := pubMem.Objects().GetObject(tamperHash)
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
 			bad := append([]byte(nil), raw...)
 			if len(bad) > 0 {
 				bad[0] ^= 0xff
@@ -452,8 +442,7 @@ func TestBwebVerifiedStoreRemoteProviderCHIRPFetchAndTamperReject(t *testing.T) 
 			_, _ = w.Write(bad)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(raw)
+		baseChirp(w, r)
 	}))
 	defer providerSrv.Close()
 
@@ -479,7 +468,7 @@ func TestBwebVerifiedStoreRemoteProviderCHIRPFetchAndTamperReject(t *testing.T) 
 		fields := [][]byte{
 			hostPub,
 			append([]byte(nil), root[:]...),
-			[]byte(providerSrv.URL + "/chirp/v1/objects/" + hex.EncodeToString(root[:])),
+			[]byte(providerSrv.URL + storerec.CHIRPURLSuffix(root)),
 			storerec.CompactSize(adUntil),
 			storerec.CompactSize(uint64(len(rootBytes))),
 		}

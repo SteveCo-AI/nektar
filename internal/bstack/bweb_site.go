@@ -379,8 +379,8 @@ func ServeBwebHostHTTP(
 		http.Error(w, "uri too long", http.StatusRequestURITooLong)
 		return true
 	}
-	if reason, blocked := deny[siteHex]; blocked {
-		http.Error(w, reason, http.StatusUnavailableForLegalReasons)
+	if reason, blocked := matchSiteDeny(site, host, deny); blocked {
+		writeBweb451(w, deny, reason)
 		return true
 	}
 	if ref == nil {
@@ -445,7 +445,7 @@ func ServeBwebHostHTTP(
 		}
 	}
 	if reason, blocked := deniedAnswerReason(ans, deny); blocked {
-		http.Error(w, reason, http.StatusUnavailableForLegalReasons)
+		writeBweb451(w, deny, reason)
 		return true
 	}
 
@@ -480,17 +480,66 @@ func isAnswerDenied(ans *challenge.Answer, deny map[string]string) bool {
 	return blocked
 }
 
+func writeBweb451(w http.ResponseWriter, deny map[string]string, reason string) {
+	pol := "https://nektar.run/legal/takedown"
+	if p := strings.TrimSpace(deny["__policy_url__"]); p != "" {
+		pol = p
+	}
+	w.Header().Set("Link", fmt.Sprintf("<%s>; rel=\"blocked-by\"", pol))
+	w.Header().Set("Cache-Control", "no-store")
+	http.Error(w, reason, http.StatusUnavailableForLegalReasons)
+}
+
+func checkDenyKeyOrBlind(deny map[string]string, kind, val string) (string, bool) {
+	if len(deny) == 0 || val == "" {
+		return "", false
+	}
+	v := strings.ToLower(strings.TrimSpace(val))
+	canon := kind + ":" + v
+	if r, ok := deny[canon]; ok {
+		return r, true
+	}
+	if r, ok := deny[v]; ok {
+		return r, true
+	}
+	sum := sha256.Sum256([]byte(canon))
+	if r, ok := deny["h:"+hex.EncodeToString(sum[:])]; ok {
+		return r, true
+	}
+	return "", false
+}
+
+func matchSiteDeny(site *siterec.Site, host string, deny map[string]string) (string, bool) {
+	if len(deny) == 0 || site == nil {
+		return "", false
+	}
+	siteHex := hex.EncodeToString(site.Site[:])
+	if r, ok := checkDenyKeyOrBlind(deny, "site", siteHex); ok {
+		return r, true
+	}
+	ownerHex := hex.EncodeToString(site.Owner[:])
+	if r, ok := checkDenyKeyOrBlind(deny, "pubkey", ownerHex); ok {
+		return r, true
+	}
+	if host != "" {
+		if r, ok := checkDenyKeyOrBlind(deny, "host", host); ok {
+			return r, true
+		}
+	}
+	return "", false
+}
+
 func deniedAnswerReason(ans *challenge.Answer, deny map[string]string) (string, bool) {
 	if ans == nil || len(deny) == 0 {
 		return "", false
 	}
 	if ans.Root != "" {
-		if reason, ok := deny[strings.ToLower(ans.Root)]; ok {
+		if reason, ok := checkDenyKeyOrBlind(deny, "root", ans.Root); ok {
 			return reason, true
 		}
 	}
 	if etag := strings.Trim(strings.TrimSpace(ans.Header.Get("ETag")), `"`); etag != "" {
-		if reason, ok := deny[strings.ToLower(etag)]; ok {
+		if reason, ok := checkDenyKeyOrBlind(deny, "sha256", etag); ok {
 			return reason, true
 		}
 	}

@@ -98,9 +98,6 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 	if err := b.mem.DB().SaveSellListing(listing); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return ArmSellResult{}, err
 	}
-	if b.engine != nil && b.engine.FastJournal() != nil {
-		b.engine.FastJournal().InvalidateListings()
-	}
 	b.TouchSellActivity()
 	b.spawnTracked(10*time.Second, func(_ context.Context) {
 		b.ReconnectStreams() //nolint:contextcheck // external non-ctx dependency
@@ -263,7 +260,7 @@ func (b *Broker) sweepOpenWantsForListing(ctx context.Context, listing store.Sel
 		// DEV-13: in plane/lan-relay mode, query 1 deterministic HRW primary replica with failover
 		// on transport error (zero O(N) multi-host lookup fan-out); keep fan-out strictly for explicit unicast mode.
 		if discovery.TransportMode() != "unicast" && len(hosts) > 1 {
-			hrwKey := bstack.DomainTopic(myNet, q.Domain)
+			hrwKey := bstack.LaneOf(myNet, q.Domain)
 			if hrwKey == "" {
 				hrwKey = q.Domain
 			}

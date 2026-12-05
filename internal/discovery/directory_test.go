@@ -2,9 +2,7 @@ package discovery
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -52,22 +50,7 @@ func TestRemoteChirpClosureViaBRC167BstoreProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bstoreProviderHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/chirp/v1/objects/") {
-			http.NotFound(w, r)
-			return
-		}
-		hashHex := strings.TrimPrefix(r.URL.Path, "/chirp/v1/objects/")
-		b, _ := hex.DecodeString(hashHex)
-		var h [32]byte
-		copy(h[:], b)
-		obj, oErr := sellerMem.Objects().GetObject(h)
-		if oErr != nil {
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = w.Write(obj)
-	}))
+	bstoreProviderHTTP := httptest.NewServer(bstack.ServeChirpObjectsHandler(sellerMem.Objects(), nil))
 	defer bstoreProviderHTTP.Close()
 
 	buyerMem := newNodeMem(t)
@@ -125,22 +108,7 @@ func TestThreeLayerDiscoveryFederationAndRemoteChirpSeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sellerHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/chirp/v1/objects/") {
-			http.NotFound(w, r)
-			return
-		}
-		hashHex := strings.TrimPrefix(r.URL.Path, "/chirp/v1/objects/")
-		b, _ := hex.DecodeString(hashHex)
-		var h [32]byte
-		copy(h[:], b)
-		obj, oErr := sellerMem.Objects().GetObject(h)
-		if oErr != nil {
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = w.Write(obj)
-	}))
+	sellerHTTP := httptest.NewServer(bstack.ServeChirpObjectsHandler(sellerMem.Objects(), nil))
 	defer sellerHTTP.Close()
 
 	sellerDisc := New(sellerMem, []string{hub1Srv.URL}, nil)

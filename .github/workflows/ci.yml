@@ -81,9 +81,9 @@ jobs:
           set -euo pipefail
           # 1. Run Go AST architectural & key-custody fitness suite (arch_test.go).
           go test -v .
-          # 2. Verify zero external Restate sidecar SDK imports remain anywhere in Go sources or go.mod (RT-9).
-          if grep -rn 'restatedev/sdk-go' go.mod cmd/ internal/ --include='*.go' --include='go.mod'; then
-            echo "ERROR: restatedev/sdk-go reference found — Nektar uses pure-Go embedded cschleiden/go-workflows"
+          # 2. Verify zero external Restate or go-workflows sidecar/coroutine SDK imports remain anywhere in Go sources or go.mod.
+          if grep -rnE 'restatedev/sdk-go|cschleiden/go-workflows' go.mod cmd/ internal/ --include='*.go' --include='go.mod'; then
+            echo "ERROR: restatedev/sdk-go or cschleiden/go-workflows reference found — Nektar uses pure-Go single-SQLite execution"
             exit 1
           fi
           # 4. Verify outbound HTTP in discovery, hub, market, and backup uses SSRF-safe core.SafeHTTPClient* (never http.DefaultClient).

@@ -3,17 +3,15 @@ package market
 import (
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"time"
-
-	"github.com/cschleiden/go-workflows/workflow"
 )
 
 const escrowGuardianStatePrefix = "escrow_guardian_state_v1:"
 
-// EscrowGuardianInput starts a durable EscrowGuardianWorkflow (keyed by "escrow-"+escrowTxID)
-// that guarantees DisclosureSale buyer key extraction or Refund() automatically once RefundAfter elapses,
-// even across multi-week locktimes, laptop sleeps, or process restarts (RT-8: zero artificial loop cap).
+// EscrowGuardianInput configures a persistent single-SQLite DisclosureSale EscrowGuardian
+// that extracts the on-chain content key or broadcasts Refund() once RefundAfter elapses.
 type EscrowGuardianInput struct {
 	DealID                      string               `json:"dealId"`
 	EscrowTxID                  string               `json:"escrowTxid"`
@@ -23,7 +21,7 @@ type EscrowGuardianInput struct {
 	MaxIterationsBeforeRollover int                  `json:"maxIterationsBeforeRollover,omitempty"`
 }
 
-// EscrowGuardianState tracks the durable lifecycle of an EscrowGuardianWorkflow.
+// EscrowGuardianState tracks the durable lifecycle of an EscrowGuardian in nektar.sqlite KV.
 type EscrowGuardianState struct {
 	DealID      string `json:"dealId"`
 	EscrowTxID  string `json:"escrowTxid"`
@@ -45,24 +43,14 @@ type escrowCheckResult struct {
 	Error              string `json:"error,omitempty"`
 }
 
-func EscrowGuardianWorkflow(ctx workflow.Context, in EscrowGuardianInput) (EscrowGuardianState, error) {
-	var acts *workflowActivities
-	instID := workflow.WorkflowInstance(ctx).InstanceID
-	escTxID := strings.TrimPrefix(instID, escrowWorkflowPrefix)
+func (e *Engine) runEscrowGuardian(ctx context.Context, escTxID string, in EscrowGuardianInput, claimedCh <-chan bool) (EscrowGuardianState, error) {
+	acts := &workflowActivities{eng: e}
 	if escTxID == "" {
 		escTxID = in.EscrowTxID
 	}
 	checkEvery := 60 * time.Second
 	if in.CheckEveryMs > 0 {
 		checkEvery = time.Duration(in.CheckEveryMs) * time.Millisecond
-	}
-
-	claimedCh := workflow.NewSignalChannel[bool](ctx, "claimed")
-
-	const defaultGuardianRolloverIterations = 256
-	maxRollover := in.MaxIterationsBeforeRollover
-	if maxRollover <= 0 {
-		maxRollover = defaultGuardianRolloverIterations
 	}
 
 	var st EscrowGuardianState
@@ -75,68 +63,72 @@ func EscrowGuardianWorkflow(ctx workflow.Context, in EscrowGuardianInput) (Escro
 			EscrowTxID:  escTxID,
 			RefundAfter: in.RefundAfter,
 			Status:      "watching",
-			UpdatedAt:   workflow.Now(ctx).Unix(),
+			UpdatedAt:   time.Now().Unix(),
 		}
-		if _, err := workflow.ExecuteActivity[bool](ctx, singleAttemptActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx); err != nil {
-			workflow.Logger(ctx).Warn("market: save initial escrow guardian state failed", "escrowTxid", escTxID, "err", err)
+		if err := e.saveEscrowGuardianState(st); err != nil {
+			log.Printf("market: save initial escrow guardian state %s: %v", escTxID, err)
 		}
 	}
 
-	// Loop durably without any artificial ceiling (RT-8), compacting workflows.sqlite history via ContinueAsNew (RFC-003).
-	for loopIter := 0; ; loopIter++ {
-		if loopIter >= maxRollover {
-			// Drain claimedCh before ContinueAsNew so a queued claimed signal is never lost across rollover.
-			if v, ok := claimedCh.ReceiveNonBlocking(); ok && v {
-				return finishEscrowGuardianClaimed(ctx, acts, st)
+	for {
+		select {
+		case <-ctx.Done():
+			return st, ctx.Err()
+		case v, ok := <-claimedCh:
+			if ok && v {
+				return e.finishEscrowGuardianClaimed(st)
 			}
-			stCopy := st
-			nextIn := in
-			nextIn.ResumeState = &stCopy
-			return st, workflow.ContinueAsNew(ctx, nextIn)
-		}
-		chk, err := workflow.ExecuteActivity[escrowCheckResult](ctx, dealActivityOpts(), acts.EscrowGuardianCheck, in.DealID, escTxID, in.RefundAfter, int64(checkEvery.Seconds())).Get(ctx)
-		if err != nil {
-			return st, err
+		default:
 		}
 
+		chk := e.escrowGuardianCheck(ctx, in.DealID, escTxID, in.RefundAfter, int64(checkEvery.Seconds()))
 		st.UpdatedAt = chk.NowUnix
 		st.Error = chk.Error
 		if chk.Done {
-			return finishEscrowGuardianDone(ctx, acts, st, in.DealID, chk)
+			return e.finishEscrowGuardianDone(ctx, acts, st, in.DealID, chk)
 		}
-		if _, sErr := workflow.ExecuteActivity[bool](ctx, singleAttemptActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx); sErr != nil {
-			workflow.Logger(ctx).Warn("market: save escrow guardian state failed", "escrowTxid", escTxID, "err", sErr)
+		if err := e.saveEscrowGuardianState(st); err != nil {
+			log.Printf("market: save escrow guardian state %s: %v", escTxID, err)
 		}
 
 		waitDur := computeGuardianSleepDuration(chk.NextWaitSec, in.CheckEveryMs)
-		if awaitEscrowClaimedSignal(ctx, claimedCh, waitDur) {
-			return finishEscrowGuardianClaimed(ctx, acts, st)
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return st, ctx.Err()
+		case v, ok := <-claimedCh:
+			timer.Stop()
+			if ok && v {
+				return e.finishEscrowGuardianClaimed(st)
+			}
+		case <-timer.C:
 		}
 	}
 }
 
-func finishEscrowGuardianClaimed(ctx workflow.Context, acts *workflowActivities, st EscrowGuardianState) (EscrowGuardianState, error) {
+func (e *Engine) finishEscrowGuardianClaimed(st EscrowGuardianState) (EscrowGuardianState, error) {
 	st.Status = "claimed"
-	st.UpdatedAt = workflow.Now(ctx).Unix()
-	if _, sErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx); sErr != nil {
-		return st, sErr
+	st.UpdatedAt = time.Now().Unix()
+	if err := e.saveEscrowGuardianState(st); err != nil {
+		return st, err
 	}
 	return st, nil
 }
 
-func finishEscrowGuardianDone(ctx workflow.Context, acts *workflowActivities, st EscrowGuardianState, dealID string, chk escrowCheckResult) (EscrowGuardianState, error) {
+func (e *Engine) finishEscrowGuardianDone(ctx context.Context, acts *workflowActivities, st EscrowGuardianState, dealID string, chk escrowCheckResult) (EscrowGuardianState, error) {
 	if chk.Status == "key_extracted" && chk.ExtractedKeyHex != "" && dealID != "" {
-		if _, dErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.EscrowGuardianDeliverExtractedKey, dealID, ClaimSignal{
+		if _, dErr := acts.EscrowGuardianDeliverExtractedKey(ctx, dealID, ClaimSignal{
 			ClaimTxID:     chk.ExtractedClaimTxID,
 			ContentKeyHex: chk.ExtractedKeyHex,
-		}).Get(ctx); dErr != nil {
+		}); dErr != nil {
 			return st, dErr
 		}
 	}
 	st.Status = chk.Status
 	st.RefundTxID = chk.RefundTxID
-	if _, sErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.EscrowGuardianSaveState, st).Get(ctx); sErr != nil {
-		return st, sErr
+	if err := e.saveEscrowGuardianState(st); err != nil {
+		return st, err
 	}
 	return st, nil
 }
@@ -150,24 +142,6 @@ func computeGuardianSleepDuration(nextWaitSec, checkEveryMs int64) time.Duration
 		waitDur = time.Duration(checkEveryMs) * time.Millisecond
 	}
 	return waitDur
-}
-
-func awaitEscrowClaimedSignal(ctx workflow.Context, claimedCh workflow.Channel[bool], waitDur time.Duration) bool {
-	tCtx, cancelTimer := workflow.WithCancel(ctx)
-	timerFut := workflow.ScheduleTimer(tCtx, waitDur)
-	claimed := false
-	workflow.Select(ctx,
-		workflow.Receive(claimedCh, func(_ workflow.Context, v bool, ok bool) {
-			cancelTimer()
-			if ok && v {
-				claimed = true
-			}
-		}),
-		workflow.Await(timerFut, func(_ workflow.Context, _ workflow.Future[any]) {
-		}),
-	)
-	cancelTimer()
-	return claimed
 }
 
 func (a *workflowActivities) EscrowGuardianSaveState(_ context.Context, st EscrowGuardianState) (bool, error) {

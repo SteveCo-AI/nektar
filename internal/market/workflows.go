@@ -7,26 +7,15 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"time"
 
-	"github.com/cschleiden/go-workflows/registry"
-	"github.com/cschleiden/go-workflows/workflow"
-
-	"github.com/kryptokrates/nektar/internal/deals"
 	"github.com/kryptokrates/nektar/internal/memory"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 	"github.com/kryptokrates/nektar/internal/zk"
 )
 
-// WorkflowRegistrar is satisfied by both *deals.Runtime and go-workflows *registry.Registry (including tester.WorkflowTester.Registry()).
-type WorkflowRegistrar interface {
-	RegisterWorkflow(wf workflow.Workflow, opts ...registry.RegisterOption) error
-	RegisterActivity(a workflow.Activity, opts ...registry.RegisterOption) error
-}
-
-// Engine coordinates Nektar v0.1 market deals & the embedded pure-Go go-workflows durable execution plane.
-// SQLite (`nektar.sqlite` + `workflows.sqlite` WAL) is the single verdict and workflow journal authority —
-// zero external sidecars, zero WSL2 requirement, zero internal HTTP/h2c ports.
+// Engine coordinates Nektar v0.1 market deals, standing orders, and covenant guardians directly
+// over Nektar's single pure-Go SQLite database (`nektar.sqlite`) — zero external sidecars,
+// zero secondary workflow databases, and zero internal HTTP/h2c ports.
 type Engine struct {
 	mu              sync.RWMutex
 	standingInboxMu sync.Mutex
@@ -35,42 +24,19 @@ type Engine struct {
 	cadenceMu       sync.Mutex
 	sleepMu         sync.Mutex
 
-	mem        *memory.Service
-	policy     *Policy
+	mem             *memory.Service
+	policy          *Policy
 	signer          *nwallet.MarketSigner // persistent node signer encapsulated in internal/wallet (ARCH-S1)
 	keyInitErr      error                 // fail-closed error if protected key decryption failed (RCA-4)
 	fallbackSalePub string
 	broker          *Broker
-	matcher    Matcher
+	matcher         Matcher
 
-	wfMu        sync.RWMutex
-	wfRuntime   *deals.Runtime
-	wfClient    *WorkflowClient
-	fastJournal *FastMarketJournal
+	wfMu     sync.RWMutex
+	wfClient *WorkflowClient
 
 	zkMu  sync.Mutex
 	zkEng *zk.Engine
-}
-
-// SetFastJournal attaches a Pebble WAL FastMarketJournal for 1,000+ TPS Buyer/Seller deals.
-func (e *Engine) SetFastJournal(j *FastMarketJournal) {
-	if e == nil {
-		return
-	}
-	e.mu.Lock()
-	e.fastJournal = j
-	e.mu.Unlock()
-}
-
-// FastJournal returns the attached Pebble WAL FastMarketJournal if enabled.
-func (e *Engine) FastJournal() *FastMarketJournal {
-	if e == nil {
-		return nil
-	}
-	e.mu.RLock()
-	j := e.fastJournal
-	e.mu.RUnlock()
-	return j
 }
 
 // NewEngine initializes the market Engine. When mem != nil, protected key loading is fail-closed (RCA-4):
@@ -128,8 +94,8 @@ func (e *Engine) KeyInitError() error {
 
 func (e *Engine) Policy() *Policy { return e.policy }
 
-// SetBroker attaches the live market Broker so BuyerDeal/SellerDeal activities can publish
-// WantAds, collect verified offers, and deliver direct/NAT-bbox purchases.
+// SetBroker attaches the live market Broker so deal execution can publish WantAds,
+// collect verified offers, and deliver direct/NAT-bbox purchases.
 func (e *Engine) SetBroker(b *Broker) {
 	e.mu.Lock()
 	e.broker = b
@@ -208,7 +174,7 @@ func (e *Engine) sealKeyAtRest(ctx context.Context, keyHex string) (string, erro
 	return marketKeyEncPrefix + hex.EncodeToString(ct), nil
 }
 
-// SetMatcher attaches an optional Jev System One semantic Matcher for workflows.
+// SetMatcher attaches an optional Jev System One semantic Matcher for deal evaluation.
 func (e *Engine) SetMatcher(m Matcher) {
 	e.mu.Lock()
 	e.matcher = m
@@ -223,27 +189,9 @@ func (e *Engine) Matcher() Matcher {
 	return m
 }
 
-// RegisterWorkflowsAndActivities binds BuyerDeal, SellerDeal, StandingOrder, EscrowGuardian, and all
-// deterministic activities onto a go-workflows Runtime or virtual-clock WorkflowTester registry.
-func (e *Engine) RegisterWorkflowsAndActivities(reg WorkflowRegistrar) error {
-	if err := reg.RegisterWorkflow(BuyerDealWorkflow); err != nil {
-		return err
-	}
-	if err := reg.RegisterWorkflow(SellerDealWorkflow); err != nil {
-		return err
-	}
-	if err := reg.RegisterWorkflow(StandingOrderWorkflow); err != nil {
-		return err
-	}
-	if err := reg.RegisterWorkflow(EscrowGuardianWorkflow); err != nil {
-		return err
-	}
-	return reg.RegisterActivity(&workflowActivities{eng: e})
-}
-
-// StartWorkflows initializes and starts the embedded pure-Go go-workflows runtime backed by
-// <dataDir>/workflows.sqlite (or in-memory SQLite when dataDir == "") BEFORE network listeners accept traffic.
-func (e *Engine) StartWorkflows(ctx context.Context, dataDir string) (*WorkflowClient, error) {
+// StartWorkflows initializes and starts the in-process single-SQLite deal, standing-order, and
+// escrow-guardian coordinator backed directly by `nektar.sqlite` (zero secondary SQLite DBs).
+func (e *Engine) StartWorkflows(ctx context.Context, _ string) (*WorkflowClient, error) {
 	if e == nil {
 		return nil, errors.New("market: nil engine")
 	}
@@ -251,42 +199,28 @@ func (e *Engine) StartWorkflows(ctx context.Context, dataDir string) (*WorkflowC
 		return nil, e.keyInitErr
 	}
 	e.wfMu.Lock()
-	if e.wfRuntime != nil && e.wfRuntime.IsRunning() && e.wfClient != nil {
+	if e.wfClient != nil && e.wfClient.IsRunning() {
 		wc := e.wfClient
 		e.wfMu.Unlock()
 		return wc, nil
 	}
-	rt, err := deals.NewRuntime(dataDir) //nolint:contextcheck // external non-ctx dependency
-	if err != nil {
-		e.wfMu.Unlock()
-		return nil, err
-	}
-	if err := e.RegisterWorkflowsAndActivities(rt); err != nil {
-		_ = rt.Close()
-		e.wfMu.Unlock()
-		return nil, err
-	}
-	if err := rt.Start(ctx); err != nil {
-		_ = rt.Close()
-		e.wfMu.Unlock()
-		return nil, err
-	}
-	wc := NewWorkflowClient(e, rt)
-	e.wfRuntime = rt
+	wc := NewWorkflowClient(e)
+	wc.start(ctx)
 	e.wfClient = wc
 	e.wfMu.Unlock()
 	if br := e.getBroker(); br != nil {
 		br.SetWorkflowClient(wc)
 	}
+	wc.resumePersistedState()
 	return wc, nil
 }
 
-// EnsureWorkflows starts an embedded in-memory go-workflows runtime if none was started yet.
+// EnsureWorkflows starts the embedded single-SQLite coordinator if none was started yet.
 func (e *Engine) EnsureWorkflows() (*WorkflowClient, error) {
 	return e.StartWorkflows(context.Background(), "")
 }
 
-// WorkflowClient returns the attached embedded WorkflowClient (or nil if not started).
+// WorkflowClient returns the attached WorkflowClient (or nil if not started).
 func (e *Engine) WorkflowClient() *WorkflowClient {
 	if e == nil {
 		return nil
@@ -296,52 +230,22 @@ func (e *Engine) WorkflowClient() *WorkflowClient {
 	return e.wfClient
 }
 
-// WorkflowRuntime returns the underlying *deals.Runtime (or nil if not started).
-func (e *Engine) WorkflowRuntime() *deals.Runtime {
-	if e == nil {
-		return nil
-	}
-	e.wfMu.RLock()
-	defer e.wfMu.RUnlock()
-	return e.wfRuntime
-}
-
-// CloseWorkflows drains active workflow/activity workers and closes workflows.sqlite cleanly.
+// CloseWorkflows drains active background deal/standing-order/guardian goroutines cleanly.
 func (e *Engine) CloseWorkflows() error {
 	if e == nil {
 		return nil
 	}
 	e.wfMu.Lock()
-	rt := e.wfRuntime
-	e.wfRuntime = nil
+	wc := e.wfClient
 	e.wfClient = nil
 	e.wfMu.Unlock()
-	if rt != nil {
-		return rt.Close()
+	if wc != nil {
+		wc.close()
 	}
 	return nil
 }
 
-func dealActivityOpts() workflow.ActivityOptions {
-	return workflow.ActivityOptions{
-		RetryOptions: workflow.RetryOptions{
-			MaxAttempts:        6,
-			FirstRetryInterval: 500 * time.Millisecond,
-			MaxRetryInterval:   15 * time.Second,
-			BackoffCoefficient: 2.0,
-		},
-	}
-}
-
-func singleAttemptActivityOpts() workflow.ActivityOptions {
-	return workflow.ActivityOptions{
-		RetryOptions: workflow.RetryOptions{
-			MaxAttempts: 1,
-		},
-	}
-}
-
-// workflowActivities groups all non-deterministic / I/O activities executed by go-workflows sagas.
+// workflowActivities groups all stateful I/O operations executed by the single-SQLite deal coordinator.
 type workflowActivities struct {
 	eng *Engine
 }

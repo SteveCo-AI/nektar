@@ -73,20 +73,39 @@ type SafeHTTPOpts struct {
 	MaxRedirects int  // 0 disables cross-origin redirects (up to 3 same-origin hops); < 0 disables all redirects
 }
 
+var blockedSpecialPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 IPv4/IPv6 NAT64 well-known prefix (blocks [64:ff9b::a9fe:a9fe] -> 169.254.169.254)
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 local-use NAT64
+	netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4 relay/tunnel
+	netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo tunneling
+	netip.MustParsePrefix("2001:2::/48"),     // RFC 5180 benchmarking
+	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
+	netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+}
+
 // IsBlockedOutboundIP reports whether addr is loopback, private (RFC1918/ULA), link-local/metadata,
-// CGNAT (100.64/10), multicast, or unspecified.
+// CGNAT (100.64/10), NAT64/6to4/Teredo translation, multicast, documentation, or unspecified.
 func IsBlockedOutboundIP(addr netip.Addr) bool {
 	a := addr.Unmap()
 	if !a.IsValid() || a.IsLoopback() || a.IsPrivate() || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsMulticast() || a.IsUnspecified() || a.IsInterfaceLocalMulticast() {
 		return true
 	}
-	// Block CGNAT 100.64.0.0/10 and documentation/benchmarking/reserved ranges.
 	if a.Is4() {
 		b := a.As4()
 		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
 			return true
 		}
 		if b[0] == 0 || b[0] >= 240 {
+			return true
+		}
+	}
+	for _, pfx := range blockedSpecialPrefixes {
+		if pfx.Contains(a) || pfx.Contains(addr) {
 			return true
 		}
 	}
@@ -218,14 +237,13 @@ func safeCheckRedirect(opts SafeHTTPOpts, maxRedir int) func(*http.Request, []*h
 	}
 }
 
-// SafeHTTPClientWithWrapper returns an SSRF-hardened *http.Client and optionally wraps the validated
-// RoundTripper (e.g. with rate-limit pacing) without bypassing DNS-rebinding or URL validation.
-func SafeHTTPClientWithWrapper(opts SafeHTTPOpts, wrap func(http.RoundTripper) http.RoundTripper) *http.Client {
+// SafeTransport returns an SSRF-hardened *http.Transport with DNS-rebinding protection and Proxy disabled.
+func SafeTransport(opts SafeHTTPOpts) *http.Transport {
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
-	tr := &http.Transport{
+	return &http.Transport{
 		Proxy:                 nil, // never inherit untrusted HTTP_PROXY for peer dials
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          1024,
@@ -235,6 +253,12 @@ func SafeHTTPClientWithWrapper(opts SafeHTTPOpts, wrap func(http.RoundTripper) h
 		ExpectContinueTimeout: 1 * time.Second,
 		DialContext:           safeDialContext(dialer, opts),
 	}
+}
+
+// SafeHTTPClientWithWrapper returns an SSRF-hardened *http.Client and optionally wraps the validated
+// RoundTripper (e.g. with rate-limit pacing) without bypassing DNS-rebinding or URL validation.
+func SafeHTTPClientWithWrapper(opts SafeHTTPOpts, wrap func(http.RoundTripper) http.RoundTripper) *http.Client {
+	tr := SafeTransport(opts)
 	maxRedir := opts.MaxRedirects
 	if maxRedir == 0 {
 		maxRedir = 3

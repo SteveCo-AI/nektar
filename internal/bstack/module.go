@@ -12,10 +12,10 @@ import (
 	"github.com/bsv-blockchain/go-sdk/overlay"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	sdkpushdrop "github.com/bsv-blockchain/go-sdk/transaction/template/pushdrop"
 	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/module"
+	"github.com/lightwebinc/bcommon/pushdrop"
 
 	"github.com/kryptokrates/nektar/internal/nmu"
 )
@@ -58,13 +58,40 @@ func (m *MarketTopicManager) now() time.Time {
 	return time.Now()
 }
 
-// ExtractMarketPayload extracts a canonical Nektar CBOR record from a PushDrop locking script.
+// MarketRefusalError implements LightBSV overlay-engine/pkg/module.Refusal (`Refused() bool`)
+// structurally so invalid carrier submissions are answered as HTTP 400 refusals rather than HTTP 500 host faults.
+type MarketRefusalError struct {
+	Err error
+}
+
+func (e *MarketRefusalError) Error() string {
+	if e == nil || e.Err == nil {
+		return "market carrier refused"
+	}
+	return "market carrier refused: " + e.Err.Error()
+}
+
+func (e *MarketRefusalError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func (e *MarketRefusalError) Refused() bool {
+	return true
+}
+
+// ExtractMarketPayload extracts a canonical Nektar CBOR record from a canonical PushDrop locking script.
 func ExtractMarketPayload(s *script.Script) (MarketPayload, bool, error) {
 	if s == nil {
 		return MarketPayload{}, false, nil
 	}
-	if pd := sdkpushdrop.Decode(s); pd != nil && len(pd.Fields) > 0 {
-		p, decErr := DecodePayload(pd.Fields[0])
+	if pushdrop.CheckCanonical(s) != nil {
+		return MarketPayload{}, false, nil
+	}
+	if fields, ok := pushdrop.Fields(*s); ok && len(fields) > 0 {
+		p, decErr := DecodePayload(fields[0])
 		if decErr == nil {
 			return p, true, nil
 		}
@@ -494,7 +521,7 @@ func IsMarketFundingSweep(tx *transaction.Transaction) ([]string, bool) {
 		if srcOut == nil || srcOut.LockingScript == nil {
 			continue
 		}
-		if pd := sdkpushdrop.Decode(srcOut.LockingScript); pd != nil && len(pd.Fields) == 1 && string(pd.Fields[0]) == string(TagFunding) {
+		if _, ok := carrier.DecodeFunding(srcOut.LockingScript, TagFunding); ok {
 			swept = append(swept, fmt.Sprintf("%s.%d", in.SourceTXID.String(), in.SourceTxOutIndex))
 		}
 	}
@@ -618,7 +645,7 @@ func (m *MarketTopicManager) IdentifyAdmissibleOutputs(ctx context.Context, beef
 			return out, nil
 		}
 		if v.err != nil {
-			return out, fmt.Errorf("market carrier refused: %w", v.err)
+			return out, &MarketRefusalError{Err: v.err}
 		}
 		vout = v.vout
 	} else {
@@ -629,13 +656,13 @@ func (m *MarketTopicManager) IdentifyAdmissibleOutputs(ctx context.Context, beef
 		var err error
 		vout, _, err = VerifyMarketCarrier(tx, m.Net, m.Topic, m.now())
 		if err != nil {
-			return out, fmt.Errorf("market carrier refused: %w", err)
+			return out, &MarketRefusalError{Err: err}
 		}
 	}
 	if m.Outpoints != nil && len(tx.Inputs) > 0 && tx.Inputs[0].SourceTXID != nil {
 		fop := fmt.Sprintf("%s.%d", tx.Inputs[0].SourceTXID.String(), tx.Inputs[0].SourceTxOutIndex)
 		if err := m.Outpoints.CheckFundingSlot(fop, txidHex); err != nil {
-			return out, fmt.Errorf("market carrier refused: %w", err)
+			return out, &MarketRefusalError{Err: err}
 		}
 	}
 	out.OutputsToAdmit = append(out.OutputsToAdmit, vout)

@@ -20,6 +20,7 @@ import (
 	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/chaintoken"
 	"github.com/lightwebinc/bcommon/funding"
+	"github.com/lightwebinc/bcommon/mint"
 	"github.com/lightwebinc/bcommon/producer"
 	"github.com/lightwebinc/bcommon/publish"
 )
@@ -51,6 +52,7 @@ type CarrierPostageConfig struct {
 	LoadState      func() (PersistedCarrierTrees, bool)
 	SaveState      func(PersistedCarrierTrees) error
 	PublishTree    func(ctx context.Context, topic string, treeBEEF []byte)
+	AllocSweepFee  func(ctx context.Context) (feeTx *transaction.Transaction, feeVout uint32, feeUnlocker transaction.UnlockingScriptTemplate, changeLock *script.Script, fees mint.Fees, err error)
 }
 
 type postageTreeState struct {
@@ -398,8 +400,8 @@ func (p *CarrierPostage) MintCarrier(ctx context.Context, protoWallet sdkwallet.
 	return beef, fmt.Sprintf("%s.%d", fundTx.TxID().String(), vout), carrierTx.TxID().String(), nil
 }
 
-// RetractSlot builds and signs a mineable kill-switch sweep spending (treeTxID, vout) on chain so
-// overlay hosts immediately evict the carrier spending that funding output.
+// RetractSlot builds and signs a mineable kill-switch sweep spending (treeTxID, vout) on chain via
+// LightBSV bcommon/carrier.SweepAt so overlay hosts durably evict the carrier spending that funding output.
 func (p *CarrierPostage) RetractSlot(ctx context.Context, protoWallet sdkwallet.Interface, treeTxID string, vout uint32) (string, []byte, error) {
 	if protoWallet == nil {
 		return "", nil, errors.New("bstack: wallet required for carrier retraction")
@@ -410,24 +412,45 @@ func (p *CarrierPostage) RetractSlot(ctx context.Context, protoWallet sdkwallet.
 	if err != nil || fundTx == nil {
 		return "", nil, fmt.Errorf("bstack: funding tree %s not held locally: %w", treeTxID, err)
 	}
-	if int(vout) >= len(fundTx.Outputs) {
+	if uint64(vout) >= uint64(len(fundTx.Outputs)) {
 		return "", nil, fmt.Errorf("bstack: funding vout %d out of range", vout)
 	}
-	fundLock, err := carrier.FundingLock(ctx, protoWallet, Originator, p.cfg.Params)
-	if err != nil {
-		return "", nil, err
+	var (
+		feeTx       *transaction.Transaction
+		feeVout     uint32
+		feeUnlocker transaction.UnlockingScriptTemplate
+		changeLock  *script.Script
+		fees        mint.Fees
+	)
+	if p.cfg.AllocSweepFee != nil {
+		fTx, fVout, fUnl, chg, fPol, fErr := p.cfg.AllocSweepFee(ctx)
+		if fErr != nil {
+			return "", nil, fmt.Errorf("bstack: allocate sweep fee input: %w", fErr)
+		}
+		feeTx, feeVout, feeUnlocker, changeLock, fees = fTx, fVout, fUnl, chg, fPol
 	}
-	unlocker := p.cfg.Params.Derivation.Unlocker(ctx, protoWallet, Originator)
-	sweepTx := transaction.NewTransaction()
-	sweepTx.LockTime = 0
-	sweepTx.AddInputFromTx(fundTx, vout, unlocker)
-	sweepTx.Inputs[0].SequenceNumber = transaction.MaxTxInSequenceNum
-	sweepTx.AddOutput(&transaction.TransactionOutput{
-		Satoshis:      fundTx.Outputs[vout].Satoshis,
-		LockingScript: fundLock,
-	})
-	if err := sweepTx.Sign(); err != nil {
-		return "", nil, fmt.Errorf("bstack: sign kill-switch sweep: %w", err)
+	if changeLock == nil {
+		var lErr error
+		changeLock, lErr = carrier.FundingLock(ctx, protoWallet, Originator, p.cfg.Params)
+		if lErr != nil {
+			return "", nil, lErr
+		}
+	}
+	sweepTx, err := carrier.SweepAt(
+		ctx,
+		protoWallet,
+		Originator,
+		p.cfg.Params,
+		fundTx,
+		[]uint32{vout},
+		feeTx,
+		feeVout,
+		feeUnlocker,
+		changeLock,
+		fees,
+	)
+	if err != nil {
+		return "", nil, fmt.Errorf("bstack: carrier.SweepAt: %w", err)
 	}
 	sweepBEEF, err := sweepTx.AtomicBEEF(false)
 	if err != nil {

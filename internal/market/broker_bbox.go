@@ -554,51 +554,23 @@ func (e directPurchaseStatusError) Error() string { return e.msg }
 
 func (b *Broker) sendDirectPurchase(ctx context.Context, sellerURL string, req PurchaseRequest) (*PurchaseResponse, error) {
 	target := strings.TrimRight(sellerURL, "/") + "/v1/market/purchase"
-	useCBOR := b.engine != nil && b.engine.FastJournal() != nil
-	var raw []byte
-	var err error
-	if useCBOR {
-		raw, err = EncodePurchaseRequestCBOR(req)
-		if err != nil {
-			useCBOR = false
-		}
+	if req.PaymentBEEFHex == "" && len(req.PaymentBEEFRaw) > 0 {
+		req.PaymentBEEFHex = hex.EncodeToString(req.PaymentBEEFRaw)
 	}
-	if !useCBOR {
-		if req.PaymentBEEFHex == "" && len(req.PaymentBEEFRaw) > 0 {
-			req.PaymentBEEFHex = hex.EncodeToString(req.PaymentBEEFRaw)
-		}
-		raw, _ = json.Marshal(req)
-	}
+	raw, _ := json.Marshal(req)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
-	if useCBOR {
-		httpReq.Header.Set("Content-Type", ContentTypeCBOR)
-		httpReq.Header.Set("Accept", ContentTypeCBOR)
-	} else {
-		httpReq.Header.Set("Content-Type", "application/json")
-	}
+	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := b.httpClient.Do(httpReq)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	var out PurchaseResponse
-	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), ContentTypeCBOR) {
-		bodyBytes, rErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		if rErr != nil {
-			return nil, rErr
-		}
-		dec, dErr := DecodePurchaseResponseCBOR(bodyBytes)
-		if dErr != nil {
-			return nil, dErr
-		}
-		out = *dec
-	} else {
-		if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
-			return nil, err
-		}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
+		return nil, err
 	}
 	if resp.StatusCode >= 300 || !out.OK {
 		if out.Error == "" {

@@ -1,5 +1,3 @@
-//go:build !windows
-
 package hub
 
 import (
@@ -19,7 +17,8 @@ import (
 	bmodule "github.com/lightwebinc/bcommon/module"
 	bdnsmod "github.com/lightwebinc/bdns/module"
 	"github.com/lightwebinc/bweb/siterec"
-	oestore "github.com/lightwebinc/overlay-engine/pkg/store"
+
+	"github.com/kryptokrates/nektar/internal/buildinfo"
 )
 
 const (
@@ -60,6 +59,9 @@ func (n *Node) Handler() http.Handler {
 
 	if n.sseTopics != nil {
 		mux.Handle("GET /v1/events/topics", n.sseTopics)
+	}
+	if n.chirpHost != nil {
+		n.chirpHost.RegisterRoutes(mux)
 	}
 	if n.headerHandler != nil {
 		mux.Handle("GET /v1/tip", n.headerHandler)
@@ -466,10 +468,7 @@ func (n *Node) handleAdminGC(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/gc is loopback-only"})
 		return
 	}
-	res, ok, err := n.oeStore.TryGC(r.Context(), oestore.GCOptions{
-		DryRun:  r.URL.Query().Get("dry_run") == "1",
-		Rowless: r.URL.Query().Get("rowless") == "1",
-	})
+	res, ok, err := n.oeStore.TryGC(r.Context(), r.URL.Query().Get("dry_run") == "1", r.URL.Query().Get("rowless") == "1")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -506,7 +505,7 @@ func (n *Node) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/stats is loopback-only"})
 		return
 	}
-	st, err := n.oeStore.Stats(r.Context(), r.URL.Query().Get("files") == "1")
+	st, err := n.oeStore.StatsJSON(r.Context(), r.URL.Query().Get("files") == "1")
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -574,13 +573,26 @@ func (n *Node) ManifestObject(domainOrigin, overlayOrigin string) map[string]any
 		metanet["handles"] = handles
 	}
 	if bstoreBucket != "" {
-		metanet["bstore"] = map[string]any{"defaultBucket": bstoreBucket}
+		metanet["bstore"] = map[string]any{
+			"defaultBucket": bstoreBucket,
+			"url":           overlayOrigin,
+		}
 	}
 	if borgHall != "" {
 		metanet["borg"] = map[string]any{"defaultHall": borgHall}
 	}
 	if bsecretCrypt != "" {
 		metanet["bsecret"] = map[string]any{"defaultCrypt": bsecretCrypt}
+	}
+	metanet["nektar"] = map[string]any{
+		"buildVersion":        buildinfo.CleanVersion(),
+		"protocolVersion":     buildinfo.APIProtocolVersion,
+		"minSupportedVersion": buildinfo.MinSupportedAPIVersion,
+		"wireVersion":         buildinfo.MarketWireVersion,
+		"minWireVersion":      buildinfo.MinSupportedWireVersion,
+		"transportMode":       "lightbsv-bare-origin",
+		"supportedKinds":      []string{"want", "offer", "attestation", "retirement", "feed_update"},
+		"cborExtensionRule":   "rfc9413-even-critical",
 	}
 	return map[string]any{"metanet": metanet}
 }

@@ -10,7 +10,6 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	"github.com/cschleiden/go-workflows/workflow"
 
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
@@ -29,11 +28,8 @@ func (a *workflowActivities) CustodyReserve(ctx context.Context, in CustodyReser
 	if attempt <= 0 {
 		attempt = 1
 	}
-	fj := e.FastJournal()
 	if e.policy != nil {
-		if fj != nil {
-			fj.CachedPolicySync(e.mem.DB(), e.policy) //nolint:contextcheck // external non-ctx dependency
-		} else if err := e.policy.Refresh(); err != nil { //nolint:contextcheck // external non-ctx dependency
+		if err := e.policy.Refresh(); err != nil { //nolint:contextcheck // external non-ctx dependency
 			return CustodyReserveResult{}, err
 		}
 	}
@@ -44,18 +40,14 @@ func (a *workflowActivities) CustodyReserve(ctx context.Context, in CustodyReser
 	if reason := e.checkCustodyPolicy(in, &maxDeal, &maxDay); reason != "" { //nolint:contextcheck // external non-ctx dependency
 		return CustodyReserveResult{Approved: false, Reason: reason}, nil
 	}
-	var bal uint64
-	if fj == nil {
-		var balErr error
-		bal, balErr = e.mem.Chain().BalanceChecked(ctx)
-		if balErr != nil {
-			return CustodyReserveResult{}, fmt.Errorf("custody balance check failed: %w", balErr)
-		}
-		if bal < in.AmountSats {
-			return CustodyReserveResult{Approved: false, BalanceSats: bal, Reason: "insufficient balance"}, nil
-		}
+	bal, balErr := e.mem.Chain().BalanceChecked(ctx)
+	if balErr != nil {
+		return CustodyReserveResult{}, fmt.Errorf("custody balance check failed: %w", balErr)
 	}
-	return e.reserveCustodySpend(fj, in, attempt, maxDeal, maxDay, bal), nil //nolint:contextcheck // external non-ctx dependency
+	if bal < in.AmountSats {
+		return CustodyReserveResult{Approved: false, BalanceSats: bal, Reason: "insufficient balance"}, nil
+	}
+	return e.reserveCustodySpend(in, attempt, maxDeal, maxDay, bal), nil //nolint:contextcheck // external non-ctx dependency
 }
 
 func (e *Engine) checkCustodyPolicy(in CustodyReserveInput, maxDeal, maxDay *uint64) string {
@@ -81,14 +73,8 @@ func (e *Engine) checkCustodyPolicy(in CustodyReserveInput, maxDeal, maxDay *uin
 	return ""
 }
 
-func (e *Engine) reserveCustodySpend(fj *FastMarketJournal, in CustodyReserveInput, attempt int, maxDeal, maxDay, bal uint64) CustodyReserveResult {
-	var already bool
-	var rErr error
-	if fj != nil {
-		already, rErr = fj.ReserveSpendAtomic(in.OperationID, attempt, in.AmountSats, maxDeal, maxDay)
-	} else {
-		already, rErr = e.mem.DB().ReserveSpendAtomic(in.OperationID, attempt, in.AmountSats, maxDeal, maxDay)
-	}
+func (e *Engine) reserveCustodySpend(in CustodyReserveInput, attempt int, maxDeal, maxDay, bal uint64) CustodyReserveResult {
+	already, rErr := e.mem.DB().ReserveSpendAtomic(in.OperationID, attempt, in.AmountSats, maxDeal, maxDay)
 	if rErr != nil {
 		return CustodyReserveResult{Approved: false, BalanceSats: bal, Reason: rErr.Error()}
 	}
@@ -110,10 +96,6 @@ func (a *workflowActivities) CustodyRelease(_ context.Context, in CustodyRelease
 	if attempt <= 0 {
 		attempt = 1
 	}
-	if fj := a.eng.FastJournal(); fj != nil {
-		fj.ReleaseSpendReservation(in.OperationID, attempt)
-		return true, nil
-	}
 	if a.eng.mem == nil || a.eng.mem.DB() == nil {
 		return true, nil
 	}
@@ -128,19 +110,19 @@ func (e *Engine) verifyMerklePathProof(ctx context.Context, txid, mpHex string, 
 		return 0, nil
 	}
 	if strings.TrimSpace(mpHex) == "" {
-		return 0, workflow.NewPermanentError(fmt.Errorf("nektar: merklePathHex proof is required to confirm/mine tx %s on live networks", txid))
+		return 0, fmt.Errorf("nektar: merklePathHex proof is required to confirm/mine tx %s on live networks", txid)
 	}
 	mp, err := transaction.NewMerklePathFromHex(strings.TrimSpace(mpHex))
 	if err != nil || mp == nil {
-		return 0, workflow.NewPermanentError(fmt.Errorf("nektar: invalid merklePathHex for tx %s: %w", txid, err))
+		return 0, fmt.Errorf("nektar: invalid merklePathHex for tx %s: %w", txid, err)
 	}
 	txHash, err := chainhash.NewHashFromHex(strings.TrimSpace(txid))
 	if err != nil || txHash == nil {
-		return 0, workflow.NewPermanentError(fmt.Errorf("nektar: invalid txid %q: %w", txid, err))
+		return 0, fmt.Errorf("nektar: invalid txid %q: %w", txid, err)
 	}
 	root, err := mp.ComputeRoot(txHash)
 	if err != nil || root == nil {
-		return 0, workflow.NewPermanentError(fmt.Errorf("nektar: BUMP ComputeRoot failed for %s: %w", txid, err))
+		return 0, fmt.Errorf("nektar: BUMP ComputeRoot failed for %s: %w", txid, err)
 	}
 	tracker := e.mem.Chain().Tracker()
 	if tracker == nil {
@@ -151,7 +133,7 @@ func (e *Engine) verifyMerklePathProof(ctx context.Context, txid, mpHex string, 
 		return 0, fmt.Errorf("nektar: header tracker error verifying tx %s: %w", txid, vErr)
 	}
 	if !valid {
-		return 0, workflow.NewPermanentError(fmt.Errorf("nektar: REFUSED-BUMP merkle root invalid at height %d for tx %s", mp.BlockHeight, txid))
+		return 0, fmt.Errorf("nektar: REFUSED-BUMP merkle root invalid at height %d for tx %s", mp.BlockHeight, txid)
 	}
 	if enforceDepth {
 		tip, tErr := tracker.CurrentHeight(ctx)

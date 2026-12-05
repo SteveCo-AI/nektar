@@ -4,11 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"time"
-
-	"github.com/cschleiden/go-workflows/workflow"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -78,33 +75,6 @@ type buyerVerifyResult struct {
 	FailedReason  string       `json:"failedReason,omitempty"`
 }
 
-// buyerLookupMultiHubParallelWF fans out per-hub offer lookups concurrently via ExecuteActivity.
-func buyerLookupMultiHubParallelWF(ctx workflow.Context, hosts []string, dealID string, want bstack.WantAd) []bstack.OfferAd {
-	var acts *workflowActivities
-	futs := make([]workflow.Future[[]bstack.OfferAd], 0, len(hosts))
-	for _, h := range hosts {
-		futs = append(futs, workflow.ExecuteActivity[[]bstack.OfferAd](ctx, singleAttemptActivityOpts(), acts.LookupOffersSingleHost, h, dealID, want.Pub))
-	}
-	seen := make(map[string]bool)
-	var out []bstack.OfferAd
-	for _, fut := range futs {
-		batch, err := fut.Get(ctx)
-		if err != nil {
-			continue
-		}
-		for _, off := range batch {
-			if off.OfferID != "" && seen[off.OfferID] {
-				continue
-			}
-			if off.OfferID != "" {
-				seen[off.OfferID] = true
-			}
-			out = append(out, off)
-		}
-	}
-	return out
-}
-
 type buyerApprovalReq struct {
 	DealID          string          `json:"dealId"`
 	Kind            string          `json:"kind,omitempty"`
@@ -112,97 +82,14 @@ type buyerApprovalReq struct {
 	SigToken        string          `json:"sigToken,omitempty"`
 	Want            bstack.WantAd   `json:"want"`
 	Chosen          *bstack.OfferAd `json:"chosen,omitempty"`
+	MatchAudit      *MatchAudit     `json:"matchAudit,omitempty"`
 	Reason          string          `json:"reason"`
 	MaxExtraSats    uint64          `json:"maxExtraSats"`
 	ApprovalTimeout time.Duration   `json:"approvalTimeout,omitempty"`
 	TimeoutSec      int64           `json:"timeoutSec,omitempty"`
 }
 
-func buyerAwaitApprovalSignal(ctx workflow.Context, req buyerApprovalReq, st *DealState) (bool, error) {
-	var acts *workflowActivities
-	apprTimeout := req.ApprovalTimeout
-	if apprTimeout <= 0 {
-		apprTimeout = 15 * time.Minute
-	}
-	apprID := fmt.Sprintf("appr-%s-%s", req.DealID, req.Kind)
-	sigName := "approval:" + apprID
-	sigToken := fmt.Sprintf("wf:%s:%s", req.DealID, sigName)
-	sigCh := workflow.NewSignalChannel[ApprovalDecision](ctx, sigName)
-
-	persistReq := req
-	persistReq.ApprID = apprID
-	persistReq.SigToken = sigToken
-	persistReq.TimeoutSec = int64(apprTimeout.Seconds())
-	pNow, err := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.BuyerPersistApproval, persistReq).Get(ctx)
-	if err != nil {
-		return false, err
-	}
-
-	st.Status = "approval_pending"
-	st.ApprovalID = apprID
-	st.AwakeableID = sigToken
-	st.Error = req.Reason + " [approvalId=" + apprID + "]"
-	st.UpdatedAt = pNow
-
-	tCtx, cancelTimer := workflow.WithCancel(ctx)
-	timerFut := workflow.ScheduleTimer(tCtx, apprTimeout)
-	var dec ApprovalDecision
-	gotSignal := false
-	workflow.Select(ctx,
-		workflow.Receive(sigCh, func(_ workflow.Context, v ApprovalDecision, ok bool) {
-			cancelTimer()
-			if ok {
-				dec = v
-				gotSignal = true
-			}
-		}),
-		workflow.Await(timerFut, func(_ workflow.Context, _ workflow.Future[any]) {
-		}),
-	)
-	cancelTimer()
-
-	if !gotSignal {
-		expMsg := "approval timed out"
-		if req.Kind == "esc" {
-			expMsg = "semantic match escalation timed out"
-		}
-		expNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
-			DealID: req.DealID,
-			Role:   "buyer",
-			Status: "expired",
-			Error:  expMsg,
-		}).Get(ctx)
-		st.Status = "expired"
-		st.Error = expMsg
-		st.UpdatedAt = expNow
-		return false, nil
-	}
-	if !dec.Approved {
-		denyMsg := "denied by operator"
-		if req.Kind == "esc" {
-			denyMsg = "semantic match denied by operator"
-		}
-		if dec.Reason != "" {
-			denyMsg = dec.Reason
-		}
-		denyNow, _ := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, store.DealRecord{
-			DealID: req.DealID,
-			Role:   "buyer",
-			Status: "failed",
-			Error:  denyMsg,
-		}).Get(ctx)
-		st.Status = "failed"
-		st.Error = denyMsg
-		st.UpdatedAt = denyNow
-		return false, nil
-	}
-	if _, cErr := workflow.ExecuteActivity[bool](ctx, dealActivityOpts(), acts.BuyerConsumeResolvedApproval, req.DealID, apprID, req.Kind == "esc").Get(ctx); cErr != nil {
-		return false, cErr
-	}
-	return true, nil
-}
-
-// --- Buyer Workflow Activity Methods ---
+// --- Buyer Execution Helper Methods ---
 
 func (a *workflowActivities) PersistDealState(_ context.Context, rec store.DealRecord) (int64, error) {
 	now := time.Now().Unix()
@@ -279,6 +166,9 @@ func (a *workflowActivities) BuyerPersistApproval(_ context.Context, req buyerAp
 		rec.ChosenOfferJSON, _ = json.Marshal(*chosen)
 		rec.CounterpartyPub = chosen.Pub
 		rec.ChirpURL = chosen.ChirpURL
+	}
+	if req.MatchAudit != nil {
+		rec.MatchAuditJSON, _ = json.Marshal(*req.MatchAudit)
 	}
 	if err := a.eng.persistDealRecordChecked(rec); err != nil { //nolint:contextcheck // external non-ctx dependency
 		return 0, err

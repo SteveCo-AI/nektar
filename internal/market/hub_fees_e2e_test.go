@@ -76,21 +76,7 @@ func newSharedTestNode(t *testing.T, ctx context.Context, shared *chain.SharedMe
 		return mem, broker
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /chirp/v1/objects/{hash}", func(w http.ResponseWriter, r *http.Request) {
-		raw, err := hex.DecodeString(r.PathValue("hash"))
-		if err != nil || len(raw) != 32 {
-			http.Error(w, "bad hash", http.StatusBadRequest)
-			return
-		}
-		var h [32]byte
-		copy(h[:], raw)
-		b, err := mem.Objects().GetObject(h)
-		if err != nil {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		_, _ = w.Write(b)
-	})
+	mux.HandleFunc("/chirp/v1/", bstack.ServeChirpObjectsHandler(mem.Objects(), nil))
 	mux.HandleFunc("POST /v1/market/purchase", func(w http.ResponseWriter, r *http.Request) {
 		var req market.PurchaseRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {

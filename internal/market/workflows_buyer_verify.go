@@ -124,9 +124,7 @@ func (e *Engine) buyerVerifyAndCommit(rctx context.Context, in buyerVerifyInput)
 	}
 
 	gEval := e.evaluateDeliveredGrade(rctx, in.Want, in.Chosen, in.Sig, payload.deliveredText, now)
-	fj := e.FastJournal()
 	if err := e.commitDeliveredKnowledge(rctx, buyerCommitKnowledgeInput{
-		fj:          fj,
 		want:        in.Want,
 		chosen:      in.Chosen,
 		sig:         in.Sig,
@@ -138,19 +136,18 @@ func (e *Engine) buyerVerifyAndCommit(rctx context.Context, in buyerVerifyInput)
 		return buyerVerifyResult{}, err
 	}
 
-	if fj == nil && e.mem != nil && e.mem.DB() != nil && in.Chosen.Pub != "" {
+	if e.mem != nil && e.mem.DB() != nil && in.Chosen.Pub != "" {
 		if err := e.mem.DB().RecordReputation(in.Chosen.Pub, true, in.Chosen.PriceSats); err != nil { //nolint:contextcheck // external non-ctx dependency
 			log.Printf("market: record buyer reputation %s: %v", in.Chosen.Pub, err)
 		}
 	}
 
-	dealReceipt, dealReceiptJSON, rcptFail := e.buildAndVerifyBuyerReceipt(rctx, fj, in, gEval.claimedNMU, now)
+	dealReceipt, dealReceiptJSON, rcptFail := e.buildAndVerifyBuyerReceipt(rctx, in, gEval.claimedNMU, now)
 	if rcptFail != "" {
 		return buyerVerifyResult{NowUnix: now, FailedReason: rcptFail}, nil
 	}
 
 	if err := e.persistSettledBuyerDeal(rctx, buyerSettlePersistInput{
-		fj:              fj,
 		in:              in,
 		targetShard:     targetShard,
 		payload:         payload,
@@ -300,7 +297,6 @@ func (e *Engine) checkDeliveredTriplesConsistency(rctx context.Context, claimedO
 }
 
 type buyerCommitKnowledgeInput struct {
-	fj          *FastMarketJournal
 	want        bstack.WantAd
 	chosen      bstack.OfferAd
 	sig         ClaimSignal
@@ -323,7 +319,7 @@ func (e *Engine) commitDeliveredKnowledge(rctx context.Context, in buyerCommitKn
 		FeedURL:        in.gEval.claimedNMU.FeedURL,
 		AdvisoryNote:   nmu.AdvisoryNMUNote,
 	}
-	autoAnchor := in.fj == nil && e.mem.Chain().Network() == "memory" && os.Getenv("NEKTAR_FAST_DEALS") != "1" && e.mem.Chain().BalanceSats() >= 250 //nolint:contextcheck // external non-ctx dependency
+	autoAnchor := e.mem.Chain().Network() == "memory" && os.Getenv("NEKTAR_FAST_DEALS") != "1" && e.mem.Chain().BalanceSats() >= 250 //nolint:contextcheck // external non-ctx dependency
 	if in.payload.isCapsuleDelivery {
 		return e.commitDeliveredCapsule(rctx, in, storedNMU, autoAnchor)
 	}
@@ -373,7 +369,7 @@ func (e *Engine) commitDeliveredCapsule(rctx context.Context, in buyerCommitKnow
 	if impErr != nil {
 		return fmt.Errorf("market: import delivered .nkt capsule into %s: %w", in.targetShard, impErr)
 	}
-	if in.fj == nil && e.mem.DB() != nil && storedNMU != nil {
+	if e.mem.DB() != nil && storedNMU != nil {
 		for _, sq := range impRes.ImportedSeqs {
 			if err := e.mem.DB().SaveFragmentNMUMeta(store.FragmentNMUMeta{ //nolint:contextcheck // external non-ctx dependency
 				Shard:          in.targetShard,
@@ -416,7 +412,6 @@ func (e *Engine) resolveTargetCommitOntology(rctx context.Context, quarantine bo
 
 func (e *Engine) buildAndVerifyBuyerReceipt(
 	rctx context.Context,
-	fj *FastMarketJournal,
 	in buyerVerifyInput,
 	claimedNMU nmu.Spec,
 	now int64,
@@ -445,16 +440,14 @@ func (e *Engine) buildAndVerifyBuyerReceipt(
 		}
 		return nil, nil, ""
 	}
-	if hasSellerReceipt && fj == nil {
+	if hasSellerReceipt {
 		if bvr := VerifyDealReceipt(dr, true); !bvr.OK || !bvr.Bilateral {
 			return nil, nil, "bilateral deal receipt verification failed: " + bvr.Error
 		}
 	}
 	dealReceiptJSON, _ := json.Marshal(dr)
-	if fj == nil {
-		if _, _, err := CommitDealAudit(rctx, e.mem, dr, false); err != nil {
-			log.Printf("market: commit buyer deal audit %s: %v", in.DealID, err)
-		}
+	if _, _, err := CommitDealAudit(rctx, e.mem, dr, false); err != nil {
+		log.Printf("market: commit buyer deal audit %s: %v", in.DealID, err)
 	}
 	return &dr, dealReceiptJSON, ""
 }
@@ -507,7 +500,6 @@ func (e *Engine) newBuyerOnlyDealReceipt(in buyerVerifyInput, buyerSignPub, expe
 }
 
 type buyerSettlePersistInput struct {
-	fj              *FastMarketJournal
 	in              buyerVerifyInput
 	targetShard     string
 	payload         verifiedBuyerPayload
@@ -531,22 +523,6 @@ func (e *Engine) persistSettledBuyerDeal(rctx context.Context, p buyerSettlePers
 		PriceSats:       p.in.Chosen.PriceSats,
 		Error:           "",
 		UpdatedAt:       p.now,
-	}
-	if p.fj != nil {
-		if err := p.fj.CommitBuyerSettledWAL(asyncBuyerCommitJob{
-			dealID:      p.in.DealID,
-			targetShard: p.targetShard,
-			verifiedCap: p.payload.verifiedCap,
-			capReport:   p.payload.verifiedCapRes,
-			plaintext:   p.payload.plaintext,
-			dealRec:     settledRec,
-			sellerPub:   p.in.Chosen.Pub,
-			priceSats:   p.in.Chosen.PriceSats,
-		}); err != nil {
-			return err
-		}
-		e.publishDealEvent(p.in.DealID, "settled")
-		return nil
 	}
 	if e.mem == nil || e.mem.DB() == nil {
 		return nil

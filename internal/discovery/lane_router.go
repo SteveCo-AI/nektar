@@ -20,6 +20,7 @@ type hubTopicCacheEntry struct {
 	udpAddr       string
 	publishAddr   string
 	transportMode string
+	bstoreURL     string
 	fetchedAt     time.Time
 }
 
@@ -192,7 +193,7 @@ func (r *hubLaneRouter) fetchHostMetadata(ctx context.Context, client *http.Clie
 			out.etag = etag
 		}
 	}
-	if mfTopics, udpAddr, pubAddr, tMode, ok := fetchManifestCapabilities(ctx, client, hostURL); ok {
+	if mfTopics, udpAddr, pubAddr, tMode, bsURL, ok := fetchManifestCapabilities(ctx, client, hostURL); ok {
 		gotAny = true
 		if len(out.topics) == 0 && len(mfTopics) > 0 {
 			out.topics = mfTopics
@@ -205,6 +206,9 @@ func (r *hubLaneRouter) fetchHostMetadata(ctx context.Context, client *http.Clie
 		}
 		if tMode != "" {
 			out.transportMode = tMode
+		}
+		if bsURL != "" {
+			out.bstoreURL = bsURL
 		}
 	}
 	return out, gotAny
@@ -247,24 +251,24 @@ func fetchTopicManagersETag(ctx context.Context, client *http.Client, hostURL, p
 	return topics, resp.Header.Get("ETag"), len(topics) > 0
 }
 
-func fetchManifestCapabilities(ctx context.Context, client *http.Client, hostURL string) (topics map[string]bool, udpAddr, publishAddr, transportMode string, ok bool) {
+func fetchManifestCapabilities(ctx context.Context, client *http.Client, hostURL string) (topics map[string]bool, udpAddr, publishAddr, transportMode, bstoreURL string, ok bool) {
 	fCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
 	defer cancel()
 	req, err := http.NewRequestWithContext(fCtx, http.MethodGet, strings.TrimRight(hostURL, "/")+"/manifest.json", nil)
 	if err != nil {
-		return nil, "", "", "", false
+		return nil, "", "", "", "", false
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", "", "", false
+		return nil, "", "", "", "", false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", "", "", false
+		return nil, "", "", "", "", false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
-		return nil, "", "", "", false
+		return nil, "", "", "", "", false
 	}
 	if mf, pErr := resolve.ParseManifest(body); pErr == nil && mf != nil && len(mf.Overlays) > 0 {
 		topics = make(map[string]bool, len(mf.Overlays))
@@ -281,6 +285,10 @@ func fetchManifestCapabilities(ctx context.Context, client *http.Client, hostURL
 				UDPAddr     string `json:"udpAddr"`
 				PublishAddr string `json:"publishAddr"`
 			} `json:"brc223"`
+			Bstore *struct {
+				DefaultBucket string `json:"defaultBucket"`
+				URL           string `json:"url"`
+			} `json:"bstore"`
 			Nektar *struct {
 				TransportMode string `json:"transportMode"`
 			} `json:"nektar"`
@@ -294,11 +302,58 @@ func fetchManifestCapabilities(ctx context.Context, client *http.Client, hostURL
 				ok = true
 			}
 		}
+		if ext.Metanet.Bstore != nil {
+			bstoreURL = strings.TrimSpace(ext.Metanet.Bstore.URL)
+			if bstoreURL == "" && strings.TrimSpace(ext.Metanet.Bstore.DefaultBucket) != "" {
+				bstoreURL = strings.TrimRight(hostURL, "/")
+			}
+			if bstoreURL != "" {
+				ok = true
+			}
+		}
 		if ext.Metanet.Nektar != nil {
 			transportMode = strings.TrimSpace(ext.Metanet.Nektar.TransportMode)
 		}
 	}
-	return topics, udpAddr, publishAddr, transportMode, ok
+	return topics, udpAddr, publishAddr, transportMode, bstoreURL, ok
+}
+
+// DiscoverBstoreProviders inspects active Hubs' BRC-180 /manifest.json (cached) and returns all advertised metanet.bstore URLs.
+func (s *Service) DiscoverBstoreProviders(ctx context.Context, hosts []string) []string {
+	if s == nil || s.laneRouter == nil {
+		return nil
+	}
+	if len(hosts) == 0 {
+		hosts = s.ActiveHosts()
+	}
+	now := time.Now()
+	const ttl = 5 * time.Minute
+	seen := make(map[string]bool)
+	var out []string
+	for _, rawHost := range hosts {
+		hu := normalizeHostURL(rawHost)
+		if hu == "" {
+			continue
+		}
+		ent, ok := s.laneRouter.ensureEntry(ctx, s.httpClient, hu, now, ttl)
+		if !ok {
+			continue
+		}
+		cand := normalizeHostURL(ent.bstoreURL)
+		if cand == "" {
+			for t := range ent.topics {
+				if strings.HasPrefix(t, "tm_bstore_") {
+					cand = hu
+					break
+				}
+			}
+		}
+		if cand != "" && !seen[cand] {
+			seen[cand] = true
+			out = append(out, cand)
+		}
+	}
+	return out
 }
 
 // DiscoverFabricAddrs returns BRC-223 UDP and publish addresses advertised in active Hubs' BRC-180 /manifest.json.

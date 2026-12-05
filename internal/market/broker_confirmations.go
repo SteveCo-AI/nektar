@@ -357,21 +357,12 @@ func (b *Broker) buildSignedSellerConfirmReceipt(ctx context.Context, entry *pen
 	return &dr, raw
 }
 
-func (b *Broker) notifyWorkflowPaymentConfirmed(offerID, txid, mpHex string, amountSats uint64, blockHeight uint32) {
+func (b *Broker) notifyWorkflowPaymentConfirmed(offerID, txid, mpHex string, _ uint64, blockHeight uint32) {
 	rc := b.WorkflowClient()
 	if rc == nil {
 		return
 	}
 	b.spawnTracked(10*time.Second, func(sCtx context.Context) {
-		if _, err := rc.ConfirmSellerPaymentAsync(sCtx, offerID, PaymentSignal{
-			TxID:          txid,
-			AmountSats:    amountSats,
-			Confirmed:     true,
-			BlockHeight:   blockHeight,
-			MerklePathHex: mpHex,
-		}); err != nil {
-			log.Printf("market: ConfirmSellerPaymentAsync %s: %v", offerID, err)
-		}
 		if _, err := rc.EmitTxEvent(sCtx, txid, TxEventInput{
 			Kind:          "mined",
 			BlockHeight:   blockHeight,

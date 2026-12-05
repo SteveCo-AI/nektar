@@ -9,7 +9,6 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
-	"github.com/lightwebinc/bcommon/authz"
 	"github.com/lightwebinc/borg/borgrec"
 	"github.com/lightwebinc/borg/enforce"
 	"github.com/lightwebinc/borg/reader"
@@ -101,15 +100,6 @@ func (r *GroupRegistry) BindBorgHall(groupID string, b BorgHallBinding) (*enforc
 	}
 	r.AttachBorgEnforcer(groupID, enf)
 	return enf, nil
-}
-
-// VerifyAuthzReceipt cryptographically verifies a Lightweb `bcommon/authz.Signed` decision receipt
-// offline against its declared signer identity key (`By`).
-func VerifyAuthzReceipt(signed *authz.Signed) (*authz.Receipt, error) {
-	if signed == nil {
-		return nil, errors.New("authz: nil signed receipt")
-	}
-	return signed.Verify()
 }
 
 // EnsureEnforcerReady checks that an attached enforcer for groupID can evaluate subject/permission.

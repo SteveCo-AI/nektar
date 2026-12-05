@@ -24,7 +24,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/fabric"
 	"github.com/kryptokrates/nektar/internal/memory"
-	"github.com/kryptokrates/nektar/internal/store"
 )
 
 const (
@@ -236,26 +235,29 @@ func (b *Broker) signalSSEConnected() {
 	}
 }
 
-// WaitConnected blocks until at least minHosts SSE hub streams have completed HTTP 200 handshake
-// (or timeout/ctx expires), waking immediately via sseConnCh without sleep-polling.
+// WaitConnected blocks until at least minHosts hub connections AND their active push subscriptions
+// (BRC-223 fabric or /v1/events/topics SSE) have completed initial handshake, waking immediately via sseConnCh.
 func (b *Broker) WaitConnected(ctx context.Context, minHosts int64, timeout time.Duration) bool {
 	if minHosts <= 0 {
 		return true
 	}
-	if b.sseConnected.Load() >= minHosts {
+	isReady := func() bool {
+		return b.sseConnected.Load() >= minHosts && b.isHostPushReady(minHosts)
+	}
+	if isReady() {
 		return true
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	for {
-		if b.sseConnected.Load() >= minHosts {
+		if isReady() {
 			return true
 		}
 		select {
 		case <-ctx.Done():
 			return false
 		case <-timer.C:
-			return b.sseConnected.Load() >= minHosts
+			return isReady()
 		case <-b.sseConnCh:
 		}
 	}
@@ -365,13 +367,7 @@ func (b *Broker) activeListingDomains() []string {
 	if b.mem == nil || b.mem.DB() == nil {
 		return nil
 	}
-	var listings []store.SellListing
-	var err error
-	if fj := b.engine.FastJournal(); fj != nil {
-		listings, err = fj.CachedListings(b.mem.DB())
-	} else {
-		listings, err = b.mem.DB().ListSellListings()
-	}
+	listings, err := b.mem.DB().ListSellListings()
 	if err != nil {
 		return nil
 	}
@@ -527,6 +523,7 @@ func (b *Broker) startFabricSubscriber(runCtx context.Context, elected []string)
 	b.mu.Lock()
 	b.fabricSub = sub
 	b.mu.Unlock()
+	b.signalSSEConnected()
 	b.WakeLookup()
 }
 

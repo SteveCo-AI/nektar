@@ -7,10 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"strings"
 	"time"
-
-	"github.com/cschleiden/go-workflows/workflow"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/contracts"
@@ -28,53 +25,29 @@ type sellerPrepResult struct {
 	FailedErr   string                   `json:"failedErr,omitempty"`
 }
 
-func awaitPaymentSignal(ctx workflow.Context, ch workflow.Channel[PaymentSignal], timeout time.Duration) (PaymentSignal, bool) {
-	tCtx, cancelTimer := workflow.WithCancel(ctx)
-	timer := workflow.ScheduleTimer(tCtx, timeout)
-	var sig PaymentSignal
-	got := false
-	workflow.Select(ctx,
-		workflow.Receive(ch, func(_ workflow.Context, v PaymentSignal, ok bool) {
-			cancelTimer()
-			if ok {
-				sig = v
-				got = true
-			}
-		}),
-		workflow.Await(timer, func(_ workflow.Context, _ workflow.Future[any]) {
-		}),
-	)
-	cancelTimer()
-	return sig, got
+func awaitSellerSignal(ctx context.Context, ch <-chan PaymentSignal, timeout time.Duration) (PaymentSignal, bool) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return PaymentSignal{}, false
+	case sig, ok := <-ch:
+		return sig, ok
+	case <-timer.C:
+		return PaymentSignal{}, false
+	}
 }
 
-func persistSellerDealState(ctx workflow.Context, acts *workflowActivities, rec store.DealRecord, warnMsg string) int64 {
-	now, pErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.PersistDealState, rec).Get(ctx)
-	if pErr != nil {
-		workflow.Logger(ctx).Warn(warnMsg, "dealId", rec.DealID, "err", pErr)
-	}
-	return now
-}
-
-// SellerDealWorkflow orchestrates a seller knowledge disclosure saga on pure-Go go-workflows:
-//  1. Seal BRC-369 keyed offer + persist pending_sales & deals atomically (RCA-2)
-//  2. Bounded wait on SignalChannel("payment")
-//  3. If unconfirmed & over ZeroConfMax, wait on SignalChannel("payment_confirmed")
-//  4. Settle seller deal, economics, dynamic pricing, and bilateral attestation in SQLite
-func SellerDealWorkflow(ctx workflow.Context, in SellerDealInput) (DealState, error) {
-	var acts *workflowActivities
-	instID := workflow.WorkflowInstance(ctx).InstanceID
-	offerID := strings.TrimPrefix(instID, sellerWorkflowPrefix)
-	dealID := sellerDealID(offerID)
-
-	payCh := workflow.NewSignalChannel[PaymentSignal](ctx, "payment")
-	confCh := workflow.NewSignalChannel[PaymentSignal](ctx, "payment_confirmed")
-
-	prep, err := workflow.ExecuteActivity[sellerPrepResult](ctx, dealActivityOpts(), acts.SellerPrepareSale, offerID, dealID, in).Get(ctx)
-	if err != nil {
-		return DealState{DealID: offerID, Role: "seller", Status: "failed", Error: err.Error()}, err
-	}
-
+func (e *Engine) runSellerDeal(
+	ctx context.Context,
+	offerID string,
+	dealID string,
+	in SellerDealInput,
+	prep sellerPrepResult,
+	payCh <-chan PaymentSignal,
+	confCh <-chan PaymentSignal,
+) (DealState, error) {
+	acts := &workflowActivities{eng: e}
 	st := DealState{
 		DealID:    offerID,
 		Role:      "seller",
@@ -90,26 +63,36 @@ func SellerDealWorkflow(ctx workflow.Context, in SellerDealInput) (DealState, er
 	if ttl <= 0 {
 		ttl = 30 * time.Minute
 	}
-	paySig, gotPay := awaitPaymentSignal(ctx, payCh, ttl)
+	paySig, gotPay := awaitSellerSignal(ctx, payCh, ttl)
 	if !gotPay {
-		st.UpdatedAt = persistSellerDealState(ctx, acts, store.DealRecord{
+		if e.mem != nil && e.mem.DB() != nil {
+			if existing, err := e.mem.DB().GetDeal(dealID); err == nil && existing.Status == "settled" {
+				return dealStateFromRecord(existing), nil
+			}
+		}
+		if ctx.Err() != nil {
+			return st, ctx.Err()
+		}
+		expNow, _ := acts.PersistDealState(ctx, store.DealRecord{
 			DealID: dealID,
 			Role:   "seller",
 			Status: "expired",
 			Error:  "offer expired waiting for buyer payment",
-		}, "market: persist expired seller deal failed")
+		})
+		st.UpdatedAt = expNow
 		st.Status = "expired"
 		st.Error = "offer expired waiting for buyer payment"
 		return st, nil
 	}
 
 	if !paySig.Confirmed && (prep.ZeroConfMax == 0 || paySig.AmountSats > prep.ZeroConfMax) {
-		st.UpdatedAt = persistSellerDealState(ctx, acts, store.DealRecord{
+		pendNow, _ := acts.PersistDealState(ctx, store.DealRecord{
 			DealID:      dealID,
 			Role:        "seller",
 			Status:      "payment_pending",
 			PaymentTxID: paySig.TxID,
-		}, "market: persist payment_pending seller deal failed")
+		})
+		st.UpdatedAt = pendNow
 		st.Status = "payment_pending"
 		st.PaymentTxID = paySig.TxID
 
@@ -117,15 +100,24 @@ func SellerDealWorkflow(ctx workflow.Context, in SellerDealInput) (DealState, er
 		if confTimeout <= 0 {
 			confTimeout = 2 * time.Hour
 		}
-		confSig, gotConf := awaitPaymentSignal(ctx, confCh, confTimeout)
+		confSig, gotConf := awaitSellerSignal(ctx, confCh, confTimeout)
 		if !gotConf {
-			st.UpdatedAt = persistSellerDealState(ctx, acts, store.DealRecord{
+			if e.mem != nil && e.mem.DB() != nil {
+				if existing, err := e.mem.DB().GetDeal(dealID); err == nil && existing.Status == "settled" {
+					return dealStateFromRecord(existing), nil
+				}
+			}
+			if ctx.Err() != nil {
+				return st, ctx.Err()
+			}
+			expNow, _ := acts.PersistDealState(ctx, store.DealRecord{
 				DealID:      dealID,
 				Role:        "seller",
 				Status:      "expired",
 				PaymentTxID: paySig.TxID,
 				Error:       "timed out waiting for payment confirmation",
-			}, "market: persist confirmation-timeout seller deal failed")
+			})
+			st.UpdatedAt = expNow
 			st.Status = "expired"
 			st.Error = "timed out waiting for payment confirmation"
 			return st, nil
@@ -133,7 +125,7 @@ func SellerDealWorkflow(ctx workflow.Context, in SellerDealInput) (DealState, er
 		paySig = confSig
 	}
 
-	settleNow, sErr := workflow.ExecuteActivity[int64](ctx, dealActivityOpts(), acts.SellerSettle, offerID, dealID, in, paySig).Get(ctx)
+	settleNow, sErr := acts.SellerSettle(ctx, offerID, dealID, in, paySig)
 	if sErr != nil {
 		return st, sErr
 	}
@@ -244,7 +236,7 @@ func (e *Engine) prepareSellerOfferMaterial(ctx context.Context, dealID string, 
 		}); err != nil {
 			log.Printf("market: persist failed seller prep deal %s: %v", dealID, err)
 		}
-		return sellerOfferMaterial{}, workflow.NewPermanentError(pErr)
+		return sellerOfferMaterial{}, pErr
 	}
 	var pb *contracts.ProofBundle
 	if pBundle, _, _ := e.mem.Prove(ctx, in.Shard, in.Seq); pBundle != nil {
@@ -400,33 +392,19 @@ func (e *Engine) PrepareDirectSaleWithFragment(ctx context.Context, target memor
 		return nil, [32]byte{}, "", fmt.Errorf("market: cedar policy denied disclose of %s#%d", shard, seq)
 	}
 	if listing == nil {
-		// Direct atomic trade without an armed listing defaults to AllowRaw=true ONLY when Cedar + PII Scrub + Tainted checks pass!
 		listing = &store.SellListing{Shard: shard, AllowRaw: true, Active: true}
 	}
 	if eval := e.mem.EvaluateSellableFragment(ctx, target, listing, false, "", time.Now().Unix()); !eval.Allowed {
 		return nil, [32]byte{}, "", fmt.Errorf("market: fragment %s#%d blocked from sale (%s)", shard, seq, eval.Reason)
 	}
-	fj := e.FastJournal()
-	capKey := fmt.Sprintf("cap:%s:%d:%s:%s", shard, seq, target.Leaf, target.AnchorTxID)
-	var capBytes []byte
-	if fj != nil {
-		if cached, _, _, ok := fj.GetCachedCapsule(capKey); ok && len(cached) > 0 {
-			capBytes = cached
-		}
+	var capBuf bytes.Buffer
+	if _, err := e.mem.ExportFragmentCapsuleStream(ctx, &capBuf, shard, seq, &memory.CapsuleExportOpts{
+		SelfContained: true,
+		SignExport:    true,
+	}); err != nil {
+		return nil, [32]byte{}, "", fmt.Errorf("market: export fragment .nkt capsule %s#%d: %w", shard, seq, err)
 	}
-	if len(capBytes) == 0 {
-		var capBuf bytes.Buffer
-		if _, err := e.mem.ExportFragmentCapsuleStream(ctx, &capBuf, shard, seq, &memory.CapsuleExportOpts{
-			SelfContained: true,
-			SignExport:    true,
-		}); err != nil {
-			return nil, [32]byte{}, "", fmt.Errorf("market: export fragment .nkt capsule %s#%d: %w", shard, seq, err)
-		}
-		capBytes = capBuf.Bytes()
-		if fj != nil && (target.AnchorState == "mined" || (e.mem != nil && e.mem.Chain() != nil && e.mem.Chain().Network() == "memory")) {
-			fj.PutCachedCapsule(capKey, capBytes, "nkt", nil)
-		}
-	}
+	capBytes := capBuf.Bytes()
 	expiresAt := uint64(time.Now().Add(time.Hour).Unix())
 	offer, err := contracts.CreateKeyedSaleOfferWithSigner(
 		e.signer.PubHex(),
@@ -446,11 +424,6 @@ func (e *Engine) PrepareDirectSaleWithFragment(ctx context.Context, target memor
 	offer.PayloadFormat = "nkt"
 	br := e.getBroker()
 	isNATSeller := br != nil && br.PublicURL() == ""
-	// Skip CHIRP disk file creation + SQLite allowlist write ONLY when ciphertext fits inline inside OfferAd
-	// AND Seller does not need Hub CHIRP staging.
-	if fj != nil && !isNATSeller && len(offer.CiphertextHex) > 0 && len(offer.CiphertextHex) <= bstack.InlineOfferMaxHexLen {
-		return offer, offer.ContentKey(), "", nil
-	}
 	ctBytes, _ := hex.DecodeString(offer.CiphertextHex)
 	chirpURL, _, hashes, err := bstack.StoreChirpWithHashes(e.mem.Objects(), ctBytes)
 	if err != nil {

@@ -16,7 +16,6 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 COPY module/ ./module/
-COPY integrations/hermes ./integrations/hermes
 COPY integrations/openclaw ./integrations/openclaw
 COPY skills/nektar-memory ./skills/nektar-memory
 

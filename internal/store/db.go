@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 // FragmentRecord is one persisted append-only row in a memory repo / shard.
@@ -173,9 +175,9 @@ func Open(path string) (*DB, error) {
 		return nil, err
 	}
 	if path != ":memory:" {
-		_ = os.Chmod(path, 0o600)
-		_ = os.Chmod(path+"-wal", 0o600)
-		_ = os.Chmod(path+"-shm", 0o600)
+		_ = core.HardenSecretFileACL(path)
+		_ = core.HardenSecretFileACL(path + "-wal")
+		_ = core.HardenSecretFileACL(path + "-shm")
 		roDSN := fmt.Sprintf(
 			"file:%s?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)&_pragma=mmap_size(268435456)",
 			filepath.ToSlash(path),
@@ -311,62 +313,57 @@ CREATE TABLE IF NOT EXISTS kv (
 const latestStoreUserVersion = 12
 
 func (d *DB) migrate() error {
-	var userVer int
-	if err := d.sql.QueryRowContext(context.Background(), `PRAGMA user_version`).Scan(&userVer); err == nil && userVer >= latestStoreUserVersion {
+	ctx := context.Background()
+	userVer, _, err := core.GuardAndSnapshotSQLite(ctx, d.sql, d.path, "nektar.sqlite", latestStoreUserVersion)
+	if err != nil {
+		return err
+	}
+	if userVer == latestStoreUserVersion {
 		return nil
 	}
-	_, err := d.sql.ExecContext(context.Background(), coreDBSchema)
-	if err != nil {
-		return err
-	}
-	if err := d.ensureCoreColumns(); err != nil {
-		return err
-	}
-	if _, err := d.sql.ExecContext(context.Background(), `CREATE INDEX IF NOT EXISTS idx_fragments_blob_hash ON fragments(blob_hash)`); err != nil {
-		return fmt.Errorf("store: ensure idx_fragments_blob_hash: %w", err)
-	}
-	// Clean up any orphaned FTS5 rows belonging to forgotten fragments (crash recovery for shredded records).
-	if _, err := d.sql.ExecContext(context.Background(), `
-		DELETE FROM fragments_fts
-		WHERE EXISTS (
-			SELECT 1 FROM fragments f
-			WHERE f.shard = fragments_fts.shard AND f.seq = fragments_fts.seq AND f.forgotten = 1
-		)`); err != nil {
-		return fmt.Errorf("store: clean forgotten fts: %w", err)
-	}
-	if err := d.migrateEpistemic(); err != nil {
-		return err
-	}
-	if err := d.migrateGraph(); err != nil {
-		return err
-	}
-	if err := d.migrateMemRepo(); err != nil {
-		return err
-	}
-	if err := d.migrateZK(); err != nil {
-		return err
-	}
-	_, _ = d.sql.ExecContext(context.Background(), `DROP TABLE IF EXISTS fragment_vectors`)
-	if err := d.migrateASTPins(); err != nil {
-		return err
-	}
-	if err := d.migrateMarket(); err != nil {
-		return err
-	}
-	if _, err := d.sql.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA user_version = %d`, latestStoreUserVersion)); err != nil {
-		return fmt.Errorf("store: set user_version=%d: %w", latestStoreUserVersion, err)
-	}
-	return nil
+	return core.RunAtomicMigrationTx(ctx, d.sql, "nektar.sqlite", latestStoreUserVersion, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, coreDBSchema); err != nil {
+			return err
+		}
+		if err := ensureCoreColumnsTx(tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_fragments_blob_hash ON fragments(blob_hash)`); err != nil {
+			return fmt.Errorf("store: ensure idx_fragments_blob_hash: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM fragments_fts
+			WHERE EXISTS (
+				SELECT 1 FROM fragments f
+				WHERE f.shard = fragments_fts.shard AND f.seq = fragments_fts.seq AND f.forgotten = 1
+			)`); err != nil {
+			return fmt.Errorf("store: clean forgotten fts: %w", err)
+		}
+		if err := migrateEpistemicTx(tx); err != nil {
+			return err
+		}
+		if err := migrateGraphTx(tx); err != nil {
+			return err
+		}
+		if err := migrateMemRepoTx(tx); err != nil {
+			return err
+		}
+		if err := migrateZKTx(tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS fragment_vectors`); err != nil {
+			return fmt.Errorf("store: drop legacy fragment_vectors: %w", err)
+		}
+		if err := migrateASTPinsTx(tx); err != nil {
+			return err
+		}
+		return migrateMarketTx(tx, userVer)
+	})
 }
 
-// ensureCoreColumns idempotently backfills every evolved column on the core tables
-// (fragments, anchors, pending_anchors, receipts) when upgrading an existing SQLite DB.
-func (d *DB) ensureCoreColumns() error {
-	tx, err := d.sql.BeginTx(context.Background(), nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+// ensureCoreColumnsTx idempotently backfills every evolved column on the core tables
+// (fragments, anchors, pending_anchors, receipts) inside the outer atomic migration transaction.
+func ensureCoreColumnsTx(tx *sql.Tx) error {
 	cols := []struct{ table, col, def string }{
 		{"fragments", "prev_leaf", "TEXT NOT NULL DEFAULT ''"},
 		{"fragments", "chain_hash", "TEXT NOT NULL DEFAULT ''"},
@@ -398,7 +395,7 @@ func (d *DB) ensureCoreColumns() error {
 			return fmt.Errorf("store: ensure %s.%s: %w", c.table, c.col, err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // ensureColumnTx inspects PRAGMA table_info(table) inside tx and adds column only if absent,

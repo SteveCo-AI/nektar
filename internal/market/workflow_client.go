@@ -2,38 +2,182 @@ package market
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/cschleiden/go-workflows/client"
-	"github.com/cschleiden/go-workflows/core"
-
 	"github.com/kryptokrates/nektar/internal/bstack"
-	"github.com/kryptokrates/nektar/internal/deals"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-// WorkflowInvocation summarizes a live workflow execution persisted in workflows.sqlite.
-type WorkflowInvocation = deals.InvocationInfo
-
-// WorkflowClient drives Nektar's embedded pure-Go go-workflows durable execution runtime.
-type WorkflowClient struct {
-	eng *Engine
-	rt  *deals.Runtime
+// WorkflowInvocation summarizes an active or recent deal / standing-order / guardian execution in nektar.sqlite.
+type WorkflowInvocation struct {
+	ID             string `json:"id"`
+	ExecutionID    string `json:"executionId,omitempty"`
+	Target         string `json:"target"`
+	Status         string `json:"status"`
+	RetryCount     int64  `json:"retryCount"`
+	NextRetryAt    int64  `json:"nextRetryAt,omitempty"`
+	ModifiedAt     int64  `json:"modifiedAt,omitempty"`
+	LastFailureErr string `json:"lastFailureError,omitempty"`
 }
 
-// NewWorkflowClient constructs a WorkflowClient bound to Engine and an embedded deals.Runtime.
-func NewWorkflowClient(eng *Engine, rt *deals.Runtime) *WorkflowClient {
+type asyncBuyerRun struct {
+	execID  string
+	cancel  context.CancelFunc
+	done    chan struct{}
+	claimCh chan ClaimSignal
+	mu      sync.Mutex
+	st      *DealState
+	err     error
+}
+
+type asyncSellerRun struct {
+	execID string
+	cancel context.CancelFunc
+	done   chan struct{}
+	payCh  chan PaymentSignal
+	confCh chan PaymentSignal
+	mu     sync.Mutex
+	st     DealState
+	err    error
+}
+
+type asyncStandingRun struct {
+	execID   string
+	cancel   context.CancelFunc
+	done     chan struct{}
+	eventsCh chan standingOrderEvent
+}
+
+type asyncGuardianRun struct {
+	execID    string
+	cancel    context.CancelFunc
+	done      chan struct{}
+	claimedCh chan bool
+}
+
+// WorkflowClient coordinates Nektar deals, standing orders, approvals, and escrow guardians
+// directly over nektar.sqlite + in-process channels with zero external workflow database or sidecars.
+type WorkflowClient struct {
+	eng     *Engine
+	running atomic.Bool
+
+	mu          sync.Mutex
+	runCtx      context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	buyerRuns   map[string]*asyncBuyerRun
+	sellerRuns  map[string]*asyncSellerRun
+	standing    map[string]*asyncStandingRun
+	guardians   map[string]*asyncGuardianRun
+	approvalChs map[string]chan ApprovalDecision
+}
+
+// NewWorkflowClient constructs a WorkflowClient bound to Engine. If eng == nil, IsRunning() stays false.
+func NewWorkflowClient(eng *Engine, _ ...any) *WorkflowClient {
 	return &WorkflowClient{
-		eng: eng,
-		rt:  rt,
+		eng:         eng,
+		buyerRuns:   make(map[string]*asyncBuyerRun),
+		sellerRuns:  make(map[string]*asyncSellerRun),
+		standing:    make(map[string]*asyncStandingRun),
+		guardians:   make(map[string]*asyncGuardianRun),
+		approvalChs: make(map[string]chan ApprovalDecision),
 	}
 }
 
-// AttachTestWorkflows starts an embedded in-memory go-workflows SQLite runtime on broker's Engine
-// and returns a cleanup function that drains workers and closes the in-memory SQLite DB.
+func (c *WorkflowClient) start(ctx context.Context) {
+	if c == nil || c.eng == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.running.Load() {
+		c.mu.Unlock()
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	c.runCtx, c.cancel = context.WithCancel(ctx)
+	c.running.Store(true)
+	c.mu.Unlock()
+}
+
+func (c *WorkflowClient) close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.running.Store(false)
+	cancel := c.cancel
+	c.cancel = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	c.wg.Wait()
+}
+
+func (c *WorkflowClient) resumePersistedState() {
+	if c == nil || !c.IsRunning() || c.eng == nil || c.eng.mem == nil || c.eng.mem.DB() == nil {
+		return
+	}
+	db := c.eng.mem.DB()
+	now := time.Now().Unix()
+
+	for _, idx := range LoadStandingOrderIndex(db) {
+		if idx.Status != "watching" && idx.Status != "paused" {
+			continue
+		}
+		st, err := c.eng.GetStandingOrderState(idx.OrderID)
+		if err != nil || st == nil {
+			continue
+		}
+		if st.ExpiresAtUnix > 0 && st.ExpiresAtUnix <= now {
+			st.Status = "expired"
+			st.UpdatedAt = now
+			_, _ = (&workflowActivities{eng: c.eng}).StandingOrderSaveState(c.runCtx, *st, true)
+			continue
+		}
+		stCopy := *st
+		_, _ = c.StartStandingOrderAsync(c.runCtx, stCopy.OrderID, StandingOrderInput{
+			OrderID:     stCopy.OrderID,
+			Domains:     stCopy.Domains,
+			Query:       stCopy.Query,
+			OntologyID:  stCopy.OntologyID,
+			AllowBridge: stCopy.AllowBridge,
+			MaxSats:     stCopy.MaxSats,
+			TargetShard: stCopy.TargetShard,
+			MaxFills:    stCopy.MaxFills,
+			ResumeState: &stCopy,
+		})
+	}
+
+	if rows, err := db.ListKVPrefixRaw(escrowGuardianStatePrefix, 0); err == nil {
+		for _, raw := range rows {
+			var gst EscrowGuardianState
+			if json.Unmarshal(raw, &gst) != nil || gst.EscrowTxID == "" {
+				continue
+			}
+			if gst.Status == "watching" || gst.Status == "refund_broadcast" {
+				gstCopy := gst
+				_, _ = c.StartEscrowGuardianAsync(c.runCtx, gstCopy.EscrowTxID, EscrowGuardianInput{
+					DealID:      gstCopy.DealID,
+					EscrowTxID:  gstCopy.EscrowTxID,
+					RefundAfter: gstCopy.RefundAfter,
+					ResumeState: &gstCopy,
+				})
+			}
+		}
+	}
+}
+
+// AttachTestWorkflows starts the single-SQLite coordinator on broker's Engine and returns a cleanup func.
 func AttachTestWorkflows(broker *Broker) func() {
 	if broker == nil || broker.Engine() == nil {
 		return func() {}
@@ -49,51 +193,141 @@ func AttachTestWorkflows(broker *Broker) func() {
 }
 
 func (c *WorkflowClient) IsRunning() bool {
-	return c != nil && c.rt != nil && c.rt.IsRunning()
+	return c != nil && c.eng != nil && c.running.Load()
 }
 
 func (c *WorkflowClient) HealthCheck(_ context.Context) error {
 	if !c.IsRunning() {
-		return errors.New("workflows: embedded go-workflows runtime is not running")
+		return errors.New("workflows: coordinator is not running")
 	}
 	return nil
 }
 
-// StartBuyerDealAsync submits a durable BuyerDealWorkflow keyed by wantID.
-func (c *WorkflowClient) StartBuyerDealAsync(ctx context.Context, wantID string, in BuyerDealInput) (string, error) {
+func (c *WorkflowClient) registerApprovalChannel(sigToken string) chan ApprovalDecision {
+	ch := make(chan ApprovalDecision, 2)
+	if c == nil {
+		return ch
+	}
+	c.mu.Lock()
+	if existing, ok := c.approvalChs[sigToken]; ok {
+		c.mu.Unlock()
+		return existing
+	}
+	c.approvalChs[sigToken] = ch
+	c.mu.Unlock()
+	return ch
+}
+
+func (c *WorkflowClient) unregisterApprovalChannel(sigToken string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.approvalChs, sigToken)
+	c.mu.Unlock()
+}
+
+func (c *WorkflowClient) buyerClaimChannel(dealID string) <-chan ClaimSignal {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if run, ok := c.buyerRuns[dealID]; ok {
+		return run.claimCh
+	}
+	return nil
+}
+
+func (c *WorkflowClient) hasActiveBuyerRun(dealID string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	run, ok := c.buyerRuns[dealID]
+	if !ok || run == nil {
+		return false
+	}
+	select {
+	case <-run.done:
+		return false
+	default:
+		return true
+	}
+}
+
+// StartBuyerDealAsync launches or attaches to an asynchronous BuyerDeal execution keyed by wantID.
+func (c *WorkflowClient) StartBuyerDealAsync(_ context.Context, wantID string, in BuyerDealInput) (string, error) {
 	if !c.IsRunning() {
 		return "", errors.New("workflows: runtime not running")
 	}
 	if in.Want.WantID == "" {
 		in.Want.WantID = wantID
 	}
-	inst, err := c.rt.CreateOrAttach(ctx, wantID, BuyerDealWorkflow, in)
-	if err != nil {
-		return "", fmt.Errorf("workflows: start BuyerDeal %s: %w", wantID, err)
+	c.mu.Lock()
+	if existing, ok := c.buyerRuns[wantID]; ok {
+		select {
+		case <-existing.done:
+		default:
+			execID := existing.execID
+			c.mu.Unlock()
+			return execID, nil
+		}
 	}
-	return inst.ExecutionID, nil
+	dCtx, cancel := context.WithCancel(c.runCtx)
+	run := &asyncBuyerRun{
+		execID:  "exec-" + wantID + "-" + randIDHex()[:8],
+		cancel:  cancel,
+		done:    make(chan struct{}),
+		claimCh: make(chan ClaimSignal, 8),
+	}
+	c.buyerRuns[wantID] = run
+	c.mu.Unlock()
+
+	c.wg.Go(func() {
+		defer close(run.done)
+		defer cancel()
+		st, _, err := c.eng.ExecuteBuyerDealDirect(dCtx, wantID, in)
+		run.mu.Lock()
+		run.st = st
+		run.err = err
+		run.mu.Unlock()
+	})
+	return run.execID, nil
 }
 
-// AttachBuyerDeal waits for BuyerDealWorkflow (wantID) to complete and returns its final DealState.
+// AttachBuyerDeal waits for BuyerDeal (wantID) to finish and returns its final DealState.
 func (c *WorkflowClient) AttachBuyerDeal(ctx context.Context, wantID string) (*DealState, error) {
 	if !c.IsRunning() {
 		return nil, errors.New("workflows: runtime not running")
 	}
-	inst, err := c.rt.CreateOrAttach(ctx, wantID, BuyerDealWorkflow, BuyerDealInput{})
-	if err != nil {
-		return nil, err
+	c.mu.Lock()
+	run := c.buyerRuns[wantID]
+	c.mu.Unlock()
+	if run == nil {
+		return c.BuyerDealStatus(ctx, wantID)
 	}
-	timeout := 10 * time.Minute
-	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl); rem > 0 {
-			timeout = rem
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-run.done:
+		run.mu.Lock()
+		st, err := run.st, run.err
+		run.mu.Unlock()
+		if rec, found := c.lookupBuyerDeal(wantID); found {
+			ds := dealStateFromRecord(rec)
+			if st != nil && ds.DeliveredTxt == "" && st.DeliveredTxt != "" {
+				ds.DeliveredTxt = st.DeliveredTxt
+			}
+			return &ds, err
 		}
-	}
-	st, err := client.GetWorkflowResult[DealState](ctx, c.rt.Client(), inst, timeout)
-	if err != nil {
+		if st != nil {
+			cp := *st
+			return &cp, err
+		}
 		return nil, err
 	}
-	return &st, nil
 }
 
 // BuyerDealStatus queries the authoritative SQLite DealState for wantID.
@@ -101,7 +335,7 @@ func (c *WorkflowClient) BuyerDealStatus(_ context.Context, wantID string) (*Dea
 	if c == nil || c.eng == nil || c.eng.mem == nil || c.eng.mem.DB() == nil {
 		return nil, errors.New("workflows: database unavailable")
 	}
-	rec, err := c.eng.mem.DB().GetDeal(wantID) //nolint:contextcheck // external non-ctx dependency
+	rec, err := c.eng.mem.DB().GetDeal(wantID)
 	if err != nil {
 		return nil, err
 	}
@@ -109,33 +343,39 @@ func (c *WorkflowClient) BuyerDealStatus(_ context.Context, wantID string) (*Dea
 	return &st, nil
 }
 
-// DeliverBuyerKey delivers the seller's BRC-369 content scalar k to BuyerDealWorkflow.
-// STATE-3 fix: if the BuyerDeal workflow already timed out ("expired") while a live on-chain payment
-// exists in SQLite (`PaymentTxID != ""`), it NEVER rejects a valid late reveal or EscrowGuardian extraction —
-// it executes buyerVerifyAndCommit idempotently so paid knowledge is always recovered!
+// DeliverBuyerKey delivers the seller's BRC-369 content scalar k to an active or rebooted/expired-paid BuyerDeal.
 func (c *WorkflowClient) DeliverBuyerKey(ctx context.Context, wantID string, sig ClaimSignal) (bool, error) {
 	if !c.IsRunning() {
 		return false, errors.New("workflows: runtime not running")
 	}
-	if handled, ok, err := c.checkPreSignalBuyerDeal(ctx, wantID, sig); handled {
-		return ok, err
-	}
-	sigErr := c.rt.Signal(ctx, wantID, "claim", sig)
-	if sigErr == nil {
-		if rec, found := c.lookupBuyerDeal(wantID); found && rec.PaymentTxID != "" && rec.Status == "expired" { //nolint:contextcheck // external non-ctx dependency
-			return c.eng.recoverLateBuyerClaim(ctx, rec, sig)
-		}
-		return true, nil
-	}
-	if rec, found := c.lookupBuyerDeal(wantID); found { //nolint:contextcheck // external non-ctx dependency
-		if rec.Status == "settled" {
+	c.mu.Lock()
+	run := c.buyerRuns[wantID]
+	c.mu.Unlock()
+
+	if run != nil {
+		select {
+		case <-run.done:
+		default:
+			select {
+			case run.claimCh <- sig:
+			default:
+			}
+			c.eng.publishDealEvent(wantID, "claim_signal")
 			return true, nil
 		}
-		if rec.PaymentTxID != "" {
-			return c.eng.recoverLateBuyerClaim(ctx, rec, sig)
-		}
 	}
-	return false, sigErr
+
+	rec, found := c.lookupBuyerDeal(wantID)
+	if !found {
+		return false, fmt.Errorf("workflows: buyer deal %s not found", wantID)
+	}
+	if rec.Status == "settled" {
+		return true, nil
+	}
+	if rec.PaymentTxID != "" && rec.Status != "refunded" {
+		return c.eng.recoverLateBuyerClaim(ctx, rec, sig)
+	}
+	return false, fmt.Errorf("workflows: buyer deal %s already %s", wantID, rec.Status)
 }
 
 func (c *WorkflowClient) lookupBuyerDeal(wantID string) (store.DealRecord, bool) {
@@ -144,24 +384,6 @@ func (c *WorkflowClient) lookupBuyerDeal(wantID string) (store.DealRecord, bool)
 	}
 	rec, err := c.eng.mem.DB().GetDeal(wantID)
 	return rec, err == nil
-}
-
-func (c *WorkflowClient) checkPreSignalBuyerDeal(ctx context.Context, wantID string, sig ClaimSignal) (bool, bool, error) {
-	rec, found := c.lookupBuyerDeal(wantID) //nolint:contextcheck // external non-ctx dependency
-	if !found {
-		return false, false, nil
-	}
-	if rec.Status == "settled" {
-		return true, true, nil
-	}
-	if rec.Status != "expired" && rec.Status != "failed" && rec.Status != "refunded" {
-		return false, false, nil
-	}
-	if rec.PaymentTxID != "" && rec.Status != "refunded" {
-		ok, err := c.eng.recoverLateBuyerClaim(ctx, rec, sig)
-		return true, ok, err
-	}
-	return true, false, fmt.Errorf("workflows: buyer deal %s already %s", wantID, rec.Status)
 }
 
 const (
@@ -181,40 +403,81 @@ func sellerDealID(offerID string) string {
 	return "sell-" + clean
 }
 
-// StartSellerDealAsync submits a durable SellerDealWorkflow keyed by "seller_wf:"+offerID.
+// StartSellerDealAsync prepares a seller offer in SQLite and launches its bounded payment/confirmation watcher.
 func (c *WorkflowClient) StartSellerDealAsync(ctx context.Context, offerID string, in SellerDealInput) (string, error) {
 	if !c.IsRunning() {
 		return "", errors.New("workflows: runtime not running")
 	}
-	instID := sellerWorkflowInstanceID(offerID)
-	inst, err := c.rt.CreateOrAttach(ctx, instID, SellerDealWorkflow, in)
-	if err != nil {
-		return "", fmt.Errorf("workflows: start SellerDeal %s: %w", offerID, err)
+	cleanOfferID := strings.TrimPrefix(offerID, sellerWorkflowPrefix)
+	instID := sellerWorkflowInstanceID(cleanOfferID)
+	dealID := sellerDealID(cleanOfferID)
+
+	c.mu.Lock()
+	if existing, ok := c.sellerRuns[instID]; ok {
+		select {
+		case <-existing.done:
+		default:
+			execID := existing.execID
+			c.mu.Unlock()
+			return execID, nil
+		}
 	}
-	return inst.ExecutionID, nil
+	c.mu.Unlock()
+
+	acts := &workflowActivities{eng: c.eng}
+	prep, err := acts.SellerPrepareSale(ctx, cleanOfferID, dealID, in)
+	if err != nil {
+		return "", err
+	}
+
+	sCtx, cancel := context.WithCancel(c.runCtx)
+	run := &asyncSellerRun{
+		execID: "exec-" + instID + "-" + randIDHex()[:8],
+		cancel: cancel,
+		done:   make(chan struct{}),
+		payCh:  make(chan PaymentSignal, 4),
+		confCh: make(chan PaymentSignal, 4),
+	}
+	c.mu.Lock()
+	c.sellerRuns[instID] = run
+	c.mu.Unlock()
+
+	c.wg.Go(func() {
+		defer close(run.done)
+		defer cancel()
+		st, rErr := c.eng.runSellerDeal(sCtx, cleanOfferID, dealID, in, prep, run.payCh, run.confCh)
+		run.mu.Lock()
+		run.st = st
+		run.err = rErr
+		run.mu.Unlock()
+	})
+	return run.execID, nil
 }
 
-// AttachSellerDeal waits for SellerDealWorkflow to finish and returns its DealState.
+// AttachSellerDeal waits for SellerDeal (offerID) to complete and returns its DealState.
 func (c *WorkflowClient) AttachSellerDeal(ctx context.Context, offerID string) (*DealState, error) {
 	if !c.IsRunning() {
 		return nil, errors.New("workflows: runtime not running")
 	}
 	instID := sellerWorkflowInstanceID(offerID)
-	inst, err := c.rt.CreateOrAttach(ctx, instID, SellerDealWorkflow, SellerDealInput{})
-	if err != nil {
-		return nil, err
+	c.mu.Lock()
+	run := c.sellerRuns[instID]
+	c.mu.Unlock()
+	if run == nil {
+		return c.SellerDealStatus(ctx, offerID)
 	}
-	timeout := 10 * time.Minute
-	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl); rem > 0 {
-			timeout = rem
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-run.done:
+		run.mu.Lock()
+		st, err := run.st, run.err
+		run.mu.Unlock()
+		if err != nil {
+			return nil, err
 		}
+		return &st, nil
 	}
-	st, err := client.GetWorkflowResult[DealState](ctx, c.rt.Client(), inst, timeout)
-	if err != nil {
-		return nil, err
-	}
-	return &st, nil
 }
 
 // SellerDealStatus queries the authoritative SQLite DealState for offerID.
@@ -222,7 +485,7 @@ func (c *WorkflowClient) SellerDealStatus(_ context.Context, offerID string) (*D
 	if c == nil || c.eng == nil || c.eng.mem == nil || c.eng.mem.DB() == nil {
 		return nil, errors.New("workflows: database unavailable")
 	}
-	rec, err := c.eng.mem.DB().GetDeal(sellerDealID(offerID)) //nolint:contextcheck // external non-ctx dependency
+	rec, err := c.eng.mem.DB().GetDeal(sellerDealID(offerID))
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +494,7 @@ func (c *WorkflowClient) SellerDealStatus(_ context.Context, offerID string) (*D
 	return &st, nil
 }
 
-// DeliverSellerPayment signals SellerDealWorkflow with a verified PaymentSignal.
+// DeliverSellerPayment delivers a verified PaymentSignal to an active SellerDeal.
 func (c *WorkflowClient) DeliverSellerPayment(ctx context.Context, offerID string, sig PaymentSignal) (bool, error) {
 	if !c.IsRunning() {
 		return false, errors.New("workflows: runtime not running")
@@ -245,10 +508,19 @@ func (c *WorkflowClient) DeliverSellerPayment(ctx context.Context, offerID strin
 			sig.BlockHeight = bh
 		}
 	}
-	if err := c.rt.Signal(ctx, sellerWorkflowInstanceID(offerID), "payment", sig); err != nil {
-		return false, err
+	instID := sellerWorkflowInstanceID(offerID)
+	c.mu.Lock()
+	run := c.sellerRuns[instID]
+	c.mu.Unlock()
+	if run == nil {
+		return false, fmt.Errorf("workflows: seller deal %s not active", offerID)
 	}
-	return true, nil
+	select {
+	case run.payCh <- sig:
+		return true, nil
+	default:
+		return true, nil
+	}
 }
 
 func (c *WorkflowClient) DeliverSellerPaymentAsync(ctx context.Context, offerID string, sig PaymentSignal) (string, error) {
@@ -259,7 +531,7 @@ func (c *WorkflowClient) DeliverSellerPaymentAsync(ctx context.Context, offerID 
 	return sellerWorkflowInstanceID(offerID), nil
 }
 
-// ConfirmSellerPayment signals a waiting SellerDealWorkflow that the buyer payment reached settleDepth.
+// ConfirmSellerPayment signals a waiting SellerDeal that buyer payment reached settleDepth.
 func (c *WorkflowClient) ConfirmSellerPayment(ctx context.Context, offerID string, sig PaymentSignal) (bool, error) {
 	if !c.IsRunning() {
 		return false, errors.New("workflows: runtime not running")
@@ -272,10 +544,19 @@ func (c *WorkflowClient) ConfirmSellerPayment(ctx context.Context, offerID strin
 		sig.BlockHeight = bh
 	}
 	sig.Confirmed = true
-	if err := c.rt.Signal(ctx, sellerWorkflowInstanceID(offerID), "payment_confirmed", sig); err != nil {
-		return false, err
+	instID := sellerWorkflowInstanceID(offerID)
+	c.mu.Lock()
+	run := c.sellerRuns[instID]
+	c.mu.Unlock()
+	if run == nil {
+		return false, fmt.Errorf("workflows: seller deal %s not active", offerID)
 	}
-	return true, nil
+	select {
+	case run.confCh <- sig:
+		return true, nil
+	default:
+		return true, nil
+	}
 }
 
 func (c *WorkflowClient) ConfirmSellerPaymentAsync(ctx context.Context, offerID string, sig PaymentSignal) (string, error) {
@@ -286,17 +567,49 @@ func (c *WorkflowClient) ConfirmSellerPaymentAsync(ctx context.Context, offerID 
 	return sellerWorkflowInstanceID(offerID), nil
 }
 
-// StartStandingOrderAsync launches a durable 0%-CPU StandingOrderWorkflow keyed by orderID.
+// StartStandingOrderAsync launches a durable 0%-CPU StandingOrder persisted in nektar.sqlite.
 func (c *WorkflowClient) StartStandingOrderAsync(ctx context.Context, orderID string, in StandingOrderInput) (string, error) {
 	if !c.IsRunning() {
 		return "", errors.New("workflows: runtime not running")
 	}
 	in.OrderID = orderID
-	inst, err := c.rt.CreateOrAttach(ctx, orderID, StandingOrderWorkflow, in)
-	if err != nil {
-		return "", fmt.Errorf("workflows: start StandingOrder %s: %w", orderID, err)
+	c.mu.Lock()
+	if existing, ok := c.standing[orderID]; ok {
+		select {
+		case <-existing.done:
+		default:
+			execID := existing.execID
+			c.mu.Unlock()
+			return execID, nil
+		}
 	}
-	return inst.ExecutionID, nil
+	execID := "exec-" + orderID + "-" + randIDHex()[:8]
+	sCtx, cancel := context.WithCancel(c.runCtx)
+	run := &asyncStandingRun{
+		execID:   execID,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		eventsCh: make(chan standingOrderEvent, 64),
+	}
+	c.standing[orderID] = run
+	c.mu.Unlock()
+
+	rt, err := c.eng.prepareStandingOrderRuntime(ctx, orderID, execID, in)
+	if err != nil {
+		cancel()
+		close(run.done)
+		c.mu.Lock()
+		delete(c.standing, orderID)
+		c.mu.Unlock()
+		return "", err
+	}
+
+	c.wg.Go(func() {
+		defer close(run.done)
+		defer cancel()
+		_, _ = rt.run(sCtx, run.eventsCh)
+	})
+	return execID, nil
 }
 
 // StandingOrderStatus reads the latest persisted StandingOrderState for orderID.
@@ -304,22 +617,26 @@ func (c *WorkflowClient) StandingOrderStatus(_ context.Context, orderID string) 
 	if c == nil || c.eng == nil {
 		return nil, errors.New("workflows: engine unavailable")
 	}
-	return c.eng.GetStandingOrderState(orderID) //nolint:contextcheck // external non-ctx dependency
+	return c.eng.GetStandingOrderState(orderID)
 }
 
-// SignalStandingOrderOffer delivers an OfferAd directly to StandingOrderWorkflow's native signal channel (RT-2 fix).
-func (c *WorkflowClient) SignalStandingOrderOffer(ctx context.Context, orderID string, off bstack.OfferAd) (bool, error) {
+// SignalStandingOrderOffer delivers an OfferAd to an active StandingOrder's buffered event channel.
+func (c *WorkflowClient) SignalStandingOrderOffer(_ context.Context, orderID string, off bstack.OfferAd) (bool, error) {
 	if !c.IsRunning() {
 		return false, errors.New("workflows: runtime not running")
 	}
-	err := c.rt.Signal(ctx, orderID, "events", standingOrderEvent{
-		Kind:  "offer",
-		Offer: &off,
-	})
-	if err != nil {
-		return false, err
+	c.mu.Lock()
+	run := c.standing[orderID]
+	c.mu.Unlock()
+	if run == nil {
+		return false, fmt.Errorf("workflows: standing order %s not active", orderID)
 	}
-	return true, nil
+	select {
+	case <-run.done:
+		return false, fmt.Errorf("workflows: standing order %s already finished", orderID)
+	case run.eventsCh <- standingOrderEvent{Kind: "offer", Offer: &off}:
+		return true, nil
+	}
 }
 
 func (c *WorkflowClient) SignalStandingOrderOfferAsync(ctx context.Context, orderID string, off bstack.OfferAd) (string, error) {
@@ -330,53 +647,83 @@ func (c *WorkflowClient) SignalStandingOrderOfferAsync(ctx context.Context, orde
 	return orderID, nil
 }
 
-// SteerStandingOrder live-updates maxSats, pause state, or TTL on a running StandingOrderWorkflow.
-func (c *WorkflowClient) SteerStandingOrder(ctx context.Context, orderID string, steer SteerStandingOrderInput) (bool, error) {
+// SteerStandingOrder live-updates maxSats, pause state, or TTL on a running StandingOrder.
+func (c *WorkflowClient) SteerStandingOrder(_ context.Context, orderID string, steer SteerStandingOrderInput) (bool, error) {
 	if !c.IsRunning() {
 		return false, errors.New("workflows: runtime not running")
 	}
-	err := c.rt.Signal(ctx, orderID, "events", standingOrderEvent{
-		Kind:  "steer",
-		Steer: &steer,
-	})
-	if err != nil {
-		return false, err
+	c.mu.Lock()
+	run := c.standing[orderID]
+	c.mu.Unlock()
+	if run == nil {
+		return false, fmt.Errorf("workflows: standing order %s not active", orderID)
 	}
-	return true, nil
+	select {
+	case <-run.done:
+		return false, fmt.Errorf("workflows: standing order %s already finished", orderID)
+	case run.eventsCh <- standingOrderEvent{Kind: "steer", Steer: &steer}:
+		return true, nil
+	}
 }
 
-// CancelStandingOrder terminates a watching/paused StandingOrderWorkflow cleanly.
-func (c *WorkflowClient) CancelStandingOrder(ctx context.Context, orderID, reason string) (bool, error) {
+// CancelStandingOrder terminates a watching/paused StandingOrder cleanly.
+func (c *WorkflowClient) CancelStandingOrder(_ context.Context, orderID, reason string) (bool, error) {
 	if !c.IsRunning() {
 		return false, errors.New("workflows: runtime not running")
 	}
-	err := c.rt.Signal(ctx, orderID, "events", standingOrderEvent{
-		Kind:   "cancel",
-		Reason: reason,
-	})
-	if err != nil {
-		return false, err
+	c.mu.Lock()
+	run := c.standing[orderID]
+	c.mu.Unlock()
+	if run == nil {
+		return false, fmt.Errorf("workflows: standing order %s not active", orderID)
 	}
-	return true, nil
+	select {
+	case <-run.done:
+		return false, fmt.Errorf("workflows: standing order %s already finished", orderID)
+	case run.eventsCh <- standingOrderEvent{Kind: "cancel", Reason: reason}:
+		return true, nil
+	}
 }
 
 func escrowWorkflowInstanceID(escrowTxID string) string {
 	return escrowWorkflowPrefix + strings.TrimPrefix(escrowTxID, escrowWorkflowPrefix)
 }
 
-// StartEscrowGuardianAsync arms a durable EscrowGuardianWorkflow keyed by "escrow_wf:"+escrowTxID.
-func (c *WorkflowClient) StartEscrowGuardianAsync(ctx context.Context, escrowTxID string, in EscrowGuardianInput) (string, error) {
+// StartEscrowGuardianAsync arms a persistent EscrowGuardian watcher in nektar.sqlite.
+func (c *WorkflowClient) StartEscrowGuardianAsync(_ context.Context, escrowTxID string, in EscrowGuardianInput) (string, error) {
 	if !c.IsRunning() {
 		return "", errors.New("workflows: runtime not running")
 	}
 	cleanTxID := strings.TrimPrefix(escrowTxID, escrowWorkflowPrefix)
 	in.EscrowTxID = cleanTxID
 	instID := escrowWorkflowInstanceID(cleanTxID)
-	inst, err := c.rt.CreateOrAttach(ctx, instID, EscrowGuardianWorkflow, in)
-	if err != nil {
-		return "", fmt.Errorf("workflows: start EscrowGuardian %s: %w", escrowTxID, err)
+
+	c.mu.Lock()
+	if existing, ok := c.guardians[instID]; ok {
+		select {
+		case <-existing.done:
+		default:
+			execID := existing.execID
+			c.mu.Unlock()
+			return execID, nil
+		}
 	}
-	return inst.ExecutionID, nil
+	gCtx, cancel := context.WithCancel(c.runCtx)
+	run := &asyncGuardianRun{
+		execID:    "exec-" + instID + "-" + randIDHex()[:8],
+		cancel:    cancel,
+		done:      make(chan struct{}),
+		claimedCh: make(chan bool, 2),
+	}
+	c.guardians[instID] = run
+	c.mu.Unlock()
+
+	c.wg.Go(func() {
+		defer close(run.done)
+		defer cancel()
+		_, _ = c.eng.runEscrowGuardian(gCtx, cleanTxID, in, run.claimedCh)
+	})
+	return run.execID, nil
 }
 
 // EscrowGuardianStatus reads the latest persisted EscrowGuardianState for escrowTxID.
@@ -384,69 +731,149 @@ func (c *WorkflowClient) EscrowGuardianStatus(_ context.Context, escrowTxID stri
 	if c == nil || c.eng == nil {
 		return nil, errors.New("workflows: engine unavailable")
 	}
-	return c.eng.GetEscrowGuardianState(strings.TrimPrefix(escrowTxID, escrowWorkflowPrefix)) //nolint:contextcheck // external non-ctx dependency
+	return c.eng.GetEscrowGuardianState(strings.TrimPrefix(escrowTxID, escrowWorkflowPrefix))
 }
 
-// MarkEscrowGuardianClaimed disarms an armed EscrowGuardianWorkflow after successful settlement.
-func (c *WorkflowClient) MarkEscrowGuardianClaimed(ctx context.Context, escrowTxID string) (bool, error) {
+// MarkEscrowGuardianClaimed disarms an armed EscrowGuardian after successful settlement.
+func (c *WorkflowClient) MarkEscrowGuardianClaimed(_ context.Context, escrowTxID string) (bool, error) {
 	if !c.IsRunning() {
 		return false, errors.New("workflows: runtime not running")
 	}
-	if err := c.rt.Signal(ctx, escrowWorkflowInstanceID(escrowTxID), "claimed", true); err != nil {
-		return false, err
+	instID := escrowWorkflowInstanceID(escrowTxID)
+	c.mu.Lock()
+	run := c.guardians[instID]
+	c.mu.Unlock()
+	if run == nil {
+		return false, nil
+	}
+	select {
+	case run.claimedCh <- true:
+	default:
 	}
 	return true, nil
 }
 
-// ResolveApproval signals a suspended BuyerDealWorkflow approval channel encoded in signalToken ("wf:<instanceID>:<signalName>").
-func (c *WorkflowClient) ResolveApproval(ctx context.Context, signalToken string, dec ApprovalDecision) error {
+// ResolveApproval delivers an ApprovalDecision to a suspended BuyerDeal approval gate.
+func (c *WorkflowClient) ResolveApproval(_ context.Context, signalToken string, dec ApprovalDecision) error {
 	if !c.IsRunning() {
 		return errors.New("workflows: runtime not running")
 	}
-	trimmed := strings.TrimPrefix(strings.TrimSpace(signalToken), "wf:")
+	token := strings.TrimSpace(signalToken)
+	trimmed := strings.TrimPrefix(token, "wf:")
 	idx := strings.IndexByte(trimmed, ':')
 	if idx <= 0 || idx+1 >= len(trimmed) {
 		return fmt.Errorf("workflows: invalid approval signal token %q", signalToken)
 	}
-	instanceID := trimmed[:idx]
-	sigName := trimmed[idx+1:]
-	return c.rt.Signal(ctx, instanceID, sigName, dec)
+	ch := c.registerApprovalChannel(token)
+	select {
+	case ch <- dec:
+		return nil
+	default:
+		return nil
+	}
 }
 
-// QueryInvocations returns real workflow executions persisted in workflows.sqlite (`instances` + `history`).
-func (c *WorkflowClient) QueryInvocations(ctx context.Context, limit int) ([]WorkflowInvocation, error) {
+// QueryInvocations returns active and recent deals, standing orders, and escrow guardians from nektar.sqlite.
+func (c *WorkflowClient) QueryInvocations(_ context.Context, limit int) ([]WorkflowInvocation, error) {
 	if !c.IsRunning() {
 		return nil, errors.New("workflows: runtime not running")
 	}
-	return c.rt.QueryInvocations(ctx, limit)
+	if limit <= 0 {
+		limit = 50
+	}
+	var out []WorkflowInvocation
+	if c.eng != nil && c.eng.mem != nil && c.eng.mem.DB() != nil {
+		db := c.eng.mem.DB()
+		if deals, err := db.ListDeals(limit); err == nil {
+			for _, d := range deals {
+				target := "/BuyerDeal/" + d.DealID
+				if d.Role == "seller" {
+					target = "/SellerDeal/" + d.DealID
+				}
+				out = append(out, WorkflowInvocation{
+					ID:             d.DealID,
+					ExecutionID:    "sqlite-" + d.DealID,
+					Target:         target,
+					Status:         d.Status,
+					ModifiedAt:     d.UpdatedAt,
+					LastFailureErr: d.Error,
+				})
+			}
+		}
+		for _, so := range LoadStandingOrderIndex(db) {
+			out = append(out, WorkflowInvocation{
+				ID:          so.OrderID,
+				ExecutionID: "sqlite-" + so.OrderID,
+				Target:      "/StandingOrder/" + so.OrderID,
+				Status:      so.Status,
+				ModifiedAt:  so.UpdatedAt,
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ModifiedAt > out[j].ModifiedAt
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
-// KillInvocation cancels a running workflow instance by instanceID or executionID.
-func (c *WorkflowClient) KillInvocation(ctx context.Context, id string) error {
+// KillInvocation cancels a running deal, standing order, or guardian by instanceID or executionID.
+func (c *WorkflowClient) KillInvocation(_ context.Context, id string) error {
 	if !c.IsRunning() {
 		return errors.New("workflows: runtime not running")
 	}
-	return c.rt.Cancel(ctx, strings.TrimSpace(id))
+	target := strings.TrimSpace(id)
+	c.mu.Lock()
+	var cancels []context.CancelFunc
+	for k, r := range c.buyerRuns {
+		if k == target || r.execID == target {
+			cancels = append(cancels, r.cancel)
+		}
+	}
+	for k, r := range c.sellerRuns {
+		if k == target || strings.TrimPrefix(k, sellerWorkflowPrefix) == target || r.execID == target {
+			cancels = append(cancels, r.cancel)
+		}
+	}
+	for k, r := range c.standing {
+		if k == target || r.execID == target {
+			cancels = append(cancels, r.cancel)
+		}
+	}
+	for k, r := range c.guardians {
+		if k == target || strings.TrimPrefix(k, escrowWorkflowPrefix) == target || r.execID == target {
+			cancels = append(cancels, r.cancel)
+		}
+	}
+	c.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+	if c.eng != nil && c.eng.mem != nil && c.eng.mem.DB() != nil {
+		MarkStandingOrderKilled(c.eng.mem.DB(), target)
+	}
+	return nil
 }
 
-// ResumeInvocation is a no-op compatibility helper (go-workflows SQLite sagas resume automatically).
+// ResumeInvocation is a no-op compatibility helper.
 func (c *WorkflowClient) ResumeInvocation(_ context.Context, _ string) error {
 	if !c.IsRunning() {
 		return errors.New("workflows: runtime not running")
 	}
-	_ = core.WorkflowInstanceStateActive
 	return nil
 }
 
-// ErrRestartNotSupported is returned when RestartInvocationAsNew is invoked on one-shot workflow instances.
+// ErrRestartNotSupported is returned when RestartInvocationAsNew is invoked on one-shot executions.
 var ErrRestartNotSupported = errors.New("restarting workflows is not supported; start a new workflow instance instead")
 
-// RestartInvocationAsNew returns an explicit unsupported error for one-shot workflow instances.
+// RestartInvocationAsNew returns an explicit unsupported error for one-shot executions.
 func (c *WorkflowClient) RestartInvocationAsNew(_ context.Context, _ string) (string, error) {
 	return "", ErrRestartNotSupported
 }
 
-// --- In-Process Coordinators (replacing external Restate Virtual Objects with zero HTTP overhead) ---
+// --- In-Process Coordinators ---
 
 func (c *WorkflowClient) EmitTxEvent(ctx context.Context, txid string, ev TxEventInput) (string, error) {
 	if c == nil || c.eng == nil {
@@ -463,7 +890,7 @@ func (c *WorkflowClient) GetTxState(_ context.Context, txid string) (*TxState, e
 	if c == nil || c.eng == nil {
 		return nil, errors.New("workflows: engine unavailable")
 	}
-	return c.eng.GetTxStateLocal(txid) //nolint:contextcheck // external non-ctx dependency
+	return c.eng.GetTxStateLocal(txid)
 }
 
 func (c *WorkflowClient) TriggerAnchorCadence(ctx context.Context, shard string, intervalSec int64) (string, error) {
@@ -481,7 +908,7 @@ func (c *WorkflowClient) GetAnchorCadenceStatus(_ context.Context, shard string)
 	if c == nil || c.eng == nil {
 		return nil, errors.New("workflows: engine unavailable")
 	}
-	return c.eng.GetAnchorCadenceStatusLocal(shard) //nolint:contextcheck // external non-ctx dependency
+	return c.eng.GetAnchorCadenceStatusLocal(shard)
 }
 
 func (c *WorkflowClient) TriggerSleepCycle(ctx context.Context, in SleepCycleInput) (*SleepCycleState, error) {
@@ -503,6 +930,6 @@ func (c *WorkflowClient) SleepCycleStatus(_ context.Context) (*SleepCycleState, 
 	if c == nil || c.eng == nil {
 		return nil, errors.New("workflows: engine unavailable")
 	}
-	st := LoadSleepCycleState(c.eng.mem) //nolint:contextcheck // external non-ctx dependency
+	st := LoadSleepCycleState(c.eng.mem)
 	return &st, nil
 }

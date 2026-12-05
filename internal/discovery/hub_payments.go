@@ -38,15 +38,21 @@ type PeerPaymentHeader struct {
 // and retain the exact payment header for zero-double-pay retry after confirmation.
 func NewHeldPayClient(base *http.Client) (*http.Client, *heldpay.Tap) {
 	var next http.RoundTripper
+	var checkRedir func(*http.Request, []*http.Request) error
+	var jar http.CookieJar
 	timeout := 30 * time.Second
 	if base != nil {
 		next = base.Transport
 		timeout = base.Timeout
+		checkRedir = base.CheckRedirect
+		jar = base.Jar
 	}
 	tap := &heldpay.Tap{Next: next}
 	return &http.Client{
-		Transport: tap,
-		Timeout:   timeout,
+		Transport:     tap,
+		Timeout:       timeout,
+		CheckRedirect: checkRedir,
+		Jar:           jar,
 	}, tap
 }
 

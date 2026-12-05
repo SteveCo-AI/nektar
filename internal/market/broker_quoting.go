@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -24,44 +23,11 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-// HandleDirectQuote verifies a Buyer's signed DirectQuoteRequest and returns a signed OfferAd
-// directly over HTTP, skipping Hub WantAd/OfferAd round-trips while enforcing identical Cedar/NMU/SPV rules.
-func (b *Broker) HandleDirectQuote(ctx context.Context, req DirectQuoteRequest) (*bstack.OfferAd, error) {
-	if strings.TrimSpace(req.BuyerPub) == "" || strings.TrimSpace(req.BuyerSig) == "" {
-		return nil, errors.New("market: signed direct quote request (buyerPub + buyerSig) is required")
-	}
-	nowUnix := time.Now().Unix()
-	if req.TS < nowUnix-300 || req.TS > nowUnix+300 {
-		return nil, errors.New("market: expired or missing direct quote timestamp")
-	}
-	if err := bstack.VerifyArtifact(req.BuyerPub, req.BuyerSig, req); err != nil {
-		return nil, fmt.Errorf("market: invalid direct quote signature: %w", err)
-	}
-	wantID := strings.TrimSpace(req.WantID)
-	if wantID == "" {
-		wantID = "dq-" + randIDHex()
-	}
-	want := bstack.WantAd{
-		WantID:  wantID,
-		Pub:     req.BuyerPub,
-		Net:     b.mem.Chain().Network(),
-		Domains: req.Domains,
-		Query:   req.Query,
-		MaxSats: req.MaxSats,
-		Exp:     time.Now().Add(5 * time.Minute).UnixMilli(),
-	}
-	offer, _, ok := b.buildOfferForWant(ctx, want, true)
-	if !ok || offer == nil {
-		return nil, errors.New("market: no matching sellable fragment for direct quote")
-	}
-	return offer, nil
-}
-
 // autoQuoteWant inspects an incoming verified WantAd and automatically quotes our best matching anchored fragment.
 func (b *Broker) autoQuoteWant(ctx context.Context, want bstack.WantAd) {
 	offer, offerPayload, ok := b.buildOfferForWant(ctx, want, false)
 	if !ok || offer == nil {
-		if b.mem != nil && b.mem.DB() != nil && want.WantID != "" && len(want.Domains) > 0 && b.engine != nil && b.engine.FastJournal() == nil {
+		if b.mem != nil && b.mem.DB() != nil && want.WantID != "" && len(want.Domains) > 0 && b.engine != nil {
 			if err := b.mem.DB().RecordUnmatchedWant(store.UnmatchedWantRecord{ //nolint:contextcheck // external non-ctx dependency
 				WantID:  want.WantID,
 				Domain:  strings.ToLower(strings.TrimSpace(want.Domains[0])),
@@ -81,7 +47,6 @@ func (b *Broker) autoQuoteWant(ctx context.Context, want bstack.WantAd) {
 }
 
 type quoteSellerContext struct {
-	fj            *FastMarketJournal
 	want          bstack.WantAd
 	wantMode      nmu.PricingMode
 	wantMinGrade  nmu.Grade
@@ -113,7 +78,7 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 		return nil, bstack.MarketPayload{}, false
 	}
 
-	pb, ok := b.ensureFragmentProofBundle(ctx, qctx.fj, want.WantID, matched, best)
+	pb, ok := b.ensureFragmentProofBundle(ctx, want.WantID, matched, best)
 	if !ok {
 		return nil, bstack.MarketPayload{}, false
 	}
@@ -127,7 +92,7 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 	var revealKey [32]byte
 	var chirpURL string
 	var zkArt *BlindSaleOfferArtifacts
-	if b.engine.shouldUseZKForQuote(want, qctx.fj) {
+	if b.engine.shouldUseZKForQuote(want) {
 		var zErr error
 		zkArt, zErr = b.engine.PrepareBlindSaleWithFragment(ctx, want, *best, matched, pricing.quotePrice)
 		if zErr == nil && zkArt != nil {
@@ -147,6 +112,13 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 		saleOffer, revealKey, chirpURL, err = b.engine.PrepareDirectSaleWithFragment(ctx, *best, matched, pricing.quotePrice, want.Pub)
 		if err != nil {
 			log.Printf("market: PrepareDirectSale want=%s shard=%s#%d failed: %v", want.WantID, matched.Shard, best.Seq, err)
+			return nil, bstack.MarketPayload{}, false
+		}
+	}
+
+	if qctx.pubURL == "" && len(saleOffer.CiphertextHex) > bstack.InlineOfferMaxHexLen {
+		if !b.stageLargeNATCapsuleOnBstore(ctx, want.WantID, chirpURL) {
+			core.Zero32Array(&revealKey)
 			return nil, bstack.MarketPayload{}, false
 		}
 	}
@@ -181,7 +153,6 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 		vVout = zkArt.VerdictVout
 	}
 	if !b.storeAndTrackPendingSale(ctx, pendingSaleStoreInput{
-		fj:          qctx.fj,
 		want:        want,
 		matched:     matched,
 		best:        best,
@@ -201,10 +172,7 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 }
 
 func (b *Broker) prepareQuoteContext(want bstack.WantAd) (quoteSellerContext, []store.SellListing, bool) {
-	fj := b.engine.FastJournal()
-	if fj != nil {
-		fj.CachedPolicySync(b.mem.DB(), b.engine.Policy())
-	} else if err := SyncPolicyFromDB(b.mem.DB(), b.engine.Policy()); err != nil {
+	if err := SyncPolicyFromDB(b.mem.DB(), b.engine.Policy()); err != nil {
 		log.Printf("market: sync policy before quote: %v", err)
 		return quoteSellerContext{}, nil, false
 	}
@@ -212,13 +180,7 @@ func (b *Broker) prepareQuoteContext(want bstack.WantAd) (quoteSellerContext, []
 	if kill || (!b.cfg.IsHub && !sellerOK) {
 		return quoteSellerContext{}, nil, false
 	}
-	var listings []store.SellListing
-	var err error
-	if fj != nil {
-		listings, err = fj.CachedListings(b.mem.DB())
-	} else {
-		listings, err = b.mem.DB().ListSellListings()
-	}
+	listings, err := b.mem.DB().ListSellListings()
 	if err != nil || len(listings) == 0 {
 		return quoteSellerContext{}, nil, false
 	}
@@ -230,7 +192,7 @@ func (b *Broker) prepareQuoteContext(want bstack.WantAd) (quoteSellerContext, []
 	}
 
 	nowCheck := time.Now().Unix()
-	if !b.hasPendingSalesCapacity(fj, want.Pub, nowCheck) {
+	if !b.hasPendingSalesCapacity(want.Pub, nowCheck) {
 		return quoteSellerContext{}, nil, false
 	}
 
@@ -238,9 +200,8 @@ func (b *Broker) prepareQuoteContext(want bstack.WantAd) (quoteSellerContext, []
 	pubURL, office, isHub := b.cfg.PublicURL, b.cfg.BboxOffice, b.cfg.IsHub
 	b.mu.RUnlock()
 
-	hasBond, bondOutpoint, bondBEEF := b.loadQuoteActiveBond(fj)
+	hasBond, bondOutpoint, bondBEEF := b.loadQuoteActiveBond()
 	return quoteSellerContext{
-		fj:            fj,
 		want:          want,
 		wantMode:      wantMode,
 		wantMinGrade:  nmu.NormalizeGrade(want.MinGrade),
@@ -280,10 +241,7 @@ func filterEligibleSellListings(listings []store.SellListing, want bstack.WantAd
 	return eligible
 }
 
-func (b *Broker) loadQuoteActiveBond(fj *FastMarketJournal) (bool, string, string) {
-	if fj != nil {
-		return fj.CachedActiveBond(b.mem.DB())
-	}
+func (b *Broker) loadQuoteActiveBond() (bool, string, string) {
 	bRec, _, bErr := LoadActiveBond(b.mem.DB())
 	if bErr != nil || bRec == nil || bRec.State.Seized {
 		return false, "", ""
@@ -295,13 +253,7 @@ func (b *Broker) loadQuoteActiveBond(fj *FastMarketJournal) (bool, string, strin
 	return true, bRec.Outpoint(), beef
 }
 
-func (b *Broker) hasPendingSalesCapacity(fj *FastMarketJournal, buyerPub string, nowCheck int64) bool {
-	if fj != nil {
-		b.mu.RLock()
-		overCap := len(b.pendingSales) >= maxPendingSalesTotal
-		b.mu.RUnlock()
-		return !overCap
-	}
+func (b *Broker) hasPendingSalesCapacity(buyerPub string, nowCheck int64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	buyerActive := 0
@@ -338,7 +290,7 @@ func (b *Broker) collectSellerCandidates(ctx context.Context, qctx quoteSellerCo
 
 	var sellerCands []SellerCandidate
 	for _, listing := range eligible {
-		frags, rErr := b.recallListingFragments(ctx, qctx.fj, listing.Shard)
+		frags, rErr := b.recallListingFragments(ctx, listing.Shard)
 		if rErr != nil || len(frags) == 0 {
 			continue
 		}
@@ -356,10 +308,7 @@ func (b *Broker) collectSellerCandidates(ctx context.Context, qctx quoteSellerCo
 	return sellerCands
 }
 
-func (b *Broker) recallListingFragments(ctx context.Context, fj *FastMarketJournal, shard string) ([]memory.RecalledFragment, error) {
-	if fj != nil {
-		return fj.CachedSellableFragments(ctx, b.mem, shard)
-	}
+func (b *Broker) recallListingFragments(ctx context.Context, shard string) ([]memory.RecalledFragment, error) {
 	return b.mem.Recall(ctx, memory.RecallInput{
 		Shard:                shard,
 		Principal:            policy.Principal{Type: "Agent", ID: "market-seller", Level: 0},
@@ -457,17 +406,10 @@ func (b *Broker) selectWinningSellerCandidate(
 
 func (b *Broker) ensureFragmentProofBundle(
 	ctx context.Context,
-	fj *FastMarketJournal,
 	wantID string,
 	matched *store.SellListing,
 	best *memory.RecalledFragment,
 ) (*contracts.ProofBundle, bool) {
-	pbKey := fmt.Sprintf("pb:%s:%d:%s:%s", matched.Shard, best.Seq, best.Leaf, best.AnchorTxID)
-	if fj != nil {
-		if _, _, cachedPB, ok := fj.GetCachedCapsule(pbKey); ok && cachedPB != nil {
-			return cachedPB, true
-		}
-	}
 	if best.AnchorTxID == "" && b.mem.Chain().BalanceSats() >= 250 { //nolint:contextcheck // external non-ctx dependency
 		if _, aErr := b.mem.AnchorShard(ctx, matched.Shard); aErr != nil {
 			log.Printf("market: auto-anchor shard %s before quote: %v", matched.Shard, aErr)
@@ -484,9 +426,6 @@ func (b *Broker) ensureFragmentProofBundle(
 			log.Printf("market: skip quote want=%s shard=%s#%d: prove err=%v ok=%v settled=%v reason=%q detail=%q", wantID, matched.Shard, best.Seq, pErr, vr != nil && vr.OK, vr != nil && vr.Settled, reason, detail)
 			return nil, false
 		}
-	}
-	if fj != nil && pb != nil && (vr == nil || vr.Settled || b.mem.Chain().Network() == "memory") {
-		fj.PutCachedCapsule(pbKey, []byte{1}, "pb", pb)
 	}
 	return pb, true
 }
@@ -528,9 +467,9 @@ func (b *Broker) computeSellerQuotePricing(
 	if strings.TrimSpace(qctx.pubURL) != "" && matched.SupportsMode(string(nmu.ModeSubscription)) {
 		bestFeedURL = strings.TrimRight(strings.TrimSpace(qctx.pubURL), "/") + "/v1/market/feeds/" + matched.Shard
 	}
-	bestCls, bestOntID, bestEdgesRoot := b.cachedFragmentClassification(ctx, qctx.fj, classifyFragmentInput{
+	bestCls, bestOntID, bestEdgesRoot := b.classifyFragmentForMarket(ctx, classifyFragmentInput{
 		Shard: matched.Shard, Seq: best.Seq, Distilled: best.Distilled, FragOnt: best.OntologyID, HasActiveBond: qctx.hasActiveBond, LiveFeedURL: bestFeedURL,
-	}, best.Leaf)
+	})
 	if len(bestOntID) != 64 {
 		bestOntID = ""
 	}
@@ -555,7 +494,7 @@ func (b *Broker) computeSellerQuotePricing(
 		dp.PerUnitMode = false
 		dp.Enabled = false
 	}
-	buyerPriority, buyerCollabBP := b.lookupBuyerTrustBonus(qctx.fj, qctx.want) //nolint:contextcheck // external non-ctx dependency
+	buyerPriority, buyerCollabBP := b.lookupBuyerTrustBonus(qctx.want) //nolint:contextcheck // external non-ctx dependency
 	quotePrice, quoteSatsPer1k := dp.QuoteForFactPack(baseQuoteAsk, bestUnits, buyerPriority, buyerCollabBP)
 	if (qctx.want.MaxSats > 0 && quotePrice > qctx.want.MaxSats) ||
 		(qctx.want.MaxSatsPer1kUnits > 0 && quoteSatsPer1k > qctx.want.MaxSatsPer1kUnits) {
@@ -586,21 +525,8 @@ func (b *Broker) computeSellerQuotePricing(
 	}, true
 }
 
-func (b *Broker) cachedFragmentClassification(ctx context.Context, fj *FastMarketJournal, in classifyFragmentInput, leaf string) (nmu.GradeClassification, string, string) {
-	if fj == nil {
-		return b.classifyFragmentForMarket(ctx, in)
-	}
-	clsKey := fmt.Sprintf("cls:%s:%d:%s:%v:%s", in.Shard, in.Seq, leaf, in.HasActiveBond, in.LiveFeedURL)
-	if c, oid, er, ok := fj.GetCachedClassification(clsKey); ok {
-		return c, oid, er
-	}
-	c, oid, er := b.classifyFragmentForMarket(ctx, in)
-	fj.PutCachedClassification(clsKey, c, oid, er)
-	return c, oid, er
-}
-
-func (b *Broker) lookupBuyerTrustBonus(fj *FastMarketJournal, want bstack.WantAd) (bool, int64) {
-	if fj != nil || b.mem == nil || b.mem.DB() == nil || want.Pub == "" {
+func (b *Broker) lookupBuyerTrustBonus(want bstack.WantAd) (bool, int64) {
+	if b.mem == nil || b.mem.DB() == nil || want.Pub == "" {
 		return false, 0
 	}
 	evalOnt := reputation.NormalizeOntologyID(want.OntologyID)
@@ -634,6 +560,23 @@ func resolveEffectiveFragmentNMU(matched *store.SellListing, best *memory.Recall
 	return effFresh, effRights, effValidUntil, effSubjVer
 }
 
+func (b *Broker) stageLargeNATCapsuleOnBstore(ctx context.Context, wantID, chirpURL string) bool {
+	if b.disc == nil || b.mem == nil || b.mem.Objects() == nil || strings.TrimSpace(chirpURL) == "" {
+		log.Printf("market: refusing >12 KiB NAT quote (want=%s): missing bstore discovery or local object store", wantID)
+		return false
+	}
+	hashes, err := bstack.CollectChirpHashes(b.mem.Objects(), chirpURL)
+	if err != nil || len(hashes) == 0 {
+		log.Printf("market: refusing >12 KiB NAT quote (want=%s): collect chirp closure %s failed: %v", wantID, chirpURL, err)
+		return false
+	}
+	if err := b.disc.UploadChirpObjects(ctx, nil, b.mem.Objects(), hashes); err != nil {
+		log.Printf("market: refusing >12 KiB NAT quote (want=%s): stage chirp closure on bstore failed: %v", wantID, err)
+		return false
+	}
+	return true
+}
+
 func (b *Broker) assembleOfferAd(
 	qctx quoteSellerContext,
 	matched *store.SellListing,
@@ -643,7 +586,7 @@ func (b *Broker) assembleOfferAd(
 	chirpURL string,
 ) (bstack.OfferAd, contracts.KeyedSaleOffer) {
 	wireSale := *saleOffer
-	if len(wireSale.CiphertextHex) > bstack.InlineOfferMaxHexLen || (qctx.pubURL != "" && qctx.fj != nil && wireSale.CiphertextSHA256 != "") {
+	if len(wireSale.CiphertextHex) > bstack.InlineOfferMaxHexLen {
 		wireSale.CiphertextHex = ""
 	}
 	saleJSON, _ := json.Marshal(wireSale)
@@ -746,7 +689,6 @@ func (b *Broker) signAndFitOfferPayload(offer bstack.OfferAd, wireSale contracts
 }
 
 type pendingSaleStoreInput struct {
-	fj          *FastMarketJournal
 	want        bstack.WantAd
 	matched     *store.SellListing
 	best        *memory.RecalledFragment
@@ -779,23 +721,18 @@ func (b *Broker) storeAndTrackPendingSale(ctx context.Context, in pendingSaleSto
 	}
 	b.mu.Lock()
 	b.pendingSales[in.offerID] = ps
-	if in.fj == nil || len(b.pendingSales) > 8192 {
-		nowUnix := time.Now().Unix()
-		for id, old := range b.pendingSales {
-			if id != in.offerID && (old.Settled || (old.ExpiresAt > 0 && old.ExpiresAt < nowUnix)) {
-				core.Zero32Array(&old.RevealKey)
-				if old.SaleOffer != nil {
-					old.SaleOffer.ClearContentKey()
-				}
-				delete(b.pendingSales, id)
+	nowUnix := time.Now().Unix()
+	for id, old := range b.pendingSales {
+		if id != in.offerID && (old.Settled || (old.ExpiresAt > 0 && old.ExpiresAt < nowUnix)) {
+			core.Zero32Array(&old.RevealKey)
+			if old.SaleOffer != nil {
+				old.SaleOffer.ClearContentKey()
 			}
+			delete(b.pendingSales, id)
 		}
 	}
 	b.mu.Unlock()
 
-	if in.fj != nil {
-		return true
-	}
 	fullSaleJSON, _ := json.Marshal(in.saleOffer)
 	var pbJSON []byte
 	if in.pb != nil {
@@ -820,24 +757,6 @@ func (b *Broker) storeAndTrackPendingSale(ctx context.Context, in pendingSaleSto
 	}); err != nil {
 		log.Printf("market: save pending sale %s: %v", in.offerID, err)
 		return false
-	}
-	if rc := b.WorkflowClient(); rc != nil {
-		oid, w, sh, sq, price, bpub, so, rk, cu, bundle := in.offerID, in.want, in.matched.Shard, in.best.Seq, in.quotePrice, in.want.Pub, in.saleOffer, in.revealKey, in.chirpURL, in.pb
-		b.spawnTracked(10*time.Second, func(sCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
-			if _, err := rc.StartSellerDealAsync(sCtx, oid, SellerDealInput{
-				Want:            w,
-				Shard:           sh,
-				Seq:             sq,
-				PriceSats:       price,
-				BuyerPub:        bpub,
-				PreCreatedOffer: so,
-				RevealKeyHex:    hex.EncodeToString(rk[:]),
-				ChirpURL:        cu,
-				ProofBundle:     bundle,
-			}); err != nil {
-				log.Printf("market: StartSellerDealAsync %s: %v", oid, err)
-			}
-		})
 	}
 	return true
 }

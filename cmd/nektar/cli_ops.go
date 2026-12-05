@@ -19,11 +19,16 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/buildinfo"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/server"
 )
 
 func callLiveAPI(info *server.DaemonInfo, method, path string, body any) (any, error) {
+	if info == nil || !core.IsLoopbackEndpointURL(info.URL) {
+		return nil, fmt.Errorf("refusing non-loopback daemon URL in daemon.json")
+	}
 	var rdr io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -33,6 +38,8 @@ func callLiveAPI(info *server.DaemonInfo, method, path string, body any) (any, e
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("X-Nektar-Client-Version", buildinfo.CleanVersion())
+	req.Header.Set("X-Nektar-Protocol-Version", fmt.Sprintf("%d", buildinfo.APIProtocolVersion))
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -57,7 +64,11 @@ func callLiveAPI(info *server.DaemonInfo, method, path string, body any) (any, e
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("daemon HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		skewHint := ""
+		if info.Version != "" && info.Version != buildinfo.CleanVersion() {
+			skewHint = fmt.Sprintf(" (running daemon is v%s while CLI is v%s — run `nektar stop && nektar up`)", info.Version, buildinfo.CleanVersion())
+		}
+		return nil, fmt.Errorf("daemon HTTP %d%s: %s", resp.StatusCode, skewHint, strings.TrimSpace(string(raw)))
 	}
 	var out any
 	_ = json.Unmarshal(raw, &out)

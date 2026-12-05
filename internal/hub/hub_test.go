@@ -1,5 +1,3 @@
-//go:build !windows
-
 package hub
 
 import (
@@ -333,5 +331,113 @@ func TestStockTermsrouteFrontOnNektarModule(t *testing.T) {
 	engLookupResp.Body.Close()
 	if engLookupResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(engErrBytes), "/ls_nektar/terms") {
 		t.Fatalf("expected engine /lookup to refuse priced history class naming /ls_nektar/terms, got %d %s", engLookupResp.StatusCode, string(engErrBytes))
+	}
+}
+
+func TestHubRestartPreservesLsNektarMarketAndBoxes(t *testing.T) {
+	ctx := context.Background()
+	tc := testchain.New(1)
+	dataDir := t.TempDir()
+
+	priv, pubHex, pw, fundTx := seedMinedFundingTx(t, tc)
+
+	node1, err := NewNode(Config{
+		Network:      "regtest",
+		DataDir:      dataDir,
+		ChainTracker: tc,
+	})
+	if err != nil {
+		t.Fatalf("NewNode #1: %v", err)
+	}
+
+	// Route strictly via bstack.TopicsForMarketAd (static tm_nektar_reg_<a..p> lanes, zero dom_* amnesia).
+	wantBEEF, _ := mintWantOnSlot(t, priv, pubHex, pw, fundTx, 0, "w-restart-1", "photonics")
+	wantTopics := bstack.TopicsForMarketAd("regtest", []string{"photonics"}, "")
+	if _, err := node1.Submit(ctx, wantBEEF, wantTopics); err != nil {
+		t.Fatalf("submit WantAd via TopicsForMarketAd(%v): %v", wantTopics, err)
+	}
+
+	offAd := bstack.OfferAd{
+		OfferID:   "off-restart-1",
+		WantID:    "w-restart-1",
+		Pub:       pubHex,
+		BuyerPub:  pubHex,
+		Net:       "regtest",
+		Domains:   []string{"photonics"},
+		PriceSats: 42,
+		Leaf:      strings.Repeat("ab", 32),
+		Revision:  1,
+		Exp:       time.Now().Add(time.Hour).UnixMilli(),
+	}
+	offSig, err := bstack.SignArtifact(priv, offAd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offPayload, err := bstack.NewOfferPayload(bstack.SignedOffer{Offer: offAd, Sig: offSig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	offCBOR, err := bstack.EncodePayload(offPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offTx, err := carrier.Mint(ctx, pw, bstack.Originator, bstack.MarketCarrierParams, offCBOR, fundTx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offTx.Inputs[0].SourceTransaction = fundTx
+	offBEEF, err := offTx.AtomicBEEF(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offTopics := bstack.TopicsForMarketAd("regtest", offAd.Domains, "")
+	if _, err := node1.Submit(ctx, offBEEF, offTopics); err != nil {
+		t.Fatalf("submit OfferAd via TopicsForMarketAd(%v): %v", offTopics, err)
+	}
+
+	// Submitting an OfferAd to the WRONG shard lane MUST return HTTP 400 Refusal (not 500).
+	srv1 := httptest.NewServer(node1.Handler())
+	wrongLane := "tm_nektar_reg_a"
+	if wrongLane == offTopics[0] {
+		wrongLane = "tm_nektar_reg_b"
+	}
+	badReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv1.URL+"/submit", bytes.NewReader(offBEEF))
+	badReq.Header.Set("Content-Type", "application/octet-stream")
+	badReq.Header.Set("X-Topics", `["`+wrongLane+`"]`)
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 Refusal on mismatched topic lane, got %d", badResp.StatusCode)
+	}
+	srv1.Close()
+
+	if err := node1.Close(); err != nil {
+		t.Fatalf("node1.Close: %v", err)
+	}
+
+	// Restart Hub on the exact same DataDir: 100% of ls_nektar records MUST survive!
+	node2, err := NewNode(Config{
+		Network:      "regtest",
+		DataDir:      dataDir,
+		ChainTracker: tc,
+	})
+	if err != nil {
+		t.Fatalf("NewNode #2 after restart: %v", err)
+	}
+	defer node2.Close()
+
+	for _, kind := range []bstack.ArtifactKind{bstack.KindWant, bstack.KindOffer} {
+		qRaw, _ := json.Marshal(bstack.MarketQuery{Domain: "photonics", Kind: kind})
+		ans, lErr := node2.Lookup(ctx, &lookup.LookupQuestion{Service: bstack.LookupService, Query: qRaw})
+		if lErr != nil {
+			t.Fatalf("node2.Lookup(%s): %v", kind, lErr)
+		}
+		evs, _ := ans.Result.([]bstack.MarketEvent)
+		if len(evs) != 1 {
+			t.Fatalf("expected 1 restored %s record after Hub restart, got %d", kind, len(evs))
+		}
 	}
 }

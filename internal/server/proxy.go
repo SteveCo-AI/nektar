@@ -177,7 +177,11 @@ func (a *App) resolveUpstreamSecretValue(ctx context.Context, raw string) string
 			w = a.mem.Chain().BRC100Wallet()
 		}
 	}
-	secretBytes, err := bstack.ResolveBsecretURI(ctx, kv, w, a.cfg.HTTPClient, trimmed)
+	hc := a.httpClient
+	if hc == nil {
+		hc = a.cfg.HTTPClient
+	}
+	secretBytes, err := bstack.ResolveBsecretURI(ctx, kv, w, hc, trimmed)
 	if err != nil {
 		return ""
 	}

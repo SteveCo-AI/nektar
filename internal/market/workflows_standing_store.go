@@ -90,6 +90,7 @@ type StandingOrderState struct {
 	AgentID                string   `json:"agentId,omitempty"`
 	ExpiresAtUnix          int64    `json:"expiresAtUnix"`
 	OffersSeen             int      `json:"offersSeen"`
+	SeenOfferIDs           []string `json:"seenOfferIds,omitempty"`
 	Attempts               int      `json:"attempts"`
 	Fills                  int      `json:"fills"`
 	MaxFills               int      `json:"maxFills"`

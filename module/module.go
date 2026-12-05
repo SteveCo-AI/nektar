@@ -17,6 +17,8 @@ import (
 	"github.com/lightwebinc/bcommon/termsroute"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/buildinfo"
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 const (
@@ -26,7 +28,7 @@ const (
 )
 
 // Build is the version string logged when the module mounts.
-var Build = "0.1.0"
+var Build = buildinfo.CleanVersion()
 
 // Front pairs a bcommon/termsroute.Front with its configured listen address.
 type Front struct {
@@ -172,7 +174,9 @@ func Mount(host bmodule.Host, c *Config, overlayTopics []string, journal Journal
 	case hdrs != nil:
 		payHeaders = hdrs
 	case c.HeadersURL != "":
-		payHeaders = headers.New(c.HeadersURL)
+		hdrClient := headers.New(c.HeadersURL)
+		hdrClient.HTTP = core.SafeHTTPClientForNetwork(c.Network, 10*time.Second)
+		payHeaders = hdrClient
 	}
 
 	if c.Listen != "" {

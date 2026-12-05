@@ -210,7 +210,6 @@ func TestGauntlet_HostageReceiptUnilateralSlashCountersigRollbackAndBoxReputatio
 	buyerEng := NewEngine(buyerMem, DefaultPolicy())
 	scamEng := NewEngine(scamSellerMem, DefaultPolicy())
 	honestEng := NewEngine(honestSellerMem, DefaultPolicy())
-	_ = NewEngine(thirdPartyMem, DefaultPolicy())
 
 	buyerPub := buyerEng.salePubHex()
 	scamPub := scamEng.salePubHex()
@@ -261,7 +260,7 @@ func TestGauntlet_HostageReceiptUnilateralSlashCountersigRollbackAndBoxReputatio
 	// Third-party node pins buyerPub, receives Buyer's unilateral fault token from overlay, and verifies SPV + OfferAd!
 	tpPol := DefaultPolicy()
 	tpPol.PreferredSellers = map[string]bool{buyerPub: true}
-	thirdPartyEng = NewEngine(thirdPartyMem, tpPol)
+	thirdPartyEng := NewEngine(thirdPartyMem, tpPol)
 	decodedFaultAtt, err := reputation.DecodeAttestationToken(faultAttTok)
 	if err != nil {
 		t.Fatalf("DecodeAttestationToken fault: %v", err)

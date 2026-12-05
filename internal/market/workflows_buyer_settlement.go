@@ -811,7 +811,9 @@ func (e *Engine) RetryPendingPurchaseDeliveries(ctx context.Context) int {
 			continue
 		}
 		if existing, gErr := db.GetDeal(ob.DealID); gErr == nil && existing.Status == "settled" {
-			_ = db.FulfillObligation(ob.ID)
+			if fErr := db.FulfillObligation(ob.ID); fErr != nil {
+				log.Printf("market: fulfill settled obligation %s: %v", ob.ID, fErr)
+			}
 			continue
 		}
 		var p PurchaseDeliveryObligationPayload

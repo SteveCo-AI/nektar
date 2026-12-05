@@ -463,7 +463,7 @@ func (b *Broker) mintBboxCarrierBEEF(ctx context.Context, protoWallet sdkwallet.
 }
 
 func (b *Broker) publishBboxReceiptAsync(hubURL, office, envTxID string, created uint64) {
-	if b.disc == nil || b.engine == nil || b.engine.signer == nil || envTxID == "" {
+	if b.disc == nil || b.engine == nil || b.engine.signer == nil || len(envTxID) != 64 || strings.HasPrefix(envTxID, "br-") {
 		return
 	}
 	normOffice := bstack.NormalizeBboxOffice(office)

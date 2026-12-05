@@ -110,7 +110,7 @@ func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
 	InstallFastSecpVerify()
 	normalizeEngineConfig(&cfg)
 
-	rootKey, err := LoadOrCreateIdentity(cfg.Dir)
+	rootKey, err := LoadOrCreateIdentityForNetwork(cfg.Dir, cfg.Mainnet)
 	if err != nil {
 		return nil, err
 	}

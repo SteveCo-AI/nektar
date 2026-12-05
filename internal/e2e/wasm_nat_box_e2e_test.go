@@ -45,6 +45,8 @@ func TestZeroURLNATWasmBoxDiscoveryAndCall(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, sandbox.ExecutionModeHosted, pubEntry.Manifest.EffectiveExecutionMode())
 
+	// Pre-warm Seller's reusable carrier postage trees so we isolate the net +35 sat Box earning cleanly.
+	seller.broker.WarmPostageTrees(ctx)
 	sellerBalBefore := seller.mem.Chain().BalanceSats()
 
 	// 2. Buyer calls `callBox` with ZERO `SellerURL` and INVALID input -> fails locally at 0 sats!

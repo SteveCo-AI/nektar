@@ -496,7 +496,7 @@ func (b *Broker) mintWalletBboxCarrierBEEF(ctx context.Context, w sdkwallet.Inte
 }
 
 func (b *Broker) publishWalletBboxReceiptAsync(hubURL, office, envTxID string, created uint64) {
-	if b.disc == nil || b.mem == nil || b.mem.Chain() == nil || b.mem.Chain().WalletInterface() == nil || envTxID == "" {
+	if b.disc == nil || b.mem == nil || b.mem.Chain() == nil || b.mem.Chain().WalletInterface() == nil || len(envTxID) != 64 || strings.HasPrefix(envTxID, "br-") {
 		return
 	}
 	normOffice := bstack.NormalizeBboxOffice(office)
@@ -747,6 +747,14 @@ func (b *Broker) sendNATBoxCallCarrier(
 		return err
 	}
 	expUnix := nowUnix + bstack.BboxPaymentMinTTLSeconds
+	if len(b.disc.CarriedTopicsWithPrefix(ctx, hosts, "tm_bbox_")) == 0 {
+		if rErr := b.sendBboxRelayFallback(ctx, hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix); rErr == nil {
+			b.WakeBbox()
+			return nil
+		}
+		b.enqueueBboxOutbox(hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix)
+		return errors.New("market: no tm_bbox hub and 0-conf bbox relay fallback failed")
+	}
 	carrierBEEF, err := b.mintWalletBboxCarrierBEEF(ctx, port.WalletInterface(), envCBOR)
 	if err != nil {
 		if rErr := b.sendBboxRelayFallback(ctx, hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix); rErr == nil {
@@ -1057,6 +1065,13 @@ func (b *Broker) sendNATBoxResultCarrier(
 		return err
 	}
 	expUnix := nowUnix + 3600
+	if len(b.disc.CarriedTopicsWithPrefix(ctx, hosts, "tm_bbox_")) == 0 {
+		if rErr := b.sendBboxRelayFallback(ctx, hosts, normOffice, "box_result", replyTo, envCBOR, expUnix); rErr == nil {
+			return nil
+		}
+		b.enqueueBboxOutbox(hosts, normOffice, "box_result", replyTo, envCBOR, expUnix)
+		return errors.New("market: no tm_bbox hub and 0-conf box_result relay fallback failed")
+	}
 	carrierBEEF, err := b.mintWalletBboxCarrierBEEF(ctx, port.WalletInterface(), envCBOR)
 	if err != nil {
 		if rErr := b.sendBboxRelayFallback(ctx, hosts, normOffice, "box_result", replyTo, envCBOR, expUnix); rErr == nil {

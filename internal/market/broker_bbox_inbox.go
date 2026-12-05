@@ -495,7 +495,9 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 			return err
 		}
 		b.markSeenBboxTx(it.Txid, now)
-		b.publishWalletBboxReceiptAsync(hubURL, normOffice, it.Txid, uint64(max(now, 1)))
+		if !strings.HasPrefix(it.Txid, "br-") {
+			b.publishWalletBboxReceiptAsync(hubURL, normOffice, it.Txid, uint64(max(now, 1)))
+		}
 		return nil
 	}
 	if normBox == "box_result" {
@@ -503,7 +505,9 @@ func (b *Broker) handleBboxItem(ctx context.Context, hubURL string, it *reader.I
 			return err
 		}
 		b.markSeenBboxTx(it.Txid, now)
-		b.publishWalletBboxReceiptAsync(hubURL, normOffice, it.Txid, uint64(max(now, 1)))
+		if !strings.HasPrefix(it.Txid, "br-") {
+			b.publishWalletBboxReceiptAsync(hubURL, normOffice, it.Txid, uint64(max(now, 1)))
+		}
 		return nil
 	}
 

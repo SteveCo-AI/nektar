@@ -70,10 +70,17 @@ func (b *Broker) WarmPostageTrees(ctx context.Context) {
 			log.Printf("market: eager warm nk\\x02 carrier tree: %v", err)
 		}
 	}
-	if b.bboxPostage != nil && b.engine != nil && b.engine.signer != nil {
+	if b.engine != nil && b.engine.signer != nil {
 		if pw, err := b.engine.signer.ProtoWallet(); err == nil && pw != nil {
-			if err := b.bboxPostage.WarmStock(wCtx, pw); err != nil && wCtx.Err() == nil {
+			if err := b.ensureBboxPostage().WarmStock(wCtx, pw); err != nil && wCtx.Err() == nil {
 				log.Printf("market: eager warm bb\\x02 bbox postage tree: %v", err)
+			}
+		}
+	}
+	if w := b.mem.Chain().WalletInterface(); w != nil {
+		if wp := b.ensureWalletBboxPostage(); wp != nil && wp != b.bboxPostage {
+			if err := wp.WarmStock(wCtx, w); err != nil && wCtx.Err() == nil {
+				log.Printf("market: eager warm wallet bb\\x02 bbox postage tree: %v", err)
 			}
 		}
 	}

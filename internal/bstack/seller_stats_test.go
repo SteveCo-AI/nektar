@@ -40,7 +40,7 @@ func TestSellerQualityStatsFiltersSelfDealsAndCountsRepeatBuyers(t *testing.T) {
 			Domains:         []string{"ops"},
 			DealID:          dealID,
 			DealReceiptHash: rcpHash,
-			Token:           "nektarrep1." + dealID,
+			Token:           "nektarrep2." + dealID,
 			CompositeBP:     compBP,
 			Exp:             time.Now().Add(time.Hour).UnixMilli(),
 		}

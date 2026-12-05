@@ -156,9 +156,6 @@ func (b *Broker) electedPlaneTopics() []string {
 
 	normOffice := bstack.NormalizeBboxOffice(office)
 	add("tm_bbox_" + normOffice)
-	for _, t := range bstack.TopicsForBboxRelay(netName) {
-		add(t)
-	}
 	if b.disc != nil {
 		tCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		for _, t := range b.disc.CarriedTopicsWithPrefix(tCtx, nil, "tm_bbox_") {
@@ -180,14 +177,23 @@ func (b *Broker) electedPlaneTopics() []string {
 			add(lane)
 		}
 	}
-	for _, d := range b.activeListingDomains() {
+	listingDoms := b.activeListingDomains()
+	standingDoms := b.activeStandingOrderDomains()
+	for _, d := range listingDoms {
 		addDomain(d)
 	}
-	for _, d := range b.activeStandingOrderDomains() {
+	for _, d := range standingDoms {
 		addDomain(d)
 	}
 	for _, d := range wantDoms {
 		addDomain(d)
+	}
+	// RFC-004: keep idle nodes off all 16 nibble lanes; subscribe to the 0-conf KindBboxRelay
+	// lane only once the node hosts a published Box, sells/buys actively, or awaits a NAT reply.
+	if b.hasPublishedBoxes() || b.hasPendingBboxActivity() || len(listingDoms) > 0 || len(standingDoms) > 0 || len(wantDoms) > 0 {
+		for _, t := range bstack.TopicsForBboxRelay(netName) {
+			add(t)
+		}
 	}
 	return out
 }

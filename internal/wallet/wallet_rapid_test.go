@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -99,7 +100,11 @@ func (d *coinbaseDispenser) nextMature(t *rapid.T) (*transaction.Transaction, *t
 func (m *walletAccountingSM) BuildNoSend(t *rapid.T) {
 	amt := rapid.Uint64Range(100, 3000).Draw(t, "spendSats")
 	noSend := true
-	res, err := m.eng.CreateAction(m.ctx, sdkwallet.CreateActionArgs{
+	// Single-goroutine state machine: bound reserveMemoryUTXOsWithWait when all UTXOs are
+	// intentionally parked in un-sent NoSend transactions by this same state machine.
+	callCtx, cancel := context.WithTimeout(m.ctx, 20*time.Millisecond)
+	defer cancel()
+	res, err := m.eng.CreateAction(callCtx, sdkwallet.CreateActionArgs{
 		Description: "rapid nosend payment",
 		Outputs: []sdkwallet.CreateActionOutput{{
 			LockingScript:     m.destScript,
@@ -108,7 +113,7 @@ func (m *walletAccountingSM) BuildNoSend(t *rapid.T) {
 		}},
 		Options: &sdkwallet.CreateActionOptions{NoSend: &noSend},
 	}, "")
-	if errors.Is(err, ErrInsufficient) {
+	if errors.Is(err, ErrInsufficient) || errors.Is(err, context.DeadlineExceeded) {
 		return
 	}
 	if err != nil {

@@ -106,8 +106,11 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 		Domains:   []string{"science"},
 	})
 	require.NoError(t, err)
-	_, err = sellerGood.broker.PublishBoxAds(ctx)
+	nPub, err := sellerGood.broker.PublishBoxAds(ctx)
+	t.Logf("PublishBoxAds(good): n=%d err=%v hosts=%v", nPub, err, sellerGood.disc.ActiveHosts())
 	require.NoError(t, err)
+	allAns, allErr := hub1.hubNode.Lookup(ctx, &lookup.LookupQuestion{Service: bstack.LookupService, Query: []byte(`{}`)})
+	t.Logf("hub1 Lookup({}): err=%v outputs=%d", allErr, len(allAns.Outputs))
 	goodTxID := firstHubBoxTxID(t, ctx, hub1, "clean-science-box")
 	require.NotEmpty(t, goodTxID)
 

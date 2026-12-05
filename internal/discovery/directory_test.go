@@ -90,8 +90,9 @@ func TestRemoteChirpClosureViaBRC167BstoreProvider(t *testing.T) {
 
 func TestThreeLayerDiscoveryFederationAndRemoteChirpSeed(t *testing.T) {
 	ctx := context.Background()
+	shared := chain.NewSharedMemoryChain()
 
-	hub1, err := hub.NewNode(hub.Config{Network: "memory", DBPath: t.TempDir() + "/hub1.sqlite", EnableFinger: true})
+	hub1, err := hub.NewNode(hub.Config{Network: "memory", DBPath: t.TempDir() + "/hub1.sqlite", ChainTracker: shared, EnableFinger: true})
 	if err != nil {
 		if errors.Is(err, hub.ErrHubRequiresUnix) {
 			t.Skip(err)
@@ -102,7 +103,7 @@ func TestThreeLayerDiscoveryFederationAndRemoteChirpSeed(t *testing.T) {
 	hub1Srv := httptest.NewServer(hub1.Handler())
 	defer hub1Srv.Close()
 
-	sellerMem := newNodeMem(t)
+	sellerMem := newSharedNodeMem(t, shared)
 	if _, err := sellerMem.Remember(ctx, memory.RememberInput{
 		Shard:      "ops",
 		Text:       "Teranode UTXO fan-out keeps 16 parallel spend slots hot.",
@@ -121,7 +122,7 @@ func TestThreeLayerDiscoveryFederationAndRemoteChirpSeed(t *testing.T) {
 	sellerDisc := New(sellerMem, []string{hub1Srv.URL}, nil)
 	publishTestPeerWithFinger(t, ctx, sellerDisc, hub1Srv.URL, "bob@nektar.run", sellerHTTP.URL)
 
-	buyerMem := newNodeMem(t)
+	buyerMem := newSharedNodeMem(t, shared)
 	buyerDisc := New(buyerMem, nil, nil)
 	joinedURL, _, err := buyerDisc.JoinHost(ctx, hub1Srv.URL)
 	if err != nil || joinedURL != hub1Srv.URL {

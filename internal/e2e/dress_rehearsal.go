@@ -496,11 +496,16 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 
 	// Attack 8: Mainnet JoinHost against Testnet Hub + MCP Bridge reboot mismatch
 	testHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/manifest.json" {
+		switch r.URL.Path {
+		case "/readyz":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "network": "testnet"})
+		case "/listTopicManagers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"tm_nektar_test_a": map[string]any{"name": "Nektar Testnet"}})
+		case "/manifest.json":
 			_ = json.NewEncoder(w).Encode(map[string]any{"brc180": "1.0", "topics": []string{"tm_nektar_test_a"}})
-			return
+		default:
+			http.NotFound(w, r)
 		}
-		http.NotFound(w, r)
 	}))
 	defer testHub.Close()
 	if _, _, err = mainNode.disc.JoinHost(ctx, testHub.URL); !errors.Is(err, core.ErrCrossNetworkHub) {
@@ -527,5 +532,5 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 		return checks, "", fmt.Errorf("cross-contamination detected: mainSpent=%d dbChanged=%v", mainSpent, mainSQLiteBefore != mainSQLiteAfter)
 	}
 	lr.Record(time.Since(t0))
-	return checks, "11/11 cross-network guards blocked; 0 B Mainnet DB diff, 0 sats Mainnet spend", nil
+	return checks, fmt.Sprintf("%d/%d cross-network guards blocked; 0 B Mainnet DB diff, 0 sats Mainnet spend", checks, checks), nil
 }

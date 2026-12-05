@@ -60,6 +60,19 @@ variable "admin_ssh_cidrs" {
   description = "Allowed IPv4 CIDRs for SSH administration + GitHub Actions deploy runner"
 }
 
+variable "metrics_allowed_cidrs" {
+  type        = list(string)
+  default     = []
+  description = "Optional CIDR allowlist for HTTPS /metrics scraping (in addition to constant-time Bearer OVERLAY_METRICS_TOKEN auth). Leave empty to allow Bearer-authenticated scraping from any operator IP."
+}
+
+variable "overlay_metrics_token" {
+  type        = string
+  sensitive   = true
+  default     = ""
+  description = "Optional OVERLAY_METRICS_TOKEN written to /etc/nektar/metrics.env (0600) on bootstrap. Leave empty (recommended) to keep tokens strictly box-local in /etc/nektar/overlay2.env."
+}
+
 variable "ssh_user" {
   type    = string
   default = "nektarops"
@@ -129,6 +142,22 @@ resource "google_compute_disk" "overlay2_data" {
 }
 
 locals {
+  metrics_cidr_guard = length(var.metrics_allowed_cidrs) > 0 ? join("\n", [
+    "\t@metrics_denied_ip {",
+    "\t\tpath /metrics /metrics/*",
+    "\t\tnot remote_ip ${join(" ", var.metrics_allowed_cidrs)}",
+    "\t}",
+    "\thandle @metrics_denied_ip {",
+    "\t\trespond 403",
+    "\t}",
+  ]) : ""
+
+  caddyfile_rendered = replace(
+    file("${path.module}/../templates/Caddyfile.gcp"),
+    "\t# OPENTOFU_METRICS_CIDR_GUARD",
+    local.metrics_cidr_guard,
+  )
+
   gcp_services = [
     {
       name             = "nektar-overlay2"
@@ -227,10 +256,11 @@ resource "google_compute_instance" "overlay2" {
     serial-port-enable     = "FALSE"
     ssh-keys               = "${var.ssh_user}:${var.ssh_public_key}"
     user-data = templatefile("${path.module}/../templates/cloud-init.yaml.tftpl", {
-      nektar_version = var.nektar_version
-      data_device    = "/dev/disk/by-id/google-nektar-data"
-      caddyfile_b64  = filebase64("${path.module}/../templates/Caddyfile.gcp")
-      services       = local.gcp_services
+      nektar_version        = var.nektar_version
+      data_device           = "/dev/disk/by-id/google-nektar-data"
+      caddyfile_b64         = base64encode(local.caddyfile_rendered)
+      overlay_metrics_token = var.overlay_metrics_token
+      services              = local.gcp_services
     })
   }
 }
@@ -238,4 +268,21 @@ resource "google_compute_instance" "overlay2" {
 output "overlay2_ipv4" {
   value       = google_compute_address.overlay2_ipv4.address
   description = "Point A records for overlay2.nektar.run and testnet2.nektar.run here"
+}
+
+output "metrics_endpoints" {
+  value = {
+    overlay2_hub = "https://overlay2.nektar.run/metrics"
+  }
+  description = "Authenticated HTTPS OpenMetrics endpoint (requires Authorization: Bearer <OVERLAY_METRICS_TOKEN>)"
+}
+
+output "local_metrics_curl" {
+  value       = "curl -fsS -H \"Authorization: Bearer $OVERLAY_METRICS_TOKEN\" https://overlay2.nektar.run/metrics"
+  description = "Query GCP replica hub Prometheus metrics directly from your local machine"
+}
+
+output "local_ssh_tunnel" {
+  value       = "ssh -N -L 18433:127.0.0.1:18432 ${var.ssh_user}@${google_compute_address.overlay2_ipv4.address}"
+  description = "Zero-token SSH loopback tunnel to scrape http://127.0.0.1:18433/metrics locally"
 }

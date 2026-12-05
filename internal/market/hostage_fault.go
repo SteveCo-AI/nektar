@@ -216,13 +216,15 @@ func (e *Engine) EmitSellerCounterProofIfHonest(ctx context.Context, dealID stri
 	if err != nil {
 		return "", err
 	}
-	_ = e.mem.DB().SaveUnilateralCounterProof(store.UnilateralCounterProofRow{
+	if err := e.mem.DB().SaveUnilateralCounterProof(store.UnilateralCounterProofRow{
 		Net:        cp.Net,
 		DealID:     cp.DealID,
 		SellerPub:  cp.SellerPub,
 		ProofToken: cpTok,
 		VerifiedAt: cp.Timestamp,
-	})
+	}); err != nil {
+		return "", fmt.Errorf("market: save unilateral counter-proof: %w", err)
+	}
 	return cpTok, nil
 }
 
@@ -234,12 +236,15 @@ func (e *Engine) EmitContradictionReRateForFragment(ctx context.Context, shard s
 		return "", nil
 	}
 	frag, err := e.mem.DB().GetFragment(shard, seq)
-	if err != nil || len(frag.Provenance) == 0 {
+	if err != nil {
+		return "", err
+	}
+	if len(frag.Provenance) == 0 {
 		return "", nil
 	}
 	prov, err := core.ParseProvenance(frag.Provenance)
 	if err != nil {
-		return "", nil
+		return "", err
 	}
 	dealID := ""
 	if strings.HasPrefix(prov.Source, "market:") {

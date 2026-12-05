@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"strings"
@@ -820,12 +821,14 @@ func (s *Service) recordConsumedDealFromFragment(rec store.FragmentRecord) {
 	if dealID == "" {
 		return
 	}
-	_ = s.db.RecordSessionConsumedDeal(store.SessionConsumedDeal{
+	if recErr := s.db.RecordSessionConsumedDeal(store.SessionConsumedDeal{
 		DealID:    dealID,
 		Shard:     rec.Shard,
 		Seq:       rec.Seq,
 		SellerPub: prov.SignerPub,
-	})
+	}); recErr != nil {
+		slog.Debug("memory: record session consumed deal failed", "deal", dealID, "err", recErr)
+	}
 }
 
 // Prove constructs a self-contained ProofBundle for (shard, seq) and runs full offline SPV verification.

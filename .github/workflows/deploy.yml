@@ -96,6 +96,7 @@ jobs:
           DEPLOY_SHA: ${{ steps.resolve.outputs.sha }}
           BINARY_SHA256: ${{ steps.resolve.outputs.binary_sha256 }}
           SITE_ONLY: ${{ inputs.site_only || false }}
+          METRICS_ALLOWED_CIDRS: ${{ vars.METRICS_ALLOWED_CIDRS || '' }}
         run: |
           set -euo pipefail
           install -m 700 -d ~/.ssh
@@ -113,6 +114,22 @@ jobs:
           cp install/install.ps1 "$STAGE/site/install.ps1"
           rm -f "$STAGE/site/preflight.yml"
           cp deploy/iac/templates/Caddyfile.hetzner "$STAGE/Caddyfile.hetzner"
+          if [ -n "$METRICS_ALLOWED_CIDRS" ]; then
+            awk -v cidrs="$METRICS_ALLOWED_CIDRS" '
+              /# OPENTOFU_METRICS_CIDR_GUARD/ {
+                print "\t@metrics_denied_ip {"
+                print "\t\tpath /metrics /metrics/*"
+                print "\t\tnot remote_ip " cidrs
+                print "\t}"
+                print "\thandle @metrics_denied_ip {"
+                print "\t\trespond 403"
+                print "\t}"
+                next
+              }
+              { print }
+            ' "$STAGE/Caddyfile.hetzner" > "$STAGE/Caddyfile.hetzner.tmp"
+            mv "$STAGE/Caddyfile.hetzner.tmp" "$STAGE/Caddyfile.hetzner"
+          fi
           if [ "$SITE_ONLY" != "true" ]; then
             cp /tmp/nektar-release/nektar-linux-amd64.tar.gz "$STAGE/nektar-linux-amd64.tar.gz"
           fi
@@ -232,6 +249,7 @@ jobs:
           HOSTKEY: ${{ secrets.GCP_OVERLAY2_HOST_KEY }}
           DEPLOY_SHA: ${{ needs.hetzner.outputs.sha }}
           BINARY_SHA256: ${{ needs.hetzner.outputs.binary_sha256 }}
+          METRICS_ALLOWED_CIDRS: ${{ vars.METRICS_ALLOWED_CIDRS || '' }}
         run: |
           set -euo pipefail
           if [ -z "$HOST" ] || [ -z "$KEY" ]; then
@@ -252,6 +270,22 @@ jobs:
           fi
           printf '%s  %s\n' "$BINARY_SHA256" "/tmp/gcp-stage/nektar-linux-amd64.tar.gz" | sha256sum -c -
           cp deploy/iac/templates/Caddyfile.gcp /tmp/gcp-stage/Caddyfile.gcp
+          if [ -n "$METRICS_ALLOWED_CIDRS" ]; then
+            awk -v cidrs="$METRICS_ALLOWED_CIDRS" '
+              /# OPENTOFU_METRICS_CIDR_GUARD/ {
+                print "\t@metrics_denied_ip {"
+                print "\t\tpath /metrics /metrics/*"
+                print "\t\tnot remote_ip " cidrs
+                print "\t}"
+                print "\thandle @metrics_denied_ip {"
+                print "\t\trespond 403"
+                print "\t}"
+                next
+              }
+              { print }
+            ' /tmp/gcp-stage/Caddyfile.gcp > /tmp/gcp-stage/Caddyfile.gcp.tmp
+            mv /tmp/gcp-stage/Caddyfile.gcp.tmp /tmp/gcp-stage/Caddyfile.gcp
+          fi
           tar -czf /tmp/gcp-payload.tar.gz -C /tmp/gcp-stage .
 
           SSH_USER="${USER:-nektarops}"

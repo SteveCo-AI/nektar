@@ -70,7 +70,7 @@ func ComputeInputMemoryRoot(items []RecalledFragment) string {
 		_, _ = h.Write([]byte("nektar/pipeline-input/v1"))
 		_, _ = h.Write([]byte(it.Shard))
 		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(fmt.Sprintf("%d", it.Seq)))
+		_, _ = fmt.Fprintf(h, "%d", it.Seq)
 		_, _ = h.Write([]byte{0})
 		_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(it.Leaf))))
 		_, _ = h.Write([]byte{0})

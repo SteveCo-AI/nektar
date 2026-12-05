@@ -526,7 +526,8 @@ func (a *workflowActivities) StandingOrderEvalOffer(ctx context.Context, st Stan
 			Shard: firstStandingDomain(off.Domains),
 			Class: off.OntologyID,
 		})
-		if cErr != nil || !dec.Allow {
+		allowed := cErr == nil && dec.Allow
+		if !allowed {
 			return standingOfferEvalResult{Accepted: false, BuyerPub: buyerPub}, nil
 		}
 	}

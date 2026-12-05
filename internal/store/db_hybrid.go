@@ -146,6 +146,7 @@ func ensureFTS5TitleTagsTx(tx *sql.Tx) error {
 	if err != nil {
 		return fmt.Errorf("store: backfill fragments_fts select: %w", err)
 	}
+	defer func() { _ = rows.Close() }()
 	type ftsSeed struct {
 		shard, path, class, ontID, blobHash string
 		seq                                 int64
@@ -155,13 +156,11 @@ func ensureFTS5TitleTagsTx(tx *sql.Tx) error {
 	for rows.Next() {
 		var s ftsSeed
 		if err := rows.Scan(&s.shard, &s.seq, &s.path, &s.class, &s.ontID, &s.data, &s.blobHash); err != nil {
-			_ = rows.Close()
 			return err
 		}
 		seeds = append(seeds, s)
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return err
 	}
 	if err := rows.Close(); err != nil {
@@ -548,31 +547,31 @@ func (d *DB) EntitiesForFragments(refs []FragmentCoord, maxEntities int) ([]stri
 	seen := make(map[string]struct{}, maxEntities)
 	out := make([]string, 0, maxEntities)
 	for _, ref := range refs {
-		rows, err := rdb.QueryContext(context.Background(),
-			`SELECT subject, object FROM memory_edges WHERE shard = ? AND seq = ? LIMIT 32`, ref.Shard, ref.Seq)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var sub, obj string
-			if sErr := rows.Scan(&sub, &obj); sErr != nil {
-				_ = rows.Close()
-				return nil, sErr
+		if qErr := func() error {
+			rows, err := rdb.QueryContext(context.Background(),
+				`SELECT subject, object FROM memory_edges WHERE shard = ? AND seq = ? LIMIT 32`, ref.Shard, ref.Seq)
+			if err != nil {
+				return err
 			}
-			for _, ent := range []string{sub, obj} {
-				if ent == "" {
-					continue
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+				var sub, obj string
+				if sErr := rows.Scan(&sub, &obj); sErr != nil {
+					return sErr
 				}
-				if _, dup := seen[ent]; !dup {
-					seen[ent] = struct{}{}
-					out = append(out, ent)
+				for _, ent := range []string{sub, obj} {
+					if ent == "" {
+						continue
+					}
+					if _, dup := seen[ent]; !dup {
+						seen[ent] = struct{}{}
+						out = append(out, ent)
+					}
 				}
 			}
-		}
-		rErr := rows.Err()
-		_ = rows.Close()
-		if rErr != nil {
-			return nil, rErr
+			return rows.Err()
+		}(); qErr != nil {
+			return nil, qErr
 		}
 		if len(out) >= maxEntities {
 			return out[:maxEntities], nil

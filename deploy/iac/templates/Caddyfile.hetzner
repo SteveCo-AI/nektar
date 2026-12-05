@@ -16,6 +16,25 @@
 	}
 }
 
+# Block /admin/* unconditionally; allow /metrics/* ONLY with Authorization: Bearer <token>
+# (Nektar validates OVERLAY_METRICS_TOKEN / NEKTAR_HTTP_TOKEN in constant time and rejects
+# proxied requests without a valid token via core.IsStrictDirectLoopback).
+# Optional CIDR lock is injected by OpenTofu (var.metrics_allowed_cidrs) or deploy.yml (vars.METRICS_ALLOWED_CIDRS).
+(metrics_guard) {
+	@admin path /admin /admin/*
+	handle @admin {
+		respond 403
+	}
+	@metrics_unauth {
+		path /metrics /metrics/*
+		not header Authorization "Bearer *"
+	}
+	handle @metrics_unauth {
+		respond 403
+	}
+	# OPENTOFU_METRICS_CIDR_GUARD
+}
+
 www.nektar.run {
 	import security_headers
 	redir https://nektar.run{uri} permanent
@@ -40,9 +59,15 @@ nektar.run {
 	redir /docs/run-a-hub.html /docs/#hub permanent
 	redir /docs/run-an-agent.html /docs/#operate permanent
 
-	# Block internal admin & Prometheus metrics routes from public internet traffic
-	@internal path /admin /admin/* /metrics /metrics/*
-	respond @internal 403
+	# Block /admin/* unconditionally; allow Bearer-authenticated /metrics (constant-time verified by Nektar)
+	import metrics_guard
+	@metrics_authed {
+		path /metrics /metrics/*
+		header Authorization "Bearer *"
+	}
+	handle @metrics_authed {
+		reverse_proxy 127.0.0.1:18430
+	}
 
 	# Canonical installer endpoints served directly from /var/www/nektar (synced by deploy.yml)
 	@installers path /install.sh /install.ps1
@@ -100,8 +125,7 @@ overlay.nektar.run {
 	log {
 		output discard
 	}
-	@internal path /admin /admin/* /metrics /metrics/*
-	respond @internal 403
+	import metrics_guard
 	reverse_proxy 127.0.0.1:18432 {
 		flush_interval -1
 	}
@@ -112,8 +136,7 @@ testnet.nektar.run {
 	log {
 		output discard
 	}
-	@internal path /admin /admin/* /metrics /metrics/*
-	respond @internal 403
+	import metrics_guard
 	reverse_proxy 127.0.0.1:18420 {
 		flush_interval -1
 	}

@@ -55,6 +55,19 @@ variable "admin_ssh_cidrs" {
   default     = ["0.0.0.0/0", "::/0"]
 }
 
+variable "metrics_allowed_cidrs" {
+  type        = list(string)
+  description = "Optional CIDR allowlist for HTTPS /metrics scraping (in addition to constant-time Bearer OVERLAY_METRICS_TOKEN auth). Leave empty to allow Bearer-authenticated scraping from any operator IP."
+  default     = []
+}
+
+variable "overlay_metrics_token" {
+  type        = string
+  sensitive   = true
+  description = "Optional OVERLAY_METRICS_TOKEN written to /etc/nektar/metrics.env (0600) on bootstrap. Leave empty (recommended) to keep tokens strictly box-local in /etc/nektar/mainnet.env."
+  default     = ""
+}
+
 variable "ssh_public_key" {
   type        = string
   description = "Operator Ed25519 SSH public key"
@@ -117,6 +130,22 @@ resource "hcloud_volume" "nektar_data" {
 }
 
 locals {
+  metrics_cidr_guard = length(var.metrics_allowed_cidrs) > 0 ? join("\n", [
+    "\t@metrics_denied_ip {",
+    "\t\tpath /metrics /metrics/*",
+    "\t\tnot remote_ip ${join(" ", var.metrics_allowed_cidrs)}",
+    "\t}",
+    "\thandle @metrics_denied_ip {",
+    "\t\trespond 403",
+    "\t}",
+  ]) : ""
+
+  caddyfile_rendered = replace(
+    file("${path.module}/../templates/Caddyfile.hetzner"),
+    "\t# OPENTOFU_METRICS_CIDR_GUARD",
+    local.metrics_cidr_guard,
+  )
+
   hetzner_services = [
     {
       name             = "nektar-mainnet"
@@ -194,10 +223,11 @@ resource "hcloud_server" "spine" {
   rebuild_protection = true
 
   user_data = templatefile("${path.module}/../templates/cloud-init.yaml.tftpl", {
-    nektar_version = var.nektar_version
-    data_device    = hcloud_volume.nektar_data.linux_device
-    caddyfile_b64  = filebase64("${path.module}/../templates/Caddyfile.hetzner")
-    services       = local.hetzner_services
+    nektar_version        = var.nektar_version
+    data_device           = hcloud_volume.nektar_data.linux_device
+    caddyfile_b64         = base64encode(local.caddyfile_rendered)
+    overlay_metrics_token = var.overlay_metrics_token
+    services              = local.hetzner_services
   })
 
   public_net {
@@ -220,4 +250,23 @@ output "overlay1_ipv4" {
 
 output "overlay1_data_device" {
   value = hcloud_volume.nektar_data.linux_device
+}
+
+output "metrics_endpoints" {
+  value = {
+    overlay_hub = "https://overlay.nektar.run/metrics"
+    agent_spine = "https://nektar.run/metrics"
+    testnet_hub = "https://testnet.nektar.run/metrics"
+  }
+  description = "Authenticated HTTPS OpenMetrics endpoints (require Authorization: Bearer <OVERLAY_METRICS_TOKEN|NEKTAR_HTTP_TOKEN>)"
+}
+
+output "local_metrics_curl" {
+  value       = "curl -fsS -H \"Authorization: Bearer $OVERLAY_METRICS_TOKEN\" https://overlay.nektar.run/metrics"
+  description = "Query Hetzner primary hub Prometheus metrics directly from your local machine"
+}
+
+output "local_ssh_tunnel" {
+  value       = "ssh -N -L 18432:127.0.0.1:18432 -L 18430:127.0.0.1:18430 root@${hcloud_primary_ip.ipv4.ip_address}"
+  description = "Zero-token SSH loopback tunnel to scrape http://127.0.0.1:18432/metrics and http://127.0.0.1:18430/metrics locally"
 }

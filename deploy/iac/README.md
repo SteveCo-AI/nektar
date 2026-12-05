@@ -63,6 +63,50 @@ Every successful `release` workflow automatically runs [deploy.yml](../../.githu
 3. Validates and reloads `/etc/caddy/Caddyfile` from `deploy/iac/templates/Caddyfile.{hetzner,gcp}` (with automatic `.bak` restore on syntax error).
 4. Restarts `systemd` units and checks `/readyz` + `/manifest.json` — rolling back automatically to `/usr/local/bin/nektar.prev` if any check fails.
 
+## 4. Local Metrics & Observability Access (`/metrics`)
+
+`/admin/*` is unconditionally blocked (`403`) at Caddy. `/metrics` is protected by **two layers**:
+
+1. **Caddy edge guard (`metrics_guard`):** Rejects any request without `Authorization: Bearer <token>` with `403` at the edge (and optionally enforces `var.metrics_allowed_cidrs` via `not remote_ip ...`).
+2. **Nektar constant-time Bearer auth:** Because Caddy sets `X-Forwarded-For`, `core.IsStrictDirectLoopback` returns `false` on proxied traffic and Nektar verifies `OVERLAY_METRICS_TOKEN` (hubs) or `NEKTAR_HTTP_TOKEN` / `NEKTAR_OPERATOR_TOKEN` (`nektar.run`) in constant time (fail-closed `403` when unset).
+
+### Option A — Direct HTTPS from your local machine (Bearer token)
+
+```bash
+# Hetzner EU Primary Hub (`overlay.nektar.run`)
+curl -fsS -H "Authorization: Bearer $OVERLAY_METRICS_TOKEN" https://overlay.nektar.run/metrics
+
+# GCP Replica Hub (`overlay2.nektar.run`)
+curl -fsS -H "Authorization: Bearer $OVERLAY2_METRICS_TOKEN" https://overlay2.nektar.run/metrics
+
+# Hetzner Agent Spine (`nektar.run`)
+curl -fsS -H "Authorization: Bearer $NEKTAR_HTTP_TOKEN" https://nektar.run/metrics
+```
+
+To additionally restrict HTTPS `/metrics` to your workstation/VPN IP(s) in OpenTofu:
+
+```bash
+tofu apply \
+  -var="ssh_public_key=$(cat ~/.ssh/id_ed25519.pub)" \
+  -var='metrics_allowed_cidrs=["<your-ip>/32"]'
+```
+
+*(For GitHub Actions `deploy.yml` rollouts, you can also set the repository variable `METRICS_ALLOWED_CIDRS` to a space-separated CIDR list so Caddy reloads preserve the same IP allowlist.)*
+
+### Option B — Zero-token SSH loopback tunnel
+
+```bash
+# Hetzner primary (:18432 hub + :18430 spine)
+ssh -N -L 18432:127.0.0.1:18432 -L 18430:127.0.0.1:18430 root@<overlay1_ipv4>
+curl -fsS http://127.0.0.1:18432/metrics
+
+# GCP replica (:18433 -> remote :18432)
+ssh -N -L 18433:127.0.0.1:18432 nektarops@<overlay2_ipv4>
+curl -fsS http://127.0.0.1:18433/metrics
+```
+
+Run `tofu output` in `deploy/iac/hetzner` or `deploy/iac/gcp` to print the exact endpoints, `curl` commands, and SSH tunnel lines for each host.
+
 ## Why Zero-Docker + Pure IaC?
 
 - **Detached SSD persistence:** Both `hcloud_volume` (`delete_protection = true`) and `google_compute_disk` (`prevent_destroy = true`) mount at `/var/lib/nektar`, so rebuilding or resizing a VM never touches SQLite WAL, keys, backups, or `bstore` blobs.

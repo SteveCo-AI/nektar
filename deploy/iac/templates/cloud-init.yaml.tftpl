@@ -40,6 +40,12 @@ write_files:
     permissions: '0644'
     encoding: b64
     content: ${caddyfile_b64}
+%{ if overlay_metrics_token != "" ~}
+  - path: /etc/nektar/metrics.env
+    permissions: '0600'
+    content: |
+      OVERLAY_METRICS_TOKEN=${overlay_metrics_token}
+%{ endif ~}
 
   - path: /usr/local/sbin/nektar-install-binary
     permissions: '0755'
@@ -84,6 +90,7 @@ write_files:
       StateDirectory=nektar
       WorkingDirectory=/var/lib/nektar/${svc.data_subdir}
       ExecStart=${svc.exec_start}
+      EnvironmentFile=-/etc/nektar/metrics.env
       EnvironmentFile=-${svc.env_file}
 %{ for k, v in svc.env ~}
       Environment="${k}=${v}"

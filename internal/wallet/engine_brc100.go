@@ -576,11 +576,13 @@ func (e *Engine) releaseTxReservation(ctx context.Context, txRowID int64) {
 	if e.sqlDB == nil || txRowID <= 0 {
 		return
 	}
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
 	e.utxoMu.Lock()
 	defer e.utxoMu.Unlock()
-	_, _ = e.sqlDB.ExecContext(ctx, `UPDATE wallet_outputs SET reserved_by_tx_id = 0 WHERE reserved_by_tx_id = ?`, txRowID)
-	_, _ = e.sqlDB.ExecContext(ctx, `DELETE FROM wallet_outputs WHERE tx_row_id = ?`, txRowID)
-	_, _ = e.sqlDB.ExecContext(ctx, `DELETE FROM wallet_txs WHERE id = ?`, txRowID)
+	_, _ = e.sqlDB.ExecContext(dbCtx, `UPDATE wallet_outputs SET reserved_by_tx_id = 0 WHERE reserved_by_tx_id = ?`, txRowID)
+	_, _ = e.sqlDB.ExecContext(dbCtx, `DELETE FROM wallet_outputs WHERE tx_row_id = ?`, txRowID)
+	_, _ = e.sqlDB.ExecContext(dbCtx, `DELETE FROM wallet_txs WHERE id = ?`, txRowID)
 	e.invalidatePoolLocked()
 }
 
@@ -1168,6 +1170,12 @@ func (e *Engine) commitActionTx(
 	e.utxoMu.Lock()
 	defer e.utxoMu.Unlock()
 
+	// Detach caller cancellation so an already-broadcast transaction NEVER fails to commit
+	// its spent inputs and change outputs into wallet.sqlite (which would strand change sats).
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	ctx = dbCtx
+
 	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1576,6 +1584,12 @@ func (e *Engine) InternalizeAction(ctx context.Context, args sdkwallet.Internali
 
 	e.utxoMu.Lock()
 	defer e.utxoMu.Unlock()
+
+	// Detach caller cancellation so an already-broadcast transaction NEVER fails to commit
+	// its spent inputs and change outputs into wallet.sqlite (which would strand change sats).
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	ctx = dbCtx
 
 	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
 	if err != nil {

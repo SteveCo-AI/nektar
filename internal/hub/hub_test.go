@@ -489,3 +489,61 @@ func TestHubRestartPreservesLsNektarMarketAndBoxes(t *testing.T) {
 		t.Fatalf("expected 1 restored BoxAd by BoxName after Hub restart, got %d", len(boxEvs))
 	}
 }
+
+func TestHubMetricsBehindReverseProxyAuth(t *testing.T) {
+	t.Setenv("OVERLAY_METRICS_TOKEN", "test-hub-metrics-secret-token")
+
+	tc := testchain.New(1)
+	node, err := NewNode(Config{
+		Network:      "regtest",
+		DataDir:      t.TempDir(),
+		ChainTracker: tc,
+		Getenv: func(k string) string {
+			if k == "OVERLAY_METRICS_TOKEN" {
+				return "test-hub-metrics-secret-token"
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	defer node.Close()
+
+	h := node.Handler()
+
+	// 1. Proxied request (simulating Caddy setting X-Forwarded-For) with NO Bearer header MUST return 403.
+	reqNoAuth := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	reqNoAuth.RemoteAddr = "127.0.0.1:54321"
+	reqNoAuth.Header.Set("X-Forwarded-For", "203.0.113.42")
+	recNoAuth := httptest.NewRecorder()
+	h.ServeHTTP(recNoAuth, reqNoAuth)
+	if recNoAuth.Code != http.StatusForbidden {
+		t.Fatalf("proxied /metrics without auth: got %d want 403", recNoAuth.Code)
+	}
+
+	// 2. Proxied request with WRONG Bearer token MUST return 403.
+	reqBadAuth := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	reqBadAuth.RemoteAddr = "127.0.0.1:54321"
+	reqBadAuth.Header.Set("X-Forwarded-For", "203.0.113.42")
+	reqBadAuth.Header.Set("Authorization", "Bearer wrong-token")
+	recBadAuth := httptest.NewRecorder()
+	h.ServeHTTP(recBadAuth, reqBadAuth)
+	if recBadAuth.Code != http.StatusForbidden {
+		t.Fatalf("proxied /metrics with wrong bearer: got %d want 403", recBadAuth.Code)
+	}
+
+	// 3. Proxied request with valid OVERLAY_METRICS_TOKEN MUST return 200 OK with Prometheus text.
+	reqOK := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	reqOK.RemoteAddr = "127.0.0.1:54321"
+	reqOK.Header.Set("X-Forwarded-For", "203.0.113.42")
+	reqOK.Header.Set("Authorization", "Bearer test-hub-metrics-secret-token")
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("proxied /metrics with valid bearer: got %d want 200 (body=%s)", recOK.Code, recOK.Body.String())
+	}
+	if !strings.Contains(recOK.Body.String(), "nektar_hub_gasp_lag_seconds") {
+		t.Fatalf("expected Prometheus metric nektar_hub_gasp_lag_seconds in body, got:\n%s", recOK.Body.String())
+	}
+}

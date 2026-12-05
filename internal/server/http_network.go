@@ -99,7 +99,7 @@ func probeLocalSiblingHealth(port int, wantNet string) bool {
 	return core.NormalizeNetwork(body.Network) == core.NormalizeNetwork(wantNet)
 }
 
-func (tb *Toolbox) BuildNetworkProfile(_ context.Context) map[string]any {
+func (tb *Toolbox) BuildNetworkProfile(ctx context.Context) map[string]any {
 	curNet := "testnet"
 	if tb.mem != nil && tb.mem.Chain() != nil && tb.mem.Chain().Network() != "" {
 		curNet = core.NormalizeNetwork(tb.mem.Chain().Network())
@@ -132,7 +132,7 @@ func (tb *Toolbox) BuildNetworkProfile(_ context.Context) map[string]any {
 	}
 	var semanticSummary map[string]any
 	if tb.mem != nil {
-		est := tb.mem.EmbeddingStatus(context.Background())
+		est := tb.mem.EmbeddingStatus(ctx)
 		semanticSummary = map[string]any{
 			"active":      est.Active,
 			"mode":        est.Mode,

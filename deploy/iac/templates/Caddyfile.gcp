@@ -13,13 +13,30 @@
 	}
 }
 
+# Block /admin/* unconditionally; allow /metrics/* ONLY with Authorization: Bearer <OVERLAY_METRICS_TOKEN>
+# (Nektar validates the token in constant time and rejects proxied requests without a valid token).
+# Optional CIDR lock is injected by OpenTofu (var.metrics_allowed_cidrs) or deploy.yml (vars.METRICS_ALLOWED_CIDRS).
+(metrics_guard) {
+	@admin path /admin /admin/*
+	handle @admin {
+		respond 403
+	}
+	@metrics_unauth {
+		path /metrics /metrics/*
+		not header Authorization "Bearer *"
+	}
+	handle @metrics_unauth {
+		respond 403
+	}
+	# OPENTOFU_METRICS_CIDR_GUARD
+}
+
 overlay2.nektar.run {
 	import security_headers
 	log {
 		output discard
 	}
-	@internal path /admin /admin/* /metrics /metrics/*
-	respond @internal 403
+	import metrics_guard
 	reverse_proxy 127.0.0.1:18432 {
 		flush_interval -1
 	}
@@ -31,8 +48,7 @@ overlay2.nektar.run {
 # 	log {
 # 		output discard
 # 	}
-# 	@internal path /admin /admin/* /metrics /metrics/*
-# 	respond @internal 403
+# 	import metrics_guard
 # 	reverse_proxy 127.0.0.1:18431 {
 # 		flush_interval -1
 # 	}

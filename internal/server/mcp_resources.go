@@ -86,7 +86,7 @@ func registerMCPStaticResources(srv *mcp.Server, tb *Toolbox) {
 			Contents: []*mcp.ResourceContents{{
 				URI:      req.Params.URI,
 				MIMEType: MCPAppMIMEType,
-				Text:     buildMCPAppWalletSwitchboardHTML(),
+				Text:     buildMCPAppWalletSwitchboardHTML(tb.MintUIApprovalCapabilityToken()),
 				Meta:     appResourceMeta,
 			}},
 		}, nil

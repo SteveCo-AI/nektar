@@ -260,6 +260,9 @@ func (tb *Toolbox) ExecFeedbackContradicts(ctx context.Context, in FeedbackContr
 	if err != nil {
 		return nil, err
 	}
+	if tb.mkt != nil {
+		_, _ = tb.mkt.EmitContradictionReRateForFragment(ctx, shard, in.Seq, reason)
+	}
 	if tb.sessionAudit != nil {
 		_, _ = tb.sessionAudit.AppendEvent("fragment_contradicted", map[string]any{
 			"shard": shard,

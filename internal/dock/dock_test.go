@@ -98,8 +98,15 @@ func TestDockAllFlagshipClientsInstallIdempotentAndUninstall(t *testing.T) {
 	if err := json.Unmarshal(claudeHooksRaw, &hookDoc); err != nil {
 		t.Fatalf("invalid claude settings.json: %v", err)
 	}
-	if !strings.Contains(string(claudeHooksRaw), "hook verify-receipt") || !strings.Contains(string(claudeHooksRaw), "hook prefetch") {
+	if !strings.Contains(string(claudeHooksRaw), "hook verify-receipt") || !strings.Contains(string(claudeHooksRaw), "hook prefetch") || !strings.Contains(string(claudeHooksRaw), "hook outcome") {
 		t.Fatalf("missing expected Claude hooks: %s", string(claudeHooksRaw))
+	}
+	cursorHooksRaw, err := os.ReadFile(filepath.Join(home, ".cursor", "hooks.json"))
+	if err != nil {
+		t.Fatalf("missing cursor hooks.json: %v", err)
+	}
+	if !strings.Contains(string(cursorHooksRaw), "hook outcome") {
+		t.Fatalf("missing expected Cursor outcome hook: %s", string(cursorHooksRaw))
 	}
 	if !fileExists(filepath.Join(home, ".claude", "skills", "nektar-memory", "SKILL.md")) {
 		t.Fatal("missing Claude SKILL.md")
@@ -179,6 +186,13 @@ func TestDockAllFlagshipClientsInstallIdempotentAndUninstall(t *testing.T) {
 	claudeAfter, _ := os.ReadFile(filepath.Join(home, ".claude.json"))
 	if !strings.Contains(string(claudeAfter), `"sibling"`) {
 		t.Fatalf("uninstall clobbered sibling in .claude.json: %s", string(claudeAfter))
+	}
+	if fileExists(filepath.Join(home, ".cursor", "hooks.json")) {
+		t.Fatalf("uninstall left empty cursor hooks.json behind")
+	}
+	claudeHooksAfter, _ := os.ReadFile(filepath.Join(home, ".claude", "settings.json"))
+	if strings.Contains(string(claudeHooksAfter), "hook outcome") {
+		t.Fatalf("uninstall left Claude hook outcome behind: %s", string(claudeHooksAfter))
 	}
 	ocAfter, _ := os.ReadFile(filepath.Join(home, ".openclaw", "openclaw.json"))
 	if !strings.Contains(string(ocAfter), `"existing"`) {

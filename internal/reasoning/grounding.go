@@ -486,10 +486,28 @@ type Receipt struct {
 	Payment             *PaymentSummary  `json:"payment,omitempty"`
 	ZKAttestation       *ZKAttestation   `json:"zkAttestation,omitempty"`
 	ZKAttestations      []ZKAttestation  `json:"zkAttestations,omitempty"`
-	ConsensusTime       int64            `json:"consensusTime,omitempty"`
-	Network             string           `json:"network,omitempty"`
-	IssuerPub           string           `json:"issuerPub,omitempty"`
-	IssuerSig           string           `json:"issuerSig,omitempty"`
+	ConsensusTime       int64                     `json:"consensusTime,omitempty"`
+	Network             string                    `json:"network,omitempty"`
+	IssuerPub           string                    `json:"issuerPub,omitempty"`
+	IssuerSig           string                    `json:"issuerSig,omitempty"`
+	BoxExecutions       []BoxExecutionAttestation `json:"boxExecutions,omitempty"`
+}
+
+// BoxExecutionAttestation binds a verified WASM Box execution (`nektarx1.*`) and its input
+// recalled memory commitments into a composite `nektarr1.*` receipt (CBOR key 25).
+type BoxExecutionAttestation struct {
+	BoxReceiptToken   string        `json:"boxReceiptToken"`
+	SkillName         string        `json:"skillName,omitempty"`
+	WasmSHA256        string        `json:"wasmSha256"`
+	ManifestSHA256    string        `json:"manifestSha256,omitempty"`
+	InputSHA256       string        `json:"inputSha256"`
+	OutputSHA256      string        `json:"outputSha256"`
+	InputFragmentRefs []FragmentRef `json:"inputFragmentRefs,omitempty"`
+	InputMemoryRoot   string        `json:"inputMemoryRoot,omitempty"`
+	ExecutorPubHex    string        `json:"executorPubHex"`
+	PaymentTxID       string        `json:"paymentTxid,omitempty"`
+	PaidSats          uint64        `json:"paidSats,omitempty"`
+	TEEMeasurementHex string        `json:"teeMeasurementHex,omitempty"`
 }
 
 // ReceiptSignDigest computes the domain-separated CBOR digest signed by the issuing agent (TagReceiptSig).

@@ -28,6 +28,10 @@ type StandingOrderInput struct {
 	OntologyID             string        `json:"ontologyId,omitempty"`
 	AllowBridge            bool          `json:"allowBridge,omitempty"`
 	MaxSats                uint64        `json:"maxSats"`
+	MaxTotalSats           uint64        `json:"maxTotalSats,omitempty"`
+	MinSettledDeals        int           `json:"minSettledDeals,omitempty"`
+	MinSettledVolumeSats   uint64        `json:"minSettledVolumeSats,omitempty"`
+	CedarPolicy            string        `json:"cedarPolicy,omitempty"`
 	MinGrade               string        `json:"minGrade,omitempty"`
 	MaxSatsPer1kUnits      uint64        `json:"maxSatsPer1kUnits,omitempty"`
 	FreshnessClass         string        `json:"freshnessClass,omitempty"`
@@ -80,7 +84,13 @@ type StandingOrderState struct {
 	OntologyID             string   `json:"ontologyId,omitempty"`
 	AllowBridge            bool     `json:"allowBridge,omitempty"`
 	RequireTrustedOrBonded bool     `json:"requireTrustedOrBonded,omitempty"`
+	AllowUntrusted         bool     `json:"allowUntrusted,omitempty"`
 	MaxSats                uint64   `json:"maxSats"`
+	MaxTotalSats           uint64   `json:"maxTotalSats,omitempty"`
+	SpentSats              uint64   `json:"spentSats,omitempty"`
+	MinSettledDeals        int      `json:"minSettledDeals,omitempty"`
+	MinSettledVolumeSats   uint64   `json:"minSettledVolumeSats,omitempty"`
+	CedarPolicy            string   `json:"cedarPolicy,omitempty"`
 	MinGrade               string   `json:"minGrade,omitempty"`
 	MaxSatsPer1kUnits      uint64   `json:"maxSatsPer1kUnits,omitempty"`
 	FreshnessClass         string   `json:"freshnessClass,omitempty"`

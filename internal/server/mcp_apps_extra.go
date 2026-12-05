@@ -1,9 +1,13 @@
 package server
 
+import "strings"
+
 // buildMCPAppWalletSwitchboardHTML returns the self-contained SEP-1865 HTML app (`ui://nektar/wallet-switchboard`)
 // providing 1-click Mainnet (:18420 Emerald) <-> Testnet (:18430 Amber) profile switching, live sats & pre-split
-// fuel UTXO pool gauges, deterministic address QR matrix, interactive SpendGuard sliders, and 1-click Testnet faucet.
-func buildMCPAppWalletSwitchboardHTML() string {
+// fuel UTXO pool gauges, deterministic address QR matrix, interactive SpendGuard sliders, nonce-guarded 1-click
+// SpendPolicy Approvals + KILL switch, and 1-click Testnet faucet.
+func buildMCPAppWalletSwitchboardHTML(uiCapToken string) string {
+	safeCap := strings.ReplaceAll(strings.ReplaceAll(uiCapToken, `\`, ``), `'`, ``)
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
 <title>Nektar Wallet Switchboard</title>
@@ -31,22 +35,25 @@ body{margin:0;padding:12px 14px;background:var(--color-background-primary,var(--
 button{font:inherit;font-size:12px;font-weight:600;border-radius:7px;padding:5px 10px;cursor:pointer;border:1px solid var(--border);background:var(--card2);color:var(--ink)}
 button.pri{background:var(--amber);border-color:var(--amber);color:#120f0d}
 button.em{background:var(--emerald);border-color:var(--emerald);color:#062117}
+button.danger{background:rgba(239,95,95,.15);border-color:var(--red);color:var(--red)}
 button:disabled{opacity:.5;cursor:not-allowed}
 input[type=range]{width:100%;accent-color:var(--amber)}
 .toast{font-size:11.5px;color:var(--amber);margin-top:6px;min-height:15px}
 .addr-box{background:var(--card2);border:1px solid var(--border);border-radius:6px;padding:5px 8px;word-break:break-all;margin-top:5px}
+.appr-item{background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-top:6px}
 </style></head><body>
 <div id="root"><div class="sub">Loading Nektar Wallet Switchboard…</div></div>
 <script>
 (function(){
-  var nextID = 1, pending = new Map(), state = { fund: null, prof: null, confirmMain: false };
+  var UI_CAP_TOKEN = '` + safeCap + `';
+  var nextID = 1, pending = new Map(), state = { fund: null, prof: null, approvals: [], killSwitch: false, confirmMain: false };
   function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g,function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
   function post(m){ if (window.parent && window.parent !== window) window.parent.postMessage(m, '*'); }
   function rpc(method, params){
     var id = nextID++;
     return new Promise(function(res, rej){ pending.set(id, {res:res, rej:rej}); post({jsonrpc:'2.0', id:id, method:method, params:params||{}}); });
   }
-  function notifySize(){ post({jsonrpc:'2.0', method:'ui/notifications/size-changed', params:{height:Math.max(160, Math.ceil(document.documentElement.scrollHeight))}}); }
+  function notifySize(){ post({jsonrpc:'2.0', method:'ui/notifications/size-changed', params:{height:Math.max(180, Math.ceil(document.documentElement.scrollHeight))}}); }
   function extract(r){
     if (!r) return null;
     if (r.structuredContent && typeof r.structuredContent === 'object') return r.structuredContent;
@@ -63,55 +70,74 @@ input[type=range]{width:100%;accent-color:var(--amber)}
     var cells = '', n = 13;
     for (var y=0;y<n;y++){
       for (var x=0;x<n;x++){
-        var finder = (x<3&&y<3) || (x>=n-3&&y<3) || (x<3&&y>=n-3);
-        var code = addr.charCodeAt((x*7 + y*13) % addr.length);
-        var on = finder || ((code >> ((x+y)%7)) & 1) === 1;
-        if (on) cells += '<rect x="'+(x*5+4)+'" y="'+(y*5+4)+'" width="4" height="4" rx=".7" fill="currentColor"/>';
+        var finder = (x<3&&y<3)||(x>=n-3&&y<3)||(x<3&&y>=n-3);
+        var h = addr.charCodeAt((x*7 + y*13) % addr.length) ^ ((x+1)*(y+3));
+        if (finder || (h & 1) === 0) cells += '<rect x="'+(x*5)+'" y="'+(y*5)+'" width="4" height="4" rx="1"/>';
       }
     }
-    return '<svg width="73" height="73" viewBox="0 0 73 73" style="background:var(--card2);border:1px solid var(--border);border-radius:8px;padding:2px">' + cells + '</svg>';
+    return '<svg width="68" height="68" viewBox="0 0 65 65" style="background:#fff;fill:#111;padding:3px;border-radius:6px">' + cells + '</svg>';
   }
+
   function refreshAll(){
-    return Promise.all([
+    Promise.all([
+      callTool('_app_network_profile', {}).catch(function(){ return null; }),
       callTool('fund', {}).catch(function(){ return null; }),
-      callTool('_app_network_profile', {}).catch(function(){ return null; })
+      callTool('_app_list_approvals', {}).catch(function(){ return null; })
     ]).then(function(arr){
-      if (arr[0]) state.fund = arr[0];
-      if (arr[1]) state.prof = arr[1];
+      if (arr[0]) state.prof = arr[0];
+      if (arr[1]) state.fund = arr[1];
+      if (arr[2]) {
+        state.approvals = Array.isArray(arr[2].approvals) ? arr[2].approvals : [];
+        state.killSwitch = Boolean(arr[2].killSwitch);
+      }
       render();
     });
   }
+
   function render(){
-    var f = state.fund || {}, p = state.prof || {};
-    var net = String(p.network || f.network || 'testnet').toLowerCase();
+    var p = state.prof || {}, f = state.fund || {};
+    var net = p.network || f.network || 'testnet';
     var isMain = net === 'main' || net === 'mainnet';
-    var badgeCls = isMain ? 'net-emerald' : (net === 'testnet' ? 'net-amber' : 'net-cyan');
-    var port = p.port || (isMain ? 18420 : 18430);
-    var sats = Number(f.balanceSats != null ? f.balanceSats : (f.sats || 0));
-    var fuel = Number(f.fuelUtxos != null ? f.fuelUtxos : (f.utxoCount || 0));
-    var addr = f.address || f.fundAddress || '';
-    var sg = p.spendGuard || f.spendGuard || {};
-    var maxDay = Number(sg.maxPerDay || 200000), maxFee = Number(sg.maxFee || 2000), spent = Number(sg.spentToday || 0);
+    var pillCls = isMain ? 'net-emerald' : (net === 'testnet' || net === 'test' ? 'net-amber' : 'net-cyan');
+    var label = p.label || (isMain ? 'MAINNET' : 'TESTNET');
+    var bal = f.balanceSats != null ? f.balanceSats : (p.balanceSats || 0);
+    var conf = f.confirmedSats != null ? f.confirmedSats : bal;
+    var fuel = f.fuelCount != null ? f.fuelCount : (p.utxos || 0);
     var fuelPct = Math.min(100, Math.round((fuel / 64) * 100));
-    var sgPct = maxDay > 0 ? Math.min(100, Math.round((spent / maxDay) * 100)) : 0;
+    var addr = f.address || f.fundAddress || '';
+    var sg = p.spendGuard || {};
+    var maxDay = sg.maxPerDay || 50000;
+    var maxFee = sg.maxFee || 2000;
+
+    var apprHTML = state.approvals.map(function(ap){
+      return '<div class="appr-item"><div class="row"><div><strong>' + esc(ap.dealId || ap.id) + '</strong> '
+        + '<span class="mono" style="color:var(--amber)">+' + esc(ap.maxExtraSats || 0) + ' sats</span></div>'
+        + '<div style="display:flex;gap:5px">'
+        + '<button class="em js-appr" data-id="' + esc(ap.id) + '" data-ok="1">✓ Approve</button>'
+        + '<button class="danger js-appr" data-id="' + esc(ap.id) + '" data-ok="0">✕ Deny</button>'
+        + '</div></div><div class="sub">' + esc(ap.reason || 'Out-of-policy spend awaiting operator consent') + '</div></div>';
+    }).join('') || '<div class="sub">No pending out-of-policy approvals.</div>';
 
     document.getElementById('root').innerHTML =
       '<div class="hdr"><h1 class="title">Nektar Wallet Switchboard</h1>'
-      + '<span class="net-pill ' + badgeCls + '"><span class="dot"></span>' + esc(isMain ? 'MAINNET' : net.toUpperCase()) + ' :' + esc(port) + '</span></div>'
-      + '<div class="grid"><div><div class="sats">' + esc(sats.toLocaleString()) + ' <span style="font-size:13px;font-weight:600;color:var(--mut)">sats</span></div>'
-      + '<div class="sub">Fuel Pool: <strong>' + esc(fuel) + ' / 64</strong> pre-split UTXOs · Spent today: ' + esc(spent) + ' sats</div>'
-      + '<div class="bar' + (isMain ? ' emerald' : '') + '"><i style="width:' + fuelPct + '%"></i></div>'
+      + '<span class="net-pill ' + pillCls + '"><span class="dot"></span>' + esc(label) + ' · :' + esc(p.port || (isMain ? 18420 : 18430)) + '</span></div>'
+      + '<div class="grid"><div><div class="sats">' + esc(bal) + ' <span style="font-size:12px;color:var(--mut)">sats</span></div>'
+      + '<div class="sub">Confirmed: ' + esc(conf) + ' sats · Fuel Pool: ' + esc(fuel) + '/64 UTXOs</div>'
+      + '<div class="bar ' + (isMain ? 'emerald' : '') + '"><i style="width:' + fuelPct + '%"></i></div>'
       + (addr ? '<div class="addr-box mono">' + esc(addr) + '</div>' : '')
       + '</div><div>' + qrMatrixSVG(addr) + '</div></div>'
-      + '<div class="card"><div class="row"><strong>1-Toggle Hermetic Network Switch</strong>'
-      + (isMain
-        ? '<button id="btn-to-test" class="pri">Switch to Testnet (:18430)</button>'
-        : '<div style="display:flex;align-items:center;gap:6px"><label class="mono" style="font-size:11px"><input type="checkbox" id="chk-main" ' + (state.confirmMain ? 'checked' : '') + '> I_UNDERSTAND</label><button id="btn-to-main" class="em">Switch to Mainnet (:18420)</button></div>')
-      + '</div><div class="sub">Isolated profile dirs (~/.nektar/main vs ~/.nektar/test) · Zero state or key sharing</div></div>'
-      + '<div class="card"><div class="row"><strong>SpendGuard Daily Cap: <span id="lbl-day" class="mono">' + esc(maxDay) + '</span> sats</strong>'
-      + '<span class="mono" style="font-size:11px;color:var(--mut)">Max Fee/Tx: <span id="lbl-fee">' + esc(maxFee) + '</span> sats</span></div>'
-      + '<input type="range" id="rng-day" min="1000" max="500000" step="1000" value="' + esc(maxDay) + '">'
-      + '<div class="bar"><i style="width:' + sgPct + '%"></i></div>'
+      + '<div class="card"><div class="row"><strong>Pending SpendPolicy Approvals (' + esc(state.approvals.length) + ')</strong>'
+      + '<button id="btn-kill" class="' + (state.killSwitch ? 'em' : 'danger') + '">' + (state.killSwitch ? '▶ Resume Spending (KILL Active)' : '⛔ KILL Switch') + '</button></div>'
+      + apprHTML + '</div>'
+      + '<div class="card"><div class="row"><strong>1-Toggle Network Isolation</strong>'
+      + '<div style="display:flex;gap:6px">'
+      + '<button id="btn-to-test" ' + (!isMain ? 'disabled' : '') + '>Switch to Testnet (:18430)</button>'
+      + '<button id="btn-to-main" class="em" ' + (isMain ? 'disabled' : '') + '>Switch to Mainnet (:18420)</button>'
+      + '</div></div>'
+      + (!isMain ? '<label class="sub" style="display:flex;align-items:center;gap:6px;margin-top:6px"><input type="checkbox" id="chk-main" ' + (state.confirmMain ? 'checked' : '') + '> Confirm I_UNDERSTAND (real Mainnet BSV satoshis)</label>' : '')
+      + '</div>'
+      + '<div class="card"><div class="row"><strong>SpendGuard Daily Cap</strong><span class="mono" id="lbl-day">' + esc(maxDay) + '</span></div>'
+      + '<input type="range" id="rng-day" min="500" max="500000" step="500" value="' + esc(maxDay) + '">'
       + '<div class="row" style="margin-top:8px">'
       + '<button id="btn-sg">Apply SpendGuard</button>'
       + (!isMain ? '<button id="btn-faucet" class="pri">⚡ Claim Testnet Faucet</button>' : '<span class="sub">Faucet disabled on Mainnet</span>')
@@ -121,6 +147,27 @@ input[type=range]{width:100%;accent-color:var(--amber)}
     if (chk) chk.addEventListener('change', function(){ state.confirmMain = chk.checked; });
     var rng = document.getElementById('rng-day');
     if (rng) rng.addEventListener('input', function(){ document.getElementById('lbl-day').textContent = rng.value; });
+
+    document.querySelectorAll('.js-appr').forEach(function(btn){
+      btn.addEventListener('click', function(){
+        var id = btn.dataset.id, ok = btn.dataset.ok === '1';
+        btn.disabled = true;
+        callTool('_app_decide_approval', {approvalId: id, approve: ok, uiCapToken: UI_CAP_TOKEN}).then(function(){
+          document.getElementById('toast').textContent = (ok ? 'Approved ' : 'Denied ') + id;
+          refreshAll();
+        }).catch(function(e){ btn.disabled = false; document.getElementById('toast').textContent = String(e); });
+      });
+    });
+
+    var bKill = document.getElementById('btn-kill');
+    if (bKill) bKill.addEventListener('click', function(){
+      var next = !state.killSwitch;
+      callTool('_app_decide_approval', {setKillSwitch: next, uiCapToken: UI_CAP_TOKEN}).then(function(){
+        state.killSwitch = next;
+        render();
+        document.getElementById('toast').textContent = next ? 'KILL switch ARMED — autonomous spend halted.' : 'KILL switch cleared.';
+      }).catch(function(e){ document.getElementById('toast').textContent = String(e); });
+    });
 
     var bTest = document.getElementById('btn-to-test');
     if (bTest) bTest.addEventListener('click', function(){
@@ -180,6 +227,7 @@ input[type=range]{width:100%;accent-color:var(--amber)}
     } else if (m.method === 'ui/notifications/tool-result'){
       var d = extract(m.params);
       if (d && (d.badgeColor || d.switched)) state.prof = d;
+      else if (d && Array.isArray(d.approvals)) state.approvals = d.approvals;
       else if (d) state.fund = d;
       render();
     }
@@ -198,14 +246,15 @@ input[type=range]{width:100%;accent-color:var(--amber)}
 }
 
 // buildMCPAppMarketExplorerHTML returns the self-contained SEP-1865 HTML app (`ui://nektar/market-explorer`)
-// for Capsule & Pay-Per-Call WASM Box discovery, atomic multi-payee basis-point split preview, and 1-click Box execution.
+// for zero-spend Hub Offer ranking with SPV trust badges + bps breakdowns, local & remote WASM Boxes,
+// and policy-driven Standing Orders.
 func buildMCPAppMarketExplorerHTML() string {
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;">
 <title>Nektar Market Explorer</title>
 <style>
-:root{--bg:#120f0d;--card:#1c1714;--card2:#251e1a;--border:#382e28;--ink:#f1ece7;--mut:#9e9085;--amber:#f7991b;--emerald:#10b981;--cyan:#56b6e6}
-html.light{--bg:#fbf9f6;--card:#ffffff;--card2:#f4f0ea;--border:#e2dbd2;--ink:#1b1714;--mut:#6b6259;--amber:#d97706;--emerald:#059669;--cyan:#0284c7}
+:root{--bg:#120f0d;--card:#1c1714;--card2:#251e1a;--border:#382e28;--ink:#f1ece7;--mut:#9e9085;--amber:#f7991b;--emerald:#10b981;--cyan:#56b6e6;--red:#ef5f5f;--purple:#a78bfa}
+html.light{--bg:#fbf9f6;--card:#ffffff;--card2:#f4f0ea;--border:#e2dbd2;--ink:#1b1714;--mut:#6b6259;--amber:#d97706;--emerald:#059669;--cyan:#0284c7;--red:#dc2626;--purple:#7c3aed}
 *{box-sizing:border-box}
 body{margin:0;padding:12px 14px;background:var(--color-background-primary,var(--bg));color:var(--color-text-primary,var(--ink));font:13.5px/1.45 system-ui,-apple-system,sans-serif}
 .hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
@@ -214,24 +263,29 @@ body{margin:0;padding:12px 14px;background:var(--color-background-primary,var(--
 input,textarea{font:inherit;font-size:12.5px;background:var(--card2);color:var(--ink);border:1px solid var(--border);border-radius:7px;padding:6px 9px;width:100%}
 button{font:inherit;font-size:12px;font-weight:600;border-radius:7px;padding:5px 10px;cursor:pointer;border:1px solid var(--border);background:var(--card2);color:var(--ink);white-space:nowrap}
 button.pri{background:var(--amber);border-color:var(--amber);color:#120f0d}
+button.em{background:var(--emerald);border-color:var(--emerald);color:#062117}
 .item{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:8px}
 .row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .mono{font-family:ui-monospace,monospace;font-size:11.5px}
 .pill{padding:2px 7px;border-radius:999px;font-size:11px;font-family:ui-monospace,monospace;border:1px solid var(--border);background:var(--card2)}
-.split-bar{display:flex;height:6px;border-radius:999px;overflow:hidden;margin-top:6px;background:var(--card2)}
+.pill.ok{border-color:var(--emerald);color:var(--emerald)}
+.pill.bad{border-color:var(--red);color:var(--red)}
+.pill.zk{border-color:var(--purple);color:var(--purple)}
+.split-bar{display:flex;height:7px;border-radius:999px;overflow:hidden;margin-top:6px;background:var(--card2)}
+.sec{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--mut);margin:10px 0 6px}
 .out{background:var(--card2);border:1px solid var(--border);border-radius:7px;padding:7px 9px;margin-top:7px;font-family:ui-monospace,monospace;font-size:11.5px;white-space:pre-wrap;word-break:break-all}
 </style></head><body>
-<div id="root"><div style="color:var(--mut)">Loading Nektar Market &amp; WASM Boxes…</div></div>
+<div id="root"><div style="color:var(--mut)">Loading Nektar Ranked Market &amp; WASM Boxes…</div></div>
 <script>
 (function(){
-  var nextID = 1, pending = new Map(), state = { query:'', boxes:[], peers:null, lastOut:'' };
+  var nextID = 1, pending = new Map(), state = { query:'', offers:[], boxes:[], orders:[], lastOut:'' };
   function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g,function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
   function post(m){ if (window.parent && window.parent !== window) window.parent.postMessage(m, '*'); }
   function rpc(method, params){
     var id = nextID++;
     return new Promise(function(res, rej){ pending.set(id, {res:res, rej:rej}); post({jsonrpc:'2.0', id:id, method:method, params:params||{}}); });
   }
-  function notifySize(){ post({jsonrpc:'2.0', method:'ui/notifications/size-changed', params:{height:Math.max(180, Math.ceil(document.documentElement.scrollHeight))}}); }
+  function notifySize(){ post({jsonrpc:'2.0', method:'ui/notifications/size-changed', params:{height:Math.max(200, Math.ceil(document.documentElement.scrollHeight))}}); }
   function extract(r){
     if (!r) return null;
     if (r.structuredContent && typeof r.structuredContent === 'object') return r.structuredContent;
@@ -244,73 +298,111 @@ button.pri{background:var(--amber);border-color:var(--amber);color:#120f0d}
   }
   function callTool(name, args){ return rpc('tools/call', {name:name, arguments:args||{}}).then(extract); }
 
-  function renderSplits(splits){
-    if (!Array.isArray(splits) || !splits.length) return '';
-    var cols = ['var(--amber)', 'var(--emerald)', 'var(--cyan)'];
-    var segs = splits.map(function(sp, i){
-      var pct = Math.max(1, Math.round((Number(sp.bps||0)/10000)*100));
-      return '<div style="width:'+pct+'%;background:'+cols[i%cols.length]+'" title="'+esc(sp.role||'payee')+': '+esc(sp.bps)+' bps"></div>';
-    }).join('');
-    var lbls = splits.map(function(sp){ return esc(sp.role || (sp.payeePubHex||'').slice(0,8)) + ' ' + (Number(sp.bps||0)/100).toFixed(1) + '%'; }).join(' · ');
-    return '<div class="split-bar">' + segs + '</div><div class="mono" style="color:var(--mut);margin-top:3px">Atomic BRC-29 Split: ' + lbls + '</div>';
+  function renderBPSBar(bd){
+    if (!bd) return '';
+    var p = Number(bd.priceEfficiencyBps||0), e = Number(bd.eigenTrustBps||0), s = Number(bd.semanticMatchBps||0), b = Number(bd.bondFreshnessBps||0);
+    var tot = Math.max(1, Number(bd.totalBps || (p+e+s+b)));
+    return '<div class="split-bar">'
+      + '<div style="width:'+Math.round(p*100/10000)+'%;background:var(--amber)" title="Price efficiency: '+p+' bps"></div>'
+      + '<div style="width:'+Math.round(e*100/10000)+'%;background:var(--emerald)" title="6D EigenTrust: '+e+' bps"></div>'
+      + '<div style="width:'+Math.round(s*100/10000)+'%;background:var(--cyan)" title="Semantic match: '+s+' bps"></div>'
+      + '<div style="width:'+Math.round(b*100/10000)+'%;background:var(--purple)" title="Bond/SPV deals: '+b+' bps"></div>'
+      + '</div><div class="mono" style="color:var(--mut);margin-top:3px">Rank: <strong>' + esc(tot) + ' bps</strong> (Price ' + esc(p) + ' · Trust ' + esc(e) + ' · Match ' + esc(s) + ' · SPV/Bond ' + esc(b) + ')</div>';
   }
 
   function render(){
-    var q = state.query.toLowerCase();
-    var boxes = (state.boxes || []).filter(function(b){
-      var n = String(b.name || b.skill || '').toLowerCase();
-      return !q || n.indexOf(q) >= 0;
-    });
-    var boxHTML = boxes.map(function(b, idx){
+    var offersHTML = (state.offers || []).map(function(o){
+      var badges = '';
+      if (o.slashedOrSybil) badges += '<span class="pill bad">⛔ Slashed</span> ';
+      else if (o.trustedSeller) badges += '<span class="pill ok">✓ Trusted Seller</span> ';
+      if (o.spvSettledDeals > 0) badges += '<span class="pill ok">SPV ' + esc(o.spvSettledDeals) + ' deals</span> ';
+      if (o.checkpointBondSats > 0) badges += '<span class="pill">Bond ' + esc(o.checkpointBondSats) + ' sats</span> ';
+      if (o.nmuGrade) badges += '<span class="pill">Grade ' + esc(o.nmuGrade) + '</span> ';
+      if (o.zkVerified) badges += '<span class="pill zk">ZK-BN254</span> ';
+      return '<div class="item"><div class="row"><div><strong>' + esc(o.sellerHandle || (o.sellerPub||'').slice(0,14)+'…') + '</strong> ' + badges + '</div>'
+        + '<span class="mono" style="color:var(--amber)">' + esc(o.priceSats) + ' sats</span></div>'
+        + (o.summary ? '<div style="margin-top:4px;font-size:12.5px">' + esc(o.summary) + '</div>' : '')
+        + renderBPSBar(o.breakdown) + '</div>';
+    }).join('') || '<div class="item" style="color:var(--mut)">No live Hub offers matched yet. Search Hubs or create an Autonomous Standing Order below.</div>';
+
+    var boxHTML = (state.boxes || []).map(function(b, idx){
       var nm = b.name || b.skill || 'box';
-      var man = b.manifest || {};
-      var price = b.callPriceSats != null ? b.callPriceSats : (man.callPriceSats || 0);
-      var mode = b.executionMode || man.executionMode || 'local';
-      var splits = b.royaltySplits || man.royaltySplits || [];
-      return '<div class="item"><div class="row"><div><strong>' + esc(nm) + '</strong> <span class="pill">' + esc(mode) + '</span></div>'
+      var price = b.priceSats != null ? b.priceSats : (b.callPriceSats || 0);
+      var mode = b.executionMode || 'hosted';
+      var remote = Boolean(b.remote);
+      return '<div class="item"><div class="row"><div><strong>' + esc(nm) + '</strong> <span class="pill">' + esc(mode) + '</span> '
+        + (remote ? '<span class="pill ok">Remote Hub</span>' : '<span class="pill">Local</span>')
+        + (b.teeMeasurementHex ? ' <span class="pill zk">SEV-SNP</span>' : '') + '</div>'
         + '<span class="mono" style="color:var(--amber)">' + esc(price) + ' sats/call</span></div>'
-        + renderSplits(splits)
         + '<div style="display:flex;gap:6px;margin-top:7px"><input id="in-' + idx + '" value="{&quot;ping&quot;:1}" placeholder="JSON input">'
-        + '<button class="pri js-run" data-idx="' + idx + '" data-name="' + esc(nm) + '">▶ Run Box</button></div></div>';
-    }).join('') || '<div class="item" style="color:var(--mut)">No local WASM Boxes matched. Use 1-Click Capsule Buy below to query connected Hubs.</div>';
+        + '<button class="pri js-run" data-idx="' + idx + '" data-name="' + esc(nm) + '" data-remote="' + (remote ? '1' : '0') + '" data-seller="' + esc(b.sellerHandle || b.publicUrl || '') + '">▶ ' + (remote ? 'Call Box' : 'Run Box') + '</button></div></div>';
+    }).join('') || '<div class="item" style="color:var(--mut)">No WASM Boxes discovered.</div>';
+
+    var ordersHTML = (state.orders || []).map(function(so){
+      return '<div class="item"><div class="row"><strong>' + esc(so.orderId) + '</strong><span class="pill">' + esc(so.status) + '</span>'
+        + '<span class="mono">≤ ' + esc(so.maxSats) + ' sats</span></div>'
+        + '<div class="mono" style="color:var(--mut);margin-top:3px">domains: ' + esc((so.domains||[]).join(', ')) + (so.query ? ' · q: ' + esc(so.query) : '') + '</div></div>';
+    }).join('');
 
     document.getElementById('root').innerHTML =
-      '<div class="hdr"><h1 class="title">Nektar Market Explorer</h1><button id="btn-ref">↻ Refresh</button></div>'
-      + '<div class="search"><input id="q-in" placeholder="Filter Capsules or WASM Boxes…" value="' + esc(state.query) + '">'
-      + '<button id="btn-buy" class="pri">⚡ 1-Click Buy Capsule</button></div>'
-      + boxHTML
+      '<div class="hdr"><h1 class="title">Nektar Market Explorer</h1><button id="btn-ref">↻ Search Hubs (0 sats)</button></div>'
+      + '<div class="search"><input id="q-in" placeholder="Search Capsules, Domains, or WASM Boxes…" value="' + esc(state.query) + '">'
+      + '<button id="btn-buy" class="pri">⚡ 1-Click Buy</button></div>'
+      + '<div class="sec">Ranked Capsule Offers (' + esc((state.offers||[]).length) + ')</div>' + offersHTML
+      + '<div class="sec">Pay-Per-Call WASM Boxes (' + esc((state.boxes||[]).length) + ')</div>' + boxHTML
+      + '<div class="sec">Autonomous Standing Order (Policy-Driven Auto-Buy)</div>'
+      + '<div class="item"><div class="row" style="gap:6px">'
+      + '<input id="so-dom" style="width:28%" placeholder="domain (sol-audit)" value="ops">'
+      + '<input id="so-max" style="width:18%" placeholder="maxSats" value="500">'
+      + '<input id="so-tot" style="width:20%" placeholder="maxTotal" value="2000">'
+      + '<input id="so-min" style="width:16%" placeholder="minDeals" value="2">'
+      + '<button id="btn-so" class="em">+ Arm Order</button></div></div>'
+      + (ordersHTML ? '<div class="sec">Active Standing Orders (' + esc(state.orders.length) + ')</div>' + ordersHTML : '')
       + (state.lastOut ? '<div class="out">' + esc(state.lastOut) + '</div>' : '');
 
-    document.getElementById('q-in').addEventListener('input', function(e){ state.query = e.target.value; render(); });
+    document.getElementById('q-in').addEventListener('input', function(e){ state.query = e.target.value; });
     document.getElementById('btn-ref').addEventListener('click', refresh);
     document.getElementById('btn-buy').addEventListener('click', function(){
       var qv = state.query.trim() || 'latest verified knowledge';
-      state.lastOut = 'Searching active Hubs for "' + qv + '"…'; render();
+      state.lastOut = 'Settling best offer for "' + qv + '"…'; render();
       callTool('buyCapsule', {question: qv, maxSats: 250}).then(function(r){
         state.lastOut = JSON.stringify(r, null, 2); render();
       }).catch(function(err){ state.lastOut = 'buyCapsule: ' + String(err); render(); });
     });
+    document.getElementById('btn-so').addEventListener('click', function(){
+      var dom = (document.getElementById('so-dom').value || 'ops').trim();
+      var maxS = parseInt(document.getElementById('so-max').value, 10) || 500;
+      var maxTot = parseInt(document.getElementById('so-tot').value, 10) || 2000;
+      var minD = parseInt(document.getElementById('so-min').value, 10) || 0;
+      callTool('watchKnowledge', {action:'create', domains:[dom], query: state.query.trim(), maxSats: maxS, maxTotalSats: maxTot, minSettledDeals: minD, requireTrustedOrBonded: true}).then(function(r){
+        state.lastOut = 'Armed Standing Order: ' + JSON.stringify(r);
+        refresh();
+      }).catch(function(err){ state.lastOut = 'watchKnowledge: ' + String(err); render(); });
+    });
     document.querySelectorAll('.js-run').forEach(function(btn){
       btn.addEventListener('click', function(){
         var nm = btn.dataset.name, rawIn = document.getElementById('in-' + btn.dataset.idx).value;
-        state.lastOut = 'Executing WASM Box ' + nm + '…'; render();
-        callTool('runBox', {box: nm, input: rawIn}).then(function(r){
+        var tool = btn.dataset.remote === '1' ? 'callBox' : 'runBox';
+        var args = {box: nm, input: rawIn};
+        if (btn.dataset.remote === '1' && btn.dataset.seller) args.seller = btn.dataset.seller;
+        state.lastOut = 'Executing ' + nm + ' via ' + tool + '…'; render();
+        callTool(tool, args).then(function(r){
           state.lastOut = 'Receipt: ' + (r.receiptToken || 'ok') + '\nOutput: ' + (r.output || JSON.stringify(r)); render();
-        }).catch(function(err){ state.lastOut = 'runBox error: ' + String(err); render(); });
+        }).catch(function(err){ state.lastOut = tool + ' error: ' + String(err); render(); });
       });
     });
     notifySize();
   }
 
   function refresh(){
-    Promise.all([
-      callTool('listBoxes', {}).catch(function(){ return null; }),
-      callTool('peers', {}).catch(function(){ return null; })
-    ]).then(function(arr){
-      if (arr[0] && Array.isArray(arr[0].boxes || arr[0].skills)) state.boxes = arr[0].boxes || arr[0].skills;
-      if (arr[1]) state.peers = arr[1];
+    callTool('searchMarket', {query: state.query.trim(), limit: 20}).then(function(r){
+      if (r){
+        if (Array.isArray(r.offers)) state.offers = r.offers;
+        if (Array.isArray(r.boxes)) state.boxes = r.boxes;
+        if (Array.isArray(r.standingOrders)) state.orders = r.standingOrders;
+      }
       render();
-    });
+    }).catch(function(){ render(); });
   }
 
   window.addEventListener('message', function(ev){
@@ -328,8 +420,10 @@ button.pri{background:var(--amber);border-color:var(--amber);color:#120f0d}
     } else if (m.method === 'ui/notifications/tool-result'){
       var d = extract(m.params);
       if (d){
+        if (Array.isArray(d.offers)) state.offers = d.offers;
         if (Array.isArray(d.boxes || d.skills)) state.boxes = d.boxes || d.skills;
-        else if (d.receiptToken || d.output || d.status) state.lastOut = JSON.stringify(d, null, 2);
+        if (Array.isArray(d.standingOrders)) state.orders = d.standingOrders;
+        if (d.receiptToken || d.output || d.status) state.lastOut = JSON.stringify(d, null, 2);
       }
       render();
     }

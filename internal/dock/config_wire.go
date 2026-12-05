@@ -131,26 +131,35 @@ func wireClaudeHooks(settingsPath, exePath string, dry, uninstall bool) (bool, e
 	if hooks == nil {
 		hooks = make(map[string]any)
 	}
-	desired := map[string]string{
-		"SessionStart":     quoteHookCommand(exePath, "hook session-start"),
-		"UserPromptSubmit": quoteHookCommand(exePath, "hook prefetch"),
-		"Stop":             quoteHookCommand(exePath, "hook verify-receipt"),
+	type claudeHookSpec struct {
+		matcher string
+		cmd     string
 	}
-	for event, cmd := range desired {
+	desired := map[string]claudeHookSpec{
+		"SessionStart":     {cmd: quoteHookCommand(exePath, "hook session-start")},
+		"UserPromptSubmit": {cmd: quoteHookCommand(exePath, "hook prefetch")},
+		"PostToolUse":      {matcher: "Bash", cmd: quoteHookCommand(exePath, "hook outcome")},
+		"Stop":             {cmd: quoteHookCommand(exePath, "hook verify-receipt")},
+	}
+	for event, spec := range desired {
 		existing, _ := hooks[event].([]any)
 		var filtered []any
 		for _, item := range existing {
 			b, _ := json.Marshal(item)
 			s := string(b)
-			if strings.Contains(s, "hook session-start") || strings.Contains(s, "hook prefetch") || strings.Contains(s, "hook verify-receipt") {
+			if strings.Contains(s, "hook session-start") || strings.Contains(s, "hook prefetch") || strings.Contains(s, "hook verify-receipt") || strings.Contains(s, "hook outcome") {
 				continue
 			}
 			filtered = append(filtered, item)
 		}
 		if !uninstall {
-			filtered = append(filtered, map[string]any{
-				"hooks": []map[string]any{{"type": "command", "command": cmd}},
-			})
+			entry := map[string]any{
+				"hooks": []map[string]any{{"type": "command", "command": spec.cmd}},
+			}
+			if spec.matcher != "" {
+				entry["matcher"] = spec.matcher
+			}
+			filtered = append(filtered, entry)
 		}
 		if len(filtered) > 0 {
 			hooks[event] = filtered
@@ -175,6 +184,74 @@ func wireClaudeHooks(settingsPath, exePath string, dry, uninstall bool) (bool, e
 		return true, nil
 	}
 	return true, writeFileAtomic(settingsPath, out, 0o600)
+}
+
+// wireCursorHooks non-destructively merges a Cursor `stop` hook calling `nektar hook outcome`
+// into ~/.cursor/hooks.json (preserving any existing user hooks and cleaning up on uninstall).
+func wireCursorHooks(hooksPath, exePath string, dry, uninstall bool) (bool, error) {
+	root := make(map[string]any)
+	raw, err := os.ReadFile(hooksPath)
+	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		if jErr := json.Unmarshal(raw, &root); jErr != nil {
+			return false, jErr
+		}
+	} else if uninstall {
+		return false, nil
+	}
+	hooks, _ := root["hooks"].(map[string]any)
+	if hooks == nil {
+		hooks = make(map[string]any)
+	}
+	existing, _ := hooks["stop"].([]any)
+	var filtered []any
+	for _, item := range existing {
+		b, _ := json.Marshal(item)
+		if strings.Contains(string(b), "hook outcome") {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	if !uninstall {
+		if _, hasVer := root["version"]; !hasVer {
+			root["version"] = 1
+		}
+		filtered = append(filtered, map[string]any{
+			"command": quoteHookCommand(exePath, "hook outcome"),
+		})
+	}
+	if len(filtered) > 0 {
+		hooks["stop"] = filtered
+	} else {
+		delete(hooks, "stop")
+	}
+	if len(hooks) > 0 {
+		root["hooks"] = hooks
+	} else {
+		delete(root, "hooks")
+	}
+	if uninstall && len(root) <= 1 {
+		if _, onlyVer := root["version"]; len(root) == 0 || onlyVer {
+			if dry {
+				return len(raw) > 0, nil
+			}
+			if fileExists(hooksPath) {
+				return true, os.Remove(hooksPath)
+			}
+			return false, nil
+		}
+	}
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	out = append(out, '\n')
+	if bytes.Equal(raw, out) {
+		return false, nil
+	}
+	if dry {
+		return true, nil
+	}
+	return true, writeFileAtomic(hooksPath, out, 0o600)
 }
 
 var (

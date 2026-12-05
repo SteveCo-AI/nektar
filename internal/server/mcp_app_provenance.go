@@ -118,15 +118,41 @@ const mcpAppProvenanceJS = `(function(){
     return out;
   }
 
-  function hlMatch(snip, m, zkMode){
+  function hlMatch(snip, m, zkMode, quotes){
     if (!snip) {
       if (zkMode) return '<span class="zk-redacted">ZK-Redacted Leaf · BN254 PLONK Inclusion Verified</span>';
       return '<span class="mut">[private or redacted snippet]</span>';
     }
-    if (!m) return esc(snip);
-    var idx = snip.toLowerCase().indexOf(m.toLowerCase());
-    if (idx < 0) return esc(snip);
-    return esc(snip.slice(0, idx)) + '<mark class="q">' + esc(snip.slice(idx, idx + m.length)) + '</mark>' + esc(snip.slice(idx + m.length));
+    var list = [];
+    if (Array.isArray(quotes)) quotes.forEach(function(q){ if (q) list.push(String(q)); });
+    if (m && list.indexOf(String(m)) < 0) list.push(String(m));
+    if (!list.length) return esc(snip);
+    var lower = snip.toLowerCase(), intervals = [];
+    list.forEach(function(q){
+      var ql = q.toLowerCase(), start = 0;
+      while (ql.length > 0){
+        var idx = lower.indexOf(ql, start);
+        if (idx < 0) break;
+        intervals.push([idx, idx + q.length]);
+        start = idx + q.length;
+      }
+    });
+    if (!intervals.length) return esc(snip);
+    intervals.sort(function(a,b){ return a[0] - b[0]; });
+    var merged = [intervals[0]];
+    for (var i=1;i<intervals.length;i++){
+      var prev = merged[merged.length-1];
+      if (intervals[i][0] <= prev[1]) prev[1] = Math.max(prev[1], intervals[i][1]);
+      else merged.push(intervals[i]);
+    }
+    var out = '', pos = 0;
+    merged.forEach(function(iv){
+      if (iv[0] > pos) out += esc(snip.slice(pos, iv[0]));
+      out += '<mark class="q">' + esc(snip.slice(iv[0], iv[1])) + '</mark>';
+      pos = iv[1];
+    });
+    if (pos < snip.length) out += esc(snip.slice(pos));
+    return out;
   }
 
   function wordDiff(oldStr, newStr){
@@ -147,18 +173,41 @@ const mcpAppProvenanceJS = `(function(){
     return out.join(' ');
   }
 
+  function buildPipelineDAGHTML(data){
+    var rcp = data.receipt || {};
+    var boxes = rcp.boxExecutions || (data.boxExecution ? [data.boxExecution] : []);
+    if (!Array.isArray(boxes) || !boxes.length) return '';
+    var cards = boxes.map(function(bx){
+      var inCnt = Array.isArray(bx.inputFragmentRefs) ? bx.inputFragmentRefs.length : 0;
+      return '<div class="mangle-rule">'
+        + '<span style="color:var(--cyan)">1. Memory Recall</span> (' + esc(inCnt) + ' fragments · root <code>' + esc((bx.inputMemoryRoot||'').slice(0,12)) + '…</code>) '
+        + '→ <span style="color:var(--amber)">2. WASM Box</span> <strong>' + esc(bx.skillName||'box') + '</strong> '
+        + (bx.paidSats ? '(' + esc(bx.paidSats) + ' sats) ' : '')
+        + (bx.teeMeasurementHex ? '<span class="pill zk">SEV-SNP</span> ' : '')
+        + '→ <span style="color:var(--green)">3. Grounded Receipt</span> (<code>nektarx1</code> + <code>nektarr1</code>)'
+        + '</div>';
+    }).join('');
+    return '<div class="section"><div class="sec-hdr"><span>Composable Memory → WASM Pipeline Trace</span></div><div class="mangle-tree">' + cards + '</div></div>';
+  }
+
   function buildMangleTreeHTML(data){
     var rep = data.report || {};
+    var rcp = data.receipt || {};
     var rules = [];
-    if (Array.isArray(rep.verified)) {
-      rep.verified.forEach(function(vc){
+    var derivs = (Array.isArray(rcp.derivations) && rcp.derivations.length) ? rcp.derivations : (Array.isArray(rep.derivations) ? rep.derivations : []);
+    derivs.forEach(function(d){
+      var prems = (d.premises || []).map(function(p){ return (p.negated ? '!' : '') + esc(p.atom || (p.factRef ? p.factRef.shard + ':' + p.factRef.seq : 'premise')); }).join(', ');
+      rules.push('<div class="mangle-rule"><span style="color:var(--green)">' + esc(d.conclusion || 'derived') + '</span> :- ' + (prems || '<span class="mut">ground_fact</span>') + '.</div>');
+    });
+    var kept = (Array.isArray(rep.kept) && rep.kept.length) ? rep.kept : (Array.isArray(rcp.groundedClaims) ? rcp.groundedClaims : []);
+    if (!rules.length && kept.length) {
+      kept.forEach(function(vc){
         var cites = (vc.cites || []).map(function(c){ return esc(c.shard) + ':' + esc(c.seq); }).join(', ');
-        var method = vc.method || 'quote+mangle';
-        rules.push('<div class="mangle-rule"><span style="color:var(--green)">grounded_claim</span>(' + esc((vc.text||'').slice(0,80)) + ') :- <span style="color:var(--amber)">' + esc(method) + '</span>([' + cites + ']).</div>');
+        rules.push('<div class="mangle-rule"><span style="color:var(--green)">grounded_claim</span>(' + esc((vc.text||'').slice(0,90)) + ') :- <span style="color:var(--amber)">quote+mangle</span>([' + cites + ']).</div>');
       });
     }
     if (!rules.length && data.traceText) {
-      String(data.traceText).split('\n').slice(0, 6).forEach(function(ln){
+      String(data.traceText).split('\n').slice(0, 8).forEach(function(ln){
         if (ln.trim()) rules.push('<div class="mangle-rule">' + esc(ln.trim()) + '</div>');
       });
     }
@@ -247,11 +296,23 @@ const mcpAppProvenanceJS = `(function(){
       renderHistory(document.getElementById('lin-only'), data, data.root.shard, data.root.seq, 0);
       return;
     }
+    if (Array.isArray(data.fragments) && !data.answer && !data.receipt) {
+      var fCards = data.fragments.map(function(f, i){
+        var mode = f.matchMode || 'keyword';
+        var spvPill = f.anchorTxid ? '<span class="author-pill" style="border-color:var(--green);color:var(--green)">SPV Anchored</span>' : '<span class="author-pill">Local Draft</span>';
+        return '<div class="src"><div class="src-top"><div><span class="src-title">' + esc(f.shard) + '#' + esc(f.seq) + (f.path ? ' · ' + esc(f.path) : '') + '</span> '
+          + '<span class="author-pill">' + esc(mode) + (f.score ? ' · ' + Number(f.score).toFixed(3) : '') + '</span> ' + spvPill + '</div></div>'
+          + '<div class="src-body">' + esc(f.text || '') + '</div></div>';
+      }).join('') || '<div class="mut">No matching fragments recalled.</div>';
+      root.innerHTML = '<div class="top" style="margin-bottom:.75rem"><h1 class="title">Hybrid Memory Recall (' + esc(data.fragments.length) + ')</h1></div><div class="sources-list">' + fCards + '</div>';
+      notifySize();
+      return;
+    }
 
-    var rcp = data.receipt || {};
+    var rcp = data.receipt || (data.grounded && data.grounded.receipt) || {};
     var ans = data.answer || rcp.answer || '';
-    var spans = data.verifiedSpans || [];
-    var sources = data.sources || [];
+    var spans = data.verifiedSpans || (data.grounded && data.grounded.verifiedSpans) || [];
+    var sources = data.sources || (data.grounded && data.grounded.sources) || [];
     var zkMode = Boolean(data.zkVerified || data.privateMode || (rcp && rcp.zkAttestation));
     var verdict = data.verdict || (data.ungrounded ? 'red' : 'amber');
     if (verdict !== 'green' && verdict !== 'amber') verdict = 'red';
@@ -262,6 +323,7 @@ const mcpAppProvenanceJS = `(function(){
     var verdictLabel = verdict === 'green' ? 'Verified on BSV' : (verdict === 'amber' ? 'Verified locally' : 'Unverified');
     var srcHTML = sources.map(function(s){
       var aTag = s.author ? '<span class="author-pill">' + (s.authorVerified ? '✓ ' : '') + esc(s.author) + '</span>' : '';
+      var spvTag = s.settled ? ' <span class="author-pill" style="border-color:var(--green);color:var(--green)">SPV Mined</span>' : (s.anchorTxid ? ' <span class="author-pill" style="border-color:var(--amber);color:var(--amber)">Anchored</span>' : '');
       var tBadge = '';
       if (s.trustTier || s.eigenTrustBp) {
         var tier = s.trustTier || (s.eigenTrustBp >= 2000 ? 'trusted' : 'sandbox');
@@ -270,14 +332,15 @@ const mcpAppProvenanceJS = `(function(){
         if (s.eigenTrustBp > 0) tLbl += ' · ' + esc(s.eigenTrustBp) + ' BP';
         tBadge = ' <span class="author-pill" style="border-color:' + tCol + ';color:' + tCol + '" title="Signed settlement-bound peer reputation (advisory — proves settlement linkage, never objective truth)">' + tLbl + '</span>';
       }
+      var spanQuotes = spans.filter(function(sp){ return sp.sourceIndex === s.index && sp.quote; }).map(function(sp){ return sp.quote; });
       return '<div class="src" id="cite-' + esc(s.index) + '">'
-        + '<div class="src-top"><div><span class="src-title">' + esc(s.label || s.shard) + '</span>' + aTag + tBadge + '</div>'
+        + '<div class="src-top"><div><span class="src-title">' + esc(s.label || s.shard) + '</span>' + aTag + spvTag + tBadge + '</div>'
         + '<div class="src-actions">'
         + '<button class="btn-link js-hist" data-idx="' + esc(s.index) + '" data-shard="' + esc(s.shard) + '" data-seq="' + esc(s.seq) + '">History' + (s.historyCount > 1 ? ' (' + esc(s.historyCount) + ')' : '') + '</button>'
         + (s.snippet ? '<button class="btn-link js-edit" data-idx="' + esc(s.index) + '">Supersede</button>' : '')
         + '<button class="btn-danger js-contra" data-idx="' + esc(s.index) + '" data-shard="' + esc(s.shard) + '" data-seq="' + esc(s.seq) + '" title="Mark fragment as contradicted">👎 Contradict</button>'
         + '</div></div>'
-        + '<div class="src-body">' + hlMatch(s.snippet, s.matchedText, zkMode) + '</div>'
+        + '<div class="src-body">' + hlMatch(s.snippet, s.matchedText, zkMode, spanQuotes) + '</div>'
         + (s.snippet ? '<div class="edit-box" id="edit-' + esc(s.index) + '"><textarea id="ta-' + esc(s.index) + '" rows="2" spellcheck="false">' + esc(s.snippet) + '</textarea>'
           + '<div class="row"><span class="mut" style="font-size:.75rem">Commits signed Supersedes edge via MCP JSON-RPC</span>'
           + '<div style="display:flex;gap:.4rem"><button class="btn-sec js-edit" data-idx="' + esc(s.index) + '">Cancel</button>'
@@ -298,6 +361,7 @@ const mcpAppProvenanceJS = `(function(){
       + (ans ? '<div class="section" id="ans-card"><div class="sec-hdr"><span>Answer</span>'
         + '<label class="xray-toggle"><input type="checkbox" id="xray"> Dim AI phrasing</label></div>'
         + '<p class="answer">' + renderSpansHTML(ans, spans) + '</p></div>' : '')
+      + buildPipelineDAGHTML(data)
       + buildMangleTreeHTML(data)
       + '<div class="section"><div class="sec-hdr"><span>Sources (' + sources.length + ')</span></div><div class="sources-list">' + srcHTML + '</div></div>'
       + '<div class="proof-wrap"><details id="proof-det"><summary>Technical &amp; cryptographic proof (arXiv:2506.13246)</summary>'

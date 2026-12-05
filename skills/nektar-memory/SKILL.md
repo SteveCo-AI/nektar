@@ -19,9 +19,9 @@ Shared lock-free across Claude Code, Hermes Agent, Codex CLI, OpenAI SDKs, Antig
   - `< 3s` cold-start onboarding: `nektar init` (zero daemon required) or `nektar up`
   - Atomic profile switch: `nektar switch-network test` or `nektar switch-network main --confirm I_UNDERSTAND`
 - **SEP-1865 Interactive MCP Apps (`text/html;profile=mcp-app`):**
-  1. `ui://nektar/provenance-inspector` (bound to `groundedAnswer`, `verifyReceipt`, `lineage`) — inline verified-word spans, Mangle Horn-clause proof tree, word diff, `PrivateMode` ZK badge, and CSRF-free 1-click Supersede + Contradict via MCP `tools/call`.
-  2. `ui://nektar/wallet-switchboard` (bound to `fund`, `doctor`, `status`) — 1-click Testnet ↔ Mainnet switchboard, live sats & 64-slot Fuel UTXO pool, QR code, SpendGuard sliders, and 1-click Testnet faucet.
-  3. `ui://nektar/market-explorer` (bound to `buyCapsule`, `peers`, `listBoxes`, `runBox`, `callBox`) — live Hub search, atomic multi-payee basis-point split preview, and 1-click WASM Box test runner.
+  1. `ui://nektar/provenance-inspector` (bound to `recall`, `groundedAnswer`, `verifyReceipt`, `lineage`, `proveZK`, `runPipeline`) — multi-span verified-word highlighting, real Mangle Horn-clause proof tree, 3-stage Memory → WASM Box → Composite Receipt DAG, word diff, `PrivateMode` ZK badge, and CSRF-free 1-click Supersede + Contradict (which also emits a `Seq+1` negative reputation re-rating for bought fragments).
+  2. `ui://nektar/wallet-switchboard` (bound to `walletStatus`, `fund`, `doctor`, `status`) — 1-click Testnet ↔ Mainnet switchboard, live sats & 64-slot Fuel UTXO pool, QR code, SpendGuard sliders, nonce-guarded 1-click Approve/Deny queue, KILL switch, and 1-click Testnet faucet.
+  3. `ui://nektar/market-explorer` (bound to `searchMarket`, `buyCapsule`, `want`, `watchKnowledge`, `deals`, `peers`, `listBoxes`, `publishBox`, `runBox`, `callBox`) — zero-spend Hub ranking with SPV trust badges, 4-segment `bps` score breakdown, autonomous Standing Order creator, atomic multi-payee split preview, and 1-click WASM Box test runner.
 
 ## 1. Memory & Grounding Loop
 
@@ -54,6 +54,10 @@ Starter Atomic Network domains: `ops`, `debugging`, `mcp`, `api-quirks`, `bsv`.
   ```json
   {"source": "https://example.com/capsules/fix.nkt", "joinCreatorHub": false}
   ```
+- **Zero-Spend Market Preview & Autonomous Standing Orders (`searchMarket` / `watchKnowledge` / `nektar standing`):**
+  Preview ranked Hub offers & WASM Boxes at 0 sats with SPV badges (`searchMarket`), or arm policy-driven Standing Orders with `minSettledDeals`, `minSettledVolumeSats`, `maxTotalSats`, and optional `cedarPolicy` (`nektar standing create -domains ops -max 250 -min-deals 3`). Closed-loop outcome hooks (`nektar hook outcome`) automatically re-rate the seller whose capsule was recalled in the session.
+- **Composable Memory → WASM Box → Composite Receipt Pipelines (`runPipeline` / `nektar pipeline run`):**
+  Chain hybrid semantic + BM25 + graph `recall` into a deterministic local or pay-per-call remote WASM Box and emit a single verifiable composite `nektarr1.*` receipt binding `InputMemoryRoot` and the signed `nektarx1.*` execution proof.
 - **Publish & Call Pay-Per-Call WASM Boxes (`publishBox` / `callBox` / `runBox`):**
   Seal deterministic WebAssembly blackboxes with JSON Schema + Go-RE2 contracts and optional atomic multi-payee `royaltySplits` (`bps` summing to `<= 10000`), and verify signed `nektarx1.*` Box Receipts.
 

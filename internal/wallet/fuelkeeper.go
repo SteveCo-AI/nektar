@@ -160,6 +160,7 @@ func (f *FuelKeeper) consolidateIdleDust(ctx context.Context, prof FuelProfile) 
 		OverrideGuard: true,
 	})
 	if cErr != nil {
+		f.engine.recordSweepError()
 		f.engine.logf("wallet fuelkeeper: idle dust consolidation warning: %v", cErr)
 		return nil
 	}

@@ -210,10 +210,12 @@ func (b *Broker) DrainBboxOutbox(ctx context.Context) int {
 			hosts = b.disc.ActiveHosts()
 		}
 		sent := false
+		outboxStart := time.Now()
 		if protoWallet != nil {
 			if topic, tErr := boxrec.Topic(it.Office); tErr == nil {
 				if beef, mErr := b.mintBboxCarrierBEEF(ctx, protoWallet, envCBOR); mErr == nil {
 					if n, sErr := b.disc.SubmitTopicBEEF(ctx, "bbox:"+it.Box, hosts, beef, []string{topic}); sErr == nil && n > 0 {
+						b.Telemetry().ObserveBBoxRelay(time.Since(outboxStart), "ok")
 						sent = true
 					}
 				}
@@ -221,6 +223,7 @@ func (b *Broker) DrainBboxOutbox(ctx context.Context) int {
 		}
 		if !sent {
 			if rErr := b.sendBboxRelayFallback(ctx, hosts, it.Office, it.Box, it.RecipientPub, envCBOR, it.ExpiresUnix); rErr == nil {
+				b.Telemetry().ObserveBBoxRelay(time.Since(outboxStart), "fallback")
 				sent = true
 			}
 		}
@@ -228,6 +231,7 @@ func (b *Broker) DrainBboxOutbox(ctx context.Context) int {
 			delivered++
 			continue
 		}
+		b.Telemetry().ObserveBBoxRelay(time.Since(outboxStart), "failed")
 		it.Attempts++
 		remaining = append(remaining, it)
 	}

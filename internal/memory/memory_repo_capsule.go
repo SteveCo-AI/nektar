@@ -1055,6 +1055,16 @@ func persistCapsuleFragmentsAndCommitsTx(
 		if !dedup && !f.Forgotten {
 			importedFrags++
 			importedSeqs = append(importedSeqs, storedF.Seq)
+			if storedF.BorgGroup == "" && storedF.LatticeEpoch == 0 && len(f.Data) > 0 && !IsSystemShard(storedF.Shard) {
+				if !policy.ScanInboundKnowledge(string(f.Data)).Quarantined {
+					edges := ExtractLocalMemoryEdges(storedF.Shard, storedF.Seq, storedF.Path, storedF.Class, string(f.Data), nil, nil, now)
+					if len(edges) > 0 {
+						if eErr := rtx.SaveMemoryEdges(edges); eErr != nil {
+							return 0, 0, nil, fmt.Errorf("memory: index imported graph edges seq=%d: %w", storedF.Seq, eErr)
+						}
+					}
+				}
+			}
 		}
 	}
 	for _, c := range capObj.Commits {

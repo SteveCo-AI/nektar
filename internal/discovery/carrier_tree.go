@@ -326,3 +326,30 @@ func (s *Service) CarrierTree(signer *nwallet.MarketSigner) *CarrierTreeManager 
 	}
 	return s.carrierTree
 }
+
+// MarketPostageDepth returns remaining carrier slots in the market postage tree without triggering lazy initialization.
+func (s *Service) MarketPostageDepth() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	ct := s.carrierTree
+	s.mu.Unlock()
+	if ct == nil || ct.postage == nil {
+		return 0
+	}
+	return ct.postage.PostageDepth()
+}
+
+// Close drains any background CarrierPostage Ahead warm-up goroutines cleanly before wallet/DB shutdown.
+func (s *Service) Close(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	ct := s.carrierTree
+	s.mu.Unlock()
+	if ct != nil && ct.postage != nil {
+		ct.postage.Close(ctx)
+	}
+}

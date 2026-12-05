@@ -324,6 +324,8 @@ func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/onboard/hub-bundle", a.withAuth(http.HandlerFunc(a.handleHubBundle)))
 	mux.Handle("POST /v1/automation/approvals/{id}", a.withOperatorAuth(http.HandlerFunc(a.handleApprovalDecision)))
 	mux.Handle("POST /v1/market/standing", a.withOperatorAuth(http.HandlerFunc(a.handleCreateStandingOrder)))
+	mux.Handle("POST /v1/market/search", a.withAuth(http.HandlerFunc(a.handleMarketSearch)))
+	mux.Handle("POST /v1/pipelines/run", a.withAuth(http.HandlerFunc(a.handlePipelineRun)))
 	mux.Handle("GET /v1/market/standing", a.withAuth(http.HandlerFunc(a.handleListStandingOrders)))
 	mux.Handle("POST /v1/market/standing/{id}/steer", a.withOperatorAuth(http.HandlerFunc(a.handleSteerStandingOrder)))
 	mux.Handle("DELETE /v1/market/standing/{id}", a.withOperatorAuth(http.HandlerFunc(a.handleCancelStandingOrder)))

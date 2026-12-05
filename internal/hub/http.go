@@ -22,6 +22,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/buildinfo"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/telemetry"
 )
 
 const (
@@ -146,6 +147,27 @@ func (n *Node) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+// Telemetry returns the node's Prometheus/OpenMetrics collector.
+func (n *Node) Telemetry() *telemetry.Collector {
+	if n == nil {
+		return nil
+	}
+	n.telMu.RLock()
+	t := n.tel
+	n.telMu.RUnlock()
+	return t
+}
+
+// SetTelemetry binds a shared telemetry.Collector (e.g. when embedded in server.App).
+func (n *Node) SetTelemetry(c *telemetry.Collector) {
+	if n == nil || c == nil {
+		return
+	}
+	n.telMu.Lock()
+	n.tel = c
+	n.telMu.Unlock()
+}
+
 func (n *Node) isMetricsAuthorized(r *http.Request) bool {
 	if isLoopbackRemote(r) {
 		return true
@@ -161,61 +183,138 @@ func (n *Node) isMetricsAuthorized(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(bearer)), []byte(n.metricsToken)) == 1
 }
 
+func writeHubPromGauge(b *strings.Builder, name, help, netLbl string, val float64) {
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s gauge\n%s{network=%q} %g\n", name, help, name, name, netLbl, val)
+}
+
+func writeHubPromCounter(b *strings.Builder, name, help, netLbl string, val float64) {
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s counter\n%s{network=%q} %g\n", name, help, name, name, netLbl, val)
+}
+
 func (n *Node) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if !n.isMetricsAuthorized(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "metrics requires direct loopback or Authorization: Bearer <OVERLAY_METRICS_TOKEN>"})
 		return
 	}
+	n.metricsCacheMu.Lock()
+	if len(n.metricsCache) > 0 && time.Since(n.metricsCacheAt) < time.Second {
+		cached := n.metricsCache
+		n.metricsCacheMu.Unlock()
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cached)
+		return
+	}
+	n.metricsCacheMu.Unlock()
+
+	payload := n.buildHubMetricsPayload()
+	n.metricsCacheMu.Lock()
+	n.metricsCache = payload
+	n.metricsCacheAt = time.Now()
+	n.metricsCacheMu.Unlock()
+
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	var b strings.Builder
-	fmt.Fprintf(&b, "overlay_go_ready %d\n", boolToInt(n.Ready()))
-	fmt.Fprintf(&b, "overlay_go_poison_skipped_total %d\n", n.PoisonFramesSkipped())
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(payload)
+}
+
+func (n *Node) buildHubMetricsPayload() []byte {
 	lastSync, lagSec, syncErrs, peerCnt := n.GASPSyncMetrics()
-	fmt.Fprintf(&b, "nektar_hub_gasp_peers %d\n", peerCnt)
-	fmt.Fprintf(&b, "nektar_hub_gasp_last_sync_unix %d\n", lastSync)
-	fmt.Fprintf(&b, "nektar_hub_gasp_lag_seconds %g\n", lagSec)
-	fmt.Fprintf(&b, "nektar_hub_gasp_errors_total %d\n", syncErrs)
-	fmt.Fprintf(&b, "nektar_hub_sse_subscribers %d\n", n.SSESubscriberCount())
+	sseSubs := n.SSESubscriberCount()
+
+	tel := n.Telemetry()
+	netLbl := telemetry.NormalizeNetwork(n.net)
+	if tel != nil {
+		tel.SetGASPSyncLag(lagSec)
+		tel.SetHubActiveSubscriptions(sseSubs)
+		netLbl = tel.Network()
+	}
+
+	var b strings.Builder
+	if tel != nil {
+		if raw, err := tel.GatherText(); err == nil && len(raw) > 0 {
+			b.Write(raw)
+		}
+	}
+
+	writeHubPromGauge(&b, "overlay_go_ready", "1 if the LightBSV overlay host has finished restoring state and is ready.", netLbl, float64(boolToInt(n.Ready())))
+	writeHubPromCounter(&b, "overlay_go_poison_skipped_total", "Total poison records skipped during overlay restore.", netLbl, float64(n.PoisonFramesSkipped()))
+	if !n.startedAt.IsZero() {
+		writeHubPromGauge(&b, "nektar_uptime_seconds", "Seconds since nektar hub started.", netLbl, time.Since(n.startedAt).Seconds())
+	}
+	writeHubPromGauge(&b, "nektar_hub_gasp_peers", "Number of configured BRC-88 GASP peer replicas.", netLbl, float64(peerCnt))
+	writeHubPromGauge(&b, "nektar_hub_gasp_last_sync_unix", "Unix timestamp of last clean BRC-88 GASP peer sync round.", netLbl, float64(lastSync))
+	writeHubPromGauge(&b, "nektar_hub_gasp_lag_seconds", "Seconds elapsed since last clean BRC-88 GASP sync with configured peers.", netLbl, lagSec)
+	writeHubPromCounter(&b, "nektar_hub_gasp_errors_total", "Total failed BRC-88 GASP or Replayer sync rounds.", netLbl, float64(syncErrs))
+	writeHubPromGauge(&b, "nektar_hub_sse_subscribers", "Connected WAN/NAT topic stream SSE subscribers on this Hub.", netLbl, float64(sseSubs))
+
 	if n.dataDir != "" {
 		if ds, err := core.DiskUsage(n.dataDir); err == nil {
-			fmt.Fprintf(&b, "nektar_hub_disk_free_bytes %d\n", ds.FreeBytes)
-			fmt.Fprintf(&b, "nektar_hub_disk_free_ratio %g\n", ds.AvailRatio)
+			writeHubPromGauge(&b, "nektar_disk_free_bytes", "Free filesystem bytes on the Hub data directory mount.", netLbl, float64(ds.FreeBytes))
+			writeHubPromGauge(&b, "nektar_disk_free_ratio", "Fraction of free filesystem capacity (0.0..1.0) on the Hub data mount.", netLbl, ds.AvailRatio)
 		}
 	}
 	if age, height, ok := n.LatestHeaderAge(); ok {
-		fmt.Fprintf(&b, "nektar_spv_tip_height %d\n", height)
-		fmt.Fprintf(&b, "nektar_spv_tip_age_seconds %g\n", age.Seconds())
+		writeHubPromGauge(&b, "nektar_spv_tip_height", "Highest witnessed PoW block header height.", netLbl, float64(height))
+		writeHubPromGauge(&b, "nektar_spv_tip_age_seconds", "Age in seconds of the highest witnessed PoW block header.", netLbl, age.Seconds())
 	} else {
-		fmt.Fprintf(&b, "nektar_spv_tip_height 0\n")
-		fmt.Fprintf(&b, "nektar_spv_tip_age_seconds 0\n")
+		writeHubPromGauge(&b, "nektar_spv_tip_height", "Highest witnessed PoW block header height.", netLbl, 0)
+		writeHubPromGauge(&b, "nektar_spv_tip_age_seconds", "Age in seconds of the highest witnessed PoW block header.", netLbl, 0)
 	}
 	if sc, ok := any(n.tracker).(interface{ SourceCounts() (uint64, uint64) }); ok {
 		laneHits, anchorHits := sc.SourceCounts()
-		fmt.Fprintf(&b, "nektar_headers_source_total{source=\"lane\"} %d\n", laneHits)
-		fmt.Fprintf(&b, "nektar_headers_source_total{source=\"anchor\"} %d\n", anchorHits)
+		fmt.Fprintf(&b, "# HELP nektar_headers_source_total Block headers served by source.\n# TYPE nektar_headers_source_total counter\n")
+		fmt.Fprintf(&b, "nektar_headers_source_total{network=%q,source=\"lane\"} %d\n", netLbl, laneHits)
+		fmt.Fprintf(&b, "nektar_headers_source_total{network=%q,source=\"anchor\"} %d\n", netLbl, anchorHits)
 	}
-	if n.host != nil {
-		n.host.metricsMu.Lock()
-		keys := make([]string, 0, len(n.host.counters))
-		for k := range n.host.counters {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			fmt.Fprintf(&b, "%s %g\n", k, n.host.counters[k])
-		}
-		gkeys := make([]string, 0, len(n.host.gauges))
-		for k := range n.host.gauges {
-			gkeys = append(gkeys, k)
-		}
-		sort.Strings(gkeys)
-		for _, k := range gkeys {
-			fmt.Fprintf(&b, "%s %g\n", k, n.host.gauges[k]())
-		}
-		n.host.metricsMu.Unlock()
+	n.writeSimpleHostMetrics(&b, netLbl)
+	return []byte(b.String())
+}
+
+func (n *Node) writeSimpleHostMetrics(b *strings.Builder, netLbl string) {
+	if n.host == nil {
+		return
 	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(b.String()))
+	n.host.metricsMu.Lock()
+	defer n.host.metricsMu.Unlock()
+
+	ckeys := make([]string, 0, len(n.host.counters))
+	for k := range n.host.counters {
+		ckeys = append(ckeys, k)
+	}
+	sort.Strings(ckeys)
+	for _, name := range ckeys {
+		series := n.host.counters[name]
+		if len(series) == 0 {
+			continue
+		}
+		fmt.Fprintf(b, "# HELP %s LightBSV overlay module counter.\n# TYPE %s counter\n", name, name)
+		lkeys := make([]string, 0, len(series))
+		for l := range series {
+			lkeys = append(lkeys, l)
+		}
+		sort.Strings(lkeys)
+		for _, l := range lkeys {
+			if l == "" {
+				fmt.Fprintf(b, "%s{network=%q} %g\n", name, netLbl, series[l])
+			} else {
+				fmt.Fprintf(b, "%s{network=%q,%s} %g\n", name, netLbl, l, series[l])
+			}
+		}
+	}
+
+	gkeys := make([]string, 0, len(n.host.gauges))
+	for k := range n.host.gauges {
+		gkeys = append(gkeys, k)
+	}
+	sort.Strings(gkeys)
+	for _, name := range gkeys {
+		fn := n.host.gauges[name]
+		if fn == nil {
+			continue
+		}
+		writeHubPromGauge(b, name, "LightBSV overlay module gauge.", netLbl, fn())
+	}
 }
 
 func boolToInt(v bool) int {

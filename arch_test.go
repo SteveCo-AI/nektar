@@ -21,6 +21,7 @@ var packageLayer = map[string]int{
 	"eventbus":  0,
 	"store":     0,
 	"dock":      0,
+	"telemetry": 0,
 
 	// Layer 1: domain primitives, cryptography, policy, reasoning, wallet custody.
 	"autonomy":    1,
@@ -40,6 +41,7 @@ var packageLayer = map[string]int{
 	"sandbox":     1,
 	"tee":         1,
 	"codeindex":   1,
+	"vector":      1,
 
 	// Layer 2: chain, storage repositories, backup, shared testkit.
 	"chain":   2,

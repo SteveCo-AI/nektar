@@ -690,19 +690,8 @@ func (a *App) buildPromptMemoryContextWithRefs(ctx context.Context, shard, promp
 		ExcludeShardPrefixes: excludeCode,
 		Limit:                8,
 	})
-	if err != nil {
+	if err != nil || len(frags) == 0 {
 		return "", 0, nil
-	}
-	if len(frags) == 0 && strings.TrimSpace(prompt) != "" {
-		_, frags, _ = a.mem.RecallAllShards(rCtx, memory.RecallInput{
-			Shard:                shard,
-			Principal:            proxyPrincipal,
-			Action:               "disclose",
-			DisallowBorg:         true,
-			DisallowPrivate:      publicOnly,
-			ExcludeShardPrefixes: excludeCode,
-			Limit:                4,
-		})
 	}
 	var kept []memory.RecalledFragment
 	for _, f := range frags {

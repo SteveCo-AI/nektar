@@ -221,7 +221,11 @@ func appendFragmentTx(tx *sql.Tx, rec FragmentRecord) (FragmentRecord, bool, err
 		return FragmentRecord{}, false, err
 	}
 	if !rec.Forgotten && rec.BorgGroup == "" && rec.LatticeEpoch == 0 && len(rec.Data) > 0 {
-		if _, err := tx.ExecContext(context.Background(), `INSERT INTO fragments_fts (shard, seq, text) VALUES (?, ?, ?)`, rec.Shard, rec.Seq, string(rec.Data)); err != nil {
+		tags := ExtractIndexTags(rec.Class, rec.OntologyID, rec.Data)
+		if _, err := tx.ExecContext(context.Background(),
+			`INSERT INTO fragments_fts (shard, seq, title, tags, text) VALUES (?, ?, ?, ?, ?)`,
+			rec.Shard, rec.Seq, rec.Path, tags, string(rec.Data),
+		); err != nil {
 			return FragmentRecord{}, false, fmt.Errorf("store: index fragment fts: %w", err)
 		}
 	}
@@ -253,12 +257,16 @@ func (d *DB) AppendFragment(rec FragmentRecord) (FragmentRecord, bool, error) {
 	return out, false, nil
 }
 
-// SearchFTS returns (shard, seq) hits ranked by SQLite FTS5 BM25 relevance.
-// If shard is empty, searches across all non-system shards.
-func (d *DB) SearchFTS(shard, query string, limit int) ([]struct {
+// FTSHit is a weighted FTS5 BM25 match over (title, tags, text).
+type FTSHit struct {
 	Shard string
 	Seq   int64
-}, error) {
+	BM25  float64 // positive magnitude of SQLite's negative bm25() score (higher = more relevant)
+}
+
+// SearchFTSRanked returns (shard, seq, bm25) hits ranked by column-weighted SQLite FTS5 BM25
+// over title (2.0), tags (1.5), and text (1.0). If shard is empty, searches all non-system shards.
+func (d *DB) SearchFTSRanked(shard, query string, limit int) ([]FTSHit, error) {
 	rdb, release := d.rdb()
 	defer release()
 	if limit <= 0 {
@@ -272,34 +280,57 @@ func (d *DB) SearchFTS(shard, query string, limit int) ([]struct {
 	var err error
 	if shard != "" {
 		rows, err = rdb.QueryContext(context.Background(), `
-			SELECT shard, seq FROM fragments_fts
+			SELECT shard, seq, bm25(fragments_fts, 0.0, 0.0, 2.0, 1.5, 1.0) AS score
+			FROM fragments_fts
 			WHERE shard = ? AND fragments_fts MATCH ?
-			ORDER BY bm25(fragments_fts) ASC LIMIT ?`, shard, ftsQ, limit)
+			ORDER BY score ASC LIMIT ?`, shard, ftsQ, limit)
 	} else {
 		rows, err = rdb.QueryContext(context.Background(), `
-			SELECT shard, seq FROM fragments_fts
+			SELECT shard, seq, bm25(fragments_fts, 0.0, 0.0, 2.0, 1.5, 1.0) AS score
+			FROM fragments_fts
 			WHERE shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__') AND fragments_fts MATCH ?
-			ORDER BY bm25(fragments_fts) ASC LIMIT ?`, ftsQ, limit)
+			ORDER BY score ASC LIMIT ?`, ftsQ, limit)
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []struct {
-		Shard string
-		Seq   int64
-	}
+	defer func() { _ = rows.Close() }()
+	var out []FTSHit
 	for rows.Next() {
-		var item struct {
-			Shard string
-			Seq   int64
-		}
-		if err := rows.Scan(&item.Shard, &item.Seq); err != nil {
+		var item FTSHit
+		var rawScore float64
+		if err := rows.Scan(&item.Shard, &item.Seq, &rawScore); err != nil {
 			return nil, err
+		}
+		if rawScore < 0 {
+			item.BM25 = -rawScore
+		} else {
+			item.BM25 = rawScore
 		}
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+// SearchFTS returns (shard, seq) hits ranked by SQLite FTS5 BM25 relevance.
+// If shard is empty, searches across all non-system shards.
+func (d *DB) SearchFTS(shard, query string, limit int) ([]struct {
+	Shard string
+	Seq   int64
+}, error) {
+	ranked, err := d.SearchFTSRanked(shard, query, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]struct {
+		Shard string
+		Seq   int64
+	}, len(ranked))
+	for i, h := range ranked {
+		out[i].Shard = h.Shard
+		out[i].Seq = h.Seq
+	}
+	return out, nil
 }
 
 func buildFTSQuery(raw string) string {

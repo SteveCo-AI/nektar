@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
-	"sort"
 	"strings"
 
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/store"
 )
 
 const WelcomeShard = "welcome"
@@ -152,8 +151,14 @@ func hasExcludedShardPrefix(shard string, prefixes []string) bool {
 }
 
 func (s *Service) recallAllShardsRanked(ctx context.Context, shards []string, in RecallInput) ([]string, []RecalledFragment, error) {
+	allowedShards := make(map[string]bool, len(shards))
+	for _, sh := range shards {
+		allowedShards[sh] = true
+	}
 	perShardLimit := max(in.Limit, 20)
-	var combined []RecalledFragment
+	byCoord := make(map[store.FragmentCoord]RecalledFragment)
+	var orderedCoords []store.FragmentCoord
+
 	for _, sh := range shards {
 		if ctx.Err() != nil {
 			break
@@ -165,52 +170,191 @@ func (s *Service) recallAllShardsRanked(ctx context.Context, shards []string, in
 		items, err := s.Recall(ctx, sub)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				combined = append(combined, items...)
+				for _, it := range items {
+					c := store.FragmentCoord{Shard: it.Shard, Seq: it.Seq}
+					if _, exists := byCoord[c]; !exists {
+						byCoord[c] = it
+						orderedCoords = append(orderedCoords, c)
+					}
+				}
 				break
 			}
 			return nil, nil, err
 		}
-		combined = append(combined, items...)
+		for _, it := range items {
+			c := store.FragmentCoord{Shard: it.Shard, Seq: it.Seq}
+			if _, exists := byCoord[c]; !exists {
+				byCoord[c] = it
+				orderedCoords = append(orderedCoords, c)
+			}
+		}
 	}
-	if len(combined) == 0 {
+
+	// Global cross-shard FTS5, Vector HNSW, and 1-hop/2-hop Graph candidates.
+	globalFTS := make(map[store.FragmentCoord]int)
+	if ftsHits, fErr := s.db.SearchFTSRanked("", in.Query, 200); fErr == nil {
+		rank := 0
+		for _, h := range ftsHits {
+			if !allowedShards[h.Shard] {
+				continue
+			}
+			globalFTS[store.FragmentCoord{Shard: h.Shard, Seq: h.Seq}] = rank
+			rank++
+		}
+	}
+	vecRanks, _ := s.searchVectorCandidates(ctx, "", allowedShards, in.Query, 120)
+
+	seedCoords := make([]store.FragmentCoord, 0, 12)
+	for i := 0; i < len(orderedCoords) && i < 8; i++ {
+		seedCoords = append(seedCoords, orderedCoords[i])
+	}
+	for c, r := range vecRanks {
+		if r < 4 {
+			seedCoords = append(seedCoords, c)
+		}
+	}
+	graphRanks := s.searchGraphCandidates("", allowedShards, in.Query, seedCoords, 120)
+
+	// Pull any cross-shard 1/2-hop graph or vector hits not already retrieved per-shard,
+	// enforcing identical Cedar authz, leaf integrity, SPV verify-before-decrypt, and Trojan sanitization.
+	s.hydrateExtraCrossShardCandidates(ctx, in, graphRanks, byCoord, &orderedCoords)
+	s.hydrateExtraCrossShardCandidates(ctx, in, vecRanks, byCoord, &orderedCoords)
+
+	if len(orderedCoords) == 0 {
 		return nil, nil, nil
 	}
-	texts := make([]string, len(combined))
+
+	texts := make([]string, len(orderedCoords))
+	subHits := make(map[store.FragmentCoord]bool, len(orderedCoords))
+	external := make(map[store.FragmentCoord]bool, len(orderedCoords))
 	qLower := strings.ToLower(strings.TrimSpace(in.Query))
-	for i := range combined {
-		texts[i] = combined[i].Text
+	for i, c := range orderedCoords {
+		it := byCoord[c]
+		texts[i] = composeEmbeddingText(it.Path, it.Class, it.Text)
+		if qLower != "" && (strings.Contains(strings.ToLower(it.Text), qLower) || strings.Contains(strings.ToLower(it.Path), qLower)) {
+			subHits[c] = true
+		}
+		if it.Tainted || (it.OriginTier != "" && it.OriginTier != OriginTierSelf) {
+			external[c] = true
+		}
 	}
 	globalBM25 := scoreBM25Batch(in.Query, texts)
-	for i := range combined {
-		sc := globalBM25[i]
-		if qLower != "" && strings.Contains(strings.ToLower(combined[i].Text), qLower) {
-			sc += 0.25
-		}
-		// Apply a 15% tie-breaker discount to external/purchased memories so self-authored
-		// verified knowledge wins ties without hiding bought capsules from default recall.
-		if combined[i].Tainted || (combined[i].OriginTier != "" && combined[i].OriginTier != OriginTierSelf) {
-			sc *= 0.85
-		}
-		if sc > 0 {
-			combined[i].Score = sc
-		}
-	}
-	sort.SliceStable(combined, func(i, j int) bool {
-		if math.Abs(combined[i].Score-combined[j].Score) > 1e-12 {
-			return combined[i].Score > combined[j].Score
-		}
-		if combined[i].Shard != combined[j].Shard {
-			return combined[i].Shard < combined[j].Shard
-		}
-		return combined[i].Seq > combined[j].Seq
+	lexRanks := buildLexicalRankMap(orderedCoords, globalBM25, globalFTS)
+
+	fused := fuseHybridRRF(rrfFusionInput{
+		coords:                orderedCoords,
+		lexRanks:              lexRanks,
+		vecRanks:              vecRanks,
+		graphRanks:            graphRanks,
+		subHits:               subHits,
+		external:              external,
+		applyExternalDiscount: true,
 	})
-	if in.Limit > 0 && len(combined) > in.Limit {
-		combined = combined[:in.Limit]
+	if len(fused) == 0 {
+		return nil, nil, nil
+	}
+	if in.Limit > 0 && len(fused) > in.Limit {
+		fused = fused[:in.Limit]
+	}
+
+	combined := make([]RecalledFragment, 0, len(fused))
+	for _, f := range fused {
+		it := byCoord[f.Coord]
+		it.Score = f.Score
+		it.MatchMode = f.MatchMode
+		combined = append(combined, it)
 	}
 	if in.VerifySPV {
 		s.attachCrossShardSPV(ctx, combined)
 	}
 	return collectVisibleShards(combined), combined, nil
+}
+
+func (s *Service) hydrateExtraCrossShardCandidates(
+	ctx context.Context,
+	in RecallInput,
+	extraRanks map[store.FragmentCoord]int,
+	byCoord map[store.FragmentCoord]RecalledFragment,
+	orderedCoords *[]store.FragmentCoord,
+) {
+	if len(extraRanks) == 0 {
+		return
+	}
+	inCopy := in
+	principal, action, callerPub := s.normalizeRecallDefaults(&inCopy)
+	s.mu.RLock()
+	polText := s.policyText
+	s.mu.RUnlock()
+
+	openOpts := openPlaintextOpts{
+		principal:       principal,
+		callerPub:       callerPub,
+		clearance:       in.Clearance,
+		disallowBorg:    in.DisallowBorg,
+		disallowPrivate: in.DisallowPrivate,
+	}
+	spvMemos := make(map[recallBatchKey]*contracts.AnchorBatchMemo)
+	supByShard := make(map[string]map[int64]int64)
+
+	for c := range extraRanks {
+		if ctx.Err() != nil {
+			break
+		}
+		if _, exists := byCoord[c]; exists {
+			continue
+		}
+		rec, err := s.db.GetFragment(c.Shard, c.Seq)
+		if err != nil || rec.Forgotten {
+			continue
+		}
+		if !in.IncludeSuperseded {
+			sup, loaded := supByShard[c.Shard]
+			if !loaded {
+				sup = s.CollectSupersededSeqs(c.Shard)
+				supByShard[c.Shard] = sup
+			}
+			if sup[rec.Seq] > 0 {
+				continue
+			}
+		}
+		if !s.authorizeRecallRecord(polText, principal, action, rec) || !verifyStoredFragmentLeaf(rec) {
+			continue
+		}
+		buildState := &recallBuildState{
+			verifySPV:            false,
+			allowUnanchoredDraft: in.AllowUnanchoredDraft,
+			spvMemos:             spvMemos,
+		}
+		var preSPV *contracts.VerifyResult
+		if rec.BatchN < 0 {
+			if !in.AllowUnanchoredDraft {
+				continue
+			}
+		} else {
+			var okSPV bool
+			preSPV, okSPV = s.verifyRecallRecordSPV(ctx, rec, buildState)
+			if !okSPV {
+				continue
+			}
+		}
+		plaintext, ok := s.openFragmentPlaintext(ctx, rec, openOpts)
+		if !ok {
+			continue
+		}
+		_, anchorSettled, nmuMap := s.loadRecallIndex(rec.Shard, "")
+		buildState.anchorSettled = anchorSettled
+		buildState.nmuMap = nmuMap
+		it := s.buildRecalledFragment(ctx, rec, string(plaintext), buildState)
+		if preSPV != nil {
+			it.SPV = preSPV
+			if preSPV.AnchorState != "" {
+				it.AnchorState = preSPV.AnchorState
+			}
+		}
+		byCoord[c] = it
+		*orderedCoords = append(*orderedCoords, c)
+		s.logAccessEvent(ctx, action, rec.Shard, rec.Seq, principal, true)
+	}
 }
 
 func (s *Service) attachCrossShardSPV(ctx context.Context, items []RecalledFragment) {

@@ -40,10 +40,15 @@ type ExecutionReceipt struct {
 	CedarDecisionHashes []string `json:"cedarDecisionHashes,omitempty"`
 	PaymentTxID         string   `json:"paymentTxid,omitempty"`
 	PaymentVout         uint32   `json:"paymentVout,omitempty"`
+	PaymentBEEFHex      string   `json:"paymentBeefHex,omitempty"`
+	PayeePubHex         string   `json:"payeePubHex,omitempty"`
+	PayeeSigDERHex      string   `json:"payeeSigHex,omitempty"`
 	PaidSats            uint64   `json:"paidSats,omitempty"`
 	PaymentMined        bool     `json:"paymentMined,omitempty"`
 	BuyerPubHex         string   `json:"buyerPubHex,omitempty"`
 	SellerPubHex        string   `json:"sellerPubHex,omitempty"`
+	InputMemoryRoot     string   `json:"inputMemoryRoot,omitempty"`
+	InputFragmentLeaves []string `json:"inputFragmentLeaves,omitempty"`
 	TEEScheme           string   `json:"teeScheme,omitempty"`         // Reserved for PR 2 ("amd-sev-snp-v1")
 	TEEMeasurementHex   string   `json:"teeMeasurementHex,omitempty"` // Reserved for PR 2
 	TEEReportB64        string   `json:"teeReportB64,omitempty"`      // Reserved for PR 2

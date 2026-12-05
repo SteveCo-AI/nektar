@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"html"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/telemetry"
 )
 
 const (
@@ -17,9 +19,48 @@ const (
 	maxMetricDomainsCap = 64
 )
 
+// Telemetry returns the server's shared Prometheus/OpenMetrics collector.
+func (a *App) Telemetry() *telemetry.Collector {
+	if a == nil {
+		return nil
+	}
+	return a.tel
+}
+
 func (a *App) registerMetricsRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /metrics", a.handlePublicGuardedMetrics)
 	mux.Handle("GET /v1/metrics", a.withAuth(http.HandlerFunc(a.handleMetrics)))
 	mux.HandleFunc("GET /v1/badge/{token}", a.handleVerifyBadge)
+}
+
+// handlePublicGuardedMetrics serves GET /metrics strictly to direct loopback callers
+// or requests authenticated with Bearer APIToken/OperatorToken (returning 403 to unauthenticated proxied/public traffic).
+func (a *App) handlePublicGuardedMetrics(w http.ResponseWriter, r *http.Request) {
+	if !core.IsStrictDirectLoopback(r) {
+		if (a.cfg.APIToken == "" && a.cfg.OperatorToken == "") || !a.isBearerAuthorized(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "metrics requires direct loopback or bearer authentication",
+			})
+			return
+		}
+	}
+	a.handleMetrics(w, r)
+}
+
+func (a *App) isBearerAuthorized(r *http.Request) bool {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	tok, ok := strings.CutPrefix(auth, "Bearer ")
+	tok = strings.TrimSpace(tok)
+	if !ok || tok == "" {
+		return false
+	}
+	if a.cfg.APIToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(a.cfg.APIToken)) == 1 {
+		return true
+	}
+	if a.cfg.OperatorToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(a.cfg.OperatorToken)) == 1 {
+		return true
+	}
+	return false
 }
 
 func (a *App) recordTTFV() {
@@ -70,6 +111,12 @@ func writePromCounter(b *strings.Builder, name, help string, val float64) {
 
 func (a *App) buildMetricsPayload(ctx context.Context) []byte {
 	var b strings.Builder
+	a.syncTelemetrySnapshot(ctx)
+	if a.tel != nil {
+		if raw, err := a.tel.GatherText(); err == nil && len(raw) > 0 {
+			b.Write(raw)
+		}
+	}
 	writePromGauge(&b, "nektar_uptime_seconds", "Seconds since nektar server started.", time.Since(a.startedAt).Seconds())
 	writePromGauge(&b, "nektar_ttfv_ms", "Milliseconds from boot to first recall or groundedAnswer (0 if none yet).", float64(a.ttfvMs.Load()))
 
@@ -80,6 +127,42 @@ func (a *App) buildMetricsPayload(ctx context.Context) []byte {
 	a.writeBrokerMetrics(&b) //nolint:contextcheck // market.Broker.LiquidityMetrics has no context parameter
 	a.writeHubMetrics(&b)    //nolint:contextcheck // hub.Store methods have no context parameter
 	return []byte(b.String())
+}
+
+func (a *App) syncTelemetrySnapshot(ctx context.Context) {
+	if a.tel == nil {
+		return
+	}
+	var snap telemetry.WalletHealthSnapshot
+	if a.mem != nil && a.mem.Chain() != nil {
+		if bal, err := a.mem.Chain().Balance(ctx); err == nil {
+			snap.UTXOCount = bal.SpendableCount
+			snap.ConfirmedSats = bal.ConfirmedSats
+			snap.PendingSats = bal.UnprovenSats + bal.ReservedSats
+		}
+		snap.SweepErrors = a.mem.Chain().SweepErrorsTotal()
+	}
+	a.tel.SetWalletHealth(snap)
+
+	if a.disc != nil {
+		a.tel.SetPostageDepth("market", a.disc.MarketPostageDepth())
+	}
+	if a.broker != nil {
+		for tree, depth := range a.broker.PostageDepths() {
+			a.tel.SetPostageDepth(tree, depth)
+		}
+	}
+
+	activeSubs := 0
+	if a.cfg.Hub != nil {
+		_, lagSec, _, _ := a.cfg.Hub.GASPSyncMetrics()
+		a.tel.SetGASPSyncLag(lagSec)
+		activeSubs += a.cfg.Hub.SSESubscriberCount()
+	}
+	if a.broker != nil && a.broker.Subscriptions() != nil {
+		activeSubs += a.broker.Subscriptions().Status().ActiveCount
+	}
+	a.tel.SetHubActiveSubscriptions(activeSubs)
 }
 
 func (a *App) writeOperationalReadinessMetrics(b *strings.Builder) {
@@ -208,7 +291,9 @@ func (a *App) writeWalletMetrics(ctx context.Context, b *strings.Builder) {
 		settleDepth = a.mem.Chain().SettleDepth()
 	}
 	writePromGauge(b, "nektar_fee_balance_sats", "Spendable wallet balance in satoshis.", float64(feeBalanceSats))
-	writePromGauge(b, "nektar_wallet_confirmed_sats", "Confirmed BUMP-verified wallet balance in satoshis.", float64(confirmedSats))
+	if a.tel == nil {
+		writePromGauge(b, "nektar_wallet_confirmed_sats", "Confirmed BUMP-verified wallet balance in satoshis.", float64(confirmedSats))
+	}
 	writePromGauge(b, "nektar_wallet_unproven_sats", "Unconfirmed wallet balance in satoshis.", float64(unprovenSats))
 	writePromGauge(b, "nektar_wallet_utxos", "Spendable UTXO count in the wallet pool.", float64(utxoCount))
 	writePromGauge(b, "nektar_wallet_proven_fuel_utxos", "Confirmed proven fuel UTXO count.", float64(provenFuel))

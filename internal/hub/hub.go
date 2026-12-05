@@ -52,6 +52,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/fabric"
 	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/telemetry"
 	nektarmod "github.com/kryptokrates/nektar/module"
 )
 
@@ -90,20 +91,55 @@ func (noopChainTracker) CurrentHeight(context.Context) (uint32, error) { return 
 type simpleHost struct {
 	store     *OverlayStore
 	metricsMu sync.Mutex
-	counters  map[string]float64
+	counters  map[string]map[string]float64 // metricName -> formattedLabels -> sum
 	gauges    map[string]func() float64
+	obsCount  map[string]map[string]uint64
+	obsSum    map[string]map[string]float64
 	reg       *prometheus.Registry
 }
 
 type simpleMetrics struct{ h *simpleHost }
 
+func formatMetricLabels(labels map[string]string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "%s=%q", k, labels[k])
+	}
+	return b.String()
+}
+
 func (m simpleMetrics) Preset(string, map[string]string) {}
-func (m simpleMetrics) Inc(name string, _ map[string]string, delta float64) {
+func (m simpleMetrics) Inc(name string, labels map[string]string, delta float64) {
+	lbl := formatMetricLabels(labels)
 	m.h.metricsMu.Lock()
-	m.h.counters[name] += delta
+	if m.h.counters[name] == nil {
+		m.h.counters[name] = make(map[string]float64)
+	}
+	m.h.counters[name][lbl] += delta
 	m.h.metricsMu.Unlock()
 }
-func (m simpleMetrics) Observe(string, map[string]string, float64) {}
+func (m simpleMetrics) Observe(name string, labels map[string]string, val float64) {
+	lbl := formatMetricLabels(labels)
+	m.h.metricsMu.Lock()
+	if m.h.obsCount[name] == nil {
+		m.h.obsCount[name] = make(map[string]uint64)
+		m.h.obsSum[name] = make(map[string]float64)
+	}
+	m.h.obsCount[name][lbl]++
+	m.h.obsSum[name][lbl] += val
+	m.h.metricsMu.Unlock()
+}
 func (m simpleMetrics) Gauge(name string, fn func() float64) {
 	m.h.metricsMu.Lock()
 	m.h.gauges[name] = fn
@@ -192,6 +228,12 @@ type Node struct {
 	gaspSkipped         *gaspSkipTracker
 	httpClient          *http.Client
 	metricsToken        string
+	startedAt           time.Time
+	telMu               sync.RWMutex
+	tel                 *telemetry.Collector
+	metricsCacheMu      sync.Mutex
+	metricsCache        []byte
+	metricsCacheAt      time.Time
 	poisonSkipped       atomic.Uint64
 	lastGASPSyncUnix    atomic.Int64
 	gaspSyncErrors      atomic.Uint64
@@ -292,10 +334,14 @@ func NewNode(cfg Config) (*Node, error) {
 	modCtx, modCancel := context.WithCancel(context.Background())
 	h := &simpleHost{
 		store:    oes,
-		counters: make(map[string]float64),
+		counters: make(map[string]map[string]float64),
 		gauges:   make(map[string]func() float64),
+		obsCount: make(map[string]map[string]uint64),
+		obsSum:   make(map[string]map[string]float64),
 		reg:      prometheus.NewRegistry(),
 	}
+	hubTel := telemetry.NewCollector(netName)
+	hubTel.EnableRuntimeCollectors()
 	dl := cfg.DenyList
 	if dl == nil {
 		if envDeny := strings.TrimSpace(getenv("NEKTAR_DENY_FILE")); envDeny != "" {
@@ -341,6 +387,8 @@ func NewNode(cfg Config) (*Node, error) {
 		lookupLimiter:    newLookupRateLimiter(getenv),
 		httpClient:       core.SafeHTTPClientForNetwork(netName, 30*time.Second),
 		metricsToken:     strings.TrimSpace(getenv("OVERLAY_METRICS_TOKEN")),
+		startedAt:        time.Now(),
+		tel:              hubTel,
 		modCtx:           modCtx,
 		modCancel:        modCancel,
 		stopCh:           make(chan struct{}),
@@ -918,10 +966,13 @@ func (n *Node) engineVerifier(ctx context.Context, tx *transaction.Transaction, 
 	vd := n.spvVerifier.Verify(ctx, raw)
 	switch vd.Result {
 	case oespv.ResultOK:
+		n.Telemetry().IncSPVVerification("valid")
 		return nil
 	case oespv.ResultError:
+		n.Telemetry().IncSPVVerification("timeout")
 		return fmt.Errorf("%w (%s): %w", ErrHubTransient, vd.Reason, vd.Err)
 	default:
+		n.Telemetry().IncSPVVerification("invalid")
 		return fmt.Errorf("%w (%s): %w", ErrHubRefused, vd.Reason, vd.Err)
 	}
 }
@@ -1137,9 +1188,12 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 		vd := verifier.Verify(ctx, rawBEEF)
 		switch vd.Result {
 		case oespv.ResultOK:
+			n.Telemetry().IncSPVVerification("valid")
 		case oespv.ResultError:
+			n.Telemetry().IncSPVVerification("timeout")
 			return nil, fmt.Errorf("%w: SPV reached no verdict (%s): %w", ErrHubTransient, vd.Reason, vd.Err)
 		default:
+			n.Telemetry().IncSPVVerification("invalid")
 			return nil, fmt.Errorf("%w: SPV refused (%s): %w", ErrHubRefused, vd.Reason, vd.Err)
 		}
 	}

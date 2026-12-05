@@ -150,9 +150,9 @@ locals {
         NEKTAR_DENY_FILE              = "/var/lib/nektar/overlay2/denylist.json"
         NEKTAR_TAKEDOWN_POLICY_URL    = "https://nektar.run/legal/takedown"
         NEKTAR_ABUSE_CONTACT          = "abuse@nektar.run"
-        OVERLAY_SUBMIT_RPS            = "10"
+        OVERLAY_SUBMIT_RATE_LIMIT     = "10"
         OVERLAY_SUBMIT_BURST          = "30"
-        OVERLAY_LOOKUP_RPS            = "40"
+        OVERLAY_LOOKUP_RATE_LIMIT     = "40"
         OVERLAY_LOOKUP_BURST          = "80"
         GOMEMLIMIT                    = "1600MiB"
       }

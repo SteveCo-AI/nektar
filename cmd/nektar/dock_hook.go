@@ -245,7 +245,7 @@ var receiptRe = regexp.MustCompile(`nektarr1\.[a-zA-Z0-9_-]{20,}`)
 //   - `nektar hook verify-receipt [--codex]`: extracts any nektarr1.* token and blocks once on invalid/red receipts
 func cmdHook(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: nektar hook [session-start | prefetch | verify-receipt]")
+		return errors.New("usage: nektar hook [session-start | prefetch | verify-receipt | outcome]")
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("hook", flag.ExitOnError)
@@ -463,18 +463,62 @@ func cmdHookVerifyReceipt(dataDir string, codexMode bool, extraArgs []string) er
 func cmdHookOutcome(dataDir string, verbose bool, extraArgs []string) error {
 	ofs := flag.NewFlagSet("hook outcome", flag.ExitOnError)
 	exitCode := ofs.Int("exit-code", 0, "Task/test exit code (0 = success, non-zero = failure)")
-	dealID := ofs.String("deal-id", "", "Optional settled deal ID (defaults to latest settled buyer deal)")
+	dealID := ofs.String("deal-id", "", "Optional settled deal ID (defaults to latest session-consumed buyer deal)")
 	note := ofs.String("note", "", "Optional short note describing outcome")
 	oDataDir := ofs.String("data-dir", dataDir, "Data directory override")
 	_ = ofs.Parse(extraArgs)
+
+	explicitExit := false
+	ofs.Visit(func(f *flag.Flag) {
+		if f.Name == "exit-code" {
+			explicitExit = true
+		}
+	})
+	code := *exitCode
+	outNote := strings.TrimSpace(*note)
+	// Parse Claude Code PostToolUse / Cursor stop JSON hook payloads from non-TTY stdin if present.
+	if st, err := os.Stdin.Stat(); err == nil && (st.Mode()&os.ModeCharDevice) == 0 {
+		if raw, rErr := io.ReadAll(io.LimitReader(os.Stdin, 256*1024)); rErr == nil && len(raw) > 0 {
+			var hookPayload struct {
+				ExitCode     *int   `json:"exitCode"`
+				ExitCodeSnk  *int   `json:"exit_code"`
+				Status       string `json:"status"`
+				ToolName     string `json:"tool_name"`
+				ToolResponse struct {
+					ExitCode *int `json:"exit_code"`
+					IsError  bool `json:"is_error"`
+				} `json:"tool_response"`
+			}
+			if json.Unmarshal(raw, &hookPayload) == nil {
+				if !explicitExit {
+					switch {
+					case hookPayload.ExitCode != nil:
+						code = *hookPayload.ExitCode
+					case hookPayload.ExitCodeSnk != nil:
+						code = *hookPayload.ExitCodeSnk
+					case hookPayload.ToolResponse.ExitCode != nil:
+						code = *hookPayload.ToolResponse.ExitCode
+					case hookPayload.ToolResponse.IsError:
+						code = 1
+					case strings.EqualFold(hookPayload.Status, "error") || strings.EqualFold(hookPayload.Status, "failed"):
+						code = 1
+					}
+				}
+				if outNote == "" && hookPayload.ToolName != "" {
+					outNote = "hook:" + hookPayload.ToolName
+				}
+			}
+		}
+	}
+
 	info, live := detectDaemon(*oDataDir, "")
 	if !live || info == nil {
 		return nil
 	}
 	out, err := callLiveAPI(info, http.MethodPost, "/v1/reputation/outcome", map[string]any{
 		"dealId":   strings.TrimSpace(*dealID),
-		"exitCode": *exitCode,
-		"note":     strings.TrimSpace(*note),
+		"exitCode": code,
+		"note":     outNote,
 	})
 	if err != nil {
 		if verbose {

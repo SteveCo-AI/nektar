@@ -9,7 +9,9 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/nmu"
+	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reputation"
+	"github.com/kryptokrates/nektar/internal/store"
 )
 
 const maxCarriedSeenOffers = 512
@@ -116,7 +118,12 @@ func (e *Engine) prepareStandingOrderRuntime(ctx context.Context, orderID, invID
 		OntologyID:             strings.ToLower(strings.TrimSpace(in.OntologyID)),
 		AllowBridge:            in.AllowBridge,
 		RequireTrustedOrBonded: initCfg.RequireTrust,
+		AllowUntrusted:         in.AllowUntrusted,
 		MaxSats:                initCfg.MaxSats,
+		MaxTotalSats:           in.MaxTotalSats,
+		MinSettledDeals:        in.MinSettledDeals,
+		MinSettledVolumeSats:   in.MinSettledVolumeSats,
+		CedarPolicy:            strings.TrimSpace(in.CedarPolicy),
 		MinGrade:               string(nmu.NormalizeGrade(in.MinGrade)),
 		MaxSatsPer1kUnits:      in.MaxSatsPer1kUnits,
 		FreshnessClass:         string(nmu.NormalizeFreshness(in.FreshnessClass)),
@@ -317,6 +324,9 @@ func (rt *standingOrderRuntime) offerMatchesStandingFilters(off bstack.OfferAd, 
 	if rt.st.MaxSats > 0 && off.PriceSats > rt.st.MaxSats {
 		return false
 	}
+	if rt.st.MaxTotalSats > 0 && rt.st.SpentSats+off.PriceSats > rt.st.MaxTotalSats {
+		return false
+	}
 	if !standingOrderDomainMatches(rt.st.Domains, off.Domains) {
 		return false
 	}
@@ -383,11 +393,12 @@ func (rt *standingOrderRuntime) executeStandingOfferFill(ctx context.Context, of
 	rt.st.UpdatedAt = time.Now().Unix()
 	if dErr == nil && dealRes != nil && dealRes.Status == "settled" {
 		rt.st.Fills++
+		rt.st.SpentSats += off.PriceSats
 		rt.st.PaymentTxID = dealRes.PaymentTxID
 		rt.st.DeliveredText = dealRes.DeliveredTxt
 		rt.st.TargetShard = dealRes.Shard
 		rt.st.Error = ""
-		if rt.st.Fills >= rt.st.MaxFills {
+		if rt.st.Fills >= rt.st.MaxFills || (rt.st.MaxTotalSats > 0 && rt.st.SpentSats >= rt.st.MaxTotalSats) {
 			rt.st.Status = "filled"
 			return
 		}
@@ -490,8 +501,34 @@ func (a *workflowActivities) StandingOrderEvalOffer(ctx context.Context, st Stan
 	if st.OntologyID != "" && !standingOrderOntologyMatches(ctx, e.mem, st.OntologyID, st.AllowBridge, off.OntologyID) {
 		return standingOfferEvalResult{Accepted: false, BuyerPub: buyerPub}, nil
 	}
-	if off.IsHub || e.mem == nil || e.mem.DB() == nil || off.Pub == "" {
-		return standingOfferEvalResult{Accepted: true, BuyerPub: buyerPub}, nil
+	if e.mem == nil || e.mem.DB() == nil || off.Pub == "" {
+		return standingOfferEvalResult{Accepted: !st.RequireTrustedOrBonded && st.MinSettledDeals == 0 && st.MinSettledVolumeSats == 0, BuyerPub: buyerPub}, nil
+	}
+	if st.MaxTotalSats > 0 && st.SpentSats+off.PriceSats > st.MaxTotalSats {
+		return standingOfferEvalResult{Accepted: false, BuyerPub: buyerPub}, nil
+	}
+	// Enforce SPV-settled deal count & volume predicates from verified seller attestations.
+	if st.MinSettledDeals > 0 || st.MinSettledVolumeSats > 0 {
+		settledDeals, settledVol := e.countSellerSPVSettledStats(off.Pub, st.OntologyID)
+		if settledDeals < st.MinSettledDeals || settledVol < st.MinSettledVolumeSats {
+			return standingOfferEvalResult{Accepted: false, BuyerPub: buyerPub}, nil
+		}
+	}
+	// Optional Cedar policy predicate on standing-order offer admission.
+	if st.CedarPolicy != "" {
+		dec, cErr := policy.Authorize(st.CedarPolicy, policy.Principal{
+			Type:  "Agent",
+			ID:    strings.ToLower(strings.TrimSpace(off.Pub)),
+			Level: 1,
+		}, "buy", policy.Resource{
+			Type:  "Offer",
+			ID:    off.OfferID,
+			Shard: firstStandingDomain(off.Domains),
+			Class: off.OntologyID,
+		})
+		if cErr != nil || !dec.Allow {
+			return standingOfferEvalResult{Accepted: false, BuyerPub: buyerPub}, nil
+		}
 	}
 	var bonds []reputation.PeerBondInfo
 	if off.BondOutpoint != "" && off.BondBEEFHex != "" {
@@ -506,9 +543,69 @@ func (a *workflowActivities) StandingOrderEvalOffer(ctx context.Context, st Stan
 		evalOnt = off.OntologyID
 	}
 	hasZK := off.ZKScheme != "" && len(off.ZKProofCBOR) > 0
-	sandboxCap := max(reputation.DefaultMaxSandboxDealSats, st.MaxSats)
+	sandboxCap := reputation.DefaultMaxSandboxDealSats
+	if st.MaxSats > 0 && st.MaxSats < sandboxCap {
+		sandboxCap = st.MaxSats
+	}
+	netName := ""
+	if e.mem != nil && e.mem.Chain() != nil {
+		netName = activeMarketNet(e.mem.Chain())
+	}
+	isLiveNet := netName == "main" || netName == "testnet"
+	if (st.AllowUntrusted || (!isLiveNet && !st.RequireTrustedOrBonded)) && st.MaxSats > sandboxCap {
+		sandboxCap = st.MaxSats
+	}
 	accepted := e.evalStandingOrderOfferTrust(evalOnt, off.Pub, off.PriceSats, sandboxCap, st.RequireTrustedOrBonded, bonds, hasZK) //nolint:contextcheck // external non-ctx dependency
 	return standingOfferEvalResult{Accepted: accepted, BuyerPub: buyerPub}, nil
+}
+
+func firstStandingDomain(doms []string) string {
+	if len(doms) > 0 {
+		return doms[0]
+	}
+	return "ops"
+}
+
+// countSellerSPVSettledStats counts distinct payment-backed seller deals and total settled satoshis
+// for sellerPub on the active network (excluding unilateral fault records).
+func (e *Engine) countSellerSPVSettledStats(sellerPub, ontologyID string) (int, uint64) {
+	if e == nil || e.mem == nil || e.mem.DB() == nil {
+		return 0, 0
+	}
+	netName := activeMarketNet(e.mem.Chain())
+	normPub := strings.ToLower(strings.TrimSpace(sellerPub))
+	normOnt := ""
+	if strings.TrimSpace(ontologyID) != "" {
+		normOnt = reputation.NormalizeOntologyID(ontologyID)
+	}
+	atts, err := e.mem.DB().ListReputationAttestations(normOnt, 2000)
+	if err != nil {
+		return 0, 0
+	}
+	seenTx := make(map[string]uint64)
+	for _, a := range atts {
+		if a.Net != netName || !strings.EqualFold(a.SubjectPub, normPub) {
+			continue
+		}
+		if a.SubjectRole != store.RepSubjectSeller || a.Role == reputation.RoleBuyerUnilateralFault {
+			continue
+		}
+		if a.PaymentTxID == "" || a.SettledSats == 0 || a.DispBP < 4000 {
+			continue
+		}
+		if normOnt != "" && normOnt != "global" && a.OntologyID != normOnt {
+			continue
+		}
+		key := fmt.Sprintf("%s:%d", a.PaymentTxID, a.PaymentVout)
+		if prev, ok := seenTx[key]; !ok || a.SettledSats > prev {
+			seenTx[key] = a.SettledSats
+		}
+	}
+	var vol uint64
+	for _, s := range seenTx {
+		vol += s
+	}
+	return len(seenTx), vol
 }
 
 func (e *Engine) evalStandingOrderOfferTrust(evalOnt, sellerPub string, priceSats, sandboxCap uint64, requireTrustedOrBonded bool, bonds []reputation.PeerBondInfo, hasZK bool) bool {

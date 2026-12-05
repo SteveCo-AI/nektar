@@ -57,7 +57,7 @@ func VerifyEvidenceForReputation(
 	case strings.HasPrefix(tok, DealReceiptTokenPrefix):
 		return verifyBilateralDealEvidence(ctx, tok, port, expectedNet, requireSPV)
 	case strings.HasPrefix(tok, sandbox.ExecutionReceiptPrefix):
-		return verifyBoxReceiptEvidence(tok, expectedNet)
+		return verifyBoxReceiptEvidence(ctx, tok, port, expectedNet, requireSPV)
 	case strings.HasPrefix(tok, reputation.FaultTokenPrefix):
 		return verifyUnilateralFaultEvidence(ctx, tok, port, expectedNet)
 	default:
@@ -86,6 +86,10 @@ func verifyBilateralDealEvidence(
 	if requireSPV && len(dr.PaymentBEEF) == 0 {
 		return nil, errors.New("deal receipt missing SPV paymentBeef proof for third-party attestation")
 	}
+	normNet := core.NormalizeNetwork(expectedNet)
+	if requireSPV && (normNet == "main" || normNet == "testnet") && (!vr.PayeeVerified || dr.PayeePub == "") {
+		return nil, errors.New("deal receipt missing verified derived payeePub/payeeSig proof on live network")
+	}
 	if len(dr.PaymentBEEF) > 0 {
 		if err := verifySettlementPaymentBEEF(ctx, port, dr.PaymentBEEF, dr.PaymentTxID, dr.PaymentOutputIndex, dr.PriceSats, dr.PayeePub); err != nil {
 			return nil, err
@@ -109,7 +113,7 @@ func verifyBilateralDealEvidence(
 	}, nil
 }
 
-func verifyBoxReceiptEvidence(token, expectedNet string) (*reputation.DealReceiptBinding, error) {
+func verifyBoxReceiptEvidence(ctx context.Context, token string, port *chain.Port, expectedNet string, requireSPV bool) (*reputation.DealReceiptBinding, error) {
 	rec, err := sandbox.VerifyExecutionReceiptForNetwork(token, expectedNet)
 	if err != nil {
 		return nil, err
@@ -125,6 +129,26 @@ func verifyBoxReceiptEvidence(token, expectedNet string) (*reputation.DealReceip
 	digest, err := rec.SignableDigest()
 	if err != nil {
 		return nil, err
+	}
+	beefHex := strings.TrimSpace(rec.PaymentBEEFHex)
+	if requireSPV && beefHex == "" {
+		return nil, errors.New("box execution receipt missing SPV paymentBeefHex for reputation attestation")
+	}
+	if rec.PayeePubHex != "" || rec.PayeeSigDERHex != "" {
+		if err := core.FastVerifyStrictHex(strings.ToLower(strings.TrimSpace(rec.PayeePubHex)), strings.TrimSpace(rec.PayeeSigDERHex), digest); err != nil {
+			return nil, fmt.Errorf("box execution receipt payee proof invalid: %w", err)
+		}
+	} else if requireSPV && (core.NormalizeNetwork(expectedNet) == "main" || core.NormalizeNetwork(expectedNet) == "testnet") {
+		return nil, errors.New("box execution receipt missing payeePubHex/payeeSigHex proof on live network")
+	}
+	if beefHex != "" {
+		beefBytes, dErr := hex.DecodeString(beefHex)
+		if dErr != nil || len(beefBytes) == 0 {
+			return nil, errors.New("box execution receipt has invalid paymentBeefHex")
+		}
+		if err := verifySettlementPaymentBEEF(ctx, port, beefBytes, rec.PaymentTxID, rec.PaymentVout, rec.PaidSats, rec.PayeePubHex); err != nil {
+			return nil, fmt.Errorf("box execution receipt SPV payment verification failed: %w", err)
+		}
 	}
 	return &reputation.DealReceiptBinding{
 		Net:          core.NormalizeNetworkDefault(rec.Network),
@@ -156,7 +180,20 @@ func verifyUnilateralFaultEvidence(
 	if err := verifySellerCommitmentBytes(fb); err != nil {
 		return nil, err
 	}
-	if err := verifySettlementPaymentBEEF(ctx, port, fb.PaymentBEEF, fb.PaymentTxID, fb.PaymentVout, fb.PriceSats, ""); err != nil {
+	payeePub := ""
+	if fb.ECDHSharedPoint != "" || fb.DLEQProof != "" {
+		_, derivedPub, dErr := core.VerifyBRC29DLEQAndScript(
+			fb.BuyerPub, fb.SellerPub, fb.DerivationPrefix, fb.DerivationSuffix,
+			fb.ECDHSharedPoint, fb.DLEQProof,
+		)
+		if dErr != nil {
+			return nil, fmt.Errorf("fault bundle BRC-29 DLEQ proof invalid: %w", dErr)
+		}
+		payeePub = derivedPub
+	} else if normNet := core.NormalizeNetwork(expectedNet); normNet == "main" || normNet == "testnet" {
+		return nil, errors.New("fault bundle missing BRC-29 DLEQ payee ownership proof on live network")
+	}
+	if err := verifySettlementPaymentBEEF(ctx, port, fb.PaymentBEEF, fb.PaymentTxID, fb.PaymentVout, fb.PriceSats, payeePub); err != nil {
 		return nil, fmt.Errorf("fault bundle SPV payment verification failed: %w", err)
 	}
 	return &reputation.DealReceiptBinding{
@@ -247,12 +284,13 @@ func verifySettlementPaymentBEEF(
 		}
 		return nil
 	}
+	allowZeroConf := port.Network() != "main" && port.Network() != "testnet"
 	_, vErr := chain.VerifyCounterpartyPaymentParsed(ctx, parsedBeef, tx, port.Tracker(), chain.PaymentVerifyOpts{
 		ExpectedAmountSats:      minSats,
 		MaxUnconfirmedAncestors: 64,
-		ZeroConfMaxSats:         ^uint64(0),
+		ZeroConfMaxSats:         0,
 		SettleDepth:             1,
-		AllowZeroConf:           true,
+		AllowZeroConf:           allowZeroConf,
 	})
 	if vErr != nil {
 		return fmt.Errorf("settlement SPV verification failed: %w", vErr)
@@ -529,6 +567,8 @@ func (b *Broker) flushDirtyReputation() {
 	for _, ont := range onts {
 		if _, err := RecomputeReputationForNetOntology(b.mem.DB(), netName, b.PubHex(), ont, pinned); err != nil {
 			log.Printf("market: flush dirty reputation %s: %v", ont, err)
+		} else {
+			b.Telemetry().IncReputationUpdate()
 		}
 	}
 }
@@ -870,6 +910,14 @@ func (e *Engine) resolveDealForTaskOutcome(dealID string) (store.DealRecord, err
 			return store.DealRecord{}, fmt.Errorf("market: deal %q not found: %w", dealID, err)
 		}
 		return rec, nil
+	}
+	// Prefer deals whose purchased fragments were actually recalled in this agent session.
+	if consumed, err := e.mem.DB().ListSessionConsumedDeals(16); err == nil {
+		for _, item := range consumed {
+			if rec, gErr := e.mem.DB().GetDeal(item.DealID); gErr == nil && rec.Role == "buyer" && rec.Status == "settled" {
+				return rec, nil
+			}
+		}
 	}
 	deals, err := e.mem.DB().ListDeals(50)
 	if err != nil {

@@ -18,21 +18,22 @@ overlay2.nektar.run {
 	log {
 		output discard
 	}
-	@admin path /admin/*
-	respond @admin 403
+	@internal path /admin /admin/* /metrics /metrics/*
+	respond @internal 403
 	reverse_proxy 127.0.0.1:18432 {
 		flush_interval -1
 	}
 }
 
-testnet2.nektar.run {
-	import security_headers
-	log {
-		output discard
-	}
-	@admin path /admin/*
-	respond @admin 403
-	reverse_proxy 127.0.0.1:18431 {
-		flush_interval -1
-	}
-}
+# Uncomment once DNS A record for testnet2.nektar.run points to this host:
+# testnet2.nektar.run {
+# 	import security_headers
+# 	log {
+# 		output discard
+# 	}
+# 	@internal path /admin /admin/* /metrics /metrics/*
+# 	respond @internal 403
+# 	reverse_proxy 127.0.0.1:18431 {
+# 		flush_interval -1
+# 	}
+# }

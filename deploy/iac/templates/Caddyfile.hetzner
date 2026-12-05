@@ -40,6 +40,10 @@ nektar.run {
 	redir /docs/run-a-hub.html /docs/#hub permanent
 	redir /docs/run-an-agent.html /docs/#operate permanent
 
+	# Block internal admin & Prometheus metrics routes from public internet traffic
+	@internal path /admin /admin/* /metrics /metrics/*
+	respond @internal 403
+
 	# Canonical installer endpoints served directly from /var/www/nektar (synced by deploy.yml)
 	@installers path /install.sh /install.ps1
 	handle @installers {
@@ -96,8 +100,8 @@ overlay.nektar.run {
 	log {
 		output discard
 	}
-	@admin path /admin/*
-	respond @admin 403
+	@internal path /admin /admin/* /metrics /metrics/*
+	respond @internal 403
 	reverse_proxy 127.0.0.1:18432 {
 		flush_interval -1
 	}
@@ -108,8 +112,8 @@ testnet.nektar.run {
 	log {
 		output discard
 	}
-	@admin path /admin/*
-	respond @admin 403
+	@internal path /admin /admin/* /metrics /metrics/*
+	respond @internal 403
 	reverse_proxy 127.0.0.1:18420 {
 		flush_interval -1
 	}

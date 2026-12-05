@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -22,6 +21,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/vector"
 )
 
 // RecallInput specifies a shard/repo recall query (omit Shard/Repo to search across all non-system repos).
@@ -622,7 +622,7 @@ func tokenizeBM25(s string) []string {
 	var cur strings.Builder
 	flush := func() {
 		if cur.Len() >= 2 {
-			out = append(out, cur.String())
+			out = append(out, vector.StemToken(cur.String()))
 		}
 		cur.Reset()
 	}
@@ -687,7 +687,27 @@ func scoreBM25Batch(query string, texts []string) []float64 {
 }
 
 func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx recallQueryCtx) []RecalledFragment {
+	ftsCoords := make(map[store.FragmentCoord]int, len(qctx.ftsRank))
+	topLexSeeds := make([]store.FragmentCoord, 0, 8)
+	for seq, rank := range qctx.ftsRank {
+		coord := store.FragmentCoord{Shard: in.Shard, Seq: seq}
+		ftsCoords[coord] = rank
+		if rank < 6 {
+			topLexSeeds = append(topLexSeeds, coord)
+		}
+	}
+
+	vecRanks, _ := s.searchVectorCandidates(ctx, in.Shard, nil, in.Query, 100)
+	seedCoords := append([]store.FragmentCoord(nil), topLexSeeds...)
+	for c, r := range vecRanks {
+		if r < 4 {
+			seedCoords = append(seedCoords, c)
+		}
+	}
+	graphRanks := s.searchGraphCandidates(in.Shard, nil, in.Query, seedCoords, 100)
+
 	var matched []authorizedRecallRecord
+	byCoord := make(map[store.FragmentCoord]authorizedRecallRecord)
 	for i, r := range qctx.records {
 		if i&31 == 0 && ctx.Err() != nil {
 			break
@@ -698,6 +718,12 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 		if !s.authorizeRecallRecord(qctx.polText, qctx.principal, qctx.action, r) || !verifyStoredFragmentLeaf(r) {
 			continue
 		}
+		coord := store.FragmentCoord{Shard: r.Shard, Seq: r.Seq}
+		_, ftsHit := ftsCoords[coord]
+		_, vecHit := vecRanks[coord]
+		_, graphHit := graphRanks[coord]
+		isPrivate := r.LatticeEpoch > 0 || r.BorgGroup != ""
+
 		var preSPV *contracts.VerifyResult
 		if r.BatchN < 0 {
 			if !in.AllowUnanchoredDraft {
@@ -716,71 +742,90 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 			continue
 		}
 		text := string(plaintext)
-		_, ftsHit := qctx.ftsRank[r.Seq]
-		subHit := strings.Contains(strings.ToLower(text), qctx.qLower)
-		isPrivate := r.LatticeEpoch > 0 || r.BorgGroup != ""
-		if ftsHit || subHit || isPrivate {
-			matched = append(matched, authorizedRecallRecord{rec: r, text: text, preSPV: preSPV})
+		subHit := strings.Contains(strings.ToLower(text), qctx.qLower) ||
+			strings.Contains(strings.ToLower(r.Path), qctx.qLower)
+		if ftsHit || subHit || vecHit || graphHit || isPrivate {
+			ar := authorizedRecallRecord{rec: r, text: text, preSPV: preSPV}
+			matched = append(matched, ar)
+			byCoord[coord] = ar
 		}
 	}
 	if len(matched) == 0 {
 		return nil
 	}
 
+	coords := make([]store.FragmentCoord, len(matched))
 	texts := make([]string, len(matched))
+	subHits := make(map[store.FragmentCoord]bool, len(matched))
 	for i, m := range matched {
-		texts[i] = m.text
+		c := store.FragmentCoord{Shard: m.rec.Shard, Seq: m.rec.Seq}
+		coords[i] = c
+		texts[i] = composeEmbeddingText(m.rec.Path, m.rec.Class, m.text)
+		if strings.Contains(strings.ToLower(m.text), qctx.qLower) ||
+			strings.Contains(strings.ToLower(m.rec.Path), qctx.qLower) {
+			subHits[c] = true
+		}
 	}
 	bm25Scores := scoreBM25Batch(in.Query, texts)
-
-	type scoredCandidate struct {
-		ar    authorizedRecallRecord
-		score float64
-	}
-	var cands []scoredCandidate
-	for i, m := range matched {
-		sc := bm25Scores[i]
-		if rank, hit := qctx.ftsRank[m.rec.Seq]; hit {
-			sc += 1.0 / float64(60+rank+1)
-		}
-		if strings.Contains(strings.ToLower(m.text), qctx.qLower) {
-			sc += 0.25
-		}
-		if sc <= 0 {
-			continue
-		}
-		cands = append(cands, scoredCandidate{ar: m, score: sc})
-	}
-	if len(cands) == 0 {
+	lexRanks := buildLexicalRankMap(coords, bm25Scores, ftsCoords)
+	fused := fuseHybridRRF(rrfFusionInput{
+		coords:     coords,
+		lexRanks:   lexRanks,
+		vecRanks:   vecRanks,
+		graphRanks: graphRanks,
+		subHits:    subHits,
+	})
+	if len(fused) == 0 {
 		return nil
 	}
-	sort.SliceStable(cands, func(i, j int) bool {
-		if math.Abs(cands[i].score-cands[j].score) > 1e-12 {
-			return cands[i].score > cands[j].score
-		}
-		return cands[i].ar.rec.Seq > cands[j].ar.rec.Seq
-	})
-	if in.Limit > 0 && len(cands) > in.Limit {
-		cands = cands[:in.Limit]
+	if in.Limit > 0 && len(fused) > in.Limit {
+		fused = fused[:in.Limit]
 	}
 
 	noSPVState := *qctx.buildState
 	noSPVState.verifySPV = false
-	items := make([]RecalledFragment, 0, len(cands))
-	for _, c := range cands {
-		it := s.buildRecalledFragment(ctx, c.ar.rec, c.ar.text, &noSPVState)
-		it.Score = c.score
-		it.MatchMode = "keyword"
-		if c.ar.preSPV != nil {
-			it.SPV = c.ar.preSPV
-			if c.ar.preSPV.AnchorState != "" {
-				it.AnchorState = c.ar.preSPV.AnchorState
+	items := make([]RecalledFragment, 0, len(fused))
+	for _, f := range fused {
+		ar := byCoord[f.Coord]
+		it := s.buildRecalledFragment(ctx, ar.rec, ar.text, &noSPVState)
+		it.Score = f.Score
+		it.MatchMode = f.MatchMode
+		if ar.preSPV != nil {
+			it.SPV = ar.preSPV
+			if ar.preSPV.AnchorState != "" {
+				it.AnchorState = ar.preSPV.AnchorState
 			}
 		}
 		items = append(items, it)
-		s.logAccessEvent(ctx, qctx.action, c.ar.rec.Shard, c.ar.rec.Seq, qctx.principal, true)
+		s.logAccessEvent(ctx, qctx.action, ar.rec.Shard, ar.rec.Seq, qctx.principal, true)
+		s.recordConsumedDealFromFragment(ar.rec)
 	}
 	return items
+}
+
+func (s *Service) recordConsumedDealFromFragment(rec store.FragmentRecord) {
+	if s == nil || s.db == nil || len(rec.Provenance) == 0 {
+		return
+	}
+	prov, err := core.ParseProvenance(rec.Provenance)
+	if err != nil {
+		return
+	}
+	dealID := ""
+	if strings.HasPrefix(prov.Source, "market:") {
+		dealID = strings.TrimSpace(strings.TrimPrefix(prov.Source, "market:"))
+	} else if strings.HasPrefix(prov.Source, "deal:") {
+		dealID = strings.TrimSpace(strings.TrimPrefix(prov.Source, "deal:"))
+	}
+	if dealID == "" {
+		return
+	}
+	_ = s.db.RecordSessionConsumedDeal(store.SessionConsumedDeal{
+		DealID:    dealID,
+		Shard:     rec.Shard,
+		Seq:       rec.Seq,
+		SellerPub: prov.SignerPub,
+	})
 }
 
 // Prove constructs a self-contained ProofBundle for (shard, seq) and runs full offline SPV verification.

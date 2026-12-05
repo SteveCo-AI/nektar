@@ -82,6 +82,7 @@ func cmdHub(args []string) error {
 
 type hubRunOpts struct {
 	addr                 string
+	metricsAddr          string
 	netName              string
 	dataDir              string
 	gaspPeers            []string
@@ -181,6 +182,7 @@ func parseHubRunOptsWithEnv(args []string, getenv func(string) string) hubRunOpt
 
 	fs := flag.NewFlagSet("hub run", flag.ExitOnError)
 	addr := fs.String("listen", defaultAddr, "Bare-origin overlay host HTTP listen address")
+	metricsAddr := fs.String("metrics-listen", strings.TrimSpace(getenv("OVERLAY_METRICS_LISTEN")), "Optional dedicated loopback-only /metrics listen address (e.g. 127.0.0.1:9091)")
 	netName := fs.String("network", defaultNet, "Network name (memory|regtest|testnet|main)")
 	dataDir := fs.String("data-dir", "", "Host data directory (overlay/index.sqlite, overlay/blobs, state/*)")
 	gaspPeersFlag := fs.String("gasp-peers", getenv("OVERLAY_GASP_PEERS"), "Comma-separated sibling bare origins for GASP + Replayer catch-up")
@@ -222,6 +224,7 @@ func parseHubRunOptsWithEnv(args []string, getenv func(string) string) hubRunOpt
 	}
 	return hubRunOpts{
 		addr:                 *addr,
+		metricsAddr:          strings.TrimSpace(*metricsAddr),
 		netName:              normalizeOverlayNetwork(*netName),
 		dataDir:              *dataDir,
 		gaspPeers:            splitCSV(*gaspPeersFlag),
@@ -397,6 +400,32 @@ func cmdHubRun(args []string) error {
 			return drainCtx
 		},
 	}
+	var metricsSrv *http.Server
+	if opts.metricsAddr != "" {
+		mHost, _, sErr := net.SplitHostPort(opts.metricsAddr)
+		if sErr != nil {
+			return fmt.Errorf("hub: invalid -metrics-listen %q: %w", opts.metricsAddr, sErr)
+		}
+		if mHost != "127.0.0.1" && mHost != "::1" && !strings.EqualFold(mHost, "localhost") {
+			return fmt.Errorf("hub: -metrics-listen %q must bind strictly to loopback (127.0.0.1 / ::1)", opts.metricsAddr)
+		}
+		mMux := http.NewServeMux()
+		mMux.Handle("GET /metrics", node.Handler())
+		metricsSrv = &http.Server{
+			Addr:              opts.metricsAddr,
+			Handler:           mMux,
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		go func() {
+			log.Printf("nektar overlay host internal metrics listening on %s/metrics", opts.metricsAddr)
+			if mErr := metricsSrv.ListenAndServe(); mErr != nil && !errors.Is(mErr, http.ErrServerClosed) {
+				log.Printf("hub: internal metrics server error: %v", mErr)
+			}
+		}()
+	}
+
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
@@ -404,6 +433,9 @@ func cmdHubRun(args []string) error {
 		node.CloseSSE()
 		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
+		if metricsSrv != nil {
+			_ = metricsSrv.Shutdown(shutCtx)
+		}
 		_ = httpSrv.Shutdown(shutCtx)
 		cancelDrain()
 	}()

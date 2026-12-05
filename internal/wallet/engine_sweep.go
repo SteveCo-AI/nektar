@@ -30,7 +30,12 @@ type sweepSession struct {
 
 // Sweep sweeps 100% of spendable funds across ALL spending baskets (default, reserve, fuel, and
 // nektar funding) to a P2PKH address or BRC-100 identity public key (BRC-29 via bcommon/bwallet.Signer).
-func (e *Engine) Sweep(ctx context.Context, args SweepArgs) (*SweepResult, error) {
+func (e *Engine) Sweep(ctx context.Context, args SweepArgs) (res *SweepResult, retErr error) {
+	defer func() {
+		if retErr != nil && !args.DryRun {
+			e.recordSweepError()
+		}
+	}()
 	if (args.ToAddress == "" && args.ToIdentityKey == "") || (args.ToAddress != "" && args.ToIdentityKey != "") {
 		return nil, fmt.Errorf("%w: specify exactly one of toAddress or toIdentityKey", ErrInvalidArgs)
 	}

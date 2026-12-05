@@ -420,6 +420,7 @@ func (s *Service) ForgetAuthorized(ctx context.Context, shard string, seq int64,
 		_, _ = s.lattice.RotateEpoch(shard)
 	}
 	_ = s.appendRetractionVertex(ctx, rec, authorPubHex, now)
+	s.evictFragmentVector(shard, seq)
 	s.invalidateProjectionCache()
 	if _, rErr := s.ReconcileRevisedReceipts(ctx, shard, seq); rErr != nil {
 		log.Printf("memory: reconcile revised receipts %s#%d: %v", shard, seq, rErr)

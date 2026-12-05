@@ -892,6 +892,7 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 }
 
 func persistRememberGraphAndNMUTx(rtx *store.RepoTx, stored store.FragmentRecord, p rememberTxParams) error {
+	var savedJevRows []store.KnowledgeEdgeRow
 	if p.graph.ontologyID != "" {
 		if mErr := rtx.SaveFragmentGraphMeta(stored.Shard, stored.Seq, p.graph.ontologyID, p.graph.edgesRoot); mErr != nil {
 			return mErr
@@ -904,6 +905,16 @@ func persistRememberGraphAndNMUTx(rtx *store.RepoTx, stored store.FragmentRecord
 			}
 			if kErr := rtx.SaveKnowledgeEdges(rows); kErr != nil {
 				return kErr
+			}
+			savedJevRows = rows
+		}
+	}
+	// Persist lightweight local recall graph edges strictly for non-encrypted, non-quarantined fragments.
+	if !p.isEncrypted && !p.in.QuarantineEdges && !IsSystemShard(stored.Shard) && len(p.data) > 0 {
+		localEdges := ExtractLocalMemoryEdges(stored.Shard, stored.Seq, stored.Path, stored.Class, string(p.data), p.prov.Refines, savedJevRows, p.now)
+		if len(localEdges) > 0 {
+			if meErr := rtx.SaveMemoryEdges(localEdges); meErr != nil {
+				return meErr
 			}
 		}
 	}
@@ -1332,6 +1343,9 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 
 	var impacted []string
 	if !out.dedup {
+		if !txParams.isEncrypted {
+			s.indexFragmentEmbeddingBestEffort(ctx, out.stored, string(txParams.data))
+		}
 		impacted = s.notifyRememberCommitAndSupersessions(ctx, in, out.stored, resolvedRefines, txParams.graph.edgesRoot, txParams.now)
 	}
 

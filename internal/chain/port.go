@@ -456,6 +456,14 @@ func (p *Port) SweepZeroConf(ctx context.Context) {
 	}
 }
 
+// SweepErrorsTotal returns total failed wallet sweep and dust-consolidation errors (embedded mode).
+func (p *Port) SweepErrorsTotal() uint64 {
+	if p == nil || p.engine == nil {
+		return 0
+	}
+	return p.engine.SweepErrorsTotal()
+}
+
 // ClaimZeroConfInputs checks and records 0-conf input outpoint claims via `bcommon/payee.Claims`.
 func (p *Port) ClaimZeroConfInputs(txid string, inputs []string) error {
 	if p == nil || txid == "" || len(inputs) == 0 {

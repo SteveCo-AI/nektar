@@ -10,6 +10,7 @@ import (
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/guard"
 
+	"github.com/kryptokrates/nektar/internal/core"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
@@ -236,4 +237,22 @@ func (p *Port) MarketSigner() *nwallet.MarketSigner {
 		return nil
 	}
 	return p.engine.MarketSigner()
+}
+
+// SignBRC29PayeeDigest signs a 32-byte deal/box receipt digest with the wallet's derived BRC-29
+// payee key for (senderPubHex, prefix, suffix), returning (derivedPayeePubHex, sigDERHex).
+func (p *Port) SignBRC29PayeeDigest(_ context.Context, senderPubHex, prefix, suffix string, digest32 []byte) (string, string, error) {
+	if p == nil || p.engine == nil {
+		return "", "", errors.New("chain: BRC-29 payee proof signing requires embedded wallet")
+	}
+	return p.engine.SignBRC29PayeeDigest(senderPubHex, prefix, suffix, digest32)
+}
+
+// ProveBRC29PaymentOwnership generates a non-secret Chaum-Pedersen DLEQ proof that this buyer
+// paid sellerPubHex under BRC-29 (prefix, suffix), enabling unilateral Hostage-Receipt fault proofs.
+func (p *Port) ProveBRC29PaymentOwnership(_ context.Context, sellerPubHex, prefix, suffix string) (core.BRC29DLEQProof, error) {
+	if p == nil || p.engine == nil {
+		return core.BRC29DLEQProof{}, errors.New("chain: BRC-29 DLEQ ownership proof requires embedded wallet")
+	}
+	return p.engine.ProveBRC29PaymentOwnership(sellerPubHex, prefix, suffix)
 }

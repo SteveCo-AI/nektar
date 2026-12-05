@@ -137,8 +137,10 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		{Name: "recall", Profile: "agent", Description: "Recall active, Cedar-authorized, Borg-decrypted fragments. Omit shard to recall across all non-system shards."},
 		{Name: "forget", Profile: "agent", Description: "Shred local plaintext/ciphertext of a fragment while preserving its on-chain Merkle commitment."},
 		{Name: "groundedAnswer", Profile: "agent", Description: "Verify claims against cited memory fragments (quote + Google Mangle Datalog), strip hallucinations, commit a receipt (with optional privateMode:true BN254 PLONK ZKAttestation), and return the nektarr1.* verification footer."},
+		{Name: "runPipeline", Profile: "agent", Description: "Chain verified Memory Recall -> WASM Box execution (local or remote pay-per-call nektarx1.*) -> GroundedAnswer into a single composite offline-verifiable nektarr1.* receipt."},
 		{Name: "verifyReceipt", Profile: "agent", Description: "Verify a nektarr1.* receipt token, its §16 delegations, any BN254 PLONK ZKAttestation, and the SPV settlement status of every cited fragment."},
 		{Name: "proveZK", Profile: "agent", Description: "Generate a BN254 PLONK zero-knowledge membership + clearance proof against an anchored batch ZKRoot (or inspect live ZK engine status with mode: 'status')."},
+		{Name: "searchMarket", Profile: "agent", Description: "Zero-spend read-only ranked search across active Hubs for Capsule offers (with SPV trust badges & deterministic bps ranking breakdowns), local & remote WASM Boxes, and active Standing Orders."},
 		{Name: "buyCapsule", Profile: "agent", Description: "1-call capsule purchase across active Hubs: SPV-verifies and imports into your local Memory Repo, or automatically posts a bounded 0%-CPU StandingOrder satoshi bounty if 0 offers match yet."},
 		{Name: "sellCapsule", Profile: "agent", Description: "1-call capsule publish & sell: scrubs PII/secrets fail-closed, commits & anchors to Memory Repo, auto-arms seller policy, broadcasts OfferAd to Hubs, and optionally exports a shareable .nkt capsule."},
 		{Name: "importCapsule", Profile: "agent", Description: "1-call SPV-verified import of a portable .nkt Memory Capsule from a local file path, https:// URL, or chirp:// URI, discovering the creator's LightBSV handle & Hub."},
@@ -148,6 +150,7 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		{Name: "sell", Profile: "agent", Description: "Arm an already-committed local memory shard for multi-mode NMU-1 selling (prefer `sellCapsule` for 1-call scrub + commit + anchor + list + .nkt export)."},
 		{Name: "marketContract", Profile: "agent", Description: "Inspect the live NMU-1 Commodity Ticker (sats/triple by ontology, grade, and pricing mode) or manage paid shard feed subscriptions (action: ticker|subscriptions|revokeSubscription)."},
 		{Name: "deals", Profile: "agent", Description: "List persisted market deals, pending operator approvals, verified seller reputation, and network liquidity metrics."},
+		{Name: "walletStatus", Profile: "agent", Description: "Inspect active network profile (Testnet vs Mainnet), live satoshi balance, pre-split UTXO fuel pool, SpendGuard caps, KILL switch state, and pending approval count."},
 		{Name: "fund", Profile: "agent", Description: "Show wallet funding address, satoshi balance, UTXO count, SpendGuard caps, and optionally request a testnet faucet drip."},
 		{Name: "doctor", Profile: "agent", Description: "Run a complete self-diagnosis (SQLite, wallet, hosts, peers, policies, SSE vs poll health, welcome shard) with exact next steps."},
 		{Name: "peers", Profile: "agent", Description: "Discover and list signature-verified peers, bfinger handles, sell domains, advertised CHIRP packs, and Hub bounties."},
@@ -170,6 +173,8 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		{Name: "_app_network_profile", Profile: "agent", Description: "Internal SEP-1865 Wallet Switchboard profile snapshot."},
 		{Name: "_app_switch_network", Profile: "agent", Description: "Internal SEP-1865 Wallet Switchboard 1-toggle profile switcher."},
 		{Name: "_app_update_spendguard", Profile: "agent", Description: "Internal SEP-1865 Wallet Switchboard live SpendGuard slider updater."},
+		{Name: "_app_list_approvals", Profile: "agent", Description: "Internal SEP-1865 Wallet Switchboard pending SpendPolicy approvals snapshot."},
+		{Name: "_app_decide_approval", Profile: "agent", Description: "Internal SEP-1865 Wallet Switchboard nonce-guarded 1-click SpendPolicy approval / KILL switch action."},
 		{Name: "_app_contradict", Profile: "agent", Description: "Internal SEP-1865 Provenance Inspector 1-click RefinementContradicts edge emitter."},
 		{Name: "commitOntology", Profile: "operator", Description: "Compile and commit DL-Lite / OWL 2 RL / deontic axioms into the immutable __ontology__ shard (Memory as Law)."},
 		{Name: "provisionClearance", Profile: "operator", Description: "Provision a downward-only CLKA clearance bundle (+ public manifest, optionally ECDH-sealed to a recipient pubkey) for a shard."},
@@ -222,8 +227,10 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 		"recall":         tb.callRecallTool,
 		"forget":         tb.callForgetTool,
 		"groundedAnswer": tb.callGroundedAnswerTool,
+		"runPipeline":    func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecRunPipeline) },
 		"verifyReceipt":  tb.callVerifyReceiptTool,
 		"proveZK":        func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecProveZK) },
+		"searchMarket":   func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecSearchMarket) },
 		"buyCapsule":     func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecBuyCapsule) },
 		"sellCapsule":    func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecSellCapsule) },
 		"importCapsule":  func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecImportCapsule) },
@@ -233,6 +240,7 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 		"sell":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecSell) },
 		"marketContract": func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecMarketContract) },
 		"deals":          func(ctx context.Context, _ json.RawMessage) (any, error) { return tb.ExecDeals(ctx), nil },
+		"walletStatus":   func(ctx context.Context, _ json.RawMessage) (any, error) { return tb.ExecWalletStatus(ctx), nil },
 		"fund":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecFund) },
 		"doctor":         func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecDoctorWithInput) },
 		"peers":          func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecPeersWithInput) },
@@ -270,6 +278,12 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 		"_app_switch_network":  func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecSwitchNetwork) },
 		"_app_update_spendguard": func(ctx context.Context, raw json.RawMessage) (any, error) {
 			return callTypedTool(ctx, raw, tb.ExecUpdateSpendGuard)
+		},
+		"_app_list_approvals": func(ctx context.Context, _ json.RawMessage) (any, error) {
+			return tb.ExecListApprovals(ctx)
+		},
+		"_app_decide_approval": func(ctx context.Context, raw json.RawMessage) (any, error) {
+			return callTypedTool(ctx, raw, tb.ExecDecideApproval)
 		},
 		"_app_contradict": func(ctx context.Context, raw json.RawMessage) (any, error) {
 			return callTypedTool(ctx, raw, tb.ExecFeedbackContradicts)

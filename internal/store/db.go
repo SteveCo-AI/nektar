@@ -305,6 +305,8 @@ CREATE INDEX IF NOT EXISTS idx_fragments_supersedes ON fragments(shard, supersed
 CREATE VIRTUAL TABLE IF NOT EXISTS fragments_fts USING fts5(
 	shard UNINDEXED,
 	seq UNINDEXED,
+	title,
+	tags,
 	text,
 	tokenize = 'porter unicode61'
 );
@@ -358,7 +360,7 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 `
 
-const latestStoreUserVersion = 13
+const latestStoreUserVersion = 15
 
 func (d *DB) migrate() error {
 	ctx := context.Background()
@@ -399,8 +401,8 @@ func (d *DB) migrate() error {
 		if err := migrateZKTx(tx); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DROP TABLE IF EXISTS fragment_vectors`); err != nil {
-			return fmt.Errorf("store: drop legacy fragment_vectors: %w", err)
+		if err := migrateHybridRecallTx(tx); err != nil {
+			return err
 		}
 		if err := migrateASTPinsTx(tx); err != nil {
 			return err

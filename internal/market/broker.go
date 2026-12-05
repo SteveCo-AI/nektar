@@ -24,6 +24,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/fabric"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/telemetry"
 )
 
 const (
@@ -111,6 +112,51 @@ type Broker struct {
 	pollWakes                 atomic.Int64
 	bboxWakes                 atomic.Int64
 	offerVerifyTransportDrops atomic.Int64
+	telMu                     sync.RWMutex
+	tel                       *telemetry.Collector
+}
+
+// Telemetry returns the Broker's Prometheus/OpenMetrics collector (never nil once NewBroker runs).
+func (b *Broker) Telemetry() *telemetry.Collector {
+	if b == nil {
+		return nil
+	}
+	b.telMu.RLock()
+	t := b.tel
+	b.telMu.RUnlock()
+	return t
+}
+
+// SetTelemetry binds a shared telemetry.Collector across server, hub, and market.
+func (b *Broker) SetTelemetry(c *telemetry.Collector) {
+	if b == nil || c == nil {
+		return
+	}
+	b.telMu.Lock()
+	b.tel = c
+	b.telMu.Unlock()
+}
+
+// PostageDepths returns remaining carrier slots for initialized bbox postage trees (0 if cold/uninitialized).
+func (b *Broker) PostageDepths() map[string]int {
+	out := map[string]int{
+		"bbox_sale":   0,
+		"bbox_wallet": 0,
+	}
+	if b == nil {
+		return out
+	}
+	b.mu.Lock()
+	bp := b.bboxPostage
+	wbp := b.walletBboxPostage
+	b.mu.Unlock()
+	if bp != nil {
+		out["bbox_sale"] = bp.PostageDepth()
+	}
+	if wbp != nil {
+		out["bbox_wallet"] = wbp.PostageDepth()
+	}
+	return out
 }
 
 // NewBroker constructs a live Broker attached to mem, engine, and disc, syncing persisted operator policies.
@@ -196,6 +242,7 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 		sseConnCh:            make(chan struct{}, 1),
 		lookupWakeCh:         make(chan struct{}, 1),
 		bboxWakeCh:           make(chan struct{}, 1),
+		tel:                  telemetry.NewCollector(netName),
 	}
 	if engine != nil {
 		engine.SetBroker(b)
@@ -674,6 +721,21 @@ func (b *Broker) Stop() {
 		_ = fSub.Close()
 	}
 	b.wg.Wait()
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	b.mu.Lock()
+	bp := b.bboxPostage
+	wbp := b.walletBboxPostage
+	b.mu.Unlock()
+	if bp != nil {
+		bp.Close(drainCtx)
+	}
+	if wbp != nil {
+		wbp.Close(drainCtx)
+	}
+	if b.disc != nil {
+		b.disc.Close(drainCtx)
+	}
+	drainCancel()
 	b.flushDirtyCursors()
 	b.flushDirtyReputation()
 }

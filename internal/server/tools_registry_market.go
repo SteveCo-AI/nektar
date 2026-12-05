@@ -27,25 +27,30 @@ func (tb *Toolbox) ExecWant(ctx context.Context, req market.WantRequest) (any, e
 }
 
 type WatchKnowledgeInput struct {
-	Action            string   `json:"action,omitempty"` // create (default) | list | steer | cancel
-	OrderID           string   `json:"orderId,omitempty"`
-	Domains           []string `json:"domains,omitempty"`
-	Domain            string   `json:"domain,omitempty"`
-	Query             string   `json:"query,omitempty"`
-	OntologyID        string   `json:"ontologyId,omitempty"`
-	AllowBridge       bool     `json:"allowBridge,omitempty"`
-	MaxSats           uint64   `json:"maxSats,omitempty"`
-	MinGrade          string   `json:"minGrade,omitempty"`
-	MaxSatsPer1kUnits uint64   `json:"maxSatsPer1kUnits,omitempty"`
-	FreshnessClass    string   `json:"freshnessClass,omitempty"`
-	RequiredRights    string   `json:"requiredRights,omitempty"`
-	PricingMode       string   `json:"pricingMode,omitempty"`
-	TargetShard       string   `json:"targetShard,omitempty"`
-	TTLSeconds        int64    `json:"ttlSeconds,omitempty"`
-	MaxFills          int      `json:"maxFills,omitempty"`
-	Paused            *bool    `json:"paused,omitempty"`
-	ExtendSeconds     int64    `json:"extendSeconds,omitempty"`
-	Reason            string   `json:"reason,omitempty"`
+	Action               string   `json:"action,omitempty"` // create (default) | list | steer | cancel
+	OrderID              string   `json:"orderId,omitempty"`
+	Domains              []string `json:"domains,omitempty"`
+	Domain               string   `json:"domain,omitempty"`
+	Query                string   `json:"query,omitempty"`
+	OntologyID           string   `json:"ontologyId,omitempty"`
+	AllowBridge          bool     `json:"allowBridge,omitempty"`
+	MaxSats              uint64   `json:"maxSats,omitempty"`
+	MaxTotalSats         uint64   `json:"maxTotalSats,omitempty"`
+	MinSettledDeals      int      `json:"minSettledDeals,omitempty"`
+	MinSettledVolumeSats uint64   `json:"minSettledVolumeSats,omitempty"`
+	AllowUntrusted       bool     `json:"allowUntrusted,omitempty"`
+	CedarPolicy          string   `json:"cedarPolicy,omitempty"`
+	MinGrade             string   `json:"minGrade,omitempty"`
+	MaxSatsPer1kUnits    uint64   `json:"maxSatsPer1kUnits,omitempty"`
+	FreshnessClass       string   `json:"freshnessClass,omitempty"`
+	RequiredRights       string   `json:"requiredRights,omitempty"`
+	PricingMode          string   `json:"pricingMode,omitempty"`
+	TargetShard          string   `json:"targetShard,omitempty"`
+	TTLSeconds           int64    `json:"ttlSeconds,omitempty"`
+	MaxFills             int      `json:"maxFills,omitempty"`
+	Paused               *bool    `json:"paused,omitempty"`
+	ExtendSeconds        int64    `json:"extendSeconds,omitempty"`
+	Reason               string   `json:"reason,omitempty"`
 }
 
 func (tb *Toolbox) ExecWatchKnowledge(ctx context.Context, in WatchKnowledgeInput) (any, error) {
@@ -93,20 +98,25 @@ func (tb *Toolbox) ExecWatchKnowledge(ctx context.Context, in WatchKnowledgeInpu
 			doms = []string{in.Domain}
 		}
 		return tb.broker.StartStandingOrder(ctx, market.StandingOrderInput{
-			OrderID:           in.OrderID,
-			Domains:           doms,
-			Query:             in.Query,
-			OntologyID:        in.OntologyID,
-			AllowBridge:       in.AllowBridge,
-			MaxSats:           in.MaxSats,
-			MinGrade:          in.MinGrade,
-			MaxSatsPer1kUnits: in.MaxSatsPer1kUnits,
-			FreshnessClass:    in.FreshnessClass,
-			RequiredRights:    in.RequiredRights,
-			PricingMode:       in.PricingMode,
-			TargetShard:       in.TargetShard,
-			TTLSeconds:        in.TTLSeconds,
-			MaxFills:          in.MaxFills,
+			OrderID:              in.OrderID,
+			Domains:              doms,
+			Query:                in.Query,
+			OntologyID:           in.OntologyID,
+			AllowBridge:          in.AllowBridge,
+			MaxSats:              in.MaxSats,
+			MaxTotalSats:         in.MaxTotalSats,
+			MinSettledDeals:      in.MinSettledDeals,
+			MinSettledVolumeSats: in.MinSettledVolumeSats,
+			AllowUntrusted:       in.AllowUntrusted,
+			CedarPolicy:          in.CedarPolicy,
+			MinGrade:             in.MinGrade,
+			MaxSatsPer1kUnits:    in.MaxSatsPer1kUnits,
+			FreshnessClass:       in.FreshnessClass,
+			RequiredRights:       in.RequiredRights,
+			PricingMode:          in.PricingMode,
+			TargetShard:          in.TargetShard,
+			TTLSeconds:           in.TTLSeconds,
+			MaxFills:             in.MaxFills,
 		})
 	}
 }

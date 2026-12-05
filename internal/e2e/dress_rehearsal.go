@@ -181,6 +181,7 @@ func RunDressRehearsal(ctx context.Context, cfg DressRehearsalConfig) (*DressReh
 		}},
 		{"S5", "True SSE L0-Proxy, XSS Hardening & 3 SEP-1865 ui:// MCP Apps", runScenarioS5ProxyAndMCPApps},
 		{"S6", "Multi-Hub <200ms Failover, GASP, SIGKILL Outbox & Bare-Metal Restore", runScenarioS6ChaosAndRecovery},
+		{"S7", "10x Autonomous Economy: Hybrid Recall, DLEQ Fault, 1-Click Approval & Pipeline", runScenarioS7Autonomous10x},
 	}
 
 	for _, st := range steps {

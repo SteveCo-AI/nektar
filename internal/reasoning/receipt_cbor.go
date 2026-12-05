@@ -213,5 +213,40 @@ func EncodeReceiptCBOR(r Receipt) ([]byte, error) {
 	if r.Network != "" {
 		m = append(m, cbor.Pair{Key: uint64(24), Val: r.Network})
 	}
+	if len(r.BoxExecutions) > 0 {
+		boxes := make([]cbor.Value, len(r.BoxExecutions))
+		for i, b := range r.BoxExecutions {
+			bm := cbor.Map{
+				{Key: uint64(1), Val: b.BoxReceiptToken},
+				{Key: uint64(2), Val: b.WasmSHA256},
+				{Key: uint64(3), Val: b.InputSHA256},
+				{Key: uint64(4), Val: b.OutputSHA256},
+				{Key: uint64(5), Val: b.ExecutorPubHex},
+			}
+			if b.SkillName != "" {
+				bm = append(bm, cbor.Pair{Key: uint64(6), Val: b.SkillName})
+			}
+			if b.ManifestSHA256 != "" {
+				bm = append(bm, cbor.Pair{Key: uint64(7), Val: b.ManifestSHA256})
+			}
+			if len(b.InputFragmentRefs) > 0 {
+				bm = append(bm, cbor.Pair{Key: uint64(8), Val: fragmentRefsToCBOR(b.InputFragmentRefs)})
+			}
+			if b.InputMemoryRoot != "" {
+				bm = append(bm, cbor.Pair{Key: uint64(9), Val: b.InputMemoryRoot})
+			}
+			if b.PaymentTxID != "" {
+				bm = append(bm, cbor.Pair{Key: uint64(10), Val: b.PaymentTxID})
+			}
+			if b.PaidSats > 0 {
+				bm = append(bm, cbor.Pair{Key: uint64(11), Val: b.PaidSats})
+			}
+			if b.TEEMeasurementHex != "" {
+				bm = append(bm, cbor.Pair{Key: uint64(12), Val: b.TEEMeasurementHex})
+			}
+			boxes[i] = bm
+		}
+		m = append(m, cbor.Pair{Key: uint64(25), Val: boxes})
+	}
 	return core.EncodeCBOR(m)
 }

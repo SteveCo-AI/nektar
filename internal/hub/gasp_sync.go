@@ -166,8 +166,10 @@ func (n *Node) SyncFromPeer(ctx context.Context, peerOrigin string) (SyncResult,
 	}
 	if firstErr != nil {
 		n.gaspSyncErrors.Add(1)
+		n.Telemetry().IncGASPPeerError(peer)
 	} else {
 		n.lastGASPSyncUnix.Store(time.Now().Unix())
+		n.Telemetry().SetGASPSyncLag(0)
 	}
 	return res, firstErr
 }

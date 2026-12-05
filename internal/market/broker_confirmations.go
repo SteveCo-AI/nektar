@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log"
 	"strings"
 	"time"
@@ -207,8 +208,14 @@ func (b *Broker) verifyMinedPaymentDepth(ctx context.Context, txid string, entry
 		return false
 	}
 	if valid, vErr := tracker.IsValidRootForHeight(ctx, root, mp.BlockHeight); vErr != nil || !valid {
+		if vErr != nil && (errors.Is(vErr, context.DeadlineExceeded) || errors.Is(vErr, context.Canceled)) {
+			b.Telemetry().IncSPVVerification("timeout")
+		} else {
+			b.Telemetry().IncSPVVerification("invalid")
+		}
 		return false
 	}
+	b.Telemetry().IncSPVVerification("valid")
 	tip, tErr := tracker.CurrentHeight(ctx)
 	if tErr != nil || tip < mp.BlockHeight {
 		return false

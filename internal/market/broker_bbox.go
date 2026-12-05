@@ -223,7 +223,9 @@ func (b *Broker) resolveSendBboxOffice(ctx context.Context, office string, hosts
 // BRC-169 + BRC-78 boxrec.Envelope, wraps it in an unmineable bcommon/carrier PushDrop transaction
 // (boxrec.Params()), and publishes it to tm_bbox_<office> via RFC-004 SubmitTopicBEEF (Free at the Edge: 0 sats).
 func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) error {
+	start := time.Now()
 	if b.disc == nil || b.engine == nil || b.engine.signer == nil {
+		b.Telemetry().ObserveBBoxRelay(time.Since(start), "failed")
 		return errors.New("market: broker signer or discovery unavailable for bbox send")
 	}
 	normOffice := b.resolveSendBboxOffice(ctx, in.Office, in.Hosts)
@@ -274,8 +276,10 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	if err != nil {
 		// If bb\x02 funding tree is unmined or cold, fall back immediately (<300ms) to 0-conf ECIES relay on tm_nektar_<net>_<a..p>!
 		if rErr := b.sendBboxRelayFallback(ctx, in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires); rErr == nil {
+			b.Telemetry().ObserveBBoxRelay(time.Since(start), "fallback")
 			return nil
 		}
+		b.Telemetry().ObserveBBoxRelay(time.Since(start), "failed")
 		b.enqueueBboxOutbox(in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires)
 		return fmt.Errorf("market: mint bbox carrier (queued in durable bbox_outbox): %w", err)
 	}
@@ -283,8 +287,10 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	if err != nil {
 		// Seamless 0-conf ECIES carrier fallback when tm_bbox_<office> awaits its first block confirmation!
 		if rErr := b.sendBboxRelayFallback(ctx, in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires); rErr == nil {
+			b.Telemetry().ObserveBBoxRelay(time.Since(start), "fallback")
 			return nil
 		}
+		b.Telemetry().ObserveBBoxRelay(time.Since(start), "failed")
 		b.enqueueBboxOutbox(in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires)
 		if strings.Contains(err.Error(), "not exactly the carrier and its proven funding tree") {
 			return fmt.Errorf("%w: %w", ErrBboxTreeAwaitingBlock, err)
@@ -293,11 +299,14 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	}
 	if n == 0 {
 		if rErr := b.sendBboxRelayFallback(ctx, in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires); rErr == nil {
+			b.Telemetry().ObserveBBoxRelay(time.Since(start), "fallback")
 			return nil
 		}
+		b.Telemetry().ObserveBBoxRelay(time.Since(start), "failed")
 		b.enqueueBboxOutbox(in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires)
 		return fmt.Errorf("bbox %s send failed: no reachable hubs for %s", normBox, topic)
 	}
+	b.Telemetry().ObserveBBoxRelay(time.Since(start), "ok")
 	return nil
 }
 

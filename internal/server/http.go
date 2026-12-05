@@ -29,6 +29,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
+	"github.com/kryptokrates/nektar/internal/telemetry"
 )
 
 //go:embed all:ui_dist
@@ -110,6 +111,7 @@ type App struct {
 
 	metricsSF    singleflight.Group
 	metricsCache *ttlCache[string, []byte]
+	tel          *telemetry.Collector
 
 	tickerSF    singleflight.Group
 	tickerCache *ttlCache[string, CommodityTickerResponse]
@@ -284,6 +286,13 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 	if dl == nil {
 		dl = policy.NewDenyListFromEnv(cfg.DataDir)
 	}
+	tel := telemetry.NewCollector(appNetworkName(mem))
+	if cfg.Broker != nil {
+		cfg.Broker.SetTelemetry(tel)
+	}
+	if cfg.Hub != nil {
+		cfg.Hub.SetTelemetry(tel)
+	}
 	app := &App{
 		mem:        mem,
 		mkt:        mkt,
@@ -298,6 +307,7 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		httpClient: hc,
 		denyList:   dl,
 		sponsor:    newSponsorBreaker(),
+		tel:        tel,
 		proxyTransport: func() *http.Transport {
 			tr := core.SafeTransport(core.SafeHTTPOpts{
 				AllowPrivate: core.AllowPrivateOutboundForNetwork(appNetworkName(mem)),

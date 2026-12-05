@@ -30,6 +30,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/sandbox"
 	"github.com/kryptokrates/nektar/internal/store"
 	"github.com/kryptokrates/nektar/internal/tee"
+	"github.com/kryptokrates/nektar/internal/vector"
 	"github.com/kryptokrates/nektar/internal/zk"
 )
 
@@ -146,6 +147,7 @@ type Config struct {
 	VerifyBaseURL        string   // e.g. http://127.0.0.1:8080/v1/verify
 	ModelID                reasoning.ModelIdentity
 	JevEvaluator           jev.Evaluator
+	Embedder               vector.Embedder // optional pluggable semantic embedder (defaults to vector.NewFromEnv(); nil degrades cleanly)
 	EventBus               *eventbus.Bus
 	RequireCovenantAnchors bool // opt-in full Rúnar OP_PUSH_TX NektarAnchor covenants (default: compact LightBSV nk\x01 state tokens)
 }
@@ -221,6 +223,11 @@ type Service struct {
 	teeTrustedRoots  map[string][]*trust.AMDRootCerts
 	unsealNonces           map[string]int64
 	requireCovenantAnchors bool
+	vecMu                  sync.RWMutex
+	hybridEmbedder         vector.Embedder
+	vecIndex               *vector.HNSW
+	vecLoaded              bool
+	vecModelID             string
 }
 
 func resolveInitialPolicy(db *store.DB, cfgPolicy string) (string, string) {
@@ -342,8 +349,13 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 	if bus == nil {
 		bus = eventbus.New()
 	}
+	emb := cfg.Embedder
+	if emb == nil {
+		emb = vector.NewFromEnv()
+	}
 	svc := &Service{
 		publicChirps:   pubChirps,
+		hybridEmbedder: emb,
 		db:             db,
 		port:           port,
 		groups:         groups,

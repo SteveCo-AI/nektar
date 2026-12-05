@@ -31,8 +31,9 @@ type GroundedAnswerInput struct {
 	RequireSettledSPV    bool                      `json:"requireSettledSpv,omitempty"`
 	AllowUnanchoredDraft bool                      `json:"allowUnanchoredDraft,omitempty"` // explicit opt-in to cite BatchN<0 staging drafts
 	Delegations          []reasoning.Delegation    `json:"delegations,omitempty"`
-	Payment           *reasoning.PaymentSummary `json:"payment,omitempty"`
-	AutoAnchor        bool                      `json:"autoAnchor,omitempty"`
+	Payment           *reasoning.PaymentSummary          `json:"payment,omitempty"`
+	BoxExecutions     []reasoning.BoxExecutionAttestation `json:"boxExecutions,omitempty"`
+	AutoAnchor        bool                               `json:"autoAnchor,omitempty"`
 	PrivateMode       bool                      `json:"privateMode,omitempty"` // redact cited fragments & attach BN254 PLONK ZKAttestation
 	ZKClearance       *ZKClearanceInput         `json:"zkClearance,omitempty"`
 }
@@ -585,6 +586,7 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 		TruthNote:           reasoning.TruthNote,
 		Delegations:         in.Delegations,
 		Payment:             in.Payment,
+		BoxExecutions:       in.BoxExecutions,
 	}
 	if in.PrivateMode {
 		if err := s.attachPrivateZKAttestation(ctx, in, &rcp, refs); err != nil {
@@ -642,8 +644,10 @@ type ReceiptVerification struct {
 	ReceiptAnchored      bool               `json:"receiptAnchored"`
 	PolicyAnchored       bool               `json:"policyAnchored,omitempty"`
 	OntologyAnchored     bool               `json:"ontologyAnchored,omitempty"`
-	DerivationsVerified  int                `json:"derivationsVerified,omitempty"`
-	CitationsChecked     int                `json:"citationsChecked"`
+	DerivationsVerified   int                `json:"derivationsVerified,omitempty"`
+	BoxExecutionsVerified int                `json:"boxExecutionsVerified,omitempty"`
+	TraceText             string             `json:"traceText,omitempty"`
+	CitationsChecked      int                `json:"citationsChecked"`
 	CitationsMined       int                `json:"citationsMined"`
 	CitationsMissing     int                `json:"citationsMissing"`
 	CitationsInvalid      int                `json:"citationsInvalid,omitempty"`
@@ -1202,6 +1206,9 @@ func (s *Service) VerifyReceiptAtHeight(ctx context.Context, tokenOrHash string,
 		return out, nil
 	}
 	if !s.verifyReceiptZKAttestation(ctx, rcp, out) {
+		return out, nil
+	}
+	if !s.verifyReceiptBoxExecutions(rcp, out) {
 		return out, nil
 	}
 	factPlaintextByRef := s.verifyReceiptCitationsAtHeight(ctx, rcp, maxBlockHeight, out)

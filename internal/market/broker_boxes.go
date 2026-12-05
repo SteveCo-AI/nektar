@@ -708,6 +708,7 @@ func (b *Broker) sendNATBoxCallCarrier(
 	sats uint64,
 ) error {
 	port := b.mem.Chain()
+	start := time.Now()
 	office := target.bboxOffice
 	if strings.TrimSpace(office) == "" {
 		office = b.PrimaryBboxOffice()
@@ -749,33 +750,40 @@ func (b *Broker) sendNATBoxCallCarrier(
 	expUnix := nowUnix + bstack.BboxPaymentMinTTLSeconds
 	if len(b.disc.CarriedTopicsWithPrefix(ctx, hosts, "tm_bbox_")) == 0 {
 		if rErr := b.sendBboxRelayFallback(ctx, hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix); rErr == nil {
+			b.Telemetry().ObserveBBoxRelay(time.Since(start), "fallback")
 			b.WakeBbox()
 			return nil
 		}
+		b.Telemetry().ObserveBBoxRelay(time.Since(start), "failed")
 		b.enqueueBboxOutbox(hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix)
 		return errors.New("market: no tm_bbox hub and 0-conf bbox relay fallback failed")
 	}
 	carrierBEEF, err := b.mintWalletBboxCarrierBEEF(ctx, port.WalletInterface(), envCBOR)
 	if err != nil {
 		if rErr := b.sendBboxRelayFallback(ctx, hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix); rErr == nil {
+			b.Telemetry().ObserveBBoxRelay(time.Since(start), "fallback")
 			b.WakeBbox()
 			return nil
 		}
+		b.Telemetry().ObserveBBoxRelay(time.Since(start), "failed")
 		b.enqueueBboxOutbox(hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix)
 		return fmt.Errorf("market: mint NAT box_call carrier: %w", err)
 	}
 	n, err := b.disc.SubmitTopicBEEF(ctx, "bbox:box_call", hosts, carrierBEEF, []string{topic})
 	if err != nil || n == 0 {
 		if rErr := b.sendBboxRelayFallback(ctx, hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix); rErr == nil {
+			b.Telemetry().ObserveBBoxRelay(time.Since(start), "fallback")
 			b.WakeBbox()
 			return nil
 		}
+		b.Telemetry().ObserveBBoxRelay(time.Since(start), "failed")
 		b.enqueueBboxOutbox(hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix)
 		if err != nil {
 			return err
 		}
 		return errors.New("market: NAT box_call carrier rejected by all hubs")
 	}
+	b.Telemetry().ObserveBBoxRelay(time.Since(start), "ok")
 	b.WakeBbox()
 	return nil
 }

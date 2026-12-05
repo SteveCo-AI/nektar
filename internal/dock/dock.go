@@ -376,7 +376,17 @@ func applyJSONTarget(home, exePath, mcpURL string, t jsonTarget, opts Options) (
 			res.Notes = append(res.Notes, "skill -> "+agySkill)
 		}
 		wantUniversalSkill = true
-	case "cursor", "windsurf", "gemini", "opencode", "cline":
+	case "cursor":
+		chPath := filepath.Join(home, ".cursor", "hooks.json")
+		if hChanged, hErr := wireCursorHooks(chPath, exePath, opts.Dry, opts.Uninstall); hErr != nil {
+			res.Notes = append(res.Notes, "hooks error: "+hErr.Error())
+		} else if hChanged {
+			res.Changed = true
+			res.Files = append(res.Files, chPath)
+			res.Notes = append(res.Notes, "hooks -> "+chPath)
+		}
+		wantUniversalSkill = true
+	case "windsurf", "gemini", "opencode", "cline":
 		wantUniversalSkill = true
 	}
 	return res, wantUniversalSkill

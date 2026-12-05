@@ -226,8 +226,14 @@ func (b *Broker) verifyPurchasePaymentSPV(ctx context.Context, parsedBeef *trans
 			TrackOnZeroConf:          true,
 		})
 		if vErr != nil {
+			if errors.Is(vErr, context.DeadlineExceeded) || errors.Is(vErr, context.Canceled) {
+				b.Telemetry().IncSPVVerification("timeout")
+			} else {
+				b.Telemetry().IncSPVVerification("invalid")
+			}
 			return ctx, purchaseSPVResult{}, fmt.Errorf("market: payment SPV verification failed: %w", vErr)
 		}
+		b.Telemetry().IncSPVVerification("valid")
 		return nwallet.WithPreverifiedTx(ctx, ver.Tx), purchaseSPVResult{
 			confirmed:     ver.SettledAtDepth,
 			needsConfirm:  ver.NeedsConfirmation,
@@ -235,6 +241,7 @@ func (b *Broker) verifyPurchasePaymentSPV(ctx context.Context, parsedBeef *trans
 		}, nil
 	}
 	if tx.MerklePath != nil {
+		b.Telemetry().IncSPVVerification("valid")
 		return nwallet.WithPreverifiedTx(ctx, tx), purchaseSPVResult{
 			confirmed:     true,
 			confirmHeight: tx.MerklePath.BlockHeight,
@@ -564,6 +571,20 @@ func (b *Broker) buildSignedPurchaseReceipt(ctx context.Context, req PurchaseReq
 	}
 	if sErr := SignDealReceiptSeller(ctx, sellerSignPub, b.engine.signSaleDigest, &dr); sErr != nil {
 		return nil, nil
+	}
+	// Populate derived BRC-29 PayeePub + PayeeSig proof-of-control so third-party reputation
+	// verifiers can cryptographically bind Outputs[PaymentOutputIndex] to this seller.
+	if b.mem != nil && b.mem.Chain() != nil && req.DerivationPrefix != "" && req.DerivationSuffix != "" {
+		senderKey := strings.TrimSpace(req.SenderIdentityKey)
+		if senderKey == "" {
+			senderKey = strings.TrimSpace(req.BuyerPub)
+		}
+		if digest, dErr := DealReceiptDigest(dr); dErr == nil && senderKey != "" {
+			if pPub, pSig, pErr := b.mem.Chain().SignBRC29PayeeDigest(ctx, senderKey, req.DerivationPrefix, req.DerivationSuffix, digest); pErr == nil {
+				dr.PayeePub = pPub
+				dr.PayeeSig = pSig
+			}
+		}
 	}
 	raw, _ := json.Marshal(dr)
 	return &dr, raw

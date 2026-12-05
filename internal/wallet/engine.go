@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
@@ -96,6 +97,21 @@ type Engine struct {
 	bgCancel     context.CancelFunc
 	bgWG         sync.WaitGroup
 	closed       bool
+	sweepErrors  atomic.Uint64
+}
+
+// SweepErrorsTotal returns the monotonic count of failed wallet sweep and dust-consolidation operations.
+func (e *Engine) SweepErrorsTotal() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.sweepErrors.Load()
+}
+
+func (e *Engine) recordSweepError() {
+	if e != nil {
+		e.sweepErrors.Add(1)
+	}
 }
 
 var _ sdkwallet.Interface = (*Engine)(nil)
@@ -454,6 +470,44 @@ func (e *Engine) SignFundHash(digest []byte) ([]byte, error) {
 		return nil, err
 	}
 	return sig.Serialize(), nil
+}
+
+// SignBRC29PayeeDigest derives the seller's BRC-29 output private key for a payment received from
+// senderPubHex with (prefix, suffix), signs digest32 without exposing private key bytes, and returns
+// the 33-byte compressed derived payee public key hex and low-S DER signature hex.
+func (e *Engine) SignBRC29PayeeDigest(senderPubHex, prefix, suffix string, digest32 []byte) (string, string, error) {
+	if e == nil || len(digest32) != 32 {
+		return "", "", errors.New("wallet: SignBRC29PayeeDigest requires non-nil engine and 32-byte digest")
+	}
+	e.keyMu.RLock()
+	defer e.keyMu.RUnlock()
+	if e.fastCrypto == nil || e.fastCrypto.rootPriv == nil {
+		return "", "", errors.New("wallet: fast crypto root key unavailable")
+	}
+	childPriv, err := core.FastDeriveBRC29PrivKey(e.fastCrypto.rootPriv, senderPubHex, prefix, suffix)
+	if err != nil {
+		return "", "", err
+	}
+	defer childPriv.Zero()
+	sigDER, err := core.FastSignWithPriv(childPriv, digest32)
+	if err != nil {
+		return "", "", err
+	}
+	return hex.EncodeToString(childPriv.PubKey().SerializeCompressed()), hex.EncodeToString(sigDER), nil
+}
+
+// ProveBRC29PaymentOwnership generates a Chaum-Pedersen DLEQ proof that this wallet (buyer)
+// derived the BRC-29 ECDH point for sellerPubHex + (prefix, suffix) without revealing any private key.
+func (e *Engine) ProveBRC29PaymentOwnership(sellerPubHex, prefix, suffix string) (core.BRC29DLEQProof, error) {
+	if e == nil {
+		return core.BRC29DLEQProof{}, errors.New("wallet: nil engine")
+	}
+	e.keyMu.RLock()
+	defer e.keyMu.RUnlock()
+	if e.fastCrypto == nil || e.fastCrypto.rootPriv == nil {
+		return core.BRC29DLEQProof{}, errors.New("wallet: fast crypto root key unavailable")
+	}
+	return core.ProveBRC29DLEQ(e.fastCrypto.rootPriv, sellerPubHex, prefix, suffix)
 }
 
 // FeeRateSatPerKB returns the live Arcade /v1/policy sat/kB rate (or static fallback).

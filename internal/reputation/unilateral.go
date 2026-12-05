@@ -42,6 +42,12 @@ type UnilateralFaultBundle struct {
 	FaultEvidence    []byte `json:"faultEvidence,omitempty"` // corrupt bbox envelope, refund tx, or HTTP 422 body
 	ObservedAt       int64  `json:"observedAt"`
 	BuyerSig         string `json:"buyerSig,omitempty"`
+	// Optional Chaum-Pedersen BRC-29 DLEQ proof allowing any third party to verify that
+	// tx.Outputs[PaymentVout] paid SellerPub's derived BRC-29 P2PKH script without Seller's signature.
+	DerivationPrefix string `json:"derivationPrefix,omitempty"`
+	DerivationSuffix string `json:"derivationSuffix,omitempty"`
+	ECDHSharedPoint  string `json:"ecdhSharedPoint,omitempty"`
+	DLEQProof        string `json:"dleqProof,omitempty"`
 }
 
 func validateFaultBundle(b *UnilateralFaultBundle) error {
@@ -91,7 +97,7 @@ func validateFaultBundle(b *UnilateralFaultBundle) error {
 }
 
 func faultBundleBodyPairs(b UnilateralFaultBundle) cbor.Map {
-	return cbor.Map{
+	m := cbor.Map{
 		{Key: uint64(1), Val: b.Version},
 		{Key: uint64(2), Val: b.Net},
 		{Key: uint64(3), Val: b.FaultKind},
@@ -109,6 +115,19 @@ func faultBundleBodyPairs(b UnilateralFaultBundle) cbor.Map {
 		{Key: uint64(15), Val: core.SHA256(b.FaultEvidence)},
 		{Key: uint64(16), Val: uint64(b.ObservedAt)},
 	}
+	if b.DerivationPrefix != "" {
+		m = append(m, cbor.Pair{Key: uint64(18), Val: b.DerivationPrefix})
+	}
+	if b.DerivationSuffix != "" {
+		m = append(m, cbor.Pair{Key: uint64(19), Val: b.DerivationSuffix})
+	}
+	if b.ECDHSharedPoint != "" {
+		m = append(m, cbor.Pair{Key: uint64(20), Val: strings.ToLower(strings.TrimSpace(b.ECDHSharedPoint))})
+	}
+	if b.DLEQProof != "" {
+		m = append(m, cbor.Pair{Key: uint64(21), Val: strings.ToLower(strings.TrimSpace(b.DLEQProof))})
+	}
+	return m
 }
 
 // UnilateralFaultDigest computes the domain-separated 32-byte digest of a UnilateralFaultBundle.
@@ -136,7 +155,7 @@ func SignUnilateralFault(b *UnilateralFaultBundle, signDigest func([]byte) ([]by
 	return hex.EncodeToString(digest), nil
 }
 
-var faultBundleKnownKeys = core.KnownKeyRange(1, 20)
+var faultBundleKnownKeys = core.KnownKeyRange(1, 22)
 
 // EncodeUnilateralFaultToken encodes a signed UnilateralFaultBundle as `nektarfault1.<base64url>`.
 func EncodeUnilateralFaultToken(b UnilateralFaultBundle) (string, error) {
@@ -167,6 +186,18 @@ func EncodeUnilateralFaultToken(b UnilateralFaultBundle) (string, error) {
 	}
 	if len(b.FaultEvidence) > 0 {
 		m = append(m, cbor.Pair{Key: uint64(15), Val: b.FaultEvidence})
+	}
+	if b.DerivationPrefix != "" {
+		m = append(m, cbor.Pair{Key: uint64(18), Val: b.DerivationPrefix})
+	}
+	if b.DerivationSuffix != "" {
+		m = append(m, cbor.Pair{Key: uint64(19), Val: b.DerivationSuffix})
+	}
+	if b.ECDHSharedPoint != "" {
+		m = append(m, cbor.Pair{Key: uint64(20), Val: strings.ToLower(strings.TrimSpace(b.ECDHSharedPoint))})
+	}
+	if b.DLEQProof != "" {
+		m = append(m, cbor.Pair{Key: uint64(21), Val: strings.ToLower(strings.TrimSpace(b.DLEQProof))})
 	}
 	raw, err := core.EncodeCBOR(m)
 	if err != nil {
@@ -209,8 +240,12 @@ func DecodeUnilateralFaultToken(token string) (*UnilateralFaultBundle, string, e
 		PriceSats:       rd.u64(9),
 		PaymentTxID:     rd.str(10),
 		PaymentVout:     uint32(rd.u64(11)),
-		SellerCommitSig: rd.str(14),
-		ObservedAt:      int64(rd.u64(16)),
+		SellerCommitSig:  rd.str(14),
+		ObservedAt:       int64(rd.u64(16)),
+		DerivationPrefix: rd.str(18),
+		DerivationSuffix: rd.str(19),
+		ECDHSharedPoint:  rd.str(20),
+		DLEQProof:        rd.str(21),
 	}
 	if rd.err != nil {
 		return nil, "", rd.err

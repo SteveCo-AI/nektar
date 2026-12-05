@@ -621,6 +621,23 @@ func (p *CarrierPostage) Snapshot() (*funding.Tree, []funding.Tree, []funding.Tr
 	return cur, p.trees.Held(), append([]funding.Tree(nil), p.state.history...)
 }
 
+// PostageDepth returns the total remaining carrier slots across the active funding tree
+// and all pre-warmed Ahead trees (0 when nil or empty).
+func (p *CarrierPostage) PostageDepth() int {
+	if p == nil {
+		return 0
+	}
+	cur, held, _ := p.Snapshot()
+	total := 0
+	if cur != nil {
+		total += int(cur.Remaining())
+	}
+	for i := range held {
+		total += int(held[i].Remaining())
+	}
+	return total
+}
+
 // Close drains any background Ahead mints cleanly.
 func (p *CarrierPostage) Close(ctx context.Context) {
 	if p == nil {

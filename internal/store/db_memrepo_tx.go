@@ -111,6 +111,12 @@ func (rt *RepoTx) ForgetFragmentRow(shard string, seq int64) error {
 	if _, err := rt.tx.ExecContext(context.Background(), `DELETE FROM fragment_nmu_meta WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
 		return fmt.Errorf("store: shred fragment_nmu_meta: %w", err)
 	}
+	if _, err := rt.tx.ExecContext(context.Background(), `DELETE FROM fragment_embeddings WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+		return fmt.Errorf("store: shred fragment_embeddings: %w", err)
+	}
+	if _, err := rt.tx.ExecContext(context.Background(), `DELETE FROM memory_edges WHERE shard = ? AND seq = ?`, shard, seq); err != nil {
+		return fmt.Errorf("store: shred memory_edges: %w", err)
+	}
 	return nil
 }
 

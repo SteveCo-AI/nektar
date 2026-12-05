@@ -92,6 +92,8 @@ var cliCommands = map[string]func([]string) error{
 	"buy":              cmdBuy,
 	"import":           cmdImport,
 	"want":             cmdWant,
+	"standing":         cmdStanding,
+	"pipeline":         cmdPipeline,
 	"sell":             cmdSell,
 	"ticker":           cmdTicker,
 	"distill":          cmdDistill,
@@ -198,6 +200,8 @@ Recall, Capsules & Pay-Per-Call WASM Boxes:
   nektar buy            Buy a verified .nkt Capsule from active Hubs (auto-posts bounty if none exists)
   nektar sell           Publish & sell a scrubbed .nkt Capsule (-memory, -text, -file, -price, -export)
   nektar want           Low-level market buy query (-domains, -question, -max, -zk, -zk-onchain)
+  nektar standing       Manage policy-driven autonomous Standing Orders (create | list | steer | pause | resume | cancel)
+  nektar pipeline       Run composable Memory -> WASM Box -> composite nektarr1.* Receipt pipelines (` + "`nektar pipeline run`" + `)
   nektar box            Publish, inspect & call pay-per-call WebAssembly Boxes (publish | call | pack | list | run)
   nektar ticker         Show standardized NMU-1 price ticker (sats/triple by ontology and grade)
   nektar payee          Manage paywall payee keys & batch-settle payments.jsonl
@@ -211,7 +215,7 @@ Hubs & Node Operations:
   nektar domain-docs    Print custom-domain DNS + handle resolver setup instructions
   nektar policy         Manage operator spending policies (approve --preset buyer|seller|both | list | revoke)
   nektar mcp            Stdio MCP bridge (auto-connects & auto-starts shared daemon for active network)
-  nektar hook           Native Claude Code / Codex hooks (session-start | prefetch | verify-receipt)
+  nektar hook           Native Claude Code / Cursor / Codex hooks (session-start | prefetch | verify-receipt | outcome)
   nektar doctor         Run full node health diagnosis (wallet, workflows, Hubs, peers & next steps)
   nektar check-mainnet  Verify Mainnet confirmation, dual-witness PoW headers, broadcaster & SpendGuard
   nektar status         Print node identity, wallet balance, Memories, policy hash & SpendGuard state

@@ -229,6 +229,8 @@ type Service struct {
 	vecPrivate             map[string]bool
 	vecLoaded              bool
 	vecModelID             string
+	vecHasSkippedPrivate   bool
+	vecLastPrivateRetry    time.Time
 	backfillMu             sync.Mutex
 	backfillState          EmbeddingBackfillStatus
 	backfillWake           chan struct{}

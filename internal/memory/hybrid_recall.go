@@ -13,15 +13,16 @@ import (
 )
 
 const (
-	rrfConstantK        = 60.0
-	rrfWeightLexical    = 1.0
-	rrfWeightSemantic   = 1.25
-	rrfWeightGraph      = 0.75
-	rrfSubstringBonus   = 0.004
-	minSemanticCosine   = 0.08
-	minNeuralCosine     = 0.22
-	embedWriteTimeout   = 5 * time.Second
-	embedQueryTimeout   = 3 * time.Second
+	rrfConstantK            = 60.0
+	rrfWeightLexical        = 1.0
+	rrfWeightSemantic       = 1.25
+	rrfWeightGraph          = 0.75
+	rrfSubstringBonus       = 0.004
+	minSemanticCosine       = 0.08
+	minNeuralCosine         = 0.22
+	embedWriteTimeout       = 5 * time.Second
+	embedQueryTimeout       = 3 * time.Second
+	privateVecRetryInterval = 5 * time.Second
 )
 
 // sealedVecMagic prefixes AES-256-GCM encrypted int8 vectors stored in fragment_embeddings
@@ -105,18 +106,22 @@ func (s *Service) SetHybridEmbedder(emb vector.Embedder) {
 	s.vecPrivate = nil
 	s.vecLoaded = false
 	s.vecModelID = ""
+	s.vecHasSkippedPrivate = false
+	s.vecLastPrivateRetry = time.Time{}
 	s.vecMu.Unlock()
 	s.wakeEmbeddingBackfill()
 }
 
 // ResetVectorIndexCache forces the RAM HNSW index to reload from SQLite on the next query/write
-// (e.g. after AdaptiveEmbedder hot-swaps models).
+// (e.g. after AdaptiveEmbedder hot-swaps models or after wallet unlock).
 func (s *Service) ResetVectorIndexCache() {
 	s.vecMu.Lock()
 	s.vecIndex = nil
 	s.vecPrivate = nil
 	s.vecLoaded = false
 	s.vecModelID = ""
+	s.vecHasSkippedPrivate = false
+	s.vecLastPrivateRetry = time.Time{}
 	s.vecMu.Unlock()
 }
 
@@ -139,7 +144,8 @@ func (s *Service) ensureVectorIndex() (*vector.HNSW, map[string]bool, vector.Emb
 		s.vecMu.RUnlock()
 		return nil, nil, nil
 	}
-	if s.vecLoaded && s.vecIndex != nil && s.vecModelID == modelID {
+	if s.vecLoaded && s.vecIndex != nil && s.vecModelID == modelID &&
+		(!s.vecHasSkippedPrivate || time.Since(s.vecLastPrivateRetry) < privateVecRetryInterval) {
 		idx := s.vecIndex
 		priv := s.vecPrivate
 		s.vecMu.RUnlock()
@@ -157,20 +163,34 @@ func (s *Service) ensureVectorIndex() (*vector.HNSW, map[string]bool, vector.Emb
 	if modelID == "" {
 		return nil, nil, nil
 	}
-	if s.vecLoaded && s.vecIndex != nil && s.vecModelID == modelID {
+	retryPrivateOnly := s.vecLoaded && s.vecIndex != nil && s.vecModelID == modelID
+	if retryPrivateOnly && (!s.vecHasSkippedPrivate || time.Since(s.vecLastPrivateRetry) < privateVecRetryInterval) {
 		return s.vecIndex, s.vecPrivate, emb
 	}
-	idx := vector.NewHNSW()
-	privMap := make(map[string]bool)
+	idx := s.vecIndex
+	privMap := s.vecPrivate
+	if !retryPrivateOnly || idx == nil {
+		idx = vector.NewHNSW()
+		privMap = make(map[string]bool)
+	}
+	skippedPrivate := 0
 	if s.db != nil {
 		bgCtx := context.Background()
 		if rows, err := s.db.ListFragmentEmbeddings(modelID, ""); err == nil {
 			for _, row := range rows {
+				k := fragVectorKey(row.Shard, row.Seq)
+				if retryPrivateOnly {
+					if !isSealedVecBlob(row.VecBlob) || privMap[k] {
+						continue
+					}
+				}
 				plainBlob, isPriv, ok := s.openStoredVectorBlob(bgCtx, row.Shard, row.VecBlob)
 				if !ok {
+					if isPriv {
+						skippedPrivate++
+					}
 					continue
 				}
-				k := fragVectorKey(row.Shard, row.Seq)
 				if err := idx.UpsertBlob(k, plainBlob); err == nil && isPriv {
 					privMap[k] = true
 				}
@@ -181,6 +201,12 @@ func (s *Service) ensureVectorIndex() (*vector.HNSW, map[string]bool, vector.Emb
 	s.vecPrivate = privMap
 	s.vecModelID = modelID
 	s.vecLoaded = true
+	s.vecHasSkippedPrivate = skippedPrivate > 0
+	if skippedPrivate > 0 {
+		s.vecLastPrivateRetry = time.Now()
+	} else {
+		s.vecLastPrivateRetry = time.Time{}
+	}
 	return idx, privMap, emb
 }
 

@@ -190,3 +190,56 @@ func TestBackgroundBackfillIndexesPreExistingMemoriesAfterModelUpgrade(t *testin
 		t.Fatalf("unexpected EmbeddingStatus after backfill: %+v", st)
 	}
 }
+
+func TestEnsureVectorIndexReloadsPrivateVectorsAfterWalletUnlock(t *testing.T) {
+	ctx := context.Background()
+	localEmb := &spyLocalityEmbedder{local: true, model: "bge-m3"}
+	svc := newHybridTestService(t, localEmb)
+
+	res, err := svc.Remember(ctx, RememberInput{
+		Shard:      "personal",
+		Text:       "Meine Kfz-Police läuft bis 31. Dezember.",
+		Public:     false,
+		AutoAnchor: true,
+	})
+	if err != nil {
+		t.Fatalf("Remember private: %v", err)
+	}
+
+	// Simulate daemon restart while wallet is initially locked (chain port unavailable for DecryptAtRest).
+	svc.ResetVectorIndexCache()
+	savedChain := svc.ch
+	svc.ch = nil
+
+	idx, privMap, _ := svc.ensureVectorIndex()
+	if idx == nil || len(privMap) != 0 {
+		t.Fatalf("expected 0 decrypted private vectors while wallet locked, got %d", len(privMap))
+	}
+	svc.vecMu.RLock()
+	skippedFlag := svc.vecHasSkippedPrivate
+	svc.vecMu.RUnlock()
+	if !skippedFlag {
+		t.Fatal("expected vecHasSkippedPrivate=true after skipping sealed VE\\x01\\x00 rows while locked")
+	}
+
+	// Wallet unlocks later and retry window elapses -> ensureVectorIndex automatically reloads sealed VE\x01\x00 vectors!
+	svc.ch = savedChain
+	svc.vecMu.Lock()
+	svc.vecLastPrivateRetry = svc.vecLastPrivateRetry.Add(-privateVecRetryInterval - 1)
+	svc.vecMu.Unlock()
+
+	hits, err := svc.Recall(ctx, RecallInput{
+		Shard: "personal",
+		Query: "Autoversicherung",
+		Limit: 4,
+	})
+	if err != nil || len(hits) != 1 || hits[0].Seq != res.Seq {
+		t.Fatalf("expected automatic reload of sealed private vectors after wallet unlock, got hits=%+v err=%v", hits, err)
+	}
+	svc.vecMu.RLock()
+	stillSkipped := svc.vecHasSkippedPrivate
+	svc.vecMu.RUnlock()
+	if stillSkipped {
+		t.Fatal("expected vecHasSkippedPrivate=false once all private vectors decrypted after unlock")
+	}
+}

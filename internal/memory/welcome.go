@@ -202,7 +202,7 @@ func (s *Service) recallAllShardsRanked(ctx context.Context, shards []string, in
 			rank++
 		}
 	}
-	vecRanks, _ := s.searchVectorCandidates(ctx, "", allowedShards, in.Query, 120)
+	vecRanks, _ := s.searchVectorCandidates(ctx, "", allowedShards, in.Query, 120, !in.DisallowPrivate && !in.DisallowBorg)
 
 	seedCoords := make([]store.FragmentCoord, 0, 12)
 	for i := 0; i < len(orderedCoords) && i < 8; i++ {

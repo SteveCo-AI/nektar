@@ -697,7 +697,7 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 		}
 	}
 
-	vecRanks, _ := s.searchVectorCandidates(ctx, in.Shard, nil, in.Query, 100)
+	vecRanks, _ := s.searchVectorCandidates(ctx, in.Shard, nil, in.Query, 100, !qctx.openOpts.disallowPrivate && !qctx.openOpts.disallowBorg)
 	seedCoords := append([]store.FragmentCoord(nil), topLexSeeds...)
 	for c, r := range vecRanks {
 		if r < 4 {

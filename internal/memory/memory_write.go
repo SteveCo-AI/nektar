@@ -1343,9 +1343,7 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 
 	var impacted []string
 	if !out.dedup {
-		if !txParams.isEncrypted {
-			s.indexFragmentEmbeddingBestEffort(ctx, out.stored, string(txParams.data))
-		}
+		s.indexFragmentEmbeddingBestEffort(ctx, out.stored, string(txParams.data))
 		impacted = s.notifyRememberCommitAndSupersessions(ctx, in, out.stored, resolvedRefines, txParams.graph.edgesRoot, txParams.now)
 	}
 

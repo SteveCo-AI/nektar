@@ -226,8 +226,12 @@ type Service struct {
 	vecMu                  sync.RWMutex
 	hybridEmbedder         vector.Embedder
 	vecIndex               *vector.HNSW
+	vecPrivate             map[string]bool
 	vecLoaded              bool
 	vecModelID             string
+	backfillMu             sync.Mutex
+	backfillState          EmbeddingBackfillStatus
+	backfillWake           chan struct{}
 }
 
 func resolveInitialPolicy(db *store.DB, cfgPolicy string) (string, string) {

@@ -330,6 +330,120 @@ func (d *DB) DeleteFragmentEmbeddings(shard string, seq int64) error {
 	return err
 }
 
+// ListUnembeddedFragments returns active non-forgotten, non-system fragments that do not yet have
+// an embedding row for modelID (excluding private fragments unless includePrivate is true).
+func (d *DB) ListUnembeddedFragments(modelID string, includePrivate bool, limit int) ([]FragmentRecord, error) {
+	if strings.TrimSpace(modelID) == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 64
+	}
+	rdb, release := d.rdb()
+	defer release()
+
+	privFilter := ""
+	if !includePrivate {
+		privFilter = " AND borg_group = '' AND COALESCE(lattice_epoch, 0) = 0"
+	}
+	q := `SELECT ` + fragmentSelectCols + `
+		FROM fragments
+		WHERE forgotten = 0
+		  AND substr(shard, 1, 2) != '__'
+		  AND substr(shard, 1, 4) != 'sys/'` + privFilter + `
+		  AND NOT EXISTS (
+		      SELECT 1 FROM fragment_embeddings e
+		      WHERE e.shard = fragments.shard AND e.seq = fragments.seq AND e.model_id = ?
+		  )
+		ORDER BY created_at DESC, seq DESC
+		LIMIT ?`
+	rows, err := rdb.QueryContext(context.Background(), q, modelID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []FragmentRecord
+	for rows.Next() {
+		r, err := scanFragment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		hydrateFragment(rdb, &out[i])
+	}
+	return out, nil
+}
+
+// EmbeddingCoverageStats reports how many eligible fragments have persisted embeddings for modelID.
+func (d *DB) EmbeddingCoverageStats(modelID string, includePrivate bool) (embedded, totalEligible, totalPrivate int, err error) {
+	rdb, release := d.rdb()
+	defer release()
+
+	ctx := context.Background()
+	if err = rdb.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN (borg_group = '' AND COALESCE(lattice_epoch, 0) = 0) OR ? = 1 THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN borg_group != '' OR COALESCE(lattice_epoch, 0) > 0 THEN 1 ELSE 0 END), 0)
+		FROM fragments
+		WHERE forgotten = 0 AND substr(shard, 1, 2) != '__' AND substr(shard, 1, 4) != 'sys/'`,
+		boolToInt(includePrivate),
+	).Scan(&totalEligible, &totalPrivate); err != nil {
+		return 0, 0, 0, err
+	}
+	if strings.TrimSpace(modelID) == "" {
+		return 0, totalEligible, totalPrivate, nil
+	}
+	if err = rdb.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM fragment_embeddings e
+		JOIN fragments f ON f.shard = e.shard AND f.seq = e.seq
+		WHERE e.model_id = ?
+		  AND f.forgotten = 0
+		  AND substr(f.shard, 1, 2) != '__' AND substr(f.shard, 1, 4) != 'sys/'
+		  AND ((f.borg_group = '' AND COALESCE(f.lattice_epoch, 0) = 0) OR ? = 1)`,
+		modelID, boolToInt(includePrivate),
+	).Scan(&embedded); err != nil {
+		return 0, totalEligible, totalPrivate, err
+	}
+	return embedded, totalEligible, totalPrivate, nil
+}
+
+// PruneOtherModelEmbeddings deletes stored embeddings belonging to models other than keepModelID.
+func (d *DB) PruneOtherModelEmbeddings(keepModelID string) (int64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	res, err := d.sql.ExecContext(context.Background(), `DELETE FROM fragment_embeddings WHERE model_id != ?`, strings.TrimSpace(keepModelID))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ListEmbeddingModels returns the distinct model IDs currently stored in fragment_embeddings.
+func (d *DB) ListEmbeddingModels() ([]string, error) {
+	rdb, release := d.rdb()
+	defer release()
+	rows, err := rdb.QueryContext(context.Background(), `SELECT DISTINCT model_id FROM fragment_embeddings ORDER BY model_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var m string
+		if err := rows.Scan(&m); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 func saveMemoryEdgesTx(tx *sql.Tx, edges []MemoryEdgeRow) error {
 	now := time.Now().Unix()
 	for _, e := range edges {

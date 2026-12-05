@@ -438,6 +438,12 @@ func (e *Engine) promoteTxStatusAtomic(ctx context.Context, req promoteTxRequest
 	if e.sqlDB == nil || req.txid == "" {
 		return errors.New("wallet: sqlDB unavailable")
 	}
+	// Detach caller cancellation so a post-broadcast promotion NEVER fails with context.Canceled
+	// and leaves outputs unspendable in wallet.sqlite.
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	ctx = dbCtx
+
 	e.utxoMu.Lock()
 	defer e.utxoMu.Unlock()
 
@@ -532,6 +538,10 @@ func (e *Engine) MarkSubmissionUnknown(ctx context.Context, txid string) error {
 	if e.sqlDB == nil || txid == "" {
 		return nil
 	}
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	ctx = dbCtx
+
 	e.utxoMu.Lock()
 	defer e.utxoMu.Unlock()
 
@@ -562,6 +572,10 @@ func (e *Engine) AbortNoSendByTxID(ctx context.Context, txid string) error {
 	if e.sqlDB == nil || txid == "" {
 		return nil
 	}
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	ctx = dbCtx
+
 	e.utxoMu.Lock()
 	defer e.utxoMu.Unlock()
 

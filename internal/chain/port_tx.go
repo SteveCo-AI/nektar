@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -253,11 +254,24 @@ func (p *Port) Broadcast(ctx context.Context, tx *transaction.Transaction, feeSa
 	}
 
 	// Consult durable wallet.sqlite status (sole source of truth; no RAM shadow) so restarts/retries
-	// between BuildFundedTx and Broadcast NEVER bypass SendNoSendTx into raw settler.Submit (RCA-8).
+	// or mid-flight context cancellation between BuildFundedTx and Broadcast NEVER bypass SendNoSendTx
+	// into raw settler.Submit (RCA-8).
 	if p.engine != nil {
-		if st, ok := p.engine.TxStatus(ctx, txid); ok && st == "nosend" {
+		statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		st, ok := p.engine.TxStatus(statusCtx, txid)
+		cancel()
+		if ok && st == "nosend" {
+			if ctx.Err() != nil {
+				if aErr := p.engine.AbortNoSendByTxID(ctx, txid); aErr != nil {
+					return "", errors.Join(ctx.Err(), aErr)
+				}
+				return "", ctx.Err()
+			}
 			return p.broadcastNoSendTx(ctx, tx, txid)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	if !nwallet.IsOverrideGuard(ctx) {

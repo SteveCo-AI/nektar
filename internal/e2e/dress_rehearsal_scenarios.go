@@ -288,15 +288,26 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 	}
 	_ = pubSplit
 
-	// Snapshot exact starting balances & chain txids across ALL 4 participants for 0-satoshi conservation proof!
-	seenBefore := make(map[string]bool)
-	for _, txid := range buyer.port.TestChain().Txids() {
-		seenBefore[txid] = true
+	// Snapshot exact starting balances & chain txids across ALL 4 participants at a quiescent chain point
+	// so background FuelKeeper fan-outs from setup cannot tear seenBefore vs startTotal.
+	var seenBefore map[string]bool
+	var sellerStart, authorStart, curatorStart, startTotal uint64
+	for range 20 {
+		txsBefore := buyer.port.TestChain().Txids()
+		sellerStart = seller.port.BalanceSats()
+		authorStart = author.port.BalanceSats()
+		curatorStart = curator.port.BalanceSats()
+		startTotal = buyer.port.BalanceSats() + sellerStart + authorStart + curatorStart
+		txsAfter := buyer.port.TestChain().Txids()
+		seenBefore = make(map[string]bool, len(txsAfter))
+		for _, txid := range txsAfter {
+			seenBefore[txid] = true
+		}
+		if len(txsBefore) == len(txsAfter) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	sellerStart := seller.port.BalanceSats()
-	authorStart := author.port.BalanceSats()
-	curatorStart := curator.port.BalanceSats()
-	startTotal := buyer.port.BalanceSats() + sellerStart + authorStart + curatorStart
 
 	// Execute 1 explicit 3-way atomic BRC-29 RoyaltySplits SendMany (100 sats -> 60 / 25 / 15) and internalize on all 3 payees!
 	shares, err := core.ComputePayeeOutputs(100, seller.port.IdentityPubHex(), splits)
@@ -389,9 +400,22 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 		return 4, "", fmt.Errorf("curator balance delta mismatch: got %d want 15", got)
 	}
 
-	totalFees, postageLocked := computeMemoryChainFeesAndPostage(buyer.port, seenBefore)
-	endTotal := buyer.port.BalanceSats() + seller.port.BalanceSats() + author.port.BalanceSats() + curator.port.BalanceSats() + postageLocked
-	disc := int64(startTotal) - int64(endTotal) - int64(totalFees)
+	// Snapshot balances and chain fees at a quiescent chain point so an async FuelKeeper fan-out
+	// cannot broadcast between computeMemoryChainFeesAndPostage and BalanceSats.
+	var totalFees, postageLocked, endTotal uint64
+	var disc int64
+	for range 25 {
+		txBefore := len(buyer.port.TestChain().Txids())
+		endTotal = buyer.port.BalanceSats() + seller.port.BalanceSats() + author.port.BalanceSats() + curator.port.BalanceSats()
+		totalFees, postageLocked = computeMemoryChainFeesAndPostage(buyer.port, seenBefore)
+		endTotal += postageLocked
+		disc = int64(startTotal) - int64(endTotal) - int64(totalFees)
+		txAfter := len(buyer.port.TestChain().Txids())
+		if txBefore == txAfter && disc == 0 {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
 	*cons = SatoshiConservation{
 		StartSats:       startTotal,
 		FaucetInSats:    0,

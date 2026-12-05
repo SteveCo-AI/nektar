@@ -68,6 +68,15 @@ func TestWitnessedTrackerParallelWindowAndPoWDiskCache(t *testing.T) {
 
 	cachePath := filepath.Join(t.TempDir(), "headers-pow-cache.bin")
 	wt.AttachDiskCache(cachePath)
+	waitDiskFlush := func(tr *WitnessedTracker) {
+		for range 200 {
+			if !tr.diskFlushing.Load() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	t.Cleanup(func() { waitDiskFlush(wt) })
 
 	// Cold fetch of height 10 with linkWindow=6 should complete in ~1x delay (<< 6*40ms=240ms).
 	t0 := time.Now()
@@ -84,9 +93,11 @@ func TestWitnessedTrackerParallelWindowAndPoWDiskCache(t *testing.T) {
 	}
 
 	// Flush deep headers (< tip-100 = 15) to disk and verify reload with offline witnesses.
+	waitDiskFlush(wt)
 	if err := wt.PersistDeepHeaders(); err != nil {
 		t.Fatalf("PersistDeepHeaders: %v", err)
 	}
+	waitDiskFlush(wt)
 
 	// Corrupt one byte of header 5 on disk; AttachDiskCache MUST reject the corrupted entry via PoW check!
 	raw, err := os.ReadFile(cachePath)
@@ -114,6 +125,7 @@ func TestWitnessedTrackerParallelWindowAndPoWDiskCache(t *testing.T) {
 	wt2.cachedTip = 115
 	wt2.cachedTipAt = time.Now()
 	loaded := wt2.AttachDiskCache(cachePath)
+	t.Cleanup(func() { waitDiskFlush(wt2) })
 	if loaded < 4 {
 		t.Fatalf("expected >=4 valid PoW headers loaded from disk cache, got %d", loaded)
 	}

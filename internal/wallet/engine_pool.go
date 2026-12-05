@@ -366,6 +366,12 @@ func (e *Engine) commitSinglePassActionTx(
 	e.utxoMu.Lock()
 	defer e.utxoMu.Unlock()
 
+	// Detach caller cancellation so an already-broadcast transaction NEVER fails to commit
+	// its spent inputs and change outputs into wallet.sqlite (which would strand change sats).
+	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	ctx = dbCtx
+
 	dbTx, err := e.sqlDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err

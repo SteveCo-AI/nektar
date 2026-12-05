@@ -23,6 +23,127 @@
   let showRawState = $state(false)
   let backingUp = $state(false)
 
+  interface DetectedEngine {
+    provider: string
+    baseUrl: string
+    models?: string[]
+    bestModel?: string
+  }
+  interface EmbedStatus {
+    configuredProvider?: string
+    active?: boolean
+    mode?: string
+    provider?: string
+    model?: string
+    modelId?: string
+    baseUrl?: string
+    dims?: number
+    isLocal?: boolean
+    privateSafe?: boolean
+    allowRemotePrivate?: boolean
+    circuitState?: string
+    lastError?: string
+    embeddedFragments?: number
+    eligibleFragments?: number
+    privateFragments?: number
+    coveragePct?: number
+    detectedEngines?: DetectedEngine[]
+    backfill?: { running?: boolean; indexedCount?: number }
+  }
+  let embedStatus = $state<EmbedStatus | null>(null)
+  let loadingEmbed = $state(false)
+  let savingEmbed = $state(false)
+  let pullingModel = $state('')
+  let reindexingEmbed = $state(false)
+  let showEmbedForm = $state(false)
+  let embedProvider = $state('auto')
+  let embedModel = $state('')
+  let embedBaseURL = $state('')
+  let embedAPIKey = $state('')
+  let embedAllowRemotePrivate = $state(false)
+
+  async function loadEmbedStatus(probe = false) {
+    loadingEmbed = true
+    try {
+      const r = await fetch(`/v1/embed/status${probe ? '?probe=1' : ''}`)
+      if (r.ok) {
+        const j = (await r.json()) as EmbedStatus
+        embedStatus = j
+        if (!showEmbedForm) {
+          embedProvider = j.configuredProvider || 'auto'
+          embedModel = j.model || ''
+          embedBaseURL = j.baseUrl || ''
+          embedAllowRemotePrivate = Boolean(j.allowRemotePrivate)
+        }
+      }
+    } catch {
+    } finally {
+      loadingEmbed = false
+    }
+  }
+
+  async function saveEmbedConfig() {
+    savingEmbed = true
+    try {
+      const payload: Record<string, unknown> = {
+        provider: embedProvider,
+        model: embedModel.trim(),
+        baseUrl: embedBaseURL.trim(),
+        allowRemotePrivate: embedAllowRemotePrivate,
+      }
+      if (embedAPIKey.trim()) payload.apiKey = embedAPIKey.trim()
+      const r = await operatorFetch('POST', '/v1/embed/config', payload, 'Update semantic embedding provider')
+      if (!r) return
+      if (!r.ok) {
+        const j = (await r.json().catch(() => ({}))) as { error?: string }
+        onToast(j.error ?? 'Failed to save embedding config', true)
+      } else {
+        embedStatus = (await r.json()) as EmbedStatus
+        embedAPIKey = ''
+        showEmbedForm = false
+        onToast('Semantic embedding provider updated (background backfill started)')
+      }
+    } finally {
+      savingEmbed = false
+    }
+  }
+
+  async function pullOllamaEmbed(model: string, baseUrl?: string) {
+    pullingModel = model
+    try {
+      const r = await operatorFetch('POST', '/v1/embed/pull', { model, baseUrl: baseUrl || '' }, `Pull ${model} into local Ollama`)
+      if (!r) return
+      if (!r.ok) {
+        const j = (await r.json().catch(() => ({}))) as { error?: string }
+        onToast(j.error ?? `Failed to pull ${model}`, true)
+      } else {
+        embedStatus = (await r.json()) as EmbedStatus
+        onToast(`Enabled ${model} via local Ollama (backfill started)`)
+      }
+    } finally {
+      pullingModel = ''
+    }
+  }
+
+  async function triggerEmbedReindex() {
+    reindexingEmbed = true
+    try {
+      const r = await operatorFetch('POST', '/v1/embed/reindex', { wait: false, prune: false }, 'Reindex memory embeddings')
+      if (!r) return
+      if (!r.ok) {
+        const j = (await r.json().catch(() => ({}))) as { error?: string }
+        onToast(j.error ?? 'Reindex failed', true)
+      } else {
+        onToast('Background semantic reindex started')
+        await loadEmbedStatus(false)
+      }
+    } finally {
+      reindexingEmbed = false
+    }
+  }
+
+  const ollamaEngine = $derived(embedStatus?.detectedEngines?.find((e) => e.provider === 'ollama') ?? null)
+
   async function loadHubs(force = false) {
     loadingHubs = true
     try {
@@ -39,6 +160,7 @@
 
   onMount(() => {
     void loadHubs()
+    void loadEmbedStatus(true)
   })
 
   let lastPulseSeq = 0
@@ -47,6 +169,9 @@
     lastPulseSeq = pulse.seq
     if (sub === 'hubs' && (pulse.event === 'hub_joined' || pulse.event === 'hub_left' || pulse.event === 'hosts_updated')) {
       void loadHubs()
+    }
+    if (sub === 'system' && pulse.event === 'embed_updated') {
+      void loadEmbedStatus(false)
     }
   })
 
@@ -159,6 +284,105 @@
           <dd class="mono">{s.hub.overlayOrigin}</dd>
         {/if}
       </dl>
+    </section>
+
+    <section class="card-block">
+      <div class="block-head">
+        <div>
+          <h2>Semantic Recall (Neural Embeddings)</h2>
+          <p class="mut sm-txt">
+            {#if embedStatus?.active}
+              <span class:ok={embedStatus.privateSafe} class:amber={!embedStatus.privateSafe}>
+                {embedStatus.model} ({embedStatus.provider}) · {embedStatus.privateSafe ? 'Local Private-Safe (AES-GCM)' : embedStatus.allowRemotePrivate ? 'Remote + Private Opt-In' : 'Remote Public-Only'}
+              </span>
+              {#if embedStatus.dims} · {embedStatus.dims}d{/if}
+            {:else}
+              BM25 + Knowledge Graph active. Connect local Ollama (<code class="mono">bge-m3</code> / <code class="mono">nomic-embed-text</code>) or a cloud provider for multilingual semantic recall.
+            {/if}
+          </p>
+        </div>
+        <div class="btn-row">
+          {#if embedStatus?.active}
+            <button type="button" class="btn-sec sm" disabled={reindexingEmbed} onclick={() => void triggerEmbedReindex()}>
+              {reindexingEmbed ? 'Reindexing…' : 'Reindex'}
+            </button>
+          {/if}
+          <button type="button" class="btn-sec sm" onclick={() => (showEmbedForm = !showEmbedForm)}>
+            {showEmbedForm ? 'Close' : 'Configure'}
+          </button>
+        </div>
+      </div>
+
+      {#if embedStatus}
+        <div class="embed-cov">
+          <div class="cov-meta sm-txt">
+            <span>
+              Coverage: <strong>{embedStatus.embeddedFragments ?? 0} / {embedStatus.eligibleFragments ?? 0}</strong> ({embedStatus.coveragePct ?? 0}%)
+              {#if embedStatus.backfill?.running} · backfilling…{/if}
+            </span>
+            {#if embedStatus.circuitState === 'open'}
+              <span class="bad">Circuit open (degraded to BM25)</span>
+            {/if}
+          </div>
+          <div class="cov-bar"><div class="cov-fill" style:width="{Math.min(100, embedStatus.coveragePct ?? 0)}%"></div></div>
+        </div>
+
+        {#if ollamaEngine && (!embedStatus.active || embedStatus.provider !== 'ollama')}
+          <div class="btn-row">
+            <button type="button" class="btn-pri sm" disabled={Boolean(pullingModel)} onclick={() => void pullOllamaEmbed('bge-m3', ollamaEngine.baseUrl)}>
+              {pullingModel === 'bge-m3' ? 'Pulling bge-m3…' : 'Enable bge-m3 (DE+EN+Code · Ollama)'}
+            </button>
+            <button type="button" class="btn-sec sm" disabled={Boolean(pullingModel)} onclick={() => void pullOllamaEmbed('nomic-embed-text', ollamaEngine.baseUrl)}>
+              {pullingModel === 'nomic-embed-text' ? 'Pulling nomic…' : 'Enable nomic-embed-text (Fast)'}
+            </button>
+          </div>
+        {/if}
+      {/if}
+
+      {#if showEmbedForm}
+        <form class="embed-form" onsubmit={(e) => { e.preventDefault(); void saveEmbedConfig() }}>
+          <div class="embed-grid">
+            <label class="field">
+              <span>Provider</span>
+              <select class="in" bind:value={embedProvider}>
+                <option value="auto">Auto-detect local (Ollama / LM Studio / llama.cpp)</option>
+                <option value="ollama">Ollama (local)</option>
+                <option value="lmstudio">LM Studio (local)</option>
+                <option value="llamacpp">llama.cpp server (local)</option>
+                <option value="openai">OpenAI (text-embedding-3-small)</option>
+                <option value="gemini">Google Gemini (text-embedding-004)</option>
+                <option value="voyage">Voyage AI</option>
+                <option value="jina">Jina Embeddings v3</option>
+                <option value="custom">Custom OpenAI-compatible URL</option>
+                <option value="hash">HashEmbedder (pure-Go fallback)</option>
+                <option value="disabled">Disabled (BM25 + Graph only)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Model (optional)</span>
+              <input type="text" class="in" bind:value={embedModel} placeholder="bge-m3" />
+            </label>
+            <label class="field">
+              <span>Base URL (optional)</span>
+              <input type="text" class="in" bind:value={embedBaseURL} placeholder="http://127.0.0.1:11434" />
+            </label>
+            <label class="field">
+              <span>API Key (remote only)</span>
+              <input type="password" class="in" bind:value={embedAPIKey} placeholder="Leave blank for local or env key" />
+            </label>
+          </div>
+          {#if !['auto', 'ollama', 'lmstudio', 'llamacpp', 'hash', 'disabled'].includes(embedProvider)}
+            <label class="chk-row sm-txt mut">
+              <input type="checkbox" bind:checked={embedAllowRemotePrivate} />
+              Allow sending private memories to this remote cloud API (off by default for privacy)
+            </label>
+          {/if}
+          <div class="btn-row">
+            <button type="submit" class="btn-pri sm" disabled={savingEmbed}>{savingEmbed ? 'Saving…' : 'Save & Activate'}</button>
+            <button type="button" class="btn-sec sm" disabled={loadingEmbed} onclick={() => void loadEmbedStatus(true)}>Re-probe Local Engines</button>
+          </div>
+        </form>
+      {/if}
     </section>
 
     <section class="card-block">
@@ -326,6 +550,15 @@
   .ok { color: var(--ok); }
   .amber { color: var(--amber); }
   .bad { color: var(--bad); }
+  .btn-row { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+  .embed-cov { display: flex; flex-direction: column; gap: 0.35rem; }
+  .cov-meta { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; color: var(--mut); }
+  .cov-bar { height: 6px; background: var(--bg); border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+  .cov-fill { height: 100%; background: var(--ok); border-radius: 999px; transition: width 0.25s ease; }
+  .embed-form { display: flex; flex-direction: column; gap: 0.75rem; padding-top: 0.65rem; border-top: 1px solid var(--line); }
+  .embed-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0.65rem; }
+  .field { display: flex; flex-direction: column; gap: 0.3rem; font-size: 12px; color: var(--mut); }
+  .chk-row { display: flex; align-items: center; gap: 0.45rem; }
 
   @media (max-width: 720px) {
     .page { padding: 1.1rem 1rem 2rem; }

@@ -423,7 +423,8 @@ func buildDaemonSecretResolver(rt *runtimeBundle) vector.SecretResolver {
 		if rt == nil || rt.mem == nil || rt.mem.DB() == nil || rt.mem.Chain() == nil || rt.mem.Chain().BRC100Wallet() == nil {
 			return "", errors.New("bsecret vault unavailable")
 		}
-		return bstack.ResolveBsecretURI(ctx, rt.mem.DB(), rt.mem.Chain().BRC100Wallet(), core.SafeHTTPClient(core.SafeHTTPOpts{Timeout: 5 * time.Second}), ref)
+		raw, err := bstack.ResolveBsecretURI(ctx, rt.mem.DB(), rt.mem.Chain().BRC100Wallet(), core.SafeHTTPClient(core.SafeHTTPOpts{Timeout: 5 * time.Second}), ref)
+		return strings.TrimSpace(string(raw)), err
 	}
 }
 

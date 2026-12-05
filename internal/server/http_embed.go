@@ -26,7 +26,8 @@ func (a *App) embedSecretResolver() vector.SecretResolver {
 		if a.mem == nil || a.mem.DB() == nil || a.mem.Chain() == nil || a.mem.Chain().BRC100Wallet() == nil {
 			return "", errors.New("bsecret vault unavailable")
 		}
-		return bstack.ResolveBsecretURI(ctx, a.mem.DB(), a.mem.Chain().BRC100Wallet(), a.cfg.HTTPClient, ref)
+		raw, err := bstack.ResolveBsecretURI(ctx, a.mem.DB(), a.mem.Chain().BRC100Wallet(), a.cfg.HTTPClient, ref)
+		return strings.TrimSpace(string(raw)), err
 	}
 }
 

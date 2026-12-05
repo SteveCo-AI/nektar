@@ -73,12 +73,15 @@ func (e *Engine) runSellerDeal(
 		if ctx.Err() != nil {
 			return st, ctx.Err()
 		}
-		expNow, _ := acts.PersistDealState(ctx, store.DealRecord{
+		expNow, pErr := acts.PersistDealState(ctx, store.DealRecord{
 			DealID: dealID,
 			Role:   "seller",
 			Status: "expired",
 			Error:  "offer expired waiting for buyer payment",
 		})
+		if pErr != nil {
+			log.Printf("market: persist expired seller deal %s: %v", dealID, pErr)
+		}
 		st.UpdatedAt = expNow
 		st.Status = "expired"
 		st.Error = "offer expired waiting for buyer payment"
@@ -86,12 +89,15 @@ func (e *Engine) runSellerDeal(
 	}
 
 	if !paySig.Confirmed && (prep.ZeroConfMax == 0 || paySig.AmountSats > prep.ZeroConfMax) {
-		pendNow, _ := acts.PersistDealState(ctx, store.DealRecord{
+		pendNow, pErr := acts.PersistDealState(ctx, store.DealRecord{
 			DealID:      dealID,
 			Role:        "seller",
 			Status:      "payment_pending",
 			PaymentTxID: paySig.TxID,
 		})
+		if pErr != nil {
+			log.Printf("market: persist payment_pending seller deal %s: %v", dealID, pErr)
+		}
 		st.UpdatedAt = pendNow
 		st.Status = "payment_pending"
 		st.PaymentTxID = paySig.TxID
@@ -110,13 +116,16 @@ func (e *Engine) runSellerDeal(
 			if ctx.Err() != nil {
 				return st, ctx.Err()
 			}
-			expNow, _ := acts.PersistDealState(ctx, store.DealRecord{
+			expNow, eErr := acts.PersistDealState(ctx, store.DealRecord{
 				DealID:      dealID,
 				Role:        "seller",
 				Status:      "expired",
 				PaymentTxID: paySig.TxID,
 				Error:       "timed out waiting for payment confirmation",
 			})
+			if eErr != nil {
+				log.Printf("market: persist confirmation-timeout seller deal %s: %v", dealID, eErr)
+			}
 			st.UpdatedAt = expNow
 			st.Status = "expired"
 			st.Error = "timed out waiting for payment confirmation"

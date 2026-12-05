@@ -101,9 +101,9 @@ func (c *WorkflowClient) start(ctx context.Context) {
 		return
 	}
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = context.Background() //nolint:contextcheck // start accepts nil ctx for daemon default
 	}
-	c.runCtx, c.cancel = context.WithCancel(ctx)
+	c.runCtx, c.cancel = context.WithCancel(ctx) //nolint:contextcheck // long-lived daemon root ctx
 	c.running.Store(true)
 	c.mu.Unlock()
 }
@@ -258,7 +258,7 @@ func (c *WorkflowClient) hasActiveBuyerRun(dealID string) bool {
 }
 
 // StartBuyerDealAsync launches or attaches to an asynchronous BuyerDeal execution keyed by wantID.
-func (c *WorkflowClient) StartBuyerDealAsync(_ context.Context, wantID string, in BuyerDealInput) (string, error) {
+func (c *WorkflowClient) StartBuyerDealAsync(_ context.Context, wantID string, in BuyerDealInput) (string, error) { //nolint:contextcheck // detached async deal derives from daemon c.runCtx
 	if !c.IsRunning() {
 		return "", errors.New("workflows: runtime not running")
 	}
@@ -404,7 +404,7 @@ func sellerDealID(offerID string) string {
 }
 
 // StartSellerDealAsync prepares a seller offer in SQLite and launches its bounded payment/confirmation watcher.
-func (c *WorkflowClient) StartSellerDealAsync(ctx context.Context, offerID string, in SellerDealInput) (string, error) {
+func (c *WorkflowClient) StartSellerDealAsync(ctx context.Context, offerID string, in SellerDealInput) (string, error) { //nolint:contextcheck // detached watcher derives from daemon c.runCtx
 	if !c.IsRunning() {
 		return "", errors.New("workflows: runtime not running")
 	}
@@ -568,7 +568,7 @@ func (c *WorkflowClient) ConfirmSellerPaymentAsync(ctx context.Context, offerID 
 }
 
 // StartStandingOrderAsync launches a durable 0%-CPU StandingOrder persisted in nektar.sqlite.
-func (c *WorkflowClient) StartStandingOrderAsync(ctx context.Context, orderID string, in StandingOrderInput) (string, error) {
+func (c *WorkflowClient) StartStandingOrderAsync(ctx context.Context, orderID string, in StandingOrderInput) (string, error) { //nolint:contextcheck // detached standing order derives from daemon c.runCtx
 	if !c.IsRunning() {
 		return "", errors.New("workflows: runtime not running")
 	}
@@ -690,7 +690,7 @@ func escrowWorkflowInstanceID(escrowTxID string) string {
 }
 
 // StartEscrowGuardianAsync arms a persistent EscrowGuardian watcher in nektar.sqlite.
-func (c *WorkflowClient) StartEscrowGuardianAsync(_ context.Context, escrowTxID string, in EscrowGuardianInput) (string, error) {
+func (c *WorkflowClient) StartEscrowGuardianAsync(_ context.Context, escrowTxID string, in EscrowGuardianInput) (string, error) { //nolint:contextcheck // detached escrow guardian derives from daemon c.runCtx
 	if !c.IsRunning() {
 		return "", errors.New("workflows: runtime not running")
 	}

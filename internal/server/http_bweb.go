@@ -241,15 +241,6 @@ func (a *App) handleBwebRace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func isLoopbackRemote(remoteAddr string) bool {
-	host := strings.TrimSpace(remoteAddr)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	ip, err := netip.ParseAddr(host)
-	return err == nil && ip.IsLoopback()
-}
-
 func isLoopbackOrAuthorized(a *App, r *http.Request) bool {
 	if core.IsStrictDirectLoopback(r) {
 		return true

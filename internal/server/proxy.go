@@ -674,11 +674,6 @@ func (a *App) handleProxyGroundedSSEStream(
 	}
 }
 
-func (a *App) buildPromptMemoryContext(ctx context.Context, shard, prompt string, publicOnly bool) (string, int) {
-	ctxStr, hits, _ := a.buildPromptMemoryContextWithRefs(ctx, shard, prompt, publicOnly)
-	return ctxStr, hits
-}
-
 func (a *App) buildPromptMemoryContextWithRefs(ctx context.Context, shard, prompt string, publicOnly bool) (string, int, []reasoning.FragmentRef) {
 	rCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel()
@@ -1057,21 +1052,10 @@ func extractAssistantText(provider, raw string, isStream bool) string {
 	return ""
 }
 
-// applyProxyGroundingGate implements the Automaton Language Gate L'(A') for the L0 LLM proxy:
+// applyProxyGroundingGateWithRefs implements the Automaton Language Gate L'(A') for the L0 LLM proxy:
 // extracts claims citing [shard:seq] (or explicit JSON claims), runs GroundedAnswer with optional
 // RequireSettledSPV, strips ungrounded hallucinations (or flags them), and appends a real nektarr1.*
 // receipt footer (or honest ungrounded notice — never fabricating a receipt).
-func (a *App) applyProxyGroundingGate(
-	ctx context.Context,
-	provider string,
-	rawBody []byte,
-	groundingMode string,
-	requireSPV bool,
-	traceMode string,
-) ([]byte, string, string, bool) {
-	return a.applyProxyGroundingGateWithRefs(ctx, provider, rawBody, groundingMode, requireSPV, traceMode, nil)
-}
-
 func (a *App) applyProxyGroundingGateWithRefs(
 	ctx context.Context,
 	provider string,
@@ -1121,10 +1105,6 @@ func (a *App) applyProxyGroundingGateWithRefs(
 		reasoningTrace = ga.TraceText
 	}
 	return rewriteProxyAssistantResponse(provider, rawBody, finalText, reasoningTrace), ga.ReceiptToken, ga.VerifyURL, true
-}
-
-func extractProxyClaims(text string) []reasoning.Claim {
-	return extractProxyClaimsWithRefs(text, nil)
 }
 
 func extractProxyClaimsWithRefs(text string, refs []reasoning.FragmentRef) []reasoning.Claim {

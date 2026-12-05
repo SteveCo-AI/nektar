@@ -126,7 +126,7 @@ func (e *Engine) buyerBroadcastPayment(rctx context.Context, dealID string, chos
 			SenderKey:      res.SenderKey,
 			DeferredNoSend: res.DeferredNoSend,
 		})
-		_ = e.mem.DB().UpsertObligation(store.ObligationRecord{ //nolint:contextcheck // store.DB has no ctx
+		if upErr := e.mem.DB().UpsertObligation(store.ObligationRecord{ //nolint:contextcheck // store.DB has no ctx
 			ID:           ObligationID(dealID, ObligationDeliverPurchase),
 			DealID:       dealID,
 			Role:         "buyer",
@@ -137,7 +137,9 @@ func (e *Engine) buyerBroadcastPayment(rctx context.Context, dealID string, chos
 			DeadlineUnix: now + 7200,
 			Status:       "open",
 			PayloadJSON:  outboxBytes,
-		})
+		}); upErr != nil {
+			log.Printf("market: upsert deliver_purchase obligation %s: %v", dealID, upErr)
+		}
 		if os.Getenv("NEKTAR_CRASH_AFTER_BUYER_BROADCAST") == "1" {
 			_ = e.mem.DB().Close()
 			os.Exit(137)
@@ -170,7 +172,7 @@ func (e *Engine) reuseExistingBuyerPayment(rctx context.Context, dealID string, 
 	if gErr != nil || existing.PaymentTxID == "" ||
 		!strings.EqualFold(existing.CounterpartyPub, chosen.Pub) ||
 		!offerMatchesDealRecord(existing, chosen.OfferID) {
-		return buyerPayResult{}, false, nil
+		return buyerPayResult{}, false, nil //nolint:nilerr // no matching prior deal record means proceed to fresh payment
 	}
 	var escrowPayload *EscrowObligationPayload
 	if ob, obErr := db.GetObligation(ObligationID(dealID, ObligationRevealOwed)); obErr == nil && len(ob.PayloadJSON) > 0 { //nolint:contextcheck // external non-ctx dependency
@@ -494,7 +496,7 @@ func (e *Engine) buyerBroadcastBRC29Payment(rctx context.Context, dealID string,
 	if strings.TrimSpace(chosen.SellerURL) == "" {
 		if br := e.getBroker(); br != nil {
 			if pfErr := br.PreflightNATDelivery(nil); pfErr != nil {
-				return buyerPayResult{NowUnix: now, PreBroadcastErr: pfErr.Error()}, nil
+				return buyerPayResult{NowUnix: now, PreBroadcastErr: pfErr.Error()}, nil //nolint:nilerr // structured pre-broadcast error returned in result
 			}
 		}
 	}
@@ -633,16 +635,22 @@ func (e *Engine) buyerDeliverPurchase(rctx context.Context, dealID string, chose
 		var stErr directPurchaseStatusError
 		if payRes.DeferredNoSend && errors.As(dErr, &stErr) && stErr.statusCode >= 400 && stErr.statusCode < 500 {
 			if e.mem != nil && e.mem.DB() != nil {
-				_ = e.mem.DB().FulfillObligation(ObligationID(dealID, ObligationDeliverPurchase)) //nolint:contextcheck // store.DB has no ctx
+				if fErr := e.mem.DB().FulfillObligation(ObligationID(dealID, ObligationDeliverPurchase)); fErr != nil { //nolint:contextcheck // store.DB has no ctx
+					log.Printf("market: fulfill refused deliver_purchase %s: %v", dealID, fErr)
+				}
 			}
 		} else if e.mem != nil && e.mem.DB() != nil {
-			_ = e.mem.DB().UpdateObligationStatus(ObligationID(dealID, ObligationDeliverPurchase), "open", dErr.Error(), true) //nolint:contextcheck // store.DB has no ctx
+			if uErr := e.mem.DB().UpdateObligationStatus(ObligationID(dealID, ObligationDeliverPurchase), "open", dErr.Error(), true); uErr != nil { //nolint:contextcheck // store.DB has no ctx
+				log.Printf("market: update deliver_purchase %s: %v", dealID, uErr)
+			}
 		}
 		// Propagate error so outbox recovery retries transient HTTP/hub delivery hiccups cleanly (RT-3)!
 		return buyerDeliverResult{NowUnix: now, DeliveryErr: dErr.Error()}, dErr
 	}
 	if e.mem != nil && e.mem.DB() != nil {
-		_ = e.mem.DB().FulfillObligation(ObligationID(dealID, ObligationDeliverPurchase)) //nolint:contextcheck // store.DB has no ctx
+		if fErr := e.mem.DB().FulfillObligation(ObligationID(dealID, ObligationDeliverPurchase)); fErr != nil { //nolint:contextcheck // store.DB has no ctx
+			log.Printf("market: fulfill deliver_purchase %s: %v", dealID, fErr)
+		}
 	}
 	out := buyerDeliverResult{NowUnix: now}
 	if pResp == nil {
@@ -721,7 +729,7 @@ func mergeDealOrNew(db *store.DB, rec store.DealRecord) store.DealRecord {
 func (e *Engine) buyerBroadcastMultiPayeeBRC29(rctx context.Context, dealID string, chosen bstack.OfferAd, chosenJSON []byte, desc string, now int64) (buyerPayResult, error) {
 	resolved, err := core.ComputePayeeOutputs(chosen.PriceSats, chosen.PayIdentityKey, chosen.RoyaltySplits)
 	if err != nil {
-		return buyerPayResult{NowUnix: now, PreBroadcastErr: err.Error()}, nil
+		return buyerPayResult{NowUnix: now, PreBroadcastErr: err.Error()}, nil //nolint:nilerr // structured pre-broadcast error returned in result
 	}
 	prefixB64, suffixB64, nErr := randomBRC29PairB64()
 	if nErr != nil {

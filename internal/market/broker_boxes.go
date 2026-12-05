@@ -836,7 +836,7 @@ func (b *Broker) handleBboxBoxCallItem(ctx context.Context, hubURL, normOffice s
 	callSpec, err := bstack.ParseBboxBoxCallExtension(msg.Plain)
 	if err != nil {
 		log.Printf("market: bbox box_call parse ext tx=%s: %v", it.Txid, err)
-		return nil
+		return nil //nolint:nilerr // permanently malformed peer box_call envelope is dropped cleanly
 	}
 	resSpec := b.executeIncomingNATBoxCall(ctx, w, msg, callSpec)
 	return b.sendNATBoxResultCarrier(ctx, hubURL, normOffice, it.Envelope(), callSpec, resSpec)
@@ -1106,7 +1106,7 @@ func (b *Broker) handleBboxBoxResultItem(ctx context.Context, it *reader.Item) e
 	resSpec, err := bstack.ParseBboxBoxResultExtension(msg.Plain)
 	if err != nil {
 		log.Printf("market: bbox box_result parse ext tx=%s: %v", it.Txid, err)
-		return nil
+		return nil //nolint:nilerr // permanently malformed peer box_result envelope is dropped cleanly
 	}
 	fromHex := strings.ToLower(hex.EncodeToString(it.Envelope().From))
 	b.mu.RLock()

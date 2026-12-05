@@ -385,23 +385,6 @@ func (b *Broker) activeListingDomains() []string {
 	return out
 }
 
-func (b *Broker) activeListingOntologies() []string {
-	if b.mem == nil || b.mem.DB() == nil {
-		return nil
-	}
-	listings, err := b.mem.DB().ListSellListings()
-	if err != nil {
-		return nil
-	}
-	var out []string
-	for _, l := range listings {
-		if l.Active && strings.TrimSpace(l.OntologyID) != "" {
-			out = append(out, l.OntologyID)
-		}
-	}
-	return out
-}
-
 func (b *Broker) SetPublicURL(u string) {
 	b.mu.Lock()
 	b.cfg.PublicURL = strings.TrimRight(u, "/")

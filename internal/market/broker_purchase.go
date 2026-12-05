@@ -169,7 +169,7 @@ func parsePurchasePaymentBEEF(req PurchaseRequest) (parsedPurchaseBEEF, error) {
 func (b *Broker) checkIdempotentPurchase(ctx context.Context, sale *pendingSale, txid string) (*PurchaseResponse, bool, error) {
 	existing, gErr := b.mem.DB().GetDeal("sell-" + sale.OfferID) //nolint:contextcheck // external non-ctx dependency
 	if gErr != nil {
-		return nil, false, nil
+		return nil, false, nil //nolint:nilerr // no prior deal record means fresh purchase
 	}
 	if existing.Status == "settled" {
 		if existing.PaymentTxID != txid {

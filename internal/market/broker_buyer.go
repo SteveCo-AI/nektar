@@ -457,12 +457,14 @@ func (e *Engine) payAndDeliverBuyerDirect(ctx context.Context, a buyerDirectAtte
 	// Leave Status = "paid_awaiting_reveal" and let RetryPendingPurchaseDeliveries complete delivery.
 	a.st.Status = "paid_awaiting_reveal"
 	a.st.Error = "purchase delivery pending retry: " + errMsg
-	_, _ = a.acts.PersistDealState(ctx, store.DealRecord{
+	if _, pErr := a.acts.PersistDealState(ctx, store.DealRecord{
 		DealID: a.dealID,
 		Role:   "buyer",
 		Status: "paid_awaiting_reveal",
 		Error:  a.st.Error,
-	})
+	}); pErr != nil {
+		log.Printf("market: persist paid_awaiting_reveal %s: %v", a.dealID, pErr)
+	}
 	return nil, false, nil
 }
 

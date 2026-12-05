@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -163,27 +162,6 @@ func isValidHostHeader(hostport string) bool {
 
 func isDNSHostChar(c rune) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.'
-}
-
-func extractForwardedIP(r *http.Request) (ip string, isPublic bool) {
-	xf := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
-	if xf == "" {
-		return "", false
-	}
-	parts := strings.Split(xf, ",")
-	// Walk from right to left so spoofed leftmost client-injected headers cannot bypass rate limits.
-	for _, part := range slices.Backward(parts) {
-		addr, err := netip.ParseAddr(strings.TrimSpace(part))
-		if err != nil {
-			continue
-		}
-		addr = addr.Unmap()
-		if !addr.IsLoopback() && !addr.IsPrivate() && !addr.IsLinkLocalUnicast() {
-			return addr.String(), true
-		}
-		ip = addr.String()
-	}
-	return ip, false
 }
 
 // extractClientIP computes a GDPR-safe HMAC rate-limit bucket key (IPv4 /32, IPv6 /64) using

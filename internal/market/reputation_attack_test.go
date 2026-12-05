@@ -210,7 +210,7 @@ func TestGauntlet_HostageReceiptUnilateralSlashCountersigRollbackAndBoxReputatio
 	buyerEng := NewEngine(buyerMem, DefaultPolicy())
 	scamEng := NewEngine(scamSellerMem, DefaultPolicy())
 	honestEng := NewEngine(honestSellerMem, DefaultPolicy())
-	thirdPartyEng := NewEngine(thirdPartyMem, DefaultPolicy())
+	_ = NewEngine(thirdPartyMem, DefaultPolicy())
 
 	buyerPub := buyerEng.salePubHex()
 	scamPub := scamEng.salePubHex()

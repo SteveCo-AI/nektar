@@ -16,9 +16,7 @@ import (
 // NewMCPServerWithToolbox binds every tool in the configured profile (`agent` = focused default; `operator` = all tools),
 // plus Git-native Memory Repo MCP Resource Templates and Prompts.
 func NewMCPServerWithToolbox(tb *Toolbox) *mcp.Server {
-	caps := &mcp.ServerCapabilities{
-		Logging: &mcp.LoggingCapabilities{},
-	}
+	caps := &mcp.ServerCapabilities{}
 	caps.AddExtension("io.modelcontextprotocol/ui", map[string]any{
 		"mimeTypes": []string{MCPAppMIMEType},
 	})

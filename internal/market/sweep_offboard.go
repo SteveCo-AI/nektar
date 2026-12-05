@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -36,7 +37,7 @@ type walletRemittanceBboxPayload struct {
 func (b *Broker) handleBboxWalletRemit(ctx context.Context, plainBody []byte) error {
 	var msg walletRemittanceBboxPayload
 	if err := json.Unmarshal(plainBody, &msg); err != nil {
-		return nil
+		return nil //nolint:nilerr // ignore malformed peer remittance payloads cleanly
 	}
 	if msg.DerivationPrefix == "" || msg.DerivationSuffix == "" || msg.SenderIdentityKey == "" {
 		return nil
@@ -207,7 +208,9 @@ func ExecuteSafeWalletSweep(
 			return res, fmt.Errorf("sweep broadcast %s succeeded, but bbox remittance delivery failed (saved in pending_brc29 journal): %w", rem.TxID, sErr)
 		}
 		if port.Engine() != nil {
-			_ = port.Engine().MarkPendingBRC29DoneByTx(ctx, rem.TxID, rem.OutputIndex)
+			if mErr := port.Engine().MarkPendingBRC29DoneByTx(ctx, rem.TxID, rem.OutputIndex); mErr != nil {
+				log.Printf("market: mark pending brc29 done %s:%d: %v", rem.TxID, rem.OutputIndex, mErr)
+			}
 		}
 	}
 	return res, nil

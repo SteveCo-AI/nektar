@@ -137,12 +137,14 @@ func (e *Engine) HandleDealCountersig(ctx context.Context, msg DealCountersigMes
 		return e.signSaleDigest(ctx, d)
 	}); sErr == nil {
 		if cpTok, eErr := reputation.EncodeSellerCounterProofToken(cp); eErr == nil {
-			_ = db.SaveUnilateralCounterProof(store.UnilateralCounterProofRow{ //nolint:contextcheck // external non-ctx dependency
+			if saveErr := db.SaveUnilateralCounterProof(store.UnilateralCounterProofRow{ //nolint:contextcheck // external non-ctx dependency
 				Net:        netName,
 				DealID:     dr.DealID,
 				SellerPub:  dr.SellerPub,
 				ProofToken: cpTok,
-			})
+			}); saveErr != nil {
+				log.Printf("market: save unilateral counter-proof %s: %v", dr.DealID, saveErr)
+			}
 		}
 	}
 
@@ -170,7 +172,7 @@ func (b *Broker) handleBboxDealCountersig(ctx context.Context, fromPubHex, _ str
 	}
 	var msg DealCountersigMessage
 	if err := json.Unmarshal(plainBody, &msg); err != nil {
-		return nil
+		return nil //nolint:nilerr // ignore malformed peer countersig envelopes cleanly
 	}
 	if fromPubHex != "" && msg.BuyerPub != "" && !strings.EqualFold(fromPubHex, msg.BuyerPub) {
 		return nil

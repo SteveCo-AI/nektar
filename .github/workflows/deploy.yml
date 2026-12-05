@@ -149,22 +149,42 @@ jobs:
             cp -r "$WORK/site/." /var/www/nektar/
             echo "Synced site/ + installers -> /var/www/nektar"
 
-            # 2. Validate & atomically reload /etc/caddy/Caddyfile from IaC template
+            # 2. Validate, reload & verify Caddy TLS edge (:443) from IaC template
+            check_caddy_tls() {
+              systemctl is-active --quiet caddy && \
+              curl -sfk -m 5 --resolve overlay.nektar.run:443:127.0.0.1 https://overlay.nektar.run/readyz >/dev/null
+            }
             if command -v caddy >/dev/null 2>&1 && caddy validate --config "$WORK/Caddyfile.hetzner" --adapter caddyfile; then
               if [ ! -f /etc/caddy/Caddyfile ] || ! cmp -s "$WORK/Caddyfile.hetzner" /etc/caddy/Caddyfile; then
                 [ -f /etc/caddy/Caddyfile ] && cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak
                 install -m 644 "$WORK/Caddyfile.hetzner" /etc/caddy/Caddyfile
-                if ! (systemctl reload caddy || systemctl restart caddy); then
-                  echo "WARNING: Caddy reload failed; restoring previous /etc/caddy/Caddyfile"
-                  journalctl -u caddy -n 20 --no-pager || true
-                  if [ -f /etc/caddy/Caddyfile.bak ]; then
-                    cp -p /etc/caddy/Caddyfile.bak /etc/caddy/Caddyfile
-                    chmod 644 /etc/caddy/Caddyfile
-                    systemctl restart caddy
-                  fi
-                else
-                  echo "Updated and reloaded /etc/caddy/Caddyfile"
+                systemctl reload caddy || systemctl restart caddy || true
+                echo "Updated and reloaded /etc/caddy/Caddyfile"
+              fi
+              if ! check_caddy_tls; then
+                echo "WARNING: Caddy not serving :443 after reload — inspecting logs and attempting restart"
+                systemctl status caddy --no-pager || true
+                journalctl -u caddy -n 40 --no-pager || true
+                ss -tlnp | grep -E ':80|:443|:18430|:18432' || true
+                systemctl restart caddy || true
+                sleep 2
+              fi
+              if ! check_caddy_tls; then
+                echo "ERROR: Caddy still not serving :443; restoring /etc/caddy/Caddyfile.bak"
+                journalctl -u caddy -n 40 --no-pager || true
+                if [ -f /etc/caddy/Caddyfile.bak ]; then
+                  cp -p /etc/caddy/Caddyfile.bak /etc/caddy/Caddyfile
+                  chmod 644 /etc/caddy/Caddyfile
+                  systemctl restart caddy || true
+                  sleep 2
                 fi
+              fi
+              if check_caddy_tls; then
+                echo "Caddy TLS edge (:443 -> overlay.nektar.run/readyz) verified OK"
+              else
+                echo "ERROR: Caddy TLS edge still unhealthy after recovery attempt"
+                systemctl status caddy --no-pager || true
+                exit 1
               fi
             fi
 

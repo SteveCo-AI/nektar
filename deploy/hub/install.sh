@@ -82,7 +82,7 @@ if [ -n "$DOMAIN" ] || [ "$MODE" = "tunnel" ]; then
   TRUST_PROXY="1"
 fi
 
-SEED_HUB="$( [ "$NET" = "main" ] && echo "https://overlay.nektar.run" || echo "https://testnet-overlay.nektar.run" )"
+SEED_HUB="$( [ "$NET" = "main" ] && echo "https://overlay.nektar.run" || echo "https://testnet.nektar.run" )"
 
 cat > .env <<EOF
 NEKTAR_NETWORK=${NET}

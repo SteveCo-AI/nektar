@@ -92,7 +92,8 @@ func TestGauntlet4_MultiARCBlackoutSimulatedReorgAndLiveSQLiteUpgrade(t *testing
 		Min:    mint.Rate{Sats: 100, Bytes: 1000},
 		Max:    mint.Rate{Sats: 1000, Bytes: 1000},
 	}
-	fees := feeSrc.Current(ctx)
+	fees, err := feeSrc.Fees(ctx)
+	require.NoError(t, err)
 	require.Equal(t, uint64(350), fees.Rate.Sats*1000/fees.Rate.Bytes, "dynamic 350 sat/kB quote must be honored without 100 sat/kB clamp")
 
 	// --- Part B: Simulated Block Reorg Across Anchored Memory, Hub Overlay & `nektarr1.*` Receipt ---
@@ -151,38 +152,27 @@ func TestGauntlet4_MultiARCBlackoutSimulatedReorgAndLiveSQLiteUpgrade(t *testing
 	require.NoError(t, rawSQL.QueryRow(`PRAGMA user_version`).Scan(&baseVer))
 	require.Greater(t, baseVer, 0)
 
-	// 1. Successful migration `baseVer -> baseVer+1` MUST create automatic `.pre-v*.bak` snapshot!
-	err = core.RunVersionedMigrations(ctx, rawSQL, dbPath, baseVer, []core.SQLiteMigration{
-		{
-			Version: baseVer + 1,
-			Name:    "add_gauntlet_audit_col",
-			Up: func(tx *sql.Tx) error {
-				_, e := tx.Exec(`CREATE TABLE gauntlet_vnext (k TEXT PRIMARY KEY, v TEXT NOT NULL)`)
-				return e
-			},
-		},
-	})
+	// 1. Successful migration `baseVer -> baseVer+1` MUST create automatic `VACUUM INTO` snapshot in `pre-upgrade/`!
+	_, snapPath, err := core.GuardAndSnapshotSQLite(ctx, rawSQL, dbPath, "nektar", baseVer+1)
 	require.NoError(t, err)
-	bakGlob, _ := filepath.Glob(dbPath + ".pre-v*.bak")
-	require.NotEmpty(t, bakGlob, "automatic VACUUM INTO snapshot must exist before schema bump")
-	bakInfo, err := os.Stat(bakGlob[0])
+	require.NotEmpty(t, snapPath, "automatic VACUUM INTO snapshot must exist before schema bump")
+	bakInfo, err := os.Stat(snapPath)
 	require.NoError(t, err)
 	require.Greater(t, bakInfo.Size(), int64(4096))
 
+	err = core.RunAtomicMigrationTx(ctx, rawSQL, "nektar", baseVer+1, func(tx *sql.Tx) error {
+		_, e := tx.Exec(`CREATE TABLE gauntlet_vnext (k TEXT PRIMARY KEY, v TEXT NOT NULL)`)
+		return e
+	})
+	require.NoError(t, err)
+
 	// 2. Failing migration `baseVer+1 -> baseVer+2` MUST roll back 100% atomically!
-	failErr := core.RunVersionedMigrations(ctx, rawSQL, dbPath, baseVer, []core.SQLiteMigration{
-		{Version: baseVer + 1, Name: "noop", Up: func(*sql.Tx) error { return nil }},
-		{
-			Version: baseVer + 2,
-			Name:    "broken_migration",
-			Up: func(tx *sql.Tx) error {
-				if _, e := tx.Exec(`INSERT INTO gauntlet_vnext(k, v) VALUES ('partial', 'must_rollback')`); e != nil {
-					return e
-				}
-				_, e := tx.Exec(`THIS IS INVALID SQL SYNTAX`)
-				return e
-			},
-		},
+	failErr := core.RunAtomicMigrationTx(ctx, rawSQL, "nektar", baseVer+2, func(tx *sql.Tx) error {
+		if _, e := tx.Exec(`INSERT INTO gauntlet_vnext(k, v) VALUES ('partial', 'must_rollback')`); e != nil {
+			return e
+		}
+		_, e := tx.Exec(`THIS IS INVALID SQL SYNTAX`)
+		return e
 	})
 	require.Error(t, failErr)
 	var afterFailVer, partialRows int

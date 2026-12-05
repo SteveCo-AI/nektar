@@ -181,6 +181,8 @@ testnet.nektar.run {
 	log {
 		output discard
 	}
+	@admin path /admin/*
+	respond @admin 403
 	reverse_proxy localhost:18420 {
 		flush_interval -1
 	}

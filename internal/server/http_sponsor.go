@@ -269,12 +269,8 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 		fundLock = &ls
 		fundPubHex = hex.EncodeToString(fPub.Compressed())
 	} else {
-		ls := &script.Script{}
-		_ = ls.AppendPushData(idPub.Compressed())
-		_ = ls.AppendOpcodes(script.OpCHECKSIGVERIFY)
-		_ = ls.AppendPushData(bstack.TagFunding)
-		_ = ls.AppendOpcodes(script.OpDROP, script.Op1)
-		if _, ok := carrier.DecodeFunding(ls, bstack.TagFunding); !ok {
+		ls := carrier.Funding(idPub, bstack.TagFunding)
+		if ls == nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to construct canonical nk\\x02 funding script"})
 			return
 		}

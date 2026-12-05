@@ -10,6 +10,7 @@ services:
   hub:
     image: ghcr.io/kryptokrates/nektar:${NEKTAR_IMAGE_TAG:-v0.1.1}${NEKTAR_IMAGE_DIGEST:+@${NEKTAR_IMAGE_DIGEST}}
     restart: unless-stopped
+    stop_grace_period: 25s
     command: ['hub', 'run', '-listen', ':18421']
     healthcheck:
       test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:18421/healthz || exit 1']
@@ -79,6 +80,8 @@ configs:
   caddyfile:
     content: |
       {$NEKTAR_DOMAIN::80} {
+        @admin path /admin /admin/*
+        respond @admin 403
         reverse_proxy hub:18421
       }
 

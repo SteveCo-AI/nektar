@@ -80,6 +80,9 @@ func (e *Engine) AbsorbFundingBasket(ctx context.Context) (int, error) {
 
 // Consolidate merges fragmented small UTXOs (below args.BelowSats) into one clean output in targetBasket.
 func (e *Engine) Consolidate(ctx context.Context, args ConsolidateArgs) (*ConsolidateResult, error) {
+	if args.OverrideGuard {
+		ctx = WithOverrideGuard(ctx)
+	}
 	_, _ = e.AbsorbFundingBasket(ctx)
 
 	below := args.BelowSats

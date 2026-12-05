@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/lightwebinc/bcommon/guard"
 	"github.com/stretchr/testify/require"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -18,6 +19,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/spendpolicy"
 )
 
 // TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection executes Scenario 5 of the Mainnet Chaos Gauntlet:
@@ -66,13 +68,16 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 
 	goodBlob := []byte("clean verifiable European energy grid research capsule")
 	badBlob := []byte("compromised abusive payload subject to EU DSA takedown notice #2026-99")
-	goodRoot, _, err := bstack.StoreChirpWithHashes(ctx, chirpTS.URL, bstack.NewMemoryObjectStore(), [][]byte{goodBlob})
+	goodStore := bstack.NewMemoryObjectStore()
+	badStore := bstack.NewMemoryObjectStore()
+	_, goodRoot, goodHashes, err := bstack.StoreChirpWithHashes(goodStore, goodBlob)
 	require.NoError(t, err)
-	badRoot, _, err := bstack.StoreChirpWithHashes(ctx, chirpTS.URL, bstack.NewMemoryObjectStore(), [][]byte{badBlob})
+	_, badRoot, badHashes, err := bstack.StoreChirpWithHashes(badStore, badBlob)
 	require.NoError(t, err)
+	require.NoError(t, bstack.UploadChirpClosure(ctx, nil, chirpTS.Client(), chirpTS.URL, goodRoot, goodStore, goodHashes, 3600))
+	require.NoError(t, bstack.UploadChirpClosure(ctx, nil, chirpTS.Client(), chirpTS.URL, badRoot, badStore, badHashes, 3600))
 	goodSum := sha256.Sum256(goodBlob)
 	badSum := sha256.Sum256(badBlob)
-	goodSHA := hex.EncodeToString(goodSum[:])
 	badSHA := hex.EncodeToString(badSum[:])
 
 	// Two independent Sellers publish OfferAds onto Hub 1 (`domains: ["science"]` and `["contraband"]`).
@@ -89,6 +94,11 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 		withHTTP: true,
 	})
 
+	_, err = spendpolicy.ApprovePolicyPreset(sellerGood.mem.DB(), sellerGood.eng.Policy(), "seller", nil, "gauntlet")
+	require.NoError(t, err)
+	_, err = spendpolicy.ApprovePolicyPreset(sellerBad.mem.DB(), sellerBad.eng.Policy(), "seller", nil, "gauntlet")
+	require.NoError(t, err)
+
 	_, err = sellerGood.mem.Remember(ctx, memory.RememberInput{
 		Shard:      "good/capsule",
 		Text:       "Clean European energy research.",
@@ -96,14 +106,15 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 		AutoAnchor: true,
 	})
 	require.NoError(t, err)
-	goodArm, err := sellerGood.broker.ArmSell(ctx, market.SellInput{
+	_, err = sellerGood.broker.ArmSell(ctx, market.SellInput{
 		Shard:     "good/capsule",
 		Domains:   []string{"science"},
 		PriceSats: 120,
 		AllowRaw:  true,
 	})
 	require.NoError(t, err)
-	require.NotEmpty(t, goodArm.OfferTxID)
+	goodTxID := firstHubOfferTxID(t, ctx, hub1, "science")
+	require.NotEmpty(t, goodTxID)
 
 	_, err = sellerBad.mem.Remember(ctx, memory.RememberInput{
 		Shard:      "bad/capsule",
@@ -112,14 +123,15 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 		AutoAnchor: true,
 	})
 	require.NoError(t, err)
-	badArm, err := sellerBad.broker.ArmSell(ctx, market.SellInput{
+	_, err = sellerBad.broker.ArmSell(ctx, market.SellInput{
 		Shard:     "bad/capsule",
 		Domains:   []string{"contraband"},
 		PriceSats: 120,
 		AllowRaw:  true,
 	})
 	require.NoError(t, err)
-	require.NotEmpty(t, badArm.OfferTxID)
+	badTxID := firstHubOfferTxID(t, ctx, hub1, "contraband")
+	require.NotEmpty(t, badTxID)
 
 	// 1. Sync Hub 2 from Hub 1 via BRC-88 GASP -> both ads replicate cleanly to Hub 2!
 	syncRes1, err := hub2.hubNode.SyncFromPeer(ctx, hub1.hubTS.URL)
@@ -128,14 +140,14 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 	require.Equal(t, 1, countHubOffersForDomain(t, ctx, hub2, "science"))
 	require.Equal(t, 1, countHubOffersForDomain(t, ctx, hub2, "contraband"))
 
-	// 2. Execute EU Takedown on Hub 1 (`Tombstone("txid:<badOfferTxID>")` + `sha256:<badSHA>`) BEFORE Hub 2 tombstones!
-	_, err = hub1.hubNode.Tombstone(ctx, "txid:"+badArm.OfferTxID, "DSA Takedown #2026-99", false)
+	// 2. Execute EU Takedown on Hub 1 (`Tombstone("txid:<badTxID>")` + `sha256:<badSHA>`) BEFORE Hub 2 tombstones!
+	_, err = hub1.hubNode.Tombstone(ctx, "txid:"+badTxID, "DSA Takedown #2026-99", false)
 	require.NoError(t, err)
 	_, err = dl1.AddRule("sha256:"+badSHA, "DSA Takedown #2026-99", false)
 	require.NoError(t, err)
 
 	// Verify `.beef` file on Hub 1 disk was physically removed!
-	badBeefGlob, _ := filepath.Glob(filepath.Join(hub1.hubNode.DataDir(), "overlay", "blobs", "*", badArm.OfferTxID+".beef"))
+	badBeefGlob, _ := filepath.Glob(filepath.Join(hub1.hubNode.DataDir(), "overlay", "blobs", "*", badTxID+".beef"))
 	require.Empty(t, badBeefGlob, "tombstoned .beef file must be deleted from Hub 1 disk")
 
 	// Verify Hub 1 immediately hides `contraband` while preserving `science`!
@@ -143,14 +155,14 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 	require.Equal(t, 1, countHubOffersForDomain(t, ctx, hub1, "science"))
 
 	// Verify ChirpHost returns HTTP 451 + RFC 7725 Link header on blocked blob while serving good blob 200 OK!
-	badObjURL := chirpTS.URL + "/chirp/v1/" + hex.EncodeToString(badRoot[:]) + "/objects/" + badSHA
+	badObjURL := bstack.ChirpObjectURL(chirpTS.URL, badRoot, badSum)
 	badResp, err := http.Get(badObjURL)
 	require.NoError(t, err)
 	_ = badResp.Body.Close()
 	require.Equal(t, http.StatusUnavailableForLegalReasons, badResp.StatusCode)
 	require.Contains(t, badResp.Header.Get("Link"), `rel="blocked-by"`)
 
-	goodObjURL := chirpTS.URL + "/chirp/v1/" + hex.EncodeToString(goodRoot[:]) + "/objects/" + goodSHA
+	goodObjURL := bstack.ChirpObjectURL(chirpTS.URL, goodRoot, goodSum)
 	goodResp, err := http.Get(goodObjURL)
 	require.NoError(t, err)
 	_ = goodResp.Body.Close()
@@ -167,10 +179,25 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 	}
 
 	// 4. Tombstone on Hub 2 as well -> both replicas return 0 for `contraband` and 1 for `science`!
-	_, err = hub2.hubNode.Tombstone(ctx, "txid:"+badArm.OfferTxID, "DSA Takedown #2026-99", false)
+	_, err = hub2.hubNode.Tombstone(ctx, "txid:"+badTxID, "DSA Takedown #2026-99", false)
 	require.NoError(t, err)
 	require.Equal(t, 0, countHubOffersForDomain(t, ctx, hub2, "contraband"))
 	require.Equal(t, 1, countHubOffersForDomain(t, ctx, hub2, "science"))
+}
+
+func firstHubOfferTxID(t *testing.T, ctx context.Context, h *gauntletNode, domain string) string {
+	t.Helper()
+	qBytes, _ := json.Marshal(map[string]any{"kind": "offers", "domain": domain})
+	ans, err := h.hubNode.Lookup(ctx, &lookup.LookupQuestion{
+		Service: bstack.LookupService,
+		Query:   qBytes,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, ans)
+	require.NotEmpty(t, ans.Outputs)
+	_, _, txHash, pErr := guard.ParseBEEF(ans.Outputs[0].Beef, guard.DefaultBound)
+	require.NoError(t, pErr)
+	return txHash.String()
 }
 
 func countHubOffersForDomain(t *testing.T, ctx context.Context, h *gauntletNode, domain string) int {

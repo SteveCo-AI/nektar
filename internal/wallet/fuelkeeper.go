@@ -118,6 +118,15 @@ func (f *FuelKeeper) RunOnce(ctx context.Context) (int, error) {
 	return 0, nil
 }
 
+// ConsolidateIdleNow triggers one fee-gated, Fuel-preserving background dust consolidation pass
+// under the dedicated MaxConsolidationFeeSatsDay budget (without consuming SpendGuard deal budget).
+func (f *FuelKeeper) ConsolidateIdleNow(ctx context.Context) error {
+	if f == nil || f.engine == nil {
+		return nil
+	}
+	return f.consolidateIdleDust(ctx, f.engine.profile)
+}
+
 func (f *FuelKeeper) consolidateIdleDust(ctx context.Context, prof FuelProfile) error {
 	if prof.DustThresholdSats == 0 || prof.DustConsolidateTrigger <= 0 {
 		return nil

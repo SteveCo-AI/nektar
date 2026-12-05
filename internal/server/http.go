@@ -324,6 +324,7 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 	if mem != nil && mem.Chain() != nil && mem.Chain().WalletInterface() != nil {
 		if aSrv, aErr := auth104.New(bgCtx, auth104.Config{
 			Wallet:     mem.Chain().WalletInterface(),
+			ClientAddr: extractClientIP,
 			Handshakes: auth104.Budget{Rate: 100, Burst: 200},
 			PerAddress: auth104.Budget{Rate: 50, Burst: 100},
 			Responses:  auth104.Budget{Rate: 250, Burst: 500},
@@ -336,14 +337,6 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 			evCopy := ev
 			app.BroadcastDashboardPayload(event, &evCopy)
 		})
-	}
-	if mem != nil && mem.Chain() != nil && mem.Chain().WalletInterface() != nil {
-		if a104, aErr := auth104.New(bgCtx, auth104.Config{
-			Wallet:     mem.Chain().WalletInterface(),
-			ClientAddr: extractClientIP,
-		}); aErr == nil {
-			app.auth104 = a104
-		}
 	}
 	app.loadOAuthState()
 	app.attachMemoryEventBridge(mem)

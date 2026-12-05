@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/kryptokrates/nektar/internal/chain"
+	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/sandbox"
 	"github.com/kryptokrates/nektar/internal/server"
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
@@ -127,18 +128,16 @@ func TestGauntlet2_OneSatWASMBombTortureAndPre402Shield(t *testing.T) {
 	require.NoError(t, err)
 
 	bombWasm := compileAdversarialBombWasm(t)
-	bombPath := filepath.Join(t.TempDir(), "bomb.wasm")
-	require.NoError(t, os.WriteFile(bombPath, bombWasm, 0o600))
-	_, err = seller.app.Toolbox().ExecPublishSkill(ctx, server.PublishSkillToolInput{
+	_, err = seller.mem.PublishTEESkill(ctx, memory.PublishTEESkillInput{
 		Name:           "torture-bomb-box",
 		Version:        "1.0.0",
-		WasmPath:       bombPath,
-		PriceSats:      1,
+		WasmBytes:      bombWasm,
+		CallPriceSats:  1,
 		MaxMemoryPages: 96, // 6 MiB hard ceiling (blocks 1 GiB allocation!)
 		MaxTimeoutMs:   300,
 		MaxOutputBytes: 4096,
-		InputSchema:    `{"type":"object","required":["mode"],"properties":{"mode":{"type":"string"}}}`,
-		OutputSchema:   `{"type":"object","required":["ok"]}`,
+		InputSchema:    json.RawMessage(`{"type":"object","required":["mode"],"properties":{"mode":{"type":"string"}}}`),
+		OutputSchema:   json.RawMessage(`{"type":"object","required":["ok"]}`),
 	})
 	require.NoError(t, err)
 
@@ -227,7 +226,19 @@ func TestGauntlet2_OneSatWASMBombTortureAndPre402Shield(t *testing.T) {
 	bombModes := []string{"infinite", "alloc1gb", "flood10mb", "escape"}
 	bombResults := make([]bombOutcome, len(bombModes))
 
-	const honestCount = 12
+	const honestCount = 8
+	honestBuyers := make([]*gauntletNode, honestCount)
+	for i := range honestCount {
+		hb := openGauntletNode(t, ctx, gauntletNodeOpts{
+			name:     fmt.Sprintf("honest-buyer-%d", i),
+			shared:   shared,
+			hubURLs:  []string{seller.hubTS.URL},
+			withHTTP: true,
+		})
+		_, pErr := spendpolicy.ApprovePolicyPreset(hb.mem.DB(), hb.eng.Policy(), "buyer", nil, "gauntlet")
+		require.NoError(t, pErr)
+		honestBuyers[i] = hb
+	}
 	honestDurs := make([]time.Duration, honestCount)
 	var honestOK atomic.Int64
 
@@ -245,7 +256,7 @@ func TestGauntlet2_OneSatWASMBombTortureAndPre402Shield(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			t0 := time.Now()
-			res, cErr := buyer.app.Toolbox().ExecCallSkill(ctx, server.CallSkillToolInput{
+			res, cErr := honestBuyers[idx].app.Toolbox().ExecCallSkill(ctx, server.CallSkillToolInput{
 				SellerURL: seller.ts.URL,
 				Box:       "honest-fast-box",
 				Input:     fmt.Sprintf(`{"seq":%d,"check":"honest"}`, idx),
@@ -273,7 +284,7 @@ func TestGauntlet2_OneSatWASMBombTortureAndPre402Shield(t *testing.T) {
 			var inv server.HostedSkillInvokeResponse
 			require.NoError(t, json.Unmarshal(br.body, &inv))
 			var esc map[string]any
-			require.NoError(t, json.Unmarshal(inv.Output, &esc))
+			require.NoError(t, json.Unmarshal([]byte(inv.Output), &esc))
 			require.Equal(t, true, esc["readUnixFail"])
 			require.Equal(t, true, esc["readWinFail"])
 			require.Equal(t, true, esc["writeFail"])

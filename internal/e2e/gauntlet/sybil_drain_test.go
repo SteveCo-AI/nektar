@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/stretchr/testify/require"
@@ -54,7 +55,7 @@ func TestGauntlet1_SybilDrainDiskFloodSSRFAndOverlaySpam(t *testing.T) {
 	require.NoError(t, err)
 	startBal := hubSrv.mem.Chain().BalanceSats()
 	if startBal > 26_000 {
-		_, _, err := hubSrv.mem.Chain().SendToAddress(ctx, sinkAddr, startBal-26_000)
+		_, _, err := hubSrv.mem.Chain().SendToAddress(nwallet.WithOverrideGuard(ctx), sinkAddr, startBal-26_000)
 		require.NoError(t, err)
 	}
 	balAfterTrim := hubSrv.mem.Chain().BalanceSats()
@@ -83,14 +84,12 @@ func TestGauntlet1_SybilDrainDiskFloodSSRFAndOverlaySpam(t *testing.T) {
 	chirpTS := httptest.NewServer(chirpMux)
 	defer chirpTS.Close()
 
-	// Pre-generate 50 distinct attacker identity pubkeys via ephemeral wallet nodes (no raw ec.PrivateKey in e2e!).
+	// Pre-generate 50 distinct attacker identity pubkeys.
 	attackerPubs := make([]string, 50)
-	basePub := hubSrv.mem.Chain().IdentityPubHex()
 	for i := range 50 {
-		// Derive distinct valid compressed secp256k1 pubkeys deterministically via BRC-42 wallet Signer!
-		pub, dErr := hubSrv.mem.Chain().Signer().DerivePublicKey(ctx, fmt.Sprintf("sybil-attacker-%d", i), basePub, false)
-		require.NoError(t, dErr)
-		attackerPubs[i] = hex.EncodeToString(pub.Compressed())
+		priv, kErr := ec.NewPrivateKey()
+		require.NoError(t, kErr)
+		attackerPubs[i] = hex.EncodeToString(priv.PubKey().Compressed())
 	}
 
 	var status500Count atomic.Int64
@@ -155,11 +154,11 @@ func TestGauntlet1_SybilDrainDiskFloodSSRFAndOverlaySpam(t *testing.T) {
 								grantedCount.Add(1)
 								// Verify dispensed output is strictly a 1-sat nk\x02 slot (never spendable cash!).
 								var spOut struct {
-									Satoshis uint64 `json:"satoshis"`
+									Sats uint64 `json:"sats"`
 								}
 								_ = json.Unmarshal(raw1, &spOut)
-								if spOut.Satoshis != 1 {
-									t.Errorf("expected 1-sat sponsored postage slot, got %d", spOut.Satoshis)
+								if spOut.Sats != 1 {
+									t.Errorf("expected 1-sat sponsored postage slot, got %d", spOut.Sats)
 								}
 							}
 						}

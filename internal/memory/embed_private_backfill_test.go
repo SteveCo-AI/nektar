@@ -208,8 +208,8 @@ func TestEnsureVectorIndexReloadsPrivateVectorsAfterWalletUnlock(t *testing.T) {
 
 	// Simulate daemon restart while wallet is initially locked (chain port unavailable for DecryptAtRest).
 	svc.ResetVectorIndexCache()
-	savedChain := svc.ch
-	svc.ch = nil
+	savedPort := svc.port
+	svc.port = nil
 
 	idx, privMap, _ := svc.ensureVectorIndex()
 	if idx == nil || len(privMap) != 0 {
@@ -223,7 +223,7 @@ func TestEnsureVectorIndexReloadsPrivateVectorsAfterWalletUnlock(t *testing.T) {
 	}
 
 	// Wallet unlocks later and retry window elapses -> ensureVectorIndex automatically reloads sealed VE\x01\x00 vectors!
-	svc.ch = savedChain
+	svc.port = savedPort
 	svc.vecMu.Lock()
 	svc.vecLastPrivateRetry = svc.vecLastPrivateRetry.Add(-privateVecRetryInterval - 1)
 	svc.vecMu.Unlock()

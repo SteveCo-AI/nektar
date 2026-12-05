@@ -291,7 +291,7 @@ func cmdEmbedSet(args []string) error {
 		Dims:               *dims,
 		AllowRemotePrivate: *allowRemotePriv,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	return applyAndPersistEmbedConfig(ctx, cfg, *dataDir, *netName, *asJSON)
 }
@@ -368,7 +368,7 @@ func cmdEmbedTest(args []string) error {
 		textA = pos[0]
 		textB = pos[0]
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	ae := vector.NewAdaptiveEmbedder(ctx, "", nil)
 	st := ae.Status()

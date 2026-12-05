@@ -116,6 +116,18 @@ func (s *Service) TriggerEmbeddingBackfill(ctx context.Context, wait, pruneOld b
 		return EmbeddingBackfillReport{}, errors.New("memory: no active embedding provider (run `nektar embed setup`)")
 	}
 	if wait {
+		// If an async pass is already in flight, wait for it to finish before returning final coverage.
+		s.backfillMu.Lock()
+		doneCh := s.backfillDone
+		running := s.backfillState.Running
+		s.backfillMu.Unlock()
+		if running && doneCh != nil {
+			select {
+			case <-doneCh:
+			case <-ctx.Done():
+				return EmbeddingBackfillReport{}, ctx.Err()
+			}
+		}
 		return s.runEmbeddingBackfillPass(ctx, pruneOld)
 	}
 	var pruned int64
@@ -162,6 +174,8 @@ func (s *Service) runEmbeddingBackfillPass(ctx context.Context, pruneOld bool) (
 		embedded, eligible, _, _ := s.db.EmbeddingCoverageStats(modelID, includePriv)
 		return EmbeddingBackfillReport{ModelID: modelID, EmbeddedTotal: embedded, EligibleTotal: eligible, Async: true}, nil
 	}
+	doneCh := make(chan struct{})
+	s.backfillDone = doneCh
 	s.backfillState = EmbeddingBackfillStatus{
 		Running:   true,
 		ModelID:   modelID,
@@ -173,7 +187,11 @@ func (s *Service) runEmbeddingBackfillPass(ctx context.Context, pruneOld bool) (
 		s.backfillMu.Lock()
 		s.backfillState.Running = false
 		s.backfillState.CompletedAt = time.Now().Unix()
+		if s.backfillDone == doneCh {
+			s.backfillDone = nil
+		}
 		s.backfillMu.Unlock()
+		close(doneCh)
 	}()
 
 	var pruned int64

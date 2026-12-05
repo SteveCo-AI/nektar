@@ -234,6 +234,7 @@ type Service struct {
 	backfillMu             sync.Mutex
 	backfillState          EmbeddingBackfillStatus
 	backfillWake           chan struct{}
+	backfillDone           chan struct{}
 }
 
 func resolveInitialPolicy(db *store.DB, cfgPolicy string) (string, string) {

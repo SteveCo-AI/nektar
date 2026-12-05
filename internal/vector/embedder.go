@@ -22,7 +22,7 @@ import (
 
 const (
 	defaultHashDims       = 256
-	defaultEmbedTimeout   = 15 * time.Second
+	defaultEmbedTimeout   = 45 * time.Second
 	maxEmbedResponseBytes = 16 << 20
 )
 

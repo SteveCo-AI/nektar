@@ -156,6 +156,9 @@ func (b *Broker) electedPlaneTopics() []string {
 
 	normOffice := bstack.NormalizeBboxOffice(office)
 	add("tm_bbox_" + normOffice)
+	for _, t := range bstack.TopicsForBboxRelay(netName) {
+		add(t)
+	}
 	if b.disc != nil {
 		tCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		for _, t := range b.disc.CarriedTopicsWithPrefix(tCtx, nil, "tm_bbox_") {
@@ -335,7 +338,8 @@ func (b *Broker) lookupHostLoop(ctx context.Context, hubURL string) {
 		}
 		markUp(ok)
 		hasBbox := b.hasPendingBboxActivity()
-		if hasBbox {
+		needsBoxFallback := !hasBbox && b.hasPublishedBoxes() && !b.hasActivePushForHost(hubURL)
+		if hasBbox || needsBoxFallback {
 			b.WakeBbox()
 		}
 
@@ -343,7 +347,7 @@ func (b *Broker) lookupHostLoop(ctx context.Context, hubURL string) {
 		// When connected AND either BRC-223 UDP fabric (which carries tm_bbox_*) is live, OR WAN SSE topic
 		// push is live with no pending NAT bbox work, OR the node has zero active listings/wants/bbox deals,
 		// block strictly on explicit wakeups with ZERO periodic POST /lookup timer!
-		if ok && (b.hasActiveFabricSub() || (!hasBbox && (b.hasActivePushForHost(hubURL) || len(queries) == 0))) {
+		if ok && (b.hasActiveFabricSub() || (!hasBbox && !needsBoxFallback && (b.hasActivePushForHost(hubURL) || len(queries) == 0))) {
 			select {
 			case <-ctx.Done():
 				return
@@ -386,16 +390,24 @@ func (b *Broker) probeHostReady(ctx context.Context, hubURL string) bool {
 	return false
 }
 
+func (b *Broker) hasPublishedBoxes() bool {
+	if b == nil || b.mem == nil {
+		return false
+	}
+	skills, err := b.mem.ListPublishedTEESkills()
+	return err == nil && len(skills) > 0
+}
+
 func (b *Broker) hasPendingBboxActivity() bool {
 	b.mu.RLock()
-	hasBbox := len(b.bboxReplies) > 0 || len(b.bboxExpected) > 0 || len(b.pendingSales) > 0
+	hasBbox := len(b.bboxReplies) > 0 || len(b.bboxExpected) > 0 || len(b.pendingSales) > 0 || len(b.bboxBoxReplies) > 0
 	b.mu.RUnlock()
 	return hasBbox
 }
 
 func (b *Broker) hasInFlightDealActivity() bool {
 	b.mu.RLock()
-	active := len(b.offerInbox) > 0 || len(b.bboxReplies) > 0 || len(b.bboxExpected) > 0 || len(b.pendingSales) > 0
+	active := len(b.offerInbox) > 0 || len(b.bboxReplies) > 0 || len(b.bboxExpected) > 0 || len(b.pendingSales) > 0 || len(b.bboxBoxReplies) > 0
 	b.mu.RUnlock()
 	if active {
 		return true
@@ -405,7 +417,7 @@ func (b *Broker) hasInFlightDealActivity() bool {
 		netName = b.mem.Chain().Network()
 	}
 	if netName == "memory" || netName == "regtest" {
-		return len(b.activeListingDomains()) > 0
+		return len(b.activeListingDomains()) > 0 || b.hasPublishedBoxes()
 	}
 	return false
 }

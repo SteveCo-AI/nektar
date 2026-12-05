@@ -283,12 +283,17 @@ func (b *Broker) drainBboxRelayFallback(ctx context.Context, hosts []string, syn
 				if !bytes.Equal(env.To, pubBytes) {
 					continue
 				}
+				content, cErr := boxrec.CheckContent(env)
+				if cErr != nil || content == nil {
+					continue
+				}
 				item := &reader.Item{
 					Txid: sr.Relay.RelayID,
 					Admission: &boxrec.Admission{
 						Kind: boxrec.TxEnvelope,
 						Carrier: &boxrec.Carrier{
 							Envelope: env,
+							Content:  content,
 						},
 					},
 				}

@@ -148,11 +148,15 @@ func openGauntletNode(t *testing.T, ctx context.Context, opts gauntletNodeOpts) 
 		hubTS:   hubTS,
 	}
 	if opts.withHTTP {
-		var pubURL string
+		var pubURL, overlayOrigin string
+		if hubTS != nil {
+			overlayOrigin = hubTS.URL
+		}
 		app, err := server.NewApp(mem, eng, server.Config{
 			DataDir:       dir,
 			APIToken:      opts.apiToken,
 			OperatorToken: opts.operatorToken,
+			OverlayOrigin: overlayOrigin,
 			Hub:           hubNode,
 			Discovery:     disc,
 			Broker:        br,

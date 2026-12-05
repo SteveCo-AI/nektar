@@ -106,6 +106,8 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 		Domains:   []string{"science"},
 	})
 	require.NoError(t, err)
+	_, err = sellerGood.broker.PublishBoxAds(ctx)
+	require.NoError(t, err)
 	goodTxID := firstHubOfferTxID(t, ctx, hub1, "science")
 	require.NotEmpty(t, goodTxID)
 
@@ -116,6 +118,8 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 		PriceSats: 120,
 		Domains:   []string{"contraband"},
 	})
+	require.NoError(t, err)
+	_, err = sellerBad.broker.PublishBoxAds(ctx)
 	require.NoError(t, err)
 	badTxID := firstHubOfferTxID(t, ctx, hub1, "contraband")
 	require.NotEmpty(t, badTxID)

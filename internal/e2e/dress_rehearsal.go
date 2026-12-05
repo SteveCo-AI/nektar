@@ -443,9 +443,22 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 
 	mainSQLiteBefore := sha256FileHex(filepath.Join(mainDir, "nektar.sqlite"))
 
-	// Attack 2: Testnet nektarr1.* receipt -> Mainnet verifier
-	if _, err = mainNode.mem.VerifyReceipt(ctx, ga.ReceiptToken); !errors.Is(err, core.ErrCrossNetworkArtifact) {
-		return checks, "", fmt.Errorf("attack 2 (nektarr1 cross-net) expected ErrCrossNetworkArtifact, got %v", err)
+	// Attack 2: Testnet nektarr1.* receipt -> Mainnet verifier (DB isolation + portable AuditBundle network guard)
+	rvMain, err := mainNode.mem.VerifyReceipt(ctx, ga.ReceiptToken)
+	if err != nil || rvMain == nil || rvMain.OK || rvMain.Verdict != "red" {
+		return checks, "", fmt.Errorf("attack 2a (nektarr1 DB isolation) expected red/!OK on Mainnet, got %+v err=%v", rvMain, err)
+	}
+	ab := memory.AuditBundle{
+		Version:      1,
+		ReceiptToken: ga.ReceiptToken,
+		Receipt:      *ga.Receipt,
+		TruthNote:    reasoning.TruthNote,
+	}
+	abCanon, _ := core.CanonicalJSON(ab)
+	ab.BundleHash = core.ToHex(core.DSHA256(core.Concat(core.TagAuditBundleV1, abCanon)))
+	avMain, err := memory.VerifyAuditBundle(ctx, &ab, memory.AuditVerifyOptions{ExpectedNetwork: "main", OfflineStructural: true})
+	if err != nil || avMain == nil || avMain.OK || !strings.Contains(avMain.Reason, core.ErrCrossNetworkArtifact.Error()) {
+		return checks, "", fmt.Errorf("attack 2b (nektarr1 cross-net AuditBundle) expected ErrCrossNetworkArtifact, got %+v err=%v", avMain, err)
 	}
 	checks++
 

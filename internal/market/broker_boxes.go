@@ -136,6 +136,9 @@ func (b *Broker) PublishBoxAd(ctx context.Context, entry memory.PublishedSkillEn
 	}
 	topics := bstack.TopicsForBoxAd(netName, entry.Name, doms)
 	_, err = b.disc.BuildAndSubmitMarketAd(ctx, b.engine.signer, payload, hosts, topics)
+	if err == nil {
+		b.ReconnectStreams()
+	}
 	return err
 }
 
@@ -824,6 +827,7 @@ func (b *Broker) handleBboxBoxCallItem(ctx context.Context, hubURL, normOffice s
 	}
 	callSpec, err := bstack.ParseBboxBoxCallExtension(msg.Plain)
 	if err != nil {
+		log.Printf("market: bbox box_call parse ext tx=%s: %v", it.Txid, err)
 		return nil
 	}
 	resSpec := b.executeIncomingNATBoxCall(ctx, w, msg, callSpec)
@@ -1081,10 +1085,12 @@ func (b *Broker) handleBboxBoxResultItem(ctx context.Context, it *reader.Item) e
 	}
 	msg := reader.Open(ctx, b.mem.Chain().WalletInterface(), bstack.Originator, it, b.bboxChainTracker(), time.Now())
 	if msg.Err != nil || msg.Plain == nil {
+		log.Printf("market: bbox box_result open tx=%s: %v", it.Txid, msg.Err)
 		return nil
 	}
 	resSpec, err := bstack.ParseBboxBoxResultExtension(msg.Plain)
 	if err != nil {
+		log.Printf("market: bbox box_result parse ext tx=%s: %v", it.Txid, err)
 		return nil
 	}
 	fromHex := strings.ToLower(hex.EncodeToString(it.Envelope().From))
@@ -1093,6 +1099,7 @@ func (b *Broker) handleBboxBoxResultItem(ctx context.Context, it *reader.Item) e
 	ch := b.bboxBoxReplies[resSpec.CallID]
 	b.mu.RUnlock()
 	if expPub == "" || !strings.EqualFold(fromHex, expPub) {
+		log.Printf("market: bbox box_result sender mismatch call=%s got=%s want=%s", resSpec.CallID, fromHex, expPub)
 		return nil
 	}
 	if ch != nil {

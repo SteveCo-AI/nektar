@@ -243,12 +243,41 @@ func (tb *Toolbox) doctorIntegrityAndBooksChecks() []DoctorCheck {
 	return checks
 }
 
-func (tb *Toolbox) doctorSemanticCheck(_ context.Context) (DoctorCheck, string) {
+func (tb *Toolbox) doctorSemanticCheck(ctx context.Context) (DoctorCheck, string) {
+	if tb.mem == nil {
+		return DoctorCheck{
+			Name:   "semantic_embeddings",
+			Status: "green",
+			Detail: "deterministic SQLite FTS5 + Okapi BM25 + Mangle Datalog recall active",
+		}, ""
+	}
+	st := tb.mem.EmbeddingStatus(ctx)
+	if st.Active {
+		if st.CircuitState == "open" {
+			return DoctorCheck{
+				Name:   "semantic_embeddings",
+				Status: "amber",
+				Detail: fmt.Sprintf("neural embedder %s (%s) circuit open (degraded to BM25+Graph): %s", st.Model, st.Provider, st.LastError),
+			}, "Check that your local Ollama/LM Studio server is running or run `nektar embed status`"
+		}
+		privacy := "public-only"
+		if st.PrivateSafe {
+			privacy = "local private-safe (VE AES-GCM)"
+		} else if st.AllowRemotePrivate {
+			privacy = "remote + private opted-in"
+		}
+		return DoctorCheck{
+			Name:   "semantic_embeddings",
+			Status: "green",
+			Detail: fmt.Sprintf("%s active via %s (%s · %d/%d fragments %d%% · HNSW + BM25 + Graph RRF)",
+				st.Model, st.Provider, privacy, st.EmbeddedFragments, st.EligibleFragments, st.CoveragePct),
+		}, ""
+	}
 	return DoctorCheck{
-		Name:   "fts5_search",
+		Name:   "semantic_embeddings",
 		Status: "green",
-		Detail: "deterministic SQLite FTS5 + Okapi BM25 + Mangle Datalog recall active (zero neural sidecars)",
-	}, ""
+		Detail: "SQLite FTS5 + Okapi BM25 + Graph RRF active (no neural embedding model attached)",
+	}, "Optional: run `nektar embed setup` to enable multilingual bge-m3 semantic recall"
 }
 
 type doctorMemorySummary struct {

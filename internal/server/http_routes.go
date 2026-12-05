@@ -59,6 +59,7 @@ func (a *App) buildMux() http.Handler {
 	a.registerDockAndLaunchRoutes(mux)
 	a.registerColdStartRoutes(mux)
 	a.registerAutonomousRoutes(mux)
+	a.registerEmbedRoutes(mux)
 
 	// 7. Svelte 5 Dashboard routes (overlay host runs on its own bare origin — never under /hub/).
 	a.registerDashboardUIRoutes(mux)

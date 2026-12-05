@@ -81,6 +81,7 @@ var cliCommands = map[string]func([]string) error{
 	"box":              cmdSkill,
 	"skill":            cmdSkill, // legacy alias for box
 	"ontology":         cmdOntology,
+	"embed":            cmdEmbed,
 	"recall":           cmdRecall,
 	"anchor":           cmdAnchor,
 	"verify":           cmdVerify,
@@ -194,6 +195,7 @@ Memories & Capsules (Git-style versioned knowledge; defaults to active HEAD Memo
 
 Recall, Capsules & Pay-Per-Call WASM Boxes:
   nektar recall         Recall authorized, decrypted facts (-memory, -at anchor/0, -query, -spv)
+  nektar embed          Configure multilingual neural semantic embeddings (status | setup | set | reindex | test)
   nektar ingest         Ingest a folder, vault, file, or https:// URL (--dry-run, -memory, --sell, -export)
   nektar watch          Index & watch a local codebase into a private code-* Memory for AST drift
   nektar ontology       Manage domain ontologies & knowledge-graph extraction

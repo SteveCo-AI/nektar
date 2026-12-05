@@ -200,6 +200,7 @@ func cmdInit(args []string) error {
 	fmt.Printf("  DataDir  : %s (NETWORK sentinel locked)\n", rt.dataDir)
 	fmt.Printf("  Endpoint : %s\n", liveURL)
 	fmt.Printf("  Wallet   : %s (%d sats · %s)\n", fundAddr, balSats, rt.mem.Chain().WalletMode())
+	fmt.Printf("  Semantic : %s\n", quickSemanticSummaryLine())
 	fmt.Printf("  Receipt  : verified=%v\n", receiptOK)
 	fmt.Printf("  Start    : `nektar up --network %s`\n", rt.mem.Chain().Network())
 	return nil

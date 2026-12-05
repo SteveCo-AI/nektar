@@ -130,6 +130,20 @@ func (tb *Toolbox) BuildNetworkProfile(_ context.Context) map[string]any {
 		auditRootHex = hex.EncodeToString(r[:])
 		auditCount = c
 	}
+	var semanticSummary map[string]any
+	if tb.mem != nil {
+		est := tb.mem.EmbeddingStatus(context.Background())
+		semanticSummary = map[string]any{
+			"active":      est.Active,
+			"mode":        est.Mode,
+			"model":       est.Model,
+			"provider":    est.Provider,
+			"privateSafe": est.PrivateSafe,
+			"coveragePct": est.CoveragePct,
+			"embedded":    est.EmbeddedFragments,
+			"eligible":    est.EligibleFragments,
+		}
+	}
 	return map[string]any{
 		"ok":            true,
 		"network":       curNet,
@@ -141,6 +155,7 @@ func (tb *Toolbox) BuildNetworkProfile(_ context.Context) map[string]any {
 		"explorerUrl":   spec.WoCBaseURL,
 		"activeProfile": activeProf.Network,
 		"spendGuard":    sgMap,
+		"semantic":      semanticSummary,
 		"sessionAudit": map[string]any{
 			"rootHex": auditRootHex,
 			"events":  auditCount,

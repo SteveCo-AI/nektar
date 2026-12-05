@@ -108,6 +108,10 @@ input[type=range]{width:100%;accent-color:var(--amber)}
     var sg = p.spendGuard || {};
     var maxDay = sg.maxPerDay || 50000;
     var maxFee = sg.maxFee || 2000;
+    var sem = p.semantic || {};
+    var semPill = sem.active
+      ? '<span class="net-pill ' + (sem.privateSafe ? 'net-emerald' : 'net-cyan') + '">' + esc(sem.model || 'neural') + ' · ' + (sem.privateSafe ? 'Local Private-Safe' : 'Remote Public-Only') + ' (' + esc(sem.coveragePct != null ? sem.coveragePct : 100) + '%)</span>'
+      : '<span class="net-pill net-cyan">BM25+Graph · run nektar embed setup</span>';
 
     var apprHTML = state.approvals.map(function(ap){
       return '<div class="appr-item"><div class="row"><div><strong>' + esc(ap.dealId || ap.id) + '</strong> '
@@ -126,6 +130,7 @@ input[type=range]{width:100%;accent-color:var(--amber)}
       + '<div class="bar ' + (isMain ? 'emerald' : '') + '"><i style="width:' + fuelPct + '%"></i></div>'
       + (addr ? '<div class="addr-box mono">' + esc(addr) + '</div>' : '')
       + '</div><div>' + qrMatrixSVG(addr) + '</div></div>'
+      + '<div class="card"><div class="row"><strong>Semantic Recall</strong>' + semPill + '</div></div>'
       + '<div class="card"><div class="row"><strong>Pending SpendPolicy Approvals (' + esc(state.approvals.length) + ')</strong>'
       + '<button id="btn-kill" class="' + (state.killSwitch ? 'em' : 'danger') + '">' + (state.killSwitch ? '▶ Resume Spending (KILL Active)' : '⛔ KILL Switch') + '</button></div>'
       + apprHTML + '</div>'

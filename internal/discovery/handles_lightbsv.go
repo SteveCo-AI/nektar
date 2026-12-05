@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/lightwebinc/bcommon/hostset"
 	"github.com/lightwebinc/bcommon/knownkeys"
 	bclookup "github.com/lightwebinc/bcommon/lookup"
@@ -67,22 +68,48 @@ type DomainDocsBundle struct {
 	SetupInstructions []string        `json:"setupInstructions"`
 }
 
+func (s *Service) knownKeysDiskPath() string {
+	if env := strings.TrimSpace(os.Getenv("NEKTAR_KNOWN_KEYS_PATH")); env != "" {
+		return env
+	}
+	if s == nil || s.network == "" || s.network == "memory" {
+		return ""
+	}
+	cfgDir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(cfgDir) == "" {
+		return ""
+	}
+	return filepath.Join(cfgDir, "metanet", "known_keys")
+}
+
 func (s *Service) loadKnownKeysLocked() []knownkeys.Record {
-	if s == nil || s.mem == nil || s.mem.DB() == nil {
-		return nil
+	var recs []knownkeys.Record
+	if s != nil && s.mem != nil && s.mem.DB() != nil {
+		var raw string
+		if ok, err := s.mem.DB().GetJSON(knownKeysStoreKey, &raw); err == nil && ok && strings.TrimSpace(raw) != "" {
+			if parsed, pErr := knownkeys.Parse(strings.NewReader(raw)); pErr == nil {
+				recs = parsed
+			}
+		}
 	}
-	var raw string
-	if ok, err := s.mem.DB().GetJSON(knownKeysStoreKey, &raw); err != nil || !ok || strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	recs, err := knownkeys.Parse(strings.NewReader(raw))
-	if err != nil {
-		return nil
+	if diskPath := s.knownKeysDiskPath(); diskPath != "" {
+		if diskRecs, dErr := knownkeys.Load(diskPath); dErr == nil && len(diskRecs) > 0 {
+			for _, dr := range diskRecs {
+				if dr.Kind == knownkeys.Active {
+					if _, exists := knownkeys.ActiveFor(recs, dr.Address); !exists {
+						recs = append(recs, dr)
+					}
+				}
+			}
+		}
 	}
 	return recs
 }
 
 func (s *Service) saveKnownKeysLocked(recs []knownkeys.Record) error {
+	if diskPath := s.knownKeysDiskPath(); diskPath != "" {
+		_ = knownkeys.Save(diskPath, "# nektar known_keys v1", recs)
+	}
 	if s == nil || s.mem == nil || s.mem.DB() == nil {
 		return nil
 	}
@@ -495,15 +522,24 @@ func (s *Service) resolveHandleHTTPS(ctx context.Context, handle, domain string)
 	if aErr != nil {
 		return resolvedHandleDoc{}, aErr
 	}
-	mf, _ := resolve.FetchManifest(ctx, s.httpClient, acct.Domain)
+	mf, mfErr := resolve.FetchManifest(ctx, s.httpClient, acct.Domain)
+	if mfErr == nil && mf != nil && mf.Handles == nil {
+		// BRC-169 §5.1 forbids probing /.well-known/metanet-handles/resolve when the domain's manifest omits metanet.handles.
+		return resolvedHandleDoc{}, resolve.ErrNoHandles
+	}
 	if mf == nil {
 		mf = &resolve.Manifest{Handles: &resolve.Handles{Version: "1.0"}}
-	} else if mf.Handles == nil {
-		mf.Handles = &resolve.Handles{Version: "1.0"}
 	}
 	res, rErr := resolve.ResolveHandle(ctx, s.httpClient, mf, acct)
 	if rErr != nil {
 		return resolvedHandleDoc{}, rErr
+	}
+	if res.Certificate != nil {
+		if cErr := resolve.CheckHandleCertificate(ctx, res, mf); cErr != nil {
+			if errors.Is(cErr, resolve.ErrCertificate) || errors.Is(cErr, resolve.ErrCertificateRevoked) {
+				return resolvedHandleDoc{}, cErr
+			}
+		}
 	}
 	return resolvedHandleDoc{
 		mf:         mf,
@@ -665,7 +701,11 @@ func (s *Service) LookupFingerProfileOnHostsCtx(ctx context.Context, hosts []str
 			for _, out := range ans.Answer.Outputs {
 				beefs = append(beefs, out.Beef)
 			}
-			ver, vErr := bstack.VerifyBfingerLookupOutputs(identityPubHex, beefs)
+			var tracker chaintracker.ChainTracker
+			if s.mem != nil && s.mem.Chain() != nil {
+				tracker = s.mem.Chain().Tracker()
+			}
+			ver, vErr := bstack.VerifyBfingerLookupOutputsWithTracker(ctx, identityPubHex, beefs, tracker)
 			if vErr != nil {
 				lastErr = vErr
 				continue
@@ -1094,6 +1134,10 @@ func (s *Service) lookupWellKnownHandle(handle, fullAcct string) (identityKey, m
 		if lh == strings.ToLower(fullAcct) || (!hasAt && localBare == handle) || (localDom == reqDom && localBare == handle) {
 			return s.AnnouncePubHex(), loff
 		}
+	}
+	// Check durably registered BRC-169 handles (`POST /.well-known/metanet-handles/register`) for this exact domain.
+	if reg, ok := s.LookupRegisteredHandle(strings.ToLower(fullAcct)); ok && reg.IdentityPubHex != "" {
+		return reg.IdentityPubHex, reg.Messagebox
 	}
 	// Only answer for handles explicitly verified/pinned under THIS exact domain (never foreign dir claims).
 	if pin, ok := s.GetHandlePin(strings.ToLower(fullAcct)); ok && pin.IdentityPubHex != "" {

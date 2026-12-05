@@ -385,7 +385,14 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 	if !r.Public || r.Level > 0 || r.BorgGroup != "" || r.LatticeEpoch > 0 {
 		gf.hasPrivateCite = true
 	}
-	fullText := gf.svc.appendAcceptedEdgeAtoms(ref.Shard, ref.Seq, string(pt))
+	quarantineFacts := r.Tainted
+	if !quarantineFacts && gf.svc.db != nil {
+		if nmuMeta, mErr := gf.svc.db.GetFragmentNMUMeta(ref.Shard, ref.Seq); mErr == nil && nmuMeta != nil && nmuMeta.GradeMismatch {
+			quarantineFacts = true
+		}
+	}
+	sanitizedPT := reasoning.SanitizeFragmentTextForMangle(string(pt), quarantineFacts)
+	fullText := gf.svc.appendAcceptedEdgeAtoms(ref.Shard, ref.Seq, sanitizedPT)
 	if bh, tc := gf.svc.resolveFragmentConsensusTime(r.Shard, r.BatchN); bh > 0 {
 		fullText = reasoning.AppendConsensusTimeAtoms(ref, bh, tc, fullText)
 		if tc > gf.maxConsensusTime {

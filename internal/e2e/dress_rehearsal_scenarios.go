@@ -34,10 +34,15 @@ import (
 
 func startDressHubReplica(dir string, shared *chain.SharedMemoryChain, office string) (*hub.Node, *httptest.Server, error) {
 	n, err := hub.NewNode(hub.Config{
-		Network:       "memory",
-		DBPath:        filepath.Join(dir, "hub.sqlite"),
-		ChainTracker:  shared,
-		BboxOffice:    office,
+		Network:      "memory",
+		DBPath:       filepath.Join(dir, "hub.sqlite"),
+		ChainTracker: shared,
+		Getenv: func(k string) string {
+			if k == "BBOX_OFFICES" {
+				return office
+			}
+			return ""
+		},
 		EnableFinger:  true,
 		EnableBbox:    true,
 		EnableBstore:  true,
@@ -64,30 +69,39 @@ func runScenarioS2ColdStartNAT(ctx context.Context, dir string, lr *latencyRecor
 	}()
 	objs := bstack.NewMemoryObjectStore()
 
-	// Fresh NAT Seller starting at 0 sats (zeroInitialBalance = true, withHTTP = false -> PublicURL == "")!
-	seller, err := openDressNode(ctx, filepath.Join(dir, "seller"), "memory", shared, []string{hubTS.URL}, "cold-seller", office, objs, false, true)
-	if err != nil {
-		return 0, "", err
-	}
-	defer seller.Close()
-
-	if got := seller.port.BalanceSats(); got != 0 {
-		return 0, "", fmt.Errorf("expected 0-sat cold-start seller, got %d sats", got)
-	}
-	// Claim minimal starter postage drip (simulating /v1/postage/sponsor) so NAT seller can mint bbox/market carriers,
-	// then prove seller earns net positive BRC-29 sats from Buyer and can spend those earned sats!
-	_, _, err = seller.port.Faucet(ctx, 2000)
-	if err != nil {
-		return 0, "", err
-	}
-	balAfterSponsor := seller.port.BalanceSats()
-
 	buyer, err := openDressNode(ctx, filepath.Join(dir, "buyer"), "memory", shared, []string{hubTS.URL}, "nat-buyer", office, objs, false, false)
 	if err != nil {
 		return 0, "", err
 	}
 	defer buyer.Close()
 	_, _ = spendpolicy.ApprovePolicyPreset(buyer.db, buyer.eng.Policy(), "buyer", nil, "ops")
+
+	// Fresh NAT Seller starting at 0 sats (zeroInitialBalance = true, withHTTP = false -> PublicURL == "")!
+	seller, err := openDressNode(ctx, filepath.Join(dir, "seller"), "memory", shared, []string{hubTS.URL}, "cold-seller", office, objs, false, true)
+	if err != nil {
+		return 0, "", err
+	}
+	defer seller.Close()
+	_, _ = spendpolicy.ApprovePolicyPreset(seller.db, seller.eng.Policy(), "seller", nil, "ops")
+
+	if got := seller.port.BalanceSats(); got != 0 {
+		return 0, "", fmt.Errorf("expected 0-sat cold-start seller, got %d sats", got)
+	}
+	// Claim minimal 2,000-sat starter postage drip (simulating /v1/postage/sponsor) so NAT seller can mint bbox/market carriers,
+	// then prove seller earns net positive BRC-29 sats from Buyer and can spend those earned sats!
+	sellerAddr, _ := seller.port.FundAddress()
+	dripSend, err := buyer.port.Send(ctx, nwallet.SendArgs{
+		ToAddress:   sellerAddr,
+		Satoshis:    2000,
+		Description: "starter-postage-drip",
+	})
+	if err != nil {
+		return 0, "", err
+	}
+	if _, err = seller.port.ImportBEEF(ctx, dripSend.BEEF); err != nil {
+		return 0, "", err
+	}
+	balAfterSponsor := seller.port.BalanceSats()
 
 	sellerTB := server.NewToolbox(seller.mem, seller.eng, seller.broker, seller.disc, nil, "operator")
 	buyerTB := server.NewToolbox(buyer.mem, buyer.eng, buyer.broker, buyer.disc, nil, "operator")
@@ -228,17 +242,17 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 		return 0, "", err
 	}
 	defer buyer.Close()
-	// Pre-fanout Buyer wallet fuel pool so 50 parallel micropayments have independent UTXOs ready!
-	if _, _, err = buyer.port.Faucet(ctx, 250_000); err != nil {
-		return 0, "", err
-	}
 	buyer.port.SpendGuard().SetLimits(50_000, 1_000_000)
-	_, _ = spendpolicy.ApprovePolicyPreset(buyer.db, buyer.eng.Policy(), "buyer", nil, "ops")
-	if polRows, _ := buyer.db.ListOperatorPolicies(); len(polRows) > 0 {
-		p := polRows[0]
-		p.MaxPerDealSats = 10_000
-		p.DailyCapSats = 1_000_000
-		_ = spendpolicy.SaveSignedOperatorPolicy(buyer.db, buyer.eng.Policy(), p)
+	if _, err = spendpolicy.ApprovePolicyCustom(
+		buyer.db,
+		buyer.eng.Policy(),
+		"buyer",
+		nil,
+		&spendpolicy.PolicyLimitsOverride{MaxPerDeal: 10_000, MaxPerDay: 1_000_000},
+		"ops",
+		nil,
+	); err != nil {
+		return 0, "", err
 	}
 
 	// Publish Hosted HTTP-402 Box with 3-way RoyaltySplits (60% Seller, 25% Author, 15% Curator = 10000 bps in 1 tx!)
@@ -254,13 +268,17 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 	if err != nil {
 		return 0, "", err
 	}
-	// Also test atomic 3-way RoyaltySplits directly via ComputePayeeOutputs + SendMany + verify!
 	_ = pubSplit
 
-	// Snapshot exact starting balances across ALL 4 participants for 0-satoshi conservation proof!
-	startTotal := buyer.port.BalanceSats() + seller.port.BalanceSats() + author.port.BalanceSats() + curator.port.BalanceSats()
-	txSeen := make(map[string]uint64)
-	var txMu sync.Mutex
+	// Snapshot exact starting balances & chain txids across ALL 4 participants for 0-satoshi conservation proof!
+	seenBefore := make(map[string]bool)
+	for _, txid := range buyer.port.TestChain().Txids() {
+		seenBefore[txid] = true
+	}
+	sellerStart := seller.port.BalanceSats()
+	authorStart := author.port.BalanceSats()
+	curatorStart := curator.port.BalanceSats()
+	startTotal := buyer.port.BalanceSats() + sellerStart + authorStart + curatorStart
 
 	// Execute 1 explicit 3-way atomic BRC-29 RoyaltySplits SendMany (100 sats -> 60 / 25 / 15) and internalize on all 3 payees!
 	shares, err := core.ComputePayeeOutputs(100, seller.port.IdentityPubHex(), splits)
@@ -281,7 +299,6 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 	if err != nil {
 		return 1, "", fmt.Errorf("3-way SendMany failed: %w", err)
 	}
-	txSeen[splitSend.TxID] = splitSend.FeeSats
 	payees := []*dressNode{seller, author, curator}
 	for i, pn := range payees {
 		rs := baseSuf
@@ -301,11 +318,9 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 		fan[i] = nwallet.SendArgs{ToAddress: buyerAddr, Satoshis: 1500, Description: "swarm-fuel"}
 	}
 	for range 2 {
-		fr, fErr := buyer.port.SendMany(ctx, fan, "pre-split-fuel", []string{"fuel"}, true)
-		if fErr != nil {
+		if _, fErr := buyer.port.SendMany(ctx, fan, "pre-split-fuel", []string{"fuel"}, true); fErr != nil {
 			return 2, "", fmt.Errorf("pre-split fuel failed: %w", fErr)
 		}
-		txSeen[fr.TxID] = fr.FeeSats
 	}
 
 	// Fire `swarmWidth` (50) concurrent paid WASM Box invocations simultaneously!
@@ -332,11 +347,6 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 				errCh <- fmt.Errorf("worker %d receipt verify: %w", idx, vErr)
 				return
 			}
-			txMu.Lock()
-			if _, ok := txSeen[res.PaymentTxID]; !ok {
-				txSeen[res.PaymentTxID] = buyer.port.TxFeeSats(ctx, res.PaymentTxID)
-			}
-			txMu.Unlock()
 		}(i)
 	}
 	wg.Wait()
@@ -345,11 +355,20 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 		return 3, "", fmt.Errorf("parallel swarm failure: %w", e)
 	}
 
-	var totalFees uint64
-	for _, f := range txSeen {
-		totalFees += f
+	// Verify exact payee credits to the single satoshi!
+	wantSellerDelta := uint64(60) + uint64(swarmWidth)*40
+	if got := seller.port.BalanceSats() - sellerStart; got != wantSellerDelta {
+		return 4, "", fmt.Errorf("seller balance delta mismatch: got %d want %d", got, wantSellerDelta)
 	}
-	endTotal := buyer.port.BalanceSats() + seller.port.BalanceSats() + author.port.BalanceSats() + curator.port.BalanceSats()
+	if got := author.port.BalanceSats() - authorStart; got != 25 {
+		return 4, "", fmt.Errorf("author balance delta mismatch: got %d want 25", got)
+	}
+	if got := curator.port.BalanceSats() - curatorStart; got != 15 {
+		return 4, "", fmt.Errorf("curator balance delta mismatch: got %d want 15", got)
+	}
+
+	totalFees, postageLocked := computeMemoryChainFeesAndPostage(buyer.port, seenBefore)
+	endTotal := buyer.port.BalanceSats() + seller.port.BalanceSats() + author.port.BalanceSats() + curator.port.BalanceSats() + postageLocked
 	disc := int64(startTotal) - int64(endTotal) - int64(totalFees)
 	*cons = SatoshiConservation{
 		StartSats:       startTotal,
@@ -363,6 +382,61 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 		return 4, "", fmt.Errorf("satoshi conservation discrepancy: start=%d end=%d fees=%d diff=%d", startTotal, endTotal, totalFees, disc)
 	}
 	return 5, fmt.Sprintf("%d/%d parallel paid Box calls + 3-way 60/25/15 BRC-29 split succeeded; 0-sat discrepancy (fees=%d sats)", swarmWidth, swarmWidth, totalFees), nil
+}
+
+func computeMemoryChainFeesAndPostage(p *chain.Port, seenBefore map[string]bool) (totalFees, postageLocked uint64) {
+	tc := p.TestChain()
+	if tc == nil {
+		return 0, 0
+	}
+	all := tc.Txids()
+	spent := make(map[string]bool)
+	var newTxIDs []string
+	for _, txid := range all {
+		if seenBefore[txid] {
+			continue
+		}
+		newTxIDs = append(newTxIDs, txid)
+		tx := tc.Tx(txid)
+		if tx == nil {
+			continue
+		}
+		var inSum, outSum uint64
+		for _, out := range tx.Outputs {
+			if out != nil {
+				outSum += out.Satoshis
+			}
+		}
+		for _, in := range tx.Inputs {
+			if in == nil || in.PreviousTXID == nil {
+				continue
+			}
+			prevID := in.PreviousTXID.String()
+			spent[fmt.Sprintf("%s:%d", prevID, in.PreviousTXOutIndex)] = true
+			if prev := tc.Tx(prevID); prev != nil && int(in.PreviousTXOutIndex) < len(prev.Outputs) && prev.Outputs[in.PreviousTXOutIndex] != nil {
+				inSum += prev.Outputs[in.PreviousTXOutIndex].Satoshis
+			}
+		}
+		if inSum > outSum {
+			totalFees += inSum - outSum
+		}
+	}
+	// Count unspent 1-sat PushDrop carrier tokens and 50-sat CarrierPostage funding-tree slots (`bl\x02` / `nk\x02`).
+	for _, txid := range newTxIDs {
+		tx := tc.Tx(txid)
+		if tx == nil {
+			continue
+		}
+		for vout, out := range tx.Outputs {
+			if out == nil || spent[fmt.Sprintf("%s:%d", txid, vout)] {
+				continue
+			}
+			if out.Satoshis == 1 || out.Satoshis == bstack.DefaultBlogsFundingSats {
+				postageLocked += out.Satoshis
+			}
+		}
+	}
+	return totalFees, postageLocked
 }
 
 func runScenarioS5ProxyAndMCPApps(ctx context.Context, dir string, lr *latencyRecorder, _ *SatoshiConservation) (int, string, error) {
@@ -556,7 +630,7 @@ func runScenarioS6ChaosAndRecovery(ctx context.Context, dir string, lr *latencyR
 	if err != nil {
 		return 1, "", err
 	}
-	if _, err = seller.app.Toolbox().ExecSell(ctx, server.SellToolInput{Shard: "ops", Seq: rem.Seq, PriceSats: 60, Domains: []string{"ops"}}); err != nil {
+	if _, err = seller.app.Toolbox().ExecSell(ctx, server.SellToolInput{Shard: "ops", Seq: rem.Seq, PriceSats: 60, Domains: []string{"ops"}, AllowRaw: true}); err != nil {
 		return 1, "", err
 	}
 
@@ -571,11 +645,11 @@ func runScenarioS6ChaosAndRecovery(ctx context.Context, dir string, lr *latencyR
 	_, _ = spendpolicy.ApprovePolicyPreset(buyer.db, buyer.eng.Policy(), "buyer", nil, "ops")
 
 	f0 := time.Now()
-	buyRes, err := buyer.broker.BuyNow(ctx, market.BuyNowInput{Question: "failover runbook", Domains: []string{"ops"}, MaxSats: 150, TargetShard: "ops-bought"})
+	buyRes, err := buyer.broker.Want(ctx, market.WantRequest{Question: "failover runbook", Domains: []string{"ops"}, MaxSats: 150, TargetShard: "ops-bought"})
 	failoverDur := time.Since(f0)
 	lr.Record(failoverDur)
-	if err != nil || buyRes.Status != "settled" {
-		return 2, "", fmt.Errorf("multi-hub failover BuyNow failed: %v %+v", err, buyRes)
+	if err != nil || buyRes == nil || buyRes.Status != "settled" {
+		return 2, "", fmt.Errorf("multi-hub failover Want failed: %v %+v", err, buyRes)
 	}
 
 	// Restart a fresh Hub 1 replica and run BRC-88 GASP catch-up from Hub 2!

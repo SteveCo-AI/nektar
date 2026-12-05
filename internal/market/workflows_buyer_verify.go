@@ -557,6 +557,11 @@ func (e *Engine) recordBuyerPostSettlementTelemetry(rctx context.Context, db *st
 	if p.dealReceipt == nil || p.in.Chosen.Pub == "" {
 		return
 	}
+	// Never reward empty deliveries or NMU grade-inflated bait-and-switch with positive local reputation.
+	deliveryHonest := !p.gEval.gradeVer.GradeMismatch && strings.TrimSpace(p.payload.deliveredText) != "" && p.gEval.mangleConsistent
+	if rErr := db.RecordReputation(p.in.Chosen.Pub, deliveryHonest, p.in.Chosen.PriceSats); rErr != nil { //nolint:contextcheck // store.DB has no ctx
+		log.Printf("market: record local seller reputation %s: %v", p.in.DealID, rErr)
+	}
 	ontID := p.in.Chosen.OntologyID
 	if ontID == "" {
 		ontID = p.in.Want.OntologyID

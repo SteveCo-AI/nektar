@@ -338,27 +338,11 @@ func (d *DB) SaveReputationAttestation(r ReputationAttestationRow) error {
 		}
 	}
 
-	var prevSeq uint32
-	var prevHash string
-	err := d.sql.QueryRowContext(ctx, `
-		SELECT seq, attest_hash FROM reputation_attestations
-		WHERE net = ? AND issuer_pub = ? AND subject_pub = ? AND deal_receipt_hash = ? AND role = ?`,
-		r.Net, r.IssuerPub, r.SubjectPub, r.DealReceiptHash, r.Role).Scan(&prevSeq, &prevHash)
-	if err == nil {
-		if r.Seq < prevSeq {
-			return ErrStaleOrConflictingAttestation
-		}
-		if r.Seq == prevSeq {
-			if prevHash == r.AttestHash {
-				return nil
-			}
-			return ErrStaleOrConflictingAttestation
-		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	if idempotent, err := d.checkAttestationSeqGuardLocked(ctx, r); err != nil || idempotent {
 		return err
 	}
 
-	_, err = d.sql.ExecContext(ctx, `
+	_, err := d.sql.ExecContext(ctx, `
 		INSERT INTO reputation_attestations (
 			net, attest_hash, seq, role, subject_role, evidence_kind,
 			issuer_pub, subject_pub, issuer_lineage, subject_lineage,
@@ -398,6 +382,31 @@ func (d *DB) SaveReputationAttestation(r ReputationAttestationRow) error {
 		d.trustEpoch.Add(1)
 	}
 	return err
+}
+
+func (d *DB) checkAttestationSeqGuardLocked(ctx context.Context, r ReputationAttestationRow) (bool, error) {
+	var prevSeq uint32
+	var prevHash string
+	err := d.sql.QueryRowContext(ctx, `
+		SELECT seq, attest_hash FROM reputation_attestations
+		WHERE net = ? AND issuer_pub = ? AND subject_pub = ? AND deal_receipt_hash = ? AND role = ?`,
+		r.Net, r.IssuerPub, r.SubjectPub, r.DealReceiptHash, r.Role).Scan(&prevSeq, &prevHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if r.Seq < prevSeq {
+		return false, ErrStaleOrConflictingAttestation
+	}
+	if r.Seq == prevSeq && prevHash == r.AttestHash {
+		return true, nil
+	}
+	if r.Seq == prevSeq {
+		return false, ErrStaleOrConflictingAttestation
+	}
+	return false, nil
 }
 
 const selectAttestationCols = `
@@ -534,6 +543,18 @@ func (d *DB) ListReputationAttestationsForCompute(
 	}
 	defer rows.Close()
 
+	all, directTrusted, err := scanCandidateComputeRows(rows, self, pinnedPeers)
+	if err != nil {
+		return nil, err
+	}
+	return selectTieredAttestations(all, self, directTrusted, totalLimit), nil
+}
+
+func scanCandidateComputeRows(
+	rows *sql.Rows,
+	self string,
+	pinnedPeers map[string]bool,
+) ([]ReputationAttestationRow, map[string]bool, error) {
 	var all []ReputationAttestationRow
 	directTrusted := make(map[string]bool)
 	for p, ok := range pinnedPeers {
@@ -544,7 +565,7 @@ func (d *DB) ListReputationAttestationsForCompute(
 	for rows.Next() {
 		r, sErr := scanAttestationRow(rows)
 		if sErr != nil {
-			return nil, sErr
+			return nil, nil, sErr
 		}
 		if r.IssuerPub == self && r.CompositeBP > 4000 && r.DispBP >= 4000 {
 			directTrusted[r.SubjectPub] = true
@@ -552,10 +573,15 @@ func (d *DB) ListReputationAttestationsForCompute(
 		}
 		all = append(all, r)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
+	return all, directTrusted, rows.Err()
+}
 
+func selectTieredAttestations(
+	all []ReputationAttestationRow,
+	self string,
+	directTrusted map[string]bool,
+	totalLimit int,
+) []ReputationAttestationRow {
 	var tier0, tier1, tier2 []ReputationAttestationRow
 	issuerCounts := make(map[string]int, 64)
 	for _, r := range all {
@@ -567,34 +593,33 @@ func (d *DB) ListReputationAttestationsForCompute(
 		if key == "" {
 			key = r.IssuerPub
 		}
-		if directTrusted[r.IssuerPub] || directTrusted[key] {
-			if issuerCounts[key] < 64 {
-				issuerCounts[key]++
-				tier1 = append(tier1, r)
-			}
+		capPerIssuer := 16
+		isTier1 := directTrusted[r.IssuerPub] || directTrusted[key]
+		if isTier1 {
+			capPerIssuer = 64
+		}
+		if issuerCounts[key] >= capPerIssuer {
+			continue
+		}
+		issuerCounts[key]++
+		if isTier1 {
+			tier1 = append(tier1, r)
 		} else {
-			if issuerCounts[key] < 16 {
-				issuerCounts[key]++
-				tier2 = append(tier2, r)
-			}
+			tier2 = append(tier2, r)
 		}
 	}
 
 	out := make([]ReputationAttestationRow, 0, min(totalLimit, len(tier0)+len(tier1)+len(tier2)))
 	out = append(out, tier0...)
-	for _, r := range tier1 {
-		if len(out) >= totalLimit {
-			break
+	for _, slice := range [][]ReputationAttestationRow{tier1, tier2} {
+		for _, r := range slice {
+			if len(out) >= totalLimit {
+				return out
+			}
+			out = append(out, r)
 		}
-		out = append(out, r)
 	}
-	for _, r := range tier2 {
-		if len(out) >= totalLimit {
-			break
-		}
-		out = append(out, r)
-	}
-	return out, nil
+	return out
 }
 
 // UpsertReputation6D saves or replaces a computed 6D reputation vector for (net, subject_pub, ontology_id, subject_role).

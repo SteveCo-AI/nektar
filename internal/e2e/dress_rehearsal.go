@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	base58 "github.com/bsv-blockchain/go-sdk/compat/base58"
 	"github.com/kryptokrates/nektar/internal/backup"
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
@@ -275,11 +276,10 @@ func openDressNode(
 		return nil, err
 	}
 	cCfg := chain.Config{
-		Network:            netName,
-		DataDir:            dir,
-		SharedMemoryChain:  shared,
-		MainnetConfirm:     "I_UNDERSTAND",
-		ZeroInitialBalance: zeroInitialBalance,
+		Network:           netName,
+		DataDir:           dir,
+		SharedMemoryChain: shared,
+		MainnetConfirm:    "I_UNDERSTAND",
 	}
 	if netName == "main" || netName == "testnet" {
 		cCfg.TestTracker = shared
@@ -288,6 +288,16 @@ func openDressNode(
 	if err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	if zeroInitialBalance && netName == "memory" && port.BalanceSats() > 0 {
+		raw21 := make([]byte, 21)
+		raw21[0] = 0x6f
+		burnAddr := base58.Encode(append(raw21, core.DSHA256(raw21)[:4]...))
+		if _, sErr := port.Sweep(ctx, nwallet.SweepArgs{ToAddress: burnAddr, OverrideGuard: true}); sErr != nil {
+			_ = port.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("drain initial balance for cold-start test node: %w", sErr)
+		}
 	}
 	if objs == nil {
 		objs = bstack.NewMemoryObjectStore()
@@ -323,6 +333,9 @@ func openDressNode(
 		br.SetPublicURL(ts.URL)
 		dn.app = app
 		dn.ts = ts
+	}
+	if len(hubURLs) > 0 {
+		br.Start(ctx)
 	}
 	return dn, nil
 }
@@ -445,7 +458,7 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 		http.NotFound(w, r)
 	}))
 	defer testHub.Close()
-	if err = mainNode.disc.JoinHost(testHub.URL); !errors.Is(err, core.ErrCrossNetworkHub) {
+	if _, _, err = mainNode.disc.JoinHost(ctx, testHub.URL); !errors.Is(err, core.ErrCrossNetworkHub) {
 		return checks, "", fmt.Errorf("attack 8a (testnet hub -> main JoinHost) expected ErrCrossNetworkHub, got %v", err)
 	}
 	var outBuf bytes.Buffer

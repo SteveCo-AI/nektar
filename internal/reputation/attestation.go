@@ -62,6 +62,16 @@ func validateAttestationBody(a *Attestation) error {
 	if a == nil {
 		return errors.New("reputation: nil attestation")
 	}
+	if err := validateAttestationRoleAndEvidence(a); err != nil {
+		return err
+	}
+	if err := validateAttestationPartiesAndRefs(a); err != nil {
+		return err
+	}
+	return validateAttestationScoresAndMeta(a)
+}
+
+func validateAttestationRoleAndEvidence(a *Attestation) error {
 	if a.Version == 0 {
 		a.Version = AttestationVersion
 	}
@@ -94,7 +104,10 @@ func validateAttestationBody(a *Attestation) error {
 	default:
 		return fmt.Errorf("reputation: invalid evidenceKind %d", a.EvidenceKind)
 	}
+	return nil
+}
 
+func validateAttestationPartiesAndRefs(a *Attestation) error {
 	a.IssuerPub = strings.ToLower(strings.TrimSpace(a.IssuerPub))
 	a.SubjectPub = strings.ToLower(strings.TrimSpace(a.SubjectPub))
 	if _, _, err := core.ParseStrictCompressedPubKey(a.IssuerPub); err != nil {
@@ -121,7 +134,10 @@ func validateAttestationBody(a *Attestation) error {
 	if a.SettledSats == 0 {
 		return errors.New("reputation: zero-satoshi settlement cannot mint reputation (settledSats > 0 required)")
 	}
+	return nil
+}
 
+func validateAttestationScoresAndMeta(a *Attestation) error {
 	for name, val := range map[string]int64{
 		"accBp":    a.Scores.AccBP,
 		"consBp":   a.Scores.ConsBP,
@@ -151,13 +167,14 @@ func validateAttestationBody(a *Attestation) error {
 		return errors.New("reputation: timestamp must be > 0")
 	}
 	a.EvidenceHash = strings.ToLower(strings.TrimSpace(a.EvidenceHash))
-	if a.EvidenceHash != "" {
-		if len(a.EvidenceHash) != 64 {
-			return errors.New("reputation: evidenceHash must be 64-char hex when set")
-		}
-		if _, err := hex.DecodeString(a.EvidenceHash); err != nil {
-			return fmt.Errorf("reputation: invalid evidenceHash hex: %w", err)
-		}
+	if a.EvidenceHash == "" {
+		return nil
+	}
+	if len(a.EvidenceHash) != 64 {
+		return errors.New("reputation: evidenceHash must be 64-char hex when set")
+	}
+	if _, err := hex.DecodeString(a.EvidenceHash); err != nil {
+		return fmt.Errorf("reputation: invalid evidenceHash hex: %w", err)
 	}
 	return nil
 }

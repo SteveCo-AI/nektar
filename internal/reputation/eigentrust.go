@@ -102,6 +102,19 @@ type preparedEdge struct {
 	isSlash     bool
 }
 
+// RoleComputeInput configures role-isolated, volume-weighted Personalized EigenTrust computation.
+type RoleComputeInput struct {
+	SelfPub           string
+	TargetOntology    string
+	TargetSubjectRole string
+	Attestations      []Attestation
+	PinnedPeers       map[string]bool
+	Lineage           *LineageGraph
+	RefutedDeals      map[string]bool
+	NowUnix           int64
+	HalfLifeSec       int64
+}
+
 // ComputeOntologyVectors computes Seller-role Personalized EigenTrust + 6D vectors for targetOntology.
 func ComputeOntologyVectors(
 	selfPub string,
@@ -111,14 +124,21 @@ func ComputeOntologyVectors(
 	nowUnix int64,
 	halfLifeSec int64,
 ) map[string]Vector6D {
-	return ComputeRoleOntologyVectors(
-		selfPub, targetOntology, SubjectRoleSeller,
-		attestations, pinnedPeers, nil, nil, nowUnix, halfLifeSec,
-	)
+	return ComputeRoleVectors(RoleComputeInput{
+		SelfPub:           selfPub,
+		TargetOntology:    targetOntology,
+		TargetSubjectRole: SubjectRoleSeller,
+		Attestations:      attestations,
+		PinnedPeers:       pinnedPeers,
+		NowUnix:           nowUnix,
+		HalfLifeSec:       halfLifeSec,
+	})
 }
 
 // ComputeRoleOntologyVectors computes role-isolated (`seller` vs `buyer`), volume-weighted,
 // pair-damped, lineage-projected Personalized EigenTrust + Bayesian 6D reputation vectors.
+//
+//nolint:revive // explicit parameters preserved alongside RoleComputeInput
 func ComputeRoleOntologyVectors(
 	selfPub string,
 	targetOntology string,
@@ -130,125 +150,141 @@ func ComputeRoleOntologyVectors(
 	nowUnix int64,
 	halfLifeSec int64,
 ) map[string]Vector6D {
-	selfRoot := strings.ToLower(strings.TrimSpace(selfPub))
-	if lineage != nil && selfRoot != "" {
-		selfRoot = lineage.RootOf(selfRoot)
+	return ComputeRoleVectors(RoleComputeInput{
+		SelfPub:           selfPub,
+		TargetOntology:    targetOntology,
+		TargetSubjectRole: targetSubjectRole,
+		Attestations:      attestations,
+		PinnedPeers:       pinnedPeers,
+		Lineage:           lineage,
+		RefutedDeals:      refutedDeals,
+		NowUnix:           nowUnix,
+		HalfLifeSec:       halfLifeSec,
+	})
+}
+
+// ComputeRoleVectors executes role-isolated Personalized EigenTrust from a RoleComputeInput struct.
+func ComputeRoleVectors(in RoleComputeInput) map[string]Vector6D {
+	selfRoot := strings.ToLower(strings.TrimSpace(in.SelfPub))
+	if in.Lineage != nil && selfRoot != "" {
+		selfRoot = in.Lineage.RootOf(selfRoot)
 	}
-	targetOnt := NormalizeOntologyID(targetOntology)
-	sRole := SubjectRoleFor(targetSubjectRole)
-	if halfLifeSec <= 0 {
-		halfLifeSec = DefaultHalfLifeSeconds
+	in.SelfPub = selfRoot
+	in.TargetOntology = NormalizeOntologyID(in.TargetOntology)
+	in.TargetSubjectRole = SubjectRoleFor(in.TargetSubjectRole)
+	if in.HalfLifeSec <= 0 {
+		in.HalfLifeSec = DefaultHalfLifeSeconds
 	}
 
-	edges, roots, idx := prepareRoleEdges(selfRoot, targetOnt, sRole, attestations, pinnedPeers, lineage, refutedDeals, nowUnix, halfLifeSec)
+	edges, roots, idx := prepareRoleEdges(in)
 	n := len(roots)
 	if n == 0 {
 		return map[string]Vector6D{}
 	}
 
 	rawPos := buildPositiveTrustMatrix(edges, idx, n)
-	preTrust, preSum := buildPersonalizedPreTrust(selfRoot, pinnedPeers, lineage, idx, rawPos, n)
+	preTrust, preSum := buildPersonalizedPreTrust(selfRoot, in.PinnedPeers, in.Lineage, idx, rawPos, n)
 	cMat := rowNormalizeTrustMatrix(selfRoot, idx, rawPos, n)
 	tVec := powerIterateEigenTrust(preTrust, preSum, cMat, n)
 	eigenBP := calibrateEigenTrustBP(selfRoot, roots, idx, tVec, preSum)
 
 	agg := eigenTrustAggregator{
 		selfRoot:    selfRoot,
-		targetOnt:   targetOnt,
-		subjectRole: sRole,
-		pinnedPeers: pinnedPeers,
-		lineage:     lineage,
+		targetOnt:   in.TargetOntology,
+		subjectRole: in.TargetSubjectRole,
+		pinnedPeers: in.PinnedPeers,
+		lineage:     in.Lineage,
 		idx:         idx,
 		eigenBP:     eigenBP,
 	}
 	return agg.aggregate(edges)
 }
 
-func prepareRoleEdges(
-	selfRoot, targetOnt, sRole string,
-	attestations []Attestation,
-	pinnedPeers map[string]bool,
-	lineage *LineageGraph,
-	refutedDeals map[string]bool,
-	nowUnix, halfLifeSec int64,
-) ([]preparedEdge, []string, map[string]int) {
+func seedRootSet(selfRoot string, pinnedPeers map[string]bool, lineage *LineageGraph) map[string]struct{} {
 	rootSet := make(map[string]struct{})
 	if selfRoot != "" {
 		rootSet[selfRoot] = struct{}{}
 	}
 	for p, ok := range pinnedPeers {
-		if ok {
-			lp := strings.ToLower(strings.TrimSpace(p))
-			if lineage != nil {
-				lp = lineage.RootOf(lp)
-			}
-			if lp != "" {
-				rootSet[lp] = struct{}{}
-			}
-		}
-	}
-
-	var candidates []preparedEdge
-	for _, a := range attestations {
-		if SubjectRoleFor(a.Role) != sRole {
+		if !ok {
 			continue
 		}
-		if a.EvidenceKind == EvidenceUnilateralFault && refutedDeals[strings.TrimSpace(a.DealID)] {
-			continue
-		}
-		// Defense-in-depth future-timestamp guard inside compute loop.
-		if nowUnix > 0 && a.Timestamp > nowUnix+MaxClockSkewSec {
-			continue
-		}
-		ont := NormalizeOntologyID(a.OntologyID)
-		if targetOnt != GlobalOntologyID && ont != targetOnt && ont != GlobalOntologyID {
-			continue
-		}
-		iss := strings.ToLower(strings.TrimSpace(a.IssuerPub))
-		sub := strings.ToLower(strings.TrimSpace(a.SubjectPub))
-		if iss == "" || sub == "" || iss == sub {
-			continue
-		}
-		issRoot, subRoot := iss, sub
+		lp := strings.ToLower(strings.TrimSpace(p))
 		if lineage != nil {
-			issRoot = lineage.RootOf(iss)
-			subRoot = lineage.RootOf(sub)
+			lp = lineage.RootOf(lp)
 		}
-		// Block self-rating across rotated keys of the same identity!
-		if issRoot == subRoot {
+		if lp != "" {
+			rootSet[lp] = struct{}{}
+		}
+	}
+	return rootSet
+}
+
+func toPreparedEdge(a Attestation, in RoleComputeInput) (preparedEdge, bool) {
+	if SubjectRoleFor(a.Role) != in.TargetSubjectRole {
+		return preparedEdge{}, false
+	}
+	if a.EvidenceKind == EvidenceUnilateralFault && in.RefutedDeals[strings.TrimSpace(a.DealID)] {
+		return preparedEdge{}, false
+	}
+	if in.NowUnix > 0 && a.Timestamp > in.NowUnix+MaxClockSkewSec {
+		return preparedEdge{}, false
+	}
+	ont := NormalizeOntologyID(a.OntologyID)
+	if in.TargetOntology != GlobalOntologyID && ont != in.TargetOntology && ont != GlobalOntologyID {
+		return preparedEdge{}, false
+	}
+	iss := strings.ToLower(strings.TrimSpace(a.IssuerPub))
+	sub := strings.ToLower(strings.TrimSpace(a.SubjectPub))
+	if iss == "" || sub == "" || iss == sub {
+		return preparedEdge{}, false
+	}
+	issRoot, subRoot := iss, sub
+	if in.Lineage != nil {
+		issRoot = in.Lineage.RootOf(iss)
+		subRoot = in.Lineage.RootOf(sub)
+	}
+	if issRoot == subRoot {
+		return preparedEdge{}, false
+	}
+	volBP := VolumeWeightBP(a.SettledSats)
+	if volBP <= 0 {
+		return preparedEdge{}, false
+	}
+	age := max(int64(0), in.NowUnix-a.Timestamp)
+	decayBP := DecayWeightBP(age, in.HalfLifeSec)
+	if decayBP <= 0 {
+		return preparedEdge{}, false
+	}
+	a.Scores.CompositeBP = ComputeComposite6D(
+		a.Scores.AccBP, a.Scores.ConsBP, a.Scores.DispBP,
+		a.Scores.PredBP, a.Scores.CollabBP, a.Scores.ProvBP,
+	)
+	isSlash := a.Scores.CompositeBP < 4000 || a.Scores.DispBP < DefaultSlashDisputeBP || a.EvidenceKind == EvidenceUnilateralFault
+	return preparedEdge{
+		att:         a,
+		issuerRoot:  issRoot,
+		subjectRoot: subRoot,
+		volBP:       volBP,
+		decayBP:     decayBP,
+		pairDampBP:  MaxBP,
+		isSlash:     isSlash,
+	}, true
+}
+
+func prepareRoleEdges(in RoleComputeInput) ([]preparedEdge, []string, map[string]int) {
+	rootSet := seedRootSet(in.SelfPub, in.PinnedPeers, in.Lineage)
+	var candidates []preparedEdge
+	for _, a := range in.Attestations {
+		ed, ok := toPreparedEdge(a, in)
+		if !ok {
 			continue
 		}
-		volBP := VolumeWeightBP(a.SettledSats)
-		if volBP <= 0 {
-			continue
-		}
-		age := int64(0)
-		if nowUnix > a.Timestamp {
-			age = nowUnix - a.Timestamp
-		}
-		decayBP := DecayWeightBP(age, halfLifeSec)
-		if decayBP <= 0 {
-			continue
-		}
-		a.Scores.CompositeBP = ComputeComposite6D(
-			a.Scores.AccBP, a.Scores.ConsBP, a.Scores.DispBP,
-			a.Scores.PredBP, a.Scores.CollabBP, a.Scores.ProvBP,
-		)
-		isSlash := a.Scores.CompositeBP < 4000 || a.Scores.DispBP < DefaultSlashDisputeBP || a.EvidenceKind == EvidenceUnilateralFault
-		candidates = append(candidates, preparedEdge{
-			att:         a,
-			issuerRoot:  issRoot,
-			subjectRoot: subRoot,
-			volBP:       volBP,
-			decayBP:     decayBP,
-			pairDampBP:  MaxBP,
-			isSlash:     isSlash,
-		})
-		rootSet[issRoot] = struct{}{}
-		rootSet[subRoot] = struct{}{}
+		candidates = append(candidates, ed)
+		rootSet[ed.issuerRoot] = struct{}{}
+		rootSet[ed.subjectRoot] = struct{}{}
 	}
 
-	// Deterministic ordering for pairwise diminishing returns: highest settled volume first, then newest.
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].volBP != candidates[j].volBP {
 			return candidates[i].volBP > candidates[j].volBP
@@ -263,7 +299,6 @@ func prepareRoleEdges(
 	posRank := make(map[pairKey]int, len(candidates))
 	for i := range candidates {
 		if candidates[i].isSlash {
-			// Never damp verified slashes/disputes after a bait deal!
 			candidates[i].pairDampBP = MaxBP
 			continue
 		}

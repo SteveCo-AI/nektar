@@ -78,6 +78,26 @@ func isValidShardRune(c rune) bool {
 		c == '.' || c == '_' || c == '/' || c == '-'
 }
 
+// IsPrivilegedSchemaShard reports whether shard lives in the ontology (`ont-*`) or
+// cross-ontology bridge (`bridge-*`) namespaces that compile into Mangle reasoning rules.
+func IsPrivilegedSchemaShard(shard string) bool {
+	s := strings.ToLower(strings.TrimSpace(shard))
+	return strings.HasPrefix(s, OntologyRepoPrefix) || strings.HasPrefix(s, BridgeRepoPrefix)
+}
+
+// ValidateExternalImportShardName enforces safe shard names for untrusted external
+// capsule and peer-pack imports, blocking both reserved system shards and privileged
+// `ont-*` / `bridge-*` rule namespaces.
+func ValidateExternalImportShardName(shard string) error {
+	if err := ValidateShardName(shard, false); err != nil {
+		return err
+	}
+	if IsPrivilegedSchemaShard(shard) {
+		return fmt.Errorf("memory: untrusted external import cannot target privileged ontology/bridge shard %q", shard)
+	}
+	return nil
+}
+
 // ValidateShardName enforces safe, bounded shard names and blocks external access to reserved system shards.
 func ValidateShardName(shard string, allowSystem bool) error {
 	s := strings.TrimSpace(shard)

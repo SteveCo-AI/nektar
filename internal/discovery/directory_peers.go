@@ -624,6 +624,9 @@ func (s *Service) importPeerPacks(ctx context.Context, peer PeerInfo, wantAll bo
 		if !wantAll && !packMatches(pk.Domains, wantDom) {
 			continue
 		}
+		if pk.Shard != "" && memory.ValidateExternalImportShardName(pk.Shard) != nil {
+			continue
+		}
 		raw, err := s.FetchRemoteChirpMulti(ctx, bases, pk.ChirpURL)
 		if err != nil {
 			continue

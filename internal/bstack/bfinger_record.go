@@ -26,6 +26,7 @@ import (
 	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/pushdrop"
 	"github.com/lightwebinc/bcommon/record"
+	"github.com/lightwebinc/bcommon/verify"
 	fingermod "github.com/lightwebinc/bfinger/module"
 
 	"github.com/kryptokrates/nektar/internal/core"
@@ -370,19 +371,21 @@ func DecodeBfingerTokenScript(s *script.Script, expectedIdentity *ec.PublicKey) 
 	return c, nil
 }
 
+func bfingerCarrierClassify(payload []byte) (bool, error) {
+	if !record.Claims(payload, BfingerMagic) {
+		return false, nil
+	}
+	_, dErr := DecodeBfingerRecord(payload)
+	return true, dErr
+}
+
 // DecodeBfingerCarrierTx decodes and verifies a `bfr\x01` unmined carrier transaction.
 func DecodeBfingerCarrierTx(tx *transaction.Transaction) (*BfingerRecord, [32]byte, error) {
 	var zero [32]byte
 	if tx == nil {
 		return nil, zero, errors.New("bfinger carrier: nil tx")
 	}
-	out, err := carrier.Decode(tx, func(payload []byte) (bool, error) {
-		if !record.Claims(payload, BfingerMagic) {
-			return false, nil
-		}
-		_, dErr := DecodeBfingerRecord(payload)
-		return true, dErr
-	})
+	out, err := carrier.Decode(tx, bfingerCarrierClassify)
 	if err != nil {
 		return nil, zero, fmt.Errorf("bfinger carrier: %w", err)
 	}
@@ -433,9 +436,11 @@ func VerifyBfingerLookupOutputsWithTracker(
 		mined bool
 	}
 	type parsedCarrier struct {
-		txid string
-		c    [32]byte
-		rec  *BfingerRecord
+		txid    string
+		c       [32]byte
+		rec     *BfingerRecord
+		rawBeef []byte
+		vout    uint32
 	}
 	var tok *parsedToken
 	carriersByC := make(map[[32]byte]parsedCarrier, len(rawBEEFs))
@@ -475,10 +480,16 @@ func VerifyBfingerLookupOutputsWithTracker(
 			}
 		}
 		if rec, c, cErr := DecodeBfingerCarrierTx(tx); cErr == nil {
+			var vout uint32
+			if co, dErr := carrier.Decode(tx, bfingerCarrierClassify); dErr == nil && co != nil {
+				vout = co.OutputIndex
+			}
 			carriersByC[c] = parsedCarrier{
-				txid: tx.TxID().String(),
-				c:    c,
-				rec:  rec,
+				txid:    tx.TxID().String(),
+				c:       c,
+				rec:     rec,
+				rawBeef: raw,
+				vout:    vout,
 			}
 		}
 	}
@@ -491,6 +502,32 @@ func VerifyBfingerLookupOutputsWithTracker(
 	}
 	if !bytes.Equal(cur.rec.IdentityKey[:], idBytes) {
 		return nil, errors.New("bfinger verify: carrier identityKey mismatch")
+	}
+	if tracker != nil {
+		spec := verify.CarrierSpec{
+			Params:   BfingerCarrierParams,
+			Classify: bfingerCarrierClassify,
+			IdentityOf: func(payload []byte) ([]byte, error) {
+				r, dErr := DecodeBfingerRecord(payload)
+				if dErr != nil {
+					return nil, dErr
+				}
+				return r.IdentityKey[:], nil
+			},
+			Expect: func(payload []byte) (verify.Code, string) {
+				r, dErr := DecodeBfingerRecord(payload)
+				if dErr != nil {
+					return verify.RefusedDecode, dErr.Error()
+				}
+				if !bytes.Equal(r.IdentityKey[:], idBytes) {
+					return verify.RefusedKeyDerive, "bfinger carrier identityKey mismatch"
+				}
+				return "", ""
+			},
+		}
+		if _, code, reason, _ := verify.VerifyCarrier(ctx, []verify.Item{{Beef: cur.rawBeef, OutputIndex: cur.vout}}, tok.c, "bfinger-carrier", spec, tracker); code != verify.Verified {
+			return nil, fmt.Errorf("bfinger verify: carrier SPV check failed (%s): %s", code, reason)
+		}
 	}
 	if cur.rec.Seq >= 2 {
 		if prev, hasPrev := carriersByC[cur.rec.Prev]; hasPrev {

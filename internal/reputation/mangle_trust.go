@@ -34,7 +34,7 @@ func EvaluateMangleTrust(
 
 	var b strings.Builder
 	writeTrustProgramDecls(&b, ont)
-	writeTrustProgramFacts(&b, ont, vectors, bonds, contradictions, operatorPreferred, operatorBlocked)
+	writeTrustProgramFacts(&b, vectors, bonds, contradictions, operatorPreferred, operatorBlocked)
 	writeTrustProgramRules(&b, th)
 
 	derived, err := reasoning.EvalDatalog(b.String())
@@ -66,7 +66,6 @@ func writeTrustProgramDecls(b *strings.Builder, ont string) {
 
 func writeTrustProgramFacts(
 	b *strings.Builder,
-	targetOnt string,
 	vectors []Vector6D,
 	bonds []PeerBondInfo,
 	contradictions []ContradictionRecord,
@@ -82,6 +81,20 @@ func writeTrustProgramFacts(
 		return lp
 	}
 
+	writeVectorFacts(b, vectors, addPeer)
+	writeBondAndOverrideFacts(b, bonds, contradictions, operatorPreferred, operatorBlocked, addPeer)
+
+	peers := make([]string, 0, len(peerSet))
+	for p := range peerSet {
+		peers = append(peers, p)
+	}
+	sort.Strings(peers)
+	for _, p := range peers {
+		fmt.Fprintf(b, "known_peer(%s).\n", strconv.Quote(p))
+	}
+}
+
+func writeVectorFacts(b *strings.Builder, vectors []Vector6D, addPeer func(string) string) {
 	vecs := append([]Vector6D(nil), vectors...)
 	sort.Slice(vecs, func(i, j int) bool {
 		if vecs[i].SubjectPub != vecs[j].SubjectPub {
@@ -98,9 +111,6 @@ func writeTrustProgramFacts(
 			continue
 		}
 		vOnt := NormalizeOntologyID(v.OntologyID)
-		if vOnt == GlobalOntologyID && targetOnt != GlobalOntologyID {
-			// Project global fallback only when ontology-specific row is evaluated alongside targetOnt.
-		}
 		pred := "peer_seller_rep"
 		if SubjectRoleFor(v.SubjectRole) == SubjectRoleBuyer {
 			pred = "peer_buyer_rep"
@@ -119,7 +129,16 @@ func writeTrustProgramFacts(
 			ClampBP(v.EigenTrustBP), ClampBP(v.CompositeBP), trustedObs,
 		)
 	}
+}
 
+func writeBondAndOverrideFacts(
+	b *strings.Builder,
+	bonds []PeerBondInfo,
+	contradictions []ContradictionRecord,
+	operatorPreferred []string,
+	operatorBlocked []string,
+	addPeer func(string) string,
+) {
 	bList := append([]PeerBondInfo(nil), bonds...)
 	sort.Slice(bList, func(i, j int) bool { return bList[i].Pub < bList[j].Pub })
 	for _, pb := range bList {
@@ -135,13 +154,11 @@ func writeTrustProgramFacts(
 	}
 
 	for _, c := range contradictions {
-		pub := addPeer(c.PeerPub)
-		if pub == "" {
-			continue
+		if pub := addPeer(c.PeerPub); pub != "" {
+			fmt.Fprintf(b, "peer_contradiction(%s, %s, %d).\n",
+				strconv.Quote(pub), strconv.Quote(NormalizeOntologyID(c.OntologyID)), c.Seq,
+			)
 		}
-		fmt.Fprintf(b, "peer_contradiction(%s, %s, %d).\n",
-			strconv.Quote(pub), strconv.Quote(NormalizeOntologyID(c.OntologyID)), c.Seq,
-		)
 	}
 	for _, p := range operatorPreferred {
 		if lp := addPeer(p); lp != "" {
@@ -152,15 +169,6 @@ func writeTrustProgramFacts(
 		if lp := addPeer(p); lp != "" {
 			fmt.Fprintf(b, "operator_blocked(%s).\n", strconv.Quote(lp))
 		}
-	}
-
-	peers := make([]string, 0, len(peerSet))
-	for p := range peerSet {
-		peers = append(peers, p)
-	}
-	sort.Strings(peers)
-	for _, p := range peers {
-		fmt.Fprintf(b, "known_peer(%s).\n", strconv.Quote(p))
 	}
 }
 

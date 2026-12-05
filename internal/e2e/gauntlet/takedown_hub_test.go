@@ -187,7 +187,7 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 
 func firstHubOfferTxID(t *testing.T, ctx context.Context, h *gauntletNode, domain string) string {
 	t.Helper()
-	qBytes, _ := json.Marshal(map[string]any{"kind": "offers", "domain": domain})
+	qBytes, _ := json.Marshal(map[string]any{"kind": bstack.KindPeer, "domain": domain})
 	ans, err := h.hubNode.Lookup(ctx, &lookup.LookupQuestion{
 		Service: bstack.LookupService,
 		Query:   qBytes,
@@ -202,7 +202,7 @@ func firstHubOfferTxID(t *testing.T, ctx context.Context, h *gauntletNode, domai
 
 func countHubOffersForDomain(t *testing.T, ctx context.Context, h *gauntletNode, domain string) int {
 	t.Helper()
-	qBytes, _ := json.Marshal(map[string]any{"kind": "offers", "domain": domain})
+	qBytes, _ := json.Marshal(map[string]any{"kind": bstack.KindPeer, "domain": domain})
 	ans, err := h.hubNode.Lookup(ctx, &lookup.LookupQuestion{
 		Service: bstack.LookupService,
 		Query:   qBytes,

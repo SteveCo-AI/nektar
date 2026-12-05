@@ -336,6 +336,50 @@ func tryEntailClaim(literal string, verifiedFrags []fetchedFrag, rules []Committ
 	return step, true
 }
 
+// IsReservedSystemPredicate reports whether a Mangle predicate symbol is reserved
+// for runtime-injected consensus time, deontic enforcement, or consistency checks
+// and must never be asserted directly by raw fragment text or custom mangleRule heads.
+func IsReservedSystemPredicate(symbol string) bool {
+	switch strings.ToLower(strings.TrimSpace(symbol)) {
+	case "consensus_time", "consensus_height", "permitted", "prohibited", "obligated",
+		"deontic_violation", "ontology_conflict", "trust_score":
+		return true
+	default:
+		return false
+	}
+}
+
+// SanitizeFragmentTextForMangle strips reserved system-predicate ground atoms from raw
+// fragment plaintext so untrusted or user-authored text cannot spoof consensus_time/height
+// or deontic predicates. When quarantineLogicalFacts is true (e.g. tainted market/imported
+// fragments or NMU GradeMismatch fragments), all raw Mangle ground facts and N-Triples
+// lines are also stripped from Mangle EDB extraction while preserving prose lines.
+func SanitizeFragmentTextForMangle(raw string, quarantineLogicalFacts bool) string {
+	if raw == "" {
+		return ""
+	}
+	var kept []string
+	changed := false
+	for line := range strings.SplitSeq(raw, "\n") {
+		if atom, ok := ParseGroundFact(line); ok {
+			if IsReservedSystemPredicate(atom.Predicate.Symbol) || quarantineLogicalFacts {
+				changed = true
+				continue
+			}
+		} else if quarantineLogicalFacts {
+			if _, ok := ParseNTripleLine(line); ok {
+				changed = true
+				continue
+			}
+		}
+		kept = append(kept, line)
+	}
+	if !changed {
+		return raw
+	}
+	return strings.Join(kept, "\n")
+}
+
 func extractCommittedFacts(frags []fetchedFrag) []CommittedFact {
 	var facts []CommittedFact
 	for _, vf := range frags {

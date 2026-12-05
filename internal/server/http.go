@@ -125,6 +125,10 @@ type App struct {
 	oauthRegIPs       map[string][]int64
 	oauthRegLastPrune int64
 
+	freeBoxMu        sync.Mutex
+	freeBoxIPs       map[string][]int64
+	freeBoxLastPrune int64
+
 	oauthMu      sync.Mutex
 	oauthClients map[string]oauthClient
 	oauthCodes   map[string]oauthCode
@@ -312,6 +316,7 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		pairCodes:       make(map[string]pairTicket),
 		faucetIPs:       make(map[string][]int64),
 		oauthRegIPs:     make(map[string][]int64),
+		freeBoxIPs:      make(map[string][]int64),
 		oauthClients:    make(map[string]oauthClient),
 		oauthCodes:      make(map[string]oauthCode),
 		oauthTokens:     make(map[string]oauthAccessToken),
@@ -359,6 +364,9 @@ func (a *App) Close() {
 		}
 		if a.stopCh != nil {
 			close(a.stopCh)
+		}
+		if a.proxyTransport != nil {
+			a.proxyTransport.CloseIdleConnections()
 		}
 		a.bgWG.Wait()
 	})

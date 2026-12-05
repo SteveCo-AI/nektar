@@ -1208,12 +1208,29 @@ type importCapsuleReq struct {
 
 func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq) (*CapsuleImportResult, error) {
 	cap := req.capObj
-	targetRepo := req.targetRepo
-	if strings.TrimSpace(targetRepo) == "" {
+	explicitTarget := strings.TrimSpace(req.targetRepo)
+	targetRepo := explicitTarget
+	if targetRepo == "" {
 		targetRepo = cap.Repo
 	}
 	if err := ValidateShardName(targetRepo, false); err != nil {
 		return nil, err
+	}
+	if IsPrivilegedSchemaShard(targetRepo) {
+		var selfPub string
+		if s.Chain() != nil {
+			selfPub = strings.ToLower(strings.TrimSpace(s.Chain().IdentityPubHex()))
+		}
+		foreign := cap.GenesisPub != "" && selfPub != "" && !strings.EqualFold(cap.GenesisPub, selfPub)
+		if !foreign && len(cap.Commits) > 0 && selfPub != "" {
+			if ap := strings.TrimSpace(cap.Commits[len(cap.Commits)-1].AuthorPub); ap != "" && !strings.EqualFold(ap, selfPub) {
+				foreign = true
+			}
+		}
+		operatorExplicit := explicitTarget != "" && req.principal != nil && req.principal.Level >= 100
+		if foreign && !operatorExplicit {
+			return nil, ValidateExternalImportShardName(targetRepo)
+		}
 	}
 	dstBranch, err := memrepo.NormalizeBranch(req.targetBranch)
 	if err != nil {

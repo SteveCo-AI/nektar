@@ -288,13 +288,40 @@ func (s *Service) backfillOntologyRegistry(reg map[string]DomainOntologyInfo, id
 	}
 }
 
+// isTrustedSchemaRepo reports whether an `ont-*` or `bridge-*` repo was authored locally
+// (HEAD commit signed by this node's identity) rather than imported from an untrusted third party.
+func (s *Service) isTrustedSchemaRepo(repo string) bool {
+	if s == nil || s.db == nil {
+		return false
+	}
+	if s.Chain() == nil {
+		return true
+	}
+	selfPub := strings.ToLower(strings.TrimSpace(s.Chain().IdentityPubHex()))
+	if selfPub == "" {
+		return true
+	}
+	br, err := s.db.GetMemBranch(repo, memrepo.DefaultBranch)
+	if err != nil || br.HeadCommit == "" {
+		return false
+	}
+	c, err := s.db.GetMemCommit(br.HeadCommit)
+	if err != nil {
+		return false
+	}
+	if strings.TrimSpace(c.AuthorPub) == "" {
+		return false
+	}
+	return strings.EqualFold(c.AuthorPub, selfPub)
+}
+
 func (s *Service) scanOntologyCandidates(ctx context.Context, reg map[string]DomainOntologyInfo, key string) (*jevgraph.CompiledOntology, *DomainOntologyInfo, bool) {
 	candidates := []string{key}
 	if !strings.HasPrefix(key, OntologyRepoPrefix) {
 		candidates = append(candidates, OntologyRepoPrefix+sanitizeSlug(key))
 	}
 	for _, cand := range candidates {
-		if ValidateShardName(cand, false) != nil {
+		if ValidateShardName(cand, false) != nil || !s.isTrustedSchemaRepo(cand) {
 			continue
 		}
 		if compiled, info, err := s.readOntologyFromRepo(ctx, cand); err == nil {
@@ -312,7 +339,7 @@ func (s *Service) scanAllOntologyRepos(ctx context.Context, reg map[string]Domai
 		return nil, nil, false
 	}
 	for _, r := range allRepos {
-		if !strings.HasPrefix(r, OntologyRepoPrefix) {
+		if !strings.HasPrefix(r, OntologyRepoPrefix) || !s.isTrustedSchemaRepo(r) {
 			continue
 		}
 		compiled, info, rErr := s.readOntologyFromRepo(ctx, r)
@@ -340,7 +367,7 @@ func listRegistryRepos[T any](ctx context.Context, s *Service, spec registryRepo
 	byID := make(map[string]T)
 	if repos, err := s.db.ListAllMemRepos(); err == nil {
 		for _, r := range repos {
-			if !strings.HasPrefix(r, spec.prefix) {
+			if !strings.HasPrefix(r, spec.prefix) || !s.isTrustedSchemaRepo(r) {
 				continue
 			}
 			if info, rErr := spec.readInfo(ctx, r); rErr == nil && info != nil {

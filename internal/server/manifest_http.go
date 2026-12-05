@@ -80,6 +80,17 @@ func (a *App) registerAppManifestRoutes(mux *http.ServeMux) {
 			})
 		})
 		mux.HandleFunc("GET /.well-known/metanet-handles/resolve", func(w http.ResponseWriter, r *http.Request) {
+			if a.disc != nil {
+				// Check registered handles on this host first, then delegate to mounted Hub handler if needed.
+				handle := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("handle")))
+				dom := strings.ToLower(strings.TrimSpace(r.Host))
+				if handle != "" && dom != "" {
+					if _, ok := a.disc.LookupRegisteredHandle(handle + "@" + dom); ok {
+						a.disc.WellKnownHandleHandler(dom, "")(w, r)
+						return
+					}
+				}
+			}
 			if a.cfg.Hub != nil {
 				a.cfg.Hub.Handler().ServeHTTP(w, r)
 				return
@@ -90,6 +101,19 @@ func (a *App) registerAppManifestRoutes(mux *http.ServeMux) {
 			}
 			http.NotFound(w, r)
 		})
+		mux.Handle("POST /.well-known/metanet-handles/register", a.withBRC104Optional(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if a.disc == nil {
+				http.NotFound(w, r)
+				return
+			}
+			authCaller := func(req *http.Request) (string, bool) {
+				if who := brc104CallerFrom(req.Context()); who != nil && who.Hex != "" {
+					return who.Hex, true
+				}
+				return "", false
+			}
+			a.disc.WellKnownHandleRegisterHandler("", "", authCaller)(w, r)
+		})))
 	} else {
 		mux.HandleFunc("GET /manifest.json", serveAsset("manifest.json", "application/manifest+json; charset=utf-8"))
 	}

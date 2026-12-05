@@ -28,7 +28,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/sandbox"
 	"github.com/kryptokrates/nektar/internal/server"
-	"github.com/kryptokrates/nektar/internal/spendpolicy"
 	"github.com/kryptokrates/nektar/internal/store"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -340,6 +339,10 @@ func openDressNode(
 	return dn, nil
 }
 
+func base58Encode25(raw21 []byte) string {
+	return base58.Encode(append(raw21, core.DSHA256(raw21)[:4]...))
+}
+
 func sha256FileHex(p string) string {
 	raw, err := os.ReadFile(p)
 	if err != nil {
@@ -381,7 +384,12 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 		return checks, "", err
 	}
 	ga, err := testNode.mem.GroundedAnswer(ctx, memory.GroundedAnswerInput{
-		Claims: []reasoning.Claim{{Text: "Testnet isolation probe fact 42.", Cites: []reasoning.FragmentRef{{Shard: "iso", Seq: rem.Seq}}}},
+		AllowUnanchoredDraft: true,
+		Claims: []reasoning.Claim{{
+			Text:   "Testnet isolation probe fact 42.",
+			Cites:  []reasoning.FragmentRef{{Shard: "iso", Seq: rem.Seq}},
+			Quotes: []reasoning.QuoteCite{{Shard: "iso", Seq: rem.Seq, Quote: "Testnet isolation probe fact 42."}},
+		}},
 	})
 	if err != nil || ga.ReceiptToken == "" {
 		return checks, "", fmt.Errorf("mint testnet receipt: %w", err)

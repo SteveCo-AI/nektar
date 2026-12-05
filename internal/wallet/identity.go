@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -173,6 +174,15 @@ func ValidateAndNormalizeIdentityJSON(rawJSON []byte, mainnet bool, strictNetwor
 // contention-free atomic SQLite writes) plus a dedicated read-only WAL reader pool (MaxOpenConns=16)
 // for lock-free concurrent Balance / ListUTXOs / ListRecentActions queries under heavy write load.
 func openPureGoSQLite(ctx context.Context, dbPath string, inMemory bool) (*sql.DB, *sql.DB, error) {
+	lowMem := strings.TrimSpace(os.Getenv("NEKTAR_LOW_MEM")) == "1"
+	writerCacheKB := -16000
+	readerCacheKB := -4000
+	mmapBytes := 67108864
+	if lowMem {
+		writerCacheKB = -8000
+		readerCacheKB = -2000
+		mmapBytes = 0
+	}
 	var dsn string
 	isMem := inMemory || dbPath == "" || dbPath == ":memory:"
 	if isMem {
@@ -182,8 +192,10 @@ func openPureGoSQLite(ctx context.Context, dbPath string, inMemory bool) (*sql.D
 			return nil, nil, fmt.Errorf("wallet: mkdir db dir: %w", err)
 		}
 		dsn = fmt.Sprintf(
-			"file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-64000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(134217728)&_pragma=wal_autocheckpoint(4000)&_pragma=journal_size_limit(67108864)",
+			"file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=cache_size(%d)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(%d)&_pragma=wal_autocheckpoint(4000)&_pragma=journal_size_limit(67108864)",
 			filepath.ToSlash(dbPath),
+			writerCacheKB,
+			mmapBytes,
 		)
 	}
 
@@ -212,12 +224,15 @@ func openPureGoSQLite(ctx context.Context, dbPath string, inMemory bool) (*sql.D
 	readDB := sqlDB
 	if !isMem {
 		roDSN := fmt.Sprintf(
-			"file:%s?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)&_pragma=mmap_size(134217728)",
+			"file:%s?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(%d)&_pragma=mmap_size(%d)",
 			filepath.ToSlash(dbPath),
+			readerCacheKB,
+			mmapBytes,
 		)
 		if rdb, rErr := sql.Open("sqlite", roDSN); rErr == nil {
-			rdb.SetMaxOpenConns(16)
-			rdb.SetMaxIdleConns(16)
+			rdb.SetMaxOpenConns(4)
+			rdb.SetMaxIdleConns(2)
+			rdb.SetConnMaxIdleTime(2 * time.Minute)
 			if rdb.PingContext(ctx) == nil {
 				readDB = rdb
 			} else {

@@ -392,38 +392,56 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Step 3: Real-money HTTP 402 BRC-105 + synchronous ARC broadcast + BRC-29 internalization (including atomic multi-payee RoyaltySplits).
-	challenge := map[string]any{
-		"skill":         entry.Name,
-		"version":       entry.Version,
-		"commitHash":    entry.CommitHash,
-		"executionMode": entry.Manifest.EffectiveExecutionMode(),
-	}
-	txid, paidSats, payerPubHex, ok := a.verifyBRC105PaymentWithSplits(w, r, "skill:"+entry.Name, entry.Manifest.CallPriceSats, entry.Manifest.RoyaltySplits, challenge)
-	if !ok {
-		return
+	// Step 3: Verify payment cryptographically BEFORE decrypting/running WASM, but defer broadcast &
+	// internalization until execution succeeds and yields a valid signed nektarx1.* receipt so a
+	// trapping or schema-failing Box NEVER drains buyer sats! Free 0-sat trial Boxes bypass BRC-105
+	// behind strict per-IP /64 rate limiting.
+	var (
+		prep        *preparedBRC105Payment
+		txid        string
+		paidSats    uint64
+		payerPubHex string
+	)
+	if entry.Manifest.CallPriceSats == 0 {
+		if !allowRateLimitedIP(&a.freeBoxMu, a.freeBoxIPs, &a.freeBoxLastPrune, extractClientIP(r), ipRateLimit{limit: 30, windowSec: 60}) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error":  "rate_limited",
+				"reason": "free 0-sat box trial rate limit exceeded; retry shortly",
+			})
+			return
+		}
+		txid = "free:" + inputHash[:16]
+		if who := brc104CallerFrom(r.Context()); who != nil {
+			payerPubHex = strings.ToLower(strings.TrimSpace(who.Hex))
+		}
+	} else {
+		challenge := map[string]any{
+			"skill":         entry.Name,
+			"version":       entry.Version,
+			"commitHash":    entry.CommitHash,
+			"executionMode": entry.Manifest.EffectiveExecutionMode(),
+		}
+		var payOK bool
+		prep, payOK = a.prepareBRC105PaymentWithSplits(w, r, "skill:"+entry.Name, entry.Manifest.CallPriceSats, entry.Manifest.RoyaltySplits, challenge)
+		if !payOK {
+			return
+		}
+		txid = prep.txid
+		paidSats = prep.price
+		payerPubHex = prep.senderLower
 	}
 
-	// Step 3b: Decrypt `.wasm.enc` ONLY after payment is verified!
+	// Step 3b: Decrypt `.wasm.enc` ONLY after payment (or free-trial rate limit) is verified!
 	wasmBytes, err := a.mem.DecryptPublishedSkillWasm(r.Context(), entry)
 	if err != nil {
+		a.abortPreparedBRC105Payment(prep, "skill_load_failed")
 		a.writeHostedSkillLoadError(w, err)
 		return
 	}
 	defer clear(wasmBytes)
-	if a.mem.DB() != nil && paidSats > 0 {
-		if eErr := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
-			Kind:      "skill_sell",
-			SatsDelta: int64(paidSats),
-			Shard:     entry.Shard,
-			DealID:    "skill:" + txid,
-			CreatedAt: time.Now().Unix(),
-		}); eErr != nil {
-			log.Printf("server: record hosted box sell economics tx=%s: %v", txid, eErr)
-		}
-	}
 
-	// Step 4: Execute inside pure-Go wazero sandbox, scrub/validate output, and sign nektarx1.* Receipt v2.
+	// Step 4: Execute inside pure-Go wazero sandbox, scrub/validate output, sign nektarx1.* Receipt v2,
+	// and commit/broadcast payment ONLY on verified execution success.
 	a.executeAndRespondHostedSkill(w, r, hostedExecParams{
 		entry:       entry,
 		wasmBytes:   wasmBytes,
@@ -432,6 +450,7 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 		txid:        txid,
 		paidSats:    paidSats,
 		buyerPubHex: payerPubHex,
+		prepPay:     prep,
 	})
 }
 
@@ -443,6 +462,7 @@ type hostedExecParams struct {
 	txid        string
 	paidSats    uint64
 	buyerPubHex string
+	prepPay     *preparedBRC105Payment
 }
 
 func (a *App) writeHostedSkillLoadError(w http.ResponseWriter, err error) {
@@ -469,6 +489,7 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 	entry, wasmBytes, inputBytes, inputHash, txid, paidSats := p.entry, p.wasmBytes, p.inputBytes, p.inputHash, p.txid, p.paidSats
 	signPub, _, sErr := a.mem.SkillSignDigest(r.Context(), make([]byte, 32))
 	if sErr != nil {
+		a.abortPreparedBRC105Payment(p.prepPay, "receipt_sign_failed")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error":  "receipt_sign_failed",
 			"reason": sErr.Error(),
@@ -494,6 +515,7 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 		},
 	})
 	if err != nil {
+		a.abortPreparedBRC105Payment(p.prepPay, "skill_execution_failed")
 		sr := policy.Scrub(err.Error())
 		reason := sr.SanitizedText
 		if len(sr.BlockedRules) > 0 || reason == "" {
@@ -507,6 +529,25 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 			"reason": reason,
 		})
 		return
+	}
+	if p.prepPay != nil {
+		committedTxID, committedPaid, _, commitOK := a.commitPreparedBRC105Payment(w, r, p.prepPay)
+		if !commitOK {
+			return
+		}
+		txid = committedTxID
+		paidSats = committedPaid
+		if a.mem.DB() != nil && paidSats > 0 {
+			if eErr := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+				Kind:      "skill_sell",
+				SatsDelta: int64(paidSats),
+				Shard:     entry.Shard,
+				DealID:    "skill:" + txid,
+				CreatedAt: time.Now().Unix(),
+			}); eErr != nil {
+				log.Printf("server: record hosted box sell economics tx=%s: %v", txid, eErr)
+			}
+		}
 	}
 	resp := HostedSkillInvokeResponse{
 		OK:            true,
@@ -522,6 +563,8 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 		Receipt:       execRes.Receipt,
 		ElapsedMs:     execRes.ElapsedMs,
 	}
-	a.storeCachedSkillExec(txid, inputHash, resp)
+	if p.prepPay != nil {
+		a.storeCachedSkillExec(txid, inputHash, resp)
+	}
 	writeJSON(w, http.StatusOK, resp)
 }

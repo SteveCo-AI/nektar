@@ -16,9 +16,8 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
-	"github.com/kryptokrates/nektar/internal/market"
-	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/server"
 	"github.com/kryptokrates/nektar/internal/spendpolicy"
 )
 
@@ -99,35 +98,23 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 	_, err = spendpolicy.ApprovePolicyPreset(sellerBad.mem.DB(), sellerBad.eng.Policy(), "seller", nil, "gauntlet")
 	require.NoError(t, err)
 
-	_, err = sellerGood.mem.Remember(ctx, memory.RememberInput{
-		Shard:      "good/capsule",
-		Text:       "Clean European energy research.",
-		Source:     "good",
-		AutoAnchor: true,
-	})
-	require.NoError(t, err)
-	_, err = sellerGood.broker.ArmSell(ctx, market.SellInput{
-		Shard:     "good/capsule",
-		Domains:   []string{"science"},
+	_, err = sellerGood.app.Toolbox().ExecPublishSkill(ctx, server.PublishSkillToolInput{
+		Name:      "clean-science-box",
+		Version:   "1.0.0",
+		Demo:      true,
 		PriceSats: 120,
-		AllowRaw:  true,
+		Domains:   []string{"science"},
 	})
 	require.NoError(t, err)
 	goodTxID := firstHubOfferTxID(t, ctx, hub1, "science")
 	require.NotEmpty(t, goodTxID)
 
-	_, err = sellerBad.mem.Remember(ctx, memory.RememberInput{
-		Shard:      "bad/capsule",
-		Text:       "Abusive contraband listing.",
-		Source:     "bad",
-		AutoAnchor: true,
-	})
-	require.NoError(t, err)
-	_, err = sellerBad.broker.ArmSell(ctx, market.SellInput{
-		Shard:     "bad/capsule",
-		Domains:   []string{"contraband"},
+	_, err = sellerBad.app.Toolbox().ExecPublishSkill(ctx, server.PublishSkillToolInput{
+		Name:      "abusive-contraband-box",
+		Version:   "1.0.0",
+		Demo:      true,
 		PriceSats: 120,
-		AllowRaw:  true,
+		Domains:   []string{"contraband"},
 	})
 	require.NoError(t, err)
 	badTxID := firstHubOfferTxID(t, ctx, hub1, "contraband")
@@ -187,7 +174,7 @@ func TestGauntlet5_DualHubGASPSyncAndEUTakedownWithoutResurrection(t *testing.T)
 
 func firstHubOfferTxID(t *testing.T, ctx context.Context, h *gauntletNode, domain string) string {
 	t.Helper()
-	qBytes, _ := json.Marshal(map[string]any{"kind": bstack.KindPeer, "domain": domain})
+	qBytes, _ := json.Marshal(map[string]any{"kind": bstack.KindBox, "domain": domain})
 	ans, err := h.hubNode.Lookup(ctx, &lookup.LookupQuestion{
 		Service: bstack.LookupService,
 		Query:   qBytes,
@@ -202,7 +189,7 @@ func firstHubOfferTxID(t *testing.T, ctx context.Context, h *gauntletNode, domai
 
 func countHubOffersForDomain(t *testing.T, ctx context.Context, h *gauntletNode, domain string) int {
 	t.Helper()
-	qBytes, _ := json.Marshal(map[string]any{"kind": bstack.KindPeer, "domain": domain})
+	qBytes, _ := json.Marshal(map[string]any{"kind": bstack.KindBox, "domain": domain})
 	ans, err := h.hubNode.Lookup(ctx, &lookup.LookupQuestion{
 		Service: bstack.LookupService,
 		Query:   qBytes,

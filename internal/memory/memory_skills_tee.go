@@ -219,8 +219,22 @@ func (s *Service) PublishTEESkill(ctx context.Context, in PublishTEESkillInput) 
 	if name == "" {
 		return nil, errors.New("memory: skill name is required")
 	}
-	if in.CallPriceSats == 0 {
-		return nil, errors.New("memory: callPriceSats must be > 0 for Pay-Per-Call TEE skills")
+	execMode := strings.ToLower(strings.TrimSpace(in.ExecutionMode))
+	if execMode == "" {
+		if len(in.AllowedMeasurementsHex) > 0 {
+			execMode = sandbox.ExecutionModeTEEOnly
+		} else {
+			execMode = sandbox.ExecutionModeHosted
+		}
+	}
+	switch execMode {
+	case sandbox.ExecutionModeHosted, sandbox.ExecutionModeTEEOnly, sandbox.ExecutionModeBoth:
+	default:
+		return nil, fmt.Errorf("memory: invalid executionMode %q (want hosted, tee-only, or both)", execMode)
+	}
+	// Allow 0-sat free trial Boxes exclusively on Mode-2 hosted endpoints (protected by /64 IP rate limiting).
+	if in.CallPriceSats == 0 && execMode != sandbox.ExecutionModeHosted {
+		return nil, errors.New("memory: callPriceSats must be > 0 for tee-only or both execution modes")
 	}
 	if len(in.WasmBytes) == 0 || len(in.WasmBytes) > sandbox.MaxWasmModuleBytes {
 		return nil, fmt.Errorf("memory: invalid wasm size %d", len(in.WasmBytes))
@@ -239,19 +253,6 @@ func (s *Service) PublishTEESkill(ctx context.Context, in PublishTEESkillInput) 
 		} else if strings.TrimSpace(in.InputRegex) == "" {
 			return nil, errors.New("memory: inputSchema or inputRegex is required for custom WASM boxes (fail-closed pre-pay validation)")
 		}
-	}
-	execMode := strings.ToLower(strings.TrimSpace(in.ExecutionMode))
-	if execMode == "" {
-		if len(in.AllowedMeasurementsHex) > 0 {
-			execMode = sandbox.ExecutionModeTEEOnly
-		} else {
-			execMode = sandbox.ExecutionModeHosted
-		}
-	}
-	switch execMode {
-	case sandbox.ExecutionModeHosted, sandbox.ExecutionModeTEEOnly, sandbox.ExecutionModeBoth:
-	default:
-		return nil, fmt.Errorf("memory: invalid executionMode %q (want hosted, tee-only, or both)", execMode)
 	}
 	var normMeasurements []string
 	if execMode != sandbox.ExecutionModeHosted || len(in.AllowedMeasurementsHex) > 0 {

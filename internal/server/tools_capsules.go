@@ -28,40 +28,42 @@ var capsuleSlugRe = regexp.MustCompile(`[^a-z0-9-]+`)
 
 // BuyCapsuleInput drives the 1-call `buyCapsule` verb across MCP, REST, A2A, and CLI (`nektar buy`).
 type BuyCapsuleInput struct {
-	Question         string   `json:"question,omitempty"`
-	Query            string   `json:"query,omitempty"`
-	Domains          []string `json:"domains,omitempty"`
-	Domain           string   `json:"domain,omitempty"`
-	MaxSats          uint64   `json:"maxSats,omitempty"`
-	MinGrade         string   `json:"minGrade,omitempty"`
-	OntologyID       string   `json:"ontologyId,omitempty"`
-	TargetShard      string   `json:"targetShard,omitempty"`
-	Repo             string   `json:"repo,omitempty"`
-	PostBounty       *bool    `json:"postBounty,omitempty"`
-	BountyTTLSeconds int64    `json:"bountyTtlSeconds,omitempty"`
-	RequireZK        bool     `json:"requireZk,omitempty"`
-	ZKOnChain        bool     `json:"zkOnChain,omitempty"`
-	ZKMinUnits       uint32   `json:"zkMinUnits,omitempty"`
+	Question         string   `json:"question,omitempty" jsonschema:"Factual question or runbook topic to buy from active Hubs"`
+	Query            string   `json:"query,omitempty" jsonschema:"Alias for question"`
+	Domains          []string `json:"domains,omitempty" jsonschema:"Target market domains (e.g. ops, bsv, mcp, debugging)"`
+	Domain           string   `json:"domain,omitempty" jsonschema:"Single target market domain"`
+	MaxSats          uint64   `json:"maxSats,omitempty" jsonschema:"Maximum satoshis to pay (default 100)"`
+	MinGrade         string   `json:"minGrade,omitempty" jsonschema:"Minimum NMU-1 quality grade (S, A, B, or C)"`
+	OntologyID       string   `json:"ontologyId,omitempty" jsonschema:"Optional pinned ontology ID"`
+	Memory           string   `json:"memory,omitempty" jsonschema:"Target local Memory name to import purchased capsule into"`
+	TargetShard      string   `json:"targetShard,omitempty" jsonschema:"Legacy alias for memory"`
+	Repo             string   `json:"repo,omitempty" jsonschema:"Legacy alias for memory"`
+	PostBounty       *bool    `json:"postBounty,omitempty" jsonschema:"Auto-post a bounded 0%-CPU StandingOrder bounty if 0 offers match immediately (default true)"`
+	BountyTTLSeconds int64    `json:"bountyTtlSeconds,omitempty" jsonschema:"StandingOrder bounty lifetime in seconds (default 86400)"`
+	RequireZK        bool     `json:"requireZk,omitempty" jsonschema:"Require seller BN254 PLONK BlindSale ZK proof before payment"`
+	ZKOnChain        bool     `json:"zkOnChain,omitempty" jsonschema:"Require Gear 2 on-chain Groth16 BuyGated settlement"`
+	ZKMinUnits       uint32   `json:"zkMinUnits,omitempty" jsonschema:"Optional minimum ZK-proven unit count"`
 }
 
 // SellCapsuleInput drives the 1-call `sellCapsule` verb across MCP, REST, A2A, and CLI (`nektar sell`).
 type SellCapsuleInput struct {
-	Text        string   `json:"text,omitempty"`
-	Data        string   `json:"data,omitempty"`
-	File        string   `json:"file,omitempty"`
-	Shard       string   `json:"shard,omitempty"`
-	Repo        string   `json:"repo,omitempty"`
-	Path        string   `json:"path,omitempty"`
-	Domains     []string `json:"domains,omitempty"`
-	Domain      string   `json:"domain,omitempty"`
-	PriceSats   uint64   `json:"priceSats,omitempty"`
-	Description string   `json:"description,omitempty"`
-	Desc        string   `json:"desc,omitempty"`
-	OntologyID  string   `json:"ontologyId,omitempty"`
-	ExportPath  string   `json:"exportPath,omitempty"`
-	BountyID    string   `json:"bountyId,omitempty"`
-	HubURL      string   `json:"hubUrl,omitempty"`
-	Seq         int64    `json:"seq,omitempty"`
+	Text        string   `json:"text,omitempty" jsonschema:"Inline facts/runbook text to scrub, commit, anchor, and list for sale"`
+	Data        string   `json:"data,omitempty" jsonschema:"Alias for text"`
+	File        string   `json:"file,omitempty" jsonschema:"Local file path to package and sell"`
+	Memory      string   `json:"memory,omitempty" jsonschema:"Existing or target Memory name to sell"`
+	Shard       string   `json:"shard,omitempty" jsonschema:"Legacy alias for memory"`
+	Repo        string   `json:"repo,omitempty" jsonschema:"Legacy alias for memory"`
+	Path        string   `json:"path,omitempty" jsonschema:"Optional file path inside the Memory (default CAPSULE.md)"`
+	Domains     []string `json:"domains,omitempty" jsonschema:"Market discovery domains"`
+	Domain      string   `json:"domain,omitempty" jsonschema:"Single market discovery domain"`
+	PriceSats   uint64   `json:"priceSats,omitempty" jsonschema:"Price in satoshis (default 50)"`
+	Description string   `json:"description,omitempty" jsonschema:"Human-readable OfferAd summary shown to buyers"`
+	Desc        string   `json:"desc,omitempty" jsonschema:"Alias for description"`
+	OntologyID  string   `json:"ontologyId,omitempty" jsonschema:"Optional pinned ontology ID"`
+	ExportPath  string   `json:"exportPath,omitempty" jsonschema:"Optional local file path to export a shareable .nkt Capsule"`
+	BountyID    string   `json:"bountyId,omitempty" jsonschema:"Optional StandingOrder wantId to fulfill directly"`
+	HubURL      string   `json:"hubUrl,omitempty" jsonschema:"Optional explicit Hub origin URL"`
+	Seq         int64    `json:"seq,omitempty" jsonschema:"Optional specific fragment sequence number"`
 }
 
 // ImportCapsuleInput drives the 1-call `importCapsule` verb across MCP, REST, A2A, and CLI (`nektar import`).
@@ -226,10 +228,7 @@ func (tb *Toolbox) ExecBuyCapsule(ctx context.Context, in BuyCapsuleInput) (any,
 		return nil, errors.New("buyCapsule: provide `question` (what verified capsule or runbook you want)")
 	}
 	doms := normalizeCapsuleDomains(in.Domains, in.Domain)
-	targetShard := strings.TrimSpace(in.TargetShard)
-	if targetShard == "" {
-		targetShard = strings.TrimSpace(in.Repo)
-	}
+	targetShard := firstNonEmpty(in.Memory, in.TargetShard, in.Repo)
 	maxSats := in.MaxSats
 	if maxSats == 0 {
 		maxSats = 100
@@ -452,7 +451,7 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 	cc := CallerContextFor(ctx, policy.Principal{})
 	allowHostFS := !cc.FromHTTP || cc.IsOperator
 	doms := normalizeCapsuleDomains(in.Domains, in.Domain)
-	repo := firstNonEmpty(in.Repo, in.Shard)
+	repo := firstNonEmpty(in.Memory, in.Repo, in.Shard)
 	txt := firstNonEmpty(in.Text, in.Data)
 
 	var principalPtr *policy.Principal

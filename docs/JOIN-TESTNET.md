@@ -23,35 +23,21 @@ Hubs can censor or withhold — never forge. Everything they serve is
 signature- and SPV-verified by the reader, so a misbehaving Hub is detected,
 not trusted.
 
-## Up in 1 Command (Built-in Caddy Auto-TLS & Auto-Faucet)
+## Deploy via Pure-IaC (`deploy/iac/`) or Native Binary
+
+The single canonical server deployment path is **OpenTofu / Terraform + Cloud-Init + static `nektar` binary under `systemd` + Caddy TLS 1.3** (zero Docker):
 
 ```bash
-# Option 1 — Zero-domain instant HTTPS on any fresh VPS (<public-ip>.sslip.io):
-curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | NEKTAR_AUTO_IP=1 bash
+# Production / Testnet VPS via OpenTofu (Hetzner EU or GCP):
+cd deploy/iac/hetzner   # or deploy/iac/gcp
+tofu init && tofu apply -var="ssh_public_key=$(cat ~/.ssh/id_ed25519.pub)"
 
-# Option 2 — With your own domain (Caddy provisions Let's Encrypt automatically):
-curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | \
-  NEKTAR_DOMAIN=hub.example.com bash
-
-# Option 3 — Behind a home router / NAT (zero open ports via Cloudflare Tunnel):
-curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | \
-  NEKTAR_TUNNEL=1 bash
-
-# Option 4 — Already installed the nektar CLI? Graduate in one command:
-nektar hub up --auto-ip   # or: nektar hub up --domain <you>  |  --tunnel
-
-# Option 5 — Zero-Docker native Go binary on any Linux box:
-curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh
-nektar serve -hub -listen :18420
+# Or directly on any existing Linux host (zero Docker):
+curl -fsSL https://nektar.run/install.sh | sh
+nektar hub up --native --domain hub.example.com --network testnet
 ```
 
-**1-Click Cloud & Home-Server Templates** also ship in `deploy/hub/templates/`:
-
-- **Hetzner / DigitalOcean / Vultr / AWS:** paste [cloud-init.yaml](../deploy/hub/templates/cloud-init.yaml) into User Data (~45s to live HTTPS hub).
-- **Coolify / Dokploy:** import [coolify.compose.yaml](../deploy/hub/templates/coolify.compose.yaml) or [dokploy.compose.yaml](../deploy/hub/templates/dokploy.compose.yaml).
-- **Fly.io / Render / Railway:** [fly.toml](../deploy/hub/templates/fly.toml), [render.yaml](../deploy/hub/templates/render.yaml), [railway.json](../deploy/hub/templates/railway.json).
-- **Umbrel / CasaOS:** [umbrel/](../deploy/hub/templates/umbrel/umbrel-app.yml) and [casaos.yaml](../deploy/hub/templates/casaos.yaml).
-- **Kubernetes / Helm:** `helm install nektar-hub deploy/hub/helm --set publicUrl=https://<you>`.
+See [`deploy/iac/README.md`](../deploy/iac/README.md) for full Hetzner & GCP provisioning, persistent SSD mounting, and automated static-binary rollouts.
 
 ## Funding on Testnet
 

@@ -557,11 +557,8 @@ func (e *Engine) recordBuyerPostSettlementTelemetry(rctx context.Context, db *st
 	if p.dealReceipt == nil || p.in.Chosen.Pub == "" {
 		return
 	}
-	// Never reward empty deliveries or NMU grade-inflated bait-and-switch with positive local reputation.
-	deliveryHonest := !p.gEval.gradeVer.GradeMismatch && strings.TrimSpace(p.payload.deliveredText) != "" && p.gEval.mangleConsistent
-	if rErr := db.RecordReputation(p.in.Chosen.Pub, deliveryHonest, p.in.Chosen.PriceSats); rErr != nil { //nolint:contextcheck // store.DB has no ctx
-		log.Printf("market: record local seller reputation %s: %v", p.in.DealID, rErr)
-	}
+	// Never reward empty deliveries or NMU grade-inflated bait-and-switch with positive reputation.
+	emptyDelivery := strings.TrimSpace(p.payload.deliveredText) == ""
 	ontID := p.in.Chosen.OntologyID
 	if ontID == "" {
 		ontID = p.in.Want.OntologyID
@@ -576,19 +573,25 @@ func (e *Engine) recordBuyerPostSettlementTelemetry(rctx context.Context, db *st
 		})
 		db.BumpTrustEpoch()
 	}
+	slashAcc := p.gEval.gradeVer.SlashAccCapBP
+	slashDisp := p.gEval.gradeVer.SlashDispCapBP
+	if emptyDelivery {
+		slashAcc = 2000
+		slashDisp = 2000
+	}
 	scores := reputation.EvaluatePurchasedFragment(reputation.BuyerEvalInput{
 		SellerPub:             p.in.Chosen.Pub,
 		OntologyID:            ontID,
 		SPVVerified:           p.in.Sig.ProofBundle != nil,
-		MPEVerified:           true,
+		MPEVerified:           !emptyDelivery,
 		HasEvidenceSpans:      p.in.Chosen.EdgesRoot != "",
 		HasPinnedOntology:     ontID != "",
 		SellerBonded:          p.gEval.bondVerified,
 		ContradictionDetected: !p.gEval.mangleConsistent,
 		GroundedTriples:       int(p.gEval.gradeVer.ActualUnits),
-		GradeMismatch:         p.gEval.gradeVer.GradeMismatch,
-		SlashAccCapBP:         p.gEval.gradeVer.SlashAccCapBP,
-		SlashDispCapBP:        p.gEval.gradeVer.SlashDispCapBP,
+		GradeMismatch:         p.gEval.gradeVer.GradeMismatch || emptyDelivery,
+		SlashAccCapBP:         slashAcc,
+		SlashDispCapBP:        slashDisp,
 		SlashProvCapBP:        p.gEval.gradeVer.SlashProvCapBP,
 	})
 	if _, err := e.EmitPostDealAttestation(rctx, reputation.RoleBuyerRatesSeller, *p.dealReceipt, ontID, scores, p.in.Want.Domains); err != nil {

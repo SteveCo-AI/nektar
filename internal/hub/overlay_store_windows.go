@@ -150,7 +150,7 @@ func OpenOverlayStoreWithEnv(ctx context.Context, defaultIdxPath, defaultBlobsDi
 	if err := os.MkdirAll(absBlobs, 0o700); err != nil {
 		return nil, err
 	}
-	dsn := filepath.ToSlash(absIdx) + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
+	dsn := "file:" + filepath.ToSlash(absIdx) + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=wal_autocheckpoint(4000)&_pragma=journal_size_limit(67108864)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err

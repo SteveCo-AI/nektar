@@ -313,21 +313,38 @@ func (b *Broker) queryHubBoxes(
 	if resp.StatusCode != http.StatusOK {
 		return nil, 0
 	}
-	var ans lookup.LookupAnswer
-	if json.Unmarshal(raw, &ans) != nil {
+	var wire struct {
+		Result  []bstack.MarketEvent     `json:"result"`
+		Outputs []*lookup.OutputListItem `json:"outputs"`
+	}
+	if json.Unmarshal(raw, &wire) != nil {
 		return nil, 0
 	}
 	var best *resolvedBoxTarget
 	var bestExp int64
-	for _, out := range ans.Outputs {
-		if out == nil || len(out.Beef) == 0 {
-			continue
+	consider := func(beef []byte, vout uint32, fallback *bstack.MarketPayload) {
+		var target *resolvedBoxTarget
+		var exp int64
+		var ok bool
+		if len(beef) > 0 {
+			target, exp, ok = parseVerifiedBoxOutput(beef, vout, hubURL, req)
+		} else if fallback != nil && fallback.Kind == bstack.KindBox {
+			target, exp, ok = parseVerifiedBoxPayload(*fallback, hubURL, req)
 		}
-		target, exp, ok := parseVerifiedBoxOutput(out.Beef, out.OutputIndex, hubURL, req)
 		if ok && exp >= bestExp {
 			best = target
 			bestExp = exp
 		}
+	}
+	for _, ev := range wire.Result {
+		p := ev.Payload
+		consider(ev.BEEF, ev.Vout, &p)
+	}
+	for _, out := range wire.Outputs {
+		if out == nil || len(out.Beef) == 0 {
+			continue
+		}
+		consider(out.Beef, out.OutputIndex, nil)
 	}
 	return best, bestExp
 }
@@ -346,6 +363,14 @@ func parseVerifiedBoxOutput(
 	if err != nil || !ok || mp.Kind != bstack.KindBox {
 		return nil, 0, false
 	}
+	return parseVerifiedBoxPayload(mp, hubURL, req)
+}
+
+func parseVerifiedBoxPayload(
+	mp bstack.MarketPayload,
+	hubURL string,
+	req CallTEESkillRequest,
+) (*resolvedBoxTarget, int64, bool) {
 	sb, err := bstack.DecodeBoxPayload(mp.Body)
 	if err != nil {
 		return nil, 0, false
@@ -718,15 +743,26 @@ func (b *Broker) sendNATBoxCallCarrier(
 	if err != nil {
 		return err
 	}
+	expUnix := nowUnix + bstack.BboxPaymentMinTTLSeconds
 	carrierBEEF, err := b.mintWalletBboxCarrierBEEF(ctx, port.WalletInterface(), envCBOR)
 	if err != nil {
+		if rErr := b.sendBboxRelayFallback(ctx, hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix); rErr == nil {
+			b.WakeBbox()
+			return nil
+		}
+		b.enqueueBboxOutbox(hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix)
 		return fmt.Errorf("market: mint NAT box_call carrier: %w", err)
 	}
 	n, err := b.disc.SubmitTopicBEEF(ctx, "bbox:box_call", hosts, carrierBEEF, []string{topic})
-	if err != nil {
-		return err
-	}
-	if n == 0 {
+	if err != nil || n == 0 {
+		if rErr := b.sendBboxRelayFallback(ctx, hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix); rErr == nil {
+			b.WakeBbox()
+			return nil
+		}
+		b.enqueueBboxOutbox(hosts, normOffice, "box_call", target.payIdentityPub, envCBOR, expUnix)
+		if err != nil {
+			return err
+		}
 		return errors.New("market: NAT box_call carrier rejected by all hubs")
 	}
 	b.WakeBbox()
@@ -1016,12 +1052,27 @@ func (b *Broker) sendNATBoxResultCarrier(
 	if err != nil {
 		return err
 	}
+	expUnix := nowUnix + 3600
 	carrierBEEF, err := b.mintWalletBboxCarrierBEEF(ctx, port.WalletInterface(), envCBOR)
 	if err != nil {
+		if rErr := b.sendBboxRelayFallback(ctx, hosts, normOffice, "box_result", replyTo, envCBOR, expUnix); rErr == nil {
+			return nil
+		}
+		b.enqueueBboxOutbox(hosts, normOffice, "box_result", replyTo, envCBOR, expUnix)
 		return err
 	}
-	_, err = b.disc.SubmitTopicBEEF(ctx, "bbox:box_result", hosts, carrierBEEF, []string{topic})
-	return err
+	n, err := b.disc.SubmitTopicBEEF(ctx, "bbox:box_result", hosts, carrierBEEF, []string{topic})
+	if err != nil || n == 0 {
+		if rErr := b.sendBboxRelayFallback(ctx, hosts, normOffice, "box_result", replyTo, envCBOR, expUnix); rErr == nil {
+			return nil
+		}
+		b.enqueueBboxOutbox(hosts, normOffice, "box_result", replyTo, envCBOR, expUnix)
+		if err != nil {
+			return err
+		}
+		return errors.New("market: NAT box_result carrier rejected by all hubs")
+	}
+	return nil
 }
 
 func (b *Broker) handleBboxBoxResultItem(ctx context.Context, it *reader.Item) error {

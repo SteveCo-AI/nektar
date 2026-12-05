@@ -236,6 +236,9 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%s
 EnvironmentFile=%s
+Environment=GOMEMLIMIT=750MiB
+LimitNOFILE=65535
+TimeoutStopSec=25
 ExecStart=%s hub run -listen %s -data-dir %s
 Restart=always
 RestartSec=3

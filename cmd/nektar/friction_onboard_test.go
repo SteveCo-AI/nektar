@@ -130,11 +130,14 @@ func TestOnboardingInstallAndDocsFrictionRatchets(t *testing.T) {
 		}
 	}
 
-	// F-02: Compose/Helm/agent .env must NEVER hardcode woc:test headers source (crashes Mainnet deploys).
+	// F-02: Pure-IaC templates must NEVER hardcode woc:test headers source (breaks Mainnet deploys).
 	for _, rel := range []string{
-		"deploy/hub/compose.yaml",
-		"deploy/agent/compose.yaml",
-		"deploy/agent/.env.example",
+		"deploy/iac/hetzner/main.tf",
+		"deploy/iac/gcp/main.tf",
+		"deploy/iac/templates/cloud-init.yaml.tftpl",
+		"deploy/iac/templates/Caddyfile.hetzner",
+		"deploy/iac/templates/Caddyfile.gcp",
+		"deploy/iac/README.md",
 	} {
 		raw, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {

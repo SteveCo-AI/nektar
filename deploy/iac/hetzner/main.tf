@@ -1,9 +1,12 @@
-# OpenTofu / Terraform IaC — Hetzner EU Primary Spine & Overlay Hub (`nektar.run` + `overlay.nektar.run`)
+# OpenTofu / Terraform IaC — Hetzner EU Primary Hub (`nektar.run` + `overlay.nektar.run` + `testnet.nektar.run`)
+#
+# Pure native deployment: static zero-CGO `nektar` binary under hardened systemd + Caddy TLS 1.3.
+# Zero Docker, zero Compose files, detached persistent SSD at /var/lib/nektar.
 #
 # Usage:
 #   cd deploy/iac/hetzner
-#   tofu init && tofu plan -var="ssh_public_key=$(cat ~/.ssh/id_ed25519.pub)"
-#   tofu apply
+#   tofu init
+#   tofu apply -var="ssh_public_key=$(cat ~/.ssh/id_ed25519.pub)"
 
 terraform {
   required_version = ">= 1.6.0"
@@ -37,7 +40,13 @@ variable "server_type" {
 variable "data_volume_gb" {
   type        = number
   default     = 120
-  description = "Detached persistent ext4 SSD volume size in GiB (SQLite WAL + BEEF + bstore)"
+  description = "Detached persistent ext4 SSD volume size in GiB (/var/lib/nektar)"
+}
+
+variable "nektar_version" {
+  type        = string
+  default     = "latest"
+  description = "GitHub release tag to install on initial bootstrap (e.g. v0.1.5 or latest)"
 }
 
 variable "admin_ssh_cidrs" {
@@ -68,7 +77,7 @@ resource "hcloud_primary_ip" "ipv4" {
   auto_delete   = false
 }
 
-# Hypervisor firewall: ONLY 80/443 public; :18420/:18430/:18432 and /admin/* are never exposed!
+# Hypervisor firewall: ONLY 80/443 public; :18420/:18430/:18432 and /admin/* never leave loopback!
 resource "hcloud_firewall" "overlay_edge" {
   name = "nektar-mainnet-edge-fw"
 
@@ -98,13 +107,79 @@ resource "hcloud_firewall" "overlay_edge" {
   }
 }
 
-# Detached persistent volume so VM rebuilds/resizes never touch SQLite WAL, wallet, or BEEF blobs!
+# Detached persistent SSD so VM rebuilds/resizes never touch SQLite WAL, wallet, backups, or BEEF blobs!
 resource "hcloud_volume" "nektar_data" {
   name              = "nektar-mainnet-data"
   size              = var.data_volume_gb
   location          = var.location
   format            = "ext4"
   delete_protection = true
+}
+
+locals {
+  hetzner_services = [
+    {
+      name             = "nektar-mainnet"
+      description      = "Nektar Mainnet Spine & Bare-Origin Overlay Hub (nektar.run + overlay.nektar.run)"
+      exec_start       = "/usr/local/bin/nektar serve -listen 127.0.0.1:18430 -hub -hub-listen 127.0.0.1:18432"
+      data_subdir      = "mainnet"
+      env_file         = "/etc/nektar/mainnet.env"
+      require_env_file = true # Fail-closed: starts once operator writes /etc/nektar/mainnet.env (0600) with NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND
+      memory_max       = "2G"
+      env = {
+        NEKTAR_NETWORK                    = "main"
+        NEKTAR_DATA_DIR                   = "/var/lib/nektar/mainnet"
+        NEKTAR_BACKUP_DIR                 = "/var/lib/nektar/backups/mainnet"
+        NEKTAR_BACKUP_INTERVAL            = "6h"
+        NEKTAR_BACKUP_KEEP                = "14"
+        NEKTAR_EMBED_HUB                  = "1"
+        NEKTAR_PUBLIC_URL                 = "https://nektar.run"
+        NEKTAR_OVERLAY_ORIGIN             = "https://overlay.nektar.run"
+        NEKTAR_MARKET_HOSTS               = "https://overlay.nektar.run,https://overlay2.nektar.run"
+        NEKTAR_BSTORE_PROVIDERS           = "https://overlay.nektar.run"
+        OVERLAY_GASP_PEERS                = "https://overlay2.nektar.run"
+        OVERLAY_GASP_INTERVAL_SECONDS     = "30"
+        NEKTAR_HUB_TRANSPORT              = "unicast"
+        NEKTAR_HUB_ROLE                   = "spine"
+        NEKTAR_HUB_FEE_PRESET             = "hybrid"
+        NEKTAR_TRUST_PROXY                = "1"
+        NEKTAR_HEADERS_SOURCE             = "woc:main,arcade:https://arcade-v2-us-1.bsvblockchain.tech,arcade:https://arcade-eu-1.bsvblockchain.tech"
+        NEKTAR_SETTLE_SPEC                = "broadcaster:main"
+        NEKTAR_SETTLE_DEPTH               = "6"
+        NEKTAR_DENY_FILE                  = "/var/lib/nektar/mainnet/denylist.json"
+        NEKTAR_TAKEDOWN_POLICY_URL        = "https://nektar.run/legal/takedown"
+        NEKTAR_ABUSE_CONTACT              = "abuse@nektar.run"
+        NEKTAR_SPONSOR_ENABLED            = "0"
+        NEKTAR_SPONSOR_RESERVE_FLOOR_SATS = "250000"
+        NEKTAR_MAX_FEE_PER_TX             = "2000"
+        NEKTAR_MAX_SPEND_PER_DAY          = "25000"
+        NEKTAR_FAUCET_DAILY_CAP           = "0"
+        NEKTAR_MAX_MTP_DRIFT_MIN          = "120"
+        GOMEMLIMIT                        = "1600MiB"
+      }
+    },
+    {
+      name             = "nektar-testnet"
+      description      = "Nektar Testnet Bare-Origin Overlay Hub (testnet.nektar.run)"
+      exec_start       = "/usr/local/bin/nektar hub run -listen 127.0.0.1:18420 -network test -data-dir /var/lib/nektar/testnet"
+      data_subdir      = "testnet"
+      env_file         = "/etc/nektar/testnet.env"
+      require_env_file = false
+      memory_max       = "1G"
+      env = {
+        NEKTAR_NETWORK                = "testnet"
+        NEKTAR_PUBLIC_URL             = "https://testnet.nektar.run"
+        NEKTAR_OVERLAY_ORIGIN         = "https://testnet.nektar.run"
+        OVERLAY_GASP_PEERS            = "https://testnet2.nektar.run"
+        OVERLAY_GASP_INTERVAL_SECONDS = "30"
+        NEKTAR_HUB_TRANSPORT          = "unicast"
+        NEKTAR_HUB_ROLE               = "spine"
+        NEKTAR_DENY_FILE              = "/var/lib/nektar/testnet/denylist.json"
+        NEKTAR_FAUCET_DAILY_CAP       = "50000"
+        GOMEMLIMIT                    = "800MiB"
+      }
+    },
+  ]
 }
 
 resource "hcloud_server" "spine" {
@@ -117,7 +192,13 @@ resource "hcloud_server" "spine" {
   backups            = true
   delete_protection  = true
   rebuild_protection = true
-  user_data          = file("${path.module}/../cloud-init.overlay.yaml")
+
+  user_data = templatefile("${path.module}/../templates/cloud-init.yaml.tftpl", {
+    nektar_version = var.nektar_version
+    data_device    = hcloud_volume.nektar_data.linux_device
+    caddyfile_b64  = filebase64("${path.module}/../templates/Caddyfile.hetzner")
+    services       = local.hetzner_services
+  })
 
   public_net {
     ipv4         = hcloud_primary_ip.ipv4.id
@@ -129,12 +210,12 @@ resource "hcloud_server" "spine" {
 resource "hcloud_volume_attachment" "nektar_data_attach" {
   volume_id = hcloud_volume.nektar_data.id
   server_id = hcloud_server.spine.id
-  automount = true
+  automount = false
 }
 
 output "overlay1_ipv4" {
   value       = hcloud_primary_ip.ipv4.ip_address
-  description = "Point A records for nektar.run and overlay.nektar.run here"
+  description = "Point A records for nektar.run, overlay.nektar.run, and testnet.nektar.run here"
 }
 
 output "overlay1_data_device" {

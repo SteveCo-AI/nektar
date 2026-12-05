@@ -27,12 +27,28 @@ type sseTopicSub struct {
 // over HTTP/2 Server-Sent Events (GET /v1/events/topics?topics=...), complementing
 // LAN/VPC BRC-223 UDP multicast with zero steady-state POST /lookup polling.
 type sseTopicHub struct {
-	mu   sync.RWMutex
-	subs map[*sseTopicSub]struct{}
+	mu        sync.RWMutex
+	subs      map[*sseTopicSub]struct{}
+	stopCh    chan struct{}
+	closeOnce sync.Once
 }
 
 func newSSETopicHub() *sseTopicHub {
-	return &sseTopicHub{subs: make(map[*sseTopicSub]struct{})}
+	return &sseTopicHub{
+		subs:   make(map[*sseTopicSub]struct{}),
+		stopCh: make(chan struct{}),
+	}
+}
+
+func (h *sseTopicHub) Close() {
+	if h == nil {
+		return
+	}
+	h.closeOnce.Do(func() {
+		if h.stopCh != nil {
+			close(h.stopCh)
+		}
+	})
 }
 
 func (h *sseTopicHub) Count() int {
@@ -134,6 +150,8 @@ func (h *sseTopicHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-h.stopCh:
 			return
 		case frame := <-sub.ch:
 			if _, err := w.Write(frame); err != nil {

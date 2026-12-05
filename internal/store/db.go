@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -158,11 +159,22 @@ func Open(path string) (*DB, error) {
 			return nil, fmt.Errorf("store: mkdir: %w", err)
 		}
 	}
-	dsn := ":memory:?_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)"
+	lowMem := strings.TrimSpace(os.Getenv("NEKTAR_LOW_MEM")) == "1"
+	writerCacheKB := -16000
+	readerCacheKB := -4000
+	mmapBytes := 67108864
+	if lowMem {
+		writerCacheKB = -8000
+		readerCacheKB = -2000
+		mmapBytes = 0
+	}
+	dsn := ":memory:?_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-8000)"
 	if path != ":memory:" {
 		dsn = fmt.Sprintf(
-			"file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=cache_size(-64000)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(268435456)&_pragma=wal_autocheckpoint(4000)&_pragma=journal_size_limit(67108864)",
+			"file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=cache_size(%d)&_pragma=temp_store(MEMORY)&_pragma=mmap_size(%d)&_pragma=wal_autocheckpoint(4000)&_pragma=journal_size_limit(67108864)",
 			filepath.ToSlash(path),
+			writerCacheKB,
+			mmapBytes,
 		)
 	}
 	db, err := sql.Open("sqlite", dsn)
@@ -182,12 +194,15 @@ func Open(path string) (*DB, error) {
 		_ = core.HardenSecretFileACL(path + "-wal")
 		_ = core.HardenSecretFileACL(path + "-shm")
 		roDSN := fmt.Sprintf(
-			"file:%s?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)&_pragma=mmap_size(268435456)",
+			"file:%s?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(5000)&_pragma=temp_store(MEMORY)&_pragma=cache_size(%d)&_pragma=mmap_size(%d)",
 			filepath.ToSlash(path),
+			readerCacheKB,
+			mmapBytes,
 		)
 		if rdb, rErr := sql.Open("sqlite", roDSN); rErr == nil {
-			rdb.SetMaxOpenConns(16)
-			rdb.SetMaxIdleConns(16)
+			rdb.SetMaxOpenConns(4)
+			rdb.SetMaxIdleConns(2)
+			rdb.SetConnMaxIdleTime(2 * time.Minute)
 			if rdb.PingContext(context.Background()) == nil {
 				d.readSQL = rdb
 			} else {
@@ -196,6 +211,36 @@ func Open(path string) (*DB, error) {
 		}
 	}
 	return d, nil
+}
+
+// WALSizeBytes returns the current on-disk size of nektar.sqlite-wal (0 for :memory: or absent WAL).
+func (d *DB) WALSizeBytes() int64 {
+	if d == nil || d.path == "" || d.path == ":memory:" {
+		return 0
+	}
+	fi, err := os.Stat(d.path + "-wal")
+	if err != nil {
+		return 0
+	}
+	return fi.Size()
+}
+
+// CheckpointWAL runs a non-blocking PASSIVE WAL checkpoint and escalates to RESTART only
+// if nektar.sqlite-wal exceeds 64 MiB (preventing unbounded WAL growth on small VPS disks).
+func (d *DB) CheckpointWAL(ctx context.Context) (int64, error) {
+	if d == nil || d.path == "" || d.path == ":memory:" || d.closed.Load() {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_, err := d.sql.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+	walBytes := d.WALSizeBytes()
+	if err == nil && walBytes > 64<<20 {
+		_, err = d.sql.ExecContext(ctx, `PRAGMA wal_checkpoint(RESTART)`)
+		walBytes = d.WALSizeBytes()
+	}
+	return walBytes, err
 }
 
 func (d *DB) Close() error {

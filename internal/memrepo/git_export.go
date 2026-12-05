@@ -30,6 +30,68 @@ type TreeDiffEntry struct {
 	NewMediaType string `json:"newMediaType,omitempty"`
 }
 
+// FlattenTreeEntries expands both v1 flat TreeObjects and v2 256-bucket sharded radix
+// TreeObjects (Subtrees) into a deterministic path-sorted slice of TreeEntry.
+func FlattenTreeEntries(t *TreeObject, loadSubtree func(hash string) (*TreeObject, error)) ([]TreeEntry, error) {
+	if t == nil {
+		return nil, nil
+	}
+	if len(t.Subtrees) == 0 {
+		out := make([]TreeEntry, len(t.Entries))
+		copy(out, t.Entries)
+		sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+		return out, nil
+	}
+	if loadSubtree == nil {
+		return nil, errors.New("memrepo: sharded TagTreeV2 requires subtree loader")
+	}
+	keys := make([]string, 0, len(t.Subtrees))
+	for k := range t.Subtrees {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	byPath := make(map[string]TreeEntry)
+	for _, k := range keys {
+		sub, err := loadSubtree(t.Subtrees[k])
+		if err != nil {
+			return nil, fmt.Errorf("memrepo: load subtree bucket %s (%s): %w", k, t.Subtrees[k], err)
+		}
+		if sub == nil {
+			return nil, fmt.Errorf("memrepo: missing subtree bucket %s (%s)", k, t.Subtrees[k])
+		}
+		for _, e := range sub.Entries {
+			byPath[e.Path] = e
+		}
+	}
+	out := make([]TreeEntry, 0, len(byPath))
+	for _, e := range byPath {
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+// DiffTreesWithLoader computes a deterministic Git-style diff supporting both v1 flat trees
+// and v2 sharded radix trees (>= ShardedTreeThreshold files).
+func DiffTreesWithLoader(oldTree, newTree *TreeObject, loadSubtree func(hash string) (*TreeObject, error)) ([]TreeDiffEntry, error) {
+	var oldFlat, newFlat *TreeObject
+	if oldTree != nil {
+		entries, err := FlattenTreeEntries(oldTree, loadSubtree)
+		if err != nil {
+			return nil, err
+		}
+		oldFlat = &TreeObject{TreeHash: oldTree.TreeHash, Entries: entries}
+	}
+	if newTree != nil {
+		entries, err := FlattenTreeEntries(newTree, loadSubtree)
+		if err != nil {
+			return nil, err
+		}
+		newFlat = &TreeObject{TreeHash: newTree.TreeHash, Entries: entries}
+	}
+	return DiffTrees(oldFlat, newFlat), nil
+}
+
 // DiffTrees computes a deterministic Git-style diff between two TreeObjects.
 func DiffTrees(oldTree, newTree *TreeObject) []TreeDiffEntry {
 	oldMap := make(map[string]TreeEntry)

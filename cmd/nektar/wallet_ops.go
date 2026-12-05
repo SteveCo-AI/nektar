@@ -121,7 +121,7 @@ func walletImport(args []string) error {
 
 func walletSend(args []string) error {
 	fs := flag.NewFlagSet("wallet send", flag.ExitOnError)
-	to := fs.String("to", "", "Destination P2PKH address or 66-hex BRC-100 identity pubkey")
+	to := fs.String("to", "", "Destination P2PKH address, <handle>@domain, or 66-hex BRC-100 identity pubkey")
 	sats := fs.Uint64("sats", 0, "Amount in satoshis to send")
 	desc := fs.String("desc", "nektar wallet send", "Action description")
 	confirm := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND on mainnet")
@@ -130,7 +130,7 @@ func walletSend(args []string) error {
 	_ = fs.Parse(args)
 
 	if strings.TrimSpace(*to) == "" || *sats == 0 {
-		return errors.New("usage: nektar wallet send --to <address|identityPub> --sats <n>")
+		return errors.New("usage: nektar wallet send --to <address|handle@domain|identityPub> --sats <n>")
 	}
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
 		out, err := callLiveWallet(info, http.MethodPost, "/v1/wallet/send", map[string]any{
@@ -158,7 +158,13 @@ func walletSend(args []string) error {
 	}
 	sa := nwallet.SendArgs{Satoshis: *sats, Description: *desc}
 	t := strings.TrimSpace(*to)
-	if len(t) == 66 && (strings.HasPrefix(t, "02") || strings.HasPrefix(t, "03")) {
+	if strings.Contains(t, "@") && rt.disc != nil {
+		peer, rErr := rt.disc.ResolveAgentCtx(ctx, t)
+		if rErr != nil {
+			return fmt.Errorf("resolve handle %q: %w", t, rErr)
+		}
+		sa.ToIdentityKey = peer.Pub
+	} else if len(t) == 66 && (strings.HasPrefix(t, "02") || strings.HasPrefix(t, "03")) {
 		sa.ToIdentityKey = t
 	} else {
 		sa.ToAddress = t

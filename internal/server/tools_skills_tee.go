@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 
@@ -39,18 +40,40 @@ type PublishSkillToolInput struct {
 	Domains                []string        `json:"domains,omitempty"`
 }
 
+// FlexJSONInput accepts either a JSON string ("{\"age\":42}") or a raw JSON object/array/primitive
+// ({"age":42}) when unmarshaled from MCP / REST callers, preventing cold-agent type mismatch failures.
+type FlexJSONInput string
+
+// UnmarshalJSON decodes either a quoted string or any raw JSON value into FlexJSONInput.
+func (f *FlexJSONInput) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = ""
+		return nil
+	}
+	if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err == nil {
+			*f = FlexJSONInput(s)
+			return nil
+		}
+	}
+	*f = FlexJSONInput(trimmed)
+	return nil
+}
+
 // CallSkillToolInput drives `callBox` across MCP, REST `/v1/tools/callBox`, and `nektar box call`.
 type CallSkillToolInput struct {
-	SellerURL   string   `json:"sellerUrl,omitempty"`
-	Box         string   `json:"box,omitempty"`
-	Skill       string   `json:"skill,omitempty"`
-	Version     string   `json:"version,omitempty"`
-	CommitHash  string   `json:"commitHash,omitempty"`
-	Input       string   `json:"input,omitempty"`
-	InputBase64 string   `json:"inputBase64,omitempty"`
-	MaxSats     uint64   `json:"maxSats,omitempty"`
-	Domains     []string `json:"domains,omitempty"`
-	HubHosts    []string `json:"hubHosts,omitempty"`
+	SellerURL   string        `json:"sellerUrl,omitempty" jsonschema:"Seller or Hub catalog origin URL (e.g. https://seller.example.com)"`
+	Box         string        `json:"box,omitempty" jsonschema:"Published WASM Box name"`
+	Skill       string        `json:"skill,omitempty" jsonschema:"Legacy alias for box"`
+	Version     string        `json:"version,omitempty" jsonschema:"Optional pinned Box semver"`
+	CommitHash  string        `json:"commitHash,omitempty" jsonschema:"Optional pinned Git-DAG commitHash"`
+	Input       FlexJSONInput `json:"input,omitempty" jsonschema:"JSON object or string payload passed to the Box stdin"`
+	InputBase64 string        `json:"inputBase64,omitempty" jsonschema:"Optional base64-encoded binary stdin payload"`
+	MaxSats     uint64        `json:"maxSats,omitempty" jsonschema:"Maximum satoshis willing to pay for this call (default 100)"`
+	Domains     []string      `json:"domains,omitempty" jsonschema:"Optional discovery domains"`
+	HubHosts    []string      `json:"hubHosts,omitempty" jsonschema:"Optional Hub URLs for discovery/NAT relay"`
 }
 
 // ExecPublishSkill encrypts and publishes a Buyer-TEE Pay-Per-Call WASM skill in 1 call.
@@ -125,8 +148,7 @@ func (tb *Toolbox) ExecPublishSkill(ctx context.Context, in PublishSkillToolInpu
 	}
 	if tb.broker != nil {
 		if bErr := tb.broker.PublishBoxAd(ctx, *entry); bErr != nil {
-			// Non-fatal when postage is warming up; AnnounceSelf will republish on next tick.
-			_ = bErr
+			log.Printf("server: PublishBoxAd(%s) warning: %v", entry.Name, bErr)
 		}
 		_, _ = tb.broker.AnnounceSelf(ctx)
 	}

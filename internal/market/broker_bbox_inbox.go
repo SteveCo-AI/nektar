@@ -217,14 +217,17 @@ func (b *Broker) bboxLoop(ctx context.Context) {
 	}
 
 	_ = b.drainBboxHostsOnce(ctx)
+	_ = b.DrainBboxOutbox(ctx)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-b.bboxWakeCh:
+			_ = b.DrainBboxOutbox(ctx)
 			_ = b.drainBboxHostsOnce(ctx)
 		case <-busCh:
+			_ = b.DrainBboxOutbox(ctx)
 			_ = b.drainBboxHostsOnce(ctx)
 		}
 	}
@@ -298,12 +301,13 @@ func (b *Broker) drainBboxHostsWithMode(ctx context.Context, syncDirect bool) bo
 		}
 	}
 	tCancel()
+	gotAny := b.drainBboxRelayFallback(ctx, hosts, syncDirect)
 	if len(bboxHosts) == 0 {
-		return false
+		return gotAny
 	}
 	pubs := b.localBboxRecipientPubs()
 	if len(pubs) == 0 {
-		return false
+		return gotAny
 	}
 	rc := &reader.Client{
 		Hosts:    bboxHosts,
@@ -317,7 +321,6 @@ func (b *Broker) drainBboxHostsWithMode(ctx context.Context, syncDirect bool) bo
 	if len(offices) == 0 {
 		offices = b.bboxOffices()
 	}
-	gotAny := false
 	for _, office := range offices {
 		for _, pub := range pubs {
 			if b.drainSingleBboxOffice(ctx, rc, office, pub, len(hosts), syncDirect) {

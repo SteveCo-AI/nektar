@@ -23,6 +23,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/memrepo"
 )
 
@@ -36,6 +37,23 @@ type verifiedPeerEvent struct {
 	peer      PeerInfo
 	transport bool
 	valid     bool
+}
+
+// HandleForPub returns the last verified LightBSV handle (`<handle>@domain`) observed for pubHex, if any.
+func (s *Service) HandleForPub(pubHex string) string {
+	if s == nil {
+		return ""
+	}
+	pub := strings.ToLower(strings.TrimSpace(pubHex))
+	if pub == "" {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if p, ok := s.peers[pub]; ok {
+		return p.Handle
+	}
+	return ""
 }
 
 func mergeDiscoveredPeer(byPub map[string]*PeerInfo, cand PeerInfo, host string) {

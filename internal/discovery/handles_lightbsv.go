@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -82,6 +83,20 @@ func (s *Service) knownKeysDiskPath() string {
 	return filepath.Join(cfgDir, "metanet", "known_keys")
 }
 
+func loadKnownKeysFile(path string) ([]knownkeys.Record, error) {
+	recs, err := knownkeys.Load(path)
+	if err != nil && runtime.GOOS == "windows" && errors.Is(err, knownkeys.ErrPermissions) {
+		// On Windows, os.Stat reports 0666 for regular writable files regardless of NTFS ACLs.
+		f, oErr := os.Open(path)
+		if oErr != nil {
+			return nil, oErr
+		}
+		defer f.Close()
+		return knownkeys.Parse(f)
+	}
+	return recs, err
+}
+
 func (s *Service) loadKnownKeysLocked() []knownkeys.Record {
 	var recs []knownkeys.Record
 	if s != nil && s.mem != nil && s.mem.DB() != nil {
@@ -93,7 +108,7 @@ func (s *Service) loadKnownKeysLocked() []knownkeys.Record {
 		}
 	}
 	if diskPath := s.knownKeysDiskPath(); diskPath != "" {
-		if diskRecs, dErr := knownkeys.Load(diskPath); dErr == nil && len(diskRecs) > 0 {
+		if diskRecs, dErr := loadKnownKeysFile(diskPath); dErr == nil && len(diskRecs) > 0 {
 			for _, dr := range diskRecs {
 				if dr.Kind == knownkeys.Active {
 					if _, exists := knownkeys.ActiveFor(recs, dr.Address); !exists {
@@ -108,7 +123,9 @@ func (s *Service) loadKnownKeysLocked() []knownkeys.Record {
 
 func (s *Service) saveKnownKeysLocked(recs []knownkeys.Record) error {
 	if diskPath := s.knownKeysDiskPath(); diskPath != "" {
-		_ = knownkeys.Save(diskPath, "# nektar known_keys v1", recs)
+		if knownkeys.Save(diskPath, "# nektar known_keys v1", recs) == nil {
+			_ = core.HardenSecretFileACL(diskPath)
+		}
 	}
 	if s == nil || s.mem == nil || s.mem.DB() == nil {
 		return nil

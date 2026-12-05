@@ -242,10 +242,18 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		PubKey           string `json:"pubKey"`
 		FundingScriptHex string `json:"fundingScriptHex"`
+		Count            int    `json:"count,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	slotCount := in.Count
+	if slotCount <= 0 {
+		slotCount = 1
+	}
+	if slotCount > 4 {
+		slotCount = 4
 	}
 	idPub, err := guard.ParsePubKeyHex(strings.TrimSpace(in.PubKey))
 	if err != nil || idPub == nil {
@@ -324,9 +332,11 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bCtx := nwallet.WithOverrideGuard(r.Context())
-	tx, fee, spend, bErr := a.mem.Chain().BuildFundedTx(bCtx, []*transaction.TransactionOutput{
-		{Satoshis: 1, LockingScript: fundLock},
-	})
+	sponsorOuts := make([]*transaction.TransactionOutput, slotCount)
+	for i := range sponsorOuts {
+		sponsorOuts[i] = &transaction.TransactionOutput{Satoshis: 1, LockingScript: fundLock}
+	}
+	tx, fee, spend, bErr := a.mem.Chain().BuildFundedTx(bCtx, sponsorOuts)
 	if bErr != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": bErr.Error()})
 		return
@@ -352,7 +362,8 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 		"ok":      true,
 		"txid":    txid,
 		"vout":    0,
-		"sats":    1,
+		"count":   slotCount,
+		"sats":    uint64(slotCount),
 		"beefHex": hex.EncodeToString(beef),
 	})
 }

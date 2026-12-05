@@ -92,22 +92,13 @@ flowchart TB
   nektar payee settle /data/state/nektar/payments.jsonl
   ```
 
-### Launch in 1 Command (3 Ways)
+### Launch (Zero-Docker Pure-IaC or Native CLI)
 
-1. **Docker + Auto-TLS (bare origin):**
-   ```sh
-   nektar hub up --auto-ip --network main --confirm I_UNDERSTAND
-   # or with your own domain:
-   nektar hub up --domain overlay.example.com --network main --confirm I_UNDERSTAND
-   ```
-2. **Zero-Docker Native Mode (`systemd` bare-origin `nektar hub run`):**
+1. **Production Pure-IaC (OpenTofu / Terraform + hardened `systemd` + Caddy TLS 1.3):**
+   See [`deploy/iac/README.md`](../deploy/iac/README.md) — provisions Hetzner EU (`deploy/iac/hetzner/main.tf`) or GCP (`deploy/iac/gcp/main.tf`) with detached persistent SSD volumes and zero Docker.
+2. **Single-host Native CLI (`systemd` bare-origin `nektar hub run`):**
    ```sh
    nektar hub up --native --domain overlay.example.com --network main --confirm I_UNDERSTAND
-   ```
-3. **Fresh Linux VPS One-Liner:**
-   ```sh
-   curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh \
-     | NEKTAR_NETWORK=main NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND NEKTAR_AUTO_IP=1 bash
    ```
 
 Verify your live Overlay Host anytime:

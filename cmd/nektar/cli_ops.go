@@ -427,12 +427,16 @@ func cmdBuy(args []string) error {
 	requireZK := fs.Bool("zk", false, "Require seller BN254 PLONK BlindSale ZK proof before funding 1 sat")
 	zkOnChain := fs.Bool("zk-onchain", false, "Require Gear 2 L1 BSV miner-verified BN254 Groth16 + BuyGated settlement")
 	zkMinUnits := fs.Uint("zk-min-units", 0, "Optional minimum ZK-proven unit count")
+	fromHandle := fs.String("from", "", "Optional seller LightBSV handle (<handle>@domain) to resolve & discover hubs from")
 	dataDir := fs.String("data-dir", "", "Data directory override")
-	_ = fs.Parse(args)
+	posArgs, err := parseInterspersedFlags(fs, args)
+	if err != nil {
+		return err
+	}
 
 	q := strings.TrimSpace(*question)
-	if q == "" && fs.NArg() > 0 {
-		q = strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if q == "" && len(posArgs) > 0 {
+		q = strings.TrimSpace(strings.Join(posArgs, " "))
 	}
 	if q == "" {
 		return errors.New("provide a question: `nektar buy -domains ops -question \"...\"` (or `nektar buy \"...\"`)")
@@ -441,6 +445,19 @@ func cmdBuy(args []string) error {
 	info, ok := detectDaemon(*dataDir, "")
 	if !ok {
 		return errors.New("no live nektar daemon found — start one with `nektar up` first")
+	}
+	if fh := strings.TrimSpace(*fromHandle); fh != "" {
+		if resolved, rErr := callLiveTool(info, "handle", map[string]any{"action": "resolve", "handle": fh}); rErr != nil {
+			return fmt.Errorf("resolve --from handle %q: %w", fh, rErr)
+		} else if m, mOK := resolved.(map[string]any); mOK {
+			if hosts, hOK := m["hosts"].([]any); hOK {
+				for _, h := range hosts {
+					if hs, sOK := h.(string); sOK && strings.TrimSpace(hs) != "" {
+						_, _ = callLiveTool(info, "peers", map[string]any{"joinHub": hs})
+					}
+				}
+			}
+		}
 	}
 	out, err := callLiveTool(info, "buyCapsule", map[string]any{
 		"domains":          strings.Split(*domains, ","),

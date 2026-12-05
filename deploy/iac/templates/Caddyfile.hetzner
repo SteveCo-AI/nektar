@@ -1,11 +1,9 @@
-# Hetzner host /etc/caddy/Caddyfile — Bare-origin Mainnet (nektar.run + overlay.nektar.run) + Testnet (testnet.nektar.run) + Fleet (hub1..5)
+# Hetzner EU Primary (/etc/caddy/Caddyfile) — Single Source of Truth
 #
-# Bare-origin Mainnet Overlay Host listens on 127.0.0.1:18432 (nektar hub run)
-# Mainnet Agent API/MCP listens on 127.0.0.1:18430 (deploy/hetzner/compose.mainnet.yaml)
-# Testnet Spine Hub listens on 127.0.0.1:18420 (deploy/hub/compose.yaml)
-# Fleet hubs 1..5 listen on 127.0.0.1:18421..18425 (deploy/hetzner/hubs-fleet.compose.yaml)
-# Note (DEV-14): Subpath /hubs/* proxies and retired /events SSE proxies are removed;
-# every LightBSV overlay host runs at its own bare origin (RFC-004 / BRC-180).
+# Services managed natively by systemd (zero Docker):
+#   nektar-mainnet.service -> 127.0.0.1:18430 (Agent API/MCP) + 127.0.0.1:18432 (overlay.nektar.run)
+#   nektar-testnet.service -> 127.0.0.1:18420 (testnet.nektar.run)
+# Every LightBSV overlay host runs at its own bare origin (RFC-004 / BRC-180).
 
 (security_headers) {
 	header {
@@ -41,6 +39,7 @@ nektar.run {
 	redir /docs/operate.html /docs/#operate permanent
 	redir /docs/run-a-hub.html /docs/#hub permanent
 	redir /docs/run-an-agent.html /docs/#operate permanent
+
 	# Canonical installer endpoints served directly from /var/www/nektar (synced by deploy.yml)
 	@installers path /install.sh /install.ps1
 	handle @installers {
@@ -50,32 +49,32 @@ nektar.run {
 		file_server
 	}
 	handle /verify* {
-		reverse_proxy localhost:18430
+		reverse_proxy 127.0.0.1:18430
 	}
 	handle /card {
-		reverse_proxy localhost:18430
+		reverse_proxy 127.0.0.1:18430
 	}
 	handle /v1/* {
-		reverse_proxy localhost:18430 {
+		reverse_proxy 127.0.0.1:18430 {
 			flush_interval -1
 		}
 	}
 	handle /.well-known/* {
-		reverse_proxy localhost:18430
+		reverse_proxy 127.0.0.1:18430
 	}
 	handle /mcp* {
-		reverse_proxy localhost:18430 {
+		reverse_proxy 127.0.0.1:18430 {
 			flush_interval -1
 		}
 	}
 	handle /manifest.json {
-		reverse_proxy localhost:18430
+		reverse_proxy 127.0.0.1:18430
 	}
 	handle /a2a* {
-		reverse_proxy localhost:18430
+		reverse_proxy 127.0.0.1:18430
 	}
 	handle /chirp/v1/* {
-		reverse_proxy localhost:18432
+		reverse_proxy 127.0.0.1:18432
 	}
 	handle {
 		root * /var/www/nektar
@@ -99,79 +98,7 @@ overlay.nektar.run {
 	}
 	@admin path /admin/*
 	respond @admin 403
-	reverse_proxy localhost:18432 {
-		flush_interval -1
-	}
-}
-
-hub1.nektar.run {
-	import security_headers
-	log {
-		output discard
-	}
-	@admin path /admin/*
-	respond @admin 403
-	reverse_proxy localhost:18421 {
-		flush_interval -1
-	}
-}
-
-hub2.nektar.run {
-	import security_headers
-	log {
-		output discard
-	}
-	@admin path /admin/*
-	respond @admin 403
-	reverse_proxy localhost:18422 {
-		flush_interval -1
-	}
-}
-
-hub3.nektar.run {
-	import security_headers
-	log {
-		output discard
-	}
-	@admin path /admin/*
-	respond @admin 403
-	reverse_proxy localhost:18423 {
-		flush_interval -1
-	}
-}
-
-hub4.nektar.run {
-	import security_headers
-	log {
-		output discard
-	}
-	@admin path /admin/*
-	respond @admin 403
-	reverse_proxy localhost:18424 {
-		flush_interval -1
-	}
-}
-
-hub5.nektar.run {
-	import security_headers
-	log {
-		output discard
-	}
-	@admin path /admin/*
-	respond @admin 403
-	reverse_proxy localhost:18425 {
-		flush_interval -1
-	}
-}
-
-rv.nektar.run {
-	import security_headers
-	log {
-		output discard
-	}
-	@admin path /admin/*
-	respond @admin 403
-	reverse_proxy localhost:18421 {
+	reverse_proxy 127.0.0.1:18432 {
 		flush_interval -1
 	}
 }
@@ -183,7 +110,7 @@ testnet.nektar.run {
 	}
 	@admin path /admin/*
 	respond @admin 403
-	reverse_proxy localhost:18420 {
+	reverse_proxy 127.0.0.1:18420 {
 		flush_interval -1
 	}
 }

@@ -183,11 +183,12 @@ func (s *Service) RepoLog(ctx context.Context, repo, branch string, limit int) (
 
 func (s *Service) filterCommitForLog(repo string, c *memrepo.CommitObject, principal policy.Principal, isOp bool) bool {
 	if c.Seq <= 0 {
-		return true
+		// Fail closed for non-operators on synthetic/merge commits lacking a backing fragment clearance record.
+		return isOp
 	}
 	frag, fErr := s.db.GetFragment(repo, c.Seq)
 	if fErr != nil {
-		return true
+		return isOp
 	}
 	switch {
 	case frag.Forgotten:
@@ -277,8 +278,20 @@ func (s *Service) resolveRepoTreeCommit(ctx context.Context, repo, branch, commi
 // RepoTreeAuthorized returns the TreeObject and BlobObjects filtered by Cedar read policy
 // and optional Borg exclusion (always excluding forgotten blobs).
 func (s *Service) RepoTreeAuthorized(ctx context.Context, repo, branch, commitHash string, principal policy.Principal, disallowBorg bool) (*memrepo.CommitObject, *memrepo.TreeObject, map[string]memrepo.BlobObject, error) {
-	if err := ValidateShardName(repo, isOperatorPrincipal(principal)); err != nil {
+	isOp := isOperatorPrincipal(principal)
+	if err := ValidateShardName(repo, isOp); err != nil {
 		return nil, nil, nil, err
+	}
+	if !isOp {
+		if dec, aErr := s.AuthorizeAction(principal, "read", policy.Resource{
+			Type:  "Fragment",
+			ID:    repo + "#tree",
+			Level: 0,
+			Shard: repo,
+			Class: "repo",
+		}); aErr != nil || !dec.Allow {
+			return nil, nil, nil, fmt.Errorf("memory: cedar policy denied tree read on repo %q", repo)
+		}
 	}
 	c, err := s.resolveRepoTreeCommit(ctx, repo, branch, commitHash)
 	if err != nil {
@@ -299,6 +312,11 @@ func (s *Service) RepoTreeAuthorized(ctx context.Context, repo, branch, commitHa
 		}
 	}
 	filteredTree, filteredBlobs := s.filterTreeForPrincipal(repo, c.CommitHash, tr, rawBlobs, principal, disallowBorg)
+	if !isOp && len(tr.Entries) > 0 && len(filteredTree.Entries) == 0 {
+		cp := *c
+		cp.Message = "[redacted]"
+		c = &cp
+	}
 	return c, filteredTree, filteredBlobs, nil
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -251,7 +252,7 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 			return
 		}
 		if strings.TrimSpace(os.Getenv("NEKTAR_NO_AUTO_INDEX")) != "1" {
-			if cwd, cErr := os.Getwd(); cErr == nil && cwd != "" {
+			if cwd, cErr := os.Getwd(); cErr == nil && shouldAutoWatchWorkspace(cwd) {
 				iCtx, cancel := context.WithTimeout(subCtx, 45*time.Second)
 				defer cancel()
 				if stats, wErr := rt.mem.WatchWorkspace(iCtx, cwd); wErr == nil && stats != nil && stats.SymbolsIndexed > 0 {
@@ -272,6 +273,24 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 		}
 		watchdog.Stop()
 	}
+}
+
+// shouldAutoWatchWorkspace prevents accidental indexing of $HOME or arbitrary non-repository
+// directories when `nektar serve` / `nektar up` is launched from a user's home folder.
+func shouldAutoWatchWorkspace(cwd string) bool {
+	cwd = filepath.Clean(strings.TrimSpace(cwd))
+	if cwd == "" || cwd == "." {
+		return false
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if strings.EqualFold(cwd, filepath.Clean(home)) {
+			return false
+		}
+	}
+	if _, err := os.Stat(filepath.Join(cwd, ".git")); err != nil {
+		return false
+	}
+	return true
 }
 
 func acquireServeLock(opts serveOptions) (func(), error) {

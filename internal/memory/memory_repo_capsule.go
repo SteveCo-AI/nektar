@@ -1036,6 +1036,8 @@ func persistCapsuleFragmentsAndCommitsTx(
 		f.Shard = targetRepo
 		f.Tainted = true
 		if isForeignImport {
+			// Never trust a foreign capsule's self-declared Distilled flag (prevents autonomous resale laundering).
+			f.Distilled = false
 			f.BatchN = -1
 			f.LeafIndex = -1
 			f.AnchorTxID = ""
@@ -1255,6 +1257,13 @@ func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq
 		lastHead = cap.Commits[len(cap.Commits)-1]
 	}
 	normStrategy := normalizeCapsuleMergeStrategy(req.mergeStrategy)
+	// Inbound Trojan firewall: scan foreign capsule fragments and inline blobs for prompt-injection
+	// imperatives, Unicode bidi/tag spoofing, role escapes, or fake nektarr1.* footers; auto-quarantine on hit.
+	if isForeignImport && normStrategy != "quarantine" {
+		if capsuleTriggersInboundQuarantine(cap) {
+			normStrategy = "quarantine"
+		}
+	}
 	mergedCacheKey := fmt.Sprintf("%s\x00%s\x00%s\x00%t\x00%s", targetRepo, dstBranch, importBranch, req.mergeIntoMain, lastHead.CommitHash)
 	if lastHead.CommitHash != "" && normStrategy != "quarantine" {
 		s.mergedCapMu.RLock()
@@ -1343,6 +1352,7 @@ func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq
 					ExpectedHead:          mergePlan.expHead,
 					HasExpectedHead:       true,
 					SkipSyntheticFragment: importedFrags > 0,
+					ForceTainted:          isForeignImport,
 				},
 			)
 			if mErr != nil {

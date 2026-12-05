@@ -687,9 +687,23 @@ func populateIndexedRecord(rec *indexedRecord, p MarketPayload) error {
 		return populateFeedUpdateRecord(rec, p.Body)
 	case KindBox:
 		return populateBoxRecord(rec, p.Body)
+	case KindBboxRelay:
+		return populateBboxRelayRecord(rec, p.Body)
 	default:
 		return nil
 	}
+}
+
+func populateBboxRelayRecord(rec *indexedRecord, body []byte) error {
+	sr, err := DecodeBboxRelayPayload(body)
+	if err != nil {
+		return err
+	}
+	rec.pub = strings.ToLower(strings.TrimSpace(sr.Relay.Pub))
+	rec.buyerPub = strings.ToLower(strings.TrimSpace(sr.Relay.RecipientPub))
+	rec.domains = []string{"bbox"}
+	rec.exp = sr.Relay.Exp
+	return nil
 }
 
 func populateBoxRecord(rec *indexedRecord, body []byte) error {
@@ -977,7 +991,7 @@ func (f *compiledMarketFilter) matchesIdentity(rec indexedRecord) bool {
 	if q.Pub != "" && rec.pub != q.Pub {
 		return false
 	}
-	if q.BuyerPub != "" && rec.buyerPub != q.BuyerPub {
+	if q.BuyerPub != "" && !strings.EqualFold(rec.buyerPub, q.BuyerPub) {
 		return false
 	}
 	if q.SubjectPub != "" && !strings.EqualFold(rec.subjectPub, q.SubjectPub) {

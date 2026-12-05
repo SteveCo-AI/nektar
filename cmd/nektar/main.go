@@ -106,6 +106,8 @@ var cliCommands = map[string]func([]string) error{
 	"service":          cmdService,
 	"zk":               cmdZK,
 	"check-mainnet":    cmdCheckMainnet,
+	"canary":           cmdCanary,
+	"seed":             cmdSeed,
 	"version":          cmdVersion,
 	"upgrade":          cmdUpgrade,
 }
@@ -119,6 +121,16 @@ func main() {
 	}
 	cmd := os.Args[1]
 	args := os.Args[2:]
+	if cmd == "-h" || cmd == "--help" || cmd == "help" {
+		if len(args) > 0 {
+			if subFn, subOK := cliCommands[args[0]]; subOK {
+				_ = subFn([]string{"--help"})
+				os.Exit(0)
+			}
+		}
+		printUsage()
+		os.Exit(0)
+	}
 	if cmd == "version" || cmd == "-v" || cmd == "--version" {
 		if err := cmdVersion(args); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -429,17 +441,19 @@ func buildChainConfigForRuntime(net, dir string) chain.Config {
 		}
 	}
 	return chain.Config{
-		Network:         net,
-		DataDir:         dir,
-		WalletMode:      envOr("NEKTAR_WALLET", "auto"),
-		WalletWireURL:   envOr("NEKTAR_WALLET_WIRE_URL", "http://127.0.0.1:3321"),
-		WalletProfile:   envOr("NEKTAR_WALLET_PROFILE", "standard"),
-		FeeRateSatPerKB: envUint64("NEKTAR_FEE_RATE_SAT_KB", 0),
-		HeaderSource:    strings.TrimSpace(os.Getenv("NEKTAR_HEADERS_SOURCE")),
-		ChainSpec:       os.Getenv("NEKTAR_CHAIN_SPEC"),
-		SettleSpec:      os.Getenv("NEKTAR_SETTLE_SPEC"),
-		SettleDepth:     int(envInt64("NEKTAR_SETTLE_DEPTH", 0)),
-		ArcadeKey:       os.Getenv("NEKTAR_ARCADE_KEY"),
+		Network:                  net,
+		DataDir:                  dir,
+		WalletMode:               envOr("NEKTAR_WALLET", "embedded"),
+		WalletWireURL:            envOr("NEKTAR_WALLET_WIRE_URL", "http://127.0.0.1:3321"),
+		WalletProfile:            envOr("NEKTAR_WALLET_PROFILE", "standard"),
+		FeeRateSatPerKB:          envUint64("NEKTAR_FEE_RATE_SAT_KB", 0),
+		HeaderSource:             strings.TrimSpace(os.Getenv("NEKTAR_HEADERS_SOURCE")),
+		ChainSpec:                os.Getenv("NEKTAR_CHAIN_SPEC"),
+		SettleSpec:               os.Getenv("NEKTAR_SETTLE_SPEC"),
+		SettleDepth:              int(envInt64("NEKTAR_SETTLE_DEPTH", 0)),
+		ZeroConfMaxSats:          envUint64("NEKTAR_ZERO_CONF_MAX_SATS", 0),
+		ZeroConfMaxAggregateSats: envUint64("NEKTAR_ZERO_CONF_AGG_SATS", 0),
+		ArcadeKey:                os.Getenv("NEKTAR_ARCADE_KEY"),
 		RPCUser:         os.Getenv("NEKTAR_RPC_USER"),
 		RPCPass:         os.Getenv("NEKTAR_RPC_PASS"),
 		WoCKey:          os.Getenv("NEKTAR_WOC_KEY"),

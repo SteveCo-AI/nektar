@@ -32,11 +32,14 @@ func cmdDock(args []string) error {
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
-	_ = fs.Parse(args)
+	posArgs, err := parseInterspersedFlags(fs, args)
+	if err != nil {
+		return err
+	}
 
 	var targets []string
-	if fs.NArg() > 0 {
-		for _, a := range fs.Args() {
+	if len(posArgs) > 0 {
+		for _, a := range posArgs {
 			targets = append(targets, strings.ToLower(strings.TrimSpace(a)))
 		}
 	} else {

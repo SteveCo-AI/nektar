@@ -279,6 +279,15 @@ type purchaseCreditInput struct {
 
 func (b *Broker) creditLivePurchasePayment(ctx context.Context, in purchaseCreditInput) error {
 	if b.mem.Chain().Network() == "memory" {
+		if in.isBRC29 && len(in.beefBytes) > 0 && in.req.DerivationPrefix != "" && in.req.SenderIdentityKey != "" {
+			// Best-effort BRC-29 internalization on shared memory chains so 0-sat seller E2E tests
+			// earn genuinely spendable sats (non-shared unit test chains ignore SPV mismatch gracefully).
+			_, _ = b.mem.Chain().InternalizeBRC29(
+				nwallet.WithAlreadyRelayed(ctx), in.beefBytes, in.req.OutputIndex,
+				in.req.DerivationPrefix, in.req.DerivationSuffix, in.req.SenderIdentityKey,
+				"market sale "+in.offerID, []string{"market", "sale"},
+			)
+		}
 		return nil
 	}
 	intCtx := ctx
@@ -453,6 +462,20 @@ func (b *Broker) finalizeImmediatePurchase(ctx context.Context, in purchaseFinal
 	sellerReceipt, sellerReceiptJSON := b.buildSignedPurchaseReceipt(ctx, req, sale, txid, in.beefBytes, freshPB)
 	if err := b.persistSellerSettledStandard(ctx, in, revealKeyHex, sellerReceipt, sellerReceiptJSON); err != nil {
 		return nil, err
+	}
+	// If this was a 0-sat cold-start seller's first earned sale, immediately auto-anchor the shard
+	// and warm nk\x02 + bb\x02 postage trees using the freshly internalized BRC-29 sats!
+	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().BalanceSats() >= 250 {
+		shardToAnchor := sale.Shard
+		needAnchor := freshPB == nil
+		b.spawnTracked(20*time.Second, func(aCtx context.Context) {
+			if needAnchor && shardToAnchor != "" {
+				if _, aErr := b.mem.AnchorShard(aCtx, shardToAnchor); aErr != nil {
+					log.Printf("market: post-sale auto-anchor shard %s: %v", shardToAnchor, aErr)
+				}
+			}
+			b.WarmPostageTrees(aCtx)
+		})
 	}
 	return &PurchaseResponse{
 		OK:             true,

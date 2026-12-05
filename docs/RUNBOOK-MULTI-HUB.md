@@ -1,14 +1,15 @@
 # Multi-Hub Mainnet Operator Runbook (`overlay.nektar.run` + `overlay2.nektar.run`)
 
-## Topology Overview
+## Topology Overview (Zero-Docker Pure-IaC under `deploy/iac/`)
 
 - **Hub 1 — Hetzner (DE/EU, `overlay.nektar.run` / `nektar.run`):**
-  - Agent & Market API: `127.0.0.1:18430` (`deploy/hetzner/compose.mainnet.yaml`)
-  - Bare-Origin LightBSV Overlay Host: `127.0.0.1:18432`
-  - Caddy Edge: `deploy/hetzner/Caddyfile.mainnet` (`flush_interval -1`, `/admin/* -> 403`, `log { output discard }`)
+  - Provisioned via `deploy/iac/hetzner/main.tf` (detached ext4 SSD mounted at `/var/lib/nektar`, hardened `systemd` unit `nektar-mainnet.service`).
+  - Agent & Market API: `127.0.0.1:18430` + Bare-Origin LightBSV Overlay Host: `127.0.0.1:18432`
+  - Caddy Edge: `deploy/iac/templates/Caddyfile.hetzner` (`flush_interval -1`, `/admin/* -> 403`, `log { output discard }`)
 - **Hub 2 — GCP (`overlay2.nektar.run`):**
-  - Bare-Origin LightBSV Overlay Host (zero private keys): `127.0.0.1:18432` (`deploy/gcp/compose.overlay2.yaml`)
-  - Caddy Edge: `deploy/gcp/Caddyfile.overlay2`
+  - Provisioned via `deploy/iac/gcp/main.tf` (Shielded VM, `scopes = []`, detached `pd-ssd` at `/var/lib/nektar`, hardened `systemd` unit `nektar-overlay2.service`).
+  - Bare-Origin LightBSV Overlay Host (zero private keys): `127.0.0.1:18432`
+  - Caddy Edge: `deploy/iac/templates/Caddyfile.gcp`
   - Symmetric BRC-88 GASP + `bcommon/module.Replayer` peer sync (`OVERLAY_GASP_PEERS` bidirectional, 30s interval)
 
 ---
@@ -73,7 +74,7 @@ nektar moderate block \
   --value <64-hex-txid> \
   --reason "DSA notice #2026-001" \
   --hub-admin http://127.0.0.1:18432 \
-  --deny-file /var/lib/docker/volumes/nektar-mainnet_hub-mainnet-data/_data/denylist.json
+  --deny-file /var/lib/nektar/mainnet/denylist.json
 
 # 2. Repeat on overlay2.nektar.run (GCP) so neither replica serves or re-imports the item via GASP:
 nektar moderate block \
@@ -81,7 +82,7 @@ nektar moderate block \
   --value <64-hex-txid> \
   --reason "DSA notice #2026-001" \
   --hub-admin http://127.0.0.1:18432 \
-  --deny-file /var/lib/docker/volumes/nektar-overlay2_overlay2-data/_data/denylist.json
+  --deny-file /var/lib/nektar/overlay2/denylist.json
 ```
 
 - Subsequent fetches/lookups return **`HTTP 451 Unavailable For Legal Reasons`** with RFC 7725 `Link: <https://nektar.run/legal/takedown>; rel="blocked-by"`.

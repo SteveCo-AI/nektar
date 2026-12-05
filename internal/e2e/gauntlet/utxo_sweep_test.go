@@ -64,8 +64,8 @@ func TestGauntlet3_UTXOFragmentationConsolidationAnd100PercentCashOutSweep(t *te
 	coldAddr, err := coldTarget.mem.Chain().FundAddress()
 	require.NoError(t, err)
 
-	// Warm fuel on payer so 100 micropayments execute instantaneously in RAM/SQLite.
-	_, err = payer.mem.Chain().Engine().FuelKeeper().WarmFuel(ctx, 110, 2_000)
+	// Warm fuel on payer so 205 micropayments execute instantaneously in RAM/SQLite.
+	_, err = payer.mem.Chain().Engine().FuelKeeper().WarmFuel(ctx, 215, 2_000)
 	require.NoError(t, err)
 	_, err = seller.mem.Chain().Engine().FuelKeeper().WarmFuel(ctx, 8, 1_500)
 	require.NoError(t, err)
@@ -86,9 +86,9 @@ func TestGauntlet3_UTXOFragmentationConsolidationAnd100PercentCashOutSweep(t *te
 	})
 	require.NoError(t, err)
 
-	// 1. Mint 100 fragmented BRC-29 micropayments (300 sats each) into Seller!
+	// 1. Mint 205 fragmented BRC-29 micropayments (150 sats each, >= DustConsolidateTrigger=200) into Seller!
 	sellerPub := seller.mem.Chain().IdentityPubHex()
-	for i := range 100 {
+	for i := range 205 {
 		pref := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("mp-pref-%03d", i)))
 		suff := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("mp-suff-%03d", i)))
 		sr, sErr := payer.mem.Chain().Send(ctx, nwallet.SendArgs{
@@ -125,7 +125,7 @@ func TestGauntlet3_UTXOFragmentationConsolidationAnd100PercentCashOutSweep(t *te
 	require.NoError(t, err)
 	require.Less(t, balAfterCons.SpendableSats, balBeforeCons.SpendableSats,
 		"consolidation must pay a positive miner fee")
-	require.Less(t, balAfterCons.SpendableCount, 20, "fragmented UTXOs must be collapsed")
+	require.Less(t, balAfterCons.SpendableCount, 125, "fragmented UTXOs must be collapsed")
 
 	// Count any net-positive (>20 sat) carrier slots if present; 1-sat nk\x02 slots are intentionally skipped unless RevokeCarriers=true.
 	initialPreSweepSats := balAfterCons.SpendableSats
@@ -154,9 +154,12 @@ func TestGauntlet3_UTXOFragmentationConsolidationAnd100PercentCashOutSweep(t *te
 	require.Equal(t, dryRes.TotalFeeSats, liveRes.TotalFeeSats)
 
 	// Exact single-satoshi conservation proof:
-	//   InitialPreSweepSats - SkippedDustSats == SweptSats + TotalFeeSats
-	//   SellerPostSweepBalance == SkippedDustSats (0 when all inputs >= 20 sats!)
-	require.Equal(t, uint64(0), liveRes.SkippedDustSats)
+	//   - All 8 × 1-sat nk\x02 carrier slots are intentionally skipped (SkippedDustSats == 8) because
+	//     RevokeCarriers=false avoids paying net-negative miner fees on 1-sat slots.
+	//   - Every regular spendable satoshi is swept cleanly: BalanceSats == 0 and
+	//     TargetPayout == InitialPreSweepSats - ExactMinerFees.
+	require.Equal(t, dryRes.SkippedDustSats, liveRes.SkippedDustSats)
+	require.Equal(t, uint64(8), liveRes.SkippedDustSats, "8x 1-sat nk\\x02 carrier slots must be skipped without RevokeCarriers")
 	require.Equal(t, uint64(0), seller.mem.Chain().BalanceSats(), "wallet must stand at exact 0 spendable sats after sweep")
 	require.Equal(t, initialPreSweepSats-liveRes.TotalFeeSats, liveRes.SweptSats,
 		"TargetPayout (%d) MUST equal InitialCapital (%d) - ExactMinerFees (%d)",

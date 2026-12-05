@@ -77,3 +77,8 @@ groups:
         for: 3m
         labels: { severity: critical }
         annotations: { summary: 'Zero healthy BSV ARC broadcaster endpoints available (nektar_arc_endpoints_open_breaker tripped)' }
+      - alert: NektarSQLiteWALBloated
+        expr: nektar_sqlite_wal_bytes > 134217728
+        for: 15m
+        labels: { severity: warning }
+        annotations: { summary: 'nektar.sqlite-wal exceeds 128 MiB — check for long-running readers starving WAL checkpoints' }

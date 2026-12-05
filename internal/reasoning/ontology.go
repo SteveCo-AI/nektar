@@ -175,7 +175,8 @@ func CompileAxiom(ax OntologyAxiom) ([]string, error) {
 			if len(cl.Premises) == 0 {
 				return nil, fmt.Errorf("ontology: mangleRule %q must have premises (bare EDB facts forbidden)", id)
 			}
-			if IsReservedSystemPredicate(cl.Head.Predicate.Symbol) {
+			switch strings.ToLower(strings.TrimSpace(cl.Head.Predicate.Symbol)) {
+			case "consensus_time", "consensus_height", "permitted", "prohibited", "obligated", "trust_score":
 				return nil, fmt.Errorf("ontology: mangleRule %q cannot derive reserved system predicate %q", id, cl.Head.Predicate.Symbol)
 			}
 		}

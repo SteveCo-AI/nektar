@@ -186,6 +186,11 @@ func (s *Service) recallAllShardsRanked(ctx context.Context, shards []string, in
 		if qLower != "" && strings.Contains(strings.ToLower(combined[i].Text), qLower) {
 			sc += 0.25
 		}
+		// Apply a 15% tie-breaker discount to external/purchased memories so self-authored
+		// verified knowledge wins ties without hiding bought capsules from default recall.
+		if combined[i].Tainted || (combined[i].OriginTier != "" && combined[i].OriginTier != OriginTierSelf) {
+			sc *= 0.85
+		}
 		if sc > 0 {
 			combined[i].Score = sc
 		}

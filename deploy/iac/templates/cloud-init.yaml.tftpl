@@ -1,0 +1,162 @@
+#cloud-config
+# Nektar v0.1 — Single Unified Zero-Docker Pure-IaC Cloud-Init Template
+# Rendered via OpenTofu/Terraform templatefile() for both Hetzner EU and GCP US/EU.
+# Runs the static zero-CGO `nektar` binary directly under hardened systemd + Caddy TLS 1.3.
+
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - jq
+  - ufw
+  - unattended-upgrades
+  - debian-keyring
+  - debian-archive-keyring
+  - apt-transport-https
+
+users:
+  - default
+  - name: nektar
+    system: true
+    shell: /usr/sbin/nologin
+    home: /var/lib/nektar
+    create_home: false
+
+write_files:
+  - path: /etc/sysctl.d/99-nektar-hardening.conf
+    permissions: '0644'
+    content: |
+      net.ipv4.tcp_syncookies = 1
+      net.ipv4.conf.all.rp_filter = 1
+      net.ipv4.conf.default.rp_filter = 1
+      net.ipv4.conf.all.accept_redirects = 0
+      net.ipv6.conf.all.accept_redirects = 0
+      fs.protected_hardlinks = 1
+      fs.protected_symlinks = 1
+
+  - path: /etc/caddy/Caddyfile
+    permissions: '0644'
+    encoding: b64
+    content: ${caddyfile_b64}
+
+  - path: /usr/local/sbin/nektar-install-binary
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      TAG="$${1:-latest}"
+      if [ "$TAG" = "latest" ]; then
+        BASE="https://github.com/kryptokrates/nektar/releases/latest/download"
+      else
+        BASE="https://github.com/kryptokrates/nektar/releases/download/$TAG"
+      fi
+      TMP="$(mktemp -d)"
+      trap 'rm -rf "$TMP"' EXIT
+      curl -fsSL "$BASE/nektar-linux-amd64.tar.gz" -o "$TMP/nektar-linux-amd64.tar.gz"
+      curl -fsSL "$BASE/SHA256SUMS" -o "$TMP/SHA256SUMS"
+      (cd "$TMP" && grep ' nektar-linux-amd64\.tar\.gz$' SHA256SUMS | sha256sum -c -)
+      tar -xzf "$TMP/nektar-linux-amd64.tar.gz" -C "$TMP" nektar
+      if [ -f /usr/local/bin/nektar ]; then
+        cp -p /usr/local/bin/nektar /usr/local/bin/nektar.prev
+      fi
+      install -m 0755 "$TMP/nektar" /usr/local/bin/nektar.new
+      mv -f /usr/local/bin/nektar.new /usr/local/bin/nektar
+      /usr/local/bin/nektar version
+
+%{ for svc in services ~}
+  - path: /etc/systemd/system/${svc.name}.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=${svc.description}
+      After=network-online.target local-fs.target
+      Wants=network-online.target
+%{ if svc.require_env_file ~}
+      ConditionPathExists=${svc.env_file}
+%{ endif ~}
+
+      [Service]
+      Type=simple
+      User=nektar
+      Group=nektar
+      StateDirectory=nektar
+      WorkingDirectory=/var/lib/nektar/${svc.data_subdir}
+      ExecStart=${svc.exec_start}
+      EnvironmentFile=-${svc.env_file}
+%{ for k, v in svc.env ~}
+      Environment="${k}=${v}"
+%{ endfor ~}
+      Restart=always
+      RestartSec=3
+      TimeoutStopSec=25
+      LimitNOFILE=65536
+      MemoryMax=${svc.memory_max}
+      # Kernel sandbox hardening (no Docker daemon required)
+      NoNewPrivileges=true
+      PrivateTmp=true
+      PrivateDevices=true
+      ProtectSystem=strict
+      ProtectHome=true
+      ProtectKernelTunables=true
+      ProtectKernelModules=true
+      ProtectControlGroups=true
+      RestrictSUIDSGID=true
+      RestrictRealtime=true
+      LockPersonality=true
+      ReadWritePaths=/var/lib/nektar
+
+      [Install]
+      WantedBy=multi-user.target
+
+%{ endfor ~}
+runcmd:
+  - sysctl --system
+  # 1. Host firewall defense-in-depth (in addition to cloud hypervisor firewall)
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow 80/tcp
+  - ufw allow 443/tcp
+  - ufw allow 443/udp
+  - ufw --force enable
+
+  # 2. Mount detached persistent SSD volume at /var/lib/nektar (survives VM rebuilds)
+  - |
+    set -euo pipefail
+    DEV="${data_device}"
+    for _ in $(seq 1 30); do
+      [ -b "$DEV" ] && break
+      sleep 1
+    done
+    if [ -b "$DEV" ]; then
+      if ! blkid "$DEV" >/dev/null 2>&1; then
+        mkfs.ext4 -F -m 1 -L nektar-data "$DEV"
+      fi
+      mkdir -p /var/lib/nektar
+      if ! grep -q " /var/lib/nektar " /etc/fstab; then
+        echo "$DEV /var/lib/nektar ext4 defaults,noatime,nofail 0 2" >> /etc/fstab
+      fi
+      mount -a
+    fi
+    mkdir -p /var/lib/nektar /var/lib/nektar/backups /etc/nektar /var/www/nektar
+%{ for svc in services ~}
+    mkdir -p /var/lib/nektar/${svc.data_subdir}
+%{ endfor ~}
+    chown -R nektar:nektar /var/lib/nektar
+    chmod 0700 /var/lib/nektar /etc/nektar
+
+  # 3. Install official Caddy TLS 1.3 edge proxy
+  - curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+  - curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list
+  - apt-get update && apt-get install -y caddy
+  - caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+  - systemctl enable --now caddy
+
+  # 4. Install SHA-256-verified static `nektar` binary and enable systemd units
+  - /usr/local/sbin/nektar-install-binary "${nektar_version}" || true
+  - systemctl daemon-reload
+%{ for svc in services ~}
+  - systemctl enable --now ${svc.name}.service || true
+%{ endfor ~}

@@ -26,6 +26,8 @@ func TestZeroURLNATWasmBoxDiscoveryAndCall(t *testing.T) {
 	buyer := openTEETestNode(t, ctx, shared, []string{overlay.URL()}, "nat-box-buyer", office, overlay.Objects(), false)
 	seller.mem.SetTEEProvider(&unavailableTestTEEProvider{})
 	buyer.mem.SetTEEProvider(&unavailableTestTEEProvider{})
+	seller.broker.Start(ctx)
+	buyer.broker.Start(ctx)
 
 	_, err := spendpolicy.ApprovePolicyPreset(buyer.mem.DB(), buyer.eng.Policy(), "buyer", nil, "test")
 	require.NoError(t, err)

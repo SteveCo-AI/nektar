@@ -259,7 +259,7 @@ func TestGauntlet2_OneSatWASMBombTortureAndPre402Shield(t *testing.T) {
 			res, cErr := honestBuyers[idx].app.Toolbox().ExecCallSkill(ctx, server.CallSkillToolInput{
 				SellerURL: seller.ts.URL,
 				Box:       "honest-fast-box",
-				Input:     fmt.Sprintf(`{"seq":%d,"check":"honest"}`, idx),
+				Input:     server.FlexJSONInput(fmt.Sprintf(`{"seq":%d,"check":"honest"}`, idx)),
 				MaxSats:   20,
 			})
 			honestDurs[idx] = time.Since(t0)

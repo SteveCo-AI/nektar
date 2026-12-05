@@ -73,8 +73,10 @@ func publishTestPeerWithFinger(t *testing.T, ctx context.Context, disc *Service,
 
 func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
 	ctx := context.Background()
+	shared := chain.NewSharedMemoryChain()
 	hNode, err := hub.NewNode(hub.Config{
 		Network:      "memory",
+		ChainTracker: shared,
 		EnableFinger: true,
 		EnableBbox:   true,
 		EnableBstore: true,
@@ -89,16 +91,16 @@ func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
 		defer hubSrv.Close()
 		hubURL = hubSrv.URL
 	} else {
-		ov := testkit.NewLightBSVOverlay(t, chain.NewSharedMemoryChain())
+		ov := testkit.NewLightBSVOverlay(t, shared)
 		hubURL = ov.URL()
 	}
 
 	// 1. Alice legitimately claims alice@nektar.run first via bfinger + ls_nektar.
-	aliceMem := newNodeMem(t)
+	aliceMem := newSharedNodeMem(t, shared)
 	aliceDisc := New(aliceMem, []string{hubURL}, nil)
 	publishTestPeerWithFinger(t, ctx, aliceDisc, hubURL, "alice@nektar.run", "http://127.0.0.1:19001")
 
-	buyerMem := newNodeMem(t)
+	buyerMem := newSharedNodeMem(t, shared)
 	buyerDisc := New(buyerMem, []string{hubURL}, nil)
 	if _, err := buyerDisc.DiscoverPeers(ctx, nil); err != nil {
 		t.Fatalf("initial DiscoverPeers: %v", err)
@@ -109,7 +111,7 @@ func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
 	}
 
 	// 2. Mallory attempts to spoof alice@nektar.run after Alice is TOFU-pinned!
-	malloryMem := newNodeMem(t)
+	malloryMem := newSharedNodeMem(t, shared)
 	malloryDisc := New(malloryMem, []string{hubURL}, nil)
 	publishTestPeerWithFinger(t, ctx, malloryDisc, hubURL, "alice@nektar.run", "http://127.0.0.1:6666")
 
@@ -124,12 +126,12 @@ func TestSybilHandleSpoofAndCollisionFailClosed(t *testing.T) {
 	}
 
 	// 3. Two simultaneous unpinned claimants for contested@nektar.run MUST fail closed for both.
-	eve1 := New(newNodeMem(t), []string{hubURL}, nil)
-	eve2 := New(newNodeMem(t), []string{hubURL}, nil)
+	eve1 := New(newSharedNodeMem(t, shared), []string{hubURL}, nil)
+	eve2 := New(newSharedNodeMem(t, shared), []string{hubURL}, nil)
 	publishTestPeerWithFinger(t, ctx, eve1, hubURL, "contested@nektar.run", "")
 	publishTestPeerWithFinger(t, ctx, eve2, hubURL, "contested@nektar.run", "")
 
-	freshObserver := New(newNodeMem(t), []string{hubURL}, nil)
+	freshObserver := New(newSharedNodeMem(t, shared), []string{hubURL}, nil)
 	if _, err := freshObserver.DiscoverPeers(ctx, nil); err != nil {
 		t.Fatalf("freshObserver DiscoverPeers: %v", err)
 	}

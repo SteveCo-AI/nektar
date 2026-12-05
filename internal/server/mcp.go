@@ -157,6 +157,10 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 		marketAppMeta,
 		func(ctx context.Context, in PeersToolInput) (any, error) { return tb.ExecPeersWithInput(ctx, in) })
 
+	addMCPTool(srv, "handle",
+		"Claim, inspect, or resolve a human-readable LightBSV `<handle>@nektar.run` identity via `bfinger` + BRC-169 (`action: \"claim\"|\"show\"|\"resolve\"`).",
+		func(ctx context.Context, in HandleToolInput) (any, error) { return tb.ExecHandle(ctx, in) })
+
 	addMCPToolWithMeta(srv, "lineage",
 		"Inspect the verified cryptographic Knowledge DAG (ancestors, descendants, signed refines/supersedes edges, and modality) for a fragment.",
 		provenanceAppMeta,

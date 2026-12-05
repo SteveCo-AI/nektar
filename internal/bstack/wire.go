@@ -65,6 +65,9 @@ const (
 	KindFeedUpdate ArtifactKind = "feed_update"
 	// KindBox (odd non-critical RFC 6709 kind 11) advertises a Pay-Per-Call WASM Box on ls_nektar.
 	KindBox ArtifactKind = "box"
+	// KindBboxRelay (odd non-critical RFC 6709 kind 13) relays an ECIES-sealed boxrec envelope on
+	// tm_nektar_<net>_<a..p> while a newly funded sender's bb\x02 funding tree awaits its first block.
+	KindBboxRelay ArtifactKind = "bbox_relay"
 )
 
 // ErrUnknownCriticalKind is returned when an nkt1 payload carries an unknown EVEN kind >= 6 (RFC 6709 / RFC-003).
@@ -84,7 +87,7 @@ func (p MarketPayload) IsUnknownExtensionKind() bool {
 		return true
 	}
 	switch p.Kind {
-	case KindWant, KindOffer, KindAttestation, KindRetirement, KindFeedUpdate, KindBox:
+	case KindWant, KindOffer, KindAttestation, KindRetirement, KindFeedUpdate, KindBox, KindBboxRelay:
 		return false
 	default:
 		return p.KindNum >= 5 && p.KindNum%2 == 1
@@ -279,6 +282,9 @@ func EncodePayload(p MarketPayload) ([]byte, error) {
 	case KindBox:
 		kindNum = KindNumBox
 		magic = MagicMarket
+	case KindBboxRelay:
+		kindNum = KindNumBboxRelay
+		magic = MagicMarket
 	default:
 		if p.KindNum >= 5 && p.KindNum <= 255 {
 			kindNum = p.KindNum
@@ -398,6 +404,11 @@ func DecodePayload(b []byte) (MarketPayload, error) {
 			return MarketPayload{}, record.ErrMagic
 		}
 		kind = KindBox
+	case KindNumBboxRelay:
+		if string(matchedMagic) != string(MagicMarket) {
+			return MarketPayload{}, record.ErrMagic
+		}
+		kind = KindBboxRelay
 	default:
 		if kindNum%2 == 0 {
 			return MarketPayload{}, fmt.Errorf("%w: %d", ErrUnknownCriticalKind, kindNum)

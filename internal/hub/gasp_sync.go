@@ -255,7 +255,8 @@ func isTopicNotCarriedErr(err error) bool {
 		strings.Contains(low, "unknown topic") ||
 		strings.Contains(low, "404-server error") ||
 		strings.Contains(low, "bucket this host does not carry") ||
-		strings.Contains(low, "does not carry office")
+		strings.Contains(low, "does not carry office") ||
+		strings.Contains(low, "index is not restored yet")
 }
 
 func (n *Node) pullTopicGASP(ctx context.Context, peer, topic string, res *SyncResult) error {

@@ -166,6 +166,7 @@ func readTailText(path string, maxBytes int) string {
 
 type upFlags struct {
 	opts       backgroundDaemonOpts
+	handle     string
 	dockTarget string
 	noDock     bool
 	noOpen     bool
@@ -178,11 +179,12 @@ func parseUpFlags(args []string) upFlags {
 	netName := fs.String("network", "", "Network: testnet (default) | main | memory")
 	mainnetShort := fs.Bool("mainnet", false, "Shorthand for --network main (requires --confirm I_UNDERSTAND)")
 	confirmFlag := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND when using --network main / --mainnet")
-	walletMode := fs.String("wallet", os.Getenv("NEKTAR_WALLET"), "Wallet custody mode: auto (default: BSV Desktop if running on :3321, else embedded) | client | embedded")
+	walletMode := fs.String("wallet", os.Getenv("NEKTAR_WALLET"), "Wallet custody mode: embedded (default) | auto | client")
 	walletWireURL := fs.String("wallet-wire-url", os.Getenv("NEKTAR_WALLET_WIRE_URL"), "BSV Desktop / BRC-100 wire URL (default http://127.0.0.1:3321)")
 	listenAddr := fs.String("listen", "", "HTTP listen address override (default 127.0.0.1:18420)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
-	withHub := fs.Bool("hub", false, "Also start bare-origin LightBSV Overlay Hub on :18421 (Unix/Linux)")
+	withHub := fs.Bool("hub", false, "Also start bare-origin LightBSV Overlay Hub on :18421")
+	handleFlag := fs.String("handle", "", "Optional LightBSV handle to claim (e.g. alice -> alice@nektar.run)")
 	dockTarget := fs.String("dock", "auto", "Clients to dock (auto or comma-separated IDs: claude,codex,hermes,openclaw,antigravity,openai,cursor,vscode)")
 	noDock := fs.Bool("no-dock", false, "Skip auto-docking AI clients")
 	noOpen := fs.Bool("no-open", false, "Do not auto-open the Dashboard in your browser")
@@ -203,6 +205,7 @@ func parseUpFlags(args []string) upFlags {
 			WithHub:       *withHub,
 			Quiet:         *asJSON,
 		},
+		handle:     strings.TrimSpace(*handleFlag),
 		dockTarget: *dockTarget,
 		noDock:     *noDock,
 		noOpen:     *noOpen,
@@ -282,6 +285,9 @@ func cmdUp(args []string) error {
 	fundAddr, activeWalletMode, balanceSats := fetchLiveWalletSummary(info)
 	faucetDripSats := maybeDripTestnetFaucet(info, activeWalletMode, &balanceSats, &fundAddr, &activeWalletMode)
 	tradingPosture := ensureZeroConfigTradingPolicy(info, activeWalletMode, balanceSats, cfg.opts.Confirm)
+	if cfg.handle != "" {
+		maybeClaimHandleOnUp(cfg.handle, cfg.opts.DataDir, info.Network)
+	}
 
 	var desktopProbe nwallet.DesktopProbeStatus
 	if info.Network != "memory" && !cfg.asJSON {

@@ -305,6 +305,17 @@ func (m *Manager) BackupNow(ctx context.Context) (*Result, error) {
 	return res, err
 }
 
+func backupStagingParent(dataDir string) string {
+	if strings.TrimSpace(dataDir) == "" {
+		return ""
+	}
+	dir := filepath.Join(dataDir, ".backup-tmp")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return ""
+	}
+	return dir
+}
+
 // BackupToSink creates a streamed encrypted snapshot and uploads it to sink (using O(1) disk move/copy for LocalDirSink).
 func (m *Manager) BackupToSink(ctx context.Context, sink Sink, keep int) (*Result, error) {
 	if m == nil || m.cfg.DB == nil || m.cfg.Port == nil {
@@ -313,7 +324,12 @@ func (m *Manager) BackupToSink(ctx context.Context, sink Sink, keep int) (*Resul
 	if sink == nil {
 		return nil, errors.New("backup: sink is required")
 	}
-	if err := core.CheckDiskCircuitBreaker(os.TempDir(), 256<<20, 0); err != nil {
+	stageParent := backupStagingParent(m.cfg.DataDir)
+	checkDir := stageParent
+	if checkDir == "" {
+		checkDir = os.TempDir()
+	}
+	if err := core.CheckDiskCircuitBreaker(checkDir, 256<<20, 0); err != nil {
 		return nil, fmt.Errorf("backup: temp disk check: %w", err)
 	}
 	if localSink, ok := sink.(*LocalDirSink); ok && localSink.Dir != "" {
@@ -321,7 +337,7 @@ func (m *Manager) BackupToSink(ctx context.Context, sink Sink, keep int) (*Resul
 			return nil, fmt.Errorf("backup: target disk check: %w", err)
 		}
 	}
-	tmpOut, err := os.CreateTemp("", "nektar-bak-out-*.nktbak")
+	tmpOut, err := os.CreateTemp(stageParent, "nektar-bak-out-*.nktbak")
 	if err != nil {
 		return nil, err
 	}
@@ -411,7 +427,7 @@ func CreateEncryptedArchiveToFile(
 	if db == nil || port == nil || port.WalletInterface() == nil {
 		return nil, 0, "", errors.New("backup: db, chain port, and wallet interface are required")
 	}
-	tmpDir, err := os.MkdirTemp("", "nektar-bak-stage-*")
+	tmpDir, err := os.MkdirTemp(backupStagingParent(dataDir), "nektar-bak-stage-*")
 	if err != nil {
 		return nil, 0, "", fmt.Errorf("backup: create temp dir: %w", err)
 	}
@@ -490,7 +506,7 @@ func CreateEncryptedArchiveToFileWithPassphrase(
 	if db == nil || port == nil || port.WalletInterface() == nil {
 		return nil, 0, "", errors.New("backup: db, chain port, and wallet interface are required")
 	}
-	tmpDir, err := os.MkdirTemp("", "nektar-bak-stage-*")
+	tmpDir, err := os.MkdirTemp(backupStagingParent(dataDir), "nektar-bak-stage-*")
 	if err != nil {
 		return nil, 0, "", fmt.Errorf("backup: create temp dir: %w", err)
 	}
@@ -623,21 +639,39 @@ func stageSubdirFiles(ctx context.Context, dataDir, tmpDir string, prefixes []st
 				continue
 			}
 			srcFile := filepath.Join(dataDir, filepath.FromSlash(relSlash))
+			if strings.HasSuffix(relSlash, ".sqlite") {
+				dstCopy := filepath.Join(tmpDir, filepath.FromSlash(relSlash))
+				if mErr := os.MkdirAll(filepath.Dir(dstCopy), 0o700); mErr != nil {
+					return mErr
+				}
+				if vErr := vacuumSQLiteFileInto(ctx, srcFile, dstCopy); vErr != nil {
+					return fmt.Errorf("backup: snapshot %s: %w", relSlash, vErr)
+				}
+				if err := addStaged(relSlash, dstCopy); err != nil {
+					return err
+				}
+				continue
+			}
+			// Immutable content-addressed blobs (bstore, chirp, overlay/blobs) stream directly
+			// from dataDir without duplicating gigabytes onto staging disk or /tmp tmpfs.
+			if dirPrefix == "bstore" || dirPrefix == "chirp" || dirPrefix == "overlay/blobs" || dirPrefix == "hub_host/overlay/blobs" {
+				if err := addStaged(relSlash, srcFile); err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					return err
+				}
+				continue
+			}
 			dstCopy := filepath.Join(tmpDir, filepath.FromSlash(relSlash))
 			if mErr := os.MkdirAll(filepath.Dir(dstCopy), 0o700); mErr != nil {
 				return mErr
 			}
-			if strings.HasSuffix(relSlash, ".sqlite") {
-				if vErr := vacuumSQLiteFileInto(ctx, srcFile, dstCopy); vErr != nil {
-					return fmt.Errorf("backup: snapshot %s: %w", relSlash, vErr)
+			if cErr := copyFileStream(srcFile, dstCopy); cErr != nil {
+				if errors.Is(cErr, os.ErrNotExist) {
+					continue
 				}
-			} else {
-				if cErr := copyFileStream(srcFile, dstCopy); cErr != nil {
-					if errors.Is(cErr, os.ErrNotExist) {
-						continue
-					}
-					return fmt.Errorf("backup: stage %s: %w", relSlash, cErr)
-				}
+				return fmt.Errorf("backup: stage %s: %w", relSlash, cErr)
 			}
 			if err := addStaged(relSlash, dstCopy); err != nil {
 				return err
@@ -1424,12 +1458,15 @@ func RestoreArchiveFileWithPassphrase(ctx context.Context, archivePath, targetDa
 		return nil, err
 	}
 	defer clear(normID)
-	walletDir := filepath.Join(targetDataDir, "wallet")
-	if err := os.MkdirAll(walletDir, 0o700); err != nil {
+	keyDir, err := os.MkdirTemp("", "nektar-restore-key-*")
+	if err != nil {
 		return nil, err
 	}
-	idPath := filepath.Join(walletDir, "identity.json")
-	if err := os.WriteFile(idPath, normID, 0o600); err != nil {
+	defer func() { _ = os.RemoveAll(keyDir) }()
+	if err := os.MkdirAll(filepath.Join(keyDir, "wallet"), 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(keyDir, "wallet", "identity.json"), normID, 0o600); err != nil {
 		return nil, err
 	}
 	confirm := ""
@@ -1438,10 +1475,10 @@ func RestoreArchiveFileWithPassphrase(ctx context.Context, archivePath, targetDa
 	}
 	port, err := chain.Open(ctx, chain.Config{
 		Network:        core.NormalizeNetworkDefault(targetNet),
-		DataDir:        targetDataDir,
+		DataDir:        keyDir,
 		WalletMode:     "embedded",
 		MainnetConfirm: confirm,
-		TestTracker:    &chain.SharedMemoryChain{},
+		TestTracker:    chain.NewSharedMemoryChain(),
 	})
 	if err != nil {
 		return nil, err
@@ -1451,6 +1488,13 @@ func RestoreArchiveFileWithPassphrase(ctx context.Context, archivePath, targetDa
 	_ = port.Close()
 	if rErr != nil {
 		return nil, rErr
+	}
+	walletDir := filepath.Join(targetDataDir, "wallet")
+	if err := os.MkdirAll(walletDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(walletDir, "identity.json"), normID, 0o600); err != nil {
+		return nil, err
 	}
 	return manifest, nil
 }

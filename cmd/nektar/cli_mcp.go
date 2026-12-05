@@ -10,6 +10,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/server"
 )
@@ -24,29 +25,41 @@ func cmdMCP(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	dir := *dataDir
-	if dir == "" {
-		dir = defaultDataDirForNetwork(*netName)
-	}
-	// One brain, many mouths: transparently bridge stdio -> live daemon `/mcp` across Mainnet or Testnet!
-	if !*direct {
-		if info, ok := detectDaemon(*dataDir, *netName); ok {
-			return server.RunStdioBridge(ctx, info.URL, info.AuthToken, os.Stdin, os.Stdout)
-		}
-		// Auto-spawn a shared background daemon on demand so IDE/agent windows never collide on instance.lock!
-		if *netName != "memory" && os.Getenv("NEKTAR_MCP_NO_AUTOSTART") != "1" && os.Getenv("NEKTAR_EPHEMERAL") != "1" {
-			if info, err := ensureBackgroundDaemon(ctx, backgroundDaemonOpts{
-				Network: *netName,
-				Confirm: os.Getenv("NEKTAR_MAINNET_CONFIRM"),
-				DataDir: *dataDir,
-				Quiet:   true,
-			}); err == nil && info != nil {
-				return server.RunStdioBridge(ctx, info.URL, info.AuthToken, os.Stdin, os.Stdout)
+	effNet := *netName
+	effDir := *dataDir
+	effConfirm := os.Getenv("NEKTAR_MAINNET_CONFIRM")
+	if effNet == "" && os.Getenv("NEKTAR_NETWORK") == "" {
+		if prof, ok := core.ReadActiveProfile(""); ok && prof.Network != "" {
+			effNet = prof.Network
+			if prof.Network == "main" && prof.MainnetConfirm && effConfirm == "" {
+				effConfirm = "I_UNDERSTAND"
 			}
 		}
 	}
 
-	if *netName != "memory" {
+	dir := effDir
+	if dir == "" {
+		dir = defaultDataDirForNetwork(effNet)
+	}
+	// One brain, many mouths: transparently bridge stdio -> live daemon `/mcp` across Mainnet or Testnet!
+	if !*direct {
+		if info, ok := detectDaemon(effDir, effNet); ok {
+			return server.RunStdioBridgeForNetwork(ctx, info.URL, info.AuthToken, effNet, os.Stdin, os.Stdout)
+		}
+		// Auto-spawn a shared background daemon on demand so IDE/agent windows never collide on instance.lock!
+		if effNet != "memory" && os.Getenv("NEKTAR_MCP_NO_AUTOSTART") != "1" && os.Getenv("NEKTAR_EPHEMERAL") != "1" {
+			if info, err := ensureBackgroundDaemon(ctx, backgroundDaemonOpts{
+				Network: effNet,
+				Confirm: effConfirm,
+				DataDir: effDir,
+				Quiet:   true,
+			}); err == nil && info != nil {
+				return server.RunStdioBridgeForNetwork(ctx, info.URL, info.AuthToken, effNet, os.Stdin, os.Stdout)
+			}
+		}
+	}
+
+	if effNet != "memory" {
 		releaseLock, lockErr := acquireInstanceLock(dir, "mcp-stdio")
 		if lockErr != nil {
 			return lockErr
@@ -54,7 +67,7 @@ func cmdMCP(args []string) error {
 		defer releaseLock()
 	}
 
-	rt, err := openRuntime(ctx, *netName, *dataDir, DefaultLocalPort)
+	rt, err := openRuntime(ctx, effNet, effDir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}

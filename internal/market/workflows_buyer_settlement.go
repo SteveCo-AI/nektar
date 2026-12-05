@@ -491,6 +491,13 @@ func (e *Engine) fundEscrowFromWallet(rctx context.Context, dctx buyerEscrowDeal
 }
 
 func (e *Engine) buyerBroadcastBRC29Payment(rctx context.Context, dealID string, chosen bstack.OfferAd, chosenJSON []byte, now int64) (buyerPayResult, error) {
+	if strings.TrimSpace(chosen.SellerURL) == "" {
+		if br := e.getBroker(); br != nil {
+			if pfErr := br.PreflightNATDelivery(nil); pfErr != nil {
+				return buyerPayResult{NowUnix: now, PreBroadcastErr: pfErr.Error()}, nil
+			}
+		}
+	}
 	db := e.mem.DB()
 	buyMeta := nwallet.ActionBuyKnowledge(chosen.OfferID, chosen.PriceSats)
 	if len(chosen.RoyaltySplits) > 0 && e.mem.Chain().Engine() != nil {

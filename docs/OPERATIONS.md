@@ -8,7 +8,7 @@
 
 - **Go 1.27+** (zero CGO required — pure-Go SQLite via `modernc.org/sqlite`)
 - **Node.js 24+** *(only if rebuilding the embedded Svelte 5 Dashboard UI under `ui/`)*
-- **Optional:** Docker / Compose for containerized Hub/Agent stacks (`deploy/hub/`, `deploy/agent/`)
+- **Optional:** OpenTofu / Terraform (`deploy/iac/`) for declarative zero-Docker production Hub provisioning (Hetzner EU & GCP US/EU)
 
 ```sh
 # Build native static binary

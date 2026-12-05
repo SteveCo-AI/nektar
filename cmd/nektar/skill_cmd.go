@@ -18,11 +18,20 @@ import (
 
 func cmdSkill(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: nektar box <publish|call|pack|list|run> [flags]")
+		fmt.Println("usage: nektar box <publish|call|pack|list|run> [flags]")
+		return nil
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	rest := args[1:]
 	switch sub {
+	case "-h", "--help", "help":
+		fmt.Println("usage: nektar box <publish|call|pack|list|run> [flags]")
+		fmt.Println("  publish  Seal and publish a pay-per-call WASM Box (--wasm <file> | --demo)")
+		fmt.Println("  call     Call a remote or local pay-per-call WASM Box (<box> --url <seller> --input '{...}')")
+		fmt.Println("  list     List locally published/installed WASM Boxes")
+		fmt.Println("  run      Run a local WASM Box inside the wazero sandbox")
+		fmt.Println("  pack     Package a local WASM Box into a shareable .nkt Capsule")
+		return nil
 	case "publish":
 		return cmdSkillPublish(rest)
 	case "call":
@@ -179,21 +188,16 @@ func cmdSkillCall(args []string) error {
 	hubURL := fs.String("hub", "", "optional explicit Hub URL for offline delivery inbox")
 	netFlag := fs.String("network", "", "network override")
 	dataDirFlag := fs.String("data-dir", "", "data directory override")
-	// Support positional `nektar box call <box-name> [flags]` ergonomics!
-	var posBox string
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		posBox = args[0]
-		args = args[1:]
-	}
-	if err := fs.Parse(args); err != nil {
+	posArgs, err := parseInterspersedFlags(fs, args)
+	if err != nil {
 		return err
 	}
 	target := strings.TrimSpace(*boxName)
 	if target == "" {
 		target = strings.TrimSpace(*legacySkillName)
 	}
-	if target == "" {
-		target = strings.TrimSpace(posBox)
+	if target == "" && len(posArgs) > 0 {
+		target = strings.TrimSpace(posArgs[0])
 	}
 	if target == "" {
 		return errors.New("usage: nektar box call <box> [--url https://seller] --input '{...}' [--max-sats 100]")
@@ -211,7 +215,7 @@ func cmdSkillCall(args []string) error {
 		Box:        target,
 		Version:    *version,
 		CommitHash: *commitHash,
-		Input:      *input,
+		Input:      server.FlexJSONInput(*input),
 		MaxSats:    *maxSats,
 		HubHosts:   hubs,
 	})
@@ -281,8 +285,19 @@ func cmdSkillList(args []string) error {
 	shard := fs.String("shard", "", "legacy alias for --memory")
 	netFlag := fs.String("network", "", "network override")
 	dataDirFlag := fs.String("data-dir", "", "data directory override")
-	if err := fs.Parse(args); err != nil {
+	if _, err := parseInterspersedFlags(fs, args); err != nil {
 		return err
+	}
+	targetMem := resolveMemoryFlag(*memFlag, *shard, "")
+	if info, ok := detectDaemon(*dataDirFlag, *netFlag); ok {
+		out, err := callLiveTool(info, "listBoxes", map[string]any{
+			"memory": targetMem,
+			"shard":  targetMem,
+		})
+		if err != nil {
+			return err
+		}
+		return printJSON(out)
 	}
 	rt, err := openRuntime(context.Background(), *netFlag, *dataDirFlag, "")
 	if err != nil {

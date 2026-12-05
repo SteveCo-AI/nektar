@@ -1,0 +1,59 @@
+name: Nightly Fuzz, Stateful Property & e2-micro Soak
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stateful-rapid-and-fuzz:
+    name: Rapid State Machines & Wire Fuzzers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run rapid.StateMachine property tests (500 checks each)
+        run: |
+          go test -race -v -run "TestRapidStateMachine" -rapid.checks=500 \
+            ./internal/core ./internal/wallet ./internal/memrepo
+
+      - name: Run native Go fuzzers (15s each)
+        run: |
+          go test -fuzz=FuzzCBORSeqReaderAndSplitMap -fuzztime=15s ./internal/core
+          go test -fuzz=FuzzDecodeTransitionCBOR -fuzztime=15s ./internal/core
+          go test -fuzz=FuzzVerifyMarketCarrierBEEF -fuzztime=15s ./internal/bstack
+          go test -fuzz=FuzzCheckBRC87TopicAndHall -fuzztime=15s ./internal/bstack
+          go test -fuzz=FuzzDeltaPatchBijection -fuzztime=15s ./internal/memrepo
+          go test -fuzz=FuzzDecodeDAGObjectsCBOR -fuzztime=15s ./internal/memrepo
+          go test -fuzz=FuzzReadEncryptedCapsuleStream -fuzztime=15s ./internal/memrepo
+          go test -fuzz=FuzzParseGroundFactNoRuleInjection -fuzztime=15s ./internal/reasoning
+          go test -fuzz=FuzzEvalDatalogAndStratification -fuzztime=15s ./internal/reasoning
+          go test -fuzz=FuzzCedarProveLevelIsolationSoundness -fuzztime=15s ./internal/policy
+          go test -fuzz=FuzzJSONSchemaDefinitionAndValidation -fuzztime=15s ./internal/sandbox
+          go test -fuzz=FuzzVerifyExecutionReceipt -fuzztime=15s ./internal/sandbox
+          go test -fuzz=FuzzDecodeNektarAnchorAndCompact -fuzztime=15s ./internal/contracts
+          go test -fuzz=FuzzVerifySaleOfferV2V3 -fuzztime=15s ./internal/contracts
+
+  soak-e2-micro:
+    name: Accelerated e2-micro Soak (NEKTAR_LOW_MEM=1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run accelerated e2-micro soak & leak harness
+        env:
+          NEKTAR_RUN_SOAK: '1'
+          NEKTAR_LOW_MEM: '1'
+          GOMEMLIMIT: '750MiB'
+        run: |
+          go test -race -v -run TestAcceleratedE2MicroSoak ./internal/e2e

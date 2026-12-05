@@ -105,6 +105,8 @@ func wireEmbeddedHub(ctx context.Context, rt *runtimeBundle, hubNode *hub.Node, 
 	engSrv := &http.Server{
 		Handler:           hubNode.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 	go func() {
 		if lErr := engSrv.Serve(ln); lErr != nil && !errors.Is(lErr, http.ErrServerClosed) {
@@ -112,6 +114,7 @@ func wireEmbeddedHub(ctx context.Context, rt *runtimeBundle, hubNode *hub.Node, 
 		}
 	}()
 	cleanup := func() {
+		hubNode.CloseSSE()
 		sCtx, sCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer sCancel()
 		_ = engSrv.Shutdown(sCtx)
@@ -468,6 +471,11 @@ func runReconciliationFloorTick(rCtx context.Context, rt *runtimeBundle, isTxSet
 		}
 	}
 	rt.mem.Chain().SweepZeroConf(rCtx)
+	if rt.mem.DB() != nil {
+		if _, wErr := rt.mem.DB().CheckpointWAL(rCtx); wErr != nil && rCtx.Err() == nil {
+			log.Printf("reconcile floor: sqlite wal checkpoint warning: %v", wErr)
+		}
+	}
 }
 
 func envInt64(key string, def int64) int64 {

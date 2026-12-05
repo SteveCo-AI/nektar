@@ -151,6 +151,7 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		{Name: "fund", Profile: "agent", Description: "Show wallet funding address, satoshi balance, UTXO count, SpendGuard caps, and optionally request a testnet faucet drip."},
 		{Name: "doctor", Profile: "agent", Description: "Run a complete self-diagnosis (SQLite, wallet, hosts, peers, policies, SSE vs poll health, welcome shard) with exact next steps."},
 		{Name: "peers", Profile: "agent", Description: "Discover and list signature-verified peers, bfinger handles, sell domains, advertised CHIRP packs, and Hub bounties."},
+		{Name: "handle", Profile: "agent", Description: "Claim, inspect, or resolve a human-readable LightBSV `<handle>@nektar.run` identity via `bfinger` + BRC-169 (`action: \"claim\"|\"show\"|\"resolve\"`)."},
 		// Operator / advanced profile tools:
 		{Name: "anchor", Profile: "operator", Description: "Anchor all unanchored fragments in a shard onto BSV via the NektarAnchor Rúnar covenant (guarded by SpendGuard)."},
 		{Name: "prove", Profile: "operator", Description: "Build a self-contained SPV ProofBundle (Merkle path + NektarAnchor BEEF/BUMP) and verify it offline against headers."},
@@ -235,6 +236,7 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 		"fund":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecFund) },
 		"doctor":         func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecDoctorWithInput) },
 		"peers":          func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecPeersWithInput) },
+		"handle":         func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecHandle) },
 		"anchor":         tb.callAnchorTool,
 		"prove":          tb.callProveTool,
 		"borgGroup":      func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecBorgGroupCtx) },

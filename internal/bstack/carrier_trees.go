@@ -539,6 +539,64 @@ func DeriveCarrierFundingLock(ctx context.Context, w sdkwallet.Interface, params
 	return carrier.FundingLock(ctx, w, Originator, params)
 }
 
+// WarmStock pre-mints one funding.Tree when no active slots exist so first NAT messages do not
+// wait on a cold funding transaction or block confirmation.
+func (p *CarrierPostage) WarmStock(ctx context.Context, protoWallet sdkwallet.Interface) error {
+	if p == nil || protoWallet == nil || p.cfg.Fund == nil {
+		return nil
+	}
+	p.mu.Lock()
+	if p.closed || (p.state.cur != nil && p.state.cur.Remaining() > 0) {
+		p.mu.Unlock()
+		return nil
+	}
+	fundLock := p.cachedFundLock
+	width := p.cfg.Width
+	p.mu.Unlock()
+	if width <= 0 {
+		width = 8
+	}
+	if fundLock == nil {
+		derived, err := carrier.FundingLock(ctx, protoWallet, Originator, p.cfg.Params)
+		if err != nil {
+			return err
+		}
+		p.mu.Lock()
+		p.cachedFundLock = derived
+		p.mu.Unlock()
+		fundLock = derived
+	}
+	tx, mp, h, err := p.cfg.Fund(ctx, fundLock, width)
+	if err != nil || tx == nil {
+		return err
+	}
+	actual := countLeadingMatchingOutputs(tx, fundLock)
+	if actual == 0 {
+		return errors.New("bstack: warm funding tree produced 0 matching lock outputs")
+	}
+	beefHex, err := funding.KeepBEEF(tx, mp)
+	if err != nil {
+		return err
+	}
+	sats := p.cfg.OutputSats
+	if sats == 0 {
+		sats = 1
+	}
+	rec := funding.Tree{
+		IdentityKeyHex: p.cfg.IdentityPubHex,
+		Txid:           tx.TxID().String(),
+		RawHex:         tx.Hex(),
+		BumpHex:        funding.BumpHex(mp),
+		BeefHex:        beefHex,
+		Height:         h,
+		Sats:           sats,
+		Count:          actual,
+		Next:           0,
+		Funder:         "wallet",
+	}
+	return p.HoldTree(rec)
+}
+
 // HoldTree adopts or enqueues a pre-minted funding.Tree into the CarrierPostage state.
 func (p *CarrierPostage) HoldTree(rec funding.Tree) error {
 	p.mu.Lock()

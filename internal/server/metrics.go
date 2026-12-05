@@ -167,13 +167,14 @@ func (a *App) writeOperationalReadinessMetrics(b *strings.Builder) {
 
 func (a *App) writeMemoryMetrics(b *strings.Builder) {
 	var totalFrags, anchoredFrags, unsettledAnchors, pendingAnchors int
-	var receiptCount, dealCount int64
+	var receiptCount, dealCount, walBytes int64
 	if a.mem != nil && a.mem.DB() != nil {
 		totalFrags, anchoredFrags, _ = a.mem.DB().CountFragments()
 		receiptCount, _ = a.mem.DB().CountReceipts()
 		dealCount, _ = a.mem.DB().CountDeals()
 		unsettledAnchors, _ = a.mem.DB().CountUnsettledAnchors()
 		pendingAnchors, _ = a.mem.DB().CountPendingAnchors()
+		walBytes = a.mem.DB().WALSizeBytes()
 	}
 	unanchoredFrags := max(0, totalFrags-anchoredFrags)
 	writePromGauge(b, "nektar_fragments_total", "Total active memory fragments stored.", float64(totalFrags))
@@ -184,6 +185,7 @@ func (a *App) writeMemoryMetrics(b *strings.Builder) {
 	writePromGauge(b, "nektar_receipts_total", "Total issued nektarr1 receipts.", float64(receiptCount))
 	writePromCounter(b, "nektar_verify_views_total", "Total receipt verification views.", float64(a.verifyViews.Load()))
 	writePromGauge(b, "nektar_deals_total", "Total market deals recorded.", float64(dealCount))
+	writePromGauge(b, "nektar_sqlite_wal_bytes", "Current on-disk byte size of nektar.sqlite-wal.", float64(walBytes))
 }
 
 func (a *App) writeWalletMetrics(ctx context.Context, b *strings.Builder) {

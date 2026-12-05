@@ -272,16 +272,30 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	}
 	carrierBEEF, err := b.mintBboxCarrierBEEF(ctx, protoWallet, envCBOR)
 	if err != nil {
-		return fmt.Errorf("market: mint bbox carrier: %w", err)
+		// If bb\x02 funding tree is unmined or cold, fall back immediately (<300ms) to 0-conf ECIES relay on tm_nektar_<net>_<a..p>!
+		if rErr := b.sendBboxRelayFallback(ctx, in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires); rErr == nil {
+			return nil
+		}
+		b.enqueueBboxOutbox(in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires)
+		return fmt.Errorf("market: mint bbox carrier (queued in durable bbox_outbox): %w", err)
 	}
 	n, err := b.disc.SubmitTopicBEEF(ctx, "bbox:"+normBox, in.Hosts, carrierBEEF, []string{topic})
 	if err != nil {
+		// Seamless 0-conf ECIES carrier fallback when tm_bbox_<office> awaits its first block confirmation!
+		if rErr := b.sendBboxRelayFallback(ctx, in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires); rErr == nil {
+			return nil
+		}
+		b.enqueueBboxOutbox(in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires)
 		if strings.Contains(err.Error(), "not exactly the carrier and its proven funding tree") {
 			return fmt.Errorf("%w: %w", ErrBboxTreeAwaitingBlock, err)
 		}
 		return err
 	}
 	if n == 0 {
+		if rErr := b.sendBboxRelayFallback(ctx, in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires); rErr == nil {
+			return nil
+		}
+		b.enqueueBboxOutbox(in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires)
 		return fmt.Errorf("bbox %s send failed: no reachable hubs for %s", normBox, topic)
 	}
 	return nil

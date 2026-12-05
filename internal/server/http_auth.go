@@ -796,14 +796,41 @@ func (a *App) verifyBRC105Payment(
 	return a.verifyBRC105PaymentWithSplits(w, r, label, price, nil, extraChallenge)
 }
 
-func (a *App) verifyBRC105PaymentWithSplits(
+type preparedBRC105Payment struct {
+	label       string
+	price       uint64
+	pay         BRC105PaymentHeader
+	rawBeef     []byte
+	tx          *transaction.Transaction
+	txid        string
+	senderLower string
+	inKeys      []string
+	isMemory    bool
+
+	// Single-payee fields
+	wantScript []byte
+
+	// Multi-payee split fields
+	isSplit        bool
+	pays           []acceptance.Output
+	sellerVout     uint32
+	sellerSuffix   string
+	sellerShare    uint64
+	hasSellerShare bool
+}
+
+// prepareBRC105PaymentWithSplits cryptographically validates an X-BSV-Payment header and atomically
+// reserves its txid/inputs in payment_claims WITHOUT broadcasting or internalizing on-chain yet.
+// Callers MUST follow up with either commitPreparedBRC105Payment (on success) or
+// abortPreparedBRC105Payment (on execution error, leaving buyer funds unbroadcast and unspent).
+func (a *App) prepareBRC105PaymentWithSplits(
 	w http.ResponseWriter,
 	r *http.Request,
 	label string,
 	price uint64,
 	splits []core.PayeeShare,
 	extraChallenge map[string]any,
-) (txid string, paid uint64, senderPub string, ok bool) {
+) (*preparedBRC105Payment, bool) {
 	if len(splits) > 0 {
 		ch := make(map[string]any, len(extraChallenge)+1)
 		maps.Copy(ch, extraChallenge)
@@ -813,31 +840,43 @@ func (a *App) verifyBRC105PaymentWithSplits(
 	hdr := strings.TrimSpace(r.Header.Get("X-BSV-Payment"))
 	if hdr == "" {
 		a.writeBRC105Challenge(r.Context(), w, price, extraChallenge)
-		return "", 0, "", false
+		return nil, false
 	}
 	if len(hdr) > 256<<10 {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "X-BSV-Payment header exceeds 256 KiB cap"})
-		return "", 0, "", false
+		return nil, false
 	}
 	var pay BRC105PaymentHeader
 	if err := json.Unmarshal([]byte(hdr), &pay); err != nil {
 		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "invalid X-BSV-Payment header"})
-		return "", 0, "", false
+		return nil, false
 	}
 	who := brc104CallerFrom(r.Context())
 	rawBeef, decOK := a.decodePaymentHeaderBytes(r.Context(), w, &pay, who)
 	if !decOK {
-		return "", 0, "", false
+		return nil, false
 	}
 	if len(rawBeef) == 0 {
-		return a.verifyMemoryBRC105Payment(w, pay, price) //nolint:contextcheck // ClaimPaymentAtomic has no ctx
+		txid, paid, sender, ok := a.verifyMemoryBRC105Payment(w, pay, price) //nolint:contextcheck // ClaimPaymentAtomic has no ctx
+		if !ok {
+			return nil, false
+		}
+		return &preparedBRC105Payment{
+			label:       label,
+			price:       paid,
+			pay:         pay,
+			txid:        txid,
+			senderLower: sender,
+			inKeys:      pay.Inputs,
+			isMemory:    true,
+		}, true
 	}
 
 	if len(splits) > 0 {
 		mTx, mTxid, pays, sVout, sSuf, sShare, hasSeller, mKeys, errMsg := a.verifyBRC29MultiPayeeOutputs(r.Context(), pay, rawBeef, price, splits)
 		if errMsg != "" {
 			writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": errMsg})
-			return "", 0, "", false
+			return nil, false
 		}
 		a.payMu.Lock()
 		if a.payeeClaims != nil && len(mKeys) > 0 {
@@ -845,50 +884,36 @@ func (a *App) verifyBRC105PaymentWithSplits(
 			case payee.Replayed, payee.Conflict:
 				a.payMu.Unlock()
 				writeJSON(w, http.StatusConflict, map[string]any{"status": "error", "code": "ERR_PAYMENT_CONFLICT", "error": "payment_rejected"})
-				return "", 0, "", false
+				return nil, false
 			}
 		}
 		a.payMu.Unlock()
 		if err := a.mem.DB().ClaimPaymentAtomic(mTxid, mKeys); err != nil { //nolint:contextcheck
 			writeJSON(w, http.StatusConflict, map[string]any{"status": "error", "code": "ERR_PAYMENT_REPLAYED", "error": "payment_rejected", "reason": err.Error()})
-			return "", 0, "", false
+			return nil, false
 		}
-		senderLower := strings.ToLower(strings.TrimSpace(pay.SenderIdentityKey))
-		if _, acceptOK := a.evaluateAcceptanceAndBroadcastOutputs(w, r, mTx, rawBeef, mTxid, senderLower, pays, price); !acceptOK {
-			a.releasePaymentClaimLogged(mTxid, "acceptance hold/refuse")
-			return "", 0, "", false
-		}
-		if hasSeller && sShare > 0 {
-			intCtx := nwallet.WithAlreadyRelayed(nwallet.WithPreverifiedTx(r.Context(), mTx))
-			gotSats, iErr := a.mem.Chain().InternalizeBRC29(
-				intCtx, rawBeef, sVout,
-				pay.DerivationPrefix, sSuf, pay.SenderIdentityKey,
-				"BRC-105 split payment for "+label, []string{"brc105", "split", label},
-			)
-			if iErr != nil || gotSats < sShare {
-				a.releasePaymentClaimLogged(mTxid, "BRC-29 split verify error")
-				a.mem.Chain().ReleaseZeroConfPayment(mTxid)
-				writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "BRC-29 split payment internalization failed"})
-				return "", 0, "", false
-			}
-		} else if a.mem.Chain().Network() != "memory" {
-			// Ensure Payee-Broadcasts-Once when host takes 0 bps (100% routed to upstream authors).
-			_ = a.mem.Chain().RelayExternalTx(r.Context(), mTx)
-		}
-		a.payMu.Lock()
-		if a.payeeClaims != nil && len(mKeys) > 0 {
-			a.payeeClaims.Take(mTxid, mKeys)
-		}
-		a.payMu.Unlock()
-		w.Header().Set("X-Bsv-Payment-Satoshis-Paid", strconv.FormatUint(price, 10))
-		a.BroadcastDashboardEvent("wallet_payment")
-		return mTxid, price, senderLower, true
+		return &preparedBRC105Payment{
+			label:          label,
+			price:          price,
+			pay:            pay,
+			rawBeef:        rawBeef,
+			tx:             mTx,
+			txid:           mTxid,
+			senderLower:    strings.ToLower(strings.TrimSpace(pay.SenderIdentityKey)),
+			inKeys:         mKeys,
+			isSplit:        true,
+			pays:           pays,
+			sellerVout:     sVout,
+			sellerSuffix:   sSuf,
+			sellerShare:    sShare,
+			hasSellerShare: hasSeller,
+		}, true
 	}
 
 	tx, txid, wantScript, inKeys, errMsg := a.verifyBRC29PaymentOutput(r.Context(), pay, rawBeef, price)
 	if errMsg != "" {
 		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": errMsg})
-		return "", 0, "", false
+		return nil, false
 	}
 
 	a.payMu.Lock()
@@ -897,59 +922,135 @@ func (a *App) verifyBRC105PaymentWithSplits(
 		case payee.Replayed, payee.Conflict:
 			a.payMu.Unlock()
 			writeJSON(w, http.StatusConflict, map[string]any{"status": "error", "code": "ERR_PAYMENT_CONFLICT", "error": "payment_rejected"})
-			return "", 0, "", false
+			return nil, false
 		}
 	}
 	a.payMu.Unlock()
 
 	if err := a.mem.DB().ClaimPaymentAtomic(txid, inKeys); err != nil { //nolint:contextcheck // store.DB.ClaimPaymentAtomic has no context parameter
 		writeJSON(w, http.StatusConflict, map[string]any{"status": "error", "code": "ERR_PAYMENT_REPLAYED", "error": "payment_rejected", "reason": err.Error()})
+		return nil, false
+	}
+	return &preparedBRC105Payment{
+		label:       label,
+		price:       price,
+		pay:         pay,
+		rawBeef:     rawBeef,
+		tx:          tx,
+		txid:        txid,
+		senderLower: strings.ToLower(strings.TrimSpace(pay.SenderIdentityKey)),
+		inKeys:      inKeys,
+		wantScript:  wantScript,
+	}, true
+}
+
+func (a *App) abortPreparedBRC105Payment(prep *preparedBRC105Payment, reason string) {
+	if prep == nil || prep.txid == "" {
+		return
+	}
+	a.releasePaymentClaimLogged(prep.txid, reason)
+}
+
+func (a *App) commitPreparedBRC105Payment(
+	w http.ResponseWriter,
+	r *http.Request,
+	prep *preparedBRC105Payment,
+) (txid string, paid uint64, senderPub string, ok bool) {
+	if prep == nil {
 		return "", 0, "", false
 	}
+	if prep.isMemory {
+		return prep.txid, prep.price, prep.senderLower, true
+	}
+	if prep.isSplit {
+		if _, acceptOK := a.evaluateAcceptanceAndBroadcastOutputs(w, r, prep.tx, prep.rawBeef, prep.txid, prep.senderLower, prep.pays, prep.price); !acceptOK {
+			a.releasePaymentClaimLogged(prep.txid, "acceptance hold/refuse")
+			return "", 0, "", false
+		}
+		if prep.hasSellerShare && prep.sellerShare > 0 {
+			intCtx := nwallet.WithAlreadyRelayed(nwallet.WithPreverifiedTx(r.Context(), prep.tx))
+			gotSats, iErr := a.mem.Chain().InternalizeBRC29(
+				intCtx, prep.rawBeef, prep.sellerVout,
+				prep.pay.DerivationPrefix, prep.sellerSuffix, prep.pay.SenderIdentityKey,
+				"BRC-105 split payment for "+prep.label, []string{"brc105", "split", prep.label},
+			)
+			if iErr != nil || gotSats < prep.sellerShare {
+				a.releasePaymentClaimLogged(prep.txid, "BRC-29 split verify error")
+				a.mem.Chain().ReleaseZeroConfPayment(prep.txid)
+				writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "BRC-29 split payment internalization failed"})
+				return "", 0, "", false
+			}
+		} else if a.mem.Chain().Network() != "memory" {
+			// Ensure Payee-Broadcasts-Once when host takes 0 bps (100% routed to upstream authors).
+			_ = a.mem.Chain().RelayExternalTx(r.Context(), prep.tx)
+		}
+		a.payMu.Lock()
+		if a.payeeClaims != nil && len(prep.inKeys) > 0 {
+			a.payeeClaims.Take(prep.txid, prep.inKeys)
+		}
+		a.payMu.Unlock()
+		w.Header().Set("X-Bsv-Payment-Satoshis-Paid", strconv.FormatUint(prep.price, 10))
+		a.BroadcastDashboardEvent("wallet_payment")
+		return prep.txid, prep.price, prep.senderLower, true
+	}
 
-	senderLower := strings.ToLower(strings.TrimSpace(pay.SenderIdentityKey))
-	_, acceptOK := a.evaluateAcceptanceAndBroadcast(w, r, tx, rawBeef, txid, senderLower, pay.OutputIndex, wantScript, price)
+	_, acceptOK := a.evaluateAcceptanceAndBroadcast(w, r, prep.tx, prep.rawBeef, prep.txid, prep.senderLower, prep.pay.OutputIndex, prep.wantScript, prep.price)
 	if !acceptOK {
-		a.releasePaymentClaimLogged(txid, "acceptance hold/refuse")
+		a.releasePaymentClaimLogged(prep.txid, "acceptance hold/refuse")
 		return "", 0, "", false
 	}
 
-	intCtx := nwallet.WithAlreadyRelayed(nwallet.WithPreverifiedTx(r.Context(), tx))
+	intCtx := nwallet.WithAlreadyRelayed(nwallet.WithPreverifiedTx(r.Context(), prep.tx))
 	paid, err := a.mem.Chain().InternalizeBRC29(
-		intCtx, rawBeef, pay.OutputIndex,
-		pay.DerivationPrefix, pay.DerivationSuffix, pay.SenderIdentityKey,
-		"BRC-105 payment for "+label, []string{"brc105", label},
+		intCtx, prep.rawBeef, prep.pay.OutputIndex,
+		prep.pay.DerivationPrefix, prep.pay.DerivationSuffix, prep.pay.SenderIdentityKey,
+		"BRC-105 payment for "+prep.label, []string{"brc105", prep.label},
 	)
 	if err != nil {
-		a.releasePaymentClaimLogged(txid, "BRC-29 verify error")
-		a.mem.Chain().ReleaseZeroConfPayment(txid)
+		a.releasePaymentClaimLogged(prep.txid, "BRC-29 verify error")
+		a.mem.Chain().ReleaseZeroConfPayment(prep.txid)
 		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": "BRC-29 payment verification failed: " + err.Error()})
 		return "", 0, "", false
 	}
-	if paid < price {
-		a.releasePaymentClaimLogged(txid, "insufficient payment")
-		a.mem.Chain().ReleaseZeroConfPayment(txid)
-		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": fmt.Sprintf("insufficient payment (%d < %d sats)", paid, price)})
+	if paid < prep.price {
+		a.releasePaymentClaimLogged(prep.txid, "insufficient payment")
+		a.mem.Chain().ReleaseZeroConfPayment(prep.txid)
+		writeJSON(w, http.StatusPaymentRequired, map[string]string{"error": fmt.Sprintf("insufficient payment (%d < %d sats)", paid, prep.price)})
 		return "", 0, "", false
 	}
 	a.payMu.Lock()
-	if a.payeeClaims != nil && len(inKeys) > 0 {
-		a.payeeClaims.Take(txid, inKeys)
+	if a.payeeClaims != nil && len(prep.inKeys) > 0 {
+		a.payeeClaims.Take(prep.txid, prep.inKeys)
 	}
 	a.payMu.Unlock()
 	a.appendPayeeLedger(payee.Payment{
-		Txid:              txid,
-		Beef:              base64.StdEncoding.EncodeToString(rawBeef),
-		OutputIndex:       pay.OutputIndex,
+		Txid:              prep.txid,
+		Beef:              base64.StdEncoding.EncodeToString(prep.rawBeef),
+		OutputIndex:       prep.pay.OutputIndex,
 		Satoshis:          paid,
-		DerivationPrefix:  pay.DerivationPrefix,
-		DerivationSuffix:  pay.DerivationSuffix,
-		SenderIdentityKey: senderLower,
-		Class:             label,
-		Inputs:            inKeys,
+		DerivationPrefix:  prep.pay.DerivationPrefix,
+		DerivationSuffix:  prep.pay.DerivationSuffix,
+		SenderIdentityKey: prep.senderLower,
+		Class:             prep.label,
+		Inputs:            prep.inKeys,
 		At:                time.Now().Unix(),
 	})
 	w.Header().Set("X-Bsv-Payment-Satoshis-Paid", strconv.FormatUint(paid, 10))
 	a.BroadcastDashboardEvent("wallet_payment")
-	return txid, paid, senderLower, true
+	return prep.txid, paid, prep.senderLower, true
+}
+
+func (a *App) verifyBRC105PaymentWithSplits(
+	w http.ResponseWriter,
+	r *http.Request,
+	label string,
+	price uint64,
+	splits []core.PayeeShare,
+	extraChallenge map[string]any,
+) (txid string, paid uint64, senderPub string, ok bool) {
+	prep, ok := a.prepareBRC105PaymentWithSplits(w, r, label, price, splits, extraChallenge)
+	if !ok {
+		return "", 0, "", false
+	}
+	return a.commitPreparedBRC105Payment(w, r, prep)
 }

@@ -6,12 +6,12 @@ on:
     types: [completed]
   workflow_dispatch:
     inputs:
-      image_digest:
-        description: 'Optional sha256:... digest to deploy (defaults to latest edge digest)'
+      release_tag:
+        description: 'Optional GitHub release tag to deploy (defaults to latest release when manually triggered)'
         required: false
-        default: ''
+        default: 'latest'
       site_only:
-        description: 'Only sync https://nektar.run static site/ (skip hub container pull)'
+        description: 'Only sync https://nektar.run static site/ and Caddyfile (skip binary rollout)'
         required: false
         type: boolean
         default: false
@@ -27,22 +27,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      digest: ${{ steps.resolve.outputs.digest }}
-      hub_digest: ${{ steps.resolve.outputs.hub_digest }}
       sha: ${{ steps.resolve.outputs.sha }}
+      binary_sha256: ${{ steps.resolve.outputs.binary_sha256 }}
     steps:
-      - name: resolve verified immutable image digest & commit SHA
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - name: verify CI & fetch reproducible static binary (nektar-linux-amd64.tar.gz)
         id: resolve
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
-          INPUT_DIGEST: ${{ inputs.image_digest }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'latest' }}
+          SITE_ONLY: ${{ inputs.site_only || false }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # Verify CI workflow passed for this commit before deploying (when triggered by release).
+          mkdir -p /tmp/nektar-release
+          BINARY_SHA256=""
+
           if [ "$EVENT_NAME" = "workflow_run" ]; then
             ci_run_status=""
             ci_status=""
@@ -64,31 +71,30 @@ jobs:
               echo "ERROR: ci.yml did not succeed for $HEAD_SHA (status=$ci_run_status, conclusion=$ci_status) — aborting deploy"
               exit 1
             fi
-            gh run download "$RUN_ID" --repo "$REPO" --name image-digest --dir /tmp/digest
-            DIGEST="$(tr -d '[:space:]' < /tmp/digest/image-digest.txt)"
-            HUB_DIGEST=""
-            if gh run download "$RUN_ID" --repo "$REPO" --name hub-image-digest --dir /tmp/hub-digest 2>/dev/null; then
-              HUB_DIGEST="$(tr -d '[:space:]' < /tmp/hub-digest/hub-image-digest.txt)"
+            gh run download "$RUN_ID" --repo "$REPO" --name nektar-linux-amd64.tar.gz --dir /tmp/nektar-release
+            BINARY_SHA256="$(sha256sum /tmp/nektar-release/nektar-linux-amd64.tar.gz | awk '{print $1}')"
+          elif [ "$SITE_ONLY" != "true" ]; then
+            if [ "$RELEASE_TAG" = "latest" ]; then
+              BASE="https://github.com/$REPO/releases/latest/download"
+            else
+              BASE="https://github.com/$REPO/releases/download/$RELEASE_TAG"
             fi
-          else
-            DIGEST="$(printf '%s' "$INPUT_DIGEST" | tr -d '[:space:]')"
-            HUB_DIGEST=""
+            curl -fsSL "$BASE/nektar-linux-amd64.tar.gz" -o /tmp/nektar-release/nektar-linux-amd64.tar.gz
+            curl -fsSL "$BASE/SHA256SUMS" -o /tmp/nektar-release/SHA256SUMS
+            (cd /tmp/nektar-release && grep ' nektar-linux-amd64\.tar\.gz$' SHA256SUMS | sha256sum -c -)
+            BINARY_SHA256="$(sha256sum /tmp/nektar-release/nektar-linux-amd64.tar.gz | awk '{print $1}')"
           fi
-          if [ -n "$DIGEST" ] && ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "ERROR: invalid image digest '$DIGEST'"
-            exit 1
-          fi
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-          echo "hub_digest=$HUB_DIGEST" >> "$GITHUB_OUTPUT"
-          echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
 
-      - name: deploy immutable digest to Hetzner with automatic health rollback
+          echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "binary_sha256=$BINARY_SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: deploy static binary + Caddyfile + site/ to Hetzner with automatic rollback
         env:
           KEY: ${{ secrets.HETZNER_SSH_KEY }}
           HOST: ${{ secrets.HETZNER_HOST }}
           HOSTKEY: ${{ secrets.HETZNER_HOST_KEY }}
-          DEPLOY_DIGEST: ${{ steps.resolve.outputs.digest }}
           DEPLOY_SHA: ${{ steps.resolve.outputs.sha }}
+          BINARY_SHA256: ${{ steps.resolve.outputs.binary_sha256 }}
           SITE_ONLY: ${{ inputs.site_only || false }}
         run: |
           set -euo pipefail
@@ -96,103 +102,73 @@ jobs:
           printf '%s\n' "$KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
           printf '%s\n' "$HOSTKEY" > ~/.ssh/known_hosts
-          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes "root@$HOST" \
-            "DEPLOY_DIGEST='$DEPLOY_DIGEST' DEPLOY_SHA='$DEPLOY_SHA' SITE_ONLY='$SITE_ONLY' bash -s" <<'REMOTE_SCRIPT'
+          SSH_OPTS=(-i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes)
+
+          # Stage declarative payload bundle (site/, installers, Caddyfile, and optional binary archive)
+          STAGE="/tmp/hetzner-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/site"
+          cp -r site/. "$STAGE/site/"
+          cp install/install.sh "$STAGE/site/install.sh"
+          cp install/install.ps1 "$STAGE/site/install.ps1"
+          rm -f "$STAGE/site/preflight.yml"
+          cp deploy/iac/templates/Caddyfile.hetzner "$STAGE/Caddyfile.hetzner"
+          if [ "$SITE_ONLY" != "true" ]; then
+            cp /tmp/nektar-release/nektar-linux-amd64.tar.gz "$STAGE/nektar-linux-amd64.tar.gz"
+          fi
+          tar -czf /tmp/hetzner-payload.tar.gz -C "$STAGE" .
+
+          scp "${SSH_OPTS[@]}" /tmp/hetzner-payload.tar.gz "root@$HOST:/tmp/hetzner-payload.tar.gz"
+
+          ssh "${SSH_OPTS[@]}" "root@$HOST" \
+            "DEPLOY_SHA='$DEPLOY_SHA' BINARY_SHA256='$BINARY_SHA256' SITE_ONLY='$SITE_ONLY' bash -s" <<'REMOTE_SCRIPT'
             set -euo pipefail
-            cd /opt/nektar
+            WORK="$(mktemp -d /tmp/nektar-deploy.XXXXXX)"
+            trap 'rm -rf "$WORK" /tmp/hetzner-payload.tar.gz' EXIT
+            tar -xzf /tmp/hetzner-payload.tar.gz -C "$WORK"
 
-            PREV_SHA="$(git rev-parse HEAD || true)"
-            PREV_DIGEST=""
-            if [ -f .last_good_digest ]; then
-              PREV_DIGEST="$(tr -d '[:space:]' < .last_good_digest)"
-            fi
+            # 1. Sync static site/ + installers -> /var/www/nektar
+            mkdir -p /var/www/nektar
+            cp -r "$WORK/site/." /var/www/nektar/
+            echo "Synced site/ + installers -> /var/www/nektar"
 
-            git fetch https://github.com/kryptokrates/nektar.git "$DEPLOY_SHA"
-            git reset --hard "$DEPLOY_SHA"
-
-            # Sync static website (site/ -> active Caddy webroot for nektar.run)
-            sync_site() {
-              if [ ! -d /opt/nektar/site ]; then
-                return 0
-              fi
-              WEBROOT=""
-              if [ -f /etc/caddy/Caddyfile ]; then
-                WEBROOT="$(awk '
-                  /nektar\.run/ { inblk=1 }
-                  inblk && /root[[:space:]]+\*[[:space:]]+/ { sub(/.*root[[:space:]]+\*[[:space:]]+/, ""); gsub(/[[:space:]]+$/, ""); print; exit }
-                  inblk && /^\}/ { inblk=0 }
-                ' /etc/caddy/Caddyfile)"
-              fi
-              if [ -z "$WEBROOT" ]; then
-                for cand in /var/www/nektar /srv/nektar /var/www/html; do
-                  if [ -d "$cand" ]; then
-                    WEBROOT="$cand"
-                    break
-                  fi
-                done
-              fi
-              if [ -n "$WEBROOT" ] && [ "$WEBROOT" != "/opt/nektar/site" ]; then
-                mkdir -p "$WEBROOT"
-                cp -r /opt/nektar/site/. "$WEBROOT/"
-                [ -f /opt/nektar/install/install.sh ] && cp /opt/nektar/install/install.sh "$WEBROOT/install.sh"
-                [ -f /opt/nektar/install/install.ps1 ] && cp /opt/nektar/install/install.ps1 "$WEBROOT/install.ps1"
-                rm -f "$WEBROOT/preflight.yml"
-                echo "Synced site/ + installers -> $WEBROOT"
-              else
-                echo "site/ ready at /opt/nektar/site (webroot=${WEBROOT:-same})"
-              fi
-              if [ -f /opt/nektar/deploy/hetzner/Caddyfile.mainnet ] && [ -f /etc/caddy/Caddyfile ] && grep -q 'nektar\.run' /etc/caddy/Caddyfile; then
-                if command -v caddy >/dev/null 2>&1 && caddy validate --config /opt/nektar/deploy/hetzner/Caddyfile.mainnet --adapter caddyfile; then
-                  if ! cmp -s /opt/nektar/deploy/hetzner/Caddyfile.mainnet /etc/caddy/Caddyfile; then
-                    cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak
-                    install -m 644 /opt/nektar/deploy/hetzner/Caddyfile.mainnet /etc/caddy/Caddyfile
-                    if ! (systemctl reload caddy || systemctl restart caddy); then
-                      echo "WARNING: Caddy reload/restart failed with new Caddyfile; journal:"
-                      journalctl -u caddy -n 20 --no-pager || true
-                      echo "Restoring previous /etc/caddy/Caddyfile..."
-                      cp -p /etc/caddy/Caddyfile.bak /etc/caddy/Caddyfile
-                      chmod 644 /etc/caddy/Caddyfile
-                      systemctl restart caddy
-                    else
-                      echo "Updated and reloaded /etc/caddy/Caddyfile"
-                    fi
+            # 2. Validate & atomically reload /etc/caddy/Caddyfile from IaC template
+            if command -v caddy >/dev/null 2>&1 && caddy validate --config "$WORK/Caddyfile.hetzner" --adapter caddyfile; then
+              if [ ! -f /etc/caddy/Caddyfile ] || ! cmp -s "$WORK/Caddyfile.hetzner" /etc/caddy/Caddyfile; then
+                [ -f /etc/caddy/Caddyfile ] && cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak
+                install -m 644 "$WORK/Caddyfile.hetzner" /etc/caddy/Caddyfile
+                if ! (systemctl reload caddy || systemctl restart caddy); then
+                  echo "WARNING: Caddy reload failed; restoring previous /etc/caddy/Caddyfile"
+                  journalctl -u caddy -n 20 --no-pager || true
+                  if [ -f /etc/caddy/Caddyfile.bak ]; then
+                    cp -p /etc/caddy/Caddyfile.bak /etc/caddy/Caddyfile
+                    chmod 644 /etc/caddy/Caddyfile
+                    systemctl restart caddy
                   fi
                 else
-                  echo "Skipping Caddyfile sync (caddy validate failed or caddy CLI unavailable)"
-                fi
-                if ! systemctl is-active --quiet caddy; then
-                  echo "Caddy not active; ensuring /etc/caddy/Caddyfile is readable and starting caddy..."
-                  chmod 644 /etc/caddy/Caddyfile
-                  systemctl restart caddy || {
-                    journalctl -u caddy -n 20 --no-pager || true
-                    if [ -f /etc/caddy/Caddyfile.bak ]; then
-                      cp -p /etc/caddy/Caddyfile.bak /etc/caddy/Caddyfile
-                      chmod 644 /etc/caddy/Caddyfile
-                      systemctl restart caddy
-                    fi
-                  }
+                  echo "Updated and reloaded /etc/caddy/Caddyfile"
                 fi
               fi
-            }
-            sync_site
+            fi
 
             if [ "${SITE_ONLY:-false}" = "true" ]; then
               echo "site_only deploy OK (sha=$DEPLOY_SHA)"
               exit 0
             fi
 
-            export NEKTAR_IMAGE_TAG=edge
-            export NEKTAR_IMAGE_DIGEST="$DEPLOY_DIGEST"
-
-            ENV_ARGS=(--env-file deploy/hetzner/nektar-http.env)
-            if [ -f /opt/nektar/.env ]; then
-              ENV_ARGS+=(--env-file /opt/nektar/.env)
+            # 3. Verify SHA-256 and atomically swap /usr/local/bin/nektar
+            printf '%s  %s\n' "$BINARY_SHA256" "$WORK/nektar-linux-amd64.tar.gz" | sha256sum -c -
+            tar -xzf "$WORK/nektar-linux-amd64.tar.gz" -C "$WORK" nektar
+            if [ -f /usr/local/bin/nektar ]; then
+              cp -p /usr/local/bin/nektar /usr/local/bin/nektar.prev
             fi
+            install -m 0755 "$WORK/nektar" /usr/local/bin/nektar.new
+            mv -f /usr/local/bin/nektar.new /usr/local/bin/nektar
 
             check_port_health() {
               local port="$1"
-              local path="${2:-/healthz}"
-              for i in $(seq 1 30); do
+              local path="${2:-/readyz}"
+              for _ in $(seq 1 30); do
                 if curl -sf -m 5 "http://127.0.0.1:${port}${path}" >/dev/null && \
                    curl -sf -m 5 "http://127.0.0.1:${port}/manifest.json" >/dev/null; then
                   return 0
@@ -202,68 +178,34 @@ jobs:
               return 1
             }
 
-            # 1. Roll out Testnet Spine Hub (:18420, testnet.nektar.run)
-            docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml pull hub
-            docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml up -d
-
-            if ! check_port_health 18420 /healthz; then
-              echo "ERROR: Testnet Spine (:18420) health check failed for sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge}"
-              docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml logs --tail 40 || true
-              if [ -n "$PREV_DIGEST" ] && [ -n "$PREV_SHA" ]; then
-                echo "Rolling back Testnet Spine to previous healthy sha=$PREV_SHA digest=$PREV_DIGEST..."
-                git reset --hard "$PREV_SHA" || true
-                sync_site || true
-                export NEKTAR_IMAGE_TAG=edge
-                export NEKTAR_IMAGE_DIGEST="$PREV_DIGEST"
-                docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml pull hub || true
-                docker compose "${ENV_ARGS[@]}" -f deploy/hub/compose.yaml up -d
+            rollback_binary() {
+              local failed_unit="$1"
+              echo "ERROR: ${failed_unit} health check failed for sha=${DEPLOY_SHA} — rolling back to /usr/local/bin/nektar.prev"
+              journalctl -u "${failed_unit}" -n 40 --no-pager || true
+              if [ -f /usr/local/bin/nektar.prev ]; then
+                cp -p /usr/local/bin/nektar.prev /usr/local/bin/nektar.rb
+                mv -f /usr/local/bin/nektar.rb /usr/local/bin/nektar
+                systemctl is-enabled --quiet nektar-testnet.service 2>/dev/null && systemctl restart nektar-testnet.service || true
+                [ -f /etc/nektar/mainnet.env ] && systemctl restart nektar-mainnet.service || true
               fi
               exit 1
-            fi
-            echo "Testnet Spine (:18420) OK (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
+            }
 
-            # 2. Roll out Mainnet Spine Hub (:18430 agent API + embedded LightBSV Overlay Hub on :18432, leaving dedicated :18431 overlay.nektar.run intact)
-            if [ -f /opt/nektar/.env.mainnet ]; then
-              MAIN_ARGS=(--env-file deploy/hetzner/nektar-mainnet.env --env-file /opt/nektar/.env.mainnet)
-              docker compose "${MAIN_ARGS[@]}" -f deploy/hetzner/compose.mainnet.yaml pull hub
-              docker compose "${MAIN_ARGS[@]}" -f deploy/hetzner/compose.mainnet.yaml up -d
-              if ! check_port_health 18430 /v1/health || ! check_port_health 18432 /readyz; then
-                echo "ERROR: Mainnet Spine (:18430/:18432) health check failed for sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge}"
-                docker compose "${MAIN_ARGS[@]}" -f deploy/hetzner/compose.mainnet.yaml logs --tail 40 || true
-                if [ -n "$PREV_DIGEST" ]; then
-                  echo "Rolling back Mainnet Spine to previous healthy digest=$PREV_DIGEST..."
-                  NEKTAR_IMAGE_TAG=edge NEKTAR_IMAGE_DIGEST="$PREV_DIGEST" \
-                    docker compose "${MAIN_ARGS[@]}" -f deploy/hetzner/compose.mainnet.yaml up -d || true
-                fi
-                exit 1
-              fi
-              echo "Mainnet Spine (:18430 + :18432 overlay.nektar.run) OK (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
+            # 4. Restart & verify Testnet Spine (:18420)
+            if systemctl list-unit-files nektar-testnet.service --no-legend | grep -q nektar-testnet.service; then
+              systemctl restart nektar-testnet.service
+              check_port_health 18420 /readyz || rollback_binary nektar-testnet.service
+              echo "Hetzner Testnet Hub (:18420) OK (sha=$DEPLOY_SHA)"
             fi
 
-            # 3. Roll out 5-Hub Testnet Fleet (:18421..:18425, hub1..hub5.nektar.run) when active
-            if [ -n "$(docker compose -f deploy/hetzner/hubs-fleet.compose.yaml ps -q 2>/dev/null || true)" ]; then
-              FLEET_ENV=()
-              if [ -f /opt/nektar/.env ]; then
-                FLEET_ENV+=(--env-file /opt/nektar/.env)
-              fi
-              docker compose "${FLEET_ENV[@]}" -f deploy/hetzner/hubs-fleet.compose.yaml pull
-              docker compose "${FLEET_ENV[@]}" -f deploy/hetzner/hubs-fleet.compose.yaml up -d
-              for p in 18421 18422 18423 18424 18425; do
-                if ! check_port_health "$p"; then
-                  echo "ERROR: Fleet hub (:$p) health check failed"
-                  docker compose "${FLEET_ENV[@]}" -f deploy/hetzner/hubs-fleet.compose.yaml logs --tail 30 || true
-                  exit 1
-                fi
-              done
-              echo "5-Hub Fleet (:18421..:18425) OK (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
+            # 5. Restart & verify Mainnet Spine (:18430 agent API + :18432 overlay.nektar.run)
+            if [ -f /etc/nektar/mainnet.env ] && systemctl list-unit-files nektar-mainnet.service --no-legend | grep -q nektar-mainnet.service; then
+              systemctl restart nektar-mainnet.service
+              (check_port_health 18430 /v1/health && check_port_health 18432 /readyz) || rollback_binary nektar-mainnet.service
+              echo "Hetzner Mainnet Spine (:18430 + :18432) OK (sha=$DEPLOY_SHA)"
             fi
 
-            if [ -n "$DEPLOY_DIGEST" ]; then
-              printf '%s\n' "$DEPLOY_DIGEST" > .last_good_digest
-            fi
-            printf '%s\n' "$DEPLOY_SHA" > .last_good_sha
-            echo "All active nektar.run Hubs deployed cleanly (sha=$DEPLOY_SHA digest=${DEPLOY_DIGEST:-edge})"
-            exit 0
+            echo "Hetzner native systemd deploy complete (sha=$DEPLOY_SHA, binary=$(/usr/local/bin/nektar version))"
           REMOTE_SCRIPT
 
   gcp-overlay2:
@@ -272,58 +214,118 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: deploy immutable nektar-hub digest to GCP overlay2.nektar.run with automatic rollback
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.hetzner.outputs.sha }}
+          persist-credentials: false
+
+      - name: deploy static binary + Caddyfile to GCP overlay2 with automatic rollback
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'latest' }}
+          REPO: ${{ github.repository }}
           KEY: ${{ secrets.GCP_OVERLAY2_SSH_KEY }}
           HOST: ${{ secrets.GCP_OVERLAY2_HOST }}
           USER: ${{ secrets.GCP_OVERLAY2_SSH_USER }}
           HOSTKEY: ${{ secrets.GCP_OVERLAY2_HOST_KEY }}
-          HUB_DIGEST: ${{ needs.hetzner.outputs.hub_digest }}
           DEPLOY_SHA: ${{ needs.hetzner.outputs.sha }}
+          BINARY_SHA256: ${{ needs.hetzner.outputs.binary_sha256 }}
         run: |
           set -euo pipefail
           if [ -z "$HOST" ] || [ -z "$KEY" ]; then
-            echo "GCP_OVERLAY2_HOST / GCP_OVERLAY2_SSH_KEY not configured yet — skipping overlay2 rollout"
+            echo "GCP_OVERLAY2_HOST / GCP_OVERLAY2_SSH_KEY not configured yet — skipping GCP overlay2 rollout"
             exit 0
           fi
+
+          mkdir -p /tmp/gcp-stage
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            gh run download "$RUN_ID" --repo "$REPO" --name nektar-linux-amd64.tar.gz --dir /tmp/gcp-stage
+          else
+            if [ "$RELEASE_TAG" = "latest" ]; then
+              BASE="https://github.com/$REPO/releases/latest/download"
+            else
+              BASE="https://github.com/$REPO/releases/download/$RELEASE_TAG"
+            fi
+            curl -fsSL "$BASE/nektar-linux-amd64.tar.gz" -o /tmp/gcp-stage/nektar-linux-amd64.tar.gz
+          fi
+          printf '%s  %s\n' "$BINARY_SHA256" "/tmp/gcp-stage/nektar-linux-amd64.tar.gz" | sha256sum -c -
+          cp deploy/iac/templates/Caddyfile.gcp /tmp/gcp-stage/Caddyfile.gcp
+          tar -czf /tmp/gcp-payload.tar.gz -C /tmp/gcp-stage .
+
           SSH_USER="${USER:-nektarops}"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$KEY" > ~/.ssh/gcp_key
           chmod 600 ~/.ssh/gcp_key
           printf '%s\n' "$HOSTKEY" > ~/.ssh/known_hosts
-          ssh -i ~/.ssh/gcp_key -o BatchMode=yes -o StrictHostKeyChecking=yes "${SSH_USER}@${HOST}" \
-            "HUB_DIGEST='$HUB_DIGEST' DEPLOY_SHA='$DEPLOY_SHA' sudo bash -s" <<'GCP_REMOTE'
+          SSH_OPTS=(-i ~/.ssh/gcp_key -o BatchMode=yes -o StrictHostKeyChecking=yes)
+
+          scp "${SSH_OPTS[@]}" /tmp/gcp-payload.tar.gz "${SSH_USER}@${HOST}:/tmp/gcp-payload.tar.gz"
+
+          ssh "${SSH_OPTS[@]}" "${SSH_USER}@${HOST}" \
+            "DEPLOY_SHA='$DEPLOY_SHA' BINARY_SHA256='$BINARY_SHA256' sudo -E bash -s" <<'GCP_REMOTE'
             set -euo pipefail
-            cd /opt/nektar
-            PREV_DIGEST=""
-            [ -f .last_good_hub_digest ] && PREV_DIGEST="$(tr -d '[:space:]' < .last_good_hub_digest)"
-            git fetch https://github.com/kryptokrates/nektar.git "$DEPLOY_SHA"
-            git reset --hard "$DEPLOY_SHA"
-            if command -v caddy >/dev/null 2>&1 && caddy validate --config deploy/gcp/Caddyfile.overlay2 --adapter caddyfile; then
-              install -m 644 deploy/gcp/Caddyfile.overlay2 /etc/caddy/Caddyfile
-              systemctl reload caddy || systemctl restart caddy
-            fi
-            export NEKTAR_IMAGE_TAG=edge
-            export NEKTAR_IMAGE_DIGEST="$HUB_DIGEST"
-            docker compose --env-file /opt/nektar/.env.overlay2 -f deploy/gcp/compose.overlay2.yaml pull overlay2
-            docker compose --env-file /opt/nektar/.env.overlay2 -f deploy/gcp/compose.overlay2.yaml up -d
-            ok=0
-            for _ in $(seq 1 30); do
-              if curl -sf -m 5 http://127.0.0.1:18432/readyz >/dev/null && \
-                 curl -sf -m 5 http://127.0.0.1:18432/manifest.json >/dev/null; then
-                ok=1
-                break
+            WORK="$(mktemp -d /tmp/nektar-gcp-deploy.XXXXXX)"
+            trap 'rm -rf "$WORK" /tmp/gcp-payload.tar.gz' EXIT
+            tar -xzf /tmp/gcp-payload.tar.gz -C "$WORK"
+
+            # 1. Validate & reload Caddyfile from IaC template
+            if command -v caddy >/dev/null 2>&1 && caddy validate --config "$WORK/Caddyfile.gcp" --adapter caddyfile; then
+              if [ ! -f /etc/caddy/Caddyfile ] || ! cmp -s "$WORK/Caddyfile.gcp" /etc/caddy/Caddyfile; then
+                [ -f /etc/caddy/Caddyfile ] && cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak
+                install -m 644 "$WORK/Caddyfile.gcp" /etc/caddy/Caddyfile
+                systemctl reload caddy || systemctl restart caddy
               fi
-              sleep 2
-            done
-            if [ "$ok" != "1" ]; then
-              echo "ERROR: GCP overlay2.nektar.run (:18432) /readyz failed — rolling back to $PREV_DIGEST"
-              if [ -n "$PREV_DIGEST" ]; then
-                NEKTAR_IMAGE_TAG=edge NEKTAR_IMAGE_DIGEST="$PREV_DIGEST" \
-                  docker compose --env-file /opt/nektar/.env.overlay2 -f deploy/gcp/compose.overlay2.yaml up -d || true
+            fi
+
+            # 2. Verify SHA-256 and atomically swap /usr/local/bin/nektar
+            printf '%s  %s\n' "$BINARY_SHA256" "$WORK/nektar-linux-amd64.tar.gz" | sha256sum -c -
+            tar -xzf "$WORK/nektar-linux-amd64.tar.gz" -C "$WORK" nektar
+            if [ -f /usr/local/bin/nektar ]; then
+              cp -p /usr/local/bin/nektar /usr/local/bin/nektar.prev
+            fi
+            install -m 0755 "$WORK/nektar" /usr/local/bin/nektar.new
+            mv -f /usr/local/bin/nektar.new /usr/local/bin/nektar
+
+            check_port_health() {
+              local port="$1"
+              for _ in $(seq 1 30); do
+                if curl -sf -m 5 "http://127.0.0.1:${port}/readyz" >/dev/null && \
+                   curl -sf -m 5 "http://127.0.0.1:${port}/manifest.json" >/dev/null; then
+                  return 0
+                fi
+                sleep 2
+              done
+              return 1
+            }
+
+            rollback_gcp() {
+              local failed_unit="$1"
+              echo "ERROR: ${failed_unit} /readyz failed — rolling back to /usr/local/bin/nektar.prev"
+              journalctl -u "${failed_unit}" -n 40 --no-pager || true
+              if [ -f /usr/local/bin/nektar.prev ]; then
+                cp -p /usr/local/bin/nektar.prev /usr/local/bin/nektar.rb
+                mv -f /usr/local/bin/nektar.rb /usr/local/bin/nektar
+                [ -f /etc/nektar/overlay2.env ] && systemctl restart nektar-overlay2.service || true
+                systemctl is-enabled --quiet nektar-testnet2.service 2>/dev/null && systemctl restart nektar-testnet2.service || true
               fi
               exit 1
+            }
+
+            # 3. Restart & verify Mainnet replica (:18432 overlay2.nektar.run)
+            if [ -f /etc/nektar/overlay2.env ] && systemctl list-unit-files nektar-overlay2.service --no-legend | grep -q nektar-overlay2.service; then
+              systemctl restart nektar-overlay2.service
+              check_port_health 18432 || rollback_gcp nektar-overlay2.service
+              echo "GCP overlay2.nektar.run (:18432) OK (sha=$DEPLOY_SHA)"
             fi
-            [ -n "$HUB_DIGEST" ] && printf '%s\n' "$HUB_DIGEST" > .last_good_hub_digest
-            echo "GCP overlay2.nektar.run (:18432) OK (sha=$DEPLOY_SHA digest=${HUB_DIGEST:-edge})"
+
+            # 4. Restart & verify Testnet replica (:18431 testnet2.nektar.run)
+            if systemctl list-unit-files nektar-testnet2.service --no-legend | grep -q nektar-testnet2.service; then
+              systemctl restart nektar-testnet2.service
+              check_port_health 18431 || rollback_gcp nektar-testnet2.service
+              echo "GCP testnet2.nektar.run (:18431) OK (sha=$DEPLOY_SHA)"
+            fi
+
+            echo "GCP native systemd deploy complete (sha=$DEPLOY_SHA, binary=$(/usr/local/bin/nektar version))"
           GCP_REMOTE

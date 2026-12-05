@@ -975,7 +975,6 @@ func (n *Node) restoreOverlayModules(ctx context.Context) error {
 	if n.oeStore == nil {
 		return nil
 	}
-	byTopic := make(map[string][]bmodule.Output)
 	seam := &oeRestoreSeam{st: n.oeStore}
 	for name, ls := range n.lookups {
 		r, ok := ls.(bmodule.Restorer)
@@ -986,21 +985,36 @@ func (n *Node) restoreOverlayModules(ctx context.Context) error {
 		if len(ownTopics) == 0 {
 			continue
 		}
-		var rows []bmodule.Output
+		// Stream per-topic batches and release each module's rows immediately after Restore
+		// instead of caching all historical BEEF bytes across every lookup simultaneously in RAM.
 		for _, topic := range ownTopics {
-			topicRows, loaded := byTopic[topic]
-			if !loaded {
-				var err error
-				topicRows, err = n.loadOverlayTopicRows(ctx, topic)
+			var since float64
+			for {
+				outs, err := n.oeStore.FindUTXOsForTopic(ctx, topic, since, 512, true)
 				if err != nil {
-					return err
+					return fmt.Errorf("hub: restore topic %s: %w", topic, err)
 				}
-				byTopic[topic] = topicRows
+				if len(outs) == 0 {
+					break
+				}
+				batch := make([]bmodule.Output, 0, len(outs))
+				for _, o := range outs {
+					row, cErr := oemodule.Output(o)
+					if cErr != nil {
+						return cErr
+					}
+					batch = append(batch, *row)
+					if o.Score+1 > since {
+						since = o.Score + 1
+					}
+				}
+				if _, err := r.Restore(ctx, batch, seam); err != nil {
+					return fmt.Errorf("hub: restore lookup %s topic %s: %w", name, topic, err)
+				}
+				if len(outs) < 512 {
+					break
+				}
 			}
-			rows = append(rows, topicRows...)
-		}
-		if _, err := r.Restore(ctx, rows, seam); err != nil {
-			return fmt.Errorf("hub: restore lookup %s: %w", name, err)
 		}
 	}
 	return nil
@@ -1766,12 +1780,21 @@ func (n *Node) SetHandleResolver(fn http.HandlerFunc) {
 	n.mu.Unlock()
 }
 
+// CloseSSE disconnects active /v1/events/topics SSE streams immediately so http.Server.Shutdown
+// does not stall waiting for long-lived clients before storage/journal close.
+func (n *Node) CloseSSE() {
+	if n != nil && n.sseTopics != nil {
+		n.sseTopics.Close()
+	}
+}
+
 // Close stops background syncers & module termsroutes, flushes journals, closes storage, and cleans ephemeral temp dirs.
 func (n *Node) Close() error {
 	if n == nil {
 		return nil
 	}
 	n.ready.Store(false)
+	n.CloseSSE()
 	n.closeOnce.Do(func() {
 		if n.modCancel != nil {
 			n.modCancel()

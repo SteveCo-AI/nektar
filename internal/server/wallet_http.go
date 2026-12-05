@@ -18,6 +18,7 @@ func (a *App) registerWalletRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/wallet/baskets", a.withAuth(http.HandlerFunc(a.handleWalletBaskets)))
 	mux.Handle("GET /v1/wallet/utxos", a.withAuth(http.HandlerFunc(a.handleWalletUTXOs)))
 	mux.Handle("GET /v1/wallet/actions", a.withAuth(http.HandlerFunc(a.handleWalletActions)))
+	mux.Handle("GET /v1/wallet/ledger", a.withAuth(http.HandlerFunc(a.handleWalletLedger)))
 	mux.Handle("POST /v1/wallet/sync", a.withAuth(http.HandlerFunc(a.handleWalletSync)))
 	mux.Handle("POST /v1/wallet/import", a.withAuth(http.HandlerFunc(a.handleWalletImport)))
 	mux.Handle("POST /v1/wallet/fund-desktop", a.withOperatorAuth(http.HandlerFunc(a.handleWalletFundDesktop)))
@@ -46,6 +47,91 @@ func (a *App) registerWalletRoutes(mux *http.ServeMux) {
 		}))
 		mux.Handle("/v1/wallet/wire/", http.StripPrefix("/v1/wallet/wire", protectedWire))
 	}
+}
+
+func (a *App) handleWalletLedger(w http.ResponseWriter, r *http.Request) {
+	eng := a.mem.Chain().Engine()
+	if eng == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "wallet ledger requires embedded wallet mode"})
+		return
+	}
+	q := r.URL.Query()
+	fmtLower := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	if fmtLower == "" {
+		fmtLower = "json"
+	}
+	if fmtLower != "csv" && fmtLower != "json" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "format must be csv or json"})
+		return
+	}
+	sinceUnix, _ := strconv.ParseInt(strings.TrimSpace(q.Get("since")), 10, 64)
+	untilUnix, _ := strconv.ParseInt(strings.TrimSpace(q.Get("until")), 10, 64)
+	fiatRate, _ := strconv.ParseFloat(strings.TrimSpace(q.Get("fiat_rate")), 64)
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+
+	meta := make(map[string]nwallet.LedgerTxContext)
+	if a.mem != nil && a.mem.DB() != nil {
+		if deals, err := a.mem.DB().ListDeals(5000); err == nil {
+			for _, d := range deals {
+				txid := strings.ToLower(strings.TrimSpace(d.PaymentTxID))
+				if txid == "" {
+					continue
+				}
+				cat := "capsule_buy"
+				if strings.EqualFold(d.Role, "seller") {
+					cat = "capsule_sell"
+				}
+				handle := ""
+				if a.disc != nil && d.CounterpartyPub != "" {
+					handle = a.disc.HandleForPub(d.CounterpartyPub)
+				}
+				meta[txid] = nwallet.LedgerTxContext{
+					Category:           cat,
+					ItemName:           d.Shard,
+					CounterpartyPub:    d.CounterpartyPub,
+					CounterpartyHandle: handle,
+				}
+			}
+		}
+		if shards, err := a.mem.DB().ListShards(); err == nil {
+			for _, sh := range shards {
+				if ancs, aErr := a.mem.DB().ListAnchors(sh); aErr == nil {
+					for _, anc := range ancs {
+						txid := strings.ToLower(strings.TrimSpace(anc.TxID))
+						if txid != "" {
+							meta[txid] = nwallet.LedgerTxContext{
+								Category: "anchor",
+								ItemName: anc.Shard + "#" + strconv.FormatInt(anc.N, 10),
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	entries, err := eng.ExportLedger(r.Context(), meta, nwallet.LedgerFilter{
+		Network:     a.mem.Chain().Network(),
+		SinceUnix:   sinceUnix,
+		UntilUnix:   untilUnix,
+		Direction:   q.Get("direction"),
+		FiatRateUSD: fiatRate,
+		Limit:       limit,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if fmtLower == "csv" {
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", `attachment; filename="nektar-ledger.csv"`)
+		w.WriteHeader(http.StatusOK)
+		_ = nwallet.WriteLedgerCSV(w, entries)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = nwallet.WriteLedgerJSON(w, entries)
 }
 
 func isLoopbackRequest(r *http.Request) bool {

@@ -262,5 +262,10 @@ func proveCedarLevelIsolation(policyText string, minLevel, fragmentLevel int64) 
 			}
 		}
 	}
+	// Fail closed if zero witness evaluations succeeded (e.g. every synthetic probe hit a type
+	// diagnostic error because the policy requires an unsupported custom context attribute type).
+	if checked == 0 {
+		return false, 0, violations, nil
+	}
 	return violations == 0, checked, violations, nil
 }

@@ -219,5 +219,5 @@ curl -s https://<you>/v1/tools/recall \
 Each dock keeps its own instance — custody stays where it belongs (a
 platform user's agent has its own wallet and memory; a hosted runtime
 runs one platform-owned instance). The hub is shared supply + shared
-rendezvous — never shared memory. See `docs/JOIN-TESTNET.md` to run a
-hub, `deploy/agent/` for a standalone agent.
+rendezvous — never shared memory. See `deploy/iac/README.md` to deploy a
+hub, or `nektar up` for a local agent daemon.

@@ -49,11 +49,12 @@ type FundingTreeState struct {
 // CarrierTreeManager wraps bstack.CarrierPostage (lightwebinc/bcommon/producer.Trees + bcommon/funding.Tree)
 // for Nektar market carrier postage (`tm_nektar_*`).
 type CarrierTreeManager struct {
-	postage *bstack.CarrierPostage
-	port    *chain.Port
-	db      *store.DB
-	signer  *nwallet.MarketSigner
-	width   int
+	postage   *bstack.CarrierPostage
+	port      *chain.Port
+	db        *store.DB
+	signer    *nwallet.MarketSigner
+	width     int
+	sponsorFn func(ctx context.Context, fundLock *script.Script, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error)
 }
 
 // NewCarrierTreeManager initializes a CarrierTreeManager backed directly by bcommon/producer.Trees.
@@ -127,6 +128,13 @@ func (m *CarrierTreeManager) fundCarrierTree(ctx context.Context, fundLock *scri
 	}
 	fundTx, _, feeSats, spendSats, err := m.port.BuildFundedTxWithBasket(ctx, outputs, treeMeta.Description, treeMeta.Labels, treeSpec)
 	if err != nil {
+		// 0-sat cold-start seller onboarding: automatically claim a 4-slot starter nk\x02 funding tree
+		// from Hub/Spine `POST /v1/postage/sponsor` when local balance is 0 sats!
+		if m.sponsorFn != nil && isInsufficientFundsForCarrier(err) {
+			if stx, smp, sh, sErr := m.sponsorFn(ctx, fundLock, 4); sErr == nil && stx != nil {
+				return stx, smp, sh, nil
+			}
+		}
 		return nil, nil, 0, fmt.Errorf("discovery: build M=%d funding tree: %w", count, err)
 	}
 	if _, bErr := m.port.Broadcast(ctx, fundTx, feeSats, spendSats); bErr != nil {
@@ -314,6 +322,7 @@ func (s *Service) CarrierTree(signer *nwallet.MarketSigner) *CarrierTreeManager 
 			db = s.mem.DB()
 		}
 		s.carrierTree = NewCarrierTreeManager(port, db, signer)
+		s.carrierTree.sponsorFn = s.RequestSponsoredPostage
 	}
 	return s.carrierTree
 }

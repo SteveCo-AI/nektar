@@ -58,7 +58,8 @@ const (
 	// DefaultReservationTTL is how long an unsigned two-phase action lives before AbortAbandoned reclaims it.
 	DefaultReservationTTL = 5 * time.Minute
 	// DefaultTxCacheSize bounds the in-memory parsed transaction LRU cache (sharded across 64 buckets).
-	DefaultTxCacheSize = 65536
+	// Sized conservatively so hydrated transaction object graphs never bloat 1 GiB VPS hosts.
+	DefaultTxCacheSize = 4096
 	// WalletVersion is returned by BRC-100 GetVersion.
 	WalletVersion = "nektar-bwallet-0.2.0"
 )

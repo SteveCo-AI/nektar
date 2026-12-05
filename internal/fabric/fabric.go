@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/lightwebinc/interest-relay/distributor"
 	"github.com/lightwebinc/interest-relay/publish"
@@ -525,6 +526,7 @@ func (s *Subscriber) SetTopics(topics []string) {
 		if _, ok := next[id]; !ok {
 			drop = append(drop, id)
 			delete(s.wanted, id)
+			delete(s.topicByID, id)
 		}
 	}
 	var add []interest.TopicID
@@ -549,6 +551,7 @@ func (s *Subscriber) SetTopics(topics []string) {
 func (s *Subscriber) acceptLoop(ctx context.Context) {
 	stop := context.AfterFunc(ctx, func() { _ = s.tcpLn.Close() })
 	defer stop()
+	sem := make(chan struct{}, 64)
 	var connWG sync.WaitGroup
 	defer connWG.Wait()
 	for {
@@ -559,9 +562,18 @@ func (s *Subscriber) acceptLoop(ctx context.Context) {
 			}
 			continue
 		}
+		select {
+		case sem <- struct{}{}:
+		default:
+			_ = c.Close()
+			continue
+		}
 		connWG.Add(1)
 		go func(conn net.Conn) {
-			defer connWG.Done()
+			defer func() {
+				<-sem
+				connWG.Done()
+			}()
 			s.readLaneConn(ctx, conn)
 		}(c)
 	}
@@ -573,6 +585,7 @@ func (s *Subscriber) readLaneConn(ctx context.Context, c net.Conn) {
 	defer func() { _ = c.Close() }()
 	br := bufio.NewReaderSize(c, 64<<10)
 	for {
+		_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
 		tid, names, beef, err := DecodeDeliveryRecord(br, distributor.DefaultMaxRecord)
 		if err != nil {
 			return

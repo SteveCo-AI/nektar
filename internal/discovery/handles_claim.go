@@ -13,6 +13,7 @@ import (
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/resolve"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -85,7 +86,7 @@ func handleRegisterDigest(handle, domain, identityPubHex, messagebox string, ts 
 	return core.DSHA256([]byte(msg))
 }
 
-func verifyHandleRegisterSignature(req HandleRegisterRequest, domain string) (string, error) {
+func verifyHandleRegisterSignature(ctx context.Context, req HandleRegisterRequest, domain string) (string, error) {
 	pub, _, err := core.ParseStrictCompressedPubKey(strings.TrimSpace(req.IdentityKey))
 	if err != nil {
 		return "", fmt.Errorf("invalid identityKey: %w", err)
@@ -103,7 +104,24 @@ func verifyHandleRegisterSignature(req HandleRegisterRequest, domain string) (st
 		return "", errors.New("malformed DER signature")
 	}
 	digest := handleRegisterDigest(req.Handle, domain, req.IdentityKey, req.Messagebox, req.Timestamp)
-	if !sig.Verify(digest, pub) {
+	if sig.Verify(digest, pub) {
+		return strings.ToLower(strings.TrimSpace(req.IdentityKey)), nil
+	}
+	// Verify BRC-43 CounterpartyTypeAnyone signature derived directly from caller's IdentityKey.
+	anyone, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypeAnyone})
+	if err != nil {
+		return "", err
+	}
+	vres, vErr := anyone.VerifySignature(ctx, sdkwallet.VerifySignatureArgs{
+		EncryptionArgs: sdkwallet.EncryptionArgs{
+			ProtocolID:   bstack.Protocol,
+			KeyID:        "handle-register",
+			Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeOther, Counterparty: pub},
+		},
+		Data:      digest,
+		Signature: sig,
+	}, bstack.Originator)
+	if vErr != nil || vres == nil || !vres.Valid {
 		return "", errors.New("registration signature verification failed")
 	}
 	return strings.ToLower(strings.TrimSpace(req.IdentityKey)), nil
@@ -142,7 +160,7 @@ func (s *Service) loadRegisteredHandlesLocked() map[string]RegisteredHandle {
 	if s == nil || s.mem == nil || s.mem.DB() == nil {
 		return out
 	}
-	_ = s.mem.DB().GetJSON(registeredHandlesStoreKey, &out)
+	_, _ = s.mem.DB().GetJSON(registeredHandlesStoreKey, &out)
 	if out == nil {
 		out = make(map[string]RegisteredHandle)
 	}
@@ -165,21 +183,30 @@ func (s *Service) LookupRegisteredHandle(fullAcct string) (RegisteredHandle, boo
 	return rec, ok && rec.IdentityPubHex != ""
 }
 
+func (s *Service) parseClaimTarget(handle, domain string) (parsedHandleTarget, error) {
+	handle = strings.ToLower(strings.TrimSpace(handle))
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if _, err := resolve.ParseAcct(handle + "@example.com"); err != nil {
+		return parsedHandleTarget{}, err
+	}
+	return s.parseHandleTarget(handle + "@" + domain)
+}
+
 // RegisterHandleRecord persists a verified BRC-169 handle binding, enforcing first-come immutability per identityKey.
 func (s *Service) RegisterHandleRecord(rec RegisteredHandle) (RegisteredHandle, error) {
 	if s == nil {
 		return RegisteredHandle{}, errors.New("discovery: service unavailable")
 	}
-	acct, err := resolve.ParseAcct(strings.TrimSpace(rec.Handle) + "@" + strings.TrimSpace(rec.Domain))
+	acct, err := s.parseClaimTarget(rec.Handle, rec.Domain)
 	if err != nil {
 		return RegisteredHandle{}, fmt.Errorf("invalid handle: %w", err)
 	}
 	if _, _, kErr := core.ParseStrictCompressedPubKey(strings.TrimSpace(rec.IdentityPubHex)); kErr != nil {
 		return RegisteredHandle{}, fmt.Errorf("invalid identityKey: %w", kErr)
 	}
-	rec.Handle = acct.Handle
-	rec.Domain = acct.Domain
-	rec.Acct = acct.String()
+	rec.Handle = acct.handle
+	rec.Domain = acct.domain
+	rec.Acct = acct.acctStr
 	rec.IdentityPubHex = strings.ToLower(strings.TrimSpace(rec.IdentityPubHex))
 	if strings.TrimSpace(rec.Messagebox) == "" {
 		rec.Messagebox = bstack.NormalizeBboxOffice("nektar")
@@ -248,7 +275,7 @@ func (s *Service) WellKnownHandleRegisterHandler(
 			}
 			rawHandle = h
 		}
-		acct, aErr := resolve.ParseAcct(rawHandle + "@" + domain)
+		acct, aErr := s.parseClaimTarget(rawHandle, domain)
 		if aErr != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
@@ -263,7 +290,7 @@ func (s *Service) WellKnownHandleRegisterHandler(
 			}
 		}
 		if callerPub == "" {
-			sigPub, sErr := verifyHandleRegisterSignature(req, domain)
+			sigPub, sErr := verifyHandleRegisterSignature(r.Context(), req, domain)
 			if sErr != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusUnauthorized)
@@ -289,11 +316,11 @@ func (s *Service) WellKnownHandleRegisterHandler(
 			return
 		}
 		claimed := strings.ToLower(strings.TrimSpace(ver.Fields["handle"]))
-		if claimed != acct.String() && claimed != acct.Handle {
+		if claimed != acct.acctStr && claimed != acct.handle {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusPreconditionFailed)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"error": fmt.Sprintf("ls_finger profile claims handle %q, not %q", claimed, acct.String()),
+				"error": fmt.Sprintf("ls_finger profile claims handle %q, not %q", claimed, acct.acctStr),
 			})
 			return
 		}
@@ -310,9 +337,9 @@ func (s *Service) WellKnownHandleRegisterHandler(
 		}
 
 		saved, err := s.RegisterHandleRecord(RegisteredHandle{
-			Handle:         acct.Handle,
-			Domain:         acct.Domain,
-			Acct:           acct.String(),
+			Handle:         acct.handle,
+			Domain:         acct.domain,
+			Acct:           acct.acctStr,
 			IdentityPubHex: callerPub,
 			Messagebox:     messagebox,
 			FingerTxID:     ver.TokenTxID,
@@ -364,7 +391,7 @@ func (s *Service) ClaimHandleCtx(ctx context.Context, rawHandle string, opts Cla
 	if domain == "" {
 		domain = "nektar.run"
 	}
-	acct, err := resolve.ParseAcct(rawHandle + "@" + domain)
+	acct, err := s.parseClaimTarget(rawHandle, domain)
 	if err != nil {
 		return nil, fmt.Errorf("discovery: invalid handle %q: %w", rawHandle+"@"+domain, err)
 	}
@@ -379,7 +406,7 @@ func (s *Service) ClaimHandleCtx(ctx context.Context, rawHandle string, opts Cla
 	}
 
 	fields := map[string]string{
-		"handle":     acct.String(),
+		"handle":     acct.acctStr,
 		"messagebox": office,
 	}
 	if pu := strings.TrimSpace(opts.PublicURL); pu != "" {
@@ -390,16 +417,16 @@ func (s *Service) ClaimHandleCtx(ctx context.Context, rawHandle string, opts Cla
 	}
 	fingerRes, err := s.PublishFingerProfileCtx(ctx, fields)
 	if err != nil {
-		return nil, fmt.Errorf("discovery: publish bfinger profile for %s: %w", acct.String(), err)
+		return nil, fmt.Errorf("discovery: publish bfinger profile for %s: %w", acct.acctStr, err)
 	}
 
 	port := s.mem.Chain()
 	pubHex := strings.ToLower(strings.TrimSpace(port.IdentityPubHex()))
 	res := &ClaimHandleResult{
 		OK:             true,
-		Handle:         acct.Handle,
-		Domain:         acct.Domain,
-		Acct:           acct.String(),
+		Handle:         acct.handle,
+		Domain:         acct.domain,
+		Acct:           acct.acctStr,
 		IdentityPubHex: pubHex,
 		Messagebox:     office,
 		FingerTokenTx:  fingerRes.TokenTxID,
@@ -410,18 +437,35 @@ func (s *Service) ClaimHandleCtx(ctx context.Context, rawHandle string, opts Cla
 	if !opts.SkipRegister {
 		regOrigin := strings.TrimRight(strings.TrimSpace(opts.RegisterURL), "/")
 		if regOrigin == "" {
-			regOrigin = "https://" + acct.Domain
+			regOrigin = acct.httpOrigin
 		}
 		regURL := regOrigin + "/.well-known/metanet-handles/register"
 		ts := time.Now().Unix()
-		digest := handleRegisterDigest(acct.Handle, acct.Domain, pubHex, office, ts)
-		sigDER, sErr := port.SignDigest(ctx, digest)
-		if sErr != nil {
-			return nil, fmt.Errorf("discovery: sign handle registration: %w", sErr)
+		digest := handleRegisterDigest(acct.handle, acct.domain, pubHex, office, ts)
+		var sigDER []byte
+		if wIfc := port.WalletInterface(); wIfc != nil {
+			sRes, sErr := wIfc.CreateSignature(ctx, sdkwallet.CreateSignatureArgs{
+				EncryptionArgs: sdkwallet.EncryptionArgs{
+					ProtocolID:   bstack.Protocol,
+					KeyID:        "handle-register",
+					Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeAnyone},
+				},
+				Data: digest,
+			}, bstack.Originator)
+			if sErr != nil {
+				return nil, fmt.Errorf("discovery: sign handle registration: %w", sErr)
+			}
+			sigDER = sRes.Signature.Serialize()
+		} else {
+			var sErr error
+			sigDER, sErr = port.SignDigest(ctx, digest)
+			if sErr != nil {
+				return nil, fmt.Errorf("discovery: sign handle registration: %w", sErr)
+			}
 		}
 		payload, _ := json.Marshal(HandleRegisterRequest{
-			Handle:          acct.Handle,
-			Domain:          acct.Domain,
+			Handle:          acct.handle,
+			Domain:          acct.domain,
 			IdentityKey:     pubHex,
 			Messagebox:      office,
 			Timestamp:       ts,
@@ -464,13 +508,13 @@ func (s *Service) ClaimHandleCtx(ctx context.Context, rawHandle string, opts Cla
 		res.RegisteredAt = regURL
 	}
 
-	s.SetLocalHandle(acct.String(), office)
+	s.SetLocalHandle(acct.acctStr, opts.PublicURL, office)
 	if s.mem.DB() != nil {
 		now := time.Now().Unix()
 		_ = s.mem.DB().SetJSON(localClaimedHandleStoreKey, RegisteredHandle{
-			Handle:         acct.Handle,
-			Domain:         acct.Domain,
-			Acct:           acct.String(),
+			Handle:         acct.handle,
+			Domain:         acct.domain,
+			Acct:           acct.acctStr,
 			IdentityPubHex: pubHex,
 			Messagebox:     office,
 			FingerTxID:     fingerRes.TokenTxID,

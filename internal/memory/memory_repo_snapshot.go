@@ -38,6 +38,9 @@ type commitSnapshotOpts struct {
 	// SkipSyntheticFragment skips inserting a synthetic fragment row when the caller already imported real fragments
 	// in the same RepoTx (creating only the signed 2-parent merge CommitObject + TransitionRecord + branch HEAD).
 	SkipSyntheticFragment bool
+	// ForceTainted marks any synthetic snapshot fragment as Tainted (preventing taint-washing on
+	// blob-only .nkt capsule imports or merges from quarantined fork/* branches).
+	ForceTainted bool
 }
 
 type preparedFileSnapshot struct {
@@ -459,6 +462,7 @@ func (s *Service) commitFileSnapshotTx(
 		return memrepo.CommitObject{}, err
 	}
 	if !skipSynthetic {
+		forceTainted := opts != nil && opts.ForceTainted
 		if _, _, err := rtx.AppendFragment(store.FragmentRecord{
 			Shard:          repo,
 			HDP:            prep.hdpHex,
@@ -471,6 +475,7 @@ func (s *Service) commitFileSnapshotTx(
 			Level:          0,
 			Class:          prep.class,
 			Public:         true,
+			Tainted:        forceTainted,
 			BatchN:         -1,
 			LeafIndex:      -1,
 			CreatedAt:      prep.now,

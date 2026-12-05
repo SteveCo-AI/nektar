@@ -184,6 +184,8 @@ func TopicMatchesPayload(expectedNet, expectedTopic string, p MarketPayload) boo
 			return false
 		}
 		return boxMatchesTopic(expectedNet, expectedTopic, sb.Box)
+	case KindBboxRelay:
+		return LaneOf(expectedNet, "bbox") == expectedTopic
 	default:
 		return false
 	}
@@ -206,6 +208,8 @@ func ValidateMarketPayload(p MarketPayload, expectedNet, expectedTopic string, n
 		return validateFeedUpdatePayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	case KindBox:
 		return validateBoxPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
+	case KindBboxRelay:
+		return validateBboxRelayPayload(p.Body, expectedNet, expectedTopic, nowMs, maxExp)
 	default:
 		return fmt.Errorf("unsupported market kind %q", p.Kind)
 	}
@@ -497,6 +501,12 @@ func ExtractPayloadIdentity(p MarketPayload) ([]byte, error) {
 			return nil, fmt.Errorf("invalid box CBOR: %w", err)
 		}
 		pubHex = sb.Box.Pub
+	case KindBboxRelay:
+		sr, err := DecodeBboxRelayPayload(p.Body)
+		if err != nil {
+			return nil, fmt.Errorf("invalid bbox_relay CBOR: %w", err)
+		}
+		pubHex = sr.Relay.Pub
 	default:
 		return nil, fmt.Errorf("unsupported market kind %q", p.Kind)
 	}

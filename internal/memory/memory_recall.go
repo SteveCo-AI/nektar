@@ -73,6 +73,7 @@ type RecalledFragment struct {
 	AnchorTxID       string                   `json:"anchorTxid,omitempty"`
 	AnchorState      string                   `json:"anchorState,omitempty"`
 	Tainted          bool                     `json:"tainted,omitempty"`
+	OriginTier       string                   `json:"originTier,omitempty"` // self | purchased | imported_capsule | wasm_skill | external
 	Distilled        bool                     `json:"distilled,omitempty"`
 	OntologyID       string                   `json:"ontologyId,omitempty"`
 	NMU              *nmu.Spec                `json:"nmu,omitempty"`
@@ -264,12 +265,19 @@ func (s *Service) buildRecalledFragment(ctx context.Context, r store.FragmentRec
 	var mod *core.Modality
 	var refines []core.RefinementEdge
 	var codePins []core.CodePinRef
+	var provSource string
 	if len(r.Provenance) > 0 {
 		if prov, pErr := core.ParseProvenance(r.Provenance); pErr == nil {
 			mod = prov.Modality
 			refines = prov.Refines
 			codePins = prov.CodePins
+			provSource = prov.Source
 		}
+	}
+	originTier := classifyOriginTier(r, provSource)
+	safeText := text
+	if r.Tainted || originTier != "self" {
+		safeText = policy.ScanInboundKnowledge(text).SanitizedText
 	}
 	item := RecalledFragment{
 		Shard:            r.Shard,
@@ -277,7 +285,7 @@ func (s *Service) buildRecalledFragment(ctx context.Context, r store.FragmentRec
 		Path:             r.Path,
 		CommitHash:       r.CommitHash,
 		TransitionHash:   r.TransitionHash,
-		Text:             text,
+		Text:             safeText,
 		HDP:              r.HDP,
 		Leaf:             r.Leaf,
 		Level:            r.Level,
@@ -292,6 +300,7 @@ func (s *Service) buildRecalledFragment(ctx context.Context, r store.FragmentRec
 		WorkingTreeDrift: s.WorkingTreeDrift(r.Shard, r.Seq),
 		AnchorTxID:       r.AnchorTxID,
 		Tainted:          r.Tainted,
+		OriginTier:       originTier,
 		Distilled:        r.Distilled,
 		OntologyID:       r.OntologyID,
 		CreatedAt:        r.CreatedAt,

@@ -223,6 +223,23 @@ func (s *Service) AnnouncePubHex() string {
 	return s.signer.PubHex()
 }
 
+// PeerByPub returns the cached verified PeerInfo matching pubHex (case-insensitive), if any.
+func (s *Service) PeerByPub(pubHex string) (PeerInfo, bool) {
+	if s == nil {
+		return PeerInfo{}, false
+	}
+	want := strings.ToLower(strings.TrimSpace(pubHex))
+	if want == "" {
+		return PeerInfo{}, false
+	}
+	for _, p := range s.Peers() {
+		if strings.EqualFold(p.Pub, want) {
+			return p, true
+		}
+	}
+	return PeerInfo{}, false
+}
+
 // Withholdings returns any multi-host directory withholding warnings detected during quorum reads.
 func (s *Service) Withholdings() []WithholdingWarning {
 	s.mu.RLock()

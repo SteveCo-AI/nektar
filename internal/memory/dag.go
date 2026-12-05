@@ -473,8 +473,10 @@ func (w *lineageWalker) walkAncestors(cur LineageNode) {
 		default:
 			continue
 		}
-		verified := gErr == nil &&
-			(e.TargetHDP == "" || strings.EqualFold(e.TargetHDP, target.HDP)) &&
+		if gErr != nil || !w.canRead(target) {
+			continue
+		}
+		verified := (e.TargetHDP == "" || strings.EqualFold(e.TargetHDP, target.HDP)) &&
 			(e.TargetLeaf == "" || strings.EqualFold(e.TargetLeaf, target.Leaf))
 		w.rep.Edges = append(w.rep.Edges, LineageGraphEdge{
 			FromShard:  cur.Shard,
@@ -487,9 +489,6 @@ func (w *lineageWalker) walkAncestors(cur LineageNode) {
 			TargetLeaf: e.TargetLeaf,
 			Verified:   verified,
 		})
-		if gErr != nil || !w.canRead(target) {
-			continue
-		}
 		key := fmt.Sprintf("%s#%d", target.Shard, target.Seq)
 		if w.visitedAnc[key] {
 			continue

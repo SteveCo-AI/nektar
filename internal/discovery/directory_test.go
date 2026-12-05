@@ -17,20 +17,27 @@ import (
 
 func newNodeMem(t *testing.T) *memory.Service {
 	t.Helper()
+	return newSharedNodeMem(t, nil)
+}
+
+func newSharedNodeMem(t *testing.T, shared *chain.SharedMemoryChain) *memory.Service {
+	t.Helper()
 	ctx := context.Background()
 	db, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir()})
+	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir(), SharedMemoryChain: shared})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = port.Close() })
 	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = mem.Close() })
 	return mem
 }
 

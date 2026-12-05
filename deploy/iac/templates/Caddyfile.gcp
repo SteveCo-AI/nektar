@@ -1,0 +1,38 @@
+# GCP Replica (/etc/caddy/Caddyfile) — Single Source of Truth
+#
+# Services managed natively by systemd (zero Docker, zero private keys):
+#   nektar-overlay2.service -> 127.0.0.1:18432 (overlay2.nektar.run, Mainnet BRC-88 GASP replica)
+#   nektar-testnet2.service -> 127.0.0.1:18431 (testnet2.nektar.run, Testnet BRC-88 GASP replica)
+
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+overlay2.nektar.run {
+	import security_headers
+	log {
+		output discard
+	}
+	@admin path /admin/*
+	respond @admin 403
+	reverse_proxy 127.0.0.1:18432 {
+		flush_interval -1
+	}
+}
+
+testnet2.nektar.run {
+	import security_headers
+	log {
+		output discard
+	}
+	@admin path /admin/*
+	respond @admin 403
+	reverse_proxy 127.0.0.1:18431 {
+		flush_interval -1
+	}
+}

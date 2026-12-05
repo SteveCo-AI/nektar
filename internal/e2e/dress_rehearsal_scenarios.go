@@ -98,19 +98,41 @@ func runScenarioS2ColdStartNAT(ctx context.Context, dir string, lr *latencyRecor
 	if err != nil {
 		return 0, "", err
 	}
-	if _, err = seller.port.ImportBEEF(ctx, dripSend.BEEF); err != nil {
+	raw21 := make([]byte, 21)
+	raw21[0] = 0x6f
+	burnAddr := base58Encode25(raw21)
+	if _, gErr := buyer.port.TestChain().Generate(1, burnAddr); gErr != nil {
+		return 0, "", gErr
+	}
+	dripTx := buyer.port.TestChain().Tx(dripSend.TxID)
+	if mp, _, ok := buyer.port.TestChain().Proof(dripSend.TxID); ok && dripTx != nil {
+		dripTx.MerklePath = mp
+	}
+	minedDripBEEF := dripSend.BEEF
+	if dripTx != nil {
+		if ab, aErr := dripTx.AtomicBEEF(false); aErr == nil && len(ab) > 0 {
+			minedDripBEEF = ab
+		}
+	}
+	if _, err = seller.port.ImportBEEF(ctx, minedDripBEEF); err != nil {
 		return 0, "", err
 	}
 	balAfterSponsor := seller.port.BalanceSats()
+	seller.broker.WaitConnected(ctx, 1, 2*time.Second)
+	buyer.broker.WaitConnected(ctx, 1, 2*time.Second)
 
 	sellerTB := server.NewToolbox(seller.mem, seller.eng, seller.broker, seller.disc, nil, "operator")
 	buyerTB := server.NewToolbox(buyer.mem, buyer.eng, buyer.broker, buyer.disc, nil, "operator")
 
 	// NAT Seller publishes WASM Box @ 500 sats & Buyer calls it over zero-URL NAT bbox!
-	if _, err = sellerTB.ExecPublishSkill(ctx, server.PublishSkillToolInput{
-		Name: "cold-nat-box", Version: "1.0.0", Demo: true, PriceSats: 500,
-	}); err != nil {
+	pubEntry, err := sellerTB.ExecPublishSkill(ctx, server.PublishSkillToolInput{
+		Name: "cold-nat-box", Version: "1.0.0", Demo: true, PriceSats: 500, ExecutionMode: sandbox.ExecutionModeHosted,
+	})
+	if err != nil {
 		return 1, "", fmt.Errorf("NAT seller publishBox: %w", err)
+	}
+	if err = seller.broker.PublishBoxAd(ctx, *pubEntry); err != nil {
+		return 1, "", fmt.Errorf("NAT seller PublishBoxAd: %w", err)
 	}
 	callStart := time.Now()
 	callRes, err := buyerTB.ExecCallSkill(ctx, server.CallSkillToolInput{
@@ -335,7 +357,7 @@ func runScenarioS4SwarmAndSplits(ctx context.Context, dir string, swarmWidth int
 			res, cErr := buyerTB.ExecCallSkill(ctx, server.CallSkillToolInput{
 				Box:       "split-box",
 				SellerURL: seller.ts.URL,
-				Input:     fmt.Sprintf(`{"worker":%d}`, idx),
+				Input:     server.FlexJSONInput(fmt.Sprintf(`{"worker":%d}`, idx)),
 				MaxSats:   100,
 			})
 			lr.Record(time.Since(c0))
@@ -408,13 +430,13 @@ func computeMemoryChainFeesAndPostage(p *chain.Port, seenBefore map[string]bool)
 			}
 		}
 		for _, in := range tx.Inputs {
-			if in == nil || in.PreviousTXID == nil {
+			if in == nil || in.SourceTXID == nil {
 				continue
 			}
-			prevID := in.PreviousTXID.String()
-			spent[fmt.Sprintf("%s:%d", prevID, in.PreviousTXOutIndex)] = true
-			if prev := tc.Tx(prevID); prev != nil && int(in.PreviousTXOutIndex) < len(prev.Outputs) && prev.Outputs[in.PreviousTXOutIndex] != nil {
-				inSum += prev.Outputs[in.PreviousTXOutIndex].Satoshis
+			prevID := in.SourceTXID.String()
+			spent[fmt.Sprintf("%s:%d", prevID, in.SourceTxOutIndex)] = true
+			if prev := tc.Tx(prevID); prev != nil && int(in.SourceTxOutIndex) < len(prev.Outputs) && prev.Outputs[in.SourceTxOutIndex] != nil {
+				inSum += prev.Outputs[in.SourceTxOutIndex].Satoshis
 			}
 		}
 		if inSum > outSum {
@@ -450,7 +472,7 @@ func runScenarioS5ProxyAndMCPApps(ctx context.Context, dir string, lr *latencyRe
 	// Seed fragment with adversarial XSS string to test strict HTML/CSP escaping AND grounding!
 	rem, err := node.mem.Remember(ctx, memory.RememberInput{
 		Shard: "sec", Path: "chronicle.md",
-		Text:   "Chronicle activated at height 943816 with <script>alert(1)</script> tag.",
+		Text:   "Chronicle activated at height 943816. Tag <script>alert(1)</script>.",
 		Public: true, AutoAnchor: true,
 	})
 	if err != nil {
@@ -758,7 +780,7 @@ func runCrashAfterBroadcastSimulation(
 	}
 	dealID := "deal-crash-137"
 	chosenJSON, _ := json.Marshal(chosen)
-	_ = b1.db.UpsertDeal(store.DealRecord{
+	_ = b1.db.SaveDeal(store.DealRecord{
 		DealID:             dealID,
 		Role:               "buyer",
 		Status:             "paid_awaiting_reveal",

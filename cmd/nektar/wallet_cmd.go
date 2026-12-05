@@ -38,6 +38,8 @@ func cmdWallet(args []string) error {
 		return walletUTXOs(rest)
 	case "actions":
 		return walletActions(rest)
+	case "ledger":
+		return walletLedger(rest)
 	case "sync":
 		return walletSync(rest)
 	case "fund":
@@ -68,6 +70,7 @@ Subcommands:
   nektar wallet address                                          Show P2PKH funding address, identity pubkey & bitcoin: URI
   nektar wallet utxos [--basket all|default|reserve|fuel]        List wallet UTXOs by basket and maturity
   nektar wallet actions [--limit 20]                             List recent BRC-100 actions and settlement status
+  nektar wallet ledger [--format csv|json] [--since YYYY-MM-DD]  Export accounting/tax CSV or JSON ledger joined with deals & anchors
   nektar wallet sync                                             Sync external deposits, collect proofs, compact BEEFs & clean stale holds
   nektar wallet fund --from-desktop --sats 25000 [--wire-url ..] 1-click BRC-29 funding from local BSV Desktop (127.0.0.1:3321)
   nektar wallet import --beef <hex|@file> | --txid <txid>        Import verified BEEF/AtomicBEEF or mined txid into wallet

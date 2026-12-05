@@ -825,6 +825,7 @@ func (g *SpendGuard) CancelReservation(resID string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if res, ok := g.reservations[resID]; ok {
+		prevReserved := g.reservedToday
 		delete(g.reservations, resID)
 		if g.reservedToday >= res.amount {
 			g.reservedToday -= res.amount
@@ -836,6 +837,9 @@ func (g *SpendGuard) CancelReservation(resID string) {
 			Day:   g.dayKey,
 			ResID: resID,
 		}); err != nil {
+			// Roll back RAM so in-memory reservations never diverge from WAL on disk failure.
+			g.reservations[resID] = res
+			g.reservedToday = prevReserved
 			log.Printf("spendguard: append cancel WAL for %s: %v", resID, err)
 		}
 	}
@@ -846,7 +850,9 @@ func (g *SpendGuard) CancelReservation(resID string) {
 func (g *SpendGuard) CommitReservation(resID, txid string, actualFee, actualSpend uint64) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if res, ok := g.reservations[resID]; ok {
+	res, hadRes := g.reservations[resID]
+	prevReserved := g.reservedToday
+	if hadRes {
 		delete(g.reservations, resID)
 		if g.reservedToday >= res.amount {
 			g.reservedToday -= res.amount
@@ -858,10 +864,25 @@ func (g *SpendGuard) CommitReservation(resID, txid string, actualFee, actualSpen
 	g.rollDayLocked(now)
 	if txid != "" {
 		if _, dup := g.txSpend[txid]; dup {
+			// Persist reservation cancellation so a crash/restart never resurrects resID from WAL.
+			if hadRes {
+				if err := g.appendEntryLocked(spendLogEntry{
+					Op:    "cancel",
+					Day:   g.dayKey,
+					ResID: resID,
+				}); err != nil {
+					g.reservations[resID] = res
+					g.reservedToday = prevReserved
+					return err
+				}
+			}
 			return nil
 		}
 	}
 	totalSpend := max(actualSpend, actualFee)
+	prevSpent := g.spentToday
+	prevLast := g.lastBroadcast
+	prevCount := g.txCount
 	g.spentToday = addSaturatingUint64(g.spentToday, totalSpend)
 	g.lastBroadcast = now
 	g.txCount++
@@ -877,6 +898,16 @@ func (g *SpendGuard) CommitReservation(resID, txid string, actualFee, actualSpen
 		SpendSats: totalSpend,
 		TS:        now.Unix(),
 	}); err != nil {
+		g.spentToday = prevSpent
+		g.lastBroadcast = prevLast
+		g.txCount = prevCount
+		if txid != "" {
+			delete(g.txSpend, txid)
+		}
+		if hadRes {
+			g.reservations[resID] = res
+			g.reservedToday = prevReserved
+		}
 		return err
 	}
 	g.emitAudit(SpendAuditEvent{

@@ -270,43 +270,38 @@ func (a *App) handleHubBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	confirmFlag := ""
-	confirmEnv := ""
 	if net == "main" {
 		confirmFlag = " --confirm I_UNDERSTAND"
-		confirmEnv = " NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND"
 	}
 
 	cliCmd := fmt.Sprintf("nektar hub up --domain %s --network %s%s", domain, net, confirmFlag)
 	nativeCmd := fmt.Sprintf("nektar hub up --native --domain %s --network %s%s", domain, net, confirmFlag)
-	vpsCmd := fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | NEKTAR_NETWORK=%s%s NEKTAR_DOMAIN=%s bash", net, confirmEnv, domain)
 	if mode != "domain" {
 		cliCmd = fmt.Sprintf("nektar hub up --network %s%s", net, confirmFlag)
 		nativeCmd = fmt.Sprintf("nektar hub up --native --network %s%s", net, confirmFlag)
-		vpsCmd = fmt.Sprintf("curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | NEKTAR_NETWORK=%s%s bash", net, confirmEnv)
 	}
 	localCmd := fmt.Sprintf("nektar hub run --network %s", net)
+	iacCmd := "cd deploy/iac/hetzner && tofu init && tofu apply"
 	ciConfirm := ""
 	if net == "main" {
 		ciConfirm = "\n    export NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND"
 	}
 	cloudInit := fmt.Sprintf(`#cloud-config
 package_update: true
-packages: [curl, ca-certificates, openssl]
+packages: [curl, ca-certificates]
 runcmd:
   - |
-    export NEKTAR_HUB_DIR=/opt/nektar-hub
+    curl -fsSL https://nektar.run/install.sh | sh
     export NEKTAR_NETWORK=%s%s
-    export NEKTAR_DOMAIN=%s
-    curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/install.sh | bash
-`, net, ciConfirm, domain)
+    nektar hub up --native --domain %s --network %s%s
+`, net, ciConfirm, domain, net, confirmFlag)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cliCommand":         cliCmd,
-		"nativeCommand":      nativeCmd,
-		"localCommand":       localCmd,
-		"vpsOneLiner":        vpsCmd,
-		"cloudInitYaml":      cloudInit,
-		"coolifyTemplateUrl": "https://raw.githubusercontent.com/kryptokrates/nektar/master/deploy/hub/templates/coolify.compose.yaml",
-		"helmCommand":        "helm install nektar-hub deploy/hub/helm --set network=" + net + " --set publicUrl=https://" + domain,
+		"cliCommand":    cliCmd,
+		"nativeCommand": nativeCmd,
+		"localCommand":  localCmd,
+		"iacCommand":    iacCmd,
+		"iacDocsUrl":    "https://github.com/kryptokrates/nektar/tree/master/deploy/iac",
+		"cloudInitYaml": cloudInit,
 	})
 }
 

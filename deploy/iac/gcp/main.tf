@@ -1,12 +1,13 @@
-# OpenTofu / Terraform IaC — GCP Mainnet Replica Overlay Hub (`overlay2.nektar.run`)
+# OpenTofu / Terraform IaC — GCP Zero-Key Replica Hub (`overlay2.nektar.run` + `testnet2.nektar.run`)
 #
-# Provisions a zero-key, Shielded GCP VM with zero Cloud IAM scopes (`scopes = []` -> zero metadata
-# token blast radius!), detached persistent SSD disk, static external IPv4, and strict VPC firewall.
+# Pure native deployment: static zero-CGO `nektar` binary under hardened systemd + Caddy TLS 1.3.
+# Shielded VM with zero Cloud IAM scopes (`scopes = []`), detached persistent pd-ssd at /var/lib/nektar,
+# zero Docker, zero spending private keys.
 #
 # Usage:
 #   cd deploy/iac/gcp
-#   tofu init && tofu plan -var="project_id=my-gcp-prod" -var="ssh_public_key=$(cat ~/.ssh/id_ed25519.pub)"
-#   tofu apply
+#   tofu init
+#   tofu apply -var="project_id=my-gcp-prod" -var="ssh_public_key=$(cat ~/.ssh/id_ed25519.pub)"
 
 terraform {
   required_version = ">= 1.6.0"
@@ -44,7 +45,13 @@ variable "machine_type" {
 variable "data_disk_gb" {
   type        = number
   default     = 120
-  description = "Detached persistent pd-ssd size in GiB for /var/lib/docker / overlay2-data"
+  description = "Detached persistent pd-ssd size in GiB (/var/lib/nektar)"
+}
+
+variable "nektar_version" {
+  type        = string
+  default     = "latest"
+  description = "GitHub release tag to install on initial bootstrap (e.g. v0.1.5 or latest)"
 }
 
 variable "admin_ssh_cidrs" {
@@ -80,7 +87,7 @@ resource "google_compute_address" "overlay2_ipv4" {
   network_tier = "PREMIUM"
 }
 
-# VPC Firewall: ONLY TCP/UDP 80 & 443 public; :18432 and /admin/* never leave loopback!
+# VPC Firewall: ONLY TCP/UDP 80 & 443 public; :18432/:18431 and /admin/* never leave loopback!
 resource "google_compute_firewall" "overlay2_https" {
   name    = "nektar-overlay2-allow-https"
   network = google_compute_network.overlay_vpc.name
@@ -121,6 +128,58 @@ resource "google_compute_disk" "overlay2_data" {
   }
 }
 
+locals {
+  gcp_services = [
+    {
+      name             = "nektar-overlay2"
+      description      = "Nektar Mainnet Zero-Key Replica Overlay Hub (overlay2.nektar.run)"
+      exec_start       = "/usr/local/bin/nektar hub run -listen 127.0.0.1:18432 -network main -data-dir /var/lib/nektar/overlay2"
+      data_subdir      = "overlay2"
+      env_file         = "/etc/nektar/overlay2.env"
+      require_env_file = true # Fail-closed: starts once operator writes /etc/nektar/overlay2.env (0600) with NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND + OVERLAY_METRICS_TOKEN
+      memory_max       = "2G"
+      env = {
+        NEKTAR_NETWORK                = "main"
+        NEKTAR_OVERLAY_ORIGIN         = "https://overlay2.nektar.run"
+        OVERLAY_GASP_PEERS            = "https://overlay.nektar.run"
+        OVERLAY_GASP_INTERVAL_SECONDS = "30"
+        NEKTAR_HUB_TRANSPORT          = "unicast"
+        NEKTAR_HUB_ROLE               = "spine"
+        NEKTAR_HEADERS_SOURCE         = "woc:main,arcade:https://arcade-v2-us-1.bsvblockchain.tech,arcade:https://arcade-eu-1.bsvblockchain.tech"
+        NEKTAR_SETTLE_SPEC            = "broadcaster:main"
+        NEKTAR_DENY_FILE              = "/var/lib/nektar/overlay2/denylist.json"
+        NEKTAR_TAKEDOWN_POLICY_URL    = "https://nektar.run/legal/takedown"
+        NEKTAR_ABUSE_CONTACT          = "abuse@nektar.run"
+        OVERLAY_SUBMIT_RPS            = "10"
+        OVERLAY_SUBMIT_BURST          = "30"
+        OVERLAY_LOOKUP_RPS            = "40"
+        OVERLAY_LOOKUP_BURST          = "80"
+        GOMEMLIMIT                    = "1600MiB"
+      }
+    },
+    {
+      name             = "nektar-testnet2"
+      description      = "Nektar Testnet Zero-Key Replica Overlay Hub (testnet2.nektar.run)"
+      exec_start       = "/usr/local/bin/nektar hub run -listen 127.0.0.1:18431 -network test -data-dir /var/lib/nektar/testnet2"
+      data_subdir      = "testnet2"
+      env_file         = "/etc/nektar/testnet2.env"
+      require_env_file = false
+      memory_max       = "1G"
+      env = {
+        NEKTAR_NETWORK                = "testnet"
+        NEKTAR_OVERLAY_ORIGIN         = "https://testnet2.nektar.run"
+        OVERLAY_GASP_PEERS            = "https://testnet.nektar.run"
+        OVERLAY_GASP_INTERVAL_SECONDS = "30"
+        NEKTAR_HUB_TRANSPORT          = "unicast"
+        NEKTAR_HUB_ROLE               = "spine"
+        NEKTAR_DENY_FILE              = "/var/lib/nektar/testnet2/denylist.json"
+        NEKTAR_FAUCET_DAILY_CAP       = "50000"
+        GOMEMLIMIT                    = "800MiB"
+      }
+    },
+  ]
+}
+
 resource "google_compute_instance" "overlay2" {
   name                      = "nektar-overlay2-gcp-1"
   machine_type              = var.machine_type
@@ -139,7 +198,7 @@ resource "google_compute_instance" "overlay2" {
 
   attached_disk {
     source      = google_compute_disk.overlay2_data.id
-    device_name = "overlay2-data"
+    device_name = "nektar-data"
     mode        = "READ_WRITE"
   }
 
@@ -151,7 +210,7 @@ resource "google_compute_instance" "overlay2" {
     }
   }
 
-  # Zero GCP IAM scopes: even a hypothetical container escape finds ZERO cloud credentials on 169.254.169.254!
+  # Zero GCP IAM scopes: zero cloud credentials reachable from 169.254.169.254!
   service_account {
     scopes = []
   }
@@ -163,15 +222,20 @@ resource "google_compute_instance" "overlay2" {
   }
 
   metadata = {
-    enable-oslogin          = "FALSE"
-    block-project-ssh-keys  = "TRUE"
-    serial-port-enable      = "FALSE"
-    ssh-keys                = "${var.ssh_user}:${var.ssh_public_key}"
-    user-data               = file("${path.module}/../cloud-init.overlay.yaml")
+    enable-oslogin         = "FALSE"
+    block-project-ssh-keys = "TRUE"
+    serial-port-enable     = "FALSE"
+    ssh-keys               = "${var.ssh_user}:${var.ssh_public_key}"
+    user-data = templatefile("${path.module}/../templates/cloud-init.yaml.tftpl", {
+      nektar_version = var.nektar_version
+      data_device    = "/dev/disk/by-id/google-nektar-data"
+      caddyfile_b64  = filebase64("${path.module}/../templates/Caddyfile.gcp")
+      services       = local.gcp_services
+    })
   }
 }
 
 output "overlay2_ipv4" {
   value       = google_compute_address.overlay2_ipv4.address
-  description = "Point A record for overlay2.nektar.run here"
+  description = "Point A records for overlay2.nektar.run and testnet2.nektar.run here"
 }

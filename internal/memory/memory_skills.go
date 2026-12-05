@@ -330,6 +330,7 @@ func (b *memorySkillBridge) RememberText(ctx context.Context, principal policy.P
 		Shard:     shard,
 		Text:      text,
 		Source:    "wasm-skill",
+		Tainted:   true, // Prevent Tier-1 WASM skills from laundering untrusted text into untainted/L0-proxy memory.
 		Principal: &p,
 	})
 	if err != nil {

@@ -149,6 +149,12 @@ func (s *Service) MergeBranchWithOptions(ctx context.Context, in MergeBranchInpu
 	parents = append(parents, memrepo.ParentRef{CommitHash: srcCommit.CommitHash, AnchorTxID: srcCommit.AnchorTxID})
 
 	existingByPath, existingByContent := s.collectStoredTreeMeta(trees, dstTreeHash, srcCommit.TreeHash)
+	srcTainted := strings.HasPrefix(srcName, "fork/")
+	if !srcTainted && srcCommit.Seq > 0 {
+		if sf, sErr := s.db.GetFragment(in.Repo, srcCommit.Seq); sErr == nil && sf.Tainted {
+			srcTainted = true
+		}
+	}
 	commit, err := s.commitFileSnapshotWithOpts(ctx, commitSnapshotReq{
 		repo:      in.Repo,
 		branch:    dstName,
@@ -164,6 +170,7 @@ func (s *Service) MergeBranchWithOptions(ctx context.Context, in MergeBranchInpu
 			CallerHoldsLock:   true,
 			ExpectedHead:      dstHash,
 			HasExpectedHead:   true,
+			ForceTainted:      srcTainted,
 		},
 	})
 	release()

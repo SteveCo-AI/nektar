@@ -154,6 +154,15 @@ func (a *App) handleWalletSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	toAddr, toID := resolveSendTarget(in.To, in.ToAddress, in.ToIdentityKey)
+	if toID == "" && strings.Contains(toAddr, "@") && a.disc != nil {
+		peer, rErr := a.disc.ResolveAgentCtx(r.Context(), toAddr)
+		if rErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "resolve handle " + toAddr + ": " + rErr.Error()})
+			return
+		}
+		toID = peer.Pub
+		toAddr = ""
+	}
 	res, err := a.mem.Chain().Send(r.Context(), nwallet.SendArgs{
 		ToAddress:     toAddr,
 		ToIdentityKey: toID,

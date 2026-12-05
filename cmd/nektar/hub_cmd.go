@@ -71,6 +71,10 @@ func cmdHub(args []string) error {
 			return cmdHubLifecycle(args[0], args[1:])
 		case "run":
 			return cmdHubRun(args[1:])
+		default:
+			if !strings.HasPrefix(args[0], "-") {
+				return fmt.Errorf("unknown hub subcommand %q (expected up|list|join|leave|status|logs|down|run; run `nektar hub --help`)", args[0])
+			}
 		}
 	}
 	return cmdHubRun(args)
@@ -397,6 +401,7 @@ func cmdHubRun(args []string) error {
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
+		node.CloseSSE()
 		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutCtx)

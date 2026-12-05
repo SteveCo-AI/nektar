@@ -418,6 +418,10 @@ func (b *Broker) ensureFragmentProofBundle(
 	pb, vr, pErr := b.mem.Prove(ctx, matched.Shard, best.Seq)
 	if b.mem.Chain().Network() != "memory" {
 		allowZeroConfQuote := b.canQuoteZeroConf(matched.PriceSats, pb, vr, pErr)
+		allowZeroSatColdStart := b.canQuoteZeroSatColdStart(matched.PriceSats, best)
+		if allowZeroSatColdStart && (pErr != nil || pb == nil || !vr.OK) {
+			return nil, true
+		}
 		if pErr != nil || pb == nil || (!vr.Settled && !allowZeroConfQuote) || (!vr.OK && !allowZeroConfQuote) {
 			var reason, detail string
 			if vr != nil {
@@ -428,6 +432,20 @@ func (b *Broker) ensureFragmentProofBundle(
 		}
 	}
 	return pb, true
+}
+
+// canQuoteZeroSatColdStart allows a brand-new 0-sat Seller to quote an unanchored local Git-committed
+// fragment for micro-deals <= ZeroConfMax so Deal #1 earns the seller's very first sats and auto-anchors
+// the shard immediately on settlement.
+func (b *Broker) canQuoteZeroSatColdStart(priceSats uint64, best *memory.RecalledFragment) bool {
+	if best == nil || best.AnchorTxID != "" || b.mem == nil || b.mem.Chain() == nil || b.engine == nil || b.engine.Policy() == nil {
+		return false
+	}
+	if b.mem.Chain().BalanceSats() >= 250 {
+		return false
+	}
+	zcMax, _, _ := b.engine.Policy().ZeroConfLimits()
+	return zcMax > 0 && priceSats > 0 && priceSats <= zcMax
 }
 
 func (b *Broker) canQuoteZeroConf(priceSats uint64, pb *contracts.ProofBundle, vr *contracts.VerifyResult, pErr error) bool {

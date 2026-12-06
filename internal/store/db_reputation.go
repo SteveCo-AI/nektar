@@ -47,34 +47,27 @@ func (d *DB) BumpTrustEpoch() {
 
 // GetCachedTrust looks up an instance-scoped cached trust evaluation valid for the current TrustEpoch.
 func (d *DB) GetCachedTrust(key string, nowUnixMilli int64) (any, bool) {
-	if d == nil {
+	if d == nil || d.trustCache == nil {
 		return nil, false
 	}
 	ep := d.trustEpoch.Load()
-	d.trustMu.RLock()
-	item, ok := d.trustCache[key]
-	d.trustMu.RUnlock()
+	item, ok := d.trustCache.Get(key)
 	if !ok || item.epoch != ep || nowUnixMilli >= item.expiresAt {
 		return nil, false
 	}
 	return item.val, true
 }
 
-// SetCachedTrust stores an instance-scoped cached trust evaluation bounded to 64 entries per DB instance.
+// SetCachedTrust stores an instance-scoped cached trust evaluation bounded to 64 LRU entries per DB instance.
 func (d *DB) SetCachedTrust(key string, val any, epoch uint64, expiresAtUnixMilli int64) {
-	if d == nil {
+	if d == nil || d.trustCache == nil {
 		return
 	}
-	d.trustMu.Lock()
-	defer d.trustMu.Unlock()
-	if d.trustCache == nil || len(d.trustCache) > 64 {
-		d.trustCache = make(map[string]cachedTrustItem, 32)
-	}
-	d.trustCache[key] = cachedTrustItem{
+	d.trustCache.Add(key, cachedTrustItem{
 		val:       val,
 		epoch:     epoch,
 		expiresAt: expiresAtUnixMilli,
-	}
+	})
 }
 
 // NormalizeRepSubjectRole maps attestation roles or role labels onto strict ('seller' | 'buyer') buckets.

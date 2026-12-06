@@ -253,15 +253,18 @@ var receiptRe = regexp.MustCompile(`nektarr1\.[a-zA-Z0-9_-]{20,}`)
 //   - `nektar hook prefetch`: reads user prompt from stdin, recalls matching fragments
 //   - `nektar hook verify-receipt [--codex]`: extracts any nektarr1.* token and blocks once on invalid/red receipts
 func cmdHook(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: nektar hook [session-start | prefetch | verify-receipt | outcome]")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Println("usage: nektar dock hook [session-start | prefetch | verify-receipt | outcome]")
+		return nil
 	}
 	sub := args[0]
-	fs := flag.NewFlagSet("hook", flag.ExitOnError)
+	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	codexMode := fs.Bool("codex", false, "Codex CLI notify hook formatting")
 	verbose := fs.Bool("verbose", false, "Log hook diagnostics to stderr")
-	_ = fs.Parse(args[1:])
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
 
 	switch sub {
 	case "session-start":

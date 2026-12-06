@@ -286,7 +286,7 @@ func cmdAnchor(args []string) error {
 }
 
 func cmdVerify(args []string) error {
-	fs := flag.NewFlagSet("verify", flag.ExitOnError)
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	token := fs.String("token", "", "Receipt token (nektarr1...., nektarx1...., nektardr2...., or nektarrep2....)")
 	bundlePath := fs.String("bundle", "", "Verify a standalone offline §16 AuditBundle JSON file (zero SQLite required)")
 	exportBundle := fs.String("export-bundle", "", "Export a self-contained §16 AuditBundle JSON file for -token")

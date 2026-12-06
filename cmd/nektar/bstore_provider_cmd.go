@@ -12,6 +12,10 @@ import (
 )
 
 func cmdBstoreProvider(args []string) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		fmt.Println("usage: nektar hub bstore-provider <init -data <DIR> | run -config <provider.json>>")
+		return nil
+	}
 	sub := ""
 	var subArgs []string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -24,9 +28,11 @@ func cmdBstoreProvider(args []string) error {
 
 	switch sub {
 	case "init":
-		fs := flag.NewFlagSet("bstore-provider init", flag.ExitOnError)
+		fs := flag.NewFlagSet("bstore-provider init", flag.ContinueOnError)
 		dataDir := fs.String("data", "", "Provider data directory")
-		_ = fs.Parse(subArgs)
+		if err := fs.Parse(subArgs); err != nil {
+			return err
+		}
 		if strings.TrimSpace(*dataDir) == "" {
 			return errors.New("usage: nektar bstore-provider init -data <DIR>")
 		}

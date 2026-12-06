@@ -41,78 +41,56 @@ func syncBuildVersion() {
 	Version = buildinfo.CleanVersion()
 }
 
-var cliCommands = map[string]func([]string) error{
-	"init":             cmdInit,
-	"up":               cmdUp,
-	"start":            cmdUp,
-	"stop":             cmdStop,
-	"switch-network":   cmdSwitchNetwork,
-	"serve":            cmdServe,
-	"mcp":              cmdMCP,
-	"hub":              cmdHub,
-	"bstore-provider":  cmdBstoreProvider,
-	"payee":            cmdPayee,
-	"moderate":         cmdModerate,
-	"memories":         cmdMemories,
-	"ls":               cmdMemories,
-	"switch":           cmdSwitch,
-	"commit":           cmdCommit,
-	"remember":         cmdRemember,
-	"log":              cmdLog,
-	"show":             cmdShow,
-	"diff":             cmdDiff,
-	"blame":            cmdBlame,
-	"tree":             cmdTree,
-	"rm":               cmdRm,
-	"forget":           cmdForget,
-	"branch":           cmdBranch,
-	"merge":            cmdMerge,
-	"tag":              cmdTag,
-	"revert":           cmdRevert,
-	"cherry-pick":      cmdCherryPick,
-	"bisect":           cmdBisect,
-	"checkout":         cmdCheckout,
-	"export":           cmdExport,
-	"publish":          cmdPublish,
-	"bweb":             cmdBweb,
-	"ingest":           cmdIngest,
-	"watch":            cmdWatch,
-	"unwatch":          cmdUnwatch,
-	"box":              cmdSkill,
-	"skill":            cmdSkill, // legacy alias for box
-	"ontology":         cmdOntology,
-	"embed":            cmdEmbed,
-	"recall":           cmdRecall,
-	"anchor":           cmdAnchor,
-	"verify":           cmdVerify,
-	"status":           cmdStatus,
-	"doctor":           cmdDoctor,
-	"peers":            cmdPeers,
-	"handle":           cmdHandle,
-	"domain-docs":      cmdDomainDocs,
-	"buy":              cmdBuy,
-	"import":           cmdImport,
-	"want":             cmdWant,
-	"standing":         cmdStanding,
-	"pipeline":         cmdPipeline,
-	"sell":             cmdSell,
-	"ticker":           cmdTicker,
-	"distill":          cmdDistill,
-	"policy":           cmdPolicy,
-	"wallet":           cmdWallet,
-	"vault":            cmdVault,
-	"bond":             cmdBond,
-	"dock":             cmdDock,
-	"hook":             cmdHook,
-	"open":             cmdOpen,
-	"backup":           cmdBackup,
-	"service":          cmdService,
-	"zk":               cmdZK,
-	"check-mainnet":    cmdCheckMainnet,
-	"canary":           cmdCanary,
-	"seed":             cmdSeed,
-	"version":          cmdVersion,
-	"upgrade":          cmdUpgrade,
+// canonicalCLICommands defines the exact 13 MECE top-level commands shown in `nektar --help`.
+var canonicalCLICommands = map[string]func([]string) error{
+	"up":     cmdUp,
+	"down":   cmdStop,
+	"status": cmdStatus,
+	"doctor": cmdDoctor,
+	"mem":    cmdMem,
+	"market": cmdMarket,
+	"box":    cmdSkill,
+	"hub":    cmdHub,
+	"verify": cmdVerify,
+	"wallet": cmdWallet,
+	"handle": cmdHandle,
+	"dock":   cmdDock,
+	"ops":    cmdOps,
+}
+
+type legacyAlias struct {
+	fn          func([]string) error
+	replacement string
+	silent      bool // true for protocol/runtime entrypoints (stdio MCP, IDE hooks, OS service runner, detached serve)
+}
+
+// legacyCLIAliases preserves high-muscle-memory commands and machine-invoked entrypoints
+// (e.g. IDE stdio `nektar mcp`, Claude/Cursor `nektar hook ...`, OS `nektar service run`) without cluttering `nektar --help`.
+var legacyCLIAliases = map[string]legacyAlias{
+	"mcp":            {fn: cmdMCP, replacement: "nektar dock mcp", silent: true},
+	"hook":           {fn: cmdHook, replacement: "nektar dock hook", silent: true},
+	"serve":          {fn: cmdServe, replacement: "nektar up --foreground", silent: true},
+	"service":        {fn: cmdService, replacement: "nektar ops service", silent: true},
+	"version":        {fn: cmdVersion, replacement: "nektar ops version", silent: true},
+	"init":           {fn: cmdInit, replacement: "nektar up --offline"},
+	"stop":           {fn: cmdStop, replacement: "nektar down"},
+	"open":           {fn: cmdOpen, replacement: "nektar up --open"},
+	"recall":         {fn: cmdRecall, replacement: "nektar mem recall"},
+	"buy":            {fn: cmdBuy, replacement: "nektar market buy"},
+	"sell":           {fn: cmdSell, replacement: "nektar market sell"},
+	"switch-network": {fn: cmdSwitchNetwork, replacement: "nektar wallet network"},
+	"peers":          {fn: cmdPeers, replacement: "nektar hub list"},
+	"check-mainnet":  {fn: cmdCheckMainnet, replacement: "nektar doctor --mainnet"},
+}
+
+func resolveCLICommand(name string) (func([]string) error, *legacyAlias, bool) {
+	if fn, ok := canonicalCLICommands[name]; ok {
+		return fn, nil, true
+	}
+	if al, ok := legacyCLIAliases[name]; ok {
+		return al.fn, &al, true
+	}
+	return nil, nil, false
 }
 
 func main() {
@@ -126,25 +104,33 @@ func main() {
 	args := os.Args[2:]
 	if cmd == "-h" || cmd == "--help" || cmd == "help" {
 		if len(args) > 0 {
-			if subFn, subOK := cliCommands[args[0]]; subOK {
-				_ = subFn([]string{"--help"})
+			if subFn, _, subOK := resolveCLICommand(args[0]); subOK {
+				helpArgs := append([]string(nil), args[1:]...)
+				helpArgs = append(helpArgs, "--help")
+				if err := subFn(helpArgs); err != nil && !errors.Is(err, flag.ErrHelp) {
+					fmt.Fprintf(os.Stderr, "nektar %s: %v\n", args[0], err)
+					os.Exit(1)
+				}
 				os.Exit(0)
 			}
 		}
 		printUsage()
 		os.Exit(0)
 	}
-	if cmd == "version" || cmd == "-v" || cmd == "--version" {
+	if cmd == "-v" || cmd == "--version" {
 		if err := cmdVersion(args); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
 		return
 	}
-	fn, ok := cliCommands[cmd]
+	fn, alias, ok := resolveCLICommand(cmd)
 	if !ok {
 		printUsage()
 		os.Exit(2)
+	}
+	if alias != nil && !alias.silent && isInteractiveTerminal() {
+		fmt.Fprintf(os.Stderr, "note: `nektar %s` moved to `%s` (alias kept for compatibility)\n", cmd, alias.replacement)
 	}
 	if err := fn(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -158,73 +144,28 @@ func main() {
 func printUsage() {
 	fmt.Println(`nektar v0.1 — Versioned Memories, tradable Capsules, pay-per-call WASM Boxes & verifiable Receipts
 
-Get Started (< 3 seconds, zero Docker, Dual-Port Mainnet :18420 / Testnet :18430):
-  nektar init           Instant offline workspace + wallet + policy + AI dock + local nektarr1.* receipt check
-  nektar up             Start background daemon + auto-dock Claude/Codex/Hermes/OpenClaw/Cursor + live receipt check
-                        Mainnet 1-liner:     nektar up --mainnet --confirm I_UNDERSTAND  (isolated ~/.nektar/main :18420)
-                        BSV Desktop custody: nektar up --wallet client  (zero spending keys in Nektar)
-  nektar switch-network Toggle active BSV network profile (main :18420 <-> test :18430) across CLI, MCP & reboots
-  nektar stop           Gracefully stop the background Nektar daemon
-  nektar serve          Run foreground daemon + Dashboard + MCP + L0 Proxy + Market (main :18420 | testnet :18430)
-  nektar open           Open the Nektar Dashboard in your browser
-  nektar dock           Auto-detect & dock AI apps (Claude, Cursor, Codex, VS Code, Hermes, OpenClaw…)
-  nektar wallet         Manage wallet (status | address [--qr] | sync | fund | send | sweep | fuel)
+Usage: nektar <command> [subcommand] [flags]
 
-Memories & Capsules (Git-style versioned knowledge; defaults to active HEAD Memory):
-  nektar memories       List all Memories with branches, commit counts, and BSV anchor/<N> tags (alias: ls)
-  nektar switch         Switch active HEAD Memory/branch (` + "`nektar switch ops [working/s1] [-c]`" + `)
-  nektar commit         Commit a text fact or file to a Memory (-m, -text, -file, -path, -branch, -anchor)
-  nektar log            Show signed commit history & BSV anchors ([memory] [-branch B] [-n 25])
-  nektar show           Show commit metadata, BSV anchor note, and unified diff ([memory] [ref])
-  nektar diff           Show unified diff between refs/anchors (` + "`nektar diff anchor/0..HEAD`" + `)
-  nektar blame          Line-by-line blame with AuthorPub, ModelID, and BSV anchor/<N> ([memory] <path>)
-  nektar tree           List encrypted/public entries in a Memory tree ([memory] [-at ref])
-  nektar branch         List or create Memory branches ([memory] [new-branch] [-from ref])
-  nektar merge          3-way merge preserving encrypted blobs & lineage ([memory] <src-branch>)
-  nektar tag            List or create signed immutable checkpoint tags ([memory] [tag] [-at ref])
-  nektar revert         Append a non-destructive inverse commit ([memory] <ref>)
-  nektar cherry-pick    Apply a commit across Memory branches via 3-way merge ([memory] <ref>)
-  nektar bisect         O(log N) bisect to pinpoint when a claim entered history (-query "...")
-  nektar rm             Non-destructively remove a path from HEAD tree ([memory] <path>)
-  nektar forget         Crypto-shred a fragment's historical keys + write tombstone ([memory] <seq>)
-  nektar checkout       Materialize a Memory as a standard .git workspace on disk ([memory] [-dir ./out])
-  nektar anchor         Anchor unanchored commits onto BSV (auto-tags anchor/<N>)
-  nektar export         Export a self-verifying .nkt Capsule ([memory] [-since anchor/0] [-out f.nkt])
-  nektar import         Verify and 3-way merge a .nkt Capsule (<path-or-url.nkt> [-memory name])
-  nektar verify         Verify a Memory Receipt (nektarr1.*), Box Receipt (nektarx1.*), .nkt Capsule, or Memory chain
+Lifecycle & Diagnostics:
+  up          Start Nektar daemon & auto-dock AI apps (--mainnet --confirm I_UNDERSTAND | --wallet client | --offline | --foreground | --open)
+  down        Stop running Nektar daemon (--uninstall-service)
+  status      Show live node identity, network, wallet balance, Memories & SpendGuard
+  doctor      Run health & pre-flight checks (--mainnet | --hub | --strict)
 
-Recall, Capsules & Pay-Per-Call WASM Boxes:
-  nektar recall         Recall authorized, decrypted facts (-memory, -at anchor/0, -query, -spv)
-  nektar embed          Configure multilingual neural semantic embeddings (status | setup | set | reindex | test)
-  nektar ingest         Ingest a folder, vault, file, or https:// URL (--dry-run, -memory, --sell, -export)
-  nektar watch          Index & watch a local codebase into a private code-* Memory for AST drift
-  nektar ontology       Manage domain ontologies & knowledge-graph extraction
-  nektar buy            Buy a verified .nkt Capsule from active Hubs (auto-posts bounty if none exists)
-  nektar sell           Publish & sell a scrubbed .nkt Capsule (-memory, -text, -file, -price, -export)
-  nektar want           Low-level market buy query (-domains, -question, -max, -zk, -zk-onchain)
-  nektar standing       Manage policy-driven autonomous Standing Orders (create | list | steer | pause | resume | cancel)
-  nektar pipeline       Run composable Memory -> WASM Box -> composite nektarr1.* Receipt pipelines (` + "`nektar pipeline run`" + `)
-  nektar box            Publish, inspect & call pay-per-call WebAssembly Boxes (publish | call | pack | list | run)
-  nektar ticker         Show standardized NMU-1 price ticker (sats/triple by ontology and grade)
-  nektar payee          Manage paywall payee keys & batch-settle payments.jsonl
-  nektar zk             Pure-Go gnark BN254 ZK tools (status | init | prove | verify | export-vk | ceremony)
+Knowledge, Market & Execution:
+  mem         Memories, Git-style VCS, recall, ingest, code-watch, embeddings & ontology (` + "`nektar mem --help`" + `)
+  market      Capsule market: search | buy | sell | standing | ticker | policy (` + "`nektar market --help`" + `)
+  box         Pay-per-call WASM Boxes & pipelines: list | publish | call | run | pack | pipeline (` + "`nektar box --help`" + `)
+  verify      Verify a Memory Receipt (nektarr1.*), Box Receipt (nektarx1.*), .nkt Capsule, or chain
 
-Hubs & Node Operations:
-  nektar hub            Connect to or deploy a Nektar Hub (list | join | leave | up | status | logs | down | template | run)
-  nektar peers          Alias for discovering peers, handles, and Hubs (` + "`nektar hub list`" + `)
-  nektar publish        Publish a Memory tree or directory onto a verifiable bweb site
-  nektar bweb           Manage bweb site hosting races & verification (terms | advertise | race | check | advertised)
-  nektar domain-docs    Print custom-domain DNS + handle resolver setup instructions
-  nektar policy         Manage operator spending policies (approve --preset buyer|seller|both | list | revoke)
-  nektar mcp            Stdio MCP bridge (auto-connects & auto-starts shared daemon for active network)
-  nektar hook           Native Claude Code / Cursor / Codex hooks (session-start | prefetch | verify-receipt | outcome)
-  nektar doctor         Run full node health diagnosis (wallet, workflows, Hubs, peers & next steps)
-  nektar check-mainnet  Verify Mainnet confirmation, dual-witness PoW headers, broadcaster & SpendGuard
-  nektar status         Print node identity, wallet balance, Memories, policy hash & SpendGuard state
-  nektar vault / bond   Manage on-chain agent vault & checkpoint bond covenants
-  nektar backup         Encrypted WAL-safe backups (create | now | verify | restore | status)
-  nektar service        Cross-platform OS daemon supervision (install | start | stop | restart | status | uninstall)
-  nektar version        Print build version`)
+Network, Identity & Integrations:
+  hub         Discovery Hubs & infra: list | join | leave | up | down | status | logs | run | canary | moderate | bstore-provider | payee
+  wallet      BRC-100 wallet, network switch & covenants: status | address | sync | fund | send | sweep | network | vault | bond
+  handle      Human identity (<name>@nektar.run): claim | show | resolve | rotate | retire | kill | domain-docs
+  dock        Auto-wire AI apps (Claude, Cursor, Codex, VS Code, Hermes…) + hook | mcp
+  ops         Hosting & maintenance: bweb | backup | service | zk | seed | version | upgrade
+
+Run 'nektar <command> --help' for subcommands and options.`)
 }
 
 func envOr(key, fallback string) string {

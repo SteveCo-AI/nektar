@@ -830,8 +830,9 @@ func splitCSV(raw string) []string {
 }
 
 func cmdPolicy(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: nektar policy [approve --preset buyer|seller|both | list | revoke <policyId>]")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Println("usage: nektar market policy [approve --preset buyer|seller|both | list | revoke <policyId>]")
+		return nil
 	}
 	sub := args[0]
 	rest := args[1:]

@@ -19,8 +19,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/lightwebinc/bweb/challenge"
 	"github.com/lightwebinc/bweb/siterec"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
@@ -281,21 +283,6 @@ const (
 	bwebCheckResolvers       = 8
 )
 
-type bwebCachedVerdict struct {
-	srv bwebCheckVerdict
-	at  time.Time
-}
-
-type bwebCheckFlight struct {
-	done chan struct{}
-	srv  bwebCheckVerdict
-}
-
-type bwebCachedResolution struct {
-	ips []net.IP
-	at  time.Time
-}
-
 type bwebLoopbackChecker struct {
 	cacheTTL  time.Duration
 	samples   int
@@ -303,10 +290,9 @@ type bwebLoopbackChecker struct {
 	private   []*net.IPNet
 	slots     chan struct{}
 
-	mu       sync.Mutex
-	cache    map[string]bwebCachedVerdict
-	flights  map[string]*bwebCheckFlight
-	resolved map[string]bwebCachedResolution
+	cache    *expirable.LRU[string, bwebCheckVerdict]
+	flights  singleflight.Group
+	resolved *expirable.LRU[string, []net.IP]
 }
 
 func (a *App) getBwebChecker() *bwebLoopbackChecker {
@@ -342,9 +328,8 @@ func (a *App) getBwebChecker() *bwebLoopbackChecker {
 		firstByte: 2 * time.Second,
 		private:   privNets,
 		slots:     make(chan struct{}, bwebCheckMaxChecks),
-		cache:     make(map[string]bwebCachedVerdict),
-		flights:   make(map[string]*bwebCheckFlight),
-		resolved:  make(map[string]bwebCachedResolution),
+		cache:     expirable.NewLRU[string, bwebCheckVerdict](1024, nil, ttl),
+		resolved:  expirable.NewLRU[string, []net.IP](1024, nil, ttl),
 	}
 	return a.bwebChecker
 }
@@ -372,41 +357,29 @@ func pinnedBwebChallengeClient(hostPort string) *http.Client {
 }
 
 func (c *bwebLoopbackChecker) judge(ctx context.Context, deadline time.Time, fresh bool, key string, srv bwebCheckVerdict, do func(context.Context) bwebCheckVerdict) bwebCheckVerdict {
-	now := time.Now()
-	c.mu.Lock()
-	if v, ok := c.cache[key]; ok && !fresh && now.Sub(v.at) < c.cacheTTL {
-		c.mu.Unlock()
-		return v.srv
-	}
-	f := c.flights[key]
-	if f == nil || fresh {
-		f = &bwebCheckFlight{done: make(chan struct{})}
-		c.flights[key] = f
-		c.mu.Unlock()
-		go func() {
-			d := time.Now().Add(bwebCheckEntryWithin)
-			if deadline.Before(d) {
-				d = deadline
-			}
-			fctx, cancel := context.WithDeadline(context.Background(), d)
-			f.srv = do(fctx)
-			cancel()
-			c.mu.Lock()
-			if c.flights[key] == f {
-				delete(c.flights, key)
-			}
-			if !f.srv.Unjudged {
-				c.cache[key] = bwebCachedVerdict{srv: f.srv, at: time.Now()}
-			}
-			c.mu.Unlock()
-			close(f.done)
-		}()
+	if !fresh {
+		if v, ok := c.cache.Get(key); ok {
+			return v
+		}
 	} else {
-		c.mu.Unlock()
+		c.flights.Forget(key)
 	}
+	ch := c.flights.DoChan(key, func() (any, error) {
+		d := time.Now().Add(bwebCheckEntryWithin)
+		if deadline.Before(d) {
+			d = deadline
+		}
+		fctx, cancel := context.WithDeadline(context.Background(), d)
+		out := do(fctx)
+		cancel()
+		if !out.Unjudged {
+			c.cache.Add(key, out)
+		}
+		return out, nil
+	})
 	select {
-	case <-f.done:
-		return f.srv
+	case res := <-ch:
+		return res.Val.(bwebCheckVerdict)
 	case <-ctx.Done():
 		return bwebCheckVerdict{
 			Address:  srv.Address,
@@ -474,11 +447,10 @@ func (c *bwebLoopbackChecker) runChallenge(ctx context.Context, ref challenge.Re
 }
 
 func (c *bwebLoopbackChecker) resolveHost(ctx context.Context, fresh bool, host string) []net.IP {
-	c.mu.Lock()
-	r, ok := c.resolved[host]
-	c.mu.Unlock()
-	if ok && !fresh && time.Since(r.at) < c.cacheTTL {
-		return r.ips
+	if !fresh {
+		if ips, ok := c.resolved.Get(host); ok {
+			return ips
+		}
 	}
 	rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -501,9 +473,7 @@ func (c *bwebLoopbackChecker) resolveHost(ctx context.Context, fresh bool, host 
 	sort.Slice(ips, func(i, j int) bool {
 		return string(ips[i].To16()) < string(ips[j].To16())
 	})
-	c.mu.Lock()
-	c.resolved[host] = bwebCachedResolution{ips: ips, at: time.Now()}
-	c.mu.Unlock()
+	c.resolved.Add(host, ips)
 	return ips
 }
 

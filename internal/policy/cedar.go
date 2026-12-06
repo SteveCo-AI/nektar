@@ -12,6 +12,7 @@ import (
 
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	cedar "github.com/cedar-policy/cedar-go"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/lightwebinc/bcommon/authz"
 
 	"github.com/kryptokrates/nektar/internal/core"
@@ -19,29 +20,17 @@ import (
 
 const maxCachedPolicySets = 64
 
-var (
-	policyCacheMu sync.RWMutex
-	policyCache   = make(map[string]*cedar.PolicySet, 8)
-)
+var policyCache, _ = lru.New[string, *cedar.PolicySet](maxCachedPolicySets)
 
 func parsePolicySetCached(policyText string) (*cedar.PolicySet, error) {
-	policyCacheMu.RLock()
-	if ps, ok := policyCache[policyText]; ok {
-		policyCacheMu.RUnlock()
+	if ps, ok := policyCache.Get(policyText); ok {
 		return ps, nil
 	}
-	policyCacheMu.RUnlock()
-
 	ps, err := cedar.NewPolicySetFromBytes("policy.cedar", []byte(policyText))
 	if err != nil {
 		return nil, fmt.Errorf("policy: parse cedar: %w", err)
 	}
-	policyCacheMu.Lock()
-	if len(policyCache) >= maxCachedPolicySets {
-		policyCache = make(map[string]*cedar.PolicySet, 8)
-	}
-	policyCache[policyText] = ps
-	policyCacheMu.Unlock()
+	policyCache.Add(policyText, ps)
 	return ps, nil
 }
 

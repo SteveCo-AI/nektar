@@ -4,8 +4,9 @@ import (
 	"context"
 	"sort"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/hashicorp/golang-lru/v2/expirable"
 )
 
 // ClusterPrefix marks canonical semantic topic cluster tags carried inside existing
@@ -61,17 +62,7 @@ type TopicClusterResult struct {
 	Related    []RelatedTopic    `json:"related,omitempty"`
 }
 
-type topicCacheEntry struct {
-	res       TopicClusterResult
-	expiresAt time.Time
-}
-
-var (
-	topicCacheMu  sync.Mutex
-	topicCache    = make(map[string]topicCacheEntry)
-	topicCacheTTL = 10 * time.Minute
-	topicCacheCap = 1024
-)
+var topicCache = expirable.NewLRU[string, TopicClusterResult](1024, nil, 10*time.Minute)
 
 // ClassifyTopic maps a free-form topic (e.g. "calisthenics" or "sports-nutrition") to
 // soft multi-cluster memberships using Jev when available and falling back deterministically offline.
@@ -124,13 +115,9 @@ func ClassifyTopicWithPeers(ctx context.Context, matcher Matcher, topic, hint st
 	}
 	cacheKey := cacheMode + "|" + norm + "|" + hintKey + "|" + strings.Join(cleanPeers, ",")
 
-	now := time.Now()
-	topicCacheMu.Lock()
-	if ent, ok := topicCache[cacheKey]; ok && now.Before(ent.expiresAt) {
-		topicCacheMu.Unlock()
-		return ent.res
+	if res, ok := topicCache.Get(cacheKey); ok {
+		return res
 	}
-	topicCacheMu.Unlock()
 
 	var members []TopicMembership
 	source := "deterministic"
@@ -165,7 +152,7 @@ func ClassifyTopicWithPeers(ctx context.Context, matcher Matcher, topic, hint st
 		Related:    related,
 	}
 
-	putTopicCache(cacheKey, res, now)
+	topicCache.Add(cacheKey, res)
 	return res
 }
 
@@ -187,22 +174,6 @@ func resolveRelatedPeerTopics(ctx context.Context, in peerCorrelationInput) []Re
 		}
 	}
 	return deterministicCorrelatePeerTopics(in.topic, in.members, in.cleanPeers)
-}
-
-func putTopicCache(cacheKey string, res TopicClusterResult, now time.Time) {
-	topicCacheMu.Lock()
-	defer topicCacheMu.Unlock()
-	if len(topicCache) >= topicCacheCap {
-		for k, v := range topicCache {
-			if now.After(v.expiresAt) || len(topicCache) >= topicCacheCap {
-				delete(topicCache, k)
-				if len(topicCache) < topicCacheCap/2 {
-					break
-				}
-			}
-		}
-	}
-	topicCache[cacheKey] = topicCacheEntry{res: res, expiresAt: now.Add(topicCacheTTL)}
 }
 
 func normalizePeerTopicList(exclude string, peerTopics []string) []string {

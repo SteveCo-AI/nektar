@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	_ "modernc.org/sqlite"
 
 	"github.com/kryptokrates/nektar/internal/core"
@@ -119,8 +120,7 @@ type DB struct {
 	path        string
 	policyEpoch atomic.Uint64
 	trustEpoch  atomic.Uint64
-	trustMu     sync.RWMutex
-	trustCache  map[string]cachedTrustItem
+	trustCache  *lru.Cache[string, cachedTrustItem]
 	closed      atomic.Bool
 }
 
@@ -184,7 +184,8 @@ func Open(path string) (*DB, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	_, _ = db.ExecContext(context.Background(), `PRAGMA busy_timeout = 5000`)
-	d := &DB{sql: db, path: path}
+	tc, _ := lru.New[string, cachedTrustItem](64)
+	d := &DB{sql: db, path: path, trustCache: tc}
 	if err := d.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err

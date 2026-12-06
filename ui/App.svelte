@@ -6,18 +6,17 @@
     DrawerTarget,
     FeedFragment,
     MarketTapeEvent,
+    MemoryDrawerTab,
     NavTab,
     PeerInfo,
     PulseSignal,
     Receipt,
-    RoleMode,
     State
   } from './lib/types'
-  import { fmtSats } from './lib/format'
-  import { operatorFetch, registerOperatorPrompter } from './lib/api'
+  import { fmtSats, prettyMemoryName } from './lib/format'
+  import { operatorFetch, registerOperatorPrompter, switchNetworkProfile } from './lib/api'
   import './lib/appTheme.css'
   import {
-    approveStarterPolicyAction,
     buildAppCommands,
     createAppEventSource,
     decideApprovalAction,
@@ -25,12 +24,10 @@
   } from './lib/appActions'
   import AuthGate from './components/AuthGate.svelte'
   import Sidebar from './components/Sidebar.svelte'
-  import OverviewView from './components/OverviewView.svelte'
   import MemoriesView from './components/MemoriesView.svelte'
   import DockView from './components/DockView.svelte'
   import MarketView from './components/MarketView.svelte'
   import WalletView from './components/WalletView.svelte'
-  import CommandsView from './components/CommandsView.svelte'
   import SettingsView from './components/SettingsView.svelte'
   import AppOverlays from './components/AppOverlays.svelte'
 
@@ -38,28 +35,29 @@
   let dockedApps = $state<DockClient[]>([])
   let needsAuth = $state(false)
   let live = $state(false)
-  let tab = $state<NavTab>('overview')
-  let roleMode = $state<RoleMode>('operator')
-  let settingsSub = $state<'system' | 'telemetry' | 'hubs'>('system')
+  let tab = $state<NavTab>('memories')
+  let settingsSub = $state<'general' | 'embeddings' | 'hubs'>('general')
   let marketModeReq = $state<{ mode: 'buy' | 'sell' | 'box'; domain?: string; sats?: number; seq: number } | null>(null)
   let marketModeSeq = 0
+  let walletSheetReq = $state<{ sheet: 'receive'; seq: number } | null>(null)
+  let walletSheetSeq = 0
   let hashVerifyToken = $state<string>('')
   let drawer = $state<DrawerTarget>(null)
+  let drawerHistory = $state<DrawerTarget[]>([])
   let paletteOpen = $state(false)
   let incomingCapsule = $state<File | null>(null)
   let incomingFiles = $state<File[]>([])
   let dragDepth = $state(0)
-  let openRepoRequest = $state<{
-    repo: string
-    path?: string
-    tab?: 'files' | 'history' | 'anchors' | 'receipts'
-    seq: number
-  } | null>(null)
-  let openRepoSeq = 0
   let memoriesTabRequest = $state<{ listTab: 'memories' | 'receipts'; seq: number } | null>(null)
   let memoriesTabSeq = 0
   let toast = $state<{ msg: string; isErr: boolean } | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | null = null
+
+  // Mobile network switchboard popover state
+  let mobSwitchOpen = $state(false)
+  let mobConfirmMain = $state(false)
+  let mobSwitchBusy = $state(false)
+  let mobSwitchMsg = $state('')
 
   let pulse = $state<PulseSignal | null>(null)
   let pulseSeq = 0
@@ -100,21 +98,39 @@
     })
   }
 
-  function setRoleMode(next: RoleMode) {
-    roleMode = next
-    try {
-      localStorage.setItem('nektar-role-mode', next)
-    } catch {}
-    if (next === 'ai' && (tab === 'market' || tab === 'wallet' || tab === 'system')) {
-      tab = 'overview'
-    }
+  function selectTab(next: NavTab) {
+    tab = next
+    mobSwitchOpen = false
   }
 
-  function selectTab(next: NavTab) {
-    if ((next === 'market' || next === 'wallet' || next === 'system') && roleMode === 'ai') {
-      setRoleMode('operator')
+  function navigateDrawer(next: DrawerTarget, pushHistory = false) {
+    if (!next) {
+      drawer = null
+      drawerHistory = []
+      return
     }
-    tab = next
+    if (pushHistory && drawer) {
+      drawerHistory = [...drawerHistory, drawer]
+    } else if (!pushHistory) {
+      drawerHistory = []
+    }
+    drawer = next
+  }
+
+  function backDrawer() {
+    if (drawerHistory.length === 0) return
+    const prev = drawerHistory[drawerHistory.length - 1]
+    drawerHistory = drawerHistory.slice(0, -1)
+    drawer = prev
+  }
+
+  function labelForTarget(t: DrawerTarget): string {
+    if (!t) return ''
+    if (t.kind === 'repo') return prettyMemoryName(t.repo)
+    if (t.kind === 'receipt') return 'Receipt'
+    if (t.kind === 'memory') return prettyMemoryName(t.item.shard)
+    if (t.kind === 'deal') return 'Deal'
+    return t.item.handle || 'Peer'
   }
 
   async function loadDock() {
@@ -154,25 +170,29 @@
   const actionDeps = { showToast, askConfirm, load }
 
   function focusMarket(mode: 'buy' | 'sell' | 'box', domain?: string, sats?: number) {
+    drawer = null
+    drawerHistory = []
     selectTab('market')
     marketModeSeq += 1
     marketModeReq = { mode, domain, sats, seq: marketModeSeq }
   }
 
-  function openMemoryRepo(
-    repoName: string,
-    path?: string,
-    drawerTab?: 'files' | 'history' | 'anchors' | 'receipts'
-  ) {
+  function openWalletReceive() {
     drawer = null
-    tab = 'memories'
-    openRepoSeq += 1
-    openRepoRequest = { repo: repoName, path, tab: drawerTab, seq: openRepoSeq }
+    drawerHistory = []
+    selectTab('wallet')
+    walletSheetSeq += 1
+    walletSheetReq = { sheet: 'receive', seq: walletSheetSeq }
+  }
+
+  function openMemoryRepo(repoName: string, path?: string, drawerTab?: MemoryDrawerTab) {
+    navigateDrawer({ kind: 'repo', repo: repoName, path, tab: drawerTab }, Boolean(drawer))
   }
 
   function openMemoriesTab(listTab: 'memories' | 'receipts') {
     drawer = null
-    tab = 'memories'
+    drawerHistory = []
+    selectTab('memories')
     memoriesTabSeq += 1
     memoriesTabRequest = { listTab, seq: memoriesTabSeq }
   }
@@ -201,6 +221,26 @@
         await load()
       }
     }
+  }
+
+  async function doMobSwitchNetwork(target: 'main' | 'test') {
+    if (target === 'main' && !mobConfirmMain) {
+      mobSwitchMsg = 'Check I_UNDERSTAND first'
+      return
+    }
+    mobSwitchBusy = true
+    mobSwitchMsg = ''
+    const res = await switchNetworkProfile(target, target === 'main' ? 'I_UNDERSTAND' : undefined)
+    mobSwitchBusy = false
+    if (!res || !res.ok) {
+      mobSwitchMsg = res?.data?.error ?? 'Switch cancelled'
+      return
+    }
+    if (res.data.daemonLive && res.data.url) {
+      window.location.href = res.data.url
+      return
+    }
+    mobSwitchMsg = `Switched profile to ${res.data.network.toUpperCase()} (:${res.data.port}).`
   }
 
   function handleDragEnter(e: DragEvent) {
@@ -232,20 +272,15 @@
   const commands = $derived(
     buildAppCommands({
       s,
-      roleMode,
-      setRoleMode,
       focusMarket: (m) => focusMarket(m),
       setTab: selectTab,
-      openHubs: () => {
-        settingsSub = 'hubs'
-        selectTab('system')
+      openMemoriesTab,
+      openWalletReceive,
+      openSettingsSection: (sub) => {
+        settingsSub = sub
+        selectTab('settings')
       },
-      openSystem: () => {
-        settingsSub = 'system'
-        selectTab('system')
-      },
-      openMemoryRepo,
-      approveStarterPolicy: () => void approveStarterPolicyAction(s?.network, actionDeps)
+      openMemoryRepo: (repo) => openMemoryRepo(repo, undefined, 'files')
     })
   )
 
@@ -289,6 +324,9 @@
   const watchdogPaused = $derived(Boolean(s?.autonomy?.watchdog?.spendPaused))
   const memoryCount = $derived(Math.max(s?.repos?.length ?? 0, s?.memory?.shards ?? 0))
   const isDesktopCustody = $derived((s?.treasury?.walletMode ?? 'embedded') === 'client')
+  const isMain = $derived(s?.network === 'main' || s?.network === 'mainnet')
+  const mobNetLabel = $derived(isMain ? 'MAIN' : s?.network === 'testnet' ? 'TEST' : (s?.network ?? 'NET').toUpperCase())
+  const backLabel = $derived(drawerHistory.length > 0 ? labelForTarget(drawerHistory[drawerHistory.length - 1]) : '')
 
   function onGlobalKey(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -298,10 +336,6 @@
   }
 
   onMount(() => {
-    try {
-      const saved = localStorage.getItem('nektar-role-mode')
-      if (saved === 'ai' || saved === 'operator') roleMode = saved
-    } catch {}
     registerOperatorPrompter(promptOperator)
     readHashToken()
     window.addEventListener('hashchange', readHashToken)
@@ -351,7 +385,6 @@
   <div class="shell">
     <Sidebar
       {tab}
-      {roleMode}
       {live}
       network={s.network}
       sats={s.treasury.sats}
@@ -362,14 +395,13 @@
       pendingApprovals={pendingApprovals.length}
       connectedHubs={s.net.hosts?.length ?? 0}
       onSelect={selectTab}
-      onRoleModeChange={setRoleMode}
       onOpenPalette={() => (paletteOpen = true)}
     />
 
     <main class="center">
-      <!-- Compact Mobile Top Header (exposes Role Focus Switch + Jump on <= 720px) -->
+      <!-- Compact Mobile Top Header -->
       <header class="mob-bar" aria-label="Mobile navigation header">
-        <button type="button" class="mob-brand" onclick={() => selectTab('overview')}>
+        <button type="button" class="mob-brand" onclick={() => selectTab('memories')}>
           <svg viewBox="0 0 400 400" width="22" height="22" aria-hidden="true">
             <rect width="400" height="400" fill="#221e1d" rx="88" />
             <path fill="#f7991b" d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z" />
@@ -381,13 +413,52 @@
           <span>nektar</span>
         </button>
         <div class="mob-right">
-          <div class="mob-seg" role="tablist" aria-label="Workspace focus">
-            <button type="button" class:on={roleMode === 'ai'} onclick={() => setRoleMode('ai')}>AI</button>
-            <button type="button" class:on={roleMode === 'operator'} onclick={() => setRoleMode('operator')}>Operator</button>
-          </div>
+          <button
+            type="button"
+            class="mob-net"
+            class:emerald={isMain}
+            class:amber={!isMain}
+            onclick={() => (mobSwitchOpen = !mobSwitchOpen)}
+            aria-label="Switch network"
+          >
+            <span class="dot" class:off={!live}></span>
+            <span>{mobNetLabel}</span>
+          </button>
+          <button
+            type="button"
+            class="mob-ico"
+            class:on={tab === 'settings'}
+            onclick={() => selectTab('settings')}
+            aria-label="Settings"
+          >
+            ⚙
+          </button>
           <button type="button" class="mob-jump" onclick={() => (paletteOpen = true)} aria-label="Quick jump">⌘K</button>
         </div>
       </header>
+
+      {#if mobSwitchOpen}
+        <div class="mob-net-drawer">
+          <div class="mnd-head">
+            <strong>Network Switchboard</strong>
+            <button type="button" class="mnd-x" onclick={() => (mobSwitchOpen = false)}>✕</button>
+          </div>
+          {#if isMain}
+            <button type="button" class="mnd-btn amber" disabled={mobSwitchBusy} onclick={() => doMobSwitchNetwork('test')}>
+              Switch to Testnet (:18430)
+            </button>
+          {:else}
+            <label class="mnd-chk">
+              <input type="checkbox" bind:checked={mobConfirmMain} />
+              <span>I_UNDERSTAND (real BSV)</span>
+            </label>
+            <button type="button" class="mnd-btn emerald" disabled={mobSwitchBusy} onclick={() => doMobSwitchNetwork('main')}>
+              Switch to Mainnet (:18420)
+            </button>
+          {/if}
+          {#if mobSwitchMsg}<div class="mnd-msg">{mobSwitchMsg}</div>{/if}
+        </div>
+      {/if}
 
       {#if killSwitchOn || watchdogPaused}
         <div class="global-alert bad" role="alert">
@@ -420,29 +491,13 @@
         </div>
       {/if}
 
-      {#if tab === 'overview'}
-        <OverviewView
+      {#if tab === 'memories'}
+        <MemoriesView
           {s}
-          {roleMode}
           {live}
           {pulse}
           {dockedApps}
-          onNavigate={selectTab}
-          onOpenMemoriesTab={openMemoriesTab}
-          onRoleModeChange={setRoleMode}
-          onOpenRepo={openMemoryRepo}
-          onInspectMemory={(m: FeedFragment) => (drawer = { kind: 'memory', item: m })}
-          onInspectReceipt={(r: Receipt) => (drawer = { kind: 'receipt', item: r })}
-          onInspectDeal={(d: DealFeedEntry) => (drawer = { kind: 'deal', item: d })}
-          onRefresh={load}
-          onToast={showToast}
-        />
-      {:else if tab === 'memories'}
-        <MemoriesView
-          {s}
-          {pulse}
           initialVerifyToken={hashVerifyToken}
-          {openRepoRequest}
           {memoriesTabRequest}
           {incomingFiles}
           {incomingCapsule}
@@ -451,10 +506,11 @@
             incomingFiles = []
             incomingCapsule = null
           }}
+          onNavigate={selectTab}
+          onOpenRepo={openMemoryRepo}
           onSellMemory={(repo) => focusMarket('sell', repo)}
-          onInspectMemory={(m: FeedFragment) => (drawer = { kind: 'memory', item: m })}
-          onInspectReceipt={(r: Receipt) => (drawer = { kind: 'receipt', item: r })}
-          onForgetMemory={(sh, seq) => void forgetMemoryAction(sh, seq, actionDeps)}
+          onInspectMemory={(m: FeedFragment) => navigateDrawer({ kind: 'memory', item: m })}
+          onInspectReceipt={(r: Receipt) => navigateDrawer({ kind: 'receipt', item: r })}
           onRefresh={load}
           onToast={showToast}
         />
@@ -465,16 +521,21 @@
           {s}
           {pulse}
           modeRequest={marketModeReq}
-          onInspectDeal={(d: DealFeedEntry) => (drawer = { kind: 'deal', item: d })}
-          onInspectPeer={(p: PeerInfo) => (drawer = { kind: 'peer', item: p })}
-          onInspectReceipt={(r: Receipt) => (drawer = { kind: 'receipt', item: r })}
+          onInspectDeal={(d: DealFeedEntry) => navigateDrawer({ kind: 'deal', item: d })}
+          onInspectPeer={(p: PeerInfo) => navigateDrawer({ kind: 'peer', item: p })}
+          onOpenRepo={(repo, path) => openMemoryRepo(repo, path, 'files')}
           onRefresh={load}
           onToast={showToast}
         />
       {:else if tab === 'wallet'}
-        <WalletView {s} {pulse} onRefresh={load} onToast={showToast} onConfirm={askConfirm} />
-      {:else if tab === 'commands'}
-        <CommandsView {s} {roleMode} onToast={showToast} />
+        <WalletView
+          {s}
+          {pulse}
+          openSheetRequest={walletSheetReq}
+          onRefresh={load}
+          onToast={showToast}
+          onConfirm={askConfirm}
+        />
       {:else}
         <SettingsView
           {s}
@@ -491,15 +552,25 @@
   <AppOverlays
     {dragDepth}
     drawer={liveDrawer}
+    fallbackReceipts={s.receipts?.list ?? []}
     {pulse}
+    canBack={drawerHistory.length > 0}
+    {backLabel}
     {paletteOpen}
     {commands}
     {modalMode}
     {modalTitle}
     {modalDetail}
     {toast}
-    onCloseDrawer={() => (drawer = null)}
-    onOpenRepo={(repoName, path) => openMemoryRepo(repoName, path, 'files')}
+    onNavigateDrawer={navigateDrawer}
+    onBackDrawer={backDrawer}
+    onCloseDrawer={() => {
+      drawer = null
+      drawerHistory = []
+    }}
+    onSellRepo={(repo) => focusMarket('sell', repo)}
+    onForgetMemory={(sh, seq) => void forgetMemoryAction(sh, seq, actionDeps)}
+    onRefresh={load}
     onClosePalette={() => (paletteOpen = false)}
     onResolveToken={(v) => {
       modalMode = 'none'
@@ -584,7 +655,8 @@
   }
   .mut { color: var(--mut); }
 
-  .mob-bar {
+  .mob-bar,
+  .mob-net-drawer {
     display: none;
   }
 
@@ -619,26 +691,53 @@
       cursor: pointer;
     }
     .mob-brand svg { border-radius: 6px; border: 1px solid var(--line); }
-    .mob-right { display: flex; align-items: center; gap: 0.5rem; }
-    .mob-seg {
+    .mob-right { display: flex; align-items: center; gap: 0.4rem; }
+    .mob-net {
       display: inline-flex;
-      background: var(--bg);
+      align-items: center;
+      gap: 0.3rem;
+      font-size: 11px;
+      font-weight: 700;
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      padding: 0.22rem 0.5rem;
+      border-radius: 999px;
       border: 1px solid var(--line);
-      border-radius: 7px;
-      padding: 2px;
-      gap: 2px;
-    }
-    .mob-seg button {
-      background: transparent;
-      border: 0;
+      background: var(--surf);
       color: var(--mut);
-      font-size: 12px;
-      font-weight: 500;
-      padding: 0.24rem 0.55rem;
-      border-radius: 5px;
       cursor: pointer;
     }
-    .mob-seg button.on { background: var(--surf); color: var(--ink); font-weight: 600; }
+    .mob-net.amber {
+      border-color: #f7991b;
+      background: rgba(247, 153, 27, 0.14);
+      color: #f7991b;
+    }
+    .mob-net.emerald {
+      border-color: #10b981;
+      background: rgba(16, 185, 129, 0.14);
+      color: #10b981;
+    }
+    .mob-net .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .mob-net .dot.off {
+      background: var(--bad);
+    }
+    .mob-ico {
+      background: var(--surf);
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      color: var(--mut);
+      font-size: 13px;
+      padding: 0.24rem 0.48rem;
+      cursor: pointer;
+    }
+    .mob-ico.on {
+      border-color: var(--amber-line);
+      color: var(--amber);
+    }
     .mob-jump {
       background: var(--surf);
       border: 1px solid var(--line2);
@@ -649,5 +748,43 @@
       padding: 0.28rem 0.5rem;
       cursor: pointer;
     }
+    .mob-net-drawer {
+      display: flex;
+      flex-direction: column;
+      gap: 0.45rem;
+      padding: 0.75rem 1rem;
+      background: var(--surf);
+      border-bottom: 1px solid var(--line);
+    }
+    .mnd-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+    }
+    .mnd-x {
+      background: none;
+      border: 0;
+      color: var(--mut);
+      cursor: pointer;
+    }
+    .mnd-chk {
+      display: flex;
+      align-items: center;
+      gap: 0.35rem;
+      font-size: 11.5px;
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+    }
+    .mnd-btn {
+      border: 0;
+      border-radius: 7px;
+      padding: 0.45rem 0.7rem;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .mnd-btn.amber { background: #f7991b; color: #120e0c; }
+    .mnd-btn.emerald { background: #10b981; color: #052218; }
+    .mnd-msg { font-size: 11.5px; color: var(--amber); }
   }
 </style>

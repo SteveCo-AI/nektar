@@ -1,22 +1,29 @@
 <script lang="ts">
-  import type { DrawerTarget, PulseSignal } from '../lib/types'
+  import type { DrawerTarget, PulseSignal, Receipt } from '../lib/types'
   import type { AppCommandItem } from '../lib/appActions'
-  import DetailDrawer from './DetailDrawer.svelte'
+  import InspectorDrawer from './InspectorDrawer.svelte'
   import CommandPalette from './CommandPalette.svelte'
   import OperatorModal from './OperatorModal.svelte'
 
   interface Props {
     dragDepth: number
     drawer: DrawerTarget
+    fallbackReceipts?: Receipt[]
     pulse?: PulseSignal | null
+    canBack: boolean
+    backLabel: string
     paletteOpen: boolean
     commands: AppCommandItem[]
     modalMode: 'none' | 'token' | 'confirm'
     modalTitle: string
     modalDetail: string
     toast: { msg: string; isErr: boolean } | null
+    onNavigateDrawer: (next: DrawerTarget, pushHistory?: boolean) => void
+    onBackDrawer: () => void
     onCloseDrawer: () => void
-    onOpenRepo: (repo: string, path?: string) => void
+    onSellRepo: (repo: string) => void
+    onForgetMemory: (shard: string, seq: number) => void
+    onRefresh: () => Promise<void>
     onClosePalette: () => void
     onResolveToken: (v: string | null) => void
     onResolveConfirm: (ok: boolean) => void
@@ -26,15 +33,22 @@
   let {
     dragDepth,
     drawer,
+    fallbackReceipts = [],
     pulse = null,
+    canBack,
+    backLabel,
     paletteOpen,
     commands,
     modalMode,
     modalTitle,
     modalDetail,
     toast,
+    onNavigateDrawer,
+    onBackDrawer,
     onCloseDrawer,
-    onOpenRepo,
+    onSellRepo,
+    onForgetMemory,
+    onRefresh,
     onClosePalette,
     onResolveToken,
     onResolveConfirm,
@@ -50,7 +64,20 @@
   </div>
 {/if}
 
-<DetailDrawer target={drawer} {pulse} {onOpenRepo} {onToast} onClose={onCloseDrawer} />
+<InspectorDrawer
+  target={drawer}
+  {fallbackReceipts}
+  {pulse}
+  {canBack}
+  {backLabel}
+  onNavigateTarget={onNavigateDrawer}
+  onBack={onBackDrawer}
+  onSell={onSellRepo}
+  onForget={onForgetMemory}
+  {onRefresh}
+  {onToast}
+  onClose={onCloseDrawer}
+/>
 <CommandPalette open={paletteOpen} {commands} onClose={onClosePalette} />
 <OperatorModal
   mode={modalMode}

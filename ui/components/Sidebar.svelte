@@ -1,11 +1,10 @@
 <script lang="ts">
-  import type { NavTab, RoleMode } from '../lib/types'
+  import type { NavTab } from '../lib/types'
   import { fmtCompactSats } from '../lib/format'
   import { switchNetworkProfile } from '../lib/api'
 
   interface Props {
     tab: NavTab
-    roleMode: RoleMode
     live: boolean
     network: string
     sats: number
@@ -16,13 +15,11 @@
     pendingApprovals: number
     connectedHubs: number
     onSelect: (t: NavTab) => void
-    onRoleModeChange: (m: RoleMode) => void
     onOpenPalette: () => void
   }
 
   let {
     tab,
-    roleMode,
     live,
     network,
     sats,
@@ -33,17 +30,21 @@
     pendingApprovals,
     connectedHubs,
     onSelect,
-    onRoleModeChange,
     onOpenPalette
   }: Props = $props()
 
   const isMain = $derived(network === 'main' || network === 'mainnet')
   const netPort = $derived(isMain ? 18420 : network === 'testnet' ? 18430 : 18440)
   const netLabel = $derived(isMain ? 'MAINNET' : network === 'testnet' ? 'TESTNET' : network.toUpperCase())
+  const netShort = $derived(isMain ? 'M' : network === 'testnet' ? 'T' : 'R')
   let switchOpen = $state(false)
   let confirmMain = $state(false)
   let switchBusy = $state(false)
   let switchMsg = $state('')
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Escape' && switchOpen) switchOpen = false
+  }
 
   async function doSwitchNetwork(target: 'main' | 'test') {
     if (target === 'main' && !confirmMain) {
@@ -69,10 +70,12 @@
   }
 </script>
 
+<svelte:window onkeydown={onKey} />
+
 <aside class="rail">
   <div class="top">
     <div class="brand-wrap">
-      <button type="button" class="brand" onclick={() => onSelect('overview')} aria-label="Nektar overview">
+      <button type="button" class="brand" onclick={() => onSelect('memories')} aria-label="Nektar memories">
         <svg viewBox="0 0 400 400" width="26" height="26" class="logo" aria-hidden="true">
           <rect width="400" height="400" fill="#221e1d" rx="88" />
           <path
@@ -97,12 +100,16 @@
       >
         <span class="dot"></span>
         <span class="net-txt">{netLabel} :{netPort}</span>
+        <span class="net-short" aria-hidden="true">{netShort}</span>
       </button>
     </div>
 
     {#if switchOpen}
       <div class="net-popover">
-        <div class="np-title">Hermetic Profile Switchboard</div>
+        <div class="np-head">
+          <div class="np-title">Network Switchboard</div>
+          <button type="button" class="np-close" onclick={() => (switchOpen = false)} aria-label="Close network switchboard">✕</button>
+        </div>
         <div class="np-sub">Isolated DB, keys, TOFU pins &amp; dual-ports (:18420 / :18430)</div>
         {#if isMain}
           <button type="button" class="np-btn amber" disabled={switchBusy} onclick={() => doSwitchNetwork('test')}>
@@ -121,29 +128,6 @@
       </div>
     {/if}
 
-    <!-- Role Focus Switch (First-Principles: AI User vs Operator) -->
-    <div class="role-seg" role="tablist" aria-label="Workspace focus">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={roleMode === 'ai'}
-        class:on={roleMode === 'ai'}
-        onclick={() => onRoleModeChange('ai')}
-      >
-        AI user
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={roleMode === 'operator'}
-        class:on={roleMode === 'operator'}
-        onclick={() => onRoleModeChange('operator')}
-      >
-        Operator
-      </button>
-    </div>
-
-    <!-- Search / Jump (yours-wallet style) -->
     <button type="button" class="search-btn" onclick={onOpenPalette}>
       <svg viewBox="0 0 24 24" class="ico-sm" aria-hidden="true">
         <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
@@ -154,17 +138,7 @@
     </button>
 
     <nav class="nav" aria-label="Primary">
-      <div class="group-lbl">Workspace</div>
-
-      <button type="button" class="ni" class:active={tab === 'overview'} onclick={() => onSelect('overview')}>
-        <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
-          <circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.8" />
-          <circle cx="12" cy="12" r="2.5" fill="currentColor" />
-        </svg>
-        <span class="lbl">Overview</span>
-      </button>
-
-      <button type="button" class="ni" class:active={tab === 'memories'} onclick={() => onSelect('memories')}>
+      <button type="button" class="ni" class:active={tab === 'memories'} onclick={() => onSelect('memories')} title="Memories">
         <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
           <path d="M4 6.5A2.5 2.5 0 0 1 6.5 4H20v15H6.5A2.5 2.5 0 0 0 4 21.5V6.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
           <path d="M8 9h8M8 13h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
@@ -173,7 +147,7 @@
         {#if memoryCount > 0}<span class="cnt num">{memoryCount}</span>{/if}
       </button>
 
-      <button type="button" class="ni" class:active={tab === 'apps'} onclick={() => onSelect('apps')}>
+      <button type="button" class="ni" class:active={tab === 'apps'} onclick={() => onSelect('apps')} title="AI apps">
         <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
           <path d="M12 3v4M12 17v4M4.93 6.93l2.83 2.83M16.24 14.24l2.83 2.83M3 12h4M17 12h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
           <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8" />
@@ -186,64 +160,41 @@
         {/if}
       </button>
 
-      {#if roleMode === 'operator'}
-        <div class="group-lbl">Economy</div>
-
-        <button type="button" class="ni" class:active={tab === 'market'} onclick={() => onSelect('market')}>
-          <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
-            <path d="M13 3L4 14h7l-1 7 9-11h-7l1-7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
-          </svg>
-          <span class="lbl">Market</span>
-          {#if pendingApprovals > 0}<span class="badge num">{pendingApprovals}</span>{/if}
-        </button>
-
-        <button type="button" class="ni" class:active={tab === 'wallet'} onclick={() => onSelect('wallet')}>
-          <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
-            <rect x="3" y="6" width="18" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8" />
-            <path d="M15.5 12.5h5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-            <circle cx="16" cy="12.5" r="1" fill="currentColor" />
-          </svg>
-          <span class="lbl">Wallet</span>
-          {#if !isDesktopCustody && sats > 0}<span class="cnt num">{fmtCompactSats(sats)}</span>{/if}
-        </button>
-      {/if}
-
-      <div class="group-lbl">Tools</div>
-
-      <button type="button" class="ni" class:active={tab === 'commands'} onclick={() => onSelect('commands')}>
+      <button type="button" class="ni" class:active={tab === 'market'} onclick={() => onSelect('market')} title="Market">
         <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
-          <rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8" />
-          <path d="M7 10l3 2.5L7 15M12 15h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M13 3L4 14h7l-1 7 9-11h-7l1-7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
         </svg>
-        <span class="lbl lbl-desk">Commands</span>
-        <span class="lbl lbl-mob">CLI</span>
+        <span class="lbl">Market</span>
+        {#if pendingApprovals > 0}<span class="badge num">{pendingApprovals}</span>{/if}
       </button>
 
-      {#if roleMode === 'operator'}
-        <button type="button" class="ni" class:active={tab === 'system'} onclick={() => onSelect('system')}>
-          <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
-            <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8" />
-            <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-          </svg>
-          <span class="lbl">System</span>
-          {#if connectedHubs > 0}<span class="cnt num">{connectedHubs}</span>{/if}
-        </button>
-      {/if}
+      <button type="button" class="ni" class:active={tab === 'wallet'} onclick={() => onSelect('wallet')} title="Wallet">
+        <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
+          <rect x="3" y="6" width="18" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8" />
+          <path d="M15.5 12.5h5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          <circle cx="16" cy="12.5" r="1" fill="currentColor" />
+        </svg>
+        <span class="lbl">Wallet</span>
+        {#if !isDesktopCustody && sats > 0}<span class="cnt num">{fmtCompactSats(sats)}</span>{/if}
+      </button>
     </nav>
   </div>
 
   <div class="foot">
-    {#if roleMode === 'ai'}
-      <button type="button" class="mode-hint" onclick={() => onRoleModeChange('operator')}>
-        <span>Need Market, Wallet, or Hubs?</span>
-        <strong>Switch to Operator →</strong>
-      </button>
-    {:else}
-      <div class="foot-status">
-        <span class="dot" class:off={!live}></span>
-        <span>{live ? 'SSE stream active' : 'Reconnecting…'}</span>
-      </div>
-    {/if}
+    <button type="button" class="ni foot-btn" class:active={tab === 'settings'} onclick={() => onSelect('settings')} title="Settings">
+      <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
+        <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8" />
+        <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+      </svg>
+      <span class="lbl">Settings</span>
+      {#if connectedHubs > 0}
+        <span class="cnt num" title="{connectedHubs} hubs connected">{connectedHubs}</span>
+      {/if}
+    </button>
+    <div class="foot-status">
+      <span class="dot" class:off={!live}></span>
+      <span class="lbl">{live ? 'Live stream active' : 'Reconnecting…'}</span>
+    </div>
   </div>
 </aside>
 
@@ -312,6 +263,9 @@
     background: var(--surf);
     color: var(--mut);
   }
+  .net-short {
+    display: none;
+  }
   .live-chip.amber {
     border-color: #f7991b;
     background: rgba(247, 153, 27, 0.14);
@@ -330,17 +284,32 @@
   }
   .net-popover {
     background: var(--bg);
-    border: 1px solid var(--line);
+    border: 1px solid var(--line2);
     border-radius: 9px;
     padding: 0.6rem 0.65rem;
     display: flex;
     flex-direction: column;
+    gap: 0.4rem;
+    z-index: 50;
+  }
+  .np-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     gap: 0.4rem;
   }
   .np-title {
     font-size: 12px;
     font-weight: 700;
     color: var(--ink);
+  }
+  .np-close {
+    background: transparent;
+    border: 0;
+    color: var(--mut);
+    font-size: 12px;
+    cursor: pointer;
+    padding: 0 0.2rem;
   }
   .np-sub {
     font-size: 11px;
@@ -385,31 +354,6 @@
   .dot.off {
     background: var(--bad);
   }
-  .role-seg {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 2px;
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 2px;
-  }
-  .role-seg button {
-    background: transparent;
-    border: 0;
-    color: var(--mut);
-    font-size: 12.5px;
-    font-weight: 500;
-    padding: 0.34rem 0.4rem;
-    border-radius: 6px;
-    cursor: pointer;
-    transition: background-color 140ms var(--ease), color 140ms var(--ease);
-  }
-  .role-seg button.on {
-    background: var(--surf);
-    color: var(--ink);
-    font-weight: 600;
-  }
   .search-btn {
     display: flex;
     align-items: center;
@@ -444,23 +388,13 @@
   .nav {
     display: flex;
     flex-direction: column;
-    gap: 0.15rem;
-  }
-  .group-lbl {
-    margin: 0.7rem 0 0.25rem;
-    padding: 0 0.65rem;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--mut2);
-  }
-  .group-lbl:first-child {
-    margin-top: 0.15rem;
+    gap: 0.22rem;
   }
   .ni {
     display: flex;
     align-items: center;
     gap: 0.65rem;
-    padding: 0.5rem 0.65rem;
+    padding: 0.54rem 0.65rem;
     border-radius: 8px;
     border: 1px solid transparent;
     background: transparent;
@@ -507,69 +441,64 @@
     color: var(--ok);
   }
   .foot {
-    padding-top: 0.85rem;
+    padding-top: 0.75rem;
     border-top: 1px solid var(--line);
-  }
-  .mode-hint {
-    width: 100%;
-    text-align: left;
-    background: var(--surf);
-    border: 1px solid var(--line);
-    border-radius: 9px;
-    padding: 0.58rem 0.72rem;
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    cursor: pointer;
-    font-size: 12px;
-    color: var(--mut);
-    transition: border-color 140ms var(--ease);
+    gap: 0.35rem;
   }
-  .mode-hint strong {
-    color: var(--amber);
-    font-weight: 600;
-  }
-  .mode-hint:hover {
-    border-color: var(--amber-line);
+  .foot-btn {
+    width: 100%;
   }
   .foot-status {
     display: flex;
     align-items: center;
     gap: 0.45rem;
-    padding: 0.25rem 0.5rem;
+    padding: 0.2rem 0.65rem;
     font-size: 12px;
     color: var(--mut2);
-  }
-
-  .lbl-mob {
-    display: none;
   }
 
   @media (max-width: 960px) and (min-width: 721px) {
     .rail {
       align-items: center;
-      padding: 0.9rem 0.35rem;
+      padding: 0.85rem 0.35rem;
+      overflow: visible;
     }
     .lbl,
     .bname,
     .net-txt,
-    .role-seg,
-    .group-lbl,
     .search-btn kbd,
     .cnt,
-    .foot {
+    .foot-status {
       display: none;
     }
     .brand-wrap {
+      flex-direction: column;
       justify-content: center;
+      gap: 0.4rem;
     }
     .live-chip {
-      display: none;
+      padding: 0.2rem 0.4rem;
+    }
+    .net-short {
+      display: inline;
+    }
+    .net-popover {
+      position: fixed;
+      left: 70px;
+      top: 14px;
+      width: 230px;
+      box-shadow: 0 12px 32px rgb(0 0 0 / 60%);
     }
     .ni,
     .search-btn {
       justify-content: center;
       padding: 0.58rem;
+    }
+    .foot {
+      width: 100%;
+      align-items: center;
     }
   }
 
@@ -600,9 +529,8 @@
       min-width: 0;
     }
     .brand-wrap,
-    .role-seg,
+    .net-popover,
     .search-btn,
-    .group-lbl,
     .foot,
     .cnt {
       display: none;
@@ -629,12 +557,6 @@
       overflow: hidden;
       text-overflow: ellipsis;
       max-width: 100%;
-    }
-    .ni .lbl-desk {
-      display: none;
-    }
-    .ni .lbl-mob {
-      display: inline;
     }
     .ni .badge {
       display: none;

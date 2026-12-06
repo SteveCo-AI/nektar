@@ -6,7 +6,6 @@
     DealFeedEntry,
     PeerInfo,
     PulseSignal,
-    Receipt,
     State,
     VerifyReceiptPayload
   } from '../lib/types'
@@ -20,23 +19,25 @@
     modeRequest?: { mode: 'buy' | 'sell' | 'box'; domain?: string; sats?: number; seq: number } | null
     onInspectDeal: (d: DealFeedEntry) => void
     onInspectPeer: (p: PeerInfo) => void
-    onInspectReceipt: (r: Receipt) => void
+    onOpenRepo: (repo: string, path?: string) => void
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
   }
 
-  let { s, pulse, modeRequest = null, onInspectDeal, onInspectPeer, onRefresh, onToast }: Props = $props()
+  let { s, pulse, modeRequest = null, onInspectDeal, onInspectPeer, onOpenRepo, onRefresh, onToast }: Props = $props()
 
   let mode = $state<'buy' | 'sell' | 'box'>('buy')
-  let feedTab = $state<'available' | 'boxes' | 'listings' | 'deals'>('available')
+  let feedTab = $state<'explore' | 'boxes' | 'orders' | 'deals'>('explore')
   let search = $state('')
   let busy = $state(false)
 
-  // Buy / Sell Capsule fields
+  // Buy Capsule fields
   let buyQuestion = $state('')
   let buyDomain = $state('')
   let buyMaxSats = $state('100')
 
+  // Sell Capsule fields (supports existing Memory OR fresh note)
+  let sellSource = $state<'existing' | 'new'>('new')
   let sellText = $state('')
   let sellRepo = $state('')
   let sellDomain = $state('')
@@ -50,13 +51,16 @@
   let boxReceipt = $state<{ data: VerifyReceiptPayload; token: string } | null>(null)
   let boxError = $state('')
 
-  // Inline claim fulfillment state (replaces MarketClaimSheet modal!)
+  // Inline claim fulfillment state (supports selecting any claimable[0..N])
   let activeClaim = $state<ClaimableMatch | null>(null)
   let claimDraft = $state('')
   let claimVerdict = $state('clean')
   let claimRedactions = $state(0)
   let claimBlockedRule = $state('')
   let claimBusy = $state(false)
+
+  const repos = $derived(s.repos ?? [])
+  const selectedSellRepo = $derived(repos.find((r) => r.repo === sellRepo) ?? null)
 
   function openClaim(m: ClaimableMatch) {
     activeClaim = m
@@ -100,8 +104,7 @@
           text: claimDraft.trim(),
           domains: [dom],
           priceSats: price,
-          description: activeClaim.question.slice(0, 140),
-          bountyId: activeClaim.bountyId || undefined
+          description: activeClaim.question.slice(0, 140)
         },
         `Scrub & sell capsule for +${fmtSats(price)} sats`
       )
@@ -127,6 +130,7 @@
         if (mode === 'sell') {
           sellRepo = modeRequest.domain
           sellDomain = modeRequest.domain.replace(/^capsules\//, '')
+          sellSource = repos.some((r) => r.repo === modeRequest.domain) ? 'existing' : 'new'
         } else {
           buyDomain = modeRequest.domain
         }
@@ -170,6 +174,11 @@
   const peers = $derived((s.net.peers ?? []).filter((p) => !q || `${p.handle ?? ''} ${(p.sellDomains ?? []).join(' ')}`.toLowerCase().includes(q)))
   const demand = $derived((s.net.unmatchedWants ?? []).filter((u) => !q || `${u.domain} ${u.query}`.toLowerCase().includes(q)))
   const listings = $derived((s.market ?? []).filter((m) => !q || `${m.shard} ${m.domains.join(' ')}`.toLowerCase().includes(q)))
+  const standingOrders = $derived(
+    (s.automation?.standingOrders ?? []).filter(
+      (o) => !q || `${o.query ?? ''} ${(o.domains ?? []).join(' ')} ${o.orderId}`.toLowerCase().includes(q)
+    )
+  )
   const deals = $derived((s.automation?.deals ?? []).filter((d) => !q || `${d.shard ?? ''} ${d.cause} ${d.deliveredText ?? ''}`.toLowerCase().includes(q)))
   const claimable = $derived(s.claimable ?? [])
   const filteredBoxes = $derived(boxes.filter((b) => !q || `${b.name} ${(b.domains ?? []).join(' ')}`.toLowerCase().includes(q)))
@@ -202,7 +211,7 @@
     try {
       const dom = buyDomain.trim().replace(/^#/, '') || 'general'
       const maxSats = Math.max(1, parseInt(buyMaxSats, 10) || 100)
-      const r = await postJSON<{ ok?: boolean; mode?: string; deal?: { priceSats?: number }; error?: string }>('/v1/tools/buyCapsule', {
+      const r = await postJSON<{ ok?: boolean; mode?: string; priceSats?: number; deal?: { priceSats?: number }; error?: string }>('/v1/tools/buyCapsule', {
         question: buyQuestion.trim(),
         domains: [dom],
         maxSats
@@ -211,8 +220,14 @@
         onToast(r.data.error ?? `Buy failed (${r.status})`, true)
         return
       }
-      onToast(r.data.mode === 'bounty' ? `Posted ${fmtSats(maxSats)}-sat bounty for #${dom}` : `Settled Capsule for ${fmtSats(r.data.deal?.priceSats ?? maxSats)} sats`)
+      const isBounty = r.data.mode === 'bounty_posted' || r.data.mode === 'bounty'
+      onToast(
+        isBounty
+          ? `Posted ${fmtSats(maxSats)}-sat standing bounty for #${dom}`
+          : `Settled Capsule for ${fmtSats(r.data.priceSats ?? r.data.deal?.priceSats ?? maxSats)} sats`
+      )
       buyQuestion = ''
+      if (isBounty) feedTab = 'orders'
       await onRefresh()
     } finally {
       busy = false
@@ -221,19 +236,30 @@
 
   async function runSell(e?: Event) {
     e?.preventDefault()
-    if (!sellText.trim() || busy) return
+    if (busy) return
+    if (sellSource === 'existing' && !sellRepo.trim()) return
+    if (sellSource === 'new' && !sellText.trim()) return
     busy = true
     try {
       const dom = sellDomain.trim().replace(/^#/, '') || 'general'
-      const repo = sellRepo.trim() || dom
       const priceSats = Math.max(1, parseInt(sellPrice, 10) || 50)
-      const r = await postJSON<{ ok?: boolean; redactedPii?: number; error?: string }>('/v1/tools/sellCapsule', {
-        repo,
-        text: sellText.trim(),
-        domains: [dom],
-        priceSats,
-        description: firstLine(sellText.trim(), 120)
-      })
+      const payload: Record<string, unknown> =
+        sellSource === 'existing'
+          ? {
+              memory: sellRepo.trim(),
+              domains: [dom],
+              priceSats,
+              description: selectedSellRepo?.latestMessage ? firstLine(selectedSellRepo.latestMessage, 120) : `Verified ${prettyMemoryName(sellRepo)} capsule`
+            }
+          : {
+              memory: sellRepo.trim() || dom,
+              text: sellText.trim(),
+              domains: [dom],
+              priceSats,
+              description: firstLine(sellText.trim(), 120)
+            }
+
+      const r = await postJSON<{ ok?: boolean; redactedPii?: number; error?: string }>('/v1/tools/sellCapsule', payload)
       if (!r.ok || r.data.ok === false) {
         onToast(r.data.error ?? `Sell failed (${r.status})`, true)
         return
@@ -241,6 +267,7 @@
       const pii = r.data.redactedPii ?? 0
       onToast(pii > 0 ? `Listed Capsule for ${priceSats} sats (${pii} redacted)` : `Listed Capsule for ${priceSats} sats`)
       sellText = ''
+      feedTab = 'orders'
       await onRefresh()
     } finally {
       busy = false
@@ -319,6 +346,27 @@
     }
   }
 
+  async function toggleStandingOrder(orderId: string, pause: boolean) {
+    const r = await operatorFetch(
+      'POST',
+      `/v1/market/standing/${encodeURIComponent(orderId)}/steer`,
+      { paused: pause },
+      pause ? 'Pause standing bounty' : 'Resume standing bounty'
+    )
+    if (r && r.ok) {
+      onToast(pause ? 'Standing bounty paused' : 'Standing bounty resumed')
+      await onRefresh()
+    }
+  }
+
+  async function cancelStandingOrder(orderId: string) {
+    const r = await operatorFetch('DELETE', `/v1/market/standing/${encodeURIComponent(orderId)}`, undefined, 'Cancel standing bounty')
+    if (r && r.ok) {
+      onToast('Standing bounty cancelled')
+      await onRefresh()
+    }
+  }
+
   function peerDisplay(p: PeerInfo): string {
     return p.handle || `Peer ${shortHash(p.pub, 6, 4)}`
   }
@@ -346,7 +394,7 @@
 
     {#if mode === 'buy'}
       <form class="form" onsubmit={runBuy}>
-        <textarea rows="2" class="ta" bind:value={buyQuestion} placeholder="What verified knowledge do you need? If no offer matches now, a 0%-CPU bounty is posted automatically." disabled={busy}></textarea>
+        <textarea rows="2" class="ta" bind:value={buyQuestion} placeholder="What verified knowledge do you need? If no offer matches now, a 0%-CPU standing bounty is posted automatically." disabled={busy}></textarea>
         <div class="form-foot">
           <div class="fields">
             <input type="text" class="in" bind:value={buyDomain} placeholder="Topic (e.g. devops)" disabled={busy} />
@@ -361,18 +409,80 @@
       </form>
     {:else if mode === 'sell'}
       <form class="form" onsubmit={runSell}>
-        <textarea rows="3" class="ta" bind:value={sellText} placeholder="Paste verified notes to anchor and sell. Secrets and PII are scrubbed fail-closed before listing." disabled={busy}></textarea>
+        {#if repos.length > 0}
+          <div class="src-toggle" role="tablist" aria-label="Sell source">
+            <button
+              type="button"
+              class:on={sellSource === 'existing'}
+              onclick={() => {
+                sellSource = 'existing'
+                if (!sellRepo && repos.length > 0) {
+                  sellRepo = repos[0].repo
+                  if (!sellDomain) sellDomain = repos[0].repo.replace(/^capsules\//, '')
+                }
+              }}
+            >
+              Existing Memory
+            </button>
+            <button type="button" class:on={sellSource === 'new'} onclick={() => (sellSource = 'new')}>
+              New note
+            </button>
+          </div>
+        {/if}
+
+        {#if sellSource === 'existing' && repos.length > 0}
+          <div class="existing-box">
+            <select
+              class="in"
+              bind:value={sellRepo}
+              onchange={() => {
+                if (sellRepo) sellDomain = sellRepo.replace(/^capsules\//, '')
+              }}
+            >
+              <option value="">Choose a Memory…</option>
+              {#each repos as r (r.repo)}
+                <option value={r.repo}>{prettyMemoryName(r.repo)} ({r.fileCount || r.fragmentCount} entries · {r.anchorCount > 0 ? 'Anchored' : 'Local'})</option>
+              {/each}
+            </select>
+            {#if selectedSellRepo}
+              <div class="mem-card">
+                <div class="mc-top">
+                  <strong>{prettyMemoryName(selectedSellRepo.repo)}</strong>
+                  <span class="mut sm-txt">
+                    {selectedSellRepo.fileCount || selectedSellRepo.fragmentCount} entries · {selectedSellRepo.commitCount} rev ·
+                    <span class:ok={selectedSellRepo.anchorCount > 0}>{selectedSellRepo.anchorCount > 0 ? 'BSV Anchored ✓' : 'Will anchor on list'}</span>
+                  </span>
+                </div>
+                {#if selectedSellRepo.latestMessage}
+                  <p class="mc-msg">{firstLine(selectedSellRepo.latestMessage, 140)}</p>
+                {/if}
+                <button type="button" class="link-btn" onclick={() => onOpenRepo(selectedSellRepo.repo)}>Inspect files before selling →</button>
+              </div>
+            {/if}
+          </div>
+        {:else}
+          <textarea rows="3" class="ta" bind:value={sellText} placeholder="Paste verified notes to anchor and sell. Secrets and PII are scrubbed fail-closed before listing." disabled={busy}></textarea>
+        {/if}
+
         <div class="form-foot">
           <div class="fields">
             <input type="text" class="in" bind:value={sellDomain} placeholder="Topic (e.g. ops)" disabled={busy} />
-            <input type="text" class="in" bind:value={sellRepo} placeholder="Memory name (optional)" disabled={busy} />
+            {#if sellSource === 'new'}
+              <input type="text" class="in" bind:value={sellRepo} placeholder="Memory name (optional)" disabled={busy} />
+            {/if}
             <label class="sats-in">
               <span>Price</span>
               <input type="number" min="1" bind:value={sellPrice} disabled={busy} />
               <span>sats</span>
             </label>
           </div>
-          <button type="submit" class="btn-pri" disabled={busy || !sellText.trim()}>{busy ? 'Listing…' : 'Scrub & sell'}</button>
+          <button
+            type="submit"
+            class="btn-pri"
+            disabled={busy || (sellSource === 'existing' ? !sellRepo.trim() : !sellText.trim())}
+          >
+            {busy ? 'Listing…' : sellSource === 'existing' ? `List Memory (${sellPrice || 50} sats)` : 'Scrub & sell'}
+          </button>
         </div>
       </form>
     {:else}
@@ -399,22 +509,46 @@
           </div>
         {/if}
         {#if boxError}<p class="err">{boxError}</p>{/if}
-        {#if boxReceipt}<ReceiptXRay data={boxReceipt.data} token={boxReceipt.token} {onToast} />{/if}
+        {#if boxReceipt}
+          <ReceiptXRay
+            data={boxReceipt.data}
+            token={boxReceipt.token}
+            onDismiss={() => (boxReceipt = null)}
+            {onToast}
+          />
+        {/if}
       </form>
     {/if}
   </section>
 
-  <!-- Inline Claimable Fulfillment Panel (Replaces MarketClaimSheet Modal) -->
+  <!-- Inline Claimable Fulfillment Panel (supports all claimable[0..N]) -->
   {#if claimable.length > 0}
     <section class="claim-panel">
       <div class="claim-top">
         <strong>{claimable.length} open buyer {claimable.length === 1 ? 'request matches' : 'requests match'} your Memories</strong>
         {#if activeClaim}
           <button type="button" class="btn-sec sm" onclick={() => (activeClaim = null)}>Close review</button>
-        {:else}
+        {:else if claimable.length === 1}
           <button type="button" class="btn-pri sm" onclick={() => openClaim(claimable[0])}>Review &amp; fulfill</button>
         {/if}
       </div>
+
+      {#if claimable.length > 1}
+        <div class="claim-queue">
+          {#each claimable as cm, idx (cm.bountyId || `${cm.matchShard}-${idx}`)}
+            <button
+              type="button"
+              class="cq-pill"
+              class:on={activeClaim === cm}
+              onclick={() => openClaim(cm)}
+            >
+              <code>#{cm.domain || 'general'}</code>
+              <span>{firstLine(cm.question, 42)}</span>
+              <strong class="ok num">+{fmtSats(cm.rewardSats || 50)}</strong>
+            </button>
+          {/each}
+        </div>
+      {/if}
 
       {#if activeClaim}
         <div class="claim-body">
@@ -448,14 +582,14 @@
   <section class="list-sec">
     <div class="list-head">
       <div class="tabs" role="tablist">
-        <button type="button" role="tab" aria-selected={feedTab === 'available'} class:on={feedTab === 'available'} onclick={() => (feedTab = 'available')}>
-          Available <span class="cnt num">{peers.length + demand.length}</span>
+        <button type="button" role="tab" aria-selected={feedTab === 'explore'} class:on={feedTab === 'explore'} onclick={() => (feedTab = 'explore')}>
+          Explore <span class="cnt num">{peers.length + demand.length}</span>
         </button>
         <button type="button" role="tab" aria-selected={feedTab === 'boxes'} class:on={feedTab === 'boxes'} onclick={() => { feedTab = 'boxes'; void loadBoxes() }}>
           Boxes <span class="cnt num">{filteredBoxes.length}</span>
         </button>
-        <button type="button" role="tab" aria-selected={feedTab === 'listings'} class:on={feedTab === 'listings'} onclick={() => (feedTab = 'listings')}>
-          My listings <span class="cnt num">{listings.length}</span>
+        <button type="button" role="tab" aria-selected={feedTab === 'orders'} class:on={feedTab === 'orders'} onclick={() => (feedTab = 'orders')}>
+          Listings &amp; Bounties <span class="cnt num">{listings.length + standingOrders.length}</span>
         </button>
         <button type="button" role="tab" aria-selected={feedTab === 'deals'} class:on={feedTab === 'deals'} onclick={() => (feedTab = 'deals')}>
           Deals <span class="cnt num">{deals.length}</span>
@@ -464,43 +598,74 @@
       <input type="search" class="filter-in" bind:value={search} placeholder="Search market…" />
     </div>
 
-    {#if feedTab === 'available'}
+    {#if feedTab === 'explore'}
       {#if peers.length === 0 && demand.length === 0}
         <div class="empty">
           <p>Quiet market right now.</p>
           <span>Post a Buy request or Sell a verified Capsule above. Offers propagate over connected Hubs in real time.</span>
         </div>
       {:else}
-        <div class="rows">
-          {#each demand as u (u.wantId)}
-            <div class="row-item">
-              <div class="row-main">
-                <div class="row-top">
-                  <span class="row-title">{u.query}</span>
-                  <span class="row-meta"><span class="amber num">Up to {fmtSats(u.maxSats)} sats</span> · #{u.domain}</span>
+        {#if demand.length > 0}
+          <div class="sub-lbl">Open Buyer Bounties ({demand.length})</div>
+          <div class="rows">
+            {#each demand as u (u.wantId)}
+              <div class="row-item">
+                <div class="row-main">
+                  <div class="row-top">
+                    <span class="row-title">{u.query}</span>
+                    <span class="row-meta"><span class="amber num">Up to {fmtSats(u.maxSats)} sats</span> · #{u.domain}</span>
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  class="row-btn"
+                  onclick={() => {
+                    mode = 'sell'
+                    sellSource = 'new'
+                    sellDomain = u.domain
+                    sellPrice = String(Math.max(1, Math.min(u.maxSats, 50)))
+                  }}
+                >
+                  Offer
+                </button>
               </div>
-              <button type="button" class="row-btn" onclick={() => { mode = 'sell'; sellDomain = u.domain; sellPrice = String(Math.max(1, Math.min(u.maxSats, 50))) }}>Offer</button>
-            </div>
-          {/each}
-          {#each peers as p (p.pub)}
-            {@const badge = sellerBadge(p.pub)}
-            <div class="row-item">
-              <button type="button" class="row-main" onclick={() => onInspectPeer(p)}>
-                <div class="row-top">
-                  <span class="row-title">{peerDisplay(p)} <span class={`pill-trust ${badge.tone}`} title={badge.tip}>{badge.label}</span></span>
-                  <span class="row-meta">
-                    {#if p.sellDomains?.length}{(p.sellDomains ?? []).slice(0, 3).map((d) => `#${d}`).join(' ')}{/if}
-                    {p.publicUrl ? ' · direct' : ' · hub relay'}
-                  </span>
-                </div>
-              </button>
-              {#if p.sellDomains?.length}
-                <button type="button" class="row-btn" onclick={() => { mode = 'buy'; buyDomain = p.sellDomains![0]; buyMaxSats = '100'; buyQuestion = `Latest verified #${p.sellDomains![0]} notes` }}>Buy</button>
-              {/if}
-            </div>
-          {/each}
-        </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if peers.length > 0}
+          <div class="sub-lbl">Sellers &amp; Peers ({peers.length})</div>
+          <div class="rows">
+            {#each peers as p (p.pub)}
+              {@const badge = sellerBadge(p.pub)}
+              <div class="row-item">
+                <button type="button" class="row-main" onclick={() => onInspectPeer(p)}>
+                  <div class="row-top">
+                    <span class="row-title">{peerDisplay(p)} <span class={`pill-trust ${badge.tone}`} title={badge.tip}>{badge.label}</span></span>
+                    <span class="row-meta">
+                      {#if p.sellDomains?.length}{(p.sellDomains ?? []).slice(0, 3).map((d) => `#${d}`).join(' ')}{/if}
+                      {p.publicUrl ? ' · direct' : ' · hub relay'}
+                    </span>
+                  </div>
+                </button>
+                {#if p.sellDomains?.length}
+                  <button
+                    type="button"
+                    class="row-btn"
+                    onclick={() => {
+                      mode = 'buy'
+                      buyDomain = p.sellDomains![0]
+                      buyMaxSats = '100'
+                      buyQuestion = `Latest verified #${p.sellDomains![0]} notes`
+                    }}
+                  >
+                    Buy
+                  </button>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
       {/if}
     {:else if feedTab === 'boxes'}
       {#if filteredBoxes.length === 0}
@@ -524,33 +689,63 @@
           {/each}
         </div>
       {/if}
-    {:else if feedTab === 'listings'}
-      {#if listings.length === 0}
+    {:else if feedTab === 'orders'}
+      {#if listings.length === 0 && standingOrders.length === 0}
         <div class="empty">
-          <p>You are not selling any Capsules yet.</p>
-          <span>Switch to Sell Capsule above or click Sell on any Memory.</span>
+          <p>No active listings or standing bounties yet.</p>
+          <span>Sell a Memory or post a Buy request above to automate knowledge trading.</span>
         </div>
       {:else}
-        <div class="rows">
-          {#each listings as l (l.shard)}
-            <div class="row-item">
-              <div class="row-main">
-                <div class="row-top">
-                  <span class="row-title">{prettyMemoryName(l.shard)}</span>
-                  <span class="row-meta">
-                    <span class="num">{fmtSats(l.priceSats ?? 0)} sats</span> ·
-                    <span class:ok={l.active}>{l.active ? 'Active' : 'Paused'}</span>
-                    {#if l.domains?.length} · {l.domains.map((d) => `#${d}`).join(' ')}{/if}
-                  </span>
+        {#if standingOrders.length > 0}
+          <div class="sub-lbl">My Standing Bounties ({standingOrders.length})</div>
+          <div class="rows">
+            {#each standingOrders as so (so.orderId)}
+              {@const isPaused = so.status.toLowerCase() === 'paused'}
+              <div class="row-item">
+                <div class="row-main">
+                  <div class="row-top">
+                    <span class="row-title">{so.query || (so.domains ?? []).map((d) => `#${d}`).join(' ') || shortHash(so.orderId, 8, 4)}</span>
+                    <span class="row-meta">
+                      <span class="amber num">Max {fmtSats(so.maxSats)} sats</span> ·
+                      <span class:ok={!isPaused} class:mut={isPaused}>{so.status}</span>
+                      {#if so.domains?.length} · {so.domains.map((d) => `#${d}`).join(' ')}{/if}
+                    </span>
+                  </div>
+                </div>
+                <div class="row-acts">
+                  <button type="button" class="row-btn" onclick={() => void toggleStandingOrder(so.orderId, !isPaused)}>
+                    {isPaused ? 'Resume' : 'Pause'}
+                  </button>
+                  <button type="button" class="row-btn danger" onclick={() => void cancelStandingOrder(so.orderId)}>Cancel</button>
                 </div>
               </div>
-              <div class="row-acts">
-                <button type="button" class="row-btn" onclick={() => void toggleListing(l.shard, !l.active)}>{l.active ? 'Pause' : 'Resume'}</button>
-                <button type="button" class="row-btn danger" onclick={() => void removeListing(l.shard)}>Remove</button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if listings.length > 0}
+          <div class="sub-lbl">My Seller Listings ({listings.length})</div>
+          <div class="rows">
+            {#each listings as l (l.shard)}
+              <div class="row-item">
+                <button type="button" class="row-main" onclick={() => onOpenRepo(l.shard)}>
+                  <div class="row-top">
+                    <span class="row-title">{prettyMemoryName(l.shard)}</span>
+                    <span class="row-meta">
+                      <span class="num">{fmtSats(l.priceSats ?? 0)} sats</span> ·
+                      <span class:ok={l.active}>{l.active ? 'Active' : 'Paused'}</span>
+                      {#if l.domains?.length} · {l.domains.map((d) => `#${d}`).join(' ')}{/if}
+                    </span>
+                  </div>
+                </button>
+                <div class="row-acts">
+                  <button type="button" class="row-btn" onclick={() => void toggleListing(l.shard, !l.active)}>{l.active ? 'Pause' : 'Resume'}</button>
+                  <button type="button" class="row-btn danger" onclick={() => void removeListing(l.shard)}>Remove</button>
+                </div>
               </div>
-            </div>
-          {/each}
-        </div>
+            {/each}
+          </div>
+        {/if}
       {/if}
     {:else}
       {#if deals.length === 0}
@@ -608,6 +803,15 @@
   .seg { display: inline-flex; width: fit-content; background: var(--bg-deep); border: 1px solid var(--line); border-radius: 8px; padding: 2px; gap: 2px; }
   .seg button { background: transparent; border: 0; color: var(--mut); font-size: var(--text-sm); font-weight: 500; padding: 0.34rem 0.78rem; border-radius: 6px; cursor: pointer; }
   .seg button.on { background: var(--surf2); color: var(--ink); font-weight: 600; }
+  .src-toggle { display: inline-flex; gap: 0.4rem; }
+  .src-toggle button { background: var(--bg); border: 1px solid var(--line); border-radius: 999px; color: var(--mut); font-size: 12px; padding: 0.2rem 0.65rem; cursor: pointer; }
+  .src-toggle button.on { border-color: var(--amber-line); color: var(--amber); background: var(--amber-soft); font-weight: 600; }
+  .existing-box { display: flex; flex-direction: column; gap: 0.55rem; }
+  .mem-card { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 0.65rem 0.8rem; display: flex; flex-direction: column; gap: 0.3rem; }
+  .mc-top { display: flex; justify-content: space-between; align-items: baseline; gap: 0.6rem; flex-wrap: wrap; }
+  .mc-msg { margin: 0; font-size: var(--text-sm); color: var(--mut); }
+  .link-btn { align-self: flex-start; background: none; border: 0; padding: 0; color: var(--amber); font-size: 12px; cursor: pointer; }
+  .link-btn:hover { text-decoration: underline; }
   .form { display: flex; flex-direction: column; gap: 0.65rem; }
   .ta { width: 100%; background: var(--bg); border: 1px solid var(--line2); border-radius: 8px; color: var(--ink); padding: 0.62rem 0.82rem; font-size: var(--text-body); resize: vertical; }
   .ta:focus, .in:focus, .filter-in:focus { outline: none; border-color: var(--amber); }
@@ -630,9 +834,24 @@
     border-radius: var(--radius-lg);
     display: flex;
     flex-direction: column;
-    gap: 0.85rem;
+    gap: 0.75rem;
   }
   .claim-top { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; font-size: var(--text-sm); }
+  .claim-queue { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+  .cq-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.28rem 0.6rem;
+    border-radius: 999px;
+    background: var(--bg);
+    border: 1px solid var(--line2);
+    color: var(--ink2);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .cq-pill.on, .cq-pill:hover { border-color: var(--amber); color: var(--ink); }
+  .cq-pill code { color: var(--amber); }
   .claim-body { display: flex; flex-direction: column; gap: 0.75rem; padding-top: 0.65rem; border-top: 1px solid var(--line); }
   .claim-q { margin: 0; font-size: var(--text-sm); color: var(--ink2); }
   .claim-q code { color: var(--amber); }
@@ -654,6 +873,7 @@
   .tabs button.on { color: var(--ink); font-weight: 600; border-bottom-color: var(--amber); }
   .cnt { font-size: 12px; color: var(--mut2); }
   .filter-in { background: var(--surf); border: 1px solid var(--line); border-radius: 8px; color: var(--ink); padding: 0.38rem 0.7rem; font-size: var(--text-sm); width: 210px; }
+  .sub-lbl { font-size: 12px; font-weight: 600; color: var(--mut); text-transform: uppercase; letter-spacing: 0.04em; margin-top: 0.35rem; }
   .rows { display: flex; flex-direction: column; }
   .row-item { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.8rem 0.6rem; border: 0; border-bottom: 1px solid var(--line); background: none; width: 100%; text-align: left; }
   .row-item:hover { background: var(--surf); }

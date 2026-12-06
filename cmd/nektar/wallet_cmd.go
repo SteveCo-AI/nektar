@@ -56,6 +56,12 @@ func cmdWallet(args []string) error {
 		return walletFuel(rest)
 	case "recovery":
 		return walletRecovery(rest)
+	case "vault":
+		return cmdVault(rest)
+	case "bond":
+		return cmdBond(rest)
+	case "network", "switch-network":
+		return cmdSwitchNetwork(rest)
 	default:
 		printWalletUsage()
 		return fmt.Errorf("unknown wallet subcommand %q", sub)
@@ -63,7 +69,7 @@ func cmdWallet(args []string) error {
 }
 
 func printWalletUsage() {
-	fmt.Println(`nektar wallet — Pure-Go BRC-100 wallet, UTXO management, funding & retrieval
+	fmt.Println(`nektar wallet — Pure-Go BRC-100 wallet, UTXO management, network profile & covenants
 
 Subcommands:
   nektar wallet status                                           Show confirmed/unproven/reserved balance, UTXOs by basket & fee rate
@@ -78,7 +84,10 @@ Subcommands:
   nektar wallet sweep --to <addr|identityPub> | --to-desktop     Sweep 100% of spendable funds (default+reserve+fuel, fund+BRC-29 keys)
   nektar wallet consolidate [--below 10000] [--max 100]          Merge fragmented small UTXOs into clean reserve outputs
   nektar wallet fuel [--target 64] [--sats 2000]                 Pre-warm exact-denomination fuel UTXOs for high-load bursts
-  nektar wallet recovery split|combine [--threshold 2 --shares 3] Shamir GF(256) k-of-n root seed threshold recovery`)
+  nektar wallet recovery split|combine [--threshold 2 --shares 3] Shamir GF(256) k-of-n root seed threshold recovery
+  nektar wallet network <test|main> [--confirm I_UNDERSTAND]     Switch active BSV network profile (main :18420 <-> test :18430)
+  nektar wallet vault <deploy|status|pause|resume|rotate-agent|sweep>  Manage on-chain agent spending vault covenant
+  nektar wallet bond <open|commit|status|seize|close>            Manage on-chain checkpoint SLA bond covenant`)
 }
 
 func callLiveWallet(info *server.DaemonInfo, method, path string, body any) (any, error) {

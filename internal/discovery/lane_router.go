@@ -6,13 +6,16 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/lightwebinc/bcommon/resolve"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 )
+
+const maxLaneRouterEntries = 512
 
 type hubTopicCacheEntry struct {
 	topics        map[string]bool
@@ -25,22 +28,21 @@ type hubTopicCacheEntry struct {
 }
 
 // hubLaneRouter caches each Hub's mounted topics (via BRC-22 GET /listTopicManagers with ETag)
-// and BRC-180 /manifest.json metadata (including metanet.brc223 udpAddr/publishAddr) so clients
-// route submissions and discover multicast fabric endpoints without polling /v1/health (RFC-004 Phase 2).
+// and BRC-180 /manifest.json metadata (including metanet.brc223 udpAddr/publishAddr) in a bounded
+// O(1) LRU with singleflight miss coalescing (RFC-004 Phase 2).
 type hubLaneRouter struct {
-	mu      sync.RWMutex
-	entries map[string]hubTopicCacheEntry
+	entries *lru.Cache[string, hubTopicCacheEntry]
+	flight  singleflight.Group
 }
 
 func newHubLaneRouter() *hubLaneRouter {
-	return &hubLaneRouter{
-		entries: make(map[string]hubTopicCacheEntry),
-	}
+	c, _ := lru.New[string, hubTopicCacheEntry](maxLaneRouterEntries)
+	return &hubLaneRouter{entries: c}
 }
 
 // SetHostTopics explicitly populates the mounted topic set for hostURL (useful for tests & prewarming).
 func (r *hubLaneRouter) SetHostTopics(hostURL string, topics []string) {
-	if r == nil {
+	if r == nil || r.entries == nil {
 		return
 	}
 	hu := normalizeHostURL(hostURL)
@@ -53,12 +55,10 @@ func (r *hubLaneRouter) SetHostTopics(hostURL string, topics []string) {
 			m[t] = true
 		}
 	}
-	r.mu.Lock()
-	ent := r.entries[hu]
+	ent, _ := r.entries.Get(hu)
 	ent.topics = m
 	ent.fetchedAt = time.Now()
-	r.entries[hu] = ent
-	r.mu.Unlock()
+	r.entries.Add(hu, ent)
 }
 
 // FilterHostsForTopics returns only the hosts from hosts that mount at least one topic in topics.
@@ -160,21 +160,32 @@ func (r *hubLaneRouter) DiscoverFabricEndpoints(ctx context.Context, client *htt
 }
 
 func (r *hubLaneRouter) ensureEntry(ctx context.Context, client *http.Client, hu string, now time.Time, ttl time.Duration) (hubTopicCacheEntry, bool) {
-	r.mu.RLock()
-	ent, ok := r.entries[hu]
-	r.mu.RUnlock()
+	if r == nil || r.entries == nil {
+		return hubTopicCacheEntry{}, false
+	}
+	ent, ok := r.entries.Get(hu)
 	if ok && now.Sub(ent.fetchedAt) <= ttl {
 		return ent, true
 	}
-	updated, fetched := r.fetchHostMetadata(ctx, client, hu, ent)
-	if !fetched {
-		return ent, ok
+	type res struct {
+		entry hubTopicCacheEntry
+		ok    bool
 	}
-	updated.fetchedAt = time.Now()
-	r.mu.Lock()
-	r.entries[hu] = updated
-	r.mu.Unlock()
-	return updated, true
+	v, _, _ := r.flight.Do(hu, func() (any, error) {
+		cur, had := r.entries.Get(hu)
+		if had && time.Since(cur.fetchedAt) <= ttl {
+			return res{entry: cur, ok: true}, nil
+		}
+		updated, fetched := r.fetchHostMetadata(ctx, client, hu, cur)
+		if !fetched {
+			return res{entry: cur, ok: had}, nil
+		}
+		updated.fetchedAt = time.Now()
+		r.entries.Add(hu, updated)
+		return res{entry: updated, ok: true}, nil
+	})
+	out := v.(res)
+	return out.entry, out.ok
 }
 
 func (r *hubLaneRouter) fetchHostMetadata(ctx context.Context, client *http.Client, hostURL string, prev hubTopicCacheEntry) (hubTopicCacheEntry, bool) {

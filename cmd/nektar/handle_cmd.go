@@ -16,8 +16,9 @@ import (
 )
 
 func cmdHandle(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: nektar handle <claim|show|resolve|export-recovery|rotate|retire|kill> [flags]")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Println("usage: nektar handle <claim|show|resolve|export-recovery|rotate|retire|kill|domain-docs> [flags]")
+		return nil
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	rest := args[1:]
@@ -36,8 +37,10 @@ func cmdHandle(args []string) error {
 		return cmdHandleRetire(rest)
 	case "kill":
 		return cmdHandleKill(rest)
+	case "domain-docs":
+		return cmdDomainDocs(rest)
 	default:
-		return fmt.Errorf("unknown handle subcommand %q (expected claim | show | resolve | export-recovery | rotate | retire | kill)", sub)
+		return fmt.Errorf("unknown handle subcommand %q (expected claim | show | resolve | export-recovery | rotate | retire | kill | domain-docs)", sub)
 	}
 }
 

@@ -17,8 +17,9 @@ import (
 )
 
 func cmdVault(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: nektar vault <deploy|status|pause|resume|rotate-agent|sweep> [flags]")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Println("usage: nektar wallet vault <deploy|status|pause|resume|rotate-agent|sweep> [flags]")
+		return nil
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	rest := args[1:]

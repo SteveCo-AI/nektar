@@ -18,7 +18,7 @@ import (
 )
 
 func cmdBackup(args []string) error {
-	if len(args) == 0 {
+	if len(args) == 0 || isHelpArg(args[0]) {
 		printBackupUsage()
 		return nil
 	}

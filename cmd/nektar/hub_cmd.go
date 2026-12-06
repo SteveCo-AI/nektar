@@ -24,7 +24,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/hub"
 )
 
-const hubUsage = `nektar hub — Connect to or deploy a Nektar Hub (Linux / macOS / Container)
+const hubUsage = `nektar hub — Connect to, deploy, or operate a Nektar Hub (Linux / macOS / Windows)
 
   nektar hub list                       list connected Hubs, verified peers, and available Capsules/Boxes (alias: ls)
   nektar hub join <domain-or-url>       connect your node to a community Hub
@@ -34,6 +34,10 @@ const hubUsage = `nektar hub — Connect to or deploy a Nektar Hub (Linux / macO
   nektar hub logs [--dir <path>]        show Hub logs
   nektar hub down [--dir <path>]        stop Hub cleanly (store & journals preserved)
   nektar hub run [flags]                run foreground Nektar Hub directly in this process
+  nektar hub canary [flags]             run live Hub/overlay smoke & latency canary checks
+  nektar hub moderate <subcommand>      manage Hub deny/tombstone moderation (block|tombstone|unblock|list)
+  nektar hub bstore-provider <subcmd>   run or init a BRC-178 CHIRP bstore storage provider (init|run)
+  nektar hub payee <subcommand>         manage termsroute paywall keys & settle payments.jsonl (key|settle)
 
 Options for 'up':
   --domain <fqdn>          Public bare domain (serves BRC-180 /manifest.json + /submit + /lookup + GASP)
@@ -56,25 +60,32 @@ Options for 'up':
 `
 
 func cmdHub(args []string) error {
-	if len(args) > 0 {
-		switch args[0] {
-		case "-h", "--help", "help":
-			fmt.Print(hubUsage)
-			return nil
-		case "list", "ls":
-			return cmdPeers(args[1:])
-		case "join", "leave":
-			return cmdPeersJoinLeave(args[0], args[1:])
-		case "up":
-			return cmdHubUp(args[1:])
-		case "status", "logs", "down":
-			return cmdHubLifecycle(args[0], args[1:])
-		case "run":
-			return cmdHubRun(args[1:])
-		default:
-			if !strings.HasPrefix(args[0], "-") {
-				return fmt.Errorf("unknown hub subcommand %q (expected up|list|join|leave|status|logs|down|run; run `nektar hub --help`)", args[0])
-			}
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Print(hubUsage)
+		return nil
+	}
+	switch args[0] {
+	case "list", "ls":
+		return cmdPeers(args[1:])
+	case "join", "leave":
+		return cmdPeersJoinLeave(args[0], args[1:])
+	case "up":
+		return cmdHubUp(args[1:])
+	case "status", "logs", "down":
+		return cmdHubLifecycle(args[0], args[1:])
+	case "run":
+		return cmdHubRun(args[1:])
+	case "canary":
+		return cmdCanary(args[1:])
+	case "moderate":
+		return cmdModerate(args[1:])
+	case "bstore-provider":
+		return cmdBstoreProvider(args[1:])
+	case "payee":
+		return cmdPayee(args[1:])
+	default:
+		if !strings.HasPrefix(args[0], "-") {
+			return fmt.Errorf("unknown hub subcommand %q (expected list|join|leave|up|down|status|logs|run|canary|moderate|bstore-provider|payee; run `nektar hub --help`)", args[0])
 		}
 	}
 	return cmdHubRun(args)

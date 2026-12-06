@@ -86,14 +86,16 @@ func callLiveTool(info *server.DaemonInfo, tool string, args any) (any, error) {
 }
 
 func cmdDoctor(args []string) error {
-	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override (testnet|main|memory)")
 	mainnetFlag := fs.Bool("mainnet", false, "Run strict Mainnet pre-flight checks (ACLs, disk, backups, SpendGuard, SPV, ARC)")
 	hubFlag := fs.Bool("hub", false, "Include public LightBSV Overlay Hub pre-flight checks (TLS origin, GASP lag, disk)")
 	strictFlag := fs.Bool("strict", false, "Fail with exit code 1 on any WARN (amber) in addition to FAIL (red)")
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	if *mainnetFlag && strings.TrimSpace(*netName) == "" {
 		*netName = "main"

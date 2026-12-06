@@ -8,10 +8,11 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/lightwebinc/bcommon/termsroute"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 )
@@ -30,83 +31,45 @@ type HubTerms struct {
 	Fees    map[string]uint64       `json:"fees,omitempty"`
 }
 
-type cachedHubTerms struct {
-	terms     HubTerms
-	fetchedAt time.Time
-}
+const maxHubTermsCache = 512
 
-// HubTermsCache caches GET /ls_<app>/terms responses per (origin, service) with a 4-minute TTL.
+// HubTermsCache caches GET /ls_<app>/terms responses per (origin, service) with a 4-minute TTL
+// using an O(1) bounded expirable LRU and singleflight miss coalescing.
 type HubTermsCache struct {
-	mu    sync.RWMutex
-	items map[string]cachedHubTerms
+	cache  *expirable.LRU[string, HubTerms]
+	flight singleflight.Group
 }
 
 func NewHubTermsCache() *HubTermsCache {
-	return &HubTermsCache{items: make(map[string]cachedHubTerms)}
+	return &HubTermsCache{
+		cache: expirable.NewLRU[string, HubTerms](maxHubTermsCache, nil, 4*time.Minute),
+	}
 }
 
 func (c *HubTermsCache) Get(key string) (HubTerms, bool) {
-	if c == nil {
+	if c == nil || c.cache == nil {
 		return HubTerms{}, false
 	}
-	c.mu.RLock()
-	hit, ok := c.items[key]
-	c.mu.RUnlock()
-	if !ok || time.Since(hit.fetchedAt) > 4*time.Minute {
-		return HubTerms{}, false
-	}
-	return hit.terms, true
+	return c.cache.Get(key)
 }
-
-const maxHubTermsCache = 512
 
 func (c *HubTermsCache) Put(key string, t HubTerms) {
-	if c == nil {
+	if c == nil || c.cache == nil {
 		return
 	}
-	now := time.Now()
-	c.mu.Lock()
-	if _, exists := c.items[key]; !exists && len(c.items) >= maxHubTermsCache {
-		c.evictLocked(now)
-	}
-	c.items[key] = cachedHubTerms{terms: t, fetchedAt: now}
-	c.mu.Unlock()
-}
-
-func (c *HubTermsCache) evictLocked(now time.Time) {
-	for k, v := range c.items {
-		if now.Sub(v.fetchedAt) > 4*time.Minute {
-			delete(c.items, k)
-		}
-	}
-	if len(c.items) < maxHubTermsCache {
-		return
-	}
-	var oldestKey string
-	var oldestAt time.Time
-	for k, v := range c.items {
-		if oldestKey == "" || v.fetchedAt.Before(oldestAt) {
-			oldestKey = k
-			oldestAt = v.fetchedAt
-		}
-	}
-	if oldestKey != "" {
-		delete(c.items, oldestKey)
-	}
+	c.cache.Add(key, t)
 }
 
 func (c *HubTermsCache) Invalidate(hubURL string) {
-	if c == nil {
+	if c == nil || c.cache == nil {
 		return
 	}
 	u := normalizeHostURL(hubURL)
-	c.mu.Lock()
-	for k := range c.items {
+	for _, k := range c.cache.Keys() {
 		if strings.HasPrefix(k, u+"|") || k == u {
-			delete(c.items, k)
+			c.cache.Remove(k)
 		}
 	}
-	c.mu.Unlock()
 }
 
 // FetchServiceTerms retrieves (and caches) a LightBSV termsroute `GET <base>/ls_<app>/terms` document.
@@ -125,29 +88,41 @@ func (s *Service) FetchServiceTerms(ctx context.Context, hubURL, service string,
 			return hit, nil
 		}
 	}
-	var terms HubTerms
-	code, err := s.getJSON(ctx, u+termsroute.TermsPath(service), &terms)
+	fetch := func() (HubTerms, error) {
+		var terms HubTerms
+		code, err := s.getJSON(ctx, u+termsroute.TermsPath(service), &terms)
+		if err != nil {
+			return HubTerms{}, err
+		}
+		if code == http.StatusNotFound {
+			free := HubTerms{Service: service, Terms: 1, Fees: map[string]uint64{}}
+			s.termsCache.Put(cacheKey, free)
+			return free, nil
+		}
+		if code != http.StatusOK {
+			return HubTerms{}, fmt.Errorf("discovery: %s terms HTTP %d", service, code)
+		}
+		if terms.Fees == nil {
+			terms.Fees = make(map[string]uint64, len(terms.Classes))
+		}
+		for _, cl := range terms.Classes {
+			if cl.Satoshis > 0 {
+				terms.Fees[cl.Class] = cl.Satoshis
+			}
+		}
+		s.termsCache.Put(cacheKey, terms)
+		return terms, nil
+	}
+	if s.termsCache == nil || forceRefresh {
+		return fetch()
+	}
+	v, err, _ := s.termsCache.flight.Do(cacheKey, func() (any, error) {
+		return fetch()
+	})
 	if err != nil {
 		return HubTerms{}, err
 	}
-	if code == http.StatusNotFound {
-		free := HubTerms{Service: service, Terms: 1, Fees: map[string]uint64{}}
-		s.termsCache.Put(cacheKey, free)
-		return free, nil
-	}
-	if code != http.StatusOK {
-		return HubTerms{}, fmt.Errorf("discovery: %s terms HTTP %d", service, code)
-	}
-	if terms.Fees == nil {
-		terms.Fees = make(map[string]uint64, len(terms.Classes))
-	}
-	for _, cl := range terms.Classes {
-		if cl.Satoshis > 0 {
-			terms.Fees[cl.Class] = cl.Satoshis
-		}
-	}
-	s.termsCache.Put(cacheKey, terms)
-	return terms, nil
+	return v.(HubTerms), nil
 }
 
 // FetchHubTerms retrieves (and caches) `GET <base>/ls_nektar/terms`.

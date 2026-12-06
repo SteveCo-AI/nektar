@@ -19,8 +19,9 @@ import (
 )
 
 func cmdModerate(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: nektar moderate <block|tombstone|unblock|list> [flags]")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Println("usage: nektar hub moderate <block|tombstone|unblock|list> [flags]")
+		return nil
 	}
 	sub := args[0]
 	subArgs := args[1:]

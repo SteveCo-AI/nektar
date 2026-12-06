@@ -184,12 +184,34 @@ type upFlags struct {
 	dockTarget string
 	noDock     bool
 	noOpen     bool
+	openOnly   bool
+	offline    bool
+	foreground bool
 	installSvc bool
 	asJSON     bool
 }
 
-func parseUpFlags(args []string) upFlags {
-	fs := flag.NewFlagSet("up", flag.ExitOnError)
+func stripBoolFlag(args []string, names ...string) ([]string, bool) {
+	out := make([]string, 0, len(args))
+	found := false
+	for _, a := range args {
+		matched := false
+		for _, n := range names {
+			if a == "-"+n || a == "--"+n {
+				matched = true
+				found = true
+				break
+			}
+		}
+		if !matched {
+			out = append(out, a)
+		}
+	}
+	return out, found
+}
+
+func parseUpFlags(args []string) (upFlags, error) {
+	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	netName := fs.String("network", "", "Network: testnet (default) | main | memory")
 	mainnetShort := fs.Bool("mainnet", false, "Shorthand for --network main (requires --confirm I_UNDERSTAND)")
 	confirmFlag := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND when using --network main / --mainnet")
@@ -202,9 +224,14 @@ func parseUpFlags(args []string) upFlags {
 	dockTarget := fs.String("dock", "auto", "Clients to dock (auto or comma-separated IDs: claude,codex,hermes,openclaw,antigravity,openai,cursor,vscode)")
 	noDock := fs.Bool("no-dock", false, "Skip auto-docking AI clients")
 	noOpen := fs.Bool("no-open", false, "Do not auto-open the Dashboard in your browser")
-	installSvc := fs.Bool("install-service", false, "Install per-user login autostart service (launchd / systemd --user / Startup)")
+	openOnly := fs.Bool("open", false, "Open the Dashboard for an already-running daemon (starts one if stopped)")
+	offline := fs.Bool("offline", false, "Initialize offline workspace + AI dock + local receipt check without starting a daemon")
+	foreground := fs.Bool("foreground", false, "Run the Nektar daemon in the foreground instead of detaching")
+	installSvc := fs.Bool("install-service", false, "Install supervised OS service (launchd / systemd --user / Windows Service)")
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return upFlags{}, err
+	}
 	if *mainnetShort && strings.TrimSpace(*netName) == "" {
 		*netName = "main"
 	}
@@ -223,9 +250,12 @@ func parseUpFlags(args []string) upFlags {
 		dockTarget: *dockTarget,
 		noDock:     *noDock,
 		noOpen:     *noOpen,
+		openOnly:   *openOnly,
+		offline:    *offline,
+		foreground: *foreground,
 		installSvc: *installSvc,
 		asJSON:     *asJSON,
-	}
+	}, nil
 }
 
 func validateUpTargetDir(opts backgroundDaemonOpts) (string, error) {
@@ -314,8 +344,23 @@ func maybePromptMainnetForDesktop(ctx context.Context, cfg *upFlags) (nwallet.De
 }
 
 func cmdUp(args []string) error {
+	if cleanArgs, isOffline := stripBoolFlag(args, "offline"); isOffline {
+		return cmdInit(cleanArgs)
+	}
+	if cleanArgs, isFG := stripBoolFlag(args, "foreground"); isFG {
+		return cmdServe(cleanArgs)
+	}
 	t0 := time.Now()
-	cfg := parseUpFlags(args)
+	cfg, err := parseUpFlags(args)
+	if err != nil {
+		return err
+	}
+	if cfg.openOnly {
+		if _, ok := detectDaemon(cfg.opts.DataDir, cfg.opts.Network); ok {
+			cleanArgs, _ := stripBoolFlag(args, "open")
+			return cmdOpen(cleanArgs)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
@@ -442,7 +487,16 @@ func installUpAutostartService(exePath, targetDir string, opts backgroundDaemonO
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
-	p, startedBySvc, iErr := installUserAutostart(exePath, buildServeArgs(opts), targetDir)
+	p, startedBySvc, iErr := installNektarService(serviceInstallOpts{
+		Name:       "nektar",
+		Network:    opts.Network,
+		Confirm:    opts.Confirm,
+		DataDir:    targetDir,
+		ListenAddr: opts.Listen,
+		WalletMode: opts.WalletMode,
+		WithHub:    opts.WithHub,
+		Executable: exePath,
+	})
 	if iErr != nil {
 		return nil, "", iErr.Error()
 	}
@@ -700,31 +754,33 @@ func ensureZeroConfigTradingPolicy(info *server.DaemonInfo, walletMode string, b
 
 // cmdStop gracefully terminates the running background Nektar daemon and optionally removes login autostart.
 func cmdStop(args []string) error {
-	fs := flag.NewFlagSet("stop", flag.ExitOnError)
+	fs := flag.NewFlagSet("down", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
-	uninstallSvc := fs.Bool("uninstall-service", false, "Also disable and remove the per-user login autostart service")
-	_ = fs.Parse(args)
+	uninstallSvc := fs.Bool("uninstall-service", false, "Also stop and uninstall the supervised OS service")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	if *uninstallSvc {
-		removed, err := uninstallUserAutostart()
+		removed, err := uninstallNektarService("nektar")
 		if err != nil {
-			return fmt.Errorf("uninstall autostart service: %w", err)
+			return fmt.Errorf("uninstall service: %w", err)
 		}
 		if removed != "" {
-			fmt.Printf("Removed autostart service: %s\n", removed)
+			fmt.Printf("Removed service: %s\n", removed)
 		} else {
-			fmt.Println("No autostart service installed.")
+			fmt.Println("No supervised service installed.")
 		}
 	} else {
-		// Stop OS service manager first so launchd KeepAlive / systemd Restart does not respawn after stop.
-		stopUserAutostart()
+		// Stop OS service manager first so launchd KeepAlive / systemd Restart does not respawn after down.
+		stopNektarService("nektar")
 	}
 
 	info, ok := detectDaemon(*dataDir, *netName)
 	if !ok || info == nil {
 		if !*uninstallSvc {
-			fmt.Println("nektar stop: no running daemon found")
+			fmt.Println("nektar down: no running daemon found")
 		}
 		return nil
 	}

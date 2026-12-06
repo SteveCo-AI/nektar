@@ -15,13 +15,15 @@ import (
 )
 
 func cmdBweb(args []string) error {
-	if len(args) == 0 {
+	if len(args) == 0 || isHelpArg(args[0]) {
 		printBwebUsage()
 		return nil
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	rest := args[1:]
 	switch sub {
+	case "publish":
+		return cmdPublish(rest)
 	case "terms":
 		return cmdBwebTerms(rest)
 	case "advertise":
@@ -39,9 +41,10 @@ func cmdBweb(args []string) error {
 }
 
 func printBwebUsage() {
-	fmt.Println(`Usage: nektar bweb <subcommand> [flags]
+	fmt.Println(`Usage: nektar ops bweb <subcommand> [flags]
 
 Subcommands:
+  publish     Publish a Memory tree or directory onto a verifiable bweb site
   terms       Mint & submit bwt\x01 hosting terms + honor-escrow output onto tm_bweb_<site>
   advertise   Mint & submit a bwa\x01 serving advertisement onto tm_bweb_<site>
   race        Challenge live bwa\x01 servers, emit bwo\x01 outcomes, settle storerec.Payouts & remit BRC-29

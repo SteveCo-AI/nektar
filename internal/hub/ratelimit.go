@@ -8,6 +8,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hashicorp/golang-lru/v2/expirable"
+	"golang.org/x/time/rate"
+
 	"github.com/kryptokrates/nektar/internal/core"
 )
 
@@ -17,23 +20,19 @@ const (
 	defaultLookupRatePerSec = 300.0
 	defaultLookupBurst      = 600.0
 	maxRateLimiterBuckets   = 4096
+	rateLimiterBucketTTL    = 10 * time.Minute
 )
-
-type ipTokenBucket struct {
-	tokens   float64
-	lastTick time.Time
-}
 
 // submitRateLimiter bounds unauthenticated public POST /submit & POST /lookup traffic per client prefix
 // using trusted-proxy-verified right-to-left X-Forwarded-For extraction, IPv6 /64 bucketing, and
-// GDPR-safe HMAC keys (never clear()-resetting active buckets under IPv6 /128 rotation).
+// GDPR-safe HMAC keys backed by an O(1) bounded expirable LRU of x/time/rate token buckets.
 type submitRateLimiter struct {
 	mu             sync.Mutex
-	rate           float64
-	burst          float64
+	rate           rate.Limit
+	burst          int
 	trustedProxies []netip.Prefix
 	salt           [32]byte
-	buckets        map[string]*ipTokenBucket
+	buckets        *expirable.LRU[string, *rate.Limiter]
 }
 
 func newSubmitRateLimiter(getenv func(string) string) *submitRateLimiter {
@@ -45,14 +44,14 @@ func newLookupRateLimiter(getenv func(string) string) *submitRateLimiter {
 }
 
 func newEndpointRateLimiter(getenv func(string) string, envKey string, defRate, defBurst float64) *submitRateLimiter {
-	rate := defRate
-	burst := defBurst
+	r := defRate
+	b := defBurst
 	var trusted []netip.Prefix
 	if getenv != nil {
 		if raw := strings.TrimSpace(getenv(envKey)); raw != "" {
 			if n, err := strconv.ParseFloat(raw, 64); err == nil && n > 0 {
-				rate = n
-				burst = max(n*2, 1)
+				r = n
+				b = max(n*2, 1)
 			}
 		}
 		if tp := strings.TrimSpace(getenv("NEKTAR_TRUSTED_PROXIES")); tp != "" {
@@ -64,12 +63,13 @@ func newEndpointRateLimiter(getenv func(string) string, envKey string, defRate, 
 	if len(trusted) == 0 {
 		trusted = core.TrustedProxiesFromEnv()
 	}
+	burstInt := max(int(b), 1)
 	return &submitRateLimiter{
-		rate:           rate,
-		burst:          burst,
+		rate:           rate.Limit(r),
+		burst:          burstInt,
 		trustedProxies: trusted,
 		salt:           core.ProcessHMACSalt(),
-		buckets:        make(map[string]*ipTokenBucket, 64),
+		buckets:        expirable.NewLRU[string, *rate.Limiter](maxRateLimiterBuckets, nil, rateLimiterBucketTTL),
 	}
 }
 
@@ -86,39 +86,11 @@ func (l *submitRateLimiter) AllowRequest(r *http.Request) bool {
 
 func (l *submitRateLimiter) allowKey(key string, now time.Time) bool {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if b := l.buckets[key]; b == nil && len(l.buckets) >= maxRateLimiterBuckets {
-		cutoff := now.Add(-2 * time.Minute)
-		var oldestKey string
-		var oldestTime time.Time
-		for k, cur := range l.buckets {
-			if cur.lastTick.Before(cutoff) {
-				delete(l.buckets, k)
-				continue
-			}
-			if oldestKey == "" || cur.lastTick.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = cur.lastTick
-			}
-		}
-		if len(l.buckets) >= maxRateLimiterBuckets && oldestKey != "" {
-			delete(l.buckets, oldestKey)
-		}
+	lim, ok := l.buckets.Get(key)
+	if !ok {
+		lim = rate.NewLimiter(l.rate, l.burst)
+		l.buckets.Add(key, lim)
 	}
-	b := l.buckets[key]
-	if b == nil {
-		b = &ipTokenBucket{tokens: l.burst, lastTick: now}
-		l.buckets[key] = b
-	} else {
-		elapsed := now.Sub(b.lastTick).Seconds()
-		if elapsed > 0 {
-			b.tokens = min(l.burst, b.tokens+elapsed*l.rate)
-			b.lastTick = now
-		}
-	}
-	if b.tokens < 1.0 {
-		return false
-	}
-	b.tokens -= 1.0
-	return true
+	l.mu.Unlock()
+	return lim.AllowN(now, 1)
 }

@@ -3,10 +3,10 @@ package hub
 import (
 	"math"
 	"sort"
-	"sync"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	lru "github.com/hashicorp/golang-lru/v2"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 )
@@ -14,17 +14,15 @@ import (
 const maxGASPSkipEntries = 65536
 
 // gaspSkipTracker records permanently rejected `(topic, txid)` pairs in memory with bounded
-// FIFO eviction so BRC-88 GASP never enters an infinite 60s re-fetch loop on expired offers
+// O(1) LRU eviction so BRC-88 GASP never enters an infinite 60s re-fetch loop on expired offers
 // or permanently invalid records still sitting on a remote peer.
 type gaspSkipTracker struct {
-	mu    sync.RWMutex
-	items map[string]struct{}
-	order []string
-	head  int
+	cache *lru.Cache[string, struct{}]
 }
 
 func newGASPSkipTracker() *gaspSkipTracker {
-	return &gaspSkipTracker{items: make(map[string]struct{}, 256)}
+	c, _ := lru.New[string, struct{}](maxGASPSkipEntries)
+	return &gaspSkipTracker{cache: c}
 }
 
 func gaspSkipKey(topic string, txid chainhash.Hash) string {
@@ -32,37 +30,17 @@ func gaspSkipKey(topic string, txid chainhash.Hash) string {
 }
 
 func (t *gaspSkipTracker) Has(topic string, txid chainhash.Hash) bool {
-	if t == nil {
+	if t == nil || t.cache == nil {
 		return false
 	}
-	t.mu.RLock()
-	_, ok := t.items[gaspSkipKey(topic, txid)]
-	t.mu.RUnlock()
-	return ok
+	return t.cache.Contains(gaspSkipKey(topic, txid))
 }
 
 func (t *gaspSkipTracker) Mark(topic string, txid chainhash.Hash) {
-	if t == nil {
+	if t == nil || t.cache == nil {
 		return
 	}
-	key := gaspSkipKey(topic, txid)
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if _, exists := t.items[key]; exists {
-		return
-	}
-	t.items[key] = struct{}{}
-	t.order = append(t.order, key)
-	for len(t.items) > maxGASPSkipEntries && t.head < len(t.order) {
-		oldest := t.order[t.head]
-		t.order[t.head] = ""
-		t.head++
-		delete(t.items, oldest)
-	}
-	if t.head > 4096 && t.head*2 >= len(t.order) {
-		t.order = append([]string(nil), t.order[t.head:]...)
-		t.head = 0
-	}
+	t.cache.Add(gaspSkipKey(topic, txid), struct{}{})
 }
 
 // nextAfterScore returns the smallest float64 strictly greater than score so durable GASP

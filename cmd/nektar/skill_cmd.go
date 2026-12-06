@@ -17,21 +17,19 @@ import (
 )
 
 func cmdSkill(args []string) error {
-	if len(args) == 0 {
-		fmt.Println("usage: nektar box <publish|call|pack|list|run> [flags]")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Println("usage: nektar box <list|publish|call|run|pack|pipeline> [flags]")
+		fmt.Println("  list      List locally published/installed WASM Boxes")
+		fmt.Println("  publish   Seal and publish a pay-per-call WASM Box (--wasm <file> | --demo)")
+		fmt.Println("  call      Call a remote or local pay-per-call WASM Box (<box> --input '{...}')")
+		fmt.Println("  run       Run a local WASM Box inside the wazero sandbox")
+		fmt.Println("  pack      Package a local WASM Box into a shareable .nkt Capsule")
+		fmt.Println("  pipeline  Run composable Memory -> WASM Box -> composite nektarr1.* Receipt pipelines")
 		return nil
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	rest := args[1:]
 	switch sub {
-	case "-h", "--help", "help":
-		fmt.Println("usage: nektar box <publish|call|pack|list|run> [flags]")
-		fmt.Println("  publish  Seal and publish a pay-per-call WASM Box (--wasm <file> | --demo)")
-		fmt.Println("  call     Call a remote or local pay-per-call WASM Box (<box> --url <seller> --input '{...}')")
-		fmt.Println("  list     List locally published/installed WASM Boxes")
-		fmt.Println("  run      Run a local WASM Box inside the wazero sandbox")
-		fmt.Println("  pack     Package a local WASM Box into a shareable .nkt Capsule")
-		return nil
 	case "publish":
 		return cmdSkillPublish(rest)
 	case "call":
@@ -42,8 +40,10 @@ func cmdSkill(args []string) error {
 		return cmdSkillList(rest)
 	case "run":
 		return cmdSkillRun(rest)
+	case "pipeline":
+		return cmdPipeline(rest)
 	default:
-		return fmt.Errorf("unknown box subcommand %q (expected publish|call|pack|list|run)", sub)
+		return fmt.Errorf("unknown box subcommand %q (expected list|publish|call|run|pack|pipeline)", sub)
 	}
 }
 

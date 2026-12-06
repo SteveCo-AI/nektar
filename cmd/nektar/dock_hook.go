@@ -21,8 +21,17 @@ import (
 
 // cmdDock detects installed AI agent clients, merges non-clobbering L1/L2/L3 Nektar config
 // (MCP, hooks, embedded SKILL.md, embedded Hermes/OpenClaw plugins, or L0 Proxy env), and runs a live receipt probe.
+// Subcommands: `nektar dock hook ...` and `nektar dock mcp ...`.
 func cmdDock(args []string) error {
-	fs := flag.NewFlagSet("dock", flag.ExitOnError)
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "hook":
+			return cmdHook(args[1:])
+		case "mcp":
+			return cmdMCP(args[1:])
+		}
+	}
+	fs := flag.NewFlagSet("dock", flag.ContinueOnError)
 	target := fs.String("client", "auto", "Target client(s): auto|claude|claude-desktop|antigravity|openai|cursor|windsurf|vscode|zed|cline|continue|opencode|gemini|goose|codex|hermes|openclaw|proxy")
 	dry := fs.Bool("dry", false, "Preview changes without writing files")
 	uninstall := fs.Bool("uninstall", false, "Remove Nektar entries cleanly while leaving sibling configs untouched")

@@ -12,8 +12,9 @@ import (
 )
 
 func cmdBond(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: nektar bond <open|commit|status|seize|close> [flags]")
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Println("usage: nektar wallet bond <open|commit|status|seize|close> [flags]")
+		return nil
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	rest := args[1:]

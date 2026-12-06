@@ -191,7 +191,7 @@ func buildServiceConfig(opts serviceInstallOpts) (*service.Config, error) {
 }
 
 func cmdService(args []string) error {
-	if len(args) == 0 {
+	if len(args) == 0 || isHelpArg(args[0]) {
 		printServiceUsage()
 		return nil
 	}
@@ -236,6 +236,61 @@ func cmdService(args []string) error {
 		printServiceUsage()
 		return fmt.Errorf("unknown service action %q", action)
 	}
+}
+
+// installNektarService unifies `nektar up --install-service` with `nektar ops service install`
+// using kardianos/service instead of maintaining duplicate OS unit/plist/schtasks writers.
+func installNektarService(opts serviceInstallOpts) (string, bool, error) {
+	cfg, err := buildServiceConfig(opts)
+	if err != nil {
+		return "", false, err
+	}
+	svc, err := service.New(&nektarServiceProgram{}, cfg)
+	if err != nil {
+		return "", false, err
+	}
+	_ = service.Control(svc, "stop")
+	_ = svc.Uninstall()
+	if err := svc.Install(); err != nil {
+		return "", false, err
+	}
+	started := service.Control(svc, "start") == nil
+	return fmt.Sprintf("%s:%s", svc.Platform(), cfg.Name), started, nil
+}
+
+func stopNektarService(name string) {
+	if strings.TrimSpace(name) == "" {
+		name = "nektar"
+	}
+	cfg, err := resolveServiceConfig("stop", serviceInstallOpts{Name: name})
+	if err != nil {
+		return
+	}
+	if svc, sErr := service.New(&nektarServiceProgram{}, cfg); sErr == nil {
+		_ = service.Control(svc, "stop")
+	}
+}
+
+func uninstallNektarService(name string) (string, error) {
+	if strings.TrimSpace(name) == "" {
+		name = "nektar"
+	}
+	cfg, err := resolveServiceConfig("uninstall", serviceInstallOpts{Name: name})
+	if err != nil {
+		return "", err
+	}
+	svc, err := service.New(&nektarServiceProgram{}, cfg)
+	if err != nil {
+		return "", err
+	}
+	_ = service.Control(svc, "stop")
+	if uErr := svc.Uninstall(); uErr != nil {
+		if errors.Is(uErr, service.ErrNotInstalled) {
+			return "", nil
+		}
+		return "", uErr
+	}
+	return fmt.Sprintf("%s:%s", svc.Platform(), cfg.Name), nil
 }
 
 func cmdServiceRun(subArgs []string) error {

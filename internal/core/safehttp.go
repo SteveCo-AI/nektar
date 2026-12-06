@@ -10,18 +10,10 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"sync"
 	"time"
-)
 
-type cachedDNSResult struct {
-	ips       []netip.Addr
-	expiresAt time.Time
-}
-
-var (
-	safeDNSMu    sync.RWMutex
-	safeDNSCache = make(map[string]cachedDNSResult, 256)
+	"github.com/hashicorp/golang-lru/v2/expirable"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -29,40 +21,36 @@ const (
 	safeDNSCacheCap = 4096
 )
 
+var (
+	safeDNSCache  = expirable.NewLRU[string, []netip.Addr](safeDNSCacheCap, nil, safeDNSCacheTTL)
+	safeDNSFlight singleflight.Group
+)
+
 func lookupSafeHostIPs(ctx context.Context, host string) ([]netip.Addr, error) {
-	now := time.Now()
-	safeDNSMu.RLock()
-	if hit, ok := safeDNSCache[host]; ok && now.Before(hit.expiresAt) && len(hit.ips) > 0 {
-		ips := hit.ips
-		safeDNSMu.RUnlock()
+	if ips, ok := safeDNSCache.Get(host); ok && len(ips) > 0 {
 		return ips, nil
 	}
-	safeDNSMu.RUnlock()
-
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil || len(ips) == 0 {
-		return nil, fmt.Errorf("safehttp: resolve %q: %w", host, err)
-	}
-	for _, ip := range ips {
-		if IsBlockedOutboundIP(ip) {
-			return nil, fmt.Errorf("safehttp: resolved blocked IP %s for host %q", ip.String(), host)
+	v, err, _ := safeDNSFlight.Do(host, func() (any, error) {
+		if ips, ok := safeDNSCache.Get(host); ok && len(ips) > 0 {
+			return ips, nil
 		}
-	}
-	copied := append([]netip.Addr(nil), ips...)
-	safeDNSMu.Lock()
-	if len(safeDNSCache) >= safeDNSCacheCap {
-		for k, v := range safeDNSCache {
-			if now.After(v.expiresAt) {
-				delete(safeDNSCache, k)
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("safehttp: resolve %q: %w", host, err)
+		}
+		for _, ip := range ips {
+			if IsBlockedOutboundIP(ip) {
+				return nil, fmt.Errorf("safehttp: resolved blocked IP %s for host %q", ip.String(), host)
 			}
 		}
-		if len(safeDNSCache) >= safeDNSCacheCap {
-			clear(safeDNSCache)
-		}
+		copied := append([]netip.Addr(nil), ips...)
+		safeDNSCache.Add(host, copied)
+		return copied, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	safeDNSCache[host] = cachedDNSResult{ips: copied, expiresAt: now.Add(safeDNSCacheTTL)}
-	safeDNSMu.Unlock()
-	return copied, nil
+	return v.([]netip.Addr), nil
 }
 
 // SafeHTTPOpts configures SSRF-hardened outbound HTTP clients for peer, hub, CHIRP, and federation calls.

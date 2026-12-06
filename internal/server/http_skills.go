@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -489,19 +488,10 @@ func preparedPaymentProofMeta(prep *preparedBRC105Payment) (vout uint32, beefHex
 	if len(prep.rawBeef) > 0 {
 		beefHex = hex.EncodeToString(prep.rawBeef)
 	}
-	if prep.isSplit {
-		return prep.sellerVout, beefHex, prep.sellerSuffix, prep.hasSellerShare
+	if prep.hasSellerShare {
+		return prep.sellerVout, beefHex, prep.sellerSuffix, true
 	}
-	vout = prep.pay.OutputIndex
-	if prep.tx != nil && len(prep.wantScript) > 0 {
-		for i, out := range prep.tx.Outputs {
-			if out != nil && out.LockingScript != nil && bytes.Equal(*out.LockingScript, prep.wantScript) {
-				vout = uint32(i)
-				break
-			}
-		}
-	}
-	return vout, beefHex, prep.pay.DerivationSuffix, true
+	return prep.pay.OutputIndex, beefHex, prep.pay.DerivationSuffix, !prep.isSplit
 }
 
 func (a *App) attachHostedBoxPayeeProof(

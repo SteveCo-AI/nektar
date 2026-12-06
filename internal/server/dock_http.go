@@ -213,71 +213,6 @@ func (a *App) handleWalletQR(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(svg))
 }
 
-func (a *App) handleHubInspect(w http.ResponseWriter, r *http.Request) {
-	rawURL := strings.TrimRight(strings.TrimSpace(r.URL.Query().Get("url")), "/")
-	if rawURL == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "url query parameter is required"})
-		return
-	}
-	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
-		rawURL = "https://" + rawURL
-	}
-	baseRoot := strings.TrimSuffix(rawURL, "/hub")
-	hubBase := baseRoot + "/hub"
-	hc := core.SafeHTTPClientForNetwork(a.mem.Chain().Network(), 8*time.Second)
-
-	res := map[string]any{
-		"url":       hubBase,
-		"reachable": false,
-	}
-	if wk, ok := fetchJSONMap(r.Context(), hc, baseRoot+"/.well-known/nektar"); ok {
-		res["reachable"] = true
-		res["network"] = wk["network"]
-		if pub, ok := wk["identityPub"].(string); ok && pub != "" {
-			res["pub"] = pub
-		} else {
-			res["pub"] = wk["pub"]
-		}
-		res["publicUrl"] = wk["publicUrl"]
-	}
-	if terms, ok, err := fetchJSONMapErr(r.Context(), hc, hubBase+"/v1/terms"); ok {
-		res["reachable"] = true
-		res["hubRole"] = terms["hubRole"]
-		res["feePreset"] = terms["feePreset"]
-		res["fees"] = terms["fees"]
-		res["egress"] = terms["egress"]
-		res["bountyTaper"] = terms["bountyTaper"]
-	} else if err != nil && res["reachable"] == false {
-		res["error"] = err.Error()
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func fetchJSONMap(ctx context.Context, hc *http.Client, targetURL string) (map[string]any, bool) {
-	m, ok, _ := fetchJSONMapErr(ctx, hc, targetURL)
-	return m, ok
-}
-
-func fetchJSONMapErr(ctx context.Context, hc *http.Client, targetURL string) (map[string]any, bool, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, false, err
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return nil, false, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, false, nil
-	}
-	var out map[string]any
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
-		return nil, false, nil
-	}
-	return out, true, nil
-}
-
 func (a *App) handleHubsDirectory(w http.ResponseWriter, r *http.Request) {
 	if a.disc == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -301,28 +236,5 @@ func (a *App) handleHubsDirectory(w http.ResponseWriter, r *http.Request) {
 		"hubs":           hubs,
 		"connectedCount": connectedCount,
 		"totalCount":     len(hubs),
-	})
-}
-
-func (a *App) handleHubsConnectAll(w http.ResponseWriter, r *http.Request) {
-	if a.disc == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "discovery service unavailable"})
-		return
-	}
-	connected, skipped, hubs := a.disc.ConnectAllReachable(r.Context())
-	if len(connected) > 0 {
-		a.goBackground(func(parentCtx context.Context) { //nolint:contextcheck // intentional detached background task bound to app lifecycle
-			bgCtx, cancel := context.WithTimeout(parentCtx, 8*time.Second)
-			defer cancel()
-			_, _ = a.disc.DiscoverPeers(bgCtx, connected)
-			a.BroadcastDashboardEvent("hosts_updated")
-		})
-	}
-	a.BroadcastDashboardEvent("hosts_updated")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"connected":      connected,
-		"skipped":        skipped,
-		"connectedCount": len(connected),
-		"hubs":           hubs,
 	})
 }

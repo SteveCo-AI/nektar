@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/reputation"
@@ -139,16 +138,6 @@ func (a *App) handleReputationOutcome(w http.ResponseWriter, r *http.Request) {
 	}
 	a.BroadcastDashboardEvent("reputation_updated")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reputation": row})
-}
-
-func (a *App) handleEconomicsGet(w http.ResponseWriter, _ *http.Request) {
-	cutoff24h := time.Now().Add(-24 * time.Hour).Unix()
-	today, _ := a.mem.DB().SummarizeEconomics(cutoff24h)
-	allTime, _ := a.mem.DB().SummarizeEconomics(0)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"today":   today,
-		"allTime": allTime,
-	})
 }
 
 func (a *App) buildReputationPayload(ontologyID string) map[string]any {

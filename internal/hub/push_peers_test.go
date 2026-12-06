@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -54,7 +55,7 @@ func TestPeerPushHubSubSecondReplicationAndNoPingPong(t *testing.T) {
 		buf := make([]byte, 8192)
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 		n, rErr := conn.Read(buf)
-		if rErr == nil || rErr == io.EOF {
+		if rErr == nil || errors.Is(rErr, io.EOF) {
 			if n > 0 {
 				cp := append([]byte(nil), buf[:n]...)
 				utReceived <- cp

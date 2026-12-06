@@ -6,11 +6,8 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 
 	"github.com/kryptokrates/nektar/internal/core"
@@ -263,31 +260,4 @@ func (tb *Toolbox) ExecDecideApproval(ctx context.Context, in DecideApprovalInpu
 		})
 	}
 	return map[string]any{"ok": true, "approvalId": id, "approved": in.Approve}, nil
-}
-
-func (a *App) handleMarketSearch(w http.ResponseWriter, r *http.Request) {
-	var in market.SearchMarketInput
-	if r.Body != nil {
-		_ = json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&in)
-	}
-	res, err := a.toolbox.ExecSearchMarket(r.Context(), in)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (a *App) handlePipelineRun(w http.ResponseWriter, r *http.Request) {
-	var in RunPipelineToolInput
-	if err := json.NewDecoder(io.LimitReader(r.Body, 65536)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	res, err := a.toolbox.ExecRunPipeline(r.Context(), in)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
 }

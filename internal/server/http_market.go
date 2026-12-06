@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
 	"strings"
 
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -54,8 +53,6 @@ func dripTestnetFaucetBEEF(ctx context.Context, mem *memory.Service, recipientAd
 	}
 	return txid, hex.EncodeToString(beef), dripSats, nil
 }
-
-var hubBundleDomainRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
 func (a *App) handleMarketPurchase(w http.ResponseWriter, r *http.Request) {
 	if a.broker == nil {
@@ -132,21 +129,6 @@ func (a *App) handleLeaveHost(w http.ResponseWriter, r *http.Request) {
 	}
 	a.BroadcastDashboardEvent("host_left")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": u})
-}
-
-func (a *App) handleOnboardFaucet(w http.ResponseWriter, r *http.Request) {
-	addr, err := a.mem.Chain().FundAddress()
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	txid, sats, err := a.toolbox.requestFaucet(r.Context(), addr, "")
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	a.BroadcastDashboardEvent("faucet")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "txid": txid, "sats": sats, "address": addr})
 }
 
 func (a *App) allowFaucetIP(r *http.Request) bool {
@@ -247,62 +229,6 @@ func (a *App) handlePolicyPreset(w http.ResponseWriter, r *http.Request) {
 	}
 	a.BroadcastDashboardEvent("policy_approved")
 	writeJSON(w, http.StatusOK, rec)
-}
-
-func (a *App) handleHubBundle(w http.ResponseWriter, r *http.Request) {
-	mode := r.URL.Query().Get("mode")
-	if mode == "" {
-		mode = "domain"
-	}
-	net := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("network")))
-	if net != "main" && net != "testnet" {
-		net = "testnet"
-	}
-	if strings.Contains(r.URL.RawQuery, ";") {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain hostname"})
-		return
-	}
-	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
-	if domain == "" {
-		domain = "overlay.example.com"
-	} else if len(domain) > 253 || !hubBundleDomainRe.MatchString(domain) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain hostname"})
-		return
-	}
-	confirmFlag := ""
-	if net == "main" {
-		confirmFlag = " --confirm I_UNDERSTAND"
-	}
-
-	cliCmd := fmt.Sprintf("nektar hub up --domain %s --network %s%s", domain, net, confirmFlag)
-	nativeCmd := fmt.Sprintf("nektar hub up --native --domain %s --network %s%s", domain, net, confirmFlag)
-	if mode != "domain" {
-		cliCmd = fmt.Sprintf("nektar hub up --network %s%s", net, confirmFlag)
-		nativeCmd = fmt.Sprintf("nektar hub up --native --network %s%s", net, confirmFlag)
-	}
-	localCmd := fmt.Sprintf("nektar hub run --network %s", net)
-	iacCmd := "cd deploy/iac/hetzner && tofu init && tofu apply"
-	ciConfirm := ""
-	if net == "main" {
-		ciConfirm = "\n    export NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND"
-	}
-	cloudInit := fmt.Sprintf(`#cloud-config
-package_update: true
-packages: [curl, ca-certificates]
-runcmd:
-  - |
-    curl -fsSL https://nektar.run/install.sh | sh
-    export NEKTAR_NETWORK=%s%s
-    nektar hub up --native --domain %s --network %s%s
-`, net, ciConfirm, domain, net, confirmFlag)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"cliCommand":    cliCmd,
-		"nativeCommand": nativeCmd,
-		"localCommand":  localCmd,
-		"iacCommand":    iacCmd,
-		"iacDocsUrl":    "https://github.com/kryptokrates/nektar/tree/master/deploy/iac",
-		"cloudInitYaml": cloudInit,
-	})
 }
 
 func (a *App) handleApprovalDecision(w http.ResponseWriter, r *http.Request) {

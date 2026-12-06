@@ -676,7 +676,7 @@ func runScenarioS6ChaosAndRecovery(ctx context.Context, dir string, lr *latencyR
 	if err != nil {
 		return 1, "", err
 	}
-	if _, err = seller.app.Toolbox().ExecSell(ctx, server.SellToolInput{Shard: "ops", Seq: rem.Seq, PriceSats: 60, Domains: []string{"ops"}, AllowRaw: true}); err != nil {
+	if _, err = seller.app.Toolbox().ExecSell(ctx, server.SellToolInput{Shard: "ops", PriceSats: 60, Domains: []string{"ops"}, AllowRaw: true}); err != nil {
 		return 1, "", err
 	}
 

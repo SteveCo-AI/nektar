@@ -177,21 +177,6 @@ func (a *App) handleAnswer(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (a *App) handleCommitOntology(w http.ResponseWriter, r *http.Request) {
-	var in CommitOntologyInput
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	res, err := a.toolbox.ExecCommitOntology(r.Context(), in)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	a.BroadcastDashboardEvent("ontology")
-	writeJSON(w, http.StatusOK, res)
-}
-
 func (a *App) handleLineage(w http.ResponseWriter, r *http.Request) {
 	shard := strings.TrimSpace(r.PathValue("shard"))
 	seq, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("seq")), 10, 64)
@@ -216,69 +201,6 @@ func (a *App) handleLineage(w http.ResponseWriter, r *http.Request) {
 		authRequired := a.cfg.APIToken != "" || a.cfg.OperatorToken != ""
 		canEdit := !authRequired || cc.IsOperator
 		a.renderLineageHistoryHTML(w, res, canEdit)
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (a *App) handleProvisionClearance(w http.ResponseWriter, r *http.Request) {
-	var in ProvisionClearanceInput
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	res, err := a.toolbox.ExecProvisionClearance(r.Context(), in)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (a *App) handleRotateLattice(w http.ResponseWriter, r *http.Request) {
-	var in RotateLatticeInput
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	res, err := a.toolbox.ExecRotateLattice(r.Context(), in)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (a *App) handleCompactProve(w http.ResponseWriter, r *http.Request) {
-	shard := strings.TrimSpace(r.PathValue("shard"))
-	seq, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("seq")), 10, 64)
-	if err != nil || seq <= 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid seq"})
-		return
-	}
-	res, err := a.toolbox.ExecCompactProve(r.Context(), CompactProveInput{Shard: shard, Seq: seq})
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (a *App) handleConsistencyProof(w http.ResponseWriter, r *http.Request) {
-	shard := strings.TrimSpace(r.PathValue("shard"))
-	fromN, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("fromN")), 10, 64)
-	if err != nil || fromN < 0 {
-		fromN = 0
-	}
-	toN := int64(-1)
-	if raw := strings.TrimSpace(r.URL.Query().Get("toN")); raw != "" {
-		if v, pErr := strconv.ParseInt(raw, 10, 64); pErr == nil {
-			toN = v
-		}
-	}
-	res, err := a.toolbox.ExecConsistencyProof(r.Context(), ConsistencyProofInput{Shard: shard, FromN: fromN, ToN: toN})
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -413,26 +335,6 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, ver)
-}
-
-func (a *App) handleShardPack(w http.ResponseWriter, r *http.Request) {
-	shard := r.PathValue("shard")
-	res, err := a.mem.ExportShardPackAuthorized(r.Context(), shard, policy.Principal{Type: "Agent", ID: "owner", Level: 100}, "disclose", false)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if a.denyList != nil && res != nil && res.RootHex != "" {
-		if reason, blocked := a.denyList.Check(policy.DenyKindRoot, res.RootHex); blocked {
-			a.denyList.WriteHTTP451(w, reason)
-			return
-		}
-		if reason, blocked := a.denyList.Check(policy.DenyKindSHA256, res.RootHex); blocked {
-			a.denyList.WriteHTTP451(w, reason)
-			return
-		}
-	}
-	writeJSON(w, http.StatusOK, res)
 }
 
 func (a *App) handleAgentCard(w http.ResponseWriter, r *http.Request) {

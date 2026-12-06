@@ -322,19 +322,6 @@ func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.Handle("DELETE /v1/runtime/invocations/{id}", a.withOperatorAuth(http.HandlerFunc(a.handleKillInvocation)))
 }
 
-func (a *App) handleTopicsCluster(w http.ResponseWriter, r *http.Request) {
-	topic := strings.TrimSpace(r.URL.Query().Get("topic"))
-	hint := strings.TrimSpace(r.URL.Query().Get("hint"))
-	var matcher market.Matcher
-	var peerTopics []string
-	if a.broker != nil {
-		matcher = a.broker.Matcher()
-		peerTopics = a.broker.ActiveNetworkTopics() //nolint:contextcheck // ActiveNetworkTopics has no ctx
-	}
-	res := market.ClassifyTopicWithPeers(r.Context(), matcher, topic, hint, peerTopics)
-	writeJSON(w, http.StatusOK, res)
-}
-
 func (a *App) handleListPolicies(w http.ResponseWriter, _ *http.Request) {
 	list, err := a.mem.DB().ListOperatorPolicies() //nolint:contextcheck // store.DB.ListOperatorPolicies has no context parameter
 	if err != nil {
@@ -378,23 +365,6 @@ func (a *App) handleAutomationKill(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "killSwitch": in.Enabled})
 }
 
-func (a *App) handleAutonomyStatus(w http.ResponseWriter, _ *http.Request) {
-	resp := map[string]any{"ok": true}
-	if a.watchdog != nil {
-		resp["watchdog"] = a.watchdog.Status()
-	}
-	if a.broker != nil && a.broker.Subscriptions() != nil {
-		resp["subscriptions"] = a.broker.Subscriptions().Status()
-	}
-	if a.mkt != nil && a.mkt.Policy() != nil {
-		resp["policyAutonomy"] = a.mkt.Policy().AutonomyConfig()
-	}
-	if a.backupMgr != nil {
-		resp["backup"] = a.backupMgr.Status()
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
 func (a *App) handleAutonomyBackup(w http.ResponseWriter, r *http.Request) {
 	if a.backupMgr == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "backup sink not configured (set NEKTAR_BACKUP_DIR or NEKTAR_BACKUP_BSTORE_URL)"})
@@ -407,43 +377,6 @@ func (a *App) handleAutonomyBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	a.BroadcastDashboardEvent("backup_completed")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res, "status": a.backupMgr.Status()})
-}
-
-func (a *App) handleAutonomySubscribe(w http.ResponseWriter, r *http.Request) {
-	var in market.SubscribePeerRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if a.broker == nil || a.broker.Subscriptions() == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "subscription supervisor unavailable"})
-		return
-	}
-	sub, err := a.broker.Subscriptions().SubscribePeer(r.Context(), in)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		return
-	}
-	a.BroadcastDashboardEvent("subscription_activated")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "subscription": sub, "supervisor": a.broker.Subscriptions().Status()})
-}
-
-func (a *App) handleAutonomyConfig(w http.ResponseWriter, r *http.Request) {
-	var in market.PolicyAutonomyConfig
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if a.mkt == nil || a.mkt.Policy() == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "market policy unavailable"})
-		return
-	}
-	if err := a.mkt.Policy().SetAutonomyConfig(in); err != nil { //nolint:contextcheck // market.Policy.SetAutonomyConfig has no context parameter
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	a.BroadcastDashboardEvent("autonomy_config_updated")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "policyAutonomy": a.mkt.Policy().AutonomyConfig()})
 }
 
 func (a *App) handleAutonomyReset(w http.ResponseWriter, _ *http.Request) {

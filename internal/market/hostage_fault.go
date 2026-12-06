@@ -276,19 +276,22 @@ func (e *Engine) finalizeAndBroadcastUnilateralFault(
 	if err != nil {
 		return "", err
 	}
-	if broadcast {
-		if br := e.getBroker(); br != nil {
-			doms := domains
-			if len(doms) == 0 {
-				doms = []string{"ops"}
-			}
-			br.spawnTracked(10*time.Second, func(pCtx context.Context) { //nolint:contextcheck // broker tracked goroutine
-				if err := br.PublishAttestation(pCtx, att, doms); err != nil {
-					log.Printf("market: publish unilateral fault attestation %s: %v", att.AttestHash, err)
-				}
-			})
-		}
+	if !broadcast {
+		return tok, nil
 	}
+	br := e.getBroker()
+	if br == nil {
+		return tok, nil
+	}
+	doms := domains
+	if len(doms) == 0 {
+		doms = []string{"ops"}
+	}
+	br.spawnTracked(10*time.Second, func(pCtx context.Context) { //nolint:contextcheck // broker tracked goroutine
+		if err := br.PublishAttestation(pCtx, att, doms); err != nil {
+			log.Printf("market: publish unilateral fault attestation %s: %v", att.AttestHash, err)
+		}
+	})
 	return tok, nil
 }
 

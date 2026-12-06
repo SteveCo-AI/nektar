@@ -76,12 +76,12 @@ func dialDesktopWalletResolved(ctx context.Context, originator, baseURL string, 
 	if !isLoopbackTCPReachable(ctx, resolvedURL, 250*time.Millisecond) {
 		// Fall back to localhost:3321 (covers IPv6 [::1] binds on Windows/macOS) when default IPv4 127.0.0.1 is closed.
 		altURL := "http://localhost:3321"
-		if (!explicit || strings.EqualFold(strings.TrimRight(baseURL, "/"), DefaultDesktopWireURL)) &&
-			wirewallet.CheckURL(altURL) == nil && isLoopbackTCPReachable(ctx, altURL, 250*time.Millisecond) {
-			resolvedURL = altURL
-		} else {
+		canFallback := (!explicit || strings.EqualFold(strings.TrimRight(baseURL, "/"), DefaultDesktopWireURL)) &&
+			wirewallet.CheckURL(altURL) == nil && isLoopbackTCPReachable(ctx, altURL, 250*time.Millisecond)
+		if !canFallback {
 			return nil, "", baseURL, fmt.Errorf("desktop wallet %s unreachable (TCP connect failed)", baseURL)
 		}
+		resolvedURL = altURL
 	}
 
 	probeTimeout := min(timeout, 2*time.Second)

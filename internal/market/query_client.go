@@ -451,28 +451,7 @@ func (b *Broker) collectFallbackQueryCandidates(ctx context.Context, req Fallbac
 	wantMinGrade := nmu.NormalizeGrade(req.MinGrade)
 	wantDomSet := buildFallbackDomainSet(req)
 	peers := b.disc.Peers()
-	peerPubs := make([]string, 0, len(peers))
-	for _, p := range peers {
-		if pub := strings.ToLower(strings.TrimSpace(p.Pub)); pub != "" && pub != selfPub {
-			peerPubs = append(peerPubs, pub)
-		}
-	}
-	if len(peerPubs) > 0 {
-		b.SyncAttestationsForSubjects(ctx, nil, peerPubs)
-	}
-	var tEval *reputation.TrustEvaluation
-	var sellerVecs map[string]reputation.Vector6D
-	if b.mem != nil && b.mem.DB() != nil {
-		netName := activeMarketNet(b.mem.Chain())
-		var contradictions []reputation.ContradictionRecord
-		if b.engine != nil {
-			contradictions = b.engine.loadPersistedContradictions()
-		}
-		tEval, sellerVecs, _ = EvaluateTrustForNetOntology(
-			b.mem.DB(), netName, b.PubHex(), reputation.NormalizeOntologyID(wantOnt),
-			pol, nil, contradictions,
-		)
-	}
+	tEval, sellerVecs := b.syncAndEvalFallbackTrust(ctx, wantOnt, pol, selfPub, peers)
 	var cands []queryCandidate
 	for _, p := range peers {
 		pub := strings.ToLower(strings.TrimSpace(p.Pub))
@@ -485,26 +464,65 @@ func (b *Broker) collectFallbackQueryCandidates(ctx context.Context, req Fallbac
 		if tEval != nil && tEval.SybilOrSlashed[pub] {
 			continue
 		}
-		preferred := pol.IsPreferredSeller(pub)
-		var repScore float64
-		if sellerVecs != nil {
-			if v, ok := sellerVecs[pub]; ok {
-				if v.EigenTrustBP > 0 {
-					repScore = float64((v.CompositeBP * v.EigenTrustBP) / reputation.MaxBP)
-				} else if v.DirectDeals > 0 {
-					repScore = float64(v.CompositeBP)
-				}
-			}
-		}
-		if tEval != nil && tEval.TrustedSellers[pub] {
-			repScore += 2000
-		}
 		cands = appendPeerQueryCandidates(cands, p, fallbackPeerFilter{
-			pub: pub, repScore: repScore, preferred: preferred, capSats: capSats,
-			wantOnt: wantOnt, wantMinGrade: wantMinGrade, wantDomSet: wantDomSet,
+			pub:          pub,
+			repScore:     fallbackPeerRepScore(pub, tEval, sellerVecs),
+			preferred:    pol.IsPreferredSeller(pub),
+			capSats:      capSats,
+			wantOnt:      wantOnt,
+			wantMinGrade: wantMinGrade,
+			wantDomSet:   wantDomSet,
 		})
 	}
 	return cands
+}
+
+func (b *Broker) syncAndEvalFallbackTrust(
+	ctx context.Context,
+	wantOnt string,
+	pol *Policy,
+	selfPub string,
+	peers []discovery.PeerInfo,
+) (*reputation.TrustEvaluation, map[string]reputation.Vector6D) {
+	peerPubs := make([]string, 0, len(peers))
+	for _, p := range peers {
+		if pub := strings.ToLower(strings.TrimSpace(p.Pub)); pub != "" && pub != selfPub {
+			peerPubs = append(peerPubs, pub)
+		}
+	}
+	if len(peerPubs) > 0 {
+		b.SyncAttestationsForSubjects(ctx, nil, peerPubs)
+	}
+	if b.mem == nil || b.mem.DB() == nil {
+		return nil, nil
+	}
+	netName := activeMarketNet(b.mem.Chain())
+	var contradictions []reputation.ContradictionRecord
+	if b.engine != nil {
+		contradictions = b.engine.loadPersistedContradictions()
+	}
+	tEval, sellerVecs, _ := EvaluateTrustForNetOntology(
+		b.mem.DB(), netName, b.PubHex(), reputation.NormalizeOntologyID(wantOnt),
+		pol, nil, contradictions,
+	)
+	return tEval, sellerVecs
+}
+
+func fallbackPeerRepScore(pub string, tEval *reputation.TrustEvaluation, sellerVecs map[string]reputation.Vector6D) float64 {
+	var repScore float64
+	if sellerVecs != nil {
+		if v, ok := sellerVecs[pub]; ok {
+			if v.EigenTrustBP > 0 {
+				repScore = float64((v.CompositeBP * v.EigenTrustBP) / reputation.MaxBP)
+			} else if v.DirectDeals > 0 {
+				repScore = float64(v.CompositeBP)
+			}
+		}
+	}
+	if tEval != nil && tEval.TrustedSellers[pub] {
+		repScore += 2000
+	}
+	return repScore
 }
 
 func buildFallbackDomainSet(req FallbackRecallRequest) map[string]bool {

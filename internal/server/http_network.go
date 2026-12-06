@@ -207,45 +207,10 @@ func (tb *Toolbox) ExecSwitchNetwork(_ context.Context, in SwitchNetworkInput) (
 	wantStart := !isolated && (in.Start == nil || *in.Start)
 	var startErr string
 	if !daemonLive && wantStart {
-		if exePath, eErr := os.Executable(); eErr == nil && exePath != "" {
-			upArgs := []string{"up", "--network", raw, "--no-open", "--no-dock", "--json"}
-			if raw == "main" {
-				upArgs = append(upArgs, "--confirm", "I_UNDERSTAND")
-			}
-			sCtx, sCancel := context.WithTimeout(context.Background(), 20*time.Second)
-			cmd := exec.CommandContext(sCtx, exePath, upArgs...)
-			cmd.Env = os.Environ()
-			if outBytes, runErr := cmd.CombinedOutput(); runErr != nil {
-				startErr = strings.TrimSpace(string(outBytes))
-				if startErr == "" {
-					startErr = runErr.Error()
-				}
-			}
-			sCancel()
-			daemonLive = probeLocalSiblingHealth(spec.DefaultHTTPPort, raw)
-		}
+		daemonLive, startErr = autoStartSiblingDaemon(ctx, raw, spec.DefaultHTTPPort)
 	}
 	if !isolated {
-		// Re-dock installed AI apps onto the newly selected network's deterministic port & token.
-		if exePath, eErr := os.Executable(); eErr == nil && exePath != "" {
-			home, _ := os.UserHomeDir()
-			tok, _, _ := ResolveOrGenerateTokens(targetDir, os.Getenv("NEKTAR_API_TOKEN"), os.Getenv("NEKTAR_OPERATOR_TOKEN"), false)
-			if info, ok := DetectLiveDaemon(targetDir); ok && info != nil {
-				if info.URL != "" {
-					targetURL = info.URL
-				}
-				if info.AuthToken != "" {
-					tok = info.AuthToken
-				}
-				_ = WriteActiveDaemonPointer("", targetDir, *info)
-			}
-			_ = dock.Apply(dock.Options{
-				Home:    home,
-				ExePath: exePath,
-				LiveURL: targetURL,
-				Token:   tok,
-			}, []string{"auto"})
-		}
+		targetURL = redockOnNetworkSwitch(targetDir, targetURL)
 	}
 	if tb.sessionAudit != nil {
 		_, _ = tb.sessionAudit.AppendEvent("network_switch", map[string]any{

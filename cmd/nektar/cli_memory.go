@@ -439,45 +439,7 @@ func isCapsuleFileOnDisk(p string) bool {
 
 func verifyReceiptCLI(tok, dataDir, netName string) error {
 	if info, ok := detectDaemon(dataDir, netName); ok && info != nil {
-		out, err := callLiveTool(info, "verifyReceipt", map[string]any{"token": tok})
-		used := info
-		explicitScope := strings.TrimSpace(dataDir) != "" || strings.TrimSpace(netName) != ""
-		allLive := detectAllLiveDaemons()
-		if !explicitScope && (err != nil || !verifyResultOK(out)) {
-			for _, alt := range allLive {
-				if alt == nil || strings.EqualFold(strings.TrimRight(alt.URL, "/"), strings.TrimRight(info.URL, "/")) {
-					continue
-				}
-				if altOut, altErr := callLiveTool(alt, "verifyReceipt", map[string]any{"token": tok}); altErr == nil && verifyResultOK(altOut) {
-					out, err, used = altOut, nil, alt
-					break
-				}
-			}
-		}
-		if err != nil {
-			return err
-		}
-		if m, isMap := out.(map[string]any); isMap {
-			m["verifiedBy"] = map[string]any{
-				"network":   used.Network,
-				"daemonUrl": used.URL,
-				"dataDir":   used.DataDir,
-			}
-			var others []map[string]any
-			for _, d := range allLive {
-				if d != nil && !strings.EqualFold(strings.TrimRight(d.URL, "/"), strings.TrimRight(used.URL, "/")) {
-					others = append(others, map[string]any{
-						"network":   d.Network,
-						"daemonUrl": d.URL,
-						"dataDir":   d.DataDir,
-					})
-				}
-			}
-			if len(others) > 0 {
-				m["otherRunningDaemons"] = others
-			}
-		}
-		return printJSON(out)
+		return verifyReceiptViaLiveDaemon(info, tok, dataDir, netName)
 	}
 	ctx := context.Background()
 	rt, err := openRuntime(ctx, netName, dataDir, DefaultLocalPort)
@@ -490,6 +452,63 @@ func verifyReceiptCLI(tok, dataDir, netName string) error {
 		return err
 	}
 	return printJSON(res)
+}
+
+func verifyReceiptViaLiveDaemon(info *server.DaemonInfo, tok, dataDir, netName string) error {
+	out, err := callLiveTool(info, "verifyReceipt", map[string]any{"token": tok})
+	used := info
+	explicitScope := strings.TrimSpace(dataDir) != "" || strings.TrimSpace(netName) != ""
+	allLive := detectAllLiveDaemons()
+	if !explicitScope && (err != nil || !verifyResultOK(out)) {
+		if altOut, altUsed, ok := verifyReceiptOnSiblingDaemons(allLive, info.URL, tok); ok {
+			out, err, used = altOut, nil, altUsed
+		}
+	}
+	if err != nil {
+		return err
+	}
+	annotateVerifyReceiptDaemons(out, used, allLive)
+	return printJSON(out)
+}
+
+func verifyReceiptOnSiblingDaemons(allLive []*server.DaemonInfo, skipURL, tok string) (any, *server.DaemonInfo, bool) {
+	normSkip := strings.TrimRight(skipURL, "/")
+	for _, alt := range allLive {
+		if alt == nil || strings.EqualFold(strings.TrimRight(alt.URL, "/"), normSkip) {
+			continue
+		}
+		if altOut, altErr := callLiveTool(alt, "verifyReceipt", map[string]any{"token": tok}); altErr == nil && verifyResultOK(altOut) {
+			return altOut, alt, true
+		}
+	}
+	return nil, nil, false
+}
+
+func annotateVerifyReceiptDaemons(out any, used *server.DaemonInfo, allLive []*server.DaemonInfo) {
+	m, isMap := out.(map[string]any)
+	if !isMap || used == nil {
+		return
+	}
+	m["verifiedBy"] = map[string]any{
+		"network":   used.Network,
+		"daemonUrl": used.URL,
+		"dataDir":   used.DataDir,
+	}
+	normUsed := strings.TrimRight(used.URL, "/")
+	var others []map[string]any
+	for _, d := range allLive {
+		if d == nil || strings.EqualFold(strings.TrimRight(d.URL, "/"), normUsed) {
+			continue
+		}
+		others = append(others, map[string]any{
+			"network":   d.Network,
+			"daemonUrl": d.URL,
+			"dataDir":   d.DataDir,
+		})
+	}
+	if len(others) > 0 {
+		m["otherRunningDaemons"] = others
+	}
 }
 
 func verifyResultOK(raw any) bool {

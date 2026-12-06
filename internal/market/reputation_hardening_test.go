@@ -376,7 +376,6 @@ func TestPureBuyerSyncAttestationsBlocksSlashedSeller(t *testing.T) {
 
 	victimEng := NewEngine(victimMem, DefaultPolicy())
 	badSellerEng := NewEngine(badSellerMem, DefaultPolicy())
-	pureBuyerEng := NewEngine(pureBuyerMem, DefaultPolicy())
 	badSellerPub := badSellerEng.salePubHex()
 
 	// Victim pays bad seller and produces a signed DLEQ unilateral fault attestation.

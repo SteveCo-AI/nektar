@@ -24,6 +24,7 @@
   let desktopProbe = $state<DesktopProbeState | null>(null)
   let desktopChecking = $state(false)
   let copiedInlineAddr = $state(false)
+  let showRules = $state(false)
   let showAdvanced = $state(false)
   let lastPulseSeq = 0
 
@@ -43,6 +44,35 @@
   const totalBasketSats = $derived(s.treasury.basketLockedSats ?? baskets.reduce((acc, b) => acc + b.totalSats, 0))
   const killSwitchOn = $derived(Boolean(s.autonomy?.killSwitch))
   const activePolicies = $derived((s.settings?.policies ?? []).filter((p) => p.active && !p.revokedAt))
+
+  type PolicyGroup = {
+    key: string
+    ids: string[]
+    roles: string
+    dealCap: number
+    dayCap: number
+    zcCap: number
+    conf: string
+    topics: string
+  }
+
+  // Deduplicate identical active rules so repeated saves never flood the UI.
+  const uniquePolicies = $derived.by((): PolicyGroup[] => {
+    const map = new Map<string, PolicyGroup>()
+    for (const p of activePolicies) {
+      const roles = (p.policy?.roles ?? []).join(' + ') || 'Active rule'
+      const dealCap = policyLimit(p.policy?.limits, 'maxPerDeal', 'max_sats_per_deal')
+      const dayCap = policyLimit(p.policy?.limits, 'maxPerDay', 'max_sats_per_day')
+      const zcCap = policyLimit(p.policy?.limits, 'zeroConfMax', 'zero_conf_max_sats')
+      const conf = policyConfidencePct(p.policy?.aiMatching)
+      const topics = p.policy?.domains?.length ? p.policy.domains.join(', ') : 'Any'
+      const key = `${roles}|${dealCap}|${dayCap}|${zcCap}|${conf}|${topics}`
+      const existing = map.get(key)
+      if (existing) existing.ids.push(p.policyId)
+      else map.set(key, { key, ids: [p.policyId], roles, dealCap, dayCap, zcCap, conf, topics })
+    }
+    return Array.from(map.values())
+  })
 
   function policyLimit(limits: Record<string, number> | undefined, camel: string, snake: string): number {
     if (!limits) return 0
@@ -113,21 +143,6 @@
     const myNet = s.network.toLowerCase()
     return (dtNet === 'main' || dtNet === 'mainnet') !== (myNet === 'main' || myNet === 'mainnet')
   })
-
-  async function claimTestnetFaucet() {
-    busy = true
-    try {
-      const r = await fetch('/v1/onboard/faucet', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
-      const j = (await r.json().catch(() => ({}))) as { sats?: number; txid?: string; error?: string }
-      if (!r.ok) onToast(j.error ?? `Faucet unavailable (${r.status})`, true)
-      else {
-        onToast(`Claimed ${fmtSats(j.sats ?? 0)} free Testnet sats ✓`)
-        await refreshAll()
-      }
-    } finally {
-      busy = false
-    }
-  }
 
   onMount(() => {
     void loadActions()
@@ -258,11 +273,21 @@
     }
   }
 
-  async function revokePolicy(id: string) {
-    const r = await operatorFetch('DELETE', `/v1/policies/${encodeURIComponent(id)}`, undefined, 'Revoke spending rule')
-    if (r && r.ok) {
-      onToast('Rule revoked')
-      await onRefresh()
+  async function revokePolicyGroup(ids: string[]) {
+    busy = true
+    try {
+      let revoked = 0
+      for (const id of ids) {
+        const r = await operatorFetch('DELETE', `/v1/policies/${encodeURIComponent(id)}`, undefined, 'Revoke spending rule')
+        if (!r) return
+        if (r.ok) revoked += 1
+      }
+      if (revoked > 0) {
+        onToast(revoked === 1 ? 'Rule revoked' : `${revoked} duplicate rules revoked`)
+        await onRefresh()
+      }
+    } finally {
+      busy = false
     }
   }
 </script>
@@ -347,11 +372,6 @@
                 ></span>
               {/if}
             </button>
-            {#if s.network === 'testnet' && s.treasury.sats === 0}
-              <button type="button" class="btn-pri sm" onclick={() => void claimTestnetFaucet()} disabled={busy}>
-                {busy ? 'Claiming…' : 'Free Testnet sats'}
-              </button>
-            {/if}
           {/if}
           <button type="button" class="btn-sec sm" onclick={() => void syncWallet(false)} disabled={busy}>{busy ? 'Checking…' : 'Check deposits'}</button>
         </div>
@@ -365,12 +385,6 @@
                 <span class="mut sm-txt">{p.reason}</span>
               </div>
             {/each}
-          </div>
-        {/if}
-
-        {#if s.treasury.spendGuard && s.treasury.spendGuard.maxPerDay > 0}
-          <div class="guard-line num">
-            Daily spend: {fmtCompactSats(s.treasury.spendGuard.spentToday)} / {fmtCompactSats(s.treasury.spendGuard.maxPerDay)} sats
           </div>
         {/if}
       </section>
@@ -394,39 +408,18 @@
         {onConfirm}
       />
 
-      <!-- Spending Limits & Active Policy (Always Visible Live Values) -->
+      <!-- Spending Limits & Active Policy (Single Source of Truth — Zero Duplication) -->
       <section class="panel">
         <div class="phead">
           <h2>Spending limits &amp; policy</h2>
-          <span class="mut sm-txt">{activePolicies.length} active {activePolicies.length === 1 ? 'rule' : 'rules'}</span>
+          {#if activePolicies.length > 0}
+            <span class="ok sm-txt">● Active</span>
+          {:else}
+            <span class="amber sm-txt">Not armed</span>
+          {/if}
         </div>
 
-        {#if activePolicies.length > 0}
-          <div class="rules-list">
-            {#each activePolicies as p (p.policyId)}
-              {@const dealCap = policyLimit(p.policy?.limits, 'maxPerDeal', 'max_sats_per_deal')}
-              {@const dayCap = policyLimit(p.policy?.limits, 'maxPerDay', 'max_sats_per_day')}
-              {@const zcCap = policyLimit(p.policy?.limits, 'zeroConfMax', 'zero_conf_max_sats')}
-              {@const conf = policyConfidencePct(p.policy?.aiMatching)}
-              <div class="rule-card">
-                <div class="rule-row">
-                  <strong class="rule-role">{p.policy?.roles?.join(' + ') || 'Active rule'}</strong>
-                  <button type="button" class="link-btn danger" onclick={() => void revokePolicy(p.policyId)}>Revoke</button>
-                </div>
-                <div class="pol-vals num">
-                  <span><b>{fmtSats(dealCap)}</b> / deal</span>
-                  <span><b>{fmtSats(dayCap)}</b> / day</span>
-                  <span><b>{fmtSats(zcCap)}</b> 0-conf</span>
-                  {#if conf}<span>AI ≥ <b>{conf}</b></span>{/if}
-                </div>
-                <div class="sm-txt mut">
-                  Topics: {p.policy?.domains?.length ? p.policy.domains.join(', ') : 'Any'}
-                  {#if p.approvedBy} · by {p.approvedBy}{/if}
-                </div>
-              </div>
-            {/each}
-          </div>
-        {:else}
+        {#if activePolicies.length === 0}
           <div class="no-policy-box sm-txt">
             No autonomous trading policy armed yet — trades pause for manual approval until you save a policy below.
           </div>
@@ -434,7 +427,7 @@
 
         {#if s.treasury.spendGuard}
           <div class="sg-strip num">
-            <div><span class="mut">SpendGuard today</span><strong>{fmtCompactSats(s.treasury.spendGuard.spentToday)} sats</strong></div>
+            <div><span class="mut">Spent today</span><strong>{fmtCompactSats(s.treasury.spendGuard.spentToday)} sats</strong></div>
             <div><span class="mut">Hard daily cap</span><strong>{fmtCompactSats(s.treasury.spendGuard.maxPerDay)} sats</strong></div>
             <div><span class="mut">Max fee / tx</span><strong>{fmtCompactSats(s.treasury.spendGuard.maxFee)} sats</strong></div>
           </div>
@@ -483,13 +476,43 @@
         </div>
 
         <div class="lim-foot">
-          <span class="sm-txt mut">
-            {activePolicies.length > 0 ? 'Edit any value above and click Save to update.' : 'Pick a preset or enter custom caps, then Save.'}
-          </span>
+          {#if uniquePolicies.length > 0}
+            <button type="button" class="link-btn" onclick={() => (showRules = !showRules)}>
+              {showRules
+                ? 'Hide active rules ▾'
+                : `Manage active rules (${uniquePolicies.length}${activePolicies.length > uniquePolicies.length ? ` unique · ${activePolicies.length} total` : ''}) ▸`}
+            </button>
+          {:else}
+            <span class="sm-txt mut">Pick a preset or enter caps, then save.</span>
+          {/if}
           <button type="button" class="btn-pri sm" disabled={busy} onclick={saveLimits}>
             {activePolicies.length > 0 ? 'Update policy' : 'Save policy'}
           </button>
         </div>
+
+        {#if showRules && uniquePolicies.length > 0}
+          <div class="rules-list">
+            {#each uniquePolicies as g (g.key)}
+              <div class="rule-card">
+                <div class="rule-row">
+                  <strong class="rule-role">
+                    {g.roles}{#if g.ids.length > 1} <span class="mut num">×{g.ids.length}</span>{/if}
+                  </strong>
+                  <button type="button" class="link-btn danger" disabled={busy} onclick={() => void revokePolicyGroup(g.ids)}>
+                    {g.ids.length > 1 ? `Revoke all (${g.ids.length})` : 'Revoke'}
+                  </button>
+                </div>
+                <div class="pol-vals num">
+                  <span><b>{fmtSats(g.dealCap)}</b> / deal</span>
+                  <span><b>{fmtSats(g.dayCap)}</b> / day</span>
+                  <span><b>{fmtSats(g.zcCap)}</b> 0-conf</span>
+                  {#if g.conf}<span>AI ≥ <b>{g.conf}</b></span>{/if}
+                  <span class="mut">Topics: {g.topics}</span>
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
       </section>
 
       <!-- Collapsed Advanced UTXO/Baskets Disclosure -->

@@ -143,6 +143,16 @@ func ApprovePolicyPresetSigned(
 		}
 	}
 	if db != nil {
+		if existing, lErr := db.ListOperatorPolicies(); lErr == nil { //nolint:contextcheck // store.DB.ListOperatorPolicies does not accept context.Context
+			for _, p := range existing {
+				if p.Active && p.RevokedAt == 0 && p.PolicyHash == rec.PolicyHash {
+					if pol != nil {
+						_ = SyncPolicyFromDB(db, pol)
+					}
+					return p, nil
+				}
+			}
+		}
 		if err := db.SaveOperatorPolicy(rec); err != nil { //nolint:contextcheck // store.DB.SaveOperatorPolicy does not accept context.Context
 			return store.OperatorPolicyRecord{}, err
 		}
@@ -247,6 +257,16 @@ func ApprovePolicyCustom(
 		return store.OperatorPolicyRecord{}, err
 	}
 	if db != nil {
+		if existing, lErr := db.ListOperatorPolicies(); lErr == nil { //nolint:contextcheck // store.DB.ListOperatorPolicies does not accept context.Context
+			for _, p := range existing {
+				if p.Active && p.RevokedAt == 0 && p.PolicyHash == rec.PolicyHash {
+					if pol != nil {
+						_ = SyncPolicyFromDB(db, pol)
+					}
+					return p, nil
+				}
+			}
+		}
 		if err := db.SaveOperatorPolicy(rec); err != nil { //nolint:contextcheck // store.DB.SaveOperatorPolicy does not accept context.Context
 			return store.OperatorPolicyRecord{}, err
 		}

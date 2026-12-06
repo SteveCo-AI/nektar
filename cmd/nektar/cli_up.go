@@ -511,11 +511,6 @@ func resolveOpenDashURL(info *server.DaemonInfo) (string, bool) {
 	return dashURL, false
 }
 
-func resolvePairedDashURL(info *server.DaemonInfo) string {
-	u, _ := resolveOpenDashURL(info)
-	return u
-}
-
 func desktopNetworkMatches(nodeNet, desktopNet string) bool {
 	if strings.TrimSpace(desktopNet) == "" {
 		return true

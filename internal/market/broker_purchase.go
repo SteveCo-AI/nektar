@@ -577,24 +577,45 @@ func (b *Broker) buildSignedPurchaseReceipt(ctx context.Context, req PurchaseReq
 	}
 	// Populate derived BRC-29 (or Rúnar DisclosureSale escrow) PayeePub + PayeeSig proof-of-control so
 	// third-party reputation verifiers can cryptographically bind Outputs[PaymentOutputIndex] to this seller.
-	if b.mem != nil && b.mem.Chain() != nil {
-		if req.DerivationPrefix != "" && req.DerivationSuffix != "" {
-			senderKey := strings.TrimSpace(req.SenderIdentityKey)
-			if senderKey == "" {
-				senderKey = strings.TrimSpace(req.BuyerPub)
-			}
-			if digest, dErr := DealReceiptDigest(dr); dErr == nil && senderKey != "" {
-				if pPub, pSig, pErr := b.mem.Chain().SignBRC29PayeeDigest(ctx, senderKey, req.DerivationPrefix, req.DerivationSuffix, digest); pErr == nil {
-					dr.PayeePub = pPub
-					dr.PayeeSig = pSig
-				}
-			}
-		} else if req.EscrowMode && strings.TrimSpace(req.EscrowSellerPKH) != "" {
-			b.attachEscrowPayeeProof(ctx, sellerSignPub, req.EscrowSellerPKH, &dr)
-		}
-	}
+	b.attachReceiptPayeeProof(ctx, sellerSignPub, req.BuyerPub, req.DerivationPrefix, req.DerivationSuffix, req.SenderIdentityKey, req.EscrowMode, req.EscrowSellerPKH, &dr)
 	raw, _ := json.Marshal(dr)
 	return &dr, raw
+}
+
+func (b *Broker) attachReceiptPayeeProof(
+	ctx context.Context,
+	sellerSignPub, buyerPub, derivPrefix, derivSuffix, senderKey string,
+	isEscrow bool,
+	escrowSellerPKH string,
+	dr *DealReceipt,
+) {
+	if b == nil || b.mem == nil || b.mem.Chain() == nil || dr == nil {
+		return
+	}
+	if isEscrow {
+		if strings.TrimSpace(escrowSellerPKH) != "" {
+			b.attachEscrowPayeeProof(ctx, sellerSignPub, escrowSellerPKH, dr)
+		}
+		return
+	}
+	if strings.TrimSpace(derivPrefix) == "" || strings.TrimSpace(derivSuffix) == "" {
+		return
+	}
+	sender := strings.TrimSpace(senderKey)
+	if sender == "" {
+		sender = strings.TrimSpace(buyerPub)
+	}
+	if sender == "" {
+		return
+	}
+	digest, dErr := DealReceiptDigest(*dr)
+	if dErr != nil {
+		return
+	}
+	if pPub, pSig, pErr := b.mem.Chain().SignBRC29PayeeDigest(ctx, sender, derivPrefix, derivSuffix, digest); pErr == nil {
+		dr.PayeePub = pPub
+		dr.PayeeSig = pSig
+	}
 }
 
 func (b *Broker) attachEscrowPayeeProof(ctx context.Context, sellerSignPub, escrowSellerPKH string, dr *DealReceipt) {

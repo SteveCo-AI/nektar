@@ -698,31 +698,7 @@ func EvaluateTrustForNetOntology(
 	sellerVecs := make(map[string]reputation.Vector6D)
 	var allRoleVecs []reputation.Vector6D
 	if db != nil {
-		sRows, err := db.ListReputation6DForRole(normNet, ont, store.RepSubjectSeller, 500)
-		if err == nil && len(sRows) == 0 {
-			var rErr error
-			sellerVecs, rErr = RecomputeReputationForNetOntology(db, normNet, selfPub, ont, pinnedMap)
-			if rErr != nil {
-				log.Printf("market: hydrate reputation %s: %v", ont, rErr)
-			}
-			curEpoch = db.TrustEpoch()
-			for _, v := range sellerVecs {
-				allRoleVecs = append(allRoleVecs, v)
-			}
-		} else if err == nil {
-			for _, r := range sRows {
-				v := rep6DRowToVector(r)
-				sellerVecs[r.SubjectPub] = v
-				allRoleVecs = append(allRoleVecs, v)
-			}
-		}
-		if bRows, bErr := db.ListReputation6DForRole(normNet, ont, store.RepSubjectBuyer, 500); bErr == nil {
-			for _, r := range bRows {
-				allRoleVecs = append(allRoleVecs, rep6DRowToVector(r))
-			}
-		}
-		lineage, _ := loadLineageAndCounterProofs(db, normNet)
-		contradictions = lineage.ExpandContradictions(contradictions)
+		sellerVecs, allRoleVecs, curEpoch, contradictions = loadTrustScopeState(db, normNet, selfPub, ont, pinnedMap, curEpoch, contradictions)
 	}
 
 	eval, err := reputation.EvaluateMangleTrust(ont, allRoleVecs, bonds, contradictions, preferred, blocked, reputation.TrustThresholds{})
@@ -735,6 +711,42 @@ func EvaluateTrustForNetOntology(
 		db.SetCachedTrust(cacheKey, cachedTrustEvalEntry{eval: eval, vecs: vecsSnap}, curEpoch, nowMs+10_000)
 	}
 	return eval, sellerVecs, nil
+}
+
+func loadTrustScopeState(
+	db *store.DB,
+	normNet, selfPub, ont string,
+	pinnedMap map[string]bool,
+	curEpoch uint64,
+	contradictions []reputation.ContradictionRecord,
+) (map[string]reputation.Vector6D, []reputation.Vector6D, uint64, []reputation.ContradictionRecord) {
+	sellerVecs := make(map[string]reputation.Vector6D)
+	var allRoleVecs []reputation.Vector6D
+	sRows, err := db.ListReputation6DForRole(normNet, ont, store.RepSubjectSeller, 500)
+	if err == nil && len(sRows) == 0 {
+		var rErr error
+		sellerVecs, rErr = RecomputeReputationForNetOntology(db, normNet, selfPub, ont, pinnedMap)
+		if rErr != nil {
+			log.Printf("market: hydrate reputation %s: %v", ont, rErr)
+		}
+		curEpoch = db.TrustEpoch()
+		for _, v := range sellerVecs {
+			allRoleVecs = append(allRoleVecs, v)
+		}
+	} else if err == nil {
+		for _, r := range sRows {
+			v := rep6DRowToVector(r)
+			sellerVecs[r.SubjectPub] = v
+			allRoleVecs = append(allRoleVecs, v)
+		}
+	}
+	if bRows, bErr := db.ListReputation6DForRole(normNet, ont, store.RepSubjectBuyer, 500); bErr == nil {
+		for _, r := range bRows {
+			allRoleVecs = append(allRoleVecs, rep6DRowToVector(r))
+		}
+	}
+	lineage, _ := loadLineageAndCounterProofs(db, normNet)
+	return sellerVecs, allRoleVecs, curEpoch, lineage.ExpandContradictions(contradictions)
 }
 
 // LoadPersistedContradictions exposes persisted contradiction records for server trust evaluation endpoints.
@@ -755,22 +767,8 @@ func (b *Broker) SyncAttestationsForSubjects(ctx context.Context, hosts []string
 	if len(hosts) == 0 && b.disc != nil {
 		hosts = b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
 	}
-	if len(hosts) == 0 {
-		return 0
-	}
-	unique := make([]string, 0, len(subjectPubs))
-	seen := make(map[string]bool, len(subjectPubs))
-	for _, p := range subjectPubs {
-		norm := strings.ToLower(strings.TrimSpace(p))
-		if len(norm) == 66 && !seen[norm] {
-			seen[norm] = true
-			unique = append(unique, norm)
-			if len(unique) >= 16 {
-				break
-			}
-		}
-	}
-	if len(unique) == 0 {
+	unique := dedupeAttestSubjectPubs(subjectPubs, 16)
+	if len(hosts) == 0 || len(unique) == 0 {
 		return 0
 	}
 	syncCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -784,35 +782,55 @@ func (b *Broker) SyncAttestationsForSubjects(ctx context.Context, hosts []string
 		if syncCtx.Err() != nil {
 			break
 		}
-		q := bstack.MarketQuery{
-			Kind:       bstack.KindAttestation,
-			SubjectPub: sub,
-			Limit:      64,
-		}
-		for _, host := range hosts {
-			if syncCtx.Err() != nil {
-				break
-			}
-			payloads, err := b.lookupMarketPayloadsOnHost(syncCtx, host, q)
-			if err != nil {
-				continue
-			}
-			for _, mp := range payloads {
-				if mp.Kind != bstack.KindAttestation {
-					continue
-				}
-				b.dispatchVerifiedAttestation(mp.Body, myNet, nowMs, maxExpMs)
-				ingested++
-			}
-			if len(payloads) > 0 {
-				break
-			}
-		}
+		ingested += b.syncSubjectAttestationsFromHosts(syncCtx, hosts, sub, myNet, nowMs, maxExpMs)
 	}
 	if ingested > 0 {
 		b.flushDirtyReputation()
 	}
 	return ingested
+}
+
+func dedupeAttestSubjectPubs(pubs []string, maxCount int) []string {
+	unique := make([]string, 0, min(len(pubs), maxCount))
+	seen := make(map[string]bool, len(pubs))
+	for _, p := range pubs {
+		norm := strings.ToLower(strings.TrimSpace(p))
+		if len(norm) == 66 && !seen[norm] {
+			seen[norm] = true
+			unique = append(unique, norm)
+			if len(unique) >= maxCount {
+				break
+			}
+		}
+	}
+	return unique
+}
+
+func (b *Broker) syncSubjectAttestationsFromHosts(ctx context.Context, hosts []string, sub, myNet string, nowMs, maxExpMs int64) int {
+	q := bstack.MarketQuery{
+		Kind:       bstack.KindAttestation,
+		SubjectPub: sub,
+		Limit:      64,
+	}
+	for _, host := range hosts {
+		if ctx.Err() != nil {
+			return 0
+		}
+		payloads, err := b.lookupMarketPayloadsOnHost(ctx, host, q)
+		if err != nil || len(payloads) == 0 {
+			continue
+		}
+		count := 0
+		for _, mp := range payloads {
+			if mp.Kind != bstack.KindAttestation {
+				continue
+			}
+			b.dispatchVerifiedAttestation(mp.Body, myNet, nowMs, maxExpMs)
+			count++
+		}
+		return count
+	}
+	return 0
 }
 
 func rep6DRowToVector(r store.Reputation6DRow) reputation.Vector6D {

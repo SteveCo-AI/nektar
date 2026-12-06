@@ -556,21 +556,7 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
-	if execRes.Receipt != nil && p.prepPay != nil && canSignPayee && p.prepPay.pay.DerivationPrefix != "" && derivSuffix != "" {
-		senderKey := strings.TrimSpace(p.prepPay.pay.SenderIdentityKey)
-		if senderKey == "" {
-			senderKey = strings.TrimSpace(p.buyerPubHex)
-		}
-		if digest, dErr := execRes.Receipt.SignableDigest(); dErr == nil && senderKey != "" {
-			if pPub, pSig, pErr := a.mem.Chain().SignBRC29PayeeDigest(r.Context(), senderKey, p.prepPay.pay.DerivationPrefix, derivSuffix, digest); pErr == nil {
-				execRes.Receipt.PayeePubHex = pPub
-				execRes.Receipt.PayeeSigDERHex = pSig
-				if tok, tErr := execRes.Receipt.EncodeToken(); tErr == nil {
-					execRes.ReceiptToken = tok
-				}
-			}
-		}
-	}
+	a.attachHostedBoxPayeeProof(r.Context(), execRes, p.prepPay, p.buyerPubHex, derivSuffix, canSignPayee)
 	if p.prepPay != nil {
 		committedTxID, committedPaid, _, commitOK := a.commitPreparedBRC105Payment(w, r, p.prepPay)
 		if !commitOK {

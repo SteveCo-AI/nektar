@@ -306,10 +306,8 @@ type sealedBboxDelivery struct {
 
 // deliverSealedBboxEnvelope is the single canonical LightBSV `bbox` carrier delivery pipeline
 // shared by market deals, `wallet_remit`, NAT `box_call`, and NAT `box_result`:
-//  1. Prefers stock `tm_bbox_<office>` carriers minted via `bcommon/producer.Trees` (`bb\x02`).
-//  2. Falls back seamlessly (<300ms) to 0-conf ECIES `KindBboxRelay` while a fresh node awaits
-//     its first mined `bb\x02` funding tree or when a Hub disables `tm_bbox`.
-//  3. Persists to the durable SQLite `bbox_outbox` on transient failure.
+//  1. Delivers over stock `tm_bbox_<office>` carriers minted via `bcommon/producer.Trees` (`bb\x02`).
+//  2. Persists to the durable SQLite `bbox_outbox` on transient failure or while awaiting block confirmation.
 func (b *Broker) deliverSealedBboxEnvelope(ctx context.Context, d sealedBboxDelivery) error {
 	start := d.Start
 	if start.IsZero() {
@@ -321,20 +319,13 @@ func (b *Broker) deliverSealedBboxEnvelope(ctx context.Context, d sealedBboxDeli
 		}
 	}
 	fallbackOrQueue := func(cause error) error {
-		if rErr := b.sendBboxRelayFallback(ctx, d.Hosts, d.Office, d.Box, d.RecipientPub, d.EnvelopeCBOR, d.ExpiresUnix); rErr == nil {
-			observe("fallback")
-			if d.WakeOnSuccess {
-				b.WakeBbox()
-			}
-			return nil
-		}
 		observe("failed")
 		b.enqueueBboxOutbox(d.Hosts, d.Office, d.Box, d.RecipientPub, d.EnvelopeCBOR, d.ExpiresUnix)
 		return cause
 	}
 
 	if d.CheckTopicCarried && len(b.disc.CarriedTopicsWithPrefix(ctx, d.Hosts, "tm_bbox_")) == 0 {
-		return fallbackOrQueue(fmt.Errorf("market: no tm_bbox hub and 0-conf %s relay fallback failed", d.Box))
+		return fallbackOrQueue(fmt.Errorf("market: no tm_bbox hub available for %s delivery", d.Box))
 	}
 	var (
 		carrierBEEF []byte

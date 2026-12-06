@@ -301,9 +301,9 @@ func (b *Broker) drainBboxHostsWithMode(ctx context.Context, syncDirect bool) bo
 		}
 	}
 	tCancel()
-	gotAny := b.drainBboxRelayFallback(ctx, hosts, syncDirect)
+	gotAny := false
 	if len(bboxHosts) == 0 {
-		return gotAny
+		return false
 	}
 	pubs := b.localBboxRecipientPubs()
 	if len(pubs) == 0 {

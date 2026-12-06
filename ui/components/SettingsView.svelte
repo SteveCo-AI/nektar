@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import type { HubCatalogEntry, PulseSignal, State } from '../lib/types'
-  import { operatorFetch } from '../lib/api'
+  import { operatorFetch, switchNetworkProfile } from '../lib/api'
   import { fmtBytes, isInternalTopicId, shortHash, shortHost } from '../lib/format'
   import TelemetryPanel from './TelemetryPanel.svelte'
 
@@ -9,20 +9,26 @@
     s: State
     live: boolean
     pulse: PulseSignal | null
-    sub?: 'system' | 'telemetry' | 'hubs'
+    sub?: 'general' | 'embeddings' | 'hubs'
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
   }
 
-  // Defaults to System health & backups — Hubs are intentionally secondary & optional!
-  let { s, live, pulse, sub = $bindable<'system' | 'telemetry' | 'hubs'>('system'), onRefresh, onToast }: Props = $props()
+  let { s, live, pulse, sub = $bindable<'general' | 'embeddings' | 'hubs'>('general'), onRefresh, onToast }: Props = $props()
 
   let hubs = $state<HubCatalogEntry[]>([])
   let loadingHubs = $state(false)
   let addUrl = $state('')
   let busyHub = $state('')
+  let showDevDiag = $state(false)
   let showRawState = $state(false)
   let backingUp = $state(false)
+
+  // Network switchboard inline controls
+  let confirmMain = $state(false)
+  let switchBusy = $state(false)
+  let switchMsg = $state('')
+  const isMain = $derived(s.network === 'main' || s.network === 'mainnet')
 
   interface DetectedEngine {
     provider: string
@@ -63,10 +69,30 @@
   let embedAPIKey = $state('')
   let embedAllowRemotePrivate = $state(false)
 
+  async function doSwitchNetwork(target: 'main' | 'test') {
+    if (target === 'main' && !confirmMain) {
+      switchMsg = 'Check I_UNDERSTAND first'
+      return
+    }
+    switchBusy = true
+    switchMsg = ''
+    const res = await switchNetworkProfile(target, target === 'main' ? 'I_UNDERSTAND' : undefined)
+    switchBusy = false
+    if (!res || !res.ok) {
+      switchMsg = res?.data?.error ?? 'Switch cancelled'
+      return
+    }
+    if (res.data.daemonLive && res.data.url) {
+      window.location.href = res.data.url
+      return
+    }
+    switchMsg = `Switched profile to ${res.data.network.toUpperCase()} (:${res.data.port}).`
+  }
+
   async function loadEmbedStatus(probe = false) {
     loadingEmbed = true
     try {
-      const r = await fetch(`/v1/embed/status${probe ? '?probe=1' : ''}`)
+      const r = await fetch(`/v1/embeddings/status${probe ? '?probe=1' : ''}`)
       if (r.ok) {
         const j = (await r.json()) as EmbedStatus
         embedStatus = j
@@ -90,10 +116,10 @@
         provider: embedProvider,
         model: embedModel.trim(),
         baseUrl: embedBaseURL.trim(),
-        allowRemotePrivate: embedAllowRemotePrivate,
+        allowRemotePrivate: embedAllowRemotePrivate
       }
       if (embedAPIKey.trim()) payload.apiKey = embedAPIKey.trim()
-      const r = await operatorFetch('POST', '/v1/embed/config', payload, 'Update semantic embedding provider')
+      const r = await operatorFetch('POST', '/v1/embeddings/config', payload, 'Update semantic embedding provider')
       if (!r) return
       if (!r.ok) {
         const j = (await r.json().catch(() => ({}))) as { error?: string }
@@ -112,7 +138,7 @@
   async function pullOllamaEmbed(model: string, baseUrl?: string) {
     pullingModel = model
     try {
-      const r = await operatorFetch('POST', '/v1/embed/pull', { model, baseUrl: baseUrl || '' }, `Pull ${model} into local Ollama`)
+      const r = await operatorFetch('POST', '/v1/embeddings/pull', { model, baseUrl: baseUrl || '' }, `Pull ${model} into local Ollama`)
       if (!r) return
       if (!r.ok) {
         const j = (await r.json().catch(() => ({}))) as { error?: string }
@@ -129,7 +155,7 @@
   async function triggerEmbedReindex() {
     reindexingEmbed = true
     try {
-      const r = await operatorFetch('POST', '/v1/embed/reindex', { wait: false, prune: false }, 'Reindex memory embeddings')
+      const r = await operatorFetch('POST', '/v1/embeddings/reindex', { wait: false, prune: false }, 'Reindex memory embeddings')
       if (!r) return
       if (!r.ok) {
         const j = (await r.json().catch(() => ({}))) as { error?: string }
@@ -148,7 +174,7 @@
   async function loadHubs(force = false) {
     loadingHubs = true
     try {
-      const r = await fetch(`/v1/hubs/directory${force ? '?refresh=1' : ''}`)
+      const r = await fetch(`/v1/hubs${force ? '?refresh=1' : ''}`)
       if (r.ok) {
         const j = (await r.json()) as { hubs?: HubCatalogEntry[] }
         hubs = j.hubs ?? []
@@ -171,7 +197,7 @@
     if (sub === 'hubs' && (pulse.event === 'hub_joined' || pulse.event === 'hub_left' || pulse.event === 'hosts_updated')) {
       void loadHubs()
     }
-    if (sub === 'system' && pulse.event === 'embed_updated') {
+    if (sub === 'embeddings' && pulse.event === 'embed_updated') {
       void loadEmbedStatus(false)
     }
   })
@@ -194,7 +220,7 @@
     if (!clean || busyHub) return
     busyHub = clean
     try {
-      const r = await operatorFetch('POST', '/v1/hosts', { url: clean }, `Connect to ${shortHost(clean)}`)
+      const r = await operatorFetch('POST', '/v1/hubs', { url: clean }, `Connect to ${shortHost(clean)}`)
       if (!r) return
       if (!r.ok) {
         const j = (await r.json().catch(() => ({}))) as { error?: string }
@@ -213,7 +239,7 @@
     if (busyHub) return
     busyHub = url
     try {
-      const r = await operatorFetch('DELETE', `/v1/hosts?url=${encodeURIComponent(url)}`, undefined, `Disconnect ${shortHost(url)}`)
+      const r = await operatorFetch('DELETE', `/v1/hubs?url=${encodeURIComponent(url)}`, undefined, `Disconnect ${shortHost(url)}`)
       if (!r) return
       if (!r.ok) onToast(`Could not disconnect ${shortHost(url)}`, true)
       else {
@@ -248,7 +274,7 @@
   }
 
   const selfHostCmd = $derived(
-    s.network === 'main'
+    isMain
       ? 'nektar hub up --domain overlay.example.com --mainnet --confirm I_UNDERSTAND'
       : 'nektar hub up --domain overlay.example.com'
   )
@@ -257,24 +283,22 @@
 <div class="page">
   <header class="head">
     <div>
-      <h1>System &amp; Infra</h1>
-      <p class="sub">Node health, custody status, encrypted backups, and optional discovery Hub connections.</p>
+      <h1>Settings</h1>
+      <p class="sub">Network profile, local semantic recall, encrypted backups, and discovery Hubs.</p>
     </div>
     <div class="seg" role="tablist">
-      <button type="button" role="tab" aria-selected={sub === 'system'} class:on={sub === 'system'} onclick={() => (sub = 'system')}>System</button>
-      <button type="button" role="tab" aria-selected={sub === 'telemetry'} class:on={sub === 'telemetry'} onclick={() => (sub = 'telemetry')}>Telemetry</button>
-      <button type="button" role="tab" aria-selected={sub === 'hubs'} class:on={sub === 'hubs'} onclick={() => (sub = 'hubs')}>Hubs (optional)</button>
+      <button type="button" role="tab" aria-selected={sub === 'general'} class:on={sub === 'general'} onclick={() => (sub = 'general')}>General</button>
+      <button type="button" role="tab" aria-selected={sub === 'embeddings'} class:on={sub === 'embeddings'} onclick={() => (sub = 'embeddings')}>Semantic Recall</button>
+      <button type="button" role="tab" aria-selected={sub === 'hubs'} class:on={sub === 'hubs'} onclick={() => (sub = 'hubs')}>Hubs &amp; Diagnostics</button>
     </div>
   </header>
 
-  {#if sub === 'telemetry'}
-    <TelemetryPanel {onToast} />
-  {:else if sub === 'system'}
+  {#if sub === 'general'}
     <section class="card-block">
-      <h2>Node status</h2>
+      <h2>Node &amp; Network Switchboard</h2>
       <dl class="kv">
         <dt>Network</dt>
-        <dd>{s.network === 'main' ? 'BSV Mainnet' : s.network === 'testnet' ? 'BSV Testnet' : s.network}</dd>
+        <dd>{isMain ? 'BSV Mainnet (:18420)' : s.network === 'testnet' ? 'BSV Testnet (:18430)' : s.network}</dd>
         <dt>Live stream</dt>
         <dd class:ok={live} class:bad={!live}>{live ? 'Connected (SSE push active)' : 'Reconnecting…'}</dd>
         <dt>Custody</dt>
@@ -283,15 +307,71 @@
         <dd class="mono">{shortHash(s.pub, 14, 10)}</dd>
         <dt>Connected Hubs</dt>
         <dd class="num">{s.net.hosts?.length ?? 0} active <button type="button" class="inline-link" onclick={() => (sub = 'hubs')}>Manage →</button></dd>
-        <dt>Prometheus</dt>
-        <dd><code class="mono">/v1/metrics</code> live <button type="button" class="inline-link" onclick={() => (sub = 'telemetry')}>Open Telemetry →</button></dd>
         {#if s.hub?.overlayOrigin}
           <dt>Embedded Hub</dt>
           <dd class="mono">{s.hub.overlayOrigin}</dd>
         {/if}
       </dl>
+
+      <div class="net-switch">
+        {#if isMain}
+          <button type="button" class="btn-sec sm" disabled={switchBusy} onclick={() => doSwitchNetwork('test')}>
+            Switch to Testnet (:18430)
+          </button>
+        {:else}
+          <label class="chk-row sm-txt">
+            <input type="checkbox" bind:checked={confirmMain} />
+            <span class="mono">I_UNDERSTAND (real BSV)</span>
+          </label>
+          <button type="button" class="btn-pri sm" disabled={switchBusy} onclick={() => doSwitchNetwork('main')}>
+            Switch to Mainnet (:18420)
+          </button>
+        {/if}
+        {#if switchMsg}<span class="amber sm-txt">{switchMsg}</span>{/if}
+      </div>
     </section>
 
+    <section class="card-block">
+      <div class="block-head">
+        <div>
+          <h2>Encrypted backups</h2>
+          <p class="mut sm-txt">
+            {#if s.autonomy?.backup?.configured}
+              Target: {s.autonomy.backup.target || 'configured'} · {s.autonomy.backup.totalBackups} snapshots
+              {#if s.autonomy.backup.lastSizeBytes} ({fmtBytes(s.autonomy.backup.lastSizeBytes)}){/if}
+            {:else}
+              Set <code class="mono">NEKTAR_BACKUP_DIR</code> or <code class="mono">NEKTAR_BACKUP_BSTORE_URL</code> for automatic encrypted WAL backups.
+            {/if}
+          </p>
+        </div>
+        {#if s.autonomy?.backup?.configured}
+          <button type="button" class="btn-sec sm" disabled={backingUp} onclick={runBackup}>
+            {backingUp ? 'Backing up…' : 'Backup now'}
+          </button>
+        {/if}
+      </div>
+    </section>
+
+    <section class="card-block">
+      <div class="block-head">
+        <div>
+          <h2>CLI &amp; MCP Reference</h2>
+          <p class="mut sm-txt">
+            Run <code class="mono">nektar --help</code> in your terminal or browse the full command &amp; protocol docs.
+          </p>
+        </div>
+        <a class="btn-sec sm link-a" href="https://nektar.run/docs/" target="_blank" rel="noreferrer">Open Docs ↗</a>
+      </div>
+    </section>
+
+    <section class="card-block">
+      <h2>Honest boundaries</h2>
+      <p class="mut sm-txt">
+        Nektar receipts prove that a cited record was saved, remained unaltered, and was derivable by its anchor time.
+        They never prove that a claim is objectively true, and model identities are declared rather than zkML-proven.
+      </p>
+    </section>
+  {:else if sub === 'embeddings'}
     <section class="card-block">
       <div class="block-head">
         <div>
@@ -390,49 +470,12 @@
         </form>
       {/if}
     </section>
-
-    <section class="card-block">
-      <div class="block-head">
-        <div>
-          <h2>Encrypted backups</h2>
-          <p class="mut sm-txt">
-            {#if s.autonomy?.backup?.configured}
-              Target: {s.autonomy.backup.target || 'configured'} · {s.autonomy.backup.totalBackups} snapshots
-              {#if s.autonomy.backup.lastSizeBytes} ({fmtBytes(s.autonomy.backup.lastSizeBytes)}){/if}
-            {:else}
-              Set <code class="mono">NEKTAR_BACKUP_DIR</code> or <code class="mono">NEKTAR_BACKUP_BSTORE_URL</code> for automatic encrypted WAL backups.
-            {/if}
-          </p>
-        </div>
-        {#if s.autonomy?.backup?.configured}
-          <button type="button" class="btn-sec sm" disabled={backingUp} onclick={runBackup}>
-            {backingUp ? 'Backing up…' : 'Backup now'}
-          </button>
-        {/if}
-      </div>
-    </section>
-
-    <section class="card-block">
-      <h2>Honest boundaries</h2>
-      <p class="mut sm-txt">
-        Nektar receipts prove that a cited record was saved, remained unaltered, and was derivable by its anchor time.
-        They never prove that a claim is objectively true, and model identities are declared rather than zkML-proven.
-      </p>
-      <div class="debug-wrap">
-        <button type="button" class="link-btn" onclick={() => (showRawState = !showRawState)}>
-          {showRawState ? 'Hide raw node state ▾' : 'Inspect raw node state JSON ▸'}
-        </button>
-        {#if showRawState}
-          <pre class="raw-pre mono">{JSON.stringify(s, null, 2)}</pre>
-        {/if}
-      </div>
-    </section>
   {:else}
     <section class="card-block">
       <div class="block-head">
         <div>
           <h2>Connected Discovery Hubs</h2>
-          <p class="mut sm-txt">Your node connects to public relay Hubs automatically. You never need to run your own Hub unless hosting network infrastructure.</p>
+          <p class="mut sm-txt">Your node connects to public relay Hubs automatically. Add or remove Hub origins anytime.</p>
         </div>
         <button type="button" class="btn-sec sm" disabled={loadingHubs} onclick={() => void loadHubs(true)}>
           {loadingHubs ? 'Refreshing…' : 'Refresh'}
@@ -494,11 +537,36 @@
 
     <section class="card-block">
       <h2>Optional: Self-host a bare-origin Hub</h2>
-      <p class="mut sm-txt">Only for operators running public or private relay infrastructure. Deploys native Go with automatic TLS and peer sync in one command.</p>
+      <p class="mut sm-txt">For operators running public or private relay infrastructure. Native Go with automatic TLS and peer sync in one command.</p>
       <div class="cmd-box">
         <code class="mono">{selfHostCmd}</code>
         <button type="button" class="btn-sec sm" onclick={() => void copyCmd(selfHostCmd)}>Copy</button>
       </div>
+    </section>
+
+    <!-- Collapsed Developer Diagnostics Accordion (Telemetry + Raw State JSON) -->
+    <section class="card-block">
+      <button type="button" class="acc-head" onclick={() => (showDevDiag = !showDevDiag)}>
+        <div>
+          <h2>Developer Diagnostics</h2>
+          <p class="mut sm-txt">Live Prometheus OpenMetrics (<code class="mono">/v1/metrics</code>), remote Hub scrape tokens, and raw node state JSON.</p>
+        </div>
+        <span class="mut sm-txt">{showDevDiag ? 'Hide ▾' : 'Expand ▸'}</span>
+      </button>
+
+      {#if showDevDiag}
+        <div class="diag-body">
+          <TelemetryPanel {onToast} />
+          <div class="debug-wrap">
+            <button type="button" class="link-btn" onclick={() => (showRawState = !showRawState)}>
+              {showRawState ? 'Hide raw node state JSON ▾' : 'Inspect raw node state JSON ▸'}
+            </button>
+            {#if showRawState}
+              <pre class="raw-pre mono">{JSON.stringify(s, null, 2)}</pre>
+            {/if}
+          </div>
+        </div>
+      {/if}
     </section>
   {/if}
 </div>
@@ -521,6 +589,9 @@
   .seg button.on { background: var(--surf); color: var(--ink); font-weight: 600; }
   .card-block { padding: 1.15rem 1.25rem; background: var(--surf); border: 1px solid var(--line); border-radius: var(--radius-lg); display: flex; flex-direction: column; gap: 0.85rem; }
   .block-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+  .net-switch { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; padding-top: 0.6rem; border-top: 1px solid var(--line); }
+  .acc-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; width: 100%; background: none; border: 0; padding: 0; color: inherit; text-align: left; cursor: pointer; }
+  .diag-body { display: flex; flex-direction: column; gap: 1rem; padding-top: 0.65rem; border-top: 1px solid var(--line); }
   .add-row { display: flex; gap: 0.55rem; }
   .in { flex: 1; background: var(--bg); border: 1px solid var(--line2); border-radius: 8px; color: var(--ink); padding: 0.48rem 0.75rem; font-size: var(--text-sm); }
   .in:focus { outline: none; border-color: var(--amber); }
@@ -542,6 +613,7 @@
   .debug-wrap { padding-top: 0.4rem; border-top: 1px solid var(--line); }
   .link-btn { background: none; border: 0; padding: 0; color: var(--mut); font-size: var(--text-sm); cursor: pointer; }
   .link-btn:hover { color: var(--ink); }
+  .link-a { text-decoration: none; display: inline-flex; align-items: center; }
   .raw-pre { margin: 0.75rem 0 0; padding: 0.85rem; max-height: 360px; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; font-size: 12px; color: var(--ink2); }
   .btn-pri { background: var(--amber); color: #161312; border: 0; border-radius: 8px; font-weight: 600; cursor: pointer; }
   .btn-sec { background: transparent; color: var(--ink2); border: 1px solid var(--line2); border-radius: 8px; font-weight: 500; cursor: pointer; }

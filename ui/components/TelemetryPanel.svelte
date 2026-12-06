@@ -108,8 +108,8 @@
     savingToken = true
     try {
       const r = await operatorFetch(
-        'POST',
-        '/v1/metrics/hub-token',
+        'PUT',
+        '/v1/hubs/metrics-token',
         { url: hubURL, token: token.trim() },
         `Save Prometheus Bearer token for ${shortHost(hubURL)}`
       )

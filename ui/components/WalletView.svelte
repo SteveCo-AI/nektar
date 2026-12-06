@@ -9,15 +9,24 @@
   interface Props {
     s: State
     pulse?: PulseSignal | null
+    openSheetRequest?: { sheet: 'receive'; seq: number } | null
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
     onConfirm: (title: string, detail: string) => Promise<boolean>
   }
 
-  let { s, pulse = null, onRefresh, onToast, onConfirm }: Props = $props()
+  let { s, pulse = null, openSheetRequest = null, onRefresh, onToast, onConfirm }: Props = $props()
 
   type Sheet = 'none' | 'receive' | 'send' | 'desktop'
   let sheet = $state<Sheet>('none')
+  let lastOpenSheetSeq = 0
+
+  $effect(() => {
+    if (openSheetRequest && openSheetRequest.seq !== lastOpenSheetSeq) {
+      lastOpenSheetSeq = openSheetRequest.seq
+      if (!isDesktopCustody) sheet = openSheetRequest.sheet
+    }
+  })
   let busy = $state(false)
   let actions = $state<WalletAction[]>([])
   let pendingExternal = $state<PendingExternalDeposit[]>([])
@@ -250,7 +259,7 @@
         if (!ok) return
         body.confirm = 'I_UNDERSTAND'
       }
-      const r = await operatorFetch('POST', '/v1/onboard/policy-preset', body, 'Save spending limits')
+      const r = await operatorFetch('POST', '/v1/policies', body, 'Save spending guardrails')
       if (!r) return
       const j = (await r.json().catch(() => ({}))) as { error?: string }
       if (!r.ok) onToast(j.error ?? `Could not save limits (${r.status})`, true)
@@ -329,7 +338,7 @@
           </svg>
         {/if}
 
-        {#if !isDesktopCustody && s.treasury.address}
+        {#if !isDesktopCustody && s.treasury.address && sheet !== 'receive'}
           <div class="deposit-box">
             <span class="dep-lbl">Deposit address ({s.network === 'main' ? 'BSV Mainnet' : 'BSV Testnet'})</span>
             <div class="dep-row">
@@ -411,7 +420,7 @@
       <!-- Spending Limits & Active Policy (Single Source of Truth — Zero Duplication) -->
       <section class="panel">
         <div class="phead">
-          <h2>Spending limits &amp; policy</h2>
+          <h2>Spending guardrails</h2>
           {#if activePolicies.length > 0}
             <span class="ok sm-txt">● Active</span>
           {:else}

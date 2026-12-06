@@ -718,23 +718,9 @@ func populateIndexedRecord(rec *indexedRecord, p MarketPayload) error {
 		return populateFeedUpdateRecord(rec, p.Body)
 	case KindBox:
 		return populateBoxRecord(rec, p.Body)
-	case KindBboxRelay:
-		return populateBboxRelayRecord(rec, p.Body)
 	default:
 		return nil
 	}
-}
-
-func populateBboxRelayRecord(rec *indexedRecord, body []byte) error {
-	sr, err := DecodeBboxRelayPayload(body)
-	if err != nil {
-		return err
-	}
-	rec.pub = strings.ToLower(strings.TrimSpace(sr.Relay.Pub))
-	rec.buyerPub = strings.ToLower(strings.TrimSpace(sr.Relay.RecipientPub))
-	rec.domains = []string{"bbox"}
-	rec.exp = sr.Relay.Exp
-	return nil
 }
 
 func populateBoxRecord(rec *indexedRecord, body []byte) error {

@@ -22,7 +22,6 @@
 
   let { onDockChanged, onToast }: Props = $props()
 
-  let mode = $state<'apps' | 'proxy' | 'mcp'>('apps')
   let info = $state<DetectResp | null>(null)
   let loading = $state(false)
   let busyId = $state('')
@@ -31,6 +30,7 @@
   let probeRes = $state<{ ok: boolean; ttfcMs?: number; count?: number } | null>(null)
   let copied = $state('')
   let showOther = $state(false)
+  let showManual = $state(false)
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:18420'
 
@@ -57,7 +57,11 @@
     loading = true
     try {
       const r = await fetch('/v1/dock/detect')
-      if (r.ok) info = await r.json()
+      if (r.ok) {
+        const j = (await r.json()) as DetectResp
+        info = j
+        if (j.containerMode) showManual = true
+      }
     } finally {
       loading = false
     }
@@ -153,152 +157,146 @@
     </div>
   </header>
 
-  <div class="seg" role="tablist" aria-label="Connection method">
-    <button type="button" role="tab" aria-selected={mode === 'apps'} class:on={mode === 'apps'} onclick={() => (mode = 'apps')}>
-      1-click apps {#if info && info.dockedCount > 0}<span class="num ok">({info.dockedCount})</span>{/if}
-    </button>
-    <button type="button" role="tab" aria-selected={mode === 'proxy'} class:on={mode === 'proxy'} onclick={() => (mode = 'proxy')}>
-      Zero-code LLM proxy
-    </button>
-    <button type="button" role="tab" aria-selected={mode === 'mcp'} class:on={mode === 'mcp'} onclick={() => (mode = 'mcp')}>
-      Manual MCP &amp; A2A
-    </button>
-  </div>
-
   {#if msg}
     <div class="notice" class:err={isErr}>{msg}</div>
   {/if}
 
-  {#if mode === 'apps'}
-    {#if info?.containerMode}
-      <div class="notice warn">
-        This daemon is running inside a container, so it cannot edit host IDE files directly. Run <code>nektar dock</code> on your workstation or use the <strong>Zero-code LLM proxy</strong> tab.
+  {#if info?.containerMode}
+    <div class="notice warn">
+      This daemon is running inside a container, so it cannot edit host IDE files directly. Run <code>nektar dock</code> on your workstation or use the <strong>SDK Proxy &amp; Manual MCP</strong> section below.
+    </div>
+  {:else if loading && !info}
+    <p class="mut">Scanning installed AI apps…</p>
+  {:else}
+    <section class="panel">
+      <div class="phead">
+        <h2>Detected on this machine</h2>
+        <span class="mut sm-txt num">{info?.dockedCount ?? 0} connected · {detectedClients.length} found</span>
       </div>
-    {:else if loading && !info}
-      <p class="mut">Scanning installed AI apps…</p>
-    {:else}
-      <section class="panel">
-        <div class="phead">
-          <h2>Detected on this machine</h2>
-          <span class="mut sm-txt num">{detectedClients.length} found</span>
-        </div>
 
-        {#if detectedClients.length === 0}
-          <div class="empty">
-            No local AI app configs were auto-detected. Run <code>nektar dock &lt;app&gt;</code> or pick an app below.
-          </div>
-        {:else}
-          <div class="rows">
-            {#each detectedClients as c (c.id)}
-              <div class="row">
-                <div class="rinfo">
-                  <div class="rtop">
-                    <strong>{c.label}</strong>
-                    <span class="mut sm-txt">· {c.tierLabel}</span>
-                    <span class="st" class:ok={c.docked} class:amber={!c.docked}>
-                      {c.docked ? 'Connected ✓' : 'Ready'}
-                    </span>
-                  </div>
-                  <p class="rdesc">{c.summary}</p>
-                  <code class="rpath mono">{c.configPath}</code>
+      {#if detectedClients.length === 0}
+        <div class="empty">
+          No local AI app configs were auto-detected. Run <code>nektar dock &lt;app&gt;</code> or pick an app below.
+        </div>
+      {:else}
+        <div class="rows">
+          {#each detectedClients as c (c.id)}
+            <div class="row">
+              <div class="rinfo">
+                <div class="rtop">
+                  <strong>{c.label}</strong>
+                  <span class="mut sm-txt">· {c.tierLabel}</span>
+                  <span class="st" class:ok={c.docked} class:amber={!c.docked}>
+                    {c.docked ? 'Connected ✓' : 'Ready'}
+                  </span>
                 </div>
-                <div class="ract">
-                  {#if c.oneClick}
-                    {#if c.docked}
-                      <button type="button" class="btn-sec sm" onclick={() => void applyDock(c.id, true)} disabled={busyId !== ''}>
-                        Undock
-                      </button>
-                    {:else}
-                      <button type="button" class="btn-pri sm" onclick={() => void applyDock(c.id, false)} disabled={busyId !== ''}>
-                        Connect
-                      </button>
-                    {/if}
-                  {:else if c.note}
-                    <button type="button" class="btn-sec sm" onclick={() => void copy(c.id, c.note!)}>
-                      {copied === c.id ? 'Copied ✓' : 'Copy CLI'}
+                <p class="rdesc">{c.summary}</p>
+                <code class="rpath mono">{c.configPath}</code>
+              </div>
+              <div class="ract">
+                {#if c.oneClick}
+                  {#if c.docked}
+                    <button type="button" class="btn-sec sm" onclick={() => void applyDock(c.id, true)} disabled={busyId !== ''}>
+                      Undock
+                    </button>
+                  {:else}
+                    <button type="button" class="btn-pri sm" onclick={() => void applyDock(c.id, false)} disabled={busyId !== ''}>
+                      Connect
                     </button>
                   {/if}
+                {:else if c.note}
+                  <button type="button" class="btn-sec sm" onclick={() => void copy(c.id, c.note!)}>
+                    {copied === c.id ? 'Copied ✓' : 'Copy CLI'}
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+
+    {#if otherClients.length > 0}
+      <section class="panel">
+        <button type="button" class="phead clickable" onclick={() => (showOther = !showOther)}>
+          <h2>Other supported AI apps ({otherClients.length})</h2>
+          <span class="mut sm-txt">{showOther ? 'Hide ▾' : 'Show ▸'}</span>
+        </button>
+        {#if showOther}
+          <div class="rows">
+            {#each otherClients as c (c.id)}
+              <div class="row compact">
+                <div class="rinfo">
+                  <strong>{c.label}</strong>
+                  <span class="mut sm-txt">· {c.tierLabel}</span>
                 </div>
+                <button
+                  type="button"
+                  class="btn-sec sm"
+                  disabled={busyId !== ''}
+                  onclick={() => (c.oneClick ? void applyDock(c.id, false) : void copy(c.id, c.note ?? `nektar dock ${c.id}`))}
+                >
+                  {c.oneClick ? 'Connect' : copied === c.id ? 'Copied ✓' : 'Copy CLI'}
+                </button>
               </div>
             {/each}
           </div>
         {/if}
       </section>
+    {/if}
 
-      {#if otherClients.length > 0}
-        <section class="panel">
-          <button type="button" class="phead clickable" onclick={() => (showOther = !showOther)}>
-            <h2>Other supported AI apps ({otherClients.length})</h2>
-            <span class="mut sm-txt">{showOther ? 'Hide ▾' : 'Show ▸'}</span>
+    {#if info?.samplePrompt}
+      <section class="panel pad">
+        <div class="phead-inline">
+          <h2>Verify right after restarting your AI app</h2>
+          <button type="button" class="btn-sec sm" onclick={() => void copy('prompt', info!.samplePrompt)}>
+            {copied === 'prompt' ? 'Copied ✓' : 'Copy prompt'}
           </button>
-          {#if showOther}
-            <div class="rows">
-              {#each otherClients as c (c.id)}
-                <div class="row compact">
-                  <div class="rinfo">
-                    <strong>{c.label}</strong>
-                    <span class="mut sm-txt">· {c.tierLabel}</span>
-                  </div>
-                  <button
-                    type="button"
-                    class="btn-sec sm"
-                    disabled={busyId !== ''}
-                    onclick={() => (c.oneClick ? void applyDock(c.id, false) : void copy(c.id, c.note ?? `nektar dock ${c.id}`))}
-                  >
-                    {c.oneClick ? 'Connect' : copied === c.id ? 'Copied ✓' : 'Copy CLI'}
-                  </button>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </section>
-      {/if}
+        </div>
+        <p class="prompt-txt">"{info.samplePrompt}"</p>
+      </section>
+    {/if}
+  {/if}
 
-      {#if info?.samplePrompt}
-        <section class="panel pad">
-          <div class="phead-inline">
-            <h2>Verify right after restarting your AI app</h2>
-            <button type="button" class="btn-sec sm" onclick={() => void copy('prompt', info!.samplePrompt)}>
-              {copied === 'prompt' ? 'Copied ✓' : 'Copy prompt'}
+  <!-- Progressive Disclosure: Zero-code SDK Proxy + Manual MCP & A2A -->
+  <section class="panel">
+    <button type="button" class="phead clickable" onclick={() => (showManual = !showManual)}>
+      <h2>SDK Proxy &amp; Manual MCP / A2A</h2>
+      <span class="mut sm-txt">{showManual ? 'Hide ▾' : 'OpenAI/Anthropic proxy, HTTP MCP & stdio JSON ▸'}</span>
+    </button>
+
+    {#if showManual}
+      <div class="manual-body">
+        <div class="sub-sec">
+          <h3>Drop-in OpenAI &amp; Anthropic L0 Proxy</h3>
+          <p class="mut sm-txt">Zero code changes: every prompt recalls verified local Memories automatically. Opt into raw turn capture via <code>X-Nektar-Capture: 1</code>.</p>
+          <div class="code-box">
+            <pre class="mono">{proxySnippet}</pre>
+            <button type="button" class="btn-pri sm" onclick={() => void copy('proxy', proxySnippet)}>
+              {copied === 'proxy' ? 'Copied ✓' : 'Copy'}
             </button>
           </div>
-          <p class="prompt-txt">"{info.samplePrompt}"</p>
-        </section>
-      {/if}
+        </div>
+
+        <div class="sub-sec">
+          <h3>Streamable HTTP MCP, Stdio JSON &amp; A2A</h3>
+          <div class="code-box">
+            <pre class="mono">{mcpUrl}</pre>
+            <button type="button" class="btn-sec sm" onclick={() => void copy('mcp', mcpUrl)}>
+              {copied === 'mcp' ? 'Copied ✓' : 'Copy URL'}
+            </button>
+          </div>
+          <div class="code-box">
+            <pre class="mono">{mcpJson}</pre>
+            <button type="button" class="btn-sec sm" onclick={() => void copy('mcpjson', mcpJson)}>
+              {copied === 'mcpjson' ? 'Copied ✓' : 'Copy JSON'}
+            </button>
+          </div>
+          <p class="mut sm-txt">A2A Agent Card: <code>{info?.a2aCard ?? `${origin}/.well-known/agent.json`}</code></p>
+        </div>
+      </div>
     {/if}
-  {:else if mode === 'proxy'}
-    <section class="panel pad">
-      <h2>Drop-in OpenAI and Anthropic L0 Proxy</h2>
-      <p class="mut">Point any OpenAI or Anthropic SDK app at your local daemon with zero code changes. Every prompt recalls verified local Memories automatically.</p>
-      <div class="code-box">
-        <pre class="mono">{proxySnippet}</pre>
-        <button type="button" class="btn-pri sm" onclick={() => void copy('proxy', proxySnippet)}>
-          {copied === 'proxy' ? 'Copied ✓' : 'Copy'}
-        </button>
-      </div>
-      <p class="mut sm-txt">
-        Raw turn capture is off by default. Pass <code>X-Nektar-Capture: 1</code> to opt in, or <code>X-Nektar-Shard: my-project</code> to isolate a Memory.
-      </p>
-    </section>
-  {:else}
-    <section class="panel pad">
-      <h2>Streamable HTTP MCP and Stdio Config</h2>
-      <p class="mut">Use Streamable HTTP for VS Code, OpenCode, Gemini CLI, and remote agents, or add the stdio config block manually.</p>
-      <div class="code-box">
-        <pre class="mono">{mcpUrl}</pre>
-        <button type="button" class="btn-pri sm" onclick={() => void copy('mcp', mcpUrl)}>
-          {copied === 'mcp' ? 'Copied ✓' : 'Copy URL'}
-        </button>
-      </div>
-      <div class="code-box">
-        <pre class="mono">{mcpJson}</pre>
-        <button type="button" class="btn-sec sm" onclick={() => void copy('mcpjson', mcpJson)}>
-          {copied === 'mcpjson' ? 'Copied ✓' : 'Copy JSON'}
-        </button>
-      </div>
-      <p class="mut sm-txt">A2A Agent Card: <code>{info?.a2aCard ?? `${origin}/.well-known/agent.json`}</code></p>
-    </section>
-  {/if}
+  </section>
 </div>
 
 <style>
@@ -308,7 +306,7 @@
     width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 1.3rem;
+    gap: 1.25rem;
   }
   .head {
     display: flex;
@@ -329,6 +327,12 @@
     font-weight: 600;
     color: var(--ink);
   }
+  h3 {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
   .sub {
     margin: 0.25rem 0 0;
     color: var(--mut);
@@ -339,31 +343,6 @@
     gap: 0.5rem;
     flex-wrap: wrap;
   }
-  .seg {
-    display: inline-flex;
-    width: fit-content;
-    background: var(--bg-deep);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 2px;
-    gap: 2px;
-  }
-  .seg button {
-    background: transparent;
-    border: 0;
-    color: var(--mut);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    padding: 0.36rem 0.8rem;
-    border-radius: 6px;
-    cursor: pointer;
-    transition: background-color 140ms var(--ease), color 140ms var(--ease);
-  }
-  .seg button.on {
-    background: var(--surf);
-    color: var(--ink);
-    font-weight: 600;
-  }
   .panel {
     background: var(--surf);
     border: 1px solid var(--line);
@@ -371,10 +350,10 @@
     overflow: hidden;
   }
   .panel.pad {
-    padding: 1.15rem 1.25rem;
+    padding: 1.1rem 1.2rem;
     display: flex;
     flex-direction: column;
-    gap: 0.85rem;
+    gap: 0.75rem;
   }
   .phead {
     width: 100%;
@@ -398,6 +377,18 @@
     justify-content: space-between;
     gap: 0.75rem;
     flex-wrap: wrap;
+  }
+  .manual-body {
+    padding: 0.9rem 1.15rem 1.15rem;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 1.1rem;
+  }
+  .sub-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
   }
   .rows {
     display: flex;
@@ -454,7 +445,7 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 0.75rem;
-    padding: 0.8rem 0.95rem;
+    padding: 0.75rem 0.9rem;
     background: var(--bg);
     border: 1px solid var(--line);
     border-radius: 9px;

@@ -110,13 +110,11 @@ func TestNATFirstBuyZeroStrandedSatsBeforeFirstBlock(t *testing.T) {
 	defer cancel()
 
 	shared := chain.NewSharedMemoryChain()
-	// Hub with ONLY ls_nektar (EnableBbox=false) forces the exact 0-conf ECIES carrier fallback path
-	// (KindBboxRelay on tm_nektar_<net>_<a..p>) that kicks in whenever tm_bbox rejects an unmined bb\x02 tree!
 	hNode, err := hub.NewNode(hub.Config{
 		Network:      "memory",
-		DBPath:       filepath.Join(t.TempDir(), "hub-relay.sqlite"),
+		DBPath:       filepath.Join(t.TempDir(), "hub-bbox.sqlite"),
 		ChainTracker: shared,
-		EnableBbox:   false,
+		EnableBbox:   true,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = hNode.Close() })
@@ -130,7 +128,7 @@ func TestNATFirstBuyZeroStrandedSatsBeforeFirstBlock(t *testing.T) {
 	offlineBuyer := openTEETestNode(t, ctx, shared, nil, "offline-buyer", "", nil, false)
 	require.Error(t, offlineBuyer.broker.PreflightNATDelivery(nil), "NAT preflight must refuse when 0 hubs are reachable")
 
-	// 2. NAT Seller & NAT Buyer complete a paid WASM Box call in <1s over 0-conf KindBboxRelay with 0 stranded sats!
+	// 2. NAT Seller & NAT Buyer complete a paid WASM Box call over stock LightBSV tm_bbox_<office> with 0 stranded sats!
 	seller := openTEETestNode(t, ctx, shared, []string{hubTS.URL}, "relay-seller", "", nil, false)
 	buyer := openTEETestNode(t, ctx, shared, []string{hubTS.URL}, "relay-buyer", "", nil, false)
 	seller.mem.SetTEEProvider(&unavailableTestTEEProvider{})
@@ -144,7 +142,7 @@ func TestNATFirstBuyZeroStrandedSatsBeforeFirstBlock(t *testing.T) {
 	buyerTB := server.NewToolbox(buyer.mem, buyer.eng, buyer.broker, buyer.disc, nil, "operator")
 
 	_, err = sellerTB.ExecPublishSkill(ctx, server.PublishSkillToolInput{
-		Name:      "zero-conf-relay-box",
+		Name:      "nat-bbox-box",
 		Version:   "1.0.0",
 		Demo:      true,
 		PriceSats: 45,
@@ -153,17 +151,17 @@ func TestNATFirstBuyZeroStrandedSatsBeforeFirstBlock(t *testing.T) {
 
 	sellerBalBefore := seller.mem.Chain().BalanceSats()
 	res, err := buyerTB.ExecCallSkill(ctx, server.CallSkillToolInput{
-		Box:     "zero-conf-relay-box",
+		Box:     "nat-bbox-box",
 		Input:   `{"urgent":true}`,
 		MaxSats: 100,
 	})
 	require.NoError(t, err)
 	require.True(t, res.OK)
 	require.Equal(t, uint64(45), res.PaidSats)
-	require.Greater(t, seller.mem.Chain().BalanceSats(), sellerBalBefore, "NAT seller must net sats via 0-conf KindBboxRelay fallback")
+	require.Greater(t, seller.mem.Chain().BalanceSats(), sellerBalBefore, "NAT seller must net sats via stock tm_bbox_<office>")
 
-	// Verify PreflightNATDelivery passes when a Hub is active and bstack.KindBboxRelay topic lane is static!
+	// Verify PreflightNATDelivery passes when a Hub is active.
 	require.NoError(t, buyer.broker.PreflightNATDelivery([]string{hubTS.URL}))
-	require.Len(t, bstack.TopicsForBboxRelay("main"), 1)
 	_ = market.ErrBboxTreeAwaitingBlock
+	_ = bstack.LookupService
 }

@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"

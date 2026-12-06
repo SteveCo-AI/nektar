@@ -15,13 +15,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/policy"
@@ -81,13 +82,12 @@ func (deterministicZeroReader) Read(p []byte) (int, error) {
 // Engine executes verified Active .nkt WASM skills inside pure-Go wazero sandboxes with
 // hard memory/timeout caps, bounded concurrency, RE2 I/O gates, and live Cedar authorization.
 type Engine struct {
-	httpCli      *http.Client
-	compCache    wazero.CompilationCache
-	compileSem   chan struct{}
-	execSem      chan struct{}
-	compMu       sync.Mutex
-	compiledKeys map[[32]byte]bool
-	inflightComp map[[32]byte]chan struct{}
+	httpCli       *http.Client
+	compCache     wazero.CompilationCache
+	compileSem    chan struct{}
+	execSem       chan struct{}
+	compiledKeys  *lru.Cache[[32]byte, struct{}]
+	compileFlight singleflight.Group
 }
 
 // NewEngine constructs a pure-Go wazero sandbox engine with a persistent CompilationCache.
@@ -107,6 +107,7 @@ func NewEngineWithCacheDir(cacheDir string) *Engine {
 	if cc == nil {
 		cc = wazero.NewCompilationCache()
 	}
+	ck, _ := lru.New[[32]byte, struct{}](512)
 	return &Engine{
 		httpCli: core.SafeHTTPClient(core.SafeHTTPOpts{
 			Timeout:      5 * time.Second,
@@ -115,8 +116,7 @@ func NewEngineWithCacheDir(cacheDir string) *Engine {
 		compCache:    cc,
 		compileSem:   make(chan struct{}, 2),
 		execSem:      make(chan struct{}, maxConc),
-		compiledKeys: make(map[[32]byte]bool),
-		inflightComp: make(map[[32]byte]chan struct{}),
+		compiledKeys: ck,
 	}
 }
 
@@ -136,20 +136,33 @@ func (e *Engine) compileModuleCached(ctx context.Context, rt wazero.Runtime, was
 	}
 	var key [32]byte
 	copy(key[:], core.SHA256(wasmBytes))
-
-	doneCh, isLeader, cached := e.claimCompileSlot(key)
-	if cached {
+	if e.compiledKeys != nil && e.compiledKeys.Contains(key) {
 		return compileModuleDirect(ctx, rt, wasmBytes)
 	}
-	if isLeader {
-		return e.compileColdLeader(ctx, rt, wasmBytes, key, doneCh)
-	}
+	keyHex := hex.EncodeToString(key[:])
+	ch := e.compileFlight.DoChan(keyHex, func() (any, error) {
+		compiled, err := e.compileWithSem(ctx, rt, wasmBytes)
+		if err != nil {
+			return nil, err
+		}
+		if e.compiledKeys != nil {
+			e.compiledKeys.Add(key, struct{}{})
+		}
+		return compiled, nil
+	})
 	select {
-	case <-doneCh:
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		if res.Shared {
+			// Waiters share the warmed CompilationCache; compile into their own wazero.Runtime.
+			return compileModuleDirect(ctx, rt, wasmBytes)
+		}
+		return res.Val.(wazero.CompiledModule), nil
 	case <-ctx.Done():
 		return nil, fmt.Errorf("sandbox: compile queue timeout: %w", ctx.Err())
 	}
-	return compileModuleDirect(ctx, rt, wasmBytes)
 }
 
 func compileModuleDirect(ctx context.Context, rt wazero.Runtime, wasmBytes []byte) (wazero.CompiledModule, error) {
@@ -158,38 +171,6 @@ func compileModuleDirect(ctx context.Context, rt wazero.Runtime, wasmBytes []byt
 		return nil, fmt.Errorf("sandbox: compile wasm: %w", err)
 	}
 	return compiled, nil
-}
-
-func (e *Engine) claimCompileSlot(key [32]byte) (doneCh chan struct{}, isLeader, cached bool) {
-	e.compMu.Lock()
-	defer e.compMu.Unlock()
-	if e.compiledKeys[key] {
-		return nil, false, true
-	}
-	if ch, ok := e.inflightComp[key]; ok {
-		return ch, false, false
-	}
-	if e.compiledKeys == nil {
-		e.compiledKeys = make(map[[32]byte]bool)
-	}
-	if e.inflightComp == nil {
-		e.inflightComp = make(map[[32]byte]chan struct{})
-	}
-	ch := make(chan struct{})
-	e.inflightComp[key] = ch
-	return ch, true, false
-}
-
-func (e *Engine) compileColdLeader(ctx context.Context, rt wazero.Runtime, wasmBytes []byte, key [32]byte, doneCh chan struct{}) (wazero.CompiledModule, error) {
-	compiled, err := e.compileWithSem(ctx, rt, wasmBytes)
-	e.compMu.Lock()
-	if err == nil {
-		e.compiledKeys[key] = true
-	}
-	delete(e.inflightComp, key)
-	close(doneCh)
-	e.compMu.Unlock()
-	return compiled, err
 }
 
 func (e *Engine) compileWithSem(ctx context.Context, rt wazero.Runtime, wasmBytes []byte) (wazero.CompiledModule, error) {

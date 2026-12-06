@@ -1,22 +1,24 @@
 package chain
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/cenkalti/backoff/v5"
+	"golang.org/x/time/rate"
 )
 
 // wocPacingTransport serializes requests to unkeyed api.whatsonchain.com under its public
-// 3 req/sec free-tier rate limit and retries transient HTTP 429 responses with bounded backoff.
+// 3 req/sec free-tier rate limit using x/time/rate and retries transient HTTP 429 responses
+// with jittered cenkalti/backoff/v5 (honoring Retry-After headers).
 // Non-WoC hosts (Arcade, Chaintracks, local Hubs, A2A peers) bypass pacing completely.
 type wocPacingTransport struct {
-	base       http.RoundTripper
-	minSpacing time.Duration
-	mu         sync.Mutex
-	nextAt     time.Time
+	base    http.RoundTripper
+	limiter *rate.Limiter
 }
 
 func newWoCPacingTransport(base http.RoundTripper, minSpacing time.Duration) *wocPacingTransport {
@@ -27,8 +29,8 @@ func newWoCPacingTransport(base http.RoundTripper, minSpacing time.Duration) *wo
 		minSpacing = 400 * time.Millisecond
 	}
 	return &wocPacingTransport{
-		base:       base,
-		minSpacing: minSpacing,
+		base:    base,
+		limiter: rate.NewLimiter(rate.Every(minSpacing), 1),
 	}
 }
 
@@ -40,75 +42,60 @@ func isWoCHost(host string) bool {
 	return h == "api.whatsonchain.com" || strings.HasSuffix(h, ".whatsonchain.com")
 }
 
-func (t *wocPacingTransport) waitSlot(req *http.Request) error {
-	for {
-		t.mu.Lock()
-		now := time.Now()
-		if !now.Before(t.nextAt) {
-			t.nextAt = now.Add(t.minSpacing)
-			t.mu.Unlock()
-			return nil
-		}
-		wait := t.nextAt.Sub(now)
-		t.mu.Unlock()
-
-		timer := time.NewTimer(wait)
-		select {
-		case <-req.Context().Done():
-			timer.Stop()
-			return req.Context().Err()
-		case <-timer.C:
-		}
-	}
-}
-
-func (t *wocPacingTransport) pushBack(delay time.Duration) {
-	t.mu.Lock()
-	target := time.Now().Add(delay)
-	if target.After(t.nextAt) {
-		t.nextAt = target
-	}
-	t.mu.Unlock()
-}
-
 func (t *wocPacingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req == nil || req.URL == nil || !isWoCHost(req.URL.Host) {
 		return t.base.RoundTrip(req)
 	}
 	// Only retry safe idempotent GET/HEAD requests on 429.
-	maxAttempts := 1
+	maxAttempts := uint(1)
 	if req.Method == http.MethodGet || req.Method == http.MethodHead {
 		maxAttempts = 3
 	}
-	var resp *http.Response
-	var err error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if wErr := t.waitSlot(req); wErr != nil {
-			return nil, wErr
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = 1500 * time.Millisecond
+	bo.MaxInterval = 10 * time.Second
+
+	var lastResp *http.Response
+	resp, err := backoff.Retry(req.Context(), func() (*http.Response, error) {
+		if wErr := t.limiter.Wait(req.Context()); wErr != nil {
+			return nil, backoff.Permanent(wErr)
 		}
-		resp, err = t.base.RoundTrip(req)
-		if err != nil {
-			return nil, err
+		r, rErr := t.base.RoundTrip(req)
+		if rErr != nil {
+			return nil, backoff.Permanent(rErr)
 		}
-		if resp.StatusCode != http.StatusTooManyRequests || attempt+1 >= maxAttempts {
-			return resp, nil
+		if r.StatusCode != http.StatusTooManyRequests || maxAttempts <= 1 {
+			return r, nil
 		}
-		backoff := time.Duration(attempt+1) * 1500 * time.Millisecond
-		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+		lastResp = r
+		if ra := strings.TrimSpace(r.Header.Get("Retry-After")); ra != "" {
 			if secs, pErr := strconv.Atoi(ra); pErr == nil && secs > 0 && secs <= 10 {
-				backoff = time.Duration(secs) * time.Second
+				_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
+				_ = r.Body.Close()
+				lastResp = nil
+				return nil, backoff.RetryAfter(secs)
 			}
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		t.pushBack(backoff)
-		timer := time.NewTimer(backoff)
-		select {
-		case <-req.Context().Done():
-			timer.Stop()
-			return nil, req.Context().Err()
-		case <-timer.C:
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
+		_ = r.Body.Close()
+		lastResp = nil
+		return nil, errors.New("woc: http 429")
+	}, backoff.WithBackOff(bo), backoff.WithMaxTries(maxAttempts))
+	if err != nil {
+		if lastResp != nil {
+			return lastResp, nil
 		}
+		// Final attempt returned 429 after closing body — synthesize a clean 429 response for callers if context wasn't canceled.
+		if req.Context().Err() == nil && err.Error() == "woc: http 429" {
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Status:     "429 Too Many Requests",
+				Body:       io.NopCloser(strings.NewReader("")),
+				Header:     make(http.Header),
+				Request:    req,
+			}, nil
+		}
+		return nil, err
 	}
-	return resp, err
+	return resp, nil
 }

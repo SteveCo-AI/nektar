@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
 jobs:
   # Gate every image push and binary release on vet + race-checked runtime tests and full BN254 ZK suites running in parallel.
   test:
@@ -248,7 +252,10 @@ jobs:
           path: ${{ matrix.archive }}
 
   release-assets:
-    if: startsWith(github.ref, 'refs/tags/')
+    # Auto-publish fresh binaries & checksums to the rolling v0.1.0 Latest release on every green
+    # master/main push (and to the exact tag on v* tag pushes) so install.sh, install.ps1, and
+    # `nektar upgrade` never serve stale binaries or an outdated embedded UI.
+    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'
     needs: [image, hub-image, binaries]
     runs-on: ubuntu-latest
     permissions:
@@ -270,10 +277,19 @@ jobs:
       - name: generate SHA256SUMS, sign with Cosign (+ Ed25519 when secret configured) & upload to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          RAW_REF: ${{ github.ref }}
+          RAW_REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
           ED25519_PRIV_HEX: ${{ secrets.NEKTAR_RELEASE_ED25519_PRIV_HEX }}
         run: |
           set -euo pipefail
+          if [[ "$RAW_REF" == refs/tags/* ]]; then
+            TAG="$RAW_REF_NAME"
+          else
+            TAG="v0.1.0"
+          fi
+          SHORT_SHA="${COMMIT_SHA::12}"
+          BUILD_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LC_ALL=C sha256sum nektar-*.tar.gz nektar-*.zip | sort -k2 > SHA256SUMS
           cp SHA256SUMS checksums.txt
           cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
@@ -306,8 +322,16 @@ jobs:
             rm -f nektar
             EXTRA_FILES+=(SHA256SUMS.ed25519)
           fi
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --latest --title "nektar $TAG" --generate-notes
+          fi
           gh release upload "$TAG" nektar-*.tar.gz nektar-*.zip "${EXTRA_FILES[@]}" --clobber
+          if [[ "$RAW_REF" != refs/tags/* ]]; then
+            gh release edit "$TAG" --latest --title "nektar $TAG" \
+              --notes "Latest verified build from \`master\` commit \`${SHORT_SHA}\` (${BUILD_UTC})."
+          else
+            gh release edit "$TAG" --latest
+          fi
       - name: generate GitHub SLSA Build Provenance Attestations
         uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
         with:

@@ -95,7 +95,13 @@ try {
   Remove-Item $sums -Force -ErrorAction SilentlyContinue
   Remove-Item $zip -Force -ErrorAction SilentlyContinue
 }
-Write-Output "[OK] installed native nektar.exe -> $InstallDir\nektar.exe"
+$exe = Join-Path $InstallDir 'nektar.exe'
+$verLine = try { (& $exe version 2>$null | Select-Object -First 1) } catch { '' }
+if ($verLine) {
+  Write-Output "[OK] installed native $verLine -> $exe"
+} else {
+  Write-Output "[OK] installed native nektar.exe -> $exe"
+}
 
 $pathAdded = $false
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -109,7 +115,6 @@ if (($env:Path -split ';' | Where-Object { $_ -ieq $InstallDir }).Count -eq 0) {
   $env:Path = "$env:Path;$InstallDir"
 }
 
-$exe = Join-Path $InstallDir 'nektar.exe'
 $shouldUp = (-not $NoUp) -and (-not $BinaryOnly) -and ((-not $Dock) -or $Up)
 
 if ($shouldUp) {

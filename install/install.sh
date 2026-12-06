@@ -167,8 +167,18 @@ elif [ "${NEKTAR_REQUIRE_RELEASE_SIG:-0}" = "1" ]; then
   printf 'ERROR: SHA256SUMS.ed25519 missing and NEKTAR_REQUIRE_RELEASE_SIG=1\n' >&2
   exit 1
 fi
+if [ -x "$BIN_DIR/nektar" ]; then
+  # Stop any running background daemon so reinstalling never leaves an old binary/UI bound to :18420/:18430.
+  "$BIN_DIR/nektar" stop --network testnet >/dev/null 2>&1 || true
+  "$BIN_DIR/nektar" stop --network main >/dev/null 2>&1 || true
+fi
 install -m 755 "$tmp/nektar" "$BIN_DIR/nektar"
-printf '✓ installed native nektar v0.1 → %s/nektar\n' "$BIN_DIR"
+ver_line="$("$BIN_DIR/nektar" version 2>/dev/null | head -n 1 || true)"
+if [ -n "$ver_line" ]; then
+  printf '✓ installed native %s → %s/nektar\n' "$ver_line" "$BIN_DIR"
+else
+  printf '✓ installed native nektar v0.1 → %s/nektar\n' "$BIN_DIR"
+fi
 
 persist_path() {
   rc_file="$1"

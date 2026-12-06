@@ -20,7 +20,7 @@ func TestAcquireInstanceLockIncludesPIDAndRecoveryBumper(t *testing.T) {
 		t.Fatal("expected second acquireInstanceLock to fail while held")
 	}
 	msg := err2.Error()
-	for _, want := range []string{"pid=", "127.0.0.1:28420", "nektar mcp", "nektar open", "nektar stop"} {
+	for _, want := range []string{"pid=", "127.0.0.1:28420", "nektar mcp", "nektar up --open", "nektar down"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("lock collision error missing %q: %s", want, msg)
 		}

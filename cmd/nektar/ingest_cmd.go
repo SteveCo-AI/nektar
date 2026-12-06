@@ -54,7 +54,7 @@ func cmdIngest(args []string) error {
 		source = strings.TrimSpace(posArgs[0])
 	}
 	if source == "" {
-		return errors.New("usage: nektar ingest <file|folder|https://url> [--dry-run] [-memory <name>] [--sell -domains ops -price 50 -export ./out.nkt]")
+		return errors.New("usage: nektar mem ingest <file|folder|https://url> [--dry-run] [-memory <name>] [--sell -domains ops -price 50 -export ./out.nkt]")
 	}
 	repo := firstNonEmptyCLI(*memFlag, *repoFlag, *shardFlag)
 	domList := parseCSVList(*domainsFlag)

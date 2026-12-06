@@ -64,7 +64,7 @@ func doctorWalletCheck(ws doctorWalletSummary, balErr error) (DoctorCheck, strin
 	default:
 		next := "Fund wallet from BSV Desktop (`nektar wallet fund --from-desktop --sats 10000`) or send BSV to " + ws.addr
 		if ws.network == "testnet" {
-			next = "Claim free Testnet sats in Dashboard Wallet (or fund from BSV Desktop / " + ws.addr + ")"
+			next = "Optional: send Testnet BSV to " + ws.addr + " or fund from BSV Desktop (`nektar wallet fund --from-desktop --sats 10000`) — local Memories & Receipts work free at 0 sats"
 		}
 		return DoctorCheck{Name: "wallet", Status: "amber", Detail: fmt.Sprintf("0 sats at %s", ws.addr)}, next
 	}
@@ -134,7 +134,7 @@ func (tb *Toolbox) doctorPolicyCheck() (DoctorCheck, string) {
 		return DoctorCheck{Name: "policy", Status: "green", Detail: fmt.Sprintf("%d active operator market policy(ies)", activePols)}, ""
 	default:
 		return DoctorCheck{Name: "policy", Status: "amber", Detail: "no market policy approved yet (trades will pause for approval)"},
-			"Run `nektar policy approve --preset both` to enable autonomous buying & selling"
+			"Run `nektar market policy approve --preset both` to enable autonomous buying & selling"
 	}
 }
 
@@ -167,7 +167,7 @@ func (tb *Toolbox) doctorNetworkChecks() ([]DoctorCheck, []string, []discovery.W
 		checks = append(checks, DoctorCheck{Name: "network", Status: "green", Detail: fmt.Sprintf("%d active hub host(s), %d verified peer(s)", len(hosts), len(peers))})
 	} else {
 		checks = append(checks, DoctorCheck{Name: "network", Status: "amber", Detail: "single-player mode (no hub hosts configured)"})
-		nextSteps = append(nextSteps, "Start a local Hub (`nektar serve --hub`) or join a Hub in Dashboard -> Network")
+		nextSteps = append(nextSteps, "Start a local Hub (`nektar hub up`) or join a Hub (`nektar hub join <domain>`)")
 	}
 	if tb.broker != nil {
 		liq := tb.broker.LiquidityMetrics() //nolint:contextcheck // LiquidityMetrics has no ctx
@@ -262,7 +262,7 @@ func (tb *Toolbox) doctorSemanticCheck(ctx context.Context) (DoctorCheck, string
 				Name:   "semantic_embeddings",
 				Status: "amber",
 				Detail: fmt.Sprintf("neural embedder %s (%s) circuit open (degraded to BM25+Graph): %s", st.Model, st.Provider, st.LastError),
-			}, "Check that your local Ollama/LM Studio server is running or run `nektar embed status`"
+			}, "Check that your local Ollama/LM Studio server is running or run `nektar mem embed status`"
 		}
 		privacy := "public-only"
 		if st.PrivateSafe {
@@ -281,7 +281,7 @@ func (tb *Toolbox) doctorSemanticCheck(ctx context.Context) (DoctorCheck, string
 		Name:   "semantic_embeddings",
 		Status: "green",
 		Detail: "SQLite FTS5 + Okapi BM25 + Graph RRF active (no neural embedding model attached)",
-	}, "Optional: run `nektar embed setup` to enable multilingual bge-m3 semantic recall"
+	}, "Optional: run `nektar mem embed setup` to enable multilingual bge-m3 semantic recall"
 }
 
 type doctorMemorySummary struct {
@@ -299,7 +299,7 @@ func (tb *Toolbox) doctorMemoryAndSemanticChecks(ctx context.Context) (doctorMem
 		checks = append(checks, DoctorCheck{Name: "memory", Status: "green", Detail: fmt.Sprintf("%d fragment(s) across %d shard(s), %d anchored", total, len(shards), anchored)})
 	} else {
 		checks = append(checks, DoctorCheck{Name: "memory", Status: "amber", Detail: "no user fragments yet"})
-		steps = append(steps, "Run `nektar remember -shard notes -text \"...\"`")
+		steps = append(steps, "Run `nektar mem commit --memory notes --text \"...\"`")
 	}
 	semChk, semStep := tb.doctorSemanticCheck(ctx)
 	checks = append(checks, semChk)
@@ -360,7 +360,7 @@ func (tb *Toolbox) doctorRuntimeAndBackupChecks() ([]DoctorCheck, []string) {
 		case bst.LastError != "":
 			st = "red"
 			detail += " lastError=" + bst.LastError
-			nextSteps = append(nextSteps, "Automated encrypted backup failed ("+bst.LastError+"). Run `nektar backup now` to verify target credentials/disk space.")
+			nextSteps = append(nextSteps, "Automated encrypted backup failed ("+bst.LastError+"). Run `nektar ops backup now` to verify target credentials/disk space.")
 		case bst.LastBackupAt > 0 && bst.IntervalSec > 0 && time.Now().Unix()-bst.LastBackupAt > bst.IntervalSec*2:
 			st = "amber"
 			detail += fmt.Sprintf(" staleAgeSec=%d", time.Now().Unix()-bst.LastBackupAt)
@@ -604,7 +604,7 @@ func (tb *Toolbox) doctorMainnetAndHubChecks(ctx context.Context, in DoctorToolI
 					Status: "amber",
 					Detail: "NEKTAR_BACKUP_DIR and NEKTAR_BACKUP_BSTORE_URL unset (automated encrypted backups disabled)",
 				})
-				steps = append(steps, "Configure NEKTAR_BACKUP_DIR or NEKTAR_BACKUP_BSTORE_URL and run `nektar backup now` (< 24h age).")
+				steps = append(steps, "Configure NEKTAR_BACKUP_DIR or NEKTAR_BACKUP_BSTORE_URL and run `nektar ops backup now` (< 24h age).")
 			} else if bakDir != "" {
 				entries, _ := os.ReadDir(bakDir)
 				var newest time.Time
@@ -618,10 +618,10 @@ func (tb *Toolbox) doctorMainnetAndHubChecks(ctx context.Context, in DoctorToolI
 				switch {
 				case newest.IsZero():
 					checks = append(checks, DoctorCheck{Name: "backup_policy", Status: "amber", Detail: "no .nktbak archive found yet in " + bakDir})
-					steps = append(steps, "Run `nektar backup now` to verify encrypted backup pipeline before mainnet launch.")
+					steps = append(steps, "Run `nektar ops backup now` to verify encrypted backup pipeline before mainnet launch.")
 				case time.Since(newest) > 24*time.Hour:
 					checks = append(checks, DoctorCheck{Name: "backup_policy", Status: "amber", Detail: fmt.Sprintf("latest backup is %s old (> 24h)", time.Since(newest).Round(time.Minute))})
-					steps = append(steps, "Latest encrypted backup is > 24h old; run `nektar backup now`.")
+					steps = append(steps, "Latest encrypted backup is > 24h old; run `nektar ops backup now`.")
 				default:
 					checks = append(checks, DoctorCheck{Name: "backup_policy", Status: "green", Detail: fmt.Sprintf("latest encrypted backup age=%s in %s", time.Since(newest).Round(time.Minute), bakDir)})
 				}

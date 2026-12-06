@@ -108,7 +108,7 @@ input[type=range]{width:100%;accent-color:var(--amber)}
     var sem = p.semantic || {};
     var semPill = sem.active
       ? '<span class="net-pill ' + (sem.privateSafe ? 'net-emerald' : 'net-cyan') + '">' + esc(sem.model || 'neural') + ' · ' + (sem.privateSafe ? 'Local Private-Safe' : 'Remote Public-Only') + ' (' + esc(sem.coveragePct != null ? sem.coveragePct : 100) + '%)</span>'
-      : '<span class="net-pill net-cyan">BM25+Graph · run nektar embed setup</span>';
+      : '<span class="net-pill net-cyan">BM25+Graph · run nektar mem embed setup</span>';
 
     var apprHTML = state.approvals.map(function(ap){
       return '<div class="appr-item"><div class="row"><div><strong>' + esc(ap.dealId || ap.id) + '</strong> '

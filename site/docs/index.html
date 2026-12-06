@@ -10,7 +10,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="../site.css" />
+    <link rel="stylesheet" href="../site.css?v=3" />
   </head>
   <body>
     <header class="site-header solid">
@@ -71,11 +71,13 @@
         </p>
 
         <div class="callout">
-          <strong>How Memory, Anchoring, and Receipts fit together:</strong>
-          <strong>1. Memory</strong> is a private, versioned folder for your notes, facts, and files (works like Git) ·
-          <strong>2. Anchor</strong> stamps a tamper-proof date onto the BSV blockchain (<code>anchor/&lt;N&gt;</code>) ·
-          <strong>3. Receipt</strong> (<code>nektarr1.*</code> or <code>nektarx1.*</code>) is a verifiable proof showing which saved facts or WebAssembly Box produced an answer.
-          Most people only need <strong>Getting Started</strong> and <strong>Memories</strong> (free at 0 sats); hosting a <strong>Hub</strong> is completely optional.
+          <div class="callout-title">How Memory, Anchoring, and Receipts fit together</div>
+          <ol class="callout-steps">
+            <li><span class="callout-num">1.</span><span><strong>Memory</strong> — your private, versioned folder for notes, facts, and files (works like Git).</span></li>
+            <li><span class="callout-num">2.</span><span><strong>Anchor</strong> — stamps a tamper-proof date onto the BSV blockchain (<code>anchor/&lt;N&gt;</code>).</span></li>
+            <li><span class="callout-num">3.</span><span><strong>Receipt</strong> — a verifiable proof (<code>nektarr1.*</code> or <code>nektarx1.*</code>) showing which saved facts or WebAssembly Box produced an answer.</span></li>
+          </ol>
+          <p class="callout-note">Most people only need <strong>Getting Started</strong> and <strong>Memories</strong> (free at 0 sats). Hosting a <strong>Hub</strong> is optional.</p>
         </div>
 
         <div id="docs-sections"></div>
@@ -108,7 +110,8 @@
           </table>
 
           <div class="callout">
-            <strong>Honesty rule:</strong> Receipts (<code>nektarr1.*</code>, <code>nektarx1.*</code>) and SPV proofs confirm that a cited fact was recorded, unaltered, and traceable to its timestamp — never that the fact is objectively true in the real world, and AI model names are self-reported. Reputation scores are helpful signals from past settled deals, not a guarantee of future behavior.
+            <div class="callout-title">Honesty rule</div>
+            Receipts (<code>nektarr1.*</code>, <code>nektarx1.*</code>) and SPV proofs confirm that a cited fact was recorded, unaltered, and traceable to its timestamp — never that the fact is objectively true in the real world, and AI model names are self-reported. Reputation scores are helpful signals from past settled deals, not a guarantee of future behavior.
           </div>
         </section>
 

@@ -596,7 +596,7 @@ func printUpSummaryCard(v upSummaryView) {
 		}
 	}
 	if v.svcPath != "" {
-		fmt.Fprintf(&card, "│ Autostart : installed -> %s  (remove with `nektar stop --uninstall-service`)\n", v.svcPath)
+		fmt.Fprintf(&card, "│ Autostart : installed -> %s  (remove with `nektar down --uninstall-service`)\n", v.svcPath)
 	} else if v.svcErr != "" {
 		fmt.Fprintf(&card, "│ Autostart : warning (%s)\n", v.svcErr)
 	}
@@ -640,7 +640,7 @@ func printUpSummaryCard(v upSummaryView) {
 	fmt.Println("\nNext:")
 	fmt.Println("  1. Restart your docked AI app (Claude Code / Cursor / Codex / Antigravity / VS Code / Hermes / OpenClaw).")
 	fmt.Println(`  2. Ask it: "Remember that our API listens on port 8080, then recall it with a verifiable receipt." (works free at 0 sats)`)
-	fmt.Println(formatConsoleText("  3. Open the Dashboard anytime with `nektar open` · Discover Hubs with `nektar peers` · Stop with `nektar stop`"))
+	fmt.Println(formatConsoleText("  3. Open the Dashboard anytime with `nektar up --open` · Discover Hubs with `nektar hub list` · Stop with `nektar down`"))
 }
 
 func inspectActivePolicies(info *server.DaemonInfo) (hasActive, hasBuyer, hasSeller bool) {
@@ -729,7 +729,7 @@ func ensureZeroConfigTradingPolicy(info *server.DaemonInfo, walletMode string, b
 		}); err == nil {
 			return "ready (Testnet sandbox buyer + seller policy auto-armed)"
 		}
-		return "manual approval (`nektar policy approve --preset both`)"
+		return "manual approval (`nektar market policy approve --preset both`)"
 	}
 	confirm := resolveMainnetConfirm(confirmFlag)
 	if confirm != "I_UNDERSTAND" {
@@ -749,7 +749,7 @@ func ensureZeroConfigTradingPolicy(info *server.DaemonInfo, walletMode string, b
 		}
 		return "seller ready (Mainnet seller auto-armed · fund QR below to unlock buying)"
 	}
-	return "manual approval (`nektar policy approve --preset seller --confirm I_UNDERSTAND`)"
+	return "manual approval (`nektar market policy approve --preset seller --confirm I_UNDERSTAND`)"
 }
 
 // cmdStop gracefully terminates the running background Nektar daemon and optionally removes login autostart.

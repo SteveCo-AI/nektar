@@ -16,16 +16,16 @@ func cmdPipeline(args []string) error {
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	if sub != "run" {
-		return fmt.Errorf("unknown pipeline subcommand %q (use `nektar pipeline run`)", sub)
+		return fmt.Errorf("unknown pipeline subcommand %q (use `nektar box pipeline run`)", sub)
 	}
 	return cmdPipelineRun(args[1:])
 }
 
 func printPipelineUsage() {
-	fmt.Println(`nektar pipeline — Composable Memory -> WASM Box -> Composite Receipt pipelines
+	fmt.Println(`nektar box pipeline — Composable Memory -> WASM Box -> Composite Receipt pipelines
 
 Usage:
-  nektar pipeline run -query "..." -box <name> [options]
+  nektar box pipeline run -query "..." -box <name> [options]
 
 Options:
   -query <text>         Hybrid recall query feeding the WASM Box

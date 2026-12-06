@@ -34,7 +34,7 @@ func cmdBstoreProvider(args []string) error {
 			return err
 		}
 		if strings.TrimSpace(*dataDir) == "" {
-			return errors.New("usage: nektar bstore-provider init -data <DIR>")
+			return errors.New("usage: nektar hub bstore-provider init -data <DIR>")
 		}
 		pubHex, err := initBstoreProviderData(strings.TrimSpace(*dataDir))
 		if err != nil {
@@ -47,17 +47,17 @@ func cmdBstoreProvider(args []string) error {
 		cfgPath := fs.String("config", os.Getenv("NEKTAR_BSTORE_PROVIDER_CONFIG"), "Path to bstore-provider JSON config")
 		_ = fs.Parse(subArgs)
 		if strings.TrimSpace(*cfgPath) == "" {
-			return errors.New("usage: nektar bstore-provider run -config <provider.json>")
+			return errors.New("usage: nektar hub bstore-provider run -config <provider.json>")
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return runBstoreProvider(ctx, strings.TrimSpace(*cfgPath))
 	case "help", "-h", "--help":
-		fmt.Println(`nektar bstore-provider — LightBSV BRC-178 bstore storage provider
+		fmt.Println(`nektar hub bstore-provider — LightBSV BRC-178 bstore storage provider
 
 Usage:
-  nektar bstore-provider init -data <DIR>            Initialize provider wallet & print 66-hex identity key
-  nektar bstore-provider run  -config <provider.json> Run BRC-178 /bstore/v1/{challenge,renew,settle,terms} + BRC-167 /chirp/v1/objects/{hash}`)
+  nektar hub bstore-provider init -data <DIR>            Initialize provider wallet & print 66-hex identity key
+  nektar hub bstore-provider run  -config <provider.json> Run BRC-178 /bstore/v1/{challenge,renew,settle,terms} + BRC-167 /chirp/v1/objects/{hash}`)
 		return nil
 	default:
 		return fmt.Errorf("unknown bstore-provider subcommand %q (expected: init | run)", sub)

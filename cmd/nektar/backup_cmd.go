@@ -40,14 +40,14 @@ func cmdBackup(args []string) error {
 }
 
 func printBackupUsage() {
-	fmt.Println(`nektar backup — BRC-42 envelope-encrypted, WAL-safe state backups
+	fmt.Println(`nektar ops backup — BRC-42 envelope-encrypted, WAL-safe state backups
 
 Usage:
-  nektar backup create  [--out <dir|file.nktbak>] [--include-identity] [--passphrase-env VAR] [--keep 14] [--network testnet|main] [--data-dir <dir>]
-  nektar backup now     [--out <dir|file.nktbak>] [--include-identity] [--passphrase-env VAR] [--keep 14] [--network testnet|main] [--data-dir <dir>]
-  nektar backup verify  --file <archive.nktbak> [--network testnet|main] [--data-dir <dir>]
-  nektar backup restore --file <archive.nktbak> --data-dir <target-dir> [--passphrase-env VAR] [--network testnet|main]
-  nektar backup status  [--network testnet|main] [--data-dir <dir>]
+  nektar ops backup create  [--out <dir|file.nktbak>] [--include-identity] [--passphrase-env VAR] [--keep 14] [--network testnet|main] [--data-dir <dir>]
+  nektar ops backup now     [--out <dir|file.nktbak>] [--include-identity] [--passphrase-env VAR] [--keep 14] [--network testnet|main] [--data-dir <dir>]
+  nektar ops backup verify  --file <archive.nktbak> [--network testnet|main] [--data-dir <dir>]
+  nektar ops backup restore --file <archive.nktbak> --data-dir <target-dir> [--passphrase-env VAR] [--network testnet|main]
+  nektar ops backup status  [--network testnet|main] [--data-dir <dir>]
 
 Environment variables (automated background backups in nektar serve):
   NEKTAR_BACKUP_DIR          Local directory for atomic .nktbak snapshots

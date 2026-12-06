@@ -44,14 +44,14 @@ func cmdEmbed(args []string) error {
 }
 
 func printEmbedUsage() {
-	fmt.Println(`nektar embed — Multilingual neural semantic embeddings (local-first, private-safe)
+	fmt.Println(`nektar mem embed — Multilingual neural semantic embeddings (local-first, private-safe)
 
 Usage:
-  nektar embed status  [-json]
-  nektar embed setup   [--model bge-m3|nomic-embed-text] [--fast] [--provider ...] [--url ...] [--api-key ...]
-  nektar embed set     -provider <auto|ollama|lmstudio|llamacpp|openai|gemini|voyage|jina|custom|hash|disabled> [options]
-  nektar embed reindex [--wait] [--prune] [-json]
-  nektar embed test    "<text A>" "<text B>" [-json]
+  nektar mem embed status  [-json]
+  nektar mem embed setup   [--model bge-m3|nomic-embed-text] [--fast] [--provider ...] [--url ...] [--api-key ...]
+  nektar mem embed set     -provider <auto|ollama|lmstudio|llamacpp|openai|gemini|voyage|jina|custom|hash|disabled> [options]
+  nektar mem embed reindex [--wait] [--prune] [-json]
+  nektar mem embed test    "<text A>" "<text B>" [-json]
 
 Privacy model:
   - Local engines (Ollama :11434, LM Studio :1234, llama.cpp :8080) embed BOTH public and private
@@ -137,7 +137,7 @@ func printEmbedStatusHuman(raw any) {
 		fmt.Printf("  Privacy           : %s\n", privLabel)
 	} else {
 		fmt.Printf("Semantic Embeddings : BM25+Graph only (configured=%s · mode=%s)\n", st.ConfiguredProvider, st.Mode)
-		fmt.Println("  Tip               : Run `nektar embed setup` to enable multilingual bge-m3 (local Ollama) or a cloud API.")
+		fmt.Println("  Tip               : Run `nektar mem embed setup` to enable multilingual bge-m3 (local Ollama) or a cloud API.")
 	}
 	if st.EligibleFragments > 0 || st.EmbeddedFragments > 0 {
 		bf := ""
@@ -155,7 +155,7 @@ func printEmbedStatusHuman(raw any) {
 		for _, eng := range st.DetectedEngines {
 			best := eng.BestModel
 			if best == "" {
-				best = "(no embedding model installed — run `nektar embed setup`)"
+				best = "(no embedding model installed — run `nektar mem embed setup`)"
 			}
 			fmt.Printf("    - %-9s %s -> %s\n", eng.Provider, eng.BaseURL, best)
 		}
@@ -252,7 +252,7 @@ func cmdEmbedSetup(args []string) error {
 				chosenModel = anyReady.BestModel
 			}
 		} else if prov == "" {
-			return errors.New("no local Ollama/LM Studio/llama.cpp engine detected.\n  Option 1 (Local Private-Safe): install Ollama (https://ollama.com) then run `nektar embed setup`\n  Option 2 (Cloud API): `nektar embed setup --provider openai --api-key sk-...` (or gemini|voyage|jina)")
+			return errors.New("no local Ollama/LM Studio/llama.cpp engine detected.\n  Option 1 (Local Private-Safe): install Ollama (https://ollama.com) then run `nektar mem embed setup`\n  Option 2 (Cloud API): `nektar mem embed setup --provider openai --api-key sk-...` (or gemini|voyage|jina)")
 		}
 	}
 
@@ -406,7 +406,7 @@ func cmdEmbedTest(args []string) error {
 	ae := vector.NewAdaptiveEmbedder(ctx, "", nil)
 	st := ae.Status()
 	if !st.Active {
-		return errors.New("no active embedding provider found (run `nektar embed setup` first)")
+		return errors.New("no active embedding provider found (run `nektar mem embed setup` first)")
 	}
 	t0 := time.Now()
 	docVecs, err := vector.EmbedWithKind(ctx, ae, vector.KindDocument, []string{textA})
@@ -474,5 +474,5 @@ func quickSemanticSummaryLine() string {
 		}
 		return fmt.Sprintf("%s (%s)", st.Model, scope)
 	}
-	return "BM25+Graph (run `nektar embed setup` to enable multilingual bge-m3)"
+	return "BM25+Graph (run `nektar mem embed setup` to enable multilingual bge-m3)"
 }

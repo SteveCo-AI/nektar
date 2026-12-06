@@ -152,7 +152,7 @@ func (s *Service) ListSkills(ctx context.Context, shard string) ([]memrepo.Verif
 			}
 		}
 	}
-	var out []memrepo.VerifiedSkillSummary
+	out := make([]memrepo.VerifiedSkillSummary, 0)
 	for _, sh := range shards {
 		man, wasmByPath, err := s.loadShardSkillBlobs(ctx, sh)
 		if err != nil {

@@ -257,7 +257,7 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 			if est.Active {
 				log.Printf("semantic embeddings: active mode=%s model=%s provider=%s local=%v", est.Mode, est.Model, est.Provider, est.IsLocal)
 			} else {
-				log.Printf("semantic embeddings: BM25+Graph mode (watching localhost every 60s; run `nektar embed setup` to enable bge-m3)")
+				log.Printf("semantic embeddings: BM25+Graph mode (watching localhost every 60s; run `nektar mem embed setup` to enable bge-m3)")
 			}
 			rt.mem.StartEmbeddingSupervisor(subCtx, adaptive)
 		}()

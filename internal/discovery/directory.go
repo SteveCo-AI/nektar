@@ -602,6 +602,7 @@ func HedgedLookupRendezvous[T any](
 		ch <- outcome{items: items, err: lErr}
 	}
 
+	remaining := 1
 	go runOne(candidates[0])
 	timer := time.NewTimer(hedgeAfter)
 	defer timer.Stop()
@@ -610,12 +611,14 @@ func HedgedLookupRendezvous[T any](
 	launchSecondary := func() {
 		if !launchedSecond && len(candidates) > 1 {
 			launchedSecond = true
+			remaining++
 			go runOne(candidates[1])
 		}
 	}
 
 	select {
 	case first := <-ch:
+		remaining--
 		if first.err == nil && len(first.items) > 0 {
 			return first.items
 		}
@@ -626,11 +629,7 @@ func HedgedLookupRendezvous[T any](
 		return nil
 	}
 
-	expectedRemaining := 0
-	if launchedSecond {
-		expectedRemaining = 1
-	}
-	for range expectedRemaining + 1 {
+	for range remaining {
 		select {
 		case next := <-ch:
 			if next.err == nil && len(next.items) > 0 {
@@ -638,9 +637,6 @@ func HedgedLookupRendezvous[T any](
 			}
 		case <-ctx.Done():
 			return nil
-		}
-		if !launchedSecond {
-			break
 		}
 	}
 	// Fallback past top-2 if cluster has >2 hosts.

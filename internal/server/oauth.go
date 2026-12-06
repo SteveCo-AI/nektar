@@ -424,7 +424,7 @@ func (a *App) verifyOAuthPresentedToken(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusUnauthorized, map[string]string{
 			"error":             "access_denied",
 			"error_description": "invalid nektar token",
-			"hint":              "Paste the token from ~/.nektar/http-token or startup banner, or run 'nektar open' first.",
+			"hint":              "Paste the token from ~/.nektar/http-token or startup banner, or run 'nektar up --open' first.",
 		})
 		return false
 	}

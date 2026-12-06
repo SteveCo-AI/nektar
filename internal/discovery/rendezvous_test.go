@@ -1,8 +1,11 @@
 package discovery
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
+	"time"
 )
 
 // TestDEV12_RendezvousHashingMinimalChurn verifies DEV-12:
@@ -44,4 +47,63 @@ func TestDEV12_RendezvousHashingMinimalChurn(t *testing.T) {
 	if moved < 120 || moved > 300 {
 		t.Fatalf("unexpected HRW churn: moved %d/%d keys (expected ~200)", moved, total)
 	}
+}
+
+func TestHedgedLookupRendezvousEmptyReturnsImmediately(t *testing.T) {
+	hosts := []string{"https://hub1.nektar.run", "https://hub2.nektar.run"}
+
+	t.Run("two_fast_empty_hosts_do_not_deadlock", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		start := time.Now()
+		got := HedgedLookupRendezvous(ctx, nil, hosts, "offers:ops", 150*time.Millisecond, func(_ context.Context, _ string) ([]string, error) {
+			return nil, nil
+		})
+		elapsed := time.Since(start)
+		if len(got) != 0 {
+			t.Fatalf("expected empty result, got %v", got)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("HedgedLookupRendezvous stalled on empty hosts: elapsed=%v", elapsed)
+		}
+	})
+
+	t.Run("primary_error_falls_back_to_secondary", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		ordered := OrderHostsRendezvous(hosts, "boxes:demo")
+		got := HedgedLookupRendezvous(ctx, nil, hosts, "boxes:demo", 150*time.Millisecond, func(_ context.Context, h string) ([]string, error) {
+			if h == ordered[0] {
+				return nil, errors.New("boom")
+			}
+			return []string{"ok-from-secondary"}, nil
+		})
+		if len(got) != 1 || got[0] != "ok-from-secondary" {
+			t.Fatalf("expected secondary hit, got %v", got)
+		}
+	})
+
+	t.Run("slow_primary_hedges_to_fast_secondary", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		ordered := OrderHostsRendezvous(hosts, "offers:slow")
+		start := time.Now()
+		got := HedgedLookupRendezvous(ctx, nil, hosts, "offers:slow", 30*time.Millisecond, func(hCtx context.Context, h string) ([]string, error) {
+			if h == ordered[0] {
+				select {
+				case <-time.After(1 * time.Second):
+					return []string{"late-primary"}, nil
+				case <-hCtx.Done():
+					return nil, hCtx.Err()
+				}
+			}
+			return []string{"fast-secondary"}, nil
+		})
+		if len(got) != 1 || got[0] != "fast-secondary" {
+			t.Fatalf("expected fast secondary hit, got %v", got)
+		}
+		if time.Since(start) > 400*time.Millisecond {
+			t.Fatalf("hedged failover took too long: %v", time.Since(start))
+		}
+	})
 }

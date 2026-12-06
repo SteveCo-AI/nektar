@@ -33,6 +33,7 @@ func cmdDock(args []string) error {
 	fs := flag.NewFlagSet("dock", flag.ContinueOnError)
 	target := fs.String("client", "auto", "Target client(s): auto|claude|claude-desktop|antigravity|openai|cursor|windsurf|vscode|zed|cline|continue|opencode|gemini|goose|codex|hermes|openclaw|proxy")
 	dry := fs.Bool("dry", false, "Preview changes without writing files")
+	dryRun := fs.Bool("dry-run", false, "Alias for -dry")
 	uninstall := fs.Bool("uninstall", false, "Remove Nektar entries cleanly while leaving sibling configs untouched")
 	urlFlag := fs.String("url", "", "Override daemon HTTP base URL")
 	tokFlag := fs.String("token", "", "Override bearer token")
@@ -79,12 +80,13 @@ func cmdDock(args []string) error {
 	home, _ := os.UserHomeDir()
 	mcpURL := liveURL + "/mcp"
 
+	dryMode := *dry || *dryRun
 	results := dock.Apply(dock.Options{
 		Home:      home,
 		ExePath:   exePath,
 		LiveURL:   liveURL,
 		Token:     tok,
-		Dry:       *dry,
+		Dry:       dryMode,
 		Uninstall: *uninstall,
 	}, targets)
 
@@ -102,7 +104,7 @@ func cmdDock(args []string) error {
 
 	if *asJSON {
 		return printJSON(map[string]any{
-			"dry":       *dry,
+			"dry":       dryMode,
 			"uninstall": *uninstall,
 			"url":       liveURL,
 			"mcpUrl":    mcpURL,
@@ -111,8 +113,8 @@ func cmdDock(args []string) error {
 		})
 	}
 
-	printDockSummaryHeader(exePath, liveURL, liveInfo, *dry, *uninstall)
-	printDockResults(results, home, *dry, *uninstall)
+	printDockSummaryHeader(exePath, liveURL, liveInfo, dryMode, *uninstall)
+	printDockResults(results, home, dryMode, *uninstall)
 
 	if showProxy || len(results) == 0 {
 		printDockProxyInstructions(liveURL, tok, *shardFlag)

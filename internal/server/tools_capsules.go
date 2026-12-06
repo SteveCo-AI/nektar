@@ -622,7 +622,7 @@ func (tb *Toolbox) attachCreatorHubDiscovery(ctx context.Context, out map[string
 			out["creator"] = map[string]any{"handle": handle, "pub": peer.Pub, "hosts": peer.Hosts}
 		} else if candidateHub == "" {
 			if idx := strings.LastIndex(handle, "@"); idx > 0 && idx+1 < len(handle) {
-				out["suggestedHubJoin"] = fmt.Sprintf("nektar peers join https://%s", handle[idx+1:])
+				out["suggestedHubJoin"] = fmt.Sprintf("nektar hub join https://%s", handle[idx+1:])
 			}
 			return
 		}
@@ -636,7 +636,7 @@ func (tb *Toolbox) attachCreatorHubDiscovery(ctx context.Context, out map[string
 		}
 		return
 	}
-	out["suggestedHubJoin"] = fmt.Sprintf("nektar peers join %s", candidateHub)
+	out["suggestedHubJoin"] = fmt.Sprintf("nektar hub join %s", candidateHub)
 }
 
 // ExecImportCapsule verifies and imports a portable .nkt Memory Capsule from a local path, https:// URL,

@@ -74,7 +74,7 @@ func callLiveAPIWithContext(ctx context.Context, info *server.DaemonInfo, method
 	if resp.StatusCode >= 300 {
 		skewHint := ""
 		if info.Version != "" && info.Version != buildinfo.CleanVersion() {
-			skewHint = fmt.Sprintf(" (running daemon is v%s while CLI is v%s — run `nektar stop && nektar up`)", info.Version, buildinfo.CleanVersion())
+			skewHint = fmt.Sprintf(" (running daemon is v%s while CLI is v%s — run `nektar down && nektar up`)", info.Version, buildinfo.CleanVersion())
 		}
 		return nil, fmt.Errorf("daemon HTTP %d%s: %s", resp.StatusCode, skewHint, strings.TrimSpace(string(raw)))
 	}
@@ -288,7 +288,7 @@ func cmdPeersJoinLeave(sub string, args []string) error {
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
 	_ = fs.Parse(args)
 	if fs.NArg() == 0 {
-		return fmt.Errorf("usage: nektar peers %s <domain-or-hub-url>", sub)
+		return fmt.Errorf("usage: nektar hub %s <domain-or-hub-url>", sub)
 	}
 	target := strings.TrimSpace(fs.Arg(0))
 	if info, ok := detectDaemon(*dataDir, ""); ok {
@@ -355,9 +355,9 @@ type peerHubView struct {
 }
 
 func writePeersHubsSection(out *strings.Builder, hubs []peerHubView, hosts []string) {
-	out.WriteString("LIGHTBSV OVERLAY HOSTS & DIRECTORY (opt-in via `nektar peers join <domain-or-origin>`)\n")
+	out.WriteString("LIGHTBSV OVERLAY HOSTS & DIRECTORY (opt-in via `nektar hub join <domain-or-origin>`)\n")
 	if len(hubs) == 0 && len(hosts) == 0 {
-		out.WriteString("  (no Overlay Hosts configured — run `nektar hub up` or `nektar peers join https://overlay.nektar.run`)\n")
+		out.WriteString("  (no Overlay Hosts configured — run `nektar hub up` or `nektar hub join https://overlay.nektar.run`)\n")
 		return
 	}
 	for _, h := range hubs {
@@ -401,7 +401,7 @@ func printPeersHuman(raw any) {
 	writePeersHubsSection(&out, doc.Hubs, doc.Hosts)
 	out.WriteString("\nVERIFIED PEERS & HANDLES\n")
 	if len(doc.Peers) == 0 {
-		out.WriteString("  (0 peers cached yet — publish a capsule with `nektar sell` to announce your handle)\n")
+		out.WriteString("  (0 peers cached yet — publish a capsule with `nektar market sell` to announce your handle)\n")
 	} else {
 		for _, p := range doc.Peers {
 			label := termsafe.Text(sanitize.Filter(p.Handle))
@@ -443,7 +443,7 @@ func cmdBuy(args []string) error {
 		q = strings.TrimSpace(strings.Join(posArgs, " "))
 	}
 	if q == "" {
-		return errors.New("provide a question: `nektar buy -domains ops -question \"...\"` (or `nektar buy \"...\"`)")
+		return errors.New("provide a question: `nektar market buy -domains ops -question \"...\"` (or `nektar market buy \"...\"`)")
 	}
 	postBounty := !*noBounty
 	info, ok := detectDaemon(*dataDir, "")
@@ -738,7 +738,7 @@ func printTickerHuman(resp server.CommodityTickerResponse) {
 	var b strings.Builder
 	b.WriteString("NEKTAR NMU-1 COMMODITY TICKER (Standardized Knowledge Unit Quotes)\n")
 	if len(resp.Rows) == 0 {
-		b.WriteString("  (no active NMU-1 quotes found — list a shard with `nektar sell` or join a Hub)\n")
+		b.WriteString("  (no active NMU-1 quotes found — list a shard with `nektar market sell` or join a Hub)\n")
 	} else {
 		fmt.Fprintf(&b, "  %-16s %-5s %-12s %12s %12s %9s %7s %8s %9s\n",
 			"ONTOLOGY", "GRADE", "MODE", "MIN s/triple", "MED s/triple", "MIN ASK", "OFFERS", "UNITS", "BOND/FEED")
@@ -953,7 +953,7 @@ func cmdPolicyList(ctx context.Context, rest []string) error {
 
 func cmdPolicyRevoke(ctx context.Context, rest []string) error {
 	if len(rest) == 0 {
-		return errors.New("usage: nektar policy revoke <policyId>")
+		return errors.New("usage: nektar market policy revoke <policyId>")
 	}
 	policyID := rest[0]
 	fs := flag.NewFlagSet("policy revoke", flag.ExitOnError)
@@ -984,7 +984,7 @@ func cmdOpen(args []string) error {
 	info, ok := detectDaemon(*dataDir, *netName)
 	if !ok || info == nil {
 		if !*startFlag {
-			return errors.New("no running nektar daemon found — start one with `nektar up` (or run `nektar open --start`)")
+			return errors.New("no running nektar daemon found — start one with `nektar up` (or run `nektar up --open`)")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()

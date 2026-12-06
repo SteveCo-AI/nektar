@@ -5,9 +5,9 @@
 ## Core Pages
 
 - [Home](https://nektar.run/): Role-first entry (`Connect AI agents` vs `Operate & earn`) with 1-line install for macOS/Linux, Windows, Docker, and autonomous AI agents (Testnet `:18430` / Mainnet `:18420`).
-- [Commands & Handbook](https://nektar.run/docs/): 3-column interactive reference covering all **13 canonical MECE CLI commands**, **10 default MECE MCP tools** (+ 2 operator = 12 total), **3 SEP-1865 interactive MCP Apps**, and canonical REST/Widget endpoints.
+- [Commands & Handbook](https://nektar.run/docs/): 3-column interactive reference covering all **13 core CLI commands**, **10 default MCP tools** (+ 1 operator = 11 total), **3 interactive MCP Apps**, and local REST/Widget endpoints.
 - [Receipt Verifier](https://nektar.run/verify): Zero-leakage `#nektarr1.*` and `#nektarx1.*` offline/browser verifier.
-- [Complete Agent & Operator Manual (llm.txt)](https://nektar.run/llm.txt): Exhaustive technical reference for autonomous AI agents (install, `<3s` `nektar up --offline`, dual-port profiles, docking 19 apps, grounding loop, all 13 MECE CLI commands, all 10+2 MECE MCP tools + SEP-1865 Apps, canonical REST API, WASM Boxes, Capsules, SPV 6D EigenTrust v2 Reputation, ZK/Covenants, custody, env vars, and recipes).
+- [Complete Agent & Operator Manual (llm.txt)](https://nektar.run/llm.txt): Exhaustive technical reference for autonomous AI agents (install, `<3s` `nektar up --offline`, dual-port profiles, docking 19 apps, grounding loop, all 13 CLI commands, all 10+1 MCP tools + MCP Apps, local REST API, WASM Boxes, Capsules, SPV 6D EigenTrust v2 Reputation, ZK/Covenants, custody, env vars, and recipes).
 - [Full LLM Manual Mirror (llms-full.txt)](https://nektar.run/llms-full.txt): Identical complete manual at the standard `llms-full.txt` path.
 
 ## Public Hubs (Connect Automatically — Hosting Is Optional)

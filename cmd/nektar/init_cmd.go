@@ -45,7 +45,7 @@ func cmdInit(args []string) error {
 			}
 		}
 		if confirm != "I_UNDERSTAND" {
-			return errors.New("mainnet requires --confirm I_UNDERSTAND (e.g. `nektar init --network main --confirm I_UNDERSTAND`)")
+			return errors.New("mainnet requires --confirm I_UNDERSTAND (e.g. `nektar up --offline --network main --confirm I_UNDERSTAND`)")
 		}
 		_ = os.Setenv("NEKTAR_MAINNET_CONFIRM", confirm)
 	}
@@ -248,7 +248,7 @@ func cmdSwitchNetwork(args []string) error {
 			}
 		}
 		if confirm != "I_UNDERSTAND" {
-			return errors.New("switching to BSV Mainnet requires --confirm I_UNDERSTAND (e.g. `nektar switch-network main --confirm I_UNDERSTAND`)")
+			return errors.New("switching to BSV Mainnet requires --confirm I_UNDERSTAND (e.g. `nektar wallet network main --confirm I_UNDERSTAND`)")
 		}
 	}
 

@@ -43,15 +43,15 @@ func cmdStanding(args []string) error {
 }
 
 func printStandingUsage() {
-	fmt.Println(`nektar standing — Policy-driven autonomous Standing Orders (0%-CPU hub watchers)
+	fmt.Println(`nektar market standing — Policy-driven autonomous Standing Orders (0%-CPU hub watchers)
 
 Usage:
-  nektar standing create -domains ops,bsv -query "..." -max 250 [options]
-  nektar standing list [-json]
-  nektar standing steer  -id <orderId> [-max N] [-extend SECONDS] [-reason "..."]
-  nektar standing pause  -id <orderId> [-reason "..."]
-  nektar standing resume -id <orderId> [-reason "..."]
-  nektar standing cancel -id <orderId> [-reason "..."]
+  nektar market standing create -domains ops,bsv -query "..." -max 250 [options]
+  nektar market standing list [-json]
+  nektar market standing steer  -id <orderId> [-max N] [-extend SECONDS] [-reason "..."]
+  nektar market standing pause  -id <orderId> [-reason "..."]
+  nektar market standing resume -id <orderId> [-reason "..."]
+  nektar market standing cancel -id <orderId> [-reason "..."]
 
 Create options:
   -domains <csv>        Target market domains (e.g. ops,security,bsv)

@@ -485,8 +485,8 @@ func TestAuthMatrixMemRepoGitOAuthWellKnownAndToolParity(t *testing.T) {
 	pair401 := doReq(http.MethodGet, "/pair?code=expired-bogus", "", "", "")
 	pairBody, _ := io.ReadAll(pair401.Body)
 	pair401.Body.Close()
-	if pair401.StatusCode != http.StatusUnauthorized || !strings.Contains(pair401.Header.Get("Content-Type"), "text/html") || !strings.Contains(string(pairBody), "nektar open") {
-		t.Fatalf("F-11 REGRESSION: expired /pair should render HTML recovery bumper with 'nektar open', got %d %q %s", pair401.StatusCode, pair401.Header.Get("Content-Type"), string(pairBody))
+	if pair401.StatusCode != http.StatusUnauthorized || !strings.Contains(pair401.Header.Get("Content-Type"), "text/html") || !strings.Contains(string(pairBody), "nektar up --open") {
+		t.Fatalf("F-11 REGRESSION: expired /pair should render HTML recovery bumper with 'nektar up --open', got %d %q %s", pair401.StatusCode, pair401.Header.Get("Content-Type"), string(pairBody))
 	}
 
 	// Register OAuth client and submit wrong token -> 401 inline HTML error with fresh CSRF cookie.

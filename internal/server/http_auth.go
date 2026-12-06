@@ -138,7 +138,7 @@ func (a *App) withAuth(next http.Handler) http.Handler {
 			}
 			writeJSON(w, http.StatusUnauthorized, map[string]string{
 				"error": "unauthorized",
-				"hint":  "Pass Authorization: Bearer <token> (see ~/.nektar/http-token or startup banner), or run 'nektar open' for a browser session.",
+				"hint":  "Pass Authorization: Bearer <token> (see ~/.nektar/http-token or startup banner), or run 'nektar up --open' for a browser session.",
 			})
 			return
 		}
@@ -162,23 +162,23 @@ func (a *App) withOperatorAuth(next http.Handler) http.Handler {
 			if a.matchOAuthToken(tok, false) {
 				writeJSON(w, http.StatusForbidden, map[string]string{
 					"error": "operator token required",
-					"hint":  "This action requires the operator token (OAuth mcp:tools tokens cannot perform operator actions). See ~/.nektar/operator-token or run 'nektar open'.",
+					"hint":  "This action requires the operator token (OAuth mcp:tools tokens cannot perform operator actions). See ~/.nektar/operator-token or run 'nektar up --open'.",
 				})
 				return
 			}
 			writeJSON(w, http.StatusUnauthorized, map[string]string{
 				"error": "operator token required",
-				"hint":  "Pass Authorization: Bearer <operator-token> (see ~/.nektar/operator-token), or run 'nektar open' for a browser session.",
+				"hint":  "Pass Authorization: Bearer <operator-token> (see ~/.nektar/operator-token), or run 'nektar up --open' for a browser session.",
 			})
 			return
 		}
 		needOp := a.cfg.OperatorToken != ""
 		if !a.tokenMatches(tok, needOp) {
 			code := http.StatusUnauthorized
-			hint := "Pass Authorization: Bearer <operator-token> (see ~/.nektar/operator-token), or run 'nektar open' for a browser session."
+			hint := "Pass Authorization: Bearer <operator-token> (see ~/.nektar/operator-token), or run 'nektar up --open' for a browser session."
 			if needOp && a.tokenMatches(tok, false) {
 				code = http.StatusForbidden
-				hint = "This action requires the operator token (not the agent HTTP token). See ~/.nektar/operator-token or run 'nektar open'."
+				hint = "This action requires the operator token (not the agent HTTP token). See ~/.nektar/operator-token or run 'nektar up --open'."
 			}
 			writeJSON(w, code, map[string]string{
 				"error": "operator token required",
@@ -202,7 +202,7 @@ func (a *App) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 	if (a.cfg.APIToken != "" || a.cfg.OperatorToken != "") && !a.tokenMatches(in.Token, false) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{
 			"error": "invalid token",
-			"hint":  "Paste the token from ~/.nektar/operator-token (or ~/.nektar/http-token), or run 'nektar open' for a fresh pairing link.",
+			"hint":  "Paste the token from ~/.nektar/operator-token (or ~/.nektar/http-token), or run 'nektar up --open' for a fresh pairing link.",
 		})
 		return
 	}
@@ -260,7 +260,7 @@ a{color:#f7991b}</style></head><body><div class="box">
 <h1>Pairing link expired or already used</h1>
 <p>This single-use pairing code is invalid or expired pairing code (links expire after 5 minutes or one click).</p>
 <p>Generate a fresh dashboard link in your terminal:</p>
-<pre>nektar open</pre>
+<pre>nektar up --open</pre>
 <p><small>Or open <a href="/">the dashboard</a> and sign in with your operator token.</small></p>
 </div></body></html>`)
 		return

@@ -106,10 +106,10 @@ func describeLockConflict(lockPath, dataDir string, lockErr error) error {
 		prev = readDaemonLockFallback(dataDir)
 	}
 	if prev.PID > 0 {
-		return fmt.Errorf("nektar: another daemon (pid=%d, listen=%s) is already running for %s — connect with `nektar mcp` or `nektar open`, or stop it with `nektar stop` (pid %d)",
+		return fmt.Errorf("nektar: another daemon (pid=%d, listen=%s) is already running for %s — connect with `nektar mcp` or `nektar up --open`, or stop it with `nektar down` (pid %d)",
 			prev.PID, prev.Listen, dataDir, prev.PID)
 	}
-	return fmt.Errorf("nektar: another instance already holds %s — connect with `nektar mcp` or `nektar open`, or stop it with `nektar stop` (%w)", lockPath, lockErr)
+	return fmt.Errorf("nektar: another instance already holds %s — connect with `nektar mcp` or `nektar up --open`, or stop it with `nektar down` (%w)", lockPath, lockErr)
 }
 
 func readDaemonLockFallback(dataDir string) lockFileRecord {

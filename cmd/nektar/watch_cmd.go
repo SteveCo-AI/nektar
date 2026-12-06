@@ -37,7 +37,7 @@ func cmdWatch(args []string) error {
 			return enc.Encode(repos)
 		}
 		if len(repos) == 0 {
-			fmt.Println("No watched repositories yet. Run `nektar watch .` inside a git repo.")
+			fmt.Println("No watched repositories yet. Run `nektar mem watch .` inside a git repo.")
 			return nil
 		}
 		for _, r := range repos {

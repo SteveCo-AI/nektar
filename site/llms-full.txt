@@ -42,17 +42,17 @@ Always use **Memory** (never "shard") in user-facing text.
 Before running commands, determine which role matches the user's goal so you never overwhelm an AI user with infrastructure steps:
 
 ### Role A: AI Agent User ("I just want my AI tools to share provable memory")
-- **Needs:** `nektar up --offline` (`< 3s` cold start) or `nektar up`, `nektar dock`, optional `nektar mem embed setup`, and the lean **10 default MECE MCP tools** (`recall`, `remember`, `groundedAnswer`, `verify`, `memory`, `ontology`, `market`, `box`, `network`, `node`).
+- **Needs:** `nektar up --offline` (`< 3s` cold start) or `nektar up`, `nektar dock`, optional `nektar mem embed setup`, and the lean **10 default MCP tools** (`recall`, `remember`, `groundedAnswer`, `verify`, `memory`, `ontology`, `market`, `box`, `network`, `node`).
 - **Local Dashboard:** 4 primary tabs (**Memories**, **AI apps**, **Market**, **Wallet**) + footer **Settings** and a single global **InspectorDrawer**, landing directly on **Memories**.
-- **Does NOT need:** Hub hosting (`nektar hub up`), `bstore-provider`, `payee`, `bweb`, `vault`, `bond`, or manual UTXO management.
+- **Does NOT need:** Hub hosting (`nektar hub up`), `bstore-provider`, `payee`, `vault`, `bond`, or manual UTXO management.
 - **Default network:** Testnet (`nektar up` starts on `127.0.0.1:18430` in `~/.nektar/test`, auto-docks installed AI apps, and verifies a live receipt in ~25 seconds — local Memories & Receipts work free at `0 sats`; fund the printed deposit address only when anchoring on-chain or trading).
 
 ### Role B: Node & Market Operator ("I want to operate a node, sell Capsules/Boxes, and earn/spend sats")
 - **Needs:** Everything in Role A + Mainnet setup (`nektar up --mainnet --confirm I_UNDERSTAND` on `127.0.0.1:18420` in `~/.nektar/main`), profile toggling (`nektar wallet network`), wallet custody (`embedded` SQLite default or opt-in `--wallet client` via BSV Desktop `:3321`), LightBSV identity (`nektar handle claim <name>`), `nektar market {search,buy,sell,standing,policy}`, `nektar box {publish,call,pipeline}`, `nektar ops backup`, `nektar ops service install`.
 - **Still does NOT need to host a Hub:** Nodes automatically connect to public Hubs (`https://overlay.nektar.run`, `https://overlay2.nektar.run` on Mainnet; `https://testnet.nektar.run`, `https://testnet2.nektar.run` on Testnet).
 
-### Role C: Optional Infrastructure Host ("I want to run a public/private Hub, storage provider, or verifiable bweb site")
-- **Needs:** `nektar hub up --domain <fqdn>`, `OVERLAY_GASP_PEERS`, `nektar hub bstore-provider`, `nektar hub payee`, `nektar hub moderate`, `nektar ops bweb`, `nektar handle domain-docs`.
+### Role C: Optional Infrastructure Host ("I want to run a public/private Hub or storage provider")
+- **Needs:** `nektar hub up --domain <fqdn>`, `OVERLAY_GASP_PEERS`, `nektar hub bstore-provider`, `nektar hub payee`, `nektar hub moderate`, `nektar handle domain-docs`.
 - **Important:** Never deploy a Hub unless the user explicitly asks to host relay/overlay infrastructure.
 
 ---
@@ -197,29 +197,28 @@ All commands are subcommands of the single `nektar` binary (`cmd/nektar`). Run `
 | 10 | `wallet` | `status`, `address [--qr]`, `utxos`, `actions`, `ledger [--format csv\|json]`, `sync`, `fund --from-desktop --sats N`, `import`, `send`, `sweep`, `consolidate`, `fuel`, `recovery <split\|combine>`, `network <test\|main>`, `vault <deploy\|status\|pause\|resume\|rotate-agent\|sweep>`, `bond <open\|commit\|status\|seize\|close>` | Embedded BRC-100 SQLite wallet, BSV Desktop (:3321) bridge, Shamir recovery, hermetic Testnet/Mainnet profile switchboard, and Rúnar covenants.<br>`nektar wallet address --qr` · `nektar wallet network main --confirm I_UNDERSTAND --start` |
 | 11 | `handle` | `claim <name>`, `show`, `resolve <handle@domain>`, `export-recovery`, `rotate`, `retire`, `kill`, `domain-docs -domain FQDN -handle NAME` | SPV-verified LightBSV `bfinger` + BRC-169 `<name>@nektar.run` identity, TOFU pinning, anti-whitewashing rotation, and custom-domain DNS docs.<br>`nektar handle claim alice` |
 | 12 | `dock` | `[client] [--dry] [--uninstall] [--json]`, `hook <session-start\|prefetch\|verify-receipt\|outcome>`, `mcp [--direct]` | Wire 19 installed AI apps non-destructively, run IDE hooks, or run the stdio MCP bridge.<br>`nektar dock --client auto --dry` |
-| 13 | `ops` | `bweb <publish\|terms\|advertise\|race\|check\|advertised>`, `backup <create\|now\|verify\|restore\|status>`, `service <install\|start\|stop\|restart\|status\|uninstall>`, `zk <status\|init\|import-ptau\|prove\|verify\|export-vk\|ceremony>`, `seed`, `version`, `upgrade [--check\|--force]` | Verifiable `bweb` hosting, `NKTBAK02` encrypted WAL backups, cross-platform `kardianos/service` supervision, gnark BN254 ZK tools, and signed binary upgrades.<br>`nektar ops backup now --out ./backups --keep 14` |
+| 13 | `ops` | `backup <create\|now\|verify\|restore\|status>`, `service <install\|start\|stop\|restart\|status\|uninstall>`, `zk <status\|init\|import-ptau\|prove\|verify\|export-vk\|ceremony>`, `seed`, `version`, `upgrade [--check\|--force]` | `NKTBAK02` encrypted WAL backups, cross-platform `kardianos/service` supervision, gnark BN254 ZK tools, demo seeding, and signed binary upgrades.<br>`nektar ops backup now --out ./backups --keep 14` |
 
 ---
 
-## 7. Complete MECE MCP Tools Reference (10 Default Agent + 2 Operator = 12 Total)
+## 7. Complete MCP Tools Reference (10 Default Agent + 1 Operator = 11 Total)
 
 Available over stdio (`nektar mcp` / `nektar dock mcp`) and Streamable HTTP (`POST /mcp` on `:18430` Testnet / `:18420` Mainnet), plus REST shortcut `POST /v1/tools/{name}`. Zero internal `_app_*` tools leak into `tools/list`.
 
-### 7.1 Agent Profile (10 MECE Tools — Enabled by Default)
+### 7.1 Agent Profile (10 Tools — Enabled by Default)
 1. **`recall`** — Hybrid FTS5 BM25 + Mangle + Knowledge DAG + local HNSW neural recall (`query`, optional `memory`, `branch`, `atCommit`, `limit`, `lineageSeq` for DAG inspection, `proveZk` for BN254 PLONK proof).
 2. **`remember`** — Commit or edit a provenance-signed fragment/file in a Memory (`memory`, `text`, `path`, `branch`, `commitMessage`, `public`, `autoAnchor`, `contradicts`).
 3. **`groundedAnswer`** — Verify claims against cited fragments (`claims`: `[{text, cites, quotes}]`), strip hallucinations, return `linkedAnswer` exact-word spans, and mint a signed `nektarr1.*` Memory Receipt + `verifyUrl` + `footer`.
-4. **`verify`** — Universal verifier (`action`: `receipt|prove|compactProve|consistencyProof`) validating both `nektarr1.*` Memory Receipts and `nektarx1.*` Box Receipts, §16 delegations, `ZKAttestation`, SPV anchors, and O(log N) MMR proofs.
-5. **`memory`** — Full Git-compatible Memory & Capsule lifecycle (`action`: `list|log|show|tree|read|diff|blame|verify|rm|branch|fork|merge|cherryPick|revert|tag|bisect|forget|anchor|export|import|ingest|watch|unwatch`).
-6. **`ontology`** — Manage domain TBox ontologies, Bridge Shards, JevGraph extraction, and Mangle-gated edge review (`action`: `init|list|show|validate|commit|extract|edges|review|align`).
-7. **`market`** — Unified Capsule trading & discovery (`action`: `search|buy|sell|want|watch|deals|ticker|subscriptions`): 0-sat offer ranking with SPV 6D EigenTrust v2 trust badges, atomic BRC-29 + BRC-369 settlement, fail-closed PII-scrubbed selling, and 0%-CPU `StandingOrder` bounties.
-8. **`box`** — Pay-per-call WebAssembly Boxes & pipelines (`action`: `list|publish|call|pipeline`): auto-routes local `wazero` vs remote HTTP 402 / NAT `tm_bbox_<office>`, pre-pay schema check (`0 sats` on bad input), `nektarx1.*` verification, and composite Memory → Box → `nektarr1.*` pipelines.
-9. **`network`** — Hub discovery & LightBSV human identity (`action`: `peers|handle`): discover/join BRC-180 Hubs (`joinHub`) and claim/show/resolve `<handle>@nektar.run` via `bfinger` + BRC-169.
-10. **`node`** — Node health, status, wallet & SEP-1865 Wallet Switchboard controls (`action`: `status|doctor|fund|wallet`, plus UI-capability-token-guarded `switchNetwork`, `spendGuard`, `killSwitch`, `approveDeal`).
+4. **`verify`** — Universal verifier (`action`: `receipt|spv|compact|consistency|fields|zk`) validating both `nektarr1.*` Memory Receipts and `nektarx1.*` Box Receipts, §16 delegations, `ZKAttestation`, SPV anchors, and O(log N) MMR proofs.
+5. **`memory`** — Full Git-compatible Memory & Capsule lifecycle (`action`: `list|read|tree|log|show|diff|blame|branch|fork|merge|revert|cherryPick|tag|bisect|rm|forget|anchor|export|import|ingest|watch|unwatch|pinSymbol`).
+6. **`ontology`** — Manage domain TBox ontologies, Bridge Shards, JevGraph extraction, edge review, and axioms (`action`: `init|list|show|validate|extract|edges|review|align|commitAxioms`).
+7. **`market`** — Unified Capsule trading & discovery (`action`: `search|buy|sell|orders|orderCreate|orderSteer|orderCancel|deals|ticker|subscriptions|revokeSubscription`): 0-sat offer ranking with SPV 6D EigenTrust v2 trust badges, atomic BRC-29 + BRC-369 settlement, fail-closed PII-scrubbed selling, and 0%-CPU `StandingOrder` bounties.
+8. **`box`** — Pay-per-call WebAssembly Boxes & pipelines (`action`: `list|call|publish|pipeline`): auto-routes local `wazero` vs remote HTTP 402 / NAT `tm_bbox_<office>`, pre-pay schema check (`0 sats` on bad input), `nektarx1.*` verification, and composite Memory → Box → `nektarr1.*` pipelines.
+9. **`network`** — Hub discovery & LightBSV human identity (`action`: `peers|joinHub|leaveHub|handleClaim|handleShow|handleResolve`): discover/join BRC-180 Hubs and claim/show/resolve `<handle>@nektar.run` via `bfinger` + BRC-169.
+10. **`node`** — Node health, status, wallet, funding, approvals & SEP-1865 Wallet Switchboard controls (`action`: `status|fund|doctor|approvals`).
 
-### 7.2 Operator Profile Additions (2 Additional Tools When `NEKTAR_TOOL_PROFILE=operator`)
-11. **`security`** — Operator access control & lattice encryption (`action`: `authorize|borgGroup|provisionClearance|rotateLattice`): evaluate active AWS Cedar policies, manage Borg BRC-369 groups, and rotate CLKA epochs.
-12. **`publishSite`** — Publish a Memory tree or static directory onto a verifiable LightBSV `bweb` site backed by `bstore`.
+### 7.2 Operator Profile Addition (1 Additional Tool When `NEKTAR_TOOL_PROFILE=operator`)
+11. **`security`** — Operator access control & lattice encryption (`action`: `borg|clearance|rotateLattice|authorize`): evaluate active AWS Cedar policies, manage Borg BRC-369 groups, and rotate CLKA epochs.
 
 ---
 
@@ -250,8 +249,8 @@ Available over stdio (`nektar mcp` / `nektar dock mcp`) and Streamable HTTP (`PO
 - **WASM Boxes:**
   - `GET /v1/boxes/catalog`, `POST /v1/boxes/unseal`, `POST /v1/boxes/invoke`
 - **Market, Reputation v2, Policies & Autonomy:**
-  - `POST /v1/market/purchase`, `POST /v1/market/direct-quote`, `POST /v1/market/query`, `POST /v1/market/subscriptions`, `GET /v1/market/feeds/{shard}`, `GET /v1/market/ticker`, `POST /v1/market/claim-preview`
-  - `GET /v1/reputation`, `POST /v1/market/receipt-countersig`, `POST /v1/market/reputation/outcome`
+  - `POST /v1/market/purchase`, `POST /v1/market/query`, `POST /v1/market/subscriptions`, `GET /v1/market/feeds/{shard}`, `GET /v1/market/ticker`, `POST /v1/market/claim-preview`
+  - `GET /v1/reputation`, `POST /v1/reputation/rate`, `POST /v1/reputation/outcome`, `POST /v1/market/receipt-countersig`
   - `PATCH|DELETE /v1/market/listings/{shard}`
   - `GET|POST /v1/market/standing`, `POST /v1/market/standing/{id}/steer`, `DELETE /v1/market/standing/{id}`
   - `GET|POST /v1/policies`, `DELETE /v1/policies/{id}`
@@ -339,7 +338,7 @@ nektar box publish --wasm ./pricing.wasm --name pricing-v1 --price 25 \
 |---|---|
 | `NEKTAR_NETWORK` | Target network: `testnet` (default `:18430`), `main` (`:18420`), `regtest`, or `memory` |
 | `NEKTAR_MAINNET_CONFIRM` | Must equal `I_UNDERSTAND` to unlock Mainnet operation |
-| `NEKTAR_TOOL_PROFILE` | MCP tool surface: `agent` (10 MECE tools, default) or `operator` (12 tools) |
+| `NEKTAR_TOOL_PROFILE` | MCP tool surface: `agent` (10 tools, default) or `operator` (11 tools) |
 | `NEKTAR_DATA_DIR` | Data directory override (defaults to `~/.nektar/test` or `~/.nektar/main`) |
 | `NEKTAR_WALLET` | Custody mode: `embedded` (non-sticky default) or `client` (explicit opt-in BSV Desktop `:3321`) |
 | `NEKTAR_WALLET_WIRE_URL` | Wirewallet URL for `client` custody (default `http://127.0.0.1:3321`) |

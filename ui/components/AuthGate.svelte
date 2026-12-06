@@ -51,7 +51,7 @@
       <div>
         <h1>Unlock nektar</h1>
         <p class="gtag">One provable brain for every AI.</p>
-        <p class="gmut">Enter your token or run <code>nektar open</code> for one-click pairing.</p>
+        <p class="gmut">Enter your token or run <code>nektar up --open</code> for one-click pairing.</p>
       </div>
     </div>
     <input
@@ -64,7 +64,7 @@
     />
     {#if err}<p class="gerr">{err}</p>{/if}
     <button class="gbtn" type="submit" disabled={busy || !token.trim()}>{busy ? 'Verifying…' : 'Open Nektar'}</button>
-    <p class="ghint">Tip: run <code>nektar open</code> for one-click pairing or <code>nektar status</code> for local info.</p>
+    <p class="ghint">Tip: run <code>nektar up --open</code> for one-click pairing or <code>nektar status</code> for local info.</p>
   </form>
 </div>
 

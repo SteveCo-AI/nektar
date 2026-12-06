@@ -23,8 +23,14 @@ import (
 const DefaultDesktopWireURL = "http://127.0.0.1:3321"
 
 // dialWireWallet can be overridden in unit tests to simulate crashes between CreateAction and InternalizeAction.
-var dialWireWallet = func(originator, url string, timeout time.Duration) (sdkwallet.Interface, error) {
-	return DialDesktopWallet(context.Background(), originator, url, timeout)
+var dialWireWallet func(originator, url string, timeout time.Duration) (sdkwallet.Interface, error)
+
+func dialDesktop(ctx context.Context, originator, wireURL string, timeout time.Duration) (sdkwallet.Interface, string, string, error) {
+	if dialWireWallet != nil {
+		w, err := dialWireWallet(originator, wireURL, timeout)
+		return w, "", wireURL, err
+	}
+	return dialDesktopWalletResolved(ctx, originator, wireURL, timeout)
 }
 
 // DesktopProbeStatus summarizes whether a local BRC-100 desktop wallet (BSV Desktop / Metanet Desktop)
@@ -66,7 +72,8 @@ func isLoopbackTCPReachable(ctx context.Context, wireURL string, timeout time.Du
 }
 
 // ProbeDesktopWallet performs a fast non-blocking check for a local BRC-100 wallet on wireURL.
-// It checks TCP reachability first (<= 250ms) so offline machines never pay an HTTP timeout penalty.
+// It checks TCP reachability first (<= 250ms) so offline machines never pay an HTTP timeout penalty,
+// and reuses the transport probe's /getNetwork response to avoid duplicate round-trips.
 func ProbeDesktopWallet(ctx context.Context, wireURL string) DesktopProbeStatus {
 	if strings.TrimSpace(wireURL) == "" {
 		wireURL = DefaultDesktopWireURL
@@ -80,31 +87,36 @@ func ProbeDesktopWallet(ctx context.Context, wireURL string) DesktopProbeStatus 
 		st.Error = "invalid wire URL"
 		return st
 	}
-	if !isLoopbackTCPReachable(ctx, wireURL, 250*time.Millisecond) {
-		return st
-	}
 
 	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	w, err := dialWireWallet(DefaultDesktopOriginator, wireURL, 2*time.Second)
+	w, probedNet, resolvedURL, err := dialDesktop(pCtx, DefaultDesktopOriginator, wireURL, 2*time.Second)
 	if err != nil {
+		if strings.Contains(err.Error(), "TCP connect failed") {
+			return st
+		}
 		st.Error = err.Error()
 		return st
 	}
+	st.WireURL = resolvedURL
 	if _, ok := w.(*DesktopJSONClient); ok {
 		st.Transport = string(DesktopTransportHTTPJSON)
 	} else {
 		st.Transport = string(DesktopTransportBinary)
 	}
-	netRes, err := w.GetNetwork(pCtx, nil, DefaultDesktopOriginator)
-	if err != nil {
-		st.Error = err.Error()
-		return st
+	if probedNet != "" {
+		st.Network = probedNet
+	} else {
+		netRes, nErr := w.GetNetwork(pCtx, nil, DefaultDesktopOriginator)
+		if nErr != nil {
+			st.Error = nErr.Error()
+			return st
+		}
+		if netRes != nil {
+			st.Network = string(netRes.Network)
+		}
 	}
 	st.Available = true
-	if netRes != nil {
-		st.Network = string(netRes.Network)
-	}
 	if idPub, idErr := wirewallet.IdentityKeyOf(pCtx, w, DefaultDesktopOriginator); idErr == nil && idPub != nil {
 		st.IdentityPub = hex.EncodeToString(idPub.Compressed())
 	}
@@ -124,12 +136,15 @@ type DesktopFundResult struct {
 
 // DesktopSweepResult summarizes a 1-click BRC-29 sweep from Nektar back into BSV Desktop.
 type DesktopSweepResult struct {
-	TxIDs           []string `json:"txids"`
-	SweptSats       uint64   `json:"sweptSats"`
-	TotalFeeSats    uint64   `json:"totalFeeSats"`
-	InputsSwept     int      `json:"inputsSwept"`
-	DesktopIdentity string   `json:"desktopIdentity"`
-	Internalized    int      `json:"internalized"`
+	TxIDs                  []string `json:"txids"`
+	SweptSats              uint64   `json:"sweptSats"`
+	TotalFeeSats           uint64   `json:"totalFeeSats"`
+	InputsSwept            int      `json:"inputsSwept"`
+	DesktopIdentity        string   `json:"desktopIdentity"`
+	Internalized           int      `json:"internalized"`
+	PendingReconcileCount  int      `json:"pendingReconcileCount,omitempty"`
+	PartialRecoveryPending bool     `json:"partialRecoveryPending,omitempty"`
+	PartialRecoveryNote    string   `json:"partialRecoveryNote,omitempty"`
 }
 
 type desktopBRC29Target struct {
@@ -220,10 +235,11 @@ func FundFromWireWallet(ctx context.Context, wireURL string, amountSats uint64, 
 	if err := wirewallet.CheckURL(wireURL); err != nil {
 		return nil, fmt.Errorf("wallet desktop bridge: %w", err)
 	}
-	desktop, err := dialWireWallet(target.cfg.Originator, wireURL, 60*time.Second)
+	desktop, _, resolvedURL, err := dialDesktop(ctx, target.cfg.Originator, wireURL, 60*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("wallet desktop bridge: dial %s: %w", wireURL, err)
 	}
+	wireURL = resolvedURL
 
 	// Refuse any mainnet/testnet mismatch before requesting a spend!
 	if err := checkMatchingNetwork(ctx, desktop, target.cfg.Mainnet, target.cfg.Originator); err != nil {
@@ -350,10 +366,11 @@ func SweepToWireWallet(ctx context.Context, wireURL string, source *Engine, over
 	if err := wirewallet.CheckURL(wireURL); err != nil {
 		return nil, fmt.Errorf("wallet desktop bridge: %w", err)
 	}
-	desktop, err := dialWireWallet(source.cfg.Originator, wireURL, 60*time.Second)
+	desktop, _, resolvedURL, err := dialDesktop(ctx, source.cfg.Originator, wireURL, 60*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("wallet desktop bridge: dial %s: %w", wireURL, err)
 	}
+	wireURL = resolvedURL
 	if err := checkMatchingNetwork(ctx, desktop, source.cfg.Mainnet, source.cfg.Originator); err != nil {
 		return nil, err
 	}
@@ -406,9 +423,17 @@ func SweepToWireWallet(ctx context.Context, wireURL string, source *Engine, over
 			}},
 		}, source.cfg.Originator)
 		if iErr != nil {
+			remLeft := len(sweepRes.Remittances) - out.Internalized
+			out.PendingReconcileCount = remLeft
+			out.PartialRecoveryPending = remLeft > 0
+			out.PartialRecoveryNote = fmt.Sprintf("Funds are safe: %d sweep chunk(s) broadcast and journaled in pending_brc29; they will auto-internalize when BSV Desktop reconnects.", remLeft)
 			return out, fmt.Errorf("wallet desktop bridge: desktop InternalizeAction for sweep %s: %w", rem.TxID, iErr)
 		}
 		if intRes == nil || !intRes.Accepted {
+			remLeft := len(sweepRes.Remittances) - out.Internalized
+			out.PendingReconcileCount = remLeft
+			out.PartialRecoveryPending = remLeft > 0
+			out.PartialRecoveryNote = fmt.Sprintf("Funds are safe: %d sweep chunk(s) broadcast and journaled in pending_brc29; they will auto-internalize when BSV Desktop reconnects.", remLeft)
 			return out, fmt.Errorf("wallet desktop bridge: desktop rejected internalization for sweep %s", rem.TxID)
 		}
 		if mErr := source.MarkPendingBRC29DoneByTx(ctx, rem.TxID, rem.OutputIndex); mErr != nil {

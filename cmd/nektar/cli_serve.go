@@ -246,19 +246,19 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 	var subWG sync.WaitGroup
 	subCtx, cancelSub := context.WithCancel(ctx)
 	if rt.mem != nil && rt.mem.Chain() != nil && rt.mem.Chain().Network() != "memory" {
-		probeCtx, probeCancel := context.WithTimeout(subCtx, 1500*time.Millisecond)
-		adaptive := vector.NewAdaptiveEmbedder(probeCtx, "", buildDaemonSecretResolver(rt))
-		probeCancel()
-		rt.mem.SetHybridEmbedder(adaptive)
-		est := adaptive.Status()
-		if est.Active {
-			log.Printf("semantic embeddings: active mode=%s model=%s provider=%s local=%v", est.Mode, est.Model, est.Provider, est.IsLocal)
-		} else {
-			log.Printf("semantic embeddings: BM25+Graph mode (watching localhost every 60s; run `nektar embed setup` to enable bge-m3)")
-		}
 		subWG.Add(1)
 		go func() {
 			defer subWG.Done()
+			probeCtx, probeCancel := context.WithTimeout(subCtx, 1500*time.Millisecond)
+			adaptive := vector.NewAdaptiveEmbedder(probeCtx, "", buildDaemonSecretResolver(rt))
+			probeCancel()
+			rt.mem.SetHybridEmbedder(adaptive)
+			est := adaptive.Status()
+			if est.Active {
+				log.Printf("semantic embeddings: active mode=%s model=%s provider=%s local=%v", est.Mode, est.Model, est.Provider, est.IsLocal)
+			} else {
+				log.Printf("semantic embeddings: BM25+Graph mode (watching localhost every 60s; run `nektar embed setup` to enable bge-m3)")
+			}
 			rt.mem.StartEmbeddingSupervisor(subCtx, adaptive)
 		}()
 	}

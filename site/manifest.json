@@ -27,8 +27,12 @@
   "babbage": {
     "protocolPermissions": [
       {
-        "protocolID": [0, "nektar fund"],
-        "description": "Derive Nektar funding receive keys"
+        "protocolID": [1, "nektar"],
+        "description": "Sign Nektar network and market messages"
+      },
+      {
+        "protocolID": [1, "nektar repo"],
+        "description": "Derive deterministic Nektar memory repository keys"
       },
       {
         "protocolID": [1, "nektar storage"],
@@ -57,8 +61,12 @@
         "description": "Track active DisclosureSale market escrow UTXOs"
       },
       {
-        "basket": "nektar-carriers",
+        "basket": "nektar record funding",
         "description": "Track PushDrop overlay carrier announcement slots"
+      },
+      {
+        "basket": "nektar fund",
+        "description": "Track Nektar funding outputs"
       }
     ]
   }

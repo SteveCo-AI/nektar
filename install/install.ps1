@@ -71,7 +71,24 @@ try {
     }
     Remove-Item $sigFile -Force -ErrorAction SilentlyContinue
   }
-  Move-Item -Path (Join-Path $extractTmp 'nektar.exe') -Destination (Join-Path $InstallDir 'nektar.exe') -Force
+  $destExe = Join-Path $InstallDir 'nektar.exe'
+  if (Test-Path $destExe) {
+    # Stop any running Nektar background daemon so replacing nektar.exe never hits Windows file-lock Access Denied.
+    foreach ($net in @('testnet', 'main')) {
+      try { & $destExe stop --network $net 2>$null | Out-Null } catch {}
+    }
+    Start-Sleep -Milliseconds 300
+    try {
+      Move-Item -Path (Join-Path $extractTmp 'nektar.exe') -Destination $destExe -Force
+    } catch {
+      $oldExe = "$destExe.old"
+      Remove-Item $oldExe -Force -ErrorAction SilentlyContinue
+      Rename-Item -Path $destExe -NewName (Split-Path $oldExe -Leaf) -Force
+      Move-Item -Path (Join-Path $extractTmp 'nektar.exe') -Destination $destExe -Force
+    }
+  } else {
+    Move-Item -Path (Join-Path $extractTmp 'nektar.exe') -Destination $destExe -Force
+  }
   Remove-Item $extractTmp -Recurse -Force -ErrorAction SilentlyContinue
 } finally {
   Remove-Item $sums -Force -ErrorAction SilentlyContinue

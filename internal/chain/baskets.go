@@ -85,6 +85,11 @@ func (p *Port) ListAssetBaskets(ctx context.Context) []AssetBasketSummary {
 	incCustom := true
 	incTags := true
 	lim := uint32(100)
+	var seekPerm *bool
+	if p.walletMode == "client" {
+		noSeek := false
+		seekPerm = &noSeek
+	}
 	for _, basket := range nwallet.AllAssetBaskets {
 		info := basketDisplayInfo[basket]
 		sum := AssetBasketSummary{
@@ -98,12 +103,14 @@ func (p *Port) ListAssetBaskets(ctx context.Context) []AssetBasketSummary {
 			IncludeCustomInstructions: &incCustom,
 			IncludeTags:               &incTags,
 			Limit:                     &lim,
+			SeekPermission:            seekPerm,
 		}, Originator)
 		if err != nil {
 			// Fall back to minimal query if a wallet rejects optional flags.
 			res, err = p.wallet.ListOutputs(ctx, sdkwallet.ListOutputsArgs{
-				Basket: basket,
-				Limit:  &lim,
+				Basket:         basket,
+				Limit:          &lim,
+				SeekPermission: seekPerm,
 			}, Originator)
 		}
 		if err != nil {

@@ -312,7 +312,8 @@ func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/policies", a.withOperatorAuth(http.HandlerFunc(a.handleListPolicies)))
 	mux.Handle("DELETE /v1/policies/{id}", a.withOperatorAuth(http.HandlerFunc(a.handleRevokePolicy)))
 	mux.Handle("POST /v1/auth/pair-code", a.withOperatorAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"code": a.CreatePairCode()})
+		authReq := strings.TrimSpace(a.cfg.APIToken) != "" || strings.TrimSpace(a.cfg.OperatorToken) != ""
+		writeJSON(w, http.StatusOK, map[string]any{"code": a.CreatePairCode(), "authRequired": authReq})
 	})))
 	mux.Handle("POST /v1/automation/kill", a.withOperatorAuth(http.HandlerFunc(a.handleAutomationKill)))
 	mux.Handle("GET /v1/autonomy/status", a.withAuth(http.HandlerFunc(a.handleAutonomyStatus)))

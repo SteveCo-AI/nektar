@@ -237,6 +237,10 @@ func (a *App) handlePair(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Confirm Pairing — nektar</title></head><body><form method="POST" action="/pair"><input type="hidden" name="code" value=%q><button type="submit">Open Nektar Dashboard</button></form></body></html>`, html.EscapeString(code))
 		return
 	}
+	if strings.TrimSpace(a.cfg.APIToken) == "" && strings.TrimSpace(a.cfg.OperatorToken) == "" {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
 	codeKey := oauthSecretKey(code)
 	a.pairMu.Lock()
 	tk, ok := a.pairCodes[codeKey]

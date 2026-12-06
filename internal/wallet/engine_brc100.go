@@ -650,6 +650,12 @@ func (e *Engine) CreateAction(ctx context.Context, args sdkwallet.CreateActionAr
 
 	plannedOuts, outSum, extOutSum := buildPlannedOutputs(args.Outputs, e.fundScript)
 	plannedOutBytes := plannedOutputsWireBytes(plannedOuts)
+	// Fast-fail 0-sat wallets before calling remote ARC /policy fee discovery (shaves 2-4s off cold-start probes).
+	if extSum <= outSum {
+		if bal, bErr := e.Balance(ctx); bErr == nil && bal.SpendableSats == 0 {
+			return nil, ErrInsufficient
+		}
+	}
 	fees := e.activeFees(ctx)
 
 	estWalletIns := 1

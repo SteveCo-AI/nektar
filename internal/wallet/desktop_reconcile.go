@@ -125,7 +125,7 @@ func (e *Engine) findFundTxOnDesktopByScript(ctx context.Context, wireURL, lockS
 	if err != nil || len(wantBytes) == 0 {
 		return "", 0
 	}
-	desktop, err := dialWireWallet(e.cfg.Originator, wireURL, 5*time.Second)
+	desktop, _, _, err := dialDesktop(ctx, e.cfg.Originator, wireURL, 5*time.Second)
 	if err != nil {
 		return "", 0
 	}
@@ -398,7 +398,7 @@ func (s *brc29ReconcileState) reconcileSweep(ctx context.Context, rec PendingBRC
 		s.fail(rec.ID, cachedErr)
 		return
 	}
-	desktop, dErr := dialWireWallet(s.e.cfg.Originator, wURL, 15*time.Second)
+	desktop, _, _, dErr := dialDesktop(ctx, s.e.cfg.Originator, wURL, 15*time.Second)
 	if dErr != nil {
 		s.unreachableWire[wURL] = dErr
 		s.fail(rec.ID, dErr)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -64,7 +65,20 @@ func ensureBackgroundDaemon(ctx context.Context, opts backgroundDaemonOpts) (*se
 		dir = defaultDataDirForNetwork(effectiveNet)
 	}
 	if info, ok := server.DetectLiveDaemon(dir); ok { //nolint:contextcheck // DetectLiveDaemon has no ctx
-		return info, nil
+		reqWallet := strings.ToLower(strings.TrimSpace(opts.WalletMode))
+		if reqWallet == "client" || reqWallet == "embedded" {
+			_, liveMode, _ := fetchLiveWalletSummary(info)
+			if liveMode != "" && !strings.EqualFold(liveMode, reqWallet) {
+				if !opts.Quiet {
+					fmt.Fprintf(os.Stderr, "• Switching running daemon wallet custody %s -> %s (pid %d)…\n", liveMode, reqWallet, info.PID)
+				}
+				restartLiveDaemonGracefully(info)
+				info = nil
+			}
+		}
+		if info != nil {
+			return info, nil
+		}
 	}
 	if effectiveNet == "main" {
 		confirm := strings.TrimSpace(opts.Confirm)
@@ -243,11 +257,69 @@ func validateUpTargetDir(opts backgroundDaemonOpts) (string, error) {
 //  3. Auto-docks all detected AI apps (Claude, Codex, Hermes, OpenClaw, Antigravity, Cursor, VS Code…)
 //  4. Runs a live remember/recall/groundedAnswer/verifyReceipt probe (Magic Moment #1 — works free at 0 sats)
 //  5. Prints optional funding address & QR when balance is 0 and opens the paired Dashboard
+func restartLiveDaemonGracefully(info *server.DaemonInfo) {
+	if info == nil || info.PID <= 0 {
+		return
+	}
+	terminatePIDGracefully(info.PID)
+	stopDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(stopDeadline) && isPIDAlive(info.PID) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if isPIDAlive(info.PID) {
+		if p, err := os.FindProcess(info.PID); err == nil {
+			_ = p.Kill()
+		}
+	}
+	_ = os.Remove(server.DaemonInfoPath(info.DataDir))
+}
+
+func isInteractiveTerminal() bool {
+	if os.Getenv("CI") != "" || os.Getenv("NEKTAR_NONINTERACTIVE") == "1" {
+		return false
+	}
+	fi, err := os.Stdin.Stat()
+	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+}
+
+func maybePromptMainnetForDesktop(ctx context.Context, cfg *upFlags) (nwallet.DesktopProbeStatus, bool) {
+	if cfg == nil || cfg.opts.Network != "" || cfg.opts.DataDir != "" || strings.TrimSpace(os.Getenv("NEKTAR_NETWORK")) != "" {
+		return nwallet.DesktopProbeStatus{}, false
+	}
+	if _, hasProfile := core.ReadActiveProfile(""); hasProfile {
+		return nwallet.DesktopProbeStatus{}, false
+	}
+	dCtx, dCancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	probe := nwallet.ProbeDesktopWallet(dCtx, cfg.opts.WalletWireURL)
+	dCancel()
+	if !probe.Available || core.NormalizeNetwork(probe.Network) != "main" {
+		return probe, true
+	}
+	if cfg.asJSON || !isInteractiveTerminal() {
+		return probe, true
+	}
+	fmt.Printf("\n• BSV Desktop detected on Mainnet (%s).\n", probe.WireURL)
+	fmt.Print("  [M] Start on BSV Mainnet with BSV Desktop (recommended · seller-only until funded) / [T] Start on Testnet [M/t]: ")
+	reader := bufio.NewReader(os.Stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil && len(strings.TrimSpace(line)) == 0 {
+		return probe, true
+	}
+	ans := strings.ToLower(strings.TrimSpace(line))
+	if ans == "" || ans == "m" || ans == "main" || ans == "mainnet" || ans == "y" || ans == "yes" {
+		cfg.opts.Network = "main"
+		cfg.opts.Confirm = "I_UNDERSTAND"
+	}
+	return probe, true
+}
+
 func cmdUp(args []string) error {
 	t0 := time.Now()
 	cfg := parseUpFlags(args)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
+
+	desktopProbe, probedDesktop := maybePromptMainnetForDesktop(ctx, &cfg)
 
 	runtimeDesc := "pure-Go single binary (SQLite WAL · zero sidecars)"
 	exePath, _ := os.Executable()
@@ -288,22 +360,25 @@ func cmdUp(args []string) error {
 		maybeClaimHandleOnUp(cfg.handle, cfg.opts.DataDir, info.Network)
 	}
 
-	var desktopProbe nwallet.DesktopProbeStatus
-	if info.Network != "memory" && !cfg.asJSON {
-		dCtx, dCancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	if info.Network != "memory" && !probedDesktop {
+		dCtx, dCancel := context.WithTimeout(ctx, 800*time.Millisecond)
 		desktopProbe = nwallet.ProbeDesktopWallet(dCtx, cfg.opts.WalletWireURL)
 		dCancel()
 	}
-	dashURL := resolvePairedDashURL(info)
+	cleanDashURL := strings.TrimRight(info.URL, "/")
+	browserDashURL, authReq := resolveOpenDashURL(info)
+	cardDashURL := cleanDashURL
+	if authReq && cfg.noOpen {
+		cardDashURL = browserDashURL
+	}
 
 	elapsedMs := time.Since(t0).Milliseconds()
 	if cfg.asJSON {
-		safeDashURL := strings.TrimRight(info.URL, "/")
 		return printJSON(map[string]any{
 			"ok":             true,
 			"elapsedMs":      elapsedMs,
 			"daemon":         map[string]any{"pid": info.PID, "url": info.URL, "network": info.Network, "dataDir": info.DataDir, "version": info.Version},
-			"dashboard":      safeDashURL,
+			"dashboard":      cleanDashURL,
 			"runtime":        runtimeDesc,
 			"tradingPosture": tradingPosture,
 			"fundAddress":    fundAddr,
@@ -320,7 +395,7 @@ func cmdUp(args []string) error {
 	printUpSummaryCard(upSummaryView{
 		info:             info,
 		elapsedMs:        elapsedMs,
-		dashURL:          dashURL,
+		dashURL:          cardDashURL,
 		runtimeDesc:      runtimeDesc,
 		tradingPosture:   tradingPosture,
 		fundAddr:         fundAddr,
@@ -335,7 +410,7 @@ func cmdUp(args []string) error {
 		probe:            probe,
 	})
 	if !cfg.noOpen && os.Getenv("CI") == "" && os.Getenv("NO_BROWSER") == "" && os.Getenv("SSH_CONNECTION") == "" {
-		_ = openBrowserURL(dashURL)
+		_ = openBrowserURL(browserDashURL)
 	}
 	return nil
 }
@@ -419,18 +494,26 @@ func fetchLiveWalletSummary(info *server.DaemonInfo) (fundAddr, walletMode strin
 	return fundAddr, walletMode, balanceSats
 }
 
-func resolvePairedDashURL(info *server.DaemonInfo) string {
+func resolveOpenDashURL(info *server.DaemonInfo) (string, bool) {
 	dashURL := strings.TrimRight(info.URL, "/")
 	out, pErr := callLiveAPI(info, http.MethodPost, "/v1/auth/pair-code", map[string]any{})
 	if pErr != nil {
-		return dashURL
+		return dashURL, false
 	}
 	if m, ok := out.(map[string]any); ok {
+		if authReq, hasKey := m["authRequired"].(bool); hasKey && !authReq {
+			return dashURL, false
+		}
 		if code, _ := m["code"].(string); code != "" {
-			return dashURL + "/pair?code=" + code
+			return dashURL + "/pair?code=" + code, true
 		}
 	}
-	return dashURL
+	return dashURL, false
+}
+
+func resolvePairedDashURL(info *server.DaemonInfo) string {
+	u, _ := resolveOpenDashURL(info)
+	return u
 }
 
 func desktopNetworkMatches(nodeNet, desktopNet string) bool {

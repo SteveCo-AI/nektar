@@ -117,8 +117,11 @@ func (a *App) handleDockProbe(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.mem.EnsureWelcome(ctx); err != nil {
 		log.Printf("server: dock probe ensure welcome: %v", err)
 	}
-	if _, err := a.mem.AnchorShard(ctx, "welcome"); err != nil {
-		log.Printf("server: dock probe anchor welcome: %v", err)
+	shouldAutoAnchor := a.mem.Chain() != nil && a.mem.Chain().WalletMode() != "client" && a.mem.Chain().BalanceSats() > 0
+	if shouldAutoAnchor {
+		if _, err := a.mem.AnchorShard(ctx, "welcome"); err != nil {
+			log.Printf("server: dock probe anchor welcome: %v", err)
+		}
 	}
 	cc := CallerContextFor(ctx, policy.Principal{})
 	recallIn := memory.RecallInput{Limit: 8}
@@ -154,8 +157,9 @@ func (a *App) attachDockProbeReceipt(ctx context.Context, cc CallerContext, firs
 	if idx := strings.Index(snippet, ". "); idx > 0 {
 		snippet = snippet[:idx+1]
 	}
+	autoAnchor := a.mem.Chain() != nil && a.mem.Chain().WalletMode() != "client" && a.mem.Chain().BalanceSats() > 0
 	gaIn := memory.GroundedAnswerInput{
-		AutoAnchor:           true,
+		AutoAnchor:           autoAnchor,
 		AllowUnanchoredDraft: first.AnchorState == "unanchored",
 		Claims: []reasoning.Claim{
 			{

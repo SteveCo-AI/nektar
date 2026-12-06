@@ -57,34 +57,49 @@ func NormalizeDesktopOrigin(originator string) (originURL, originatorHost string
 // or a binary-wire wallet such as wirewallet.Serve on :3301) and automatically selects HTTP-JSON
 // or binary wire based on a fast /getNetwork transport probe.
 func DialDesktopWallet(ctx context.Context, originator, baseURL string, timeout time.Duration) (sdkwallet.Interface, error) {
-	if strings.TrimSpace(baseURL) == "" {
+	w, _, _, err := dialDesktopWalletResolved(ctx, originator, baseURL, timeout)
+	return w, err
+}
+
+func dialDesktopWalletResolved(ctx context.Context, originator, baseURL string, timeout time.Duration) (sdkwallet.Interface, string, string, error) {
+	explicit := strings.TrimSpace(baseURL) != ""
+	if !explicit {
 		baseURL = DefaultDesktopWireURL
 	}
 	if err := wirewallet.CheckURL(baseURL); err != nil {
-		return nil, err
+		return nil, "", baseURL, err
 	}
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	if !isLoopbackTCPReachable(ctx, baseURL, 250*time.Millisecond) {
-		return nil, fmt.Errorf("desktop wallet %s unreachable (TCP connect failed)", baseURL)
+	resolvedURL := baseURL
+	if !isLoopbackTCPReachable(ctx, resolvedURL, 250*time.Millisecond) {
+		// Fall back to localhost:3321 (covers IPv6 [::1] binds on Windows/macOS) when default IPv4 127.0.0.1 is closed.
+		altURL := "http://localhost:3321"
+		if (!explicit || strings.EqualFold(strings.TrimRight(baseURL, "/"), DefaultDesktopWireURL)) &&
+			wirewallet.CheckURL(altURL) == nil && isLoopbackTCPReachable(ctx, altURL, 250*time.Millisecond) {
+			resolvedURL = altURL
+		} else {
+			return nil, "", baseURL, fmt.Errorf("desktop wallet %s unreachable (TCP connect failed)", baseURL)
+		}
 	}
 
 	probeTimeout := min(timeout, 2*time.Second)
 	pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
-	if isHTTPJSONDesktopWallet(pCtx, originator, baseURL, probeTimeout) {
-		return NewDesktopJSONClient(originator, baseURL, &http.Client{Timeout: timeout}), nil
+	if netName, ok := probeHTTPJSONDesktopNetwork(pCtx, originator, resolvedURL, probeTimeout); ok {
+		return NewDesktopJSONClient(originator, resolvedURL, &http.Client{Timeout: timeout}), netName, resolvedURL, nil
 	}
-	return wirewallet.Dial(originator, baseURL, timeout)
+	w, err := wirewallet.Dial(originator, resolvedURL, timeout)
+	return w, "", resolvedURL, err
 }
 
-func isHTTPJSONDesktopWallet(ctx context.Context, originator, baseURL string, timeout time.Duration) bool {
+func probeHTTPJSONDesktopNetwork(ctx context.Context, originator, baseURL string, timeout time.Duration) (string, bool) {
 	originURL, origHost := NormalizeDesktopOrigin(originator)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/getNetwork", bytes.NewReader([]byte("{}")))
 	if err != nil {
-		return false
+		return "", false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -94,18 +109,25 @@ func isHTTPJSONDesktopWallet(ctx context.Context, originator, baseURL string, ti
 	cli := &http.Client{Timeout: timeout}
 	resp, err := cli.Do(req)
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false
+		return "", false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
-		return false
+		return "", false
 	}
 	trimmed := bytes.TrimSpace(body)
-	return len(trimmed) > 0 && trimmed[0] == '{'
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", false
+	}
+	var res struct {
+		Network string `json:"network"`
+	}
+	_ = json.Unmarshal(trimmed, &res)
+	return strings.TrimSpace(res.Network), true
 }
 
 // DesktopJSONClient implements sdkwallet.Interface over BSV Desktop's BRC-100 HTTP-JSON

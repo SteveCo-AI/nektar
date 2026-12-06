@@ -214,15 +214,17 @@ func cmdSwitchNetwork(args []string) error {
 	getNet := registerNetworkFlags(fs, "")
 	confirmFlag := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND when switching to main")
 	startDaemon := fs.Bool("start", false, "Ensure the target network's background daemon is started immediately")
+	noStart := fs.Bool("no-start", false, "Only switch active-profile.json without auto-starting the target daemon")
 	noDock := fs.Bool("no-dock", false, "Do not update docked AI client URLs")
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
-	if err := fs.Parse(args); err != nil {
+	posArgs, err := parseInterspersedFlags(fs, args)
+	if err != nil {
 		return err
 	}
 
 	rawTarget := getNet()
-	if rawTarget == "" && fs.NArg() > 0 {
-		rawTarget = strings.TrimSpace(fs.Arg(0))
+	if rawTarget == "" && len(posArgs) > 0 {
+		rawTarget = strings.TrimSpace(posArgs[0])
 	}
 	if rawTarget == "" {
 		// Toggle between main and testnet if no argument given!
@@ -250,6 +252,13 @@ func cmdSwitchNetwork(args []string) error {
 		}
 	}
 
+	prevNet := core.ResolveEffectiveNetwork("", "")
+	otherDaemonLive := prevNet != targetNet && func() bool {
+		_, ok := server.DetectLiveDaemon(defaultDataDirForNetwork(prevNet))
+		return ok
+	}()
+	shouldStart := *startDaemon || (!*noStart && otherDaemonLive)
+
 	targetDir := defaultDataDirForNetwork(targetNet)
 	if err := core.VerifyOrInitDataDirSentinel(targetDir, targetNet); err != nil {
 		return err
@@ -270,7 +279,7 @@ func cmdSwitchNetwork(args []string) error {
 			tok = info.AuthToken
 		}
 		_ = server.WriteActiveDaemonPointer("", targetDir, *info)
-	} else if *startDaemon {
+	} else if shouldStart {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		info, sErr := ensureBackgroundDaemon(ctx, backgroundDaemonOpts{

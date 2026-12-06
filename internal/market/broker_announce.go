@@ -201,7 +201,7 @@ func (b *Broker) evaluateArmSellReadiness(ctx context.Context, listing store.Sel
 		}
 	}
 	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().Network() != "memory" {
-		if b.mem.Chain().BalanceSats() == 0 { //nolint:contextcheck // external non-ctx dependency
+		if b.mem.Chain().WalletMode() != "client" && b.mem.Chain().BalanceSats() == 0 { //nolint:contextcheck // external non-ctx dependency
 			blocked = append(blocked, "wallet_unfunded")
 		}
 		if !b.shardHasUsableAnchor(ctx, listing.Shard, listing.PriceSats, zcMax) {

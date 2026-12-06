@@ -19,7 +19,7 @@ import (
 func walletFund(args []string) error {
 	fs := flag.NewFlagSet("wallet fund", flag.ExitOnError)
 	fromDesktop := fs.Bool("from-desktop", false, "Request 1-click BRC-29 payment from local BSV Desktop")
-	sats := fs.Uint64("sats", 25_000, "Amount in satoshis to request from BSV Desktop")
+	sats := fs.Uint64("sats", 10_000, "Amount in satoshis to request from BSV Desktop")
 	wireURL := fs.String("wire-url", envOr("NEKTAR_WALLET_WIRE_URL", nwallet.DefaultDesktopWireURL), "Local BRC-100 wallet wire URL")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")

@@ -39,9 +39,6 @@ type walletModeMarker struct {
 //     unlocked, and on the matching network, choose "client" (zero local wallet); else "embedded".
 func resolveWalletMode(ctx context.Context, dir, netName, requestedMode, wireURL string) (mode string, stickyFromDisk bool, skipPersist bool, err error) {
 	req := strings.ToLower(strings.TrimSpace(requestedMode))
-	if req == "" {
-		req = "embedded"
-	}
 	if m, ok := readWalletModeMarker(dir); ok {
 		if m.Network != "" && netName != "memory" && !core.NetworksCompatible(m.Network, netName) {
 			return "", false, false, fmt.Errorf("%w: wallet-mode.json in %q is bound to %q, refused open as %q", core.ErrCrossNetworkDataDir, dir, m.Network, netName)
@@ -54,6 +51,13 @@ func resolveWalletMode(ctx context.Context, dir, netName, requestedMode, wireURL
 		return "embedded", false, false, nil
 	}
 	switch req {
+	case "":
+		// Honor an explicit persisted sticky mode (e.g. after `nektar up --wallet client`) so
+		// restarts never silently flip custody back to embedded; default fresh dirs to embedded.
+		if m, ok := readWalletModeMarker(dir); ok && (m.Mode == "client" || m.Mode == "embedded") {
+			return m.Mode, true, false, nil
+		}
+		return "embedded", false, false, nil
 	case "embedded":
 		return "embedded", false, false, nil
 	case "client":

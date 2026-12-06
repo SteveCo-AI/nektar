@@ -176,5 +176,11 @@ else
 fi
 
 if [ "$PATH_UPDATED" = "1" ]; then
+  if [ -d /usr/local/bin ] && [ -w /usr/local/bin ] && [ "$BIN_DIR" != "/usr/local/bin" ]; then
+    ln -sf "$BIN_DIR/nektar" /usr/local/bin/nektar 2>/dev/null && PATH_UPDATED=0 || true
+  fi
+fi
+
+if [ "$PATH_UPDATED" = "1" ]; then
   printf 'Note: to run `nektar` in this terminal immediately, run:\n  export PATH="%s:$PATH"\n\n' "$BIN_DIR"
 fi

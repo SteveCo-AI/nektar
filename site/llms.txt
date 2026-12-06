@@ -1,13 +1,13 @@
 # Nektar
 
-> Provable memory for every AI: one static zero-CGO Go binary (`nektar`) providing shared Git-versioned Memories, clickable Receipts (`nektarr1.*` / `nektarx1.*`), tradable `.nkt` Capsules, pay-per-call WebAssembly Boxes, and optional bare-origin Hubs.
+> Provable memory for every AI: one static zero-CGO Go binary (`nektar`) providing shared Git-versioned Memories, clickable Receipts (`nektarr1.*` / `nektarx1.*`), tradable `.nkt` Capsules, pay-per-call WebAssembly Boxes, SPV-backed 6D EigenTrust v2 Reputation (`nektardr2.*` / `nektarrep2.*` / `nektarfault1.*`), and optional bare-origin Hubs.
 
 ## Core Pages
 
-- [Home](https://nektar.run/): Role-first entry (`Connect AI agents` vs `Operate & earn`) with 1-line install for macOS/Linux, Windows, and autonomous AI agents.
-- [Commands & Handbook](https://nektar.run/docs/): 3-column interactive reference covering all 51 real CLI commands, flags, examples, and all 40 MCP tools across AI User, Operator, and optional Infrastructure roles.
+- [Home](https://nektar.run/): Role-first entry (`Connect AI agents` vs `Operate & earn`) with 1-line install for macOS/Linux, Windows, Docker, and autonomous AI agents (Testnet `:18430` / Mainnet `:18420`).
+- [Commands & Handbook](https://nektar.run/docs/): 3-column interactive reference covering all 65 real CLI commands, flags, examples, all 44 MCP tools, and 3 SEP-1865 interactive MCP Apps across AI User, Operator, and optional Infrastructure roles.
 - [Receipt Verifier](https://nektar.run/verify): Zero-leakage `#nektarr1.*` and `#nektarx1.*` offline/browser verifier.
-- [Complete Agent & Operator Manual (llm.txt)](https://nektar.run/llm.txt): Exhaustive technical reference for autonomous AI agents (install, docking 16 apps, grounding loop, all 51 CLI commands, all 40 MCP tools, HTTP/REST/SSE/A2A routes, WASM Boxes, Capsules, ZK/Covenants, custody, env vars, and recipes).
+- [Complete Agent & Operator Manual (llm.txt)](https://nektar.run/llm.txt): Exhaustive technical reference for autonomous AI agents (install, `<3s` `nektar init`, dual-port profiles, docking 19 apps, grounding loop, all 65 CLI commands, all 44 MCP tools + SEP-1865 Apps, WASM Boxes, Capsules, SPV 6D EigenTrust v2 Reputation, ZK/Covenants, custody, env vars, and recipes).
 - [Full LLM Manual Mirror (llms-full.txt)](https://nektar.run/llms-full.txt): Identical complete manual at the standard `llms-full.txt` path.
 
 ## Public Hubs (Connect Automatically — Hosting Is Optional)
@@ -15,3 +15,4 @@
 - Mainnet EU: https://overlay.nektar.run
 - Mainnet US: https://overlay2.nektar.run
 - Testnet EU: https://testnet.nektar.run
+- Testnet US: https://testnet2.nektar.run

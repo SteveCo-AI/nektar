@@ -24,15 +24,17 @@
   let desktopProbe = $state<DesktopProbeState | null>(null)
   let desktopChecking = $state(false)
   let copiedInlineAddr = $state(false)
-  let showCustomLimits = $state(false)
   let showAdvanced = $state(false)
   let lastPulseSeq = 0
 
-  // Spending guardrail controls (Cost Beside Behavior)
+  // Spending guardrail controls (Cost Beside Behavior) — canonical backend PolicyProfileDefaults
   let selectedProfile = $state<'easy' | 'standard' | 'secure'>('standard')
-  let maxPerDeal = $state('200')
-  let maxPerDay = $state('2000')
+  let selectedRole = $state<'both' | 'seller' | 'buyer'>('both')
+  let maxPerDeal = $state('2000')
+  let maxPerDay = $state('20000')
+  let zeroConfMax = $state('1000')
   let allowedTopics = $state('')
+  let formDirty = $state(false)
 
   const spark = $derived(sparklinePath(s.receipts.amounts, 320, 40))
   const isDesktopCustody = $derived((s.treasury.walletMode ?? 'embedded') === 'client')
@@ -41,6 +43,39 @@
   const totalBasketSats = $derived(s.treasury.basketLockedSats ?? baskets.reduce((acc, b) => acc + b.totalSats, 0))
   const killSwitchOn = $derived(Boolean(s.autonomy?.killSwitch))
   const activePolicies = $derived((s.settings?.policies ?? []).filter((p) => p.active && !p.revokedAt))
+
+  function policyLimit(limits: Record<string, number> | undefined, camel: string, snake: string): number {
+    if (!limits) return 0
+    return limits[camel] ?? limits[snake] ?? 0
+  }
+
+  function policyConfidencePct(ai: Record<string, unknown> | undefined): string {
+    if (!ai) return ''
+    const bp = Number(ai.minConfidenceBp ?? ai.min_confidence_bp ?? 0)
+    if (!bp) return ''
+    return `${(bp / 100).toFixed(0)}%`
+  }
+
+  // Hydrate editable inputs from the currently active policy when not manually edited.
+  $effect(() => {
+    if (formDirty || activePolicies.length === 0) return
+    const p = activePolicies[0]
+    const lim = p.policy?.limits
+    const deal = policyLimit(lim, 'maxPerDeal', 'max_sats_per_deal')
+    const day = policyLimit(lim, 'maxPerDay', 'max_sats_per_day')
+    const zc = policyLimit(lim, 'zeroConfMax', 'zero_conf_max_sats')
+    if (deal > 0) maxPerDeal = String(deal)
+    if (day > 0) maxPerDay = String(day)
+    zeroConfMax = String(zc)
+    allowedTopics = (p.policy?.domains ?? []).join(', ')
+    const roles = (p.policy?.roles ?? []).map((r) => r.toLowerCase())
+    if (roles.includes('buyer') && roles.includes('seller')) selectedRole = 'both'
+    else if (roles.includes('seller')) selectedRole = 'seller'
+    else if (roles.includes('buyer')) selectedRole = 'buyer'
+    if (deal <= 250) selectedProfile = 'secure'
+    else if (deal >= 5000) selectedProfile = 'easy'
+    else selectedProfile = 'standard'
+  })
 
   async function loadActions() {
     try {
@@ -131,26 +166,35 @@
 
   function pickPreset(p: 'easy' | 'standard' | 'secure') {
     selectedProfile = p
+    formDirty = true
     if (p === 'secure') {
-      maxPerDeal = '50'
-      maxPerDay = '500'
-    } else if (p === 'standard') {
-      maxPerDeal = '200'
+      selectedRole = 'buyer'
+      maxPerDeal = '250'
       maxPerDay = '2000'
+      zeroConfMax = '0'
+    } else if (p === 'standard') {
+      selectedRole = 'both'
+      maxPerDeal = '2000'
+      maxPerDay = '20000'
+      zeroConfMax = '1000'
     } else {
-      maxPerDeal = '1000'
-      maxPerDay = '10000'
+      selectedRole = 'both'
+      maxPerDeal = '5000'
+      maxPerDay = '50000'
+      zeroConfMax = '2500'
     }
   }
 
   async function saveLimits() {
     busy = true
     try {
+      const zcVal = Math.max(0, parseInt(zeroConfMax, 10) || 0)
       const body: Record<string, unknown> = {
-        preset: 'both',
+        preset: selectedRole,
         profile: selectedProfile,
-        maxPerDeal: Math.max(1, parseInt(maxPerDeal, 10) || 200),
-        maxPerDay: Math.max(1, parseInt(maxPerDay, 10) || 2000)
+        maxPerDeal: Math.max(1, parseInt(maxPerDeal, 10) || 2000),
+        maxPerDay: Math.max(1, parseInt(maxPerDay, 10) || 20000),
+        zeroConfMax: zcVal
       }
       const doms = allowedTopics
         .split(',')
@@ -158,7 +202,10 @@
         .filter(Boolean)
       if (doms.length) body.domains = doms
       if (s.network === 'main') {
-        const ok = await onConfirm('Update Mainnet limits', `Allow autonomous trades up to ${body.maxPerDeal} sats/deal and ${body.maxPerDay} sats/day on Mainnet?`)
+        const ok = await onConfirm(
+          'Update Mainnet limits',
+          `Allow autonomous ${selectedRole} trades up to ${body.maxPerDeal} sats/deal, ${body.maxPerDay} sats/day, and ${zcVal} sats 0-conf on Mainnet?`
+        )
         if (!ok) return
         body.confirm = 'I_UNDERSTAND'
       }
@@ -167,6 +214,7 @@
       const j = (await r.json().catch(() => ({}))) as { error?: string }
       if (!r.ok) onToast(j.error ?? `Could not save limits (${r.status})`, true)
       else {
+        formDirty = false
         onToast('Spending limits saved')
         await onRefresh()
       }
@@ -311,61 +359,102 @@
         {onConfirm}
       />
 
-      <!-- Spending Limits (Cost Beside Behavior) -->
+      <!-- Spending Limits & Active Policy (Always Visible Live Values) -->
       <section class="panel">
         <div class="phead">
-          <h2>Spending limits</h2>
+          <h2>Spending limits &amp; policy</h2>
           <span class="mut sm-txt">{activePolicies.length} active {activePolicies.length === 1 ? 'rule' : 'rules'}</span>
         </div>
+
+        {#if activePolicies.length > 0}
+          <div class="rules-list">
+            {#each activePolicies as p (p.policyId)}
+              {@const dealCap = policyLimit(p.policy?.limits, 'maxPerDeal', 'max_sats_per_deal')}
+              {@const dayCap = policyLimit(p.policy?.limits, 'maxPerDay', 'max_sats_per_day')}
+              {@const zcCap = policyLimit(p.policy?.limits, 'zeroConfMax', 'zero_conf_max_sats')}
+              {@const conf = policyConfidencePct(p.policy?.aiMatching)}
+              <div class="rule-card">
+                <div class="rule-row">
+                  <strong class="rule-role">{p.policy?.roles?.join(' + ') || 'Active rule'}</strong>
+                  <button type="button" class="link-btn danger" onclick={() => void revokePolicy(p.policyId)}>Revoke</button>
+                </div>
+                <div class="pol-vals num">
+                  <span><b>{fmtSats(dealCap)}</b> / deal</span>
+                  <span><b>{fmtSats(dayCap)}</b> / day</span>
+                  <span><b>{fmtSats(zcCap)}</b> 0-conf</span>
+                  {#if conf}<span>AI ≥ <b>{conf}</b></span>{/if}
+                </div>
+                <div class="sm-txt mut">
+                  Topics: {p.policy?.domains?.length ? p.policy.domains.join(', ') : 'Any'}
+                  {#if p.approvedBy} · by {p.approvedBy}{/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {:else}
+          <div class="no-policy-box sm-txt">
+            No autonomous trading policy armed yet — trades pause for manual approval until you save a policy below.
+          </div>
+        {/if}
+
+        {#if s.treasury.spendGuard}
+          <div class="sg-strip num">
+            <div><span class="mut">SpendGuard today</span><strong>{fmtCompactSats(s.treasury.spendGuard.spentToday)} sats</strong></div>
+            <div><span class="mut">Hard daily cap</span><strong>{fmtCompactSats(s.treasury.spendGuard.maxPerDay)} sats</strong></div>
+            <div><span class="mut">Max fee / tx</span><strong>{fmtCompactSats(s.treasury.spendGuard.maxFee)} sats</strong></div>
+          </div>
+        {/if}
 
         <div class="preset-seg" role="radiogroup" aria-label="Spending profile">
           <button type="button" class:on={selectedProfile === 'secure'} onclick={() => pickPreset('secure')}>
             <strong>Cautious</strong>
-            <span>50 / deal</span>
+            <span>250 / deal · 2k / day</span>
           </button>
           <button type="button" class:on={selectedProfile === 'standard'} onclick={() => pickPreset('standard')}>
             <strong>Balanced</strong>
-            <span>200 / deal</span>
+            <span>2k / deal · 20k / day</span>
           </button>
           <button type="button" class:on={selectedProfile === 'easy'} onclick={() => pickPreset('easy')}>
             <strong>Open</strong>
-            <span>1,000 / deal</span>
+            <span>5k / deal · 50k / day</span>
           </button>
+        </div>
+
+        <div class="custom-grid">
+          <label>
+            <span>Role</span>
+            <select bind:value={selectedRole} onchange={() => (formDirty = true)}>
+              <option value="both">Buyer + Seller</option>
+              <option value="seller">Seller only (0 spend)</option>
+              <option value="buyer">Buyer only</option>
+            </select>
+          </label>
+          <label>
+            <span>Max per deal (sats)</span>
+            <input type="number" min="1" bind:value={maxPerDeal} oninput={() => (formDirty = true)} />
+          </label>
+          <label>
+            <span>Max per day (sats)</span>
+            <input type="number" min="1" bind:value={maxPerDay} oninput={() => (formDirty = true)} />
+          </label>
+          <label>
+            <span>0-conf max (sats)</span>
+            <input type="number" min="0" bind:value={zeroConfMax} oninput={() => (formDirty = true)} />
+          </label>
+          <label class="full">
+            <span>Allowed topics (comma-separated, blank = any)</span>
+            <input type="text" bind:value={allowedTopics} oninput={() => (formDirty = true)} placeholder="devops, finance, bsv" />
+          </label>
         </div>
 
         <div class="lim-foot">
-          <button type="button" class="link-btn" onclick={() => (showCustomLimits = !showCustomLimits)}>
-            {showCustomLimits ? 'Hide custom limits ▾' : 'Customize limits ▸'}
+          <span class="sm-txt mut">
+            {activePolicies.length > 0 ? 'Edit any value above and click Save to update.' : 'Pick a preset or enter custom caps, then Save.'}
+          </span>
+          <button type="button" class="btn-pri sm" disabled={busy} onclick={saveLimits}>
+            {activePolicies.length > 0 ? 'Update policy' : 'Save policy'}
           </button>
-          <button type="button" class="btn-pri sm" disabled={busy} onclick={saveLimits}>Save limits</button>
         </div>
-
-        {#if showCustomLimits}
-          <div class="custom-grid">
-            <label>
-              <span>Max per deal (sats)</span>
-              <input type="number" min="1" bind:value={maxPerDeal} />
-            </label>
-            <label>
-              <span>Max per day (sats)</span>
-              <input type="number" min="1" bind:value={maxPerDay} />
-            </label>
-            <label class="full">
-              <span>Allowed topics (comma-separated, blank = any)</span>
-              <input type="text" bind:value={allowedTopics} placeholder="devops, finance, triathlon" />
-            </label>
-          </div>
-          {#if activePolicies.length > 0}
-            <div class="rules-list">
-              {#each activePolicies as p (p.policyId)}
-                <div class="rule-row">
-                  <span class="sm-txt">{p.policy?.roles?.join(' + ') || 'Rule'} · max {fmtSats(p.policy?.limits?.max_sats_per_deal ?? 0)}s/deal</span>
-                  <button type="button" class="link-btn danger" onclick={() => void revokePolicy(p.policyId)}>Revoke</button>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        {/if}
       </section>
 
       <!-- Collapsed Advanced UTXO/Baskets Disclosure -->
@@ -573,13 +662,60 @@
     padding: 0.42rem 0.6rem;
     font-size: var(--text-sm);
   }
+  .custom-grid select {
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    color: var(--ink);
+    padding: 0.42rem 0.6rem;
+    font-size: var(--text-sm);
+  }
   .rules-list {
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
-    padding-top: 0.5rem;
-    border-top: 1px solid var(--line);
+    gap: 0.45rem;
   }
+  .rule-card {
+    padding: 0.6rem 0.75rem;
+    background: var(--bg);
+    border: 1px solid var(--line2);
+    border-radius: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+  .rule-role {
+    font-size: var(--text-sm);
+    color: var(--ink);
+    text-transform: capitalize;
+  }
+  .pol-vals {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem 0.85rem;
+    font-size: 12.5px;
+    color: var(--ink2);
+  }
+  .pol-vals b { color: var(--amber); font-weight: 600; }
+  .no-policy-box {
+    padding: 0.55rem 0.75rem;
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.28);
+    border-radius: 9px;
+    color: var(--ink2);
+  }
+  .sg-strip {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.5rem;
+    padding: 0.55rem 0.75rem;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    font-size: 12px;
+  }
+  .sg-strip > div { display: flex; flex-direction: column; gap: 0.12rem; }
+  .sg-strip strong { font-size: 13px; color: var(--ink); }
   .rule-row {
     display: flex;
     justify-content: space-between;

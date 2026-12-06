@@ -224,6 +224,17 @@ func waitForRealTestnetBlockAndVerifySPV(
 				continue
 			}
 
+			// Cryptographically verify the mined tx's BUMP MerklePath against our 2-of-3 Testnet3 PoW header quorum!
+			if mp, mpHeight, okProof := h.treasuryPort.Proof(ctx, item.TxID); okProof && mp != nil {
+				if root, rErr := mp.ComputeRootHex(&item.TxID); rErr == nil && root != "" {
+					if vOK, vErr := mp.VerifyHex(ctx, item.TxID, wt); vErr != nil || !vOK {
+						t.Fatalf("SPV BUMP verification failed for mined tx %s at height %d: ok=%v err=%v", item.TxID, mpHeight, vOK, vErr)
+					}
+					t.Logf("[Suite 10] CRYPTOGRAPHIC SPV BUMP VERIFIED against 2-of-3 PoW quorum! tx=%s height=%d merkleRoot=%s",
+						item.TxID, mpHeight, root)
+				}
+			}
+
 			// Reconcile pending anchor in the originating node's DB if it's an anchor item and verify real SPV BUMP!
 			if item.Kind == "anchor" || item.Kind == "covenant" {
 				verifyReconciledAnchorOnDisk(t, ctx, item)

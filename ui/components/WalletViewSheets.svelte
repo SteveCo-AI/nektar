@@ -6,6 +6,14 @@
     height: number
     reason: string
   }
+  export interface DesktopProbeState {
+    available: boolean
+    wireUrl: string
+    transport?: string
+    network?: string
+    identityPub?: string
+    error?: string
+  }
 </script>
 
 <script lang="ts">
@@ -17,6 +25,10 @@
     s: State
     sheet: 'none' | 'receive' | 'send' | 'desktop'
     busy: boolean
+    desktopProbe: DesktopProbeState | null
+    desktopChecking: boolean
+    onSelectSheet: (next: 'none' | 'receive' | 'send' | 'desktop') => void
+    onProbeDesktop: () => Promise<void>
     onCloseSheet: () => void
     onSetBusy: (v: boolean) => void
     onSync: (silent?: boolean) => Promise<void>
@@ -25,17 +37,54 @@
     onConfirm: (title: string, detail: string) => Promise<boolean>
   }
 
-  let { s, sheet, busy, onCloseSheet, onSetBusy, onSync, onRefreshAll, onToast, onConfirm }: Props = $props()
+  let {
+    s,
+    sheet,
+    busy,
+    desktopProbe,
+    desktopChecking,
+    onSelectSheet,
+    onProbeDesktop,
+    onCloseSheet,
+    onSetBusy,
+    onSync,
+    onRefreshAll,
+    onToast,
+    onConfirm
+  }: Props = $props()
 
   let sendTo = $state('')
   let sendSats = $state('')
   let desktopSats = $state('10000')
   let copiedAddr = $state(false)
+  let copiedCustodyCmd = $state(false)
   let qrMode = $state<'uri' | 'raw'>('uri')
   let qrSvg = $state('')
   let qrPayload = $state('')
   let importInput = $state('')
   let importing = $state(false)
+
+  const desktopNetworkMismatch = $derived.by(() => {
+    if (!desktopProbe?.available || !desktopProbe.network) return false
+    const dtNet = desktopProbe.network.toLowerCase()
+    const myNet = s.network.toLowerCase()
+    const dtIsMain = dtNet === 'main' || dtNet === 'mainnet'
+    const myIsMain = myNet === 'main' || myNet === 'mainnet'
+    return dtIsMain !== myIsMain
+  })
+
+  const directCustodyCmd = $derived(
+    s.network === 'main'
+      ? 'nektar up --mainnet --confirm I_UNDERSTAND --wallet client'
+      : 'nektar up --wallet client'
+  )
+
+  async function copyCustodyCmd() {
+    await navigator.clipboard.writeText(directCustodyCmd).catch(() => {})
+    copiedCustodyCmd = true
+    onToast('Command copied')
+    setTimeout(() => (copiedCustodyCmd = false), 1500)
+  }
 
   async function loadQR(mode: 'uri' | 'raw') {
     try {
@@ -196,7 +245,12 @@
       <button class="mini" onclick={() => void onSync(false)} disabled={busy}>{busy ? 'Checking…' : 'Check Now'}</button>
     </div>
 
-    <div class="listen-note">Auto-checking for incoming deposits every 5s while this panel is open…</div>
+    <div class="listen-note-row">
+      <span class="listen-note">Auto-checking for incoming deposits every 5s while this panel is open…</span>
+      <button type="button" class="txt-btn" onclick={() => onSelectSheet('desktop')}>
+        Or connect BSV Desktop →
+      </button>
+    </div>
 
     <form
       class="import-row"
@@ -217,10 +271,48 @@
   </section>
 {:else if sheet === 'desktop'}
   <section class="sheet">
-    <div class="slbl">Top Up from BSV Desktop</div>
-    <div class="srow">
-      <input class="in" type="number" min="100" bind:value={desktopSats} placeholder="Satoshis" />
-      <button class="pri-btn" onclick={fundDesktop} disabled={busy}>Transfer</button>
+    <div class="qr-head">
+      <div>
+        <div class="slbl">BSV Desktop Wallet (:3321)</div>
+        <div class="qr-tip">
+          {#if desktopChecking && !desktopProbe}
+            Checking local BSV Desktop on 127.0.0.1:3321…
+          {:else if desktopProbe?.available && !desktopNetworkMismatch}
+            <span class="dt-ok">● Connected on {desktopProbe.wireUrl} ({desktopProbe.network || s.network})</span>
+          {:else if desktopProbe?.available && desktopNetworkMismatch}
+            <span class="dt-warn">● Network mismatch: BSV Desktop is on {desktopProbe.network}, Nektar is on {s.network}</span>
+          {:else}
+            <span class="dt-off">○ Not detected on 127.0.0.1:3321 — open BSV Desktop / Metanet Desktop, then click Recheck</span>
+          {/if}
+        </div>
+      </div>
+      <button type="button" class="mini" onclick={() => void onProbeDesktop()} disabled={desktopChecking}>
+        {desktopChecking ? 'Checking…' : 'Recheck'}
+      </button>
+    </div>
+
+    <div class="dt-opt">
+      <div class="dt-opt-lbl">Option 1 — Top up Nektar hot wallet (1 click)</div>
+      <div class="srow">
+        <input class="in" type="number" min="100" bind:value={desktopSats} placeholder="Satoshis" />
+        <button
+          class="pri-btn"
+          onclick={fundDesktop}
+          disabled={busy || !desktopProbe?.available || desktopNetworkMismatch}
+        >
+          Transfer
+        </button>
+      </div>
+    </div>
+
+    <div class="dt-opt dt-opt-sep">
+      <div class="dt-opt-lbl">Option 2 — Direct BSV Desktop custody (zero local keys in Nektar)</div>
+      <div class="addr-row">
+        <code class="mono">{directCustodyCmd}</code>
+        <button type="button" class="mini" onclick={copyCustodyCmd}>
+          {copiedCustodyCmd ? 'Copied ✓' : 'Copy'}
+        </button>
+      </div>
     </div>
   </section>
 {:else if sheet === 'send'}
@@ -291,9 +383,17 @@
     background: var(--amber); color: #161312; border: 0; border-radius: 8px;
     padding: 0.48rem 1rem; font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
   }
+  .pri-btn:disabled { opacity: 0.45; cursor: default; }
   .sweep-links { display: flex; gap: 0.5rem; align-items: center; font-size: 12.5px; color: var(--mut2); }
   .txt-btn { background: none; border: 0; color: var(--mut); font: inherit; font-size: 12.5px; cursor: pointer; padding: 0; }
   .txt-btn:hover { color: var(--amber); }
+  .listen-note-row { display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; flex-wrap: wrap; }
   .listen-note { font-size: 12px; color: var(--ok); }
+  .dt-ok { color: var(--ok); font-weight: 500; }
+  .dt-warn { color: var(--amber); font-weight: 500; }
+  .dt-off { color: var(--mut); }
+  .dt-opt { display: grid; gap: 0.4rem; }
+  .dt-opt-sep { padding-top: 0.6rem; border-top: 1px solid var(--line); }
+  .dt-opt-lbl { font-size: 12px; color: var(--mut); font-weight: 500; }
   .import-row { display: flex; gap: 0.5rem; align-items: center; padding-top: 0.45rem; border-top: 1px solid var(--line); }
 </style>

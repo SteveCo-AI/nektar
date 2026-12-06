@@ -465,13 +465,22 @@ func printUpSummaryCard(v upSummaryView) {
 	printDockProbe(v.probe)
 
 	if (v.info.Network == "main" || v.info.Network == "testnet") && v.activeWalletMode != "client" && v.balanceSats == 0 && v.fundAddr != "" {
+		fmt.Println("\nOptional funding (local Memories, AI recall & Receipts already work free at 0 sats):")
+		if v.info.Network == "main" {
+			fmt.Printf("  Option 1 — Send BSV Mainnet funds to %s (5,000–10,000 sats is a few cents):\n", v.fundAddr)
+		} else {
+			fmt.Printf("  Option 1 — Send BSV Testnet funds to %s:\n", v.fundAddr)
+		}
 		if qr, qErr := core.RenderTerminalQR("bitcoin:" + v.fundAddr); qErr == nil {
-			if v.info.Network == "main" {
-				fmt.Printf("\nOptional funding (local Memories, AI recall & Receipts already work free at 0 sats):\nSend BSV Mainnet funds to %s (5,000–10,000 sats is a few cents) to anchor on-chain or buy Capsules:\n", v.fundAddr)
-			} else {
-				fmt.Printf("\nOptional funding (local Memories, AI recall & Receipts already work free at 0 sats):\nSend BSV Testnet funds to %s when you're ready to anchor on-chain or trade Capsules:\n", v.fundAddr)
-			}
 			fmt.Print(qr)
+		}
+		if v.desktopProbe.Available {
+			fmt.Printf("  Option 2 — BSV Desktop detected on %s (%s):\n", v.desktopProbe.WireURL, v.desktopProbe.Network)
+			fmt.Println(formatConsoleText("             1-click top up: `nektar wallet fund --from-desktop --sats 10000`"))
+			fmt.Println(formatConsoleText("             Or use BSV Desktop custody directly: `nektar up --wallet client`"))
+		} else {
+			fmt.Println(formatConsoleText("  Option 2 — Connect BSV Desktop wallet (:3321):"))
+			fmt.Println(formatConsoleText("             Open BSV Desktop, then use the Dashboard Wallet tab (or `nektar wallet fund --from-desktop --sats 10000` / `nektar up --wallet client`)."))
 		}
 	}
 

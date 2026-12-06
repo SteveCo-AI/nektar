@@ -3,7 +3,7 @@
   import type { PulseSignal, State } from '../lib/types'
   import { operatorFetch } from '../lib/api'
   import { fmtCompactSats, fmtSats, shortHash, sparklinePath } from '../lib/format'
-  import WalletViewSheets, { type PendingExternalDeposit } from './WalletViewSheets.svelte'
+  import WalletViewSheets, { type DesktopProbeState, type PendingExternalDeposit } from './WalletViewSheets.svelte'
   import WalletViewActivity, { type WalletAction } from './WalletViewActivity.svelte'
 
   interface Props {
@@ -21,6 +21,8 @@
   let busy = $state(false)
   let actions = $state<WalletAction[]>([])
   let pendingExternal = $state<PendingExternalDeposit[]>([])
+  let desktopProbe = $state<DesktopProbeState | null>(null)
+  let desktopChecking = $state(false)
   let copiedInlineAddr = $state(false)
   let showCustomLimits = $state(false)
   let showAdvanced = $state(false)
@@ -50,6 +52,21 @@
     } catch {}
   }
 
+  async function probeDesktop() {
+    desktopChecking = true
+    try {
+      const r = await fetch('/v1/wallet/desktop')
+      if (r.ok) {
+        const j = (await r.json()) as { desktop?: DesktopProbeState }
+        desktopProbe = j.desktop ?? null
+      }
+    } catch {
+      desktopProbe = null
+    } finally {
+      desktopChecking = false
+    }
+  }
+
   async function refreshAll() {
     await onRefresh()
     await loadActions()
@@ -57,6 +74,12 @@
 
   onMount(() => {
     void loadActions()
+    if (!isDesktopCustody) {
+      void probeDesktop()
+      if (s.treasury.sats === 0) {
+        sheet = 'receive'
+      }
+    }
   })
 
   $effect(() => {
@@ -232,7 +255,20 @@
               {s.treasury.sats === 0 ? 'Receive / Import' : 'Receive'}
             </button>
             <button type="button" class="btn-sec sm" class:on={sheet === 'send'} onclick={() => (sheet = sheet === 'send' ? 'none' : 'send')}>Send</button>
-            <button type="button" class="btn-sec sm" class:on={sheet === 'desktop'} onclick={() => (sheet = sheet === 'desktop' ? 'none' : 'desktop')}>BSV Desktop</button>
+            <button
+              type="button"
+              class="btn-sec sm desktop-btn"
+              class:on={sheet === 'desktop'}
+              onclick={() => {
+                sheet = sheet === 'desktop' ? 'none' : 'desktop'
+                if (sheet === 'desktop') void probeDesktop()
+              }}
+            >
+              BSV Desktop
+              {#if desktopProbe?.available}
+                <span class="dt-dot" aria-label="BSV Desktop detected"></span>
+              {/if}
+            </button>
           {/if}
           <button type="button" class="btn-sec sm" onclick={() => void syncWallet(false)} disabled={busy}>{busy ? 'Checking…' : 'Check deposits'}</button>
         </div>
@@ -260,6 +296,13 @@
         {s}
         {sheet}
         {busy}
+        {desktopProbe}
+        {desktopChecking}
+        onSelectSheet={(next) => {
+          sheet = next
+          if (next === 'desktop') void probeDesktop()
+        }}
+        onProbeDesktop={probeDesktop}
         onCloseSheet={() => (sheet = 'none')}
         onSetBusy={(v) => (busy = v)}
         onSync={syncWallet}
@@ -447,6 +490,18 @@
     width: 100%;
     max-width: 280px;
     height: 36px;
+  }
+  .desktop-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+  }
+  .dt-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+    display: inline-block;
   }
   .act-bar {
     display: flex;

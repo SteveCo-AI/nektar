@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/sandbox"
@@ -178,34 +180,56 @@ func exerciseOneSatWASMBombs(t *testing.T, ctx context.Context) {
 	eng := sandbox.NewEngine()
 	defer eng.Close()
 
+	priv, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatalf("NewPrivateKey: %v", err)
+	}
+	pubHex := hex.EncodeToString(priv.PubKey().Compressed())
+	signFn := func(digest []byte) ([]byte, error) {
+		sig, sErr := priv.Sign(digest)
+		if sErr != nil {
+			return nil, sErr
+		}
+		return sig.Serialize(), nil
+	}
+
 	wasmSum := sha256.Sum256(wasmBytes)
 	manifest := sandbox.SkillManifest{
 		Name:           "chaos-bomb",
 		Version:        "1.0.0",
-		AuthorPubHex:   "02" + strings.Repeat("11", 32),
 		WasmPath:       "bomb.wasm",
 		WasmSHA256:     hex.EncodeToString(wasmSum[:]),
 		MaxMemoryPages: 512, // 32 MiB ceiling
 		MaxTimeoutMs:   400,
 		MaxOutputBytes: 64 << 10,
 	}
+	if err := manifest.Sign(pubHex, signFn); err != nil {
+		t.Fatalf("manifest.Sign: %v", err)
+	}
 
 	// Infinite loop must time out cleanly; 1 GiB OOM must abort inside wazero!
 	for _, mode := range []string{"infinite", "alloc1gb"} {
 		res, rErr := eng.Execute(ctx, sandbox.ExecuteRequest{
-			Manifest:  manifest,
-			WasmBytes: wasmBytes,
-			Input:     []byte(`{"mode":"` + mode + `"}`),
+			Manifest:    manifest,
+			WasmBytes:   wasmBytes,
+			Input:       []byte(`{"mode":"` + mode + `"}`),
+			ExecutorPub: pubHex,
+			SignDigest:  signFn,
 		})
 		if rErr == nil {
 			t.Fatalf("expected bomb mode %q to abort safely, got res=%+v", mode, res)
 		}
+		if strings.Contains(rErr.Error(), "manifest") {
+			t.Fatalf("bomb mode %q failed manifest check instead of executing in wazero: %v", mode, rErr)
+		}
 	}
 	// Escape check: FS reads/writes fail, env count == 0, deterministic epoch 0!
 	escRes, err := eng.Execute(ctx, sandbox.ExecuteRequest{
-		Manifest:  manifest,
-		WasmBytes: wasmBytes,
-		Input:     []byte(`{"mode":"escape"}`),
+		Manifest:    manifest,
+		WasmBytes:   wasmBytes,
+		Input:       []byte(`{"mode":"escape"}`),
+		ExecutorPub: pubHex,
+		SignDigest:  signFn,
 	})
 	if err != nil {
 		t.Fatalf("escape probe failed: %v", err)

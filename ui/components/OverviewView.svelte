@@ -192,7 +192,9 @@
               on-chain assets · {fmtSats(s.treasury.basketLockedSats ?? 0)} locked sats
             {:else}
               spendable sats
-              {#if s.receipts.earned > 0}
+              {#if !s.treasury.funded}
+                <span class="free-note">· Local Memories &amp; Receipts work free</span>
+              {:else if s.receipts.earned > 0}
                 <span class="earned num">· +{fmtSats(s.receipts.earned)} earned</span>
               {/if}
             {/if}
@@ -246,7 +248,7 @@
           </button>
         {:else if !isDesktopCustody && !s.treasury.funded}
           <button type="button" class="btn-pri" onclick={() => onNavigate('wallet')}>
-            Fund wallet (QR / Import)
+            Add BSV or connect BSV Desktop
           </button>
         {:else if roleMode === 'operator'}
           <button type="button" class="btn-pri" onclick={() => onNavigate('market')}>
@@ -525,6 +527,10 @@
   .earned {
     color: var(--ok);
     font-weight: 600;
+  }
+  .free-note {
+    color: var(--ok);
+    font-weight: 500;
   }
   .hi {
     color: var(--ink);

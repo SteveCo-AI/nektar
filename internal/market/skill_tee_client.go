@@ -452,13 +452,41 @@ type hostedSkillInvokeResp struct {
 	ElapsedMs     int64                     `json:"elapsedMs"`
 }
 
-func buildHostedInvokeInputJSON(raw []byte) json.RawMessage {
+func marshalHostedInvokeRequest(man sandbox.SkillManifest, commitHash string, raw []byte) ([]byte, []byte, error) {
 	trimmed := bytes.TrimSpace(raw)
+	var wireField json.RawMessage
+	expectedInput := raw
 	if len(trimmed) > 0 && json.Valid(trimmed) && trimmed[0] == '{' {
-		return json.RawMessage(trimmed)
+		var comp bytes.Buffer
+		if err := json.Compact(&comp, trimmed); err == nil {
+			expectedInput = comp.Bytes()
+			wireField = json.RawMessage(expectedInput)
+		} else {
+			expectedInput = trimmed
+			wireField = json.RawMessage(trimmed)
+		}
+	} else {
+		var qBuf bytes.Buffer
+		qEnc := json.NewEncoder(&qBuf)
+		qEnc.SetEscapeHTML(false)
+		if err := qEnc.Encode(string(raw)); err != nil {
+			return nil, nil, err
+		}
+		wireField = json.RawMessage(bytes.TrimRight(qBuf.Bytes(), "\n"))
 	}
-	quoted, _ := json.Marshal(string(raw))
-	return json.RawMessage(quoted)
+	var bodyBuf bytes.Buffer
+	enc := json.NewEncoder(&bodyBuf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(hostedSkillInvokePayload{
+		Box:        man.Name,
+		Skill:      man.Name,
+		Version:    man.Version,
+		CommitHash: commitHash,
+		Input:      wireField,
+	}); err != nil {
+		return nil, nil, err
+	}
+	return bytes.TrimRight(bodyBuf.Bytes(), "\n"), expectedInput, nil
 }
 
 // callHostedSkillHTTP402 implements Mode 2 (Seller-Hosted HTTP 402) over standard LightBSV
@@ -481,13 +509,7 @@ func (b *Broker) callHostedSkillHTTP402(
 		return nil, err
 	}
 
-	reqBody, err := json.Marshal(hostedSkillInvokePayload{
-		Box:        man.Name,
-		Skill:      man.Name,
-		Version:    man.Version,
-		CommitHash: commitHash,
-		Input:      buildHostedInvokeInputJSON(req.Input),
-	})
+	reqBody, expectedInput, err := marshalHostedInvokeRequest(man, commitHash, req.Input)
 	if err != nil {
 		b.releaseSkillPaymentReservation(resOpID)
 		return nil, err
@@ -500,7 +522,7 @@ func (b *Broker) callHostedSkillHTTP402(
 
 	invokeURL := baseURL + "/v1/boxes/invoke"
 	if len(man.RoyaltySplits) > 0 {
-		return b.callHostedSkillMultiPayee402(ctx, hc, invokeURL, man, commitHash, req, reqBody, resOpID)
+		return b.callHostedSkillMultiPayee402(ctx, hc, invokeURL, man, commitHash, req, reqBody, expectedInput, resOpID)
 	}
 	approver := func(_ string, sats uint64) error {
 		if sats == 0 || sats > man.CallPriceSats {
@@ -558,7 +580,7 @@ func (b *Broker) callHostedSkillHTTP402(
 	}
 
 	// Offline-verify the Seller's signed nektarx1.* Receipt v2 against our input, output, WASM hash, network & payment tx!
-	verRec, err := verifyHostedInvokeReceipt(man, commitHash, req.Input, wantTxID, paidSats, b.mem.Chain().Network(), &parsed)
+	verRec, err := verifyHostedInvokeReceipt(man, commitHash, expectedInput, wantTxID, paidSats, b.mem.Chain().Network(), &parsed)
 	if err != nil {
 		return nil, err
 	}
@@ -602,6 +624,7 @@ func (b *Broker) callHostedSkillMultiPayee402(
 	commitHash string,
 	req CallTEESkillRequest,
 	reqBody []byte,
+	expectedInput []byte,
 	resOpID string,
 ) (*CallTEESkillResult, error) {
 	if req.MaxSats > 0 && man.CallPriceSats > req.MaxSats {
@@ -705,7 +728,7 @@ func (b *Broker) callHostedSkillMultiPayee402(
 		return nil, fmt.Errorf("market: decode multi-payee /v1/boxes/invoke response: %w", err)
 	}
 	wantTxID := strings.ToLower(strings.TrimSpace(sendRes.TxID))
-	verRec, err := verifyHostedInvokeReceipt(man, commitHash, req.Input, wantTxID, man.CallPriceSats, b.mem.Chain().Network(), &parsed)
+	verRec, err := verifyHostedInvokeReceipt(man, commitHash, expectedInput, wantTxID, man.CallPriceSats, b.mem.Chain().Network(), &parsed)
 	if err != nil {
 		return nil, err
 	}

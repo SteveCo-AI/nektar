@@ -629,7 +629,7 @@ func (e *Engine) countSellerSPVSettledStats(sellerPub, ontologyID string) (int, 
 func (e *Engine) evalStandingOrderOfferTrust(evalOnt, sellerPub string, priceSats, sandboxCap uint64, requireTrustedOrBonded bool, bonds []reputation.PeerBondInfo, hasZK bool) bool {
 	contradictions := e.loadPersistedContradictions()
 	netName := activeMarketNet(e.mem.Chain())
-	tEval, _, err := EvaluateTrustForNetOntology(e.mem.DB(), netName, e.salePubHex(), evalOnt, e.policy, bonds, contradictions)
+	tEval, _, err := EvaluateTrustForNetOntology(e.mem.DB(), TrustEvalScope{Net: netName, SelfPub: e.salePubHex(), OntologyID: evalOnt}, e.policy, bonds, contradictions)
 	if err != nil || tEval == nil {
 		return !requireTrustedOrBonded
 	}

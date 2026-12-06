@@ -502,7 +502,7 @@ func (b *Broker) syncAndEvalFallbackTrust(
 		contradictions = b.engine.loadPersistedContradictions()
 	}
 	tEval, sellerVecs, _ := EvaluateTrustForNetOntology(
-		b.mem.DB(), netName, b.PubHex(), reputation.NormalizeOntologyID(wantOnt),
+		b.mem.DB(), TrustEvalScope{Net: netName, SelfPub: b.PubHex(), OntologyID: reputation.NormalizeOntologyID(wantOnt)},
 		pol, nil, contradictions,
 	)
 	return tEval, sellerVecs

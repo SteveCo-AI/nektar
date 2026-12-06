@@ -365,7 +365,15 @@ func (b *Broker) buildSignedSellerConfirmReceipt(ctx context.Context, entry *pen
 		return nil, nil
 	}
 	if entry != nil {
-		b.attachReceiptPayeeProof(ctx, sellerSignPub, buyerPub, entry.DerivationPrefix, entry.DerivationSuffix, entry.SenderIdentityKey, entry.IsEscrow, entry.EscrowSellerPKH, &dr)
+		b.attachReceiptPayeeProof(ctx, receiptPayeeProofInput{
+			sellerSignPub:   sellerSignPub,
+			buyerPub:        buyerPub,
+			derivPrefix:     entry.DerivationPrefix,
+			derivSuffix:     entry.DerivationSuffix,
+			senderKey:       entry.SenderIdentityKey,
+			isEscrow:        entry.IsEscrow,
+			escrowSellerPKH: entry.EscrowSellerPKH,
+		}, &dr)
 	}
 	raw, _ := json.Marshal(dr)
 	return &dr, raw

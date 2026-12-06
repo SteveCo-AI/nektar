@@ -284,7 +284,7 @@ func (b *Broker) lookupDiscoveredBox(
 	if b.mem != nil && b.mem.DB() != nil && b.engine != nil {
 		netName := activeMarketNet(b.mem.Chain())
 		tEval, sellerVecs, _ = EvaluateTrustForNetOntology(
-			b.mem.DB(), netName, b.PubHex(), reputation.GlobalOntologyID,
+			b.mem.DB(), TrustEvalScope{Net: netName, SelfPub: b.PubHex(), OntologyID: reputation.GlobalOntologyID},
 			b.engine.Policy(), nil, b.engine.loadPersistedContradictions(),
 		)
 	}

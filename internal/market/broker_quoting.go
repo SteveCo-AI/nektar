@@ -549,7 +549,7 @@ func (b *Broker) lookupBuyerTrustBonus(want bstack.WantAd) (bool, int64) {
 	}
 	netName := activeMarketNet(b.mem.Chain())
 	evalOnt := reputation.NormalizeOntologyID(want.OntologyID)
-	tEval, _, tErr := EvaluateTrustForNetOntology(b.mem.DB(), netName, b.PubHex(), evalOnt, b.engine.Policy(), nil, nil)
+	tEval, _, tErr := EvaluateTrustForNetOntology(b.mem.DB(), TrustEvalScope{Net: netName, SelfPub: b.PubHex(), OntologyID: evalOnt}, b.engine.Policy(), nil, nil)
 	if tErr != nil || tEval == nil {
 		return false, 0
 	}

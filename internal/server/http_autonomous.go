@@ -168,7 +168,7 @@ func (a *App) buildReputationPayload(ontologyID string) map[string]any {
 	if a.mkt != nil {
 		contradictions = a.mkt.LoadPersistedContradictions()
 	}
-	eval, _, _ := market.EvaluateTrustForNetOntology(a.mem.DB(), activeNet, selfPub, ont, a.mkt.Policy(), nil, contradictions)
+	eval, _, _ := market.EvaluateTrustForNetOntology(a.mem.DB(), market.TrustEvalScope{Net: activeNet, SelfPub: selfPub, OntologyID: ont}, a.mkt.Policy(), nil, contradictions)
 	rows, _ := a.mem.DB().ListReputation6D(ontologyID, 100)
 	if rows == nil {
 		rows = []store.Reputation6DRow{}

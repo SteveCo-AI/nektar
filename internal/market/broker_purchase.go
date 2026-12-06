@@ -577,33 +577,45 @@ func (b *Broker) buildSignedPurchaseReceipt(ctx context.Context, req PurchaseReq
 	}
 	// Populate derived BRC-29 (or Rúnar DisclosureSale escrow) PayeePub + PayeeSig proof-of-control so
 	// third-party reputation verifiers can cryptographically bind Outputs[PaymentOutputIndex] to this seller.
-	b.attachReceiptPayeeProof(ctx, sellerSignPub, req.BuyerPub, req.DerivationPrefix, req.DerivationSuffix, req.SenderIdentityKey, req.EscrowMode, req.EscrowSellerPKH, &dr)
+	b.attachReceiptPayeeProof(ctx, receiptPayeeProofInput{
+		sellerSignPub:   sellerSignPub,
+		buyerPub:        req.BuyerPub,
+		derivPrefix:     req.DerivationPrefix,
+		derivSuffix:     req.DerivationSuffix,
+		senderKey:       req.SenderIdentityKey,
+		isEscrow:        req.EscrowMode,
+		escrowSellerPKH: req.EscrowSellerPKH,
+	}, &dr)
 	raw, _ := json.Marshal(dr)
 	return &dr, raw
 }
 
-func (b *Broker) attachReceiptPayeeProof(
-	ctx context.Context,
-	sellerSignPub, buyerPub, derivPrefix, derivSuffix, senderKey string,
-	isEscrow bool,
-	escrowSellerPKH string,
-	dr *DealReceipt,
-) {
+type receiptPayeeProofInput struct {
+	sellerSignPub   string
+	buyerPub        string
+	derivPrefix     string
+	derivSuffix     string
+	senderKey       string
+	isEscrow        bool
+	escrowSellerPKH string
+}
+
+func (b *Broker) attachReceiptPayeeProof(ctx context.Context, in receiptPayeeProofInput, dr *DealReceipt) {
 	if b == nil || b.mem == nil || b.mem.Chain() == nil || dr == nil {
 		return
 	}
-	if isEscrow {
-		if strings.TrimSpace(escrowSellerPKH) != "" {
-			b.attachEscrowPayeeProof(ctx, sellerSignPub, escrowSellerPKH, dr)
+	if in.isEscrow {
+		if strings.TrimSpace(in.escrowSellerPKH) != "" {
+			b.attachEscrowPayeeProof(ctx, in.sellerSignPub, in.escrowSellerPKH, dr)
 		}
 		return
 	}
-	if strings.TrimSpace(derivPrefix) == "" || strings.TrimSpace(derivSuffix) == "" {
+	if strings.TrimSpace(in.derivPrefix) == "" || strings.TrimSpace(in.derivSuffix) == "" {
 		return
 	}
-	sender := strings.TrimSpace(senderKey)
+	sender := strings.TrimSpace(in.senderKey)
 	if sender == "" {
-		sender = strings.TrimSpace(buyerPub)
+		sender = strings.TrimSpace(in.buyerPub)
 	}
 	if sender == "" {
 		return
@@ -612,7 +624,7 @@ func (b *Broker) attachReceiptPayeeProof(
 	if dErr != nil {
 		return
 	}
-	if pPub, pSig, pErr := b.mem.Chain().SignBRC29PayeeDigest(ctx, sender, derivPrefix, derivSuffix, digest); pErr == nil {
+	if pPub, pSig, pErr := b.mem.Chain().SignBRC29PayeeDigest(ctx, sender, in.derivPrefix, in.derivSuffix, digest); pErr == nil {
 		dr.PayeePub = pPub
 		dr.PayeeSig = pSig
 	}

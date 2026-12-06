@@ -107,7 +107,7 @@ func TestUnifiedUnilateralFaultWithDLEQPassesRemoteVerification(t *testing.T) {
 	if _, err := SaveVerifiedAttestationWithChain(ctx, observerMem.DB(), observerMem.Chain(), "memory", att, nil); err != nil {
 		t.Fatalf("observer strict SaveVerifiedAttestationWithChain rejected unified DLEQ fault: %v", err)
 	}
-	tEval, _, err := EvaluateTrustForNetOntology(buyerMem.DB(), "memory", buyerEng.salePubHex(), ontID, DefaultPolicy(), nil, nil)
+	tEval, _, err := EvaluateTrustForNetOntology(buyerMem.DB(), TrustEvalScope{Net: "memory", SelfPub: buyerEng.salePubHex(), OntologyID: ontID}, DefaultPolicy(), nil, nil)
 	if err != nil || tEval == nil || !tEval.SybilOrSlashed[sellerPub] {
 		t.Fatalf("expected buyer local EigenTrust to immediately slash seller %s, eval=%+v err=%v", sellerPub, tEval, err)
 	}
@@ -470,7 +470,7 @@ func TestPureBuyerSyncAttestationsBlocksSlashedSeller(t *testing.T) {
 	// Pure buyer (0 local history, victim pinned as trusted peer) calls SyncAttestationsForSubjects!
 	purePol := DefaultPolicy()
 	purePol.PreferredSellers = map[string]bool{victimEng.salePubHex(): true}
-	pureBuyerEng = NewEngine(pureBuyerMem, purePol)
+	pureBuyerEng := NewEngine(pureBuyerMem, purePol)
 	pureBroker := NewBroker(pureBuyerMem, pureBuyerEng, discovery.New(pureBuyerMem, nil, nil), BrokerConfig{})
 	pureBroker.httpClient = hubSrv.Client()
 
@@ -478,7 +478,7 @@ func TestPureBuyerSyncAttestationsBlocksSlashedSeller(t *testing.T) {
 	if ingested != 1 {
 		t.Fatalf("expected pure buyer to pull 1 attestation on demand, got %d", ingested)
 	}
-	tEval, _, err := EvaluateTrustForNetOntology(pureBuyerMem.DB(), "memory", pureBuyerEng.salePubHex(), reputation.GlobalOntologyID, purePol, nil, nil)
+	tEval, _, err := EvaluateTrustForNetOntology(pureBuyerMem.DB(), TrustEvalScope{Net: "memory", SelfPub: pureBuyerEng.salePubHex(), OntologyID: reputation.GlobalOntologyID}, purePol, nil, nil)
 	if err != nil || tEval == nil || !tEval.SybilOrSlashed[badSellerPub] {
 		t.Fatalf("expected pure buyer to block slashed seller %s after on-demand sync, eval=%+v err=%v", badSellerPub, tEval, err)
 	}

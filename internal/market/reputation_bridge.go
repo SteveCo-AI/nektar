@@ -640,6 +640,13 @@ func RecordAndRecomputeAttestation(
 	return nil
 }
 
+// TrustEvalScope scopes a Mangle trust evaluation to one network, observer identity, and ontology.
+type TrustEvalScope struct {
+	Net        string
+	SelfPub    string
+	OntologyID string
+}
+
 // EvaluateTrustForOntology runs Google Mangle stratified Datalog trust evaluation over role-separated
 // Seller & Buyer 6D vectors, active checkpoint bonds, lineage-expanded contradictions, and operator overrides,
 // caching results strictly on the `*store.DB` instance (zero global pointer-keyed state).
@@ -655,25 +662,24 @@ func EvaluateTrustForOntology(
 	if db != nil {
 		normNet = detectActiveStoreNet(db)
 	}
-	return EvaluateTrustForNetOntology(db, normNet, selfPub, ontologyID, pol, bonds, contradictions)
+	return EvaluateTrustForNetOntology(db, TrustEvalScope{Net: normNet, SelfPub: selfPub, OntologyID: ontologyID}, pol, bonds, contradictions)
 }
 
-// EvaluateTrustForNetOntology evaluates Mangle trust explicitly scoped to `net` (avoiding empty-DB network guessing).
+// EvaluateTrustForNetOntology evaluates Mangle trust explicitly scoped to `scope.Net` (avoiding empty-DB network guessing).
 func EvaluateTrustForNetOntology(
 	db *store.DB,
-	net string,
-	selfPub string,
-	ontologyID string,
+	scope TrustEvalScope,
 	pol *Policy,
 	bonds []reputation.PeerBondInfo,
 	contradictions []reputation.ContradictionRecord,
 ) (*reputation.TrustEvaluation, map[string]reputation.Vector6D, error) {
-	ont := reputation.NormalizeOntologyID(ontologyID)
+	ont := reputation.NormalizeOntologyID(scope.OntologyID)
 	preferred, blocked, pinnedMap := pol.SellerLists()
-	normNet := core.NormalizeNetwork(net)
+	normNet := core.NormalizeNetwork(scope.Net)
 	if normNet == "" && db != nil {
 		normNet = detectActiveStoreNet(db)
 	}
+	normScope := TrustEvalScope{Net: normNet, SelfPub: scope.SelfPub, OntologyID: ont}
 
 	canCache := db != nil && len(bonds) == 0 && len(contradictions) == 0
 	var cacheKey string
@@ -685,7 +691,7 @@ func EvaluateTrustForNetOntology(
 		bSorted := append([]string(nil), blocked...)
 		sort.Strings(pSorted)
 		sort.Strings(bSorted)
-		cacheKey = strings.Join([]string{normNet, selfPub, ont, strings.Join(pSorted, ","), strings.Join(bSorted, ",")}, "|")
+		cacheKey = strings.Join([]string{normNet, scope.SelfPub, ont, strings.Join(pSorted, ","), strings.Join(bSorted, ",")}, "|")
 		if rawHit, ok := db.GetCachedTrust(cacheKey, nowMs); ok {
 			if hit, valid := rawHit.(cachedTrustEvalEntry); valid && hit.eval != nil {
 				vecsCopy := make(map[string]reputation.Vector6D, len(hit.vecs))
@@ -698,7 +704,7 @@ func EvaluateTrustForNetOntology(
 	sellerVecs := make(map[string]reputation.Vector6D)
 	var allRoleVecs []reputation.Vector6D
 	if db != nil {
-		sellerVecs, allRoleVecs, curEpoch, contradictions = loadTrustScopeState(db, normNet, selfPub, ont, pinnedMap, curEpoch, contradictions)
+		sellerVecs, allRoleVecs, curEpoch, contradictions = loadTrustScopeState(db, normScope, pinnedMap, curEpoch, contradictions)
 	}
 
 	eval, err := reputation.EvaluateMangleTrust(ont, allRoleVecs, bonds, contradictions, preferred, blocked, reputation.TrustThresholds{})
@@ -715,19 +721,19 @@ func EvaluateTrustForNetOntology(
 
 func loadTrustScopeState(
 	db *store.DB,
-	normNet, selfPub, ont string,
+	scope TrustEvalScope,
 	pinnedMap map[string]bool,
 	curEpoch uint64,
 	contradictions []reputation.ContradictionRecord,
 ) (map[string]reputation.Vector6D, []reputation.Vector6D, uint64, []reputation.ContradictionRecord) {
 	sellerVecs := make(map[string]reputation.Vector6D)
 	var allRoleVecs []reputation.Vector6D
-	sRows, err := db.ListReputation6DForRole(normNet, ont, store.RepSubjectSeller, 500)
+	sRows, err := db.ListReputation6DForRole(scope.Net, scope.OntologyID, store.RepSubjectSeller, 500)
 	if err == nil && len(sRows) == 0 {
 		var rErr error
-		sellerVecs, rErr = RecomputeReputationForNetOntology(db, normNet, selfPub, ont, pinnedMap)
+		sellerVecs, rErr = RecomputeReputationForNetOntology(db, scope.Net, scope.SelfPub, scope.OntologyID, pinnedMap)
 		if rErr != nil {
-			log.Printf("market: hydrate reputation %s: %v", ont, rErr)
+			log.Printf("market: hydrate reputation %s: %v", scope.OntologyID, rErr)
 		}
 		curEpoch = db.TrustEpoch()
 		for _, v := range sellerVecs {
@@ -740,12 +746,12 @@ func loadTrustScopeState(
 			allRoleVecs = append(allRoleVecs, v)
 		}
 	}
-	if bRows, bErr := db.ListReputation6DForRole(normNet, ont, store.RepSubjectBuyer, 500); bErr == nil {
+	if bRows, bErr := db.ListReputation6DForRole(scope.Net, scope.OntologyID, store.RepSubjectBuyer, 500); bErr == nil {
 		for _, r := range bRows {
 			allRoleVecs = append(allRoleVecs, rep6DRowToVector(r))
 		}
 	}
-	lineage, _ := loadLineageAndCounterProofs(db, normNet)
+	lineage, _ := loadLineageAndCounterProofs(db, scope.Net)
 	return sellerVecs, allRoleVecs, curEpoch, lineage.ExpandContradictions(contradictions)
 }
 

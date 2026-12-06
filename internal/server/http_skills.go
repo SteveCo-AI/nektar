@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -506,6 +507,42 @@ func preparedPaymentProofMeta(prep *preparedBRC105Payment) (vout uint32, beefHex
 		}
 	}
 	return vout, beefHex, prep.pay.DerivationSuffix, true
+}
+
+func (a *App) attachHostedBoxPayeeProof(
+	ctx context.Context,
+	execRes *sandbox.ExecuteResult,
+	prep *preparedBRC105Payment,
+	buyerPubHex string,
+	derivSuffix string,
+	canSignPayee bool,
+) {
+	if execRes == nil || execRes.Receipt == nil || prep == nil || !canSignPayee {
+		return
+	}
+	if prep.pay.DerivationPrefix == "" || derivSuffix == "" {
+		return
+	}
+	senderKey := strings.TrimSpace(prep.pay.SenderIdentityKey)
+	if senderKey == "" {
+		senderKey = strings.TrimSpace(buyerPubHex)
+	}
+	if senderKey == "" {
+		return
+	}
+	digest, dErr := execRes.Receipt.SignableDigest()
+	if dErr != nil {
+		return
+	}
+	pPub, pSig, pErr := a.mem.Chain().SignBRC29PayeeDigest(ctx, senderKey, prep.pay.DerivationPrefix, derivSuffix, digest)
+	if pErr != nil {
+		return
+	}
+	execRes.Receipt.PayeePubHex = pPub
+	execRes.Receipt.PayeeSigDERHex = pSig
+	if tok, tErr := execRes.Receipt.EncodeToken(); tErr == nil {
+		execRes.ReceiptToken = tok
+	}
 }
 
 func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Request, p hostedExecParams) {

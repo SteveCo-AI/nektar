@@ -141,6 +141,30 @@ func (b *Broker) lookupMarketPayloadsOnHost(ctx context.Context, hubURL string, 
 	return out, nil
 }
 
+func (b *Broker) syncPreviewCandidateAttestations(ctx context.Context, hosts []string, offerPayloads, boxPayloads []bstack.MarketPayload) {
+	if len(hosts) == 0 || (len(offerPayloads) == 0 && len(boxPayloads) == 0) {
+		return
+	}
+	candPubs := make([]string, 0, len(offerPayloads)+len(boxPayloads))
+	for _, mp := range offerPayloads {
+		if mp.Kind != bstack.KindOffer {
+			continue
+		}
+		if so, err := bstack.DecodeOfferPayload(mp.Body); err == nil && so.Offer.Pub != "" {
+			candPubs = append(candPubs, so.Offer.Pub)
+		}
+	}
+	for _, mp := range boxPayloads {
+		if mp.Kind != bstack.KindBox {
+			continue
+		}
+		if sb, err := bstack.DecodeBoxPayload(mp.Body); err == nil && sb.Box.Pub != "" {
+			candPubs = append(candPubs, sb.Box.Pub)
+		}
+	}
+	b.SyncAttestationsForSubjects(ctx, hosts, candPubs)
+}
+
 // SearchAndRankMarket performs a read-only (0 sats) hedged multi-Hub lookup for Capsule offers,
 // remote WASM Boxes, and active standing orders with full SPV trust badges and bps decomposition.
 func (b *Broker) SearchAndRankMarket(ctx context.Context, in SearchMarketInput) (*SearchMarketResult, error) {
@@ -185,7 +209,7 @@ func (b *Broker) SearchAndRankMarket(ctx context.Context, in SearchMarketInput) 
 	netName := activeMarketNet(b.mem.Chain())
 	ontID := reputation.NormalizeOntologyID(in.OntologyID)
 	contradictions := b.engine.loadPersistedContradictions()
-	tEval, _, _ := EvaluateTrustForNetOntology(b.mem.DB(), netName, b.engine.salePubHex(), ontID, b.engine.policy, nil, contradictions)
+	tEval, _, _ := EvaluateTrustForNetOntology(b.mem.DB(), TrustEvalScope{Net: netName, SelfPub: b.engine.salePubHex(), OntologyID: ontID}, b.engine.policy, nil, contradictions)
 
 	offers := make([]RankedMarketOffer, 0, len(offerPayloads))
 	seenOffer := make(map[string]bool)

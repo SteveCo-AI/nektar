@@ -175,7 +175,7 @@ func (tb *Toolbox) BuildNetworkProfile(ctx context.Context) map[string]any {
 	}
 }
 
-func (tb *Toolbox) ExecSwitchNetwork(_ context.Context, in SwitchNetworkInput) (map[string]any, error) {
+func (tb *Toolbox) ExecSwitchNetwork(ctx context.Context, in SwitchNetworkInput) (map[string]any, error) {
 	raw := strings.ToLower(strings.TrimSpace(in.Network))
 	switch raw {
 	case "main", "mainnet":
@@ -236,6 +236,54 @@ func (tb *Toolbox) ExecSwitchNetwork(_ context.Context, in SwitchNetworkInput) (
 		res["startError"] = startErr
 	}
 	return res, nil
+}
+
+func autoStartSiblingDaemon(ctx context.Context, raw string, defaultPort int) (bool, string) {
+	exePath, eErr := os.Executable()
+	if eErr != nil || exePath == "" {
+		return false, ""
+	}
+	upArgs := []string{"up", "--network", raw, "--no-open", "--no-dock", "--json"}
+	if raw == "main" {
+		upArgs = append(upArgs, "--confirm", "I_UNDERSTAND")
+	}
+	sCtx, sCancel := context.WithTimeout(ctx, 20*time.Second)
+	defer sCancel()
+	cmd := exec.CommandContext(sCtx, exePath, upArgs...)
+	cmd.Env = os.Environ()
+	var startErr string
+	if outBytes, runErr := cmd.CombinedOutput(); runErr != nil {
+		startErr = strings.TrimSpace(string(outBytes))
+		if startErr == "" {
+			startErr = runErr.Error()
+		}
+	}
+	return probeLocalSiblingHealth(defaultPort, raw), startErr
+}
+
+func redockOnNetworkSwitch(targetDir, targetURL string) string {
+	exePath, eErr := os.Executable()
+	if eErr != nil || exePath == "" {
+		return targetURL
+	}
+	home, _ := os.UserHomeDir()
+	tok, _, _ := ResolveOrGenerateTokens(targetDir, os.Getenv("NEKTAR_API_TOKEN"), os.Getenv("NEKTAR_OPERATOR_TOKEN"), false)
+	if info, ok := DetectLiveDaemon(targetDir); ok && info != nil {
+		if info.URL != "" {
+			targetURL = info.URL
+		}
+		if info.AuthToken != "" {
+			tok = info.AuthToken
+		}
+		_ = WriteActiveDaemonPointer("", targetDir, *info)
+	}
+	_ = dock.Apply(dock.Options{
+		Home:    home,
+		ExePath: exePath,
+		LiveURL: targetURL,
+		Token:   tok,
+	}, []string{"auto"})
+	return targetURL
 }
 
 func (tb *Toolbox) ExecUpdateSpendGuard(_ context.Context, in UpdateSpendGuardInput) (map[string]any, error) {

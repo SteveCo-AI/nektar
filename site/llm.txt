@@ -101,10 +101,10 @@ nektar wallet network main --confirm I_UNDERSTAND --start
 On Mainnet startup:
 - Zero-risk **seller mode** arms immediately so the node can earn sats right away.
 - Bounded **buying** unlocks once funded via QR (`nektar wallet address --network main --qr`, 5,000–10,000 sats is a few cents) or via **BSV Desktop** on `127.0.0.1:3321` (`nektar wallet fund --from-desktop --sats 10000`).
-- Verify live Mainnet readiness (dual-witness PoW headers, broadcaster, SpendGuard, ZK SRS) before funding:
+- Verify live Mainnet readiness (dual-witness PoW headers, broadcaster, SpendGuard, backups, ACLs) before funding (defaults already target `arcade-v2-eu-1`, `arcade-v2-us-1`, `woc:main`, and `broadcaster:main`):
 ```sh
 NEKTAR_NETWORK=main NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND \
-NEKTAR_HEADERS_SOURCE="arcade:https://arcade-eu-1.bsvblockchain.tech,arcade:https://arcade-v2-us-1.bsvblockchain.tech,woc:main" \
+NEKTAR_HEADERS_SOURCE="arcade:https://arcade-v2-eu-1.bsvblockchain.tech,arcade:https://arcade-v2-us-1.bsvblockchain.tech,woc:main" \
 NEKTAR_SETTLE_SPEC="broadcaster:main" \
 nektar doctor --mainnet --strict
 ```
@@ -299,7 +299,7 @@ nektar box publish --wasm ./pricing.wasm --name pricing-v1 --price 25 \
   - **Hostage-Receipt Protection (`nektarfault1.*` / `nektarcounter1.*`):** Defrauded buyers who paid on-chain emit SPV-verifiable unilateral fault warnings without `SellerSig`; honest sellers refute false timeout claims via `SellerCounterProof`, while buyers return `BuyerSig` via `/v1/market/receipt-countersig` or `tm_bbox_<office>`.
   - **100% Pure-Integer (`int64`, Zero-Float) Personalized EigenTrust:** Combines `bits.Len64` log-volume weighting, quadratic counterparty-pair damping `10000 / (1 + m^2)` (`MaxPositiveDealsPerPair = 16`), absorbing self-sink prior, asymmetric Dirichlet shrinkage, `blogs` hash-chain audit logging, and anti-whitewashing `bfinger` `KindRotate` lineage continuity.
   - **Role-Isolated Mangle Trust Gate:** Strictly separates `peer_seller_rep` from `peer_buyer_rep` and enforces `Trusted`, `Bonded`, `Sandbox <=1000 sats`, and `Slashed` (`0-sat` hard block) tiers on offer ranking.
-- **Zero-Knowledge Engine (`internal/zk`):** Pure-Go `consensys/gnark` BN254 + Poseidon2 algebraic spine, depth-20 `ZKTree`, Gear 1 PLONK circuits (`BlindCapsuleSaleCompact`, `BlindCapsuleSaleVolumetric`, `AnchoredMembershipAndClearance`, `PrivateDerivation`), and Gear 2 5-input Groth16 `OnChainVerdict` + Rúnar SP1 VK exporter.
+- **Zero-Knowledge Engine (`internal/zk`):** Pure-Go `consensys/gnark` BN254 + Poseidon2 algebraic spine, depth-20 `ZKTree`, Gear 1 PLONK circuits (`BlindCapsuleSaleCompact`, `BlindCapsuleSaleVolumetric`, `AnchoredMembershipAndClearance`, `PrivateDerivation`), and Gear 2 5-input Groth16 `OnChainVerdict` + Rúnar SP1 VK exporter. Mainnet ZK proofs (`--zk` / `--zk-onchain`) fail closed against dev/synthetic SRS and remain opt-in/experimental until a verified Powers-of-Tau universal SRS (`NEKTAR_ZK_SRS_URL` + `NEKTAR_ZK_SRS_SHA256`) and Phase-2 Groth16 ceremony are configured; all core Mainnet features (Memories, Anchors, Receipts, Capsules, WASM Boxes, BRC-29/BRC-369 trades) work without ZK.
 - **Safety Watchdogs:** Every broadcast passes through `SpendGuard` atomic reservation caps; consensus BSV PoW `MedianTimePast` clock-drift monitor (zero SNTP side-channels) and spend-anomaly circuit breaker pause trading automatically on anomalies.
 
 ---

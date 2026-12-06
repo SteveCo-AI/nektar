@@ -120,7 +120,7 @@
               <button type="button" id="os-docker">Docker</button>
               <button type="button" id="os-agent">Paste to Agent</button>
             </div>
-            <div class="seg" id="net-seg" role="tablist" aria-label="Network" hidden>
+            <div class="seg" id="net-seg" role="tablist" aria-label="Network">
               <button type="button" id="net-test" class="on">Testnet</button>
               <button type="button" id="net-main">Mainnet</button>
             </div>
@@ -207,6 +207,8 @@
         const NOTES = {
           ai: 'Installs the single binary, auto-docks 19 AI apps, and verifies your first Receipt — works free at 0 sats.',
           aiDocker: 'Starts Nektar on http://127.0.0.1:18430 (MCP endpoint: /mcp) — local Memories & Receipts work free at 0 sats.',
+          aiMain: 'Installs on BSV Mainnet (:18420 in ~/.nektar/main), auto-docks 19 AI apps, and verifies your first Receipt — fund QR or BSV Desktop (:3321) when ready to anchor or trade.',
+          aiMainDocker: 'Starts BSV Mainnet on http://127.0.0.1:18420 (MCP endpoint: /mcp) with isolated volume nektar_main.',
           opTest: 'Starts your Testnet daemon (:18430 in ~/.nektar/test). Local Memories work free; fund your deposit address when ready to anchor or trade.',
           opTestDocker: 'Starts Testnet on http://127.0.0.1:18430. Open the Dashboard to copy your deposit address or MCP URL.',
           opMain: 'Isolated under ~/.nektar/main on BSV Mainnet (:18420). Fund via QR or top up from BSV Desktop (:3321).',
@@ -219,7 +221,6 @@
 
         const roleAiBtn = document.getElementById('role-ai');
         const roleOpBtn = document.getElementById('role-op');
-        const netSeg = document.getElementById('net-seg');
         const cmdEl = document.getElementById('inst-cmd');
         const noteEl = document.getElementById('inst-note');
         const copyBtn = document.getElementById('copy-btn');
@@ -230,15 +231,17 @@
           roleOpBtn.classList.toggle('active', !isAi);
           roleAiBtn.setAttribute('aria-selected', String(isAi));
           roleOpBtn.setAttribute('aria-selected', String(!isAi));
-          netSeg.hidden = isAi;
-          const activeNet = isAi ? 'test' : net;
           ['unix', 'win', 'docker', 'agent'].forEach((k) => document.getElementById('os-' + k).classList.toggle('on', os === k));
           ['test', 'main'].forEach((k) => document.getElementById('net-' + k).classList.toggle('on', net === k));
-          cmdEl.textContent = CMDS[activeNet][os];
+          cmdEl.textContent = CMDS[net][os];
           if (os === 'docker') {
-            noteEl.textContent = isAi ? NOTES.aiDocker : (net === 'main' ? NOTES.opMainDocker : NOTES.opTestDocker);
+            noteEl.textContent = isAi
+              ? (net === 'main' ? NOTES.aiMainDocker : NOTES.aiDocker)
+              : (net === 'main' ? NOTES.opMainDocker : NOTES.opTestDocker);
           } else {
-            noteEl.textContent = isAi ? NOTES.ai : (net === 'main' ? NOTES.opMain : NOTES.opTest);
+            noteEl.textContent = isAi
+              ? (net === 'main' ? NOTES.aiMain : NOTES.ai)
+              : (net === 'main' ? NOTES.opMain : NOTES.opTest);
           }
         }
 

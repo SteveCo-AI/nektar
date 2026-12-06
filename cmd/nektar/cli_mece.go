@@ -16,6 +16,39 @@ func isHelpArg(s string) bool {
 	}
 }
 
+var memSubcommands = map[string]func([]string) error{
+	"list":        cmdMemories,
+	"ls":          cmdMemories,
+	"switch":      cmdSwitch,
+	"commit":      cmdCommit,
+	"save":        cmdCommit,
+	"remember":    cmdRemember,
+	"recall":      cmdRecall,
+	"forget":      cmdForget,
+	"rm":          cmdRm,
+	"log":         cmdLog,
+	"show":        cmdShow,
+	"diff":        cmdDiff,
+	"blame":       cmdBlame,
+	"tree":        cmdTree,
+	"branch":      cmdBranch,
+	"merge":       cmdMerge,
+	"tag":         cmdTag,
+	"revert":      cmdRevert,
+	"cherry-pick": cmdCherryPick,
+	"bisect":      cmdBisect,
+	"checkout":    cmdCheckout,
+	"anchor":      cmdAnchor,
+	"export":      cmdExport,
+	"import":      cmdImport,
+	"ingest":      cmdIngest,
+	"watch":       cmdWatch,
+	"unwatch":     cmdUnwatch,
+	"distill":     cmdDistill,
+	"embed":       cmdEmbed,
+	"ontology":    cmdOntology,
+}
+
 // cmdMem consolidates all Git-versioned Memory, Capsule, Ingest, Code-Index, Distill, Embed & Ontology commands.
 func cmdMem(args []string) error {
 	if len(args) == 0 || isHelpArg(args[0]) {
@@ -23,68 +56,12 @@ func cmdMem(args []string) error {
 		return nil
 	}
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
-	rest := args[1:]
-	switch sub {
-	case "list", "ls":
-		return cmdMemories(rest)
-	case "switch":
-		return cmdSwitch(rest)
-	case "commit", "save":
-		return cmdCommit(rest)
-	case "remember":
-		return cmdRemember(rest)
-	case "recall":
-		return cmdRecall(rest)
-	case "forget":
-		return cmdForget(rest)
-	case "rm":
-		return cmdRm(rest)
-	case "log":
-		return cmdLog(rest)
-	case "show":
-		return cmdShow(rest)
-	case "diff":
-		return cmdDiff(rest)
-	case "blame":
-		return cmdBlame(rest)
-	case "tree":
-		return cmdTree(rest)
-	case "branch":
-		return cmdBranch(rest)
-	case "merge":
-		return cmdMerge(rest)
-	case "tag":
-		return cmdTag(rest)
-	case "revert":
-		return cmdRevert(rest)
-	case "cherry-pick":
-		return cmdCherryPick(rest)
-	case "bisect":
-		return cmdBisect(rest)
-	case "checkout":
-		return cmdCheckout(rest)
-	case "anchor":
-		return cmdAnchor(rest)
-	case "export":
-		return cmdExport(rest)
-	case "import":
-		return cmdImport(rest)
-	case "ingest":
-		return cmdIngest(rest)
-	case "watch":
-		return cmdWatch(rest)
-	case "unwatch":
-		return cmdUnwatch(rest)
-	case "distill":
-		return cmdDistill(rest)
-	case "embed":
-		return cmdEmbed(rest)
-	case "ontology":
-		return cmdOntology(rest)
-	default:
+	fn, ok := memSubcommands[sub]
+	if !ok {
 		printMemUsage()
 		return fmt.Errorf("unknown mem subcommand %q (run `nektar mem --help`)", sub)
 	}
+	return fn(args[1:])
 }
 
 func printMemUsage() {

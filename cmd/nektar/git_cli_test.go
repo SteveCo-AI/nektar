@@ -365,14 +365,21 @@ func TestGitStyleMemoryCLIEndToEnd(t *testing.T) {
 	t.Setenv("NEKTAR_ISOLATED_DAEMON", "1")
 	dir := t.TempDir()
 
-	// Ensure every Git-mirrored command + alias exists.
-	for _, wantCmd := range []string{
-		"memories", "ls", "switch", "commit", "remember", "log", "show", "diff",
+	// Ensure canonical `mem` and `verify` commands exist in canonicalCLICommands.
+	for _, wantCmd := range []string{"mem", "verify"} {
+		if _, ok := canonicalCLICommands[wantCmd]; !ok {
+			t.Fatalf("missing canonical command %q in canonicalCLICommands", wantCmd)
+		}
+	}
+	// Ensure `mem` usage documents all Git-mirrored memory subcommands.
+	memHelp := captureOutput(t, printMemUsage)
+	for _, wantSub := range []string{
+		"list", "switch", "commit", "remember", "log", "show", "diff",
 		"blame", "tree", "rm", "forget", "branch", "merge", "tag", "revert",
-		"cherry-pick", "bisect", "checkout", "export", "import", "recall", "anchor", "verify",
+		"cherry-pick", "bisect", "checkout", "export", "import", "recall", "anchor",
 	} {
-		if _, ok := cliCommands[wantCmd]; !ok {
-			t.Fatalf("missing top-level Git memory command %q in cliCommands", wantCmd)
+		if !strings.Contains(memHelp, wantSub) {
+			t.Fatalf("missing Git memory subcommand %q in printMemUsage()", wantSub)
 		}
 	}
 

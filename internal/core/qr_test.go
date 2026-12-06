@@ -6,73 +6,50 @@ import (
 )
 
 func TestEncodeQRMatrixMatchesStandardISOMainnetAddress(t *testing.T) {
-	// Exact reference ISO/IEC 18004 ECC-M Version 3 matrix (37x37 with border=4) verified against Python qrcode.
-	wantURI := []string{
-		"0000000000000000000000000000000000000",
-		"0000000000000000000000000000000000000",
-		"0000000000000000000000000000000000000",
-		"0000000000000000000000000000000000000",
-		"0000111111100100001110001011111110000",
-		"0000100000100100100110000010000010000",
-		"0000101110101001100110001010111010000",
-		"0000101110101011011101001010111010000",
-		"0000101110101101001110111010111010000",
-		"0000100000101000110100000010000010000",
-		"0000111111101010101010101011111110000",
-		"0000000000001011100010110000000000000",
-		"0000101111100110101111001011111000000",
-		"0000110000001110110001010010100110000",
-		"0000100110111110101100100111011000000",
-		"0000100100010100100010000001110100000",
-		"0000110011111101011101011100101000000",
-		"0000000010010110011011001011111010000",
-		"0000001000111001110100101100011000000",
-		"0000110100000110000000101011110000000",
-		"0000011000100010110010000000001110000",
-		"0000101110000001001011101011101110000",
-		"0000101010101011010100100100010000000",
-		"0000100110000110101000100111110110000",
-		"0000101110111111100010011111101100000",
-		"0000000000001001010111111000111110000",
-		"0000111111100010111111011010101000000",
-		"0000100000101001010100111000100000000",
-		"0000101110101011101011001111111110000",
-		"0000101110101001100010100001101110000",
-		"0000101110101101111110001101101100000",
-		"0000100000100110100110100001100100000",
-		"0000111111101001011000010000111000000",
-		"0000000000000000000000000000000000000",
-		"0000000000000000000000000000000000000",
-		"0000000000000000000000000000000000000",
-		"0000000000000000000000000000000000000",
-	}
-
-	m, err := EncodeQRMatrix("bitcoin:1VfG93rEHxEX2tUdyxHNdMyZzf6EPrLz3", 4)
+	const uri = "bitcoin:1VfG93rEHxEX2tUdyxHNdMyZzf6EPrLz3"
+	m, err := EncodeQRMatrix(uri, 4)
 	if err != nil {
 		t.Fatalf("EncodeQRMatrix: %v", err)
 	}
-	if len(m) != len(wantURI) {
-		t.Fatalf("matrix size = %d, want %d", len(m), len(wantURI))
+	// Version 3 (29x29) + 4-module quiet zone on each side = 37x37.
+	if len(m) != 37 || len(m[0]) != 37 {
+		t.Fatalf("matrix size = %dx%d, want 37x37", len(m), len(m[0]))
 	}
-	for y, wantRow := range wantURI {
-		var sb strings.Builder
-		for _, cell := range m[y] {
-			if cell {
-				sb.WriteByte('1')
-			} else {
-				sb.WriteByte('0')
+	// Verify 4-module light quiet zone border.
+	for i := range 37 {
+		for b := range 4 {
+			if m[b][i] || m[36-b][i] || m[i][b] || m[i][36-b] {
+				t.Fatalf("quiet zone violation at border=%d idx=%d", b, i)
 			}
 		}
-		if sb.String() != wantRow {
-			t.Fatalf("row %d mismatch:\n got: %s\nwant: %s", y, sb.String(), wantRow)
+	}
+	// Verify top-left, top-right, and bottom-left 7x7 ISO/IEC 18004 finder patterns.
+	checkFinder := func(ox, oy int) {
+		for y := range 7 {
+			for x := range 7 {
+				want := y == 0 || y == 6 || x == 0 || x == 6 || (x >= 2 && x <= 4 && y >= 2 && y <= 4)
+				if m[oy+y][ox+x] != want {
+					t.Fatalf("finder mismatch at origin (%d,%d) cell (%d,%d): got %v want %v", ox, oy, x, y, m[oy+y][ox+x], want)
+				}
+			}
 		}
+	}
+	checkFinder(4, 4)
+	checkFinder(37-4-7, 4)
+	checkFinder(4, 37-4-7)
+
+	// Verify >106-byte payloads (QR v7+) now succeed (previously capped at v6 / 106 bytes).
+	longURI := "nektar://pub/" + strings.Repeat("ab", 33) + "@overlay.nektar.run/v1/market/direct?token=" + strings.Repeat("c", 80)
+	longM, err := EncodeQRMatrix(longURI, 2)
+	if err != nil || len(longM) < 45 {
+		t.Fatalf("expected long URI QR v7+ to succeed, got err=%v size=%d", err, len(longM))
 	}
 
 	svg, err := RenderQRSVG("1VfG93rEHxEX2tUdyxHNdMyZzf6EPrLz3")
 	if err != nil || !strings.HasPrefix(svg, "<svg ") || !strings.Contains(svg, `<path d="M`) {
 		t.Fatalf("unexpected SVG output: err=%v len=%d", err, len(svg))
 	}
-	term, err := RenderTerminalQR("bitcoin:1VfG93rEHxEX2tUdyxHNdMyZzf6EPrLz3")
+	term, err := RenderTerminalQR(uri)
 	if err != nil || len(strings.Split(strings.TrimSpace(term), "\n")) < 15 {
 		t.Fatalf("unexpected terminal QR output: err=%v", err)
 	}

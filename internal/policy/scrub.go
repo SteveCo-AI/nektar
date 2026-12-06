@@ -230,8 +230,8 @@ func maskSafePublicHex(text string) string {
 	return b.String()
 }
 
-// hasBIP39SeedRun scans consecutive BIP-39 wordlist runs and validates actual BIP-39
-// checksums (12, 15, 18, 21, or 24 words) via go-bip39 so ordinary English prose never false-positives.
+// hasBIP39SeedRun scans consecutive runs of official BIP-39 words (loaded from go-bip39's
+// 2048-word dictionary) and fails closed on any valid BIP-39 mnemonic or >=12-word seed run.
 func hasBIP39SeedRun(text string) bool {
 	wl := getBIP39WordSet()
 	var run []string
@@ -249,7 +249,8 @@ func hasBIP39SeedRun(text string) bool {
 				}
 			}
 		}
-		return false
+		// Fail closed on >=12 consecutive BIP-39 words even if checksum word is mistyped/partial.
+		return true
 	}
 	for raw := range strings.FieldsSeq(text) {
 		w := strings.ToLower(strings.Trim(raw, `"'.,;:()[]{}0123456789-`))

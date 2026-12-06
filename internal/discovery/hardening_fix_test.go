@@ -25,9 +25,7 @@ func TestHubTermsCacheEnforcesHardCap(t *testing.T) {
 			Fees:    map[string]uint64{"lookup": 5},
 		})
 	}
-	c.mu.RLock()
-	n := len(c.items)
-	c.mu.RUnlock()
+	n := c.cache.Len()
 	if n > maxHubTermsCache {
 		t.Fatalf("expected HubTermsCache len <= %d, got %d", maxHubTermsCache, n)
 	}
